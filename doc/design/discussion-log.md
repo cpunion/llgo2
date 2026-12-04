@@ -1,0 +1,41 @@
+# llgo2 Engineering Discussion Log
+
+Chronological log of design discussions, benchmark baselines, root-cause findings, and confirmed decisions. Updated continuously so nothing is lost across sessions.
+
+---
+
+## 2026-12-05 — Performance Benchmarks (#321/#394), Dual-Mode I/O, Escape, SIMD, Plan9asm, ABI/Reflect
+
+### Baseline Measurements (`darwin/arm64`, commit `9113615` + `9c5bbda`)
+- **Compile speed (`net/http` + `crypto/tls` + `http2` + `mldsa` + `mlkem`, 166–167 pkgs, `-O 2`)**:
+  - Cold build: **11.83s–11.99s** (after >1,000× speedup on `crypto/mldsa` from >90s → `<100ms` via >64B `memset`/`memmove`/direct-ptr `memequal`).
+  - Warm incremental build: **195ms**.
+- **Concurrency & Memory (`llgo2 -O 2` vs `Go 1.27.3`, P=1)**:
+  - Wins: `buffered-100k` **0.928ms vs 1.902ms (2.05×)**, `handoff-50k` **1.031ms vs 7.923ms (7.68×)**, `select-50k` **0.459ms vs 2.138ms (4.66×)**, `parallel-4x5M` **5.302ms vs 20.763ms (3.92×)**, `park-10k` Peak RSS **13.27 MiB vs 38.23 MiB (2.88× lower)**.
+  - Gaps diagnosed to exact root causes:
+    - `park-10k` (139ms) / `spawn-batch-10k` (27ms): $O(N^2)$ singly-linked `g_all_coros` scan + per-spawn `calloc`/`free`.
+    - `pipeline-16w` (37.8ms; P=4 stall): `rt_core.h` read `LLGO2_GOMAXPROCS` instead of `GOMAXPROCS`; `__llgo2_coro_run_sync` slept in `nanosleep(50µs)`.
+    - `tcp-echo-2k` (34.6ms) / `http-json-200`: `netpoll.go` 1ms `poll(2)` + `Gosched()` loop exhausted 128 threads.
+    - `nbody-5M` (527ms vs 162ms) & `spectralnorm-500` (14.9ms vs 8.5ms): `__llgo2_yield` lacked `inaccessiblememonly` + `stripmining.go` rejected nested countable loops (`30M` preemption polls killed register promotion).
+    - `binary-trees-15` (192ms vs 82ms): `__llgo2_alloc_gc` called `calloc()` per node instead of TLS bump slabs.
+    - `map-str-100k` (22.4ms vs 6.7ms): per-key `malloc` + per-value `calloc` in `rt_map.c`.
+    - `sha256-16m` (475.8ms vs 14.4ms): `purego` scalar loop vs ARM64 SHA2 hardware asm (33×).
+    - `sort-50k` (6.25ms vs 2.41ms) & `json-5k` (31.7ms vs 2.81ms): missing cross-pkg inlining + BCE + `jsonspec` coverage.
+- **Stripped Binary Size (`darwin/arm64`)**:
+  - `hello`: **50.0 KiB** vs Go 1,550.5 KiB (31× smaller).
+  - `encoding/json`: **50.7 KiB** vs Go 2,436.2 KiB (48× smaller).
+  - `net/http` (`ServeMux` only): **4,090.1 KiB** (`-Oz` + full `strip`) vs Go 3,562.9 KiB — caused by `http.DefaultTransport` package-level `init` pulling in `http2`/`tls`/`x509`/`mldsa`/`mlkem` (solvable via unused global init pruning → `<1.5 MiB`).
+  - Full HTTP Client+Server+TLS+JSON+SHA256: **4,735.8 KiB (4.62 MiB)** vs Go 6,651.8 KiB (6.50 MiB, 29% smaller) and `llgo#394` 13.78 MiB (3× smaller).
+
+### Key Decisions Confirmed (see `decisions-m19-m22.md` for full specs)
+1. **Replace `setjmp` & `pthread` hot paths**: `_setjmp` + open-coded static defer immediately → Itanium DWARF `invoke`/`landingpad` zero-cost EH; atomic spin + OS futex (`__ulock_wait`/`SYS_futex`) replacing hot-path `pthread_mutex`/`pthread_cond`.
+2. **Dual-Mode I/O & Scheduler**: Support both Mode 1 (`kqueue`/`epoll` Netpoller + stackless coro / pooled micro-fiber) and Mode 2 (Go-style Detach-M `entersyscall`/`exitsyscall` + `handoffp`), reusing unmodified GOROOT `internal/poll`/`net`/`net/http`.
+3. **Escape Analysis Soundness**: Fixed loop-carried allocation aliasing (`computeLoopBlocks`) and 64 KiB / 128 KiB stack promotion caps (`9c5bbda`); next integrate `FlagNoEscape`, cross-pkg escape bitmaps in `exportcache`, slice/iface/closure/string-view promotion.
+4. **Instruction-Complete Plan9 Assembly**: Default to real `.s` files (not `purego`/`math_big_pure_go`) via `driver.Plan9Translator` backed by `github.com/xgo-dev/plan9asm` (Phase 1: isolated `plan9asmll` + cache → `CompileLL`; Phase 2: pure-Go `.ll` emitter in-process).
+5. **Intrinsics & `llgo.*`**: Dynamic support for ALL LLVM 22 intrinsics via `//go:linkname foo llvm.<any>` (~60 lines C++ in `cshim_emit.cpp`); shrink `llgo.*` to ~11 minimal essential primitives.
+6. **SIMD**: First-class `TypeVector` + single `OpSIMD` + MIR-level FMV covering 100% Go 1.27 `simd/archsimd` & `simd` Midway.
+
+### Open Discussion Items (In Progress)
+- **Zero-`libffi` `reflect.Call`/`MakeFunc`**: Proposed per-signature `LinkOnceODR` `$rcall` and `$rmakefunc` thunks (zero `libffi`, zero JIT/RWX).
+- **Closure ABI**: Compare hardened 2-word `{fnPtr, envPtr}` (Option 1, current) vs 1-word `*funcval` + `swiftself` on native (Option 2).
+- **Unified `internal/abi` RTTI & `TypeAssert`/`IfaceConv` Fixes**: Fix 5 identified traps (method signature + unexported `PkgPath` check, anonymous structural type `LinkOnceODR` collisions, remove hardcoded offsets `56`/`64`, add itab cache, eliminate dual `llgo2_rtype_meta` vs `abi.UncommonType`).
