@@ -1,0 +1,363 @@
+// Package mir implements llgo2's Flat Arena Go-MIR: the single SSA IR used
+// across all Go-semantic optimizations, loop strip-mining preemption, stackless
+// coroutine lowering, GC write barriers, ABI lowering, and backend codegen
+// (Pure-Go Tier-0 and Self-Owned LLVM 22 C++20 Shim).
+//
+// Design principles (aligned with Go's cmd/compile/internal/ssa):
+//   - Flat value/block arenas indexed by ValueID/BlockID (uint32) — zero boxed
+//     instruction interfaces, minimal GC pressure, cache-friendly traversal.
+//   - Flat argument pool ([]ValueID) — zero per-instruction slice allocations.
+//   - Explicit memory order token (Mem ValueID) threaded through all side-effect
+//     and memory operations.
+package mir
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/xgo-dev/llgo2/hir"
+	"github.com/xgo-dev/llgo2/target"
+)
+
+// ValueID is a 0-based index into Func.Values. NoValue represents an absent value.
+type ValueID uint32
+
+const NoValue ValueID = ^ValueID(0)
+
+// BlockID is a 0-based index into Func.Blocks.
+type BlockID uint32
+
+const NoBlock BlockID = ^BlockID(0)
+
+// Op identifies a Go-MIR operation (High-MIR Go-semantic ops + Low-MIR scalar/mem ops).
+type Op uint16
+
+const (
+	OpInvalid Op = iota
+
+	// Initial state & SSA control.
+	OpInitMem // Entry memory token (always ValueID 0)
+	OpParam   // Function parameter (AuxInt = param index)
+	OpPhi     // SSA phi node (args correspond 1:1 with block Preds)
+
+	// Constants.
+	OpConstInt
+	OpConstFloat
+	OpConstBool
+	OpConstString
+	OpConstNil
+
+	// Scalar arithmetic & comparisons.
+	OpAdd
+	OpSub
+	OpMul
+	OpDiv
+	OpRem
+	OpCmpEq
+	OpCmpNeq
+	OpCmpLt
+	OpCmpLeq
+	OpCmpGt
+	OpCmpGeq
+	OpBitAnd
+	OpBitOr
+	OpBitXor
+	OpShl
+	OpShr
+	OpNeg
+
+	// Memory & allocation (all carry an explicit Mem token as last arg and produce/thread Mem).
+	OpAlloc        // Stack or heap allocation (Flags: FlagNoScan, FlagEscapes)
+	OpLoad         // Load(ptr, mem)
+	OpStore        // Store(ptr, val, mem) -> mem
+	OpWriteBarrier // Hybrid WB(dst, val, mem) -> mem
+
+	// High-MIR Go semantic operations.
+	OpSliceIndex    // Bounds-checked slice/array index preserving original index width
+	OpNilCheck      // Explicit nil check (Flags: FlagRecvNilCheck)
+	OpMakeInterface // Box concrete value into interface
+	OpIfaceInvoke   // Dynamic interface method invocation
+	OpDeferPush     // Defer registration (eligible for OpenDefer lowering)
+	OpDeferRun      // Execute deferred calls on exit/panic
+	OpGoSpawn       // Spawn goroutine / stackless coroutine
+
+	// Calls & intrinsics (all thread explicit Mem token as last arg).
+	OpCall        // Direct Go call(args..., mem)
+	OpForeignCall // C / stdcall / wasmimport call(args..., mem); Flags: FlagCWrapSafe / FlagNonBlocking / FlagVariadicC
+	OpIntrinsic   // Compiler builtin (llgo.*) or portable hardware intrinsic (llvm.*)
+
+	// Preemption & stackless coroutine operations.
+	OpPreemptCheck // Cooperative safepoint check: if unlikely(g.preempt != 0) { yield }
+	OpCoroSuspend  // Explicit stackless coroutine suspension point
+)
+
+func (o Op) String() string {
+	names := [...]string{
+		OpInvalid:       "invalid",
+		OpInitMem:       "initmem",
+		OpParam:         "param",
+		OpPhi:           "phi",
+		OpConstInt:      "const.int",
+		OpConstFloat:    "const.float",
+		OpConstBool:     "const.bool",
+		OpConstString:   "const.str",
+		OpConstNil:      "const.nil",
+		OpAdd:           "add",
+		OpSub:           "sub",
+		OpMul:           "mul",
+		OpDiv:           "div",
+		OpRem:           "rem",
+		OpCmpEq:         "cmp.eq",
+		OpCmpNeq:        "cmp.neq",
+		OpCmpLt:         "cmp.lt",
+		OpCmpLeq:        "cmp.leq",
+		OpCmpGt:         "cmp.gt",
+		OpCmpGeq:        "cmp.geq",
+		OpBitAnd:        "and",
+		OpBitOr:         "or",
+		OpBitXor:        "xor",
+		OpShl:           "shl",
+		OpShr:           "shr",
+		OpNeg:           "neg",
+		OpAlloc:         "alloc",
+		OpLoad:          "load",
+		OpStore:         "store",
+		OpWriteBarrier:  "wb",
+		OpSliceIndex:    "go.slice_index",
+		OpNilCheck:      "go.nil_check",
+		OpMakeInterface: "go.make_iface",
+		OpIfaceInvoke:   "go.iface_invoke",
+		OpDeferPush:     "go.defer_push",
+		OpDeferRun:      "go.defer_run",
+		OpGoSpawn:       "go.spawn",
+		OpCall:          "call",
+		OpForeignCall:   "foreign.call",
+		OpIntrinsic:     "intrinsic",
+		OpPreemptCheck:  "coro.preempt_check",
+		OpCoroSuspend:   "coro.suspend",
+	}
+	if int(o) < len(names) && names[o] != "" {
+		return names[o]
+	}
+	return fmt.Sprintf("op(%d)", o)
+}
+
+// RequiresMem reports whether an op must carry a valid memory token as its last argument.
+func (o Op) RequiresMem() bool {
+	switch o {
+	case OpAlloc, OpLoad, OpStore, OpWriteBarrier,
+		OpIfaceInvoke, OpDeferPush, OpDeferRun, OpGoSpawn,
+		OpCall, OpForeignCall, OpIntrinsic, OpPreemptCheck, OpCoroSuspend:
+		return true
+	default:
+		return false
+	}
+}
+
+// ProducesMem reports whether an op produces a new memory state token.
+func (o Op) ProducesMem() bool {
+	switch o {
+	case OpInitMem, OpAlloc, OpStore, OpWriteBarrier,
+		OpIfaceInvoke, OpDeferPush, OpDeferRun, OpGoSpawn,
+		OpCall, OpForeignCall, OpIntrinsic, OpPreemptCheck, OpCoroSuspend:
+		return true
+	default:
+		return false
+	}
+}
+
+// ValueFlags attach analysis and lowering facts directly to a flat Value.
+type ValueFlags uint32
+
+const (
+	FlagNonNil       ValueFlags = 1 << iota // Proven non-nil
+	FlagInBounds                            // Proven in-bounds (BCE elided)
+	FlagNoScan                              // Allocation contains no GC pointers
+	FlagEscapes                             // Allocation escapes to heap
+	FlagRecvNilCheck                        // Implicit method receiver nil check
+	FlagCWrapSafe                           // ForeignCall wrapped with default enterC/exitC
+	FlagNonBlocking                         // ForeignCall proven/declared non-blocking (unwrapped)
+	FlagVariadicC                           // C ABI variadic call
+	FlagInLoop                              // Instruction resides inside a loop SCC
+	FlagIsMem                               // Value represents a memory token
+)
+
+// TermKind identifies how a basic block transfers control.
+type TermKind uint8
+
+const (
+	TermInvalid     TermKind = iota
+	TermJump                 // Unconditional jump to Succs[0]
+	TermBranch               // Conditional branch on Cond: true -> Succs[0], false -> Succs[1]
+	TermReturn               // Return RetVal (or NoValue) with final Mem token
+	TermUnreachable          // Unreachable / panic exit
+)
+
+// Value is a compact flat-arena SSA node.
+type Value struct {
+	ID     ValueID
+	Block  BlockID
+	Op     Op
+	Type   hir.TypeID
+	AuxInt int64
+	AuxSym string
+	ArgOff uint32
+	ArgLen uint16
+	Flags  ValueFlags
+	Line   uint32
+}
+
+// Block is a flat-arena basic block.
+type Block struct {
+	ID      BlockID
+	Label   string
+	Preds   []BlockID
+	Succs   []BlockID
+	Values  []ValueID
+	Term    TermKind
+	Cond    ValueID // For TermBranch
+	RetVal  ValueID // For TermReturn (NoValue if void)
+	TermMem ValueID // Memory token exiting the block (for TermReturn)
+}
+
+// Func is the flat-arena Go-MIR container for one compiled function.
+type Func struct {
+	Name   string
+	Target *target.Spec
+	Blocks []Block
+	Values []Value
+	Args   []ValueID
+}
+
+// NewFunc initializes an empty flat-arena Func with an entry block and OpInitMem.
+func NewFunc(name string, spec *target.Spec) *Func {
+	f := &Func{
+		Name:   name,
+		Target: spec,
+	}
+	entry := f.NewBlock("entry")
+	f.Emit(entry, OpInitMem, 0, 0, "", FlagIsMem, 0)
+	return f
+}
+
+// NewBlock appends a new basic block and returns its BlockID.
+func (f *Func) NewBlock(label string) BlockID {
+	id := BlockID(len(f.Blocks))
+	f.Blocks = append(f.Blocks, Block{
+		ID:      id,
+		Label:   label,
+		Cond:    NoValue,
+		RetVal:  NoValue,
+		TermMem: NoValue,
+	})
+	return id
+}
+
+// Emit appends a new SSA Value into block b using the flat argument pool.
+func (f *Func) Emit(b BlockID, op Op, typ hir.TypeID, auxInt int64, auxSym string, flags ValueFlags, line uint32, args ...ValueID) ValueID {
+	if op.ProducesMem() {
+		flags |= FlagIsMem
+	}
+	id := ValueID(len(f.Values))
+	argOff := uint32(len(f.Args))
+	if len(args) > 0 {
+		f.Args = append(f.Args, args...)
+	}
+	f.Values = append(f.Values, Value{
+		ID:     id,
+		Block:  b,
+		Op:     op,
+		Type:   typ,
+		AuxInt: auxInt,
+		AuxSym: auxSym,
+		ArgOff: argOff,
+		ArgLen: uint16(len(args)),
+		Flags:  flags,
+		Line:   line,
+	})
+	f.Blocks[b].Values = append(f.Blocks[b].Values, id)
+	return id
+}
+
+// ValueArgs returns the argument slice for v from the flat pool.
+func (f *Func) ValueArgs(v ValueID) []ValueID {
+	val := &f.Values[v]
+	if val.ArgLen == 0 {
+		return nil
+	}
+	return f.Args[val.ArgOff : val.ArgOff+uint32(val.ArgLen)]
+}
+
+// SetJump terminates block b with an unconditional jump to dst.
+func (f *Func) SetJump(b, dst BlockID) {
+	blk := &f.Blocks[b]
+	blk.Term = TermJump
+	blk.Succs = []BlockID{dst}
+	f.Blocks[dst].Preds = append(f.Blocks[dst].Preds, b)
+}
+
+// SetBranch terminates block b with a conditional branch on cond.
+func (f *Func) SetBranch(b BlockID, cond ValueID, thenBlk, elseBlk BlockID) {
+	blk := &f.Blocks[b]
+	blk.Term = TermBranch
+	blk.Cond = cond
+	blk.Succs = []BlockID{thenBlk, elseBlk}
+	f.Blocks[thenBlk].Preds = append(f.Blocks[thenBlk].Preds, b)
+	f.Blocks[elseBlk].Preds = append(f.Blocks[elseBlk].Preds, b)
+}
+
+// SetReturn terminates block b with a return value (or NoValue) and final Mem token.
+func (f *Func) SetReturn(b BlockID, retVal, mem ValueID) {
+	blk := &f.Blocks[b]
+	blk.Term = TermReturn
+	blk.RetVal = retVal
+	blk.TermMem = mem
+}
+
+// Format returns a human-readable textual dump of the flat-arena MIR function.
+func (f *Func) Format() string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "func %s {\n", f.Name)
+	for i := range f.Blocks {
+		b := &f.Blocks[i]
+		fmt.Fprintf(&sb, "b%d (%s):\n", b.ID, b.Label)
+		for _, vid := range b.Values {
+			v := &f.Values[vid]
+			args := f.ValueArgs(vid)
+			argStrs := make([]string, len(args))
+			for j, a := range args {
+				argStrs[j] = fmt.Sprintf("v%d", a)
+			}
+			extra := ""
+			if v.AuxSym != "" {
+				extra += fmt.Sprintf(" sym=%q", v.AuxSym)
+			}
+			if v.AuxInt != 0 || v.Op == OpConstInt || v.Op == OpParam {
+				extra += fmt.Sprintf(" aux=%d", v.AuxInt)
+			}
+			if v.Flags&FlagCWrapSafe != 0 {
+				extra += " [cwrap]"
+			}
+			if v.Flags&FlagNonBlocking != 0 {
+				extra += " [nonblocking]"
+			}
+			fmt.Fprintf(&sb, "  v%d = %s(%s)%s\n", v.ID, v.Op, strings.Join(argStrs, ", "), extra)
+		}
+		switch b.Term {
+		case TermJump:
+			fmt.Fprintf(&sb, "  jmp b%d\n", b.Succs[0])
+		case TermBranch:
+			fmt.Fprintf(&sb, "  br v%d ? b%d : b%d\n", b.Cond, b.Succs[0], b.Succs[1])
+		case TermReturn:
+			if b.RetVal != NoValue {
+				fmt.Fprintf(&sb, "  ret v%d (mem=v%d)\n", b.RetVal, b.TermMem)
+			} else {
+				fmt.Fprintf(&sb, "  ret void (mem=v%d)\n", b.TermMem)
+			}
+		case TermUnreachable:
+			sb.WriteString("  unreachable\n")
+		}
+	}
+	sb.WriteString("}\n")
+	return sb.String()
+}

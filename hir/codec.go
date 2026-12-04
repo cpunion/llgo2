@@ -1,0 +1,462 @@
+package hir
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"math"
+
+	"github.com/xgo-dev/llgo2/directive"
+)
+
+// Section offsets in the .llgounified binary header.
+// Layout:
+//
+//	[0..8)   Magic ("LL2HIR\x00\x01")
+//	[8..12)  FormatVersion (uint32)
+//	[12..44) Section directory: 4 sections x (offset uint32, length uint32)
+//	         Sec 0: Metadata + String Table
+//	         Sec 1: Type Table
+//	         Sec 2: Function Summary Table (with BodyOffset/BodyLen into Sec 3)
+//	         Sec 3: Lazy HIR Function Body Pool (individually decodable at O(1))
+const (
+	numSections    = 4
+	headerByteSize = 8 + 4 + numSections*8
+)
+
+// Encode serializes p into the .llgounified indexed binary format.
+func Encode(p *Package) ([]byte, error) {
+	// First encode Sec 3 (individual lazy bodies) so we can populate exact BodyOffset/BodyLen in Sec 2.
+	var sec3 bytes.Buffer
+	offsets := make([]uint32, len(p.Funcs))
+	lengths := make([]uint32, len(p.Funcs))
+	for i := range p.Funcs {
+		fid := p.Funcs[i].ID
+		body, ok := p.Bodies[fid]
+		if !ok || body == nil {
+			continue
+		}
+		start := uint32(sec3.Len())
+		encodeBody(&sec3, body)
+		offsets[i] = start
+		lengths[i] = uint32(sec3.Len()) - start
+	}
+
+	// Sec 0: Package metadata + string table.
+	var sec0 bytes.Buffer
+	writeStr(&sec0, p.Path)
+	writeStr(&sec0, p.Name)
+	writeStr(&sec0, p.GoVersion)
+	writeStr(&sec0, p.TargetFP)
+	writeStr(&sec0, p.ActionID)
+	sec0.WriteByte(byte(p.PkgKind))
+	writeStr(&sec0, p.PkgArg)
+	writeUvarint(&sec0, uint64(len(p.Strings)))
+	for _, s := range p.Strings {
+		writeStr(&sec0, s)
+	}
+
+	// Sec 1: Type table.
+	var sec1 bytes.Buffer
+	writeUvarint(&sec1, uint64(len(p.Types)))
+	for _, td := range p.Types {
+		sec1.WriteByte(byte(td.Kind))
+		writeUvarint(&sec1, uint64(td.Name))
+		writeVarint(&sec1, td.Size)
+		writeVarint(&sec1, td.Align)
+		writeVarint(&sec1, td.PtrBytes)
+		writeBool(&sec1, td.HasPointers)
+		sec1.WriteByte(byte(td.CallConv))
+		writeUvarint(&sec1, uint64(td.Elem))
+		writeVarint(&sec1, td.Len)
+	}
+
+	// Sec 2: Interproc Function Summary table.
+	var sec2 bytes.Buffer
+	writeUvarint(&sec2, uint64(len(p.Funcs)))
+	for i, fn := range p.Funcs {
+		writeUvarint(&sec2, uint64(fn.ID))
+		writeUvarint(&sec2, uint64(fn.Name))
+		writeUvarint(&sec2, uint64(fn.SigType))
+		writeUvarint(&sec2, uint64(len(fn.ParamNames)))
+		for _, pn := range fn.ParamNames {
+			writeUvarint(&sec2, uint64(pn))
+		}
+		writeUvarint(&sec2, uint64(len(fn.ParamTypes)))
+		for _, pt := range fn.ParamTypes {
+			writeUvarint(&sec2, uint64(pt))
+		}
+		writeUvarint(&sec2, uint64(len(fn.ResultTypes)))
+		for _, rt := range fn.ResultTypes {
+			writeUvarint(&sec2, uint64(rt))
+		}
+		writeUvarint(&sec2, uint64(fn.Flags))
+		writeUvarint(&sec2, uint64(fn.InlineCost))
+		writeUvarint(&sec2, fn.StaticParamMask)
+		sec2.WriteByte(byte(fn.LinkNamespace))
+		writeUvarint(&sec2, uint64(fn.LinkSymbol))
+		writeUvarint(&sec2, uint64(fn.BuiltinOp))
+		writeUvarint(&sec2, uint64(offsets[i]))
+		writeUvarint(&sec2, uint64(lengths[i]))
+	}
+
+	secs := [numSections][]byte{sec0.Bytes(), sec1.Bytes(), sec2.Bytes(), sec3.Bytes()}
+	totalLen := headerByteSize
+	for _, s := range secs {
+		totalLen += len(s)
+	}
+
+	out := make([]byte, headerByteSize, totalLen)
+	copy(out[0:8], FormatMagic)
+	binary.LittleEndian.PutUint32(out[8:12], FormatVersion)
+	cur := uint32(headerByteSize)
+	for i, s := range secs {
+		dirOff := 12 + i*8
+		binary.LittleEndian.PutUint32(out[dirOff:dirOff+4], cur)
+		binary.LittleEndian.PutUint32(out[dirOff+4:dirOff+8], uint32(len(s)))
+		cur += uint32(len(s))
+	}
+	for _, s := range secs {
+		out = append(out, s...)
+	}
+	return out, nil
+}
+
+// Reader provides O(1) lazy access to an encoded .llgounified package without
+// decoding Section 3 function bodies until explicitly requested.
+type Reader struct {
+	Pkg      *Package
+	sec3Data []byte
+}
+
+// Open decodes only Sections 0, 1, and 2 (metadata, types, and interproc
+// function summaries), leaving Section 3 bodies undecoded on disk/memory until
+// DecodeBody is called.
+func Open(data []byte) (*Reader, error) {
+	if len(data) < headerByteSize {
+		return nil, fmt.Errorf("hir: truncated container (%d bytes)", len(data))
+	}
+	if string(data[0:8]) != FormatMagic {
+		return nil, fmt.Errorf("hir: invalid magic %q", data[0:8])
+	}
+	ver := binary.LittleEndian.Uint32(data[8:12])
+	if ver != FormatVersion {
+		return nil, fmt.Errorf("hir: unsupported format version %d", ver)
+	}
+
+	var secs [numSections][]byte
+	for i := 0; i < numSections; i++ {
+		dirOff := 12 + i*8
+		off := binary.LittleEndian.Uint32(data[dirOff : dirOff+4])
+		ln := binary.LittleEndian.Uint32(data[dirOff+4 : dirOff+8])
+		if uint64(off)+uint64(ln) > uint64(len(data)) {
+			return nil, fmt.Errorf("hir: section %d out of bounds", i)
+		}
+		secs[i] = data[off : off+ln]
+	}
+
+	// Decode Sec 0.
+	r0 := &byteReader{b: secs[0]}
+	pkg := &Package{Bodies: make(map[FuncID]*FuncBody)}
+	pkg.Path = r0.readStr()
+	pkg.Name = r0.readStr()
+	pkg.GoVersion = r0.readStr()
+	pkg.TargetFP = r0.readStr()
+	pkg.ActionID = r0.readStr()
+	pkg.PkgKind = directive.PackageKind(r0.readByte())
+	pkg.PkgArg = r0.readStr()
+	nStr := int(r0.readUvarint())
+	pkg.Strings = make([]string, nStr)
+	for i := 0; i < nStr; i++ {
+		pkg.Strings[i] = r0.readStr()
+	}
+	if r0.err != nil {
+		return nil, fmt.Errorf("hir: decode sec0: %w", r0.err)
+	}
+
+	// Decode Sec 1.
+	r1 := &byteReader{b: secs[1]}
+	nTypes := int(r1.readUvarint())
+	pkg.Types = make([]TypeDesc, nTypes)
+	for i := 0; i < nTypes; i++ {
+		pkg.Types[i] = TypeDesc{
+			Kind:        TypeKind(r1.readByte()),
+			Name:        StrID(r1.readUvarint()),
+			Size:        r1.readVarint(),
+			Align:       r1.readVarint(),
+			PtrBytes:    r1.readVarint(),
+			HasPointers: r1.readBool(),
+			CallConv:    directive.CallConv(r1.readByte()),
+			Elem:        TypeID(r1.readUvarint()),
+			Len:         r1.readVarint(),
+		}
+	}
+	if r1.err != nil {
+		return nil, fmt.Errorf("hir: decode sec1: %w", r1.err)
+	}
+
+	// Decode Sec 2.
+	r2 := &byteReader{b: secs[2]}
+	nFuncs := int(r2.readUvarint())
+	pkg.Funcs = make([]FuncSummary, nFuncs)
+	for i := 0; i < nFuncs; i++ {
+		var fn FuncSummary
+		fn.ID = FuncID(r2.readUvarint())
+		fn.Name = StrID(r2.readUvarint())
+		fn.SigType = TypeID(r2.readUvarint())
+		nPN := int(r2.readUvarint())
+		fn.ParamNames = make([]StrID, nPN)
+		for j := 0; j < nPN; j++ {
+			fn.ParamNames[j] = StrID(r2.readUvarint())
+		}
+		nPT := int(r2.readUvarint())
+		fn.ParamTypes = make([]TypeID, nPT)
+		for j := 0; j < nPT; j++ {
+			fn.ParamTypes[j] = TypeID(r2.readUvarint())
+		}
+		nRT := int(r2.readUvarint())
+		fn.ResultTypes = make([]TypeID, nRT)
+		for j := 0; j < nRT; j++ {
+			fn.ResultTypes[j] = TypeID(r2.readUvarint())
+		}
+		fn.Flags = SummaryFlags(r2.readUvarint())
+		fn.InlineCost = uint16(r2.readUvarint())
+		fn.StaticParamMask = r2.readUvarint()
+		fn.LinkNamespace = directive.LinkNamespace(r2.readByte())
+		fn.LinkSymbol = StrID(r2.readUvarint())
+		fn.BuiltinOp = directive.BuiltinOp(r2.readUvarint())
+		fn.BodyOffset = uint32(r2.readUvarint())
+		fn.BodyLen = uint32(r2.readUvarint())
+		pkg.Funcs[i] = fn
+	}
+	if r2.err != nil {
+		return nil, fmt.Errorf("hir: decode sec2: %w", r2.err)
+	}
+
+	return &Reader{Pkg: pkg, sec3Data: secs[3]}, nil
+}
+
+// DecodeBody lazily decodes ONLY the single function body identified by id in
+// O(1) seek time from Section 3.
+func (r *Reader) DecodeBody(id FuncID) (*FuncBody, error) {
+	if cached, ok := r.Pkg.Bodies[id]; ok {
+		return cached, nil
+	}
+	if int(id) >= len(r.Pkg.Funcs) {
+		return nil, fmt.Errorf("hir: invalid FuncID %d", id)
+	}
+	fn := r.Pkg.Funcs[id]
+	if fn.BodyLen == 0 {
+		return nil, nil
+	}
+	end := uint64(fn.BodyOffset) + uint64(fn.BodyLen)
+	if end > uint64(len(r.sec3Data)) {
+		return nil, fmt.Errorf("hir: body slice out of bounds for func %d", id)
+	}
+	br := &byteReader{b: r.sec3Data[fn.BodyOffset:end]}
+	body := decodeBody(br)
+	if br.err != nil {
+		return nil, fmt.Errorf("hir: decode body %d: %w", id, br.err)
+	}
+	r.Pkg.Bodies[id] = body
+	return body, nil
+}
+
+func encodeBody(w *bytes.Buffer, b *FuncBody) {
+	writeUvarint(w, uint64(b.Func))
+	writeUvarint(w, uint64(len(b.Locals)))
+	for _, lv := range b.Locals {
+		writeUvarint(w, uint64(lv.Name))
+		writeUvarint(w, uint64(lv.Type))
+		writeBool(w, lv.IsParam)
+	}
+	encodeStmts(w, b.Stmts)
+}
+
+func decodeBody(r *byteReader) *FuncBody {
+	b := &FuncBody{Func: FuncID(r.readUvarint())}
+	nLoc := int(r.readUvarint())
+	b.Locals = make([]LocalVar, nLoc)
+	for i := 0; i < nLoc; i++ {
+		b.Locals[i] = LocalVar{
+			Name:    StrID(r.readUvarint()),
+			Type:    TypeID(r.readUvarint()),
+			IsParam: r.readBool(),
+		}
+	}
+	b.Stmts = decodeStmts(r)
+	return b
+}
+
+func encodeStmts(w *bytes.Buffer, stmts []Stmt) {
+	writeUvarint(w, uint64(len(stmts)))
+	for i := range stmts {
+		s := &stmts[i]
+		w.WriteByte(byte(s.Kind))
+		writeVarint(w, int64(s.LocalIdx))
+		encodeExpr(w, &s.Expr)
+		encodeExpr(w, &s.Cond)
+		encodeStmts(w, s.Body)
+		encodeStmts(w, s.ElseBody)
+		encodeStmts(w, s.Post)
+		writeUvarint(w, uint64(s.Line))
+	}
+}
+
+func decodeStmts(r *byteReader) []Stmt {
+	n := int(r.readUvarint())
+	if n == 0 {
+		return nil
+	}
+	out := make([]Stmt, n)
+	for i := 0; i < n; i++ {
+		out[i] = Stmt{
+			Kind:     StmtKind(r.readByte()),
+			LocalIdx: int32(r.readVarint()),
+			Expr:     decodeExpr(r),
+			Cond:     decodeExpr(r),
+			Body:     decodeStmts(r),
+			ElseBody: decodeStmts(r),
+			Post:     decodeStmts(r),
+			Line:     uint32(r.readUvarint()),
+		}
+	}
+	return out
+}
+
+func encodeExpr(w *bytes.Buffer, e *Expr) {
+	w.WriteByte(byte(e.Kind))
+	if e.Kind == ExprInvalid {
+		return
+	}
+	writeUvarint(w, uint64(e.Type))
+	w.WriteByte(byte(e.Op))
+	writeVarint(w, e.IntVal)
+	writeUvarint(w, math.Float64bits(e.FloatVal))
+	writeBool(w, e.BoolVal)
+	writeUvarint(w, uint64(e.StrVal))
+	writeVarint(w, int64(e.LocalIdx))
+	writeUvarint(w, uint64(e.FuncRef))
+	writeUvarint(w, uint64(e.Builtin))
+	writeUvarint(w, uint64(e.Line))
+	writeUvarint(w, uint64(len(e.Args)))
+	for i := range e.Args {
+		encodeExpr(w, &e.Args[i])
+	}
+}
+
+func decodeExpr(r *byteReader) Expr {
+	kind := ExprKind(r.readByte())
+	if kind == ExprInvalid {
+		return Expr{}
+	}
+	e := Expr{
+		Kind:     kind,
+		Type:     TypeID(r.readUvarint()),
+		Op:       BinaryOp(r.readByte()),
+		IntVal:   r.readVarint(),
+		FloatVal: math.Float64frombits(r.readUvarint()),
+		BoolVal:  r.readBool(),
+		StrVal:   StrID(r.readUvarint()),
+		LocalIdx: int32(r.readVarint()),
+		FuncRef:  FuncID(r.readUvarint()),
+		Builtin:  directive.BuiltinOp(r.readUvarint()),
+		Line:     uint32(r.readUvarint()),
+	}
+	nArgs := int(r.readUvarint())
+	if nArgs > 0 {
+		e.Args = make([]Expr, nArgs)
+		for i := 0; i < nArgs; i++ {
+			e.Args[i] = decodeExpr(r)
+		}
+	}
+	return e
+}
+
+func writeUvarint(w *bytes.Buffer, v uint64) {
+	var buf [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(buf[:], v)
+	w.Write(buf[:n])
+}
+
+func writeVarint(w *bytes.Buffer, v int64) {
+	var buf [binary.MaxVarintLen64]byte
+	n := binary.PutVarint(buf[:], v)
+	w.Write(buf[:n])
+}
+
+func writeStr(w *bytes.Buffer, s string) {
+	writeUvarint(w, uint64(len(s)))
+	w.WriteString(s)
+}
+
+func writeBool(w *bytes.Buffer, v bool) {
+	if v {
+		w.WriteByte(1)
+	} else {
+		w.WriteByte(0)
+	}
+}
+
+type byteReader struct {
+	b   []byte
+	pos int
+	err error
+}
+
+func (r *byteReader) readByte() byte {
+	if r.err != nil {
+		return 0
+	}
+	if r.pos >= len(r.b) {
+		r.err = fmt.Errorf("unexpected EOF")
+		return 0
+	}
+	v := r.b[r.pos]
+	r.pos++
+	return v
+}
+
+func (r *byteReader) readBool() bool {
+	return r.readByte() != 0
+}
+
+func (r *byteReader) readUvarint() uint64 {
+	if r.err != nil {
+		return 0
+	}
+	v, n := binary.Uvarint(r.b[r.pos:])
+	if n <= 0 {
+		r.err = fmt.Errorf("invalid uvarint at offset %d", r.pos)
+		return 0
+	}
+	r.pos += n
+	return v
+}
+
+func (r *byteReader) readVarint() int64 {
+	if r.err != nil {
+		return 0
+	}
+	v, n := binary.Varint(r.b[r.pos:])
+	if n <= 0 {
+		r.err = fmt.Errorf("invalid varint at offset %d", r.pos)
+		return 0
+	}
+	r.pos += n
+	return v
+}
+
+func (r *byteReader) readStr() string {
+	n := int(r.readUvarint())
+	if r.err != nil {
+		return ""
+	}
+	if n < 0 || r.pos+n > len(r.b) {
+		r.err = fmt.Errorf("string out of bounds at offset %d", r.pos)
+		return ""
+	}
+	s := string(r.b[r.pos : r.pos+n])
+	r.pos += n
+	return s
+}
