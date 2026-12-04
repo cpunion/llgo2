@@ -15,6 +15,7 @@ import (
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/internal/gofront/types2"
+	"github.com/xgo-dev/llgo2/internal/plan9asm"
 	"github.com/xgo-dev/llgo2/mir"
 	"github.com/xgo-dev/llgo2/mir/coro"
 	"github.com/xgo-dev/llgo2/mir/gcpass"
@@ -161,7 +162,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	var mainIsCoro bool
 	var extraLinkFlags []string
 
-	imp := &mapImporter{pkgs: checkedPkgs}
+	imp := &mapImporter{pkgs: checkedPkgs, asts: checkedASTs}
 	targetFP := req.Target.Fingerprint()
 
 	for idx, pf := range pkgs {
@@ -178,6 +179,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			stats.SkippedCodegen = append(stats.SkippedCodegen, pf.ImportPath)
 			depHIRs[pf.ImportPath] = reader.Pkg
 			objFiles = append(objFiles, cachedObj)
+			objFiles = append(objFiles, cache.LookupAsm(aid)...)
 			if reader.Pkg.HasInit {
 				initSyms = append(initSyms, reader.Pkg.Path+".init")
 			}
@@ -251,13 +253,52 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		}
 		objFiles = append(objFiles, objPath)
 
+		// Compile real Plan 9 assembly (.s) files via pure-Go internal/plan9asm
+		// -> textual LLVM IR (.ll) -> backend.LLCompiler (in-memory LLVM 22).
+		if len(pf.AsmFiles) > 0 {
+			llComp, ok := req.Backend.(backend.LLCompiler)
+			if !ok {
+				return stats, fmt.Errorf("package %s: backend does not support compiling Plan 9 assembly (.ll)", pf.ImportPath)
+			}
+			var asmObjBytes [][]byte
+			for aIdx, af := range pf.AsmFiles {
+				irText, err := plan9asm.TranslatePackageAsm(pf.ImportPath, cp, checkedPkgs, pf.Sources, af.Name, []byte(af.Src))
+				if err != nil {
+					return stats, fmt.Errorf("package %s: %w", pf.ImportPath, err)
+				}
+				if irText == "" {
+					continue
+				}
+				asmRes, err := llComp.CompileLL(irText, opts)
+				if err != nil {
+					return stats, fmt.Errorf("package %s: compile asm %s: %w", pf.ImportPath, filepath.Base(af.Name), err)
+				}
+				if cache != nil {
+					asmObjBytes = append(asmObjBytes, asmRes.Object)
+				} else {
+					ap := filepath.Join(tmpDir, fmt.Sprintf("pkg_%d_asm_%d.o", idx, aIdx))
+					if err := os.WriteFile(ap, asmRes.Object, 0o644); err != nil {
+						return stats, err
+					}
+					objFiles = append(objFiles, ap)
+				}
+			}
+			if cache != nil && len(asmObjBytes) > 0 {
+				cachedAsm, err := cache.StoreAsm(aid, asmObjBytes)
+				if err != nil {
+					return stats, err
+				}
+				objFiles = append(objFiles, cachedAsm...)
+			}
+		}
+
 		if reader.Pkg.HasInit {
 			initSyms = append(initSyms, reader.Pkg.Path+".init")
 		}
 		if reader.Pkg.Name == "main" {
 			mainSym = reader.Pkg.Path + ".main"
 			if unit.EntryMainIsCoro {
-				mainSym = unit.EntryMain
+				mainSym = reader.Pkg.Path + ".main$spawn"
 				mainIsCoro = true
 			}
 		}
@@ -296,6 +337,14 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	}
 	objFiles = append(objFiles, entryObj)
 
+	// Emit tiny weak-linkage GOROOT runtime hooks (compiled in-memory via LLVM
+	// PassBuilder so they match llgo2's exact Go aggregate/tuple ABI on every arch).
+	if llComp, ok := req.Backend.(backend.LLCompiler); ok {
+		if hooksObj, err := buildStdlibRuntimeHooksObj(llComp, req.Target, req.Opts, tmpDir); err == nil && hooksObj != "" {
+			objFiles = append(objFiles, hooksObj)
+		}
+	}
+
 	allLibs := append(append([]string(nil), req.ExtraLibs...), extraLinkFlags...)
 	if err := linkObjects(objFiles, req.RuntimeC, allLibs, req.OutputPath); err != nil {
 		return stats, err
@@ -315,10 +364,20 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		for i, m := range vt.Methods {
 			ms[i] = reader.Pkg.Str(m)
 		}
+		amNames := make([]string, len(vt.AllMethodNames))
+		amSyms := make([]string, len(vt.AllMethodSyms))
+		for i := range vt.AllMethodNames {
+			amNames[i] = reader.Pkg.Str(vt.AllMethodNames[i])
+			amSyms[i] = reader.Pkg.Str(vt.AllMethodSyms[i])
+		}
 		unit.VTables = append(unit.VTables, backend.VTableDecl{
-			Sym:      reader.Pkg.Str(vt.Sym),
-			TypeHash: vt.TypeHash,
-			Methods:  ms,
+			Sym:            reader.Pkg.Str(vt.Sym),
+			ConcreteSym:    reader.Pkg.Str(vt.ConcreteSym),
+			ConcreteType:   vt.ConcreteType,
+			TypeHash:       vt.TypeHash,
+			Methods:        ms,
+			AllMethodNames: amNames,
+			AllMethodSyms:  amSyms,
 		})
 	}
 
@@ -462,6 +521,13 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		if lf, ok := loweredMap[unit.EntryMain]; ok {
 			unit.EntryMain = lf.SpawnName
 			unit.EntryMainIsCoro = true
+		}
+	} else if !synthMain && reader.Pkg.Name == "main" {
+		pkgMain := reader.Pkg.Path + ".main"
+		if coroAnalysis.IsAsync(pkgMain) {
+			if _, ok := loweredMap[pkgMain]; ok {
+				unit.EntryMainIsCoro = true
+			}
 		}
 	}
 
@@ -608,6 +674,7 @@ type lazyPkg struct {
 
 type mapImporter struct {
 	pkgs        map[string]*types2.Package
+	asts        map[string]*frontend.CheckedPackage
 	lazyLoaders []lazyPkg
 }
 
@@ -630,8 +697,66 @@ func (m *mapImporter) Import(path string) (*types2.Package, error) {
 				return nil, err
 			}
 			m.pkgs[path] = cp.Pkg
+			if m.asts != nil {
+				m.asts[path] = cp
+			}
 			return cp.Pkg, nil
 		}
 	}
 	return nil, fmt.Errorf("package %q not compiled yet", path)
+}
+
+func buildStdlibRuntimeHooksObj(llComp backend.LLCompiler, spec *target.Spec, opts backend.Options, tmpDir string) (string, error) {
+	if spec == nil || spec.GoWordSize != 8 {
+		return "", nil
+	}
+	const hooksIR = `
+%llgo2.slice = type { ptr, i64, i64 }
+
+declare i32 @__llgo2_sysctl_i32(ptr, i64, ptr)
+declare i32 @__llgo2_sysctl_bytes(ptr, i64, ptr, i64)
+declare void @__llgo2_make_nozero(ptr, i64)
+
+define weak { i32, i32 } @"internal/cpu.sysctlbynameInt32"(%llgo2.slice %name) {
+entry:
+  %val = alloca i32, align 4
+  store i32 0, ptr %val, align 4
+  %np = extractvalue %llgo2.slice %name, 0
+  %nl = extractvalue %llgo2.slice %name, 1
+  %rc = call i32 @__llgo2_sysctl_i32(ptr %np, i64 %nl, ptr %val)
+  %v = load i32, ptr %val, align 4
+  %r0 = insertvalue { i32, i32 } undef, i32 %rc, 0
+  %r1 = insertvalue { i32, i32 } %r0, i32 %v, 1
+  ret { i32, i32 } %r1
+}
+
+define weak i32 @"internal/cpu.sysctlbynameBytes"(%llgo2.slice %name, %llgo2.slice %out) {
+entry:
+  %np = extractvalue %llgo2.slice %name, 0
+  %nl = extractvalue %llgo2.slice %name, 1
+  %op = extractvalue %llgo2.slice %out, 0
+  %ol = extractvalue %llgo2.slice %out, 1
+  %rc = call i32 @__llgo2_sysctl_bytes(ptr %np, i64 %nl, ptr %op, i64 %ol)
+  ret i32 %rc
+}
+
+define weak %llgo2.slice @"internal/bytealg.MakeNoZero"(i64 %n) {
+entry:
+  %tmp = alloca %llgo2.slice, align 8
+  call void @__llgo2_make_nozero(ptr %tmp, i64 %n)
+  %res = load %llgo2.slice, ptr %tmp, align 8
+  ret %llgo2.slice %res
+}
+`
+	o := opts
+	o.EmitObject = true
+	res, err := llComp.CompileLL(hooksIR, o)
+	if err != nil {
+		return "", err
+	}
+	p := filepath.Join(tmpDir, "rt_hooks.o")
+	if err := os.WriteFile(p, res.Object, 0o644); err != nil {
+		return "", err
+	}
+	return p, nil
 }

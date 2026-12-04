@@ -150,6 +150,8 @@ const (
 	StmtContinue
 	StmtChanSend // Channel send statement: Target <- Expr
 	StmtYield    // Cooperative coroutine yield (used by blocking select)
+	StmtLabel    // Labeled statement target (Label + Body)
+	StmtGoto     // Unconditional jump to Label
 )
 
 // ExprKind classifies typed HIR expressions.
@@ -170,34 +172,48 @@ const (
 	ExprForeignCall
 	ExprBuiltin
 	ExprIndex
-	ExprField       // Struct value or pointer field read (FieldIdx)
-	ExprAddr        // Address-of local/global/field/composite
-	ExprDeref       // Pointer dereference (*p)
-	ExprConvert     // Type conversion
-	ExprPrintln     // Builtin print/println
-	ExprComposite   // Struct / array composite literal
-	ExprNew         // new(T) or Go 1.26 new(expr)
-	ExprLen         // Builtin len(x)
-	ExprExtCall     // Cross-package function or method call (ExtSym + ParamTypes/ResultTypes)
-	ExprMake        // Builtin make([]T, len[, cap]) or make(map[K]V[, hint])
-	ExprAppend      // Builtin append(s, elems...)
-	ExprCap         // Builtin cap(s)
-	ExprSlice       // Subslice/substring s[lo:hi] (Args: [base, lo, hi])
-	ExprTuple       // Pack multiple return values into tuple (Args: [e0, e1, ...])
-	ExprExtract     // Extract tuple element FieldIdx (Args: [tupleExpr])
-	ExprClosure     // Closure value {FuncRef, captured env ptrs in Args}
-	ExprCallClosure // Indirect call of closure/function value (Args: [fnVal, arg0, ...])
-	ExprMakeIface   // Box concrete value into interface (Args: [val], ExtSym: concreteSym, IntVal: vtableIdx)
-	ExprIfaceCall   // Dynamic interface method call (Args: [iface, arg0, ...], StrVal: methodName, FieldIdx: slot)
-	ExprDelete      // Builtin delete(m, k)
-	ExprMapIndexOk  // Comma-ok map lookup v, ok := m[k] -> TypeTuple{V, bool}
-	ExprChanRecv    // Channel receive: <-ch
-	ExprChanRecvOk  // Comma-ok channel receive: v, ok := <-ch -> TypeTuple{T, bool}
-	ExprClose       // Builtin close(ch)
-	ExprChanTrySend // Non-blocking try-send for select (Args: [ch, val]) -> bool
-	ExprChanTryRecv // Non-blocking try-recv for select (Args: [ch]) -> TypeTuple{Elem, ok, ready}
-	ExprTypeAssert  // Interface type assertion x.(T) or v,ok:=x.(T) (IntVal=typeHash, BoolVal=commaOk)
-	ExprStrNextRune // UTF-8 string range step (Args: [str, pos]) -> TypeTuple{rune, nextPos}
+	ExprField            // Struct value or pointer field read (FieldIdx)
+	ExprAddr             // Address-of local/global/field/composite
+	ExprDeref            // Pointer dereference (*p)
+	ExprConvert          // Type conversion
+	ExprPrintln          // Builtin print/println
+	ExprComposite        // Struct / array composite literal
+	ExprNew              // new(T) or Go 1.26 new(expr)
+	ExprLen              // Builtin len(x)
+	ExprExtCall          // Cross-package function or method call (ExtSym + ParamTypes/ResultTypes)
+	ExprMake             // Builtin make([]T, len[, cap]) or make(map[K]V[, hint])
+	ExprAppend           // Builtin append(s, elems...)
+	ExprCap              // Builtin cap(s)
+	ExprSlice            // Subslice/substring s[lo:hi] (Args: [base, lo, hi])
+	ExprTuple            // Pack multiple return values into tuple (Args: [e0, e1, ...])
+	ExprExtract          // Extract tuple element FieldIdx (Args: [tupleExpr])
+	ExprClosure          // Closure value {FuncRef, captured env ptrs in Args}
+	ExprCallClosure      // Indirect call of closure/function value (Args: [fnVal, arg0, ...])
+	ExprMakeIface        // Box concrete value into interface (Args: [val], ExtSym: concreteSym, IntVal: vtableIdx)
+	ExprIfaceCall        // Dynamic interface method call (Args: [iface, arg0, ...], StrVal: methodName, FieldIdx: slot)
+	ExprDelete           // Builtin delete(m, k)
+	ExprMapIndexOk       // Comma-ok map lookup v, ok := m[k] -> TypeTuple{V, bool}
+	ExprChanRecv         // Channel receive: <-ch
+	ExprChanRecvOk       // Comma-ok channel receive: v, ok := <-ch -> TypeTuple{T, bool}
+	ExprClose            // Builtin close(ch)
+	ExprChanTrySend      // Non-blocking try-send for select (Args: [ch, val]) -> bool
+	ExprChanTryRecv      // Non-blocking try-recv for select (Args: [ch]) -> TypeTuple{Elem, ok, ready}
+	ExprTypeAssert       // Interface type assertion x.(T) or v,ok:=x.(T) (IntVal=typeHash, BoolVal=commaOk)
+	ExprStrNextRune      // UTF-8 string range step (Args: [str, pos]) -> TypeTuple{rune, nextPos}
+	ExprCopy             // Builtin copy(dst, src) -> int
+	ExprClear            // Builtin clear(s or m)
+	ExprAppendSpread     // Builtin append(dst, src...)
+	ExprUnsafeAdd        // unsafe.Add(ptr, len) -> unsafe.Pointer
+	ExprUnsafeSlice      // unsafe.Slice(ptr, len) -> []T
+	ExprUnsafeSliceData  // unsafe.SliceData(s) -> *T
+	ExprUnsafeString     // unsafe.String(ptr, len) -> string
+	ExprUnsafeStringData // unsafe.StringData(s) -> *byte
+	ExprPanic            // Builtin panic(v any)
+	ExprRecover          // Builtin recover() any
+	ExprMapIterInit      // Initialize map iterator (Args: [m]) -> ptr
+	ExprMapIterNext      // Advance map iterator (Args: [it]) -> TypeTuple{K, V, ok}
+	ExprMin              // Builtin min(a, b, ...)
+	ExprMax              // Builtin max(a, b, ...)
 )
 
 // BinaryOp identifies binary and unary operators.
@@ -249,7 +265,8 @@ type Expr struct {
 type Stmt struct {
 	Kind     StmtKind
 	LocalIdx int32
-	Target   Expr // For StmtAssignAddr (e.g. *p = v, s.F = v, global = v)
+	Label    StrID // Optional label for StmtLabel / StmtGoto / StmtBreak / StmtContinue / StmtFor
+	Target   Expr  // For StmtAssignAddr (e.g. *p = v, s.F = v, global = v)
 	Expr     Expr
 	Cond     Expr
 	Body     []Stmt
@@ -260,10 +277,11 @@ type Stmt struct {
 
 // LocalVar describes a function-local variable or parameter in a lazy HIR body.
 type LocalVar struct {
-	Name    StrID
-	Type    TypeID
-	IsParam bool
-	Escapes bool // Captured by a closure or forced heap allocation
+	Name     StrID
+	Type     TypeID
+	IsParam  bool
+	IsResult bool // Named return parameter (re-read after defers / panic recovery)
+	Escapes  bool // Captured by a closure or forced heap allocation
 }
 
 // FuncBody is the lazily decoded HIR body for one function (stored in Section 3).
@@ -287,11 +305,14 @@ type ExternalDecl struct {
 
 // VTableDesc records a concrete-type-to-interface method dispatch table.
 type VTableDesc struct {
-	Sym         StrID
-	ConcreteSym StrID
-	TypeHash    uint64
-	IfaceType   TypeID
-	Methods     []StrID
+	Sym            StrID
+	ConcreteSym    StrID
+	ConcreteType   TypeID
+	TypeHash       uint64
+	IfaceType      TypeID
+	Methods        []StrID
+	AllMethodNames []StrID
+	AllMethodSyms  []StrID
 }
 
 // Package is the in-memory Unified HIR representation of one compiled package.

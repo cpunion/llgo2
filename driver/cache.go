@@ -33,10 +33,14 @@ func NewCache(dir string) (*Cache, error) {
 // native companion files, and dependency ActionIDs.
 func ComputeActionID(pf *PackageFiles, targetFP string, opt backend.OptLevel, depIDs map[string]string, nativeBytes map[string][]byte) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "v=llgo2-m2\npkg=%s\ntarget=%s\ngover=%s\nopt=%d\n", pf.ImportPath, targetFP, pf.GoVersion, opt)
+	fmt.Fprintf(h, "v=llgo2-m7\npkg=%s\ntarget=%s\ngover=%s\nopt=%d\n", pf.ImportPath, targetFP, pf.GoVersion, opt)
 	for _, sf := range pf.Sources {
 		sh := sha256.Sum256([]byte(sf.Src))
 		fmt.Fprintf(h, "src:%s=%x\n", filepath.Base(sf.Name), sh[:8])
+	}
+	for _, af := range pf.AsmFiles {
+		ah := sha256.Sum256([]byte(af.Src))
+		fmt.Fprintf(h, "asm:%s=%x\n", filepath.Base(af.Name), ah[:8])
 	}
 	for _, imp := range pf.Imports {
 		fmt.Fprintf(h, "dep:%s=%s\n", imp, depIDs[imp])
@@ -84,6 +88,38 @@ func (c *Cache) Store(actionID string, hirBlob, objBytes []byte) (objPath string
 		return "", err
 	}
 	return objPath, nil
+}
+
+// StoreAsm persists compiled Plan 9 assembly object files alongside actionID.
+func (c *Cache) StoreAsm(actionID string, asmObjs [][]byte) ([]string, error) {
+	if c == nil || c.Dir == "" {
+		return nil, nil
+	}
+	paths := make([]string, 0, len(asmObjs))
+	for i, obj := range asmObjs {
+		p := filepath.Join(c.Dir, fmt.Sprintf("%s.asm%d.o", actionID, i))
+		if err := writeAtomic(p, obj); err != nil {
+			return nil, err
+		}
+		paths = append(paths, p)
+	}
+	return paths, nil
+}
+
+// LookupAsm returns any cached Plan 9 assembly object files for actionID.
+func (c *Cache) LookupAsm(actionID string) []string {
+	if c == nil || c.Dir == "" {
+		return nil
+	}
+	var paths []string
+	for i := 0; ; i++ {
+		p := filepath.Join(c.Dir, fmt.Sprintf("%s.asm%d.o", actionID, i))
+		if _, err := os.Stat(p); err != nil {
+			break
+		}
+		paths = append(paths, p)
+	}
+	return paths
 }
 
 func writeAtomic(path string, data []byte) error {

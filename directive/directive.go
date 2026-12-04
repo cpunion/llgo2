@@ -198,7 +198,7 @@ func ParseLine(raw string, line, col uint32) (RawDirective, bool, error) {
 	}
 
 	switch fullName {
-	case "go:linkname":
+	case "go:linkname", "go:linknamestd":
 		d.Kind = KindGoLinkname
 	case "go:noinline":
 		if args != "" {

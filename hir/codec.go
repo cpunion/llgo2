@@ -110,11 +110,17 @@ func Encode(p *Package) ([]byte, error) {
 	for _, vt := range p.VTables {
 		writeUvarint(&sec1, uint64(vt.Sym))
 		writeUvarint(&sec1, uint64(vt.ConcreteSym))
+		writeUvarint(&sec1, uint64(vt.ConcreteType))
 		writeUvarint(&sec1, vt.TypeHash)
 		writeUvarint(&sec1, uint64(vt.IfaceType))
 		writeUvarint(&sec1, uint64(len(vt.Methods)))
 		for _, m := range vt.Methods {
 			writeUvarint(&sec1, uint64(m))
+		}
+		writeUvarint(&sec1, uint64(len(vt.AllMethodNames)))
+		for i := range vt.AllMethodNames {
+			writeUvarint(&sec1, uint64(vt.AllMethodNames[i]))
+			writeUvarint(&sec1, uint64(vt.AllMethodSyms[i]))
 		}
 	}
 
@@ -313,16 +319,26 @@ func Open(data []byte) (*Reader, error) {
 		pkg.VTables = make([]VTableDesc, nVT)
 		for i := 0; i < nVT; i++ {
 			vt := VTableDesc{
-				Sym:         StrID(r1.readUvarint()),
-				ConcreteSym: StrID(r1.readUvarint()),
-				TypeHash:    r1.readUvarint(),
-				IfaceType:   TypeID(r1.readUvarint()),
+				Sym:          StrID(r1.readUvarint()),
+				ConcreteSym:  StrID(r1.readUvarint()),
+				ConcreteType: TypeID(r1.readUvarint()),
+				TypeHash:     r1.readUvarint(),
+				IfaceType:    TypeID(r1.readUvarint()),
 			}
 			nm := int(r1.readUvarint())
 			if nm > 0 {
 				vt.Methods = make([]StrID, nm)
 				for j := 0; j < nm; j++ {
 					vt.Methods[j] = StrID(r1.readUvarint())
+				}
+			}
+			nam := int(r1.readUvarint())
+			if nam > 0 {
+				vt.AllMethodNames = make([]StrID, nam)
+				vt.AllMethodSyms = make([]StrID, nam)
+				for j := 0; j < nam; j++ {
+					vt.AllMethodNames[j] = StrID(r1.readUvarint())
+					vt.AllMethodSyms[j] = StrID(r1.readUvarint())
 				}
 			}
 			pkg.VTables[i] = vt
@@ -405,7 +421,14 @@ func encodeBody(w *bytes.Buffer, b *FuncBody) {
 	for _, lv := range b.Locals {
 		writeUvarint(w, uint64(lv.Name))
 		writeUvarint(w, uint64(lv.Type))
-		writeBool(w, lv.IsParam)
+		var flags byte
+		if lv.IsParam {
+			flags |= 1
+		}
+		if lv.IsResult {
+			flags |= 2
+		}
+		w.WriteByte(flags)
 		writeBool(w, lv.Escapes)
 	}
 	encodeStmts(w, b.Stmts)
@@ -416,11 +439,15 @@ func decodeBody(r *byteReader) *FuncBody {
 	nLoc := int(r.readUvarint())
 	b.Locals = make([]LocalVar, nLoc)
 	for i := 0; i < nLoc; i++ {
+		name := StrID(r.readUvarint())
+		typ := TypeID(r.readUvarint())
+		flags := r.readByte()
 		b.Locals[i] = LocalVar{
-			Name:    StrID(r.readUvarint()),
-			Type:    TypeID(r.readUvarint()),
-			IsParam: r.readBool(),
-			Escapes: r.readBool(),
+			Name:     name,
+			Type:     typ,
+			IsParam:  (flags & 1) != 0,
+			IsResult: (flags & 2) != 0,
+			Escapes:  r.readBool(),
 		}
 	}
 	b.Stmts = decodeStmts(r)
@@ -433,6 +460,7 @@ func encodeStmts(w *bytes.Buffer, stmts []Stmt) {
 		s := &stmts[i]
 		w.WriteByte(byte(s.Kind))
 		writeVarint(w, int64(s.LocalIdx))
+		writeUvarint(w, uint64(s.Label))
 		encodeExpr(w, &s.Target)
 		encodeExpr(w, &s.Expr)
 		encodeExpr(w, &s.Cond)
@@ -453,6 +481,7 @@ func decodeStmts(r *byteReader) []Stmt {
 		out[i] = Stmt{
 			Kind:     StmtKind(r.readByte()),
 			LocalIdx: int32(r.readVarint()),
+			Label:    StrID(r.readUvarint()),
 			Target:   decodeExpr(r),
 			Expr:     decodeExpr(r),
 			Cond:     decodeExpr(r),

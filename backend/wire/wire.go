@@ -99,14 +99,21 @@ func Encode(unit *backend.Unit) []byte {
 		}
 	}
 
-	// 3b. Interface vtables.
+	// 3b. Interface vtables (+ unified RTTI concrete type metadata).
 	writeU32(&w, uint32(len(unit.VTables)))
 	for _, vt := range unit.VTables {
 		writeStr(&w, vt.Sym)
+		writeStr(&w, vt.ConcreteSym)
+		writeU32(&w, uint32(vt.ConcreteType))
 		writeI64(&w, int64(vt.TypeHash))
 		writeU32(&w, uint32(len(vt.Methods)))
 		for _, m := range vt.Methods {
 			writeStr(&w, m)
+		}
+		writeU32(&w, uint32(len(vt.AllMethodNames)))
+		for i := range vt.AllMethodNames {
+			writeStr(&w, vt.AllMethodNames[i])
+			writeStr(&w, vt.AllMethodSyms[i])
 		}
 	}
 

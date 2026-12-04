@@ -123,6 +123,58 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 	return res, nil
 }
 
+// CompileLL compiles textual LLVM IR (.ll) directly in-memory through our
+// LLVM 22 C++20 session (used for Plan 9 .s assembly translated by internal/plan9asm).
+func (b *Backend) CompileLL(llText string, opts backend.Options) (*backend.Result, error) {
+	if len(llText) == 0 {
+		return nil, fmt.Errorf("backend/llvm: empty LL text")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.sess == nil {
+		return nil, fmt.Errorf("backend/llvm: session already closed")
+	}
+	copts := C.llgo2_compile_opts{
+		opt_level:    C.uint8_t(opts.OptLevel),
+		emit_object:  boolU8(opts.EmitObject),
+		emit_ir:      boolU8(opts.EmitIR),
+		emit_bitcode: boolU8(opts.EmitBitcode),
+	}
+	var cres C.llgo2_compile_result
+	var cErr *C.char
+	cstr := C.CString(llText)
+	defer C.free(unsafe.Pointer(cstr))
+	rc := C.llgo2_compile_ll(
+		b.sess,
+		cstr,
+		C.size_t(len(llText)),
+		&copts,
+		&cres,
+		&cErr,
+	)
+	if rc != 0 {
+		msg := "LLVM LL compilation failed"
+		if cErr != nil {
+			msg = C.GoString(cErr)
+			C.llgo2_string_free(cErr)
+		}
+		return nil, fmt.Errorf("backend/llvm: %s", msg)
+	}
+	defer C.llgo2_result_free(&cres)
+
+	res := &backend.Result{}
+	if cres.obj_len > 0 && cres.obj_data != nil {
+		res.Object = C.GoBytes(unsafe.Pointer(cres.obj_data), C.int(cres.obj_len))
+	}
+	if cres.bc_len > 0 && cres.bc_data != nil {
+		res.Bitcode = C.GoBytes(unsafe.Pointer(cres.bc_data), C.int(cres.bc_len))
+	}
+	if cres.ir_len > 0 && cres.ir_text != nil {
+		res.IR = C.GoStringN(cres.ir_text, C.int(cres.ir_len))
+	}
+	return res, nil
+}
+
 // Close releases the underlying LLVM 22 session resources.
 func (b *Backend) Close() error {
 	b.mu.Lock()

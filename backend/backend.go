@@ -43,9 +43,13 @@ type GlobalDecl struct {
 
 // VTableDecl describes a concrete-to-interface method dispatch table.
 type VTableDecl struct {
-	Sym      string
-	TypeHash uint64
-	Methods  []string
+	Sym            string
+	ConcreteSym    string
+	ConcreteType   hir.TypeID
+	TypeHash       uint64
+	Methods        []string
+	AllMethodNames []string
+	AllMethodSyms  []string
 }
 
 // TypeGCInfo carries precomputed exact GC pointer metadata for a HIR type.
@@ -91,4 +95,10 @@ type Result struct {
 type Backend interface {
 	CompileUnit(unit *Unit, opts Options) (*Result, error)
 	Close() error
+}
+
+// LLCompiler is optionally implemented by Backends that can compile portable
+// textual LLVM IR (.ll) directly to machine code (used for Plan 9 .s assembly).
+type LLCompiler interface {
+	CompileLL(llText string, opts Options) (*Result, error)
 }

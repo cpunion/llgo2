@@ -12,6 +12,7 @@ import (
 
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/internal/gofront/syntax"
+	"github.com/xgo-dev/llgo2/internal/plan9asm"
 	"github.com/xgo-dev/llgo2/target"
 )
 
@@ -29,6 +30,7 @@ type PackageFiles struct {
 	IsStd      bool
 	GoVersion  string
 	Sources    []frontend.SourceFile
+	AsmFiles   []frontend.SourceFile
 	Imports    []string
 }
 
@@ -93,7 +95,9 @@ func NewLoader(mod *ModuleInfo, goroot string, spec *target.Spec, overlay map[st
 	tags[spec.GOARCH] = true
 	tags["llgo"] = true
 	tags["llgo2"] = true
-	tags["purego"] = true
+	if !plan9asm.ArchSupported(spec.GOARCH) {
+		tags["purego"] = true
+	}
 	tags["math_big_pure_go"] = true
 	if spec.GOOS == "darwin" || spec.GOOS == "linux" || spec.GOOS == "freebsd" {
 		tags["unix"] = true
@@ -194,6 +198,9 @@ func (l *Loader) resolveDir(impPath string) (dir string, isStd bool, err error) 
 }
 
 func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
+	if impPath == "runtime" {
+		return llgo2RuntimePackage(l.Target, l.Mod.GoVersion), nil
+	}
 	dir, isStd, err := l.resolveDir(impPath)
 	if err != nil {
 		return nil, err
@@ -202,21 +209,35 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 	if err != nil {
 		return nil, fmt.Errorf("driver: read package dir %s: %w", dir, err)
 	}
-	var names []string
+	var goNames, asmNames []string
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
 		}
 		name := e.Name()
-		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+		if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
 			continue
 		}
-		if !l.matchFilenameOSArch(name) {
-			continue
+		if strings.HasSuffix(name, ".go") {
+			if strings.HasSuffix(name, "_test.go") {
+				continue
+			}
+			if !l.matchFilenameOSArch(name) {
+				continue
+			}
+			goNames = append(goNames, name)
+		} else if strings.HasSuffix(name, ".s") && plan9asm.ArchSupported(l.Target.GOARCH) {
+			if strings.HasSuffix(name, "_test.s") {
+				continue
+			}
+			if !l.matchFilenameOSArch(name) {
+				continue
+			}
+			asmNames = append(asmNames, name)
 		}
-		names = append(names, name)
 	}
-	sort.Strings(names)
+	sort.Strings(goNames)
+	sort.Strings(asmNames)
 
 	pf := &PackageFiles{
 		ImportPath: impPath,
@@ -225,7 +246,7 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 		GoVersion:  l.Mod.GoVersion,
 	}
 	impSet := make(map[string]bool)
-	for _, name := range names {
+	for _, name := range goNames {
 		full := filepath.Join(dir, name)
 		var content string
 		if ov, ok := l.Overlay[full]; ok {
@@ -256,6 +277,23 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 			}
 		}
 	}
+	for _, name := range asmNames {
+		full := filepath.Join(dir, name)
+		var content string
+		if ov, ok := l.Overlay[full]; ok {
+			content = ov
+		} else {
+			data, err := os.ReadFile(full)
+			if err != nil {
+				return nil, err
+			}
+			content = string(data)
+		}
+		if !l.matchBuildConstraint(content) {
+			continue
+		}
+		pf.AsmFiles = append(pf.AsmFiles, frontend.SourceFile{Name: full, Src: content})
+	}
 	sort.Strings(pf.Imports)
 	if len(pf.Sources) == 0 {
 		return nil, fmt.Errorf("driver: no buildable Go source files in %s", dir)
@@ -265,9 +303,10 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 
 func (l *Loader) matchBuildConstraint(src string) bool {
 	sc := bufio.NewScanner(strings.NewReader(src))
+	var plusExprs []constraint.Expr
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
-		if strings.HasPrefix(line, "package ") {
+		if strings.HasPrefix(line, "package ") || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "TEXT ") || strings.HasPrefix(line, "DATA ") || strings.HasPrefix(line, "GLOBL ") {
 			break
 		}
 		if constraint.IsGoBuild(line) {
@@ -277,12 +316,22 @@ func (l *Loader) matchBuildConstraint(src string) bool {
 			}
 			return expr.Eval(func(tag string) bool { return l.Tags[tag] })
 		}
+		if constraint.IsPlusBuild(line) {
+			if expr, err := constraint.Parse(line); err == nil {
+				plusExprs = append(plusExprs, expr)
+			}
+		}
+	}
+	for _, expr := range plusExprs {
+		if !expr.Eval(func(tag string) bool { return l.Tags[tag] }) {
+			return false
+		}
 	}
 	return true
 }
 
 func (l *Loader) matchFilenameOSArch(name string) bool {
-	base := strings.TrimSuffix(name, ".go")
+	base := strings.TrimSuffix(name, filepath.Ext(name))
 	parts := strings.Split(base, "_")
 	if len(parts) < 2 {
 		return true
@@ -293,10 +342,10 @@ func (l *Loader) matchFilenameOSArch(name string) bool {
 		prev = parts[len(parts)-2]
 	}
 	if knownOS[prev] && knownArch[last] {
-		return prev == l.Target.GOOS && last == l.Target.GOARCH
+		return l.Tags[prev] && last == l.Target.GOARCH
 	}
 	if knownOS[last] {
-		return last == l.Target.GOOS
+		return l.Tags[last]
 	}
 	if knownArch[last] {
 		return last == l.Target.GOARCH

@@ -1,0 +1,757 @@
+package plan9asm
+
+import (
+	"bytes"
+	"fmt"
+	"go/constant"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/xgo-dev/llgo2/frontend"
+	"github.com/xgo-dev/llgo2/internal/gofront/types2"
+	"github.com/xgo-dev/llgo2/layout"
+	"github.com/xgo-dev/llgo2/target"
+)
+
+// ArchSupported reports whether internal/plan9asm supports translating Plan 9
+// assembly (.s) files for the given GOARCH.
+func ArchSupported(goarch string) bool {
+	switch goarch {
+	case "amd64", "386", "arm", "arm64", "wasm":
+		return true
+	default:
+		return false
+	}
+}
+
+// TranslatePackageAsm binds a Go package's types2 declarations and layout to a
+// Plan 9 assembly (.s) file and translates it directly into portable LLVM IR
+// text (.ll) with zero external dependencies and zero CGo.
+//
+// If the file contains no TEXT, DATA, or GLOBL directives (e.g. a pure comment
+// or guard stub), TranslatePackageAsm returns ("", nil).
+func TranslatePackageAsm(
+	pkgPath string,
+	cp *frontend.CheckedPackage,
+	depPkgs map[string]*types2.Package,
+	goSources []frontend.SourceFile,
+	sfile string,
+	src []byte,
+) (string, error) {
+	if cp == nil || cp.Pkg == nil || cp.Pkg.Scope() == nil {
+		return "", fmt.Errorf("plan9asm: %s: missing checked package", pkgPath)
+	}
+	if pkgPath == "" {
+		pkgPath = cp.Pkg.Path()
+	}
+	spec := cp.Target
+	if spec == nil {
+		return "", fmt.Errorf("plan9asm: %s: missing target spec", pkgPath)
+	}
+	arch, err := llgo2ArchFor(spec.GOARCH)
+	if err != nil {
+		return "", fmt.Errorf("plan9asm: %s: %w", pkgPath, err)
+	}
+
+	if spec.GOARCH == "amd64" {
+		src = append([]byte("#define GOAMD64_v1\n"), src...)
+	}
+
+	if bytes.Contains(src, []byte("const_")) {
+		src = expandTypes2Consts(src, cp.Pkg, depPkgs)
+	}
+	if bytes.Contains(src, []byte("go_asm.h")) {
+		src = expandTypes2AsmHeader(src, cp.Pkg, cp.Layout)
+	}
+
+	file, err := Parse(arch, string(src))
+	if err != nil {
+		// Go stdlib includes empty/comment-only .s marker files (e.g. internal/cpu/cpu.s)
+		// solely to allow //go:linkname without -complete. Skip those cleanly.
+		if strings.Contains(err.Error(), "no TEXT directive found") {
+			return "", nil
+		}
+		return "", fmt.Errorf("plan9asm: %s: parse %s: %w", pkgPath, sfile, err)
+	}
+	if len(file.Funcs) == 0 && len(file.Data) == 0 && len(file.Globl) == 0 {
+		return "", nil
+	}
+
+	resolve := llgo2ResolveSym(pkgPath)
+	// Filter out platform-specific unsupported functions if any.
+	keep := make([]Func, 0, len(file.Funcs))
+	for _, fn := range file.Funcs {
+		resolved := resolve(llgo2TextSymForResolution(fn.Sym))
+		if shouldKeepLLGo2Func(pkgPath, spec.GOOS, spec.GOARCH, resolved) {
+			keep = append(keep, fn)
+		}
+	}
+	file.Funcs = keep
+	if len(file.Funcs) == 0 && len(file.Data) == 0 && len(file.Globl) == 0 {
+		return "", nil
+	}
+
+	linknames := collectLinknames(cp, goSources)
+	manual := extraLLGo2AsmSigs(pkgPath, spec.GOARCH)
+	manualSig := func(resolved string) (FuncSig, bool) {
+		fs, ok := manual[resolved]
+		if ok && fs.Name == "" {
+			fs.Name = resolved
+		}
+		return fs, ok
+	}
+
+	sigs, err := buildTypes2SigsForAsmFile(pkgPath, cp, file, resolve, spec, linknames, manualSig)
+	if err != nil {
+		return "", fmt.Errorf("plan9asm: %s: sigs %s: %w", pkgPath, sfile, err)
+	}
+
+	ir, err := Translate(file, Options{
+		TargetTriple: spec.Triple,
+		ResolveSym:   resolve,
+		Sigs:         sigs,
+		Goarch:       spec.GOARCH,
+	})
+	if err != nil {
+		return "", fmt.Errorf("plan9asm: %s: translate %s: %w", pkgPath, sfile, err)
+	}
+	return ir, nil
+}
+
+var (
+	llgo2ABISuffixRe   = regexp.MustCompile(`<ABI[^>]*>$`)
+	llgo2ConstRefRe    = regexp.MustCompile(`\bconst_[A-Za-z0-9_]+\b`)
+	llgo2ConstPlusRe   = regexp.MustCompile(`([\pL\pN_∕·./]+)\+const_([A-Za-z0-9_]+)`)
+	llgo2AsmHeaderIdRe = regexp.MustCompile(`\b[A-Za-z_][A-Za-z0-9_]*\b`)
+)
+
+func llgo2StripABISuffix(sym string) string {
+	sym = llgo2ABISuffixRe.ReplaceAllString(sym, "")
+	return strings.TrimSuffix(sym, "<>")
+}
+
+func llgo2TextSymForResolution(sym string) string {
+	return llgo2ABISuffixRe.ReplaceAllString(sym, "")
+}
+
+func llgo2ArchFor(goarch string) (Arch, error) {
+	switch goarch {
+	case "amd64", "386":
+		return ArchAMD64, nil
+	case "arm":
+		return ArchARM, nil
+	case "arm64":
+		return ArchARM64, nil
+	case "wasm":
+		return ArchWASM, nil
+	default:
+		return "", fmt.Errorf("unsupported arch %q", goarch)
+	}
+}
+
+func llgo2ResolveSym(pkgPath string) func(string) string {
+	return func(sym string) string {
+		sym = llgo2StripABISuffix(sym)
+		if strings.HasPrefix(sym, "·") {
+			return pkgPath + "." + strings.TrimPrefix(sym, "·")
+		}
+		if !strings.Contains(sym, "·") && !strings.Contains(sym, ".") && !strings.Contains(sym, "/") {
+			return pkgPath + "." + sym
+		}
+		sym = strings.ReplaceAll(sym, "∕", "/")
+		return strings.ReplaceAll(sym, "·", ".")
+	}
+}
+
+func shouldKeepLLGo2Func(pkgPath, goos, goarch, resolved string) bool {
+	if pkgPath == "syscall" && goos == "linux" && (goarch == "arm64" || goarch == "amd64") && strings.HasSuffix(resolved, "rawVforkSyscall") {
+		return false
+	}
+	// runtime.memequal_varlen reads the compiler's hidden closure context register
+	// (R26 on arm64 / DX on amd64), which is only used by gc's generated eq algs.
+	if pkgPath == "internal/bytealg" && resolved == "runtime.memequal_varlen" {
+		return false
+	}
+	return true
+}
+
+func extraLLGo2AsmSigs(pkgPath, goarch string) map[string]FuncSig {
+	manual := map[string]FuncSig{
+		"runtime.memmove": {
+			Name: "__llgo2_memmove",
+			Args: []LLVMType{Ptr, Ptr, I64},
+			Ret:  Void,
+		},
+	}
+	if pkgPath == "internal/bytealg" {
+		switch goarch {
+		case "386":
+			manual["internal/bytealg.cmpbody"] = FuncSig{
+				Args:    []LLVMType{Ptr, I32, Ptr, I32, Ptr},
+				Ret:     Void,
+				ArgRegs: []Reg{SI, BX, DI, DX, AX},
+			}
+			manual["internal/bytealg.memeqbody"] = FuncSig{
+				Args:    []LLVMType{Ptr, Ptr, I32, Ptr},
+				Ret:     Void,
+				ArgRegs: []Reg{SI, DI, BX, AX},
+			}
+		case "arm":
+			manual["internal/bytealg.cmpbody"] = FuncSig{
+				Args:    []LLVMType{Ptr, I32, Ptr, I32, Ptr},
+				Ret:     Void,
+				ArgRegs: []Reg{"R2", "R0", "R3", "R1", "R7"},
+			}
+			manual["internal/bytealg.memeqbody"] = FuncSig{
+				Args:    []LLVMType{Ptr, Ptr, I32, Ptr},
+				Ret:     Void,
+				ArgRegs: []Reg{"R0", "R2", "R1", "R7"},
+			}
+			manual["internal/bytealg.countbytebody"] = FuncSig{
+				Args:    []LLVMType{Ptr, I32, LLVMType("i8"), Ptr},
+				Ret:     Void,
+				ArgRegs: []Reg{"R0", "R1", "R2", "R7"},
+			}
+			manual["internal/bytealg.indexbytebody"] = FuncSig{
+				Args:    []LLVMType{Ptr, I32, LLVMType("i8"), Ptr},
+				Ret:     Void,
+				ArgRegs: []Reg{"R0", "R1", "R2", "R5"},
+			}
+		case "arm64":
+			manual["internal/bytealg.cmpbody"] = FuncSig{Args: []LLVMType{Ptr, I64, Ptr, I64}, Ret: I64}
+			manual["internal/bytealg.memeqbody"] = FuncSig{Args: []LLVMType{Ptr, Ptr, I64}, Ret: I1}
+			manual["internal/bytealg.countbytebody"] = FuncSig{Args: []LLVMType{Ptr, I64, LLVMType("i8"), Ptr}, Ret: Void, ArgRegs: []Reg{"R0", "R2", "R1", "R8"}}
+			manual["internal/bytealg.indexbody"] = FuncSig{Args: []LLVMType{Ptr, I64, Ptr, I64, Ptr}, Ret: Void, ArgRegs: []Reg{"R0", "R1", "R2", "R3", "R9"}}
+			manual["internal/bytealg.indexbytebody"] = FuncSig{Args: []LLVMType{Ptr, LLVMType("i8"), I64, Ptr}, Ret: Void, ArgRegs: []Reg{"R0", "R1", "R2", "R8"}}
+		case "amd64":
+			manual["internal/bytealg.cmpbody"] = FuncSig{Args: []LLVMType{Ptr, Ptr, I64, I64}, Ret: I64, ArgRegs: []Reg{SI, DI, BX, DX}}
+			manual["internal/bytealg.countbody"] = FuncSig{Args: []LLVMType{Ptr, I64, LLVMType("i8"), Ptr}, Ret: Void, ArgRegs: []Reg{SI, BX, AX, Reg("R8")}}
+			manual["internal/bytealg.indexbody"] = FuncSig{Args: []LLVMType{Ptr, I64, Ptr, I64, Ptr, Ptr}, Ret: Void, ArgRegs: []Reg{DI, DX, Reg("R8"), AX, Reg("R10"), Reg("R11")}}
+			manual["internal/bytealg.indexbytebody"] = FuncSig{Args: []LLVMType{Ptr, I64, LLVMType("i8"), Ptr}, Ret: Void, ArgRegs: []Reg{SI, BX, AX, Reg("R8")}}
+			manual["internal/bytealg.memeqbody"] = FuncSig{Args: []LLVMType{Ptr, Ptr, I64}, Ret: I1, ArgRegs: []Reg{SI, DI, BX}}
+		}
+	}
+	return manual
+}
+
+func collectLinknames(cp *frontend.CheckedPackage, goSources []frontend.SourceFile) map[string]string {
+	m := make(map[string]string)
+	if cp != nil && cp.Meta != nil {
+		for fn, fm := range cp.Meta.FuncByObj {
+			if fm != nil && fm.Link != nil && fm.Link.Target != "" {
+				remote := strings.ReplaceAll(fm.Link.Target, "∕", "/")
+				remote = strings.ReplaceAll(remote, "·", ".")
+				m[remote] = fn.Name()
+			}
+		}
+	}
+	for _, sf := range goSources {
+		for _, line := range strings.Split(sf.Src, "\n") {
+			t := strings.TrimSpace(line)
+			if !strings.HasPrefix(t, "//go:linkname") {
+				continue
+			}
+			fields := strings.Fields(strings.TrimPrefix(t, "//"))
+			if len(fields) >= 3 && fields[0] == "go:linkname" {
+				local := fields[1]
+				remote := strings.ReplaceAll(fields[2], "∕", "/")
+				remote = strings.ReplaceAll(remote, "·", ".")
+				m[remote] = local
+			}
+		}
+	}
+	return m
+}
+
+func expandTypes2Consts(src []byte, pkgTypes *types2.Package, depPkgs map[string]*types2.Package) []byte {
+	if pkgTypes == nil || pkgTypes.Scope() == nil {
+		return src
+	}
+	typeByPath := map[string]*types2.Package{pkgTypes.Path(): pkgTypes}
+	for path, tp := range depPkgs {
+		if tp != nil && tp.Scope() != nil && typeByPath[path] == nil {
+			typeByPath[path] = tp
+		}
+	}
+	lookupConst := func(tp *types2.Package, name string) (string, bool) {
+		if tp == nil || tp.Scope() == nil || name == "" {
+			return "", false
+		}
+		obj := tp.Scope().Lookup(name)
+		c, ok := obj.(*types2.Const)
+		if !ok || c == nil || c.Val() == nil {
+			return "", false
+		}
+		switch c.Val().Kind() {
+		case constant.Int:
+			if i64, ok := constant.Int64Val(c.Val()); ok {
+				return strconv.FormatInt(i64, 10), true
+			}
+			if u64, ok := constant.Uint64Val(c.Val()); ok {
+				return strconv.FormatUint(u64, 10), true
+			}
+		case constant.String:
+			return strconv.Quote(constant.StringVal(c.Val())), true
+		}
+		return "", false
+	}
+
+	src = llgo2ConstPlusRe.ReplaceAllFunc(src, func(m []byte) []byte {
+		sub := llgo2ConstPlusRe.FindSubmatch(m)
+		if len(sub) != 3 {
+			return m
+		}
+		prefix := string(sub[1])
+		name := string(sub[2])
+		if i := strings.LastIndex(prefix, "/"); i >= 0 {
+			path := prefix[:i]
+			sym := prefix[i+1:]
+			if tp := typeByPath[path]; tp != nil {
+				if val, ok := lookupConst(tp, name); ok {
+					return []byte(path + "/" + sym + "+" + val)
+				}
+			}
+		}
+		if j := strings.LastIndex(prefix, "."); j >= 0 {
+			path := prefix[:j]
+			sym := prefix[j+1:]
+			if tp := typeByPath[path]; tp != nil {
+				if val, ok := lookupConst(tp, name); ok {
+					return []byte(path + "." + sym + "+" + val)
+				}
+			}
+		}
+		if val, ok := lookupConst(pkgTypes, name); ok {
+			return []byte(prefix + "+" + val)
+		}
+		return m
+	})
+
+	return llgo2ConstRefRe.ReplaceAllFunc(src, func(m []byte) []byte {
+		name := strings.TrimPrefix(string(m), "const_")
+		if val, ok := lookupConst(pkgTypes, name); ok {
+			return []byte(val)
+		}
+		return m
+	})
+}
+
+func expandTypes2AsmHeader(src []byte, pkgTypes *types2.Package, lay *layout.Context) []byte {
+	if pkgTypes == nil || pkgTypes.Scope() == nil || lay == nil {
+		return src
+	}
+	macros := make(map[string]string)
+	for _, name := range pkgTypes.Scope().Names() {
+		obj, ok := pkgTypes.Scope().Lookup(name).(*types2.TypeName)
+		if !ok {
+			continue
+		}
+		st, ok := obj.Type().Underlying().(*types2.Struct)
+		if !ok {
+			continue
+		}
+		tl := lay.Layout(obj.Type())
+		if tl == nil || tl.Size < 0 {
+			continue
+		}
+		macros[name+"__size"] = strconv.FormatInt(tl.Size, 10)
+		for i := 0; i < st.NumFields() && i < len(tl.Offsets); i++ {
+			field := st.Field(i)
+			if field.Name() == "_" || tl.Offsets[i] < 0 {
+				continue
+			}
+			macros[name+"_"+field.Name()] = strconv.FormatInt(tl.Offsets[i], 10)
+		}
+	}
+	if len(macros) == 0 {
+		return src
+	}
+	return llgo2AsmHeaderIdRe.ReplaceAllFunc(src, func(ident []byte) []byte {
+		if value, ok := macros[string(ident)]; ok {
+			return []byte(value)
+		}
+		return ident
+	})
+}
+
+type types2SigBuilder struct {
+	sigs      map[string]FuncSig
+	localSigs map[string]bool
+	scope     *types2.Scope
+	lay       *layout.Context
+	linknames map[string]string
+	pkgPath   string
+	resolve   func(sym string) string
+	spec      *target.Spec
+	manualSig func(string) (FuncSig, bool)
+}
+
+func buildTypes2SigsForAsmFile(
+	pkgPath string,
+	cp *frontend.CheckedPackage,
+	file *File,
+	resolve func(string) string,
+	spec *target.Spec,
+	linknames map[string]string,
+	manualSig func(string) (FuncSig, bool),
+) (map[string]FuncSig, error) {
+	b := &types2SigBuilder{
+		sigs:      make(map[string]FuncSig, len(file.Funcs)),
+		localSigs: make(map[string]bool),
+		scope:     cp.Pkg.Scope(),
+		lay:       cp.Layout,
+		linknames: linknames,
+		pkgPath:   pkgPath,
+		resolve:   resolve,
+		spec:      spec,
+		manualSig: manualSig,
+	}
+	if err := b.addDeclaredFuncSigs(file); err != nil {
+		return nil, err
+	}
+	if err := b.addReferencedFuncSigs(file); err != nil {
+		return nil, err
+	}
+	for resolved := range b.localSigs {
+		if _, ok := b.sigs[resolved]; !ok {
+			return nil, fmt.Errorf("missing signature for file-local assembly %q", resolved)
+		}
+	}
+	return b.sigs, nil
+}
+
+func (b *types2SigBuilder) addDeclaredFuncSigs(file *File) error {
+	for i := range file.Funcs {
+		textSym := file.Funcs[i].Sym
+		sym := llgo2StripABISuffix(textSym)
+		resolved := b.resolve(llgo2TextSymForResolution(textSym))
+		if b.manualSig != nil {
+			if ms, ok := b.manualSig(resolved); ok {
+				if ms.Name == "" {
+					ms.Name = resolved
+				}
+				b.sigs[resolved] = ms
+				continue
+			}
+		}
+
+		declName := ""
+		if strings.HasPrefix(resolved, b.pkgPath+".") {
+			declName = strings.TrimPrefix(resolved, b.pkgPath+".")
+		} else {
+			key := strings.ReplaceAll(sym, "∕", "/")
+			key = strings.ReplaceAll(key, "·", ".")
+			if local, ok := b.linknames[key]; ok {
+				declName = local
+			} else if !strings.ContainsRune(strings.TrimPrefix(sym, "·"), '·') {
+				declName = strings.TrimPrefix(sym, "·")
+			} else {
+				return fmt.Errorf("unsupported asm symbol %q (no go:linkname mapping)", sym)
+			}
+		}
+
+		obj := b.scope.Lookup(declName)
+		if obj == nil {
+			if strings.HasSuffix(textSym, "<>") {
+				b.localSigs[resolved] = true
+				continue
+			}
+			return fmt.Errorf("missing Go declaration for asm symbol %q (decl %q)", sym, declName)
+		}
+		fn, ok := obj.(*types2.Func)
+		if !ok {
+			return fmt.Errorf("asm symbol %q maps to non-func %T", sym, obj)
+		}
+		fs, err := types2FuncSigForDeclaredFunc(resolved, fn, b.spec, b.lay, true)
+		if err != nil {
+			return err
+		}
+		b.sigs[resolved] = fs
+	}
+	return nil
+}
+
+func (b *types2SigBuilder) addReferencedFuncSigs(file *File) error {
+	for _, fn := range file.Funcs {
+		callerResolved := b.resolve(llgo2TextSymForResolution(fn.Sym))
+		callerSig, hasCallerSig := b.sigs[callerResolved]
+		for _, ins := range fn.Instrs {
+			base, tailJump, ok := llgo2ReferencedFunc(ins)
+			if !ok {
+				continue
+			}
+			if err := b.addGoDeclSig(base); err != nil {
+				return err
+			}
+			targetResolved := b.resolve(base)
+			if _, ok := b.sigs[targetResolved]; ok {
+				continue
+			}
+			if tailJump && hasCallerSig {
+				fs := callerSig
+				fs.Name = targetResolved
+				b.sigs[targetResolved] = fs
+			}
+		}
+	}
+	return nil
+}
+
+func (b *types2SigBuilder) addGoDeclSig(sym string) error {
+	sym = llgo2StripABISuffix(sym)
+	resolved := b.resolve(sym)
+	if resolved == "" {
+		return nil
+	}
+	if _, ok := b.sigs[resolved]; ok {
+		return nil
+	}
+	if b.manualSig != nil {
+		if ms, ok := b.manualSig(resolved); ok {
+			if ms.Name == "" {
+				ms.Name = resolved
+			}
+			b.sigs[resolved] = ms
+			return nil
+		}
+	}
+	declName := ""
+	remoteKey := strings.ReplaceAll(strings.ReplaceAll(sym, "∕", "/"), "·", ".")
+	if local, ok := b.linknames[remoteKey]; ok {
+		declName = local
+	} else if strings.HasPrefix(resolved, b.pkgPath+".") {
+		declName = strings.TrimPrefix(resolved, b.pkgPath+".")
+	} else if strings.HasPrefix(sym, "·") {
+		declName = strings.TrimPrefix(sym, "·")
+	}
+	if declName == "" {
+		return nil
+	}
+	obj := b.scope.Lookup(declName)
+	fn, ok := obj.(*types2.Func)
+	if !ok {
+		return nil
+	}
+	fs, err := types2FuncSigForDeclaredFunc(resolved, fn, b.spec, b.lay, false)
+	if err != nil {
+		return err
+	}
+	b.sigs[resolved] = fs
+	return nil
+}
+
+func llgo2ReferencedFunc(ins Instr) (base string, tailJump bool, ok bool) {
+	switch string(ins.Op) {
+	case "JMP", "B":
+		tailJump = true
+	case "CALL", "CALLNORESUME", "WASMCALL", "BL":
+	default:
+		return "", false, false
+	}
+	if len(ins.Args) != 1 || ins.Args[0].Kind != OpSym {
+		return "", false, false
+	}
+	s := strings.TrimSpace(ins.Args[0].Sym)
+	if !strings.HasSuffix(s, "(SB)") {
+		return "", false, false
+	}
+	s = strings.TrimSuffix(s, "(SB)")
+	if sep := strings.LastIndexAny(s, "+-"); sep > 0 && sep < len(s)-1 {
+		if n, err := strconv.ParseInt(strings.TrimSpace(s[sep:]), 0, 64); err == nil {
+			if n != 0 {
+				return "", false, false
+			}
+			s = strings.TrimSpace(s[:sep])
+		}
+	}
+	if s == "" {
+		return "", false, false
+	}
+	return s, tailJump, true
+}
+
+func types2FuncSigForDeclaredFunc(name string, fn *types2.Func, spec *target.Spec, lay *layout.Context, withFrame bool) (FuncSig, error) {
+	sig, ok := fn.Type().(*types2.Signature)
+	if !ok {
+		return FuncSig{}, fmt.Errorf("non-signature func %s", fn.FullName())
+	}
+	if sig.Recv() != nil {
+		return FuncSig{}, fmt.Errorf("methods in asm not supported: %s", fn.FullName())
+	}
+	if sig.Variadic() {
+		return FuncSig{}, fmt.Errorf("variadic asm not supported: %s", fn.FullName())
+	}
+	word := int64(spec.GoWordSize)
+	if withFrame {
+		args, frameParams, nextOff, err := types2LLVMArgsAndSlots(sig.Params(), spec, lay, 0, false)
+		if err != nil {
+			return FuncSig{}, fmt.Errorf("%s: %w", fn.FullName(), err)
+		}
+		nextOff = alignOff(nextOff, word)
+		retTys, frameResults, _, err := types2LLVMArgsAndSlots(sig.Results(), spec, lay, nextOff, true)
+		if err != nil {
+			return FuncSig{}, fmt.Errorf("%s: %w", fn.FullName(), err)
+		}
+		return FuncSig{Name: name, Args: args, Ret: tupleRetType(retTys), Frame: FrameLayout{Params: frameParams, Results: frameResults}}, nil
+	}
+	args, _, _, err := types2LLVMArgsAndSlots(sig.Params(), spec, lay, 0, false)
+	if err != nil {
+		return FuncSig{}, fmt.Errorf("%s: %w", fn.FullName(), err)
+	}
+	retTys, _, _, err := types2LLVMArgsAndSlots(sig.Results(), spec, lay, 0, false)
+	if err != nil {
+		return FuncSig{}, fmt.Errorf("%s: %w", fn.FullName(), err)
+	}
+	return FuncSig{Name: name, Args: args, Ret: tupleRetType(retTys)}, nil
+}
+
+func tupleRetType(ts []LLVMType) LLVMType {
+	switch len(ts) {
+	case 0:
+		return Void
+	case 1:
+		return ts[0]
+	default:
+		parts := make([]string, len(ts))
+		for i, t := range ts {
+			parts[i] = string(t)
+		}
+		return LLVMType("{ " + strings.Join(parts, ", ") + " }")
+	}
+}
+
+type framePart struct {
+	Offset int64
+	Type   LLVMType
+	Field  int
+}
+
+func types2FrameParts(t types2.Type, spec *target.Spec) ([]framePart, bool) {
+	word := int64(spec.GoWordSize)
+	wordTy := I64
+	if word == 4 {
+		wordTy = I32
+	}
+	switch u := types2.Unalias(t).Underlying().(type) {
+	case *types2.Basic:
+		if u.Kind() == types2.String {
+			return []framePart{{Offset: 0, Type: Ptr, Field: 0}, {Offset: word, Type: wordTy, Field: 1}}, true
+		}
+	case *types2.Slice:
+		return []framePart{{Offset: 0, Type: Ptr, Field: 0}, {Offset: word, Type: wordTy, Field: 1}, {Offset: 2 * word, Type: wordTy, Field: 2}}, true
+	case *types2.Interface:
+		return []framePart{{Offset: 0, Type: Ptr, Field: 0}, {Offset: word, Type: Ptr, Field: 1}}, true
+	}
+	return nil, false
+}
+
+func types2LLVMType(t types2.Type, spec *target.Spec) (LLVMType, error) {
+	word := spec.GoWordSize
+	t = types2.Unalias(t)
+	switch tt := t.(type) {
+	case *types2.Basic:
+		switch tt.Kind() {
+		case types2.Bool:
+			return I1, nil
+		case types2.UnsafePointer:
+			return Ptr, nil
+		case types2.Int8, types2.Uint8:
+			return LLVMType("i8"), nil
+		case types2.Int16, types2.Uint16:
+			return LLVMType("i16"), nil
+		case types2.Int32, types2.Uint32:
+			return I32, nil
+		case types2.Int64, types2.Uint64:
+			return I64, nil
+		case types2.Int, types2.Uint, types2.Uintptr:
+			if word == 8 {
+				return I64, nil
+			}
+			return I32, nil
+		case types2.Float32:
+			return LLVMType("float"), nil
+		case types2.Float64:
+			return LLVMType("double"), nil
+		case types2.String:
+			if word == 8 {
+				return LLVMType("{ ptr, i64 }"), nil
+			}
+			return LLVMType("{ ptr, i32 }"), nil
+		default:
+			return "", fmt.Errorf("unsupported basic type %s", tt.String())
+		}
+	case *types2.Pointer, *types2.Signature, *types2.Map, *types2.Chan:
+		return Ptr, nil
+	case *types2.Slice:
+		if word == 8 {
+			return LLVMType("{ ptr, i64, i64 }"), nil
+		}
+		return LLVMType("{ ptr, i32, i32 }"), nil
+	case *types2.Interface:
+		return LLVMType("{ ptr, ptr }"), nil
+	case *types2.Struct:
+		if tt.NumFields() == 0 {
+			return LLVMType("[0 x i8]"), nil
+		}
+		return "", fmt.Errorf("unsupported struct type %s", tt.String())
+	case *types2.Named:
+		return types2LLVMType(tt.Underlying(), spec)
+	default:
+		return "", fmt.Errorf("unsupported type %s", t.String())
+	}
+}
+
+func types2LLVMArgsAndSlots(tup *types2.Tuple, spec *target.Spec, lay *layout.Context, startOff int64, flattenAgg bool) (args []LLVMType, slots []FrameSlot, nextOff int64, err error) {
+	if tup == nil || tup.Len() == 0 {
+		return nil, nil, startOff, nil
+	}
+	off := startOff
+	argIdx := 0
+	for i := 0; i < tup.Len(); i++ {
+		t := tup.At(i).Type()
+		tl := lay.Layout(t)
+		off = alignOff(off, tl.Align)
+		if parts, ok := types2FrameParts(t, spec); ok {
+			if flattenAgg {
+				for _, p := range parts {
+					args = append(args, p.Type)
+					slots = append(slots, FrameSlot{Offset: off + p.Offset, Type: p.Type, Index: argIdx, Field: -1})
+					argIdx++
+				}
+			} else {
+				ty, e := types2LLVMType(t, spec)
+				if e != nil {
+					return nil, nil, 0, e
+				}
+				args = append(args, ty)
+				for _, p := range parts {
+					slots = append(slots, FrameSlot{Offset: off + p.Offset, Type: p.Type, Index: argIdx, Field: p.Field})
+				}
+				argIdx++
+			}
+			off += tl.Size
+			continue
+		}
+		ty, e := types2LLVMType(t, spec)
+		if e != nil {
+			return nil, nil, 0, e
+		}
+		args = append(args, ty)
+		slots = append(slots, FrameSlot{Offset: off, Type: ty, Index: argIdx, Field: -1})
+		argIdx++
+		off += tl.Size
+	}
+	return args, slots, off, nil
+}
+
+func alignOff(off, a int64) int64 {
+	if a <= 1 {
+		return off
+	}
+	m := off % a
+	if m == 0 {
+		return off
+	}
+	return off + (a - m)
+}

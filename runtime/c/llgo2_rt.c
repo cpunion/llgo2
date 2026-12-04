@@ -9,8 +9,12 @@
 #if !defined(__wasm__) && !defined(LLGO2_BAREMETAL)
 #define LLGO2_HAS_PTHREAD 1
 #include <pthread.h>
+#include <setjmp.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 #define LLGO2_TLS _Thread_local
 #else
 #define LLGO2_HAS_PTHREAD 0
@@ -1125,4 +1129,366 @@ bool __llgo2_chan_try_recv_nb(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
     }
     SCHED_UNLOCK();
     return false;
+}
+
+// ============================================================================
+// M7: copy, clear, append-spread, map iterators, panic/recover, & RTTI helpers
+// ============================================================================
+
+void __llgo2_slice_append_slice(llgo2_slice* dst, const void* src_ptr, int64_t src_len, int64_t elem_size) {
+    if (!dst || src_len <= 0 || !src_ptr) return;
+    if (elem_size <= 0) elem_size = 1;
+    int64_t old_len = dst->len;
+    int64_t new_len = old_len + src_len;
+    __llgo2_slice_grow(dst, elem_size, new_len);
+    memcpy((uint8_t*)dst->data + (size_t)(old_len * elem_size), src_ptr, (size_t)(src_len * elem_size));
+}
+
+int64_t __llgo2_copy(void* dst_ptr, int64_t dst_len, const void* src_ptr, int64_t src_len, int64_t elem_size) {
+    int64_t n = dst_len < src_len ? dst_len : src_len;
+    if (n <= 0 || !dst_ptr || !src_ptr) return 0;
+    if (elem_size <= 0) elem_size = 1;
+    memmove(dst_ptr, src_ptr, (size_t)(n * elem_size));
+    return n;
+}
+
+void __llgo2_slice_clear(void* ptr, int64_t len, int64_t elem_size) {
+    if (!ptr || len <= 0) return;
+    if (elem_size <= 0) elem_size = 1;
+    memset(ptr, 0, (size_t)(len * elem_size));
+}
+
+void __llgo2_map_clear(void* mp) {
+    llgo2_map* m = (llgo2_map*)mp;
+    if (!m || !m->entries) return;
+    for (int64_t i = 0; i < m->cap; i++) {
+        m->entries[i].state = 0;
+    }
+    m->len = 0;
+}
+
+typedef struct {
+    llgo2_map* m;
+    int64_t    idx;
+} llgo2_map_iter;
+
+void* __llgo2_map_iter_init(void* mp) {
+    llgo2_map_iter* it = (llgo2_map_iter*)calloc(1, sizeof(llgo2_map_iter));
+    it->m = (llgo2_map*)mp;
+    it->idx = 0;
+    return it;
+}
+
+bool __llgo2_map_iter_next_int(void* itp, int64_t* out_key, void* out_val, int64_t val_size) {
+    llgo2_map_iter* it = (llgo2_map_iter*)itp;
+    if (!it || !it->m) return false;
+    while (it->idx < it->m->cap) {
+        llgo2_map_entry* e = &it->m->entries[it->idx++];
+        if (e->state == 1) {
+            if (out_key) *out_key = e->ikey;
+            if (out_val && e->val_ptr && val_size > 0) memcpy(out_val, e->val_ptr, (size_t)val_size);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool __llgo2_map_iter_next_str(void* itp, llgo2_string* out_key, void* out_val, int64_t val_size) {
+    llgo2_map_iter* it = (llgo2_map_iter*)itp;
+    if (!it || !it->m) return false;
+    while (it->idx < it->m->cap) {
+        llgo2_map_entry* e = &it->m->entries[it->idx++];
+        if (e->state == 1) {
+            if (out_key) {
+                out_key->data = e->skey_ptr;
+                out_key->len = e->skey_len;
+            }
+            if (out_val && e->val_ptr && val_size > 0) memcpy(out_val, e->val_ptr, (size_t)val_size);
+            return true;
+        }
+    }
+    return false;
+}
+
+// --- Unified RTTI (%llgo2.rtype, Go 1.27 internal/abi.Type + abi.PtrType binary-compatible!) ---
+
+typedef struct {
+    const char* name;
+    int64_t     name_len;
+    void*       fn;
+} llgo2_rmethod;
+
+typedef struct llgo2_rtype {
+    int64_t              size;        // 0:  abi.Type.Size_
+    int64_t              ptrdata;     // 8:  abi.Type.PtrBytes
+    uint32_t             hash32;      // 16: abi.Type.Hash
+    uint8_t              tflag;       // 20: abi.Type.TFlag
+    uint8_t              align;       // 21: abi.Type.Align_
+    uint8_t              field_align; // 22: abi.Type.FieldAlign_
+    uint8_t              kind;        // 23: abi.Type.Kind_ (Go abi.Kind: String=24, Pointer=22, Interface=20, ...)
+    void*                eq_fn;       // 24: abi.Type.Equal.code
+    void*                eq_env;      // 32: abi.Type.Equal.env
+    void*                gcdata;      // 40: abi.Type.GCData
+    int32_t              str_off;     // 48: abi.Type.Str
+    int32_t              ptr_to_this; // 52: abi.Type.PtrToThis
+    struct llgo2_rtype*  elem;        // 56: abi.PtrType.Elem
+    int64_t              hash;        // 64: llgo2 64-bit collision-free hash
+    const char*          name;        // 72: llgo2 type name
+    int64_t              name_len;    // 80: llgo2 type name len
+    const llgo2_rmethod* methods;     // 88: concrete method table
+    int64_t              num_methods; // 96: number of methods
+} llgo2_rtype;
+
+typedef struct {
+    void* vtable;
+    void* data;
+} llgo2_iface;
+
+bool __llgo2_iface_assert(const llgo2_rtype* rt, void* data, const char** req_names, const int64_t* req_lens, int64_t num_req, llgo2_iface* out) {
+    if (!rt) return false;
+    if (num_req == 0) {
+        out->vtable = (void*)rt;
+        out->data = data;
+        return true;
+    }
+    void** vt = (void**)calloc((size_t)(num_req + 1), sizeof(void*));
+    vt[0] = (void*)rt;
+    for (int64_t i = 0; i < num_req; i++) {
+        void* found = NULL;
+        for (int64_t j = 0; j < rt->num_methods; j++) {
+            if (rt->methods[j].name_len == req_lens[i] &&
+                memcmp(rt->methods[j].name, req_names[i], (size_t)req_lens[i]) == 0) {
+                found = rt->methods[j].fn;
+                break;
+            }
+        }
+        if (!found) {
+            free(vt);
+            return false;
+        }
+        vt[i + 1] = found;
+    }
+    out->vtable = vt;
+    out->data = data;
+    return true;
+}
+
+int64_t __llgo2_rtype_kind(void* vtable) {
+    if (!vtable) return 0;
+    llgo2_rtype* rt = (llgo2_rtype*)vtable;
+    return (int64_t)rt->kind;
+}
+
+int64_t __llgo2_rtype_size(void* vtable) {
+    if (!vtable) return 0;
+    llgo2_rtype* rt = (llgo2_rtype*)vtable;
+    return rt->size;
+}
+
+llgo2_string __llgo2_rtype_name(void* vtable) {
+    llgo2_string empty = { "", 0 };
+    if (!vtable) return empty;
+    llgo2_rtype* rt = (llgo2_rtype*)vtable;
+    if (!rt->name) return empty;
+    llgo2_string out = { rt->name, rt->name_len };
+    return out;
+}
+
+// --- Real panic / recover unwinding with setjmp/longjmp defer frames ---
+
+typedef struct llgo2_panic_frame {
+    struct llgo2_panic_frame* prev;
+    llgo2_iface               val;
+    uint8_t                   panicking;
+    uint8_t                   recovered;
+    uint8_t                   _pad[6];
+#if LLGO2_HAS_PTHREAD
+    jmp_buf                   jbuf;
+#endif
+} llgo2_panic_frame;
+
+static LLGO2_TLS llgo2_panic_frame* tls_panic_top = NULL;
+
+void* __llgo2_panic_push(void* raw_frame) {
+    llgo2_panic_frame* f = (llgo2_panic_frame*)raw_frame;
+    memset(f, 0, sizeof(llgo2_panic_frame));
+    f->prev = tls_panic_top;
+    tls_panic_top = f;
+#if LLGO2_HAS_PTHREAD
+    return (void*)&f->jbuf;
+#else
+    return raw_frame;
+#endif
+}
+
+void __llgo2_panic_pop(void* raw_frame) {
+    llgo2_panic_frame* f = (llgo2_panic_frame*)raw_frame;
+    if (tls_panic_top == f) {
+        tls_panic_top = f->prev;
+    }
+}
+
+void __llgo2_panic_throw(void* vtable, void* data) {
+    llgo2_panic_frame* f = tls_panic_top;
+    if (!f) {
+        if (vtable && data) {
+            llgo2_rtype* rt = (llgo2_rtype*)vtable;
+            if (rt->kind == 24) { // Go abi.String
+                llgo2_string* s = (llgo2_string*)data;
+                fprintf(stderr, "panic: %.*s\n", (int)s->len, s->data ? s->data : "");
+                abort();
+            } else if (rt->name) {
+                fprintf(stderr, "panic: (%.*s)\n", (int)rt->name_len, rt->name);
+                abort();
+            }
+        }
+        fprintf(stderr, "panic: uncaught runtime panic\n");
+        abort();
+    }
+    f->val.vtable = vtable;
+    f->val.data = data;
+    f->panicking = 1;
+    f->recovered = 0;
+#if LLGO2_HAS_PTHREAD
+    longjmp(f->jbuf, 1);
+#else
+    fprintf(stderr, "panic: uncaught runtime panic\n");
+    abort();
+#endif
+}
+
+void __llgo2_panic_finish(void* raw_frame) {
+    llgo2_panic_frame* f = (llgo2_panic_frame*)raw_frame;
+    bool rethrow = (f->panicking && !f->recovered);
+    llgo2_iface v = f->val;
+    if (tls_panic_top == f) {
+        tls_panic_top = f->prev;
+    }
+    if (rethrow) {
+        __llgo2_panic_throw(v.vtable, v.data);
+    }
+}
+
+void __llgo2_recover(llgo2_iface* out) {
+    out->vtable = NULL;
+    out->data = NULL;
+    llgo2_panic_frame* f = tls_panic_top;
+    if (f && f->panicking && !f->recovered) {
+        f->recovered = 1;
+        *out = f->val;
+    }
+}
+
+// --- Runtime bridges for GOROOT stdlib / Plan 9 assembly ---
+
+bool __llgo2_memequal(const void* a, const void* b, int64_t size) {
+    if (size <= 0 || a == b) return true;
+    return memcmp(a, b, (size_t)size) == 0;
+}
+
+void __llgo2_memmove(void* dst, const void* src, int64_t size) {
+    if (size > 0 && dst && src) memmove(dst, src, (size_t)size);
+}
+
+int32_t __llgo2_sysctl_i32(const char* name, int64_t nlen, int32_t* out_val) {
+    if (out_val) *out_val = 0;
+#ifdef __APPLE__
+    if (!name || nlen <= 0) return -1;
+    char buf[128];
+    size_t copy_len = (size_t)nlen;
+    if (copy_len >= sizeof(buf)) copy_len = sizeof(buf) - 1;
+    memcpy(buf, name, copy_len);
+    buf[copy_len] = '\0';
+    int32_t v = 0;
+    size_t vsz = sizeof(v);
+    if (sysctlbyname(buf, &v, &vsz, NULL, 0) != 0) return -1;
+    if (out_val) *out_val = v;
+    return 0;
+#else
+    (void)name; (void)nlen;
+    return -1;
+#endif
+}
+
+int32_t __llgo2_sysctl_bytes(const char* name, int64_t nlen, void* out, int64_t out_len) {
+#ifdef __APPLE__
+    if (!name || nlen <= 0 || !out || out_len <= 0) return -1;
+    char buf[128];
+    size_t copy_len = (size_t)nlen;
+    if (copy_len >= sizeof(buf)) copy_len = sizeof(buf) - 1;
+    memcpy(buf, name, copy_len);
+    buf[copy_len] = '\0';
+    size_t osz = (size_t)out_len;
+    if (sysctlbyname(buf, out, &osz, NULL, 0) != 0) return -1;
+    return 0;
+#else
+    (void)name; (void)nlen; (void)out; (void)out_len;
+    return -1;
+#endif
+}
+
+void __llgo2_make_nozero(llgo2_slice* out, int64_t n) {
+    if (n < 0) n = 0;
+    out->data = (n > 0) ? __llgo2_alloc_gc(n, 0, 0) : NULL;
+    out->len = n;
+    out->cap = n;
+}
+
+void __llgo2_bytes_to_str(llgo2_string* out, const void* ptr, int64_t len) {
+    if (!ptr || len <= 0) {
+        out->data = "";
+        out->len = 0;
+        return;
+    }
+    char* buf = (char*)__llgo2_alloc_gc(len + 1, 0, 0);
+    memcpy(buf, ptr, (size_t)len);
+    buf[len] = '\0';
+    out->data = buf;
+    out->len = len;
+}
+
+void __llgo2_str_to_bytes(llgo2_slice* out, const void* ptr, int64_t len) {
+    if (!ptr || len <= 0) {
+        out->data = NULL;
+        out->len = 0;
+        out->cap = 0;
+        return;
+    }
+    char* buf = (char*)__llgo2_alloc_gc(len, 0, 0);
+    memcpy(buf, ptr, (size_t)len);
+    out->data = buf;
+    out->len = len;
+    out->cap = len;
+}
+
+void __llgo2_rune_to_str(llgo2_string* out, int64_t r) {
+    if (r < 0 || r > 0x10FFFF || (r >= 0xD800 && r <= 0xDFFF)) {
+        r = 0xFFFD;
+    }
+    uint8_t tmp[4];
+    int64_t n = 0;
+    if (r < 0x80) {
+        tmp[0] = (uint8_t)r;
+        n = 1;
+    } else if (r < 0x800) {
+        tmp[0] = (uint8_t)(0xC0 | (r >> 6));
+        tmp[1] = (uint8_t)(0x80 | (r & 0x3F));
+        n = 2;
+    } else if (r < 0x10000) {
+        tmp[0] = (uint8_t)(0xE0 | (r >> 12));
+        tmp[1] = (uint8_t)(0x80 | ((r >> 6) & 0x3F));
+        tmp[2] = (uint8_t)(0x80 | (r & 0x3F));
+        n = 3;
+    } else {
+        tmp[0] = (uint8_t)(0xF0 | (r >> 18));
+        tmp[1] = (uint8_t)(0x80 | ((r >> 12) & 0x3F));
+        tmp[2] = (uint8_t)(0x80 | ((r >> 6) & 0x3F));
+        tmp[3] = (uint8_t)(0x80 | (r & 0x3F));
+        n = 4;
+    }
+    char* buf = (char*)__llgo2_alloc_gc(n + 1, 0, 0);
+    memcpy(buf, tmp, (size_t)n);
+    buf[n] = '\0';
+    out->data = buf;
+    out->len = n;
 }

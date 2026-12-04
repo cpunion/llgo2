@@ -46,6 +46,14 @@ int llgo2_compile_unit(llgo2_session* sess,
                        llgo2_compile_result* out,
                        char** err_out);
 
+// Compiles a textual LLVM IR (.ll) module (such as translated Plan 9 assembly)
+// directly into an object file / bitcode using the same LLVM 22 session.
+int llgo2_compile_ll(llgo2_session* sess,
+                     const char* ll_text, size_t ll_len,
+                     const llgo2_compile_opts* opts,
+                     llgo2_compile_result* out,
+                     char** err_out);
+
 void llgo2_result_free(llgo2_compile_result* res);
 void llgo2_string_free(char* s);
 
