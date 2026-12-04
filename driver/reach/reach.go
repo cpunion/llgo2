@@ -176,6 +176,8 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 	}
 
 	funcBySym := make(map[string]funcKey)
+	stubOwner := make(map[string]string)
+	localFuncBySym := make(map[string]map[string]hir.FuncID, len(readers))
 	globalOwner := make(map[string]string)
 	initFuncByPkg := make(map[string]hir.FuncID)
 
@@ -184,16 +186,25 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 			continue
 		}
 		rep.InitPure[pkgPath] = IsInitPure(r)
+		lmap := make(map[string]hir.FuncID, len(r.Pkg.Funcs))
 		for i := range r.Pkg.Funcs {
 			fs := &r.Pkg.Funcs[i]
 			sym := r.Pkg.Str(fs.Sym)
 			if sym != "" {
-				funcBySym[sym] = funcKey{pkg: pkgPath, fid: fs.ID}
+				if (fs.Flags & hir.FlagHasBody) != 0 {
+					lmap[sym] = fs.ID
+					if _, exists := funcBySym[sym]; !exists || strings.HasPrefix(sym, pkgPath+".") {
+						funcBySym[sym] = funcKey{pkg: pkgPath, fid: fs.ID}
+					}
+				} else if _, exists := stubOwner[sym]; !exists {
+					stubOwner[sym] = pkgPath
+				}
 			}
 			if r.Pkg.HasInit && (sym == pkgPath+".init" || r.Pkg.Str(fs.Name) == "init") {
 				initFuncByPkg[pkgPath] = fs.ID
 			}
 		}
+		localFuncBySym[pkgPath] = lmap
 		for i := range r.Pkg.Globals {
 			g := &r.Pkg.Globals[i]
 			if !g.Extern {
@@ -216,6 +227,17 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 		queue = append(queue, fk)
 	}
 
+	// Track reachable vtables so if dynamic iface assert / reflect turns true mid-BFS,
+	// we also enqueue AllMethodSyms of already-seen vtables.
+	type vtRef struct {
+		pkg string
+		idx int
+	}
+	var seenVTs []vtRef
+	vtSeenMap := make(map[vtRef]bool)
+	enqueuedAllMethods := make(map[vtRef]bool)
+	var enqueueAllVTMethods func(vr vtRef)
+
 	var markPkgReachable func(pkgPath string)
 	markPkgReachable = func(pkgPath string) {
 		if pkgPath == "" || rep.ReachablePkgs[pkgPath] {
@@ -223,7 +245,12 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 		}
 		rep.ReachablePkgs[pkgPath] = true
 		if pkgPath == "reflect" || pkgPath == "internal/reflectlite" {
-			rep.UsesReflect = true
+			if !rep.UsesReflect {
+				rep.UsesReflect = true
+				for _, vr := range seenVTs {
+					enqueueAllVTMethods(vr)
+				}
+			}
 		}
 		if r := readers[pkgPath]; r != nil && r.Pkg != nil && r.Pkg.HasInit {
 			rep.ReachableInits[pkgPath] = true
@@ -289,17 +316,22 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 		}
 	}
 
-	// Track reachable vtables so if dynamic iface assert / reflect turns true mid-BFS,
-	// we also enqueue AllMethodSyms of already-seen vtables.
-	type vtRef struct {
-		pkg string
-		idx int
+	enqueueSymForPkg := func(curPkg, sym string) {
+		if sym == "" {
+			return
+		}
+		if fid, ok := localFuncBySym[curPkg][sym]; ok {
+			markPkgReachable(curPkg)
+			enqueueFunc(funcKey{pkg: curPkg, fid: fid})
+			return
+		}
+		if fk, ok := funcBySym[sym]; ok {
+			markPkgReachable(fk.pkg)
+			enqueueFunc(fk)
+		}
 	}
-	var seenVTs []vtRef
-	vtSeenMap := make(map[vtRef]bool)
-	enqueuedAllMethods := make(map[vtRef]bool)
 
-	enqueueAllVTMethods := func(vr vtRef) {
+	enqueueAllVTMethods = func(vr vtRef) {
 		if enqueuedAllMethods[vr] {
 			return
 		}
@@ -310,11 +342,7 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 		}
 		vt := &r.Pkg.VTables[vr.idx]
 		for _, ms := range vt.AllMethodSyms {
-			sym := r.Pkg.Str(ms)
-			if fk, ok := funcBySym[sym]; ok {
-				markPkgReachable(fk.pkg)
-				enqueueFunc(fk)
-			}
+			enqueueSymForPkg(vr.pkg, r.Pkg.Str(ms))
 		}
 	}
 
@@ -345,6 +373,8 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 			if fk, ok := funcBySym[sym]; ok {
 				markPkgReachable(fk.pkg)
 				enqueueFunc(fk)
+			} else if owner, ok := stubOwner[sym]; ok {
+				markPkgReachable(owner)
 			} else if owner := inferPkgOwner(sym, readers); owner != "" {
 				markPkgReachable(owner)
 			}
@@ -379,11 +409,7 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 				}
 				vt := &r.Pkg.VTables[idx]
 				for _, ms := range vt.Methods {
-					sym := r.Pkg.Str(ms)
-					if fk, ok := funcBySym[sym]; ok {
-						markPkgReachable(fk.pkg)
-						enqueueFunc(fk)
-					}
+					enqueueSymForPkg(pkgPath, r.Pkg.Str(ms))
 				}
 				if rep.NeedsAllMethodTables() {
 					enqueueAllVTMethods(vr)
@@ -431,6 +457,15 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 		}
 		fs := &r.Pkg.Funcs[fk.fid]
 		if (fs.Flags & hir.FlagHasBody) == 0 {
+			// Bodyless //go:linkname stub (e.g. net.newUnixFile defined in os,
+			// crypto/internal/fips140hash.sha3Unwrap defined in sha3): follow
+			// through to the real body in funcBySym so it is never pruned!
+			if sym := r.Pkg.Str(fs.Sym); sym != "" {
+				if realFK, ok := funcBySym[sym]; ok && realFK != fk {
+					markPkgReachable(realFK.pkg)
+					enqueueFunc(realFK)
+				}
+			}
 			continue
 		}
 		body, err := r.DecodeBody(fk.fid)
@@ -455,6 +490,15 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 		}
 		fs := &r.Pkg.Funcs[fk.fid]
 		if (fs.Flags & hir.FlagHasBody) == 0 {
+			// Bodyless //go:linkname stub (e.g. net.newUnixFile defined in os,
+			// crypto/internal/fips140hash.sha3Unwrap defined in sha3): follow
+			// through to the real body in funcBySym so it is never pruned!
+			if sym := r.Pkg.Str(fs.Sym); sym != "" {
+				if realFK, ok := funcBySym[sym]; ok && realFK != fk {
+					markPkgReachable(realFK.pkg)
+					enqueueFunc(realFK)
+				}
+			}
 			continue
 		}
 		body, err := r.DecodeBody(fk.fid)

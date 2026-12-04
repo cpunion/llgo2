@@ -1,0 +1,835 @@
+// --- Runtime bridges for GOROOT stdlib / Plan 9 assembly ---
+
+bool __llgo2_memequal(const void* a, const void* b, int64_t size) {
+    if (size <= 0 || a == b) return true;
+    return memcmp(a, b, (size_t)size) == 0;
+}
+
+void __llgo2_memmove(void* dst, const void* src, int64_t size) {
+    if (size > 0 && dst && src) memmove(dst, src, (size_t)size);
+}
+
+int32_t __llgo2_sysctl_i32(const char* name, int64_t nlen, int32_t* out_val) {
+    if (out_val) *out_val = 0;
+#ifdef __APPLE__
+    if (!name || nlen <= 0) return -1;
+    char buf[128];
+    size_t copy_len = (size_t)nlen;
+    if (copy_len >= sizeof(buf)) copy_len = sizeof(buf) - 1;
+    memcpy(buf, name, copy_len);
+    buf[copy_len] = '\0';
+    int32_t v = 0;
+    size_t vsz = sizeof(v);
+    if (sysctlbyname(buf, &v, &vsz, NULL, 0) != 0) return -1;
+    if (out_val) *out_val = v;
+    return 0;
+#else
+    (void)name; (void)nlen;
+    return -1;
+#endif
+}
+
+int32_t __llgo2_sysctl_bytes(const char* name, int64_t nlen, void* out, int64_t out_len) {
+#ifdef __APPLE__
+    if (!name || nlen <= 0 || !out || out_len <= 0) return -1;
+    char buf[128];
+    size_t copy_len = (size_t)nlen;
+    if (copy_len >= sizeof(buf)) copy_len = sizeof(buf) - 1;
+    memcpy(buf, name, copy_len);
+    buf[copy_len] = '\0';
+    size_t osz = (size_t)out_len;
+    if (sysctlbyname(buf, out, &osz, NULL, 0) != 0) return -1;
+    return 0;
+#else
+    (void)name; (void)nlen; (void)out; (void)out_len;
+    return -1;
+#endif
+}
+
+void __llgo2_make_nozero(llgo2_slice* out, int64_t n) {
+    if (n < 0) n = 0;
+    out->data = (n > 0) ? __llgo2_alloc_gc(n, 0, 0) : NULL;
+    out->len = n;
+    out->cap = n;
+}
+
+void __llgo2_bytes_to_str(llgo2_string* out, const void* ptr, int64_t len) {
+    if (!ptr || len <= 0) {
+        out->data = "";
+        out->len = 0;
+        return;
+    }
+    char* buf = (char*)llgo2_tls_bump_alloc((size_t)(len + 1));
+    memcpy(buf, ptr, (size_t)len);
+    buf[len] = '\0';
+    out->data = buf;
+    out->len = len;
+}
+
+void __llgo2_str_to_bytes(llgo2_slice* out, const void* ptr, int64_t len) {
+    if (!ptr || len <= 0) {
+        out->data = NULL;
+        out->len = 0;
+        out->cap = 0;
+        return;
+    }
+    char* buf = (char*)__llgo2_alloc_gc(len, 0, 0);
+    memcpy(buf, ptr, (size_t)len);
+    out->data = buf;
+    out->len = len;
+    out->cap = len;
+}
+
+static int64_t utf8_encode_rune(uint8_t out[4], int64_t r) {
+    if (r < 0 || r > 0x10FFFF || (r >= 0xD800 && r <= 0xDFFF)) {
+        r = 0xFFFD;
+    }
+    if (r < 0x80) {
+        out[0] = (uint8_t)r;
+        return 1;
+    }
+    if (r < 0x800) {
+        out[0] = (uint8_t)(0xC0 | (r >> 6));
+        out[1] = (uint8_t)(0x80 | (r & 0x3F));
+        return 2;
+    }
+    if (r < 0x10000) {
+        out[0] = (uint8_t)(0xE0 | (r >> 12));
+        out[1] = (uint8_t)(0x80 | ((r >> 6) & 0x3F));
+        out[2] = (uint8_t)(0x80 | (r & 0x3F));
+        return 3;
+    }
+    out[0] = (uint8_t)(0xF0 | (r >> 18));
+    out[1] = (uint8_t)(0x80 | ((r >> 12) & 0x3F));
+    out[2] = (uint8_t)(0x80 | ((r >> 6) & 0x3F));
+    out[3] = (uint8_t)(0x80 | (r & 0x3F));
+    return 4;
+}
+
+void __llgo2_rune_to_str(llgo2_string* out, int64_t r) {
+    uint8_t tmp[4];
+    int64_t n = utf8_encode_rune(tmp, r);
+    char* buf = (char*)__llgo2_alloc_gc(n + 1, 0, 0);
+    memcpy(buf, tmp, (size_t)n);
+    buf[n] = '\0';
+    out->data = buf;
+    out->len = n;
+}
+
+void __llgo2_runes_to_str(llgo2_string* out, const void* ptr, int64_t len) {
+    if (!ptr || len <= 0) {
+        out->data = NULL;
+        out->len = 0;
+        return;
+    }
+    const int32_t* runes = (const int32_t*)ptr;
+    int64_t total = 0;
+    uint8_t tmp[4];
+    for (int64_t i = 0; i < len; i++) {
+        total += utf8_encode_rune(tmp, runes[i]);
+    }
+    char* buf = (char*)__llgo2_alloc_gc(total + 1, 0, 0);
+    int64_t pos = 0;
+    for (int64_t i = 0; i < len; i++) {
+        int64_t n = utf8_encode_rune(tmp, runes[i]);
+        memcpy(buf + pos, tmp, (size_t)n);
+        pos += n;
+    }
+    buf[total] = '\0';
+    out->data = buf;
+    out->len = total;
+}
+
+void __llgo2_str_to_runes(llgo2_slice* out, const void* ptr, int64_t len) {
+    if (!ptr || len <= 0) {
+        out->data = NULL;
+        out->len = 0;
+        out->cap = 0;
+        return;
+    }
+    const uint8_t* s = (const uint8_t*)ptr;
+    int32_t* buf = (int32_t*)__llgo2_alloc_gc(len * (int64_t)sizeof(int32_t), 0, 0);
+    int64_t count = 0;
+    int64_t i = 0;
+    while (i < len) {
+        uint8_t b0 = s[i];
+        int32_t r = 0xFFFD;
+        int64_t step = 1;
+        if (b0 < 0x80) {
+            r = b0;
+        } else if ((b0 & 0xE0) == 0xC0 && i + 1 < len && (s[i+1] & 0xC0) == 0x80) {
+            int32_t v = ((b0 & 0x1F) << 6) | (s[i+1] & 0x3F);
+            if (v >= 0x80) { r = v; step = 2; }
+        } else if ((b0 & 0xF0) == 0xE0 && i + 2 < len && (s[i+1] & 0xC0) == 0x80 && (s[i+2] & 0xC0) == 0x80) {
+            int32_t v = ((b0 & 0x0F) << 12) | ((s[i+1] & 0x3F) << 6) | (s[i+2] & 0x3F);
+            if (v >= 0x800 && !(v >= 0xD800 && v <= 0xDFFF)) { r = v; step = 3; }
+        } else if ((b0 & 0xF8) == 0xF0 && i + 3 < len && (s[i+1] & 0xC0) == 0x80 && (s[i+2] & 0xC0) == 0x80 && (s[i+3] & 0xC0) == 0x80) {
+            int32_t v = ((b0 & 0x07) << 18) | ((s[i+1] & 0x3F) << 12) | ((s[i+2] & 0x3F) << 6) | (s[i+3] & 0x3F);
+            if (v >= 0x10000 && v <= 0x10FFFF) { r = v; step = 4; }
+        }
+        buf[count++] = r;
+        i += step;
+    }
+    out->data = buf;
+    out->len = count;
+    out->cap = len;
+}
+
+void __llgo2_println_complex(double re, double im) {
+    fprintf(stderr, "(%+e%+ei)", re, im);
+}
+
+// --- Real C11 atomic & multi-core pthread semaphore hooks for GOROOT sync/atomic & sync ---
+
+bool __llgo2_atomic_cas_ptr(void** addr, void* old_val, void* new_val) {
+    return __atomic_compare_exchange_n(addr, &old_val, new_val, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+void __llgo2_atomic_store_ptr(void** addr, void* val) {
+    __atomic_store_n(addr, val, __ATOMIC_SEQ_CST);
+}
+
+void* __llgo2_atomic_swap_ptr(void** addr, void* new_val) {
+    return __atomic_exchange_n(addr, new_val, __ATOMIC_SEQ_CST);
+}
+
+int64_t __llgo2_nanotime(void) {
+#if LLGO2_HAS_PTHREAD
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+#else
+    return 0;
+#endif
+}
+
+#if LLGO2_HAS_PTHREAD
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+} llgo2_sema_bucket;
+
+static llgo2_sema_bucket g_sema_buckets[64];
+static pthread_once_t g_sema_once = PTHREAD_ONCE_INIT;
+
+static void sema_init_all(void) {
+    for (int i = 0; i < 64; i++) {
+        pthread_mutex_init(&g_sema_buckets[i].mu, NULL);
+        pthread_cond_init(&g_sema_buckets[i].cv, NULL);
+    }
+}
+
+static llgo2_sema_bucket* sema_bucket_for(uint32_t* addr) {
+    pthread_once(&g_sema_once, sema_init_all);
+    size_t idx = (((uintptr_t)addr) >> 3) & 63;
+    return &g_sema_buckets[idx];
+}
+#endif
+
+static bool sema_try_help_coro(void) {
+    SCHED_LOCK();
+    llgo2_coro* c = rq_pop_locked();
+    if (!c) {
+        SCHED_UNLOCK();
+        return false;
+    }
+    c->running = 1;
+    c->pending_wake = 0;
+    g_busy_workers++;
+    SCHED_UNLOCK();
+
+    llgo2_coro* saved = tls_cur_coro;
+    tls_cur_coro = c;
+    int32_t status = c->resume(c->frame);
+    tls_cur_coro = saved;
+
+    SCHED_LOCK();
+    c->running = 0;
+    g_busy_workers--;
+    if (status == 0) {
+        c->done = 1;
+        coro_unlink_and_free_locked(c);
+        if (g_total_coros == 0) {
+            g_sched_done = true;
+            SCHED_BCAST();
+        }
+    } else if (c->pending_wake) {
+        c->pending_wake = 0;
+        rq_push_locked(c);
+    }
+    SCHED_UNLOCK();
+    return true;
+}
+
+static __thread int32_t tls_gosched_depth = 0;
+
+int32_t __llgo2_gosched(void) {
+#if LLGO2_HAS_PTHREAD
+    if (atomic_load_explicit(&g_bg_workers_started, memory_order_acquire)) {
+        sched_yield();
+        return 0;
+    }
+#endif
+    if (tls_gosched_depth >= 8) return 0;
+    tls_gosched_depth++;
+    bool ran = sema_try_help_coro();
+    tls_gosched_depth--;
+    return ran ? 1 : 0;
+}
+
+void __llgo2_sema_acquire(uint32_t* addr) {
+    if (!addr) return;
+    for (;;) {
+        uint32_t cur = __atomic_load_n(addr, __ATOMIC_ACQUIRE);
+        if (cur > 0) {
+            if (__atomic_compare_exchange_n(addr, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                return;
+            }
+            continue;
+        }
+        // Help run ready coroutines so single-core & oversubscribed M:N never deadlocks.
+        if (sema_try_help_coro()) {
+            continue;
+        }
+#if LLGO2_HAS_PTHREAD
+        llgo2_sema_bucket* b = sema_bucket_for(addr);
+        pthread_mutex_lock(&b->mu);
+        if (__atomic_load_n(addr, __ATOMIC_ACQUIRE) == 0) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 1000000L; // 1ms max wait so we re-check runnable coros
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec += 1;
+                ts.tv_nsec -= 1000000000L;
+            }
+            pthread_cond_timedwait(&b->cv, &b->mu, &ts);
+        }
+        pthread_mutex_unlock(&b->mu);
+#else
+        __llgo2_yield();
+#endif
+    }
+}
+
+void __llgo2_sema_release(uint32_t* addr) {
+    if (!addr) return;
+#if LLGO2_HAS_PTHREAD
+    llgo2_sema_bucket* b = sema_bucket_for(addr);
+    pthread_mutex_lock(&b->mu);
+    __atomic_fetch_add(addr, 1, __ATOMIC_RELEASE);
+    pthread_cond_broadcast(&b->cv);
+    pthread_mutex_unlock(&b->mu);
+#else
+    __atomic_fetch_add(addr, 1, __ATOMIC_RELEASE);
+#endif
+}
+
+// --- OS / Syscall / Time / Args / Env runtime hooks for real GOROOT syscall, time, os ---
+
+int32_t cliteErrno(void) {
+#if LLGO2_HAS_PTHREAD
+    return (int32_t)errno;
+#else
+    return 0;
+#endif
+}
+
+uintptr_t __llgo2_darwin_syscalln(uintptr_t fn, const uintptr_t* args, int64_t n, uintptr_t* out_r1, uintptr_t* out_r2) {
+    uintptr_t r1 = 0, r2 = 0;
+    uintptr_t a[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+    if (args && n > 0) {
+        int64_t k = n > 9 ? 9 : n;
+        for (int64_t i = 0; i < k; i++) a[i] = args[i];
+    }
+#if defined(__APPLE__) && defined(__aarch64__)
+    // Matches Go's runtime/sys_darwin_arm64.s syscallN_trampoline:
+    // passes a[0..7] in x0..x7 AND mirrors Darwin vararg slots (a[2] for n==3,
+    // a[3] for n==4 or n==6, a[8] for n==9) on the stack at [sp] for open/openat/fcntl/ioctl.
+    register uintptr_t x0 __asm__("x0") = a[0];
+    register uintptr_t x1 __asm__("x1") = a[1];
+    register uintptr_t x2 __asm__("x2") = a[2];
+    register uintptr_t x3 __asm__("x3") = a[3];
+    register uintptr_t x4 __asm__("x4") = a[4];
+    register uintptr_t x5 __asm__("x5") = a[5];
+    register uintptr_t x6 __asm__("x6") = a[6];
+    register uintptr_t x7 __asm__("x7") = a[7];
+    uintptr_t stack_arg = 0;
+    if (n == 3) stack_arg = a[2];
+    else if (n == 4 || n == 6) stack_arg = a[3];
+    else if (n >= 9) stack_arg = a[8];
+    register uintptr_t x9 __asm__("x9") = fn;
+    register uintptr_t x10 __asm__("x10") = stack_arg;
+    __asm__ volatile(
+        "sub sp, sp, #16\n\t"
+        "str x10, [sp]\n\t"
+        "blr x9\n\t"
+        "add sp, sp, #16\n\t"
+        : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7), "+r"(x9), "+r"(x10)
+        :
+        : "x8", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30", "memory", "cc"
+    );
+    r1 = x0;
+    r2 = x1;
+    if (out_r1) *out_r1 = r1;
+    if (out_r2) *out_r2 = r2;
+    return (uintptr_t)errno;
+#elif LLGO2_HAS_PTHREAD
+    typedef uintptr_t (*fn9_t)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+    r1 = ((fn9_t)fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
+    if (out_r1) *out_r1 = r1;
+    if (out_r2) *out_r2 = r2;
+    return (uintptr_t)errno;
+#else
+    (void)fn; (void)a;
+    if (out_r1) *out_r1 = 0;
+    if (out_r2) *out_r2 = 0;
+    return 0;
+#endif
+}
+
+void __llgo2_realtime_now(int64_t* out_sec, int32_t* out_nsec, int64_t* out_mono) {
+#if LLGO2_HAS_PTHREAD
+    struct timespec rt, mt;
+    clock_gettime(CLOCK_REALTIME, &rt);
+    clock_gettime(CLOCK_MONOTONIC, &mt);
+    if (out_sec) *out_sec = (int64_t)rt.tv_sec;
+    if (out_nsec) *out_nsec = (int32_t)rt.tv_nsec;
+    if (out_mono) *out_mono = (int64_t)mt.tv_sec * 1000000000LL + (int64_t)mt.tv_nsec;
+#else
+    if (out_sec) *out_sec = 0;
+    if (out_nsec) *out_nsec = 0;
+    if (out_mono) *out_mono = 0;
+#endif
+}
+
+void __llgo2_sleep_ns(int64_t ns) {
+    if (ns <= 0) return;
+#if LLGO2_HAS_PTHREAD
+    struct timespec req;
+    req.tv_sec = ns / 1000000000LL;
+    req.tv_nsec = ns % 1000000000LL;
+    nanosleep(&req, NULL);
+#endif
+}
+
+static int g_argc = 0;
+static char** g_argv = NULL;
+
+void __llgo2_rt_init_args(int32_t argc, char** argv) {
+    g_argc = argc;
+    g_argv = argv;
+}
+
+int64_t __llgo2_arg_count(void) {
+    return (int64_t)g_argc;
+}
+
+const char* __llgo2_arg_ptr(int64_t idx, int64_t* out_len) {
+    if (idx < 0 || idx >= g_argc || !g_argv || !g_argv[idx]) {
+        if (out_len) *out_len = 0;
+        return "";
+    }
+    if (out_len) *out_len = (int64_t)strlen(g_argv[idx]);
+    return g_argv[idx];
+}
+
+int64_t __llgo2_env_count(void) {
+#if LLGO2_HAS_PTHREAD
+    if (!environ) return 0;
+    int64_t n = 0;
+    while (environ[n]) n++;
+    return n;
+#else
+    return 0;
+#endif
+}
+
+const char* __llgo2_env_ptr(int64_t idx, int64_t* out_len) {
+#if LLGO2_HAS_PTHREAD
+    if (!environ || idx < 0) {
+        if (out_len) *out_len = 0;
+        return "";
+    }
+    int64_t n = 0;
+    while (environ[n]) {
+        if (n == idx) {
+            if (out_len) *out_len = (int64_t)strlen(environ[n]);
+            return environ[n];
+        }
+        n++;
+    }
+#else
+    (void)idx;
+#endif
+    if (out_len) *out_len = 0;
+    return "";
+}
+
+void __llgo2_setenv(const char* k, int64_t klen, const char* v, int64_t vlen) {
+#if LLGO2_HAS_PTHREAD
+    if (!k || klen <= 0) return;
+    char* ks = (char*)malloc((size_t)klen + 1);
+    char* vs = (char*)malloc((size_t)vlen + 1);
+    memcpy(ks, k, (size_t)klen);
+    ks[klen] = '\0';
+    if (v && vlen > 0) memcpy(vs, v, (size_t)vlen);
+    vs[vlen] = '\0';
+    setenv(ks, vs, 1);
+    free(ks);
+    free(vs);
+#else
+    (void)k; (void)klen; (void)v; (void)vlen;
+#endif
+}
+
+void __llgo2_unsetenv(const char* k, int64_t klen) {
+#if LLGO2_HAS_PTHREAD
+    if (!k || klen <= 0) return;
+    char* ks = (char*)malloc((size_t)klen + 1);
+    memcpy(ks, k, (size_t)klen);
+    ks[klen] = '\0';
+    unsetenv(ks);
+    free(ks);
+#else
+    (void)k; (void)klen;
+#endif
+}
+
+void __llgo2_exit(int32_t code) {
+    exit(code);
+}
+
+void __llgo2_memclr(void* ptr, int64_t size) {
+    if (ptr && size > 0) memset(ptr, 0, (size_t)size);
+}
+
+int64_t __llgo2_getpagesize(void) {
+#if LLGO2_HAS_PTHREAD
+    return (int64_t)getpagesize();
+#else
+    return 4096;
+#endif
+}
+
+int32_t __llgo2_fcntl(int32_t fd, int32_t cmd, int32_t arg, int32_t* out_errno) {
+#if LLGO2_HAS_PTHREAD
+    errno = 0;
+    int r = fcntl(fd, cmd, arg);
+    if (out_errno) *out_errno = (r < 0) ? (int32_t)errno : 0;
+    return (int32_t)r;
+#else
+    (void)fd; (void)cmd; (void)arg;
+    if (out_errno) *out_errno = 0;
+    return 0;
+#endif
+}
+
+int64_t __llgo2_cstr_len(const char* p) {
+    return p ? (int64_t)strlen(p) : 0;
+}
+
+// Dynamic reflect offset registry (for reflect.addReflectOff / resolveNameOff / resolveTypeOff).
+static void** g_reflect_offs = NULL;
+static int32_t g_reflect_off_len = 0;
+static int32_t g_reflect_off_cap = 0;
+#if LLGO2_HAS_PTHREAD
+static pthread_mutex_t g_reflect_off_mu = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
+int32_t __llgo2_reflect_add_off(void* ptr) {
+#if LLGO2_HAS_PTHREAD
+    pthread_mutex_lock(&g_reflect_off_mu);
+#endif
+    if (g_reflect_off_len >= g_reflect_off_cap) {
+        int32_t ncap = g_reflect_off_cap ? g_reflect_off_cap * 2 : 256;
+        g_reflect_offs = (void**)realloc(g_reflect_offs, (size_t)ncap * sizeof(void*));
+        g_reflect_off_cap = ncap;
+    }
+    int32_t idx = g_reflect_off_len++;
+    g_reflect_offs[idx] = ptr;
+#if LLGO2_HAS_PTHREAD
+    pthread_mutex_unlock(&g_reflect_off_mu);
+#endif
+    return (int32_t)(0x40000000u | (uint32_t)idx);
+}
+
+void* __llgo2_reflect_resolve_off(void* base, int32_t off) {
+    if (off == 0) return NULL;
+    if (((uint32_t)off & 0x40000000u) != 0) {
+        int32_t idx = (int32_t)((uint32_t)off & 0x3FFFFFFFu);
+#if LLGO2_HAS_PTHREAD
+        pthread_mutex_lock(&g_reflect_off_mu);
+#endif
+        void* res = (idx >= 0 && idx < g_reflect_off_len) ? g_reflect_offs[idx] : NULL;
+#if LLGO2_HAS_PTHREAD
+        pthread_mutex_unlock(&g_reflect_off_mu);
+#endif
+        return res;
+    }
+    if (!base || off < 0) return NULL;
+    return (void*)((char*)base + off);
+}
+
+uintptr_t __llgo2_type_hash(const void* t_ptr, const void* p, uintptr_t seed) {
+    const llgo2_rtype* rt = (const llgo2_rtype*)t_ptr;
+    if (!rt || !p) return seed;
+    uint8_t k = rt->kind & 0x1Fu;
+    if (k == 20) { // Go abi.Interface (any or non-empty interface)
+        const llgo2_iface* iv = (const llgo2_iface*)p;
+        if (!iv->vtable) return seed ^ 0x9e3779b97f4a7c15ULL;
+        const llgo2_rtype* dyn = (const llgo2_rtype*)iv->vtable;
+        // For non-empty interfaces, vtable[0] is *llgo2_rtype (check if rtype_get_meta matches).
+        if (!rtype_get_meta(dyn)) {
+            const llgo2_rtype* maybe = *(const llgo2_rtype* const*)iv->vtable;
+            if (maybe && rtype_get_meta(maybe)) dyn = maybe;
+        }
+        uint64_t h = (uint64_t)seed ^ (uint64_t)dyn->hash32;
+        if ((dyn->tflag & (1u << 5)) != 0) {
+            // DirectIface (pointer/map/chan): hash pointer value directly.
+            uintptr_t pv = (uintptr_t)iv->data;
+            return __llgo2_type_hash(dyn, &pv, (uintptr_t)h);
+        }
+        return __llgo2_type_hash(dyn, iv->data, (uintptr_t)h);
+    }
+    const uint8_t* bytes = (const uint8_t*)p;
+    int64_t len = rt->size;
+    if (k == 24) { // string
+        const llgo2_string* s = (const llgo2_string*)p;
+        bytes = (const uint8_t*)s->data;
+        len = s->len;
+    }
+    uint64_t h = (uint64_t)seed ^ 14695981039346656037ULL;
+    for (int64_t i = 0; i < len; i++) {
+        h ^= bytes[i];
+        h *= 1099511628211ULL;
+    }
+    return (uintptr_t)h;
+}
+
+uintptr_t __llgo2_map_hasher(void* key_rt, const void* key_ptr, uintptr_t seed) {
+    return __llgo2_type_hash(key_rt, key_ptr, seed);
+}
+
+/* ==================== CGo Runtime Bridge ==================== */
+
+char* _cgo_topofstack(void) {
+    return NULL;
+}
+
+size_t _cgo_wait_runtime_init_done(void) {
+    return 0;
+}
+
+void _cgo_release_context(size_t ctxt) {
+    (void)ctxt;
+}
+
+void crosscall2(void (*fn)(void*), void* a, int n, size_t ctxt) {
+    (void)n;
+    (void)ctxt;
+    if (fn) {
+        fn(a);
+    }
+}
+
+int32_t __llgo2_cgocall(void* fn, uintptr_t arg) {
+    if (!fn) return 0;
+    typedef int32_t (*cgo_fn_t)(void*);
+    __llgo2_enter_c();
+    int32_t rc = ((cgo_fn_t)fn)((void*)arg);
+    __llgo2_exit_c();
+    return rc;
+}
+
+/* ==================== Stack Introspection & POSIX Signals ==================== */
+
+int64_t __llgo2_backtrace(uintptr_t* buf, int64_t cap) {
+    if (!buf || cap <= 0) return 0;
+#if defined(__APPLE__) || defined(__linux__)
+    int n = backtrace((void**)buf, (int)(cap > 128 ? 128 : cap));
+    return n > 0 ? (int64_t)n : 0;
+#else
+    return 0;
+#endif
+}
+
+int64_t __llgo2_dladdr_name(uintptr_t pc, char* out, int64_t cap, uintptr_t* entry_out) {
+    if (entry_out) *entry_out = 0;
+    if (!pc || !out || cap <= 0) return 0;
+#if defined(__APPLE__) || defined(__linux__)
+    Dl_info info;
+    if (dladdr((const void*)pc, &info) != 0) {
+        if (entry_out) *entry_out = (uintptr_t)info.dli_saddr;
+        const char* s = info.dli_sname ? info.dli_sname : info.dli_fname;
+        if (s) {
+            size_t n = strlen(s);
+            if ((int64_t)n >= cap) n = (size_t)(cap - 1);
+            memcpy(out, s, n);
+            out[n] = '\0';
+            return (int64_t)n;
+        }
+    }
+#endif
+    return 0;
+}
+
+#if LLGO2_HAS_PTHREAD
+static int g_sig_pipe[2] = { -1, -1 };
+static pthread_mutex_t g_sig_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t g_sig_ignored[65];
+static _Atomic uint8_t g_sig_enabled[65];
+static _Atomic int32_t g_sig_in_handler = 0;
+static _Atomic int64_t g_sig_idle_req = 0;
+static _Atomic int64_t g_sig_idle_done = 0;
+static _Atomic int32_t g_sig_loop_started = 0;
+
+static void llgo2_sig_handler(int sig) {
+    atomic_fetch_add_explicit(&g_sig_in_handler, 1, memory_order_acq_rel);
+    if (sig > 0 && sig < 65) {
+        if (!atomic_load_explicit(&g_sig_enabled[sig], memory_order_acquire)) {
+            // Signal was already disabled (SIG_DFL installed) while the kernel
+            // was still entering this trampoline; re-raise so default action runs.
+            atomic_fetch_sub_explicit(&g_sig_in_handler, 1, memory_order_release);
+            kill(getpid(), sig);
+            return;
+        }
+        if (g_sig_pipe[1] >= 0) {
+            uint8_t b = (uint8_t)sig;
+            ssize_t r = write(g_sig_pipe[1], &b, 1);
+            (void)r;
+        }
+    }
+    atomic_fetch_sub_explicit(&g_sig_in_handler, 1, memory_order_release);
+}
+
+static void sig_ensure_pipe_locked(void) {
+    if (g_sig_pipe[0] >= 0) return;
+    if (pipe(g_sig_pipe) == 0) {
+        for (int i = 0; i < 2; i++) {
+            int fl = fcntl(g_sig_pipe[i], F_GETFL, 0);
+            if (fl >= 0) fcntl(g_sig_pipe[i], F_SETFL, fl | O_NONBLOCK);
+            int fdfl = fcntl(g_sig_pipe[i], F_GETFD, 0);
+            if (fdfl >= 0) fcntl(g_sig_pipe[i], F_SETFD, fdfl | FD_CLOEXEC);
+        }
+    }
+}
+#endif
+
+void __llgo2_sig_enable(uint32_t sig) {
+#if LLGO2_HAS_PTHREAD
+    if (sig == 0 || sig >= 65) return;
+    pthread_mutex_lock(&g_sig_mu);
+    sig_ensure_pipe_locked();
+    g_sig_ignored[sig] = 0;
+    atomic_store_explicit(&g_sig_enabled[sig], 1, memory_order_release);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = llgo2_sig_handler;
+    sa.sa_flags = SA_RESTART;
+    sigaction((int)sig, &sa, NULL);
+    pthread_mutex_unlock(&g_sig_mu);
+#else
+    (void)sig;
+#endif
+}
+
+void __llgo2_sig_disable(uint32_t sig) {
+#if LLGO2_HAS_PTHREAD
+    if (sig == 0 || sig >= 65) return;
+    pthread_mutex_lock(&g_sig_mu);
+    g_sig_ignored[sig] = 0;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_DFL;
+    sigaction((int)sig, &sa, NULL);
+    atomic_store_explicit(&g_sig_enabled[sig], 0, memory_order_release);
+    pthread_mutex_unlock(&g_sig_mu);
+#else
+    (void)sig;
+#endif
+}
+
+void __llgo2_sig_ignore(uint32_t sig) {
+#if LLGO2_HAS_PTHREAD
+    if (sig == 0 || sig >= 65) return;
+    pthread_mutex_lock(&g_sig_mu);
+    g_sig_ignored[sig] = 1;
+    atomic_store_explicit(&g_sig_enabled[sig], 0, memory_order_release);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_IGN;
+    sigaction((int)sig, &sa, NULL);
+    pthread_mutex_unlock(&g_sig_mu);
+#else
+    (void)sig;
+#endif
+}
+
+int32_t __llgo2_sig_ignored(uint32_t sig) {
+#if LLGO2_HAS_PTHREAD
+    if (sig == 0 || sig >= 65) return 0;
+    pthread_mutex_lock(&g_sig_mu);
+    int32_t res = g_sig_ignored[sig] ? 1 : 0;
+    if (!res) {
+        struct sigaction old;
+        if (sigaction((int)sig, NULL, &old) == 0 && old.sa_handler == SIG_IGN) {
+            res = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_sig_mu);
+    return res;
+#else
+    (void)sig;
+    return 0;
+#endif
+}
+
+uint32_t __llgo2_sig_try_recv(void) {
+#if LLGO2_HAS_PTHREAD
+    atomic_store_explicit(&g_sig_loop_started, 1, memory_order_release);
+    if (g_sig_pipe[0] < 0) return 0;
+    for (;;) {
+        uint8_t b = 0;
+        ssize_t n = read(g_sig_pipe[0], &b, 1);
+        if (n != 1) return 0;
+        if (b == 0) {
+            // FIFO idle barrier reached: every prior signal was fully processed by os/signal.loop!
+            atomic_fetch_add_explicit(&g_sig_idle_done, 1, memory_order_release);
+            continue;
+        }
+        return (uint32_t)b;
+    }
+#endif
+    return 0;
+}
+
+int64_t __llgo2_sig_idle_push(void) {
+#if LLGO2_HAS_PTHREAD
+    if (g_sig_pipe[1] < 0) return 0;
+    // Wait for any in-flight OS signal handler to finish writing to the pipe.
+    while (atomic_load_explicit(&g_sig_in_handler, memory_order_acquire) > 0) {
+        sched_yield();
+    }
+    pthread_mutex_lock(&g_sig_mu);
+    uint8_t zero = 0;
+    int64_t gen = atomic_fetch_add_explicit(&g_sig_idle_req, 1, memory_order_acq_rel) + 1;
+    ssize_t r = write(g_sig_pipe[1], &zero, 1);
+    pthread_mutex_unlock(&g_sig_mu);
+    if (r != 1) {
+        atomic_fetch_add_explicit(&g_sig_idle_done, 1, memory_order_release);
+    }
+    return gen;
+#else
+    return 0;
+#endif
+}
+
+int32_t __llgo2_sig_idle_reached(int64_t gen) {
+#if LLGO2_HAS_PTHREAD
+    if (gen <= 0) return 1;
+    return atomic_load_explicit(&g_sig_idle_done, memory_order_acquire) >= gen ? 1 : 0;
+#else
+    (void)gen;
+    return 1;
+#endif
+}

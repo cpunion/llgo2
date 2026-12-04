@@ -1,0 +1,406 @@
+#include "cshim_internal.h"
+
+namespace llgo2 {
+
+llvm::StructType* UnitLowering::complex64StructTy() {
+    if (!go_complex64_ty) {
+        auto* f32 = llvm::Type::getFloatTy(ctx);
+        go_complex64_ty = llvm::StructType::create(ctx, {f32, f32}, "llgo2.complex64");
+    }
+    return go_complex64_ty;
+}
+
+llvm::StructType* UnitLowering::complex128StructTy() {
+    if (!go_complex128_ty) {
+        auto* f64 = llvm::Type::getDoubleTy(ctx);
+        go_complex128_ty = llvm::StructType::create(ctx, {f64, f64}, "llgo2.complex128");
+    }
+    return go_complex128_ty;
+}
+
+llvm::StructType* UnitLowering::rmethodStructTy() {
+    if (!go_rmethod_ty) {
+        auto* i64Ty = llvm::Type::getInt64Ty(ctx);
+        auto* ptrTy = llvm::PointerType::getUnqual(ctx);
+        go_rmethod_ty = llvm::StructType::create(ctx, {ptrTy, i64Ty, ptrTy}, "llgo2.rmethod");
+    }
+    return go_rmethod_ty;
+}
+
+llvm::StructType* UnitLowering::rtypeMetaStructTy() {
+    if (!go_rtype_meta_ty) {
+        auto* i64Ty = llvm::Type::getInt64Ty(ctx);
+        auto* ptrTy = llvm::PointerType::getUnqual(ctx);
+        // 48-byte llgo2 prefix immediately preceding abi.Type in static .rodata descriptors.
+        go_rtype_meta_ty = llvm::StructType::create(ctx, {
+            i64Ty, // 0: magic (0x4C4C474F32525459ULL)
+            i64Ty, // 1: full_hash64
+            ptrTy, // 2: raw C name
+            i64Ty, // 3: raw C name_len
+            ptrTy, // 4: methods_ptr (*llgo2_rmethod)
+            i64Ty, // 5: num_methods
+        }, "llgo2.rtype_meta");
+    }
+    return go_rtype_meta_ty;
+}
+
+llvm::StructType* UnitLowering::abiStructFieldTy() {
+    if (!go_sfield_ty) {
+        auto* i64Ty = llvm::Type::getInt64Ty(ctx);
+        auto* ptrTy = llvm::PointerType::getUnqual(ctx);
+        // Exact Go 1.27 internal/abi.StructField (24 bytes): { Name {*byte}, Typ *abi.Type, Offset uintptr }.
+        go_sfield_ty = llvm::StructType::create(ctx, {ptrTy, ptrTy, i64Ty}, "llgo2.abi.sfield");
+    }
+    return go_sfield_ty;
+}
+
+llvm::StructType* UnitLowering::rtypeStructTy() {
+    if (!go_rtype_ty) {
+        auto* i64Ty = llvm::Type::getInt64Ty(ctx);
+        auto* i32Ty = llvm::Type::getInt32Ty(ctx);
+        auto* i8Ty = llvm::Type::getInt8Ty(ctx);
+        auto* ptrTy = llvm::PointerType::getUnqual(ctx);
+        // Exact Go 1.27 internal/abi.Type (56 bytes).
+        go_rtype_ty = llvm::StructType::create(ctx, {
+            i64Ty,             // 0: Size_ (off 0)
+            i64Ty,             // 1: PtrBytes (off 8)
+            i32Ty,             // 2: Hash (off 16)
+            i8Ty,              // 3: TFlag (off 20)
+            i8Ty,              // 4: Align_ (off 21)
+            i8Ty,              // 5: FieldAlign_ (off 22)
+            i8Ty,              // 6: Kind_ (off 23)
+            closureStructTy(), // 7: Equal func(ptr, ptr) bool (off 24..39)
+            ptrTy,             // 8: GCData (off 40)
+            i32Ty,             // 9: Str NameOff (off 48)
+            i32Ty,             // 10: PtrToThis TypeOff (off 52)
+        }, "llgo2.abi.type");
+    }
+    return go_rtype_ty;
+}
+
+uint8_t UnitLowering::toGoABIKind(uint8_t hirKind) {
+    switch (hirKind) {
+        case TypeBool:      return 1;
+        case TypeInt:       return 2;
+        case TypeInt8:      return 3;
+        case TypeInt16:     return 4;
+        case TypeInt32:     return 5;
+        case TypeInt64:     return 6;
+        case TypeUint:      return 7;
+        case TypeUint8:     return 8;
+        case TypeUint16:    return 9;
+        case TypeUint32:    return 10;
+        case TypeUint64:    return 11;
+        case TypeUintptr:   return 12;
+        case TypeFloat32:   return 13;
+        case TypeFloat64:   return 14;
+        case TypeComplex64: return 15;
+        case TypeComplex128:return 16;
+        case TypeArray:     return 17;
+        case TypeChan:      return 18;
+        case TypeSignature: return 19;
+        case TypeInterface: return 20;
+        case TypeMap:       return 21;
+        case TypePointer:   return 22;
+        case TypeSlice:     return 23;
+        case TypeString:    return 24;
+        case TypeStruct:    return 25;
+        case TypeUnsafePtr: return 26;
+        default:            return 0;
+    }
+}
+
+llvm::Type* UnitLowering::wordIntTy() {
+    return llvm::Type::getIntNTy(ctx, word_size * 8);
+}
+
+llvm::StructType* UnitLowering::stringStructTy() {
+    if (!go_string_ty) {
+        go_string_ty = llvm::StructType::create(
+            ctx, {llvm::PointerType::getUnqual(ctx), wordIntTy()}, "llgo2.string");
+    }
+    return go_string_ty;
+}
+
+llvm::StructType* UnitLowering::sliceStructTy() {
+    if (!go_slice_ty) {
+        go_slice_ty = llvm::StructType::create(
+            ctx, {llvm::PointerType::getUnqual(ctx), wordIntTy(), wordIntTy()}, "llgo2.slice");
+    }
+    return go_slice_ty;
+}
+
+llvm::StructType* UnitLowering::ifaceStructTy() {
+    if (!go_iface_ty) {
+        auto* ptrTy = llvm::PointerType::getUnqual(ctx);
+        go_iface_ty = llvm::StructType::create(ctx, {ptrTy, ptrTy}, "llgo2.iface");
+    }
+    return go_iface_ty;
+}
+
+llvm::StructType* UnitLowering::closureStructTy() {
+    if (!go_closure_ty) {
+        auto* ptrTy = llvm::PointerType::getUnqual(ctx);
+        go_closure_ty = llvm::StructType::create(ctx, {ptrTy, ptrTy}, "llgo2.closure");
+    }
+    return go_closure_ty;
+}
+
+llvm::FunctionType* UnitLowering::signatureToLLVMFuncType(uint32_t sigTid, bool withLeadingPtr) {
+    std::vector<llvm::Type*> params;
+    std::vector<llvm::Type*> results;
+    if (withLeadingPtr) {
+        params.push_back(llvm::PointerType::getUnqual(ctx));
+    }
+    if (sigTid < types.size() && types[sigTid].kind == TypeSignature) {
+        for (const auto& f : types[sigTid].fields) {
+            if (f.offset == 0) {
+                params.push_back(toLLVMType(f.type));
+            } else {
+                results.push_back(toLLVMType(f.type));
+            }
+        }
+    }
+    llvm::Type* retTy = llvm::Type::getVoidTy(ctx);
+    if (results.size() == 1) {
+        retTy = results[0];
+    } else if (results.size() > 1) {
+        retTy = llvm::StructType::get(ctx, results);
+    }
+    return llvm::FunctionType::get(retTy, params, false);
+}
+
+bool UnitLowering::isUnsignedType(uint32_t tid) const {
+    if (tid >= types.size()) return false;
+    uint8_t k = types[tid].kind;
+    return k == TypeUint || k == TypeUint8 || k == TypeUint16 ||
+           k == TypeUint32 || k == TypeUint64 || k == TypeUintptr || k == TypeBool;
+}
+
+llvm::Type* UnitLowering::toLLVMType(uint32_t tid) {
+    if (tid == 0 || tid >= types.size()) {
+        return llvm::Type::getVoidTy(ctx);
+    }
+    if (tid < llvm_types.size() && llvm_types[tid] != nullptr) {
+        return llvm_types[tid];
+    }
+    if (llvm_types.size() < types.size()) {
+        llvm_types.resize(types.size(), nullptr);
+    }
+    const auto& t = types[tid];
+    llvm::Type* res = nullptr;
+    switch (t.kind) {
+        case TypeVoid: res = llvm::Type::getVoidTy(ctx); break;
+        case TypeBool: res = llvm::Type::getInt1Ty(ctx); break;
+        case TypeInt8:
+        case TypeUint8: res = llvm::Type::getInt8Ty(ctx); break;
+        case TypeInt16:
+        case TypeUint16: res = llvm::Type::getInt16Ty(ctx); break;
+        case TypeInt32:
+        case TypeUint32: res = llvm::Type::getInt32Ty(ctx); break;
+        case TypeInt64:
+        case TypeUint64: res = llvm::Type::getInt64Ty(ctx); break;
+        case TypeInt:
+        case TypeUint:
+        case TypeUintptr: res = wordIntTy(); break;
+        case TypeFloat32: res = llvm::Type::getFloatTy(ctx); break;
+        case TypeFloat64: res = llvm::Type::getDoubleTy(ctx); break;
+        case TypeComplex64: res = complex64StructTy(); break;
+        case TypeComplex128: res = complex128StructTy(); break;
+        case TypeString: res = stringStructTy(); break;
+        case TypeSlice: res = sliceStructTy(); break;
+        case TypeInterface: res = ifaceStructTy(); break;
+        case TypeSignature: res = closureStructTy(); break;
+        case TypeUnsafePtr:
+        case TypePointer:
+        case TypeMap:
+        case TypeChan:
+            res = llvm::PointerType::getUnqual(ctx);
+            break;
+        case TypeArray: {
+            llvm::Type* et = toLLVMType(t.elem);
+            res = llvm::ArrayType::get(et, static_cast<uint64_t>(t.length >= 0 ? t.length : 0));
+            break;
+        }
+        case TypeTuple: {
+            std::vector<llvm::Type*> fts;
+            fts.reserve(t.fields.size());
+            for (const auto& f : t.fields) {
+                fts.push_back(toLLVMType(f.type));
+            }
+            res = llvm::StructType::get(ctx, fts);
+            break;
+        }
+        case TypeStruct: {
+            // With LLVM 22 opaque pointers, Go value structs cannot recurse
+            // without passing through `ptr`, so structural StructType::get
+            // unifies generic instantiations and type aliases by layout!
+            std::vector<llvm::Type*> fts;
+            fts.reserve(t.fields.size());
+            for (const auto& f : t.fields) {
+                fts.push_back(toLLVMType(f.type));
+            }
+            res = llvm::StructType::get(ctx, fts, false);
+            break;
+        }
+        default:
+            res = wordIntTy();
+            break;
+    }
+    llvm_types[tid] = res;
+    return res;
+}
+
+llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
+    if (auto it = funcs_by_sym.find(sym); it != funcs_by_sym.end()) {
+        return it->second;
+    }
+    auto* voidTy = llvm::Type::getVoidTy(ctx);
+    auto* i64Ty = llvm::Type::getInt64Ty(ctx);
+    auto* i1Ty = llvm::Type::getInt1Ty(ctx);
+    auto* f64Ty = llvm::Type::getDoubleTy(ctx);
+    auto* ptrTy = llvm::PointerType::getUnqual(ctx);
+
+    llvm::FunctionType* ft = nullptr;
+    if (sym == "__llgo2_rt_init" || sym == "__llgo2_enter_c" ||
+        sym == "__llgo2_exit_c" || sym == "__llgo2_yield" ||
+        sym == "__llgo2_println_space" || sym == "__llgo2_println_nl" ||
+        sym == "__llgo2_panic_nil" || sym == "__llgo2_coro_requeue_self" ||
+        sym == "__llgo2_sched_run" || sym == "__llgo2_sched_begin_main" || sym == "__llgo2_gc_collect") {
+        ft = llvm::FunctionType::get(voidTy, false);
+    } else if (sym == "__llgo2_rt_init_args") {
+        ft = llvm::FunctionType::get(voidTy, {llvm::Type::getInt32Ty(ctx), ptrTy}, false);
+    } else if (sym == "__llgo2_memclr") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
+    } else if (sym == "__llgo2_alloc") {
+        ft = llvm::FunctionType::get(ptrTy, {i64Ty}, false);
+    } else if (sym == "__llgo2_alloc_gc") {
+        ft = llvm::FunctionType::get(ptrTy, {i64Ty, i64Ty, i64Ty}, false);
+    } else if (sym == "__llgo2_gc_register_global") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty, i64Ty}, false);
+    } else if (sym == "__llgo2_rtype_set_methods") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty}, false);
+    } else if (sym == "__llgo2_coro_spawn" || sym == "__llgo2_coro_run_sync") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
+    } else if (sym == "__llgo2_chan_make") {
+        ft = llvm::FunctionType::get(ptrTy, {i64Ty, i64Ty, i64Ty}, false);
+    } else if (sym == "__llgo2_chan_try_send" || sym == "__llgo2_chan_try_send_nb") {
+        ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy}, false);
+    } else if (sym == "__llgo2_chan_try_recv" || sym == "__llgo2_chan_try_recv_nb") {
+        ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy, ptrTy}, false);
+    } else if (sym == "__llgo2_chan_close") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy}, false);
+    } else if (sym == "__llgo2_str_concat") {
+        ft = llvm::FunctionType::get(stringStructTy(), {ptrTy, i64Ty, ptrTy, i64Ty}, false);
+    } else if (sym == "__llgo2_str_eq") {
+        ft = llvm::FunctionType::get(i1Ty, {ptrTy, i64Ty, ptrTy, i64Ty}, false);
+    } else if (sym == "__llgo2_str_cmp") {
+        ft = llvm::FunctionType::get(i64Ty, {ptrTy, i64Ty, ptrTy, i64Ty}, false);
+    } else if (sym == "__llgo2_utf8_next") {
+        ft = llvm::FunctionType::get(i64Ty, {ptrTy, i64Ty, i64Ty, ptrTy}, false);
+    } else if (sym == "__llgo2_panic_bounds") {
+        ft = llvm::FunctionType::get(voidTy, {i64Ty, i64Ty}, false);
+    } else if (sym == "__llgo2_println_int" || sym == "__llgo2_println_uint") {
+        ft = llvm::FunctionType::get(voidTy, {i64Ty}, false);
+    } else if (sym == "__llgo2_println_bool") {
+        ft = llvm::FunctionType::get(voidTy, {i1Ty}, false);
+    } else if (sym == "__llgo2_println_float") {
+        ft = llvm::FunctionType::get(voidTy, {f64Ty}, false);
+    } else if (sym == "__llgo2_println_complex") {
+        ft = llvm::FunctionType::get(voidTy, {f64Ty, f64Ty}, false);
+    } else if (sym == "__llgo2_println_str") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
+    } else if (sym == "__llgo2_slice_make") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty, i64Ty, i64Ty}, false);
+    } else if (sym == "__llgo2_slice_grow") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty, i64Ty}, false);
+    } else if (sym == "__llgo2_slice_append_slice") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty, i64Ty}, false);
+    } else if (sym == "__llgo2_copy") {
+        ft = llvm::FunctionType::get(i64Ty, {ptrTy, i64Ty, ptrTy, i64Ty, i64Ty}, false);
+    } else if (sym == "__llgo2_slice_clear") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty, i64Ty}, false);
+    } else if (sym == "__llgo2_map_clear") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy}, false);
+    } else if (sym == "__llgo2_map_iter_init") {
+        ft = llvm::FunctionType::get(ptrTy, {ptrTy}, false);
+    } else if (sym == "__llgo2_map_iter_next_int" || sym == "__llgo2_map_iter_next_str") {
+        ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy, ptrTy, i64Ty}, false);
+    } else if (sym == "__llgo2_panic_push") {
+        ft = llvm::FunctionType::get(ptrTy, {ptrTy}, false);
+    } else if (sym == "__llgo2_panic_pop" || sym == "__llgo2_panic_finish" || sym == "__llgo2_recover" || sym == "__llgo2_defer_drain") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy}, false);
+    } else if (sym == "__llgo2_defer_push") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, ptrTy}, false);
+    } else if (sym == "__llgo2_panic_throw") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
+    } else if (sym == "setjmp") {
+        ft = llvm::FunctionType::get(llvm::Type::getInt32Ty(ctx), {ptrTy}, false);
+        auto* fn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, sym, &mod);
+        fn->addFnAttr(llvm::Attribute::ReturnsTwice);
+        funcs_by_sym[sym] = fn;
+        return fn;
+    } else if (sym == "__llgo2_map_make") {
+        ft = llvm::FunctionType::get(ptrTy, {i64Ty, i64Ty}, false);
+    } else if (sym == "__llgo2_map_set_int" || sym == "__llgo2_map_get_int") {
+        ft = llvm::FunctionType::get(ptrTy, {ptrTy, i64Ty}, false);
+    } else if (sym == "__llgo2_map_del_int") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
+    } else if (sym == "__llgo2_map_set_str" || sym == "__llgo2_map_get_str") {
+        ft = llvm::FunctionType::get(ptrTy, {ptrTy, ptrTy, i64Ty}, false);
+    } else if (sym == "__llgo2_map_del_str") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty}, false);
+    } else if (sym == "__llgo2_map_len") {
+        ft = llvm::FunctionType::get(i64Ty, {ptrTy}, false);
+    } else if (sym == "__llgo2_memequal") {
+        ft = llvm::FunctionType::get(llvm::Type::getInt8Ty(ctx), {ptrTy, ptrTy, i64Ty}, false);
+    } else if (sym == "__llgo2_memmove") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty}, false);
+    } else if (sym == "__llgo2_bytes_to_str" || sym == "__llgo2_str_to_bytes" ||
+               sym == "__llgo2_runes_to_str" || sym == "__llgo2_str_to_runes") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty}, false);
+    } else if (sym == "__llgo2_rune_to_str") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
+    } else if (sym == "__llgo2_iface_eq") {
+        ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy, ptrTy, ptrTy, i64Ty, i64Ty}, false);
+    } else if (sym == "__llgo2_iface_assert") {
+        ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy, ptrTy, ptrTy, i64Ty, ptrTy}, false);
+    }
+    if (!ft) return nullptr;
+    auto* fn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, sym, &mod);
+    if (sym == "__llgo2_panic_bounds" || sym == "__llgo2_panic_nil" || sym == "__llgo2_panic_throw") {
+        fn->addFnAttr(llvm::Attribute::Cold);
+    }
+    funcs_by_sym[sym] = fn;
+    return fn;
+}
+
+llvm::GlobalVariable* UnitLowering::getPreemptFlag() {
+    if (auto* gv = mod.getGlobalVariable("__llgo2_preempt_flag")) return gv;
+    return new llvm::GlobalVariable(
+        mod, llvm::Type::getInt32Ty(ctx), false,
+        llvm::GlobalValue::ExternalLinkage, nullptr, "__llgo2_preempt_flag");
+}
+
+llvm::Value* UnitLowering::coerceValue(llvm::IRBuilder<>& builder, llvm::Value* v, llvm::Type* dstTy, bool isUnsigned) {
+    if (!v || !dstTy || v->getType() == dstTy) return v;
+    auto* srcTy = v->getType();
+    if (srcTy->isIntegerTy() && dstTy->isIntegerTy()) {
+        unsigned sw = srcTy->getIntegerBitWidth();
+        unsigned dw = dstTy->getIntegerBitWidth();
+        if (sw < dw) return isUnsigned ? builder.CreateZExt(v, dstTy) : builder.CreateSExt(v, dstTy);
+        if (sw > dw) return builder.CreateTrunc(v, dstTy);
+    }
+    if (srcTy->isFloatingPointTy() && dstTy->isFloatingPointTy()) return builder.CreateFPCast(v, dstTy);
+    if (srcTy->isIntegerTy() && dstTy->isFloatingPointTy()) {
+        return isUnsigned ? builder.CreateUIToFP(v, dstTy) : builder.CreateSIToFP(v, dstTy);
+    }
+    if (srcTy->isFloatingPointTy() && dstTy->isIntegerTy()) {
+        return isUnsigned ? builder.CreateFPToUI(v, dstTy) : builder.CreateFPToSI(v, dstTy);
+    }
+    if (srcTy->isPointerTy() && dstTy->isIntegerTy()) return builder.CreatePtrToInt(v, dstTy);
+    if (srcTy->isIntegerTy() && dstTy->isPointerTy()) return builder.CreateIntToPtr(v, dstTy);
+    return v;
+}
+
+} // namespace llgo2

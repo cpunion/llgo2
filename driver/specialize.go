@@ -4,7 +4,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/xgo-dev/llgo2/driver/exportcache"
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/internal/gofront/syntax"
 	"github.com/xgo-dev/llgo2/internal/specialize/specrun"
@@ -22,14 +21,18 @@ var specializableImports = map[string]bool{
 // before HIR/MIR/LLVM codegen. When all uses of a stdlib package in the entry
 // package are statically covered, that import is removed and unreachable stdlib
 // packages are pruned from the compilation graph.
-func specializeEntryGraph(loader *Loader, pkgs []*PackageFiles, spec *target.Spec, exp *exportcache.Store) []*PackageFiles {
+//
+// Passing the caller's mapImporter allows BuildModule to reuse already-checked
+// dependency *types2.Package objects (e.g. bytes, io, errors) instead of
+// re-parsing and re-checking them in Phase 1.
+func specializeEntryGraph(loader *Loader, pkgs []*PackageFiles, spec *target.Spec, imp *mapImporter) []*PackageFiles {
 	if len(pkgs) == 0 {
 		return pkgs
 	}
 	entry := pkgs[len(pkgs)-1]
 	hasCandidate := false
-	for _, imp := range entry.Imports {
-		if specializableImports[imp] {
+	for _, impPath := range entry.Imports {
+		if specializableImports[impPath] {
 			hasCandidate = true
 			break
 		}
@@ -43,10 +46,10 @@ func specializeEntryGraph(loader *Loader, pkgs []*PackageFiles, spec *target.Spe
 	}
 	// Lightweight types2-only check of entry package (zero HIR/MIR/LLVM work,
 	// using body-stripped API stubs from exportcache when available).
-	imp := newMapImporter(exp, spec.Fingerprint())
 	for _, pf := range pkgs[:len(pkgs)-1] {
 		imp.registerLazy(pf, spec, "")
 	}
+	imp.prefetchImports(entry.Imports)
 	entryCP, err := frontend.ParseAndCheck(frontend.Config{
 		PkgPath:   entry.ImportPath,
 		PkgDir:    entry.Dir,

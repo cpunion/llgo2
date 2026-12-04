@@ -1,0 +1,338 @@
+// --- Unified RTTI (Go 1.27 internal/abi.*Type + 48-byte llgo2_rtype_meta prefix) ---
+
+#define LLGO2_RTYPE_MAGIC 0x4C4C474F32525459ULL
+
+typedef struct {
+    const char* name;
+    int64_t     name_len;
+    void*       fn;
+} llgo2_rmethod;
+
+typedef struct {
+    uint64_t             magic;
+    int64_t              hash;
+    const char*          name;
+    int64_t              name_len;
+    const llgo2_rmethod* methods;
+    int64_t              num_methods;
+} llgo2_rtype_meta;
+
+typedef struct llgo2_rtype {
+    int64_t  size;        // 0:  abi.Type.Size_
+    int64_t  ptrdata;     // 8:  abi.Type.PtrBytes
+    uint32_t hash32;      // 16: abi.Type.Hash
+    uint8_t  tflag;       // 20: abi.Type.TFlag
+    uint8_t  align;       // 21: abi.Type.Align_
+    uint8_t  field_align; // 22: abi.Type.FieldAlign_
+    uint8_t  kind;        // 23: abi.Type.Kind_ (low 5 bits = Go abi.Kind)
+    void*    eq_fn;       // 24: abi.Type.Equal.code
+    void*    eq_env;      // 32: abi.Type.Equal.env
+    void*    gcdata;      // 40: abi.Type.GCData
+    int32_t  str_off;     // 48: abi.Type.Str
+    int32_t  ptr_to_this; // 52: abi.Type.PtrToThis
+} llgo2_rtype;
+
+static inline const llgo2_rtype_meta* rtype_get_meta(const llgo2_rtype* rt) {
+    if (!rt) return NULL;
+    const llgo2_rtype_meta* m = ((const llgo2_rtype_meta*)rt) - 1;
+    if (m->magic != LLGO2_RTYPE_MAGIC) return NULL;
+    return m;
+}
+
+void __llgo2_rtype_set_methods(void* rt_ptr, const llgo2_rmethod* methods, int64_t num_methods) {
+    if (!rt_ptr || !methods || num_methods <= 0) return;
+    llgo2_rtype_meta* m = ((llgo2_rtype_meta*)rt_ptr) - 1;
+    if (m->magic != LLGO2_RTYPE_MAGIC) return;
+    if (num_methods > m->num_methods) {
+        m->methods = methods;
+        m->num_methods = num_methods;
+    }
+}
+
+typedef struct {
+    void* vtable;
+    void* data;
+} llgo2_iface;
+
+bool __llgo2_type_equal_sized(void* env_size, const void* a, const void* b) {
+    int64_t sz = (int64_t)(intptr_t)env_size;
+    if (sz <= 0 || a == b) return true;
+    if (!a || !b) return false;
+    return memcmp(a, b, (size_t)sz) == 0;
+}
+
+bool __llgo2_type_equal_str(void* env, const void* a, const void* b) {
+    (void)env;
+    if (a == b) return true;
+    if (!a || !b) return false;
+    const llgo2_string* sa = (const llgo2_string*)a;
+    const llgo2_string* sb = (const llgo2_string*)b;
+    if (sa->len != sb->len) return false;
+    if (sa->len <= 0) return true;
+    return memcmp(sa->data, sb->data, (size_t)sa->len) == 0;
+}
+
+bool __llgo2_iface_eq(void* va, void* da, void* vb, void* db, int64_t a_empty, int64_t b_empty) {
+    if (!va && !vb) return true;
+    if (!va || !vb) return false;
+    const llgo2_rtype* ra = a_empty ? (const llgo2_rtype*)va : *(const llgo2_rtype* const*)va;
+    const llgo2_rtype* rb = b_empty ? (const llgo2_rtype*)vb : *(const llgo2_rtype* const*)vb;
+    // Defensive unwrap in case an empty interface still holds a non-empty vtable pointer.
+    if (ra && !rtype_get_meta(ra)) {
+        const llgo2_rtype* maybe = *(const llgo2_rtype* const*)va;
+        if (maybe && rtype_get_meta(maybe)) ra = maybe;
+    }
+    if (rb && !rtype_get_meta(rb)) {
+        const llgo2_rtype* maybe = *(const llgo2_rtype* const*)vb;
+        if (maybe && rtype_get_meta(maybe)) rb = maybe;
+    }
+    if (!ra || !rb) return ra == rb;
+    if (ra != rb) {
+        if (ra->hash32 != rb->hash32 || ra->kind != rb->kind || ra->size != rb->size) {
+            return false;
+        }
+    }
+    if ((ra->tflag & (1u << 5)) != 0) { // abi.TFlagDirectIface
+        return da == db;
+    }
+    if (da == db) return true;
+    if (!da || !db) return false;
+    if (ra->eq_fn) {
+        typedef bool (*eq_fn_t)(void*, const void*, const void*);
+        return ((eq_fn_t)ra->eq_fn)(ra->eq_env, da, db);
+    }
+    return false;
+}
+
+bool __llgo2_iface_assert(const llgo2_rtype* rt, void* data, const char** req_names, const int64_t* req_lens, int64_t num_req, llgo2_iface* out) {
+    if (!rt) return false;
+    if (num_req == 0) {
+        out->vtable = (void*)rt;
+        out->data = data;
+        return true;
+    }
+    const llgo2_rtype_meta* meta = rtype_get_meta(rt);
+    if (!meta) return false;
+    void** vt = (void**)calloc((size_t)(num_req + 1), sizeof(void*));
+    vt[0] = (void*)rt;
+    for (int64_t i = 0; i < num_req; i++) {
+        void* found = NULL;
+        for (int64_t j = 0; j < meta->num_methods; j++) {
+            if (meta->methods[j].name_len == req_lens[i] &&
+                memcmp(meta->methods[j].name, req_names[i], (size_t)req_lens[i]) == 0) {
+                found = meta->methods[j].fn;
+                break;
+            }
+        }
+        if (!found) {
+            free(vt);
+            return false;
+        }
+        vt[i + 1] = found;
+    }
+    out->vtable = vt;
+    out->data = data;
+    return true;
+}
+
+int64_t __llgo2_rtype_kind(void* vtable) {
+    if (!vtable) return 0;
+    llgo2_rtype* rt = (llgo2_rtype*)vtable;
+    return (int64_t)(rt->kind & 0x1Fu);
+}
+
+int64_t __llgo2_rtype_size(void* vtable) {
+    if (!vtable) return 0;
+    llgo2_rtype* rt = (llgo2_rtype*)vtable;
+    return rt->size;
+}
+
+llgo2_string __llgo2_rtype_name(void* vtable) {
+    llgo2_string empty = { "", 0 };
+    if (!vtable) return empty;
+    const llgo2_rtype_meta* meta = rtype_get_meta((const llgo2_rtype*)vtable);
+    if (!meta || !meta->name) return empty;
+    llgo2_string out = { meta->name, meta->name_len };
+    return out;
+}
+
+// --- Real panic / recover unwinding with setjmp/longjmp defer frames ---
+
+typedef struct {
+    void* code;
+    void* env;
+} llgo2_defer_entry;
+
+typedef struct llgo2_panic_frame {
+    struct llgo2_panic_frame* prev;
+    llgo2_iface               val;
+    llgo2_defer_entry*        defers;
+    int64_t                   defers_len;
+    int64_t                   defers_cap;
+    uint8_t                   panicking;
+    uint8_t                   recovered;
+    uint8_t                   in_defer_drain;
+    uint8_t                   _pad[5];
+#if LLGO2_HAS_PTHREAD
+    jmp_buf                   jbuf;
+    jmp_buf                   drain_jbuf;
+#endif
+} llgo2_panic_frame;
+
+static LLGO2_TLS llgo2_panic_frame* tls_panic_top = NULL;
+
+void* __llgo2_panic_push(void* raw_frame) {
+    llgo2_panic_frame* f = (llgo2_panic_frame*)raw_frame;
+    memset(f, 0, sizeof(llgo2_panic_frame));
+    f->prev = tls_panic_top;
+    tls_panic_top = f;
+#if LLGO2_HAS_PTHREAD
+    return (void*)&f->jbuf;
+#else
+    return raw_frame;
+#endif
+}
+
+void __llgo2_defer_push(void* raw_frame, void* code, void* env) {
+    llgo2_panic_frame* f = (llgo2_panic_frame*)raw_frame;
+    if (!f || !code) return;
+    if (f->defers_len >= f->defers_cap) {
+        int64_t new_cap = f->defers_cap == 0 ? 8 : f->defers_cap * 2;
+        llgo2_defer_entry* nd = (llgo2_defer_entry*)realloc(f->defers, (size_t)new_cap * sizeof(llgo2_defer_entry));
+        if (!nd) {
+            fprintf(stderr, "fatal error: out of memory growing defer stack\n");
+            abort();
+        }
+        f->defers = nd;
+        f->defers_cap = new_cap;
+    }
+    f->defers[f->defers_len].code = code;
+    f->defers[f->defers_len].env = env;
+    f->defers_len++;
+}
+
+void __llgo2_defer_drain(void* raw_frame) {
+    llgo2_panic_frame* f = (llgo2_panic_frame*)raw_frame;
+    if (!f) return;
+    while (f->defers_len > 0) {
+        llgo2_defer_entry d = f->defers[--f->defers_len];
+        if (!d.code) continue;
+        f->in_defer_drain = 1;
+#if LLGO2_HAS_PTHREAD
+        if (setjmp(f->drain_jbuf) == 0) {
+            typedef void (*defer_fn_t)(void*);
+            ((defer_fn_t)d.code)(d.env);
+        }
+#else
+        typedef void (*defer_fn_t)(void*);
+        ((defer_fn_t)d.code)(d.env);
+#endif
+        f->in_defer_drain = 0;
+    }
+    if (f->defers) {
+        free(f->defers);
+        f->defers = NULL;
+        f->defers_len = 0;
+        f->defers_cap = 0;
+    }
+}
+
+void __llgo2_panic_pop(void* raw_frame) {
+    llgo2_panic_frame* f = (llgo2_panic_frame*)raw_frame;
+    if (f && f->defers) {
+        free(f->defers);
+        f->defers = NULL;
+        f->defers_len = 0;
+        f->defers_cap = 0;
+    }
+    if (tls_panic_top == f) {
+        tls_panic_top = f->prev;
+    }
+}
+
+void __llgo2_panic_throw(void* vtable, void* data) {
+#ifdef __APPLE__
+    if (getenv("LLGO2_TRACE_PANIC")) {
+        void* frames[32];
+        int nf = backtrace(frames, 32);
+        backtrace_symbols_fd(frames, nf, 2);
+    }
+#endif
+    // Skip past frames that are already unwinding (a defer outside drain_jbuf
+    // called panic(r)), but STOP at any frame currently inside __llgo2_defer_drain
+    // so remaining defers in that frame still execute!
+    while (tls_panic_top && tls_panic_top->panicking && !tls_panic_top->in_defer_drain) {
+        tls_panic_top = tls_panic_top->prev;
+    }
+    llgo2_panic_frame* f = tls_panic_top;
+    if (f && f->in_defer_drain) {
+        f->val.vtable = vtable;
+        f->val.data = data;
+        f->panicking = 1;
+        f->recovered = 0;
+#if LLGO2_HAS_PTHREAD
+        longjmp(f->drain_jbuf, 1);
+#else
+        fprintf(stderr, "panic: uncaught runtime panic in defer\n");
+        abort();
+#endif
+    }
+    if (!f) {
+        if (vtable && data) {
+#ifdef __APPLE__
+            if (getenv("LLGO2_TRACE_PANIC")) {
+                void* frames[32];
+                int nf = backtrace(frames, 32);
+                backtrace_symbols_fd(frames, nf, 2);
+            }
+#endif
+            llgo2_rtype* rt = (llgo2_rtype*)vtable;
+            if ((rt->kind & 0x1Fu) == 24) { // Go abi.String
+                llgo2_string* s = (llgo2_string*)data;
+                fprintf(stderr, "panic: %.*s\n", (int)s->len, s->data ? s->data : "");
+                abort();
+            } else {
+                const llgo2_rtype_meta* meta = rtype_get_meta(rt);
+                if (meta && meta->name) {
+                    fprintf(stderr, "panic: (%.*s)\n", (int)meta->name_len, meta->name);
+                    abort();
+                }
+            }
+        }
+        fprintf(stderr, "panic: uncaught runtime panic\n");
+        abort();
+    }
+    f->val.vtable = vtable;
+    f->val.data = data;
+    f->panicking = 1;
+    f->recovered = 0;
+#if LLGO2_HAS_PTHREAD
+    longjmp(f->jbuf, 1);
+#else
+    fprintf(stderr, "panic: uncaught runtime panic\n");
+    abort();
+#endif
+}
+
+void __llgo2_panic_finish(void* raw_frame) {
+    llgo2_panic_frame* f = (llgo2_panic_frame*)raw_frame;
+    bool rethrow = (f->panicking && !f->recovered);
+    llgo2_iface v = f->val;
+    if (tls_panic_top == f) {
+        tls_panic_top = f->prev;
+    }
+    if (rethrow) {
+        __llgo2_panic_throw(v.vtable, v.data);
+    }
+}
+
+void __llgo2_recover(llgo2_iface* out) {
+    out->vtable = NULL;
+    out->data = NULL;
+    llgo2_panic_frame* f = tls_panic_top;
+    if (f && f->panicking && !f->recovered) {
+        f->recovered = 1;
+        *out = f->val;
+    }
+}
+

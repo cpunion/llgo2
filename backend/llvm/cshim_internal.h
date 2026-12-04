@@ -1,0 +1,400 @@
+#ifndef LLGO2_CSHIM_INTERNAL_H
+#define LLGO2_CSHIM_INTERNAL_H
+
+#include "llgo2_llvm.h"
+
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/Function.h"
+#include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Module.h"
+
+namespace llvm {
+class TargetMachine;
+} // namespace llvm
+
+struct llgo2_session {
+    llvm::LLVMContext ctx;
+    std::unique_ptr<llvm::TargetMachine> tm;
+    std::string triple;
+    uint8_t default_opt = 0;
+    ~llgo2_session();
+};
+
+namespace llgo2 {
+
+char* dup_string(const std::string& s);
+void set_err(char** err_out, const std::string& msg);
+
+enum HirTypeKind : uint8_t {
+    TypeInvalid = 0,
+    TypeVoid = 1,
+    TypeBool = 2,
+    TypeInt = 3,
+    TypeInt8 = 4,
+    TypeInt16 = 5,
+    TypeInt32 = 6,
+    TypeInt64 = 7,
+    TypeUint = 8,
+    TypeUint8 = 9,
+    TypeUint16 = 10,
+    TypeUint32 = 11,
+    TypeUint64 = 12,
+    TypeUintptr = 13,
+    TypeFloat32 = 14,
+    TypeFloat64 = 15,
+    TypeString = 16,
+    TypeUnsafePtr = 17,
+    TypePointer = 18,
+    TypeSlice = 19,
+    TypeArray = 20,
+    TypeStruct = 21,
+    TypeInterface = 22,
+    TypeSignature = 23,
+    TypeMap = 24,
+    TypeChan = 25,
+    TypeTuple = 26,
+    TypeComplex64 = 27,
+    TypeComplex128 = 28,
+};
+
+// Must match mir.Op in mir/mir.go exactly.
+enum MirOp : uint16_t {
+    OpInvalid = 0,
+    OpInitMem = 1,
+    OpParam = 2,
+    OpPhi = 3,
+    OpConstInt = 4,
+    OpConstFloat = 5,
+    OpConstBool = 6,
+    OpConstString = 7,
+    OpConstNil = 8,
+    OpAdd = 9,
+    OpSub = 10,
+    OpMul = 11,
+    OpDiv = 12,
+    OpRem = 13,
+    OpCmpEq = 14,
+    OpCmpNeq = 15,
+    OpCmpLt = 16,
+    OpCmpLeq = 17,
+    OpCmpGt = 18,
+    OpCmpGeq = 19,
+    OpBitAnd = 20,
+    OpBitOr = 21,
+    OpBitXor = 22,
+    OpShl = 23,
+    OpShr = 24,
+    OpNeg = 25,
+    OpNot = 26,
+    OpConvert = 27,
+    OpAlloc = 28,
+    OpHeapAlloc = 29,
+    OpGlobalAddr = 30,
+    OpFieldAddr = 31,
+    OpFieldExtract = 32,
+    OpLoad = 33,
+    OpStore = 34,
+    OpWriteBarrier = 35,
+    OpSliceIndex = 36,
+    OpStringLen = 37,
+    OpStringConcat = 38,
+    OpStringEq = 39,
+    OpNilCheck = 40,
+    OpMakeInterface = 41,
+    OpIfaceInvoke = 42,
+    OpDeferPush = 43,
+    OpDeferRun = 44,
+    OpGoSpawn = 45,
+    OpCall = 46,
+    OpForeignCall = 47,
+    OpIntrinsic = 48,
+    OpPreemptCheck = 49,
+    OpCoroSuspend = 50,
+    OpPackTuple = 51,
+    OpExtractTuple = 52,
+    OpSliceCap = 53,
+    OpSliceMake = 54,
+    OpSliceAppend = 55,
+    OpSliceSub = 56,
+    OpSliceElemAddr = 57,
+    OpMakeClosure = 58,
+    OpCallClosure = 59,
+    OpMapMake = 60,
+    OpMapGet = 61,
+    OpMapSet = 62,
+    OpMapDelete = 63,
+    OpMapLen = 64,
+    OpChanMake = 65,
+    OpChanSend = 66,
+    OpChanRecv = 67,
+    OpChanClose = 68,
+    OpChanTrySend = 69,
+    OpChanTryRecv = 70,
+    OpTypeAssert = 71,
+    OpCopy = 72,
+    OpClear = 73,
+    OpSliceAppendSlice = 74,
+    OpUnsafeAdd = 75,
+    OpUnsafeSlice = 76,
+    OpUnsafeData = 77,
+    OpUnsafeString = 78,
+    OpPanic = 79,
+    OpRecover = 80,
+    OpMapIterInit = 81,
+    OpMapIterNext = 82,
+    OpConstComplex = 83,
+    OpComplexMake = 84,
+    OpComplexReal = 85,
+    OpComplexImag = 86,
+};
+
+enum MirFlags : uint32_t {
+    FlagNonNil      = 1u << 0,
+    FlagInBounds    = 1u << 1,
+    FlagCWrapSafe   = 1u << 5,
+    FlagNonBlocking = 1u << 6,
+    FlagVariadicC   = 1u << 7,
+    FlagIsMem       = 1u << 9,
+    FlagVolatile    = 1u << 10,
+};
+
+enum MirTerm : uint8_t {
+    TermInvalid = 0,
+    TermJump = 1,
+    TermBranch = 2,
+    TermReturn = 3,
+    TermUnreachable = 4,
+};
+
+constexpr int64_t kBuiltinCStr = 3;
+constexpr uint32_t kNoValue = ~uint32_t(0);
+
+struct WireReader {
+    const uint8_t* data;
+    size_t len;
+    size_t pos = 0;
+    bool ok = true;
+
+    uint8_t u8() {
+        if (!ok || pos + 1 > len) { ok = false; return 0; }
+        return data[pos++];
+    }
+    uint16_t u16() {
+        if (!ok || pos + 2 > len) { ok = false; return 0; }
+        uint16_t v; std::memcpy(&v, data + pos, 2); pos += 2; return v;
+    }
+    uint32_t u32() {
+        if (!ok || pos + 4 > len) { ok = false; return 0; }
+        uint32_t v; std::memcpy(&v, data + pos, 4); pos += 4; return v;
+    }
+    int64_t i64() {
+        if (!ok || pos + 8 > len) { ok = false; return 0; }
+        int64_t v; std::memcpy(&v, data + pos, 8); pos += 8; return v;
+    }
+    std::string str() {
+        uint32_t n = u32();
+        if (!ok || pos + n > len) { ok = false; return {}; }
+        std::string s(reinterpret_cast<const char*>(data + pos), n);
+        pos += n;
+        return s;
+    }
+};
+
+struct WireField {
+    uint32_t type = 0;
+    int64_t offset = 0;
+    std::string name;
+    std::string tag;
+    bool embedded = false;
+};
+
+struct WireType {
+    uint8_t kind = 0;
+    std::string name;
+    int64_t size = 0;
+    int64_t align = 1;
+    uint32_t elem = 0;
+    int64_t length = 0;
+    int64_t ptr_data = 0;
+    uint64_t bitmap = 0;
+    std::vector<WireField> fields;
+    std::vector<std::string> methods;
+};
+
+enum CabiCallConv : uint8_t {
+    CallConvGo = 0,
+    CallConvC = 1,
+    CallConvAsync = 2,
+    CallConvInternal = 3,
+    CallConvIntrinsic = 4,
+};
+
+enum CabiPassKind : uint8_t {
+    PassIgnore = 0,
+    PassDirect = 1,
+    PassCoerce = 2,
+    PassIndirect = 3,
+    PassByVal = 4,
+};
+
+enum CabiRetKind : uint8_t {
+    RetVoid = 0,
+    RetDirect = 1,
+    RetCoerce = 2,
+    RetSRet = 3,
+};
+
+struct WireParamABI {
+    uint8_t kind = PassDirect;
+    std::vector<uint8_t> regs;
+};
+
+struct WireCABISig {
+    uint8_t call_conv = CallConvGo;
+    bool has_cabi_wrap = false;
+    uint8_t ret_kind = RetVoid;
+    std::vector<uint8_t> ret_regs;
+    uint32_t go_ret_tid = 0;
+    std::vector<uint32_t> go_param_tids;
+    std::vector<WireParamABI> params;
+};
+
+struct WireDecl {
+    std::string sym;
+    std::string go_name;
+    uint8_t link_ns = 0;
+    uint8_t call_conv = CallConvGo;
+    bool variadic_c = false;
+    bool is_external = false;
+    bool has_abi = false;
+    uint8_t ret_kind = RetVoid;
+    std::vector<uint8_t> ret_regs;
+    std::vector<WireParamABI> params_abi;
+    std::vector<uint32_t> param_types;
+    std::vector<uint32_t> result_types;
+};
+
+struct WireValue {
+    uint32_t block = 0;
+    uint16_t op = 0;
+    uint32_t type = 0;
+    int64_t aux_int = 0;
+    std::string aux_sym;
+    uint32_t arg_off = 0;
+    uint16_t arg_len = 0;
+    uint32_t flags = 0;
+    uint32_t line = 0;
+};
+
+struct WireBlock {
+    std::string label;
+    std::vector<uint32_t> preds;
+    std::vector<uint32_t> succs;
+    std::vector<uint32_t> values;
+    uint8_t term = 0;
+    uint32_t cond = kNoValue;
+    uint32_t ret_val = kNoValue;
+    uint32_t term_mem = kNoValue;
+};
+
+struct WireFunc {
+    std::string name;
+    std::vector<WireValue> values;
+    std::vector<uint32_t> args;
+    std::vector<WireBlock> blocks;
+};
+
+struct UnitLowering {
+    llvm::LLVMContext& ctx;
+    llvm::Module& mod;
+    uint32_t ptr_size = 8;
+    uint32_t word_size = 8;
+    std::vector<WireType> types;
+    std::vector<llvm::Type*> llvm_types;
+    std::unordered_map<std::string, llvm::Function*> funcs_by_sym;
+    std::unordered_map<std::string, llvm::Function*> funcs_by_goname;
+    std::unordered_map<std::string, WireCABISig> cabi_by_sym;
+    std::unordered_map<std::string, llvm::GlobalVariable*> globals_by_sym;
+    std::vector<llvm::Constant*> vtables;
+    llvm::StructType* go_string_ty = nullptr;
+    llvm::StructType* go_slice_ty = nullptr;
+    llvm::StructType* go_iface_ty = nullptr;
+    llvm::StructType* go_closure_ty = nullptr;
+    llvm::StructType* go_rtype_ty = nullptr;
+    llvm::StructType* go_rtype_meta_ty = nullptr;
+    llvm::StructType* go_sfield_ty = nullptr;
+    llvm::StructType* go_rmethod_ty = nullptr;
+    llvm::StructType* go_complex64_ty = nullptr;
+    llvm::StructType* go_complex128_ty = nullptr;
+
+
+    llvm::StructType* complex64StructTy();
+    llvm::StructType* complex128StructTy();
+    llvm::StructType* rmethodStructTy();
+    llvm::StructType* rtypeMetaStructTy();
+    llvm::StructType* abiStructFieldTy();
+    llvm::StructType* rtypeStructTy();
+    static uint8_t toGoABIKind(uint8_t hirKind);
+    llvm::Type* wordIntTy();
+    llvm::StructType* stringStructTy();
+    llvm::StructType* sliceStructTy();
+    llvm::StructType* ifaceStructTy();
+    llvm::StructType* closureStructTy();
+    llvm::FunctionType* signatureToLLVMFuncType(uint32_t sigTid, bool withLeadingPtr);
+    bool isUnsignedType(uint32_t tid) const;
+    llvm::Type* toLLVMType(uint32_t tid);
+    llvm::Function* getOrDeclareRuntime(const std::string& sym);
+    llvm::GlobalVariable* getPreemptFlag();
+    llvm::Value* coerceValue(llvm::IRBuilder<>& builder, llvm::Value* v, llvm::Type* dstTy, bool isUnsigned);
+};
+
+struct GlobalRootInfo {
+    llvm::GlobalVariable* gv = nullptr;
+    int64_t ptr_data = 0;
+    uint64_t bitmap = 0;
+};
+
+struct RTypeMethodsReg {
+    llvm::Constant* rtypePtr = nullptr;
+    llvm::Constant* methodsPtr = nullptr;
+    int64_t numMethods = 0;
+};
+
+void session_set_module_layout(llgo2_session* sess, llvm::Module& mod, const std::string& triple_str);
+int optimize_and_emit(llgo2_session* sess,
+                      llvm::Module& mod,
+                      const std::string& triple_str,
+                      const llgo2_compile_opts* opts,
+                      llgo2_compile_result* out,
+                      bool dump_ir_on_verify_err,
+                      char** err_out);
+
+void decode_rtti_and_vtables(llgo2_session* sess,
+                             llvm::Module& mod,
+                             UnitLowering& ul,
+                             WireReader& r,
+                             std::vector<RTypeMethodsReg>& vtable_method_regs);
+
+void emit_module_epilogue(llgo2_session* sess,
+                          llvm::Module& mod,
+                          UnitLowering& ul,
+                          const std::vector<GlobalRootInfo>& gc_global_roots,
+                          const std::string& entry_main,
+                          bool entry_main_is_coro,
+                          const std::vector<std::string>& init_syms);
+
+} // namespace llgo2
+
+#endif // LLGO2_CSHIM_INTERNAL_H

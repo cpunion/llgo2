@@ -34,6 +34,9 @@ func preprocessCgoGraph(
 		if !cgo.HasImportC(pf.Sources) {
 			continue
 		}
+		if os.Getenv("LLGO2_PROFILE") != "" {
+			fmt.Fprintf(os.Stderr, "[llgo2-profile] cgo.Process %s (lazy=%v hasC=%v)\n", pf.ImportPath, pf.lazySources, pf.HasImportC)
+		}
 		cres, err := cgo.Process(cgo.Request{
 			PkgPath:  pf.ImportPath,
 			PkgDir:   pf.Dir,

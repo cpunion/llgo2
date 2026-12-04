@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/xgo-dev/llgo2/backend"
 	"github.com/xgo-dev/llgo2/directive"
@@ -152,12 +153,15 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	if req.CacheDir != "" {
 		expStore = exportcache.New(filepath.Join(req.CacheDir, "exp"))
 	}
+	prof := os.Getenv("LLGO2_PROFILE") != ""
+	t0 := time.Now()
 	loader := NewLoader(mod, req.GOROOT, req.Target, req.Overlay)
 	loader.Exp = expStore
 	pkgs, err := loader.LoadGraph(req.EntryPkg)
 	if err != nil {
 		return nil, err
 	}
+	tLoad := time.Now()
 
 	tmpDir, err := os.MkdirTemp("", "llgo2-mod-*")
 	if err != nil {
@@ -173,16 +177,19 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	if err != nil {
 		return nil, err
 	}
+	tCgo := time.Now()
 
-	if req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo {
-		pkgs = specializeEntryGraph(loader, pkgs, req.Target, expStore)
-	}
-
-	stats := &BuildStats{TotalPackages: len(pkgs)}
 	targetFP := req.Target.Fingerprint()
 	if req.Opts.DebugInfo {
 		targetFP += ":g"
 	}
+	imp := newMapImporter(expStore, targetFP)
+	if req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo {
+		pkgs = specializeEntryGraph(loader, pkgs, req.Target, imp)
+	}
+	tSpec := time.Now()
+
+	stats := &BuildStats{TotalPackages: len(pkgs)}
 
 	// Kick off runtime C compilation concurrently with Go package compilation.
 	type rtRes struct {
@@ -232,7 +239,6 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	depHIRs := make(map[string]*hir.Package, len(pkgs))
 	hirReaders := make(map[string]*hir.Reader, len(pkgs))
 	checkedByPath := make(map[string]*frontend.CheckedPackage, len(pkgs))
-	imp := newMapImporter(expStore, targetFP)
 
 	// Phase 1: Parallel Frontend + Unified HIR DAG (cache-hit packages load .llgounified directly!).
 	hirErr := builddag.Run(context.Background(), dagNodes, 0, func(ctx context.Context, impPath string) error {
@@ -299,6 +305,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	if hirErr != nil {
 		return stats, hirErr
 	}
+	tHIR := time.Now()
 
 	// Phase 2: Closed-world reachability & pure-init / reflect method-table pruning!
 	// Unreachable pure-init packages (such as `unicode` when only bytes.Buffer is used)
@@ -357,6 +364,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		codegenNodes = append(codegenNodes, builddag.Node{ID: pf.ImportPath})
 	}
 
+	tReach := time.Now()
 	cgErr := builddag.Run(context.Background(), codegenNodes, 0, func(ctx context.Context, impPath string) error {
 		idx := pkgIdxByPath[impPath]
 		pf := pkgByPath[impPath]
@@ -541,6 +549,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	if cgErr != nil {
 		return stats, cgErr
 	}
+	tCodegen := time.Now()
 
 	stats.TotalPackages = 0
 	var objFiles []string
@@ -646,6 +655,19 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	}
 	if err := linkObjectsForTarget(req.Target, req.CacheDir, objFiles, rt.obj, allLibs, req.OutputPath); err != nil {
 		return stats, err
+	}
+	if prof {
+		tLink := time.Now()
+		fmt.Fprintf(os.Stderr, "[llgo2-profile] total=%v load=%v cgo=%v spec=%v hir=%v reach=%v codegen=%v link=%v (pkgs=%d hits=%d misses=%d compiled=%v)\n",
+			tLink.Sub(t0).Round(time.Millisecond),
+			tLoad.Sub(t0).Round(time.Millisecond),
+			tCgo.Sub(tLoad).Round(time.Millisecond),
+			tSpec.Sub(tCgo).Round(time.Millisecond),
+			tHIR.Sub(tSpec).Round(time.Millisecond),
+			tReach.Sub(tHIR).Round(time.Millisecond),
+			tCodegen.Sub(tReach).Round(time.Millisecond),
+			tLink.Sub(tCodegen).Round(time.Millisecond),
+			stats.TotalPackages, stats.CacheHits, stats.CacheMisses, stats.CompiledPkgs)
 	}
 	return stats, nil
 }
@@ -1135,7 +1157,7 @@ func (m *mapImporter) snapshotPkgs() map[string]*types2.Package {
 
 func computeAPIKey(pf *PackageFiles, targetFP string) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "api-v1\n%s\n%s\n%s\n", pf.ImportPath, targetFP, pf.GoVersion)
+	fmt.Fprintf(h, "api-v3\n%s\n%s\n%s\n", pf.ImportPath, targetFP, pf.GoVersion)
 	if len(pf.Sources) == 0 && len(pf.GoDigests) > 0 {
 		for _, d := range pf.GoDigests {
 			fmt.Fprintf(h, "%s:%s\n", d.Name, d.Sha8)
@@ -1174,6 +1196,7 @@ func (m *mapImporter) Import(path string) (*types2.Package, error) {
 				}
 			}
 			if len(apiSrcs) > 0 {
+				m.prefetchImports(extractImportsFromSources(apiSrcs))
 				cp, err := frontend.ParseAndCheck(frontend.Config{
 					PkgPath:                  lp.pf.ImportPath,
 					GoVersion:                lp.pf.GoVersion,
@@ -1186,6 +1209,9 @@ func (m *mapImporter) Import(path string) (*types2.Package, error) {
 					lp.cp = cp
 					return
 				}
+				if os.Getenv("LLGO2_PROFILE") != "" {
+					fmt.Fprintf(os.Stderr, "[llgo2-profile] api-fallback %s: %v\n", lp.pf.ImportPath, err)
+				}
 			}
 		}
 		// Fallback to full sources if stripped API could not be typechecked.
@@ -1193,6 +1219,7 @@ func (m *mapImporter) Import(path string) (*types2.Package, error) {
 			lp.err = err
 			return
 		}
+		m.prefetchImports(lp.pf.Imports)
 		cp, err := frontend.ParseAndCheck(frontend.Config{
 			PkgPath:   lp.pf.ImportPath,
 			GoVersion: lp.pf.GoVersion,
@@ -1214,6 +1241,35 @@ func (m *mapImporter) Import(path string) (*types2.Package, error) {
 	m.asts[path] = lp.cp
 	m.mu.Unlock()
 	return lp.pkg, nil
+}
+
+// prefetchImports resolves multiple direct imports concurrently across CPU cores.
+// Because Go package imports form a strict DAG and each lazyPkg uses sync.Once,
+// parallel prefetch is race-free, deadlock-free, and only touches packages actually
+// referenced by stripped API stubs.
+func (m *mapImporter) prefetchImports(imports []string) {
+	if len(imports) < 2 {
+		return
+	}
+	var wg sync.WaitGroup
+	for _, dep := range imports {
+		if dep == "unsafe" || dep == "C" {
+			continue
+		}
+		m.mu.RLock()
+		_, done := m.pkgs[dep]
+		_, hasLazy := m.lazyByPath[dep]
+		m.mu.RUnlock()
+		if done || !hasLazy {
+			continue
+		}
+		wg.Add(1)
+		go func(p string) {
+			defer wg.Done()
+			_, _ = m.Import(p)
+		}(dep)
+	}
+	wg.Wait()
 }
 
 func buildStdlibRuntimeHooksObj(llComp backend.LLCompiler, spec *target.Spec, opts backend.Options, tmpDir string) (string, error) {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -187,49 +188,82 @@ func (c *Cache) LookupAsm(actionID string) []string {
 
 // GetOrCompileRuntime compiles runtimeC into a relocatable .o with section-level
 // dead-stripping flags and caches it by content hash + target + opt level.
+// Because runtimeC may #include sibling .c/.h files in its directory, both the
+// fast (mtime, size) sidecar check and the SHA-256 hash cover all sibling .c/.h
+// files in filepath.Dir(runtimeC).
 func (c *Cache) GetOrCompileRuntime(runtimeC, targetFP string, opt backend.OptLevel, tmpDir string) (string, error) {
 	if runtimeC == "" {
 		return "", nil
 	}
-	// Fast path: check (mtime, size) sidecar so warm builds skip reading & hashing llgo2_rt.c.
-	var stMtime, stSize int64
+	rtDir := filepath.Dir(runtimeC)
+	entries, err := os.ReadDir(rtDir)
+	var rtFiles []string
+	var maxMtime, sumSize int64
+	if err == nil {
+		for _, de := range entries {
+			if de.IsDir() {
+				continue
+			}
+			name := de.Name()
+			if !strings.HasSuffix(name, ".c") && !strings.HasSuffix(name, ".h") {
+				continue
+			}
+			full := filepath.Join(rtDir, name)
+			if st, serr := de.Info(); serr == nil {
+				rtFiles = append(rtFiles, full)
+				if mt := st.ModTime().UnixNano(); mt > maxMtime {
+					maxMtime = mt
+				}
+				sumSize += st.Size()
+			}
+		}
+		sort.Strings(rtFiles)
+	}
+	if len(rtFiles) == 0 {
+		rtFiles = []string{runtimeC}
+		if st, serr := os.Stat(runtimeC); serr == nil {
+			maxMtime = st.ModTime().UnixNano()
+			sumSize = st.Size()
+		}
+	}
+
+	// Fast path: check (maxMtime, sumSize, fileCount) sidecar so warm builds skip reading & hashing.
 	var metaPath string
-	if c != nil && c.Dir != "" {
-		if st, err := os.Stat(runtimeC); err == nil {
-			stMtime = st.ModTime().UnixNano()
-			stSize = st.Size()
-			mh := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d", runtimeC, targetFP, opt)))
-			metaPath = filepath.Join(c.Dir, "rtmeta_"+hex.EncodeToString(mh[:8])+".txt")
-			if mb, err := os.ReadFile(metaPath); err == nil {
-				parts := strings.Split(strings.TrimSpace(string(mb)), "\n")
-				if len(parts) == 3 {
-					mt, e1 := strconv.ParseInt(parts[0], 10, 64)
-					sz, e2 := strconv.ParseInt(parts[1], 10, 64)
-					if e1 == nil && e2 == nil && mt == stMtime && sz == stSize {
-						cand := filepath.Join(c.Dir, parts[2])
-						if _, err := os.Stat(cand); err == nil {
-							return cand, nil
-						}
+	if c != nil && c.Dir != "" && sumSize > 0 {
+		mh := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d\x00%d", runtimeC, targetFP, opt, len(rtFiles))))
+		metaPath = filepath.Join(c.Dir, "rtmeta_"+hex.EncodeToString(mh[:8])+".txt")
+		if mb, err := os.ReadFile(metaPath); err == nil {
+			parts := strings.Split(strings.TrimSpace(string(mb)), "\n")
+			if len(parts) == 3 {
+				mt, e1 := strconv.ParseInt(parts[0], 10, 64)
+				sz, e2 := strconv.ParseInt(parts[1], 10, 64)
+				if e1 == nil && e2 == nil && mt == maxMtime && sz == sumSize {
+					cand := filepath.Join(c.Dir, parts[2])
+					if _, err := os.Stat(cand); err == nil {
+						return cand, nil
 					}
 				}
 			}
 		}
 	}
-	data, err := os.ReadFile(runtimeC)
-	if err != nil {
-		return "", err
-	}
 	h := sha256.New()
-	fmt.Fprintf(h, "rt=v1\ntarget=%s\nopt=%d\n", targetFP, opt)
-	h.Write(data)
+	fmt.Fprintf(h, "rt=v2\ntarget=%s\nopt=%d\n", targetFP, opt)
+	for _, f := range rtFiles {
+		data, rerr := os.ReadFile(f)
+		if rerr != nil {
+			return "", rerr
+		}
+		fmt.Fprintf(h, "f=%s\nlen=%d\n", filepath.Base(f), len(data))
+		h.Write(data)
+	}
 	key := "rt_" + hex.EncodeToString(h.Sum(nil))[:20] + ".o"
 
 	outPath := filepath.Join(tmpDir, key)
 	if c != nil && c.Dir != "" {
 		outPath = filepath.Join(c.Dir, key)
 		if _, err := os.Stat(outPath); err == nil {
-			if metaPath != "" && stSize > 0 {
-				_ = writeAtomic(metaPath, []byte(fmt.Sprintf("%d\n%d\n%s\n", stMtime, stSize, key)))
+			if metaPath != "" && sumSize > 0 {
+				_ = writeAtomic(metaPath, []byte(fmt.Sprintf("%d\n%d\n%s\n", maxMtime, sumSize, key)))
 			}
 			return outPath, nil
 		}
@@ -251,8 +285,8 @@ func (c *Cache) GetOrCompileRuntime(runtimeC, targetFP string, opt backend.OptLe
 	if err := os.Rename(tmpObj, outPath); err != nil {
 		return "", err
 	}
-	if metaPath != "" && stSize > 0 {
-		_ = writeAtomic(metaPath, []byte(fmt.Sprintf("%d\n%d\n%s\n", stMtime, stSize, key)))
+	if metaPath != "" && sumSize > 0 {
+		_ = writeAtomic(metaPath, []byte(fmt.Sprintf("%d\n%d\n%s\n", maxMtime, sumSize, key)))
 	}
 	return outPath, nil
 }

@@ -153,6 +153,40 @@ func main() {
 }
 `,
 	},
+	{
+		Name: "http-json",
+		Src: `package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+)
+
+const buildRev = 1
+
+type Resp struct {
+	OK   bool   ` + "`json:\"ok\"`" + `
+	Path string ` + "`json:\"path\"`" + `
+	Rev  int    ` + "`json:\"rev\"`" + `
+}
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := json.Marshal(Resp{OK: true, Path: r.URL.Path, Rev: buildRev})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(raw)
+	})
+	req, err := http.NewRequest("GET", "http://example.com/health?ok=1", strings.NewReader(""))
+	if err != nil {
+		panic(err)
+	}
+	_, pattern := mux.Handler(req)
+	println(pattern, req.URL.Query().Get("ok"))
+}
+`,
+	},
 }
 
 var runtimeWorkloads = []workload{

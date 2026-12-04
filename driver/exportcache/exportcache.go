@@ -198,12 +198,17 @@ func StripFileBodies(name, src string) string {
 		start := li.Offset(fn.Body.Pos())
 		end := li.Offset(fn.Body.Rbrace)
 		if start >= 0 && end >= start && end < len(src) {
-			// Include closing '}' at end.
+			// Go forbids bodyless `func init()` declarations; keep an empty `{}`
+			// body so types2 accepts API stubs for packages with init functions.
+			repl := ""
+			if fn.Recv == nil && fn.Name != nil && fn.Name.Value == "init" {
+				repl = "{}"
+			}
 			edits = append(edits, spec.Edit{
 				File:        name,
 				Start:       start,
 				End:         end + 1,
-				Replacement: "",
+				Replacement: repl,
 			})
 		}
 	}
@@ -219,27 +224,35 @@ func StripFileBodies(name, src string) string {
 		return stripped
 	}
 	usedIdents := collectUsedIdentifiers(f2)
-	li2 := spec.NewLineIndex(stripped)
-	var impEdits []spec.Edit
+	usedPaths := make(map[string]bool)
 	for _, d := range f2.DeclList {
 		imp, ok := d.(*syntax.ImportDecl)
 		if !ok || imp.Path == nil {
 			continue
 		}
 		p := strings.Trim(imp.Path.Value, `"`)
-		if p == "unsafe" || p == "C" {
-			continue
-		}
 		localName := defaultImportName(p)
 		if imp.LocalPkgName != nil {
 			localName = imp.LocalPkgName.Value
 		}
-		if localName == "_" || localName == "." {
+		if localName == "." || (localName == "_" && p == "embed") || usedIdents[localName] {
+			usedPaths[p] = true
+		}
+	}
+	li2 := spec.NewLineIndex(stripped)
+	var impEdits []spec.Edit
+	removedPaths := make(map[string]bool)
+	for _, d := range f2.DeclList {
+		imp, ok := d.(*syntax.ImportDecl)
+		if !ok || imp.Path == nil {
 			continue
 		}
-		if !usedIdents[localName] {
-			impEdits = append(impEdits, spec.RemoveImportEdits(name, f2, li2, p)...)
+		p := strings.Trim(imp.Path.Value, `"`)
+		if p == "unsafe" || p == "C" || usedPaths[p] || removedPaths[p] {
+			continue
 		}
+		removedPaths[p] = true
+		impEdits = append(impEdits, spec.RemoveImportEdits(name, f2, li2, p)...)
 	}
 	if len(impEdits) > 0 {
 		stripped = spec.ApplyEdits(stripped, impEdits)
@@ -393,7 +406,7 @@ func decodeScan(s string) (*ScanEntry, bool) {
 
 func encodeAPIFiles(files []frontend.SourceFile) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "v1\n%d\n", len(files))
+	fmt.Fprintf(&b, "v3\n%d\n", len(files))
 	for _, f := range files {
 		fmt.Fprintf(&b, "%s\n%d\n%s\n", f.Name, len(f.Src), f.Src)
 	}
@@ -417,7 +430,7 @@ func decodeAPIFiles(s string) ([]frontend.SourceFile, bool) {
 		return line, true
 	}
 	ver, ok := readLine()
-	if !ok || ver != "v1" {
+	if !ok || ver != "v3" {
 		return nil, false
 	}
 	nStr, ok := readLine()
