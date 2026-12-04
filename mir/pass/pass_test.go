@@ -79,6 +79,41 @@ func TestEscapePromotesNonEscapingHeapAllocAndTagsNoScan(t *testing.T) {
 	if statsApp.StackPromoted != 1 || fnApp.Values[tmp].Op != mir.OpAlloc {
 		t.Fatalf("expected append(dst, tmp[:]...) src buffer promoted to stack, got op=%v stats=%+v", fnApp.Values[tmp].Op, statsApp)
 	}
+
+	// Soundness test 1: OpHeapAlloc inside a loop stored into a local slot (prev = p)
+	// MUST NOT be promoted to a single entry-block stack slot (would alias across iterations!).
+	fnLoop := mir.NewFunc("loopCarriedAlloc", spec)
+	prevSlot := fnLoop.Emit(0, mir.OpAlloc, 1, 0, "prev", 0, 1, 0)
+	hdr := fnLoop.NewBlock("loop.hdr")
+	exit := fnLoop.NewBlock("loop.exit")
+	fnLoop.SetJump(0, hdr)
+	memPhi := fnLoop.Emit(hdr, mir.OpPhi, 0, 0, "mem", mir.FlagIsMem, 2, prevSlot, prevSlot)
+	pLoop := fnLoop.Emit(hdr, mir.OpHeapAlloc, 1, 8, "p", 0, 3, memPhi)
+	stPrev := fnLoop.Emit(hdr, mir.OpStore, 0, 0, "", 0, 4, prevSlot, pLoop, pLoop)
+	fnLoop.Args[fnLoop.Values[memPhi].ArgOff+1] = stPrev
+	cond := fnLoop.Emit(hdr, mir.OpConstBool, 1, 0, "", 0, 5)
+	fnLoop.SetBranch(hdr, cond, hdr, exit)
+	fnLoop.SetReturn(exit, mir.NoValue, stPrev)
+	var statsLoop Stats
+	if err := RunFunc(fnLoop, types, DefaultOptions(2), &statsLoop); err != nil {
+		t.Fatalf("RunFunc(loop) failed: %v", err)
+	}
+	if fnLoop.Values[pLoop].Op != mir.OpHeapAlloc {
+		t.Fatalf("loop-carried OpHeapAlloc MUST NOT be promoted to stack: op=%v", fnLoop.Values[pLoop].Op)
+	}
+
+	// Soundness test 2: Oversized OpHeapAlloc (> 64 KiB) MUST stay on heap to avoid stack overflow.
+	fnHuge := mir.NewFunc("hugeAlloc", spec)
+	pHuge := fnHuge.Emit(0, mir.OpHeapAlloc, 1, 128*1024, "huge", 0, 1, 0)
+	ldHuge := fnHuge.Emit(0, mir.OpLoad, 1, 0, "", 0, 1, pHuge, pHuge)
+	fnHuge.SetReturn(0, ldHuge, pHuge)
+	var statsHuge Stats
+	if err := RunFunc(fnHuge, types, DefaultOptions(2), &statsHuge); err != nil {
+		t.Fatalf("RunFunc(huge) failed: %v", err)
+	}
+	if fnHuge.Values[pHuge].Op != mir.OpHeapAlloc {
+		t.Fatalf("oversized OpHeapAlloc (>64KiB) MUST stay on heap: op=%v", fnHuge.Values[pHuge].Op)
+	}
 }
 
 func TestProveBoundsCheckElimination(t *testing.T) {

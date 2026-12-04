@@ -5,11 +5,58 @@ import (
 	"github.com/xgo-dev/llgo2/mir"
 )
 
+// Stack promotion size limits (matching Go's MaxImplicitStackVarSize and
+// protecting 512 KiB macOS worker pthread stacks from stack overflow).
+const (
+	maxStackPromoteBytes = 64 * 1024  // 64 KiB max single promoted object
+	maxFuncStackBudget   = 128 * 1024 // 128 KiB max cumulative promoted bytes per function
+)
+
+// computeLoopBlocks returns a boolean slice indicating which basic blocks belong
+// to at least one CFG cycle (i.e. can execute more than once in a single call).
+func computeLoopBlocks(fn *mir.Func) []bool {
+	nb := len(fn.Blocks)
+	inLoop := make([]bool, nb)
+	if nb == 0 {
+		return inLoop
+	}
+	visited := make([]bool, nb)
+	stack := make([]mir.BlockID, 0, nb)
+	for start := 0; start < nb; start++ {
+		for j := range visited {
+			visited[j] = false
+		}
+		stack = stack[:0]
+		for _, s := range fn.Blocks[start].Succs {
+			if int(s) < nb && !visited[s] {
+				visited[s] = true
+				stack = append(stack, s)
+			}
+		}
+		for len(stack) > 0 {
+			cur := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if int(cur) == start {
+				inLoop[start] = true
+				break
+			}
+			for _, s := range fn.Blocks[cur].Succs {
+				if int(s) < nb && !visited[s] {
+					visited[s] = true
+					stack = append(stack, s)
+				}
+			}
+		}
+	}
+	return inLoop
+}
+
 // runEscape performs intra-function escape analysis over Flat Arena Go-MIR:
 //  1. Tags all allocations whose Go type contains no pointers with FlagNoScan.
 //  2. Promotes non-escaping OpHeapAlloc (such as local &T{...} or new(expr)
 //     whose address never leaves the function via return, store into escaping
-//     memory, or unknown call) to stack OpAlloc, eliminating heap allocation.
+//     memory, loop-carried aliasing, or unknown call) to stack OpAlloc,
+//     subject to per-object and per-function stack budgets.
 func runEscape(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 	n := len(fn.Values)
 	if n == 0 {
@@ -30,8 +77,16 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 		}
 	}
 
-	// Build use lists over flat arena values.
+	// Build use lists and block ownership over flat arena values.
 	uses := make([][]mir.ValueID, n)
+	valBlock := make([]int, n)
+	for bi := range fn.Blocks {
+		for _, vid := range fn.Blocks[bi].Values {
+			if int(vid) < n {
+				valBlock[vid] = bi
+			}
+		}
+	}
 	for i := range fn.Values {
 		vid := mir.ValueID(i)
 		for _, a := range fn.ValueArgs(vid) {
@@ -40,6 +95,8 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 			}
 		}
 	}
+
+	inLoopBlock := computeLoopBlocks(fn)
 
 	// Track values returned directly from any block.
 	returned := make([]bool, n)
@@ -51,17 +108,28 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 	}
 
 	// Track which OpHeapAlloc values escape.
+	var promotedBytes int64
 	for i := range fn.Values {
 		v := &fn.Values[i]
 		if v.Op != mir.OpHeapAlloc {
 			continue
 		}
-		// Never promote heap allocations inside loops or already marked escaping (e.g. closure captures).
+		// Never promote allocations already marked escaping (e.g. closure captures or explicit FlagInLoop).
 		if v.Flags&(mir.FlagInLoop|mir.FlagEscapes) != 0 {
 			v.Flags |= mir.FlagEscapes
 			continue
 		}
-		if valueEscapes(fn, mir.ValueID(i), uses, returned) {
+		// Enforce per-object and per-function stack frame size budgets.
+		allocSz := v.AuxInt
+		if allocSz <= 0 && int(v.Type) < len(types) && v.Type != 0 {
+			allocSz = types[v.Type].Size
+		}
+		if allocSz > maxStackPromoteBytes || promotedBytes+allocSz > maxFuncStackBudget {
+			v.Flags |= mir.FlagEscapes
+			continue
+		}
+		inLoop := valBlock[i] < len(inLoopBlock) && inLoopBlock[valBlock[i]]
+		if valueEscapes(fn, mir.ValueID(i), uses, returned, inLoop) {
 			v.Flags |= mir.FlagEscapes
 			continue
 		}
@@ -69,11 +137,12 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 		v.Op = mir.OpAlloc
 		v.Flags &^= mir.FlagEscapes
 		v.Flags |= mir.FlagNonNil
+		promotedBytes += allocSz
 		stats.StackPromoted++
 	}
 }
 
-func valueEscapes(fn *mir.Func, root mir.ValueID, uses [][]mir.ValueID, returned []bool) bool {
+func valueEscapes(fn *mir.Func, root mir.ValueID, uses [][]mir.ValueID, returned []bool, inLoop bool) bool {
 	type node struct {
 		id     mir.ValueID
 		isSlot bool // true if node is a local stack slot holding the tracked pointer
@@ -138,8 +207,13 @@ func valueEscapes(fn *mir.Func, root mir.ValueID, uses [][]mir.ValueID, returned
 				continue
 			case mir.OpStore:
 				// Store(dst, val, mem): using cur as dst does NOT escape cur;
-				// storing cur as val DOES escape cur unless dst is a known local stack slot.
+				// storing cur as val DOES escape cur unless dst is a known local stack slot
+				// AND the allocation is not inside a loop (where storing into a local slot
+				// could keep the pointer alive across iterations, aliasing a reused stack slot!).
 				if len(args) >= 2 && args[1] == cur.id {
+					if inLoop {
+						return true
+					}
 					dst := args[0]
 					if int(dst) < len(fn.Values) && fn.Values[dst].Op == mir.OpAlloc {
 						push(dst, true)
@@ -162,6 +236,9 @@ func valueEscapes(fn *mir.Func, root mir.ValueID, uses [][]mir.ValueID, returned
 			case mir.OpPhi:
 				if (uv.Flags & mir.FlagIsMem) != 0 {
 					continue
+				}
+				if inLoop {
+					return true
 				}
 				push(u, false)
 				continue
