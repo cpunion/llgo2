@@ -24,8 +24,63 @@ func (fb *funcBuilder) addLocal(v *types2.Var, isParam bool) int32 {
 		Name:    fb.b.pkg.Intern(v.Name()),
 		Type:    fb.b.internType(fb.resolveType(v.Type())),
 		IsParam: isParam,
+		InLoop:  !isParam && fb.loopDepth > 0,
 	})
 	return idx
+}
+
+func astHasLoopDefer(stmts []syntax.Stmt) bool {
+	found := false
+	var walk func(n syntax.Node, inLoop bool)
+	walk = func(n syntax.Node, inLoop bool) {
+		if found || n == nil {
+			return
+		}
+		syntax.Inspect(n, func(cur syntax.Node) bool {
+			if found || cur == nil {
+				return false
+			}
+			switch x := cur.(type) {
+			case *syntax.FuncLit:
+				return false // Nested closure has its own defer frame
+			case *syntax.ForStmt:
+				walk(x.Body, true)
+				return false
+			case *syntax.CallStmt:
+				if x.Tok == syntax.Defer && inLoop {
+					found = true
+					return false
+				}
+			}
+			return true
+		})
+	}
+	for _, st := range stmts {
+		walk(st, false)
+	}
+	return found
+}
+
+func (fb *funcBuilder) emitLoopReallocIfDef(lhs syntax.Expr, isDef bool, line uint32) []Stmt {
+	if !isDef || fb.loopDepth == 0 {
+		return nil
+	}
+	var out []Stmt
+	var elems []syntax.Expr
+	if lst, ok := lhs.(*syntax.ListExpr); ok {
+		elems = lst.ElemList
+	} else if lhs != nil {
+		elems = []syntax.Expr{lhs}
+	}
+	for _, le := range elems {
+		if nm, ok := le.(*syntax.Name); ok && nm.Value != "_" {
+			if v, ok := fb.b.cp.Info.Defs[nm].(*types2.Var); ok {
+				idx := fb.addLocal(v, false)
+				out = append(out, Stmt{Kind: StmtReallocLocal, LocalIdx: idx, Line: line})
+			}
+		}
+	}
+	return out
 }
 
 func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
@@ -176,7 +231,7 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 				// Multi-return RHS (e.g. q, r := f() or v, ok := m[k] or v, ok := <-ch).
 				var rhsExpr Expr
 				if idxExpr, ok := s.Rhs.(*syntax.IndexExpr); ok {
-					if mType, ok := fb.b.cp.Info.Types[idxExpr.X].Type.Underlying().(*types2.Map); ok {
+					if mType, ok := fb.resolveType(fb.b.cp.Info.Types[idxExpr.X].Type).Underlying().(*types2.Map); ok {
 						valTid := fb.b.internType(mType.Elem())
 						boolTid := fb.b.internType(types2.Typ[types2.Bool])
 						tupTid := fb.b.internTupleTypes([]TypeID{valTid, boolTid})
@@ -273,6 +328,7 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 			} else {
 				rhs = fb.maybeBoxInterface(rhs, fb.b.cp.Info.Types[s.Rhs].Type, fb.b.cp.Info.Types[s.Lhs].Type, line)
 			}
+			out = append(out, fb.emitLoopReallocIfDef(s.Lhs, s.Op == syntax.Def, line)...)
 			out = append(out, fb.assignTo(s.Lhs, rhs, line))
 
 		case *syntax.DeclStmt:
@@ -310,6 +366,9 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 									if rhsTuple != nil && i < rhsTuple.Len() {
 										ext = fb.maybeBoxInterface(ext, rhsTuple.At(i).Type(), v.Type(), line)
 									}
+									if fb.loopDepth > 0 {
+										out = append(out, Stmt{Kind: StmtReallocLocal, LocalIdx: idx, Line: line})
+									}
 									out = append(out, Stmt{Kind: StmtAssign, LocalIdx: idx, Expr: ext, Line: line})
 								}
 							}
@@ -334,6 +393,9 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 									initExpr = fb.lowerExpr(valNode)
 									initExpr = fb.maybeBoxInterface(initExpr, fb.b.cp.Info.Types[valNode].Type, v.Type(), line)
 								}
+							}
+							if fb.loopDepth > 0 {
+								out = append(out, Stmt{Kind: StmtReallocLocal, LocalIdx: idx, Line: line})
 							}
 							out = append(out, Stmt{Kind: StmtAssign, LocalIdx: idx, Expr: initExpr, Line: line})
 						}
@@ -365,19 +427,39 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 			line := uint32(s.Pos().Line())
 			// Go 1.22+ range over int OR slice/array/string/map/chan/func.
 			fb.breakStack = append(fb.breakStack, 0)
+			fb.loopDepth++
 			if fb.rangeFuncDepth > 0 {
 				fb.rangeFuncLoopNest++
 			}
 			if rc, ok := s.Init.(*syntax.RangeClause); ok {
 				out = append(out, fb.lowerRange(rc, s.Body.List, line)...)
+				fb.loopDepth--
 				fb.breakStack = fb.breakStack[:len(fb.breakStack)-1]
 				if fb.rangeFuncDepth > 0 {
 					fb.rangeFuncLoopNest--
 				}
 				continue
 			}
+			var initDefIdxs []int32
 			if s.Init != nil {
 				out = append(out, fb.lowerStmts([]syntax.Stmt{s.Init})...)
+				if as, ok := s.Init.(*syntax.AssignStmt); ok && as.Op == syntax.Def {
+					var elems []syntax.Expr
+					if lst, ok := as.Lhs.(*syntax.ListExpr); ok {
+						elems = lst.ElemList
+					} else if as.Lhs != nil {
+						elems = []syntax.Expr{as.Lhs}
+					}
+					for _, le := range elems {
+						if nm, ok := le.(*syntax.Name); ok && nm.Value != "_" {
+							if v, ok := fb.b.cp.Info.Defs[nm].(*types2.Var); ok {
+								if idx, ok := fb.locals[v]; ok {
+									initDefIdxs = append(initDefIdxs, idx)
+								}
+							}
+						}
+					}
+				}
 			}
 			fs := Stmt{
 				Kind: StmtFor,
@@ -387,9 +469,25 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 			if s.Cond != nil {
 				fs.Cond = fb.lowerExpr(s.Cond)
 			}
-			if s.Post != nil {
-				fs.Post = fb.lowerStmts([]syntax.Stmt{s.Post})
+			// Go 1.22 per-iteration loop variable capture: clone escaping loop-header
+			// vars into a fresh heap cell right before Post runs so closures captured
+			// during iteration k keep value k while iteration k+1 mutates its own cell!
+			var postStmts []Stmt
+			for _, idx := range initDefIdxs {
+				if fb.body.Locals[idx].Escapes {
+					postStmts = append(postStmts, Stmt{
+						Kind:     StmtReallocLocal,
+						LocalIdx: idx,
+						Expr:     Expr{Kind: ExprLocal, Type: fb.body.Locals[idx].Type, LocalIdx: idx, Line: line},
+						Line:     line,
+					})
+				}
 			}
+			if s.Post != nil {
+				postStmts = append(postStmts, fb.lowerStmts([]syntax.Stmt{s.Post})...)
+			}
+			fs.Post = postStmts
+			fb.loopDepth--
 			fb.breakStack = fb.breakStack[:len(fb.breakStack)-1]
 			if fb.rangeFuncDepth > 0 {
 				fb.rangeFuncLoopNest--
@@ -480,12 +578,39 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 			if s.Tok == syntax.Go {
 				needWrap := callExpr.Kind == ExprExtCall ||
 					callExpr.Kind == ExprIfaceCall ||
+					callExpr.Kind == ExprBuiltin ||
 					(callExpr.Kind == ExprCallClosure && (len(callExpr.Args) == 0 || callExpr.Args[0].Kind != ExprClosure))
 				if needWrap {
 					callExpr = fb.b.wrapGoCallTrampoline(callExpr, line)
 				}
 				out = append(out, Stmt{Kind: StmtGo, Expr: callExpr, Line: line})
+			} else if fb.hasLoopDefer {
+				// Dynamic per-frame LIFO defer stack: capture callee + args immediately
+				// into a zero-arg func() closure (fast-pathing 0-arg closures directly).
+				deferClosure := fb.b.wrapDeferClosure(callExpr, line)
+				out = append(out, Stmt{Kind: StmtDefer, Expr: deferClosure, Line: line})
 			} else {
+				// Open-coded defer fast path: evaluate arguments immediately into temp
+				// locals so later mutations before return do not affect deferred call!
+				if len(callExpr.Args) > 0 {
+					newArgs := make([]Expr, len(callExpr.Args))
+					for i, a := range callExpr.Args {
+						if a.Type != 0 && a.Kind != ExprConstInt && a.Kind != ExprConstFloat &&
+							a.Kind != ExprConstBool && a.Kind != ExprConstString && a.Kind != ExprConstNil &&
+							a.Kind != ExprClosure {
+							tIdx := int32(len(fb.body.Locals))
+							fb.body.Locals = append(fb.body.Locals, LocalVar{
+								Name: fb.b.pkg.Intern(".darg"),
+								Type: a.Type,
+							})
+							out = append(out, Stmt{Kind: StmtAssign, LocalIdx: tIdx, Expr: a, Line: line})
+							newArgs[i] = Expr{Kind: ExprLocal, Type: a.Type, LocalIdx: tIdx, Line: line}
+						} else {
+							newArgs[i] = a
+						}
+					}
+					callExpr.Args = newArgs
+				}
 				out = append(out, Stmt{Kind: StmtDefer, Expr: callExpr, Line: line})
 			}
 		}
@@ -1691,5 +1816,115 @@ func (b *builder) wrapGoCallTrampoline(callExpr Expr, line uint32) Expr {
 		FuncRef: fid,
 		Args:    callExpr.Args,
 		Line:    line,
+	}
+}
+
+// wrapDeferClosure wraps any deferred call into a uniform zero-arg `func()`
+// closure capturing its callee and arguments immediately by value, so dynamic
+// per-frame LIFO loop defer stacks can invoke it with a single {code, env} pair.
+func (b *builder) wrapDeferClosure(callExpr Expr, line uint32) Expr {
+	// Fast path: `defer fn()` where fn is already a zero-arg closure (0 extra alloc!).
+	if callExpr.Kind == ExprCallClosure && len(callExpr.Args) == 1 {
+		return callExpr.Args[0]
+	}
+
+	voidSig := types2.NewSignatureType(nil, nil, nil, nil, nil, false)
+	voidSigTid := b.internType(voidSig)
+
+	envStructTid := TypeID(len(b.pkg.Types))
+	b.pkg.Types = append(b.pkg.Types, TypeDesc{})
+	envFields := make([]FieldDesc, len(callExpr.Args))
+	var off int64
+	var maxAlign int64 = 1
+	hasPtrs := false
+	intTid := b.internType(types2.Typ[types2.Int])
+	for i, a := range callExpr.Args {
+		at := a.Type
+		if at == 0 {
+			at = intTid
+		}
+		var sz, al int64 = int64(b.cp.Target.GoWordSize), int64(b.cp.Target.GoWordSize)
+		if int(at) < len(b.pkg.Types) {
+			td := b.pkg.Types[at]
+			if td.Size > 0 {
+				sz = td.Size
+			}
+			if td.Align > 0 {
+				al = td.Align
+			}
+			if td.HasPointers || td.Kind == TypePointer || td.Kind == TypeSlice || td.Kind == TypeString || td.Kind == TypeInterface || td.Kind == TypeSignature || td.Kind == TypeMap || td.Kind == TypeChan || td.Kind == TypeUnsafePtr {
+				hasPtrs = true
+			}
+		}
+		if al > maxAlign {
+			maxAlign = al
+		}
+		if al > 1 && off%al != 0 {
+			off += al - (off % al)
+		}
+		envFields[i] = FieldDesc{
+			Name:   b.pkg.Intern(fmt.Sprintf("a%d", i)),
+			Type:   at,
+			Offset: off,
+		}
+		off += sz
+	}
+	if maxAlign > 1 && off%maxAlign != 0 {
+		off += maxAlign - (off % maxAlign)
+	}
+	b.pkg.Types[envStructTid] = TypeDesc{
+		Kind:        TypeStruct,
+		Size:        off,
+		Align:       maxAlign,
+		HasPointers: hasPtrs,
+		Fields:      envFields,
+	}
+	envPtrTid := b.internPointerTo(envStructTid)
+
+	b.anonSeq++
+	fnName := fmt.Sprintf("defer$%d", b.anonSeq)
+	fnSym := b.pkg.Path + "." + fnName
+	fid := FuncID(len(b.pkg.Funcs))
+
+	envLoad := Expr{Kind: ExprLocal, Type: envPtrTid, LocalIdx: 0, Line: line}
+	fwdArgs := make([]Expr, len(callExpr.Args))
+	for i := range callExpr.Args {
+		fwdArgs[i] = Expr{
+			Kind:     ExprField,
+			Type:     envFields[i].Type,
+			FieldIdx: int32(i),
+			Args:     []Expr{envLoad},
+			Line:     line,
+		}
+	}
+	inner := callExpr
+	inner.Args = fwdArgs
+
+	b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
+		ID:         fid,
+		Name:       b.pkg.Intern(fnName),
+		Sym:        b.pkg.Intern(fnSym),
+		SigType:    voidSigTid,
+		ParamNames: []StrID{b.pkg.Intern(".env")},
+		ParamTypes: []TypeID{envPtrTid},
+		Flags:      FlagHasBody | FlagExportableBody,
+	})
+	b.pkg.Bodies[fid] = &FuncBody{
+		Func: fid,
+		Locals: []LocalVar{
+			{Name: b.pkg.Intern(".env"), Type: envPtrTid, IsParam: true},
+		},
+		Stmts: []Stmt{
+			{Kind: StmtExpr, Expr: inner, Line: line},
+			{Kind: StmtReturn, Line: line},
+		},
+	}
+	return Expr{
+		Kind:     ExprClosure,
+		Type:     voidSigTid,
+		FuncRef:  fid,
+		FieldIdx: int32(envStructTid),
+		Args:     callExpr.Args,
+		Line:     line,
 	}
 }

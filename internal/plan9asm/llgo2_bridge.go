@@ -186,10 +186,18 @@ func collectCgoImportDynamic(goSources []frontend.SourceFile) map[string]string 
 }
 
 func isLibcJmpTrampoline(fn Func, cgoImports map[string]string) (string, bool) {
-	if len(fn.Instrs) != 1 {
+	// Parser includes the leading OpTEXT directive in fn.Instrs.
+	var body []Instr
+	for _, ins := range fn.Instrs {
+		if ins.Op == OpTEXT || ins.Op == OpLABEL {
+			continue
+		}
+		body = append(body, ins)
+	}
+	if len(body) != 1 {
 		return "", false
 	}
-	ins := fn.Instrs[0]
+	ins := body[0]
 	if ins.Op != "JMP" && ins.Op != "B" {
 		return "", false
 	}

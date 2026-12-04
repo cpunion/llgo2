@@ -217,6 +217,9 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 	if impPath == "runtime/cgo" {
 		return llgo2RuntimeCgoPackage(l.Mod.GoVersion), nil
 	}
+	if impPath == "internal/runtime/maps" {
+		return llgo2InternalRuntimeMapsPackage(l.stdGoVersion()), nil
+	}
 	if impPath == "testing" {
 		return llgo2TestingPackage(l.Mod.GoVersion), nil
 	}

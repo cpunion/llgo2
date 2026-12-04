@@ -106,6 +106,7 @@ type TypeDesc struct {
 	Elem        TypeID
 	Len         int64
 	Fields      []FieldDesc
+	Methods     []StrID // Method names on concrete/pointer types for abi.UncommonType (exported-first, sorted)
 }
 
 // GlobalDesc describes a package-level variable in Section 1.
@@ -155,8 +156,9 @@ const (
 	StmtContinue
 	StmtChanSend // Channel send statement: Target <- Expr
 	StmtYield    // Cooperative coroutine yield (used by blocking select)
-	StmtLabel    // Labeled statement target (Label + Body)
-	StmtGoto     // Unconditional jump to Label
+	StmtLabel        // Labeled statement target (Label + Body)
+	StmtGoto         // Unconditional jump to Label
+	StmtReallocLocal // Re-allocate fresh heap cell for escaping loop local (optional Expr copies value)
 )
 
 // ExprKind classifies typed HIR expressions.
@@ -291,6 +293,7 @@ type LocalVar struct {
 	IsParam  bool
 	IsResult bool // Named return parameter (re-read after defers / panic recovery)
 	Escapes  bool // Captured by a closure or forced heap allocation
+	InLoop   bool // Declared inside a loop (gets fresh heap cell per iteration if Escapes)
 }
 
 // FuncBody is the lazily decoded HIR body for one function (stored in Section 3).

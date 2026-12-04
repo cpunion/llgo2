@@ -497,7 +497,9 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 
 		args := fb.lowerExprs(x.ArgList)
 		// Box any concrete args passed to interface parameters & pack Go variadic args into slice.
-		if calleeSig, ok := fb.resolveType(fb.b.cp.Info.Types[x.Fun].Type).(*types2.Signature); ok {
+		// Use .Underlying() so named function types (e.g. context.CancelCauseFunc, http.HandlerFunc) are handled!
+		if funT := fb.resolveType(fb.b.cp.Info.Types[x.Fun].Type); funT != nil {
+			if calleeSig, ok := funT.Underlying().(*types2.Signature); ok {
 			isCVariadic := false
 			if nm, ok := x.Fun.(*syntax.Name); ok {
 				if fn, ok := fb.objOf(nm).(*types2.Func); ok {
@@ -533,6 +535,7 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 				packed := Expr{Kind: ExprComposite, Type: varSliceTid, Args: tailArgs, FieldInits: tailIdxs, Line: line}
 				args = append(args[:nFixed:nFixed], packed)
 			}
+		}
 		}
 
 		// Generic function call: explicit `Min[int](a, b)` or inferred `Min(a, b)`.

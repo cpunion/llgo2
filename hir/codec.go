@@ -82,6 +82,10 @@ func Encode(p *Package) ([]byte, error) {
 			writeUvarint(&sec1, uint64(f.Tag))
 			writeBool(&sec1, f.Embedded)
 		}
+		writeUvarint(&sec1, uint64(len(td.Methods)))
+		for _, m := range td.Methods {
+			writeUvarint(&sec1, uint64(m))
+		}
 	}
 	writeUvarint(&sec1, uint64(len(p.Globals)))
 	for _, g := range p.Globals {
@@ -278,6 +282,13 @@ func Open(data []byte) (*Reader, error) {
 				}
 			}
 		}
+		nm := int(r1.readUvarint())
+		if nm > 0 {
+			td.Methods = make([]StrID, nm)
+			for j := 0; j < nm; j++ {
+				td.Methods[j] = StrID(r1.readUvarint())
+			}
+		}
 		pkg.Types[i] = td
 	}
 	nGlobals := int(r1.readUvarint())
@@ -444,6 +455,9 @@ func encodeBody(w *bytes.Buffer, b *FuncBody) {
 		if lv.IsResult {
 			flags |= 2
 		}
+		if lv.InLoop {
+			flags |= 4
+		}
 		w.WriteByte(flags)
 		writeBool(w, lv.Escapes)
 	}
@@ -463,6 +477,7 @@ func decodeBody(r *byteReader) *FuncBody {
 			Type:     typ,
 			IsParam:  (flags & 1) != 0,
 			IsResult: (flags & 2) != 0,
+			InLoop:   (flags & 4) != 0,
 			Escapes:  r.readBool(),
 		}
 	}

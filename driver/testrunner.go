@@ -181,7 +181,11 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 		return nil, err
 	}
 
-	cmd := exec.Command(binPath, req.Args...)
+	runArgs := req.Args
+	if len(runArgs) == 0 {
+		runArgs = []string{"-test.v"}
+	}
+	cmd := exec.Command(binPath, runArgs...)
 	out, runErr := cmd.CombinedOutput()
 	res := &TestResult{
 		Tests:  testNames,

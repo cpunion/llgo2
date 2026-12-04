@@ -73,6 +73,7 @@ func (b *builder) internPointerTo(elem TypeID) TypeID {
 }
 
 func concreteTypeSym(t types2.Type, defaultPkg string) string {
+	t = types2.Unalias(t)
 	if ptr, ok := t.(*types2.Pointer); ok {
 		if named, ok := types2.Unalias(ptr.Elem()).(*types2.Named); ok && named.Obj() != nil {
 			pp := defaultPkg
@@ -82,14 +83,15 @@ func concreteTypeSym(t types2.Type, defaultPkg string) string {
 			return fmt.Sprintf("%s.(*%s)", pp, named.Obj().Name())
 		}
 	}
-	if named, ok := types2.Unalias(t).(*types2.Named); ok && named.Obj() != nil {
-		pp := defaultPkg
-		if named.Obj().Pkg() != nil && named.Obj().Pkg().Path() != "" {
-			pp = named.Obj().Pkg().Path()
+	if named, ok := t.(*types2.Named); ok && named.Obj() != nil {
+		if named.Obj().Pkg() == nil || named.Obj().Pkg().Path() == "" {
+			return named.Obj().Name()
 		}
-		return fmt.Sprintf("%s.%s", pp, named.Obj().Name())
+		return fmt.Sprintf("%s.%s", named.Obj().Pkg().Path(), named.Obj().Name())
 	}
-	return defaultPkg + "." + t.String()
+	// Basic, slice, array, map, chan, struct, and pointer-to-basic types have
+	// package-independent canonical names so LinkOnceODR rtypes share identical hashes.
+	return canonicalTypeKey(t)
 }
 
 func (fb *funcBuilder) maybeBoxInterface(e Expr, srcType, dstType types2.Type, line uint32) Expr {
@@ -124,7 +126,7 @@ func (fb *funcBuilder) maybeBoxInterface(e Expr, srcType, dstType types2.Type, l
 			methods := sortedInterfaceMethods(iface)
 			names := make([]string, len(methods))
 			for i, m := range methods {
-				names[i] = m.Name()
+				names[i] = canonicalMethodKey(m)
 			}
 			return Expr{
 				Kind:   ExprMakeIface,
@@ -237,7 +239,7 @@ func (b *builder) getOrCreateVTable(srcType types2.Type, iface *types2.Interface
 				sym = b.getOrCreateValRecvWrapper(fn, sym)
 			}
 		}
-		allMNames = append(allMNames, b.pkg.Intern(fn.Name()))
+		allMNames = append(allMNames, b.pkg.Intern(canonicalMethodKey(fn)))
 		allMSyms = append(allMSyms, b.pkg.Intern(sym))
 	}
 	idx := int32(len(b.pkg.VTables))
@@ -257,7 +259,36 @@ func (b *builder) getOrCreateVTable(srcType types2.Type, iface *types2.Interface
 }
 
 func collectTypeMethods(t types2.Type) []*types2.Func {
+	raw := collectTypeMethodsRec(t, make(map[types2.Type]bool))
+	if len(raw) == 0 {
+		return nil
+	}
+	// Filter out ambiguous or shadowed embedded methods (e.g. os.fileWithoutReadFrom
+	// embedding both noReadFrom and *File to hide ReadFrom per Go's promotion rules).
+	_, isPtr := types2.Unalias(t).(*types2.Pointer)
+	seen := make(map[string]bool, len(raw))
+	out := make([]*types2.Func, 0, len(raw))
+	for _, fn := range raw {
+		if fn == nil || seen[fn.Name()] {
+			continue
+		}
+		obj, _, _ := types2.LookupFieldOrMethod(t, isPtr, fn.Pkg(), fn.Name())
+		ofn, ok := obj.(*types2.Func)
+		if !ok || ofn == nil {
+			continue
+		}
+		seen[fn.Name()] = true
+		out = append(out, ofn)
+	}
+	return out
+}
+
+func collectTypeMethodsRec(t types2.Type, visited map[types2.Type]bool) []*types2.Func {
 	t = types2.Unalias(t)
+	if visited[t] {
+		return nil
+	}
+	visited[t] = true
 	isPtr := false
 	if p, ok := t.(*types2.Pointer); ok {
 		isPtr = true
@@ -296,11 +327,106 @@ func collectTypeMethods(t types2.Type) []*types2.Func {
 						ft = types2.NewPointer(ft)
 					}
 				}
-				out = append(out, collectTypeMethods(ft)...)
+				out = append(out, collectTypeMethodsRec(ft, visited)...)
 			}
 		}
 	}
 	return out
+}
+
+func canonicalTypeKey(t types2.Type) string {
+	if t == nil {
+		return ""
+	}
+	t = types2.Unalias(t)
+	switch tt := t.(type) {
+	case *types2.Basic:
+		switch tt.Kind() {
+		case types2.Byte:
+			return "uint8"
+		case types2.Rune:
+			return "int32"
+		default:
+			return tt.Name()
+		}
+	case *types2.Named:
+		if tt.Obj() == nil {
+			return tt.String()
+		}
+		name := tt.Obj().Name()
+		if tt.Obj().Pkg() != nil && tt.Obj().Pkg().Path() != "" {
+			name = tt.Obj().Pkg().Path() + "." + name
+		}
+		if ta := tt.TypeArgs(); ta != nil && ta.Len() > 0 {
+			var parts []string
+			for i := 0; i < ta.Len(); i++ {
+				parts = append(parts, canonicalTypeKey(ta.At(i)))
+			}
+			name += "[" + strings.Join(parts, ";") + "]"
+		}
+		return name
+	case *types2.Pointer:
+		return "*" + canonicalTypeKey(tt.Elem())
+	case *types2.Slice:
+		return "[]" + canonicalTypeKey(tt.Elem())
+	case *types2.Array:
+		return fmt.Sprintf("[%d]%s", tt.Len(), canonicalTypeKey(tt.Elem()))
+	case *types2.Map:
+		return "map[" + canonicalTypeKey(tt.Key()) + "]" + canonicalTypeKey(tt.Elem())
+	case *types2.Chan:
+		return fmt.Sprintf("chan%d(%s)", tt.Dir(), canonicalTypeKey(tt.Elem()))
+	case *types2.Interface:
+		ms := sortedInterfaceMethods(tt)
+		if len(ms) == 0 {
+			return "interface{}"
+		}
+		parts := make([]string, len(ms))
+		for i, m := range ms {
+			parts[i] = canonicalMethodKey(m)
+		}
+		return "interface{" + strings.Join(parts, ";") + "}"
+	case *types2.Signature:
+		var ps, rs []string
+		for i := 0; i < tt.Params().Len(); i++ {
+			pt := canonicalTypeKey(tt.Params().At(i).Type())
+			if tt.Variadic() && i == tt.Params().Len()-1 {
+				pt = "..." + strings.TrimPrefix(pt, "[]")
+			}
+			ps = append(ps, pt)
+		}
+		for i := 0; i < tt.Results().Len(); i++ {
+			rs = append(rs, canonicalTypeKey(tt.Results().At(i).Type()))
+		}
+		return "func(" + strings.Join(ps, ";") + ")(" + strings.Join(rs, ";") + ")"
+	default:
+		return strings.ReplaceAll(tt.String(), ",", ";")
+	}
+}
+
+func canonicalMethodKey(fn *types2.Func) string {
+	if fn == nil {
+		return ""
+	}
+	name := fn.Name()
+	if !fn.Exported() && fn.Pkg() != nil && fn.Pkg().Path() != "" {
+		name = fn.Pkg().Path() + "." + name
+	}
+	sig, ok := fn.Type().(*types2.Signature)
+	if !ok || sig == nil {
+		return name
+	}
+	var ps, rs []string
+	for i := 0; i < sig.Params().Len(); i++ {
+		pt := canonicalTypeKey(sig.Params().At(i).Type())
+		if sig.Variadic() && i == sig.Params().Len()-1 {
+			pt = "..." + strings.TrimPrefix(pt, "[]")
+		}
+		ps = append(ps, pt)
+	}
+	for i := 0; i < sig.Results().Len(); i++ {
+		rs = append(rs, canonicalTypeKey(sig.Results().At(i).Type()))
+	}
+	return name + "(" + strings.Join(ps, ";") + ")(" + strings.Join(rs, ";") + ")"
 }
 
 func (fb *funcBuilder) makeTypeAssertExpr(targetT types2.Type, xExpr Expr, resTid TypeID, commaOk bool, line uint32) Expr {
@@ -308,7 +434,7 @@ func (fb *funcBuilder) makeTypeAssertExpr(targetT types2.Type, xExpr Expr, resTi
 		methods := sortedInterfaceMethods(iface)
 		names := make([]string, len(methods))
 		for i, m := range methods {
-			names[i] = m.Name()
+			names[i] = canonicalMethodKey(m)
 		}
 		return Expr{
 			Kind:    ExprTypeAssert,
@@ -839,7 +965,8 @@ func (fb *funcBuilder) lowerFuncLit(fl *syntax.FuncLit, sigTid TypeID, line uint
 	fnSym := fb.b.pkg.Path + "." + fnName
 	fid := FuncID(len(fb.b.pkg.Funcs))
 
-	sig, _ := fb.resolveType(fb.b.cp.Info.Types[fl].Type).(*types2.Signature)
+	origSig, _ := fb.b.cp.Info.Types[fl].Type.(*types2.Signature)
+	sig, _ := fb.resolveType(origSig).(*types2.Signature)
 	pNames := []StrID{fb.b.pkg.Intern(".env")}
 	pTypes := []TypeID{envPtrTid}
 	var rTypes []TypeID
@@ -881,12 +1008,12 @@ func (fb *funcBuilder) lowerFuncLit(fl *syntax.FuncLit, sigTid TypeID, line uint
 		Type:    envPtrTid,
 		IsParam: true,
 	})
-	if sig != nil {
-		for i := 0; i < sig.Params().Len(); i++ {
-			cfb.addLocal(sig.Params().At(i), true)
+	if origSig != nil {
+		for i := 0; i < origSig.Params().Len(); i++ {
+			cfb.addLocal(origSig.Params().At(i), true)
 		}
-		for i := 0; i < sig.Results().Len(); i++ {
-			rv := sig.Results().At(i)
+		for i := 0; i < origSig.Results().Len(); i++ {
+			rv := origSig.Results().At(i)
 			if rv.Name() != "" {
 				idx := cfb.addLocal(rv, false)
 				cfb.body.Locals[idx].IsResult = true
@@ -894,6 +1021,7 @@ func (fb *funcBuilder) lowerFuncLit(fl *syntax.FuncLit, sigTid TypeID, line uint
 			}
 		}
 	}
+	cfb.hasLoopDefer = astHasLoopDefer(fl.Body.List)
 	cfb.body.Stmts = cfb.lowerStmts(fl.Body.List)
 	fb.b.pkg.Bodies[fid] = cfb.body
 	if cfb.hasLoop {

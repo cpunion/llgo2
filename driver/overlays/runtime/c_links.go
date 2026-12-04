@@ -30,6 +30,15 @@ func rtMapSetStr(m unsafe.Pointer, data *byte, length int64) unsafe.Pointer
 //go:linkname rtMapDelStr C.__llgo2_map_del_str
 func rtMapDelStr(m unsafe.Pointer, data *byte, length int64)
 
+//go:linkname rtMapGetInt C.__llgo2_map_get_int
+func rtMapGetInt(m unsafe.Pointer, key int64) unsafe.Pointer
+
+//go:linkname rtMapSetInt C.__llgo2_map_set_int
+func rtMapSetInt(m unsafe.Pointer, key int64) unsafe.Pointer
+
+//go:linkname rtMapDelInt C.__llgo2_map_del_int
+func rtMapDelInt(m unsafe.Pointer, key int64)
+
 //go:linkname rtMemmove llvm.memmove
 func rtMemmove(dst, src unsafe.Pointer, size int64, isVolatile bool)
 
@@ -119,3 +128,39 @@ func rtTypeHash(t, p unsafe.Pointer, seed uintptr) uintptr
 
 //go:linkname rtSchedDone C.__llgo2_sched_done
 func rtSchedDone() int32
+
+//go:linkname rtSetFinalizer C.__llgo2_set_finalizer
+func rtSetFinalizer(obj, fnPtr, envPtr unsafe.Pointer)
+
+//go:linkname rtAddCleanup C.__llgo2_add_cleanup
+func rtAddCleanup(obj, fnPtr, envPtr unsafe.Pointer) uint64
+
+//go:linkname rtStopCleanup C.__llgo2_stop_cleanup
+func rtStopCleanup(id uint64)
+
+//go:linkname rtBacktrace C.__llgo2_backtrace
+func rtBacktrace(buf *uintptr, cap int64) int64
+
+//go:linkname rtDladdrName C.__llgo2_dladdr_name
+func rtDladdrName(pc uintptr, out *byte, cap int64, entryOut *uintptr) int64
+
+//go:linkname rtSigEnable C.__llgo2_sig_enable
+func rtSigEnable(sig uint32)
+
+//go:linkname rtSigDisable C.__llgo2_sig_disable
+func rtSigDisable(sig uint32)
+
+//go:linkname rtSigIgnore C.__llgo2_sig_ignore
+func rtSigIgnore(sig uint32)
+
+//go:linkname rtSigIgnored C.__llgo2_sig_ignored
+func rtSigIgnored(sig uint32) int32
+
+//go:linkname rtSigTryRecv C.__llgo2_sig_try_recv
+func rtSigTryRecv() uint32
+
+//go:linkname rtSigIdlePush C.__llgo2_sig_idle_push
+func rtSigIdlePush() int64
+
+//go:linkname rtSigIdleReached C.__llgo2_sig_idle_reached
+func rtSigIdleReached(gen int64) int32

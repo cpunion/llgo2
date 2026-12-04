@@ -30,60 +30,46 @@ func KeepAlive(x any) {}
 
 func GOROOT() string { return "" }
 
-type Func struct {
-	name string
-}
-
-func (f *Func) Name() string {
-	if f == nil {
-		return ""
+func SetFinalizer(obj any, finalizer any) {
+	if obj == nil {
+		return
 	}
-	return f.name
+	objPair := *(*[2]unsafe.Pointer)(unsafe.Pointer(&obj))
+	if objPair[1] == nil {
+		return
+	}
+	if finalizer == nil {
+		rtSetFinalizer(objPair[1], nil, nil)
+		return
+	}
+	finPair := *(*[2]unsafe.Pointer)(unsafe.Pointer(&finalizer))
+	if finPair[1] == nil {
+		rtSetFinalizer(objPair[1], nil, nil)
+		return
+	}
+	// Closure boxed in any is a pointer to {fnPtr, envPtr}.
+	cl := *(*[2]unsafe.Pointer)(finPair[1])
+	rtSetFinalizer(objPair[1], cl[0], cl[1])
 }
 
-func Caller(skip int) (pc uintptr, file string, line int, ok bool) {
-	return 0, "", 0, false
+type Cleanup struct {
+	id uint64
 }
 
-func FuncForPC(pc uintptr) *Func {
-	return nil
+func (c Cleanup) Stop() {
+	if c.id != 0 {
+		rtStopCleanup(c.id)
+	}
 }
-
-type Frame struct {
-	PC       uintptr
-	Func     *Func
-	Function string
-	File     string
-	Line     int
-	Entry    uintptr
-}
-
-type Frames struct{}
-
-func (ci *Frames) Next() (frame Frame, more bool) {
-	return Frame{}, false
-}
-
-func Callers(skip int, pc []uintptr) int {
-	return 0
-}
-
-func CallersFrames(callers []uintptr) *Frames {
-	return &Frames{}
-}
-
-func Stack(buf []byte, all bool) int {
-	return 0
-}
-
-func SetFinalizer(obj any, finalizer any) {}
-
-type Cleanup struct{}
-
-func (c Cleanup) Stop() {}
 
 func AddCleanup[T, S any](ptr *T, cleanup func(S), arg S) Cleanup {
-	return Cleanup{}
+	if ptr == nil || cleanup == nil {
+		return Cleanup{}
+	}
+	cb := func() { cleanup(arg) }
+	cl := *(*[2]unsafe.Pointer)(unsafe.Pointer(&cb))
+	id := rtAddCleanup(unsafe.Pointer(ptr), cl[0], cl[1])
+	return Cleanup{id: id}
 }
 
 type coro struct{}

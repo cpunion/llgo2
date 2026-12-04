@@ -586,10 +586,72 @@ func (b *builder) internType(t types2.Type) TypeID {
 		CallConv:    b.cp.Meta.TypeCallConv(t),
 	}
 	if named, ok := types2.Unalias(t).(*types2.Named); ok && named.Obj() != nil {
+		baseName := named.Obj().Name()
 		if named.Obj().Pkg() != nil && named.Obj().Pkg().Name() != "" {
-			td.Name = b.pkg.Intern(named.Obj().Pkg().Name() + "." + named.Obj().Name())
-		} else {
-			td.Name = b.pkg.Intern(named.Obj().Name())
+			baseName = named.Obj().Pkg().Name() + "." + baseName
+		}
+		if ta := named.TypeArgs(); ta != nil && ta.Len() > 0 {
+			baseName += "["
+			for i := 0; i < ta.Len(); i++ {
+				if i > 0 {
+					baseName += ","
+				}
+				baseName += types2.TypeString(ta.At(i), func(p *types2.Package) string {
+					if p == nil {
+						return ""
+					}
+					return p.Name()
+				})
+			}
+			baseName += "]"
+		}
+		if named.Obj().Pkg() != nil && named.Obj().Parent() != named.Obj().Pkg().Scope() {
+			baseName = fmt.Sprintf("%s#$%d", baseName, id)
+		}
+		td.Name = b.pkg.Intern(baseName)
+	}
+	// Populate concrete/pointer method names for Go 1.27 abi.UncommonType so
+	// reflect.Type.Implements / errors.As work across packages.
+	if _, isTP := t.(*types2.TypeParam); !isTP {
+		if _, isIface := t.Underlying().(*types2.Interface); !isIface {
+			needMethods := false
+			switch tt := t.(type) {
+			case *types2.Named:
+				needMethods = true
+			case *types2.Pointer:
+				if _, ok := types2.Unalias(tt.Elem()).(*types2.Named); ok {
+					needMethods = true
+				} else if _, ok := tt.Elem().Underlying().(*types2.Struct); ok {
+					needMethods = true
+				}
+			case *types2.Struct:
+				needMethods = tt.NumFields() > 0
+			}
+			if needMethods {
+				ms := collectTypeMethods(t)
+				if len(ms) > 0 {
+					seen := make(map[string]bool, len(ms))
+					names := make([]string, 0, len(ms))
+					for _, fn := range ms {
+						if !seen[fn.Name()] {
+							seen[fn.Name()] = true
+							names = append(names, fn.Name())
+						}
+					}
+					sort.Slice(names, func(i, j int) bool {
+						ei := len(names[i]) > 0 && names[i][0] >= 'A' && names[i][0] <= 'Z'
+						ej := len(names[j]) > 0 && names[j][0] >= 'A' && names[j][0] <= 'Z'
+						if ei != ej {
+							return ei
+						}
+						return names[i] < names[j]
+					})
+					td.Methods = make([]StrID, len(names))
+					for i, mn := range names {
+						td.Methods[i] = b.pkg.Intern(mn)
+					}
+				}
+			}
 		}
 	}
 	switch u := t.Underlying().(type) {
@@ -796,6 +858,7 @@ func (b *builder) buildFuncBody(fid FuncID, fn *types2.Func, fd *syntax.FuncDecl
 			},
 		}
 	} else {
+		fb.hasLoopDefer = astHasLoopDefer(fd.Body.List)
 		fb.body.Stmts = fb.lowerStmts(fd.Body.List)
 	}
 	b.pkg.Bodies[fid] = fb.body
@@ -959,6 +1022,8 @@ type funcBuilder struct {
 	namedResults      []int32
 	inPkgInit         bool
 	hasLoop           bool
+	hasLoopDefer      bool
+	loopDepth         int
 	cost              int
 	breakStack        []StrID
 	labelBreak        map[StrID]StrID

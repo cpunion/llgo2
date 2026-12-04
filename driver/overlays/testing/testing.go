@@ -191,7 +191,9 @@ func (t *T) runCleanups() {
 // Run runs f as a subtest of t called name.
 func (t *T) Run(name string, f func(t *T)) bool {
 	sub := &T{name: t.name + "/" + name}
-	fmt.Printf("=== RUN   %s\n", sub.name)
+	if verboseFlag {
+		fmt.Printf("=== RUN   %s\n", sub.name)
+	}
 	t0 := time.Now()
 	func() {
 		defer func() {
@@ -213,24 +215,79 @@ func (t *T) Run(name string, f func(t *T)) bool {
 		return false
 	}
 	if sub.skipped {
-		fmt.Printf("--- SKIP: %s (%.2fs)\n", sub.name, dur.Seconds())
+		if verboseFlag {
+			fmt.Printf("--- SKIP: %s (%.2fs)\n", sub.name, dur.Seconds())
+		}
 		return true
 	}
-	fmt.Printf("--- PASS: %s (%.2fs)\n", sub.name, dur.Seconds())
+	if verboseFlag {
+		fmt.Printf("--- PASS: %s (%.2fs)\n", sub.name, dur.Seconds())
+	}
 	return true
+}
+
+func matchTestPattern(name, pat string) bool {
+	if pat == "" {
+		return true
+	}
+	for _, alt := range strings.Split(pat, "|") {
+		if alt == "" {
+			continue
+		}
+		anchorStart := strings.HasPrefix(alt, "^")
+		if anchorStart {
+			alt = alt[1:]
+		}
+		anchorEnd := strings.HasSuffix(alt, "$")
+		if anchorEnd {
+			alt = alt[:len(alt)-1]
+		}
+		if anchorStart && anchorEnd {
+			if name == alt {
+				return true
+			}
+		} else if anchorStart {
+			if strings.HasPrefix(name, alt) {
+				return true
+			}
+		} else if anchorEnd {
+			if strings.HasSuffix(name, alt) {
+				return true
+			}
+		} else {
+			if strings.Contains(name, alt) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // RunTests executes a list of discovered tests and exits 0 on pass or 1 on failure.
 func RunTests(tests []InternalTest) {
-	for _, arg := range os.Args[1:] {
+	var runPat string
+	for i := 1; i < len(os.Args); i++ {
+		arg := os.Args[i]
 		if arg == "-v" || arg == "-test.v" {
 			verboseFlag = true
+		} else if strings.HasPrefix(arg, "-test.run=") {
+			runPat = strings.TrimPrefix(arg, "-test.run=")
+		} else if strings.HasPrefix(arg, "-run=") {
+			runPat = strings.TrimPrefix(arg, "-run=")
+		} else if (arg == "-test.run" || arg == "-run") && i+1 < len(os.Args) {
+			i++
+			runPat = os.Args[i]
 		}
 	}
 	failed := false
 	for _, tc := range tests {
+		if !matchTestPattern(tc.Name, runPat) {
+			continue
+		}
 		t := &T{name: tc.Name}
-		fmt.Printf("=== RUN   %s\n", tc.Name)
+		if verboseFlag {
+			fmt.Printf("=== RUN   %s\n", tc.Name)
+		}
 		t0 := time.Now()
 		func() {
 			defer func() {
@@ -250,8 +307,10 @@ func RunTests(tests []InternalTest) {
 			failed = true
 			fmt.Printf("--- FAIL: %s (%.2fs)\n", tc.Name, dur.Seconds())
 		} else if t.skipped {
-			fmt.Printf("--- SKIP: %s (%.2fs)\n", tc.Name, dur.Seconds())
-		} else {
+			if verboseFlag {
+				fmt.Printf("--- SKIP: %s (%.2fs)\n", tc.Name, dur.Seconds())
+			}
+		} else if verboseFlag {
 			fmt.Printf("--- PASS: %s (%.2fs)\n", tc.Name, dur.Seconds())
 		}
 	}

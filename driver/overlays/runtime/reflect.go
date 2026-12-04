@@ -57,9 +57,101 @@ func reflectliteUnsafeNew(t unsafe.Pointer) unsafe.Pointer {
 	return rtAlloc(sz, 0, 0)
 }
 
+// rtDecodeAbiName reads the name string from an abi.Name byte sequence:
+// [flags:1B][uvarint len][name bytes...].
+func rtDecodeAbiName(p unsafe.Pointer) string {
+	if p == nil {
+		return ""
+	}
+	b := unsafe.Slice((*byte)(p), 256)
+	n := 0
+	shift := uint(0)
+	idx := 1
+	for idx < len(b) {
+		c := b[idx]
+		idx++
+		n |= int(c&0x7f) << shift
+		if c&0x80 == 0 {
+			break
+		}
+		shift += 7
+	}
+	if n <= 0 || idx+n > len(b) {
+		return ""
+	}
+	return unsafe.String(&b[idx], n)
+}
+
+type rtRTypeMeta struct {
+	Magic      uint64
+	Hash       uint64
+	Name       *byte
+	NameLen    int64
+	Methods    unsafe.Pointer
+	NumMethods int64
+}
+
+type rtRMethod struct {
+	Name    *byte
+	NameLen int64
+	Fn      unsafe.Pointer
+}
+
+type rtImethod struct {
+	Name int32
+	Typ  int32
+}
+
+// rtIfaceE2IImpl converts an empty interface value src into a (possibly non-empty)
+// interface of type t and stores {tab, data} at dst.
+func rtIfaceE2IImpl(t unsafe.Pointer, src any, dst unsafe.Pointer) {
+	srcPair := *(*[2]unsafe.Pointer)(unsafe.Pointer(&src))
+	if srcPair[0] == nil || t == nil {
+		*(*[2]unsafe.Pointer)(dst) = srcPair
+		return
+	}
+	// abi.InterfaceType.Methods slice header sits at byte offset 64 (after Type:56 + PkgPath:8).
+	mhdr := *(*rtSliceHdr)(unsafe.Add(t, 64))
+	if mhdr.Len <= 0 || mhdr.Data == nil {
+		*(*[2]unsafe.Pointer)(dst) = srcPair
+		return
+	}
+	// Build a runtime vtable [rtype, fn0, fn1, ...] from src's llgo2_rtype_meta.
+	meta := (*rtRTypeMeta)(unsafe.Add(srcPair[0], -48))
+	vtab := make([]unsafe.Pointer, 1+mhdr.Len)
+	vtab[0] = srcPair[0]
+	if meta.Magic == 0x4C4C474F32525459 && meta.Methods != nil && meta.NumMethods > 0 {
+		ims := unsafe.Slice((*rtImethod)(mhdr.Data), mhdr.Len)
+		rms := unsafe.Slice((*rtRMethod)(meta.Methods), meta.NumMethods)
+		for i := 0; i < mhdr.Len; i++ {
+			np := rtReflectResolveOff(t, ims[i].Name)
+			mname := rtDecodeAbiName(np)
+			for j := int64(0); j < meta.NumMethods; j++ {
+				if rms[j].Name == nil || rms[j].NameLen <= 0 {
+					continue
+				}
+				rmFull := unsafe.String(rms[j].Name, rms[j].NameLen)
+				// Match either plain method name or canonical "Name(params)(results)" key.
+				rmBase := rmFull
+				for k := 0; k < len(rmFull); k++ {
+					if rmFull[k] == '(' {
+						rmBase = rmFull[:k]
+						break
+					}
+				}
+				if rmBase == mname {
+					vtab[1+i] = rms[j].Fn
+					break
+				}
+			}
+		}
+	}
+	*(*[2]unsafe.Pointer)(dst) = [2]unsafe.Pointer{unsafe.Pointer(&vtab[0]), srcPair[1]}
+}
+
 //go:linkname reflectliteIfaceE2I internal/reflectlite.ifaceE2I
 func reflectliteIfaceE2I(t unsafe.Pointer, src any, dst unsafe.Pointer) {
-	*(*any)(dst) = src
+	rtIfaceE2IImpl(t, src, dst)
 }
 
 //go:linkname reflectliteTypedmemmove internal/reflectlite.typedmemmove
@@ -228,7 +320,7 @@ func reflectTypehash(t, p unsafe.Pointer, h uintptr) uintptr {
 
 //go:linkname reflectIfaceE2I reflect.ifaceE2I
 func reflectIfaceE2I(t unsafe.Pointer, src any, dst unsafe.Pointer) {
-	*(*any)(dst) = src
+	rtIfaceE2IImpl(t, src, dst)
 }
 
 //go:linkname reflectMaplen reflect.maplen
@@ -239,21 +331,60 @@ func reflectMaplen(m unsafe.Pointer) int {
 	return int(rtMapLen(m))
 }
 
+func rtTypeKind(t unsafe.Pointer) uint8 {
+	if t == nil {
+		return 0
+	}
+	// abi.Type.Kind_ is at byte offset 23 (Size_:8, PtrBytes:8, Hash:4, TFlag:1, Align_:1, FieldAlign_:1).
+	return *(*uint8)(unsafe.Add(t, 23)) & 0x1f
+}
+
+func rtMapKeyKind(keyT unsafe.Pointer) int64 {
+	k := rtTypeKind(keyT)
+	// abi.String=24, Struct=25, Array=17, Interface=20, Complex64=15, Complex128=16
+	if k == 24 || k == 25 || k == 17 || k == 20 || k == 15 || k == 16 {
+		return 1
+	}
+	return 0
+}
+
+func rtLoadScalarKey(keyT, key unsafe.Pointer) int64 {
+	sz := rtTypeSize(keyT)
+	switch sz {
+	case 1:
+		return int64(*(*uint8)(key))
+	case 2:
+		return int64(*(*uint16)(key))
+	case 4:
+		return int64(*(*uint32)(key))
+	default:
+		return *(*int64)(key)
+	}
+}
+
 //go:linkname reflectMakemap reflect.makemap
 func reflectMakemap(t unsafe.Pointer, cap int) unsafe.Pointer {
 	// abi.MapType has Key at off 56, Elem at off 64.
+	keyT := *(*unsafe.Pointer)(unsafe.Add(t, 56))
 	elemT := *(*unsafe.Pointer)(unsafe.Add(t, 64))
 	valSz := rtTypeSize(elemT)
 	if valSz <= 0 {
 		valSz = 8
 	}
-	return rtMapMake(1, valSz)
+	return rtMapMake(rtMapKeyKind(keyT), valSz)
 }
 
 //go:linkname reflectMapaccess reflect.mapaccess
 func reflectMapaccess(t, m, key unsafe.Pointer) unsafe.Pointer {
 	keyT := *(*unsafe.Pointer)(unsafe.Add(t, 56))
-	return rtMapGetStr(m, (*byte)(key), rtTypeSize(keyT))
+	if rtTypeKind(keyT) == 24 { // abi.String
+		s := *(*string)(key)
+		return rtMapGetStr(m, unsafe.StringData(s), int64(len(s)))
+	}
+	if rtMapKeyKind(keyT) == 1 {
+		return rtMapGetStr(m, (*byte)(key), rtTypeSize(keyT))
+	}
+	return rtMapGetInt(m, rtLoadScalarKey(keyT, key))
 }
 
 //go:linkname reflectMapaccessFaststr reflect.mapaccess_faststr
@@ -265,7 +396,15 @@ func reflectMapaccessFaststr(t, m unsafe.Pointer, key string) unsafe.Pointer {
 func reflectMapassign0(t, m, key, val unsafe.Pointer) {
 	keyT := *(*unsafe.Pointer)(unsafe.Add(t, 56))
 	elemT := *(*unsafe.Pointer)(unsafe.Add(t, 64))
-	slot := rtMapSetStr(m, (*byte)(key), rtTypeSize(keyT))
+	var slot unsafe.Pointer
+	if rtTypeKind(keyT) == 24 {
+		s := *(*string)(key)
+		slot = rtMapSetStr(m, unsafe.StringData(s), int64(len(s)))
+	} else if rtMapKeyKind(keyT) == 1 {
+		slot = rtMapSetStr(m, (*byte)(key), rtTypeSize(keyT))
+	} else {
+		slot = rtMapSetInt(m, rtLoadScalarKey(keyT, key))
+	}
 	if slot != nil {
 		rtMemmove(slot, val, rtTypeSize(elemT), false)
 	}
@@ -283,7 +422,16 @@ func reflectMapassignFaststr0(t, m unsafe.Pointer, key string, val unsafe.Pointe
 //go:linkname reflectMapdelete reflect.mapdelete
 func reflectMapdelete(t, m, key unsafe.Pointer) {
 	keyT := *(*unsafe.Pointer)(unsafe.Add(t, 56))
-	rtMapDelStr(m, (*byte)(key), rtTypeSize(keyT))
+	if rtTypeKind(keyT) == 24 {
+		s := *(*string)(key)
+		rtMapDelStr(m, unsafe.StringData(s), int64(len(s)))
+		return
+	}
+	if rtMapKeyKind(keyT) == 1 {
+		rtMapDelStr(m, (*byte)(key), rtTypeSize(keyT))
+		return
+	}
+	rtMapDelInt(m, rtLoadScalarKey(keyT, key))
 }
 
 //go:linkname reflectMapdeleteFaststr reflect.mapdelete_faststr

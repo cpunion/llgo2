@@ -38,7 +38,7 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 	case hir.ExprConstNil:
 		return mb.fn.Emit(mb.curBlock, OpConstNil, e.Type, 0, "", 0, e.Line)
 	case hir.ExprLocal:
-		slot := mb.localSlot[e.LocalIdx]
+		slot := mb.localAddr(e.LocalIdx, e.Line)
 		return mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", 0, e.Line, slot, mb.curMem)
 	case hir.ExprGlobal:
 		ptr := mb.fn.Emit(mb.curBlock, OpGlobalAddr, e.Type, 0, mb.pkg.Str(e.ExtSym), 0, e.Line)

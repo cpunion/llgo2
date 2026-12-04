@@ -12,10 +12,14 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <setjmp.h>
+#include <signal.h>
 #include <time.h>
 #include <unistd.h>
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
+#include <dlfcn.h>
 #include <execinfo.h>
+#endif
+#ifdef __APPLE__
 #include <sys/sysctl.h>
 #endif
 extern char** environ;
@@ -211,15 +215,17 @@ int64_t __llgo2_utf8_next(const char* s, int64_t len, int64_t pos, int32_t* out_
     return pos + 1;
 }
 
+static void panic_throw_cstr(const char* msg);
+
 void __llgo2_panic_bounds(int64_t idx, int64_t len) {
-    fprintf(stderr, "panic: runtime error: index out of range [%lld] with length %lld\n",
-            (long long)idx, (long long)len);
-    abort();
+    char buf[128];
+    snprintf(buf, sizeof(buf), "runtime error: index out of range [%lld] with length %lld",
+             (long long)idx, (long long)len);
+    panic_throw_cstr(buf);
 }
 
 void __llgo2_panic_nil(void) {
-    fprintf(stderr, "panic: runtime error: invalid memory address or nil pointer dereference\n");
-    abort();
+    panic_throw_cstr("runtime error: invalid memory address or nil pointer dereference");
 }
 
 void __llgo2_println_int(int64_t v) {
@@ -367,8 +373,7 @@ static void llgo2_map_rehash(llgo2_map* m) {
 void* __llgo2_map_set_int(void* mp, int64_t key) {
     llgo2_map* m = (llgo2_map*)mp;
     if (!m) {
-        fprintf(stderr, "panic: assignment to entry in nil map\n");
-        abort();
+        panic_throw_cstr("assignment to entry in nil map");
     }
     if ((m->len + 1) * 2 >= m->cap) {
         llgo2_map_rehash(m);
@@ -431,8 +436,7 @@ void __llgo2_map_del_int(void* mp, int64_t key) {
 void* __llgo2_map_set_str(void* mp, const char* kptr, int64_t klen) {
     llgo2_map* m = (llgo2_map*)mp;
     if (!m) {
-        fprintf(stderr, "panic: assignment to entry in nil map\n");
-        abort();
+        panic_throw_cstr("assignment to entry in nil map");
     }
     if ((m->len + 1) * 2 >= m->cap) {
         llgo2_map_rehash(m);
@@ -670,6 +674,75 @@ static void gc_scan_region_exact(gc_worklist* wl, void* base, int64_t ptrdata, u
     }
 }
 
+typedef struct llgo2_finalizer {
+    void* obj;
+    void* fn_ptr;
+    void* env_ptr;
+    uint64_t id;
+    int is_zero_arg;
+    int active;
+} llgo2_finalizer;
+
+static llgo2_finalizer* g_finalizers = NULL;
+static int64_t g_fin_len = 0;
+static int64_t g_fin_cap = 0;
+static uint64_t g_fin_next_id = 1;
+
+void __llgo2_set_finalizer(void* obj, void* fn_ptr, void* env_ptr) {
+    if (!obj) return;
+    GC_LOCK();
+    // Clear existing SetFinalizer entry on obj if present.
+    for (int64_t i = 0; i < g_fin_len; i++) {
+        if (g_finalizers[i].active && !g_finalizers[i].is_zero_arg && g_finalizers[i].obj == obj) {
+            if (!fn_ptr) {
+                g_finalizers[i].active = 0;
+            } else {
+                g_finalizers[i].fn_ptr = fn_ptr;
+                g_finalizers[i].env_ptr = env_ptr;
+            }
+            GC_UNLOCK();
+            return;
+        }
+    }
+    if (!fn_ptr) {
+        GC_UNLOCK();
+        return;
+    }
+    if (g_fin_len == g_fin_cap) {
+        int64_t nc = g_fin_cap == 0 ? 16 : g_fin_cap * 2;
+        g_finalizers = (llgo2_finalizer*)realloc(g_finalizers, (size_t)nc * sizeof(llgo2_finalizer));
+        g_fin_cap = nc;
+    }
+    g_finalizers[g_fin_len++] = (llgo2_finalizer){ obj, fn_ptr, env_ptr, g_fin_next_id++, 0, 1 };
+    GC_UNLOCK();
+}
+
+uint64_t __llgo2_add_cleanup(void* obj, void* fn_ptr, void* env_ptr) {
+    if (!obj || !fn_ptr) return 0;
+    GC_LOCK();
+    if (g_fin_len == g_fin_cap) {
+        int64_t nc = g_fin_cap == 0 ? 16 : g_fin_cap * 2;
+        g_finalizers = (llgo2_finalizer*)realloc(g_finalizers, (size_t)nc * sizeof(llgo2_finalizer));
+        g_fin_cap = nc;
+    }
+    uint64_t id = g_fin_next_id++;
+    g_finalizers[g_fin_len++] = (llgo2_finalizer){ obj, fn_ptr, env_ptr, id, 1, 1 };
+    GC_UNLOCK();
+    return id;
+}
+
+void __llgo2_stop_cleanup(uint64_t id) {
+    if (id == 0) return;
+    GC_LOCK();
+    for (int64_t i = 0; i < g_fin_len; i++) {
+        if (g_finalizers[i].active && g_finalizers[i].id == id) {
+            g_finalizers[i].active = 0;
+            break;
+        }
+    }
+    GC_UNLOCK();
+}
+
 void __llgo2_gc_collect(void) {
     GC_LOCK();
     SCHED_LOCK();
@@ -702,6 +775,13 @@ void __llgo2_gc_collect(void) {
         }
     }
 
+    // 3b. Mark registered finalizer/cleanup closure environments (NOT the watched objs!).
+    for (int64_t i = 0; i < g_fin_len; i++) {
+        if (g_finalizers[i].active && g_finalizers[i].env_ptr) {
+            gc_mark_ptr(&wl, g_finalizers[i].env_ptr);
+        }
+    }
+
     // 4. Drain worklist using exact ptrdata + bitmap on every heap object & coro frame!
     while (wl.len > 0) {
         llgo2_gc_hdr* h = wl.data[--wl.len];
@@ -711,23 +791,64 @@ void __llgo2_gc_collect(void) {
     }
     free(wl.data);
 
-    // 5. Sweep unmarked heap objects.
+    // 5. Sweep unmarked heap objects, detaching any ready finalizers/cleanups.
+    llgo2_finalizer* ready = NULL;
+    int64_t ready_len = 0, ready_cap = 0;
     llgo2_gc_hdr** pp = &g_gc_all_objs;
     while (*pp != NULL) {
         llgo2_gc_hdr* h = *pp;
         if (!h->marked) {
-            *pp = h->next;
-            free(h);
-            g_gc_live_objs--;
-            g_gc_freed_objs++;
+            void* obj = (void*)(h + 1);
+            int keep_alive = 0;
+            for (int64_t i = 0; i < g_fin_len; i++) {
+                if (g_finalizers[i].active && g_finalizers[i].obj == obj) {
+                    if (ready_len == ready_cap) {
+                        int64_t nc = ready_cap == 0 ? 8 : ready_cap * 2;
+                        ready = (llgo2_finalizer*)realloc(ready, (size_t)nc * sizeof(llgo2_finalizer));
+                        ready_cap = nc;
+                    }
+                    ready[ready_len++] = g_finalizers[i];
+                    g_finalizers[i].active = 0;
+                    if (!g_finalizers[i].is_zero_arg) {
+                        keep_alive = 1;
+                    }
+                }
+            }
+            if (keep_alive) {
+                h->marked = 0;
+                pp = &h->next;
+            } else {
+                *pp = h->next;
+                free(h);
+                g_gc_live_objs--;
+                g_gc_freed_objs++;
+            }
         } else {
             h->marked = 0;
             pp = &h->next;
         }
     }
+    // Compact inactive finalizers if array grew large.
+    if (g_fin_len > 32) {
+        int64_t w = 0;
+        for (int64_t i = 0; i < g_fin_len; i++) {
+            if (g_finalizers[i].active) g_finalizers[w++] = g_finalizers[i];
+        }
+        g_fin_len = w;
+    }
     g_gc_cycles++;
     SCHED_UNLOCK();
     GC_UNLOCK();
+
+    // 6. Execute ready finalizers/cleanups outside GC/scheduler locks.
+    for (int64_t i = 0; i < ready_len; i++) {
+        if (ready[i].is_zero_arg) {
+            ((void (*)(void*))ready[i].fn_ptr)(ready[i].env_ptr);
+        } else {
+            ((void (*)(void*, void*))ready[i].fn_ptr)(ready[i].env_ptr, ready[i].obj);
+        }
+    }
+    free(ready);
 }
 
 int64_t __llgo2_gc_live_count(void) { return g_gc_live_objs; }
@@ -1108,8 +1229,11 @@ static void panic_throw_cstr(const char* msg) {
         16, 8, 0, 4, 8, 8, 24, NULL, NULL, NULL, 0, 0
     };
     llgo2_string* s = (llgo2_string*)__llgo2_alloc_gc(sizeof(llgo2_string), 1, 0);
-    s->data = msg;
-    s->len = (int64_t)strlen(msg);
+    size_t n = strlen(msg);
+    char* copy = (char*)__llgo2_alloc_gc((int64_t)n + 1, 0, 0);
+    memcpy(copy, msg, n + 1);
+    s->data = copy;
+    s->len = (int64_t)n;
     __llgo2_panic_throw((void*)&str_rtype.size, s);
 }
 
@@ -1499,6 +1623,16 @@ static inline const llgo2_rtype_meta* rtype_get_meta(const llgo2_rtype* rt) {
     return m;
 }
 
+void __llgo2_rtype_set_methods(void* rt_ptr, const llgo2_rmethod* methods, int64_t num_methods) {
+    if (!rt_ptr || !methods || num_methods <= 0) return;
+    llgo2_rtype_meta* m = ((llgo2_rtype_meta*)rt_ptr) - 1;
+    if (m->magic != LLGO2_RTYPE_MAGIC) return;
+    if (num_methods > m->num_methods) {
+        m->methods = methods;
+        m->num_methods = num_methods;
+    }
+}
+
 typedef struct {
     void* vtable;
     void* data;
@@ -1608,14 +1742,24 @@ llgo2_string __llgo2_rtype_name(void* vtable) {
 
 // --- Real panic / recover unwinding with setjmp/longjmp defer frames ---
 
+typedef struct {
+    void* code;
+    void* env;
+} llgo2_defer_entry;
+
 typedef struct llgo2_panic_frame {
     struct llgo2_panic_frame* prev;
     llgo2_iface               val;
+    llgo2_defer_entry*        defers;
+    int64_t                   defers_len;
+    int64_t                   defers_cap;
     uint8_t                   panicking;
     uint8_t                   recovered;
-    uint8_t                   _pad[6];
+    uint8_t                   in_defer_drain;
+    uint8_t                   _pad[5];
 #if LLGO2_HAS_PTHREAD
     jmp_buf                   jbuf;
+    jmp_buf                   drain_jbuf;
 #endif
 } llgo2_panic_frame;
 
@@ -1633,8 +1777,58 @@ void* __llgo2_panic_push(void* raw_frame) {
 #endif
 }
 
+void __llgo2_defer_push(void* raw_frame, void* code, void* env) {
+    llgo2_panic_frame* f = (llgo2_panic_frame*)raw_frame;
+    if (!f || !code) return;
+    if (f->defers_len >= f->defers_cap) {
+        int64_t new_cap = f->defers_cap == 0 ? 8 : f->defers_cap * 2;
+        llgo2_defer_entry* nd = (llgo2_defer_entry*)realloc(f->defers, (size_t)new_cap * sizeof(llgo2_defer_entry));
+        if (!nd) {
+            fprintf(stderr, "fatal error: out of memory growing defer stack\n");
+            abort();
+        }
+        f->defers = nd;
+        f->defers_cap = new_cap;
+    }
+    f->defers[f->defers_len].code = code;
+    f->defers[f->defers_len].env = env;
+    f->defers_len++;
+}
+
+void __llgo2_defer_drain(void* raw_frame) {
+    llgo2_panic_frame* f = (llgo2_panic_frame*)raw_frame;
+    if (!f) return;
+    while (f->defers_len > 0) {
+        llgo2_defer_entry d = f->defers[--f->defers_len];
+        if (!d.code) continue;
+        f->in_defer_drain = 1;
+#if LLGO2_HAS_PTHREAD
+        if (setjmp(f->drain_jbuf) == 0) {
+            typedef void (*defer_fn_t)(void*);
+            ((defer_fn_t)d.code)(d.env);
+        }
+#else
+        typedef void (*defer_fn_t)(void*);
+        ((defer_fn_t)d.code)(d.env);
+#endif
+        f->in_defer_drain = 0;
+    }
+    if (f->defers) {
+        free(f->defers);
+        f->defers = NULL;
+        f->defers_len = 0;
+        f->defers_cap = 0;
+    }
+}
+
 void __llgo2_panic_pop(void* raw_frame) {
     llgo2_panic_frame* f = (llgo2_panic_frame*)raw_frame;
+    if (f && f->defers) {
+        free(f->defers);
+        f->defers = NULL;
+        f->defers_len = 0;
+        f->defers_cap = 0;
+    }
     if (tls_panic_top == f) {
         tls_panic_top = f->prev;
     }
@@ -1648,12 +1842,25 @@ void __llgo2_panic_throw(void* vtable, void* data) {
         backtrace_symbols_fd(frames, nf, 2);
     }
 #endif
-    // If the top frame is already unwinding (a defer called panic(r) to re-throw),
-    // skip past it so the panic propagates to the enclosing frame instead of looping.
-    while (tls_panic_top && tls_panic_top->panicking) {
+    // Skip past frames that are already unwinding (a defer outside drain_jbuf
+    // called panic(r)), but STOP at any frame currently inside __llgo2_defer_drain
+    // so remaining defers in that frame still execute!
+    while (tls_panic_top && tls_panic_top->panicking && !tls_panic_top->in_defer_drain) {
         tls_panic_top = tls_panic_top->prev;
     }
     llgo2_panic_frame* f = tls_panic_top;
+    if (f && f->in_defer_drain) {
+        f->val.vtable = vtable;
+        f->val.data = data;
+        f->panicking = 1;
+        f->recovered = 0;
+#if LLGO2_HAS_PTHREAD
+        longjmp(f->drain_jbuf, 1);
+#else
+        fprintf(stderr, "panic: uncaught runtime panic in defer\n");
+        abort();
+#endif
+    }
     if (!f) {
         if (vtable && data) {
 #ifdef __APPLE__
@@ -2354,4 +2561,197 @@ int32_t __llgo2_cgocall(void* fn, uintptr_t arg) {
     int32_t rc = ((cgo_fn_t)fn)((void*)arg);
     __llgo2_exit_c();
     return rc;
+}
+
+/* ==================== Stack Introspection & POSIX Signals ==================== */
+
+int64_t __llgo2_backtrace(uintptr_t* buf, int64_t cap) {
+    if (!buf || cap <= 0) return 0;
+#if defined(__APPLE__) || defined(__linux__)
+    int n = backtrace((void**)buf, (int)(cap > 128 ? 128 : cap));
+    return n > 0 ? (int64_t)n : 0;
+#else
+    return 0;
+#endif
+}
+
+int64_t __llgo2_dladdr_name(uintptr_t pc, char* out, int64_t cap, uintptr_t* entry_out) {
+    if (entry_out) *entry_out = 0;
+    if (!pc || !out || cap <= 0) return 0;
+#if defined(__APPLE__) || defined(__linux__)
+    Dl_info info;
+    if (dladdr((const void*)pc, &info) != 0) {
+        if (entry_out) *entry_out = (uintptr_t)info.dli_saddr;
+        const char* s = info.dli_sname ? info.dli_sname : info.dli_fname;
+        if (s) {
+            size_t n = strlen(s);
+            if ((int64_t)n >= cap) n = (size_t)(cap - 1);
+            memcpy(out, s, n);
+            out[n] = '\0';
+            return (int64_t)n;
+        }
+    }
+#endif
+    return 0;
+}
+
+#if LLGO2_HAS_PTHREAD
+static int g_sig_pipe[2] = { -1, -1 };
+static pthread_mutex_t g_sig_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t g_sig_ignored[65];
+static _Atomic uint8_t g_sig_enabled[65];
+static _Atomic int32_t g_sig_in_handler = 0;
+static _Atomic int64_t g_sig_idle_req = 0;
+static _Atomic int64_t g_sig_idle_done = 0;
+static _Atomic int32_t g_sig_loop_started = 0;
+
+static void llgo2_sig_handler(int sig) {
+    atomic_fetch_add_explicit(&g_sig_in_handler, 1, memory_order_acq_rel);
+    if (sig > 0 && sig < 65) {
+        if (!atomic_load_explicit(&g_sig_enabled[sig], memory_order_acquire)) {
+            // Signal was already disabled (SIG_DFL installed) while the kernel
+            // was still entering this trampoline; re-raise so default action runs.
+            atomic_fetch_sub_explicit(&g_sig_in_handler, 1, memory_order_release);
+            kill(getpid(), sig);
+            return;
+        }
+        if (g_sig_pipe[1] >= 0) {
+            uint8_t b = (uint8_t)sig;
+            ssize_t r = write(g_sig_pipe[1], &b, 1);
+            (void)r;
+        }
+    }
+    atomic_fetch_sub_explicit(&g_sig_in_handler, 1, memory_order_release);
+}
+
+static void sig_ensure_pipe_locked(void) {
+    if (g_sig_pipe[0] >= 0) return;
+    if (pipe(g_sig_pipe) == 0) {
+        for (int i = 0; i < 2; i++) {
+            int fl = fcntl(g_sig_pipe[i], F_GETFL, 0);
+            if (fl >= 0) fcntl(g_sig_pipe[i], F_SETFL, fl | O_NONBLOCK);
+            int fdfl = fcntl(g_sig_pipe[i], F_GETFD, 0);
+            if (fdfl >= 0) fcntl(g_sig_pipe[i], F_SETFD, fdfl | FD_CLOEXEC);
+        }
+    }
+}
+#endif
+
+void __llgo2_sig_enable(uint32_t sig) {
+#if LLGO2_HAS_PTHREAD
+    if (sig == 0 || sig >= 65) return;
+    pthread_mutex_lock(&g_sig_mu);
+    sig_ensure_pipe_locked();
+    g_sig_ignored[sig] = 0;
+    atomic_store_explicit(&g_sig_enabled[sig], 1, memory_order_release);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = llgo2_sig_handler;
+    sa.sa_flags = SA_RESTART;
+    sigaction((int)sig, &sa, NULL);
+    pthread_mutex_unlock(&g_sig_mu);
+#else
+    (void)sig;
+#endif
+}
+
+void __llgo2_sig_disable(uint32_t sig) {
+#if LLGO2_HAS_PTHREAD
+    if (sig == 0 || sig >= 65) return;
+    pthread_mutex_lock(&g_sig_mu);
+    g_sig_ignored[sig] = 0;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_DFL;
+    sigaction((int)sig, &sa, NULL);
+    atomic_store_explicit(&g_sig_enabled[sig], 0, memory_order_release);
+    pthread_mutex_unlock(&g_sig_mu);
+#else
+    (void)sig;
+#endif
+}
+
+void __llgo2_sig_ignore(uint32_t sig) {
+#if LLGO2_HAS_PTHREAD
+    if (sig == 0 || sig >= 65) return;
+    pthread_mutex_lock(&g_sig_mu);
+    g_sig_ignored[sig] = 1;
+    atomic_store_explicit(&g_sig_enabled[sig], 0, memory_order_release);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_IGN;
+    sigaction((int)sig, &sa, NULL);
+    pthread_mutex_unlock(&g_sig_mu);
+#else
+    (void)sig;
+#endif
+}
+
+int32_t __llgo2_sig_ignored(uint32_t sig) {
+#if LLGO2_HAS_PTHREAD
+    if (sig == 0 || sig >= 65) return 0;
+    pthread_mutex_lock(&g_sig_mu);
+    int32_t res = g_sig_ignored[sig] ? 1 : 0;
+    if (!res) {
+        struct sigaction old;
+        if (sigaction((int)sig, NULL, &old) == 0 && old.sa_handler == SIG_IGN) {
+            res = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_sig_mu);
+    return res;
+#else
+    (void)sig;
+    return 0;
+#endif
+}
+
+uint32_t __llgo2_sig_try_recv(void) {
+#if LLGO2_HAS_PTHREAD
+    atomic_store_explicit(&g_sig_loop_started, 1, memory_order_release);
+    if (g_sig_pipe[0] < 0) return 0;
+    for (;;) {
+        uint8_t b = 0;
+        ssize_t n = read(g_sig_pipe[0], &b, 1);
+        if (n != 1) return 0;
+        if (b == 0) {
+            // FIFO idle barrier reached: every prior signal was fully processed by os/signal.loop!
+            atomic_fetch_add_explicit(&g_sig_idle_done, 1, memory_order_release);
+            continue;
+        }
+        return (uint32_t)b;
+    }
+#endif
+    return 0;
+}
+
+int64_t __llgo2_sig_idle_push(void) {
+#if LLGO2_HAS_PTHREAD
+    if (g_sig_pipe[1] < 0) return 0;
+    // Wait for any in-flight OS signal handler to finish writing to the pipe.
+    while (atomic_load_explicit(&g_sig_in_handler, memory_order_acquire) > 0) {
+        sched_yield();
+    }
+    pthread_mutex_lock(&g_sig_mu);
+    uint8_t zero = 0;
+    int64_t gen = atomic_fetch_add_explicit(&g_sig_idle_req, 1, memory_order_acq_rel) + 1;
+    ssize_t r = write(g_sig_pipe[1], &zero, 1);
+    pthread_mutex_unlock(&g_sig_mu);
+    if (r != 1) {
+        atomic_fetch_add_explicit(&g_sig_idle_done, 1, memory_order_release);
+    }
+    return gen;
+#else
+    return 0;
+#endif
+}
+
+int32_t __llgo2_sig_idle_reached(int64_t gen) {
+#if LLGO2_HAS_PTHREAD
+    if (gen <= 0) return 1;
+    return atomic_load_explicit(&g_sig_idle_done, memory_order_acquire) >= gen ? 1 : 0;
+#else
+    (void)gen;
+    return 1;
+#endif
 }
