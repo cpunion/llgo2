@@ -178,7 +178,19 @@ enum MirTerm : uint8_t {
     TermUnreachable = 4,
 };
 
-constexpr int64_t kBuiltinCStr = 3;
+// Synchronized with directive/intrinsics.go BuiltinOp (ADR-05 minimal set).
+constexpr int64_t kBuiltinCStr        = 1;
+constexpr int64_t kBuiltinAlloca      = 2;
+constexpr int64_t kBuiltinAllocaCStr  = 3;
+constexpr int64_t kBuiltinAllocaCStrs = 4;
+constexpr int64_t kBuiltinFuncAddr    = 5;
+constexpr int64_t kBuiltinFuncPCABI0  = 6;
+constexpr int64_t kBuiltinAsm         = 7;
+constexpr int64_t kBuiltinSyscall     = 8;
+constexpr int64_t kBuiltinKeepAlive   = 9;
+constexpr int64_t kBuiltinNoEscape    = 10;
+constexpr int64_t kBuiltinUnreachable = 11;
+constexpr int64_t kBuiltinSkip        = 12;
 constexpr uint32_t kNoValue = ~uint32_t(0);
 
 struct WireReader {

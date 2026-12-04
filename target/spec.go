@@ -223,6 +223,7 @@ func Resolve(goos, goarch, named string) (*Spec, error) {
 	case "darwin/arm64":
 		return &Spec{
 			GOOS: "darwin", GOARCH: "arm64", Triple: "arm64-apple-macosx14.0.0",
+			CPU: "apple-m1",
 			PointerSize: 8, GoWordSize: 8, MaxAlign: 8,
 			CABI: CABIAAPCS64, ClosureEnv: EnvSwiftself,
 			DefaultGC: GCGoGC, DefaultSched: SchedCoroMN, DefaultCWrap: CWrapSafeDefault,

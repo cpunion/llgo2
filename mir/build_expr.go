@@ -555,7 +555,11 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 			op = OpForeignCall
 		} else if e.Kind == hir.ExprBuiltin {
 			op = OpIntrinsic
-			auxInt = int64(e.Builtin)
+			if e.Builtin != 0 {
+				auxInt = int64(e.Builtin)
+			} else {
+				auxInt = -1 // Dynamic LLVM intrinsic (sym is "llvm.*")
+			}
 		}
 		res := mb.fn.Emit(mb.curBlock, op, e.Type, auxInt, sym, flags, e.Line, args...)
 		mb.curMem = res

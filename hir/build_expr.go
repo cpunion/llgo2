@@ -691,6 +691,9 @@ func (fb *funcBuilder) makeLocalFuncCall(fid FuncID, tid TypeID, args []Expr, li
 	if fsum.BuiltinOp != directive.BuiltinNone {
 		return Expr{Kind: ExprBuiltin, Type: tid, FuncRef: fid, Builtin: fsum.BuiltinOp, Args: args, Line: line}
 	}
+	if fsum.LinkNamespace == directive.LinkLLVM {
+		return Expr{Kind: ExprBuiltin, Type: tid, FuncRef: fid, Builtin: directive.BuiltinNone, Args: args, Line: line}
+	}
 	if fsum.LinkNamespace == directive.LinkC || fsum.LinkNamespace == directive.LinkStdcall {
 		return Expr{Kind: ExprForeignCall, Type: tid, FuncRef: fid, Args: args, Line: line}
 	}

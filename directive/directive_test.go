@@ -97,8 +97,15 @@ func TestIntrinsicsLookup(t *testing.T) {
 	if op, ok := LookupLLGoBuiltin("cstr"); !ok || op != BuiltinCStr {
 		t.Fatalf("LookupLLGoBuiltin(cstr) = (%v, %v)", op, ok)
 	}
-	if op, ok := LookupLLGoBuiltin("atomicCmpXchgOK"); !ok || op != BuiltinAtomicCmpXchgOK {
-		t.Fatalf("LookupLLGoBuiltin(atomicCmpXchgOK) = (%v, %v)", op, ok)
+	if op, ok := LookupLLGoBuiltin("allocaCStr"); !ok || op != BuiltinAllocaCStr {
+		t.Fatalf("LookupLLGoBuiltin(allocaCStr) = (%v, %v)", op, ok)
+	}
+	if op, ok := LookupLLGoBuiltin("noescape"); !ok || op != BuiltinNoEscape {
+		t.Fatalf("LookupLLGoBuiltin(noescape) = (%v, %v)", op, ok)
+	}
+	// Legacy bloated llgo.* builtins must not be accepted under ADR-05.
+	if _, ok := LookupLLGoBuiltin("atomicCmpXchgOK"); ok {
+		t.Fatal("legacy llgo.atomicCmpXchgOK must be removed under ADR-05")
 	}
 	if spec, ok := LookupLLVMIntrinsic("llvm.fshl.i8"); !ok || spec.BaseName != "llvm.fshl" {
 		t.Fatalf("LookupLLVMIntrinsic(llvm.fshl.i8) = (%+v, %v)", spec, ok)
@@ -106,7 +113,17 @@ func TestIntrinsicsLookup(t *testing.T) {
 	if spec, ok := LookupLLVMIntrinsic("llvm.ctlz"); !ok || len(spec.ImmArgIdx) != 1 || spec.ImmArgIdx[0] != 1 {
 		t.Fatalf("LookupLLVMIntrinsic(llvm.ctlz) = (%+v, %v)", spec, ok)
 	}
-	if _, ok := LookupLLVMIntrinsic("llvm.x86.avx2.vpaddd"); ok {
-		t.Fatal("architecture-specific LLVM intrinsic must be rejected")
+	// ADR-05: Architecture-specific LLVM intrinsics are dynamically accepted!
+	if spec, ok := LookupLLVMIntrinsic("llvm.x86.avx2.vpaddd"); !ok || spec.BaseName != "llvm.x86.avx2.vpaddd" {
+		t.Fatalf("expected arch-specific LLVM intrinsic llvm.x86.avx2.vpaddd to be accepted, got (%+v, %v)", spec, ok)
+	}
+	if spec, ok := LookupLLVMIntrinsic("llvm.aarch64.crc32cb"); !ok || spec.BaseName != "llvm.aarch64.crc32cb" {
+		t.Fatalf("expected arch-specific LLVM intrinsic llvm.aarch64.crc32cb to be accepted, got (%+v, %v)", spec, ok)
+	}
+	if _, ok := LookupLLVMIntrinsic("llvm."); ok {
+		t.Fatal("malformed llvm. intrinsic name must be rejected")
+	}
+	if _, ok := LookupLLVMIntrinsic("llvm.bad..name"); ok {
+		t.Fatal("malformed llvm.bad..name intrinsic name must be rejected")
 	}
 }

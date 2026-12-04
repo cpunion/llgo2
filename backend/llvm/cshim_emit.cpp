@@ -4,7 +4,190 @@
 
 #include "llvm/IR/DIBuilder.h"
 #include "llvm/IR/DebugInfoMetadata.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Intrinsics.h"
+
+namespace {
+
+// Dynamically resolve and emit ANY LLVM 22 intrinsic (portable or target-specific:
+// llvm.ctpop, llvm.fshl, llvm.sadd.with.overflow, llvm.aarch64.*, llvm.x86.*, etc.).
+static llvm::Value* emitDynamicLLVMIntrinsic(
+    llvm::Module& mod,
+    llvm::IRBuilder<>& builder,
+    llgo2::UnitLowering& ul,
+    const std::string& sym,
+    llvm::SmallVectorImpl<llvm::Value*>& rawArgs,
+    llvm::Type* lty,
+    uint32_t retTypeID,
+    std::string* errOut) {
+    auto& ctx = mod.getContext();
+    auto* i8Ty = llvm::Type::getInt8Ty(ctx);
+    auto* i1Ty = llvm::Type::getInt1Ty(ctx);
+    auto* i64Ty = llvm::Type::getInt64Ty(ctx);
+
+    // Fast path for memory intrinsics (accept both 3-arg and 4-arg Go declarations).
+    if ((sym == "llvm.memset" || sym.rfind("llvm.memset.", 0) == 0) && rawArgs.size() >= 3) {
+        llvm::Value* dst = rawArgs[0];
+        llvm::Value* val = ul.coerceValue(builder, rawArgs[1], i8Ty, true);
+        llvm::Value* sz = ul.coerceValue(builder, rawArgs[2], i64Ty, false);
+        bool isVol = false;
+        if (rawArgs.size() >= 4) {
+            if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(rawArgs[3])) isVol = !ci->isZero();
+        }
+        builder.CreateMemSet(dst, val, sz, llvm::MaybeAlign(1), isVol);
+        return nullptr;
+    }
+    if ((sym == "llvm.memmove" || sym.rfind("llvm.memmove.", 0) == 0) && rawArgs.size() >= 3) {
+        llvm::Value* dst = rawArgs[0];
+        llvm::Value* src = rawArgs[1];
+        llvm::Value* sz = ul.coerceValue(builder, rawArgs[2], i64Ty, false);
+        bool isVol = false;
+        if (rawArgs.size() >= 4) {
+            if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(rawArgs[3])) isVol = !ci->isZero();
+        }
+        builder.CreateMemMove(dst, llvm::MaybeAlign(1), src, llvm::MaybeAlign(1), sz, isVol);
+        return nullptr;
+    }
+    if ((sym == "llvm.memcpy" || sym.rfind("llvm.memcpy.", 0) == 0) && rawArgs.size() >= 3) {
+        llvm::Value* dst = rawArgs[0];
+        llvm::Value* src = rawArgs[1];
+        llvm::Value* sz = ul.coerceValue(builder, rawArgs[2], i64Ty, false);
+        bool isVol = false;
+        if (rawArgs.size() >= 4) {
+            if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(rawArgs[3])) isVol = !ci->isZero();
+        }
+        builder.CreateMemCpy(dst, llvm::MaybeAlign(1), src, llvm::MaybeAlign(1), sz, isVol);
+        return nullptr;
+    }
+
+    // Lookup intrinsic ID (try exact name first, then strip explicit overload suffixes).
+    llvm::Intrinsic::ID intrID = llvm::Intrinsic::lookupIntrinsicID(sym);
+    if (intrID == llvm::Intrinsic::not_intrinsic) {
+        std::string cand = sym;
+        while (intrID == llvm::Intrinsic::not_intrinsic) {
+            auto dot = cand.rfind('.');
+            if (dot == std::string::npos || dot <= 4) break;
+            cand.resize(dot);
+            intrID = llvm::Intrinsic::lookupIntrinsicID(cand);
+        }
+    }
+    if (intrID == llvm::Intrinsic::not_intrinsic) {
+        if (errOut) *errOut = "unknown LLVM intrinsic: " + sym;
+        return nullptr;
+    }
+
+    llvm::Function* intrFn = nullptr;
+    llvm::SmallVector<llvm::Value*, 8> callArgs(rawArgs.begin(), rawArgs.end());
+
+    if (!llvm::Intrinsic::isOverloaded(intrID)) {
+        intrFn = llvm::Intrinsic::getOrInsertDeclaration(&mod, intrID);
+    } else {
+        // Normalize named return struct types (e.g. Go multi-return tuple) to literal struct
+        // so intrinsics like llvm.sadd.with.overflow returning {iN, i1} match cleanly.
+        llvm::Type* candRetTy = lty ? lty : llvm::Type::getVoidTy(ctx);
+        if (auto* st = llvm::dyn_cast<llvm::StructType>(candRetTy)) {
+            if (!st->isLiteral()) {
+                llvm::SmallVector<llvm::Type*, 4> elems(st->element_begin(), st->element_end());
+                candRetTy = llvm::StructType::get(ctx, elems, st->isPacked());
+            }
+        }
+        auto tryMatch = [&](llvm::Type* rTy, llvm::SmallVectorImpl<llvm::Value*>& args) -> llvm::Function* {
+            llvm::SmallVector<llvm::Type*, 8> argTys;
+            argTys.reserve(args.size());
+            for (auto* a : args) argTys.push_back(a->getType());
+            auto* candFT = llvm::FunctionType::get(rTy, argTys, false);
+            llvm::SmallVector<llvm::Type*, 4> overloadTys;
+            if (llvm::Intrinsic::getIntrinsicSignature(intrID, candFT, overloadTys)) {
+                return llvm::Intrinsic::getOrInsertDeclaration(&mod, intrID, overloadTys);
+            }
+            return nullptr;
+        };
+
+        intrFn = tryMatch(candRetTy, callArgs);
+        // Retry common Go->LLVM scalar immarg/width normalizations (e.g. i8->i1 for ctlz/cttz/abs, i64->i32 for powi).
+        if (!intrFn && !callArgs.empty()) {
+            if ((intrID == llvm::Intrinsic::ctlz || intrID == llvm::Intrinsic::cttz || intrID == llvm::Intrinsic::abs) &&
+                callArgs.size() == 2 && callArgs[1]->getType()->isIntegerTy() && !callArgs[1]->getType()->isIntegerTy(1)) {
+                llvm::SmallVector<llvm::Value*, 8> alt = callArgs;
+                if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(alt[1])) {
+                    alt[1] = llvm::ConstantInt::get(i1Ty, !ci->isZero());
+                } else {
+                    alt[1] = builder.CreateICmpNE(alt[1], llvm::ConstantInt::get(alt[1]->getType(), 0));
+                }
+                if (auto* f = tryMatch(candRetTy, alt)) {
+                    callArgs = std::move(alt);
+                    intrFn = f;
+                }
+            } else if (intrID == llvm::Intrinsic::powi && callArgs.size() == 2 && callArgs[1]->getType()->isIntegerTy(64)) {
+                llvm::SmallVector<llvm::Value*, 8> alt = callArgs;
+                alt[1] = builder.CreateTrunc(alt[1], llvm::Type::getInt32Ty(ctx));
+                if (auto* f = tryMatch(candRetTy, alt)) {
+                    callArgs = std::move(alt);
+                    intrFn = f;
+                }
+            }
+        }
+        // Fallback: try LLVM's automatic overload deduction with RetTy/ArgTys if signature had minor mismatches.
+        if (!intrFn) {
+            llvm::SmallVector<llvm::Type*, 8> argTys;
+            for (auto* a : callArgs) argTys.push_back(a->getType());
+            if (!argTys.empty()) {
+                // Probe single-overload with first arg type or return type.
+                llvm::Type* probeTy = (!candRetTy->isVoidTy() && !candRetTy->isStructTy()) ? candRetTy : argTys[0];
+                llvm::SmallVector<llvm::Type*, 2> probe = {probeTy};
+                auto* candF = llvm::Intrinsic::getOrInsertDeclaration(&mod, intrID, probe);
+                if (candF && candF->getFunctionType()->getNumParams() == callArgs.size()) {
+                    intrFn = candF;
+                }
+            }
+        }
+    }
+
+    if (!intrFn) {
+        if (errOut) *errOut = "LLVM intrinsic signature mismatch for: " + sym;
+        return nullptr;
+    }
+
+    auto* fty = intrFn->getFunctionType();
+    for (unsigned i = 0; i < callArgs.size() && i < fty->getNumParams(); i++) {
+        llvm::Type* pty = fty->getParamType(i);
+        if (callArgs[i]->getType() != pty) {
+            if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(callArgs[i]); ci && pty->isIntegerTy()) {
+                callArgs[i] = llvm::ConstantInt::get(pty, ci->getZExtValue());
+            } else {
+                callArgs[i] = ul.coerceValue(builder, callArgs[i], pty, false);
+            }
+        }
+    }
+    if (callArgs.size() > fty->getNumParams() && !fty->isVarArg()) {
+        callArgs.resize(fty->getNumParams());
+    }
+
+    llvm::Value* res = builder.CreateCall(intrFn, callArgs);
+    if (!lty || lty->isVoidTy() || res->getType()->isVoidTy()) {
+        return nullptr;
+    }
+    if (res->getType() == lty) {
+        return res;
+    }
+    if (auto* rst = llvm::dyn_cast<llvm::StructType>(res->getType())) {
+        if (auto* dstSt = llvm::dyn_cast<llvm::StructType>(lty);
+            dstSt && rst->getNumElements() == dstSt->getNumElements()) {
+            llvm::Value* out = llvm::PoisonValue::get(dstSt);
+            for (unsigned i = 0; i < rst->getNumElements(); i++) {
+                llvm::Value* ev = builder.CreateExtractValue(res, {i});
+                if (ev->getType() != dstSt->getElementType(i)) {
+                    ev = ul.coerceValue(builder, ev, dstSt->getElementType(i), false);
+                }
+                out = builder.CreateInsertValue(out, ev, {i});
+            }
+            return out;
+        }
+    }
+    return ul.coerceValue(builder, res, lty, ul.isUnsignedType(retTypeID));
+}
+
+} // namespace
 
 using namespace llgo2;
 
@@ -2324,66 +2507,181 @@ int llgo2_compile_unit(llgo2_session* sess,
                         break;
                     }
                     case OpIntrinsic: {
-                        if (wv.aux_int == kBuiltinCStr && wv.arg_len >= 2) {
-                            llvm::Value* sv = llvals[arg_of(wv, 0)];
-                            llvals[vid] = sv->getType()->isStructTy() ? builder.CreateExtractValue(sv, {0}) : sv;
-                        } else if (wv.aux_int == -1 && wv.arg_len >= 2) {
-                            // Portable LLVM 22 hardware intrinsics lowered by mir/pass.Intrinsics!
-                            uint32_t aid = arg_of(wv, 0);
-                            llvm::Value* av = llvals[aid];
-                            if (av) {
-                                llvm::Intrinsic::ID intrID = llvm::Intrinsic::not_intrinsic;
-                                if (wv.aux_sym == "llvm.sqrt") intrID = llvm::Intrinsic::sqrt;
-                                else if (wv.aux_sym == "llvm.fabs") intrID = llvm::Intrinsic::fabs;
-                                else if (wv.aux_sym == "llvm.floor") intrID = llvm::Intrinsic::floor;
-                                else if (wv.aux_sym == "llvm.ceil") intrID = llvm::Intrinsic::ceil;
-                                else if (wv.aux_sym == "llvm.trunc") intrID = llvm::Intrinsic::trunc;
-                                else if (wv.aux_sym == "llvm.ctpop") intrID = llvm::Intrinsic::ctpop;
-                                else if (wv.aux_sym == "llvm.bswap") intrID = llvm::Intrinsic::bswap;
-                                else if (wv.aux_sym == "llvm.bitreverse") intrID = llvm::Intrinsic::bitreverse;
-                                if (intrID != llvm::Intrinsic::not_intrinsic) {
-                                    llvm::Function* intrFn = llvm::Intrinsic::getOrInsertDeclaration(&mod, intrID, {av->getType()});
-                                    llvm::Value* res = builder.CreateCall(intrFn, {av});
-                                    llvals[vid] = ul.coerceValue(builder, res, lty, ul.isUnsignedType(wv.type));
-                                }
+                        uint16_t n_intr_args = wv.arg_len > 0 ? wv.arg_len - 1 : 0;
+                        if (wv.aux_int == -1) {
+                            // ADR-05: Dynamic resolution of ALL LLVM 22 intrinsics (portable & arch-specific).
+                            llvm::SmallVector<llvm::Value*, 8> rawArgs;
+                            rawArgs.reserve(n_intr_args);
+                            for (uint16_t ai = 0; ai < n_intr_args; ai++) {
+                                llvm::Value* av = llvals[arg_of(wv, ai)];
+                                if (av) rawArgs.push_back(av);
                             }
+                            std::string intrErr;
+                            llvm::Value* res = emitDynamicLLVMIntrinsic(
+                                mod, builder, ul, wv.aux_sym, rawArgs, lty, wv.type, &intrErr);
+                            if (!intrErr.empty()) {
+                                llgo2::set_err(err_out, intrErr);
+                                return -1;
+                            }
+                            if (res) llvals[vid] = res;
+                        } else if (wv.aux_int == kBuiltinCStr && n_intr_args >= 1) {
+                            llvm::Value* sv = llvals[arg_of(wv, 0)];
+                            llvm::Value* pv = sv->getType()->isStructTy() ? builder.CreateExtractValue(sv, {0}) : sv;
+                            llvals[vid] = ul.coerceValue(builder, pv, lty, false);
+                        } else if (wv.aux_int == kBuiltinAlloca && n_intr_args >= 1) {
+                            auto* i8Ty = llvm::Type::getInt8Ty(sess->ctx);
+                            llvm::Value* sz = ul.coerceValue(builder, llvals[arg_of(wv, 0)], llvm::Type::getInt64Ty(sess->ctx), true);
+                            llvm::Value* mem = builder.CreateAlloca(i8Ty, sz, "llgo.alloca");
+                            llvals[vid] = ul.coerceValue(builder, mem, lty, false);
+                        } else if (wv.aux_int == kBuiltinAllocaCStr && n_intr_args >= 1) {
+                            auto* i8Ty = llvm::Type::getInt8Ty(sess->ctx);
+                            auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+                            llvm::Value* sv = llvals[arg_of(wv, 0)];
+                            llvm::Value* sptr = builder.CreateExtractValue(sv, {0});
+                            llvm::Value* slen = ul.coerceValue(builder, builder.CreateExtractValue(sv, {1}), i64Ty, true);
+                            llvm::Value* buf = builder.CreateAlloca(i8Ty, builder.CreateAdd(slen, llvm::ConstantInt::get(i64Ty, 1)), "llgo.allocacstr");
+                            builder.CreateMemCpy(buf, llvm::MaybeAlign(1), sptr, llvm::MaybeAlign(1), slen);
+                            llvm::Value* nulPtr = builder.CreateInBoundsGEP(i8Ty, buf, slen);
+                            builder.CreateStore(llvm::ConstantInt::get(i8Ty, 0), nulPtr);
+                            llvals[vid] = ul.coerceValue(builder, buf, lty, false);
+                        } else if (wv.aux_int == kBuiltinAllocaCStrs && n_intr_args >= 1) {
+                            // Stack-allocate char** array of len(slice)+1 NUL-terminated C strings.
+                            auto* i8Ty = llvm::Type::getInt8Ty(sess->ctx);
+                            auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+                            llvm::Value* slv = llvals[arg_of(wv, 0)];
+                            llvm::Value* dataPtr = builder.CreateExtractValue(slv, {0});
+                            llvm::Value* count = ul.coerceValue(builder, builder.CreateExtractValue(slv, {1}), i64Ty, true);
+                            llvm::Value* arr = builder.CreateAlloca(ptrTy, builder.CreateAdd(count, llvm::ConstantInt::get(i64Ty, 1)), "llgo.allocacstrs");
+                            auto* strTy = llvm::StructType::get(sess->ctx, {ptrTy, llvm::IntegerType::get(sess->ctx, ul.word_size * 8)});
+                            auto* curFn = builder.GetInsertBlock()->getParent();
+                            auto* loopCond = llvm::BasicBlock::Create(sess->ctx, "cstrs.cond", curFn);
+                            auto* loopBody = llvm::BasicBlock::Create(sess->ctx, "cstrs.body", curFn);
+                            auto* loopEnd = llvm::BasicBlock::Create(sess->ctx, "cstrs.end", curFn);
+                            llvm::BasicBlock* preBB = builder.GetInsertBlock();
+                            builder.CreateBr(loopCond);
+                            builder.SetInsertPoint(loopCond);
+                            auto* idxPhi = builder.CreatePHI(i64Ty, 2);
+                            idxPhi->addIncoming(llvm::ConstantInt::get(i64Ty, 0), preBB);
+                            builder.CreateCondBr(builder.CreateICmpSLT(idxPhi, count), loopBody, loopEnd);
+                            builder.SetInsertPoint(loopBody);
+                            llvm::Value* elemPtr = builder.CreateInBoundsGEP(strTy, dataPtr, idxPhi);
+                            llvm::Value* elemStr = builder.CreateLoad(strTy, elemPtr);
+                            llvm::Value* ep = builder.CreateExtractValue(elemStr, {0});
+                            llvm::Value* el = ul.coerceValue(builder, builder.CreateExtractValue(elemStr, {1}), i64Ty, true);
+                            llvm::Value* cbuf = builder.CreateAlloca(i8Ty, builder.CreateAdd(el, llvm::ConstantInt::get(i64Ty, 1)));
+                            builder.CreateMemCpy(cbuf, llvm::MaybeAlign(1), ep, llvm::MaybeAlign(1), el);
+                            builder.CreateStore(llvm::ConstantInt::get(i8Ty, 0), builder.CreateInBoundsGEP(i8Ty, cbuf, el));
+                            builder.CreateStore(cbuf, builder.CreateInBoundsGEP(ptrTy, arr, idxPhi));
+                            llvm::Value* nextIdx = builder.CreateAdd(idxPhi, llvm::ConstantInt::get(i64Ty, 1));
+                            idxPhi->addIncoming(nextIdx, loopBody);
+                            builder.CreateBr(loopCond);
+                            builder.SetInsertPoint(loopEnd);
+                            builder.CreateStore(llvm::ConstantPointerNull::get(ptrTy), builder.CreateInBoundsGEP(ptrTy, arr, count));
+                            exitBBs[bi] = loopEnd;
+                            llvals[vid] = ul.coerceValue(builder, arr, lty, false);
+                        } else if ((wv.aux_int == kBuiltinFuncAddr || wv.aux_int == kBuiltinFuncPCABI0) && n_intr_args >= 1) {
+                            llvm::Value* fv = llvals[arg_of(wv, 0)];
+                            llvm::Value* fnPtr = fv;
+                            if (fv->getType()->isStructTy()) {
+                                fnPtr = builder.CreateExtractValue(fv, {0});
+                            } else if (fv->getType()->isPointerTy()) {
+                                // Handles 1-word *funcval where word 0 is fn code ptr (or raw fn ptr).
+                                fnPtr = fv;
+                            }
+                            llvals[vid] = ul.coerceValue(builder, fnPtr, lty, true);
+                        } else if (wv.aux_int == kBuiltinKeepAlive && n_intr_args >= 1) {
+                            llvm::Value* v = llvals[arg_of(wv, 0)];
+                            if (v && (v->getType()->isPointerTy() || v->getType()->isIntegerTy())) {
+                                auto* iaFT = llvm::FunctionType::get(llvm::Type::getVoidTy(sess->ctx), {v->getType()}, false);
+                                auto* ia = llvm::InlineAsm::get(iaFT, "", "r,~{memory}", true);
+                                builder.CreateCall(iaFT, ia, {v});
+                            }
+                        } else if (wv.aux_int == kBuiltinNoEscape && n_intr_args >= 1) {
+                            llvm::Value* v = llvals[arg_of(wv, 0)];
+                            llvals[vid] = ul.coerceValue(builder, v, lty, ul.isUnsignedType(wv.type));
+                        } else if (wv.aux_int == kBuiltinUnreachable) {
+                            builder.CreateUnreachable();
+                        } else if (wv.aux_int == kBuiltinAsm && n_intr_args >= 1) {
+                            // Inline assembly: first arg is asm template string constant, optional args follow.
+                            // Full register-constraint form is supported via InlineAsm::get.
+                            std::string asmText;
+                            uint32_t a0 = arg_of(wv, 0);
+                            if (a0 < wf.values.size() && wf.values[a0].op == OpConstString) {
+                                asmText = wf.values[a0].aux_sym;
+                            }
+                            if (!asmText.empty()) {
+                                llvm::SmallVector<llvm::Value*, 4> asmArgs;
+                                llvm::SmallVector<llvm::Type*, 4> asmArgTys;
+                                std::string constraints;
+                                bool hasRet = lty && !lty->isVoidTy();
+                                if (hasRet) constraints = "=r";
+                                for (uint16_t ai = 1; ai < n_intr_args; ai++) {
+                                    llvm::Value* av = llvals[arg_of(wv, ai)];
+                                    if (!av) continue;
+                                    if (!constraints.empty()) constraints += ",";
+                                    constraints += "r";
+                                    asmArgs.push_back(av);
+                                    asmArgTys.push_back(av->getType());
+                                }
+                                auto* retT = hasRet ? lty : llvm::Type::getVoidTy(sess->ctx);
+                                auto* iaFT = llvm::FunctionType::get(retT, asmArgTys, false);
+                                auto* ia = llvm::InlineAsm::get(iaFT, asmText, constraints, true);
+                                llvm::Value* r = builder.CreateCall(iaFT, ia, asmArgs);
+                                if (hasRet) llvals[vid] = r;
+                            }
+                        } else if (wv.aux_int == kBuiltinSyscall && n_intr_args >= 1) {
+                            // Route llgo.syscall(num, a1..a6) to C syscall(...)
+                            auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+                            auto* scFT = llvm::FunctionType::get(i64Ty, {i64Ty}, true);
+                            llvm::FunctionCallee scFn = mod.getOrInsertFunction("syscall", scFT);
+                            llvm::SmallVector<llvm::Value*, 8> scArgs;
+                            for (uint16_t ai = 0; ai < n_intr_args; ai++) {
+                                scArgs.push_back(ul.coerceValue(builder, llvals[arg_of(wv, ai)], i64Ty, false));
+                            }
+                            llvm::Value* r = builder.CreateCall(scFn, scArgs);
+                            if (lty && !lty->isVoidTy()) llvals[vid] = ul.coerceValue(builder, r, lty, false);
+                        } else if (wv.aux_int == kBuiltinSkip) {
+                            // Intentional no-op.
                         }
                         break;
                     }
                     case OpCall:
                     case OpForeignCall: {
-                        // Lower LLVM memory/atomic intrinsics (including LLGo-spec `//go:linkname ... llvm.memset|memcpy|memmove`)
-                        // directly to native LLVM IR instructions/intrinsics for full inlining & DSE/alias analysis.
+                        // Lower cross-package `//go:linkname ... llvm.*` calls via dynamic LLVM 22 intrinsic resolver.
                         uint16_t n_call_args_pre = wv.arg_len > 0 ? wv.arg_len - 1 : 0;
-                        if ((wv.aux_sym == "__llgo2_memclr" && n_call_args_pre == 2) ||
-                            ((wv.aux_sym == "llvm.memset" || wv.aux_sym == "llvm.memset.p0.i64") && n_call_args_pre >= 3)) {
+                        if (wv.aux_sym.rfind("llvm.", 0) == 0) {
+                            llvm::SmallVector<llvm::Value*, 8> rawArgs;
+                            rawArgs.reserve(n_call_args_pre);
+                            for (uint16_t ai = 0; ai < n_call_args_pre; ai++) {
+                                llvm::Value* av = llvals[arg_of(wv, ai)];
+                                if (av) rawArgs.push_back(av);
+                            }
+                            std::string intrErr;
+                            llvm::Value* res = emitDynamicLLVMIntrinsic(
+                                mod, builder, ul, wv.aux_sym, rawArgs, lty, wv.type, &intrErr);
+                            if (!intrErr.empty()) {
+                                llgo2::set_err(err_out, intrErr);
+                                return -1;
+                            }
+                            if (res) llvals[vid] = res;
+                            break;
+                        }
+                        // Lower runtime memory/atomic helpers directly to native LLVM IR instructions.
+                        if (wv.aux_sym == "__llgo2_memclr" && n_call_args_pre == 2) {
                             llvm::Value* dst = llvals[arg_of(wv, 0)];
-                            llvm::Value* val = (wv.aux_sym == "__llgo2_memclr")
-                                ? llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0)
-                                : ul.coerceValue(builder, llvals[arg_of(wv, 1)], llvm::Type::getInt8Ty(sess->ctx), true);
-                            llvm::Value* sz = ul.coerceValue(builder, llvals[arg_of(wv, wv.aux_sym == "__llgo2_memclr" ? 1 : 2)],
-                                                             llvm::Type::getInt64Ty(sess->ctx), false);
-                            bool isVol = false;
+                            llvm::Value* val = llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0);
+                            llvm::Value* sz = ul.coerceValue(builder, llvals[arg_of(wv, 1)], llvm::Type::getInt64Ty(sess->ctx), false);
                             if (dst && sz) {
-                                builder.CreateMemSet(dst, val, sz, llvm::MaybeAlign(1), isVol);
+                                builder.CreateMemSet(dst, val, sz, llvm::MaybeAlign(1), false);
                             }
                             break;
                         }
-                        if ((wv.aux_sym == "llvm.memmove" || wv.aux_sym == "llvm.memmove.p0.p0.i64" || wv.aux_sym == "__llgo2_memmove") && n_call_args_pre >= 3) {
+                        if (wv.aux_sym == "__llgo2_memmove" && n_call_args_pre >= 3) {
                             llvm::Value* dst = llvals[arg_of(wv, 0)];
                             llvm::Value* src = llvals[arg_of(wv, 1)];
                             llvm::Value* sz = ul.coerceValue(builder, llvals[arg_of(wv, 2)], llvm::Type::getInt64Ty(sess->ctx), false);
                             if (dst && src && sz) {
                                 builder.CreateMemMove(dst, llvm::MaybeAlign(1), src, llvm::MaybeAlign(1), sz);
-                            }
-                            break;
-                        }
-                        if ((wv.aux_sym == "llvm.memcpy" || wv.aux_sym == "llvm.memcpy.p0.p0.i64") && n_call_args_pre >= 3) {
-                            llvm::Value* dst = llvals[arg_of(wv, 0)];
-                            llvm::Value* src = llvals[arg_of(wv, 1)];
-                            llvm::Value* sz = ul.coerceValue(builder, llvals[arg_of(wv, 2)], llvm::Type::getInt64Ty(sess->ctx), false);
-                            if (dst && src && sz) {
-                                builder.CreateMemCpy(dst, llvm::MaybeAlign(1), src, llvm::MaybeAlign(1), sz);
                             }
                             break;
                         }

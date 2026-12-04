@@ -765,7 +765,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 	for i := range reader.Pkg.Funcs {
 		fs := &reader.Pkg.Funcs[i]
 		goName := reader.Pkg.Str(fs.Name)
-		if fs.BuiltinOp != directive.BuiltinNone {
+		if fs.BuiltinOp != directive.BuiltinNone || fs.LinkNamespace == directive.LinkLLVM {
 			continue
 		}
 		isExternal := (fs.Flags & hir.FlagHasBody) == 0

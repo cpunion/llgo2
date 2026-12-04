@@ -349,7 +349,7 @@ func validateFuncLink(ls directive.LinkSpec, fn *types2.Func, hasBody bool, fm *
 	case directive.LinkLLVM:
 		intr, ok := directive.LookupLLVMIntrinsic(ls.Symbol)
 		if !ok {
-			bag.Errorf("E0214", spanFromPos(pos), "unsupported LLVM intrinsic %q: only portable math and memory intrinsics are allowed", ls.Symbol)
+			bag.Errorf("E0214", spanFromPos(pos), "invalid LLVM intrinsic name %q", ls.Symbol)
 			return
 		}
 		if sig, ok := fn.Type().(*types2.Signature); ok {

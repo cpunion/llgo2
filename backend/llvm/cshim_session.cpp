@@ -166,7 +166,8 @@ llgo2_session* llgo2_session_create(const llgo2_session_opts* opts, char** err_o
         default: optLevel = llvm::CodeGenOptLevel::Default; break;
     }
 
-    std::string cpu = (opts->cpu && opts->cpu[0]) ? opts->cpu : "generic";
+    std::string cpu = (opts->cpu && opts->cpu[0]) ? opts->cpu
+                      : ((triple.isOSDarwin() && triple.isAArch64()) ? "apple-m1" : "generic");
     std::string features = (opts->features && opts->features[0]) ? opts->features : "";
 
     auto* tm = target->createTargetMachine(
