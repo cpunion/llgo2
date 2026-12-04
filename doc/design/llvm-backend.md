@@ -78,4 +78,20 @@ void llgo2_string_free(char* s);
    - 全部 C++/CGo 代码严格隔离在独立子模块 `backend/llvm/go.mod` 中，**根模块 `github.com/xgo-dev/llgo2` 保持 `go 1.20` 零 CGo 零 LLVM 依赖**。
    - 因为 Go 与 C++ 之间已经采用自包含的二进制 `Low-MIR` 协议，未来若需效仿 Marmot 启用独立常驻 `llgo2-llvm-worker` 进程（隔离内存碎片/跨构建复用），只需在 `backend/llvm` 增加一个 IPC 传输适配器，**上层编译器与 C++ Shim 核心零改动**！
 5. **清晰可复现的 LLVM 22 构建集成**：
-   - 兼容系统 Homebrew `llvm@22`、官方预编译 LLVM 22.1.x tarball（含 SHA256 校验缓存）与自定义 `LLVM_PREFIX`；提供轻量 `CMakeLists.txt` / `build.sh` 生成静态库 `libllgo2_llvm.a` 供 `backend/llvm` 链接。
+   - 兼容系统 Homebrew `llvm@22`、官方预编译 LLVM 22.1.x tarball（含 SHA256 校验缓存）与自定义 `LLVM_PREFIX`；提供轻量构建脚本生成静态/动态库供 `backend/llvm` 链接。
+
+---
+
+## 3. 多平台多版本 LLVM 冲突的系统解法（Native / Wasm / Embedded）
+
+历史上同时支持 Native、Emscripten Wasm 与 Espressif ESP32（Xtensa）容易被迫维护多套互不兼容的 LLVM 版本（例如主线 LLVM 22、Emscripten 内置 LLVM、Espressif fork LLVM）。`llgo2` 通过三层架构彻底解决该问题：
+
+1. **主线收敛（消除 90% 版本分裂）**：
+   - Native（Linux / macOS / Windows）+ 上游嵌入式（ARM Cortex-M / RISC-V / AVR）+ WASI / GoJS WebAssembly 全部收敛至**单一主线 LLVM 22**；
+   - 因 Go-MIR 无栈协程取代了 Emscripten Asyncify，Wasm 不再强绑定 Emscripten 的 LLVM 分支；
+   - Emscripten Profile 默认由主线 LLVM 22 直接产出**跨版本 ABI 稳定的 Wasm `.o` 目标文件**（而非版本强敏感的 `.bc` bitcode）交由 `emcc`/`wasm-ld` 链接 JS 胶水。
+2. **协议解耦 + 按目标动态路由（插件 / Worker 模式）**：
+   - 由于编译器主流程只产出**与 LLVM 版本完全无关的 `backend/wire` Low-MIR 二进制流**，且 `cshim` 边界仅有 ~6–10 个稳定 C 函数：
+   - 对于必须使用厂商分支 LLVM 的目标（如 Espressif Xtensa `esp32`），只需用厂商 LLVM 编译一个极薄的独立插件（`dlopen` 动态库或 `llgo2-llvm-worker-<profile>` 进程）；`driver` 根据 `target.Spec` 自动路由同一份 Low-MIR 字节流，**编译器主二进制零重编译、零版本冲突**。
+3. **跨版本文本 IR（`.ll`）万能兜底**：
+   - 预留纯 Go `Low-MIR → Opaque-Pointer .ll` 发射器，面对任意第三方/旧版厂商 LLVM（LLVM 18–23），可直接输出高度可移植的 LLVM 文本 IR 交由目标工具链 `clang -c` 编译，无需为冷门版本维护 C++ Shim。

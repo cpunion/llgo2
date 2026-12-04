@@ -145,6 +145,7 @@ const (
 	ExprAddr
 	ExprDeref
 	ExprConvert
+	ExprPrintln
 )
 
 // BinaryOp identifies binary arithmetic/comparison/logical operators.

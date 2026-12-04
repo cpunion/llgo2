@@ -263,9 +263,41 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		base := mb.lowerExpr(&e.Args[0])
 		idx := mb.lowerExpr(&e.Args[1])
 		return mb.fn.Emit(mb.curBlock, OpSliceIndex, e.Type, 0, "", 0, e.Line, base, idx)
+	case hir.ExprConvert:
+		x := mb.lowerExpr(&e.Args[0])
+		return mb.fn.Emit(mb.curBlock, OpConvert, e.Type, 0, "", 0, e.Line, x)
+	case hir.ExprPrintln:
+		for i := range e.Args {
+			if i > 0 && e.BoolVal {
+				mb.curMem = mb.fn.Emit(mb.curBlock, OpForeignCall, 0, 0, "__llgo2_println_space", FlagNonBlocking, e.Line, mb.curMem)
+			}
+			av := mb.lowerExpr(&e.Args[i])
+			sym := printlnRuntimeSym(mb.pkg, e.Args[i].Type)
+			mb.curMem = mb.fn.Emit(mb.curBlock, OpForeignCall, 0, 0, sym, FlagNonBlocking, e.Line, av, mb.curMem)
+		}
+		if e.BoolVal {
+			mb.curMem = mb.fn.Emit(mb.curBlock, OpForeignCall, 0, 0, "__llgo2_println_nl", FlagNonBlocking, e.Line, mb.curMem)
+		}
+		return mb.curMem
 	default:
 		return mb.fn.Emit(mb.curBlock, OpConstInt, e.Type, 0, "", 0, e.Line)
 	}
+}
+
+func printlnRuntimeSym(pkg *hir.Package, tid hir.TypeID) string {
+	if int(tid) < len(pkg.Types) {
+		switch pkg.Types[tid].Kind {
+		case hir.TypeBool:
+			return "__llgo2_println_bool"
+		case hir.TypeString:
+			return "__llgo2_println_str"
+		case hir.TypeFloat32, hir.TypeFloat64:
+			return "__llgo2_println_float"
+		case hir.TypeUint, hir.TypeUint8, hir.TypeUint16, hir.TypeUint32, hir.TypeUint64, hir.TypeUintptr:
+			return "__llgo2_println_uint"
+		}
+	}
+	return "__llgo2_println_int"
 }
 
 func mapMirBinOp(op hir.BinaryOp) Op {

@@ -65,6 +65,7 @@ const (
 	OpShl
 	OpShr
 	OpNeg
+	OpConvert // Numeric / pointer / bool type conversion
 
 	// Memory & allocation (all carry an explicit Mem token as last arg and produce/thread Mem).
 	OpAlloc        // Stack or heap allocation (Flags: FlagNoScan, FlagEscapes)
@@ -119,6 +120,7 @@ func (o Op) String() string {
 		OpShl:           "shl",
 		OpShr:           "shr",
 		OpNeg:           "neg",
+		OpConvert:       "convert",
 		OpAlloc:         "alloc",
 		OpLoad:          "load",
 		OpStore:         "store",

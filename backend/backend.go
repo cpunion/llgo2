@@ -1,0 +1,69 @@
+// Package backend defines the target- and implementation-agnostic code
+// generation interfaces shared by Pure-Go Tier-0 and the self-owned LLVM 22
+// backend (backend/llvm).
+package backend
+
+import (
+	"github.com/xgo-dev/llgo2/directive"
+	"github.com/xgo-dev/llgo2/hir"
+	"github.com/xgo-dev/llgo2/mir"
+	"github.com/xgo-dev/llgo2/target"
+)
+
+// OptLevel selects optimization level for backend code generation.
+type OptLevel uint8
+
+const (
+	OptO0 OptLevel = iota
+	OptO1
+	OptO2
+	OptO3
+	OptOs
+	OptOz
+)
+
+// FuncDecl describes a function signature (either external C/runtime symbol or
+// locally defined Go function) included in a compilation unit.
+type FuncDecl struct {
+	Sym           string // Physical symbol name (e.g. "main.main", "puts", "sqrt")
+	GoName        string // Unqualified Go name
+	ParamTypes    []hir.TypeID
+	ResultTypes   []hir.TypeID
+	LinkNamespace directive.LinkNamespace
+	VariadicC     bool
+	IsExternal    bool
+}
+
+// Unit is one self-contained compilation unit lowered to Low-MIR and handed to
+// a Backend in a single batch call.
+type Unit struct {
+	PkgPath   string
+	Target    *target.Spec
+	Types     []hir.TypeDesc
+	Decls     []FuncDecl
+	Funcs     []*mir.Func
+	EntryMain string // Non-empty when this unit defines main.main and needs a C main entry shim
+}
+
+// Options controls code generation and output formats.
+type Options struct {
+	OptLevel         OptLevel
+	EmitObject       bool
+	EmitIR           bool
+	EmitBitcode      bool
+	DebugInfo        bool
+	FunctionSections bool
+}
+
+// Result holds the in-memory outputs of compiling one Unit.
+type Result struct {
+	Object  []byte
+	Bitcode []byte
+	IR      string
+}
+
+// Backend compiles a Low-MIR Unit into machine code, bitcode, or IR.
+type Backend interface {
+	CompileUnit(unit *Unit, opts Options) (*Result, error)
+	Close() error
+}

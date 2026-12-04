@@ -1,0 +1,141 @@
+// Package wire implements the compact, zero-external-dep binary protocol used
+// to transfer an entire Low-MIR compilation Unit across the Go <-> C++20 LLVM
+// shim boundary in a single CGo call (1 CGo crossing per package).
+package wire
+
+import (
+	"bytes"
+	"encoding/binary"
+
+	"github.com/xgo-dev/llgo2/backend"
+	"github.com/xgo-dev/llgo2/mir"
+)
+
+// Magic and Version identify the Low-MIR wire format consumed by cshim.cpp.
+const (
+	Magic   = "LL2MIR\x00\x01"
+	Version = uint32(1)
+)
+
+// Encode serializes unit into a flat, little-endian binary buffer optimized
+// for sequential, zero-copy decoding in C++20.
+func Encode(unit *backend.Unit) []byte {
+	var w bytes.Buffer
+	w.WriteString(Magic)
+	writeU32(&w, Version)
+	writeStr(&w, unit.PkgPath)
+	writeStr(&w, unit.Target.Triple)
+	writeU32(&w, uint32(unit.Target.PointerSize))
+	writeU32(&w, uint32(unit.Target.GoWordSize))
+	writeStr(&w, unit.EntryMain)
+
+	// 1. Type table.
+	writeU32(&w, uint32(len(unit.Types)))
+	for _, td := range unit.Types {
+		w.WriteByte(byte(td.Kind))
+		writeI64(&w, td.Size)
+		writeI64(&w, td.Align)
+		writeU32(&w, uint32(td.Elem))
+		writeI64(&w, td.Len)
+	}
+
+	// 2. Function declarations (external C/runtime + internal Go prototypes).
+	writeU32(&w, uint32(len(unit.Decls)))
+	for _, d := range unit.Decls {
+		writeStr(&w, d.Sym)
+		writeStr(&w, d.GoName)
+		w.WriteByte(byte(d.LinkNamespace))
+		var flags byte
+		if d.VariadicC {
+			flags |= 1 << 0
+		}
+		if d.IsExternal {
+			flags |= 1 << 1
+		}
+		w.WriteByte(flags)
+		writeU32(&w, uint32(len(d.ParamTypes)))
+		for _, pt := range d.ParamTypes {
+			writeU32(&w, uint32(pt))
+		}
+		writeU32(&w, uint32(len(d.ResultTypes)))
+		for _, rt := range d.ResultTypes {
+			writeU32(&w, uint32(rt))
+		}
+	}
+
+	// 3. Defined MIR functions.
+	writeU32(&w, uint32(len(unit.Funcs)))
+	for _, fn := range unit.Funcs {
+		encodeFunc(&w, fn)
+	}
+
+	return w.Bytes()
+}
+
+func encodeFunc(w *bytes.Buffer, fn *mir.Func) {
+	writeStr(w, fn.Name)
+	// Flat Values table.
+	writeU32(w, uint32(len(fn.Values)))
+	for i := range fn.Values {
+		v := &fn.Values[i]
+		writeU32(w, uint32(v.Block))
+		writeU16(w, uint16(v.Op))
+		writeU32(w, uint32(v.Type))
+		writeI64(w, v.AuxInt)
+		writeStr(w, v.AuxSym)
+		writeU32(w, v.ArgOff)
+		writeU16(w, v.ArgLen)
+		writeU32(w, uint32(v.Flags))
+		writeU32(w, v.Line)
+	}
+	// Flat Args pool.
+	writeU32(w, uint32(len(fn.Args)))
+	for _, a := range fn.Args {
+		writeU32(w, uint32(a))
+	}
+	// Flat Blocks table.
+	writeU32(w, uint32(len(fn.Blocks)))
+	for i := range fn.Blocks {
+		b := &fn.Blocks[i]
+		writeStr(w, b.Label)
+		writeU32(w, uint32(len(b.Preds)))
+		for _, p := range b.Preds {
+			writeU32(w, uint32(p))
+		}
+		writeU32(w, uint32(len(b.Succs)))
+		for _, s := range b.Succs {
+			writeU32(w, uint32(s))
+		}
+		writeU32(w, uint32(len(b.Values)))
+		for _, vid := range b.Values {
+			writeU32(w, uint32(vid))
+		}
+		w.WriteByte(byte(b.Term))
+		writeU32(w, uint32(b.Cond))
+		writeU32(w, uint32(b.RetVal))
+		writeU32(w, uint32(b.TermMem))
+	}
+}
+
+func writeU16(w *bytes.Buffer, v uint16) {
+	var b [2]byte
+	binary.LittleEndian.PutUint16(b[:], v)
+	w.Write(b[:])
+}
+
+func writeU32(w *bytes.Buffer, v uint32) {
+	var b [4]byte
+	binary.LittleEndian.PutUint32(b[:], v)
+	w.Write(b[:])
+}
+
+func writeI64(w *bytes.Buffer, v int64) {
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], uint64(v))
+	w.Write(b[:])
+}
+
+func writeStr(w *bytes.Buffer, s string) {
+	writeU32(w, uint32(len(s)))
+	w.WriteString(s)
+}

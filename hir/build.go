@@ -384,18 +384,27 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 			args[i] = fb.lowerExpr(a)
 		}
 		if name, ok := x.Fun.(*syntax.Name); ok {
-			if fn, ok := fb.objOf(name).(*types2.Func); ok {
-				if fid, ok := fb.b.funcMap[fn]; ok {
-					fsum := fb.b.pkg.Funcs[fid]
-					if fsum.BuiltinOp != directive.BuiltinNone {
-						return Expr{Kind: ExprBuiltin, Type: tid, FuncRef: fid, Builtin: fsum.BuiltinOp, Args: args, Line: line}
+			if obj := fb.objOf(name); obj != nil {
+				if bi, ok := obj.(*types2.Builtin); ok && (bi.Name() == "println" || bi.Name() == "print") {
+					return Expr{Kind: ExprPrintln, Type: tid, BoolVal: bi.Name() == "println", Args: args, Line: line}
+				}
+				if fn, ok := obj.(*types2.Func); ok {
+					if fid, ok := fb.b.funcMap[fn]; ok {
+						fsum := fb.b.pkg.Funcs[fid]
+						if fsum.BuiltinOp != directive.BuiltinNone {
+							return Expr{Kind: ExprBuiltin, Type: tid, FuncRef: fid, Builtin: fsum.BuiltinOp, Args: args, Line: line}
+						}
+						if fsum.LinkNamespace == directive.LinkC || fsum.LinkNamespace == directive.LinkStdcall {
+							return Expr{Kind: ExprForeignCall, Type: tid, FuncRef: fid, Args: args, Line: line}
+						}
+						return Expr{Kind: ExprCall, Type: tid, FuncRef: fid, Args: args, Line: line}
 					}
-					if fsum.LinkNamespace == directive.LinkC || fsum.LinkNamespace == directive.LinkStdcall {
-						return Expr{Kind: ExprForeignCall, Type: tid, FuncRef: fid, Args: args, Line: line}
-					}
-					return Expr{Kind: ExprCall, Type: tid, FuncRef: fid, Args: args, Line: line}
 				}
 			}
+		}
+		// Handle type conversions such as int64(x), float64(x), int32(x).
+		if tvFun := fb.b.cp.Info.Types[x.Fun]; tvFun.IsType() && len(args) == 1 {
+			return Expr{Kind: ExprConvert, Type: tid, Args: args, Line: line}
 		}
 		return Expr{Kind: ExprCall, Type: tid, Args: args, Line: line}
 	case *syntax.IndexExpr:
