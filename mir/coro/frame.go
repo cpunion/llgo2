@@ -194,7 +194,7 @@ func BuildFrameLayout(fn *mir.Func, pkg *hir.Package, analysis *Analysis, paramT
 		if v.Op == mir.OpAlloc || v.Op == mir.OpInitMem || (v.Flags&mir.FlagIsMem) != 0 && v.Type == 0 {
 			continue
 		}
-		if v.Op == mir.OpConstInt || v.Op == mir.OpConstBool || v.Op == mir.OpConstFloat || v.Op == mir.OpConstNil {
+		if v.Op == mir.OpConstInt || v.Op == mir.OpConstBool || v.Op == mir.OpConstFloat || v.Op == mir.OpConstNil || v.Op == mir.OpGlobalAddr {
 			continue
 		}
 		if v.Type == 0 {

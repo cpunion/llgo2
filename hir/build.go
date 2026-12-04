@@ -20,19 +20,45 @@ func Build(cp *frontend.CheckedPackage) *Package {
 // BuildWithDeps constructs a Unified HIR Package using pre-built dependency
 // Unified HIR summaries (for cross-package linkname, NonBlocking, and MaySuspend resolution).
 func BuildWithDeps(cp *frontend.CheckedPackage, deps map[string]*Package) *Package {
+	return BuildWithDepsAndAST(cp, deps, nil)
+}
+
+// BuildWithDepsAndAST additionally accepts checked dependency ASTs so cross-package
+// generic functions (e.g. GOROOT `cmp.Less`, `cmp.Compare`) can be monomorphized on demand.
+func BuildWithDepsAndAST(cp *frontend.CheckedPackage, deps map[string]*Package, depCPs map[string]*frontend.CheckedPackage) *Package {
 	b := &builder{
 		cp:           cp,
 		deps:         deps,
+		depCPs:       depCPs,
 		pkg:          NewPackage(cp.Pkg.Path(), cp.Pkg.Name(), cp.GoVersion, cp.Target.Fingerprint()),
 		typeMap:      make(map[types2.Type]TypeID),
 		funcMap:      make(map[*types2.Func]FuncID),
 		genericFuncs: make(map[*types2.Func]*syntax.FuncDecl),
+		genericCP:    make(map[*types2.Func]*frontend.CheckedPackage),
 		monoMap:      make(map[string]FuncID),
 		globalMap:    make(map[*types2.Var]GlobalID),
 		extMap:       make(map[string]bool),
 		vtableMap:    make(map[string]int32),
 		thunkMap:     make(map[string]FuncID),
 		valWrapMap:   make(map[string]string),
+	}
+	// Index generic templates from imported dependency ASTs for cross-package instantiation.
+	for _, dcp := range depCPs {
+		if dcp == nil {
+			continue
+		}
+		for _, f := range dcp.Files {
+			for _, decl := range f.DeclList {
+				fd, ok := decl.(*syntax.FuncDecl)
+				if !ok || fd.Body == nil || fd.Name == nil {
+					continue
+				}
+				if fn, ok := dcp.Info.Defs[fd.Name].(*types2.Func); ok && isGenericFunc(fn, fd) {
+					b.genericFuncs[fn] = fd
+					b.genericCP[fn] = dcp
+				}
+			}
+		}
 	}
 	b.pkg.PkgKind = cp.Meta.Pkg.Kind
 	b.pkg.PkgArg = cp.Meta.Pkg.KindArg
@@ -152,10 +178,12 @@ func GlobalSymbol(v *types2.Var) string {
 type builder struct {
 	cp           *frontend.CheckedPackage
 	deps         map[string]*Package
+	depCPs       map[string]*frontend.CheckedPackage
 	pkg          *Package
 	typeMap      map[types2.Type]TypeID
 	funcMap      map[*types2.Func]FuncID
 	genericFuncs map[*types2.Func]*syntax.FuncDecl
+	genericCP    map[*types2.Func]*frontend.CheckedPackage
 	monoMap      map[string]FuncID
 	globalMap    map[*types2.Var]GlobalID
 	extMap       map[string]bool
@@ -398,6 +426,12 @@ func (b *builder) registerFunc(fn *types2.Func, fd *syntax.FuncDecl) FuncID {
 		}
 		if fm.NonBlocking {
 			flags |= FlagNonBlocking
+		}
+		if fm.Export != "" {
+			sym = fm.Export
+		}
+		if fm.WasmExport != "" {
+			sym = fm.WasmExport
 		}
 		if fm.Link != nil {
 			linkNS = fm.Link.Namespace
@@ -829,18 +863,95 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 }
 
 func (fb *funcBuilder) lowerRange(rc *syntax.RangeClause, body []syntax.Stmt, line uint32) []Stmt {
-	xType := fb.b.cp.Info.Types[rc.X].Type
+	xType := fb.resolveType(fb.b.cp.Info.Types[rc.X].Type)
 	if xType != nil {
-		switch xType.Underlying().(type) {
-		case *types2.Slice, *types2.Array, *types2.Basic:
-			// Check Basic: string -> sequence range; integer -> Go 1.22 int range.
-			if b, ok := xType.Underlying().(*types2.Basic); ok && (b.Info()&types2.IsInteger) != 0 {
+		switch u := xType.Underlying().(type) {
+		case *types2.Basic:
+			if (u.Info() & types2.IsInteger) != 0 {
 				return fb.lowerRangeInt(rc, body, line)
 			}
+			if (u.Info() & types2.IsString) != 0 {
+				return fb.lowerRangeString(rc, body, line)
+			}
+		case *types2.Slice, *types2.Array:
 			return fb.lowerRangeSeq(rc, body, line)
 		}
 	}
 	return fb.lowerRangeInt(rc, body, line)
+}
+
+func (fb *funcBuilder) lowerRangeString(rc *syntax.RangeClause, body []syntax.Stmt, line uint32) []Stmt {
+	strExpr := fb.lowerExpr(rc.X)
+	strIdx := int32(len(fb.body.Locals))
+	fb.body.Locals = append(fb.body.Locals, LocalVar{Name: fb.b.pkg.Intern(".range.str"), Type: strExpr.Type})
+	intTid := fb.b.internType(types2.Typ[types2.Int])
+	runeTid := fb.b.internType(types2.Typ[types2.Int32])
+	boolTid := fb.b.internType(types2.Typ[types2.Bool])
+	stepTupTid := fb.b.internTupleTypes([]TypeID{runeTid, intTid})
+
+	var keyIdx int32 = -1
+	var valIdx int32 = -1
+	var lhsElems []syntax.Expr
+	if rc.Lhs != nil {
+		if lst, ok := rc.Lhs.(*syntax.ListExpr); ok {
+			lhsElems = lst.ElemList
+		} else {
+			lhsElems = []syntax.Expr{rc.Lhs}
+		}
+	}
+	if len(lhsElems) >= 1 {
+		if n, ok := lhsElems[0].(*syntax.Name); ok && n.Value != "_" {
+			if v, ok := fb.objOf(n).(*types2.Var); ok {
+				keyIdx = fb.addLocal(v, false)
+			}
+		}
+	}
+	if len(lhsElems) >= 2 {
+		if n, ok := lhsElems[1].(*syntax.Name); ok && n.Value != "_" {
+			if v, ok := fb.objOf(n).(*types2.Var); ok {
+				valIdx = fb.addLocal(v, false)
+			}
+		}
+	}
+
+	posIdx := int32(len(fb.body.Locals))
+	fb.body.Locals = append(fb.body.Locals, LocalVar{Name: fb.b.pkg.Intern(".range.pos"), Type: intTid})
+	nextIdx := int32(len(fb.body.Locals))
+	fb.body.Locals = append(fb.body.Locals, LocalVar{Name: fb.b.pkg.Intern(".range.next"), Type: intTid})
+	tupIdx := int32(len(fb.body.Locals))
+	fb.body.Locals = append(fb.body.Locals, LocalVar{Name: fb.b.pkg.Intern(".range.step"), Type: stepTupTid})
+
+	strVar := Expr{Kind: ExprLocal, Type: strExpr.Type, LocalIdx: strIdx, Line: line}
+	posVar := Expr{Kind: ExprLocal, Type: intTid, LocalIdx: posIdx, Line: line}
+	nextVar := Expr{Kind: ExprLocal, Type: intTid, LocalIdx: nextIdx, Line: line}
+	tupVar := Expr{Kind: ExprLocal, Type: stepTupTid, LocalIdx: tupIdx, Line: line}
+	zero := Expr{Kind: ExprConstInt, Type: intTid, IntVal: 0, Line: line}
+	lenExpr := Expr{Kind: ExprLen, Type: intTid, Args: []Expr{strVar}, Line: line}
+
+	stepExpr := Expr{Kind: ExprStrNextRune, Type: stepTupTid, Args: []Expr{strVar, posVar}, Line: line}
+	loopBody := []Stmt{
+		{Kind: StmtAssign, LocalIdx: tupIdx, Expr: stepExpr, Line: line},
+		{Kind: StmtAssign, LocalIdx: nextIdx, Expr: Expr{Kind: ExprExtract, Type: intTid, FieldIdx: 1, Args: []Expr{tupVar}, Line: line}, Line: line},
+	}
+	if keyIdx >= 0 {
+		loopBody = append(loopBody, Stmt{Kind: StmtAssign, LocalIdx: keyIdx, Expr: posVar, Line: line})
+	}
+	if valIdx >= 0 {
+		loopBody = append(loopBody, Stmt{Kind: StmtAssign, LocalIdx: valIdx, Expr: Expr{Kind: ExprExtract, Type: runeTid, FieldIdx: 0, Args: []Expr{tupVar}, Line: line}, Line: line})
+	}
+	loopBody = append(loopBody, fb.lowerStmts(body)...)
+
+	return []Stmt{
+		{Kind: StmtAssign, LocalIdx: strIdx, Expr: strExpr, Line: line},
+		{Kind: StmtAssign, LocalIdx: posIdx, Expr: zero, Line: line},
+		{
+			Kind: StmtFor,
+			Cond: Expr{Kind: ExprBinary, Type: boolTid, Op: BinLt, Args: []Expr{posVar, lenExpr}, Line: line},
+			Body: loopBody,
+			Post: []Stmt{{Kind: StmtAssign, LocalIdx: posIdx, Expr: nextVar, Line: line}},
+			Line: line,
+		},
+	}
 }
 
 func (fb *funcBuilder) lowerRangeSeq(rc *syntax.RangeClause, body []syntax.Stmt, line uint32) []Stmt {
@@ -893,7 +1004,7 @@ func (fb *funcBuilder) lowerRangeSeq(rc *syntax.RangeClause, body []syntax.Stmt,
 
 	var loopBody []Stmt
 	if valIdx >= 0 {
-		elemTid := fb.b.internType(valType)
+		elemTid := fb.b.internType(fb.resolveType(valType))
 		elemExpr := Expr{Kind: ExprIndex, Type: elemTid, Args: []Expr{seqVar, keyVar}, Line: line}
 		loopBody = append(loopBody, Stmt{Kind: StmtAssign, LocalIdx: valIdx, Expr: elemExpr, Line: line})
 	}
@@ -1152,11 +1263,26 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 		case *types2.Array:
 			args := make([]Expr, 0, len(x.ElemList))
 			fidxs := make([]int32, 0, len(x.ElemList))
-			for i, elt := range x.ElemList {
-				ev := fb.lowerExpr(elt)
-				ev = fb.maybeBoxInterface(ev, fb.b.cp.Info.Types[elt].Type, u.Elem(), line)
-				args = append(args, ev)
-				fidxs = append(fidxs, int32(i))
+			nextIdx := int32(0)
+			for _, elt := range x.ElemList {
+				if kv, ok := elt.(*syntax.KeyValueExpr); ok {
+					if ktv := fb.b.cp.Info.Types[kv.Key]; ktv.Value != nil {
+						if ki, ok := constant.Int64Val(ktv.Value); ok {
+							nextIdx = int32(ki)
+						}
+					}
+					ev := fb.lowerExpr(kv.Value)
+					ev = fb.maybeBoxInterface(ev, fb.resolveType(fb.b.cp.Info.Types[kv.Value].Type), u.Elem(), line)
+					args = append(args, ev)
+					fidxs = append(fidxs, nextIdx)
+					nextIdx++
+				} else {
+					ev := fb.lowerExpr(elt)
+					ev = fb.maybeBoxInterface(ev, fb.resolveType(fb.b.cp.Info.Types[elt].Type), u.Elem(), line)
+					args = append(args, ev)
+					fidxs = append(fidxs, nextIdx)
+					nextIdx++
+				}
 			}
 			return Expr{Kind: ExprComposite, Type: tid, Args: args, FieldInits: fidxs, Line: line}
 		}
@@ -1241,13 +1367,42 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 		}
 
 		args := fb.lowerExprs(x.ArgList)
-		// Box any concrete args passed to interface parameters based on callee signature.
+		// Box any concrete args passed to interface parameters & pack Go variadic args into slice.
 		if calleeSig, ok := fb.resolveType(fb.b.cp.Info.Types[x.Fun].Type).(*types2.Signature); ok {
+			isCVariadic := false
+			if nm, ok := x.Fun.(*syntax.Name); ok {
+				if fn, ok := fb.objOf(nm).(*types2.Func); ok {
+					if fid, ok := fb.b.funcMap[fn]; ok && (fb.b.pkg.Funcs[fid].Flags&FlagVariadicC) != 0 {
+						isCVariadic = true
+					}
+				}
+			}
 			for i := 0; i < len(args) && i < calleeSig.Params().Len(); i++ {
 				if calleeSig.Variadic() && i == calleeSig.Params().Len()-1 {
 					break
 				}
 				args[i] = fb.maybeBoxInterface(args[i], fb.resolveType(fb.b.cp.Info.Types[x.ArgList[i]].Type), calleeSig.Params().At(i).Type(), line)
+			}
+			if calleeSig.Variadic() && !isCVariadic && !x.HasDots {
+				nFixed := calleeSig.Params().Len() - 1
+				varSliceT := fb.resolveType(calleeSig.Params().At(nFixed).Type())
+				varSliceTid := fb.b.internType(varSliceT)
+				var elemT types2.Type
+				if sl, ok := varSliceT.Underlying().(*types2.Slice); ok {
+					elemT = sl.Elem()
+				}
+				var tailArgs []Expr
+				var tailIdxs []int32
+				for i := nFixed; i < len(args); i++ {
+					ev := args[i]
+					if elemT != nil {
+						ev = fb.maybeBoxInterface(ev, fb.resolveType(fb.b.cp.Info.Types[x.ArgList[i]].Type), elemT, line)
+					}
+					tailArgs = append(tailArgs, ev)
+					tailIdxs = append(tailIdxs, int32(i-nFixed))
+				}
+				packed := Expr{Kind: ExprComposite, Type: varSliceTid, Args: tailArgs, FieldInits: tailIdxs, Line: line}
+				args = append(args[:nFixed:nFixed], packed)
 			}
 		}
 
@@ -1277,8 +1432,14 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 			}
 		}
 
-		// Selector call: cross-package function (pkg.Fn), concrete/generic method call, OR interface method call.
-		if selExpr, ok := x.Fun.(*syntax.SelectorExpr); ok {
+		// Selector call: cross-package function (pkg.Fn), cross-package generic (pkg.Fn[T]), concrete/generic method call, OR interface method call.
+		selExpr, isSel := x.Fun.(*syntax.SelectorExpr)
+		if !isSel {
+			if idxE, ok := x.Fun.(*syntax.IndexExpr); ok {
+				selExpr, isSel = idxE.X.(*syntax.SelectorExpr)
+			}
+		}
+		if isSel {
 			if sel := fb.b.cp.Info.Selections[selExpr]; sel != nil && sel.Kind() == types2.MethodVal {
 				if fn, ok := sel.Obj().(*types2.Func); ok {
 					recvType := fb.resolveType(fb.b.cp.Info.Types[selExpr.X].Type)
@@ -1324,6 +1485,18 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 					return Expr{Kind: ExprExtCall, Type: tid, ExtSym: symID, Args: fullArgs, Line: line}
 				}
 			} else if fn, ok := fb.b.cp.Info.Uses[selExpr.Sel].(*types2.Func); ok {
+				// Cross-package generic call (e.g. `cmp.Less(a, b)` or `cmp.Compare[int](a, b)`).
+				origFn := fn.Origin()
+				if fd, isGen := fb.b.genericFuncs[origFn]; isGen {
+					if inst, isInst := fb.b.cp.Info.Instances[selExpr.Sel]; isInst {
+						targs := make([]types2.Type, inst.TypeArgs.Len())
+						for ti := 0; ti < inst.TypeArgs.Len(); ti++ {
+							targs[ti] = fb.resolveType(inst.TypeArgs.At(ti))
+						}
+						fid := fb.b.instantiateGenericFunc(origFn, fd, targs)
+						return fb.makeLocalFuncCall(fid, tid, args, line)
+					}
+				}
 				symID := fb.b.recordExternalFunc(fn)
 				return Expr{Kind: ExprExtCall, Type: tid, ExtSym: symID, Args: args, Line: line}
 			}
@@ -2110,6 +2283,11 @@ func (b *builder) instantiateGenericFunc(origFn *types2.Func, fd *syntax.FuncDec
 	})
 
 	// Lower instantiated body with active typeParam substitution map!
+	// Temporarily switch b.cp when instantiating a generic from an imported package!
+	savedCP := b.cp
+	if dcp, ok := b.genericCP[origFn]; ok && dcp != nil {
+		b.cp = dcp
+	}
 	fb := &funcBuilder{
 		b:         b,
 		sig:       concSig,
@@ -2135,6 +2313,7 @@ func (b *builder) instantiateGenericFunc(origFn *types2.Func, fd *syntax.FuncDec
 	if fd != nil && fd.Body != nil {
 		fb.body.Stmts = fb.lowerStmts(fd.Body.List)
 	}
+	b.cp = savedCP
 	b.pkg.Bodies[fid] = fb.body
 	if fb.hasLoop {
 		b.pkg.Funcs[fid].Flags |= FlagLoopPreempt

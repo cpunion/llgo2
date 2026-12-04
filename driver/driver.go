@@ -152,11 +152,13 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 
 	stats := &BuildStats{TotalPackages: len(pkgs)}
 	checkedPkgs := make(map[string]*types2.Package)
+	checkedASTs := make(map[string]*frontend.CheckedPackage)
 	depHIRs := make(map[string]*hir.Package)
 	actionIDs := make(map[string]string)
 	var objFiles []string
 	var initSyms []string
 	var mainSym string
+	var mainIsCoro bool
 	var extraLinkFlags []string
 
 	imp := &mapImporter{pkgs: checkedPkgs}
@@ -208,8 +210,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			return stats, fmt.Errorf("package %s: %w", pf.ImportPath, err)
 		}
 		checkedPkgs[pf.ImportPath] = cp.Pkg
+		checkedASTs[pf.ImportPath] = cp
 
-		hirPkg := hir.BuildWithDeps(cp, depHIRs)
+		hirPkg := hir.BuildWithDepsAndAST(cp, depHIRs, checkedASTs)
 		hirPkg.ActionID = aid
 		depHIRs[pf.ImportPath] = hirPkg
 		hirBlob, err := hir.Encode(hirPkg)
@@ -253,6 +256,10 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		}
 		if reader.Pkg.Name == "main" {
 			mainSym = reader.Pkg.Path + ".main"
+			if unit.EntryMainIsCoro {
+				mainSym = unit.EntryMain
+				mainIsCoro = true
+			}
 		}
 		if reader.Pkg.LLGoFiles != nil {
 			nfObjs, err := compileLLGoFiles(pf.Dir, reader.Pkg.LLGoFiles, tmpDir, idx)
@@ -272,11 +279,12 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 
 	// Emit tiny entry object invoking __llgo2_rt_init -> initSyms... -> mainSym.
 	entryUnit := &backend.Unit{
-		PkgPath:   "__llgo2_entry",
-		Target:    req.Target,
-		Types:     []hir.TypeDesc{{Kind: hir.TypeInvalid}},
-		EntryMain: mainSym,
-		InitSyms:  initSyms,
+		PkgPath:         "__llgo2_entry",
+		Target:          req.Target,
+		Types:           []hir.TypeDesc{{Kind: hir.TypeInvalid}},
+		EntryMain:       mainSym,
+		EntryMainIsCoro: mainIsCoro,
+		InitSyms:        initSyms,
 	}
 	entryRes, err := req.Backend.CompileUnit(entryUnit, backend.Options{OptLevel: req.Opts.OptLevel, EmitObject: true})
 	if err != nil {
@@ -466,6 +474,12 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		}
 		for _, lf := range loweredMap {
 			roots = append(roots, lf.AllocName, lf.ResumeName, lf.SpawnName)
+		}
+		// Preserve C/Wasm exported functions (symbol has no package dot prefix).
+		for _, fn := range unit.Funcs {
+			if !strings.Contains(fn.Name, ".") {
+				roots = append(roots, fn.Name)
+			}
 		}
 		unit.Funcs = pass.PruneDeadFuncs(unit.Funcs, roots, nil)
 	}

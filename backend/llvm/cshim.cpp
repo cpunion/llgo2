@@ -448,6 +448,10 @@ struct UnitLowering {
             ft = llvm::FunctionType::get(stringStructTy(), {ptrTy, i64Ty, ptrTy, i64Ty}, false);
         } else if (sym == "__llgo2_str_eq") {
             ft = llvm::FunctionType::get(i1Ty, {ptrTy, i64Ty, ptrTy, i64Ty}, false);
+        } else if (sym == "__llgo2_str_cmp") {
+            ft = llvm::FunctionType::get(i64Ty, {ptrTy, i64Ty, ptrTy, i64Ty}, false);
+        } else if (sym == "__llgo2_utf8_next") {
+            ft = llvm::FunctionType::get(i64Ty, {ptrTy, i64Ty, i64Ty, ptrTy}, false);
         } else if (sym == "__llgo2_panic_bounds") {
             ft = llvm::FunctionType::get(voidTy, {i64Ty, i64Ty}, false);
         } else if (sym == "__llgo2_println_int" || sym == "__llgo2_println_uint") {
@@ -854,9 +858,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                         if (lty->isVoidTy()) lty = ul.wordIntTy();
                         llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
                         auto* ai = eb.CreateAlloca(lty, nullptr, wv.aux_sym);
-                        if (lty->isAggregateType()) {
-                            eb.CreateStore(llvm::Constant::getNullValue(lty), ai);
-                        }
+                        eb.CreateStore(llvm::Constant::getNullValue(lty), ai);
                         llvals[vid] = ai;
                         break;
                     }
@@ -878,9 +880,11 @@ int llgo2_compile_unit(llgo2_session* sess,
                     }
                     case OpGlobalAddr: {
                         if (lty->isVoidTy()) lty = ul.wordIntTy();
-                        auto it = ul.globals_by_sym.find(wv.aux_sym);
-                        if (it != ul.globals_by_sym.end()) {
+                        if (auto it = ul.globals_by_sym.find(wv.aux_sym); it != ul.globals_by_sym.end()) {
                             llvals[vid] = it->second;
+                        } else if (auto* existing = mod.getGlobalVariable(wv.aux_sym)) {
+                            ul.globals_by_sym[wv.aux_sym] = existing;
+                            llvals[vid] = existing;
                         } else {
                             auto* gv = new llvm::GlobalVariable(
                                 mod, lty, false, llvm::GlobalValue::ExternalLinkage, nullptr, wv.aux_sym);
@@ -1533,8 +1537,27 @@ int llgo2_compile_unit(llgo2_session* sess,
                     }
                     case OpConvert: {
                         uint32_t sid = arg_of(wv, 0);
-                        if (!llvals[sid] || lty->isVoidTy()) break;
-                        llvals[vid] = ul.coerceValue(builder, llvals[sid], lty, ul.isUnsignedType(wf.values[sid].type));
+                        llvm::Value* sv = llvals[sid];
+                        if (!sv || lty->isVoidTy()) break;
+                        // Handle Go string <-> []byte conversions cleanly!
+                        if (sv->getType() == ul.stringStructTy() && lty == ul.sliceStructTy()) {
+                            llvm::Value* p = builder.CreateExtractValue(sv, {0});
+                            llvm::Value* l = builder.CreateExtractValue(sv, {1});
+                            llvm::Value* sl = llvm::UndefValue::get(ul.sliceStructTy());
+                            sl = builder.CreateInsertValue(sl, p, {0});
+                            sl = builder.CreateInsertValue(sl, l, {1});
+                            sl = builder.CreateInsertValue(sl, l, {2});
+                            llvals[vid] = sl;
+                        } else if (sv->getType() == ul.sliceStructTy() && lty == ul.stringStructTy()) {
+                            llvm::Value* p = builder.CreateExtractValue(sv, {0});
+                            llvm::Value* l = builder.CreateExtractValue(sv, {1});
+                            llvm::Value* st = llvm::UndefValue::get(ul.stringStructTy());
+                            st = builder.CreateInsertValue(st, p, {0});
+                            st = builder.CreateInsertValue(st, l, {1});
+                            llvals[vid] = st;
+                        } else {
+                            llvals[vid] = ul.coerceValue(builder, sv, lty, ul.isUnsignedType(wf.values[sid].type));
+                        }
                         break;
                     }
                     case OpPreemptCheck: {
@@ -1603,6 +1626,31 @@ int llgo2_compile_unit(llgo2_session* sess,
                             llvm::Value* sv = llvals[arg_of(wv, 0)];
                             cargs.push_back(builder.CreateExtractValue(sv, {0}));
                             cargs.push_back(builder.CreateExtractValue(sv, {1}));
+                        } else if (wv.aux_sym == "__llgo2_str_cmp" && n_call_args == 2) {
+                            llvm::Value* a = llvals[arg_of(wv, 0)];
+                            llvm::Value* b = llvals[arg_of(wv, 1)];
+                            cargs.push_back(builder.CreateExtractValue(a, {0}));
+                            cargs.push_back(builder.CreateExtractValue(a, {1}));
+                            cargs.push_back(builder.CreateExtractValue(b, {0}));
+                            cargs.push_back(builder.CreateExtractValue(b, {1}));
+                        } else if (wv.aux_sym == "__llgo2_utf8_next" && n_call_args == 2) {
+                            // Unpack string + pos, pass &runeTmp, return {i32 rune, i64 nextPos} tuple!
+                            llvm::Value* sv = llvals[arg_of(wv, 0)];
+                            llvm::Value* posV = ul.coerceValue(builder, llvals[arg_of(wv, 1)], llvm::Type::getInt64Ty(sess->ctx), false);
+                            llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
+                            auto* runeTmp = eb.CreateAlloca(llvm::Type::getInt32Ty(sess->ctx));
+                            llvm::Value* nextPos = builder.CreateCall(callee, {
+                                builder.CreateExtractValue(sv, {0}),
+                                ul.coerceValue(builder, builder.CreateExtractValue(sv, {1}), llvm::Type::getInt64Ty(sess->ctx), false),
+                                posV,
+                                runeTmp,
+                            });
+                            llvm::Value* rVal = builder.CreateLoad(llvm::Type::getInt32Ty(sess->ctx), runeTmp);
+                            llvm::Value* tup = llvm::UndefValue::get(lty);
+                            tup = builder.CreateInsertValue(tup, rVal, {0});
+                            tup = builder.CreateInsertValue(tup, ul.coerceValue(builder, nextPos, ul.wordIntTy(), false), {1});
+                            llvals[vid] = tup;
+                            break;
                         } else if (wv.aux_sym == "__llgo2_coro_spawn" && n_call_args == 2) {
                             llvm::Value* cl = llvals[arg_of(wv, 0)];
                             llvm::Value* fnPtr = cl->getType()->isStructTy()

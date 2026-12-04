@@ -254,9 +254,9 @@ func buildResumeFunc(
 			return addr, curMem
 		}
 		ov := &orig.Values[origVid]
-		// Re-materialize pure constants locally so they always dominate.
+		// Re-materialize pure constants and link-time global addresses locally so they always dominate.
 		switch ov.Op {
-		case mir.OpConstInt, mir.OpConstFloat, mir.OpConstBool, mir.OpConstString, mir.OpConstNil:
+		case mir.OpConstInt, mir.OpConstFloat, mir.OpConstBool, mir.OpConstString, mir.OpConstNil, mir.OpGlobalAddr:
 			c := rf.Emit(curBlk, ov.Op, ov.Type, ov.AuxInt, ov.AuxSym, ov.Flags, ov.Line)
 			return c, curMem
 		}

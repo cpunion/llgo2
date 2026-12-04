@@ -197,6 +197,7 @@ const (
 	ExprChanTrySend // Non-blocking try-send for select (Args: [ch, val]) -> bool
 	ExprChanTryRecv // Non-blocking try-recv for select (Args: [ch]) -> TypeTuple{Elem, ok, ready}
 	ExprTypeAssert  // Interface type assertion x.(T) or v,ok:=x.(T) (IntVal=typeHash, BoolVal=commaOk)
+	ExprStrNextRune // UTF-8 string range step (Args: [str, pos]) -> TypeTuple{rune, nextPos}
 )
 
 // BinaryOp identifies binary and unary operators.

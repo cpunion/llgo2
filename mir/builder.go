@@ -412,7 +412,11 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 			slot := mb.fn.Emit(mb.curBlock, OpAlloc, e.Type, 0, "", 0, e.Line, mb.curMem)
 			mb.curMem = slot
 			for i := range e.Args {
-				idxVal := mb.fn.Emit(mb.curBlock, OpConstInt, 0, int64(i), "", 0, e.Line)
+				arrIdx := int64(i)
+				if i < len(e.FieldInits) {
+					arrIdx = int64(e.FieldInits[i])
+				}
+				idxVal := mb.fn.Emit(mb.curBlock, OpConstInt, 0, arrIdx, "", 0, e.Line)
 				eptr := mb.fn.Emit(mb.curBlock, OpSliceElemAddr, e.Type, 1, "", FlagInBounds, e.Line, slot, idxVal)
 				ev := mb.lowerExpr(&e.Args[i])
 				mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, eptr, ev, mb.curMem)
@@ -645,6 +649,12 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		res := mb.fn.Emit(mb.curBlock, OpTypeAssert, e.Type, e.IntVal, sym, 0, e.Line, iv, mb.curMem)
 		mb.curMem = res
 		return res
+	case hir.ExprStrNextRune:
+		s := mb.lowerExpr(&e.Args[0])
+		pos := mb.lowerExpr(&e.Args[1])
+		res := mb.fn.Emit(mb.curBlock, OpForeignCall, e.Type, 0, "__llgo2_utf8_next", FlagNonBlocking, e.Line, s, pos, mb.curMem)
+		mb.curMem = res
+		return res
 	case hir.ExprBinary:
 		// Short-circuit && and ||.
 		if e.Op == hir.BinLogAnd || e.Op == hir.BinLogOr {
@@ -652,7 +662,7 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		}
 		lhs := mb.lowerExpr(&e.Args[0])
 		rhs := mb.lowerExpr(&e.Args[1])
-		// String concatenation & string equality.
+		// String concatenation, equality, and lexicographical comparison.
 		if mb.typeKind(e.Args[0].Type) == hir.TypeString {
 			if e.Op == hir.BinAdd {
 				res := mb.fn.Emit(mb.curBlock, OpStringConcat, e.Type, 0, "", 0, e.Line, lhs, rhs, mb.curMem)
@@ -666,6 +676,12 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 					return mb.fn.Emit(mb.curBlock, OpNot, e.Type, 0, "", 0, e.Line, eq)
 				}
 				return eq
+			}
+			if e.Op == hir.BinLt || e.Op == hir.BinLeq || e.Op == hir.BinGt || e.Op == hir.BinGeq {
+				cmp := mb.fn.Emit(mb.curBlock, OpForeignCall, 0, 0, "__llgo2_str_cmp", FlagNonBlocking, e.Line, lhs, rhs, mb.curMem)
+				mb.curMem = cmp
+				zero := mb.fn.Emit(mb.curBlock, OpConstInt, 0, 0, "", 0, e.Line)
+				return mb.fn.Emit(mb.curBlock, mapMirBinOp(e.Op), e.Type, 0, "", 0, e.Line, cmp, zero)
 			}
 		}
 		return mb.fn.Emit(mb.curBlock, mapMirBinOp(e.Op), e.Type, 0, "", 0, e.Line, lhs, rhs)
