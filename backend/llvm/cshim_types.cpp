@@ -328,6 +328,10 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy, ptrTy, i64Ty}, false);
     } else if (sym == "__llgo2_panic_push") {
         ft = llvm::FunctionType::get(ptrTy, {ptrTy}, false);
+    } else if (sym == "__llgo2_coro_panic_enter") {
+        ft = llvm::FunctionType::get(ptrTy, {ptrTy, ptrTy}, false);
+    } else if (sym == "__llgo2_coro_panic_suspend") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
     } else if (sym == "__llgo2_panic_pop" || sym == "__llgo2_panic_finish" || sym == "__llgo2_recover" || sym == "__llgo2_defer_drain") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy}, false);
     } else if (sym == "__llgo2_defer_push") {

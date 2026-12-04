@@ -63,6 +63,12 @@ func rtAtomicSwapPtr(addr *unsafe.Pointer, new unsafe.Pointer) unsafe.Pointer
 //go:linkname rtSemaAcquire C.__llgo2_sema_acquire
 func rtSemaAcquire(addr *uint32)
 
+//go:linkname rtProcPin C.__llgo2_proc_pin
+func rtProcPin() int
+
+//go:linkname rtProcUnpin C.__llgo2_proc_unpin
+func rtProcUnpin()
+
 //go:linkname rtSemaRelease C.__llgo2_sema_release
 func rtSemaRelease(addr *uint32)
 

@@ -21,7 +21,9 @@ import "C"
 
 import (
 	"fmt"
+	"os"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/xgo-dev/llgo2/backend"
@@ -158,6 +160,19 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 	}
 	var cres C.llgo2_compile_result
 	var cErr *C.char
+	var traceStart time.Time
+	traceCompile := os.Getenv("LLGO2_TRACE_COMPILE") != ""
+	if traceCompile {
+		traceStart = time.Now()
+		maxFn, maxVals := "", 0
+		for _, fn := range unit.Funcs {
+			if len(fn.Values) > maxVals {
+				maxVals = len(fn.Values)
+				maxFn = fn.Name
+			}
+		}
+		fmt.Fprintf(os.Stderr, "[llgo2-compile-start] pkg=%s funcs=%d maxFn=%s(%d)\n", unit.PkgPath, len(unit.Funcs), maxFn, maxVals)
+	}
 	rc := C.llgo2_compile_unit(
 		sess,
 		(*C.uint8_t)(unsafe.Pointer(&buf[0])),
@@ -166,6 +181,11 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 		&cres,
 		&cErr,
 	)
+	if traceCompile {
+		if dt := time.Since(traceStart); dt >= 100*time.Millisecond {
+			fmt.Fprintf(os.Stderr, "[llgo2-compile-done] pkg=%s dur=%v funcs=%d\n", unit.PkgPath, dt, len(unit.Funcs))
+		}
+	}
 	if rc != 0 {
 		msg := "LLVM compilation failed"
 		if cErr != nil {

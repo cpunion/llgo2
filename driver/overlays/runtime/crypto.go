@@ -73,6 +73,7 @@ type rtMapHeader struct {
 	length  int64
 	cap     int64
 	entries unsafe.Pointer
+	used    int64
 }
 
 type efaceWord struct {
@@ -92,6 +93,7 @@ func mapsClone(m any) any {
 	dst.valSize = src.valSize
 	dst.length = src.length
 	dst.cap = src.cap
+	dst.used = src.used
 	if src.cap <= 0 {
 		dst.cap = 16
 	}

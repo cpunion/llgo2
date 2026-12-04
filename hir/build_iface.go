@@ -80,7 +80,7 @@ func concreteTypeSym(t types2.Type, defaultPkg string) string {
 			if named.Obj().Pkg() != nil && named.Obj().Pkg().Path() != "" {
 				pp = named.Obj().Pkg().Path()
 			}
-			return fmt.Sprintf("%s.(*%s)", pp, named.Obj().Name())
+			return fmt.Sprintf("*%s.%s", pp, named.Obj().Name())
 		}
 	}
 	if named, ok := t.(*types2.Named); ok && named.Obj() != nil {

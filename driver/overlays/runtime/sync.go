@@ -32,10 +32,10 @@ func syncAtomicSwapPointer(addr *unsafe.Pointer, new unsafe.Pointer) unsafe.Poin
 }
 
 //go:linkname syncAtomicProcPin sync/atomic.runtime_procPin
-func syncAtomicProcPin() int { return 0 }
+func syncAtomicProcPin() int { return rtProcPin() }
 
 //go:linkname syncAtomicProcUnpin sync/atomic.runtime_procUnpin
-func syncAtomicProcUnpin() {}
+func syncAtomicProcUnpin() { rtProcUnpin() }
 
 //go:linkname internalSyncFatal internal/sync.fatal
 func internalSyncFatal(s string) { panic(s) }
@@ -89,10 +89,10 @@ func syncNotifyListNotifyOne(l unsafe.Pointer) {}
 func syncNotifyListCheck(sz uintptr) {}
 
 //go:linkname syncProcPin sync.runtime_procPin
-func syncProcPin() int { return 0 }
+func syncProcPin() int { return rtProcPin() }
 
 //go:linkname syncProcUnpin sync.runtime_procUnpin
-func syncProcUnpin() {}
+func syncProcUnpin() { rtProcUnpin() }
 
 //go:linkname syncRegisterPoolCleanup sync.runtime_registerPoolCleanup
 func syncRegisterPoolCleanup(f func()) {}

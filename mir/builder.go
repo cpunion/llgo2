@@ -32,7 +32,7 @@ func BuildFunc(pkg *hir.Package, fsum *hir.FuncSummary, body *hir.FuncBody, spec
 		indirectLocal: make([]bool, len(body.Locals)),
 		indirectPtrTy: make([]hir.TypeID, len(body.Locals)),
 		labelBlocks:   make(map[hir.StrID]BlockID),
-		useDynDefer:   hasLoopDeferStmt(body.Stmts),
+		useDynDefer:   hasDeferStmt(body.Stmts),
 	}
 
 	paramIdx := 0

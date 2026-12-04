@@ -584,34 +584,12 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 					callExpr = fb.b.wrapGoCallTrampoline(callExpr, line)
 				}
 				out = append(out, Stmt{Kind: StmtGo, Expr: callExpr, Line: line})
-			} else if fb.hasLoopDefer {
-				// Dynamic per-frame LIFO defer stack: capture callee + args immediately
+			} else {
+				// Unified per-frame LIFO defer stack: capture callee + args immediately
 				// into a zero-arg func() closure (fast-pathing 0-arg closures directly).
+				// Works uniformly across loops, panic-in-defer, and stackless coroutines.
 				deferClosure := fb.b.wrapDeferClosure(callExpr, line)
 				out = append(out, Stmt{Kind: StmtDefer, Expr: deferClosure, Line: line})
-			} else {
-				// Open-coded defer fast path: evaluate arguments immediately into temp
-				// locals so later mutations before return do not affect deferred call!
-				if len(callExpr.Args) > 0 {
-					newArgs := make([]Expr, len(callExpr.Args))
-					for i, a := range callExpr.Args {
-						if a.Type != 0 && a.Kind != ExprConstInt && a.Kind != ExprConstFloat &&
-							a.Kind != ExprConstBool && a.Kind != ExprConstString && a.Kind != ExprConstNil &&
-							a.Kind != ExprClosure {
-							tIdx := int32(len(fb.body.Locals))
-							fb.body.Locals = append(fb.body.Locals, LocalVar{
-								Name: fb.b.pkg.Intern(".darg"),
-								Type: a.Type,
-							})
-							out = append(out, Stmt{Kind: StmtAssign, LocalIdx: tIdx, Expr: a, Line: line})
-							newArgs[i] = Expr{Kind: ExprLocal, Type: a.Type, LocalIdx: tIdx, Line: line}
-						} else {
-							newArgs[i] = a
-						}
-					}
-					callExpr.Args = newArgs
-				}
-				out = append(out, Stmt{Kind: StmtDefer, Expr: callExpr, Line: line})
 			}
 		}
 	}

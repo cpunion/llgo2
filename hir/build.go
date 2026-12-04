@@ -587,7 +587,9 @@ func (b *builder) internType(t types2.Type) TypeID {
 	}
 	if named, ok := types2.Unalias(t).(*types2.Named); ok && named.Obj() != nil {
 		baseName := named.Obj().Name()
-		if named.Obj().Pkg() != nil && named.Obj().Pkg().Name() != "" {
+		if named.Obj().Pkg() != nil && named.Obj().Pkg().Path() != "" {
+			baseName = named.Obj().Pkg().Path() + "." + baseName
+		} else if named.Obj().Pkg() != nil && named.Obj().Pkg().Name() != "" {
 			baseName = named.Obj().Pkg().Name() + "." + baseName
 		}
 		if ta := named.TypeArgs(); ta != nil && ta.Len() > 0 {

@@ -116,6 +116,20 @@ void decode_rtti_and_vtables(llgo2_session* sess,
         }
     };
 
+    auto shortPkgDisplayName = [](const std::string& full) -> std::string {
+        // Convert "net/textproto.Reader" -> "textproto.Reader" and "*net/textproto.Reader" -> "*textproto.Reader"
+        // for Go reflect.Type.String() / abi.Name display while preserving full import paths in LinkOnceODR symbols & hashes.
+        size_t prefixEnd = 0;
+        while (prefixEnd < full.size() && (full[prefixEnd] == '*' || full[prefixEnd] == '[' || full[prefixEnd] == ']')) {
+            prefixEnd++;
+        }
+        size_t dot = full.find('.', prefixEnd);
+        if (dot == std::string::npos) return full;
+        size_t slash = full.rfind('/', dot);
+        if (slash == std::string::npos || slash < prefixEnd) return full;
+        return full.substr(0, prefixEnd) + full.substr(slash + 1);
+    };
+
     auto stripLocalTags = [](const std::string& s) -> std::string {
         std::string out;
         out.reserve(s.size());
@@ -285,6 +299,7 @@ void decode_rtti_and_vtables(llgo2_session* sess,
         std::string cleanDispName = stripLocalTags(dispName);
         std::string rawSym = effOverrideSym.empty() ? cleanDispName : stripLocalTags(effOverrideSym);
         uint64_t hash64 = effOverrideHash != 0 ? effOverrideHash : fnv1a64(rawSym);
+        std::string abiDisplay = shortPkgDisplayName(cleanDispName);
 
         bool isBasicNamed = (hirKind >= TypeBool && hirKind <= TypeUnsafePtr) ||
                             hirKind == TypeComplex64 || hirKind == TypeComplex128;
@@ -347,7 +362,7 @@ void decode_rtti_and_vtables(llgo2_session* sess,
         if (auto dot = cleanDispName.rfind('.'); dot != std::string::npos) {
             shortName = cleanDispName.substr(dot + 1);
         }
-        auto abiNameVec = encodeAbiNameBytes(cleanDispName, "", isExportedIdent(shortName), false);
+        auto abiNameVec = encodeAbiNameBytes(abiDisplay, "", isExportedIdent(shortName), false);
         // For non-empty InterfaceType, append each Imethod's abi.Name bytes directly into
         // abiNameVec so t.nameOff(m.Name) resolves cleanly via offset from rtPtr.
         std::vector<int32_t> imethodNameOffs;

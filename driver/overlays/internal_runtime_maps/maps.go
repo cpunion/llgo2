@@ -26,6 +26,7 @@ type Map struct {
 	length  int64
 	cap     int64
 	entries *llgo2MapEntry
+	used    int64
 }
 
 func (m *Map) Used() uint64 {

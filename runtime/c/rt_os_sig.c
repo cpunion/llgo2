@@ -2,6 +2,19 @@
 
 bool __llgo2_memequal(const void* a, const void* b, int64_t size) {
     if (size <= 0 || a == b) return true;
+    if (!a || !b) {
+        const uint8_t* p = (const uint8_t*)(a ? a : b);
+        int64_t i = 0;
+        for (; i + 8 <= size; i += 8) {
+            uint64_t w;
+            memcpy(&w, p + i, 8);
+            if (w != 0) return false;
+        }
+        for (; i < size; i++) {
+            if (p[i] != 0) return false;
+        }
+        return true;
+    }
     return memcmp(a, b, (size_t)size) == 0;
 }
 
@@ -287,25 +300,22 @@ void __llgo2_sema_acquire(uint32_t* addr) {
             }
             continue;
         }
-        // Help run ready coroutines so single-core & oversubscribed M:N never deadlocks.
-        if (sema_try_help_coro()) {
-            continue;
-        }
 #if LLGO2_HAS_PTHREAD
+        // A blocking semaphore wait occupies this OS thread's C stack; ensure
+        // background scheduler workers are running instead of recursively
+        // pumping coroutines onto this thread's stack (which would deadlock
+        // if an inner coroutine blocks waiting on this outer coroutine).
+        __llgo2_sched_ensure_bg();
         llgo2_sema_bucket* b = sema_bucket_for(addr);
         pthread_mutex_lock(&b->mu);
-        if (__atomic_load_n(addr, __ATOMIC_ACQUIRE) == 0) {
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_nsec += 1000000L; // 1ms max wait so we re-check runnable coros
-            if (ts.tv_nsec >= 1000000000L) {
-                ts.tv_sec += 1;
-                ts.tv_nsec -= 1000000000L;
-            }
-            pthread_cond_timedwait(&b->cv, &b->mu, &ts);
+        while (__atomic_load_n(addr, __ATOMIC_ACQUIRE) == 0) {
+            pthread_cond_wait(&b->cv, &b->mu);
         }
         pthread_mutex_unlock(&b->mu);
 #else
+        if (sema_try_help_coro()) {
+            continue;
+        }
         __llgo2_yield();
 #endif
     }
@@ -321,6 +331,57 @@ void __llgo2_sema_release(uint32_t* addr) {
     pthread_mutex_unlock(&b->mu);
 #else
     __atomic_fetch_add(addr, 1, __ATOMIC_RELEASE);
+#endif
+}
+
+// Per-P mutual exclusion for sync.Pool's runtime_procPin / runtime_procUnpin.
+// Guarantees each pid in [0, GOMAXPROCS) is accessed by at most one OS thread
+// at a time, eliminating concurrent sync.Pool.local[pid] data races.
+#if LLGO2_HAS_PTHREAD
+static pthread_mutex_t g_pin_mu[64];
+static pthread_once_t  g_pin_once = PTHREAD_ONCE_INIT;
+static _Atomic int64_t g_pin_tid_seq = 0;
+static LLGO2_TLS int64_t tls_pin_tid = -1;
+static LLGO2_TLS int32_t tls_pin_pid = 0;
+static LLGO2_TLS int32_t tls_pin_depth = 0;
+
+static void pin_init_all(void) {
+    for (int i = 0; i < 64; i++) {
+        pthread_mutex_init(&g_pin_mu[i], NULL);
+    }
+}
+#endif
+
+int64_t __llgo2_proc_pin(void) {
+#if LLGO2_HAS_PTHREAD
+    if (tls_pin_depth > 0) {
+        tls_pin_depth++;
+        return (int64_t)tls_pin_pid;
+    }
+    pthread_once(&g_pin_once, pin_init_all);
+    if (tls_pin_tid < 0) {
+        tls_pin_tid = atomic_fetch_add_explicit(&g_pin_tid_seq, 1, memory_order_relaxed);
+    }
+    int64_t np = g_gomaxprocs;
+    if (np < 1) np = 1;
+    if (np > 64) np = 64;
+    int32_t pid = (int32_t)(tls_pin_tid % np);
+    pthread_mutex_lock(&g_pin_mu[pid]);
+    tls_pin_pid = pid;
+    tls_pin_depth = 1;
+    return (int64_t)pid;
+#else
+    return 0;
+#endif
+}
+
+void __llgo2_proc_unpin(void) {
+#if LLGO2_HAS_PTHREAD
+    if (tls_pin_depth <= 0) return;
+    tls_pin_depth--;
+    if (tls_pin_depth == 0) {
+        pthread_mutex_unlock(&g_pin_mu[tls_pin_pid]);
+    }
 #endif
 }
 

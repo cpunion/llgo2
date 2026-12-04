@@ -16,6 +16,7 @@ typedef struct {
     int64_t          len;
     int64_t          cap;
     llgo2_map_entry* entries;
+    int64_t          used; // occupied + tombstones (triggers rehash/compaction)
 } llgo2_map;
 
 static uint64_t hash_i64(int64_t k) {
@@ -50,7 +51,8 @@ void* __llgo2_map_make(int64_t key_kind, int64_t val_size) {
 static void llgo2_map_rehash(llgo2_map* m) {
     int64_t old_cap = m->cap;
     llgo2_map_entry* old = m->entries;
-    int64_t new_cap = old_cap * 2;
+    // Grow only when live occupancy is high; otherwise compact tombstones in-place at same cap.
+    int64_t new_cap = ((m->len + 1) * 2 >= old_cap) ? (old_cap * 2) : old_cap;
     llgo2_map_entry* ne = (llgo2_map_entry*)calloc((size_t)new_cap, sizeof(llgo2_map_entry));
     uint64_t mask = (uint64_t)(new_cap - 1);
     for (int64_t i = 0; i < old_cap; i++) {
@@ -67,6 +69,7 @@ static void llgo2_map_rehash(llgo2_map* m) {
     free(old);
     m->entries = ne;
     m->cap = new_cap;
+    m->used = m->len;
 }
 
 void* __llgo2_map_set_int(void* mp, int64_t key) {
@@ -74,17 +77,18 @@ void* __llgo2_map_set_int(void* mp, int64_t key) {
     if (!m) {
         panic_throw_cstr("assignment to entry in nil map");
     }
-    if ((m->len + 1) * 2 >= m->cap) {
+    if ((m->used + 1) * 2 >= m->cap) {
         llgo2_map_rehash(m);
     }
     uint64_t mask = (uint64_t)(m->cap - 1);
     uint64_t slot = hash_i64(key) & mask;
     int64_t first_tomb = -1;
-    for (;;) {
+    for (int64_t probe = 0; probe < m->cap; probe++) {
         llgo2_map_entry* e = &m->entries[slot];
         if (e->state == 0) {
             int64_t dst = (first_tomb >= 0) ? first_tomb : (int64_t)slot;
             llgo2_map_entry* de = &m->entries[dst];
+            if (de->state == 0) m->used++;
             de->state = 1;
             de->ikey = key;
             if (!de->val_ptr) de->val_ptr = calloc(1, (size_t)m->val_size);
@@ -99,6 +103,8 @@ void* __llgo2_map_set_int(void* mp, int64_t key) {
         }
         slot = (slot + 1) & mask;
     }
+    llgo2_map_rehash(m);
+    return __llgo2_map_set_int(mp, key);
 }
 
 void* __llgo2_map_get_int(void* mp, int64_t key) {
@@ -137,17 +143,18 @@ void* __llgo2_map_set_str(void* mp, const char* kptr, int64_t klen) {
     if (!m) {
         panic_throw_cstr("assignment to entry in nil map");
     }
-    if ((m->len + 1) * 2 >= m->cap) {
+    if ((m->used + 1) * 2 >= m->cap) {
         llgo2_map_rehash(m);
     }
     uint64_t mask = (uint64_t)(m->cap - 1);
     uint64_t slot = hash_str(kptr, klen) & mask;
     int64_t first_tomb = -1;
-    for (;;) {
+    for (int64_t probe = 0; probe < m->cap; probe++) {
         llgo2_map_entry* e = &m->entries[slot];
         if (e->state == 0) {
             int64_t dst = (first_tomb >= 0) ? first_tomb : (int64_t)slot;
             llgo2_map_entry* de = &m->entries[dst];
+            if (de->state == 0) m->used++;
             de->state = 1;
             char* copy = (char*)malloc((size_t)(klen + 1));
             if (klen > 0 && kptr) memcpy(copy, kptr, (size_t)klen);
@@ -167,6 +174,8 @@ void* __llgo2_map_set_str(void* mp, const char* kptr, int64_t klen) {
         }
         slot = (slot + 1) & mask;
     }
+    llgo2_map_rehash(m);
+    return __llgo2_map_set_str(mp, kptr, klen);
 }
 
 void* __llgo2_map_get_str(void* mp, const char* kptr, int64_t klen) {
@@ -217,6 +226,7 @@ void __llgo2_map_clear(void* mp) {
         m->entries[i].state = 0;
     }
     m->len = 0;
+    m->used = 0;
 }
 
 typedef struct {

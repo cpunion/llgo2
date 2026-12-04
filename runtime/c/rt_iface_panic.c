@@ -181,6 +181,139 @@ typedef struct llgo2_panic_frame {
 
 static LLGO2_TLS llgo2_panic_frame* tls_panic_top = NULL;
 
+// Per-coroutine-frame saved defer stacks across stackless coroutine suspension points.
+typedef struct {
+    void*              coro_frame;
+    llgo2_defer_entry* defers;
+    int64_t            len;
+    int64_t            cap;
+} llgo2_coro_defer_slot;
+
+static llgo2_coro_defer_slot* g_coro_defers = NULL;
+static size_t                 g_coro_defers_cap = 0;
+static size_t                 g_coro_defers_len = 0;
+#if LLGO2_HAS_PTHREAD
+static pthread_mutex_t g_coro_defers_mu = PTHREAD_MUTEX_INITIALIZER;
+#define CORO_DEFERS_LOCK()   do { if (__builtin_expect(g_multi_core, 0)) pthread_mutex_lock(&g_coro_defers_mu); } while (0)
+#define CORO_DEFERS_UNLOCK() do { if (__builtin_expect(g_multi_core, 0)) pthread_mutex_unlock(&g_coro_defers_mu); } while (0)
+#else
+#define CORO_DEFERS_LOCK()   ((void)0)
+#define CORO_DEFERS_UNLOCK() ((void)0)
+#endif
+
+static inline size_t coro_frame_hash(void* p) {
+    uintptr_t x = (uintptr_t)p;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return (size_t)x;
+}
+
+static void coro_defers_grow_locked(void) {
+    size_t new_cap = g_coro_defers_cap == 0 ? 64 : g_coro_defers_cap * 2;
+    llgo2_coro_defer_slot* ns = (llgo2_coro_defer_slot*)calloc(new_cap, sizeof(llgo2_coro_defer_slot));
+    if (!ns) {
+        fprintf(stderr, "fatal error: out of memory growing coro defer table\n");
+        abort();
+    }
+    size_t mask = new_cap - 1;
+    for (size_t i = 0; i < g_coro_defers_cap; i++) {
+        void* k = g_coro_defers[i].coro_frame;
+        if (k && k != (void*)(uintptr_t)1) {
+            size_t idx = coro_frame_hash(k) & mask;
+            while (ns[idx].coro_frame != NULL) idx = (idx + 1) & mask;
+            ns[idx] = g_coro_defers[i];
+        }
+    }
+    free(g_coro_defers);
+    g_coro_defers = ns;
+    g_coro_defers_cap = new_cap;
+}
+
+void* __llgo2_coro_panic_enter(void* raw_frame, void* coro_frame) {
+    llgo2_panic_frame* f = (llgo2_panic_frame*)raw_frame;
+    memset(f, 0, sizeof(llgo2_panic_frame));
+    if (coro_frame) {
+        CORO_DEFERS_LOCK();
+        if (g_coro_defers_cap > 0 && g_coro_defers_len > 0) {
+            size_t mask = g_coro_defers_cap - 1;
+            size_t idx = coro_frame_hash(coro_frame) & mask;
+            for (size_t probe = 0; probe < g_coro_defers_cap; probe++) {
+                void* k = g_coro_defers[idx].coro_frame;
+                if (k == NULL) break;
+                if (k == coro_frame) {
+                    f->defers = g_coro_defers[idx].defers;
+                    f->defers_len = g_coro_defers[idx].len;
+                    f->defers_cap = g_coro_defers[idx].cap;
+                    g_coro_defers[idx].coro_frame = (void*)(uintptr_t)1; // tombstone
+                    g_coro_defers[idx].defers = NULL;
+                    g_coro_defers[idx].len = 0;
+                    g_coro_defers[idx].cap = 0;
+                    g_coro_defers_len--;
+                    break;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+        CORO_DEFERS_UNLOCK();
+    }
+    f->prev = tls_panic_top;
+    tls_panic_top = f;
+#if LLGO2_HAS_PTHREAD
+    return (void*)&f->jbuf;
+#else
+    return raw_frame;
+#endif
+}
+
+void __llgo2_coro_panic_suspend(void* raw_frame, void* coro_frame) {
+    llgo2_panic_frame* f = (llgo2_panic_frame*)raw_frame;
+    if (!f) return;
+    if (coro_frame && f->defers && f->defers_len > 0) {
+        CORO_DEFERS_LOCK();
+        if (g_coro_defers_cap == 0 || (g_coro_defers_len + 1) * 2 >= g_coro_defers_cap) {
+            coro_defers_grow_locked();
+        }
+        size_t mask = g_coro_defers_cap - 1;
+        size_t idx = coro_frame_hash(coro_frame) & mask;
+        size_t first_tomb = (size_t)-1;
+        for (;;) {
+            void* k = g_coro_defers[idx].coro_frame;
+            if (k == NULL) {
+                size_t dst = (first_tomb != (size_t)-1) ? first_tomb : idx;
+                g_coro_defers[dst].coro_frame = coro_frame;
+                g_coro_defers[dst].defers = f->defers;
+                g_coro_defers[dst].len = f->defers_len;
+                g_coro_defers[dst].cap = f->defers_cap;
+                g_coro_defers_len++;
+                break;
+            }
+            if (k == coro_frame) {
+                g_coro_defers[idx].defers = f->defers;
+                g_coro_defers[idx].len = f->defers_len;
+                g_coro_defers[idx].cap = f->defers_cap;
+                break;
+            }
+            if (k == (void*)(uintptr_t)1 && first_tomb == (size_t)-1) {
+                first_tomb = idx;
+            }
+            idx = (idx + 1) & mask;
+        }
+        CORO_DEFERS_UNLOCK();
+        f->defers = NULL;
+        f->defers_len = 0;
+        f->defers_cap = 0;
+    } else if (f->defers) {
+        free(f->defers);
+        f->defers = NULL;
+        f->defers_len = 0;
+        f->defers_cap = 0;
+    }
+    if (tls_panic_top == f) {
+        tls_panic_top = f->prev;
+    }
+}
+
 void* __llgo2_panic_push(void* raw_frame) {
     llgo2_panic_frame* f = (llgo2_panic_frame*)raw_frame;
     memset(f, 0, sizeof(llgo2_panic_frame));

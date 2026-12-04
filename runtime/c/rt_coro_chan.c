@@ -248,14 +248,20 @@ static void sched_worker_loop(void) {
 }
 
 #if LLGO2_HAS_PTHREAD
+static int64_t g_bg_workers_total = 0;
+static int64_t g_bg_workers_idle = 0;
+
 static void* bg_worker_entry(void* arg) {
     (void)arg;
     for (;;) {
         SCHED_LOCK();
+        g_bg_workers_idle++;
         while (g_rq_head == NULL && !g_sched_done) {
             pthread_cond_wait(&g_sched_cv, &g_sched_mu);
         }
+        g_bg_workers_idle--;
         if (g_sched_done && g_rq_head == NULL) {
+            g_bg_workers_total--;
             SCHED_UNLOCK();
             return NULL;
         }
@@ -293,18 +299,31 @@ static void* bg_worker_entry(void* arg) {
     return NULL;
 }
 
-void __llgo2_sched_ensure_bg(void) {
-    if (atomic_exchange_explicit(&g_bg_workers_started, true, memory_order_acq_rel)) {
-        return;
-    }
-    g_multi_core = true;
-    int nworkers = 8;
-    for (int i = 0; i < nworkers; i++) {
+static void sched_spawn_bg_locked(int count) {
+    for (int i = 0; i < count && g_bg_workers_total < 128; i++) {
         pthread_t tid;
         if (pthread_create(&tid, NULL, bg_worker_entry, NULL) == 0) {
             pthread_detach(tid);
+            g_bg_workers_total++;
         }
     }
+}
+
+void __llgo2_sched_ensure_bg(void) {
+    if (!atomic_exchange_explicit(&g_bg_workers_started, true, memory_order_acq_rel)) {
+        g_multi_core = true;
+        SCHED_LOCK();
+        sched_spawn_bg_locked(8);
+        SCHED_UNLOCK();
+        return;
+    }
+    // Dynamically grow OS helper pool when all existing helpers are occupied in
+    // blocking syscalls / poll(2) / semaphores while runnable coros wait in g_rq.
+    SCHED_LOCK();
+    if (g_bg_workers_idle <= 1 && g_bg_workers_total < 128) {
+        sched_spawn_bg_locked(4);
+    }
+    SCHED_UNLOCK();
 }
 
 static void* sched_pthread_entry(void* arg) {
@@ -313,24 +332,58 @@ static void* sched_pthread_entry(void* arg) {
     return NULL;
 }
 
-static _Atomic bool g_sysmon_stop = false;
+static _Atomic bool    g_sysmon_stop = false;
+static pthread_mutex_t g_sysmon_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_sysmon_cv = PTHREAD_COND_INITIALIZER;
 
 static void* sysmon_pthread_entry(void* arg) {
     (void)arg;
-    struct timespec ts = { 0, 1000000 }; // 1 ms tick
-    while (!atomic_load_explicit(&g_sysmon_stop, memory_order_relaxed)) {
-        nanosleep(&ts, NULL);
+    pthread_mutex_lock(&g_sysmon_mu);
+    while (!atomic_load_explicit(&g_sysmon_stop, memory_order_acquire)) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 1000000; // 1 ms cooperative preemption tick
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        pthread_cond_timedwait(&g_sysmon_cv, &g_sysmon_mu, &ts);
+        if (atomic_load_explicit(&g_sysmon_stop, memory_order_acquire)) {
+            break;
+        }
         atomic_fetch_add_explicit(&__llgo2_sysmon_tick_count, 1, memory_order_relaxed);
-        // Trigger cooperative preemption tick so tight loops never starve siblings.
+        // Trigger cooperative preemption tick so tight loops never starve siblings
+        // on either P=1 or P>1.
         atomic_store_explicit(&__llgo2_preempt_flag, 1, memory_order_relaxed);
+        // Retake/grow OS helper pool if blocking syscalls saturated all workers
+        // while runnable coroutines remain queued.
+        if (atomic_load_explicit(&g_bg_workers_started, memory_order_acquire)) {
+            SCHED_LOCK();
+            if (g_rq_head != NULL && g_bg_workers_idle == 0 && g_bg_workers_total < 128) {
+                sched_spawn_bg_locked(4);
+            }
+            SCHED_UNLOCK();
+        }
     }
+    pthread_mutex_unlock(&g_sysmon_mu);
     return NULL;
+}
+
+static void sysmon_stop_and_join(pthread_t tid) {
+    pthread_mutex_lock(&g_sysmon_mu);
+    atomic_store_explicit(&g_sysmon_stop, true, memory_order_release);
+    pthread_cond_signal(&g_sysmon_cv);
+    pthread_mutex_unlock(&g_sysmon_mu);
+    pthread_join(tid, NULL);
 }
 #endif
 
 void __llgo2_sched_run(void) {
 #if LLGO2_HAS_PTHREAD
     int64_t nprocs = g_gomaxprocs;
+    pthread_t sysmon_tid;
+    atomic_store_explicit(&g_sysmon_stop, false, memory_order_release);
+    bool has_sysmon = (pthread_create(&sysmon_tid, NULL, sysmon_pthread_entry, NULL) == 0);
     if (nprocs > 1) {
         g_multi_core = true;
         SCHED_LOCK();
@@ -339,9 +392,6 @@ void __llgo2_sched_run(void) {
         int64_t nExtra = nprocs - 1;
         if (nExtra > 63) nExtra = 63;
         pthread_t workers[64];
-        pthread_t sysmon_tid;
-        atomic_store_explicit(&g_sysmon_stop, false, memory_order_relaxed);
-        bool has_sysmon = (pthread_create(&sysmon_tid, NULL, sysmon_pthread_entry, NULL) == 0);
         int64_t started = 0;
         for (int64_t i = 0; i < nExtra; i++) {
             if (pthread_create(&workers[started], NULL, sched_pthread_entry, NULL) == 0) {
@@ -353,20 +403,27 @@ void __llgo2_sched_run(void) {
             pthread_join(workers[i], NULL);
         }
         if (has_sysmon) {
-            atomic_store_explicit(&g_sysmon_stop, true, memory_order_relaxed);
-            pthread_join(sysmon_tid, NULL);
+            sysmon_stop_and_join(sysmon_tid);
         }
         if (!atomic_load_explicit(&g_bg_workers_started, memory_order_acquire)) {
             g_multi_core = false;
         }
         return;
     }
-#endif
     if (!atomic_load_explicit(&g_bg_workers_started, memory_order_acquire)) {
         g_multi_core = false;
     }
     g_sched_done = false;
     sched_worker_loop();
+    if (has_sysmon) {
+        sysmon_stop_and_join(sysmon_tid);
+    }
+    return;
+#else
+    g_multi_core = false;
+    g_sched_done = false;
+    sched_worker_loop();
+#endif
 }
 
 #if !LLGO2_HAS_PTHREAD
