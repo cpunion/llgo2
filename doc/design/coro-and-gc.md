@@ -1,21 +1,16 @@
 # 无栈协程、抢占机制与内存管理专题设计
 
-本文档详细阐述 `llgo2` 中**统一无栈协程**（融合 [cpunion/llgo#394](https://github.com/cpunion/llgo/issues/394) 与 [cpunion/go#321](https://github.com/cpunion/go/issues/321)）、**防饿死多级抢占机制**与**模块化内存管理/GC**的协同设计，并重点给出**全精确 GC vs 混合精确 GC 的定量收益与代价对比**。
+本文档定义 `llgo2` 的**自研纯 Go-MIR 统一无栈协程降级**（完全在 `mir/coro` 实现，不依赖 LLVM `coro-split`）、**防饿死三级抢占体系**与**模块化内存管理/GC 架构**，并给出**全精确 GC vs 混合精确 GC 的定量收益与代价对比**。研究分支实测背景详见 [../research/prior-art.md](../research/prior-art.md)。
 
 ---
 
-## 1. 无栈协程：融合两大研究分支的统一 Go-MIR 方案
+## 1. 无栈协程：纯 Go `mir/coro` 自研统一降级
 
-### 1.1 来自两个研究分支的关键经验
-
-| 维度 | `cpunion/llgo#394` (`llvm-coro-v2-gogc`) | `cpunion/go#321` (`coro/v2-beat-go-20261201`) | **LLGo2 统一设计（`mir/coro`）** |
-| :--- | :--- | :--- | :--- |
-| **挂起分析** | 自底向上包级 `MaySuspend`，严格维持 `Scheduler -> Async* -> Plain*` 两层调用栈（100% 增量缓存不变） | 包内 `Plan` + `try_sync` + 跨包回调表 | **包级 `MaySuspend` 存入 Unified IR 摘要，100% 缓存不变** |
-| **状态机拆分点** | LLVM `coro-split`（踩中 LLVM 22 `sroa` 逃逸盲区、SIMD store-to-load 停顿，且难以做 Go 级快路径优化） | Go IR 四阶段（`plan → cfg → frame → lower`） | **在纯 Go `mir/coro` 完成拆分，LLVM / Tier-0 只看到普通函数** |
-| **同步快路径** | 难以在分配协程帧前短路 | `try_sync` / `ordinaryEntry` 在调用栈上直接完成，不分配帧 | **一等支持 `try_sync` 快路径 + 非逃逸局部变量提升 + 帧融合** |
-| **GC 帧扫描** | 必须在 `coro-split` 之后才能插入写屏障并识别堆帧 | 帧即标准 Go struct，GC 天然拥有精确指针位图 | **帧本身携带精确 `abi.Type` / `ptrdata` 前缀，零保守扫描协程帧** |
-| **跨目标复用** | Wasm 仍需 Asyncify / Fiber；不支持 Tier-0 | 绑定 Go gc 后端 | **一套状态机通吃 Native M:N + Wasm（彻底取代 Binaryen Asyncify）+ Embedded 裸机 + Tier-0** |
-| **代码体积** | 反射表 + 写屏障膨胀导致 `net/http` 18.13 MiB | `coro-pkg` +4.1%，`coro-all` +89.6% | **精确 `MaySuspend` 裁剪 + 紧凑分发桩 + MIR 反射/死方法裁剪** |
+`llgo2` 明确选择在**纯 Go `mir/coro` 层自己实现无栈协程状态机降级**，不依赖 LLVM `coro-split`：
+- **完全掌控 `try_sync` 零帧快路径与帧融合**：在分配协程帧之前即可按 Go 语义短路同步完成，并支持将静态子协程帧内嵌合并到父帧；
+- **精确 GC 协程帧位图**：直接把跨越挂起点的含指针字段紧凑前置生成精确 `PtrBitmap`/`ptrdata` 前缀；
+- **全平台与全后端统一**：`mir/coro` 产出的就是普通函数（`F.resume` / `F.spawn` / `F`），无缝驱动 **LLVM 后端、纯 Go Tier-0、WebAssembly（彻底取代 Binaryen Asyncify）与 Embedded 裸机**；
+- **纯 Go 1.20 可测性**：无栈协程分析与拆分可在零 LLVM 依赖下毫秒级单测验证。
 
 ### 1.2 `mir/coro` 四阶段编译流水线
 

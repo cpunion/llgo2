@@ -2,7 +2,7 @@
 
 下一代基于 **Unified HIR + 扁平 Arena Go-MIR** 与**可插拔双层后端（纯 Go Tier-0 + 自研 LLVM 22 C++20 Shim）**的 Go 编译器。
 
-> 状态：**架构设计定稿，准备进入 M0 实现**。融合 [Marmot](https://github.com/Gaurav-Gosain/marmot)、[xgo-dev/llgo#3220](https://github.com/xgo-dev/llgo/pull/3220)、Go 官方编译器（`cmd/compile`）以及无栈协程研究分支（[cpunion/llgo#394](https://github.com/cpunion/llgo/issues/394)、[cpunion/go#321](https://github.com/cpunion/go/issues/321)）的核心设计，在 **Go 标准兼容性、冷/热编译速度、运行性能、并发与防饿死能力、低资源多平台适配** 五大维度间取得系统平衡。
+> 状态：**规范与架构定稿，进入 M0 实现阶段**。竞品调研、原有实现复盘与研究分支实测对比见 [doc/research/prior-art.md](doc/research/prior-art.md)。
 
 ## 核心架构特性
 
@@ -21,10 +21,15 @@ Go Source (go 1.20–1.28)
 - **统一无栈协程 + 三级防饿死抢占 + 默认安全 C 互操作**：一套状态机通吃 Native M:N、WebAssembly（彻底取代 Binaryen Asyncify）与 Embedded MCU（无 OS 线程）；普通 C 调用默认轻量 `enterC/exitC` 包裹防止饿死，白名单/`//llgo:nonblocking` 保持 ~2 ns 零包装直调。
 - **完整保留 LLGo 能力范围**：`//go:linkname`（`C.`/`stdcall.`/`py.`/`llgo.`/`llvm.`）、`//llgo:link`、`//llgo:cdecl`/`//llgo:stdcall`、`structs.HostLayout`、`LLGoPackage`/`LLGoFiles`、经典 `cgo` + Go 1.28 `cgobindings`、`//export`、Plan 9 汇编翻译、`//go:wasmimport`/`//go:wasmexport`，覆盖 Native、WebAssembly（J32/J64/W32）与 290+ Embedded 目标。
 
-## 设计文档
+## 设计文档（`doc/design/`）
 
-- [总体架构设计](doc/design/architecture.md)：五维权衡矩阵、多模块布局、流水线、量化目标、M0–M6 路线图与 ADR-01 ~ ADR-06。
-- [前端、Unified HIR 与扁平 Go-MIR 设计](doc/design/frontend.md)：淘汰 `x/tools/go/ssa` 热路径、官方 `syntax`/`types2` 零侵入同步 + 外部侧表、GOROOT 极致源码复用、Unified HIR 懒解码格式与扁平 Arena Go-MIR 结构。
-- [自研 LLVM 22 后端封装设计](doc/design/llvm-backend.md)：淘汰 `github.com/xgo-dev/llvm`、1-CGo-per-package 二进制 Low-MIR 协议与极简 C++20 RAII Shim 设计。
-- [无栈协程、抢占机制与内存管理设计](doc/design/coro-and-gc.md)：融合 `llgo#394` 与 `go#321` 的 Go-MIR 统一无栈协程、三级防饿死抢占（Strip-Mining）、模块化 GC 与全精确 vs 混合精确收益定量对比。
+- [完整语言与扩展规范](doc/design/language-spec.md)：Go 1.20–1.28 特性矩阵、全部指令（`//go:*`/`//llgo:*`/`//llgointernal:*`/`//export`）、链接命名空间、`LLGoPackage`/`LLGoFiles`、闭包与布局 ABI、全部 `llgo.*` 内建指令与 `llvm.*` 内联清单。
+- [总体架构设计](doc/design/architecture.md)：五维权衡矩阵、多模块布局、编译流水线、量化目标、M0–M6 路线图与核心 ADR。
+- [前端、Unified HIR 与扁平 Go-MIR 设计](doc/design/frontend.md)：官方 `syntax`/`types2` 薄同步、严格单遍解析、LLGo 语义差异表、GOROOT 极致复用、Unified HIR 懒解码格式与扁平 Arena Go-MIR。
+- [自研 LLVM 22 后端封装设计](doc/design/llvm-backend.md)：1-CGo-per-package 二进制 Low-MIR 协议与极简 C++20 RAII Shim 设计。
+- [无栈协程、抢占机制与内存管理设计](doc/design/coro-and-gc.md)：自研 Go-MIR 统一无栈协程、三级防饿死抢占（Strip-Mining）、模块化 GC 与全精确 vs 混合精确收益定量对比。
 - [C 生态集成与多目标平台设计](doc/design/c-interop-and-targets.md)：默认安全包裹（`enterC/exitC`）的 C 集成契约、零开销 `cgo`、Go 1.28 `cgobindings`、Python/JS 互操作以及 Native / WebAssembly / Embedded 目标架构。
+
+## 调研与背景分析（`doc/research/`）
+
+- [竞品、官方编译器与研究分支调研分析](doc/research/prior-art.md)：Marmot、`xgo-dev/llgo#3220`、Go `cmd/compile`、`cpunion/llgo#394`、`cpunion/go#321` 与 `github.com/xgo-dev/llvm` 的实测复盘与架构启示。

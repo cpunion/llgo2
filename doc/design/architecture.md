@@ -1,12 +1,8 @@
 # LLGo2 总体架构设计方案
 
-> 本文档综合四大技术来源与五大核心工程目标（**Go 标准兼容性、冷/热编译速度、编译后运行性能、高并发与防饿死能力、多平台含低资源平台适配性**），定义 `llgo2` 的整体架构、模块边界、流水线与演进路线：
-> 1. **[Gaurav-Gosain/marmot](https://github.com/Gaurav-Gosain/marmot)**：高语义 Go IR、开发态 Tier-0 极速直出 + 后台 Tier-1 LLVM、发布态 WPO、C+Go 联合 LTO、零开销原生 C 调用与现代结构化诊断。
-> 2. **[xgo-dev/llgo#3220](https://github.com/xgo-dev/llgo/pull/3220)**：严格多模块隔离（根 `go 1.20` 零外部依赖核心库）、单一规范物理布局上下文（消除 `gocvt`）、增量构建缓存与 GOROOT 源码重用。
-> 3. **Go 官方编译器 (`cmd/compile`)**：正交多阶段流水线、**Unified IR 按需懒解码**、**扁平 Arena SSA（显式 `Mem` 令牌）**、`syntax`/`types2` 逐文件版本语义（`go 1.20`–`go 1.28`）、精确 GC 位图与混合写屏障、反射方法表死代码裁剪（`deadcode`）、内容寻址 `ActionID` 缓存。
-> 4. **无栈协程前沿研究分支**：
->    - **[cpunion/llgo#394](https://github.com/cpunion/llgo/issues/394)** (`llvm-coro-v2-gogc`)：包级自底向上 `MaySuspend` 两层栈不变量（`Scheduler -> Async* -> Plain*`）+ 自研混合写屏障并发三色 `GoGC`（256 MiB 堆 STW `< 0.13 ms`、Channel/Select 快 Go 3.8–4.6×）。
->    - **[cpunion/go#321](https://github.com/cpunion/go/issues/321)** (`coro/v2-beat-go-20261201`)：Go IR 层无栈降级、`try_sync` / `ordinaryEntry` 零帧分配快路径、帧融合与非逃逸局部变量提升（S2 RPC 分配 `-81.7%`、CPU 超越官方 Go `-2.89%`、100k 挂起 RSS `-86.2%`）。
+> 本文档定义 `llgo2` 围绕五大核心工程目标（**Go 标准兼容性、冷/热编译速度、编译后运行性能、高并发与防饿死能力、多平台含低资源平台适配性**）的整体架构、模块边界、核心流水线、量化指标与分阶段实施路线。
+>
+> 完整语言与扩展契约见 [language-spec.md](language-spec.md)；竞品分析、原有实现痛点与研究分支实测复盘归档于 [../research/prior-art.md](../research/prior-art.md)。
 
 ---
 
