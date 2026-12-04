@@ -90,17 +90,6 @@ func timeSleep(ns int64) {
 	rtSleepNs(ns)
 }
 
-//go:linkname timeNewTimer time.newTimer
-func timeNewTimer(when, period int64, f func(any, uintptr, int64), arg any, cp unsafe.Pointer) unsafe.Pointer {
-	return rtAlloc(64, 0, 0)
-}
-
-//go:linkname timeStopTimer time.stopTimer
-func timeStopTimer(t unsafe.Pointer) bool { return false }
-
-//go:linkname timeResetTimer time.resetTimer
-func timeResetTimer(t unsafe.Pointer, when, period int64) bool { return false }
-
 //go:linkname osRuntimeArgs os.runtime_args
 func osRuntimeArgs() []string {
 	n := rtArgCount()
@@ -139,30 +128,3 @@ func pollSemacquire(sema *uint32) { rtSemaAcquire(sema) }
 
 //go:linkname pollSemrelease internal/poll.runtime_Semrelease
 func pollSemrelease(sema *uint32) { rtSemaRelease(sema) }
-
-//go:linkname pollServerInit internal/poll.runtime_pollServerInit
-func pollServerInit() {}
-
-//go:linkname pollOpen internal/poll.runtime_pollOpen
-func pollOpen(fd uintptr) (uintptr, int) { return 0, 1 }
-
-//go:linkname pollClose internal/poll.runtime_pollClose
-func pollClose(ctx uintptr) {}
-
-//go:linkname pollWait internal/poll.runtime_pollWait
-func pollWait(ctx uintptr, mode int) int { return 0 }
-
-//go:linkname pollWaitCanceled internal/poll.runtime_pollWaitCanceled
-func pollWaitCanceled(ctx uintptr, mode int) {}
-
-//go:linkname pollReset internal/poll.runtime_pollReset
-func pollReset(ctx uintptr, mode int) int { return 0 }
-
-//go:linkname pollSetDeadline internal/poll.runtime_pollSetDeadline
-func pollSetDeadline(ctx uintptr, d int64, mode int) {}
-
-//go:linkname pollUnblock internal/poll.runtime_pollUnblock
-func pollUnblock(ctx uintptr) {}
-
-//go:linkname pollIsServerDescriptor internal/poll.runtime_isPollServerDescriptor
-func pollIsServerDescriptor(fd uintptr) bool { return false }

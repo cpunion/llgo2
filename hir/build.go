@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 
 	"github.com/xgo-dev/llgo2/directive"
 	"github.com/xgo-dev/llgo2/frontend"
@@ -772,14 +773,31 @@ func (b *builder) buildFuncBody(fid FuncID, fn *types2.Func, fd *syntax.FuncDecl
 		}
 		for i := 0; i < sig.Results().Len(); i++ {
 			rv := sig.Results().At(i)
-			if rv.Name() != "" && rv.Name() != "_" {
+			if rv.Name() != "" {
 				idx := fb.addLocal(rv, false)
 				fb.body.Locals[idx].IsResult = true
 				fb.namedResults = append(fb.namedResults, idx)
 			}
 		}
 	}
-	fb.body.Stmts = fb.lowerStmts(fd.Body.List)
+	if b.pkg.Path == "crypto/internal/constanttime" && fn.Name() == "boolToUint8" && len(fb.body.Locals) >= 1 {
+		// Go 1.26+ constant-time compiler intrinsic: lower branchlessly to
+		// `zext i1 %b to i8` via ExprConvert (zero secret-dependent branches even at -O0).
+		u8Tid := b.internType(types2.Typ[types2.Uint8])
+		bTid := fb.body.Locals[0].Type
+		fb.body.Stmts = []Stmt{
+			{
+				Kind: StmtReturn,
+				Expr: Expr{
+					Kind: ExprConvert,
+					Type: u8Tid,
+					Args: []Expr{{Kind: ExprLocal, Type: bTid, LocalIdx: 0}},
+				},
+			},
+		}
+	} else {
+		fb.body.Stmts = fb.lowerStmts(fd.Body.List)
+	}
 	b.pkg.Bodies[fid] = fb.body
 	if fb.hasLoop && (b.pkg.Funcs[fid].Flags&FlagNoSplit) == 0 {
 		b.pkg.Funcs[fid].Flags |= FlagLoopPreempt
@@ -804,6 +822,35 @@ func (b *builder) buildPackageInit(varInits []varInitItem, initDecls []*syntax.F
 		locals:    make(map[*types2.Var]int32),
 		inPkgInit: true,
 	}
+	if b.cp != nil && b.cp.Info != nil && len(b.cp.Info.InitOrder) > 0 && len(varInits) > 1 {
+		rank := make(map[*types2.Var]int, len(b.cp.Info.InitOrder)*2)
+		for idx, init := range b.cp.Info.InitOrder {
+			for _, lv := range init.Lhs {
+				rank[lv] = idx + 1
+			}
+		}
+		itemRank := func(vi varInitItem) int {
+			if vi.embedBytes != nil {
+				return 0
+			}
+			if vi.v != nil {
+				if r, ok := rank[vi.v]; ok {
+					return r
+				}
+			}
+			for _, mv := range vi.multiVars {
+				if mv != nil {
+					if r, ok := rank[mv]; ok {
+						return r
+					}
+				}
+			}
+			return len(b.cp.Info.InitOrder) + 1
+		}
+		sort.SliceStable(varInits, func(i, j int) bool {
+			return itemRank(varInits[i]) < itemRank(varInits[j])
+		})
+	}
 	var stmts []Stmt
 	for _, vi := range varInits {
 		if len(vi.multiVars) > 0 && vi.expr != nil {
@@ -812,18 +859,26 @@ func (b *builder) buildPackageInit(varInits []varInitItem, initDecls []*syntax.F
 			tmpIdx := int32(len(fb.body.Locals))
 			fb.body.Locals = append(fb.body.Locals, LocalVar{Name: fb.b.pkg.Intern(".gtuple"), Type: rhsExpr.Type})
 			stmts = append(stmts, Stmt{Kind: StmtAssign, LocalIdx: tmpIdx, Expr: rhsExpr, Line: line})
+			rhsTuple, _ := fb.resolveType(fb.b.cp.Info.Types[vi.expr].Type).(*types2.Tuple)
 			for i, mv := range vi.multiVars {
 				if mv == nil {
 					continue
 				}
 				gSym := b.pkg.Globals[vi.multiGIDs[i]].Sym
 				vTid := b.internType(mv.Type())
+				elemTid := vTid
+				if int(rhsExpr.Type) < len(b.pkg.Types) && i < len(b.pkg.Types[rhsExpr.Type].Fields) {
+					elemTid = b.pkg.Types[rhsExpr.Type].Fields[i].Type
+				}
 				ext := Expr{
 					Kind:     ExprExtract,
-					Type:     vTid,
+					Type:     elemTid,
 					FieldIdx: int32(i),
 					Args:     []Expr{{Kind: ExprLocal, Type: rhsExpr.Type, LocalIdx: tmpIdx, Line: line}},
 					Line:     line,
+				}
+				if rhsTuple != nil && i < rhsTuple.Len() {
+					ext = fb.maybeBoxInterface(ext, rhsTuple.At(i).Type(), mv.Type(), line)
 				}
 				stmts = append(stmts, Stmt{
 					Kind:   StmtAssignAddr,
@@ -873,11 +928,14 @@ func (b *builder) buildPackageInit(varInits []varInitItem, initDecls []*syntax.F
 			}
 			continue
 		}
+		line := uint32(vi.expr.Pos().Line())
+		rhs := fb.lowerExpr(vi.expr)
+		rhs = fb.maybeBoxInterface(rhs, fb.b.cp.Info.Types[vi.expr].Type, vi.v.Type(), line)
 		stmts = append(stmts, Stmt{
 			Kind:   StmtAssignAddr,
 			Target: Expr{Kind: ExprGlobal, Type: vTid, ExtSym: gSym},
-			Expr:   fb.lowerExpr(vi.expr),
-			Line:   uint32(vi.expr.Pos().Line()),
+			Expr:   rhs,
+			Line:   line,
 		})
 	}
 	for _, id := range initDecls {
@@ -898,8 +956,18 @@ type funcBuilder struct {
 	captured     map[*types2.Var]int32 // If inside a closure, maps captured outer var -> field idx in env struct
 	envLocalIdx  int32                 // LocalIdx of env pointer param (when captured != nil)
 	envPtrType   TypeID
-	namedResults []int32
-	inPkgInit    bool
-	hasLoop      bool
-	cost         int
+	namedResults      []int32
+	inPkgInit         bool
+	hasLoop           bool
+	cost              int
+	breakStack        []StrID
+	labelBreak        map[StrID]StrID
+	fallthroughTarget StrID
+	synthLabelSeq     int
+	rangeFuncDepth    int // >0 when inside a range-over-func yield closure
+	rangeFuncLoopNest int // nested for loops inside a range-over-func yield closure
+	rfDidRetField     int32
+	rfRetValField     int32
+	rfRetTid          TypeID
+	rfOuterSig        *types2.Signature
 }

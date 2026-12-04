@@ -94,11 +94,19 @@ func LowerUnit(
 		lf.ResumeFunc = resumeFn
 		lf.SpawnFunc = spawnFn
 
-		// Keep original function for any direct non-async reference ONLY if it was
-		// spawned (not MaySuspend); otherwise replace with $alloc/$resume/$spawn.
+		// Keep original function for any direct non-async reference (cross-package
+		// calls or interface vtables!). Spawned-only functions keep their body;
+		// MaySuspend functions emit a thin synchronous bridge F -> F$alloc +
+		// __llgo2_coro_run_sync(F$resume, frame) -> frame.result.
 		if !analysis.IsAsync(fn.Name) {
 			rewriteGoSpawns(fn, lowered)
 			out = append(out, fn)
+		} else {
+			syncFn := buildSyncWrapperFunc(fn, pkg, lf)
+			if err := mir.Verify(syncFn); err != nil {
+				return nil, nil, analysis, fmt.Errorf("mir/coro: verify sync wrapper %s: %w\n%s", syncFn.Name, err, syncFn.Format())
+			}
+			out = append(out, syncFn)
 		}
 		out = append(out, allocFn, resumeFn, spawnFn)
 	}
@@ -176,6 +184,38 @@ func buildSpawnFunc(orig *mir.Func, pkg *hir.Package, lf *LoweredFunc) *mir.Func
 	return f
 }
 
+// buildSyncWrapperFunc generates a synchronous entry point under the original
+// Go symbol name `F(params...) Result` so cross-package callers and interface
+// vtables can invoke an async-lowered function seamlessly via
+// `frame := F$alloc(params...); __llgo2_coro_run_sync(F$resume, frame); return frame.result`.
+func buildSyncWrapperFunc(orig *mir.Func, pkg *hir.Package, lf *LoweredFunc) *mir.Func {
+	fl := lf.Layout
+	f := mir.NewFunc(lf.OrigName, orig.Target)
+	curMem := mir.ValueID(0)
+
+	allocArgs := make([]mir.ValueID, 0, len(lf.ParamTypes)+1)
+	for pi, pt := range lf.ParamTypes {
+		pv := f.Emit(0, mir.OpParam, pt, int64(pi), fmt.Sprintf("p%d", pi), 0, 0)
+		allocArgs = append(allocArgs, pv)
+	}
+	allocArgs = append(allocArgs, curMem)
+	framePtr := f.Emit(0, mir.OpCall, fl.PtrTypeID, 0, lf.AllocName, 0, 0, allocArgs...)
+	curMem = framePtr
+
+	nilEnv := f.Emit(0, mir.OpConstNil, 0, 0, "", 0, 0)
+	resumeRef := f.Emit(0, mir.OpMakeClosure, 0, 0, lf.ResumeName, 0, 0, nilEnv)
+	curMem = f.Emit(0, mir.OpForeignCall, 0, 0, "__llgo2_coro_run_sync", mir.FlagNonBlocking, 0, resumeRef, framePtr, curMem)
+
+	if fl.ResultFieldIdx >= 0 && lf.ResultType != 0 {
+		resPtr := f.Emit(0, mir.OpFieldAddr, fl.StructTypeID, int64(fl.ResultFieldIdx), ".result", 0, 0, framePtr)
+		resVal := f.Emit(0, mir.OpLoad, lf.ResultType, 0, "", 0, 0, resPtr, curMem)
+		f.SetReturn(0, resVal, curMem)
+		return f
+	}
+	f.SetReturn(0, mir.NoValue, curMem)
+	return f
+}
+
 type pendingResumePhi struct {
 	origVid mir.ValueID
 	newVid  mir.ValueID
@@ -212,6 +252,12 @@ func buildResumeFunc(
 	allocAddr := make(map[mir.ValueID]mir.ValueID, len(fl.AllocSlotField))
 	for origAlloc, fidx := range fl.AllocSlotField {
 		allocAddr[origAlloc] = rf.Emit(0, mir.OpFieldAddr, fl.StructTypeID, int64(fidx), "", 0, 0, frameParam)
+	}
+	paramAddr := make(map[int]mir.ValueID, len(fl.ParamFieldIdx))
+	for pi, fidx := range fl.ParamFieldIdx {
+		if fidx >= 0 {
+			paramAddr[pi] = rf.Emit(0, mir.OpFieldAddr, fl.StructTypeID, int64(fidx), "", 0, 0, frameParam)
+		}
 	}
 	spillAddr := make(map[mir.ValueID]mir.ValueID, len(fl.SpillField))
 	for origVal, fidx := range fl.SpillField {
@@ -254,15 +300,23 @@ func buildResumeFunc(
 			return addr, curMem
 		}
 		ov := &orig.Values[origVid]
-		// Re-materialize pure constants and link-time global addresses locally so they always dominate.
+		// Re-materialize pure constants, link-time global addresses, and frame-saved
+		// parameters (needed when an escaping/captured parameter is stored into an
+		// OpHeapAlloc box inside $resume).
 		switch ov.Op {
 		case mir.OpConstInt, mir.OpConstFloat, mir.OpConstBool, mir.OpConstString, mir.OpConstNil, mir.OpGlobalAddr:
 			c := rf.Emit(curBlk, ov.Op, ov.Type, ov.AuxInt, ov.AuxSym, ov.Flags, ov.Line)
 			return c, curMem
+		case mir.OpParam:
+			if pAddr, ok := paramAddr[int(ov.AuxInt)]; ok {
+				ld := rf.Emit(curBlk, mir.OpLoad, ov.Type, 0, "", 0, ov.Line, pAddr, curMem)
+				return ld, curMem
+			}
 		}
 		// If value has a spill slot and wasn't defined in this post-suspend segment, reload it!
 		if sAddr, hasSpill := spillAddr[origVid]; hasSpill && valSeg[origVid] != segID {
-			ld := rf.Emit(curBlk, mir.OpLoad, ov.Type, 0, "", 0, ov.Line, sAddr, curMem)
+			spillTy := fl.Fields[fl.SpillField[origVid]].Type
+			ld := rf.Emit(curBlk, mir.OpLoad, spillTy, 0, "", 0, ov.Line, sAddr, curMem)
 			return ld, curMem
 		}
 		if valMap[origVid] != mir.NoValue {
@@ -290,8 +344,13 @@ func buildResumeFunc(
 				continue
 			case mir.OpStore:
 				args := orig.ValueArgs(vid)
+				// Only skip the entry store of OpParam into a promoted OpAlloc slot
+				// (already initialized by $alloc). Escaping OpHeapAlloc parameter boxes
+				// MUST still be initialized from frame.param_i inside $resume!
 				if len(args) >= 2 && int(args[1]) < len(orig.Values) && orig.Values[args[1]].Op == mir.OpParam {
-					continue
+					if _, promoted := fl.AllocSlotField[args[0]]; promoted {
+						continue
+					}
 				}
 			case mir.OpPhi:
 				if (ov.Flags & mir.FlagIsMem) != 0 {

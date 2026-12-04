@@ -230,6 +230,25 @@ func substType(t types2.Type, m map[*types2.TypeParam]types2.Type) types2.Type {
 			return x
 		}
 		return types2.NewSignatureType(recv, nil, nil, pTup, rTup, x.Variadic())
+	case *types2.Struct:
+		changed := false
+		fields := make([]*types2.Var, x.NumFields())
+		tags := make([]string, x.NumFields())
+		for i := 0; i < x.NumFields(); i++ {
+			f := x.Field(i)
+			tags[i] = x.Tag(i)
+			nt := substType(f.Type(), m)
+			if nt != f.Type() {
+				changed = true
+				fields[i] = types2.NewField(f.Pos(), f.Pkg(), f.Name(), nt, f.Embedded())
+			} else {
+				fields[i] = f
+			}
+		}
+		if !changed {
+			return x
+		}
+		return types2.NewStruct(fields, tags)
 	case *types2.Named:
 		ta := x.TypeArgs()
 		if ta != nil && ta.Len() > 0 {
@@ -340,13 +359,17 @@ func (b *builder) instantiateGenericFunc(origFn *types2.Func, fd *syntax.FuncDec
 		}
 		for i := 0; i < origSig.Results().Len(); i++ {
 			rv := origSig.Results().At(i)
-			if rv.Name() != "" && rv.Name() != "_" {
+			if rv.Name() != "" {
 				idx := fb.addLocal(rv, false)
+				fb.body.Locals[idx].IsResult = true
 				fb.namedResults = append(fb.namedResults, idx)
 			}
 		}
 	}
-	if fd != nil && fd.Body != nil {
+	if origFn.Pkg() != nil && origFn.Pkg().Path() == "internal/abi" && origFn.Name() == "EscapeNonString" {
+		// Go 1.24+ compiler escape-analysis intrinsic; llgo2 stacks do not move,
+		// so EscapeNonString[T] is a no-op (replaces GOROOT's panic("intrinsic")).
+	} else if fd != nil && fd.Body != nil {
 		fb.body.Stmts = fb.lowerStmts(fd.Body.List)
 	}
 	b.cp = savedCP

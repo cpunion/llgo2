@@ -40,7 +40,7 @@ func BuildFunc(pkg *hir.Package, fsum *hir.FuncSummary, body *hir.FuncBody, spec
 			if sz <= 0 {
 				sz = 8
 			}
-			slot = fn.Emit(0, OpHeapAlloc, lv.Type, sz, pkg.Str(lv.Name), FlagEscapes, 0, mb.curMem)
+			slot = fn.Emit(0, OpHeapAlloc, lv.Type, sz, pkg.Str(lv.Name), 0, 0, mb.curMem)
 			mb.curMem = slot
 		} else {
 			slot = fn.Emit(0, OpAlloc, lv.Type, 0, pkg.Str(lv.Name), 0, 0, mb.curMem)
@@ -135,6 +135,11 @@ type edgeMem struct {
 	mem ValueID
 }
 
+type openDefer struct {
+	expr       hir.Expr
+	activeSlot ValueID
+}
+
 type mirBuilder struct {
 	pkg           *hir.Package
 	fsum          *hir.FuncSummary
@@ -145,7 +150,7 @@ type mirBuilder struct {
 	curMem        ValueID
 	localSlot     []ValueID
 	loops         []*loopCtx
-	defers        []hir.Expr // Open-coded LIFO defer stack (evaluated at return / panic unwind)
+	defers        []openDefer // Open-coded LIFO defer stack guarded by per-defer active flags
 	hasPanicFrame bool
 	labelBlocks   map[hir.StrID]BlockID
 }
@@ -180,7 +185,33 @@ func (mb *mirBuilder) preRegisterLabels(stmts []hir.Stmt) {
 func (mb *mirBuilder) emitOpenDefers() {
 	for i := len(mb.defers) - 1; i >= 0; i-- {
 		d := mb.defers[i]
-		mb.lowerExpr(&d)
+		preBlk := mb.curBlock
+		preMem := mb.curMem
+		flag := mb.fn.Emit(preBlk, OpLoad, 0, 0, "", FlagVolatile, d.expr.Line, d.activeSlot, preMem)
+		zero := mb.fn.Emit(preBlk, OpConstInt, 0, 0, "", 0, d.expr.Line)
+		active := mb.fn.Emit(preBlk, OpCmpNeq, 0, 0, "", 0, d.expr.Line, flag, zero)
+		runBlk := mb.fn.NewBlock("defer.run")
+		nextBlk := mb.fn.NewBlock("defer.next")
+		mb.fn.SetBranch(preBlk, active, runBlk, nextBlk)
+
+		mb.curBlock = runBlk
+		clearZero := mb.fn.Emit(runBlk, OpConstInt, 0, 0, "", 0, d.expr.Line)
+		mb.curMem = mb.fn.Emit(runBlk, OpStore, 0, 0, "", 0, d.expr.Line, d.activeSlot, clearZero, preMem)
+		mb.lowerExpr(&d.expr)
+		runExitBlk := mb.curBlock
+		runExitMem := mb.curMem
+		runReached := false
+		if mb.fn.Blocks[runExitBlk].Term == TermInvalid {
+			mb.fn.SetJump(runExitBlk, nextBlk)
+			runReached = true
+		}
+
+		mb.curBlock = nextBlk
+		if runReached {
+			mb.curMem = mb.fn.Emit(nextBlk, OpPhi, 0, 0, "", FlagIsMem, d.expr.Line, preMem, runExitMem)
+		} else {
+			mb.curMem = preMem
+		}
 	}
 }
 
@@ -229,11 +260,15 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 		case hir.StmtAssign:
 			if int(s.LocalIdx) >= 0 && int(s.LocalIdx) < len(mb.localSlot) {
 				if s.Expr.Kind == hir.ExprInvalid {
-					// Zero-initialized by OpAlloc / zero constant store.
-					if mb.isScalarType(mb.body.Locals[s.LocalIdx].Type) {
-						val := mb.fn.Emit(mb.curBlock, OpConstInt, mb.body.Locals[s.LocalIdx].Type, 0, "", 0, s.Line)
-						mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, s.Line, mb.localSlot[s.LocalIdx], val, mb.curMem)
+					// Always store zero value (handles `var x T` re-entered in loops!).
+					lt := mb.body.Locals[s.LocalIdx].Type
+					var val ValueID
+					if mb.isScalarType(lt) {
+						val = mb.fn.Emit(mb.curBlock, OpConstInt, lt, 0, "", 0, s.Line)
+					} else {
+						val = mb.fn.Emit(mb.curBlock, OpConstNil, lt, 0, "", 0, s.Line)
 					}
+					mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, s.Line, mb.localSlot[s.LocalIdx], val, mb.curMem)
 				} else {
 					val := mb.lowerExpr(&s.Expr)
 					mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, s.Line, mb.localSlot[s.LocalIdx], val, mb.curMem)
@@ -411,8 +446,12 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 			}
 
 		case hir.StmtDefer:
-			// Open-coded LIFO defer for M2 (executed in reverse order before every return).
-			mb.defers = append(mb.defers, s.Expr)
+			// Open-coded LIFO defer guarded by a zero-initialized entry active slot
+			// so unreached or conditional defers never fire on early return / panic.
+			slot := mb.fn.Emit(0, OpAlloc, 0, 0, fmt.Sprintf(".defer_%d", len(mb.defers)), 0, s.Line, 0)
+			one := mb.fn.Emit(mb.curBlock, OpConstInt, 0, 1, "", 0, s.Line)
+			mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", FlagVolatile, s.Line, slot, one, mb.curMem)
+			mb.defers = append(mb.defers, openDefer{expr: s.Expr, activeSlot: slot})
 
 		case hir.StmtChanSend:
 			ch := mb.lowerExpr(&s.Target)

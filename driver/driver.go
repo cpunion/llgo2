@@ -367,6 +367,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			if reader.Pkg.PkgKind == directive.PkgLinkExtern && reader.Pkg.PkgArg != "" {
 				out.extraLinkFlags = append(out.extraLinkFlags, strings.Fields(reader.Pkg.PkgArg)...)
 			}
+			if req.Target.GOOS == "darwin" {
+				out.extraLinkFlags = append(out.extraLinkFlags, extractDarwinFrameworks(pf.Sources)...)
+			}
 			outs[idx] = out
 			return nil
 		}
@@ -472,6 +475,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		out.extraLinkFlags = append(out.extraLinkFlags, cgoFlagsByPath[pf.ImportPath]...)
 		if reader.Pkg.PkgKind == directive.PkgLinkExtern && reader.Pkg.PkgArg != "" {
 			out.extraLinkFlags = append(out.extraLinkFlags, strings.Fields(reader.Pkg.PkgArg)...)
+		}
+		if req.Target.GOOS == "darwin" {
+			out.extraLinkFlags = append(out.extraLinkFlags, extractDarwinFrameworks(pf.Sources)...)
 		}
 		outs[idx] = out
 		return nil
@@ -1055,4 +1061,37 @@ entry:
 		return "", err
 	}
 	return p, nil
+}
+
+// extractDarwinFrameworks scans Go source files for //go:cgo_import_dynamic
+// directives referencing macOS system frameworks and returns deduplicated
+// `-framework <Name>` linker flags (e.g. CoreFoundation, Security for crypto/x509).
+func extractDarwinFrameworks(sources []frontend.SourceFile) []string {
+	seen := make(map[string]bool)
+	var flags []string
+	const marker = ".framework/"
+	for _, sf := range sources {
+		if !strings.Contains(sf.Src, "cgo_import_dynamic") || !strings.Contains(sf.Src, marker) {
+			continue
+		}
+		for _, line := range strings.Split(sf.Src, "\n") {
+			if !strings.Contains(line, "cgo_import_dynamic") {
+				continue
+			}
+			idx := strings.Index(line, marker)
+			if idx <= 0 {
+				continue
+			}
+			slash := strings.LastIndexByte(line[:idx], '/')
+			if slash < 0 || slash+1 >= idx {
+				continue
+			}
+			fw := line[slash+1 : idx]
+			if fw != "" && !seen[fw] {
+				seen[fw] = true
+				flags = append(flags, "-framework", fw)
+			}
+		}
+	}
+	return flags
 }

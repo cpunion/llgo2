@@ -158,7 +158,7 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		if mb.typeKind(e.Type) == hir.TypeChan {
 			elemTid := mb.pkg.Types[e.Type].Elem
 			elemSz := mb.typeSize(elemTid)
-			if elemSz <= 0 {
+			if elemTid == 0 && elemSz <= 0 {
 				elemSz = 8
 			}
 			var capVal ValueID
@@ -272,7 +272,7 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 	case hir.ExprCallClosure:
 		args := make([]ValueID, 0, len(e.Args)+1)
 		for i := range e.Args {
-			args = append(args, mb.lowerExpr(&e.Args[i]))
+			args = mb.appendCallArg(args, &e.Args[i], e.Line)
 		}
 		args = append(args, mb.curMem)
 		sigTid := int64(e.Args[0].Type)
@@ -285,7 +285,7 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 	case hir.ExprIfaceCall:
 		args := make([]ValueID, 0, len(e.Args)+1)
 		for i := range e.Args {
-			args = append(args, mb.lowerExpr(&e.Args[i]))
+			args = mb.appendCallArg(args, &e.Args[i], e.Line)
 		}
 		args = append(args, mb.curMem)
 		res := mb.fn.Emit(mb.curBlock, OpIfaceInvoke, e.Type, int64(e.FieldIdx), mb.pkg.Str(e.StrVal), 0, e.Line, args...)
@@ -486,22 +486,21 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		return mb.fn.Emit(mb.curBlock, mapMirBinOp(e.Op), e.Type, 0, "", 0, e.Line, lhs, rhs)
 	case hir.ExprUnary:
 		x := mb.lowerExpr(&e.Args[0])
-		if e.Op == hir.BinNot {
+		switch e.Op {
+		case hir.BinNot:
 			return mb.fn.Emit(mb.curBlock, OpNot, e.Type, 0, "", 0, e.Line, x)
+		case hir.BinAdd:
+			return x
+		case hir.BinXor:
+			allOnes := mb.fn.Emit(mb.curBlock, OpConstInt, e.Type, -1, "", 0, e.Line)
+			return mb.fn.Emit(mb.curBlock, OpBitXor, e.Type, 0, "", 0, e.Line, x, allOnes)
+		default:
+			return mb.fn.Emit(mb.curBlock, OpNeg, e.Type, 0, "", 0, e.Line, x)
 		}
-		return mb.fn.Emit(mb.curBlock, OpNeg, e.Type, 0, "", 0, e.Line, x)
 	case hir.ExprCall, hir.ExprForeignCall, hir.ExprBuiltin, hir.ExprExtCall:
 		args := make([]ValueID, 0, len(e.Args)+1)
-		if len(e.Args) == 1 && int(e.Args[0].Type) < len(mb.pkg.Types) && mb.pkg.Types[e.Args[0].Type].Kind == hir.TypeTuple {
-			tupFields := mb.pkg.Types[e.Args[0].Type].Fields
-			tupVal := mb.lowerExpr(&e.Args[0])
-			for fi, tf := range tupFields {
-				args = append(args, mb.fn.Emit(mb.curBlock, OpExtractTuple, tf.Type, int64(fi), "", 0, e.Line, tupVal))
-			}
-		} else {
-			for i := range e.Args {
-				args = append(args, mb.lowerExpr(&e.Args[i]))
-			}
+		for i := range e.Args {
+			args = mb.appendCallArg(args, &e.Args[i], e.Line)
 		}
 		args = append(args, mb.curMem)
 
@@ -732,6 +731,18 @@ func (mb *mirBuilder) lowerShortCircuit(e *hir.Expr) ValueID {
 	mb.curBlock = mergeBlk
 	mb.curMem = mb.fn.Emit(mergeBlk, OpPhi, 0, 0, "mem", FlagIsMem, e.Line, lhsMem, rhsMem)
 	return mb.fn.Emit(mergeBlk, OpPhi, e.Type, 0, "", 0, e.Line, lhs, rhs)
+}
+
+func (mb *mirBuilder) appendCallArg(args []ValueID, arg *hir.Expr, line uint32) []ValueID {
+	if int(arg.Type) < len(mb.pkg.Types) && mb.pkg.Types[arg.Type].Kind == hir.TypeTuple {
+		tupFields := mb.pkg.Types[arg.Type].Fields
+		tupVal := mb.lowerExpr(arg)
+		for fi, tf := range tupFields {
+			args = append(args, mb.fn.Emit(mb.curBlock, OpExtractTuple, tf.Type, int64(fi), "", 0, line, tupVal))
+		}
+		return args
+	}
+	return append(args, mb.lowerExpr(arg))
 }
 
 func (mb *mirBuilder) typeKind(tid hir.TypeID) hir.TypeKind {

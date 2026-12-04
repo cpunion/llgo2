@@ -52,7 +52,71 @@ var verboseFlag bool
 // Verbose reports whether the -v flag is set.
 func Verbose() bool { return verboseFlag }
 
-func (t *T) Name() string     { return t.name }
+// Short reports whether the -test.short flag is set.
+func Short() bool { return false }
+
+// Testing reports whether the current code is being run in a test.
+func Testing() bool { return true }
+
+// AllocsPerRun runs f once to warm up, then runs times, and returns 0 (stub).
+func AllocsPerRun(runs int, f func()) float64 {
+	f()
+	for i := 0; i < runs; i++ {
+		f()
+	}
+	return 0
+}
+
+// PB is used by B.RunParallel.
+type PB struct {
+	remaining int
+}
+
+func (pb *PB) Next() bool {
+	if pb.remaining <= 0 {
+		return false
+	}
+	pb.remaining--
+	return true
+}
+
+// B is a type passed to Benchmark functions to manage benchmark timing.
+type B struct {
+	T
+	N         int
+	loopCount int
+}
+
+func (b *B) ResetTimer()                     {}
+func (b *B) StartTimer()                     {}
+func (b *B) StopTimer()                      {}
+func (b *B) ReportAllocs()                   {}
+func (b *B) SetBytes(n int64)                {}
+func (b *B) ReportMetric(n float64, unit string) {}
+func (b *B) SetParallelism(p int)            {}
+func (b *B) Loop() bool {
+	if b.loopCount >= b.N {
+		return false
+	}
+	b.loopCount++
+	return true
+}
+func (b *B) Run(name string, f func(b *B)) bool {
+	sub := &B{T: T{name: b.name + "/" + name}, N: 1}
+	f(sub)
+	return !sub.failed
+}
+func (b *B) RunParallel(body func(*PB)) {
+	pb := &PB{remaining: b.N}
+	if pb.remaining <= 0 {
+		pb.remaining = 1
+	}
+	body(pb)
+}
+
+func (t *T) Parallel()                     {}
+func (t *T) Deadline() (time.Time, bool)   { return time.Time{}, false }
+func (t *T) Name() string                  { return t.name }
 func (t *T) Helper()          {}
 func (t *T) Fail()            { t.failed = true }
 func (t *T) Failed() bool     { return t.failed }

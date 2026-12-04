@@ -288,6 +288,7 @@ const (
 	FlagVariadicC                           // C ABI variadic call
 	FlagInLoop                              // Instruction resides inside a loop SCC
 	FlagIsMem                               // Value represents a memory token
+	FlagVolatile                            // Volatile load/store (e.g. defer active flag across setjmp/longjmp)
 )
 
 // TermKind identifies how a basic block transfers control.

@@ -8,15 +8,18 @@ const Compiler = "llgo2"
 
 func GC() { gcCollect() }
 
-func Gosched() { rtYield() }
+func Gosched() {
+	rtYield()
+	rtGosched()
+}
 
 func Goexit() { panic("runtime.Goexit") }
 
 func GOMAXPROCS(n int) int {
 	if n < 1 {
-		return 1
+		return int(rtSetGomaxprocs(0))
 	}
-	return n
+	return int(rtSetGomaxprocs(int64(n)))
 }
 
 func NumCPU() int { return 1 }
@@ -69,6 +72,10 @@ func CallersFrames(callers []uintptr) *Frames {
 	return &Frames{}
 }
 
+func Stack(buf []byte, all bool) int {
+	return 0
+}
+
 func SetFinalizer(obj any, finalizer any) {}
 
 type Cleanup struct{}
@@ -103,6 +110,27 @@ func runtimeRand() uint64 {
 
 //go:linkname runtimeBootstrapRand runtime.bootstrapRand
 func runtimeBootstrapRand() uint64 { return runtimeRand() }
+
+//go:linkname runtimeRandn runtime.randn
+func runtimeRandn(n uint32) uint32 {
+	return uint32((uint64(uint32(runtimeRand())) * uint64(n)) >> 32)
+}
+
+type Error interface {
+	error
+	RuntimeError()
+}
+
+type errorString string
+
+func (e errorString) RuntimeError() {}
+func (e errorString) Error() string { return "runtime error: " + string(e) }
+
+//go:linkname overflowError runtime.overflowError
+var overflowError = error(errorString("integer overflow"))
+
+//go:linkname divideError runtime.divideError
+var divideError = error(errorString("integer divide by zero"))
 
 var staticUint64s [256]uint64
 

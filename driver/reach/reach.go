@@ -320,7 +320,16 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 			}
 		case hir.ExprMakeIface:
 			idx := int(e.IntVal)
-			if idx >= 0 && idx < len(r.Pkg.VTables) {
+			if idx == -3 {
+				// Non-empty interface narrowing (e.g. net.Conn -> io.Reader) looks up
+				// methods in concrete runtime method tables at runtime.
+				if !rep.UsesDynamicIfaceAssert {
+					rep.UsesDynamicIfaceAssert = true
+					for _, vr := range seenVTs {
+						enqueueAllVTMethods(vr)
+					}
+				}
+			} else if idx >= 0 && idx < len(r.Pkg.VTables) {
 				vr := vtRef{pkg: pkgPath, idx: idx}
 				if !vtSeenMap[vr] {
 					vtSeenMap[vr] = true
@@ -339,9 +348,9 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 				}
 			}
 		case hir.ExprTypeAssert:
-			// Non-empty interface type assertion inspects runtime method tables.
-			if int(e.Type) < len(r.Pkg.Types) && r.Pkg.Types[e.Type].Kind == hir.TypeInterface {
-				if e.StrVal != 0 && r.Pkg.Str(e.StrVal) != "" {
+			// Non-empty interface type assertion (IntVal == -1) inspects runtime method tables.
+			if e.IntVal == -1 {
+				if !rep.UsesDynamicIfaceAssert {
 					rep.UsesDynamicIfaceAssert = true
 					for _, vr := range seenVTs {
 						enqueueAllVTMethods(vr)

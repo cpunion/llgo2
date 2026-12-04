@@ -99,8 +99,10 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 	if data, err := os.ReadFile(goModSrc); err == nil {
 		_ = os.WriteFile(filepath.Join(workDir, "go.mod"), data, 0o644)
 	} else {
-		_ = os.WriteFile(filepath.Join(workDir, "go.mod"), []byte("module llgo2test\n\ngo 1.24\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(workDir, "go.mod"), []byte("module llgo2test\n\ngo 1.27\n"), 0o644)
 	}
+
+	filterLoader := NewLoader(&ModuleInfo{RootDir: workDir}, req.GOROOT, req.Target, nil)
 
 	var testNames []string
 	for _, ent := range entries {
@@ -108,13 +110,21 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 		if ent.IsDir() || !strings.HasSuffix(name, ".go") {
 			continue
 		}
+		if strings.HasSuffix(name, "_test.go") {
+			if !filterLoader.matchFilenameOSArch(strings.TrimSuffix(name, "_test.go") + ".go") {
+				continue
+			}
+		} else if !filterLoader.matchFilenameOSArch(name) {
+			continue
+		}
 		raw, err := os.ReadFile(filepath.Join(req.PkgDir, name))
 		if err != nil {
 			return nil, err
 		}
-		// Copy non-Go embedded assets too if present, and rewrite package clause
-		// to `package main` so white-box tests can invoke unexported symbols directly.
 		src := string(raw)
+		if !filterLoader.matchBuildConstraint(src) {
+			continue
+		}
 		if strings.HasSuffix(name, "_test.go") {
 			discovered, err := discoverTestFuncs(name, src)
 			if err != nil {

@@ -201,7 +201,11 @@ func BuildFrameLayout(fn *mir.Func, pkg *hir.Package, analysis *Analysis, paramT
 			continue
 		}
 		id := vid
-		addField(fmt.Sprintf("spill_v%d", id), v.Type, func(fidx int32) {
+		spillTid := v.Type
+		if v.Op == mir.OpHeapAlloc || v.Op == mir.OpFieldAddr || v.Op == mir.OpSliceElemAddr {
+			spillTid = ensureBasicType(pkg, hir.TypeUnsafePtr, fn.Target.PointerSize, fn.Target.PointerSize)
+		}
+		addField(fmt.Sprintf("spill_v%d", id), spillTid, func(fidx int32) {
 			fl.SpillField[id] = fidx
 		})
 	}

@@ -98,9 +98,7 @@ func NewLoader(mod *ModuleInfo, goroot string, spec *target.Spec, overlay map[st
 	tags[spec.GOARCH] = true
 	tags["llgo"] = true
 	tags["llgo2"] = true
-	if !plan9asm.ArchSupported(spec.GOARCH) {
-		tags["purego"] = true
-	}
+	tags["purego"] = true
 	tags["math_big_pure_go"] = true
 	if spec.GOOS == "darwin" || spec.GOOS == "linux" || spec.GOOS == "freebsd" {
 		tags["unix"] = true
@@ -204,6 +202,10 @@ func (l *Loader) resolveDir(impPath string) (dir string, isStd bool, err error) 
 		if st, err := os.Stat(cand); err == nil && st.IsDir() {
 			return cand, true, nil
 		}
+		vcand := filepath.Join(l.GOROOT, "src", "vendor", filepath.FromSlash(impPath))
+		if st, err := os.Stat(vcand); err == nil && st.IsDir() {
+			return vcand, true, nil
+		}
 	}
 	return "", false, fmt.Errorf("driver: cannot resolve package %q (mod=%s, goroot=%s)", impPath, l.Mod.Module, l.GOROOT)
 }
@@ -221,6 +223,10 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 	dir, isStd, err := l.resolveDir(impPath)
 	if err != nil {
 		return nil, err
+	}
+	pkgGoVer := l.Mod.GoVersion
+	if isStd {
+		pkgGoVer = l.stdGoVersion()
 	}
 	// Fast path: when no overlays target dir and directory mtime matches cached
 	// scan entry, skip os.ReadDir, build-tag checks, and AST import parsing!
@@ -240,7 +246,7 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 					ImportPath: impPath,
 					Dir:        dir,
 					IsStd:      isStd,
-					GoVersion:  l.Mod.GoVersion,
+					GoVersion:  pkgGoVer,
 					Imports:    append([]string(nil), ce.Imports...),
 				}
 				allOK := true
@@ -308,7 +314,7 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 		ImportPath: impPath,
 		Dir:        dir,
 		IsStd:      isStd,
-		GoVersion:  l.Mod.GoVersion,
+		GoVersion:  pkgGoVer,
 	}
 	impSet := make(map[string]bool)
 	for _, name := range goNames {
@@ -431,6 +437,18 @@ func (l *Loader) matchFilenameOSArch(name string) bool {
 		return last == l.Target.GOARCH
 	}
 	return true
+}
+
+func (l *Loader) stdGoVersion() string {
+	if l.GOROOT != "" {
+		if data, err := os.ReadFile(filepath.Join(l.GOROOT, "VERSION")); err == nil {
+			line := strings.TrimSpace(strings.SplitN(string(data), "\n", 2)[0])
+			if strings.HasPrefix(line, "go") {
+				return normalizeGoVer(line)
+			}
+		}
+	}
+	return "go1.27"
 }
 
 var knownOS = map[string]bool{

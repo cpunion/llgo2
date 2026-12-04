@@ -57,6 +57,15 @@ func rtSemaAcquire(addr *uint32)
 //go:linkname rtSemaRelease C.__llgo2_sema_release
 func rtSemaRelease(addr *uint32)
 
+//go:linkname rtGosched C.__llgo2_gosched
+func rtGosched() int32
+
+//go:linkname rtSchedEnsureBG C.__llgo2_sched_ensure_bg
+func rtSchedEnsureBG()
+
+//go:linkname rtSetGomaxprocs C.__llgo2_set_gomaxprocs
+func rtSetGomaxprocs(n int64) int64
+
 //go:linkname rtNanotime C.__llgo2_nanotime
 func rtNanotime() int64
 
@@ -107,3 +116,6 @@ func rtReflectResolveOff(base unsafe.Pointer, off int32) unsafe.Pointer
 
 //go:linkname rtTypeHash C.__llgo2_type_hash
 func rtTypeHash(t, p unsafe.Pointer, seed uintptr) uintptr
+
+//go:linkname rtSchedDone C.__llgo2_sched_done
+func rtSchedDone() int32

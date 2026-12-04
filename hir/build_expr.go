@@ -96,8 +96,11 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 				if fn, ok := sel.Obj().(*types2.Func); ok {
 					baseT := fb.resolveType(fb.b.cp.Info.Types[x.X].Type)
 					recvExpr := base
+					recvT := baseT
 					if len(sel.Index()) > 1 {
-						recvExpr = fb.walkFieldChain(base, baseT, sel.Index()[:len(sel.Index())-1], line)
+						prefix := sel.Index()[:len(sel.Index())-1]
+						recvExpr = fb.walkFieldChain(base, baseT, prefix, line)
+						recvT = walkFieldChainType(baseT, prefix)
 					}
 					if sig, ok := fn.Type().(*types2.Signature); ok && sig.Recv() != nil {
 						wantPtr := false
@@ -105,12 +108,13 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 							wantPtr = true
 						}
 						if wantPtr && fb.b.pkg.Types[recvExpr.Type].Kind != TypePointer {
+							fb.markAddrEscapes(recvExpr)
 							recvExpr = Expr{Kind: ExprAddr, Type: fb.b.internPointerTo(recvExpr.Type), Args: []Expr{recvExpr}, Line: line}
 						} else if !wantPtr && fb.b.pkg.Types[recvExpr.Type].Kind == TypePointer {
 							recvExpr = Expr{Kind: ExprDeref, Type: fb.b.pkg.Types[recvExpr.Type].Elem, Args: []Expr{recvExpr}, Line: line}
 						}
 					}
-					thunkFID, envStructTid := fb.b.getOrCreateBoundMethodThunk(fn, recvExpr.Type)
+					thunkFID, envStructTid := fb.b.getOrCreateBoundMethodThunk(fn, recvT, recvExpr.Type)
 					return Expr{
 						Kind:     ExprClosure,
 						Type:     tid,
@@ -149,6 +153,18 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 					}
 				}
 			}
+			if x.Op == syntax.AndNot {
+				return Expr{
+					Kind: ExprBinary,
+					Type: tid,
+					Op:   BinAnd,
+					Args: []Expr{
+						lhs,
+						{Kind: ExprUnary, Type: rhs.Type, Op: BinXor, Args: []Expr{rhs}, Line: line},
+					},
+					Line: line,
+				}
+			}
 			return Expr{
 				Kind: ExprBinary,
 				Type: tid,
@@ -159,7 +175,9 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 		}
 		switch x.Op {
 		case syntax.And: // &x
-			return Expr{Kind: ExprAddr, Type: tid, Args: []Expr{fb.lowerExpr(x.X)}, Line: line}
+			inner := fb.lowerExpr(x.X)
+			fb.markAddrEscapes(inner)
+			return Expr{Kind: ExprAddr, Type: tid, Args: []Expr{inner}, Line: line}
 		case syntax.Mul: // *p
 			return Expr{Kind: ExprDeref, Type: tid, Args: []Expr{fb.lowerExpr(x.X)}, Line: line}
 		case syntax.Recv: // <-ch
@@ -281,6 +299,9 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 
 	case *syntax.SliceExpr:
 		base := fb.lowerExpr(x.X)
+		if int(base.Type) < len(fb.b.pkg.Types) && fb.b.pkg.Types[base.Type].Kind == TypeArray {
+			fb.markAddrEscapes(base)
+		}
 		var lo, hi Expr
 		if x.Index[0] != nil {
 			lo = fb.lowerExpr(x.Index[0])
@@ -565,12 +586,46 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 							Line:     line,
 						}
 					}
+					selIndex := sel.Index()
+					// When monomorphizing a generic function whose type parameter is
+					// constrained by an interface (e.g. Point[P]), sel.Obj() points to
+					// the constraint interface method while the substituted recvType is
+					// concrete (*nistec.P256Point): resolve the concrete method directly!
+					if len(fb.typeSubst) > 0 {
+						if sig, ok := fn.Type().(*types2.Signature); ok && sig.Recv() != nil {
+							if _, recvIsIface := sig.Recv().Type().Underlying().(*types2.Interface); recvIsIface {
+								lookupPkg := fn.Pkg()
+								if lookupPkg == nil {
+									lookupPkg = fb.b.cp.Pkg
+								}
+								if obj, idx, _ := types2.LookupFieldOrMethod(recvType, true, lookupPkg, fn.Name()); obj != nil {
+									if cfn, ok := obj.(*types2.Func); ok {
+										fn = cfn
+										selIndex = idx
+									}
+								}
+							}
+						}
+					}
 					recv := fb.lowerExpr(selExpr.X)
-					// Walk embedded struct fields if this is a promoted method (`len(sel.Index()) > 1`).
-					if len(sel.Index()) > 1 {
-						prefix := sel.Index()[:len(sel.Index())-1]
+					// Walk embedded struct fields if this is a promoted method (`len(selIndex) > 1`).
+					if len(selIndex) > 1 {
+						prefix := selIndex[:len(selIndex)-1]
 						recv = fb.walkFieldChain(recv, recvType, prefix, line)
 						recvType = walkFieldChainType(recvType, prefix)
+						// Promoted method from an embedded interface field (e.g. struct { fmt.ScanState }).
+						if iface, isIface := recvType.Underlying().(*types2.Interface); isIface {
+							slotIdx := findInterfaceMethodSlot(iface, fn.Name())
+							fullArgs := append([]Expr{recv}, args...)
+							return Expr{
+								Kind:     ExprIfaceCall,
+								Type:     tid,
+								StrVal:   fb.b.pkg.Intern(fn.Name()),
+								FieldIdx: int32(slotIdx),
+								Args:     fullArgs,
+								Line:     line,
+							}
+						}
 					}
 					sig, _ := fn.Type().(*types2.Signature)
 					// Auto-take address when calling pointer-receiver method on addressable value.
@@ -578,6 +633,7 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 						wantRecvT := fb.resolveType(sig.Recv().Type())
 						if _, wantPtr := wantRecvT.(*types2.Pointer); wantPtr {
 							if _, havePtr := recvType.Underlying().(*types2.Pointer); !havePtr {
+								fb.markAddrEscapes(recv)
 								recv = Expr{Kind: ExprAddr, Type: fb.b.internType(wantRecvT), Args: []Expr{recv}, Line: line}
 							}
 						} else if _, havePtr := recvType.Underlying().(*types2.Pointer); havePtr {
@@ -712,4 +768,31 @@ func (fb *funcBuilder) lowerMinMax(isMax bool, tid TypeID, argNodes []syntax.Exp
 		kind = ExprMax
 	}
 	return Expr{Kind: kind, Type: tid, Args: args, Line: line}
+}
+
+// markAddrEscapes marks the underlying local variable of an addressable
+// expression (&local, &local.field, &local[i], localArr[:]) as potentially
+// escaping to the heap. Non-escaping allocations are promoted back to stack
+// slots by mir/pass/escape.
+func (fb *funcBuilder) markAddrEscapes(e Expr) {
+	switch e.Kind {
+	case ExprLocal:
+		if int(e.LocalIdx) >= 0 && int(e.LocalIdx) < len(fb.body.Locals) {
+			fb.body.Locals[e.LocalIdx].Escapes = true
+		}
+	case ExprField:
+		if len(e.Args) >= 1 {
+			base := e.Args[0]
+			if int(base.Type) < len(fb.b.pkg.Types) && fb.b.pkg.Types[base.Type].Kind != TypePointer {
+				fb.markAddrEscapes(base)
+			}
+		}
+	case ExprIndex:
+		if len(e.Args) >= 1 {
+			base := e.Args[0]
+			if int(base.Type) < len(fb.b.pkg.Types) && fb.b.pkg.Types[base.Type].Kind == TypeArray {
+				fb.markAddrEscapes(base)
+			}
+		}
+	}
 }
