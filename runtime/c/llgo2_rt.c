@@ -8,13 +8,17 @@
 
 #if !defined(__wasm__) && !defined(LLGO2_BAREMETAL)
 #define LLGO2_HAS_PTHREAD 1
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <execinfo.h>
 #include <sys/sysctl.h>
 #endif
+extern char** environ;
 #define LLGO2_TLS _Thread_local
 #else
 #define LLGO2_HAS_PTHREAD 0
@@ -1210,7 +1214,9 @@ bool __llgo2_map_iter_next_str(void* itp, llgo2_string* out_key, void* out_val, 
     return false;
 }
 
-// --- Unified RTTI (%llgo2.rtype, Go 1.27 internal/abi.Type + abi.PtrType binary-compatible!) ---
+// --- Unified RTTI (Go 1.27 internal/abi.*Type + 48-byte llgo2_rtype_meta prefix) ---
+
+#define LLGO2_RTYPE_MAGIC 0x4C4C474F32525459ULL
 
 typedef struct {
     const char* name;
@@ -1218,31 +1224,91 @@ typedef struct {
     void*       fn;
 } llgo2_rmethod;
 
+typedef struct {
+    uint64_t             magic;
+    int64_t              hash;
+    const char*          name;
+    int64_t              name_len;
+    const llgo2_rmethod* methods;
+    int64_t              num_methods;
+} llgo2_rtype_meta;
+
 typedef struct llgo2_rtype {
-    int64_t              size;        // 0:  abi.Type.Size_
-    int64_t              ptrdata;     // 8:  abi.Type.PtrBytes
-    uint32_t             hash32;      // 16: abi.Type.Hash
-    uint8_t              tflag;       // 20: abi.Type.TFlag
-    uint8_t              align;       // 21: abi.Type.Align_
-    uint8_t              field_align; // 22: abi.Type.FieldAlign_
-    uint8_t              kind;        // 23: abi.Type.Kind_ (Go abi.Kind: String=24, Pointer=22, Interface=20, ...)
-    void*                eq_fn;       // 24: abi.Type.Equal.code
-    void*                eq_env;      // 32: abi.Type.Equal.env
-    void*                gcdata;      // 40: abi.Type.GCData
-    int32_t              str_off;     // 48: abi.Type.Str
-    int32_t              ptr_to_this; // 52: abi.Type.PtrToThis
-    struct llgo2_rtype*  elem;        // 56: abi.PtrType.Elem
-    int64_t              hash;        // 64: llgo2 64-bit collision-free hash
-    const char*          name;        // 72: llgo2 type name
-    int64_t              name_len;    // 80: llgo2 type name len
-    const llgo2_rmethod* methods;     // 88: concrete method table
-    int64_t              num_methods; // 96: number of methods
+    int64_t  size;        // 0:  abi.Type.Size_
+    int64_t  ptrdata;     // 8:  abi.Type.PtrBytes
+    uint32_t hash32;      // 16: abi.Type.Hash
+    uint8_t  tflag;       // 20: abi.Type.TFlag
+    uint8_t  align;       // 21: abi.Type.Align_
+    uint8_t  field_align; // 22: abi.Type.FieldAlign_
+    uint8_t  kind;        // 23: abi.Type.Kind_ (low 5 bits = Go abi.Kind)
+    void*    eq_fn;       // 24: abi.Type.Equal.code
+    void*    eq_env;      // 32: abi.Type.Equal.env
+    void*    gcdata;      // 40: abi.Type.GCData
+    int32_t  str_off;     // 48: abi.Type.Str
+    int32_t  ptr_to_this; // 52: abi.Type.PtrToThis
 } llgo2_rtype;
+
+static inline const llgo2_rtype_meta* rtype_get_meta(const llgo2_rtype* rt) {
+    if (!rt) return NULL;
+    const llgo2_rtype_meta* m = ((const llgo2_rtype_meta*)rt) - 1;
+    if (m->magic != LLGO2_RTYPE_MAGIC) return NULL;
+    return m;
+}
 
 typedef struct {
     void* vtable;
     void* data;
 } llgo2_iface;
+
+bool __llgo2_type_equal_sized(void* env_size, const void* a, const void* b) {
+    int64_t sz = (int64_t)(intptr_t)env_size;
+    if (sz <= 0 || a == b) return true;
+    if (!a || !b) return false;
+    return memcmp(a, b, (size_t)sz) == 0;
+}
+
+bool __llgo2_type_equal_str(void* env, const void* a, const void* b) {
+    (void)env;
+    if (a == b) return true;
+    if (!a || !b) return false;
+    const llgo2_string* sa = (const llgo2_string*)a;
+    const llgo2_string* sb = (const llgo2_string*)b;
+    if (sa->len != sb->len) return false;
+    if (sa->len <= 0) return true;
+    return memcmp(sa->data, sb->data, (size_t)sa->len) == 0;
+}
+
+bool __llgo2_iface_eq(void* va, void* da, void* vb, void* db, int64_t a_empty, int64_t b_empty) {
+    if (!va && !vb) return true;
+    if (!va || !vb) return false;
+    const llgo2_rtype* ra = a_empty ? (const llgo2_rtype*)va : *(const llgo2_rtype* const*)va;
+    const llgo2_rtype* rb = b_empty ? (const llgo2_rtype*)vb : *(const llgo2_rtype* const*)vb;
+    // Defensive unwrap in case an empty interface still holds a non-empty vtable pointer.
+    if (ra && !rtype_get_meta(ra)) {
+        const llgo2_rtype* maybe = *(const llgo2_rtype* const*)va;
+        if (maybe && rtype_get_meta(maybe)) ra = maybe;
+    }
+    if (rb && !rtype_get_meta(rb)) {
+        const llgo2_rtype* maybe = *(const llgo2_rtype* const*)vb;
+        if (maybe && rtype_get_meta(maybe)) rb = maybe;
+    }
+    if (!ra || !rb) return ra == rb;
+    if (ra != rb) {
+        if (ra->hash32 != rb->hash32 || ra->kind != rb->kind || ra->size != rb->size) {
+            return false;
+        }
+    }
+    if ((ra->tflag & (1u << 5)) != 0) { // abi.TFlagDirectIface
+        return da == db;
+    }
+    if (da == db) return true;
+    if (!da || !db) return false;
+    if (ra->eq_fn) {
+        typedef bool (*eq_fn_t)(void*, const void*, const void*);
+        return ((eq_fn_t)ra->eq_fn)(ra->eq_env, da, db);
+    }
+    return false;
+}
 
 bool __llgo2_iface_assert(const llgo2_rtype* rt, void* data, const char** req_names, const int64_t* req_lens, int64_t num_req, llgo2_iface* out) {
     if (!rt) return false;
@@ -1251,14 +1317,16 @@ bool __llgo2_iface_assert(const llgo2_rtype* rt, void* data, const char** req_na
         out->data = data;
         return true;
     }
+    const llgo2_rtype_meta* meta = rtype_get_meta(rt);
+    if (!meta) return false;
     void** vt = (void**)calloc((size_t)(num_req + 1), sizeof(void*));
     vt[0] = (void*)rt;
     for (int64_t i = 0; i < num_req; i++) {
         void* found = NULL;
-        for (int64_t j = 0; j < rt->num_methods; j++) {
-            if (rt->methods[j].name_len == req_lens[i] &&
-                memcmp(rt->methods[j].name, req_names[i], (size_t)req_lens[i]) == 0) {
-                found = rt->methods[j].fn;
+        for (int64_t j = 0; j < meta->num_methods; j++) {
+            if (meta->methods[j].name_len == req_lens[i] &&
+                memcmp(meta->methods[j].name, req_names[i], (size_t)req_lens[i]) == 0) {
+                found = meta->methods[j].fn;
                 break;
             }
         }
@@ -1276,7 +1344,7 @@ bool __llgo2_iface_assert(const llgo2_rtype* rt, void* data, const char** req_na
 int64_t __llgo2_rtype_kind(void* vtable) {
     if (!vtable) return 0;
     llgo2_rtype* rt = (llgo2_rtype*)vtable;
-    return (int64_t)rt->kind;
+    return (int64_t)(rt->kind & 0x1Fu);
 }
 
 int64_t __llgo2_rtype_size(void* vtable) {
@@ -1288,9 +1356,9 @@ int64_t __llgo2_rtype_size(void* vtable) {
 llgo2_string __llgo2_rtype_name(void* vtable) {
     llgo2_string empty = { "", 0 };
     if (!vtable) return empty;
-    llgo2_rtype* rt = (llgo2_rtype*)vtable;
-    if (!rt->name) return empty;
-    llgo2_string out = { rt->name, rt->name_len };
+    const llgo2_rtype_meta* meta = rtype_get_meta((const llgo2_rtype*)vtable);
+    if (!meta || !meta->name) return empty;
+    llgo2_string out = { meta->name, meta->name_len };
     return out;
 }
 
@@ -1329,17 +1397,39 @@ void __llgo2_panic_pop(void* raw_frame) {
 }
 
 void __llgo2_panic_throw(void* vtable, void* data) {
+#ifdef __APPLE__
+    if (getenv("LLGO2_TRACE_PANIC")) {
+        void* frames[32];
+        int nf = backtrace(frames, 32);
+        backtrace_symbols_fd(frames, nf, 2);
+    }
+#endif
+    // If the top frame is already unwinding (a defer called panic(r) to re-throw),
+    // skip past it so the panic propagates to the enclosing frame instead of looping.
+    while (tls_panic_top && tls_panic_top->panicking) {
+        tls_panic_top = tls_panic_top->prev;
+    }
     llgo2_panic_frame* f = tls_panic_top;
     if (!f) {
         if (vtable && data) {
+#ifdef __APPLE__
+            if (getenv("LLGO2_TRACE_PANIC")) {
+                void* frames[32];
+                int nf = backtrace(frames, 32);
+                backtrace_symbols_fd(frames, nf, 2);
+            }
+#endif
             llgo2_rtype* rt = (llgo2_rtype*)vtable;
-            if (rt->kind == 24) { // Go abi.String
+            if ((rt->kind & 0x1Fu) == 24) { // Go abi.String
                 llgo2_string* s = (llgo2_string*)data;
                 fprintf(stderr, "panic: %.*s\n", (int)s->len, s->data ? s->data : "");
                 abort();
-            } else if (rt->name) {
-                fprintf(stderr, "panic: (%.*s)\n", (int)rt->name_len, rt->name);
-                abort();
+            } else {
+                const llgo2_rtype_meta* meta = rtype_get_meta(rt);
+                if (meta && meta->name) {
+                    fprintf(stderr, "panic: (%.*s)\n", (int)meta->name_len, meta->name);
+                    abort();
+                }
             }
         }
         fprintf(stderr, "panic: uncaught runtime panic\n");
@@ -1491,4 +1581,423 @@ void __llgo2_rune_to_str(llgo2_string* out, int64_t r) {
     buf[n] = '\0';
     out->data = buf;
     out->len = n;
+}
+
+void __llgo2_println_complex(double re, double im) {
+    fprintf(stderr, "(%+e%+ei)", re, im);
+}
+
+// --- Real C11 atomic & multi-core pthread semaphore hooks for GOROOT sync/atomic & sync ---
+
+bool __llgo2_atomic_cas_ptr(void** addr, void* old_val, void* new_val) {
+    return __atomic_compare_exchange_n(addr, &old_val, new_val, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+void __llgo2_atomic_store_ptr(void** addr, void* val) {
+    __atomic_store_n(addr, val, __ATOMIC_SEQ_CST);
+}
+
+void* __llgo2_atomic_swap_ptr(void** addr, void* new_val) {
+    return __atomic_exchange_n(addr, new_val, __ATOMIC_SEQ_CST);
+}
+
+int64_t __llgo2_nanotime(void) {
+#if LLGO2_HAS_PTHREAD
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+#else
+    return 0;
+#endif
+}
+
+#if LLGO2_HAS_PTHREAD
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+} llgo2_sema_bucket;
+
+static llgo2_sema_bucket g_sema_buckets[64];
+static pthread_once_t g_sema_once = PTHREAD_ONCE_INIT;
+
+static void sema_init_all(void) {
+    for (int i = 0; i < 64; i++) {
+        pthread_mutex_init(&g_sema_buckets[i].mu, NULL);
+        pthread_cond_init(&g_sema_buckets[i].cv, NULL);
+    }
+}
+
+static llgo2_sema_bucket* sema_bucket_for(uint32_t* addr) {
+    pthread_once(&g_sema_once, sema_init_all);
+    size_t idx = (((uintptr_t)addr) >> 3) & 63;
+    return &g_sema_buckets[idx];
+}
+#endif
+
+static bool sema_try_help_coro(void) {
+    SCHED_LOCK();
+    llgo2_coro* c = rq_pop_locked();
+    if (!c) {
+        SCHED_UNLOCK();
+        return false;
+    }
+    c->running = 1;
+    c->pending_wake = 0;
+    g_busy_workers++;
+    SCHED_UNLOCK();
+
+    llgo2_coro* saved = tls_cur_coro;
+    tls_cur_coro = c;
+    int32_t status = c->resume(c->frame);
+    tls_cur_coro = saved;
+
+    SCHED_LOCK();
+    c->running = 0;
+    g_busy_workers--;
+    if (status == 0) {
+        c->done = 1;
+        coro_unlink_and_free_locked(c);
+        if (g_total_coros == 0) {
+            g_sched_done = true;
+            SCHED_BCAST();
+        }
+    } else if (c->pending_wake) {
+        c->pending_wake = 0;
+        rq_push_locked(c);
+    }
+    SCHED_UNLOCK();
+    return true;
+}
+
+void __llgo2_sema_acquire(uint32_t* addr) {
+    if (!addr) return;
+    for (;;) {
+        uint32_t cur = __atomic_load_n(addr, __ATOMIC_ACQUIRE);
+        if (cur > 0) {
+            if (__atomic_compare_exchange_n(addr, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                return;
+            }
+            continue;
+        }
+        // Help run ready coroutines so single-core & oversubscribed M:N never deadlocks.
+        if (sema_try_help_coro()) {
+            continue;
+        }
+#if LLGO2_HAS_PTHREAD
+        llgo2_sema_bucket* b = sema_bucket_for(addr);
+        pthread_mutex_lock(&b->mu);
+        if (__atomic_load_n(addr, __ATOMIC_ACQUIRE) == 0) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 1000000L; // 1ms max wait so we re-check runnable coros
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec += 1;
+                ts.tv_nsec -= 1000000000L;
+            }
+            pthread_cond_timedwait(&b->cv, &b->mu, &ts);
+        }
+        pthread_mutex_unlock(&b->mu);
+#else
+        __llgo2_yield();
+#endif
+    }
+}
+
+void __llgo2_sema_release(uint32_t* addr) {
+    if (!addr) return;
+#if LLGO2_HAS_PTHREAD
+    llgo2_sema_bucket* b = sema_bucket_for(addr);
+    pthread_mutex_lock(&b->mu);
+    __atomic_fetch_add(addr, 1, __ATOMIC_RELEASE);
+    pthread_cond_broadcast(&b->cv);
+    pthread_mutex_unlock(&b->mu);
+#else
+    __atomic_fetch_add(addr, 1, __ATOMIC_RELEASE);
+#endif
+}
+
+// --- OS / Syscall / Time / Args / Env runtime hooks for real GOROOT syscall, time, os ---
+
+int32_t cliteErrno(void) {
+#if LLGO2_HAS_PTHREAD
+    return (int32_t)errno;
+#else
+    return 0;
+#endif
+}
+
+uintptr_t __llgo2_darwin_syscalln(uintptr_t fn, const uintptr_t* args, int64_t n, uintptr_t* out_r1, uintptr_t* out_r2) {
+    uintptr_t r1 = 0, r2 = 0;
+    uintptr_t a[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+    if (args && n > 0) {
+        int64_t k = n > 9 ? 9 : n;
+        for (int64_t i = 0; i < k; i++) a[i] = args[i];
+    }
+#if defined(__APPLE__) && defined(__aarch64__)
+    // Matches Go's runtime/sys_darwin_arm64.s syscallN_trampoline:
+    // passes a[0..7] in x0..x7 AND mirrors Darwin vararg slots (a[2] for n==3,
+    // a[3] for n==4 or n==6, a[8] for n==9) on the stack at [sp] for open/openat/fcntl/ioctl.
+    register uintptr_t x0 __asm__("x0") = a[0];
+    register uintptr_t x1 __asm__("x1") = a[1];
+    register uintptr_t x2 __asm__("x2") = a[2];
+    register uintptr_t x3 __asm__("x3") = a[3];
+    register uintptr_t x4 __asm__("x4") = a[4];
+    register uintptr_t x5 __asm__("x5") = a[5];
+    register uintptr_t x6 __asm__("x6") = a[6];
+    register uintptr_t x7 __asm__("x7") = a[7];
+    uintptr_t stack_arg = 0;
+    if (n == 3) stack_arg = a[2];
+    else if (n == 4 || n == 6) stack_arg = a[3];
+    else if (n >= 9) stack_arg = a[8];
+    register uintptr_t x9 __asm__("x9") = fn;
+    register uintptr_t x10 __asm__("x10") = stack_arg;
+    __asm__ volatile(
+        "sub sp, sp, #16\n\t"
+        "str x10, [sp]\n\t"
+        "blr x9\n\t"
+        "add sp, sp, #16\n\t"
+        : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7), "+r"(x9), "+r"(x10)
+        :
+        : "x8", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30", "memory", "cc"
+    );
+    r1 = x0;
+    r2 = x1;
+    if (out_r1) *out_r1 = r1;
+    if (out_r2) *out_r2 = r2;
+    return (uintptr_t)errno;
+#elif LLGO2_HAS_PTHREAD
+    typedef uintptr_t (*fn9_t)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+    r1 = ((fn9_t)fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
+    if (out_r1) *out_r1 = r1;
+    if (out_r2) *out_r2 = r2;
+    return (uintptr_t)errno;
+#else
+    (void)fn; (void)a;
+    if (out_r1) *out_r1 = 0;
+    if (out_r2) *out_r2 = 0;
+    return 0;
+#endif
+}
+
+void __llgo2_realtime_now(int64_t* out_sec, int32_t* out_nsec, int64_t* out_mono) {
+#if LLGO2_HAS_PTHREAD
+    struct timespec rt, mt;
+    clock_gettime(CLOCK_REALTIME, &rt);
+    clock_gettime(CLOCK_MONOTONIC, &mt);
+    if (out_sec) *out_sec = (int64_t)rt.tv_sec;
+    if (out_nsec) *out_nsec = (int32_t)rt.tv_nsec;
+    if (out_mono) *out_mono = (int64_t)mt.tv_sec * 1000000000LL + (int64_t)mt.tv_nsec;
+#else
+    if (out_sec) *out_sec = 0;
+    if (out_nsec) *out_nsec = 0;
+    if (out_mono) *out_mono = 0;
+#endif
+}
+
+void __llgo2_sleep_ns(int64_t ns) {
+    if (ns <= 0) return;
+#if LLGO2_HAS_PTHREAD
+    struct timespec req;
+    req.tv_sec = ns / 1000000000LL;
+    req.tv_nsec = ns % 1000000000LL;
+    nanosleep(&req, NULL);
+#endif
+}
+
+static int g_argc = 0;
+static char** g_argv = NULL;
+
+void __llgo2_rt_init_args(int32_t argc, char** argv) {
+    g_argc = argc;
+    g_argv = argv;
+}
+
+int64_t __llgo2_arg_count(void) {
+    return (int64_t)g_argc;
+}
+
+const char* __llgo2_arg_ptr(int64_t idx, int64_t* out_len) {
+    if (idx < 0 || idx >= g_argc || !g_argv || !g_argv[idx]) {
+        if (out_len) *out_len = 0;
+        return "";
+    }
+    if (out_len) *out_len = (int64_t)strlen(g_argv[idx]);
+    return g_argv[idx];
+}
+
+int64_t __llgo2_env_count(void) {
+#if LLGO2_HAS_PTHREAD
+    if (!environ) return 0;
+    int64_t n = 0;
+    while (environ[n]) n++;
+    return n;
+#else
+    return 0;
+#endif
+}
+
+const char* __llgo2_env_ptr(int64_t idx, int64_t* out_len) {
+#if LLGO2_HAS_PTHREAD
+    if (!environ || idx < 0) {
+        if (out_len) *out_len = 0;
+        return "";
+    }
+    int64_t n = 0;
+    while (environ[n]) {
+        if (n == idx) {
+            if (out_len) *out_len = (int64_t)strlen(environ[n]);
+            return environ[n];
+        }
+        n++;
+    }
+#else
+    (void)idx;
+#endif
+    if (out_len) *out_len = 0;
+    return "";
+}
+
+void __llgo2_setenv(const char* k, int64_t klen, const char* v, int64_t vlen) {
+#if LLGO2_HAS_PTHREAD
+    if (!k || klen <= 0) return;
+    char* ks = (char*)malloc((size_t)klen + 1);
+    char* vs = (char*)malloc((size_t)vlen + 1);
+    memcpy(ks, k, (size_t)klen);
+    ks[klen] = '\0';
+    if (v && vlen > 0) memcpy(vs, v, (size_t)vlen);
+    vs[vlen] = '\0';
+    setenv(ks, vs, 1);
+    free(ks);
+    free(vs);
+#else
+    (void)k; (void)klen; (void)v; (void)vlen;
+#endif
+}
+
+void __llgo2_unsetenv(const char* k, int64_t klen) {
+#if LLGO2_HAS_PTHREAD
+    if (!k || klen <= 0) return;
+    char* ks = (char*)malloc((size_t)klen + 1);
+    memcpy(ks, k, (size_t)klen);
+    ks[klen] = '\0';
+    unsetenv(ks);
+    free(ks);
+#else
+    (void)k; (void)klen;
+#endif
+}
+
+void __llgo2_exit(int32_t code) {
+    exit(code);
+}
+
+void __llgo2_memclr(void* ptr, int64_t size) {
+    if (ptr && size > 0) memset(ptr, 0, (size_t)size);
+}
+
+int64_t __llgo2_getpagesize(void) {
+#if LLGO2_HAS_PTHREAD
+    return (int64_t)getpagesize();
+#else
+    return 4096;
+#endif
+}
+
+int32_t __llgo2_fcntl(int32_t fd, int32_t cmd, int32_t arg, int32_t* out_errno) {
+#if LLGO2_HAS_PTHREAD
+    errno = 0;
+    int r = fcntl(fd, cmd, arg);
+    if (out_errno) *out_errno = (r < 0) ? (int32_t)errno : 0;
+    return (int32_t)r;
+#else
+    (void)fd; (void)cmd; (void)arg;
+    if (out_errno) *out_errno = 0;
+    return 0;
+#endif
+}
+
+int64_t __llgo2_cstr_len(const char* p) {
+    return p ? (int64_t)strlen(p) : 0;
+}
+
+// Dynamic reflect offset registry (for reflect.addReflectOff / resolveNameOff / resolveTypeOff).
+static void** g_reflect_offs = NULL;
+static int32_t g_reflect_off_len = 0;
+static int32_t g_reflect_off_cap = 0;
+#if LLGO2_HAS_PTHREAD
+static pthread_mutex_t g_reflect_off_mu = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
+int32_t __llgo2_reflect_add_off(void* ptr) {
+#if LLGO2_HAS_PTHREAD
+    pthread_mutex_lock(&g_reflect_off_mu);
+#endif
+    if (g_reflect_off_len >= g_reflect_off_cap) {
+        int32_t ncap = g_reflect_off_cap ? g_reflect_off_cap * 2 : 256;
+        g_reflect_offs = (void**)realloc(g_reflect_offs, (size_t)ncap * sizeof(void*));
+        g_reflect_off_cap = ncap;
+    }
+    int32_t idx = g_reflect_off_len++;
+    g_reflect_offs[idx] = ptr;
+#if LLGO2_HAS_PTHREAD
+    pthread_mutex_unlock(&g_reflect_off_mu);
+#endif
+    return (int32_t)(0x40000000u | (uint32_t)idx);
+}
+
+void* __llgo2_reflect_resolve_off(void* base, int32_t off) {
+    if (off == 0) return NULL;
+    if (((uint32_t)off & 0x40000000u) != 0) {
+        int32_t idx = (int32_t)((uint32_t)off & 0x3FFFFFFFu);
+#if LLGO2_HAS_PTHREAD
+        pthread_mutex_lock(&g_reflect_off_mu);
+#endif
+        void* res = (idx >= 0 && idx < g_reflect_off_len) ? g_reflect_offs[idx] : NULL;
+#if LLGO2_HAS_PTHREAD
+        pthread_mutex_unlock(&g_reflect_off_mu);
+#endif
+        return res;
+    }
+    if (!base || off < 0) return NULL;
+    return (void*)((char*)base + off);
+}
+
+uintptr_t __llgo2_type_hash(const void* t_ptr, const void* p, uintptr_t seed) {
+    const llgo2_rtype* rt = (const llgo2_rtype*)t_ptr;
+    if (!rt || !p) return seed;
+    uint8_t k = rt->kind & 0x1Fu;
+    if (k == 20) { // Go abi.Interface (any or non-empty interface)
+        const llgo2_iface* iv = (const llgo2_iface*)p;
+        if (!iv->vtable) return seed ^ 0x9e3779b97f4a7c15ULL;
+        const llgo2_rtype* dyn = (const llgo2_rtype*)iv->vtable;
+        // For non-empty interfaces, vtable[0] is *llgo2_rtype (check if rtype_get_meta matches).
+        if (!rtype_get_meta(dyn)) {
+            const llgo2_rtype* maybe = *(const llgo2_rtype* const*)iv->vtable;
+            if (maybe && rtype_get_meta(maybe)) dyn = maybe;
+        }
+        uint64_t h = (uint64_t)seed ^ (uint64_t)dyn->hash32;
+        if ((dyn->tflag & (1u << 5)) != 0) {
+            // DirectIface (pointer/map/chan): hash pointer value directly.
+            uintptr_t pv = (uintptr_t)iv->data;
+            return __llgo2_type_hash(dyn, &pv, (uintptr_t)h);
+        }
+        return __llgo2_type_hash(dyn, iv->data, (uintptr_t)h);
+    }
+    const uint8_t* bytes = (const uint8_t*)p;
+    int64_t len = rt->size;
+    if (k == 24) { // string
+        const llgo2_string* s = (const llgo2_string*)p;
+        bytes = (const uint8_t*)s->data;
+        len = s->len;
+    }
+    uint64_t h = (uint64_t)seed ^ 14695981039346656037ULL;
+    for (int64_t i = 0; i < len; i++) {
+        h ^= bytes[i];
+        h *= 1099511628211ULL;
+    }
+    return (uintptr_t)h;
+}
+
+uintptr_t __llgo2_map_hasher(void* key_rt, const void* key_ptr, uintptr_t seed) {
+    return __llgo2_type_hash(key_rt, key_ptr, seed);
 }

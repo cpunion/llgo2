@@ -190,6 +190,15 @@ func (r *Router) CompileUnit(unit *backend.Unit, opts backend.Options) (*backend
 	return dec.Backend.CompileUnit(unit, opts)
 }
 
+// CompileLL delegates LLVM IR text compilation (e.g. Plan 9 assembly) to the
+// primary LLVM backend when it implements backend.LLCompiler.
+func (r *Router) CompileLL(llText string, opts backend.Options) (*backend.Result, error) {
+	if ic, ok := r.primary.(backend.LLCompiler); ok {
+		return ic.CompileLL(llText, opts)
+	}
+	return nil, fmt.Errorf("router: primary backend does not implement LLCompiler")
+}
+
 // Close closes the primary backend and all registered target overrides.
 func (r *Router) Close() error {
 	var firstErr error

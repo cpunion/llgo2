@@ -2,6 +2,7 @@ package mir
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/target"
@@ -493,6 +494,18 @@ func (mb *mirBuilder) lowerAddr(e *hir.Expr) ValueID {
 }
 
 func (mb *mirBuilder) lowerCompositeInto(dstPtr ValueID, e *hir.Expr) {
+	// Evaluate non-nested field values BEFORE zeroing dstPtr so self-referential
+	// assignments like `x = S{A: x.B}` preserve old field values.
+	preVals := make([]ValueID, len(e.Args))
+	for i := range e.Args {
+		if !(e.Args[i].Kind == hir.ExprComposite && (mb.typeKind(e.Args[i].Type) == hir.TypeArray || mb.typeKind(e.Args[i].Type) == hir.TypeStruct)) {
+			preVals[i] = mb.lowerExpr(&e.Args[i])
+		}
+	}
+	if sz := mb.typeSize(e.Type); sz > 0 {
+		szVal := mb.fn.Emit(mb.curBlock, OpConstInt, 0, sz, "", 0, e.Line)
+		mb.curMem = mb.fn.Emit(mb.curBlock, OpCall, 0, 0, "__llgo2_memclr", 0, e.Line, dstPtr, szVal, mb.curMem)
+	}
 	switch mb.typeKind(e.Type) {
 	case hir.TypeArray:
 		for i := range e.Args {
@@ -502,22 +515,20 @@ func (mb *mirBuilder) lowerCompositeInto(dstPtr ValueID, e *hir.Expr) {
 			}
 			idxVal := mb.fn.Emit(mb.curBlock, OpConstInt, 0, arrIdx, "", 0, e.Line)
 			eptr := mb.fn.Emit(mb.curBlock, OpSliceElemAddr, e.Type, 1, "", FlagInBounds, e.Line, dstPtr, idxVal)
-			if e.Args[i].Kind == hir.ExprComposite && (mb.typeKind(e.Args[i].Type) == hir.TypeArray || mb.typeKind(e.Args[i].Type) == hir.TypeStruct) {
+			if preVals[i] == 0 && e.Args[i].Kind == hir.ExprComposite && (mb.typeKind(e.Args[i].Type) == hir.TypeArray || mb.typeKind(e.Args[i].Type) == hir.TypeStruct) {
 				mb.lowerCompositeInto(eptr, &e.Args[i])
 			} else {
-				ev := mb.lowerExpr(&e.Args[i])
-				mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, eptr, ev, mb.curMem)
+				mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, eptr, preVals[i], mb.curMem)
 			}
 		}
 	case hir.TypeStruct:
 		for i := range e.Args {
 			fidx := int64(e.FieldInits[i])
 			fptr := mb.fn.Emit(mb.curBlock, OpFieldAddr, e.Type, fidx, "", 0, e.Line, dstPtr)
-			if e.Args[i].Kind == hir.ExprComposite && (mb.typeKind(e.Args[i].Type) == hir.TypeArray || mb.typeKind(e.Args[i].Type) == hir.TypeStruct) {
+			if preVals[i] == 0 && e.Args[i].Kind == hir.ExprComposite && (mb.typeKind(e.Args[i].Type) == hir.TypeArray || mb.typeKind(e.Args[i].Type) == hir.TypeStruct) {
 				mb.lowerCompositeInto(fptr, &e.Args[i])
 			} else {
-				fval := mb.lowerExpr(&e.Args[i])
-				mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, fptr, fval, mb.curMem)
+				mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, fptr, preVals[i], mb.curMem)
 			}
 		}
 	}
@@ -529,6 +540,19 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		return mb.fn.Emit(mb.curBlock, OpConstInt, e.Type, e.IntVal, "", 0, e.Line)
 	case hir.ExprConstFloat:
 		return mb.fn.Emit(mb.curBlock, OpConstFloat, e.Type, 0, fmt.Sprintf("%g", e.FloatVal), 0, e.Line)
+	case hir.ExprConstComplex:
+		im := math.Float64frombits(uint64(e.IntVal))
+		return mb.fn.Emit(mb.curBlock, OpConstComplex, e.Type, 0, fmt.Sprintf("%.17g,%.17g", e.FloatVal, im), 0, e.Line)
+	case hir.ExprComplex:
+		re := mb.lowerExpr(&e.Args[0])
+		im := mb.lowerExpr(&e.Args[1])
+		return mb.fn.Emit(mb.curBlock, OpComplexMake, e.Type, 0, "", 0, e.Line, re, im)
+	case hir.ExprReal:
+		c := mb.lowerExpr(&e.Args[0])
+		return mb.fn.Emit(mb.curBlock, OpComplexReal, e.Type, 0, "", 0, e.Line, c)
+	case hir.ExprImag:
+		c := mb.lowerExpr(&e.Args[0])
+		return mb.fn.Emit(mb.curBlock, OpComplexImag, e.Type, 0, "", 0, e.Line, c)
 	case hir.ExprConstBool:
 		var b int64
 		if e.BoolVal {
@@ -566,11 +590,20 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 			elemTid := mb.pkg.Types[e.Type].Elem
 			elemSz := mb.typeSize(elemTid)
 			n := int64(len(e.Args))
+			for _, fi := range e.FieldInits {
+				if int64(fi)+1 > n {
+					n = int64(fi) + 1
+				}
+			}
 			nVal := mb.fn.Emit(mb.curBlock, OpConstInt, 0, n, "", 0, e.Line)
 			sVal := mb.fn.Emit(mb.curBlock, OpSliceMake, e.Type, elemSz, "", 0, e.Line, nVal, nVal, mb.curMem)
 			mb.curMem = sVal
 			for i := range e.Args {
-				idxVal := mb.fn.Emit(mb.curBlock, OpConstInt, 0, int64(i), "", 0, e.Line)
+				slIdx := int64(i)
+				if i < len(e.FieldInits) {
+					slIdx = int64(e.FieldInits[i])
+				}
+				idxVal := mb.fn.Emit(mb.curBlock, OpConstInt, 0, slIdx, "", 0, e.Line)
 				eptr := mb.fn.Emit(mb.curBlock, OpSliceElemAddr, elemTid, 0, "", FlagInBounds, e.Line, sVal, idxVal)
 				ev := mb.lowerExpr(&e.Args[i])
 				mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, eptr, ev, mb.curMem)
@@ -985,8 +1018,16 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		return mb.fn.Emit(mb.curBlock, OpNeg, e.Type, 0, "", 0, e.Line, x)
 	case hir.ExprCall, hir.ExprForeignCall, hir.ExprBuiltin, hir.ExprExtCall:
 		args := make([]ValueID, 0, len(e.Args)+1)
-		for i := range e.Args {
-			args = append(args, mb.lowerExpr(&e.Args[i]))
+		if len(e.Args) == 1 && int(e.Args[0].Type) < len(mb.pkg.Types) && mb.pkg.Types[e.Args[0].Type].Kind == hir.TypeTuple {
+			tupFields := mb.pkg.Types[e.Args[0].Type].Fields
+			tupVal := mb.lowerExpr(&e.Args[0])
+			for fi, tf := range tupFields {
+				args = append(args, mb.fn.Emit(mb.curBlock, OpExtractTuple, tf.Type, int64(fi), "", 0, e.Line, tupVal))
+			}
+		} else {
+			for i := range e.Args {
+				args = append(args, mb.lowerExpr(&e.Args[i]))
+			}
 		}
 		args = append(args, mb.curMem)
 
@@ -1047,6 +1088,12 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 			res := mb.fn.Emit(mb.curBlock, OpMapGet, e.Type, 0, "", 0, e.Line, m, k, mb.curMem)
 			mb.curMem = res
 			return res
+		}
+		if mb.typeKind(e.Args[0].Type) == hir.TypeArray {
+			arrPtr := mb.lowerAddr(&e.Args[0])
+			idx := mb.lowerExpr(&e.Args[1])
+			eptr := mb.fn.Emit(mb.curBlock, OpSliceElemAddr, e.Args[0].Type, 1, "", 0, e.Line, arrPtr, idx)
+			return mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", 0, e.Line, eptr, mb.curMem)
 		}
 		if mb.typeKind(e.Args[0].Type) == hir.TypePointer && mb.typeKind(mb.pkg.Types[e.Args[0].Type].Elem) == hir.TypeArray {
 			arrPtr := mb.lowerExpr(&e.Args[0])
@@ -1246,6 +1293,8 @@ func printlnRuntimeSym(pkg *hir.Package, tid hir.TypeID) string {
 			return "__llgo2_println_str"
 		case hir.TypeFloat32, hir.TypeFloat64:
 			return "__llgo2_println_float"
+		case hir.TypeComplex64, hir.TypeComplex128:
+			return "__llgo2_println_complex"
 		case hir.TypeUint, hir.TypeUint8, hir.TypeUint16, hir.TypeUint32, hir.TypeUint64, hir.TypeUintptr:
 			return "__llgo2_println_uint"
 		}

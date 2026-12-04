@@ -164,6 +164,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 
 	imp := &mapImporter{pkgs: checkedPkgs, asts: checkedASTs}
 	targetFP := req.Target.Fingerprint()
+	if req.Opts.DebugInfo {
+		targetFP += ":g"
+	}
 
 	for idx, pf := range pkgs {
 		// Pre-read any companion native files under _wrap/ if referenced so ActionID tracks them.
@@ -204,6 +207,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 
 		cp, err := frontend.ParseAndCheck(frontend.Config{
 			PkgPath:   pf.ImportPath,
+			PkgDir:    pf.Dir,
 			GoVersion: pf.GoVersion,
 			Target:    req.Target,
 			Importer:  imp,
@@ -346,6 +350,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	}
 
 	allLibs := append(append([]string(nil), req.ExtraLibs...), extraLinkFlags...)
+	if req.Target != nil && req.Target.GOOS == "darwin" {
+		allLibs = append(allLibs, "-lresolv")
+	}
 	if err := linkObjects(objFiles, req.RuntimeC, allLibs, req.OutputPath); err != nil {
 		return stats, err
 	}
@@ -357,6 +364,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		PkgPath: reader.Pkg.Path,
 		Target:  spec,
 		Types:   reader.Pkg.Types,
+		Strings: reader.Pkg.Strings,
 	}
 
 	for _, vt := range reader.Pkg.VTables {
@@ -386,6 +394,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			Sym:        reader.Pkg.Str(g.Sym),
 			Type:       g.Type,
 			IsExternal: g.Extern,
+			InitBytes:  g.InitBytes,
 		})
 	}
 	for _, ex := range reader.Pkg.Externals {

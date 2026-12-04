@@ -78,18 +78,29 @@ func TranslatePackageAsm(
 		return "", nil
 	}
 
-	resolve := llgo2ResolveSym(pkgPath)
-	// Filter out platform-specific unsupported functions if any.
+	cgoImports := collectCgoImportDynamic(goSources)
+	resolve := llgo2ResolveSym(pkgPath, cgoImports)
+	// Extract single-instruction Darwin/Unix libc JMP trampolines (e.g. zsyscall_darwin_arm64.s)
+	// into naked tail-jump wrappers so all argument registers & vararg stack slots stay intact.
+	var trampIR strings.Builder
 	keep := make([]Func, 0, len(file.Funcs))
 	for _, fn := range file.Funcs {
 		resolved := resolve(llgo2TextSymForResolution(fn.Sym))
-		if shouldKeepLLGo2Func(pkgPath, spec.GOOS, spec.GOARCH, resolved) {
-			keep = append(keep, fn)
+		if !shouldKeepLLGo2Func(pkgPath, spec.GOOS, spec.GOARCH, resolved) {
+			continue
 		}
+		if remote, ok := isLibcJmpTrampoline(fn, cgoImports); ok {
+			emitNakedTrampoline(&trampIR, spec, resolved, remote)
+			continue
+		}
+		keep = append(keep, fn)
 	}
 	file.Funcs = keep
 	if len(file.Funcs) == 0 && len(file.Data) == 0 && len(file.Globl) == 0 {
-		return "", nil
+		if trampIR.Len() == 0 {
+			return "", nil
+		}
+		return fmt.Sprintf("target triple = %q\n\n%s", spec.Triple, trampIR.String()), nil
 	}
 
 	linknames := collectLinknames(cp, goSources)
@@ -115,6 +126,9 @@ func TranslatePackageAsm(
 	})
 	if err != nil {
 		return "", fmt.Errorf("plan9asm: %s: translate %s: %w", pkgPath, sfile, err)
+	}
+	if trampIR.Len() > 0 {
+		ir += "\n" + trampIR.String()
 	}
 	return ir, nil
 }
@@ -150,11 +164,70 @@ func llgo2ArchFor(goarch string) (Arch, error) {
 	}
 }
 
-func llgo2ResolveSym(pkgPath string) func(string) string {
+func collectCgoImportDynamic(goSources []frontend.SourceFile) map[string]string {
+	m := make(map[string]string)
+	for _, sf := range goSources {
+		for _, line := range strings.Split(sf.Src, "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "//go:cgo_import_dynamic ") {
+				continue
+			}
+			fields := strings.Fields(line[len("//go:cgo_import_dynamic "):])
+			if len(fields) >= 2 {
+				local := strings.Trim(fields[0], `"`)
+				remote := strings.Trim(fields[1], `"`)
+				if local != "" && remote != "" {
+					m[local] = remote
+				}
+			}
+		}
+	}
+	return m
+}
+
+func isLibcJmpTrampoline(fn Func, cgoImports map[string]string) (string, bool) {
+	if len(fn.Instrs) != 1 {
+		return "", false
+	}
+	ins := fn.Instrs[0]
+	if ins.Op != "JMP" && ins.Op != "B" {
+		return "", false
+	}
+	if len(ins.Args) != 1 || ins.Args[0].Kind != OpSym {
+		return "", false
+	}
+	sym := strings.TrimSuffix(llgo2StripABISuffix(ins.Args[0].Sym), "(SB)")
+	sym = strings.TrimPrefix(sym, "·")
+	if remote, ok := cgoImports[sym]; ok {
+		return remote, true
+	}
+	return "", false
+}
+
+func emitNakedTrampoline(b *strings.Builder, spec *target.Spec, sym, remote string) {
+	asmTarget := remote
+	if spec.GOOS == "darwin" {
+		asmTarget = "_" + remote
+	}
+	jmpOp := "b"
+	if spec.GOARCH == "amd64" || spec.GOARCH == "386" {
+		jmpOp = "jmp"
+	}
+	fmt.Fprintf(b, "define void @%q() naked {\n  call void asm sideeffect \"%s %s\", \"\"()\n  unreachable\n}\n", sym, jmpOp, asmTarget)
+}
+
+func llgo2ResolveSym(pkgPath string, cgoImports map[string]string) func(string) string {
 	return func(sym string) string {
 		sym = llgo2StripABISuffix(sym)
+		if remote, ok := cgoImports[sym]; ok {
+			return remote
+		}
 		if strings.HasPrefix(sym, "·") {
-			return pkgPath + "." + strings.TrimPrefix(sym, "·")
+			local := strings.TrimPrefix(sym, "·")
+			if remote, ok := cgoImports[local]; ok {
+				return remote
+			}
+			return pkgPath + "." + local
 		}
 		if !strings.Contains(sym, "·") && !strings.Contains(sym, ".") && !strings.Contains(sym, "/") {
 			return pkgPath + "." + sym
@@ -171,6 +244,10 @@ func shouldKeepLLGo2Func(pkgPath, goos, goarch, resolved string) bool {
 	// runtime.memequal_varlen reads the compiler's hidden closure context register
 	// (R26 on arm64 / DX on amd64), which is only used by gc's generated eq algs.
 	if pkgPath == "internal/bytealg" && resolved == "runtime.memequal_varlen" {
+		return false
+	}
+	// reflect.makeFuncStub / methodValueCall call gc-private runtime.spillArgs/unspillArgs.
+	if pkgPath == "reflect" && (resolved == "reflect.makeFuncStub" || resolved == "reflect.methodValueCall") {
 		return false
 	}
 	return true

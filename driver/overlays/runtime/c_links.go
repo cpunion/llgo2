@@ -1,0 +1,109 @@
+//go:build llgo2
+
+package runtime
+
+import "unsafe"
+
+// C runtime bridges implemented in runtime/c/llgo2_rt.c.
+
+//go:linkname gcCollect C.__llgo2_gc_collect
+func gcCollect()
+
+//go:linkname rtYield C.__llgo2_yield
+func rtYield()
+
+//go:linkname rtAlloc C.__llgo2_alloc_gc
+func rtAlloc(size, ptrdata int64, bitmap uint64) unsafe.Pointer
+
+//go:linkname rtMapLen C.__llgo2_map_len
+func rtMapLen(m unsafe.Pointer) int64
+
+//go:linkname rtMapMake C.__llgo2_map_make
+func rtMapMake(keyKind, valSize int64) unsafe.Pointer
+
+//go:linkname rtMapGetStr C.__llgo2_map_get_str
+func rtMapGetStr(m unsafe.Pointer, data *byte, length int64) unsafe.Pointer
+
+//go:linkname rtMapSetStr C.__llgo2_map_set_str
+func rtMapSetStr(m unsafe.Pointer, data *byte, length int64) unsafe.Pointer
+
+//go:linkname rtMapDelStr C.__llgo2_map_del_str
+func rtMapDelStr(m unsafe.Pointer, data *byte, length int64)
+
+//go:linkname rtMemmove llvm.memmove
+func rtMemmove(dst, src unsafe.Pointer, size int64, isVolatile bool)
+
+//go:linkname rtMemset llvm.memset
+func rtMemset(dst unsafe.Pointer, val byte, size int64, isVolatile bool)
+
+func rtMemclr(ptr unsafe.Pointer, size int64) {
+	if ptr != nil && size > 0 {
+		rtMemset(ptr, 0, size, false)
+	}
+}
+
+//go:linkname rtAtomicCASPtr C.__llgo2_atomic_cas_ptr
+func rtAtomicCASPtr(addr *unsafe.Pointer, old, new unsafe.Pointer) bool
+
+//go:linkname rtAtomicStorePtr C.__llgo2_atomic_store_ptr
+func rtAtomicStorePtr(addr *unsafe.Pointer, val unsafe.Pointer)
+
+//go:linkname rtAtomicSwapPtr C.__llgo2_atomic_swap_ptr
+func rtAtomicSwapPtr(addr *unsafe.Pointer, new unsafe.Pointer) unsafe.Pointer
+
+//go:linkname rtSemaAcquire C.__llgo2_sema_acquire
+func rtSemaAcquire(addr *uint32)
+
+//go:linkname rtSemaRelease C.__llgo2_sema_release
+func rtSemaRelease(addr *uint32)
+
+//go:linkname rtNanotime C.__llgo2_nanotime
+func rtNanotime() int64
+
+//go:linkname rtDarwinSyscallN C.__llgo2_darwin_syscalln
+func rtDarwinSyscallN(fn uintptr, args *uintptr, n int64, outR1, outR2 *uintptr) uintptr
+
+//go:linkname rtRealtimeNow C.__llgo2_realtime_now
+func rtRealtimeNow(sec *int64, nsec *int32, mono *int64)
+
+//go:linkname rtSleepNs C.__llgo2_sleep_ns
+func rtSleepNs(ns int64)
+
+//go:linkname rtArgCount C.__llgo2_arg_count
+func rtArgCount() int64
+
+//go:linkname rtArgPtr C.__llgo2_arg_ptr
+func rtArgPtr(idx int64, outLen *int64) *byte
+
+//go:linkname rtEnvCount C.__llgo2_env_count
+func rtEnvCount() int64
+
+//go:linkname rtEnvPtr C.__llgo2_env_ptr
+func rtEnvPtr(idx int64, outLen *int64) *byte
+
+//go:linkname rtSetenv C.__llgo2_setenv
+func rtSetenv(k *byte, klen int64, v *byte, vlen int64)
+
+//go:linkname rtUnsetenv C.__llgo2_unsetenv
+func rtUnsetenv(k *byte, klen int64)
+
+//go:linkname rtExit C.__llgo2_exit
+func rtExit(code int32)
+
+//go:linkname rtGetpagesize C.__llgo2_getpagesize
+func rtGetpagesize() int64
+
+//go:linkname rtFcntl C.__llgo2_fcntl
+func rtFcntl(fd, cmd, arg int32, outErr *int32) int32
+
+//go:linkname rtCStrLen C.__llgo2_cstr_len
+func rtCStrLen(p *byte) int64
+
+//go:linkname rtReflectAddOff C.__llgo2_reflect_add_off
+func rtReflectAddOff(p unsafe.Pointer) int32
+
+//go:linkname rtReflectResolveOff C.__llgo2_reflect_resolve_off
+func rtReflectResolveOff(base unsafe.Pointer, off int32) unsafe.Pointer
+
+//go:linkname rtTypeHash C.__llgo2_type_hash
+func rtTypeHash(t, p unsafe.Pointer, seed uintptr) uintptr

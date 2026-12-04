@@ -39,6 +39,7 @@ type GlobalDecl struct {
 	Sym        string
 	Type       hir.TypeID
 	IsExternal bool
+	InitBytes  []byte // Optional static little-endian constant initializer
 }
 
 // VTableDecl describes a concrete-to-interface method dispatch table.
@@ -64,6 +65,7 @@ type Unit struct {
 	PkgPath         string
 	Target          *target.Spec
 	Types           []hir.TypeDesc
+	Strings         []string     // Package string table (indexed by hir.StrID) for RTTI names/tags
 	TypeGC          []TypeGCInfo // Parallel to Types: exact ptrdata + 64-word bitmap
 	Globals         []GlobalDecl
 	Decls           []FuncDecl

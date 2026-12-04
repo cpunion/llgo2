@@ -81,13 +81,17 @@ const (
 	TypeMap
 	TypeChan
 	TypeTuple
+	TypeComplex64
+	TypeComplex128
 )
 
 // FieldDesc describes one struct field in canonical layout order.
 type FieldDesc struct {
-	Name   StrID
-	Type   TypeID
-	Offset int64
+	Name     StrID
+	Type     TypeID
+	Offset   int64
+	Tag      StrID
+	Embedded bool
 }
 
 // TypeDesc is a canonical target-aware type descriptor in Section 1.
@@ -106,12 +110,13 @@ type TypeDesc struct {
 
 // GlobalDesc describes a package-level variable in Section 1.
 type GlobalDesc struct {
-	ID       GlobalID
-	Name     StrID
-	Sym      StrID
-	Type     TypeID
-	Extern   bool
-	Locality directive.Locality
+	ID        GlobalID
+	Name      StrID
+	Sym       StrID
+	Type      TypeID
+	Extern    bool
+	Locality  directive.Locality
+	InitBytes []byte // Optional static little-endian constant initializer bytes
 }
 
 // FuncSummary is the fixed-stride Section 2 entry for one function or method.
@@ -214,6 +219,10 @@ const (
 	ExprMapIterNext      // Advance map iterator (Args: [it]) -> TypeTuple{K, V, ok}
 	ExprMin              // Builtin min(a, b, ...)
 	ExprMax              // Builtin max(a, b, ...)
+	ExprConstComplex     // Constant complex64/complex128 (FloatVal=real, IntVal=math.Float64bits(imag))
+	ExprComplex          // Builtin complex(r, i)
+	ExprReal             // Builtin real(c)
+	ExprImag             // Builtin imag(c)
 )
 
 // BinaryOp identifies binary and unary operators.

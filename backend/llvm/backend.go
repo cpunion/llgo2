@@ -89,6 +89,7 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 		emit_object:  boolU8(opts.EmitObject),
 		emit_ir:      boolU8(opts.EmitIR),
 		emit_bitcode: boolU8(opts.EmitBitcode),
+		debug_info:   boolU8(opts.DebugInfo),
 	}
 	var cres C.llgo2_compile_result
 	var cErr *C.char
@@ -139,6 +140,7 @@ func (b *Backend) CompileLL(llText string, opts backend.Options) (*backend.Resul
 		emit_object:  boolU8(opts.EmitObject),
 		emit_ir:      boolU8(opts.EmitIR),
 		emit_bitcode: boolU8(opts.EmitBitcode),
+		debug_info:   boolU8(opts.DebugInfo),
 	}
 	var cres C.llgo2_compile_result
 	var cErr *C.char

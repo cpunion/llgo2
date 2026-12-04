@@ -136,6 +136,12 @@ const (
 	OpRecover          // recover(mem) -> ifaceVal
 	OpMapIterInit      // mapIterInit(m, mem) -> iterPtr
 	OpMapIterNext      // mapIterNext(iterPtr, mem) (AuxInt = keyKind) -> TypeTuple{K, V, ok}
+
+	// M8 Complex number operations (ordinals 83..86).
+	OpConstComplex // Constant complex (AuxSym = "re,im")
+	OpComplexMake  // complex(r, i) -> complex64 / complex128
+	OpComplexReal  // real(c) -> float32 / float64
+	OpComplexImag  // imag(c) -> float32 / float64
 )
 
 func (o Op) String() string {
@@ -223,6 +229,10 @@ func (o Op) String() string {
 		OpRecover:          "go.recover",
 		OpMapIterInit:      "go.map_iter_init",
 		OpMapIterNext:      "go.map_iter_next",
+		OpConstComplex:     "const.complex",
+		OpComplexMake:      "complex.make",
+		OpComplexReal:      "complex.real",
+		OpComplexImag:      "complex.imag",
 	}
 	if int(o) < len(names) && names[o] != "" {
 		return names[o]

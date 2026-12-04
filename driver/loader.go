@@ -201,6 +201,9 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 	if impPath == "runtime" {
 		return llgo2RuntimePackage(l.Target, l.Mod.GoVersion), nil
 	}
+	if impPath == "testing" {
+		return llgo2TestingPackage(l.Mod.GoVersion), nil
+	}
 	dir, isStd, err := l.resolveDir(impPath)
 	if err != nil {
 		return nil, err

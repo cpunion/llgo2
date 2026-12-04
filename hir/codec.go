@@ -79,6 +79,8 @@ func Encode(p *Package) ([]byte, error) {
 			writeUvarint(&sec1, uint64(f.Name))
 			writeUvarint(&sec1, uint64(f.Type))
 			writeVarint(&sec1, f.Offset)
+			writeUvarint(&sec1, uint64(f.Tag))
+			writeBool(&sec1, f.Embedded)
 		}
 	}
 	writeUvarint(&sec1, uint64(len(p.Globals)))
@@ -89,6 +91,10 @@ func Encode(p *Package) ([]byte, error) {
 		writeUvarint(&sec1, uint64(g.Type))
 		writeBool(&sec1, g.Extern)
 		sec1.WriteByte(byte(g.Locality))
+		writeUvarint(&sec1, uint64(len(g.InitBytes)))
+		if len(g.InitBytes) > 0 {
+			sec1.Write(g.InitBytes)
+		}
 	}
 	writeUvarint(&sec1, uint64(len(p.Externals)))
 	for _, ex := range p.Externals {
@@ -264,9 +270,11 @@ func Open(data []byte) (*Reader, error) {
 			td.Fields = make([]FieldDesc, nf)
 			for j := 0; j < nf; j++ {
 				td.Fields[j] = FieldDesc{
-					Name:   StrID(r1.readUvarint()),
-					Type:   TypeID(r1.readUvarint()),
-					Offset: r1.readVarint(),
+					Name:     StrID(r1.readUvarint()),
+					Type:     TypeID(r1.readUvarint()),
+					Offset:   r1.readVarint(),
+					Tag:      StrID(r1.readUvarint()),
+					Embedded: r1.readBool(),
 				}
 			}
 		}
@@ -276,7 +284,7 @@ func Open(data []byte) (*Reader, error) {
 	if nGlobals > 0 {
 		pkg.Globals = make([]GlobalDesc, nGlobals)
 		for i := 0; i < nGlobals; i++ {
-			pkg.Globals[i] = GlobalDesc{
+			g := GlobalDesc{
 				ID:       GlobalID(r1.readUvarint()),
 				Name:     StrID(r1.readUvarint()),
 				Sym:      StrID(r1.readUvarint()),
@@ -284,6 +292,14 @@ func Open(data []byte) (*Reader, error) {
 				Extern:   r1.readBool(),
 				Locality: directive.Locality(r1.readByte()),
 			}
+			initLen := int(r1.readUvarint())
+			if initLen > 0 {
+				g.InitBytes = make([]byte, initLen)
+				for j := 0; j < initLen; j++ {
+					g.InitBytes[j] = r1.readByte()
+				}
+			}
+			pkg.Globals[i] = g
 		}
 	}
 	nExt := int(r1.readUvarint())

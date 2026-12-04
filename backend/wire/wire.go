@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 
 	"github.com/xgo-dev/llgo2/backend"
+	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/mir"
 )
 
@@ -38,10 +39,17 @@ func Encode(unit *backend.Unit) []byte {
 		writeStr(&w, s)
 	}
 
-	// 1. Type table (including struct field layouts + exact GC ptrdata/bitmap).
+	strOf := func(id hir.StrID) string {
+		if int(id) < len(unit.Strings) {
+			return unit.Strings[id]
+		}
+		return ""
+	}
+	// 1. Type table (including struct field layouts + exact GC ptrdata/bitmap + RTTI names/tags).
 	writeU32(&w, uint32(len(unit.Types)))
 	for i, td := range unit.Types {
 		w.WriteByte(byte(td.Kind))
+		writeStr(&w, strOf(td.Name))
 		writeI64(&w, td.Size)
 		writeI64(&w, td.Align)
 		writeU32(&w, uint32(td.Elem))
@@ -60,6 +68,13 @@ func Encode(unit *backend.Unit) []byte {
 		for _, f := range td.Fields {
 			writeU32(&w, uint32(f.Type))
 			writeI64(&w, f.Offset)
+			writeStr(&w, strOf(f.Name))
+			writeStr(&w, strOf(f.Tag))
+			if f.Embedded {
+				w.WriteByte(1)
+			} else {
+				w.WriteByte(0)
+			}
 		}
 	}
 
@@ -72,6 +87,10 @@ func Encode(unit *backend.Unit) []byte {
 			w.WriteByte(1)
 		} else {
 			w.WriteByte(0)
+		}
+		writeU32(&w, uint32(len(g.InitBytes)))
+		if len(g.InitBytes) > 0 {
+			w.Write(g.InitBytes)
 		}
 	}
 

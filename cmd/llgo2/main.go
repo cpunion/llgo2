@@ -27,14 +27,17 @@ func main() {
 	outPath := fs.String("o", "", "output executable path")
 	goVer := fs.String("gover", "go1.26", "Go language version (go1.20-go1.28)")
 	optFlag := fs.String("O", "0", "optimization level: 0, 1, 2, 3, s, z")
+	debugFlag := fs.Bool("g", false, "emit DWARF debug information")
 	namedTarget := fs.String("target", "", "named target profile (e.g. wasi, esp32c3, cortex-m4)")
 	backendFlag := fs.String("backend", "auto", "codegen backend: auto, llvm, tier0")
 	_ = fs.Parse(os.Args[2:])
-	if fs.NArg() < 1 {
+	srcArg := "."
+	if fs.NArg() >= 1 {
+		srcArg = fs.Arg(0)
+	} else if sub != "test" {
 		usage()
 		os.Exit(2)
 	}
-	srcArg := fs.Arg(0)
 	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, *namedTarget)
 	if err != nil {
 		fatal(err)
@@ -52,8 +55,36 @@ func main() {
 	defer be.Close()
 
 	rtPath := findRuntimeC()
+	if sub == "test" {
+		cacheDir, _ := os.UserCacheDir()
+		if cacheDir != "" {
+			cacheDir = filepath.Join(cacheDir, "llgo2", "build-cache")
+		}
+		var testArgs []string
+		if fs.NArg() > 1 {
+			testArgs = fs.Args()[1:]
+		}
+		res, err := driver.TestModule(driver.TestModuleRequest{
+			PkgDir:   srcArg,
+			GOROOT:   runtime.GOROOT(),
+			Target:   spec,
+			Backend:  be,
+			Opts:     backend.Options{OptLevel: opt, EmitObject: true, DebugInfo: *debugFlag},
+			CacheDir: cacheDir,
+			RuntimeC: rtPath,
+			Args:     testArgs,
+		})
+		if err != nil {
+			fatal(err)
+		}
+		fmt.Print(res.Output)
+		if res.ExitCode != 0 {
+			os.Exit(res.ExitCode)
+		}
+		return
+	}
 	if st, err := os.Stat(srcArg); err == nil && st.IsDir() && sub != "ir" {
-		runModuleCmd(sub, srcArg, *outPath, spec, be, opt, rtPath, fs.Args()[1:])
+		runModuleCmd(sub, srcArg, *outPath, spec, be, opt, *debugFlag, rtPath, fs.Args()[1:])
 		return
 	}
 
@@ -72,6 +103,7 @@ func main() {
 			OptLevel:   opt,
 			EmitIR:     sub == "ir",
 			EmitObject: sub != "ir",
+			DebugInfo:  *debugFlag,
 		},
 	}
 
@@ -149,7 +181,7 @@ func findRuntimeC() string {
 	return ""
 }
 
-func runModuleCmd(sub, dir, outPath string, spec *target.Spec, be backend.Backend, opt backend.OptLevel, rtPath string, progArgs []string) {
+func runModuleCmd(sub, dir, outPath string, spec *target.Spec, be backend.Backend, opt backend.OptLevel, debugInfo bool, rtPath string, progArgs []string) {
 	cacheDir, _ := os.UserCacheDir()
 	if cacheDir != "" {
 		cacheDir = filepath.Join(cacheDir, "llgo2", "build-cache")
@@ -174,7 +206,7 @@ func runModuleCmd(sub, dir, outPath string, spec *target.Spec, be backend.Backen
 		GOROOT:     runtime.GOROOT(),
 		Target:     spec,
 		Backend:    be,
-		Opts:       backend.Options{OptLevel: opt, EmitObject: true},
+		Opts:       backend.Options{OptLevel: opt, EmitObject: true, DebugInfo: debugInfo},
 		CacheDir:   cacheDir,
 		RuntimeC:   rtPath,
 		OutputPath: binPath,
@@ -196,7 +228,7 @@ func runModuleCmd(sub, dir, outPath string, spec *target.Spec, be backend.Backen
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: llgo2 <build|run|ir> [-o out] [-O 0|2|s|z] [-gover go1.26] [-target name] [-backend auto|llvm|tier0] <file.go|dir>")
+	fmt.Fprintln(os.Stderr, "usage: llgo2 <build|run|test|ir> [-o out] [-O 0|2|s|z] [-g] [-gover go1.26] [-target name] [-backend auto|llvm|tier0] <file.go|dir>")
 }
 
 func fatal(err error) {

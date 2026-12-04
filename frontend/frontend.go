@@ -28,6 +28,7 @@ type SourceFile struct {
 // Config configures single-pass parsing and type checking for one package.
 type Config struct {
 	PkgPath   string
+	PkgDir    string // Optional filesystem directory (used to resolve //go:embed)
 	GoVersion string // e.g. "go1.20", "go1.22", "go1.24", "go1.26", "go1.28"
 	Target    *target.Spec
 	Importer  types2.Importer
@@ -36,6 +37,7 @@ type Config struct {
 // CheckedPackage is the complete output of the single-pass frontend.
 type CheckedPackage struct {
 	Pkg       *types2.Package
+	PkgDir    string
 	Files     []*syntax.File
 	Info      *types2.Info
 	Meta      *meta.FrontMeta
@@ -121,6 +123,7 @@ func ParseAndCheck(cfg Config, sources []SourceFile) (*CheckedPackage, error) {
 
 	cp := &CheckedPackage{
 		Pkg:       pkg,
+		PkgDir:    cfg.PkgDir,
 		Files:     files,
 		Info:      info,
 		Meta:      fm,

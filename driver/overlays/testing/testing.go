@@ -1,0 +1,199 @@
+//go:build llgo2
+
+package testing
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"time"
+)
+
+type testStop struct{}
+
+// TB is the interface common to T and B.
+type TB interface {
+	Cleanup(func())
+	Error(args ...any)
+	Errorf(format string, args ...any)
+	Fail()
+	FailNow()
+	Failed() bool
+	Fatal(args ...any)
+	Fatalf(format string, args ...any)
+	Helper()
+	Log(args ...any)
+	Logf(format string, args ...any)
+	Name() string
+	Setenv(key, value string)
+	Skip(args ...any)
+	SkipNow()
+	Skipf(format string, args ...any)
+	Skipped() bool
+	TempDir() string
+}
+
+// T is a type passed to Test functions to manage test state and support formatted test logs.
+type T struct {
+	name     string
+	failed   bool
+	skipped  bool
+	cleanups []func()
+}
+
+// InternalTest is an internal type used by synthesized test mains.
+type InternalTest struct {
+	Name string
+	F    func(*T)
+}
+
+var verboseFlag bool
+
+// Verbose reports whether the -v flag is set.
+func Verbose() bool { return verboseFlag }
+
+func (t *T) Name() string     { return t.name }
+func (t *T) Helper()          {}
+func (t *T) Fail()            { t.failed = true }
+func (t *T) Failed() bool     { return t.failed }
+func (t *T) Skipped() bool    { return t.skipped }
+func (t *T) FailNow()         { t.failed = true; panic(testStop{}) }
+func (t *T) SkipNow()         { t.skipped = true; panic(testStop{}) }
+func (t *T) Cleanup(f func()) { t.cleanups = append(t.cleanups, f) }
+
+func (t *T) Log(args ...any) {
+	fmt.Printf("    %s: %s\n", t.name, strings.TrimRight(fmt.Sprintln(args...), "\n"))
+}
+
+func (t *T) Logf(format string, args ...any) {
+	fmt.Printf("    %s: %s\n", t.name, fmt.Sprintf(format, args...))
+}
+
+func (t *T) Error(args ...any) {
+	t.Log(args...)
+	t.Fail()
+}
+
+func (t *T) Errorf(format string, args ...any) {
+	t.Logf(format, args...)
+	t.Fail()
+}
+
+func (t *T) Fatal(args ...any) {
+	t.Log(args...)
+	t.FailNow()
+}
+
+func (t *T) Fatalf(format string, args ...any) {
+	t.Logf(format, args...)
+	t.FailNow()
+}
+
+func (t *T) Skip(args ...any) {
+	t.Log(args...)
+	t.SkipNow()
+}
+
+func (t *T) Skipf(format string, args ...any) {
+	t.Logf(format, args...)
+	t.SkipNow()
+}
+
+func (t *T) Setenv(key, value string) {
+	prev, had := os.LookupEnv(key)
+	_ = os.Setenv(key, value)
+	t.Cleanup(func() {
+		if had {
+			_ = os.Setenv(key, prev)
+		} else {
+			_ = os.Unsetenv(key)
+		}
+	})
+}
+
+func (t *T) TempDir() string {
+	dir := fmt.Sprintf("/tmp/llgo2-test-%d", time.Now().UnixNano())
+	_ = os.MkdirAll(dir, 0o755)
+	return dir
+}
+
+func (t *T) runCleanups() {
+	for i := len(t.cleanups) - 1; i >= 0; i-- {
+		t.cleanups[i]()
+	}
+	t.cleanups = nil
+}
+
+// Run runs f as a subtest of t called name.
+func (t *T) Run(name string, f func(t *T)) bool {
+	sub := &T{name: t.name + "/" + name}
+	fmt.Printf("=== RUN   %s\n", sub.name)
+	t0 := time.Now()
+	func() {
+		defer func() {
+			r := recover()
+			sub.runCleanups()
+			if r != nil {
+				if _, ok := r.(testStop); !ok {
+					sub.failed = true
+					fmt.Printf("    %s: panic: %v\n", sub.name, r)
+				}
+			}
+		}()
+		f(sub)
+	}()
+	dur := time.Since(t0)
+	if sub.failed {
+		t.failed = true
+		fmt.Printf("--- FAIL: %s (%.2fs)\n", sub.name, dur.Seconds())
+		return false
+	}
+	if sub.skipped {
+		fmt.Printf("--- SKIP: %s (%.2fs)\n", sub.name, dur.Seconds())
+		return true
+	}
+	fmt.Printf("--- PASS: %s (%.2fs)\n", sub.name, dur.Seconds())
+	return true
+}
+
+// RunTests executes a list of discovered tests and exits 0 on pass or 1 on failure.
+func RunTests(tests []InternalTest) {
+	for _, arg := range os.Args[1:] {
+		if arg == "-v" || arg == "-test.v" {
+			verboseFlag = true
+		}
+	}
+	failed := false
+	for _, tc := range tests {
+		t := &T{name: tc.Name}
+		fmt.Printf("=== RUN   %s\n", tc.Name)
+		t0 := time.Now()
+		func() {
+			defer func() {
+				r := recover()
+				t.runCleanups()
+				if r != nil {
+					if _, ok := r.(testStop); !ok {
+						t.failed = true
+						fmt.Printf("    %s: panic: %v\n", tc.Name, r)
+					}
+				}
+			}()
+			tc.F(t)
+		}()
+		dur := time.Since(t0)
+		if t.failed {
+			failed = true
+			fmt.Printf("--- FAIL: %s (%.2fs)\n", tc.Name, dur.Seconds())
+		} else if t.skipped {
+			fmt.Printf("--- SKIP: %s (%.2fs)\n", tc.Name, dur.Seconds())
+		} else {
+			fmt.Printf("--- PASS: %s (%.2fs)\n", tc.Name, dur.Seconds())
+		}
+	}
+	if failed {
+		fmt.Println("FAIL")
+		os.Exit(1)
+	}
+	fmt.Println("PASS")
+}
