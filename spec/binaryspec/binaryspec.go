@@ -19,6 +19,7 @@ type Result struct {
 	GeneratedSrc string
 	NeedsIO      bool
 	NeedsUnsafe  bool
+	ExtraImports map[string]string // alias -> importPath
 }
 
 type binCall struct {
@@ -27,6 +28,7 @@ type binCall struct {
 	orderSel  *syntax.SelectorExpr
 	op        string // "Size", "Write", "Read"
 	bigEndian bool
+	rwType    types2.Type // concrete or interface type of ArgList[0] for Write/Read
 	valType   types2.Type
 	isPtr     bool
 }
@@ -139,7 +141,8 @@ func Plan(cp *frontend.CheckedPackage, idxByFile map[string]*spec.LineIndex) *Re
 				}
 				calls = append(calls, binCall{
 					fileName: fname, sel: sel, orderSel: ordSel,
-					op: fn.Name(), bigEndian: big, valType: elemT, isPtr: isPtr,
+					op: fn.Name(), bigEndian: big, rwType: cp.Info.Types[call.ArgList[0]].Type,
+					valType: elemT, isPtr: isPtr,
 				})
 			default:
 				aborted = true
@@ -164,7 +167,40 @@ func Plan(cp *frontend.CheckedPackage, idxByFile map[string]*spec.LineIndex) *Re
 		}
 	}
 
-	res := &Result{}
+	res := &Result{ExtraImports: make(map[string]string)}
+	impAliasByPath := make(map[string]string)
+	concreteRWType := func(t types2.Type) (string, bool) {
+		if t == nil {
+			return "", false
+		}
+		if _, isIface := t.Underlying().(*types2.Interface); isIface {
+			return "", false
+		}
+		ptrPrefix := ""
+		base := t
+		if p, ok := t.(*types2.Pointer); ok {
+			ptrPrefix = "*"
+			base = p.Elem()
+		}
+		named, ok := types2.Unalias(base).(*types2.Named)
+		if !ok || named.Obj() == nil || (named.TypeArgs() != nil && named.TypeArgs().Len() > 0) {
+			return "", false
+		}
+		if named.Obj().Pkg() == nil || named.Obj().Pkg() == cp.Pkg {
+			return ptrPrefix + named.Obj().Name(), true
+		}
+		if !named.Obj().Exported() {
+			return "", false
+		}
+		impPath := named.Obj().Pkg().Path()
+		alias, ok := impAliasByPath[impPath]
+		if !ok {
+			alias = fmt.Sprintf("__llgo2_binimp_%d", len(impAliasByPath))
+			impAliasByPath[impPath] = alias
+			res.ExtraImports[alias] = impPath
+		}
+		return ptrPrefix + alias + "." + named.Obj().Name(), true
+	}
 	var code strings.Builder
 	for i, c := range calls {
 		li := idxByFile[c.fileName]
@@ -207,8 +243,13 @@ func Plan(cp *frontend.CheckedPackage, idxByFile map[string]*spec.LineIndex) *Re
 		case "Size":
 			fmt.Fprintf(&code, "func %s(_ %s) int { return %d }\n\n", helperName, paramTE, wireSz)
 		case "Write":
-			res.NeedsIO = true
-			fmt.Fprintf(&code, "func %s(w io.Writer, _ int, v %s) error {\n\tvar buf [%d]byte\n\toff := 0\n", helperName, paramTE, wireSz)
+			wType := "io.Writer"
+			if concrete, ok := concreteRWType(c.rwType); ok {
+				wType = concrete
+			} else {
+				res.NeedsIO = true
+			}
+			fmt.Fprintf(&code, "func %s(w %s, _ int, v %s) error {\n\tvar buf [%d]byte\n\toff := 0\n", helperName, wType, paramTE, wireSz)
 			valExpr := "v"
 			if c.isPtr {
 				valExpr = "(*v)"
@@ -218,8 +259,12 @@ func Plan(cp *frontend.CheckedPackage, idxByFile map[string]*spec.LineIndex) *Re
 			}
 			code.WriteString("\t_ = off\n\t_, err := w.Write(buf[:])\n\treturn err\n}\n\n")
 		case "Read":
-			res.NeedsIO = true
-			fmt.Fprintf(&code, "func %s(r io.Reader, _ int, dst %s) error {\n\tvar buf [%d]byte\n\tif _, err := io.ReadFull(r, buf[:]); err != nil {\n\t\treturn err\n\t}\n\toff := 0\n", helperName, paramTE, wireSz)
+			if concrete, ok := concreteRWType(c.rwType); ok {
+				fmt.Fprintf(&code, "func %s(r %s, _ int, dst %s) error {\n\tvar buf [%d]byte\n\tfor n := 0; n < len(buf); {\n\t\tk, err := r.Read(buf[n:])\n\t\tn += k\n\t\tif n >= len(buf) {\n\t\t\tbreak\n\t\t}\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n\toff := 0\n", helperName, concrete, paramTE, wireSz)
+			} else {
+				res.NeedsIO = true
+				fmt.Fprintf(&code, "func %s(r io.Reader, _ int, dst %s) error {\n\tvar buf [%d]byte\n\tif _, err := io.ReadFull(r, buf[:]); err != nil {\n\t\treturn err\n\t}\n\toff := 0\n", helperName, paramTE, wireSz)
+			}
 			if emitBinDecode(&code, "dst", c.valType, c.bigEndian, cp.Pkg, 0) {
 				res.NeedsUnsafe = true
 			}

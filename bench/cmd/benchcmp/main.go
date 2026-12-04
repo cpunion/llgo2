@@ -47,6 +47,7 @@ func main() {
 	llgo3220Bin := flag.String("llgo-3220", "/tmp/llgo-3220", "optional path to llgo PR 3220+ binary")
 	llgo3220Root := flag.String("llgo-3220-root", "/Users/lijie/source/goplus/llgo", "LLGO_ROOT for llgo-3220")
 	marmotRoot := flag.String("marmot-root", "/tmp/marmot-src", "optional path to marmot repository root")
+	onlyFlag := flag.String("only", "", "optional comma-separated list of compiler names to benchmark (e.g. go,llgo2-O2,llgo2-Oz)")
 	jsonOut := flag.String("json", "", "optional path to write raw JSON report")
 	runs := flag.Int("runs", 3, "number of runtime iterations per workload")
 	flag.Parse()
@@ -62,6 +63,21 @@ func main() {
 	defer os.RemoveAll(tmpRoot)
 
 	compilers := detectCompilers(absRoot, tmpRoot, *llgo3220Bin, *llgo3220Root, *marmotRoot)
+	if *onlyFlag != "" {
+		want := make(map[string]bool)
+		for _, tok := range strings.Split(*onlyFlag, ",") {
+			if s := strings.TrimSpace(tok); s != "" {
+				want[s] = true
+			}
+		}
+		var filtered []compiler
+		for _, c := range compilers {
+			if want[c.Name] {
+				filtered = append(filtered, c)
+			}
+		}
+		compilers = filtered
+	}
 	fmt.Printf("# Multi-Compiler Benchmark (%s/%s)\n\n", runtime.GOOS, runtime.GOARCH)
 	fmt.Println("Detected compilers:")
 	for _, c := range compilers {

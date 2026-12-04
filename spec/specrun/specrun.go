@@ -39,6 +39,7 @@ func Specialize(cp *frontend.CheckedPackage, sources []frontend.SourceFile) Outc
 	needUnsafe := false
 	needStdout := false
 	needIO := false
+	extraImports := make(map[string]string)
 
 	if r := fmtspec.Plan(cp, idxByFile); r != nil {
 		allEdits = append(allEdits, r.Edits...)
@@ -65,6 +66,9 @@ func Specialize(cp *frontend.CheckedPackage, sources []frontend.SourceFile) Outc
 		}
 		if r.NeedsUnsafe {
 			needUnsafe = true
+		}
+		for alias, path := range r.ExtraImports {
+			extraImports[alias] = path
 		}
 	}
 	if r := reflectspec.Plan(cp, idxByFile); r != nil {
@@ -109,13 +113,16 @@ func Specialize(cp *frontend.CheckedPackage, sources []frontend.SourceFile) Outc
 	// Synthesize tiny zero-reflection companion file.
 	var gen strings.Builder
 	fmt.Fprintf(&gen, "package %s\n\n", cp.Pkg.Name())
-	if needIO || needUnsafe {
+	if needIO || needUnsafe || len(extraImports) > 0 {
 		gen.WriteString("import (\n")
 		if needIO {
 			gen.WriteString("\t\"io\"\n")
 		}
 		if needUnsafe {
 			gen.WriteString("\t\"unsafe\"\n")
+		}
+		for alias, path := range extraImports {
+			fmt.Fprintf(&gen, "\t%s %q\n", alias, path)
 		}
 		gen.WriteString(")\n\n")
 	}

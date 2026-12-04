@@ -20,6 +20,7 @@ import (
 	"github.com/xgo-dev/llgo2/driver/cgo"
 	"github.com/xgo-dev/llgo2/driver/exportcache"
 	"github.com/xgo-dev/llgo2/driver/native"
+	"github.com/xgo-dev/llgo2/driver/reach"
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/internal/gofront/types2"
@@ -96,7 +97,7 @@ func CompilePackage(req CompileRequest) (*backend.Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	unit, err := buildBackendUnit(reader, req.Target, true, int(req.Opts.OptLevel))
+	unit, err := buildBackendUnit(reader, req.Target, true, int(req.Opts.OptLevel), false)
 	if err != nil {
 		return nil, err
 	}
@@ -239,51 +240,30 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		mainIsCoro     bool
 		extraLinkFlags []string
 		cacheHit       bool
+		pruned         bool
 	}
 	outs := make([]pkgBuildOut, len(pkgs))
 
 	var stateMu sync.RWMutex
 	depHIRs := make(map[string]*hir.Package, len(pkgs))
+	hirReaders := make(map[string]*hir.Reader, len(pkgs))
+	checkedByPath := make(map[string]*frontend.CheckedPackage, len(pkgs))
 	imp := newMapImporter(expStore, targetFP)
 
-	dagErr := builddag.Run(context.Background(), dagNodes, 0, func(ctx context.Context, impPath string) error {
-		idx := pkgIdxByPath[impPath]
+	// Phase 1: Parallel Frontend + Unified HIR DAG (cache-hit packages load .llgounified directly!).
+	hirErr := builddag.Run(context.Background(), dagNodes, 0, func(ctx context.Context, impPath string) error {
 		pf := pkgByPath[impPath]
 		aid := actionIDs[impPath]
-		var out pkgBuildOut
 
-		// Fast path: check persistent ActionID cache (skip MIR & LLVM codegen on hit!).
-		if reader, cachedObj, hit := cache.Lookup(aid); hit {
-			out.cacheHit = true
-			out.objs = append(out.objs, cachedObj)
-			out.objs = append(out.objs, cache.LookupAsm(aid)...)
-			if reader.Pkg.HasInit {
-				out.initSym = reader.Pkg.Path + ".init"
-			}
-			if reader.Pkg.Name == "main" {
-				out.mainSym = reader.Pkg.Path + ".main"
-			}
-			if reader.Pkg.LLGoFiles != nil {
-				nfObjs, err := compileLLGoFiles(pf.Dir, reader.Pkg.LLGoFiles, targetFP, req.CacheDir, tmpDir)
-				if err != nil {
-					return err
-				}
-				out.objs = append(out.objs, nfObjs...)
-			}
-			out.objs = append(out.objs, cgoObjsByPath[pf.ImportPath]...)
-			out.extraLinkFlags = append(out.extraLinkFlags, cgoFlagsByPath[pf.ImportPath]...)
-			if reader.Pkg.PkgKind == directive.PkgLinkExtern && reader.Pkg.PkgArg != "" {
-				out.extraLinkFlags = append(out.extraLinkFlags, strings.Fields(reader.Pkg.PkgArg)...)
-			}
+		if reader, hit := cache.LookupHIR(aid); hit {
 			stateMu.Lock()
 			depHIRs[pf.ImportPath] = reader.Pkg
+			hirReaders[pf.ImportPath] = reader
 			stateMu.Unlock()
 			imp.registerLazy(pf, req.Target, aid)
-			outs[idx] = out
 			return nil
 		}
 
-		// Cache miss: full single-pass frontend -> Unified HIR -> Flat Go-MIR -> LLVM 22!
 		cp, err := frontend.ParseAndCheck(frontend.Config{
 			PkgPath:   pf.ImportPath,
 			PkgDir:    pf.Dir,
@@ -299,7 +279,6 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			expStore.PutAPI(aid, pf.Sources)
 		}
 
-		// Snapshot read-only dependency maps for HIR building (all deps already finished).
 		stateMu.RLock()
 		depHIRSnap := make(map[string]*hir.Package, len(depHIRs))
 		for k, v := range depHIRs {
@@ -314,12 +293,107 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		if err != nil {
 			return err
 		}
+		if cache != nil {
+			if err := cache.StoreHIR(aid, hirBlob); err != nil {
+				return err
+			}
+		}
 		reader, err := hir.Open(hirBlob)
 		if err != nil {
 			return err
 		}
+		stateMu.Lock()
+		depHIRs[pf.ImportPath] = hirPkg
+		hirReaders[pf.ImportPath] = reader
+		checkedByPath[pf.ImportPath] = cp
+		stateMu.Unlock()
+		return nil
+	})
+	if hirErr != nil {
+		return stats, hirErr
+	}
 
-		unit, err := buildBackendUnit(reader, req.Target, false, int(req.Opts.OptLevel))
+	// Phase 2: Closed-world reachability & pure-init / reflect method-table pruning!
+	// Unreachable pure-init packages (such as `unicode` when only bytes.Buffer is used)
+	// skip MIR + LLVM 22 codegen and linking completely.
+	var reachRep *reach.Report
+	pruneReflect := false
+	if req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo && len(pkgs) > 0 {
+		knownPkgs := make(map[string]bool, len(pkgs))
+		for _, pf := range pkgs {
+			knownPkgs[pf.ImportPath] = true
+		}
+		asmRefs := make(map[string][]string)
+		for _, pf := range pkgs {
+			if len(pf.AsmFiles) == 0 {
+				continue
+			}
+			srcs := make([]string, len(pf.AsmFiles))
+			for i, af := range pf.AsmFiles {
+				srcs[i] = af.Src
+			}
+			deps := append([]string(nil), pf.Imports...)
+			deps = append(deps, reach.ExtractAsmPkgRefs(srcs, knownPkgs)...)
+			asmRefs[pf.ImportPath] = deps
+		}
+		entryPath := pkgs[len(pkgs)-1].ImportPath
+		reachRep = reach.Analyze(entryPath, hirReaders, asmRefs)
+		pruneReflect = !reachRep.NeedsAllMethodTables()
+	}
+
+	// Phase 3: Flat full-CPU parallel MIR + LLVM 22 codegen ONLY for reachable packages!
+	// All .llgounified HIR blobs are already ready, so zero dependency edges exist here.
+	var codegenNodes []builddag.Node
+	for idx, pf := range pkgs {
+		if reachRep != nil && !reachRep.ReachablePkgs[pf.ImportPath] {
+			outs[idx].pruned = true
+			continue
+		}
+		codegenNodes = append(codegenNodes, builddag.Node{ID: pf.ImportPath})
+	}
+
+	cgErr := builddag.Run(context.Background(), codegenNodes, 0, func(ctx context.Context, impPath string) error {
+		idx := pkgIdxByPath[impPath]
+		pf := pkgByPath[impPath]
+		aid := actionIDs[impPath]
+		objKey := aid
+		if pruneReflect {
+			objKey = aid + "_nr"
+		}
+		reader := hirReaders[impPath]
+		var out pkgBuildOut
+
+		wantInit := reader.Pkg.HasInit && (reachRep == nil || reachRep.ReachableInits[impPath])
+		if wantInit {
+			out.initSym = reader.Pkg.Path + ".init"
+		}
+
+		// Fast path: cached .o hit!
+		if cachedObj, hit := cache.LookupObj(objKey); hit {
+			out.cacheHit = true
+			out.objs = append(out.objs, cachedObj)
+			out.objs = append(out.objs, cache.LookupAsm(aid)...)
+			if reader.Pkg.Name == "main" {
+				out.mainSym = reader.Pkg.Path + ".main"
+			}
+			if reader.Pkg.LLGoFiles != nil {
+				nfObjs, err := compileLLGoFiles(pf.Dir, reader.Pkg.LLGoFiles, targetFP, req.CacheDir, tmpDir)
+				if err != nil {
+					return err
+				}
+				out.objs = append(out.objs, nfObjs...)
+			}
+			out.objs = append(out.objs, cgoObjsByPath[pf.ImportPath]...)
+			out.extraLinkFlags = append(out.extraLinkFlags, cgoFlagsByPath[pf.ImportPath]...)
+			if reader.Pkg.PkgKind == directive.PkgLinkExtern && reader.Pkg.PkgArg != "" {
+				out.extraLinkFlags = append(out.extraLinkFlags, strings.Fields(reader.Pkg.PkgArg)...)
+			}
+			outs[idx] = out
+			return nil
+		}
+
+		// Cache miss: MIR -> passes -> LLVM 22 object emission!
+		unit, err := buildBackendUnit(reader, req.Target, false, int(req.Opts.OptLevel), pruneReflect)
 		if err != nil {
 			return err
 		}
@@ -332,7 +406,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 
 		var objPath string
 		if cache != nil {
-			objPath, err = cache.Store(aid, hirBlob, res.Object)
+			objPath, err = cache.StoreObj(objKey, res.Object)
 			if err != nil {
 				return err
 			}
@@ -344,49 +418,63 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		}
 		out.objs = append(out.objs, objPath)
 
-		// Compile real Plan 9 assembly (.s) files via pure-Go internal/plan9asm
-		// -> textual LLVM IR (.ll) -> backend.LLCompiler (in-memory LLVM 22).
+		// Compile real Plan 9 assembly (.s) files via pure-Go internal/plan9asm -> LLVM 22.
 		if len(pf.AsmFiles) > 0 {
-			llComp, ok := req.Backend.(backend.LLCompiler)
-			if !ok {
-				return fmt.Errorf("package %s: backend does not support compiling Plan 9 assembly (.ll)", pf.ImportPath)
-			}
-			pkgSnap := imp.snapshotPkgs()
-			var asmObjBytes [][]byte
-			for aIdx, af := range pf.AsmFiles {
-				irText, err := plan9asm.TranslatePackageAsm(pf.ImportPath, cp, pkgSnap, pf.Sources, af.Name, []byte(af.Src))
-				if err != nil {
-					return fmt.Errorf("package %s: %w", pf.ImportPath, err)
+			if cachedAsm := cache.LookupAsm(aid); len(cachedAsm) > 0 {
+				out.objs = append(out.objs, cachedAsm...)
+			} else {
+				llComp, ok := req.Backend.(backend.LLCompiler)
+				if !ok {
+					return fmt.Errorf("package %s: backend does not support compiling Plan 9 assembly (.ll)", pf.ImportPath)
 				}
-				if irText == "" {
-					continue
+				cp := checkedByPath[impPath]
+				if cp == nil {
+					var perr error
+					cp, perr = frontend.ParseAndCheck(frontend.Config{
+						PkgPath:   pf.ImportPath,
+						PkgDir:    pf.Dir,
+						GoVersion: pf.GoVersion,
+						Target:    req.Target,
+						Importer:  imp,
+					}, pf.Sources)
+					if perr != nil {
+						return fmt.Errorf("package %s: %w", pf.ImportPath, perr)
+					}
 				}
-				asmRes, err := llComp.CompileLL(irText, opts)
-				if err != nil {
-					return fmt.Errorf("package %s: compile asm %s: %w", pf.ImportPath, filepath.Base(af.Name), err)
+				pkgSnap := imp.snapshotPkgs()
+				var asmObjBytes [][]byte
+				for aIdx, af := range pf.AsmFiles {
+					irText, err := plan9asm.TranslatePackageAsm(pf.ImportPath, cp, pkgSnap, pf.Sources, af.Name, []byte(af.Src))
+					if err != nil {
+						return fmt.Errorf("package %s: %w", pf.ImportPath, err)
+					}
+					if irText == "" {
+						continue
+					}
+					asmRes, err := llComp.CompileLL(irText, opts)
+					if err != nil {
+						return fmt.Errorf("package %s: compile asm %s: %w", pf.ImportPath, filepath.Base(af.Name), err)
+					}
+					if cache != nil {
+						asmObjBytes = append(asmObjBytes, asmRes.Object)
+					} else {
+						ap := filepath.Join(tmpDir, fmt.Sprintf("pkg_%d_asm_%d.o", idx, aIdx))
+						if err := os.WriteFile(ap, asmRes.Object, 0o644); err != nil {
+							return err
+						}
+						out.objs = append(out.objs, ap)
+					}
 				}
-				if cache != nil {
-					asmObjBytes = append(asmObjBytes, asmRes.Object)
-				} else {
-					ap := filepath.Join(tmpDir, fmt.Sprintf("pkg_%d_asm_%d.o", idx, aIdx))
-					if err := os.WriteFile(ap, asmRes.Object, 0o644); err != nil {
+				if cache != nil && len(asmObjBytes) > 0 {
+					cachedAsm, err := cache.StoreAsm(aid, asmObjBytes)
+					if err != nil {
 						return err
 					}
-					out.objs = append(out.objs, ap)
+					out.objs = append(out.objs, cachedAsm...)
 				}
-			}
-			if cache != nil && len(asmObjBytes) > 0 {
-				cachedAsm, err := cache.StoreAsm(aid, asmObjBytes)
-				if err != nil {
-					return err
-				}
-				out.objs = append(out.objs, cachedAsm...)
 			}
 		}
 
-		if reader.Pkg.HasInit {
-			out.initSym = reader.Pkg.Path + ".init"
-		}
 		if reader.Pkg.Name == "main" {
 			out.mainSym = reader.Pkg.Path + ".main"
 			if unit.EntryMainIsCoro {
@@ -406,17 +494,14 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		if reader.Pkg.PkgKind == directive.PkgLinkExtern && reader.Pkg.PkgArg != "" {
 			out.extraLinkFlags = append(out.extraLinkFlags, strings.Fields(reader.Pkg.PkgArg)...)
 		}
-
-		stateMu.Lock()
-		depHIRs[pf.ImportPath] = hirPkg
-		stateMu.Unlock()
 		outs[idx] = out
 		return nil
 	})
-	if dagErr != nil {
-		return stats, dagErr
+	if cgErr != nil {
+		return stats, cgErr
 	}
 
+	stats.TotalPackages = 0
 	var objFiles []string
 	var initSyms []string
 	var mainSym string
@@ -424,6 +509,10 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	var extraLinkFlags []string
 	for idx, pf := range pkgs {
 		o := outs[idx]
+		if o.pruned {
+			continue
+		}
+		stats.TotalPackages++
 		if o.cacheHit {
 			stats.CacheHits++
 			stats.SkippedCodegen = append(stats.SkippedCodegen, pf.ImportPath)
@@ -468,7 +557,10 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	// Emit tiny weak-linkage GOROOT runtime hooks only when GOROOT stdlib
 	// packages that reference them are actually in the build graph.
 	needStdHooks := false
-	for _, pf := range pkgs {
+	for idx, pf := range pkgs {
+		if outs[idx].pruned {
+			continue
+		}
 		if pf.ImportPath == "internal/cpu" || pf.ImportPath == "internal/bytealg" {
 			needStdHooks = true
 			break
@@ -501,7 +593,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	return stats, nil
 }
 
-func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, optLevel int) (*backend.Unit, error) {
+func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, optLevel int, pruneReflect bool) (*backend.Unit, error) {
 	unit := &backend.Unit{
 		PkgPath: reader.Pkg.Path,
 		Target:  spec,
@@ -514,11 +606,14 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		for i, m := range vt.Methods {
 			ms[i] = reader.Pkg.Str(m)
 		}
-		amNames := make([]string, len(vt.AllMethodNames))
-		amSyms := make([]string, len(vt.AllMethodSyms))
-		for i := range vt.AllMethodNames {
-			amNames[i] = reader.Pkg.Str(vt.AllMethodNames[i])
-			amSyms[i] = reader.Pkg.Str(vt.AllMethodSyms[i])
+		var amNames, amSyms []string
+		if !pruneReflect {
+			amNames = make([]string, len(vt.AllMethodNames))
+			amSyms = make([]string, len(vt.AllMethodSyms))
+			for i := range vt.AllMethodNames {
+				amNames[i] = reader.Pkg.Str(vt.AllMethodNames[i])
+				amSyms[i] = reader.Pkg.Str(vt.AllMethodSyms[i])
+			}
 		}
 		unit.VTables = append(unit.VTables, backend.VTableDecl{
 			Sym:            reader.Pkg.Str(vt.Sym),

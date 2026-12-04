@@ -53,6 +53,54 @@ func ComputeActionID(pf *PackageFiles, targetFP string, opt backend.OptLevel, de
 	return hex.EncodeToString(h.Sum(nil))[:24]
 }
 
+// LookupHIR retrieves only the cached Unified HIR Reader for actionID.
+func (c *Cache) LookupHIR(actionID string) (*hir.Reader, bool) {
+	if c == nil || c.Dir == "" {
+		return nil, false
+	}
+	blob, err := os.ReadFile(filepath.Join(c.Dir, actionID+".llgounified"))
+	if err != nil {
+		return nil, false
+	}
+	r, err := hir.Open(blob)
+	if err != nil {
+		return nil, false
+	}
+	return r, true
+}
+
+// StoreHIR atomically persists a package's .llgounified blob.
+func (c *Cache) StoreHIR(actionID string, hirBlob []byte) error {
+	if c == nil || c.Dir == "" {
+		return nil
+	}
+	return writeAtomic(filepath.Join(c.Dir, actionID+".llgounified"), hirBlob)
+}
+
+// LookupObj retrieves a cached object file path for objKey.
+func (c *Cache) LookupObj(objKey string) (string, bool) {
+	if c == nil || c.Dir == "" {
+		return "", false
+	}
+	objPath := filepath.Join(c.Dir, objKey+".o")
+	if _, err := os.Stat(objPath); err != nil {
+		return "", false
+	}
+	return objPath, true
+}
+
+// StoreObj atomically persists a compiled object file under objKey.
+func (c *Cache) StoreObj(objKey string, objBytes []byte) (string, error) {
+	if c == nil || c.Dir == "" {
+		return "", nil
+	}
+	objPath := filepath.Join(c.Dir, objKey+".o")
+	if err := writeAtomic(objPath, objBytes); err != nil {
+		return "", err
+	}
+	return objPath, nil
+}
+
 // Lookup retrieves a cached Unified HIR Reader (lazy Sec 3!) and object file
 // path when actionID is present in the cache.
 func (c *Cache) Lookup(actionID string) (reader *hir.Reader, objPath string, ok bool) {
