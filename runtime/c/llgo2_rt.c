@@ -769,3 +769,64 @@ void __llgo2_chan_close(void* chp) {
         rq_push(r);
     }
 }
+
+// Non-blocking channel try-send/try-recv for Go `select` (never parks g_cur_coro).
+bool __llgo2_chan_try_send_nb(void* chp, void* val_ptr) {
+    llgo2_chan* ch = (llgo2_chan*)chp;
+    if (!ch) return false;
+    if (ch->closed) {
+        fprintf(stderr, "panic: send on closed channel\n");
+        abort();
+    }
+    if (ch->recvq_head != NULL) {
+        llgo2_coro* r = wq_pop(&ch->recvq_head, &ch->recvq_tail);
+        if (r->recv_dst && val_ptr) {
+            memcpy(r->recv_dst, val_ptr, (size_t)ch->elem_size);
+        }
+        if (r->recv_ok) *r->recv_ok = true;
+        r->handoff_done = 1;
+        rq_push(r);
+        return true;
+    }
+    if (ch->cap > 0 && ch->count < ch->cap) {
+        memcpy(ch->buf + (size_t)(ch->tail * ch->elem_size), val_ptr, (size_t)ch->elem_size);
+        ch->tail = (ch->tail + 1) % ch->cap;
+        ch->count++;
+        return true;
+    }
+    return false;
+}
+
+bool __llgo2_chan_try_recv_nb(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
+    llgo2_chan* ch = (llgo2_chan*)chp;
+    if (!ch) return false;
+    if (ch->cap > 0 && ch->count > 0) {
+        memcpy(out_val_ptr, ch->buf + (size_t)(ch->head * ch->elem_size), (size_t)ch->elem_size);
+        if (out_ok_ptr) *out_ok_ptr = true;
+        ch->head = (ch->head + 1) % ch->cap;
+        ch->count--;
+        if (ch->sendq_head != NULL) {
+            llgo2_coro* s = wq_pop(&ch->sendq_head, &ch->sendq_tail);
+            memcpy(ch->buf + (size_t)(ch->tail * ch->elem_size), s->send_src, (size_t)ch->elem_size);
+            ch->tail = (ch->tail + 1) % ch->cap;
+            ch->count++;
+            s->handoff_done = 1;
+            rq_push(s);
+        }
+        return true;
+    }
+    if (ch->sendq_head != NULL) {
+        llgo2_coro* s = wq_pop(&ch->sendq_head, &ch->sendq_tail);
+        memcpy(out_val_ptr, s->send_src, (size_t)ch->elem_size);
+        if (out_ok_ptr) *out_ok_ptr = true;
+        s->handoff_done = 1;
+        rq_push(s);
+        return true;
+    }
+    if (ch->closed) {
+        memset(out_val_ptr, 0, (size_t)ch->elem_size);
+        if (out_ok_ptr) *out_ok_ptr = false;
+        return true;
+    }
+    return false;
+}

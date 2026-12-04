@@ -149,6 +149,7 @@ const (
 	StmtBreak
 	StmtContinue
 	StmtChanSend // Channel send statement: Target <- Expr
+	StmtYield    // Cooperative coroutine yield (used by blocking select)
 )
 
 // ExprKind classifies typed HIR expressions.
@@ -193,6 +194,9 @@ const (
 	ExprChanRecv    // Channel receive: <-ch
 	ExprChanRecvOk  // Comma-ok channel receive: v, ok := <-ch -> TypeTuple{T, bool}
 	ExprClose       // Builtin close(ch)
+	ExprChanTrySend // Non-blocking try-send for select (Args: [ch, val]) -> bool
+	ExprChanTryRecv // Non-blocking try-recv for select (Args: [ch]) -> TypeTuple{Elem, ok, ready}
+	ExprTypeAssert  // Interface type assertion x.(T) or v,ok:=x.(T) (IntVal=typeHash, BoolVal=commaOk)
 )
 
 // BinaryOp identifies binary and unary operators.
@@ -284,6 +288,7 @@ type ExternalDecl struct {
 type VTableDesc struct {
 	Sym         StrID
 	ConcreteSym StrID
+	TypeHash    uint64
 	IfaceType   TypeID
 	Methods     []StrID
 }

@@ -295,6 +295,9 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 
 		case hir.StmtGo:
 			mb.lowerGoStmt(&s.Expr, s.Line)
+
+		case hir.StmtYield:
+			mb.curMem = mb.fn.Emit(mb.curBlock, OpCoroSuspend, 0, 0, "", 0, s.Line, mb.curMem)
 		}
 	}
 }
@@ -611,6 +614,37 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		ch := mb.lowerExpr(&e.Args[0])
 		mb.curMem = mb.fn.Emit(mb.curBlock, OpChanClose, 0, 0, "", 0, e.Line, ch, mb.curMem)
 		return mb.curMem
+	case hir.ExprChanTrySend:
+		ch := mb.lowerExpr(&e.Args[0])
+		val := mb.lowerExpr(&e.Args[1])
+		elemSz := mb.typeSize(e.Args[1].Type)
+		if elemSz <= 0 {
+			elemSz = 8
+		}
+		res := mb.fn.Emit(mb.curBlock, OpChanTrySend, e.Type, elemSz, "", FlagNonBlocking, e.Line, ch, val, mb.curMem)
+		mb.curMem = res
+		return res
+	case hir.ExprChanTryRecv:
+		ch := mb.lowerExpr(&e.Args[0])
+		elemSz := int64(8)
+		if int(e.Type) < len(mb.pkg.Types) && len(mb.pkg.Types[e.Type].Fields) >= 1 {
+			elemSz = mb.typeSize(mb.pkg.Types[e.Type].Fields[0].Type)
+			if elemSz <= 0 {
+				elemSz = 8
+			}
+		}
+		res := mb.fn.Emit(mb.curBlock, OpChanTryRecv, e.Type, elemSz, "", FlagNonBlocking, e.Line, ch, mb.curMem)
+		mb.curMem = res
+		return res
+	case hir.ExprTypeAssert:
+		iv := mb.lowerExpr(&e.Args[0])
+		sym := ""
+		if e.BoolVal {
+			sym = "ok"
+		}
+		res := mb.fn.Emit(mb.curBlock, OpTypeAssert, e.Type, e.IntVal, sym, 0, e.Line, iv, mb.curMem)
+		mb.curMem = res
+		return res
 	case hir.ExprBinary:
 		// Short-circuit && and ||.
 		if e.Op == hir.BinLogAnd || e.Op == hir.BinLogOr {

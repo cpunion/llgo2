@@ -103,6 +103,7 @@ func Encode(unit *backend.Unit) []byte {
 	writeU32(&w, uint32(len(unit.VTables)))
 	for _, vt := range unit.VTables {
 		writeStr(&w, vt.Sym)
+		writeI64(&w, int64(vt.TypeHash))
 		writeU32(&w, uint32(len(vt.Methods)))
 		for _, m := range vt.Methods {
 			writeStr(&w, m)

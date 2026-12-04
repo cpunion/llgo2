@@ -134,6 +134,7 @@ enum MirOp : uint16_t {
     OpChanClose = 68,
     OpChanTrySend = 69,
     OpChanTryRecv = 70,
+    OpTypeAssert = 71,
 };
 
 enum MirFlags : uint32_t {
@@ -437,9 +438,9 @@ struct UnitLowering {
             ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
         } else if (sym == "__llgo2_chan_make") {
             ft = llvm::FunctionType::get(ptrTy, {i64Ty, i64Ty, i64Ty}, false);
-        } else if (sym == "__llgo2_chan_try_send") {
+        } else if (sym == "__llgo2_chan_try_send" || sym == "__llgo2_chan_try_send_nb") {
             ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy}, false);
-        } else if (sym == "__llgo2_chan_try_recv") {
+        } else if (sym == "__llgo2_chan_try_recv" || sym == "__llgo2_chan_try_recv_nb") {
             ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy, ptrTy}, false);
         } else if (sym == "__llgo2_chan_close") {
             ft = llvm::FunctionType::get(voidTy, {ptrTy}, false);
@@ -691,15 +692,18 @@ int llgo2_compile_unit(llgo2_session* sess,
         if (!d.go_name.empty()) ul.funcs_by_goname[d.go_name] = fn;
     }
 
-    // 3b. Decode & emit static constant interface vtables ([N x ptr]).
+    // 3b. Decode & emit static constant interface vtables ([1 + N x ptr]: slot 0 = TypeHash, 1..N = methods).
     uint32_t n_vtables = r.u32();
     ul.vtables.resize(n_vtables, nullptr);
     auto* ptrTy = llvm::PointerType::getUnqual(sess->ctx);
+    auto* i64TyTop = llvm::Type::getInt64Ty(sess->ctx);
     for (uint32_t vi = 0; vi < n_vtables; vi++) {
         std::string vt_sym = r.str();
+        uint64_t type_hash = static_cast<uint64_t>(r.i64());
         uint32_t nm = r.u32();
         std::vector<llvm::Constant*> mptrs;
-        mptrs.reserve(nm);
+        mptrs.reserve(nm + 1);
+        mptrs.push_back(llvm::ConstantExpr::getIntToPtr(llvm::ConstantInt::get(i64TyTop, type_hash), ptrTy));
         for (uint32_t mi = 0; mi < nm; mi++) {
             std::string msym = r.str();
             llvm::Function* mfn = nullptr;
@@ -1180,7 +1184,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                         llvm::Value* vtPtr = builder.CreateExtractValue(iv, {0});
                         llvm::Value* dataPtr = builder.CreateExtractValue(iv, {1});
                         llvm::Value* slotPtr = builder.CreateInBoundsGEP(
-                            ptrTy, vtPtr, llvm::ConstantInt::get(ul.wordIntTy(), wv.aux_int));
+                            ptrTy, vtPtr, llvm::ConstantInt::get(ul.wordIntTy(), wv.aux_int + 1));
                         llvm::Value* fnPtr = builder.CreateLoad(ptrTy, slotPtr);
                         uint32_t sigTid = 0;
                         uint32_t ifaceTid = wf.values[ifaceId].type;
@@ -1348,20 +1352,102 @@ int llgo2_compile_unit(llgo2_session* sess,
                     }
                     case OpChanTrySend: {
                         llvm::Value* ch = llvals[arg_of(wv, 0)];
-                        llvm::Value* valPtr = llvals[arg_of(wv, 1)];
-                        llvals[vid] = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_chan_try_send"), {ch, valPtr});
+                        llvm::Value* varg = llvals[arg_of(wv, 1)];
+                        if ((wv.flags & FlagNonBlocking) != 0) {
+                            // Select non-blocking try-send: varg is value, materialize into temp alloca.
+                            llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
+                            auto* tmp = eb.CreateAlloca(varg->getType());
+                            builder.CreateStore(varg, tmp);
+                            llvals[vid] = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_chan_try_send_nb"), {ch, tmp});
+                        } else {
+                            llvals[vid] = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_chan_try_send"), {ch, varg});
+                        }
                         break;
                     }
                     case OpChanTryRecv: {
                         llvm::Value* ch = llvals[arg_of(wv, 0)];
-                        llvm::Value* outValPtr = llvals[arg_of(wv, 1)];
-                        llvm::Value* outOkPtr = llvals[arg_of(wv, 2)];
-                        llvals[vid] = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_chan_try_recv"), {ch, outValPtr, outOkPtr});
+                        if ((wv.flags & FlagNonBlocking) != 0) {
+                            // Select non-blocking try-recv returning TypeTuple{Elem, ok, ready}.
+                            auto* st = llvm::cast<llvm::StructType>(lty);
+                            llvm::Type* elemTy = st->getElementType(0);
+                            llvm::Type* i1Ty = llvm::Type::getInt1Ty(sess->ctx);
+                            llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
+                            auto* valTmp = eb.CreateAlloca(elemTy);
+                            auto* okTmp = eb.CreateAlloca(llvm::Type::getInt8Ty(sess->ctx));
+                            builder.CreateStore(llvm::Constant::getNullValue(elemTy), valTmp);
+                            builder.CreateStore(llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0), okTmp);
+                            llvm::Value* ready = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_chan_try_recv_nb"), {ch, valTmp, okTmp});
+                            llvm::Value* vLd = builder.CreateLoad(elemTy, valTmp);
+                            llvm::Value* okByte = builder.CreateLoad(llvm::Type::getInt8Ty(sess->ctx), okTmp);
+                            llvm::Value* okBool = builder.CreateICmpNE(okByte, llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0));
+                            llvm::Value* tup = llvm::UndefValue::get(st);
+                            tup = builder.CreateInsertValue(tup, vLd, {0});
+                            tup = builder.CreateInsertValue(tup, okBool, {1});
+                            tup = builder.CreateInsertValue(tup, ready, {2});
+                            llvals[vid] = tup;
+                        } else {
+                            llvm::Value* outValPtr = llvals[arg_of(wv, 1)];
+                            llvm::Value* outOkPtr = llvals[arg_of(wv, 2)];
+                            llvals[vid] = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_chan_try_recv"), {ch, outValPtr, outOkPtr});
+                        }
                         break;
                     }
                     case OpChanClose: {
                         llvm::Value* ch = llvals[arg_of(wv, 0)];
                         builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_chan_close"), {ch});
+                        break;
+                    }
+                    case OpTypeAssert: {
+                        llvm::Value* iv = llvals[arg_of(wv, 0)];
+                        llvm::Value* vtPtr = builder.CreateExtractValue(iv, {0});
+                        llvm::Value* dataPtr = builder.CreateExtractValue(iv, {1});
+                        bool commaOk = (wv.aux_sym == "ok");
+                        llvm::Type* targetTy = lty;
+                        if (commaOk && lty->isStructTy() && lty->getStructNumElements() >= 2) {
+                            targetTy = lty->getStructElementType(0);
+                        }
+                        auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+                        llvm::Value* nonNull = builder.CreateICmpNE(vtPtr, llvm::ConstantPointerNull::get(ptrTy));
+                        auto* chkBB = llvm::BasicBlock::Create(sess->ctx, "ta.chk", llfn);
+                        auto* hitBB = llvm::BasicBlock::Create(sess->ctx, "ta.hit", llfn);
+                        auto* missBB = llvm::BasicBlock::Create(sess->ctx, "ta.miss", llfn);
+                        auto* joinBB = llvm::BasicBlock::Create(sess->ctx, "ta.join", llfn);
+                        builder.CreateCondBr(nonNull, chkBB, missBB);
+
+                        builder.SetInsertPoint(chkBB);
+                        llvm::Value* hashPtr = builder.CreateLoad(ptrTy, vtPtr);
+                        llvm::Value* actualHash = builder.CreatePtrToInt(hashPtr, i64Ty);
+                        llvm::Value* match = builder.CreateICmpEQ(actualHash, llvm::ConstantInt::get(i64Ty, static_cast<uint64_t>(wv.aux_int)));
+                        builder.CreateCondBr(match, hitBB, missBB);
+
+                        builder.SetInsertPoint(hitBB);
+                        llvm::Value* hitVal = targetTy->isPointerTy() ? dataPtr : builder.CreateLoad(targetTy, dataPtr);
+                        builder.CreateBr(joinBB);
+
+                        builder.SetInsertPoint(missBB);
+                        if (!commaOk) {
+                            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_nil"));
+                            builder.CreateUnreachable();
+                        } else {
+                            builder.CreateBr(joinBB);
+                        }
+
+                        builder.SetInsertPoint(joinBB);
+                        exitBBs[bi] = joinBB;
+                        if (commaOk) {
+                            auto* valPhi = builder.CreatePHI(targetTy, 2);
+                            valPhi->addIncoming(hitVal, hitBB);
+                            valPhi->addIncoming(llvm::Constant::getNullValue(targetTy), missBB);
+                            auto* okPhi = builder.CreatePHI(llvm::Type::getInt1Ty(sess->ctx), 2);
+                            okPhi->addIncoming(llvm::ConstantInt::get(llvm::Type::getInt1Ty(sess->ctx), 1), hitBB);
+                            okPhi->addIncoming(llvm::ConstantInt::get(llvm::Type::getInt1Ty(sess->ctx), 0), missBB);
+                            llvm::Value* tup = llvm::UndefValue::get(lty);
+                            tup = builder.CreateInsertValue(tup, valPhi, {0});
+                            tup = builder.CreateInsertValue(tup, okPhi, {1});
+                            llvals[vid] = tup;
+                        } else {
+                            llvals[vid] = hitVal;
+                        }
                         break;
                     }
                     case OpAdd: case OpSub: case OpMul: case OpDiv: case OpRem:

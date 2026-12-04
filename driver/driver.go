@@ -308,8 +308,9 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			ms[i] = reader.Pkg.Str(m)
 		}
 		unit.VTables = append(unit.VTables, backend.VTableDecl{
-			Sym:     reader.Pkg.Str(vt.Sym),
-			Methods: ms,
+			Sym:      reader.Pkg.Str(vt.Sym),
+			TypeHash: vt.TypeHash,
+			Methods:  ms,
 		})
 	}
 

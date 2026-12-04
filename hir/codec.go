@@ -110,6 +110,7 @@ func Encode(p *Package) ([]byte, error) {
 	for _, vt := range p.VTables {
 		writeUvarint(&sec1, uint64(vt.Sym))
 		writeUvarint(&sec1, uint64(vt.ConcreteSym))
+		writeUvarint(&sec1, vt.TypeHash)
 		writeUvarint(&sec1, uint64(vt.IfaceType))
 		writeUvarint(&sec1, uint64(len(vt.Methods)))
 		for _, m := range vt.Methods {
@@ -314,6 +315,7 @@ func Open(data []byte) (*Reader, error) {
 			vt := VTableDesc{
 				Sym:         StrID(r1.readUvarint()),
 				ConcreteSym: StrID(r1.readUvarint()),
+				TypeHash:    r1.readUvarint(),
 				IfaceType:   TypeID(r1.readUvarint()),
 			}
 			nm := int(r1.readUvarint())

@@ -11,6 +11,7 @@ import (
 
 	"github.com/xgo-dev/llgo2/backend"
 	"github.com/xgo-dev/llgo2/backend/llvm"
+	"github.com/xgo-dev/llgo2/backend/router"
 	"github.com/xgo-dev/llgo2/driver"
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/target"
@@ -27,6 +28,7 @@ func main() {
 	goVer := fs.String("gover", "go1.26", "Go language version (go1.20-go1.28)")
 	optFlag := fs.String("O", "0", "optimization level: 0, 1, 2, 3, s, z")
 	namedTarget := fs.String("target", "", "named target profile (e.g. wasi, esp32c3, cortex-m4)")
+	backendFlag := fs.String("backend", "auto", "codegen backend: auto, llvm, tier0")
 	_ = fs.Parse(os.Args[2:])
 	if fs.NArg() < 1 {
 		usage()
@@ -38,10 +40,15 @@ func main() {
 		fatal(err)
 	}
 	opt := parseOpt(*optFlag)
-	be, err := llvm.New(spec, opt, opt == backend.OptOs || opt == backend.OptOz)
-	if err != nil {
-		fatal(err)
+	mode := router.Mode(*backendFlag)
+	var primary backend.Backend
+	if mode != router.ModeTier0 {
+		primary, err = llvm.New(spec, opt, opt == backend.OptOs || opt == backend.OptOz)
+		if err != nil {
+			fatal(err)
+		}
 	}
+	be := router.New(mode, primary, "llvm-22")
 	defer be.Close()
 
 	rtPath := findRuntimeC()
@@ -189,7 +196,7 @@ func runModuleCmd(sub, dir, outPath string, spec *target.Spec, be backend.Backen
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: llgo2 <build|run|ir> [-o out] [-O 0|2|s|z] [-gover go1.26] [-target name] <file.go>")
+	fmt.Fprintln(os.Stderr, "usage: llgo2 <build|run|ir> [-o out] [-O 0|2|s|z] [-gover go1.26] [-target name] [-backend auto|llvm|tier0] <file.go|dir>")
 }
 
 func fatal(err error) {

@@ -43,8 +43,9 @@ type GlobalDecl struct {
 
 // VTableDecl describes a concrete-to-interface method dispatch table.
 type VTableDecl struct {
-	Sym     string
-	Methods []string
+	Sym      string
+	TypeHash uint64
+	Methods  []string
 }
 
 // TypeGCInfo carries precomputed exact GC pointer metadata for a HIR type.

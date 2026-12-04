@@ -122,6 +122,7 @@ const (
 	OpChanClose   // close(ch) (args: ch, mem)
 	OpChanTrySend // Low-MIR non-blocking try-send (args: ch, valPtr, mem) (AuxInt = elemSize) -> bool
 	OpChanTryRecv // Low-MIR non-blocking try-recv (args: ch, outValPtr, outOkPtr, mem) (AuxInt = elemSize) -> bool
+	OpTypeAssert  // Interface type assertion (args: iface, mem) (AuxInt = typeHash, AuxSym="ok" if comma-ok)
 )
 
 func (o Op) String() string {
@@ -197,6 +198,7 @@ func (o Op) String() string {
 		OpChanClose:     "go.chan_close",
 		OpChanTrySend:   "coro.chan_try_send",
 		OpChanTryRecv:   "coro.chan_try_recv",
+		OpTypeAssert:    "go.type_assert",
 	}
 	if int(o) < len(names) && names[o] != "" {
 		return names[o]
@@ -213,7 +215,7 @@ func (o Op) RequiresMem() bool {
 		OpCall, OpForeignCall, OpIntrinsic, OpPreemptCheck, OpCoroSuspend,
 		OpSliceMake, OpSliceAppend, OpCallClosure,
 		OpMapMake, OpMapGet, OpMapSet, OpMapDelete, OpMapLen,
-		OpChanMake, OpChanSend, OpChanRecv, OpChanClose, OpChanTrySend, OpChanTryRecv:
+		OpChanMake, OpChanSend, OpChanRecv, OpChanClose, OpChanTrySend, OpChanTryRecv, OpTypeAssert:
 		return true
 	default:
 		return false
@@ -229,7 +231,7 @@ func (o Op) ProducesMem() bool {
 		OpCall, OpForeignCall, OpIntrinsic, OpPreemptCheck, OpCoroSuspend,
 		OpSliceMake, OpSliceAppend, OpCallClosure,
 		OpMapMake, OpMapGet, OpMapSet, OpMapDelete, OpMapLen,
-		OpChanMake, OpChanSend, OpChanRecv, OpChanClose, OpChanTrySend, OpChanTryRecv:
+		OpChanMake, OpChanSend, OpChanRecv, OpChanClose, OpChanTrySend, OpChanTryRecv, OpTypeAssert:
 		return true
 	default:
 		return false
