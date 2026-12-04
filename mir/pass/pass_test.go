@@ -45,6 +45,40 @@ func TestEscapePromotesNonEscapingHeapAllocAndTagsNoScan(t *testing.T) {
 	if statsEsc.StackPromoted != 0 || fnEsc.Values[p2].Op != mir.OpHeapAlloc {
 		t.Fatalf("escaping OpHeapAlloc must NOT be promoted: op=%v", fnEsc.Values[p2].Op)
 	}
+
+	// Local array subsliced into bytes.(*Buffer).Write or append(dst, src...) MUST promote to stack!
+	fnIO := mir.NewFunc("writeBuf", spec)
+	wParam := fnIO.Emit(0, mir.OpParam, 1, 0, "w", 0, 1)
+	buf := fnIO.Emit(0, mir.OpHeapAlloc, 1, 22, "buf", 0, 1, 0)
+	lo := fnIO.Emit(0, mir.OpConstInt, 1, 0, "", 0, 1)
+	hi := fnIO.Emit(0, mir.OpConstInt, 1, 22, "", 0, 1)
+	sub := fnIO.Emit(0, mir.OpSliceSub, 1, 1, "", 0, 1, buf, lo, hi)
+	call := fnIO.Emit(0, mir.OpCall, 1, 0, "bytes.(*Buffer).Write", 0, 1, wParam, sub, buf)
+	fnIO.SetReturn(0, mir.NoValue, call)
+	var statsIO Stats
+	if err := RunFunc(fnIO, types, DefaultOptions(2), &statsIO); err != nil {
+		t.Fatalf("RunFunc(io) failed: %v", err)
+	}
+	if statsIO.StackPromoted != 1 || fnIO.Values[buf].Op != mir.OpAlloc {
+		t.Fatalf("expected non-retaining bytes.(*Buffer).Write buffer promoted to stack, got op=%v stats=%+v", fnIO.Values[buf].Op, statsIO)
+	}
+
+	// Local array subsliced into append(dst, tmp[i:]...) as src MUST promote to stack!
+	fnApp := mir.NewFunc("appendTmp", spec)
+	dstParam := fnApp.Emit(0, mir.OpParam, 1, 0, "dst", 0, 1)
+	tmp := fnApp.Emit(0, mir.OpHeapAlloc, 1, 24, "tmp", 0, 1, 0)
+	lo2 := fnApp.Emit(0, mir.OpConstInt, 1, 0, "", 0, 1)
+	hi2 := fnApp.Emit(0, mir.OpConstInt, 1, 24, "", 0, 1)
+	sub2 := fnApp.Emit(0, mir.OpSliceSub, 1, 1, "", 0, 1, tmp, lo2, hi2)
+	app := fnApp.Emit(0, mir.OpSliceAppendSlice, 1, 1, "", 0, 1, dstParam, sub2, tmp)
+	fnApp.SetReturn(0, app, app)
+	var statsApp Stats
+	if err := RunFunc(fnApp, types, DefaultOptions(2), &statsApp); err != nil {
+		t.Fatalf("RunFunc(app) failed: %v", err)
+	}
+	if statsApp.StackPromoted != 1 || fnApp.Values[tmp].Op != mir.OpAlloc {
+		t.Fatalf("expected append(dst, tmp[:]...) src buffer promoted to stack, got op=%v stats=%+v", fnApp.Values[tmp].Op, statsApp)
+	}
 }
 
 func TestProveBoundsCheckElimination(t *testing.T) {

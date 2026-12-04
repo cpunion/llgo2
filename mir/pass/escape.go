@@ -133,8 +133,8 @@ func valueEscapes(fn *mir.Func, root mir.ValueID, uses [][]mir.ValueID, returned
 			}
 
 			switch uv.Op {
-			case mir.OpLoad, mir.OpNilCheck:
-				// Reading contents through the pointer itself or nil-checking does not escape the pointer.
+			case mir.OpLoad, mir.OpNilCheck, mir.OpSliceIndex, mir.OpStringLen, mir.OpSliceCap, mir.OpCopy:
+				// Reading contents, length/cap, nil-checking, or copying bytes never escapes the pointer.
 				continue
 			case mir.OpStore:
 				// Store(dst, val, mem): using cur as dst does NOT escape cur;
@@ -148,17 +148,53 @@ func valueEscapes(fn *mir.Func, root mir.ValueID, uses [][]mir.ValueID, returned
 					return true
 				}
 				continue
-			case mir.OpFieldAddr:
-				// Derived interior pointer: follow its uses transitively.
+			case mir.OpFieldAddr, mir.OpSliceSub, mir.OpSliceElemAddr:
+				// Derived interior pointer or subslice: follow its uses transitively.
 				push(u, false)
 				continue
+			case mir.OpSliceAppendSlice:
+				// append(dst, src..., mem) copies elements out of src (args[1]) without
+				// retaining src's backing array pointer. Only dst (args[0]) escapes if returned.
+				if len(args) >= 2 && args[0] != cur.id {
+					continue
+				}
+				return true
 			case mir.OpPhi:
 				if (uv.Flags & mir.FlagIsMem) != 0 {
 					continue
 				}
 				push(u, false)
 				continue
-			case mir.OpCall, mir.OpForeignCall, mir.OpGoSpawn, mir.OpIfaceInvoke, mir.OpMakeInterface, mir.OpDeferPush,
+			case mir.OpCall:
+				// If cur is ONLY passed as the trailing Mem token, it does not escape.
+				if uv.Op.RequiresMem() && len(args) > 0 && args[len(args)-1] == cur.id {
+					passedAsData := false
+					for k := 0; k < len(args)-1; k++ {
+						if args[k] == cur.id {
+							passedAsData = true
+							break
+						}
+					}
+					if !passedAsData {
+						continue
+					}
+				}
+				// Proven non-retaining stdlib byte-slice I/O calls: args[1] (p []byte) is
+				// only read/written during the call and never retained after return.
+				if isNonRetainingByteSliceCall(uv.AuxSym) && len(args) >= 2 && args[0] != cur.id && args[1] == cur.id {
+					otherUse := false
+					for k := 2; k < len(args)-1; k++ {
+						if args[k] == cur.id {
+							otherUse = true
+							break
+						}
+					}
+					if !otherUse {
+						continue
+					}
+				}
+				return true
+			case mir.OpForeignCall, mir.OpGoSpawn, mir.OpIfaceInvoke, mir.OpMakeInterface, mir.OpDeferPush,
 				mir.OpCallClosure, mir.OpMakeClosure, mir.OpPackTuple, mir.OpSliceAppend, mir.OpMapSet:
 				// If cur is ONLY passed as the trailing Mem token, it does not escape!
 				if uv.Op.RequiresMem() && len(args) > 0 && args[len(args)-1] == cur.id {
@@ -190,6 +226,21 @@ func valueEscapes(fn *mir.Func, root mir.ValueID, uses [][]mir.ValueID, returned
 				return true
 			}
 		}
+	}
+	return false
+}
+
+// isNonRetainingByteSliceCall returns true for concrete stdlib I/O methods that
+// only read from or write into their second parameter (p []byte) without ever
+// retaining a pointer to p's backing array after returning.
+func isNonRetainingByteSliceCall(sym string) bool {
+	switch sym {
+	case "bytes.(*Buffer).Write",
+		"bytes.(*Buffer).Read",
+		"strings.(*Builder).Write",
+		"os.(*File).Write",
+		"os.(*File).Read":
+		return true
 	}
 	return false
 }

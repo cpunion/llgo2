@@ -33,18 +33,18 @@ func runStripMining(fn *mir.Func, stats *Stats) {
 		if preemptID == mir.NoValue {
 			continue
 		}
-		// Verify simple countable body: body block jumps directly back to header
-		// (or via a single post block) and contains no calls or nested loops.
-		bodyBlk := b.Succs[0]
-		if !isSimpleCallFreeLoopBody(fn, b.ID, bodyBlk) {
-			continue
-		}
-		// Verify header condition is a simple integer comparison (< or <=).
+		// Verify header condition is a simple integer comparison (<, <=, >, >=).
 		if b.Cond == mir.NoValue {
 			continue
 		}
 		condOp := fn.Values[b.Cond].Op
-		if condOp != mir.OpCmpLt && condOp != mir.OpCmpLeq {
+		if condOp != mir.OpCmpLt && condOp != mir.OpCmpLeq &&
+			condOp != mir.OpCmpGt && condOp != mir.OpCmpGeq {
+			continue
+		}
+		// Verify call-free loop body with no nested backedges (allows inner if/swap branches).
+		bodyBlk := b.Succs[0]
+		if !isSimpleCallFreeLoopBody(fn, b.ID, bodyBlk) {
 			continue
 		}
 		fn.Values[preemptID].AuxInt = DefaultStripMineChunk
@@ -53,27 +53,52 @@ func runStripMining(fn *mir.Func, stats *Stats) {
 }
 
 func isSimpleCallFreeLoopBody(fn *mir.Func, hdr, start mir.BlockID) bool {
-	visited := make(map[mir.BlockID]bool)
-	cur := start
-	for steps := 0; steps < 4; steps++ {
-		if cur == hdr {
-			return true
-		}
-		if visited[cur] || int(cur) >= len(fn.Blocks) {
+	if start == hdr {
+		return true
+	}
+	visited := make(map[mir.BlockID]bool, 8)
+	queue := []mir.BlockID{start}
+	visited[start] = true
+	reachesHdr := false
+	steps := 0
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		steps++
+		if steps > 16 || int(cur) >= len(fn.Blocks) {
 			return false
 		}
-		visited[cur] = true
 		blk := &fn.Blocks[cur]
 		for _, vid := range blk.Values {
 			switch fn.Values[vid].Op {
-			case mir.OpCall, mir.OpForeignCall, mir.OpIfaceInvoke, mir.OpGoSpawn, mir.OpCoroSuspend:
+			case mir.OpCall, mir.OpForeignCall, mir.OpIfaceInvoke, mir.OpCallClosure,
+				mir.OpGoSpawn, mir.OpCoroSuspend, mir.OpPreemptCheck,
+				mir.OpChanSend, mir.OpChanRecv, mir.OpChanTrySend, mir.OpChanTryRecv:
 				return false
 			}
 		}
-		if blk.Term != mir.TermJump || len(blk.Succs) != 1 {
+		switch blk.Term {
+		case mir.TermJump, mir.TermBranch:
+			for _, succ := range blk.Succs {
+				if succ == hdr {
+					reachesHdr = true
+					continue
+				}
+				// Disallow internal cycles (nested loops) inside the body.
+				if visited[succ] {
+					if succ < cur {
+						return false
+					}
+					continue
+				}
+				visited[succ] = true
+				queue = append(queue, succ)
+			}
+		case mir.TermReturn:
+			// Early return from a call-free loop body is still bounded.
+		default:
 			return false
 		}
-		cur = blk.Succs[0]
 	}
-	return cur == hdr
+	return reachesHdr
 }

@@ -124,6 +124,32 @@ void* __llgo2_alloc(int64_t size) {
     return __llgo2_alloc_gc(size, 0, 0);
 }
 
+// Per-thread 64 KiB bump-pointer slab for small immutable strings & slice
+// backing buffers (<= 512 B): 2-instruction fast path with zero lock and zero
+// per-object malloc/calloc overhead.
+#define LLGO2_TLS_SLAB_SIZE (64 * 1024)
+static LLGO2_TLS uint8_t* tls_bump_cur = NULL;
+static LLGO2_TLS uint8_t* tls_bump_end = NULL;
+
+static inline void* llgo2_tls_bump_alloc(size_t n) {
+    if (n <= 512) {
+        size_t aligned = (n + 7u) & ~7u;
+        if (aligned == 0) aligned = 8;
+        if (__builtin_expect(tls_bump_cur != NULL && (size_t)(tls_bump_end - tls_bump_cur) >= aligned, 1)) {
+            uint8_t* p = tls_bump_cur;
+            tls_bump_cur = p + aligned;
+            return p;
+        }
+        uint8_t* slab = (uint8_t*)calloc(1, LLGO2_TLS_SLAB_SIZE);
+        if (slab) {
+            tls_bump_cur = slab + aligned;
+            tls_bump_end = slab + LLGO2_TLS_SLAB_SIZE;
+            return slab;
+        }
+    }
+    return calloc(1, n ? n : 1);
+}
+
 typedef struct {
     const char* data;
     int64_t     len;
@@ -132,7 +158,7 @@ typedef struct {
 llgo2_string __llgo2_str_concat(const char* a_ptr, int64_t a_len,
                                 const char* b_ptr, int64_t b_len) {
     int64_t total = a_len + b_len;
-    char* buf = (char*)malloc((size_t)(total + 1));
+    char* buf = (char*)llgo2_tls_bump_alloc((size_t)(total + 1));
     if (a_len > 0 && a_ptr) {
         memcpy(buf, a_ptr, (size_t)a_len);
     }
@@ -275,7 +301,12 @@ void __llgo2_slice_make(llgo2_slice* out, int64_t elem_size, int64_t len, int64_
     if (elem_size <= 0) elem_size = 1;
     void* data = NULL;
     if (cap > 0) {
-        data = calloc((size_t)cap, (size_t)elem_size);
+        size_t total = (size_t)cap * (size_t)elem_size;
+        if (total <= 512) {
+            data = llgo2_tls_bump_alloc(total);
+        } else {
+            data = calloc((size_t)cap, (size_t)elem_size);
+        }
     }
     out->data = data;
     out->len = len;
@@ -292,7 +323,8 @@ void __llgo2_slice_grow(llgo2_slice* s, int64_t elem_size, int64_t new_len) {
     if (new_cap < new_len) {
         new_cap = new_len;
     }
-    void* next = calloc((size_t)new_cap, (size_t)elem_size);
+    size_t total = (size_t)new_cap * (size_t)elem_size;
+    void* next = total <= 512 ? llgo2_tls_bump_alloc(total) : calloc((size_t)new_cap, (size_t)elem_size);
     if (s->data && s->len > 0) {
         memcpy(next, s->data, (size_t)(s->len * elem_size));
     }
@@ -586,12 +618,12 @@ static bool               g_multi_core = false;
 static pthread_mutex_t g_gc_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_sched_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_sched_cv = PTHREAD_COND_INITIALIZER;
-#define GC_LOCK()      do { if (g_multi_core) pthread_mutex_lock(&g_gc_mu); } while (0)
-#define GC_UNLOCK()    do { if (g_multi_core) pthread_mutex_unlock(&g_gc_mu); } while (0)
-#define SCHED_LOCK()   do { if (g_multi_core) pthread_mutex_lock(&g_sched_mu); } while (0)
-#define SCHED_UNLOCK() do { if (g_multi_core) pthread_mutex_unlock(&g_sched_mu); } while (0)
-#define SCHED_SIGNAL() do { if (g_multi_core) pthread_cond_signal(&g_sched_cv); } while (0)
-#define SCHED_BCAST()  do { if (g_multi_core) pthread_cond_broadcast(&g_sched_cv); } while (0)
+#define GC_LOCK()      do { if (__builtin_expect(g_multi_core, 0)) pthread_mutex_lock(&g_gc_mu); } while (0)
+#define GC_UNLOCK()    do { if (__builtin_expect(g_multi_core, 0)) pthread_mutex_unlock(&g_gc_mu); } while (0)
+#define SCHED_LOCK()   do { if (__builtin_expect(g_multi_core, 0)) pthread_mutex_lock(&g_sched_mu); } while (0)
+#define SCHED_UNLOCK() do { if (__builtin_expect(g_multi_core, 0)) pthread_mutex_unlock(&g_sched_mu); } while (0)
+#define SCHED_SIGNAL() do { if (__builtin_expect(g_multi_core, 0)) pthread_cond_signal(&g_sched_cv); } while (0)
+#define SCHED_BCAST()  do { if (__builtin_expect(g_multi_core, 0)) pthread_cond_broadcast(&g_sched_cv); } while (0)
 #else
 #define GC_LOCK()      ((void)0)
 #define GC_UNLOCK()    ((void)0)
@@ -1020,6 +1052,42 @@ void __llgo2_coro_run_sync(void* resume_fn, void* frame) {
 }
 
 static void sched_worker_loop(void) {
+    // Fast-path single-core coroutine trampoline loop: zero locks, zero condvars,
+    // zero busy-worker accounting. Exits seamlessly into the multi-core loop if
+    // g_multi_core is enabled dynamically (e.g. via __llgo2_sched_ensure_bg).
+    while (!g_sched_done && !g_multi_core) {
+        llgo2_coro* c = g_rq_head;
+        if (__builtin_expect(!c, 0)) {
+            g_sched_done = true;
+            return;
+        }
+        g_rq_head = c->next;
+        if (!g_rq_head) g_rq_tail = NULL;
+        c->next = NULL;
+        c->running = 1;
+        c->pending_wake = 0;
+
+        tls_cur_coro = c;
+        int32_t status = c->resume(c->frame);
+        tls_cur_coro = NULL;
+
+        c->running = 0;
+        if (__builtin_expect(status == 0, 0)) {
+            bool was_main = (c->is_main != 0);
+            c->done = 1;
+            coro_unlink_and_free_locked(c);
+            if (was_main || g_total_coros == 0) {
+                g_sched_done = true;
+                return;
+            }
+        } else if (__builtin_expect(c->pending_wake, 0)) {
+            c->pending_wake = 0;
+            rq_push_locked(c);
+        } else if (__builtin_expect(g_rq_head == NULL && !g_multi_core, 0)) {
+            g_sched_done = true;
+            return;
+        }
+    }
     for (;;) {
         SCHED_LOCK();
         if (g_sched_done) {
@@ -1257,6 +1325,22 @@ void* __llgo2_chan_make(int64_t elem_size, int64_t cap, int64_t elem_has_ptr) {
     return ch;
 }
 
+static inline void llgo2_chan_copy(void* dst, const void* src, int64_t elem_size) {
+    if (__builtin_expect(elem_size == 8, 1)) {
+        uint64_t v;
+        memcpy(&v, src, 8);
+        memcpy(dst, &v, 8);
+    } else if (elem_size == 4) {
+        uint32_t v;
+        memcpy(&v, src, 4);
+        memcpy(dst, &v, 4);
+    } else if (elem_size == 1) {
+        *(uint8_t*)dst = *(const uint8_t*)src;
+    } else if (elem_size > 0) {
+        memcpy(dst, src, (size_t)elem_size);
+    }
+}
+
 bool __llgo2_chan_try_send(void* chp, void* val_ptr) {
     SCHED_LOCK();
     if (tls_cur_coro && tls_cur_coro->handoff_done) {
@@ -1276,7 +1360,7 @@ bool __llgo2_chan_try_send(void* chp, void* val_ptr) {
     if (ch->recvq_head != NULL) {
         llgo2_coro* r = wq_pop(&ch->recvq_head, &ch->recvq_tail);
         if (ch->elem_size > 0 && r->recv_dst && val_ptr) {
-            memcpy(r->recv_dst, val_ptr, (size_t)ch->elem_size);
+            llgo2_chan_copy(r->recv_dst, val_ptr, ch->elem_size);
         }
         if (r->recv_ok) *r->recv_ok = true;
         r->handoff_done = 1;
@@ -1286,7 +1370,7 @@ bool __llgo2_chan_try_send(void* chp, void* val_ptr) {
     }
     if (ch->cap > 0 && ch->count < ch->cap) {
         if (ch->elem_size > 0 && ch->buf && val_ptr) {
-            memcpy(ch->buf + (size_t)(ch->tail * ch->elem_size), val_ptr, (size_t)ch->elem_size);
+            llgo2_chan_copy(ch->buf + (size_t)(ch->tail * ch->elem_size), val_ptr, ch->elem_size);
         }
         ch->tail = (ch->tail + 1) % ch->cap;
         ch->count++;
@@ -1315,7 +1399,7 @@ bool __llgo2_chan_try_recv(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
     }
     if (ch->has_handoff) {
         if (ch->elem_size > 0 && out_val_ptr && ch->handoff_buf) {
-            memcpy(out_val_ptr, ch->handoff_buf, (size_t)ch->elem_size);
+            llgo2_chan_copy(out_val_ptr, ch->handoff_buf, ch->elem_size);
         }
         if (out_ok_ptr) *out_ok_ptr = true;
         ch->has_handoff = false;
@@ -1324,7 +1408,7 @@ bool __llgo2_chan_try_recv(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
     }
     if (ch->cap > 0 && ch->count > 0) {
         if (ch->elem_size > 0 && out_val_ptr && ch->buf) {
-            memcpy(out_val_ptr, ch->buf + (size_t)(ch->head * ch->elem_size), (size_t)ch->elem_size);
+            llgo2_chan_copy(out_val_ptr, ch->buf + (size_t)(ch->head * ch->elem_size), ch->elem_size);
         }
         if (out_ok_ptr) *out_ok_ptr = true;
         ch->head = (ch->head + 1) % ch->cap;
@@ -1332,7 +1416,7 @@ bool __llgo2_chan_try_recv(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
         if (ch->sendq_head != NULL) {
             llgo2_coro* s = wq_pop(&ch->sendq_head, &ch->sendq_tail);
             if (ch->elem_size > 0 && ch->buf && s->send_src) {
-                memcpy(ch->buf + (size_t)(ch->tail * ch->elem_size), s->send_src, (size_t)ch->elem_size);
+                llgo2_chan_copy(ch->buf + (size_t)(ch->tail * ch->elem_size), s->send_src, ch->elem_size);
             }
             ch->tail = (ch->tail + 1) % ch->cap;
             ch->count++;
@@ -1345,7 +1429,7 @@ bool __llgo2_chan_try_recv(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
     if (ch->sendq_head != NULL) {
         llgo2_coro* s = wq_pop(&ch->sendq_head, &ch->sendq_tail);
         if (ch->elem_size > 0 && out_val_ptr && s->send_src) {
-            memcpy(out_val_ptr, s->send_src, (size_t)ch->elem_size);
+            llgo2_chan_copy(out_val_ptr, s->send_src, ch->elem_size);
         }
         if (out_ok_ptr) *out_ok_ptr = true;
         s->handoff_done = 1;
@@ -1981,7 +2065,7 @@ void __llgo2_bytes_to_str(llgo2_string* out, const void* ptr, int64_t len) {
         out->len = 0;
         return;
     }
-    char* buf = (char*)__llgo2_alloc_gc(len + 1, 0, 0);
+    char* buf = (char*)llgo2_tls_bump_alloc((size_t)(len + 1));
     memcpy(buf, ptr, (size_t)len);
     buf[len] = '\0';
     out->data = buf;

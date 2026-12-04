@@ -260,7 +260,12 @@ func Plan(cp *frontend.CheckedPackage, idxByFile map[string]*spec.LineIndex) *Re
 			code.WriteString("\t_ = off\n\t_, err := w.Write(buf[:])\n\treturn err\n}\n\n")
 		case "Read":
 			if concrete, ok := concreteRWType(c.rwType); ok {
-				fmt.Fprintf(&code, "func %s(r %s, _ int, dst %s) error {\n\tvar buf [%d]byte\n\tfor n := 0; n < len(buf); {\n\t\tk, err := r.Read(buf[n:])\n\t\tn += k\n\t\tif n >= len(buf) {\n\t\t\tbreak\n\t\t}\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n\toff := 0\n", helperName, concrete, paramTE, wireSz)
+				if concrete == "*bytes.Buffer" && wireSz > 0 {
+					res.NeedsIO = true
+					fmt.Fprintf(&code, "func %s(r %s, _ int, dst %s) error {\n\tbuf := r.Next(%d)\n\tif len(buf) < %d {\n\t\tif len(buf) == 0 {\n\t\t\treturn io.EOF\n\t\t}\n\t\treturn io.ErrUnexpectedEOF\n\t}\n\t_ = buf[%d]\n\toff := 0\n", helperName, concrete, paramTE, wireSz, wireSz, wireSz-1)
+				} else {
+					fmt.Fprintf(&code, "func %s(r %s, _ int, dst %s) error {\n\tvar buf [%d]byte\n\tfor n := 0; n < len(buf); {\n\t\tk, err := r.Read(buf[n:])\n\t\tn += k\n\t\tif n >= len(buf) {\n\t\t\tbreak\n\t\t}\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n\toff := 0\n", helperName, concrete, paramTE, wireSz)
+				}
 			} else {
 				res.NeedsIO = true
 				fmt.Fprintf(&code, "func %s(r io.Reader, _ int, dst %s) error {\n\tvar buf [%d]byte\n\tif _, err := io.ReadFull(r, buf[:]); err != nil {\n\t\treturn err\n\t}\n\toff := 0\n", helperName, paramTE, wireSz)

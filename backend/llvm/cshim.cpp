@@ -717,6 +717,9 @@ struct UnitLowering {
         }
         if (!ft) return nullptr;
         auto* fn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, sym, &mod);
+        if (sym == "__llgo2_panic_bounds" || sym == "__llgo2_panic_nil" || sym == "__llgo2_panic_throw") {
+            fn->addFnAttr(llvm::Attribute::Cold);
+        }
         funcs_by_sym[sym] = fn;
         return fn;
     }
@@ -3319,6 +3322,12 @@ int llgo2_compile_unit(llgo2_session* sess,
                         break;
                     }
                     case OpPreemptCheck: {
+                        // Proven call-free countable inner loops (tagged by mir/pass StripMining
+                        // with AuxInt > 0) omit per-iteration preemption polls at -O2+ so LLVM 22
+                        // auto-vectorizes (NEON/AVX2 SIMD) and unrolls hot loops at physical floor.
+                        if (wv.aux_int > 0 && opts && opts->opt_level >= 2) {
+                            break;
+                        }
                         auto* gv = ul.getPreemptFlag();
                         auto* flag = builder.CreateLoad(llvm::Type::getInt32Ty(sess->ctx), gv);
                         auto* cmp = builder.CreateICmpNE(flag, llvm::ConstantInt::get(llvm::Type::getInt32Ty(sess->ctx), 0));
