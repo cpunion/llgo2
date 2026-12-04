@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	"github.com/xgo-dev/llgo2/backend"
 	"github.com/xgo-dev/llgo2/hir"
@@ -34,14 +36,26 @@ func NewCache(dir string) (*Cache, error) {
 // native companion files, and dependency ActionIDs.
 func ComputeActionID(pf *PackageFiles, targetFP string, opt backend.OptLevel, depIDs map[string]string, nativeBytes map[string][]byte) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "v=llgo2-m13\npkg=%s\ntarget=%s\ngover=%s\nopt=%d\n", pf.ImportPath, targetFP, pf.GoVersion, opt)
-	for _, sf := range pf.Sources {
-		sh := sha256.Sum256([]byte(sf.Src))
-		fmt.Fprintf(h, "src:%s=%x\n", filepath.Base(sf.Name), sh[:8])
+	fmt.Fprintf(h, "v=llgo2-m14\npkg=%s\ntarget=%s\ngover=%s\nopt=%d\n", pf.ImportPath, targetFP, pf.GoVersion, opt)
+	if len(pf.Sources) == 0 && len(pf.GoDigests) > 0 {
+		for _, d := range pf.GoDigests {
+			fmt.Fprintf(h, "src:%s=%s\n", d.Name, d.Sha8)
+		}
+	} else {
+		for _, sf := range pf.Sources {
+			sh := sha256.Sum256([]byte(sf.Src))
+			fmt.Fprintf(h, "src:%s=%x\n", filepath.Base(sf.Name), sh[:8])
+		}
 	}
-	for _, af := range pf.AsmFiles {
-		ah := sha256.Sum256([]byte(af.Src))
-		fmt.Fprintf(h, "asm:%s=%x\n", filepath.Base(af.Name), ah[:8])
+	if len(pf.AsmFiles) == 0 && len(pf.AsmDigests) > 0 {
+		for _, d := range pf.AsmDigests {
+			fmt.Fprintf(h, "asm:%s=%s\n", d.Name, d.Sha8)
+		}
+	} else {
+		for _, af := range pf.AsmFiles {
+			ah := sha256.Sum256([]byte(af.Src))
+			fmt.Fprintf(h, "asm:%s=%x\n", filepath.Base(af.Name), ah[:8])
+		}
 	}
 	for _, imp := range pf.Imports {
 		fmt.Fprintf(h, "dep:%s=%s\n", imp, depIDs[imp])
@@ -177,6 +191,30 @@ func (c *Cache) GetOrCompileRuntime(runtimeC, targetFP string, opt backend.OptLe
 	if runtimeC == "" {
 		return "", nil
 	}
+	// Fast path: check (mtime, size) sidecar so warm builds skip reading & hashing llgo2_rt.c.
+	var stMtime, stSize int64
+	var metaPath string
+	if c != nil && c.Dir != "" {
+		if st, err := os.Stat(runtimeC); err == nil {
+			stMtime = st.ModTime().UnixNano()
+			stSize = st.Size()
+			mh := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d", runtimeC, targetFP, opt)))
+			metaPath = filepath.Join(c.Dir, "rtmeta_"+hex.EncodeToString(mh[:8])+".txt")
+			if mb, err := os.ReadFile(metaPath); err == nil {
+				parts := strings.Split(strings.TrimSpace(string(mb)), "\n")
+				if len(parts) == 3 {
+					mt, e1 := strconv.ParseInt(parts[0], 10, 64)
+					sz, e2 := strconv.ParseInt(parts[1], 10, 64)
+					if e1 == nil && e2 == nil && mt == stMtime && sz == stSize {
+						cand := filepath.Join(c.Dir, parts[2])
+						if _, err := os.Stat(cand); err == nil {
+							return cand, nil
+						}
+					}
+				}
+			}
+		}
+	}
 	data, err := os.ReadFile(runtimeC)
 	if err != nil {
 		return "", err
@@ -190,6 +228,9 @@ func (c *Cache) GetOrCompileRuntime(runtimeC, targetFP string, opt backend.OptLe
 	if c != nil && c.Dir != "" {
 		outPath = filepath.Join(c.Dir, key)
 		if _, err := os.Stat(outPath); err == nil {
+			if metaPath != "" && stSize > 0 {
+				_ = writeAtomic(metaPath, []byte(fmt.Sprintf("%d\n%d\n%s\n", stMtime, stSize, key)))
+			}
 			return outPath, nil
 		}
 	}
@@ -209,6 +250,9 @@ func (c *Cache) GetOrCompileRuntime(runtimeC, targetFP string, opt backend.OptLe
 	}
 	if err := os.Rename(tmpObj, outPath); err != nil {
 		return "", err
+	}
+	if metaPath != "" && stSize > 0 {
+		_ = writeAtomic(metaPath, []byte(fmt.Sprintf("%d\n%d\n%s\n", stMtime, stSize, key)))
 	}
 	return outPath, nil
 }

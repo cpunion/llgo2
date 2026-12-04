@@ -25,6 +25,12 @@ func preprocessCgoGraph(
 
 	changed := false
 	for _, pf := range pkgs {
+		if pf.lazySources && !pf.HasImportC {
+			continue
+		}
+		if err := pf.EnsureSources(); err != nil {
+			return nil, fmt.Errorf("package %s: %w", pf.ImportPath, err)
+		}
 		if !cgo.HasImportC(pf.Sources) {
 			continue
 		}

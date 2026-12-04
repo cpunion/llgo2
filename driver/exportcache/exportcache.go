@@ -25,12 +25,28 @@ import (
 	"github.com/xgo-dev/llgo2/internal/specialize"
 )
 
-// ScanEntry caches build-tag-filtered filenames and extracted imports for a directory.
+// FileDigest caches a file's (mtime, size) -> truncated SHA-256 hex digest
+// so warm builds compute exact content-addressed ActionIDs via os.Stat without
+// re-reading or re-hashing unchanged source files.
+type FileDigest struct {
+	Name  string
+	Mtime int64
+	Size  int64
+	Sha8  string // 16-char hex of sha256[:8]
+}
+
+// ScanEntry caches build-tag-filtered filenames, file digests, and extracted
+// metadata for a package directory.
 type ScanEntry struct {
-	DirMtime int64
-	GoFiles  []string
-	AsmFiles []string
-	Imports  []string
+	DirMtime         int64
+	GoFiles          []string
+	AsmFiles         []string
+	Imports          []string
+	GoDigests        []FileDigest
+	AsmDigests       []FileDigest
+	HasImportC       bool
+	HasNativeFiles   bool
+	DarwinFrameworks []string
 }
 
 // Store is a concurrency-safe two-tier (memory + optional disk) cache.
@@ -272,21 +288,64 @@ func hashKey(parts ...string) string {
 	return hex.EncodeToString(h.Sum(nil))[:20]
 }
 
+func encodeDigests(ds []FileDigest) string {
+	if len(ds) == 0 {
+		return ""
+	}
+	parts := make([]string, len(ds))
+	for i, d := range ds {
+		parts[i] = fmt.Sprintf("%s|%d|%d|%s", d.Name, d.Mtime, d.Size, d.Sha8)
+	}
+	return strings.Join(parts, "\t")
+}
+
+func decodeDigests(rest string) ([]FileDigest, bool) {
+	if rest == "" {
+		return nil, true
+	}
+	parts := strings.Split(rest, "\t")
+	out := make([]FileDigest, 0, len(parts))
+	for _, p := range parts {
+		f := strings.Split(p, "|")
+		if len(f) != 4 {
+			return nil, false
+		}
+		mt, err1 := strconv.ParseInt(f[1], 10, 64)
+		sz, err2 := strconv.ParseInt(f[2], 10, 64)
+		if err1 != nil || err2 != nil {
+			return nil, false
+		}
+		out = append(out, FileDigest{Name: f[0], Mtime: mt, Size: sz, Sha8: f[3]})
+	}
+	return out, true
+}
+
 func encodeScan(e *ScanEntry) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "v1\n%d\n", e.DirMtime)
+	fmt.Fprintf(&b, "v2\n%d\n", e.DirMtime)
 	sort.Strings(e.GoFiles)
 	sort.Strings(e.AsmFiles)
 	sort.Strings(e.Imports)
 	b.WriteString("G:" + strings.Join(e.GoFiles, "\t") + "\n")
 	b.WriteString("A:" + strings.Join(e.AsmFiles, "\t") + "\n")
 	b.WriteString("I:" + strings.Join(e.Imports, "\t") + "\n")
+	b.WriteString("GD:" + encodeDigests(e.GoDigests) + "\n")
+	b.WriteString("AD:" + encodeDigests(e.AsmDigests) + "\n")
+	flags := 0
+	if e.HasImportC {
+		flags |= 1
+	}
+	if e.HasNativeFiles {
+		flags |= 2
+	}
+	fmt.Fprintf(&b, "F:%d\n", flags)
+	b.WriteString("FW:" + strings.Join(e.DarwinFrameworks, "\t") + "\n")
 	return b.String()
 }
 
 func decodeScan(s string) (*ScanEntry, bool) {
 	lines := strings.Split(strings.TrimSpace(s), "\n")
-	if len(lines) < 5 || lines[0] != "v1" {
+	if len(lines) < 9 || lines[0] != "v2" {
 		return nil, false
 	}
 	mt, err := strconv.ParseInt(lines[1], 10, 64)
@@ -309,7 +368,27 @@ func decodeScan(s string) (*ScanEntry, bool) {
 	if !ok1 || !ok2 || !ok3 {
 		return nil, false
 	}
-	return &ScanEntry{DirMtime: mt, GoFiles: gf, AsmFiles: af, Imports: im}, true
+	if !strings.HasPrefix(lines[5], "GD:") || !strings.HasPrefix(lines[6], "AD:") || !strings.HasPrefix(lines[7], "F:") {
+		return nil, false
+	}
+	gd, ok4 := decodeDigests(strings.TrimPrefix(lines[5], "GD:"))
+	ad, ok5 := decodeDigests(strings.TrimPrefix(lines[6], "AD:"))
+	flags, errF := strconv.Atoi(strings.TrimPrefix(lines[7], "F:"))
+	fw, ok6 := splitTab(lines[8], "FW:")
+	if !ok4 || !ok5 || errF != nil || !ok6 {
+		return nil, false
+	}
+	return &ScanEntry{
+		DirMtime:         mt,
+		GoFiles:          gf,
+		AsmFiles:         af,
+		Imports:          im,
+		GoDigests:        gd,
+		AsmDigests:       ad,
+		HasImportC:       (flags & 1) != 0,
+		HasNativeFiles:   (flags & 2) != 0,
+		DarwinFrameworks: fw,
+	}, true
 }
 
 func encodeAPIFiles(files []frontend.SourceFile) string {

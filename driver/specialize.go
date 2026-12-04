@@ -38,6 +38,9 @@ func specializeEntryGraph(loader *Loader, pkgs []*PackageFiles, spec *target.Spe
 		return pkgs
 	}
 
+	if err := entry.EnsureSources(); err != nil {
+		return pkgs
+	}
 	// Lightweight types2-only check of entry package (zero HIR/MIR/LLVM work,
 	// using body-stripped API stubs from exportcache when available).
 	imp := newMapImporter(exp, spec.Fingerprint())
@@ -65,6 +68,8 @@ func specializeEntryGraph(loader *Loader, pkgs []*PackageFiles, spec *target.Spe
 	newImports := extractImportsFromSources(out.Sources)
 	newEntry := *entry
 	newEntry.Sources = out.Sources
+	newEntry.GoDigests = nil
+	newEntry.lazySources = false
 	newEntry.Imports = newImports
 
 	// Index existing loaded packages and prune unreachable subgraphs via DFS.

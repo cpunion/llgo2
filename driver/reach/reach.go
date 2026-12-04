@@ -13,11 +13,13 @@ import (
 
 // Report summarizes closed-world reachability across all packages in a build.
 type Report struct {
-	InitPure               map[string]bool // pkgPath -> true iff pkg.init has no external side effects
-	ReachablePkgs          map[string]bool // pkgPath -> true iff >=1 symbol or impure init is reachable
-	ReachableInits         map[string]bool // pkgPath -> true iff pkg.init MUST be called from entry.o
-	UsesReflect            bool            // true if reflect/reflectlite is reachable
-	UsesDynamicIfaceAssert bool            // true if a non-empty interface type assertion is reachable
+	InitPure               map[string]bool                 // pkgPath -> true iff pkg.init has no external side effects
+	ReachablePkgs          map[string]bool                 // pkgPath -> true iff >=1 symbol or impure init is reachable
+	ReachableInits         map[string]bool                 // pkgPath -> true iff pkg.init MUST be called from entry.o
+	ReachableFuncs         map[string]map[hir.FuncID]bool  // pkgPath -> reachable FuncIDs (nil means keep all funcs)
+	ReachableVTables       map[string]map[int]bool         // pkgPath -> reachable VTable indices
+	UsesReflect            bool                            // true if reflect/reflectlite is reachable
+	UsesDynamicIfaceAssert bool                            // true if a non-empty interface type assertion is reachable
 }
 
 // NeedsAllMethodTables reports whether concrete-to-interface vtables must emit
@@ -166,9 +168,11 @@ func isPureRuntimeHelper(sym string) bool {
 // containing Plan 9 .s files to the packages referenced by its assembly code.
 func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string][]string) *Report {
 	rep := &Report{
-		InitPure:       make(map[string]bool, len(readers)),
-		ReachablePkgs:  make(map[string]bool, len(readers)),
-		ReachableInits: make(map[string]bool, len(readers)),
+		InitPure:         make(map[string]bool, len(readers)),
+		ReachablePkgs:    make(map[string]bool, len(readers)),
+		ReachableInits:   make(map[string]bool, len(readers)),
+		ReachableFuncs:   make(map[string]map[hir.FuncID]bool, len(readers)),
+		ReachableVTables: make(map[string]map[int]bool, len(readers)),
 	}
 
 	funcBySym := make(map[string]funcKey)
@@ -239,9 +243,31 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 	if fk, ok := funcBySym[entryPkg+".main"]; ok {
 		enqueueFunc(fk)
 	}
-	// Seed 2: runtime is always linked & initialized.
-	if _, ok := readers["runtime"]; ok {
+	// Seed 2: runtime is always linked & initialized; keep all runtime funcs
+	// so linkname / runtime bridge targets are always available.
+	if r, ok := readers["runtime"]; ok && r != nil && r.Pkg != nil {
 		markPkgReachable("runtime")
+		for i := range r.Pkg.Funcs {
+			enqueueFunc(funcKey{pkg: "runtime", fid: r.Pkg.Funcs[i].ID})
+		}
+	}
+	// Helper: for packages with Plan 9 .s files (or directly referenced by .s files),
+	// keep all Go functions in those packages so assembly CALL/JMP targets stay live.
+	asmKeepAll := make(map[string]bool)
+	for pkgPath, deps := range asmRefs {
+		asmKeepAll[pkgPath] = true
+		for _, d := range deps {
+			asmKeepAll[d] = true
+		}
+	}
+	enqueueAllInPkg := func(pkgPath string) {
+		r := readers[pkgPath]
+		if r == nil || r.Pkg == nil {
+			return
+		}
+		for i := range r.Pkg.Funcs {
+			enqueueFunc(funcKey{pkg: pkgPath, fid: r.Pkg.Funcs[i].ID})
+		}
 	}
 	// Seed 3: every package with an impure (side-effecting) init() must run,
 	// and every cgo //export bridge (_cgoexp_*) is called externally from C!
@@ -255,7 +281,8 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 		for i := range r.Pkg.Funcs {
 			fs := &r.Pkg.Funcs[i]
 			sym := r.Pkg.Str(fs.Sym)
-			if strings.HasPrefix(sym, "_cgoexp_") {
+			if strings.HasPrefix(sym, "_cgoexp_") ||
+				(sym != "" && !strings.Contains(sym, ".") && (fs.Flags&hir.FlagHasBody) != 0) {
 				markPkgReachable(pkgPath)
 				enqueueFunc(funcKey{pkg: pkgPath, fid: fs.ID})
 			}
@@ -299,8 +326,20 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 			return
 		}
 		switch e.Kind {
-		case hir.ExprCall, hir.ExprClosure:
+		case hir.ExprCall, hir.ExprForeignCall:
 			enqueueFunc(funcKey{pkg: pkgPath, fid: e.FuncRef})
+		case hir.ExprClosure:
+			if e.ExtSym != 0 {
+				sym := r.Pkg.Str(e.ExtSym)
+				if fk, ok := funcBySym[sym]; ok {
+					markPkgReachable(fk.pkg)
+					enqueueFunc(fk)
+				} else if owner := inferPkgOwner(sym, readers); owner != "" {
+					markPkgReachable(owner)
+				}
+			} else {
+				enqueueFunc(funcKey{pkg: pkgPath, fid: e.FuncRef})
+			}
 		case hir.ExprExtCall:
 			sym := r.Pkg.Str(e.ExtSym)
 			if fk, ok := funcBySym[sym]; ok {
@@ -312,7 +351,10 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 		case hir.ExprGlobal:
 			if e.ExtSym != 0 {
 				sym := r.Pkg.Str(e.ExtSym)
-				if owner, ok := globalOwner[sym]; ok {
+				if fk, ok := funcBySym[sym]; ok {
+					markPkgReachable(fk.pkg)
+					enqueueFunc(fk)
+				} else if owner, ok := globalOwner[sym]; ok {
 					markPkgReachable(owner)
 				} else if owner := inferPkgOwner(sym, readers); owner != "" {
 					markPkgReachable(owner)
@@ -375,6 +417,35 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 		}
 	}
 
+	asmEnqueued := make(map[string]bool)
+	for len(queue) > 0 {
+		fk := queue[0]
+		queue = queue[1:]
+		if asmKeepAll[fk.pkg] && !asmEnqueued[fk.pkg] {
+			asmEnqueued[fk.pkg] = true
+			enqueueAllInPkg(fk.pkg)
+		}
+		r := readers[fk.pkg]
+		if r == nil || r.Pkg == nil || int(fk.fid) >= len(r.Pkg.Funcs) {
+			continue
+		}
+		fs := &r.Pkg.Funcs[fk.fid]
+		if (fs.Flags & hir.FlagHasBody) == 0 {
+			continue
+		}
+		body, err := r.DecodeBody(fk.fid)
+		if err != nil || body == nil {
+			continue
+		}
+		scanStmts(fk.pkg, r, body.Stmts)
+	}
+	// Ensure any reachable package with Plan 9 .s assembly has all its Go functions scanned.
+	for pkgPath := range rep.ReachablePkgs {
+		if asmKeepAll[pkgPath] && !asmEnqueued[pkgPath] {
+			asmEnqueued[pkgPath] = true
+			enqueueAllInPkg(pkgPath)
+		}
+	}
 	for len(queue) > 0 {
 		fk := queue[0]
 		queue = queue[1:]
@@ -391,6 +462,23 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 			continue
 		}
 		scanStmts(fk.pkg, r, body.Stmts)
+	}
+
+	for fk := range visitedFns {
+		m := rep.ReachableFuncs[fk.pkg]
+		if m == nil {
+			m = make(map[hir.FuncID]bool)
+			rep.ReachableFuncs[fk.pkg] = m
+		}
+		m[fk.fid] = true
+	}
+	for _, vr := range seenVTs {
+		m := rep.ReachableVTables[vr.pkg]
+		if m == nil {
+			m = make(map[int]bool)
+			rep.ReachableVTables[vr.pkg] = m
+		}
+		m[vr.idx] = true
 	}
 
 	return rep

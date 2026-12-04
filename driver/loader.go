@@ -2,6 +2,8 @@ package driver
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"go/build/constraint"
 	"os"
@@ -9,7 +11,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
+	"github.com/xgo-dev/llgo2/driver/cgo"
 	"github.com/xgo-dev/llgo2/driver/exportcache"
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/internal/gofront/syntax"
@@ -26,13 +30,82 @@ type ModuleInfo struct {
 
 // PackageFiles holds the resolved, build-tag-filtered sources for one package.
 type PackageFiles struct {
-	ImportPath string
-	Dir        string
-	IsStd      bool
-	GoVersion  string
-	Sources    []frontend.SourceFile
-	AsmFiles   []frontend.SourceFile
-	Imports    []string
+	ImportPath       string
+	Dir              string
+	IsStd            bool
+	GoVersion        string
+	Sources          []frontend.SourceFile
+	AsmFiles         []frontend.SourceFile
+	Imports          []string
+	GoDigests        []exportcache.FileDigest
+	AsmDigests       []exportcache.FileDigest
+	HasImportC       bool
+	HasNativeFiles   bool
+	DarwinFrameworks []string
+
+	lazySources bool
+	loadMu      *sync.Mutex
+	asmMu       *sync.Mutex
+}
+
+// HasAsmFiles reports whether the package contains any Plan 9 .s files without
+// forcing lazy sources to be read from disk.
+func (pf *PackageFiles) HasAsmFiles() bool {
+	return len(pf.AsmFiles) > 0 || len(pf.AsmDigests) > 0
+}
+
+// EnsureSources lazily reads Go and assembly files from disk when the package
+// was loaded via a zero-read warm scan cache hit.
+func (pf *PackageFiles) EnsureSources() error {
+	if !pf.lazySources || len(pf.Sources) > 0 {
+		return nil
+	}
+	if pf.loadMu != nil {
+		pf.loadMu.Lock()
+		defer pf.loadMu.Unlock()
+	}
+	if len(pf.Sources) > 0 {
+		return nil
+	}
+	srcs := make([]frontend.SourceFile, 0, len(pf.GoDigests))
+	for _, d := range pf.GoDigests {
+		full := filepath.Join(pf.Dir, d.Name)
+		data, err := os.ReadFile(full)
+		if err != nil {
+			return err
+		}
+		srcs = append(srcs, frontend.SourceFile{Name: full, Src: string(data)})
+	}
+	pf.Sources = srcs
+	if err := pf.EnsureAsmFiles(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// EnsureAsmFiles lazily reads only Plan 9 .s assembly files when needed.
+func (pf *PackageFiles) EnsureAsmFiles() error {
+	if len(pf.AsmFiles) > 0 || len(pf.AsmDigests) == 0 {
+		return nil
+	}
+	if pf.asmMu != nil {
+		pf.asmMu.Lock()
+		defer pf.asmMu.Unlock()
+	}
+	if len(pf.AsmFiles) > 0 {
+		return nil
+	}
+	asms := make([]frontend.SourceFile, 0, len(pf.AsmDigests))
+	for _, d := range pf.AsmDigests {
+		full := filepath.Join(pf.Dir, d.Name)
+		data, err := os.ReadFile(full)
+		if err != nil {
+			return err
+		}
+		asms = append(asms, frontend.SourceFile{Name: full, Src: string(data)})
+	}
+	pf.AsmFiles = asms
+	return nil
 }
 
 // ParseGoMod reads module path and Go language version from dir/go.mod.
@@ -244,37 +317,43 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 	if !hasDirOverlay && l.Exp != nil {
 		if st, stErr := os.Stat(dir); stErr == nil {
 			dirMtime = st.ModTime().UnixNano()
-			if ce, ok := l.Exp.GetScan(dir, l.tagFP, dirMtime); ok && len(ce.GoFiles) > 0 {
-				pf := &PackageFiles{
-					ImportPath: impPath,
-					Dir:        dir,
-					IsStd:      isStd,
-					GoVersion:  pkgGoVer,
-					Imports:    append([]string(nil), ce.Imports...),
-				}
-				allOK := true
-				for _, name := range ce.GoFiles {
-					full := filepath.Join(dir, name)
-					data, rerr := os.ReadFile(full)
-					if rerr != nil {
-						allOK = false
+			if ce, ok := l.Exp.GetScan(dir, l.tagFP, dirMtime); ok && len(ce.GoDigests) > 0 {
+				// Zero-read warm fast path: verify each file's (mtime, size) matches
+				// its cached digest; skip os.ReadFile and sha256 completely unless
+				// a cache miss later invokes pf.EnsureSources()!
+				allMatch := true
+				for _, d := range ce.GoDigests {
+					fst, serr := os.Stat(filepath.Join(dir, d.Name))
+					if serr != nil || fst.ModTime().UnixNano() != d.Mtime || fst.Size() != d.Size {
+						allMatch = false
 						break
 					}
-					pf.Sources = append(pf.Sources, frontend.SourceFile{Name: full, Src: string(data)})
 				}
-				if allOK {
-					for _, name := range ce.AsmFiles {
-						full := filepath.Join(dir, name)
-						data, rerr := os.ReadFile(full)
-						if rerr != nil {
-							allOK = false
+				if allMatch {
+					for _, d := range ce.AsmDigests {
+						fst, serr := os.Stat(filepath.Join(dir, d.Name))
+						if serr != nil || fst.ModTime().UnixNano() != d.Mtime || fst.Size() != d.Size {
+							allMatch = false
 							break
 						}
-						pf.AsmFiles = append(pf.AsmFiles, frontend.SourceFile{Name: full, Src: string(data)})
 					}
 				}
-				if allOK {
-					return pf, nil
+				if allMatch {
+					return &PackageFiles{
+						ImportPath:       impPath,
+						Dir:              dir,
+						IsStd:            isStd,
+						GoVersion:        pkgGoVer,
+						Imports:          append([]string(nil), ce.Imports...),
+						GoDigests:        append([]exportcache.FileDigest(nil), ce.GoDigests...),
+						AsmDigests:       append([]exportcache.FileDigest(nil), ce.AsmDigests...),
+						HasImportC:       ce.HasImportC,
+						HasNativeFiles:   ce.HasNativeFiles,
+						DarwinFrameworks: append([]string(nil), ce.DarwinFrameworks...),
+						lazySources:      true,
+						loadMu:           &sync.Mutex{},
+						asmMu:            &sync.Mutex{},
+					}, nil
 				}
 			}
 		}
@@ -284,6 +363,7 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 		return nil, fmt.Errorf("driver: read package dir %s: %w", dir, err)
 	}
 	var goNames, asmNames []string
+	hasNativeFiles := false
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
@@ -291,6 +371,10 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 		name := e.Name()
 		if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
 			continue
+		}
+		switch strings.ToLower(filepath.Ext(name)) {
+		case ".c", ".cc", ".cpp", ".cxx", ".m", ".mm", ".h", ".hpp", ".S":
+			hasNativeFiles = true
 		}
 		if strings.HasSuffix(name, ".go") {
 			if strings.HasSuffix(name, "_test.go") {
@@ -372,19 +456,52 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 	if len(pf.Sources) == 0 {
 		return nil, fmt.Errorf("driver: no buildable Go source files in %s", dir)
 	}
+	pf.HasImportC = cgo.HasImportC(pf.Sources)
+	pf.HasNativeFiles = hasNativeFiles
+	if l.Target != nil && l.Target.GOOS == "darwin" {
+		pf.DarwinFrameworks = extractDarwinFrameworks(pf.Sources)
+	}
 	if !hasDirOverlay && l.Exp != nil && dirMtime != 0 {
 		var keptGo, keptAsm []string
+		var goDigests, asmDigests []exportcache.FileDigest
 		for _, sf := range pf.Sources {
-			keptGo = append(keptGo, filepath.Base(sf.Name))
+			base := filepath.Base(sf.Name)
+			keptGo = append(keptGo, base)
+			if st, serr := os.Stat(sf.Name); serr == nil {
+				sh := sha256.Sum256([]byte(sf.Src))
+				goDigests = append(goDigests, exportcache.FileDigest{
+					Name:  base,
+					Mtime: st.ModTime().UnixNano(),
+					Size:  st.Size(),
+					Sha8:  hex.EncodeToString(sh[:8]),
+				})
+			}
 		}
 		for _, af := range pf.AsmFiles {
-			keptAsm = append(keptAsm, filepath.Base(af.Name))
+			base := filepath.Base(af.Name)
+			keptAsm = append(keptAsm, base)
+			if st, serr := os.Stat(af.Name); serr == nil {
+				ah := sha256.Sum256([]byte(af.Src))
+				asmDigests = append(asmDigests, exportcache.FileDigest{
+					Name:  base,
+					Mtime: st.ModTime().UnixNano(),
+					Size:  st.Size(),
+					Sha8:  hex.EncodeToString(ah[:8]),
+				})
+			}
 		}
+		pf.GoDigests = goDigests
+		pf.AsmDigests = asmDigests
 		l.Exp.PutScan(dir, l.tagFP, &exportcache.ScanEntry{
-			DirMtime: dirMtime,
-			GoFiles:  keptGo,
-			AsmFiles: keptAsm,
-			Imports:  pf.Imports,
+			DirMtime:         dirMtime,
+			GoFiles:          keptGo,
+			AsmFiles:         keptAsm,
+			Imports:          pf.Imports,
+			GoDigests:        goDigests,
+			AsmDigests:       asmDigests,
+			HasImportC:       pf.HasImportC,
+			HasNativeFiles:   pf.HasNativeFiles,
+			DarwinFrameworks: pf.DarwinFrameworks,
 		})
 	}
 	return pf, nil
