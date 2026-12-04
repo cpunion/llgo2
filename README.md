@@ -46,6 +46,7 @@ llgo2/
 
 ## 设计文档
 
-- [总体架构设计](doc/design/architecture.md)：多模块边界、Go 1.20 库兼容性、六阶段流水线、Go 1.20–1.28 版本兼容、性能/体积目标与 M0–M6 路线图。
-- [无栈协程与内存管理设计](doc/design/coro-and-gc.md)：融合 `cpunion/llgo#394` 与 `cpunion/go#321` 的 Go-MIR 统一无栈协程方案，以及按目标分层的模块化 GC 架构（`gogc` / `linear-gc` / `tiny-gc` / `bdwgc` / `nogc`）。
-- [C 生态集成与多目标平台设计](doc/design/c-interop-and-targets.md)：LLGo 原生绑定、零开销 `cgo`、Go 1.28 `cgobindings`、Python/JS 互操作、阻塞 C 调用与协程调度协同，以及 Native / WebAssembly / Embedded 目标契约。
+- [总体架构设计](doc/design/architecture.md)：多模块边界、Go 1.20 库兼容性、六阶段流水线、Go 1.20–1.28 版本兼容、量化目标、M0–M6 路线图与核心 ADR。
+- [前端从零设计方案](doc/design/frontend.md)：纯 Go 1.20 自包含 Go 1.20–1.28 `syntax/`、`directive/`、`target/`、`types/`、`ssa/`、`exportdata/`（Unified IR 懒解码）与结构化诊断设计。
+- [无栈协程与内存管理设计](doc/design/coro-and-gc.md)：融合 `cpunion/llgo#394` 与 `cpunion/go#321` 的 Go-MIR 统一无栈协程方案、模块化 GC 架构以及全精确 vs 混合精确 GC 收益对比。
+- [C 生态集成与多目标平台设计](doc/design/c-interop-and-targets.md)：默认安全包裹的 C 调用模型、零开销 `cgo`、Go 1.28 `cgobindings`、Python/JS 互操作以及 Native / WebAssembly / Embedded 目标契约。

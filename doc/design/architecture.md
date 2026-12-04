@@ -151,9 +151,10 @@ flowchart TD
 
 ## 5. 专题设计索引
 
-无栈协程、内存管理、C 生态集成与多目标平台的详细设计已拆分为两份独立专题文档：
-- **[无栈协程与内存管理设计](coro-and-gc.md)**：Go-MIR 统一无栈协程四阶段设计（融合 `llgo#394` 与 `go#321`）+ 模块化四引擎 GC 矩阵（`gogc` / `linear-gc` / `tiny-gc` / `bdwgc` & `nogc`）+ SwissTable Map 优化。
-- **[C 生态集成与多目标平台设计](c-interop-and-targets.md)**：LLGo 原生绑定、零开销 `cgo`、Go 1.28 `cgobindings`、Python/JS 互操作、阻塞 C 调用与协程调度协同，以及 Native / WebAssembly（取代 Asyncify）/ Embedded 架构。
+前端、无栈协程、内存管理、C 生态集成与多目标平台的详细设计拆分为三份独立专题文档：
+- **[前端从零设计方案](frontend.md)**：纯 Go 1.20 自包含实现的 `syntax/`（Go 1.20–1.28）、`directive/`、`target/`、`types/`（单一 `*types.Context`）、`ssa/`（唯一 Go 语义降级真源）、`exportdata/`（Unified IR 分节懒解码）与结构化诊断。
+- **[无栈协程与内存管理设计](coro-and-gc.md)**：Go-MIR 统一无栈协程四阶段设计（融合 `llgo#394` 与 `go#321`）+ 模块化四引擎 GC 矩阵 + **全精确 GC vs 混合精确 GC 收益与代价深度对比**。
+- **[C 生态集成与多目标平台设计](c-interop-and-targets.md)**：**默认安全包裹（`enterC/exitC`）+ 显式非阻塞快速通道**的 C 集成策略、零开销 `cgo`、Go 1.28 `cgobindings`、Python/JS 互操作，以及 Native / WebAssembly（取代 Asyncify）/ Embedded 架构。
 
 ---
 
@@ -194,12 +195,16 @@ flowchart TD
 
 ---
 
-## 8. 待讨论锁定的开放设计决策
+## 8. 已确认的核心架构决策（ADR）
 
-在进入 M0 编码前，以下决策点保留为开放状态供讨论确认：
+以下关键架构决策已对齐锁定，作为 M0 起步实施的契约基线：
 
-1. **中端路线**：确认采用**纯 Go MIR**（不引入 C++ MLIR，保留未来可选 LLVM Loop 插件）。
-2. **LLVM 后端形态**：默认起步采用独立子模块 CGo 绑定（`backend/llvm`，根库零污染），还是直接做常驻 `llvm-worker` 进程？
-3. **默认 GC 与栈扫描策略**：确认 Native 默认采用「协程帧/堆精确 + 少量活跃原生栈保守」的 `gogc`，还是规划全精确栈图？
-4. **C 调用默认阻塞判定**：对于未标注的普通 C 调用，倾向「默认轻量 `enterC/exitC` + 叶函数白名单/指令免除（~2 ns）」还是「默认直调 + 显式阻塞标注」？
-5. **前端起点**：基于现有 `llgo` PR #3220 的纯 Go `types`/`ssa`/`exportdata` 精华提炼重构 + 补齐自包含 `syntax`（推荐），还是完全从零编写？
+1. **ADR-01 中端路线**：采用**纯 Go 语义中端（`mir/`）**，不引入 C++ MLIR，保证根库 Go 1.20 零 CGo 可导入性，并将无栈协程降级、逃逸/BCE/去虚化/反射裁剪/写屏障统一收口至纯 Go 层（保留未来可选 LLVM Loop 插件扩展位）。
+2. **ADR-02 LLVM 后端形态**：以独立子模块 **`backend/llvm`** 封装 LLVM 22 绑定（根模块零污染），接口抽象保留未来常驻 `llvm-worker` 进程化扩展能力。
+3. **ADR-03 GC 精确性策略**：采用**分目标渐进全精确策略**（详见 [coro-and-gc.md](coro-and-gc.md#3-核心权衡分析全精确-gc-vs-混合精确-gc-的收益与代价对比)）：
+   - MIR 层统一计算安全点精确指针活性；
+   - Wasm (`linear-gc`) 与纯 Go Tier-0 后端默认 **100% 全精确**；
+   - LLVM 64 位 Native (`gogc`) 默认采用**堆/协程帧/全局 100% 精确 + `GOMAXPROCS` 条浅活跃原生栈保守**（避免 LLVM Statepoint 负收益），并同步提供 MIR 层 `-gc-root=precise-shadow` 全精确模式支持 32 位目标与实测 A/B 对比。
+4. **ADR-04 C 调用安全策略**：采用**默认安全包裹（Default-Safe Wrap）**——所有普通 C / `cgo` / `cgobindings` 调用默认带轻量 `enterC/exitC`（~4–6 ns，不切栈，阻塞超阈值由 `sysmon` 移交 P）；仅编译器白名单叶函数或显式 `//llgo:nonblocking` 走 ~2 ns 无包装直调，并提供 `-check-nonblocking` 调试防错校验。
+5. **ADR-05 前端构建策略**：**从零编写纯 Go 1.20 自包含前端**（`syntax/`、`directive/`、`target/`、`types/`、`ssa/`、`exportdata/`），以 `syntax + types → ssa → mir` 作为唯一 Go 语义降级真源，详见 [frontend.md](frontend.md)。
+6. **ADR-06 防饿死多级抢占策略**：无栈协程必须保留完整抢占能力（详见 [coro-and-gc.md](coro-and-gc.md#2-防饿死多级抢占机制preemption-architecture)）——对可计数大循环采用 **Loop Strip-Mining（内层纯净向量化，外层按块检查 `g.preempt` 并按需物化帧）**，对无界循环/深递归插入回边抢占检查，C 调用靠 `enterC` + `sysmon` P 移交，Native 辅以信号异步抢占兜底，Wasm/Embedded 分别由时钟与 SysTick ISR 驱动，彻底杜绝纯计算或阻塞导致的协程饿死与 GC STW 卡顿。
