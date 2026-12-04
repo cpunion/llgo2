@@ -74,16 +74,16 @@ func syncSemacquireWaitGroup(s *uint32, synctestDurable bool) { rtSemaAcquire(s)
 func syncSemrelease(s *uint32, handoff bool, skipframes int) { rtSemaRelease(s) }
 
 //go:linkname syncNotifyListAdd sync.runtime_notifyListAdd
-func syncNotifyListAdd(l unsafe.Pointer) uint32 { return 0 }
+func syncNotifyListAdd(l unsafe.Pointer) uint32 { return rtNotifyAdd(l) }
 
 //go:linkname syncNotifyListWait sync.runtime_notifyListWait
-func syncNotifyListWait(l unsafe.Pointer, t uint32) { rtYield() }
+func syncNotifyListWait(l unsafe.Pointer, t uint32) { rtNotifyWait(l, t) }
 
 //go:linkname syncNotifyListNotifyAll sync.runtime_notifyListNotifyAll
-func syncNotifyListNotifyAll(l unsafe.Pointer) {}
+func syncNotifyListNotifyAll(l unsafe.Pointer) { rtNotifyAll(l) }
 
 //go:linkname syncNotifyListNotifyOne sync.runtime_notifyListNotifyOne
-func syncNotifyListNotifyOne(l unsafe.Pointer) {}
+func syncNotifyListNotifyOne(l unsafe.Pointer) { rtNotifyOne(l) }
 
 //go:linkname syncNotifyListCheck sync.runtime_notifyListCheck
 func syncNotifyListCheck(sz uintptr) {}

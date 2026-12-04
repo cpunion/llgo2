@@ -138,6 +138,36 @@ func rtTypeHash(t, p unsafe.Pointer, seed uintptr) uintptr
 //go:linkname rtSchedDone C.__llgo2_sched_done
 func rtSchedDone() int32
 
+//go:linkname rtNetpollOpen C.__llgo2_netpoll_open
+func rtNetpollOpen(fd int32) unsafe.Pointer
+
+//go:linkname rtNetpollClose C.__llgo2_netpoll_close
+func rtNetpollClose(ctx unsafe.Pointer)
+
+//go:linkname rtNetpollReset C.__llgo2_netpoll_reset
+func rtNetpollReset(ctx unsafe.Pointer, mode int32) int32
+
+//go:linkname rtNetpollSetDeadline C.__llgo2_netpoll_set_deadline
+func rtNetpollSetDeadline(ctx unsafe.Pointer, d int64, mode int32)
+
+//go:linkname rtNetpollUnblock C.__llgo2_netpoll_unblock
+func rtNetpollUnblock(ctx unsafe.Pointer)
+
+//go:linkname rtNetpollWait C.__llgo2_netpoll_wait
+func rtNetpollWait(ctx unsafe.Pointer, mode int32) int32
+
+//go:linkname rtNotifyAdd C.__llgo2_notify_add
+func rtNotifyAdd(l unsafe.Pointer) uint32
+
+//go:linkname rtNotifyWait C.__llgo2_notify_wait
+func rtNotifyWait(l unsafe.Pointer, t uint32)
+
+//go:linkname rtNotifyAll C.__llgo2_notify_all
+func rtNotifyAll(l unsafe.Pointer)
+
+//go:linkname rtNotifyOne C.__llgo2_notify_one
+func rtNotifyOne(l unsafe.Pointer)
+
 //go:linkname rtSetFinalizer C.__llgo2_set_finalizer
 func rtSetFinalizer(obj, fnPtr, envPtr unsafe.Pointer)
 

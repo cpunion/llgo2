@@ -76,6 +76,8 @@ type rtMapHeader struct {
 	used     int64
 	vals     unsafe.Pointer
 	keyArena unsafe.Pointer
+	keyHash  unsafe.Pointer
+	keyEq    unsafe.Pointer
 }
 
 type efaceWord struct {

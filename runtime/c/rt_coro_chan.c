@@ -1,5 +1,8 @@
 // --- Multi-Core M:N Stackless Coroutine Runqueue, Work-Stealing & sysmon ---
 
+void __llgo2_entersyscall(void);
+void __llgo2_exitsyscall(void);
+
 static int64_t g_sched_waiters = 0;
 
 static void rq_push_locked(llgo2_coro* c) {
@@ -95,6 +98,15 @@ void __llgo2_coro_spawn(void* resume_fn, void* frame) {
 
 void __llgo2_coro_requeue_self(void) {
     if (tls_cur_coro) {
+        if (tls_cur_coro->is_sync_waiter) {
+            // Yield OS thread briefly so select-wait loops inside __llgo2_coro_run_sync
+            // do not starve g_sched_mu / sibling workers.
+            tls_cur_coro->pending_wake = 1;
+#if LLGO2_HAS_PTHREAD
+            sched_yield();
+#endif
+            return;
+        }
         SCHED_LOCK();
         rq_push_locked(tls_cur_coro);
         SCHED_UNLOCK();
@@ -182,12 +194,15 @@ void __llgo2_coro_run_sync(void* resume_fn, void* frame) {
                 }
             }
             // Mark wake_word = 2 (sleeping) under SCHED_LOCK so rq_push_locked
-            // cannot miss waking us.
+            // cannot miss waking us, and detach M so runnable coros (e.g. HTTP
+            // readLoop) never starve when all current bg workers are waiting.
             atomic_store_explicit(&self.wake_word, 2u, memory_order_release);
             SCHED_UNLOCK();
+            __llgo2_entersyscall();
             if (atomic_load_explicit(&self.wake_word, memory_order_acquire) == 2u) {
                 llgo2_futex_wait(&self.wake_word, 2u);
             }
+            __llgo2_exitsyscall();
         }
     }
 }
@@ -338,7 +353,7 @@ static void* bg_worker_entry(void* arg) {
 }
 
 static void sched_spawn_bg_locked(int count) {
-    for (int i = 0; i < count && g_bg_workers_total < 128; i++) {
+    for (int i = 0; i < count && g_bg_workers_total < 1024; i++) {
         pthread_t tid;
         if (pthread_create(&tid, NULL, bg_worker_entry, NULL) == 0) {
             pthread_detach(tid);
@@ -358,7 +373,7 @@ void __llgo2_sched_ensure_bg(void) {
     // Dynamically grow OS helper pool when all existing helpers are occupied in
     // blocking syscalls / poll(2) / semaphores while runnable coros wait in g_rq.
     SCHED_LOCK();
-    if (g_bg_workers_idle <= 1 && g_bg_workers_total < 128) {
+    if (g_bg_workers_idle <= 1 && g_bg_workers_total < 1024) {
         sched_spawn_bg_locked(4);
     }
     SCHED_UNLOCK();
@@ -397,7 +412,7 @@ static void* sysmon_pthread_entry(void* arg) {
         // while runnable coroutines remain queued.
         if (atomic_load_explicit(&g_bg_workers_started, memory_order_acquire)) {
             SCHED_LOCK();
-            if (g_rq_head != NULL && g_bg_workers_idle == 0 && g_bg_workers_total < 128) {
+            if (g_rq_head != NULL && g_bg_workers_idle == 0 && g_bg_workers_total < 1024) {
                 sched_spawn_bg_locked(4);
             }
             SCHED_UNLOCK();

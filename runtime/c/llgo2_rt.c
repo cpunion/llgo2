@@ -8,3 +8,4 @@
 #include "rt_coro_chan.c"
 #include "rt_iface_panic.c"
 #include "rt_os_sig.c"
+#include "rt_netpoll.c"

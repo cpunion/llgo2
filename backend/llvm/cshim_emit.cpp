@@ -1348,9 +1348,11 @@ int llgo2_compile_unit(llgo2_session* sess,
                     }
                     case OpMapMake: {
                         auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+                        auto* i1Ty = llvm::Type::getInt1Ty(sess->ctx);
                         int64_t keyKind = 0; // 0 = int64/ptr scalar, 1 = string/bytes (struct/array/iface)
+                        uint32_t ktid = 0;
                         if (wv.type < ul.types.size()) {
-                            uint32_t ktid = static_cast<uint32_t>(ul.types[wv.type].length);
+                            ktid = static_cast<uint32_t>(ul.types[wv.type].length);
                             if (ktid < ul.types.size()) {
                                 uint8_t kk = ul.types[ktid].kind;
                                 if (kk == TypeString || kk == TypeStruct || kk == TypeArray ||
@@ -1359,8 +1361,111 @@ int llgo2_compile_unit(llgo2_session* sess,
                                 }
                             }
                         }
-                        if (wv.arg_len >= 2) {
-                            llvm::Value* hintV = ul.coerceValue(builder, llvals[arg_of(wv, 0)], i64Ty, false);
+                        // Check whether struct map key contains any Go string fields (e.g.
+                        // net/http.connectMethodKey{proxy, scheme, addr, onlyH1}), which MUST
+                        // hash and compare string contents rather than raw string.Data pointers!
+                        std::function<bool(uint32_t, int)> hasStringField = [&](uint32_t tid, int depth) -> bool {
+                            if (tid == 0 || tid >= ul.types.size() || depth > 8) return false;
+                            const auto& td = ul.types[tid];
+                            if (td.kind == TypeString) return true;
+                            if (td.kind == TypeStruct) {
+                                for (const auto& f : td.fields) {
+                                    if (hasStringField(f.type, depth + 1)) return true;
+                                }
+                            }
+                            return false;
+                        };
+                        bool needsCustomStructKey = (ktid > 0 && ktid < ul.types.size() &&
+                                                     ul.types[ktid].kind == TypeStruct &&
+                                                     hasStringField(ktid, 0));
+                        llvm::Value* hintV = (wv.arg_len >= 2)
+                            ? ul.coerceValue(builder, llvals[arg_of(wv, 0)], i64Ty, false)
+                            : llvm::ConstantInt::get(i64Ty, 0);
+                        if (needsCustomStructKey) {
+                            std::string hName = ".llgo2.mkh." + std::to_string(ktid);
+                            std::string eName = ".llgo2.mke." + std::to_string(ktid);
+                            llvm::Function* hFn = mod.getFunction(hName);
+                            llvm::Function* eFn = mod.getFunction(eName);
+                            if (!hFn) {
+                                auto* hFT = llvm::FunctionType::get(i64Ty, {ptrTy}, false);
+                                hFn = llvm::Function::Create(hFT, llvm::GlobalValue::InternalLinkage, hName, &mod);
+                                auto* hb = llvm::BasicBlock::Create(sess->ctx, "entry", hFn);
+                                llvm::IRBuilder<> kb(hb);
+                                llvm::Value* acc = llvm::ConstantInt::get(i64Ty, 1469598103934665603ULL);
+                                llvm::Value* mulK = llvm::ConstantInt::get(i64Ty, 1099511628211ULL);
+                                std::function<void(uint32_t, llvm::Value*, int)> emitHash = [&](uint32_t tid, llvm::Value* basePtr, int depth) {
+                                    if (tid == 0 || tid >= ul.types.size() || depth > 8) return;
+                                    const auto& td = ul.types[tid];
+                                    llvm::Type* sty = ul.toLLVMType(tid);
+                                    if (td.kind == TypeString) {
+                                        llvm::Value* sv = kb.CreateLoad(ul.stringStructTy(), basePtr);
+                                        llvm::Value* sh = kb.CreateCall(ul.getOrDeclareRuntime("__llgo2_hash_bytes"), {
+                                            kb.CreateExtractValue(sv, {0}),
+                                            ul.coerceValue(kb, kb.CreateExtractValue(sv, {1}), i64Ty, false),
+                                        });
+                                        acc = kb.CreateMul(kb.CreateXor(acc, sh), mulK);
+                                    } else if (td.kind == TypeStruct && sty->isStructTy()) {
+                                        for (size_t fi = 0; fi < td.fields.size() && fi < sty->getStructNumElements(); fi++) {
+                                            llvm::Value* fp = kb.CreateStructGEP(sty, basePtr, static_cast<unsigned>(fi));
+                                            emitHash(td.fields[fi].type, fp, depth + 1);
+                                        }
+                                    } else if (sty && sty->isSized()) {
+                                        uint64_t sz = mod.getDataLayout().getTypeAllocSize(sty);
+                                        if (sz > 0) {
+                                            llvm::Value* fh = kb.CreateCall(ul.getOrDeclareRuntime("__llgo2_hash_bytes"), {
+                                                basePtr, llvm::ConstantInt::get(i64Ty, sz),
+                                            });
+                                            acc = kb.CreateMul(kb.CreateXor(acc, fh), mulK);
+                                        }
+                                    }
+                                };
+                                emitHash(ktid, hFn->getArg(0), 0);
+                                kb.CreateRet(acc);
+                            }
+                            if (!eFn) {
+                                auto* eFT = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy}, false);
+                                eFn = llvm::Function::Create(eFT, llvm::GlobalValue::InternalLinkage, eName, &mod);
+                                auto* eb2 = llvm::BasicBlock::Create(sess->ctx, "entry", eFn);
+                                llvm::IRBuilder<> kb(eb2);
+                                llvm::Value* ok = llvm::ConstantInt::get(i1Ty, 1);
+                                std::function<void(uint32_t, llvm::Value*, llvm::Value*, int)> emitEq = [&](uint32_t tid, llvm::Value* ap, llvm::Value* bp, int depth) {
+                                    if (tid == 0 || tid >= ul.types.size() || depth > 8) return;
+                                    const auto& td = ul.types[tid];
+                                    llvm::Type* sty = ul.toLLVMType(tid);
+                                    if (td.kind == TypeString) {
+                                        llvm::Value* av = kb.CreateLoad(ul.stringStructTy(), ap);
+                                        llvm::Value* bv = kb.CreateLoad(ul.stringStructTy(), bp);
+                                        llvm::Value* seq = kb.CreateCall(ul.getOrDeclareRuntime("__llgo2_str_eq"), {
+                                            kb.CreateExtractValue(av, {0}),
+                                            ul.coerceValue(kb, kb.CreateExtractValue(av, {1}), i64Ty, false),
+                                            kb.CreateExtractValue(bv, {0}),
+                                            ul.coerceValue(kb, kb.CreateExtractValue(bv, {1}), i64Ty, false),
+                                        });
+                                        ok = kb.CreateAnd(ok, seq);
+                                    } else if (td.kind == TypeStruct && sty->isStructTy()) {
+                                        for (size_t fi = 0; fi < td.fields.size() && fi < sty->getStructNumElements(); fi++) {
+                                            llvm::Value* fap = kb.CreateStructGEP(sty, ap, static_cast<unsigned>(fi));
+                                            llvm::Value* fbp = kb.CreateStructGEP(sty, bp, static_cast<unsigned>(fi));
+                                            emitEq(td.fields[fi].type, fap, fbp, depth + 1);
+                                        }
+                                    } else if (sty && sty->isSized()) {
+                                        uint64_t sz = mod.getDataLayout().getTypeAllocSize(sty);
+                                        if (sz > 0) {
+                                            llvm::Value* me = kb.CreateCall(ul.getOrDeclareRuntime("__llgo2_memequal"), {
+                                                ap, bp, llvm::ConstantInt::get(i64Ty, sz),
+                                            });
+                                            ok = kb.CreateAnd(ok, kb.CreateICmpNE(me, llvm::ConstantInt::get(me->getType(), 0)));
+                                        }
+                                    }
+                                };
+                                emitEq(ktid, eFn->getArg(0), eFn->getArg(1), 0);
+                                kb.CreateRet(ok);
+                            }
+                            llvals[vid] = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_map_make_custom"), {
+                                llvm::ConstantInt::get(i64Ty, wv.aux_int > 0 ? wv.aux_int : 8),
+                                hintV, hFn, eFn,
+                            });
+                        } else if (wv.arg_len >= 2) {
                             llvals[vid] = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_map_make_hint"), {
                                 llvm::ConstantInt::get(i64Ty, keyKind),
                                 llvm::ConstantInt::get(i64Ty, wv.aux_int > 0 ? wv.aux_int : 8),

@@ -348,6 +348,10 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         ft = llvm::FunctionType::get(ptrTy, {i64Ty, i64Ty}, false);
     } else if (sym == "__llgo2_map_make_hint") {
         ft = llvm::FunctionType::get(ptrTy, {i64Ty, i64Ty, i64Ty}, false);
+    } else if (sym == "__llgo2_map_make_custom") {
+        ft = llvm::FunctionType::get(ptrTy, {i64Ty, i64Ty, ptrTy, ptrTy}, false);
+    } else if (sym == "__llgo2_hash_bytes") {
+        ft = llvm::FunctionType::get(i64Ty, {ptrTy, i64Ty}, false);
     } else if (sym == "__llgo2_map_set_int" || sym == "__llgo2_map_get_int") {
         ft = llvm::FunctionType::get(ptrTy, {ptrTy, i64Ty}, false);
     } else if (sym == "__llgo2_map_del_int") {

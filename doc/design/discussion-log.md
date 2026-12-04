@@ -43,3 +43,28 @@ Chronological log of design discussions, benchmark baselines, root-cause finding
 9. **Unified `internal/abi` RTTI**: Fix all 5 identified `TypeAssert`/`IfaceConv` traps (full method sig + unexported `PkgPath`, canonical anonymous type keys, typed `*abi.*Type` access, itab cache, single `abi.UncommonType` source of truth).
 
 All ADR-01 through ADR-08 decisions are now approved; proceeding to execute M19–M22.
+
+---
+
+## 2026-12-05 — M19-Wave 1 & Wave 2 Landed (Verified on `darwin/arm64`)
+
+### M19-Wave 1 (`178cbbd`) — Futex/Slab/Coro/Map/Stripmining/Defer
+- Standard `GOMAXPROCS` + real `__llgo2_num_cpu()`, 4-byte OS Futex (`__ulock_wait`/`SYS_futex`) + `llgo2_fast_mutex`, 64 KiB TLS bump slabs (`__llgo2_alloc_gc`), $O(1)$ doubly-linked `g_all_coros` + intrusive `g_coro_free` freelist, `_setjmp`/`_longjmp` + 4-slot inline defer stack, contiguous map `vals` slab + chunked `key_arena` + cached 64-bit string hash + `OpMapMake` capacity hint, bottom-up nested loop stripmining + `inaccessiblememonly` on `__llgo2_yield`.
+- Key wins vs Go 1.27.3 (`darwin/arm64`):
+  - `handoff-50k`: P=1 **0.865ms vs 7.923ms (9.16×)**, P=4 **0.880ms vs 20.628ms (23.4×)**
+  - `select-50k`: P=1 **0.466ms vs 2.138ms (4.59×)**, P=4 **0.459ms vs 6.377ms (13.9×)**
+  - `buffered-100k`: P=1 **1.393ms vs 1.902ms (1.37×)**, P=4 **1.302ms vs 4.693ms (3.60×)**
+  - `parallel-4x5M`: P=1 **5.381ms vs 20.763ms (3.86×)**, P=4 **5.206ms vs 15.159ms (2.91×)**
+  - `spectralnorm-500`: **6.012ms vs 8.539ms (1.42×)** (was 14.86ms)
+  - `binary-trees-15`: **39.423ms vs 82.329ms (2.09×)** (was 191.96ms)
+  - `sort-50k`: **2.309ms vs 2.405ms (beats Go)** (was 6.25ms)
+  - `nbody-5M`: **195.2ms** (down 2.71× from 527.5ms); `json-5k`: **5.70ms** (down 5.64× from 31.69ms); `park-10k`: **18.0ms** (down 7.7× from 139.3ms, RSS 13.27 vs 38.23 MiB).
+
+### M19-Wave 2 — Dual-Mode `kqueue`/`epoll` Netpoller + Detach-M + Futex `sync.Cond` + Struct-Key Maps
+- Implemented `runtime/c/rt_netpoll.c`: Mode 1 edge-triggered `kqueue`/`epoll` with refcounted `pd` freelist, microsecond futex wait, `pollSetDeadline` TOCTOU recheck; Mode 2 `__llgo2_entersyscall`/`__llgo2_exitsyscall` Detach-M P-handoff + `LLGO2_IO_MODE=auto|netpoll|detach`.
+- Replaced `sync.Cond` spin stub with real OS futex `notifyList` directly overlaying Go `sync.notifyList`.
+- Added compiler-emitted content-aware struct-key hash/eq helpers (`.llgo2.mkh.<tid>` / `.llgo2.mke.<tid>`) + `__llgo2_map_make_custom` for structs containing `string` fields (fixing `net/http.Transport` Keep-Alive `connectMethodKey` map reuse).
+- Network wins vs Go 1.27.3 (`darwin/arm64`):
+  - `tcp-echo-2k`: P=1 **18.68–24.97ms** (Go 21.64ms), P=4 **19.94–24.21ms vs Go 62.71ms (2.6×–3.15× faster; down from 550.3ms!)**
+  - `http-json-200` (400 Keep-Alive reqs): `kqueue` P=1 **34.69ms**, P=4 **36.57ms** (`detach` P=4 **43.12ms**; previously hung).
+- Full Go 1.20 zero-dep gate + full M0–M18 `./backend/llvm` (61.875s) PASS.

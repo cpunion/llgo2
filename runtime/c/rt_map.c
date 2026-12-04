@@ -17,15 +17,20 @@ typedef struct llgo2_map_arena {
     uint8_t data[];
 } llgo2_map_arena;
 
+typedef uint64_t (*llgo2_key_hash_fn)(const void* key);
+typedef bool     (*llgo2_key_eq_fn)(const void* a, const void* b);
+
 typedef struct {
-    int64_t          key_kind; // 0 = int64, 1 = string
-    int64_t          val_size;
-    int64_t          len;
-    int64_t          cap;
-    llgo2_map_entry* entries;
-    int64_t          used; // occupied + tombstones (triggers rehash/compaction)
-    uint8_t*         vals; // contiguous value slab (cap * val_size)
-    llgo2_map_arena* key_arena;
+    int64_t           key_kind; // 0 = int64, 1 = string/bytes
+    int64_t           val_size;
+    int64_t           len;
+    int64_t           cap;
+    llgo2_map_entry*  entries;
+    int64_t           used; // occupied + tombstones (triggers rehash/compaction)
+    uint8_t*          vals; // contiguous value slab (cap * val_size)
+    llgo2_map_arena*  key_arena;
+    llgo2_key_hash_fn key_hash; // optional custom struct/composite key hash
+    llgo2_key_eq_fn   key_eq;   // optional custom struct/composite key eq
 } llgo2_map;
 
 static inline char* map_arena_strdup(llgo2_map* m, const char* kptr, int64_t klen) {
@@ -78,6 +83,10 @@ static inline uint64_t hash_str(const char* p, int64_t n) {
     return h;
 }
 
+uint64_t __llgo2_hash_bytes(const char* p, int64_t n) {
+    return hash_str(p, n);
+}
+
 void* __llgo2_map_make_hint(int64_t key_kind, int64_t val_size, int64_t hint) {
     if (val_size <= 0) val_size = 8;
     int64_t cap = 16;
@@ -92,6 +101,13 @@ void* __llgo2_map_make_hint(int64_t key_kind, int64_t val_size, int64_t hint) {
     m->cap = cap;
     m->entries = (llgo2_map_entry*)calloc((size_t)m->cap, sizeof(llgo2_map_entry));
     m->vals = (uint8_t*)calloc((size_t)m->cap, (size_t)m->val_size);
+    return m;
+}
+
+void* __llgo2_map_make_custom(int64_t val_size, int64_t hint, void* hash_fn, void* eq_fn) {
+    llgo2_map* m = (llgo2_map*)__llgo2_map_make_hint(1, val_size, hint);
+    m->key_hash = (llgo2_key_hash_fn)hash_fn;
+    m->key_eq = (llgo2_key_eq_fn)eq_fn;
     return m;
 }
 
@@ -212,7 +228,7 @@ void* __llgo2_map_set_str(void* mp, const char* kptr, int64_t klen) {
         llgo2_map_rehash(m);
     }
     uint64_t mask = (uint64_t)(m->cap - 1);
-    uint64_t h = hash_str(kptr, klen);
+    uint64_t h = m->key_hash ? m->key_hash(kptr) : hash_str(kptr, klen);
     uint64_t slot = h & mask;
     int64_t first_tomb = -1;
     for (int64_t probe = 0; probe < m->cap; probe++) {
@@ -233,8 +249,9 @@ void* __llgo2_map_set_str(void* mp, const char* kptr, int64_t klen) {
             m->len++;
             return de->val_ptr;
         }
-        if (e->state == 1 && (uint64_t)e->ikey == h && e->skey_len == klen &&
-            (klen == 0 || memcmp(e->skey_ptr, kptr, (size_t)klen) == 0)) {
+        if (e->state == 1 && (uint64_t)e->ikey == h &&
+            (m->key_eq ? m->key_eq(e->skey_ptr, kptr)
+                       : (e->skey_len == klen && (klen == 0 || memcmp(e->skey_ptr, kptr, (size_t)klen) == 0)))) {
             return e->val_ptr;
         }
         if (e->state == 2 && first_tomb < 0) {
@@ -250,13 +267,14 @@ void* __llgo2_map_get_str(void* mp, const char* kptr, int64_t klen) {
     llgo2_map* m = (llgo2_map*)mp;
     if (!m || m->len == 0) return NULL;
     uint64_t mask = (uint64_t)(m->cap - 1);
-    uint64_t h = hash_str(kptr, klen);
+    uint64_t h = m->key_hash ? m->key_hash(kptr) : hash_str(kptr, klen);
     uint64_t slot = h & mask;
     for (int64_t probe = 0; probe < m->cap; probe++) {
         llgo2_map_entry* e = &m->entries[slot];
         if (e->state == 0) return NULL;
-        if (e->state == 1 && (uint64_t)e->ikey == h && e->skey_len == klen &&
-            (klen == 0 || memcmp(e->skey_ptr, kptr, (size_t)klen) == 0)) {
+        if (e->state == 1 && (uint64_t)e->ikey == h &&
+            (m->key_eq ? m->key_eq(e->skey_ptr, kptr)
+                       : (e->skey_len == klen && (klen == 0 || memcmp(e->skey_ptr, kptr, (size_t)klen) == 0)))) {
             return e->val_ptr;
         }
         slot = (slot + 1) & mask;
@@ -268,13 +286,14 @@ void __llgo2_map_del_str(void* mp, const char* kptr, int64_t klen) {
     llgo2_map* m = (llgo2_map*)mp;
     if (!m || m->len == 0) return;
     uint64_t mask = (uint64_t)(m->cap - 1);
-    uint64_t h = hash_str(kptr, klen);
+    uint64_t h = m->key_hash ? m->key_hash(kptr) : hash_str(kptr, klen);
     uint64_t slot = h & mask;
     for (int64_t probe = 0; probe < m->cap; probe++) {
         llgo2_map_entry* e = &m->entries[slot];
         if (e->state == 0) return;
-        if (e->state == 1 && (uint64_t)e->ikey == h && e->skey_len == klen &&
-            (klen == 0 || memcmp(e->skey_ptr, kptr, (size_t)klen) == 0)) {
+        if (e->state == 1 && (uint64_t)e->ikey == h &&
+            (m->key_eq ? m->key_eq(e->skey_ptr, kptr)
+                       : (e->skey_len == klen && (klen == 0 || memcmp(e->skey_ptr, kptr, (size_t)klen) == 0)))) {
             e->state = 2;
             m->len--;
             return;

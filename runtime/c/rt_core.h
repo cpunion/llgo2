@@ -97,6 +97,34 @@ static inline void llgo2_futex_wait(_Atomic uint32_t* addr, uint32_t expected) {
 #endif
 }
 
+// Wait on futex up to timeout_ns nanoseconds (0 = infinite).
+static inline void llgo2_futex_wait_timeout(_Atomic uint32_t* addr, uint32_t expected, int64_t timeout_ns) {
+    if (timeout_ns <= 0) {
+        llgo2_futex_wait(addr, expected);
+        return;
+    }
+#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
+    int64_t us = (timeout_ns + 999) / 1000;
+    if (us < 1) us = 1;
+    if (us > 0x7fffffffLL) us = 0x7fffffffLL;
+    __ulock_wait(LLGO2_UL_COMPARE_AND_WAIT | LLGO2_ULF_NO_ERRNO, (void*)addr, (uint64_t)expected, (uint32_t)us);
+#elif defined(__linux__) && LLGO2_HAS_PTHREAD
+    struct timespec rel;
+    rel.tv_sec = (time_t)(timeout_ns / 1000000000LL);
+    rel.tv_nsec = (long)(timeout_ns % 1000000000LL);
+    syscall(SYS_futex, (uint32_t*)addr, FUTEX_WAIT_PRIVATE, expected, &rel, NULL, 0);
+#elif LLGO2_HAS_PTHREAD
+    (void)addr; (void)expected;
+    struct timespec ts;
+    ts.tv_sec = (time_t)(timeout_ns / 1000000000LL);
+    ts.tv_nsec = (long)(timeout_ns % 1000000000LL);
+    if (ts.tv_sec > 0 || ts.tv_nsec > 1000000) { ts.tv_sec = 0; ts.tv_nsec = 1000000; }
+    nanosleep(&ts, NULL);
+#else
+    (void)addr; (void)expected; (void)timeout_ns;
+#endif
+}
+
 static inline void llgo2_futex_wake(_Atomic uint32_t* addr, int count) {
 #if defined(__APPLE__) && LLGO2_HAS_PTHREAD
     uint32_t op = LLGO2_UL_COMPARE_AND_WAIT | LLGO2_ULF_NO_ERRNO | (count > 1 ? LLGO2_ULF_WAKE_ALL : 0u);
