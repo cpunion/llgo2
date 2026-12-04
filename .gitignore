@@ -1,0 +1,32 @@
+# Build outputs & caches
+/bin/
+/dist/
+/_out/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+*.prof
+*.o
+*.a
+*.bc
+*.ll
+*.wasm
+*.elf
+*.bin
+*.hex
+*.uf2
+
+# Go workspace & caches
+go.work.sum
+.cache/
+
+# OS & editor files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
