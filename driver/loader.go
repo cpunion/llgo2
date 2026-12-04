@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/xgo-dev/llgo2/driver/exportcache"
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/internal/gofront/syntax"
 	"github.com/xgo-dev/llgo2/internal/plan9asm"
@@ -86,6 +87,8 @@ type Loader struct {
 	Target  *target.Spec
 	Overlay map[string]string // Optional absolute-path -> source override
 	Tags    map[string]bool
+	Exp     *exportcache.Store // Optional scan & API cache
+	tagFP   string
 }
 
 // NewLoader builds a pure-Go package graph loader for mod, goroot, and target.
@@ -110,12 +113,20 @@ func NewLoader(mod *ModuleInfo, goroot string, spec *target.Spec, overlay map[st
 	for m := 1; m <= maxMinor; m++ {
 		tags["go1."+strconv.Itoa(m)] = true
 	}
+	var tagList []string
+	for k, v := range tags {
+		if v {
+			tagList = append(tagList, k)
+		}
+	}
+	sort.Strings(tagList)
 	return &Loader{
 		Mod:     mod,
 		GOROOT:  goroot,
 		Target:  spec,
 		Overlay: overlay,
 		Tags:    tags,
+		tagFP:   strings.Join(tagList, ","),
 	}
 }
 
@@ -207,6 +218,54 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 	dir, isStd, err := l.resolveDir(impPath)
 	if err != nil {
 		return nil, err
+	}
+	// Fast path: when no overlays target dir and directory mtime matches cached
+	// scan entry, skip os.ReadDir, build-tag checks, and AST import parsing!
+	hasDirOverlay := false
+	for k := range l.Overlay {
+		if filepath.Dir(k) == dir {
+			hasDirOverlay = true
+			break
+		}
+	}
+	var dirMtime int64
+	if !hasDirOverlay && l.Exp != nil {
+		if st, stErr := os.Stat(dir); stErr == nil {
+			dirMtime = st.ModTime().UnixNano()
+			if ce, ok := l.Exp.GetScan(dir, l.tagFP, dirMtime); ok && len(ce.GoFiles) > 0 {
+				pf := &PackageFiles{
+					ImportPath: impPath,
+					Dir:        dir,
+					IsStd:      isStd,
+					GoVersion:  l.Mod.GoVersion,
+					Imports:    append([]string(nil), ce.Imports...),
+				}
+				allOK := true
+				for _, name := range ce.GoFiles {
+					full := filepath.Join(dir, name)
+					data, rerr := os.ReadFile(full)
+					if rerr != nil {
+						allOK = false
+						break
+					}
+					pf.Sources = append(pf.Sources, frontend.SourceFile{Name: full, Src: string(data)})
+				}
+				if allOK {
+					for _, name := range ce.AsmFiles {
+						full := filepath.Join(dir, name)
+						data, rerr := os.ReadFile(full)
+						if rerr != nil {
+							allOK = false
+							break
+						}
+						pf.AsmFiles = append(pf.AsmFiles, frontend.SourceFile{Name: full, Src: string(data)})
+					}
+				}
+				if allOK {
+					return pf, nil
+				}
+			}
+		}
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -300,6 +359,21 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 	sort.Strings(pf.Imports)
 	if len(pf.Sources) == 0 {
 		return nil, fmt.Errorf("driver: no buildable Go source files in %s", dir)
+	}
+	if !hasDirOverlay && l.Exp != nil && dirMtime != 0 {
+		var keptGo, keptAsm []string
+		for _, sf := range pf.Sources {
+			keptGo = append(keptGo, filepath.Base(sf.Name))
+		}
+		for _, af := range pf.AsmFiles {
+			keptAsm = append(keptAsm, filepath.Base(af.Name))
+		}
+		l.Exp.PutScan(dir, l.tagFP, &exportcache.ScanEntry{
+			DirMtime: dirMtime,
+			GoFiles:  keptGo,
+			AsmFiles: keptAsm,
+			Imports:  pf.Imports,
+		})
 	}
 	return pf, nil
 }

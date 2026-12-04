@@ -4,6 +4,7 @@
 package backend
 
 import (
+	"github.com/xgo-dev/llgo2/cabi"
 	"github.com/xgo-dev/llgo2/directive"
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/mir"
@@ -30,6 +31,8 @@ type FuncDecl struct {
 	ParamTypes    []hir.TypeID
 	ResultTypes   []hir.TypeID
 	LinkNamespace directive.LinkNamespace
+	CallConv      cabi.CallConv
+	ABI           *cabi.Signature
 	VariadicC     bool
 	IsExternal    bool
 }

@@ -1,6 +1,11 @@
 // Package llvm implements llgo2's self-owned LLVM 22 backend using a minimal
 // 6-function C++20 RAII shim (cshim.cpp). Each package crosses the CGo boundary
 // exactly ONCE using the compact Low-MIR binary wire format.
+//
+// Backend maintains an internal pool of independent llgo2_session handles (each
+// owning its own LLVMContext and TargetMachine) so multiple goroutines can run
+// CompileUnit and CompileLL concurrently across CPU cores, and a single Backend
+// instance can be reused across requests in a future resident build server.
 package llvm
 
 /*
@@ -24,11 +29,16 @@ import (
 	"github.com/xgo-dev/llgo2/target"
 )
 
-// Backend wraps a reusable LLVM 22 native session (LLVMContext + TargetMachine).
+// Backend wraps a concurrency-safe pool of LLVM 22 native sessions.
 type Backend struct {
-	mu   sync.Mutex
-	sess *C.llgo2_session
-	spec *target.Spec
+	spec             *target.Spec
+	optLevel         backend.OptLevel
+	functionSections bool
+
+	mu     sync.Mutex
+	closed bool
+	idle   []*C.llgo2_session
+	all    []*C.llgo2_session
 }
 
 // New creates a self-owned LLVM 22 Backend configured for spec.
@@ -36,22 +46,38 @@ func New(spec *target.Spec, optLevel backend.OptLevel, functionSections bool) (*
 	if spec == nil {
 		return nil, fmt.Errorf("backend/llvm: target spec is required")
 	}
-	cTriple := C.CString(spec.Triple)
+	b := &Backend{
+		spec:             spec,
+		optLevel:         optLevel,
+		functionSections: functionSections,
+	}
+	// Eagerly create one session so invalid triples/targets fail immediately.
+	sess, err := b.createSession()
+	if err != nil {
+		return nil, err
+	}
+	b.idle = append(b.idle, sess)
+	b.all = append(b.all, sess)
+	return b, nil
+}
+
+func (b *Backend) createSession() (*C.llgo2_session, error) {
+	cTriple := C.CString(b.spec.Triple)
 	defer C.free(unsafe.Pointer(cTriple))
-	cCPU := C.CString(spec.CPU)
+	cCPU := C.CString(b.spec.CPU)
 	defer C.free(unsafe.Pointer(cCPU))
-	cFeat := C.CString(spec.Features)
+	cFeat := C.CString(b.spec.Features)
 	defer C.free(unsafe.Pointer(cFeat))
 
 	var fs C.uint8_t
-	if functionSections {
+	if b.functionSections {
 		fs = 1
 	}
 	sopts := C.llgo2_session_opts{
 		triple:            cTriple,
 		cpu:               cCPU,
 		features:          cFeat,
-		opt_level:         C.uint8_t(optLevel),
+		opt_level:         C.uint8_t(b.optLevel),
 		function_sections: fs,
 	}
 	var cErr *C.char
@@ -64,11 +90,50 @@ func New(spec *target.Spec, optLevel backend.OptLevel, functionSections bool) (*
 		}
 		return nil, fmt.Errorf("backend/llvm: %s", msg)
 	}
-	return &Backend{sess: sess, spec: spec}, nil
+	return sess, nil
+}
+
+func (b *Backend) acquireSession() (*C.llgo2_session, error) {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return nil, fmt.Errorf("backend/llvm: session already closed")
+	}
+	if n := len(b.idle); n > 0 {
+		s := b.idle[n-1]
+		b.idle = b.idle[:n-1]
+		b.mu.Unlock()
+		return s, nil
+	}
+	b.mu.Unlock()
+
+	s, err := b.createSession()
+	if err != nil {
+		return nil, err
+	}
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		C.llgo2_session_destroy(s)
+		return nil, fmt.Errorf("backend/llvm: session already closed")
+	}
+	b.all = append(b.all, s)
+	b.mu.Unlock()
+	return s, nil
+}
+
+func (b *Backend) releaseSession(s *C.llgo2_session) {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return
+	}
+	b.idle = append(b.idle, s)
+	b.mu.Unlock()
 }
 
 // CompileUnit encodes unit to Low-MIR wire bytes and invokes the LLVM 22 C++20
-// shim in a SINGLE CGo call.
+// shim in a SINGLE CGo call. Safe for concurrent calls across goroutines.
 func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backend.Result, error) {
 	if unit == nil {
 		return nil, fmt.Errorf("backend/llvm: nil compilation unit")
@@ -78,11 +143,11 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 		return nil, fmt.Errorf("backend/llvm: empty wire buffer")
 	}
 
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.sess == nil {
-		return nil, fmt.Errorf("backend/llvm: session already closed")
+	sess, err := b.acquireSession()
+	if err != nil {
+		return nil, err
 	}
+	defer b.releaseSession(sess)
 
 	copts := C.llgo2_compile_opts{
 		opt_level:    C.uint8_t(opts.OptLevel),
@@ -94,7 +159,7 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 	var cres C.llgo2_compile_result
 	var cErr *C.char
 	rc := C.llgo2_compile_unit(
-		b.sess,
+		sess,
 		(*C.uint8_t)(unsafe.Pointer(&buf[0])),
 		C.size_t(len(buf)),
 		&copts,
@@ -124,17 +189,18 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 	return res, nil
 }
 
-// CompileLL compiles textual LLVM IR (.ll) directly in-memory through our
-// LLVM 22 C++20 session (used for Plan 9 .s assembly translated by internal/plan9asm).
+// CompileLL compiles textual LLVM IR (.ll) directly in-memory through a pooled
+// LLVM 22 C++20 session. Safe for concurrent calls across goroutines.
 func (b *Backend) CompileLL(llText string, opts backend.Options) (*backend.Result, error) {
 	if len(llText) == 0 {
 		return nil, fmt.Errorf("backend/llvm: empty LL text")
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.sess == nil {
-		return nil, fmt.Errorf("backend/llvm: session already closed")
+	sess, err := b.acquireSession()
+	if err != nil {
+		return nil, err
 	}
+	defer b.releaseSession(sess)
+
 	copts := C.llgo2_compile_opts{
 		opt_level:    C.uint8_t(opts.OptLevel),
 		emit_object:  boolU8(opts.EmitObject),
@@ -147,7 +213,7 @@ func (b *Backend) CompileLL(llText string, opts backend.Options) (*backend.Resul
 	cstr := C.CString(llText)
 	defer C.free(unsafe.Pointer(cstr))
 	rc := C.llgo2_compile_ll(
-		b.sess,
+		sess,
 		cstr,
 		C.size_t(len(llText)),
 		&copts,
@@ -177,13 +243,21 @@ func (b *Backend) CompileLL(llText string, opts backend.Options) (*backend.Resul
 	return res, nil
 }
 
-// Close releases the underlying LLVM 22 session resources.
+// Close releases all pooled LLVM 22 session resources.
 func (b *Backend) Close() error {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.sess != nil {
-		C.llgo2_session_destroy(b.sess)
-		b.sess = nil
+	if b.closed {
+		b.mu.Unlock()
+		return nil
+	}
+	b.closed = true
+	all := b.all
+	b.all = nil
+	b.idle = nil
+	b.mu.Unlock()
+
+	for _, s := range all {
+		C.llgo2_session_destroy(s)
 	}
 	return nil
 }

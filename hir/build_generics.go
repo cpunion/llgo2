@@ -1,0 +1,362 @@
+package hir
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/xgo-dev/llgo2/internal/gofront/syntax"
+	"github.com/xgo-dev/llgo2/internal/gofront/types2"
+)
+
+func mapBinOp(op syntax.Operator) BinaryOp {
+	switch op {
+	case syntax.Add:
+		return BinAdd
+	case syntax.Sub:
+		return BinSub
+	case syntax.Mul:
+		return BinMul
+	case syntax.Div:
+		return BinDiv
+	case syntax.Rem:
+		return BinRem
+	case syntax.Eql:
+		return BinEq
+	case syntax.Neq:
+		return BinNeq
+	case syntax.Lss:
+		return BinLt
+	case syntax.Leq:
+		return BinLeq
+	case syntax.Gtr:
+		return BinGt
+	case syntax.Geq:
+		return BinGeq
+	case syntax.And:
+		return BinAnd
+	case syntax.Or:
+		return BinOr
+	case syntax.Xor:
+		return BinXor
+	case syntax.Shl:
+		return BinShl
+	case syntax.Shr:
+		return BinShr
+	case syntax.AndAnd:
+		return BinLogAnd
+	case syntax.OrOr:
+		return BinLogOr
+	case syntax.Not:
+		return BinNot
+	default:
+		return BinInvalid
+	}
+}
+
+func basicTypeKind(k types2.BasicKind) TypeKind {
+	switch k {
+	case types2.Bool, types2.UntypedBool:
+		return TypeBool
+	case types2.Int, types2.UntypedInt:
+		return TypeInt
+	case types2.Int8:
+		return TypeInt8
+	case types2.Int16:
+		return TypeInt16
+	case types2.Int32, types2.UntypedRune:
+		return TypeInt32
+	case types2.Int64:
+		return TypeInt64
+	case types2.Uint:
+		return TypeUint
+	case types2.Uint8:
+		return TypeUint8
+	case types2.Uint16:
+		return TypeUint16
+	case types2.Uint32:
+		return TypeUint32
+	case types2.Uint64:
+		return TypeUint64
+	case types2.Uintptr:
+		return TypeUintptr
+	case types2.Float32:
+		return TypeFloat32
+	case types2.Float64, types2.UntypedFloat:
+		return TypeFloat64
+	case types2.Complex64:
+		return TypeComplex64
+	case types2.Complex128, types2.UntypedComplex:
+		return TypeComplex128
+	case types2.String, types2.UntypedString:
+		return TypeString
+	case types2.UnsafePointer:
+		return TypeUnsafePtr
+	default:
+		return TypeInvalid
+	}
+}
+
+// typeIDHash computes a stable, non-zero FNV-1a 64-bit type tag for runtime type assertions.
+func typeIDHash(sym string) uint64 {
+	var h uint64 = 14695981039346656037
+	for i := 0; i < len(sym); i++ {
+		h ^= uint64(sym[i])
+		h *= 1099511628211
+	}
+	if h == 0 {
+		h = 1
+	}
+	return h
+}
+
+func isGenericFunc(fn *types2.Func, fd *syntax.FuncDecl) bool {
+	if fd.TParamList != nil && len(fd.TParamList) > 0 {
+		return true
+	}
+	if sig, ok := fn.Type().(*types2.Signature); ok {
+		if sig.TypeParams() != nil && sig.TypeParams().Len() > 0 {
+			return true
+		}
+		if sig.RecvTypeParams() != nil && sig.RecvTypeParams().Len() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func unwrapInstName(e syntax.Expr) *syntax.Name {
+	switch x := e.(type) {
+	case *syntax.Name:
+		return x
+	case *syntax.IndexExpr:
+		if n, ok := x.X.(*syntax.Name); ok {
+			return n
+		}
+	}
+	return nil
+}
+
+func extractRecvTypeArgs(recvType types2.Type) []types2.Type {
+	if ptr, ok := recvType.(*types2.Pointer); ok {
+		recvType = ptr.Elem()
+	}
+	if named, ok := types2.Unalias(recvType).(*types2.Named); ok {
+		ta := named.TypeArgs()
+		if ta != nil && ta.Len() > 0 {
+			out := make([]types2.Type, ta.Len())
+			for i := 0; i < ta.Len(); i++ {
+				out[i] = ta.At(i)
+			}
+			return out
+		}
+	}
+	return nil
+}
+
+// substType recursively replaces *types2.TypeParam with concrete types during monomorphization.
+func substType(t types2.Type, m map[*types2.TypeParam]types2.Type) types2.Type {
+	if t == nil || len(m) == 0 {
+		return t
+	}
+	switch x := t.(type) {
+	case *types2.TypeParam:
+		if rep, ok := m[x]; ok {
+			return rep
+		}
+		return x
+	case *types2.Pointer:
+		elem := substType(x.Elem(), m)
+		if elem == x.Elem() {
+			return x
+		}
+		return types2.NewPointer(elem)
+	case *types2.Slice:
+		elem := substType(x.Elem(), m)
+		if elem == x.Elem() {
+			return x
+		}
+		return types2.NewSlice(elem)
+	case *types2.Array:
+		elem := substType(x.Elem(), m)
+		if elem == x.Elem() {
+			return x
+		}
+		return types2.NewArray(elem, x.Len())
+	case *types2.Map:
+		k := substType(x.Key(), m)
+		v := substType(x.Elem(), m)
+		if k == x.Key() && v == x.Elem() {
+			return x
+		}
+		return types2.NewMap(k, v)
+	case *types2.Chan:
+		elem := substType(x.Elem(), m)
+		if elem == x.Elem() {
+			return x
+		}
+		return types2.NewChan(x.Dir(), elem)
+	case *types2.Tuple:
+		changed := false
+		vars := make([]*types2.Var, x.Len())
+		for i := 0; i < x.Len(); i++ {
+			v := x.At(i)
+			nt := substType(v.Type(), m)
+			if nt != v.Type() {
+				changed = true
+				vars[i] = types2.NewVar(v.Pos(), v.Pkg(), v.Name(), nt)
+			} else {
+				vars[i] = v
+			}
+		}
+		if !changed {
+			return x
+		}
+		return types2.NewTuple(vars...)
+	case *types2.Signature:
+		var recv *types2.Var
+		changed := false
+		if x.Recv() != nil {
+			nt := substType(x.Recv().Type(), m)
+			if nt != x.Recv().Type() {
+				changed = true
+				recv = types2.NewVar(x.Recv().Pos(), x.Recv().Pkg(), x.Recv().Name(), nt)
+			} else {
+				recv = x.Recv()
+			}
+		}
+		pTup := substType(x.Params(), m).(*types2.Tuple)
+		rTup := substType(x.Results(), m).(*types2.Tuple)
+		if !changed && pTup == x.Params() && rTup == x.Results() {
+			return x
+		}
+		return types2.NewSignatureType(recv, nil, nil, pTup, rTup, x.Variadic())
+	case *types2.Named:
+		ta := x.TypeArgs()
+		if ta != nil && ta.Len() > 0 {
+			changed := false
+			newArgs := make([]types2.Type, ta.Len())
+			for i := 0; i < ta.Len(); i++ {
+				nt := substType(ta.At(i), m)
+				if nt != ta.At(i) {
+					changed = true
+				}
+				newArgs[i] = nt
+			}
+			if changed {
+				inst, err := types2.Instantiate(nil, x.Origin(), newArgs, false)
+				if err == nil && inst != nil {
+					return inst
+				}
+			}
+		}
+		return x
+	default:
+		return t
+	}
+}
+
+// instantiateGenericFunc lazily monomorphizes a generic function or generic-type
+// method for the given concrete typeArgs, deduplicating by canonical symbol key.
+func (b *builder) instantiateGenericFunc(origFn *types2.Func, fd *syntax.FuncDecl, typeArgs []types2.Type) FuncID {
+	argNames := make([]string, len(typeArgs))
+	for i, ta := range typeArgs {
+		argNames[i] = ta.String()
+	}
+	baseSym := FuncSymbol(origFn)
+	monoSym := fmt.Sprintf("%s[%s]", baseSym, strings.Join(argNames, ","))
+	if existing, ok := b.monoMap[monoSym]; ok {
+		return existing
+	}
+
+	origSig, _ := origFn.Type().(*types2.Signature)
+	tparamMap := make(map[*types2.TypeParam]types2.Type)
+	if origSig != nil {
+		if origSig.RecvTypeParams() != nil && origSig.RecvTypeParams().Len() > 0 {
+			for i := 0; i < origSig.RecvTypeParams().Len() && i < len(typeArgs); i++ {
+				tparamMap[origSig.RecvTypeParams().At(i)] = typeArgs[i]
+			}
+		} else if origSig.TypeParams() != nil && origSig.TypeParams().Len() > 0 {
+			for i := 0; i < origSig.TypeParams().Len() && i < len(typeArgs); i++ {
+				tparamMap[origSig.TypeParams().At(i)] = typeArgs[i]
+			}
+		}
+	}
+
+	var concSig *types2.Signature
+	if origSig != nil {
+		concSig, _ = substType(origSig, tparamMap).(*types2.Signature)
+	}
+
+	fid := FuncID(len(b.pkg.Funcs))
+	b.monoMap[monoSym] = fid
+
+	var pNames []StrID
+	var pTypes, rTypes []TypeID
+	if concSig != nil {
+		if concSig.Recv() != nil {
+			pNames = append(pNames, b.pkg.Intern(concSig.Recv().Name()))
+			pTypes = append(pTypes, b.internType(concSig.Recv().Type()))
+		}
+		for i := 0; i < concSig.Params().Len(); i++ {
+			p := concSig.Params().At(i)
+			pNames = append(pNames, b.pkg.Intern(p.Name()))
+			pTypes = append(pTypes, b.internType(p.Type()))
+		}
+		for i := 0; i < concSig.Results().Len(); i++ {
+			rTypes = append(rTypes, b.internType(concSig.Results().At(i).Type()))
+		}
+	}
+
+	b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
+		ID:          fid,
+		Name:        b.pkg.Intern(monoSym),
+		Sym:         b.pkg.Intern(monoSym),
+		SigType:     b.internType(concSig),
+		ParamNames:  pNames,
+		ParamTypes:  pTypes,
+		ResultTypes: rTypes,
+		Flags:       FlagHasBody | FlagExportableBody,
+	})
+
+	// Lower instantiated body with active typeParam substitution map!
+	// Temporarily switch b.cp when instantiating a generic from an imported package!
+	savedCP := b.cp
+	if dcp, ok := b.genericCP[origFn]; ok && dcp != nil {
+		b.cp = dcp
+	}
+	fb := &funcBuilder{
+		b:         b,
+		sig:       concSig,
+		typeSubst: tparamMap,
+		body:      &FuncBody{Func: fid},
+		locals:    make(map[*types2.Var]int32),
+	}
+	if origSig != nil {
+		if origSig.Recv() != nil {
+			fb.addLocal(origSig.Recv(), true)
+		}
+		for i := 0; i < origSig.Params().Len(); i++ {
+			fb.addLocal(origSig.Params().At(i), true)
+		}
+		for i := 0; i < origSig.Results().Len(); i++ {
+			rv := origSig.Results().At(i)
+			if rv.Name() != "" && rv.Name() != "_" {
+				idx := fb.addLocal(rv, false)
+				fb.namedResults = append(fb.namedResults, idx)
+			}
+		}
+	}
+	if fd != nil && fd.Body != nil {
+		fb.body.Stmts = fb.lowerStmts(fd.Body.List)
+	}
+	b.cp = savedCP
+	b.pkg.Bodies[fid] = fb.body
+	if fb.hasLoop {
+		b.pkg.Funcs[fid].Flags |= FlagLoopPreempt
+	}
+	b.pkg.Funcs[fid].InlineCost = uint16(fb.cost)
+	return fid
+}
+
+// lowerSwitch lowers value switch, tagless switch, and type switch (`switch v := x.(type)`)
+// into structured if/else chains cleanly compatible with both Plain and Async coroutines.

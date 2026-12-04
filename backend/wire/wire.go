@@ -14,8 +14,8 @@ import (
 
 // Magic and Version identify the Low-MIR wire format consumed by cshim.cpp.
 const (
-	Magic   = "LL2MIR\x00\x04"
-	Version = uint32(4)
+	Magic   = "LL2MIR\x00\x05"
+	Version = uint32(5)
 )
 
 // Encode serializes unit into a flat, little-endian binary buffer optimized
@@ -100,12 +100,16 @@ func Encode(unit *backend.Unit) []byte {
 		writeStr(&w, d.Sym)
 		writeStr(&w, d.GoName)
 		w.WriteByte(byte(d.LinkNamespace))
+		w.WriteByte(byte(d.CallConv))
 		var flags byte
 		if d.VariadicC {
 			flags |= 1 << 0
 		}
 		if d.IsExternal {
 			flags |= 1 << 1
+		}
+		if d.ABI != nil {
+			flags |= 1 << 2
 		}
 		w.WriteByte(flags)
 		writeU32(&w, uint32(len(d.ParamTypes)))
@@ -115,6 +119,21 @@ func Encode(unit *backend.Unit) []byte {
 		writeU32(&w, uint32(len(d.ResultTypes)))
 		for _, rt := range d.ResultTypes {
 			writeU32(&w, uint32(rt))
+		}
+		if d.ABI != nil {
+			w.WriteByte(byte(d.ABI.Return.Kind))
+			w.WriteByte(byte(len(d.ABI.Return.CoerceRegs)))
+			for _, rk := range d.ABI.Return.CoerceRegs {
+				w.WriteByte(byte(rk))
+			}
+			writeU32(&w, uint32(len(d.ABI.Params)))
+			for _, p := range d.ABI.Params {
+				w.WriteByte(byte(p.Kind))
+				w.WriteByte(byte(len(p.CoerceRegs)))
+				for _, rk := range p.CoerceRegs {
+					w.WriteByte(byte(rk))
+				}
+			}
 		}
 	}
 

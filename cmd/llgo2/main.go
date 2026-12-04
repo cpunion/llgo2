@@ -46,7 +46,7 @@ func main() {
 	mode := router.Mode(*backendFlag)
 	var primary backend.Backend
 	if mode != router.ModeTier0 {
-		primary, err = llvm.New(spec, opt, opt == backend.OptOs || opt == backend.OptOz)
+		primary, err = llvm.New(spec, opt, opt > backend.OptO0 && !*debugFlag)
 		if err != nil {
 			fatal(err)
 		}

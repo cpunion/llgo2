@@ -4,9 +4,9 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/xgo-dev/llgo2/driver/exportcache"
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/internal/gofront/syntax"
-	"github.com/xgo-dev/llgo2/internal/gofront/types2"
 	"github.com/xgo-dev/llgo2/spec/specrun"
 	"github.com/xgo-dev/llgo2/target"
 )
@@ -22,7 +22,7 @@ var specializableImports = map[string]bool{
 // before HIR/MIR/LLVM codegen. When all uses of a stdlib package in the entry
 // package are statically covered, that import is removed and unreachable stdlib
 // packages are pruned from the compilation graph.
-func specializeEntryGraph(loader *Loader, pkgs []*PackageFiles, spec *target.Spec) []*PackageFiles {
+func specializeEntryGraph(loader *Loader, pkgs []*PackageFiles, spec *target.Spec, exp *exportcache.Store) []*PackageFiles {
 	if len(pkgs) == 0 {
 		return pkgs
 	}
@@ -38,12 +38,11 @@ func specializeEntryGraph(loader *Loader, pkgs []*PackageFiles, spec *target.Spe
 		return pkgs
 	}
 
-	// Lightweight types2-only check of entry package (zero HIR/MIR/LLVM work).
-	checkedPkgs := make(map[string]*types2.Package, len(pkgs))
-	checkedASTs := make(map[string]*frontend.CheckedPackage, len(pkgs))
-	imp := &mapImporter{pkgs: checkedPkgs, asts: checkedASTs}
+	// Lightweight types2-only check of entry package (zero HIR/MIR/LLVM work,
+	// using body-stripped API stubs from exportcache when available).
+	imp := newMapImporter(exp, spec.Fingerprint())
 	for _, pf := range pkgs[:len(pkgs)-1] {
-		imp.lazyLoaders = append(imp.lazyLoaders, lazyPkg{pf: pf, spec: spec})
+		imp.registerLazy(pf, spec, "")
 	}
 	entryCP, err := frontend.ParseAndCheck(frontend.Config{
 		PkgPath:   entry.ImportPath,

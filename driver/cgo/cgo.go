@@ -1,0 +1,300 @@
+// Package cgo implements classic cgo (`go tool cgo`) and Go 1.28 experimental
+// `cgo -binding` (`_cgo_gotypes.go` + `_cgo_trampolines.s`) preprocessing for
+// llgo2, parsing #cgo directives, fingerprinting headers via driver/native, and
+// returning ready-to-compile Go sources, Plan 9 .s files, C object files, and
+// linker flags.
+package cgo
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/xgo-dev/llgo2/driver/native"
+	"github.com/xgo-dev/llgo2/frontend"
+	"github.com/xgo-dev/llgo2/target"
+)
+
+// Mode selects how `import "C"` packages are lowered.
+type Mode uint8
+
+const (
+	// ModeClassic invokes `go tool cgo` (classic _cgo_gotypes.go + *.cgo2.c).
+	ModeClassic Mode = iota
+	// ModeBindings invokes Go 1.28 `go tool cgo -binding` (_cgo_gotypes.go + _cgo_trampolines.s).
+	ModeBindings
+)
+
+// Directives holds parsed #cgo flags from a package's import "C" preambles.
+type Directives struct {
+	CFLAGS    []string
+	CPPFLAGS  []string
+	LDFLAGS   []string
+	PkgConfig []string
+}
+
+// Request describes one package requiring cgo preprocessing.
+type Request struct {
+	PkgPath  string
+	PkgDir   string
+	GOROOT   string
+	Target   *target.Spec
+	Sources  []frontend.SourceFile
+	CacheDir string
+	TempDir  string
+	Mode     Mode
+}
+
+// Result contains the cgo-lowered artifacts ready for llgo2's normal Go + Plan 9 .s + linker pipeline.
+type Result struct {
+	GoSources  []frontend.SourceFile // Rewritten .go files (non-cgo + _cgo_gotypes.go + *.cgo1.go)
+	AsmFiles   []frontend.SourceFile // Generated Plan 9 .s files (e.g. _cgo_trampolines.s in Go 1.28 bindings mode)
+	ObjFiles   []string              // Compiled C wrapper .o files (classic mode)
+	ExtraFlags []string              // Linker flags from #cgo LDFLAGS / pkg-config
+}
+
+// HasImportC reports whether any source file in sources imports pseudo-package "C".
+func HasImportC(sources []frontend.SourceFile) bool {
+	for _, sf := range sources {
+		if fileImportsC(sf.Src) {
+			return true
+		}
+	}
+	return false
+}
+
+func fileImportsC(src string) bool {
+	for _, line := range strings.Split(src, "\n") {
+		t := strings.TrimSpace(line)
+		if t == `import "C"` || strings.HasPrefix(t, `import "C" `) || strings.HasPrefix(t, `import "C"//`) {
+			return true
+		}
+	}
+	return false
+}
+
+// ParseDirectives extracts #cgo CFLAGS/CPPFLAGS/LDFLAGS/pkg-config directives
+// matching target spec (GOOS/GOARCH) from Go source files importing "C".
+func ParseDirectives(sources []frontend.SourceFile, spec *target.Spec) Directives {
+	var d Directives
+	goos, goarch := "", ""
+	if spec != nil {
+		goos, goarch = spec.GOOS, spec.GOARCH
+	}
+	for _, sf := range sources {
+		if !fileImportsC(sf.Src) {
+			continue
+		}
+		for _, line := range strings.Split(sf.Src, "\n") {
+			t := strings.TrimSpace(line)
+			if strings.HasPrefix(t, "//") {
+				t = strings.TrimSpace(strings.TrimPrefix(t, "//"))
+			} else if strings.HasPrefix(t, "/*") {
+				t = strings.TrimSpace(strings.TrimPrefix(t, "/*"))
+				t = strings.TrimSpace(strings.TrimSuffix(t, "*/"))
+			} else {
+				continue
+			}
+			if !strings.HasPrefix(t, "#cgo ") {
+				continue
+			}
+			rest := strings.TrimSpace(strings.TrimPrefix(t, "#cgo "))
+			colon := strings.IndexByte(rest, ':')
+			if colon <= 0 {
+				continue
+			}
+			lhs := strings.Fields(rest[:colon])
+			val := strings.TrimSpace(rest[colon+1:])
+			if len(lhs) == 0 || val == "" {
+				continue
+			}
+			key := lhs[len(lhs)-1]
+			if len(lhs) > 1 && !matchCgoCond(lhs[:len(lhs)-1], goos, goarch) {
+				continue
+			}
+			switch key {
+			case "CFLAGS":
+				d.CFLAGS = append(d.CFLAGS, strings.Fields(val)...)
+			case "CPPFLAGS":
+				d.CPPFLAGS = append(d.CPPFLAGS, strings.Fields(val)...)
+			case "LDFLAGS":
+				d.LDFLAGS = append(d.LDFLAGS, strings.Fields(val)...)
+			case "pkg-config":
+				d.PkgConfig = append(d.PkgConfig, strings.Fields(val)...)
+			}
+		}
+	}
+	return d
+}
+
+func matchCgoCond(conds []string, goos, goarch string) bool {
+	// Simplified cgo build-constraint check matching GOOS/GOARCH/unix/!tag.
+	for _, tok := range conds {
+		for _, part := range strings.Split(tok, ",") {
+			neg := strings.HasPrefix(part, "!")
+			tag := strings.TrimPrefix(part, "!")
+			matched := tag == goos || tag == goarch ||
+				(tag == "unix" && (goos == "darwin" || goos == "linux" || goos == "freebsd"))
+			if neg {
+				matched = !matched
+			}
+			if !matched {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Process runs `go tool cgo` (classic or Go 1.28 `-binding`) for a package
+// importing "C", compiles generated C wrappers via driver/native, and returns
+// the resulting Go sources, Plan 9 .s files, .o objects, and linker flags.
+func Process(req Request) (*Result, error) {
+	dirs := ParseDirectives(req.Sources, req.Target)
+
+	var cgoFiles []string
+	var plainGo []frontend.SourceFile
+	for _, sf := range req.Sources {
+		if fileImportsC(sf.Src) {
+			cgoFiles = append(cgoFiles, sf.Name)
+		} else {
+			plainGo = append(plainGo, sf)
+		}
+	}
+	if len(cgoFiles) == 0 {
+		return &Result{GoSources: req.Sources}, nil
+	}
+
+	// Expand pkg-config if requested.
+	cflags := append(append([]string(nil), dirs.CPPFLAGS...), dirs.CFLAGS...)
+	ldflags := append([]string(nil), dirs.LDFLAGS...)
+	if len(dirs.PkgConfig) > 0 {
+		pcArgs := append([]string{"--cflags"}, dirs.PkgConfig...)
+		if out, err := exec.Command("pkg-config", pcArgs...).Output(); err == nil {
+			cflags = append(cflags, strings.Fields(string(out))...)
+		}
+		plArgs := append([]string{"--libs"}, dirs.PkgConfig...)
+		if out, err := exec.Command("pkg-config", plArgs...).Output(); err == nil {
+			ldflags = append(ldflags, strings.Fields(string(out))...)
+		}
+	}
+
+	objDir := req.TempDir
+	if req.CacheDir != "" {
+		h := sha256.New()
+		fmt.Fprintf(h, "cgo-v1\n%s\nmode=%d\n%s\n", req.PkgPath, req.Mode, strings.Join(cflags, " "))
+		for _, sf := range req.Sources {
+			sh := sha256.Sum256([]byte(sf.Src))
+			fmt.Fprintf(h, "%s:%x\n", filepath.Base(sf.Name), sh[:8])
+		}
+		objDir = filepath.Join(req.CacheDir, "cgo_"+hex.EncodeToString(h.Sum(nil))[:20])
+	}
+	if objDir == "" {
+		var err error
+		objDir, err = os.MkdirTemp("", "llgo2-cgo-*")
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := os.MkdirAll(objDir, 0o755); err != nil {
+		return nil, err
+	}
+
+	goBin := "go"
+	if req.GOROOT != "" {
+		cand := filepath.Join(req.GOROOT, "bin", "go")
+		if _, err := os.Stat(cand); err == nil {
+			goBin = cand
+		}
+	}
+
+	args := []string{"tool", "cgo", "-objdir", objDir}
+	if req.Mode == ModeBindings {
+		args = append(args, "-binding")
+	}
+	args = append(args, "--")
+	args = append(args, cflags...)
+	for _, f := range cgoFiles {
+		rel, err := filepath.Rel(req.PkgDir, f)
+		if err != nil {
+			rel = f
+		}
+		args = append(args, rel)
+	}
+
+	cmd := exec.Command(goBin, args...)
+	cmd.Dir = req.PkgDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("cgo: %s failed: %v\n%s", strings.Join(args, " "), err, string(out))
+	}
+
+	entries, err := os.ReadDir(objDir)
+	if err != nil {
+		return nil, err
+	}
+	var goGen, asmGen, cGen []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		full := filepath.Join(objDir, name)
+		switch {
+		case name == "_cgo_gotypes.go" || strings.HasSuffix(name, ".cgo1.go"):
+			goGen = append(goGen, full)
+		case strings.HasSuffix(name, ".s"):
+			// Includes Go 1.28 _cgo_trampolines.s (which go list -compiled omits)!
+			asmGen = append(asmGen, full)
+		case name == "_cgo_export.c" || strings.HasSuffix(name, ".cgo2.c") || name == "gcc_util.c":
+			cGen = append(cGen, full)
+		}
+	}
+	sort.Strings(goGen)
+	sort.Strings(asmGen)
+	sort.Strings(cGen)
+
+	res := &Result{
+		GoSources:  append([]frontend.SourceFile(nil), plainGo...),
+		ExtraFlags: ldflags,
+	}
+	for _, p := range goGen {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return nil, err
+		}
+		res.GoSources = append(res.GoSources, frontend.SourceFile{Name: p, Src: string(data)})
+	}
+	for _, p := range asmGen {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return nil, err
+		}
+		res.AsmFiles = append(res.AsmFiles, frontend.SourceFile{Name: p, Src: string(data)})
+	}
+
+	targetFP := "host"
+	if req.Target != nil {
+		targetFP = req.Target.Fingerprint()
+	}
+	cFlags := append([]string{"-O2", "-I" + objDir, "-I" + req.PkgDir}, cflags...)
+	for _, cp := range cGen {
+		obj, _, err := native.CompileUnit(native.CompileRequest{
+			WorkDir:    req.PkgDir,
+			SourcePath: cp,
+			Flags:      cFlags,
+			TargetFP:   targetFP,
+			CacheDir:   req.CacheDir,
+			TempDir:    objDir,
+		})
+		if err != nil {
+			return nil, err
+		}
+		res.ObjFiles = append(res.ObjFiles, obj)
+	}
+	return res, nil
+}

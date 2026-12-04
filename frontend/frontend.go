@@ -27,11 +27,12 @@ type SourceFile struct {
 
 // Config configures single-pass parsing and type checking for one package.
 type Config struct {
-	PkgPath   string
-	PkgDir    string // Optional filesystem directory (used to resolve //go:embed)
-	GoVersion string // e.g. "go1.20", "go1.22", "go1.24", "go1.26", "go1.28"
-	Target    *target.Spec
-	Importer  types2.Importer
+	PkgPath                  string
+	PkgDir                   string // Optional filesystem directory (used to resolve //go:embed)
+	GoVersion                string // e.g. "go1.20", "go1.22", "go1.24", "go1.26", "go1.28"
+	Target                   *target.Spec
+	Importer                 types2.Importer
+	DisableUnusedImportCheck bool // Used when loading body-stripped API stubs from exportcache
 }
 
 // CheckedPackage is the complete output of the single-pass frontend.
@@ -98,9 +99,10 @@ func ParseAndCheck(cfg Config, sources []SourceFile) (*CheckedPackage, error) {
 		imp = builtinImporter{}
 	}
 	tcfg := &types2.Config{
-		GoVersion: cfg.GoVersion,
-		Sizes:     lay,
-		Importer:  imp,
+		GoVersion:                cfg.GoVersion,
+		Sizes:                    lay,
+		Importer:                 imp,
+		DisableUnusedImportCheck: cfg.DisableUnusedImportCheck,
 		Error: func(err error) {
 			if te, ok := err.(types2.Error); ok {
 				bag.Errorf("E0100", spanFromPos(te.Pos), "%s", te.Msg)

@@ -4,14 +4,22 @@
 package driver
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/xgo-dev/llgo2/backend"
 	"github.com/xgo-dev/llgo2/directive"
+	"github.com/xgo-dev/llgo2/driver/builddag"
+	"github.com/xgo-dev/llgo2/driver/cgo"
+	"github.com/xgo-dev/llgo2/driver/exportcache"
+	"github.com/xgo-dev/llgo2/driver/native"
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/internal/gofront/types2"
@@ -139,13 +147,18 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	if err != nil {
 		return nil, err
 	}
+	var expStore *exportcache.Store
+	if req.CacheDir != "" {
+		expStore = exportcache.New(filepath.Join(req.CacheDir, "exp"))
+	}
 	loader := NewLoader(mod, req.GOROOT, req.Target, req.Overlay)
+	loader.Exp = expStore
 	pkgs, err := loader.LoadGraph(req.EntryPkg)
 	if err != nil {
 		return nil, err
 	}
 	if req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo {
-		pkgs = specializeEntryGraph(loader, pkgs, req.Target)
+		pkgs = specializeEntryGraph(loader, pkgs, req.Target, expStore)
 	}
 
 	tmpDir, err := os.MkdirTemp("", "llgo2-mod-*")
@@ -155,59 +168,122 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	defer os.RemoveAll(tmpDir)
 
 	stats := &BuildStats{TotalPackages: len(pkgs)}
-	checkedPkgs := make(map[string]*types2.Package)
-	checkedASTs := make(map[string]*frontend.CheckedPackage)
-	depHIRs := make(map[string]*hir.Package)
-	actionIDs := make(map[string]string)
-	var objFiles []string
-	var initSyms []string
-	var mainSym string
-	var mainIsCoro bool
-	var extraLinkFlags []string
-
-	imp := &mapImporter{pkgs: checkedPkgs, asts: checkedASTs}
 	targetFP := req.Target.Fingerprint()
 	if req.Opts.DebugInfo {
 		targetFP += ":g"
 	}
 
+	// Kick off runtime C compilation concurrently with Go package compilation.
+	type rtRes struct {
+		obj string
+		err error
+	}
+	rtCh := make(chan rtRes, 1)
+	if req.RuntimeC != "" {
+		go func() {
+			obj, rerr := cache.GetOrCompileRuntime(req.RuntimeC, targetFP, req.Opts.OptLevel, tmpDir)
+			rtCh <- rtRes{obj: obj, err: rerr}
+		}()
+	} else {
+		rtCh <- rtRes{}
+	}
+
+	// Preprocess any packages importing "C" via driver/cgo (classic cgo or Go 1.28 -binding).
+	cgoObjsByPath := make(map[string][]string)
+	cgoFlagsByPath := make(map[string][]string)
+	cgoMode := cgo.ModeClassic
+	if os.Getenv("CGO_ENABLED") == "bindings" {
+		cgoMode = cgo.ModeBindings
+	}
+	for _, pf := range pkgs {
+		if !cgo.HasImportC(pf.Sources) {
+			continue
+		}
+		cres, err := cgo.Process(cgo.Request{
+			PkgPath:  pf.ImportPath,
+			PkgDir:   pf.Dir,
+			GOROOT:   req.GOROOT,
+			Target:   req.Target,
+			Sources:  pf.Sources,
+			CacheDir: req.CacheDir,
+			TempDir:  tmpDir,
+			Mode:     cgoMode,
+		})
+		if err != nil {
+			return stats, fmt.Errorf("package %s: %w", pf.ImportPath, err)
+		}
+		pf.Sources = cres.GoSources
+		pf.AsmFiles = append(pf.AsmFiles, cres.AsmFiles...)
+		cgoObjsByPath[pf.ImportPath] = cres.ObjFiles
+		cgoFlagsByPath[pf.ImportPath] = cres.ExtraFlags
+	}
+
+	// Precompute deterministic ActionIDs in topological order (read-only during parallel DAG run).
+	actionIDs := make(map[string]string, len(pkgs))
+	pkgByPath := make(map[string]*PackageFiles, len(pkgs))
+	pkgIdxByPath := make(map[string]int, len(pkgs))
+	dagNodes := make([]builddag.Node, len(pkgs))
 	for idx, pf := range pkgs {
-		// Pre-read any companion native files under _wrap/ if referenced so ActionID tracks them.
 		nativeDigests := collectNativeFiles(pf.Dir)
 		aid := ComputeActionID(pf, targetFP, req.Opts.OptLevel, actionIDs, nativeDigests)
 		actionIDs[pf.ImportPath] = aid
+		pkgByPath[pf.ImportPath] = pf
+		pkgIdxByPath[pf.ImportPath] = idx
+		dagNodes[idx] = builddag.Node{ID: pf.ImportPath, Deps: pf.Imports}
+	}
+
+	type pkgBuildOut struct {
+		objs           []string
+		initSym        string
+		mainSym        string
+		mainIsCoro     bool
+		extraLinkFlags []string
+		cacheHit       bool
+	}
+	outs := make([]pkgBuildOut, len(pkgs))
+
+	var stateMu sync.RWMutex
+	depHIRs := make(map[string]*hir.Package, len(pkgs))
+	imp := newMapImporter(expStore, targetFP)
+
+	dagErr := builddag.Run(context.Background(), dagNodes, 0, func(ctx context.Context, impPath string) error {
+		idx := pkgIdxByPath[impPath]
+		pf := pkgByPath[impPath]
+		aid := actionIDs[impPath]
+		var out pkgBuildOut
 
 		// Fast path: check persistent ActionID cache (skip MIR & LLVM codegen on hit!).
-		// Note: importers in this invocation may still need types2.Package if a downstream
-		// package misses cache; we lazily type-check only if a downstream package needs it.
 		if reader, cachedObj, hit := cache.Lookup(aid); hit {
-			stats.CacheHits++
-			stats.SkippedCodegen = append(stats.SkippedCodegen, pf.ImportPath)
-			depHIRs[pf.ImportPath] = reader.Pkg
-			objFiles = append(objFiles, cachedObj)
-			objFiles = append(objFiles, cache.LookupAsm(aid)...)
+			out.cacheHit = true
+			out.objs = append(out.objs, cachedObj)
+			out.objs = append(out.objs, cache.LookupAsm(aid)...)
 			if reader.Pkg.HasInit {
-				initSyms = append(initSyms, reader.Pkg.Path+".init")
+				out.initSym = reader.Pkg.Path + ".init"
 			}
 			if reader.Pkg.Name == "main" {
-				mainSym = reader.Pkg.Path + ".main"
+				out.mainSym = reader.Pkg.Path + ".main"
 			}
 			if reader.Pkg.LLGoFiles != nil {
-				nfObjs, err := compileLLGoFiles(pf.Dir, reader.Pkg.LLGoFiles, tmpDir, idx)
+				nfObjs, err := compileLLGoFiles(pf.Dir, reader.Pkg.LLGoFiles, targetFP, req.CacheDir, tmpDir)
 				if err != nil {
-					return stats, err
+					return err
 				}
-				objFiles = append(objFiles, nfObjs...)
+				out.objs = append(out.objs, nfObjs...)
 			}
-			// Register lazy types2 loader for this package in case a downstream package misses cache.
-			imp.lazyLoaders = append(imp.lazyLoaders, lazyPkg{pf: pf, spec: req.Target})
-			continue
+			out.objs = append(out.objs, cgoObjsByPath[pf.ImportPath]...)
+			out.extraLinkFlags = append(out.extraLinkFlags, cgoFlagsByPath[pf.ImportPath]...)
+			if reader.Pkg.PkgKind == directive.PkgLinkExtern && reader.Pkg.PkgArg != "" {
+				out.extraLinkFlags = append(out.extraLinkFlags, strings.Fields(reader.Pkg.PkgArg)...)
+			}
+			stateMu.Lock()
+			depHIRs[pf.ImportPath] = reader.Pkg
+			stateMu.Unlock()
+			imp.registerLazy(pf, req.Target, aid)
+			outs[idx] = out
+			return nil
 		}
 
 		// Cache miss: full single-pass frontend -> Unified HIR -> Flat Go-MIR -> LLVM 22!
-		stats.CacheMisses++
-		stats.CompiledPkgs = append(stats.CompiledPkgs, pf.ImportPath)
-
 		cp, err := frontend.ParseAndCheck(frontend.Config{
 			PkgPath:   pf.ImportPath,
 			PkgDir:    pf.Dir,
@@ -216,109 +292,154 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			Importer:  imp,
 		}, pf.Sources)
 		if err != nil {
-			return stats, fmt.Errorf("package %s: %w", pf.ImportPath, err)
+			return fmt.Errorf("package %s: %w", pf.ImportPath, err)
 		}
-		checkedPkgs[pf.ImportPath] = cp.Pkg
-		checkedASTs[pf.ImportPath] = cp
+		imp.putChecked(pf.ImportPath, cp)
+		if expStore != nil {
+			expStore.PutAPI(aid, pf.Sources)
+		}
 
-		hirPkg := hir.BuildWithDepsAndAST(cp, depHIRs, checkedASTs)
+		// Snapshot read-only dependency maps for HIR building (all deps already finished).
+		stateMu.RLock()
+		depHIRSnap := make(map[string]*hir.Package, len(depHIRs))
+		for k, v := range depHIRs {
+			depHIRSnap[k] = v
+		}
+		stateMu.RUnlock()
+		astSnap := imp.snapshotASTs()
+
+		hirPkg := hir.BuildWithDepsAndAST(cp, depHIRSnap, astSnap)
 		hirPkg.ActionID = aid
-		depHIRs[pf.ImportPath] = hirPkg
 		hirBlob, err := hir.Encode(hirPkg)
 		if err != nil {
-			return stats, err
+			return err
 		}
 		reader, err := hir.Open(hirBlob)
 		if err != nil {
-			return stats, err
+			return err
 		}
 
-		// Do not synthesize C main inside the package archive itself; we synthesize a
-		// dedicated entry object at link time that calls all initSyms in dependency order.
 		unit, err := buildBackendUnit(reader, req.Target, false, int(req.Opts.OptLevel))
 		if err != nil {
-			return stats, err
+			return err
 		}
 		opts := req.Opts
 		opts.EmitObject = true
 		res, err := req.Backend.CompileUnit(unit, opts)
 		if err != nil {
-			return stats, fmt.Errorf("codegen %s: %w", pf.ImportPath, err)
+			return fmt.Errorf("codegen %s: %w", pf.ImportPath, err)
 		}
 
 		var objPath string
 		if cache != nil {
 			objPath, err = cache.Store(aid, hirBlob, res.Object)
 			if err != nil {
-				return stats, err
+				return err
 			}
 		} else {
 			objPath = filepath.Join(tmpDir, fmt.Sprintf("pkg_%d.o", idx))
 			if err := os.WriteFile(objPath, res.Object, 0o644); err != nil {
-				return stats, err
+				return err
 			}
 		}
-		objFiles = append(objFiles, objPath)
+		out.objs = append(out.objs, objPath)
 
 		// Compile real Plan 9 assembly (.s) files via pure-Go internal/plan9asm
 		// -> textual LLVM IR (.ll) -> backend.LLCompiler (in-memory LLVM 22).
 		if len(pf.AsmFiles) > 0 {
 			llComp, ok := req.Backend.(backend.LLCompiler)
 			if !ok {
-				return stats, fmt.Errorf("package %s: backend does not support compiling Plan 9 assembly (.ll)", pf.ImportPath)
+				return fmt.Errorf("package %s: backend does not support compiling Plan 9 assembly (.ll)", pf.ImportPath)
 			}
+			pkgSnap := imp.snapshotPkgs()
 			var asmObjBytes [][]byte
 			for aIdx, af := range pf.AsmFiles {
-				irText, err := plan9asm.TranslatePackageAsm(pf.ImportPath, cp, checkedPkgs, pf.Sources, af.Name, []byte(af.Src))
+				irText, err := plan9asm.TranslatePackageAsm(pf.ImportPath, cp, pkgSnap, pf.Sources, af.Name, []byte(af.Src))
 				if err != nil {
-					return stats, fmt.Errorf("package %s: %w", pf.ImportPath, err)
+					return fmt.Errorf("package %s: %w", pf.ImportPath, err)
 				}
 				if irText == "" {
 					continue
 				}
 				asmRes, err := llComp.CompileLL(irText, opts)
 				if err != nil {
-					return stats, fmt.Errorf("package %s: compile asm %s: %w", pf.ImportPath, filepath.Base(af.Name), err)
+					return fmt.Errorf("package %s: compile asm %s: %w", pf.ImportPath, filepath.Base(af.Name), err)
 				}
 				if cache != nil {
 					asmObjBytes = append(asmObjBytes, asmRes.Object)
 				} else {
 					ap := filepath.Join(tmpDir, fmt.Sprintf("pkg_%d_asm_%d.o", idx, aIdx))
 					if err := os.WriteFile(ap, asmRes.Object, 0o644); err != nil {
-						return stats, err
+						return err
 					}
-					objFiles = append(objFiles, ap)
+					out.objs = append(out.objs, ap)
 				}
 			}
 			if cache != nil && len(asmObjBytes) > 0 {
 				cachedAsm, err := cache.StoreAsm(aid, asmObjBytes)
 				if err != nil {
-					return stats, err
+					return err
 				}
-				objFiles = append(objFiles, cachedAsm...)
+				out.objs = append(out.objs, cachedAsm...)
 			}
 		}
 
 		if reader.Pkg.HasInit {
-			initSyms = append(initSyms, reader.Pkg.Path+".init")
+			out.initSym = reader.Pkg.Path + ".init"
 		}
 		if reader.Pkg.Name == "main" {
-			mainSym = reader.Pkg.Path + ".main"
+			out.mainSym = reader.Pkg.Path + ".main"
 			if unit.EntryMainIsCoro {
-				mainSym = reader.Pkg.Path + ".main$spawn"
-				mainIsCoro = true
+				out.mainSym = reader.Pkg.Path + ".main$spawn"
+				out.mainIsCoro = true
 			}
 		}
 		if reader.Pkg.LLGoFiles != nil {
-			nfObjs, err := compileLLGoFiles(pf.Dir, reader.Pkg.LLGoFiles, tmpDir, idx)
+			nfObjs, err := compileLLGoFiles(pf.Dir, reader.Pkg.LLGoFiles, targetFP, req.CacheDir, tmpDir)
 			if err != nil {
-				return stats, err
+				return err
 			}
-			objFiles = append(objFiles, nfObjs...)
+			out.objs = append(out.objs, nfObjs...)
 		}
+		out.objs = append(out.objs, cgoObjsByPath[pf.ImportPath]...)
+		out.extraLinkFlags = append(out.extraLinkFlags, cgoFlagsByPath[pf.ImportPath]...)
 		if reader.Pkg.PkgKind == directive.PkgLinkExtern && reader.Pkg.PkgArg != "" {
-			extraLinkFlags = append(extraLinkFlags, strings.Fields(reader.Pkg.PkgArg)...)
+			out.extraLinkFlags = append(out.extraLinkFlags, strings.Fields(reader.Pkg.PkgArg)...)
 		}
+
+		stateMu.Lock()
+		depHIRs[pf.ImportPath] = hirPkg
+		stateMu.Unlock()
+		outs[idx] = out
+		return nil
+	})
+	if dagErr != nil {
+		return stats, dagErr
+	}
+
+	var objFiles []string
+	var initSyms []string
+	var mainSym string
+	var mainIsCoro bool
+	var extraLinkFlags []string
+	for idx, pf := range pkgs {
+		o := outs[idx]
+		if o.cacheHit {
+			stats.CacheHits++
+			stats.SkippedCodegen = append(stats.SkippedCodegen, pf.ImportPath)
+		} else {
+			stats.CacheMisses++
+			stats.CompiledPkgs = append(stats.CompiledPkgs, pf.ImportPath)
+		}
+		objFiles = append(objFiles, o.objs...)
+		if o.initSym != "" {
+			initSyms = append(initSyms, o.initSym)
+		}
+		if o.mainSym != "" {
+			mainSym = o.mainSym
+			mainIsCoro = o.mainIsCoro
+		}
+		extraLinkFlags = append(extraLinkFlags, o.extraLinkFlags...)
 	}
 
 	if mainSym == "" {
@@ -370,15 +491,11 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	} else if req.Target != nil && req.Target.GOOS == "linux" && req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo {
 		allLibs = append(allLibs, "-Wl,--gc-sections")
 	}
-	rtInput := req.RuntimeC
-	if rtInput != "" {
-		rtObj, err := cache.GetOrCompileRuntime(rtInput, targetFP, req.Opts.OptLevel, tmpDir)
-		if err != nil {
-			return stats, err
-		}
-		rtInput = rtObj
+	rt := <-rtCh
+	if rt.err != nil {
+		return stats, rt.err
 	}
-	if err := linkObjects(objFiles, rtInput, allLibs, req.OutputPath); err != nil {
+	if err := linkObjects(objFiles, rt.obj, allLibs, req.OutputPath); err != nil {
 		return stats, err
 	}
 	return stats, nil
@@ -430,12 +547,14 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				IsExternal: true,
 			})
 		} else {
-			unit.Decls = append(unit.Decls, backend.FuncDecl{
+			fd := backend.FuncDecl{
 				Sym:         reader.Pkg.Str(ex.Sym),
 				ParamTypes:  ex.ParamTypes,
 				ResultTypes: ex.ResultTypes,
 				IsExternal:  true,
-			})
+			}
+			classifyFuncDecl(spec, unit.Types, &fd)
+			unit.Decls = append(unit.Decls, fd)
 		}
 	}
 
@@ -482,7 +601,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			resultTypeBySym[sym] = tupID
 		}
 
-		unit.Decls = append(unit.Decls, backend.FuncDecl{
+		fd := backend.FuncDecl{
 			Sym:           sym,
 			GoName:        goName,
 			ParamTypes:    fs.ParamTypes,
@@ -490,7 +609,9 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			LinkNamespace: fs.LinkNamespace,
 			VariadicC:     (fs.Flags & hir.FlagVariadicC) != 0,
 			IsExternal:    isExternal,
-		})
+		}
+		classifyFuncDecl(spec, unit.Types, &fd)
+		unit.Decls = append(unit.Decls, fd)
 
 		if !isExternal {
 			body, err := reader.DecodeBody(fs.ID)
@@ -612,60 +733,32 @@ func findOrAddInt32(pkg *hir.Package) hir.TypeID {
 	return id
 }
 
-func compileLLGoFiles(pkgDir string, spec *directive.FilesSpec, tmpDir string, pkgIdx int) ([]string, error) {
-	var objs []string
-	var extraFlags []string
-	if spec.CFlags != "" {
-		expanded, err := expandWhitelistedFlags(spec.CFlags)
+func compileLLGoFiles(pkgDir string, spec *directive.FilesSpec, targetFP, cacheDir, tmpDir string) ([]string, error) {
+	extraFlags, err := native.ExpandFlags(spec.CFlags)
+	if err != nil {
+		return nil, err
+	}
+	var nativeCache string
+	if cacheDir != "" {
+		nativeCache = filepath.Join(cacheDir, "native")
+	}
+	objs := make([]string, 0, len(spec.Files))
+	for _, rel := range spec.Files {
+		srcPath := filepath.Join(pkgDir, filepath.FromSlash(rel))
+		obj, _, err := native.CompileUnit(native.CompileRequest{
+			WorkDir:    pkgDir,
+			SourcePath: srcPath,
+			Flags:      extraFlags,
+			TargetFP:   targetFP,
+			CacheDir:   nativeCache,
+			TempDir:    tmpDir,
+		})
 		if err != nil {
 			return nil, err
 		}
-		extraFlags = strings.Fields(expanded)
-	}
-	for fi, rel := range spec.Files {
-		srcPath := filepath.Join(pkgDir, filepath.FromSlash(rel))
-		ext := strings.ToLower(filepath.Ext(srcPath))
-		cc := "clang"
-		if ext == ".cpp" || ext == ".cc" || ext == ".cxx" || ext == ".mm" {
-			cc = "clang++"
-		}
-		objOut := filepath.Join(tmpDir, fmt.Sprintf("native_%d_%d.o", pkgIdx, fi))
-		args := append([]string{"-c"}, extraFlags...)
-		args = append(args, srcPath, "-o", objOut)
-		cmd := exec.Command(cc, args...)
-		cmd.Dir = pkgDir
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return nil, fmt.Errorf("driver: compile LLGoFiles %s failed: %v\n%s", rel, err, string(out))
-		}
-		objs = append(objs, objOut)
+		objs = append(objs, obj)
 	}
 	return objs, nil
-}
-
-func expandWhitelistedFlags(flags string) (string, error) {
-	if err := directive.ValidateCommandSubst(flags); err != nil {
-		return "", err
-	}
-	var out strings.Builder
-	for i := 0; i < len(flags); i++ {
-		if i+1 < len(flags) && flags[i] == '$' && flags[i+1] == '(' {
-			end := strings.IndexByte(flags[i+2:], ')')
-			if end < 0 {
-				return "", fmt.Errorf("unterminated $(...)")
-			}
-			cmdStr := strings.TrimSpace(flags[i+2 : i+2+end])
-			parts := strings.Fields(cmdStr)
-			res, err := exec.Command(parts[0], parts[1:]...).Output()
-			if err != nil {
-				return "", fmt.Errorf("expand %q: %w", cmdStr, err)
-			}
-			out.WriteString(strings.TrimSpace(string(res)))
-			i += 2 + end
-			continue
-		}
-		out.WriteByte(flags[i])
-	}
-	return out.String(), nil
 }
 
 func collectNativeFiles(dir string) map[string][]byte {
@@ -702,42 +795,137 @@ func linkObjects(objs []string, runtimeC string, extraLibs []string, outputPath 
 }
 
 type lazyPkg struct {
-	pf   *PackageFiles
-	spec *target.Spec
+	pf     *PackageFiles
+	spec   *target.Spec
+	apiKey string
+	once   sync.Once
+	pkg    *types2.Package
+	cp     *frontend.CheckedPackage
+	err    error
 }
 
 type mapImporter struct {
-	pkgs        map[string]*types2.Package
-	asts        map[string]*frontend.CheckedPackage
-	lazyLoaders []lazyPkg
+	mu         sync.RWMutex
+	pkgs       map[string]*types2.Package
+	asts       map[string]*frontend.CheckedPackage
+	lazyByPath map[string]*lazyPkg
+	exp        *exportcache.Store
+	targetFP   string
+}
+
+func newMapImporter(exp *exportcache.Store, targetFP string) *mapImporter {
+	return &mapImporter{
+		pkgs:       make(map[string]*types2.Package),
+		asts:       make(map[string]*frontend.CheckedPackage),
+		lazyByPath: make(map[string]*lazyPkg),
+		exp:        exp,
+		targetFP:   targetFP,
+	}
+}
+
+func (m *mapImporter) registerLazy(pf *PackageFiles, spec *target.Spec, apiKey string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if apiKey == "" {
+		apiKey = computeAPIKey(pf, m.targetFP)
+	}
+	m.lazyByPath[pf.ImportPath] = &lazyPkg{pf: pf, spec: spec, apiKey: apiKey}
+}
+
+func (m *mapImporter) putChecked(path string, cp *frontend.CheckedPackage) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pkgs[path] = cp.Pkg
+	m.asts[path] = cp
+}
+
+func (m *mapImporter) snapshotASTs() map[string]*frontend.CheckedPackage {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	cp := make(map[string]*frontend.CheckedPackage, len(m.asts))
+	for k, v := range m.asts {
+		cp[k] = v
+	}
+	return cp
+}
+
+func (m *mapImporter) snapshotPkgs() map[string]*types2.Package {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	cp := make(map[string]*types2.Package, len(m.pkgs))
+	for k, v := range m.pkgs {
+		cp[k] = v
+	}
+	return cp
+}
+
+func computeAPIKey(pf *PackageFiles, targetFP string) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "api-v1\n%s\n%s\n%s\n", pf.ImportPath, targetFP, pf.GoVersion)
+	for _, sf := range pf.Sources {
+		sh := sha256.Sum256([]byte(sf.Src))
+		fmt.Fprintf(h, "%s:%x\n", filepath.Base(sf.Name), sh[:8])
+	}
+	return hex.EncodeToString(h.Sum(nil))[:20]
 }
 
 func (m *mapImporter) Import(path string) (*types2.Package, error) {
 	if path == "unsafe" {
 		return types2.Unsafe, nil
 	}
+	m.mu.RLock()
 	if p, ok := m.pkgs[path]; ok {
+		m.mu.RUnlock()
 		return p, nil
 	}
-	for _, lp := range m.lazyLoaders {
-		if lp.pf.ImportPath == path {
-			cp, err := frontend.ParseAndCheck(frontend.Config{
-				PkgPath:   lp.pf.ImportPath,
-				GoVersion: lp.pf.GoVersion,
-				Target:    lp.spec,
-				Importer:  m,
-			}, lp.pf.Sources)
-			if err != nil {
-				return nil, err
-			}
-			m.pkgs[path] = cp.Pkg
-			if m.asts != nil {
-				m.asts[path] = cp
-			}
-			return cp.Pkg, nil
-		}
+	lp := m.lazyByPath[path]
+	m.mu.RUnlock()
+	if lp == nil {
+		return nil, fmt.Errorf("package %q not compiled yet", path)
 	}
-	return nil, fmt.Errorf("package %q not compiled yet", path)
+
+	lp.once.Do(func() {
+		// Fast path: try body-stripped API sources from exportcache!
+		if m.exp != nil {
+			apiSrcs, ok := m.exp.GetAPI(lp.apiKey)
+			if !ok {
+				apiSrcs = m.exp.PutAPI(lp.apiKey, lp.pf.Sources)
+			}
+			cp, err := frontend.ParseAndCheck(frontend.Config{
+				PkgPath:                  lp.pf.ImportPath,
+				GoVersion:                lp.pf.GoVersion,
+				Target:                   lp.spec,
+				Importer:                 m,
+				DisableUnusedImportCheck: true,
+			}, apiSrcs)
+			if err == nil {
+				lp.pkg = cp.Pkg
+				lp.cp = cp
+				return
+			}
+		}
+		// Fallback to full sources if stripped API could not be typechecked.
+		cp, err := frontend.ParseAndCheck(frontend.Config{
+			PkgPath:   lp.pf.ImportPath,
+			GoVersion: lp.pf.GoVersion,
+			Target:    lp.spec,
+			Importer:  m,
+		}, lp.pf.Sources)
+		if err != nil {
+			lp.err = err
+			return
+		}
+		lp.pkg = cp.Pkg
+		lp.cp = cp
+	})
+	if lp.err != nil {
+		return nil, lp.err
+	}
+	m.mu.Lock()
+	m.pkgs[path] = lp.pkg
+	m.asts[path] = lp.cp
+	m.mu.Unlock()
+	return lp.pkg, nil
 }
 
 func buildStdlibRuntimeHooksObj(llComp backend.LLCompiler, spec *target.Spec, opts backend.Options, tmpDir string) (string, error) {

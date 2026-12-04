@@ -44,6 +44,9 @@ type runMetric struct {
 
 func main() {
 	llgo2Root := flag.String("llgo2-root", ".", "path to llgo2 repository root")
+	llgo3220Bin := flag.String("llgo-3220", "/tmp/llgo-3220", "optional path to llgo PR 3220+ binary")
+	llgo3220Root := flag.String("llgo-3220-root", "/Users/lijie/source/goplus/llgo", "LLGO_ROOT for llgo-3220")
+	marmotRoot := flag.String("marmot-root", "/tmp/marmot-src", "optional path to marmot repository root")
 	jsonOut := flag.String("json", "", "optional path to write raw JSON report")
 	runs := flag.Int("runs", 3, "number of runtime iterations per workload")
 	flag.Parse()
@@ -58,7 +61,7 @@ func main() {
 	}
 	defer os.RemoveAll(tmpRoot)
 
-	compilers := detectCompilers(absRoot, tmpRoot)
+	compilers := detectCompilers(absRoot, tmpRoot, *llgo3220Bin, *llgo3220Root, *marmotRoot)
 	fmt.Printf("# Multi-Compiler Benchmark (%s/%s)\n\n", runtime.GOOS, runtime.GOARCH)
 	fmt.Println("Detected compilers:")
 	for _, c := range compilers {
@@ -103,7 +106,7 @@ func main() {
 	}
 }
 
-func detectCompilers(llgo2Root, tmpRoot string) []compiler {
+func detectCompilers(llgo2Root, tmpRoot, llgo3220Bin, llgo3220Root, marmotRoot string) []compiler {
 	realGOPATH := os.Getenv("GOPATH")
 	if realGOPATH == "" {
 		if out, err := exec.Command("go", "env", "GOPATH").Output(); err == nil {
@@ -185,6 +188,36 @@ func detectCompilers(llgo2Root, tmpRoot string) []compiler {
 		})
 	}
 
+	// 2b. llgo PR #3220+ (refactored build cache / CGU sharding / frontend contracts)
+	if llgo3220Bin != "" {
+		if _, stErr := os.Stat(llgo3220Bin); stErr == nil {
+			ver := cmdLine(llgo3220Bin, "version")
+			list = append(list, compiler{
+				Name:    "llgo-3220",
+				Version: ver,
+				Build: func(ctx context.Context, pkgDir, outBin, cacheDir, homeDir string) error {
+					cmd := exec.CommandContext(ctx, llgo3220Bin, "build", "-o", outBin, ".")
+					cmd.Dir = pkgDir
+					env := baseEnv(cacheDir, homeDir)
+					if llgo3220Root != "" {
+						env = setEnv(env, "LLGO_ROOT", llgo3220Root)
+					}
+					if _, stErr := os.Stat("/opt/homebrew/opt/llvm@22/bin/clang++"); stErr == nil {
+						env = prependPath(env, "/opt/homebrew/opt/llvm@22/bin")
+					}
+					if _, stErr := os.Stat("/opt/homebrew/opt/lld@22/bin/ld64.lld"); stErr == nil {
+						env = prependPath(env, "/opt/homebrew/opt/lld@22/bin")
+					}
+					cmd.Env = env
+					if out, err := cmd.CombinedOutput(); err != nil {
+						return fmt.Errorf("%v: %s", err, trimErr(out))
+					}
+					return nil
+				},
+			})
+		}
+	}
+
 	// 3. tinygo
 	if tgBin, err := exec.LookPath("tinygo"); err == nil {
 		ver := cmdLine(tgBin, "version")
@@ -209,8 +242,15 @@ func detectCompilers(llgo2Root, tmpRoot string) []compiler {
 		})
 	}
 
-	// 4. marmot (auto-detected if installed)
-	if mBin, err := exec.LookPath("marmot"); err == nil {
+	// 4. marmot (auto-detected via marmotRoot/build/bin/marmot or PATH)
+	mBin, _ := exec.LookPath("marmot")
+	if mBin == "" && marmotRoot != "" {
+		cand := filepath.Join(marmotRoot, "build", "bin", "marmot")
+		if _, stErr := os.Stat(cand); stErr == nil {
+			mBin = cand
+		}
+	}
+	if mBin != "" {
 		ver := cmdLine(mBin, "version")
 		list = append(list, compiler{
 			Name:    "marmot",
@@ -218,7 +258,11 @@ func detectCompilers(llgo2Root, tmpRoot string) []compiler {
 			Build: func(ctx context.Context, pkgDir, outBin, cacheDir, homeDir string) error {
 				cmd := exec.CommandContext(ctx, mBin, "build", "-o", outBin, ".")
 				cmd.Dir = pkgDir
-				cmd.Env = baseEnv(cacheDir, homeDir)
+				env := baseEnv(cacheDir, homeDir)
+				if marmotRoot != "" {
+					env = setEnv(env, "MARMOT_ROOT", marmotRoot)
+				}
+				cmd.Env = env
 				if out, err := cmd.CombinedOutput(); err != nil {
 					return fmt.Errorf("%v: %s", err, trimErr(out))
 				}
