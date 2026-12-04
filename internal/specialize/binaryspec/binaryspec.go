@@ -10,7 +10,7 @@ import (
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/internal/gofront/syntax"
 	"github.com/xgo-dev/llgo2/internal/gofront/types2"
-	"github.com/xgo-dev/llgo2/spec"
+	"github.com/xgo-dev/llgo2/internal/specialize"
 )
 
 // Result holds edits and generated zero-reflect encoding/binary helpers.

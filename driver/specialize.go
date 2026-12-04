@@ -7,7 +7,7 @@ import (
 	"github.com/xgo-dev/llgo2/driver/exportcache"
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/internal/gofront/syntax"
-	"github.com/xgo-dev/llgo2/spec/specrun"
+	"github.com/xgo-dev/llgo2/internal/specialize/specrun"
 	"github.com/xgo-dev/llgo2/target"
 )
 

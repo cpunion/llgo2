@@ -22,7 +22,7 @@ import (
 
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/internal/gofront/syntax"
-	"github.com/xgo-dev/llgo2/spec"
+	"github.com/xgo-dev/llgo2/internal/specialize"
 )
 
 // ScanEntry caches build-tag-filtered filenames and extracted imports for a directory.

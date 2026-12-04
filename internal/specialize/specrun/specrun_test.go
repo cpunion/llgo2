@@ -6,7 +6,7 @@ import (
 
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/internal/gofront/types2"
-	"github.com/xgo-dev/llgo2/spec/specrun"
+	"github.com/xgo-dev/llgo2/internal/specialize/specrun"
 	"github.com/xgo-dev/llgo2/target"
 )
 

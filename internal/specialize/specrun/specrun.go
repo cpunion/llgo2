@@ -7,11 +7,11 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo2/frontend"
-	"github.com/xgo-dev/llgo2/spec"
-	"github.com/xgo-dev/llgo2/spec/binaryspec"
-	"github.com/xgo-dev/llgo2/spec/fmtspec"
-	"github.com/xgo-dev/llgo2/spec/jsonspec"
-	"github.com/xgo-dev/llgo2/spec/reflectspec"
+	"github.com/xgo-dev/llgo2/internal/specialize"
+	"github.com/xgo-dev/llgo2/internal/specialize/binaryspec"
+	"github.com/xgo-dev/llgo2/internal/specialize/fmtspec"
+	"github.com/xgo-dev/llgo2/internal/specialize/jsonspec"
+	"github.com/xgo-dev/llgo2/internal/specialize/reflectspec"
 )
 
 // Outcome describes the specialized entry package sources and pruned imports.
