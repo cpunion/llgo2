@@ -21,11 +21,13 @@ import (
 	"github.com/xgo-dev/llgo2/target"
 )
 
-// ModuleInfo holds parsed metadata from a user go.mod file.
+// ModuleInfo holds parsed metadata from a user go.mod file (and any active go.work workspace).
 type ModuleInfo struct {
-	RootDir   string
-	Module    string
-	GoVersion string // Normalized "go1.xx", e.g. "go1.24"
+	RootDir     string
+	Module      string
+	GoVersion   string // Normalized "go1.xx", e.g. "go1.24"
+	WorkModules []*ModuleInfo
+	Replaces    map[string]string // module path -> local replacement dir
 }
 
 // PackageFiles holds the resolved, build-tag-filtered sources for one package.
@@ -108,8 +110,18 @@ func (pf *PackageFiles) EnsureAsmFiles() error {
 	return nil
 }
 
-// ParseGoMod reads module path and Go language version from dir/go.mod.
+// ParseGoMod reads module path, Go language version, local replaces, and any
+// enclosing go.work workspace modules starting from dir/go.mod.
 func ParseGoMod(dir string) (*ModuleInfo, error) {
+	info, err := parseGoModFile(dir)
+	if err != nil {
+		return nil, err
+	}
+	loadGoWork(info)
+	return info, nil
+}
+
+func parseGoModFile(dir string) (*ModuleInfo, error) {
 	p := filepath.Join(dir, "go.mod")
 	f, err := os.Open(p)
 	if err != nil {
@@ -117,12 +129,24 @@ func ParseGoMod(dir string) (*ModuleInfo, error) {
 	}
 	defer f.Close()
 
-	info := &ModuleInfo{RootDir: dir, GoVersion: "go1.26"}
+	info := &ModuleInfo{RootDir: dir, GoVersion: "go1.26", Replaces: make(map[string]string)}
 	sc := bufio.NewScanner(f)
+	inReplace := false
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if idx := strings.Index(line, "//"); idx >= 0 {
 			line = strings.TrimSpace(line[:idx])
+		}
+		if line == "" {
+			continue
+		}
+		if inReplace {
+			if line == ")" {
+				inReplace = false
+				continue
+			}
+			parseReplaceSpec(dir, line, info.Replaces)
+			continue
 		}
 		fields := strings.Fields(line)
 		if len(fields) >= 2 {
@@ -131,6 +155,12 @@ func ParseGoMod(dir string) (*ModuleInfo, error) {
 				info.Module = strings.Trim(fields[1], `"`)
 			case "go":
 				info.GoVersion = normalizeGoVer(fields[1])
+			case "replace":
+				if fields[1] == "(" {
+					inReplace = true
+				} else {
+					parseReplaceSpec(dir, strings.TrimSpace(strings.TrimPrefix(line, "replace")), info.Replaces)
+				}
 			}
 		}
 	}
@@ -141,6 +171,133 @@ func ParseGoMod(dir string) (*ModuleInfo, error) {
 		return nil, fmt.Errorf("driver: go.mod in %s missing module directive", dir)
 	}
 	return info, nil
+}
+
+func parseReplaceSpec(baseDir, spec string, replaces map[string]string) {
+	arrow := strings.Index(spec, "=>")
+	if arrow < 0 {
+		return
+	}
+	left := strings.Fields(strings.TrimSpace(spec[:arrow]))
+	right := strings.Fields(strings.TrimSpace(spec[arrow+2:]))
+	if len(left) == 0 || len(right) != 1 {
+		return
+	}
+	oldMod := strings.Trim(left[0], `"`)
+	newTarget := strings.Trim(right[0], `"`)
+	if !strings.HasPrefix(newTarget, ".") && !filepath.IsAbs(newTarget) {
+		return
+	}
+	if !filepath.IsAbs(newTarget) {
+		newTarget = filepath.Clean(filepath.Join(baseDir, newTarget))
+	}
+	if st, err := os.Stat(newTarget); err == nil && st.IsDir() {
+		replaces[oldMod] = newTarget
+	}
+}
+
+func findGoWork(startDir string) string {
+	gowork := os.Getenv("GOWORK")
+	if gowork == "off" {
+		return ""
+	}
+	if gowork != "" && gowork != "auto" {
+		if st, err := os.Stat(gowork); err == nil && !st.IsDir() {
+			return gowork
+		}
+		return ""
+	}
+	dir, err := filepath.Abs(startDir)
+	if err != nil {
+		dir = startDir
+	}
+	for {
+		cand := filepath.Join(dir, "go.work")
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			return cand
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+}
+
+func loadGoWork(info *ModuleInfo) {
+	workPath := findGoWork(info.RootDir)
+	if workPath == "" {
+		return
+	}
+	f, err := os.Open(workPath)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+
+	workDir := filepath.Dir(workPath)
+	var useDirs []string
+	inUse := false
+	inReplace := false
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if idx := strings.Index(line, "//"); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+		if line == "" {
+			continue
+		}
+		if inUse {
+			if line == ")" {
+				inUse = false
+				continue
+			}
+			fields := strings.Fields(line)
+			if len(fields) >= 1 {
+				useDirs = append(useDirs, strings.Trim(fields[0], `"`))
+			}
+			continue
+		}
+		if inReplace {
+			if line == ")" {
+				inReplace = false
+				continue
+			}
+			parseReplaceSpec(workDir, line, info.Replaces)
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) >= 2 {
+			switch fields[0] {
+			case "use":
+				if fields[1] == "(" {
+					inUse = true
+				} else {
+					useDirs = append(useDirs, strings.Trim(fields[1], `"`))
+				}
+			case "replace":
+				if fields[1] == "(" {
+					inReplace = true
+				} else {
+					parseReplaceSpec(workDir, strings.TrimSpace(strings.TrimPrefix(line, "replace")), info.Replaces)
+				}
+			}
+		}
+	}
+	seen := map[string]bool{info.Module: true}
+	for _, rel := range useDirs {
+		modDir := rel
+		if !filepath.IsAbs(modDir) {
+			modDir = filepath.Clean(filepath.Join(workDir, rel))
+		}
+		wm, err := parseGoModFile(modDir)
+		if err != nil || seen[wm.Module] {
+			continue
+		}
+		seen[wm.Module] = true
+		info.WorkModules = append(info.WorkModules, wm)
+	}
 }
 
 func normalizeGoVer(v string) string {
@@ -269,6 +426,33 @@ func (l *Loader) resolveDir(impPath string) (dir string, isStd bool, err error) 
 	if strings.HasPrefix(impPath, l.Mod.Module+"/") {
 		rel := strings.TrimPrefix(impPath, l.Mod.Module+"/")
 		return filepath.Join(l.Mod.RootDir, filepath.FromSlash(rel)), false, nil
+	}
+	// Check go.mod / go.work local replace directives (longest prefix wins).
+	var bestRepl, bestDir string
+	for oldMod, replDir := range l.Mod.Replaces {
+		if impPath == oldMod || strings.HasPrefix(impPath, oldMod+"/") {
+			if len(oldMod) > len(bestRepl) {
+				bestRepl = oldMod
+				bestDir = replDir
+			}
+		}
+	}
+	if bestRepl != "" {
+		if impPath == bestRepl {
+			return bestDir, false, nil
+		}
+		rel := strings.TrimPrefix(impPath, bestRepl+"/")
+		return filepath.Join(bestDir, filepath.FromSlash(rel)), false, nil
+	}
+	// Check sibling modules registered in go.work.
+	for _, wm := range l.Mod.WorkModules {
+		if impPath == wm.Module {
+			return wm.RootDir, false, nil
+		}
+		if strings.HasPrefix(impPath, wm.Module+"/") {
+			rel := strings.TrimPrefix(impPath, wm.Module+"/")
+			return filepath.Join(wm.RootDir, filepath.FromSlash(rel)), false, nil
+		}
 	}
 	if l.GOROOT != "" {
 		cand := filepath.Join(l.GOROOT, "src", filepath.FromSlash(impPath))

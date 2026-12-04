@@ -30,6 +30,16 @@ func main() {
 	debugFlag := fs.Bool("g", false, "emit DWARF debug information")
 	namedTarget := fs.String("target", "", "named target profile (e.g. wasi, esp32c3, cortex-m4)")
 	backendFlag := fs.String("backend", "auto", "codegen backend: auto, llvm, tier0")
+	var testV *bool
+	var testRun *string
+	var testCount *int
+	var testParallel *int
+	if sub == "test" {
+		testV = fs.Bool("v", false, "verbose test output")
+		testRun = fs.String("run", "", "run only tests matching pattern")
+		testCount = fs.Int("count", 1, "run each test n times")
+		testParallel = fs.Int("parallel", 0, "allow parallel execution of tests")
+	}
 	_ = fs.Parse(os.Args[2:])
 	srcArg := "."
 	if fs.NArg() >= 1 {
@@ -58,8 +68,20 @@ func main() {
 	if sub == "test" {
 		cacheDir := resolveCacheDir()
 		var testArgs []string
+		if testV != nil && *testV {
+			testArgs = append(testArgs, "-test.v")
+		}
+		if testRun != nil && *testRun != "" {
+			testArgs = append(testArgs, "-test.run="+*testRun)
+		}
+		if testCount != nil && *testCount > 0 {
+			testArgs = append(testArgs, fmt.Sprintf("-test.count=%d", *testCount))
+		}
+		if testParallel != nil && *testParallel > 0 {
+			testArgs = append(testArgs, fmt.Sprintf("-test.parallel=%d", *testParallel))
+		}
 		if fs.NArg() > 1 {
-			testArgs = fs.Args()[1:]
+			testArgs = append(testArgs, fs.Args()[1:]...)
 		}
 		res, err := driver.TestModule(driver.TestModuleRequest{
 			PkgDir:   srcArg,

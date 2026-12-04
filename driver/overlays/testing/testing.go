@@ -263,9 +263,22 @@ func matchTestPattern(name, pat string) bool {
 	return false
 }
 
+func parsePositiveInt(s string) int {
+	n := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n
+}
+
 // RunTests executes a list of discovered tests and exits 0 on pass or 1 on failure.
 func RunTests(tests []InternalTest) {
 	var runPat string
+	count := 1
 	for i := 1; i < len(os.Args); i++ {
 		arg := os.Args[i]
 		if arg == "-v" || arg == "-test.v" {
@@ -277,41 +290,60 @@ func RunTests(tests []InternalTest) {
 		} else if (arg == "-test.run" || arg == "-run") && i+1 < len(os.Args) {
 			i++
 			runPat = os.Args[i]
+		} else if strings.HasPrefix(arg, "-test.count=") {
+			if n := parsePositiveInt(strings.TrimPrefix(arg, "-test.count=")); n > 0 {
+				count = n
+			}
+		} else if strings.HasPrefix(arg, "-count=") {
+			if n := parsePositiveInt(strings.TrimPrefix(arg, "-count=")); n > 0 {
+				count = n
+			}
+		} else if (arg == "-test.count" || arg == "-count") && i+1 < len(os.Args) {
+			i++
+			if n := parsePositiveInt(os.Args[i]); n > 0 {
+				count = n
+			}
+		} else if strings.HasPrefix(arg, "-test.parallel=") || strings.HasPrefix(arg, "-parallel=") {
+			// Accepted for go test CLI compatibility.
+		} else if (arg == "-test.parallel" || arg == "-parallel") && i+1 < len(os.Args) {
+			i++
 		}
 	}
 	failed := false
-	for _, tc := range tests {
-		if !matchTestPattern(tc.Name, runPat) {
-			continue
-		}
-		t := &T{name: tc.Name}
-		if verboseFlag {
-			fmt.Printf("=== RUN   %s\n", tc.Name)
-		}
-		t0 := time.Now()
-		func() {
-			defer func() {
-				r := recover()
-				t.runCleanups()
-				if r != nil {
-					if _, ok := r.(testStop); !ok {
-						t.failed = true
-						fmt.Printf("    %s: panic: %v\n", tc.Name, r)
-					}
-				}
-			}()
-			tc.F(t)
-		}()
-		dur := time.Since(t0)
-		if t.failed {
-			failed = true
-			fmt.Printf("--- FAIL: %s (%.2fs)\n", tc.Name, dur.Seconds())
-		} else if t.skipped {
-			if verboseFlag {
-				fmt.Printf("--- SKIP: %s (%.2fs)\n", tc.Name, dur.Seconds())
+	for iter := 0; iter < count; iter++ {
+		for _, tc := range tests {
+			if !matchTestPattern(tc.Name, runPat) {
+				continue
 			}
-		} else if verboseFlag {
-			fmt.Printf("--- PASS: %s (%.2fs)\n", tc.Name, dur.Seconds())
+			t := &T{name: tc.Name}
+			if verboseFlag {
+				fmt.Printf("=== RUN   %s\n", tc.Name)
+			}
+			t0 := time.Now()
+			func() {
+				defer func() {
+					r := recover()
+					t.runCleanups()
+					if r != nil {
+						if _, ok := r.(testStop); !ok {
+							t.failed = true
+							fmt.Printf("    %s: panic: %v\n", tc.Name, r)
+						}
+					}
+				}()
+				tc.F(t)
+			}()
+			dur := time.Since(t0)
+			if t.failed {
+				failed = true
+				fmt.Printf("--- FAIL: %s (%.2fs)\n", tc.Name, dur.Seconds())
+			} else if t.skipped {
+				if verboseFlag {
+					fmt.Printf("--- SKIP: %s (%.2fs)\n", tc.Name, dur.Seconds())
+				}
+			} else if verboseFlag {
+				fmt.Printf("--- PASS: %s (%.2fs)\n", tc.Name, dur.Seconds())
+			}
 		}
 	}
 	if failed {

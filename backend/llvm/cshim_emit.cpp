@@ -316,6 +316,7 @@ int llgo2_compile_unit(llgo2_session* sess,
     std::unique_ptr<llvm::DIBuilder> dib;
     llvm::DIFile* diFile = nullptr;
     llvm::DISubroutineType* diFuncTy = nullptr;
+    std::unordered_map<uint32_t, llvm::DIType*> diTypeCache;
     if (opts && opts->debug_info) {
         mod.addModuleFlag(llvm::Module::Warning, "Debug Info Version", llvm::DEBUG_METADATA_VERSION);
         mod.addModuleFlag(llvm::Module::Warning, "Dwarf Version", 4);
@@ -324,6 +325,75 @@ int llgo2_compile_unit(llgo2_session* sess,
         dib->createCompileUnit(llvm::dwarf::DW_LANG_Go, diFile, "llgo2", opts->opt_level > 0, "", 0);
         diFuncTy = dib->createSubroutineType(dib->getOrCreateTypeArray({}));
     }
+    auto toDIType = [&](uint32_t tid) -> llvm::DIType* {
+        if (!dib) return nullptr;
+        if (auto it = diTypeCache.find(tid); it != diTypeCache.end()) return it->second;
+        llvm::DIType* res = nullptr;
+        uint64_t ptrBits = static_cast<uint64_t>(ul.ptr_size) * 8;
+        uint64_t wordBits = static_cast<uint64_t>(ul.word_size) * 8;
+        if (tid > 0 && tid < ul.types.size()) {
+            const auto& td = ul.types[tid];
+            std::string tname = td.name;
+            switch (td.kind) {
+                case TypeBool:
+                    res = dib->createBasicType(tname.empty() ? "bool" : tname, 8, llvm::dwarf::DW_ATE_boolean);
+                    break;
+                case TypeInt8:
+                    res = dib->createBasicType(tname.empty() ? "int8" : tname, 8, llvm::dwarf::DW_ATE_signed);
+                    break;
+                case TypeInt16:
+                    res = dib->createBasicType(tname.empty() ? "int16" : tname, 16, llvm::dwarf::DW_ATE_signed);
+                    break;
+                case TypeInt32:
+                    res = dib->createBasicType(tname.empty() ? "int32" : tname, 32, llvm::dwarf::DW_ATE_signed);
+                    break;
+                case TypeInt64:
+                    res = dib->createBasicType(tname.empty() ? "int64" : tname, 64, llvm::dwarf::DW_ATE_signed);
+                    break;
+                case TypeInt:
+                    res = dib->createBasicType(tname.empty() ? "int" : tname, wordBits, llvm::dwarf::DW_ATE_signed);
+                    break;
+                case TypeUint8:
+                    res = dib->createBasicType(tname.empty() ? "uint8" : tname, 8, llvm::dwarf::DW_ATE_unsigned);
+                    break;
+                case TypeUint16:
+                    res = dib->createBasicType(tname.empty() ? "uint16" : tname, 16, llvm::dwarf::DW_ATE_unsigned);
+                    break;
+                case TypeUint32:
+                    res = dib->createBasicType(tname.empty() ? "uint32" : tname, 32, llvm::dwarf::DW_ATE_unsigned);
+                    break;
+                case TypeUint64:
+                    res = dib->createBasicType(tname.empty() ? "uint64" : tname, 64, llvm::dwarf::DW_ATE_unsigned);
+                    break;
+                case TypeUint:
+                case TypeUintptr:
+                    res = dib->createBasicType(tname.empty() ? "uint" : tname, wordBits, llvm::dwarf::DW_ATE_unsigned);
+                    break;
+                case TypeFloat32:
+                    res = dib->createBasicType(tname.empty() ? "float32" : tname, 32, llvm::dwarf::DW_ATE_float);
+                    break;
+                case TypeFloat64:
+                    res = dib->createBasicType(tname.empty() ? "float64" : tname, 64, llvm::dwarf::DW_ATE_float);
+                    break;
+                case TypePointer:
+                case TypeUnsafePtr:
+                case TypeMap:
+                case TypeChan:
+                    res = dib->createPointerType(nullptr, ptrBits, 0, std::nullopt, tname);
+                    break;
+                default: {
+                    uint64_t bits = td.size > 0 ? static_cast<uint64_t>(td.size) * 8 : wordBits;
+                    res = dib->createBasicType(tname.empty() ? "go.value" : tname, bits, llvm::dwarf::DW_ATE_unsigned);
+                    break;
+                }
+            }
+        }
+        if (!res) {
+            res = dib->createBasicType("int", wordBits, llvm::dwarf::DW_ATE_signed);
+        }
+        diTypeCache[tid] = res;
+        return res;
+    };
     uint32_t n_funcs = r.u32();
     for (uint32_t fi = 0; fi < n_funcs; fi++) {
         WireFunc wf;
@@ -425,6 +495,20 @@ int llgo2_compile_unit(llgo2_session* sess,
                 llvm::DINode::FlagPrototyped, llvm::DISubprogram::SPFlagDefinition);
             llfn->setSubprogram(sp);
             builder.SetCurrentDebugLocation(llvm::DILocation::get(sess->ctx, fnLine, 0, sp));
+        }
+
+        std::unordered_map<uint32_t, unsigned> slotParamIdx;
+        if (sp) {
+            for (const auto& v : wf.values) {
+                if (v.op == OpStore && v.arg_len >= 2) {
+                    uint32_t dstId = wf.args[v.arg_off];
+                    uint32_t valId = wf.args[v.arg_off + 1];
+                    if (dstId < wf.values.size() && valId < wf.values.size() &&
+                        wf.values[dstId].op == OpAlloc && wf.values[valId].op == OpParam) {
+                        slotParamIdx[dstId] = static_cast<unsigned>(wf.values[valId].aux_int) + 1;
+                    }
+                }
+            }
         }
 
         auto arg_of = [&](const WireValue& wv, uint16_t idx) -> uint32_t {
@@ -562,7 +646,19 @@ int llgo2_compile_unit(llgo2_session* sess,
                         if (lty->isVoidTy()) lty = ul.wordIntTy();
                         llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
                         auto* ai = eb.CreateAlloca(lty, nullptr, wv.aux_sym);
-                        eb.CreateStore(llvm::Constant::getNullValue(lty), ai);
+                        auto* initSt = eb.CreateStore(llvm::Constant::getNullValue(lty), ai);
+                        if (dib && sp && diFile && !wv.aux_sym.empty() && wv.aux_sym[0] != '.' && wv.aux_sym != "_") {
+                            uint32_t vLine = wv.line > 0 ? wv.line : fnLine;
+                            llvm::DIType* diTy = toDIType(wv.type);
+                            llvm::DILocalVariable* diVar = nullptr;
+                            if (auto pit = slotParamIdx.find(vid); pit != slotParamIdx.end()) {
+                                diVar = dib->createParameterVariable(sp, wv.aux_sym, pit->second, diFile, vLine, diTy, true);
+                            } else {
+                                diVar = dib->createAutoVariable(sp, wv.aux_sym, diFile, vLine, diTy, true);
+                            }
+                            auto* loc = llvm::DILocation::get(sess->ctx, vLine, 0, sp);
+                            dib->insertDeclare(ai, diVar, dib->createExpression(), loc, initSt->getIterator());
+                        }
                         llvals[vid] = ai;
                         break;
                     }
