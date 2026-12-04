@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 
 	"github.com/xgo-dev/llgo2/backend"
@@ -33,7 +34,7 @@ func NewCache(dir string) (*Cache, error) {
 // native companion files, and dependency ActionIDs.
 func ComputeActionID(pf *PackageFiles, targetFP string, opt backend.OptLevel, depIDs map[string]string, nativeBytes map[string][]byte) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "v=llgo2-m8\npkg=%s\ntarget=%s\ngover=%s\nopt=%d\n", pf.ImportPath, targetFP, pf.GoVersion, opt)
+	fmt.Fprintf(h, "v=llgo2-m9\npkg=%s\ntarget=%s\ngover=%s\nopt=%d\n", pf.ImportPath, targetFP, pf.GoVersion, opt)
 	for _, sf := range pf.Sources {
 		sh := sha256.Sum256([]byte(sf.Src))
 		fmt.Fprintf(h, "src:%s=%x\n", filepath.Base(sf.Name), sh[:8])
@@ -120,6 +121,48 @@ func (c *Cache) LookupAsm(actionID string) []string {
 		paths = append(paths, p)
 	}
 	return paths
+}
+
+// GetOrCompileRuntime compiles runtimeC into a relocatable .o with section-level
+// dead-stripping flags and caches it by content hash + target + opt level.
+func (c *Cache) GetOrCompileRuntime(runtimeC, targetFP string, opt backend.OptLevel, tmpDir string) (string, error) {
+	if runtimeC == "" {
+		return "", nil
+	}
+	data, err := os.ReadFile(runtimeC)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "rt=v1\ntarget=%s\nopt=%d\n", targetFP, opt)
+	h.Write(data)
+	key := "rt_" + hex.EncodeToString(h.Sum(nil))[:20] + ".o"
+
+	outPath := filepath.Join(tmpDir, key)
+	if c != nil && c.Dir != "" {
+		outPath = filepath.Join(c.Dir, key)
+		if _, err := os.Stat(outPath); err == nil {
+			return outPath, nil
+		}
+	}
+
+	optFlag := "-O2"
+	switch opt {
+	case backend.OptO0:
+		optFlag = "-O0"
+	case backend.OptOz, backend.OptOs:
+		optFlag = "-Oz"
+	}
+	tmpObj := outPath + ".tmp.o"
+	args := []string{"-c", optFlag, "-ffunction-sections", "-fdata-sections", runtimeC, "-o", tmpObj}
+	cmd := exec.Command("clang", args...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("driver: compile runtime C failed: %v\n%s", err, string(out))
+	}
+	if err := os.Rename(tmpObj, outPath); err != nil {
+		return "", err
+	}
+	return outPath, nil
 }
 
 func writeAtomic(path string, data []byte) error {

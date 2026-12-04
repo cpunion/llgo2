@@ -144,6 +144,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	if err != nil {
 		return nil, err
 	}
+	if req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo {
+		pkgs = specializeEntryGraph(loader, pkgs, req.Target)
+	}
 
 	tmpDir, err := os.MkdirTemp("", "llgo2-mod-*")
 	if err != nil {
@@ -341,19 +344,41 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	}
 	objFiles = append(objFiles, entryObj)
 
-	// Emit tiny weak-linkage GOROOT runtime hooks (compiled in-memory via LLVM
-	// PassBuilder so they match llgo2's exact Go aggregate/tuple ABI on every arch).
-	if llComp, ok := req.Backend.(backend.LLCompiler); ok {
-		if hooksObj, err := buildStdlibRuntimeHooksObj(llComp, req.Target, req.Opts, tmpDir); err == nil && hooksObj != "" {
-			objFiles = append(objFiles, hooksObj)
+	// Emit tiny weak-linkage GOROOT runtime hooks only when GOROOT stdlib
+	// packages that reference them are actually in the build graph.
+	needStdHooks := false
+	for _, pf := range pkgs {
+		if pf.ImportPath == "internal/cpu" || pf.ImportPath == "internal/bytealg" {
+			needStdHooks = true
+			break
+		}
+	}
+	if needStdHooks {
+		if llComp, ok := req.Backend.(backend.LLCompiler); ok {
+			if hooksObj, err := buildStdlibRuntimeHooksObj(llComp, req.Target, req.Opts, tmpDir); err == nil && hooksObj != "" {
+				objFiles = append(objFiles, hooksObj)
+			}
 		}
 	}
 
 	allLibs := append(append([]string(nil), req.ExtraLibs...), extraLinkFlags...)
 	if req.Target != nil && req.Target.GOOS == "darwin" {
 		allLibs = append(allLibs, "-lresolv")
+		if req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo {
+			allLibs = append(allLibs, "-Wl,-dead_strip")
+		}
+	} else if req.Target != nil && req.Target.GOOS == "linux" && req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo {
+		allLibs = append(allLibs, "-Wl,--gc-sections")
 	}
-	if err := linkObjects(objFiles, req.RuntimeC, allLibs, req.OutputPath); err != nil {
+	rtInput := req.RuntimeC
+	if rtInput != "" {
+		rtObj, err := cache.GetOrCompileRuntime(rtInput, targetFP, req.Opts.OptLevel, tmpDir)
+		if err != nil {
+			return stats, err
+		}
+		rtInput = rtObj
+	}
+	if err := linkObjects(objFiles, rtInput, allLibs, req.OutputPath); err != nil {
 		return stats, err
 	}
 	return stats, nil

@@ -56,10 +56,7 @@ func main() {
 
 	rtPath := findRuntimeC()
 	if sub == "test" {
-		cacheDir, _ := os.UserCacheDir()
-		if cacheDir != "" {
-			cacheDir = filepath.Join(cacheDir, "llgo2", "build-cache")
-		}
+		cacheDir := resolveCacheDir()
 		var testArgs []string
 		if fs.NArg() > 1 {
 			testArgs = fs.Args()[1:]
@@ -181,11 +178,19 @@ func findRuntimeC() string {
 	return ""
 }
 
-func runModuleCmd(sub, dir, outPath string, spec *target.Spec, be backend.Backend, opt backend.OptLevel, debugInfo bool, rtPath string, progArgs []string) {
+func resolveCacheDir() string {
+	if c := os.Getenv("LLGO2_CACHE"); c != "" {
+		return c
+	}
 	cacheDir, _ := os.UserCacheDir()
 	if cacheDir != "" {
-		cacheDir = filepath.Join(cacheDir, "llgo2", "build-cache")
+		return filepath.Join(cacheDir, "llgo2", "build-cache")
 	}
+	return ""
+}
+
+func runModuleCmd(sub, dir, outPath string, spec *target.Spec, be backend.Backend, opt backend.OptLevel, debugInfo bool, rtPath string, progArgs []string) {
+	cacheDir := resolveCacheDir()
 	var binPath string
 	if sub == "run" {
 		tmp, err := os.MkdirTemp("", "llgo2-modrun-*")
