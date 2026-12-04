@@ -177,7 +177,13 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 			if valSz <= 0 {
 				valSz = 8
 			}
-			res := mb.fn.Emit(mb.curBlock, OpMapMake, e.Type, valSz, "", 0, e.Line, mb.curMem)
+			var res ValueID
+			if len(e.Args) >= 1 {
+				hintVal := mb.lowerExpr(&e.Args[0])
+				res = mb.fn.Emit(mb.curBlock, OpMapMake, e.Type, valSz, "", 0, e.Line, hintVal, mb.curMem)
+			} else {
+				res = mb.fn.Emit(mb.curBlock, OpMapMake, e.Type, valSz, "", 0, e.Line, mb.curMem)
+			}
 			mb.curMem = res
 			return res
 		}

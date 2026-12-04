@@ -22,7 +22,13 @@ func GOMAXPROCS(n int) int {
 	return int(rtSetGomaxprocs(int64(n)))
 }
 
-func NumCPU() int { return 1 }
+func NumCPU() int {
+	n := int(rtNumCPU())
+	if n < 1 {
+		return 1
+	}
+	return n
+}
 
 func NumGoroutine() int { return 1 }
 

@@ -24,6 +24,15 @@
 #endif
 #ifdef __APPLE__
 #include <sys/sysctl.h>
+// Private Darwin kernel futex (used by libc++, libdispatch, Go runtime, Rust parking_lot).
+extern int __ulock_wait(uint32_t operation, void* addr, uint64_t value, uint32_t timeout);
+extern int __ulock_wake(uint32_t operation, void* addr, uint64_t wake_value);
+#define LLGO2_UL_COMPARE_AND_WAIT 1u
+#define LLGO2_ULF_WAKE_ALL        0x00000100u
+#define LLGO2_ULF_NO_ERRNO        0x01000000u
+#elif defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
 #endif
 extern char** environ;
 #define LLGO2_TLS _Thread_local
@@ -44,7 +53,10 @@ static int64_t  g_gomaxprocs = 1;
 void __llgo2_rt_init(void) {
     atomic_store_explicit(&__llgo2_preempt_flag, 0, memory_order_relaxed);
 #if LLGO2_HAS_PTHREAD
-    const char* env = getenv("LLGO2_GOMAXPROCS");
+    const char* env = getenv("GOMAXPROCS");
+    if (!env || !env[0]) {
+        env = getenv("LLGO2_GOMAXPROCS");
+    }
     if (env && env[0]) {
         int64_t n = strtoll(env, NULL, 10);
         if (n >= 1 && n <= 64) {
@@ -52,6 +64,85 @@ void __llgo2_rt_init(void) {
         }
     }
 #endif
+}
+
+int64_t __llgo2_num_cpu(void) {
+#if LLGO2_HAS_PTHREAD
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n >= 1 ? (int64_t)n : 1;
+#else
+    return 1;
+#endif
+}
+
+// --- Lightweight 4-byte OS Futex & Atomic Spin-Futex Lock ---
+static inline void llgo2_cpu_pause(void) {
+#if defined(__aarch64__) || defined(__arm64__)
+    __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    __asm__ volatile("pause" ::: "memory");
+#endif
+}
+
+static inline void llgo2_futex_wait(_Atomic uint32_t* addr, uint32_t expected) {
+#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
+    __ulock_wait(LLGO2_UL_COMPARE_AND_WAIT | LLGO2_ULF_NO_ERRNO, (void*)addr, (uint64_t)expected, 0);
+#elif defined(__linux__) && LLGO2_HAS_PTHREAD
+    syscall(SYS_futex, (uint32_t*)addr, FUTEX_WAIT_PRIVATE, expected, NULL, NULL, 0);
+#elif LLGO2_HAS_PTHREAD
+    (void)addr; (void)expected;
+    sched_yield();
+#else
+    (void)addr; (void)expected;
+#endif
+}
+
+static inline void llgo2_futex_wake(_Atomic uint32_t* addr, int count) {
+#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
+    uint32_t op = LLGO2_UL_COMPARE_AND_WAIT | LLGO2_ULF_NO_ERRNO | (count > 1 ? LLGO2_ULF_WAKE_ALL : 0u);
+    __ulock_wake(op, (void*)addr, 0);
+#elif defined(__linux__) && LLGO2_HAS_PTHREAD
+    syscall(SYS_futex, (uint32_t*)addr, FUTEX_WAKE_PRIVATE, count, NULL, NULL, 0);
+#else
+    (void)addr; (void)count;
+#endif
+}
+
+// 4-byte futex mutex: 0 = unlocked, 1 = locked (uncontended), 2 = locked with waiters.
+typedef struct {
+    _Atomic uint32_t state;
+} llgo2_fast_mutex;
+
+static inline void llgo2_fast_lock(llgo2_fast_mutex* m) {
+    uint32_t c = 0;
+    if (__builtin_expect(atomic_compare_exchange_strong_explicit(
+            &m->state, &c, 1u, memory_order_acquire, memory_order_relaxed), 1)) {
+        return;
+    }
+    for (int spin = 0; spin < 32; spin++) {
+        if (atomic_load_explicit(&m->state, memory_order_relaxed) == 0) {
+            c = 0;
+            if (atomic_compare_exchange_weak_explicit(
+                    &m->state, &c, 1u, memory_order_acquire, memory_order_relaxed)) {
+                return;
+            }
+        }
+        llgo2_cpu_pause();
+    }
+    if (c != 2u) {
+        c = atomic_exchange_explicit(&m->state, 2u, memory_order_acquire);
+    }
+    while (c != 0) {
+        llgo2_futex_wait(&m->state, 2u);
+        c = atomic_exchange_explicit(&m->state, 2u, memory_order_acquire);
+    }
+}
+
+static inline void llgo2_fast_unlock(llgo2_fast_mutex* m) {
+    if (__builtin_expect(atomic_fetch_sub_explicit(&m->state, 1u, memory_order_release) != 1u, 0)) {
+        atomic_store_explicit(&m->state, 0u, memory_order_release);
+        llgo2_futex_wake(&m->state, 1);
+    }
 }
 
 void __llgo2_yield(void) {

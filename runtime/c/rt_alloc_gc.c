@@ -9,14 +9,17 @@ typedef struct llgo2_coro {
     void*              frame;
     struct llgo2_coro* next;
     struct llgo2_coro* all_next;
+    struct llgo2_coro* all_prev;
     void*              send_src;
     void*              recv_dst;
     bool*              recv_ok;
+    _Atomic uint32_t   wake_word;    // Futex word for __llgo2_coro_run_sync instant wakeup
     uint8_t            handoff_done;
     uint8_t            done;
     uint8_t            running;      // True while an OS worker is inside resume(frame)
     uint8_t            pending_wake; // Set if woken/requeued before resume() returned
     uint8_t            is_main;      // True for Go main.main coroutine (return exits sched)
+    uint8_t            is_sync_waiter; // Stack-allocated self in __llgo2_coro_run_sync
 } llgo2_coro;
 
 typedef struct llgo2_chan {
@@ -44,7 +47,8 @@ typedef struct llgo2_gc_hdr {
     int64_t              ptrdata;
     uint64_t             bitmap;
     uint8_t              marked;
-    uint8_t              _pad[7];
+    uint8_t              from_slab;
+    uint8_t              _pad[6];
 } llgo2_gc_hdr;
 
 typedef struct llgo2_gc_global {
@@ -71,11 +75,11 @@ static bool               g_sched_done = false;
 static bool               g_multi_core = false;
 
 #if LLGO2_HAS_PTHREAD
-static pthread_mutex_t g_gc_mu = PTHREAD_MUTEX_INITIALIZER;
+static llgo2_fast_mutex g_gc_mu = { 0 };
 static pthread_mutex_t g_sched_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_sched_cv = PTHREAD_COND_INITIALIZER;
-#define GC_LOCK()      do { if (__builtin_expect(g_multi_core, 0)) pthread_mutex_lock(&g_gc_mu); } while (0)
-#define GC_UNLOCK()    do { if (__builtin_expect(g_multi_core, 0)) pthread_mutex_unlock(&g_gc_mu); } while (0)
+#define GC_LOCK()      do { if (__builtin_expect(g_multi_core, 0)) llgo2_fast_lock(&g_gc_mu); } while (0)
+#define GC_UNLOCK()    do { if (__builtin_expect(g_multi_core, 0)) llgo2_fast_unlock(&g_gc_mu); } while (0)
 #define SCHED_LOCK()   do { if (__builtin_expect(g_multi_core, 0)) pthread_mutex_lock(&g_sched_mu); } while (0)
 #define SCHED_UNLOCK() do { if (__builtin_expect(g_multi_core, 0)) pthread_mutex_unlock(&g_sched_mu); } while (0)
 #define SCHED_SIGNAL() do { if (__builtin_expect(g_multi_core, 0)) pthread_cond_signal(&g_sched_cv); } while (0)
@@ -89,17 +93,43 @@ static pthread_cond_t  g_sched_cv = PTHREAD_COND_INITIALIZER;
 #define SCHED_BCAST()  ((void)0)
 #endif
 
+// Per-thread 64 KiB TLS bump slab for small GC-managed objects (<= 2 KiB):
+// turns per-object calloc() into a 2-instruction pointer bump.
+static LLGO2_TLS uint8_t* tls_gc_cur = NULL;
+static LLGO2_TLS uint8_t* tls_gc_end = NULL;
+
 void* __llgo2_alloc_gc(int64_t size, int64_t ptrdata, uint64_t bitmap) {
     if (size <= 0) size = 1;
-    llgo2_gc_hdr* hdr = (llgo2_gc_hdr*)calloc(1, sizeof(llgo2_gc_hdr) + (size_t)size);
+    size_t total = (sizeof(llgo2_gc_hdr) + (size_t)size + 7u) & ~7u;
+    llgo2_gc_hdr* hdr = NULL;
+    uint8_t from_slab = 0;
+    if (__builtin_expect(total <= 2048, 1)) {
+        if (__builtin_expect(tls_gc_cur != NULL && (size_t)(tls_gc_end - tls_gc_cur) >= total, 1)) {
+            hdr = (llgo2_gc_hdr*)tls_gc_cur;
+            tls_gc_cur += total;
+            from_slab = 1;
+        } else {
+            uint8_t* slab = (uint8_t*)calloc(1, LLGO2_TLS_SLAB_SIZE);
+            if (slab) {
+                hdr = (llgo2_gc_hdr*)slab;
+                tls_gc_cur = slab + total;
+                tls_gc_end = slab + LLGO2_TLS_SLAB_SIZE;
+                from_slab = 1;
+            }
+        }
+    }
     if (!hdr) {
-        fprintf(stderr, "fatal error: out of memory allocating %lld bytes\n", (long long)size);
-        abort();
+        hdr = (llgo2_gc_hdr*)calloc(1, sizeof(llgo2_gc_hdr) + (size_t)size);
+        if (!hdr) {
+            fprintf(stderr, "fatal error: out of memory allocating %lld bytes\n", (long long)size);
+            abort();
+        }
     }
     hdr->size = size;
     hdr->ptrdata = ptrdata;
     hdr->bitmap = bitmap;
     hdr->marked = 0;
+    hdr->from_slab = from_slab;
     GC_LOCK();
     hdr->next = g_gc_all_objs;
     g_gc_all_objs = hdr;
@@ -307,7 +337,9 @@ void __llgo2_gc_collect(void) {
                 pp = &h->next;
             } else {
                 *pp = h->next;
-                free(h);
+                if (!h->from_slab) {
+                    free(h);
+                }
                 g_gc_live_objs--;
                 g_gc_freed_objs++;
             }

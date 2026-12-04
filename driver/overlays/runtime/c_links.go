@@ -12,6 +12,9 @@ func gcCollect()
 //go:linkname rtYield C.__llgo2_yield
 func rtYield()
 
+//go:linkname rtNumCPU C.__llgo2_num_cpu
+func rtNumCPU() int64
+
 //go:linkname rtAlloc C.__llgo2_alloc_gc
 func rtAlloc(size, ptrdata int64, bitmap uint64) unsafe.Pointer
 

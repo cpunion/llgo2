@@ -338,7 +338,7 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, ptrTy}, false);
     } else if (sym == "__llgo2_panic_throw") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
-    } else if (sym == "setjmp") {
+    } else if (sym == "setjmp" || sym == "_setjmp") {
         ft = llvm::FunctionType::get(llvm::Type::getInt32Ty(ctx), {ptrTy}, false);
         auto* fn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, sym, &mod);
         fn->addFnAttr(llvm::Attribute::ReturnsTwice);
@@ -346,6 +346,8 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         return fn;
     } else if (sym == "__llgo2_map_make") {
         ft = llvm::FunctionType::get(ptrTy, {i64Ty, i64Ty}, false);
+    } else if (sym == "__llgo2_map_make_hint") {
+        ft = llvm::FunctionType::get(ptrTy, {i64Ty, i64Ty, i64Ty}, false);
     } else if (sym == "__llgo2_map_set_int" || sym == "__llgo2_map_get_int") {
         ft = llvm::FunctionType::get(ptrTy, {ptrTy, i64Ty}, false);
     } else if (sym == "__llgo2_map_del_int") {
@@ -374,6 +376,12 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
     auto* fn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, sym, &mod);
     if (sym == "__llgo2_panic_bounds" || sym == "__llgo2_panic_nil" || sym == "__llgo2_panic_throw") {
         fn->addFnAttr(llvm::Attribute::Cold);
+    }
+    if (sym == "__llgo2_yield") {
+        // __llgo2_yield only touches runtime preemption state, never user Go
+        // stack/heap variables — unlocking LLVM register promotion & LICM across loops!
+        fn->setOnlyAccessesInaccessibleMemory();
+        fn->addFnAttr(llvm::Attribute::NoUnwind);
     }
     funcs_by_sym[sym] = fn;
     return fn;

@@ -1,7 +1,7 @@
 # llgo2 Architecture Decisions & Roadmap (M19–M22)
 
 Last updated: 2026-12-05  
-Status: ADR-01 through ADR-07 **Approved**; ADR-08 **Proposed (Under Discussion)**
+Status: ADR-01 through ADR-08 **All Approved**
 
 This document records the authoritative architecture decisions for `llgo2` so they persist across sessions and guide M19–M22 implementation.
 
@@ -113,20 +113,27 @@ This document records the authoritative architecture decisions for `llgo2` so th
 
 ---
 
-## ADR-08: Zero-`libffi` `reflect.Call`/`MakeFunc`, Closure ABI & Unified `internal/abi` RTTI (Proposed — Under Discussion)
-1. **Zero-`libffi` `reflect.Call` & `reflect.MakeFunc`**:
-   - Replace `libffi` with compiler-generated `LinkOnceODR` per-signature reflect thunks (`$rcall(fn, env, argPtrs, retPtrs)` for `reflect.Value.Call`, and `$rmakefunc(env, a0, ...) -> (r0, ...)` for `reflect.MakeFunc`).
-   - Zero external deps, W^X/iOS/Wasm/embedded safe (no RWX JIT trampolines), 10× faster than `ffi_prep_cif`/`ffi_call`, exact ABI match via LLVM itself.
-   - Optional pure-C ABI marshaler (driven by `cabi` rules) only if runtime `reflect.FuncOf` synthesizes an unseen signature.
-2. **Closure Representation & `env` Passing**:
-   - **Option 1 (Current `llgo2`, hardened)**: 2-word fat pointer `{fnPtr, envPtr}`, hidden param 0 `envPtr`. Portable across all targets (including Wasm `call_indirect`), zero custom calling convention, zero RWX for `MakeFunc`. Must NEVER set `TFlagDirectIface` on `KindFunc` and NEVER hardcode `48B` `abi.Type` offsets (use typed `*abi.*Type` since `internal/abi` is compiled by `llgo2`).
-   - **Option 2 (Go-exact 1-word `*funcval` + LLVM `swiftself` on native)**: `sizeof(func) == 8B`, `abi.Type == 48B`, zero-alloc `func -> any` boxing, zero non-capturing thunks on native (Wasm still needs thunk/hidden param).
+## ADR-08: Zero-`libffi` `reflect.Call`/`MakeFunc`, 1-Word `*funcval` + `swiftself` Closure ABI & Unified `internal/abi` RTTI (Approved)
+1. **Zero-`libffi` `reflect.Call` & `reflect.MakeFunc` (including `cfunc ptr` in `funcval`)**:
+   - **Zero `libffi` anywhere in `llgo2`** (no optional `libffi` build tag needed).
+   - Compiler generates `LinkOnceODR` per-signature reflect thunks (`$rcall_<sig>(fv, argPtrs, retPtrs)` for `reflect.Value.Call`, and `$rmakefunc_<sig>(swiftself fv, a0, ...) -> (r0, ...)` for `reflect.MakeFunc`).
+   - Because native targets pass `fv` in LLVM `swiftself` (`X20` on arm64, `R13` on amd64, `S2` on riscv64, `R10` on arm — callee-saved and disjoint from all C ABI argument registers), both normal calls AND `$rcall_<sig>` call `(*fv)(swiftself=fv, args...)` uniformly for Go closures, Go top-level functions, AND raw `cfunc ptr` stored in `funcval` with **zero wrapper thunk, zero runtime branch, and zero `libffi`**.
+   - For runtime-synthesized unseen signatures from `reflect.FuncOf`, provide a tiny (~150 LOC) pure-C `cabi`-driven register/stack packer fallback.
+   - Ensure single-return C-compatible signatures align with `cabi.Classify` (or adapt struct-taking `cfunc ptr` at C→Go boundary) so struct arguments match native C ABI bit-for-bit.
+2. **Closure Representation & `env` Passing (Option 2 — Approved)**:
+   - **Uniform 1-word `*funcval` (`struct { fn uintptr; captures... }`) across ALL targets**:
+     - `unsafe.Sizeof(func()) == ptrSize` (8B on 64-bit, 4B on 32-bit);
+     - `abi.Type == 48B` (exact Go 1.27 parity);
+     - `KindFunc` sets `TFlagDirectIface` (zero-alloc `func -> any` boxing).
+   - **Calling Convention**:
+     - Native (`arm64`/`amd64`/`riscv64`/`arm`): LLVM `swiftself` register carries `fv`; non-capturing Go top-level functions and `funcval{cfunc_ptr}` need zero wrapper thunks.
+     - Wasm (`wasm32`/`wasm64`): strict `call_indirect` arity → `funcval.fn` takes leading `(ptr fv, args...)`; non-capturing functions and `cfunc_ptr` emit a 1-line static wrapper only on Wasm.
 3. **Fixing 5 `internal/abi` / `TypeAssert` / `IfaceConv` Traps**:
-   - **Trap 1**: `__llgo2_iface_assert` currently matches method *names* only, ignoring method signatures & unexported `PkgPath` → must check full canonical signature + `PkgPath`.
-   - **Trap 2**: `cshim_rtti.cpp` `typeDisplayName` emits `"struct { ... }"` / `"func(...)"` / `"interface { ... }"` for unnamed structural types, causing `LinkOnceODR` symbol collisions between distinct anonymous types → must emit full canonical structural identity key (including unexported field `PkgPath`, struct tags, local type disambiguators).
+   - **Trap 1**: `__llgo2_iface_assert` must match full canonical method signature `*abi.FuncType` + unexported `PkgPath` (not method names only).
+   - **Trap 2**: `cshim_rtti.cpp` must emit full canonical structural identity keys for anonymous structs/funcs/interfaces (fields + unexported `PkgPath` + tags + param/ret types + local type disambiguators) to eliminate `LinkOnceODR` collisions.
    - **Trap 3**: Replace hardcoded byte offsets (`56`, `64`) in `driver/overlays/runtime/reflect.go` with typed `*abi.InterfaceType` / `*abi.MapType` and enforce accurate `TFlagDirectIface`.
    - **Trap 4**: Add hashed `(srcRType, dstIfaceType) -> *vtable` itab cache for zero-alloc repeated dynamic interface conversions.
-   - **Trap 5**: Unify `llgo2_rtype_meta` into standard `abi.UncommonType` so `reflect` and runtime `TypeAssert`/`IfaceConv` read the exact same single source of truth.
+   - **Trap 5**: Unify `llgo2_rtype_meta` into standard `abi.UncommonType` as the single source of truth for both `reflect` and runtime `TypeAssert`/`IfaceConv`.
 
 ---
 

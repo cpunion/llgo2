@@ -68,12 +68,14 @@ type rtMapEntry struct {
 }
 
 type rtMapHeader struct {
-	keyKind int64
-	valSize int64
-	length  int64
-	cap     int64
-	entries unsafe.Pointer
-	used    int64
+	keyKind  int64
+	valSize  int64
+	length   int64
+	cap      int64
+	entries  unsafe.Pointer
+	used     int64
+	vals     unsafe.Pointer
+	keyArena unsafe.Pointer
 }
 
 type efaceWord struct {

@@ -1359,10 +1359,19 @@ int llgo2_compile_unit(llgo2_session* sess,
                                 }
                             }
                         }
-                        llvals[vid] = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_map_make"), {
-                            llvm::ConstantInt::get(i64Ty, keyKind),
-                            llvm::ConstantInt::get(i64Ty, wv.aux_int > 0 ? wv.aux_int : 8),
-                        });
+                        if (wv.arg_len >= 2) {
+                            llvm::Value* hintV = ul.coerceValue(builder, llvals[arg_of(wv, 0)], i64Ty, false);
+                            llvals[vid] = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_map_make_hint"), {
+                                llvm::ConstantInt::get(i64Ty, keyKind),
+                                llvm::ConstantInt::get(i64Ty, wv.aux_int > 0 ? wv.aux_int : 8),
+                                hintV,
+                            });
+                        } else {
+                            llvals[vid] = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_map_make"), {
+                                llvm::ConstantInt::get(i64Ty, keyKind),
+                                llvm::ConstantInt::get(i64Ty, wv.aux_int > 0 ? wv.aux_int : 8),
+                            });
+                        }
                         break;
                     }
                     case OpMapSet: {
@@ -1698,7 +1707,10 @@ int llgo2_compile_unit(llgo2_session* sess,
                         auto* frameArrTy = llvm::ArrayType::get(llvm::Type::getInt64Ty(sess->ctx), 96);
                         panic_frame_alloca = eb.CreateAlloca(frameArrTy, nullptr, ".panic.frame");
                         llvm::Value* jbufPtr = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_push"), {panic_frame_alloca});
-                        llvm::Value* sj = builder.CreateCall(ul.getOrDeclareRuntime("setjmp"), {jbufPtr});
+                        const char* sjSym = (sess->triple.find("windows") != std::string::npos ||
+                                             sess->triple.find("wasm") != std::string::npos)
+                            ? "setjmp" : "_setjmp";
+                        llvm::Value* sj = builder.CreateCall(ul.getOrDeclareRuntime(sjSym), {jbufPtr});
                         llvals[vid] = ul.coerceValue(builder, sj, ul.wordIntTy(), false);
                         break;
                     }
@@ -2517,7 +2529,10 @@ int llgo2_compile_unit(llgo2_session* sess,
                 llvm::Value* jbufPtr = builder.CreateCall(
                     ul.getOrDeclareRuntime("__llgo2_coro_panic_enter"),
                     {panic_frame_alloca, llfn->getArg(0)});
-                llvm::Value* sj = builder.CreateCall(ul.getOrDeclareRuntime("setjmp"), {jbufPtr});
+                const char* sjSym = (sess->triple.find("windows") != std::string::npos ||
+                                     sess->triple.find("wasm") != std::string::npos)
+                    ? "setjmp" : "_setjmp";
+                llvm::Value* sj = builder.CreateCall(ul.getOrDeclareRuntime(sjSym), {jbufPtr});
                 if (coro_unwind_blk != kNoValue && coro_unwind_blk < n_blks) {
                     auto* dispBB = llvm::BasicBlock::Create(sess->ctx, "coro.defer.dispatch", llfn);
                     llvm::Value* isNormal = builder.CreateICmpEQ(sj, llvm::ConstantInt::get(sj->getType(), 0));

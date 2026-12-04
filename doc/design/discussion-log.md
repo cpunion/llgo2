@@ -35,7 +35,11 @@ Chronological log of design discussions, benchmark baselines, root-cause finding
 5. **Intrinsics & `llgo.*`**: Dynamic support for ALL LLVM 22 intrinsics via `//go:linkname foo llvm.<any>` (~60 lines C++ in `cshim_emit.cpp`); shrink `llgo.*` to ~11 minimal essential primitives.
 6. **SIMD**: First-class `TypeVector` + single `OpSIMD` + MIR-level FMV covering 100% Go 1.27 `simd/archsimd` & `simd` Midway.
 
-### Open Discussion Items (In Progress)
-- **Zero-`libffi` `reflect.Call`/`MakeFunc`**: Proposed per-signature `LinkOnceODR` `$rcall` and `$rmakefunc` thunks (zero `libffi`, zero JIT/RWX).
-- **Closure ABI**: Compare hardened 2-word `{fnPtr, envPtr}` (Option 1, current) vs 1-word `*funcval` + `swiftself` on native (Option 2).
-- **Unified `internal/abi` RTTI & `TypeAssert`/`IfaceConv` Fixes**: Fix 5 identified traps (method signature + unexported `PkgPath` check, anonymous structural type `LinkOnceODR` collisions, remove hardcoded offsets `56`/`64`, add itab cache, eliminate dual `llgo2_rtype_meta` vs `abi.UncommonType`).
+### Additional Decisions Confirmed (2026-12-05 — ADR-08 Locked)
+7. **Closure ABI = Option 2 (Uniform 1-word `*funcval` + native LLVM `swiftself` / Wasm static thunk)**:
+   - `sizeof(func) == ptrSize`, `abi.Type == 48B`, `KindFunc` supports `TFlagDirectIface` (0-alloc `func -> any`), zero wrapper thunks on native for top-level Go functions and `funcval{cfunc_ptr}`.
+8. **Zero-`libffi` `reflect.Call`/`MakeFunc` + pure-C `cabi` packer**:
+   - No `libffi` anywhere. Compiler-generated `LinkOnceODR` `$rcall_<sig>` / `$rmakefunc_<sig>` thunks handle Go closures, top-level funcs, and `funcval{cfunc_ptr}` uniformly via `swiftself`; tiny pure-C `cabi` register/stack packer handles runtime `reflect.FuncOf` unseen signatures.
+9. **Unified `internal/abi` RTTI**: Fix all 5 identified `TypeAssert`/`IfaceConv` traps (full method sig + unexported `PkgPath`, canonical anonymous type keys, typed `*abi.*Type` access, itab cache, single `abi.UncommonType` source of truth).
+
+All ADR-01 through ADR-08 decisions are now approved; proceeding to execute M19–M22.

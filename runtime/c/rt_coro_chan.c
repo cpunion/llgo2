@@ -1,9 +1,16 @@
 // --- Multi-Core M:N Stackless Coroutine Runqueue, Work-Stealing & sysmon ---
 
+static int64_t g_sched_waiters = 0;
+
 static void rq_push_locked(llgo2_coro* c) {
     if (c->running) {
         // Defer enqueue until the owning OS worker finishes returning from resume().
         c->pending_wake = 1;
+        if (c->is_sync_waiter) {
+            if (atomic_exchange_explicit(&c->wake_word, 1u, memory_order_acq_rel) == 2u) {
+                llgo2_futex_wake(&c->wake_word, 1);
+            }
+        }
         return;
     }
     c->next = NULL;
@@ -13,7 +20,9 @@ static void rq_push_locked(llgo2_coro* c) {
     } else {
         g_rq_head = g_rq_tail = c;
     }
-    SCHED_SIGNAL();
+    if (g_sched_waiters > 0) {
+        SCHED_SIGNAL();
+    }
 }
 
 static llgo2_coro* rq_pop_locked(void) {
@@ -56,16 +65,28 @@ int32_t __llgo2_sched_done(void) {
     return g_sched_done ? 1 : 0;
 }
 
+static llgo2_coro* g_coro_free = NULL;
+
 void __llgo2_coro_spawn(void* resume_fn, void* frame) {
-    llgo2_coro* c = (llgo2_coro*)calloc(1, sizeof(llgo2_coro));
+    SCHED_LOCK();
+    llgo2_coro* c = g_coro_free;
+    if (c) {
+        g_coro_free = c->next;
+        memset(c, 0, sizeof(llgo2_coro));
+    } else {
+        c = (llgo2_coro*)calloc(1, sizeof(llgo2_coro));
+    }
     c->resume = (llgo2_resume_fn)resume_fn;
     c->frame = frame;
-    SCHED_LOCK();
     if (g_next_spawn_is_main) {
         c->is_main = 1;
         g_next_spawn_is_main = false;
     }
+    c->all_prev = NULL;
     c->all_next = g_all_coros;
+    if (g_all_coros) {
+        g_all_coros->all_prev = c;
+    }
     g_all_coros = c;
     g_total_coros++;
     rq_push_locked(c);
@@ -83,17 +104,22 @@ void __llgo2_coro_requeue_self(void) {
 static _Atomic bool g_bg_workers_started = false;
 
 static void coro_unlink_and_free_locked(llgo2_coro* target) {
-    llgo2_coro** pp = &g_all_coros;
-    while (*pp != NULL) {
-        if (*pp == target) {
-            *pp = target->all_next;
-            break;
-        }
-        pp = &(*pp)->all_next;
+    if (target->all_prev) {
+        target->all_prev->all_next = target->all_next;
+    } else if (g_all_coros == target) {
+        g_all_coros = target->all_next;
     }
+    if (target->all_next) {
+        target->all_next->all_prev = target->all_prev;
+    }
+    target->all_prev = NULL;
+    target->all_next = NULL;
     g_total_coros--;
-    free(target);
+    target->next = g_coro_free;
+    g_coro_free = target;
 }
+
+void __llgo2_sched_ensure_bg(void);
 
 void __llgo2_coro_run_sync(void* resume_fn, void* frame) {
     if (!resume_fn) return;
@@ -104,16 +130,22 @@ void __llgo2_coro_run_sync(void* resume_fn, void* frame) {
     self.resume = fn;
     self.frame = frame;
     self.running = 1;
+    self.is_sync_waiter = 1;
     for (;;) {
         self.pending_wake = 0;
+        atomic_store_explicit(&self.wake_word, 0u, memory_order_relaxed);
         tls_cur_coro = &self;
         int32_t st = fn(frame);
         tls_cur_coro = prev;
         if (st == 0) return;
 
-        // Pump runnable coroutines until self is woken (pending_wake != 0).
-        // Because self.running == 1, rq_push_locked(&self) never enqueues the
-        // stack-allocated self onto the global runqueue; it sets pending_wake.
+        // Fast path: 1-on-1 single-core ping-pong/buffered channel (<= 1 sibling
+        // coroutine and no bg workers) pumps in-thread with zero locks & zero syscalls.
+        // Multi-goroutine workloads (g_total_coros > 2 or bg workers active) hand off
+        // to bg workers and park self cleanly on its futex to avoid C-stack inversion.
+        if (g_total_coros > 2 && !g_multi_core) {
+            __llgo2_sched_ensure_bg();
+        }
         for (;;) {
             SCHED_LOCK();
             int woken = self.pending_wake;
@@ -121,7 +153,7 @@ void __llgo2_coro_run_sync(void* resume_fn, void* frame) {
                 SCHED_UNLOCK();
                 break;
             }
-            if (!atomic_load_explicit(&g_bg_workers_started, memory_order_acquire)) {
+            if (!g_multi_core && !atomic_load_explicit(&g_bg_workers_started, memory_order_acquire)) {
                 llgo2_coro* other = rq_pop_locked();
                 if (other) {
                     other->running = 1;
@@ -149,11 +181,13 @@ void __llgo2_coro_run_sync(void* resume_fn, void* frame) {
                     continue;
                 }
             }
+            // Mark wake_word = 2 (sleeping) under SCHED_LOCK so rq_push_locked
+            // cannot miss waking us.
+            atomic_store_explicit(&self.wake_word, 2u, memory_order_release);
             SCHED_UNLOCK();
-#if LLGO2_HAS_PTHREAD
-            struct timespec ts = { 0, 50000 };
-            nanosleep(&ts, NULL);
-#endif
+            if (atomic_load_explicit(&self.wake_word, memory_order_acquire) == 2u) {
+                llgo2_futex_wait(&self.wake_word, 2u);
+            }
         }
     }
 }
@@ -209,7 +243,9 @@ static void sched_worker_loop(void) {
                 return;
             }
 #if LLGO2_HAS_PTHREAD
+            g_sched_waiters++;
             pthread_cond_wait(&g_sched_cv, &g_sched_mu);
+            g_sched_waiters--;
 #else
             SCHED_UNLOCK();
             return;
@@ -256,9 +292,11 @@ static void* bg_worker_entry(void* arg) {
     for (;;) {
         SCHED_LOCK();
         g_bg_workers_idle++;
+        g_sched_waiters++;
         while (g_rq_head == NULL && !g_sched_done) {
             pthread_cond_wait(&g_sched_cv, &g_sched_mu);
         }
+        g_sched_waiters--;
         g_bg_workers_idle--;
         if (g_sched_done && g_rq_head == NULL) {
             g_bg_workers_total--;

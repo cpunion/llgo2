@@ -174,6 +174,17 @@ typedef struct llgo2_panic_frame {
     uint8_t                   in_defer_drain;
     uint8_t                   _pad[5];
 #if LLGO2_HAS_PTHREAD
+#if defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+#define LLGO2_SETJMP(buf)      _setjmp(buf)
+#define LLGO2_LONGJMP(buf, v)  _longjmp((buf), (v))
+#else
+#define LLGO2_SETJMP(buf)      setjmp(buf)
+#define LLGO2_LONGJMP(buf, v)  longjmp((buf), (v))
+#endif
+#endif
+
+    llgo2_defer_entry         inline_defers[4];
+#if LLGO2_HAS_PTHREAD
     jmp_buf                   jbuf;
     jmp_buf                   drain_jbuf;
 #endif
@@ -192,6 +203,7 @@ typedef struct {
 static llgo2_coro_defer_slot* g_coro_defers = NULL;
 static size_t                 g_coro_defers_cap = 0;
 static size_t                 g_coro_defers_len = 0;
+static size_t                 g_coro_defers_used = 0; // live + tombstones
 #if LLGO2_HAS_PTHREAD
 static pthread_mutex_t g_coro_defers_mu = PTHREAD_MUTEX_INITIALIZER;
 #define CORO_DEFERS_LOCK()   do { if (__builtin_expect(g_multi_core, 0)) pthread_mutex_lock(&g_coro_defers_mu); } while (0)
@@ -210,7 +222,8 @@ static inline size_t coro_frame_hash(void* p) {
 }
 
 static void coro_defers_grow_locked(void) {
-    size_t new_cap = g_coro_defers_cap == 0 ? 64 : g_coro_defers_cap * 2;
+    size_t new_cap = g_coro_defers_cap == 0 ? 64
+        : (((g_coro_defers_len + 1) * 2 >= g_coro_defers_cap) ? (g_coro_defers_cap * 2) : g_coro_defers_cap);
     llgo2_coro_defer_slot* ns = (llgo2_coro_defer_slot*)calloc(new_cap, sizeof(llgo2_coro_defer_slot));
     if (!ns) {
         fprintf(stderr, "fatal error: out of memory growing coro defer table\n");
@@ -228,6 +241,7 @@ static void coro_defers_grow_locked(void) {
     free(g_coro_defers);
     g_coro_defers = ns;
     g_coro_defers_cap = new_cap;
+    g_coro_defers_used = g_coro_defers_len;
 }
 
 void* __llgo2_coro_panic_enter(void* raw_frame, void* coro_frame) {
@@ -270,28 +284,43 @@ void __llgo2_coro_panic_suspend(void* raw_frame, void* coro_frame) {
     llgo2_panic_frame* f = (llgo2_panic_frame*)raw_frame;
     if (!f) return;
     if (coro_frame && f->defers && f->defers_len > 0) {
+        llgo2_defer_entry* saved = f->defers;
+        int64_t saved_cap = f->defers_cap;
+        if (saved == f->inline_defers) {
+            saved = (llgo2_defer_entry*)malloc((size_t)f->defers_len * sizeof(llgo2_defer_entry));
+            if (!saved) {
+                fprintf(stderr, "fatal error: out of memory saving coro defer stack\n");
+                abort();
+            }
+            memcpy(saved, f->inline_defers, (size_t)f->defers_len * sizeof(llgo2_defer_entry));
+            saved_cap = f->defers_len;
+        }
         CORO_DEFERS_LOCK();
-        if (g_coro_defers_cap == 0 || (g_coro_defers_len + 1) * 2 >= g_coro_defers_cap) {
+        if (g_coro_defers_cap == 0 || (g_coro_defers_used + 1) * 2 >= g_coro_defers_cap) {
             coro_defers_grow_locked();
         }
         size_t mask = g_coro_defers_cap - 1;
         size_t idx = coro_frame_hash(coro_frame) & mask;
         size_t first_tomb = (size_t)-1;
-        for (;;) {
+        bool placed = false;
+        for (size_t probe = 0; probe < g_coro_defers_cap; probe++) {
             void* k = g_coro_defers[idx].coro_frame;
             if (k == NULL) {
                 size_t dst = (first_tomb != (size_t)-1) ? first_tomb : idx;
+                if (g_coro_defers[dst].coro_frame == NULL) g_coro_defers_used++;
                 g_coro_defers[dst].coro_frame = coro_frame;
-                g_coro_defers[dst].defers = f->defers;
+                g_coro_defers[dst].defers = saved;
                 g_coro_defers[dst].len = f->defers_len;
-                g_coro_defers[dst].cap = f->defers_cap;
+                g_coro_defers[dst].cap = saved_cap;
                 g_coro_defers_len++;
+                placed = true;
                 break;
             }
             if (k == coro_frame) {
-                g_coro_defers[idx].defers = f->defers;
+                g_coro_defers[idx].defers = saved;
                 g_coro_defers[idx].len = f->defers_len;
-                g_coro_defers[idx].cap = f->defers_cap;
+                g_coro_defers[idx].cap = saved_cap;
+                placed = true;
                 break;
             }
             if (k == (void*)(uintptr_t)1 && first_tomb == (size_t)-1) {
@@ -299,12 +328,19 @@ void __llgo2_coro_panic_suspend(void* raw_frame, void* coro_frame) {
             }
             idx = (idx + 1) & mask;
         }
+        if (!placed && first_tomb != (size_t)-1) {
+            g_coro_defers[first_tomb].coro_frame = coro_frame;
+            g_coro_defers[first_tomb].defers = saved;
+            g_coro_defers[first_tomb].len = f->defers_len;
+            g_coro_defers[first_tomb].cap = saved_cap;
+            g_coro_defers_len++;
+        }
         CORO_DEFERS_UNLOCK();
         f->defers = NULL;
         f->defers_len = 0;
         f->defers_cap = 0;
     } else if (f->defers) {
-        free(f->defers);
+        if (f->defers != f->inline_defers) free(f->defers);
         f->defers = NULL;
         f->defers_len = 0;
         f->defers_cap = 0;
@@ -329,9 +365,18 @@ void* __llgo2_panic_push(void* raw_frame) {
 void __llgo2_defer_push(void* raw_frame, void* code, void* env) {
     llgo2_panic_frame* f = (llgo2_panic_frame*)raw_frame;
     if (!f || !code) return;
-    if (f->defers_len >= f->defers_cap) {
-        int64_t new_cap = f->defers_cap == 0 ? 8 : f->defers_cap * 2;
-        llgo2_defer_entry* nd = (llgo2_defer_entry*)realloc(f->defers, (size_t)new_cap * sizeof(llgo2_defer_entry));
+    if (!f->defers) {
+        f->defers = f->inline_defers;
+        f->defers_cap = 4;
+    } else if (f->defers_len >= f->defers_cap) {
+        int64_t new_cap = f->defers_cap * 2;
+        llgo2_defer_entry* nd = NULL;
+        if (f->defers == f->inline_defers) {
+            nd = (llgo2_defer_entry*)malloc((size_t)new_cap * sizeof(llgo2_defer_entry));
+            if (nd) memcpy(nd, f->inline_defers, (size_t)f->defers_len * sizeof(llgo2_defer_entry));
+        } else {
+            nd = (llgo2_defer_entry*)realloc(f->defers, (size_t)new_cap * sizeof(llgo2_defer_entry));
+        }
         if (!nd) {
             fprintf(stderr, "fatal error: out of memory growing defer stack\n");
             abort();
@@ -352,7 +397,7 @@ void __llgo2_defer_drain(void* raw_frame) {
         if (!d.code) continue;
         f->in_defer_drain = 1;
 #if LLGO2_HAS_PTHREAD
-        if (setjmp(f->drain_jbuf) == 0) {
+        if (LLGO2_SETJMP(f->drain_jbuf) == 0) {
             typedef void (*defer_fn_t)(void*);
             ((defer_fn_t)d.code)(d.env);
         }
@@ -363,7 +408,7 @@ void __llgo2_defer_drain(void* raw_frame) {
         f->in_defer_drain = 0;
     }
     if (f->defers) {
-        free(f->defers);
+        if (f->defers != f->inline_defers) free(f->defers);
         f->defers = NULL;
         f->defers_len = 0;
         f->defers_cap = 0;
@@ -373,7 +418,7 @@ void __llgo2_defer_drain(void* raw_frame) {
 void __llgo2_panic_pop(void* raw_frame) {
     llgo2_panic_frame* f = (llgo2_panic_frame*)raw_frame;
     if (f && f->defers) {
-        free(f->defers);
+        if (f->defers != f->inline_defers) free(f->defers);
         f->defers = NULL;
         f->defers_len = 0;
         f->defers_cap = 0;
@@ -404,7 +449,7 @@ void __llgo2_panic_throw(void* vtable, void* data) {
         f->panicking = 1;
         f->recovered = 0;
 #if LLGO2_HAS_PTHREAD
-        longjmp(f->drain_jbuf, 1);
+        LLGO2_LONGJMP(f->drain_jbuf, 1);
 #else
         fprintf(stderr, "panic: uncaught runtime panic in defer\n");
         abort();
@@ -440,7 +485,7 @@ void __llgo2_panic_throw(void* vtable, void* data) {
     f->panicking = 1;
     f->recovered = 0;
 #if LLGO2_HAS_PTHREAD
-    longjmp(f->jbuf, 1);
+    LLGO2_LONGJMP(f->jbuf, 1);
 #else
     fprintf(stderr, "panic: uncaught runtime panic\n");
     abort();
