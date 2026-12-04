@@ -13,6 +13,9 @@ import (
 //go:embed overlays/runtime/*.go
 var runtimeOverlayFS embed.FS
 
+//go:embed overlays/runtime_cgo/*.go
+var runtimeCgoOverlayFS embed.FS
+
 // llgo2RuntimePackage returns llgo2's minimal Go "runtime" overlay package from
 // driver/overlays/runtime/*.go, replacing cmd/compile's tightly-coupled
 // GOROOT/src/runtime while allowing all other GOROOT stdlib packages
@@ -59,5 +62,23 @@ const (
 		GoVersion:  goVer,
 		Sources:    sources,
 		Imports:    nil,
+	}
+}
+
+// llgo2RuntimeCgoPackage returns llgo2's minimal "runtime/cgo" overlay package.
+func llgo2RuntimeCgoPackage(goVer string) *PackageFiles {
+	data, err := runtimeCgoOverlayFS.ReadFile("overlays/runtime_cgo/cgo.go")
+	if err != nil {
+		panic("driver: failed to read embedded runtime/cgo overlay: " + err.Error())
+	}
+	return &PackageFiles{
+		ImportPath: "runtime/cgo",
+		Dir:        "<llgo2/runtime/cgo>",
+		IsStd:      true,
+		GoVersion:  goVer,
+		Sources: []frontend.SourceFile{
+			{Name: "<llgo2/runtime/cgo>/cgo.go", Src: string(data)},
+		},
+		Imports: []string{"sync"},
 	}
 }

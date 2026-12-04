@@ -962,9 +962,6 @@ int llgo2_compile_unit(llgo2_session* sess,
             }
         }
         auto gLinkage = llvm::GlobalValue::ExternalLinkage;
-        if (!is_ext && gsym == "runtime.zeroVal") {
-            gLinkage = llvm::GlobalValue::LinkOnceODRLinkage;
-        }
         auto* gv = new llvm::GlobalVariable(
             mod, gty, false, gLinkage, init, gsym);
         ul.globals_by_sym[gsym] = gv;

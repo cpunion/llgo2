@@ -568,6 +568,7 @@ func (b *builder) internType(t types2.Type) TypeID {
 	if t == nil {
 		return 0
 	}
+	t = types2.Unalias(t)
 	if id, ok := b.typeMap[t]; ok {
 		return id
 	}

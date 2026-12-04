@@ -104,3 +104,27 @@ func TestWin64AndWasm32AndSplitPolicy(t *testing.T) {
 		t.Fatalf("Wasm32 multi-field struct should be indirect/sret, got %+v / %+v", sigWasm.Params[1], sigWasm.Return)
 	}
 }
+
+func TestEmbedded32Targets(t *testing.T) {
+	i32 := Type{Kind: KindInt, Size: 4, Align: 4}
+	s8 := Type{Kind: KindStruct, Size: 8, Align: 4, Fields: []Field{{0, i32}, {4, i32}}}
+	s12 := Type{Kind: KindStruct, Size: 12, Align: 4, Fields: []Field{{0, i32}, {4, i32}, {8, i32}}}
+
+	armSpec, _ := target.Resolve("", "", "cortex-m4")
+	sigArm := ClassifySignature(armSpec, CallConvC, PolicyUnifiedCABI, []Type{s8}, []Type{s8})
+	if sigArm.Params[0].Kind != PassCoerce || !reflect.DeepEqual(sigArm.Params[0].CoerceRegs, []RegKind{RegI32, RegI32}) {
+		t.Fatalf("ARM32 8B param mismatch: %+v", sigArm.Params[0])
+	}
+	if sigArm.Return.Kind != RetSRet {
+		t.Fatalf("ARM32 8B return expected RetSRet, got %+v", sigArm.Return)
+	}
+
+	rvSpec, _ := target.Resolve("", "", "esp32c3")
+	sigRV := ClassifySignature(rvSpec, CallConvC, PolicyUnifiedCABI, []Type{s8, s12}, []Type{s8})
+	if sigRV.Params[0].Kind != PassCoerce || sigRV.Params[1].Kind != PassIndirect {
+		t.Fatalf("RISCV32 params mismatch: %+v", sigRV.Params)
+	}
+	if sigRV.Return.Kind != RetCoerce || !reflect.DeepEqual(sigRV.Return.CoerceRegs, []RegKind{RegI32, RegI32}) {
+		t.Fatalf("RISCV32 8B return mismatch: %+v", sigRV.Return)
+	}
+}

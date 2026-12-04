@@ -1,6 +1,10 @@
 package cabi
 
-import "github.com/xgo-dev/llgo2/target"
+import (
+	"strings"
+
+	"github.com/xgo-dev/llgo2/target"
+)
 
 // TypeKind categorizes an ABI-visible value type independently of LLVM or types2.
 type TypeKind uint8
@@ -127,6 +131,12 @@ func ForTarget(spec *target.Spec) Classifier {
 		return Win64{Arm64: spec.GOARCH == "arm64"}
 	case target.CABIWasmILP32, target.CABIWasmLP64:
 		return Wasm32{}
+	case target.CABIWin32, target.CABIEmbedded:
+		arch := spec.GOARCH
+		if strings.HasPrefix(spec.Triple, "riscv32") {
+			arch = "riscv32"
+		}
+		return Embedded32{Arch: arch}
 	default:
 		if spec.GOARCH == "amd64" {
 			if spec.GOOS == "windows" {

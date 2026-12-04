@@ -267,7 +267,18 @@ func Process(req Request) (*Result, error) {
 		if err != nil {
 			return nil, err
 		}
-		res.GoSources = append(res.GoSources, frontend.SourceFile{Name: p, Src: string(data)})
+		src := string(data)
+		if filepath.Base(p) == "_cgo_gotypes.go" {
+			src = RewriteGotypes(src)
+		} else if strings.HasSuffix(p, ".cgo1.go") {
+			// _cgo_export.c defines the exported C trampoline symbol; keep the
+			// Go implementation under its normal Go symbol so they do not collide.
+			src = strings.ReplaceAll(src, "\n//export ", "\n// cgo-exported ")
+			if strings.HasPrefix(src, "//export ") {
+				src = "// cgo-exported " + strings.TrimPrefix(src, "//export ")
+			}
+		}
+		res.GoSources = append(res.GoSources, frontend.SourceFile{Name: p, Src: src})
 	}
 	for _, p := range asmGen {
 		data, err := os.ReadFile(p)

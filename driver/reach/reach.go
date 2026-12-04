@@ -243,13 +243,22 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 	if _, ok := readers["runtime"]; ok {
 		markPkgReachable("runtime")
 	}
-	// Seed 3: every package with an impure (side-effecting) init() must run!
+	// Seed 3: every package with an impure (side-effecting) init() must run,
+	// and every cgo //export bridge (_cgoexp_*) is called externally from C!
 	for pkgPath, r := range readers {
-		if r == nil || r.Pkg == nil || !r.Pkg.HasInit {
+		if r == nil || r.Pkg == nil {
 			continue
 		}
-		if !rep.InitPure[pkgPath] {
+		if r.Pkg.HasInit && !rep.InitPure[pkgPath] {
 			markPkgReachable(pkgPath)
+		}
+		for i := range r.Pkg.Funcs {
+			fs := &r.Pkg.Funcs[i]
+			sym := r.Pkg.Str(fs.Sym)
+			if strings.HasPrefix(sym, "_cgoexp_") {
+				markPkgReachable(pkgPath)
+				enqueueFunc(funcKey{pkg: pkgPath, fid: fs.ID})
+			}
 		}
 	}
 

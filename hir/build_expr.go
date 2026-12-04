@@ -299,6 +299,13 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 		return fb.makeTypeAssertExpr(targetT, fb.lowerExpr(x.X), tid, false, line)
 
 	case *syntax.CallExpr:
+		for {
+			if pe, ok := x.Fun.(*syntax.ParenExpr); ok {
+				x.Fun = pe.X
+				continue
+			}
+			break
+		}
 		// Builtins: println, print, len, cap, new, make, append, delete.
 		if name, ok := x.Fun.(*syntax.Name); ok {
 			if bi, ok := fb.objOf(name).(*types2.Builtin); ok {
@@ -377,6 +384,46 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 		// and `internal/abi.FuncPCABI0` / `FuncPCABIInternal` compiler intrinsics.
 		if selExpr, ok := x.Fun.(*syntax.SelectorExpr); ok {
 			if bi, ok := fb.b.cp.Info.Uses[selExpr.Sel].(*types2.Builtin); ok {
+				switch bi.Name() {
+				case "Sizeof":
+					if len(x.ArgList) == 1 {
+						argT := fb.resolveType(fb.b.cp.Info.Types[x.ArgList[0]].Type)
+						sz := fb.b.cp.Layout.Layout(argT).Size
+						return Expr{Kind: ExprConstInt, Type: tid, IntVal: sz, Line: line}
+					}
+				case "Alignof":
+					if len(x.ArgList) == 1 {
+						argT := fb.resolveType(fb.b.cp.Info.Types[x.ArgList[0]].Type)
+						al := fb.b.cp.Layout.Layout(argT).Align
+						return Expr{Kind: ExprConstInt, Type: tid, IntVal: al, Line: line}
+					}
+				case "Offsetof":
+					if len(x.ArgList) == 1 {
+						if fsel, ok := x.ArgList[0].(*syntax.SelectorExpr); ok {
+							if s := fb.b.cp.Info.Selections[fsel]; s != nil {
+								recvT := fb.resolveType(s.Recv())
+								if p, ok := recvT.Underlying().(*types2.Pointer); ok {
+									recvT = p.Elem()
+								}
+								var off int64
+								curT := recvT
+								for _, idx := range s.Index() {
+									if p, ok := curT.Underlying().(*types2.Pointer); ok {
+										curT = p.Elem()
+									}
+									lay := fb.b.cp.Layout.Layout(curT)
+									if lay != nil && idx < len(lay.Offsets) {
+										off += lay.Offsets[idx]
+									}
+									if st, ok := curT.Underlying().(*types2.Struct); ok && idx < st.NumFields() {
+										curT = st.Field(idx).Type()
+									}
+								}
+								return Expr{Kind: ExprConstInt, Type: tid, IntVal: off, Line: line}
+							}
+						}
+					}
+				}
 				args := fb.lowerExprs(x.ArgList)
 				switch bi.Name() {
 				case "Add":

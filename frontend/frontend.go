@@ -309,7 +309,7 @@ func bindAndValidateMeta(pkg *types2.Package, files []*syntax.File, info *types2
 						if ls.Local != "" && ls.Local != v.Name() {
 							continue
 						}
-						validateVarLink(ls, d.Values != nil, spec, d.Pos(), vmeta, bag)
+						validateVarLink(ls, d.Values != nil, pkg.Path(), spec, d.Pos(), vmeta, bag)
 					}
 					fm.VarByObj[v] = vmeta
 				}
@@ -368,8 +368,15 @@ func validateFuncLink(ls directive.LinkSpec, fn *types2.Func, hasBody bool, fm *
 	fmeta.Link = &lsCopy
 }
 
-func validateVarLink(ls directive.LinkSpec, hasInit bool, spec *target.Spec, pos syntax.Pos, vmeta *meta.VarMeta, bag *diag.Bag) {
+func validateVarLink(ls directive.LinkSpec, hasInit bool, pkgPath string, spec *target.Spec, pos syntax.Pos, vmeta *meta.VarMeta, bag *diag.Bag) {
 	switch ls.Namespace {
+	case directive.LinkGo:
+		if !hasInit && ls.Symbol != "" {
+			if strings.HasPrefix(ls.Symbol, "_cgo_") ||
+				(strings.Contains(ls.Symbol, ".") && !strings.HasPrefix(ls.Symbol, pkgPath+".")) {
+				vmeta.Extern = true
+			}
+		}
 	case directive.LinkC:
 		if hasInit {
 			bag.Errorf("E0220", spanFromPos(pos), "extern C.%s variable cannot have a Go initializer", ls.Symbol)

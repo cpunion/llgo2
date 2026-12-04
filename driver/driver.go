@@ -17,7 +17,6 @@ import (
 	"github.com/xgo-dev/llgo2/backend"
 	"github.com/xgo-dev/llgo2/directive"
 	"github.com/xgo-dev/llgo2/driver/builddag"
-	"github.com/xgo-dev/llgo2/driver/cgo"
 	"github.com/xgo-dev/llgo2/driver/exportcache"
 	"github.com/xgo-dev/llgo2/driver/native"
 	"github.com/xgo-dev/llgo2/driver/reach"
@@ -158,15 +157,25 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	if err != nil {
 		return nil, err
 	}
-	if req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo {
-		pkgs = specializeEntryGraph(loader, pkgs, req.Target, expStore)
-	}
 
 	tmpDir, err := os.MkdirTemp("", "llgo2-mod-*")
 	if err != nil {
 		return nil, err
 	}
 	defer os.RemoveAll(tmpDir)
+
+	// Preprocess any packages importing "C" via driver/cgo BEFORE specialization
+	// and DAG compilation, adding newly introduced deps (e.g. runtime/cgo, syscall).
+	cgoObjsByPath := make(map[string][]string)
+	cgoFlagsByPath := make(map[string][]string)
+	pkgs, err = preprocessCgoGraph(loader, pkgs, req, tmpDir, cgoObjsByPath, cgoFlagsByPath)
+	if err != nil {
+		return nil, err
+	}
+
+	if req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo {
+		pkgs = specializeEntryGraph(loader, pkgs, req.Target, expStore)
+	}
 
 	stats := &BuildStats{TotalPackages: len(pkgs)}
 	targetFP := req.Target.Fingerprint()
@@ -187,36 +196,6 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		}()
 	} else {
 		rtCh <- rtRes{}
-	}
-
-	// Preprocess any packages importing "C" via driver/cgo (classic cgo or Go 1.28 -binding).
-	cgoObjsByPath := make(map[string][]string)
-	cgoFlagsByPath := make(map[string][]string)
-	cgoMode := cgo.ModeClassic
-	if os.Getenv("CGO_ENABLED") == "bindings" {
-		cgoMode = cgo.ModeBindings
-	}
-	for _, pf := range pkgs {
-		if !cgo.HasImportC(pf.Sources) {
-			continue
-		}
-		cres, err := cgo.Process(cgo.Request{
-			PkgPath:  pf.ImportPath,
-			PkgDir:   pf.Dir,
-			GOROOT:   req.GOROOT,
-			Target:   req.Target,
-			Sources:  pf.Sources,
-			CacheDir: req.CacheDir,
-			TempDir:  tmpDir,
-			Mode:     cgoMode,
-		})
-		if err != nil {
-			return stats, fmt.Errorf("package %s: %w", pf.ImportPath, err)
-		}
-		pf.Sources = cres.GoSources
-		pf.AsmFiles = append(pf.AsmFiles, cres.AsmFiles...)
-		cgoObjsByPath[pf.ImportPath] = cres.ObjFiles
-		cgoFlagsByPath[pf.ImportPath] = cres.ExtraFlags
 	}
 
 	// Precompute deterministic ActionIDs in topological order (read-only during parallel DAG run).

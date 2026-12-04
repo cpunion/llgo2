@@ -2001,3 +2001,34 @@ uintptr_t __llgo2_type_hash(const void* t_ptr, const void* p, uintptr_t seed) {
 uintptr_t __llgo2_map_hasher(void* key_rt, const void* key_ptr, uintptr_t seed) {
     return __llgo2_type_hash(key_rt, key_ptr, seed);
 }
+
+/* ==================== CGo Runtime Bridge ==================== */
+
+char* _cgo_topofstack(void) {
+    return NULL;
+}
+
+size_t _cgo_wait_runtime_init_done(void) {
+    return 0;
+}
+
+void _cgo_release_context(size_t ctxt) {
+    (void)ctxt;
+}
+
+void crosscall2(void (*fn)(void*), void* a, int n, size_t ctxt) {
+    (void)n;
+    (void)ctxt;
+    if (fn) {
+        fn(a);
+    }
+}
+
+int32_t __llgo2_cgocall(void* fn, uintptr_t arg) {
+    if (!fn) return 0;
+    typedef int32_t (*cgo_fn_t)(void*);
+    __llgo2_enter_c();
+    int32_t rc = ((cgo_fn_t)fn)((void*)arg);
+    __llgo2_exit_c();
+    return rc;
+}

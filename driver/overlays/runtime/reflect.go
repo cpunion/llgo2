@@ -4,6 +4,8 @@ package runtime
 
 import "unsafe"
 
+var zeroVal [1024]byte
+
 // Runtime hooks pushed to internal/reflectlite, reflect, and internal/runtime/maps.
 
 type rtSliceHdr struct {

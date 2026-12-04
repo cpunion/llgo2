@@ -75,3 +75,27 @@ func Add(a, b int) int {
 		t.Fatalf("expected compiled C wrapper .o files, got %d", len(res.ObjFiles))
 	}
 }
+
+func TestRewriteGotypesFrameAlignment(t *testing.T) {
+	in := `//go:cgo_unsafe_args
+func _C2func_wrap(p0 _Ctype_int) (r1 _Ctype_int, r2 error) {
+	errno := _cgo_runtime_cgocall(_cgo_abc_C2func_wrap, uintptr(unsafe.Pointer(&p0)))
+	if errno != 0 { r2 = syscall.Errno(errno) }
+	return
+}`
+	out := RewriteGotypes(in)
+	for _, want := range []string{"_cgo_frame", "_ [0]uintptr", "r1 _Ctype_int", "r2 = syscall.Errno(errno)", "r1 = _cgo_frame.res.r1"} {
+		if !containsStr(out, want) {
+			t.Fatalf("expected %q in rewritten gotypes:\n%s", want, out)
+		}
+	}
+}
+
+func containsStr(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
+}
