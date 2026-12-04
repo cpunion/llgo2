@@ -47,18 +47,26 @@ type VTableDecl struct {
 	Methods []string
 }
 
+// TypeGCInfo carries precomputed exact GC pointer metadata for a HIR type.
+type TypeGCInfo struct {
+	PtrData int64
+	Bitmap  uint64
+}
+
 // Unit is one self-contained compilation unit lowered to Low-MIR and handed to
 // a Backend in a single batch call.
 type Unit struct {
-	PkgPath   string
-	Target    *target.Spec
-	Types     []hir.TypeDesc
-	Globals   []GlobalDecl
-	Decls     []FuncDecl
-	VTables   []VTableDecl
-	Funcs     []*mir.Func
-	EntryMain string   // Non-empty when this unit synthesizes C main()
-	InitSyms  []string // Ordered package init() symbols invoked before EntryMain
+	PkgPath         string
+	Target          *target.Spec
+	Types           []hir.TypeDesc
+	TypeGC          []TypeGCInfo // Parallel to Types: exact ptrdata + 64-word bitmap
+	Globals         []GlobalDecl
+	Decls           []FuncDecl
+	VTables         []VTableDecl
+	Funcs           []*mir.Func
+	EntryMain       string   // Non-empty when this unit synthesizes C main()
+	EntryMainIsCoro bool     // True when EntryMain is a $spawn symbol driven by __llgo2_sched_run()
+	InitSyms        []string // Ordered package init() symbols invoked before EntryMain
 }
 
 // Options controls code generation and output formats.

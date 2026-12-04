@@ -148,6 +148,7 @@ const (
 	StmtGo
 	StmtBreak
 	StmtContinue
+	StmtChanSend // Channel send statement: Target <- Expr
 )
 
 // ExprKind classifies typed HIR expressions.
@@ -189,6 +190,9 @@ const (
 	ExprIfaceCall   // Dynamic interface method call (Args: [iface, arg0, ...], StrVal: methodName, FieldIdx: slot)
 	ExprDelete      // Builtin delete(m, k)
 	ExprMapIndexOk  // Comma-ok map lookup v, ok := m[k] -> TypeTuple{V, bool}
+	ExprChanRecv    // Channel receive: <-ch
+	ExprChanRecvOk  // Comma-ok channel receive: v, ok := <-ch -> TypeTuple{T, bool}
+	ExprClose       // Builtin close(ch)
 )
 
 // BinaryOp identifies binary and unary operators.

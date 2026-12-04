@@ -16,6 +16,8 @@ import (
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/internal/gofront/types2"
 	"github.com/xgo-dev/llgo2/mir"
+	"github.com/xgo-dev/llgo2/mir/coro"
+	"github.com/xgo-dev/llgo2/mir/gcpass"
 	"github.com/xgo-dev/llgo2/mir/pass"
 	"github.com/xgo-dev/llgo2/target"
 )
@@ -335,6 +337,9 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		}
 	}
 
+	paramTypesBySym := make(map[string][]hir.TypeID)
+	resultTypeBySym := make(map[string]hir.TypeID)
+
 	for i := range reader.Pkg.Funcs {
 		fs := &reader.Pkg.Funcs[i]
 		goName := reader.Pkg.Str(fs.Name)
@@ -345,6 +350,34 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		sym := reader.Pkg.Str(fs.Sym)
 		if sym == "" {
 			sym = goName
+		}
+
+		paramTypesBySym[sym] = fs.ParamTypes
+		if len(fs.ResultTypes) == 1 {
+			resultTypeBySym[sym] = fs.ResultTypes[0]
+		} else if len(fs.ResultTypes) > 1 {
+			// Register tuple result type if needed for async multi-return.
+			fields := make([]hir.FieldDesc, len(fs.ResultTypes))
+			var off int64
+			hasPtr := false
+			for ri, rt := range fs.ResultTypes {
+				fields[ri] = hir.FieldDesc{Type: rt, Offset: off}
+				if int(rt) < len(reader.Pkg.Types) {
+					off += reader.Pkg.Types[rt].Size
+					if reader.Pkg.Types[rt].HasPointers {
+						hasPtr = true
+					}
+				}
+			}
+			tupID := hir.TypeID(len(reader.Pkg.Types))
+			reader.Pkg.Types = append(reader.Pkg.Types, hir.TypeDesc{
+				Kind:        hir.TypeTuple,
+				Size:        off,
+				Align:       int64(spec.PointerSize),
+				HasPointers: hasPtr,
+				Fields:      fields,
+			})
+			resultTypeBySym[sym] = tupID
 		}
 
 		unit.Decls = append(unit.Decls, backend.FuncDecl{
@@ -386,6 +419,43 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			}
 		}
 	}
+
+	// Stage M4: Pure-Go stackless coroutine lowering (mir/coro) for any Async/Spawned functions.
+	loweredFuncs, loweredMap, coroAnalysis, err := coro.LowerUnit(unit.Funcs, reader.Pkg, paramTypesBySym, resultTypeBySym, int64(spec.PointerSize))
+	if err != nil {
+		return nil, err
+	}
+	unit.Funcs = loweredFuncs
+	unit.Types = reader.Pkg.Types
+
+	// Register prototypes for synthesized $alloc / $resume / $spawn functions.
+	int32Tid := findOrAddInt32(reader.Pkg)
+	unit.Types = reader.Pkg.Types
+	for _, lf := range loweredMap {
+		unit.Decls = append(unit.Decls,
+			backend.FuncDecl{
+				Sym:         lf.AllocName,
+				ParamTypes:  lf.ParamTypes,
+				ResultTypes: []hir.TypeID{lf.Layout.PtrTypeID},
+			},
+			backend.FuncDecl{
+				Sym:         lf.ResumeName,
+				ParamTypes:  []hir.TypeID{lf.Layout.PtrTypeID},
+				ResultTypes: []hir.TypeID{int32Tid},
+			},
+			backend.FuncDecl{
+				Sym:        lf.SpawnName,
+				ParamTypes: lf.ParamTypes,
+			},
+		)
+	}
+	if unit.EntryMain != "" && coroAnalysis.IsAsync(unit.EntryMain) {
+		if lf, ok := loweredMap[unit.EntryMain]; ok {
+			unit.EntryMain = lf.SpawnName
+			unit.EntryMainIsCoro = true
+		}
+	}
+
 	if optLevel > 0 && synthMain && unit.EntryMain != "" {
 		roots := make([]string, 0, 1+len(unit.InitSyms))
 		roots = append(roots, unit.EntryMain)
@@ -393,9 +463,38 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		for _, vt := range unit.VTables {
 			roots = append(roots, vt.Methods...)
 		}
+		for _, lf := range loweredMap {
+			roots = append(roots, lf.AllocName, lf.ResumeName, lf.SpawnName)
+		}
 		unit.Funcs = pass.PruneDeadFuncs(unit.Funcs, roots, nil)
 	}
+
+	// Compute exact GC pointer descriptors (PtrData + 64-word Bitmap) for every type.
+	unit.TypeGC = make([]backend.TypeGCInfo, len(unit.Types))
+	for i := range unit.Types {
+		desc := gcpass.ComputeTypeGCDesc(unit.Types, hir.TypeID(i), int64(spec.PointerSize))
+		var bm uint64
+		if len(desc.Bitmap) > 0 {
+			bm = desc.Bitmap[0]
+		}
+		unit.TypeGC[i] = backend.TypeGCInfo{
+			PtrData: desc.PtrData,
+			Bitmap:  bm,
+		}
+	}
+
 	return unit, nil
+}
+
+func findOrAddInt32(pkg *hir.Package) hir.TypeID {
+	for i := 1; i < len(pkg.Types); i++ {
+		if pkg.Types[i].Kind == hir.TypeInt32 && pkg.Types[i].Name == 0 {
+			return hir.TypeID(i)
+		}
+	}
+	id := hir.TypeID(len(pkg.Types))
+	pkg.Types = append(pkg.Types, hir.TypeDesc{Kind: hir.TypeInt32, Size: 4, Align: 4})
+	return id
 }
 
 func compileLLGoFiles(pkgDir string, spec *directive.FilesSpec, tmpDir string, pkgIdx int) ([]string, error) {

@@ -114,6 +114,14 @@ const (
 	OpMapSet        // m[k] = v (args: m, key, val, mem) (AuxInt = valSize)
 	OpMapDelete     // delete(m, k) (args: m, key, mem)
 	OpMapLen        // len(m) (args: m, mem)
+
+	// M4 Concurrency & stackless coroutine channel operations (ordinals 65..70).
+	OpChanMake    // make(chan T, cap, mem) (AuxInt = elemSize)
+	OpChanSend    // High-MIR blocking ch <- val (args: ch, val, mem) (AuxInt = elemSize)
+	OpChanRecv    // High-MIR blocking <-ch / v,ok:=<-ch (args: ch, mem) (AuxInt = elemSize, AuxSym="ok" if comma-ok)
+	OpChanClose   // close(ch) (args: ch, mem)
+	OpChanTrySend // Low-MIR non-blocking try-send (args: ch, valPtr, mem) (AuxInt = elemSize) -> bool
+	OpChanTryRecv // Low-MIR non-blocking try-recv (args: ch, outValPtr, outOkPtr, mem) (AuxInt = elemSize) -> bool
 )
 
 func (o Op) String() string {
@@ -183,6 +191,12 @@ func (o Op) String() string {
 		OpMapSet:        "go.map_set",
 		OpMapDelete:     "go.map_delete",
 		OpMapLen:        "go.map_len",
+		OpChanMake:      "go.chan_make",
+		OpChanSend:      "go.chan_send",
+		OpChanRecv:      "go.chan_recv",
+		OpChanClose:     "go.chan_close",
+		OpChanTrySend:   "coro.chan_try_send",
+		OpChanTryRecv:   "coro.chan_try_recv",
 	}
 	if int(o) < len(names) && names[o] != "" {
 		return names[o]
@@ -198,7 +212,8 @@ func (o Op) RequiresMem() bool {
 		OpIfaceInvoke, OpDeferPush, OpDeferRun, OpGoSpawn,
 		OpCall, OpForeignCall, OpIntrinsic, OpPreemptCheck, OpCoroSuspend,
 		OpSliceMake, OpSliceAppend, OpCallClosure,
-		OpMapMake, OpMapGet, OpMapSet, OpMapDelete, OpMapLen:
+		OpMapMake, OpMapGet, OpMapSet, OpMapDelete, OpMapLen,
+		OpChanMake, OpChanSend, OpChanRecv, OpChanClose, OpChanTrySend, OpChanTryRecv:
 		return true
 	default:
 		return false
@@ -213,7 +228,8 @@ func (o Op) ProducesMem() bool {
 		OpIfaceInvoke, OpDeferPush, OpDeferRun, OpGoSpawn,
 		OpCall, OpForeignCall, OpIntrinsic, OpPreemptCheck, OpCoroSuspend,
 		OpSliceMake, OpSliceAppend, OpCallClosure,
-		OpMapMake, OpMapGet, OpMapSet, OpMapDelete, OpMapLen:
+		OpMapMake, OpMapGet, OpMapSet, OpMapDelete, OpMapLen,
+		OpChanMake, OpChanSend, OpChanRecv, OpChanClose, OpChanTrySend, OpChanTryRecv:
 		return true
 	default:
 		return false

@@ -323,6 +323,7 @@ func (b *builder) internType(t types2.Type) TypeID {
 		td.Len = int64(b.internType(u.Key()))
 	case *types2.Chan:
 		td.Kind = TypeChan
+		td.Elem = b.internType(u.Elem())
 	case *types2.Tuple:
 		td.Kind = TypeTuple
 		td.Fields = make([]FieldDesc, u.Len())
@@ -587,7 +588,7 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 					}
 					continue
 				}
-				// Multi-return RHS (e.g. q, r := f() or v, ok := m[k]).
+				// Multi-return RHS (e.g. q, r := f() or v, ok := m[k] or v, ok := <-ch).
 				var rhsExpr Expr
 				if idxExpr, ok := s.Rhs.(*syntax.IndexExpr); ok {
 					if mType, ok := fb.b.cp.Info.Types[idxExpr.X].Type.Underlying().(*types2.Map); ok {
@@ -598,6 +599,18 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 							Kind: ExprMapIndexOk,
 							Type: tupTid,
 							Args: []Expr{fb.lowerExpr(idxExpr.X), fb.lowerExpr(idxExpr.Index)},
+							Line: line,
+						}
+					}
+				} else if opExpr, ok := s.Rhs.(*syntax.Operation); ok && opExpr.Op == syntax.Recv && opExpr.Y == nil {
+					if cType, ok := fb.b.cp.Info.Types[opExpr.X].Type.Underlying().(*types2.Chan); ok {
+						valTid := fb.b.internType(cType.Elem())
+						boolTid := fb.b.internType(types2.Typ[types2.Bool])
+						tupTid := fb.b.internTupleTypes([]TypeID{valTid, boolTid})
+						rhsExpr = Expr{
+							Kind: ExprChanRecvOk,
+							Type: tupTid,
+							Args: []Expr{fb.lowerExpr(opExpr.X)},
 							Line: line,
 						}
 					}
@@ -753,6 +766,15 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 
 		case *syntax.ExprStmt:
 			out = append(out, Stmt{Kind: StmtExpr, Expr: fb.lowerExpr(s.X), Line: uint32(s.Pos().Line())})
+
+		case *syntax.SendStmt:
+			line := uint32(s.Pos().Line())
+			chExpr := fb.lowerExpr(s.Chan)
+			valExpr := fb.lowerExpr(s.Value)
+			if cType, ok := fb.b.cp.Info.Types[s.Chan].Type.Underlying().(*types2.Chan); ok {
+				valExpr = fb.maybeBoxInterface(valExpr, fb.b.cp.Info.Types[s.Value].Type, cType.Elem(), line)
+			}
+			out = append(out, Stmt{Kind: StmtChanSend, Target: chExpr, Expr: valExpr, Line: line})
 
 		case *syntax.CallStmt:
 			kind := StmtDefer
@@ -1037,6 +1059,8 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 			return Expr{Kind: ExprAddr, Type: tid, Args: []Expr{fb.lowerExpr(x.X)}, Line: line}
 		case syntax.Mul: // *p
 			return Expr{Kind: ExprDeref, Type: tid, Args: []Expr{fb.lowerExpr(x.X)}, Line: line}
+		case syntax.Recv: // <-ch
+			return Expr{Kind: ExprChanRecv, Type: tid, Args: []Expr{fb.lowerExpr(x.X)}, Line: line}
 		default:
 			return Expr{
 				Kind: ExprUnary,
@@ -1145,6 +1169,9 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 				case "delete":
 					args := fb.lowerExprs(x.ArgList)
 					return Expr{Kind: ExprDelete, Type: tid, Args: args, Line: line}
+				case "close":
+					args := fb.lowerExprs(x.ArgList)
+					return Expr{Kind: ExprClose, Type: tid, Args: args, Line: line}
 				case "panic":
 					return Expr{Kind: ExprExtCall, Type: tid, ExtSym: fb.b.pkg.Intern("__llgo2_panic_nil"), Line: line}
 				}

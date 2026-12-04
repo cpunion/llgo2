@@ -281,9 +281,20 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 			// Open-coded LIFO defer for M2 (executed in reverse order before every return).
 			mb.defers = append(mb.defers, s.Expr)
 
-		case hir.StmtGo:
+		case hir.StmtChanSend:
+			ch := mb.lowerExpr(&s.Target)
 			val := mb.lowerExpr(&s.Expr)
-			mb.curMem = mb.fn.Emit(mb.curBlock, OpGoSpawn, 0, 0, "", 0, s.Line, val, mb.curMem)
+			elemSz := int64(8)
+			if int(s.Target.Type) < len(mb.pkg.Types) {
+				elemSz = mb.typeSize(mb.pkg.Types[s.Target.Type].Elem)
+				if elemSz <= 0 {
+					elemSz = 8
+				}
+			}
+			mb.curMem = mb.fn.Emit(mb.curBlock, OpChanSend, 0, elemSz, "", 0, s.Line, ch, val, mb.curMem)
+
+		case hir.StmtGo:
+			mb.lowerGoStmt(&s.Expr, s.Line)
 		}
 	}
 }
@@ -448,6 +459,22 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		x := mb.lowerExpr(&e.Args[0])
 		return mb.fn.Emit(mb.curBlock, OpSliceCap, e.Type, 0, "", 0, e.Line, x)
 	case hir.ExprMake:
+		if mb.typeKind(e.Type) == hir.TypeChan {
+			elemTid := mb.pkg.Types[e.Type].Elem
+			elemSz := mb.typeSize(elemTid)
+			if elemSz <= 0 {
+				elemSz = 8
+			}
+			var capVal ValueID
+			if len(e.Args) >= 1 {
+				capVal = mb.lowerExpr(&e.Args[0])
+			} else {
+				capVal = mb.fn.Emit(mb.curBlock, OpConstInt, 0, 0, "", 0, e.Line)
+			}
+			res := mb.fn.Emit(mb.curBlock, OpChanMake, e.Type, elemSz, "", 0, e.Line, capVal, mb.curMem)
+			mb.curMem = res
+			return res
+		}
 		if mb.typeKind(e.Type) == hir.TypeMap {
 			valTid := mb.pkg.Types[e.Type].Elem
 			valSz := mb.typeSize(valTid)
@@ -559,6 +586,31 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		res := mb.fn.Emit(mb.curBlock, OpMapGet, e.Type, 1, "", 0, e.Line, m, k, mb.curMem)
 		mb.curMem = res
 		return res
+	case hir.ExprChanRecv:
+		ch := mb.lowerExpr(&e.Args[0])
+		elemSz := mb.typeSize(e.Type)
+		if elemSz <= 0 {
+			elemSz = 8
+		}
+		res := mb.fn.Emit(mb.curBlock, OpChanRecv, e.Type, elemSz, "", 0, e.Line, ch, mb.curMem)
+		mb.curMem = res
+		return res
+	case hir.ExprChanRecvOk:
+		ch := mb.lowerExpr(&e.Args[0])
+		elemSz := int64(8)
+		if int(e.Type) < len(mb.pkg.Types) && len(mb.pkg.Types[e.Type].Fields) >= 1 {
+			elemSz = mb.typeSize(mb.pkg.Types[e.Type].Fields[0].Type)
+			if elemSz <= 0 {
+				elemSz = 8
+			}
+		}
+		res := mb.fn.Emit(mb.curBlock, OpChanRecv, e.Type, elemSz, "ok", 0, e.Line, ch, mb.curMem)
+		mb.curMem = res
+		return res
+	case hir.ExprClose:
+		ch := mb.lowerExpr(&e.Args[0])
+		mb.curMem = mb.fn.Emit(mb.curBlock, OpChanClose, 0, 0, "", 0, e.Line, ch, mb.curMem)
+		return mb.curMem
 	case hir.ExprBinary:
 		// Short-circuit && and ||.
 		if e.Op == hir.BinLogAnd || e.Op == hir.BinLogOr {
@@ -679,6 +731,66 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		return mb.curMem
 	default:
 		return mb.fn.Emit(mb.curBlock, OpConstInt, e.Type, 0, "", 0, e.Line)
+	}
+}
+
+func (mb *mirBuilder) lowerGoStmt(call *hir.Expr, line uint32) {
+	// Go spec: evaluate goroutine arguments synchronously in the caller BEFORE spawning.
+	switch call.Kind {
+	case hir.ExprCall, hir.ExprExtCall:
+		args := make([]ValueID, 0, len(call.Args)+1)
+		for i := range call.Args {
+			args = append(args, mb.lowerExpr(&call.Args[i]))
+		}
+		args = append(args, mb.curMem)
+		var sym string
+		if call.Kind == hir.ExprExtCall {
+			sym = mb.pkg.Str(call.ExtSym)
+		} else if int(call.FuncRef) < len(mb.pkg.Funcs) {
+			callee := &mb.pkg.Funcs[call.FuncRef]
+			if callee.Sym != 0 {
+				sym = mb.pkg.Str(callee.Sym)
+			} else {
+				sym = mb.pkg.Str(callee.Name)
+			}
+		}
+		mb.curMem = mb.fn.Emit(mb.curBlock, OpGoSpawn, 0, 0, sym, 0, line, args...)
+	case hir.ExprCallClosure:
+		// Support `go func(...) { ... }(args...)` directly by spawning the synthesized closure func with its envPtr!
+		if len(call.Args) >= 1 && call.Args[0].Kind == hir.ExprClosure {
+			cl := &call.Args[0]
+			var envPtr ValueID
+			if len(cl.Args) > 0 {
+				envStructTid := hir.TypeID(cl.FieldIdx)
+				envSz := mb.typeSize(envStructTid)
+				if envSz <= 0 {
+					envSz = int64(len(cl.Args)) * 8
+				}
+				envPtr = mb.fn.Emit(mb.curBlock, OpHeapAlloc, envStructTid, envSz, ".env", FlagEscapes, line, mb.curMem)
+				mb.curMem = envPtr
+				for i := range cl.Args {
+					fptr := mb.fn.Emit(mb.curBlock, OpFieldAddr, envStructTid, int64(i), "", 0, line, envPtr)
+					cv := mb.lowerExpr(&cl.Args[i])
+					mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, line, fptr, cv, mb.curMem)
+				}
+			} else {
+				envPtr = mb.fn.Emit(mb.curBlock, OpConstNil, 0, 0, "", 0, line)
+			}
+			args := make([]ValueID, 0, len(call.Args)+1)
+			args = append(args, envPtr)
+			for i := 1; i < len(call.Args); i++ {
+				args = append(args, mb.lowerExpr(&call.Args[i]))
+			}
+			args = append(args, mb.curMem)
+			fnSym := mb.pkg.Str(mb.pkg.Funcs[cl.FuncRef].Sym)
+			mb.curMem = mb.fn.Emit(mb.curBlock, OpGoSpawn, 0, 0, fnSym, 0, line, args...)
+			return
+		}
+		val := mb.lowerExpr(call)
+		mb.curMem = mb.fn.Emit(mb.curBlock, OpGoSpawn, 0, 0, "", 0, line, val, mb.curMem)
+	default:
+		val := mb.lowerExpr(call)
+		mb.curMem = mb.fn.Emit(mb.curBlock, OpGoSpawn, 0, 0, "", 0, line, val, mb.curMem)
 	}
 }
 

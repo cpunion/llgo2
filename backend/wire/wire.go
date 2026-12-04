@@ -13,8 +13,8 @@ import (
 
 // Magic and Version identify the Low-MIR wire format consumed by cshim.cpp.
 const (
-	Magic   = "LL2MIR\x00\x03"
-	Version = uint32(3)
+	Magic   = "LL2MIR\x00\x04"
+	Version = uint32(4)
 )
 
 // Encode serializes unit into a flat, little-endian binary buffer optimized
@@ -28,19 +28,34 @@ func Encode(unit *backend.Unit) []byte {
 	writeU32(&w, uint32(unit.Target.PointerSize))
 	writeU32(&w, uint32(unit.Target.GoWordSize))
 	writeStr(&w, unit.EntryMain)
+	if unit.EntryMainIsCoro {
+		w.WriteByte(1)
+	} else {
+		w.WriteByte(0)
+	}
 	writeU32(&w, uint32(len(unit.InitSyms)))
 	for _, s := range unit.InitSyms {
 		writeStr(&w, s)
 	}
 
-	// 1. Type table (including struct field layouts).
+	// 1. Type table (including struct field layouts + exact GC ptrdata/bitmap).
 	writeU32(&w, uint32(len(unit.Types)))
-	for _, td := range unit.Types {
+	for i, td := range unit.Types {
 		w.WriteByte(byte(td.Kind))
 		writeI64(&w, td.Size)
 		writeI64(&w, td.Align)
 		writeU32(&w, uint32(td.Elem))
 		writeI64(&w, td.Len)
+		var ptrData int64
+		var bitmap uint64
+		if i < len(unit.TypeGC) {
+			ptrData = unit.TypeGC[i].PtrData
+			bitmap = unit.TypeGC[i].Bitmap
+		} else {
+			ptrData = td.PtrBytes
+		}
+		writeI64(&w, ptrData)
+		writeI64(&w, int64(bitmap))
 		writeU32(&w, uint32(len(td.Fields)))
 		for _, f := range td.Fields {
 			writeU32(&w, uint32(f.Type))

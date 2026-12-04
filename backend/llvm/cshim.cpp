@@ -128,6 +128,12 @@ enum MirOp : uint16_t {
     OpMapSet = 62,
     OpMapDelete = 63,
     OpMapLen = 64,
+    OpChanMake = 65,
+    OpChanSend = 66,
+    OpChanRecv = 67,
+    OpChanClose = 68,
+    OpChanTrySend = 69,
+    OpChanTryRecv = 70,
 };
 
 enum MirFlags : uint32_t {
@@ -205,6 +211,8 @@ struct WireType {
     int64_t align = 1;
     uint32_t elem = 0;
     int64_t length = 0;
+    int64_t ptr_data = 0;
+    uint64_t bitmap = 0;
     std::vector<WireField> fields;
 };
 
@@ -416,10 +424,25 @@ struct UnitLowering {
         if (sym == "__llgo2_rt_init" || sym == "__llgo2_enter_c" ||
             sym == "__llgo2_exit_c" || sym == "__llgo2_yield" ||
             sym == "__llgo2_println_space" || sym == "__llgo2_println_nl" ||
-            sym == "__llgo2_panic_nil") {
+            sym == "__llgo2_panic_nil" || sym == "__llgo2_coro_requeue_self" ||
+            sym == "__llgo2_sched_run" || sym == "__llgo2_gc_collect") {
             ft = llvm::FunctionType::get(voidTy, false);
         } else if (sym == "__llgo2_alloc") {
             ft = llvm::FunctionType::get(ptrTy, {i64Ty}, false);
+        } else if (sym == "__llgo2_alloc_gc") {
+            ft = llvm::FunctionType::get(ptrTy, {i64Ty, i64Ty, i64Ty}, false);
+        } else if (sym == "__llgo2_gc_register_global") {
+            ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty, i64Ty}, false);
+        } else if (sym == "__llgo2_coro_spawn") {
+            ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
+        } else if (sym == "__llgo2_chan_make") {
+            ft = llvm::FunctionType::get(ptrTy, {i64Ty, i64Ty, i64Ty}, false);
+        } else if (sym == "__llgo2_chan_try_send") {
+            ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy}, false);
+        } else if (sym == "__llgo2_chan_try_recv") {
+            ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy, ptrTy}, false);
+        } else if (sym == "__llgo2_chan_close") {
+            ft = llvm::FunctionType::get(voidTy, {ptrTy}, false);
         } else if (sym == "__llgo2_str_concat") {
             ft = llvm::FunctionType::get(stringStructTy(), {ptrTy, i64Ty, ptrTy, i64Ty}, false);
         } else if (sym == "__llgo2_str_eq") {
@@ -567,12 +590,12 @@ int llgo2_compile_unit(llgo2_session* sess,
     std::memset(out, 0, sizeof(*out));
 
     WireReader r{mir_buf, mir_len, 0, true};
-    if (mir_len < 12 || std::memcmp(mir_buf, "LL2MIR\x00\x03", 8) != 0) {
+    if (mir_len < 12 || std::memcmp(mir_buf, "LL2MIR\x00\x04", 8) != 0) {
         set_err(err_out, "llgo2_compile_unit: invalid Low-MIR wire magic");
         return -1;
     }
     r.pos = 8;
-    if (r.u32() != 3) {
+    if (r.u32() != 4) {
         set_err(err_out, "llgo2_compile_unit: unsupported wire version");
         return -1;
     }
@@ -581,6 +604,7 @@ int llgo2_compile_unit(llgo2_session* sess,
     uint32_t ptr_size = r.u32();
     uint32_t word_size = r.u32();
     std::string entry_main = r.str();
+    bool entry_main_is_coro = r.u8() != 0;
     uint32_t n_inits = r.u32();
     std::vector<std::string> init_syms(n_inits);
     for (uint32_t i = 0; i < n_inits; i++) init_syms[i] = r.str();
@@ -591,7 +615,7 @@ int llgo2_compile_unit(llgo2_session* sess,
 
     UnitLowering ul{sess->ctx, mod, ptr_size, word_size};
 
-    // 1. Decode types.
+    // 1. Decode types (including exact GC ptrdata + bitmap).
     uint32_t n_types = r.u32();
     ul.types.resize(n_types);
     for (uint32_t i = 0; i < n_types; i++) {
@@ -600,6 +624,8 @@ int llgo2_compile_unit(llgo2_session* sess,
         ul.types[i].align = r.i64();
         ul.types[i].elem = r.u32();
         ul.types[i].length = r.i64();
+        ul.types[i].ptr_data = r.i64();
+        ul.types[i].bitmap = static_cast<uint64_t>(r.i64());
         uint32_t nf = r.u32();
         ul.types[i].fields.resize(nf);
         for (uint32_t j = 0; j < nf; j++) {
@@ -608,7 +634,13 @@ int llgo2_compile_unit(llgo2_session* sess,
         }
     }
 
-    // 2. Decode & declare globals.
+    // 2. Decode & declare globals (recording pointer-containing globals for exact GC root registration).
+    struct GlobalRootInfo {
+        llvm::GlobalVariable* gv;
+        int64_t ptr_data;
+        uint64_t bitmap;
+    };
+    std::vector<GlobalRootInfo> gc_global_roots;
     uint32_t n_globals = r.u32();
     for (uint32_t i = 0; i < n_globals; i++) {
         std::string gsym = r.str();
@@ -619,6 +651,9 @@ int llgo2_compile_unit(llgo2_session* sess,
         auto* gv = new llvm::GlobalVariable(
             mod, gty, false, llvm::GlobalValue::ExternalLinkage, init, gsym);
         ul.globals_by_sym[gsym] = gv;
+        if (!is_ext && gtid < ul.types.size() && ul.types[gtid].ptr_data > 0) {
+            gc_global_roots.push_back({gv, ul.types[gtid].ptr_data, ul.types[gtid].bitmap});
+        }
     }
 
     // 3. Decode & declare functions.
@@ -822,8 +857,19 @@ int llgo2_compile_unit(llgo2_session* sess,
                         break;
                     }
                     case OpHeapAlloc: {
-                        auto* allocFn = ul.getOrDeclareRuntime("__llgo2_alloc");
-                        llvals[vid] = builder.CreateCall(allocFn, {llvm::ConstantInt::get(llvm::Type::getInt64Ty(sess->ctx), wv.aux_int)});
+                        auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+                        int64_t ptrData = 0;
+                        uint64_t bitmap = 0;
+                        if (wv.type < ul.types.size()) {
+                            ptrData = ul.types[wv.type].ptr_data;
+                            bitmap = ul.types[wv.type].bitmap;
+                        }
+                        auto* allocFn = ul.getOrDeclareRuntime("__llgo2_alloc_gc");
+                        llvals[vid] = builder.CreateCall(allocFn, {
+                            llvm::ConstantInt::get(i64Ty, wv.aux_int > 0 ? wv.aux_int : 8),
+                            llvm::ConstantInt::get(i64Ty, ptrData),
+                            llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(bitmap)),
+                        });
                         break;
                     }
                     case OpGlobalAddr: {
@@ -860,7 +906,8 @@ int llgo2_compile_unit(llgo2_session* sess,
                         }
                         break;
                     }
-                    case OpStore: {
+                    case OpStore:
+                    case OpWriteBarrier: {
                         llvm::Value* ptr = llvals[arg_of(wv, 0)];
                         uint32_t val_id = arg_of(wv, 1);
                         llvm::Value* val = llvals[val_id];
@@ -1282,6 +1329,41 @@ int llgo2_compile_unit(llgo2_session* sess,
                         llvals[vid] = ul.coerceValue(builder, n, lty, false);
                         break;
                     }
+                    case OpChanMake: {
+                        auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+                        llvm::Value* capV = ul.coerceValue(builder, llvals[arg_of(wv, 0)], i64Ty, false);
+                        int64_t elemHasPtr = 0;
+                        if (wv.type < ul.types.size()) {
+                            uint32_t etid = ul.types[wv.type].elem;
+                            if (etid < ul.types.size() && ul.types[etid].ptr_data > 0) {
+                                elemHasPtr = 1;
+                            }
+                        }
+                        llvals[vid] = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_chan_make"), {
+                            llvm::ConstantInt::get(i64Ty, wv.aux_int > 0 ? wv.aux_int : 8),
+                            capV,
+                            llvm::ConstantInt::get(i64Ty, elemHasPtr),
+                        });
+                        break;
+                    }
+                    case OpChanTrySend: {
+                        llvm::Value* ch = llvals[arg_of(wv, 0)];
+                        llvm::Value* valPtr = llvals[arg_of(wv, 1)];
+                        llvals[vid] = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_chan_try_send"), {ch, valPtr});
+                        break;
+                    }
+                    case OpChanTryRecv: {
+                        llvm::Value* ch = llvals[arg_of(wv, 0)];
+                        llvm::Value* outValPtr = llvals[arg_of(wv, 1)];
+                        llvm::Value* outOkPtr = llvals[arg_of(wv, 2)];
+                        llvals[vid] = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_chan_try_recv"), {ch, outValPtr, outOkPtr});
+                        break;
+                    }
+                    case OpChanClose: {
+                        llvm::Value* ch = llvals[arg_of(wv, 0)];
+                        builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_chan_close"), {ch});
+                        break;
+                    }
                     case OpAdd: case OpSub: case OpMul: case OpDiv: case OpRem:
                     case OpBitAnd: case OpBitOr: case OpBitXor: case OpShl: case OpShr: {
                         uint32_t lid = arg_of(wv, 0), rid = arg_of(wv, 1);
@@ -1435,6 +1517,12 @@ int llgo2_compile_unit(llgo2_session* sess,
                             llvm::Value* sv = llvals[arg_of(wv, 0)];
                             cargs.push_back(builder.CreateExtractValue(sv, {0}));
                             cargs.push_back(builder.CreateExtractValue(sv, {1}));
+                        } else if (wv.aux_sym == "__llgo2_coro_spawn" && n_call_args == 2) {
+                            llvm::Value* cl = llvals[arg_of(wv, 0)];
+                            llvm::Value* fnPtr = cl->getType()->isStructTy()
+                                ? builder.CreateExtractValue(cl, {0}) : cl;
+                            cargs.push_back(fnPtr);
+                            cargs.push_back(llvals[arg_of(wv, 1)]);
                         } else {
                             auto* fty = callee->getFunctionType();
                             for (uint16_t k = 0; k < n_call_args && (fty->isVarArg() || k < fty->getNumParams()); k++) {
@@ -1514,6 +1602,14 @@ int llgo2_compile_unit(llgo2_session* sess,
         auto* entryBB = llvm::BasicBlock::Create(sess->ctx, "entry", cMain);
         llvm::IRBuilder<> mb(entryBB);
         mb.CreateCall(ul.getOrDeclareRuntime("__llgo2_rt_init"));
+        auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+        for (const auto& gr : gc_global_roots) {
+            mb.CreateCall(ul.getOrDeclareRuntime("__llgo2_gc_register_global"), {
+                gr.gv,
+                llvm::ConstantInt::get(i64Ty, gr.ptr_data),
+                llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(gr.bitmap)),
+            });
+        }
         for (const auto& isym : init_syms) {
             llvm::Function* initFn = nullptr;
             if (auto it = ul.funcs_by_sym.find(isym); it != ul.funcs_by_sym.end()) {
@@ -1535,6 +1631,9 @@ int llgo2_compile_unit(llgo2_session* sess,
                 llvm::Function::ExternalLinkage, entry_main, &mod);
         }
         mb.CreateCall(goMain);
+        if (entry_main_is_coro) {
+            mb.CreateCall(ul.getOrDeclareRuntime("__llgo2_sched_run"));
+        }
         mb.CreateRet(llvm::ConstantInt::get(i32Ty, 0));
     }
 
