@@ -65,16 +65,24 @@ const (
 	OpShl
 	OpShr
 	OpNeg
+	OpNot
 	OpConvert // Numeric / pointer / bool type conversion
 
 	// Memory & allocation (all carry an explicit Mem token as last arg and produce/thread Mem).
-	OpAlloc        // Stack or heap allocation (Flags: FlagNoScan, FlagEscapes)
+	OpAlloc        // Stack allocation (Flags: FlagNoScan, FlagEscapes)
+	OpHeapAlloc    // Heap allocation of AuxInt bytes via runtime allocator (ptr, mem)
+	OpGlobalAddr   // Address of package-level global variable (AuxSym = symbol)
+	OpFieldAddr    // Address of struct field (arg0=structPtr, AuxInt=fieldIdx)
+	OpFieldExtract // Extract field from struct value (arg0=structVal, AuxInt=fieldIdx)
 	OpLoad         // Load(ptr, mem)
 	OpStore        // Store(ptr, val, mem) -> mem
 	OpWriteBarrier // Hybrid WB(dst, val, mem) -> mem
 
 	// High-MIR Go semantic operations.
-	OpSliceIndex    // Bounds-checked slice/array index preserving original index width
+	OpSliceIndex    // Bounds-checked slice/array/string index preserving original index width
+	OpStringLen     // Extract length of Go string
+	OpStringConcat  // Concatenate two Go strings (a, b, mem)
+	OpStringEq      // Compare two Go strings for equality (a, b, mem)
 	OpNilCheck      // Explicit nil check (Flags: FlagRecvNilCheck)
 	OpMakeInterface // Box concrete value into interface
 	OpIfaceInvoke   // Dynamic interface method invocation
@@ -120,12 +128,20 @@ func (o Op) String() string {
 		OpShl:           "shl",
 		OpShr:           "shr",
 		OpNeg:           "neg",
+		OpNot:           "not",
 		OpConvert:       "convert",
 		OpAlloc:         "alloc",
+		OpHeapAlloc:     "heap.alloc",
+		OpGlobalAddr:    "global.addr",
+		OpFieldAddr:     "field.addr",
+		OpFieldExtract:  "field.extract",
 		OpLoad:          "load",
 		OpStore:         "store",
 		OpWriteBarrier:  "wb",
 		OpSliceIndex:    "go.slice_index",
+		OpStringLen:     "go.str_len",
+		OpStringConcat:  "go.str_concat",
+		OpStringEq:      "go.str_eq",
 		OpNilCheck:      "go.nil_check",
 		OpMakeInterface: "go.make_iface",
 		OpIfaceInvoke:   "go.iface_invoke",
@@ -147,7 +163,8 @@ func (o Op) String() string {
 // RequiresMem reports whether an op must carry a valid memory token as its last argument.
 func (o Op) RequiresMem() bool {
 	switch o {
-	case OpAlloc, OpLoad, OpStore, OpWriteBarrier,
+	case OpAlloc, OpHeapAlloc, OpLoad, OpStore, OpWriteBarrier,
+		OpStringConcat, OpStringEq,
 		OpIfaceInvoke, OpDeferPush, OpDeferRun, OpGoSpawn,
 		OpCall, OpForeignCall, OpIntrinsic, OpPreemptCheck, OpCoroSuspend:
 		return true
@@ -159,7 +176,8 @@ func (o Op) RequiresMem() bool {
 // ProducesMem reports whether an op produces a new memory state token.
 func (o Op) ProducesMem() bool {
 	switch o {
-	case OpInitMem, OpAlloc, OpStore, OpWriteBarrier,
+	case OpInitMem, OpAlloc, OpHeapAlloc, OpStore, OpWriteBarrier,
+		OpStringConcat, OpStringEq,
 		OpIfaceInvoke, OpDeferPush, OpDeferRun, OpGoSpawn,
 		OpCall, OpForeignCall, OpIntrinsic, OpPreemptCheck, OpCoroSuspend:
 		return true

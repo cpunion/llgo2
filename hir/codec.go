@@ -9,16 +9,6 @@ import (
 	"github.com/xgo-dev/llgo2/directive"
 )
 
-// Section offsets in the .llgounified binary header.
-// Layout:
-//
-//	[0..8)   Magic ("LL2HIR\x00\x01")
-//	[8..12)  FormatVersion (uint32)
-//	[12..44) Section directory: 4 sections x (offset uint32, length uint32)
-//	         Sec 0: Metadata + String Table
-//	         Sec 1: Type Table
-//	         Sec 2: Function Summary Table (with BodyOffset/BodyLen into Sec 3)
-//	         Sec 3: Lazy HIR Function Body Pool (individually decodable at O(1))
 const (
 	numSections    = 4
 	headerByteSize = 8 + 4 + numSections*8
@@ -26,7 +16,7 @@ const (
 
 // Encode serializes p into the .llgounified indexed binary format.
 func Encode(p *Package) ([]byte, error) {
-	// First encode Sec 3 (individual lazy bodies) so we can populate exact BodyOffset/BodyLen in Sec 2.
+	// Sec 3: Lazy individual function bodies.
 	var sec3 bytes.Buffer
 	offsets := make([]uint32, len(p.Funcs))
 	lengths := make([]uint32, len(p.Funcs))
@@ -42,7 +32,7 @@ func Encode(p *Package) ([]byte, error) {
 		lengths[i] = uint32(sec3.Len()) - start
 	}
 
-	// Sec 0: Package metadata + string table.
+	// Sec 0: Package metadata + imports + LLGoFiles + string table.
 	var sec0 bytes.Buffer
 	writeStr(&sec0, p.Path)
 	writeStr(&sec0, p.Name)
@@ -51,12 +41,27 @@ func Encode(p *Package) ([]byte, error) {
 	writeStr(&sec0, p.ActionID)
 	sec0.WriteByte(byte(p.PkgKind))
 	writeStr(&sec0, p.PkgArg)
+	writeBool(&sec0, p.HasInit)
+	writeUvarint(&sec0, uint64(len(p.Imports)))
+	for _, imp := range p.Imports {
+		writeStr(&sec0, imp)
+	}
+	if p.LLGoFiles != nil {
+		writeBool(&sec0, true)
+		writeStr(&sec0, p.LLGoFiles.CFlags)
+		writeUvarint(&sec0, uint64(len(p.LLGoFiles.Files)))
+		for _, f := range p.LLGoFiles.Files {
+			writeStr(&sec0, f)
+		}
+	} else {
+		writeBool(&sec0, false)
+	}
 	writeUvarint(&sec0, uint64(len(p.Strings)))
 	for _, s := range p.Strings {
 		writeStr(&sec0, s)
 	}
 
-	// Sec 1: Type table.
+	// Sec 1: Type table + Globals + External decls.
 	var sec1 bytes.Buffer
 	writeUvarint(&sec1, uint64(len(p.Types)))
 	for _, td := range p.Types {
@@ -69,6 +74,37 @@ func Encode(p *Package) ([]byte, error) {
 		sec1.WriteByte(byte(td.CallConv))
 		writeUvarint(&sec1, uint64(td.Elem))
 		writeVarint(&sec1, td.Len)
+		writeUvarint(&sec1, uint64(len(td.Fields)))
+		for _, f := range td.Fields {
+			writeUvarint(&sec1, uint64(f.Name))
+			writeUvarint(&sec1, uint64(f.Type))
+			writeVarint(&sec1, f.Offset)
+		}
+	}
+	writeUvarint(&sec1, uint64(len(p.Globals)))
+	for _, g := range p.Globals {
+		writeUvarint(&sec1, uint64(g.ID))
+		writeUvarint(&sec1, uint64(g.Name))
+		writeUvarint(&sec1, uint64(g.Sym))
+		writeUvarint(&sec1, uint64(g.Type))
+		writeBool(&sec1, g.Extern)
+		sec1.WriteByte(byte(g.Locality))
+	}
+	writeUvarint(&sec1, uint64(len(p.Externals)))
+	for _, ex := range p.Externals {
+		writeUvarint(&sec1, uint64(ex.Sym))
+		writeBool(&sec1, ex.IsGlobal)
+		writeUvarint(&sec1, uint64(ex.GlobalType))
+		sec1.WriteByte(byte(ex.LinkNamespace))
+		writeUvarint(&sec1, uint64(ex.Flags))
+		writeUvarint(&sec1, uint64(len(ex.ParamTypes)))
+		for _, pt := range ex.ParamTypes {
+			writeUvarint(&sec1, uint64(pt))
+		}
+		writeUvarint(&sec1, uint64(len(ex.ResultTypes)))
+		for _, rt := range ex.ResultTypes {
+			writeUvarint(&sec1, uint64(rt))
+		}
 	}
 
 	// Sec 2: Interproc Function Summary table.
@@ -77,6 +113,7 @@ func Encode(p *Package) ([]byte, error) {
 	for i, fn := range p.Funcs {
 		writeUvarint(&sec2, uint64(fn.ID))
 		writeUvarint(&sec2, uint64(fn.Name))
+		writeUvarint(&sec2, uint64(fn.Sym))
 		writeUvarint(&sec2, uint64(fn.SigType))
 		writeUvarint(&sec2, uint64(len(fn.ParamNames)))
 		for _, pn := range fn.ParamNames {
@@ -129,9 +166,7 @@ type Reader struct {
 	sec3Data []byte
 }
 
-// Open decodes only Sections 0, 1, and 2 (metadata, types, and interproc
-// function summaries), leaving Section 3 bodies undecoded on disk/memory until
-// DecodeBody is called.
+// Open decodes only Sections 0, 1, and 2, leaving Section 3 bodies undecoded.
 func Open(data []byte) (*Reader, error) {
 	if len(data) < headerByteSize {
 		return nil, fmt.Errorf("hir: truncated container (%d bytes)", len(data))
@@ -165,6 +200,23 @@ func Open(data []byte) (*Reader, error) {
 	pkg.ActionID = r0.readStr()
 	pkg.PkgKind = directive.PackageKind(r0.readByte())
 	pkg.PkgArg = r0.readStr()
+	pkg.HasInit = r0.readBool()
+	nImp := int(r0.readUvarint())
+	if nImp > 0 {
+		pkg.Imports = make([]string, nImp)
+		for i := 0; i < nImp; i++ {
+			pkg.Imports[i] = r0.readStr()
+		}
+	}
+	if r0.readBool() {
+		fs := &directive.FilesSpec{CFlags: r0.readStr()}
+		nf := int(r0.readUvarint())
+		fs.Files = make([]string, nf)
+		for i := 0; i < nf; i++ {
+			fs.Files[i] = r0.readStr()
+		}
+		pkg.LLGoFiles = fs
+	}
 	nStr := int(r0.readUvarint())
 	pkg.Strings = make([]string, nStr)
 	for i := 0; i < nStr; i++ {
@@ -179,7 +231,7 @@ func Open(data []byte) (*Reader, error) {
 	nTypes := int(r1.readUvarint())
 	pkg.Types = make([]TypeDesc, nTypes)
 	for i := 0; i < nTypes; i++ {
-		pkg.Types[i] = TypeDesc{
+		td := TypeDesc{
 			Kind:        TypeKind(r1.readByte()),
 			Name:        StrID(r1.readUvarint()),
 			Size:        r1.readVarint(),
@@ -189,6 +241,60 @@ func Open(data []byte) (*Reader, error) {
 			CallConv:    directive.CallConv(r1.readByte()),
 			Elem:        TypeID(r1.readUvarint()),
 			Len:         r1.readVarint(),
+		}
+		nf := int(r1.readUvarint())
+		if nf > 0 {
+			td.Fields = make([]FieldDesc, nf)
+			for j := 0; j < nf; j++ {
+				td.Fields[j] = FieldDesc{
+					Name:   StrID(r1.readUvarint()),
+					Type:   TypeID(r1.readUvarint()),
+					Offset: r1.readVarint(),
+				}
+			}
+		}
+		pkg.Types[i] = td
+	}
+	nGlobals := int(r1.readUvarint())
+	if nGlobals > 0 {
+		pkg.Globals = make([]GlobalDesc, nGlobals)
+		for i := 0; i < nGlobals; i++ {
+			pkg.Globals[i] = GlobalDesc{
+				ID:       GlobalID(r1.readUvarint()),
+				Name:     StrID(r1.readUvarint()),
+				Sym:      StrID(r1.readUvarint()),
+				Type:     TypeID(r1.readUvarint()),
+				Extern:   r1.readBool(),
+				Locality: directive.Locality(r1.readByte()),
+			}
+		}
+	}
+	nExt := int(r1.readUvarint())
+	if nExt > 0 {
+		pkg.Externals = make([]ExternalDecl, nExt)
+		for i := 0; i < nExt; i++ {
+			ex := ExternalDecl{
+				Sym:           StrID(r1.readUvarint()),
+				IsGlobal:      r1.readBool(),
+				GlobalType:    TypeID(r1.readUvarint()),
+				LinkNamespace: directive.LinkNamespace(r1.readByte()),
+				Flags:         SummaryFlags(r1.readUvarint()),
+			}
+			npt := int(r1.readUvarint())
+			if npt > 0 {
+				ex.ParamTypes = make([]TypeID, npt)
+				for j := 0; j < npt; j++ {
+					ex.ParamTypes[j] = TypeID(r1.readUvarint())
+				}
+			}
+			nrt := int(r1.readUvarint())
+			if nrt > 0 {
+				ex.ResultTypes = make([]TypeID, nrt)
+				for j := 0; j < nrt; j++ {
+					ex.ResultTypes[j] = TypeID(r1.readUvarint())
+				}
+			}
+			pkg.Externals[i] = ex
 		}
 	}
 	if r1.err != nil {
@@ -203,6 +309,7 @@ func Open(data []byte) (*Reader, error) {
 		var fn FuncSummary
 		fn.ID = FuncID(r2.readUvarint())
 		fn.Name = StrID(r2.readUvarint())
+		fn.Sym = StrID(r2.readUvarint())
 		fn.SigType = TypeID(r2.readUvarint())
 		nPN := int(r2.readUvarint())
 		fn.ParamNames = make([]StrID, nPN)
@@ -236,8 +343,7 @@ func Open(data []byte) (*Reader, error) {
 	return &Reader{Pkg: pkg, sec3Data: secs[3]}, nil
 }
 
-// DecodeBody lazily decodes ONLY the single function body identified by id in
-// O(1) seek time from Section 3.
+// DecodeBody lazily decodes ONLY the single function body identified by id in O(1).
 func (r *Reader) DecodeBody(id FuncID) (*FuncBody, error) {
 	if cached, ok := r.Pkg.Bodies[id]; ok {
 		return cached, nil
@@ -294,6 +400,7 @@ func encodeStmts(w *bytes.Buffer, stmts []Stmt) {
 		s := &stmts[i]
 		w.WriteByte(byte(s.Kind))
 		writeVarint(w, int64(s.LocalIdx))
+		encodeExpr(w, &s.Target)
 		encodeExpr(w, &s.Expr)
 		encodeExpr(w, &s.Cond)
 		encodeStmts(w, s.Body)
@@ -313,6 +420,7 @@ func decodeStmts(r *byteReader) []Stmt {
 		out[i] = Stmt{
 			Kind:     StmtKind(r.readByte()),
 			LocalIdx: int32(r.readVarint()),
+			Target:   decodeExpr(r),
 			Expr:     decodeExpr(r),
 			Cond:     decodeExpr(r),
 			Body:     decodeStmts(r),
@@ -336,12 +444,18 @@ func encodeExpr(w *bytes.Buffer, e *Expr) {
 	writeBool(w, e.BoolVal)
 	writeUvarint(w, uint64(e.StrVal))
 	writeVarint(w, int64(e.LocalIdx))
+	writeVarint(w, int64(e.FieldIdx))
 	writeUvarint(w, uint64(e.FuncRef))
+	writeUvarint(w, uint64(e.ExtSym))
 	writeUvarint(w, uint64(e.Builtin))
 	writeUvarint(w, uint64(e.Line))
 	writeUvarint(w, uint64(len(e.Args)))
 	for i := range e.Args {
 		encodeExpr(w, &e.Args[i])
+	}
+	writeUvarint(w, uint64(len(e.FieldInits)))
+	for _, fi := range e.FieldInits {
+		writeVarint(w, int64(fi))
 	}
 }
 
@@ -359,7 +473,9 @@ func decodeExpr(r *byteReader) Expr {
 		BoolVal:  r.readBool(),
 		StrVal:   StrID(r.readUvarint()),
 		LocalIdx: int32(r.readVarint()),
+		FieldIdx: int32(r.readVarint()),
 		FuncRef:  FuncID(r.readUvarint()),
+		ExtSym:   StrID(r.readUvarint()),
 		Builtin:  directive.BuiltinOp(r.readUvarint()),
 		Line:     uint32(r.readUvarint()),
 	}
@@ -368,6 +484,13 @@ func decodeExpr(r *byteReader) Expr {
 		e.Args = make([]Expr, nArgs)
 		for i := 0; i < nArgs; i++ {
 			e.Args[i] = decodeExpr(r)
+		}
+	}
+	nFI := int(r.readUvarint())
+	if nFI > 0 {
+		e.FieldInits = make([]int32, nFI)
+		for i := 0; i < nFI; i++ {
+			e.FieldInits[i] = int32(r.readVarint())
 		}
 	}
 	return e

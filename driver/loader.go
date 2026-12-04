@@ -1,0 +1,320 @@
+package driver
+
+import (
+	"bufio"
+	"fmt"
+	"go/build/constraint"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/xgo-dev/llgo2/frontend"
+	"github.com/xgo-dev/llgo2/internal/gofront/syntax"
+	"github.com/xgo-dev/llgo2/target"
+)
+
+// ModuleInfo holds parsed metadata from a user go.mod file.
+type ModuleInfo struct {
+	RootDir   string
+	Module    string
+	GoVersion string // Normalized "go1.xx", e.g. "go1.24"
+}
+
+// PackageFiles holds the resolved, build-tag-filtered sources for one package.
+type PackageFiles struct {
+	ImportPath string
+	Dir        string
+	IsStd      bool
+	GoVersion  string
+	Sources    []frontend.SourceFile
+	Imports    []string
+}
+
+// ParseGoMod reads module path and Go language version from dir/go.mod.
+func ParseGoMod(dir string) (*ModuleInfo, error) {
+	p := filepath.Join(dir, "go.mod")
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	info := &ModuleInfo{RootDir: dir, GoVersion: "go1.26"}
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if idx := strings.Index(line, "//"); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+		fields := strings.Fields(line)
+		if len(fields) >= 2 {
+			switch fields[0] {
+			case "module":
+				info.Module = strings.Trim(fields[1], `"`)
+			case "go":
+				info.GoVersion = normalizeGoVer(fields[1])
+			}
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	if info.Module == "" {
+		return nil, fmt.Errorf("driver: go.mod in %s missing module directive", dir)
+	}
+	return info, nil
+}
+
+func normalizeGoVer(v string) string {
+	v = strings.TrimPrefix(v, "go")
+	parts := strings.Split(v, ".")
+	if len(parts) >= 2 {
+		return "go" + parts[0] + "." + parts[1]
+	}
+	return "go" + v
+}
+
+// Loader discovers local module packages and GOROOT standard library packages
+// in topological dependency order using pure Go 1.20 stdlib (zero x/tools dep).
+type Loader struct {
+	Mod     *ModuleInfo
+	GOROOT  string
+	Target  *target.Spec
+	Overlay map[string]string // Optional absolute-path -> source override
+	Tags    map[string]bool
+}
+
+// NewLoader builds a pure-Go package graph loader for mod, goroot, and target.
+func NewLoader(mod *ModuleInfo, goroot string, spec *target.Spec, overlay map[string]string) *Loader {
+	tags := make(map[string]bool)
+	tags[spec.GOOS] = true
+	tags[spec.GOARCH] = true
+	tags["llgo"] = true
+	tags["llgo2"] = true
+	tags["purego"] = true
+	tags["math_big_pure_go"] = true
+	if spec.GOOS == "darwin" || spec.GOOS == "linux" || spec.GOOS == "freebsd" {
+		tags["unix"] = true
+	}
+	for _, bt := range spec.BuildTags {
+		tags[bt] = true
+	}
+	// Release tags go1.1..go1.N according to module GoVersion.
+	maxMinor := parseMinor(mod.GoVersion)
+	for m := 1; m <= maxMinor; m++ {
+		tags["go1."+strconv.Itoa(m)] = true
+	}
+	return &Loader{
+		Mod:     mod,
+		GOROOT:  goroot,
+		Target:  spec,
+		Overlay: overlay,
+		Tags:    tags,
+	}
+}
+
+func parseMinor(goVer string) int {
+	s := strings.TrimPrefix(goVer, "go1.")
+	if idx := strings.IndexByte(s, '.'); idx >= 0 {
+		s = s[:idx]
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 20 {
+		return 26
+	}
+	return n
+}
+
+// LoadGraph resolves entryPkg (e.g. "." or "./cmd/app" or a full import path)
+// and all transitive imports into topological compilation order (dependencies first).
+func (l *Loader) LoadGraph(entryRel string) ([]*PackageFiles, error) {
+	entryImport := l.Mod.Module
+	if entryRel != "" && entryRel != "." {
+		clean := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(entryRel)), "./")
+		if clean != "." && clean != "" {
+			entryImport = l.Mod.Module + "/" + clean
+		}
+	}
+
+	visiting := make(map[string]bool)
+	loaded := make(map[string]*PackageFiles)
+	var order []*PackageFiles
+
+	var visit func(impPath string) error
+	visit = func(impPath string) error {
+		if impPath == "unsafe" {
+			return nil
+		}
+		if loaded[impPath] != nil {
+			return nil
+		}
+		if visiting[impPath] {
+			return fmt.Errorf("driver: import cycle involving %q", impPath)
+		}
+		visiting[impPath] = true
+
+		pf, err := l.loadSinglePackage(impPath)
+		if err != nil {
+			return err
+		}
+		for _, dep := range pf.Imports {
+			if err := visit(dep); err != nil {
+				return err
+			}
+		}
+		visiting[impPath] = false
+		loaded[impPath] = pf
+		order = append(order, pf)
+		return nil
+	}
+
+	if err := visit(entryImport); err != nil {
+		return nil, err
+	}
+	return order, nil
+}
+
+func (l *Loader) resolveDir(impPath string) (dir string, isStd bool, err error) {
+	if impPath == l.Mod.Module {
+		return l.Mod.RootDir, false, nil
+	}
+	if strings.HasPrefix(impPath, l.Mod.Module+"/") {
+		rel := strings.TrimPrefix(impPath, l.Mod.Module+"/")
+		return filepath.Join(l.Mod.RootDir, filepath.FromSlash(rel)), false, nil
+	}
+	if l.GOROOT != "" {
+		cand := filepath.Join(l.GOROOT, "src", filepath.FromSlash(impPath))
+		if st, err := os.Stat(cand); err == nil && st.IsDir() {
+			return cand, true, nil
+		}
+	}
+	return "", false, fmt.Errorf("driver: cannot resolve package %q (mod=%s, goroot=%s)", impPath, l.Mod.Module, l.GOROOT)
+}
+
+func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
+	dir, isStd, err := l.resolveDir(impPath)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("driver: read package dir %s: %w", dir, err)
+	}
+	var names []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+			continue
+		}
+		if !l.matchFilenameOSArch(name) {
+			continue
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	pf := &PackageFiles{
+		ImportPath: impPath,
+		Dir:        dir,
+		IsStd:      isStd,
+		GoVersion:  l.Mod.GoVersion,
+	}
+	impSet := make(map[string]bool)
+	for _, name := range names {
+		full := filepath.Join(dir, name)
+		var content string
+		if ov, ok := l.Overlay[full]; ok {
+			content = ov
+		} else {
+			data, err := os.ReadFile(full)
+			if err != nil {
+				return nil, err
+			}
+			content = string(data)
+		}
+		if !l.matchBuildConstraint(content) {
+			continue
+		}
+		pf.Sources = append(pf.Sources, frontend.SourceFile{Name: full, Src: content})
+
+		// Fast imports-only scan via syntax.Parse (ImportDecl only) to build package DAG.
+		fileAST, _ := frontend.ParseOnlyReader(full, strings.NewReader(content))
+		if fileAST != nil {
+			for _, d := range fileAST.DeclList {
+				if id, ok := d.(*syntax.ImportDecl); ok && id.Path != nil {
+					p := strings.Trim(id.Path.Value, `"`)
+					if p != "" && p != "C" && !impSet[p] {
+						impSet[p] = true
+						pf.Imports = append(pf.Imports, p)
+					}
+				}
+			}
+		}
+	}
+	sort.Strings(pf.Imports)
+	if len(pf.Sources) == 0 {
+		return nil, fmt.Errorf("driver: no buildable Go source files in %s", dir)
+	}
+	return pf, nil
+}
+
+func (l *Loader) matchBuildConstraint(src string) bool {
+	sc := bufio.NewScanner(strings.NewReader(src))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if strings.HasPrefix(line, "package ") {
+			break
+		}
+		if constraint.IsGoBuild(line) {
+			expr, err := constraint.Parse(line)
+			if err != nil {
+				return false
+			}
+			return expr.Eval(func(tag string) bool { return l.Tags[tag] })
+		}
+	}
+	return true
+}
+
+func (l *Loader) matchFilenameOSArch(name string) bool {
+	base := strings.TrimSuffix(name, ".go")
+	parts := strings.Split(base, "_")
+	if len(parts) < 2 {
+		return true
+	}
+	last := parts[len(parts)-1]
+	prev := ""
+	if len(parts) >= 3 {
+		prev = parts[len(parts)-2]
+	}
+	if knownOS[prev] && knownArch[last] {
+		return prev == l.Target.GOOS && last == l.Target.GOARCH
+	}
+	if knownOS[last] {
+		return last == l.Target.GOOS
+	}
+	if knownArch[last] {
+		return last == l.Target.GOARCH
+	}
+	return true
+}
+
+var knownOS = map[string]bool{
+	"aix": true, "android": true, "darwin": true, "dragonfly": true,
+	"freebsd": true, "hurd": true, "illumos": true, "ios": true,
+	"js": true, "linux": true, "nacl": true, "netbsd": true,
+	"openbsd": true, "plan9": true, "solaris": true, "wasip1": true,
+	"windows": true, "zos": true, "unix": true,
+}
+
+var knownArch = map[string]bool{
+	"386": true, "amd64": true, "arm": true, "arm64": true,
+	"loong64": true, "mips": true, "mips64": true, "mips64le": true,
+	"mipsle": true, "ppc64": true, "ppc64le": true, "riscv": true,
+	"riscv64": true, "s390x": true, "sparc64": true, "wasm": true,
+}

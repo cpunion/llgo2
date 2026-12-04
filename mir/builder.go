@@ -9,12 +9,17 @@ import (
 
 // BuildFunc lowers one Unified HIR function (summary + lazily decoded body)
 // directly into a Flat Arena Go-MIR Func with explicit Mem token threading,
-// default-safe C call wrapping flags, and cooperative loop preemption checks.
+// default-safe C call wrapping flags, open-coded LIFO defers, and cooperative
+// loop preemption checks.
 func BuildFunc(pkg *hir.Package, fsum *hir.FuncSummary, body *hir.FuncBody, spec *target.Spec) (*Func, error) {
 	if pkg == nil || fsum == nil || body == nil {
 		return nil, fmt.Errorf("mir/builder: nil package, summary, or body")
 	}
-	fn := NewFunc(pkg.Str(fsum.Name), spec)
+	name := pkg.Str(fsum.Sym)
+	if name == "" {
+		name = pkg.Str(fsum.Name)
+	}
+	fn := NewFunc(name, spec)
 	mb := &mirBuilder{
 		pkg:       pkg,
 		fsum:      fsum,
@@ -26,8 +31,6 @@ func BuildFunc(pkg *hir.Package, fsum *hir.FuncSummary, body *hir.FuncBody, spec
 		localSlot: make([]ValueID, len(body.Locals)),
 	}
 
-	// Emit OpParam for parameters and stack OpAlloc slots for mutable locals
-	// (subsequent Mem2Reg pass promotes non-escaping slots to SSA values).
 	paramIdx := 0
 	for i, lv := range body.Locals {
 		if lv.IsParam {
@@ -47,11 +50,23 @@ func BuildFunc(pkg *hir.Package, fsum *hir.FuncSummary, body *hir.FuncBody, spec
 
 	mb.lowerStmts(body.Stmts)
 
-	// Ensure final block has a valid terminator for void functions.
 	if fn.Blocks[mb.curBlock].Term == TermInvalid {
+		mb.emitOpenDefers()
 		fn.SetReturn(mb.curBlock, NoValue, mb.curMem)
 	}
 	return fn, nil
+}
+
+type loopCtx struct {
+	continueBlk BlockID
+	breakBlk    BlockID
+	breakMems   []edgeMem
+	contMems    []edgeMem
+}
+
+type edgeMem struct {
+	blk BlockID
+	mem ValueID
 }
 
 type mirBuilder struct {
@@ -63,12 +78,21 @@ type mirBuilder struct {
 	curBlock  BlockID
 	curMem    ValueID
 	localSlot []ValueID
+	loops     []*loopCtx
+	defers    []hir.Expr // Open-coded LIFO defer stack (evaluated at return)
+}
+
+func (mb *mirBuilder) emitOpenDefers() {
+	for i := len(mb.defers) - 1; i >= 0; i-- {
+		d := mb.defers[i]
+		mb.lowerExpr(&d)
+	}
 }
 
 func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 	for i := range stmts {
 		if mb.fn.Blocks[mb.curBlock].Term != TermInvalid {
-			return // Dead code after terminator
+			return
 		}
 		s := &stmts[i]
 		switch s.Kind {
@@ -77,18 +101,27 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 			if s.Expr.Kind != hir.ExprInvalid {
 				retVal = mb.lowerExpr(&s.Expr)
 			}
+			mb.emitOpenDefers()
 			mb.fn.SetReturn(mb.curBlock, retVal, mb.curMem)
 
 		case hir.StmtAssign:
 			if int(s.LocalIdx) >= 0 && int(s.LocalIdx) < len(mb.localSlot) {
-				var val ValueID
 				if s.Expr.Kind == hir.ExprInvalid {
-					val = mb.fn.Emit(mb.curBlock, OpConstInt, mb.body.Locals[s.LocalIdx].Type, 0, "", 0, s.Line)
+					// Zero-initialized by OpAlloc / zero constant store.
+					if mb.isScalarType(mb.body.Locals[s.LocalIdx].Type) {
+						val := mb.fn.Emit(mb.curBlock, OpConstInt, mb.body.Locals[s.LocalIdx].Type, 0, "", 0, s.Line)
+						mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, s.Line, mb.localSlot[s.LocalIdx], val, mb.curMem)
+					}
 				} else {
-					val = mb.lowerExpr(&s.Expr)
+					val := mb.lowerExpr(&s.Expr)
+					mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, s.Line, mb.localSlot[s.LocalIdx], val, mb.curMem)
 				}
-				mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, s.Line, mb.localSlot[s.LocalIdx], val, mb.curMem)
 			}
+
+		case hir.StmtAssignAddr:
+			ptr := mb.lowerAddr(&s.Target)
+			val := mb.lowerExpr(&s.Expr)
+			mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, s.Line, ptr, val, mb.curMem)
 
 		case hir.StmtExpr:
 			mb.lowerExpr(&s.Expr)
@@ -101,7 +134,6 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 			entryMem := mb.curMem
 			mb.fn.SetBranch(mb.curBlock, cond, thenBlk, elseBlk)
 
-			// Then branch.
 			mb.curBlock = thenBlk
 			mb.curMem = entryMem
 			mb.lowerStmts(s.Body)
@@ -112,7 +144,6 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 				mb.fn.SetJump(thenEnd, mergeBlk)
 			}
 
-			// Else branch.
 			mb.curBlock = elseBlk
 			mb.curMem = entryMem
 			mb.lowerStmts(s.ElseBody)
@@ -138,59 +169,148 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 		case hir.StmtFor:
 			hdrBlk := mb.fn.NewBlock("for.hdr")
 			bodyBlk := mb.fn.NewBlock("for.body")
+			postBlk := mb.fn.NewBlock("for.post")
 			exitBlk := mb.fn.NewBlock("for.exit")
 			entryMem := mb.curMem
 			mb.fn.SetJump(mb.curBlock, hdrBlk)
 
-			// Header block starts with a placeholder memory phi patched once backedge is emitted.
 			mb.curBlock = hdrBlk
 			memPhi := mb.fn.Emit(hdrBlk, OpPhi, 0, 0, "mem", FlagIsMem, s.Line, entryMem, entryMem)
 			mb.curMem = memPhi
 
-			// Insert cooperative preemption check on loop header unless function is //go:nosplit
-			// (ADR-06: anti-starvation guarantee; later StripMining pass lifts countable inner loops).
 			if (mb.fsum.Flags & hir.FlagNoSplit) == 0 {
 				mb.curMem = mb.fn.Emit(hdrBlk, OpPreemptCheck, 0, 0, "", FlagInLoop, s.Line, mb.curMem)
 			}
 
+			var exitEdges []edgeMem
 			if s.Cond.Kind != hir.ExprInvalid {
 				cond := mb.lowerExpr(&s.Cond)
-				mb.fn.SetBranch(hdrBlk, cond, bodyBlk, exitBlk)
+				mb.fn.SetBranch(mb.curBlock, cond, bodyBlk, exitBlk)
+				exitEdges = append(exitEdges, edgeMem{blk: mb.curBlock, mem: mb.curMem})
 			} else {
-				mb.fn.SetJump(hdrBlk, bodyBlk)
+				mb.fn.SetJump(mb.curBlock, bodyBlk)
 			}
 			hdrExitMem := mb.curMem
 
-			// Loop body + post.
+			lc := &loopCtx{continueBlk: postBlk, breakBlk: exitBlk}
+			mb.loops = append(mb.loops, lc)
+
 			mb.curBlock = bodyBlk
 			mb.curMem = hdrExitMem
 			mb.lowerStmts(s.Body)
 			if mb.fn.Blocks[mb.curBlock].Term == TermInvalid {
-				mb.lowerStmts(s.Post)
+				lc.contMems = append(lc.contMems, edgeMem{blk: mb.curBlock, mem: mb.curMem})
+				mb.fn.SetJump(mb.curBlock, postBlk)
 			}
-			if mb.fn.Blocks[mb.curBlock].Term == TermInvalid {
-				backMem := mb.curMem
-				mb.fn.SetJump(mb.curBlock, hdrBlk)
-				// Patch header memory phi's backedge argument.
-				phiVal := &mb.fn.Values[memPhi]
-				mb.fn.Args[phiVal.ArgOff+1] = backMem
+			mb.loops = mb.loops[:len(mb.loops)-1]
+
+			// Post block.
+			mb.curBlock = postBlk
+			if len(lc.contMems) == 0 {
+				mb.fn.Blocks[postBlk].Term = TermUnreachable
+				mb.fn.Values[memPhi].ArgLen = 1
 			} else {
-				// No backedge reached hdrBlk: shrink phi to 1 predecessor arg.
-				phiVal := &mb.fn.Values[memPhi]
-				phiVal.ArgLen = 1
+				if len(lc.contMems) == 1 {
+					mb.curMem = lc.contMems[0].mem
+				} else {
+					margs := make([]ValueID, len(lc.contMems))
+					for k, em := range lc.contMems {
+						margs[k] = em.mem
+					}
+					mb.curMem = mb.fn.Emit(postBlk, OpPhi, 0, 0, "mem", FlagIsMem, s.Line, margs...)
+				}
+				mb.lowerStmts(s.Post)
+				if mb.fn.Blocks[mb.curBlock].Term == TermInvalid {
+					backMem := mb.curMem
+					mb.fn.SetJump(mb.curBlock, hdrBlk)
+					phiVal := &mb.fn.Values[memPhi]
+					mb.fn.Args[phiVal.ArgOff+1] = backMem
+				} else {
+					mb.fn.Values[memPhi].ArgLen = 1
+				}
 			}
 
+			// Exit block merges loop-cond false edge + any break edges.
+			exitEdges = append(exitEdges, lc.breakMems...)
 			mb.curBlock = exitBlk
-			mb.curMem = hdrExitMem
+			if len(exitEdges) == 0 {
+				mb.fn.Blocks[exitBlk].Term = TermUnreachable
+			} else if len(exitEdges) == 1 {
+				mb.curMem = exitEdges[0].mem
+			} else {
+				margs := make([]ValueID, len(exitEdges))
+				for k, em := range exitEdges {
+					margs[k] = em.mem
+				}
+				mb.curMem = mb.fn.Emit(exitBlk, OpPhi, 0, 0, "mem", FlagIsMem, s.Line, margs...)
+			}
+
+		case hir.StmtBreak:
+			if len(mb.loops) > 0 {
+				lc := mb.loops[len(mb.loops)-1]
+				lc.breakMems = append(lc.breakMems, edgeMem{blk: mb.curBlock, mem: mb.curMem})
+				mb.fn.SetJump(mb.curBlock, lc.breakBlk)
+			}
+
+		case hir.StmtContinue:
+			if len(mb.loops) > 0 {
+				lc := mb.loops[len(mb.loops)-1]
+				lc.contMems = append(lc.contMems, edgeMem{blk: mb.curBlock, mem: mb.curMem})
+				mb.fn.SetJump(mb.curBlock, lc.continueBlk)
+			}
 
 		case hir.StmtDefer:
-			val := mb.lowerExpr(&s.Expr)
-			mb.curMem = mb.fn.Emit(mb.curBlock, OpDeferPush, 0, 0, "", 0, s.Line, val, mb.curMem)
+			// Open-coded LIFO defer for M2 (executed in reverse order before every return).
+			mb.defers = append(mb.defers, s.Expr)
 
 		case hir.StmtGo:
 			val := mb.lowerExpr(&s.Expr)
 			mb.curMem = mb.fn.Emit(mb.curBlock, OpGoSpawn, 0, 0, "", 0, s.Line, val, mb.curMem)
 		}
+	}
+}
+
+func (mb *mirBuilder) lowerAddr(e *hir.Expr) ValueID {
+	switch e.Kind {
+	case hir.ExprLocal:
+		return mb.localSlot[e.LocalIdx]
+	case hir.ExprGlobal:
+		return mb.fn.Emit(mb.curBlock, OpGlobalAddr, e.Type, 0, mb.pkg.Str(e.ExtSym), 0, e.Line)
+	case hir.ExprDeref:
+		return mb.lowerExpr(&e.Args[0])
+	case hir.ExprField:
+		base := &e.Args[0]
+		var basePtr ValueID
+		if mb.typeKind(base.Type) == hir.TypePointer {
+			basePtr = mb.lowerExpr(base)
+		} else {
+			basePtr = mb.lowerAddr(base)
+		}
+		// Encode struct type ID in Type field and field index in AuxInt for LLVM GEP.
+		structTid := base.Type
+		if mb.typeKind(structTid) == hir.TypePointer {
+			structTid = mb.pkg.Types[structTid].Elem
+		}
+		return mb.fn.Emit(mb.curBlock, OpFieldAddr, structTid, int64(e.FieldIdx), "", 0, e.Line, basePtr)
+	case hir.ExprComposite:
+		// Heap-allocate addressable composite literal &T{...} so pointers may escape safely.
+		size := mb.typeSize(e.Type)
+		ptr := mb.fn.Emit(mb.curBlock, OpHeapAlloc, e.Type, size, "", 0, e.Line, mb.curMem)
+		mb.curMem = ptr
+		for i := range e.Args {
+			fidx := int64(e.FieldInits[i])
+			fptr := mb.fn.Emit(mb.curBlock, OpFieldAddr, e.Type, fidx, "", 0, e.Line, ptr)
+			fval := mb.lowerExpr(&e.Args[i])
+			mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, fptr, fval, mb.curMem)
+		}
+		return ptr
+	default:
+		// Fallback: materialize into a temporary stack slot.
+		val := mb.lowerExpr(e)
+		slot := mb.fn.Emit(mb.curBlock, OpAlloc, e.Type, 0, "", 0, e.Line, mb.curMem)
+		mb.curMem = slot
+		mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, slot, val, mb.curMem)
+		return slot
 	}
 }
 
@@ -213,14 +333,83 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 	case hir.ExprLocal:
 		slot := mb.localSlot[e.LocalIdx]
 		return mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", 0, e.Line, slot, mb.curMem)
+	case hir.ExprGlobal:
+		ptr := mb.fn.Emit(mb.curBlock, OpGlobalAddr, e.Type, 0, mb.pkg.Str(e.ExtSym), 0, e.Line)
+		return mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", 0, e.Line, ptr, mb.curMem)
+	case hir.ExprAddr:
+		return mb.lowerAddr(&e.Args[0])
+	case hir.ExprDeref:
+		ptr := mb.lowerExpr(&e.Args[0])
+		return mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", 0, e.Line, ptr, mb.curMem)
+	case hir.ExprField:
+		base := &e.Args[0]
+		if mb.typeKind(base.Type) == hir.TypePointer {
+			ptr := mb.lowerExpr(base)
+			structTid := mb.pkg.Types[base.Type].Elem
+			fptr := mb.fn.Emit(mb.curBlock, OpFieldAddr, structTid, int64(e.FieldIdx), "", 0, e.Line, ptr)
+			return mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", 0, e.Line, fptr, mb.curMem)
+		}
+		val := mb.lowerExpr(base)
+		return mb.fn.Emit(mb.curBlock, OpFieldExtract, e.Type, int64(e.FieldIdx), "", 0, e.Line, val)
+	case hir.ExprComposite:
+		slot := mb.fn.Emit(mb.curBlock, OpAlloc, e.Type, 0, "", 0, e.Line, mb.curMem)
+		mb.curMem = slot
+		// Zero-initialize struct fields first by storing zero or initializing each field.
+		for i := range e.Args {
+			fidx := int64(e.FieldInits[i])
+			fptr := mb.fn.Emit(mb.curBlock, OpFieldAddr, e.Type, fidx, "", 0, e.Line, slot)
+			fval := mb.lowerExpr(&e.Args[i])
+			mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, fptr, fval, mb.curMem)
+		}
+		return mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", 0, e.Line, slot, mb.curMem)
+	case hir.ExprNew:
+		elemTid := e.Type
+		if mb.typeKind(elemTid) == hir.TypePointer {
+			elemTid = mb.pkg.Types[elemTid].Elem
+		}
+		size := mb.typeSize(elemTid)
+		ptr := mb.fn.Emit(mb.curBlock, OpHeapAlloc, elemTid, size, "", 0, e.Line, mb.curMem)
+		mb.curMem = ptr
+		// Go 1.26 new(expr): initialize allocated storage with expr's value.
+		if len(e.Args) == 1 {
+			v := mb.lowerExpr(&e.Args[0])
+			mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, ptr, v, mb.curMem)
+		}
+		return ptr
+	case hir.ExprLen:
+		x := mb.lowerExpr(&e.Args[0])
+		return mb.fn.Emit(mb.curBlock, OpStringLen, e.Type, 0, "", 0, e.Line, x)
 	case hir.ExprBinary:
+		// Short-circuit && and ||.
+		if e.Op == hir.BinLogAnd || e.Op == hir.BinLogOr {
+			return mb.lowerShortCircuit(e)
+		}
 		lhs := mb.lowerExpr(&e.Args[0])
 		rhs := mb.lowerExpr(&e.Args[1])
+		// String concatenation & string equality.
+		if mb.typeKind(e.Args[0].Type) == hir.TypeString {
+			if e.Op == hir.BinAdd {
+				res := mb.fn.Emit(mb.curBlock, OpStringConcat, e.Type, 0, "", 0, e.Line, lhs, rhs, mb.curMem)
+				mb.curMem = res
+				return res
+			}
+			if e.Op == hir.BinEq || e.Op == hir.BinNeq {
+				eq := mb.fn.Emit(mb.curBlock, OpStringEq, e.Type, 0, "", 0, e.Line, lhs, rhs, mb.curMem)
+				mb.curMem = eq
+				if e.Op == hir.BinNeq {
+					return mb.fn.Emit(mb.curBlock, OpNot, e.Type, 0, "", 0, e.Line, eq)
+				}
+				return eq
+			}
+		}
 		return mb.fn.Emit(mb.curBlock, mapMirBinOp(e.Op), e.Type, 0, "", 0, e.Line, lhs, rhs)
 	case hir.ExprUnary:
 		x := mb.lowerExpr(&e.Args[0])
+		if e.Op == hir.BinNot {
+			return mb.fn.Emit(mb.curBlock, OpNot, e.Type, 0, "", 0, e.Line, x)
+		}
 		return mb.fn.Emit(mb.curBlock, OpNeg, e.Type, 0, "", 0, e.Line, x)
-	case hir.ExprCall, hir.ExprForeignCall, hir.ExprBuiltin:
+	case hir.ExprCall, hir.ExprForeignCall, hir.ExprBuiltin, hir.ExprExtCall:
 		args := make([]ValueID, 0, len(e.Args)+1)
 		for i := range e.Args {
 			args = append(args, mb.lowerExpr(&e.Args[i]))
@@ -229,15 +418,33 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 
 		var sym string
 		var flags ValueFlags
-		if int(e.FuncRef) < len(mb.pkg.Funcs) {
+		if e.Kind == hir.ExprExtCall {
+			sym = mb.pkg.Str(e.ExtSym)
+			// Check whether this cross-package call targets an external C/stdcall symbol.
+			for _, ex := range mb.pkg.Externals {
+				if ex.Sym == e.ExtSym && ex.LinkNamespace != 0 {
+					e.Kind = hir.ExprForeignCall
+					if (ex.Flags&hir.FlagNonBlocking) != 0 || (mb.spec != nil && mb.spec.DefaultCWrap == target.CWrapUnwrapped) {
+						flags |= FlagNonBlocking
+					} else {
+						flags |= FlagCWrapSafe
+					}
+					if (ex.Flags & hir.FlagVariadicC) != 0 {
+						flags |= FlagVariadicC
+					}
+					break
+				}
+			}
+		} else if int(e.FuncRef) < len(mb.pkg.Funcs) {
 			callee := &mb.pkg.Funcs[e.FuncRef]
-			if callee.LinkSymbol != 0 {
+			if callee.Sym != 0 {
+				sym = mb.pkg.Str(callee.Sym)
+			} else if callee.LinkSymbol != 0 {
 				sym = mb.pkg.Str(callee.LinkSymbol)
 			} else {
 				sym = mb.pkg.Str(callee.Name)
 			}
 			if e.Kind == hir.ExprForeignCall {
-				// ADR-05: Default-safe enterC/exitC wrapping unless explicitly non-blocking / allowlisted.
 				if (callee.Flags&hir.FlagNonBlocking) != 0 || (mb.spec != nil && mb.spec.DefaultCWrap == target.CWrapUnwrapped) {
 					flags |= FlagNonBlocking
 				} else {
@@ -267,11 +474,15 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		x := mb.lowerExpr(&e.Args[0])
 		return mb.fn.Emit(mb.curBlock, OpConvert, e.Type, 0, "", 0, e.Line, x)
 	case hir.ExprPrintln:
+		// Go spec: evaluate all arguments left-to-right BEFORE printing any of them.
+		vals := make([]ValueID, len(e.Args))
 		for i := range e.Args {
+			vals[i] = mb.lowerExpr(&e.Args[i])
+		}
+		for i, av := range vals {
 			if i > 0 && e.BoolVal {
 				mb.curMem = mb.fn.Emit(mb.curBlock, OpForeignCall, 0, 0, "__llgo2_println_space", FlagNonBlocking, e.Line, mb.curMem)
 			}
-			av := mb.lowerExpr(&e.Args[i])
 			sym := printlnRuntimeSym(mb.pkg, e.Args[i].Type)
 			mb.curMem = mb.fn.Emit(mb.curBlock, OpForeignCall, 0, 0, sym, FlagNonBlocking, e.Line, av, mb.curMem)
 		}
@@ -281,6 +492,52 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		return mb.curMem
 	default:
 		return mb.fn.Emit(mb.curBlock, OpConstInt, e.Type, 0, "", 0, e.Line)
+	}
+}
+
+func (mb *mirBuilder) lowerShortCircuit(e *hir.Expr) ValueID {
+	lhs := mb.lowerExpr(&e.Args[0])
+	lhsBlk := mb.curBlock
+	lhsMem := mb.curMem
+	rhsBlk := mb.fn.NewBlock("sc.rhs")
+	mergeBlk := mb.fn.NewBlock("sc.merge")
+	if e.Op == hir.BinLogAnd {
+		mb.fn.SetBranch(lhsBlk, lhs, rhsBlk, mergeBlk)
+	} else {
+		mb.fn.SetBranch(lhsBlk, lhs, mergeBlk, rhsBlk)
+	}
+	mb.curBlock = rhsBlk
+	mb.curMem = lhsMem
+	rhs := mb.lowerExpr(&e.Args[1])
+	rhsMem := mb.curMem
+	mb.fn.SetJump(mb.curBlock, mergeBlk)
+
+	mb.curBlock = mergeBlk
+	mb.curMem = mb.fn.Emit(mergeBlk, OpPhi, 0, 0, "mem", FlagIsMem, e.Line, lhsMem, rhsMem)
+	return mb.fn.Emit(mergeBlk, OpPhi, e.Type, 0, "", 0, e.Line, lhs, rhs)
+}
+
+func (mb *mirBuilder) typeKind(tid hir.TypeID) hir.TypeKind {
+	if int(tid) < len(mb.pkg.Types) {
+		return mb.pkg.Types[tid].Kind
+	}
+	return hir.TypeInvalid
+}
+
+func (mb *mirBuilder) typeSize(tid hir.TypeID) int64 {
+	if int(tid) < len(mb.pkg.Types) {
+		return mb.pkg.Types[tid].Size
+	}
+	return 8
+}
+
+func (mb *mirBuilder) isScalarType(tid hir.TypeID) bool {
+	switch mb.typeKind(tid) {
+	case hir.TypeBool, hir.TypeInt, hir.TypeInt8, hir.TypeInt16, hir.TypeInt32, hir.TypeInt64,
+		hir.TypeUint, hir.TypeUint8, hir.TypeUint16, hir.TypeUint32, hir.TypeUint64, hir.TypeUintptr:
+		return true
+	default:
+		return false
 	}
 }
 

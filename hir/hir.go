@@ -15,8 +15,8 @@ import (
 
 // FormatMagic and FormatVersion identify the .llgounified binary container.
 const (
-	FormatMagic   = "LL2HIR\x00\x01"
-	FormatVersion = uint32(1)
+	FormatMagic   = "LL2HIR\x00\x02"
+	FormatVersion = uint32(2)
 )
 
 // StrID indexes into Package.Strings (deduplicated UTF-8 table).
@@ -27,6 +27,9 @@ type TypeID uint32
 
 // FuncID indexes into Package.Funcs.
 type FuncID uint32
+
+// GlobalID indexes into Package.Globals.
+type GlobalID uint32
 
 // SummaryFlags captures interprocedural function facts computed once and
 // stored in Section 2 of .llgounified for 100% cache-invariant incremental builds.
@@ -44,6 +47,7 @@ const (
 	FlagExportableBody                           // Body stored in Section 3 (inlineable or generic template)
 	FlagGeneric                                  // Parameterized generic template
 	FlagVariadicC                                // C variadic (__llgo_va_list) calling convention
+	FlagIsInit                                   // Package init function
 )
 
 // TypeKind classifies canonical HIR types.
@@ -78,6 +82,13 @@ const (
 	TypeChan
 )
 
+// FieldDesc describes one struct field in canonical layout order.
+type FieldDesc struct {
+	Name   StrID
+	Type   TypeID
+	Offset int64
+}
+
 // TypeDesc is a canonical target-aware type descriptor in Section 1.
 type TypeDesc struct {
 	Kind        TypeKind
@@ -89,12 +100,24 @@ type TypeDesc struct {
 	CallConv    directive.CallConv
 	Elem        TypeID
 	Len         int64
+	Fields      []FieldDesc
 }
 
-// FuncSummary is the fixed-stride Section 2 entry for one function/method.
+// GlobalDesc describes a package-level variable in Section 1.
+type GlobalDesc struct {
+	ID       GlobalID
+	Name     StrID
+	Sym      StrID
+	Type     TypeID
+	Extern   bool
+	Locality directive.Locality
+}
+
+// FuncSummary is the fixed-stride Section 2 entry for one function or method.
 type FuncSummary struct {
 	ID              FuncID
 	Name            StrID
+	Sym             StrID // Physical link symbol (e.g. "pkg.Func", "pkg.(*T).M", "sqrt")
 	SigType         TypeID
 	ParamNames      []StrID
 	ParamTypes      []TypeID
@@ -113,14 +136,17 @@ type FuncSummary struct {
 type StmtKind uint8
 
 const (
-	StmtNop StmtKind = iota
-	StmtAssign
-	StmtReturn
+	StmtNop        StmtKind = iota
+	StmtAssign              // Assign to local variable (LocalIdx = Expr)
+	StmtAssignAddr          // Store into addressable target (Target = Expr)
+	StmtReturn              // Return Expr (or multi-return Results)
 	StmtIf
 	StmtFor
 	StmtExpr
 	StmtDefer
 	StmtGo
+	StmtBreak
+	StmtContinue
 )
 
 // ExprKind classifies typed HIR expressions.
@@ -141,14 +167,18 @@ const (
 	ExprForeignCall
 	ExprBuiltin
 	ExprIndex
-	ExprField
-	ExprAddr
-	ExprDeref
-	ExprConvert
-	ExprPrintln
+	ExprField     // Struct value or pointer field read (FieldIdx)
+	ExprAddr      // Address-of local/global/field/composite
+	ExprDeref     // Pointer dereference (*p)
+	ExprConvert   // Type conversion
+	ExprPrintln   // Builtin print/println
+	ExprComposite // Struct / array composite literal
+	ExprNew       // new(T) or Go 1.26 new(expr)
+	ExprLen       // Builtin len(x)
+	ExprExtCall   // Cross-package function or method call (ExtSym + ParamTypes/ResultTypes)
 )
 
-// BinaryOp identifies binary arithmetic/comparison/logical operators.
+// BinaryOp identifies binary and unary operators.
 type BinaryOp uint8
 
 const (
@@ -169,28 +199,35 @@ const (
 	BinXor
 	BinShl
 	BinShr
+	BinLogAnd
+	BinLogOr
+	BinNot
 )
 
 // Expr is a compact, typed HIR expression node.
 type Expr struct {
-	Kind     ExprKind
-	Type     TypeID
-	Op       BinaryOp
-	IntVal   int64
-	FloatVal float64
-	BoolVal  bool
-	StrVal   StrID
-	LocalIdx int32
-	FuncRef  FuncID
-	Builtin  directive.BuiltinOp
-	Args     []Expr
-	Line     uint32
+	Kind       ExprKind
+	Type       TypeID
+	Op         BinaryOp
+	IntVal     int64
+	FloatVal   float64
+	BoolVal    bool
+	StrVal     StrID
+	LocalIdx   int32
+	FieldIdx   int32
+	FuncRef    FuncID
+	ExtSym     StrID // Qualified symbol for cross-package call or global
+	Builtin    directive.BuiltinOp
+	Args       []Expr
+	FieldInits []int32 // Field indices corresponding to Args for ExprComposite
+	Line       uint32
 }
 
 // Stmt is a compact, typed HIR statement node.
 type Stmt struct {
 	Kind     StmtKind
 	LocalIdx int32
+	Target   Expr // For StmtAssignAddr (e.g. *p = v, s.F = v, global = v)
 	Expr     Expr
 	Cond     Expr
 	Body     []Stmt
@@ -213,6 +250,18 @@ type FuncBody struct {
 	Stmts  []Stmt
 }
 
+// ExternalDecl records an imported cross-package function/method/global referenced
+// by functions in this package (resolved against dependency Unified HIR summaries).
+type ExternalDecl struct {
+	Sym           StrID
+	ParamTypes    []TypeID
+	ResultTypes   []TypeID
+	IsGlobal      bool
+	GlobalType    TypeID
+	LinkNamespace directive.LinkNamespace
+	Flags         SummaryFlags
+}
+
 // Package is the in-memory Unified HIR representation of one compiled package.
 type Package struct {
 	Path      string
@@ -222,18 +271,23 @@ type Package struct {
 	ActionID  string
 	PkgKind   directive.PackageKind
 	PkgArg    string
+	Imports   []string
+	HasInit   bool
+	LLGoFiles *directive.FilesSpec
 
 	Strings []string
 	strIdx  map[string]StrID
 
-	Types  []TypeDesc
-	Funcs  []FuncSummary
-	Bodies map[FuncID]*FuncBody // Populated eagerly on Build, or lazily on Reader.DecodeBody(id)
+	Types     []TypeDesc
+	Globals   []GlobalDesc
+	Externals []ExternalDecl
+	Funcs     []FuncSummary
+	Bodies    map[FuncID]*FuncBody // Populated eagerly on Build, or lazily on Reader.DecodeBody(id)
 }
 
 // NewPackage initializes an empty Unified HIR package container.
 func NewPackage(path, name, goVer, targetFP string) *Package {
-	p := &Package{
+	return &Package{
 		Path:      path,
 		Name:      name,
 		GoVersion: goVer,
@@ -243,7 +297,6 @@ func NewPackage(path, name, goVer, targetFP string) *Package {
 		Types:     []TypeDesc{{Kind: TypeInvalid}}, // TypeID(0) is invalid sentinel
 		Bodies:    make(map[FuncID]*FuncBody),
 	}
-	return p
 }
 
 // Intern deduplicates s into Package.Strings and returns its StrID.

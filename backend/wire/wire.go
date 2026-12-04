@@ -13,8 +13,8 @@ import (
 
 // Magic and Version identify the Low-MIR wire format consumed by cshim.cpp.
 const (
-	Magic   = "LL2MIR\x00\x01"
-	Version = uint32(1)
+	Magic   = "LL2MIR\x00\x02"
+	Version = uint32(2)
 )
 
 // Encode serializes unit into a flat, little-endian binary buffer optimized
@@ -28,8 +28,12 @@ func Encode(unit *backend.Unit) []byte {
 	writeU32(&w, uint32(unit.Target.PointerSize))
 	writeU32(&w, uint32(unit.Target.GoWordSize))
 	writeStr(&w, unit.EntryMain)
+	writeU32(&w, uint32(len(unit.InitSyms)))
+	for _, s := range unit.InitSyms {
+		writeStr(&w, s)
+	}
 
-	// 1. Type table.
+	// 1. Type table (including struct field layouts).
 	writeU32(&w, uint32(len(unit.Types)))
 	for _, td := range unit.Types {
 		w.WriteByte(byte(td.Kind))
@@ -37,9 +41,26 @@ func Encode(unit *backend.Unit) []byte {
 		writeI64(&w, td.Align)
 		writeU32(&w, uint32(td.Elem))
 		writeI64(&w, td.Len)
+		writeU32(&w, uint32(len(td.Fields)))
+		for _, f := range td.Fields {
+			writeU32(&w, uint32(f.Type))
+			writeI64(&w, f.Offset)
+		}
 	}
 
-	// 2. Function declarations (external C/runtime + internal Go prototypes).
+	// 2. Global variable declarations.
+	writeU32(&w, uint32(len(unit.Globals)))
+	for _, g := range unit.Globals {
+		writeStr(&w, g.Sym)
+		writeU32(&w, uint32(g.Type))
+		if g.IsExternal {
+			w.WriteByte(1)
+		} else {
+			w.WriteByte(0)
+		}
+	}
+
+	// 3. Function declarations (external C/runtime/imported + internal Go prototypes).
 	writeU32(&w, uint32(len(unit.Decls)))
 	for _, d := range unit.Decls {
 		writeStr(&w, d.Sym)
@@ -63,7 +84,7 @@ func Encode(unit *backend.Unit) []byte {
 		}
 	}
 
-	// 3. Defined MIR functions.
+	// 4. Defined MIR functions.
 	writeU32(&w, uint32(len(unit.Funcs)))
 	for _, fn := range unit.Funcs {
 		encodeFunc(&w, fn)
@@ -74,7 +95,6 @@ func Encode(unit *backend.Unit) []byte {
 
 func encodeFunc(w *bytes.Buffer, fn *mir.Func) {
 	writeStr(w, fn.Name)
-	// Flat Values table.
 	writeU32(w, uint32(len(fn.Values)))
 	for i := range fn.Values {
 		v := &fn.Values[i]
@@ -88,12 +108,10 @@ func encodeFunc(w *bytes.Buffer, fn *mir.Func) {
 		writeU32(w, uint32(v.Flags))
 		writeU32(w, v.Line)
 	}
-	// Flat Args pool.
 	writeU32(w, uint32(len(fn.Args)))
 	for _, a := range fn.Args {
 		writeU32(w, uint32(a))
 	}
-	// Flat Blocks table.
 	writeU32(w, uint32(len(fn.Blocks)))
 	for i := range fn.Blocks {
 		b := &fn.Blocks[i]

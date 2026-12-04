@@ -22,8 +22,8 @@ const (
 	OptOz
 )
 
-// FuncDecl describes a function signature (either external C/runtime symbol or
-// locally defined Go function) included in a compilation unit.
+// FuncDecl describes a function signature (either external C/runtime/imported
+// symbol or locally defined Go function) included in a compilation unit.
 type FuncDecl struct {
 	Sym           string // Physical symbol name (e.g. "main.main", "puts", "sqrt")
 	GoName        string // Unqualified Go name
@@ -34,15 +34,24 @@ type FuncDecl struct {
 	IsExternal    bool
 }
 
+// GlobalDecl describes a package-level or imported global variable.
+type GlobalDecl struct {
+	Sym        string
+	Type       hir.TypeID
+	IsExternal bool
+}
+
 // Unit is one self-contained compilation unit lowered to Low-MIR and handed to
 // a Backend in a single batch call.
 type Unit struct {
 	PkgPath   string
 	Target    *target.Spec
 	Types     []hir.TypeDesc
+	Globals   []GlobalDecl
 	Decls     []FuncDecl
 	Funcs     []*mir.Func
-	EntryMain string // Non-empty when this unit defines main.main and needs a C main entry shim
+	EntryMain string   // Non-empty when this unit synthesizes C main()
+	InitSyms  []string // Ordered package init() symbols invoked before EntryMain
 }
 
 // Options controls code generation and output formats.

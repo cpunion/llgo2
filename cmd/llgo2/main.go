@@ -32,12 +32,7 @@ func main() {
 		usage()
 		os.Exit(2)
 	}
-	srcFile := fs.Arg(0)
-	srcBytes, err := os.ReadFile(srcFile)
-	if err != nil {
-		fatal(err)
-	}
-
+	srcArg := fs.Arg(0)
 	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, *namedTarget)
 	if err != nil {
 		fatal(err)
@@ -50,11 +45,20 @@ func main() {
 	defer be.Close()
 
 	rtPath := findRuntimeC()
+	if st, err := os.Stat(srcArg); err == nil && st.IsDir() && sub != "ir" {
+		runModuleCmd(sub, srcArg, *outPath, spec, be, opt, rtPath, fs.Args()[1:])
+		return
+	}
+
+	srcBytes, err := os.ReadFile(srcArg)
+	if err != nil {
+		fatal(err)
+	}
 	req := driver.CompileRequest{
 		PkgPath:   "main",
 		GoVersion: *goVer,
 		Target:    spec,
-		Sources:   []frontend.SourceFile{{Name: srcFile, Src: string(srcBytes)}},
+		Sources:   []frontend.SourceFile{{Name: srcArg, Src: string(srcBytes)}},
 		Backend:   be,
 		RuntimeC:  rtPath,
 		Opts: backend.Options{
@@ -136,6 +140,52 @@ func findRuntimeC() string {
 		}
 	}
 	return ""
+}
+
+func runModuleCmd(sub, dir, outPath string, spec *target.Spec, be backend.Backend, opt backend.OptLevel, rtPath string, progArgs []string) {
+	cacheDir, _ := os.UserCacheDir()
+	if cacheDir != "" {
+		cacheDir = filepath.Join(cacheDir, "llgo2", "build-cache")
+	}
+	var binPath string
+	if sub == "run" {
+		tmp, err := os.MkdirTemp("", "llgo2-modrun-*")
+		if err != nil {
+			fatal(err)
+		}
+		defer os.RemoveAll(tmp)
+		binPath = filepath.Join(tmp, "prog")
+	} else {
+		if outPath == "" {
+			outPath = "a.out"
+		}
+		binPath = outPath
+	}
+	_, err := driver.BuildModule(driver.BuildModuleRequest{
+		ModuleDir:  dir,
+		EntryPkg:   ".",
+		GOROOT:     runtime.GOROOT(),
+		Target:     spec,
+		Backend:    be,
+		Opts:       backend.Options{OptLevel: opt, EmitObject: true},
+		CacheDir:   cacheDir,
+		RuntimeC:   rtPath,
+		OutputPath: binPath,
+	})
+	if err != nil {
+		fatal(err)
+	}
+	if sub == "run" {
+		cmd := exec.Command(binPath, progArgs...)
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if err := cmd.Run(); err != nil {
+			if ee, ok := err.(*exec.ExitError); ok {
+				os.Exit(ee.ExitCode())
+			}
+			fatal(err)
+		}
+	}
 }
 
 func usage() {
