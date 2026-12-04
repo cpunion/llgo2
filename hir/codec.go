@@ -106,6 +106,16 @@ func Encode(p *Package) ([]byte, error) {
 			writeUvarint(&sec1, uint64(rt))
 		}
 	}
+	writeUvarint(&sec1, uint64(len(p.VTables)))
+	for _, vt := range p.VTables {
+		writeUvarint(&sec1, uint64(vt.Sym))
+		writeUvarint(&sec1, uint64(vt.ConcreteSym))
+		writeUvarint(&sec1, uint64(vt.IfaceType))
+		writeUvarint(&sec1, uint64(len(vt.Methods)))
+		for _, m := range vt.Methods {
+			writeUvarint(&sec1, uint64(m))
+		}
+	}
 
 	// Sec 2: Interproc Function Summary table.
 	var sec2 bytes.Buffer
@@ -297,6 +307,25 @@ func Open(data []byte) (*Reader, error) {
 			pkg.Externals[i] = ex
 		}
 	}
+	nVT := int(r1.readUvarint())
+	if nVT > 0 {
+		pkg.VTables = make([]VTableDesc, nVT)
+		for i := 0; i < nVT; i++ {
+			vt := VTableDesc{
+				Sym:         StrID(r1.readUvarint()),
+				ConcreteSym: StrID(r1.readUvarint()),
+				IfaceType:   TypeID(r1.readUvarint()),
+			}
+			nm := int(r1.readUvarint())
+			if nm > 0 {
+				vt.Methods = make([]StrID, nm)
+				for j := 0; j < nm; j++ {
+					vt.Methods[j] = StrID(r1.readUvarint())
+				}
+			}
+			pkg.VTables[i] = vt
+		}
+	}
 	if r1.err != nil {
 		return nil, fmt.Errorf("hir: decode sec1: %w", r1.err)
 	}
@@ -375,6 +404,7 @@ func encodeBody(w *bytes.Buffer, b *FuncBody) {
 		writeUvarint(w, uint64(lv.Name))
 		writeUvarint(w, uint64(lv.Type))
 		writeBool(w, lv.IsParam)
+		writeBool(w, lv.Escapes)
 	}
 	encodeStmts(w, b.Stmts)
 }
@@ -388,6 +418,7 @@ func decodeBody(r *byteReader) *FuncBody {
 			Name:    StrID(r.readUvarint()),
 			Type:    TypeID(r.readUvarint()),
 			IsParam: r.readBool(),
+			Escapes: r.readBool(),
 		}
 	}
 	b.Stmts = decodeStmts(r)

@@ -98,6 +98,22 @@ const (
 	// Preemption & stackless coroutine operations.
 	OpPreemptCheck // Cooperative safepoint check: if unlikely(g.preempt != 0) { yield }
 	OpCoroSuspend  // Explicit stackless coroutine suspension point
+
+	// M3 Core Go aggregate/runtime operations (ordinals 51..64).
+	OpPackTuple     // Pack tuple values (v0, v1, ...) -> TypeTuple
+	OpExtractTuple  // Extract element AuxInt from TypeTuple value
+	OpSliceCap      // Extract cap from Go slice {ptr, len, cap}
+	OpSliceMake     // make([]T, len, cap, mem) -> slice (AuxInt = elemSize)
+	OpSliceAppend   // append(slice, elem, mem) -> slice (AuxInt = elemSize)
+	OpSliceSub      // subslice/substring(base, lo, hi) -> slice/string (AuxInt = elemSize)
+	OpSliceElemAddr // Bounds-checked element address for s[i]=v / a[i]=v (respects FlagInBounds)
+	OpMakeClosure   // Build closure {code=@AuxSym, env=arg0}
+	OpCallClosure   // Indirect call closure(arg0=closure, arg1..=args, last=mem) (AuxInt = sigTypeID)
+	OpMapMake       // make(map[K]V, mem) (AuxInt = valSize)
+	OpMapGet        // m[k] (AuxInt=0) or v,ok:=m[k] (AuxInt=1) (args: m, key, mem)
+	OpMapSet        // m[k] = v (args: m, key, val, mem) (AuxInt = valSize)
+	OpMapDelete     // delete(m, k) (args: m, key, mem)
+	OpMapLen        // len(m) (args: m, mem)
 )
 
 func (o Op) String() string {
@@ -153,6 +169,20 @@ func (o Op) String() string {
 		OpIntrinsic:     "intrinsic",
 		OpPreemptCheck:  "coro.preempt_check",
 		OpCoroSuspend:   "coro.suspend",
+		OpPackTuple:     "tuple.pack",
+		OpExtractTuple:  "tuple.extract",
+		OpSliceCap:      "go.slice_cap",
+		OpSliceMake:     "go.slice_make",
+		OpSliceAppend:   "go.slice_append",
+		OpSliceSub:      "go.slice_sub",
+		OpSliceElemAddr: "go.slice_elem_addr",
+		OpMakeClosure:   "go.make_closure",
+		OpCallClosure:   "go.call_closure",
+		OpMapMake:       "go.map_make",
+		OpMapGet:        "go.map_get",
+		OpMapSet:        "go.map_set",
+		OpMapDelete:     "go.map_delete",
+		OpMapLen:        "go.map_len",
 	}
 	if int(o) < len(names) && names[o] != "" {
 		return names[o]
@@ -166,7 +196,9 @@ func (o Op) RequiresMem() bool {
 	case OpAlloc, OpHeapAlloc, OpLoad, OpStore, OpWriteBarrier,
 		OpStringConcat, OpStringEq,
 		OpIfaceInvoke, OpDeferPush, OpDeferRun, OpGoSpawn,
-		OpCall, OpForeignCall, OpIntrinsic, OpPreemptCheck, OpCoroSuspend:
+		OpCall, OpForeignCall, OpIntrinsic, OpPreemptCheck, OpCoroSuspend,
+		OpSliceMake, OpSliceAppend, OpCallClosure,
+		OpMapMake, OpMapGet, OpMapSet, OpMapDelete, OpMapLen:
 		return true
 	default:
 		return false
@@ -179,7 +211,9 @@ func (o Op) ProducesMem() bool {
 	case OpInitMem, OpAlloc, OpHeapAlloc, OpStore, OpWriteBarrier,
 		OpStringConcat, OpStringEq,
 		OpIfaceInvoke, OpDeferPush, OpDeferRun, OpGoSpawn,
-		OpCall, OpForeignCall, OpIntrinsic, OpPreemptCheck, OpCoroSuspend:
+		OpCall, OpForeignCall, OpIntrinsic, OpPreemptCheck, OpCoroSuspend,
+		OpSliceMake, OpSliceAppend, OpCallClosure,
+		OpMapMake, OpMapGet, OpMapSet, OpMapDelete, OpMapLen:
 		return true
 	default:
 		return false

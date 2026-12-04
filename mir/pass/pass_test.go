@@ -1,0 +1,126 @@
+package pass
+
+import (
+	"testing"
+
+	"github.com/xgo-dev/llgo2/hir"
+	"github.com/xgo-dev/llgo2/mir"
+	"github.com/xgo-dev/llgo2/target"
+)
+
+func TestEscapePromotesNonEscapingHeapAllocAndTagsNoScan(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},
+		{Kind: hir.TypeInt64, Size: 8, Align: 8, HasPointers: false},
+	}
+
+	fn := mir.NewFunc("localNew", spec)
+	// Non-escaping heap alloc: p := new(42); return *p
+	p := fn.Emit(0, mir.OpHeapAlloc, 1, 8, "p", 0, 1, 0)
+	c := fn.Emit(0, mir.OpConstInt, 1, 42, "", 0, 1)
+	st := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 1, p, c, p)
+	ld := fn.Emit(0, mir.OpLoad, 1, 0, "", 0, 1, p, st)
+	fn.SetReturn(0, ld, st)
+
+	var stats Stats
+	if err := RunFunc(fn, types, DefaultOptions(2), &stats); err != nil {
+		t.Fatalf("RunFunc failed: %v", err)
+	}
+	if stats.StackPromoted != 1 || fn.Values[p].Op != mir.OpAlloc {
+		t.Fatalf("expected non-escaping OpHeapAlloc promoted to OpAlloc, got op=%v stats=%+v", fn.Values[p].Op, stats)
+	}
+	if stats.NoScanTagged != 1 || (fn.Values[p].Flags&mir.FlagNoScan) == 0 {
+		t.Fatalf("expected FlagNoScan on int64 alloc, flags=%v", fn.Values[p].Flags)
+	}
+
+	// Escaping heap alloc (returned directly) MUST stay OpHeapAlloc.
+	fnEsc := mir.NewFunc("escNew", spec)
+	p2 := fnEsc.Emit(0, mir.OpHeapAlloc, 1, 8, "p2", 0, 1, 0)
+	fnEsc.SetReturn(0, p2, p2)
+	var statsEsc Stats
+	if err := RunFunc(fnEsc, types, DefaultOptions(2), &statsEsc); err != nil {
+		t.Fatalf("RunFunc(esc) failed: %v", err)
+	}
+	if statsEsc.StackPromoted != 0 || fnEsc.Values[p2].Op != mir.OpHeapAlloc {
+		t.Fatalf("escaping OpHeapAlloc must NOT be promoted: op=%v", fnEsc.Values[p2].Op)
+	}
+}
+
+func TestProveBoundsCheckElimination(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	fn := mir.NewFunc("sumStr", spec)
+	sParam := fn.Emit(0, mir.OpParam, 1, 0, "s", 0, 1)
+	iSlot := fn.Emit(0, mir.OpAlloc, 2, 0, "i", 0, 1, 0)
+	z := fn.Emit(0, mir.OpConstInt, 2, 0, "", 0, 1)
+	st0 := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 1, iSlot, z, iSlot)
+
+	hdr := fn.NewBlock("for.hdr")
+	body := fn.NewBlock("for.body")
+	exit := fn.NewBlock("for.exit")
+	fn.SetJump(0, hdr)
+
+	memPhi := fn.Emit(hdr, mir.OpPhi, 0, 0, "mem", mir.FlagIsMem, 2, st0, st0)
+	preempt := fn.Emit(hdr, mir.OpPreemptCheck, 0, 0, "", mir.FlagInLoop, 2, memPhi)
+	iVal := fn.Emit(hdr, mir.OpLoad, 2, 0, "", 0, 2, iSlot, preempt)
+	sLen := fn.Emit(hdr, mir.OpStringLen, 2, 0, "", 0, 2, sParam)
+	cond := fn.Emit(hdr, mir.OpCmpLt, 3, 0, "", 0, 2, iVal, sLen)
+	fn.SetBranch(hdr, cond, body, exit)
+
+	iBody := fn.Emit(body, mir.OpLoad, 2, 0, "", 0, 3, iSlot, preempt)
+	idxOp := fn.Emit(body, mir.OpSliceIndex, 4, 0, "", 0, 3, sParam, iBody)
+	one := fn.Emit(body, mir.OpConstInt, 2, 1, "", 0, 3)
+	iNext := fn.Emit(body, mir.OpAdd, 2, 0, "", 0, 3, iBody, one)
+	stBack := fn.Emit(body, mir.OpStore, 0, 0, "", 0, 3, iSlot, iNext, preempt)
+	fn.SetJump(body, hdr)
+	fn.Args[fn.Values[memPhi].ArgOff+1] = stBack
+
+	fn.SetReturn(exit, idxOp, preempt) // Use a dominating return value instead.
+	fn.Blocks[exit].RetVal = sLen
+
+	var stats Stats
+	if err := RunFunc(fn, nil, DefaultOptions(2), &stats); err != nil {
+		t.Fatalf("RunFunc failed: %v", err)
+	}
+	if stats.BoundsElided != 1 || (fn.Values[idxOp].Flags&mir.FlagInBounds) == 0 {
+		t.Fatalf("expected BCE to mark OpSliceIndex FlagInBounds, stats=%+v", stats)
+	}
+	if stats.LoopsStripped != 1 || fn.Values[preempt].AuxInt != DefaultStripMineChunk {
+		t.Fatalf("expected StripMining to tag countable loop header, stats=%+v aux=%d", stats, fn.Values[preempt].AuxInt)
+	}
+}
+
+func TestDevirtIntrinsicsAndDeadMethodPruning(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+
+	// Function with MakeInterface + IfaceInvoke + math.Sqrt call.
+	mainFn := mir.NewFunc("main.main", spec)
+	c := mainFn.Emit(0, mir.OpConstInt, 1, 7, "", 0, 1)
+	mk := mainFn.Emit(0, mir.OpMakeInterface, 2, 0, "main.Dog", 0, 1, c)
+	inv := mainFn.Emit(0, mir.OpIfaceInvoke, 1, 0, "Speak", 0, 2, mk, 0)
+	fval := mainFn.Emit(0, mir.OpConstFloat, 3, 0, "9.0", 0, 3)
+	sq := mainFn.Emit(0, mir.OpCall, 3, 0, "math.Sqrt", 0, 3, fval, inv)
+	mainFn.SetReturn(0, mir.NoValue, sq)
+
+	dogSpeak := mir.NewFunc("main.Dog.Speak", spec)
+	dogSpeak.SetReturn(0, mir.NoValue, 0)
+
+	unusedFn := mir.NewFunc("main.UnusedHelper", spec)
+	unusedFn.SetReturn(0, mir.NoValue, 0)
+
+	var stats Stats
+	if err := RunFunc(mainFn, nil, DefaultOptions(2), &stats); err != nil {
+		t.Fatalf("RunFunc failed: %v", err)
+	}
+	if stats.Devirtualized != 1 || mainFn.Values[inv].Op != mir.OpCall || mainFn.Values[inv].AuxSym != "main.Dog.Speak" {
+		t.Fatalf("expected Devirt to rewrite IfaceInvoke -> direct Call main.Dog.Speak, got op=%v sym=%q", mainFn.Values[inv].Op, mainFn.Values[inv].AuxSym)
+	}
+	if stats.IntrinsicsFound != 1 || mainFn.Values[sq].Op != mir.OpIntrinsic || mainFn.Values[sq].AuxSym != "llvm.sqrt" {
+		t.Fatalf("expected math.Sqrt -> OpIntrinsic(llvm.sqrt), got op=%v sym=%q", mainFn.Values[sq].Op, mainFn.Values[sq].AuxSym)
+	}
+
+	kept := PruneDeadFuncs([]*mir.Func{mainFn, dogSpeak, unusedFn}, []string{"main.main"}, &stats)
+	if len(kept) != 2 || stats.DeadFuncsPruned != 1 {
+		t.Fatalf("expected DeadMethod pruning to keep 2 and prune 1, kept=%d stats=%+v", len(kept), stats)
+	}
+}

@@ -16,6 +16,7 @@ import (
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/internal/gofront/types2"
 	"github.com/xgo-dev/llgo2/mir"
+	"github.com/xgo-dev/llgo2/mir/pass"
 	"github.com/xgo-dev/llgo2/target"
 )
 
@@ -84,7 +85,7 @@ func CompilePackage(req CompileRequest) (*backend.Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	unit, err := buildBackendUnit(reader, req.Target, true)
+	unit, err := buildBackendUnit(reader, req.Target, true, int(req.Opts.OptLevel))
 	if err != nil {
 		return nil, err
 	}
@@ -220,7 +221,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 
 		// Do not synthesize C main inside the package archive itself; we synthesize a
 		// dedicated entry object at link time that calls all initSyms in dependency order.
-		unit, err := buildBackendUnit(reader, req.Target, false)
+		unit, err := buildBackendUnit(reader, req.Target, false, int(req.Opts.OptLevel))
 		if err != nil {
 			return stats, err
 		}
@@ -292,11 +293,22 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	return stats, nil
 }
 
-func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool) (*backend.Unit, error) {
+func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, optLevel int) (*backend.Unit, error) {
 	unit := &backend.Unit{
 		PkgPath: reader.Pkg.Path,
 		Target:  spec,
 		Types:   reader.Pkg.Types,
+	}
+
+	for _, vt := range reader.Pkg.VTables {
+		ms := make([]string, len(vt.Methods))
+		for i, m := range vt.Methods {
+			ms[i] = reader.Pkg.Str(m)
+		}
+		unit.VTables = append(unit.VTables, backend.VTableDecl{
+			Sym:     reader.Pkg.Str(vt.Sym),
+			Methods: ms,
+		})
 	}
 
 	for _, g := range reader.Pkg.Globals {
@@ -358,6 +370,13 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool) (*b
 			if err := mir.Verify(mfn); err != nil {
 				return nil, fmt.Errorf("MIR verification failed for %s: %w", sym, err)
 			}
+			if optLevel > 0 {
+				pOpts := pass.DefaultOptions(optLevel)
+				pOpts.Pkg = reader.Pkg
+				if err := pass.RunFunc(mfn, reader.Pkg.Types, pOpts, nil); err != nil {
+					return nil, fmt.Errorf("MIR pass failed for %s: %w", sym, err)
+				}
+			}
 			unit.Funcs = append(unit.Funcs, mfn)
 			if synthMain && reader.Pkg.Name == "main" && goName == "main" {
 				unit.EntryMain = sym
@@ -366,6 +385,15 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool) (*b
 				unit.InitSyms = append(unit.InitSyms, sym)
 			}
 		}
+	}
+	if optLevel > 0 && synthMain && unit.EntryMain != "" {
+		roots := make([]string, 0, 1+len(unit.InitSyms))
+		roots = append(roots, unit.EntryMain)
+		roots = append(roots, unit.InitSyms...)
+		for _, vt := range unit.VTables {
+			roots = append(roots, vt.Methods...)
+		}
+		unit.Funcs = pass.PruneDeadFuncs(unit.Funcs, roots, nil)
 	}
 	return unit, nil
 }

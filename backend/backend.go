@@ -41,6 +41,12 @@ type GlobalDecl struct {
 	IsExternal bool
 }
 
+// VTableDecl describes a concrete-to-interface method dispatch table.
+type VTableDecl struct {
+	Sym     string
+	Methods []string
+}
+
 // Unit is one self-contained compilation unit lowered to Low-MIR and handed to
 // a Backend in a single batch call.
 type Unit struct {
@@ -49,6 +55,7 @@ type Unit struct {
 	Types     []hir.TypeDesc
 	Globals   []GlobalDecl
 	Decls     []FuncDecl
+	VTables   []VTableDecl
 	Funcs     []*mir.Func
 	EntryMain string   // Non-empty when this unit synthesizes C main()
 	InitSyms  []string // Ordered package init() symbols invoked before EntryMain

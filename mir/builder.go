@@ -33,18 +33,24 @@ func BuildFunc(pkg *hir.Package, fsum *hir.FuncSummary, body *hir.FuncBody, spec
 
 	paramIdx := 0
 	for i, lv := range body.Locals {
+		var slot ValueID
+		if lv.Escapes {
+			sz := mb.typeSize(lv.Type)
+			if sz <= 0 {
+				sz = 8
+			}
+			slot = fn.Emit(0, OpHeapAlloc, lv.Type, sz, pkg.Str(lv.Name), FlagEscapes, 0, mb.curMem)
+			mb.curMem = slot
+		} else {
+			slot = fn.Emit(0, OpAlloc, lv.Type, 0, pkg.Str(lv.Name), 0, 0, mb.curMem)
+			mb.curMem = slot
+		}
+		mb.localSlot[i] = slot
 		if lv.IsParam {
 			pv := fn.Emit(0, OpParam, lv.Type, int64(paramIdx), pkg.Str(lv.Name), 0, 0)
-			slot := fn.Emit(0, OpAlloc, lv.Type, 0, pkg.Str(lv.Name), 0, 0, mb.curMem)
-			mb.curMem = slot
 			st := fn.Emit(0, OpStore, 0, 0, "", 0, 0, slot, pv, mb.curMem)
 			mb.curMem = st
-			mb.localSlot[i] = slot
 			paramIdx++
-		} else {
-			slot := fn.Emit(0, OpAlloc, lv.Type, 0, pkg.Str(lv.Name), 0, 0, mb.curMem)
-			mb.curMem = slot
-			mb.localSlot[i] = slot
 		}
 	}
 
@@ -119,6 +125,18 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 			}
 
 		case hir.StmtAssignAddr:
+			// Map element assignment: m[k] = v.
+			if s.Target.Kind == hir.ExprIndex && len(s.Target.Args) == 2 && mb.typeKind(s.Target.Args[0].Type) == hir.TypeMap {
+				m := mb.lowerExpr(&s.Target.Args[0])
+				k := mb.lowerExpr(&s.Target.Args[1])
+				v := mb.lowerExpr(&s.Expr)
+				valSz := mb.typeSize(s.Target.Type)
+				if valSz <= 0 {
+					valSz = 8
+				}
+				mb.curMem = mb.fn.Emit(mb.curBlock, OpMapSet, s.Target.Args[0].Type, valSz, "", 0, s.Line, m, k, v, mb.curMem)
+				continue
+			}
 			ptr := mb.lowerAddr(&s.Target)
 			val := mb.lowerExpr(&s.Expr)
 			mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, s.Line, ptr, val, mb.curMem)
@@ -292,6 +310,15 @@ func (mb *mirBuilder) lowerAddr(e *hir.Expr) ValueID {
 			structTid = mb.pkg.Types[structTid].Elem
 		}
 		return mb.fn.Emit(mb.curBlock, OpFieldAddr, structTid, int64(e.FieldIdx), "", 0, e.Line, basePtr)
+	case hir.ExprIndex:
+		base := &e.Args[0]
+		idx := mb.lowerExpr(&e.Args[1])
+		if mb.typeKind(base.Type) == hir.TypeArray {
+			arrPtr := mb.lowerAddr(base)
+			return mb.fn.Emit(mb.curBlock, OpSliceElemAddr, base.Type, 1, "", 0, e.Line, arrPtr, idx)
+		}
+		sliceVal := mb.lowerExpr(base)
+		return mb.fn.Emit(mb.curBlock, OpSliceElemAddr, e.Type, 0, "", 0, e.Line, sliceVal, idx)
 	case hir.ExprComposite:
 		// Heap-allocate addressable composite literal &T{...} so pointers may escape safely.
 		size := mb.typeSize(e.Type)
@@ -352,16 +379,42 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		val := mb.lowerExpr(base)
 		return mb.fn.Emit(mb.curBlock, OpFieldExtract, e.Type, int64(e.FieldIdx), "", 0, e.Line, val)
 	case hir.ExprComposite:
-		slot := mb.fn.Emit(mb.curBlock, OpAlloc, e.Type, 0, "", 0, e.Line, mb.curMem)
-		mb.curMem = slot
-		// Zero-initialize struct fields first by storing zero or initializing each field.
-		for i := range e.Args {
-			fidx := int64(e.FieldInits[i])
-			fptr := mb.fn.Emit(mb.curBlock, OpFieldAddr, e.Type, fidx, "", 0, e.Line, slot)
-			fval := mb.lowerExpr(&e.Args[i])
-			mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, fptr, fval, mb.curMem)
+		switch mb.typeKind(e.Type) {
+		case hir.TypeSlice:
+			elemTid := mb.pkg.Types[e.Type].Elem
+			elemSz := mb.typeSize(elemTid)
+			n := int64(len(e.Args))
+			nVal := mb.fn.Emit(mb.curBlock, OpConstInt, 0, n, "", 0, e.Line)
+			sVal := mb.fn.Emit(mb.curBlock, OpSliceMake, e.Type, elemSz, "", 0, e.Line, nVal, nVal, mb.curMem)
+			mb.curMem = sVal
+			for i := range e.Args {
+				idxVal := mb.fn.Emit(mb.curBlock, OpConstInt, 0, int64(i), "", 0, e.Line)
+				eptr := mb.fn.Emit(mb.curBlock, OpSliceElemAddr, elemTid, 0, "", FlagInBounds, e.Line, sVal, idxVal)
+				ev := mb.lowerExpr(&e.Args[i])
+				mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, eptr, ev, mb.curMem)
+			}
+			return sVal
+		case hir.TypeArray:
+			slot := mb.fn.Emit(mb.curBlock, OpAlloc, e.Type, 0, "", 0, e.Line, mb.curMem)
+			mb.curMem = slot
+			for i := range e.Args {
+				idxVal := mb.fn.Emit(mb.curBlock, OpConstInt, 0, int64(i), "", 0, e.Line)
+				eptr := mb.fn.Emit(mb.curBlock, OpSliceElemAddr, e.Type, 1, "", FlagInBounds, e.Line, slot, idxVal)
+				ev := mb.lowerExpr(&e.Args[i])
+				mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, eptr, ev, mb.curMem)
+			}
+			return mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", 0, e.Line, slot, mb.curMem)
+		default:
+			slot := mb.fn.Emit(mb.curBlock, OpAlloc, e.Type, 0, "", 0, e.Line, mb.curMem)
+			mb.curMem = slot
+			for i := range e.Args {
+				fidx := int64(e.FieldInits[i])
+				fptr := mb.fn.Emit(mb.curBlock, OpFieldAddr, e.Type, fidx, "", 0, e.Line, slot)
+				fval := mb.lowerExpr(&e.Args[i])
+				mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, fptr, fval, mb.curMem)
+			}
+			return mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", 0, e.Line, slot, mb.curMem)
 		}
-		return mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", 0, e.Line, slot, mb.curMem)
 	case hir.ExprNew:
 		elemTid := e.Type
 		if mb.typeKind(elemTid) == hir.TypePointer {
@@ -377,8 +430,135 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		}
 		return ptr
 	case hir.ExprLen:
+		arg := &e.Args[0]
+		switch mb.typeKind(arg.Type) {
+		case hir.TypeMap:
+			m := mb.lowerExpr(arg)
+			res := mb.fn.Emit(mb.curBlock, OpMapLen, e.Type, 0, "", 0, e.Line, m, mb.curMem)
+			mb.curMem = res
+			return res
+		case hir.TypeArray:
+			arrLen := mb.pkg.Types[arg.Type].Len
+			return mb.fn.Emit(mb.curBlock, OpConstInt, e.Type, arrLen, "", 0, e.Line)
+		default:
+			x := mb.lowerExpr(arg)
+			return mb.fn.Emit(mb.curBlock, OpStringLen, e.Type, 0, "", 0, e.Line, x)
+		}
+	case hir.ExprCap:
 		x := mb.lowerExpr(&e.Args[0])
-		return mb.fn.Emit(mb.curBlock, OpStringLen, e.Type, 0, "", 0, e.Line, x)
+		return mb.fn.Emit(mb.curBlock, OpSliceCap, e.Type, 0, "", 0, e.Line, x)
+	case hir.ExprMake:
+		if mb.typeKind(e.Type) == hir.TypeMap {
+			valTid := mb.pkg.Types[e.Type].Elem
+			valSz := mb.typeSize(valTid)
+			if valSz <= 0 {
+				valSz = 8
+			}
+			res := mb.fn.Emit(mb.curBlock, OpMapMake, e.Type, valSz, "", 0, e.Line, mb.curMem)
+			mb.curMem = res
+			return res
+		}
+		// make([]T, len[, cap])
+		elemTid := mb.pkg.Types[e.Type].Elem
+		elemSz := mb.typeSize(elemTid)
+		lenVal := mb.lowerExpr(&e.Args[0])
+		capVal := lenVal
+		if len(e.Args) >= 2 {
+			capVal = mb.lowerExpr(&e.Args[1])
+		}
+		res := mb.fn.Emit(mb.curBlock, OpSliceMake, e.Type, elemSz, "", 0, e.Line, lenVal, capVal, mb.curMem)
+		mb.curMem = res
+		return res
+	case hir.ExprAppend:
+		elemTid := mb.pkg.Types[e.Type].Elem
+		elemSz := mb.typeSize(elemTid)
+		cur := mb.lowerExpr(&e.Args[0])
+		for i := 1; i < len(e.Args); i++ {
+			ev := mb.lowerExpr(&e.Args[i])
+			cur = mb.fn.Emit(mb.curBlock, OpSliceAppend, e.Type, elemSz, "", 0, e.Line, cur, ev, mb.curMem)
+			mb.curMem = cur
+		}
+		return cur
+	case hir.ExprSlice:
+		base := mb.lowerExpr(&e.Args[0])
+		var lo, hi ValueID
+		if e.Args[1].Kind != hir.ExprInvalid {
+			lo = mb.lowerExpr(&e.Args[1])
+		} else {
+			lo = mb.fn.Emit(mb.curBlock, OpConstInt, 0, 0, "", 0, e.Line)
+		}
+		if e.Args[2].Kind != hir.ExprInvalid {
+			hi = mb.lowerExpr(&e.Args[2])
+		} else {
+			hi = mb.fn.Emit(mb.curBlock, OpStringLen, 0, 0, "", 0, e.Line, base)
+		}
+		elemSz := int64(1)
+		if mb.typeKind(e.Type) == hir.TypeSlice {
+			elemSz = mb.typeSize(mb.pkg.Types[e.Type].Elem)
+		}
+		return mb.fn.Emit(mb.curBlock, OpSliceSub, e.Type, elemSz, "", 0, e.Line, base, lo, hi)
+	case hir.ExprTuple:
+		vals := make([]ValueID, len(e.Args))
+		for i := range e.Args {
+			vals[i] = mb.lowerExpr(&e.Args[i])
+		}
+		return mb.fn.Emit(mb.curBlock, OpPackTuple, e.Type, 0, "", 0, e.Line, vals...)
+	case hir.ExprExtract:
+		tup := mb.lowerExpr(&e.Args[0])
+		return mb.fn.Emit(mb.curBlock, OpExtractTuple, e.Type, int64(e.FieldIdx), "", 0, e.Line, tup)
+	case hir.ExprClosure:
+		var envPtr ValueID
+		if len(e.Args) > 0 {
+			envStructTid := hir.TypeID(e.FieldIdx)
+			envSz := mb.typeSize(envStructTid)
+			if envSz <= 0 {
+				envSz = int64(len(e.Args)) * 8
+			}
+			envPtr = mb.fn.Emit(mb.curBlock, OpHeapAlloc, envStructTid, envSz, ".env", FlagEscapes, e.Line, mb.curMem)
+			mb.curMem = envPtr
+			for i := range e.Args {
+				fptr := mb.fn.Emit(mb.curBlock, OpFieldAddr, envStructTid, int64(i), "", 0, e.Line, envPtr)
+				cv := mb.lowerExpr(&e.Args[i])
+				mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, fptr, cv, mb.curMem)
+			}
+		} else {
+			envPtr = mb.fn.Emit(mb.curBlock, OpConstNil, 0, 0, "", 0, e.Line)
+		}
+		fnSym := mb.pkg.Str(mb.pkg.Funcs[e.FuncRef].Sym)
+		return mb.fn.Emit(mb.curBlock, OpMakeClosure, e.Type, 0, fnSym, 0, e.Line, envPtr)
+	case hir.ExprCallClosure:
+		args := make([]ValueID, 0, len(e.Args)+1)
+		for i := range e.Args {
+			args = append(args, mb.lowerExpr(&e.Args[i]))
+		}
+		args = append(args, mb.curMem)
+		sigTid := int64(e.Args[0].Type)
+		res := mb.fn.Emit(mb.curBlock, OpCallClosure, e.Type, sigTid, "", 0, e.Line, args...)
+		mb.curMem = res
+		return res
+	case hir.ExprMakeIface:
+		val := mb.lowerExpr(&e.Args[0])
+		return mb.fn.Emit(mb.curBlock, OpMakeInterface, e.Type, e.IntVal, mb.pkg.Str(e.ExtSym), 0, e.Line, val)
+	case hir.ExprIfaceCall:
+		args := make([]ValueID, 0, len(e.Args)+1)
+		for i := range e.Args {
+			args = append(args, mb.lowerExpr(&e.Args[i]))
+		}
+		args = append(args, mb.curMem)
+		res := mb.fn.Emit(mb.curBlock, OpIfaceInvoke, e.Type, int64(e.FieldIdx), mb.pkg.Str(e.StrVal), 0, e.Line, args...)
+		mb.curMem = res
+		return res
+	case hir.ExprDelete:
+		m := mb.lowerExpr(&e.Args[0])
+		k := mb.lowerExpr(&e.Args[1])
+		mb.curMem = mb.fn.Emit(mb.curBlock, OpMapDelete, e.Args[0].Type, 0, "", 0, e.Line, m, k, mb.curMem)
+		return mb.curMem
+	case hir.ExprMapIndexOk:
+		m := mb.lowerExpr(&e.Args[0])
+		k := mb.lowerExpr(&e.Args[1])
+		res := mb.fn.Emit(mb.curBlock, OpMapGet, e.Type, 1, "", 0, e.Line, m, k, mb.curMem)
+		mb.curMem = res
+		return res
 	case hir.ExprBinary:
 		// Short-circuit && and ||.
 		if e.Op == hir.BinLogAnd || e.Op == hir.BinLogOr {
@@ -467,6 +647,13 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		mb.curMem = res
 		return res
 	case hir.ExprIndex:
+		if mb.typeKind(e.Args[0].Type) == hir.TypeMap {
+			m := mb.lowerExpr(&e.Args[0])
+			k := mb.lowerExpr(&e.Args[1])
+			res := mb.fn.Emit(mb.curBlock, OpMapGet, e.Type, 0, "", 0, e.Line, m, k, mb.curMem)
+			mb.curMem = res
+			return res
+		}
 		base := mb.lowerExpr(&e.Args[0])
 		idx := mb.lowerExpr(&e.Args[1])
 		return mb.fn.Emit(mb.curBlock, OpSliceIndex, e.Type, 0, "", 0, e.Line, base, idx)

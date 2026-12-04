@@ -3,6 +3,7 @@ package hir
 import (
 	"fmt"
 	"go/constant"
+	"sort"
 
 	"github.com/xgo-dev/llgo2/directive"
 	"github.com/xgo-dev/llgo2/frontend"
@@ -19,13 +20,16 @@ func Build(cp *frontend.CheckedPackage) *Package {
 // Unified HIR summaries (for cross-package linkname, NonBlocking, and MaySuspend resolution).
 func BuildWithDeps(cp *frontend.CheckedPackage, deps map[string]*Package) *Package {
 	b := &builder{
-		cp:        cp,
-		deps:      deps,
-		pkg:       NewPackage(cp.Pkg.Path(), cp.Pkg.Name(), cp.GoVersion, cp.Target.Fingerprint()),
-		typeMap:   make(map[types2.Type]TypeID),
-		funcMap:   make(map[*types2.Func]FuncID),
-		globalMap: make(map[*types2.Var]GlobalID),
-		extMap:    make(map[string]bool),
+		cp:         cp,
+		deps:       deps,
+		pkg:        NewPackage(cp.Pkg.Path(), cp.Pkg.Name(), cp.GoVersion, cp.Target.Fingerprint()),
+		typeMap:    make(map[types2.Type]TypeID),
+		funcMap:    make(map[*types2.Func]FuncID),
+		globalMap:  make(map[*types2.Var]GlobalID),
+		extMap:     make(map[string]bool),
+		vtableMap:  make(map[string]int32),
+		thunkMap:   make(map[string]FuncID),
+		valWrapMap: make(map[string]string),
 	}
 	b.pkg.PkgKind = cp.Meta.Pkg.Kind
 	b.pkg.PkgArg = cp.Meta.Pkg.KindArg
@@ -135,13 +139,17 @@ func GlobalSymbol(v *types2.Var) string {
 }
 
 type builder struct {
-	cp        *frontend.CheckedPackage
-	deps      map[string]*Package
-	pkg       *Package
-	typeMap   map[types2.Type]TypeID
-	funcMap   map[*types2.Func]FuncID
-	globalMap map[*types2.Var]GlobalID
-	extMap    map[string]bool
+	cp         *frontend.CheckedPackage
+	deps       map[string]*Package
+	pkg        *Package
+	typeMap    map[types2.Type]TypeID
+	funcMap    map[*types2.Func]FuncID
+	globalMap  map[*types2.Var]GlobalID
+	extMap     map[string]bool
+	vtableMap  map[string]int32
+	thunkMap   map[string]FuncID
+	valWrapMap map[string]string
+	anonSeq    int
 }
 
 func (b *builder) registerGlobal(v *types2.Var) GlobalID {
@@ -281,12 +289,51 @@ func (b *builder) internType(t types2.Type) TypeID {
 		}
 	case *types2.Interface:
 		td.Kind = TypeInterface
+		methods := sortedInterfaceMethods(u)
+		if len(methods) > 0 {
+			td.Fields = make([]FieldDesc, len(methods))
+			for i, m := range methods {
+				td.Fields[i] = FieldDesc{
+					Name:   b.pkg.Intern(m.Name()),
+					Type:   b.internType(m.Type()),
+					Offset: int64(i),
+				}
+			}
+		}
 	case *types2.Signature:
 		td.Kind = TypeSignature
+		// Encode param types with Offset=0 and result types with Offset=1.
+		for i := 0; i < u.Params().Len(); i++ {
+			td.Fields = append(td.Fields, FieldDesc{
+				Name:   b.pkg.Intern(u.Params().At(i).Name()),
+				Type:   b.internType(u.Params().At(i).Type()),
+				Offset: 0,
+			})
+		}
+		for i := 0; i < u.Results().Len(); i++ {
+			td.Fields = append(td.Fields, FieldDesc{
+				Name:   b.pkg.Intern(u.Results().At(i).Name()),
+				Type:   b.internType(u.Results().At(i).Type()),
+				Offset: 1,
+			})
+		}
 	case *types2.Map:
 		td.Kind = TypeMap
+		td.Elem = b.internType(u.Elem())
+		td.Len = int64(b.internType(u.Key()))
 	case *types2.Chan:
 		td.Kind = TypeChan
+	case *types2.Tuple:
+		td.Kind = TypeTuple
+		td.Fields = make([]FieldDesc, u.Len())
+		for i := 0; i < u.Len(); i++ {
+			v := u.At(i)
+			td.Fields[i] = FieldDesc{
+				Name:   b.pkg.Intern(v.Name()),
+				Type:   b.internType(v.Type()),
+				Offset: int64(i),
+			}
+		}
 	}
 	b.pkg.Types[id] = td
 	return id
@@ -368,12 +415,14 @@ func (b *builder) registerFunc(fn *types2.Func, fd *syntax.FuncDecl) FuncID {
 }
 
 func (b *builder) buildFuncBody(fid FuncID, fn *types2.Func, fd *syntax.FuncDecl) {
+	sig, _ := fn.Type().(*types2.Signature)
 	fb := &funcBuilder{
 		b:      b,
+		sig:    sig,
 		body:   &FuncBody{Func: fid},
 		locals: make(map[*types2.Var]int32),
 	}
-	if sig, ok := fn.Type().(*types2.Signature); ok {
+	if sig != nil {
 		if sig.Recv() != nil {
 			fb.addLocal(sig.Recv(), true)
 		}
@@ -433,8 +482,12 @@ func (b *builder) buildPackageInit(varInits []varInitItem, initDecls []*syntax.F
 
 type funcBuilder struct {
 	b            *builder
+	sig          *types2.Signature
 	body         *FuncBody
 	locals       map[*types2.Var]int32
+	captured     map[*types2.Var]int32 // If inside a closure, maps captured outer var -> field idx in env struct
+	envLocalIdx  int32                 // LocalIdx of env pointer param (when captured != nil)
+	envPtrType   TypeID
 	namedResults []int32
 	hasLoop      bool
 	cost         int
@@ -460,14 +513,48 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 		fb.cost++
 		switch s := st.(type) {
 		case *syntax.ReturnStmt:
+			line := uint32(s.Pos().Line())
 			var ret Expr
 			if s.Results != nil {
-				ret = fb.lowerExpr(s.Results)
+				if lst, ok := s.Results.(*syntax.ListExpr); ok {
+					args := make([]Expr, len(lst.ElemList))
+					var resTypes []TypeID
+					for i, re := range lst.ElemList {
+						ev := fb.lowerExpr(re)
+						if fb.sig != nil && i < fb.sig.Results().Len() {
+							dstT := fb.sig.Results().At(i).Type()
+							srcT := fb.b.cp.Info.Types[re].Type
+							ev = fb.maybeBoxInterface(ev, srcT, dstT, line)
+							resTypes = append(resTypes, fb.b.internType(dstT))
+						} else {
+							resTypes = append(resTypes, ev.Type)
+						}
+						args[i] = ev
+					}
+					tupTid := fb.b.internTupleTypes(resTypes)
+					ret = Expr{Kind: ExprTuple, Type: tupTid, Args: args, Line: line}
+				} else {
+					ret = fb.lowerExpr(s.Results)
+					if fb.sig != nil && fb.sig.Results().Len() == 1 {
+						dstT := fb.sig.Results().At(0).Type()
+						srcT := fb.b.cp.Info.Types[s.Results].Type
+						ret = fb.maybeBoxInterface(ret, srcT, dstT, line)
+					}
+				}
 			} else if len(fb.namedResults) == 1 {
 				idx := fb.namedResults[0]
-				ret = Expr{Kind: ExprLocal, Type: fb.body.Locals[idx].Type, LocalIdx: idx, Line: uint32(s.Pos().Line())}
+				ret = Expr{Kind: ExprLocal, Type: fb.body.Locals[idx].Type, LocalIdx: idx, Line: line}
+			} else if len(fb.namedResults) > 1 {
+				args := make([]Expr, len(fb.namedResults))
+				resTypes := make([]TypeID, len(fb.namedResults))
+				for i, idx := range fb.namedResults {
+					args[i] = Expr{Kind: ExprLocal, Type: fb.body.Locals[idx].Type, LocalIdx: idx, Line: line}
+					resTypes[i] = fb.body.Locals[idx].Type
+				}
+				tupTid := fb.b.internTupleTypes(resTypes)
+				ret = Expr{Kind: ExprTuple, Type: tupTid, Args: args, Line: line}
 			}
-			out = append(out, Stmt{Kind: StmtReturn, Expr: ret, Line: uint32(s.Pos().Line())})
+			out = append(out, Stmt{Kind: StmtReturn, Expr: ret, Line: line})
 
 		case *syntax.AssignStmt:
 			line := uint32(s.Pos().Line())
@@ -479,23 +566,65 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 				out = append(out, fb.assignTo(s.Lhs, rhs, line))
 				continue
 			}
-			// Handle multi-LHS assignments (e.g. a, b := 1, 2 or _, rem := Div64(...)).
+			// Handle multi-LHS assignments (e.g. a, b := 1, 2 or q, r := divmod(x, y) or v, ok := m[k]).
 			if lhsList, ok := s.Lhs.(*syntax.ListExpr); ok {
 				if rhsList, ok := s.Rhs.(*syntax.ListExpr); ok && len(lhsList.ElemList) == len(rhsList.ElemList) {
-					for i := range lhsList.ElemList {
-						out = append(out, fb.assignTo(lhsList.ElemList[i], fb.lowerExpr(rhsList.ElemList[i]), line))
+					// Evaluate all RHS first into temps (preserving parallel swap semantics `a, b = b, a`).
+					tmps := make([]int32, len(rhsList.ElemList))
+					rhsTypes := make([]types2.Type, len(rhsList.ElemList))
+					for i, re := range rhsList.ElemList {
+						ev := fb.lowerExpr(re)
+						rhsTypes[i] = fb.b.cp.Info.Types[re].Type
+						tidx := int32(len(fb.body.Locals))
+						fb.body.Locals = append(fb.body.Locals, LocalVar{Name: fb.b.pkg.Intern(".tmp"), Type: ev.Type})
+						tmps[i] = tidx
+						out = append(out, Stmt{Kind: StmtAssign, LocalIdx: tidx, Expr: ev, Line: line})
+					}
+					for i, le := range lhsList.ElemList {
+						tExpr := Expr{Kind: ExprLocal, Type: fb.body.Locals[tmps[i]].Type, LocalIdx: tmps[i], Line: line}
+						tExpr = fb.maybeBoxInterface(tExpr, rhsTypes[i], fb.b.cp.Info.Types[le].Type, line)
+						out = append(out, fb.assignTo(le, tExpr, line))
 					}
 					continue
 				}
-				// Multi-return RHS (e.g. _, rem := f()): register all local LHS vars and evaluate RHS.
-				for _, le := range lhsList.ElemList {
-					if ln, ok := le.(*syntax.Name); ok && ln.Value != "_" {
-						if v, ok := fb.objOf(ln).(*types2.Var); ok {
-							fb.addLocal(v, false)
+				// Multi-return RHS (e.g. q, r := f() or v, ok := m[k]).
+				var rhsExpr Expr
+				if idxExpr, ok := s.Rhs.(*syntax.IndexExpr); ok {
+					if mType, ok := fb.b.cp.Info.Types[idxExpr.X].Type.Underlying().(*types2.Map); ok {
+						valTid := fb.b.internType(mType.Elem())
+						boolTid := fb.b.internType(types2.Typ[types2.Bool])
+						tupTid := fb.b.internTupleTypes([]TypeID{valTid, boolTid})
+						rhsExpr = Expr{
+							Kind: ExprMapIndexOk,
+							Type: tupTid,
+							Args: []Expr{fb.lowerExpr(idxExpr.X), fb.lowerExpr(idxExpr.Index)},
+							Line: line,
 						}
 					}
 				}
-				out = append(out, Stmt{Kind: StmtExpr, Expr: fb.lowerExpr(s.Rhs), Line: line})
+				if rhsExpr.Kind == ExprInvalid {
+					rhsExpr = fb.lowerExpr(s.Rhs)
+				}
+				tmpIdx := int32(len(fb.body.Locals))
+				fb.body.Locals = append(fb.body.Locals, LocalVar{Name: fb.b.pkg.Intern(".tuple"), Type: rhsExpr.Type})
+				out = append(out, Stmt{Kind: StmtAssign, LocalIdx: tmpIdx, Expr: rhsExpr, Line: line})
+				for i, le := range lhsList.ElemList {
+					if ln, ok := le.(*syntax.Name); ok && ln.Value == "_" {
+						continue
+					}
+					elemTid := fb.b.internType(fb.b.cp.Info.Types[le].Type)
+					if elemTid == 0 && int(rhsExpr.Type) < len(fb.b.pkg.Types) && i < len(fb.b.pkg.Types[rhsExpr.Type].Fields) {
+						elemTid = fb.b.pkg.Types[rhsExpr.Type].Fields[i].Type
+					}
+					ext := Expr{
+						Kind:     ExprExtract,
+						Type:     elemTid,
+						FieldIdx: int32(i),
+						Args:     []Expr{{Kind: ExprLocal, Type: rhsExpr.Type, LocalIdx: tmpIdx, Line: line}},
+						Line:     line,
+					}
+					out = append(out, fb.assignTo(le, ext, line))
+				}
 				continue
 			}
 			if name, ok := s.Lhs.(*syntax.Name); ok && name.Value == "_" {
@@ -512,12 +641,41 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 					Args: []Expr{lhsVal, rhs},
 					Line: line,
 				}
+			} else {
+				rhs = fb.maybeBoxInterface(rhs, fb.b.cp.Info.Types[s.Rhs].Type, fb.b.cp.Info.Types[s.Lhs].Type, line)
 			}
 			out = append(out, fb.assignTo(s.Lhs, rhs, line))
 
 		case *syntax.DeclStmt:
 			for _, d := range s.DeclList {
 				if vd, ok := d.(*syntax.VarDecl); ok {
+					line := uint32(vd.Pos().Line())
+					// Check multi-return var decl: `var a, b = f()`
+					if vd.Values != nil && len(vd.NameList) > 1 {
+						if _, isList := vd.Values.(*syntax.ListExpr); !isList {
+							rhsExpr := fb.lowerExpr(vd.Values)
+							tmpIdx := int32(len(fb.body.Locals))
+							fb.body.Locals = append(fb.body.Locals, LocalVar{Name: fb.b.pkg.Intern(".tuple"), Type: rhsExpr.Type})
+							out = append(out, Stmt{Kind: StmtAssign, LocalIdx: tmpIdx, Expr: rhsExpr, Line: line})
+							for i, name := range vd.NameList {
+								if name.Value == "_" {
+									continue
+								}
+								if v, ok := fb.b.cp.Info.Defs[name].(*types2.Var); ok {
+									idx := fb.addLocal(v, false)
+									ext := Expr{
+										Kind:     ExprExtract,
+										Type:     fb.b.internType(v.Type()),
+										FieldIdx: int32(i),
+										Args:     []Expr{{Kind: ExprLocal, Type: rhsExpr.Type, LocalIdx: tmpIdx, Line: line}},
+										Line:     line,
+									}
+									out = append(out, Stmt{Kind: StmtAssign, LocalIdx: idx, Expr: ext, Line: line})
+								}
+							}
+							continue
+						}
+					}
 					for i, name := range vd.NameList {
 						if name.Value == "_" {
 							continue
@@ -526,13 +684,18 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 							idx := fb.addLocal(v, false)
 							var initExpr Expr
 							if vd.Values != nil {
+								var valNode syntax.Expr
 								if vl, ok := vd.Values.(*syntax.ListExpr); ok && i < len(vl.ElemList) {
-									initExpr = fb.lowerExpr(vl.ElemList[i])
+									valNode = vl.ElemList[i]
 								} else if i == 0 {
-									initExpr = fb.lowerExpr(vd.Values)
+									valNode = vd.Values
+								}
+								if valNode != nil {
+									initExpr = fb.lowerExpr(valNode)
+									initExpr = fb.maybeBoxInterface(initExpr, fb.b.cp.Info.Types[valNode].Type, v.Type(), line)
 								}
 							}
-							out = append(out, Stmt{Kind: StmtAssign, LocalIdx: idx, Expr: initExpr, Line: uint32(vd.Pos().Line())})
+							out = append(out, Stmt{Kind: StmtAssign, LocalIdx: idx, Expr: initExpr, Line: line})
 						}
 					}
 				}
@@ -560,9 +723,9 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 		case *syntax.ForStmt:
 			fb.hasLoop = true
 			line := uint32(s.Pos().Line())
-			// Go 1.22+ range over int: `for i := range N { ... }` or `for range N { ... }`.
+			// Go 1.22+ range over int OR slice/array/string.
 			if rc, ok := s.Init.(*syntax.RangeClause); ok {
-				out = append(out, fb.lowerRangeInt(rc, s.Body.List, line)...)
+				out = append(out, fb.lowerRange(rc, s.Body.List, line)...)
 				continue
 			}
 			if s.Init != nil {
@@ -600,6 +763,95 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 		}
 	}
 	return out
+}
+
+func (fb *funcBuilder) lowerRange(rc *syntax.RangeClause, body []syntax.Stmt, line uint32) []Stmt {
+	xType := fb.b.cp.Info.Types[rc.X].Type
+	if xType != nil {
+		switch xType.Underlying().(type) {
+		case *types2.Slice, *types2.Array, *types2.Basic:
+			// Check Basic: string -> sequence range; integer -> Go 1.22 int range.
+			if b, ok := xType.Underlying().(*types2.Basic); ok && (b.Info()&types2.IsInteger) != 0 {
+				return fb.lowerRangeInt(rc, body, line)
+			}
+			return fb.lowerRangeSeq(rc, body, line)
+		}
+	}
+	return fb.lowerRangeInt(rc, body, line)
+}
+
+func (fb *funcBuilder) lowerRangeSeq(rc *syntax.RangeClause, body []syntax.Stmt, line uint32) []Stmt {
+	seqExpr := fb.lowerExpr(rc.X)
+	seqIdx := int32(len(fb.body.Locals))
+	fb.body.Locals = append(fb.body.Locals, LocalVar{
+		Name: fb.b.pkg.Intern(".range.seq"),
+		Type: seqExpr.Type,
+	})
+	intTid := fb.b.internType(types2.Typ[types2.Int])
+	boolTid := fb.b.internType(types2.Typ[types2.Bool])
+
+	var keyIdx int32 = -1
+	var valIdx int32 = -1
+	var valType types2.Type
+
+	var lhsElems []syntax.Expr
+	if rc.Lhs != nil {
+		if lst, ok := rc.Lhs.(*syntax.ListExpr); ok {
+			lhsElems = lst.ElemList
+		} else {
+			lhsElems = []syntax.Expr{rc.Lhs}
+		}
+	}
+	if len(lhsElems) >= 1 {
+		if n, ok := lhsElems[0].(*syntax.Name); ok && n.Value != "_" {
+			if v, ok := fb.objOf(n).(*types2.Var); ok {
+				keyIdx = fb.addLocal(v, false)
+			}
+		}
+	}
+	if keyIdx < 0 {
+		keyIdx = int32(len(fb.body.Locals))
+		fb.body.Locals = append(fb.body.Locals, LocalVar{Name: fb.b.pkg.Intern(".range.i"), Type: intTid})
+	}
+	if len(lhsElems) >= 2 {
+		if n, ok := lhsElems[1].(*syntax.Name); ok && n.Value != "_" {
+			if v, ok := fb.objOf(n).(*types2.Var); ok {
+				valIdx = fb.addLocal(v, false)
+				valType = v.Type()
+			}
+		}
+	}
+
+	seqVar := Expr{Kind: ExprLocal, Type: seqExpr.Type, LocalIdx: seqIdx, Line: line}
+	keyVar := Expr{Kind: ExprLocal, Type: intTid, LocalIdx: keyIdx, Line: line}
+	zero := Expr{Kind: ExprConstInt, Type: intTid, IntVal: 0, Line: line}
+	one := Expr{Kind: ExprConstInt, Type: intTid, IntVal: 1, Line: line}
+	lenExpr := Expr{Kind: ExprLen, Type: intTid, Args: []Expr{seqVar}, Line: line}
+
+	var loopBody []Stmt
+	if valIdx >= 0 {
+		elemTid := fb.b.internType(valType)
+		elemExpr := Expr{Kind: ExprIndex, Type: elemTid, Args: []Expr{seqVar, keyVar}, Line: line}
+		loopBody = append(loopBody, Stmt{Kind: StmtAssign, LocalIdx: valIdx, Expr: elemExpr, Line: line})
+	}
+	loopBody = append(loopBody, fb.lowerStmts(body)...)
+
+	return []Stmt{
+		{Kind: StmtAssign, LocalIdx: seqIdx, Expr: seqExpr, Line: line},
+		{Kind: StmtAssign, LocalIdx: keyIdx, Expr: zero, Line: line},
+		{
+			Kind: StmtFor,
+			Cond: Expr{Kind: ExprBinary, Type: boolTid, Op: BinLt, Args: []Expr{keyVar, lenExpr}, Line: line},
+			Body: loopBody,
+			Post: []Stmt{{
+				Kind:     StmtAssign,
+				LocalIdx: keyIdx,
+				Expr:     Expr{Kind: ExprBinary, Type: intTid, Op: BinAdd, Args: []Expr{keyVar, one}, Line: line},
+				Line:     line,
+			}},
+			Line: line,
+		},
+	}
 }
 
 func (fb *funcBuilder) lowerRangeInt(rc *syntax.RangeClause, body []syntax.Stmt, line uint32) []Stmt {
@@ -649,6 +901,18 @@ func (fb *funcBuilder) assignTo(lhs syntax.Expr, rhs Expr, line uint32) Stmt {
 			return Stmt{Kind: StmtExpr, Expr: rhs, Line: line}
 		}
 		if v, ok := fb.objOf(name).(*types2.Var); ok {
+			if fieldIdx, isCap := fb.captured[v]; isCap {
+				// Store into captured variable's heap cell via *env.field_k.
+				ptrTid := fb.b.internPointerTo(fb.b.internType(v.Type()))
+				envLoad := Expr{Kind: ExprLocal, Type: fb.envPtrType, LocalIdx: fb.envLocalIdx, Line: line}
+				cellPtr := Expr{Kind: ExprField, Type: ptrTid, FieldIdx: fieldIdx, Args: []Expr{envLoad}, Line: line}
+				return Stmt{
+					Kind:   StmtAssignAddr,
+					Target: Expr{Kind: ExprDeref, Type: fb.b.internType(v.Type()), Args: []Expr{cellPtr}, Line: line},
+					Expr:   rhs,
+					Line:   line,
+				}
+			}
 			if _, isLocal := fb.locals[v]; isLocal || v.Pkg() == nil || v.Parent() != fb.b.cp.Pkg.Scope() {
 				idx := fb.addLocal(v, false)
 				return Stmt{Kind: StmtAssign, LocalIdx: idx, Expr: rhs, Line: line}
@@ -711,6 +975,12 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 			return Expr{Kind: ExprConstNil, Type: tid, Line: line}
 		}
 		if v, ok := fb.objOf(x).(*types2.Var); ok {
+			if fieldIdx, isCap := fb.captured[v]; isCap {
+				ptrTid := fb.b.internPointerTo(tid)
+				envLoad := Expr{Kind: ExprLocal, Type: fb.envPtrType, LocalIdx: fb.envLocalIdx, Line: line}
+				cellPtr := Expr{Kind: ExprField, Type: ptrTid, FieldIdx: fieldIdx, Args: []Expr{envLoad}, Line: line}
+				return Expr{Kind: ExprDeref, Type: tid, Args: []Expr{cellPtr}, Line: line}
+			}
 			if idx, ok := fb.locals[v]; ok {
 				return Expr{Kind: ExprLocal, Type: tid, LocalIdx: idx, Line: line}
 			}
@@ -724,6 +994,13 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 			}
 			return Expr{Kind: ExprGlobal, Type: tid, ExtSym: fb.b.pkg.Intern(sym), Line: line}
 		}
+		if fn, ok := fb.objOf(x).(*types2.Func); ok {
+			thunkFID := fb.b.getOrCreateFuncValueThunk(fn)
+			return Expr{Kind: ExprClosure, Type: tid, FuncRef: thunkFID, Line: line}
+		}
+
+	case *syntax.FuncLit:
+		return fb.lowerFuncLit(x, tid, line)
 
 	case *syntax.SelectorExpr:
 		// Package-qualified variable (e.g. otherpkg.GlobalVar).
@@ -771,29 +1048,66 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 		}
 
 	case *syntax.CompositeLit:
-		st, _ := tv.Type.Underlying().(*types2.Struct)
-		if st != nil {
+		switch u := tv.Type.Underlying().(type) {
+		case *types2.Struct:
 			args := make([]Expr, 0, len(x.ElemList))
 			fidxs := make([]int32, 0, len(x.ElemList))
 			for i, elt := range x.ElemList {
 				if kv, ok := elt.(*syntax.KeyValueExpr); ok {
 					if kn, ok := kv.Key.(*syntax.Name); ok {
-						fi := findStructField(st, kn.Value)
+						fi := findStructField(u, kn.Value)
 						if fi >= 0 {
 							fidxs = append(fidxs, int32(fi))
-							args = append(args, fb.lowerExpr(kv.Value))
+							ev := fb.lowerExpr(kv.Value)
+							ev = fb.maybeBoxInterface(ev, fb.b.cp.Info.Types[kv.Value].Type, u.Field(fi).Type(), line)
+							args = append(args, ev)
 						}
 					}
 				} else {
 					fidxs = append(fidxs, int32(i))
-					args = append(args, fb.lowerExpr(elt))
+					ev := fb.lowerExpr(elt)
+					if i < u.NumFields() {
+						ev = fb.maybeBoxInterface(ev, fb.b.cp.Info.Types[elt].Type, u.Field(i).Type(), line)
+					}
+					args = append(args, ev)
 				}
+			}
+			return Expr{Kind: ExprComposite, Type: tid, Args: args, FieldInits: fidxs, Line: line}
+		case *types2.Slice:
+			args := make([]Expr, 0, len(x.ElemList))
+			fidxs := make([]int32, 0, len(x.ElemList))
+			for i, elt := range x.ElemList {
+				ev := fb.lowerExpr(elt)
+				ev = fb.maybeBoxInterface(ev, fb.b.cp.Info.Types[elt].Type, u.Elem(), line)
+				args = append(args, ev)
+				fidxs = append(fidxs, int32(i))
+			}
+			return Expr{Kind: ExprComposite, Type: tid, Args: args, FieldInits: fidxs, Line: line}
+		case *types2.Array:
+			args := make([]Expr, 0, len(x.ElemList))
+			fidxs := make([]int32, 0, len(x.ElemList))
+			for i, elt := range x.ElemList {
+				ev := fb.lowerExpr(elt)
+				ev = fb.maybeBoxInterface(ev, fb.b.cp.Info.Types[elt].Type, u.Elem(), line)
+				args = append(args, ev)
+				fidxs = append(fidxs, int32(i))
 			}
 			return Expr{Kind: ExprComposite, Type: tid, Args: args, FieldInits: fidxs, Line: line}
 		}
 
+	case *syntax.SliceExpr:
+		base := fb.lowerExpr(x.X)
+		var lo, hi Expr
+		if x.Index[0] != nil {
+			lo = fb.lowerExpr(x.Index[0])
+		}
+		if x.Index[1] != nil {
+			hi = fb.lowerExpr(x.Index[1])
+		}
+		return Expr{Kind: ExprSlice, Type: tid, Args: []Expr{base, lo, hi}, Line: line}
+
 	case *syntax.CallExpr:
-		// Builtin new(T) or Go 1.26 new(expr).
+		// Builtins: println, print, len, cap, new, make, append, delete.
 		if name, ok := x.Fun.(*syntax.Name); ok {
 			if bi, ok := fb.objOf(name).(*types2.Builtin); ok {
 				switch bi.Name() {
@@ -803,6 +1117,9 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 				case "len":
 					args := fb.lowerExprs(x.ArgList)
 					return Expr{Kind: ExprLen, Type: tid, Args: args, Line: line}
+				case "cap":
+					args := fb.lowerExprs(x.ArgList)
+					return Expr{Kind: ExprCap, Type: tid, Args: args, Line: line}
 				case "new":
 					var initArgs []Expr
 					if len(x.ArgList) == 1 {
@@ -811,15 +1128,47 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 						}
 					}
 					return Expr{Kind: ExprNew, Type: tid, Args: initArgs, Line: line}
+				case "make":
+					var margs []Expr
+					for i := 1; i < len(x.ArgList); i++ {
+						margs = append(margs, fb.lowerExpr(x.ArgList[i]))
+					}
+					return Expr{Kind: ExprMake, Type: tid, Args: margs, Line: line}
+				case "append":
+					args := fb.lowerExprs(x.ArgList)
+					if sl, ok := tv.Type.Underlying().(*types2.Slice); ok {
+						for i := 1; i < len(args); i++ {
+							args[i] = fb.maybeBoxInterface(args[i], fb.b.cp.Info.Types[x.ArgList[i]].Type, sl.Elem(), line)
+						}
+					}
+					return Expr{Kind: ExprAppend, Type: tid, Args: args, Line: line}
+				case "delete":
+					args := fb.lowerExprs(x.ArgList)
+					return Expr{Kind: ExprDelete, Type: tid, Args: args, Line: line}
+				case "panic":
+					return Expr{Kind: ExprExtCall, Type: tid, ExtSym: fb.b.pkg.Intern("__llgo2_panic_nil"), Line: line}
 				}
 			}
 		}
 		// Type conversion T(x).
 		if tvFun := fb.b.cp.Info.Types[x.Fun]; tvFun.IsType() && len(x.ArgList) == 1 {
-			return Expr{Kind: ExprConvert, Type: tid, Args: []Expr{fb.lowerExpr(x.ArgList[0])}, Line: line}
+			inner := fb.lowerExpr(x.ArgList[0])
+			if _, isIface := tv.Type.Underlying().(*types2.Interface); isIface {
+				return fb.maybeBoxInterface(inner, fb.b.cp.Info.Types[x.ArgList[0]].Type, tv.Type, line)
+			}
+			return Expr{Kind: ExprConvert, Type: tid, Args: []Expr{inner}, Line: line}
 		}
 
 		args := fb.lowerExprs(x.ArgList)
+		// Box any concrete args passed to interface parameters based on callee signature.
+		if calleeSig, ok := fb.b.cp.Info.Types[x.Fun].Type.(*types2.Signature); ok {
+			for i := 0; i < len(args) && i < calleeSig.Params().Len(); i++ {
+				if calleeSig.Variadic() && i == calleeSig.Params().Len()-1 {
+					break
+				}
+				args[i] = fb.maybeBoxInterface(args[i], fb.b.cp.Info.Types[x.ArgList[i]].Type, calleeSig.Params().At(i).Type(), line)
+			}
+		}
 
 		// Direct same-package function call.
 		if name, ok := x.Fun.(*syntax.Name); ok {
@@ -830,19 +1179,34 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 			}
 		}
 
-		// Selector call: cross-package function (pkg.Fn) OR method call (x.Method).
+		// Selector call: cross-package function (pkg.Fn), concrete method call, OR interface method call.
 		if selExpr, ok := x.Fun.(*syntax.SelectorExpr); ok {
 			if sel := fb.b.cp.Info.Selections[selExpr]; sel != nil && sel.Kind() == types2.MethodVal {
 				if fn, ok := sel.Obj().(*types2.Func); ok {
+					recvType := fb.b.cp.Info.Types[selExpr.X].Type
+					// Interface dynamic dispatch: receiver is an interface type!
+					if iface, isIface := recvType.Underlying().(*types2.Interface); isIface {
+						recv := fb.lowerExpr(selExpr.X)
+						slotIdx := findInterfaceMethodSlot(iface, fn.Name())
+						fullArgs := append([]Expr{recv}, args...)
+						return Expr{
+							Kind:     ExprIfaceCall,
+							Type:     tid,
+							StrVal:   fb.b.pkg.Intern(fn.Name()),
+							FieldIdx: int32(slotIdx),
+							Args:     fullArgs,
+							Line:     line,
+						}
+					}
 					recv := fb.lowerExpr(selExpr.X)
 					sig, _ := fn.Type().(*types2.Signature)
 					// Auto-take address when calling pointer-receiver method on addressable value.
 					if sig != nil && sig.Recv() != nil {
 						if _, wantPtr := sig.Recv().Type().(*types2.Pointer); wantPtr {
-							if _, havePtr := fb.b.cp.Info.Types[selExpr.X].Type.Underlying().(*types2.Pointer); !havePtr {
+							if _, havePtr := recvType.Underlying().(*types2.Pointer); !havePtr {
 								recv = Expr{Kind: ExprAddr, Type: fb.b.internType(sig.Recv().Type()), Args: []Expr{recv}, Line: line}
 							}
-						} else if _, havePtr := fb.b.cp.Info.Types[selExpr.X].Type.Underlying().(*types2.Pointer); havePtr {
+						} else if _, havePtr := recvType.Underlying().(*types2.Pointer); havePtr {
 							recv = Expr{Kind: ExprDeref, Type: fb.b.internType(sig.Recv().Type()), Args: []Expr{recv}, Line: line}
 						}
 					}
@@ -859,7 +1223,10 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 			}
 		}
 
-		return Expr{Kind: ExprCall, Type: tid, Args: args, Line: line}
+		// Indirect call through closure / function value!
+		calleeExpr := fb.lowerExpr(x.Fun)
+		fullArgs := append([]Expr{calleeExpr}, args...)
+		return Expr{Kind: ExprCallClosure, Type: tid, Args: fullArgs, Line: line}
 
 	case *syntax.IndexExpr:
 		return Expr{Kind: ExprIndex, Type: tid, Args: []Expr{fb.lowerExpr(x.X), fb.lowerExpr(x.Index)}, Line: line}
@@ -900,6 +1267,433 @@ func findStructField(st *types2.Struct, name string) int {
 		}
 	}
 	return -1
+}
+
+func sortedInterfaceMethods(iface *types2.Interface) []*types2.Func {
+	n := iface.NumMethods()
+	if n == 0 {
+		return nil
+	}
+	methods := make([]*types2.Func, n)
+	for i := 0; i < n; i++ {
+		methods[i] = iface.Method(i)
+	}
+	sort.Slice(methods, func(i, j int) bool {
+		return methods[i].Name() < methods[j].Name()
+	})
+	return methods
+}
+
+func findInterfaceMethodSlot(iface *types2.Interface, name string) int {
+	methods := sortedInterfaceMethods(iface)
+	for i, m := range methods {
+		if m.Name() == name {
+			return i
+		}
+	}
+	return 0
+}
+
+func (b *builder) internTupleTypes(elemTypes []TypeID) TypeID {
+	id := TypeID(len(b.pkg.Types))
+	fields := make([]FieldDesc, len(elemTypes))
+	var off int64
+	hasPtrs := false
+	for i, et := range elemTypes {
+		fields[i] = FieldDesc{Type: et, Offset: off}
+		if int(et) < len(b.pkg.Types) {
+			off += b.pkg.Types[et].Size
+			if b.pkg.Types[et].HasPointers {
+				hasPtrs = true
+			}
+		}
+	}
+	b.pkg.Types = append(b.pkg.Types, TypeDesc{
+		Kind:        TypeTuple,
+		Size:        off,
+		Align:       int64(b.cp.Target.PointerSize),
+		HasPointers: hasPtrs,
+		Fields:      fields,
+	})
+	return id
+}
+
+func (b *builder) internPointerTo(elem TypeID) TypeID {
+	id := TypeID(len(b.pkg.Types))
+	ptrSz := int64(b.cp.Target.PointerSize)
+	b.pkg.Types = append(b.pkg.Types, TypeDesc{
+		Kind:        TypePointer,
+		Size:        ptrSz,
+		Align:       ptrSz,
+		PtrBytes:    ptrSz,
+		HasPointers: true,
+		Elem:        elem,
+	})
+	return id
+}
+
+func concreteTypeSym(t types2.Type, defaultPkg string) string {
+	if ptr, ok := t.(*types2.Pointer); ok {
+		if named, ok := types2.Unalias(ptr.Elem()).(*types2.Named); ok && named.Obj() != nil {
+			pp := defaultPkg
+			if named.Obj().Pkg() != nil && named.Obj().Pkg().Path() != "" {
+				pp = named.Obj().Pkg().Path()
+			}
+			return fmt.Sprintf("%s.(*%s)", pp, named.Obj().Name())
+		}
+	}
+	if named, ok := types2.Unalias(t).(*types2.Named); ok && named.Obj() != nil {
+		pp := defaultPkg
+		if named.Obj().Pkg() != nil && named.Obj().Pkg().Path() != "" {
+			pp = named.Obj().Pkg().Path()
+		}
+		return fmt.Sprintf("%s.%s", pp, named.Obj().Name())
+	}
+	return defaultPkg + "." + t.String()
+}
+
+func (fb *funcBuilder) maybeBoxInterface(e Expr, srcType, dstType types2.Type, line uint32) Expr {
+	if srcType == nil || dstType == nil || e.Kind == ExprInvalid || e.Kind == ExprConstNil {
+		return e
+	}
+	iface, dstIsIface := dstType.Underlying().(*types2.Interface)
+	if !dstIsIface {
+		return e
+	}
+	if _, srcIsIface := srcType.Underlying().(*types2.Interface); srcIsIface {
+		return e
+	}
+	dstTid := fb.b.internType(dstType)
+	cSym := concreteTypeSym(srcType, fb.b.pkg.Path)
+	vtIdx := fb.b.getOrCreateVTable(srcType, iface, dstTid, cSym)
+	return Expr{
+		Kind:   ExprMakeIface,
+		Type:   dstTid,
+		ExtSym: fb.b.pkg.Intern(cSym),
+		IntVal: int64(vtIdx),
+		Args:   []Expr{e},
+		Line:   line,
+	}
+}
+
+func (b *builder) getOrCreateVTable(srcType types2.Type, iface *types2.Interface, ifaceTid TypeID, cSym string) int32 {
+	key := fmt.Sprintf("%s->%d", cSym, ifaceTid)
+	if idx, ok := b.vtableMap[key]; ok {
+		return idx
+	}
+	methods := sortedInterfaceMethods(iface)
+	mSyms := make([]StrID, len(methods))
+	for i, m := range methods {
+		obj, _, _ := types2.LookupFieldOrMethod(srcType, true, b.cp.Pkg, m.Name())
+		fn, _ := obj.(*types2.Func)
+		if fn == nil {
+			continue
+		}
+		sym := FuncSymbol(fn)
+		if fid, ok := b.funcMap[fn]; ok {
+			sym = b.pkg.Str(b.pkg.Funcs[fid].Sym)
+		} else {
+			sym = b.pkg.Str(b.recordExternalFunc(fn))
+		}
+		// If concrete method takes a value receiver T (not *T), synthesize a pointer-receiver
+		// wrapper thunk so vtable slots uniformly receive (dataPtr ptr, args...).
+		if sig, ok := fn.Type().(*types2.Signature); ok && sig.Recv() != nil {
+			if _, isPtr := sig.Recv().Type().(*types2.Pointer); !isPtr {
+				sym = b.getOrCreateValRecvWrapper(fn, sym)
+			}
+		}
+		mSyms[i] = b.pkg.Intern(sym)
+	}
+	idx := int32(len(b.pkg.VTables))
+	vtSym := fmt.Sprintf("%s$vt$%d", cSym, idx)
+	b.pkg.VTables = append(b.pkg.VTables, VTableDesc{
+		Sym:         b.pkg.Intern(vtSym),
+		ConcreteSym: b.pkg.Intern(cSym),
+		IfaceType:   ifaceTid,
+		Methods:     mSyms,
+	})
+	b.vtableMap[key] = idx
+	return idx
+}
+
+func (b *builder) getOrCreateValRecvWrapper(fn *types2.Func, origSym string) string {
+	if wrapSym, ok := b.valWrapMap[origSym]; ok {
+		return wrapSym
+	}
+	wrapSym := origSym + "$iface"
+	b.valWrapMap[origSym] = wrapSym
+	sig, _ := fn.Type().(*types2.Signature)
+	recvValTid := b.internType(sig.Recv().Type())
+	recvPtrTid := b.internPointerTo(recvValTid)
+
+	fid := FuncID(len(b.pkg.Funcs))
+	pNames := []StrID{b.pkg.Intern(".recv")}
+	pTypes := []TypeID{recvPtrTid}
+	body := &FuncBody{
+		Func: fid,
+		Locals: []LocalVar{
+			{Name: b.pkg.Intern(".recv"), Type: recvPtrTid, IsParam: true},
+		},
+	}
+	callArgs := []Expr{{
+		Kind: ExprDeref,
+		Type: recvValTid,
+		Args: []Expr{{Kind: ExprLocal, Type: recvPtrTid, LocalIdx: 0}},
+	}}
+	for i := 0; i < sig.Params().Len(); i++ {
+		p := sig.Params().At(i)
+		pt := b.internType(p.Type())
+		pn := b.pkg.Intern(p.Name())
+		pNames = append(pNames, pn)
+		pTypes = append(pTypes, pt)
+		idx := int32(len(body.Locals))
+		body.Locals = append(body.Locals, LocalVar{Name: pn, Type: pt, IsParam: true})
+		callArgs = append(callArgs, Expr{Kind: ExprLocal, Type: pt, LocalIdx: idx})
+	}
+	var rTypes []TypeID
+	for i := 0; i < sig.Results().Len(); i++ {
+		rTypes = append(rTypes, b.internType(sig.Results().At(i).Type()))
+	}
+	var retTid TypeID
+	if len(rTypes) == 1 {
+		retTid = rTypes[0]
+	} else if len(rTypes) > 1 {
+		retTid = b.internTupleTypes(rTypes)
+	}
+	var callExpr Expr
+	if origFID, ok := b.funcMap[fn]; ok {
+		callExpr = Expr{Kind: ExprCall, Type: retTid, FuncRef: origFID, Args: callArgs}
+	} else {
+		callExpr = Expr{Kind: ExprExtCall, Type: retTid, ExtSym: b.pkg.Intern(origSym), Args: callArgs}
+	}
+	if len(rTypes) > 0 {
+		body.Stmts = []Stmt{{Kind: StmtReturn, Expr: callExpr}}
+	} else {
+		body.Stmts = []Stmt{{Kind: StmtExpr, Expr: callExpr}, {Kind: StmtReturn}}
+	}
+	b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
+		ID:          fid,
+		Name:        b.pkg.Intern(wrapSym),
+		Sym:         b.pkg.Intern(wrapSym),
+		ParamNames:  pNames,
+		ParamTypes:  pTypes,
+		ResultTypes: rTypes,
+		Flags:       FlagHasBody | FlagExportableBody,
+	})
+	b.pkg.Bodies[fid] = body
+	return wrapSym
+}
+
+func (b *builder) getOrCreateFuncValueThunk(fn *types2.Func) FuncID {
+	origSym := FuncSymbol(fn)
+	if origFID, ok := b.funcMap[fn]; ok {
+		origSym = b.pkg.Str(b.pkg.Funcs[origFID].Sym)
+	}
+	if fid, ok := b.thunkMap[origSym]; ok {
+		return fid
+	}
+	thunkSym := origSym + "$thunk"
+	sig, _ := fn.Type().(*types2.Signature)
+	envPtrTid := b.internType(types2.Typ[types2.UnsafePointer])
+
+	fid := FuncID(len(b.pkg.Funcs))
+	pNames := []StrID{b.pkg.Intern(".env")}
+	pTypes := []TypeID{envPtrTid}
+	body := &FuncBody{
+		Func: fid,
+		Locals: []LocalVar{
+			{Name: b.pkg.Intern(".env"), Type: envPtrTid, IsParam: true},
+		},
+	}
+	var callArgs []Expr
+	if sig != nil {
+		for i := 0; i < sig.Params().Len(); i++ {
+			p := sig.Params().At(i)
+			pt := b.internType(p.Type())
+			pn := b.pkg.Intern(p.Name())
+			pNames = append(pNames, pn)
+			pTypes = append(pTypes, pt)
+			idx := int32(len(body.Locals))
+			body.Locals = append(body.Locals, LocalVar{Name: pn, Type: pt, IsParam: true})
+			callArgs = append(callArgs, Expr{Kind: ExprLocal, Type: pt, LocalIdx: idx})
+		}
+	}
+	var rTypes []TypeID
+	if sig != nil {
+		for i := 0; i < sig.Results().Len(); i++ {
+			rTypes = append(rTypes, b.internType(sig.Results().At(i).Type()))
+		}
+	}
+	var retTid TypeID
+	if len(rTypes) == 1 {
+		retTid = rTypes[0]
+	} else if len(rTypes) > 1 {
+		retTid = b.internTupleTypes(rTypes)
+	}
+	var callExpr Expr
+	if origFID, ok := b.funcMap[fn]; ok {
+		callExpr = Expr{Kind: ExprCall, Type: retTid, FuncRef: origFID, Args: callArgs}
+	} else {
+		symID := b.recordExternalFunc(fn)
+		callExpr = Expr{Kind: ExprExtCall, Type: retTid, ExtSym: symID, Args: callArgs}
+	}
+	if len(rTypes) > 0 {
+		body.Stmts = []Stmt{{Kind: StmtReturn, Expr: callExpr}}
+	} else {
+		body.Stmts = []Stmt{{Kind: StmtExpr, Expr: callExpr}, {Kind: StmtReturn}}
+	}
+	b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
+		ID:          fid,
+		Name:        b.pkg.Intern(thunkSym),
+		Sym:         b.pkg.Intern(thunkSym),
+		ParamNames:  pNames,
+		ParamTypes:  pTypes,
+		ResultTypes: rTypes,
+		Flags:       FlagHasBody | FlagExportableBody,
+	})
+	b.pkg.Bodies[fid] = body
+	b.thunkMap[origSym] = fid
+	return fid
+}
+
+func (fb *funcBuilder) lowerFuncLit(fl *syntax.FuncLit, sigTid TypeID, line uint32) Expr {
+	// 1. Collect free outer variables referenced inside the closure body.
+	var capVars []*types2.Var
+	capSeen := make(map[*types2.Var]bool)
+	syntax.Inspect(fl.Body, func(n syntax.Node) bool {
+		if nm, ok := n.(*syntax.Name); ok {
+			if v, ok := fb.b.cp.Info.Uses[nm].(*types2.Var); ok {
+				if _, isOuter := fb.locals[v]; isOuter {
+					if !capSeen[v] {
+						capSeen[v] = true
+						capVars = append(capVars, v)
+					}
+				} else if _, isOuterCap := fb.captured[v]; isOuterCap {
+					if !capSeen[v] {
+						capSeen[v] = true
+						capVars = append(capVars, v)
+					}
+				}
+			}
+		}
+		return true
+	})
+
+	// 2. Build env struct type { *T0, *T1, ... } and gather pointer expressions to captured cells.
+	ptrSz := int64(fb.b.cp.Target.PointerSize)
+	envStructTid := TypeID(len(fb.b.pkg.Types))
+	fb.b.pkg.Types = append(fb.b.pkg.Types, TypeDesc{}) // Reserve slot before interning field pointer types!
+	envFields := make([]FieldDesc, len(capVars))
+	capMap := make(map[*types2.Var]int32, len(capVars))
+	capPtrExprs := make([]Expr, len(capVars))
+
+	for i, cv := range capVars {
+		vTid := fb.b.internType(cv.Type())
+		pTid := fb.b.internPointerTo(vTid)
+		envFields[i] = FieldDesc{
+			Name:   fb.b.pkg.Intern(cv.Name()),
+			Type:   pTid,
+			Offset: int64(i) * ptrSz,
+		}
+		capMap[cv] = int32(i)
+
+		if lidx, isLocal := fb.locals[cv]; isLocal {
+			// Mark outer local as escaping so its storage cell is heap-allocated!
+			fb.body.Locals[lidx].Escapes = true
+			capPtrExprs[i] = Expr{
+				Kind: ExprAddr,
+				Type: pTid,
+				Args: []Expr{{Kind: ExprLocal, Type: vTid, LocalIdx: lidx, Line: line}},
+				Line: line,
+			}
+		} else if outerFieldIdx, isOuterCap := fb.captured[cv]; isOuterCap {
+			envLoad := Expr{Kind: ExprLocal, Type: fb.envPtrType, LocalIdx: fb.envLocalIdx, Line: line}
+			capPtrExprs[i] = Expr{Kind: ExprField, Type: pTid, FieldIdx: outerFieldIdx, Args: []Expr{envLoad}, Line: line}
+		}
+	}
+	fb.b.pkg.Types[envStructTid] = TypeDesc{
+		Kind:        TypeStruct,
+		Size:        int64(len(capVars)) * ptrSz,
+		Align:       ptrSz,
+		PtrBytes:    int64(len(capVars)) * ptrSz,
+		HasPointers: len(capVars) > 0,
+		Fields:      envFields,
+	}
+	envPtrTid := fb.b.internPointerTo(envStructTid)
+
+	// 3. Register synthesized closure function `<pkg>.func$N(env *Env, params...) results...`.
+	fb.b.anonSeq++
+	fnName := fmt.Sprintf("func$%d", fb.b.anonSeq)
+	fnSym := fb.b.pkg.Path + "." + fnName
+	fid := FuncID(len(fb.b.pkg.Funcs))
+
+	sig, _ := fb.b.cp.Info.Types[fl].Type.(*types2.Signature)
+	pNames := []StrID{fb.b.pkg.Intern(".env")}
+	pTypes := []TypeID{envPtrTid}
+	var rTypes []TypeID
+	if sig != nil {
+		for i := 0; i < sig.Params().Len(); i++ {
+			p := sig.Params().At(i)
+			pNames = append(pNames, fb.b.pkg.Intern(p.Name()))
+			pTypes = append(pTypes, fb.b.internType(p.Type()))
+		}
+		for i := 0; i < sig.Results().Len(); i++ {
+			rTypes = append(rTypes, fb.b.internType(sig.Results().At(i).Type()))
+		}
+	}
+
+	fb.b.pkg.Funcs = append(fb.b.pkg.Funcs, FuncSummary{
+		ID:          fid,
+		Name:        fb.b.pkg.Intern(fnName),
+		Sym:         fb.b.pkg.Intern(fnSym),
+		SigType:     sigTid,
+		ParamNames:  pNames,
+		ParamTypes:  pTypes,
+		ResultTypes: rTypes,
+		Flags:       FlagHasBody | FlagExportableBody,
+	})
+
+	// 4. Lower closure body with captured-var redirection through param 0 (.env).
+	cfb := &funcBuilder{
+		b:           fb.b,
+		sig:         sig,
+		body:        &FuncBody{Func: fid},
+		locals:      make(map[*types2.Var]int32),
+		captured:    capMap,
+		envLocalIdx: 0,
+		envPtrType:  envPtrTid,
+	}
+	cfb.body.Locals = append(cfb.body.Locals, LocalVar{
+		Name:    fb.b.pkg.Intern(".env"),
+		Type:    envPtrTid,
+		IsParam: true,
+	})
+	if sig != nil {
+		for i := 0; i < sig.Params().Len(); i++ {
+			cfb.addLocal(sig.Params().At(i), true)
+		}
+		for i := 0; i < sig.Results().Len(); i++ {
+			rv := sig.Results().At(i)
+			if rv.Name() != "" && rv.Name() != "_" {
+				idx := cfb.addLocal(rv, false)
+				cfb.namedResults = append(cfb.namedResults, idx)
+			}
+		}
+	}
+	cfb.body.Stmts = cfb.lowerStmts(fl.Body.List)
+	fb.b.pkg.Bodies[fid] = cfb.body
+	if cfb.hasLoop {
+		fb.b.pkg.Funcs[fid].Flags |= FlagLoopPreempt
+	}
+
+	return Expr{
+		Kind:     ExprClosure,
+		Type:     sigTid,
+		FuncRef:  fid,
+		FieldIdx: int32(envStructTid),
+		Args:     capPtrExprs,
+		Line:     line,
+	}
 }
 
 func mapBinOp(op syntax.Operator) BinaryOp {

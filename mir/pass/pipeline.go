@@ -1,0 +1,100 @@
+// Package pass implements pure-Go, zero-LLVM optimization and semantic
+// transformation passes over Flat Arena Go-MIR. Every pass preserves all
+// mir.Verify invariants (SSA dominance, CFG, Phi arity, and explicit Mem tokens).
+package pass
+
+import (
+	"github.com/xgo-dev/llgo2/hir"
+	"github.com/xgo-dev/llgo2/mir"
+)
+
+// Options controls which Go-MIR optimization passes run.
+type Options struct {
+	OptLevel       int // 0 = O0 (semantic-preserving only), >=1 = optimize
+	EnableEscape   bool
+	EnableProveBCE bool
+	EnableDevirt   bool
+	EnableStripMin bool
+	EnableIntrins  bool
+	VerifyAfter    bool
+	Pkg            *hir.Package // Optional HIR package context (for exact vtable devirt)
+}
+
+// DefaultOptions returns the standard pass configuration for optLevel.
+func DefaultOptions(optLevel int) Options {
+	if optLevel <= 0 {
+		return Options{OptLevel: 0, VerifyAfter: true}
+	}
+	return Options{
+		OptLevel:       optLevel,
+		EnableEscape:   true,
+		EnableProveBCE: true,
+		EnableDevirt:   true,
+		EnableStripMin: true,
+		EnableIntrins:  true,
+		VerifyAfter:    true,
+	}
+}
+
+// Stats records optimization counts for diagnostics, benchmarking, and tests.
+type Stats struct {
+	StackPromoted   int // OpHeapAlloc promoted to stack OpAlloc
+	NoScanTagged    int // Allocations tagged FlagNoScan
+	BoundsElided    int // OpSliceIndex tagged FlagInBounds
+	NilChecksElided int // OpNilCheck tagged FlagNonNil
+	Devirtualized   int // OpIfaceInvoke rewritten to direct OpCall
+	LoopsStripped   int // Countable loops strip-mined for SIMD + preemption
+	IntrinsicsFound int // Calls rewritten to hardware OpIntrinsic
+	DeadFuncsPruned int // Unreachable functions pruned by DeadMethod
+}
+
+// RunFunc executes the enabled per-function Go-MIR optimization passes in order.
+func RunFunc(fn *mir.Func, types []hir.TypeDesc, opts Options, stats *Stats) error {
+	if fn == nil {
+		return nil
+	}
+	if stats == nil {
+		stats = &Stats{}
+	}
+	if opts.EnableIntrins {
+		runIntrinsics(fn, stats)
+		if opts.VerifyAfter {
+			if err := mir.Verify(fn); err != nil {
+				return err
+			}
+		}
+	}
+	if opts.EnableDevirt {
+		runDevirt(fn, opts.Pkg, stats)
+		if opts.VerifyAfter {
+			if err := mir.Verify(fn); err != nil {
+				return err
+			}
+		}
+	}
+	if opts.EnableEscape {
+		runEscape(fn, types, stats)
+		if opts.VerifyAfter {
+			if err := mir.Verify(fn); err != nil {
+				return err
+			}
+		}
+	}
+	if opts.EnableProveBCE {
+		runProve(fn, stats)
+		if opts.VerifyAfter {
+			if err := mir.Verify(fn); err != nil {
+				return err
+			}
+		}
+	}
+	if opts.EnableStripMin {
+		runStripMining(fn, stats)
+		if opts.VerifyAfter {
+			if err := mir.Verify(fn); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}

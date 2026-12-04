@@ -15,8 +15,8 @@ import (
 
 // FormatMagic and FormatVersion identify the .llgounified binary container.
 const (
-	FormatMagic   = "LL2HIR\x00\x02"
-	FormatVersion = uint32(2)
+	FormatMagic   = "LL2HIR\x00\x03"
+	FormatVersion = uint32(3)
 )
 
 // StrID indexes into Package.Strings (deduplicated UTF-8 table).
@@ -80,6 +80,7 @@ const (
 	TypeSignature
 	TypeMap
 	TypeChan
+	TypeTuple
 )
 
 // FieldDesc describes one struct field in canonical layout order.
@@ -167,15 +168,27 @@ const (
 	ExprForeignCall
 	ExprBuiltin
 	ExprIndex
-	ExprField     // Struct value or pointer field read (FieldIdx)
-	ExprAddr      // Address-of local/global/field/composite
-	ExprDeref     // Pointer dereference (*p)
-	ExprConvert   // Type conversion
-	ExprPrintln   // Builtin print/println
-	ExprComposite // Struct / array composite literal
-	ExprNew       // new(T) or Go 1.26 new(expr)
-	ExprLen       // Builtin len(x)
-	ExprExtCall   // Cross-package function or method call (ExtSym + ParamTypes/ResultTypes)
+	ExprField       // Struct value or pointer field read (FieldIdx)
+	ExprAddr        // Address-of local/global/field/composite
+	ExprDeref       // Pointer dereference (*p)
+	ExprConvert     // Type conversion
+	ExprPrintln     // Builtin print/println
+	ExprComposite   // Struct / array composite literal
+	ExprNew         // new(T) or Go 1.26 new(expr)
+	ExprLen         // Builtin len(x)
+	ExprExtCall     // Cross-package function or method call (ExtSym + ParamTypes/ResultTypes)
+	ExprMake        // Builtin make([]T, len[, cap]) or make(map[K]V[, hint])
+	ExprAppend      // Builtin append(s, elems...)
+	ExprCap         // Builtin cap(s)
+	ExprSlice       // Subslice/substring s[lo:hi] (Args: [base, lo, hi])
+	ExprTuple       // Pack multiple return values into tuple (Args: [e0, e1, ...])
+	ExprExtract     // Extract tuple element FieldIdx (Args: [tupleExpr])
+	ExprClosure     // Closure value {FuncRef, captured env ptrs in Args}
+	ExprCallClosure // Indirect call of closure/function value (Args: [fnVal, arg0, ...])
+	ExprMakeIface   // Box concrete value into interface (Args: [val], ExtSym: concreteSym, IntVal: vtableIdx)
+	ExprIfaceCall   // Dynamic interface method call (Args: [iface, arg0, ...], StrVal: methodName, FieldIdx: slot)
+	ExprDelete      // Builtin delete(m, k)
+	ExprMapIndexOk  // Comma-ok map lookup v, ok := m[k] -> TypeTuple{V, bool}
 )
 
 // BinaryOp identifies binary and unary operators.
@@ -241,6 +254,7 @@ type LocalVar struct {
 	Name    StrID
 	Type    TypeID
 	IsParam bool
+	Escapes bool // Captured by a closure or forced heap allocation
 }
 
 // FuncBody is the lazily decoded HIR body for one function (stored in Section 3).
@@ -262,6 +276,14 @@ type ExternalDecl struct {
 	Flags         SummaryFlags
 }
 
+// VTableDesc records a concrete-type-to-interface method dispatch table.
+type VTableDesc struct {
+	Sym         StrID
+	ConcreteSym StrID
+	IfaceType   TypeID
+	Methods     []StrID
+}
+
 // Package is the in-memory Unified HIR representation of one compiled package.
 type Package struct {
 	Path      string
@@ -281,6 +303,7 @@ type Package struct {
 	Types     []TypeDesc
 	Globals   []GlobalDesc
 	Externals []ExternalDecl
+	VTables   []VTableDesc
 	Funcs     []FuncSummary
 	Bodies    map[FuncID]*FuncBody // Populated eagerly on Build, or lazily on Reader.DecodeBody(id)
 }
