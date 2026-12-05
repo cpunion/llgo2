@@ -1016,8 +1016,8 @@ func (b *builder) internType(t types2.Type) TypeID {
 		}
 	case *types2.Map:
 		td.Kind = TypeMap
+		td.Key = b.internType(u.Key())
 		td.Elem = b.internType(u.Elem())
-		td.Len = int64(b.internType(u.Key()))
 	case *types2.Chan:
 		td.Kind = TypeChan
 		td.Elem = b.internType(u.Elem())

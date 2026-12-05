@@ -323,6 +323,7 @@ struct WireType {
     std::string name;
     int64_t size = 0;
     int64_t align = 1;
+    uint32_t key = 0;
     uint32_t elem = 0;
     int64_t length = 0;
     int64_t ptr_data = 0;
@@ -528,6 +529,56 @@ void emit_module_epilogue(llgo2_session* sess,
                           const std::string& entry_main,
                           bool entry_main_is_coro,
                           const std::vector<std::string>& init_syms);
+
+// Shared utility helpers for MIR-to-LLVM emission modules.
+llvm::Type* cabi_coerce_type(llvm::LLVMContext& ctx, const std::vector<uint8_t>& regs);
+std::string bare_field_name(const std::string& raw);
+bool is_blank_field_name(const std::string& raw);
+bool str_ends_with(const std::string& s, const char* suf);
+
+struct FuncEmitCtx {
+    llgo2_session* sess;
+    llvm::Module& mod;
+    UnitLowering& ul;
+    const llgo2_compile_opts* opts;
+    const WireFunc& wf;
+    llvm::Function* llfn;
+    llvm::IRBuilder<>& builder;
+    llvm::PointerType* ptrTy;
+    std::vector<llvm::Value*>& llvals;
+    std::vector<llvm::BasicBlock*>& exitBBs;
+    std::vector<bool>& elidedCopyLoad;
+    std::vector<uint32_t>& callSRetDst;
+    std::vector<llvm::Value*>& callSRetSlot;
+    std::vector<uint32_t>& valDataUseCount;
+    std::vector<RTypeMethodsReg>& vtable_method_regs;
+    std::unordered_map<std::string, llvm::Constant*>& cstrDedupCache;
+    llvm::BasicBlock* eh_lpad_bb;
+    bool coro_has_defer;
+    bool is_resume_fn;
+    bool is_defer_fwd_wrapper;
+    llvm::Value* active_c_m_state = nullptr;
+    uint32_t bi = 0;
+
+    uint32_t arg_of(const WireValue& wv, uint16_t idx) const {
+        return wf.args[wv.arg_off + idx];
+    }
+    llvm::AllocaInst* getScratchAlloca(llvm::Type* ty, int /*slot*/ = 0) const {
+        llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
+        return eb.CreateAlloca(ty);
+    }
+    llvm::Constant* getOrMakeCStrGV(const std::string& s, const char* pfx);
+    void emitEnterC(uint32_t cflags);
+    void emitExitC(uint32_t cflags);
+};
+
+void emit_make_interface(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv);
+void emit_iface_invoke(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, const WireBlock& wb);
+void emit_type_assert(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty);
+void emit_cmp_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv);
+void emit_convert_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty);
+bool emit_intrinsic_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty, char** err_out);
+bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty, char** err_out);
 
 } // namespace llgo2
 

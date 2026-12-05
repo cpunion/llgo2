@@ -174,7 +174,8 @@ func EmitPortableLL(unit *backend.Unit) string {
 	sb.WriteString("declare void @__llgo2_println_float(double)\n")
 	sb.WriteString("declare void @__llgo2_println_str(ptr, i64)\n")
 	sb.WriteString("declare void @__llgo2_println_space()\n")
-	sb.WriteString("declare void @__llgo2_println_nl()\n\n")
+	sb.WriteString("declare void @__llgo2_println_nl()\n")
+	sb.WriteString("declare void @__llgo2_panic_nil()\n\n")
 
 	// Globals.
 	for _, g := range unit.Globals {
@@ -284,9 +285,37 @@ func emitPortableFunc(
 			} else {
 				valRef[i] = "zeroinitializer"
 			}
+		case mir.OpGlobalAddr:
+			valRef[i] = "@" + quoteSym(v.AuxSym)
 		default:
 			valRef[i] = fmt.Sprintf("%%v%d", i)
 		}
+	}
+
+	// Precompute the final LLVM basic block label of every MIR block so OpPhi
+	// predecessor labels stay exact even when OpMapLen / OpNilCheck split a block.
+	exitLabel := make([]string, len(fn.Blocks))
+	for bi := range fn.Blocks {
+		b := &fn.Blocks[bi]
+		lbl := fmt.Sprintf("b%d", b.ID)
+		for _, vid := range b.Values {
+			v := &fn.Values[vid]
+			switch v.Op {
+			case mir.OpMapLen:
+				lbl = fmt.Sprintf("mlen.join.%d", vid)
+			case mir.OpNilCheck:
+				if (v.Flags & mir.FlagNonNil) == 0 {
+					args := fn.ValueArgs(vid)
+					if len(args) >= 1 {
+						pty := llType(fn.Values[args[0]].Type)
+						if pty == "ptr" || pty == "%llgo2.iface" {
+							lbl = fmt.Sprintf("nil.ok.%d", vid)
+						}
+					}
+				}
+			}
+		}
+		exitLabel[bi] = lbl
 	}
 
 	for bi := range fn.Blocks {
@@ -299,8 +328,21 @@ func emitPortableFunc(
 			dst := valRef[vid]
 
 			switch v.Op {
-			case mir.OpInitMem, mir.OpParam, mir.OpConstInt, mir.OpConstBool, mir.OpConstFloat, mir.OpConstNil:
+			case mir.OpInitMem, mir.OpParam, mir.OpConstInt, mir.OpConstBool, mir.OpConstFloat, mir.OpConstNil, mir.OpGlobalAddr:
 				continue
+			case mir.OpPhi:
+				if (v.Flags&mir.FlagIsMem) != 0 || lty == "void" || len(args) == 0 {
+					continue
+				}
+				var pairs []string
+				for pi, pred := range b.Preds {
+					if pi < len(args) {
+						pairs = append(pairs, fmt.Sprintf("[ %s, %%%s ]", valRef[args[pi]], exitLabel[pred]))
+					}
+				}
+				if len(pairs) > 0 {
+					fmt.Fprintf(sb, "  %s = phi %s %s\n", dst, lty, strings.Join(pairs, ", "))
+				}
 			case mir.OpConstString:
 				gsym := strConsts[v.AuxSym]
 				t1 := nextTmp()
@@ -323,8 +365,96 @@ func emitPortableFunc(
 					bm = unit.TypeGC[v.Type].Bitmap
 				}
 				fmt.Fprintf(sb, "  %s = call ptr @__llgo2_alloc_gc(i64 %d, i64 %d, i64 %d)\n", dst, sz, pd, int64(bm))
-			case mir.OpGlobalAddr:
-				valRef[vid] = "@" + quoteSym(v.AuxSym)
+			case mir.OpFieldAddr:
+				if len(args) >= 1 {
+					if strings.HasPrefix(lty, "{") {
+						fmt.Fprintf(sb, "  %s = getelementptr inbounds %s, ptr %s, i32 0, i32 %d\n", dst, lty, valRef[args[0]], v.AuxInt)
+					} else {
+						fmt.Fprintf(sb, "  %s = getelementptr inbounds i8, ptr %s, i32 0\n", dst, valRef[args[0]])
+					}
+				}
+			case mir.OpFieldExtract, mir.OpExtractTuple:
+				if len(args) >= 1 && lty != "void" {
+					srcTy := llType(fn.Values[args[0]].Type)
+					fmt.Fprintf(sb, "  %s = extractvalue %s %s, %d\n", dst, srcTy, valRef[args[0]], v.AuxInt)
+				}
+			case mir.OpPackTuple:
+				if lty != "void" && len(args) > 0 {
+					cur := "undef"
+					for k, a := range args {
+						aty := llType(fn.Values[a].Type)
+						out := dst
+						if k+1 < len(args) {
+							out = nextTmp()
+						}
+						fmt.Fprintf(sb, "  %s = insertvalue %s %s, %s %s, %d\n", out, lty, cur, aty, valRef[a], k)
+						cur = out
+					}
+				}
+			case mir.OpConvert:
+				if len(args) >= 1 && lty != "void" {
+					srcTid := fn.Values[args[0]].Type
+					srcTy := llType(srcTid)
+					emitLLVMConvert(sb, dst, srcTy, lty, valRef[args[0]], isUns(srcTid), isUns(v.Type))
+				}
+			case mir.OpStringLen:
+				if len(args) >= 1 && lty != "void" {
+					srcTy := llType(fn.Values[args[0]].Type)
+					if srcTy == "%llgo2.string" || srcTy == "%llgo2.slice" {
+						fmt.Fprintf(sb, "  %s = extractvalue %s %s, 1\n", dst, srcTy, valRef[args[0]])
+					}
+				}
+			case mir.OpSliceCap:
+				if len(args) >= 1 && lty != "void" {
+					fmt.Fprintf(sb, "  %s = extractvalue %%llgo2.slice %s, 2\n", dst, valRef[args[0]])
+				}
+			case mir.OpMapLen:
+				// M22: maps.Map.used is guaranteed to be uint64 at offset 0.
+				if len(args) >= 1 && lty != "void" {
+					mp := valRef[args[0]]
+					nonNil := nextTmp()
+					loaded := nextTmp()
+					okLbl := fmt.Sprintf("mlen.ok.%d", vid)
+					nilLbl := fmt.Sprintf("mlen.nil.%d", vid)
+					joinLbl := fmt.Sprintf("mlen.join.%d", vid)
+					fmt.Fprintf(sb, "  %s = icmp ne ptr %s, null\n", nonNil, mp)
+					fmt.Fprintf(sb, "  br i1 %s, label %%%s, label %%%s\n", nonNil, okLbl, nilLbl)
+					fmt.Fprintf(sb, "%s:\n", okLbl)
+					fmt.Fprintf(sb, "  %s = load i64, ptr %s\n", loaded, mp)
+					fmt.Fprintf(sb, "  br label %%%s\n", joinLbl)
+					fmt.Fprintf(sb, "%s:\n", nilLbl)
+					fmt.Fprintf(sb, "  br label %%%s\n", joinLbl)
+					fmt.Fprintf(sb, "%s:\n", joinLbl)
+					if lty == "i64" {
+						fmt.Fprintf(sb, "  %s = phi i64 [ %s, %%%s ], [ 0, %%%s ]\n", dst, loaded, okLbl, nilLbl)
+					} else {
+						phiTmp := nextTmp()
+						fmt.Fprintf(sb, "  %s = phi i64 [ %s, %%%s ], [ 0, %%%s ]\n", phiTmp, loaded, okLbl, nilLbl)
+						emitLLVMConvert(sb, dst, "i64", lty, phiTmp, false, isUns(v.Type))
+					}
+				}
+			case mir.OpNilCheck:
+				if (v.Flags&mir.FlagNonNil) == 0 && len(args) >= 1 {
+					pty := llType(fn.Values[args[0]].Type)
+					chkPtr := ""
+					if pty == "ptr" {
+						chkPtr = valRef[args[0]]
+					} else if pty == "%llgo2.iface" {
+						chkPtr = nextTmp()
+						fmt.Fprintf(sb, "  %s = extractvalue %%llgo2.iface %s, 0\n", chkPtr, valRef[args[0]])
+					}
+					if chkPtr != "" {
+						isNull := nextTmp()
+						trapLbl := fmt.Sprintf("nil.trap.%d", vid)
+						okLbl := fmt.Sprintf("nil.ok.%d", vid)
+						fmt.Fprintf(sb, "  %s = icmp eq ptr %s, null\n", isNull, chkPtr)
+						fmt.Fprintf(sb, "  br i1 %s, label %%%s, label %%%s\n", isNull, trapLbl, okLbl)
+						fmt.Fprintf(sb, "%s:\n", trapLbl)
+						sb.WriteString("  call void @__llgo2_panic_nil()\n")
+						sb.WriteString("  unreachable\n")
+						fmt.Fprintf(sb, "%s:\n", okLbl)
+					}
+				}
 			case mir.OpLoad:
 				if lty != "void" && len(args) >= 1 {
 					fmt.Fprintf(sb, "  %s = load %s, ptr %s\n", dst, lty, valRef[args[0]])
@@ -460,6 +590,10 @@ func formatLLVMType(types []hir.TypeDesc, tid hir.TypeID, wordTy string) string 
 		return "float"
 	case hir.TypeFloat64:
 		return "double"
+	case hir.TypeComplex64:
+		return "{ float, float }"
+	case hir.TypeComplex128:
+		return "{ double, double }"
 	case hir.TypeString:
 		return "%llgo2.string"
 	case hir.TypeSlice:
@@ -470,6 +604,12 @@ func formatLLVMType(types []hir.TypeDesc, tid hir.TypeID, wordTy string) string 
 		return "ptr"
 	case hir.TypeArray:
 		return fmt.Sprintf("[%d x %s]", td.Len, formatLLVMType(types, td.Elem, wordTy))
+	case hir.TypeVector:
+		lanes := td.Len
+		if lanes <= 0 {
+			lanes = 1
+		}
+		return fmt.Sprintf("<%d x %s>", lanes, formatLLVMType(types, td.Elem, wordTy))
 	case hir.TypeStruct, hir.TypeTuple:
 		parts := make([]string, len(td.Fields))
 		for i, f := range td.Fields {
@@ -479,6 +619,65 @@ func formatLLVMType(types []hir.TypeDesc, tid hir.TypeID, wordTy string) string 
 	default:
 		return wordTy
 	}
+}
+
+func emitLLVMConvert(sb *strings.Builder, dst, srcTy, dstTy, srcVal string, srcUns, dstUns bool) {
+	if srcTy == dstTy {
+		fmt.Fprintf(sb, "  %s = bitcast %s %s to %s\n", dst, srcTy, srcVal, dstTy)
+		return
+	}
+	srcBits, srcInt := llvmIntBits(srcTy)
+	dstBits, dstInt := llvmIntBits(dstTy)
+	srcFP := srcTy == "float" || srcTy == "double"
+	dstFP := dstTy == "float" || dstTy == "double"
+
+	switch {
+	case srcInt && dstInt:
+		if srcBits < dstBits {
+			if srcUns {
+				fmt.Fprintf(sb, "  %s = zext %s %s to %s\n", dst, srcTy, srcVal, dstTy)
+			} else {
+				fmt.Fprintf(sb, "  %s = sext %s %s to %s\n", dst, srcTy, srcVal, dstTy)
+			}
+		} else {
+			fmt.Fprintf(sb, "  %s = trunc %s %s to %s\n", dst, srcTy, srcVal, dstTy)
+		}
+	case srcFP && dstFP:
+		if srcTy == "float" && dstTy == "double" {
+			fmt.Fprintf(sb, "  %s = fpext float %s to double\n", dst, srcVal)
+		} else {
+			fmt.Fprintf(sb, "  %s = fptrunc double %s to float\n", dst, srcVal)
+		}
+	case srcInt && dstFP:
+		if srcUns {
+			fmt.Fprintf(sb, "  %s = uitofp %s %s to %s\n", dst, srcTy, srcVal, dstTy)
+		} else {
+			fmt.Fprintf(sb, "  %s = sitofp %s %s to %s\n", dst, srcTy, srcVal, dstTy)
+		}
+	case srcFP && dstInt:
+		if dstUns {
+			fmt.Fprintf(sb, "  %s = fptoui %s %s to %s\n", dst, srcTy, srcVal, dstTy)
+		} else {
+			fmt.Fprintf(sb, "  %s = fptosi %s %s to %s\n", dst, srcTy, srcVal, dstTy)
+		}
+	case srcTy == "ptr" && dstInt:
+		fmt.Fprintf(sb, "  %s = ptrtoint ptr %s to %s\n", dst, srcVal, dstTy)
+	case srcInt && dstTy == "ptr":
+		fmt.Fprintf(sb, "  %s = inttoptr %s %s to ptr\n", dst, srcTy, srcVal)
+	default:
+		fmt.Fprintf(sb, "  %s = bitcast %s %s to %s\n", dst, srcTy, srcVal, dstTy)
+	}
+}
+
+func llvmIntBits(ty string) (int, bool) {
+	if len(ty) < 2 || ty[0] != 'i' {
+		return 0, false
+	}
+	n, err := strconv.Atoi(ty[1:])
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 func declRetType(types []hir.TypeDesc, rts []hir.TypeID, wordTy string) string {

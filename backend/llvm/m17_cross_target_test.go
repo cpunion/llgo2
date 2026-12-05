@@ -94,6 +94,155 @@ func Scale(x float64) float64 {
 	}
 }
 
+// TestM17M22MapsAndInterfacesCrossTarget verifies M22 RTTI (abi.Type/abi.MapType/
+// abi.StructType across 64-bit, 32-bit, and wasm32-wide-go), maps, interfaces,
+// and generics emit verified IR and valid object files on all 6 target families.
+func TestM17M22MapsAndInterfacesCrossTarget(t *testing.T) {
+	t.Setenv("LLGO2_VERIFY_IR", "1")
+	const src = `package m22cross
+
+type Pair struct {
+	A int32
+	B int32
+}
+
+type Sizer interface {
+	Size() int
+}
+
+type Box struct {
+	Items []int32
+}
+
+func (b Box) Size() int { return len(b.Items) }
+
+func ExerciseMaps(xs []string) int {
+	m := make(map[string]int, len(xs))
+	for i, s := range xs {
+		m[s] = i + 1
+	}
+	delete(m, "drop")
+	mp := make(map[Pair]int32)
+	mp[Pair{1, 2}] = 7
+	total := len(m) + int(mp[Pair{1, 2}])
+	for _, v := range m {
+		total += v
+	}
+	clear(m)
+	var sz Sizer = Box{Items: []int32{1, 2, 3}}
+	return total + sz.Size()
+}
+`
+	cases := []struct {
+		name      string
+		goos      string
+		goarch    string
+		named     string
+		wantMagic []byte
+	}{
+		{"linux-amd64", "linux", "amd64", "", []byte{0x7f, 'E', 'L', 'F'}},
+		{"linux-arm64", "linux", "arm64", "", []byte{0x7f, 'E', 'L', 'F'}},
+		{"windows-amd64", "windows", "amd64", "", []byte{0x64, 0x86}},
+		{"wasip1-wasm", "wasip1", "wasm", "wasi", []byte{0x00, 'a', 's', 'm'}},
+		{"cortex-m4", "", "", "cortex-m4", []byte{0x7f, 'E', 'L', 'F'}},
+		{"esp32c3", "", "", "esp32c3", []byte{0x7f, 'E', 'L', 'F'}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, err := target.Resolve(tc.goos, tc.goarch, tc.named)
+			if err != nil {
+				t.Fatalf("target.Resolve(%s): %v", tc.name, err)
+			}
+			be, err := llvm.New(spec, backend.OptO2, true)
+			if err != nil {
+				t.Fatalf("llvm.New(%s): %v", tc.name, err)
+			}
+			defer be.Close()
+
+			res, err := driver.CompilePackage(driver.CompileRequest{
+				PkgPath:   "example.com/m22cross",
+				GoVersion: "go1.26",
+				Target:    spec,
+				Sources:   []frontend.SourceFile{{Name: "cross.go", Src: src}},
+				Backend:   be,
+				Opts:      backend.Options{OptLevel: backend.OptO2, EmitObject: true},
+			})
+			if err != nil {
+				t.Fatalf("CompilePackage(%s) failed: %v", tc.name, err)
+			}
+			if len(res.Object) < 64 || !bytes.HasPrefix(res.Object, tc.wantMagic) {
+				t.Fatalf("%s: unexpected object output (len=%d)", tc.name, len(res.Object))
+			}
+		})
+	}
+}
+
+// TestM17LinuxCrossCompileGOROOTSwissMapAndAtomics cross-compiles a real multi-package
+// program using Go maps, sync, and sync/atomic (including GOROOT internal/runtime/maps,
+// internal/chacha8rand, internal/runtime/atomic + Plan 9 .s assembly) for both
+// linux/amd64 and linux/arm64 with LLVM IR verification enabled.
+func TestM17LinuxCrossCompileGOROOTSwissMapAndAtomics(t *testing.T) {
+	t.Setenv("LLGO2_VERIFY_IR", "1")
+	modDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/linuxm22\n\ngo 1.26\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mainSrc := `package main
+
+import (
+	"sync"
+	"sync/atomic"
+)
+
+func main() {
+	var mu sync.Mutex
+	var counter atomic.Int64
+	m := make(map[string]int, 8)
+	mu.Lock()
+	m["linux"] = 42
+	counter.Add(int64(m["linux"]))
+	mu.Unlock()
+	println(counter.Load(), len(m))
+}
+`
+	if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte(mainSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, arch := range []string{"amd64", "arm64"} {
+		t.Run("linux-"+arch, func(t *testing.T) {
+			spec, err := target.Resolve("linux", arch, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			be, err := llvm.New(spec, backend.OptO2, true)
+			if err != nil {
+				t.Fatalf("llvm.New(linux/%s): %v", arch, err)
+			}
+			defer be.Close()
+
+			stats, err := driver.BuildModule(driver.BuildModuleRequest{
+				ModuleDir:   modDir,
+				EntryPkg:    ".",
+				GOROOT:      runtime.GOROOT(),
+				Target:      spec,
+				Backend:     be,
+				Opts:        backend.Options{OptLevel: backend.OptO2, EmitObject: true},
+				CacheDir:    t.TempDir(),
+				CompileOnly: true,
+			})
+			if err != nil {
+				t.Fatalf("BuildModule(linux/%s, CompileOnly) failed: %v", arch, err)
+			}
+			if stats.TotalPackages < 5 {
+				t.Fatalf("linux/%s: expected full GOROOT package graph, got %d pkgs", arch, stats.TotalPackages)
+			}
+			t.Logf("linux/%s full M22 cross-compile (SwissTable + sync + atomic + Plan 9 asm) PASSED: %d pkgs", arch, stats.TotalPackages)
+		})
+	}
+}
+
 func TestM17DWARFLocalVariables(t *testing.T) {
 	const src = `package dbgdemo
 

@@ -120,6 +120,8 @@ func evalFunc(funcs map[string]*mir.Func, sym string, args []int64, out *strings
 				vals[vid] = boolToI64(vals[vargs[0]] >= vals[vargs[1]])
 			case mir.OpConvert:
 				vals[vid] = vals[vargs[0]]
+			case mir.OpStringLen:
+				vals[vid] = int64(len(strs[vargs[0]]))
 			case mir.OpCall, mir.OpForeignCall:
 				switch v.AuxSym {
 				case "__llgo2_println_int":

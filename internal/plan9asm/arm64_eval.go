@@ -22,7 +22,7 @@ func (c *arm64Ctx) addrI64(mem MemRef, postInc bool) (addr string, base Reg, inc
 	if err != nil {
 		return "", "", 0, err
 	}
-	if postInc && mem.Index != "" {
+	if postInc && mem.Index != "" && mem.Off == 0 && (mem.Scale == 0 || mem.Scale == 1) && mem.IndexExt == "" {
 		return baseVal, base, 0, nil
 	}
 	off := mem.Off
@@ -73,7 +73,7 @@ func (c *arm64Ctx) updatePostInc(base Reg, inc int64) error {
 }
 
 func (c *arm64Ctx) updatePostIncMem(mem MemRef, defaultInc int64) error {
-	if mem.Index != "" {
+	if mem.Index != "" && mem.Off == 0 && (mem.Scale == 0 || mem.Scale == 1) && mem.IndexExt == "" {
 		baseVal, err := c.loadReg(mem.Base)
 		if err != nil {
 			return err

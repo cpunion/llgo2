@@ -486,7 +486,7 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 			memPhi := mb.fn.Emit(hdrBlk, OpPhi, 0, 0, "mem", FlagIsMem, s.Line, entryMem, entryMem)
 			mb.curMem = memPhi
 
-			if (mb.fsum.Flags&hir.FlagNoSplit) == 0 && mb.pkg.Path != "internal/runtime/maps" {
+			if (mb.fsum.Flags&hir.FlagNoSplit) == 0 && !hir.SuppressLoopPreempt(mb.pkg.Path) {
 				mb.curMem = mb.fn.Emit(hdrBlk, OpPreemptCheck, 0, 0, "", FlagInLoop, s.Line, mb.curMem)
 			}
 

@@ -56,6 +56,7 @@ func Encode(unit *backend.Unit) []byte {
 		writeStr(&w, strOf(td.Name))
 		writeI64(&w, td.Size)
 		writeI64(&w, td.Align)
+		writeU32(&w, uint32(td.Key))
 		writeU32(&w, uint32(td.Elem))
 		writeI64(&w, td.Len)
 		var ptrData int64

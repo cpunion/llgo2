@@ -106,6 +106,7 @@ type TypeDesc struct {
 	PtrBytes    int64
 	HasPointers bool
 	CallConv    directive.CallConv
+	Key         TypeID // Map key type (TypeMap only)
 	Elem        TypeID
 	Len         int64
 	IsMask      bool

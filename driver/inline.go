@@ -94,7 +94,7 @@ func buildCrossPkgInlineIndex(
 					idx.noEscapeMask[linkSym] = ^uint64(0)
 				}
 			}
-			if pkgPath == "runtime" {
+			if hir.SkipCrossPkgInline(pkgPath) {
 				continue
 			}
 			if (fs.Flags & hir.FlagHasBody) == 0 {
@@ -200,7 +200,7 @@ func solveEscCandsNoEscape(escCands []escCandidate, out map[string]uint64) {
 // (including local closures and mutually recursive functions) at -O0 / -g where the
 // cross-package inline index is not built.
 func computePackageNoEscapeMasks(reader *hir.Reader, keepFuncs map[hir.FuncID]bool) map[string]uint64 {
-	if reader == nil || reader.Pkg == nil || reader.Pkg.Path == "runtime" {
+	if reader == nil || reader.Pkg == nil || hir.SkipCrossPkgInline(reader.Pkg.Path) {
 		return nil
 	}
 	out := make(map[string]uint64)
@@ -646,11 +646,11 @@ func importCrossPkgInlines(
 			if ntd.Name != 0 {
 				ntd.Name += off.strBase
 			}
+			if ntd.Key != 0 {
+				ntd.Key += off.typeBase
+			}
 			if ntd.Elem != 0 {
 				ntd.Elem += off.typeBase
-			}
-			if ntd.Kind == hir.TypeMap && ntd.Len != 0 {
-				ntd.Len += int64(off.typeBase)
 			}
 			if len(td.Fields) > 0 {
 				nf := make([]hir.FieldDesc, len(td.Fields))

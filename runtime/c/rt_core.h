@@ -210,7 +210,9 @@ static inline llgo2_abi_uncommon* rtype_get_uncommon(llgo2_rtype* rt) {
 // --- Lightweight 4-byte OS Futex & Atomic Spin-Futex Lock ---
 
 static inline void llgo2_cpu_pause(void) {
-#if defined(__aarch64__) || defined(__arm64__)
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+    __asm__ volatile("isb" ::: "memory");
+#elif defined(__aarch64__) || defined(__arm64__)
     __asm__ volatile("yield" ::: "memory");
 #elif defined(__x86_64__) || defined(__i386__)
     __asm__ volatile("pause" ::: "memory");
@@ -355,6 +357,7 @@ typedef struct __attribute__((aligned(64))) llgo2_m_state {
     _Atomic uintptr_t parked_resume_pc;
     _Atomic uint8_t   wait_reason;
     _Atomic uint8_t   gc_idle;
+    _Atomic int32_t   busy_depth;
 #if defined(__APPLE__) && LLGO2_HAS_PTHREAD
     mach_port_t       mach_thread;
 #endif
@@ -602,6 +605,7 @@ static inline llgo2_m_state* llgo2_m_state_claim(void) {
             atomic_store_explicit(&__llgo2_m_states[i].parked_resume_pc, 0u, memory_order_relaxed);
             atomic_store_explicit(&__llgo2_m_states[i].wait_reason, LLGO2_WAIT_RUNNING, memory_order_relaxed);
             atomic_store_explicit(&__llgo2_m_states[i].gc_idle, 0u, memory_order_relaxed);
+            atomic_store_explicit(&__llgo2_m_states[i].busy_depth, 0, memory_order_relaxed);
             __llgo2_m_states[i].gc_stack_hi = llgo2_current_stack_top();
 #if defined(__APPLE__) && LLGO2_HAS_PTHREAD
             __llgo2_m_states[i].mach_thread = mach_thread_self();
@@ -628,6 +632,7 @@ static inline void llgo2_m_state_release(llgo2_m_state* m) {
     atomic_store_explicit(&m->parked_resume_pc, 0u, memory_order_relaxed);
     atomic_store_explicit(&m->wait_reason, LLGO2_WAIT_RUNNING, memory_order_relaxed);
     atomic_store_explicit(&m->gc_idle, 0u, memory_order_relaxed);
+    atomic_store_explicit(&m->busy_depth, 0, memory_order_relaxed);
     if (atomic_exchange_explicit(&m->detached, 0u, memory_order_acq_rel) != 0) {
         atomic_fetch_sub_explicit(&g_detached_m_count, 1, memory_order_relaxed);
     }

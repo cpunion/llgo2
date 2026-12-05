@@ -76,6 +76,7 @@ func Encode(p *Package) ([]byte, error) {
 		writeVarint(&sec1, td.PtrBytes)
 		writeBool(&sec1, td.HasPointers)
 		sec1.WriteByte(byte(td.CallConv))
+		writeUvarint(&sec1, uint64(td.Key))
 		writeUvarint(&sec1, uint64(td.Elem))
 		writeVarint(&sec1, td.Len)
 		writeBool(&sec1, td.IsMask)
@@ -289,6 +290,7 @@ func Open(data []byte) (*Reader, error) {
 			PtrBytes:    r1.readVarint(),
 			HasPointers: r1.readBool(),
 			CallConv:    directive.CallConv(r1.readByte()),
+			Key:         TypeID(r1.readUvarint()),
 			Elem:        TypeID(r1.readUvarint()),
 			Len:         r1.readVarint(),
 			IsMask:      r1.readBool(),

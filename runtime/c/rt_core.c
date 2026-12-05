@@ -72,6 +72,7 @@ void __llgo2_rt_init(void) {
     atomic_store_explicit(&__llgo2_m_states[0].parked_resume_pc, 0u, memory_order_relaxed);
     atomic_store_explicit(&__llgo2_m_states[0].wait_reason, LLGO2_WAIT_RUNNING, memory_order_relaxed);
     atomic_store_explicit(&__llgo2_m_states[0].gc_idle, 0u, memory_order_relaxed);
+    atomic_store_explicit(&__llgo2_m_states[0].busy_depth, 0, memory_order_relaxed);
     atomic_store_explicit(&__llgo2_m_states[0].in_use, 1u, memory_order_relaxed);
     __llgo2_m_states[0].gc_stack_hi = llgo2_current_stack_top();
 #if defined(__APPLE__) && LLGO2_HAS_PTHREAD

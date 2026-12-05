@@ -974,76 +974,99 @@ static inline void worker_exec_coro(llgo2_coro* c, bool is_bg_worker) {
 
 static void sched_worker_loop(void) {
     // Fast-path single-core trampoline loop (zero locks, zero syscalls).
-    while (!atomic_load_explicit(&g_sched_done, memory_order_relaxed) && !g_multi_core) {
-        llgo2_coro* c = tls_lq_pop();
-        if (!c) {
-            c = g_rq_head;
-            if (__builtin_expect(!c, 0)) {
-                atomic_store_explicit(&g_sched_done, true, memory_order_release);
-                return;
-            }
-            g_rq_head = c->next;
-            if (!g_rq_head) g_rq_tail = NULL;
-            c->next = NULL;
-            if (g_rq_len > 0) g_rq_len--;
+    if (!atomic_load_explicit(&g_sched_done, memory_order_relaxed) && !g_multi_core) {
+        g_busy_workers++;
+        if (__llgo2_tls_m_state) {
+            atomic_fetch_add_explicit(&__llgo2_tls_m_state->busy_depth, 1, memory_order_release);
         }
-        atomic_store_explicit(&c->running, 1u, memory_order_relaxed);
-        atomic_store_explicit(&c->pending_wake, 0u, memory_order_relaxed);
-        atomic_store_explicit(&c->wait_reason, LLGO2_WAIT_RUNNING, memory_order_relaxed);
-        c->select_n = 0;
-        c->select_overflow = 0;
+        while (!atomic_load_explicit(&g_sched_done, memory_order_relaxed) && !g_multi_core) {
+            llgo2_coro* c = tls_lq_pop();
+            if (!c) {
+                c = g_rq_head;
+                if (__builtin_expect(!c, 0)) {
+                    atomic_store_explicit(&g_sched_done, true, memory_order_release);
+                    break;
+                }
+                g_rq_head = c->next;
+                if (!g_rq_head) g_rq_tail = NULL;
+                c->next = NULL;
+                if (g_rq_len > 0) g_rq_len--;
+            }
+            atomic_store_explicit(&c->running, 1u, memory_order_relaxed);
+            atomic_store_explicit(&c->pending_wake, 0u, memory_order_relaxed);
+            atomic_store_explicit(&c->wait_reason, LLGO2_WAIT_RUNNING, memory_order_relaxed);
+            c->select_n = 0;
+            c->select_overflow = 0;
 
-        llgo2_m_state* my_m = __llgo2_tls_m_state;
-        if (my_m) atomic_store_explicit(&my_m->cur_coro, (uintptr_t)c, memory_order_release);
-        llgo2_synctest_bubble* prev_b = tls_cur_bubble;
-        tls_cur_bubble = c->bubble;
-        tls_cur_coro = c;
-        int32_t status = __llgo2_coro_call_resume(c->resume, c->frame);
-        llgo2_scrub_coro_stack();
-        tls_cur_coro = NULL;
-        tls_cur_bubble = prev_b;
-        if (my_m) atomic_store_explicit(&my_m->cur_coro, 0u, memory_order_release);
+            llgo2_m_state* my_m = __llgo2_tls_m_state;
+            if (my_m) atomic_store_explicit(&my_m->cur_coro, (uintptr_t)c, memory_order_release);
+            llgo2_synctest_bubble* prev_b = tls_cur_bubble;
+            tls_cur_bubble = c->bubble;
+            tls_cur_coro = c;
+            int32_t status = __llgo2_coro_call_resume(c->resume, c->frame);
+            llgo2_scrub_coro_stack();
+            tls_cur_coro = NULL;
+            tls_cur_bubble = prev_b;
+            if (my_m) atomic_store_explicit(&my_m->cur_coro, 0u, memory_order_release);
 
-        atomic_store_explicit(&c->running, 0u, memory_order_relaxed);
-        if (__builtin_expect(status == 0, 0)) {
-            bool was_main = (c->is_main != 0);
-            c->done = 1;
-            coro_finish_and_recycle(c);
-            if (was_main || atomic_load_explicit(&g_total_coros, memory_order_relaxed) == 0) {
-                atomic_store_explicit(&g_sched_done, true, memory_order_release);
+            atomic_store_explicit(&c->running, 0u, memory_order_relaxed);
+            if (__builtin_expect(status == 0, 0)) {
+                bool was_main = (c->is_main != 0);
+                c->done = 1;
+                coro_finish_and_recycle(c);
+                if (was_main || atomic_load_explicit(&g_total_coros, memory_order_relaxed) == 0) {
+                    atomic_store_explicit(&g_sched_done, true, memory_order_release);
+                    if (g_multi_core) {
+                        SCHED_LOCK();
+                        SCHED_BCAST();
+                        SCHED_UNLOCK();
+                    }
+                    break;
+                }
+            } else if (__builtin_expect(atomic_exchange_explicit(&c->pending_wake, 0u, memory_order_relaxed) != 0, 0)) {
+                // Push to FIFO tail of g_rq so preempted loops fairly yield to siblings!
                 if (g_multi_core) {
                     SCHED_LOCK();
-                    SCHED_BCAST();
+                    c->next = NULL;
+                    if (g_rq_tail) {
+                        g_rq_tail->next = c;
+                        g_rq_tail = c;
+                    } else {
+                        g_rq_head = g_rq_tail = c;
+                    }
+                    g_rq_len++;
+                    SCHED_SIGNAL();
                     SCHED_UNLOCK();
-                }
-                return;
-            }
-        } else if (__builtin_expect(atomic_exchange_explicit(&c->pending_wake, 0u, memory_order_relaxed) != 0, 0)) {
-            // Push to FIFO tail of g_rq so preempted loops fairly yield to siblings!
-            if (g_multi_core) {
-                SCHED_LOCK();
-                c->next = NULL;
-                if (g_rq_tail) {
-                    g_rq_tail->next = c;
-                    g_rq_tail = c;
                 } else {
-                    g_rq_head = g_rq_tail = c;
+                    c->next = NULL;
+                    if (g_rq_tail) {
+                        g_rq_tail->next = c;
+                        g_rq_tail = c;
+                    } else {
+                        g_rq_head = g_rq_tail = c;
+                    }
+                    g_rq_len++;
                 }
-                g_rq_len++;
-                SCHED_SIGNAL();
-                SCHED_UNLOCK();
-            } else {
-                c->next = NULL;
-                if (g_rq_tail) {
-                    g_rq_tail->next = c;
-                    g_rq_tail = c;
-                } else {
-                    g_rq_head = g_rq_tail = c;
-                }
-                g_rq_len++;
+            } else if (__builtin_expect(tls_lq_head == NULL && g_rq_head == NULL && !g_multi_core, 0)) {
+                atomic_store_explicit(&g_sched_done, true, memory_order_release);
+                break;
             }
-        } else if (__builtin_expect(tls_lq_head == NULL && g_rq_head == NULL && !g_multi_core, 0)) {
-            atomic_store_explicit(&g_sched_done, true, memory_order_release);
+        }
+        if (g_multi_core) {
+            SCHED_LOCK();
+            if (__llgo2_tls_m_state) {
+                atomic_fetch_sub_explicit(&__llgo2_tls_m_state->busy_depth, 1, memory_order_release);
+            }
+            g_busy_workers--;
+            SCHED_BCAST();
+            SCHED_UNLOCK();
+        } else {
+            if (__llgo2_tls_m_state) {
+                atomic_fetch_sub_explicit(&__llgo2_tls_m_state->busy_depth, 1, memory_order_release);
+            }
+            g_busy_workers--;
+        }
+        if (atomic_load_explicit(&g_sched_done, memory_order_acquire)) {
             return;
         }
     }
@@ -1087,6 +1110,9 @@ static void sched_worker_loop(void) {
             continue;
         }
         g_busy_workers++;
+        if (__llgo2_tls_m_state) {
+            atomic_fetch_add_explicit(&__llgo2_tls_m_state->busy_depth, 1, memory_order_release);
+        }
         SCHED_UNLOCK();
 
         // Drain the entire local batch lock-free before acquiring SCHED_LOCK again!
@@ -1104,6 +1130,9 @@ static void sched_worker_loop(void) {
         }
 
         SCHED_LOCK();
+        if (__llgo2_tls_m_state) {
+            atomic_fetch_sub_explicit(&__llgo2_tls_m_state->busy_depth, 1, memory_order_release);
+        }
         g_busy_workers--;
         if (tls_lq_head != NULL) {
             // Flush leftover local coros to g_rq tail for FIFO fairness across all workers.
@@ -1164,6 +1193,9 @@ static void* bg_worker_entry(void* arg) {
             continue;
         }
         g_busy_workers++;
+        if (my_m) {
+            atomic_fetch_add_explicit(&my_m->busy_depth, 1, memory_order_release);
+        }
         SCHED_UNLOCK();
 
         int32_t budget = 64;
@@ -1180,6 +1212,9 @@ static void* bg_worker_entry(void* arg) {
         }
 
         SCHED_LOCK();
+        if (my_m) {
+            atomic_fetch_sub_explicit(&my_m->busy_depth, 1, memory_order_release);
+        }
         g_busy_workers--;
         if (tls_lq_head != NULL) {
             llgo2_coro* h = tls_lq_head;
@@ -1294,10 +1329,15 @@ static void* sysmon_pthread_entry(void* arg) {
                 continue;
             }
             // st >= 2: M has been in C since tick (st - 2). Detach after >= 5ms if work is queued.
-            if (atomic_load_explicit(&m->detached, memory_order_relaxed) == 0 &&
+            // Only detach threads actively counted in g_busy_workers (busy_depth > 0);
+            // non-worker threads (e.g. non-coro main waiting on WaitGroup) are already
+            // outside g_busy_workers and must not inflate g_detached_m_count.
+            if (atomic_load_explicit(&m->busy_depth, memory_order_acquire) > 0 &&
+                atomic_load_explicit(&m->detached, memory_order_relaxed) == 0 &&
                 (tick + 2 >= st) && ((tick + 2 - st) >= 5)) {
                 SCHED_LOCK();
-                if (atomic_load_explicit(&m->in_c_since, memory_order_acquire) == st &&
+                if (atomic_load_explicit(&m->busy_depth, memory_order_acquire) > 0 &&
+                    atomic_load_explicit(&m->in_c_since, memory_order_acquire) == st &&
                     atomic_load_explicit(&m->detached, memory_order_relaxed) == 0 &&
                     g_rq_head != NULL) {
                     atomic_store_explicit(&m->detached, 1u, memory_order_release);

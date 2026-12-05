@@ -830,12 +830,15 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 	if fk, ok := funcBySym[mainSym]; ok {
 		enqueueFunc(fk)
 	}
-	// Seed 2: runtime is always linked & initialized; keep all runtime funcs
-	// so linkname / runtime bridge targets are always available.
-	if r, ok := readers["runtime"]; ok && r != nil && r.Pkg != nil {
-		markPkgReachable("runtime")
+	// Seed 2: compiling-runtime packages with linkname/runtime bridges keep all
+	// funcs alive through reachability (linker -dead_strip prunes unused code).
+	for pkgPath, r := range readers {
+		if r == nil || r.Pkg == nil || !hir.SeedAllFuncsInReach(pkgPath) {
+			continue
+		}
+		markPkgReachable(pkgPath)
 		for i := range r.Pkg.Funcs {
-			enqueueFunc(funcKey{pkg: "runtime", fid: r.Pkg.Funcs[i].ID})
+			enqueueFunc(funcKey{pkg: pkgPath, fid: r.Pkg.Funcs[i].ID})
 		}
 	}
 	enqueueAllInPkg := func(pkgPath string) {
@@ -970,11 +973,11 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 							tq = append(tq, nt)
 						}
 					}
+					if td.Key != 0 {
+						pushT(td.Key)
+					}
 					if td.Elem != 0 {
 						pushT(td.Elem)
-					}
-					if td.Kind == hir.TypeMap && td.Len > 0 {
-						pushT(hir.TypeID(td.Len))
 					}
 					if td.Kind == hir.TypeStruct || td.Kind == hir.TypeVector {
 						for _, f := range td.Fields {

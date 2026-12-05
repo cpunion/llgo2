@@ -290,6 +290,193 @@ func runCoro() int32 {
 	t.Logf("M6B REAL Wasmtime execution of stackless Go coroutines + unbuffered chan PASSED! result=%s, wasm size=%d bytes (zero Asyncify!)", got, st.Size())
 }
 
+// TestM6BWasmtimeM22MapsSlicesStrings verifies that M22 Go map operations
+// (string/int32/struct keys, makemap64, faststr/fast32/generic access+assign+delete,
+// inline OpMapLen, range iteration, clear), strings, slices, and 32-bit abi.MapType
+// layouts execute cleanly on real wasmtime (both GoWordSize=4 and wasip1/wasm wide-go)!
+func TestM6BWasmtimeM22MapsSlicesStrings(t *testing.T) {
+	if _, err := exec.LookPath("wasmtime"); err != nil {
+		t.Skip("wasmtime not installed")
+	}
+	wasmLD := "/opt/homebrew/opt/lld@22/bin/wasm-ld"
+	if _, err := os.Stat(wasmLD); err != nil {
+		wasmLD, err = exec.LookPath("wasm-ld")
+		if err != nil {
+			t.Skip("wasm-ld not installed")
+		}
+	}
+
+	src := `package main
+
+type Pair struct {
+	A int32
+	B int32
+}
+
+//export run_maps
+func runMaps() int32 {
+	// 1. map[string]int32: faststr assign/access1/access2/delete/range/len/clear
+	ms := make(map[string]int32)
+	ms["alpha"] = 10
+	ms["beta"] = 20
+	ms["gamma"] = 30
+	// Dynamically concatenated key must match literal key by content.
+	k := "al" + "pha"
+	v1, ok1 := ms[k]
+	if !ok1 || v1 != 10 {
+		return -1
+	}
+	if _, okMiss := ms["missing"]; okMiss {
+		return -2
+	}
+	delete(ms, "beta")
+	if int32(len(ms)) != 2 {
+		return -3
+	}
+	var sumStr int32
+	for _, v := range ms {
+		sumStr += v
+	}
+	if sumStr != 40 {
+		return -4
+	}
+	clear(ms)
+	if len(ms) != 0 {
+		return -5
+	}
+
+	// 2. map[int32]int32 with hint + rehash (>16 entries) + fast32 paths
+	mi := make(map[int32]int32, 4)
+	for i := int32(1); i <= 25; i++ {
+		mi[i] = i * 2
+	}
+	delete(mi, 10)
+	if int32(len(mi)) != 24 {
+		return -6
+	}
+	if mi[10] != 0 {
+		return -7
+	}
+	if mi[25] != 50 {
+		return -8
+	}
+
+	// 3. Struct key map[Pair]int32 (generic mapassign/mapaccess2 + 32-bit abi.MapType.Key.Size_)
+	mp := make(map[Pair]int32)
+	mp[Pair{1, 2}] = 100
+	mp[Pair{3, 4}] = 200
+	pSum := mp[Pair{1, 2}] + mp[Pair{3, 4}]
+	if pSum != 300 {
+		return -9
+	}
+
+	// 4. Slices: make + append + copy
+	s := make([]int32, 0, 2)
+	for i := int32(1); i <= 5; i++ {
+		s = append(s, i)
+	}
+	var slSum int32
+	for _, x := range s {
+		slSum += x
+	}
+	if slSum != 15 {
+		return -10
+	}
+
+	// 40 + 50 + 300 + 15 = 405
+	return sumStr + mi[25] + pSum + slSum
+}
+`
+
+	profiles := []struct {
+		name     string
+		spec     *target.Spec
+		cDefines []string
+	}{
+		{
+			name: "wasm32-word4",
+			spec: &target.Spec{
+				GOOS:         "wasip1",
+				GOARCH:       "wasm",
+				Triple:       "wasm32-unknown-unknown",
+				PointerSize:  4,
+				GoWordSize:   4,
+				MaxAlign:     4,
+				DefaultGC:    target.GCLinear,
+				DefaultCWrap: target.CWrapUnwrapped,
+			},
+		},
+		{
+			name: "wasip1-wasm-word8",
+			spec: &target.Spec{
+				GOOS:         "wasip1",
+				GOARCH:       "wasm",
+				Triple:       "wasm32-unknown-unknown",
+				PointerSize:  4,
+				GoWordSize:   8,
+				MaxAlign:     8,
+				WasmProfile:  target.WasmW32,
+				DefaultGC:    target.GCLinear,
+				DefaultCWrap: target.CWrapUnwrapped,
+			},
+			cDefines: []string{"-DLLGO2_WASM_WIDE_GO=1"},
+		},
+	}
+
+	for _, prof := range profiles {
+		t.Run(prof.name, func(t *testing.T) {
+			bk, err := llvmbk.New(prof.spec, backend.OptO2, false)
+			if err != nil {
+				t.Fatalf("llvmbk.New(%s) failed: %v", prof.name, err)
+			}
+			defer bk.Close()
+
+			res, err := driver.CompilePackage(driver.CompileRequest{
+				PkgPath:   "main",
+				GoVersion: "go1.26",
+				Target:    prof.spec,
+				Sources:   []frontend.SourceFile{{Name: "main.go", Src: src}},
+				Backend:   bk,
+				Opts:      backend.Options{OptLevel: backend.OptO2, EmitObject: true},
+			})
+			if err != nil {
+				t.Fatalf("%s CompilePackage failed: %v", prof.name, err)
+			}
+
+			tmpDir := t.TempDir()
+			goObj := filepath.Join(tmpDir, "go.o")
+			rtObj := filepath.Join(tmpDir, "rt.o")
+			wasmBin := filepath.Join(tmpDir, "maps.wasm")
+			if err := os.WriteFile(goObj, res.Object, 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			wasmRtC := filepath.Join("..", "..", "runtime", "c", "llgo2_wasm_rt.c")
+			ccArgs := append([]string{"--target=wasm32-unknown-unknown", "-O2", "-ffreestanding"}, prof.cDefines...)
+			ccArgs = append(ccArgs, "-c", wasmRtC, "-o", rtObj)
+			if out, err := exec.Command("clang", ccArgs...).CombinedOutput(); err != nil {
+				t.Fatalf("%s clang wasm32 runtime failed: %v\n%s", prof.name, err, string(out))
+			}
+
+			ldCmd := exec.Command(wasmLD, "--no-entry", "--export=run_maps", goObj, rtObj, "-o", wasmBin)
+			if out, err := ldCmd.CombinedOutput(); err != nil {
+				t.Fatalf("%s wasm-ld failed: %v\n%s", prof.name, err, string(out))
+			}
+
+			wtOut, err := exec.Command("wasmtime", "run", "--invoke", "run_maps", wasmBin).CombinedOutput()
+			if err != nil {
+				t.Fatalf("%s wasmtime execution failed: %v\n%s", prof.name, err, string(wtOut))
+			}
+			got := strings.TrimSpace(string(wtOut))
+			if !strings.HasSuffix(got, "405") {
+				t.Fatalf("%s wasmtime run_maps mismatch: got %q, want ending in 405", prof.name, got)
+			}
+			st, _ := os.Stat(wasmBin)
+			t.Logf("M6B Wasmtime M22 maps+slices+strings (%s) PASSED: result=%s, size=%d bytes", prof.name, got, st.Size())
+		})
+	}
+}
+
 // TestM6BEmbeddedCortexM4AndESP32C3CoroELF compiles Go goroutines + channels
 // to real ARM Cortex-M4 (thumbv7em) and ESP32-C3 (riscv32) ELF object files.
 func TestM6BEmbeddedCortexM4AndESP32C3CoroELF(t *testing.T) {

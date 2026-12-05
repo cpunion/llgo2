@@ -21,6 +21,7 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
         ul.vtables.resize(n_vtables, nullptr);
     }
     auto* ptrTy = llvm::PointerType::getUnqual(sess->ctx);
+    auto* wordTyTop = ul.wordIntTy();
     auto* i64TyTop = llvm::Type::getInt64Ty(sess->ctx);
     auto* i32TyTop = llvm::Type::getInt32Ty(sess->ctx);
     auto* i8TyTop = llvm::Type::getInt8Ty(sess->ctx);
@@ -37,7 +38,7 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
     };
     auto getOrDeclHashFn = [&](const char* name) -> llvm::Function* {
         if (auto* f = mod.getFunction(name)) return f;
-        auto* fty = llvm::FunctionType::get(i64TyTop, {ptrTy, ptrTy, i64TyTop}, false);
+        auto* fty = llvm::FunctionType::get(wordTyTop, {ptrTy, ptrTy, wordTyTop}, false);
         auto* f = llvm::Function::Create(fty, llvm::Function::ExternalLinkage, name, &mod);
         if (!ul.is_wasm) f->addParamAttr(0, llvm::Attribute::SwiftSelf);
         return f;
@@ -239,7 +240,7 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
             case TypePointer: return "*" + typeDisplayName(td.elem, depth + 1);
             case TypeSlice: return "[]" + typeDisplayName(td.elem, depth + 1);
             case TypeArray: return "[" + std::to_string(td.length) + "]" + typeDisplayName(td.elem, depth + 1);
-            case TypeMap: return "map[" + typeDisplayName(static_cast<uint32_t>(td.length), depth + 1) + "]" + typeDisplayName(td.elem, depth + 1);
+            case TypeMap: return "map[" + typeDisplayName(td.key, depth + 1) + "]" + typeDisplayName(td.elem, depth + 1);
             case TypeChan: return "chan " + typeDisplayName(td.elem, depth + 1);
             case TypeInterface: {
                 if (td.fields.empty()) return "interface {}";
@@ -326,7 +327,7 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
             case TypePointer: return "*" + typeCanonicalKey(td.elem, depth + 1);
             case TypeSlice: return "[]" + typeCanonicalKey(td.elem, depth + 1);
             case TypeArray: return "[" + std::to_string(td.length) + "]" + typeCanonicalKey(td.elem, depth + 1);
-            case TypeMap: return "map[" + typeCanonicalKey(static_cast<uint32_t>(td.length), depth + 1) + "]" + typeCanonicalKey(td.elem, depth + 1);
+            case TypeMap: return "map[" + typeCanonicalKey(td.key, depth + 1) + "]" + typeCanonicalKey(td.elem, depth + 1);
             case TypeChan: return "chan(" + typeCanonicalKey(td.elem, depth + 1) + ")";
             case TypeInterface: {
                 if (td.fields.empty()) return "interface{}";
@@ -663,20 +664,19 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
                         (regMem ? (1u << 3) : 0u) |
                         (isDirectIface ? (1u << 5) : 0u); // TFlagUncommon | TFlagNamed | TFlagRegularMemory | TFlagDirectIface
 
-        // Build subtype LLVM layout so byte offsets match Go 1.27 internal/abi.*Type exactly
-        // (with 48-byte abi.Type under ADR-08 Option 2 1-word *funcval).
+        // Build subtype LLVM layout so byte offsets match Go 1.27 internal/abi.*Type
+        // across 64-bit, 32-bit, and wasm32-wide-go targets.
         std::vector<llvm::Type*> bodyFieldTys = {ul.rtypeStructTy()};
-        int32_t subtypeEndOff = 48;
         uint16_t funcInCount = 0, funcOutCount = 0;
         std::vector<uint32_t> funcInOutTids;
         if (hirKind == TypePointer || hirKind == TypeSlice) {
-            bodyFieldTys.push_back(ptrTy); // Elem *abi.Type (off 48)
-            subtypeEndOff = 56;
+            bodyFieldTys.push_back(ptrTy); // Elem *abi.Type
         } else if (hirKind == TypeSignature) {
-            bodyFieldTys.push_back(i16TyTop); // InCount (48)
-            bodyFieldTys.push_back(i16TyTop); // OutCount (50)
-            bodyFieldTys.push_back(i32TyTop); // Pad (52)
-            subtypeEndOff = 56;
+            bodyFieldTys.push_back(i16TyTop); // InCount
+            bodyFieldTys.push_back(i16TyTop); // OutCount
+            if (ul.word_size == 8) {
+                bodyFieldTys.push_back(i32TyTop); // Tail pad for 8-byte aligned FuncType
+            }
             if (tid < ul.types.size()) {
                 for (const auto& fd : ul.types[tid].fields) {
                     if (fd.offset == 0) {
@@ -692,55 +692,51 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
                 }
             }
         } else if (hirKind == TypeArray) {
-            bodyFieldTys.push_back(ptrTy);    // Elem (48)
-            bodyFieldTys.push_back(ptrTy);    // Slice (56)
-            bodyFieldTys.push_back(i64TyTop); // Len (64)
-            subtypeEndOff = 72;
+            bodyFieldTys.push_back(ptrTy);     // Elem
+            bodyFieldTys.push_back(ptrTy);     // Slice
+            bodyFieldTys.push_back(wordTyTop); // Len uintptr
         } else if (hirKind == TypeChan) {
-            bodyFieldTys.push_back(ptrTy);    // Elem (48)
-            bodyFieldTys.push_back(i64TyTop); // Dir (56)
-            subtypeEndOff = 64;
+            bodyFieldTys.push_back(ptrTy);     // Elem
+            bodyFieldTys.push_back(wordTyTop); // Dir ChanDir (int)
         } else if (hirKind == TypeStruct || hirKind == TypeVector || hirKind == TypeInterface) {
-            bodyFieldTys.push_back(ptrTy);                // PkgPath Name (48)
-            bodyFieldTys.push_back(ul.sliceStructTy());   // Fields []StructField / Methods []Imethod (56..79)
-            subtypeEndOff = 80;
+            bodyFieldTys.push_back(ptrTy);              // PkgPath Name
+            bodyFieldTys.push_back(ul.sliceStructTy()); // Fields []StructField / Methods []Imethod
         } else if (hirKind == TypeMap) {
-            bodyFieldTys.push_back(ptrTy);    // Key (48)
-            bodyFieldTys.push_back(ptrTy);    // Elem (56)
-            bodyFieldTys.push_back(ptrTy);    // Group (64)
-            bodyFieldTys.push_back(ptrTy);    // Hasher *funcval (72)
-            bodyFieldTys.push_back(i64TyTop); // GroupSize (80)
-            bodyFieldTys.push_back(i64TyTop); // KeysOff (88)
-            bodyFieldTys.push_back(i64TyTop); // KeyStride (96)
-            bodyFieldTys.push_back(i64TyTop); // ElemsOff (104)
-            bodyFieldTys.push_back(i64TyTop); // ElemStride (112)
-            bodyFieldTys.push_back(i64TyTop); // ElemOff (120)
-            bodyFieldTys.push_back(i32TyTop); // Flags (128)
-            bodyFieldTys.push_back(i32TyTop); // Pad (132)
-            subtypeEndOff = 136;
+            bodyFieldTys.push_back(ptrTy);     // Key
+            bodyFieldTys.push_back(ptrTy);     // Elem
+            bodyFieldTys.push_back(ptrTy);     // Group
+            bodyFieldTys.push_back(ptrTy);     // Hasher *funcval
+            bodyFieldTys.push_back(wordTyTop); // GroupSize uintptr
+            bodyFieldTys.push_back(wordTyTop); // KeysOff uintptr
+            bodyFieldTys.push_back(wordTyTop); // KeyStride uintptr
+            bodyFieldTys.push_back(wordTyTop); // ElemsOff uintptr
+            bodyFieldTys.push_back(wordTyTop); // ElemStride uintptr
+            bodyFieldTys.push_back(wordTyTop); // ElemOff uintptr
+            bodyFieldTys.push_back(i32TyTop);  // Flags uint32
+            if (ul.word_size == 8) {
+                bodyFieldTys.push_back(i32TyTop); // Tail pad for 8-byte aligned MapType
+            }
         }
 
         llvm::ArrayType* funcInOutArrTy = nullptr;
         llvm::ArrayType* uncommonMethodsArrTy = nullptr;
-        int32_t strOff = subtypeEndOff;
         if (hasUncommon) {
             bodyFieldTys.push_back(abiUncommonTy);
-            strOff += 16;
         }
         if (hirKind == TypeSignature && !funcInOutTids.empty()) {
             // Go 1.27 internal/abi.FuncType.InSlice/OutSlice reads [InCount+OutCount]*abi.Type
             // directly after FuncType (and optional UncommonType).
             funcInOutArrTy = llvm::ArrayType::get(ptrTy, funcInOutTids.size());
             bodyFieldTys.push_back(funcInOutArrTy);
-            strOff += static_cast<int32_t>(funcInOutTids.size() * 8);
         }
         uint32_t uncommonMethodsBodyIdx = 0;
         if (hasUncommon) {
             uncommonMethodsArrTy = llvm::ArrayType::get(abiMethodTy, typeMethods.size());
             uncommonMethodsBodyIdx = static_cast<uint32_t>(bodyFieldTys.size());
             bodyFieldTys.push_back(uncommonMethodsArrTy);
-            strOff += static_cast<int32_t>(typeMethods.size() * 16);
         }
+        auto* bodyTy = llvm::StructType::get(sess->ctx, bodyFieldTys);
+        int32_t strOff = static_cast<int32_t>(mod.getDataLayout().getTypeAllocSize(bodyTy));
         constexpr int32_t kStubFuncTypeOff = 0x7FFFFFFF;
 
         std::string shortName = abiDisplay;
@@ -795,7 +791,6 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
         auto* abiNameCda = llvm::ConstantDataArray::get(sess->ctx, llvm::ArrayRef<uint8_t>(abiNameVec));
         auto* abiNameArrTy = abiNameCda->getType();
 
-        auto* bodyTy = llvm::StructType::get(sess->ctx, bodyFieldTys);
         auto* wrapTy = llvm::StructType::get(sess->ctx, {ul.rtypeMetaStructTy(), bodyTy, abiNameArrTy});
 
         // Pre-create GV and cache &wrapper.body BEFORE recursing into element/field types (breaks cycles).
@@ -865,8 +860,8 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
         llvm::Constant* gcDataPtr = getOrMakeGCData(rtPtrData, hirKind, rtBitmap);
 
         auto* abiTypeVal = llvm::ConstantStruct::get(ul.rtypeStructTy(), {
-            llvm::ConstantInt::get(i64TyTop, rtSize),
-            llvm::ConstantInt::get(i64TyTop, rtPtrData),
+            llvm::ConstantInt::get(wordTyTop, rtSize),
+            llvm::ConstantInt::get(wordTyTop, rtPtrData),
             llvm::ConstantInt::get(i32TyTop, static_cast<uint32_t>(hash64)),
             llvm::ConstantInt::get(i8TyTop, tflag),
             llvm::ConstantInt::get(i8TyTop, static_cast<uint8_t>(rtAlign)),
@@ -896,7 +891,9 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
             }
             bodyVals.push_back(llvm::ConstantInt::get(i16TyTop, funcInCount));
             bodyVals.push_back(llvm::ConstantInt::get(i16TyTop, outField));
-            bodyVals.push_back(llvm::ConstantInt::get(i32TyTop, 0));
+            if (ul.word_size == 8) {
+                bodyVals.push_back(llvm::ConstantInt::get(i32TyTop, 0));
+            }
         } else if (hirKind == TypeArray) {
             uint32_t etid = (tid < ul.types.size()) ? ul.types[tid].elem : 0;
             llvm::Constant* elemRT = (etid > 0 && etid < ul.types.size())
@@ -929,17 +926,20 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
                         sliceRT = llvm::ConstantExpr::getInBoundsGetElementPtr(sWrapTy, sWrapGV, llvm::ArrayRef<llvm::Constant*>(sGep, 2));
                         rtypeCacheByCanonSym[sliceSym] = sliceRT;
                         uint64_t sh64 = fnv1a64(sliceKey);
+                        uint64_t slSz = mod.getDataLayout().getTypeAllocSize(ul.sliceStructTy());
+                        uint64_t slAl = mod.getDataLayout().getABITypeAlign(ul.sliceStructTy()).value();
+                        int32_t sStrOff = static_cast<int32_t>(mod.getDataLayout().getTypeAllocSize(sBodyTy));
                         auto* sAbiType = llvm::ConstantStruct::get(ul.rtypeStructTy(), {
-                            llvm::ConstantInt::get(i64TyTop, 24),
-                            llvm::ConstantInt::get(i64TyTop, 8),
+                            llvm::ConstantInt::get(wordTyTop, slSz),
+                            llvm::ConstantInt::get(wordTyTop, ul.ptr_size),
                             llvm::ConstantInt::get(i32TyTop, static_cast<uint32_t>(sh64)),
                             llvm::ConstantInt::get(i8TyTop, 0),
-                            llvm::ConstantInt::get(i8TyTop, 8),
-                            llvm::ConstantInt::get(i8TyTop, 8),
+                            llvm::ConstantInt::get(i8TyTop, static_cast<uint8_t>(slAl)),
+                            llvm::ConstantInt::get(i8TyTop, static_cast<uint8_t>(slAl)),
                             llvm::ConstantInt::get(i8TyTop, UnitLowering::toGoABIKind(TypeSlice)),
                             llvm::ConstantPointerNull::get(ptrTy),
-                            getOrMakeGCData(8, TypeSlice, 1),
-                            llvm::ConstantInt::get(i32TyTop, 56),
+                            getOrMakeGCData(ul.ptr_size, TypeSlice, 1),
+                            llvm::ConstantInt::get(i32TyTop, sStrOff),
                             llvm::ConstantInt::get(i32TyTop, 0),
                         });
                         auto* sRawName = llvm::ConstantDataArray::getString(sess->ctx, stripLocalTags(sliceKey), true);
@@ -963,14 +963,14 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
             }
             bodyVals.push_back(elemRT);
             bodyVals.push_back(sliceRT);
-            bodyVals.push_back(llvm::ConstantInt::get(i64TyTop, tid < ul.types.size() ? ul.types[tid].length : 0));
+            bodyVals.push_back(llvm::ConstantInt::get(wordTyTop, tid < ul.types.size() ? ul.types[tid].length : 0));
         } else if (hirKind == TypeChan) {
             uint32_t etid = (tid < ul.types.size()) ? ul.types[tid].elem : 0;
             llvm::Constant* elemRT = (etid > 0 && etid < ul.types.size())
                 ? buildRType(etid, "", 0, nullptr, 0, true)
                 : llvm::ConstantPointerNull::get(ptrTy);
             bodyVals.push_back(elemRT);
-            bodyVals.push_back(llvm::ConstantInt::get(i64TyTop, 3)); // BothDir
+            bodyVals.push_back(llvm::ConstantInt::get(wordTyTop, 3)); // BothDir
         } else if (hirKind == TypeStruct || hirKind == TypeVector) {
             const auto& fds = (tid < ul.types.size()) ? ul.types[tid].fields : std::vector<WireField>{};
             // Per Go runtime ABI, StructType.PkgPath is non-empty iff the struct has an unexported field
@@ -1001,7 +1001,7 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
                         ? buildRType(fd.type, "", 0, nullptr, 0, true)
                         : llvm::ConstantPointerNull::get(ptrTy);
                     sfElems.push_back(llvm::ConstantStruct::get(ul.abiStructFieldTy(), {
-                        fNamePtr, fRT, llvm::ConstantInt::get(i64TyTop, fd.offset),
+                        fNamePtr, fRT, llvm::ConstantInt::get(wordTyTop, fd.offset),
                     }));
                 }
                 auto* sfArrTy = llvm::ArrayType::get(ul.abiStructFieldTy(), sfElems.size());
@@ -1010,8 +1010,8 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
                     llvm::ConstantArray::get(sfArrTy, sfElems), "__llgo2_sfields." + gvTag);
                 bodyVals.push_back(llvm::ConstantStruct::get(ul.sliceStructTy(), {
                     sfGV,
-                    llvm::ConstantInt::get(i64TyTop, sfElems.size()),
-                    llvm::ConstantInt::get(i64TyTop, sfElems.size()),
+                    llvm::ConstantInt::get(wordTyTop, sfElems.size()),
+                    llvm::ConstantInt::get(wordTyTop, sfElems.size()),
                 }));
             } else {
                 bodyVals.push_back(llvm::Constant::getNullValue(ul.sliceStructTy()));
@@ -1069,14 +1069,14 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
                 }
                 bodyVals.push_back(llvm::ConstantStruct::get(ul.sliceStructTy(), {
                     imGV,
-                    llvm::ConstantInt::get(i64TyTop, imElems.size()),
-                    llvm::ConstantInt::get(i64TyTop, imElems.size()),
+                    llvm::ConstantInt::get(wordTyTop, imElems.size()),
+                    llvm::ConstantInt::get(wordTyTop, imElems.size()),
                 }));
             } else {
                 bodyVals.push_back(llvm::Constant::getNullValue(ul.sliceStructTy()));
             }
         } else if (hirKind == TypeMap) {
-            uint32_t ktid = (tid < ul.types.size()) ? static_cast<uint32_t>(ul.types[tid].length) : 0;
+            uint32_t ktid = (tid < ul.types.size()) ? ul.types[tid].key : 0;
             uint32_t etid = (tid < ul.types.size()) ? ul.types[tid].elem : 0;
             llvm::Constant* keyRT = (ktid > 0 && ktid < ul.types.size())
                 ? buildRType(ktid, "", 0, nullptr, 0, true)
@@ -1132,8 +1132,8 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
             llvm::GlobalVariable* grpGV = mod.getGlobalVariable(grpSym);
             if (!grpGV) {
                 auto* grpInit = llvm::ConstantStruct::get(ul.rtypeStructTy(), {
-                    llvm::ConstantInt::get(i64TyTop, grpSize),
-                    llvm::ConstantInt::get(i64TyTop, grpPtrBytes),
+                    llvm::ConstantInt::get(wordTyTop, grpSize),
+                    llvm::ConstantInt::get(wordTyTop, grpPtrBytes),
                     llvm::ConstantInt::get(i32TyTop, static_cast<uint32_t>(hash64 ^ 0x67727031u)),
                     llvm::ConstantInt::get(i8TyTop, 0),
                     llvm::ConstantInt::get(i8TyTop, static_cast<uint8_t>(grpAlign > 255 ? 255 : grpAlign)),
@@ -1208,18 +1208,20 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
                 }),
                 "__llgo2_hash_fv." + gvTag);
             bodyVals.push_back(hashFV);
-            bodyVals.push_back(llvm::ConstantInt::get(i64TyTop, grpSize));
-            bodyVals.push_back(llvm::ConstantInt::get(i64TyTop, slotsOff));
-            bodyVals.push_back(llvm::ConstantInt::get(i64TyTop, slotSize));
-            bodyVals.push_back(llvm::ConstantInt::get(i64TyTop, slotsOff + elemOff));
-            bodyVals.push_back(llvm::ConstantInt::get(i64TyTop, slotSize));
-            bodyVals.push_back(llvm::ConstantInt::get(i64TyTop, elemOff));
+            bodyVals.push_back(llvm::ConstantInt::get(wordTyTop, grpSize));
+            bodyVals.push_back(llvm::ConstantInt::get(wordTyTop, slotsOff));
+            bodyVals.push_back(llvm::ConstantInt::get(wordTyTop, slotSize));
+            bodyVals.push_back(llvm::ConstantInt::get(wordTyTop, slotsOff + elemOff));
+            bodyVals.push_back(llvm::ConstantInt::get(wordTyTop, slotSize));
+            bodyVals.push_back(llvm::ConstantInt::get(wordTyTop, elemOff));
             bodyVals.push_back(llvm::ConstantInt::get(i32TyTop, mapFlags));
-            bodyVals.push_back(llvm::ConstantInt::get(i32TyTop, 0));
+            if (ul.word_size == 8) {
+                bodyVals.push_back(llvm::ConstantInt::get(i32TyTop, 0));
+            }
         }
 
         if (hasUncommon) {
-            int32_t moff = 16 + static_cast<int32_t>(funcInOutTids.size() * 8);
+            int32_t moff = 16 + static_cast<int32_t>(funcInOutTids.size() * ul.ptr_size);
             bodyVals.push_back(llvm::ConstantStruct::get(abiUncommonTy, {
                 llvm::ConstantInt::get(i32TyTop, uncommonPkgOff),
                 llvm::ConstantInt::get(i16TyTop, static_cast<uint16_t>(typeMethods.size())),

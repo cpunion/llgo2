@@ -229,6 +229,9 @@ LLGO2_RT_DEF bool sema_try_help_coro(void) {
     c->running = 1;
     c->pending_wake = 0;
     g_busy_workers++;
+    if (__llgo2_tls_m_state) {
+        atomic_fetch_add_explicit(&__llgo2_tls_m_state->busy_depth, 1, memory_order_release);
+    }
     SCHED_UNLOCK();
 
     llgo2_coro* saved = tls_cur_coro;
@@ -241,6 +244,9 @@ LLGO2_RT_DEF bool sema_try_help_coro(void) {
 
     SCHED_LOCK();
     c->running = 0;
+    if (__llgo2_tls_m_state) {
+        atomic_fetch_sub_explicit(&__llgo2_tls_m_state->busy_depth, 1, memory_order_release);
+    }
     g_busy_workers--;
     if (status == 0) {
         c->done = 1;
@@ -318,9 +324,18 @@ static inline bool llgo2_can_semacquire(uint32_t* addr) {
 }
 
 void __llgo2_procyield(int32_t cycles) {
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+    // On Apple Silicon, `isb` takes ~12-15ns (similar to 3x x86 PAUSE), so
+    // scale down Go's 30-cycle procyield budget to ~100ns per doSpin call.
+    int32_t n = (cycles + 3) >> 2;
+    for (int32_t i = 0; i < n; i++) {
+        llgo2_cpu_pause();
+    }
+#else
     for (int32_t i = 0; i < cycles; i++) {
         llgo2_cpu_pause();
     }
+#endif
 }
 
 bool __llgo2_can_spin(int64_t i) {
@@ -330,21 +345,21 @@ bool __llgo2_can_spin(int64_t i) {
     return active <= g_gomaxprocs;
 }
 
-void __llgo2_sema_acquire_ex(uint32_t* addr, bool lifo) {
+static void llgo2_sema_acquire_impl(uint32_t* addr, bool lifo, bool lazy_detach) {
     if (!addr) return;
     if (__builtin_expect(llgo2_can_semacquire(addr), 1)) {
         return;
     }
 #if LLGO2_HAS_PTHREAD
-    if (g_gomaxprocs > 1) {
-        int64_t active = atomic_load_explicit(&g_busy_workers, memory_order_relaxed) -
-                         atomic_load_explicit(&g_detached_m_count, memory_order_relaxed);
-        int max_spin = (active <= g_gomaxprocs) ? 256 : 32;
-        for (int spin = 0; spin < max_spin; spin++) {
+    // Brief bounded spin before taking root->mu avoids semaphore queue lock
+    // traffic for sub-microsecond RWMutex/Mutex critical sections (~250ns on
+    // Apple Silicon ISB), while keeping MESI reads low.
+    if (g_gomaxprocs > 1 && lazy_detach) {
+        for (int spin = 0; spin < 24; spin++) {
+            llgo2_cpu_pause();
             if (__atomic_load_n(addr, __ATOMIC_ACQUIRE) > 0) {
                 if (llgo2_can_semacquire(addr)) return;
             }
-            llgo2_cpu_pause();
         }
     }
     llgo2_sema_root* root = &g_sema_roots[(((uintptr_t)addr) >> 3) & 63u];
@@ -353,7 +368,9 @@ void __llgo2_sema_acquire_ex(uint32_t* addr, bool lifo) {
         w.next = NULL;
         w.prev = NULL;
         w.addr = addr;
-        atomic_store_explicit(&w.wake_word, 2u, memory_order_relaxed);
+        // 3-state wake protocol: 0 = queued, 2 = sleeping in futex,
+        // 1 = waker claimed & waking, 3 = waker finished touching w.
+        atomic_store_explicit(&w.wake_word, 0u, memory_order_relaxed);
         w.handed_off = 0;
 
         llgo2_fast_lock(&root->mu);
@@ -376,23 +393,64 @@ void __llgo2_sema_acquire_ex(uint32_t* addr, bool lifo) {
         }
         llgo2_fast_unlock(&root->mu);
 
-        llgo2_m_state* my_m = __llgo2_tls_m_state;
-        if (my_m) {
-            my_m->gc_stack_hi = llgo2_current_stack_top();
-            atomic_store_explicit(&my_m->wait_reason, LLGO2_WAIT_SEMACQUIRE, memory_order_release);
-            atomic_store_explicit(&my_m->parked_fp, (uintptr_t)__builtin_frame_address(0), memory_order_release);
+        // Spin briefly on our stack-private wake_word (disjoint cache line from
+        // *addr / RWMutex / Mutex!) so short critical sections hand off in L1
+        // without MESI contention on *addr AND without kernel futex syscalls.
+        if (g_gomaxprocs > 1 && lazy_detach) {
+            for (int spin = 0; spin < 64; spin++) {
+                if (atomic_load_explicit(&w.wake_word, memory_order_acquire) != 0u) {
+                    goto finish_wait;
+                }
+                llgo2_cpu_pause();
+            }
         }
-        __llgo2_entersyscall();
-        while (atomic_load_explicit(&w.wake_word, memory_order_acquire) == 2u) {
-            llgo2_futex_wait(&w.wake_word, 2u);
+
+        uint32_t expected = 0u;
+        if (atomic_compare_exchange_strong_explicit(&w.wake_word, &expected, 2u,
+                memory_order_acq_rel, memory_order_acquire)) {
+            extern void __llgo2_tls_lq_flush(void);
+            __llgo2_tls_lq_flush();
+
+            llgo2_m_state* my_m = __llgo2_tls_m_state;
+            if (my_m) {
+                my_m->gc_stack_hi = llgo2_current_stack_top();
+                atomic_store_explicit(&my_m->wait_reason, LLGO2_WAIT_SEMACQUIRE, memory_order_release);
+                atomic_store_explicit(&my_m->parked_fp, (uintptr_t)__builtin_frame_address(0), memory_order_release);
+            }
+
+            // For mutex/rwmutex semaphores under multi-core GOMAXPROCS, use
+            // ADR-09 lazy detach-M so microsecond lock waits stay strictly
+            // bounded to GOMAXPROCS worker threads (avoiding 256-thread futex
+            // & starvation-mode storms), while sysmon still detaches any thread
+            // continuously blocked for >= 5ms with queued g_rq work (deadlock-free).
+            bool use_lazy = lazy_detach && my_m != NULL &&
+                            atomic_load_explicit(&my_m->busy_depth, memory_order_relaxed) > 0 &&
+                            g_gomaxprocs > 1;
+            if (use_lazy) {
+                atomic_store_explicit(&my_m->in_c_since, 1u, memory_order_relaxed);
+            } else {
+                __llgo2_entersyscall();
+            }
+            while (atomic_load_explicit(&w.wake_word, memory_order_acquire) == 2u) {
+                llgo2_futex_wait(&w.wake_word, 2u);
+            }
+            if (use_lazy) {
+                atomic_store_explicit(&my_m->in_c_since, 0u, memory_order_seq_cst);
+                if (__builtin_expect(atomic_load_explicit(&my_m->detached, memory_order_seq_cst) != 0, 0)) {
+                    __llgo2_exitsyscall_slow(my_m);
+                }
+            } else {
+                __llgo2_exitsyscall();
+            }
+
+            if (my_m) {
+                atomic_store_explicit(&my_m->parked_fp, 0u, memory_order_release);
+                atomic_store_explicit(&my_m->wait_reason, LLGO2_WAIT_RUNNING, memory_order_release);
+            }
         }
+finish_wait:
         while (atomic_load_explicit(&w.wake_word, memory_order_acquire) != 3u) {
             llgo2_cpu_pause();
-        }
-        __llgo2_exitsyscall();
-        if (my_m) {
-            atomic_store_explicit(&my_m->parked_fp, 0u, memory_order_release);
-            atomic_store_explicit(&my_m->wait_reason, LLGO2_WAIT_RUNNING, memory_order_release);
         }
         if (w.handed_off || llgo2_can_semacquire(addr)) {
             return;
@@ -400,6 +458,7 @@ void __llgo2_sema_acquire_ex(uint32_t* addr, bool lifo) {
     }
 #else
     (void)lifo;
+    (void)lazy_detach;
     for (;;) {
         if (llgo2_can_semacquire(addr)) return;
         if (sema_try_help_coro()) {
@@ -410,8 +469,12 @@ void __llgo2_sema_acquire_ex(uint32_t* addr, bool lifo) {
 #endif
 }
 
+void __llgo2_sema_acquire_ex(uint32_t* addr, bool lifo) {
+    llgo2_sema_acquire_impl(addr, lifo, true);
+}
+
 void __llgo2_sema_acquire(uint32_t* addr) {
-    __llgo2_sema_acquire_ex(addr, false);
+    llgo2_sema_acquire_impl(addr, false, false);
 }
 
 typedef struct llgo2_synctest_sema_waiter {
@@ -530,8 +593,10 @@ void __llgo2_sema_release_ex(uint32_t* addr, bool handoff) {
     atomic_fetch_sub_explicit(&root->nwait, 1, memory_order_release);
     w->handed_off = 1;
     llgo2_fast_unlock(&root->mu);
-    atomic_store_explicit(&w->wake_word, 1u, memory_order_release);
-    llgo2_futex_wake(&w->wake_word, 1);
+    uint32_t prev = atomic_exchange_explicit(&w->wake_word, 1u, memory_order_acq_rel);
+    if (prev == 2u) {
+        llgo2_futex_wake(&w->wake_word, 1);
+    }
     atomic_store_explicit(&w->wake_word, 3u, memory_order_release);
 #endif
 }

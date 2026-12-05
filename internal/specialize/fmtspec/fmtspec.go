@@ -107,9 +107,6 @@ func Plan(cp *frontend.CheckedPackage, idxByFile map[string]*spec.LineIndex) *Re
 
 	res := &Result{}
 	var code strings.Builder
-	needsBufHelpers := false
-	needsFloat := false
-	needsComplex := false
 
 	for i, c := range calls {
 		li := idxByFile[c.fileName]
@@ -128,34 +125,14 @@ func Plan(cp *frontend.CheckedPackage, idxByFile map[string]*spec.LineIndex) *Re
 			Replacement: helperName,
 		})
 
-		isPrint := c.fnName == "Print" || c.fnName == "Printf" || c.fnName == "Println"
-		if isPrint {
-			res.NeedsStdout = true
-			res.NeedsUnsafe = true
-		}
-
-		fnCode, usedBuf, usedFlt, usedCplx, ok := emitFmtHelper(helperName, c, cp.Pkg)
+		fnCode, ok := emitFmtHelper(helperName, c, cp.Pkg)
 		if !ok {
 			return nil
-		}
-		if usedBuf {
-			needsBufHelpers = true
-		}
-		if usedFlt {
-			needsFloat = true
-		}
-		if usedCplx {
-			needsComplex = true
 		}
 		code.WriteString(fnCode)
 	}
 
-	var out strings.Builder
-	if needsBufHelpers {
-		out.WriteString(fmtRuntimeHelpers(needsFloat, needsComplex))
-	}
-	out.WriteString(code.String())
-	res.GeneratedSrc = out.String()
+	res.GeneratedSrc = code.String()
 	return res
 }
 
@@ -342,7 +319,7 @@ func validateFormat(format string, argTypes []types2.Type) bool {
 	return true
 }
 
-func emitFmtHelper(name string, c fmtCall, pkg *types2.Package) (string, bool, bool, bool, bool) {
+func emitFmtHelper(name string, c fmtCall, pkg *types2.Package) (string, bool) {
 	isPrintf := c.fnName == "Printf" || c.fnName == "Sprintf"
 	isPrint := c.fnName == "Print" || c.fnName == "Printf" || c.fnName == "Println"
 	isLn := c.fnName == "Println" || c.fnName == "Sprintln"
@@ -358,7 +335,7 @@ func emitFmtHelper(name string, c fmtCall, pkg *types2.Package) (string, bool, b
 	for i, t := range c.argTypes {
 		te, ok := spec.TypeExpr(t, pkg)
 		if !ok {
-			return "", false, false, false, false
+			return "", false
 		}
 		if i > 0 {
 			sig.WriteString(", ")
@@ -375,24 +352,22 @@ func emitFmtHelper(name string, c fmtCall, pkg *types2.Package) (string, bool, b
 	if isPrintf && len(c.argTypes) == 0 {
 		parts, _, ok := parseFormat(c.format)
 		if !ok {
-			return "", false, false, false, false
+			return "", false
 		}
 		var lit strings.Builder
 		for _, p := range parts {
 			lit.WriteString(p.literal)
 		}
 		if isPrint {
-			fmt.Fprintf(&sig, "\treturn __llgo2_spec_write_str(%q), nil\n}\n\n", lit.String())
+			fmt.Fprintf(&sig, "\treturn __llgo2_specrt.WriteStr(%q), nil\n}\n\n", lit.String())
 		} else {
 			fmt.Fprintf(&sig, "\treturn %q\n}\n\n", lit.String())
 		}
-		return sig.String(), false, false, false, true
+		return sig.String(), true
 	}
 
 	var body strings.Builder
 	body.WriteString("\tvar storage [128]byte\n\tbuf := storage[:0]\n")
-	usedFlt := false
-	usedCplx := false
 
 	var emitVal func(expr string, t types2.Type, verb byte, prec int, depth int)
 	emitVal = func(expr string, t types2.Type, verb byte, prec int, depth int) {
@@ -401,10 +376,10 @@ func emitFmtHelper(name string, c fmtCall, pkg *types2.Package) (string, bool, b
 			info := u.Info()
 			switch {
 			case (info & types2.IsBoolean) != 0:
-				fmt.Fprintf(&body, "\tbuf = __llgo2_fmt_bool(buf, bool(%s))\n", expr)
+				fmt.Fprintf(&body, "\tbuf = __llgo2_specrt.FmtBool(buf, bool(%s))\n", expr)
 			case (info & types2.IsString) != 0:
 				if verb == 'q' {
-					fmt.Fprintf(&body, "\tbuf = __llgo2_fmt_quote(buf, string(%s))\n", expr)
+					fmt.Fprintf(&body, "\tbuf = __llgo2_specrt.FmtQuote(buf, string(%s))\n", expr)
 				} else {
 					fmt.Fprintf(&body, "\tbuf = append(buf, string(%s)...)\n", expr)
 				}
@@ -417,28 +392,25 @@ func emitFmtHelper(name string, c fmtCall, pkg *types2.Package) (string, bool, b
 					base = 16
 					upper = true
 				}
-				fmt.Fprintf(&body, "\tbuf = __llgo2_fmt_uint(buf, uint64(%s), %d, %t)\n", expr, base, upper)
+				fmt.Fprintf(&body, "\tbuf = __llgo2_specrt.FmtUint(buf, uint64(%s), %d, %t)\n", expr, base, upper)
 			case (info & types2.IsInteger) != 0:
 				if verb == 'x' || verb == 'X' {
-					fmt.Fprintf(&body, "\tbuf = __llgo2_fmt_int_hex(buf, int64(%s), %t)\n", expr, verb == 'X')
+					fmt.Fprintf(&body, "\tbuf = __llgo2_specrt.FmtIntHex(buf, int64(%s), %t)\n", expr, verb == 'X')
 				} else {
-					fmt.Fprintf(&body, "\tbuf = __llgo2_fmt_int(buf, int64(%s))\n", expr)
+					fmt.Fprintf(&body, "\tbuf = __llgo2_specrt.FmtInt(buf, int64(%s))\n", expr)
 				}
 			case (info & types2.IsFloat) != 0:
-				usedFlt = true
 				if verb == 'f' {
 					p := prec
 					if p < 0 {
 						p = 6
 					}
-					fmt.Fprintf(&body, "\tbuf = __llgo2_fmt_float_fixed(buf, float64(%s), %d)\n", expr, p)
+					fmt.Fprintf(&body, "\tbuf = __llgo2_specrt.FmtFloatFixed(buf, float64(%s), %d)\n", expr, p)
 				} else {
-					fmt.Fprintf(&body, "\tbuf = __llgo2_fmt_float_g(buf, float64(%s))\n", expr)
+					fmt.Fprintf(&body, "\tbuf = __llgo2_specrt.FmtFloatG(buf, float64(%s))\n", expr)
 				}
 			case (info & types2.IsComplex) != 0:
-				usedFlt = true
-				usedCplx = true
-				fmt.Fprintf(&body, "\tbuf = __llgo2_fmt_complex(buf, float64(real(%s)), float64(imag(%s)))\n", expr, expr)
+				fmt.Fprintf(&body, "\tbuf = __llgo2_specrt.FmtComplex(buf, float64(real(%s)), float64(imag(%s)))\n", expr, expr)
 			}
 		case *types2.Array, *types2.Slice:
 			var elemT types2.Type
@@ -496,154 +468,14 @@ func emitFmtHelper(name string, c fmtCall, pkg *types2.Package) (string, bool, b
 	}
 
 	if isPrint {
-		body.WriteString("\treturn __llgo2_spec_write_bytes(buf), nil\n}\n\n")
+		body.WriteString("\treturn __llgo2_specrt.WriteBytes(buf), nil\n}\n\n")
 	} else {
 		body.WriteString("\treturn string(buf)\n}\n\n")
 	}
-	return sig.String() + body.String(), true, usedFlt, usedCplx, true
+	return sig.String() + body.String(), true
 }
 
 func isBasicString(t types2.Type) bool {
 	b, ok := t.Underlying().(*types2.Basic)
 	return ok && (b.Info()&types2.IsString) != 0
-}
-
-func fmtRuntimeHelpers(needFloat, needComplex bool) string {
-	var b strings.Builder
-	b.WriteString(`
-func __llgo2_fmt_bool(buf []byte, v bool) []byte {
-	if v {
-		return append(buf, "true"...)
-	}
-	return append(buf, "false"...)
-}
-
-func __llgo2_fmt_uint(buf []byte, u uint64, base uint64, upper bool) []byte {
-	const ldigits = "0123456789abcdef"
-	const udigits = "0123456789ABCDEF"
-	digits := ldigits
-	if upper {
-		digits = udigits
-	}
-	var tmp [24]byte
-	i := len(tmp)
-	if u == 0 {
-		return append(buf, '0')
-	}
-	for u > 0 {
-		i--
-		tmp[i] = digits[u%base]
-		u /= base
-	}
-	return append(buf, tmp[i:]...)
-}
-
-func __llgo2_fmt_int(buf []byte, v int64) []byte {
-	if v < 0 {
-		buf = append(buf, '-')
-		return __llgo2_fmt_uint(buf, uint64(-v), 10, false)
-	}
-	return __llgo2_fmt_uint(buf, uint64(v), 10, false)
-}
-
-func __llgo2_fmt_int_hex(buf []byte, v int64, upper bool) []byte {
-	if v < 0 {
-		buf = append(buf, '-')
-		return __llgo2_fmt_uint(buf, uint64(-v), 16, upper)
-	}
-	return __llgo2_fmt_uint(buf, uint64(v), 16, upper)
-}
-
-func __llgo2_fmt_quote(buf []byte, s string) []byte {
-	buf = append(buf, '"')
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch c {
-		case '"':
-			buf = append(buf, '\\', '"')
-		case '\\':
-			buf = append(buf, '\\', '\\')
-		case '\n':
-			buf = append(buf, '\\', 'n')
-		case '\r':
-			buf = append(buf, '\\', 'r')
-		case '\t':
-			buf = append(buf, '\\', 't')
-		default:
-			buf = append(buf, c)
-		}
-	}
-	return append(buf, '"')
-}
-`)
-	if needFloat {
-		b.WriteString(`
-func __llgo2_fmt_float_fixed(buf []byte, f float64, prec int) []byte {
-	if f != f {
-		return append(buf, "NaN"...)
-	}
-	if f < 0 {
-		buf = append(buf, '-')
-		f = -f
-	}
-	scale := 1.0
-	for i := 0; i < prec; i++ {
-		scale *= 10.0
-	}
-	scaled := uint64(f*scale + 0.5)
-	div := uint64(scale)
-	whole := scaled / div
-	frac := scaled % div
-	buf = __llgo2_fmt_uint(buf, whole, 10, false)
-	if prec > 0 {
-		buf = append(buf, '.')
-		var tmp [24]byte
-		for i := prec - 1; i >= 0; i-- {
-			tmp[i] = byte('0' + frac%10)
-			frac /= 10
-		}
-		buf = append(buf, tmp[:prec]...)
-	}
-	return buf
-}
-
-func __llgo2_fmt_float_g(buf []byte, f float64) []byte {
-	if f != f {
-		return append(buf, "NaN"...)
-	}
-	if f < 0 {
-		buf = append(buf, '-')
-		f = -f
-	}
-	whole := uint64(f)
-	if float64(whole) == f && whole < 1000000 {
-		return __llgo2_fmt_uint(buf, whole, 10, false)
-	}
-	// Format up to 6 fractional digits and trim trailing zeros.
-	tmp := __llgo2_fmt_float_fixed(nil, f, 6)
-	end := len(tmp)
-	for end > 0 && tmp[end-1] == '0' {
-		end--
-	}
-	if end > 0 && tmp[end-1] == '.' {
-		end--
-	}
-	return append(buf, tmp[:end]...)
-}
-`)
-	}
-	if needComplex {
-		b.WriteString(`
-func __llgo2_fmt_complex(buf []byte, re, im float64) []byte {
-	buf = append(buf, '(')
-	buf = __llgo2_fmt_float_g(buf, re)
-	if im >= 0 {
-		buf = append(buf, '+')
-	}
-	buf = __llgo2_fmt_float_g(buf, im)
-	return append(buf, 'i', ')')
-}
-`)
-	}
-	return b.String()
 }

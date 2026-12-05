@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,12 +35,49 @@ func NewCache(dir string) (*Cache, error) {
 	return &Cache{Dir: dir}, nil
 }
 
+const actionIDSchemaVersion = "llgo2-v2"
+
+var (
+	compilerSaltOnce sync.Once
+	compilerSaltVal  string
+)
+
+// compilerBinarySalt returns a fast, deterministic fingerprint of the running
+// compiler binary (stat size+mtime + VCS build info, ~20us once per process)
+// so rebuilding the compiler automatically invalidates cached .llgounified/.o
+// artifacts without manual version bumps.
+func compilerBinarySalt() string {
+	compilerSaltOnce.Do(func() {
+		h := sha256.New()
+		fmt.Fprintf(h, "schema=%s\n", actionIDSchemaVersion)
+		if exe, err := os.Executable(); err == nil {
+			if realExe, err2 := filepath.EvalSymlinks(exe); err2 == nil {
+				exe = realExe
+			}
+			if st, err2 := os.Stat(exe); err2 == nil {
+				fmt.Fprintf(h, "exe=%d:%d\n", st.Size(), st.ModTime().UnixNano())
+			}
+		}
+		if bi, ok := debug.ReadBuildInfo(); ok && bi != nil {
+			fmt.Fprintf(h, "go=%s\n", bi.GoVersion)
+			for _, s := range bi.Settings {
+				switch s.Key {
+				case "vcs.revision", "vcs.time", "vcs.modified":
+					fmt.Fprintf(h, "%s=%s\n", s.Key, s.Value)
+				}
+			}
+		}
+		compilerSaltVal = hex.EncodeToString(h.Sum(nil))[:16]
+	})
+	return compilerSaltVal
+}
+
 // ComputeActionID computes a deterministic content-addressed digest for a
 // package build given target fingerprint, Go version, opt level, sources,
 // native companion files, and dependency ActionIDs.
 func ComputeActionID(pf *PackageFiles, targetFP string, opt backend.OptLevel, depIDs map[string]string, nativeBytes map[string][]byte) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "v=llgo2-m22-eh68\npkg=%s\ntarget=%s\ngover=%s\nopt=%d\n", pf.ImportPath, targetFP, pf.GoVersion, opt)
+	fmt.Fprintf(h, "v=%s:%s\npkg=%s\ntarget=%s\ngover=%s\nopt=%d\n", actionIDSchemaVersion, compilerBinarySalt(), pf.ImportPath, targetFP, pf.GoVersion, opt)
 	if len(pf.Sources) == 0 && len(pf.GoDigests) > 0 {
 		for _, d := range pf.GoDigests {
 			fmt.Fprintf(h, "src:%s=%s\n", d.Name, d.Sha8)

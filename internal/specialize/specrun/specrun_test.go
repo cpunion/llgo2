@@ -65,7 +65,8 @@ type Type interface {
 func TypeOf(i any) Type { return nil }
 `,
 	}
-	order := []string{"io", "fmt", "encoding/json", "encoding/binary", "reflect"}
+	stubs[specrun.SpecRTImportPath] = specrun.SpecRTSource
+	order := []string{"io", "fmt", "encoding/json", "encoding/binary", "reflect", specrun.SpecRTImportPath}
 	specTarget, err := target.Resolve("darwin", "arm64", "")
 	if err != nil {
 		panic(err)

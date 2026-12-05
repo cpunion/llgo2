@@ -1,0 +1,521 @@
+#include "cshim_internal.h"
+
+#include <functional>
+
+namespace llgo2 {
+
+void emit_make_interface(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
+    auto* sess = fctx.sess;
+    auto& mod = fctx.mod;
+    auto& ul = fctx.ul;
+    const auto& wf = fctx.wf;
+    auto* llfn = fctx.llfn;
+    auto& builder = fctx.builder;
+    auto* ptrTy = fctx.ptrTy;
+    auto& llvals = fctx.llvals;
+    auto& exitBBs = fctx.exitBBs;
+    uint32_t bi = fctx.bi;
+
+    uint32_t valId = fctx.arg_of(wv, 0);
+    llvm::Value* val = llvals[valId];
+    if (wv.aux_int == -2 && val && val->getType() == ul.ifaceStructTy()) {
+        // Non-empty interface -> empty interface (any): unwrap itab.Type (slot 1) -> *abi.Type.
+        llvm::Value* vt = builder.CreateExtractValue(val, {0});
+        llvm::Value* dp = builder.CreateExtractValue(val, {1});
+        llvm::Value* nonNull = builder.CreateICmpNE(vt, llvm::ConstantPointerNull::get(ptrTy));
+        auto* ldBB = llvm::BasicBlock::Create(sess->ctx, "i2e.ld", llfn);
+        auto* joinBB = llvm::BasicBlock::Create(sess->ctx, "i2e.join", llfn);
+        llvm::BasicBlock* curBB = builder.GetInsertBlock();
+        builder.CreateCondBr(nonNull, ldBB, joinBB);
+        builder.SetInsertPoint(ldBB);
+        llvm::Value* rtSlot = builder.CreateInBoundsGEP(
+            ptrTy, vt, llvm::ConstantInt::get(ul.wordIntTy(), 1));
+        llvm::Value* rtPtr = builder.CreateLoad(ptrTy, rtSlot);
+        builder.CreateBr(joinBB);
+        builder.SetInsertPoint(joinBB);
+        exitBBs[bi] = joinBB;
+        auto* rtPhi = builder.CreatePHI(ptrTy, 2);
+        rtPhi->addIncoming(llvm::ConstantPointerNull::get(ptrTy), curBB);
+        rtPhi->addIncoming(rtPtr, ldBB);
+        llvm::Value* iv = llvm::UndefValue::get(ul.ifaceStructTy());
+        iv = builder.CreateInsertValue(iv, rtPhi, {0});
+        iv = builder.CreateInsertValue(iv, dp, {1});
+        llvals[vid] = iv;
+        return;
+    }
+    if (wv.aux_int == -3 && val && val->getType() == ul.ifaceStructTy()) {
+        // Non-empty interface -> narrower non-empty interface (nil-safe).
+        auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+        llvm::Value* vt = builder.CreateExtractValue(val, {0});
+        llvm::Value* dp = builder.CreateExtractValue(val, {1});
+        std::vector<std::string> reqNames;
+        if (!wv.aux_sym.empty()) {
+            size_t pos = 0;
+            while (pos <= wv.aux_sym.size()) {
+                size_t comma = wv.aux_sym.find(',', pos);
+                if (comma == std::string::npos) {
+                    reqNames.push_back(wv.aux_sym.substr(pos));
+                    break;
+                }
+                reqNames.push_back(wv.aux_sym.substr(pos, comma - pos));
+                pos = comma + 1;
+            }
+        }
+        llvm::Constant* reqNamesGV = llvm::ConstantPointerNull::get(ptrTy);
+        llvm::Constant* reqLensGV = llvm::ConstantPointerNull::get(ptrTy);
+        if (!reqNames.empty()) {
+            std::vector<llvm::Constant*> nptrs, nlens;
+            for (const auto& rn : reqNames) {
+                nptrs.push_back(fctx.getOrMakeCStrGV(rn, ".ic.m"));
+                nlens.push_back(llvm::ConstantInt::get(i64Ty, rn.size()));
+            }
+            auto* pArrTy = llvm::ArrayType::get(ptrTy, nptrs.size());
+            reqNamesGV = new llvm::GlobalVariable(mod, pArrTy, true, llvm::GlobalValue::PrivateLinkage, llvm::ConstantArray::get(pArrTy, nptrs), ".ic.names");
+            auto* lArrTy = llvm::ArrayType::get(i64Ty, nlens.size());
+            reqLensGV = new llvm::GlobalVariable(mod, lArrTy, true, llvm::GlobalValue::PrivateLinkage, llvm::ConstantArray::get(lArrTy, nlens), ".ic.lens");
+        }
+        auto* outIface = fctx.getScratchAlloca(ul.ifaceStructTy());
+        builder.CreateStore(llvm::Constant::getNullValue(ul.ifaceStructTy()), outIface);
+        llvm::Value* nonNull = builder.CreateICmpNE(vt, llvm::ConstantPointerNull::get(ptrTy));
+        auto* cvtBB = llvm::BasicBlock::Create(sess->ctx, "i2i.cvt", llfn);
+        auto* joinBB = llvm::BasicBlock::Create(sess->ctx, "i2i.join", llfn);
+        builder.CreateCondBr(nonNull, cvtBB, joinBB);
+        builder.SetInsertPoint(cvtBB);
+        llvm::Value* rtSlot = builder.CreateInBoundsGEP(
+            ptrTy, vt, llvm::ConstantInt::get(ul.wordIntTy(), 1));
+        llvm::Value* rtPtr = builder.CreateLoad(ptrTy, rtSlot);
+        builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_iface_assert"), {
+            rtPtr, dp, reqNamesGV, reqLensGV,
+            llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(reqNames.size())),
+            outIface,
+        });
+        builder.CreateBr(joinBB);
+        builder.SetInsertPoint(joinBB);
+        exitBBs[bi] = joinBB;
+        llvals[vid] = builder.CreateLoad(ul.ifaceStructTy(), outIface);
+        return;
+    }
+    llvm::Value* dataPtr = nullptr;
+    if (fctx.elidedCopyLoad[valId]) {
+        llvm::Value* srcPtr = llvals[fctx.arg_of(wf.values[valId], 0)];
+        uint32_t vtid = wf.values[valId].type;
+        llvm::Type* ldTy = ul.toLLVMType(vtid);
+        int64_t sz = (ldTy && ldTy->isSized())
+            ? static_cast<int64_t>(mod.getDataLayout().getTypeAllocSize(ldTy)) : 8;
+        if (sz <= 0) sz = 8;
+        int64_t pd = (vtid < ul.types.size()) ? ul.types[vtid].ptr_data : 0;
+        uint64_t bm = (vtid < ul.types.size()) ? ul.types[vtid].bitmap : 0;
+        auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+        if (pd == 0) {
+            dataPtr = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_alloc"), {
+                llvm::ConstantInt::get(i64Ty, sz),
+            });
+        } else {
+            dataPtr = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_alloc_gc"), {
+                llvm::ConstantInt::get(i64Ty, sz),
+                llvm::ConstantInt::get(i64Ty, pd),
+                llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(bm)),
+            });
+        }
+        if (srcPtr) {
+            builder.CreateMemMove(dataPtr, llvm::MaybeAlign(1), srcPtr, llvm::MaybeAlign(1),
+                llvm::ConstantInt::get(i64Ty, sz));
+        }
+    } else if (val && val->getType()->isPointerTy()) {
+        dataPtr = val;
+    } else if (val) {
+        uint32_t vtid = wf.values[valId].type;
+        int64_t sz = (vtid < ul.types.size()) ? ul.types[vtid].size : 8;
+        if (sz <= 0) sz = 8;
+        int64_t pd = (vtid < ul.types.size()) ? ul.types[vtid].ptr_data : 0;
+        uint64_t bm = (vtid < ul.types.size()) ? ul.types[vtid].bitmap : 0;
+        auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+        if (pd == 0) {
+            dataPtr = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_alloc"), {
+                llvm::ConstantInt::get(i64Ty, sz),
+            });
+        } else {
+            dataPtr = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_alloc_gc"), {
+                llvm::ConstantInt::get(i64Ty, sz),
+                llvm::ConstantInt::get(i64Ty, pd),
+                llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(bm)),
+            });
+        }
+        builder.CreateStore(val, dataPtr);
+    } else {
+        dataPtr = llvm::ConstantPointerNull::get(ptrTy);
+    }
+    llvm::Value* vtPtr = llvm::ConstantPointerNull::get(ptrTy);
+    if (wv.aux_int >= 0 && static_cast<size_t>(wv.aux_int) < ul.vtables.size() && ul.vtables[wv.aux_int]) {
+        size_t vi = static_cast<size_t>(wv.aux_int);
+        vtPtr = ul.vtables[vi];
+        if (vi < fctx.vtable_method_regs.size() && fctx.vtable_method_regs[vi].numMethods > 0) {
+            const auto& mr = fctx.vtable_method_regs[vi];
+            // Register live boxed type's methods & PtrToThis once at startup in
+            // __llgo2_pkg_ctor (avoids emitting redundant runtime calls at every boxing site).
+            ul.method_rtype_regs.push_back(mr);
+            if (auto pit = ul.ptr_elem_by_rtype.find(mr.rtypePtr); pit != ul.ptr_elem_by_rtype.end()) {
+                ul.ptr_rtype_regs.push_back({pit->second, mr.rtypePtr});
+            }
+        }
+    }
+    llvm::Value* iv = llvm::UndefValue::get(ul.ifaceStructTy());
+    iv = builder.CreateInsertValue(iv, vtPtr, {0});
+    iv = builder.CreateInsertValue(iv, dataPtr, {1});
+    llvals[vid] = iv;
+}
+
+void emit_iface_invoke(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, const WireBlock& wb) {
+    auto* sess = fctx.sess;
+    auto& ul = fctx.ul;
+    const auto& wf = fctx.wf;
+    auto* llfn = fctx.llfn;
+    auto& builder = fctx.builder;
+    auto* ptrTy = fctx.ptrTy;
+    auto& llvals = fctx.llvals;
+    auto& exitBBs = fctx.exitBBs;
+    uint32_t bi = fctx.bi;
+
+    uint32_t ifaceId = fctx.arg_of(wv, 0);
+    llvm::Value* iv = llvals[ifaceId];
+    llvm::Value* vtPtr = builder.CreateExtractValue(iv, {0});
+    llvm::Value* dataPtr = builder.CreateExtractValue(iv, {1});
+    if ((wv.flags & FlagNonNil) == 0) {
+        llvm::Value* isNull = builder.CreateICmpEQ(vtPtr, llvm::ConstantPointerNull::get(ptrTy));
+        auto* trapBB = llvm::BasicBlock::Create(sess->ctx, "iface.nil.trap", llfn);
+        auto* okBB = llvm::BasicBlock::Create(sess->ctx, "iface.nil.ok", llfn);
+        builder.CreateCondBr(isNull, trapBB, okBB);
+        builder.SetInsertPoint(trapBB);
+        builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_nil"));
+        builder.CreateUnreachable();
+        builder.SetInsertPoint(okBB);
+        exitBBs[bi] = okBB;
+    }
+    llvm::Value* slotPtr = builder.CreateInBoundsGEP(
+        ptrTy, vtPtr, llvm::ConstantInt::get(ul.wordIntTy(), wv.aux_int + 3));
+    llvm::Value* fnPtr = builder.CreateLoad(ptrTy, slotPtr);
+    uint32_t sigTid = 0;
+    uint32_t ifaceTid = wf.values[ifaceId].type;
+    if (ifaceTid < ul.types.size() && wv.aux_int >= 0 &&
+        static_cast<size_t>(wv.aux_int) < ul.types[ifaceTid].fields.size()) {
+        sigTid = ul.types[ifaceTid].fields[static_cast<size_t>(wv.aux_int)].type;
+    }
+    auto* fty = ul.signatureToLLVMFuncType(sigTid, true);
+    std::vector<llvm::Value*> cargs;
+    cargs.push_back(dataPtr);
+    uint16_t n_args = wv.arg_len >= 2 ? wv.arg_len - 2 : 0;
+    for (uint16_t k = 0; k < n_args && (k + 1) < fty->getNumParams(); k++) {
+        uint32_t aid = fctx.arg_of(wv, 1 + k);
+        llvm::Value* av = ul.coerceValue(builder, llvals[aid], fty->getParamType(k + 1), ul.isUnsignedType(wf.values[aid].type));
+        cargs.push_back(av);
+    }
+    llvm::CallInst* ci = builder.CreateCall(fty, fnPtr, cargs);
+    if (!ul.is_wasm && !fctx.eh_lpad_bb && !fctx.coro_has_defer &&
+        wf.name.find("$prom$") != std::string::npos && str_ends_with(wf.name, "$iface") &&
+        fty == llfn->getFunctionType() &&
+        wb.term == TermReturn && !wb.values.empty() && vid == wb.values.back() &&
+        (fty->getReturnType()->isVoidTy() || wb.ret_val == vid)) {
+        ci->setTailCallKind(llvm::CallInst::TCK_MustTail);
+    }
+    if (!fty->getReturnType()->isVoidTy()) llvals[vid] = ci;
+}
+
+void emit_type_assert(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty) {
+    auto* sess = fctx.sess;
+    auto& mod = fctx.mod;
+    auto& ul = fctx.ul;
+    const auto& wf = fctx.wf;
+    auto* llfn = fctx.llfn;
+    auto& builder = fctx.builder;
+    auto* ptrTy = fctx.ptrTy;
+    auto& llvals = fctx.llvals;
+    auto& exitBBs = fctx.exitBBs;
+    uint32_t bi = fctx.bi;
+
+    uint32_t ivId = fctx.arg_of(wv, 0);
+    llvm::Value* iv = llvals[ivId];
+    llvm::Value* vtPtr = builder.CreateExtractValue(iv, {0});
+    llvm::Value* dataPtr = builder.CreateExtractValue(iv, {1});
+    bool commaOk = (wv.aux_sym == "ok" || wv.aux_sym.rfind("ok|", 0) == 0);
+    bool isIfaceAssert = (wv.aux_int == -1);
+    llvm::Type* targetTy = lty;
+    if (commaOk && lty->isStructTy() && lty->getStructNumElements() >= 2) {
+        targetTy = lty->getStructElementType(0);
+    }
+    auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+    uint32_t srcIfaceTid = wf.values[ivId].type;
+    bool srcIsEmpty = (srcIfaceTid < ul.types.size() && ul.types[srcIfaceTid].fields.empty());
+
+    std::function<std::string(uint32_t, int)> taTypeName = [&](uint32_t tid, int depth) -> std::string {
+        if (tid == 0 || tid >= ul.types.size() || depth > 6) return "interface {}";
+        const auto& td = ul.types[tid];
+        if (!td.name.empty()) {
+            std::string s;
+            for (size_t i = 0; i < td.name.size(); ) {
+                if (i + 1 < td.name.size() && td.name[i] == '#' && td.name[i + 1] == '$') {
+                    i += 2;
+                    while (i < td.name.size() && ((td.name[i] >= '0' && td.name[i] <= '9') || td.name[i] == '_')) i++;
+                } else {
+                    s.push_back(td.name[i++]);
+                }
+            }
+            size_t prefixEnd = 0;
+            while (prefixEnd < s.size() && (s[prefixEnd] == '*' || s[prefixEnd] == '[' || s[prefixEnd] == ']')) prefixEnd++;
+            size_t headEnd = s.find('[', prefixEnd);
+            if (headEnd == std::string::npos) headEnd = s.size();
+            size_t sep = s.find('\x1f', prefixEnd);
+            if (sep != std::string::npos && sep < headEnd) {
+                return s.substr(0, prefixEnd) + s.substr(sep + 1);
+            }
+            size_t dot = s.rfind('.', headEnd == 0 ? 0 : headEnd - 1);
+            if (dot != std::string::npos && dot >= prefixEnd) {
+                size_t slash = s.rfind('/', dot);
+                if (slash != std::string::npos && slash >= prefixEnd) {
+                    return s.substr(0, prefixEnd) + s.substr(slash + 1);
+                }
+            }
+            return s;
+        }
+        switch (td.kind) {
+            case TypeBool: return "bool";
+            case TypeInt: return "int";
+            case TypeInt8: return "int8";
+            case TypeInt16: return "int16";
+            case TypeInt32: return "int32";
+            case TypeInt64: return "int64";
+            case TypeUint: return "uint";
+            case TypeUint8: return "uint8";
+            case TypeUint16: return "uint16";
+            case TypeUint32: return "uint32";
+            case TypeUint64: return "uint64";
+            case TypeUintptr: return "uintptr";
+            case TypeFloat32: return "float32";
+            case TypeFloat64: return "float64";
+            case TypeComplex64: return "complex64";
+            case TypeComplex128: return "complex128";
+            case TypeString: return "string";
+            case TypeUnsafePtr: return "unsafe.Pointer";
+            case TypePointer: return "*" + taTypeName(td.elem, depth + 1);
+            case TypeSlice: return "[]" + taTypeName(td.elem, depth + 1);
+            case TypeArray: return "[" + std::to_string(td.length) + "]" + taTypeName(td.elem, depth + 1);
+            case TypeMap: return "map[" + taTypeName(td.key, depth + 1) + "]" + taTypeName(td.elem, depth + 1);
+            case TypeChan: return "chan " + taTypeName(td.elem, depth + 1);
+            case TypeSignature: {
+                std::string ps, rs;
+                size_t rc = 0;
+                for (const auto& fd : td.fields) {
+                    std::string ft = taTypeName(fd.type, depth + 1);
+                    if (fd.offset == 0) {
+                        if (!ps.empty()) ps += ", ";
+                        ps += ft;
+                    } else {
+                        if (!rs.empty()) rs += ", ";
+                        rs += ft;
+                        rc++;
+                    }
+                }
+                std::string s = "func(" + ps + ")";
+                if (rc == 1) s += " " + rs;
+                else if (rc > 1) s += " (" + rs + ")";
+                return s;
+            }
+            case TypeInterface: {
+                if (td.fields.empty()) return "interface {}";
+                std::string s = "interface { ";
+                for (size_t i = 0; i < td.fields.size(); i++) {
+                    if (i > 0) s += "; ";
+                    s += bare_field_name(td.fields[i].name);
+                    if (td.fields[i].type > 0 && td.fields[i].type < ul.types.size()) {
+                        std::string sig = taTypeName(td.fields[i].type, depth + 1);
+                        if (sig.rfind("func", 0) == 0) sig = sig.substr(4);
+                        s += sig;
+                    }
+                }
+                return s + " }";
+            }
+            case TypeStruct: {
+                if (td.fields.empty()) return "struct {}";
+                std::string s = "struct { ";
+                for (size_t i = 0; i < td.fields.size(); i++) {
+                    if (i > 0) s += "; ";
+                    std::string fn = bare_field_name(td.fields[i].name);
+                    if (!td.fields[i].embedded && !fn.empty()) {
+                        s += fn + " ";
+                    }
+                    s += taTypeName(td.fields[i].type, depth + 1);
+                    if (!td.fields[i].tag.empty()) {
+                        s += " `" + td.fields[i].tag + "`";
+                    }
+                }
+                return s + " }";
+            }
+            default: return "interface {}";
+        }
+    };
+    auto makeCStrGV = [&](const std::string& s) -> llvm::Constant* {
+        return fctx.getOrMakeCStrGV(s, ".ta.s");
+    };
+    uint32_t dstTidForMsg = wv.type;
+    if (commaOk && dstTidForMsg < ul.types.size() && ul.types[dstTidForMsg].kind == TypeTuple &&
+        !ul.types[dstTidForMsg].fields.empty()) {
+        dstTidForMsg = ul.types[dstTidForMsg].fields[0].type;
+    }
+
+    if (isIfaceAssert) {
+        std::string reqList = wv.aux_sym;
+        if (reqList.rfind("ok|", 0) == 0) reqList = reqList.substr(3);
+        if (reqList.rfind("iface:", 0) == 0) reqList = reqList.substr(6);
+        std::vector<std::string> reqNames;
+        if (!reqList.empty()) {
+            size_t pos = 0;
+            while (pos <= reqList.size()) {
+                size_t comma = reqList.find(',', pos);
+                if (comma == std::string::npos) {
+                    reqNames.push_back(reqList.substr(pos));
+                    break;
+                }
+                reqNames.push_back(reqList.substr(pos, comma - pos));
+                pos = comma + 1;
+            }
+        }
+        llvm::Constant* reqNamesGV = llvm::ConstantPointerNull::get(ptrTy);
+        llvm::Constant* reqLensGV = llvm::ConstantPointerNull::get(ptrTy);
+        if (!reqNames.empty()) {
+            std::vector<llvm::Constant*> nptrs, nlens;
+            for (size_t k = 0; k < reqNames.size(); k++) {
+                nptrs.push_back(fctx.getOrMakeCStrGV(reqNames[k], ".ta.m"));
+                nlens.push_back(llvm::ConstantInt::get(i64Ty, reqNames[k].size()));
+            }
+            auto* pArrTy = llvm::ArrayType::get(ptrTy, nptrs.size());
+            reqNamesGV = new llvm::GlobalVariable(mod, pArrTy, true, llvm::GlobalValue::PrivateLinkage, llvm::ConstantArray::get(pArrTy, nptrs), ".ta.names");
+            auto* lArrTy = llvm::ArrayType::get(i64Ty, nlens.size());
+            reqLensGV = new llvm::GlobalVariable(mod, lArrTy, true, llvm::GlobalValue::PrivateLinkage, llvm::ConstantArray::get(lArrTy, nlens), ".ta.lens");
+        }
+        auto* outIface = fctx.getScratchAlloca(ul.ifaceStructTy());
+        builder.CreateStore(llvm::Constant::getNullValue(ul.ifaceStructTy()), outIface);
+        llvm::Value* nonNull = builder.CreateICmpNE(vtPtr, llvm::ConstantPointerNull::get(ptrTy));
+        auto* chkBB = llvm::BasicBlock::Create(sess->ctx, "ta.chk", llfn);
+        auto* joinBB = llvm::BasicBlock::Create(sess->ctx, "ta.join", llfn);
+        llvm::BasicBlock* entryBB = builder.GetInsertBlock();
+        builder.CreateCondBr(nonNull, chkBB, joinBB);
+
+        builder.SetInsertPoint(chkBB);
+        llvm::Value* rtypePtr = srcIsEmpty ? vtPtr : builder.CreateLoad(
+            ptrTy, builder.CreateInBoundsGEP(ptrTy, vtPtr, llvm::ConstantInt::get(ul.wordIntTy(), 1)));
+        llvm::Value* okRes = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_iface_assert"), {
+            rtypePtr, dataPtr, reqNamesGV, reqLensGV,
+            llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(reqNames.size())),
+            outIface,
+        });
+        builder.CreateBr(joinBB);
+
+        builder.SetInsertPoint(joinBB);
+        exitBBs[bi] = joinBB;
+        auto* okPhi = builder.CreatePHI(llvm::Type::getInt1Ty(sess->ctx), 2);
+        okPhi->addIncoming(llvm::ConstantInt::get(llvm::Type::getInt1Ty(sess->ctx), 0), entryBB);
+        okPhi->addIncoming(okRes, chkBB);
+        auto* rtPhi = builder.CreatePHI(ptrTy, 2);
+        rtPhi->addIncoming(llvm::ConstantPointerNull::get(ptrTy), entryBB);
+        rtPhi->addIncoming(rtypePtr, chkBB);
+        llvm::Value* outVal = builder.CreateLoad(ul.ifaceStructTy(), outIface);
+        if (commaOk) {
+            llvm::Value* tup = llvm::UndefValue::get(lty);
+            tup = builder.CreateInsertValue(tup, outVal, {0});
+            tup = builder.CreateInsertValue(tup, okPhi, {1});
+            llvals[vid] = tup;
+        } else {
+            auto* okBB = llvm::BasicBlock::Create(sess->ctx, "ta.ok", llfn);
+            auto* panicBB = llvm::BasicBlock::Create(sess->ctx, "ta.panic", llfn);
+            builder.CreateCondBr(okPhi, okBB, panicBB);
+            builder.SetInsertPoint(panicBB);
+            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_type_assert"), {
+                makeCStrGV(taTypeName(srcIfaceTid, 0)),
+                rtPhi,
+                makeCStrGV(taTypeName(dstTidForMsg, 0)),
+                reqNamesGV,
+                reqLensGV,
+                llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(reqNames.size())),
+                llvm::ConstantPointerNull::get(ptrTy),
+            });
+            builder.CreateUnreachable();
+            builder.SetInsertPoint(okBB);
+            exitBBs[bi] = okBB;
+            llvals[vid] = outVal;
+        }
+        return;
+    }
+
+    llvm::Value* nonNull = builder.CreateICmpNE(vtPtr, llvm::ConstantPointerNull::get(ptrTy));
+    auto* chkBB = llvm::BasicBlock::Create(sess->ctx, "ta.chk", llfn);
+    auto* hitBB = llvm::BasicBlock::Create(sess->ctx, "ta.hit", llfn);
+    auto* missBB = llvm::BasicBlock::Create(sess->ctx, "ta.miss", llfn);
+    auto* joinBB = llvm::BasicBlock::Create(sess->ctx, "ta.join", llfn);
+    llvm::BasicBlock* entryBB = builder.GetInsertBlock();
+    builder.CreateCondBr(nonNull, chkBB, missBB);
+
+    builder.SetInsertPoint(chkBB);
+    llvm::Value* rtypePtr = srcIsEmpty ? vtPtr : builder.CreateLoad(
+        ptrTy, builder.CreateInBoundsGEP(ptrTy, vtPtr, llvm::ConstantInt::get(ul.wordIntTy(), 1)));
+    auto* i32Ty = llvm::Type::getInt32Ty(sess->ctx);
+    llvm::Value* hashPtr = builder.CreateStructGEP(ul.rtypeStructTy(), rtypePtr, 2);
+    llvm::Value* actualHash = builder.CreateLoad(i32Ty, hashPtr);
+    llvm::Value* match = builder.CreateICmpEQ(actualHash, llvm::ConstantInt::get(i32Ty, static_cast<uint32_t>(wv.aux_int)));
+    uint32_t targetTid = dstTidForMsg;
+    llvm::BasicBlock* missFromSlow = nullptr;
+    if (!ul.is_wasm && targetTid > 0 && targetTid < ul.types.size()) {
+        auto* slowChkBB = llvm::BasicBlock::Create(sess->ctx, "ta.slow", llfn);
+        builder.CreateCondBr(match, hitBB, slowChkBB);
+        builder.SetInsertPoint(slowChkBB);
+        llvm::Constant* targetRT = emit_or_get_rtype(sess, mod, ul, targetTid);
+        llvm::Value* eqSlow = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_rtype_eq"), {rtypePtr, targetRT});
+        builder.CreateCondBr(eqSlow, hitBB, missBB);
+        missFromSlow = slowChkBB;
+    } else {
+        builder.CreateCondBr(match, hitBB, missBB);
+    }
+
+    builder.SetInsertPoint(hitBB);
+    llvm::Value* hitVal = targetTy->isPointerTy() ? dataPtr : builder.CreateLoad(targetTy, dataPtr);
+    builder.CreateBr(joinBB);
+
+    builder.SetInsertPoint(missBB);
+    if (!commaOk) {
+        auto* missRTPhi = builder.CreatePHI(ptrTy, 2);
+        missRTPhi->addIncoming(llvm::ConstantPointerNull::get(ptrTy), entryBB);
+        missRTPhi->addIncoming(rtypePtr, missFromSlow ? missFromSlow : chkBB);
+        llvm::Constant* panicTargetRT = (!ul.is_wasm && targetTid > 0 && targetTid < ul.types.size())
+            ? emit_or_get_rtype(sess, mod, ul, targetTid)
+            : llvm::ConstantPointerNull::get(ptrTy);
+        builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_type_assert"), {
+            makeCStrGV(taTypeName(srcIfaceTid, 0)),
+            missRTPhi,
+            makeCStrGV(taTypeName(dstTidForMsg, 0)),
+            llvm::ConstantPointerNull::get(ptrTy),
+            llvm::ConstantPointerNull::get(ptrTy),
+            llvm::ConstantInt::get(i64Ty, 0),
+            panicTargetRT,
+        });
+        builder.CreateUnreachable();
+    } else {
+        builder.CreateBr(joinBB);
+    }
+
+    builder.SetInsertPoint(joinBB);
+    exitBBs[bi] = joinBB;
+    if (commaOk) {
+        auto* valPhi = builder.CreatePHI(targetTy, 2);
+        valPhi->addIncoming(hitVal, hitBB);
+        valPhi->addIncoming(llvm::Constant::getNullValue(targetTy), missBB);
+        auto* okPhi = builder.CreatePHI(llvm::Type::getInt1Ty(sess->ctx), 2);
+        okPhi->addIncoming(llvm::ConstantInt::get(llvm::Type::getInt1Ty(sess->ctx), 1), hitBB);
+        okPhi->addIncoming(llvm::ConstantInt::get(llvm::Type::getInt1Ty(sess->ctx), 0), missBB);
+        llvm::Value* tup = llvm::UndefValue::get(lty);
+        tup = builder.CreateInsertValue(tup, valPhi, {0});
+        tup = builder.CreateInsertValue(tup, okPhi, {1});
+        llvals[vid] = tup;
+    } else {
+        llvals[vid] = hitVal;
+    }
+}
+
+} // namespace llgo2

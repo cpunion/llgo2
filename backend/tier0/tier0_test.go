@@ -123,3 +123,65 @@ func main() {
 		}
 	}
 }
+
+func TestTier0M22PortableOpsAndMapLen(t *testing.T) {
+	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	src := `package m22tier0
+
+type Pair struct {
+	A int32
+	B int64
+}
+
+func Select(a, b int32, cond bool) int64 {
+	var r int32
+	if cond {
+		r = a
+	} else {
+		r = b
+	}
+	return int64(r)
+}
+
+func MapLenAndField(m map[string]int32, p *Pair, s string) int {
+	return len(m) + int(p.A) + len(s)
+}
+`
+
+	bk := tier0.New(spec)
+	defer bk.Close()
+
+	opts := backend.Options{OptLevel: backend.OptO0, EmitIR: true}
+	if _, err := exec.LookPath("clang"); err == nil {
+		opts.EmitObject = true
+	}
+	res, err := driver.CompilePackage(driver.CompileRequest{
+		PkgPath:   "example.com/m22tier0",
+		GoVersion: "go1.26",
+		Target:    spec,
+		Sources:   []frontend.SourceFile{{Name: "m22.go", Src: src}},
+		Backend:   bk,
+		Opts:      opts,
+	})
+	if err != nil {
+		t.Fatalf("tier0 M22 CompilePackage failed: %v", err)
+	}
+	for _, want := range []string{
+		"sext i32",
+		"load i64, ptr",
+		"extractvalue %llgo2.string",
+		"getelementptr inbounds { i32, i64 }",
+		"call void @__llgo2_panic_nil()",
+	} {
+		if !strings.Contains(res.IR, want) {
+			t.Fatalf("expected %q in Tier-0 portable IR:\n%s", want, res.IR)
+		}
+	}
+	if opts.EmitObject && len(res.Object) == 0 {
+		t.Fatalf("expected non-empty object compiled by external clang from Tier-0 .ll")
+	}
+}

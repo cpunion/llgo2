@@ -88,6 +88,18 @@ func buildAndDiffM9(t *testing.T, src string, opt backend.OptLevel) (*driver.Bui
 	return stats, st.Size()
 }
 
+func assertPrunedToUserAndSpecRT(t *testing.T, stats *driver.BuildStats, label string) {
+	t.Helper()
+	if stats.TotalPackages > 2 {
+		t.Fatalf("expected %s pruned to user pkg (+ cached llgo2/internal/specrt), got %d (%v)", label, stats.TotalPackages, stats.CompiledPkgs)
+	}
+	for _, p := range stats.CompiledPkgs {
+		if p != "m9spec" && p != "llgo2/internal/specrt" {
+			t.Fatalf("expected %s pruned, unexpected compiled pkg %q in %v", label, p, stats.CompiledPkgs)
+		}
+	}
+}
+
 func TestM9SpecFmtLiteral(t *testing.T) {
 	src := `package main
 import "fmt"
@@ -97,9 +109,7 @@ func main() {
 `
 	stats, sz := buildAndDiffM9(t, src, backend.OptOz)
 	t.Logf("fmt-literal: pkgs=%d stripped=%d bytes (%.1f KB)", stats.TotalPackages, sz, float64(sz)/1024)
-	if stats.TotalPackages != 1 {
-		t.Fatalf("expected fmt pruned to 1 package, got %d (%v)", stats.TotalPackages, stats.CompiledPkgs)
-	}
+	assertPrunedToUserAndSpecRT(t, stats, "fmt")
 	if sz > 100*1024 {
 		t.Fatalf("expected stripped fmt-literal < 100 KB, got %d bytes", sz)
 	}
@@ -124,9 +134,7 @@ func main() {
 `
 	stats, sz := buildAndDiffM9(t, src, backend.OptO2)
 	t.Logf("fmt-scalars+struct: pkgs=%d stripped=%d bytes (%.1f KB)", stats.TotalPackages, sz, float64(sz)/1024)
-	if stats.TotalPackages != 1 {
-		t.Fatalf("expected fmt pruned to 1 package, got %d (%v)", stats.TotalPackages, stats.CompiledPkgs)
-	}
+	assertPrunedToUserAndSpecRT(t, stats, "fmt")
 }
 
 func TestM9SpecJSONStatic(t *testing.T) {
@@ -161,9 +169,7 @@ func main() {
 `
 	stats, sz := buildAndDiffM9(t, src, backend.OptO2)
 	t.Logf("json-static: pkgs=%d stripped=%d bytes (%.1f KB)", stats.TotalPackages, sz, float64(sz)/1024)
-	if stats.TotalPackages != 1 {
-		t.Fatalf("expected encoding/json + fmt pruned to 1 package, got %d (%v)", stats.TotalPackages, stats.CompiledPkgs)
-	}
+	assertPrunedToUserAndSpecRT(t, stats, "encoding/json + fmt")
 }
 
 func TestM9SpecBinaryFixed(t *testing.T) {
@@ -234,9 +240,7 @@ func main() {
 `
 	stats, sz := buildAndDiffM9(t, src, backend.OptO2)
 	t.Logf("reflect-static: pkgs=%d stripped=%d bytes (%.1f KB)", stats.TotalPackages, sz, float64(sz)/1024)
-	if stats.TotalPackages != 1 {
-		t.Fatalf("expected reflect + fmt pruned to 1 package, got %d (%v)", stats.TotalPackages, stats.CompiledPkgs)
-	}
+	assertPrunedToUserAndSpecRT(t, stats, "reflect + fmt")
 }
 
 func TestM9SpecDynamicFallback(t *testing.T) {

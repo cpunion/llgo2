@@ -117,8 +117,6 @@ func Plan(cp *frontend.CheckedPackage, idxByFile map[string]*spec.LineIndex) *Re
 
 	res := &Result{}
 	var code strings.Builder
-	needEnc := false
-	needDec := false
 
 	for i, c := range calls {
 		li := idxByFile[c.fileName]
@@ -135,13 +133,11 @@ func Plan(cp *frontend.CheckedPackage, idxByFile map[string]*spec.LineIndex) *Re
 		}
 		var helperName string
 		if !c.decode {
-			needEnc = true
 			helperName = fmt.Sprintf("__llgo2_spec_json_m_%d", i)
 			fmt.Fprintf(&code, "func %s(v %s) ([]byte, error) {\n\tbuf := make([]byte, 0, 64)\n", helperName, te)
 			emitJSONEncode(&code, "v", c.valType, 0)
 			code.WriteString("\treturn buf, nil\n}\n\n")
 		} else {
-			needDec = true
 			helperName = fmt.Sprintf("__llgo2_spec_json_u_%d", i)
 			fmt.Fprintf(&code, "func %s(data []byte, dst *%s) error {\n\tpos := 0\n\tvar err error\n", helperName, te)
 			emitJSONDecode(&code, "dst", c.valType, cp.Pkg, 0)
@@ -155,15 +151,7 @@ func Plan(cp *frontend.CheckedPackage, idxByFile map[string]*spec.LineIndex) *Re
 		})
 	}
 
-	var out strings.Builder
-	if needEnc {
-		out.WriteString(jsonEncodeRuntime)
-	}
-	if needDec {
-		out.WriteString(jsonDecodeRuntime)
-	}
-	out.WriteString(code.String())
-	res.GeneratedSrc = out.String()
+	res.GeneratedSrc = code.String()
 	return res
 }
 
@@ -269,13 +257,13 @@ func emitJSONEncode(b *strings.Builder, expr string, t types2.Type, depth int) {
 		case (info & types2.IsBoolean) != 0:
 			fmt.Fprintf(b, "\tif %s { buf = append(buf, \"true\"...) } else { buf = append(buf, \"false\"...) }\n", expr)
 		case (info & types2.IsString) != 0:
-			fmt.Fprintf(b, "\tbuf = __llgo2_json_append_str(buf, string(%s))\n", expr)
+			fmt.Fprintf(b, "\tbuf = __llgo2_specrt.JSONAppendStr(buf, string(%s))\n", expr)
 		case (info & types2.IsUnsigned) != 0:
-			fmt.Fprintf(b, "\tbuf = __llgo2_json_append_uint(buf, uint64(%s))\n", expr)
+			fmt.Fprintf(b, "\tbuf = __llgo2_specrt.JSONAppendUint(buf, uint64(%s))\n", expr)
 		case (info & types2.IsInteger) != 0:
-			fmt.Fprintf(b, "\tbuf = __llgo2_json_append_int(buf, int64(%s))\n", expr)
+			fmt.Fprintf(b, "\tbuf = __llgo2_specrt.JSONAppendInt(buf, int64(%s))\n", expr)
 		case (info & types2.IsFloat) != 0:
-			fmt.Fprintf(b, "\tbuf = __llgo2_json_append_float(buf, float64(%s))\n", expr)
+			fmt.Fprintf(b, "\tbuf = __llgo2_specrt.JSONAppendFloat(buf, float64(%s))\n", expr)
 		}
 	case *types2.Slice:
 		iv := fmt.Sprintf("ji%d", depth)
@@ -329,327 +317,48 @@ func emitJSONDecode(b *strings.Builder, ptrExpr string, t types2.Type, pkg *type
 		info := u.Info()
 		switch {
 		case (info & types2.IsBoolean) != 0:
-			fmt.Fprintf(b, "\t{ var bv bool; bv, pos, err = __llgo2_json_parse_bool(data, pos); if err != nil { return err }; *%s = %s(bv) }\n", ptrExpr, te)
+			fmt.Fprintf(b, "\t{ var bv bool; bv, pos, err = __llgo2_specrt.JSONParseBool(data, pos); if err != nil { return err }; *%s = %s(bv) }\n", ptrExpr, te)
 		case (info & types2.IsString) != 0:
-			fmt.Fprintf(b, "\t{ var sv string; sv, pos, err = __llgo2_json_parse_str(data, pos); if err != nil { return err }; *%s = %s(sv) }\n", ptrExpr, te)
+			fmt.Fprintf(b, "\t{ var sv string; sv, pos, err = __llgo2_specrt.JSONParseStr(data, pos); if err != nil { return err }; *%s = %s(sv) }\n", ptrExpr, te)
 		case (info & types2.IsUnsigned) != 0:
-			fmt.Fprintf(b, "\t{ var iv int64; iv, pos, err = __llgo2_json_parse_int(data, pos); if err != nil { return err }; *%s = %s(iv) }\n", ptrExpr, te)
+			fmt.Fprintf(b, "\t{ var iv int64; iv, pos, err = __llgo2_specrt.JSONParseInt(data, pos); if err != nil { return err }; *%s = %s(iv) }\n", ptrExpr, te)
 		case (info & types2.IsInteger) != 0:
-			fmt.Fprintf(b, "\t{ var iv int64; iv, pos, err = __llgo2_json_parse_int(data, pos); if err != nil { return err }; *%s = %s(iv) }\n", ptrExpr, te)
+			fmt.Fprintf(b, "\t{ var iv int64; iv, pos, err = __llgo2_specrt.JSONParseInt(data, pos); if err != nil { return err }; *%s = %s(iv) }\n", ptrExpr, te)
 		case (info & types2.IsFloat) != 0:
-			fmt.Fprintf(b, "\t{ var fv float64; fv, pos, err = __llgo2_json_parse_float(data, pos); if err != nil { return err }; *%s = %s(fv) }\n", ptrExpr, te)
+			fmt.Fprintf(b, "\t{ var fv float64; fv, pos, err = __llgo2_specrt.JSONParseFloat(data, pos); if err != nil { return err }; *%s = %s(fv) }\n", ptrExpr, te)
 		}
 	case *types2.Slice:
 		elemTE, _ := spec.TypeExpr(u.Elem(), pkg)
-		fmt.Fprintf(b, "\tpos = __llgo2_json_skip_ws(data, pos)\n")
+		fmt.Fprintf(b, "\tpos = __llgo2_specrt.JSONSkipWS(data, pos)\n")
 		fmt.Fprintf(b, "\tif pos+4 <= len(data) && string(data[pos:pos+4]) == \"null\" { pos += 4; *%s = nil } else {\n", ptrExpr)
-		fmt.Fprintf(b, "\t\tif pos >= len(data) || data[pos] != '[' { return __llgo2_json_err(\"expected [\") }\n\t\tpos++\n")
+		fmt.Fprintf(b, "\t\tif pos >= len(data) || data[pos] != '[' { return __llgo2_specrt.JSONErr(\"expected [\") }\n\t\tpos++\n")
 		fmt.Fprintf(b, "\t\tout := make([]%s, 0, 4)\n", elemTE)
-		fmt.Fprintf(b, "\t\tfor {\n\t\t\tpos = __llgo2_json_skip_ws(data, pos)\n")
+		fmt.Fprintf(b, "\t\tfor {\n\t\t\tpos = __llgo2_specrt.JSONSkipWS(data, pos)\n")
 		fmt.Fprintf(b, "\t\t\tif pos < len(data) && data[pos] == ']' { pos++; break }\n")
 		fmt.Fprintf(b, "\t\t\tvar el %s\n", elemTE)
 		emitJSONDecode(b, "(&el)", u.Elem(), pkg, depth+1)
-		fmt.Fprintf(b, "\t\t\tout = append(out, el)\n\t\t\tpos = __llgo2_json_skip_ws(data, pos)\n")
+		fmt.Fprintf(b, "\t\t\tout = append(out, el)\n\t\t\tpos = __llgo2_specrt.JSONSkipWS(data, pos)\n")
 		fmt.Fprintf(b, "\t\t\tif pos < len(data) && data[pos] == ',' { pos++; continue }\n")
 		fmt.Fprintf(b, "\t\t\tif pos < len(data) && data[pos] == ']' { pos++; break }\n")
-		fmt.Fprintf(b, "\t\t\treturn __llgo2_json_err(\"expected , or ]\")\n\t\t}\n\t\t*%s = out\n\t}\n", ptrExpr)
+		fmt.Fprintf(b, "\t\t\treturn __llgo2_specrt.JSONErr(\"expected , or ]\")\n\t\t}\n\t\t*%s = out\n\t}\n", ptrExpr)
 	case *types2.Struct:
 		fields := structJSONFields(u)
-		fmt.Fprintf(b, "\tpos = __llgo2_json_skip_ws(data, pos)\n")
-		fmt.Fprintf(b, "\tif pos >= len(data) || data[pos] != '{' { return __llgo2_json_err(\"expected {\") }\n\tpos++\n")
-		fmt.Fprintf(b, "\tfor {\n\t\tpos = __llgo2_json_skip_ws(data, pos)\n")
+		fmt.Fprintf(b, "\tpos = __llgo2_specrt.JSONSkipWS(data, pos)\n")
+		fmt.Fprintf(b, "\tif pos >= len(data) || data[pos] != '{' { return __llgo2_specrt.JSONErr(\"expected {\") }\n\tpos++\n")
+		fmt.Fprintf(b, "\tfor {\n\t\tpos = __llgo2_specrt.JSONSkipWS(data, pos)\n")
 		fmt.Fprintf(b, "\t\tif pos < len(data) && data[pos] == '}' { pos++; break }\n")
-		fmt.Fprintf(b, "\t\tvar key string\n\t\tkey, pos, err = __llgo2_json_parse_str(data, pos)\n\t\tif err != nil { return err }\n")
-		fmt.Fprintf(b, "\t\tpos = __llgo2_json_skip_ws(data, pos)\n")
-		fmt.Fprintf(b, "\t\tif pos >= len(data) || data[pos] != ':' { return __llgo2_json_err(\"expected :\") }\n\t\tpos++\n")
+		fmt.Fprintf(b, "\t\tvar key string\n\t\tkey, pos, err = __llgo2_specrt.JSONParseStr(data, pos)\n\t\tif err != nil { return err }\n")
+		fmt.Fprintf(b, "\t\tpos = __llgo2_specrt.JSONSkipWS(data, pos)\n")
+		fmt.Fprintf(b, "\t\tif pos >= len(data) || data[pos] != ':' { return __llgo2_specrt.JSONErr(\"expected :\") }\n\t\tpos++\n")
 		fmt.Fprintf(b, "\t\tswitch key {\n")
 		for _, fld := range fields {
 			fmt.Fprintf(b, "\t\tcase %q:\n", fld.jsonName)
 			emitJSONDecode(b, fmt.Sprintf("(&(%s).%s)", ptrExpr, fld.goName), fld.typ, pkg, depth+1)
 		}
-		fmt.Fprintf(b, "\t\tdefault:\n\t\t\tpos, err = __llgo2_json_skip_val(data, pos)\n\t\t\tif err != nil { return err }\n\t\t}\n")
-		fmt.Fprintf(b, "\t\tpos = __llgo2_json_skip_ws(data, pos)\n")
+		fmt.Fprintf(b, "\t\tdefault:\n\t\t\tpos, err = __llgo2_specrt.JSONSkipVal(data, pos)\n\t\t\tif err != nil { return err }\n\t\t}\n")
+		fmt.Fprintf(b, "\t\tpos = __llgo2_specrt.JSONSkipWS(data, pos)\n")
 		fmt.Fprintf(b, "\t\tif pos < len(data) && data[pos] == ',' { pos++; continue }\n")
 		fmt.Fprintf(b, "\t\tif pos < len(data) && data[pos] == '}' { pos++; break }\n")
-		fmt.Fprintf(b, "\t\treturn __llgo2_json_err(\"expected , or }\")\n\t}\n")
+		fmt.Fprintf(b, "\t\treturn __llgo2_specrt.JSONErr(\"expected , or }\")\n\t}\n")
 	}
 }
-
-const jsonEncodeRuntime = `
-func __llgo2_json_append_uint(buf []byte, u uint64) []byte {
-	if u == 0 {
-		return append(buf, '0')
-	}
-	var tmp [24]byte
-	i := len(tmp)
-	for u > 0 {
-		i--
-		tmp[i] = byte('0' + u%10)
-		u /= 10
-	}
-	return append(buf, tmp[i:]...)
-}
-
-func __llgo2_json_append_int(buf []byte, v int64) []byte {
-	if v < 0 {
-		buf = append(buf, '-')
-		return __llgo2_json_append_uint(buf, uint64(-v))
-	}
-	return __llgo2_json_append_uint(buf, uint64(v))
-}
-
-func __llgo2_json_append_float(buf []byte, f float64) []byte {
-	if f < 0 {
-		buf = append(buf, '-')
-		f = -f
-	}
-	whole := uint64(f)
-	if float64(whole) == f && whole < 1000000000 {
-		return __llgo2_json_append_uint(buf, whole)
-	}
-	scaled := uint64(f*1000000.0 + 0.5)
-	w := scaled / 1000000
-	fr := scaled % 1000000
-	buf = __llgo2_json_append_uint(buf, w)
-	if fr > 0 {
-		buf = append(buf, '.')
-		var tmp [6]byte
-		for i := 5; i >= 0; i-- {
-			tmp[i] = byte('0' + fr%10)
-			fr /= 10
-		}
-		end := 6
-		for end > 0 && tmp[end-1] == '0' {
-			end--
-		}
-		buf = append(buf, tmp[:end]...)
-	}
-	return buf
-}
-
-func __llgo2_json_append_str(buf []byte, s string) []byte {
-	buf = append(buf, '"')
-	start := 0
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= 0x20 && c != '"' && c != '\\' && c != '<' && c != '>' && c != '&' {
-			continue
-		}
-		if start < i {
-			buf = append(buf, s[start:i]...)
-		}
-		switch c {
-		case '"':
-			buf = append(buf, '\\', '"')
-		case '\\':
-			buf = append(buf, '\\', '\\')
-		case '\n':
-			buf = append(buf, '\\', 'n')
-		case '\r':
-			buf = append(buf, '\\', 'r')
-		case '\t':
-			buf = append(buf, '\\', 't')
-		default:
-			const hex = "0123456789abcdef"
-			buf = append(buf, '\\', 'u', '0', '0', hex[c>>4], hex[c&0xf])
-		}
-		start = i + 1
-	}
-	if start < len(s) {
-		buf = append(buf, s[start:]...)
-	}
-	return append(buf, '"')
-}
-`
-
-const jsonDecodeRuntime = `
-type __llgo2_json_err string
-
-func (e __llgo2_json_err) Error() string { return string(e) }
-
-func __llgo2_json_skip_ws(data []byte, pos int) int {
-	for pos < len(data) {
-		c := data[pos]
-		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-			pos++
-			continue
-		}
-		break
-	}
-	return pos
-}
-
-func __llgo2_json_parse_str(data []byte, pos int) (string, int, error) {
-	pos = __llgo2_json_skip_ws(data, pos)
-	if pos >= len(data) || data[pos] != '"' {
-		return "", pos, __llgo2_json_err("expected string")
-	}
-	pos++
-	start := pos
-	hasEsc := false
-	for pos < len(data) {
-		c := data[pos]
-		if c == '\\' {
-			hasEsc = true
-			pos += 2
-			continue
-		}
-		if c == '"' {
-			if !hasEsc {
-				return string(data[start:pos]), pos + 1, nil
-			}
-			var out []byte
-			for i := start; i < pos; i++ {
-				if data[i] == '\\' && i+1 < pos {
-					i++
-					switch data[i] {
-					case '"', '\\', '/':
-						out = append(out, data[i])
-					case 'n':
-						out = append(out, '\n')
-					case 'r':
-						out = append(out, '\r')
-					case 't':
-						out = append(out, '\t')
-					default:
-						out = append(out, data[i])
-					}
-				} else {
-					out = append(out, data[i])
-				}
-			}
-			return string(out), pos + 1, nil
-		}
-		pos++
-	}
-	return "", pos, __llgo2_json_err("unterminated string")
-}
-
-func __llgo2_json_parse_bool(data []byte, pos int) (bool, int, error) {
-	pos = __llgo2_json_skip_ws(data, pos)
-	if pos+4 <= len(data) && string(data[pos:pos+4]) == "true" {
-		return true, pos + 4, nil
-	}
-	if pos+5 <= len(data) && string(data[pos:pos+5]) == "false" {
-		return false, pos + 5, nil
-	}
-	return false, pos, __llgo2_json_err("expected bool")
-}
-
-func __llgo2_json_parse_int(data []byte, pos int) (int64, int, error) {
-	pos = __llgo2_json_skip_ws(data, pos)
-	if pos >= len(data) {
-		return 0, pos, __llgo2_json_err("expected int")
-	}
-	neg := false
-	if data[pos] == '-' {
-		neg = true
-		pos++
-	}
-	var n int64
-	digits := 0
-	for pos < len(data) && data[pos] >= '0' && data[pos] <= '9' {
-		n = n*10 + int64(data[pos]-'0')
-		pos++
-		digits++
-	}
-	if digits == 0 {
-		return 0, pos, __llgo2_json_err("expected int digits")
-	}
-	if neg {
-		n = -n
-	}
-	return n, pos, nil
-}
-
-func __llgo2_json_parse_float(data []byte, pos int) (float64, int, error) {
-	pos = __llgo2_json_skip_ws(data, pos)
-	if pos >= len(data) {
-		return 0, pos, __llgo2_json_err("expected float")
-	}
-	neg := false
-	if data[pos] == '-' {
-		neg = true
-		pos++
-	}
-	var val float64
-	digits := 0
-	for pos < len(data) && data[pos] >= '0' && data[pos] <= '9' {
-		val = val*10 + float64(data[pos]-'0')
-		pos++
-		digits++
-	}
-	if pos < len(data) && data[pos] == '.' {
-		pos++
-		mul := 0.1
-		for pos < len(data) && data[pos] >= '0' && data[pos] <= '9' {
-			val += float64(data[pos]-'0') * mul
-			mul *= 0.1
-			pos++
-			digits++
-		}
-	}
-	if digits == 0 {
-		return 0, pos, __llgo2_json_err("expected float digits")
-	}
-	if neg {
-		val = -val
-	}
-	return val, pos, nil
-}
-
-func __llgo2_json_skip_val(data []byte, pos int) (int, error) {
-	pos = __llgo2_json_skip_ws(data, pos)
-	if pos >= len(data) {
-		return pos, __llgo2_json_err("unexpected eof")
-	}
-	switch data[pos] {
-	case '"':
-		_, next, err := __llgo2_json_parse_str(data, pos)
-		return next, err
-	case '{', '[':
-		open := data[pos]
-		closeB := byte('}')
-		if open == '[' {
-			closeB = ']'
-		}
-		depth := 0
-		inStr := false
-		for pos < len(data) {
-			c := data[pos]
-			if inStr {
-				if c == '\\' {
-					pos += 2
-					continue
-				}
-				if c == '"' {
-					inStr = false
-				}
-				pos++
-				continue
-			}
-			if c == '"' {
-				inStr = true
-			} else if c == open {
-				depth++
-			} else if c == closeB {
-				depth--
-				if depth == 0 {
-					return pos + 1, nil
-				}
-			}
-			pos++
-		}
-		return pos, __llgo2_json_err("unterminated container")
-	default:
-		for pos < len(data) {
-			c := data[pos]
-			if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-				break
-			}
-			pos++
-		}
-		return pos, nil
-	}
-}
-`

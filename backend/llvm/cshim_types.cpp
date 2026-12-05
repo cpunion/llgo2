@@ -46,33 +46,34 @@ llvm::StructType* UnitLowering::rtypeMetaStructTy() {
 
 llvm::StructType* UnitLowering::abiStructFieldTy() {
     if (!go_sfield_ty) {
-        auto* i64Ty = llvm::Type::getInt64Ty(ctx);
         auto* ptrTy = llvm::PointerType::getUnqual(ctx);
-        // Exact Go 1.27 internal/abi.StructField (24 bytes): { Name {*byte}, Typ *abi.Type, Offset uintptr }.
-        go_sfield_ty = llvm::StructType::create(ctx, {ptrTy, ptrTy, i64Ty}, "llgo2.abi.sfield");
+        // Exact Go 1.27 internal/abi.StructField: { Name {*byte}, Typ *abi.Type, Offset uintptr }.
+        // 24 bytes on 64-bit, 12 bytes on 32-bit, 16 bytes on wasm32-wide-go.
+        go_sfield_ty = llvm::StructType::create(ctx, {ptrTy, ptrTy, wordIntTy()}, "llgo2.abi.sfield");
     }
     return go_sfield_ty;
 }
 
 llvm::StructType* UnitLowering::rtypeStructTy() {
     if (!go_rtype_ty) {
-        auto* i64Ty = llvm::Type::getInt64Ty(ctx);
+        auto* wordTy = wordIntTy();
         auto* i32Ty = llvm::Type::getInt32Ty(ctx);
         auto* i8Ty = llvm::Type::getInt8Ty(ctx);
         auto* ptrTy = llvm::PointerType::getUnqual(ctx);
-        // Exact Go 1.27 internal/abi.Type (48 bytes with ADR-08 Option 2 1-word *funcval).
+        // Exact Go 1.27 internal/abi.Type with ADR-08 Option 2 1-word *funcval:
+        // 48 bytes on 64-bit (word=8,ptr=8), 32 bytes on 32-bit (word=4,ptr=4), 40 bytes on wasm32-wide-go (word=8,ptr=4).
         go_rtype_ty = llvm::StructType::create(ctx, {
-            i64Ty, // 0: Size_ (off 0)
-            i64Ty, // 1: PtrBytes (off 8)
-            i32Ty, // 2: Hash (off 16)
-            i8Ty,  // 3: TFlag (off 20)
-            i8Ty,  // 4: Align_ (off 21)
-            i8Ty,  // 5: FieldAlign_ (off 22)
-            i8Ty,  // 6: Kind_ (off 23)
-            ptrTy, // 7: Equal *funcval (off 24)
-            ptrTy, // 8: GCData (off 32)
-            i32Ty, // 9: Str NameOff (off 40)
-            i32Ty, // 10: PtrToThis TypeOff (off 44)
+            wordTy, // 0: Size_ (uintptr)
+            wordTy, // 1: PtrBytes (uintptr)
+            i32Ty,  // 2: Hash
+            i8Ty,   // 3: TFlag
+            i8Ty,   // 4: Align_
+            i8Ty,   // 5: FieldAlign_
+            i8Ty,   // 6: Kind_
+            ptrTy,  // 7: Equal *funcval
+            ptrTy,  // 8: GCData
+            i32Ty,  // 9: Str NameOff
+            i32Ty,  // 10: PtrToThis TypeOff
         }, "llgo2.abi.type");
     }
     return go_rtype_ty;

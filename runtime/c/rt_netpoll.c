@@ -23,7 +23,10 @@
 void __llgo2_entersyscall(void) {
     extern void __llgo2_tls_lq_flush(void);
     __llgo2_tls_lq_flush();
-    atomic_fetch_add_explicit(&g_detached_m_count, 1, memory_order_acq_rel);
+    llgo2_m_state* my_m = __llgo2_tls_m_state;
+    if (my_m && atomic_load_explicit(&my_m->busy_depth, memory_order_relaxed) > 0) {
+        atomic_fetch_add_explicit(&g_detached_m_count, 1, memory_order_acq_rel);
+    }
 #if LLGO2_HAS_PTHREAD
     if (__builtin_expect(__atomic_load_n(&g_rq_head, __ATOMIC_ACQUIRE) != NULL, 0)) {
         __llgo2_sched_ensure_bg();
@@ -33,7 +36,10 @@ void __llgo2_entersyscall(void) {
 }
 
 void __llgo2_exitsyscall(void) {
-    atomic_fetch_sub_explicit(&g_detached_m_count, 1, memory_order_acq_rel);
+    llgo2_m_state* my_m = __llgo2_tls_m_state;
+    if (my_m && atomic_load_explicit(&my_m->busy_depth, memory_order_relaxed) > 0) {
+        atomic_fetch_sub_explicit(&g_detached_m_count, 1, memory_order_acq_rel);
+    }
 }
 
 // --- OS Futex sync.Cond notifyList (directly overlays Go sync.notifyList {wait, notify}) ---

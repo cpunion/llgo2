@@ -82,6 +82,17 @@ func specializeEntryGraph(loader *Loader, pkgs []*PackageFiles, spec *target.Spe
 		byPath[pf.ImportPath] = pf
 	}
 	byPath[newEntry.ImportPath] = &newEntry
+	if out.NeedsSpecRT {
+		byPath[specrun.SpecRTImportPath] = &PackageFiles{
+			ImportPath: specrun.SpecRTImportPath,
+			GoVersion:  "go1.20",
+			Imports:    []string{"unsafe"},
+			Sources: []frontend.SourceFile{{
+				Name: "<llgo2/spec>/specrt.go",
+				Src:  specrun.SpecRTSource,
+			}},
+		}
+	}
 
 	visited := make(map[string]bool)
 	var pruned []*PackageFiles
