@@ -342,7 +342,12 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	// Precompute reachable package init order before Phase 3 so the entry `main`
 	// package can embed C `main(argc, argv)` directly into main.o (eliminating a
 	// redundant LLVM CompileUnit + PassBuilder invocation for entry.o).
-	allInitSyms := make([]string, 0, len(pkgs))
+	allInitSyms := make([]string, 0, len(pkgs)+1)
+	if hirReaders["internal/cpu"] != nil && (reachRep == nil || reachRep.ReachablePkgs["internal/cpu"]) {
+		// Initialize hardware CPU feature flags (SHA2/AES/CRC32/AVX2/etc.) BEFORE
+		// any stdlib package init runs (matching Go runtime.cpuinit).
+		allInitSyms = append(allInitSyms, "internal/cpu.__llgo2_init")
+	}
 	for _, pf := range pkgs {
 		if reachRep != nil && !reachRep.ReachablePkgs[pf.ImportPath] {
 			continue
@@ -382,7 +387,12 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		reader := hirReaders[impPath]
 		isMainPkg := reader.Pkg.Name == "main"
 		if isMainPkg {
-			objKey += "_em"
+			ih := sha256.New()
+			for _, sym := range allInitSyms {
+				ih.Write([]byte(sym))
+				ih.Write([]byte{0})
+			}
+			objKey += "_em_" + hex.EncodeToString(ih.Sum(nil)[:6])
 		}
 		var out pkgBuildOut
 
@@ -392,10 +402,75 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		}
 
 		// Fast path: cached .o hit!
+		compilePkgAsm := func() ([]string, error) {
+			if !pf.HasAsmFiles() {
+				return nil, nil
+			}
+			if cachedAsm := cache.LookupAsm(aid); len(cachedAsm) > 0 {
+				return cachedAsm, nil
+			}
+			if err := pf.EnsureSources(); err != nil {
+				return nil, fmt.Errorf("package %s: %w", pf.ImportPath, err)
+			}
+			llComp, ok := req.Backend.(backend.LLCompiler)
+			if !ok {
+				return nil, fmt.Errorf("package %s: backend does not support compiling Plan 9 assembly (.ll)", pf.ImportPath)
+			}
+			cp := checkedByPath[impPath]
+			if cp == nil {
+				var perr error
+				cp, perr = frontend.ParseAndCheck(frontend.Config{
+					PkgPath:   pf.ImportPath,
+					PkgDir:    pf.Dir,
+					GoVersion: pf.GoVersion,
+					Target:    req.Target,
+					Importer:  imp,
+				}, pf.Sources)
+				if perr != nil {
+					return nil, fmt.Errorf("package %s: %w", pf.ImportPath, perr)
+				}
+			}
+			pkgSnap := imp.snapshotPkgs()
+			var asmObjBytes [][]byte
+			var uncachedPaths []string
+			opts := req.Opts
+			opts.EmitObject = true
+			for aIdx, af := range pf.AsmFiles {
+				irText, err := plan9asm.TranslatePackageAsm(pf.ImportPath, cp, pkgSnap, pf.Sources, af.Name, []byte(af.Src))
+				if err != nil {
+					return nil, fmt.Errorf("package %s: %w", pf.ImportPath, err)
+				}
+				if irText == "" {
+					continue
+				}
+				asmRes, err := llComp.CompileLL(irText, opts)
+				if err != nil {
+					return nil, fmt.Errorf("package %s: compile asm %s: %w", pf.ImportPath, filepath.Base(af.Name), err)
+				}
+				if cache != nil {
+					asmObjBytes = append(asmObjBytes, asmRes.Object)
+				} else {
+					ap := filepath.Join(tmpDir, fmt.Sprintf("pkg_%d_asm_%d.o", idx, aIdx))
+					if err := os.WriteFile(ap, asmRes.Object, 0o644); err != nil {
+						return nil, err
+					}
+					uncachedPaths = append(uncachedPaths, ap)
+				}
+			}
+			if cache != nil && len(asmObjBytes) > 0 {
+				return cache.StoreAsm(aid, asmObjBytes)
+			}
+			return uncachedPaths, nil
+		}
+
 		if cachedObj, hit := cache.LookupObj(objKey); hit {
+			asmObjs, err := compilePkgAsm()
+			if err != nil {
+				return err
+			}
 			out.cacheHit = true
 			out.objs = append(out.objs, cachedObj)
-			out.objs = append(out.objs, cache.LookupAsm(aid)...)
+			out.objs = append(out.objs, asmObjs...)
 			if isMainPkg {
 				out.mainSym = reader.Pkg.Path + ".main"
 				out.hasEmbeddedEntry = true
@@ -443,6 +518,13 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			return fmt.Errorf("codegen %s: %w", pf.ImportPath, err)
 		}
 
+		// Compile real Plan 9 assembly (.s) files BEFORE caching the Go object so
+		// failed asm translation never leaves a partial object-only cache entry.
+		asmObjs, err := compilePkgAsm()
+		if err != nil {
+			return err
+		}
+
 		var objPath string
 		if cache != nil {
 			objPath, err = cache.StoreObj(objKey, res.Object)
@@ -456,66 +538,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			}
 		}
 		out.objs = append(out.objs, objPath)
-
-		// Compile real Plan 9 assembly (.s) files via pure-Go internal/plan9asm -> LLVM 22.
-		if pf.HasAsmFiles() {
-			if cachedAsm := cache.LookupAsm(aid); len(cachedAsm) > 0 {
-				out.objs = append(out.objs, cachedAsm...)
-			} else {
-				if err := pf.EnsureSources(); err != nil {
-					return fmt.Errorf("package %s: %w", pf.ImportPath, err)
-				}
-				llComp, ok := req.Backend.(backend.LLCompiler)
-				if !ok {
-					return fmt.Errorf("package %s: backend does not support compiling Plan 9 assembly (.ll)", pf.ImportPath)
-				}
-				cp := checkedByPath[impPath]
-				if cp == nil {
-					var perr error
-					cp, perr = frontend.ParseAndCheck(frontend.Config{
-						PkgPath:   pf.ImportPath,
-						PkgDir:    pf.Dir,
-						GoVersion: pf.GoVersion,
-						Target:    req.Target,
-						Importer:  imp,
-					}, pf.Sources)
-					if perr != nil {
-						return fmt.Errorf("package %s: %w", pf.ImportPath, perr)
-					}
-				}
-				pkgSnap := imp.snapshotPkgs()
-				var asmObjBytes [][]byte
-				for aIdx, af := range pf.AsmFiles {
-					irText, err := plan9asm.TranslatePackageAsm(pf.ImportPath, cp, pkgSnap, pf.Sources, af.Name, []byte(af.Src))
-					if err != nil {
-						return fmt.Errorf("package %s: %w", pf.ImportPath, err)
-					}
-					if irText == "" {
-						continue
-					}
-					asmRes, err := llComp.CompileLL(irText, opts)
-					if err != nil {
-						return fmt.Errorf("package %s: compile asm %s: %w", pf.ImportPath, filepath.Base(af.Name), err)
-					}
-					if cache != nil {
-						asmObjBytes = append(asmObjBytes, asmRes.Object)
-					} else {
-						ap := filepath.Join(tmpDir, fmt.Sprintf("pkg_%d_asm_%d.o", idx, aIdx))
-						if err := os.WriteFile(ap, asmRes.Object, 0o644); err != nil {
-							return err
-						}
-						out.objs = append(out.objs, ap)
-					}
-				}
-				if cache != nil && len(asmObjBytes) > 0 {
-					cachedAsm, err := cache.StoreAsm(aid, asmObjBytes)
-					if err != nil {
-						return err
-					}
-					out.objs = append(out.objs, cachedAsm...)
-				}
-			}
-		}
+		out.objs = append(out.objs, asmObjs...)
 
 		if reader.Pkg.Name == "main" {
 			out.mainSym = reader.Pkg.Path + ".main"
@@ -623,7 +646,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		}
 	}
 	if needStdHooks {
-		hooksKey := "stdhooks_" + hex.EncodeToString(func() []byte { s := sha256.Sum256([]byte(targetFP)); return s[:8] }())
+		hooksKey := "stdhooks_v2_" + hex.EncodeToString(func() []byte { s := sha256.Sum256([]byte(targetFP)); return s[:8] }())
 		if cachedHooks, hit := cache.LookupObj(hooksKey); hit {
 			objFiles = append(objFiles, cachedHooks)
 		} else if llComp, ok := req.Backend.(backend.LLCompiler); ok {
@@ -1282,6 +1305,13 @@ func buildStdlibRuntimeHooksObj(llComp backend.LLCompiler, spec *target.Spec, op
 declare i32 @__llgo2_sysctl_i32(ptr, i64, ptr)
 declare i32 @__llgo2_sysctl_bytes(ptr, i64, ptr, i64)
 declare void @__llgo2_make_nozero(ptr, i64)
+declare void @"internal/cpu.Initialize"({ ptr, i64 })
+
+define weak void @"internal/cpu.__llgo2_init"() {
+entry:
+  call void @"internal/cpu.Initialize"({ ptr, i64 } zeroinitializer)
+  ret void
+}
 
 define weak { i32, i32 } @"internal/cpu.sysctlbynameInt32"(%llgo2.slice %name) {
 entry:

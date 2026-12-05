@@ -113,6 +113,8 @@ func TranslatePackageAsm(
 		return fs, ok
 	}
 
+	inlineLocalAsmHelpers(file, arch, pkgPath, cp.Pkg.Scope(), resolve, linknames, manualSig)
+
 	sigs, err := buildTypes2SigsForAsmFile(pkgPath, cp, file, resolve, spec, linknames, manualSig)
 	if err != nil {
 		return "", fmt.Errorf("plan9asm: %s: sigs %s: %w", pkgPath, sfile, err)
@@ -458,6 +460,184 @@ func expandTypes2AsmHeader(src []byte, pkgTypes *types2.Package, lay *layout.Con
 		}
 		return ident
 	})
+}
+
+// inlineLocalAsmHelpers inlines file-local undeclared assembly helpers (such as
+// bigmod's addMulVVWx tail-jump helper or nistec's p256{Sub,Sqr,Mul}Internal<>
+// custom-register leaf subroutines) directly into their callers in the same .s
+// file. This preserves arbitrary custom register conventions and caller FP slots
+// with zero ABI mismatch and zero call overhead.
+func inlineLocalAsmHelpers(
+	file *File,
+	arch Arch,
+	pkgPath string,
+	scope *types2.Scope,
+	resolve func(string) string,
+	linknames map[string]string,
+	manualSig func(string) (FuncSig, bool),
+) {
+	if file == nil || len(file.Funcs) == 0 || scope == nil {
+		return
+	}
+	hasDecl := func(fn Func) bool {
+		resolved := resolve(llgo2TextSymForResolution(fn.Sym))
+		if manualSig != nil {
+			if _, ok := manualSig(resolved); ok {
+				return true
+			}
+		}
+		sym := llgo2StripABISuffix(fn.Sym)
+		var declName string
+		if strings.HasPrefix(resolved, pkgPath+".") {
+			declName = strings.TrimPrefix(resolved, pkgPath+".")
+		} else {
+			key := strings.ReplaceAll(strings.ReplaceAll(sym, "∕", "/"), "·", ".")
+			if local, ok := linknames[key]; ok {
+				declName = local
+			} else if !strings.ContainsRune(strings.TrimPrefix(sym, "·"), '·') {
+				declName = strings.TrimPrefix(sym, "·")
+			}
+		}
+		if declName != "" && scope.Lookup(declName) != nil {
+			return true
+		}
+		return false
+	}
+
+	jmpOp := Op("B")
+	if arch == ArchAMD64 {
+		jmpOp = Op("JMP")
+	}
+
+	// Iterate up to 3 rounds so nested local helpers inline bottom-up.
+	inlineSite := 0
+	for round := 0; round < 3; round++ {
+		helpers := make(map[string]Func)
+		for _, fn := range file.Funcs {
+			if !hasDecl(fn) {
+				resolved := resolve(llgo2TextSymForResolution(fn.Sym))
+				helpers[resolved] = fn
+			}
+		}
+		if len(helpers) == 0 {
+			break
+		}
+
+		// A helper is eligible if it has no recursive/unresolved local helper calls
+		// and is actually referenced by at least one function in this file.
+		refCount := make(map[string]int)
+		hasNestedHelperCall := make(map[string]bool)
+		for _, fn := range file.Funcs {
+			callerRes := resolve(llgo2TextSymForResolution(fn.Sym))
+			_, callerIsHelper := helpers[callerRes]
+			for _, ins := range fn.Instrs {
+				base, _, ok := llgo2ReferencedFunc(ins)
+				if !ok {
+					continue
+				}
+				tgt := resolve(llgo2StripABISuffix(base))
+				if _, isH := helpers[tgt]; !isH {
+					continue
+				}
+				if callerIsHelper {
+					hasNestedHelperCall[callerRes] = true
+				}
+				if tgt == callerRes {
+					hasNestedHelperCall[tgt] = true
+				}
+				refCount[tgt]++
+			}
+		}
+
+		inlinable := make(map[string]Func)
+		for name, hfn := range helpers {
+			if refCount[name] > 0 && !hasNestedHelperCall[name] {
+				inlinable[name] = hfn
+			}
+		}
+		if len(inlinable) == 0 {
+			break
+		}
+
+		anyChanged := false
+		out := make([]Func, 0, len(file.Funcs))
+		for _, fn := range file.Funcs {
+			res := resolve(llgo2TextSymForResolution(fn.Sym))
+			if _, drop := inlinable[res]; drop {
+				continue
+			}
+			var newInstrs []Instr
+			changed := false
+			for _, ins := range fn.Instrs {
+				base, isTail, ok := llgo2ReferencedFunc(ins)
+				if ok {
+					tgt := resolve(llgo2StripABISuffix(base))
+					if hfn, okH := inlinable[tgt]; okH {
+						changed = true
+						anyChanged = true
+						inlineSite++
+						prefix := fmt.Sprintf("__inl%d_", inlineSite)
+						retLabel := prefix + "ret"
+						labelSet := make(map[string]bool)
+						for _, hi := range hfn.Instrs {
+							if hi.Op == OpLABEL && len(hi.Args) > 0 {
+								if hi.Args[0].Sym != "" {
+									labelSet[hi.Args[0].Sym] = true
+								}
+								if hi.Args[0].Ident != "" {
+									labelSet[hi.Args[0].Ident] = true
+								}
+							}
+						}
+						needRetLabel := false
+						for _, hi := range hfn.Instrs {
+							if hi.Op == OpTEXT {
+								continue
+							}
+							if !isTail && hi.Op == OpRET {
+								needRetLabel = true
+								newInstrs = append(newInstrs, Instr{
+									Op:   jmpOp,
+									Args: []Operand{{Kind: OpIdent, Ident: retLabel}},
+								})
+								continue
+							}
+							cloned := hi
+							if len(hi.Args) > 0 {
+								cloned.Args = make([]Operand, len(hi.Args))
+								for ai, a := range hi.Args {
+									if (a.Kind == OpLabel || a.Kind == OpSym) && labelSet[a.Sym] {
+										a.Sym = prefix + a.Sym
+									}
+									if a.Kind == OpIdent && labelSet[a.Ident] {
+										a.Ident = prefix + a.Ident
+									}
+									cloned.Args[ai] = a
+								}
+							}
+							newInstrs = append(newInstrs, cloned)
+						}
+						if needRetLabel {
+							newInstrs = append(newInstrs, Instr{
+								Op:   OpLABEL,
+								Args: []Operand{{Kind: OpLabel, Sym: retLabel}},
+							})
+						}
+						continue
+					}
+				}
+				newInstrs = append(newInstrs, ins)
+			}
+			if changed {
+				fn.Instrs = newInstrs
+			}
+			out = append(out, fn)
+		}
+		file.Funcs = out
+		if !anyChanged {
+			break
+		}
+	}
 }
 
 type types2SigBuilder struct {

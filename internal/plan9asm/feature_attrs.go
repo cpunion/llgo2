@@ -83,8 +83,15 @@ func inferFuncTargetFeaturesForGOARCH(arch Arch, goarch string, fn Func) string 
 				add("+aes")
 			}
 		case ArchARM64:
-			if strings.HasPrefix(op, "CRC32") {
+			switch {
+			case strings.HasPrefix(op, "CRC32"):
 				add("+crc")
+			case op == "AESE" || op == "AESD" || op == "AESMC" || op == "AESIMC" || op == "VPMULL" || op == "VPMULL2":
+				add("+aes")
+			case strings.HasPrefix(op, "SHA1") || strings.HasPrefix(op, "SHA256"):
+				add("+sha2")
+			case strings.HasPrefix(op, "SHA512") || op == "VEOR3" || op == "VBCAX" || op == "VRAX1" || op == "VXAR":
+				add("+sha3")
 			}
 		case ArchARM:
 			// Go's ARM runtime keeps VFP save/restore instructions in the

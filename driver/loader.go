@@ -328,8 +328,12 @@ func NewLoader(mod *ModuleInfo, goroot string, spec *target.Spec, overlay map[st
 	tags[spec.GOARCH] = true
 	tags["llgo"] = true
 	tags["llgo2"] = true
-	tags["purego"] = true
-	tags["math_big_pure_go"] = true
+	// ADR-04: Use real Plan 9 assembly (.s) on supported native architectures
+	// (amd64/arm64/386/arm) instead of purego/math_big_pure_go scalar fallbacks.
+	if spec.Embedded || !plan9asm.ArchSupported(spec.GOARCH) || spec.GOARCH == "wasm" {
+		tags["purego"] = true
+		tags["math_big_pure_go"] = true
+	}
 	if spec.GOOS == "darwin" || spec.GOOS == "linux" || spec.GOOS == "freebsd" {
 		tags["unix"] = true
 	}

@@ -101,6 +101,69 @@ func (c *arm64Ctx) setFlagsAdd(dst, src, res string) {
 	c.storeFlag(c.flagsVSlot, "%"+ov)
 }
 
+func (c *arm64Ctx) setFlagsAddCarry(dst, src, mid, res string) {
+	// Exact 65-bit NZCV for ADCS (dst + src + cin, where mid = dst + src, res = mid + cin).
+	c.flagsWritten = true
+
+	z := c.newTmp()
+	fmt.Fprintf(c.b, "  %%%s = icmp eq i64 %s, 0\n", z, res)
+	n := c.newTmp()
+	fmt.Fprintf(c.b, "  %%%s = icmp slt i64 %s, 0\n", n, res)
+	c1 := c.newTmp()
+	fmt.Fprintf(c.b, "  %%%s = icmp ult i64 %s, %s\n", c1, mid, dst)
+	c2 := c.newTmp()
+	fmt.Fprintf(c.b, "  %%%s = icmp ult i64 %s, %s\n", c2, res, mid)
+	carry := c.newTmp()
+	fmt.Fprintf(c.b, "  %%%s = or i1 %%%s, %%%s\n", carry, c1, c2)
+
+	x1 := c.newTmp()
+	fmt.Fprintf(c.b, "  %%%s = xor i64 %s, %s\n", x1, dst, src)
+	nx1 := c.newTmp()
+	fmt.Fprintf(c.b, "  %%%s = xor i64 %%%s, -1\n", nx1, x1)
+	x2 := c.newTmp()
+	fmt.Fprintf(c.b, "  %%%s = xor i64 %s, %s\n", x2, dst, res)
+	x3 := c.newTmp()
+	fmt.Fprintf(c.b, "  %%%s = and i64 %%%s, %%%s\n", x3, nx1, x2)
+	ov := c.newTmp()
+	fmt.Fprintf(c.b, "  %%%s = icmp slt i64 %%%s, 0\n", ov, x3)
+
+	c.storeFlag(c.flagsZSlot, "%"+z)
+	c.storeFlag(c.flagsNSlot, "%"+n)
+	c.storeFlag(c.flagsCSlot, "%"+carry)
+	c.storeFlag(c.flagsVSlot, "%"+ov)
+}
+
+func (c *arm64Ctx) setFlagsSubBorrow(dst, src, mid, borrow, res string) {
+	// Exact 65-bit NZCV for SBCS (dst - src - borrow, where mid = dst - src, res = mid - borrow).
+	// C = !borrow_out = (dst >= src) && (mid >= borrow)
+	c.flagsWritten = true
+
+	z := c.newTmp()
+	fmt.Fprintf(c.b, "  %%%s = icmp eq i64 %s, 0\n", z, res)
+	n := c.newTmp()
+	fmt.Fprintf(c.b, "  %%%s = icmp slt i64 %s, 0\n", n, res)
+	nb1 := c.newTmp()
+	fmt.Fprintf(c.b, "  %%%s = icmp uge i64 %s, %s\n", nb1, dst, src)
+	nb2 := c.newTmp()
+	fmt.Fprintf(c.b, "  %%%s = icmp uge i64 %s, %s\n", nb2, mid, borrow)
+	carry := c.newTmp()
+	fmt.Fprintf(c.b, "  %%%s = and i1 %%%s, %%%s\n", carry, nb1, nb2)
+
+	x1 := c.newTmp()
+	fmt.Fprintf(c.b, "  %%%s = xor i64 %s, %s\n", x1, dst, src)
+	x2 := c.newTmp()
+	fmt.Fprintf(c.b, "  %%%s = xor i64 %s, %s\n", x2, dst, res)
+	x3 := c.newTmp()
+	fmt.Fprintf(c.b, "  %%%s = and i64 %%%s, %%%s\n", x3, x1, x2)
+	ov := c.newTmp()
+	fmt.Fprintf(c.b, "  %%%s = icmp slt i64 %%%s, 0\n", ov, x3)
+
+	c.storeFlag(c.flagsZSlot, "%"+z)
+	c.storeFlag(c.flagsNSlot, "%"+n)
+	c.storeFlag(c.flagsCSlot, "%"+carry)
+	c.storeFlag(c.flagsVSlot, "%"+ov)
+}
+
 func (c *arm64Ctx) setConditionalCompareFlags(cond, lhs, rhs string, nzcv int64, word, add bool) error {
 	predicate, err := c.condValue(cond)
 	if err != nil {

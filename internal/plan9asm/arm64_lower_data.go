@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-func (c *arm64Ctx) lowerData(op Op, postInc bool, ins Instr) (ok bool, terminated bool, err error) {
+func (c *arm64Ctx) lowerData(op Op, postInc, preInc bool, ins Instr) (ok bool, terminated bool, err error) {
 	switch op {
 	case "MOVKW":
 		if len(ins.Args) != 2 || ins.Args[0].Kind != OpImm || ins.Args[1].Kind != OpReg {
@@ -45,7 +45,17 @@ func (c *arm64Ctx) lowerData(op Op, postInc bool, ins Instr) (ok bool, terminate
 			return true, false, fmt.Errorf("arm64 MOVD expects 2 operands: %q", ins.Raw)
 		}
 		src, dst := ins.Args[0], ins.Args[1]
-		v, err := c.eval64(src, postInc)
+		var v string
+		if src.Kind == OpMem && preInc {
+			if err := c.updatePostInc(src.Mem.Base, src.Mem.Off); err != nil {
+				return true, false, err
+			}
+			m0 := src.Mem
+			m0.Off = 0
+			v, err = c.loadMem(m0, 64, false)
+		} else {
+			v, err = c.eval64(src, postInc)
+		}
 		if err != nil {
 			return true, false, err
 		}
@@ -53,7 +63,15 @@ func (c *arm64Ctx) lowerData(op Op, postInc bool, ins Instr) (ok bool, terminate
 		case OpReg:
 			return true, false, c.storeReg(dst.Reg, v)
 		case OpMem:
-			return true, false, c.storeMem(dst.Mem, 64, false, v)
+			if preInc {
+				if err := c.updatePostInc(dst.Mem.Base, dst.Mem.Off); err != nil {
+					return true, false, err
+				}
+				m0 := dst.Mem
+				m0.Off = 0
+				return true, false, c.storeMem(m0, 64, false, v)
+			}
+			return true, false, c.storeMem(dst.Mem, 64, postInc, v)
 		case OpFP:
 			return true, false, c.storeFPResult64(dst.FPOffset, v)
 		case OpSym:
@@ -70,7 +88,7 @@ func (c *arm64Ctx) lowerData(op Op, postInc bool, ins Instr) (ok bool, terminate
 			bits = 32
 		}
 		signed := op == "MOVB" || op == "MOVH" || op == "MOVW"
-		return true, false, c.lowerNarrowMove(op, ins, bits, signed, postInc)
+		return true, false, c.lowerNarrowMove(op, ins, bits, signed, postInc, preInc)
 
 	case "LDP":
 		if len(ins.Args) != 2 || ins.Args[1].Kind != OpRegList || len(ins.Args[1].RegList) != 2 {
@@ -243,7 +261,7 @@ func (c *arm64Ctx) lowerData(op Op, postInc bool, ins Instr) (ok bool, terminate
 	return false, false, nil
 }
 
-func (c *arm64Ctx) lowerNarrowMove(op Op, ins Instr, bits int, signed, postInc bool) error {
+func (c *arm64Ctx) lowerNarrowMove(op Op, ins Instr, bits int, signed, postInc, preInc bool) error {
 	if len(ins.Args) != 2 {
 		return fmt.Errorf("arm64 %s expects 2 operands: %q", op, ins.Raw)
 	}
@@ -252,7 +270,16 @@ func (c *arm64Ctx) lowerNarrowMove(op Op, ins Instr, bits int, signed, postInc b
 	var err error
 	switch src.Kind {
 	case OpMem:
-		value, err = c.loadMem(src.Mem, bits, postInc)
+		if preInc {
+			if err := c.updatePostInc(src.Mem.Base, src.Mem.Off); err != nil {
+				return err
+			}
+			m0 := src.Mem
+			m0.Off = 0
+			value, err = c.loadMem(m0, bits, false)
+		} else {
+			value, err = c.loadMem(src.Mem, bits, postInc)
+		}
 	case OpSym:
 		if strings.HasPrefix(strings.TrimSpace(src.Sym), "$") {
 			return fmt.Errorf("arm64 %s does not accept an address source: %q", op, ins.Raw)
@@ -281,6 +308,14 @@ func (c *arm64Ctx) lowerNarrowMove(op Op, ins Instr, bits int, signed, postInc b
 		value = c.arm64ExtendNarrow(value, bits, signed && src.Kind != OpImm)
 		return c.storeReg(dst.Reg, value)
 	case OpMem:
+		if preInc {
+			if err := c.updatePostInc(dst.Mem.Base, dst.Mem.Off); err != nil {
+				return err
+			}
+			m0 := dst.Mem
+			m0.Off = 0
+			return c.storeMem(m0, bits, false, value)
+		}
 		return c.storeMem(dst.Mem, bits, postInc, value)
 	case OpSym:
 		ptr, err := c.ptrFromSB(dst.Sym)

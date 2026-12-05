@@ -10,8 +10,9 @@ import (
 )
 
 type arm64Ctx struct {
-	b        *strings.Builder
-	sig      FuncSig
+	b         *strings.Builder
+	frameSize int64
+	sig       FuncSig
 	resolve  func(string) string
 	sigs     map[string]FuncSig
 	annotate bool
@@ -48,6 +49,7 @@ type arm64Ctx struct {
 func newARM64Ctx(b *strings.Builder, fn Func, sig FuncSig, resolve func(string) string, sigs map[string]FuncSig, annotate bool) *arm64Ctx {
 	c := &arm64Ctx{
 		b:              b,
+		frameSize:      fn.FrameSize,
 		sig:            sig,
 		resolve:        resolve,
 		sigs:           sigs,
@@ -206,6 +208,20 @@ func (c *arm64Ctx) emitEntryAllocasAndArgInit() error {
 		c.regSlot[r] = name
 		fmt.Fprintf(c.b, "  %s = alloca i64\n", name)
 		fmt.Fprintf(c.b, "  store i64 0, ptr %s\n", name)
+	}
+	if c.frameSize > 0 || c.usedRegs[Reg("RSP")] || c.usedRegs[SP] {
+		frameBytes := c.frameSize + 64
+		if frameBytes < 128 {
+			frameBytes = 128
+		}
+		fmt.Fprintf(c.b, "  %%asm_frame = alloca [%d x i8], align 16\n", frameBytes)
+		fmt.Fprintf(c.b, "  %%asm_sp_init = ptrtoint ptr %%asm_frame to i64\n")
+		if spSlot, ok := c.regSlot[SP]; ok {
+			fmt.Fprintf(c.b, "  store i64 %%asm_sp_init, ptr %s\n", spSlot)
+		}
+		if rspSlot, ok := c.regSlot[Reg("RSP")]; ok {
+			fmt.Fprintf(c.b, "  store i64 %%asm_sp_init, ptr %s\n", rspSlot)
+		}
 	}
 
 	// Vector registers: keep as <16 x i8> to cover most stdlib NEON byte ops.

@@ -27,6 +27,29 @@ func emitARM64Prelude(b *strings.Builder) {
 	b.WriteString("declare i32 @llvm.aarch64.crc32ch(i32, i32)\n")
 	b.WriteString("declare i32 @llvm.aarch64.crc32cw(i32, i32)\n")
 	b.WriteString("declare i32 @llvm.aarch64.crc32cx(i32, i64)\n")
+	// AArch64 Crypto & NEON intrinsics (SHA1/SHA256/SHA512/AES/PMULL/TBL/Rotates).
+	b.WriteString("declare <16 x i8> @llvm.aarch64.crypto.aese(<16 x i8>, <16 x i8>)\n")
+	b.WriteString("declare <16 x i8> @llvm.aarch64.crypto.aesd(<16 x i8>, <16 x i8>)\n")
+	b.WriteString("declare <16 x i8> @llvm.aarch64.crypto.aesmc(<16 x i8>)\n")
+	b.WriteString("declare <16 x i8> @llvm.aarch64.crypto.aesimc(<16 x i8>)\n")
+	b.WriteString("declare <4 x i32> @llvm.aarch64.crypto.sha1c(<4 x i32>, i32, <4 x i32>)\n")
+	b.WriteString("declare <4 x i32> @llvm.aarch64.crypto.sha1p(<4 x i32>, i32, <4 x i32>)\n")
+	b.WriteString("declare <4 x i32> @llvm.aarch64.crypto.sha1m(<4 x i32>, i32, <4 x i32>)\n")
+	b.WriteString("declare i32 @llvm.aarch64.crypto.sha1h(i32)\n")
+	b.WriteString("declare <4 x i32> @llvm.aarch64.crypto.sha1su0(<4 x i32>, <4 x i32>, <4 x i32>)\n")
+	b.WriteString("declare <4 x i32> @llvm.aarch64.crypto.sha1su1(<4 x i32>, <4 x i32>)\n")
+	b.WriteString("declare <4 x i32> @llvm.aarch64.crypto.sha256h(<4 x i32>, <4 x i32>, <4 x i32>)\n")
+	b.WriteString("declare <4 x i32> @llvm.aarch64.crypto.sha256h2(<4 x i32>, <4 x i32>, <4 x i32>)\n")
+	b.WriteString("declare <4 x i32> @llvm.aarch64.crypto.sha256su0(<4 x i32>, <4 x i32>)\n")
+	b.WriteString("declare <4 x i32> @llvm.aarch64.crypto.sha256su1(<4 x i32>, <4 x i32>, <4 x i32>)\n")
+	b.WriteString("declare <2 x i64> @llvm.aarch64.crypto.sha512h(<2 x i64>, <2 x i64>, <2 x i64>)\n")
+	b.WriteString("declare <2 x i64> @llvm.aarch64.crypto.sha512h2(<2 x i64>, <2 x i64>, <2 x i64>)\n")
+	b.WriteString("declare <2 x i64> @llvm.aarch64.crypto.sha512su0(<2 x i64>, <2 x i64>)\n")
+	b.WriteString("declare <2 x i64> @llvm.aarch64.crypto.sha512su1(<2 x i64>, <2 x i64>, <2 x i64>)\n")
+	b.WriteString("declare <16 x i8> @llvm.aarch64.neon.pmull64(i64, i64)\n")
+	b.WriteString("declare <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8>, <16 x i8>)\n")
+	b.WriteString("declare <2 x i64> @llvm.fshl.v2i64(<2 x i64>, <2 x i64>, <2 x i64>)\n")
+	b.WriteString("declare <2 x i64> @llvm.fshr.v2i64(<2 x i64>, <2 x i64>, <2 x i64>)\n")
 	b.WriteString("\n")
 	// Attribute group used by some functions to enable optional ISA features.
 	// (Example: "+crc" for hash/crc32 arm64 fast paths.)
@@ -108,6 +131,7 @@ func (c *arm64Ctx) lowerBlocks() error {
 func (c *arm64Ctx) lowerInstr(bi int, ins Instr, emitBr arm64EmitBr, emitCondBr arm64EmitCondBr) (terminated bool, err error) {
 	rawOp := strings.ToUpper(string(ins.Op))
 	postInc := strings.Contains(rawOp, ".P")
+	preInc := strings.Contains(rawOp, ".W")
 	baseOp := rawOp
 	if dot := strings.IndexByte(baseOp, '.'); dot >= 0 {
 		baseOp = baseOp[:dot]
@@ -135,13 +159,13 @@ func (c *arm64Ctx) lowerInstr(bi int, ins Instr, emitBr arm64EmitBr, emitCondBr 
 		return false, c.lowerRawWord(ins)
 	case "PCALIGN", "NO_LOCAL_POINTERS", "PCDATA", "FUNCDATA", "DMB", "DSB", "ISB", "DC", "PRFM",
 		"BREAK", "BRK", "UNDEF", "#UNDEF", "YIELD", "NOP",
-		"FLDPD", "FSTPD", "FMOVS", "STY",
+		"FLDPD", "FSTPD", "STY",
 		"P256ADDINLINE", "P256MULBY2INLINE", "MOV",
 		"#IFDEF", "#ELSE", "#ENDIF":
 		return false, nil
 	}
 
-	if ok, term, err := c.lowerData(op, postInc, ins); ok {
+	if ok, term, err := c.lowerData(op, postInc, preInc, ins); ok {
 		return term, err
 	}
 	if ok, term, err := c.lowerAtomic(op, ins); ok {

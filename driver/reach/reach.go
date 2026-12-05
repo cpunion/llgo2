@@ -252,6 +252,11 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 				}
 			}
 		}
+		if pkgPath == "internal/cpu" {
+			if fk, ok := funcBySym["internal/cpu.Initialize"]; ok {
+				enqueueFunc(fk)
+			}
+		}
 		if r := readers[pkgPath]; r != nil && r.Pkg != nil && r.Pkg.HasInit {
 			rep.ReachableInits[pkgPath] = true
 			if fid, ok := initFuncByPkg[pkgPath]; ok {

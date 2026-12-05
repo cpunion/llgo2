@@ -213,7 +213,8 @@ func (c *arm64Ctx) eval64(op Operand, postInc bool) (string, error) {
 		return c.loadMem(op.Mem, 64, postInc)
 	case OpSym:
 		sym := strings.TrimSpace(op.Sym)
-		if strings.HasPrefix(sym, "$") {
+		isAddr := strings.HasPrefix(sym, "$")
+		if isAddr {
 			sym = strings.TrimPrefix(sym, "$")
 		}
 		if mem, ok := parseMem(sym); ok {
@@ -231,7 +232,11 @@ func (c *arm64Ctx) eval64(op Operand, postInc bool) (string, error) {
 			return "", err
 		}
 		t := c.newTmp()
-		fmt.Fprintf(c.b, "  %%%s = ptrtoint ptr %s to i64\n", t, p)
+		if isAddr {
+			fmt.Fprintf(c.b, "  %%%s = ptrtoint ptr %s to i64\n", t, p)
+		} else {
+			fmt.Fprintf(c.b, "  %%%s = load i64, ptr %s, align 1\n", t, p)
+		}
 		return "%" + t, nil
 	case OpIdent:
 		// Keep parser/lowering permissive for pseudo operands like NZCV.

@@ -11,6 +11,76 @@ import (
 
 func (c *arm64Ctx) lowerFP(op Op, ins Instr) (ok bool, terminated bool, err error) {
 	switch op {
+	case "FMOVS":
+		if len(ins.Args) != 2 {
+			return true, false, fmt.Errorf("arm64 FMOVS expects 2 operands: %q", ins.Raw)
+		}
+		src, dst := ins.Args[0], ins.Args[1]
+		var bits32 string
+		switch src.Kind {
+		case OpMem:
+			v64, err := c.loadMem(src.Mem, 32, false)
+			if err != nil {
+				return true, false, err
+			}
+			tr := c.newTmp()
+			fmt.Fprintf(c.b, "  %%%s = trunc i64 %s to i32\n", tr, v64)
+			bits32 = "%" + tr
+		case OpReg:
+			if idx, ok := arm64ParseFReg(src.Reg); ok {
+				vr := Reg(fmt.Sprintf("V%d", idx))
+				if v, err := c.loadVReg(vr); err == nil {
+					bc, ex := c.newTmp(), c.newTmp()
+					fmt.Fprintf(c.b, "  %%%s = bitcast <16 x i8> %s to <4 x i32>\n", bc, v)
+					fmt.Fprintf(c.b, "  %%%s = extractelement <4 x i32> %%%s, i32 0\n", ex, bc)
+					bits32 = "%" + ex
+				}
+			}
+			if bits32 == "" {
+				v64, err := c.loadReg(src.Reg)
+				if err != nil {
+					return true, false, err
+				}
+				tr := c.newTmp()
+				fmt.Fprintf(c.b, "  %%%s = trunc i64 %s to i32\n", tr, v64)
+				bits32 = "%" + tr
+			}
+		case OpFP:
+			v64, err := c.eval64(src, false)
+			if err != nil {
+				return true, false, err
+			}
+			tr := c.newTmp()
+			fmt.Fprintf(c.b, "  %%%s = trunc i64 %s to i32\n", tr, v64)
+			bits32 = "%" + tr
+		default:
+			return true, false, fmt.Errorf("arm64 FMOVS unsupported src: %q", ins.Raw)
+		}
+		switch dst.Kind {
+		case OpReg:
+			if idx, ok := arm64ParseFReg(dst.Reg); ok {
+				vr := Reg(fmt.Sprintf("V%d", idx))
+				insv, out := c.newTmp(), c.newTmp()
+				fmt.Fprintf(c.b, "  %%%s = insertelement <4 x i32> zeroinitializer, i32 %s, i32 0\n", insv, bits32)
+				fmt.Fprintf(c.b, "  %%%s = bitcast <4 x i32> %%%s to <16 x i8>\n", out, insv)
+				_ = c.storeVReg(vr, "%"+out)
+			}
+			z := c.newTmp()
+			fmt.Fprintf(c.b, "  %%%s = zext i32 %s to i64\n", z, bits32)
+			_ = c.storeReg(dst.Reg, "%"+z)
+			return true, false, nil
+		case OpMem:
+			z := c.newTmp()
+			fmt.Fprintf(c.b, "  %%%s = zext i32 %s to i64\n", z, bits32)
+			return true, false, c.storeMem(dst.Mem, 32, false, "%"+z)
+		case OpFP:
+			z := c.newTmp()
+			fmt.Fprintf(c.b, "  %%%s = zext i32 %s to i64\n", z, bits32)
+			return true, false, c.storeFPResult64(dst.FPOffset, "%"+z)
+		default:
+			return true, false, fmt.Errorf("arm64 FMOVS unsupported dst: %q", ins.Raw)
+		}
+
 	case "FMOVD":
 		if len(ins.Args) != 2 {
 			return true, false, fmt.Errorf("arm64 FMOVD expects 2 operands: %q", ins.Raw)

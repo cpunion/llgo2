@@ -68,3 +68,14 @@ All ADR-01 through ADR-08 decisions are now approved; proceeding to execute M19�
   - `tcp-echo-2k`: P=1 **18.68–24.97ms** (Go 21.64ms), P=4 **19.94–24.21ms vs Go 62.71ms (2.6×–3.15× faster; down from 550.3ms!)**
   - `http-json-200` (400 Keep-Alive reqs): `kqueue` P=1 **34.69ms**, P=4 **36.57ms** (`detach` P=4 **43.12ms**; previously hung).
 - Full Go 1.20 zero-dep gate + full M0–M18 `./backend/llvm` (61.875s) PASS.
+
+### M19-Wave 3a & 3b — Dynamic ALL LLVM 22 Intrinsics, Minimal `llgo.*`, Native Plan9 Hardware Crypto/BigInt Assembly
+- **Wave 3a (`74f0f47`)**: Removed `directive/intrinsics.go` whitelist; dynamically resolved ALL LLVM 22 intrinsics (portable + arch-specific `llvm.aarch64.*`/`llvm.x86.*`) via `llvm::Intrinsic::lookupIntrinsicID` + `getIntrinsicSignature` + `getOrInsertDeclaration`; trimmed `llgo.*` to 12 minimal primitives; set `CPU: "apple-m1"` default on `darwin/arm64`.
+- **Wave 3b**: Disabled `purego`/`math_big_pure_go` on native asm architectures (`amd64`/`arm64`/`386`/`arm`), using pure-Go in-process `internal/plan9asm` -> LLVM 22 `CompileLL` directly (achieving ADR-04 Phase 2 in-process with zero external deps!).
+  - Added startup `internal/cpu.Initialize("")` before package `init()` so hardware feature flags (`HasSHA2`, `HasAES`, `HasCRC32`, `HasSHA512`, `HasSHA3`, `HasPMULL`, `HasATOMICS`) are enabled.
+  - Added file-local assembly helper inlining (`inlineLocalAsmHelpers` for `bigmod.addMulVVWx` and `nistec.p256{Sub,Sqr,Mul}Internal<>`).
+  - Implemented real LLVM IR lowering for all 29 ARM64 crypto/NEON instructions (`AESE`/`AESD`/`AESMC`/`AESIMC`, `SHA1*`, `SHA256*`, `SHA512*`, `VPMULL`/`VPMULL2`, `VEOR3`/`VBCAX`/`VRAX1`/`VXAR`, `VREV32`/`VREV64`/`VEXT`/`VSHL`/`VUSHR`/`VSRI`/`VDUP`/`VLD1R`/`VLD4R`/`VZIP1`/`VZIP2`/`VTBL`, `FMOVS`).
+  - Fixed 6 real `internal/plan9asm` ARM64 lowering bugs: `VLD1.P`/`VST1.P` post-increment & 8B `.D1` mode, `MOVD.P`/`MOV*.W` pre/post-increment, 65-bit `ADCS`/`SBCS` carry/borrow flags, `VADD.D2`, `OpSym` memory load vs `$sym` address, and `RSP`/`SP` stack frame allocation.
+  - **Measured `sha256-16m` (`darwin/arm64`)**: **`7.454 ms` vs Go 1.27.3 `11.634 ms` (1.56× FASTER THAN GO!! Down 63.8× from `475.8 ms`!)**
+  - **Bit-exact E2E verification (`TestM19Plan9AsmCryptoAndBigIntCorrectness`)**: AES, AES-GCM, SHA-256, SHA-512, SHA-1, MD5, SHA-3, CRC32 (IEEE + Castagnoli), NIST P-256 (`ecdh.P256`), and `math/big` ALL match Go 1.27.3 bit-for-bit.
+  - Also discovered that `crypto/elliptic.P256()` hit a generic instantiated RTTI/vtable key collision (`*nistCurve[*P224Point]` vs `*nistCurve[*P256Point]`), directly validating Step 3c (ADR-08 Part 3).

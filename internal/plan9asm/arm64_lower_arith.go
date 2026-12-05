@@ -164,10 +164,10 @@ func (c *arm64Ctx) lowerArith(op Op, ins Instr) (ok bool, terminated bool, err e
 			return true, false, err
 		}
 		if op == "ADCS" {
-			c.setFlagsAdd(bval, a, "%"+t)
+			c.setFlagsAddCarry(bval, a, "%"+t0, "%"+t)
 		}
 		if op == "SBCS" {
-			c.setFlagsSub(bval, a, "%"+t)
+			c.setFlagsSubBorrow(bval, a, "%"+t0, "%"+cin, "%"+t)
 		}
 		return true, false, nil
 
