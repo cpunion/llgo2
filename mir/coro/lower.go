@@ -135,6 +135,7 @@ func rewriteGoSpawns(fn *mir.Func, lowered map[string]*LoweredFunc) {
 func buildAllocFunc(orig *mir.Func, pkg *hir.Package, lf *LoweredFunc) *mir.Func {
 	fl := lf.Layout
 	f := mir.NewFunc(lf.AllocName, orig.Target)
+	f.Line = orig.Line
 	curMem := mir.ValueID(0)
 
 	framePtr := f.Emit(0, mir.OpHeapAlloc, fl.StructTypeID, fl.Size, ".frame", mir.FlagEscapes, 0, curMem)
@@ -163,6 +164,7 @@ func buildAllocFunc(orig *mir.Func, pkg *hir.Package, lf *LoweredFunc) *mir.Func
 func buildSpawnFunc(orig *mir.Func, pkg *hir.Package, lf *LoweredFunc) *mir.Func {
 	fl := lf.Layout
 	f := mir.NewFunc(lf.SpawnName, orig.Target)
+	f.Line = orig.Line
 	curMem := mir.ValueID(0)
 
 	allocArgs := make([]mir.ValueID, 0, len(lf.ParamTypes)+1)
@@ -191,6 +193,7 @@ func buildSpawnFunc(orig *mir.Func, pkg *hir.Package, lf *LoweredFunc) *mir.Func
 func buildSyncWrapperFunc(orig *mir.Func, pkg *hir.Package, lf *LoweredFunc) *mir.Func {
 	fl := lf.Layout
 	f := mir.NewFunc(lf.OrigName, orig.Target)
+	f.Line = orig.Line
 	curMem := mir.ValueID(0)
 
 	allocArgs := make([]mir.ValueID, 0, len(lf.ParamTypes)+1)
@@ -233,6 +236,7 @@ func buildResumeFunc(
 ) (*mir.Func, error) {
 	fl := lf.Layout
 	rf := mir.NewFunc(lf.ResumeName, orig.Target)
+	rf.Line = orig.Line
 
 	int32Tid := ensureBasicType(pkg, hir.TypeInt32, 4, 4)
 	boolTid := ensureBasicType(pkg, hir.TypeBool, 1, 1)
@@ -462,7 +466,7 @@ func buildResumeFunc(
 				case mir.OpCoroSuspend:
 					stConst := rf.Emit(curBlk, mir.OpConstInt, int32Tid, stateIdx, "", 0, ov.Line)
 					curMem = rf.Emit(curBlk, mir.OpStore, 0, 0, "", 0, ov.Line, statePtr, stConst, curMem)
-					curMem = rf.Emit(curBlk, mir.OpForeignCall, 0, 0, "__llgo2_coro_requeue_self", mir.FlagNonBlocking, ov.Line, curMem)
+					curMem = rf.Emit(curBlk, mir.OpForeignCall, 0, 0, "__llgo2_coro_select_park", mir.FlagNonBlocking, ov.Line, curMem)
 					sRet := rf.Emit(curBlk, mir.OpConstInt, int32Tid, StatusSuspended, "", 0, ov.Line)
 					rf.SetReturn(curBlk, sRet, curMem)
 

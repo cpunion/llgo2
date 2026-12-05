@@ -98,11 +98,22 @@ __asm__(
     ".p2align 2\n"
     ".globl " LLGO2_ASM_SYM("__llgo2_reflectcall_arm64") "\n"
     LLGO2_ASM_SYM("__llgo2_reflectcall_arm64") ":\n"
+    "  .cfi_startproc\n"
     "  stp x29, x30, [sp, #-64]!\n"
+    "  .cfi_def_cfa_offset 64\n"
+    "  .cfi_offset x29, -64\n"
+    "  .cfi_offset x30, -56\n"
     "  stp x19, x20, [sp, #16]\n"
+    "  .cfi_offset x19, -48\n"
+    "  .cfi_offset x20, -40\n"
     "  stp x21, x22, [sp, #32]\n"
+    "  .cfi_offset x21, -32\n"
+    "  .cfi_offset x22, -24\n"
     "  stp x23, x24, [sp, #48]\n"
+    "  .cfi_offset x23, -16\n"
+    "  .cfi_offset x24, -8\n"
     "  mov x29, sp\n"
+    "  .cfi_def_cfa x29, 64\n"
     "  mov x20, x0\n"             // swiftself = fv
     "  mov x21, x1\n"             // code = *(void**)fv
     "  mov x19, x2\n"             // regs = &regArgs
@@ -143,67 +154,82 @@ __asm__(
     "  ldp x21, x22, [sp, #32]\n"
     "  ldp x19, x20, [sp, #16]\n"
     "  ldp x29, x30, [sp], #64\n"
+    "  .cfi_def_cfa sp, 0\n"
     "  ret\n"
+    "  .cfi_endproc\n"
 );
 
 // reflect.makeFuncStub & reflect.methodValueCall (ARM64)
 // Entered with x20 = *makeFuncImpl / *methodValue (swiftself),
 // x0..x7 / d0..d7 = register args, x8 = indirect return buffer, [sp] = stack args.
+// Each entry has its own .cfi_startproc/.cfi_endproc so DWARF EH unwinds cleanly
+// through panics inside MakeFunc / Method wrappers and dladdr reports exact symbol names.
+#define LLGO2_ARM64_MAKEFUNC_BODY(is_method_imm) \
+    "  .cfi_startproc\n" \
+    "  stp x29, x30, [sp, #-48]!\n" \
+    "  .cfi_def_cfa_offset 48\n" \
+    "  .cfi_offset x29, -48\n" \
+    "  .cfi_offset x30, -40\n" \
+    "  stp x19, x20, [sp, #16]\n" \
+    "  .cfi_offset x19, -32\n" \
+    "  .cfi_offset x20, -24\n" \
+    "  stp x21, x22, [sp, #32]\n" \
+    "  .cfi_offset x21, -16\n" \
+    "  .cfi_offset x22, -8\n" \
+    "  mov x29, sp\n" \
+    "  .cfi_def_cfa x29, 48\n" \
+    "  add x22, sp, #48\n" \
+    "  mov x21, x8\n" \
+    "  mov w19, #" is_method_imm "\n" \
+    "  sub sp, sp, #416\n" \
+    "  stp x0, x1, [sp, #0]\n" \
+    "  stp x2, x3, [sp, #16]\n" \
+    "  stp x4, x5, [sp, #32]\n" \
+    "  stp x6, x7, [sp, #48]\n" \
+    "  stp xzr, xzr, [sp, #64]\n" \
+    "  stp xzr, xzr, [sp, #80]\n" \
+    "  stp xzr, xzr, [sp, #96]\n" \
+    "  stp xzr, xzr, [sp, #112]\n" \
+    "  stp d0, d1, [sp, #128]\n" \
+    "  stp d2, d3, [sp, #144]\n" \
+    "  stp d4, d5, [sp, #160]\n" \
+    "  stp d6, d7, [sp, #176]\n" \
+    "  stp xzr, xzr, [sp, #192]\n" \
+    "  stp xzr, xzr, [sp, #208]\n" \
+    "  stp xzr, xzr, [sp, #224]\n" \
+    "  stp xzr, xzr, [sp, #240]\n" \
+    "  mov x0, x20\n" \
+    "  mov x1, x22\n" \
+    "  mov x2, x21\n" \
+    "  mov x3, sp\n" \
+    "  mov w4, w19\n" \
+    "  bl " LLGO2_ASM_SYM("__llgo2_dispatch_makefunc") "\n" \
+    "  ldp x0, x1, [sp, #0]\n" \
+    "  ldp x2, x3, [sp, #16]\n" \
+    "  ldp x4, x5, [sp, #32]\n" \
+    "  ldp x6, x7, [sp, #48]\n" \
+    "  ldp d0, d1, [sp, #128]\n" \
+    "  ldp d2, d3, [sp, #144]\n" \
+    "  ldp d4, d5, [sp, #160]\n" \
+    "  ldp d6, d7, [sp, #176]\n" \
+    "  mov sp, x29\n" \
+    "  ldp x21, x22, [sp, #32]\n" \
+    "  ldp x19, x20, [sp, #16]\n" \
+    "  ldp x29, x30, [sp], #48\n" \
+    "  .cfi_def_cfa sp, 0\n" \
+    "  ret\n" \
+    "  .cfi_endproc\n"
+
 __asm__(
     ".text\n"
     ".p2align 2\n"
     ".globl " LLGO2_ASM_SYM("reflect.makeFuncStub") "\n"
     LLGO2_ASM_SYM("reflect.makeFuncStub") ":\n"
-    "  mov w9, #0\n"
-    "  b Lllgo2_makefunc_common\n"
+    LLGO2_ARM64_MAKEFUNC_BODY("0")
     ".p2align 2\n"
     ".globl " LLGO2_ASM_SYM("reflect.methodValueCall") "\n"
     LLGO2_ASM_SYM("reflect.methodValueCall") ":\n"
-    "  mov w9, #1\n"
-    "Lllgo2_makefunc_common:\n"
-    "  stp x29, x30, [sp, #-48]!\n"
-    "  stp x19, x20, [sp, #16]\n"
-    "  stp x21, x22, [sp, #32]\n"
-    "  mov x29, sp\n"
-    "  add x22, sp, #48\n"        // caller_sp
-    "  mov x21, x8\n"             // sret_buf
-    "  mov x19, x9\n"             // is_method
-    "  sub sp, sp, #416\n"        // sizeof(llgo2_abi_regargs) = 386 -> 416 (16B aligned)
-    "  stp x0, x1, [sp, #0]\n"
-    "  stp x2, x3, [sp, #16]\n"
-    "  stp x4, x5, [sp, #32]\n"
-    "  stp x6, x7, [sp, #48]\n"
-    "  stp xzr, xzr, [sp, #64]\n"
-    "  stp xzr, xzr, [sp, #80]\n"
-    "  stp xzr, xzr, [sp, #96]\n"
-    "  stp xzr, xzr, [sp, #112]\n"
-    "  stp d0, d1, [sp, #128]\n"
-    "  stp d2, d3, [sp, #144]\n"
-    "  stp d4, d5, [sp, #160]\n"
-    "  stp d6, d7, [sp, #176]\n"
-    "  stp xzr, xzr, [sp, #192]\n"
-    "  stp xzr, xzr, [sp, #208]\n"
-    "  stp xzr, xzr, [sp, #224]\n"
-    "  stp xzr, xzr, [sp, #240]\n"
-    "  mov x0, x20\n"             // ctxt
-    "  mov x1, x22\n"             // caller_sp
-    "  mov x2, x21\n"             // sret_buf
-    "  mov x3, sp\n"              // regs
-    "  mov w4, w19\n"             // is_method
-    "  bl " LLGO2_ASM_SYM("__llgo2_dispatch_makefunc") "\n"
-    "  ldp x0, x1, [sp, #0]\n"
-    "  ldp x2, x3, [sp, #16]\n"
-    "  ldp x4, x5, [sp, #32]\n"
-    "  ldp x6, x7, [sp, #48]\n"
-    "  ldp d0, d1, [sp, #128]\n"
-    "  ldp d2, d3, [sp, #144]\n"
-    "  ldp d4, d5, [sp, #160]\n"
-    "  ldp d6, d7, [sp, #176]\n"
-    "  mov sp, x29\n"
-    "  ldp x21, x22, [sp, #32]\n"
-    "  ldp x19, x20, [sp, #16]\n"
-    "  ldp x29, x30, [sp], #48\n"
-    "  ret\n"
+    LLGO2_ARM64_MAKEFUNC_BODY("1")
 );
 
 #elif defined(__x86_64__)
@@ -220,12 +246,20 @@ __asm__(
     ".p2align 4\n"
     ".globl " LLGO2_ASM_SYM("__llgo2_reflectcall_amd64") "\n"
     LLGO2_ASM_SYM("__llgo2_reflectcall_amd64") ":\n"
+    "  .cfi_startproc\n"
     "  pushq %rbp\n"
+    "  .cfi_def_cfa_offset 16\n"
+    "  .cfi_offset %rbp, -16\n"
     "  movq %rsp, %rbp\n"
+    "  .cfi_def_cfa_register %rbp\n"
     "  pushq %rbx\n"
+    "  .cfi_offset %rbx, -24\n"
     "  pushq %r12\n"
+    "  .cfi_offset %r12, -32\n"
     "  pushq %r13\n"
+    "  .cfi_offset %r13, -40\n"
     "  pushq %r14\n"
+    "  .cfi_offset %r14, -48\n"
     "  movq %rdi, %r13\n"         // swiftself = fv
     "  movq %rsi, %r12\n"         // code = *(void**)fv
     "  movq %rdx, %rbx\n"         // regs = &regArgs
@@ -269,54 +303,62 @@ __asm__(
     "  popq %r12\n"
     "  popq %rbx\n"
     "  popq %rbp\n"
+    "  .cfi_def_cfa %rsp, 8\n"
     "  retq\n"
+    "  .cfi_endproc\n"
 );
+
+#define LLGO2_AMD64_MAKEFUNC_BODY(is_method_imm) \
+    "  .cfi_startproc\n" \
+    "  pushq %rbp\n" \
+    "  .cfi_def_cfa_offset 16\n" \
+    "  .cfi_offset %rbp, -16\n" \
+    "  movq %rsp, %rbp\n" \
+    "  .cfi_def_cfa_register %rbp\n" \
+    "  subq $288, %rsp\n" \
+    "  movq %rdi, 0(%rsp)\n" \
+    "  movq %rsi, 8(%rsp)\n" \
+    "  movq %rdx, 16(%rsp)\n" \
+    "  movq %rcx, 24(%rsp)\n" \
+    "  movq %r8, 32(%rsp)\n" \
+    "  movq %r9, 40(%rsp)\n" \
+    "  movq $0, 48(%rsp)\n" \
+    "  movq $0, 56(%rsp)\n" \
+    "  movq $0, 64(%rsp)\n" \
+    "  movsd %xmm0, 72(%rsp)\n" \
+    "  movsd %xmm1, 80(%rsp)\n" \
+    "  movsd %xmm2, 88(%rsp)\n" \
+    "  movsd %xmm3, 96(%rsp)\n" \
+    "  movsd %xmm4, 104(%rsp)\n" \
+    "  movsd %xmm5, 112(%rsp)\n" \
+    "  movsd %xmm6, 120(%rsp)\n" \
+    "  movsd %xmm7, 128(%rsp)\n" \
+    "  movq %r13, %rdi\n" \
+    "  leaq 16(%rbp), %rsi\n" \
+    "  xorq %rdx, %rdx\n" \
+    "  movq %rsp, %rcx\n" \
+    "  movl $" is_method_imm ", %r8d\n" \
+    "  callq " LLGO2_ASM_SYM("__llgo2_dispatch_makefunc") "\n" \
+    "  movq 0(%rsp), %rax\n" \
+    "  movq 8(%rsp), %rdx\n" \
+    "  movsd 72(%rsp), %xmm0\n" \
+    "  movsd 80(%rsp), %xmm1\n" \
+    "  movq %rbp, %rsp\n" \
+    "  popq %rbp\n" \
+    "  .cfi_def_cfa %rsp, 8\n" \
+    "  retq\n" \
+    "  .cfi_endproc\n"
 
 __asm__(
     ".text\n"
     ".p2align 4\n"
     ".globl " LLGO2_ASM_SYM("reflect.makeFuncStub") "\n"
     LLGO2_ASM_SYM("reflect.makeFuncStub") ":\n"
-    "  movl $0, %eax\n"
-    "  jmp Lllgo2_makefunc_common_x64\n"
+    LLGO2_AMD64_MAKEFUNC_BODY("0")
     ".p2align 4\n"
     ".globl " LLGO2_ASM_SYM("reflect.methodValueCall") "\n"
     LLGO2_ASM_SYM("reflect.methodValueCall") ":\n"
-    "  movl $1, %eax\n"
-    "Lllgo2_makefunc_common_x64:\n"
-    "  pushq %rbp\n"
-    "  movq %rsp, %rbp\n"
-    "  subq $288, %rsp\n"         // sizeof(llgo2_abi_regargs) = 266 -> 288 (16B aligned)
-    "  movq %rdi, 0(%rsp)\n"
-    "  movq %rsi, 8(%rsp)\n"
-    "  movq %rdx, 16(%rsp)\n"
-    "  movq %rcx, 24(%rsp)\n"
-    "  movq %r8, 32(%rsp)\n"
-    "  movq %r9, 40(%rsp)\n"
-    "  movq $0, 48(%rsp)\n"
-    "  movq $0, 56(%rsp)\n"
-    "  movq $0, 64(%rsp)\n"
-    "  movsd %xmm0, 72(%rsp)\n"
-    "  movsd %xmm1, 80(%rsp)\n"
-    "  movsd %xmm2, 88(%rsp)\n"
-    "  movsd %xmm3, 96(%rsp)\n"
-    "  movsd %xmm4, 104(%rsp)\n"
-    "  movsd %xmm5, 112(%rsp)\n"
-    "  movsd %xmm6, 120(%rsp)\n"
-    "  movsd %xmm7, 128(%rsp)\n"
-    "  movq %r13, %rdi\n"         // ctxt
-    "  leaq 16(%rbp), %rsi\n"     // caller_sp
-    "  xorq %rdx, %rdx\n"         // sret_buf
-    "  movq %rsp, %rcx\n"         // regs
-    "  movl %eax, %r8d\n"         // is_method
-    "  callq " LLGO2_ASM_SYM("__llgo2_dispatch_makefunc") "\n"
-    "  movq 0(%rsp), %rax\n"
-    "  movq 8(%rsp), %rdx\n"
-    "  movsd 72(%rsp), %xmm0\n"
-    "  movsd 80(%rsp), %xmm1\n"
-    "  movq %rbp, %rsp\n"
-    "  popq %rbp\n"
-    "  retq\n"
+    LLGO2_AMD64_MAKEFUNC_BODY("1")
 );
 
 #else

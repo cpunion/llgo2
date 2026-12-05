@@ -351,6 +351,17 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		astSnap := imp.snapshotASTs()
 
 		hirPkg := hir.BuildWithDepsAndAST(cp, depHIRSnap, astSnap)
+		if pf.HasAsmFiles() {
+			_ = pf.EnsureAsmFiles()
+			if asmGlobals := extractAsmGlobalDefs(hirPkg.Path, pf.AsmFiles); len(asmGlobals) > 0 {
+				for gi := range hirPkg.Globals {
+					g := &hirPkg.Globals[gi]
+					if !g.Extern && len(g.InitBytes) == 0 && asmGlobals[hirPkg.Str(g.Sym)] {
+						g.Extern = true
+					}
+				}
+			}
+		}
 		hirPkg.ActionID = aid
 		hirBlob, err := hir.Encode(hirPkg)
 		if err != nil {
@@ -407,16 +418,18 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		pruneReflect = !reachRep.NeedsAllMethodTables()
 	}
 
-	// Precompute reachable package init order before Phase 3 so the entry `main`
-	// package can embed C `main(argc, argv)` directly into main.o (eliminating a
-	// redundant LLVM CompileUnit + PassBuilder invocation for entry.o).
-	allInitSyms := make([]string, 0, len(pkgs)+1)
+	// Precompute reachable package init order in Go 1.21+ lexical ready order
+	// (runtime and its dependencies first, then Kahn's topological sort breaking
+	// ties by lexicographically smallest import path) before Phase 3 so the entry
+	// `main` package can embed C `main(argc, argv)` directly into main.o.
+	initOrderPkgs := lexicalReadyPackageOrder(pkgs)
+	allInitSyms := make([]string, 0, len(initOrderPkgs)+1)
 	if hirReaders["internal/cpu"] != nil && (reachRep == nil || reachRep.ReachablePkgs["internal/cpu"]) {
 		// Initialize hardware CPU feature flags (SHA2/AES/CRC32/AVX2/etc.) BEFORE
 		// any stdlib package init runs (matching Go runtime.cpuinit).
 		allInitSyms = append(allInitSyms, "internal/cpu.__llgo2_init")
 	}
-	for _, pf := range pkgs {
+	for _, pf := range initOrderPkgs {
 		if reachRep != nil && !reachRep.ReachablePkgs[pf.ImportPath] {
 			continue
 		}
@@ -461,6 +474,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		r := hirReaders[pf.ImportPath]
 		if r != nil && r.Pkg != nil && r.Pkg.Name == "main" {
 			objKey += "_em_" + mainInitHash
+		}
+		if req.Opts.FloatToUint32Sat {
+			objKey += "_f2u"
 		}
 		objKeysByPath[pf.ImportPath] = objKey
 		if cached, hit := cache.LookupObj(objKey); hit {
@@ -579,7 +595,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			opts := req.Opts
 			opts.EmitObject = true
 			for aIdx, af := range pf.AsmFiles {
-				irText, err := plan9asm.TranslatePackageAsm(pf.ImportPath, cp, pkgSnap, pf.Sources, af.Name, []byte(af.Src))
+				irText, err := plan9asm.TranslatePackageAsm(reader.Pkg.Path, cp, pkgSnap, pf.Sources, af.Name, []byte(af.Src))
 				if err != nil {
 					return nil, fmt.Errorf("package %s: %w", pf.ImportPath, err)
 				}
@@ -814,8 +830,22 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	}
 
 	allLibs := append(append([]string(nil), req.ExtraLibs...), extraLinkFlags...)
+	if req.Target != nil && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux") {
+		pclnAsm := filepath.Join(tmpDir, "llgo2_pclntab.s")
+		if ok, perr := emitPCLNTabAsm(objFiles, req.Target.GOOS, req.Target.GOARCH, pclnAsm); perr == nil && ok {
+			pclnObj := filepath.Join(tmpDir, "llgo2_pclntab.o")
+			asmCmd := exec.Command("clang", "-c", "-x", "assembler", pclnAsm, "-o", pclnObj)
+			if req.Target.Triple != "" {
+				asmCmd = exec.Command("clang", "-target", req.Target.Triple, "-c", "-x", "assembler", pclnAsm, "-o", pclnObj)
+			}
+			if aout, aerr := asmCmd.CombinedOutput(); aerr != nil {
+				return stats, fmt.Errorf("assemble pclntab failed: %v\n%s", aerr, string(aout))
+			}
+			objFiles = append(objFiles, pclnObj)
+		}
+	}
 	if req.Target != nil && req.Target.GOOS == "darwin" {
-		allLibs = append(allLibs, "-lresolv")
+		allLibs = append(allLibs, "-lresolv", "-Wl,-stack_size,0x2000000")
 		if req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo {
 			allLibs = append(allLibs, "-Wl,-dead_strip")
 		}
@@ -882,6 +912,12 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		Target:  spec,
 		Types:   reader.Pkg.Types,
 		Strings: reader.Pkg.Strings,
+	}
+	if len(reader.Pkg.Files) > 0 {
+		unit.Files = make([]string, len(reader.Pkg.Files))
+		for i, fsid := range reader.Pkg.Files {
+			unit.Files[i] = reader.Pkg.Str(fsid)
+		}
 	}
 
 	for vi, vt := range reader.Pkg.VTables {
@@ -950,6 +986,10 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 	paramTypesBySym := make(map[string][]hir.TypeID)
 	resultTypeBySym := make(map[string]hir.TypeID)
 
+	var localNoEscape map[string]uint64
+	if inlineIdx == nil {
+		localNoEscape = computePackageNoEscapeMasks(reader, keepFuncs)
+	}
 	for i := range reader.Pkg.Funcs {
 		fs := &reader.Pkg.Funcs[i]
 		goName := reader.Pkg.Str(fs.Name)
@@ -1035,6 +1075,8 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			pOpts.Pkg = reader.Pkg
 			if inlineIdx != nil {
 				pOpts.NoEscapeParamMask = inlineIdx.NoEscapeMask
+			} else if len(localNoEscape) > 0 {
+				pOpts.NoEscapeParamMask = func(sym string) uint64 { return localNoEscape[sym] }
 			}
 			if err := pass.RunFunc(mfn, reader.Pkg.Types, pOpts, nil); err != nil {
 				return nil, fmt.Errorf("MIR pass failed for %s: %w", sym, err)
@@ -1151,6 +1193,18 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		unit.TypeGC[i] = backend.TypeGCInfo{
 			PtrData: desc.PtrData,
 			Bitmap:  bm,
+		}
+	}
+	for _, lf := range loweredMap {
+		if lf.Layout != nil && lf.Layout.UintptrEscapes && int(lf.Layout.StructTypeID) < len(unit.TypeGC) {
+			var bm uint64
+			if len(lf.Layout.PtrBitmap) > 0 {
+				bm = lf.Layout.PtrBitmap[0]
+			}
+			unit.TypeGC[lf.Layout.StructTypeID] = backend.TypeGCInfo{
+				PtrData: lf.Layout.PtrData,
+				Bitmap:  bm,
+			}
 		}
 	}
 
@@ -1596,4 +1650,128 @@ func extractDarwinFrameworks(sources []frontend.SourceFile) []string {
 		}
 	}
 	return flags
+}
+
+// lexicalReadyPackageOrder returns pkgs ordered in Go 1.21+ lexical ready order
+// (Kahn's topological sort breaking ties by lexicographically smallest import path,
+// with runtime and its transitive dependencies initialized first as in Go runtime.main).
+func lexicalReadyPackageOrder(pkgs []*PackageFiles) []*PackageFiles {
+	if len(pkgs) <= 1 {
+		return pkgs
+	}
+	byPath := make(map[string]*PackageFiles, len(pkgs))
+	for _, pf := range pkgs {
+		byPath[pf.ImportPath] = pf
+	}
+	// Mark runtime and its transitive dependencies so runtime always initializes first.
+	rtDep := make(map[string]bool)
+	var markRT func(p string)
+	markRT = func(p string) {
+		if rtDep[p] {
+			return
+		}
+		pf, ok := byPath[p]
+		if !ok {
+			return
+		}
+		rtDep[p] = true
+		for _, imp := range pf.Imports {
+			markRT(imp)
+		}
+	}
+	markRT("runtime")
+
+	inDeg := make(map[string]int, len(pkgs))
+	dependents := make(map[string][]string, len(pkgs))
+	for _, pf := range pkgs {
+		seen := make(map[string]bool, len(pf.Imports))
+		for _, imp := range pf.Imports {
+			if imp == pf.ImportPath || seen[imp] {
+				continue
+			}
+			if _, ok := byPath[imp]; !ok {
+				continue
+			}
+			seen[imp] = true
+			inDeg[pf.ImportPath]++
+			dependents[imp] = append(dependents[imp], pf.ImportPath)
+		}
+	}
+	var ready []string
+	for _, pf := range pkgs {
+		if inDeg[pf.ImportPath] == 0 {
+			ready = append(ready, pf.ImportPath)
+		}
+	}
+	lessReady := func(a, b string) bool {
+		if rtDep[a] != rtDep[b] {
+			return rtDep[a]
+		}
+		return a < b
+	}
+	out := make([]*PackageFiles, 0, len(pkgs))
+	emitted := make(map[string]bool, len(pkgs))
+	for len(ready) > 0 {
+		bestIdx := 0
+		for i := 1; i < len(ready); i++ {
+			if lessReady(ready[i], ready[bestIdx]) {
+				bestIdx = i
+			}
+		}
+		cur := ready[bestIdx]
+		ready = append(ready[:bestIdx], ready[bestIdx+1:]...)
+		emitted[cur] = true
+		out = append(out, byPath[cur])
+		for _, dep := range dependents[cur] {
+			inDeg[dep]--
+			if inDeg[dep] == 0 {
+				ready = append(ready, dep)
+			}
+		}
+	}
+	if len(out) < len(pkgs) {
+		for _, pf := range pkgs {
+			if !emitted[pf.ImportPath] {
+				out = append(out, pf)
+			}
+		}
+	}
+	return out
+}
+
+// extractAsmGlobalDefs scans Plan 9 assembly files in a package for GLOBL symbol
+// definitions (e.g. `GLOBL ·smallIntAsm(SB),RODATA,$8`) and returns the canonical
+// Go package-qualified symbol names so the Go compiler emits `extern` references
+// instead of duplicate zero-initialized definitions.
+func extractAsmGlobalDefs(pkgPath string, asmFiles []frontend.SourceFile) map[string]bool {
+	var out map[string]bool
+	for _, af := range asmFiles {
+		lines := strings.Split(af.Src, "\n")
+		for _, raw := range lines {
+			line := strings.TrimSpace(raw)
+			if !strings.HasPrefix(line, "GLOBL ") && !strings.HasPrefix(line, "GLOBL\t") {
+				continue
+			}
+			rest := strings.TrimSpace(line[len("GLOBL"):])
+			sbIdx := strings.Index(rest, "(SB)")
+			if sbIdx <= 0 {
+				continue
+			}
+			sym := strings.TrimSpace(rest[:sbIdx])
+			if strings.HasPrefix(sym, "·") {
+				sym = pkgPath + "." + strings.TrimPrefix(sym, "·")
+			} else if strings.HasPrefix(sym, "\u00b7") {
+				sym = pkgPath + "." + strings.TrimPrefix(sym, "\u00b7")
+			} else {
+				sym = strings.ReplaceAll(sym, "·", ".")
+			}
+			if sym != "" {
+				if out == nil {
+					out = make(map[string]bool)
+				}
+				out[sym] = true
+			}
+		}
+	}
+	return out
 }

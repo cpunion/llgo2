@@ -68,7 +68,13 @@ func syncSemacquireRWMutex(s *uint32, lifo bool, skipframes int) { rtSemaAcquire
 func syncSemacquireRWMutexR(s *uint32, lifo bool, skipframes int) { rtSemaAcquire(s) }
 
 //go:linkname syncSemacquireWaitGroup sync.runtime_SemacquireWaitGroup
-func syncSemacquireWaitGroup(s *uint32, synctestDurable bool) { rtSemaAcquire(s) }
+func syncSemacquireWaitGroup(s *uint32, synctestDurable bool) {
+	if synctestDurable && rtSynctestCurBubble() != nil {
+		rtSemaAcquireDurable(s)
+		return
+	}
+	rtSemaAcquire(s)
+}
 
 //go:linkname syncSemrelease sync.runtime_Semrelease
 func syncSemrelease(s *uint32, handoff bool, skipframes int) { rtSemaRelease(s) }
@@ -96,36 +102,3 @@ func syncProcUnpin() { rtProcUnpin() }
 
 //go:linkname syncRegisterPoolCleanup sync.runtime_registerPoolCleanup
 func syncRegisterPoolCleanup(f func()) {}
-
-//go:linkname synctestIsInBubble internal/synctest.IsInBubble
-func synctestIsInBubble() bool { return false }
-
-//go:linkname synctestAcquire internal/synctest.acquire
-func synctestAcquire() any { return nil }
-
-//go:linkname synctestRelease internal/synctest.release
-func synctestRelease() {}
-
-//go:linkname synctestInBubble internal/synctest.inBubble
-func synctestInBubble(b unsafe.Pointer, f func()) { f() }
-
-//go:linkname synctestAssociate internal/synctest.associate
-func synctestAssociate(p unsafe.Pointer) int { return 0 }
-
-//go:linkname synctestDisassociate internal/synctest.disassociate
-func synctestDisassociate(p unsafe.Pointer) {}
-
-//go:linkname synctestIsAssociated internal/synctest.isAssociated
-func synctestIsAssociated(p unsafe.Pointer) bool { return false }
-
-//go:linkname synctestRun internal/synctest.Run
-func synctestRun(f func()) {
-	if f != nil {
-		f()
-	}
-}
-
-//go:linkname synctestWait internal/synctest.Wait
-func synctestWait() {
-	Gosched()
-}

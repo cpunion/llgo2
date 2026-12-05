@@ -211,6 +211,10 @@ llvm::Type* UnitLowering::toLLVMType(uint32_t tid) {
             res = llvm::PointerType::getUnqual(ctx);
             break;
         case TypeArray: {
+            if (t.size == 0 && t.length > 65536) {
+                res = llvm::ArrayType::get(llvm::Type::getInt8Ty(ctx), 0);
+                break;
+            }
             llvm::Type* et = toLLVMType(t.elem);
             res = llvm::ArrayType::get(et, static_cast<uint64_t>(t.length >= 0 ? t.length : 0));
             break;
@@ -264,7 +268,7 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
     if (sym == "__llgo2_rt_init" || sym == "__llgo2_enter_c" ||
         sym == "__llgo2_exit_c" || sym == "__llgo2_yield" ||
         sym == "__llgo2_println_space" || sym == "__llgo2_println_nl" ||
-        sym == "__llgo2_panic_nil" || sym == "__llgo2_panic_simd_imm" || sym == "__llgo2_panic_div0" || sym == "__llgo2_coro_requeue_self" ||
+        sym == "__llgo2_panic_nil" || sym == "__llgo2_panic_simd_imm" || sym == "__llgo2_panic_div0" || sym == "__llgo2_coro_requeue_self" || sym == "__llgo2_coro_select_park" ||
         sym == "__llgo2_sched_run" || sym == "__llgo2_sched_begin_main" || sym == "__llgo2_gc_collect") {
         ft = llvm::FunctionType::get(voidTy, false);
     } else if (sym == "__llgo2_rt_init_args") {
@@ -277,11 +281,15 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         ft = llvm::FunctionType::get(ptrTy, {i64Ty, i64Ty, i64Ty}, false);
     } else if (sym == "__llgo2_gc_register_global") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty, i64Ty}, false);
+    } else if (sym == "__llgo2_gc_register_globals_ptr_batch" || sym == "__llgo2_gc_register_globals_batch") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
     } else if (sym == "__llgo2_rtype_set_methods") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty}, false);
+    } else if (sym == "__llgo2_rtype_set_methods_batch") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty}, false);
     } else if (sym == "__llgo2_rtype_set_ptr" || sym == "__llgo2_rtype_set_type_off") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
-    } else if (sym == "__llgo2_rtype_set_ptr_batch" || sym == "__llgo2_rtype_set_type_off_batch") {
+    } else if (sym == "__llgo2_rtype_set_ptr_batch" || sym == "__llgo2_rtype_set_type_off_batch" || sym == "__llgo2_typelinks_add_batch") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
     } else if (sym == "__llgo2_rtype_eq") {
         ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy}, false);
@@ -421,16 +429,18 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
     } else if (sym == "__llgo2_unsafe_string_check") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty, i64Ty}, false);
     } else if (sym == "__llgo2_panic_type_assert") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, ptrTy, ptrTy, ptrTy, i64Ty}, false);
-    } else if (sym == "__llgo2_panic_wrap") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, ptrTy, ptrTy, ptrTy, i64Ty, ptrTy}, false);
+    } else if (sym == "__llgo2_panic_wrap" || sym == "__llgo2_panic_shift") {
         ft = llvm::FunctionType::get(voidTy, false);
+    } else if (sym == "__llgo2_type_equal") {
+        ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy, ptrTy}, false);
     }
     if (!ft) return nullptr;
     auto* fn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, sym, &mod);
     if (sym == "__llgo2_panic_bounds" || sym == "__llgo2_panic_bounds_u" ||
         sym == "__llgo2_panic_makeslice" || sym == "__llgo2_panic_slice_bounds" ||
         sym == "__llgo2_panic_slice_to_array" || sym == "__llgo2_panic_type_assert" ||
-        sym == "__llgo2_panic_wrap" ||
+        sym == "__llgo2_panic_wrap" || sym == "__llgo2_panic_shift" ||
         sym == "__llgo2_panic_nil" || sym == "__llgo2_panic_simd_imm" || sym == "__llgo2_panic_div0" ||
         sym == "__llgo2_panic_throw" || sym == "__llgo2_exitsyscall_slow") {
         fn->addFnAttr(llvm::Attribute::Cold);

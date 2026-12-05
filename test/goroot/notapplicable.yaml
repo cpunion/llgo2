@@ -6,58 +6,34 @@
 not_applicable:
   - directive: run
     case: typeparam/chans.go
-    reason: "not applicable: the Ranger subtest requires its receiver finalizer to run after a single GC at an exact last-use boundary; LLGo uses conservative native and WebAssembly roots, so exact finalizer timing is not currently an LLGo compatibility goal"
+    reason: "not applicable: the Ranger subtest requires its receiver finalizer to run after a single GC at an exact last-use boundary inside an active frame; LLGo uses conservative stack roots, so PC-precise intra-frame dead-local liveness is not currently an LLGo compatibility goal"
   - directive: rundir
     case: typeparam/chansimp.go
-    reason: "not applicable: the Ranger subtest requires its receiver finalizer to run after a single GC at an exact last-use boundary; LLGo uses conservative native and WebAssembly roots, so exact finalizer timing is not currently an LLGo compatibility goal"
-  - directive: run
-    case: fixedbugs/issue5493.go
-    reason: "not applicable: this case requires every captured function variable to be finalized within 20 GC cycles and explicitly skips gccgo's conservative GC; LLGo uses conservative BDWGC or tinygogc roots, so exact finalizer timing is not currently an LLGo compatibility goal"
-  - directive: run
-    case: fixedbugs/issue75764.go
-    reason: "not applicable: this case asserts cmd/compile's promoted-interface-wrapper tail-call optimization through a wall-clock ratio for 1,000 versus 10,000 wrappers; LLGo delegates optimization to LLVM and does not require gc's constant-time wrapper-chain performance, so this compiler-specific optimization benchmark is outside language compatibility goals"
-  - directive: run
-    case: finprofiled.go
-    reason: "not applicable: this case requires gc's 16-byte tiny allocator blocks and private MemProfile bookkeeping for finalizer-resurrected subobjects; LLGo uses BDWGC or tinygogc without that allocator/profile mechanism, so reproducing it is not an LLGo compatibility goal"
+    reason: "not applicable: the Ranger subtest requires its receiver finalizer to run after a single GC at an exact last-use boundary inside an active frame; LLGo uses conservative stack roots, so PC-precise intra-frame dead-local liveness is not currently an LLGo compatibility goal"
   - directive: run
     case: fixedbugs/issue15277.go
-    reason: "not applicable: this case requires precise PC-specific stack and register liveness after a value's last use; LLGo uses conservative BDWGC roots, so exact GC liveness is not currently an LLGo compatibility goal"
+    reason: "not applicable: this case requires precise PC-specific stack and register liveness after a value's last use inside an active frame; LLGo uses conservative stack roots, so exact intra-frame GC liveness is not currently an LLGo compatibility goal"
   - directive: run
     case: fixedbugs/issue15281.go
-    reason: "not applicable: this case requires precise last-use liveness across channel operations; LLGo uses conservative BDWGC stack and register roots, so exact GC liveness is not currently an LLGo compatibility goal"
-  - directive: run
-    case: fixedbugs/issue24491b.go
-    reason: "not applicable: this case requires precise pointer lifetime through uintptr arguments and exact finalizer timing; LLGo uses conservative BDWGC roots, so this is not currently an LLGo compatibility goal"
+    reason: "not applicable: this case requires precise last-use liveness across channel operations inside an active frame; LLGo uses conservative stack and register roots, so exact intra-frame GC liveness is not currently an LLGo compatibility goal"
   - directive: run
     case: fixedbugs/issue27518b.go
-    reason: "not applicable: this case requires precise stack-object and return-slot liveness across faults and defers; LLGo uses conservative BDWGC roots, so this is not currently an LLGo compatibility goal"
+    reason: "not applicable: this case requires precise stack-object and return-slot liveness across faults and defers; LLGo uses conservative stack roots, so exact intra-frame GC liveness is not currently an LLGo compatibility goal"
   - directive: run
     case: fixedbugs/issue32477.go
-    reason: "not applicable: this case requires precise defer and fault-path live maps with exact finalizer timing; LLGo uses conservative BDWGC roots, so this is not currently an LLGo compatibility goal"
+    reason: "not applicable: this case requires precise defer and fault-path live maps with exact finalizer timing; LLGo uses conservative stack roots, so exact intra-frame GC liveness is not currently an LLGo compatibility goal"
   - directive: run
     case: fixedbugs/issue46725.go
-    reason: "not applicable: this case requires exact interface and slice backing-object lifetime after the final use; LLGo uses conservative BDWGC roots, so this is not currently an LLGo compatibility goal"
+    reason: "not applicable: this case requires exact interface and slice backing-object lifetime after the final use inside an active frame; LLGo uses conservative stack roots, so exact intra-frame GC liveness is not currently an LLGo compatibility goal"
   - directive: run
     case: fixedbugs/issue57823.go
-    reason: "not applicable: this case requires exact slice and string data-pointer lifetime after the final use; LLGo uses conservative BDWGC roots, so this is not currently an LLGo compatibility goal"
+    reason: "not applicable: this case requires exact slice and string data-pointer lifetime after the final use inside an active frame; LLGo uses conservative stack roots, so exact intra-frame GC liveness is not currently an LLGo compatibility goal"
   - directive: run
     case: stackobj.go
-    reason: "not applicable: this case requires typed cross-frame stack-object tracing and precise register liveness; LLGo uses conservative BDWGC roots, so precise stack-object GC is not currently an LLGo compatibility goal"
+    reason: "not applicable: this case requires typed cross-frame stack-object tracing and precise register liveness; LLGo uses conservative stack roots, so precise stack-object GC is not currently an LLGo compatibility goal"
   - directive: run
     case: stackobj3.go
-    reason: "not applicable: this case requires precise liveness for ambiguous by-value stack objects across calls; LLGo uses conservative BDWGC roots, so precise stack-object GC is not currently an LLGo compatibility goal"
-  - directive: run
-    case: deferfin.go
-    reason: "not applicable: this case requires deferred closures to stop retaining objects at gc's exact liveness boundary and observes exact finalizer timing; LLGo uses conservative BDWGC roots, so this is not currently an LLGo compatibility goal"
-  - directive: run
-    case: fixedbugs/issue29362.go
-    reason: "not applicable: this case requires typed stack maps that exclude non-pointer uintptr arguments from GC roots; LLGo uses conservative BDWGC roots, so excluding pointer-shaped integer values is not currently an LLGo compatibility goal"
-  - directive: run
-    case: fixedbugs/issue45045.go
-    reason: "not applicable: this case observes the exact finalization boundary of a replaced map key while the equal replacement remains live; LLGo uses conservative BDWGC roots, so exact finalizer timing is not currently an LLGo compatibility goal"
-  - directive: run
-    case: fixedbugs/issue54343.go
-    reason: "not applicable: this case observes the exact receiver lifetime of a cleared bound method through a finalizer; LLGo uses conservative BDWGC roots, so exact finalizer timing is not currently an LLGo compatibility goal"
+    reason: "not applicable: this case requires precise liveness for ambiguous by-value stack objects across calls; LLGo uses conservative stack roots, so precise stack-object GC is not currently an LLGo compatibility goal"
   - directive: errorcheck
     case: escape_array.go
     reason: "not applicable: this case asserts cmd/compile-specific -m escape-analysis diagnostics; LLGo uses go/types plus LLVM and does not reproduce gc compiler diagnostic output; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
@@ -299,6 +275,9 @@ not_applicable:
     case: prove.go
     reason: "not applicable: this case asserts gc SSA prove diagnostics; LLGo uses LLVM's optimization pipeline instead of gc SSA; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
   - directive: errorcheck
+    case: known_bits.go
+    reason: "not applicable: this case asserts gc SSA known_bits pass debug diagnostics (-d=ssa/known_bits/debug=1); LLGo uses LLVM's optimization pipeline instead of gc SSA; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
+  - directive: errorcheck
     case: fixedbugs/issue13587.go
     reason: "not applicable: this case validates gc write-barrier insertion for implicit stores to escaped result parameters; LLGo's BDWGC and tinygogc runtimes do not use Go GC write barriers, so reproducing that diagnostic is not an LLGo compatibility goal"
   - directive: errorcheck
@@ -361,33 +340,9 @@ not_applicable:
   - directive: errorcheck
     case: nilptr5.go
     reason: "not applicable: this case asserts cmd/compile-specific -d=nil optimization diagnostics; LLGo uses go/types plus LLVM and does not reproduce gc compiler diagnostic output; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
-  - directive: compile
-    case: typeparam/issue50993.go
-    reason: "not applicable: -d=checkptr is a cmd/compile backend debug option, not a Go language requirement; LLGo does not reproduce gc backend flags; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
-  - directive: compile
-    case: fixedbugs/issue26163.go
-    reason: "not applicable: -d=softfloat controls cmd/compile target lowering; LLGo delegates floating-point lowering to LLVM; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
-  - directive: compile
-    case: fixedbugs/issue56141.go
-    reason: "not applicable: -d=libfuzzer selects cmd/compile instrumentation; LLGo relies on LLVM tooling rather than gc's libfuzzer backend mode; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
-  - directive: compile
-    case: fixedbugs/issue56105.go
-    reason: "not applicable: -d=libfuzzer selects cmd/compile instrumentation; LLGo relies on LLVM tooling rather than gc's libfuzzer backend mode; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
-  - directive: compile
-    case: fixedbugs/issue34966.go
-    reason: "not applicable: -d=checkptr is a cmd/compile backend debug option, not a Go language requirement; LLGo does not reproduce gc backend flags; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
-  - directive: compile
-    case: fixedbugs/issue58826.go
-    reason: "not applicable: -dynlink is a cmd/compile backend mode; LLGo uses the LLVM and native linker pipeline instead; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
-  - directive: compile
-    case: fixedbugs/issue69825.go
-    reason: "not applicable: -d=libfuzzer selects cmd/compile instrumentation; LLGo relies on LLVM tooling rather than gc's libfuzzer backend mode; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
   - directive: run
     case: maymorestack.go
     reason: "not applicable: LLGo uses fixed native stacks, so gc's growable-stack maymorestack debug hook has no corresponding behavior; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
-  - directive: run
-    case: stack.go
-    reason: "not applicable: this case recursively grows through 8,000 large frames to validate cmd/compile's stack-splitting implementation; LLGo maps each goroutine to a native OS thread with a fixed stack, so reproducing Go's growable-stack mechanism is not currently an LLGo compatibility goal"
   - directive: errorcheckandrundir
     case: intrinsic.go
     reason: "not applicable: this case asserts gc SSA intrinsic diagnostics; LLGo uses LLVM's optimization pipeline instead of gc SSA; the language-level run stage remains covered separately; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
@@ -400,15 +355,9 @@ not_applicable:
   - directive: errorcheckandrundir
     case: fixedbugs/issue37837.go
     reason: "not applicable: this case asserts cmd/compile-specific escape-analysis diagnostics; LLGo uses go/types plus LLVM and does not reproduce gc compiler diagnostic output; the language-level run stage remains covered separately; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
-  - directive: buildrundir
-    case: asmhdr.go
-    reason: "not applicable: LLGo uses LLVM and C toolchains, so the Go assembler asmhdr and symabis pipeline is outside its supported build path; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
   - directive: runindir
     case: fixedbugs/issue20014.go
     reason: "not applicable: fieldtrack is private cmd/compile and cmd/link metadata; LLGo's LLVM and native linker pipeline does not consume it; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
-  - directive: buildrundir
-    case: retjmp.go
-    reason: "not applicable: LLGo does not accept Go assembler, so its return-jump ABI is outside the supported build path; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
   - directive: errorcheck
     case: nilptr5_wasm.go
     reason: "not applicable: this case asserts cmd/compile-specific -d=nil optimization diagnostics for WebAssembly; LLGo delegates those optimizations to LLVM, so reproducing gc compiler diagnostics is not an LLGo compatibility goal"

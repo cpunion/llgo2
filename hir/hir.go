@@ -15,8 +15,8 @@ import (
 
 // FormatMagic and FormatVersion identify the .llgounified binary container.
 const (
-	FormatMagic   = "LL2HIR\x00\x04"
-	FormatVersion = uint32(4)
+	FormatMagic   = "LL2HIR\x00\x05"
+	FormatVersion = uint32(5)
 )
 
 // StrID indexes into Package.Strings (deduplicated UTF-8 table).
@@ -48,6 +48,8 @@ const (
 	FlagGeneric                                  // Parameterized generic template
 	FlagVariadicC                                // C variadic (__llgo_va_list) calling convention
 	FlagIsInit                                   // Package init function
+	FlagUintptrEscapes                           // //go:uintptrescapes
+	FlagNoInterface                              // //go:nointerface
 )
 
 // TypeKind classifies canonical HIR types.
@@ -138,6 +140,7 @@ type FuncSummary struct {
 	LinkNamespace   directive.LinkNamespace
 	LinkSymbol      StrID
 	BuiltinOp       directive.BuiltinOp
+	Line            uint32 // Packed (fileIdx<<20)|relLine (1-based index into Package.Files)
 	BodyOffset      uint32 // Byte offset in Section 3 (0 if no lazy body stored)
 	BodyLen         uint32 // Byte length in Section 3
 }
@@ -346,6 +349,8 @@ type Package struct {
 
 	Strings []string
 	strIdx  map[string]StrID
+	Files   []StrID          // Deduplicated source/directive filenames (1-based index packed in Line>>20)
+	fileIdx map[string]uint32
 
 	Types     []TypeDesc
 	Globals   []GlobalDesc
@@ -392,4 +397,26 @@ func (p *Package) Str(id StrID) string {
 		return ""
 	}
 	return p.Strings[id]
+}
+
+// InternFile deduplicates a source or //line directive filename into Package.Files
+// and returns its 1-based file index (0 = unknown file).
+func (p *Package) InternFile(path string) uint32 {
+	if path == "" {
+		return 0
+	}
+	if p.fileIdx == nil {
+		p.fileIdx = make(map[string]uint32, len(p.Files)+4)
+		for i, sid := range p.Files {
+			p.fileIdx[p.Str(sid)] = uint32(i + 1)
+		}
+	}
+	if idx, ok := p.fileIdx[path]; ok {
+		return idx
+	}
+	sid := p.Intern(path)
+	p.Files = append(p.Files, sid)
+	idx := uint32(len(p.Files))
+	p.fileIdx[path] = idx
+	return idx
 }

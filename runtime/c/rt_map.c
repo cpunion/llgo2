@@ -36,9 +36,24 @@ typedef struct {
     llgo2_map_skey*   skeys;    // non-NULL iff key_kind != 0
     uint8_t*          vals;     // contiguous value slab (cap * val_size)
     llgo2_map_arena*  key_arena;
-    llgo2_key_hash_fn key_hash; // optional custom struct/composite key hash
-    llgo2_key_eq_fn   key_eq;   // optional custom struct/composite key eq
+    llgo2_key_hash_fn key_hash;  // optional custom struct/composite key hash
+    llgo2_key_eq_fn   key_eq;    // optional custom struct/composite key eq
+    const void*       key_rtype; // optional Go abi.Type for reflect.MakeMap composite keys
+    uint64_t          seed;      // per-map random hash seed (prevents adversarial O(N^2) collisions)
 } llgo2_map;
+
+extern uintptr_t __llgo2_type_hash(const void* t_ptr, const void* p, uintptr_t seed);
+extern bool      __llgo2_type_equal(const void* t, const void* a, const void* b);
+void*            __llgo2_alloc_gc_map(int64_t size);
+
+static _Atomic uint64_t g_llgo2_map_seed_ctr = 0x243f6a8885a308d3ULL;
+static inline uint64_t llgo2_next_map_seed(void) {
+    uint64_t x = atomic_fetch_add_explicit(&g_llgo2_map_seed_ctr, 0x9e3779b97f4a7c15ULL, memory_order_relaxed);
+    x ^= (uint64_t)(uintptr_t)&x;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
 
 #define LLGO2_CTRL_EMPTY ((uint8_t)0x00)
 #define LLGO2_CTRL_TOMB  ((uint8_t)0x7F)
@@ -228,6 +243,22 @@ static inline bool map_str_eq_fast(const char* a, const char* b, int64_t len) {
     return memcmp(a, b, (size_t)len) == 0;
 }
 
+static inline uint64_t map_hash_i64(const llgo2_map* m, int64_t k) {
+    return llgo2_wymix((uint64_t)k ^ (0xa0761d6478bd642fULL ^ m->seed), 0xe7037ed1a0b428dbULL);
+}
+
+static inline uint64_t map_hash_skey(const llgo2_map* m, const char* kptr, int64_t klen) {
+    if (m->key_hash) return llgo2_wymix(m->key_hash(kptr) ^ m->seed, 0xe7037ed1a0b428dbULL);
+    if (m->key_rtype) return (uint64_t)__llgo2_type_hash(m->key_rtype, kptr, (uintptr_t)m->seed);
+    return llgo2_wymix(hash_str(kptr, klen) ^ m->seed, 0xe7037ed1a0b428dbULL);
+}
+
+static inline bool map_eq_skey(const llgo2_map* m, const llgo2_map_skey* sk, const char* kptr, int64_t klen) {
+    if (m->key_eq) return m->key_eq(sk->ptr, kptr);
+    if (m->key_rtype) return __llgo2_type_equal(m->key_rtype, sk->ptr, kptr);
+    return sk->len == klen && map_str_eq_fast(sk->ptr, kptr, klen);
+}
+
 void* __llgo2_map_make_hint(int64_t key_kind, int64_t val_size, int64_t hint) {
     if (val_size <= 0) val_size = 8;
     int64_t cap = 8;
@@ -237,10 +268,11 @@ void* __llgo2_map_make_hint(int64_t key_kind, int64_t val_size, int64_t hint) {
         if (want > (1LL << 28)) want = (1LL << 28);
         while (cap < want) cap <<= 1;
     }
-    llgo2_map* m = (llgo2_map*)calloc(1, sizeof(llgo2_map));
+    llgo2_map* m = (llgo2_map*)__llgo2_alloc_gc_map((int64_t)sizeof(llgo2_map));
     m->key_kind = key_kind;
     m->val_size = val_size;
     m->cap = cap;
+    m->seed = llgo2_next_map_seed();
     m->ctrl = (uint8_t*)calloc((size_t)cap, 1);
     if (key_kind == 0) {
         m->ikeys = (int64_t*)malloc((size_t)cap * sizeof(int64_t));
@@ -255,6 +287,12 @@ void* __llgo2_map_make_custom(int64_t val_size, int64_t hint, void* hash_fn, voi
     llgo2_map* m = (llgo2_map*)__llgo2_map_make_hint(2, val_size, hint);
     m->key_hash = (llgo2_key_hash_fn)hash_fn;
     m->key_eq = (llgo2_key_eq_fn)eq_fn;
+    return m;
+}
+
+void* __llgo2_map_make_rtype(const void* key_rtype, int64_t val_size) {
+    llgo2_map* m = (llgo2_map*)__llgo2_map_make_hint(2, val_size, 0);
+    m->key_rtype = key_rtype;
     return m;
 }
 
@@ -280,7 +318,7 @@ static void llgo2_map_rehash(llgo2_map* m) {
         for (int64_t i = 0; i < old_cap; i++) {
             if ((old_ctrl[i] & 0x80u) == 0) continue;
             int64_t key = old_k[i];
-            uint64_t h = hash_i64(key);
+            uint64_t h = map_hash_i64(m, key);
             uint64_t slot = h & mask;
             while (nctrl[slot] != LLGO2_CTRL_EMPTY) {
                 slot = (slot + 1) & mask;
@@ -297,7 +335,7 @@ static void llgo2_map_rehash(llgo2_map* m) {
         for (int64_t i = 0; i < old_cap; i++) {
             if ((old_ctrl[i] & 0x80u) == 0) continue;
             llgo2_map_skey k = old_k[i];
-            uint64_t h = m->key_hash ? m->key_hash(k.ptr) : hash_str(k.ptr, k.len);
+            uint64_t h = map_hash_skey(m, k.ptr, k.len);
             uint64_t slot = h & mask;
             while (nctrl[slot] != LLGO2_CTRL_EMPTY) {
                 slot = (slot + 1) & mask;
@@ -326,7 +364,7 @@ void* __llgo2_map_set_int(void* mp, int64_t key) {
         llgo2_map_rehash(m);
     }
     uint64_t mask = (uint64_t)(m->cap - 1);
-    uint64_t h = hash_i64(key);
+    uint64_t h = map_hash_i64(m, key);
     uint8_t tag = llgo2_ctrl_tag(h);
     uint64_t slot = h & mask;
     int64_t first_tomb = -1;
@@ -361,7 +399,7 @@ void* __llgo2_map_get_int(void* mp, int64_t key) {
     llgo2_map* m = (llgo2_map*)mp;
     if (!m || m->len == 0) return NULL;
     uint64_t mask = (uint64_t)(m->cap - 1);
-    uint64_t h = hash_i64(key);
+    uint64_t h = map_hash_i64(m, key);
     uint8_t tag = llgo2_ctrl_tag(h);
     uint64_t slot = h & mask;
     uint8_t* ctrl = m->ctrl;
@@ -380,7 +418,7 @@ void __llgo2_map_del_int(void* mp, int64_t key) {
     llgo2_map* m = (llgo2_map*)mp;
     if (!m || m->len == 0) return;
     uint64_t mask = (uint64_t)(m->cap - 1);
-    uint64_t h = hash_i64(key);
+    uint64_t h = map_hash_i64(m, key);
     uint8_t tag = llgo2_ctrl_tag(h);
     uint64_t slot = h & mask;
     uint8_t* ctrl = m->ctrl;
@@ -406,9 +444,7 @@ void* __llgo2_map_set_str(void* mp, const char* kptr, int64_t klen) {
         llgo2_map_rehash(m);
     }
     uint64_t mask = (uint64_t)(m->cap - 1);
-    llgo2_key_hash_fn kh = m->key_hash;
-    llgo2_key_eq_fn keq = m->key_eq;
-    uint64_t h = kh ? kh(kptr) : hash_str(kptr, klen);
+    uint64_t h = map_hash_skey(m, kptr, klen);
     uint8_t tag = llgo2_ctrl_tag(h);
     uint64_t slot = h & mask;
     int64_t first_tomb = -1;
@@ -418,7 +454,7 @@ void* __llgo2_map_set_str(void* mp, const char* kptr, int64_t klen) {
         uint8_t c = ctrl[slot];
         if (c == tag) {
             llgo2_map_skey* sk = &skeys[slot];
-            if (keq ? keq(sk->ptr, kptr) : (sk->len == klen && map_str_eq_fast(sk->ptr, kptr, klen))) {
+            if (map_eq_skey(m, sk, kptr, klen)) {
                 return m->vals + (size_t)slot * (size_t)m->val_size;
             }
         }
@@ -432,8 +468,8 @@ void* __llgo2_map_set_str(void* mp, const char* kptr, int64_t klen) {
             }
             ctrl[dst] = tag;
             // Regular Go strings (key_kind == 1) are immutable; composite/iface/custom
-            // keys (key_kind == 2 or kh != NULL) may point to stack slots and must copy.
-            skeys[dst].ptr = (m->key_kind != 1 || kh) ? map_arena_strdup(m, kptr, klen) : kptr;
+            // keys (key_kind == 2 or kh/rtype != NULL) may point to stack slots and must copy.
+            skeys[dst].ptr = (m->key_kind != 1 || m->key_hash || m->key_rtype) ? map_arena_strdup(m, kptr, klen) : kptr;
             skeys[dst].len = klen;
             m->len++;
             return vp;
@@ -449,13 +485,11 @@ void* __llgo2_map_get_str(void* mp, const char* kptr, int64_t klen) {
     llgo2_map* m = (llgo2_map*)mp;
     if (!m) return NULL;
     if (m->len == 0) {
-        if (m->key_hash) (void)m->key_hash(kptr);
+        if (m->key_hash || m->key_rtype) (void)map_hash_skey(m, kptr, klen);
         return NULL;
     }
     uint64_t mask = (uint64_t)(m->cap - 1);
-    llgo2_key_hash_fn kh = m->key_hash;
-    llgo2_key_eq_fn keq = m->key_eq;
-    uint64_t h = kh ? kh(kptr) : hash_str(kptr, klen);
+    uint64_t h = map_hash_skey(m, kptr, klen);
     uint8_t tag = llgo2_ctrl_tag(h);
     uint64_t slot = h & mask;
     uint8_t* ctrl = m->ctrl;
@@ -464,7 +498,7 @@ void* __llgo2_map_get_str(void* mp, const char* kptr, int64_t klen) {
         uint8_t c = ctrl[slot];
         if (c == tag) {
             llgo2_map_skey* sk = &skeys[slot];
-            if (keq ? keq(sk->ptr, kptr) : (sk->len == klen && map_str_eq_fast(sk->ptr, kptr, klen))) {
+            if (map_eq_skey(m, sk, kptr, klen)) {
                 return m->vals + (size_t)slot * (size_t)m->val_size;
             }
         }
@@ -477,13 +511,11 @@ void __llgo2_map_del_str(void* mp, const char* kptr, int64_t klen) {
     llgo2_map* m = (llgo2_map*)mp;
     if (!m) return;
     if (m->len == 0) {
-        if (m->key_hash) (void)m->key_hash(kptr);
+        if (m->key_hash || m->key_rtype) (void)map_hash_skey(m, kptr, klen);
         return;
     }
     uint64_t mask = (uint64_t)(m->cap - 1);
-    llgo2_key_hash_fn kh = m->key_hash;
-    llgo2_key_eq_fn keq = m->key_eq;
-    uint64_t h = kh ? kh(kptr) : hash_str(kptr, klen);
+    uint64_t h = map_hash_skey(m, kptr, klen);
     uint8_t tag = llgo2_ctrl_tag(h);
     uint64_t slot = h & mask;
     uint8_t* ctrl = m->ctrl;
@@ -492,7 +524,7 @@ void __llgo2_map_del_str(void* mp, const char* kptr, int64_t klen) {
         uint8_t c = ctrl[slot];
         if (c == tag) {
             llgo2_map_skey* sk = &skeys[slot];
-            if (keq ? keq(sk->ptr, kptr) : (sk->len == klen && map_str_eq_fast(sk->ptr, kptr, klen))) {
+            if (map_eq_skey(m, sk, kptr, klen)) {
                 ctrl[slot] = LLGO2_CTRL_TOMB;
                 m->len--;
                 return;
@@ -522,7 +554,7 @@ void __llgo2_map_clear(void* mp) {
 void* __llgo2_map_clone(void* mp) {
     llgo2_map* src = (llgo2_map*)mp;
     if (!src) return NULL;
-    llgo2_map* dst = (llgo2_map*)calloc(1, sizeof(llgo2_map));
+    llgo2_map* dst = (llgo2_map*)__llgo2_alloc_gc_map((int64_t)sizeof(llgo2_map));
     dst->key_kind = src->key_kind;
     dst->val_size = src->val_size;
     dst->len = src->len;
@@ -530,6 +562,8 @@ void* __llgo2_map_clone(void* mp) {
     dst->used = src->used;
     dst->key_hash = src->key_hash;
     dst->key_eq = src->key_eq;
+    dst->key_rtype = src->key_rtype;
+    dst->seed = src->seed;
     dst->ctrl = (uint8_t*)calloc((size_t)dst->cap, 1);
     dst->vals = (uint8_t*)calloc((size_t)dst->cap, (size_t)dst->val_size);
     if (src->ctrl && src->cap > 0) {
@@ -561,13 +595,24 @@ void* __llgo2_map_clone(void* mp) {
 
 typedef struct {
     llgo2_map* m;
-    int64_t    idx;
+    int64_t    start;
+    int64_t    step;
 } llgo2_map_iter;
+
+static _Atomic uint64_t g_llgo2_map_iter_rng = 0x517cc1b727220a95ULL;
 
 void* __llgo2_map_iter_init(void* mp) {
     llgo2_map_iter* it = (llgo2_map_iter*)llgo2_tls_bump_alloc(sizeof(llgo2_map_iter));
-    it->m = (llgo2_map*)mp;
-    it->idx = 0;
+    llgo2_map* m = (llgo2_map*)mp;
+    it->m = m;
+    it->step = 0;
+    if (m && m->cap > 0) {
+        uint64_t r = atomic_fetch_add_explicit(&g_llgo2_map_iter_rng, 0x9e3779b97f4a7c15ULL, memory_order_relaxed);
+        r = llgo2_wymix(r ^ m->seed, 0xbf58476d1ce4e5b9ULL);
+        it->start = (int64_t)(r & (uint64_t)(m->cap - 1));
+    } else {
+        it->start = 0;
+    }
     return it;
 }
 
@@ -575,8 +620,11 @@ bool __llgo2_map_iter_next_int(void* itp, int64_t* out_key, void* out_val, int64
     llgo2_map_iter* it = (llgo2_map_iter*)itp;
     if (!it || !it->m) return false;
     llgo2_map* m = it->m;
-    while (it->idx < m->cap) {
-        int64_t slot = it->idx++;
+    int64_t cap = m->cap;
+    if (cap <= 0) return false;
+    int64_t mask = cap - 1;
+    while (it->step < cap) {
+        int64_t slot = (it->start + it->step++) & mask;
         if ((m->ctrl[slot] & 0x80u) != 0) {
             if (out_key) *out_key = m->ikeys[slot];
             if (out_val && val_size > 0) {
@@ -592,8 +640,11 @@ bool __llgo2_map_iter_next_str(void* itp, llgo2_string* out_key, void* out_val, 
     llgo2_map_iter* it = (llgo2_map_iter*)itp;
     if (!it || !it->m) return false;
     llgo2_map* m = it->m;
-    while (it->idx < m->cap) {
-        int64_t slot = it->idx++;
+    int64_t cap = m->cap;
+    if (cap <= 0) return false;
+    int64_t mask = cap - 1;
+    while (it->step < cap) {
+        int64_t slot = (it->start + it->step++) & mask;
         if ((m->ctrl[slot] & 0x80u) != 0) {
             if (out_key) {
                 out_key->data = m->skeys[slot].ptr;
@@ -606,4 +657,62 @@ bool __llgo2_map_iter_next_str(void* itp, llgo2_string* out_key, void* out_val, 
         }
     }
     return false;
+}
+
+static void llgo2_map_gc_scan(llgo2_map* m, void* wl_ptr, void (*mark_fn)(void*, void*)) {
+    if (!m || !m->ctrl || m->cap <= 0 || m->len <= 0) return;
+    int64_t cap = m->cap;
+    int64_t vsz = m->val_size;
+    uint8_t* ctrl = m->ctrl;
+    uint8_t* vals = m->vals;
+    llgo2_map_skey* skeys = m->skeys;
+    int64_t ptr_sz = (int64_t)sizeof(void*);
+    for (int64_t i = 0; i < cap; i++) {
+        if ((ctrl[i] & 0x80u) == 0) continue;
+        if (vals && vsz >= ptr_sz) {
+            uint8_t* vp = vals + (size_t)i * (size_t)vsz;
+            for (int64_t off = 0; off + ptr_sz <= vsz; off += ptr_sz) {
+                void* p = NULL;
+                memcpy(&p, vp + off, sizeof(void*));
+                if (p) mark_fn(wl_ptr, p);
+            }
+        }
+        if (m->key_kind != 0 && skeys) {
+            const char* kp = skeys[i].ptr;
+            int64_t klen = skeys[i].len;
+            if (kp) {
+                if (m->key_kind == 1 && !m->key_hash && !m->key_rtype) {
+                    mark_fn(wl_ptr, (void*)kp);
+                } else if (klen >= ptr_sz) {
+                    for (int64_t off = 0; off + ptr_sz <= klen; off += ptr_sz) {
+                        void* p = NULL;
+                        memcpy(&p, kp + off, sizeof(void*));
+                        if (p) mark_fn(wl_ptr, p);
+                    }
+                }
+            }
+        } else if (m->key_kind == 0 && m->ikeys) {
+            void* kp = (void*)(uintptr_t)m->ikeys[i];
+            if (kp) mark_fn(wl_ptr, kp);
+        }
+    }
+}
+
+static void llgo2_map_free_contents(llgo2_map* m) {
+    if (!m) return;
+    free(m->ctrl);
+    free(m->ikeys);
+    free(m->skeys);
+    free(m->vals);
+    llgo2_map_arena* a = m->key_arena;
+    while (a) {
+        llgo2_map_arena* next = a->next;
+        free(a);
+        a = next;
+    }
+    m->ctrl = NULL;
+    m->ikeys = NULL;
+    m->skeys = NULL;
+    m->vals = NULL;
+    m->key_arena = NULL;
 }

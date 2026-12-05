@@ -607,14 +607,14 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 			if sym != "" {
 				if (fs.Flags & hir.FlagHasBody) != 0 {
 					lmap[sym] = fs.ID
-					if _, exists := funcBySym[sym]; !exists || strings.HasPrefix(sym, pkgPath+".") {
+					if _, exists := funcBySym[sym]; !exists || strings.HasPrefix(sym, r.Pkg.Path+".") {
 						funcBySym[sym] = funcKey{pkg: pkgPath, fid: fs.ID}
 					}
 				} else if _, exists := stubOwner[sym]; !exists {
 					stubOwner[sym] = pkgPath
 				}
 			}
-			if r.Pkg.HasInit && (sym == pkgPath+".init" || r.Pkg.Str(fs.Name) == "init") {
+			if r.Pkg.HasInit && (sym == r.Pkg.Path+".init" || sym == pkgPath+".init" || r.Pkg.Str(fs.Name) == "init") {
 				initFuncByPkg[pkgPath] = fs.ID
 				if (fs.Flags & hir.FlagHasBody) != 0 {
 					if body, err := r.DecodeBody(fs.ID); err == nil && body != nil {
@@ -819,7 +819,11 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 
 	// Seed 1: entry package main().
 	markPkgReachable(entryPkg)
-	if fk, ok := funcBySym[entryPkg+".main"]; ok {
+	mainSym := entryPkg + ".main"
+	if er := readers[entryPkg]; er != nil && er.Pkg != nil && er.Pkg.Path != "" {
+		mainSym = er.Pkg.Path + ".main"
+	}
+	if fk, ok := funcBySym[mainSym]; ok {
 		enqueueFunc(fk)
 	}
 	// Seed 2: runtime is always linked & initialized; keep all runtime funcs

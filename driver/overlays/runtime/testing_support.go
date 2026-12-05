@@ -63,12 +63,14 @@ func ReadMemStats(m *MemStats) {
 	mallocs := rtMemStatsMallocs()
 	frees := rtMemStatsFrees()
 	totalBytes := rtMemStatsBytes()
+	liveBytes := rtMemStatsLiveBytes()
+	heapSys := rtMemStatsHeapSys()
 	*m = MemStats{
-		Alloc:      totalBytes,
+		Alloc:      liveBytes,
 		TotalAlloc: totalBytes,
-		HeapAlloc:  totalBytes,
-		HeapSys:    totalBytes,
-		Sys:        totalBytes,
+		HeapAlloc:  liveBytes,
+		HeapSys:    heapSys,
+		Sys:        heapSys,
 		Mallocs:    mallocs,
 		Frees:      frees,
 		NumGC:      uint32(rtGCCycles()),
@@ -112,7 +114,46 @@ type BlockProfileRecord struct {
 	StackRecord
 }
 
-func MemProfile(p []MemProfileRecord, inuseZero bool) (n int, ok bool) { return 0, true }
+type rtMprofCRecord struct {
+	Size      int64
+	AllocObjs int64
+	FreeObjs  int64
+	NStk      int64
+	Stk       [32]uintptr
+}
+
+type rtProfMemRecord struct {
+	ObjectSize   int64
+	AllocObjects int64
+	FreeObjects  int64
+	Stack        []uintptr
+}
+
+func MemProfile(p []MemProfileRecord, inuseZero bool) (n int, ok bool) {
+	cnt := int(rtMprofRead(nil, 0, inuseZero))
+	if cnt == 0 {
+		return 0, true
+	}
+	if len(p) < cnt {
+		return cnt, false
+	}
+	raw := make([]rtMprofCRecord, len(p))
+	got := int(rtMprofRead(unsafe.Pointer(&raw[0]), int64(len(raw)), inuseZero))
+	if got > len(p) {
+		return got, false
+	}
+	for i := 0; i < got; i++ {
+		r := &raw[i]
+		p[i] = MemProfileRecord{
+			AllocBytes:   r.AllocObjs * r.Size,
+			FreeBytes:    r.FreeObjs * r.Size,
+			AllocObjects: r.AllocObjs,
+			FreeObjects:  r.FreeObjs,
+			Stack0:       r.Stk,
+		}
+	}
+	return got, true
+}
 func GoroutineProfile(p []StackRecord) (n int, ok bool)                { return 0, true }
 func ThreadCreateProfile(p []StackRecord) (n int, ok bool)             { return 0, true }
 func BlockProfile(p []BlockProfileRecord) (n int, ok bool)             { return 0, true }
@@ -228,9 +269,7 @@ var (
 
 //go:linkname debugSetGCPercent runtime/debug.setGCPercent
 func debugSetGCPercent(in int32) int32 {
-	old := dbgGCPercent
-	dbgGCPercent = in
-	return old
+	return rtSetGCPercent(in)
 }
 
 //go:linkname debugSetMaxStack runtime/debug.setMaxStack
@@ -322,8 +361,38 @@ func pprofGoroutineProfileWithLabels(p []byte, labels []unsafe.Pointer) (n int, 
 }
 
 //go:linkname pprofMemProfile runtime.pprof_memProfileInternal
-func pprofMemProfile(p []byte, inuseZero bool) (n int, ok bool) {
-	return 0, true
+func pprofMemProfile(p []rtProfMemRecord, inuseZero bool) (n int, ok bool) {
+	cnt := int(rtMprofRead(nil, 0, inuseZero))
+	if cnt == 0 {
+		return 0, true
+	}
+	if len(p) < cnt {
+		return cnt, false
+	}
+	raw := make([]rtMprofCRecord, len(p))
+	got := int(rtMprofRead(unsafe.Pointer(&raw[0]), int64(len(raw)), inuseZero))
+	if got > len(p) {
+		return got, false
+	}
+	for i := 0; i < got; i++ {
+		r := &raw[i]
+		nstk := int(r.NStk)
+		if nstk < 0 {
+			nstk = 0
+		}
+		if nstk > len(r.Stk) {
+			nstk = len(r.Stk)
+		}
+		stk := make([]uintptr, nstk)
+		copy(stk, r.Stk[:nstk])
+		p[i] = rtProfMemRecord{
+			ObjectSize:   r.Size,
+			AllocObjects: r.AllocObjs,
+			FreeObjects:  r.FreeObjs,
+			Stack:        stk,
+		}
+	}
+	return got, true
 }
 
 //go:linkname pprofBlockProfile runtime.pprof_blockProfileInternal

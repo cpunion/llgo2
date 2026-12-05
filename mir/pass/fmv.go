@@ -290,6 +290,7 @@ func outlineFMVInFunc(fn *mir.Func, pkg *hir.Package, ptrTid hir.TypeID, spec *t
 		cloneSeq++
 		cloneName := fmt.Sprintf("%s$fmv$%s.%d", fn.Name, tag, cloneSeq)
 		cf := mir.NewFunc(cloneName, spec)
+		cf.Line = fn.Line
 		cf.TargetFeatures = features
 		cf.NoInline = true
 		cf.ParamTypes = make([]hir.TypeID, len(liveIns))

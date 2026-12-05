@@ -58,6 +58,24 @@ void* __llgo2_alloc_gc(int64_t size, int64_t ptrdata, uint64_t bitmap) {
 void __llgo2_gc_register_global(void* addr, int64_t ptrdata, uint64_t bitmap) {
     (void)addr; (void)ptrdata; (void)bitmap;
 }
+void __llgo2_gc_register_globals_ptr_batch(void* const* addrs, int64_t n) {
+    (void)addrs; (void)n;
+}
+void __llgo2_gc_register_globals_batch(const void* entries, int64_t n) {
+    (void)entries; (void)n;
+}
+void __llgo2_rtype_set_methods_batch(const void* const* pairs, const uint16_t* counts, int64_t n) {
+    (void)pairs; (void)counts; (void)n;
+}
+void __llgo2_cur_goroutine_info(uint64_t* out_gid, uint64_t* out_creator_gid, uintptr_t* out_creator_pcs3) {
+    if (out_gid) *out_gid = 1;
+    if (out_creator_gid) *out_creator_gid = 0;
+    if (out_creator_pcs3) { out_creator_pcs3[0] = 0; out_creator_pcs3[1] = 0; out_creator_pcs3[2] = 0; }
+}
+int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
+    (void)out; (void)cap;
+    return 0;
+}
 
 typedef int32_t (*llgo2_resume_fn)(void* frame);
 
@@ -126,6 +144,10 @@ void __llgo2_coro_spawn(void* resume_fn, void* frame) {
 }
 
 void __llgo2_coro_requeue_self(void) {
+    if (g_cur_coro) rq_push(g_cur_coro);
+}
+
+void __llgo2_coro_select_park(void) {
     if (g_cur_coro) rq_push(g_cur_coro);
 }
 
@@ -255,10 +277,15 @@ void __llgo2_panic_wrap(void) {
     __builtin_trap();
 }
 
+void __llgo2_panic_shift(void) {
+    __builtin_trap();
+}
+
 void __llgo2_panic_type_assert(const char* iface_name, const void* actual_rt_raw, const char* target_name,
-                               const char** req_names, const int64_t* req_lens, int64_t num_req) {
+                               const char** req_names, const int64_t* req_lens, int64_t num_req,
+                               const void* target_rt_raw) {
     (void)iface_name; (void)actual_rt_raw; (void)target_name;
-    (void)req_names; (void)req_lens; (void)num_req;
+    (void)req_names; (void)req_lens; (void)num_req; (void)target_rt_raw;
     __builtin_trap();
 }
 
@@ -266,3 +293,29 @@ void __llgo2_recover_deferred(void* out, void* defer_rec_fp) {
     (void)defer_rec_fp;
     if (out) mem_zero(out, 16);
 }
+
+void __llgo2_mprof_set_rate_ptr(void* ptr) { (void)ptr; }
+int64_t __llgo2_mprof_read(void* out_raw, int64_t cap, bool inuse_zero) {
+    (void)out_raw; (void)cap; (void)inuse_zero;
+    return 0;
+}
+bool __llgo2_gc_is_heap_ptr(void* p) { return p != (void*)0; }
+void __llgo2_sema_acquire_durable(uint32_t* addr) { (void)addr; }
+void* __llgo2_synctest_cur_bubble(void) { return (void*)0; }
+void* __llgo2_synctest_set_bubble(void* bp) { (void)bp; return (void*)0; }
+void* __llgo2_synctest_bubble_new(void) { return (void*)0; }
+void __llgo2_synctest_bubble_free(void* bp) { (void)bp; }
+int64_t __llgo2_synctest_now(void* bp) { (void)bp; return 0; }
+void __llgo2_synctest_advance_now(void* bp, int64_t next_ns) { (void)bp; (void)next_ns; }
+void __llgo2_synctest_mark_root_done(void* bp) { (void)bp; }
+int32_t __llgo2_synctest_root_done(void* bp) { (void)bp; return 1; }
+int64_t __llgo2_synctest_total(void* bp) { (void)bp; return 0; }
+int64_t __llgo2_synctest_running(void* bp) { (void)bp; return 0; }
+void __llgo2_synctest_acquire(void* bp) { (void)bp; }
+void __llgo2_synctest_release(void* bp) { (void)bp; }
+int32_t __llgo2_synctest_wait_idle(void* bp) { (void)bp; return 0; }
+int32_t __llgo2_synctest_wait(void* bp) { (void)bp; return 0; }
+int32_t __llgo2_synctest_try_wake_waiter(void* bp) { (void)bp; return 0; }
+void __llgo2_synctest_sleep(void* bp, int64_t ns) { (void)bp; (void)ns; }
+int64_t __llgo2_synctest_next_sleep(void* bp) { (void)bp; return 0; }
+int32_t __llgo2_synctest_fire_sleeps(void* bp, int64_t now) { (void)bp; (void)now; return 0; }

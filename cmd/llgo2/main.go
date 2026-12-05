@@ -24,6 +24,10 @@ func main() {
 		os.Exit(2)
 	}
 	sub := os.Args[1]
+	if sub == "tool" && len(os.Args) >= 3 && os.Args[2] == "compile" {
+		runToolCompile(os.Args[3:])
+		return
+	}
 	fs := flag.NewFlagSet(sub, flag.ExitOnError)
 	outPath := fs.String("o", "", "output executable path")
 	goVer := fs.String("gover", "go1.26", "Go language version (go1.20-go1.28)")
@@ -32,7 +36,7 @@ func main() {
 	namedTarget := fs.String("target", "", "named target profile (e.g. wasi, esp32c3, cortex-m4)")
 	backendFlag := fs.String("backend", "auto", "codegen backend: auto, llvm, tier0")
 	tagsFlag := fs.String("tags", "", "comma- or space-separated list of additional build tags")
-	_ = fs.String("gcflags", "", "accepted for go CLI compatibility")
+	gcFlagsFlag := fs.String("gcflags", "", "accepted for go CLI compatibility")
 	_ = fs.String("ldflags", "", "accepted for go CLI compatibility")
 	_ = fs.Bool("trimpath", false, "accepted for go CLI compatibility")
 	var testC *bool
@@ -80,6 +84,7 @@ func main() {
 	be := router.New(mode, primary, "llvm-22")
 	defer be.Close()
 
+	floatToUint32Sat := strings.Contains(*gcFlagsFlag, "converthash=qy")
 	rtPath := findRuntimeC()
 	if sub == "test" {
 		cacheDir := resolveCacheDir()
@@ -107,7 +112,7 @@ func main() {
 			GOROOT:      runtime.GOROOT(),
 			Target:      spec,
 			Backend:     be,
-			Opts:        backend.Options{OptLevel: opt, EmitObject: true, DebugInfo: *debugFlag},
+			Opts:        backend.Options{OptLevel: opt, EmitObject: true, DebugInfo: *debugFlag, FloatToUint32Sat: floatToUint32Sat},
 			CacheDir:    cacheDir,
 			RuntimeC:    rtPath,
 			Args:        testArgs,
@@ -125,7 +130,7 @@ func main() {
 	}
 	if sub != "ir" {
 		if st, err := os.Stat(srcArg); err == nil && st.IsDir() {
-			runModuleCmd(sub, srcArg, nil, *outPath, spec, be, opt, *debugFlag, rtPath, fs.Args()[1:])
+			runModuleCmd(sub, srcArg, nil, *outPath, spec, be, opt, *debugFlag, floatToUint32Sat, rtPath, fs.Args()[1:])
 			return
 		}
 		if strings.HasSuffix(srcArg, ".go") {
@@ -141,7 +146,7 @@ func main() {
 				progArgs = args[i:]
 			}
 			dir := filepath.Dir(goFiles[0])
-			runModuleCmd(sub, dir, goFiles, *outPath, spec, be, opt, *debugFlag, rtPath, progArgs)
+			runModuleCmd(sub, dir, goFiles, *outPath, spec, be, opt, *debugFlag, floatToUint32Sat, rtPath, progArgs)
 			return
 		}
 	}
@@ -158,10 +163,11 @@ func main() {
 		Backend:   be,
 		RuntimeC:  rtPath,
 		Opts: backend.Options{
-			OptLevel:   opt,
-			EmitIR:     sub == "ir",
-			EmitObject: sub != "ir",
-			DebugInfo:  *debugFlag,
+			OptLevel:         opt,
+			EmitIR:           sub == "ir",
+			EmitObject:       sub != "ir",
+			DebugInfo:        *debugFlag,
+			FloatToUint32Sat: floatToUint32Sat,
 		},
 	}
 
@@ -250,7 +256,7 @@ func resolveCacheDir() string {
 	return ""
 }
 
-func runModuleCmd(sub, dir string, goFiles []string, outPath string, spec *target.Spec, be backend.Backend, opt backend.OptLevel, debugInfo bool, rtPath string, progArgs []string) {
+func runModuleCmd(sub, dir string, goFiles []string, outPath string, spec *target.Spec, be backend.Backend, opt backend.OptLevel, debugInfo, floatToUint32Sat bool, rtPath string, progArgs []string) {
 	cacheDir := resolveCacheDir()
 	var binPath string
 	if sub == "run" {
@@ -273,7 +279,7 @@ func runModuleCmd(sub, dir string, goFiles []string, outPath string, spec *targe
 		GOROOT:     runtime.GOROOT(),
 		Target:     spec,
 		Backend:    be,
-		Opts:       backend.Options{OptLevel: opt, EmitObject: true, DebugInfo: debugInfo},
+		Opts:       backend.Options{OptLevel: opt, EmitObject: true, DebugInfo: debugInfo, FloatToUint32Sat: floatToUint32Sat},
 		CacheDir:   cacheDir,
 		RuntimeC:   rtPath,
 		OutputPath: binPath,

@@ -27,6 +27,11 @@ int llgo2_compile_ll(llgo2_session* sess,
         return -1;
     }
     llgo2::session_set_module_layout(sess, *mod, sess->triple);
+    for (auto& fn : *mod) {
+        if (!fn.isDeclaration()) {
+            fn.addFnAttr("frame-pointer", "non-leaf");
+        }
+    }
     return llgo2::optimize_and_emit(sess, *mod, sess->triple, opts, out, false, err_out);
 }
 

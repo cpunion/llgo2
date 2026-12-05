@@ -58,6 +58,11 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 			fptr := mb.fn.Emit(mb.curBlock, OpFieldAddr, structTid, int64(e.FieldIdx), "", 0, e.Line, ptr)
 			return mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", 0, e.Line, fptr, mb.curMem)
 		}
+		if mb.isAddressableLValue(base) {
+			basePtr := mb.lowerAddr(base)
+			fptr := mb.fn.Emit(mb.curBlock, OpFieldAddr, base.Type, int64(e.FieldIdx), "", 0, e.Line, basePtr)
+			return mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", 0, e.Line, fptr, mb.curMem)
+		}
 		val := mb.lowerExpr(base)
 		return mb.fn.Emit(mb.curBlock, OpFieldExtract, e.Type, int64(e.FieldIdx), "", 0, e.Line, val)
 	case hir.ExprComposite:
@@ -118,9 +123,11 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 			mb.curMem = slot
 			for i := range e.Args {
 				fidx := int64(e.FieldInits[i])
-				fptr := mb.fn.Emit(mb.curBlock, OpFieldAddr, e.Type, fidx, "", 0, e.Line, slot)
 				fval := mb.lowerExpr(&e.Args[i])
-				mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, fptr, fval, mb.curMem)
+				if fidx >= 0 {
+					fptr := mb.fn.Emit(mb.curBlock, OpFieldAddr, e.Type, fidx, "", 0, e.Line, slot)
+					mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, fptr, fval, mb.curMem)
+				}
 			}
 			return mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", 0, e.Line, slot, mb.curMem)
 		}
@@ -309,16 +316,30 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 			if envSz <= 0 {
 				envSz = int64(len(e.Args)+1) * 8
 			}
-			envPtr = mb.fn.Emit(mb.curBlock, OpHeapAlloc, envStructTid, envSz, ".env", FlagEscapes, e.Line, mb.curMem)
+			envPtr = mb.fn.Emit(mb.curBlock, OpHeapAlloc, envStructTid, envSz, ".env", 0, e.Line, mb.curMem)
 			mb.curMem = envPtr
-			for i := range e.Args {
-				// Field 0 is .fn (populated by OpMakeClosure); captures start at field 1.
-				fptr := mb.fn.Emit(mb.curBlock, OpFieldAddr, envStructTid, int64(i+1), "", 0, e.Line, envPtr)
-				cv := mb.lowerExpr(&e.Args[i])
-				if e.BoolVal && i == 0 && mb.typeKind(e.Args[i].Type) == hir.TypeInterface {
-					mb.fn.Emit(mb.curBlock, OpNilCheck, 0, 0, "", 0, e.Line, cv)
+			if len(e.Args) >= 2 && e.Args[0].Kind == hir.ExprAddr && len(e.Args[0].Args) == 1 && mb.hasDeferredAddrNilCheck(&e.Args[0].Args[0]) {
+				// Defer closure capturing a pointer-method receiver + arguments:
+				// evaluate receiver base before args, then args, then finish receiver nil-check.
+				baseVal, steps := mb.evalAddrBase(&e.Args[0].Args[0])
+				for i := 1; i < len(e.Args); i++ {
+					fptr := mb.fn.Emit(mb.curBlock, OpFieldAddr, envStructTid, int64(i+1), "", 0, e.Line, envPtr)
+					cv := mb.lowerExpr(&e.Args[i])
+					mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, fptr, cv, mb.curMem)
 				}
-				mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, fptr, cv, mb.curMem)
+				recvAddr := mb.finishDeferredAddr(baseVal, steps)
+				fptr0 := mb.fn.Emit(mb.curBlock, OpFieldAddr, envStructTid, 1, "", 0, e.Line, envPtr)
+				mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, fptr0, recvAddr, mb.curMem)
+			} else {
+				for i := range e.Args {
+					// Field 0 is .fn (populated by OpMakeClosure); captures start at field 1.
+					fptr := mb.fn.Emit(mb.curBlock, OpFieldAddr, envStructTid, int64(i+1), "", 0, e.Line, envPtr)
+					cv := mb.lowerExpr(&e.Args[i])
+					if e.BoolVal && i == 0 && mb.typeKind(e.Args[i].Type) == hir.TypeInterface {
+						mb.fn.Emit(mb.curBlock, OpNilCheck, 0, 0, "", 0, e.Line, cv)
+					}
+					mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, fptr, cv, mb.curMem)
+				}
 			}
 		} else {
 			envPtr = mb.fn.Emit(mb.curBlock, OpConstNil, 0, 0, "", 0, e.Line)
@@ -568,8 +589,17 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		}
 	case hir.ExprCall, hir.ExprForeignCall, hir.ExprBuiltin, hir.ExprExtCall:
 		args := make([]ValueID, 0, len(e.Args)+1)
-		for i := range e.Args {
-			args = mb.appendCallArg(args, &e.Args[i], e.Line)
+		if len(e.Args) >= 2 && e.Args[0].Kind == hir.ExprAddr && len(e.Args[0].Args) == 1 && mb.hasDeferredAddrNilCheck(&e.Args[0].Args[0]) {
+			baseVal, steps := mb.evalAddrBase(&e.Args[0].Args[0])
+			args = append(args, 0)
+			for i := 1; i < len(e.Args); i++ {
+				args = mb.appendCallArg(args, &e.Args[i], e.Line)
+			}
+			args[0] = mb.finishDeferredAddr(baseVal, steps)
+		} else {
+			for i := range e.Args {
+				args = mb.appendCallArg(args, &e.Args[i], e.Line)
+			}
 		}
 		args = append(args, mb.curMem)
 
@@ -688,8 +718,17 @@ func (mb *mirBuilder) lowerGoStmt(call *hir.Expr, line uint32) {
 	switch call.Kind {
 	case hir.ExprCall, hir.ExprExtCall:
 		args := make([]ValueID, 0, len(call.Args)+1)
-		for i := range call.Args {
-			args = append(args, mb.lowerExpr(&call.Args[i]))
+		if len(call.Args) >= 2 && call.Args[0].Kind == hir.ExprAddr && len(call.Args[0].Args) == 1 && mb.hasDeferredAddrNilCheck(&call.Args[0].Args[0]) {
+			baseVal, steps := mb.evalAddrBase(&call.Args[0].Args[0])
+			args = append(args, 0)
+			for i := 1; i < len(call.Args); i++ {
+				args = append(args, mb.lowerExpr(&call.Args[i]))
+			}
+			args[0] = mb.finishDeferredAddr(baseVal, steps)
+		} else {
+			for i := range call.Args {
+				args = append(args, mb.lowerExpr(&call.Args[i]))
+			}
 		}
 		args = append(args, mb.curMem)
 		var sym string

@@ -152,11 +152,12 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 	defer b.releaseSession(sess)
 
 	copts := C.llgo2_compile_opts{
-		opt_level:    C.uint8_t(opts.OptLevel),
-		emit_object:  boolU8(opts.EmitObject),
-		emit_ir:      boolU8(opts.EmitIR),
-		emit_bitcode: boolU8(opts.EmitBitcode),
-		debug_info:   boolU8(opts.DebugInfo),
+		opt_level:           C.uint8_t(opts.OptLevel),
+		emit_object:         boolU8(opts.EmitObject),
+		emit_ir:             boolU8(opts.EmitIR),
+		emit_bitcode:        boolU8(opts.EmitBitcode),
+		debug_info:          boolU8(opts.DebugInfo),
+		float_to_uint32_sat: boolU8(opts.FloatToUint32Sat),
 	}
 	var cres C.llgo2_compile_result
 	var cErr *C.char
@@ -222,11 +223,12 @@ func (b *Backend) CompileLL(llText string, opts backend.Options) (*backend.Resul
 	defer b.releaseSession(sess)
 
 	copts := C.llgo2_compile_opts{
-		opt_level:    C.uint8_t(opts.OptLevel),
-		emit_object:  boolU8(opts.EmitObject),
-		emit_ir:      boolU8(opts.EmitIR),
-		emit_bitcode: boolU8(opts.EmitBitcode),
-		debug_info:   boolU8(opts.DebugInfo),
+		opt_level:           C.uint8_t(opts.OptLevel),
+		emit_object:         boolU8(opts.EmitObject),
+		emit_ir:             boolU8(opts.EmitIR),
+		emit_bitcode:        boolU8(opts.EmitBitcode),
+		debug_info:          boolU8(opts.DebugInfo),
+		float_to_uint32_sat: boolU8(opts.FloatToUint32Sat),
 	}
 	var cres C.llgo2_compile_result
 	var cErr *C.char

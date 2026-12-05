@@ -414,6 +414,7 @@ struct WireBlock {
 
 struct WireFunc {
     std::string name;
+    uint32_t line = 0;
     std::vector<WireValue> values;
     std::vector<uint32_t> args;
     std::vector<WireBlock> blocks;
@@ -443,6 +444,7 @@ struct UnitLowering {
     uint32_t rtype_seq = 0;
     std::unordered_map<llvm::Constant*, llvm::Constant*> ptr_elem_by_rtype;
     std::vector<std::pair<llvm::Constant*, llvm::Constant*>> ptr_rtype_regs;
+    std::vector<llvm::Constant*> typelink_regs;
     std::vector<std::pair<llvm::Constant*, llvm::Constant*>> typeoff_regs;
     std::vector<RTypeMethodsReg> method_rtype_regs;
     std::vector<llvm::Constant*> vtables;

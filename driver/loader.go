@@ -567,7 +567,7 @@ func (l *Loader) LoadGraph(entryRel string) ([]*PackageFiles, error) {
 			}
 		}
 		if hasStd {
-			rtPkg := llgo2RuntimePackage(l.Target, l.Mod.GoVersion, l.GOROOT)
+			rtPkg := llgo2RuntimePackage(l.Target, l.stdGoVersion(), l.GOROOT)
 			loaded["runtime"] = rtPkg
 			order = append([]*PackageFiles{rtPkg}, order...)
 		}
@@ -628,10 +628,10 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 		return pf, nil
 	}
 	if impPath == "runtime" {
-		return llgo2RuntimePackage(l.Target, l.Mod.GoVersion, l.GOROOT), nil
+		return llgo2RuntimePackage(l.Target, l.stdGoVersion(), l.GOROOT), nil
 	}
 	if impPath == "runtime/cgo" {
-		return llgo2RuntimeCgoPackage(l.Mod.GoVersion), nil
+		return llgo2RuntimeCgoPackage(l.stdGoVersion()), nil
 	}
 	if impPath == "internal/runtime/maps" {
 		return llgo2InternalRuntimeMapsPackage(l.stdGoVersion()), nil

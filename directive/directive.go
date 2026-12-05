@@ -232,6 +232,11 @@ func ParseLine(raw string, line, col uint32) (RawDirective, bool, error) {
 		name, args = body[:idx], strings.TrimSpace(body[idx+1:])
 	}
 	fullName := namespace + name
+	// Go compiler flag directives (//go:noinline, //go:nosplit, etc.) ignore trailing
+	// comments like `//go:noinline // ERROR ...`.
+	if strings.HasPrefix(args, "//") {
+		args = ""
+	}
 	d := RawDirective{
 		Name: fullName,
 		Args: args,

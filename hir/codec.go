@@ -60,6 +60,10 @@ func Encode(p *Package) ([]byte, error) {
 	for _, s := range p.Strings {
 		writeStr(&sec0, s)
 	}
+	writeUvarint(&sec0, uint64(len(p.Files)))
+	for _, f := range p.Files {
+		writeUvarint(&sec0, uint64(f))
+	}
 
 	// Sec 1: Type table + Globals + External decls.
 	var sec1 bytes.Buffer
@@ -171,6 +175,7 @@ func Encode(p *Package) ([]byte, error) {
 		sec2.WriteByte(byte(fn.LinkNamespace))
 		writeUvarint(&sec2, uint64(fn.LinkSymbol))
 		writeUvarint(&sec2, uint64(fn.BuiltinOp))
+		writeUvarint(&sec2, uint64(fn.Line))
 		writeUvarint(&sec2, uint64(offsets[i]))
 		writeUvarint(&sec2, uint64(lengths[i]))
 	}
@@ -259,6 +264,13 @@ func Open(data []byte) (*Reader, error) {
 	pkg.Strings = make([]string, nStr)
 	for i := 0; i < nStr; i++ {
 		pkg.Strings[i] = r0.readStr()
+	}
+	nFiles := int(r0.readUvarint())
+	if nFiles > 0 {
+		pkg.Files = make([]StrID, nFiles)
+		for i := 0; i < nFiles; i++ {
+			pkg.Files[i] = StrID(r0.readUvarint())
+		}
 	}
 	if r0.err != nil {
 		return nil, fmt.Errorf("hir: decode sec0: %w", r0.err)
@@ -422,6 +434,7 @@ func Open(data []byte) (*Reader, error) {
 		fn.LinkNamespace = directive.LinkNamespace(r2.readByte())
 		fn.LinkSymbol = StrID(r2.readUvarint())
 		fn.BuiltinOp = directive.BuiltinOp(r2.readUvarint())
+		fn.Line = uint32(r2.readUvarint())
 		fn.BodyOffset = uint32(r2.readUvarint())
 		fn.BodyLen = uint32(r2.readUvarint())
 		pkg.Funcs[i] = fn

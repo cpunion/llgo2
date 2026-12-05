@@ -31,6 +31,18 @@ type rtAbiType struct {
 	PtrToThis   int32
 }
 
+type rtAbiPtrType struct {
+	rtAbiType
+	Elem unsafe.Pointer
+}
+
+type rtAbiFuncType struct {
+	rtAbiType
+	InCount  uint16
+	OutCount uint16
+	_pad     uint32
+}
+
 type rtAbiInterfaceType struct {
 	rtAbiType
 	PkgPath *byte
@@ -93,13 +105,83 @@ func reflectliteMaplen(p unsafe.Pointer) int {
 	return int(rtMapLen(p))
 }
 
+func rtAllocTyped(elemT unsafe.Pointer, n int64) unsafe.Pointer {
+	if n <= 0 {
+		n = 1
+	}
+	esz := rtTypeSize(elemT)
+	total := esz * n
+	if total <= 0 {
+		total = 8
+	}
+	if elemT != nil && (*rtAbiType)(elemT).PtrBytes > 0 {
+		return rtAlloc(total, total, ^uint64(0))
+	}
+	return rtAlloc(total, 0, 0)
+}
+
+func rtBuildIfaceTab(concreteT, ifaceT unsafe.Pointer, allowPartial bool) (unsafe.Pointer, bool) {
+	if concreteT == nil || ifaceT == nil {
+		return nil, false
+	}
+	it := (*rtAbiInterfaceType)(ifaceT)
+	if len(it.Methods) == 0 {
+		return concreteT, true
+	}
+	meta := (*rtRTypeMeta)(unsafe.Add(concreteT, -48))
+	hasMethods := meta.Magic == 0x4C4C474F32525459 && meta.Methods != nil && meta.NumMethods > 0
+	if !hasMethods && !allowPartial {
+		return nil, false
+	}
+	// Layout matches Go internal/abi.ITab: [Inter, Type, Hash, Fun[0], ...].
+	vtab := make([]unsafe.Pointer, 3+len(it.Methods))
+	vtab[0] = ifaceT
+	vtab[1] = concreteT
+	vtab[2] = unsafe.Pointer(uintptr((*rtAbiType)(concreteT).Hash))
+	allFound := hasMethods
+	if hasMethods {
+		rms := unsafe.Slice((*rtRMethod)(meta.Methods), meta.NumMethods)
+		ifacePkg := rtDecodeAbiName(unsafe.Pointer(it.PkgPath))
+		for i, im := range it.Methods {
+			np := rtReflectResolveOff(ifaceT, im.Name)
+			mname := rtDecodeAbiName(np)
+			wantName := mname
+			if len(mname) > 0 && !(mname[0] >= 'A' && mname[0] <= 'Z') && ifacePkg != "" {
+				wantName = ifacePkg + "." + mname
+			}
+			found := false
+			for j := int64(0); j < meta.NumMethods; j++ {
+				if rms[j].Name == nil || rms[j].NameLen <= 0 {
+					continue
+				}
+				rmFull := unsafe.String(rms[j].Name, rms[j].NameLen)
+				rmBase := rmFull
+				for k := 0; k < len(rmFull); k++ {
+					if rmFull[k] == '(' {
+						rmBase = rmFull[:k]
+						break
+					}
+				}
+				if rmBase == wantName || (ifacePkg == "" && rmBase == mname) {
+					vtab[3+i] = rms[j].Fn
+					found = true
+					break
+				}
+			}
+			if !found {
+				allFound = false
+				if !allowPartial {
+					return nil, false
+				}
+			}
+		}
+	}
+	return unsafe.Pointer(&vtab[0]), allFound
+}
+
 //go:linkname reflectliteUnsafeNew internal/reflectlite.unsafe_New
 func reflectliteUnsafeNew(t unsafe.Pointer) unsafe.Pointer {
-	sz := rtTypeSize(t)
-	if sz <= 0 {
-		sz = 8
-	}
-	return rtAlloc(sz, 0, 0)
+	return rtAllocTyped(t, 1)
 }
 
 // rtDecodeAbiName reads the name string from an abi.Name byte sequence:
@@ -156,46 +238,11 @@ func rtIfaceE2IImpl(t unsafe.Pointer, src any, dst unsafe.Pointer) {
 		*(*[2]unsafe.Pointer)(dst) = srcPair
 		return
 	}
-	it := (*rtAbiInterfaceType)(t)
-	if len(it.Methods) == 0 {
-		*(*[2]unsafe.Pointer)(dst) = srcPair
+	if tab, _ := rtBuildIfaceTab(srcPair[0], t, true); tab != nil {
+		*(*[2]unsafe.Pointer)(dst) = [2]unsafe.Pointer{tab, srcPair[1]}
 		return
 	}
-	// Build a runtime vtable [rtype, fn0, fn1, ...] from src's llgo2_rtype_meta.
-	meta := (*rtRTypeMeta)(unsafe.Add(srcPair[0], -48))
-	vtab := make([]unsafe.Pointer, 1+len(it.Methods))
-	vtab[0] = srcPair[0]
-	ifacePkg := rtDecodeAbiName(unsafe.Pointer(it.PkgPath))
-	if meta.Magic == 0x4C4C474F32525459 && meta.Methods != nil && meta.NumMethods > 0 {
-		rms := unsafe.Slice((*rtRMethod)(meta.Methods), meta.NumMethods)
-		for i, im := range it.Methods {
-			np := rtReflectResolveOff(t, im.Name)
-			mname := rtDecodeAbiName(np)
-			wantName := mname
-			if len(mname) > 0 && !(mname[0] >= 'A' && mname[0] <= 'Z') && ifacePkg != "" {
-				wantName = ifacePkg + "." + mname
-			}
-			for j := int64(0); j < meta.NumMethods; j++ {
-				if rms[j].Name == nil || rms[j].NameLen <= 0 {
-					continue
-				}
-				rmFull := unsafe.String(rms[j].Name, rms[j].NameLen)
-				// Match canonical "Name(params)(results)" or "pkg.name(params)(results)" key.
-				rmBase := rmFull
-				for k := 0; k < len(rmFull); k++ {
-					if rmFull[k] == '(' {
-						rmBase = rmFull[:k]
-						break
-					}
-				}
-				if rmBase == wantName || (ifacePkg == "" && rmBase == mname) {
-					vtab[1+i] = rms[j].Fn
-					break
-				}
-			}
-		}
-	}
-	*(*[2]unsafe.Pointer)(dst) = [2]unsafe.Pointer{unsafe.Pointer(&vtab[0]), srcPair[1]}
+	*(*[2]unsafe.Pointer)(dst) = srcPair
 }
 
 //go:linkname reflectliteIfaceE2I internal/reflectlite.ifaceE2I
@@ -216,20 +263,12 @@ func mapsRand() uint64 { return runtimeRand() }
 
 //go:linkname mapsNewobject internal/runtime/maps.newobject
 func mapsNewobject(t unsafe.Pointer) unsafe.Pointer {
-	sz := rtTypeSize(t)
-	if sz <= 0 {
-		sz = 8
-	}
-	return rtAlloc(sz, 0, 0)
+	return rtAllocTyped(t, 1)
 }
 
 //go:linkname mapsNewarray internal/runtime/maps.newarray
 func mapsNewarray(t unsafe.Pointer, n int) unsafe.Pointer {
-	sz := rtTypeSize(t) * int64(n)
-	if sz <= 0 {
-		sz = 8
-	}
-	return rtAlloc(sz, 0, 0)
+	return rtAllocTyped(t, int64(n))
 }
 
 //go:linkname mapsTypedmemmove internal/runtime/maps.typedmemmove
@@ -265,9 +304,80 @@ func reflectAddReflectOff(ptr unsafe.Pointer) int32 {
 	return rtReflectAddOff(ptr)
 }
 
+func rtAbiTypeString(rt unsafe.Pointer) string {
+	if rt == nil {
+		return ""
+	}
+	t := (*rtAbiType)(rt)
+	s := rtDecodeAbiName(rtReflectResolveOff(rt, t.Str))
+	if t.TFlag&2 != 0 && len(s) > 0 { // abi.TFlagExtraStar
+		return s[1:]
+	}
+	return s
+}
+
+var (
+	rtTypelinksMu      unsafe.Pointer
+	rtTypelinksLockVal int
+	rtTypelinksCachedN int64
+	rtTypelinksCache   []unsafe.Pointer
+)
+
 //go:linkname reflectCompiledTypelinks reflect.compiledTypelinks
 func reflectCompiledTypelinks() ([]unsafe.Pointer, [][]unsafe.Pointer) {
-	return nil, nil
+	n := rtTypelinksCount()
+	if n <= 0 {
+		return nil, nil
+	}
+	for !rtAtomicCASPtr(&rtTypelinksMu, nil, unsafe.Pointer(&rtTypelinksLockVal)) {
+		rtGosched()
+	}
+	if rtTypelinksCachedN == n && len(rtTypelinksCache) == int(n) {
+		out := rtTypelinksCache
+		rtAtomicStorePtr(&rtTypelinksMu, nil)
+		return out, nil
+	}
+	out := make([]unsafe.Pointer, 0, int(n))
+	keys := make([]string, 0, int(n))
+	for i := int64(0); i < n; i++ {
+		if p := rtTypelinksGet(i); p != nil {
+			out = append(out, p)
+			keys = append(keys, rtAbiTypeString(p))
+		}
+	}
+	// Heapsort out+keys in ascending lexicographical order by type string
+	// (required by reflect.typesByString binary search).
+	m := len(out)
+	siftDown := func(lo, hi int) {
+		root := lo
+		for {
+			child := 2*root + 1
+			if child >= hi {
+				break
+			}
+			if child+1 < hi && keys[child] < keys[child+1] {
+				child++
+			}
+			if !(keys[root] < keys[child]) {
+				break
+			}
+			out[root], out[child] = out[child], out[root]
+			keys[root], keys[child] = keys[child], keys[root]
+			root = child
+		}
+	}
+	for i := (m - 1) / 2; i >= 0; i-- {
+		siftDown(i, m)
+	}
+	for i := m - 1; i > 0; i-- {
+		out[0], out[i] = out[i], out[0]
+		keys[0], keys[i] = keys[i], keys[0]
+		siftDown(0, i)
+	}
+	rtTypelinksCachedN = n
+	rtTypelinksCache = out
+	rtAtomicStorePtr(&rtTypelinksMu, nil)
+	return out, nil
 }
 
 //go:linkname reflectAdjustAIXGCData reflect.adjustAIXGCDataForRuntime
@@ -275,20 +385,12 @@ func reflectAdjustAIXGCData(p *byte) *byte { return p }
 
 //go:linkname reflectUnsafeNew reflect.unsafe_New
 func reflectUnsafeNew(t unsafe.Pointer) unsafe.Pointer {
-	sz := rtTypeSize(t)
-	if sz <= 0 {
-		sz = 8
-	}
-	return rtAlloc(sz, 0, 0)
+	return rtAllocTyped(t, 1)
 }
 
 //go:linkname reflectUnsafeNewArray reflect.unsafe_NewArray
 func reflectUnsafeNewArray(t unsafe.Pointer, n int) unsafe.Pointer {
-	sz := rtTypeSize(t) * int64(n)
-	if sz <= 0 {
-		sz = 8
-	}
-	return rtAlloc(sz, 0, 0)
+	return rtAllocTyped(t, int64(n))
 }
 
 //go:linkname reflectMemmove reflect.memmove
@@ -339,11 +441,7 @@ func reflectGrowslice(elemT unsafe.Pointer, old rtSliceHdr, num int) rtSliceHdr 
 	if ncap < 4 {
 		ncap = 4
 	}
-	byteSz := esz * int64(ncap)
-	if byteSz <= 0 {
-		byteSz = 8
-	}
-	nd := rtAlloc(byteSz, 0, 0)
+	nd := rtAllocTyped(elemT, int64(ncap))
 	if old.Len > 0 && old.Data != nil && esz > 0 {
 		rtMemmove(nd, old.Data, esz*int64(old.Len), false)
 	}
@@ -386,8 +484,8 @@ func rtMapKeyKind(keyT unsafe.Pointer) int64 {
 	if k == 24 { // abi.String (immutable Go string)
 		return 1
 	}
-	// Struct=25, Array=17, Interface=20, Complex64=15, Complex128=16
-	if k == 25 || k == 17 || k == 20 || k == 15 || k == 16 {
+	// Float32=13, Float64=14, Complex64=15, Complex128=16, Array=17, Interface=20, Struct=25
+	if k == 13 || k == 14 || k == 15 || k == 16 || k == 17 || k == 20 || k == 25 {
 		return 2
 	}
 	return 0
@@ -414,7 +512,11 @@ func reflectMakemap(t unsafe.Pointer, cap int) unsafe.Pointer {
 	if valSz <= 0 {
 		valSz = 8
 	}
-	return rtMapMake(rtMapKeyKind(mt.Key), valSz)
+	kk := rtMapKeyKind(mt.Key)
+	if kk == 2 {
+		return rtMapMakeRType(mt.Key, valSz)
+	}
+	return rtMapMake(kk, valSz)
 }
 
 //go:linkname reflectMapaccess reflect.mapaccess

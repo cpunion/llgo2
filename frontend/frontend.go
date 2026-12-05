@@ -27,12 +27,13 @@ type SourceFile struct {
 
 // Config configures single-pass parsing and type checking for one package.
 type Config struct {
-	PkgPath                  string
-	PkgDir                   string // Optional filesystem directory (used to resolve //go:embed)
-	GoVersion                string // e.g. "go1.20", "go1.22", "go1.24", "go1.26", "go1.28"
-	Target                   *target.Spec
-	Importer                 types2.Importer
-	DisableUnusedImportCheck bool // Used when loading body-stripped API stubs from exportcache
+	PkgPath                   string
+	PkgDir                    string // Optional filesystem directory (used to resolve //go:embed)
+	GoVersion                 string // e.g. "go1.20", "go1.22", "go1.24", "go1.26", "go1.28"
+	Target                    *target.Spec
+	Importer                  types2.Importer
+	DisableUnusedImportCheck  bool // Used when loading body-stripped API stubs from exportcache
+	ContinueAfterSyntaxErrors bool // Used by `llgo2 tool compile` errorcheck to also report types2 errors
 }
 
 // CheckedPackage is the complete output of the single-pass frontend.
@@ -74,7 +75,14 @@ func ParseAndCheck(cfg Config, sources []SourceFile) (*CheckedPackage, error) {
 			files = append(files, f)
 		}
 	}
-	if bag.HasErrors() {
+	hasHardSyntaxErr := false
+	for _, d := range bag.Items {
+		if d.Severity == diag.SeverityError && strings.HasPrefix(d.Message, "syntax error") {
+			hasHardSyntaxErr = true
+			break
+		}
+	}
+	if bag.HasErrors() && (!cfg.ContinueAfterSyntaxErrors || hasHardSyntaxErr || len(files) == 0) {
 		return &CheckedPackage{Files: files, Meta: fm, Layout: lay, Target: cfg.Target, GoVersion: cfg.GoVersion, Diags: bag}, bag
 	}
 
@@ -417,8 +425,8 @@ func spanFromPos(pos syntax.Pos) diag.Span {
 	}
 	return diag.Span{
 		File:      pos.RelFilename(),
-		StartLine: uint32(pos.Line()),
-		StartCol:  uint32(pos.Col()),
+		StartLine: uint32(pos.RelLine()),
+		StartCol:  uint32(pos.RelCol()),
 	}
 }
 

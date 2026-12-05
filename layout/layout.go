@@ -7,6 +7,7 @@
 package layout
 
 import (
+	"math"
 	"sync"
 
 	"github.com/xgo-dev/llgo2/directive"
@@ -163,16 +164,23 @@ func (c *Context) compute(T types2.Type) *TypeLayout {
 		if n == 0 || elem.Size == 0 {
 			return &TypeLayout{Size: 0, Align: elem.Align}
 		}
+		if n < 0 || elem.Size < 0 || elem.Size > math.MaxInt64/n {
+			return &TypeLayout{Size: -1, Align: elem.Align}
+		}
 		total := n * elem.Size
 		if !elem.HasPointers {
 			return &TypeLayout{Size: total, Align: elem.Align}
 		}
 		ptrBytes := (n-1)*elem.Size + elem.PtrBytes
+		var bm []byte
+		if ptrBytes <= (1 << 24) {
+			bm = c.buildArrayBitmap(n, elem, ptrBytes)
+		}
 		return &TypeLayout{
 			Size:        total,
 			Align:       elem.Align,
 			PtrBytes:    ptrBytes,
-			PtrBitmap:   c.buildArrayBitmap(n, elem, ptrBytes),
+			PtrBitmap:   bm,
 			HasPointers: true,
 		}
 
@@ -261,18 +269,36 @@ func (c *Context) layoutFields(fields []*types2.Var, hostLayout, legacyC bool) (
 	offsets = make([]int64, n)
 	align = 1
 	var off int64
+	overflow := false
 	for i, f := range fields {
 		ft := f.Type()
 		fSize, fAlign, fHasPtr := c.fieldMetrics(ft, legacyC)
 		if fAlign > align {
 			align = fAlign
 		}
+		if overflow || fSize < 0 {
+			overflow = true
+			offsets[i] = -1
+			continue
+		}
+		if fAlign > 1 && off > math.MaxInt64-(fAlign-1) {
+			overflow = true
+			offsets[i] = -1
+			continue
+		}
 		off = alignUp(off, fAlign)
 		offsets[i] = off
+		if fSize > math.MaxInt64-off {
+			overflow = true
+			continue
+		}
 		off += fSize
 		if fHasPtr {
 			hasPtrs = true
 		}
+	}
+	if overflow {
+		return offsets, -1, align, hasPtrs
 	}
 	// Go spec & LLGo contract: a non-empty struct ending in a zero-sized field
 	// gets 1 byte of protective trailing padding before final struct alignment
@@ -280,8 +306,14 @@ func (c *Context) layoutFields(fields []*types2.Var, hostLayout, legacyC bool) (
 	if off > 0 {
 		lastSize, _, _ := c.fieldMetrics(fields[n-1].Type(), legacyC)
 		if lastSize == 0 {
+			if off == math.MaxInt64 {
+				return offsets, -1, align, hasPtrs
+			}
 			off++
 		}
+	}
+	if align > 1 && off > math.MaxInt64-(align-1) {
+		return offsets, -1, align, hasPtrs
 	}
 	size = alignUp(off, align)
 	return offsets, size, align, hasPtrs

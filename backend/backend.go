@@ -74,6 +74,7 @@ type Unit struct {
 	Target          *target.Spec
 	Types           []hir.TypeDesc
 	Strings         []string     // Package string table (indexed by hir.StrID) for RTTI names/tags
+	Files           []string     // Deduplicated source/directive filenames (1-based index in Line>>20)
 	TypeGC          []TypeGCInfo // Parallel to Types: exact ptrdata + 64-word bitmap
 	Globals         []GlobalDecl
 	Decls           []FuncDecl
@@ -92,6 +93,7 @@ type Options struct {
 	EmitBitcode      bool
 	DebugInfo        bool
 	FunctionSections bool
+	FloatToUint32Sat bool // -gcflags=-d=converthash=qy: saturate float->uint32 (fcvtzu) instead of int64 trunc
 }
 
 // Result holds the in-memory outputs of compiling one Unit.

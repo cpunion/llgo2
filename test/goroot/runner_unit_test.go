@@ -327,20 +327,41 @@ func TestRepositoryExpectationsAreSeparated(t *testing.T) {
 	}
 }
 
-func TestStackIsGloballyNotApplicable(t *testing.T) {
+func TestStackAndClearedCasesAreApplicable(t *testing.T) {
 	repo := repoRoot(t)
 	cfg := loadNotApplicableConfig(t, repo, filepath.Join("test", "goroot", "notapplicable.yaml"))
-	tc := testCase{RelPath: "stack.go", Directive: "run"}
+	cases := []testCase{
+		{RelPath: "stack.go", Directive: "run"},
+		{RelPath: "deferfin.go", Directive: "run"},
+		{RelPath: "finprofiled.go", Directive: "run"},
+		{RelPath: "fixedbugs/issue5493.go", Directive: "run"},
+		{RelPath: "fixedbugs/issue24491b.go", Directive: "run"},
+		{RelPath: "fixedbugs/issue29362.go", Directive: "run"},
+		{RelPath: "fixedbugs/issue45045.go", Directive: "run"},
+		{RelPath: "fixedbugs/issue54343.go", Directive: "run"},
+		{RelPath: "fixedbugs/issue75764.go", Directive: "run"},
+		{RelPath: "asmhdr.go", Directive: "buildrundir"},
+		{RelPath: "retjmp.go", Directive: "buildrundir"},
+		{RelPath: "typeparam/issue50993.go", Directive: "compile"},
+		{RelPath: "fixedbugs/issue26163.go", Directive: "compile"},
+		{RelPath: "fixedbugs/issue34966.go", Directive: "compile"},
+		{RelPath: "fixedbugs/issue56105.go", Directive: "compile"},
+		{RelPath: "fixedbugs/issue56141.go", Directive: "compile"},
+		{RelPath: "fixedbugs/issue58826.go", Directive: "compile"},
+		{RelPath: "fixedbugs/issue69825.go", Directive: "compile"},
+	}
 
-	for _, target := range []struct {
-		version  string
-		platform string
-	}{
-		{version: "go1.26.7", platform: "linux/amd64"},
-		{version: "go1.27.0", platform: "darwin/arm64"},
-	} {
-		if match, _ := cfg.Match(target.version, target.platform, tc); !match {
-			t.Errorf("stack.go did not match not-applicable for %s/%s", target.version, target.platform)
+	for _, tc := range cases {
+		for _, target := range []struct {
+			version  string
+			platform string
+		}{
+			{version: "go1.26.7", platform: "linux/amd64"},
+			{version: "go1.27.0", platform: "darwin/arm64"},
+		} {
+			if match, reason := cfg.Match(target.version, target.platform, tc); match {
+				t.Errorf("%s unexpectedly matched not-applicable for %s/%s: %s", tc.RelPath, target.version, target.platform, reason)
+			}
 		}
 	}
 }
@@ -366,16 +387,15 @@ func TestObservedNotApplicableCasesAreGlobal(t *testing.T) {
 	repo := repoRoot(t)
 	cfg := loadNotApplicableConfig(t, repo, filepath.Join("test", "goroot", "notapplicable.yaml"))
 	cases := []testCase{
-		{RelPath: "fixedbugs/issue5493.go", Directive: "run"},
-		{RelPath: "fixedbugs/issue75764.go", Directive: "run"},
-		{RelPath: "deferfin.go", Directive: "run"},
-		{RelPath: "finprofiled.go", Directive: "run"},
-		{RelPath: "fixedbugs/issue24491b.go", Directive: "run"},
-		{RelPath: "fixedbugs/issue29362.go", Directive: "run"},
-		{RelPath: "fixedbugs/issue45045.go", Directive: "run"},
-		{RelPath: "fixedbugs/issue54343.go", Directive: "run"},
+		{RelPath: "stackobj.go", Directive: "run"},
+		{RelPath: "stackobj3.go", Directive: "run"},
+		{RelPath: "fixedbugs/issue15277.go", Directive: "run"},
+		{RelPath: "fixedbugs/issue15281.go", Directive: "run"},
+		{RelPath: "fixedbugs/issue27518b.go", Directive: "run"},
+		{RelPath: "fixedbugs/issue32477.go", Directive: "run"},
+		{RelPath: "fixedbugs/issue46725.go", Directive: "run"},
+		{RelPath: "fixedbugs/issue57823.go", Directive: "run"},
 		{RelPath: "maymorestack.go", Directive: "run"},
-		{RelPath: "stack.go", Directive: "run"},
 		{RelPath: "nilptr5_wasm.go", Directive: "errorcheck"},
 		{RelPath: "wasmmemsize.go", Directive: "runindir"},
 	}
@@ -394,23 +414,6 @@ func TestObservedNotApplicableCasesAreGlobal(t *testing.T) {
 	}
 }
 
-func TestObservedFailuresHaveXFailClassifications(t *testing.T) {
-	repo := repoRoot(t)
-	cfg := loadXFailConfig(t, repo, filepath.Join("test", "goroot", "xfail.yaml"))
-	tests := []struct {
-		version  string
-		platform string
-		tc       testCase
-	}{
-		{version: "go1.27.0", platform: "linux/amd64", tc: testCase{RelPath: "heapsampling.go", Directive: "run"}},
-	}
-	for _, tt := range tests {
-		if match, _ := cfg.Match(tt.version, tt.platform, tt.tc); !match {
-			t.Errorf("%s did not match xfail for %s/%s", tt.tc.RelPath, tt.version, tt.platform)
-		}
-	}
-}
-
 func TestObservedPassesDoNotHaveXFailClassifications(t *testing.T) {
 	repo := repoRoot(t)
 	cfg := loadXFailConfig(t, repo, filepath.Join("test", "goroot", "xfail.yaml"))
@@ -419,6 +422,15 @@ func TestObservedPassesDoNotHaveXFailClassifications(t *testing.T) {
 		platform string
 		tc       testCase
 	}{
+		{version: "go1.27.0", platform: "linux/amd64", tc: testCase{RelPath: "heapsampling.go", Directive: "run"}},
+		{version: "go1.27.0", platform: "darwin/arm64", tc: testCase{RelPath: "heapsampling.go", Directive: "run"}},
+		{version: "go1.27.0", platform: "darwin/arm64", tc: testCase{RelPath: "bombad.go", Directive: "errorcheck"}},
+		{version: "go1.27.0", platform: "darwin/arm64", tc: testCase{RelPath: "fixedbugs/bug050.go", Directive: "errorcheck"}},
+		{version: "go1.27.0", platform: "darwin/arm64", tc: testCase{RelPath: "fixedbugs/issue4405.go", Directive: "errorcheck"}},
+		{version: "go1.27.0", platform: "darwin/arm64", tc: testCase{RelPath: "fixedbugs/issue4776.go", Directive: "errorcheck"}},
+		{version: "go1.27.0", platform: "darwin/arm64", tc: testCase{RelPath: "fixedbugs/issue13266.go", Directive: "errorcheck"}},
+		{version: "go1.26.7", platform: "darwin/arm64", tc: testCase{RelPath: "fixedbugs/issue20789.go", Directive: "errorcheck"}},
+		{version: "go1.27.0", platform: "windows-msvc/386", tc: testCase{RelPath: "gcgort.go", Directive: "run"}},
 		{version: "go1.26.7", platform: "windows-msvc/amd64", tc: testCase{RelPath: "linkmain_run.go", Directive: "run"}},
 		{version: "go1.26.7", platform: "windows-msvc/386", tc: testCase{RelPath: "fixedbugs/issue23305.go", Directive: "run"}},
 		{version: "go1.26.7", platform: "windows-msvc/386", tc: testCase{RelPath: "fixedbugs/issue42032.go", Directive: "run"}},
@@ -633,7 +645,7 @@ func TestWindowsIssue25897aUsesTimeoutWithoutFlakyAllowance(t *testing.T) {
 	}
 }
 
-func TestHostUnsafeCasesAreGloballySkipped(t *testing.T) {
+func TestManyGoroutineCasesAreNotHostSkipped(t *testing.T) {
 	repo := repoRoot(t)
 	cfg := loadXFailConfig(t, repo, filepath.Join("test", "goroot", "xfail.yaml"))
 	for _, casePath := range []string{"fixedbugs/issue16016.go", "chan/goroutines.go", "chanlinear.go"} {
@@ -645,8 +657,8 @@ func TestHostUnsafeCasesAreGloballySkipped(t *testing.T) {
 			{version: "go1.26.7", platform: "linux/amd64"},
 			{version: "go1.27.0", platform: "darwin/arm64"},
 		} {
-			if match, _ := cfg.MatchHostSkip(target.version, target.platform, tc); !match {
-				t.Errorf("%s did not match host skip for %s/%s", casePath, target.version, target.platform)
+			if match, reason := cfg.MatchHostSkip(target.version, target.platform, tc); match {
+				t.Errorf("%s unexpectedly matched host skip for %s/%s: %s", casePath, target.version, target.platform, reason)
 			}
 			if _, reason, match := cfg.MatchTimeout(target.version, target.platform, tc); match {
 				t.Errorf("%s also matched timeout for %s/%s: %s", casePath, target.version, target.platform, reason)

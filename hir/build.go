@@ -38,6 +38,7 @@ func BuildWithDepsAndAST(cp *frontend.CheckedPackage, deps map[string]*Package, 
 		pkg:          NewPackage(cp.Pkg.Path(), cp.Pkg.Name(), cp.GoVersion, cp.Target.Fingerprint()),
 		typeMap:          make(map[types2.Type]TypeID),
 		scopedTypeMap:    make(map[string]TypeID),
+		localTypeOrd:     make(map[*types2.TypeName]int),
 		funcMap:          make(map[*types2.Func]FuncID),
 		genericFuncs: make(map[*types2.Func]*syntax.FuncDecl),
 		genericCP:    make(map[*types2.Func]*frontend.CheckedPackage),
@@ -49,11 +50,13 @@ func BuildWithDepsAndAST(cp *frontend.CheckedPackage, deps map[string]*Package, 
 		valWrapMap:       make(map[string]string),
 		reflectVTVisited: make(map[string]bool),
 	}
-	// Index generic templates from imported dependency ASTs for cross-package instantiation.
+	// Index generic templates & local type ordinals from current and dependency ASTs.
+	b.collectLocalTypeOrdinals(cp)
 	for _, dcp := range depCPs {
 		if dcp == nil {
 			continue
 		}
+		b.collectLocalTypeOrdinals(dcp)
 		for _, f := range dcp.Files {
 			for _, decl := range f.DeclList {
 				fd, ok := decl.(*syntax.FuncDecl)
@@ -240,11 +243,13 @@ type builder struct {
 	deps         map[string]*Package
 	depCPs       map[string]*frontend.CheckedPackage
 	pkg          *Package
-	typeMap          map[types2.Type]TypeID
-	scopedTypeMap    map[string]TypeID
-	curGenericScope  *types2.Scope
-	curGenericInstID int
-	genericInstSeq   int
+	typeMap            map[types2.Type]TypeID
+	scopedTypeMap      map[string]TypeID
+	localTypeOrd       map[*types2.TypeName]int
+	curGenericScope    *types2.Scope
+	curGenericTypeArgs []types2.Type
+	curGenericInstID   int
+	genericInstSeq     int
 	funcMap          map[*types2.Func]FuncID
 	genericFuncs map[*types2.Func]*syntax.FuncDecl
 	genericCP    map[*types2.Func]*frontend.CheckedPackage
@@ -424,6 +429,9 @@ func (b *builder) packConstInto(buf []byte, off int64, t types2.Type, expr synta
 			}
 			if fi < 0 || fi >= ut.NumFields() {
 				return false
+			}
+			if ut.Field(fi).Name() == "_" {
+				continue
 			}
 			if !b.packConstInto(buf, off+stLayout.Offsets[fi], ut.Field(fi).Type(), valExpr) {
 				return false
@@ -651,53 +659,172 @@ func (b *builder) typeContainsLocalInCurGeneric(t types2.Type, vis map[types2.Ty
 	return false
 }
 
-func (b *builder) scopedTypeKey(t types2.Type, vis map[types2.Type]bool) string {
+func (b *builder) collectLocalTypeOrdinals(cp *frontend.CheckedPackage) {
+	if cp == nil {
+		return
+	}
+	for _, f := range cp.Files {
+		for _, decl := range f.DeclList {
+			var root syntax.Node
+			switch d := decl.(type) {
+			case *syntax.FuncDecl:
+				if d.Body != nil {
+					root = d.Body
+				}
+			case *syntax.VarDecl:
+				if d.Values != nil {
+					root = d.Values
+				}
+			}
+			if root == nil {
+				continue
+			}
+			seq := 0
+			syntax.Inspect(root, func(n syntax.Node) bool {
+				if td, ok := n.(*syntax.TypeDecl); ok && td.Name != nil && !td.Alias {
+					if tn, ok := cp.Info.Defs[td.Name].(*types2.TypeName); ok && tn != nil {
+						if _, exists := b.localTypeOrd[tn]; !exists {
+							seq++
+							b.localTypeOrd[tn] = seq
+						}
+					}
+				}
+				return true
+			})
+		}
+	}
+}
+
+func (b *builder) localTypeOrdinal(obj *types2.TypeName) int {
+	if obj != nil {
+		if ord, ok := b.localTypeOrd[obj]; ok && ord > 0 {
+			return ord
+		}
+	}
+	return 1
+}
+
+func formatNamedPkgPrefix(pkg *types2.Package, forTypeArg bool) string {
+	if pkg == nil {
+		return ""
+	}
+	pp := pkg.Path()
+	pn := pkg.Name()
+	if forTypeArg {
+		if pp != "" {
+			return pp
+		}
+		return pn
+	}
+	if pp == "" {
+		return pn
+	}
+	lastSeg := pp
+	if idx := strings.LastIndexByte(pp, '/'); idx >= 0 {
+		lastSeg = pp[idx+1:]
+	}
+	if pn != "" && pn != lastSeg {
+		return pp + "\x1f" + pn
+	}
+	return pp
+}
+
+func stripPkgNameSep(s string) string {
+	if !strings.ContainsRune(s, '\x1f') {
+		return s
+	}
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == '\x1f' {
+			i++
+			for i < len(s) && s[i] != '.' {
+				i++
+			}
+		} else {
+			sb.WriteByte(s[i])
+			i++
+		}
+	}
+	return sb.String()
+}
+
+func (b *builder) formatTypeName(t types2.Type, forTypeArg bool, vis map[types2.Type]bool) string {
 	if t == nil {
 		return ""
 	}
 	t = types2.Unalias(t)
-	if named, ok := t.(*types2.Named); ok && named.Obj() != nil {
-		obj := named.Obj()
-		base := obj.Name()
-		if obj.Pkg() != nil && obj.Pkg().Path() != "" {
-			base = obj.Pkg().Path() + "." + base
-		} else if obj.Pkg() != nil && obj.Pkg().Name() != "" {
-			base = obj.Pkg().Name() + "." + base
+	switch x := t.(type) {
+	case *types2.Basic:
+		switch x.Kind() {
+		case types2.Byte:
+			return "uint8"
+		case types2.Rune:
+			return "int32"
+		default:
+			return x.Name()
 		}
-		if vis[named] {
+	case *types2.Named:
+		obj := x.Obj()
+		if obj == nil {
+			return x.String()
+		}
+		prefix := formatNamedPkgPrefix(obj.Pkg(), forTypeArg)
+		base := obj.Name()
+		if prefix != "" {
+			base = prefix + "." + base
+		}
+		if vis[x] {
 			return base
 		}
-		vis[named] = true
-		if ta := named.TypeArgs(); ta != nil && ta.Len() > 0 {
-			parts := make([]string, ta.Len())
-			for i := 0; i < ta.Len(); i++ {
-				parts[i] = b.scopedTypeKey(ta.At(i), vis)
+		vis[x] = true
+		defer delete(vis, x)
+
+		var outerParts []string
+		if b.isLocalInCurGeneric(obj) && len(b.curGenericTypeArgs) > 0 {
+			outerParts = make([]string, len(b.curGenericTypeArgs))
+			for i, oa := range b.curGenericTypeArgs {
+				outerParts[i] = b.formatTypeName(oa, true, vis)
 			}
-			base += "[" + strings.Join(parts, ",") + "]"
+		}
+		var innerParts []string
+		if ta := x.TypeArgs(); ta != nil && ta.Len() > 0 {
+			innerParts = make([]string, ta.Len())
+			for i := 0; i < ta.Len(); i++ {
+				innerParts[i] = b.formatTypeName(ta.At(i), true, vis)
+			}
+		}
+		if len(outerParts) > 0 && len(innerParts) > 0 {
+			base += "[" + strings.Join(outerParts, ",") + ";" + strings.Join(innerParts, ",") + "]"
+		} else if len(outerParts) > 0 {
+			base += "[" + strings.Join(outerParts, ",") + "]"
+		} else if len(innerParts) > 0 {
+			base += "[" + strings.Join(innerParts, ",") + "]"
 		}
 		if obj.Pkg() != nil && obj.Parent() != obj.Pkg().Scope() {
-			pos := obj.Pos()
-			if b.isLocalInCurGeneric(obj) {
-				base = fmt.Sprintf("%s#$%d_%d_%d", base, pos.Line(), pos.Col(), b.curGenericInstID)
-			} else {
-				base = fmt.Sprintf("%s#$%d_%d", base, pos.Line(), pos.Col())
+			if forTypeArg {
+				base = fmt.Sprintf("%s·%d", base, b.localTypeOrdinal(obj))
 			}
+			pos := obj.Pos()
+			base = fmt.Sprintf("%s#$%d_%d", base, pos.Line(), pos.Col())
 		}
 		return base
-	}
-	switch x := t.(type) {
 	case *types2.Pointer:
-		return "*" + b.scopedTypeKey(x.Elem(), vis)
+		return "*" + b.formatTypeName(x.Elem(), forTypeArg, vis)
 	case *types2.Slice:
-		return "[]" + b.scopedTypeKey(x.Elem(), vis)
+		return "[]" + b.formatTypeName(x.Elem(), forTypeArg, vis)
 	case *types2.Array:
-		return fmt.Sprintf("[%d]%s", x.Len(), b.scopedTypeKey(x.Elem(), vis))
+		return fmt.Sprintf("[%d]%s", x.Len(), b.formatTypeName(x.Elem(), forTypeArg, vis))
 	case *types2.Map:
-		return "map[" + b.scopedTypeKey(x.Key(), vis) + "]" + b.scopedTypeKey(x.Elem(), vis)
+		return "map[" + b.formatTypeName(x.Key(), forTypeArg, vis) + "]" + b.formatTypeName(x.Elem(), forTypeArg, vis)
 	case *types2.Chan:
-		return "chan " + b.scopedTypeKey(x.Elem(), vis)
+		return "chan " + b.formatTypeName(x.Elem(), forTypeArg, vis)
 	}
 	return canonicalTypeKey(t)
+}
+
+func (b *builder) scopedTypeKey(t types2.Type, vis map[types2.Type]bool) string {
+	return b.formatTypeName(t, false, vis)
 }
 
 func (b *builder) internType(t types2.Type) TypeID {
@@ -737,27 +864,7 @@ func (b *builder) internType(t types2.Type) TypeID {
 		if useScoped {
 			td.Name = b.pkg.Intern(scopedKey)
 		} else {
-			baseName := named.Obj().Name()
-			if named.Obj().Pkg() != nil && named.Obj().Pkg().Path() != "" {
-				baseName = named.Obj().Pkg().Path() + "." + baseName
-			} else if named.Obj().Pkg() != nil && named.Obj().Pkg().Name() != "" {
-				baseName = named.Obj().Pkg().Name() + "." + baseName
-			}
-			if ta := named.TypeArgs(); ta != nil && ta.Len() > 0 {
-				baseName += "["
-				for i := 0; i < ta.Len(); i++ {
-					if i > 0 {
-						baseName += ","
-					}
-					baseName += canonicalTypeKey(ta.At(i))
-				}
-				baseName += "]"
-			}
-			if named.Obj().Pkg() != nil && named.Obj().Parent() != named.Obj().Pkg().Scope() {
-				pos := named.Obj().Pos()
-				baseName = fmt.Sprintf("%s#$%d_%d", baseName, pos.Line(), pos.Col())
-			}
-			td.Name = b.pkg.Intern(baseName)
+			td.Name = b.pkg.Intern(b.formatTypeName(named, false, make(map[types2.Type]bool)))
 		}
 	}
 	// Populate concrete/pointer method names for Go 1.27 abi.UncommonType so
@@ -783,11 +890,11 @@ func (b *builder) internType(t types2.Type) TypeID {
 					seen := make(map[string]bool, len(ms))
 					uniq := make([]*types2.Func, 0, len(ms))
 					for _, fn := range ms {
-						if fn != nil && !seen[fn.Name()] {
-							if fm := b.cp.Meta.FuncByObj[fn.Origin()]; fm != nil && fm.NoInterface {
+						if fn != nil && !seen[fn.Id()] {
+							if b.isNoInterfaceFunc(fn) {
 								continue
 							}
-							seen[fn.Name()] = true
+							seen[fn.Id()] = true
 							uniq = append(uniq, fn)
 						}
 					}
@@ -858,8 +965,12 @@ func (b *builder) internType(t types2.Type) TypeID {
 			if i < len(lay.Offsets) {
 				off = lay.Offsets[i]
 			}
+			fname := f.Name()
+			if !f.Exported() && f.Pkg() != nil && f.Pkg().Path() != "" {
+				fname = f.Pkg().Path() + "\x1f" + fname
+			}
 			td.Fields[i] = FieldDesc{
-				Name:     b.pkg.Intern(f.Name()),
+				Name:     b.pkg.Intern(fname),
 				Type:     b.internType(f.Type()),
 				Offset:   off,
 				Tag:      b.pkg.Intern(u.Tag(i)),
@@ -872,8 +983,12 @@ func (b *builder) internType(t types2.Type) TypeID {
 		if len(methods) > 0 {
 			td.Fields = make([]FieldDesc, len(methods))
 			for i, m := range methods {
+				mname := m.Name()
+				if !m.Exported() && m.Pkg() != nil && m.Pkg().Path() != "" {
+					mname = m.Pkg().Path() + "\x1f" + mname
+				}
 				td.Fields[i] = FieldDesc{
-					Name:   b.pkg.Intern(m.Name()),
+					Name:   b.pkg.Intern(mname),
 					Type:   b.internType(m.Type()),
 					Offset: int64(i),
 				}
@@ -932,6 +1047,38 @@ func (b *builder) internType(t types2.Type) TypeID {
 	return id
 }
 
+// encodePos packs (fileIdx, relLine) into a uint32 using Go's //line-aware
+// syntax.Pos.RelFilename() / RelLine() (upper 12 bits = 1-based file index in
+// Package.Files, lower 20 bits = relative line number).
+func (b *builder) encodePos(pos syntax.Pos) uint32 {
+	if !pos.IsKnown() {
+		return 0
+	}
+	relLine := pos.RelLine()
+	if relLine == 0 {
+		relLine = pos.Line()
+	}
+	if relLine == 0 {
+		return 0
+	}
+	relFile := pos.RelFilename()
+	if relFile == "" && pos.Base() != nil {
+		if !pos.Base().IsFileBase() {
+			relFile = "??"
+		} else {
+			relFile = pos.Base().Filename()
+		}
+	}
+	fidx := b.pkg.InternFile(relFile)
+	if fidx > 0xFFF {
+		fidx = 0xFFF
+	}
+	if relLine > 0xFFFFF {
+		relLine = 0xFFFFF
+	}
+	return (fidx << 20) | uint32(relLine&0xFFFFF)
+}
+
 func (b *builder) registerFunc(fn *types2.Func, fd *syntax.FuncDecl) FuncID {
 	fid := FuncID(len(b.pkg.Funcs))
 	b.funcMap[fn] = fid
@@ -975,6 +1122,12 @@ func (b *builder) registerFunc(fn *types2.Func, fd *syntax.FuncDecl) FuncID {
 		if fm.NoEscape {
 			flags |= FlagNoEscape
 		}
+		if fm.UintptrEscape {
+			flags |= FlagUintptrEscapes
+		}
+		if fm.NoInterface {
+			flags |= FlagNoInterface
+		}
 		if fm.NonBlocking {
 			flags |= FlagNonBlocking
 		}
@@ -986,9 +1139,13 @@ func (b *builder) registerFunc(fn *types2.Func, fd *syntax.FuncDecl) FuncID {
 		}
 		if fm.Link != nil {
 			linkNS = fm.Link.Namespace
-			linkSym = b.pkg.Intern(fm.Link.Symbol)
-			if fm.Link.Symbol != "" {
-				sym = fm.Link.Symbol
+			targetSym := fm.Link.Symbol
+			if linkNS == directive.LinkGo && (b.pkg.Name == "main" || b.pkg.Name == "llgo2undertest") && b.pkg.Path != "main" && strings.HasPrefix(targetSym, "main.") {
+				targetSym = b.pkg.Path + targetSym[len("main"):]
+			}
+			linkSym = b.pkg.Intern(targetSym)
+			if targetSym != "" {
+				sym = targetSym
 			}
 			if linkNS == directive.LinkC && sig != nil && sig.Variadic() {
 				flags |= FlagVariadicC
@@ -997,6 +1154,12 @@ func (b *builder) registerFunc(fn *types2.Func, fd *syntax.FuncDecl) FuncID {
 		builtinOp = fm.BuiltinOp
 	}
 
+	var fnLine uint32
+	if fd != nil {
+		fnLine = b.encodePos(fd.Pos())
+	} else if fn != nil {
+		fnLine = b.encodePos(fn.Pos())
+	}
 	b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
 		ID:            fid,
 		Name:          b.pkg.Intern(fn.Name()),
@@ -1009,6 +1172,7 @@ func (b *builder) registerFunc(fn *types2.Func, fd *syntax.FuncDecl) FuncID {
 		LinkNamespace: linkNS,
 		LinkSymbol:    linkSym,
 		BuiltinOp:     builtinOp,
+		Line:          fnLine,
 	})
 	return fid
 }
@@ -1016,10 +1180,11 @@ func (b *builder) registerFunc(fn *types2.Func, fd *syntax.FuncDecl) FuncID {
 func (b *builder) buildFuncBody(fid FuncID, fn *types2.Func, fd *syntax.FuncDecl) {
 	sig, _ := fn.Type().(*types2.Signature)
 	fb := &funcBuilder{
-		b:      b,
-		sig:    sig,
-		body:   &FuncBody{Func: fid},
-		locals: make(map[*types2.Var]int32),
+		b:            b,
+		sig:          sig,
+		enclosingSym: b.pkg.Str(b.pkg.Funcs[fid].Sym),
+		body:         &FuncBody{Func: fid},
+		locals:       make(map[*types2.Var]int32),
 	}
 	if sig != nil {
 		if sig.Recv() != nil {
@@ -1055,6 +1220,13 @@ func (b *builder) buildFuncBody(fid FuncID, fn *types2.Func, fd *syntax.FuncDecl
 	} else {
 		fb.hasLoopDefer = astHasLoopDefer(fd.Body.List)
 		fb.body.Stmts = fb.lowerStmts(fd.Body.List)
+		if (sig == nil || sig.Results().Len() == 0) && fd.Body != nil && fd.Body.Rbrace.IsKnown() &&
+			(len(fb.body.Stmts) == 0 || fb.body.Stmts[len(fb.body.Stmts)-1].Kind != StmtReturn) {
+			fb.body.Stmts = append(fb.body.Stmts, Stmt{
+				Kind: StmtReturn,
+				Line: b.encodePos(fd.Body.Rbrace),
+			})
+		}
 	}
 	b.pkg.Bodies[fid] = fb.body
 	if fb.hasLoop && (b.pkg.Funcs[fid].Flags&FlagNoSplit) == 0 {
@@ -1075,10 +1247,11 @@ func (b *builder) buildPackageInit(varInits []varInitItem, initDecls []*syntax.F
 	b.pkg.HasInit = true
 
 	fb := &funcBuilder{
-		b:         b,
-		body:      &FuncBody{Func: fid},
-		locals:    make(map[*types2.Var]int32),
-		inPkgInit: true,
+		b:            b,
+		enclosingSym: initSym,
+		body:         &FuncBody{Func: fid},
+		locals:       make(map[*types2.Var]int32),
+		inPkgInit:    true,
 	}
 	if b.cp != nil && b.cp.Info != nil && len(b.cp.Info.InitOrder) > 0 && len(varInits) > 1 {
 		rank := make(map[*types2.Var]int, len(b.cp.Info.InitOrder)*2)
@@ -1121,7 +1294,7 @@ func (b *builder) buildPackageInit(varInits []varInitItem, initDecls []*syntax.F
 	var stmts []Stmt
 	for _, vi := range varInits {
 		if len(vi.multiVars) > 0 && vi.expr != nil {
-			line := uint32(vi.expr.Pos().Line())
+			line := b.encodePos(vi.expr.Pos())
 			rhsExpr := fb.lowerMultiValueRHS(vi.expr, line)
 			tmpIdx := int32(len(fb.body.Locals))
 			fb.body.Locals = append(fb.body.Locals, LocalVar{Name: fb.b.pkg.Intern(".gtuple"), Type: rhsExpr.Type})
@@ -1157,7 +1330,7 @@ func (b *builder) buildPackageInit(varInits []varInitItem, initDecls []*syntax.F
 			continue
 		}
 		if vi.v == nil && vi.expr != nil {
-			line := uint32(vi.expr.Pos().Line())
+			line := b.encodePos(vi.expr.Pos())
 			stmts = append(stmts, Stmt{
 				Kind: StmtExpr,
 				Expr: fb.lowerExpr(vi.expr),
@@ -1208,7 +1381,7 @@ func (b *builder) buildPackageInit(varInits []varInitItem, initDecls []*syntax.F
 			}
 			continue
 		}
-		line := uint32(vi.expr.Pos().Line())
+		line := b.encodePos(vi.expr.Pos())
 		rhs := fb.lowerExpr(vi.expr)
 		rhs = fb.maybeBoxInterface(rhs, fb.b.cp.Info.Types[vi.expr].Type, vi.v.Type(), line)
 		stmts = append(stmts, Stmt{
@@ -1218,25 +1391,111 @@ func (b *builder) buildPackageInit(varInits []varInitItem, initDecls []*syntax.F
 			Line:   line,
 		})
 	}
-	for _, id := range initDecls {
-		if id.Body != nil {
-			stmts = append(stmts, fb.lowerStmts(id.Body.List)...)
+	for idx, id := range initDecls {
+		if id.Body == nil {
+			continue
 		}
+		if len(initDecls) <= 16 && !initDeclNeedsOutline(id.Body.List) {
+			stmts = append(stmts, fb.lowerStmts(id.Body.List)...)
+			continue
+		}
+		subFid := FuncID(len(b.pkg.Funcs))
+		subName := fmt.Sprintf("init$%d", idx)
+		subSym := b.pkg.Path + "." + subName
+		idLine := b.encodePos(id.Pos())
+		b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
+			ID:    subFid,
+			Name:  b.pkg.Intern(subName),
+			Sym:   b.pkg.Intern(subSym),
+			Flags: FlagHasBody,
+			Line:  idLine,
+		})
+		subFB := &funcBuilder{
+			b:            b,
+			enclosingSym: subSym,
+			body:         &FuncBody{Func: subFid},
+			locals:       make(map[*types2.Var]int32),
+			inPkgInit:    true,
+			hasLoopDefer: astHasLoopDefer(id.Body.List),
+		}
+		subFB.body.Stmts = subFB.lowerStmts(id.Body.List)
+		b.pkg.Bodies[subFid] = subFB.body
+		if subFB.hasLoop {
+			b.pkg.Funcs[subFid].Flags |= FlagLoopPreempt
+		}
+		stmts = append(stmts, Stmt{
+			Kind: StmtExpr,
+			Expr: Expr{
+				Kind:    ExprCall,
+				FuncRef: subFid,
+				Line:    idLine,
+			},
+			Line: idLine,
+		})
 	}
 	fb.body.Stmts = stmts
 	b.pkg.Bodies[fid] = fb.body
 }
 
+// initDeclNeedsOutline returns true if a `func init()` body uses control flow
+// (return, defer, or labels/goto) that requires its own function frame rather
+// than being inlined into the package's combined init function (where
+// demand-driven global init pruning can inspect top-level statements directly).
+func initDeclNeedsOutline(list []syntax.Stmt) bool {
+	if len(list) > 32 {
+		return true
+	}
+	need := false
+	for _, st := range list {
+		syntax.Inspect(st, func(n syntax.Node) bool {
+			if need || n == nil {
+				return false
+			}
+			switch x := n.(type) {
+			case *syntax.FuncLit:
+				return false
+			case *syntax.ReturnStmt, *syntax.LabeledStmt, *syntax.SelectStmt, *syntax.SendStmt:
+				need = true
+				return false
+			case *syntax.CallStmt:
+				if x.Tok == syntax.Defer || x.Tok == syntax.Go {
+					need = true
+					return false
+				}
+			case *syntax.BranchStmt:
+				if x.Tok == syntax.Goto {
+					need = true
+					return false
+				}
+			}
+			return true
+		})
+		if need {
+			return true
+		}
+	}
+	return false
+}
+
+type rfOuterJump struct {
+	tok   syntax.Token
+	label StrID
+	code  int64
+}
+
 type funcBuilder struct {
-	b            *builder
-	sig          *types2.Signature
-	typeSubst      map[*types2.TypeParam]types2.Type // Active type param substitutions when monomorphizing generics
-	localTypeSubst map[*types2.Named]*types2.Named   // Per-instantiation cache for function-local named types referencing type params
-	body         *FuncBody
-	locals       map[*types2.Var]int32
-	captured     map[*types2.Var]int32 // If inside a closure, maps captured outer var -> field idx in env struct
-	envLocalIdx  int32                 // LocalIdx of env pointer param (when captured != nil)
-	envPtrType   TypeID
+	b                 *builder
+	sig               *types2.Signature
+	enclosingSym      string // Enclosing function symbol for Go-style closure names (<fn>.funcN)
+	closureSeq        int    // Per-enclosing-function 1-based closure counter
+	isClosure         bool   // True when building a FuncLit closure body
+	typeSubst         map[*types2.TypeParam]types2.Type // Active type param substitutions when monomorphizing generics
+	localTypeSubst    map[*types2.Named]*types2.Named   // Per-instantiation cache for function-local named types referencing type params
+	body              *FuncBody
+	locals            map[*types2.Var]int32
+	captured          map[*types2.Var]int32 // If inside a closure, maps captured outer var -> field idx in env struct
+	envLocalIdx       int32                 // LocalIdx of env pointer param (when captured != nil)
+	envPtrType        TypeID
 	namedResults      []int32
 	inPkgInit         bool
 	hasLoop           bool
@@ -1258,4 +1517,9 @@ type funcBuilder struct {
 	rfDeferLocalIdx   int32
 	hasRfDeferField   bool
 	rfDeferFrameField int32
+	rfStateField      int32
+	rfExitField       int32
+	rfOwnLabel        StrID
+	pendingForLabel   StrID
+	rfExits           []rfOuterJump
 }

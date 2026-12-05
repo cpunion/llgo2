@@ -57,23 +57,71 @@ func GOROOT() string {
 
 func SetFinalizer(obj any, finalizer any) {
 	if obj == nil {
-		return
+		panic("runtime.SetFinalizer: first argument is nil")
 	}
 	objPair := *(*[2]unsafe.Pointer)(unsafe.Pointer(&obj))
-	if objPair[1] == nil {
-		return
+	objT := objPair[0]
+	objPtr := objPair[1]
+	if rtTypeKind(objT) != 22 { // abi.Pointer
+		panic("runtime.SetFinalizer: first argument is not a pointer")
+	}
+	if objPtr == nil {
+		panic("runtime.SetFinalizer: cannot pass nil pointer to finalizer")
 	}
 	if finalizer == nil {
-		rtSetFinalizer(objPair[1], nil)
+		rtSetFinalizer(objPtr, nil)
 		return
 	}
 	finPair := *(*[2]unsafe.Pointer)(unsafe.Pointer(&finalizer))
-	if finPair[1] == nil {
-		rtSetFinalizer(objPair[1], nil)
+	finT := finPair[0]
+	finFV := finPair[1]
+	if rtTypeKind(finT) != 19 { // abi.Func
+		panic("runtime.SetFinalizer: second argument is not a function")
+	}
+	if finFV == nil {
+		rtSetFinalizer(objPtr, nil)
 		return
 	}
-	// ADR-08 Option 2: KindFunc is TFlagDirectIface, so finPair[1] IS *funcval directly!
-	rtSetFinalizer(objPair[1], finPair[1])
+	ft := (*rtAbiFuncType)(finT)
+	inCount := int(ft.InCount)
+	outCount := int(ft.OutCount & 0x7fff)
+	isVariadic := (ft.OutCount & 0x8000) != 0
+	if inCount != 1 || isVariadic {
+		panic("runtime.SetFinalizer: cannot pass argument to finalizer")
+	}
+	ioOff := unsafe.Sizeof(rtAbiFuncType{})
+	if ft.TFlag&1 != 0 { // abi.TFlagUncommon
+		ioOff += 16
+	}
+	inOut := unsafe.Slice((*unsafe.Pointer)(unsafe.Add(finT, ioOff)), inCount+outCount)
+	argT := inOut[0]
+	argKind := rtTypeKind(argT)
+	ok := false
+	var ifaceTab unsafe.Pointer
+	if argT == objT {
+		ok = true
+	} else if argKind == 22 { // pointer: assignable if underlying elem type matches & one is unnamed
+		objElem := (*rtAbiPtrType)(objT).Elem
+		argElem := (*rtAbiPtrType)(argT).Elem
+		if objElem == argElem && ((*rtAbiType)(objT).TFlag&4 == 0 || (*rtAbiType)(argT).TFlag&4 == 0) {
+			ok = true
+		}
+	} else if argKind == 20 { // interface: assignable if objT implements argT
+		ifaceTab, ok = rtBuildIfaceTab(objT, argT, false)
+	}
+	if !ok {
+		panic("runtime.SetFinalizer: cannot pass argument to finalizer")
+	}
+	var retSize int64
+	if outCount == 1 {
+		retSize = rtTypeSize(inOut[1])
+	} else if outCount > 1 {
+		for i := 0; i < outCount; i++ {
+			sz := rtTypeSize(inOut[1+i])
+			retSize += (sz + 7) &^ 7
+		}
+	}
+	rtSetFinalizerEx(objPtr, finFV, ifaceTab, retSize)
 }
 
 type Cleanup struct {
@@ -93,6 +141,7 @@ var (
 
 func ensureCleanupWorker() {
 	if rtAtomicCASPtr(&cleanupWorkerStarted, nil, unsafe.Pointer(&cleanupWorkerSentinel)) {
+		prev := rtSynctestSetBubble(nil)
 		go func() {
 			for {
 				fv := rtCleanupDequeue()
@@ -102,6 +151,7 @@ func ensureCleanupWorker() {
 				}
 			}
 		}()
+		rtSynctestSetBubble(prev)
 	}
 }
 
@@ -214,6 +264,7 @@ func init() {
 	for i := 0; i < 256; i++ {
 		staticUint64s[i] = uint64(i)
 	}
+	rtMprofSetRatePtr(unsafe.Pointer(&MemProfileRate))
 }
 
 //go:linkname runtimeGetStaticuint64s runtime.getStaticuint64s

@@ -18,7 +18,7 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 	tv := fb.b.cp.Info.Types[e]
 	resT := fb.resolveType(tv.Type)
 	tid := fb.b.internType(resT)
-	line := uint32(e.Pos().Line())
+	line := fb.b.encodePos(e.Pos())
 
 	if tv.Value != nil {
 		// If the resolved Go type is float or complex, even an integer constant
@@ -450,10 +450,24 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 		if funT := fb.resolveType(fb.b.cp.Info.Types[x.Fun].Type); funT != nil {
 			if calleeSig, ok := funT.Underlying().(*types2.Signature); ok {
 				isCVariadic := false
+				isUintptrEscapes := false
 				if nm, ok := x.Fun.(*syntax.Name); ok {
 					if fn, ok := fb.objOf(nm).(*types2.Func); ok {
-						if fid, ok := fb.b.funcMap[fn]; ok && (fb.b.pkg.Funcs[fid].Flags&FlagVariadicC) != 0 {
-							isCVariadic = true
+						if fid, ok := fb.b.funcMap[fn]; ok {
+							if (fb.b.pkg.Funcs[fid].Flags & FlagVariadicC) != 0 {
+								isCVariadic = true
+							}
+							if (fb.b.pkg.Funcs[fid].Flags & FlagUintptrEscapes) != 0 {
+								isUintptrEscapes = true
+							}
+						}
+					}
+				} else if se, ok := x.Fun.(*syntax.SelectorExpr); ok {
+					if sel := fb.b.cp.Info.Selections[se]; sel != nil {
+						if fn, ok := sel.Obj().(*types2.Func); ok {
+							if fid, ok := fb.b.funcMap[fn]; ok && (fb.b.pkg.Funcs[fid].Flags&FlagUintptrEscapes) != 0 {
+								isUintptrEscapes = true
+							}
 						}
 					}
 				}
@@ -516,6 +530,22 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 							tailIdxs = append(tailIdxs, int32(i-nFixed))
 						}
 						packed := Expr{Kind: ExprComposite, Type: varSliceTid, Args: tailArgs, FieldInits: tailIdxs, Line: line}
+						if isUintptrEscapes && elemT != nil {
+							if bElem, ok := elemT.Underlying().(*types2.Basic); ok && bElem.Kind() == types2.Uintptr && len(tailArgs) > 0 {
+								upTid := fb.b.internType(types2.Typ[types2.UnsafePointer])
+								upSliceTid := fb.b.internType(types2.NewSlice(types2.Typ[types2.UnsafePointer]))
+								ptrArgs := make([]Expr, len(tailArgs))
+								for ti, ta := range tailArgs {
+									ptrArgs[ti] = Expr{Kind: ExprConvert, Type: upTid, Args: []Expr{ta}, Line: line}
+								}
+								packed = Expr{
+									Kind: ExprConvert,
+									Type: varSliceTid,
+									Args: []Expr{{Kind: ExprComposite, Type: upSliceTid, Args: ptrArgs, FieldInits: tailIdxs, Line: line}},
+									Line: line,
+								}
+							}
+						}
 						args = append(args[:nFixed:nFixed], packed)
 					}
 				}
@@ -559,10 +589,8 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 			if sel := fb.b.cp.Info.Selections[selExpr]; sel != nil && sel.Kind() == types2.MethodExpr && len(args) >= 1 {
 				if fn, ok := sel.Obj().(*types2.Func); ok {
 					recvType := fb.resolveType(sel.Recv())
-					recv := args[0]
-					rest := args[1:]
 					if iface, isIface := recvType.Underlying().(*types2.Interface); isIface {
-						slotIdx := findInterfaceMethodSlot(iface, fn.Name())
+						slotIdx := findInterfaceMethodSlot(iface, fn)
 						return Expr{
 							Kind:     ExprIfaceCall,
 							Type:     tid,
@@ -574,23 +602,30 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 					}
 					selIndex := sel.Index()
 					fn, selIndex = fb.resolveConcreteMethod(fn, recvType, selIndex)
-					if len(selIndex) > 1 {
-						prefix := selIndex[:len(selIndex)-1]
-						recv = fb.walkFieldChain(recv, recvType, prefix, line)
-						recvType = walkFieldChainType(recvType, prefix)
-						if iface, isIface := recvType.Underlying().(*types2.Interface); isIface {
-							slotIdx := findInterfaceMethodSlot(iface, fn.Name())
-							fullArgs := append([]Expr{recv}, rest...)
-							return Expr{
-								Kind:     ExprIfaceCall,
-								Type:     tid,
-								StrVal:   fb.b.pkg.Intern(fn.Name()),
-								FieldIdx: int32(slotIdx),
-								Args:     fullArgs,
-								Line:     line,
+					needsThunk := len(selIndex) > 1
+					if !needsThunk {
+						if sig, _ := fn.Type().(*types2.Signature); sig != nil && sig.Recv() != nil {
+							wantRecvT := fb.resolveType(sig.Recv().Type())
+							_, wantPtr := wantRecvT.(*types2.Pointer)
+							_, havePtr := recvType.Underlying().(*types2.Pointer)
+							if !wantPtr && havePtr {
+								needsThunk = true
 							}
 						}
 					}
+					if needsThunk {
+						var extraTArgs []types2.Type
+						if inst, isInst := fb.b.cp.Info.Instances[selExpr.Sel]; isInst {
+							for ti := 0; ti < inst.TypeArgs.Len(); ti++ {
+								extraTArgs = append(extraTArgs, fb.resolveType(inst.TypeArgs.At(ti)))
+							}
+						}
+						thunkFID := fb.b.getOrCreateMethodExprThunk(fn, recvType, selIndex, extraTArgs, fb.resolveType)
+						calleeExpr := Expr{Kind: ExprClosure, Type: fb.b.internType(fb.resolveType(fb.b.cp.Info.Types[x.Fun].Type)), FuncRef: thunkFID, Line: line}
+						return Expr{Kind: ExprCallClosure, Type: tid, Args: append([]Expr{calleeExpr}, args...), Line: line}
+					}
+					recv := args[0]
+					rest := args[1:]
 					sig, _ := fn.Type().(*types2.Signature)
 					if sig != nil && sig.Recv() != nil {
 						wantRecvT := fb.resolveType(sig.Recv().Type())
@@ -599,8 +634,6 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 								fb.markAddrEscapes(recv)
 								recv = Expr{Kind: ExprAddr, Type: fb.b.internType(wantRecvT), Args: []Expr{recv}, Line: line}
 							}
-						} else if _, havePtr := recvType.Underlying().(*types2.Pointer); havePtr {
-							recv = Expr{Kind: ExprDeref, Type: fb.b.internType(wantRecvT), Args: []Expr{recv}, Line: line}
 						}
 					}
 					fullArgs := append([]Expr{recv}, rest...)
@@ -628,7 +661,7 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 					// Interface dynamic dispatch: receiver is an interface type!
 					if iface, isIface := recvType.Underlying().(*types2.Interface); isIface {
 						recv := fb.lowerExpr(selExpr.X)
-						slotIdx := findInterfaceMethodSlot(iface, fn.Name())
+						slotIdx := findInterfaceMethodSlot(iface, fn)
 						fullArgs := append([]Expr{recv}, args...)
 						return Expr{
 							Kind:     ExprIfaceCall,
@@ -649,7 +682,7 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 						recvType = walkFieldChainType(recvType, prefix)
 						// Promoted method from an embedded interface field (e.g. struct { fmt.ScanState }).
 						if iface, isIface := recvType.Underlying().(*types2.Interface); isIface {
-							slotIdx := findInterfaceMethodSlot(iface, fn.Name())
+							slotIdx := findInterfaceMethodSlot(iface, fn)
 							fullArgs := append([]Expr{recv}, args...)
 							return Expr{
 								Kind:     ExprIfaceCall,
@@ -1099,10 +1132,17 @@ func (fb *funcBuilder) lowerCompositeLit(x *syntax.CompositeLit, resT types2.Typ
 				}
 			} else {
 				ev := fb.lowerExpr(elt)
+				fi := i
 				if i < u.NumFields() {
-					ev = fb.maybeBoxInterface(ev, fb.resolveType(fb.b.cp.Info.Types[elt].Type), u.Field(i).Type(), line)
+					if u.Field(i).Name() == "_" {
+						// Go spec: blank `_` fields in struct literals are evaluated for
+						// side effects only and must remain zero.
+						fi = -1
+					} else {
+						ev = fb.maybeBoxInterface(ev, fb.resolveType(fb.b.cp.Info.Types[elt].Type), u.Field(i).Type(), line)
+					}
 				}
-				inits = append(inits, fieldInit{index: []int{i}, expr: ev})
+				inits = append(inits, fieldInit{index: []int{fi}, expr: ev})
 			}
 		}
 		if !hasNested {

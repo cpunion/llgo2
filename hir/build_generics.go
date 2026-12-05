@@ -509,6 +509,10 @@ func (b *builder) instantiateGenericFunc(origFn *types2.Func, fd *syntax.FuncDec
 		}
 	}
 
+	var genLine uint32
+	if fd != nil {
+		genLine = b.encodePos(fd.Pos())
+	}
 	b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
 		ID:          fid,
 		Name:        b.pkg.Intern(monoSym),
@@ -518,18 +522,21 @@ func (b *builder) instantiateGenericFunc(origFn *types2.Func, fd *syntax.FuncDec
 		ParamTypes:  pTypes,
 		ResultTypes: rTypes,
 		Flags:       FlagHasBody | FlagExportableBody,
+		Line:        genLine,
 	})
 
 	// Lower instantiated body with active typeParam substitution map!
 	// Temporarily switch b.cp and generic local-type scope when instantiating!
 	savedCP := b.cp
 	savedGenScope := b.curGenericScope
+	savedGenTypeArgs := b.curGenericTypeArgs
 	savedGenInstID := b.curGenericInstID
 	if dcp, ok := b.genericCP[origFn]; ok && dcp != nil {
 		b.cp = dcp
 	}
 	b.genericInstSeq++
 	b.curGenericScope = origFn.Scope()
+	b.curGenericTypeArgs = typeArgs
 	b.curGenericInstID = b.genericInstSeq
 	fb := &funcBuilder{
 		b:              b,
@@ -564,6 +571,7 @@ func (b *builder) instantiateGenericFunc(origFn *types2.Func, fd *syntax.FuncDec
 	}
 	b.cp = savedCP
 	b.curGenericScope = savedGenScope
+	b.curGenericTypeArgs = savedGenTypeArgs
 	b.curGenericInstID = savedGenInstID
 	b.pkg.Bodies[fid] = fb.body
 	if fb.hasLoop {

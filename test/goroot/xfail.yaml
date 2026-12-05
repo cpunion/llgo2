@@ -1,15 +1,6 @@
 # Windows platform selectors may use windows/ARCH for both ABIs or the more
 # specific windows-msvc/ARCH and windows-mingw/ARCH forms.
 host_skips:
-  - directive: run
-    case: fixedbugs/issue16016.go
-    reason: the test intentionally creates enough goroutines to exhaust LLGo's one-thread-per-goroutine host limit
-  - directive: run
-    case: chan/goroutines.go
-    reason: the test intentionally creates enough goroutines to exhaust LLGo's one-thread-per-goroutine host limit
-  - directive: run
-    case: chanlinear.go
-    reason: the test repeatedly doubles a goroutine-per-channel workload and can exhaust LLGo's one-thread-per-goroutine host limit
 timeouts:
   - platform: darwin/amd64
     directive: run
@@ -177,30 +168,3 @@ timeouts:
     reason: nosplit run runs past the default timeout on linux/amd64
 flakes:
 xfails:
-  - platform: windows/386
-    directive: run
-    case: gcgort.go
-    reason: LLGo fails the concurrent GC stress test on Windows 386
-  - directive: errorcheck
-    case: fixedbugs/issue4776.go
-    reason: llgo parser uses a different missing-package-clause diagnostic
-  - directive: errorcheck
-    case: fixedbugs/issue4405.go
-    reason: llgo parser recovery emits additional malformed-statement diagnostics
-  - directive: errorcheck
-    case: fixedbugs/issue13266.go
-    reason: llgo parser uses a different malformed-package-clause diagnostic
-  - version: go1.26
-    directive: errorcheck
-    case: fixedbugs/issue20789.go
-    reason: llgo parser does not emit the expected malformed-name diagnostic
-  - directive: errorcheck
-    case: fixedbugs/bug050.go
-    reason: llgo parser emits an additional malformed-declaration diagnostic
-  - directive: errorcheck
-    case: bombad.go
-    reason: llgo parser recovery emits additional byte-order-mark diagnostics
-
-  - directive: run
-    case: heapsampling.go
-    reason: LLGo does not currently report the heap-profile samples required by this runtime test

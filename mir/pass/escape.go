@@ -121,11 +121,23 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 		visitedSlot: make([]uint32, n),
 	}
 	var promotedBytes int64
+	// Multi-pass fixed-point over OpHeapAlloc so captured locals stored into a
+	// stack-promoted closure .env (promoted in pass 1) promote in pass 2.
+	initialEscapes := make([]bool, n)
 	for i := range fn.Values {
-		v := &fn.Values[i]
-		if v.Op == mir.OpHeapAlloc {
-			// Never promote allocations already marked escaping (e.g. closure captures or explicit FlagInLoop).
-			if v.Flags&(mir.FlagInLoop|mir.FlagEscapes) != 0 {
+		if fn.Values[i].Op == mir.OpHeapAlloc && (fn.Values[i].Flags&(mir.FlagInLoop|mir.FlagEscapes)) != 0 {
+			initialEscapes[i] = true
+		}
+	}
+	for pass := 0; pass < 3; pass++ {
+		passPromoted := 0
+		for i := range fn.Values {
+			v := &fn.Values[i]
+			if v.Op != mir.OpHeapAlloc {
+				continue
+			}
+			// Never promote allocations already marked escaping (e.g. explicit FlagInLoop/FlagEscapes).
+			if initialEscapes[i] {
 				v.Flags |= mir.FlagEscapes
 				continue
 			}
@@ -149,6 +161,15 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 			v.Flags |= mir.FlagNonNil
 			promotedBytes += allocSz
 			stats.StackPromoted++
+			passPromoted++
+		}
+		if passPromoted == 0 {
+			break
+		}
+	}
+	for i := range fn.Values {
+		v := &fn.Values[i]
+		if v.Op == mir.OpHeapAlloc {
 			continue
 		}
 
@@ -363,6 +384,20 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 				if uv.Op == mir.OpStore && len(args) >= 1 && args[0] == cur.id {
 					continue
 				}
+				// Interior field address of a stack struct/env slot is itself a sub-slot.
+				if uv.Op == mir.OpFieldAddr && len(args) >= 1 && args[0] == cur.id {
+					push(u, true)
+					continue
+				}
+				// Building a closure from a stack-promoted .env slot does not escape captured
+				// pointers stored inside it if the closure body does not escape .env or its captures.
+				if uv.Op == mir.OpMakeClosure && len(args) >= 1 && args[0] == cur.id {
+					if inLoop || noEscapeMask == nil || (noEscapeMask(uv.AuxSym)&1) == 0 {
+						return true
+					}
+					push(u, false)
+					continue
+				}
 				// Passing the slot's address anywhere else escapes whatever is stored in it.
 				if uv.Op.RequiresMem() && len(args) > 0 && args[len(args)-1] == cur.id {
 					passedAsData := false
@@ -394,6 +429,13 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 						return true
 					}
 					dst := args[0]
+					for int(dst) < len(fn.Values) && fn.Values[dst].Op == mir.OpFieldAddr {
+						fargs := fn.ValueArgs(dst)
+						if len(fargs) == 0 {
+							break
+						}
+						dst = fargs[0]
+					}
 					if int(dst) < len(fn.Values) && fn.Values[dst].Op == mir.OpAlloc {
 						push(dst, true)
 						continue
@@ -401,8 +443,13 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 					return true
 				}
 				continue
-			case mir.OpFieldAddr, mir.OpSliceSub, mir.OpSliceElemAddr:
-				// Derived interior pointer or subslice: follow its uses transitively.
+			case mir.OpFieldAddr, mir.OpSliceSub, mir.OpSliceElemAddr,
+				mir.OpUnsafeAdd, mir.OpUnsafeSlice, mir.OpUnsafeData, mir.OpUnsafeString:
+				// If cur is only passed as the trailing Mem token (OpUnsafeSlice/OpUnsafeString), ignore.
+				if uv.Op.RequiresMem() && len(args) > 0 && args[len(args)-1] == cur.id && args[0] != cur.id {
+					continue
+				}
+				// Derived interior pointer, subslice, or unsafe slice/string view: follow its uses transitively.
 				push(u, false)
 				continue
 			case mir.OpConvert:
@@ -462,8 +509,37 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 					continue
 				}
 				return true
+			case mir.OpMakeClosure:
+				// Closure {code=@AuxSym, env=args[0]} does not escape the .env struct itself
+				// if not in a loop, the closure body AuxSym does not escape .env itself
+				// (bit 0 or bit 63 of noEscapeMask), and the closure value itself does not escape.
+				if len(args) >= 1 && args[0] == cur.id {
+					if inLoop || noEscapeMask == nil || (noEscapeMask(uv.AuxSym)&((uint64(1)<<0)|(uint64(1)<<63))) == 0 {
+						return true
+					}
+					push(u, false)
+					continue
+				}
+				continue
+			case mir.OpCallClosure:
+				// Calling closure args[0](args[1:]...) does not escape the callee closure args[0] itself.
+				dataEnd := len(args)
+				if uv.Op.RequiresMem() && dataEnd > 0 {
+					dataEnd--
+				}
+				passedAsArg := false
+				for k := 1; k < dataEnd; k++ {
+					if args[k] == cur.id {
+						passedAsArg = true
+						break
+					}
+				}
+				if !passedAsArg {
+					continue
+				}
+				return true
 			case mir.OpGoSpawn, mir.OpIfaceInvoke, mir.OpMakeInterface, mir.OpDeferPush,
-				mir.OpCallClosure, mir.OpMakeClosure, mir.OpPackTuple, mir.OpSliceAppend, mir.OpMapSet:
+				mir.OpPackTuple, mir.OpSliceAppend, mir.OpMapSet:
 				// If cur is ONLY passed as the trailing Mem token, it does not escape!
 				if uv.Op.RequiresMem() && len(args) > 0 && args[len(args)-1] == cur.id {
 					passedAsData := false
@@ -521,6 +597,7 @@ func builtinNoEscapeParamMask(sym string) uint64 {
 		"crypto/md5.Sum", "crypto/sha1.Sum", "hash/crc32.ChecksumIEEE", "hash/crc32.Update":
 		return ^uint64(0)
 	case "strlen", "strnlen", "strcmp", "strncmp", "memcmp", "memchr", "memcpy", "memmove", "memset",
+		"__llgo2_memclr", "__llgo2_memmove", "__llgo2_memequal",
 		"reflect.mapaccess", "reflect.mapaccess_faststr",
 		"reflect.mapdelete", "reflect.mapdelete_faststr",
 		"reflect.mapassign0", "reflect.mapassign_faststr0",

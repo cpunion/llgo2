@@ -76,20 +76,37 @@ func syscallGetpagesizeImpl() int { return int(rtGetpagesize()) }
 
 //go:linkname timeRuntimeNow time.runtimeNow
 func timeRuntimeNow() (sec int64, nsec int32, mono int64) {
+	if b := rtSynctestCurBubble(); b != nil {
+		ns := rtSynctestNow(b)
+		return ns / 1_000_000_000, int32(ns % 1_000_000_000), 0
+	}
 	rtRealtimeNow(&sec, &nsec, &mono)
 	return sec, nsec, mono
 }
 
 //go:linkname timeRuntimeNano time.runtimeNano
 func timeRuntimeNano() int64 {
+	if b := rtSynctestCurBubble(); b != nil {
+		return rtSynctestNow(b)
+	}
 	return rtNanotime()
 }
 
 //go:linkname timeRuntimeIsBubbled time.runtimeIsBubbled
-func timeRuntimeIsBubbled() bool { return false }
+func timeRuntimeIsBubbled() bool {
+	return rtSynctestCurBubble() != nil
+}
 
 //go:linkname timeSleep time.Sleep
 func timeSleep(ns int64) {
+	if b := rtSynctestCurBubble(); b != nil {
+		if ns <= 0 {
+			Gosched()
+			return
+		}
+		rtSynctestSleep(b, ns)
+		return
+	}
 	rtSleepNs(ns)
 }
 
@@ -109,7 +126,7 @@ func osRuntimeArgs() []string {
 func osBeforeExit(exitCode int) {}
 
 //go:linkname osSigpipe os.sigpipe
-func osSigpipe() {}
+func osSigpipe() { rtRaiseSigpipe() }
 
 //go:linkname runtimeFcntlImpl runtime.fcntl
 func runtimeFcntlImpl(fd, cmd, arg int32) (int32, int32) {

@@ -40,6 +40,17 @@ typedef struct {
     _Atomic uint32_t notify;
 } llgo2_notify_list;
 
+typedef struct llgo2_synctest_notify_waiter {
+    struct llgo2_synctest_notify_waiter* next;
+    void*                                lp;
+    uint32_t                             ticket;
+    llgo2_synctest_bubble*               bubble;
+    _Atomic uint32_t                     wake_word;
+} llgo2_synctest_notify_waiter;
+
+static llgo2_fast_mutex g_synctest_notify_mu = { 0 };
+static llgo2_synctest_notify_waiter* g_synctest_notify_head = NULL;
+
 uint32_t __llgo2_notify_add(void* lp) {
     if (!lp) return 0;
     llgo2_notify_list* l = (llgo2_notify_list*)lp;
@@ -49,6 +60,34 @@ uint32_t __llgo2_notify_add(void* lp) {
 void __llgo2_notify_wait(void* lp, uint32_t ticket) {
     if (!lp) return;
     llgo2_notify_list* l = (llgo2_notify_list*)lp;
+    llgo2_synctest_bubble* b = tls_cur_bubble;
+    if (__builtin_expect(b != NULL, 0)) {
+        llgo2_synctest_notify_waiter w;
+        w.lp = lp;
+        w.ticket = ticket;
+        w.bubble = b;
+        atomic_store_explicit(&w.wake_word, 2u, memory_order_relaxed);
+        llgo2_fast_lock(&g_synctest_notify_mu);
+        uint32_t n = atomic_load_explicit(&l->notify, memory_order_acquire);
+        if ((int32_t)(ticket - n) < 0) {
+            llgo2_fast_unlock(&g_synctest_notify_mu);
+            return;
+        }
+        w.next = g_synctest_notify_head;
+        g_synctest_notify_head = &w;
+        llgo2_fast_lock(&b->mu);
+        b->running--;
+        synctest_signal_idle_locked(b);
+        llgo2_fast_unlock(&b->mu);
+        llgo2_fast_unlock(&g_synctest_notify_mu);
+
+        __llgo2_entersyscall();
+        while (atomic_load_explicit(&w.wake_word, memory_order_acquire) == 2u) {
+            llgo2_futex_wait(&w.wake_word, 2u);
+        }
+        __llgo2_exitsyscall();
+        return;
+    }
     __llgo2_entersyscall();
     for (;;) {
         uint32_t n = atomic_load_explicit(&l->notify, memory_order_acquire);
@@ -63,6 +102,45 @@ void __llgo2_notify_wait(void* lp, uint32_t ticket) {
 void __llgo2_notify_all(void* lp) {
     if (!lp) return;
     llgo2_notify_list* l = (llgo2_notify_list*)lp;
+    if (__builtin_expect(atomic_load_explicit(&g_synctest_active, memory_order_relaxed) != 0, 0)) {
+        llgo2_synctest_notify_waiter* woken = NULL;
+        bool bad_bubble = false;
+        llgo2_fast_lock(&g_synctest_notify_mu);
+        uint32_t w = atomic_load_explicit(&l->wait, memory_order_acquire);
+        uint32_t n = atomic_load_explicit(&l->notify, memory_order_relaxed);
+        if (n != w) {
+            atomic_store_explicit(&l->notify, w, memory_order_release);
+            llgo2_synctest_notify_waiter** pp = &g_synctest_notify_head;
+            while (*pp != NULL) {
+                llgo2_synctest_notify_waiter* node = *pp;
+                if (node->lp == lp && (int32_t)(node->ticket - w) < 0) {
+                    *pp = node->next;
+                    if (node->bubble != tls_cur_bubble) bad_bubble = true;
+                    llgo2_fast_lock(&node->bubble->mu);
+                    node->bubble->running++;
+                    llgo2_fast_unlock(&node->bubble->mu);
+                    node->next = woken;
+                    woken = node;
+                } else {
+                    pp = &node->next;
+                }
+            }
+        }
+        llgo2_fast_unlock(&g_synctest_notify_mu);
+        while (woken != NULL) {
+            llgo2_synctest_notify_waiter* next = woken->next;
+            atomic_store_explicit(&woken->wake_word, 1u, memory_order_release);
+            llgo2_futex_wake(&woken->wake_word, 1);
+            woken = next;
+        }
+        if (n != w) {
+            llgo2_futex_wake(&l->notify, 2);
+        }
+        if (bad_bubble) {
+            panic_throw_cstr("synctest: Cond.Broadcast called from outside bubble");
+        }
+        return;
+    }
     uint32_t w = atomic_load_explicit(&l->wait, memory_order_acquire);
     uint32_t n = atomic_load_explicit(&l->notify, memory_order_relaxed);
     if (n != w) {
@@ -74,6 +152,51 @@ void __llgo2_notify_all(void* lp) {
 void __llgo2_notify_one(void* lp) {
     if (!lp) return;
     llgo2_notify_list* l = (llgo2_notify_list*)lp;
+    if (__builtin_expect(atomic_load_explicit(&g_synctest_active, memory_order_relaxed) != 0, 0)) {
+        llgo2_synctest_notify_waiter* woken = NULL;
+        bool bad_bubble = false;
+        bool advanced = false;
+        llgo2_fast_lock(&g_synctest_notify_mu);
+        for (;;) {
+            uint32_t w = atomic_load_explicit(&l->wait, memory_order_acquire);
+            uint32_t n = atomic_load_explicit(&l->notify, memory_order_acquire);
+            if ((int32_t)(w - n) <= 0) break;
+            uint32_t next_n = n + 1u;
+            if (atomic_compare_exchange_weak_explicit(&l->notify, &n, next_n, memory_order_acq_rel, memory_order_relaxed)) {
+                advanced = true;
+                llgo2_synctest_notify_waiter** pp = &g_synctest_notify_head;
+                while (*pp != NULL) {
+                    llgo2_synctest_notify_waiter* node = *pp;
+                    if (node->lp == lp && (int32_t)(node->ticket - next_n) < 0) {
+                        *pp = node->next;
+                        if (node->bubble != tls_cur_bubble) bad_bubble = true;
+                        llgo2_fast_lock(&node->bubble->mu);
+                        node->bubble->running++;
+                        llgo2_fast_unlock(&node->bubble->mu);
+                        node->next = woken;
+                        woken = node;
+                    } else {
+                        pp = &node->next;
+                    }
+                }
+                break;
+            }
+        }
+        llgo2_fast_unlock(&g_synctest_notify_mu);
+        while (woken != NULL) {
+            llgo2_synctest_notify_waiter* next = woken->next;
+            atomic_store_explicit(&woken->wake_word, 1u, memory_order_release);
+            llgo2_futex_wake(&woken->wake_word, 1);
+            woken = next;
+        }
+        if (advanced) {
+            llgo2_futex_wake(&l->notify, 2);
+        }
+        if (bad_bubble) {
+            panic_throw_cstr("synctest: Cond.Signal called from outside bubble");
+        }
+        return;
+    }
     for (;;) {
         uint32_t w = atomic_load_explicit(&l->wait, memory_order_acquire);
         uint32_t n = atomic_load_explicit(&l->notify, memory_order_acquire);

@@ -341,6 +341,7 @@ type Block struct {
 // Func is the flat-arena Go-MIR container for one compiled function.
 type Func struct {
 	Name           string
+	Line           uint32 // Packed (fileIdx<<20)|relLine from HIR FuncSummary
 	Target         *target.Spec
 	TargetFeatures string // ADR-07 MIR FMV: LLVM "target-features" attribute (e.g. "+avx2,+avx")
 	NoInline       bool   // Prevent LLVM from hoisting FMV-outlined instructions above feature guards

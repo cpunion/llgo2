@@ -20,6 +20,7 @@ type runtimeTimer struct {
 	period    int64
 	f         func(any, uintptr, int64)
 	arg       any
+	bubble    unsafe.Pointer
 }
 
 var (
@@ -115,12 +116,15 @@ func runTimerManager() {
 func ensureTimerManager() {
 	rtSchedEnsureBG()
 	if rtAtomicCASPtr(&timerStarted, nil, unsafe.Pointer(&timerOne)) {
+		prev := rtSynctestSetBubble(nil)
 		go runTimerManager()
+		rtSynctestSetBubble(prev)
 	}
 }
 
 //go:linkname timeNewTimer time.newTimer
 func timeNewTimer(when, period int64, f func(any, uintptr, int64), arg any, cp unsafe.Pointer) unsafe.Pointer {
+	b := rtSynctestCurBubble()
 	rt := &runtimeTimer{
 		c:         cp,
 		initTimer: true,
@@ -128,6 +132,13 @@ func timeNewTimer(when, period int64, f func(any, uintptr, int64), arg any, cp u
 		period:    period,
 		f:         f,
 		arg:       arg,
+		bubble:    b,
+	}
+	if b != nil {
+		if when > 0 {
+			synctestAddTimer(rt)
+		}
+		return unsafe.Pointer(rt)
 	}
 	if when > 0 {
 		ensureTimerManager()
@@ -145,6 +156,9 @@ func timeStopTimer(p unsafe.Pointer) bool {
 		return false
 	}
 	rt := (*runtimeTimer)(p)
+	if rt.bubble != nil {
+		return synctestStopTimer(rt)
+	}
 	lockTimers()
 	wasActive := rt.active
 	rt.active = false
@@ -158,6 +172,9 @@ func timeResetTimer(p unsafe.Pointer, when, period int64) bool {
 		return false
 	}
 	rt := (*runtimeTimer)(p)
+	if rt.bubble != nil {
+		return synctestResetTimer(rt, when, period)
+	}
 	if when > 0 {
 		ensureTimerManager()
 	}

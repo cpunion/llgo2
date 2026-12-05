@@ -35,7 +35,12 @@
 #endif
 #endif
 #ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach/thread_act.h>
 #include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
+#include <mach-o/ldsyms.h>
+#include <sys/mman.h>
 #include <sys/sysctl.h>
 // Private Darwin kernel futex (used by libc++, libdispatch, Go runtime, Rust parking_lot).
 extern int __ulock_wait(uint32_t operation, void* addr, uint64_t value, uint32_t timeout);
@@ -45,6 +50,7 @@ extern int __ulock_wake(uint32_t operation, void* addr, uint64_t wake_value);
 #define LLGO2_ULF_NO_ERRNO        0x01000000u
 #elif defined(__linux__)
 #include <linux/futex.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #endif
 extern char** environ;
@@ -121,22 +127,54 @@ static inline uintptr_t llgo2_current_stack_top(void) {
 #endif
 }
 
+// Goroutine wait state codes (shared between C runtime and Go runtime.Stack).
+#define LLGO2_WAIT_RUNNING    0u
+#define LLGO2_WAIT_CHAN_RECV  1u
+#define LLGO2_WAIT_CHAN_SEND  2u
+#define LLGO2_WAIT_SELECT     3u
+#define LLGO2_WAIT_SEMACQUIRE 4u
+#define LLGO2_WAIT_SLEEP      5u
+#define LLGO2_WAIT_RUNNABLE   6u
+
 // ADR-09: Per-M 64B-aligned C-call state table for ~1ns inline TLS enter/exit
 // and lazy sysmon Detach-M (zero atomic RMW, zero global cache-line bounces).
-#define LLGO2_MAX_M_STATES 320
+#define LLGO2_MAX_M_STATES 640
 typedef struct __attribute__((aligned(64))) llgo2_m_state {
     _Atomic uint64_t  in_c_since;   // 0 = in Go, 1 = entered C, >=2 = sysmon timestamp
     _Atomic uint32_t  detached;     // 0 = normal, 1 = detached by sysmon -> exitsyscall_slow
     _Atomic uint32_t  in_use;       // 0 = free, 1 = owned by OS thread
     _Atomic uintptr_t gc_parked_sp; // Non-zero while parked in __llgo2_coro_run_sync
     uintptr_t         gc_stack_hi;  // High address (top) of this OS thread's C stack
+    _Atomic uintptr_t cur_coro;         // Currently executing llgo2_coro* on this OS thread (0 if idle)
+    _Atomic uintptr_t parked_fp;        // Valid FP while parked in futex/sema/sleep (0 if running)
+    _Atomic uintptr_t parked_resume_pc; // Resume fn PC+1 when parked in __llgo2_coro_run_sync
+    _Atomic uint8_t   wait_reason;      // LLGO2_WAIT_* state while parked
+#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
+    mach_port_t       mach_thread;  // Darwin Mach thread port for STW GC register+stack scan
+#endif
 } llgo2_m_state;
 
 llgo2_m_state __llgo2_m_states[LLGO2_MAX_M_STATES];
 static _Atomic int32_t g_m_states_hi = 1;
+static _Atomic uint32_t g_m_states_spin = 0;
 LLGO2_TLS llgo2_m_state* __llgo2_tls_m_state = &__llgo2_m_states[0];
 
+static inline void llgo2_m_states_lock(void) {
+    while (atomic_exchange_explicit(&g_m_states_spin, 1u, memory_order_acquire) != 0u) {
+#if defined(__aarch64__) || defined(__arm64__)
+        __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+        __asm__ volatile("pause" ::: "memory");
+#endif
+    }
+}
+
+static inline void llgo2_m_states_unlock(void) {
+    atomic_store_explicit(&g_m_states_spin, 0u, memory_order_release);
+}
+
 static inline llgo2_m_state* llgo2_m_state_claim(void) {
+    llgo2_m_states_lock();
     for (int32_t i = 1; i < LLGO2_MAX_M_STATES; i++) {
         uint32_t exp = 0;
         if (atomic_compare_exchange_strong_explicit(
@@ -145,25 +183,47 @@ static inline llgo2_m_state* llgo2_m_state_claim(void) {
             atomic_store_explicit(&__llgo2_m_states[i].in_c_since, 0u, memory_order_relaxed);
             atomic_store_explicit(&__llgo2_m_states[i].detached, 0u, memory_order_relaxed);
             atomic_store_explicit(&__llgo2_m_states[i].gc_parked_sp, 0u, memory_order_relaxed);
-            __llgo2_m_states[i].gc_stack_hi = 0;
+            atomic_store_explicit(&__llgo2_m_states[i].cur_coro, 0u, memory_order_relaxed);
+            atomic_store_explicit(&__llgo2_m_states[i].parked_fp, 0u, memory_order_relaxed);
+            atomic_store_explicit(&__llgo2_m_states[i].parked_resume_pc, 0u, memory_order_relaxed);
+            atomic_store_explicit(&__llgo2_m_states[i].wait_reason, LLGO2_WAIT_RUNNING, memory_order_relaxed);
+            __llgo2_m_states[i].gc_stack_hi = llgo2_current_stack_top();
+#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
+            __llgo2_m_states[i].mach_thread = mach_thread_self();
+#endif
             int32_t hi = atomic_load_explicit(&g_m_states_hi, memory_order_relaxed);
             while (i + 1 > hi && !atomic_compare_exchange_weak_explicit(
                     &g_m_states_hi, &hi, i + 1, memory_order_release, memory_order_relaxed)) {}
+            llgo2_m_states_unlock();
             __llgo2_tls_m_state = &__llgo2_m_states[i];
             return &__llgo2_m_states[i];
         }
     }
+    llgo2_m_states_unlock();
     __llgo2_tls_m_state = &__llgo2_m_states[0];
     return &__llgo2_m_states[0];
 }
 
 static inline void llgo2_m_state_release(llgo2_m_state* m) {
     if (!m || m == &__llgo2_m_states[0]) return;
+    llgo2_m_states_lock();
     atomic_store_explicit(&m->in_c_since, 0u, memory_order_relaxed);
+    atomic_store_explicit(&m->cur_coro, 0u, memory_order_relaxed);
+    atomic_store_explicit(&m->parked_fp, 0u, memory_order_relaxed);
+    atomic_store_explicit(&m->parked_resume_pc, 0u, memory_order_relaxed);
+    atomic_store_explicit(&m->wait_reason, LLGO2_WAIT_RUNNING, memory_order_relaxed);
     if (atomic_exchange_explicit(&m->detached, 0u, memory_order_acq_rel) != 0) {
         atomic_fetch_sub_explicit(&g_detached_m_count, 1, memory_order_relaxed);
     }
+#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
+    mach_port_t mt = m->mach_thread;
+    m->mach_thread = MACH_PORT_NULL;
+    if (mt != MACH_PORT_NULL) {
+        mach_port_deallocate(mach_task_self(), mt);
+    }
+#endif
     atomic_store_explicit(&m->in_use, 0u, memory_order_release);
+    llgo2_m_states_unlock();
 }
 
 void __llgo2_exitsyscall_slow(void* raw_m) {
@@ -178,7 +238,15 @@ void __llgo2_rt_init(void) {
     atomic_store_explicit(&__llgo2_preempt_flag, 0, memory_order_relaxed);
     atomic_store_explicit(&__llgo2_m_states[0].in_c_since, 0u, memory_order_relaxed);
     atomic_store_explicit(&__llgo2_m_states[0].detached, 0u, memory_order_relaxed);
+    atomic_store_explicit(&__llgo2_m_states[0].cur_coro, 0u, memory_order_relaxed);
+    atomic_store_explicit(&__llgo2_m_states[0].parked_fp, 0u, memory_order_relaxed);
+    atomic_store_explicit(&__llgo2_m_states[0].parked_resume_pc, 0u, memory_order_relaxed);
+    atomic_store_explicit(&__llgo2_m_states[0].wait_reason, LLGO2_WAIT_RUNNING, memory_order_relaxed);
     atomic_store_explicit(&__llgo2_m_states[0].in_use, 1u, memory_order_relaxed);
+    __llgo2_m_states[0].gc_stack_hi = llgo2_current_stack_top();
+#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
+    __llgo2_m_states[0].mach_thread = mach_thread_self();
+#endif
     __llgo2_tls_m_state = &__llgo2_m_states[0];
 #if LLGO2_HAS_PTHREAD
     const char* env = getenv("GOMAXPROCS");
@@ -215,37 +283,29 @@ static inline void llgo2_cpu_pause(void) {
 // Spill callee-saved general-purpose registers onto the C stack for conservative
 // GC root scanning without pulling in libc setjmp/longjmp symbols on DWARF-EH targets.
 static inline void llgo2_spill_callee_saved_regs(volatile uintptr_t out[16]) {
+    for (int i = 0; i < 16; i++) out[i] = 0;
 #if defined(__aarch64__) || defined(__arm64__)
-    register uintptr_t r19 __asm__("x19");
-    register uintptr_t r20 __asm__("x20");
-    register uintptr_t r21 __asm__("x21");
-    register uintptr_t r22 __asm__("x22");
-    register uintptr_t r23 __asm__("x23");
-    register uintptr_t r24 __asm__("x24");
-    register uintptr_t r25 __asm__("x25");
-    register uintptr_t r26 __asm__("x26");
-    register uintptr_t r27 __asm__("x27");
-    register uintptr_t r28 __asm__("x28");
-    register uintptr_t r29 __asm__("x29");
-    out[0] = r19; out[1] = r20; out[2] = r21; out[3] = r22;
-    out[4] = r23; out[5] = r24; out[6] = r25; out[7] = r26;
-    out[8] = r27; out[9] = r28; out[10] = r29;
-    __asm__ volatile("" : : "r"(out) : "memory");
-#elif defined(__x86_64__)
-    uintptr_t rbx, rbp, r12, r13, r14, r15;
     __asm__ volatile(
-        "movq %%rbx, %0\n\t"
-        "movq %%rbp, %1\n\t"
-        "movq %%r12, %2\n\t"
-        "movq %%r13, %3\n\t"
-        "movq %%r14, %4\n\t"
-        "movq %%r15, %5\n\t"
-        : "=r"(rbx), "=r"(rbp), "=r"(r12), "=r"(r13), "=r"(r14), "=r"(r15)
+        "stp x19, x20, [%0, #0]\n\t"
+        "stp x21, x22, [%0, #16]\n\t"
+        "stp x23, x24, [%0, #32]\n\t"
+        "stp x25, x26, [%0, #48]\n\t"
+        "stp x27, x28, [%0, #64]\n\t"
+        "str x29, [%0, #80]\n\t"
         :
+        : "r"(out)
         : "memory");
-    out[0] = rbx; out[1] = rbp; out[2] = r12;
-    out[3] = r13; out[4] = r14; out[5] = r15;
-    __asm__ volatile("" : : "r"(out) : "memory");
+#elif defined(__x86_64__)
+    __asm__ volatile(
+        "movq %%rbx, 0(%0)\n\t"
+        "movq %%rbp, 8(%0)\n\t"
+        "movq %%r12, 16(%0)\n\t"
+        "movq %%r13, 24(%0)\n\t"
+        "movq %%r14, 32(%0)\n\t"
+        "movq %%r15, 40(%0)\n\t"
+        :
+        : "r"(out)
+        : "memory");
 #else
     (void)out;
 #endif
@@ -353,6 +413,10 @@ void __llgo2_exit_c(void) {
     llgo2_m_state* m = __llgo2_tls_m_state;
     if (__builtin_expect(m != NULL, 1)) {
         atomic_store_explicit(&m->in_c_since, 0u, memory_order_relaxed);
+    atomic_store_explicit(&m->cur_coro, 0u, memory_order_relaxed);
+    atomic_store_explicit(&m->parked_fp, 0u, memory_order_relaxed);
+    atomic_store_explicit(&m->parked_resume_pc, 0u, memory_order_relaxed);
+    atomic_store_explicit(&m->wait_reason, LLGO2_WAIT_RUNNING, memory_order_relaxed);
         if (__builtin_expect(atomic_load_explicit(&m->detached, memory_order_relaxed) != 0, 0)) {
             __llgo2_exitsyscall_slow(m);
         }

@@ -26,9 +26,10 @@ type FrameLayout struct {
 	PtrTypeID    hir.TypeID
 	Size         int64
 	Align        int64
-	PtrData      int64
-	PtrBitmap    []uint64 // 1 bit per pointer-sized word in [0, PtrData)
-	Fields       []FrameField
+	PtrData        int64
+	PtrBitmap      []uint64 // 1 bit per pointer-sized word in [0, PtrData)
+	UintptrEscapes bool
+	Fields         []FrameField
 
 	StateFieldIdx  int32 // Field index of resume state discriminator (int32)
 	ResultFieldIdx int32 // Field index of return value (-1 if void)
@@ -76,11 +77,23 @@ func BuildFrameLayout(fn *mir.Func, pkg *hir.Package, analysis *Analysis, paramT
 	boolTid := ensureBasicType(pkg, hir.TypeBool, 1, 1)
 	rawPtrTid := ensureBasicType(pkg, hir.TypeUnsafePtr, ptrSize, ptrSize)
 
+	uintptrEscapes := false
+	for i := range pkg.Funcs {
+		if pkg.Str(pkg.Funcs[i].Sym) == fn.Name && (pkg.Funcs[i].Flags&hir.FlagUintptrEscapes) != 0 {
+			uintptrEscapes = true
+			break
+		}
+	}
+	fl.UintptrEscapes = uintptrEscapes
+
 	var ptrFields []pendingField
 	var scalarFields []pendingField
 
 	addField := func(name string, tid hir.TypeID, bind func(int32)) {
 		sz, al, hasPtr := typeLayoutInfo(pkg, tid, ptrSize)
+		if uintptrEscapes && int(tid) < len(pkg.Types) && pkg.Types[tid].Kind == hir.TypeUintptr {
+			hasPtr = true
+		}
 		pf := pendingField{
 			name:        name,
 			tid:         tid,
@@ -288,6 +301,13 @@ func BuildFrameLayout(fn *mir.Func, pkg *hir.Package, analysis *Analysis, paramT
 		if !f.HasPointers {
 			continue
 		}
+		if uintptrEscapes && int(f.Type) < len(pkg.Types) && pkg.Types[f.Type].Kind == hir.TypeUintptr {
+			word := f.Offset / ptrSize
+			if word >= 0 && int(word/64) < len(bitmap) {
+				bitmap[word/64] |= 1 << uint(word%64)
+			}
+			continue
+		}
 		markTypePointerBits(pkg, f.Type, f.Offset, ptrSize, bitmap)
 	}
 
@@ -350,113 +370,174 @@ func isSuspendOp(v *mir.Value, analysis *Analysis) bool {
 
 // computeLiveAcrossSuspends performs exact backward liveness across all suspend
 // points and returns the sorted list of SSA ValueIDs that cross at least one suspend.
+//
+// Uses per-variable SSA backward DFS over predecessors with an epoch marker so
+// large functions with thousands of blocks/suspends (e.g. chan/select5.go) run
+// in linear time and O(N) memory instead of quadratic per-block map copying.
 func computeLiveAcrossSuspends(fn *mir.Func, suspendSites []mir.ValueID) []mir.ValueID {
 	if len(suspendSites) == 0 {
 		return nil
 	}
-	isSuspend := make(map[mir.ValueID]bool, len(suspendSites))
-	for _, s := range suspendSites {
-		isSuspend[s] = true
-	}
-
-	// Standard block-level liveIn / liveOut fixpoint.
 	nBlks := len(fn.Blocks)
-	liveIn := make([]map[mir.ValueID]bool, nBlks)
-	liveOut := make([]map[mir.ValueID]bool, nBlks)
-	for i := 0; i < nBlks; i++ {
-		liveIn[i] = make(map[mir.ValueID]bool)
-		liveOut[i] = make(map[mir.ValueID]bool)
-	}
-
-	changed := true
-	for changed {
-		changed = false
-		for bi := nBlks - 1; bi >= 0; bi-- {
-			b := &fn.Blocks[bi]
-			// liveOut[b] = union of liveIn[s] for succs s.
-			out := make(map[mir.ValueID]bool)
-			for _, s := range b.Succs {
-				for vid := range liveIn[s] {
-					out[vid] = true
-				}
-			}
-			// Walk backwards through block to compute liveIn[b].
-			cur := make(map[mir.ValueID]bool, len(out))
-			for vid := range out {
-				cur[vid] = true
-			}
-			if b.Cond != mir.NoValue {
-				cur[b.Cond] = true
-			}
-			if b.RetVal != mir.NoValue {
-				cur[b.RetVal] = true
-			}
-			for j := len(b.Values) - 1; j >= 0; j-- {
-				vid := b.Values[j]
-				delete(cur, vid)
-				v := &fn.Values[vid]
-				if v.Op == mir.OpPhi {
-					continue
-				}
-				args := fn.ValueArgs(vid)
-				nData := len(args)
-				if v.Op.RequiresMem() && nData > 0 {
-					nData--
-				}
-				for k := 0; k < nData; k++ {
-					cur[args[k]] = true
-				}
-			}
-			// Also add OpPhi incoming args to predecessor liveOut directly via liveIn.
-			if len(cur) != len(liveIn[bi]) || len(out) != len(liveOut[bi]) {
-				liveIn[bi] = cur
-				liveOut[bi] = out
-				changed = true
-			}
+	nVals := len(fn.Values)
+	isSuspend := make([]bool, nVals)
+	for _, s := range suspendSites {
+		if int(s) < nVals {
+			isSuspend[s] = true
 		}
 	}
 
-	// Collect all values live right after any suspend point.
-	crossing := make(map[mir.ValueID]bool)
-	for bi := range fn.Blocks {
+	// Record per-block suspend positions, per-value def (block, pos), and predecessors.
+	blockSuspends := make([][]int, nBlks)
+	firstSuspend := make([]int, nBlks)
+	lastSuspend := make([]int, nBlks)
+	preds := make([][]int, nBlks)
+	defBlk := make([]int, nVals)
+	defPos := make([]int, nVals)
+	for i := 0; i < nVals; i++ {
+		defBlk[i] = -1
+		defPos[i] = -1
+	}
+
+	type valUse struct {
+		blk int
+		pos int
+	}
+	usesByVal := make([][]valUse, nVals)
+
+	for bi := 0; bi < nBlks; bi++ {
 		b := &fn.Blocks[bi]
-		cur := make(map[mir.ValueID]bool, len(liveOut[bi]))
-		for vid := range liveOut[bi] {
-			cur[vid] = true
+		firstSuspend[bi] = -1
+		lastSuspend[bi] = -1
+		for _, s := range b.Succs {
+			si := int(s)
+			if si >= 0 && si < nBlks {
+				preds[si] = append(preds[si], bi)
+			}
 		}
-		if b.Cond != mir.NoValue {
-			cur[b.Cond] = true
-		}
-		if b.RetVal != mir.NoValue {
-			cur[b.RetVal] = true
-		}
-		for j := len(b.Values) - 1; j >= 0; j-- {
-			vid := b.Values[j]
-			delete(cur, vid)
-			if isSuspend[vid] {
-				for live := range cur {
-					crossing[live] = true
+		for j, vid := range b.Values {
+			vi := int(vid)
+			if vi < 0 || vi >= nVals {
+				continue
+			}
+			defBlk[vi] = bi
+			defPos[vi] = j
+			if isSuspend[vi] {
+				if firstSuspend[bi] < 0 {
+					firstSuspend[bi] = j
+				}
+				lastSuspend[bi] = j
+				blockSuspends[bi] = append(blockSuspends[bi], j)
+			}
+			v := &fn.Values[vi]
+			if v.Op == mir.OpPhi {
+				continue
+			}
+			args := fn.ValueArgs(vid)
+			nData := len(args)
+			if v.Op.RequiresMem() && nData > 0 {
+				nData--
+			}
+			for k := 0; k < nData; k++ {
+				ai := int(args[k])
+				if ai >= 0 && ai < nVals {
+					usesByVal[ai] = append(usesByVal[ai], valUse{blk: bi, pos: j})
 				}
 			}
-			v := &fn.Values[vid]
-			if v.Op != mir.OpPhi {
-				args := fn.ValueArgs(vid)
-				nData := len(args)
-				if v.Op.RequiresMem() && nData > 0 {
-					nData--
-				}
-				for k := 0; k < nData; k++ {
-					cur[args[k]] = true
-				}
-			}
+		}
+		termPos := len(b.Values)
+		if b.Cond != mir.NoValue && int(b.Cond) < nVals {
+			usesByVal[b.Cond] = append(usesByVal[b.Cond], valUse{blk: bi, pos: termPos})
+		}
+		if b.RetVal != mir.NoValue && int(b.RetVal) < nVals {
+			usesByVal[b.RetVal] = append(usesByVal[b.RetVal], valUse{blk: bi, pos: termPos})
 		}
 	}
 
-	out := make([]mir.ValueID, 0, len(crossing))
-	for i := range fn.Values {
-		vid := mir.ValueID(i)
-		if crossing[vid] {
-			out = append(out, vid)
+	hasSuspendBetween := func(bi, lo, hi int) bool {
+		sp := blockSuspends[bi]
+		if len(sp) == 0 {
+			return false
+		}
+		// sp is strictly increasing; binary search for first element > lo.
+		l, r := 0, len(sp)
+		for l < r {
+			m := int(uint(l+r) >> 1)
+			if sp[m] <= lo {
+				l = m + 1
+			} else {
+				r = m
+			}
+		}
+		return l < len(sp) && sp[l] < hi
+	}
+
+	visited := make([]uint32, nBlks)
+	var epoch uint32
+	work := make([]int, 0, 64)
+	var out []mir.ValueID
+
+	for vi := 0; vi < nVals; vi++ {
+		uses := usesByVal[vi]
+		if len(uses) == 0 {
+			continue
+		}
+		dBlk := defBlk[vi]
+		dPos := defPos[vi]
+		crossed := false
+		epoch++
+		if epoch == 0 {
+			for i := range visited {
+				visited[i] = 0
+			}
+			epoch = 1
+		}
+		work = work[:0]
+
+		for _, u := range uses {
+			if u.blk == dBlk && u.pos > dPos {
+				if hasSuspendBetween(dBlk, dPos, u.pos) {
+					crossed = true
+					break
+				}
+				continue
+			}
+			if firstSuspend[u.blk] >= 0 && firstSuspend[u.blk] < u.pos {
+				crossed = true
+				break
+			}
+			for _, p := range preds[u.blk] {
+				if visited[p] != epoch {
+					visited[p] = epoch
+					work = append(work, p)
+				}
+			}
+		}
+
+		for !crossed && len(work) > 0 {
+			p := work[len(work)-1]
+			work = work[:len(work)-1]
+			if p == dBlk {
+				if lastSuspend[p] > dPos {
+					crossed = true
+					break
+				}
+				continue
+			}
+			if firstSuspend[p] >= 0 {
+				crossed = true
+				break
+			}
+			for _, pp := range preds[p] {
+				if visited[pp] != epoch {
+					visited[pp] = epoch
+					work = append(work, pp)
+				}
+			}
+		}
+
+		if crossed {
+			out = append(out, mir.ValueID(vi))
 		}
 	}
 	return out

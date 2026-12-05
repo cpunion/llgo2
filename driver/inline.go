@@ -33,6 +33,13 @@ type inlineCandidate struct {
 
 // crossPkgInlineIndex is an immutable, concurrency-safe read-only index built
 // once after Phase 2 reachability and shared across all parallel Phase 3 workers.
+type escCandidate struct {
+	sym  string
+	pkg  *hir.Package
+	fs   *hir.FuncSummary
+	body *hir.FuncBody
+}
+
 type crossPkgInlineIndex struct {
 	noEscapeMask map[string]uint64
 	inlineables  map[string]*inlineCandidate
@@ -61,12 +68,6 @@ func buildCrossPkgInlineIndex(
 	}
 	sort.Strings(pkgPaths)
 
-	type escCandidate struct {
-		sym  string
-		pkg  *hir.Package
-		fs   *hir.FuncSummary
-		body *hir.FuncBody
-	}
 	var escCands []escCandidate
 	h := sha256.New()
 	for _, pkgPath := range pkgPaths {
@@ -105,10 +106,7 @@ func buildCrossPkgInlineIndex(
 			if fs.LinkNamespace != directive.LinkGo || fs.BuiltinOp != directive.BuiltinNone {
 				continue
 			}
-			if len(fs.ParamNames) > 0 && r.Pkg.Str(fs.ParamNames[0]) == ".env" {
-				continue
-			}
-			if fs.InlineCost == 0 || fs.InlineCost > 2000 {
+			if fs.InlineCost > 2000 {
 				continue
 			}
 			body, err := r.DecodeBody(fs.ID)
@@ -116,14 +114,11 @@ func buildCrossPkgInlineIndex(
 				continue
 			}
 			escCands = append(escCands, escCandidate{sym: sym, pkg: r.Pkg, fs: fs, body: body})
-			// Compute pass-1 conservative parameter no-escape bitmask.
-			if mask := computeHIRNoEscapeMask(r.Pkg, fs, body, idx.noEscapeMask); mask != 0 {
-				idx.noEscapeMask[sym] |= mask
-			}
+			isEnvClosure := len(fs.ParamNames) > 0 && r.Pkg.Str(fs.ParamNames[0]) == ".env"
 			// Register small safe non-suspending functions as available_externally candidates.
-			// Skip LinkOnceODR generic instantiations ("[") and synthetic wrappers ("$")
+			// Skip closures, LinkOnceODR generic instantiations ("[") and synthetic wrappers ("$")
 			// since LLVM may drop unreferenced LinkOnceODR definitions in their home .o.
-			if fs.InlineCost <= maxCrossPkgInlineCost &&
+			if !isEnvClosure && fs.InlineCost > 0 && fs.InlineCost <= maxCrossPkgInlineCost &&
 				!strings.ContainsAny(sym, "[$") &&
 				(fs.Flags&(hir.FlagNoInline|hir.FlagMaySuspend)) == 0 &&
 				isSafeCrossPkgInlineBody(r.Pkg, body) {
@@ -141,23 +136,110 @@ func buildCrossPkgInlineIndex(
 			}
 		}
 	}
-	// Pass 2: propagate interprocedural no-escape masks across helper calls
-	// (e.g. (*strings.Builder).WriteString -> grow, (*path.lazybuf).append -> prepend).
-	for pass := 0; pass < 2; pass++ {
+	solveEscCandsNoEscape(escCands, idx.noEscapeMask)
+	idx.fingerprint = hex.EncodeToString(h.Sum(nil))[:10]
+	return idx
+}
+
+func solveEscCandsNoEscape(escCands []escCandidate, out map[string]uint64) {
+	if len(escCands) == 0 {
+		return
+	}
+	optMasks := make(map[string]uint64, len(out)+len(escCands))
+	for sym, m := range out {
+		optMasks[sym] = m
+	}
+	for _, ec := range escCands {
+		if _, pinned := out[ec.sym]; pinned {
+			continue
+		}
+		nParams := len(ec.fs.ParamTypes)
+		if nParams == 0 || nParams > 64 {
+			continue
+		}
+		allMask := (uint64(1) << uint(nParams)) - 1
+		if nParams == 64 {
+			allMask = ^uint64(0)
+		} else if len(ec.fs.ParamNames) > 0 && ec.pkg.Str(ec.fs.ParamNames[0]) == ".env" {
+			allMask |= uint64(1) << 63
+		}
+		optMasks[ec.sym] = allMask
+	}
+	converged := false
+	for iter := 0; iter < 32; iter++ {
 		changed := false
 		for _, ec := range escCands {
-			mask := computeHIRNoEscapeMask(ec.pkg, ec.fs, ec.body, idx.noEscapeMask)
-			if (mask &^ idx.noEscapeMask[ec.sym]) != 0 {
-				idx.noEscapeMask[ec.sym] |= mask
+			if _, pinned := out[ec.sym]; pinned {
+				continue
+			}
+			cur := optMasks[ec.sym]
+			if cur == 0 {
+				continue
+			}
+			next := cur & computeHIRNoEscapeMask(ec.pkg, ec.fs, ec.body, optMasks)
+			if next != cur {
+				optMasks[ec.sym] = next
 				changed = true
 			}
 		}
 		if !changed {
+			converged = true
 			break
 		}
 	}
-	idx.fingerprint = hex.EncodeToString(h.Sum(nil))[:10]
-	return idx
+	if converged {
+		for _, ec := range escCands {
+			if m := optMasks[ec.sym]; m != 0 {
+				out[ec.sym] |= m
+			}
+		}
+	}
+}
+
+// computePackageNoEscapeMasks computes intra-package parameter no-escape bitmasks
+// (including local closures and mutually recursive functions) at -O0 / -g where the
+// cross-package inline index is not built.
+func computePackageNoEscapeMasks(reader *hir.Reader, keepFuncs map[hir.FuncID]bool) map[string]uint64 {
+	if reader == nil || reader.Pkg == nil || reader.Pkg.Path == "runtime" {
+		return nil
+	}
+	out := make(map[string]uint64)
+	var escCands []escCandidate
+	for i := range reader.Pkg.Funcs {
+		fs := &reader.Pkg.Funcs[i]
+		if keepFuncs != nil && !keepFuncs[fs.ID] {
+			continue
+		}
+		sym := reader.Pkg.Str(fs.Sym)
+		if sym == "" {
+			continue
+		}
+		if (fs.Flags & hir.FlagNoEscape) != 0 {
+			out[sym] = ^uint64(0)
+			if linkSym := reader.Pkg.Str(fs.LinkSymbol); linkSym != "" {
+				out[linkSym] = ^uint64(0)
+			}
+		}
+		if (fs.Flags & hir.FlagHasBody) == 0 {
+			continue
+		}
+		if (fs.Flags & (hir.FlagIsInit | hir.FlagGeneric | hir.FlagVariadicC)) != 0 {
+			continue
+		}
+		if fs.LinkNamespace != directive.LinkGo || fs.BuiltinOp != directive.BuiltinNone {
+			continue
+		}
+		if fs.InlineCost > 2000 {
+			continue
+		}
+		body, err := reader.DecodeBody(fs.ID)
+		if err != nil || body == nil {
+			continue
+		}
+		escCands = append(escCands, escCandidate{sym: sym, pkg: reader.Pkg, fs: fs, body: body})
+	}
+	solveEscCandsNoEscape(escCands, out)
+	return out
 }
 
 func (idx *crossPkgInlineIndex) NoEscapeMask(sym string) uint64 {
@@ -189,11 +271,13 @@ func computeHIRNoEscapeMask(pkg *hir.Package, fs *hir.FuncSummary, body *hir.Fun
 		return 0
 	}
 
+	isEnvFunc := len(fs.ParamNames) > 0 && pkg.Str(fs.ParamNames[0]) == ".env"
 	isPtrType := func(tid hir.TypeID) bool {
 		return int(tid) < len(pkg.Types) && pkg.Types[tid].Kind == hir.TypePointer
 	}
 
 	escaped := uint64(0)
+	envSelfEscaped := false
 	var markExprEscaped func(e *hir.Expr)
 	var markAddrEscaped func(e *hir.Expr)
 	var scanExpr func(e *hir.Expr)
@@ -206,6 +290,9 @@ func computeHIRNoEscapeMask(pkg *hir.Package, fs *hir.FuncSummary, body *hir.Fun
 		if e.Kind == hir.ExprLocal {
 			if p, ok := localToParam[e.LocalIdx]; ok {
 				escaped |= uint64(1) << uint(p)
+				if isEnvFunc && p == 0 {
+					envSelfEscaped = true
+				}
 			}
 			return
 		}
@@ -225,10 +312,22 @@ func computeHIRNoEscapeMask(pkg *hir.Package, fs *hir.FuncSummary, body *hir.Fun
 		case hir.ExprLocal:
 			if p, ok := localToParam[e.LocalIdx]; ok {
 				escaped |= uint64(1) << uint(p)
+				if isEnvFunc && p == 0 {
+					envSelfEscaped = true
+				}
 			}
 			return
 		case hir.ExprField:
 			if len(e.Args) > 0 && isPtrType(e.Args[0].Type) {
+				// For closure .env structs, env.field_k holds the pointer &capturedVar (or
+				// a copied defer arg); escaping env.field_k escapes that captured variable
+				// (bit 0 = 0), but does NOT escape the .env struct pointer itself (bit 63)!
+				if isEnvFunc && e.Args[0].Kind == hir.ExprLocal {
+					if p, ok := localToParam[e.Args[0].LocalIdx]; ok && p == 0 {
+						escaped |= 1
+						return
+					}
+				}
 				scanExpr(&e.Args[0])
 				return
 			}
@@ -246,6 +345,12 @@ func computeHIRNoEscapeMask(pkg *hir.Package, fs *hir.FuncSummary, body *hir.Fun
 			for i := range e.Args {
 				scanExpr(&e.Args[i])
 			}
+			return
+		case hir.ExprCall, hir.ExprForeignCall, hir.ExprExtCall, hir.ExprCallClosure:
+			// A call's return value escaping does NOT escape its callee or non-escaping arguments
+			// (any parameter that can flow into a callee's return value is already marked escaped
+			// by StmtReturn inside the callee's own mask).
+			scanExpr(e)
 			return
 		case hir.ExprConvert:
 			// Converting []byte -> string or string -> []byte copies data; does not escape input.
@@ -304,9 +409,19 @@ func computeHIRNoEscapeMask(pkg *hir.Package, fs *hir.FuncSummary, body *hir.Fun
 				markAddrEscaped(&e.Args[i])
 			}
 			return
+		case hir.ExprCallClosure:
+			// Invoking a closure parameter fn(args...) does NOT escape fn (Args[0]) itself;
+			// only the arguments passed to an unknown closure escape.
+			if len(e.Args) > 0 {
+				scanExpr(&e.Args[0])
+				for i := 1; i < len(e.Args); i++ {
+					markExprEscaped(&e.Args[i])
+				}
+			}
+			return
 		case hir.ExprClosure, hir.ExprMakeIface, hir.ExprComposite,
 			hir.ExprAppend, hir.ExprAppendSpread, hir.ExprSlice,
-			hir.ExprCallClosure, hir.ExprIfaceCall, hir.ExprPanic:
+			hir.ExprIfaceCall, hir.ExprPanic:
 			for i := range e.Args {
 				markExprEscaped(&e.Args[i])
 			}
@@ -338,10 +453,10 @@ func computeHIRNoEscapeMask(pkg *hir.Package, fs *hir.FuncSummary, body *hir.Fun
 			case hir.StmtReturn:
 				markExprEscaped(&st.Expr)
 			case hir.StmtAssign:
-				// Assigning a param into another local could let it escape later;
-				// conservatively mark any param referenced in RHS as escaping unless
-				// RHS is a pure read/primitive op (e.g. len(p), p[i], p.field).
-				if st.Expr.Kind == hir.ExprLocal {
+				// Assigning a param (or closure .env capture pointer) into another local could
+				// let it escape later; conservatively mark it escaped unless RHS is a pure read.
+				if st.Expr.Kind == hir.ExprLocal || st.Expr.Kind == hir.ExprAddr ||
+					st.Expr.Kind == hir.ExprConvert || (isEnvFunc && st.Expr.Kind == hir.ExprField) {
 					markExprEscaped(&st.Expr)
 				} else {
 					scanExpr(&st.Expr)
@@ -370,7 +485,11 @@ func computeHIRNoEscapeMask(pkg *hir.Package, fs *hir.FuncSummary, body *hir.Fun
 	if nParams == 64 {
 		allMask = ^uint64(0)
 	}
-	return allMask &^ escaped
+	res := allMask &^ escaped
+	if isEnvFunc && !envSelfEscaped && nParams < 64 {
+		res |= uint64(1) << 63
+	}
+	return res
 }
 
 func isSafeCrossPkgInlineBody(pkg *hir.Package, body *hir.FuncBody) bool {
@@ -498,10 +617,11 @@ func importCrossPkgInlines(
 		typesCloned = true
 	}
 
-	// Cache per-source-package (typeBase, strBase) offsets in unit.Types/unit.Strings.
+	// Cache per-source-package (typeBase, strBase, fileBase) offsets in unit.
 	type pkgOffsets struct {
 		typeBase hir.TypeID
 		strBase  hir.StrID
+		fileBase uint32
 	}
 	importedPkgs := make(map[string]pkgOffsets)
 	ensureSrcPkgTypes := func(cand *inlineCandidate) pkgOffsets {
@@ -512,6 +632,10 @@ func importCrossPkgInlines(
 		off := pkgOffsets{
 			typeBase: hir.TypeID(len(unit.Types)),
 			strBase:  hir.StrID(len(unit.Strings)),
+			fileBase: uint32(len(unit.Files)),
+		}
+		for _, fsid := range cand.pkg.Files {
+			unit.Files = append(unit.Files, cand.pkg.Str(fsid))
 		}
 		unit.Strings = append(unit.Strings, cand.pkg.Strings...)
 		for _, td := range cand.pkg.Types {
@@ -652,8 +776,21 @@ func importCrossPkgInlines(
 		}
 
 		off := ensureSrcPkgTypes(cand)
+		shiftLine := func(packed uint32) uint32 {
+			fi := packed >> 20
+			if fi == 0 {
+				return packed
+			}
+			nfi := fi + off.fileBase
+			if nfi > 0xFFF {
+				nfi = 0xFFF
+			}
+			return (nfi << 20) | (packed & 0xFFFFF)
+		}
+		mfn.Line = shiftLine(mfn.Line)
 		for i := range mfn.Values {
 			mfn.Values[i].Type = shiftType(mfn.Values[i].Type, off.typeBase)
+			mfn.Values[i].Line = shiftLine(mfn.Values[i].Line)
 		}
 
 		shiftedParams := make([]hir.TypeID, len(cand.fs.ParamTypes))

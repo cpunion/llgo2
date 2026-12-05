@@ -22,6 +22,13 @@ func isDirectIfaceValueType(t types2.Type) bool {
 	return false
 }
 
+func methodPkgPath(m *types2.Func) string {
+	if m == nil || m.Exported() || m.Pkg() == nil {
+		return ""
+	}
+	return m.Pkg().Path()
+}
+
 func sortedInterfaceMethods(iface *types2.Interface) []*types2.Func {
 	n := iface.NumMethods()
 	if n == 0 {
@@ -32,16 +39,27 @@ func sortedInterfaceMethods(iface *types2.Interface) []*types2.Func {
 		methods[i] = iface.Method(i)
 	}
 	sort.Slice(methods, func(i, j int) bool {
-		return methods[i].Name() < methods[j].Name()
+		if methods[i].Name() != methods[j].Name() {
+			return methods[i].Name() < methods[j].Name()
+		}
+		return methodPkgPath(methods[i]) < methodPkgPath(methods[j])
 	})
 	return methods
 }
 
-func findInterfaceMethodSlot(iface *types2.Interface, name string) int {
+func findInterfaceMethodSlot(iface *types2.Interface, fn *types2.Func) int {
 	methods := sortedInterfaceMethods(iface)
-	for i, m := range methods {
-		if m.Name() == name {
-			return i
+	if fn != nil {
+		wantID := fn.Id()
+		for i, m := range methods {
+			if m.Id() == wantID {
+				return i
+			}
+		}
+		for i, m := range methods {
+			if m.Name() == fn.Name() {
+				return i
+			}
 		}
 	}
 	return 0
@@ -127,6 +145,22 @@ func concreteTypeSym(t types2.Type, defaultPkg string) string {
 	return canonicalTypeKey(t)
 }
 
+func (b *builder) concreteTypeSym(t types2.Type) string {
+	t = types2.Unalias(t)
+	if ptr, ok := t.(*types2.Pointer); ok {
+		if named, ok := types2.Unalias(ptr.Elem()).(*types2.Named); ok && named.Obj() != nil {
+			return "*" + stripPkgNameSep(b.formatTypeName(named, false, make(map[types2.Type]bool)))
+		}
+	}
+	if named, ok := t.(*types2.Named); ok && named.Obj() != nil {
+		return stripPkgNameSep(b.formatTypeName(named, false, make(map[types2.Type]bool)))
+	}
+	if b.curGenericScope != nil && b.typeContainsLocalInCurGeneric(t, make(map[types2.Type]bool)) {
+		return stripPkgNameSep(b.formatTypeName(t, false, make(map[types2.Type]bool)))
+	}
+	return canonicalTypeKey(t)
+}
+
 func (fb *funcBuilder) maybeBoxInterface(e Expr, srcType, dstType types2.Type, line uint32) Expr {
 	srcType = fb.resolveType(srcType)
 	dstType = fb.resolveType(dstType)
@@ -174,7 +208,7 @@ func (fb *funcBuilder) maybeBoxInterface(e Expr, srcType, dstType types2.Type, l
 		}
 		return e
 	}
-	cSym := concreteTypeSym(srcType, fb.b.pkg.Path)
+	cSym := fb.b.concreteTypeSym(srcType)
 	vtIdx := fb.b.getOrCreateVTable(srcType, iface, dstTid, cSym)
 	return Expr{
 		Kind:   ExprMakeIface,
@@ -254,13 +288,13 @@ func (b *builder) getOrCreateVTable(srcType types2.Type, iface *types2.Interface
 	var allMNames, allMSyms, allMDirectSyms []StrID
 	seenM := make(map[string]bool)
 	for _, fn := range collectTypeMethods(srcType) {
-		if fn == nil || seenM[fn.Name()] {
+		if fn == nil || seenM[fn.Id()] {
 			continue
 		}
-		if fm := b.cp.Meta.FuncByObj[fn.Origin()]; fm != nil && fm.NoInterface {
+		if b.isNoInterfaceFunc(fn) {
 			continue
 		}
-		seenM[fn.Name()] = true
+		seenM[fn.Id()] = true
 		lookupPkg := fn.Pkg()
 		if lookupPkg == nil {
 			lookupPkg = b.cp.Pkg
@@ -349,7 +383,7 @@ func (b *builder) ensureReflectVTables(t types2.Type, depth int) {
 		b.ensureReflectVTables(ptr.Elem(), depth)
 		return
 	}
-	cSym := concreteTypeSym(t, b.pkg.Path)
+	cSym := b.concreteTypeSym(t)
 	if cSym == "" || b.reflectVTVisited[cSym] {
 		return
 	}
@@ -373,7 +407,7 @@ func (b *builder) ensureReflectVTables(t types2.Type, depth int) {
 		}
 		ptrT := types2.NewPointer(t)
 		if len(collectTypeMethods(ptrT)) > 0 {
-			ptrSym := concreteTypeSym(ptrT, b.pkg.Path)
+			ptrSym := b.concreteTypeSym(ptrT)
 			b.getOrCreateVTable(ptrT, nil, 0, ptrSym)
 		}
 	}
@@ -403,6 +437,27 @@ func (b *builder) ensureReflectVTables(t types2.Type, depth int) {
 	}
 }
 
+func (b *builder) isNoInterfaceFunc(fn *types2.Func) bool {
+	if fn == nil {
+		return false
+	}
+	orig := fn.Origin()
+	if fm := b.cp.Meta.FuncByObj[orig]; fm != nil && fm.NoInterface {
+		return true
+	}
+	if orig.Pkg() != nil && b.deps != nil {
+		if depPkg := b.deps[orig.Pkg().Path()]; depPkg != nil {
+			sym := FuncSymbol(orig)
+			for i := range depPkg.Funcs {
+				if (depPkg.Funcs[i].Flags&FlagNoInterface) != 0 && depPkg.Str(depPkg.Funcs[i].Sym) == sym {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func collectTypeMethods(t types2.Type) []*types2.Func {
 	raw := collectTypeMethodsRec(t, make(map[types2.Type]bool))
 	if len(raw) == 0 {
@@ -414,7 +469,7 @@ func collectTypeMethods(t types2.Type) []*types2.Func {
 	seen := make(map[string]bool, len(raw))
 	out := make([]*types2.Func, 0, len(raw))
 	for _, fn := range raw {
-		if fn == nil || seen[fn.Name()] {
+		if fn == nil || seen[fn.Id()] {
 			continue
 		}
 		obj, _, _ := types2.LookupFieldOrMethod(t, isPtr, fn.Pkg(), fn.Name())
@@ -422,7 +477,7 @@ func collectTypeMethods(t types2.Type) []*types2.Func {
 		if !ok || ofn == nil {
 			continue
 		}
-		seen[fn.Name()] = true
+		seen[fn.Id()] = true
 		out = append(out, ofn)
 	}
 	return out
@@ -604,7 +659,7 @@ func (fb *funcBuilder) makeTypeAssertExpr(targetT types2.Type, xExpr Expr, resTi
 			Line:    line,
 		}
 	}
-	cSym := concreteTypeSym(targetT, fb.b.pkg.Path)
+	cSym := fb.b.concreteTypeSym(targetT)
 	return Expr{
 		Kind:    ExprTypeAssert,
 		Type:    resTid,
@@ -662,13 +717,7 @@ func (b *builder) getOrCreateValRecvWrapper(fn *types2.Func, origSym string) str
 	var callExpr Expr
 	if sig != nil && sig.Recv() != nil {
 		if recvIface, isIface := sig.Recv().Type().Underlying().(*types2.Interface); isIface {
-			mIdx := 0
-			for i, im := range sortedInterfaceMethods(recvIface) {
-				if im.Name() == fn.Name() {
-					mIdx = i
-					break
-				}
-			}
+			mIdx := findInterfaceMethodSlot(recvIface, fn)
 			callExpr = Expr{Kind: ExprIfaceCall, Type: retTid, FieldIdx: int32(mIdx), StrVal: b.pkg.Intern(fn.Name()), Args: callArgs}
 		}
 	}
@@ -861,13 +910,7 @@ func (b *builder) getOrCreatePromotedWrapper(srcType types2.Type, cSym string, f
 		callExpr = Expr{Kind: ExprIfaceCall, Type: retTid, FieldIdx: int32(mIdx), StrVal: b.pkg.Intern(fn.Name()), Args: callArgs}
 	} else if sig != nil && sig.Recv() != nil {
 		if recvIface, isIface := sig.Recv().Type().Underlying().(*types2.Interface); isIface {
-			mIdx := 0
-			for i, im := range sortedInterfaceMethods(recvIface) {
-				if im.Name() == fn.Name() {
-					mIdx = i
-					break
-				}
-			}
+			mIdx := findInterfaceMethodSlot(recvIface, fn)
 			callExpr = Expr{Kind: ExprIfaceCall, Type: retTid, FieldIdx: int32(mIdx), StrVal: b.pkg.Intern(fn.Name()), Args: callArgs}
 		}
 	}
@@ -1015,7 +1058,7 @@ func (b *builder) getOrCreateMethodExprThunk(fn *types2.Func, recvT types2.Type,
 
 	var callExpr Expr
 	if recvIface, isIface := curT.Underlying().(*types2.Interface); isIface {
-		mIdx := findInterfaceMethodSlot(recvIface, fn.Name())
+		mIdx := findInterfaceMethodSlot(recvIface, fn)
 		callArgs := append([]Expr{recvExpr}, restArgs...)
 		callExpr = Expr{Kind: ExprIfaceCall, Type: retTid, FieldIdx: int32(mIdx), StrVal: b.pkg.Intern(fn.Name()), Args: callArgs}
 	} else {
@@ -1045,6 +1088,14 @@ func (b *builder) getOrCreateMethodExprThunk(fn *types2.Func, recvT types2.Type,
 	} else {
 		body.Stmts = []Stmt{{Kind: StmtExpr, Expr: callExpr}, {Kind: StmtReturn}}
 	}
+	var targetLine uint32
+	if monoFID != 0 && int(monoFID) < len(b.pkg.Funcs) {
+		targetLine = b.pkg.Funcs[monoFID].Line
+	} else if origFID, ok := b.funcMap[fn]; ok && int(origFID) < len(b.pkg.Funcs) {
+		targetLine = b.pkg.Funcs[origFID].Line
+	} else if fn != nil {
+		targetLine = b.encodePos(fn.Pos())
+	}
 	b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
 		ID:          fid,
 		Name:        b.pkg.Intern(thunkSym),
@@ -1053,6 +1104,7 @@ func (b *builder) getOrCreateMethodExprThunk(fn *types2.Func, recvT types2.Type,
 		ParamTypes:  pTypes,
 		ResultTypes: rTypes,
 		Flags:       FlagHasBody | FlagExportableBody,
+		Line:        targetLine,
 	})
 	b.pkg.Bodies[fid] = body
 	b.thunkMap[cacheKey] = fid
@@ -1120,13 +1172,7 @@ func (b *builder) getOrCreateFuncValueThunk(fn *types2.Func) FuncID {
 	var callExpr Expr
 	if sig != nil && sig.Recv() != nil {
 		if recvIface, isIface := sig.Recv().Type().Underlying().(*types2.Interface); isIface {
-			mIdx := 0
-			for i, im := range sortedInterfaceMethods(recvIface) {
-				if im.Name() == fn.Name() {
-					mIdx = i
-					break
-				}
-			}
+			mIdx := findInterfaceMethodSlot(recvIface, fn)
 			callExpr = Expr{Kind: ExprIfaceCall, Type: retTid, FieldIdx: int32(mIdx), StrVal: b.pkg.Intern(fn.Name()), Args: callArgs}
 		}
 	}
@@ -1142,6 +1188,12 @@ func (b *builder) getOrCreateFuncValueThunk(fn *types2.Func) FuncID {
 	} else {
 		body.Stmts = []Stmt{{Kind: StmtExpr, Expr: callExpr}, {Kind: StmtReturn}}
 	}
+	var targetLine uint32
+	if origFID, ok := b.funcMap[fn]; ok && int(origFID) < len(b.pkg.Funcs) {
+		targetLine = b.pkg.Funcs[origFID].Line
+	} else if fn != nil {
+		targetLine = b.encodePos(fn.Pos())
+	}
 	b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
 		ID:          fid,
 		Name:        b.pkg.Intern(thunkSym),
@@ -1150,6 +1202,7 @@ func (b *builder) getOrCreateFuncValueThunk(fn *types2.Func) FuncID {
 		ParamTypes:  pTypes,
 		ResultTypes: rTypes,
 		Flags:       FlagHasBody | FlagExportableBody,
+		Line:        targetLine,
 	})
 	b.pkg.Bodies[fid] = body
 	b.thunkMap[origSym] = fid
@@ -1210,6 +1263,7 @@ func (b *builder) getOrCreateLocalFuncValueThunk(origFID FuncID) FuncID {
 		ParamTypes:  pTypes,
 		ResultTypes: rTypes,
 		Flags:       FlagHasBody | FlagExportableBody,
+		Line:        origFS.Line,
 	})
 	b.pkg.Bodies[fid] = body
 	b.thunkMap[origSym] = fid
@@ -1339,13 +1393,7 @@ func (b *builder) getOrCreateBoundMethodThunk(fn *types2.Func, recvType types2.T
 	}
 	if callExpr.Kind == ExprInvalid && sig != nil && sig.Recv() != nil {
 		if recvIface, isIface := sig.Recv().Type().Underlying().(*types2.Interface); isIface {
-			mIdx := 0
-			for i, im := range sortedInterfaceMethods(recvIface) {
-				if im.Name() == fn.Name() {
-					mIdx = i
-					break
-				}
-			}
+			mIdx := findInterfaceMethodSlot(recvIface, fn)
 			callExpr = Expr{Kind: ExprIfaceCall, Type: retTid, FieldIdx: int32(mIdx), StrVal: b.pkg.Intern(fn.Name()), Args: callArgs}
 		}
 	}
@@ -1363,6 +1411,14 @@ func (b *builder) getOrCreateBoundMethodThunk(fn *types2.Func, recvType types2.T
 	} else {
 		body.Stmts = []Stmt{{Kind: StmtExpr, Expr: callExpr}, {Kind: StmtReturn}}
 	}
+	var targetLine uint32
+	if monoFID != 0 && int(monoFID) < len(b.pkg.Funcs) {
+		targetLine = b.pkg.Funcs[monoFID].Line
+	} else if origFID, ok := b.funcMap[fn]; ok && int(origFID) < len(b.pkg.Funcs) {
+		targetLine = b.pkg.Funcs[origFID].Line
+	} else if fn != nil {
+		targetLine = b.encodePos(fn.Pos())
+	}
 	b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
 		ID:          fid,
 		Name:        b.pkg.Intern(thunkSym),
@@ -1371,6 +1427,7 @@ func (b *builder) getOrCreateBoundMethodThunk(fn *types2.Func, recvType types2.T
 		ParamTypes:  pTypes,
 		ResultTypes: rTypes,
 		Flags:       FlagHasBody | FlagExportableBody,
+		Line:        targetLine,
 	})
 	b.pkg.Bodies[fid] = body
 	b.thunkMap[key] = fid
@@ -1449,10 +1506,21 @@ func (fb *funcBuilder) lowerFuncLit(fl *syntax.FuncLit, sigTid TypeID, line uint
 	}
 	envPtrTid := fb.b.internPointerTo(envStructTid)
 
-	// 3. Register synthesized closure function `<pkg>.func$N(env *Env, params...) results...`.
-	fb.b.anonSeq++
-	fnName := fmt.Sprintf("func$%d", fb.b.anonSeq)
-	fnSym := fb.b.pkg.Path + "." + fnName
+	// 3. Register synthesized closure function `<enclosing>.funcN` (or `<enclosing>.N` if nested).
+	var fnName, fnSym string
+	if fb.enclosingSym != "" {
+		fb.closureSeq++
+		if fb.isClosure {
+			fnName = fmt.Sprintf("%d", fb.closureSeq)
+		} else {
+			fnName = fmt.Sprintf("func%d", fb.closureSeq)
+		}
+		fnSym = fb.enclosingSym + "." + fnName
+	} else {
+		fb.b.anonSeq++
+		fnName = fmt.Sprintf("func%d", fb.b.anonSeq)
+		fnSym = fb.b.pkg.Path + "." + fnName
+	}
 	fid := FuncID(len(fb.b.pkg.Funcs))
 
 	origSig, _ := fb.b.cp.Info.Types[fl].Type.(*types2.Signature)
@@ -1471,6 +1539,10 @@ func (fb *funcBuilder) lowerFuncLit(fl *syntax.FuncLit, sigTid TypeID, line uint
 		}
 	}
 
+	flLine := fb.b.encodePos(fl.Pos())
+	if flLine == 0 {
+		flLine = line
+	}
 	fb.b.pkg.Funcs = append(fb.b.pkg.Funcs, FuncSummary{
 		ID:          fid,
 		Name:        fb.b.pkg.Intern(fnName),
@@ -1480,12 +1552,15 @@ func (fb *funcBuilder) lowerFuncLit(fl *syntax.FuncLit, sigTid TypeID, line uint
 		ParamTypes:  pTypes,
 		ResultTypes: rTypes,
 		Flags:       FlagHasBody | FlagExportableBody,
+		Line:        flLine,
 	})
 
 	// 4. Lower closure body with captured-var redirection through param 0 (.env).
 	cfb := &funcBuilder{
-		b:           fb.b,
-		sig:         sig,
+		b:              fb.b,
+		sig:            sig,
+		enclosingSym:   fnSym,
+		isClosure:      true,
 		typeSubst:      fb.typeSubst,
 		localTypeSubst: fb.localTypeSubst,
 		body:        &FuncBody{Func: fid},
@@ -1514,6 +1589,13 @@ func (fb *funcBuilder) lowerFuncLit(fl *syntax.FuncLit, sigTid TypeID, line uint
 	}
 	cfb.hasLoopDefer = astHasLoopDefer(fl.Body.List)
 	cfb.body.Stmts = cfb.lowerStmts(fl.Body.List)
+	if (sig == nil || sig.Results().Len() == 0) && fl.Body != nil && fl.Body.Rbrace.IsKnown() &&
+		(len(cfb.body.Stmts) == 0 || cfb.body.Stmts[len(cfb.body.Stmts)-1].Kind != StmtReturn) {
+		cfb.body.Stmts = append(cfb.body.Stmts, Stmt{
+			Kind: StmtReturn,
+			Line: fb.b.encodePos(fl.Body.Rbrace),
+		})
+	}
 	fb.b.pkg.Bodies[fid] = cfb.body
 	if cfb.hasLoop {
 		fb.b.pkg.Funcs[fid].Flags |= FlagLoopPreempt

@@ -24,6 +24,7 @@ typedef struct llgo2_compile_opts {
     uint8_t emit_ir;
     uint8_t emit_bitcode;
     uint8_t debug_info;
+    uint8_t float_to_uint32_sat;
 } llgo2_compile_opts;
 
 typedef struct llgo2_compile_result {
