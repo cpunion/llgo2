@@ -79,3 +79,25 @@ All ADR-01 through ADR-08 decisions are now approved; proceeding to execute M19�
   - **Measured `sha256-16m` (`darwin/arm64`)**: **`7.454 ms` vs Go 1.27.3 `11.634 ms` (1.56× FASTER THAN GO!! Down 63.8× from `475.8 ms`!)**
   - **Bit-exact E2E verification (`TestM19Plan9AsmCryptoAndBigIntCorrectness`)**: AES, AES-GCM, SHA-256, SHA-512, SHA-1, MD5, SHA-3, CRC32 (IEEE + Castagnoli), NIST P-256 (`ecdh.P256`), and `math/big` ALL match Go 1.27.3 bit-for-bit.
   - Also discovered that `crypto/elliptic.P256()` hit a generic instantiated RTTI/vtable key collision (`*nistCurve[*P224Point]` vs `*nistCurve[*P256Point]`), directly validating Step 3c (ADR-08 Part 3).
+
+### M19-Wave 3c & 3d — Unified `internal/abi` RTTI, Option 2 1-Word `*funcval` + `swiftself`, Zero-`libffi` `reflect.Call`/`MakeFunc`, & Event-Driven `select` Waitqueue
+- **Wave 3c (`191b4ff`, ADR-08 Part 3)**:
+  - Fixed generic instantiated type identity (`formatNamedSym` with `TypeArgs` + local scope disambiguator in `hir/build_iface.go`; full `p.Path()` in `hir/build.go`), fixing `*crypto/elliptic.nistCurve[*P224Point]` vs `*nistCurve[*P256Point]` vtable collision.
+  - Added full canonical structural identity keys (`typeCanonicalKey` + `makeCanonRTypeSym` + rich `typeDisplayName`) in `backend/llvm/cshim_rtti.cpp`, eliminating `LinkOnceODR` collisions for distinct anonymous structs/tags/funcs/interfaces.
+  - Added thread-safe hashed `g_itab_cache` in `runtime/c/rt_iface_panic.c` for O(1) zero-alloc repeated dynamic interface assertions with full canonical method signature + unexported `PkgPath` matching.
+  - Replaced hardcoded byte offsets (`56`, `64`, `23`) in `driver/overlays/runtime/reflect.go` with exact typed Go structs (`rtAbiType`, `rtAbiInterfaceType`, `rtAbiMapType`).
+  - Verified via `TestM19UnifiedABIRTTIAndIfaceTraps` (including `crypto/elliptic.P256().ScalarBaseMult`).
+- **Wave 3d (ADR-08 Parts 1 & 2)**:
+  - **Uniform 1-Word `*funcval` + Native `swiftself` Closure ABI (Option 2)**:
+    - `unsafe.Sizeof((func())(nil)) == 8` (1-word `*funcval`), `unsafe.Sizeof(abi.Type{}) == 48` (exact Go 1.27 parity), `KindFunc` sets `TFlagDirectIface` (0-alloc `func -> any` boxing + direct value-receiver vtable dispatch for `http.HandlerFunc` / named `map`/`chan`/`func` types).
+    - Inline single-allocation `*funcval` env structs (`{ .fn, cap0, ... }`) for capturing closures, bound methods, `range-over-func` yields, and `defer` closures; static `LinkOnceODR` `{ ptr @fn }` constants for zero-capture func values (0 heap alloc).
+    - Added `FuncDecl.HasClosureEnv` (wire flag `1<<3`) → LLVM `Attribute::SwiftSelf` on native targets (`X20` on arm64, `R13` on amd64), with `swiftcall`/`swift_context` helpers in `runtime/c/rt_core.h` for `defer`, `SetFinalizer`, `AddCleanup`, `abi.Type.Equal`, and `abi.MapType.Hasher`.
+    - Emitted full `abi.FuncType` trailing `[InCount+OutCount]*abi.Type` + `IsVariadic` bit + non-null `abi.Type.GCData` bitmaps in `backend/llvm/cshim_rtti.cpp`.
+  - **Zero-`libffi` `reflect.Value.Call`, `reflect.MakeFunc`, `reflect.Value.Method`, `reflect.FuncOf` & `funcval{cfunc_ptr}`**:
+    - Implemented `runtime/c/rt_reflectcall.c` (`__llgo2_reflectcall`, `reflect.makeFuncStub`, `reflect.methodValueCall`) passing `*funcval` in `swiftself` (`X20`/`R13`) + native register/stack args + indirect return buffer (`X8`) + `ReturnIsPtr` mirroring.
+    - Aligned unmodified GOROOT `reflect.intArgRegs`/`floatArgRegs` (`8/8` on arm64, `6/8` on amd64) and registered `callReflect`/`callMethod` hooks via virtual `llgo2_reflect_init.go` in `driver/loader.go` (zero GOROOT forks).
+    - Verified via `TestM19FuncvalSwiftselfAndZeroLibffiReflectCall` (1.10s PASS: 8B func, 48B `abi.Type`, `DirectIface`, capturing closures, bound methods, raw `funcval{cfunc_ptr}` direct + `reflect.Call`, multi-return, slices, variadics, 10-arg stack spill, `reflect.MakeFunc`, and `reflect.FuncOf`).
+  - **Event-Driven Multi-Channel `select` Waitqueue + `sysmon` & `main`-exit Fixes**:
+    - Embedded 8 zero-alloc `llgo2_select_node` slots per `llgo2_coro` and `select_head` per `llgo2_chan` so blocking `select` (e.g. `net/http.(*persistConn).writeLoop`) parks at 0% CPU instead of busy-spinning `g_rq`.
+    - Fixed `sysmon` to spawn replacement M's only when `active_cpu = g_busy_workers - g_detached_m_count < g_gomaxprocs`, and aligned `main.main()` completion exit with Go `runtime.main` (`fflush` + `_exit(0)` when daemon goroutines remain parked in netpoll).
+  - **Gate**: Full Go 1.20 zero-dep gate + FULL M0–M19 `./backend/llvm ./cmd/llgo2` suite PASS in **52.565s** (`TestM18ConcurrentTCPAndHTTPNetwork`: P1 0.88s, P4 0.62s)!

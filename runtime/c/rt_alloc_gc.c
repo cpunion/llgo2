@@ -4,6 +4,20 @@
 
 typedef int32_t (*llgo2_resume_fn)(void* frame);
 
+struct llgo2_coro;
+struct llgo2_chan;
+
+#define LLGO2_SELECT_MAX_WATCH 8
+
+typedef struct llgo2_select_node {
+    struct llgo2_coro*        coro;
+    struct llgo2_chan*        ch;
+    struct llgo2_select_node* prev;
+    struct llgo2_select_node* next;
+    uint8_t                   is_send;
+    uint8_t                   linked;
+} llgo2_select_node;
+
 typedef struct llgo2_coro {
     llgo2_resume_fn    resume;
     void*              frame;
@@ -20,6 +34,9 @@ typedef struct llgo2_coro {
     uint8_t            pending_wake; // Set if woken/requeued before resume() returned
     uint8_t            is_main;      // True for Go main.main coroutine (return exits sched)
     uint8_t            is_sync_waiter; // Stack-allocated self in __llgo2_coro_run_sync
+    uint8_t            select_n;
+    uint8_t            select_overflow;
+    llgo2_select_node  select_nodes[LLGO2_SELECT_MAX_WATCH];
 } llgo2_coro;
 
 typedef struct llgo2_chan {
@@ -38,6 +55,7 @@ typedef struct llgo2_chan {
     uint8_t*           handoff_buf;
     bool               has_handoff;
     void*              select_recv_tag;
+    llgo2_select_node* select_head;
     struct llgo2_chan* all_next;
 } llgo2_chan;
 
@@ -194,8 +212,7 @@ static void gc_scan_region_exact(gc_worklist* wl, void* base, int64_t ptrdata, u
 
 typedef struct llgo2_finalizer {
     void* obj;
-    void* fn_ptr;
-    void* env_ptr;
+    void* fv;
     uint64_t id;
     int is_zero_arg;
     int active;
@@ -206,23 +223,22 @@ static int64_t g_fin_len = 0;
 static int64_t g_fin_cap = 0;
 static uint64_t g_fin_next_id = 1;
 
-void __llgo2_set_finalizer(void* obj, void* fn_ptr, void* env_ptr) {
+void __llgo2_set_finalizer(void* obj, void* fv) {
     if (!obj) return;
     GC_LOCK();
     // Clear existing SetFinalizer entry on obj if present.
     for (int64_t i = 0; i < g_fin_len; i++) {
         if (g_finalizers[i].active && !g_finalizers[i].is_zero_arg && g_finalizers[i].obj == obj) {
-            if (!fn_ptr) {
+            if (!fv) {
                 g_finalizers[i].active = 0;
             } else {
-                g_finalizers[i].fn_ptr = fn_ptr;
-                g_finalizers[i].env_ptr = env_ptr;
+                g_finalizers[i].fv = fv;
             }
             GC_UNLOCK();
             return;
         }
     }
-    if (!fn_ptr) {
+    if (!fv) {
         GC_UNLOCK();
         return;
     }
@@ -231,12 +247,12 @@ void __llgo2_set_finalizer(void* obj, void* fn_ptr, void* env_ptr) {
         g_finalizers = (llgo2_finalizer*)realloc(g_finalizers, (size_t)nc * sizeof(llgo2_finalizer));
         g_fin_cap = nc;
     }
-    g_finalizers[g_fin_len++] = (llgo2_finalizer){ obj, fn_ptr, env_ptr, g_fin_next_id++, 0, 1 };
+    g_finalizers[g_fin_len++] = (llgo2_finalizer){ obj, fv, g_fin_next_id++, 0, 1 };
     GC_UNLOCK();
 }
 
-uint64_t __llgo2_add_cleanup(void* obj, void* fn_ptr, void* env_ptr) {
-    if (!obj || !fn_ptr) return 0;
+uint64_t __llgo2_add_cleanup(void* obj, void* fv) {
+    if (!obj || !fv) return 0;
     GC_LOCK();
     if (g_fin_len == g_fin_cap) {
         int64_t nc = g_fin_cap == 0 ? 16 : g_fin_cap * 2;
@@ -244,7 +260,7 @@ uint64_t __llgo2_add_cleanup(void* obj, void* fn_ptr, void* env_ptr) {
         g_fin_cap = nc;
     }
     uint64_t id = g_fin_next_id++;
-    g_finalizers[g_fin_len++] = (llgo2_finalizer){ obj, fn_ptr, env_ptr, id, 1, 1 };
+    g_finalizers[g_fin_len++] = (llgo2_finalizer){ obj, fv, id, 1, 1 };
     GC_UNLOCK();
     return id;
 }
@@ -295,8 +311,8 @@ void __llgo2_gc_collect(void) {
 
     // 3b. Mark registered finalizer/cleanup closure environments (NOT the watched objs!).
     for (int64_t i = 0; i < g_fin_len; i++) {
-        if (g_finalizers[i].active && g_finalizers[i].env_ptr) {
-            gc_mark_ptr(&wl, g_finalizers[i].env_ptr);
+        if (g_finalizers[i].active && g_finalizers[i].fv) {
+            gc_mark_ptr(&wl, g_finalizers[i].fv);
         }
     }
 
@@ -363,9 +379,9 @@ void __llgo2_gc_collect(void) {
     // 6. Execute ready finalizers/cleanups outside GC/scheduler locks.
     for (int64_t i = 0; i < ready_len; i++) {
         if (ready[i].is_zero_arg) {
-            ((void (*)(void*))ready[i].fn_ptr)(ready[i].env_ptr);
+            llgo2_call_fv0(ready[i].fv);
         } else {
-            ((void (*)(void*, void*))ready[i].fn_ptr)(ready[i].env_ptr, ready[i].obj);
+            llgo2_call_fv1(ready[i].fv, ready[i].obj);
         }
     }
     free(ready);

@@ -474,13 +474,13 @@ func typeLayoutInfo(pkg *hir.Package, tid hir.TypeID, ptrSize int64) (size, alig
 		align = 1
 	}
 	switch td.Kind {
-	case hir.TypePointer, hir.TypeUnsafePtr, hir.TypeMap, hir.TypeChan:
+	case hir.TypePointer, hir.TypeUnsafePtr, hir.TypeMap, hir.TypeChan, hir.TypeSignature:
 		return ptrSize, ptrSize, true
 	case hir.TypeString:
 		return ptrSize * 2, ptrSize, true
 	case hir.TypeSlice:
 		return ptrSize * 3, ptrSize, true
-	case hir.TypeInterface, hir.TypeSignature:
+	case hir.TypeInterface:
 		return ptrSize * 2, ptrSize, true
 	}
 	if size <= 0 {
@@ -501,13 +501,13 @@ func markTypePointerBits(pkg *hir.Package, tid hir.TypeID, baseOff, ptrSize int6
 		}
 	}
 	switch td.Kind {
-	case hir.TypePointer, hir.TypeUnsafePtr, hir.TypeMap, hir.TypeChan:
+	case hir.TypePointer, hir.TypeUnsafePtr, hir.TypeMap, hir.TypeChan, hir.TypeSignature:
 		setBit(baseOff)
 	case hir.TypeString, hir.TypeSlice:
 		// First word is data pointer; len/cap are integers.
 		setBit(baseOff)
-	case hir.TypeInterface, hir.TypeSignature:
-		// Word 0 is vtable/code pointer (static); Word 1 is heap data/env pointer!
+	case hir.TypeInterface:
+		// Word 0 is vtable pointer (static); Word 1 is heap data pointer!
 		setBit(baseOff + ptrSize)
 	case hir.TypeStruct, hir.TypeTuple:
 		for _, f := range td.Fields {

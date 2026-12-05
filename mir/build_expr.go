@@ -261,12 +261,13 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 			envStructTid := hir.TypeID(e.FieldIdx)
 			envSz := mb.typeSize(envStructTid)
 			if envSz <= 0 {
-				envSz = int64(len(e.Args)) * 8
+				envSz = int64(len(e.Args)+1) * 8
 			}
 			envPtr = mb.fn.Emit(mb.curBlock, OpHeapAlloc, envStructTid, envSz, ".env", FlagEscapes, e.Line, mb.curMem)
 			mb.curMem = envPtr
 			for i := range e.Args {
-				fptr := mb.fn.Emit(mb.curBlock, OpFieldAddr, envStructTid, int64(i), "", 0, e.Line, envPtr)
+				// Field 0 is .fn (populated by OpMakeClosure); captures start at field 1.
+				fptr := mb.fn.Emit(mb.curBlock, OpFieldAddr, envStructTid, int64(i+1), "", 0, e.Line, envPtr)
 				cv := mb.lowerExpr(&e.Args[i])
 				mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, fptr, cv, mb.curMem)
 			}
@@ -642,12 +643,13 @@ func (mb *mirBuilder) lowerGoStmt(call *hir.Expr, line uint32) {
 				envStructTid := hir.TypeID(cl.FieldIdx)
 				envSz := mb.typeSize(envStructTid)
 				if envSz <= 0 {
-					envSz = int64(len(cl.Args)) * 8
+					envSz = int64(len(cl.Args)+1) * 8
 				}
 				envPtr = mb.fn.Emit(mb.curBlock, OpHeapAlloc, envStructTid, envSz, ".env", FlagEscapes, line, mb.curMem)
 				mb.curMem = envPtr
 				for i := range cl.Args {
-					fptr := mb.fn.Emit(mb.curBlock, OpFieldAddr, envStructTid, int64(i), "", 0, line, envPtr)
+					// Field 0 is .fn; captures start at field 1.
+					fptr := mb.fn.Emit(mb.curBlock, OpFieldAddr, envStructTid, int64(i+1), "", 0, line, envPtr)
 					cv := mb.lowerExpr(&cl.Args[i])
 					mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, line, fptr, cv, mb.curMem)
 				}

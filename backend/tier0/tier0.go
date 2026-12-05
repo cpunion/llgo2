@@ -462,9 +462,7 @@ func formatLLVMType(types []hir.TypeDesc, tid hir.TypeID, wordTy string) string 
 		return "%llgo2.slice"
 	case hir.TypeInterface:
 		return "%llgo2.iface"
-	case hir.TypeSignature:
-		return "%llgo2.closure"
-	case hir.TypePointer, hir.TypeUnsafePtr, hir.TypeMap, hir.TypeChan:
+	case hir.TypeSignature, hir.TypePointer, hir.TypeUnsafePtr, hir.TypeMap, hir.TypeChan:
 		return "ptr"
 	case hir.TypeArray:
 		return fmt.Sprintf("[%d x %s]", td.Len, formatLLVMType(types, td.Elem, wordTy))

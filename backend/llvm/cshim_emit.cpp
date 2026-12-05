@@ -228,6 +228,7 @@ int llgo2_compile_unit(llgo2_session* sess,
     llgo2::session_set_module_layout(sess, mod, triple_str);
 
     UnitLowering ul{sess->ctx, mod, ptr_size, word_size};
+    ul.is_wasm = (triple_str.find("wasm") != std::string::npos);
 
     // 1. Decode types (including exact GC ptrdata + bitmap + RTTI names/tags).
     uint32_t n_types = r.u32();
@@ -390,6 +391,7 @@ int llgo2_compile_unit(llgo2_session* sess,
         d.variadic_c = (flags & 1) != 0;
         d.is_external = (flags & 2) != 0;
         d.has_abi = (flags & 4) != 0;
+        d.has_closure_env = (flags & 8) != 0;
         uint32_t n_pt = r.u32();
         d.param_types.resize(n_pt);
         for (uint32_t j = 0; j < n_pt; j++) d.param_types[j] = r.u32();
@@ -485,6 +487,9 @@ int llgo2_compile_unit(llgo2_session* sess,
         }
         for (const auto& bv : byvalAttrs) {
             fn->addParamAttr(bv.first, llvm::Attribute::getWithByValType(sess->ctx, bv.second));
+        }
+        if (d.has_closure_env && !ul.is_wasm && !ll_params.empty() && !sretElemTy) {
+            fn->addParamAttr(0, llvm::Attribute::SwiftSelf);
         }
         ul.funcs_by_sym[d.sym] = fn;
         if (!d.go_name.empty()) ul.funcs_by_goname[d.go_name] = fn;
@@ -1344,29 +1349,42 @@ int llgo2_compile_unit(llgo2_session* sess,
                         break;
                     }
                     case OpMakeClosure: {
-                        llvm::Value* envPtr = llvals[arg_of(wv, 0)];
-                        if (!envPtr) envPtr = llvm::ConstantPointerNull::get(ptrTy);
+                        uint32_t envArgId = arg_of(wv, 0);
+                        bool envIsNil = (envArgId < wf.values.size() && wf.values[envArgId].op == OpConstNil);
+                        llvm::Value* envPtr = llvals[envArgId];
                         llvm::Function* fn = nullptr;
                         if (auto it = ul.funcs_by_sym.find(wv.aux_sym); it != ul.funcs_by_sym.end()) {
                             fn = it->second;
                         }
-                        llvm::Value* fnVal = fn ? static_cast<llvm::Value*>(fn) : llvm::ConstantPointerNull::get(ptrTy);
-                        llvm::Value* cl = llvm::UndefValue::get(ul.closureStructTy());
-                        cl = builder.CreateInsertValue(cl, fnVal, {0});
-                        cl = builder.CreateInsertValue(cl, envPtr, {1});
-                        llvals[vid] = cl;
+                        llvm::Constant* fnConst = fn ? static_cast<llvm::Constant*>(fn)
+                                                     : static_cast<llvm::Constant*>(llvm::ConstantPointerNull::get(ptrTy));
+                        if (envIsNil || !envPtr || llvm::isa<llvm::ConstantPointerNull>(envPtr)) {
+                            // Zero-capture function value: static LinkOnceODR { ptr @fn } constant (0 heap alloc!).
+                            std::string fvName = "__llgo2_fv." + wv.aux_sym;
+                            llvm::GlobalVariable* fvGV = mod.getGlobalVariable(fvName);
+                            if (!fvGV) {
+                                auto* fvTy = llvm::StructType::get(sess->ctx, llvm::ArrayRef<llvm::Type*>{ptrTy});
+                                fvGV = new llvm::GlobalVariable(
+                                    mod, fvTy, true, llvm::GlobalValue::LinkOnceODRLinkage,
+                                    llvm::ConstantStruct::get(fvTy, {fnConst}), fvName);
+                            }
+                            llvals[vid] = fvGV;
+                        } else {
+                            // Capturing closure: store @fn into field 0 of inline *funcval envStruct!
+                            builder.CreateStore(fnConst, envPtr);
+                            llvals[vid] = envPtr;
+                        }
                         break;
                     }
                     case OpCallClosure: {
-                        llvm::Value* cl = llvals[arg_of(wv, 0)];
-                        if (!cl || !cl->getType()->isStructTy()) {
+                        llvm::Value* fv = llvals[arg_of(wv, 0)];
+                        if (!fv || !fv->getType()->isPointerTy()) {
                             break;
                         }
-                        llvm::Value* fnPtr = builder.CreateExtractValue(cl, {0});
-                        llvm::Value* envPtr = builder.CreateExtractValue(cl, {1});
+                        llvm::Value* fnPtr = builder.CreateLoad(ptrTy, fv);
                         auto* fty = ul.signatureToLLVMFuncType(static_cast<uint32_t>(wv.aux_int), true);
                         std::vector<llvm::Value*> cargs;
-                        cargs.push_back(envPtr);
+                        cargs.push_back(fv);
                         uint16_t n_args = wv.arg_len >= 2 ? wv.arg_len - 2 : 0; // exclude closure + trailing mem
                         for (uint16_t k = 0; k < n_args && (k + 1) < fty->getNumParams(); k++) {
                             uint32_t aid = arg_of(wv, 1 + k);
@@ -1374,6 +1392,9 @@ int llgo2_compile_unit(llgo2_session* sess,
                             cargs.push_back(av);
                         }
                         llvm::CallInst* ci = builder.CreateCall(fty, fnPtr, cargs);
+                        if (!ul.is_wasm) {
+                            ci->addParamAttr(0, llvm::Attribute::SwiftSelf);
+                        }
                         if (!fty->getReturnType()->isVoidTy()) llvals[vid] = ci;
                         break;
                     }
@@ -2009,11 +2030,9 @@ int llgo2_compile_unit(llgo2_session* sess,
                             } else if (wv.aux_int == 1) {
                                 builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_finish"), {panic_frame_alloca});
                             } else if (wv.aux_int == 2) {
-                                llvm::Value* cl = llvals[arg_of(wv, 0)];
-                                if (cl && cl->getType() == ul.closureStructTy()) {
-                                    llvm::Value* codePtr = builder.CreateExtractValue(cl, {0});
-                                    llvm::Value* envPtr = builder.CreateExtractValue(cl, {1});
-                                    builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_defer_push"), {panic_frame_alloca, codePtr, envPtr});
+                                llvm::Value* fv = llvals[arg_of(wv, 0)];
+                                if (fv && fv->getType()->isPointerTy()) {
+                                    builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_defer_push"), {panic_frame_alloca, fv});
                                 }
                             } else if (wv.aux_int == 3) {
                                 builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_defer_drain"), {panic_frame_alloca});
@@ -2580,13 +2599,27 @@ int llgo2_compile_unit(llgo2_session* sess,
                             exitBBs[bi] = loopEnd;
                             llvals[vid] = ul.coerceValue(builder, arr, lty, false);
                         } else if ((wv.aux_int == kBuiltinFuncAddr || wv.aux_int == kBuiltinFuncPCABI0) && n_intr_args >= 1) {
-                            llvm::Value* fv = llvals[arg_of(wv, 0)];
+                            uint32_t a0 = arg_of(wv, 0);
+                            llvm::Value* fv = llvals[a0];
                             llvm::Value* fnPtr = fv;
-                            if (fv->getType()->isStructTy()) {
-                                fnPtr = builder.CreateExtractValue(fv, {0});
-                            } else if (fv->getType()->isPointerTy()) {
-                                // Handles 1-word *funcval where word 0 is fn code ptr (or raw fn ptr).
-                                fnPtr = fv;
+                            uint32_t a0Tid = (a0 < wf.values.size()) ? wf.values[a0].type : 0;
+                            bool isGoFuncVal = (a0Tid < ul.types.size() && ul.types[a0Tid].kind == TypeSignature);
+                            if (isGoFuncVal && fv && fv->getType()->isPointerTy()) {
+                                // Dereference 1-word *funcval safely to obtain raw code address.
+                                llvm::Value* nonNull = builder.CreateICmpNE(fv, llvm::ConstantPointerNull::get(ptrTy));
+                                auto* ldBB = llvm::BasicBlock::Create(sess->ctx, "faddr.ld", llfn);
+                                auto* joinBB = llvm::BasicBlock::Create(sess->ctx, "faddr.join", llfn);
+                                llvm::BasicBlock* curBB = builder.GetInsertBlock();
+                                builder.CreateCondBr(nonNull, ldBB, joinBB);
+                                builder.SetInsertPoint(ldBB);
+                                llvm::Value* loaded = builder.CreateLoad(ptrTy, fv);
+                                builder.CreateBr(joinBB);
+                                builder.SetInsertPoint(joinBB);
+                                exitBBs[bi] = joinBB;
+                                auto* phi = builder.CreatePHI(ptrTy, 2);
+                                phi->addIncoming(llvm::ConstantPointerNull::get(ptrTy), curBB);
+                                phi->addIncoming(loaded, ldBB);
+                                fnPtr = phi;
                             }
                             llvals[vid] = ul.coerceValue(builder, fnPtr, lty, true);
                         } else if (wv.aux_int == kBuiltinKeepAlive && n_intr_args >= 1) {
@@ -2821,9 +2854,9 @@ int llgo2_compile_unit(llgo2_session* sess,
                             llvals[vid] = tup;
                             break;
                         } else if ((wv.aux_sym == "__llgo2_coro_spawn" || wv.aux_sym == "__llgo2_coro_run_sync") && n_call_args == 2) {
-                            llvm::Value* cl = llvals[arg_of(wv, 0)];
-                            llvm::Value* fnPtr = cl->getType()->isStructTy()
-                                ? builder.CreateExtractValue(cl, {0}) : cl;
+                            llvm::Value* fv = llvals[arg_of(wv, 0)];
+                            llvm::Value* fnPtr = (fv && fv->getType()->isPointerTy())
+                                ? builder.CreateLoad(ptrTy, fv) : fv;
                             cargs.push_back(fnPtr);
                             cargs.push_back(llvals[arg_of(wv, 1)]);
                         } else if (auto itC = ul.cabi_by_sym.find(callee->getName().str()); itC != ul.cabi_by_sym.end() && itC->second.has_cabi_wrap) {
@@ -2916,6 +2949,9 @@ int llgo2_compile_unit(llgo2_session* sess,
                         bool wrapC = (wv.op == OpForeignCall) && ((wv.flags & FlagCWrapSafe) != 0);
                         if (wrapC) builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_enter_c"));
                         llvm::CallInst* ci = builder.CreateCall(callee, cargs);
+                        if (!ul.is_wasm && callee->arg_size() > 0 && callee->hasParamAttribute(0, llvm::Attribute::SwiftSelf) && !cargs.empty()) {
+                            ci->addParamAttr(0, llvm::Attribute::SwiftSelf);
+                        }
                         if (wrapC) builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_exit_c"));
                         if (!callee->getReturnType()->isVoidTy()) llvals[vid] = ci;
                         break;

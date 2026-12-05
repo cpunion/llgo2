@@ -69,13 +69,13 @@ func collectPtrOffsets(types []hir.TypeDesc, tid hir.TypeID, baseOff, ptrSize in
 	}
 	td := &types[tid]
 	switch td.Kind {
-	case hir.TypePointer, hir.TypeUnsafePtr, hir.TypeMap, hir.TypeChan:
+	case hir.TypePointer, hir.TypeUnsafePtr, hir.TypeMap, hir.TypeChan, hir.TypeSignature:
 		*out = append(*out, baseOff)
 	case hir.TypeString, hir.TypeSlice:
 		// Word 0 is the backing array/data pointer; len/cap are integers.
 		*out = append(*out, baseOff)
-	case hir.TypeInterface, hir.TypeSignature:
-		// Word 0 is static vtable/code ptr; Word 1 is GC-managed data/env ptr.
+	case hir.TypeInterface:
+		// Word 0 is static vtable ptr; Word 1 is GC-managed data ptr.
 		*out = append(*out, baseOff+ptrSize)
 	case hir.TypeStruct, hir.TypeTuple:
 		for _, f := range td.Fields {

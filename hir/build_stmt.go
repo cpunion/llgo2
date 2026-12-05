@@ -707,11 +707,17 @@ func (fb *funcBuilder) lowerRangeFunc(rc *syntax.RangeClause, seqSig *types2.Sig
 	var rfDidRetField int32 = -1
 	var rfRetValField int32 = -1
 
-	// Build env struct { *T0, *T1, ... [, *bool, *OuterRet] }.
+	// Build inline *funcval env struct { .fn unsafe.Pointer, *T0, *T1, ... [, *bool, *OuterRet] }.
 	ptrSz := int64(fb.b.cp.Target.PointerSize)
+	fnPtrTid := fb.b.internType(types2.Typ[types2.UnsafePointer])
 	envStructTid := TypeID(len(fb.b.pkg.Types))
 	fb.b.pkg.Types = append(fb.b.pkg.Types, TypeDesc{})
-	envFields := make([]FieldDesc, 0, len(capVars)+2)
+	envFields := make([]FieldDesc, 0, len(capVars)+3)
+	envFields = append(envFields, FieldDesc{
+		Name:   fb.b.pkg.Intern(".fn"),
+		Type:   fnPtrTid,
+		Offset: 0,
+	})
 	capMap := make(map[*types2.Var]int32, len(capVars))
 	capPtrExprs := make([]Expr, 0, len(capVars)+2)
 
@@ -723,7 +729,7 @@ func (fb *funcBuilder) lowerRangeFunc(rc *syntax.RangeClause, seqSig *types2.Sig
 			Type:   pTid,
 			Offset: int64(len(envFields)) * ptrSz,
 		})
-		capMap[cv] = int32(i)
+		capMap[cv] = int32(i + 1)
 		if lidx, isLocal := fb.locals[cv]; isLocal {
 			fb.body.Locals[lidx].Escapes = true
 			capPtrExprs = append(capPtrExprs, Expr{
@@ -1809,11 +1815,18 @@ func (b *builder) wrapDeferClosure(callExpr Expr, line uint32) Expr {
 	voidSig := types2.NewSignatureType(nil, nil, nil, nil, nil, false)
 	voidSigTid := b.internType(voidSig)
 
+	ptrSz := int64(b.cp.Target.PointerSize)
+	fnPtrTid := b.internType(types2.Typ[types2.UnsafePointer])
 	envStructTid := TypeID(len(b.pkg.Types))
 	b.pkg.Types = append(b.pkg.Types, TypeDesc{})
-	envFields := make([]FieldDesc, len(callExpr.Args))
-	var off int64
-	var maxAlign int64 = 1
+	envFields := make([]FieldDesc, len(callExpr.Args)+1)
+	envFields[0] = FieldDesc{
+		Name:   b.pkg.Intern(".fn"),
+		Type:   fnPtrTid,
+		Offset: 0,
+	}
+	var off int64 = ptrSz
+	var maxAlign int64 = ptrSz
 	hasPtrs := false
 	intTid := b.internType(types2.Typ[types2.Int])
 	for i, a := range callExpr.Args {
@@ -1840,7 +1853,7 @@ func (b *builder) wrapDeferClosure(callExpr Expr, line uint32) Expr {
 		if al > 1 && off%al != 0 {
 			off += al - (off % al)
 		}
-		envFields[i] = FieldDesc{
+		envFields[i+1] = FieldDesc{
 			Name:   b.pkg.Intern(fmt.Sprintf("a%d", i)),
 			Type:   at,
 			Offset: off,
@@ -1869,8 +1882,8 @@ func (b *builder) wrapDeferClosure(callExpr Expr, line uint32) Expr {
 	for i := range callExpr.Args {
 		fwdArgs[i] = Expr{
 			Kind:     ExprField,
-			Type:     envFields[i].Type,
-			FieldIdx: int32(i),
+			Type:     envFields[i+1].Type,
+			FieldIdx: int32(i + 1),
 			Args:     []Expr{envLoad},
 			Line:     line,
 		}

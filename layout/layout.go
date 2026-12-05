@@ -107,7 +107,7 @@ func (c *Context) compute(T types2.Type) *TypeLayout {
 
 	case *types2.Signature:
 		// Native //llgo:cdecl / //llgo:stdcall function pointer is 1 physical pointer word;
-		// ordinary Go function value is a 2-word closure {codePtr, envPtr}.
+		// ordinary Go function value is a uniform 1-word *funcval (ADR-08 Option 2).
 		if cc == directive.CallConvC || cc == directive.CallConvStdcall {
 			return &TypeLayout{
 				Size:        ptr,
@@ -116,16 +116,8 @@ func (c *Context) compute(T types2.Type) *TypeLayout {
 				HasPointers: false,
 			}
 		}
-		// Go closure: {codePtr (non-GC), envPtr (GC pointer at slot 1)}.
-		bm := make([]byte, 1)
-		bm[0] = 1 << 1 // slot 1 is envPtr
-		return &TypeLayout{
-			Size:        2 * word,
-			Align:       clampAlign(word, maxAlign),
-			PtrBytes:    2 * word,
-			PtrBitmap:   bm,
-			HasPointers: true,
-		}
+		// Uniform 1-word *funcval pointing to {fnPtr, captures...}.
+		return c.pointerLayout(word)
 
 	case *types2.Interface:
 		// {typeDesc/itab (slot 0), dataPtr (slot 1)}

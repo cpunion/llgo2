@@ -96,26 +96,130 @@ void __llgo2_coro_spawn(void* resume_fn, void* frame) {
     SCHED_UNLOCK();
 }
 
-void __llgo2_coro_requeue_self(void) {
-    if (tls_cur_coro) {
-        if (tls_cur_coro->is_sync_waiter) {
-            // Yield OS thread briefly so select-wait loops inside __llgo2_coro_run_sync
-            // do not starve g_sched_mu / sibling workers.
-            tls_cur_coro->pending_wake = 1;
-#if LLGO2_HAS_PTHREAD
-            sched_yield();
-#endif
+static void select_unlink_coro_locked(llgo2_coro* c) {
+    if (!c) return;
+    for (uint8_t i = 0; i < c->select_n; i++) {
+        llgo2_select_node* n = &c->select_nodes[i];
+        if (!n->linked) continue;
+        llgo2_chan* ch = n->ch;
+        if (n->prev) {
+            n->prev->next = n->next;
+        } else if (ch && ch->select_head == n) {
+            ch->select_head = n->next;
+        }
+        if (n->next) {
+            n->next->prev = n->prev;
+        }
+        n->prev = NULL;
+        n->next = NULL;
+        n->linked = 0;
+    }
+    c->select_n = 0;
+    c->select_overflow = 0;
+}
+
+static void select_wake_ch_locked(llgo2_chan* ch) {
+    if (!ch) return;
+    while (ch->select_head != NULL) {
+        llgo2_coro* c = ch->select_head->coro;
+        select_unlink_coro_locked(c);
+        if (c) {
+            rq_push_locked(c);
+        }
+    }
+}
+
+static inline void select_record_watch_locked(llgo2_coro* c, llgo2_chan* ch, uint8_t is_send) {
+    if (!c || !ch || c->select_overflow) return;
+    for (uint8_t i = 0; i < c->select_n; i++) {
+        if (c->select_nodes[i].ch == ch && c->select_nodes[i].is_send == is_send) {
             return;
         }
-        SCHED_LOCK();
-        rq_push_locked(tls_cur_coro);
-        SCHED_UNLOCK();
     }
+    if (c->select_n >= LLGO2_SELECT_MAX_WATCH) {
+        c->select_overflow = 1;
+        return;
+    }
+    llgo2_select_node* n = &c->select_nodes[c->select_n++];
+    n->coro = c;
+    n->ch = ch;
+    n->prev = NULL;
+    n->next = NULL;
+    n->is_send = is_send;
+    n->linked = 0;
+}
+
+static bool select_watch_is_ready_locked(llgo2_coro* c, llgo2_chan* ch, uint8_t is_send) {
+    if (!ch) return false;
+    if (ch->closed) return true;
+    if (!is_send) {
+        return ch->has_handoff || (ch->cap > 0 && ch->count > 0) || ch->sendq_head != NULL;
+    }
+    return (ch->cap > 0 && ch->count < ch->cap) || ch->recvq_head != NULL ||
+           (ch->cap == 0 && ch->select_recv_tag != NULL && ch->select_recv_tag != (void*)c && !ch->has_handoff);
+}
+
+void __llgo2_yield(void) {
+    atomic_store_explicit(&__llgo2_preempt_flag, 0, memory_order_relaxed);
+    if (tls_cur_coro) {
+        tls_cur_coro->select_n = 0;
+        tls_cur_coro->select_overflow = 0;
+    }
+}
+
+void __llgo2_coro_requeue_self(void) {
+    llgo2_coro* c = tls_cur_coro;
+    if (!c) return;
+    SCHED_LOCK();
+    if (c->select_n > 0 && !c->select_overflow) {
+        bool any_ready = false;
+        for (uint8_t i = 0; i < c->select_n; i++) {
+            if (select_watch_is_ready_locked(c, c->select_nodes[i].ch, c->select_nodes[i].is_send)) {
+                any_ready = true;
+                break;
+            }
+        }
+        if (!any_ready) {
+            // Event-driven select park: attach to every watched channel's select_head
+            // and sleep with 0% CPU until any channel transitions to ready!
+            for (uint8_t i = 0; i < c->select_n; i++) {
+                llgo2_select_node* n = &c->select_nodes[i];
+                llgo2_chan* ch = n->ch;
+                n->prev = NULL;
+                n->next = ch->select_head;
+                if (ch->select_head) {
+                    ch->select_head->prev = n;
+                }
+                ch->select_head = n;
+                n->linked = 1;
+            }
+            SCHED_UNLOCK();
+            return;
+        }
+        c->select_n = 0;
+        c->select_overflow = 0;
+    } else {
+        c->select_n = 0;
+        c->select_overflow = 0;
+    }
+    if (c->is_sync_waiter) {
+        c->pending_wake = 1;
+        SCHED_UNLOCK();
+#if LLGO2_HAS_PTHREAD
+        sched_yield();
+#endif
+        return;
+    }
+    rq_push_locked(c);
+    SCHED_UNLOCK();
 }
 
 static _Atomic bool g_bg_workers_started = false;
 
 static void coro_unlink_and_free_locked(llgo2_coro* target) {
+    if (target->select_n > 0) {
+        select_unlink_coro_locked(target);
+    }
     if (target->all_prev) {
         target->all_prev->all_next = target->all_next;
     } else if (g_all_coros == target) {
@@ -222,6 +326,8 @@ static void sched_worker_loop(void) {
         c->next = NULL;
         c->running = 1;
         c->pending_wake = 0;
+        c->select_n = 0;
+        c->select_overflow = 0;
 
         tls_cur_coro = c;
         int32_t status = c->resume(c->frame);
@@ -269,6 +375,8 @@ static void sched_worker_loop(void) {
         llgo2_coro* c = rq_pop_locked();
         c->running = 1;
         c->pending_wake = 0;
+        c->select_n = 0;
+        c->select_overflow = 0;
         g_busy_workers++;
         SCHED_UNLOCK();
 
@@ -286,6 +394,14 @@ static void sched_worker_loop(void) {
             if (was_main || g_total_coros == 0) {
                 g_sched_done = true;
                 SCHED_BCAST();
+#if LLGO2_HAS_PTHREAD
+                if (was_main && (g_total_coros > 0 || g_busy_workers > 0)) {
+                    SCHED_UNLOCK();
+                    fflush(stdout);
+                    fflush(stderr);
+                    _exit(0);
+                }
+#endif
             }
         } else if (c->pending_wake) {
             c->pending_wake = 0;
@@ -325,6 +441,8 @@ static void* bg_worker_entry(void* arg) {
         }
         c->running = 1;
         c->pending_wake = 0;
+        c->select_n = 0;
+        c->select_overflow = 0;
         g_busy_workers++;
         SCHED_UNLOCK();
 
@@ -342,6 +460,14 @@ static void* bg_worker_entry(void* arg) {
             if (was_main) {
                 g_sched_done = true;
                 SCHED_BCAST();
+#if LLGO2_HAS_PTHREAD
+                if (g_total_coros > 0 || g_busy_workers > 0) {
+                    SCHED_UNLOCK();
+                    fflush(stdout);
+                    fflush(stderr);
+                    _exit(0);
+                }
+#endif
             }
         } else if (c->pending_wake) {
             c->pending_wake = 0;
@@ -408,12 +534,16 @@ static void* sysmon_pthread_entry(void* arg) {
         // Trigger cooperative preemption tick so tight loops never starve siblings
         // on either P=1 or P>1.
         atomic_store_explicit(&__llgo2_preempt_flag, 1, memory_order_relaxed);
-        // Retake/grow OS helper pool if blocking syscalls saturated all workers
+        // Retake/grow OS helper pool ONLY when blocking syscalls / netpoll
+        // (g_detached_m_count) reduced active CPU workers below g_gomaxprocs
         // while runnable coroutines remain queued.
         if (atomic_load_explicit(&g_bg_workers_started, memory_order_acquire)) {
             SCHED_LOCK();
-            if (g_rq_head != NULL && g_bg_workers_idle == 0 && g_bg_workers_total < 1024) {
-                sched_spawn_bg_locked(4);
+            int64_t detached = atomic_load_explicit(&g_detached_m_count, memory_order_relaxed);
+            int64_t active_cpu = g_busy_workers - detached;
+            if (g_rq_head != NULL && g_bg_workers_idle == 0 &&
+                active_cpu < g_gomaxprocs && g_bg_workers_total < 256) {
+                sched_spawn_bg_locked(2);
             }
             SCHED_UNLOCK();
         }
@@ -496,7 +626,7 @@ static void panic_throw_cstr(const char* msg) {
         int64_t  name_len;
         const void* methods;
         int64_t  num_methods;
-        // llgo2_rtype (Go 1.27 abi.Type)
+        // llgo2_rtype (Go 1.27 abi.Type, 48 bytes)
         uintptr_t size;
         uintptr_t ptrdata;
         uint32_t  hash32;
@@ -504,14 +634,13 @@ static void panic_throw_cstr(const char* msg) {
         uint8_t   align;
         uint8_t   field_align;
         uint8_t   kind;
-        void*     eq_fn;
-        void*     eq_env;
+        void*     eq_fv;
         void*     gcdata;
         int32_t   str_off;
         int32_t   ptr_to_this;
     } str_rtype = {
         0x4C4C474F32525459ULL, 0, "string", 6, NULL, 0,
-        16, 8, 0, 4, 8, 8, 24, NULL, NULL, NULL, 0, 0
+        16, 8, 0, 4, 8, 8, 24, NULL, NULL, 0, 0
     };
     llgo2_string* s = (llgo2_string*)__llgo2_alloc_gc(sizeof(llgo2_string), 1, 0);
     size_t n = strlen(msg);
@@ -591,12 +720,14 @@ bool __llgo2_chan_try_send(void* chp, void* val_ptr) {
         }
         ch->tail = (ch->tail + 1) % ch->cap;
         ch->count++;
+        select_wake_ch_locked(ch);
         SCHED_UNLOCK();
         return true;
     }
     if (tls_cur_coro) {
         tls_cur_coro->send_src = val_ptr;
         wq_push(&ch->sendq_head, &ch->sendq_tail, tls_cur_coro);
+        select_wake_ch_locked(ch);
     }
     SCHED_UNLOCK();
     return false;
@@ -639,6 +770,8 @@ bool __llgo2_chan_try_recv(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
             ch->count++;
             s->handoff_done = 1;
             rq_push_locked(s);
+        } else {
+            select_wake_ch_locked(ch);
         }
         SCHED_UNLOCK();
         return true;
@@ -666,6 +799,7 @@ bool __llgo2_chan_try_recv(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
         tls_cur_coro->recv_dst = out_val_ptr;
         tls_cur_coro->recv_ok = out_ok_ptr;
         wq_push(&ch->recvq_head, &ch->recvq_tail, tls_cur_coro);
+        select_wake_ch_locked(ch);
     }
     SCHED_UNLOCK();
     return false;
@@ -688,6 +822,7 @@ void __llgo2_chan_close(void* chp) {
         r->handoff_done = 1;
         rq_push_locked(r);
     }
+    select_wake_ch_locked(ch);
     SCHED_UNLOCK();
 }
 
@@ -711,6 +846,7 @@ bool __llgo2_chan_try_send_nb(void* chp, void* val_ptr) {
         if (r->recv_ok) *r->recv_ok = true;
         r->handoff_done = 1;
         rq_push_locked(r);
+        if (tls_cur_coro) { tls_cur_coro->select_n = 0; tls_cur_coro->select_overflow = 0; }
         SCHED_UNLOCK();
         return true;
     }
@@ -720,6 +856,8 @@ bool __llgo2_chan_try_send_nb(void* chp, void* val_ptr) {
         }
         ch->tail = (ch->tail + 1) % ch->cap;
         ch->count++;
+        select_wake_ch_locked(ch);
+        if (tls_cur_coro) { tls_cur_coro->select_n = 0; tls_cur_coro->select_overflow = 0; }
         SCHED_UNLOCK();
         return true;
     }
@@ -734,9 +872,12 @@ bool __llgo2_chan_try_send_nb(void* chp, void* val_ptr) {
         }
         ch->has_handoff = true;
         ch->select_recv_tag = NULL;
+        select_wake_ch_locked(ch);
+        if (tls_cur_coro) { tls_cur_coro->select_n = 0; tls_cur_coro->select_overflow = 0; }
         SCHED_UNLOCK();
         return true;
     }
+    select_record_watch_locked(tls_cur_coro, ch, 1);
     SCHED_UNLOCK();
     return false;
 }
@@ -754,6 +895,7 @@ bool __llgo2_chan_try_recv_nb(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
         }
         if (out_ok_ptr) *out_ok_ptr = true;
         ch->has_handoff = false;
+        if (tls_cur_coro) { tls_cur_coro->select_n = 0; tls_cur_coro->select_overflow = 0; }
         SCHED_UNLOCK();
         return true;
     }
@@ -773,7 +915,10 @@ bool __llgo2_chan_try_recv_nb(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
             ch->count++;
             s->handoff_done = 1;
             rq_push_locked(s);
+        } else {
+            select_wake_ch_locked(ch);
         }
+        if (tls_cur_coro) { tls_cur_coro->select_n = 0; tls_cur_coro->select_overflow = 0; }
         SCHED_UNLOCK();
         return true;
     }
@@ -785,6 +930,7 @@ bool __llgo2_chan_try_recv_nb(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
         if (out_ok_ptr) *out_ok_ptr = true;
         s->handoff_done = 1;
         rq_push_locked(s);
+        if (tls_cur_coro) { tls_cur_coro->select_n = 0; tls_cur_coro->select_overflow = 0; }
         SCHED_UNLOCK();
         return true;
     }
@@ -794,12 +940,15 @@ bool __llgo2_chan_try_recv_nb(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
         }
         if (out_ok_ptr) *out_ok_ptr = false;
         ch->select_recv_tag = NULL;
+        if (tls_cur_coro) { tls_cur_coro->select_n = 0; tls_cur_coro->select_overflow = 0; }
         SCHED_UNLOCK();
         return true;
     }
     if (ch->cap == 0) {
         ch->select_recv_tag = tls_cur_coro ? (void*)tls_cur_coro : (void*)(uintptr_t)1;
+        select_wake_ch_locked(ch);
     }
+    select_record_watch_locked(tls_cur_coro, ch, 0);
     SCHED_UNLOCK();
     return false;
 }

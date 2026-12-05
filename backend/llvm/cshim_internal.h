@@ -291,6 +291,7 @@ struct WireDecl {
     bool variadic_c = false;
     bool is_external = false;
     bool has_abi = false;
+    bool has_closure_env = false;
     uint8_t ret_kind = RetVoid;
     std::vector<uint8_t> ret_regs;
     std::vector<WireParamABI> params_abi;
@@ -333,6 +334,7 @@ struct UnitLowering {
     llvm::Module& mod;
     uint32_t ptr_size = 8;
     uint32_t word_size = 8;
+    bool is_wasm = false;
     std::vector<WireType> types;
     std::vector<llvm::Type*> llvm_types;
     std::unordered_map<std::string, llvm::Function*> funcs_by_sym;
@@ -343,7 +345,6 @@ struct UnitLowering {
     llvm::StructType* go_string_ty = nullptr;
     llvm::StructType* go_slice_ty = nullptr;
     llvm::StructType* go_iface_ty = nullptr;
-    llvm::StructType* go_closure_ty = nullptr;
     llvm::StructType* go_rtype_ty = nullptr;
     llvm::StructType* go_rtype_meta_ty = nullptr;
     llvm::StructType* go_sfield_ty = nullptr;
@@ -363,7 +364,6 @@ struct UnitLowering {
     llvm::StructType* stringStructTy();
     llvm::StructType* sliceStructTy();
     llvm::StructType* ifaceStructTy();
-    llvm::StructType* closureStructTy();
     llvm::FunctionType* signatureToLLVMFuncType(uint32_t sigTid, bool withLeadingPtr);
     bool isUnsignedType(uint32_t tid) const;
     llvm::Type* toLLVMType(uint32_t tid);

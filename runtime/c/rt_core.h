@@ -41,6 +41,41 @@ extern char** environ;
 #define LLGO2_TLS
 #endif
 
+// ADR-08 Option 2: Uniform 1-word *funcval calling convention helpers.
+// Native targets pass *funcval in LLVM swiftself (X20 on arm64, R13 on amd64);
+// Wasm passes *funcval as plain leading parameter 0.
+#if defined(__clang__) && !defined(__wasm__)
+#define LLGO2_SWIFTCALL __attribute__((swiftcall))
+#define LLGO2_SWIFTSELF __attribute__((swift_context))
+#else
+#define LLGO2_SWIFTCALL
+#define LLGO2_SWIFTSELF
+#endif
+
+static inline void llgo2_call_fv0(void* fv) {
+    if (!fv) return;
+    void* fn = *(void**)fv;
+    if (!fn) return;
+    typedef void (*fv0_t)(void* LLGO2_SWIFTSELF) LLGO2_SWIFTCALL;
+    ((fv0_t)fn)(fv);
+}
+
+static inline void llgo2_call_fv1(void* fv, void* a0) {
+    if (!fv) return;
+    void* fn = *(void**)fv;
+    if (!fn) return;
+    typedef void (*fv1_t)(void* LLGO2_SWIFTSELF, void*) LLGO2_SWIFTCALL;
+    ((fv1_t)fn)(fv, a0);
+}
+
+static inline bool llgo2_call_eq_fv(void* fv, const void* a, const void* b) {
+    if (!fv) return false;
+    void* fn = *(void**)fv;
+    if (!fn) return false;
+    typedef bool (*eq_fv_t)(void* LLGO2_SWIFTSELF, const void*, const void*) LLGO2_SWIFTCALL;
+    return ((eq_fv_t)fn)(fv, a, b);
+}
+
 // Cooperative preemption flag polled at loop headers / strip-mined chunk boundaries.
 _Atomic int32_t __llgo2_preempt_flag = 0;
 
@@ -48,6 +83,7 @@ _Atomic int32_t __llgo2_preempt_flag = 0;
 _Atomic int64_t __llgo2_cwrap_count = 0;
 _Atomic int64_t __llgo2_in_c_count = 0;
 _Atomic int64_t __llgo2_sysmon_tick_count = 0;
+static _Atomic int64_t g_detached_m_count = 0;
 static int64_t  g_gomaxprocs = 1;
 
 void __llgo2_rt_init(void) {
@@ -173,9 +209,7 @@ static inline void llgo2_fast_unlock(llgo2_fast_mutex* m) {
     }
 }
 
-void __llgo2_yield(void) {
-    atomic_store_explicit(&__llgo2_preempt_flag, 0, memory_order_relaxed);
-}
+// __llgo2_yield is defined in rt_coro_chan.c so it can also clear select watch state.
 
 void __llgo2_enter_c(void) {
     atomic_fetch_add_explicit(&__llgo2_cwrap_count, 1, memory_order_relaxed);

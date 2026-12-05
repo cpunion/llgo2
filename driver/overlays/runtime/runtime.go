@@ -45,17 +45,16 @@ func SetFinalizer(obj any, finalizer any) {
 		return
 	}
 	if finalizer == nil {
-		rtSetFinalizer(objPair[1], nil, nil)
+		rtSetFinalizer(objPair[1], nil)
 		return
 	}
 	finPair := *(*[2]unsafe.Pointer)(unsafe.Pointer(&finalizer))
 	if finPair[1] == nil {
-		rtSetFinalizer(objPair[1], nil, nil)
+		rtSetFinalizer(objPair[1], nil)
 		return
 	}
-	// Closure boxed in any is a pointer to {fnPtr, envPtr}.
-	cl := *(*[2]unsafe.Pointer)(finPair[1])
-	rtSetFinalizer(objPair[1], cl[0], cl[1])
+	// ADR-08 Option 2: KindFunc is TFlagDirectIface, so finPair[1] IS *funcval directly!
+	rtSetFinalizer(objPair[1], finPair[1])
 }
 
 type Cleanup struct {
@@ -73,8 +72,8 @@ func AddCleanup[T, S any](ptr *T, cleanup func(S), arg S) Cleanup {
 		return Cleanup{}
 	}
 	cb := func() { cleanup(arg) }
-	cl := *(*[2]unsafe.Pointer)(unsafe.Pointer(&cb))
-	id := rtAddCleanup(unsafe.Pointer(ptr), cl[0], cl[1])
+	fv := *(*unsafe.Pointer)(unsafe.Pointer(&cb))
+	id := rtAddCleanup(unsafe.Pointer(ptr), fv)
 	return Cleanup{id: id}
 }
 
@@ -137,6 +136,7 @@ func runtimeGetStaticuint64s() *[256]uint64 { return &staticUint64s }
 
 //go:linkname runtimeReflectcall runtime.reflectcall
 func runtimeReflectcall(stackArgsType, fn, stackArgs unsafe.Pointer, stackArgsSize, stackRetOffset, frameSize uint32, regArgs unsafe.Pointer) {
+	rtReflectcall(stackArgsType, fn, stackArgs, stackArgsSize, stackRetOffset, frameSize, regArgs)
 }
 
 // internal/abi FuncPC fallback for indirect calls (direct calls are lowered as intrinsics).

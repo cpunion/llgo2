@@ -494,7 +494,7 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 	}
 	// Fast path: when no overlays target dir and directory mtime matches cached
 	// scan entry, skip os.ReadDir, build-tag checks, and AST import parsing!
-	hasDirOverlay := false
+	hasDirOverlay := impPath == "reflect"
 	for k := range l.Overlay {
 		if filepath.Dir(k) == dir {
 			hasDirOverlay = true
@@ -622,6 +622,49 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 				}
 			}
 		}
+	}
+	// ADR-08: Align unmodified GOROOT reflect.funcLayout register counts with llgo2's
+	// native LLVM ABI and register callReflect/callMethod hooks for MakeFunc/MethodValue.
+	if impPath == "reflect" {
+		intRegs, floatRegs := 8, 8
+		if l.Target.GOARCH == "amd64" {
+			intRegs, floatRegs = 6, 8
+		} else if l.Target.IsWasm() {
+			intRegs, floatRegs = 0, 0
+		}
+		initSrc := fmt.Sprintf(`package reflect
+
+import (
+	"internal/abi"
+	"unsafe"
+)
+
+//go:linkname llgo2RegisterReflectHooks C.__llgo2_register_reflect_hooks
+func llgo2RegisterReflectHooks(callReflectFn, callMethodFn unsafe.Pointer)
+
+func llgo2CallReflectEntry(ctxt *makeFuncImpl, frame unsafe.Pointer, retValid *bool, regs *abi.RegArgs) {
+	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
+	callReflect(ctxt, frame, retValid, regs)
+}
+
+func llgo2CallMethodEntry(ctxt *methodValue, frame unsafe.Pointer, retValid *bool, regs *abi.RegArgs) {
+	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
+	callMethod(ctxt, frame, retValid, regs)
+}
+
+func init() {
+	intArgRegs = %d
+	floatArgRegs = %d
+	llgo2RegisterReflectHooks(
+		unsafe.Pointer(abi.FuncPCABI0(llgo2CallReflectEntry)),
+		unsafe.Pointer(abi.FuncPCABI0(llgo2CallMethodEntry)),
+	)
+}
+`, intRegs, floatRegs)
+		pf.Sources = append(pf.Sources, frontend.SourceFile{
+			Name: filepath.Join(dir, "llgo2_reflect_init.go"),
+			Src:  initSrc,
+		})
 	}
 	for _, name := range asmNames {
 		full := filepath.Join(dir, name)

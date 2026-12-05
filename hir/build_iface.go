@@ -9,6 +9,19 @@ import (
 	"github.com/xgo-dev/llgo2/internal/gofront/types2"
 )
 
+func isDirectIfaceValueType(t types2.Type) bool {
+	if t == nil {
+		return false
+	}
+	switch u := t.Underlying().(type) {
+	case *types2.Map, *types2.Chan, *types2.Signature:
+		return true
+	case *types2.Basic:
+		return u.Kind() == types2.UnsafePointer
+	}
+	return false
+}
+
 func sortedInterfaceMethods(iface *types2.Interface) []*types2.Func {
 	n := iface.NumMethods()
 	if n == 0 {
@@ -209,12 +222,17 @@ func (b *builder) getOrCreateVTable(srcType types2.Type, iface *types2.Interface
 			}
 		}
 		// Synthesize a pointer-receiver wrapper thunk if promoted through embedded
-		// fields (len(index) > 1) or if concrete method takes a value receiver T.
+		// fields (len(index) > 1) or if concrete method takes a value receiver T
+		// (unless T is a DirectIface pointer-shaped value like func/map/chan boxed
+		// directly without an outer pointer).
 		if len(index) > 1 {
 			sym = b.getOrCreatePromotedWrapper(srcType, cSym, fn, index, sym)
 		} else if sig, ok := fn.Type().(*types2.Signature); ok && sig.Recv() != nil {
-			if _, isPtr := sig.Recv().Type().(*types2.Pointer); !isPtr {
-				sym = b.getOrCreateValRecvWrapper(fn, sym)
+			if _, recvIsPtr := sig.Recv().Type().(*types2.Pointer); !recvIsPtr {
+				_, srcIsPtr := types2.Unalias(srcType).(*types2.Pointer)
+				if srcIsPtr || !isDirectIfaceValueType(sig.Recv().Type()) {
+					sym = b.getOrCreateValRecvWrapper(fn, sym)
+				}
 			}
 		}
 		mSyms[i] = b.pkg.Intern(sym)
@@ -255,8 +273,11 @@ func (b *builder) getOrCreateVTable(srcType types2.Type, iface *types2.Interface
 		if len(index) > 1 {
 			sym = b.getOrCreatePromotedWrapper(srcType, cSym, fn, index, sym)
 		} else if sig, ok := fn.Type().(*types2.Signature); ok && sig.Recv() != nil {
-			if _, isPtr := sig.Recv().Type().(*types2.Pointer); !isPtr {
-				sym = b.getOrCreateValRecvWrapper(fn, sym)
+			if _, recvIsPtr := sig.Recv().Type().(*types2.Pointer); !recvIsPtr {
+				_, srcIsPtr := types2.Unalias(srcType).(*types2.Pointer)
+				if srcIsPtr || !isDirectIfaceValueType(sig.Recv().Type()) {
+					sym = b.getOrCreateValRecvWrapper(fn, sym)
+				}
 			}
 		}
 		allMNames = append(allMNames, b.pkg.Intern(canonicalMethodKey(fn)))
@@ -820,14 +841,29 @@ func (b *builder) getOrCreateBoundMethodThunk(fn *types2.Func, recvType types2.T
 		}
 	}
 	key := "bound$" + origSym
+	ptrSz := int64(b.cp.Target.PointerSize)
+	fnPtrTid := b.internType(types2.Typ[types2.UnsafePointer])
 	envStructTid := TypeID(len(b.pkg.Types))
 	recvTD := b.pkg.Types[recvTid]
+	recvAlign := recvTD.Align
+	if recvAlign < 1 {
+		recvAlign = 1
+	}
+	recvOff := (ptrSz + recvAlign - 1) &^ (recvAlign - 1)
+	structAlign := ptrSz
+	if recvAlign > structAlign {
+		structAlign = recvAlign
+	}
+	structSize := (recvOff + recvTD.Size + structAlign - 1) &^ (structAlign - 1)
 	b.pkg.Types = append(b.pkg.Types, TypeDesc{
 		Kind:        TypeStruct,
-		Size:        recvTD.Size,
-		Align:       recvTD.Align,
-		HasPointers: recvTD.HasPointers || recvTD.Kind == TypePointer,
-		Fields:      []FieldDesc{{Name: b.pkg.Intern("recv"), Type: recvTid, Offset: 0}},
+		Size:        structSize,
+		Align:       structAlign,
+		HasPointers: recvTD.HasPointers || recvTD.Kind == TypePointer || recvTD.Kind == TypeUnsafePtr || recvTD.Kind == TypeSlice || recvTD.Kind == TypeString || recvTD.Kind == TypeInterface || recvTD.Kind == TypeSignature || recvTD.Kind == TypeMap || recvTD.Kind == TypeChan,
+		Fields: []FieldDesc{
+			{Name: b.pkg.Intern(".fn"), Type: fnPtrTid, Offset: 0},
+			{Name: b.pkg.Intern("recv"), Type: recvTid, Offset: recvOff},
+		},
 	})
 	if fid, ok := b.thunkMap[key]; ok {
 		return fid, envStructTid
@@ -846,7 +882,7 @@ func (b *builder) getOrCreateBoundMethodThunk(fn *types2.Func, recvType types2.T
 		},
 	}
 	envLoad := Expr{Kind: ExprLocal, Type: envPtrTid, LocalIdx: 0}
-	recvField := Expr{Kind: ExprField, Type: recvTid, FieldIdx: 0, Args: []Expr{envLoad}}
+	recvField := Expr{Kind: ExprField, Type: recvTid, FieldIdx: 1, Args: []Expr{envLoad}}
 	callArgs := []Expr{recvField}
 	if sig != nil {
 		for i := 0; i < sig.Params().Len(); i++ {
@@ -948,23 +984,30 @@ func (fb *funcBuilder) lowerFuncLit(fl *syntax.FuncLit, sigTid TypeID, line uint
 		return true
 	})
 
-	// 2. Build env struct type { *T0, *T1, ... } and gather pointer expressions to captured cells.
+	// 2. Build inline *funcval env struct type { .fn unsafe.Pointer, *T0, *T1, ... }
+	// and gather pointer expressions to captured cells.
 	ptrSz := int64(fb.b.cp.Target.PointerSize)
+	fnPtrTid := fb.b.internType(types2.Typ[types2.UnsafePointer])
 	envStructTid := TypeID(len(fb.b.pkg.Types))
 	fb.b.pkg.Types = append(fb.b.pkg.Types, TypeDesc{}) // Reserve slot before interning field pointer types!
-	envFields := make([]FieldDesc, len(capVars))
+	envFields := make([]FieldDesc, len(capVars)+1)
+	envFields[0] = FieldDesc{
+		Name:   fb.b.pkg.Intern(".fn"),
+		Type:   fnPtrTid,
+		Offset: 0,
+	}
 	capMap := make(map[*types2.Var]int32, len(capVars))
 	capPtrExprs := make([]Expr, len(capVars))
 
 	for i, cv := range capVars {
 		vTid := fb.b.internType(fb.resolveType(cv.Type()))
 		pTid := fb.b.internPointerTo(vTid)
-		envFields[i] = FieldDesc{
+		envFields[i+1] = FieldDesc{
 			Name:   fb.b.pkg.Intern(cv.Name()),
 			Type:   pTid,
-			Offset: int64(i) * ptrSz,
+			Offset: int64(i+1) * ptrSz,
 		}
-		capMap[cv] = int32(i)
+		capMap[cv] = int32(i + 1)
 
 		if lidx, isLocal := fb.locals[cv]; isLocal {
 			// Mark outer local as escaping so its storage cell is heap-allocated!
@@ -982,9 +1025,9 @@ func (fb *funcBuilder) lowerFuncLit(fl *syntax.FuncLit, sigTid TypeID, line uint
 	}
 	fb.b.pkg.Types[envStructTid] = TypeDesc{
 		Kind:        TypeStruct,
-		Size:        int64(len(capVars)) * ptrSz,
+		Size:        int64(len(capVars)+1) * ptrSz,
 		Align:       ptrSz,
-		PtrBytes:    int64(len(capVars)) * ptrSz,
+		PtrBytes:    int64(len(capVars)+1) * ptrSz,
 		HasPointers: len(capVars) > 0,
 		Fields:      envFields,
 	}

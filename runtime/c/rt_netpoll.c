@@ -17,7 +17,8 @@
 #endif
 
 // --- Mode 2: Go-style Detach-M (entersyscall / exitsyscall P-handoff) ---
-static _Atomic int64_t g_detached_m_count = 0;
+// g_detached_m_count is declared in rt_core.h so sysmon can distinguish
+// syscall-blocked workers from CPU-busy workers.
 
 void __llgo2_entersyscall(void) {
     atomic_fetch_add_explicit(&g_detached_m_count, 1, memory_order_relaxed);

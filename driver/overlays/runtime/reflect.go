@@ -228,12 +228,6 @@ func mapsTypedmemclr(t, ptr unsafe.Pointer) {
 //go:linkname mapsTypeString internal/runtime/maps.typeString
 func mapsTypeString(t unsafe.Pointer) string { return "map" }
 
-//go:linkname reflectMakeFuncStub reflect.makeFuncStub
-func reflectMakeFuncStub() {}
-
-//go:linkname reflectMethodValueCall reflect.methodValueCall
-func reflectMethodValueCall() {}
-
 //go:linkname reflectResolveNameOff reflect.resolveNameOff
 func reflectResolveNameOff(ptrInModule unsafe.Pointer, off int32) unsafe.Pointer {
 	return rtReflectResolveOff(ptrInModule, off)

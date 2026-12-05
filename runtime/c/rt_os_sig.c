@@ -667,7 +667,8 @@ uintptr_t __llgo2_type_hash(const void* t_ptr, const void* p, uintptr_t seed) {
     return (uintptr_t)h;
 }
 
-uintptr_t __llgo2_map_hasher(void* key_rt, const void* key_ptr, uintptr_t seed) {
+uintptr_t LLGO2_SWIFTCALL __llgo2_map_hasher_fv(void* LLGO2_SWIFTSELF fv, const void* key_ptr, uintptr_t seed) {
+    void* key_rt = fv ? ((void* const*)fv)[1] : NULL;
     return __llgo2_type_hash(key_rt, key_ptr, seed);
 }
 

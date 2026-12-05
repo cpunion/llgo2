@@ -25,11 +25,10 @@ typedef struct llgo2_rtype {
     uint8_t  align;       // 21: abi.Type.Align_
     uint8_t  field_align; // 22: abi.Type.FieldAlign_
     uint8_t  kind;        // 23: abi.Type.Kind_ (low 5 bits = Go abi.Kind)
-    void*    eq_fn;       // 24: abi.Type.Equal.code
-    void*    eq_env;      // 32: abi.Type.Equal.env
-    void*    gcdata;      // 40: abi.Type.GCData
-    int32_t  str_off;     // 48: abi.Type.Str
-    int32_t  ptr_to_this; // 52: abi.Type.PtrToThis
+    void*    eq_fv;       // 24: abi.Type.Equal (*funcval, 1 word)
+    void*    gcdata;      // 32: abi.Type.GCData
+    int32_t  str_off;     // 40: abi.Type.Str
+    int32_t  ptr_to_this; // 44: abi.Type.PtrToThis
 } llgo2_rtype;
 
 static inline const llgo2_rtype_meta* rtype_get_meta(const llgo2_rtype* rt) {
@@ -54,15 +53,15 @@ typedef struct {
     void* data;
 } llgo2_iface;
 
-bool __llgo2_type_equal_sized(void* env_size, const void* a, const void* b) {
-    int64_t sz = (int64_t)(intptr_t)env_size;
+bool LLGO2_SWIFTCALL __llgo2_type_equal_sized_fv(void* LLGO2_SWIFTSELF fv, const void* a, const void* b) {
+    int64_t sz = fv ? ((const int64_t*)fv)[1] : 0;
     if (sz <= 0 || a == b) return true;
     if (!a || !b) return false;
     return memcmp(a, b, (size_t)sz) == 0;
 }
 
-bool __llgo2_type_equal_str(void* env, const void* a, const void* b) {
-    (void)env;
+bool LLGO2_SWIFTCALL __llgo2_type_equal_str_fv(void* LLGO2_SWIFTSELF fv, const void* a, const void* b) {
+    (void)fv;
     if (a == b) return true;
     if (!a || !b) return false;
     const llgo2_string* sa = (const llgo2_string*)a;
@@ -97,9 +96,8 @@ bool __llgo2_iface_eq(void* va, void* da, void* vb, void* db, int64_t a_empty, i
     }
     if (da == db) return true;
     if (!da || !db) return false;
-    if (ra->eq_fn) {
-        typedef bool (*eq_fn_t)(void*, const void*, const void*);
-        return ((eq_fn_t)ra->eq_fn)(ra->eq_env, da, db);
+    if (ra->eq_fv) {
+        return llgo2_call_eq_fv(ra->eq_fv, da, db);
     }
     return false;
 }
@@ -270,8 +268,7 @@ llgo2_string __llgo2_rtype_name(void* vtable) {
 // --- Real panic / recover unwinding with setjmp/longjmp defer frames ---
 
 typedef struct {
-    void* code;
-    void* env;
+    void* fv;
 } llgo2_defer_entry;
 
 typedef struct llgo2_panic_frame {
@@ -473,9 +470,9 @@ void* __llgo2_panic_push(void* raw_frame) {
 #endif
 }
 
-void __llgo2_defer_push(void* raw_frame, void* code, void* env) {
+void __llgo2_defer_push(void* raw_frame, void* fv) {
     llgo2_panic_frame* f = (llgo2_panic_frame*)raw_frame;
-    if (!f || !code) return;
+    if (!f || !fv) return;
     if (!f->defers) {
         f->defers = f->inline_defers;
         f->defers_cap = 4;
@@ -495,8 +492,7 @@ void __llgo2_defer_push(void* raw_frame, void* code, void* env) {
         f->defers = nd;
         f->defers_cap = new_cap;
     }
-    f->defers[f->defers_len].code = code;
-    f->defers[f->defers_len].env = env;
+    f->defers[f->defers_len].fv = fv;
     f->defers_len++;
 }
 
@@ -505,16 +501,14 @@ void __llgo2_defer_drain(void* raw_frame) {
     if (!f) return;
     while (f->defers_len > 0) {
         llgo2_defer_entry d = f->defers[--f->defers_len];
-        if (!d.code) continue;
+        if (!d.fv) continue;
         f->in_defer_drain = 1;
 #if LLGO2_HAS_PTHREAD
         if (LLGO2_SETJMP(f->drain_jbuf) == 0) {
-            typedef void (*defer_fn_t)(void*);
-            ((defer_fn_t)d.code)(d.env);
+            llgo2_call_fv0(d.fv);
         }
 #else
-        typedef void (*defer_fn_t)(void*);
-        ((defer_fn_t)d.code)(d.env);
+        llgo2_call_fv0(d.fv);
 #endif
         f->in_defer_drain = 0;
     }

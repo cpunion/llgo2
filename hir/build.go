@@ -704,6 +704,9 @@ func (b *builder) internType(t types2.Type) TypeID {
 		}
 	case *types2.Signature:
 		td.Kind = TypeSignature
+		if u.Variadic() {
+			td.Len = 1
+		}
 		// Encode param types with Offset=0 and result types with Offset=1.
 		for i := 0; i < u.Params().Len(); i++ {
 			td.Fields = append(td.Fields, FieldDesc{

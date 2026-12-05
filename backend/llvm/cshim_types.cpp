@@ -60,19 +60,19 @@ llvm::StructType* UnitLowering::rtypeStructTy() {
         auto* i32Ty = llvm::Type::getInt32Ty(ctx);
         auto* i8Ty = llvm::Type::getInt8Ty(ctx);
         auto* ptrTy = llvm::PointerType::getUnqual(ctx);
-        // Exact Go 1.27 internal/abi.Type (56 bytes).
+        // Exact Go 1.27 internal/abi.Type (48 bytes with ADR-08 Option 2 1-word *funcval).
         go_rtype_ty = llvm::StructType::create(ctx, {
-            i64Ty,             // 0: Size_ (off 0)
-            i64Ty,             // 1: PtrBytes (off 8)
-            i32Ty,             // 2: Hash (off 16)
-            i8Ty,              // 3: TFlag (off 20)
-            i8Ty,              // 4: Align_ (off 21)
-            i8Ty,              // 5: FieldAlign_ (off 22)
-            i8Ty,              // 6: Kind_ (off 23)
-            closureStructTy(), // 7: Equal func(ptr, ptr) bool (off 24..39)
-            ptrTy,             // 8: GCData (off 40)
-            i32Ty,             // 9: Str NameOff (off 48)
-            i32Ty,             // 10: PtrToThis TypeOff (off 52)
+            i64Ty, // 0: Size_ (off 0)
+            i64Ty, // 1: PtrBytes (off 8)
+            i32Ty, // 2: Hash (off 16)
+            i8Ty,  // 3: TFlag (off 20)
+            i8Ty,  // 4: Align_ (off 21)
+            i8Ty,  // 5: FieldAlign_ (off 22)
+            i8Ty,  // 6: Kind_ (off 23)
+            ptrTy, // 7: Equal *funcval (off 24)
+            ptrTy, // 8: GCData (off 32)
+            i32Ty, // 9: Str NameOff (off 40)
+            i32Ty, // 10: PtrToThis TypeOff (off 44)
         }, "llgo2.abi.type");
     }
     return go_rtype_ty;
@@ -136,14 +136,6 @@ llvm::StructType* UnitLowering::ifaceStructTy() {
         go_iface_ty = llvm::StructType::create(ctx, {ptrTy, ptrTy}, "llgo2.iface");
     }
     return go_iface_ty;
-}
-
-llvm::StructType* UnitLowering::closureStructTy() {
-    if (!go_closure_ty) {
-        auto* ptrTy = llvm::PointerType::getUnqual(ctx);
-        go_closure_ty = llvm::StructType::create(ctx, {ptrTy, ptrTy}, "llgo2.closure");
-    }
-    return go_closure_ty;
 }
 
 llvm::FunctionType* UnitLowering::signatureToLLVMFuncType(uint32_t sigTid, bool withLeadingPtr) {
@@ -210,7 +202,7 @@ llvm::Type* UnitLowering::toLLVMType(uint32_t tid) {
         case TypeString: res = stringStructTy(); break;
         case TypeSlice: res = sliceStructTy(); break;
         case TypeInterface: res = ifaceStructTy(); break;
-        case TypeSignature: res = closureStructTy(); break;
+        case TypeSignature:
         case TypeUnsafePtr:
         case TypePointer:
         case TypeMap:
@@ -335,7 +327,7 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
     } else if (sym == "__llgo2_panic_pop" || sym == "__llgo2_panic_finish" || sym == "__llgo2_recover" || sym == "__llgo2_defer_drain") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy}, false);
     } else if (sym == "__llgo2_defer_push") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, ptrTy}, false);
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
     } else if (sym == "__llgo2_panic_throw") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
     } else if (sym == "setjmp" || sym == "_setjmp") {

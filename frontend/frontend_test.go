@@ -110,7 +110,7 @@ const (
 		t.Fatalf("darwin/arm64 check failed: %v", err)
 	}
 	assertConstInt(t, cp, "SizeNativeCb", 8)
-	assertConstInt(t, cp, "SizeGoCb", 16)
+	assertConstInt(t, cp, "SizeGoCb", 8)
 	assertConstInt(t, cp, "SizeTrailing", 16) // 8 + 1 protective byte rounded to align 8
 	assertConstInt(t, cp, "SizeLegacyC", 16)  // 8B ptr + 4B int32 padded to 16
 
@@ -121,7 +121,7 @@ const (
 		t.Fatalf("js/wasm check failed: %v", err)
 	}
 	assertConstInt(t, cpWasm, "SizeNativeCb", 4)
-	assertConstInt(t, cpWasm, "SizeGoCb", 16)
+	assertConstInt(t, cpWasm, "SizeGoCb", 8)
 	assertConstInt(t, cpWasm, "SizeTrailing", 16)
 	assertConstInt(t, cpWasm, "SizeLegacyC", 8) // 4B narrowed C ptr + 4B int32
 }

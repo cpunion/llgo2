@@ -28,12 +28,52 @@ void decode_rtti_and_vtables(llgo2_session* sess,
     auto getOrDeclEqFn = [&](const char* name) -> llvm::Function* {
         if (auto* f = mod.getFunction(name)) return f;
         auto* fty = llvm::FunctionType::get(i1TyTop, {ptrTy, ptrTy, ptrTy}, false);
-        return llvm::Function::Create(fty, llvm::Function::ExternalLinkage, name, &mod);
+        auto* f = llvm::Function::Create(fty, llvm::Function::ExternalLinkage, name, &mod);
+        if (!ul.is_wasm) f->addParamAttr(0, llvm::Attribute::SwiftSelf);
+        return f;
     };
     auto getOrDeclHashFn = [&](const char* name) -> llvm::Function* {
         if (auto* f = mod.getFunction(name)) return f;
         auto* fty = llvm::FunctionType::get(i64TyTop, {ptrTy, ptrTy, i64TyTop}, false);
-        return llvm::Function::Create(fty, llvm::Function::ExternalLinkage, name, &mod);
+        auto* f = llvm::Function::Create(fty, llvm::Function::ExternalLinkage, name, &mod);
+        if (!ul.is_wasm) f->addParamAttr(0, llvm::Attribute::SwiftSelf);
+        return f;
+    };
+    auto getOrMakeEqStrFV = [&]() -> llvm::Constant* {
+        if (auto* gv = mod.getGlobalVariable("__llgo2_eq_fv_str")) return gv;
+        auto* fvTy = llvm::StructType::get(sess->ctx, llvm::ArrayRef<llvm::Type*>{ptrTy});
+        return new llvm::GlobalVariable(
+            mod, fvTy, true, llvm::GlobalValue::LinkOnceODRLinkage,
+            llvm::ConstantStruct::get(fvTy, {getOrDeclEqFn("__llgo2_type_equal_str_fv")}),
+            "__llgo2_eq_fv_str");
+    };
+    auto getOrMakeEqSizedFV = [&](int64_t sz) -> llvm::Constant* {
+        std::string nm = "__llgo2_eq_fv_sz." + std::to_string(sz);
+        if (auto* gv = mod.getGlobalVariable(nm)) return gv;
+        auto* fvTy = llvm::StructType::get(sess->ctx, {ptrTy, i64TyTop});
+        return new llvm::GlobalVariable(
+            mod, fvTy, true, llvm::GlobalValue::LinkOnceODRLinkage,
+            llvm::ConstantStruct::get(fvTy, {
+                getOrDeclEqFn("__llgo2_type_equal_sized_fv"),
+                llvm::ConstantInt::get(i64TyTop, sz),
+            }),
+            nm);
+    };
+    auto getOrMakeGCData = [&](int64_t ptrData, uint8_t kind, uint64_t bm) -> llvm::Constant* {
+        if (ptrData <= 0) return llvm::ConstantPointerNull::get(ptrTy);
+        if (bm == 0) {
+            if (kind == TypeInterface) bm = 3ULL;
+            else bm = 1ULL;
+        }
+        char hexbuf[24];
+        std::snprintf(hexbuf, sizeof(hexbuf), "%llx", static_cast<unsigned long long>(bm));
+        std::string nm = std::string("__llgo2_gcdata.") + hexbuf;
+        if (auto* gv = mod.getGlobalVariable(nm)) return gv;
+        uint8_t bytes[8];
+        for (int k = 0; k < 8; k++) bytes[k] = static_cast<uint8_t>((bm >> (k * 8)) & 0xFFu);
+        auto* cda = llvm::ConstantDataArray::get(sess->ctx, llvm::ArrayRef<uint8_t>(bytes, 8));
+        return new llvm::GlobalVariable(
+            mod, cda->getType(), true, llvm::GlobalValue::LinkOnceODRLinkage, cda, nm);
     };
 
     auto encodeAbiNameBytes = [&](const std::string& name, const std::string& tag, bool exported, bool embedded) -> std::vector<uint8_t> {
@@ -403,8 +443,10 @@ void decode_rtti_and_vtables(llgo2_session* sess,
         }
         uint8_t abiKind = UnitLowering::toGoABIKind(hirKind);
         // Go 1.27 moved DirectIface from Kind_ to TFlag (abi.TFlagDirectIface = 1<<5).
+        // With ADR-08 Option 2, KindFunc is a 1-word *funcval -> TFlagDirectIface (0-alloc func->any)!
         bool isDirectIface = (hirKind == TypePointer || hirKind == TypeMap ||
-                              hirKind == TypeChan || hirKind == TypeUnsafePtr);
+                              hirKind == TypeChan || hirKind == TypeUnsafePtr ||
+                              hirKind == TypeSignature);
 
         if (dispName.empty()) dispName = effOverrideSym;
         if (canonKey.empty()) canonKey = effOverrideSym;
@@ -435,51 +477,81 @@ void decode_rtti_and_vtables(llgo2_session* sess,
                         (isNamed ? (1u << 2) : 0u) |
                         (isDirectIface ? (1u << 5) : 0u); // TFlagUncommon | TFlagNamed | TFlagDirectIface
 
-        // Build subtype LLVM layout so byte offsets match Go 1.27 internal/abi.*Type exactly.
+        // Build subtype LLVM layout so byte offsets match Go 1.27 internal/abi.*Type exactly
+        // (with 48-byte abi.Type under ADR-08 Option 2 1-word *funcval).
         std::vector<llvm::Type*> bodyFieldTys = {ul.rtypeStructTy()};
-        int32_t subtypeEndOff = 56;
+        int32_t subtypeEndOff = 48;
+        uint16_t funcInCount = 0, funcOutCount = 0;
+        std::vector<uint32_t> funcInOutTids;
         if (hirKind == TypePointer || hirKind == TypeSlice) {
-            bodyFieldTys.push_back(ptrTy); // Elem *abi.Type (off 56)
-            subtypeEndOff = 64;
+            bodyFieldTys.push_back(ptrTy); // Elem *abi.Type (off 48)
+            subtypeEndOff = 56;
         } else if (hirKind == TypeSignature) {
-            bodyFieldTys.push_back(i16TyTop); // InCount (56)
-            bodyFieldTys.push_back(i16TyTop); // OutCount (58)
-            bodyFieldTys.push_back(i32TyTop); // Pad (60)
-            subtypeEndOff = 64;
+            bodyFieldTys.push_back(i16TyTop); // InCount (48)
+            bodyFieldTys.push_back(i16TyTop); // OutCount (50)
+            bodyFieldTys.push_back(i32TyTop); // Pad (52)
+            subtypeEndOff = 56;
+            if (tid < ul.types.size()) {
+                for (const auto& fd : ul.types[tid].fields) {
+                    if (fd.offset == 0) {
+                        funcInCount++;
+                        funcInOutTids.push_back(fd.type);
+                    }
+                }
+                for (const auto& fd : ul.types[tid].fields) {
+                    if (fd.offset != 0) {
+                        funcOutCount++;
+                        funcInOutTids.push_back(fd.type);
+                    }
+                }
+            }
         } else if (hirKind == TypeArray) {
-            bodyFieldTys.push_back(ptrTy); // Elem (56)
-            bodyFieldTys.push_back(ptrTy); // Slice (64)
-            bodyFieldTys.push_back(i64TyTop); // Len (72)
-            subtypeEndOff = 80;
-        } else if (hirKind == TypeChan) {
-            bodyFieldTys.push_back(ptrTy); // Elem (56)
-            bodyFieldTys.push_back(i64TyTop); // Dir (64)
+            bodyFieldTys.push_back(ptrTy);    // Elem (48)
+            bodyFieldTys.push_back(ptrTy);    // Slice (56)
+            bodyFieldTys.push_back(i64TyTop); // Len (64)
             subtypeEndOff = 72;
+        } else if (hirKind == TypeChan) {
+            bodyFieldTys.push_back(ptrTy);    // Elem (48)
+            bodyFieldTys.push_back(i64TyTop); // Dir (56)
+            subtypeEndOff = 64;
         } else if (hirKind == TypeStruct || hirKind == TypeInterface) {
-            bodyFieldTys.push_back(ptrTy); // PkgPath Name (56)
-            bodyFieldTys.push_back(ul.sliceStructTy()); // Fields []StructField / Methods []Imethod (64..87)
-            subtypeEndOff = 88;
+            bodyFieldTys.push_back(ptrTy);                // PkgPath Name (48)
+            bodyFieldTys.push_back(ul.sliceStructTy());   // Fields []StructField / Methods []Imethod (56..79)
+            subtypeEndOff = 80;
         } else if (hirKind == TypeMap) {
-            bodyFieldTys.push_back(ptrTy); // Key (56)
-            bodyFieldTys.push_back(ptrTy); // Elem (64)
-            bodyFieldTys.push_back(ptrTy); // Group (72)
-            bodyFieldTys.push_back(ul.closureStructTy()); // Hasher (80..95)
-            bodyFieldTys.push_back(i64TyTop); // GroupSize (96)
-            bodyFieldTys.push_back(i64TyTop); // SlotKeyOffset (104)
-            bodyFieldTys.push_back(i64TyTop); // SlotElemOffset (112)
-            bodyFieldTys.push_back(i64TyTop); // Unused/extra
-            bodyFieldTys.push_back(i32TyTop); // Flags
-            bodyFieldTys.push_back(i32TyTop); // Pad
+            bodyFieldTys.push_back(ptrTy);    // Key (48)
+            bodyFieldTys.push_back(ptrTy);    // Elem (56)
+            bodyFieldTys.push_back(ptrTy);    // Group (64)
+            bodyFieldTys.push_back(ptrTy);    // Hasher *funcval (72)
+            bodyFieldTys.push_back(i64TyTop); // GroupSize (80)
+            bodyFieldTys.push_back(i64TyTop); // KeysOff (88)
+            bodyFieldTys.push_back(i64TyTop); // KeyStride (96)
+            bodyFieldTys.push_back(i64TyTop); // ElemsOff (104)
+            bodyFieldTys.push_back(i64TyTop); // ElemStride (112)
+            bodyFieldTys.push_back(i64TyTop); // ElemOff (120)
+            bodyFieldTys.push_back(i32TyTop); // Flags (128)
+            bodyFieldTys.push_back(i32TyTop); // Pad (132)
             subtypeEndOff = 136;
         }
 
+        llvm::ArrayType* funcInOutArrTy = nullptr;
         llvm::ArrayType* uncommonMethodsArrTy = nullptr;
         int32_t strOff = subtypeEndOff;
         if (hasUncommon) {
             bodyFieldTys.push_back(abiUncommonTy);
+            strOff += 16;
+        }
+        if (hirKind == TypeSignature && !funcInOutTids.empty()) {
+            // Go 1.27 internal/abi.FuncType.InSlice/OutSlice reads [InCount+OutCount]*abi.Type
+            // directly after FuncType (and optional UncommonType).
+            funcInOutArrTy = llvm::ArrayType::get(ptrTy, funcInOutTids.size());
+            bodyFieldTys.push_back(funcInOutArrTy);
+            strOff += static_cast<int32_t>(funcInOutTids.size() * 8);
+        }
+        if (hasUncommon) {
             uncommonMethodsArrTy = llvm::ArrayType::get(abiMethodTy, typeMethods.size());
             bodyFieldTys.push_back(uncommonMethodsArrTy);
-            strOff = subtypeEndOff + 16 + static_cast<int32_t>(typeMethods.size() * 16);
+            strOff += static_cast<int32_t>(typeMethods.size() * 16);
         }
 
         std::string shortName = cleanDispName;
@@ -543,21 +615,18 @@ void decode_rtti_and_vtables(llgo2_session* sess,
             rtypeCacheByCanonSym[canonSym] = rtPtr;
         }
 
-        // Build Equal closure: comparable types get __llgo2_type_equal_str / __llgo2_type_equal_sized.
-        llvm::Constant* eqClosure = llvm::Constant::getNullValue(ul.closureStructTy());
+        // Build Equal 1-word *funcval: comparable types get static { @__llgo2_type_equal_*_fv, ... }.
+        llvm::Constant* eqFV = llvm::ConstantPointerNull::get(ptrTy);
         if (hirKind != TypeSlice && hirKind != TypeMap && hirKind != TypeSignature) {
             if (hirKind == TypeString) {
-                eqClosure = llvm::ConstantStruct::get(ul.closureStructTy(), {
-                    getOrDeclEqFn("__llgo2_type_equal_str"),
-                    llvm::ConstantPointerNull::get(ptrTy),
-                });
+                eqFV = getOrMakeEqStrFV();
             } else {
-                eqClosure = llvm::ConstantStruct::get(ul.closureStructTy(), {
-                    getOrDeclEqFn("__llgo2_type_equal_sized"),
-                    llvm::ConstantExpr::getIntToPtr(llvm::ConstantInt::get(i64TyTop, rtSize), ptrTy),
-                });
+                eqFV = getOrMakeEqSizedFV(rtSize);
             }
         }
+
+        uint64_t rtBitmap = (tid < ul.types.size()) ? ul.types[tid].bitmap : 0;
+        llvm::Constant* gcDataPtr = getOrMakeGCData(rtPtrData, hirKind, rtBitmap);
 
         auto* abiTypeVal = llvm::ConstantStruct::get(ul.rtypeStructTy(), {
             llvm::ConstantInt::get(i64TyTop, rtSize),
@@ -567,8 +636,8 @@ void decode_rtti_and_vtables(llgo2_session* sess,
             llvm::ConstantInt::get(i8TyTop, static_cast<uint8_t>(rtAlign)),
             llvm::ConstantInt::get(i8TyTop, static_cast<uint8_t>(rtAlign)),
             llvm::ConstantInt::get(i8TyTop, abiKind),
-            eqClosure,
-            llvm::ConstantPointerNull::get(ptrTy),
+            eqFV,
+            gcDataPtr,
             llvm::ConstantInt::get(i32TyTop, strOff),
             llvm::ConstantInt::get(i32TyTop, 0),
         });
@@ -581,15 +650,12 @@ void decode_rtti_and_vtables(llgo2_session* sess,
                 : llvm::ConstantPointerNull::get(ptrTy);
             bodyVals.push_back(elemRT);
         } else if (hirKind == TypeSignature) {
-            uint16_t inCount = 0, outCount = 0;
-            if (tid < ul.types.size()) {
-                for (const auto& fd : ul.types[tid].fields) {
-                    if (fd.offset == 0) inCount++;
-                    else outCount++;
-                }
+            uint16_t outField = funcOutCount;
+            if (tid < ul.types.size() && ul.types[tid].length != 0) {
+                outField |= static_cast<uint16_t>(1u << 15); // IsVariadic bit
             }
-            bodyVals.push_back(llvm::ConstantInt::get(i16TyTop, inCount));
-            bodyVals.push_back(llvm::ConstantInt::get(i16TyTop, outCount));
+            bodyVals.push_back(llvm::ConstantInt::get(i16TyTop, funcInCount));
+            bodyVals.push_back(llvm::ConstantInt::get(i16TyTop, outField));
             bodyVals.push_back(llvm::ConstantInt::get(i32TyTop, 0));
         } else if (hirKind == TypeArray) {
             uint32_t etid = (tid < ul.types.size()) ? ul.types[tid].elem : 0;
@@ -677,10 +743,17 @@ void decode_rtti_and_vtables(llgo2_session* sess,
             bodyVals.push_back(keyRT);
             bodyVals.push_back(elemRT);
             bodyVals.push_back(llvm::ConstantPointerNull::get(ptrTy));
-            bodyVals.push_back(llvm::ConstantStruct::get(ul.closureStructTy(), {
-                getOrDeclHashFn("__llgo2_map_hasher"),
-                keyRT,
-            }));
+            auto* hashFVTy = llvm::StructType::get(sess->ctx, {ptrTy, ptrTy});
+            auto* hashFV = new llvm::GlobalVariable(
+                mod, hashFVTy, true, llvm::GlobalValue::InternalLinkage,
+                llvm::ConstantStruct::get(hashFVTy, {
+                    getOrDeclHashFn("__llgo2_map_hasher_fv"),
+                    keyRT,
+                }),
+                "__llgo2_hash_fv." + gvTag);
+            bodyVals.push_back(hashFV);
+            bodyVals.push_back(llvm::ConstantInt::get(i64TyTop, 0));
+            bodyVals.push_back(llvm::ConstantInt::get(i64TyTop, 0));
             bodyVals.push_back(llvm::ConstantInt::get(i64TyTop, 0));
             bodyVals.push_back(llvm::ConstantInt::get(i64TyTop, 0));
             bodyVals.push_back(llvm::ConstantInt::get(i64TyTop, 0));
@@ -690,13 +763,27 @@ void decode_rtti_and_vtables(llgo2_session* sess,
         }
 
         if (hasUncommon) {
+            int32_t moff = 16 + static_cast<int32_t>(funcInOutTids.size() * 8);
             bodyVals.push_back(llvm::ConstantStruct::get(abiUncommonTy, {
                 llvm::ConstantInt::get(i32TyTop, uncommonPkgOff),
                 llvm::ConstantInt::get(i16TyTop, static_cast<uint16_t>(typeMethods.size())),
                 llvm::ConstantInt::get(i16TyTop, uncommonXCount),
-                llvm::ConstantInt::get(i32TyTop, 16), // Moff: [Mcount]Method immediately follows UncommonType (16B)
+                llvm::ConstantInt::get(i32TyTop, moff),
                 llvm::ConstantInt::get(i32TyTop, 0),
             }));
+        }
+        if (funcInOutArrTy) {
+            std::vector<llvm::Constant*> fioElems;
+            fioElems.reserve(funcInOutTids.size());
+            for (uint32_t ptid : funcInOutTids) {
+                llvm::Constant* prt = (ptid > 0 && ptid < ul.types.size())
+                    ? buildRType(ptid, "", 0, nullptr, 0, true)
+                    : llvm::ConstantPointerNull::get(ptrTy);
+                fioElems.push_back(prt);
+            }
+            bodyVals.push_back(llvm::ConstantArray::get(funcInOutArrTy, fioElems));
+        }
+        if (hasUncommon) {
             std::vector<llvm::Constant*> mElems;
             mElems.reserve(uncommonMethodNameOffs.size());
             for (int32_t mnoff : uncommonMethodNameOffs) {

@@ -132,6 +132,9 @@ func rtReflectAddOff(p unsafe.Pointer) int32
 //go:linkname rtReflectResolveOff C.__llgo2_reflect_resolve_off
 func rtReflectResolveOff(base unsafe.Pointer, off int32) unsafe.Pointer
 
+//go:linkname rtReflectcall C.__llgo2_reflectcall
+func rtReflectcall(stackArgsType, fn, stackArgs unsafe.Pointer, stackArgsSize, stackRetOffset, frameSize uint32, regArgs unsafe.Pointer)
+
 //go:linkname rtTypeHash C.__llgo2_type_hash
 func rtTypeHash(t, p unsafe.Pointer, seed uintptr) uintptr
 
@@ -169,10 +172,10 @@ func rtNotifyAll(l unsafe.Pointer)
 func rtNotifyOne(l unsafe.Pointer)
 
 //go:linkname rtSetFinalizer C.__llgo2_set_finalizer
-func rtSetFinalizer(obj, fnPtr, envPtr unsafe.Pointer)
+func rtSetFinalizer(obj, fv unsafe.Pointer)
 
 //go:linkname rtAddCleanup C.__llgo2_add_cleanup
-func rtAddCleanup(obj, fnPtr, envPtr unsafe.Pointer) uint64
+func rtAddCleanup(obj, fv unsafe.Pointer) uint64
 
 //go:linkname rtStopCleanup C.__llgo2_stop_cleanup
 func rtStopCleanup(id uint64)

@@ -1,0 +1,376 @@
+// Zero-libffi reflect.Value.Call, reflect.MakeFunc, reflect.Value.Method,
+// and funcval{cfunc_ptr} dispatcher (ADR-08).
+//
+// Because ADR-08 Option 2 passes *funcval in LLVM's swiftself register
+// (X20 on arm64, R13 on amd64) — disjoint from all C ABI argument registers —
+// __llgo2_reflectcall invokes Go closures, Go top-level functions, MakeFunc
+// closures, bound methods, and raw funcval{cfunc_ptr} uniformly with zero
+// wrapper thunks and zero libffi dependency.
+
+#if defined(__aarch64__) || defined(__arm64__)
+#define LLGO2_ABI_INT_REGS   16
+#define LLGO2_ABI_FLOAT_REGS 16
+#elif defined(__x86_64__)
+#define LLGO2_ABI_INT_REGS   9
+#define LLGO2_ABI_FLOAT_REGS 15
+#else
+#define LLGO2_ABI_INT_REGS   8
+#define LLGO2_ABI_FLOAT_REGS 8
+#endif
+
+typedef struct {
+    uintptr_t Ints[LLGO2_ABI_INT_REGS];
+    uint64_t  Floats[LLGO2_ABI_FLOAT_REGS];
+    void*     Ptrs[LLGO2_ABI_INT_REGS];
+    uint8_t   ReturnIsPtr[(LLGO2_ABI_INT_REGS + 7) / 8];
+} llgo2_abi_regargs;
+
+typedef struct {
+    uintptr_t fn;
+    void*     stack;
+    uintptr_t argLen;
+    uint8_t   regPtrs[(LLGO2_ABI_INT_REGS + 7) / 8];
+} llgo2_makefunc_ctxt;
+
+typedef void (*llgo2_reflect_hook_t)(void* ctxt, void* frame, bool* retValid, void* regs);
+
+static llgo2_reflect_hook_t g_llgo2_call_reflect = NULL;
+static llgo2_reflect_hook_t g_llgo2_call_method  = NULL;
+
+void __llgo2_register_reflect_hooks(void* call_reflect_fn, void* call_method_fn) {
+    g_llgo2_call_reflect = (llgo2_reflect_hook_t)call_reflect_fn;
+    g_llgo2_call_method  = (llgo2_reflect_hook_t)call_method_fn;
+}
+
+void __llgo2_dispatch_makefunc(void* ctxt, void* caller_sp, void* sret_buf, void* regs, int is_method) {
+    llgo2_reflect_hook_t hook = is_method ? g_llgo2_call_method : g_llgo2_call_reflect;
+    if (!hook) {
+        fprintf(stderr, "fatal error: reflect %s hook not registered\n",
+                is_method ? "callMethod" : "callReflect");
+        abort();
+    }
+    const llgo2_makefunc_ctxt* mc = (const llgo2_makefunc_ctxt*)ctxt;
+    uintptr_t argLen = mc ? mc->argLen : 0;
+    bool retValid = false;
+    if (argLen == 0 && sret_buf != NULL) {
+        hook(ctxt, sret_buf, &retValid, regs);
+        return;
+    }
+    if (sret_buf == NULL) {
+        hook(ctxt, caller_sp, &retValid, regs);
+        return;
+    }
+    // Combined stack args + indirect return buffer: assemble contiguous frame.
+    uint8_t stack_buf[512];
+    size_t ret_off = (argLen + 7) & ~(size_t)7;
+    if (ret_off < sizeof(stack_buf)) {
+        memset(stack_buf, 0, sizeof(stack_buf));
+        if (caller_sp && argLen > 0) {
+            memcpy(stack_buf, caller_sp, argLen);
+        }
+        hook(ctxt, stack_buf, &retValid, regs);
+        if (retValid) {
+            memcpy(sret_buf, stack_buf + ret_off, sizeof(stack_buf) - ret_off);
+        }
+        return;
+    }
+    hook(ctxt, caller_sp, &retValid, regs);
+}
+
+#ifdef __APPLE__
+#define LLGO2_ASM_SYM(name) "_" name
+#else
+#define LLGO2_ASM_SYM(name) name
+#endif
+
+#if defined(__aarch64__) || defined(__arm64__)
+
+extern void __llgo2_reflectcall_arm64(
+    void*    fv,
+    void*    code,
+    void*    regs,
+    void*    stack_args,
+    uint32_t stack_arg_bytes,
+    void*    stack_ret_ptr);
+
+__asm__(
+    ".text\n"
+    ".p2align 2\n"
+    ".globl " LLGO2_ASM_SYM("__llgo2_reflectcall_arm64") "\n"
+    LLGO2_ASM_SYM("__llgo2_reflectcall_arm64") ":\n"
+    "  stp x29, x30, [sp, #-64]!\n"
+    "  stp x19, x20, [sp, #16]\n"
+    "  stp x21, x22, [sp, #32]\n"
+    "  stp x23, x24, [sp, #48]\n"
+    "  mov x29, sp\n"
+    "  mov x20, x0\n"             // swiftself = fv
+    "  mov x21, x1\n"             // code = *(void**)fv
+    "  mov x19, x2\n"             // regs = &regArgs
+    "  mov x22, x5\n"             // stack_ret_ptr -> x8
+    "  cbz w4, 2f\n"
+    "  add w9, w4, #15\n"
+    "  and w9, w9, #-16\n"
+    "  sub sp, sp, x9\n"
+    "  mov x10, #0\n"
+    "1:\n"
+    "  cmp w10, w4\n"
+    "  b.hs 2f\n"
+    "  ldrb w11, [x3, x10]\n"
+    "  strb w11, [sp, x10]\n"
+    "  add x10, x10, #1\n"
+    "  b 1b\n"
+    "2:\n"
+    "  ldp x0, x1, [x19, #0]\n"
+    "  ldp x2, x3, [x19, #16]\n"
+    "  ldp x4, x5, [x19, #32]\n"
+    "  ldp x6, x7, [x19, #48]\n"
+    "  ldp d0, d1, [x19, #128]\n"
+    "  ldp d2, d3, [x19, #144]\n"
+    "  ldp d4, d5, [x19, #160]\n"
+    "  ldp d6, d7, [x19, #176]\n"
+    "  mov x8, x22\n"
+    "  blr x21\n"
+    "  stp x0, x1, [x19, #0]\n"
+    "  stp x2, x3, [x19, #16]\n"
+    "  stp x4, x5, [x19, #32]\n"
+    "  stp x6, x7, [x19, #48]\n"
+    "  stp d0, d1, [x19, #128]\n"
+    "  stp d2, d3, [x19, #144]\n"
+    "  stp d4, d5, [x19, #160]\n"
+    "  stp d6, d7, [x19, #176]\n"
+    "  mov sp, x29\n"
+    "  ldp x23, x24, [sp, #48]\n"
+    "  ldp x21, x22, [sp, #32]\n"
+    "  ldp x19, x20, [sp, #16]\n"
+    "  ldp x29, x30, [sp], #64\n"
+    "  ret\n"
+);
+
+// reflect.makeFuncStub & reflect.methodValueCall (ARM64)
+// Entered with x20 = *makeFuncImpl / *methodValue (swiftself),
+// x0..x7 / d0..d7 = register args, x8 = indirect return buffer, [sp] = stack args.
+__asm__(
+    ".text\n"
+    ".p2align 2\n"
+    ".globl " LLGO2_ASM_SYM("reflect.makeFuncStub") "\n"
+    LLGO2_ASM_SYM("reflect.makeFuncStub") ":\n"
+    "  mov w9, #0\n"
+    "  b Lllgo2_makefunc_common\n"
+    ".p2align 2\n"
+    ".globl " LLGO2_ASM_SYM("reflect.methodValueCall") "\n"
+    LLGO2_ASM_SYM("reflect.methodValueCall") ":\n"
+    "  mov w9, #1\n"
+    "Lllgo2_makefunc_common:\n"
+    "  stp x29, x30, [sp, #-48]!\n"
+    "  stp x19, x20, [sp, #16]\n"
+    "  stp x21, x22, [sp, #32]\n"
+    "  mov x29, sp\n"
+    "  add x22, sp, #48\n"        // caller_sp
+    "  mov x21, x8\n"             // sret_buf
+    "  mov x19, x9\n"             // is_method
+    "  sub sp, sp, #416\n"        // sizeof(llgo2_abi_regargs) = 386 -> 416 (16B aligned)
+    "  stp x0, x1, [sp, #0]\n"
+    "  stp x2, x3, [sp, #16]\n"
+    "  stp x4, x5, [sp, #32]\n"
+    "  stp x6, x7, [sp, #48]\n"
+    "  stp xzr, xzr, [sp, #64]\n"
+    "  stp xzr, xzr, [sp, #80]\n"
+    "  stp xzr, xzr, [sp, #96]\n"
+    "  stp xzr, xzr, [sp, #112]\n"
+    "  stp d0, d1, [sp, #128]\n"
+    "  stp d2, d3, [sp, #144]\n"
+    "  stp d4, d5, [sp, #160]\n"
+    "  stp d6, d7, [sp, #176]\n"
+    "  stp xzr, xzr, [sp, #192]\n"
+    "  stp xzr, xzr, [sp, #208]\n"
+    "  stp xzr, xzr, [sp, #224]\n"
+    "  stp xzr, xzr, [sp, #240]\n"
+    "  mov x0, x20\n"             // ctxt
+    "  mov x1, x22\n"             // caller_sp
+    "  mov x2, x21\n"             // sret_buf
+    "  mov x3, sp\n"              // regs
+    "  mov w4, w19\n"             // is_method
+    "  bl " LLGO2_ASM_SYM("__llgo2_dispatch_makefunc") "\n"
+    "  ldp x0, x1, [sp, #0]\n"
+    "  ldp x2, x3, [sp, #16]\n"
+    "  ldp x4, x5, [sp, #32]\n"
+    "  ldp x6, x7, [sp, #48]\n"
+    "  ldp d0, d1, [sp, #128]\n"
+    "  ldp d2, d3, [sp, #144]\n"
+    "  ldp d4, d5, [sp, #160]\n"
+    "  ldp d6, d7, [sp, #176]\n"
+    "  mov sp, x29\n"
+    "  ldp x21, x22, [sp, #32]\n"
+    "  ldp x19, x20, [sp, #16]\n"
+    "  ldp x29, x30, [sp], #48\n"
+    "  ret\n"
+);
+
+#elif defined(__x86_64__)
+
+extern void __llgo2_reflectcall_amd64(
+    void*    fv,
+    void*    code,
+    void*    regs,
+    void*    stack_args,
+    uint32_t stack_arg_bytes);
+
+__asm__(
+    ".text\n"
+    ".p2align 4\n"
+    ".globl " LLGO2_ASM_SYM("__llgo2_reflectcall_amd64") "\n"
+    LLGO2_ASM_SYM("__llgo2_reflectcall_amd64") ":\n"
+    "  pushq %rbp\n"
+    "  movq %rsp, %rbp\n"
+    "  pushq %rbx\n"
+    "  pushq %r12\n"
+    "  pushq %r13\n"
+    "  pushq %r14\n"
+    "  movq %rdi, %r13\n"         // swiftself = fv
+    "  movq %rsi, %r12\n"         // code = *(void**)fv
+    "  movq %rdx, %rbx\n"         // regs = &regArgs
+    "  movl %r8d, %eax\n"
+    "  testl %eax, %eax\n"
+    "  jz 2f\n"
+    "  addq $15, %rax\n"
+    "  andq $-16, %rax\n"
+    "  subq %rax, %rsp\n"
+    "  xorq %r10, %r10\n"
+    "1:\n"
+    "  cmpq %r8, %r10\n"
+    "  jae 2f\n"
+    "  movb (%rcx,%r10,1), %r11b\n"
+    "  movb %r11b, (%rsp,%r10,1)\n"
+    "  incq %r10\n"
+    "  jmp 1b\n"
+    "2:\n"
+    "  movq 0(%rbx), %rdi\n"
+    "  movq 8(%rbx), %rsi\n"
+    "  movq 16(%rbx), %rdx\n"
+    "  movq 24(%rbx), %rcx\n"
+    "  movq 32(%rbx), %r8\n"
+    "  movq 40(%rbx), %r9\n"
+    "  movsd 72(%rbx), %xmm0\n"
+    "  movsd 80(%rbx), %xmm1\n"
+    "  movsd 88(%rbx), %xmm2\n"
+    "  movsd 96(%rbx), %xmm3\n"
+    "  movsd 104(%rbx), %xmm4\n"
+    "  movsd 112(%rbx), %xmm5\n"
+    "  movsd 120(%rbx), %xmm6\n"
+    "  movsd 128(%rbx), %xmm7\n"
+    "  callq *%r12\n"
+    "  movq %rax, 0(%rbx)\n"
+    "  movq %rdx, 8(%rbx)\n"
+    "  movsd %xmm0, 72(%rbx)\n"
+    "  movsd %xmm1, 80(%rbx)\n"
+    "  leaq -32(%rbp), %rsp\n"
+    "  popq %r14\n"
+    "  popq %r13\n"
+    "  popq %r12\n"
+    "  popq %rbx\n"
+    "  popq %rbp\n"
+    "  retq\n"
+);
+
+__asm__(
+    ".text\n"
+    ".p2align 4\n"
+    ".globl " LLGO2_ASM_SYM("reflect.makeFuncStub") "\n"
+    LLGO2_ASM_SYM("reflect.makeFuncStub") ":\n"
+    "  movl $0, %eax\n"
+    "  jmp Lllgo2_makefunc_common_x64\n"
+    ".p2align 4\n"
+    ".globl " LLGO2_ASM_SYM("reflect.methodValueCall") "\n"
+    LLGO2_ASM_SYM("reflect.methodValueCall") ":\n"
+    "  movl $1, %eax\n"
+    "Lllgo2_makefunc_common_x64:\n"
+    "  pushq %rbp\n"
+    "  movq %rsp, %rbp\n"
+    "  subq $288, %rsp\n"         // sizeof(llgo2_abi_regargs) = 266 -> 288 (16B aligned)
+    "  movq %rdi, 0(%rsp)\n"
+    "  movq %rsi, 8(%rsp)\n"
+    "  movq %rdx, 16(%rsp)\n"
+    "  movq %rcx, 24(%rsp)\n"
+    "  movq %r8, 32(%rsp)\n"
+    "  movq %r9, 40(%rsp)\n"
+    "  movq $0, 48(%rsp)\n"
+    "  movq $0, 56(%rsp)\n"
+    "  movq $0, 64(%rsp)\n"
+    "  movsd %xmm0, 72(%rsp)\n"
+    "  movsd %xmm1, 80(%rsp)\n"
+    "  movsd %xmm2, 88(%rsp)\n"
+    "  movsd %xmm3, 96(%rsp)\n"
+    "  movsd %xmm4, 104(%rsp)\n"
+    "  movsd %xmm5, 112(%rsp)\n"
+    "  movsd %xmm6, 120(%rsp)\n"
+    "  movsd %xmm7, 128(%rsp)\n"
+    "  movq %r13, %rdi\n"         // ctxt
+    "  leaq 16(%rbp), %rsi\n"     // caller_sp
+    "  xorq %rdx, %rdx\n"         // sret_buf
+    "  movq %rsp, %rcx\n"         // regs
+    "  movl %eax, %r8d\n"         // is_method
+    "  callq " LLGO2_ASM_SYM("__llgo2_dispatch_makefunc") "\n"
+    "  movq 0(%rsp), %rax\n"
+    "  movq 8(%rsp), %rdx\n"
+    "  movsd 72(%rsp), %xmm0\n"
+    "  movsd 80(%rsp), %xmm1\n"
+    "  movq %rbp, %rsp\n"
+    "  popq %rbp\n"
+    "  retq\n"
+);
+
+#else
+
+void __attribute__((weak)) reflect_makeFuncStub_fallback(void) {}
+void __attribute__((weak)) reflect_methodValueCall_fallback(void) {}
+
+#endif
+
+void __llgo2_reflectcall(
+    const void* stack_args_type,
+    void*       fv,
+    void*       stack_args,
+    uint32_t    stack_args_size,
+    uint32_t    stack_ret_offset,
+    uint32_t    frame_size,
+    void*       reg_args_ptr) {
+    (void)stack_args_type;
+    (void)frame_size;
+    if (!fv) {
+        fprintf(stderr, "panic: reflect.Value.Call: call of nil function\n");
+        abort();
+    }
+    void* code = *(void**)fv;
+    if (!code) {
+        fprintf(stderr, "panic: reflect.Value.Call: call of nil code pointer\n");
+        abort();
+    }
+    llgo2_abi_regargs* regs = (llgo2_abi_regargs*)reg_args_ptr;
+    void* stack_ret_ptr = NULL;
+    if (stack_args && stack_ret_offset < stack_args_size) {
+        stack_ret_ptr = (uint8_t*)stack_args + stack_ret_offset;
+    }
+    uint32_t stack_arg_bytes = (stack_args && stack_ret_offset > 0) ? stack_ret_offset : 0;
+
+#if defined(__aarch64__) || defined(__arm64__)
+    __llgo2_reflectcall_arm64(fv, code, regs, stack_args, stack_arg_bytes, stack_ret_ptr);
+#elif defined(__x86_64__)
+    __llgo2_reflectcall_amd64(fv, code, regs, stack_args, stack_arg_bytes);
+#else
+    (void)stack_arg_bytes;
+    (void)stack_ret_ptr;
+    llgo2_call_fv0(fv);
+#endif
+
+    // Mirror returned pointer registers from Ints[] into Ptrs[] per ReturnIsPtr
+    // bitmap, as required by Go 1.27 reflect.Value.call (reflect/value.go:639,660).
+    if (regs) {
+        for (int i = 0; i < LLGO2_ABI_INT_REGS; i++) {
+            if ((regs->ReturnIsPtr[i >> 3] & (uint8_t)(1u << (i & 7))) != 0) {
+                regs->Ptrs[i] = (void*)regs->Ints[i];
+            } else {
+                regs->Ptrs[i] = NULL;
+            }
+        }
+    }
+}
