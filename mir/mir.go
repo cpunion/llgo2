@@ -255,7 +255,7 @@ func (o Op) RequiresMem() bool {
 		OpSliceMake, OpSliceAppend, OpCallClosure,
 		OpMapMake, OpMapGet, OpMapSet, OpMapDelete, OpMapLen,
 		OpChanMake, OpChanSend, OpChanRecv, OpChanClose, OpChanTrySend, OpChanTryRecv, OpTypeAssert,
-		OpCopy, OpClear, OpSliceAppendSlice, OpPanic, OpRecover, OpMapIterInit, OpMapIterNext:
+		OpCopy, OpClear, OpSliceAppendSlice, OpUnsafeSlice, OpUnsafeString, OpPanic, OpRecover, OpMapIterInit, OpMapIterNext:
 		return true
 	default:
 		return false
@@ -272,7 +272,7 @@ func (o Op) ProducesMem() bool {
 		OpSliceMake, OpSliceAppend, OpCallClosure,
 		OpMapMake, OpMapGet, OpMapSet, OpMapDelete, OpMapLen,
 		OpChanMake, OpChanSend, OpChanRecv, OpChanClose, OpChanTrySend, OpChanTryRecv, OpTypeAssert,
-		OpCopy, OpClear, OpSliceAppendSlice, OpPanic, OpRecover, OpMapIterInit, OpMapIterNext:
+		OpCopy, OpClear, OpSliceAppendSlice, OpUnsafeSlice, OpUnsafeString, OpPanic, OpRecover, OpMapIterInit, OpMapIterNext:
 		return true
 	default:
 		return false

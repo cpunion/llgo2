@@ -218,7 +218,11 @@ func (b *builder) getOrCreateVTable(srcType types2.Type, iface *types2.Interface
 			if !isIfaceMethod {
 				origFn := fn.Origin()
 				if fd, isGen := b.genericFuncs[origFn]; isGen {
-					if targs := extractRecvTypeArgs(srcType); len(targs) > 0 {
+					ownerT := srcType
+					if len(index) > 1 {
+						ownerT = walkFieldChainType(srcType, index[:len(index)-1])
+					}
+					if targs := extractRecvTypeArgs(ownerT); len(targs) > 0 {
 						fid := b.instantiateGenericFunc(origFn, fd, targs)
 						sym = b.pkg.Str(b.pkg.Funcs[fid].Sym)
 					}
@@ -253,6 +257,9 @@ func (b *builder) getOrCreateVTable(srcType types2.Type, iface *types2.Interface
 		if fn == nil || seenM[fn.Name()] {
 			continue
 		}
+		if fm := b.cp.Meta.FuncByObj[fn.Origin()]; fm != nil && fm.NoInterface {
+			continue
+		}
 		seenM[fn.Name()] = true
 		lookupPkg := fn.Pkg()
 		if lookupPkg == nil {
@@ -269,7 +276,11 @@ func (b *builder) getOrCreateVTable(srcType types2.Type, iface *types2.Interface
 		if !isIfaceMethod {
 			origFn := fn.Origin()
 			if fd, isGen := b.genericFuncs[origFn]; isGen {
-				if targs := extractRecvTypeArgs(srcType); len(targs) > 0 {
+				ownerT := srcType
+				if len(index) > 1 {
+					ownerT = walkFieldChainType(srcType, index[:len(index)-1])
+				}
+				if targs := extractRecvTypeArgs(ownerT); len(targs) > 0 {
 					fid := b.instantiateGenericFunc(origFn, fd, targs)
 					sym = b.pkg.Str(b.pkg.Funcs[fid].Sym)
 				}
@@ -431,9 +442,11 @@ func collectTypeMethodsRec(t types2.Type, visited map[types2.Type]bool) []*types
 	var out []*types2.Func
 	if named, ok := t.(*types2.Named); ok {
 		if named.TypeParams() != nil && named.TypeParams().Len() > 0 {
-			// Uninstantiated or generic named types do not expose concrete
-			// reflection method symbols unless explicitly instantiated.
-			return out
+			// Skip uninstantiated generic types or types still containing unbound TypeParams;
+			// fully instantiated generic types (e.g. Option[int], X[int]) expose their concrete methods.
+			if named.TypeArgs() == nil || named.TypeArgs().Len() == 0 || typeContainsParam(named, nil, make(map[types2.Type]bool)) {
+				return out
+			}
 		}
 		for i := 0; i < named.NumMethods(); i++ {
 			m := named.Method(i)
@@ -660,6 +673,8 @@ func (b *builder) getOrCreateValRecvWrapper(fn *types2.Func, origSym string) str
 		}
 	}
 	if callExpr.Kind != ExprInvalid {
+	} else if monoFID, ok := b.monoMap[origSym]; ok {
+		callExpr = Expr{Kind: ExprCall, Type: retTid, FuncRef: monoFID, Args: callArgs}
 	} else if origFID, ok := b.funcMap[fn]; ok {
 		callExpr = Expr{Kind: ExprCall, Type: retTid, FuncRef: origFID, Args: callArgs}
 	} else {
@@ -857,6 +872,8 @@ func (b *builder) getOrCreatePromotedWrapper(srcType types2.Type, cSym string, f
 		}
 	}
 	if callExpr.Kind != ExprInvalid {
+	} else if monoFID, ok := b.monoMap[origSym]; ok {
+		callExpr = Expr{Kind: ExprCall, Type: retTid, FuncRef: monoFID, Args: callArgs}
 	} else if origFID, ok := b.funcMap[fn]; ok {
 		callExpr = Expr{Kind: ExprCall, Type: retTid, FuncRef: origFID, Args: callArgs}
 	} else {
@@ -880,11 +897,31 @@ func (b *builder) getOrCreatePromotedWrapper(srcType types2.Type, cSym string, f
 	return wrapSym
 }
 
-func (b *builder) getOrCreateMethodExprThunk(fn *types2.Func, recvT types2.Type, selIndex []int) FuncID {
+func (b *builder) getOrCreateMethodExprThunk(fn *types2.Func, recvT types2.Type, selIndex []int, extraTArgs []types2.Type, resolve func(types2.Type) types2.Type) FuncID {
+	if resolve == nil {
+		resolve = func(t types2.Type) types2.Type { return t }
+	}
 	sig, _ := fn.Type().(*types2.Signature)
+	// Walk embedded fields first to find the actual method owner type.
+	ownerT := recvT
+	if recvT != nil && len(selIndex) > 1 {
+		ownerT = walkFieldChainType(recvT, selIndex[:len(selIndex)-1])
+	}
+	var monoFID FuncID
+	hasMono := false
+	origFn := fn.Origin()
+	if fd, isGen := b.genericFuncs[origFn]; isGen && ownerT != nil {
+		targs := extractRecvTypeArgs(ownerT)
+		targs = append(targs, extraTArgs...)
+		if len(targs) > 0 {
+			monoFID = b.instantiateGenericFunc(origFn, fd, targs)
+			hasMono = true
+		}
+	}
 	needsAdapt := len(selIndex) > 1
 	if !needsAdapt && sig != nil && sig.Recv() != nil && recvT != nil {
-		_, wantPtr := sig.Recv().Type().(*types2.Pointer)
+		wantRecvT := resolve(sig.Recv().Type())
+		_, wantPtr := wantRecvT.(*types2.Pointer)
 		_, havePtr := recvT.Underlying().(*types2.Pointer)
 		if wantPtr != havePtr {
 			needsAdapt = true
@@ -894,10 +931,20 @@ func (b *builder) getOrCreateMethodExprThunk(fn *types2.Func, recvT types2.Type,
 		}
 	}
 	if !needsAdapt || recvT == nil {
+		if hasMono {
+			return b.getOrCreateLocalFuncValueThunk(monoFID)
+		}
 		return b.getOrCreateFuncValueThunk(fn)
 	}
 	recvKey := types2.TypeString(recvT, func(p *types2.Package) string { return p.Path() })
 	cacheKey := "mexpr$" + recvKey + "$" + fn.Name()
+	if hasMono {
+		cacheKey += "$" + b.pkg.Str(b.pkg.Funcs[monoFID].Sym)
+	} else if len(extraTArgs) > 0 {
+		for _, ta := range extraTArgs {
+			cacheKey += "$" + canonicalTypeKey(ta)
+		}
+	}
 	if fid, ok := b.thunkMap[cacheKey]; ok {
 		return fid
 	}
@@ -922,16 +969,32 @@ func (b *builder) getOrCreateMethodExprThunk(fn *types2.Func, recvT types2.Type,
 			if st == nil || fi >= st.NumFields() {
 				break
 			}
-			ft := st.Field(fi).Type()
+			ft := resolve(st.Field(fi).Type())
 			recvExpr = Expr{Kind: ExprField, Type: b.internType(ft), FieldIdx: int32(fi), Args: []Expr{recvExpr}}
 			curT = ft
 		}
 	}
 	var restArgs []Expr
-	if sig != nil {
+	var rTypes []TypeID
+	if hasMono {
+		monoFS := b.pkg.Funcs[monoFID]
+		for i := 1; i < len(monoFS.ParamTypes); i++ {
+			pt := monoFS.ParamTypes[i]
+			pn := b.pkg.Intern(fmt.Sprintf("p%d", i-1))
+			if i < len(monoFS.ParamNames) && monoFS.ParamNames[i] != 0 {
+				pn = monoFS.ParamNames[i]
+			}
+			pNames = append(pNames, pn)
+			pTypes = append(pTypes, pt)
+			idx := int32(len(body.Locals))
+			body.Locals = append(body.Locals, LocalVar{Name: pn, Type: pt, IsParam: true})
+			restArgs = append(restArgs, Expr{Kind: ExprLocal, Type: pt, LocalIdx: idx})
+		}
+		rTypes = append(rTypes, monoFS.ResultTypes...)
+	} else if sig != nil {
 		for i := 0; i < sig.Params().Len(); i++ {
 			p := sig.Params().At(i)
-			pt := b.internType(p.Type())
+			pt := b.internType(resolve(p.Type()))
 			pn := b.pkg.Intern(p.Name())
 			pNames = append(pNames, pn)
 			pTypes = append(pTypes, pt)
@@ -939,11 +1002,8 @@ func (b *builder) getOrCreateMethodExprThunk(fn *types2.Func, recvT types2.Type,
 			body.Locals = append(body.Locals, LocalVar{Name: pn, Type: pt, IsParam: true})
 			restArgs = append(restArgs, Expr{Kind: ExprLocal, Type: pt, LocalIdx: idx})
 		}
-	}
-	var rTypes []TypeID
-	if sig != nil {
 		for i := 0; i < sig.Results().Len(); i++ {
-			rTypes = append(rTypes, b.internType(sig.Results().At(i).Type()))
+			rTypes = append(rTypes, b.internType(resolve(sig.Results().At(i).Type())))
 		}
 	}
 	var retTid TypeID
@@ -960,18 +1020,20 @@ func (b *builder) getOrCreateMethodExprThunk(fn *types2.Func, recvT types2.Type,
 		callExpr = Expr{Kind: ExprIfaceCall, Type: retTid, FieldIdx: int32(mIdx), StrVal: b.pkg.Intern(fn.Name()), Args: callArgs}
 	} else {
 		if sig != nil && sig.Recv() != nil {
-			wantRecvT := sig.Recv().Type()
+			wantRecvT := resolve(sig.Recv().Type())
 			if _, wantPtr := wantRecvT.(*types2.Pointer); wantPtr {
 				if _, havePtr := curT.Underlying().(*types2.Pointer); !havePtr {
 					body.Locals[1].Escapes = true
-					recvExpr = Expr{Kind: ExprAddr, Type: b.internType(wantRecvT), Args: []Expr{recvExpr}}
+					recvExpr = Expr{Kind: ExprAddr, Type: b.internPointerTo(recvExpr.Type), Args: []Expr{recvExpr}}
 				}
 			} else if _, havePtr := curT.Underlying().(*types2.Pointer); havePtr {
-				recvExpr = Expr{Kind: ExprDeref, Type: b.internType(wantRecvT), Args: []Expr{recvExpr}}
+				recvExpr = Expr{Kind: ExprDeref, Type: b.pkg.Types[recvExpr.Type].Elem, Args: []Expr{recvExpr}}
 			}
 		}
 		callArgs := append([]Expr{recvExpr}, restArgs...)
-		if origFID, ok := b.funcMap[fn]; ok {
+		if hasMono {
+			callExpr = Expr{Kind: ExprCall, Type: retTid, FuncRef: monoFID, Args: callArgs}
+		} else if origFID, ok := b.funcMap[fn]; ok {
 			callExpr = Expr{Kind: ExprCall, Type: retTid, FuncRef: origFID, Args: callArgs}
 		} else {
 			symID := b.recordExternalFunc(fn)
@@ -1154,13 +1216,17 @@ func (b *builder) getOrCreateLocalFuncValueThunk(origFID FuncID) FuncID {
 	return fid
 }
 
-func (b *builder) getOrCreateBoundMethodThunk(fn *types2.Func, recvType types2.Type, recvTid TypeID) (FuncID, TypeID) {
+func (b *builder) getOrCreateBoundMethodThunk(fn *types2.Func, recvType types2.Type, recvTid TypeID, extraTArgs []types2.Type, resolve func(types2.Type) types2.Type) (FuncID, TypeID) {
+	if resolve == nil {
+		resolve = func(t types2.Type) types2.Type { return t }
+	}
 	origSym := FuncSymbol(fn)
 	var monoFID FuncID
 	hasMono := false
 	origFn := fn.Origin()
 	if fd, isGen := b.genericFuncs[origFn]; isGen && recvType != nil {
 		targs := extractRecvTypeArgs(recvType)
+		targs = append(targs, extraTArgs...)
 		if len(targs) > 0 {
 			monoFID = b.instantiateGenericFunc(origFn, fd, targs)
 			origSym = b.pkg.Str(b.pkg.Funcs[monoFID].Sym)
@@ -1173,6 +1239,11 @@ func (b *builder) getOrCreateBoundMethodThunk(fn *types2.Func, recvType types2.T
 		}
 	}
 	key := "bound$" + origSym
+	if !hasMono && recvType != nil {
+		if _, isIface := recvType.Underlying().(*types2.Interface); isIface {
+			key += "$" + canonicalTypeKey(recvType)
+		}
+	}
 	ptrSz := int64(b.cp.Target.PointerSize)
 	fnPtrTid := b.internType(types2.Typ[types2.UnsafePointer])
 	envStructTid := TypeID(len(b.pkg.Types))
@@ -1216,10 +1287,26 @@ func (b *builder) getOrCreateBoundMethodThunk(fn *types2.Func, recvType types2.T
 	envLoad := Expr{Kind: ExprLocal, Type: envPtrTid, LocalIdx: 0}
 	recvField := Expr{Kind: ExprField, Type: recvTid, FieldIdx: 1, Args: []Expr{envLoad}}
 	callArgs := []Expr{recvField}
-	if sig != nil {
+	var rTypes []TypeID
+	if hasMono {
+		monoFS := b.pkg.Funcs[monoFID]
+		for i := 1; i < len(monoFS.ParamTypes); i++ {
+			pt := monoFS.ParamTypes[i]
+			pn := b.pkg.Intern(fmt.Sprintf("p%d", i-1))
+			if i < len(monoFS.ParamNames) && monoFS.ParamNames[i] != 0 {
+				pn = monoFS.ParamNames[i]
+			}
+			pNames = append(pNames, pn)
+			pTypes = append(pTypes, pt)
+			idx := int32(len(body.Locals))
+			body.Locals = append(body.Locals, LocalVar{Name: pn, Type: pt, IsParam: true})
+			callArgs = append(callArgs, Expr{Kind: ExprLocal, Type: pt, LocalIdx: idx})
+		}
+		rTypes = append(rTypes, monoFS.ResultTypes...)
+	} else if sig != nil {
 		for i := 0; i < sig.Params().Len(); i++ {
 			p := sig.Params().At(i)
-			pt := b.internType(p.Type())
+			pt := b.internType(resolve(p.Type()))
 			pn := b.pkg.Intern(p.Name())
 			pNames = append(pNames, pn)
 			pTypes = append(pTypes, pt)
@@ -1227,11 +1314,8 @@ func (b *builder) getOrCreateBoundMethodThunk(fn *types2.Func, recvType types2.T
 			body.Locals = append(body.Locals, LocalVar{Name: pn, Type: pt, IsParam: true})
 			callArgs = append(callArgs, Expr{Kind: ExprLocal, Type: pt, LocalIdx: idx})
 		}
-	}
-	var rTypes []TypeID
-	if sig != nil {
 		for i := 0; i < sig.Results().Len(); i++ {
-			rTypes = append(rTypes, b.internType(sig.Results().At(i).Type()))
+			rTypes = append(rTypes, b.internType(resolve(sig.Results().At(i).Type())))
 		}
 	}
 	var retTid TypeID

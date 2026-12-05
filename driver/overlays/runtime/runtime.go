@@ -15,6 +15,8 @@ func Gosched() {
 
 func Goexit() { rtGoexit() }
 
+func Breakpoint() {}
+
 func GOMAXPROCS(n int) int {
 	if n < 1 {
 		return int(rtSetGomaxprocs(0))
@@ -84,10 +86,30 @@ func (c Cleanup) Stop() {
 	}
 }
 
+var (
+	cleanupWorkerStarted unsafe.Pointer
+	cleanupWorkerSentinel int
+)
+
+func ensureCleanupWorker() {
+	if rtAtomicCASPtr(&cleanupWorkerStarted, nil, unsafe.Pointer(&cleanupWorkerSentinel)) {
+		go func() {
+			for {
+				fv := rtCleanupDequeue()
+				if fv != nil {
+					rtCallFV0(fv)
+					rtCleanupDone()
+				}
+			}
+		}()
+	}
+}
+
 func AddCleanup[T, S any](ptr *T, cleanup func(S), arg S) Cleanup {
 	if ptr == nil || cleanup == nil {
 		return Cleanup{}
 	}
+	ensureCleanupWorker()
 	cb := func() { cleanup(arg) }
 	fv := *(*unsafe.Pointer)(unsafe.Pointer(&cb))
 	id := rtAddCleanup(unsafe.Pointer(ptr), fv)
@@ -242,4 +264,58 @@ func runtimeMemhash32(p unsafe.Pointer, seed uintptr) uintptr {
 //go:linkname runtimeMemhash64 runtime.memhash64
 func runtimeMemhash64(p unsafe.Pointer, seed uintptr) uintptr {
 	return runtimeMemhash(p, seed, 8)
+}
+
+//go:linkname runtimeFastrand64 runtime.fastrand64
+func runtimeFastrand64() uint64 {
+	return runtimeRand()
+}
+
+//go:linkname runtimeNanotime runtime.nanotime
+func runtimeNanotime() int64 {
+	return rtNanotime()
+}
+
+//go:linkname runtimeGetAuxv runtime.getAuxv
+func runtimeGetAuxv() []uintptr {
+	return nil
+}
+
+//go:linkname runtimeMemmove runtime.memmove
+func runtimeMemmove(dst, src unsafe.Pointer, n uintptr) {
+	if n == 0 || dst == nil || src == nil || dst == src {
+		return
+	}
+	const word = unsafe.Sizeof(uintptr(0))
+	if (uintptr(dst)|uintptr(src)|n)&(word-1) == 0 {
+		words := n / word
+		if uintptr(dst) < uintptr(src) {
+			for i := uintptr(0); i < words; i++ {
+				*(*uintptr)(unsafe.Add(dst, i*word)) = *(*uintptr)(unsafe.Add(src, i*word))
+			}
+		} else {
+			for i := words; i > 0; i-- {
+				off := (i - 1) * word
+				*(*uintptr)(unsafe.Add(dst, off)) = *(*uintptr)(unsafe.Add(src, off))
+			}
+		}
+		return
+	}
+	rtMemmove(dst, src, int64(n), false)
+}
+
+//go:linkname runtimeMemclrNoHeapPointers runtime.memclrNoHeapPointers
+func runtimeMemclrNoHeapPointers(ptr unsafe.Pointer, n uintptr) {
+	if n == 0 || ptr == nil {
+		return
+	}
+	const word = unsafe.Sizeof(uintptr(0))
+	if (uintptr(ptr)|n)&(word-1) == 0 {
+		words := n / word
+		for i := uintptr(0); i < words; i++ {
+			*(*uintptr)(unsafe.Add(ptr, i*word)) = 0
+		}
+		return
+	}
+	rtMemclr(ptr, int64(n))
 }

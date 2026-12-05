@@ -43,7 +43,11 @@ func FuncForPC(pc uintptr) *Func {
 	for i := int64(0); i < n; i++ {
 		s[i] = buf[i]
 	}
-	return &Func{name: string(s), entry: entry}
+	name := string(s)
+	if len(name) > 6 && name[len(name)-6:] == "$thunk" {
+		name = name[:len(name)-6]
+	}
+	return &Func{name: name, entry: entry}
 }
 
 type Frame struct {

@@ -159,12 +159,15 @@ func substType(t types2.Type, m map[*types2.TypeParam]types2.Type) types2.Type {
 }
 
 func typeContainsParam(t types2.Type, m map[*types2.TypeParam]types2.Type, vis map[types2.Type]bool) bool {
-	if t == nil || len(m) == 0 || vis[t] {
+	if t == nil || (m != nil && len(m) == 0) || vis[t] {
 		return false
 	}
 	vis[t] = true
 	switch x := t.(type) {
 	case *types2.TypeParam:
+		if m == nil {
+			return true
+		}
 		_, ok := m[x]
 		return ok
 	case *types2.Alias:
@@ -194,6 +197,18 @@ func typeContainsParam(t types2.Type, m map[*types2.TypeParam]types2.Type, vis m
 	case *types2.Struct:
 		for i := 0; i < x.NumFields(); i++ {
 			if typeContainsParam(x.Field(i).Type(), m, vis) {
+				return true
+			}
+		}
+		return false
+	case *types2.Interface:
+		for i := 0; i < x.NumExplicitMethods(); i++ {
+			if typeContainsParam(x.ExplicitMethod(i).Type(), m, vis) {
+				return true
+			}
+		}
+		for i := 0; i < x.NumEmbeddeds(); i++ {
+			if typeContainsParam(x.EmbeddedType(i), m, vis) {
 				return true
 			}
 		}
@@ -318,6 +333,39 @@ func substTypeWithMemo(t types2.Type, m map[*types2.TypeParam]types2.Type, memo 
 			return x
 		}
 		return types2.NewStruct(fields, tags)
+	case *types2.Interface:
+		if !typeContainsParam(x, m, make(map[types2.Type]bool)) {
+			return x
+		}
+		changed := false
+		methods := make([]*types2.Func, x.NumExplicitMethods())
+		for i := 0; i < x.NumExplicitMethods(); i++ {
+			fn := x.ExplicitMethod(i)
+			if sig, ok := fn.Type().(*types2.Signature); ok {
+				pTup := substTypeWithMemo(sig.Params(), m, memo).(*types2.Tuple)
+				rTup := substTypeWithMemo(sig.Results(), m, memo).(*types2.Tuple)
+				if pTup != sig.Params() || rTup != sig.Results() {
+					changed = true
+					nsig := types2.NewSignatureType(nil, nil, nil, pTup, rTup, sig.Variadic())
+					methods[i] = types2.NewFunc(fn.Pos(), fn.Pkg(), fn.Name(), nsig)
+					continue
+				}
+			}
+			methods[i] = fn
+		}
+		embeddeds := make([]types2.Type, x.NumEmbeddeds())
+		for i := 0; i < x.NumEmbeddeds(); i++ {
+			et := x.EmbeddedType(i)
+			nt := substTypeWithMemo(et, m, memo)
+			if nt != et {
+				changed = true
+			}
+			embeddeds[i] = nt
+		}
+		if !changed {
+			return x
+		}
+		return types2.NewInterfaceType(methods, embeddeds)
 	case *types2.Named:
 		ta := x.TypeArgs()
 		if ta != nil && ta.Len() > 0 {
@@ -473,18 +521,23 @@ func (b *builder) instantiateGenericFunc(origFn *types2.Func, fd *syntax.FuncDec
 	})
 
 	// Lower instantiated body with active typeParam substitution map!
-	// Temporarily switch b.cp when instantiating a generic from an imported package!
+	// Temporarily switch b.cp and generic local-type scope when instantiating!
 	savedCP := b.cp
+	savedGenScope := b.curGenericScope
+	savedGenInstID := b.curGenericInstID
 	if dcp, ok := b.genericCP[origFn]; ok && dcp != nil {
 		b.cp = dcp
 	}
+	b.genericInstSeq++
+	b.curGenericScope = origFn.Scope()
+	b.curGenericInstID = b.genericInstSeq
 	fb := &funcBuilder{
-		b:         b,
-		sig:       concSig,
+		b:              b,
+		sig:            concSig,
 		typeSubst:      tparamMap,
 		localTypeSubst: make(map[*types2.Named]*types2.Named),
-		body:      &FuncBody{Func: fid},
-		locals:    make(map[*types2.Var]int32),
+		body:           &FuncBody{Func: fid},
+		locals:         make(map[*types2.Var]int32),
 	}
 	if origSig != nil {
 		if origSig.Recv() != nil {
@@ -510,6 +563,8 @@ func (b *builder) instantiateGenericFunc(origFn *types2.Func, fd *syntax.FuncDec
 		fb.body.Stmts = fb.lowerStmts(fd.Body.List)
 	}
 	b.cp = savedCP
+	b.curGenericScope = savedGenScope
+	b.curGenericInstID = savedGenInstID
 	b.pkg.Bodies[fid] = fb.body
 	if fb.hasLoop {
 		b.pkg.Funcs[fid].Flags |= FlagLoopPreempt

@@ -25,7 +25,7 @@ type Options struct {
 // DefaultOptions returns the standard pass configuration for optLevel.
 func DefaultOptions(optLevel int) Options {
 	if optLevel <= 0 {
-		return Options{OptLevel: 0, VerifyAfter: true}
+		return Options{OptLevel: 0, EnableEscape: true, VerifyAfter: true}
 	}
 	return Options{
 		OptLevel:       optLevel,

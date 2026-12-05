@@ -1,6 +1,7 @@
 package hir
 
 import (
+	"fmt"
 	"go/constant"
 	"math"
 
@@ -117,44 +118,9 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 				baseT := fb.resolveType(fb.b.cp.Info.Types[x.X].Type)
 				return fb.walkFieldChain(base, baseT, sel.Index(), line)
 			}
-			if sel.Kind() == types2.MethodExpr {
-				if fn, ok := sel.Obj().(*types2.Func); ok {
-					recvT := fb.resolveType(sel.Recv())
-					thunkFID := fb.b.getOrCreateMethodExprThunk(fn, recvT, sel.Index())
-					return Expr{Kind: ExprClosure, Type: tid, FuncRef: thunkFID, Line: line}
-				}
-			}
-			if sel.Kind() == types2.MethodVal {
-				if fn, ok := sel.Obj().(*types2.Func); ok {
-					baseT := fb.resolveType(fb.b.cp.Info.Types[x.X].Type)
-					recvExpr := base
-					recvT := baseT
-					if len(sel.Index()) > 1 {
-						prefix := sel.Index()[:len(sel.Index())-1]
-						recvExpr = fb.walkFieldChain(base, baseT, prefix, line)
-						recvT = walkFieldChainType(baseT, prefix)
-					}
-					if sig, ok := fn.Type().(*types2.Signature); ok && sig.Recv() != nil {
-						wantPtr := false
-						if _, isPtr := sig.Recv().Type().(*types2.Pointer); isPtr {
-							wantPtr = true
-						}
-						if wantPtr && fb.b.pkg.Types[recvExpr.Type].Kind != TypePointer {
-							fb.markAddrEscapes(recvExpr)
-							recvExpr = Expr{Kind: ExprAddr, Type: fb.b.internPointerTo(recvExpr.Type), Args: []Expr{recvExpr}, Line: line}
-						} else if !wantPtr && fb.b.pkg.Types[recvExpr.Type].Kind == TypePointer {
-							recvExpr = Expr{Kind: ExprDeref, Type: fb.b.pkg.Types[recvExpr.Type].Elem, Args: []Expr{recvExpr}, Line: line}
-						}
-					}
-					thunkFID, envStructTid := fb.b.getOrCreateBoundMethodThunk(fn, recvT, recvExpr.Type)
-					return Expr{
-						Kind:     ExprClosure,
-						Type:     tid,
-						FuncRef:  thunkFID,
-						FieldIdx: int32(envStructTid),
-						Args:     []Expr{recvExpr},
-						Line:     line,
-					}
+			if sel.Kind() == types2.MethodExpr || sel.Kind() == types2.MethodVal {
+				if e, ok := fb.lowerMethodSelection(x, sel, nil, tid, line); ok {
+					return e
 				}
 			}
 		} else if obj := fb.b.cp.Info.Uses[x.Sel]; obj != nil {
@@ -182,8 +148,44 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 
 	case *syntax.Operation:
 		if x.Y != nil {
-			lhs := fb.lowerExpr(x.X)
-			rhs := fb.lowerExpr(x.Y)
+			var lhs Expr
+			var rhs Expr
+			if x.Op == syntax.Shl || x.Op == syntax.Shr {
+				if ltv, ok := fb.b.cp.Info.Types[x.X]; ok && ltv.Value != nil {
+					if bi, isBasic := fb.resolveType(tv.Type).Underlying().(*types2.Basic); isBasic && (bi.Info()&types2.IsInteger) != 0 {
+						iv := constant.ToInt(ltv.Value)
+						if iv.Kind() == constant.Int {
+							if (bi.Info() & types2.IsUnsigned) != 0 {
+								if u, exact := constant.Uint64Val(iv); exact {
+									lhs = Expr{Kind: ExprConstInt, Type: tid, IntVal: int64(u), Line: line}
+								}
+							} else if sv, exact := constant.Int64Val(iv); exact {
+								lhs = Expr{Kind: ExprConstInt, Type: tid, IntVal: sv, Line: line}
+							}
+						}
+					}
+				}
+				if rtv, ok := fb.b.cp.Info.Types[x.Y]; ok && rtv.Value != nil {
+					iv := constant.ToInt(rtv.Value)
+					if iv.Kind() == constant.Int {
+						u64Tid := fb.b.internType(types2.Typ[types2.Uint64])
+						if u, exact := constant.Uint64Val(iv); exact {
+							rhs = Expr{Kind: ExprConstInt, Type: u64Tid, IntVal: int64(u), Line: line}
+						} else if sv, exact := constant.Int64Val(iv); exact {
+							rhs = Expr{Kind: ExprConstInt, Type: fb.b.internType(types2.Typ[types2.Int64]), IntVal: sv, Line: line}
+						} else {
+							// Shift count larger than MaxUint64: saturates to >= 64 (zero shift result).
+							rhs = Expr{Kind: ExprConstInt, Type: u64Tid, IntVal: 64, Line: line}
+						}
+					}
+				}
+			}
+			if lhs.Kind == ExprInvalid {
+				lhs = fb.lowerExpr(x.X)
+			}
+			if rhs.Kind == ExprInvalid {
+				rhs = fb.lowerExpr(x.Y)
+			}
 			if x.Op == syntax.Eql || x.Op == syntax.Neq {
 				lt := fb.resolveType(fb.b.cp.Info.Types[x.X].Type)
 				rt := fb.resolveType(fb.b.cp.Info.Types[x.Y].Type)
@@ -436,8 +438,8 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 		// Type conversion T(x).
 		if tvFun := fb.b.cp.Info.Types[x.Fun]; tvFun.IsType() && len(x.ArgList) == 1 {
 			inner := fb.lowerExpr(x.ArgList[0])
-			if _, isIface := tv.Type.Underlying().(*types2.Interface); isIface {
-				return fb.maybeBoxInterface(inner, fb.b.cp.Info.Types[x.ArgList[0]].Type, tv.Type, line)
+			if _, isIface := resT.Underlying().(*types2.Interface); isIface {
+				return fb.maybeBoxInterface(inner, fb.resolveType(fb.b.cp.Info.Types[x.ArgList[0]].Type), resT, line)
 			}
 			return Expr{Kind: ExprConvert, Type: tid, Args: []Expr{inner}, Line: line}
 		}
@@ -447,42 +449,77 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 		// Use .Underlying() so named function types (e.g. context.CancelCauseFunc, http.HandlerFunc) are handled!
 		if funT := fb.resolveType(fb.b.cp.Info.Types[x.Fun].Type); funT != nil {
 			if calleeSig, ok := funT.Underlying().(*types2.Signature); ok {
-			isCVariadic := false
-			if nm, ok := x.Fun.(*syntax.Name); ok {
-				if fn, ok := fb.objOf(nm).(*types2.Func); ok {
-					if fid, ok := fb.b.funcMap[fn]; ok && (fb.b.pkg.Funcs[fid].Flags&FlagVariadicC) != 0 {
-						isCVariadic = true
+				isCVariadic := false
+				if nm, ok := x.Fun.(*syntax.Name); ok {
+					if fn, ok := fb.objOf(nm).(*types2.Func); ok {
+						if fid, ok := fb.b.funcMap[fn]; ok && (fb.b.pkg.Funcs[fid].Flags&FlagVariadicC) != 0 {
+							isCVariadic = true
+						}
+					}
+				}
+				// Multi-return call forwarding `g(f())` where f() returns a tuple:
+				// adapt via a zero-capture helper when boxing or variadic packing is needed!
+				handledTupleFwd := false
+				if len(args) == 1 {
+					if tup, isTup := fb.resolveType(fb.b.cp.Info.Types[x.ArgList[0]].Type).(*types2.Tuple); isTup && tup.Len() > 1 {
+						needsVariadicPack := calleeSig.Variadic() && !isCVariadic && !x.HasDots
+						needsBox := false
+						nFixed := calleeSig.Params().Len()
+						if calleeSig.Variadic() {
+							nFixed--
+						}
+						for i := 0; i < tup.Len(); i++ {
+							var dstT types2.Type
+							if i < nFixed {
+								dstT = fb.resolveType(calleeSig.Params().At(i).Type())
+							} else if needsVariadicPack {
+								if sl, ok := fb.resolveType(calleeSig.Params().At(nFixed).Type()).Underlying().(*types2.Slice); ok {
+									dstT = sl.Elem()
+								}
+							}
+							if dstT != nil {
+								if _, isIface := dstT.Underlying().(*types2.Interface); isIface && !types2.Identical(tup.At(i).Type(), dstT) {
+									needsBox = true
+									break
+								}
+							}
+						}
+						if needsVariadicPack || needsBox {
+							args = []Expr{fb.adaptTupleCallArg(args[0], tup, calleeSig, needsVariadicPack, line)}
+							handledTupleFwd = true
+						}
+					}
+				}
+				if !handledTupleFwd {
+					for i := 0; i < len(args) && i < calleeSig.Params().Len(); i++ {
+						if calleeSig.Variadic() && i == calleeSig.Params().Len()-1 {
+							break
+						}
+						args[i] = fb.maybeBoxInterface(args[i], fb.resolveType(fb.b.cp.Info.Types[x.ArgList[i]].Type), fb.resolveType(calleeSig.Params().At(i).Type()), line)
+					}
+					if calleeSig.Variadic() && !isCVariadic && !x.HasDots {
+						nFixed := calleeSig.Params().Len() - 1
+						varSliceT := fb.resolveType(calleeSig.Params().At(nFixed).Type())
+						varSliceTid := fb.b.internType(varSliceT)
+						var elemT types2.Type
+						if sl, ok := varSliceT.Underlying().(*types2.Slice); ok {
+							elemT = sl.Elem()
+						}
+						var tailArgs []Expr
+						var tailIdxs []int32
+						for i := nFixed; i < len(args); i++ {
+							ev := args[i]
+							if elemT != nil {
+								ev = fb.maybeBoxInterface(ev, fb.resolveType(fb.b.cp.Info.Types[x.ArgList[i]].Type), elemT, line)
+							}
+							tailArgs = append(tailArgs, ev)
+							tailIdxs = append(tailIdxs, int32(i-nFixed))
+						}
+						packed := Expr{Kind: ExprComposite, Type: varSliceTid, Args: tailArgs, FieldInits: tailIdxs, Line: line}
+						args = append(args[:nFixed:nFixed], packed)
 					}
 				}
 			}
-			for i := 0; i < len(args) && i < calleeSig.Params().Len(); i++ {
-				if calleeSig.Variadic() && i == calleeSig.Params().Len()-1 {
-					break
-				}
-				args[i] = fb.maybeBoxInterface(args[i], fb.resolveType(fb.b.cp.Info.Types[x.ArgList[i]].Type), calleeSig.Params().At(i).Type(), line)
-			}
-			if calleeSig.Variadic() && !isCVariadic && !x.HasDots {
-				nFixed := calleeSig.Params().Len() - 1
-				varSliceT := fb.resolveType(calleeSig.Params().At(nFixed).Type())
-				varSliceTid := fb.b.internType(varSliceT)
-				var elemT types2.Type
-				if sl, ok := varSliceT.Underlying().(*types2.Slice); ok {
-					elemT = sl.Elem()
-				}
-				var tailArgs []Expr
-				var tailIdxs []int32
-				for i := nFixed; i < len(args); i++ {
-					ev := args[i]
-					if elemT != nil {
-						ev = fb.maybeBoxInterface(ev, fb.resolveType(fb.b.cp.Info.Types[x.ArgList[i]].Type), elemT, line)
-					}
-					tailArgs = append(tailArgs, ev)
-					tailIdxs = append(tailIdxs, int32(i-nFixed))
-				}
-				packed := Expr{Kind: ExprComposite, Type: varSliceTid, Args: tailArgs, FieldInits: tailIdxs, Line: line}
-				args = append(args[:nFixed:nFixed], packed)
-			}
-		}
 		}
 
 		// Generic function call: explicit `Min[int](a, b)` or inferred `Min(a, b)`.
@@ -536,6 +573,7 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 						}
 					}
 					selIndex := sel.Index()
+					fn, selIndex = fb.resolveConcreteMethod(fn, recvType, selIndex)
 					if len(selIndex) > 1 {
 						prefix := selIndex[:len(selIndex)-1]
 						recv = fb.walkFieldChain(recv, recvType, prefix, line)
@@ -602,26 +640,7 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 						}
 					}
 					selIndex := sel.Index()
-					// When monomorphizing a generic function whose type parameter is
-					// constrained by an interface (e.g. Point[P]), sel.Obj() points to
-					// the constraint interface method while the substituted recvType is
-					// concrete (*nistec.P256Point): resolve the concrete method directly!
-					if len(fb.typeSubst) > 0 {
-						if sig, ok := fn.Type().(*types2.Signature); ok && sig.Recv() != nil {
-							if _, recvIsIface := sig.Recv().Type().Underlying().(*types2.Interface); recvIsIface {
-								lookupPkg := fn.Pkg()
-								if lookupPkg == nil {
-									lookupPkg = fb.b.cp.Pkg
-								}
-								if obj, idx, _ := types2.LookupFieldOrMethod(recvType, true, lookupPkg, fn.Name()); obj != nil {
-									if cfn, ok := obj.(*types2.Func); ok {
-										fn = cfn
-										selIndex = idx
-									}
-								}
-							}
-						}
-					}
+					fn, selIndex = fb.resolveConcreteMethod(fn, recvType, selIndex)
 					recv := fb.lowerExpr(selExpr.X)
 					// Walk embedded struct fields if this is a promoted method (`len(selIndex) > 1`).
 					if len(selIndex) > 1 {
@@ -698,8 +717,22 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 		return Expr{Kind: ExprCallClosure, Type: tid, Args: fullArgs, Line: line}
 
 	case *syntax.IndexExpr:
-		// Explicitly instantiated generic function value: `equal[int]` or `slices.Equal[int]` or `f[K, V]`.
+		// Explicitly instantiated generic function/method value: `equal[int]`, `slices.Equal[int]`,
+		// `S[T1, T2]{}.n[T3, T4]`, `S[T1, T2].n[T3, T4]`.
 		if _, isSig := fb.resolveType(tv.Type).Underlying().(*types2.Signature); isSig {
+			if selExpr, ok := x.X.(*syntax.SelectorExpr); ok {
+				if sel := fb.b.cp.Info.Selections[selExpr]; sel != nil && (sel.Kind() == types2.MethodExpr || sel.Kind() == types2.MethodVal) {
+					var extraTArgs []types2.Type
+					if inst, isInst := fb.b.cp.Info.Instances[selExpr.Sel]; isInst {
+						for ti := 0; ti < inst.TypeArgs.Len(); ti++ {
+							extraTArgs = append(extraTArgs, fb.resolveType(inst.TypeArgs.At(ti)))
+						}
+					}
+					if e, ok := fb.lowerMethodSelection(selExpr, sel, extraTArgs, tid, line); ok {
+						return e
+					}
+				}
+			}
 			var ident *syntax.Name
 			switch base := x.X.(type) {
 			case *syntax.Name:
@@ -748,6 +781,175 @@ func (fb *funcBuilder) makeLocalFuncCall(fid FuncID, tid TypeID, args []Expr, li
 		return Expr{Kind: ExprForeignCall, Type: tid, FuncRef: fid, Args: args, Line: line}
 	}
 	return Expr{Kind: ExprCall, Type: tid, FuncRef: fid, Args: args, Line: line}
+}
+
+func (fb *funcBuilder) resolveConcreteMethod(fn *types2.Func, recvT types2.Type, selIndex []int) (*types2.Func, []int) {
+	if fn == nil || recvT == nil || len(fb.typeSubst) == 0 {
+		return fn, selIndex
+	}
+	if _, isIface := recvT.Underlying().(*types2.Interface); isIface {
+		return fn, selIndex
+	}
+	sig, _ := fn.Type().(*types2.Signature)
+	if sig != nil && sig.Recv() != nil {
+		if _, recvIsIface := sig.Recv().Type().Underlying().(*types2.Interface); recvIsIface {
+			lookupPkg := fn.Pkg()
+			if lookupPkg == nil {
+				lookupPkg = fb.b.cp.Pkg
+			}
+			if obj, idx, _ := types2.LookupFieldOrMethod(recvT, true, lookupPkg, fn.Name()); obj != nil {
+				if cfn, ok := obj.(*types2.Func); ok {
+					return cfn, idx
+				}
+			}
+		}
+	}
+	return fn, selIndex
+}
+
+func (fb *funcBuilder) lowerMethodSelection(x *syntax.SelectorExpr, sel *types2.Selection, extraTArgs []types2.Type, tid TypeID, line uint32) (Expr, bool) {
+	fn, ok := sel.Obj().(*types2.Func)
+	if !ok {
+		return Expr{}, false
+	}
+	if sel.Kind() == types2.MethodExpr {
+		recvT := fb.resolveType(sel.Recv())
+		selIndex := sel.Index()
+		fn, selIndex = fb.resolveConcreteMethod(fn, recvT, selIndex)
+		thunkFID := fb.b.getOrCreateMethodExprThunk(fn, recvT, selIndex, extraTArgs, fb.resolveType)
+		return Expr{Kind: ExprClosure, Type: tid, FuncRef: thunkFID, Line: line}, true
+	}
+	if sel.Kind() == types2.MethodVal {
+		base := fb.lowerExpr(x.X)
+		baseT := fb.resolveType(fb.b.cp.Info.Types[x.X].Type)
+		selIndex := sel.Index()
+		fn, selIndex = fb.resolveConcreteMethod(fn, baseT, selIndex)
+		recvExpr := base
+		recvT := baseT
+		if len(selIndex) > 1 {
+			prefix := selIndex[:len(selIndex)-1]
+			recvExpr = fb.walkFieldChain(base, baseT, prefix, line)
+			recvT = walkFieldChainType(baseT, prefix)
+		}
+		_, recvIsIface := recvT.Underlying().(*types2.Interface)
+		if !recvIsIface {
+			if sig, ok := fn.Type().(*types2.Signature); ok && sig.Recv() != nil {
+				wantRecvT := fb.resolveType(sig.Recv().Type())
+				_, wantPtr := wantRecvT.(*types2.Pointer)
+				if wantPtr && fb.b.pkg.Types[recvExpr.Type].Kind != TypePointer {
+					fb.markAddrEscapes(recvExpr)
+					recvExpr = Expr{Kind: ExprAddr, Type: fb.b.internPointerTo(recvExpr.Type), Args: []Expr{recvExpr}, Line: line}
+				} else if !wantPtr && fb.b.pkg.Types[recvExpr.Type].Kind == TypePointer {
+					recvExpr = Expr{Kind: ExprDeref, Type: fb.b.pkg.Types[recvExpr.Type].Elem, Args: []Expr{recvExpr}, Line: line}
+				}
+			}
+		}
+		thunkFID, envStructTid := fb.b.getOrCreateBoundMethodThunk(fn, recvT, recvExpr.Type, extraTArgs, fb.resolveType)
+		return Expr{
+			Kind:     ExprClosure,
+			Type:     tid,
+			BoolVal:  recvIsIface,
+			FuncRef:  thunkFID,
+			FieldIdx: int32(envStructTid),
+			Args:     []Expr{recvExpr},
+			Line:     line,
+		}, true
+	}
+	return Expr{}, false
+}
+
+func (fb *funcBuilder) adaptTupleCallArg(tupExpr Expr, tup *types2.Tuple, calleeSig *types2.Signature, packVariadic bool, line uint32) Expr {
+	b := fb.b
+	b.anonSeq++
+	fnName := fmt.Sprintf("tupadapt$%d", b.anonSeq)
+	fnSym := b.pkg.Path + "." + fnName
+	fid := FuncID(len(b.pkg.Funcs))
+
+	tupTid := tupExpr.Type
+	paramRef := Expr{Kind: ExprLocal, Type: tupTid, LocalIdx: 0, Line: line}
+	nFixed := calleeSig.Params().Len()
+	if calleeSig.Variadic() {
+		nFixed--
+	}
+	var outArgs []Expr
+	var outTypes []TypeID
+	for i := 0; i < nFixed && i < tup.Len(); i++ {
+		srcT := fb.resolveType(tup.At(i).Type())
+		dstT := fb.resolveType(calleeSig.Params().At(i).Type())
+		elemTid := b.internType(srcT)
+		if int(tupTid) < len(b.pkg.Types) && i < len(b.pkg.Types[tupTid].Fields) {
+			elemTid = b.pkg.Types[tupTid].Fields[i].Type
+		}
+		ext := Expr{Kind: ExprExtract, Type: elemTid, FieldIdx: int32(i), Args: []Expr{paramRef}, Line: line}
+		ext = fb.maybeBoxInterface(ext, srcT, dstT, line)
+		outArgs = append(outArgs, ext)
+		outTypes = append(outTypes, ext.Type)
+	}
+	if packVariadic {
+		varSliceT := fb.resolveType(calleeSig.Params().At(nFixed).Type())
+		varSliceTid := b.internType(varSliceT)
+		var elemT types2.Type
+		if sl, ok := varSliceT.Underlying().(*types2.Slice); ok {
+			elemT = sl.Elem()
+		}
+		var tailArgs []Expr
+		var tailIdxs []int32
+		for i := nFixed; i < tup.Len(); i++ {
+			srcT := fb.resolveType(tup.At(i).Type())
+			elemTid := b.internType(srcT)
+			if int(tupTid) < len(b.pkg.Types) && i < len(b.pkg.Types[tupTid].Fields) {
+				elemTid = b.pkg.Types[tupTid].Fields[i].Type
+			}
+			ext := Expr{Kind: ExprExtract, Type: elemTid, FieldIdx: int32(i), Args: []Expr{paramRef}, Line: line}
+			if elemT != nil {
+				ext = fb.maybeBoxInterface(ext, srcT, elemT, line)
+			}
+			tailArgs = append(tailArgs, ext)
+			tailIdxs = append(tailIdxs, int32(i-nFixed))
+		}
+		packed := Expr{Kind: ExprComposite, Type: varSliceTid, Args: tailArgs, FieldInits: tailIdxs, Line: line}
+		outArgs = append(outArgs, packed)
+		outTypes = append(outTypes, varSliceTid)
+	} else {
+		for i := nFixed; i < tup.Len(); i++ {
+			srcT := fb.resolveType(tup.At(i).Type())
+			elemTid := b.internType(srcT)
+			if int(tupTid) < len(b.pkg.Types) && i < len(b.pkg.Types[tupTid].Fields) {
+				elemTid = b.pkg.Types[tupTid].Fields[i].Type
+			}
+			ext := Expr{Kind: ExprExtract, Type: elemTid, FieldIdx: int32(i), Args: []Expr{paramRef}, Line: line}
+			outArgs = append(outArgs, ext)
+			outTypes = append(outTypes, ext.Type)
+		}
+	}
+	var retExpr Expr
+	var retTid TypeID
+	if len(outArgs) == 1 {
+		retExpr = outArgs[0]
+		retTid = outTypes[0]
+	} else {
+		retTid = b.internTupleTypes(outTypes)
+		retExpr = Expr{Kind: ExprTuple, Type: retTid, Args: outArgs, Line: line}
+	}
+	b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
+		ID:          fid,
+		Name:        b.pkg.Intern(fnName),
+		Sym:         b.pkg.Intern(fnSym),
+		ParamNames:  []StrID{b.pkg.Intern(".tup")},
+		ParamTypes:  []TypeID{tupTid},
+		ResultTypes: outTypes,
+		Flags:       FlagHasBody | FlagExportableBody,
+	})
+	b.pkg.Bodies[fid] = &FuncBody{
+		Func: fid,
+		Locals: []LocalVar{
+			{Name: b.pkg.Intern(".tup"), Type: tupTid, IsParam: true},
+		},
+		Stmts: []Stmt{
+			{Kind: StmtReturn, Expr: retExpr, Line: line},
+		},
+	}
+	return Expr{Kind: ExprCall, Type: retTid, FuncRef: fid, Args: []Expr{tupExpr}, Line: line}
 }
 
 func (fb *funcBuilder) lowerExprs(list []syntax.Expr) []Expr {
@@ -866,29 +1068,83 @@ func (fb *funcBuilder) lowerCompositeLit(x *syntax.CompositeLit, resT types2.Typ
 		inner := fb.lowerCompositeLit(x, elemT, elemTid, line)
 		return Expr{Kind: ExprAddr, Type: tid, Args: []Expr{inner}, Line: line}
 	case *types2.Struct:
-		args := make([]Expr, 0, len(x.ElemList))
-		fidxs := make([]int32, 0, len(x.ElemList))
+		type fieldInit struct {
+			index []int
+			expr  Expr
+		}
+		var inits []fieldInit
+		hasNested := false
 		for i, elt := range x.ElemList {
 			if kv, ok := elt.(*syntax.KeyValueExpr); ok {
 				if kn, ok := kv.Key.(*syntax.Name); ok {
 					fi := findStructField(u, kn.Value)
 					if fi >= 0 {
-						fidxs = append(fidxs, int32(fi))
 						ev := fb.lowerExpr(kv.Value)
 						ev = fb.maybeBoxInterface(ev, fb.resolveType(fb.b.cp.Info.Types[kv.Value].Type), u.Field(fi).Type(), line)
-						args = append(args, ev)
+						inits = append(inits, fieldInit{index: []int{fi}, expr: ev})
+					} else if obj, idx, _ := types2.LookupFieldOrMethod(u, false, fb.b.cp.Pkg, kn.Value); obj != nil && len(idx) > 0 {
+						var leafT types2.Type
+						if v, ok := obj.(*types2.Var); ok {
+							leafT = fb.resolveType(v.Type())
+						}
+						ev := fb.lowerExpr(kv.Value)
+						if leafT != nil {
+							ev = fb.maybeBoxInterface(ev, fb.resolveType(fb.b.cp.Info.Types[kv.Value].Type), leafT, line)
+						}
+						inits = append(inits, fieldInit{index: idx, expr: ev})
+						if len(idx) > 1 {
+							hasNested = true
+						}
 					}
 				}
 			} else {
-				fidxs = append(fidxs, int32(i))
 				ev := fb.lowerExpr(elt)
 				if i < u.NumFields() {
 					ev = fb.maybeBoxInterface(ev, fb.resolveType(fb.b.cp.Info.Types[elt].Type), u.Field(i).Type(), line)
 				}
-				args = append(args, ev)
+				inits = append(inits, fieldInit{index: []int{i}, expr: ev})
 			}
 		}
-		return Expr{Kind: ExprComposite, Type: tid, Args: args, FieldInits: fidxs, Line: line}
+		if !hasNested {
+			args := make([]Expr, len(inits))
+			fidxs := make([]int32, len(inits))
+			for i, in := range inits {
+				fidxs[i] = int32(in.index[0])
+				args[i] = in.expr
+			}
+			return Expr{Kind: ExprComposite, Type: tid, Args: args, FieldInits: fidxs, Line: line}
+		}
+		var buildNested func(st *types2.Struct, stTid TypeID, items []fieldInit) Expr
+		buildNested = func(st *types2.Struct, stTid TypeID, items []fieldInit) Expr {
+			var args []Expr
+			var fidxs []int32
+			nestedOrder := make([]int, 0)
+			nestedGroups := make(map[int][]fieldInit)
+			for _, it := range items {
+				if len(it.index) == 1 {
+					fidxs = append(fidxs, int32(it.index[0]))
+					args = append(args, it.expr)
+				} else {
+					top := it.index[0]
+					if _, exists := nestedGroups[top]; !exists {
+						nestedOrder = append(nestedOrder, top)
+					}
+					nestedGroups[top] = append(nestedGroups[top], fieldInit{index: it.index[1:], expr: it.expr})
+				}
+			}
+			for _, top := range nestedOrder {
+				if top >= 0 && top < st.NumFields() {
+					ft := fb.resolveType(st.Field(top).Type())
+					if subSt, ok := ft.Underlying().(*types2.Struct); ok {
+						subTid := fb.b.internType(ft)
+						fidxs = append(fidxs, int32(top))
+						args = append(args, buildNested(subSt, subTid, nestedGroups[top]))
+					}
+				}
+			}
+			return Expr{Kind: ExprComposite, Type: stTid, Args: args, FieldInits: fidxs, Line: line}
+		}
+		return buildNested(u, tid, inits)
 	case *types2.Slice:
 		if fb.inPkgInit && len(x.ElemList) >= 4 {
 			if arrSym, arrTid, n, ok := fb.b.tryCreateConstSliceBacking(u, x); ok {

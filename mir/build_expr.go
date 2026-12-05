@@ -19,9 +19,8 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		return mb.fn.Emit(mb.curBlock, OpConstComplex, e.Type, 0,
 			strconv.FormatFloat(e.FloatVal, 'g', -1, 64)+","+strconv.FormatFloat(im, 'g', -1, 64), 0, e.Line)
 	case hir.ExprComplex:
-		re := mb.lowerExpr(&e.Args[0])
-		im := mb.lowerExpr(&e.Args[1])
-		return mb.fn.Emit(mb.curBlock, OpComplexMake, e.Type, 0, "", 0, e.Line, re, im)
+		vals, _ := mb.unpackArgs(e.Args, e.Line)
+		return mb.fn.Emit(mb.curBlock, OpComplexMake, e.Type, 0, "", 0, e.Line, vals[0], vals[1])
 	case hir.ExprReal:
 		c := mb.lowerExpr(&e.Args[0])
 		return mb.fn.Emit(mb.curBlock, OpComplexReal, e.Type, 0, "", 0, e.Line, c)
@@ -148,11 +147,13 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 			mb.curMem = res
 			return res
 		case hir.TypeArray:
+			mb.evalLenCapSideEffects(arg)
 			arrLen := mb.pkg.Types[arg.Type].Len
 			return mb.fn.Emit(mb.curBlock, OpConstInt, e.Type, arrLen, "", 0, e.Line)
 		case hir.TypePointer:
 			elemTid := mb.pkg.Types[arg.Type].Elem
 			if mb.typeKind(elemTid) == hir.TypeArray {
+				mb.evalLenCapSideEffects(arg)
 				arrLen := mb.pkg.Types[elemTid].Len
 				return mb.fn.Emit(mb.curBlock, OpConstInt, e.Type, arrLen, "", 0, e.Line)
 			}
@@ -171,11 +172,13 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		arg := &e.Args[0]
 		switch mb.typeKind(arg.Type) {
 		case hir.TypeArray:
+			mb.evalLenCapSideEffects(arg)
 			arrLen := mb.pkg.Types[arg.Type].Len
 			return mb.fn.Emit(mb.curBlock, OpConstInt, e.Type, arrLen, "", 0, e.Line)
 		case hir.TypePointer:
 			elemTid := mb.pkg.Types[arg.Type].Elem
 			if mb.typeKind(elemTid) == hir.TypeArray {
+				mb.evalLenCapSideEffects(arg)
 				arrLen := mb.pkg.Types[elemTid].Len
 				return mb.fn.Emit(mb.curBlock, OpConstInt, e.Type, arrLen, "", 0, e.Line)
 			}
@@ -237,12 +240,18 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 	case hir.ExprAppend:
 		elemTid := mb.pkg.Types[e.Type].Elem
 		elemSz := mb.typeSize(elemTid)
-		cur := mb.lowerExpr(&e.Args[0])
-		for i := 1; i < len(e.Args); i++ {
-			ev := mb.lowerExpr(&e.Args[i])
-			cur = mb.fn.Emit(mb.curBlock, OpSliceAppend, e.Type, elemSz, "", 0, e.Line, cur, ev, mb.curMem)
-			mb.curMem = cur
+		// Go spec: evaluate slice and all appended element expressions left-to-right,
+		// then check/grow capacity ONCE for len(s)+N before writing any elements
+		// (prevents clobbering aliased backing storage when appending multiple elements).
+		vals, _ := mb.unpackArgs(e.Args, e.Line)
+		if len(vals) <= 1 {
+			return vals[0]
 		}
+		aargs := make([]ValueID, 0, len(vals)+1)
+		aargs = append(aargs, vals...)
+		aargs = append(aargs, mb.curMem)
+		cur := mb.fn.Emit(mb.curBlock, OpSliceAppend, e.Type, elemSz, "", 0, e.Line, aargs...)
+		mb.curMem = cur
 		return cur
 	case hir.ExprSlice:
 		var base ValueID
@@ -254,6 +263,7 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 			arrLen = mb.pkg.Types[e.Args[0].Type].Len
 		} else if isPtrArr {
 			base = mb.lowerExpr(&e.Args[0])
+			mb.fn.Emit(mb.curBlock, OpNilCheck, 0, 0, "", 0, e.Line, base)
 			arrLen = mb.pkg.Types[mb.pkg.Types[e.Args[0].Type].Elem].Len
 		} else {
 			base = mb.lowerExpr(&e.Args[0])
@@ -305,6 +315,9 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 				// Field 0 is .fn (populated by OpMakeClosure); captures start at field 1.
 				fptr := mb.fn.Emit(mb.curBlock, OpFieldAddr, envStructTid, int64(i+1), "", 0, e.Line, envPtr)
 				cv := mb.lowerExpr(&e.Args[i])
+				if e.BoolVal && i == 0 && mb.typeKind(e.Args[i].Type) == hir.TypeInterface {
+					mb.fn.Emit(mb.curBlock, OpNilCheck, 0, 0, "", 0, e.Line, cv)
+				}
 				mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, fptr, cv, mb.curMem)
 			}
 		} else {
@@ -335,9 +348,8 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		mb.curMem = res
 		return res
 	case hir.ExprDelete:
-		m := mb.lowerExpr(&e.Args[0])
-		k := mb.lowerExpr(&e.Args[1])
-		mb.curMem = mb.fn.Emit(mb.curBlock, OpMapDelete, e.Args[0].Type, 0, "", 0, e.Line, m, k, mb.curMem)
+		vals, types := mb.unpackArgs(e.Args, e.Line)
+		mb.curMem = mb.fn.Emit(mb.curBlock, OpMapDelete, types[0], 0, "", 0, e.Line, vals[0], vals[1], mb.curMem)
 		return mb.curMem
 	case hir.ExprMapIndexOk:
 		m := mb.lowerExpr(&e.Args[0])
@@ -415,14 +427,11 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		mb.curMem = res
 		return res
 	case hir.ExprCopy:
-		dst := mb.lowerExpr(&e.Args[0])
-		src := mb.lowerExpr(&e.Args[1])
+		vals, types := mb.unpackArgs(e.Args, e.Line)
+		dst, src := vals[0], vals[1]
 		elemSz := int64(1)
-		if int(e.Args[0].Type) < len(mb.pkg.Types) {
-			elemSz = mb.typeSize(mb.pkg.Types[e.Args[0].Type].Elem)
-			if elemSz <= 0 {
-				elemSz = 1
-			}
+		if int(types[0]) < len(mb.pkg.Types) {
+			elemSz = mb.typeSize(mb.pkg.Types[types[0]].Elem)
 		}
 		res := mb.fn.Emit(mb.curBlock, OpCopy, e.Type, elemSz, "", 0, e.Line, dst, src, mb.curMem)
 		mb.curMem = res
@@ -435,9 +444,6 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 			sym = "map"
 		} else if int(e.Args[0].Type) < len(mb.pkg.Types) {
 			elemSz = mb.typeSize(mb.pkg.Types[e.Args[0].Type].Elem)
-			if elemSz <= 0 {
-				elemSz = 1
-			}
 		}
 		mb.curMem = mb.fn.Emit(mb.curBlock, OpClear, 0, elemSz, sym, 0, e.Line, x, mb.curMem)
 		return mb.curMem
@@ -445,9 +451,6 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		dst := mb.lowerExpr(&e.Args[0])
 		src := mb.lowerExpr(&e.Args[1])
 		elemSz := mb.typeSize(mb.pkg.Types[e.Type].Elem)
-		if elemSz <= 0 {
-			elemSz = 1
-		}
 		res := mb.fn.Emit(mb.curBlock, OpSliceAppendSlice, e.Type, elemSz, "", 0, e.Line, dst, src, mb.curMem)
 		mb.curMem = res
 		return res
@@ -458,14 +461,22 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 	case hir.ExprUnsafeSlice:
 		ptr := mb.lowerExpr(&e.Args[0])
 		ln := mb.lowerExpr(&e.Args[1])
-		return mb.fn.Emit(mb.curBlock, OpUnsafeSlice, e.Type, 0, "", 0, e.Line, ptr, ln)
+		var elemSz int64
+		if int(e.Type) < len(mb.pkg.Types) {
+			elemSz = mb.typeSize(mb.pkg.Types[e.Type].Elem)
+		}
+		res := mb.fn.Emit(mb.curBlock, OpUnsafeSlice, e.Type, elemSz, "", 0, e.Line, ptr, ln, mb.curMem)
+		mb.curMem = res
+		return res
 	case hir.ExprUnsafeSliceData, hir.ExprUnsafeStringData:
 		x := mb.lowerExpr(&e.Args[0])
 		return mb.fn.Emit(mb.curBlock, OpUnsafeData, e.Type, 0, "", 0, e.Line, x)
 	case hir.ExprUnsafeString:
 		ptr := mb.lowerExpr(&e.Args[0])
 		ln := mb.lowerExpr(&e.Args[1])
-		return mb.fn.Emit(mb.curBlock, OpUnsafeString, e.Type, 0, "", 0, e.Line, ptr, ln)
+		res := mb.fn.Emit(mb.curBlock, OpUnsafeString, e.Type, 0, "", 0, e.Line, ptr, ln, mb.curMem)
+		mb.curMem = res
+		return res
 	case hir.ExprPanic:
 		var v ValueID
 		if len(e.Args) == 1 && e.Args[0].Kind != hir.ExprInvalid {
@@ -640,8 +651,10 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		}
 		if mb.typeKind(e.Args[0].Type) == hir.TypePointer && mb.typeKind(mb.pkg.Types[e.Args[0].Type].Elem) == hir.TypeArray {
 			arrPtr := mb.lowerExpr(&e.Args[0])
+			mb.fn.Emit(mb.curBlock, OpNilCheck, 0, 0, "", 0, e.Line, arrPtr)
 			idx := mb.lowerExpr(&e.Args[1])
-			eptr := mb.fn.Emit(mb.curBlock, OpSliceElemAddr, e.Type, 2, "", 0, e.Line, arrPtr, idx)
+			arrTid := mb.pkg.Types[e.Args[0].Type].Elem
+			eptr := mb.fn.Emit(mb.curBlock, OpSliceElemAddr, arrTid, 1, "", 0, e.Line, arrPtr, idx)
 			return mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", 0, e.Line, eptr, mb.curMem)
 		}
 		base := mb.lowerExpr(&e.Args[0])
@@ -651,16 +664,14 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		x := mb.lowerExpr(&e.Args[0])
 		return mb.fn.Emit(mb.curBlock, OpConvert, e.Type, 0, "", 0, e.Line, x)
 	case hir.ExprPrintln:
-		// Go spec: evaluate all arguments left-to-right BEFORE printing any of them.
-		vals := make([]ValueID, len(e.Args))
-		for i := range e.Args {
-			vals[i] = mb.lowerExpr(&e.Args[i])
-		}
+		// Go spec: evaluate all arguments left-to-right BEFORE printing any of them
+		// (also unpacks multi-value call arguments like `print(f())`).
+		vals, argTypes := mb.unpackArgs(e.Args, e.Line)
 		for i, av := range vals {
 			if i > 0 && e.BoolVal {
 				mb.curMem = mb.fn.Emit(mb.curBlock, OpForeignCall, 0, 0, "__llgo2_println_space", FlagNonBlocking, e.Line, mb.curMem)
 			}
-			sym := printlnRuntimeSym(mb.pkg, e.Args[i].Type)
+			sym := printlnRuntimeSym(mb.pkg, argTypes[i])
 			mb.curMem = mb.fn.Emit(mb.curBlock, OpForeignCall, 0, 0, sym, FlagNonBlocking, e.Line, av, mb.curMem)
 		}
 		if e.BoolVal {
@@ -813,6 +824,54 @@ func (mb *mirBuilder) lowerShortCircuit(e *hir.Expr) ValueID {
 	mb.curBlock = mergeBlk
 	mb.curMem = mb.fn.Emit(mergeBlk, OpPhi, 0, 0, "mem", FlagIsMem, e.Line, lhsMem, rhsMem)
 	return mb.fn.Emit(mergeBlk, OpPhi, e.Type, 0, "", 0, e.Line, lhs, rhs)
+}
+
+func (mb *mirBuilder) unpackArgs(exprs []hir.Expr, line uint32) ([]ValueID, []hir.TypeID) {
+	vals := make([]ValueID, 0, len(exprs))
+	types := make([]hir.TypeID, 0, len(exprs))
+	for i := range exprs {
+		arg := &exprs[i]
+		if int(arg.Type) < len(mb.pkg.Types) && mb.pkg.Types[arg.Type].Kind == hir.TypeTuple {
+			tupFields := mb.pkg.Types[arg.Type].Fields
+			tupVal := mb.lowerExpr(arg)
+			for fi, tf := range tupFields {
+				vals = append(vals, mb.fn.Emit(mb.curBlock, OpExtractTuple, tf.Type, int64(fi), "", 0, line, tupVal))
+				types = append(types, tf.Type)
+			}
+		} else {
+			vals = append(vals, mb.lowerExpr(arg))
+			types = append(types, arg.Type)
+		}
+	}
+	return vals, types
+}
+
+// exprHasCallOrRecv reports whether e contains a function call or channel receive
+// (Go spec: len/cap of array or pointer-to-array only evaluates e if it does).
+func exprHasCallOrRecv(e *hir.Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch e.Kind {
+	case hir.ExprCall, hir.ExprExtCall, hir.ExprForeignCall, hir.ExprCallClosure,
+		hir.ExprIfaceCall, hir.ExprBuiltin, hir.ExprChanRecv, hir.ExprChanRecvOk:
+		return true
+	}
+	for i := range e.Args {
+		if exprHasCallOrRecv(&e.Args[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func (mb *mirBuilder) evalLenCapSideEffects(e *hir.Expr) {
+	if !exprHasCallOrRecv(e) {
+		return
+	}
+	// Go spec (issue72844): when len/cap's array expression contains calls or
+	// channel receives, the ENTIRE expression (including `*` deref on nil) is evaluated.
+	_ = mb.lowerExpr(e)
 }
 
 func (mb *mirBuilder) appendCallArg(args []ValueID, arg *hir.Expr, line uint32) []ValueID {

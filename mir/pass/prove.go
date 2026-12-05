@@ -23,42 +23,86 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 		return
 	}
 
-	// 1. Mark guaranteed non-nil pointers and elide redundant OpNilCheck.
-	nonNil := make([]bool, nv)
+	// 1. Track store counts per OpAlloc slot (and whether its address escapes)
+	// so we can propagate non-nil and slice-length facts across immutable slots.
+	slotStoreCount := make(map[mir.ValueID]int)
+	slotSingleVal := make(map[mir.ValueID]mir.ValueID)
+	slotEscapesAddr := make(map[mir.ValueID]bool)
 	for i := range fn.Values {
 		v := &fn.Values[i]
-		switch v.Op {
-		case mir.OpAlloc, mir.OpHeapAlloc, mir.OpGlobalAddr, mir.OpFieldAddr:
-			nonNil[i] = true
-			v.Flags |= mir.FlagNonNil
-		case mir.OpNilCheck:
-			args := fn.ValueArgs(mir.ValueID(i))
-			if len(args) > 0 && int(args[0]) < len(nonNil) && nonNil[args[0]] {
-				if v.Flags&mir.FlagNonNil == 0 {
-					v.Flags |= mir.FlagNonNil
-					stats.NilChecksElided++
+		args := fn.ValueArgs(mir.ValueID(i))
+		if v.Op == mir.OpStore {
+			if len(args) >= 2 {
+				slot := args[0]
+				if int(slot) < nv && fn.Values[slot].Op == mir.OpAlloc {
+					slotStoreCount[slot]++
+					slotSingleVal[slot] = args[1]
 				}
+				// Value being stored (args[1]) might be the address of an OpAlloc.
+				if int(args[1]) < nv && fn.Values[args[1]].Op == mir.OpAlloc {
+					slotEscapesAddr[args[1]] = true
+				}
+			}
+			continue
+		}
+		if v.Op == mir.OpLoad {
+			continue
+		}
+		for _, a := range args {
+			if int(a) < nv && fn.Values[a].Op == mir.OpAlloc {
+				slotEscapesAddr[a] = true
 			}
 		}
 	}
 
-	// Track store counts per OpAlloc slot so we only propagate facts across
-	// single-store (effectively immutable) slice / length slots.
-	slotStoreCount := make(map[mir.ValueID]int)
-	slotSingleVal := make(map[mir.ValueID]mir.ValueID)
+	// Mark guaranteed non-nil pointers and elide redundant OpNilCheck.
+	nonNil := make([]bool, nv)
 	for i := range fn.Values {
 		v := &fn.Values[i]
-		if v.Op != mir.OpStore {
-			continue
+		switch v.Op {
+		case mir.OpAlloc, mir.OpHeapAlloc, mir.OpGlobalAddr, mir.OpFieldAddr, mir.OpSliceElemAddr:
+			nonNil[i] = true
+			v.Flags |= mir.FlagNonNil
 		}
-		args := fn.ValueArgs(mir.ValueID(i))
-		if len(args) < 2 {
-			continue
+	}
+	// Propagate non-nil through single-store, non-address-taken OpAlloc slots
+	// (eliminates redundant OpNilCheck on prepareAssignTarget's `.lhs.p` temps!).
+	for i := range fn.Values {
+		v := &fn.Values[i]
+		if v.Op == mir.OpLoad {
+			args := fn.ValueArgs(mir.ValueID(i))
+			if len(args) >= 1 {
+				slot := args[0]
+				if slotStoreCount[slot] == 1 && !slotEscapesAddr[slot] {
+					sv := slotSingleVal[slot]
+					if int(sv) < nv && nonNil[sv] {
+						nonNil[i] = true
+						v.Flags |= mir.FlagNonNil
+					}
+				}
+			}
 		}
-		slot := args[0]
-		if int(slot) < nv && fn.Values[slot].Op == mir.OpAlloc {
-			slotStoreCount[slot]++
-			slotSingleVal[slot] = args[1]
+	}
+	for b := range fn.Blocks {
+		checkedInBlock := make(map[mir.ValueID]bool)
+		for _, vid := range fn.Blocks[b].Values {
+			v := &fn.Values[vid]
+			if v.Op != mir.OpNilCheck {
+				continue
+			}
+			args := fn.ValueArgs(vid)
+			if len(args) == 0 {
+				continue
+			}
+			p := args[0]
+			if (int(p) < len(nonNil) && nonNil[p]) || checkedInBlock[p] {
+				if v.Flags&mir.FlagNonNil == 0 {
+					v.Flags |= mir.FlagNonNil
+					stats.NilChecksElided++
+				}
+			} else {
+				checkedInBlock[p] = true
+			}
 		}
 	}
 	isImmutableKey := func(k mir.ValueID) bool {

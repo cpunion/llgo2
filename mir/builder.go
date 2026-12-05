@@ -222,8 +222,12 @@ func needsDynDefer(stmts []hir.Stmt) bool {
 			s := &list[i]
 			switch s.Kind {
 			case hir.StmtDefer:
+				if s.Cond.Kind != hir.ExprInvalid {
+					// Foreign-frame defer push (range-over-func yield): owned by caller.
+					continue
+				}
 				count++
-				if inLoop {
+				if inLoop || s.Expr.Kind == hir.ExprInvalid {
 					inLoopDefer = true
 				}
 			case hir.StmtGoto:
@@ -247,7 +251,7 @@ func needsDynDefer(stmts []hir.Stmt) bool {
 func hasDeferStmt(stmts []hir.Stmt) bool {
 	for i := range stmts {
 		s := &stmts[i]
-		if s.Kind == hir.StmtDefer {
+		if s.Kind == hir.StmtDefer && s.Cond.Kind == hir.ExprInvalid {
 			return true
 		}
 		if hasDeferStmt(s.Body) || hasDeferStmt(s.ElseBody) || hasDeferStmt(s.Post) {
@@ -556,6 +560,21 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 			}
 
 		case hir.StmtDefer:
+			if s.Cond.Kind == hir.ExprInvalid && s.Expr.Kind == hir.ExprInvalid {
+				// Capture this function's dynamic defer frame pointer into LocalIdx
+				// for range-over-func yield closures to attach defers to this frame.
+				fp := mb.fn.Emit(mb.curBlock, OpDeferRun, mb.body.Locals[s.LocalIdx].Type, 4, "", 0, s.Line, mb.curMem)
+				mb.curMem = fp
+				mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, s.Line, mb.localAddr(s.LocalIdx, s.Line), fp, mb.curMem)
+				break
+			}
+			if s.Cond.Kind != hir.ExprInvalid {
+				// Push deferred closure onto enclosing function's defer frame (range-over-func).
+				framePtr := mb.lowerExpr(&s.Cond)
+				clVal := mb.lowerExpr(&s.Expr)
+				mb.curMem = mb.fn.Emit(mb.curBlock, OpDeferRun, 0, 5, "", 0, s.Line, framePtr, clVal, mb.curMem)
+				break
+			}
 			clVal := mb.lowerExpr(&s.Expr)
 			if mb.useDynDefer {
 				mb.curMem = mb.fn.Emit(mb.curBlock, OpDeferRun, 0, 2, "", 0, s.Line, clVal, mb.curMem)
@@ -599,7 +618,9 @@ func (mb *mirBuilder) lowerAddr(e *hir.Expr) ValueID {
 	case hir.ExprGlobal:
 		return mb.fn.Emit(mb.curBlock, OpGlobalAddr, e.Type, 0, mb.pkg.Str(e.ExtSym), 0, e.Line)
 	case hir.ExprDeref:
-		return mb.lowerExpr(&e.Args[0])
+		ptr := mb.lowerExpr(&e.Args[0])
+		mb.fn.Emit(mb.curBlock, OpNilCheck, 0, 0, "", 0, e.Line, ptr)
+		return ptr
 	case hir.ExprField:
 		base := &e.Args[0]
 		var basePtr ValueID
@@ -617,6 +638,15 @@ func (mb *mirBuilder) lowerAddr(e *hir.Expr) ValueID {
 		return mb.fn.Emit(mb.curBlock, OpFieldAddr, structTid, int64(e.FieldIdx), "", 0, e.Line, basePtr)
 	case hir.ExprIndex:
 		base := &e.Args[0]
+		if mb.typeKind(base.Type) == hir.TypeMap {
+			// Map elements are not addressable in Go; materialize into a temporary slot
+			// (e.g. for `m[k][i]` or `m[k].field`).
+			val := mb.lowerExpr(e)
+			slot := mb.fn.Emit(mb.curBlock, OpAlloc, e.Type, 0, "", 0, e.Line, mb.curMem)
+			mb.curMem = slot
+			mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, slot, val, mb.curMem)
+			return slot
+		}
 		idx := mb.lowerExpr(&e.Args[1])
 		if mb.typeKind(base.Type) == hir.TypeArray {
 			arrPtr := mb.lowerAddr(base)
@@ -624,7 +654,9 @@ func (mb *mirBuilder) lowerAddr(e *hir.Expr) ValueID {
 		}
 		if mb.typeKind(base.Type) == hir.TypePointer && mb.typeKind(mb.pkg.Types[base.Type].Elem) == hir.TypeArray {
 			arrPtr := mb.lowerExpr(base)
-			return mb.fn.Emit(mb.curBlock, OpSliceElemAddr, e.Type, 2, "", 0, e.Line, arrPtr, idx)
+			mb.fn.Emit(mb.curBlock, OpNilCheck, 0, 0, "", 0, e.Line, arrPtr)
+			arrTid := mb.pkg.Types[base.Type].Elem
+			return mb.fn.Emit(mb.curBlock, OpSliceElemAddr, arrTid, 1, "", 0, e.Line, arrPtr, idx)
 		}
 		sliceVal := mb.lowerExpr(base)
 		return mb.fn.Emit(mb.curBlock, OpSliceElemAddr, e.Type, 0, "", 0, e.Line, sliceVal, idx)

@@ -114,6 +114,12 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 	}
 
 	// Track which OpHeapAlloc and OpSliceMake values escape.
+	// Reuse generation-stamped visited arrays across all valueEscapes calls to
+	// avoid O(N^2) allocation on large functions (e.g. unicode/strconv inits).
+	es := escapeScratch{
+		visitedPtr:  make([]uint32, n),
+		visitedSlot: make([]uint32, n),
+	}
 	var promotedBytes int64
 	for i := range fn.Values {
 		v := &fn.Values[i]
@@ -133,7 +139,7 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 				continue
 			}
 			inLoop := valBlock[i] < len(inLoopBlock) && inLoopBlock[valBlock[i]]
-			if valueEscapes(fn, mir.ValueID(i), uses, returned, inLoop, noEscapeMask) {
+			if es.valueEscapes(fn, types, mir.ValueID(i), uses, returned, inLoop, noEscapeMask) {
 				v.Flags |= mir.FlagEscapes
 				continue
 			}
@@ -210,7 +216,7 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 			if promotedBytes+totalSz > maxFuncStackBudget {
 				continue
 			}
-			if valueEscapes(fn, mir.ValueID(i), uses, returned, false, noEscapeMask) {
+			if es.valueEscapes(fn, types, mir.ValueID(i), uses, returned, false, noEscapeMask) {
 				continue
 			}
 			v.Flags |= mir.FlagStackSlice
@@ -287,7 +293,7 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 					inLoop := valBlock[i] < len(inLoopBlock) && inLoopBlock[valBlock[i]]
 					totalSz := int64(len(srcV.AuxSym))
 					if !inLoop && promotedBytes+totalSz <= maxFuncStackBudget &&
-						!valueEscapes(fn, mir.ValueID(i), uses, returned, false, noEscapeMask) {
+						!es.valueEscapes(fn, types, mir.ValueID(i), uses, returned, false, noEscapeMask) {
 						v.Flags |= mir.FlagStackSlice
 						promotedBytes += totalSz
 						stats.StackPromoted++
@@ -298,33 +304,49 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 	}
 }
 
-func valueEscapes(fn *mir.Func, root mir.ValueID, uses [][]mir.ValueID, returned []bool, inLoop bool, noEscapeMask func(sym string) uint64) bool {
-	type node struct {
-		id     mir.ValueID
-		isSlot bool // true if node is a local stack slot holding the tracked pointer
+type escapeNode struct {
+	id     mir.ValueID
+	isSlot bool // true if node is a local stack slot holding the tracked pointer
+}
+
+type escapeScratch struct {
+	visitedPtr  []uint32
+	visitedSlot []uint32
+	gen         uint32
+	stack       []escapeNode
+}
+
+func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root mir.ValueID, uses [][]mir.ValueID, returned []bool, inLoop bool, noEscapeMask func(sym string) uint64) bool {
+	es.gen++
+	g := es.gen
+	if g == 0 {
+		for i := range es.visitedPtr {
+			es.visitedPtr[i] = 0
+			es.visitedSlot[i] = 0
+		}
+		es.gen = 1
+		g = 1
 	}
-	visitedPtr := make([]bool, len(fn.Values))
-	visitedSlot := make([]bool, len(fn.Values))
-	stack := []node{{id: root, isSlot: false}}
-	visitedPtr[root] = true
+	es.stack = append(es.stack[:0], escapeNode{id: root, isSlot: false})
+	es.visitedPtr[root] = g
 
 	push := func(id mir.ValueID, isSlot bool) {
 		if isSlot {
-			if !visitedSlot[id] {
-				visitedSlot[id] = true
-				stack = append(stack, node{id: id, isSlot: true})
+			if es.visitedSlot[id] != g {
+				es.visitedSlot[id] = g
+				es.stack = append(es.stack, escapeNode{id: id, isSlot: true})
 			}
 		} else {
-			if !visitedPtr[id] {
-				visitedPtr[id] = true
-				stack = append(stack, node{id: id, isSlot: false})
+			if es.visitedPtr[id] != g {
+				es.visitedPtr[id] = g
+				es.stack = append(es.stack, escapeNode{id: id, isSlot: false})
 			}
 		}
 	}
 
-	for len(stack) > 0 {
-		cur := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
+	for len(es.stack) > 0 {
+		cur := es.stack[len(es.stack)-1]
+		es.stack = es.stack[:len(es.stack)-1]
 		if !cur.isSlot && returned[cur.id] {
 			return true
 		}
@@ -383,6 +405,18 @@ func valueEscapes(fn *mir.Func, root mir.ValueID, uses [][]mir.ValueID, returned
 				// Derived interior pointer or subslice: follow its uses transitively.
 				push(u, false)
 				continue
+			case mir.OpConvert:
+				// Pointer-to-pointer conversions (e.g. *T -> unsafe.Pointer -> *U)
+				// preserve pointer tracking without escaping unless converted to uintptr
+				// or passed to an escaping sink.
+				if uv.Type != 0 && int(uv.Type) < len(types) {
+					dk := types[uv.Type].Kind
+					if dk == hir.TypePointer || dk == hir.TypeUnsafePtr {
+						push(u, false)
+						continue
+					}
+				}
+				return true
 			case mir.OpSliceAppendSlice:
 				// append(dst, src..., mem) copies elements out of src (args[1]) without
 				// retaining src's backing array pointer. Only dst (args[0]) escapes if returned.
@@ -486,7 +520,12 @@ func builtinNoEscapeParamMask(sym string) uint64 {
 		"unicode/utf8.EncodeRune", "crypto/sha256.Sum256", "crypto/sha512.Sum512",
 		"crypto/md5.Sum", "crypto/sha1.Sum", "hash/crc32.ChecksumIEEE", "hash/crc32.Update":
 		return ^uint64(0)
-	case "strlen", "strnlen", "strcmp", "strncmp", "memcmp", "memchr", "memcpy", "memmove", "memset":
+	case "strlen", "strnlen", "strcmp", "strncmp", "memcmp", "memchr", "memcpy", "memmove", "memset",
+		"reflect.mapaccess", "reflect.mapaccess_faststr",
+		"reflect.mapdelete", "reflect.mapdelete_faststr",
+		"reflect.mapassign0", "reflect.mapassign_faststr0",
+		"reflect.mapassign", "reflect.mapassign_faststr",
+		"reflect.contentEscapes":
 		return ^uint64(0)
 	}
 	return 0

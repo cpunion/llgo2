@@ -53,7 +53,8 @@ type CompileRequest struct {
 // and persistent ActionID incremental caching.
 type BuildModuleRequest struct {
 	ModuleDir  string
-	EntryPkg   string // e.g. "." or "./cmd/app"
+	EntryPkg   string   // e.g. "." or "./cmd/app"
+	EntryFiles []string // Optional explicit .go files (e.g. `llgo2 build a.go b.go`)
 	GOROOT     string
 	Target     *target.Spec
 	Backend    backend.Backend
@@ -143,7 +144,53 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	if req.Backend == nil {
 		return nil, fmt.Errorf("driver: Backend is required")
 	}
+	entryPkg := req.EntryPkg
 	mod, err := ParseGoMod(req.ModuleDir)
+	if err != nil && os.IsNotExist(err) {
+		absDir, aerr := filepath.Abs(req.ModuleDir)
+		if aerr != nil {
+			absDir = req.ModuleDir
+		}
+		// Walk upward looking for enclosing go.mod.
+		cur := absDir
+		for {
+			if _, serr := os.Stat(filepath.Join(cur, "go.mod")); serr == nil {
+				if m, perr := ParseGoMod(cur); perr == nil {
+					mod = m
+					err = nil
+					if len(req.EntryFiles) == 0 && (entryPkg == "" || entryPkg == ".") {
+						if rel, rerr := filepath.Rel(cur, absDir); rerr == nil && rel != "" && rel != "." {
+							entryPkg = "./" + filepath.ToSlash(rel)
+						}
+					}
+					break
+				}
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
+		}
+		if err != nil {
+			// Ad-hoc directory or explicit .go file(s) outside any module (like GOROOT/test).
+			goVer := "go1.26"
+			if m := detectGOROOTMinor(req.GOROOT); m >= 20 {
+				goVer = fmt.Sprintf("go1.%d", m)
+			}
+			modPath := "command-line-arguments"
+			if detectAdHocPackageName(absDir, req.EntryFiles) == "main" {
+				modPath = "main"
+			}
+			mod = &ModuleInfo{
+				RootDir:   absDir,
+				Module:    modPath,
+				GoVersion: goVer,
+				Replaces:  make(map[string]string),
+			}
+			err = nil
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -160,8 +207,20 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	t0 := time.Now()
 	loader := NewLoader(mod, req.GOROOT, req.Target, req.Overlay)
 	loader.Exp = expStore
-	loader.ExtraPkgs = req.ExtraPkgs
-	pkgs, err := loader.LoadGraph(req.EntryPkg)
+	extraPkgs := make(map[string]*PackageFiles, len(req.ExtraPkgs)+1)
+	for k, v := range req.ExtraPkgs {
+		extraPkgs[k] = v
+	}
+	if len(req.EntryFiles) > 0 {
+		pf, ferr := loadExplicitFilesPackage(mod.Module, mod.GoVersion, req.ModuleDir, req.EntryFiles)
+		if ferr != nil {
+			return nil, ferr
+		}
+		extraPkgs[mod.Module] = pf
+		entryPkg = "."
+	}
+	loader.ExtraPkgs = extraPkgs
+	pkgs, err := loader.LoadGraph(entryPkg)
 	if err != nil {
 		return nil, err
 	}
@@ -972,15 +1031,13 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			if err := mir.Verify(mfn); err != nil {
 				return nil, fmt.Errorf("MIR verification failed for %s: %w", sym, err)
 			}
-			if optLevel > 0 {
-				pOpts := pass.DefaultOptions(optLevel)
-				pOpts.Pkg = reader.Pkg
-				if inlineIdx != nil {
-					pOpts.NoEscapeParamMask = inlineIdx.NoEscapeMask
-				}
-				if err := pass.RunFunc(mfn, reader.Pkg.Types, pOpts, nil); err != nil {
-					return nil, fmt.Errorf("MIR pass failed for %s: %w", sym, err)
-				}
+			pOpts := pass.DefaultOptions(optLevel)
+			pOpts.Pkg = reader.Pkg
+			if inlineIdx != nil {
+				pOpts.NoEscapeParamMask = inlineIdx.NoEscapeMask
+			}
+			if err := pass.RunFunc(mfn, reader.Pkg.Types, pOpts, nil); err != nil {
+				return nil, fmt.Errorf("MIR pass failed for %s: %w", sym, err)
 			}
 			unit.Funcs = append(unit.Funcs, mfn)
 			if synthMain && reader.Pkg.Name == "main" && goName == "main" {

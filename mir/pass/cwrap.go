@@ -48,7 +48,7 @@ func isCWrapCoalesceSafeOp(v *mir.Value) bool {
 		mir.OpAlloc, mir.OpGlobalAddr, mir.OpFieldAddr, mir.OpFieldExtract, mir.OpLoad, mir.OpStore,
 		mir.OpStringLen, mir.OpSliceCap,
 		mir.OpPackTuple, mir.OpExtractTuple,
-		mir.OpUnsafeAdd, mir.OpUnsafeData, mir.OpUnsafeSlice, mir.OpUnsafeString,
+		mir.OpUnsafeAdd, mir.OpUnsafeData,
 		mir.OpComplexMake, mir.OpComplexReal, mir.OpComplexImag:
 		return true
 	case mir.OpSliceIndex, mir.OpSliceElemAddr:

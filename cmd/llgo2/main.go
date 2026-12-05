@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/xgo-dev/llgo2/backend"
 	"github.com/xgo-dev/llgo2/backend/llvm"
@@ -30,12 +31,18 @@ func main() {
 	debugFlag := fs.Bool("g", false, "emit DWARF debug information")
 	namedTarget := fs.String("target", "", "named target profile (e.g. wasi, esp32c3, cortex-m4)")
 	backendFlag := fs.String("backend", "auto", "codegen backend: auto, llvm, tier0")
+	tagsFlag := fs.String("tags", "", "comma- or space-separated list of additional build tags")
+	_ = fs.String("gcflags", "", "accepted for go CLI compatibility")
+	_ = fs.String("ldflags", "", "accepted for go CLI compatibility")
+	_ = fs.Bool("trimpath", false, "accepted for go CLI compatibility")
+	var testC *bool
 	var testV *bool
 	var testShort *bool
 	var testRun *string
 	var testCount *int
 	var testParallel *int
 	if sub == "test" {
+		testC = fs.Bool("c", false, "compile the test binary but do not run it")
 		testV = fs.Bool("v", false, "verbose test output")
 		testShort = fs.Bool("short", false, "run shorter tests")
 		testRun = fs.String("run", "", "run only tests matching pattern")
@@ -53,6 +60,13 @@ func main() {
 	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, *namedTarget)
 	if err != nil {
 		fatal(err)
+	}
+	if *tagsFlag != "" {
+		for _, field := range strings.FieldsFunc(*tagsFlag, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' }) {
+			if field != "" {
+				spec.BuildTags = append(spec.BuildTags, field)
+			}
+		}
 	}
 	opt := parseOpt(*optFlag)
 	mode := router.Mode(*backendFlag)
@@ -89,14 +103,16 @@ func main() {
 			testArgs = append(testArgs, fs.Args()[1:]...)
 		}
 		res, err := driver.TestModule(driver.TestModuleRequest{
-			PkgDir:   srcArg,
-			GOROOT:   runtime.GOROOT(),
-			Target:   spec,
-			Backend:  be,
-			Opts:     backend.Options{OptLevel: opt, EmitObject: true, DebugInfo: *debugFlag},
-			CacheDir: cacheDir,
-			RuntimeC: rtPath,
-			Args:     testArgs,
+			PkgDir:      srcArg,
+			GOROOT:      runtime.GOROOT(),
+			Target:      spec,
+			Backend:     be,
+			Opts:        backend.Options{OptLevel: opt, EmitObject: true, DebugInfo: *debugFlag},
+			CacheDir:    cacheDir,
+			RuntimeC:    rtPath,
+			Args:        testArgs,
+			CompileOnly: testC != nil && *testC,
+			OutputPath:  *outPath,
 		})
 		if err != nil {
 			fatal(err)
@@ -107,9 +123,27 @@ func main() {
 		}
 		return
 	}
-	if st, err := os.Stat(srcArg); err == nil && st.IsDir() && sub != "ir" {
-		runModuleCmd(sub, srcArg, *outPath, spec, be, opt, *debugFlag, rtPath, fs.Args()[1:])
-		return
+	if sub != "ir" {
+		if st, err := os.Stat(srcArg); err == nil && st.IsDir() {
+			runModuleCmd(sub, srcArg, nil, *outPath, spec, be, opt, *debugFlag, rtPath, fs.Args()[1:])
+			return
+		}
+		if strings.HasSuffix(srcArg, ".go") {
+			var goFiles []string
+			var progArgs []string
+			args := fs.Args()
+			i := 0
+			for i < len(args) && strings.HasSuffix(args[i], ".go") {
+				goFiles = append(goFiles, args[i])
+				i++
+			}
+			if i < len(args) {
+				progArgs = args[i:]
+			}
+			dir := filepath.Dir(goFiles[0])
+			runModuleCmd(sub, dir, goFiles, *outPath, spec, be, opt, *debugFlag, rtPath, progArgs)
+			return
+		}
 	}
 
 	srcBytes, err := os.ReadFile(srcArg)
@@ -216,7 +250,7 @@ func resolveCacheDir() string {
 	return ""
 }
 
-func runModuleCmd(sub, dir, outPath string, spec *target.Spec, be backend.Backend, opt backend.OptLevel, debugInfo bool, rtPath string, progArgs []string) {
+func runModuleCmd(sub, dir string, goFiles []string, outPath string, spec *target.Spec, be backend.Backend, opt backend.OptLevel, debugInfo bool, rtPath string, progArgs []string) {
 	cacheDir := resolveCacheDir()
 	var binPath string
 	if sub == "run" {
@@ -235,6 +269,7 @@ func runModuleCmd(sub, dir, outPath string, spec *target.Spec, be backend.Backen
 	_, err := driver.BuildModule(driver.BuildModuleRequest{
 		ModuleDir:  dir,
 		EntryPkg:   ".",
+		EntryFiles: goFiles,
 		GOROOT:     runtime.GOROOT(),
 		Target:     spec,
 		Backend:    be,

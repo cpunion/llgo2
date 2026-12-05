@@ -48,6 +48,15 @@ func rtMapClear(m unsafe.Pointer)
 //go:linkname rtMapClone C.__llgo2_map_clone
 func rtMapClone(m unsafe.Pointer) unsafe.Pointer
 
+//go:linkname rtMapIterInit C.__llgo2_map_iter_init
+func rtMapIterInit(m unsafe.Pointer) unsafe.Pointer
+
+//go:linkname rtMapIterNextInt C.__llgo2_map_iter_next_int
+func rtMapIterNextInt(it, kOut, vOut unsafe.Pointer, valSize int64) bool
+
+//go:linkname rtMapIterNextStr C.__llgo2_map_iter_next_str
+func rtMapIterNextStr(it, kOut, vOut unsafe.Pointer, valSize int64) bool
+
 //go:linkname rtMemmove llvm.memmove
 func rtMemmove(dst, src unsafe.Pointer, size int64, isVolatile bool)
 
@@ -244,3 +253,60 @@ func rtSigIdlePush() int64
 
 //go:linkname rtSigIdleReached C.__llgo2_sig_idle_reached
 func rtSigIdleReached(gen int64) int32
+
+//go:linkname rtChanMake C.__llgo2_chan_make
+func rtChanMake(elemSize, cap, elemHasPtr int64) unsafe.Pointer
+
+//go:linkname rtChanLen C.__llgo2_chan_len
+func rtChanLen(ch unsafe.Pointer) int64
+
+//go:linkname rtChanCap C.__llgo2_chan_cap
+func rtChanCap(ch unsafe.Pointer) int64
+
+//go:linkname rtChanClose C.__llgo2_chan_close
+func rtChanClose(ch unsafe.Pointer)
+
+//go:linkname rtChanTrySendNB C.__llgo2_chan_try_send_nb
+func rtChanTrySendNB(ch, val unsafe.Pointer) bool
+
+//go:linkname rtChanTryRecvNB C.__llgo2_chan_try_recv_nb
+func rtChanTryRecvNB(ch, val unsafe.Pointer, ok *bool) bool
+
+//go:linkname rtChanTryRecvPoll C.__llgo2_chan_try_recv_poll
+func rtChanTryRecvPoll(ch, val unsafe.Pointer, ok *bool) bool
+
+//go:linkname rtPprofSetCPURate C.__llgo2_pprof_set_cpu_rate
+func rtPprofSetCPURate(hz int64)
+
+//go:linkname rtPprofReadCPU C.__llgo2_pprof_read_cpu
+func rtPprofReadCPU(outData *uint64, cap int64, outNRecs *int64, outEOF *int32) int64
+
+//go:linkname rtPprofSetLabel C.__llgo2_pprof_set_label
+func rtPprofSetLabel(p unsafe.Pointer)
+
+//go:linkname rtPprofGetLabel C.__llgo2_pprof_get_label
+func rtPprofGetLabel() unsafe.Pointer
+
+//go:linkname rtDlopen C.__llgo2_dlopen
+func rtDlopen(path *byte, pathLen int64, errBuf *byte, errCap int64, outErrLen *int64) unsafe.Pointer
+
+//go:linkname rtDlsym C.__llgo2_dlsym
+func rtDlsym(h unsafe.Pointer, name *byte, nameLen int64, errBuf *byte, errCap int64, outErrLen *int64) unsafe.Pointer
+
+//go:linkname rtSetPanicOnFault C.__llgo2_set_panic_on_fault
+func rtSetPanicOnFault(v int32) int32
+
+//go:linkname rtCleanupDequeue C.__llgo2_cleanup_dequeue
+func rtCleanupDequeue() unsafe.Pointer
+
+//go:linkname rtCleanupDone C.__llgo2_cleanup_done
+func rtCleanupDone()
+
+//go:linkname rtCleanupWaitEmpty C.__llgo2_cleanup_wait_empty
+func rtCleanupWaitEmpty()
+
+//go:linkname rtCallFV0 C.__llgo2_call_fv0
+func rtCallFV0(fv unsafe.Pointer)
+
+//go:linkname rtGCCycles C.__llgo2_gc_cycles
+func rtGCCycles() int64

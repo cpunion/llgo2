@@ -40,11 +40,19 @@ void __llgo2_panic_nil(void) { __builtin_trap(); }
 void __llgo2_panic_simd_imm(void) { __builtin_trap(); }
 void __llgo2_panic_div0(void) { __builtin_trap(); }
 void __llgo2_panic_bounds(int64_t idx, int64_t len) { (void)idx; (void)len; __builtin_trap(); }
+void __llgo2_panic_bounds_u(uint64_t idx, int64_t len) { (void)idx; (void)len; __builtin_trap(); }
+void __llgo2_panic_slice_bounds(int64_t lo, int64_t hi, int64_t maxc, int64_t lim, int64_t flags) {
+    (void)lo; (void)hi; (void)maxc; (void)lim; (void)flags; __builtin_trap();
+}
+uint8_t __llgo2_zerobase = 0;
+
+void __llgo2_panic_makeslice(int64_t len, int64_t cap) { (void)len; (void)cap; __builtin_trap(); }
 void __llgo2_panic_slice_to_array(int64_t slen, int64_t alen) { (void)slen; (void)alen; __builtin_trap(); }
 
-void* __llgo2_alloc(int64_t size) { return bump_alloc((uint32_t)size); }
+void* __llgo2_alloc(int64_t size) { return (size == 0) ? (void*)&__llgo2_zerobase : bump_alloc((uint32_t)size); }
 void* __llgo2_alloc_gc(int64_t size, int64_t ptrdata, uint64_t bitmap) {
     (void)ptrdata; (void)bitmap;
+    if (size == 0) return &__llgo2_zerobase;
     return bump_alloc((uint32_t)size);
 }
 void __llgo2_gc_register_global(void* addr, int64_t ptrdata, uint64_t bitmap) {
@@ -232,4 +240,29 @@ void __llgo2_chan_close(void* chp) {
         r->handoff_done = 1;
         rq_push(r);
     }
+}
+
+void __llgo2_unsafe_slice_check(void* ptr, int64_t len, int64_t elem_size, int64_t is_unsigned) {
+    if ((!is_unsigned && len < 0) || (!ptr && len != 0)) __builtin_trap();
+    (void)elem_size;
+}
+
+void __llgo2_unsafe_string_check(void* ptr, int64_t len, int64_t is_unsigned) {
+    if ((!is_unsigned && len < 0) || (!ptr && len != 0)) __builtin_trap();
+}
+
+void __llgo2_panic_wrap(void) {
+    __builtin_trap();
+}
+
+void __llgo2_panic_type_assert(const char* iface_name, const void* actual_rt_raw, const char* target_name,
+                               const char** req_names, const int64_t* req_lens, int64_t num_req) {
+    (void)iface_name; (void)actual_rt_raw; (void)target_name;
+    (void)req_names; (void)req_lens; (void)num_req;
+    __builtin_trap();
+}
+
+void __llgo2_recover_deferred(void* out, void* defer_rec_fp) {
+    (void)defer_rec_fp;
+    if (out) mem_zero(out, 16);
 }

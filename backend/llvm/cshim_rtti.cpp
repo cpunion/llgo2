@@ -172,6 +172,11 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
                 for (size_t i = 0; i < td.fields.size(); i++) {
                     if (i > 0) s += "; ";
                     s += td.fields[i].name;
+                    if (td.fields[i].type > 0 && td.fields[i].type < ul.types.size()) {
+                        std::string sig = typeDisplayName(td.fields[i].type, depth + 1);
+                        if (sig.rfind("func", 0) == 0) sig = sig.substr(4);
+                        s += sig;
+                    }
                 }
                 return s + " }";
             }
@@ -557,7 +562,17 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
                 typeMethodTids.push_back(p.second);
             }
         }
-        bool hasUncommon = !typeMethods.empty();
+        std::string typePkgPath;
+        if (hirKind == TypeUnsafePtr) {
+            typePkgPath = "unsafe";
+        } else if (isNamed && !isBasicNamed) {
+            std::string baseForPkg = cleanDispName;
+            if (!baseForPkg.empty() && baseForPkg[0] == '*') baseForPkg = baseForPkg.substr(1);
+            if (auto dot = baseForPkg.rfind('.'); dot != std::string::npos) {
+                typePkgPath = baseForPkg.substr(0, dot);
+            }
+        }
+        bool hasUncommon = !typeMethods.empty() || !typePkgPath.empty();
         uint8_t tflag = (hasUncommon ? (1u << 0) : 0u) |
                         (isNamed ? (1u << 2) : 0u) |
                         (isDirectIface ? (1u << 5) : 0u); // TFlagUncommon | TFlagNamed | TFlagDirectIface
@@ -662,11 +677,13 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
         std::vector<int32_t> uncommonMethodNameOffs;
         uint16_t uncommonXCount = 0;
         if (hasUncommon) {
-            std::string pp;
-            std::string baseForPkg = cleanDispName;
-            if (!baseForPkg.empty() && baseForPkg[0] == '*') baseForPkg = baseForPkg.substr(1);
-            if (auto dot = baseForPkg.rfind('.'); dot != std::string::npos) {
-                pp = baseForPkg.substr(0, dot);
+            std::string pp = typePkgPath;
+            if (pp.empty()) {
+                std::string baseForPkg = cleanDispName;
+                if (!baseForPkg.empty() && baseForPkg[0] == '*') baseForPkg = baseForPkg.substr(1);
+                if (auto dot = baseForPkg.rfind('.'); dot != std::string::npos) {
+                    pp = baseForPkg.substr(0, dot);
+                }
             }
             uncommonPkgOff = strOff + static_cast<int32_t>(abiNameVec.size());
             auto pb = encodeAbiNameBytes(pp, "", false, false);

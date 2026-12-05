@@ -43,6 +43,19 @@ type rtAbiMapType struct {
 	Elem unsafe.Pointer
 }
 
+type rtAbiChanType struct {
+	rtAbiType
+	Elem unsafe.Pointer
+	Dir  uintptr
+}
+
+type rtSelectCase struct {
+	dir int // 1=SelectSend, 2=SelectRecv, 3=SelectDefault
+	typ unsafe.Pointer
+	ch  unsafe.Pointer
+	val unsafe.Pointer
+}
+
 func rtTypeSize(t unsafe.Pointer) int64 {
 	if t == nil {
 		return 8
@@ -66,7 +79,10 @@ func reflectliteResolveTypeOff(rtype unsafe.Pointer, off int32) unsafe.Pointer {
 
 //go:linkname reflectliteChanlen internal/reflectlite.chanlen
 func reflectliteChanlen(p unsafe.Pointer) int {
-	return 0
+	if p == nil {
+		return 0
+	}
+	return int(rtChanLen(p))
 }
 
 //go:linkname reflectliteMaplen internal/reflectlite.maplen
@@ -472,25 +488,196 @@ func reflectMapclear(t, m unsafe.Pointer) {
 	rtMapClear(m)
 }
 
+type rtLinknameMapIter struct {
+	key  unsafe.Pointer
+	elem unsafe.Pointer
+	t    unsafe.Pointer
+	h    unsafe.Pointer
+	it   unsafe.Pointer
+}
+
+//go:linkname reflectMapiterinit reflect.mapiterinit
+func reflectMapiterinit(t, m, it unsafe.Pointer) {
+	if it == nil {
+		return
+	}
+	li := (*rtLinknameMapIter)(it)
+	li.key = nil
+	li.elem = nil
+	li.t = t
+	li.h = m
+	li.it = nil
+	if m == nil {
+		return
+	}
+	li.it = rtMapIterInit(m)
+	reflectMapiternext(it)
+}
+
+//go:linkname reflectMapiternext reflect.mapiternext
+func reflectMapiternext(it unsafe.Pointer) {
+	if it == nil {
+		return
+	}
+	li := (*rtLinknameMapIter)(it)
+	if li.it == nil || li.t == nil {
+		li.key = nil
+		li.elem = nil
+		return
+	}
+	mt := (*rtAbiMapType)(li.t)
+	keySz := rtTypeSize(mt.Key)
+	if keySz <= 0 {
+		keySz = 8
+	}
+	valSz := rtTypeSize(mt.Elem)
+	if valSz <= 0 {
+		valSz = 8
+	}
+	kbuf := rtAlloc(keySz, keySz, ^uint64(0))
+	vbuf := rtAlloc(valSz, valSz, ^uint64(0))
+	var ok bool
+	if rtMapKeyKind(mt.Key) != 0 {
+		if rtTypeKind(mt.Key) == 24 { // string
+			ok = rtMapIterNextStr(li.it, kbuf, vbuf, valSz)
+		} else {
+			var ks string
+			ok = rtMapIterNextStr(li.it, unsafe.Pointer(&ks), vbuf, valSz)
+			if ok && unsafe.StringData(ks) != nil {
+				n := int64(len(ks))
+				if n > keySz {
+					n = keySz
+				}
+				rtMemmove(kbuf, unsafe.Pointer(unsafe.StringData(ks)), n, false)
+			}
+		}
+	} else {
+		var kv int64
+		ok = rtMapIterNextInt(li.it, unsafe.Pointer(&kv), vbuf, valSz)
+		if ok {
+			rtMemmove(kbuf, unsafe.Pointer(&kv), keySz, false)
+		}
+	}
+	if !ok {
+		li.key = nil
+		li.elem = nil
+		return
+	}
+	li.key = kbuf
+	li.elem = vbuf
+}
+
 //go:linkname reflectMakechan reflect.makechan
-func reflectMakechan(t unsafe.Pointer, size int) unsafe.Pointer { return nil }
+func reflectMakechan(t unsafe.Pointer, size int) unsafe.Pointer {
+	ct := (*rtAbiChanType)(t)
+	elemSz := rtTypeSize(ct.Elem)
+	elemHasPtr := int64(0)
+	if ct.Elem != nil && (*rtAbiType)(ct.Elem).PtrBytes > 0 {
+		elemHasPtr = 1
+	}
+	return rtChanMake(elemSz, int64(size), elemHasPtr)
+}
 
 //go:linkname reflectChancap reflect.chancap
-func reflectChancap(ch unsafe.Pointer) int { return 0 }
+func reflectChancap(ch unsafe.Pointer) int {
+	if ch == nil {
+		return 0
+	}
+	return int(rtChanCap(ch))
+}
 
 //go:linkname reflectChanlen reflect.chanlen
-func reflectChanlen(ch unsafe.Pointer) int { return 0 }
+func reflectChanlen(ch unsafe.Pointer) int {
+	if ch == nil {
+		return 0
+	}
+	return int(rtChanLen(ch))
+}
 
 //go:linkname reflectChanclose reflect.chanclose
-func reflectChanclose(ch unsafe.Pointer) {}
+func reflectChanclose(ch unsafe.Pointer) {
+	rtChanClose(ch)
+}
 
 //go:linkname reflectChanrecv reflect.chanrecv
 func reflectChanrecv(ch unsafe.Pointer, nb bool, val unsafe.Pointer) (bool, bool) {
-	return false, false
+	var ok bool
+	if nb {
+		if ch == nil {
+			return false, false
+		}
+		if rtChanTryRecvPoll(ch, val, &ok) {
+			return true, ok
+		}
+		return false, false
+	}
+	for {
+		if ch != nil && rtChanTryRecvNB(ch, val, &ok) {
+			return true, ok
+		}
+		Gosched()
+		rtSleepNs(100000) // 100us backoff while blocked on reflect.Recv
+	}
 }
 
 //go:linkname reflectChansend0 reflect.chansend0
-func reflectChansend0(ch, val unsafe.Pointer, nb bool) bool { return false }
+func reflectChansend0(ch, val unsafe.Pointer, nb bool) bool {
+	if nb {
+		if ch == nil {
+			return false
+		}
+		return rtChanTrySendNB(ch, val)
+	}
+	for {
+		if ch != nil && rtChanTrySendNB(ch, val) {
+			return true
+		}
+		Gosched()
+		rtSleepNs(100000) // 100us backoff while blocked on reflect.Send
+	}
+}
 
 //go:linkname reflectRselect reflect.rselect
-func reflectRselect(cases []byte) (int, bool) { return 0, false }
+func reflectRselect(cases []rtSelectCase) (int, bool) {
+	n := len(cases)
+	defIdx := -1
+	for i := 0; i < n; i++ {
+		if cases[i].dir == 3 {
+			defIdx = i
+		}
+	}
+	for {
+		start := 0
+		if n > 1 {
+			start = int(runtimeRandn(uint32(n)))
+		}
+		for k := 0; k < n; k++ {
+			i := (start + k) % n
+			c := &cases[i]
+			switch c.dir {
+			case 1: // SelectSend
+				if c.ch != nil && rtChanTrySendNB(c.ch, c.val) {
+					return i, false
+				}
+			case 2: // SelectRecv
+				if c.ch != nil {
+					var ok bool
+					if defIdx >= 0 {
+						if rtChanTryRecvPoll(c.ch, c.val, &ok) {
+							return i, ok
+						}
+					} else {
+						if rtChanTryRecvNB(c.ch, c.val, &ok) {
+							return i, ok
+						}
+					}
+				}
+			}
+		}
+		if defIdx >= 0 {
+			return defIdx, false
+		}
+		Gosched()
+		rtSleepNs(100000)
+	}
+}

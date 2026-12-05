@@ -365,6 +365,8 @@ static void coro_unlink_and_free_locked(llgo2_coro* target) {
     coro_recycle_one(target);
 }
 
+void __llgo2_sched_ensure_bg(void);
+
 void __llgo2_coro_spawn(void* resume_fn, void* frame) {
     llgo2_coro* c = tls_coro_free;
     if (__builtin_expect(c != NULL, 1)) {
@@ -392,6 +394,21 @@ void __llgo2_coro_spawn(void* resume_fn, void* frame) {
     atomic_fetch_add_explicit(&g_total_coros, 1, memory_order_acq_rel);
 
     if (__builtin_expect(is_main, 0)) {
+        SCHED_LOCK();
+        rq_push_batch_locked(c, c, 1);
+        SCHED_UNLOCK();
+        return;
+    }
+
+    // Spawning from a non-coro thread (e.g. non-coro main, package init, or foreign thread):
+    // ensure background workers exist so the goroutine actually runs, and push directly to g_rq
+    // rather than stranding it in a non-worker thread's tls_lq.
+    if (__builtin_expect(tls_cur_coro == NULL, 0)) {
+#if LLGO2_HAS_PTHREAD
+        if (!g_multi_core && !atomic_load_explicit(&g_main_is_coro, memory_order_acquire)) {
+            __llgo2_sched_ensure_bg();
+        }
+#endif
         SCHED_LOCK();
         rq_push_batch_locked(c, c, 1);
         SCHED_UNLOCK();
@@ -1335,7 +1352,7 @@ void __llgo2_chan_close(void* chp) {
         panic_throw_cstr("close of closed channel");
     }
     ch->closed = true;
-    // Detach entire recvq in O(1) under ch->mu, then wake waiters in batch!
+    // Detach entire recvq and sendq in O(1) under ch->mu, then wake waiters in batch!
     llgo2_coro* waiters = ch->recvq_head;
     ch->recvq_head = ch->recvq_tail = NULL;
     for (llgo2_coro* r = waiters; r != NULL; r = r->next) {
@@ -1345,15 +1362,23 @@ void __llgo2_chan_close(void* chp) {
         if (r->recv_ok) *r->recv_ok = false;
         r->handoff_done = 1;
     }
+    llgo2_coro* senders = ch->sendq_head;
+    ch->sendq_head = ch->sendq_tail = NULL;
     chan_unlock(ch);
 
-    if (waiters) {
+    if (waiters || senders) {
         SCHED_LOCK();
         while (waiters) {
             llgo2_coro* next = waiters->next;
             waiters->next = NULL;
             rq_push_locked(waiters);
             waiters = next;
+        }
+        while (senders) {
+            llgo2_coro* next = senders->next;
+            senders->next = NULL;
+            rq_push_locked(senders);
+            senders = next;
         }
         SCHED_UNLOCK();
     }
@@ -1485,5 +1510,67 @@ bool __llgo2_chan_try_recv_nb(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
         select_wake_ch_if_needed(ch);
     }
     select_record_watch(tls_cur_coro, ch, 0);
+    return false;
+}
+
+// Pure non-blocking channel try-recv for reflect.Value.TryRecv (never sets select_recv_tag).
+bool __llgo2_chan_try_recv_poll(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
+    llgo2_chan* ch = (llgo2_chan*)chp;
+    if (!ch) return false;
+    chan_lock(ch);
+    if (ch->has_handoff) {
+        if (ch->elem_size > 0 && out_val_ptr && ch->handoff_buf) {
+            llgo2_chan_copy(out_val_ptr, ch->handoff_buf, ch->elem_size);
+        }
+        if (out_ok_ptr) *out_ok_ptr = true;
+        ch->has_handoff = false;
+        chan_unlock(ch);
+        return true;
+    }
+    if (ch->cap > 0 && ch->count > 0) {
+        if (ch->elem_size > 0 && out_val_ptr && ch->buf) {
+            llgo2_chan_copy(out_val_ptr, ch->buf + (size_t)(ch->head * ch->elem_size), ch->elem_size);
+        }
+        if (out_ok_ptr) *out_ok_ptr = true;
+        ch->head = (ch->head + 1) % ch->cap;
+        ch->count--;
+        llgo2_coro* wake_sender = NULL;
+        if (ch->sendq_head != NULL) {
+            wake_sender = wq_pop(&ch->sendq_head, &ch->sendq_tail);
+            if (ch->elem_size > 0 && ch->buf && wake_sender->send_src) {
+                llgo2_chan_copy(ch->buf + (size_t)(ch->tail * ch->elem_size), wake_sender->send_src, ch->elem_size);
+            }
+            ch->tail = (ch->tail + 1) % ch->cap;
+            ch->count++;
+            wake_sender->handoff_done = 1;
+        }
+        chan_unlock(ch);
+        if (wake_sender) {
+            coro_wake(wake_sender);
+        } else {
+            select_wake_ch_if_needed(ch);
+        }
+        return true;
+    }
+    if (ch->sendq_head != NULL) {
+        llgo2_coro* s = wq_pop(&ch->sendq_head, &ch->sendq_tail);
+        if (ch->elem_size > 0 && out_val_ptr && s->send_src) {
+            llgo2_chan_copy(out_val_ptr, s->send_src, ch->elem_size);
+        }
+        if (out_ok_ptr) *out_ok_ptr = true;
+        s->handoff_done = 1;
+        chan_unlock(ch);
+        coro_wake(s);
+        return true;
+    }
+    if (ch->closed) {
+        if (ch->elem_size > 0 && out_val_ptr) {
+            memset(out_val_ptr, 0, (size_t)ch->elem_size);
+        }
+        if (out_ok_ptr) *out_ok_ptr = false;
+        chan_unlock(ch);
+        return true;
+    }
+    chan_unlock(ch);
     return false;
 }

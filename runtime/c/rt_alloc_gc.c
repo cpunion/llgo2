@@ -34,6 +34,7 @@ typedef struct llgo2_coro {
     uint8_t            is_sync_waiter; // Stack-allocated self in __llgo2_coro_run_sync
     uint8_t            select_n;
     uint8_t            select_overflow;
+    uint8_t            panic_on_fault;
     llgo2_select_node  select_nodes[LLGO2_SELECT_MAX_WATCH];
 } llgo2_coro;
 
@@ -207,7 +208,8 @@ static void gc_flush_all_tls_buckets_locked(void) {
 }
 
 void* __llgo2_alloc_gc(int64_t size, int64_t ptrdata, uint64_t bitmap) {
-    if (size <= 0) size = 1;
+    if (size == 0) return &__llgo2_zerobase;
+    if (size < 0) size = 1;
     if (__builtin_expect(!g_gc_in_progress, 1)) {
         g_gc_alloc_since_gc += size;
         if (__builtin_expect(g_gc_alloc_since_gc >= g_gc_next_threshold, 0)) {
@@ -485,8 +487,13 @@ void __llgo2_set_finalizer(void* obj, void* fv) {
     GC_UNLOCK();
 }
 
+static _Atomic int32_t g_cleanup_worker_active = 0;
+
 uint64_t __llgo2_add_cleanup(void* obj, void* fv) {
     if (!obj || !fv) return 0;
+#if LLGO2_HAS_PTHREAD
+    atomic_store_explicit(&g_cleanup_worker_active, 1, memory_order_release);
+#endif
     GC_LOCK();
     if (g_fin_len == g_fin_cap) {
         int64_t nc = g_fin_cap == 0 ? 16 : g_fin_cap * 2;
@@ -509,6 +516,100 @@ void __llgo2_stop_cleanup(uint64_t id) {
         }
     }
     GC_UNLOCK();
+}
+
+// Async background cleanup queue (so runtime.AddCleanup never blocks GC collector).
+extern void __llgo2_entersyscall(void);
+extern void __llgo2_exitsyscall(void);
+#if LLGO2_HAS_PTHREAD
+static pthread_mutex_t g_cleanup_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_cleanup_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t  g_cleanup_empty_cv = PTHREAD_COND_INITIALIZER;
+#endif
+static void** g_cleanup_q = NULL;
+static int64_t g_cleanup_q_head = 0;
+static int64_t g_cleanup_q_tail = 0;
+static int64_t g_cleanup_q_cap = 0;
+static int32_t g_cleanup_in_flight = 0;
+
+static bool llgo2_cleanup_enqueue(void* fv) {
+    if (!fv || !atomic_load_explicit(&g_cleanup_worker_active, memory_order_acquire)) {
+        return false;
+    }
+#if LLGO2_HAS_PTHREAD
+    pthread_mutex_lock(&g_cleanup_mu);
+    int64_t count = g_cleanup_q_tail - g_cleanup_q_head;
+    if (count >= g_cleanup_q_cap) {
+        int64_t ncap = g_cleanup_q_cap == 0 ? 32 : g_cleanup_q_cap * 2;
+        void** nq = (void**)malloc((size_t)ncap * sizeof(void*));
+        if (nq) {
+            for (int64_t i = 0; i < count; i++) {
+                nq[i] = g_cleanup_q[(g_cleanup_q_head + i) % g_cleanup_q_cap];
+            }
+            free(g_cleanup_q);
+            g_cleanup_q = nq;
+            g_cleanup_q_head = 0;
+            g_cleanup_q_tail = count;
+            g_cleanup_q_cap = ncap;
+        }
+    }
+    if (g_cleanup_q && (g_cleanup_q_tail - g_cleanup_q_head) < g_cleanup_q_cap) {
+        g_cleanup_q[g_cleanup_q_tail % g_cleanup_q_cap] = fv;
+        g_cleanup_q_tail++;
+        pthread_cond_signal(&g_cleanup_cv);
+        pthread_mutex_unlock(&g_cleanup_mu);
+        return true;
+    }
+    pthread_mutex_unlock(&g_cleanup_mu);
+#endif
+    return false;
+}
+
+void* __llgo2_cleanup_dequeue(void) {
+#if LLGO2_HAS_PTHREAD
+    atomic_store_explicit(&g_cleanup_worker_active, 1, memory_order_release);
+    __llgo2_entersyscall();
+    pthread_mutex_lock(&g_cleanup_mu);
+    while (g_cleanup_q_head == g_cleanup_q_tail) {
+        pthread_cond_wait(&g_cleanup_cv, &g_cleanup_mu);
+    }
+    void* fv = g_cleanup_q[g_cleanup_q_head % g_cleanup_q_cap];
+    g_cleanup_q_head++;
+    g_cleanup_in_flight++;
+    pthread_mutex_unlock(&g_cleanup_mu);
+    __llgo2_exitsyscall();
+    return fv;
+#else
+    return NULL;
+#endif
+}
+
+void __llgo2_cleanup_done(void) {
+#if LLGO2_HAS_PTHREAD
+    pthread_mutex_lock(&g_cleanup_mu);
+    if (g_cleanup_in_flight > 0) g_cleanup_in_flight--;
+    if (g_cleanup_q_head == g_cleanup_q_tail && g_cleanup_in_flight == 0) {
+        pthread_cond_broadcast(&g_cleanup_empty_cv);
+    }
+    pthread_mutex_unlock(&g_cleanup_mu);
+#endif
+}
+
+void __llgo2_cleanup_wait_empty(void) {
+#if LLGO2_HAS_PTHREAD
+    if (!atomic_load_explicit(&g_cleanup_worker_active, memory_order_acquire)) return;
+    __llgo2_entersyscall();
+    pthread_mutex_lock(&g_cleanup_mu);
+    while (g_cleanup_q_head != g_cleanup_q_tail || g_cleanup_in_flight > 0) {
+        pthread_cond_wait(&g_cleanup_empty_cv, &g_cleanup_mu);
+    }
+    pthread_mutex_unlock(&g_cleanup_mu);
+    __llgo2_exitsyscall();
+#endif
+}
+
+void __llgo2_call_fv0(void* fv) {
+    llgo2_call_fv0(fv);
 }
 
 void __llgo2_gc_collect(void) {
@@ -604,6 +705,15 @@ void __llgo2_gc_collect(void) {
             gc_mark_ptr(&wl, g_finalizers[i].fv);
         }
     }
+#if LLGO2_HAS_PTHREAD
+    pthread_mutex_lock(&g_cleanup_mu);
+    for (int64_t i = g_cleanup_q_head; i < g_cleanup_q_tail; i++) {
+        if (g_cleanup_q[i % g_cleanup_q_cap]) {
+            gc_mark_ptr(&wl, g_cleanup_q[i % g_cleanup_q_cap]);
+        }
+    }
+    pthread_mutex_unlock(&g_cleanup_mu);
+#endif
 
     // 4. Drain worklist using exact ptrdata + bitmap on every heap object & coro frame!
     while (wl.len > 0) {
@@ -716,7 +826,14 @@ void __llgo2_gc_collect(void) {
     gc_hard_unlock();
 
     // 6. Execute ready finalizers/cleanups outside GC/scheduler locks.
+    // Cleanups (is_zero_arg) are dispatched asynchronously to the background cleanup
+    // worker goroutine so user cleanups never block the collecting goroutine.
+    bool enqueued_cleanup = false;
     for (int64_t i = 0; i < ready_len; i++) {
+        if (ready[i].is_zero_arg && llgo2_cleanup_enqueue(ready[i].fv)) {
+            enqueued_cleanup = true;
+            continue;
+        }
         if (ready[i].is_zero_arg) {
             llgo2_call_fv0(ready[i].fv);
         } else {
@@ -724,6 +841,31 @@ void __llgo2_gc_collect(void) {
         }
     }
     free(ready);
+#if LLGO2_HAS_PTHREAD
+    if (enqueued_cleanup) {
+        // Give the background cleanup worker a brief bounded window (20ms) to drain
+        // non-blocking cleanups before runtime.GC() returns, while never deadlocking
+        // if a cleanup blocks waiting on the goroutine that called runtime.GC().
+        __llgo2_entersyscall();
+        pthread_mutex_lock(&g_cleanup_mu);
+        if (g_cleanup_q_head != g_cleanup_q_tail || g_cleanup_in_flight > 0) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 20000000L; // 20ms
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec += 1;
+                ts.tv_nsec -= 1000000000L;
+            }
+            while (g_cleanup_q_head != g_cleanup_q_tail || g_cleanup_in_flight > 0) {
+                if (pthread_cond_timedwait(&g_cleanup_empty_cv, &g_cleanup_mu, &ts) == ETIMEDOUT) {
+                    break;
+                }
+            }
+        }
+        pthread_mutex_unlock(&g_cleanup_mu);
+        __llgo2_exitsyscall();
+    }
+#endif
 }
 
 int64_t __llgo2_gc_live_count(void) {

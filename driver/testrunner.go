@@ -16,14 +16,16 @@ import (
 
 // TestModuleRequest configures `llgo2 test` execution for a Go package directory.
 type TestModuleRequest struct {
-	PkgDir   string
-	GOROOT   string
-	Target   *target.Spec
-	Backend  backend.Backend
-	Opts     backend.Options
-	CacheDir string
-	RuntimeC string
-	Args     []string
+	PkgDir      string
+	GOROOT      string
+	Target      *target.Spec
+	Backend     backend.Backend
+	Opts        backend.Options
+	CacheDir    string
+	RuntimeC    string
+	Args        []string
+	CompileOnly bool
+	OutputPath  string
 }
 
 // TestResult holds the combined output and exit code of a `llgo2 test` run.
@@ -278,6 +280,17 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 	}
 
 	binPath := filepath.Join(tmpDir, "test.bin")
+	if req.CompileOnly {
+		if req.OutputPath != "" {
+			if abs, aerr := filepath.Abs(req.OutputPath); aerr == nil {
+				binPath = abs
+			} else {
+				binPath = req.OutputPath
+			}
+		} else {
+			binPath = filepath.Join(absPkgDir, filepath.Base(absPkgDir)+".test")
+		}
+	}
 	opts := req.Opts
 	opts.EmitObject = true
 	_, err = BuildModule(BuildModuleRequest{
@@ -294,6 +307,9 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 	})
 	if err != nil {
 		return nil, err
+	}
+	if req.CompileOnly {
+		return &TestResult{Tests: allTestNames}, nil
 	}
 
 	runArgs := req.Args

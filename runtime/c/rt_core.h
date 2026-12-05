@@ -23,6 +23,12 @@
 #if defined(__APPLE__) || defined(__linux__)
 #include <dlfcn.h>
 #include <execinfo.h>
+#include <sys/time.h>
+#ifdef __APPLE__
+#include <sys/ucontext.h>
+#else
+#include <ucontext.h>
+#endif
 #if defined(__x86_64__) || defined(__aarch64__)
 #define LLGO2_USE_DWARF_EH 1
 #include <unwind.h>
@@ -405,7 +411,9 @@ int64_t __llgo2_atomic_load64(int64_t* p) {
     return atomic_load((_Atomic int64_t*)p);
 }
 
-// Forward declarations for M4 Precise GoGC allocator.
+// Forward declarations for M4 Precise GoGC allocator and zero-size base address.
+extern uint8_t __llgo2_zerobase;
+#define g_llgo2_zerobase __llgo2_zerobase
 void* __llgo2_alloc_gc(int64_t size, int64_t ptrdata, uint64_t bitmap);
 
 // Zero-initialized heap allocation (delegates to M4 exact GoGC allocator).

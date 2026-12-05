@@ -328,7 +328,6 @@ func NewLoader(mod *ModuleInfo, goroot string, spec *target.Spec, overlay map[st
 	tags[spec.GOOS] = true
 	tags[spec.GOARCH] = true
 	tags["gc"] = true
-	tags["llgo"] = true
 	tags["llgo2"] = true
 	// ADR-04: Use real Plan 9 assembly (.s) on supported native architectures
 	// (amd64/arm64/386/arm) instead of purego/math_big_pure_go scalar fallbacks.
@@ -342,16 +341,29 @@ func NewLoader(mod *ModuleInfo, goroot string, spec *target.Spec, overlay map[st
 	for _, bt := range spec.BuildTags {
 		tags[bt] = true
 	}
+	gorootMinor := detectGOROOTMinor(goroot)
+	if gorootMinor >= 27 {
+		// Go 1.27 enables GOEXPERIMENT=jsonv2 in its baseline buildcfg.
+		tags["goexperiment.jsonv2"] = true
+	}
 	if goexp := os.Getenv("GOEXPERIMENT"); goexp != "" {
 		for _, tok := range strings.Split(goexp, ",") {
 			tok = strings.TrimSpace(tok)
-			if tok != "" && !strings.HasPrefix(tok, "no") {
+			if tok == "" {
+				continue
+			}
+			if strings.HasPrefix(tok, "no") {
+				delete(tags, "goexperiment."+strings.TrimPrefix(tok, "no"))
+			} else {
 				tags["goexperiment."+tok] = true
 			}
 		}
 	}
-	// Release tags go1.1..go1.N according to module GoVersion.
+	// Release tags go1.1..go1.N according to module GoVersion and GOROOT toolchain.
 	maxMinor := parseMinor(mod.GoVersion)
+	if gorootMinor > maxMinor {
+		maxMinor = gorootMinor
+	}
 	for m := 1; m <= maxMinor; m++ {
 		tags["go1."+strconv.Itoa(m)] = true
 	}
@@ -370,6 +382,104 @@ func NewLoader(mod *ModuleInfo, goroot string, spec *target.Spec, overlay map[st
 		Tags:    tags,
 		tagFP:   strings.Join(tagList, ","),
 	}
+}
+
+func detectAdHocPackageName(dir string, files []string) string {
+	for _, f := range files {
+		absFile := f
+		if !filepath.IsAbs(absFile) {
+			absFile = filepath.Join(dir, f)
+		}
+		if data, err := os.ReadFile(absFile); err == nil {
+			if ast, _ := frontend.ParseOnlyReader(absFile, strings.NewReader(string(data))); ast != nil && ast.PkgName != nil {
+				return ast.PkgName.Value
+			}
+		}
+	}
+	if len(files) == 0 && dir != "" {
+		if entries, err := os.ReadDir(dir); err == nil {
+			for _, ent := range entries {
+				name := ent.Name()
+				if ent.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+					continue
+				}
+				full := filepath.Join(dir, name)
+				if data, err := os.ReadFile(full); err == nil {
+					if ast, _ := frontend.ParseOnlyReader(full, strings.NewReader(string(data))); ast != nil && ast.PkgName != nil {
+						return ast.PkgName.Value
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func loadExplicitFilesPackage(impPath, goVer, dir string, files []string) (*PackageFiles, error) {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		absDir = dir
+	}
+	pf := &PackageFiles{
+		ImportPath: impPath,
+		Dir:        absDir,
+		GoVersion:  goVer,
+	}
+	impSet := make(map[string]bool)
+	for _, f := range files {
+		absFile, err := filepath.Abs(f)
+		if err != nil {
+			absFile = f
+		}
+		data, err := os.ReadFile(absFile)
+		if err != nil {
+			return nil, err
+		}
+		content := string(data)
+		pf.Sources = append(pf.Sources, frontend.SourceFile{Name: absFile, Src: content})
+		fileAST, _ := frontend.ParseOnlyReader(absFile, strings.NewReader(content))
+		if fileAST != nil {
+			for _, d := range fileAST.DeclList {
+				if id, ok := d.(*syntax.ImportDecl); ok && id.Path != nil {
+					p := strings.Trim(id.Path.Value, `"`)
+					if p == "C" {
+						pf.HasImportC = true
+					} else if p != "" && !impSet[p] {
+						impSet[p] = true
+						pf.Imports = append(pf.Imports, p)
+					}
+				}
+			}
+		}
+	}
+	sort.Strings(pf.Imports)
+	return pf, nil
+}
+
+func detectGOROOTMinor(goroot string) int {
+	if goroot == "" {
+		return 0
+	}
+	data, err := os.ReadFile(filepath.Join(goroot, "VERSION"))
+	if err != nil {
+		return 0
+	}
+	line := strings.TrimSpace(strings.SplitN(string(data), "\n", 2)[0])
+	if !strings.HasPrefix(line, "go1.") {
+		return 0
+	}
+	s := strings.TrimPrefix(line, "go1.")
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			s = s[:i]
+			break
+		}
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 func parseMinor(goVer string) int {
@@ -419,6 +529,21 @@ func (l *Loader) LoadGraph(entryRel string) ([]*PackageFiles, error) {
 		for _, dep := range pf.Imports {
 			if err := visit(dep); err != nil {
 				return err
+			}
+		}
+		// Plan 9 assembly in stdlib may jump directly into sibling runtime packages
+		// without a Go import statement (e.g. sync/atomic/asm.s -> internal/runtime/atomic
+		// -> internal/cpu.ARM64). Ensure those packages are present in the build graph.
+		if l.GOROOT != "" {
+			if impPath == "sync/atomic" {
+				if err := visit("internal/runtime/atomic"); err != nil {
+					return err
+				}
+			}
+			if impPath == "internal/runtime/atomic" {
+				if err := visit("internal/cpu"); err != nil {
+					return err
+				}
 			}
 		}
 		visiting[impPath] = false
@@ -510,6 +635,9 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 	}
 	if impPath == "internal/runtime/maps" {
 		return llgo2InternalRuntimeMapsPackage(l.stdGoVersion()), nil
+	}
+	if impPath == "plugin" && (l.Target.GOOS == "darwin" || l.Target.GOOS == "linux" || l.Target.GOOS == "freebsd") {
+		return llgo2PluginPackage(l.stdGoVersion()), nil
 	}
 	// ADR-07: Automatically enable goexperiment.simd when loading stdlib simd/* packages
 	// so user code importing "simd" or "simd/archsimd" works cleanly on Go 1.27+.

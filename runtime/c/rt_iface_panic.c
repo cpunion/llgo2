@@ -170,14 +170,21 @@ bool __llgo2_iface_eq(void* va, void* da, void* vb, void* db, int64_t a_empty, i
     if (!va || !vb) return false;
     const llgo2_rtype* ra = a_empty ? (const llgo2_rtype*)va : *(const llgo2_rtype* const*)va;
     const llgo2_rtype* rb = b_empty ? (const llgo2_rtype*)vb : *(const llgo2_rtype* const*)vb;
-    // Defensive unwrap in case an empty interface still holds a non-empty vtable pointer.
-    if (ra && !rtype_get_meta(ra)) {
-        const llgo2_rtype* maybe = *(const llgo2_rtype* const*)va;
-        if (maybe && rtype_get_meta(maybe)) ra = maybe;
+    // Defensive unwrap ONLY when ra is not a valid abi.Type (e.g. a vtable whose
+    // byte 23 is 0x00, top byte of a 64-bit code pointer, never a Go Kind 1..26).
+    if (ra && (ra->kind & 0x1f) == 0 && !rtype_get_meta(ra)) {
+        uintptr_t fw = *(const uintptr_t*)va;
+        if (fw >= 0x10000 && (fw & 7) == 0) {
+            const llgo2_rtype* maybe = (const llgo2_rtype*)fw;
+            if (rtype_get_meta(maybe)) ra = maybe;
+        }
     }
-    if (rb && !rtype_get_meta(rb)) {
-        const llgo2_rtype* maybe = *(const llgo2_rtype* const*)vb;
-        if (maybe && rtype_get_meta(maybe)) rb = maybe;
+    if (rb && (rb->kind & 0x1f) == 0 && !rtype_get_meta(rb)) {
+        uintptr_t fw = *(const uintptr_t*)vb;
+        if (fw >= 0x10000 && (fw & 7) == 0) {
+            const llgo2_rtype* maybe = (const llgo2_rtype*)fw;
+            if (rtype_get_meta(maybe)) rb = maybe;
+        }
     }
     if (!ra || !rb) return ra == rb;
     if (ra != rb) {
@@ -186,7 +193,14 @@ bool __llgo2_iface_eq(void* va, void* da, void* vb, void* db, int64_t a_empty, i
         }
     }
     if (!ra->eq_fv) {
-        panic_throw_runtime_error("runtime error: comparing uncomparable type");
+        const llgo2_rtype_meta* m = rtype_get_meta(ra);
+        char msg[256];
+        if (m && m->name && m->name_len > 0) {
+            snprintf(msg, sizeof(msg), "runtime error: comparing uncomparable type %.*s", (int)m->name_len, m->name);
+        } else {
+            snprintf(msg, sizeof(msg), "runtime error: comparing uncomparable type");
+        }
+        panic_throw_runtime_error(msg);
     }
     if ((ra->tflag & (1u << 5)) != 0) { // abi.TFlagDirectIface
         return da == db;
@@ -756,6 +770,7 @@ typedef struct llgo2_eh_catch_slot {
     struct llgo2_eh_catch_slot* prev;
     llgo2_eh_exception*         ex;
     int64_t                     active;
+    void*                       defer_fp;
 } llgo2_eh_catch_slot;
 
 typedef struct {
@@ -883,7 +898,7 @@ _Unwind_Reason_Code __llgo2_eh_personality(
     return _URC_CONTINUE_UNWIND;
 }
 
-void __llgo2_eh_enter_lpad(void* raw_slot, void* raw_ue) {
+void __llgo2_eh_enter_lpad(void* raw_slot, void* raw_ue, void* defer_fp) {
     llgo2_eh_catch_slot* s = (llgo2_eh_catch_slot*)raw_slot;
     llgo2_eh_exception* ex = (llgo2_eh_exception*)raw_ue;
     if (!s) return;
@@ -895,6 +910,49 @@ void __llgo2_eh_enter_lpad(void* raw_slot, void* raw_ue) {
         free(s->ex);
     }
     s->ex = ex;
+    s->defer_fp = defer_fp;
+}
+
+static bool llgo2_is_transparent_wrapper_pc(void* pc) {
+#if defined(__APPLE__) || defined(__linux__)
+    if (!pc) return false;
+    Dl_info info;
+    if (!dladdr(pc, &info) || !info.dli_sname) return false;
+    const char* name = info.dli_sname;
+    if (strstr(name, ".defer$") != NULL) return true;
+    if (strcmp(name, "__llgo2_coro_call_resume") == 0 || strcmp(name, "___llgo2_coro_call_resume") == 0 ||
+        strcmp(name, "__llgo2_coro_run_sync") == 0 || strcmp(name, "___llgo2_coro_run_sync") == 0) return true;
+    size_t n = strlen(name);
+    if (n >= 6 && strcmp(name + n - 6, "$thunk") == 0) return true;
+    if (n >= 6 && strcmp(name + n - 6, "$bound") == 0) return true;
+    if (n >= 6 && strcmp(name + n - 6, "$iface") == 0) return true;
+    return false;
+#else
+    (void)pc;
+    return false;
+#endif
+}
+
+static bool llgo2_is_coro_sync_trampoline(void* child_ret_pc, void* parent_ret_pc) {
+#if defined(__APPLE__) || defined(__linux__)
+    if (!child_ret_pc || !parent_ret_pc) return false;
+    Dl_info ci, pi;
+    if (!dladdr(child_ret_pc, &ci) || !ci.dli_sname) return false;
+    if (!dladdr(parent_ret_pc, &pi) || !pi.dli_sname) return false;
+    const char* cname = ci.dli_sname;
+    const char* pname = pi.dli_sname;
+    size_t cn = strlen(cname);
+    size_t pn = strlen(pname);
+    // Synchronous coroutine call: `foo` calls `foo$resume` directly.
+    if (cn > 7 && strcmp(cname + cn - 7, "$resume") == 0 && pn == cn - 7 && memcmp(cname, pname, pn) == 0) {
+        return true;
+    }
+    return false;
+#else
+    (void)child_ret_pc;
+    (void)parent_ret_pc;
+    return false;
+#endif
 }
 
 void __llgo2_eh_end_catch(void* raw_slot) {
@@ -1013,6 +1071,16 @@ void __llgo2_eh_coro_defer_push(void* coro_frame, void* fv) {
     CORO_DEFERS_UNLOCK();
 }
 
+void __llgo2_eh_foreign_defer_push(void* raw_target, void* fv) {
+    if (!raw_target || !fv) return;
+    uintptr_t p = (uintptr_t)raw_target;
+    if (p & 1) {
+        __llgo2_eh_coro_defer_push((void*)(p & ~(uintptr_t)1), fv);
+    } else {
+        __llgo2_eh_defer_push(raw_target, fv);
+    }
+}
+
 void* __llgo2_eh_coro_defer_pop(void* coro_frame) {
     if (!coro_frame) return NULL;
     void* fv = NULL;
@@ -1088,14 +1156,197 @@ void __llgo2_panic_finish(void* raw_frame) {
     __llgo2_eh_end_catch(raw_frame);
 }
 
-void __llgo2_recover(llgo2_iface* out) {
+static llgo2_string llgo2_c_rterr_Error(void* data) {
+    if (!data) {
+        llgo2_string empty = {NULL, 0};
+        return empty;
+    }
+    return *(const llgo2_string*)data;
+}
+
+static void llgo2_c_rterr_RuntimeError(void* data) {
+    (void)data;
+}
+
+static void panic_throw_c_runtime_error(const char* msg) {
+    static const llgo2_rmethod err_methods[2] = {
+        {"Error()(string)", 15, (void*)llgo2_c_rterr_Error, (void*)llgo2_c_rterr_Error},
+        {"RuntimeError()()", 16, (void*)llgo2_c_rterr_RuntimeError, (void*)llgo2_c_rterr_RuntimeError},
+    };
+    static const struct {
+        llgo2_rtype_meta meta;
+        llgo2_rtype      rt;
+    } err_rtype = {
+        {LLGO2_RTYPE_MAGIC, 0x5254455252ULL, "runtime.errorString", 19, err_methods, 2},
+        {16, 8, 0x52544552u, 4, 8, 8, 24, NULL, NULL, 0, 0},
+    };
+    llgo2_string* s = (llgo2_string*)__llgo2_alloc_gc(sizeof(llgo2_string), 8, 1);
+    size_t n = msg ? strlen(msg) : 0;
+    char* copy = (char*)__llgo2_alloc_gc((int64_t)n + 1, 0, 0);
+    if (n > 0) memcpy(copy, msg, n);
+    copy[n] = '\0';
+    s->data = copy;
+    s->len = (int64_t)n;
+    __llgo2_panic_throw((void*)&err_rtype.rt, s);
+}
+
+void __llgo2_panic_wrap(void) {
+#if defined(__APPLE__) || defined(__linux__)
+    void* ret = __builtin_return_address(0);
+    if (ret) {
+        Dl_info info;
+        if (dladdr((const char*)ret - 1, &info) && info.dli_sname) {
+            const char* name = info.dli_sname;
+            size_t n = strlen(name);
+            if (n > 6 && strcmp(name + n - 6, "$iface") == 0) {
+                size_t full_len = n - 6;
+                size_t last_dot = full_len;
+                for (size_t i = full_len; i > 0; i--) {
+                    if (name[i - 1] == '.') {
+                        last_dot = i - 1;
+                        break;
+                    }
+                }
+                const char* short_typ = name;
+                size_t short_len = full_len;
+                if (last_dot < full_len) {
+                    size_t prev_dot = 0;
+                    bool found_prev = false;
+                    for (size_t i = last_dot; i > 0; i--) {
+                        if (name[i - 1] == '.') {
+                            prev_dot = i - 1;
+                            found_prev = true;
+                            break;
+                        }
+                    }
+                    if (found_prev) {
+                        short_typ = name + prev_dot + 1;
+                        short_len = last_dot - (prev_dot + 1);
+                    } else {
+                        short_typ = name;
+                        short_len = last_dot;
+                    }
+                }
+                char buf[512];
+                snprintf(buf, sizeof(buf), "value method %.*s called using nil *%.*s pointer",
+                         (int)full_len, name, (int)short_len, short_typ);
+                panic_throw_c_runtime_error(buf);
+            }
+        }
+    }
+#endif
+    panic_throw_c_runtime_error("value method called using nil pointer");
+}
+
+void __llgo2_panic_type_assert(const char* iface_name, const void* actual_rt_raw, const char* target_name,
+                               const char** req_names, const int64_t* req_lens, int64_t num_req) {
+    const llgo2_rtype* rt = (const llgo2_rtype*)actual_rt_raw;
+    const char* iname = (iface_name && iface_name[0]) ? iface_name : "interface {}";
+    const char* tname = (target_name && target_name[0]) ? target_name : "interface {}";
+    char buf[512];
+    if (!rt) {
+        snprintf(buf, sizeof(buf), "interface conversion: %s is nil, not %s", iname, tname);
+        panic_throw_c_runtime_error(buf);
+    }
+    const llgo2_rtype_meta* meta = rtype_get_meta(rt);
+    const char* aname = (meta && meta->name && meta->name_len > 0) ? meta->name : "unknown";
+    if (num_req > 0 && req_names && req_lens) {
+        const char* missing = NULL;
+        int64_t missing_len = 0;
+        for (int64_t i = 0; i < num_req; i++) {
+            bool found = false;
+            if (meta) {
+                for (int64_t j = 0; j < meta->num_methods; j++) {
+                    if (meta->methods[j].name_len == req_lens[i] &&
+                        memcmp(meta->methods[j].name, req_names[i], (size_t)req_lens[i]) == 0) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (!found) {
+                missing = req_names[i];
+                missing_len = req_lens[i];
+                break;
+            }
+        }
+        char mshort[128] = "method";
+        if (missing && missing_len > 0) {
+            int64_t cut = missing_len;
+            for (int64_t k = 0; k < missing_len; k++) {
+                if (missing[k] == '(') { cut = k; break; }
+            }
+            int64_t start = 0;
+            for (int64_t k = 0; k < cut; k++) {
+                if (missing[k] == '.') start = k + 1;
+            }
+            int64_t mlen = cut - start;
+            if (mlen > (int64_t)sizeof(mshort) - 1) mlen = (int64_t)sizeof(mshort) - 1;
+            if (mlen > 0) {
+                memcpy(mshort, missing + start, (size_t)mlen);
+                mshort[mlen] = '\0';
+            }
+        }
+        snprintf(buf, sizeof(buf), "interface conversion: %s is not %s: missing method %s", aname, tname, mshort);
+        panic_throw_c_runtime_error(buf);
+    }
+    snprintf(buf, sizeof(buf), "interface conversion: %s is %s, not %s", iname, aname, tname);
+    panic_throw_c_runtime_error(buf);
+}
+
+void __llgo2_recover(llgo2_iface* out, void* caller_fp) {
     out->vtable = NULL;
     out->data = NULL;
     llgo2_eh_catch_slot* s = tls_eh_catch_top;
+    // Skip already-recovered catch slots so sequential panics inside deferred calls
+    // expose the enclosing unrecovered panic (Go test/recover1.go test6) while
+    // never looking past an active unrecovered inner panic (test7).
+    while (s && (!s->ex || s->ex->recovered)) {
+        s = s->prev;
+    }
     if (s && s->ex && !s->ex->recovered && !s->ex->is_goexit) {
+        if (s->defer_fp != NULL) {
+            if (!caller_fp) return;
+            // Walk past compiler-generated transparent forwarding wrappers
+            // (.defer$, $thunk, $bound, $iface, and synchronous coroutine trampolines)
+            // to check direct-defer caller identity.
+            void* fp = caller_fp;
+            void* self_pc = __builtin_return_address(0);
+            bool matched = false;
+            for (int depth = 0; depth < 256 && fp != NULL; depth++) {
+                void* parent_fp = ((void**)fp)[0];
+                if (parent_fp == s->defer_fp) {
+                    matched = true;
+                    break;
+                }
+                void* ret_pc = ((void**)fp)[1];
+                bool transparent = llgo2_is_transparent_wrapper_pc(ret_pc);
+                if (!transparent && depth <= 1 && llgo2_is_coro_sync_trampoline(self_pc, ret_pc)) {
+                    transparent = true;
+                }
+                if (!transparent) {
+                    break;
+                }
+                if (parent_fp <= fp) break;
+                fp = parent_fp;
+            }
+            if (!matched) return;
+        }
         s->ex->recovered = 1;
         *out = s->ex->val;
     }
+}
+
+void __llgo2_recover_deferred(llgo2_iface* out, void* defer_rec_fp) {
+    out->vtable = NULL;
+    out->data = NULL;
+    if (!defer_rec_fp) return;
+    // defer_rec$N runs as a deferred call of enclosing func F. Its parent FP is F's FP;
+    // `defer recover()` inside F can recover an outer panic ONLY if F itself is running
+    // as a direct deferred call of the panicking frame (Go test/recover1.go test5/test6).
+    void* enclosing_fp = ((void**)defer_rec_fp)[0];
+    if (!enclosing_fp) return;
+    __llgo2_recover(out, enclosing_fp);
 }
 
 #else // Fallback setjmp/longjmp unwinding (Wasm / Windows / non-DWARF targets)
@@ -1152,7 +1403,8 @@ void __llgo2_panic_finish(void* raw_frame) {
     }
 }
 
-void __llgo2_recover(llgo2_iface* out) {
+void __llgo2_recover(llgo2_iface* out, void* caller_fp) {
+    (void)caller_fp;
     out->vtable = NULL;
     out->data = NULL;
     llgo2_panic_frame* f = tls_panic_top;
@@ -1160,6 +1412,12 @@ void __llgo2_recover(llgo2_iface* out) {
         f->recovered = 1;
         *out = f->val;
     }
+}
+
+void __llgo2_recover_deferred(llgo2_iface* out, void* defer_rec_fp) {
+    (void)defer_rec_fp;
+    out->vtable = NULL;
+    out->data = NULL;
 }
 
 #endif

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/xgo-dev/llgo2/directive"
 	"github.com/xgo-dev/llgo2/frontend"
@@ -35,8 +36,9 @@ func BuildWithDepsAndAST(cp *frontend.CheckedPackage, deps map[string]*Package, 
 		deps:         deps,
 		depCPs:       depCPs,
 		pkg:          NewPackage(cp.Pkg.Path(), cp.Pkg.Name(), cp.GoVersion, cp.Target.Fingerprint()),
-		typeMap:      make(map[types2.Type]TypeID),
-		funcMap:      make(map[*types2.Func]FuncID),
+		typeMap:          make(map[types2.Type]TypeID),
+		scopedTypeMap:    make(map[string]TypeID),
+		funcMap:          make(map[*types2.Func]FuncID),
 		genericFuncs: make(map[*types2.Func]*syntax.FuncDecl),
 		genericCP:    make(map[*types2.Func]*frontend.CheckedPackage),
 		monoMap:      make(map[string]FuncID),
@@ -238,8 +240,12 @@ type builder struct {
 	deps         map[string]*Package
 	depCPs       map[string]*frontend.CheckedPackage
 	pkg          *Package
-	typeMap      map[types2.Type]TypeID
-	funcMap      map[*types2.Func]FuncID
+	typeMap          map[types2.Type]TypeID
+	scopedTypeMap    map[string]TypeID
+	curGenericScope  *types2.Scope
+	curGenericInstID int
+	genericInstSeq   int
+	funcMap          map[*types2.Func]FuncID
 	genericFuncs map[*types2.Func]*syntax.FuncDecl
 	genericCP    map[*types2.Func]*frontend.CheckedPackage
 	monoMap      map[string]FuncID
@@ -578,16 +584,145 @@ func (b *builder) recordExternalGlobal(v *types2.Var) StrID {
 	return symID
 }
 
+func (b *builder) isLocalInCurGeneric(obj *types2.TypeName) bool {
+	if b.curGenericScope == nil || obj == nil {
+		return false
+	}
+	for s := obj.Parent(); s != nil; s = s.Parent() {
+		if s == b.curGenericScope {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *builder) typeContainsLocalInCurGeneric(t types2.Type, vis map[types2.Type]bool) bool {
+	if t == nil || b.curGenericScope == nil {
+		return false
+	}
+	t = types2.Unalias(t)
+	if vis[t] {
+		return false
+	}
+	vis[t] = true
+	switch x := t.(type) {
+	case *types2.Named:
+		if b.isLocalInCurGeneric(x.Obj()) {
+			return true
+		}
+		if ta := x.TypeArgs(); ta != nil {
+			for i := 0; i < ta.Len(); i++ {
+				if b.typeContainsLocalInCurGeneric(ta.At(i), vis) {
+					return true
+				}
+			}
+		}
+		return false
+	case *types2.Pointer:
+		return b.typeContainsLocalInCurGeneric(x.Elem(), vis)
+	case *types2.Slice:
+		return b.typeContainsLocalInCurGeneric(x.Elem(), vis)
+	case *types2.Array:
+		return b.typeContainsLocalInCurGeneric(x.Elem(), vis)
+	case *types2.Map:
+		return b.typeContainsLocalInCurGeneric(x.Key(), vis) || b.typeContainsLocalInCurGeneric(x.Elem(), vis)
+	case *types2.Chan:
+		return b.typeContainsLocalInCurGeneric(x.Elem(), vis)
+	case *types2.Struct:
+		for i := 0; i < x.NumFields(); i++ {
+			if b.typeContainsLocalInCurGeneric(x.Field(i).Type(), vis) {
+				return true
+			}
+		}
+		return false
+	case *types2.Signature:
+		for i := 0; i < x.Params().Len(); i++ {
+			if b.typeContainsLocalInCurGeneric(x.Params().At(i).Type(), vis) {
+				return true
+			}
+		}
+		for i := 0; i < x.Results().Len(); i++ {
+			if b.typeContainsLocalInCurGeneric(x.Results().At(i).Type(), vis) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+func (b *builder) scopedTypeKey(t types2.Type, vis map[types2.Type]bool) string {
+	if t == nil {
+		return ""
+	}
+	t = types2.Unalias(t)
+	if named, ok := t.(*types2.Named); ok && named.Obj() != nil {
+		obj := named.Obj()
+		base := obj.Name()
+		if obj.Pkg() != nil && obj.Pkg().Path() != "" {
+			base = obj.Pkg().Path() + "." + base
+		} else if obj.Pkg() != nil && obj.Pkg().Name() != "" {
+			base = obj.Pkg().Name() + "." + base
+		}
+		if vis[named] {
+			return base
+		}
+		vis[named] = true
+		if ta := named.TypeArgs(); ta != nil && ta.Len() > 0 {
+			parts := make([]string, ta.Len())
+			for i := 0; i < ta.Len(); i++ {
+				parts[i] = b.scopedTypeKey(ta.At(i), vis)
+			}
+			base += "[" + strings.Join(parts, ",") + "]"
+		}
+		if obj.Pkg() != nil && obj.Parent() != obj.Pkg().Scope() {
+			pos := obj.Pos()
+			if b.isLocalInCurGeneric(obj) {
+				base = fmt.Sprintf("%s#$%d_%d_%d", base, pos.Line(), pos.Col(), b.curGenericInstID)
+			} else {
+				base = fmt.Sprintf("%s#$%d_%d", base, pos.Line(), pos.Col())
+			}
+		}
+		return base
+	}
+	switch x := t.(type) {
+	case *types2.Pointer:
+		return "*" + b.scopedTypeKey(x.Elem(), vis)
+	case *types2.Slice:
+		return "[]" + b.scopedTypeKey(x.Elem(), vis)
+	case *types2.Array:
+		return fmt.Sprintf("[%d]%s", x.Len(), b.scopedTypeKey(x.Elem(), vis))
+	case *types2.Map:
+		return "map[" + b.scopedTypeKey(x.Key(), vis) + "]" + b.scopedTypeKey(x.Elem(), vis)
+	case *types2.Chan:
+		return "chan " + b.scopedTypeKey(x.Elem(), vis)
+	}
+	return canonicalTypeKey(t)
+}
+
 func (b *builder) internType(t types2.Type) TypeID {
 	if t == nil {
 		return 0
 	}
 	t = types2.Unalias(t)
-	if id, ok := b.typeMap[t]; ok {
-		return id
+	useScoped := b.curGenericScope != nil && b.typeContainsLocalInCurGeneric(t, make(map[types2.Type]bool))
+	var scopedKey string
+	if useScoped {
+		scopedKey = b.scopedTypeKey(t, make(map[types2.Type]bool))
+		if id, ok := b.scopedTypeMap[scopedKey]; ok {
+			return id
+		}
+	} else {
+		if id, ok := b.typeMap[t]; ok {
+			return id
+		}
 	}
 	id := TypeID(len(b.pkg.Types))
-	b.typeMap[t] = id
+	if useScoped {
+		b.scopedTypeMap[scopedKey] = id
+	} else {
+		b.typeMap[t] = id
+	}
 	b.pkg.Types = append(b.pkg.Types, TypeDesc{})
 
 	lay := b.cp.Layout.Layout(t)
@@ -599,27 +734,31 @@ func (b *builder) internType(t types2.Type) TypeID {
 		CallConv:    b.cp.Meta.TypeCallConv(t),
 	}
 	if named, ok := types2.Unalias(t).(*types2.Named); ok && named.Obj() != nil {
-		baseName := named.Obj().Name()
-		if named.Obj().Pkg() != nil && named.Obj().Pkg().Path() != "" {
-			baseName = named.Obj().Pkg().Path() + "." + baseName
-		} else if named.Obj().Pkg() != nil && named.Obj().Pkg().Name() != "" {
-			baseName = named.Obj().Pkg().Name() + "." + baseName
-		}
-		if ta := named.TypeArgs(); ta != nil && ta.Len() > 0 {
-			baseName += "["
-			for i := 0; i < ta.Len(); i++ {
-				if i > 0 {
-					baseName += ","
-				}
-				baseName += canonicalTypeKey(ta.At(i))
+		if useScoped {
+			td.Name = b.pkg.Intern(scopedKey)
+		} else {
+			baseName := named.Obj().Name()
+			if named.Obj().Pkg() != nil && named.Obj().Pkg().Path() != "" {
+				baseName = named.Obj().Pkg().Path() + "." + baseName
+			} else if named.Obj().Pkg() != nil && named.Obj().Pkg().Name() != "" {
+				baseName = named.Obj().Pkg().Name() + "." + baseName
 			}
-			baseName += "]"
+			if ta := named.TypeArgs(); ta != nil && ta.Len() > 0 {
+				baseName += "["
+				for i := 0; i < ta.Len(); i++ {
+					if i > 0 {
+						baseName += ","
+					}
+					baseName += canonicalTypeKey(ta.At(i))
+				}
+				baseName += "]"
+			}
+			if named.Obj().Pkg() != nil && named.Obj().Parent() != named.Obj().Pkg().Scope() {
+				pos := named.Obj().Pos()
+				baseName = fmt.Sprintf("%s#$%d_%d", baseName, pos.Line(), pos.Col())
+			}
+			td.Name = b.pkg.Intern(baseName)
 		}
-		if named.Obj().Pkg() != nil && named.Obj().Parent() != named.Obj().Pkg().Scope() {
-			pos := named.Obj().Pos()
-			baseName = fmt.Sprintf("%s#$%d_%d", baseName, pos.Line(), pos.Col())
-		}
-		td.Name = b.pkg.Intern(baseName)
 	}
 	// Populate concrete/pointer method names for Go 1.27 abi.UncommonType so
 	// reflect.Type.Implements / errors.As work across packages.
@@ -645,6 +784,9 @@ func (b *builder) internType(t types2.Type) TypeID {
 					uniq := make([]*types2.Func, 0, len(ms))
 					for _, fn := range ms {
 						if fn != nil && !seen[fn.Name()] {
+							if fm := b.cp.Meta.FuncByObj[fn.Origin()]; fm != nil && fm.NoInterface {
+								continue
+							}
 							seen[fn.Name()] = true
 							uniq = append(uniq, fn)
 						}
@@ -980,7 +1122,7 @@ func (b *builder) buildPackageInit(varInits []varInitItem, initDecls []*syntax.F
 	for _, vi := range varInits {
 		if len(vi.multiVars) > 0 && vi.expr != nil {
 			line := uint32(vi.expr.Pos().Line())
-			rhsExpr := fb.lowerExpr(vi.expr)
+			rhsExpr := fb.lowerMultiValueRHS(vi.expr, line)
 			tmpIdx := int32(len(fb.body.Locals))
 			fb.body.Locals = append(fb.body.Locals, LocalVar{Name: fb.b.pkg.Intern(".gtuple"), Type: rhsExpr.Type})
 			stmts = append(stmts, Stmt{Kind: StmtAssign, LocalIdx: tmpIdx, Expr: rhsExpr, Line: line})
@@ -1111,4 +1253,9 @@ type funcBuilder struct {
 	rfRetValField     int32
 	rfRetTid          TypeID
 	rfOuterSig        *types2.Signature
+	rfNamedResultVars []*types2.Var
+	hasRfDeferLocal   bool
+	rfDeferLocalIdx   int32
+	hasRfDeferField   bool
+	rfDeferFrameField int32
 }

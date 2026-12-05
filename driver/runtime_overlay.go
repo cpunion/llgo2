@@ -19,6 +19,9 @@ var runtimeCgoOverlayFS embed.FS
 //go:embed overlays/internal_runtime_maps/*.go
 var internalRuntimeMapsOverlayFS embed.FS
 
+//go:embed overlays/plugin/*.go
+var pluginOverlayFS embed.FS
+
 // llgo2RuntimePackage returns llgo2's minimal Go "runtime" overlay package from
 // driver/overlays/runtime/*.go, replacing cmd/compile's tightly-coupled
 // GOROOT/src/runtime while allowing all other GOROOT stdlib packages
@@ -101,5 +104,22 @@ func llgo2InternalRuntimeMapsPackage(goVer string) *PackageFiles {
 			{Name: "<llgo2/internal/runtime/maps>/maps.go", Src: string(data)},
 		},
 		Imports: []string{"internal/abi", "unsafe"},
+	}
+}
+
+func llgo2PluginPackage(goVer string) *PackageFiles {
+	data, err := pluginOverlayFS.ReadFile("overlays/plugin/plugin.go")
+	if err != nil {
+		panic("driver: failed to read embedded plugin overlay: " + err.Error())
+	}
+	return &PackageFiles{
+		ImportPath: "plugin",
+		Dir:        "<llgo2/plugin>",
+		IsStd:      true,
+		GoVersion:  goVer,
+		Sources: []frontend.SourceFile{
+			{Name: "<llgo2/plugin>/plugin.go", Src: string(data)},
+		},
+		Imports: []string{"errors", "unsafe"},
 	}
 }

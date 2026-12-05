@@ -48,7 +48,7 @@ static inline uint8_t llgo2_ctrl_tag(uint64_t h) {
 }
 
 static inline char* map_arena_strdup(llgo2_map* m, const char* kptr, int64_t klen) {
-    size_t need = (size_t)klen + 1u;
+    size_t need = ((size_t)klen + 1u + 7u) & ~7u;
     llgo2_map_arena* a = m->key_arena;
     if (!a || a->used + need > a->cap) {
         size_t cap = need > 4096u ? need * 2u : 4096u;
@@ -122,6 +122,87 @@ static inline uint64_t hash_str(const char* p, int64_t n) {
 
 uint64_t __llgo2_hash_bytes(const char* p, int64_t n) {
     return hash_str(p, n);
+}
+
+static _Atomic uint64_t g_llgo2_nan_salt = 0x9e3779b97f4a7c15ULL;
+
+static inline uint64_t llgo2_next_nan_hash(void) {
+    uint64_t s = atomic_fetch_add_explicit(&g_llgo2_nan_salt, 0x9e3779b97f4a7c15ULL, memory_order_relaxed);
+    return llgo2_wymix(s, 0xbf58476d1ce4e5b9ULL);
+}
+
+uint64_t __llgo2_f32_key_hash(const void* key) {
+    float f = 0.0f;
+    memcpy(&f, key, sizeof(f));
+    if (f == 0.0f) return hash_i64(0);
+    if (isnan(f)) return llgo2_next_nan_hash();
+    uint32_t bits = 0;
+    memcpy(&bits, &f, sizeof(bits));
+    return hash_i64((int64_t)bits);
+}
+
+bool __llgo2_f32_key_eq(const void* a, const void* b) {
+    float fa = 0.0f, fb = 0.0f;
+    memcpy(&fa, a, sizeof(fa));
+    memcpy(&fb, b, sizeof(fb));
+    return fa == fb;
+}
+
+uint64_t __llgo2_f64_key_hash(const void* key) {
+    double f = 0.0;
+    memcpy(&f, key, sizeof(f));
+    if (f == 0.0) return hash_i64(0);
+    if (isnan(f)) return llgo2_next_nan_hash();
+    uint64_t bits = 0;
+    memcpy(&bits, &f, sizeof(bits));
+    return hash_i64((int64_t)bits);
+}
+
+bool __llgo2_f64_key_eq(const void* a, const void* b) {
+    double fa = 0.0, fb = 0.0;
+    memcpy(&fa, a, sizeof(fa));
+    memcpy(&fb, b, sizeof(fb));
+    return fa == fb;
+}
+
+uint64_t __llgo2_c64_key_hash(const void* key) {
+    float re = 0.0f, im = 0.0f;
+    memcpy(&re, key, sizeof(re));
+    memcpy(&im, (const char*)key + sizeof(re), sizeof(im));
+    if (isnan(re) || isnan(im)) return llgo2_next_nan_hash();
+    uint32_t rb = 0, ib = 0;
+    if (re != 0.0f) memcpy(&rb, &re, sizeof(rb));
+    if (im != 0.0f) memcpy(&ib, &im, sizeof(ib));
+    return llgo2_wymix(hash_i64((int64_t)rb), hash_i64((int64_t)ib));
+}
+
+bool __llgo2_c64_key_eq(const void* a, const void* b) {
+    float ar = 0.0f, ai = 0.0f, br = 0.0f, bi = 0.0f;
+    memcpy(&ar, a, sizeof(ar));
+    memcpy(&ai, (const char*)a + sizeof(ar), sizeof(ai));
+    memcpy(&br, b, sizeof(br));
+    memcpy(&bi, (const char*)b + sizeof(br), sizeof(bi));
+    return ar == br && ai == bi;
+}
+
+uint64_t __llgo2_c128_key_hash(const void* key) {
+    double re = 0.0, im = 0.0;
+    memcpy(&re, key, sizeof(re));
+    memcpy(&im, (const char*)key + sizeof(re), sizeof(im));
+    if (isnan(re) || isnan(im)) return llgo2_next_nan_hash();
+    uint64_t rb = 0, ib = 0;
+    if (re != 0.0) memcpy(&rb, &re, sizeof(rb));
+    if (im != 0.0) memcpy(&ib, &im, sizeof(ib));
+    return llgo2_wymix(hash_i64((int64_t)rb), hash_i64((int64_t)ib));
+}
+
+bool __llgo2_c128_key_eq(const void* a, const void* b) {
+    double ar = 0.0, ai = 0.0, br = 0.0, bi = 0.0;
+    memcpy(&ar, a, sizeof(ar));
+    memcpy(&ai, (const char*)a + sizeof(ar), sizeof(ai));
+    memcpy(&br, b, sizeof(br));
+    memcpy(&bi, (const char*)b + sizeof(br), sizeof(bi));
+    return ar == br && ai == bi;
 }
 
 static inline bool map_str_eq_fast(const char* a, const char* b, int64_t len) {
@@ -366,7 +447,11 @@ void* __llgo2_map_set_str(void* mp, const char* kptr, int64_t klen) {
 
 void* __llgo2_map_get_str(void* mp, const char* kptr, int64_t klen) {
     llgo2_map* m = (llgo2_map*)mp;
-    if (!m || m->len == 0) return NULL;
+    if (!m) return NULL;
+    if (m->len == 0) {
+        if (m->key_hash) (void)m->key_hash(kptr);
+        return NULL;
+    }
     uint64_t mask = (uint64_t)(m->cap - 1);
     llgo2_key_hash_fn kh = m->key_hash;
     llgo2_key_eq_fn keq = m->key_eq;
@@ -390,7 +475,11 @@ void* __llgo2_map_get_str(void* mp, const char* kptr, int64_t klen) {
 
 void __llgo2_map_del_str(void* mp, const char* kptr, int64_t klen) {
     llgo2_map* m = (llgo2_map*)mp;
-    if (!m || m->len == 0) return;
+    if (!m) return;
+    if (m->len == 0) {
+        if (m->key_hash) (void)m->key_hash(kptr);
+        return;
+    }
     uint64_t mask = (uint64_t)(m->cap - 1);
     llgo2_key_hash_fn kh = m->key_hash;
     llgo2_key_eq_fn keq = m->key_eq;

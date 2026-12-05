@@ -66,8 +66,12 @@ func ReadMemStats(m *MemStats) {
 	*m = MemStats{
 		Alloc:      totalBytes,
 		TotalAlloc: totalBytes,
+		HeapAlloc:  totalBytes,
+		HeapSys:    totalBytes,
+		Sys:        totalBytes,
 		Mallocs:    mallocs,
 		Frees:      frees,
+		NumGC:      uint32(rtGCCycles()),
 		EnableGC:   true,
 	}
 }
@@ -115,29 +119,162 @@ func BlockProfile(p []BlockProfileRecord) (n int, ok bool)             { return 
 func MutexProfile(p []BlockProfileRecord) (n int, ok bool)             { return 0, true }
 func SetBlockProfileRate(rate int)                                     {}
 func SetMutexProfileFraction(rate int) int                             { return 0 }
-func SetCPUProfileRate(hz int)                                         {}
-func CPUProfile() []byte                                               { return nil }
+func SetCPUProfileRate(hz int) {
+	rtPprofSetCPURate(int64(hz))
+}
+func CPUProfile() []byte { return nil }
 
-func StartTrace() error { return nil }
-func StopTrace()        {}
-func ReadTrace() []byte { return nil }
+var (
+	traceMu      unsafe.Pointer
+	traceOne     int
+	traceActive  bool
+	traceStopReq bool
+	traceStep    int
+	traceGen     uint64
+)
+
+func traceLock() {
+	for !rtAtomicCASPtr(&traceMu, nil, unsafe.Pointer(&traceOne)) {
+		Gosched()
+	}
+}
+
+func traceUnlock() {
+	rtAtomicStorePtr(&traceMu, nil)
+}
+
+func StartTrace() error {
+	traceLock()
+	if traceActive {
+		traceUnlock()
+		return errorString("tracing is already enabled")
+	}
+	traceActive = true
+	traceStopReq = false
+	traceStep = 0
+	traceGen++
+	traceUnlock()
+	return nil
+}
+
+func StopTrace() {
+	traceLock()
+	traceStopReq = true
+	traceUnlock()
+	// Wait briefly for reader goroutine to drain end-of-generation and exit.
+	for i := 0; i < 200; i++ {
+		traceLock()
+		done := !traceActive
+		traceUnlock()
+		if done {
+			return
+		}
+		Gosched()
+		rtSleepNs(500000) // 0.5ms
+	}
+}
+
+func ReadTrace() []byte {
+	for {
+		traceLock()
+		if !traceActive {
+			traceUnlock()
+			return nil
+		}
+		step := traceStep
+		gen := traceGen
+		stopping := traceStopReq
+		switch step {
+		case 0:
+			traceStep = 1
+			traceUnlock()
+			return []byte("go 1.25 trace\x00\x00\x00")
+		case 1:
+			traceStep = 2
+			traceUnlock()
+			// Minimal valid tracev2 EvEventBatch: [EvEventBatch=1, gen, m=0, ts=1, size=0].
+			g := byte(gen & 0x7f)
+			if g == 0 {
+				g = 1
+			}
+			return []byte{1, g, 0, 1, 0}
+		case 2:
+			if stopping {
+				traceStep = 3
+				traceUnlock()
+				// EvEndOfGeneration = 52
+				return []byte{52}
+			}
+			traceUnlock()
+			Gosched()
+			rtSleepNs(1000000) // 1ms
+		default:
+			traceActive = false
+			traceUnlock()
+			return nil
+		}
+	}
+}
 
 // Linkname bridges required by GOROOT runtime/debug, runtime/pprof, runtime/trace, testing.
 
+var (
+	dbgGCPercent    int32 = 100
+	dbgMaxStack     int   = 1 << 30
+	dbgMaxThreads   int   = 10000
+	dbgPanicOnFault bool  = false
+	dbgMemLimit     int64 = 1<<63 - 1
+)
+
 //go:linkname debugSetGCPercent runtime/debug.setGCPercent
-func debugSetGCPercent(in int32) int32 { return 100 }
+func debugSetGCPercent(in int32) int32 {
+	old := dbgGCPercent
+	dbgGCPercent = in
+	return old
+}
 
 //go:linkname debugSetMaxStack runtime/debug.setMaxStack
-func debugSetMaxStack(in int) int { return 1 << 30 }
+func debugSetMaxStack(in int) int {
+	old := dbgMaxStack
+	dbgMaxStack = in
+	return old
+}
 
 //go:linkname debugSetMaxThreads runtime/debug.setMaxThreads
-func debugSetMaxThreads(in int) int { return 10000 }
+func debugSetMaxThreads(in int) int {
+	old := dbgMaxThreads
+	dbgMaxThreads = in
+	return old
+}
 
 //go:linkname debugSetPanicOnFault runtime/debug.setPanicOnFault
-func debugSetPanicOnFault(new bool) bool { return false }
+func debugSetPanicOnFault(new bool) bool {
+	v := int32(0)
+	if new {
+		v = 1
+	}
+	return rtSetPanicOnFault(v) != 0
+}
 
 //go:linkname debugSetMemoryLimit runtime/debug.setMemoryLimit
-func debugSetMemoryLimit(in int64) int64 { return 1<<63 - 1 }
+func debugSetMemoryLimit(in int64) int64 {
+	old := dbgMemLimit
+	if in >= 0 {
+		dbgMemLimit = in
+	}
+	return old
+}
+
+//go:linkname debugWriteHeapDump runtime/debug.WriteHeapDump
+func debugWriteHeapDump(fd uintptr) {}
+
+//go:linkname cfileGetCovCounterList internal/coverage/cfile.getCovCounterList
+func cfileGetCovCounterList() []struct {
+	Counters *uint32
+	Len      uint64
+} {
+	return nil
+}
 
 //go:linkname debugFreeOSMemory runtime/debug.freeOSMemory
 func debugFreeOSMemory() {}
@@ -152,13 +289,32 @@ func debugReadGCStats(pauses *[]uint64) {}
 func pprofCyclesPerSecond() int64 { return 1000000000 }
 
 //go:linkname pprofReadProfile runtime/pprof.readProfile
-func pprofReadProfile() (data []uint64, tags []unsafe.Pointer, eof bool) { return nil, nil, true }
+func pprofReadProfile() (data []uint64, tags []unsafe.Pointer, eof bool) {
+	buf := make([]uint64, 4096)
+	for {
+		var nrecs int64
+		var isEOF int32
+		n := rtPprofReadCPU(&buf[0], int64(len(buf)), &nrecs, &isEOF)
+		if n > 0 || isEOF != 0 {
+			if nrecs > 0 {
+				tags = make([]unsafe.Pointer, nrecs)
+			}
+			return buf[:n], tags, isEOF != 0
+		}
+		Gosched()
+		rtSleepNs(10000000) // 10ms
+	}
+}
 
 //go:linkname pprofSetProfLabel runtime/pprof.runtime_setProfLabel
-func pprofSetProfLabel(labels unsafe.Pointer) {}
+func pprofSetProfLabel(labels unsafe.Pointer) {
+	rtPprofSetLabel(labels)
+}
 
 //go:linkname pprofGetProfLabel runtime/pprof.runtime_getProfLabel
-func pprofGetProfLabel() unsafe.Pointer { return nil }
+func pprofGetProfLabel() unsafe.Pointer {
+	return rtPprofGetLabel()
+}
 
 //go:linkname pprofGoroutineProfileWithLabels runtime/pprof.runtime_goroutineProfileWithLabels
 func pprofGoroutineProfileWithLabels(p []byte, labels []unsafe.Pointer) (n int, ok bool) {
@@ -207,22 +363,34 @@ func traceUserRegion(id, mode uint64, regionType string) {}
 func traceUserLog(id uint64, category, message string) {}
 
 //go:linkname traceReadTrace runtime/trace.runtime_readTrace
-func traceReadTrace() []byte { return nil }
+func traceReadTrace() []byte { return ReadTrace() }
 
 //go:linkname traceStartTrace runtime/trace.runtime_startTrace
-func traceStartTrace() error { return nil }
+func traceStartTrace() error { return StartTrace() }
 
 //go:linkname traceStopTrace runtime/trace.runtime_stopTrace
-func traceStopTrace() {}
+func traceStopTrace() { StopTrace() }
 
 //go:linkname debugSetTraceback runtime/debug.SetTraceback
 func debugSetTraceback(level string) {}
 
 //go:linkname traceAdvance runtime.traceAdvance
-func traceAdvance(stopTrace bool) {}
+func traceAdvance(stopTrace bool) {
+	if stopTrace {
+		StopTrace()
+		return
+	}
+	// Rotate generation for FlightRecorder WriteTo().
+	traceLock()
+	if traceActive && traceStep == 2 {
+		traceGen++
+		traceStep = 1
+	}
+	traceUnlock()
+}
 
 //go:linkname traceClockNow runtime.traceClockNow
-func traceClockNow() int64 { return 0 }
+func traceClockNow() int64 { return rtNanotime() }
 
 //go:linkname pprofGoroutineProfileWithLabels2 runtime.pprof_goroutineProfileWithLabels
 func pprofGoroutineProfileWithLabels2(p []byte, labels []unsafe.Pointer) (n int, ok bool) {
@@ -269,7 +437,7 @@ type PanicNilError struct {
 	_ [0]*PanicNilError
 }
 
-func (*PanicNilError) Error() string { return "panic called with nil argument" }
+func (*PanicNilError) Error() string { return "runtime error: panic called with nil argument" }
 func (*PanicNilError) RuntimeError() {}
 
 //go:linkname syncSemacquire sync.runtime_Semacquire
@@ -280,5 +448,6 @@ func syncSemacquire(s *uint32) {
 //go:linkname syncTestBlockCleanup sync_test.runtime_blockUntilEmptyCleanupQueue
 func syncTestBlockCleanup(timeout int64) bool {
 	GC()
+	rtCleanupWaitEmpty()
 	return true
 }
