@@ -174,3 +174,11 @@ All ADR-01 through ADR-08 decisions are now approved; proceeding to execute M19�
   - 全量 `net/http` + `encoding/json` 基准二进制 **0 个 `setjmp`/`longjmp` 符号**；
   - `http-json-200`: P=1 **`7.926 ms`**（较 Wave 2 的 `9.707 ms` 再降 18%），P=4 **`9.299 ms`**。
 - **Gate**: Go 1.20 零依赖门禁 + 全量 M0–M20 `./backend/llvm ./cmd/llgo2`（68.491s）全绿通过。**M20 100% Complete!**
+
+### 2026-12-05 — 讨论与决议：原生 GOROOT `testing` 复用 & ADR-09 零开销 C/CGo 调用
+- **原生 `testing` 复用**: 移除 `driver/overlays/testing/`，完全切回未修改 GOROOT `testing` + `testing/internal/testdeps`，补齐 DWARF EH 版 `runtime.Goexit()`，并按 Go 原生规范重写 `driver/testrunner.go`（分离内部测试包与外部 `_test` 包、保留 `.s` 汇编与 `testdata/`）。
+- **ADR-09 决议（已批准）**:
+  - 区分三类正交语义：`#cgo noescape`（仅逃逸分析，保留 Tier 1）、`#cgo nocallback`（解锁区域合并，保留 Tier 1）、`//llgo:nonblocking` + 纯计算 libc 白名单（Tier 0，0 指令直调）。
+  - Tier 1 默认采用 64B 独立缓存行 Per-M TLS 状态字（内联 `store 1` / `store 0 + cbnz slow`，零函数调用、零原子 RMW）+ `sysmon` 10ms 延迟 Detach-M 防止阻塞 C 调用饿死 goroutine，并由 `mir/pass/cwrap.go` 合并块内连续 C 调用为单对 enter/exit。
+  - `import "C"` 去掉 `_cgo_frame` 结构体打包与 `_cgo_runtime_cgocall` 跳板，改为原生 C ABI 直调（兼顾 Go 1.28 `cgobindings` 无 `CC` 模式）。
+  - 增加指令级反汇编测试门禁，保证 Tier 0 零额外指令、Tier 1 零原子 RMW、连续调用成功合并。

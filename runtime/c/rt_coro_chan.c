@@ -489,6 +489,12 @@ static _Atomic bool g_bg_workers_started = false;
 
 void __llgo2_sched_ensure_bg(void);
 
+// Weak fallback for Tier-0/Wasm; overridden by LLVM DWARF-EH landingpad wrapper on native.
+__attribute__((weak))
+int32_t __llgo2_coro_call_resume(int32_t (*resume_fn)(void*), void* frame) {
+    return resume_fn(frame);
+}
+
 void __llgo2_coro_run_sync(void* resume_fn, void* frame) {
     if (!resume_fn) return;
     llgo2_resume_fn fn = (llgo2_resume_fn)resume_fn;
@@ -535,7 +541,7 @@ void __llgo2_coro_run_sync(void* resume_fn, void* frame) {
                     other->select_overflow = 0;
 
                     tls_cur_coro = other;
-                    int32_t ost = other->resume(other->frame);
+                    int32_t ost = __llgo2_coro_call_resume(other->resume, other->frame);
                     tls_cur_coro = prev;
 
                     atomic_store_explicit(&other->running, 0u, memory_order_seq_cst);
@@ -627,7 +633,7 @@ static inline void worker_exec_coro(llgo2_coro* c, bool is_bg_worker) {
     c->select_overflow = 0;
 
     tls_cur_coro = c;
-    int32_t status = c->resume(c->frame);
+    int32_t status = __llgo2_coro_call_resume(c->resume, c->frame);
     tls_cur_coro = NULL;
 
     atomic_store_explicit(&c->running, 0u, memory_order_seq_cst);

@@ -71,6 +71,18 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 			return Expr{Kind: ExprGlobal, Type: tid, ExtSym: fb.b.pkg.Intern(sym), Line: line}
 		}
 		if fn, ok := fb.objOf(x).(*types2.Func); ok {
+			if inst, isInst := fb.b.cp.Info.Instances[x]; isInst {
+				origFn := fn.Origin()
+				if fd, isGen := fb.b.genericFuncs[origFn]; isGen {
+					targs := make([]types2.Type, inst.TypeArgs.Len())
+					for ti := 0; ti < inst.TypeArgs.Len(); ti++ {
+						targs[ti] = fb.resolveType(inst.TypeArgs.At(ti))
+					}
+					monoFID := fb.b.instantiateGenericFunc(origFn, fd, targs)
+					thunkFID := fb.b.getOrCreateLocalFuncValueThunk(monoFID)
+					return Expr{Kind: ExprClosure, Type: tid, FuncRef: thunkFID, Line: line}
+				}
+			}
 			thunkFID := fb.b.getOrCreateFuncValueThunk(fn)
 			return Expr{Kind: ExprClosure, Type: tid, FuncRef: thunkFID, Line: line}
 		}
@@ -131,6 +143,18 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 				return Expr{Kind: ExprGlobal, Type: tid, ExtSym: symID, Line: line}
 			}
 			if fn, ok := obj.(*types2.Func); ok {
+				if inst, isInst := fb.b.cp.Info.Instances[x.Sel]; isInst {
+					origFn := fn.Origin()
+					if fd, isGen := fb.b.genericFuncs[origFn]; isGen {
+						targs := make([]types2.Type, inst.TypeArgs.Len())
+						for ti := 0; ti < inst.TypeArgs.Len(); ti++ {
+							targs[ti] = fb.resolveType(inst.TypeArgs.At(ti))
+						}
+						monoFID := fb.b.instantiateGenericFunc(origFn, fd, targs)
+						thunkFID := fb.b.getOrCreateLocalFuncValueThunk(monoFID)
+						return Expr{Kind: ExprClosure, Type: tid, FuncRef: thunkFID, Line: line}
+					}
+				}
 				thunkFID := fb.b.getOrCreateFuncValueThunk(fn)
 				return Expr{Kind: ExprClosure, Type: tid, FuncRef: thunkFID, Line: line}
 			}

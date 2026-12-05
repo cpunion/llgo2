@@ -571,6 +571,7 @@ typedef struct {
     struct _Unwind_Exception ue;
     llgo2_iface              val;
     int                      recovered;
+    int                      is_goexit;
 } llgo2_eh_exception;
 
 typedef struct llgo2_eh_catch_slot {
@@ -883,6 +884,28 @@ void __llgo2_panic_throw(void* vtable, void* data) {
     llgo2_panic_abort(vtable, data);
 }
 
+void __llgo2_goexit(void) {
+    llgo2_eh_exception* ex = (llgo2_eh_exception*)calloc(1, sizeof(llgo2_eh_exception));
+    if (!ex) abort();
+    ex->ue.exception_class = LLGO2_EH_CLASS;
+    ex->ue.exception_cleanup = llgo2_eh_cleanup;
+    ex->is_goexit = 1;
+    _Unwind_RaiseException(&ex->ue);
+    // Uncaught on main goroutine: wait or exit cleanly.
+    free(ex);
+    exit(0);
+}
+
+void __llgo2_eh_coro_handle_exit(void* raw_ue) {
+    llgo2_eh_exception* ex = (llgo2_eh_exception*)raw_ue;
+    if (!ex) return;
+    if (ex->is_goexit) {
+        free(ex);
+        return;
+    }
+    llgo2_panic_abort(ex->val.vtable, ex->val.data);
+}
+
 void __llgo2_panic_finish(void* raw_frame) {
     __llgo2_eh_end_catch(raw_frame);
 }
@@ -891,13 +914,21 @@ void __llgo2_recover(llgo2_iface* out) {
     out->vtable = NULL;
     out->data = NULL;
     llgo2_eh_catch_slot* s = tls_eh_catch_top;
-    if (s && s->ex && !s->ex->recovered) {
+    if (s && s->ex && !s->ex->recovered && !s->ex->is_goexit) {
         s->ex->recovered = 1;
         *out = s->ex->val;
     }
 }
 
 #else // Fallback setjmp/longjmp unwinding (Wasm / Windows / non-DWARF targets)
+
+void __llgo2_goexit(void) {
+    panic_throw_cstr("runtime.Goexit");
+}
+
+void __llgo2_eh_coro_handle_exit(void* raw_ue) {
+    (void)raw_ue;
+}
 
 void __llgo2_panic_throw(void* vtable, void* data) {
     while (tls_panic_top && tls_panic_top->panicking && !tls_panic_top->in_defer_drain) {

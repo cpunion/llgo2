@@ -896,6 +896,40 @@ void emit_module_epilogue(llgo2_session* sess,
         auto* voidTy = llvm::Type::getVoidTy(sess->ctx);
         auto* i32Ty = llvm::Type::getInt32Ty(sess->ctx);
         auto* ptrTy = llvm::PointerType::getUnqual(sess->ctx);
+
+        // Emit DWARF-EH goroutine resume trampoline so runtime.Goexit() cleanly
+        // unwinds all defers and terminates only the calling goroutine (e.g. t.Skip/t.Fatal).
+        bool use_dwarf_eh = !ul.is_wasm &&
+            ((sess->triple.find("apple") != std::string::npos ||
+              sess->triple.find("darwin") != std::string::npos ||
+              sess->triple.find("macos") != std::string::npos ||
+              sess->triple.find("linux") != std::string::npos) &&
+             (sess->triple.find("aarch64") != std::string::npos ||
+              sess->triple.find("arm64") != std::string::npos ||
+              sess->triple.find("x86_64") != std::string::npos));
+        if (use_dwarf_eh && !mod.getFunction("__llgo2_coro_call_resume")) {
+            auto* trampTy = llvm::FunctionType::get(i32Ty, {ptrTy, ptrTy}, false);
+            auto* trampFn = llvm::Function::Create(
+                trampTy, llvm::GlobalValue::ExternalLinkage, "__llgo2_coro_call_resume", &mod);
+            trampFn->setPersonalityFn(ul.getOrDeclareRuntime("__llgo2_eh_personality"));
+            trampFn->setUWTableKind(llvm::UWTableKind::Async);
+            auto* tEntry = llvm::BasicBlock::Create(sess->ctx, "entry", trampFn);
+            auto* tOk = llvm::BasicBlock::Create(sess->ctx, "ok", trampFn);
+            auto* tLpad = llvm::BasicBlock::Create(sess->ctx, "lpad", trampFn);
+            llvm::IRBuilder<> tb(tEntry);
+            auto* resumeFT = llvm::FunctionType::get(i32Ty, {ptrTy}, false);
+            auto* res = tb.CreateInvoke(resumeFT, trampFn->getArg(0), tOk, tLpad, {trampFn->getArg(1)});
+            tb.SetInsertPoint(tOk);
+            tb.CreateRet(res);
+            tb.SetInsertPoint(tLpad);
+            auto* lpTy = llvm::StructType::get(sess->ctx, {ptrTy, i32Ty});
+            auto* lp = tb.CreateLandingPad(lpTy, 1);
+            lp->addClause(llvm::ConstantPointerNull::get(ptrTy));
+            llvm::Value* exPtr = tb.CreateExtractValue(lp, {0});
+            tb.CreateCall(ul.getOrDeclareRuntime("__llgo2_eh_coro_handle_exit"), {exPtr});
+            tb.CreateRet(llvm::ConstantInt::get(i32Ty, 0));
+        }
+
         auto* mainTy = llvm::FunctionType::get(i32Ty, {i32Ty, ptrTy}, false);
         auto* cMain = llvm::Function::Create(mainTy, llvm::Function::ExternalLinkage, "main", &mod);
         auto* entryBB = llvm::BasicBlock::Create(sess->ctx, "entry", cMain);

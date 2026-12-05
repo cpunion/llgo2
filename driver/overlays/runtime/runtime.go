@@ -13,7 +13,7 @@ func Gosched() {
 	rtGosched()
 }
 
-func Goexit() { panic("runtime.Goexit") }
+func Goexit() { rtGoexit() }
 
 func GOMAXPROCS(n int) int {
 	if n < 1 {

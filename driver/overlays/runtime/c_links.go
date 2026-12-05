@@ -82,7 +82,10 @@ func rtProcUnpin()
 func rtSemaRelease(addr *uint32)
 
 //go:linkname rtGosched C.__llgo2_gosched
-func rtGosched() int32
+func rtGosched()
+
+//go:linkname rtGoexit C.__llgo2_goexit
+func rtGoexit() int32
 
 //go:linkname rtSchedEnsureBG C.__llgo2_sched_ensure_bg
 func rtSchedEnsureBG()

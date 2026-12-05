@@ -315,8 +315,9 @@ type Loader struct {
 	Mod     *ModuleInfo
 	GOROOT  string
 	Target  *target.Spec
-	Overlay map[string]string // Optional absolute-path -> source override
-	Tags    map[string]bool
+	Overlay   map[string]string        // Optional absolute-path -> source override
+	ExtraPkgs map[string]*PackageFiles // Optional import-path -> prebuilt package override
+	Tags      map[string]bool
 	Exp     *exportcache.Store // Optional scan & API cache
 	tagFP   string
 }
@@ -472,6 +473,9 @@ func (l *Loader) resolveDir(impPath string) (dir string, isStd bool, err error) 
 }
 
 func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
+	if pf, ok := l.ExtraPkgs[impPath]; ok {
+		return pf, nil
+	}
 	if impPath == "runtime" {
 		return llgo2RuntimePackage(l.Target, l.Mod.GoVersion), nil
 	}
@@ -480,9 +484,6 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 	}
 	if impPath == "internal/runtime/maps" {
 		return llgo2InternalRuntimeMapsPackage(l.stdGoVersion()), nil
-	}
-	if impPath == "testing" {
-		return llgo2TestingPackage(l.Mod.GoVersion), nil
 	}
 	dir, isStd, err := l.resolveDir(impPath)
 	if err != nil {

@@ -1,13 +1,10 @@
 package driver
 
 import (
-	"embed"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 
@@ -16,39 +13,6 @@ import (
 	"github.com/xgo-dev/llgo2/internal/gofront/syntax"
 	"github.com/xgo-dev/llgo2/target"
 )
-
-//go:embed overlays/testing/*.go
-var testingOverlayFS embed.FS
-
-func llgo2TestingPackage(goVer string) *PackageFiles {
-	entries, err := fs.ReadDir(testingOverlayFS, "overlays/testing")
-	if err != nil {
-		panic("driver: failed to read embedded testing overlay: " + err.Error())
-	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-	var sources []frontend.SourceFile
-	for _, ent := range entries {
-		if ent.IsDir() {
-			continue
-		}
-		data, err := testingOverlayFS.ReadFile("overlays/testing/" + ent.Name())
-		if err != nil {
-			panic("driver: failed to read testing overlay file " + ent.Name() + ": " + err.Error())
-		}
-		sources = append(sources, frontend.SourceFile{
-			Name: "<llgo2/testing>/" + ent.Name(),
-			Src:  string(data),
-		})
-	}
-	return &PackageFiles{
-		ImportPath: "testing",
-		Dir:        "<llgo2/testing>",
-		IsStd:      true,
-		GoVersion:  goVer,
-		Sources:    sources,
-		Imports:    []string{"fmt", "os", "strings", "time"},
-	}
-}
 
 // TestModuleRequest configures `llgo2 test` execution for a Go package directory.
 type TestModuleRequest struct {
@@ -69,18 +33,29 @@ type TestResult struct {
 	ExitCode int
 }
 
-var pkgDeclRe = regexp.MustCompile(`(?m)^package\s+[A-Za-z_][A-Za-z0-9_]*`)
+type discoveredTests struct {
+	pkgName    string
+	tests      []string
+	benchmarks []string
+	hasMain    bool
+}
 
-// TestModule discovers `*_test.go` tests in req.PkgDir, synthesizes a native
-// test runner binary, compiles it with BuildModule, executes it, and returns
-// the results.
+// TestModule discovers internal (`package foo`) and external (`package foo_test`)
+// `*_test.go` tests in req.PkgDir, synthesizes a Go-compatible testmain invoking
+// unmodified GOROOT `testing.MainStart(testdeps.TestDeps{}, ...)`, compiles it
+// with BuildModule (preserving Plan 9 .s files and export_test.go hooks), runs
+// it with working directory req.PkgDir, and returns the combined results.
 func TestModule(req TestModuleRequest) (*TestResult, error) {
 	if req.Backend == nil {
 		return nil, fmt.Errorf("driver: Backend is required")
 	}
-	entries, err := os.ReadDir(req.PkgDir)
+	absPkgDir, err := filepath.Abs(req.PkgDir)
 	if err != nil {
-		return nil, fmt.Errorf("driver: read test dir %s: %w", req.PkgDir, err)
+		return nil, err
+	}
+	entries, err := os.ReadDir(absPkgDir)
+	if err != nil {
+		return nil, fmt.Errorf("driver: read test dir %s: %w", absPkgDir, err)
 	}
 
 	tmpDir, err := os.MkdirTemp("", "llgo2-test-*")
@@ -89,77 +64,215 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 	}
 	defer os.RemoveAll(tmpDir)
 
-	workDir := filepath.Join(tmpDir, "pkg")
-	if err := os.MkdirAll(workDir, 0o755); err != nil {
-		return nil, err
+	// Determine canonical import path, module root, and Go version for absPkgDir.
+	impPath, isStd, modInfo := resolveTestPackageIdentity(absPkgDir, req.GOROOT)
+	goVer := modInfo.GoVersion
+	if isStd {
+		goVer = "go1.27"
 	}
 
-	// Copy go.mod (or synthesize one if the target directory is a standalone package).
-	goModSrc := filepath.Join(req.PkgDir, "go.mod")
-	if data, err := os.ReadFile(goModSrc); err == nil {
-		_ = os.WriteFile(filepath.Join(workDir, "go.mod"), data, 0o644)
-	} else {
-		_ = os.WriteFile(filepath.Join(workDir, "go.mod"), []byte("module llgo2test\n\ngo 1.27\n"), 0o644)
-	}
+	filterLoader := NewLoader(modInfo, req.GOROOT, req.Target, nil)
 
-	filterLoader := NewLoader(&ModuleInfo{RootDir: workDir}, req.GOROOT, req.Target, nil)
+	var prodSources []frontend.SourceFile
+	var intTestSources []frontend.SourceFile
+	var extTestSources []frontend.SourceFile
+	var asmFiles []frontend.SourceFile
+	var prodPkgName string
+	var extPkgName string
 
-	var testNames []string
+	var intTests, extTests []string
+	var intBenches, extBenches []string
+	hasIntTestMain := false
+	hasExtTestMain := false
+
 	for _, ent := range entries {
 		name := ent.Name()
-		if ent.IsDir() || !strings.HasSuffix(name, ".go") {
+		if ent.IsDir() {
 			continue
 		}
-		if strings.HasSuffix(name, "_test.go") {
+		fullPath := filepath.Join(absPkgDir, name)
+		if strings.HasSuffix(name, ".s") {
+			if !filterLoader.matchFilenameOSArch(name) {
+				continue
+			}
+			raw, rerr := os.ReadFile(fullPath)
+			if rerr != nil {
+				return nil, rerr
+			}
+			src := string(raw)
+			if !filterLoader.matchBuildConstraint(src) {
+				continue
+			}
+			asmFiles = append(asmFiles, frontend.SourceFile{Name: fullPath, Src: src})
+			continue
+		}
+		if !strings.HasSuffix(name, ".go") {
+			continue
+		}
+		isTestFile := strings.HasSuffix(name, "_test.go")
+		if isTestFile {
 			if !filterLoader.matchFilenameOSArch(strings.TrimSuffix(name, "_test.go") + ".go") {
 				continue
 			}
 		} else if !filterLoader.matchFilenameOSArch(name) {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(req.PkgDir, name))
-		if err != nil {
-			return nil, err
+		raw, rerr := os.ReadFile(fullPath)
+		if rerr != nil {
+			return nil, rerr
 		}
 		src := string(raw)
 		if !filterLoader.matchBuildConstraint(src) {
 			continue
 		}
-		if strings.HasSuffix(name, "_test.go") {
-			discovered, err := discoverTestFuncs(name, src)
-			if err != nil {
-				return nil, fmt.Errorf("driver: parse test file %s: %w", name, err)
+		if !isTestFile {
+			if prodPkgName == "" {
+				if pn := parsePkgName(fullPath, src); pn != "" {
+					prodPkgName = pn
+				}
 			}
-			testNames = append(testNames, discovered...)
-		}
-		rewritten := pkgDeclRe.ReplaceAllString(src, "package main")
-		dstName := name
-		if strings.HasSuffix(dstName, "_test.go") {
-			dstName = strings.TrimSuffix(dstName, "_test.go") + "_llgo2test.go"
-		}
-		if err := os.WriteFile(filepath.Join(workDir, dstName), []byte(rewritten), 0o644); err != nil {
-			return nil, err
-		}
-	}
-	// Copy non-Go data files (e.g. //go:embed fixtures) in the directory.
-	for _, ent := range entries {
-		name := ent.Name()
-		if ent.IsDir() || strings.HasSuffix(name, ".go") || name == "go.mod" || name == "go.sum" {
+			prodSources = append(prodSources, frontend.SourceFile{Name: fullPath, Src: src})
 			continue
 		}
-		if raw, err := os.ReadFile(filepath.Join(req.PkgDir, name)); err == nil {
-			_ = os.WriteFile(filepath.Join(workDir, name), raw, 0o644)
+		dt, derr := discoverTestsInFile(fullPath, src)
+		if derr != nil {
+			return nil, fmt.Errorf("driver: parse test file %s: %w", name, derr)
+		}
+		if strings.HasSuffix(dt.pkgName, "_test") && dt.pkgName != prodPkgName {
+			extPkgName = dt.pkgName
+			extTestSources = append(extTestSources, frontend.SourceFile{Name: fullPath, Src: src})
+			extTests = append(extTests, dt.tests...)
+			extBenches = append(extBenches, dt.benchmarks...)
+			if dt.hasMain {
+				hasExtTestMain = true
+			}
+		} else {
+			if prodPkgName == "" {
+				prodPkgName = dt.pkgName
+			}
+			intTestSources = append(intTestSources, frontend.SourceFile{Name: fullPath, Src: src})
+			intTests = append(intTests, dt.tests...)
+			intBenches = append(intBenches, dt.benchmarks...)
+			if dt.hasMain {
+				hasIntTestMain = true
+			}
 		}
 	}
 
-	sort.Strings(testNames)
-	var mainSrc strings.Builder
-	mainSrc.WriteString("package main\n\nimport \"testing\"\n\nfunc main() {\n\ttesting.RunTests([]testing.InternalTest{\n")
-	for _, tn := range testNames {
-		fmt.Fprintf(&mainSrc, "\t\t{Name: %q, F: %s},\n", tn, tn)
+	sort.Strings(intTests)
+	sort.Strings(extTests)
+	sort.Strings(intBenches)
+	sort.Strings(extBenches)
+
+	allTestNames := make([]string, 0, len(intTests)+len(extTests))
+	allTestNames = append(allTestNames, intTests...)
+	allTestNames = append(allTestNames, extTests...)
+
+	// Build ExtraPkgs: augmented internal package (prod + internal _test.go + .s)
+	// and optional external _test package.
+	extraPkgs := make(map[string]*PackageFiles)
+	augSources := make([]frontend.SourceFile, 0, len(prodSources)+len(intTestSources))
+	augSources = append(augSources, prodSources...)
+	augSources = append(augSources, intTestSources...)
+	if prodPkgName == "main" {
+		// Rename package main -> llgo2undertest so testmain can import it cleanly.
+		for i := range augSources {
+			augSources[i].Src = rewritePackageDecl(augSources[i].Src, "llgo2undertest")
+		}
 	}
-	mainSrc.WriteString("\t})\n}\n")
-	if err := os.WriteFile(filepath.Join(workDir, "zz_llgo2_testmain_gen.go"), []byte(mainSrc.String()), 0o644); err != nil {
+	if len(augSources) > 0 {
+		augImps, augHasC := collectImportsFromSources(augSources)
+		extraPkgs[impPath] = &PackageFiles{
+			ImportPath: impPath,
+			Dir:        absPkgDir,
+			IsStd:      isStd,
+			GoVersion:  goVer,
+			Sources:    augSources,
+			AsmFiles:   asmFiles,
+			Imports:    augImps,
+			HasImportC: augHasC,
+		}
+	}
+
+	extImpPath := impPath + "_test"
+	if len(extTestSources) > 0 {
+		_ = extPkgName
+		extImps, extHasC := collectImportsFromSources(extTestSources)
+		extraPkgs[extImpPath] = &PackageFiles{
+			ImportPath: extImpPath,
+			Dir:        absPkgDir,
+			IsStd:      isStd,
+			GoVersion:  goVer,
+			Sources:    extTestSources,
+			Imports:    extImps,
+			HasImportC: extHasC,
+		}
+	}
+
+	// Synthesize Go-standard testmain invoking unmodified GOROOT testing.MainStart.
+	workDir := filepath.Join(tmpDir, "testmain")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		return nil, err
+	}
+	var goModBuf strings.Builder
+	fmt.Fprintf(&goModBuf, "module llgo2_testmain\n\ngo %s\n", strings.TrimPrefix(goVer, "go"))
+	if !isStd && modInfo.Module != "" && modInfo.RootDir != "" {
+		fmt.Fprintf(&goModBuf, "\nreplace %s => %s\n", modInfo.Module, modInfo.RootDir)
+	}
+	for oldMod, newDir := range modInfo.Replaces {
+		fmt.Fprintf(&goModBuf, "replace %s => %s\n", oldMod, newDir)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "go.mod"), []byte(goModBuf.String()), 0o644); err != nil {
+		return nil, err
+	}
+
+	needIntPkg := len(intTests) > 0 || len(intBenches) > 0 || hasIntTestMain
+	needExtPkg := len(extTests) > 0 || len(extBenches) > 0 || hasExtTestMain
+
+	var mainSrc strings.Builder
+	mainSrc.WriteString("package main\n\nimport (\n")
+	mainSrc.WriteString("\t\"os\"\n")
+	mainSrc.WriteString("\t\"testing\"\n")
+	mainSrc.WriteString("\t\"testing/internal/testdeps\"\n")
+	if needIntPkg {
+		fmt.Fprintf(&mainSrc, "\t_testpkg %q\n", impPath)
+	} else if len(augSources) > 0 {
+		fmt.Fprintf(&mainSrc, "\t_ %q\n", impPath)
+	}
+	if needExtPkg {
+		fmt.Fprintf(&mainSrc, "\t_extpkg %q\n", extImpPath)
+	} else if len(extTestSources) > 0 {
+		fmt.Fprintf(&mainSrc, "\t_ %q\n", extImpPath)
+	}
+	mainSrc.WriteString(")\n\n")
+	mainSrc.WriteString("var tests = []testing.InternalTest{\n")
+	for _, tn := range intTests {
+		fmt.Fprintf(&mainSrc, "\t{Name: %q, F: _testpkg.%s},\n", tn, tn)
+	}
+	for _, tn := range extTests {
+		fmt.Fprintf(&mainSrc, "\t{Name: %q, F: _extpkg.%s},\n", tn, tn)
+	}
+	mainSrc.WriteString("}\n\n")
+	mainSrc.WriteString("var benchmarks = []testing.InternalBenchmark{\n")
+	for _, bn := range intBenches {
+		fmt.Fprintf(&mainSrc, "\t{Name: %q, F: _testpkg.%s},\n", bn, bn)
+	}
+	for _, bn := range extBenches {
+		fmt.Fprintf(&mainSrc, "\t{Name: %q, F: _extpkg.%s},\n", bn, bn)
+	}
+	mainSrc.WriteString("}\n\n")
+	mainSrc.WriteString("func main() {\n")
+	mainSrc.WriteString("\tm := testing.MainStart(testdeps.TestDeps{}, tests, benchmarks, nil, nil)\n")
+	if hasIntTestMain {
+		mainSrc.WriteString("\t_testpkg.TestMain(m)\n\tos.Exit(0)\n")
+	} else if hasExtTestMain {
+		mainSrc.WriteString("\t_extpkg.TestMain(m)\n\tos.Exit(0)\n")
+	} else {
+		mainSrc.WriteString("\tos.Exit(m.Run())\n")
+	}
+	mainSrc.WriteString("}\n")
+
+	if err := os.WriteFile(filepath.Join(workDir, "main.go"), []byte(mainSrc.String()), 0o644); err != nil {
 		return nil, err
 	}
 
@@ -174,6 +287,7 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 		Backend:    req.Backend,
 		Opts:       opts,
 		CacheDir:   req.CacheDir,
+		ExtraPkgs:  extraPkgs,
 		RuntimeC:   req.RuntimeC,
 		OutputPath: binPath,
 	})
@@ -186,9 +300,10 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 		runArgs = []string{"-test.v"}
 	}
 	cmd := exec.Command(binPath, runArgs...)
+	cmd.Dir = absPkgDir
 	out, runErr := cmd.CombinedOutput()
 	res := &TestResult{
-		Tests:  testNames,
+		Tests:  allTestNames,
 		Output: string(out),
 	}
 	if runErr != nil {
@@ -201,24 +316,133 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 	return res, nil
 }
 
-func discoverTestFuncs(filename, src string) ([]string, error) {
+func resolveTestPackageIdentity(absPkgDir, goroot string) (impPath string, isStd bool, modInfo *ModuleInfo) {
+	if goroot != "" {
+		stdSrc := filepath.Clean(filepath.Join(goroot, "src"))
+		if rel, err := filepath.Rel(stdSrc, absPkgDir); err == nil && !strings.HasPrefix(rel, "..") && rel != "." {
+			return filepath.ToSlash(rel), true, &ModuleInfo{
+				Module:    "std",
+				GoVersion: "go1.27",
+				RootDir:   stdSrc,
+				Replaces:  map[string]string{},
+			}
+		}
+	}
+	// Walk upward looking for go.mod.
+	cur := absPkgDir
+	for {
+		if _, err := os.Stat(filepath.Join(cur, "go.mod")); err == nil {
+			if mi, perr := ParseGoMod(cur); perr == nil {
+				rel, rerr := filepath.Rel(cur, absPkgDir)
+				if rerr == nil && rel == "." {
+					return mi.Module, false, mi
+				}
+				if rerr == nil && !strings.HasPrefix(rel, "..") {
+					return mi.Module + "/" + filepath.ToSlash(rel), false, mi
+				}
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return "llgo2test/pkg", false, &ModuleInfo{
+		Module:    "llgo2test",
+		GoVersion: "go1.27",
+		RootDir:   absPkgDir,
+		Replaces:  map[string]string{},
+	}
+}
+
+func parsePkgName(filename, src string) string {
+	f, err := syntax.Parse(syntax.NewFileBase(filename), strings.NewReader(src), nil, nil, 0)
+	if err != nil || f == nil || f.PkgName == nil {
+		return ""
+	}
+	return f.PkgName.Value
+}
+
+func rewritePackageDecl(src, newPkg string) string {
+	lines := strings.Split(src, "\n")
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "package ") {
+			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "package "))
+			// Preserve any trailing comment after package name.
+			if idx := strings.IndexAny(rest, " \t/"); idx >= 0 {
+				lines[i] = "package " + newPkg + rest[idx:]
+			} else {
+				lines[i] = "package " + newPkg
+			}
+			break
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func collectImportsFromSources(sources []frontend.SourceFile) ([]string, bool) {
+	seen := make(map[string]bool)
+	var imps []string
+	hasC := false
+	for _, sf := range sources {
+		f, err := syntax.Parse(syntax.NewFileBase(sf.Name), strings.NewReader(sf.Src), nil, nil, 0)
+		if err != nil || f == nil {
+			continue
+		}
+		for _, d := range f.DeclList {
+			id, ok := d.(*syntax.ImportDecl)
+			if !ok || id.Path == nil {
+				continue
+			}
+			p := strings.Trim(id.Path.Value, "\"`")
+			if p == "C" {
+				hasC = true
+				continue
+			}
+			if p == "unsafe" || seen[p] {
+				continue
+			}
+			seen[p] = true
+			imps = append(imps, p)
+		}
+	}
+	sort.Strings(imps)
+	return imps, hasC
+}
+
+func discoverTestsInFile(filename, src string) (discoveredTests, error) {
 	f, err := syntax.Parse(syntax.NewFileBase(filename), strings.NewReader(src), nil, nil, 0)
 	if err != nil {
-		return nil, err
+		return discoveredTests{}, err
 	}
-	var names []string
+	var out discoveredTests
+	if f.PkgName != nil {
+		out.pkgName = f.PkgName.Value
+	}
 	for _, d := range f.DeclList {
 		fd, ok := d.(*syntax.FuncDecl)
 		if !ok || fd.Recv != nil || fd.Name == nil {
 			continue
 		}
 		name := fd.Name.Value
-		if !strings.HasPrefix(name, "Test") || name == "TestMain" {
+		if fd.Type == nil || len(fd.Type.ParamList) != 1 || len(fd.Type.ResultList) != 0 {
 			continue
 		}
-		if fd.Type != nil && len(fd.Type.ParamList) == 1 && len(fd.Type.ResultList) == 0 {
-			names = append(names, name)
+		if name == "TestMain" {
+			out.hasMain = true
+			continue
+		}
+		if strings.HasPrefix(name, "Test") && (len(name) == 4 || !isLowerASCII(name[4])) {
+			out.tests = append(out.tests, name)
+		} else if strings.HasPrefix(name, "Benchmark") && (len(name) == 9 || !isLowerASCII(name[9])) {
+			out.benchmarks = append(out.benchmarks, name)
 		}
 	}
-	return names, nil
+	return out, nil
+}
+
+func isLowerASCII(c byte) bool {
+	return c >= 'a' && c <= 'z'
 }

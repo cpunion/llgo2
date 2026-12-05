@@ -137,8 +137,36 @@ This document records the authoritative architecture decisions for `llgo2` so th
 
 ---
 
+## ADR-09: Zero-Overhead Direct C / CGo Calling, ~1ns Per-M TLS Enter/Exit & Region Coalescing (Approved 2026-12-05)
+- **Context**: `llgo` calls C functions with zero wrapper overhead (`bl _sym`), whereas `llgo2` previously wrapped `C.*` calls in `__llgo2_enter_c()`/`__llgo2_exit_c()` (2 function calls + 2 global atomic RMWs) and routed `import "C"` through `go tool cgo`'s `_cgo_frame` struct-packing trampoline + `__llgo2_cgocall`.
+- **Decision**:
+  1. **Three-Tier Calling Model with Orthogonal Directives**:
+     - **Tier 0 (0 extra instructions — direct `bl _sym`)**: `//llgo:nonblocking` + built-in pure libc allowlist (`strlen`, `strcmp`, `strncmp`, `memcmp`, `memcpy`, `memmove`, `memset`, `memchr`, `abs`, `labs`, `llabs`, `sin`, `cos`, `tan`, `sqrt`, `pow`, `exp`, `log`, `floor`, `ceil`, `fabs`, `atoi`, `strtol`, `strtod`, `malloc`, `calloc`, `realloc`, `free`, etc.).
+     - **Tier 1 (~1ns Per-M TLS + `sysmon` Lazy Detach-M — default for all other C/CGo calls)**:
+       - 64B-aligned `llgo2_m_state { _Atomic uint64_t in_c_since; _Atomic uint32_t detached; uint32_t in_use; }` table `g_m_states[MAX]` + thread-local `llgo2_m_state* __llgo2_tls_m_state`.
+       - Inline LLVM IR enter: `m = load ptr, @__llgo2_tls_m_state; store i64 1, ptr m` (**0 function calls, 0 atomic RMWs, 0 global cache-line bounces**).
+       - `sysmon` (10ms tick): CAS `in_c_since: 1 -> 2` on first tick; if still `2` on next tick AND `g_rq_len > 0`, sets `detached = 1`, increments `g_detached_m_count`, and wakes/spawns a replacement M.
+       - Inline LLVM IR exit: `store i64 0, ptr m; det = load i32, ptr m+8; if (unlikely(det != 0)) call __llgo2_exitsyscall_slow(m)`.
+       - `crosscall2` saves/clears/restores `m->in_c_since` (and re-attaches if detached) for safe C→Go→C re-entrancy.
+     - **Orthogonal `#cgo` Directives**:
+       - `#cgo noescape foo` → propagates `FlagNoEscape` / `NoEscapeParamMask` (stack allocation), **keeps Tier 1 enter/exit** (a non-escaping function like `read(fd, buf, n)` can still block!).
+       - `#cgo nocallback foo` → proves C cannot re-enter Go, enabling safe region coalescing, **keeps Tier 1 enter/exit** (e.g. `sleep(10)` has no callback but blocks M!).
+  2. **MIR Region Coalescing (`mir/pass/cwrap.go`)**:
+     - Consecutive Tier-1 `OpForeignCall`s in a basic block separated only by pure, non-allocating, non-suspending, non-panicking ops merge into a single outer enter/exit pair (`FlagNoExitC` on earlier call, `FlagNoEnterC` on later call).
+  3. **Zero-Packing Direct C-ABI `import "C"` (`driver/cgo`)**:
+     - Emit direct C-ABI entry points (`_llgo2_cgo_<hash>_Cfunc_<name>(T0 p0, ...)`) in `*.cgo2.c` and rewrite `_cgo_gotypes.go` to `//go:linkname _Cfunc_<name> C._llgo2_cgo_<hash>_Cfunc_<name>` directly (zero `_cgo_frame` packing, zero `__llgo2_cgocall` indirection; `C2func_*` errno form reads `__llgo2_errno()`).
+     - Retain `ModeBindings` readiness for Go 1.28 `go tool cgo -binding` (C-compiler-free bindings).
+  4. **Mandatory Instruction-Level Regression Gate (`backend/llvm/m21_cgo_asm_test.go`)**:
+     - Disassemble compiled native binaries (`otool -tv` on macOS / `objdump -d` on Linux) and assert:
+       - Tier 0: **zero** TLS stores, **zero** `enter_c`/`exit_c` calls, **zero** atomic RMWs.
+       - Tier 1: **zero** `enter_c`/`exit_c` calls, **zero** atomic RMWs, inline TLS store + cold branch only.
+       - Coalesced 3-call block: **exactly 1** enter/exit pair.
+       - `import "C"`: **zero** `__llgo2_cgocall` calls + live `sysmon` Detach-M concurrency test.
+
+---
+
 ## Milestone Execution Order
 - **M19**: Runtime & Scheduler Breakthrough + Plan9asm + Full `llvm.*` & Minimal `llgo.*` + Unified `internal/abi` RTTI & Zero-`libffi` `reflect.Call`/`MakeFunc`
 - **M20**: Cross-Package Inlining + Escape/BCE Upgrades + Unused Global Init Binary Size Pruning + DWARF EH (`invoke`/`landingpad`)
-- **M21**: Go Language `test/` + `llgo/test` + GOROOT Stdlib Test Matrix Gate
+- **M21**: Unmodified GOROOT `testing` + ADR-09 Zero-Overhead Direct C/CGo + Go Language `test/` + `llgo/test` + GOROOT Stdlib Test Matrix Gate
 - **M22**: First-Class `TypeVector` + `OpSIMD` + MIR FMV (100% Go 1.27 `simd/archsimd` & `simd` Midway)

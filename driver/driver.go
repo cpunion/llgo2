@@ -59,6 +59,7 @@ type BuildModuleRequest struct {
 	Opts       backend.Options
 	CacheDir   string
 	Overlay    map[string]string
+	ExtraPkgs  map[string]*PackageFiles // Optional in-memory package overrides (used by TestModule)
 	RuntimeC   string
 	OutputPath string
 	ExtraLibs  []string
@@ -157,6 +158,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	t0 := time.Now()
 	loader := NewLoader(mod, req.GOROOT, req.Target, req.Overlay)
 	loader.Exp = expStore
+	loader.ExtraPkgs = req.ExtraPkgs
 	pkgs, err := loader.LoadGraph(req.EntryPkg)
 	if err != nil {
 		return nil, err

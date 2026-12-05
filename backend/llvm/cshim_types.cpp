@@ -334,7 +334,7 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         ft = llvm::FunctionType::get(llvm::Type::getInt32Ty(ctx), {}, true);
     } else if (sym == "__llgo2_eh_enter_lpad" || sym == "__llgo2_eh_defer_push" || sym == "__llgo2_eh_coro_defer_push") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
-    } else if (sym == "__llgo2_eh_end_catch") {
+    } else if (sym == "__llgo2_eh_end_catch" || sym == "__llgo2_eh_coro_handle_exit") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy}, false);
     } else if (sym == "__llgo2_eh_defer_pop" || sym == "__llgo2_eh_coro_defer_pop") {
         ft = llvm::FunctionType::get(ptrTy, {ptrTy}, false);

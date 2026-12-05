@@ -822,6 +822,66 @@ func (b *builder) getOrCreateFuncValueThunk(fn *types2.Func) FuncID {
 	return fid
 }
 
+// getOrCreateLocalFuncValueThunk builds a swiftself-compatible $thunk wrapper
+// for an already-instantiated local FuncID (such as a monomorphized generic
+// function used as a first-class function value, e.g. `slices.Compare`).
+func (b *builder) getOrCreateLocalFuncValueThunk(origFID FuncID) FuncID {
+	origFS := b.pkg.Funcs[origFID]
+	origSym := b.pkg.Str(origFS.Sym)
+	if fid, ok := b.thunkMap[origSym]; ok {
+		return fid
+	}
+	thunkSym := origSym + "$thunk"
+	envPtrTid := b.internType(types2.Typ[types2.UnsafePointer])
+
+	fid := FuncID(len(b.pkg.Funcs))
+	pNames := []StrID{b.pkg.Intern(".env")}
+	pTypes := []TypeID{envPtrTid}
+	body := &FuncBody{
+		Func: fid,
+		Locals: []LocalVar{
+			{Name: b.pkg.Intern(".env"), Type: envPtrTid, IsParam: true},
+		},
+	}
+	var callArgs []Expr
+	for i, pt := range origFS.ParamTypes {
+		pn := b.pkg.Intern(fmt.Sprintf("p%d", i))
+		if i < len(origFS.ParamNames) && origFS.ParamNames[i] != 0 {
+			pn = origFS.ParamNames[i]
+		}
+		pNames = append(pNames, pn)
+		pTypes = append(pTypes, pt)
+		idx := int32(len(body.Locals))
+		body.Locals = append(body.Locals, LocalVar{Name: pn, Type: pt, IsParam: true})
+		callArgs = append(callArgs, Expr{Kind: ExprLocal, Type: pt, LocalIdx: idx})
+	}
+	rTypes := append([]TypeID(nil), origFS.ResultTypes...)
+	var retTid TypeID
+	if len(rTypes) == 1 {
+		retTid = rTypes[0]
+	} else if len(rTypes) > 1 {
+		retTid = b.internTupleTypes(rTypes)
+	}
+	callExpr := Expr{Kind: ExprCall, Type: retTid, FuncRef: origFID, Args: callArgs}
+	if len(rTypes) > 0 {
+		body.Stmts = []Stmt{{Kind: StmtReturn, Expr: callExpr}}
+	} else {
+		body.Stmts = []Stmt{{Kind: StmtExpr, Expr: callExpr}, {Kind: StmtReturn}}
+	}
+	b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
+		ID:          fid,
+		Name:        b.pkg.Intern(thunkSym),
+		Sym:         b.pkg.Intern(thunkSym),
+		ParamNames:  pNames,
+		ParamTypes:  pTypes,
+		ResultTypes: rTypes,
+		Flags:       FlagHasBody | FlagExportableBody,
+	})
+	b.pkg.Bodies[fid] = body
+	b.thunkMap[origSym] = fid
+	return fid
+}
+
 func (b *builder) getOrCreateBoundMethodThunk(fn *types2.Func, recvType types2.Type, recvTid TypeID) (FuncID, TypeID) {
 	origSym := FuncSymbol(fn)
 	var monoFID FuncID
