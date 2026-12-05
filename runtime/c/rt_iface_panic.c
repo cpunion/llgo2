@@ -6,6 +6,7 @@ typedef struct {
     const char* name;
     int64_t     name_len;
     void*       fn;
+    void*       tfn;
 } llgo2_rmethod;
 
 typedef struct {
@@ -31,11 +32,61 @@ typedef struct llgo2_rtype {
     int32_t  ptr_to_this; // 44: abi.Type.PtrToThis
 } llgo2_rtype;
 
+typedef struct {
+    int32_t  pkg_path;
+    uint16_t mcount;
+    uint16_t xcount;
+    uint32_t moff;
+    uint32_t pad;
+} llgo2_abi_uncommon;
+
+typedef struct {
+    int32_t name;
+    int32_t mtyp;
+    int32_t ifn;
+    int32_t tfn;
+} llgo2_abi_method;
+
+extern int32_t __llgo2_reflect_add_off(void* ptr);
+extern void* __llgo2_reflect_resolve_off(void* base, int32_t off);
+
 static inline const llgo2_rtype_meta* rtype_get_meta(const llgo2_rtype* rt) {
     if (!rt) return NULL;
     const llgo2_rtype_meta* m = ((const llgo2_rtype_meta*)rt) - 1;
     if (m->magic != LLGO2_RTYPE_MAGIC) return NULL;
     return m;
+}
+
+static inline llgo2_abi_uncommon* rtype_get_uncommon(llgo2_rtype* rt) {
+    if (!rt || (rt->tflag & 1u) == 0) return NULL;
+    size_t off = 48;
+    switch (rt->kind & 0x1Fu) {
+        case 17: off = 72; break;  // Array
+        case 18: off = 64; break;  // Chan
+        case 19: off = 56; break;  // Func
+        case 20: off = 80; break;  // Interface
+        case 21: off = 136; break; // Map
+        case 22: off = 56; break;  // Pointer
+        case 23: off = 56; break;  // Slice
+        case 25: off = 80; break;  // Struct
+        default: off = 48; break;
+    }
+    return (llgo2_abi_uncommon*)((uint8_t*)rt + off);
+}
+
+static const char* rtype_decode_abi_name(const uint8_t* p, size_t* out_len) {
+    if (!p) { *out_len = 0; return NULL; }
+    size_t n = 0;
+    unsigned shift = 0;
+    size_t idx = 1;
+    while (idx < 10) {
+        uint8_t c = p[idx++];
+        n |= (size_t)(c & 0x7Fu) << shift;
+        if ((c & 0x80u) == 0) break;
+        shift += 7;
+    }
+    *out_len = n;
+    return (const char*)(p + idx);
 }
 
 void __llgo2_rtype_set_methods(void* rt_ptr, const llgo2_rmethod* methods, int64_t num_methods) {
@@ -45,6 +96,49 @@ void __llgo2_rtype_set_methods(void* rt_ptr, const llgo2_rmethod* methods, int64
     if (num_methods > m->num_methods) {
         m->methods = methods;
         m->num_methods = num_methods;
+    }
+    // Populate abi.UncommonType.Methods[i].Ifn and .Tfn so reflect.Type.Method(i).Func
+    // and reflect.Value.Method(i).Call invoke the real compiled methods.
+    llgo2_rtype* rt = (llgo2_rtype*)rt_ptr;
+    llgo2_abi_uncommon* ut = rtype_get_uncommon(rt);
+    if (!ut || ut->mcount == 0 || ut->moff == 0) return;
+    llgo2_abi_method* ams = (llgo2_abi_method*)((uint8_t*)ut + ut->moff);
+    for (uint16_t i = 0; i < ut->mcount; i++) {
+        if (ams[i].ifn != 0 && ams[i].tfn != 0) continue;
+        const uint8_t* np = (const uint8_t*)__llgo2_reflect_resolve_off(rt, ams[i].name);
+        size_t mlen = 0;
+        const char* mname = rtype_decode_abi_name(np, &mlen);
+        if (!mname || mlen == 0) continue;
+        for (int64_t j = 0; j < num_methods; j++) {
+            const llgo2_rmethod* rm = &methods[j];
+            if (!rm->name || rm->name_len <= 0) continue;
+            // rm->name is "Name(params)(results)" or "pkg/path.name(params)(results)".
+            size_t base_len = (size_t)rm->name_len;
+            for (size_t k = 0; k < base_len; k++) {
+                if (rm->name[k] == '(') { base_len = k; break; }
+            }
+            const char* cmp_ptr = rm->name;
+            size_t cmp_len = base_len;
+            if (cmp_len != mlen || memcmp(cmp_ptr, mname, mlen) != 0) {
+                // Also match unqualified suffix after last '.' for unexported methods.
+                const char* last_dot = NULL;
+                for (size_t k = 0; k < base_len; k++) {
+                    if (rm->name[k] == '.') last_dot = rm->name + k;
+                }
+                if (!last_dot) continue;
+                cmp_ptr = last_dot + 1;
+                cmp_len = base_len - (size_t)(cmp_ptr - rm->name);
+                if (cmp_len != mlen || memcmp(cmp_ptr, mname, mlen) != 0) continue;
+            }
+            if (ams[i].ifn == 0 && rm->fn) {
+                ams[i].ifn = __llgo2_reflect_add_off(rm->fn);
+            }
+            void* tfn_ptr = rm->tfn ? rm->tfn : rm->fn;
+            if (ams[i].tfn == 0 && tfn_ptr) {
+                ams[i].tfn = __llgo2_reflect_add_off(tfn_ptr);
+            }
+            break;
+        }
     }
 }
 
@@ -91,15 +185,15 @@ bool __llgo2_iface_eq(void* va, void* da, void* vb, void* db, int64_t a_empty, i
             return false;
         }
     }
+    if (!ra->eq_fv) {
+        panic_throw_runtime_error("runtime error: comparing uncomparable type");
+    }
     if ((ra->tflag & (1u << 5)) != 0) { // abi.TFlagDirectIface
         return da == db;
     }
     if (da == db) return true;
     if (!da || !db) return false;
-    if (ra->eq_fv) {
-        return llgo2_call_eq_fv(ra->eq_fv, da, db);
-    }
-    return false;
+    return llgo2_call_eq_fv(ra->eq_fv, da, db);
 }
 
 // ADR-08 Trap 4: Hashed (srcRType, dstMethodKeys) -> *vtable itab cache for
@@ -248,6 +342,90 @@ int64_t __llgo2_rtype_kind(void* vtable) {
     if (!vtable) return 0;
     llgo2_rtype* rt = (llgo2_rtype*)vtable;
     return (int64_t)(rt->kind & 0x1Fu);
+}
+
+static bool rtype_eq_rec(const llgo2_rtype* a, const llgo2_rtype* b, int depth) {
+    if (a == b) return true;
+    if (!a || !b || depth > 16) return false;
+    uint8_t ka = a->kind & 0x1Fu;
+    uint8_t kb = b->kind & 0x1Fu;
+    if (ka != kb || a->size != b->size) return false;
+    bool aNamed = (a->tflag & (1u << 2)) != 0;
+    bool bNamed = (b->tflag & (1u << 2)) != 0;
+    if (aNamed != bNamed) return false;
+    if (aNamed) {
+        if (a->hash32 == b->hash32) return true;
+        const uint8_t* na = (const uint8_t*)__llgo2_reflect_resolve_off((void*)a, a->str_off);
+        const uint8_t* nb = (const uint8_t*)__llgo2_reflect_resolve_off((void*)b, b->str_off);
+        size_t la = 0, lb = 0;
+        const char* sa = rtype_decode_abi_name(na, &la);
+        const char* sb = rtype_decode_abi_name(nb, &lb);
+        if (!sa || !sb || la != lb) return false;
+        return memcmp(sa, sb, la) == 0;
+    }
+    switch (ka) {
+        case 19: { // abi.Func
+            typedef struct { llgo2_rtype base; uint16_t in_count; uint16_t out_count; uint32_t pad; } llgo2_func_rtype;
+            const llgo2_func_rtype* fa = (const llgo2_func_rtype*)a;
+            const llgo2_func_rtype* fb = (const llgo2_func_rtype*)b;
+            if (fa->in_count != fb->in_count || fa->out_count != fb->out_count) return false;
+            size_t total = (size_t)fa->in_count + (size_t)(fa->out_count & 0x7FFFu);
+            size_t offA = 56 + ((a->tflag & 1u) ? 16 : 0);
+            size_t offB = 56 + ((b->tflag & 1u) ? 16 : 0);
+            const llgo2_rtype* const* pa = (const llgo2_rtype* const*)((const uint8_t*)a + offA);
+            const llgo2_rtype* const* pb = (const llgo2_rtype* const*)((const uint8_t*)b + offB);
+            for (size_t i = 0; i < total; i++) {
+                if (!rtype_eq_rec(pa[i], pb[i], depth + 1)) return false;
+            }
+            return true;
+        }
+        case 22: // abi.Pointer
+        case 23: { // abi.Slice
+            const llgo2_rtype* ea = *(const llgo2_rtype* const*)((const uint8_t*)a + 48);
+            const llgo2_rtype* eb = *(const llgo2_rtype* const*)((const uint8_t*)b + 48);
+            return rtype_eq_rec(ea, eb, depth + 1);
+        }
+        case 17: { // abi.Array
+            typedef struct { llgo2_rtype base; const llgo2_rtype* elem; const llgo2_rtype* slice; uintptr_t len; } llgo2_arr_rtype;
+            const llgo2_arr_rtype* aa = (const llgo2_arr_rtype*)a;
+            const llgo2_arr_rtype* ab = (const llgo2_arr_rtype*)b;
+            return aa->len == ab->len && rtype_eq_rec(aa->elem, ab->elem, depth + 1);
+        }
+        case 18: { // abi.Chan
+            typedef struct { llgo2_rtype base; const llgo2_rtype* elem; uintptr_t dir; } llgo2_ch_rtype;
+            const llgo2_ch_rtype* ca = (const llgo2_ch_rtype*)a;
+            const llgo2_ch_rtype* cb = (const llgo2_ch_rtype*)b;
+            return ca->dir == cb->dir && rtype_eq_rec(ca->elem, cb->elem, depth + 1);
+        }
+        case 21: { // abi.Map
+            typedef struct { llgo2_rtype base; const llgo2_rtype* key; const llgo2_rtype* elem; } llgo2_mp_rtype;
+            const llgo2_mp_rtype* ma = (const llgo2_mp_rtype*)a;
+            const llgo2_mp_rtype* mb = (const llgo2_mp_rtype*)b;
+            return rtype_eq_rec(ma->key, mb->key, depth + 1) && rtype_eq_rec(ma->elem, mb->elem, depth + 1);
+        }
+        case 25: { // abi.Struct
+            typedef struct { const uint8_t* name; const llgo2_rtype* typ; uintptr_t offset; } llgo2_sf_abi;
+            typedef struct { llgo2_rtype base; const uint8_t* pkg_path; const llgo2_sf_abi* fields; int64_t len; int64_t cap; } llgo2_st_rtype;
+            const llgo2_st_rtype* sa = (const llgo2_st_rtype*)a;
+            const llgo2_st_rtype* sb = (const llgo2_st_rtype*)b;
+            if (sa->len != sb->len) return false;
+            for (int64_t i = 0; i < sa->len; i++) {
+                if (sa->fields[i].offset != sb->fields[i].offset) return false;
+                size_t la = 0, lb = 0;
+                const char* na = rtype_decode_abi_name(sa->fields[i].name, &la);
+                const char* nb = rtype_decode_abi_name(sb->fields[i].name, &lb);
+                if (la != lb || (la > 0 && memcmp(na, nb, la) != 0)) return false;
+                if (!rtype_eq_rec(sa->fields[i].typ, sb->fields[i].typ, depth + 1)) return false;
+            }
+            return true;
+        }
+        default:
+            return a->hash32 == b->hash32;
+    }
+}
+
+bool __llgo2_rtype_eq(const void* a_ptr, const void* b_ptr) {
+    return rtype_eq_rec((const llgo2_rtype*)a_ptr, (const llgo2_rtype*)b_ptr, 0);
 }
 
 int64_t __llgo2_rtype_size(void* vtable) {

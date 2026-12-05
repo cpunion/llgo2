@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/xgo-dev/llgo2/backend"
 	"github.com/xgo-dev/llgo2/hir"
@@ -276,13 +277,16 @@ func (c *Cache) GetOrCompileRuntime(runtimeC, targetFP string, opt backend.OptLe
 	case backend.OptOz, backend.OptOs:
 		optFlag = "-Oz"
 	}
-	tmpObj := outPath + ".tmp.o"
+	seq := atomic.AddUint64(&atomicTmpSeq, 1)
+	tmpObj := fmt.Sprintf("%s.%d.%d.tmp.o", outPath, os.Getpid(), seq)
 	args := []string{"-c", optFlag, "-ffunction-sections", "-fdata-sections", "-funwind-tables", "-fexceptions", runtimeC, "-o", tmpObj}
 	cmd := exec.Command("clang", args...)
 	if out, err := cmd.CombinedOutput(); err != nil {
+		_ = os.Remove(tmpObj)
 		return "", fmt.Errorf("driver: compile runtime C failed: %v\n%s", err, string(out))
 	}
 	if err := os.Rename(tmpObj, outPath); err != nil {
+		_ = os.Remove(tmpObj)
 		return "", err
 	}
 	if metaPath != "" && sumSize > 0 {
@@ -291,10 +295,17 @@ func (c *Cache) GetOrCompileRuntime(runtimeC, targetFP string, opt backend.OptLe
 	return outPath, nil
 }
 
+var atomicTmpSeq uint64
+
 func writeAtomic(path string, data []byte) error {
-	tmp := path + ".tmp"
+	seq := atomic.AddUint64(&atomicTmpSeq, 1)
+	tmp := fmt.Sprintf("%s.%d.%d.tmp", path, os.Getpid(), seq)
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }

@@ -37,6 +37,7 @@ void __llgo2_yield(void) { __llgo2_preempt_flag = 0; }
 void __llgo2_enter_c(void) {}
 void __llgo2_exit_c(void) {}
 void __llgo2_panic_nil(void) { __builtin_trap(); }
+void __llgo2_panic_simd_imm(void) { __builtin_trap(); }
 void __llgo2_panic_div0(void) { __builtin_trap(); }
 void __llgo2_panic_bounds(int64_t idx, int64_t len) { (void)idx; (void)len; __builtin_trap(); }
 void __llgo2_panic_slice_to_array(int64_t slen, int64_t alen) { (void)slen; (void)alen; __builtin_trap(); }

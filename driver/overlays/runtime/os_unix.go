@@ -36,11 +36,13 @@ func syscallRuntimeEnvs() []string {
 //go:linkname syscallRuntimeSetenv syscall.runtimeSetenv
 func syscallRuntimeSetenv(k, v string) {
 	rtSetenv(unsafe.StringData(k), int64(len(k)), unsafe.StringData(v), int64(len(v)))
+	godebugNotifyEnv(k, v)
 }
 
 //go:linkname syscallRuntimeUnsetenv syscall.runtimeUnsetenv
 func syscallRuntimeUnsetenv(k string) {
 	rtUnsetenv(unsafe.StringData(k), int64(len(k)))
+	godebugNotifyEnv(k, "")
 }
 
 //go:linkname syscallRuntimeClearenv syscall.runtimeClearenv
@@ -48,6 +50,7 @@ func syscallRuntimeClearenv(env map[string]int) {
 	for k := range env {
 		rtUnsetenv(unsafe.StringData(k), int64(len(k)))
 	}
+	godebugNotifyEnv("GODEBUG", "")
 }
 
 //go:linkname syscallBeforeFork syscall.runtime_BeforeFork

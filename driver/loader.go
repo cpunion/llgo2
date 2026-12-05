@@ -327,6 +327,7 @@ func NewLoader(mod *ModuleInfo, goroot string, spec *target.Spec, overlay map[st
 	tags := make(map[string]bool)
 	tags[spec.GOOS] = true
 	tags[spec.GOARCH] = true
+	tags["gc"] = true
 	tags["llgo"] = true
 	tags["llgo2"] = true
 	// ADR-04: Use real Plan 9 assembly (.s) on supported native architectures
@@ -441,7 +442,7 @@ func (l *Loader) LoadGraph(entryRel string) ([]*PackageFiles, error) {
 			}
 		}
 		if hasStd {
-			rtPkg := llgo2RuntimePackage(l.Target, l.Mod.GoVersion)
+			rtPkg := llgo2RuntimePackage(l.Target, l.Mod.GoVersion, l.GOROOT)
 			loaded["runtime"] = rtPkg
 			order = append([]*PackageFiles{rtPkg}, order...)
 		}
@@ -502,7 +503,7 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 		return pf, nil
 	}
 	if impPath == "runtime" {
-		return llgo2RuntimePackage(l.Target, l.Mod.GoVersion), nil
+		return llgo2RuntimePackage(l.Target, l.Mod.GoVersion, l.GOROOT), nil
 	}
 	if impPath == "runtime/cgo" {
 		return llgo2RuntimeCgoPackage(l.Mod.GoVersion), nil

@@ -4,7 +4,7 @@ package runtime
 
 import "unsafe"
 
-const Compiler = "llgo2"
+const Compiler = "gc"
 
 func GC() { gcCollect() }
 
@@ -30,11 +30,28 @@ func NumCPU() int {
 	return n
 }
 
-func NumGoroutine() int { return 1 }
+func NumGoroutine() int {
+	n := int(rtNumGoroutine())
+	if n < 1 {
+		return 1
+	}
+	return n
+}
 
 func KeepAlive(x any) {}
 
-func GOROOT() string { return "" }
+func GOROOT() string {
+	n := rtEnvCount()
+	for i := int64(0); i < n; i++ {
+		var l int64
+		p := rtEnvPtr(i, &l)
+		s := unsafe.String(p, int(l))
+		if len(s) >= 7 && s[:7] == "GOROOT=" {
+			return s[7:]
+		}
+	}
+	return defaultGOROOT
+}
 
 func SetFinalizer(obj any, finalizer any) {
 	if obj == nil {
@@ -77,15 +94,45 @@ func AddCleanup[T, S any](ptr *T, cleanup func(S), arg S) Cleanup {
 	return Cleanup{id: id}
 }
 
-type coro struct{}
+type coro struct {
+	toCoro   chan struct{}
+	fromCoro chan struct{}
+	inCoro   bool
+}
 
 //go:linkname newcoro runtime.newcoro
 func newcoro(f func(*coro)) *coro {
-	return &coro{}
+	c := &coro{
+		toCoro:   make(chan struct{}),
+		fromCoro: make(chan struct{}),
+	}
+	go func() {
+		<-c.toCoro
+		c.inCoro = true
+		defer func() {
+			c.inCoro = false
+			c.fromCoro <- struct{}{}
+		}()
+		f(c)
+	}()
+	return c
 }
 
 //go:linkname coroswitch runtime.coroswitch
-func coroswitch(c *coro) {}
+func coroswitch(c *coro) {
+	if c == nil {
+		return
+	}
+	if c.inCoro {
+		c.inCoro = false
+		c.fromCoro <- struct{}{}
+		<-c.toCoro
+		c.inCoro = true
+	} else {
+		c.toCoro <- struct{}{}
+		<-c.fromCoro
+	}
+}
 
 var randState uint64 = 0x9e3779b97f4a7c15
 
@@ -169,4 +216,30 @@ func abiFuncPCABI0(f any) uintptr {
 //go:linkname abiFuncPCABIInternal internal/abi.FuncPCABIInternal
 func abiFuncPCABIInternal(f any) uintptr {
 	return abiFuncPCABI0(f)
+}
+
+//go:linkname runtimeMemhash runtime.memhash
+func runtimeMemhash(p unsafe.Pointer, seed, s uintptr) uintptr {
+	h := uint64(seed) ^ 14695981039346656037
+	if p != nil && s > 0 {
+		b := unsafe.Slice((*byte)(p), int(s))
+		for _, c := range b {
+			h ^= uint64(c)
+			h *= 1099511628211
+		}
+	}
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	return uintptr(h)
+}
+
+//go:linkname runtimeMemhash32 runtime.memhash32
+func runtimeMemhash32(p unsafe.Pointer, seed uintptr) uintptr {
+	return runtimeMemhash(p, seed, 4)
+}
+
+//go:linkname runtimeMemhash64 runtime.memhash64
+func runtimeMemhash64(p unsafe.Pointer, seed uintptr) uintptr {
+	return runtimeMemhash(p, seed, 8)
 }

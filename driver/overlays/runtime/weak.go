@@ -4,15 +4,16 @@ package runtime
 
 import "unsafe"
 
-// Pure-Go runtime hooks for Go 1.24+ weak.Pointer and runtime.AddCleanup.
-// Stores the pointed-to address directly in a single-word indirect cell so
-// unique.Handle[T] and net/netip work with zero extra C code.
+// Pure-Go runtime hooks for Go 1.24+ weak.Pointer backed by C GC weak registry
+// (__llgo2_weak_register / __llgo2_weak_load) so weak handles deduplicate per
+// target object and are automatically cleared to nil when the object is swept.
 
 //go:linkname weakRegister weak.runtime_registerWeakPointer
 func weakRegister(p unsafe.Pointer) unsafe.Pointer {
-	cell := new(unsafe.Pointer)
-	*cell = p
-	return unsafe.Pointer(cell)
+	if p == nil {
+		return nil
+	}
+	return rtWeakRegister(p)
 }
 
 //go:linkname weakMakeStrong weak.runtime_makeStrongFromWeak
@@ -20,5 +21,5 @@ func weakMakeStrong(u unsafe.Pointer) unsafe.Pointer {
 	if u == nil {
 		return nil
 	}
-	return *(*unsafe.Pointer)(u)
+	return rtWeakLoad(u)
 }

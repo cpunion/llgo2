@@ -59,14 +59,25 @@ typedef struct llgo2_chan {
     struct llgo2_chan* all_next;
 } llgo2_chan;
 
+typedef struct llgo2_gc_slab {
+    struct llgo2_gc_slab* next;
+    int32_t               live_count;
+    _Atomic uint8_t       closed;
+    uint8_t               can_free;
+    uint8_t               _pad[18];
+} llgo2_gc_slab;
+
+#define LLGO2_GC_SLAB_HDR_SIZE ((sizeof(llgo2_gc_slab) + 15u) & ~15u)
+
 typedef struct llgo2_gc_hdr {
     struct llgo2_gc_hdr* next;
     int64_t              size;
     int64_t              ptrdata;
     uint64_t             bitmap;
+    uint32_t             slab_off;
     uint8_t              marked;
     uint8_t              from_slab;
-    uint8_t              _pad[6];
+    uint8_t              _pad[10]; // Total 48 bytes (16-byte aligned payload for SIMD vectors)
 } llgo2_gc_hdr;
 
 typedef struct llgo2_gc_global {
@@ -76,9 +87,16 @@ typedef struct llgo2_gc_global {
 } llgo2_gc_global;
 
 static llgo2_gc_hdr*   g_gc_all_objs = NULL;
+static llgo2_gc_slab*  g_gc_slabs = NULL;
 static int64_t         g_gc_live_objs = 0;
 static int64_t         g_gc_freed_objs = 0;
+static int64_t         g_gc_live_slabs = 0;
+static int64_t         g_gc_freed_slabs = 0;
 static int64_t         g_gc_cycles = 0;
+static int64_t         g_gc_alloc_since_gc = 0;
+static int64_t         g_gc_next_threshold = 32 * 1024 * 1024;
+static bool            g_gc_in_progress = false;
+void __llgo2_gc_collect(void);
 static llgo2_gc_global g_gc_globals[1024];
 static int64_t         g_gc_num_globals = 0;
 
@@ -145,18 +163,31 @@ typedef struct llgo2_tls_gc_bucket {
 
 static llgo2_tls_gc_bucket*     g_gc_tls_buckets = NULL;
 static LLGO2_TLS llgo2_tls_gc_bucket* tls_gc_bucket = NULL;
+static LLGO2_TLS llgo2_gc_slab* tls_gc_slab = NULL;
 static LLGO2_TLS uint8_t*       tls_gc_cur = NULL;
 static LLGO2_TLS uint8_t*       tls_gc_end = NULL;
+
+static inline void gc_hard_lock(void) {
+#if LLGO2_HAS_PTHREAD
+    llgo2_fast_lock(&g_gc_mu);
+#endif
+}
+
+static inline void gc_hard_unlock(void) {
+#if LLGO2_HAS_PTHREAD
+    llgo2_fast_unlock(&g_gc_mu);
+#endif
+}
 
 static llgo2_tls_gc_bucket* gc_get_tls_bucket(void) {
     llgo2_tls_gc_bucket* b = tls_gc_bucket;
     if (__builtin_expect(b != NULL, 1)) return b;
     b = (llgo2_tls_gc_bucket*)calloc(1, sizeof(llgo2_tls_gc_bucket));
     tls_gc_bucket = b;
-    llgo2_fast_lock(&g_gc_mu);
+    gc_hard_lock();
     b->next_bucket = g_gc_tls_buckets;
     g_gc_tls_buckets = b;
-    llgo2_fast_unlock(&g_gc_mu);
+    gc_hard_unlock();
     return b;
 }
 
@@ -177,21 +208,53 @@ static void gc_flush_all_tls_buckets_locked(void) {
 
 void* __llgo2_alloc_gc(int64_t size, int64_t ptrdata, uint64_t bitmap) {
     if (size <= 0) size = 1;
+    if (__builtin_expect(!g_gc_in_progress, 1)) {
+        g_gc_alloc_since_gc += size;
+        if (__builtin_expect(g_gc_alloc_since_gc >= g_gc_next_threshold, 0)) {
+            bool safe = !g_multi_core;
+            if (!safe) {
+                SCHED_LOCK();
+                int64_t active = g_busy_workers - atomic_load_explicit(&g_gc_parked_threads, memory_order_acquire);
+                safe = (active <= 1);
+                SCHED_UNLOCK();
+            }
+            if (safe) {
+                g_gc_alloc_since_gc = 0;
+                __llgo2_gc_collect();
+            } else {
+                // Defer check slightly while multiple OS workers are actively running.
+                g_gc_alloc_since_gc = g_gc_next_threshold - (4 * 1024 * 1024);
+            }
+        }
+    }
     llgo2_record_alloc((size_t)size);
-    size_t total = (sizeof(llgo2_gc_hdr) + (size_t)size + 7u) & ~7u;
+    size_t total = (sizeof(llgo2_gc_hdr) + (size_t)size + 15u) & ~15u;
     llgo2_gc_hdr* hdr = NULL;
+    uint32_t slab_off = 0;
     uint8_t from_slab = 0;
     if (__builtin_expect(total <= 2048, 1)) {
         if (__builtin_expect(tls_gc_cur != NULL && (size_t)(tls_gc_end - tls_gc_cur) >= total, 1)) {
             hdr = (llgo2_gc_hdr*)tls_gc_cur;
+            slab_off = (uint32_t)((uint8_t*)hdr - (uint8_t*)tls_gc_slab);
             tls_gc_cur += total;
             from_slab = 1;
         } else {
-            uint8_t* slab = (uint8_t*)calloc(1, LLGO2_TLS_SLAB_SIZE);
-            if (slab) {
-                hdr = (llgo2_gc_hdr*)slab;
-                tls_gc_cur = slab + total;
-                tls_gc_end = slab + LLGO2_TLS_SLAB_SIZE;
+            if (tls_gc_slab != NULL) {
+                atomic_store_explicit(&tls_gc_slab->closed, 1u, memory_order_release);
+            }
+            uint8_t* raw = (uint8_t*)calloc(1, LLGO2_TLS_SLAB_SIZE);
+            if (raw) {
+                llgo2_gc_slab* slab = (llgo2_gc_slab*)raw;
+                gc_hard_lock();
+                slab->next = g_gc_slabs;
+                g_gc_slabs = slab;
+                g_gc_live_slabs++;
+                gc_hard_unlock();
+                tls_gc_slab = slab;
+                hdr = (llgo2_gc_hdr*)(raw + LLGO2_GC_SLAB_HDR_SIZE);
+                slab_off = (uint32_t)LLGO2_GC_SLAB_HDR_SIZE;
+                tls_gc_cur = raw + LLGO2_GC_SLAB_HDR_SIZE + total;
+                tls_gc_end = raw + LLGO2_TLS_SLAB_SIZE;
                 from_slab = 1;
             }
         }
@@ -206,6 +269,7 @@ void* __llgo2_alloc_gc(int64_t size, int64_t ptrdata, uint64_t bitmap) {
     hdr->size = size;
     hdr->ptrdata = ptrdata;
     hdr->bitmap = bitmap;
+    hdr->slab_off = slab_off;
     hdr->marked = 0;
     hdr->from_slab = from_slab;
     llgo2_tls_gc_bucket* b = gc_get_tls_bucket();
@@ -230,6 +294,9 @@ void __llgo2_memstats(uint64_t* mallocs, uint64_t* frees, uint64_t* total_bytes)
     if (frees) *frees = (uint64_t)g_gc_freed_objs;
     if (total_bytes) *total_bytes = atomic_load_explicit(&g_llgo2_total_alloc_bytes, memory_order_relaxed);
 }
+uint64_t __llgo2_memstats_mallocs(void) { return atomic_load_explicit(&g_llgo2_total_mallocs, memory_order_relaxed); }
+uint64_t __llgo2_memstats_frees(void) { return (uint64_t)g_gc_freed_objs; }
+uint64_t __llgo2_memstats_bytes(void) { return atomic_load_explicit(&g_llgo2_total_alloc_bytes, memory_order_relaxed); }
 
 void __llgo2_gc_register_global(void* addr, int64_t ptrdata, uint64_t bitmap) {
     if (!addr || ptrdata <= 0 || g_gc_num_globals >= 1024) return;
@@ -243,7 +310,17 @@ typedef struct {
     llgo2_gc_hdr** data;
     size_t         len;
     size_t         cap;
+    llgo2_gc_hdr** sorted;
+    size_t         sorted_len;
+    uintptr_t      min_addr;
+    uintptr_t      max_addr;
 } gc_worklist;
+
+static int gc_cmp_hdr_ptr(const void* a, const void* b) {
+    uintptr_t pa = (uintptr_t)(*(llgo2_gc_hdr* const*)a);
+    uintptr_t pb = (uintptr_t)(*(llgo2_gc_hdr* const*)b);
+    return (pa > pb) - (pa < pb);
+}
 
 static void gc_wl_push(gc_worklist* wl, llgo2_gc_hdr* hdr) {
     if (wl->len >= wl->cap) {
@@ -254,19 +331,35 @@ static void gc_wl_push(gc_worklist* wl, llgo2_gc_hdr* hdr) {
     wl->data[wl->len++] = hdr;
 }
 
-static void gc_mark_ptr(gc_worklist* wl, void* p) {
-    if (!p) return;
-    uintptr_t addr = (uintptr_t)p;
+static llgo2_gc_hdr* gc_find_hdr_sorted(const gc_worklist* wl, uintptr_t addr) {
+    if (wl->sorted_len == 0 || addr < wl->min_addr || addr >= wl->max_addr) return NULL;
+    if (wl->sorted != NULL) {
+        size_t lo = 0, hi = wl->sorted_len;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            uintptr_t start = (uintptr_t)(wl->sorted[mid] + 1);
+            if (start <= addr) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo == 0) return NULL;
+        llgo2_gc_hdr* h = wl->sorted[lo - 1];
+        uintptr_t start = (uintptr_t)(h + 1);
+        if (addr >= start && addr < start + (uintptr_t)h->size) return h;
+        return NULL;
+    }
     for (llgo2_gc_hdr* h = g_gc_all_objs; h != NULL; h = h->next) {
         uintptr_t start = (uintptr_t)(h + 1);
-        uintptr_t end = start + (uintptr_t)h->size;
-        if (addr >= start && addr < end) {
-            if (!h->marked) {
-                h->marked = 1;
-                gc_wl_push(wl, h);
-            }
-            return;
-        }
+        if (addr >= start && addr < start + (uintptr_t)h->size) return h;
+    }
+    return NULL;
+}
+
+static void gc_mark_ptr(gc_worklist* wl, void* p) {
+    if (!p) return;
+    llgo2_gc_hdr* h = gc_find_hdr_sorted(wl, (uintptr_t)p);
+    if (h && !h->marked) {
+        h->marked = 1;
+        gc_wl_push(wl, h);
     }
 }
 
@@ -283,6 +376,72 @@ static void gc_scan_region_exact(gc_worklist* wl, void* base, int64_t ptrdata, u
             }
         }
     }
+}
+
+static void gc_scan_conservative_range(gc_worklist* wl, uintptr_t lo, uintptr_t hi) {
+    size_t step = sizeof(void*);
+    lo = (lo + step - 1) & ~(step - 1);
+    hi = hi & ~(step - 1);
+    for (uintptr_t p = lo; p < hi; p += step) {
+        void* word = NULL;
+        memcpy(&word, (const void*)p, sizeof(void*));
+        uintptr_t addr = (uintptr_t)word;
+        if (addr >= wl->min_addr && addr < wl->max_addr) {
+            gc_mark_ptr(wl, word);
+        }
+    }
+}
+
+typedef struct llgo2_weak_entry {
+    void*           obj;
+    llgo2_gc_hdr*   hdr;
+    _Atomic(void*)* cell;
+    int             active;
+} llgo2_weak_entry;
+
+static llgo2_weak_entry* g_weak_entries = NULL;
+static int64_t g_weak_len = 0;
+static int64_t g_weak_cap = 0;
+
+void* __llgo2_weak_register(void* p) {
+    if (!p) return NULL;
+    gc_hard_lock();
+    for (int64_t i = 0; i < g_weak_len; i++) {
+        if (g_weak_entries[i].active && g_weak_entries[i].obj == p) {
+            void* cell = (void*)g_weak_entries[i].cell;
+            gc_hard_unlock();
+            return cell;
+        }
+    }
+    gc_flush_all_tls_buckets_locked();
+    uintptr_t addr = (uintptr_t)p;
+    llgo2_gc_hdr* owner = NULL;
+    for (llgo2_gc_hdr* h = g_gc_all_objs; h != NULL; h = h->next) {
+        uintptr_t start = (uintptr_t)(h + 1);
+        if (addr >= start && addr < start + (uintptr_t)h->size) {
+            owner = h;
+            break;
+        }
+    }
+    _Atomic(void*)* cell = (_Atomic(void*)*)calloc(1, sizeof(_Atomic(void*)));
+    if (!cell) {
+        gc_hard_unlock();
+        return NULL;
+    }
+    atomic_store_explicit(cell, p, memory_order_release);
+    if (g_weak_len == g_weak_cap) {
+        int64_t nc = g_weak_cap == 0 ? 16 : g_weak_cap * 2;
+        g_weak_entries = (llgo2_weak_entry*)realloc(g_weak_entries, (size_t)nc * sizeof(llgo2_weak_entry));
+        g_weak_cap = nc;
+    }
+    g_weak_entries[g_weak_len++] = (llgo2_weak_entry){ p, owner, cell, 1 };
+    gc_hard_unlock();
+    return (void*)cell;
+}
+
+void* __llgo2_weak_load(void* u) {
+    if (!u) return NULL;
+    return atomic_load_explicit((_Atomic(void*)*)u, memory_order_acquire);
 }
 
 typedef struct llgo2_finalizer {
@@ -353,15 +512,72 @@ void __llgo2_stop_cleanup(uint64_t id) {
 }
 
 void __llgo2_gc_collect(void) {
-    GC_LOCK();
+#if LLGO2_HAS_PTHREAD
+    volatile uintptr_t saved_regs[16];
+    llgo2_spill_callee_saved_regs(saved_regs);
+#endif
+    gc_hard_lock();
+    atomic_store_explicit(&g_gc_active_atomic, 1u, memory_order_release);
+    g_gc_in_progress = true;
+    g_gc_alloc_since_gc = 0;
+    // Snapshot closed slabs BEFORE flushing TLS buckets so every object from a
+    // can_free slab is guaranteed to be flushed into g_gc_all_objs.
+    for (llgo2_gc_slab* s = g_gc_slabs; s != NULL; s = s->next) {
+        s->live_count = 0;
+        s->can_free = atomic_load_explicit(&s->closed, memory_order_acquire);
+    }
     gc_flush_all_tls_buckets_locked();
     SCHED_LOCK();
-    gc_worklist wl = { NULL, 0, 0 };
+    gc_worklist wl = { NULL, 0, 0, NULL, 0, ~(uintptr_t)0, 0 };
+
+    // Build sorted address index of all heap objects for O(log N) marking.
+    size_t obj_count = 0;
+    for (llgo2_gc_hdr* h = g_gc_all_objs; h != NULL; h = h->next) {
+        uintptr_t start = (uintptr_t)(h + 1);
+        uintptr_t end = start + (uintptr_t)h->size;
+        if (start < wl.min_addr) wl.min_addr = start;
+        if (end > wl.max_addr) wl.max_addr = end;
+        obj_count++;
+    }
+    wl.sorted_len = obj_count;
+    if (obj_count > 0) {
+        wl.sorted = (llgo2_gc_hdr**)malloc(obj_count * sizeof(llgo2_gc_hdr*));
+        if (wl.sorted) {
+            size_t idx = 0;
+            for (llgo2_gc_hdr* h = g_gc_all_objs; h != NULL; h = h->next) {
+                wl.sorted[idx++] = h;
+            }
+            qsort(wl.sorted, obj_count, sizeof(llgo2_gc_hdr*), gc_cmp_hdr_ptr);
+        }
+    }
 
     // 1. Exact global pointer roots.
     for (int64_t i = 0; i < g_gc_num_globals; i++) {
         gc_scan_region_exact(&wl, g_gc_globals[i].addr, g_gc_globals[i].ptrdata, g_gc_globals[i].bitmap);
     }
+
+    // 1b. Conservative scan of calling thread's C stack + spilled registers so
+    // live local variables held across runtime.GC() are never prematurely freed.
+#if LLGO2_HAS_PTHREAD
+    if (obj_count > 0) {
+        gc_scan_conservative_range(&wl, (uintptr_t)&saved_regs, (uintptr_t)&saved_regs + sizeof(saved_regs));
+        uintptr_t stack_lo = (uintptr_t)&saved_regs;
+        uintptr_t stack_hi = llgo2_current_stack_top();
+        if (stack_hi > stack_lo && (stack_hi - stack_lo) <= (16u * 1024u * 1024u)) {
+            gc_scan_conservative_range(&wl, stack_lo, stack_hi);
+        }
+        // Also scan any OS threads currently parked in __llgo2_coro_run_sync.
+        int32_t m_hi = atomic_load_explicit(&g_m_states_hi, memory_order_acquire);
+        for (int32_t i = 0; i < m_hi && i < LLGO2_MAX_M_STATES; i++) {
+            if (atomic_load_explicit(&__llgo2_m_states[i].in_use, memory_order_acquire) == 0) continue;
+            uintptr_t psp = atomic_load_explicit(&__llgo2_m_states[i].gc_parked_sp, memory_order_acquire);
+            uintptr_t phi = __llgo2_m_states[i].gc_stack_hi;
+            if (psp != 0 && phi > psp && (phi - psp) <= (16u * 1024u * 1024u)) {
+                gc_scan_conservative_range(&wl, psp, phi);
+            }
+        }
+    }
+#endif
 
     // 2. Exact stackless coroutine frames (active, queued, and channel-parked).
     extern void __llgo2_coro_gc_mark_tls(void* wl_ptr, void (*mark_fn)(void*, void*));
@@ -396,19 +612,38 @@ void __llgo2_gc_collect(void) {
             gc_scan_region_exact(&wl, (void*)(h + 1), h->ptrdata, h->bitmap);
         }
     }
+    free(wl.sorted);
     free(wl.data);
+
+    // 4b. Clear weak pointers targeting unreachable objects before sweeping.
+    for (int64_t i = 0; i < g_weak_len; i++) {
+        if (g_weak_entries[i].active && g_weak_entries[i].hdr != NULL && !g_weak_entries[i].hdr->marked) {
+            atomic_store_explicit(g_weak_entries[i].cell, NULL, memory_order_release);
+            g_weak_entries[i].active = 0;
+        }
+    }
+    if (g_weak_len > 64) {
+        int64_t w = 0;
+        for (int64_t i = 0; i < g_weak_len; i++) {
+            if (g_weak_entries[i].active) g_weak_entries[w++] = g_weak_entries[i];
+        }
+        g_weak_len = w;
+    }
 
     // 5. Sweep unmarked heap objects, detaching any ready finalizers/cleanups.
     llgo2_finalizer* ready = NULL;
     int64_t ready_len = 0, ready_cap = 0;
+    int64_t live_bytes = 0;
     llgo2_gc_hdr** pp = &g_gc_all_objs;
     while (*pp != NULL) {
         llgo2_gc_hdr* h = *pp;
         if (!h->marked) {
-            void* obj = (void*)(h + 1);
+            uintptr_t start = (uintptr_t)(h + 1);
+            uintptr_t end = start + (uintptr_t)h->size;
             int keep_alive = 0;
             for (int64_t i = 0; i < g_fin_len; i++) {
-                if (g_finalizers[i].active && g_finalizers[i].obj == obj) {
+                uintptr_t fobj = (uintptr_t)g_finalizers[i].obj;
+                if (g_finalizers[i].active && fobj >= start && fobj < end) {
                     if (ready_len == ready_cap) {
                         int64_t nc = ready_cap == 0 ? 8 : ready_cap * 2;
                         ready = (llgo2_finalizer*)realloc(ready, (size_t)nc * sizeof(llgo2_finalizer));
@@ -423,6 +658,11 @@ void __llgo2_gc_collect(void) {
             }
             if (keep_alive) {
                 h->marked = 0;
+                live_bytes += h->size;
+                if (h->from_slab) {
+                    llgo2_gc_slab* slab = (llgo2_gc_slab*)((uint8_t*)h - h->slab_off);
+                    slab->live_count++;
+                }
                 pp = &h->next;
             } else {
                 *pp = h->next;
@@ -434,9 +674,33 @@ void __llgo2_gc_collect(void) {
             }
         } else {
             h->marked = 0;
+            live_bytes += h->size;
+            if (h->from_slab) {
+                llgo2_gc_slab* slab = (llgo2_gc_slab*)((uint8_t*)h - h->slab_off);
+                slab->live_count++;
+            }
             pp = &h->next;
         }
     }
+
+    int64_t next_thresh = live_bytes * 2;
+    if (next_thresh < 32 * 1024 * 1024) next_thresh = 32 * 1024 * 1024;
+    g_gc_next_threshold = next_thresh;
+
+    // 5b. Reclaim completely empty closed 64 KiB GC slabs back to OS allocator.
+    llgo2_gc_slab** sp = &g_gc_slabs;
+    while (*sp != NULL) {
+        llgo2_gc_slab* s = *sp;
+        if (s->can_free && s->live_count == 0) {
+            *sp = s->next;
+            free(s);
+            g_gc_live_slabs--;
+            g_gc_freed_slabs++;
+        } else {
+            sp = &s->next;
+        }
+    }
+
     // Compact inactive finalizers if array grew large.
     if (g_fin_len > 32) {
         int64_t w = 0;
@@ -447,7 +711,9 @@ void __llgo2_gc_collect(void) {
     }
     g_gc_cycles++;
     SCHED_UNLOCK();
-    GC_UNLOCK();
+    g_gc_in_progress = false;
+    atomic_store_explicit(&g_gc_active_atomic, 0u, memory_order_release);
+    gc_hard_unlock();
 
     // 6. Execute ready finalizers/cleanups outside GC/scheduler locks.
     for (int64_t i = 0; i < ready_len; i++) {
@@ -461,13 +727,15 @@ void __llgo2_gc_collect(void) {
 }
 
 int64_t __llgo2_gc_live_count(void) {
-    GC_LOCK();
+    gc_hard_lock();
     gc_flush_all_tls_buckets_locked();
     int64_t n = g_gc_live_objs;
-    GC_UNLOCK();
+    gc_hard_unlock();
     return n;
 }
 int64_t __llgo2_gc_freed_count(void) { return g_gc_freed_objs; }
+int64_t __llgo2_gc_live_slabs(void) { return g_gc_live_slabs; }
+int64_t __llgo2_gc_freed_slabs(void) { return g_gc_freed_slabs; }
 int64_t __llgo2_gc_cycles(void) { return g_gc_cycles; }
 
 void __llgo2_set_preempt(int32_t v) {

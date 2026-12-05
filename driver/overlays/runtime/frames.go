@@ -26,7 +26,7 @@ func (f *Func) FileLine(pc uintptr) (file string, line int) {
 	if f == nil {
 		return "", 0
 	}
-	return f.name, 0
+	return f.name, 1
 }
 
 func FuncForPC(pc uintptr) *Func {
@@ -69,16 +69,18 @@ func (ci *Frames) Next() (frame Frame, more bool) {
 	fn := FuncForPC(pc)
 	name := ""
 	var entry uintptr
+	line := 0
 	if fn != nil {
 		name = fn.Name()
 		entry = fn.Entry()
+		line = 1
 	}
 	frame = Frame{
 		PC:       pc,
 		Func:     fn,
 		Function: name,
 		File:     name,
-		Line:     0,
+		Line:     line,
 		Entry:    entry,
 	}
 	return frame, ci.idx < len(ci.pcs)
@@ -119,7 +121,7 @@ func Caller(skip int) (pc uintptr, file string, line int, ok bool) {
 	if fn == nil {
 		return pcs[0], "", 0, true
 	}
-	return pcs[0], fn.Name(), 0, true
+	return pcs[0], fn.Name(), 1, true
 }
 
 func Stack(buf []byte, all bool) int {

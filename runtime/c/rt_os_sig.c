@@ -81,7 +81,7 @@ void __llgo2_bytes_to_str(llgo2_string* out, const void* ptr, int64_t len) {
 
 void __llgo2_str_to_bytes(llgo2_slice* out, const void* ptr, int64_t len) {
     if (!ptr || len <= 0) {
-        out->data = NULL;
+        out->data = &g_llgo2_zerobase;
         out->len = 0;
         out->cap = 0;
         return;
@@ -465,9 +465,43 @@ void __llgo2_sleep_ns(int64_t ns) {
 static int g_argc = 0;
 static char** g_argv = NULL;
 
+#if LLGO2_HAS_PTHREAD && (defined(__APPLE__) || defined(__linux__))
+static void llgo2_crash_handler(int sig) {
+    void* bt[64];
+    int n = backtrace(bt, 64);
+    fprintf(stderr, "\n=== llgo2 crash signal %d ===\n", sig);
+    backtrace_symbols_fd(bt, n, 2);
+    _exit(128 + sig);
+}
+#endif
+
+int64_t __llgo2_executable_path(char* buf, int64_t cap);
+
+// Weak alias to Go stdlib `os.executablePath`: if package `os` is linked, its
+// strong definition wins and __llgo2_rt_init_args populates it before os.init();
+// if package `os` is NOT linked, this weak symbol resolves cleanly with zero
+// undefined-symbol errors.
+#if defined(__APPLE__)
+__attribute__((weak)) llgo2_string llgo2_os_executable_path __asm__("_os.executablePath") = { NULL, 0 };
+#else
+__attribute__((weak)) llgo2_string llgo2_os_executable_path __asm__("os.executablePath") = { NULL, 0 };
+#endif
+static char g_llgo2_exec_path_buf[4096];
+
 void __llgo2_rt_init_args(int32_t argc, char** argv) {
     g_argc = argc;
     g_argv = argv;
+    int64_t ep_len = __llgo2_executable_path(g_llgo2_exec_path_buf, (int64_t)sizeof(g_llgo2_exec_path_buf));
+    if (ep_len > 0) {
+        llgo2_os_executable_path.data = g_llgo2_exec_path_buf;
+        llgo2_os_executable_path.len = ep_len;
+    }
+#if LLGO2_HAS_PTHREAD && (defined(__APPLE__) || defined(__linux__))
+    if (getenv("LLGO2_TRACE_CRASH") != NULL) {
+        signal(SIGSEGV, llgo2_crash_handler);
+        signal(SIGBUS, llgo2_crash_handler);
+    }
+#endif
 }
 
 int64_t __llgo2_arg_count(void) {
@@ -561,6 +595,26 @@ int64_t __llgo2_getpagesize(void) {
 #endif
 }
 
+int64_t __llgo2_executable_path(char* buf, int64_t cap) {
+    if (!buf || cap <= 1) return 0;
+#ifdef __APPLE__
+    uint32_t sz = (uint32_t)cap;
+    if (_NSGetExecutablePath(buf, &sz) == 0) {
+        return (int64_t)strlen(buf);
+    }
+    return 0;
+#elif defined(__linux__)
+    ssize_t n = readlink("/proc/self/exe", buf, (size_t)(cap - 1));
+    if (n > 0) {
+        buf[n] = '\0';
+        return (int64_t)n;
+    }
+    return 0;
+#else
+    return 0;
+#endif
+}
+
 int32_t __llgo2_fcntl(int32_t fd, int32_t cmd, int32_t arg, int32_t* out_errno) {
 #if LLGO2_HAS_PTHREAD
     errno = 0;
@@ -628,6 +682,36 @@ static struct {
     { 0, 6, 'f', 'u', 'n', 'c', '(', ')', 0 }
 };
 
+void __llgo2_rtype_set_ptr(void* elem_rt, void* ptr_rt) {
+    if (!elem_rt || !ptr_rt) return;
+    llgo2_rtype* rt = (llgo2_rtype*)elem_rt;
+    if (rt->ptr_to_this == 0) {
+        rt->ptr_to_this = __llgo2_reflect_add_off(ptr_rt);
+    }
+}
+
+void __llgo2_rtype_set_type_off(int32_t* slot, void* target_rt) {
+    if (!slot || !target_rt) return;
+    int32_t cur = *slot;
+    if (cur == 0 || cur == 0x7FFFFFFF) {
+        *slot = __llgo2_reflect_add_off(target_rt);
+    }
+}
+
+void __llgo2_rtype_set_ptr_batch(void* const* pairs, int64_t n) {
+    if (!pairs || n <= 0) return;
+    for (int64_t i = 0; i < n; i++) {
+        __llgo2_rtype_set_ptr(pairs[i * 2], pairs[i * 2 + 1]);
+    }
+}
+
+void __llgo2_rtype_set_type_off_batch(void* const* pairs, int64_t n) {
+    if (!pairs || n <= 0) return;
+    for (int64_t i = 0; i < n; i++) {
+        __llgo2_rtype_set_type_off((int32_t*)pairs[i * 2], pairs[i * 2 + 1]);
+    }
+}
+
 void* __llgo2_reflect_resolve_off(void* base, int32_t off) {
     if (off == 0) return NULL;
     if (off == 0x7FFFFFFF) return (void*)&g_llgo2_stub_func_rtype;
@@ -667,6 +751,71 @@ uintptr_t __llgo2_type_hash(const void* t_ptr, const void* p, uintptr_t seed) {
         }
         return __llgo2_type_hash(dyn, iv->data, (uintptr_t)h);
     }
+    static _Atomic uint64_t g_nan_hash_ctr = 0x517cc1b727220a95ULL;
+    if (k == 13) { // float32
+        float f = 0.0f;
+        memcpy(&f, p, 4);
+        if (f != f) {
+            uint64_t c = atomic_fetch_add_explicit(&g_nan_hash_ctr, 0x9e3779b97f4a7c15ULL, memory_order_relaxed);
+            return (uintptr_t)llgo2_wymix((uint64_t)seed ^ c, 0xe7037ed1a0b428dbULL);
+        }
+        if (f == 0.0f) f = 0.0f;
+        uint32_t bits = 0;
+        memcpy(&bits, &f, 4);
+        return (uintptr_t)llgo2_wymix((uint64_t)seed ^ (uint64_t)bits, 0xa0761d6478bd642fULL);
+    }
+    if (k == 14) { // float64
+        double d = 0.0;
+        memcpy(&d, p, 8);
+        if (d != d) {
+            uint64_t c = atomic_fetch_add_explicit(&g_nan_hash_ctr, 0x9e3779b97f4a7c15ULL, memory_order_relaxed);
+            return (uintptr_t)llgo2_wymix((uint64_t)seed ^ c, 0xe7037ed1a0b428dbULL);
+        }
+        if (d == 0.0) d = 0.0;
+        uint64_t bits = 0;
+        memcpy(&bits, &d, 8);
+        return (uintptr_t)llgo2_wymix((uint64_t)seed ^ bits, 0xa0761d6478bd642fULL);
+    }
+    if (k == 15) { // complex64
+        float re = 0.0f, im = 0.0f;
+        memcpy(&re, p, 4);
+        memcpy(&im, (const char*)p + 4, 4);
+        uintptr_t h1 = __llgo2_type_hash(&(llgo2_rtype){.size = 4, .kind = 13}, &re, seed);
+        return __llgo2_type_hash(&(llgo2_rtype){.size = 4, .kind = 13}, &im, h1);
+    }
+    if (k == 16) { // complex128
+        double re = 0.0, im = 0.0;
+        memcpy(&re, p, 8);
+        memcpy(&im, (const char*)p + 8, 8);
+        uintptr_t h1 = __llgo2_type_hash(&(llgo2_rtype){.size = 8, .kind = 14}, &re, seed);
+        return __llgo2_type_hash(&(llgo2_rtype){.size = 8, .kind = 14}, &im, h1);
+    }
+    if (k == 17) { // array: { llgo2_rtype base; const llgo2_rtype* elem; const llgo2_rtype* slice; uintptr_t len; }
+        typedef struct { llgo2_rtype base; const llgo2_rtype* elem; const llgo2_rtype* slice; uintptr_t len; } llgo2_array_rtype;
+        const llgo2_array_rtype* at = (const llgo2_array_rtype*)rt;
+        if (at->elem && at->len > 0) {
+            uintptr_t h = seed;
+            for (uintptr_t i = 0; i < at->len; i++) {
+                h = __llgo2_type_hash((void*)at->elem, (const uint8_t*)p + i * (size_t)at->elem->size, h);
+            }
+            return h;
+        }
+        return seed;
+    }
+    if (k == 25) { // struct: { llgo2_rtype base; const uint8_t* pkg_path; const llgo2_sfield* fields; int64_t len; int64_t cap; }
+        typedef struct { const uint8_t* name; const llgo2_rtype* typ; uintptr_t offset; } llgo2_sfield_abi;
+        typedef struct { llgo2_rtype base; const uint8_t* pkg_path; const llgo2_sfield_abi* fields; int64_t len; int64_t cap; } llgo2_struct_rtype;
+        const llgo2_struct_rtype* st = (const llgo2_struct_rtype*)rt;
+        uintptr_t h = seed;
+        for (int64_t i = 0; i < st->len; i++) {
+            const llgo2_sfield_abi* f = &st->fields[i];
+            if (f->name && f->name[1] == 1 && f->name[2] == '_') continue;
+            if (f->typ) {
+                h = __llgo2_type_hash((void*)f->typ, (const uint8_t*)p + f->offset, h);
+            }
+        }
+        return h;
+    }
     const uint8_t* bytes = (const uint8_t*)p;
     int64_t len = rt->size;
     if (k == 24) { // string
@@ -682,9 +831,112 @@ uintptr_t __llgo2_type_hash(const void* t_ptr, const void* p, uintptr_t seed) {
     return (uintptr_t)h;
 }
 
+bool __llgo2_type_equal(const void* t, const void* a, const void* b) {
+    if (!t || !a || !b) return a == b;
+    const llgo2_rtype* rt = (const llgo2_rtype*)t;
+    uint8_t k = rt->kind & 0x1f;
+    if (k == 13) { // float32
+        float fa = 0.0f, fb = 0.0f;
+        memcpy(&fa, a, 4); memcpy(&fb, b, 4);
+        return fa == fb;
+    }
+    if (k == 14) { // float64
+        double da = 0.0, db = 0.0;
+        memcpy(&da, a, 8); memcpy(&db, b, 8);
+        return da == db;
+    }
+    if (k == 15) { // complex64
+        float ra = 0.0f, ia = 0.0f, rb = 0.0f, ib = 0.0f;
+        memcpy(&ra, a, 4); memcpy(&ia, (const char*)a + 4, 4);
+        memcpy(&rb, b, 4); memcpy(&ib, (const char*)b + 4, 4);
+        return ra == rb && ia == ib;
+    }
+    if (k == 16) { // complex128
+        double ra = 0.0, ia = 0.0, rb = 0.0, ib = 0.0;
+        memcpy(&ra, a, 8); memcpy(&ia, (const char*)a + 8, 8);
+        memcpy(&rb, b, 8); memcpy(&ib, (const char*)b + 8, 8);
+        return ra == rb && ia == ib;
+    }
+    if (k == 24) { // string
+        const llgo2_string* sa = (const llgo2_string*)a;
+        const llgo2_string* sb = (const llgo2_string*)b;
+        if (sa->len != sb->len) return false;
+        if (sa->len <= 0) return true;
+        return memcmp(sa->data, sb->data, (size_t)sa->len) == 0;
+    }
+    if (k == 20) { // interface
+        const llgo2_iface* ia = (const llgo2_iface*)a;
+        const llgo2_iface* ib = (const llgo2_iface*)b;
+        return __llgo2_iface_eq(ia->vtable, ia->data, ib->vtable, ib->data, 1, 1);
+    }
+    if (k == 17) { // array
+        typedef struct { llgo2_rtype base; const llgo2_rtype* elem; const llgo2_rtype* slice; uintptr_t len; } llgo2_array_rtype;
+        const llgo2_array_rtype* at = (const llgo2_array_rtype*)rt;
+        if (!at->elem) return true;
+        for (uintptr_t i = 0; i < at->len; i++) {
+            if (!__llgo2_type_equal(at->elem,
+                                    (const uint8_t*)a + i * (size_t)at->elem->size,
+                                    (const uint8_t*)b + i * (size_t)at->elem->size)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (k == 25) { // struct
+        typedef struct { const uint8_t* name; const llgo2_rtype* typ; uintptr_t offset; } llgo2_sfield_abi;
+        typedef struct { llgo2_rtype base; const uint8_t* pkg_path; const llgo2_sfield_abi* fields; int64_t len; int64_t cap; } llgo2_struct_rtype;
+        const llgo2_struct_rtype* st = (const llgo2_struct_rtype*)rt;
+        for (int64_t i = 0; i < st->len; i++) {
+            const llgo2_sfield_abi* f = &st->fields[i];
+            if (f->name && f->name[1] == 1 && f->name[2] == '_') continue;
+            if (f->typ && !__llgo2_type_equal(f->typ,
+                                              (const uint8_t*)a + f->offset,
+                                              (const uint8_t*)b + f->offset)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (rt->size <= 0) return true;
+    return memcmp(a, b, (size_t)rt->size) == 0;
+}
+
+bool LLGO2_SWIFTCALL __llgo2_type_equal_rt_fv(void* LLGO2_SWIFTSELF fv, const void* a, const void* b) {
+    void* rt = fv ? ((void* const*)fv)[1] : NULL;
+    return __llgo2_type_equal(rt, a, b);
+}
+
 uintptr_t LLGO2_SWIFTCALL __llgo2_map_hasher_fv(void* LLGO2_SWIFTSELF fv, const void* key_ptr, uintptr_t seed) {
     void* key_rt = fv ? ((void* const*)fv)[1] : NULL;
     return __llgo2_type_hash(key_rt, key_ptr, seed);
+}
+
+uint64_t __llgo2_iface_key_hash(const void* p) {
+    if (!p) return 0;
+    const llgo2_iface* iv = (const llgo2_iface*)p;
+    if (!iv->vtable) return 0x9e3779b97f4a7c15ULL;
+    const llgo2_rtype* dyn = (const llgo2_rtype*)iv->vtable;
+    if (!rtype_get_meta(dyn)) {
+        const llgo2_rtype* maybe = *(const llgo2_rtype* const*)iv->vtable;
+        if (maybe && rtype_get_meta(maybe)) dyn = maybe;
+    }
+    if (!dyn) return 0x9e3779b97f4a7c15ULL;
+    if (!dyn->eq_fv) {
+        panic_throw_runtime_error("runtime error: hash of unhashable type");
+    }
+    uint64_t h = (uint64_t)dyn->hash32 ^ ((uint64_t)dyn->kind << 32) ^ ((uint64_t)dyn->size << 40);
+    if ((dyn->tflag & (1u << 5)) != 0) {
+        uintptr_t pv = (uintptr_t)iv->data;
+        return (uint64_t)__llgo2_type_hash(dyn, &pv, (uintptr_t)h);
+    }
+    return (uint64_t)__llgo2_type_hash(dyn, iv->data, (uintptr_t)h);
+}
+
+bool __llgo2_iface_key_eq(const void* a, const void* b) {
+    if (!a || !b) return a == b;
+    const llgo2_iface* ia = (const llgo2_iface*)a;
+    const llgo2_iface* ib = (const llgo2_iface*)b;
+    return __llgo2_iface_eq(ia->vtable, ia->data, ib->vtable, ib->data, 1, 1);
 }
 
 /* ==================== CGo Runtime Bridge ==================== */

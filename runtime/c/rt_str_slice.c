@@ -117,6 +117,10 @@ void __llgo2_panic_nil(void) {
     panic_throw_runtime_error("runtime error: invalid memory address or nil pointer dereference");
 }
 
+void __llgo2_panic_simd_imm(void) {
+    panic_throw_runtime_error("runtime error: out-of-range immediate for simd intrinsic");
+}
+
 void __attribute__((weak)) __llgo2_go_panic_div0(void) {}
 
 void __llgo2_panic_div0(void) {
@@ -177,10 +181,11 @@ typedef struct {
 static uint8_t g_llgo2_zerobase = 0;
 
 void __llgo2_slice_make(llgo2_slice* out, int64_t elem_size, int64_t len, int64_t cap) {
-    if (len < 0 || cap < len) {
-        fprintf(stderr, "panic: runtime error: makeslice: len/cap out of range (%lld, %lld)\n",
-                (long long)len, (long long)cap);
-        abort();
+    if (len < 0) {
+        panic_throw_runtime_error("runtime error: makeslice: len out of range");
+    }
+    if (cap < len) {
+        panic_throw_runtime_error("runtime error: makeslice: cap out of range");
     }
     void* data = &g_llgo2_zerobase;
     if (cap > 0 && elem_size > 0) {
@@ -188,8 +193,9 @@ void __llgo2_slice_make(llgo2_slice* out, int64_t elem_size, int64_t len, int64_
         if (total <= 512) {
             data = llgo2_tls_bump_alloc(total);
         } else {
-            llgo2_record_alloc(total);
-            data = calloc((size_t)cap, (size_t)elem_size);
+            int64_t ptrdata = (elem_size < (int64_t)sizeof(void*)) ? 0 : (int64_t)total;
+            uint64_t bitmap = (elem_size < (int64_t)sizeof(void*)) ? 0 : ~0ULL;
+            data = __llgo2_alloc_gc((int64_t)total, ptrdata, bitmap);
         }
     }
     out->data = data;
@@ -208,7 +214,14 @@ void __llgo2_slice_grow(llgo2_slice* s, int64_t elem_size, int64_t new_len) {
         new_cap = new_len;
     }
     size_t total = (size_t)new_cap * (size_t)elem_size;
-    void* next = total <= 512 ? llgo2_tls_bump_alloc(total) : calloc((size_t)new_cap, (size_t)elem_size);
+    void* next;
+    if (total <= 512) {
+        next = llgo2_tls_bump_alloc(total);
+    } else {
+        int64_t ptrdata = (elem_size < (int64_t)sizeof(void*)) ? 0 : (int64_t)total;
+        uint64_t bitmap = (elem_size < (int64_t)sizeof(void*)) ? 0 : ~0ULL;
+        next = __llgo2_alloc_gc((int64_t)total, ptrdata, bitmap);
+    }
     if (s->data && s->len > 0) {
         memcpy(next, s->data, (size_t)(s->len * elem_size));
     }
@@ -225,7 +238,7 @@ void __llgo2_slice_append_slice(llgo2_slice* dst, const void* src_ptr, int64_t s
     int64_t new_len = old_len + src_len;
     __llgo2_slice_grow(dst, elem_size, new_len);
     if (src_ptr) {
-        memcpy((uint8_t*)dst->data + (size_t)(old_len * elem_size), src_ptr, (size_t)(src_len * elem_size));
+        memmove((uint8_t*)dst->data + (size_t)(old_len * elem_size), src_ptr, (size_t)(src_len * elem_size));
     } else {
         memset((uint8_t*)dst->data + (size_t)(old_len * elem_size), 0, (size_t)(src_len * elem_size));
     }
@@ -243,5 +256,44 @@ void __llgo2_slice_clear(void* ptr, int64_t len, int64_t elem_size) {
     if (!ptr || len <= 0) return;
     if (elem_size <= 0) elem_size = 1;
     memset(ptr, 0, (size_t)(len * elem_size));
+}
+
+static inline double llgo2_inf2one(double f) {
+    double g = isinf(f) ? 1.0 : 0.0;
+    return copysign(g, f);
+}
+
+// Go runtime.complex128div (Smith's Algorithm 116 + C99 G.5.1 Inf/NaN rules).
+void __llgo2_complex128_div(double a, double b, double c, double d, double* out_r, double* out_i) {
+    double e, f;
+    if (fabs(c) >= fabs(d)) {
+        double ratio = d / c;
+        double denom = c + ratio * d;
+        e = (a + b * ratio) / denom;
+        f = (b - a * ratio) / denom;
+    } else {
+        double ratio = c / d;
+        double denom = d + ratio * c;
+        e = (a * ratio + b) / denom;
+        f = (b * ratio - a) / denom;
+    }
+    if (isnan(e) && isnan(f)) {
+        if (c == 0.0 && d == 0.0 && (!isnan(a) || !isnan(b))) {
+            e = copysign(INFINITY, c) * a;
+            f = copysign(INFINITY, c) * b;
+        } else if ((isinf(a) || isinf(b)) && isfinite(c) && isfinite(d)) {
+            a = llgo2_inf2one(a);
+            b = llgo2_inf2one(b);
+            e = INFINITY * (a * c + b * d);
+            f = INFINITY * (b * c - a * d);
+        } else if ((isinf(c) || isinf(d)) && isfinite(a) && isfinite(b)) {
+            c = llgo2_inf2one(c);
+            d = llgo2_inf2one(d);
+            e = 0.0 * (a * c + b * d);
+            f = 0.0 * (b * c - a * d);
+        }
+    }
+    if (out_r) *out_r = e;
+    if (out_i) *out_i = f;
 }
 

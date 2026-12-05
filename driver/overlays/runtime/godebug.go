@@ -16,8 +16,47 @@ func write(fd uintptr, p unsafe.Pointer, n int32) int32 {
 	return int32(c_write_raw(int32(fd), p, uintptr(n)))
 }
 
+var (
+	godebugUpdateFn func(string, string)
+	godebugEnvVal   string
+	godebugEnvInit  bool
+)
+
+func godebugReadInitialEnv() string {
+	n := rtEnvCount()
+	for i := int64(0); i < n; i++ {
+		var l int64
+		p := rtEnvPtr(i, &l)
+		s := unsafe.String(p, int(l))
+		if len(s) >= 8 && s[:8] == "GODEBUG=" {
+			return s[8:]
+		}
+	}
+	return ""
+}
+
+func godebugNotifyEnv(k, v string) {
+	if k != "GODEBUG" {
+		return
+	}
+	godebugEnvVal = v
+	godebugEnvInit = true
+	if godebugUpdateFn != nil {
+		godebugUpdateFn("", v)
+	}
+}
+
 //go:linkname godebugSetUpdate internal/godebug.setUpdate
-func godebugSetUpdate(update func(string, string)) {}
+func godebugSetUpdate(update func(string, string)) {
+	godebugUpdateFn = update
+	if update != nil {
+		if !godebugEnvInit {
+			godebugEnvVal = godebugReadInitialEnv()
+			godebugEnvInit = true
+		}
+		update("", godebugEnvVal)
+	}
+}
 
 //go:linkname godebugSetNewIncNonDefault internal/godebug.setNewIncNonDefault
 func godebugSetNewIncNonDefault(newIncNonDefault func(string) func()) {}

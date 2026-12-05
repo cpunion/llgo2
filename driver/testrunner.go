@@ -234,6 +234,7 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 	mainSrc.WriteString("\t\"os\"\n")
 	mainSrc.WriteString("\t\"testing\"\n")
 	mainSrc.WriteString("\t\"testing/internal/testdeps\"\n")
+	mainSrc.WriteString("\t_ \"unsafe\"\n")
 	if needIntPkg {
 		fmt.Fprintf(&mainSrc, "\t_testpkg %q\n", impPath)
 	} else if len(augSources) > 0 {
@@ -261,7 +262,7 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 		fmt.Fprintf(&mainSrc, "\t{Name: %q, F: _extpkg.%s},\n", bn, bn)
 	}
 	mainSrc.WriteString("}\n\n")
-	mainSrc.WriteString("func main() {\n")
+	mainSrc.WriteString("//go:linkname llgo2TestBinary testing.testBinary\nvar llgo2TestBinary string\n\nfunc init() { llgo2TestBinary = \"1\" }\n\nfunc main() {\n")
 	mainSrc.WriteString("\tm := testing.MainStart(testdeps.TestDeps{}, tests, benchmarks, nil, nil)\n")
 	if hasIntTestMain {
 		mainSrc.WriteString("\t_testpkg.TestMain(m)\n\tos.Exit(0)\n")
@@ -299,9 +300,7 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 	if len(runArgs) == 0 {
 		runArgs = []string{"-test.v"}
 	}
-	cmd := exec.Command(binPath, runArgs...)
-	cmd.Dir = absPkgDir
-	out, runErr := cmd.CombinedOutput()
+	out, runErr := runTestBinary(binPath, absPkgDir, runArgs)
 	res := &TestResult{
 		Tests:  allTestNames,
 		Output: string(out),

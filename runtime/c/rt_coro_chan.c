@@ -250,11 +250,21 @@ static llgo2_coro* wq_pop(llgo2_coro** head, llgo2_coro** tail) {
 }
 
 static bool g_next_spawn_is_main = false;
+static _Atomic bool g_main_is_coro = false;
 
 void __llgo2_sched_begin_main(void) {
     SCHED_LOCK();
     g_next_spawn_is_main = true;
+    atomic_store_explicit(&g_main_is_coro, true, memory_order_release);
     SCHED_UNLOCK();
+}
+
+int64_t __llgo2_num_goroutine(void) {
+    int64_t n = atomic_load_explicit(&g_total_coros, memory_order_acquire);
+    if (!atomic_load_explicit(&g_main_is_coro, memory_order_acquire)) {
+        n += 1;
+    }
+    return n < 1 ? 1 : n;
 }
 
 int32_t __llgo2_sched_done(void) {
@@ -553,11 +563,27 @@ void __llgo2_coro_run_sync(void* resume_fn, void* frame) {
                 atomic_store_explicit(&self.wake_word, 0u, memory_order_relaxed);
                 break;
             }
+            volatile uintptr_t sync_regs[16];
+            llgo2_spill_callee_saved_regs(sync_regs);
+            llgo2_m_state* my_m = __llgo2_tls_m_state;
+            if (my_m) {
+                my_m->gc_stack_hi = llgo2_current_stack_top();
+                atomic_store_explicit(&my_m->gc_parked_sp, (uintptr_t)&sync_regs[0], memory_order_release);
+                atomic_fetch_add_explicit(&g_gc_parked_threads, 1, memory_order_release);
+            }
             __llgo2_entersyscall();
             if (atomic_load_explicit(&self.wake_word, memory_order_acquire) == 2u) {
                 llgo2_futex_wait(&self.wake_word, 2u);
             }
             __llgo2_exitsyscall();
+            if (my_m) {
+                atomic_fetch_sub_explicit(&g_gc_parked_threads, 1, memory_order_acq_rel);
+                atomic_store_explicit(&my_m->gc_parked_sp, 0u, memory_order_release);
+                if (__builtin_expect(atomic_load_explicit(&g_gc_active_atomic, memory_order_acquire) != 0, 0)) {
+                    llgo2_fast_lock(&g_gc_mu);
+                    llgo2_fast_unlock(&g_gc_mu);
+                }
+            }
         }
 #else
         for (;;) {
@@ -901,12 +927,21 @@ static void sched_spawn_bg_locked(int count) {
     }
 }
 
+static _Atomic bool g_bg_sysmon_started = false;
+static void* sysmon_pthread_entry(void* arg);
+
 void __llgo2_sched_ensure_bg(void) {
     if (!atomic_exchange_explicit(&g_bg_workers_started, true, memory_order_acq_rel)) {
         g_multi_core = true;
         SCHED_LOCK();
         sched_spawn_bg_locked(8);
         SCHED_UNLOCK();
+        if (!atomic_exchange_explicit(&g_bg_sysmon_started, true, memory_order_acq_rel)) {
+            pthread_t sm;
+            if (pthread_create(&sm, NULL, sysmon_pthread_entry, NULL) == 0) {
+                pthread_detach(sm);
+            }
+        }
         return;
     }
     SCHED_LOCK();
@@ -1022,8 +1057,11 @@ void __llgo2_sched_run(void) {
 #if LLGO2_HAS_PTHREAD
     int64_t nprocs = g_gomaxprocs;
     pthread_t sysmon_tid;
-    atomic_store_explicit(&g_sysmon_stop, false, memory_order_release);
-    bool has_sysmon = (pthread_create(&sysmon_tid, NULL, sysmon_pthread_entry, NULL) == 0);
+    bool has_sysmon = false;
+    if (!atomic_load_explicit(&g_bg_sysmon_started, memory_order_acquire)) {
+        atomic_store_explicit(&g_sysmon_stop, false, memory_order_release);
+        has_sysmon = (pthread_create(&sysmon_tid, NULL, sysmon_pthread_entry, NULL) == 0);
+    }
     if (nprocs > 1) {
         g_multi_core = true;
         __llgo2_tls_lq_flush();

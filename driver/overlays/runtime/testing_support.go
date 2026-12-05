@@ -60,8 +60,9 @@ func ReadMemStats(m *MemStats) {
 	if m == nil {
 		return
 	}
-	var mallocs, frees, totalBytes uint64
-	rtMemStats(&mallocs, &frees, &totalBytes)
+	mallocs := rtMemStatsMallocs()
+	frees := rtMemStatsFrees()
+	totalBytes := rtMemStatsBytes()
 	*m = MemStats{
 		Alloc:      totalBytes,
 		TotalAlloc: totalBytes,

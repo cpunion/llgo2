@@ -2,6 +2,7 @@
 #define LLGO2_RT_CORE_H
 
 #include <inttypes.h>
+#include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -28,6 +29,7 @@
 #endif
 #endif
 #ifdef __APPLE__
+#include <mach-o/dyld.h>
 #include <sys/sysctl.h>
 // Private Darwin kernel futex (used by libc++, libdispatch, Go runtime, Rust parking_lot).
 extern int __ulock_wait(uint32_t operation, void* addr, uint64_t value, uint32_t timeout);
@@ -89,15 +91,39 @@ _Atomic int64_t __llgo2_cwrap_count = 0;
 _Atomic int64_t __llgo2_in_c_count = 0;
 _Atomic int64_t __llgo2_sysmon_tick_count = 0;
 static _Atomic int64_t g_detached_m_count = 0;
+static _Atomic int64_t g_gc_parked_threads = 0;
+static _Atomic uint32_t g_gc_active_atomic = 0;
 static int64_t  g_gomaxprocs = 1;
+
+static inline uintptr_t llgo2_current_stack_top(void) {
+#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
+    return (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+#elif defined(__linux__) && LLGO2_HAS_PTHREAD
+    pthread_attr_t attr;
+    uintptr_t hi = 0;
+    if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+        void* sbase = NULL;
+        size_t ssz = 0;
+        if (pthread_attr_getstack(&attr, &sbase, &ssz) == 0) {
+            hi = (uintptr_t)sbase + ssz;
+        }
+        pthread_attr_destroy(&attr);
+    }
+    return hi;
+#else
+    return 0;
+#endif
+}
 
 // ADR-09: Per-M 64B-aligned C-call state table for ~1ns inline TLS enter/exit
 // and lazy sysmon Detach-M (zero atomic RMW, zero global cache-line bounces).
 #define LLGO2_MAX_M_STATES 320
 typedef struct __attribute__((aligned(64))) llgo2_m_state {
-    _Atomic uint64_t in_c_since; // 0 = in Go, 1 = entered C, >=2 = sysmon timestamp
-    _Atomic uint32_t detached;   // 0 = normal, 1 = detached by sysmon -> exitsyscall_slow
-    _Atomic uint32_t in_use;     // 0 = free, 1 = owned by OS thread
+    _Atomic uint64_t  in_c_since;   // 0 = in Go, 1 = entered C, >=2 = sysmon timestamp
+    _Atomic uint32_t  detached;     // 0 = normal, 1 = detached by sysmon -> exitsyscall_slow
+    _Atomic uint32_t  in_use;       // 0 = free, 1 = owned by OS thread
+    _Atomic uintptr_t gc_parked_sp; // Non-zero while parked in __llgo2_coro_run_sync
+    uintptr_t         gc_stack_hi;  // High address (top) of this OS thread's C stack
 } llgo2_m_state;
 
 llgo2_m_state __llgo2_m_states[LLGO2_MAX_M_STATES];
@@ -112,6 +138,8 @@ static inline llgo2_m_state* llgo2_m_state_claim(void) {
                 memory_order_acq_rel, memory_order_relaxed)) {
             atomic_store_explicit(&__llgo2_m_states[i].in_c_since, 0u, memory_order_relaxed);
             atomic_store_explicit(&__llgo2_m_states[i].detached, 0u, memory_order_relaxed);
+            atomic_store_explicit(&__llgo2_m_states[i].gc_parked_sp, 0u, memory_order_relaxed);
+            __llgo2_m_states[i].gc_stack_hi = 0;
             int32_t hi = atomic_load_explicit(&g_m_states_hi, memory_order_relaxed);
             while (i + 1 > hi && !atomic_compare_exchange_weak_explicit(
                     &g_m_states_hi, &hi, i + 1, memory_order_release, memory_order_relaxed)) {}
@@ -175,6 +203,45 @@ static inline void llgo2_cpu_pause(void) {
     __asm__ volatile("yield" ::: "memory");
 #elif defined(__x86_64__) || defined(__i386__)
     __asm__ volatile("pause" ::: "memory");
+#endif
+}
+
+// Spill callee-saved general-purpose registers onto the C stack for conservative
+// GC root scanning without pulling in libc setjmp/longjmp symbols on DWARF-EH targets.
+static inline void llgo2_spill_callee_saved_regs(volatile uintptr_t out[16]) {
+#if defined(__aarch64__) || defined(__arm64__)
+    register uintptr_t r19 __asm__("x19");
+    register uintptr_t r20 __asm__("x20");
+    register uintptr_t r21 __asm__("x21");
+    register uintptr_t r22 __asm__("x22");
+    register uintptr_t r23 __asm__("x23");
+    register uintptr_t r24 __asm__("x24");
+    register uintptr_t r25 __asm__("x25");
+    register uintptr_t r26 __asm__("x26");
+    register uintptr_t r27 __asm__("x27");
+    register uintptr_t r28 __asm__("x28");
+    register uintptr_t r29 __asm__("x29");
+    out[0] = r19; out[1] = r20; out[2] = r21; out[3] = r22;
+    out[4] = r23; out[5] = r24; out[6] = r25; out[7] = r26;
+    out[8] = r27; out[9] = r28; out[10] = r29;
+    __asm__ volatile("" : : "r"(out) : "memory");
+#elif defined(__x86_64__)
+    uintptr_t rbx, rbp, r12, r13, r14, r15;
+    __asm__ volatile(
+        "movq %%rbx, %0\n\t"
+        "movq %%rbp, %1\n\t"
+        "movq %%r12, %2\n\t"
+        "movq %%r13, %3\n\t"
+        "movq %%r14, %4\n\t"
+        "movq %%r15, %5\n\t"
+        : "=r"(rbx), "=r"(rbp), "=r"(r12), "=r"(r13), "=r"(r14), "=r"(r15)
+        :
+        : "memory");
+    out[0] = rbx; out[1] = rbp; out[2] = r12;
+    out[3] = r13; out[4] = r14; out[5] = r15;
+    __asm__ volatile("" : : "r"(out) : "memory");
+#else
+    (void)out;
 #endif
 }
 
@@ -364,8 +431,8 @@ static LLGO2_TLS uint8_t* tls_bump_end = NULL;
 static inline void* llgo2_tls_bump_alloc(size_t n) {
     llgo2_record_alloc(n ? n : 1);
     if (n <= 512) {
-        size_t aligned = (n + 7u) & ~7u;
-        if (aligned == 0) aligned = 8;
+        size_t aligned = (n + 15u) & ~15u;
+        if (aligned == 0) aligned = 16;
         if (__builtin_expect(tls_bump_cur != NULL && (size_t)(tls_bump_end - tls_bump_cur) >= aligned, 1)) {
             uint8_t* p = tls_bump_cur;
             tls_bump_cur = p + aligned;

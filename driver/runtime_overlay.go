@@ -26,7 +26,7 @@ var internalRuntimeMapsOverlayFS embed.FS
 // fmt, encoding/json, syscall, time, os, io/fs, sync, sync/atomic, slices,
 // sort, strconv, strings, bytes, unicode/utf8, math, cmp, ...) to compile
 // directly from unmodified GOROOT source + Plan 9 assembly (.s).
-func llgo2RuntimePackage(spec *target.Spec, goVer string) *PackageFiles {
+func llgo2RuntimePackage(spec *target.Spec, goVer, goroot string) *PackageFiles {
 	entries, err := fs.ReadDir(runtimeOverlayFS, "overlays/runtime")
 	if err != nil {
 		panic("driver: failed to read embedded runtime overlay: " + err.Error())
@@ -39,10 +39,11 @@ func llgo2RuntimePackage(spec *target.Spec, goVer string) *PackageFiles {
 		Src: fmt.Sprintf(`package runtime
 
 const (
-	GOOS   = %q
-	GOARCH = %q
+	GOOS          = %q
+	GOARCH        = %q
+	defaultGOROOT = %q
 )
-`, spec.GOOS, spec.GOARCH),
+`, spec.GOOS, spec.GOARCH, goroot),
 	})
 	for _, ent := range entries {
 		if ent.IsDir() {

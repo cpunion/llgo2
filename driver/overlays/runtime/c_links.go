@@ -92,6 +92,18 @@ func rtGoexit() int32
 //go:linkname rtMemStats C.__llgo2_memstats
 func rtMemStats(mallocs, frees, totalBytes *uint64)
 
+//llgo:nonblocking
+//go:linkname rtMemStatsMallocs C.__llgo2_memstats_mallocs
+func rtMemStatsMallocs() uint64
+
+//llgo:nonblocking
+//go:linkname rtMemStatsFrees C.__llgo2_memstats_frees
+func rtMemStatsFrees() uint64
+
+//llgo:nonblocking
+//go:linkname rtMemStatsBytes C.__llgo2_memstats_bytes
+func rtMemStatsBytes() uint64
+
 //go:linkname rtSchedEnsureBG C.__llgo2_sched_ensure_bg
 func rtSchedEnsureBG()
 
@@ -134,6 +146,9 @@ func rtExit(code int32)
 //go:linkname rtGetpagesize C.__llgo2_getpagesize
 func rtGetpagesize() int64
 
+//go:linkname rtExecutablePath C.__llgo2_executable_path
+func rtExecutablePath(buf *byte, cap int64) int64
+
 //go:linkname rtFcntl C.__llgo2_fcntl
 func rtFcntl(fd, cmd, arg int32, outErr *int32) int32
 
@@ -154,6 +169,9 @@ func rtTypeHash(t, p unsafe.Pointer, seed uintptr) uintptr
 
 //go:linkname rtSchedDone C.__llgo2_sched_done
 func rtSchedDone() int32
+
+//go:linkname rtNumGoroutine C.__llgo2_num_goroutine
+func rtNumGoroutine() int64
 
 //go:linkname rtNetpollOpen C.__llgo2_netpoll_open
 func rtNetpollOpen(fd int32) unsafe.Pointer
@@ -193,6 +211,12 @@ func rtAddCleanup(obj, fv unsafe.Pointer) uint64
 
 //go:linkname rtStopCleanup C.__llgo2_stop_cleanup
 func rtStopCleanup(id uint64)
+
+//go:linkname rtWeakRegister C.__llgo2_weak_register
+func rtWeakRegister(p unsafe.Pointer) unsafe.Pointer
+
+//go:linkname rtWeakLoad C.__llgo2_weak_load
+func rtWeakLoad(u unsafe.Pointer) unsafe.Pointer
 
 //go:linkname rtBacktrace C.__llgo2_backtrace
 func rtBacktrace(buf *uintptr, cap int64) int64

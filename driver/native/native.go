@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/xgo-dev/llgo2/directive"
 )
@@ -25,6 +26,8 @@ type CompileRequest struct {
 	CacheDir   string   // Optional persistent content-addressed cache dir
 	TempDir    string   // Scratch directory if CacheDir is empty
 }
+
+var nativeTmpSeq uint64
 
 // CompileUnit compiles a single C/C++ translation unit into a .o file, reusing
 // a cached object file whenever the source, compiler flags, target, and every
@@ -60,8 +63,9 @@ func CompileUnit(req CompileRequest) (objPath string, cacheHit bool, err error) 
 		cc = "clang++"
 	}
 
-	tmpObj := objPath + ".tmp.o"
-	depPath := objPath + ".tmp.d"
+	seq := atomic.AddUint64(&nativeTmpSeq, 1)
+	tmpObj := fmt.Sprintf("%s.%d.%d.tmp.o", objPath, os.Getpid(), seq)
+	depPath := fmt.Sprintf("%s.%d.%d.tmp.d", objPath, os.Getpid(), seq)
 	defer os.Remove(depPath)
 
 	args := []string{"-c", "-ffunction-sections", "-fdata-sections"}

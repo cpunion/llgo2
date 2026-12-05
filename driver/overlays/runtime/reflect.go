@@ -124,6 +124,7 @@ type rtRMethod struct {
 	Name    *byte
 	NameLen int64
 	Fn      unsafe.Pointer
+	TFn     unsafe.Pointer
 }
 
 type rtImethod struct {
