@@ -166,7 +166,7 @@ This document records the authoritative architecture decisions for `llgo2` so th
 ---
 
 ## Milestone Execution Order
-- **M19**: Runtime & Scheduler Breakthrough + Plan9asm + Full `llvm.*` & Minimal `llgo.*` + Unified `internal/abi` RTTI & Zero-`libffi` `reflect.Call`/`MakeFunc`
-- **M20**: Cross-Package Inlining + Escape/BCE Upgrades + Unused Global Init Binary Size Pruning + DWARF EH (`invoke`/`landingpad`)
-- **M21**: Unmodified GOROOT `testing` + ADR-09 Zero-Overhead Direct C/CGo + Go Language `test/` + `llgo/test` + GOROOT Stdlib Test Matrix Gate
-- **M22**: First-Class `TypeVector` + `OpSIMD` + MIR FMV (100% Go 1.27 `simd/archsimd` & `simd` Midway)
+- **M19 (Done)**: Runtime & Scheduler Breakthrough + Plan9asm + Full `llvm.*` & Minimal `llgo.*` + Unified `internal/abi` RTTI & Zero-`libffi` `reflect.Call`/`MakeFunc`
+- **M20 (Done)**: Cross-Package Inlining + Escape/BCE Upgrades + Unused Global Init Binary Size Pruning + DWARF EH (`invoke`/`landingpad`)
+- **M21 (Done)**: Unmodified GOROOT `testing` + ADR-09 Zero-Overhead Direct C/CGo + Go Language `test/` + `llgo/test` + GOROOT Stdlib Test Matrix Gate
+- **M22 (Done)**: First-Class `TypeVector` + `OpSIMD` + MIR FMV (100% Go 1.27 `simd/archsimd` & `simd` Midway — 24/24 unmodified GOROOT `simd` tests PASS at `-O 2`)

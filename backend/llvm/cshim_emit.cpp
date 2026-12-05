@@ -408,6 +408,9 @@ int llgo2_compile_unit(llgo2_session* sess,
         d.has_closure_env = (flags & 8) != 0;
         d.available_externally = (flags & 16) != 0;
         d.no_inline = (flags & 32) != 0;
+        if ((flags & 64) != 0) {
+            d.target_features = r.str();
+        }
         if (d.available_externally) {
             avail_ext_syms.insert(d.sym);
         }
@@ -512,6 +515,9 @@ int llgo2_compile_unit(llgo2_session* sess,
         }
         if (d.no_inline) {
             fn->addFnAttr(llvm::Attribute::NoInline);
+        }
+        if (!d.target_features.empty()) {
+            fn->addFnAttr("target-features", d.target_features);
         }
         ul.funcs_by_sym[d.sym] = fn;
         if (!d.go_name.empty()) ul.funcs_by_goname[d.go_name] = fn;
@@ -1177,6 +1183,9 @@ int llgo2_compile_unit(llgo2_session* sess,
                                 return -1;
                             }
                             llvals[vid] = builder.CreateStructGEP(lty, basePtr, static_cast<unsigned>(wv.aux_int));
+                        } else if (basePtr && lty->isVectorTy()) {
+                            // ADR-07: simd/archsimd internal field `.vals` starts at byte offset 0 of `<N x T>`.
+                            llvals[vid] = basePtr;
                         }
                         break;
                     }
@@ -1190,6 +1199,10 @@ int llgo2_compile_unit(llgo2_session* sess,
                                 return -1;
                             }
                             llvals[vid] = builder.CreateExtractValue(sv, {static_cast<unsigned>(wv.aux_int)});
+                        } else if (sv && sv->getType()->isVectorTy() && lty && !lty->isVoidTy()) {
+                            auto* tmp = getScratchAlloca(sv->getType());
+                            builder.CreateStore(sv, tmp);
+                            llvals[vid] = builder.CreateLoad(lty, tmp);
                         }
                         break;
                     }
@@ -1306,8 +1319,9 @@ int llgo2_compile_unit(llgo2_session* sess,
                                 builder.SetInsertPoint(okBB);
                                 exitBBs[bi] = okBB;
                             }
-                            llvm::Value* gep = builder.CreateInBoundsGEP(lty, ptr, idx);
-                            llvals[vid] = builder.CreateLoad(lty, gep);
+                            llvm::Type* gepTy = (lty && !lty->isVoidTy()) ? lty : llvm::Type::getInt8Ty(sess->ctx);
+                            llvm::Value* gep = builder.CreateInBoundsGEP(gepTy, ptr, idx);
+                            llvals[vid] = builder.CreateLoad(gepTy, gep);
                         } else if (auto* aty = llvm::dyn_cast<llvm::ArrayType>(sv->getType())) {
                             if (!skipBounds) {
                                 llvm::Value* alen = llvm::ConstantInt::get(ul.wordIntTy(), aty->getNumElements());
@@ -1353,7 +1367,8 @@ int llgo2_compile_unit(llgo2_session* sess,
                             llvals[vid] = builder.CreateInBoundsGEP(aty, base, {llvm::ConstantInt::get(ul.wordIntTy(), 0), idx});
                         } else if (wv.aux_int == 2 && base) {
                             // Pointer-to-array (*[N]T): GEP directly without loading the array by value.
-                            llvals[vid] = builder.CreateInBoundsGEP(lty, base, idx);
+                            llvm::Type* gepTy = (lty && !lty->isVoidTy()) ? lty : llvm::Type::getInt8Ty(sess->ctx);
+                            llvals[vid] = builder.CreateInBoundsGEP(gepTy, base, idx);
                         } else if (base && base->getType()->isStructTy()) {
                             llvm::Value* ptr = builder.CreateExtractValue(base, {0});
                             if (!skipBounds) {
@@ -1368,7 +1383,8 @@ int llgo2_compile_unit(llgo2_session* sess,
                                 builder.SetInsertPoint(okBB);
                                 exitBBs[bi] = okBB;
                             }
-                            llvals[vid] = builder.CreateInBoundsGEP(lty, ptr, idx);
+                            llvm::Type* gepTy = (lty && !lty->isVoidTy()) ? lty : llvm::Type::getInt8Ty(sess->ctx);
+                            llvals[vid] = builder.CreateInBoundsGEP(gepTy, ptr, idx);
                         }
                         break;
                     }
@@ -1518,6 +1534,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                             llvm::Value* arrLen = llvm::ConstantInt::get(ul.wordIntTy(), wv.aux_int);
                             emitSliceSubBounds(arrLen);
                             llvm::Type* elemTy = (wv.type < ul.types.size()) ? ul.toLLVMType(ul.types[wv.type].elem) : llvm::Type::getInt8Ty(sess->ctx);
+                            if (!elemTy || elemTy->isVoidTy()) elemTy = llvm::Type::getInt8Ty(sess->ctx);
                             llvm::Value* newPtr = builder.CreateInBoundsGEP(elemTy, base, lo);
                             llvm::Value* oldCap = maxCap ? maxCap : arrLen;
                             llvm::Value* newCap = builder.CreateSub(oldCap, lo);
@@ -1540,6 +1557,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                             llvm::Value* baseCap = builder.CreateExtractValue(base, {2});
                             emitSliceSubBounds(baseCap);
                             llvm::Type* elemTy = (wv.type < ul.types.size()) ? ul.toLLVMType(ul.types[wv.type].elem) : llvm::Type::getInt8Ty(sess->ctx);
+                            if (!elemTy || elemTy->isVoidTy()) elemTy = llvm::Type::getInt8Ty(sess->ctx);
                             llvm::Value* newPtr = builder.CreateInBoundsGEP(elemTy, basePtr, lo);
                             llvm::Value* oldCap = maxCap ? maxCap : baseCap;
                             llvm::Value* newCap = builder.CreateSub(oldCap, lo);
@@ -1586,6 +1604,12 @@ int llgo2_compile_unit(llgo2_session* sess,
                     case OpExtractTuple: {
                         llvm::Value* tup = llvals[arg_of(wv, 0)];
                         if (tup && tup->getType()->isStructTy()) {
+                            auto* st = llvm::cast<llvm::StructType>(tup->getType());
+                            if (wv.aux_int < 0 || static_cast<unsigned>(wv.aux_int) >= st->getNumElements()) {
+                                llgo2::set_err(err_out, "OpExtractTuple index out of range in " + wf.name +
+                                    " idx=" + std::to_string(wv.aux_int) + " numElems=" + std::to_string(st->getNumElements()));
+                                return -1;
+                            }
                             llvals[vid] = builder.CreateExtractValue(tup, {static_cast<unsigned>(wv.aux_int)});
                         }
                         break;
@@ -3080,6 +3104,32 @@ int llgo2_compile_unit(llgo2_session* sess,
                         exitBBs[bi] = contBB;
                         break;
                     }
+                    case OpSIMD: {
+                        uint16_t n_simd_args = wv.arg_len > 0 ? wv.arg_len - 1 : 0;
+                        llvm::SmallVector<llvm::Value*, 4> sArgs;
+                        llvm::SmallVector<uint32_t, 4> sArgTids;
+                        sArgs.reserve(n_simd_args);
+                        sArgTids.reserve(n_simd_args);
+                        for (uint16_t ai = 0; ai < n_simd_args; ai++) {
+                            uint32_t aid = arg_of(wv, ai);
+                            sArgs.push_back(llvals[aid]);
+                            sArgTids.push_back(aid < wf.values.size() ? wf.values[aid].type : 0);
+                        }
+                        uint16_t sop = static_cast<uint16_t>(wv.aux_int & 0xFFFF);
+                        int64_t imm = wv.aux_int >> 16;
+                        std::string simdErr;
+                        llvm::BasicBlock* exitBB = exitBBs[bi];
+                        llvm::Value* res = llgo2::emit_simd_op(
+                            mod, builder, ul, llfn, exitBB, sop, imm, wv.aux_sym,
+                            sArgs, sArgTids, lty, wv.type, &simdErr);
+                        exitBBs[bi] = exitBB;
+                        if (!simdErr.empty()) {
+                            llgo2::set_err(err_out, simdErr);
+                            return -1;
+                        }
+                        if (res) llvals[vid] = res;
+                        break;
+                    }
                     case OpIntrinsic: {
                         uint16_t n_intr_args = wv.arg_len > 0 ? wv.arg_len - 1 : 0;
                         if (wv.aux_int == -1) {
@@ -3363,6 +3413,13 @@ int llgo2_compile_unit(llgo2_session* sess,
                             callee = it2->second;
                         } else {
                             callee = ul.getOrDeclareRuntime(wv.aux_sym);
+                        }
+                        if (!callee && wv.aux_sym.rfind("simd/archsimd.", 0) == 0 &&
+                            wv.aux_sym.size() > 7 && wv.aux_sym.compare(wv.aux_sym.size() - 7, 7, ".String") == 0 &&
+                            wv.arg_len >= 2 && llvals[arg_of(wv, 0)]) {
+                            auto* ft = llvm::FunctionType::get(ul.stringStructTy(), {llvals[arg_of(wv, 0)]->getType()}, false);
+                            callee = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, wv.aux_sym, &mod);
+                            ul.funcs_by_sym[wv.aux_sym] = callee;
                         }
                         if (!callee) {
                             // Unresolved builtin (e.g. panic in unreachable branch) -> trap safely.

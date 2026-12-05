@@ -105,6 +105,7 @@ uint8_t UnitLowering::toGoABIKind(uint8_t hirKind) {
         case TypeSlice:     return 23;
         case TypeString:    return 24;
         case TypeStruct:    return 25;
+        case TypeVector:    return 25;
         case TypeUnsafePtr: return 26;
         default:            return 0;
     }
@@ -212,6 +213,12 @@ llvm::Type* UnitLowering::toLLVMType(uint32_t tid) {
         case TypeArray: {
             llvm::Type* et = toLLVMType(t.elem);
             res = llvm::ArrayType::get(et, static_cast<uint64_t>(t.length >= 0 ? t.length : 0));
+            break;
+        }
+        case TypeVector: {
+            llvm::Type* et = toLLVMType(t.elem);
+            uint64_t lanes = static_cast<uint64_t>(t.length > 0 ? t.length : 1);
+            res = llvm::FixedVectorType::get(et, lanes);
             break;
         }
         case TypeTuple: {
@@ -439,6 +446,11 @@ llvm::Value* UnitLowering::coerceValue(llvm::IRBuilder<>& builder, llvm::Value* 
     }
     if (srcTy->isFloatingPointTy() && dstTy->isIntegerTy()) {
         return isUnsigned ? builder.CreateFPToUI(v, dstTy) : builder.CreateFPToSI(v, dstTy);
+    }
+    if (srcTy->isVectorTy() && dstTy->isVectorTy()) {
+        if (srcTy->getPrimitiveSizeInBits() == dstTy->getPrimitiveSizeInBits()) {
+            return builder.CreateBitCast(v, dstTy);
+        }
     }
     if (srcTy->isPointerTy() && dstTy->isIntegerTy()) return builder.CreatePtrToInt(v, dstTy);
     if (srcTy->isIntegerTy() && dstTy->isPointerTy()) return builder.CreateIntToPtr(v, dstTy);

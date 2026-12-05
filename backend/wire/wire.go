@@ -124,7 +124,13 @@ func Encode(unit *backend.Unit) []byte {
 		if d.NoInline {
 			flags |= 1 << 5
 		}
+		if d.TargetFeatures != "" {
+			flags |= 1 << 6
+		}
 		w.WriteByte(flags)
+		if d.TargetFeatures != "" {
+			writeStr(&w, d.TargetFeatures)
+		}
 		writeU32(&w, uint32(len(d.ParamTypes)))
 		for _, pt := range d.ParamTypes {
 			writeU32(&w, uint32(pt))

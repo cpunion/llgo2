@@ -83,6 +83,7 @@ const (
 	TypeTuple
 	TypeComplex64
 	TypeComplex128
+	TypeVector // ADR-07: First-class SIMD vector/mask (<Len x Elem>; IsMask distinguishes masks)
 )
 
 // FieldDesc describes one struct field in canonical layout order.
@@ -105,6 +106,7 @@ type TypeDesc struct {
 	CallConv    directive.CallConv
 	Elem        TypeID
 	Len         int64
+	IsMask      bool
 	Fields      []FieldDesc
 	Methods     []StrID // Method names on concrete/pointer types for abi.UncommonType (exported-first, sorted)
 }

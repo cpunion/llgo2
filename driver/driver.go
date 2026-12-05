@@ -904,6 +904,25 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		}
 	}
 
+	// Stage M22 (ADR-07): MIR-level Function Multi-Versioning (FMV).
+	// Outlines CPU-feature-guarded SIMD subgraphs into sibling functions with explicit
+	// LLVM "target-features" attributes + NoInline (zero LLVM IR reverse-engineering).
+	if fmvClones := pass.RunUnitFMV(unit.Funcs, reader.Pkg, spec, nil); len(fmvClones) > 0 {
+		for _, cf := range fmvClones {
+			unit.Funcs = append(unit.Funcs, cf)
+			fd := backend.FuncDecl{
+				Sym:            cf.Name,
+				GoName:         cf.Name,
+				ParamTypes:     cf.ParamTypes,
+				ResultTypes:    cf.ResultTypes,
+				NoInline:       cf.NoInline,
+				TargetFeatures: cf.TargetFeatures,
+			}
+			classifyFuncDecl(spec, reader.Pkg.Types, &fd)
+			unit.Decls = append(unit.Decls, fd)
+		}
+	}
+
 	// Stage M4: Pure-Go stackless coroutine lowering (mir/coro) for any Async/Spawned functions.
 	loweredFuncs, loweredMap, coroAnalysis, err := coro.LowerUnit(unit.Funcs, reader.Pkg, paramTypesBySym, resultTypeBySym, int64(spec.PointerSize))
 	if err != nil {

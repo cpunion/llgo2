@@ -341,6 +341,14 @@ func NewLoader(mod *ModuleInfo, goroot string, spec *target.Spec, overlay map[st
 	for _, bt := range spec.BuildTags {
 		tags[bt] = true
 	}
+	if goexp := os.Getenv("GOEXPERIMENT"); goexp != "" {
+		for _, tok := range strings.Split(goexp, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok != "" && !strings.HasPrefix(tok, "no") {
+				tags["goexperiment."+tok] = true
+			}
+		}
+	}
 	// Release tags go1.1..go1.N according to module GoVersion.
 	maxMinor := parseMinor(mod.GoVersion)
 	for m := 1; m <= maxMinor; m++ {
@@ -501,6 +509,11 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 	}
 	if impPath == "internal/runtime/maps" {
 		return llgo2InternalRuntimeMapsPackage(l.stdGoVersion()), nil
+	}
+	// ADR-07: Automatically enable goexperiment.simd when loading stdlib simd/* packages
+	// so user code importing "simd" or "simd/archsimd" works cleanly on Go 1.27+.
+	if (impPath == "simd" || strings.HasPrefix(impPath, "simd/")) && !l.Tags["goexperiment.simd"] {
+		l.Tags["goexperiment.simd"] = true
 	}
 	dir, isStd, err := l.resolveDir(impPath)
 	if err != nil {

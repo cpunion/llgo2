@@ -13,6 +13,7 @@ import (
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/internal/gofront/syntax"
 	"github.com/xgo-dev/llgo2/internal/gofront/types2"
+	"github.com/xgo-dev/llgo2/layout"
 )
 
 // Build constructs a Unified HIR Package directly from a CheckedPackage.
@@ -664,6 +665,14 @@ func (b *builder) internType(t types2.Type) TypeID {
 				}
 			}
 		}
+	}
+	if elemT, lanes, isMask, isVec := layout.SIMDVectorSpec(t, b.cp.Layout.Spec.GOARCH); isVec {
+		td.Kind = TypeVector
+		td.Elem = b.internType(elemT)
+		td.Len = lanes
+		td.IsMask = isMask
+		b.pkg.Types[id] = td
+		return id
 	}
 	switch u := t.Underlying().(type) {
 	case *types2.Basic:

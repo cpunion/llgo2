@@ -596,6 +596,14 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 				auxInt = -1 // Dynamic LLVM intrinsic (sym is "llvm.*")
 			}
 		}
+		if op == OpCall {
+			if mapped := MidwayArchStringSym(sym); mapped != "" {
+				sym = mapped
+			} else if sop, imm, ok := MatchSIMDCall(sym, mb.pkg, e.Type); ok {
+				op = OpSIMD
+				auxInt = int64(sop) | (imm << 16)
+			}
+		}
 		res := mb.fn.Emit(mb.curBlock, op, e.Type, auxInt, sym, flags, e.Line, args...)
 		mb.curMem = res
 		return res

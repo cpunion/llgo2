@@ -226,3 +226,16 @@ All ADR-01 through ADR-08 decisions are now approved; proceeding to execute M19�
     - 未修改 GOROOT Go 1.27.3 30 个核心标准库包：**19/30 全过（含全部分配计数测试）**，**30/30 功能测试 100% 全过**（零超时、零崩溃）；
     - `GOROOT/test`（145 个 `// run` 语言规范测试）：**86/145 通过**（较基线 35/60 大幅提升）；
     - `llgo/test/go`（127 个独立编译器边界测试）：**68/127 通过**。
+- **2026-12-05 — M22（ADR-07 原生 SIMD `TypeVector` + `OpSIMD` + MIR FMV 全面落地与验证）**：
+  - 完整实现 ADR-07 四大核心组件（零外部依赖、保持根模块 Go 1.20 兼容）：
+    1. **原生一等向量类型 `TypeVector` 与目标 ABI 对齐**（`layout/simd.go`, `layout/layout.go`, `hir/hir.go`, `hir/codec.go`, `hir/build.go`, `backend/llvm/cshim_types.cpp`）：识别 Go 1.27 `simd/archsimd`、`simd/internal/bridge`（128/256/512-bit 向量与掩码）及 `simd` Midway（`Int8s`..`Float64s`, `Mask8s`..`Mask64s`），直接映射到 LLVM `<N x T>`（`arm64` 16B 对齐上限、`amd64` 16/32/64B 自然对齐、`wasm` 16B、`HasPointers: false`，支持 `structs.HostLayout` 结构体对齐）。
+    2. **单一声明式 `OpSIMD`（71 条向量操作）**（`mir/mir.go`, `mir/simd.go`, `mir/build_expr.go`, `backend/llvm/cshim_simd.cpp`, `backend/llvm/cshim_emit.cpp`）：直接将 `simd/archsimd.*`（含内部 `bitSelect`/`broadcast1To*`）与 `simd.*` Midway 算子降级为原生 LLVM 向量指令/内建（`fadd`/`llvm.fma`/`llvm.smax`/`aarch64.neon.pmull64`/`aarch64.neon.tbl1`/`select <N x i1>` 等），并自动启用 `goexperiment.simd`（`driver/loader.go`）；同步修复 `hir/build_iface.go` 中泛型单态化类型参数装箱到 `any` 时未先 `resolveType` 的根因缺陷。
+    3. **MIR 级函数多版本化 FMV**（`mir/pass/fmv.go`, `driver/driver.go`, `backend/wire/wire.go`, `backend/llvm/cshim_emit.cpp`）：直接在 Go-MIR CFG 上识别 `archsimd.X86.*()` 特性守卫分支（AVX/AVX2/AVX512/FMA/VAES/VNNI/GFNI/VBMI/VPOPCNTDQ/VPCLMULQDQ/SHA），将守卫子图外提为带 `TargetFeatures` + `NoInline` 的兄弟函数 `<fn>$fmv$<feat>.<n>`（零 LLVM IR 逆向工程）。
+    4. **指令级与端到端回归测试**：
+       - [m22_simd_test.go](file:///Users/lijie/source/goplus/llgo2/backend/llvm/m22_simd_test.go)：
+         - `TestM22NativeArchSIMDAndNEONCodegen`：验证 LLVM IR（`fadd <4 x float>`、`llvm.fma.v4f32`、`add <4 x i32>`、`icmp slt <4 x i32>`、`select <4 x i1>`）、`otool -tv` ARM64 NEON 真实机器指令（`fadd.4s`、`fmla.4s`、`add.4s`）及 10 项算子实跑结果；
+         - `TestM22MIRFunctionMultiVersioningAMD64`：跨目标编译 `linux/amd64` 并验证外提 `fmvdemo.add256$fmv$avx2.1` + `"target-features"="+avx2,+avx"` + `fadd <8 x float>`；
+         - `TestM22MidwaySIMD`：验证 `simd` Midway 向量 IR（`add <16 x i8>`、`llvm.smax.v16i8`、`llvm.fma.v4f32`）与实跑正确性。
+       - [simd_test.go](file:///Users/lijie/source/goplus/llgo2/layout/simd_test.go) 与 [fmv_test.go](file:///Users/lijie/source/goplus/llgo2/mir/pass/fmv_test.go)（Go 1.20 根模块单测）。
+       - **未修改 GOROOT Go 1.27.3 官方 `src/simd` 测试套件实测**：`GOEXPERIMENT=simd llgo2 test -O 2 -short $GOROOT/src/simd` **24/24 全部通过**（`Emulated: false`, `HasHWCLMUL: true`）。
+  - 验证门禁：Go 1.20 零依赖门禁全绿，全量 `go test -count=1 ./backend/llvm ./cmd/llgo2`（91.8s）全绿。

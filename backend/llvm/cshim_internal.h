@@ -68,6 +68,7 @@ enum HirTypeKind : uint8_t {
     TypeTuple = 26,
     TypeComplex64 = 27,
     TypeComplex128 = 28,
+    TypeVector = 29,
 };
 
 // Must match mir.Op in mir/mir.go exactly.
@@ -159,6 +160,83 @@ enum MirOp : uint16_t {
     OpComplexMake = 84,
     OpComplexReal = 85,
     OpComplexImag = 86,
+    OpSIMD = 87,
+};
+
+// Synchronized 1-to-1 with mir.SIMDOp in mir/simd.go (ADR-07).
+enum SimdOp : uint16_t {
+    SIMDInvalid = 0,
+    SIMDLoadArray = 1,
+    SIMDStoreArray = 2,
+    SIMDLoadSlice = 3,
+    SIMDStoreSlice = 4,
+    SIMDLoadPart = 5,
+    SIMDStorePart = 6,
+    SIMDBroadcast = 7,
+    SIMDGetElem = 8,
+    SIMDSetElem = 9,
+    SIMDLen = 10,
+    SIMDAdd = 11,
+    SIMDSub = 12,
+    SIMDMul = 13,
+    SIMDDiv = 14,
+    SIMDNeg = 15,
+    SIMDAbs = 16,
+    SIMDSqrt = 17,
+    SIMDMin = 18,
+    SIMDMax = 19,
+    SIMDCeil = 20,
+    SIMDFloor = 21,
+    SIMDRound = 22,
+    SIMDTrunc = 23,
+    SIMDAddSat = 24,
+    SIMDSubSat = 25,
+    SIMDAverage = 26,
+    SIMDMulAdd = 27,
+    SIMDAddPairs = 28,
+    SIMDAnd = 29,
+    SIMDOr = 30,
+    SIMDXor = 31,
+    SIMDNot = 32,
+    SIMDAndNot = 33,
+    SIMDOrNot = 34,
+    SIMDShiftAllLeft = 35,
+    SIMDShiftAllRight = 36,
+    SIMDShift = 37,
+    SIMDRotateAllLeft = 38,
+    SIMDRotateAllRight = 39,
+    SIMDOnesCount = 40,
+    SIMDLeadingZeros = 41,
+    SIMDEqual = 42,
+    SIMDNotEqual = 43,
+    SIMDLess = 44,
+    SIMDLessEqual = 45,
+    SIMDGreater = 46,
+    SIMDGreaterEqual = 47,
+    SIMDIfElse = 48,
+    SIMDMasked = 49,
+    SIMDToBits = 50,
+    SIMDToMask = 51,
+    SIMDMaskToInt = 52,
+    SIMDReduceSum = 53,
+    SIMDReduceMin = 54,
+    SIMDReduceMax = 55,
+    SIMDBitcast = 56,
+    SIMDConvert = 57,
+    SIMDTruncTo = 58,
+    SIMDSaturateTo = 59,
+    SIMDInterleaveLo = 60,
+    SIMDInterleaveHi = 61,
+    SIMDInterleaveEven = 62,
+    SIMDInterleaveOdd = 63,
+    SIMDConcatEven = 64,
+    SIMDConcatOdd = 65,
+    SIMDHiToLo = 66,
+    SIMDConcatShiftBytesRight = 67,
+    SIMDLookupOrZero = 68,
+    SIMDCarrylessMul = 69,
+    SIMDMulWidenLo = 70,
+    SIMDToArch = 71,
 };
 
 enum MirFlags : uint32_t {
@@ -299,6 +377,7 @@ struct WireDecl {
     bool has_closure_env = false;
     bool available_externally = false;
     bool no_inline = false;
+    std::string target_features;
     uint8_t ret_kind = RetVoid;
     std::vector<uint8_t> ret_regs;
     std::vector<WireParamABI> params_abi;
@@ -406,6 +485,21 @@ void decode_rtti_and_vtables(llgo2_session* sess,
                              UnitLowering& ul,
                              WireReader& r,
                              std::vector<RTypeMethodsReg>& vtable_method_regs);
+
+llvm::Value* emit_simd_op(
+    llvm::Module& mod,
+    llvm::IRBuilder<>& builder,
+    UnitLowering& ul,
+    llvm::Function* llfn,
+    llvm::BasicBlock*& curExitBB,
+    uint16_t sop,
+    int64_t imm,
+    const std::string& sym,
+    llvm::ArrayRef<llvm::Value*> args,
+    llvm::ArrayRef<uint32_t> argTids,
+    llvm::Type* retTy,
+    uint32_t retTid,
+    std::string* errOut);
 
 void emit_module_epilogue(llgo2_session* sess,
                           llvm::Module& mod,

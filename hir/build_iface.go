@@ -128,6 +128,8 @@ func concreteTypeSym(t types2.Type, defaultPkg string) string {
 }
 
 func (fb *funcBuilder) maybeBoxInterface(e Expr, srcType, dstType types2.Type, line uint32) Expr {
+	srcType = fb.resolveType(srcType)
+	dstType = fb.resolveType(dstType)
 	if e.Kind == ExprConstNil && dstType != nil {
 		e.Type = fb.b.internType(dstType)
 		return e

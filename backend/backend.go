@@ -36,8 +36,9 @@ type FuncDecl struct {
 	VariadicC     bool
 	IsExternal          bool
 	HasClosureEnv       bool // Param 0 is hidden closure *funcval (.env), passed via swiftself on native
-	AvailableExternally bool // Cross-package inlineable body emitted with available_externally linkage
-	NoInline            bool // //go:noinline directive
+	AvailableExternally bool   // Cross-package inlineable body emitted with available_externally linkage
+	NoInline            bool   // //go:noinline directive or FMV-outlined target-feature guard
+	TargetFeatures      string // ADR-07 MIR FMV: LLVM "target-features" attribute (e.g. "+avx2,+avx")
 }
 
 // GlobalDecl describes a package-level or imported global variable.

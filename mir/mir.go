@@ -142,6 +142,10 @@ const (
 	OpComplexMake  // complex(r, i) -> complex64 / complex128
 	OpComplexReal  // real(c) -> float32 / float64
 	OpComplexImag  // imag(c) -> float32 / float64
+
+	// M22 Native SIMD vector operation (ordinal 87; ADR-07).
+	// AuxInt encodes SIMDOp (low 16 bits) | immediate (bits 16..63).
+	OpSIMD
 )
 
 func (o Op) String() string {
@@ -233,6 +237,7 @@ func (o Op) String() string {
 		OpComplexMake:      "complex.make",
 		OpComplexReal:      "complex.real",
 		OpComplexImag:      "complex.imag",
+		OpSIMD:             "simd",
 	}
 	if int(o) < len(names) && names[o] != "" {
 		return names[o]
@@ -246,7 +251,7 @@ func (o Op) RequiresMem() bool {
 	case OpAlloc, OpHeapAlloc, OpLoad, OpStore, OpWriteBarrier,
 		OpStringConcat, OpStringEq,
 		OpIfaceInvoke, OpDeferPush, OpDeferRun, OpGoSpawn,
-		OpCall, OpForeignCall, OpIntrinsic, OpPreemptCheck, OpCoroSuspend,
+		OpCall, OpForeignCall, OpIntrinsic, OpSIMD, OpPreemptCheck, OpCoroSuspend,
 		OpSliceMake, OpSliceAppend, OpCallClosure,
 		OpMapMake, OpMapGet, OpMapSet, OpMapDelete, OpMapLen,
 		OpChanMake, OpChanSend, OpChanRecv, OpChanClose, OpChanTrySend, OpChanTryRecv, OpTypeAssert,
@@ -263,7 +268,7 @@ func (o Op) ProducesMem() bool {
 	case OpInitMem, OpAlloc, OpHeapAlloc, OpStore, OpWriteBarrier,
 		OpStringConcat, OpStringEq,
 		OpIfaceInvoke, OpDeferPush, OpDeferRun, OpGoSpawn,
-		OpCall, OpForeignCall, OpIntrinsic, OpPreemptCheck, OpCoroSuspend,
+		OpCall, OpForeignCall, OpIntrinsic, OpSIMD, OpPreemptCheck, OpCoroSuspend,
 		OpSliceMake, OpSliceAppend, OpCallClosure,
 		OpMapMake, OpMapGet, OpMapSet, OpMapDelete, OpMapLen,
 		OpChanMake, OpChanSend, OpChanRecv, OpChanClose, OpChanTrySend, OpChanTryRecv, OpTypeAssert,
@@ -335,11 +340,15 @@ type Block struct {
 
 // Func is the flat-arena Go-MIR container for one compiled function.
 type Func struct {
-	Name   string
-	Target *target.Spec
-	Blocks []Block
-	Values []Value
-	Args   []ValueID
+	Name           string
+	Target         *target.Spec
+	TargetFeatures string // ADR-07 MIR FMV: LLVM "target-features" attribute (e.g. "+avx2,+avx")
+	NoInline       bool   // Prevent LLVM from hoisting FMV-outlined instructions above feature guards
+	ParamTypes     []hir.TypeID
+	ResultTypes    []hir.TypeID
+	Blocks         []Block
+	Values         []Value
+	Args           []ValueID
 }
 
 // NewFunc initializes an empty flat-arena Func with an entry block and OpInitMem.

@@ -74,6 +74,7 @@ func Encode(p *Package) ([]byte, error) {
 		sec1.WriteByte(byte(td.CallConv))
 		writeUvarint(&sec1, uint64(td.Elem))
 		writeVarint(&sec1, td.Len)
+		writeBool(&sec1, td.IsMask)
 		writeUvarint(&sec1, uint64(len(td.Fields)))
 		for _, f := range td.Fields {
 			writeUvarint(&sec1, uint64(f.Name))
@@ -268,6 +269,7 @@ func Open(data []byte) (*Reader, error) {
 			CallConv:    directive.CallConv(r1.readByte()),
 			Elem:        TypeID(r1.readUvarint()),
 			Len:         r1.readVarint(),
+			IsMask:      r1.readBool(),
 		}
 		nf := int(r1.readUvarint())
 		if nf > 0 {

@@ -97,6 +97,20 @@ func (c *Context) compute(T types2.Type) *TypeLayout {
 		return &TypeLayout{Size: 0, Align: 8}
 	}
 
+	// ADR-07: Native first-class SIMD vector & mask layout with target alignments
+	// (arm64: 16B cap; amd64: 16/32/64B; wasm: 16B; non-pointer data).
+	if elemT, lanes, _, isVec := SIMDVectorSpec(T, c.Spec.GOARCH); isVec {
+		elemLay := c.Layout(elemT)
+		sz := elemLay.Size * lanes
+		al := SIMDVectorAlign(sz, c.Spec.GOARCH)
+		return &TypeLayout{
+			Size:        sz,
+			Align:       al,
+			PtrBytes:    0,
+			HasPointers: false,
+		}
+	}
+
 	u := T.Underlying()
 	switch t := u.(type) {
 	case *types2.Basic:
