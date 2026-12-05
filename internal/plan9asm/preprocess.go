@@ -62,8 +62,24 @@ func preprocess(src string) (string, error) {
 		return val
 	}
 
-	// First pass: collect #define, build output lines for further parsing.
-	lines := []string{}
+	// Single-pass lexical preprocessing: apply #define/#undef in exact source order
+	// and expand each emitted line against the currently active macro table so later
+	// #undef/#define redefinitions (e.g. p256_asm_arm64.s z3out/x3out) never corrupt
+	// earlier functions.
+	var out strings.Builder
+	var macroNames []string
+	macroNamesDirty := false
+	getMacroNames := func() []string {
+		if macroNamesDirty {
+			macroNames = macroNames[:0]
+			for k := range macros {
+				macroNames = append(macroNames, k)
+			}
+			sort.Slice(macroNames, func(i, j int) bool { return len(macroNames[i]) > len(macroNames[j]) })
+			macroNamesDirty = false
+		}
+		return macroNames
+	}
 
 	sc := bufio.NewScanner(strings.NewReader(src))
 	inBlockComment := false
@@ -83,6 +99,7 @@ func preprocess(src string) (string, error) {
 			return fmt.Errorf("invalid #define with empty name")
 		}
 		macros[name] = ppMacro{body: body, params: defParams}
+		macroNamesDirty = true
 		defName = ""
 		defParams = nil
 		defBody.Reset()
@@ -164,9 +181,19 @@ func preprocess(src string) (string, error) {
 		}
 
 		trim := strings.TrimSpace(line)
-		if strings.HasPrefix(trim, "#include") || strings.HasPrefix(trim, "#undef") {
+		if strings.HasPrefix(trim, "#include") {
 			// Ignore includes for now. We don't need textflag.h values because
 			// we treat flags as opaque in TEXT.
+			continue
+		}
+		if strings.HasPrefix(trim, "#undef") {
+			if active {
+				name := strings.TrimSpace(strings.TrimPrefix(trim, "#undef"))
+				if name != "" {
+					delete(macros, name)
+					macroNamesDirty = true
+				}
+			}
 			continue
 		}
 		if strings.HasPrefix(trim, "#ifdef") {
@@ -265,7 +292,11 @@ func preprocess(src string) (string, error) {
 		if !active {
 			continue
 		}
-		lines = append(lines, strings.TrimSpace(line))
+		curNames := getMacroNames()
+		for _, ex := range expandPPLine(strings.TrimSpace(line), macros, curNames, 0) {
+			out.WriteString(ex)
+			out.WriteString("\n")
+		}
 	}
 	if err := sc.Err(); err != nil {
 		return "", err
@@ -277,21 +308,6 @@ func preprocess(src string) (string, error) {
 	}
 	if len(ifStack) != 0 {
 		return "", fmt.Errorf("unterminated #if block")
-	}
-
-	// Second pass: expand macro invocations (statement == NAME).
-	macroNames := make([]string, 0, len(macros))
-	for k := range macros {
-		macroNames = append(macroNames, k)
-	}
-	// Expand longer names first to reduce prefix shadowing.
-	sort.Slice(macroNames, func(i, j int) bool { return len(macroNames[i]) > len(macroNames[j]) })
-	var out strings.Builder
-	for _, line := range lines {
-		for _, ex := range expandPPLine(line, macros, macroNames, 0) {
-			out.WriteString(ex)
-			out.WriteString("\n")
-		}
 	}
 	return out.String(), nil
 }

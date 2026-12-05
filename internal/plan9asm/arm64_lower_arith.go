@@ -1123,9 +1123,10 @@ func (c *arm64Ctx) lowerArith(op Op, ins Instr) (ok bool, terminated bool, err e
 		return true, false, c.storeReg(dst, "%"+out)
 
 	case "EXTR":
-		// EXTR shift, hi, lo, dst
+		// Plan 9 ARM64: EXTR $lsb, Rm(lo), Rn(hi), Rd  == ARM64 EXTR Rd, Rn, Rm, #lsb
+		// Extracts 64 bits from (Rn:Rm) starting at bit lsb: (hi << (64-lsb)) | (lo >> lsb).
 		if len(ins.Args) != 4 || ins.Args[3].Kind != OpReg {
-			return true, false, fmt.Errorf("arm64 EXTR expects shift, hi, lo, dstReg: %q", ins.Raw)
+			return true, false, fmt.Errorf("arm64 EXTR expects shift, lo, hi, dstReg: %q", ins.Raw)
 		}
 		var sh int64
 		if ins.Args[0].Kind == OpImm {
@@ -1133,18 +1134,21 @@ func (c *arm64Ctx) lowerArith(op Op, ins Instr) (ok bool, terminated bool, err e
 		} else {
 			return true, false, fmt.Errorf("arm64 EXTR expects immediate shift: %q", ins.Raw)
 		}
-		hi, err := c.eval64(ins.Args[1], false)
+		lo, err := c.eval64(ins.Args[1], false)
 		if err != nil {
 			return true, false, err
 		}
-		lo, err := c.eval64(ins.Args[2], false)
+		hi, err := c.eval64(ins.Args[2], false)
 		if err != nil {
 			return true, false, err
+		}
+		if sh == 0 {
+			return true, false, c.storeReg(ins.Args[3].Reg, lo)
 		}
 		loPart := c.newTmp()
 		fmt.Fprintf(c.b, "  %%%s = lshr i64 %s, %d\n", loPart, lo, sh)
 		hiPart := c.newTmp()
-		fmt.Fprintf(c.b, "  %%%s = shl i64 %s, %d\n", hiPart, hi, (64-sh)&63)
+		fmt.Fprintf(c.b, "  %%%s = shl i64 %s, %d\n", hiPart, hi, 64-sh)
 		t := c.newTmp()
 		fmt.Fprintf(c.b, "  %%%s = or i64 %%%s, %%%s\n", t, loPart, hiPart)
 		return true, false, c.storeReg(ins.Args[3].Reg, "%"+t)

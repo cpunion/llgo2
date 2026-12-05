@@ -101,6 +101,9 @@ func (c *arm64Ctx) lowerData(op Op, postInc, preInc bool, ins Instr) (ok bool, t
 			if err != nil {
 				return true, false, err
 			}
+			if preInc {
+				base, inc = mem.Base, mem.Off
+			}
 			p0t := c.newTmp()
 			fmt.Fprintf(c.b, "  %%%s = inttoptr i64 %s to ptr\n", p0t, addr)
 			v0t := c.newTmp()
@@ -167,6 +170,9 @@ func (c *arm64Ctx) lowerData(op Op, postInc, preInc bool, ins Instr) (ok bool, t
 		if err != nil {
 			return true, false, err
 		}
+		if preInc {
+			base, inc = mem.Base, mem.Off
+		}
 		p0t := c.newTmp()
 		fmt.Fprintf(c.b, "  %%%s = inttoptr i64 %s to ptr\n", p0t, addr)
 		v0t := c.newTmp()
@@ -200,6 +206,9 @@ func (c *arm64Ctx) lowerData(op Op, postInc, preInc bool, ins Instr) (ok bool, t
 		addr, base, inc, err := c.addrI64(mem, postInc)
 		if err != nil {
 			return true, false, err
+		}
+		if preInc {
+			base, inc = mem.Base, mem.Off
 		}
 		v0, err := c.loadReg(ins.Args[0].RegList[0])
 		if err != nil {
@@ -235,6 +244,9 @@ func (c *arm64Ctx) lowerData(op Op, postInc, preInc bool, ins Instr) (ok bool, t
 		addr, base, inc, err := c.addrI64(mem, postInc)
 		if err != nil {
 			return true, false, err
+		}
+		if preInc {
+			base, inc = mem.Base, mem.Off
 		}
 		v0, err := c.loadReg(ins.Args[0].RegList[0])
 		if err != nil {
