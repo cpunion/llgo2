@@ -488,6 +488,7 @@ void __llgo2_coro_requeue_self(void) {
 static _Atomic bool g_bg_workers_started = false;
 
 void __llgo2_sched_ensure_bg(void);
+void __llgo2_sched_wake_one_on_detach(void);
 
 // Weak fallback for Tier-0/Wasm; overridden by LLVM DWARF-EH landingpad wrapper on native.
 __attribute__((weak))
@@ -518,53 +519,32 @@ void __llgo2_coro_run_sync(void* resume_fn, void* frame) {
             return;
         }
 
-        int64_t tot = atomic_load_explicit(&g_total_coros, memory_order_acquire);
-        if (tot > 2 && !g_multi_core) {
-            __llgo2_tls_lq_flush();
+#if LLGO2_HAS_PTHREAD
+        __llgo2_tls_lq_flush();
+        if (!g_multi_core) {
             __llgo2_sched_ensure_bg();
         }
         for (;;) {
             if (atomic_load_explicit(&self.pending_wake, memory_order_acquire) != 0) {
                 break;
             }
-            if (atomic_load_explicit(&g_total_coros, memory_order_relaxed) <= 2) {
-                llgo2_coro* other = tls_lq_pop();
-                if (!other) {
-                    SCHED_LOCK();
-                    other = rq_pop_locked();
-                    SCHED_UNLOCK();
-                }
-                if (other) {
-                    atomic_store_explicit(&other->running, 1u, memory_order_release);
-                    atomic_store_explicit(&other->pending_wake, 0u, memory_order_release);
-                    other->select_n = 0;
-                    other->select_overflow = 0;
-
-                    tls_cur_coro = other;
-                    int32_t ost = __llgo2_coro_call_resume(other->resume, other->frame);
-                    tls_cur_coro = prev;
-
-                    atomic_store_explicit(&other->running, 0u, memory_order_seq_cst);
-                    if (ost == 0) {
-                        other->done = 1;
-                        coro_finish_and_recycle(other);
-                    } else if (atomic_exchange_explicit(&other->pending_wake, 0u, memory_order_acq_rel) != 0) {
-                        tls_lq_push(other);
-                    }
-                    if (atomic_load_explicit(&self.pending_wake, memory_order_acquire) != 0) break;
-                    continue;
-                }
-            }
             __llgo2_tls_lq_flush();
+            // Wake any sleeping bg_worker if runnable coros exist so they run on their own OS stacks
+            // (never execute `other` inline on `self`'s C stack, which causes nested run_sync stack-inversion deadlocks!).
+            if (g_rq_head != NULL) {
+                __llgo2_sched_wake_one_on_detach();
+            }
             // Brief user-space spin before detaching M & entering kernel futex
-            // (eliminates 10ms kernel __ulock_wait overhead in select-50k & pipeline-16w!).
+            // (skip spin on GOMAXPROCS==1 when work is queued so bg_worker can run immediately).
             bool woke_fast = false;
-            for (int spin = 0; spin < 256; spin++) {
-                if (atomic_load_explicit(&self.pending_wake, memory_order_acquire) != 0) {
-                    woke_fast = true;
-                    break;
+            if (g_gomaxprocs > 1 || g_rq_head == NULL) {
+                for (int spin = 0; spin < 256; spin++) {
+                    if (atomic_load_explicit(&self.pending_wake, memory_order_acquire) != 0) {
+                        woke_fast = true;
+                        break;
+                    }
+                    llgo2_cpu_pause();
                 }
-                llgo2_cpu_pause();
             }
             if (woke_fast) break;
             // Arm wake_word = 2 BEFORE re-checking pending_wake so coro_wake cannot miss us!
@@ -579,6 +559,36 @@ void __llgo2_coro_run_sync(void* resume_fn, void* frame) {
             }
             __llgo2_exitsyscall();
         }
+#else
+        for (;;) {
+            if (atomic_load_explicit(&self.pending_wake, memory_order_acquire) != 0) {
+                break;
+            }
+            llgo2_coro* other = tls_lq_pop();
+            if (!other) {
+                SCHED_LOCK();
+                other = rq_pop_locked();
+                SCHED_UNLOCK();
+            }
+            if (!other) break;
+            atomic_store_explicit(&other->running, 1u, memory_order_release);
+            atomic_store_explicit(&other->pending_wake, 0u, memory_order_release);
+            other->select_n = 0;
+            other->select_overflow = 0;
+
+            tls_cur_coro = other;
+            int32_t ost = __llgo2_coro_call_resume(other->resume, other->frame);
+            tls_cur_coro = prev;
+
+            atomic_store_explicit(&other->running, 0u, memory_order_seq_cst);
+            if (ost == 0) {
+                other->done = 1;
+                coro_finish_and_recycle(other);
+            } else if (atomic_exchange_explicit(&other->pending_wake, 0u, memory_order_acq_rel) != 0) {
+                tls_lq_push(other);
+            }
+        }
+#endif
     }
 }
 
@@ -874,12 +884,20 @@ static void* bg_worker_entry(void* arg) {
 }
 
 static void sched_spawn_bg_locked(int count) {
+    pthread_attr_t attr;
+    bool has_attr = (pthread_attr_init(&attr) == 0);
+    if (has_attr) {
+        pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
+    }
     for (int i = 0; i < count && g_bg_workers_total < 256; i++) {
         pthread_t tid;
-        if (pthread_create(&tid, NULL, bg_worker_entry, NULL) == 0) {
+        if (pthread_create(&tid, has_attr ? &attr : NULL, bg_worker_entry, NULL) == 0) {
             pthread_detach(tid);
             g_bg_workers_total++;
         }
+    }
+    if (has_attr) {
+        pthread_attr_destroy(&attr);
     }
 }
 
@@ -1016,10 +1034,18 @@ void __llgo2_sched_run(void) {
         if (nExtra > 63) nExtra = 63;
         pthread_t workers[64];
         int64_t started = 0;
+        pthread_attr_t wattr;
+        bool has_wattr = (pthread_attr_init(&wattr) == 0);
+        if (has_wattr) {
+            pthread_attr_setstacksize(&wattr, 8 * 1024 * 1024);
+        }
         for (int64_t i = 0; i < nExtra; i++) {
-            if (pthread_create(&workers[started], NULL, sched_pthread_entry, NULL) == 0) {
+            if (pthread_create(&workers[started], has_wattr ? &wattr : NULL, sched_pthread_entry, NULL) == 0) {
                 started++;
             }
+        }
+        if (has_wattr) {
+            pthread_attr_destroy(&wattr);
         }
         sched_worker_loop();
         for (int64_t i = 0; i < started; i++) {
@@ -1091,9 +1117,8 @@ static void panic_throw_cstr(const char* msg) {
 
 void* __llgo2_chan_make(int64_t elem_size, int64_t cap, int64_t elem_has_ptr) {
     if (elem_size < 0) elem_size = 0;
-    if (cap < 0) {
-        fprintf(stderr, "panic: makechan: size out of range\n");
-        abort();
+    if (cap < 0 || (elem_size > 0 && cap > (((int64_t)1 << 48) / elem_size)) || cap > ((int64_t)1 << 48)) {
+        panic_throw_runtime_error("makechan: size out of range");
     }
     llgo2_chan* ch = (llgo2_chan*)calloc(1, sizeof(llgo2_chan));
     ch->elem_size = elem_size;
@@ -1131,6 +1156,21 @@ static inline void chan_lock(llgo2_chan* ch) {
 
 static inline void chan_unlock(llgo2_chan* ch) {
     if (__builtin_expect(g_multi_core, 0)) llgo2_fast_unlock(&ch->mu);
+}
+
+int64_t __llgo2_chan_len(void* chp) {
+    llgo2_chan* ch = (llgo2_chan*)chp;
+    if (!ch) return 0;
+    chan_lock(ch);
+    int64_t n = ch->count;
+    chan_unlock(ch);
+    return n;
+}
+
+int64_t __llgo2_chan_cap(void* chp) {
+    llgo2_chan* ch = (llgo2_chan*)chp;
+    if (!ch) return 0;
+    return ch->cap;
 }
 
 bool __llgo2_chan_try_send(void* chp, void* val_ptr) {

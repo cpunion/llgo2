@@ -39,6 +39,7 @@ void __llgo2_exit_c(void) {}
 void __llgo2_panic_nil(void) { __builtin_trap(); }
 void __llgo2_panic_div0(void) { __builtin_trap(); }
 void __llgo2_panic_bounds(int64_t idx, int64_t len) { (void)idx; (void)len; __builtin_trap(); }
+void __llgo2_panic_slice_to_array(int64_t slen, int64_t alen) { (void)slen; (void)alen; __builtin_trap(); }
 
 void* __llgo2_alloc(int64_t size) { return bump_alloc((uint32_t)size); }
 void* __llgo2_alloc_gc(int64_t size, int64_t ptrdata, uint64_t bitmap) {
@@ -126,6 +127,16 @@ void __llgo2_sched_run(void) {
         (void)c->resume(c->frame);
         g_cur_coro = 0;
     }
+}
+
+int64_t __llgo2_chan_len(void* chp) {
+    llgo2_chan* ch = (llgo2_chan*)chp;
+    return ch ? ch->count : 0;
+}
+
+int64_t __llgo2_chan_cap(void* chp) {
+    llgo2_chan* ch = (llgo2_chan*)chp;
+    return ch ? ch->cap : 0;
 }
 
 void* __llgo2_chan_make(int64_t elem_size, int64_t cap, int64_t elem_has_ptr) {

@@ -11,6 +11,8 @@ import (
 // (used by reflect.DeepEqual, fmt, encoding/json, net/url, maps) directly onto
 // llgo2's compact 1-byte-ctrl runtime hash map layout in runtime/c/rt_map.c.
 
+const Use64BitHash = unsafe.Sizeof(uintptr(0)) == 8
+
 type llgo2MapSKey struct {
 	ptr unsafe.Pointer
 	len int64

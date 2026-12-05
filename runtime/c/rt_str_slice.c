@@ -88,15 +88,33 @@ int64_t __llgo2_utf8_next(const char* s, int64_t len, int64_t pos, int32_t* out_
 
 static void panic_throw_cstr(const char* msg);
 
+void __attribute__((weak)) __llgo2_go_panic_error(const char* ptr, int64_t len) {
+    (void)ptr;
+    (void)len;
+}
+
+static void panic_throw_runtime_error(const char* msg) {
+    __llgo2_go_panic_error(msg, (int64_t)strlen(msg));
+    panic_throw_cstr(msg);
+}
+
 void __llgo2_panic_bounds(int64_t idx, int64_t len) {
     char buf[128];
     snprintf(buf, sizeof(buf), "runtime error: index out of range [%lld] with length %lld",
              (long long)idx, (long long)len);
-    panic_throw_cstr(buf);
+    panic_throw_runtime_error(buf);
+}
+
+void __llgo2_panic_slice_to_array(int64_t slen, int64_t alen) {
+    char buf[160];
+    snprintf(buf, sizeof(buf),
+             "runtime error: cannot convert slice with length %lld to array or pointer to array with length %lld",
+             (long long)slen, (long long)alen);
+    panic_throw_runtime_error(buf);
 }
 
 void __llgo2_panic_nil(void) {
-    panic_throw_cstr("runtime error: invalid memory address or nil pointer dereference");
+    panic_throw_runtime_error("runtime error: invalid memory address or nil pointer dereference");
 }
 
 void __attribute__((weak)) __llgo2_go_panic_div0(void) {}
@@ -201,12 +219,16 @@ void __llgo2_slice_grow(llgo2_slice* s, int64_t elem_size, int64_t new_len) {
 
 
 void __llgo2_slice_append_slice(llgo2_slice* dst, const void* src_ptr, int64_t src_len, int64_t elem_size) {
-    if (!dst || src_len <= 0 || !src_ptr) return;
+    if (!dst || src_len <= 0) return;
     if (elem_size <= 0) elem_size = 1;
     int64_t old_len = dst->len;
     int64_t new_len = old_len + src_len;
     __llgo2_slice_grow(dst, elem_size, new_len);
-    memcpy((uint8_t*)dst->data + (size_t)(old_len * elem_size), src_ptr, (size_t)(src_len * elem_size));
+    if (src_ptr) {
+        memcpy((uint8_t*)dst->data + (size_t)(old_len * elem_size), src_ptr, (size_t)(src_len * elem_size));
+    } else {
+        memset((uint8_t*)dst->data + (size_t)(old_len * elem_size), 0, (size_t)(src_len * elem_size));
+    }
 }
 
 int64_t __llgo2_copy(void* dst_ptr, int64_t dst_len, const void* src_ptr, int64_t src_len, int64_t elem_size) {

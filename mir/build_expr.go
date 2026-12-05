@@ -148,13 +148,46 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		case hir.TypeArray:
 			arrLen := mb.pkg.Types[arg.Type].Len
 			return mb.fn.Emit(mb.curBlock, OpConstInt, e.Type, arrLen, "", 0, e.Line)
+		case hir.TypePointer:
+			elemTid := mb.pkg.Types[arg.Type].Elem
+			if mb.typeKind(elemTid) == hir.TypeArray {
+				arrLen := mb.pkg.Types[elemTid].Len
+				return mb.fn.Emit(mb.curBlock, OpConstInt, e.Type, arrLen, "", 0, e.Line)
+			}
+			x := mb.lowerExpr(arg)
+			return mb.fn.Emit(mb.curBlock, OpStringLen, e.Type, 0, "", 0, e.Line, x)
+		case hir.TypeChan:
+			ch := mb.lowerExpr(arg)
+			res := mb.fn.Emit(mb.curBlock, OpForeignCall, e.Type, 0, "__llgo2_chan_len", FlagNonBlocking, e.Line, ch, mb.curMem)
+			mb.curMem = res
+			return res
 		default:
 			x := mb.lowerExpr(arg)
 			return mb.fn.Emit(mb.curBlock, OpStringLen, e.Type, 0, "", 0, e.Line, x)
 		}
 	case hir.ExprCap:
-		x := mb.lowerExpr(&e.Args[0])
-		return mb.fn.Emit(mb.curBlock, OpSliceCap, e.Type, 0, "", 0, e.Line, x)
+		arg := &e.Args[0]
+		switch mb.typeKind(arg.Type) {
+		case hir.TypeArray:
+			arrLen := mb.pkg.Types[arg.Type].Len
+			return mb.fn.Emit(mb.curBlock, OpConstInt, e.Type, arrLen, "", 0, e.Line)
+		case hir.TypePointer:
+			elemTid := mb.pkg.Types[arg.Type].Elem
+			if mb.typeKind(elemTid) == hir.TypeArray {
+				arrLen := mb.pkg.Types[elemTid].Len
+				return mb.fn.Emit(mb.curBlock, OpConstInt, e.Type, arrLen, "", 0, e.Line)
+			}
+			x := mb.lowerExpr(arg)
+			return mb.fn.Emit(mb.curBlock, OpSliceCap, e.Type, 0, "", 0, e.Line, x)
+		case hir.TypeChan:
+			ch := mb.lowerExpr(arg)
+			res := mb.fn.Emit(mb.curBlock, OpForeignCall, e.Type, 0, "__llgo2_chan_cap", FlagNonBlocking, e.Line, ch, mb.curMem)
+			mb.curMem = res
+			return res
+		default:
+			x := mb.lowerExpr(arg)
+			return mb.fn.Emit(mb.curBlock, OpSliceCap, e.Type, 0, "", 0, e.Line, x)
+		}
 	case hir.ExprMake:
 		if mb.typeKind(e.Type) == hir.TypeChan {
 			elemTid := mb.pkg.Types[e.Type].Elem

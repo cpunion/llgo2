@@ -146,8 +146,43 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 			continue
 		}
 
-		// Non-escaping small constant-cap OpSliceMake -> FlagStackSlice (stack alloca).
+		// Fused zero-fill append(s, make([]E, n)...): if OpSliceMake's ONLY data use
+		// is as the src (args[1]) of a single OpSliceAppendSlice, skip allocating the
+		// temporary slice and zero-fill directly in OpSliceAppendSlice (1 alloc total!).
 		if v.Op == mir.OpSliceMake {
+			vid := mir.ValueID(i)
+			dataUses := 0
+			onlyAppendSrc := false
+			for _, u := range uses[i] {
+				uv := &fn.Values[u]
+				uargs := fn.ValueArgs(u)
+				dataEnd := len(uargs)
+				if uv.Op.RequiresMem() && dataEnd > 0 && uargs[dataEnd-1] == vid {
+					dataEnd--
+				}
+				usedAsData := false
+				for k := 0; k < dataEnd; k++ {
+					if uargs[k] == vid {
+						usedAsData = true
+						break
+					}
+				}
+				if !usedAsData {
+					continue
+				}
+				dataUses++
+				if uv.Op == mir.OpSliceAppendSlice && dataEnd >= 2 && uargs[1] == vid && uargs[0] != vid {
+					onlyAppendSrc = true
+				} else {
+					onlyAppendSrc = false
+				}
+			}
+			if dataUses == 1 && onlyAppendSrc {
+				v.Flags |= mir.FlagZeroAppend
+				stats.StackPromoted++
+				continue
+			}
+
 			if v.Flags&(mir.FlagInLoop|mir.FlagEscapes) != 0 {
 				continue
 			}
@@ -181,6 +216,84 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 			v.Flags |= mir.FlagStackSlice
 			promotedBytes += totalSz
 			stats.StackPromoted++
+			continue
+		}
+
+		// Zero-copy string([]byte) & stack-promoted []byte("const"):
+		if v.Op == mir.OpConvert && int(v.Type) < len(types) && v.Type != 0 {
+			args := fn.ValueArgs(mir.ValueID(i))
+			if len(args) >= 1 && int(args[0]) < n {
+				srcV := &fn.Values[args[0]]
+				dstTd := types[v.Type]
+				srcTd := hir.TypeDesc{}
+				if int(srcV.Type) < len(types) {
+					srcTd = types[srcV.Type]
+				}
+				// Case A: []byte -> string (NOT []rune -> string) used only in immediate read-only ops or single non-escaping call.
+				if dstTd.Kind == hir.TypeString && srcTd.Kind == hir.TypeSlice &&
+					int(srcTd.Elem) < len(types) && types[srcTd.Elem].Kind == hir.TypeUint8 {
+					vid := mir.ValueID(i)
+					if !returned[i] && len(uses[i]) > 0 {
+						canZeroCopy := true
+						for _, u := range uses[i] {
+							uv := &fn.Values[u]
+							switch uv.Op {
+							case mir.OpCmpEq, mir.OpCmpNeq, mir.OpCmpLt, mir.OpCmpLeq, mir.OpCmpGt, mir.OpCmpGeq,
+								mir.OpStringEq, mir.OpStringLen, mir.OpSliceIndex, mir.OpMapGet:
+								// Immediate read-only consumer in same expression: zero-copy view is safe!
+							case mir.OpCall:
+								// Safe when this string is only consumed by this single non-escaping call
+								// and the source []byte is not also passed to the same call.
+								if len(uses[i]) != 1 {
+									canZeroCopy = false
+									break
+								}
+								uargs := fn.ValueArgs(u)
+								dataEnd := len(uargs)
+								if uv.Op.RequiresMem() && dataEnd > 0 {
+									dataEnd--
+								}
+								mask := builtinNoEscapeParamMask(uv.AuxSym)
+								if noEscapeMask != nil {
+									mask |= noEscapeMask(uv.AuxSym)
+								}
+								for k := 0; k < dataEnd; k++ {
+									if uargs[k] == args[0] {
+										canZeroCopy = false
+										break
+									}
+									if uargs[k] == vid && (k >= 64 || (mask&(uint64(1)<<uint(k))) == 0) {
+										canZeroCopy = false
+										break
+									}
+								}
+							default:
+								canZeroCopy = false
+							}
+							if !canZeroCopy {
+								break
+							}
+						}
+						if canZeroCopy {
+							v.Flags |= mir.FlagStackSlice
+							stats.StackPromoted++
+							continue
+						}
+					}
+				}
+				// Case B: []byte("const") non-escaping small constant string -> stack copy!
+				if dstTd.Kind == hir.TypeSlice && int(dstTd.Elem) < len(types) && types[dstTd.Elem].Kind == hir.TypeUint8 &&
+					srcV.Op == mir.OpConstString && len(srcV.AuxSym) > 0 && len(srcV.AuxSym) <= maxStackSliceBytes {
+					inLoop := valBlock[i] < len(inLoopBlock) && inLoopBlock[valBlock[i]]
+					totalSz := int64(len(srcV.AuxSym))
+					if !inLoop && promotedBytes+totalSz <= maxFuncStackBudget &&
+						!valueEscapes(fn, mir.ValueID(i), uses, returned, false, noEscapeMask) {
+						v.Flags |= mir.FlagStackSlice
+						promotedBytes += totalSz
+						stats.StackPromoted++
+					}
+				}
+			}
 		}
 	}
 }
@@ -365,7 +478,11 @@ func builtinNoEscapeParamMask(sym string) uint64 {
 		return 1 << 1 // param 1 (p []byte) does not escape
 	case "bytes.Equal", "bytes.Compare", "bytes.Index", "bytes.IndexByte",
 		"bytes.Contains", "bytes.HasPrefix", "bytes.HasSuffix", "bytes.Count",
-		"unicode/utf8.DecodeRune", "unicode/utf8.Valid", "unicode/utf8.RuneCount",
+		"strings.Index", "strings.IndexByte", "strings.Contains", "strings.HasPrefix", "strings.HasSuffix",
+		"strings.Count", "strings.EqualFold",
+		"unicode/utf8.DecodeRune", "unicode/utf8.DecodeRuneInString",
+		"unicode/utf8.Valid", "unicode/utf8.ValidString",
+		"unicode/utf8.RuneCount", "unicode/utf8.RuneCountInString",
 		"unicode/utf8.EncodeRune", "crypto/sha256.Sum256", "crypto/sha512.Sum512",
 		"crypto/md5.Sum", "crypto/sha1.Sum", "hash/crc32.ChecksumIEEE", "hash/crc32.Update":
 		return ^uint64(0)

@@ -725,6 +725,123 @@ func (b *builder) getOrCreatePromotedWrapper(srcType types2.Type, cSym string, f
 	return wrapSym
 }
 
+func (b *builder) getOrCreateMethodExprThunk(fn *types2.Func, recvT types2.Type, selIndex []int) FuncID {
+	sig, _ := fn.Type().(*types2.Signature)
+	needsAdapt := len(selIndex) > 1
+	if !needsAdapt && sig != nil && sig.Recv() != nil && recvT != nil {
+		_, wantPtr := sig.Recv().Type().(*types2.Pointer)
+		_, havePtr := recvT.Underlying().(*types2.Pointer)
+		if wantPtr != havePtr {
+			needsAdapt = true
+		}
+		if _, isIface := recvT.Underlying().(*types2.Interface); isIface {
+			needsAdapt = true
+		}
+	}
+	if !needsAdapt || recvT == nil {
+		return b.getOrCreateFuncValueThunk(fn)
+	}
+	recvKey := types2.TypeString(recvT, func(p *types2.Package) string { return p.Path() })
+	cacheKey := "mexpr$" + recvKey + "$" + fn.Name()
+	if fid, ok := b.thunkMap[cacheKey]; ok {
+		return fid
+	}
+	fid := FuncID(len(b.pkg.Funcs))
+	thunkSym := fmt.Sprintf("%s$mexpr$%d$%s$thunk", b.pkg.Path, fid, fn.Name())
+	envPtrTid := b.internType(types2.Typ[types2.UnsafePointer])
+	recvTid := b.internType(recvT)
+	pNames := []StrID{b.pkg.Intern(".env"), b.pkg.Intern(".recv")}
+	pTypes := []TypeID{envPtrTid, recvTid}
+	body := &FuncBody{
+		Func: fid,
+		Locals: []LocalVar{
+			{Name: b.pkg.Intern(".env"), Type: envPtrTid, IsParam: true},
+			{Name: b.pkg.Intern(".recv"), Type: recvTid, IsParam: true},
+		},
+	}
+	recvExpr := Expr{Kind: ExprLocal, Type: recvTid, LocalIdx: 1}
+	curT := recvT
+	if len(selIndex) > 1 {
+		for _, fi := range selIndex[:len(selIndex)-1] {
+			st := unwrapStruct(curT)
+			if st == nil || fi >= st.NumFields() {
+				break
+			}
+			ft := st.Field(fi).Type()
+			recvExpr = Expr{Kind: ExprField, Type: b.internType(ft), FieldIdx: int32(fi), Args: []Expr{recvExpr}}
+			curT = ft
+		}
+	}
+	var restArgs []Expr
+	if sig != nil {
+		for i := 0; i < sig.Params().Len(); i++ {
+			p := sig.Params().At(i)
+			pt := b.internType(p.Type())
+			pn := b.pkg.Intern(p.Name())
+			pNames = append(pNames, pn)
+			pTypes = append(pTypes, pt)
+			idx := int32(len(body.Locals))
+			body.Locals = append(body.Locals, LocalVar{Name: pn, Type: pt, IsParam: true})
+			restArgs = append(restArgs, Expr{Kind: ExprLocal, Type: pt, LocalIdx: idx})
+		}
+	}
+	var rTypes []TypeID
+	if sig != nil {
+		for i := 0; i < sig.Results().Len(); i++ {
+			rTypes = append(rTypes, b.internType(sig.Results().At(i).Type()))
+		}
+	}
+	var retTid TypeID
+	if len(rTypes) == 1 {
+		retTid = rTypes[0]
+	} else if len(rTypes) > 1 {
+		retTid = b.internTupleTypes(rTypes)
+	}
+
+	var callExpr Expr
+	if recvIface, isIface := curT.Underlying().(*types2.Interface); isIface {
+		mIdx := findInterfaceMethodSlot(recvIface, fn.Name())
+		callArgs := append([]Expr{recvExpr}, restArgs...)
+		callExpr = Expr{Kind: ExprIfaceCall, Type: retTid, FieldIdx: int32(mIdx), StrVal: b.pkg.Intern(fn.Name()), Args: callArgs}
+	} else {
+		if sig != nil && sig.Recv() != nil {
+			wantRecvT := sig.Recv().Type()
+			if _, wantPtr := wantRecvT.(*types2.Pointer); wantPtr {
+				if _, havePtr := curT.Underlying().(*types2.Pointer); !havePtr {
+					body.Locals[1].Escapes = true
+					recvExpr = Expr{Kind: ExprAddr, Type: b.internType(wantRecvT), Args: []Expr{recvExpr}}
+				}
+			} else if _, havePtr := curT.Underlying().(*types2.Pointer); havePtr {
+				recvExpr = Expr{Kind: ExprDeref, Type: b.internType(wantRecvT), Args: []Expr{recvExpr}}
+			}
+		}
+		callArgs := append([]Expr{recvExpr}, restArgs...)
+		if origFID, ok := b.funcMap[fn]; ok {
+			callExpr = Expr{Kind: ExprCall, Type: retTid, FuncRef: origFID, Args: callArgs}
+		} else {
+			symID := b.recordExternalFunc(fn)
+			callExpr = Expr{Kind: ExprExtCall, Type: retTid, ExtSym: symID, Args: callArgs}
+		}
+	}
+	if len(rTypes) > 0 {
+		body.Stmts = []Stmt{{Kind: StmtReturn, Expr: callExpr}}
+	} else {
+		body.Stmts = []Stmt{{Kind: StmtExpr, Expr: callExpr}, {Kind: StmtReturn}}
+	}
+	b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
+		ID:          fid,
+		Name:        b.pkg.Intern(thunkSym),
+		Sym:         b.pkg.Intern(thunkSym),
+		ParamNames:  pNames,
+		ParamTypes:  pTypes,
+		ResultTypes: rTypes,
+		Flags:       FlagHasBody | FlagExportableBody,
+	})
+	b.pkg.Bodies[fid] = body
+	b.thunkMap[cacheKey] = fid
+	return fid
+}
+
 func (b *builder) getOrCreateFuncValueThunk(fn *types2.Func) FuncID {
 	origSym := FuncSymbol(fn)
 	if origFID, ok := b.funcMap[fn]; ok {

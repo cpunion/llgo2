@@ -603,8 +603,34 @@ int32_t __llgo2_reflect_add_off(void* ptr) {
     return (int32_t)(0x40000000u | (uint32_t)idx);
 }
 
+// Shared canonical abi.FuncType ("func()") returned for sentinel TypeOff 0x7FFFFFFF
+// so reflectlite.implements (Imethod.Typ == Method.Mtyp) matches pointer-identically
+// AND reflect.(*rtype).Method never dereferences NULL+0x30.
+static struct {
+    uintptr_t size;
+    uintptr_t ptrdata;
+    uint32_t  hash;
+    uint8_t   tflag;
+    uint8_t   align;
+    uint8_t   field_align;
+    uint8_t   kind;
+    void*     equal;
+    uint8_t*  gcdata;
+    int32_t   str;
+    int32_t   ptr_to_this;
+    uint16_t  in_count;
+    uint16_t  out_count;
+    uint32_t  pad;
+    uint8_t   name_bytes[16];
+} g_llgo2_stub_func_rtype = {
+    8, 8, 0x12345678u, (1u << 5), 8, 8, 19, NULL, NULL, 56, 0,
+    0, 0, 0,
+    { 0, 6, 'f', 'u', 'n', 'c', '(', ')', 0 }
+};
+
 void* __llgo2_reflect_resolve_off(void* base, int32_t off) {
     if (off == 0) return NULL;
+    if (off == 0x7FFFFFFF) return (void*)&g_llgo2_stub_func_rtype;
     if (((uint32_t)off & 0x40000000u) != 0) {
         int32_t idx = (int32_t)((uint32_t)off & 0x3FFFFFFFu);
 #if LLGO2_HAS_PTHREAD

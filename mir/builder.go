@@ -630,14 +630,17 @@ func (mb *mirBuilder) lowerAddr(e *hir.Expr) ValueID {
 	case hir.ExprComposite:
 		// Heap-allocate addressable composite literal &T{...} so pointers may escape safely.
 		size := mb.typeSize(e.Type)
+		kind := mb.typeKind(e.Type)
+		if kind == hir.TypeStruct || kind == hir.TypeArray {
+			ptr := mb.fn.Emit(mb.curBlock, OpHeapAlloc, e.Type, size, "", 0, e.Line, mb.curMem)
+			mb.curMem = ptr
+			mb.lowerCompositeInto(ptr, e)
+			return ptr
+		}
+		val := mb.lowerExpr(e)
 		ptr := mb.fn.Emit(mb.curBlock, OpHeapAlloc, e.Type, size, "", 0, e.Line, mb.curMem)
 		mb.curMem = ptr
-		for i := range e.Args {
-			fidx := int64(e.FieldInits[i])
-			fptr := mb.fn.Emit(mb.curBlock, OpFieldAddr, e.Type, fidx, "", 0, e.Line, ptr)
-			fval := mb.lowerExpr(&e.Args[i])
-			mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, fptr, fval, mb.curMem)
-		}
+		mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, ptr, val, mb.curMem)
 		return ptr
 	default:
 		// Fallback: materialize into a temporary stack slot.

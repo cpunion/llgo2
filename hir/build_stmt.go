@@ -221,6 +221,7 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 						tmps[i] = tidx
 						out = append(out, Stmt{Kind: StmtAssign, LocalIdx: tidx, Expr: ev, Line: line})
 					}
+					out = append(out, fb.emitLoopReallocIfDef(s.Lhs, s.Op == syntax.Def, line)...)
 					for i, le := range lhsList.ElemList {
 						tExpr := Expr{Kind: ExprLocal, Type: fb.body.Locals[tmps[i]].Type, LocalIdx: tmps[i], Line: line}
 						tExpr = fb.maybeBoxInterface(tExpr, rhsTypes[i], fb.b.cp.Info.Types[le].Type, line)
@@ -267,6 +268,7 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 				tmpIdx := int32(len(fb.body.Locals))
 				fb.body.Locals = append(fb.body.Locals, LocalVar{Name: fb.b.pkg.Intern(".tuple"), Type: rhsExpr.Type})
 				out = append(out, Stmt{Kind: StmtAssign, LocalIdx: tmpIdx, Expr: rhsExpr, Line: line})
+				out = append(out, fb.emitLoopReallocIfDef(s.Lhs, s.Op == syntax.Def, line)...)
 				rhsTuple, _ := fb.resolveType(fb.b.cp.Info.Types[s.Rhs].Type).(*types2.Tuple)
 				for i, le := range lhsList.ElemList {
 					if ln, ok := le.(*syntax.Name); ok && ln.Value == "_" {
@@ -609,6 +611,10 @@ func (fb *funcBuilder) lowerRange(rc *syntax.RangeClause, body []syntax.Stmt, li
 			}
 		case *types2.Slice, *types2.Array:
 			return fb.lowerRangeSeq(rc, body, line)
+		case *types2.Pointer:
+			if _, isArr := u.Elem().Underlying().(*types2.Array); isArr {
+				return fb.lowerRangeSeq(rc, body, line)
+			}
 		case *types2.Map:
 			return fb.lowerRangeMap(rc, u, body, line)
 		case *types2.Chan:
@@ -975,9 +981,15 @@ func (fb *funcBuilder) lowerRangeMap(rc *syntax.RangeClause, mType *types2.Map, 
 		{Kind: StmtIf, Cond: notOk, Body: []Stmt{{Kind: StmtBreak, Line: line}}, Line: line},
 	}
 	if keyIdx >= 0 {
+		if rc.Def {
+			loopBody = append(loopBody, Stmt{Kind: StmtReallocLocal, LocalIdx: keyIdx, Line: line})
+		}
 		loopBody = append(loopBody, Stmt{Kind: StmtAssign, LocalIdx: keyIdx, Expr: Expr{Kind: ExprExtract, Type: keyTid, FieldIdx: 0, Args: []Expr{stepVar}, Line: line}, Line: line})
 	}
 	if valIdx >= 0 {
+		if rc.Def {
+			loopBody = append(loopBody, Stmt{Kind: StmtReallocLocal, LocalIdx: valIdx, Line: line})
+		}
 		loopBody = append(loopBody, Stmt{Kind: StmtAssign, LocalIdx: valIdx, Expr: Expr{Kind: ExprExtract, Type: valTid, FieldIdx: 1, Args: []Expr{stepVar}, Line: line}, Line: line})
 	}
 	loopBody = append(loopBody, fb.lowerStmts(body)...)
@@ -1018,6 +1030,9 @@ func (fb *funcBuilder) lowerRangeChan(rc *syntax.RangeClause, cType *types2.Chan
 		{Kind: StmtIf, Cond: notOk, Body: []Stmt{{Kind: StmtBreak, Line: line}}, Line: line},
 	}
 	if valIdx >= 0 {
+		if rc.Def {
+			loopBody = append(loopBody, Stmt{Kind: StmtReallocLocal, LocalIdx: valIdx, Line: line})
+		}
 		loopBody = append(loopBody, Stmt{Kind: StmtAssign, LocalIdx: valIdx, Expr: Expr{Kind: ExprExtract, Type: elemTid, FieldIdx: 0, Args: []Expr{tupVar}, Line: line}, Line: line})
 	}
 	loopBody = append(loopBody, fb.lowerStmts(body)...)
@@ -1112,6 +1127,7 @@ func (fb *funcBuilder) lowerRangeSeq(rc *syntax.RangeClause, body []syntax.Stmt,
 	intTid := fb.b.internType(types2.Typ[types2.Int])
 	boolTid := fb.b.internType(types2.Typ[types2.Bool])
 
+	var userKeyIdx int32 = -1
 	var keyIdx int32 = -1
 	var valIdx int32 = -1
 	var valType types2.Type
@@ -1127,11 +1143,13 @@ func (fb *funcBuilder) lowerRangeSeq(rc *syntax.RangeClause, body []syntax.Stmt,
 	if len(lhsElems) >= 1 {
 		if n, ok := lhsElems[0].(*syntax.Name); ok && n.Value != "_" {
 			if v, ok := fb.objOf(n).(*types2.Var); ok {
-				keyIdx = fb.addLocal(v, false)
+				userKeyIdx = fb.addLocal(v, false)
 			}
 		}
 	}
-	if keyIdx < 0 {
+	if userKeyIdx >= 0 && !rc.Def {
+		keyIdx = userKeyIdx
+	} else {
 		keyIdx = int32(len(fb.body.Locals))
 		fb.body.Locals = append(fb.body.Locals, LocalVar{Name: fb.b.pkg.Intern(".range.i"), Type: intTid})
 	}
@@ -1151,9 +1169,18 @@ func (fb *funcBuilder) lowerRangeSeq(rc *syntax.RangeClause, body []syntax.Stmt,
 	lenExpr := Expr{Kind: ExprLen, Type: intTid, Args: []Expr{seqVar}, Line: line}
 
 	var loopBody []Stmt
+	if userKeyIdx >= 0 && rc.Def {
+		loopBody = append(loopBody,
+			Stmt{Kind: StmtReallocLocal, LocalIdx: userKeyIdx, Line: line},
+			Stmt{Kind: StmtAssign, LocalIdx: userKeyIdx, Expr: keyVar, Line: line},
+		)
+	}
 	if valIdx >= 0 {
 		elemTid := fb.b.internType(fb.resolveType(valType))
 		elemExpr := Expr{Kind: ExprIndex, Type: elemTid, Args: []Expr{seqVar, keyVar}, Line: line}
+		if rc.Def {
+			loopBody = append(loopBody, Stmt{Kind: StmtReallocLocal, LocalIdx: valIdx, Line: line})
+		}
 		loopBody = append(loopBody, Stmt{Kind: StmtAssign, LocalIdx: valIdx, Expr: elemExpr, Line: line})
 	}
 	loopBody = append(loopBody, fb.lowerStmts(body)...)
@@ -1183,11 +1210,15 @@ func (fb *funcBuilder) lowerRangeInt(rc *syntax.RangeClause, body []syntax.Stmt,
 		Name: fb.b.pkg.Intern(".range.lim"),
 		Type: limitExpr.Type,
 	})
+	var userIterIdx int32 = -1
 	var iterIdx int32
 	if name, ok := rc.Lhs.(*syntax.Name); ok && name.Value != "_" {
 		if v, ok := fb.objOf(name).(*types2.Var); ok {
-			iterIdx = fb.addLocal(v, false)
+			userIterIdx = fb.addLocal(v, false)
 		}
+	}
+	if userIterIdx >= 0 && !rc.Def {
+		iterIdx = userIterIdx
 	} else {
 		iterIdx = int32(len(fb.body.Locals))
 		fb.body.Locals = append(fb.body.Locals, LocalVar{
@@ -1199,13 +1230,21 @@ func (fb *funcBuilder) lowerRangeInt(rc *syntax.RangeClause, body []syntax.Stmt,
 	one := Expr{Kind: ExprConstInt, Type: limitExpr.Type, IntVal: 1, Line: line}
 	iterVar := Expr{Kind: ExprLocal, Type: limitExpr.Type, LocalIdx: iterIdx, Line: line}
 	limVar := Expr{Kind: ExprLocal, Type: limitExpr.Type, LocalIdx: limitIdx, Line: line}
+	var loopBody []Stmt
+	if userIterIdx >= 0 && rc.Def {
+		loopBody = append(loopBody,
+			Stmt{Kind: StmtReallocLocal, LocalIdx: userIterIdx, Line: line},
+			Stmt{Kind: StmtAssign, LocalIdx: userIterIdx, Expr: iterVar, Line: line},
+		)
+	}
+	loopBody = append(loopBody, fb.lowerStmts(body)...)
 	return []Stmt{
 		{Kind: StmtAssign, LocalIdx: limitIdx, Expr: limitExpr, Line: line},
 		{Kind: StmtAssign, LocalIdx: iterIdx, Expr: zero, Line: line},
 		{
 			Kind: StmtFor,
 			Cond: Expr{Kind: ExprBinary, Type: fb.b.internType(types2.Typ[types2.Bool]), Op: BinLt, Args: []Expr{iterVar, limVar}, Line: line},
-			Body: fb.lowerStmts(body),
+			Body: loopBody,
 			Post: []Stmt{{
 				Kind:     StmtAssign,
 				LocalIdx: iterIdx,

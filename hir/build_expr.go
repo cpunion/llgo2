@@ -105,7 +105,8 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 			}
 			if sel.Kind() == types2.MethodExpr {
 				if fn, ok := sel.Obj().(*types2.Func); ok {
-					thunkFID := fb.b.getOrCreateFuncValueThunk(fn)
+					recvT := fb.resolveType(sel.Recv())
+					thunkFID := fb.b.getOrCreateMethodExprThunk(fn, recvT, sel.Index())
 					return Expr{Kind: ExprClosure, Type: tid, FuncRef: thunkFID, Line: line}
 				}
 			}
@@ -601,6 +602,66 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 			}
 		}
 		if isSel {
+			if sel := fb.b.cp.Info.Selections[selExpr]; sel != nil && sel.Kind() == types2.MethodExpr && len(args) >= 1 {
+				if fn, ok := sel.Obj().(*types2.Func); ok {
+					recvType := fb.resolveType(sel.Recv())
+					recv := args[0]
+					rest := args[1:]
+					if iface, isIface := recvType.Underlying().(*types2.Interface); isIface {
+						slotIdx := findInterfaceMethodSlot(iface, fn.Name())
+						return Expr{
+							Kind:     ExprIfaceCall,
+							Type:     tid,
+							StrVal:   fb.b.pkg.Intern(fn.Name()),
+							FieldIdx: int32(slotIdx),
+							Args:     args,
+							Line:     line,
+						}
+					}
+					selIndex := sel.Index()
+					if len(selIndex) > 1 {
+						prefix := selIndex[:len(selIndex)-1]
+						recv = fb.walkFieldChain(recv, recvType, prefix, line)
+						recvType = walkFieldChainType(recvType, prefix)
+						if iface, isIface := recvType.Underlying().(*types2.Interface); isIface {
+							slotIdx := findInterfaceMethodSlot(iface, fn.Name())
+							fullArgs := append([]Expr{recv}, rest...)
+							return Expr{
+								Kind:     ExprIfaceCall,
+								Type:     tid,
+								StrVal:   fb.b.pkg.Intern(fn.Name()),
+								FieldIdx: int32(slotIdx),
+								Args:     fullArgs,
+								Line:     line,
+							}
+						}
+					}
+					sig, _ := fn.Type().(*types2.Signature)
+					if sig != nil && sig.Recv() != nil {
+						wantRecvT := fb.resolveType(sig.Recv().Type())
+						if _, wantPtr := wantRecvT.(*types2.Pointer); wantPtr {
+							if _, havePtr := recvType.Underlying().(*types2.Pointer); !havePtr {
+								fb.markAddrEscapes(recv)
+								recv = Expr{Kind: ExprAddr, Type: fb.b.internType(wantRecvT), Args: []Expr{recv}, Line: line}
+							}
+						} else if _, havePtr := recvType.Underlying().(*types2.Pointer); havePtr {
+							recv = Expr{Kind: ExprDeref, Type: fb.b.internType(wantRecvT), Args: []Expr{recv}, Line: line}
+						}
+					}
+					fullArgs := append([]Expr{recv}, rest...)
+					origFn := fn.Origin()
+					if fd, isGen := fb.b.genericFuncs[origFn]; isGen {
+						targs := extractRecvTypeArgs(recvType)
+						fid := fb.b.instantiateGenericFunc(origFn, fd, targs)
+						return fb.makeLocalFuncCall(fid, tid, fullArgs, line)
+					}
+					if fid, ok := fb.b.funcMap[fn]; ok {
+						return fb.makeLocalFuncCall(fid, tid, fullArgs, line)
+					}
+					symID := fb.b.recordExternalFunc(fn)
+					return Expr{Kind: ExprExtCall, Type: tid, ExtSym: symID, Args: fullArgs, Line: line}
+				}
+			}
 			if sel := fb.b.cp.Info.Selections[selExpr]; sel != nil && sel.Kind() == types2.MethodVal {
 				if fn, ok := sel.Obj().(*types2.Func); ok {
 					recvType := fb.resolveType(fb.b.cp.Info.Types[selExpr.X].Type)

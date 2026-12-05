@@ -126,6 +126,19 @@ var divideError = error(errorString("integer divide by zero"))
 //go:linkname goPanicDiv0 __llgo2_go_panic_div0
 func goPanicDiv0() { panic(divideError) }
 
+//go:linkname goPanicRuntimeError __llgo2_go_panic_error
+func goPanicRuntimeError(ptr *byte, n int64) {
+	if ptr == nil || n <= 0 {
+		panic(errorString("runtime error"))
+	}
+	s := string(unsafe.Slice(ptr, int(n)))
+	const pfx = "runtime error: "
+	if len(s) >= len(pfx) && s[:len(pfx)] == pfx {
+		s = s[len(pfx):]
+	}
+	panic(errorString(s))
+}
+
 var staticUint64s [256]uint64
 
 func init() {

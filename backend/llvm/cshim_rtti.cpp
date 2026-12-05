@@ -470,8 +470,18 @@ void decode_rtti_and_vtables(llgo2_session* sess,
         bool isBasicNamed = (hirKind >= TypeBool && hirKind <= TypeUnsafePtr) ||
                             hirKind == TypeComplex64 || hirKind == TypeComplex128;
         bool isNamed = isBasicNamed || (tid < ul.types.size() && !ul.types[tid].name.empty());
-        const auto& typeMethods = (hirKind != TypeInterface && tid < ul.types.size())
-            ? ul.types[tid].methods : std::vector<std::string>{};
+        std::vector<std::string> typeMethods;
+        if (hirKind != TypeInterface && tid < ul.types.size()) {
+            typeMethods = ul.types[tid].methods;
+            // Go abi.UncommonType requires exported methods first (sorted), then unexported (sorted).
+            std::sort(typeMethods.begin(), typeMethods.end(), [&](const std::string& a, const std::string& b) {
+                bool ea = isExportedIdent(a);
+                bool eb = isExportedIdent(b);
+                if (ea != eb) return ea;
+                return a < b;
+            });
+            typeMethods.erase(std::unique(typeMethods.begin(), typeMethods.end()), typeMethods.end());
+        }
         bool hasUncommon = !typeMethods.empty();
         uint8_t tflag = (hasUncommon ? (1u << 0) : 0u) |
                         (isNamed ? (1u << 2) : 0u) |
@@ -553,6 +563,7 @@ void decode_rtti_and_vtables(llgo2_session* sess,
             bodyFieldTys.push_back(uncommonMethodsArrTy);
             strOff += static_cast<int32_t>(typeMethods.size() * 16);
         }
+        constexpr int32_t kStubFuncTypeOff = 0x7FFFFFFF;
 
         std::string shortName = cleanDispName;
         if (auto dot = cleanDispName.rfind('.'); dot != std::string::npos) {
@@ -662,8 +673,67 @@ void decode_rtti_and_vtables(llgo2_session* sess,
             llvm::Constant* elemRT = (etid > 0 && etid < ul.types.size())
                 ? buildRType(etid, "", 0, nullptr, 0, true)
                 : llvm::ConstantPointerNull::get(ptrTy);
+            // Resolve or synthesize []Elem SliceType so reflect.Value.Slice on arrays works.
+            llvm::Constant* sliceRT = llvm::ConstantPointerNull::get(ptrTy);
+            if (etid > 0 && etid < ul.types.size()) {
+                for (uint32_t si = 1; si < ul.types.size(); si++) {
+                    if (ul.types[si].kind == TypeSlice && ul.types[si].elem == etid && ul.types[si].name.empty()) {
+                        sliceRT = buildRType(si, "", 0, nullptr, 0, true);
+                        break;
+                    }
+                }
+                if (llvm::isa<llvm::ConstantPointerNull>(sliceRT)) {
+                    std::string elemKey = typeCanonicalKey(etid, 0);
+                    std::string sliceKey = "[]" + elemKey;
+                    std::string sliceSym = makeCanonRTypeSym(sliceKey);
+                    if (auto it = rtypeCacheByCanonSym.find(sliceSym); it != rtypeCacheByCanonSym.end()) {
+                        sliceRT = it->second;
+                    } else {
+                        std::string sliceDisp = "[]" + shortPkgDisplayName(stripLocalTags(typeDisplayName(etid, 0)));
+                        auto sNameVec = encodeAbiNameBytes(sliceDisp, "", false, false);
+                        auto* sNameCda = llvm::ConstantDataArray::get(sess->ctx, llvm::ArrayRef<uint8_t>(sNameVec));
+                        auto* sBodyTy = llvm::StructType::get(sess->ctx, {ul.rtypeStructTy(), ptrTy});
+                        auto* sWrapTy = llvm::StructType::get(sess->ctx, {ul.rtypeMetaStructTy(), sBodyTy, sNameCda->getType()});
+                        auto* sWrapGV = new llvm::GlobalVariable(
+                            mod, sWrapTy, false, llvm::GlobalValue::LinkOnceODRLinkage, nullptr, sliceSym);
+                        llvm::Constant* sGep[2] = {zero32, one32};
+                        sliceRT = llvm::ConstantExpr::getInBoundsGetElementPtr(sWrapTy, sWrapGV, llvm::ArrayRef<llvm::Constant*>(sGep, 2));
+                        rtypeCacheByCanonSym[sliceSym] = sliceRT;
+                        uint64_t sh64 = fnv1a64(sliceKey);
+                        auto* sAbiType = llvm::ConstantStruct::get(ul.rtypeStructTy(), {
+                            llvm::ConstantInt::get(i64TyTop, 24),
+                            llvm::ConstantInt::get(i64TyTop, 8),
+                            llvm::ConstantInt::get(i32TyTop, static_cast<uint32_t>(sh64)),
+                            llvm::ConstantInt::get(i8TyTop, 0),
+                            llvm::ConstantInt::get(i8TyTop, 8),
+                            llvm::ConstantInt::get(i8TyTop, 8),
+                            llvm::ConstantInt::get(i8TyTop, UnitLowering::toGoABIKind(TypeSlice)),
+                            llvm::ConstantPointerNull::get(ptrTy),
+                            getOrMakeGCData(8, TypeSlice, 1),
+                            llvm::ConstantInt::get(i32TyTop, 56),
+                            llvm::ConstantInt::get(i32TyTop, 0),
+                        });
+                        auto* sRawName = llvm::ConstantDataArray::getString(sess->ctx, stripLocalTags(sliceKey), true);
+                        auto* sRawGV = new llvm::GlobalVariable(
+                            mod, sRawName->getType(), true, llvm::GlobalValue::PrivateLinkage, sRawName, ".rname.sl." + gvTag);
+                        auto* sMeta = llvm::ConstantStruct::get(ul.rtypeMetaStructTy(), {
+                            llvm::ConstantInt::get(i64TyTop, kRTypeMagic),
+                            llvm::ConstantInt::get(i64TyTop, sh64),
+                            sRawGV,
+                            llvm::ConstantInt::get(i64TyTop, stripLocalTags(sliceKey).size()),
+                            llvm::ConstantPointerNull::get(ptrTy),
+                            llvm::ConstantInt::get(i64TyTop, 0),
+                        });
+                        sWrapGV->setInitializer(llvm::ConstantStruct::get(sWrapTy, {
+                            sMeta,
+                            llvm::ConstantStruct::get(sBodyTy, {sAbiType, elemRT}),
+                            sNameCda,
+                        }));
+                    }
+                }
+            }
             bodyVals.push_back(elemRT);
-            bodyVals.push_back(llvm::ConstantPointerNull::get(ptrTy));
+            bodyVals.push_back(sliceRT);
             bodyVals.push_back(llvm::ConstantInt::get(i64TyTop, tid < ul.types.size() ? ul.types[tid].length : 0));
         } else if (hirKind == TypeChan) {
             uint32_t etid = (tid < ul.types.size()) ? ul.types[tid].elem : 0;
@@ -716,7 +786,7 @@ void decode_rtti_and_vtables(llgo2_session* sess,
                 for (int32_t noff : imethodNameOffs) {
                     imElems.push_back(llvm::ConstantStruct::get(imTy, {
                         llvm::ConstantInt::get(i32TyTop, noff),
-                        llvm::ConstantInt::get(i32TyTop, 0),
+                        llvm::ConstantInt::get(i32TyTop, kStubFuncTypeOff),
                     }));
                 }
                 auto* imArrTy = llvm::ArrayType::get(imTy, imElems.size());
@@ -789,7 +859,7 @@ void decode_rtti_and_vtables(llgo2_session* sess,
             for (int32_t mnoff : uncommonMethodNameOffs) {
                 mElems.push_back(llvm::ConstantStruct::get(abiMethodTy, {
                     llvm::ConstantInt::get(i32TyTop, mnoff),
-                    llvm::ConstantInt::get(i32TyTop, 0),
+                    llvm::ConstantInt::get(i32TyTop, kStubFuncTypeOff),
                     llvm::ConstantInt::get(i32TyTop, 0),
                     llvm::ConstantInt::get(i32TyTop, 0),
                 }));

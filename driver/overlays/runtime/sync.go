@@ -117,3 +117,15 @@ func synctestDisassociate(p unsafe.Pointer) {}
 
 //go:linkname synctestIsAssociated internal/synctest.isAssociated
 func synctestIsAssociated(p unsafe.Pointer) bool { return false }
+
+//go:linkname synctestRun internal/synctest.Run
+func synctestRun(f func()) {
+	if f != nil {
+		f()
+	}
+}
+
+//go:linkname synctestWait internal/synctest.Wait
+func synctestWait() {
+	Gosched()
+}

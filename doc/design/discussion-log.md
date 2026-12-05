@@ -212,3 +212,17 @@ All ADR-01 through ADR-08 decisions are now approved; proceeding to execute M19�
     11. 修复 `-O 2` 下 `emitDynamicLLVMIntrinsic` 对 `math/bits.OnesCount8` 错误选择 `llvm.ctpop.i64` 并符号扩展导致 `OnesCount8(0xff) == 64` 的代码生成缺陷（`backend/llvm/cshim_emit.cpp`）；
     12. `llgo2 test` 增加 `-short` 透传（`cmd/llgo2/main.go`）。
   - 验证门禁：Go 1.20 零依赖门禁（`go list -m all && go vet ./... && go test -count=1 ./...`）全绿，全量 `go test -count=1 ./backend/llvm ./cmd/llgo2`（80.9s）全绿；未修改 GOROOT 20 个核心标准库测试包 `-O 2 -short` 已通过 13/20（剩余 7 个均为 `AllocsPerRun` 零分配优化项）。
+- **2026-12-05 — M21-Wave 2b（标准库死锁/崩溃清零、Go 1.22 循环捕获、`reflect` RTTI、零分配优化与三套实测矩阵）**：
+  - 根因修复：
+    1. `runtime/c/rt_coro_chan.c`：`__llgo2_coro_run_sync` 在多线程模式下不再于当前 C 栈内联执行其他协程（彻底消除 `io.Pipe` 嵌套 `run_sync` 栈反转死锁），同时将 worker pthread 栈提升至 8 MiB（对齐 macOS 主线程）；
+    2. `hir/build_stmt.go`：修复 `for range *[N]T`（此前落入 `lowerRangeInt` 导致 `hash/crc32` 死循环），补齐所有 `range` 与多值 `:=` 在循环体内的 `StmtReallocLocal`（修复 Go 1.22 逐迭代循环变量捕获，使 `encoding/base32` 全过）；
+    3. `mir/build_expr.go` & `mir/builder.go`：补齐 `len(*[N]T)`、`cap([N]T)`、`cap(*[N]T)`、`len(chan)`、`cap(chan)` 与 `lowerAddr` 对 `&[N]T{}` / `&[]T{}` / `&map{}` 的处理（修复 `io`、`chancap.go`、`encoding/json` 编译器 panic）；
+    4. `hir/build_expr.go` & `hir/build_iface.go`：补齐 `types2.MethodExpr` 嵌入提升字段遍历与 thunk（修复 `ddd.go`、`method3.go`）；
+    5. `backend/llvm/cshim_rtti.cpp` & `runtime/c/rt_os_sig.c`：填充 `abi.ArrayType.Slice`（修复 `encoding/binary` `reflect.Value.Slice` 崩溃）、对 `UncommonType` 方法按导出优先排序并采用共享规范 `func()` stub 哨兵 `0x7FFFFFFF`（同时保证 `reflect.Type.Method` 不空解引用且 `reflectlite.implements` 指针相等，修复 `crypto/sha256`/`sha512`/`hmac` 与 `errors.As`）；
+    6. `mir/pass/escape.go` & `backend/llvm/cshim_emit.cpp` & `runtime/c/rt_str_slice.c`：实现 `OpConvert` 零拷贝 `string([]byte)` 比较/只读视图、`[]byte("const")` 栈拷贝、融合 `append(s, make([]E, n)...)` (`FlagZeroAppend`)、结构体按字段 `==`（跳过 `_` 空白字段与 padding）、以及 slice-to-array/array-ptr 越界 `runtime.Error` 检查；
+    7. `driver/overlays/runtime/{runtime.go,sync.go}` & `driver/overlays/internal_runtime_maps/maps.go`：补齐 `__llgo2_go_panic_error`、`internal/synctest.{Run,Wait}`、`maps.Use64BitHash`。
+  - 新增回归门禁：[m21_compat_matrix_test.go](file:///Users/lijie/source/goplus/llgo2/backend/llvm/m21_compat_matrix_test.go)（覆盖全部核心边界场景及 4 个未修改 GOROOT 标准库包 `-O 2 -short` 端到端测试）。
+  - 三套真实测试矩阵基线（`-O 2 -short`）：
+    - 未修改 GOROOT Go 1.27.3 30 个核心标准库包：**19/30 全过（含全部分配计数测试）**，**30/30 功能测试 100% 全过**（零超时、零崩溃）；
+    - `GOROOT/test`（145 个 `// run` 语言规范测试）：**86/145 通过**（较基线 35/60 大幅提升）；
+    - `llgo/test/go`（127 个独立编译器边界测试）：**68/127 通过**。

@@ -292,6 +292,7 @@ const (
 	FlagStackSlice                          // Non-escaping small OpSliceMake promoted to stack alloca
 	FlagNoEnterC                            // Coalesced Tier-1 OpForeignCall: elide TLS enter (already in C)
 	FlagNoExitC                             // Coalesced Tier-1 OpForeignCall: elide TLS exit (next call exits)
+	FlagZeroAppend                          // OpSliceMake only consumed as src of OpSliceAppendSlice (zero-fill without temp alloc)
 )
 
 // TermKind identifies how a basic block transfers control.
