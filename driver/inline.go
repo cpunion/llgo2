@@ -57,10 +57,17 @@ func buildCrossPkgInlineIndex(
 	}
 	sort.Strings(pkgPaths)
 
+	type escCandidate struct {
+		sym  string
+		pkg  *hir.Package
+		fs   *hir.FuncSummary
+		body *hir.FuncBody
+	}
+	var escCands []escCandidate
 	h := sha256.New()
 	for _, pkgPath := range pkgPaths {
 		r := readers[pkgPath]
-		if r == nil || r.Pkg == nil || pkgPath == "runtime" {
+		if r == nil || r.Pkg == nil {
 			continue
 		}
 		keepFuncs := map[hir.FuncID]bool(nil)
@@ -82,6 +89,9 @@ func buildCrossPkgInlineIndex(
 					idx.noEscapeMask[linkSym] = ^uint64(0)
 				}
 			}
+			if pkgPath == "runtime" {
+				continue
+			}
 			if (fs.Flags & hir.FlagHasBody) == 0 {
 				continue
 			}
@@ -94,15 +104,16 @@ func buildCrossPkgInlineIndex(
 			if len(fs.ParamNames) > 0 && r.Pkg.Str(fs.ParamNames[0]) == ".env" {
 				continue
 			}
-			if fs.InlineCost == 0 || fs.InlineCost > 120 {
+			if fs.InlineCost == 0 || fs.InlineCost > 2000 {
 				continue
 			}
 			body, err := r.DecodeBody(fs.ID)
 			if err != nil || body == nil {
 				continue
 			}
-			// Compute conservative parameter no-escape bitmask.
-			if mask := computeHIRNoEscapeMask(r.Pkg, fs, body); mask != 0 {
+			escCands = append(escCands, escCandidate{sym: sym, pkg: r.Pkg, fs: fs, body: body})
+			// Compute pass-1 conservative parameter no-escape bitmask.
+			if mask := computeHIRNoEscapeMask(r.Pkg, fs, body, idx.noEscapeMask); mask != 0 {
 				idx.noEscapeMask[sym] |= mask
 			}
 			// Register small safe non-suspending functions as available_externally candidates.
@@ -126,6 +137,21 @@ func buildCrossPkgInlineIndex(
 			}
 		}
 	}
+	// Pass 2: propagate interprocedural no-escape masks across helper calls
+	// (e.g. (*strings.Builder).WriteString -> grow, (*path.lazybuf).append -> prepend).
+	for pass := 0; pass < 2; pass++ {
+		changed := false
+		for _, ec := range escCands {
+			mask := computeHIRNoEscapeMask(ec.pkg, ec.fs, ec.body, idx.noEscapeMask)
+			if (mask &^ idx.noEscapeMask[ec.sym]) != 0 {
+				idx.noEscapeMask[ec.sym] |= mask
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
 	idx.fingerprint = hex.EncodeToString(h.Sum(nil))[:10]
 	return idx
 }
@@ -141,7 +167,7 @@ func (idx *crossPkgInlineIndex) NoEscapeMask(sym string) uint64 {
 // is proven never to escape the function (only read/indexed/field-accessed or
 // mutated in place without storing its address into globals, return values, or
 // unknown callees).
-func computeHIRNoEscapeMask(pkg *hir.Package, fs *hir.FuncSummary, body *hir.FuncBody) uint64 {
+func computeHIRNoEscapeMask(pkg *hir.Package, fs *hir.FuncSummary, body *hir.FuncBody, knownMasks map[string]uint64) uint64 {
 	nParams := len(fs.ParamTypes)
 	if nParams == 0 || nParams > 64 {
 		return 0
@@ -159,9 +185,17 @@ func computeHIRNoEscapeMask(pkg *hir.Package, fs *hir.FuncSummary, body *hir.Fun
 		return 0
 	}
 
+	isPtrType := func(tid hir.TypeID) bool {
+		return int(tid) < len(pkg.Types) && pkg.Types[tid].Kind == hir.TypePointer
+	}
+
 	escaped := uint64(0)
 	var markExprEscaped func(e *hir.Expr)
-	markExprEscaped = func(e *hir.Expr) {
+	var markAddrEscaped func(e *hir.Expr)
+	var scanExpr func(e *hir.Expr)
+
+	// markAddrEscaped marks the base object whose address is taken (`&p.f`, `&s[i]`).
+	markAddrEscaped = func(e *hir.Expr) {
 		if e == nil || e.Kind == hir.ExprInvalid {
 			return
 		}
@@ -172,39 +206,112 @@ func computeHIRNoEscapeMask(pkg *hir.Package, fs *hir.FuncSummary, body *hir.Fun
 			return
 		}
 		for i := range e.Args {
+			markAddrEscaped(&e.Args[i])
+		}
+	}
+
+	// markExprEscaped marks any parameter whose own value/address escapes via e.
+	// Reading a field through a pointer (`p.field`), dereferencing (`*p`),
+	// indexing an element (`s[i]`), or taking len/cap does NOT escape `p`/`s` itself!
+	markExprEscaped = func(e *hir.Expr) {
+		if e == nil || e.Kind == hir.ExprInvalid {
+			return
+		}
+		switch e.Kind {
+		case hir.ExprLocal:
+			if p, ok := localToParam[e.LocalIdx]; ok {
+				escaped |= uint64(1) << uint(p)
+			}
+			return
+		case hir.ExprField:
+			if len(e.Args) > 0 && isPtrType(e.Args[0].Type) {
+				scanExpr(&e.Args[0])
+				return
+			}
+		case hir.ExprDeref, hir.ExprIndex, hir.ExprLen, hir.ExprCap:
+			for i := range e.Args {
+				scanExpr(&e.Args[i])
+			}
+			return
+		case hir.ExprAddr:
+			for i := range e.Args {
+				markAddrEscaped(&e.Args[i])
+			}
+			return
+		case hir.ExprBinary, hir.ExprUnary:
+			for i := range e.Args {
+				scanExpr(&e.Args[i])
+			}
+			return
+		case hir.ExprConvert:
+			// Converting []byte -> string or string -> []byte copies data; does not escape input.
+			if len(e.Args) == 1 && int(e.Type) < len(pkg.Types) && int(e.Args[0].Type) < len(pkg.Types) {
+				dstK := pkg.Types[e.Type].Kind
+				srcK := pkg.Types[e.Args[0].Type].Kind
+				if (dstK == hir.TypeString && srcK == hir.TypeSlice) || (dstK == hir.TypeSlice && srcK == hir.TypeString) {
+					scanExpr(&e.Args[0])
+					return
+				}
+			}
+		}
+		for i := range e.Args {
 			markExprEscaped(&e.Args[i])
 		}
 	}
 
-	var scanExpr func(e *hir.Expr)
 	scanExpr = func(e *hir.Expr) {
 		if e == nil || e.Kind == hir.ExprInvalid {
 			return
 		}
 		switch e.Kind {
 		case hir.ExprCall, hir.ExprForeignCall:
-			if int(e.FuncRef) < len(pkg.Funcs) && (pkg.Funcs[e.FuncRef].Flags&hir.FlagNoEscape) != 0 {
-				for i := range e.Args {
-					scanExpr(&e.Args[i])
+			var calleeMask uint64
+			if int(e.FuncRef) < len(pkg.Funcs) {
+				cfs := &pkg.Funcs[e.FuncRef]
+				if (cfs.Flags & hir.FlagNoEscape) != 0 {
+					calleeMask = ^uint64(0)
+				} else if knownMasks != nil {
+					calleeMask = knownMasks[pkg.Str(cfs.Sym)]
 				}
-				return
 			}
 			for i := range e.Args {
-				markExprEscaped(&e.Args[i])
+				if i < 64 && (calleeMask&(uint64(1)<<uint(i))) != 0 {
+					scanExpr(&e.Args[i])
+				} else {
+					markExprEscaped(&e.Args[i])
+				}
 			}
 			return
-		case hir.ExprAddr, hir.ExprClosure, hir.ExprMakeIface, hir.ExprComposite,
+		case hir.ExprExtCall:
+			var calleeMask uint64
+			if knownMasks != nil {
+				calleeMask = knownMasks[pkg.Str(e.ExtSym)]
+			}
+			for i := range e.Args {
+				if i < 64 && (calleeMask&(uint64(1)<<uint(i))) != 0 {
+					scanExpr(&e.Args[i])
+				} else {
+					markExprEscaped(&e.Args[i])
+				}
+			}
+			return
+		case hir.ExprAddr:
+			for i := range e.Args {
+				markAddrEscaped(&e.Args[i])
+			}
+			return
+		case hir.ExprClosure, hir.ExprMakeIface, hir.ExprComposite,
 			hir.ExprAppend, hir.ExprAppendSpread, hir.ExprSlice,
-			hir.ExprExtCall,
 			hir.ExprCallClosure, hir.ExprIfaceCall, hir.ExprPanic:
-			// Conservatively treat any param flowing into calls, subslices,
-			// composites, closures, interfaces, or address-of as escaping.
 			for i := range e.Args {
 				markExprEscaped(&e.Args[i])
 			}
 			return
 		case hir.ExprCopy:
 			// copy(dst, src) copies elements without retaining either slice header.
+			for i := range e.Args {
+				scanExpr(&e.Args[i])
+			}
 			return
 		case hir.ExprLen, hir.ExprCap, hir.ExprClear, hir.ExprDelete,
 			hir.ExprBinary, hir.ExprUnary, hir.ExprConvert,

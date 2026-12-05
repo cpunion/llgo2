@@ -1236,18 +1236,25 @@ func (fb *funcBuilder) assignTo(lhs syntax.Expr, rhs Expr, line uint32) Stmt {
 					Line:   line,
 				}
 			}
-			if _, isLocal := fb.locals[v]; isLocal || v.Pkg() == nil || v.Parent() != fb.b.cp.Pkg.Scope() {
+			isPkgGlobal := v.Pkg() != nil && v.Parent() == v.Pkg().Scope()
+			if _, isLocal := fb.locals[v]; isLocal || !isPkgGlobal {
 				idx := fb.addLocal(v, false)
 				return Stmt{Kind: StmtAssign, LocalIdx: idx, Expr: rhs, Line: line}
 			}
-			// Package-level global assignment.
-			sym := GlobalSymbol(v)
-			if gid, ok := fb.b.globalMap[v]; ok {
-				sym = fb.b.pkg.Str(fb.b.pkg.Globals[gid].Sym)
+			// Package-level global assignment (local or dot-imported external).
+			var symID StrID
+			if v.Pkg() != fb.b.cp.Pkg {
+				symID = fb.b.recordExternalGlobal(v)
+			} else {
+				sym := GlobalSymbol(v)
+				if gid, ok := fb.b.globalMap[v]; ok {
+					sym = fb.b.pkg.Str(fb.b.pkg.Globals[gid].Sym)
+				}
+				symID = fb.b.pkg.Intern(sym)
 			}
 			return Stmt{
 				Kind:   StmtAssignAddr,
-				Target: Expr{Kind: ExprGlobal, Type: fb.b.internType(v.Type()), ExtSym: fb.b.pkg.Intern(sym), Line: line},
+				Target: Expr{Kind: ExprGlobal, Type: fb.b.internType(v.Type()), ExtSym: symID, Line: line},
 				Expr:   rhs,
 				Line:   line,
 			}

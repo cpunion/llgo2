@@ -31,11 +31,13 @@ func main() {
 	namedTarget := fs.String("target", "", "named target profile (e.g. wasi, esp32c3, cortex-m4)")
 	backendFlag := fs.String("backend", "auto", "codegen backend: auto, llvm, tier0")
 	var testV *bool
+	var testShort *bool
 	var testRun *string
 	var testCount *int
 	var testParallel *int
 	if sub == "test" {
 		testV = fs.Bool("v", false, "verbose test output")
+		testShort = fs.Bool("short", false, "run shorter tests")
 		testRun = fs.String("run", "", "run only tests matching pattern")
 		testCount = fs.Int("count", 1, "run each test n times")
 		testParallel = fs.Int("parallel", 0, "allow parallel execution of tests")
@@ -70,6 +72,9 @@ func main() {
 		var testArgs []string
 		if testV != nil && *testV {
 			testArgs = append(testArgs, "-test.v")
+		}
+		if testShort != nil && *testShort {
+			testArgs = append(testArgs, "-test.short")
 		}
 		if testRun != nil && *testRun != "" {
 			testArgs = append(testArgs, "-test.run="+*testRun)

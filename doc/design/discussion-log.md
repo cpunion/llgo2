@@ -197,3 +197,18 @@ All ADR-01 through ADR-08 decisions are now approved; proceeding to execute M19�
   - `main.callTier1Coalesced3`（3 次连续 C 调用）：**精确 15 条 LLVM IR**（3 次 `@c_work` 仅 1 对 TLS enter/exit）。
   - `adr09cgo.CallCgoNoEscape`（`#cgo noescape` + `#cgo nocallback`）：栈 `alloca i32`（0 次 `__llgo2_alloc_gc`）且保留 Tier-1 内联 TLS（验证与 `//llgo:nonblocking` 正交）。
   - `TestADR09SysmonLazyDetachMBlockingC`（`GOMAXPROCS=1`）：C 阻塞 120ms 时并行 Go 协程 **7ms** 完成，验证 `sysmon` 惰性 Detach-M 生效。
+- **2026-12-05 — M21-Wave 2a（Go 1.27 标准库 & 语言规范首轮大规模修复）**：
+  - 修复未修改 GOROOT Go 1.27.3 标准库实测中暴露的 13 类核心编译器/运行时问题：
+    1. dot-import 包级全局变量解析（`hir/build_expr.go`, `hir/build_stmt.go`）；
+    2. 包级空白变量初始化 `var _ = expr` 纳入 `pkg.init`（`hir/build.go`）；
+    3. 泛型函数值显式实例化 `*syntax.IndexExpr`（`hir/build_expr.go`）；
+    4. 泛型单态化局部类型别名深度解别名 `unaliasTypeDeep`（修复 `internal/strconv/ftoa.go` 中 `type F = float32/float64` 冲突）；
+    5. 17 位完整浮点常量精度（`mir/build_expr.go`）；
+    6. `println` 支持 slice/interface/pointer，以及 nil defer / nil closure panic（`mir/builder.go`, `backend/llvm/cshim_emit.cpp`, `runtime/c/rt_str_slice.c`）；
+    7. `OpSliceSub` 完整 Go 规范越界检查 + ARM64 整数除零 / `MIN_INT/-1` 捕获（通过弱符号 `__llgo2_go_panic_div0` 触发 `runtime.Error`）；
+    8. 空字符串 `""` (`NULL` data ptr) 与非 nil 空切片 `[]T{}` / 零大小切片 `[]struct{}` (`&g_llgo2_zerobase`) 语义对齐；
+    9. `runtime.ReadMemStats` 真实接入总分配统计，使未修改 `testing.AllocsPerRun` 真实可用；
+    10. 2-pass 跨函数 `computeHIRNoEscapeMask` 逃逸分析增强（`driver/inline.go`）；
+    11. 修复 `-O 2` 下 `emitDynamicLLVMIntrinsic` 对 `math/bits.OnesCount8` 错误选择 `llvm.ctpop.i64` 并符号扩展导致 `OnesCount8(0xff) == 64` 的代码生成缺陷（`backend/llvm/cshim_emit.cpp`）；
+    12. `llgo2 test` 增加 `-short` 透传（`cmd/llgo2/main.go`）。
+  - 验证门禁：Go 1.20 零依赖门禁（`go list -m all && go vet ./... && go test -count=1 ./...`）全绿，全量 `go test -count=1 ./backend/llvm ./cmd/llgo2`（80.9s）全绿；未修改 GOROOT 20 个核心标准库测试包 `-O 2 -short` 已通过 13/20（剩余 7 个均为 `AllocsPerRun` 零分配优化项）。

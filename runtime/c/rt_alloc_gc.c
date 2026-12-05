@@ -177,6 +177,7 @@ static void gc_flush_all_tls_buckets_locked(void) {
 
 void* __llgo2_alloc_gc(int64_t size, int64_t ptrdata, uint64_t bitmap) {
     if (size <= 0) size = 1;
+    llgo2_record_alloc((size_t)size);
     size_t total = (sizeof(llgo2_gc_hdr) + (size_t)size + 7u) & ~7u;
     llgo2_gc_hdr* hdr = NULL;
     uint8_t from_slab = 0;
@@ -222,6 +223,12 @@ void* __llgo2_alloc_gc(int64_t size, int64_t ptrdata, uint64_t bitmap) {
         b->count++;
     }
     return (void*)(hdr + 1);
+}
+
+void __llgo2_memstats(uint64_t* mallocs, uint64_t* frees, uint64_t* total_bytes) {
+    if (mallocs) *mallocs = atomic_load_explicit(&g_llgo2_total_mallocs, memory_order_relaxed);
+    if (frees) *frees = (uint64_t)g_gc_freed_objs;
+    if (total_bytes) *total_bytes = atomic_load_explicit(&g_llgo2_total_alloc_bytes, memory_order_relaxed);
 }
 
 void __llgo2_gc_register_global(void* addr, int64_t ptrdata, uint64_t bitmap) {

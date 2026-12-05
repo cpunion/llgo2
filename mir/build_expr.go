@@ -1,8 +1,8 @@
 package mir
 
 import (
-	"fmt"
 	"math"
+	"strconv"
 
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/target"
@@ -13,10 +13,11 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 	case hir.ExprConstInt:
 		return mb.fn.Emit(mb.curBlock, OpConstInt, e.Type, e.IntVal, "", 0, e.Line)
 	case hir.ExprConstFloat:
-		return mb.fn.Emit(mb.curBlock, OpConstFloat, e.Type, 0, fmt.Sprintf("%g", e.FloatVal), 0, e.Line)
+		return mb.fn.Emit(mb.curBlock, OpConstFloat, e.Type, 0, strconv.FormatFloat(e.FloatVal, 'g', -1, 64), 0, e.Line)
 	case hir.ExprConstComplex:
 		im := math.Float64frombits(uint64(e.IntVal))
-		return mb.fn.Emit(mb.curBlock, OpConstComplex, e.Type, 0, fmt.Sprintf("%.17g,%.17g", e.FloatVal, im), 0, e.Line)
+		return mb.fn.Emit(mb.curBlock, OpConstComplex, e.Type, 0,
+			strconv.FormatFloat(e.FloatVal, 'g', -1, 64)+","+strconv.FormatFloat(im, 'g', -1, 64), 0, e.Line)
 	case hir.ExprComplex:
 		re := mb.lowerExpr(&e.Args[0])
 		im := mb.lowerExpr(&e.Args[1])
@@ -792,6 +793,12 @@ func printlnRuntimeSym(pkg *hir.Package, tid hir.TypeID) string {
 			return "__llgo2_println_float"
 		case hir.TypeComplex64, hir.TypeComplex128:
 			return "__llgo2_println_complex"
+		case hir.TypeSlice:
+			return "__llgo2_println_slice"
+		case hir.TypeInterface:
+			return "__llgo2_println_iface"
+		case hir.TypePointer, hir.TypeUnsafePtr, hir.TypeMap, hir.TypeChan, hir.TypeSignature:
+			return "__llgo2_println_ptr"
 		case hir.TypeUint, hir.TypeUint8, hir.TypeUint16, hir.TypeUint32, hir.TypeUint64, hir.TypeUintptr:
 			return "__llgo2_println_uint"
 		}

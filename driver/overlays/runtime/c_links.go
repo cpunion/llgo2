@@ -87,6 +87,11 @@ func rtGosched()
 //go:linkname rtGoexit C.__llgo2_goexit
 func rtGoexit() int32
 
+//go:noescape
+//llgo:nonblocking
+//go:linkname rtMemStats C.__llgo2_memstats
+func rtMemStats(mallocs, frees, totalBytes *uint64)
+
 //go:linkname rtSchedEnsureBG C.__llgo2_sched_ensure_bg
 func rtSchedEnsureBG()
 

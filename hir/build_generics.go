@@ -274,13 +274,56 @@ func substType(t types2.Type, m map[*types2.TypeParam]types2.Type) types2.Type {
 	}
 }
 
+// unaliasTypeDeep strips Go 1.22+ *types2.Alias wrappers (including function-local
+// type aliases like `type F = float32` vs `type F = float64` in Go 1.27 strconv)
+// so generic monomorphization keys and substitutions never collide on alias names.
+func unaliasTypeDeep(t types2.Type) types2.Type {
+	if t == nil {
+		return nil
+	}
+	t = types2.Unalias(t)
+	switch x := t.(type) {
+	case *types2.Pointer:
+		e := unaliasTypeDeep(x.Elem())
+		if e != x.Elem() {
+			return types2.NewPointer(e)
+		}
+	case *types2.Slice:
+		e := unaliasTypeDeep(x.Elem())
+		if e != x.Elem() {
+			return types2.NewSlice(e)
+		}
+	case *types2.Array:
+		e := unaliasTypeDeep(x.Elem())
+		if e != x.Elem() {
+			return types2.NewArray(e, x.Len())
+		}
+	case *types2.Map:
+		k := unaliasTypeDeep(x.Key())
+		v := unaliasTypeDeep(x.Elem())
+		if k != x.Key() || v != x.Elem() {
+			return types2.NewMap(k, v)
+		}
+	case *types2.Chan:
+		e := unaliasTypeDeep(x.Elem())
+		if e != x.Elem() {
+			return types2.NewChan(x.Dir(), e)
+		}
+	}
+	return t
+}
+
 // instantiateGenericFunc lazily monomorphizes a generic function or generic-type
 // method for the given concrete typeArgs, deduplicating by canonical symbol key.
 func (b *builder) instantiateGenericFunc(origFn *types2.Func, fd *syntax.FuncDecl, typeArgs []types2.Type) FuncID {
 	argNames := make([]string, len(typeArgs))
+	cleanArgs := make([]types2.Type, len(typeArgs))
 	for i, ta := range typeArgs {
-		argNames[i] = ta.String()
+		u := unaliasTypeDeep(ta)
+		cleanArgs[i] = u
+		argNames[i] = u.String()
 	}
+	typeArgs = cleanArgs
 	baseSym := FuncSymbol(origFn)
 	monoSym := fmt.Sprintf("%s[%s]", baseSym, strings.Join(argNames, ","))
 	if existing, ok := b.monoMap[monoSym]; ok {

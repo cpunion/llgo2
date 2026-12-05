@@ -113,6 +113,12 @@ func BuildWithDepsAndAST(cp *frontend.CheckedPackage, deps map[string]*Package, 
 				}
 				for i, name := range d.NameList {
 					if name.Value == "_" {
+						if i < len(rhsList) {
+							initExpr := rhsList[i]
+							if tv, ok := cp.Info.Types[initExpr]; !ok || tv.Value == nil {
+								varInitStmts = append(varInitStmts, varInitItem{v: nil, expr: initExpr})
+							}
+						}
 						continue
 					}
 					v, _ := cp.Info.Defs[name].(*types2.Var)
@@ -895,9 +901,13 @@ func (b *builder) buildPackageInit(varInits []varInitItem, initDecls []*syntax.F
 	}
 	if b.cp != nil && b.cp.Info != nil && len(b.cp.Info.InitOrder) > 0 && len(varInits) > 1 {
 		rank := make(map[*types2.Var]int, len(b.cp.Info.InitOrder)*2)
+		rhsRank := make(map[syntax.Expr]int, len(b.cp.Info.InitOrder))
 		for idx, init := range b.cp.Info.InitOrder {
 			for _, lv := range init.Lhs {
 				rank[lv] = idx + 1
+			}
+			if init.Rhs != nil {
+				rhsRank[init.Rhs] = idx + 1
 			}
 		}
 		itemRank := func(vi varInitItem) int {
@@ -906,6 +916,11 @@ func (b *builder) buildPackageInit(varInits []varInitItem, initDecls []*syntax.F
 			}
 			if vi.v != nil {
 				if r, ok := rank[vi.v]; ok {
+					return r
+				}
+			}
+			if vi.expr != nil {
+				if r, ok := rhsRank[vi.expr]; ok {
 					return r
 				}
 			}
@@ -958,6 +973,15 @@ func (b *builder) buildPackageInit(varInits []varInitItem, initDecls []*syntax.F
 					Line:   line,
 				})
 			}
+			continue
+		}
+		if vi.v == nil && vi.expr != nil {
+			line := uint32(vi.expr.Pos().Line())
+			stmts = append(stmts, Stmt{
+				Kind: StmtExpr,
+				Expr: fb.lowerExpr(vi.expr),
+				Line: line,
+			})
 			continue
 		}
 		gSym := b.pkg.Globals[vi.gid].Sym

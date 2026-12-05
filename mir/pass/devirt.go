@@ -72,6 +72,11 @@ func runDevirt(fn *mir.Func, pkg *hir.Package, stats *Stats) {
 					isPtrArg := int(concreteArg) < len(fn.Values) &&
 						int(fn.Values[concreteArg].Type) < len(pkg.Types) &&
 						pkg.Types[fn.Values[concreteArg].Type].Kind == hir.TypePointer
+					// Promoted method wrappers ($prom$iface) always take a pointer to the
+					// outer concrete type; skip devirt when concreteArg is a non-pointer value.
+					if strings.Contains(mSym, "$prom") && !isPtrArg {
+						continue
+					}
 					if strings.HasSuffix(mSym, "$iface") && !isPtrArg {
 						directSym = strings.TrimSuffix(mSym, "$iface")
 					} else {

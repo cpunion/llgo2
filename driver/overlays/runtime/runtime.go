@@ -123,6 +123,9 @@ var overflowError = error(errorString("integer overflow"))
 //go:linkname divideError runtime.divideError
 var divideError = error(errorString("integer divide by zero"))
 
+//go:linkname goPanicDiv0 __llgo2_go_panic_div0
+func goPanicDiv0() { panic(divideError) }
+
 var staticUint64s [256]uint64
 
 func init() {

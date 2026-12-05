@@ -60,7 +60,15 @@ func ReadMemStats(m *MemStats) {
 	if m == nil {
 		return
 	}
-	*m = MemStats{EnableGC: true}
+	var mallocs, frees, totalBytes uint64
+	rtMemStats(&mallocs, &frees, &totalBytes)
+	*m = MemStats{
+		Alloc:      totalBytes,
+		TotalAlloc: totalBytes,
+		Mallocs:    mallocs,
+		Frees:      frees,
+		EnableGC:   true,
+	}
 }
 
 type StackRecord struct {
@@ -255,3 +263,21 @@ func setCrashFD(fd uintptr) uintptr { return ^uintptr(0) }
 
 //go:linkname traceClockUnitsPerSecond runtime/trace.runtime_traceClockUnitsPerSecond
 func traceClockUnitsPerSecond() uint64 { return 1000000000 }
+
+type PanicNilError struct {
+	_ [0]*PanicNilError
+}
+
+func (*PanicNilError) Error() string { return "panic called with nil argument" }
+func (*PanicNilError) RuntimeError() {}
+
+//go:linkname syncSemacquire sync.runtime_Semacquire
+func syncSemacquire(s *uint32) {
+	rtSemaAcquire(s)
+}
+
+//go:linkname syncTestBlockCleanup sync_test.runtime_blockUntilEmptyCleanupQueue
+func syncTestBlockCleanup(timeout int64) bool {
+	GC()
+	return true
+}

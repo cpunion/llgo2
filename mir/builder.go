@@ -167,9 +167,10 @@ type edgeMem struct {
 }
 
 type openDefer struct {
-	fnSlot ValueID
-	sigTid hir.TypeID
-	line   uint32
+	fnSlot     ValueID
+	activeSlot ValueID
+	sigTid     hir.TypeID
+	line       uint32
 }
 
 type mirBuilder struct {
@@ -275,16 +276,17 @@ func (mb *mirBuilder) emitOpenDefers() {
 		d := mb.defers[i]
 		preBlk := mb.curBlock
 		preMem := mb.curMem
-		fv := mb.fn.Emit(preBlk, OpLoad, d.sigTid, 0, "", FlagVolatile, d.line, d.fnSlot, preMem)
-		nilV := mb.fn.Emit(preBlk, OpConstNil, d.sigTid, 0, "", 0, d.line)
-		active := mb.fn.Emit(preBlk, OpCmpNeq, 0, 0, "", 0, d.line, fv, nilV)
+		act := mb.fn.Emit(preBlk, OpLoad, 0, 0, "", FlagVolatile, d.line, d.activeSlot, preMem)
+		zero := mb.fn.Emit(preBlk, OpConstInt, 0, 0, "", 0, d.line)
+		active := mb.fn.Emit(preBlk, OpCmpNeq, 0, 0, "", 0, d.line, act, zero)
 		runBlk := mb.fn.NewBlock("defer.run")
 		nextBlk := mb.fn.NewBlock("defer.next")
 		mb.fn.SetBranch(preBlk, active, runBlk, nextBlk)
 
 		mb.curBlock = runBlk
-		clearNil := mb.fn.Emit(runBlk, OpConstNil, d.sigTid, 0, "", 0, d.line)
-		mb.curMem = mb.fn.Emit(runBlk, OpStore, 0, 0, "", FlagVolatile, d.line, d.fnSlot, clearNil, preMem)
+		clearZero := mb.fn.Emit(runBlk, OpConstInt, 0, 0, "", 0, d.line)
+		mb.curMem = mb.fn.Emit(runBlk, OpStore, 0, 0, "", FlagVolatile, d.line, d.activeSlot, clearZero, preMem)
+		fv := mb.fn.Emit(runBlk, OpLoad, d.sigTid, 0, "", FlagVolatile, d.line, d.fnSlot, mb.curMem)
 		mb.curMem = mb.fn.Emit(runBlk, OpCallClosure, 0, int64(d.sigTid), "", 0, d.line, fv, mb.curMem)
 		runExitBlk := mb.curBlock
 		runExitMem := mb.curMem
@@ -562,8 +564,11 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 				// entry slot (nil = inactive, non-nil = active). Under native DWARF EH,
 				// zero runtime defer push/pop calls are needed and LLVM inlines static defers!
 				slot := mb.fn.Emit(0, OpAlloc, s.Expr.Type, 0, fmt.Sprintf(".defer_%d", len(mb.defers)), 0, s.Line, 0)
+				actSlot := mb.fn.Emit(0, OpAlloc, 0, 0, fmt.Sprintf(".defer_act_%d", len(mb.defers)), 0, s.Line, 0)
 				mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", FlagVolatile, s.Line, slot, clVal, mb.curMem)
-				mb.defers = append(mb.defers, openDefer{fnSlot: slot, sigTid: s.Expr.Type, line: s.Line})
+				one := mb.fn.Emit(mb.curBlock, OpConstInt, 0, 1, "", 0, s.Line)
+				mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", FlagVolatile, s.Line, actSlot, one, mb.curMem)
+				mb.defers = append(mb.defers, openDefer{fnSlot: slot, activeSlot: actSlot, sigTid: s.Expr.Type, line: s.Line})
 			}
 
 		case hir.StmtChanSend:

@@ -60,9 +60,14 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 			if idx, ok := fb.locals[v]; ok {
 				return Expr{Kind: ExprLocal, Type: tid, LocalIdx: idx, Line: line}
 			}
-			if v.Parent() != fb.b.cp.Pkg.Scope() {
+			isPkgGlobal := v.Pkg() != nil && v.Parent() == v.Pkg().Scope()
+			if !isPkgGlobal {
 				idx := fb.addLocal(v, false)
 				return Expr{Kind: ExprLocal, Type: tid, LocalIdx: idx, Line: line}
+			}
+			if v.Pkg() != fb.b.cp.Pkg {
+				symID := fb.b.recordExternalGlobal(v)
+				return Expr{Kind: ExprGlobal, Type: tid, ExtSym: symID, Line: line}
 			}
 			sym := GlobalSymbol(v)
 			if gid, ok := fb.b.globalMap[v]; ok {
@@ -705,6 +710,34 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 		return Expr{Kind: ExprCallClosure, Type: tid, Args: fullArgs, Line: line}
 
 	case *syntax.IndexExpr:
+		// Explicitly instantiated generic function value: `equal[int]` or `slices.Equal[int]` or `f[K, V]`.
+		if _, isSig := fb.resolveType(tv.Type).Underlying().(*types2.Signature); isSig {
+			var ident *syntax.Name
+			switch base := x.X.(type) {
+			case *syntax.Name:
+				ident = base
+			case *syntax.SelectorExpr:
+				ident = base.Sel
+			}
+			if ident != nil {
+				if fn, ok := fb.objOf(ident).(*types2.Func); ok {
+					if inst, isInst := fb.b.cp.Info.Instances[ident]; isInst {
+						origFn := fn.Origin()
+						if fd, isGen := fb.b.genericFuncs[origFn]; isGen {
+							targs := make([]types2.Type, inst.TypeArgs.Len())
+							for ti := 0; ti < inst.TypeArgs.Len(); ti++ {
+								targs[ti] = fb.resolveType(inst.TypeArgs.At(ti))
+							}
+							monoFID := fb.b.instantiateGenericFunc(origFn, fd, targs)
+							thunkFID := fb.b.getOrCreateLocalFuncValueThunk(monoFID)
+							return Expr{Kind: ExprClosure, Type: tid, FuncRef: thunkFID, Line: line}
+						}
+					}
+					thunkFID := fb.b.getOrCreateFuncValueThunk(fn)
+					return Expr{Kind: ExprClosure, Type: tid, FuncRef: thunkFID, Line: line}
+				}
+			}
+		}
 		return Expr{Kind: ExprIndex, Type: tid, Args: []Expr{fb.lowerExpr(x.X), fb.lowerExpr(x.Index)}, Line: line}
 	}
 	return Expr{Kind: ExprInvalid, Type: tid, Line: line}

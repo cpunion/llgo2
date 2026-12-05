@@ -349,11 +349,20 @@ void* __llgo2_alloc(int64_t size) {
 // Per-thread 64 KiB bump-pointer slab for small immutable strings & slice
 // backing buffers (<= 512 B): 2-instruction fast path with zero lock and zero
 // per-object malloc/calloc overhead.
+static _Atomic uint64_t g_llgo2_total_mallocs = 0;
+static _Atomic uint64_t g_llgo2_total_alloc_bytes = 0;
+
+static inline void llgo2_record_alloc(size_t n) {
+    atomic_fetch_add_explicit(&g_llgo2_total_mallocs, 1u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_llgo2_total_alloc_bytes, (uint64_t)n, memory_order_relaxed);
+}
+
 #define LLGO2_TLS_SLAB_SIZE (64 * 1024)
 static LLGO2_TLS uint8_t* tls_bump_cur = NULL;
 static LLGO2_TLS uint8_t* tls_bump_end = NULL;
 
 static inline void* llgo2_tls_bump_alloc(size_t n) {
+    llgo2_record_alloc(n ? n : 1);
     if (n <= 512) {
         size_t aligned = (n + 7u) & ~7u;
         if (aligned == 0) aligned = 8;

@@ -99,6 +99,13 @@ void __llgo2_panic_nil(void) {
     panic_throw_cstr("runtime error: invalid memory address or nil pointer dereference");
 }
 
+void __attribute__((weak)) __llgo2_go_panic_div0(void) {}
+
+void __llgo2_panic_div0(void) {
+    __llgo2_go_panic_div0();
+    panic_throw_cstr("runtime error: integer divide by zero");
+}
+
 void __llgo2_println_int(int64_t v) {
     fprintf(stderr, "%" PRId64, v);
 }
@@ -121,6 +128,18 @@ void __llgo2_println_str(const char* data, int64_t len) {
     }
 }
 
+void __llgo2_println_ptr(void* p) {
+    fprintf(stderr, "0x%" PRIxPTR, (uintptr_t)p);
+}
+
+void __llgo2_println_slice(void* data, int64_t len, int64_t cap) {
+    fprintf(stderr, "[%" PRId64 "/%" PRId64 "]0x%" PRIxPTR, len, cap, (uintptr_t)data);
+}
+
+void __llgo2_println_iface(void* vtable, void* data) {
+    fprintf(stderr, "(0x%" PRIxPTR ",0x%" PRIxPTR ")", (uintptr_t)vtable, (uintptr_t)data);
+}
+
 void __llgo2_println_space(void) {
     fputc(' ', stderr);
 }
@@ -137,19 +156,21 @@ typedef struct {
     int64_t cap;
 } llgo2_slice;
 
+static uint8_t g_llgo2_zerobase = 0;
+
 void __llgo2_slice_make(llgo2_slice* out, int64_t elem_size, int64_t len, int64_t cap) {
     if (len < 0 || cap < len) {
         fprintf(stderr, "panic: runtime error: makeslice: len/cap out of range (%lld, %lld)\n",
                 (long long)len, (long long)cap);
         abort();
     }
-    if (elem_size <= 0) elem_size = 1;
-    void* data = NULL;
-    if (cap > 0) {
+    void* data = &g_llgo2_zerobase;
+    if (cap > 0 && elem_size > 0) {
         size_t total = (size_t)cap * (size_t)elem_size;
         if (total <= 512) {
             data = llgo2_tls_bump_alloc(total);
         } else {
+            llgo2_record_alloc(total);
             data = calloc((size_t)cap, (size_t)elem_size);
         }
     }

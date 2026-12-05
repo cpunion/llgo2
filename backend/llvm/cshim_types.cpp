@@ -257,7 +257,7 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
     if (sym == "__llgo2_rt_init" || sym == "__llgo2_enter_c" ||
         sym == "__llgo2_exit_c" || sym == "__llgo2_yield" ||
         sym == "__llgo2_println_space" || sym == "__llgo2_println_nl" ||
-        sym == "__llgo2_panic_nil" || sym == "__llgo2_coro_requeue_self" ||
+        sym == "__llgo2_panic_nil" || sym == "__llgo2_panic_div0" || sym == "__llgo2_coro_requeue_self" ||
         sym == "__llgo2_sched_run" || sym == "__llgo2_sched_begin_main" || sym == "__llgo2_gc_collect") {
         ft = llvm::FunctionType::get(voidTy, false);
     } else if (sym == "__llgo2_rt_init_args") {
@@ -302,6 +302,12 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         ft = llvm::FunctionType::get(voidTy, {f64Ty, f64Ty}, false);
     } else if (sym == "__llgo2_println_str") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
+    } else if (sym == "__llgo2_println_ptr") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy}, false);
+    } else if (sym == "__llgo2_println_slice") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty, i64Ty}, false);
+    } else if (sym == "__llgo2_println_iface") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
     } else if (sym == "__llgo2_slice_make") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty, i64Ty, i64Ty}, false);
     } else if (sym == "__llgo2_slice_grow") {
@@ -380,8 +386,8 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
     }
     if (!ft) return nullptr;
     auto* fn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, sym, &mod);
-    if (sym == "__llgo2_panic_bounds" || sym == "__llgo2_panic_nil" || sym == "__llgo2_panic_throw" ||
-        sym == "__llgo2_exitsyscall_slow") {
+    if (sym == "__llgo2_panic_bounds" || sym == "__llgo2_panic_nil" || sym == "__llgo2_panic_div0" ||
+        sym == "__llgo2_panic_throw" || sym == "__llgo2_exitsyscall_slow") {
         fn->addFnAttr(llvm::Attribute::Cold);
     }
     if (sym == "__llgo2_exitsyscall_slow") {

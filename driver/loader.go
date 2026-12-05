@@ -421,6 +421,23 @@ func (l *Loader) LoadGraph(entryRel string) ([]*PackageFiles, error) {
 	if err := visit(entryImport); err != nil {
 		return nil, err
 	}
+	// If any GOROOT stdlib package is in the graph (e.g. math/bits which uses
+	// //go:linkname to runtime.divideError without importing "runtime"), ensure
+	// "runtime" is present in topological order before user code.
+	if l.GOROOT != "" && loaded["runtime"] == nil {
+		hasStd := false
+		for _, pf := range order {
+			if pf.IsStd {
+				hasStd = true
+				break
+			}
+		}
+		if hasStd {
+			rtPkg := llgo2RuntimePackage(l.Target, l.Mod.GoVersion)
+			loaded["runtime"] = rtPkg
+			order = append([]*PackageFiles{rtPkg}, order...)
+		}
+	}
 	return order, nil
 }
 
