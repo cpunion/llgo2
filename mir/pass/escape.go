@@ -9,6 +9,7 @@ import (
 // protecting 512 KiB macOS worker pthread stacks from stack overflow).
 const (
 	maxStackPromoteBytes = 64 * 1024  // 64 KiB max single promoted object
+	maxStackSliceBytes   = 4 * 1024   // 4 KiB max stack-promoted OpSliceMake backing array
 	maxFuncStackBudget   = 128 * 1024 // 128 KiB max cumulative promoted bytes per function
 )
 
@@ -51,13 +52,16 @@ func computeLoopBlocks(fn *mir.Func) []bool {
 	return inLoop
 }
 
-// runEscape performs intra-function escape analysis over Flat Arena Go-MIR:
+// runEscape performs intra-function (with optional cross-package parameter
+// no-escape summaries) escape analysis over Flat Arena Go-MIR:
 //  1. Tags all allocations whose Go type contains no pointers with FlagNoScan.
 //  2. Promotes non-escaping OpHeapAlloc (such as local &T{...} or new(expr)
 //     whose address never leaves the function via return, store into escaping
-//     memory, loop-carried aliasing, or unknown call) to stack OpAlloc,
+//     memory, loop-carried aliasing, or escaping call) to stack OpAlloc,
 //     subject to per-object and per-function stack budgets.
-func runEscape(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
+//  3. Tags non-escaping small constant-cap OpSliceMake with FlagStackSlice so
+//     the backend lowers them directly to stack alloca (zero heap allocation).
+func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string) uint64, stats *Stats) {
 	n := len(fn.Values)
 	if n == 0 {
 		return
@@ -107,42 +111,79 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 		}
 	}
 
-	// Track which OpHeapAlloc values escape.
+	// Track which OpHeapAlloc and OpSliceMake values escape.
 	var promotedBytes int64
 	for i := range fn.Values {
 		v := &fn.Values[i]
-		if v.Op != mir.OpHeapAlloc {
+		if v.Op == mir.OpHeapAlloc {
+			// Never promote allocations already marked escaping (e.g. closure captures or explicit FlagInLoop).
+			if v.Flags&(mir.FlagInLoop|mir.FlagEscapes) != 0 {
+				v.Flags |= mir.FlagEscapes
+				continue
+			}
+			// Enforce per-object and per-function stack frame size budgets.
+			allocSz := v.AuxInt
+			if allocSz <= 0 && int(v.Type) < len(types) && v.Type != 0 {
+				allocSz = types[v.Type].Size
+			}
+			if allocSz > maxStackPromoteBytes || promotedBytes+allocSz > maxFuncStackBudget {
+				v.Flags |= mir.FlagEscapes
+				continue
+			}
+			inLoop := valBlock[i] < len(inLoopBlock) && inLoopBlock[valBlock[i]]
+			if valueEscapes(fn, mir.ValueID(i), uses, returned, inLoop, noEscapeMask) {
+				v.Flags |= mir.FlagEscapes
+				continue
+			}
+			// Safe to promote to stack OpAlloc!
+			v.Op = mir.OpAlloc
+			v.Flags &^= mir.FlagEscapes
+			v.Flags |= mir.FlagNonNil
+			promotedBytes += allocSz
+			stats.StackPromoted++
 			continue
 		}
-		// Never promote allocations already marked escaping (e.g. closure captures or explicit FlagInLoop).
-		if v.Flags&(mir.FlagInLoop|mir.FlagEscapes) != 0 {
-			v.Flags |= mir.FlagEscapes
-			continue
+
+		// Non-escaping small constant-cap OpSliceMake -> FlagStackSlice (stack alloca).
+		if v.Op == mir.OpSliceMake {
+			if v.Flags&(mir.FlagInLoop|mir.FlagEscapes) != 0 {
+				continue
+			}
+			inLoop := valBlock[i] < len(inLoopBlock) && inLoopBlock[valBlock[i]]
+			if inLoop {
+				continue
+			}
+			args := fn.ValueArgs(mir.ValueID(i))
+			if len(args) < 2 {
+				continue
+			}
+			capID := args[1]
+			if int(capID) >= n || fn.Values[capID].Op != mir.OpConstInt {
+				continue
+			}
+			capVal := fn.Values[capID].AuxInt
+			elemSz := v.AuxInt
+			if elemSz <= 0 {
+				elemSz = 1
+			}
+			if capVal <= 0 || capVal > maxStackSliceBytes || capVal*elemSz > maxStackSliceBytes {
+				continue
+			}
+			totalSz := capVal * elemSz
+			if promotedBytes+totalSz > maxFuncStackBudget {
+				continue
+			}
+			if valueEscapes(fn, mir.ValueID(i), uses, returned, false, noEscapeMask) {
+				continue
+			}
+			v.Flags |= mir.FlagStackSlice
+			promotedBytes += totalSz
+			stats.StackPromoted++
 		}
-		// Enforce per-object and per-function stack frame size budgets.
-		allocSz := v.AuxInt
-		if allocSz <= 0 && int(v.Type) < len(types) && v.Type != 0 {
-			allocSz = types[v.Type].Size
-		}
-		if allocSz > maxStackPromoteBytes || promotedBytes+allocSz > maxFuncStackBudget {
-			v.Flags |= mir.FlagEscapes
-			continue
-		}
-		inLoop := valBlock[i] < len(inLoopBlock) && inLoopBlock[valBlock[i]]
-		if valueEscapes(fn, mir.ValueID(i), uses, returned, inLoop) {
-			v.Flags |= mir.FlagEscapes
-			continue
-		}
-		// Safe to promote to stack OpAlloc!
-		v.Op = mir.OpAlloc
-		v.Flags &^= mir.FlagEscapes
-		v.Flags |= mir.FlagNonNil
-		promotedBytes += allocSz
-		stats.StackPromoted++
 	}
 }
 
-func valueEscapes(fn *mir.Func, root mir.ValueID, uses [][]mir.ValueID, returned []bool, inLoop bool) bool {
+func valueEscapes(fn *mir.Func, root mir.ValueID, uses [][]mir.ValueID, returned []bool, inLoop bool, noEscapeMask func(sym string) uint64) bool {
 	type node struct {
 		id     mir.ValueID
 		isSlot bool // true if node is a local stack slot holding the tracked pointer
@@ -202,8 +243,9 @@ func valueEscapes(fn *mir.Func, root mir.ValueID, uses [][]mir.ValueID, returned
 			}
 
 			switch uv.Op {
-			case mir.OpLoad, mir.OpNilCheck, mir.OpSliceIndex, mir.OpStringLen, mir.OpSliceCap, mir.OpCopy:
-				// Reading contents, length/cap, nil-checking, or copying bytes never escapes the pointer.
+			case mir.OpLoad, mir.OpNilCheck, mir.OpSliceIndex, mir.OpStringLen, mir.OpSliceCap, mir.OpCopy,
+				mir.OpClear, mir.OpCmpEq, mir.OpCmpNeq:
+				// Reading contents, length/cap, nil-checking, clearing, comparing, or copying never escapes the pointer.
 				continue
 			case mir.OpStore:
 				// Store(dst, val, mem): using cur as dst does NOT escape cur;
@@ -243,32 +285,27 @@ func valueEscapes(fn *mir.Func, root mir.ValueID, uses [][]mir.ValueID, returned
 				push(u, false)
 				continue
 			case mir.OpCall:
-				// If cur is ONLY passed as the trailing Mem token, it does not escape.
-				if uv.Op.RequiresMem() && len(args) > 0 && args[len(args)-1] == cur.id {
-					passedAsData := false
-					for k := 0; k < len(args)-1; k++ {
-						if args[k] == cur.id {
-							passedAsData = true
-							break
-						}
-					}
-					if !passedAsData {
+				// Exclude trailing Mem token from data argument scan.
+				dataEnd := len(args)
+				if uv.Op.RequiresMem() && dataEnd > 0 {
+					dataEnd--
+				}
+				mask := builtinNoEscapeParamMask(uv.AuxSym)
+				if noEscapeMask != nil {
+					mask |= noEscapeMask(uv.AuxSym)
+				}
+				escapesInCall := false
+				for k := 0; k < dataEnd; k++ {
+					if args[k] != cur.id {
 						continue
+					}
+					if k >= 64 || (mask&(uint64(1)<<uint(k))) == 0 {
+						escapesInCall = true
+						break
 					}
 				}
-				// Proven non-retaining stdlib byte-slice I/O calls: args[1] (p []byte) is
-				// only read/written during the call and never retained after return.
-				if isNonRetainingByteSliceCall(uv.AuxSym) && len(args) >= 2 && args[0] != cur.id && args[1] == cur.id {
-					otherUse := false
-					for k := 2; k < len(args)-1; k++ {
-						if args[k] == cur.id {
-							otherUse = true
-							break
-						}
-					}
-					if !otherUse {
-						continue
-					}
+				if !escapesInCall {
+					continue
 				}
 				return true
 			case mir.OpForeignCall, mir.OpGoSpawn, mir.OpIfaceInvoke, mir.OpMakeInterface, mir.OpDeferPush,
@@ -307,17 +344,24 @@ func valueEscapes(fn *mir.Func, root mir.ValueID, uses [][]mir.ValueID, returned
 	return false
 }
 
-// isNonRetainingByteSliceCall returns true for concrete stdlib I/O methods that
-// only read from or write into their second parameter (p []byte) without ever
-// retaining a pointer to p's backing array after returning.
-func isNonRetainingByteSliceCall(sym string) bool {
+// builtinNoEscapeParamMask returns a bitmask (bit k = 1 iff parameter k is
+// guaranteed not to be retained past return) for well-known stdlib/runtime calls.
+func builtinNoEscapeParamMask(sym string) uint64 {
 	switch sym {
 	case "bytes.(*Buffer).Write",
 		"bytes.(*Buffer).Read",
 		"strings.(*Builder).Write",
 		"os.(*File).Write",
-		"os.(*File).Read":
-		return true
+		"os.(*File).Read",
+		"bufio.(*Writer).Write",
+		"bufio.(*Reader).Read":
+		return 1 << 1 // param 1 (p []byte) does not escape
+	case "bytes.Equal", "bytes.Compare", "bytes.Index", "bytes.IndexByte",
+		"bytes.Contains", "bytes.HasPrefix", "bytes.HasSuffix", "bytes.Count",
+		"unicode/utf8.DecodeRune", "unicode/utf8.Valid", "unicode/utf8.RuneCount",
+		"unicode/utf8.EncodeRune", "crypto/sha256.Sum256", "crypto/sha512.Sum512",
+		"crypto/md5.Sum", "crypto/sha1.Sum", "hash/crc32.ChecksumIEEE", "hash/crc32.Update":
+		return ^uint64(0)
 	}
-	return false
+	return 0
 }

@@ -34,8 +34,9 @@ type FuncDecl struct {
 	CallConv      cabi.CallConv
 	ABI           *cabi.Signature
 	VariadicC     bool
-	IsExternal    bool
-	HasClosureEnv bool // Param 0 is hidden closure *funcval (.env), passed via swiftself on native
+	IsExternal          bool
+	HasClosureEnv       bool // Param 0 is hidden closure *funcval (.env), passed via swiftself on native
+	AvailableExternally bool // Cross-package inlineable body emitted with available_externally linkage
 }
 
 // GlobalDecl describes a package-level or imported global variable.

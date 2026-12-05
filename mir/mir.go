@@ -289,6 +289,7 @@ const (
 	FlagInLoop                              // Instruction resides inside a loop SCC
 	FlagIsMem                               // Value represents a memory token
 	FlagVolatile                            // Volatile load/store (e.g. defer active flag across setjmp/longjmp)
+	FlagStackSlice                          // Non-escaping small OpSliceMake promoted to stack alloca
 )
 
 // TermKind identifies how a basic block transfers control.

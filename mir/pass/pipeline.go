@@ -16,8 +16,9 @@ type Options struct {
 	EnableDevirt   bool
 	EnableStripMin bool
 	EnableIntrins  bool
-	VerifyAfter    bool
-	Pkg            *hir.Package // Optional HIR package context (for exact vtable devirt)
+	VerifyAfter       bool
+	Pkg               *hir.Package            // Optional HIR package context (for exact vtable devirt)
+	NoEscapeParamMask func(sym string) uint64 // Optional cross-pkg param no-escape bitmask (bit k = param k does not escape)
 }
 
 // DefaultOptions returns the standard pass configuration for optLevel.
@@ -73,7 +74,7 @@ func RunFunc(fn *mir.Func, types []hir.TypeDesc, opts Options, stats *Stats) err
 		}
 	}
 	if opts.EnableEscape {
-		runEscape(fn, types, stats)
+		runEscape(fn, types, opts.NoEscapeParamMask, stats)
 		if opts.VerifyAfter {
 			if err := mir.Verify(fn); err != nil {
 				return err

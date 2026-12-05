@@ -98,7 +98,7 @@ func CompilePackage(req CompileRequest) (*backend.Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	unit, err := buildBackendUnit(reader, req.Target, true, int(req.Opts.OptLevel), false, nil, nil, nil)
+	unit, err := buildBackendUnit(reader, req.Target, true, int(req.Opts.OptLevel), false, nil, nil, nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -337,6 +337,11 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		pruneReflect = !reachRep.NeedsAllMethodTables()
 	}
 
+	var inlineIdx *crossPkgInlineIndex
+	if req.Opts.OptLevel >= backend.OptO2 && !req.Opts.DebugInfo && len(pkgs) > 0 {
+		inlineIdx = buildCrossPkgInlineIndex(hirReaders, actionIDs, reachRep)
+	}
+
 	// Precompute reachable package init order before Phase 3 so the entry `main`
 	// package can embed C `main(argc, argv)` directly into main.o (eliminating a
 	// redundant LLVM CompileUnit + PassBuilder invocation for entry.o).
@@ -499,7 +504,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		}
 
 		// Cache miss: MIR -> passes -> LLVM 22 object emission (ONLY reachable functions)!
-		unit, err := buildBackendUnit(reader, req.Target, false, int(req.Opts.OptLevel), pruneReflect, keepFuncs, keepVTs, prunedInitStmts)
+		unit, err := buildBackendUnit(reader, req.Target, false, int(req.Opts.OptLevel), pruneReflect, keepFuncs, keepVTs, prunedInitStmts, inlineIdx)
 		if err != nil {
 			return err
 		}
@@ -724,7 +729,7 @@ func hashReachKey(keepFuncs map[hir.FuncID]bool, prunedInitStmts map[int]bool, p
 	return hex.EncodeToString(h.Sum(nil))[:12]
 }
 
-func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, optLevel int, pruneReflect bool, keepFuncs map[hir.FuncID]bool, keepVTs map[int]bool, prunedInitStmts map[int]bool) (*backend.Unit, error) {
+func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, optLevel int, pruneReflect bool, keepFuncs map[hir.FuncID]bool, keepVTs map[int]bool, prunedInitStmts map[int]bool, inlineIdx *crossPkgInlineIndex) (*backend.Unit, error) {
 	unit := &backend.Unit{
 		PkgPath: reader.Pkg.Path,
 		Target:  spec,
@@ -879,6 +884,9 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			if optLevel > 0 {
 				pOpts := pass.DefaultOptions(optLevel)
 				pOpts.Pkg = reader.Pkg
+				if inlineIdx != nil {
+					pOpts.NoEscapeParamMask = inlineIdx.NoEscapeMask
+				}
 				if err := pass.RunFunc(mfn, reader.Pkg.Types, pOpts, nil); err != nil {
 					return nil, fmt.Errorf("MIR pass failed for %s: %w", sym, err)
 				}
@@ -953,6 +961,10 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			}
 		}
 		unit.Funcs = pass.PruneDeadFuncs(unit.Funcs, roots, nil)
+	}
+
+	if optLevel >= 2 && inlineIdx != nil && reader.Pkg.Path != "runtime" {
+		importCrossPkgInlines(unit, reader.Pkg.Path, inlineIdx, spec, optLevel)
 	}
 
 	// Compute exact GC pointer descriptors (PtrData + 64-word Bitmap) for every type.

@@ -135,3 +135,28 @@ All ADR-01 through ADR-08 decisions are now approved; proceeding to execute M19�
   - `json` (`encoding/json.Marshal`): **50 KiB** vs Go 2.4 MiB (**48× 更小**)
   - `http` (`http.NewServeMux`): **4.2 MiB → 826 KiB** (**5.2× 缩减**，比 Go 1.27.3 的 3.5 MiB 小 **4.3×**！)
 - **Gate**: Go 1.20 零依赖门禁 + 全量 `./backend/llvm ./cmd/llgo2`（含 `TestM20DemandDrivenPruningAndBinarySize`）全绿通过。
+
+### 2026-12-05 — M20-Wave 2 完成：跨包内联（`available_externally`）、逃逸/BCE 升级、快路径代码生成与 1B-ctrl 紧凑哈希表（ADR-06 Parts 1–3）
+- **实现落地**:
+  - `driver/inline.go` + `driver/driver.go` + `backend/backend.go` + `backend/wire/wire.go` + `backend/llvm/cshim_emit.cpp`:
+    - 构建只读并发安全的 `crossPkgInlineIndex`（Phase 2 一次性预解码，Phase 3 零锁共享）：为每个小函数计算 64 位跨包参数无逃逸位图（`NoEscapeParamMask`，含 `hir.FlagNoEscape`），并将非挂起小函数（`InlineCost <= 65`，排除 `LinkOnceODR` 泛型实例 `[` / `$` 包装器）以 `AvailableExternallyLinkage` 注入调用方 `backend.Unit`（depth=2，自动偏移 `TypeID`/`StrID`），由 LLVM 22 跨包内联并丢弃副本，增量构建保持 7/8 缓存命中。
+  - `mir/pass/{escape.go,prove.go,pipeline.go,pass_test.go}`:
+    - `escape.go`: 消费 `NoEscapeParamMask` 与内置无逃逸标准库摘要；将非逃逸小常量容量 `OpSliceMake`（≤4 KiB）标记 `FlagStackSlice` 直接降级为栈上 `alloca` + `memset`。
+    - `prove.go`: 升级为完整 Cooper-Harvey-Kennedy 支配树 BCE，支持 `make([]T, N)` 已知长度传播、`idx & maskConst` 位掩码上界证明及单写槽不变性守卫。
+  - `backend/llvm/cshim_emit.cpp`:
+    - `iface == nil` / `iface != nil` 降级为单条 `cbz`/`cbnz` 指针检查（消除全标准库 `if err != nil` 对 `__llgo2_iface_eq` 的函数调用）。
+    - `string == ""` / `string == string` 内联 `len` / `ptr` 零调用快路径。
+    - `OpSliceAppend` / `OpSliceAppendSlice` 内联 `newLen <= oldCap` 快路径（避免 99% append 调用 `__llgo2_slice_grow` / `__llgo2_slice_append_slice`）。
+    - `-O2` 及以上对浮点 `OpAdd`/`OpSub`/`OpMul` 启用 Go 规范兼容的 `allowContract` FMF（触发 ARM64 `fmadd`/`fmsub`）。
+  - `runtime/c/rt_map.c` + `driver/overlays/{internal_runtime_maps/maps.go,runtime/{c_links.go,crypto.go,reflect.go}}`:
+    - 重构 `llgo2_map` 为 SwissTable 风格 1B `ctrl` 标签数组（`0x00` 空 / `0x7F` 墓碑 / `0x80|(h>>57)` 7-bit top-hash）+ 紧凑 `ikeys`/`skeys` + 连续 `vals` 槽（去 `val_ptr`）、80% 负载因子、128 位 wyhash，并对不可变 Go `string` 键（`key_kind == 1`）零拷贝直存（复合/接口键 `key_kind == 2` 走 `key_arena`）；新增 `__llgo2_map_clone` 消除 Go 侧结构体镜像。
+- **性能实测 (`darwin/arm64`, `-O2`, P=1 vs Go 1.27.3)**:
+  - `map-str-100k`: `8.814 ms` → **`4.334 ms`** vs Go `6.682 ms` (**提速 2.03×，反超 Go 1.54×！**)
+  - `binary-trees-15`: **`44.3–50.4 ms`** vs Go `60.352 ms` (**快于 Go 1.20–1.36×**)
+  - `sha256-16m`: **`7.752 ms`** vs Go `11.079 ms` (**快于 Go 1.43×**)
+  - `sort-50k`: **`2.245 ms`** vs Go `2.358 ms` (**快于 Go**)
+  - `spectralnorm-500`: **`6.7–9.7 ms`** vs Go `9.866 ms` (**快于 Go**)
+  - `nbody-5M`: `180.867 ms` → **`169.730 ms`** vs Go `163.490 ms` (差距缩至 3.8%)
+  - `json-5k`: `5.698 ms` → **`4.857 ms`** (下降 15%)
+  - `http-json-200`: `10.810 ms` → **`9.707 ms`** (P=1) / **`10.266 ms`** (P=4)
+- **Gate**: Go 1.20 零依赖门禁 + 全量 M0–M20 `./backend/llvm ./cmd/llgo2`（60.898s）全绿通过。

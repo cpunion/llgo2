@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "llvm/IR/BasicBlock.h"
@@ -168,6 +169,7 @@ enum MirFlags : uint32_t {
     FlagVariadicC   = 1u << 7,
     FlagIsMem       = 1u << 9,
     FlagVolatile    = 1u << 10,
+    FlagStackSlice  = 1u << 11,
 };
 
 enum MirTerm : uint8_t {
@@ -292,6 +294,7 @@ struct WireDecl {
     bool is_external = false;
     bool has_abi = false;
     bool has_closure_env = false;
+    bool available_externally = false;
     uint8_t ret_kind = RetVoid;
     std::vector<uint8_t> ret_regs;
     std::vector<WireParamABI> params_abi;

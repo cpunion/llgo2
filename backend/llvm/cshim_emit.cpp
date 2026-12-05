@@ -380,6 +380,7 @@ int llgo2_compile_unit(llgo2_session* sess,
     };
 
     // 3. Decode & declare functions (with explicit CallConv + cabi.Signature lowering).
+    std::unordered_set<std::string> avail_ext_syms;
     uint32_t n_decls = r.u32();
     for (uint32_t i = 0; i < n_decls; i++) {
         WireDecl d;
@@ -392,6 +393,10 @@ int llgo2_compile_unit(llgo2_session* sess,
         d.is_external = (flags & 2) != 0;
         d.has_abi = (flags & 4) != 0;
         d.has_closure_env = (flags & 8) != 0;
+        d.available_externally = (flags & 16) != 0;
+        if (d.available_externally) {
+            avail_ext_syms.insert(d.sym);
+        }
         uint32_t n_pt = r.u32();
         d.param_types.resize(n_pt);
         for (uint32_t j = 0; j < n_pt; j++) d.param_types[j] = r.u32();
@@ -640,10 +645,14 @@ int llgo2_compile_unit(llgo2_session* sess,
         }
 
         // Deduplicate cross-package synthesized wrappers ($iface, $cl, $bound) and
-        // monomorphized generic instantiations ([...]) via linkonce_odr linkage.
+        // monomorphized generic instantiations ([...]) via linkonce_odr linkage,
+        // or mark cross-package inline bodies as available_externally so LLVM
+        // inlines them and drops the body before object emission.
         {
             llvm::StringRef fnName = llfn->getName();
-            if (fnName.ends_with("$iface") || fnName.ends_with("$cl") ||
+            if (avail_ext_syms.count(wf.name)) {
+                llfn->setLinkage(llvm::GlobalValue::AvailableExternallyLinkage);
+            } else if (fnName.ends_with("$iface") || fnName.ends_with("$cl") ||
                 fnName.contains("$bound") || fnName.contains("[")) {
                 llfn->setLinkage(llvm::GlobalValue::LinkOnceODRLinkage);
             }
@@ -1239,7 +1248,28 @@ int llgo2_compile_unit(llgo2_session* sess,
                         auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
                         llvm::Value* lenV = ul.coerceValue(builder, llvals[arg_of(wv, 0)], i64Ty, false);
                         llvm::Value* capV = ul.coerceValue(builder, llvals[arg_of(wv, 1)], i64Ty, false);
-                        llvm::Value* esz = llvm::ConstantInt::get(i64Ty, wv.aux_int > 0 ? wv.aux_int : 1);
+                        int64_t elemSz = wv.aux_int > 0 ? wv.aux_int : 1;
+                        if ((wv.flags & FlagStackSlice) != 0) {
+                            if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(capV)) {
+                                int64_t cval = ci->getSExtValue();
+                                if (cval > 0 && cval <= 4096 && cval * elemSz <= 4096) {
+                                    uint64_t totalBytes = static_cast<uint64_t>(cval * elemSz);
+                                    llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
+                                    auto* arrTy = llvm::ArrayType::get(llvm::Type::getInt8Ty(sess->ctx), totalBytes);
+                                    auto* buf = eb.CreateAlloca(arrTy);
+                                    buf->setAlignment(llvm::Align(8));
+                                    builder.CreateMemSet(buf, llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0),
+                                                         llvm::ConstantInt::get(i64Ty, totalBytes), llvm::MaybeAlign(8));
+                                    llvm::Value* sv = llvm::UndefValue::get(ul.sliceStructTy());
+                                    sv = builder.CreateInsertValue(sv, buf, {0});
+                                    sv = builder.CreateInsertValue(sv, ul.coerceValue(builder, lenV, ul.wordIntTy(), false), {1});
+                                    sv = builder.CreateInsertValue(sv, ul.coerceValue(builder, capV, ul.wordIntTy(), false), {2});
+                                    llvals[vid] = sv;
+                                    break;
+                                }
+                            }
+                        }
+                        llvm::Value* esz = llvm::ConstantInt::get(i64Ty, elemSz);
                         auto* tmp = getScratchAlloca(ul.sliceStructTy());
                         builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_slice_make"), {tmp, esz, lenV, capV});
                         llvals[vid] = builder.CreateLoad(ul.sliceStructTy(), tmp);
@@ -1250,19 +1280,40 @@ int llgo2_compile_unit(llgo2_session* sess,
                         llvm::Value* sv = llvals[arg_of(wv, 0)];
                         uint32_t evId = arg_of(wv, 1);
                         llvm::Value* ev = llvals[evId];
+                        llvm::Value* oldPtr = builder.CreateExtractValue(sv, {0});
                         llvm::Value* oldLen = ul.coerceValue(builder, builder.CreateExtractValue(sv, {1}), i64Ty, false);
+                        llvm::Value* oldCap = ul.coerceValue(builder, builder.CreateExtractValue(sv, {2}), i64Ty, false);
                         llvm::Value* newLen = builder.CreateAdd(oldLen, llvm::ConstantInt::get(i64Ty, 1));
+                        llvm::Value* hasCap = builder.CreateICmpSLE(newLen, oldCap);
+                        auto* fastBB = llvm::BasicBlock::Create(sess->ctx, "app.fast", llfn);
+                        auto* growBB = llvm::BasicBlock::Create(sess->ctx, "app.grow", llfn);
+                        auto* joinBB = llvm::BasicBlock::Create(sess->ctx, "app.join", llfn);
+                        builder.CreateCondBr(hasCap, fastBB, growBB);
+
+                        builder.SetInsertPoint(fastBB);
+                        llvm::Value* fastSlice = builder.CreateInsertValue(
+                            sv, ul.coerceValue(builder, newLen, ul.wordIntTy(), false), {1});
+                        builder.CreateBr(joinBB);
+
+                        builder.SetInsertPoint(growBB);
                         llvm::Value* esz = llvm::ConstantInt::get(i64Ty, wv.aux_int > 0 ? wv.aux_int : 1);
                         auto* tmp = getScratchAlloca(ul.sliceStructTy());
                         builder.CreateStore(sv, tmp);
                         builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_slice_grow"), {tmp, esz, newLen});
-                        llvm::Value* grown = builder.CreateLoad(ul.sliceStructTy(), tmp);
-                        llvm::Value* ptr = builder.CreateExtractValue(grown, {0});
+                        llvm::Value* grownSlice = builder.CreateLoad(ul.sliceStructTy(), tmp);
+                        builder.CreateBr(joinBB);
+
+                        builder.SetInsertPoint(joinBB);
+                        exitBBs[bi] = joinBB;
+                        auto* slicePhi = builder.CreatePHI(ul.sliceStructTy(), 2);
+                        slicePhi->addIncoming(fastSlice, fastBB);
+                        slicePhi->addIncoming(grownSlice, growBB);
+                        llvm::Value* ptr = builder.CreateExtractValue(slicePhi, {0});
                         llvm::Type* elemTy = (wv.type < ul.types.size()) ? ul.toLLVMType(ul.types[wv.type].elem) : ev->getType();
                         ev = ul.coerceValue(builder, ev, elemTy, ul.isUnsignedType(wf.values[evId].type));
                         llvm::Value* dst = builder.CreateInBoundsGEP(elemTy, ptr, oldLen);
                         builder.CreateStore(ev, dst);
-                        llvals[vid] = grown;
+                        llvals[vid] = slicePhi;
                         break;
                     }
                     case OpSliceSub: {
@@ -1559,9 +1610,11 @@ int llgo2_compile_unit(llgo2_session* sess,
                             ktid = static_cast<uint32_t>(ul.types[wv.type].length);
                             if (ktid < ul.types.size()) {
                                 uint8_t kk = ul.types[ktid].kind;
-                                if (kk == TypeString || kk == TypeStruct || kk == TypeArray ||
+                                if (kk == TypeString) {
+                                    keyKind = 1; // immutable Go string (zero-copy key storage)
+                                } else if (kk == TypeStruct || kk == TypeArray ||
                                     kk == TypeInterface || kk == TypeComplex64 || kk == TypeComplex128) {
-                                    keyKind = 1;
+                                    keyKind = 2; // value-typed composite/iface key (must copy into key_arena)
                                 }
                             }
                         }
@@ -2092,15 +2145,51 @@ int llgo2_compile_unit(llgo2_session* sess,
                         auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
                         llvm::Value* dst = llvals[arg_of(wv, 0)];
                         llvm::Value* src = llvals[arg_of(wv, 1)];
+                        llvm::Value* srcPtr = builder.CreateExtractValue(src, {0});
+                        llvm::Value* srcLen = ul.coerceValue(builder, builder.CreateExtractValue(src, {1}), i64Ty, false);
+                        int64_t elemSz = wv.aux_int > 0 ? wv.aux_int : 1;
+                        llvm::Value* oldPtr = builder.CreateExtractValue(dst, {0});
+                        llvm::Value* oldLen = ul.coerceValue(builder, builder.CreateExtractValue(dst, {1}), i64Ty, false);
+                        llvm::Value* oldCap = ul.coerceValue(builder, builder.CreateExtractValue(dst, {2}), i64Ty, false);
+                        llvm::Value* newLen = builder.CreateAdd(oldLen, srcLen);
+                        llvm::Value* fastOk = builder.CreateAnd(
+                            builder.CreateICmpSLE(newLen, oldCap),
+                            builder.CreateICmpSGE(srcLen, llvm::ConstantInt::get(i64Ty, 0)));
+                        auto* fastBB = llvm::BasicBlock::Create(sess->ctx, "apps.fast", llfn);
+                        auto* copyBB = llvm::BasicBlock::Create(sess->ctx, "apps.copy", llfn);
+                        auto* growBB = llvm::BasicBlock::Create(sess->ctx, "apps.grow", llfn);
+                        auto* joinBB = llvm::BasicBlock::Create(sess->ctx, "apps.join", llfn);
+                        builder.CreateCondBr(fastOk, fastBB, growBB);
+
+                        builder.SetInsertPoint(fastBB);
+                        llvm::Value* fastSlice = builder.CreateInsertValue(
+                            dst, ul.coerceValue(builder, newLen, ul.wordIntTy(), false), {1});
+                        llvm::Value* hasSrc = builder.CreateICmpSGT(srcLen, llvm::ConstantInt::get(i64Ty, 0));
+                        builder.CreateCondBr(hasSrc, copyBB, joinBB);
+
+                        builder.SetInsertPoint(copyBB);
+                        llvm::Value* byteOff = (elemSz == 1) ? oldLen : builder.CreateMul(oldLen, llvm::ConstantInt::get(i64Ty, elemSz));
+                        llvm::Value* byteLen = (elemSz == 1) ? srcLen : builder.CreateMul(srcLen, llvm::ConstantInt::get(i64Ty, elemSz));
+                        llvm::Value* dstOff = builder.CreateInBoundsGEP(llvm::Type::getInt8Ty(sess->ctx), oldPtr, byteOff);
+                        builder.CreateMemCpy(dstOff, llvm::MaybeAlign(1), srcPtr, llvm::MaybeAlign(1), byteLen);
+                        builder.CreateBr(joinBB);
+
+                        builder.SetInsertPoint(growBB);
                         auto* tmp = getScratchAlloca(ul.sliceStructTy());
                         builder.CreateStore(dst, tmp);
                         builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_slice_append_slice"), {
-                            tmp,
-                            builder.CreateExtractValue(src, {0}),
-                            ul.coerceValue(builder, builder.CreateExtractValue(src, {1}), i64Ty, false),
-                            llvm::ConstantInt::get(i64Ty, wv.aux_int > 0 ? wv.aux_int : 1),
+                            tmp, srcPtr, srcLen, llvm::ConstantInt::get(i64Ty, elemSz),
                         });
-                        llvals[vid] = builder.CreateLoad(ul.sliceStructTy(), tmp);
+                        llvm::Value* grownSlice = builder.CreateLoad(ul.sliceStructTy(), tmp);
+                        builder.CreateBr(joinBB);
+
+                        builder.SetInsertPoint(joinBB);
+                        exitBBs[bi] = joinBB;
+                        auto* slicePhi = builder.CreatePHI(ul.sliceStructTy(), 3);
+                        slicePhi->addIncoming(fastSlice, fastBB);
+                        slicePhi->addIncoming(fastSlice, copyBB);
+                        slicePhi->addIncoming(grownSlice, growBB);
+                        llvals[vid] = slicePhi;
                         break;
                     }
                     case OpUnsafeAdd: {
@@ -2225,10 +2314,19 @@ int llgo2_compile_unit(llgo2_session* sess,
                         llvm::Value* rhs = ul.coerceValue(builder, llvals[rid], lty, ul.isUnsignedType(wf.values[rid].type));
                         bool isFP = lty->isFloatingPointTy();
                         bool isUns = ul.isUnsignedType(wv.type);
+                        bool allowFMA = isFP && opts && opts->opt_level >= 2;
+                        auto markContract = [&](llvm::Value* v) -> llvm::Value* {
+                            if (allowFMA) {
+                                if (auto* fpi = llvm::dyn_cast<llvm::Instruction>(v)) {
+                                    fpi->setHasAllowContract(true);
+                                }
+                            }
+                            return v;
+                        };
                         switch (wv.op) {
-                            case OpAdd: llvals[vid] = isFP ? builder.CreateFAdd(lhs, rhs) : builder.CreateAdd(lhs, rhs); break;
-                            case OpSub: llvals[vid] = isFP ? builder.CreateFSub(lhs, rhs) : builder.CreateSub(lhs, rhs); break;
-                            case OpMul: llvals[vid] = isFP ? builder.CreateFMul(lhs, rhs) : builder.CreateMul(lhs, rhs); break;
+                            case OpAdd: llvals[vid] = isFP ? markContract(builder.CreateFAdd(lhs, rhs)) : builder.CreateAdd(lhs, rhs); break;
+                            case OpSub: llvals[vid] = isFP ? markContract(builder.CreateFSub(lhs, rhs)) : builder.CreateSub(lhs, rhs); break;
+                            case OpMul: llvals[vid] = isFP ? markContract(builder.CreateFMul(lhs, rhs)) : builder.CreateMul(lhs, rhs); break;
                             case OpDiv:
                                 llvals[vid] = isFP ? builder.CreateFDiv(lhs, rhs)
                                     : (isUns ? builder.CreateUDiv(lhs, rhs) : builder.CreateSDiv(lhs, rhs));
@@ -2325,41 +2423,88 @@ int llgo2_compile_unit(llgo2_session* sess,
                             }
                         } else if (lhs->getType() == ul.stringStructTy()) {
                             auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
-                            llvm::Value* cmp = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_string_cmp"), {
-                                builder.CreateExtractValue(lhs, {0}),
-                                ul.coerceValue(builder, builder.CreateExtractValue(lhs, {1}), i64Ty, false),
-                                builder.CreateExtractValue(rhs, {0}),
-                                ul.coerceValue(builder, builder.CreateExtractValue(rhs, {1}), i64Ty, false),
-                            });
-                            llvm::Value* zero = llvm::ConstantInt::get(cmp->getType(), 0);
-                            switch (wv.op) {
-                                case OpCmpEq:  llvals[vid] = builder.CreateICmpEQ(cmp, zero); break;
-                                case OpCmpNeq: llvals[vid] = builder.CreateICmpNE(cmp, zero); break;
-                                case OpCmpLt:  llvals[vid] = builder.CreateICmpSLT(cmp, zero); break;
-                                case OpCmpLeq: llvals[vid] = builder.CreateICmpSLE(cmp, zero); break;
-                                case OpCmpGt:  llvals[vid] = builder.CreateICmpSGT(cmp, zero); break;
-                                case OpCmpGeq: llvals[vid] = builder.CreateICmpSGE(cmp, zero); break;
+                            llvm::Value* lp = builder.CreateExtractValue(lhs, {0});
+                            llvm::Value* ll = ul.coerceValue(builder, builder.CreateExtractValue(lhs, {1}), i64Ty, false);
+                            llvm::Value* rp = builder.CreateExtractValue(rhs, {0});
+                            llvm::Value* rl = ul.coerceValue(builder, builder.CreateExtractValue(rhs, {1}), i64Ty, false);
+                            if (wv.op == OpCmpEq || wv.op == OpCmpNeq) {
+                                auto* lci = llvm::dyn_cast<llvm::ConstantInt>(ll);
+                                auto* rci = llvm::dyn_cast<llvm::ConstantInt>(rl);
+                                if (rci && rci->isZero()) {
+                                    llvm::Value* z = llvm::ConstantInt::get(i64Ty, 0);
+                                    llvals[vid] = (wv.op == OpCmpEq) ? builder.CreateICmpEQ(ll, z) : builder.CreateICmpNE(ll, z);
+                                } else if (lci && lci->isZero()) {
+                                    llvm::Value* z = llvm::ConstantInt::get(i64Ty, 0);
+                                    llvals[vid] = (wv.op == OpCmpEq) ? builder.CreateICmpEQ(rl, z) : builder.CreateICmpNE(rl, z);
+                                } else {
+                                    llvm::Value* lenEq = builder.CreateICmpEQ(ll, rl);
+                                    auto* checkBB = llvm::BasicBlock::Create(sess->ctx, "streq.chk", llfn);
+                                    auto* slowBB = llvm::BasicBlock::Create(sess->ctx, "streq.slow", llfn);
+                                    auto* joinBB = llvm::BasicBlock::Create(sess->ctx, "streq.join", llfn);
+                                    llvm::BasicBlock* entryBB = builder.GetInsertBlock();
+                                    builder.CreateCondBr(lenEq, checkBB, joinBB);
+
+                                    builder.SetInsertPoint(checkBB);
+                                    llvm::Value* trivialEq = builder.CreateOr(
+                                        builder.CreateICmpEQ(lp, rp),
+                                        builder.CreateICmpEQ(ll, llvm::ConstantInt::get(i64Ty, 0)));
+                                    builder.CreateCondBr(trivialEq, joinBB, slowBB);
+
+                                    builder.SetInsertPoint(slowBB);
+                                    llvm::Value* callEq = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_str_eq"), {lp, ll, rp, rl});
+                                    builder.CreateBr(joinBB);
+
+                                    builder.SetInsertPoint(joinBB);
+                                    exitBBs[bi] = joinBB;
+                                    auto* eqPhi = builder.CreatePHI(llvm::Type::getInt1Ty(sess->ctx), 3);
+                                    eqPhi->addIncoming(llvm::ConstantInt::get(llvm::Type::getInt1Ty(sess->ctx), 0), entryBB);
+                                    eqPhi->addIncoming(llvm::ConstantInt::get(llvm::Type::getInt1Ty(sess->ctx), 1), checkBB);
+                                    eqPhi->addIncoming(callEq, slowBB);
+                                    llvals[vid] = (wv.op == OpCmpNeq) ? builder.CreateNot(eqPhi) : eqPhi;
+                                }
+                            } else {
+                                llvm::Value* cmp = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_string_cmp"), {lp, ll, rp, rl});
+                                llvm::Value* zero = llvm::ConstantInt::get(cmp->getType(), 0);
+                                switch (wv.op) {
+                                    case OpCmpLt:  llvals[vid] = builder.CreateICmpSLT(cmp, zero); break;
+                                    case OpCmpLeq: llvals[vid] = builder.CreateICmpSLE(cmp, zero); break;
+                                    case OpCmpGt:  llvals[vid] = builder.CreateICmpSGT(cmp, zero); break;
+                                    case OpCmpGeq: llvals[vid] = builder.CreateICmpSGE(cmp, zero); break;
+                                    default: break;
+                                }
                             }
                         } else if (lhs->getType() == ul.sliceStructTy()) {
                             llvm::Value* lp = builder.CreateExtractValue(lhs, {0});
                             llvm::Value* rp = builder.CreateExtractValue(rhs, {0});
                             llvals[vid] = (wv.op == OpCmpNeq) ? builder.CreateICmpNE(lp, rp) : builder.CreateICmpEQ(lp, rp);
                         } else if (lhs->getType() == ul.ifaceStructTy()) {
-                            auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
-                            llvm::Value* lv = builder.CreateExtractValue(lhs, {0});
-                            llvm::Value* rv = builder.CreateExtractValue(rhs, {0});
-                            llvm::Value* ld = builder.CreateExtractValue(lhs, {1});
-                            llvm::Value* rd = builder.CreateExtractValue(rhs, {1});
-                            uint32_t ltid = wf.values[lid].type;
-                            uint32_t rtid = wf.values[rid].type;
-                            int64_t lEmpty = (ltid < ul.types.size() && ul.types[ltid].kind == TypeInterface && ul.types[ltid].fields.empty()) ? 1 : 0;
-                            int64_t rEmpty = (rtid < ul.types.size() && ul.types[rtid].kind == TypeInterface && ul.types[rtid].fields.empty()) ? 1 : 0;
-                            llvm::Value* eq = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_iface_eq"), {
-                                lv, ld, rv, rd,
-                                llvm::ConstantInt::get(i64Ty, lEmpty),
-                                llvm::ConstantInt::get(i64Ty, rEmpty),
-                            });
-                            llvals[vid] = (wv.op == OpCmpNeq) ? builder.CreateNot(eq) : eq;
+                            // Fast path: comparing interface against nil (if err != nil) is a
+                            // single pointer test on the tab/rtype slot (zero runtime call!).
+                            if (llvm::isa<llvm::ConstantAggregateZero>(rhs)) {
+                                llvm::Value* lv = builder.CreateExtractValue(lhs, {0});
+                                llvm::Value* nullP = llvm::ConstantPointerNull::get(ptrTy);
+                                llvals[vid] = (wv.op == OpCmpNeq) ? builder.CreateICmpNE(lv, nullP) : builder.CreateICmpEQ(lv, nullP);
+                            } else if (llvm::isa<llvm::ConstantAggregateZero>(lhs)) {
+                                llvm::Value* rv = builder.CreateExtractValue(rhs, {0});
+                                llvm::Value* nullP = llvm::ConstantPointerNull::get(ptrTy);
+                                llvals[vid] = (wv.op == OpCmpNeq) ? builder.CreateICmpNE(rv, nullP) : builder.CreateICmpEQ(rv, nullP);
+                            } else {
+                                auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+                                llvm::Value* lv = builder.CreateExtractValue(lhs, {0});
+                                llvm::Value* rv = builder.CreateExtractValue(rhs, {0});
+                                llvm::Value* ld = builder.CreateExtractValue(lhs, {1});
+                                llvm::Value* rd = builder.CreateExtractValue(rhs, {1});
+                                uint32_t ltid = wf.values[lid].type;
+                                uint32_t rtid = wf.values[rid].type;
+                                int64_t lEmpty = (ltid < ul.types.size() && ul.types[ltid].kind == TypeInterface && ul.types[ltid].fields.empty()) ? 1 : 0;
+                                int64_t rEmpty = (rtid < ul.types.size() && ul.types[rtid].kind == TypeInterface && ul.types[rtid].fields.empty()) ? 1 : 0;
+                                llvm::Value* eq = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_iface_eq"), {
+                                    lv, ld, rv, rd,
+                                    llvm::ConstantInt::get(i64Ty, lEmpty),
+                                    llvm::ConstantInt::get(i64Ty, rEmpty),
+                                });
+                                llvals[vid] = (wv.op == OpCmpNeq) ? builder.CreateNot(eq) : eq;
+                            }
                         } else if (lhs->getType() == ul.complex64StructTy() || lhs->getType() == ul.complex128StructTy()) {
                             llvm::Value* lr = builder.CreateExtractValue(lhs, {0});
                             llvm::Value* li = builder.CreateExtractValue(lhs, {1});

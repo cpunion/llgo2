@@ -193,3 +193,67 @@ func TestDevirtIntrinsicsAndDeadMethodPruning(t *testing.T) {
 		t.Fatalf("expected DeadMethod pruning to keep 2 and prune 1, kept=%d stats=%+v", len(kept), stats)
 	}
 }
+
+func TestM20StackSliceAndCrossPkgNoEscapeAndMakeSliceBCE(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	fn := mir.NewFunc("m20Opt", spec)
+
+	// buf := make([]byte, 64) passed to a non-escaping cross-pkg helper;
+	// indexed by (x & 31) and in a loop `for i := 0; i < 64; i++`.
+	xParam := fn.Emit(0, mir.OpParam, 1, 0, "x", 0, 1)
+	c64 := fn.Emit(0, mir.OpConstInt, 1, 64, "", 0, 1)
+	buf := fn.Emit(0, mir.OpSliceMake, 2, 1, "", 0, 1, c64, c64, 0)
+	call := fn.Emit(0, mir.OpCall, 1, 0, "otherpkg.Inspect", 0, 2, buf, buf)
+	c31 := fn.Emit(0, mir.OpConstInt, 1, 31, "", 0, 3)
+	masked := fn.Emit(0, mir.OpBitAnd, 1, 0, "", 0, 3, xParam, c31)
+	idxMask := fn.Emit(0, mir.OpSliceIndex, 3, 0, "", 0, 3, buf, masked)
+
+	iSlot := fn.Emit(0, mir.OpAlloc, 1, 0, "i", 0, 4, call)
+	z := fn.Emit(0, mir.OpConstInt, 1, 0, "", 0, 4)
+	st0 := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 4, iSlot, z, iSlot)
+
+	hdr := fn.NewBlock("hdr")
+	body := fn.NewBlock("body")
+	inner := fn.NewBlock("inner")
+	exit := fn.NewBlock("exit")
+	fn.SetJump(0, hdr)
+
+	memPhi := fn.Emit(hdr, mir.OpPhi, 0, 0, "mem", mir.FlagIsMem, 5, st0, st0)
+	iVal := fn.Emit(hdr, mir.OpLoad, 1, 0, "", 0, 5, iSlot, memPhi)
+	cond := fn.Emit(hdr, mir.OpCmpLt, 4, 0, "", 0, 5, iVal, c64)
+	fn.SetBranch(hdr, cond, body, exit)
+
+	// Nested dominated block (`body -> inner`) should inherit `i < 64 == len(buf)`!
+	fn.SetJump(body, inner)
+	iInner := fn.Emit(inner, mir.OpLoad, 1, 0, "", 0, 6, iSlot, memPhi)
+	idxDom := fn.Emit(inner, mir.OpSliceIndex, 3, 0, "", 0, 6, buf, iInner)
+	one := fn.Emit(inner, mir.OpConstInt, 1, 1, "", 0, 6)
+	iNext := fn.Emit(inner, mir.OpAdd, 1, 0, "", 0, 6, iInner, one)
+	stBack := fn.Emit(inner, mir.OpStore, 0, 0, "", 0, 6, iSlot, iNext, memPhi)
+	fn.SetJump(inner, hdr)
+	fn.Args[fn.Values[memPhi].ArgOff+1] = stBack
+
+	fn.SetReturn(exit, idxMask, memPhi)
+	_ = idxDom
+
+	opts := DefaultOptions(2)
+	opts.NoEscapeParamMask = func(sym string) uint64 {
+		if sym == "otherpkg.Inspect" {
+			return 1 << 0
+		}
+		return 0
+	}
+	var stats Stats
+	if err := RunFunc(fn, nil, opts, &stats); err != nil {
+		t.Fatalf("RunFunc failed: %v", err)
+	}
+	if (fn.Values[buf].Flags & mir.FlagStackSlice) == 0 {
+		t.Fatalf("expected non-escaping make([]byte, 64) to be tagged FlagStackSlice")
+	}
+	if (fn.Values[idxMask].Flags & mir.FlagInBounds) == 0 {
+		t.Fatalf("expected bitmask index (x & 31) on len-64 slice to be FlagInBounds")
+	}
+	if (fn.Values[idxDom].Flags & mir.FlagInBounds) == 0 {
+		t.Fatalf("expected dominator-tree BCE to prove buf[i] FlagInBounds across nested block")
+	}
+}

@@ -366,9 +366,12 @@ func rtTypeKind(t unsafe.Pointer) uint8 {
 
 func rtMapKeyKind(keyT unsafe.Pointer) int64 {
 	k := rtTypeKind(keyT)
-	// abi.String=24, Struct=25, Array=17, Interface=20, Complex64=15, Complex128=16
-	if k == 24 || k == 25 || k == 17 || k == 20 || k == 15 || k == 16 {
+	if k == 24 { // abi.String (immutable Go string)
 		return 1
+	}
+	// Struct=25, Array=17, Interface=20, Complex64=15, Complex128=16
+	if k == 25 || k == 17 || k == 20 || k == 15 || k == 16 {
+		return 2
 	}
 	return 0
 }
@@ -404,7 +407,7 @@ func reflectMapaccess(t, m, key unsafe.Pointer) unsafe.Pointer {
 		s := *(*string)(key)
 		return rtMapGetStr(m, unsafe.StringData(s), int64(len(s)))
 	}
-	if rtMapKeyKind(keyT) == 1 {
+	if rtMapKeyKind(keyT) != 0 {
 		return rtMapGetStr(m, (*byte)(key), rtTypeSize(keyT))
 	}
 	return rtMapGetInt(m, rtLoadScalarKey(keyT, key))
@@ -424,7 +427,7 @@ func reflectMapassign0(t, m, key, val unsafe.Pointer) {
 	if rtTypeKind(keyT) == 24 {
 		s := *(*string)(key)
 		slot = rtMapSetStr(m, unsafe.StringData(s), int64(len(s)))
-	} else if rtMapKeyKind(keyT) == 1 {
+	} else if rtMapKeyKind(keyT) != 0 {
 		slot = rtMapSetStr(m, (*byte)(key), rtTypeSize(keyT))
 	} else {
 		slot = rtMapSetInt(m, rtLoadScalarKey(keyT, key))
@@ -451,7 +454,7 @@ func reflectMapdelete(t, m, key unsafe.Pointer) {
 		rtMapDelStr(m, unsafe.StringData(s), int64(len(s)))
 		return
 	}
-	if rtMapKeyKind(keyT) == 1 {
+	if rtMapKeyKind(keyT) != 0 {
 		rtMapDelStr(m, (*byte)(key), rtTypeSize(keyT))
 		return
 	}
@@ -464,7 +467,9 @@ func reflectMapdeleteFaststr(t, m unsafe.Pointer, key string) {
 }
 
 //go:linkname reflectMapclear reflect.mapclear
-func reflectMapclear(t, m unsafe.Pointer) {}
+func reflectMapclear(t, m unsafe.Pointer) {
+	rtMapClear(m)
+}
 
 //go:linkname reflectMakechan reflect.makechan
 func reflectMakechan(t unsafe.Pointer, size int) unsafe.Pointer { return nil }

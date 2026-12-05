@@ -118,6 +118,9 @@ func Encode(unit *backend.Unit) []byte {
 		if d.HasClosureEnv {
 			flags |= 1 << 3
 		}
+		if d.AvailableExternally {
+			flags |= 1 << 4
+		}
 		w.WriteByte(flags)
 		writeU32(&w, uint32(len(d.ParamTypes)))
 		for _, pt := range d.ParamTypes {

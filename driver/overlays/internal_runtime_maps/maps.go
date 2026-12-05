@@ -9,15 +9,11 @@ import (
 
 // Pure-Go overlay for internal/runtime/maps bridging GOROOT reflect.MapIter
 // (used by reflect.DeepEqual, fmt, encoding/json, net/url, maps) directly onto
-// llgo2's runtime hash map layout.
+// llgo2's compact 1-byte-ctrl runtime hash map layout in runtime/c/rt_map.c.
 
-type llgo2MapEntry struct {
-	state   uint8
-	_       [7]byte
-	ikey    int64
-	skeyPtr unsafe.Pointer
-	skeyLen int64
-	valPtr  unsafe.Pointer
+type llgo2MapSKey struct {
+	ptr unsafe.Pointer
+	len int64
 }
 
 type Map struct {
@@ -25,8 +21,11 @@ type Map struct {
 	valSize int64
 	length  int64
 	cap     int64
-	entries *llgo2MapEntry
 	used    int64
+	ctrl    *uint8
+	ikeys   *int64
+	skeys   *llgo2MapSKey
+	vals    unsafe.Pointer
 }
 
 func (m *Map) Used() uint64 {
@@ -73,25 +72,28 @@ func (it *Iter) Next() {
 	it.key = nil
 	it.elem = nil
 	m := it.m
-	if m == nil || m.entries == nil {
+	if m == nil || m.ctrl == nil {
 		return
 	}
-	const entrySize = unsafe.Sizeof(llgo2MapEntry{})
+	const skeySize = unsafe.Sizeof(llgo2MapSKey{})
+	const ikeySize = unsafe.Sizeof(int64(0))
 	for it.idx < m.cap {
-		e := (*llgo2MapEntry)(unsafe.Add(unsafe.Pointer(m.entries), uintptr(it.idx)*entrySize))
+		slot := it.idx
 		it.idx++
-		if e.state == 1 {
-			if m.keyKind == 1 {
+		c := *(*uint8)(unsafe.Add(unsafe.Pointer(m.ctrl), uintptr(slot)))
+		if (c & 0x80) != 0 {
+			if m.keyKind != 0 {
+				sk := (*llgo2MapSKey)(unsafe.Add(unsafe.Pointer(m.skeys), uintptr(slot)*skeySize))
 				if it.typ != nil && it.typ.Key != nil && it.typ.Key.Kind() == abi.String {
-					it.strKey = unsafe.String((*byte)(e.skeyPtr), int(e.skeyLen))
+					it.strKey = unsafe.String((*byte)(sk.ptr), int(sk.len))
 					it.key = unsafe.Pointer(&it.strKey)
 				} else {
-					it.key = e.skeyPtr
+					it.key = sk.ptr
 				}
 			} else {
-				it.key = unsafe.Pointer(&e.ikey)
+				it.key = unsafe.Add(unsafe.Pointer(m.ikeys), uintptr(slot)*ikeySize)
 			}
-			it.elem = e.valPtr
+			it.elem = unsafe.Add(m.vals, uintptr(slot)*uintptr(m.valSize))
 			return
 		}
 	}

@@ -42,6 +42,12 @@ func rtMapSetInt(m unsafe.Pointer, key int64) unsafe.Pointer
 //go:linkname rtMapDelInt C.__llgo2_map_del_int
 func rtMapDelInt(m unsafe.Pointer, key int64)
 
+//go:linkname rtMapClear C.__llgo2_map_clear
+func rtMapClear(m unsafe.Pointer)
+
+//go:linkname rtMapClone C.__llgo2_map_clone
+func rtMapClone(m unsafe.Pointer) unsafe.Pointer
+
 //go:linkname rtMemmove llvm.memmove
 func rtMemmove(dst, src unsafe.Pointer, size int64, isVolatile bool)
 
