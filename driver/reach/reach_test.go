@@ -102,3 +102,120 @@ func main() { _ = midpkg.Fast(41) }
 		t.Fatalf("expected midpkg to be reachable")
 	}
 }
+
+func TestDemandDrivenGlobalInitPruning(t *testing.T) {
+	imp := memImp{}
+	depHIRs := map[string]*hir.Package{}
+
+	// heavy: a big dependency referenced ONLY by lib.DefaultTransport (which is unused in appLight).
+	rHeavy, pHeavy := buildTestHIR(t, "heavy", `package heavy
+var Secret = 99
+func Compute(x int) int { return x + Secret }
+`, imp, depHIRs)
+	imp["heavy"] = pHeavy
+	depHIRs["heavy"] = rHeavy.Pkg
+
+	// sub: has a global overridden by lib.init() (like net/http overriding http2.NoBody).
+	rSub, pSub := buildTestHIR(t, "sub", `package sub
+var Shared int = 1
+func GetShared() int { return Shared }
+`, imp, depHIRs)
+	imp["sub"] = pSub
+	depHIRs["sub"] = rSub.Pkg
+
+	// lib: defines an unused heavy global initializer (DefaultTransport), a chained
+	// pair (Base -> Derived), an external override in init() (sub.Shared = 42),
+	// and a lightweight helper (Fast).
+	rLib, pLib := buildTestHIR(t, "lib", `package lib
+import (
+	"heavy"
+	"sub"
+)
+type Runner interface { Run(int) int }
+type heavyRunner struct{}
+func (heavyRunner) Run(x int) int { return heavy.Compute(x) }
+
+var DefaultRunner Runner = heavyRunner{}
+var Base = []int{10, 20}
+var Derived = len(Base) + 5
+
+func init() {
+	sub.Shared = 42
+}
+
+func Fast(x int) int { return x * 2 }
+`, imp, depHIRs)
+	imp["lib"] = pLib
+	depHIRs["lib"] = rLib.Pkg
+
+	// Case 1: appLight only calls lib.Fast -> heavy & sub MUST be completely pruned,
+	// and lib.init's unused deferred statements must be pruned!
+	rLight, _ := buildTestHIR(t, "appLight", `package main
+import "lib"
+func main() { _ = lib.Fast(3) }
+`, imp, depHIRs)
+
+	repLight := Analyze("appLight", map[string]*hir.Reader{
+		"heavy":    rHeavy,
+		"sub":      rSub,
+		"lib":      rLib,
+		"appLight": rLight,
+	}, nil)
+
+	if repLight.ReachablePkgs["heavy"] {
+		t.Fatalf("expected unused heavy pkg (referenced only by unused DefaultRunner) to be pruned")
+	}
+	if repLight.ReachablePkgs["sub"] {
+		t.Fatalf("expected unused sub pkg (overridden only by unused sub.Shared) to be pruned")
+	}
+	if repLight.ReachableInits["lib"] {
+		t.Fatalf("expected lib.init to be completely pruned when all its deferred globals are unused")
+	}
+
+	// Case 2: appChain reads lib.Derived -> must wake up BOTH lib.Derived and lib.Base,
+	// while still pruning heavy and sub!
+	rChain, _ := buildTestHIR(t, "appChain", `package main
+import "lib"
+func main() { _ = lib.Derived }
+`, imp, depHIRs)
+
+	repChain := Analyze("appChain", map[string]*hir.Reader{
+		"heavy":    rHeavy,
+		"sub":      rSub,
+		"lib":      rLib,
+		"appChain": rChain,
+	}, nil)
+
+	if !repChain.ReachableInits["lib"] {
+		t.Fatalf("expected lib.init to be reachable when lib.Derived is read")
+	}
+	if repChain.ReachablePkgs["heavy"] {
+		t.Fatalf("expected heavy to remain pruned when only lib.Derived is read")
+	}
+	if len(repChain.PrunedInitStmts["lib"]) == 0 {
+		t.Fatalf("expected unused DefaultRunner/sub.Shared stmts in lib.init to remain pruned")
+	}
+
+	// Case 3: appSub reads sub.GetShared() -> must wake up lib.init's `sub.Shared = 42`!
+	rAppSub, _ := buildTestHIR(t, "appSub", `package main
+import (
+	_ "lib"
+	"sub"
+)
+func main() { _ = sub.GetShared() }
+`, imp, depHIRs)
+
+	repSub := Analyze("appSub", map[string]*hir.Reader{
+		"heavy":  rHeavy,
+		"sub":    rSub,
+		"lib":    rLib,
+		"appSub": rAppSub,
+	}, nil)
+
+	if !repSub.ReachablePkgs["lib"] || !repSub.ReachableInits["lib"] {
+		t.Fatalf("expected blank-imported lib.init override of sub.Shared to wake up when sub.Shared is read")
+	}
+	if repSub.ReachablePkgs["heavy"] {
+		t.Fatalf("expected heavy to stay pruned when only sub.Shared is read")
+	}
+}

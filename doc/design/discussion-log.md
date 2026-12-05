@@ -121,3 +121,17 @@ All ADR-01 through ADR-08 decisions are now approved; proceeding to execute M19�
   - `sort-50k`: **2.151 ms** vs Go 2.186 ms (**beats Go**)
   - `json-5k`: **5.967 ms** (down 5.3× from 31.69 ms; next target in M20 cross-pkg inlining & escape analysis)
 - **Gate**: Full Go 1.20 zero-dep gate + FULL M0–M19 `./backend/llvm ./cmd/llgo2` suite PASS in **47.523s**. **M19 100% Complete!**
+
+### 2026-12-05 — M20-Wave 1 完成：按需全局初始化裁剪 & 二进制体积骤降 5.2×（ADR-06 Part 4）
+- **实现落地**:
+  - `driver/reach/reach.go`: 新增跨包 `pureAnalyzer`（分析纯构造/闭包/接口装箱/只读查询）与按语句粒度的 `pkg.init` 三级分类（`initStmtDeferred` / `initStmtPkgLocal` / `initStmtImpure`）。
+    - 纯全局变量赋值（含本地与跨包覆写，如 `net/http.DefaultTransport`、`net/http.DefaultClient`、`http2.NoBody = NoBody`）及纯单目标注册器（`crypto.RegisterHash` → `crypto.hashes`、`image.RegisterFormat` → `image.formats`）均延迟到目标全局符号被可达代码读取时才按原序唤醒；若从未读取则写入 `Report.PrunedInitStmts[pkg]` 并彻底裁剪。
+    - `crypto/internal/fips140.{CAST,PCT}` 归类为包内局部纯操作（仅当所属加密包本身可达时执行，不再把 60+ 未用 `crypto/*` 包强行拖入 Seed 3）。
+    - `runtime`、`internal/cpu` 及所有 Plan 9 `.s` 汇编直接引用的包保持完整 init 与全局可达性，确保 100% 声音性。
+  - `driver/driver.go`: 修复 `asmRefs` 不再把 `.s` 包的全部 Go `pf.Imports` 设为 `asmKeepAll`（仅保留 `reach.ExtractAsmPkgRefs` 精确提取的跨包汇编符号）；`hashReachKey` 纳入 `prunedInitStmts`；`buildBackendUnit` 按 `PrunedInitStmts` 过滤 `pkg.init` 语句列表。
+  - `driver/reach/reach_test.go` + `backend/llvm/m20_pruning_test.go`: 覆盖按需裁剪、链式全局依赖唤醒、跨包 `init` 覆写唤醒、`_ "crypto/sha256"` 唤醒及 `net/http` stripped 体积门禁（`< 1.5 MiB`）。
+- **Stripped 二进制体积实测 (`darwin/arm64`, `-O2` + `strip` vs Go 1.27.3 `-ldflags="-s -w"`)**:
+  - `hello`: **49 KiB** vs Go 1.1 MiB (**22.4× 更小**)
+  - `json` (`encoding/json.Marshal`): **50 KiB** vs Go 2.4 MiB (**48× 更小**)
+  - `http` (`http.NewServeMux`): **4.2 MiB → 826 KiB** (**5.2× 缩减**，比 Go 1.27.3 的 3.5 MiB 小 **4.3×**！)
+- **Gate**: Go 1.20 零依赖门禁 + 全量 `./backend/llvm ./cmd/llgo2`（含 `TestM20DemandDrivenPruningAndBinarySize`）全绿通过。

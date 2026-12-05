@@ -98,7 +98,7 @@ func CompilePackage(req CompileRequest) (*backend.Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	unit, err := buildBackendUnit(reader, req.Target, true, int(req.Opts.OptLevel), false, nil, nil)
+	unit, err := buildBackendUnit(reader, req.Target, true, int(req.Opts.OptLevel), false, nil, nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -330,9 +330,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			for i, af := range pf.AsmFiles {
 				srcs[i] = af.Src
 			}
-			deps := append([]string(nil), pf.Imports...)
-			deps = append(deps, reach.ExtractAsmPkgRefs(srcs, knownPkgs)...)
-			asmRefs[pf.ImportPath] = deps
+			asmRefs[pf.ImportPath] = reach.ExtractAsmPkgRefs(srcs, knownPkgs)
 		}
 		entryPath := pkgs[len(pkgs)-1].ImportPath
 		reachRep = reach.Analyze(entryPath, hirReaders, asmRefs)
@@ -376,11 +374,13 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		aid := actionIDs[impPath]
 		var keepFuncs map[hir.FuncID]bool
 		var keepVTs map[int]bool
+		var prunedInitStmts map[int]bool
 		objKey := aid
 		if reachRep != nil {
 			keepFuncs = reachRep.ReachableFuncs[impPath]
 			keepVTs = reachRep.ReachableVTables[impPath]
-			objKey = aid + "_f" + hashReachKey(keepFuncs, pruneReflect)
+			prunedInitStmts = reachRep.PrunedInitStmts[impPath]
+			objKey = aid + "_f" + hashReachKey(keepFuncs, prunedInitStmts, pruneReflect)
 		} else if pruneReflect {
 			objKey = aid + "_nr"
 		}
@@ -499,7 +499,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		}
 
 		// Cache miss: MIR -> passes -> LLVM 22 object emission (ONLY reachable functions)!
-		unit, err := buildBackendUnit(reader, req.Target, false, int(req.Opts.OptLevel), pruneReflect, keepFuncs, keepVTs)
+		unit, err := buildBackendUnit(reader, req.Target, false, int(req.Opts.OptLevel), pruneReflect, keepFuncs, keepVTs, prunedInitStmts)
 		if err != nil {
 			return err
 		}
@@ -695,7 +695,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	return stats, nil
 }
 
-func hashReachKey(keepFuncs map[hir.FuncID]bool, pruneReflect bool) string {
+func hashReachKey(keepFuncs map[hir.FuncID]bool, prunedInitStmts map[int]bool, pruneReflect bool) string {
 	ids := make([]int, 0, len(keepFuncs))
 	for fid := range keepFuncs {
 		ids = append(ids, int(fid))
@@ -710,10 +710,21 @@ func hashReachKey(keepFuncs map[hir.FuncID]bool, pruneReflect bool) string {
 	for _, id := range ids {
 		fmt.Fprintf(h, "%d,", id)
 	}
+	if len(prunedInitStmts) > 0 {
+		pids := make([]int, 0, len(prunedInitStmts))
+		for si := range prunedInitStmts {
+			pids = append(pids, si)
+		}
+		sort.Ints(pids)
+		h.Write([]byte(";pi:"))
+		for _, si := range pids {
+			fmt.Fprintf(h, "%d,", si)
+		}
+	}
 	return hex.EncodeToString(h.Sum(nil))[:12]
 }
 
-func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, optLevel int, pruneReflect bool, keepFuncs map[hir.FuncID]bool, keepVTs map[int]bool) (*backend.Unit, error) {
+func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, optLevel int, pruneReflect bool, keepFuncs map[hir.FuncID]bool, keepVTs map[int]bool, prunedInitStmts map[int]bool) (*backend.Unit, error) {
 	unit := &backend.Unit{
 		PkgPath: reader.Pkg.Path,
 		Target:  spec,
@@ -845,6 +856,17 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			body, err := reader.DecodeBody(fs.ID)
 			if err != nil {
 				return nil, err
+			}
+			if (fs.Flags&hir.FlagIsInit) != 0 && len(prunedInitStmts) > 0 {
+				filtered := make([]hir.Stmt, 0, len(body.Stmts)-len(prunedInitStmts))
+				for si := range body.Stmts {
+					if !prunedInitStmts[si] {
+						filtered = append(filtered, body.Stmts[si])
+					}
+				}
+				bodyCopy := *body
+				bodyCopy.Stmts = filtered
+				body = &bodyCopy
 			}
 			mfn, err := mir.BuildFunc(reader.Pkg, fs, body, spec)
 			if err != nil {

@@ -1,6 +1,7 @@
-// Package reach implements closed-world initializer purity analysis and
-// package/symbol reachability over Unified HIR packages (analogous to llgo
-// PR #3227 closed-link-pruning & initializer_reachability).
+// Package reach implements closed-world initializer purity analysis,
+// demand-driven global initializer pruning, and package/symbol reachability
+// over Unified HIR packages (analogous to llgo PR #3227 closed-link-pruning &
+// initializer_reachability, extended with per-statement demand-driven init pruning).
 //
 // Pure-Go 1.20, zero external dependencies, zero mutable package-level state.
 package reach
@@ -13,11 +14,12 @@ import (
 
 // Report summarizes closed-world reachability across all packages in a build.
 type Report struct {
-	InitPure               map[string]bool                 // pkgPath -> true iff pkg.init has no external side effects
+	InitPure               map[string]bool                 // pkgPath -> true iff pkg.init has no un-deferred external side effects
 	ReachablePkgs          map[string]bool                 // pkgPath -> true iff >=1 symbol or impure init is reachable
 	ReachableInits         map[string]bool                 // pkgPath -> true iff pkg.init MUST be called from entry.o
 	ReachableFuncs         map[string]map[hir.FuncID]bool  // pkgPath -> reachable FuncIDs (nil means keep all funcs)
 	ReachableVTables       map[string]map[int]bool         // pkgPath -> reachable VTable indices
+	PrunedInitStmts        map[string]map[int]bool         // pkgPath -> top-level pkg.init stmt indices pruned as dead
 	UsesReflect            bool                            // true if reflect/reflectlite is reachable
 	UsesDynamicIfaceAssert bool                            // true if a non-empty interface type assertion is reachable
 }
@@ -32,6 +34,19 @@ type funcKey struct {
 	pkg string
 	fid hir.FuncID
 }
+
+type deferredInitStmt struct {
+	pkg     string
+	stmtIdx int
+}
+
+type initStmtClass uint8
+
+const (
+	initStmtImpure initStmtClass = iota
+	initStmtPkgLocal
+	initStmtDeferred
+)
 
 // IsInitPure reports whether r's package initializer (pkg.init) only touches
 // package-local globals/allocations and invokes no external side-effecting calls.
@@ -137,8 +152,7 @@ func isExprPure(r *hir.Reader, e *hir.Expr, visited map[hir.FuncID]bool) bool {
 		return false
 	case hir.ExprExtCall:
 		sym := r.Pkg.Str(e.ExtSym)
-		// Only pure allocation/map/slice/string runtime intrinsics are side-effect-free.
-		if !isPureRuntimeHelper(sym) {
+		if !isKnownAllocPureFunc(sym) && !isKnownPkgLocalPureFunc(sym) {
 			return false
 		}
 	case hir.ExprCall:
@@ -154,18 +168,417 @@ func isExprPure(r *hir.Reader, e *hir.Expr, visited map[hir.FuncID]bool) bool {
 	return true
 }
 
-func isPureRuntimeHelper(sym string) bool {
-	return strings.HasPrefix(sym, "__llgo2_alloc") ||
+func isKnownAllocPureFunc(sym string) bool {
+	if strings.HasPrefix(sym, "__llgo2_alloc") ||
 		strings.HasPrefix(sym, "__llgo2_slice_") ||
 		strings.HasPrefix(sym, "__llgo2_map_") ||
 		strings.HasPrefix(sym, "__llgo2_str_") ||
-		strings.HasPrefix(sym, "__llgo2_make_") ||
-		strings.HasPrefix(sym, "errors.New")
+		strings.HasPrefix(sym, "__llgo2_make_") {
+		return true
+	}
+	switch sym {
+	case "errors.New",
+		"internal/godebug.New",
+		"crypto/internal/fips140deps/godebug.New",
+		"crypto/internal/fips140deps/godebug.Value",
+		"internal/godebug.(*Setting).Value",
+		"sync.OnceFunc",
+		"sync.OnceValue",
+		"sync.OnceValues",
+		"crypto/internal/fips140.RecordApproved":
+		return true
+	}
+	if strings.HasPrefix(sym, "sync.OnceValue[") || strings.HasPrefix(sym, "sync.OnceValues[") {
+		return true
+	}
+	return false
+}
+
+func isKnownPkgLocalPureFunc(sym string) bool {
+	switch sym {
+	case "crypto/internal/fips140.CAST",
+		"crypto/internal/fips140.PCT",
+		"crypto/internal/fips140.RecordApproved":
+		return true
+	}
+	return false
+}
+
+// knownRegistrarTarget maps well-known stdlib registration functions to the
+// single global registry variable they populate. If no reachable code reads
+// that registry variable, the registration call in pkg.init is a dead store.
+func knownRegistrarTarget(sym string) (string, bool) {
+	switch sym {
+	case "crypto.RegisterHash":
+		return "crypto.hashes", true
+	case "image.RegisterFormat":
+		return "image.formats", true
+	}
+	return "", false
+}
+
+// pureAnalyzer performs cross-package allocation-purity and package-local
+// purity analysis over Unified HIR bodies.
+type pureAnalyzer struct {
+	readers   map[string]*hir.Reader
+	funcBySym map[string]funcKey
+	allocMemo map[funcKey]bool
+	localMemo map[funcKey]bool
+}
+
+func newPureAnalyzer(readers map[string]*hir.Reader, funcBySym map[string]funcKey) *pureAnalyzer {
+	return &pureAnalyzer{
+		readers:   readers,
+		funcBySym: funcBySym,
+		allocMemo: make(map[funcKey]bool),
+		localMemo: make(map[funcKey]bool),
+	}
+}
+
+func (pa *pureAnalyzer) isFuncAllocPure(fk funcKey, visiting map[funcKey]bool) bool {
+	if res, ok := pa.allocMemo[fk]; ok {
+		return res
+	}
+	if visiting[fk] {
+		return true
+	}
+	r := pa.readers[fk.pkg]
+	if r == nil || r.Pkg == nil || int(fk.fid) >= len(r.Pkg.Funcs) {
+		return false
+	}
+	fs := &r.Pkg.Funcs[fk.fid]
+	sym := r.Pkg.Str(fs.Sym)
+	if isKnownAllocPureFunc(sym) {
+		pa.allocMemo[fk] = true
+		return true
+	}
+	if (fs.Flags & hir.FlagHasBody) == 0 {
+		if realFK, ok := pa.funcBySym[sym]; ok && realFK != fk {
+			return pa.isFuncAllocPure(realFK, visiting)
+		}
+		pa.allocMemo[fk] = false
+		return false
+	}
+	body, err := r.DecodeBody(fk.fid)
+	if err != nil || body == nil {
+		pa.allocMemo[fk] = false
+		return false
+	}
+	visiting[fk] = true
+	pure := pa.areStmtsAllocPure(fk.pkg, r, fs, body.Stmts, visiting)
+	delete(visiting, fk)
+	if len(visiting) == 0 || !pure {
+		pa.allocMemo[fk] = pure
+	}
+	return pure
+}
+
+func (pa *pureAnalyzer) areStmtsAllocPure(pkgPath string, r *hir.Reader, fs *hir.FuncSummary, stmts []hir.Stmt, visiting map[funcKey]bool) bool {
+	for i := range stmts {
+		st := &stmts[i]
+		switch st.Kind {
+		case hir.StmtGo, hir.StmtDefer, hir.StmtChanSend, hir.StmtYield:
+			return false
+		case hir.StmtAssignAddr:
+			// An allocation-pure helper must never write to globals or mutate
+			// caller memory through pointers/dereferences.
+			if !writesOnlyLocalValue(r, fs, &st.Target) {
+				return false
+			}
+			if !pa.isExprAllocPure(pkgPath, r, &st.Target, visiting) ||
+				!pa.isExprAllocPure(pkgPath, r, &st.Expr, visiting) {
+				return false
+			}
+		default:
+			if !pa.isExprAllocPure(pkgPath, r, &st.Target, visiting) ||
+				!pa.isExprAllocPure(pkgPath, r, &st.Expr, visiting) ||
+				!pa.isExprAllocPure(pkgPath, r, &st.Cond, visiting) {
+				return false
+			}
+		}
+		if !pa.areStmtsAllocPure(pkgPath, r, fs, st.Body, visiting) ||
+			!pa.areStmtsAllocPure(pkgPath, r, fs, st.ElseBody, visiting) ||
+			!pa.areStmtsAllocPure(pkgPath, r, fs, st.Post, visiting) {
+			return false
+		}
+	}
+	return true
+}
+
+func writesOnlyLocalValue(r *hir.Reader, fs *hir.FuncSummary, target *hir.Expr) bool {
+	if target == nil {
+		return false
+	}
+	switch target.Kind {
+	case hir.ExprLocal:
+		// Value-typed local slot inside this function (not mutating through a pointer).
+		return true
+	case hir.ExprField:
+		if len(target.Args) == 0 {
+			return false
+		}
+		base := &target.Args[0]
+		// Reject pointer auto-deref (e.g. p.field = x where p is a pointer param/local).
+		if int(base.Type) < len(r.Pkg.Types) && r.Pkg.Types[base.Type].Kind == hir.TypePointer {
+			return false
+		}
+		return writesOnlyLocalValue(r, fs, base)
+	case hir.ExprIndex:
+		if len(target.Args) == 0 {
+			return false
+		}
+		base := &target.Args[0]
+		if int(base.Type) < len(r.Pkg.Types) && r.Pkg.Types[base.Type].Kind == hir.TypeArray {
+			return writesOnlyLocalValue(r, fs, base)
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func (pa *pureAnalyzer) isExprAllocPure(pkgPath string, r *hir.Reader, e *hir.Expr, visiting map[funcKey]bool) bool {
+	if e == nil || e.Kind == hir.ExprInvalid {
+		return true
+	}
+	switch e.Kind {
+	case hir.ExprForeignCall, hir.ExprCallClosure, hir.ExprIfaceCall,
+		hir.ExprPrintln, hir.ExprChanRecv, hir.ExprChanRecvOk,
+		hir.ExprClose, hir.ExprChanTrySend, hir.ExprChanTryRecv,
+		hir.ExprPanic, hir.ExprRecover,
+		hir.ExprDelete, hir.ExprClear, hir.ExprCopy:
+		return false
+	case hir.ExprExtCall:
+		sym := r.Pkg.Str(e.ExtSym)
+		if !isKnownAllocPureFunc(sym) {
+			fk, ok := pa.funcBySym[sym]
+			if !ok || !pa.isFuncAllocPure(fk, visiting) {
+				return false
+			}
+		}
+	case hir.ExprCall:
+		if !pa.isFuncAllocPure(funcKey{pkg: pkgPath, fid: e.FuncRef}, visiting) {
+			return false
+		}
+	}
+	for i := range e.Args {
+		if !pa.isExprAllocPure(pkgPath, r, &e.Args[i], visiting) {
+			return false
+		}
+	}
+	return true
+}
+
+func (pa *pureAnalyzer) isFuncPkgLocalPure(fk funcKey, visiting map[funcKey]bool) bool {
+	if res, ok := pa.localMemo[fk]; ok {
+		return res
+	}
+	if pa.isFuncAllocPure(fk, make(map[funcKey]bool)) {
+		pa.localMemo[fk] = true
+		return true
+	}
+	if visiting[fk] {
+		return true
+	}
+	r := pa.readers[fk.pkg]
+	if r == nil || r.Pkg == nil || int(fk.fid) >= len(r.Pkg.Funcs) {
+		return false
+	}
+	fs := &r.Pkg.Funcs[fk.fid]
+	sym := r.Pkg.Str(fs.Sym)
+	if isKnownPkgLocalPureFunc(sym) {
+		pa.localMemo[fk] = true
+		return true
+	}
+	if (fs.Flags & hir.FlagHasBody) == 0 {
+		pa.localMemo[fk] = false
+		return false
+	}
+	body, err := r.DecodeBody(fk.fid)
+	if err != nil || body == nil {
+		pa.localMemo[fk] = false
+		return false
+	}
+	visiting[fk] = true
+	pure := true
+	for i := range body.Stmts {
+		if !pa.isStmtPkgLocalPure(fk.pkg, r, &body.Stmts[i], visiting) {
+			pure = false
+			break
+		}
+	}
+	delete(visiting, fk)
+	if len(visiting) == 0 || !pure {
+		pa.localMemo[fk] = pure
+	}
+	return pure
+}
+
+func (pa *pureAnalyzer) isStmtPkgLocalPure(pkgPath string, r *hir.Reader, st *hir.Stmt, visiting map[funcKey]bool) bool {
+	if st == nil {
+		return true
+	}
+	switch st.Kind {
+	case hir.StmtGo, hir.StmtDefer, hir.StmtChanSend, hir.StmtYield:
+		return false
+	case hir.StmtAssignAddr:
+		if writesExternalGlobal(r, &st.Target) {
+			return false
+		}
+		if !pa.isExprPkgLocalPure(pkgPath, r, &st.Target, visiting) ||
+			!pa.isExprPkgLocalPure(pkgPath, r, &st.Expr, visiting) {
+			return false
+		}
+	default:
+		if !pa.isExprPkgLocalPure(pkgPath, r, &st.Target, visiting) ||
+			!pa.isExprPkgLocalPure(pkgPath, r, &st.Expr, visiting) ||
+			!pa.isExprPkgLocalPure(pkgPath, r, &st.Cond, visiting) {
+			return false
+		}
+	}
+	for i := range st.Body {
+		if !pa.isStmtPkgLocalPure(pkgPath, r, &st.Body[i], visiting) {
+			return false
+		}
+	}
+	for i := range st.ElseBody {
+		if !pa.isStmtPkgLocalPure(pkgPath, r, &st.ElseBody[i], visiting) {
+			return false
+		}
+	}
+	for i := range st.Post {
+		if !pa.isStmtPkgLocalPure(pkgPath, r, &st.Post[i], visiting) {
+			return false
+		}
+	}
+	return true
+}
+
+func (pa *pureAnalyzer) isExprPkgLocalPure(pkgPath string, r *hir.Reader, e *hir.Expr, visiting map[funcKey]bool) bool {
+	if e == nil || e.Kind == hir.ExprInvalid {
+		return true
+	}
+	switch e.Kind {
+	case hir.ExprForeignCall, hir.ExprCallClosure, hir.ExprIfaceCall,
+		hir.ExprPrintln, hir.ExprChanRecv, hir.ExprChanRecvOk,
+		hir.ExprClose, hir.ExprChanTrySend, hir.ExprChanTryRecv,
+		hir.ExprPanic, hir.ExprRecover:
+		return false
+	case hir.ExprExtCall:
+		sym := r.Pkg.Str(e.ExtSym)
+		if !isKnownAllocPureFunc(sym) && !isKnownPkgLocalPureFunc(sym) {
+			fk, ok := pa.funcBySym[sym]
+			if !ok {
+				return false
+			}
+			if fk.pkg == pkgPath {
+				if !pa.isFuncPkgLocalPure(fk, visiting) {
+					return false
+				}
+			} else if !pa.isFuncAllocPure(fk, make(map[funcKey]bool)) {
+				return false
+			}
+		}
+	case hir.ExprCall:
+		if !pa.isFuncPkgLocalPure(funcKey{pkg: pkgPath, fid: e.FuncRef}, visiting) {
+			return false
+		}
+	}
+	for i := range e.Args {
+		if !pa.isExprPkgLocalPure(pkgPath, r, &e.Args[i], visiting) {
+			return false
+		}
+	}
+	return true
+}
+
+func globalExprSym(r *hir.Reader, e *hir.Expr) string {
+	if e == nil || e.Kind != hir.ExprGlobal {
+		return ""
+	}
+	if e.ExtSym != 0 {
+		return r.Pkg.Str(e.ExtSym)
+	}
+	idx := int(e.FieldIdx)
+	if idx >= 0 && idx < len(r.Pkg.Globals) {
+		return r.Pkg.Str(r.Pkg.Globals[idx].Sym)
+	}
+	return ""
+}
+
+// directGlobalTarget returns the canonical global symbol if target directly
+// writes to a single global variable (or a non-pointer field of a global),
+// without dereferencing any pointer.
+func directGlobalTarget(r *hir.Reader, target *hir.Expr) (string, bool) {
+	if target == nil {
+		return "", false
+	}
+	switch target.Kind {
+	case hir.ExprGlobal:
+		sym := globalExprSym(r, target)
+		return sym, sym != ""
+	case hir.ExprField:
+		if len(target.Args) == 0 {
+			return "", false
+		}
+		base := &target.Args[0]
+		if int(base.Type) < len(r.Pkg.Types) && r.Pkg.Types[base.Type].Kind == hir.TypePointer {
+			return "", false
+		}
+		return directGlobalTarget(r, base)
+	default:
+		return "", false
+	}
+}
+
+func stmtUsesLocal(st *hir.Stmt) bool {
+	if st == nil {
+		return false
+	}
+	if st.Kind == hir.StmtAssign {
+		return true
+	}
+	if exprUsesLocal(&st.Target) || exprUsesLocal(&st.Expr) || exprUsesLocal(&st.Cond) {
+		return true
+	}
+	for i := range st.Body {
+		if stmtUsesLocal(&st.Body[i]) {
+			return true
+		}
+	}
+	for i := range st.ElseBody {
+		if stmtUsesLocal(&st.ElseBody[i]) {
+			return true
+		}
+	}
+	for i := range st.Post {
+		if stmtUsesLocal(&st.Post[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func exprUsesLocal(e *hir.Expr) bool {
+	if e == nil || e.Kind == hir.ExprInvalid {
+		return false
+	}
+	if e.Kind == hir.ExprLocal {
+		return true
+	}
+	for i := range e.Args {
+		if exprUsesLocal(&e.Args[i]) {
+			return true
+		}
+	}
+	return false
 }
 
 // Analyze performs closed-world reachability starting from entryPkg.main and
-// all impure package initializers across readers. asmRefs maps any package
-// containing Plan 9 .s files to the packages referenced by its assembly code.
+// all impure package initializers across readers, with demand-driven pruning of
+// unused pure global variable initializers and pure single-target registrars.
+// asmRefs maps any package containing Plan 9 .s files to the packages referenced
+// by its assembly code.
 func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string][]string) *Report {
 	rep := &Report{
 		InitPure:         make(map[string]bool, len(readers)),
@@ -173,6 +586,7 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 		ReachableInits:   make(map[string]bool, len(readers)),
 		ReachableFuncs:   make(map[string]map[hir.FuncID]bool, len(readers)),
 		ReachableVTables: make(map[string]map[int]bool, len(readers)),
+		PrunedInitStmts:  make(map[string]map[int]bool),
 	}
 
 	funcBySym := make(map[string]funcKey)
@@ -180,12 +594,12 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 	localFuncBySym := make(map[string]map[string]hir.FuncID, len(readers))
 	globalOwner := make(map[string]string)
 	initFuncByPkg := make(map[string]hir.FuncID)
+	initBodyByPkg := make(map[string]*hir.FuncBody)
 
 	for pkgPath, r := range readers {
 		if r == nil || r.Pkg == nil {
 			continue
 		}
-		rep.InitPure[pkgPath] = IsInitPure(r)
 		lmap := make(map[string]hir.FuncID, len(r.Pkg.Funcs))
 		for i := range r.Pkg.Funcs {
 			fs := &r.Pkg.Funcs[i]
@@ -202,6 +616,11 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 			}
 			if r.Pkg.HasInit && (sym == pkgPath+".init" || r.Pkg.Str(fs.Name) == "init") {
 				initFuncByPkg[pkgPath] = fs.ID
+				if (fs.Flags & hir.FlagHasBody) != 0 {
+					if body, err := r.DecodeBody(fs.ID); err == nil && body != nil {
+						initBodyByPkg[pkgPath] = body
+					}
+				}
 			}
 		}
 		localFuncBySym[pkgPath] = lmap
@@ -216,11 +635,100 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 		}
 	}
 
+	// Packages with Plan 9 .s files (or directly referenced by .s files) keep all
+	// Go functions and all pkg.init statements intact so assembly CALL/JMP/DATA
+	// references never lose a target.
+	asmKeepAll := make(map[string]bool)
+	for pkgPath, deps := range asmRefs {
+		asmKeepAll[pkgPath] = true
+		for _, d := range deps {
+			asmKeepAll[d] = true
+		}
+	}
+
+	// Cross-package purity & per-statement pkg.init classification.
+	pa := newPureAnalyzer(readers, funcBySym)
+	initClasses := make(map[string][]initStmtClass, len(initBodyByPkg))
+	initStmtLive := make(map[string][]bool, len(initBodyByPkg))
+	deferredByGlobal := make(map[string][]deferredInitStmt)
+
+	for pkgPath, r := range readers {
+		if r == nil || r.Pkg == nil || !r.Pkg.HasInit {
+			rep.InitPure[pkgPath] = true
+			continue
+		}
+		body := initBodyByPkg[pkgPath]
+		if body == nil {
+			rep.InitPure[pkgPath] = true
+			continue
+		}
+		allowDefer := pkgPath != "runtime" && pkgPath != "internal/cpu" && !asmKeepAll[pkgPath]
+		classes := make([]initStmtClass, len(body.Stmts))
+		initStmtLive[pkgPath] = make([]bool, len(body.Stmts))
+		hasImpure := false
+
+		for i := range body.Stmts {
+			st := &body.Stmts[i]
+			if allowDefer && !stmtUsesLocal(st) {
+				// Case 1a: pure global variable initializer (local or external global).
+				if st.Kind == hir.StmtAssignAddr {
+					if gSym, ok := directGlobalTarget(r, &st.Target); ok &&
+						pa.isExprAllocPure(pkgPath, r, &st.Expr, make(map[funcKey]bool)) {
+						classes[i] = initStmtDeferred
+						deferredByGlobal[gSym] = append(deferredByGlobal[gSym], deferredInitStmt{pkg: pkgPath, stmtIdx: i})
+						continue
+					}
+				}
+				// Case 1b: pure single-target stdlib registrar (e.g. crypto.RegisterHash).
+				if st.Kind == hir.StmtExpr && (st.Expr.Kind == hir.ExprExtCall || st.Expr.Kind == hir.ExprCall) {
+					var calleeSym string
+					if st.Expr.Kind == hir.ExprExtCall {
+						calleeSym = r.Pkg.Str(st.Expr.ExtSym)
+					} else if int(st.Expr.FuncRef) < len(r.Pkg.Funcs) {
+						calleeSym = r.Pkg.Str(r.Pkg.Funcs[st.Expr.FuncRef].Sym)
+					}
+					if regGlobal, ok := knownRegistrarTarget(calleeSym); ok {
+						argsPure := true
+						for ai := range st.Expr.Args {
+							if !pa.isExprAllocPure(pkgPath, r, &st.Expr.Args[ai], make(map[funcKey]bool)) {
+								argsPure = false
+								break
+							}
+						}
+						if argsPure {
+							classes[i] = initStmtDeferred
+							deferredByGlobal[regGlobal] = append(deferredByGlobal[regGlobal], deferredInitStmt{pkg: pkgPath, stmtIdx: i})
+							continue
+						}
+					}
+				}
+			}
+			// Case 2: package-local pure (e.g. fips140.CAST, pure local table setup).
+			if pa.isStmtPkgLocalPure(pkgPath, r, st, make(map[funcKey]bool)) {
+				classes[i] = initStmtPkgLocal
+				continue
+			}
+			// Case 3: eager impure side effect.
+			classes[i] = initStmtImpure
+			hasImpure = true
+		}
+		initClasses[pkgPath] = classes
+		rep.InitPure[pkgPath] = !hasImpure
+	}
+
 	visitedFns := make(map[funcKey]bool)
 	var queue []funcKey
+	var initStmtQueue []deferredInitStmt
+	reachableGlobals := make(map[string]bool)
 
 	enqueueFunc := func(fk funcKey) {
 		if visitedFns[fk] {
+			return
+		}
+		// Never enqueue pkg.init directly into the whole-body queue when it has
+		// statement-level tracking; its live statements are scanned via initStmtQueue.
+		if initFID, ok := initFuncByPkg[fk.pkg]; ok && fk.fid == initFID && initBodyByPkg[fk.pkg] != nil {
+			visitedFns[fk] = true
 			return
 		}
 		visitedFns[fk] = true
@@ -237,8 +745,37 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 	vtSeenMap := make(map[vtRef]bool)
 	enqueuedAllMethods := make(map[vtRef]bool)
 	var enqueueAllVTMethods func(vr vtRef)
-
 	var markPkgReachable func(pkgPath string)
+
+	activateInitStmt := func(pkgPath string, stmtIdx int) {
+		live := initStmtLive[pkgPath]
+		if stmtIdx < 0 || stmtIdx >= len(live) || live[stmtIdx] {
+			return
+		}
+		live[stmtIdx] = true
+		markPkgReachable(pkgPath)
+		rep.ReachableInits[pkgPath] = true
+		if fid, ok := initFuncByPkg[pkgPath]; ok {
+			visitedFns[funcKey{pkg: pkgPath, fid: fid}] = true
+		}
+		initStmtQueue = append(initStmtQueue, deferredInitStmt{pkg: pkgPath, stmtIdx: stmtIdx})
+	}
+
+	markGlobalReachable := func(sym string) {
+		if sym == "" || reachableGlobals[sym] {
+			return
+		}
+		reachableGlobals[sym] = true
+		if owner, ok := globalOwner[sym]; ok {
+			markPkgReachable(owner)
+		} else if owner := inferPkgOwner(sym, readers); owner != "" {
+			markPkgReachable(owner)
+		}
+		for _, dis := range deferredByGlobal[sym] {
+			activateInitStmt(dis.pkg, dis.stmtIdx)
+		}
+	}
+
 	markPkgReachable = func(pkgPath string) {
 		if pkgPath == "" || rep.ReachablePkgs[pkgPath] {
 			return
@@ -258,9 +795,18 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 			}
 		}
 		if r := readers[pkgPath]; r != nil && r.Pkg != nil && r.Pkg.HasInit {
-			rep.ReachableInits[pkgPath] = true
-			if fid, ok := initFuncByPkg[pkgPath]; ok {
-				enqueueFunc(funcKey{pkg: pkgPath, fid: fid})
+			if classes, ok := initClasses[pkgPath]; ok {
+				eagerAll := pkgPath == "runtime" || pkgPath == "internal/cpu" || asmKeepAll[pkgPath]
+				for i, cls := range classes {
+					if eagerAll || cls != initStmtDeferred {
+						activateInitStmt(pkgPath, i)
+					}
+				}
+			} else {
+				rep.ReachableInits[pkgPath] = true
+				if fid, ok := initFuncByPkg[pkgPath]; ok {
+					visitedFns[funcKey{pkg: pkgPath, fid: fid}] = true
+				}
 			}
 		}
 		// Any package with Plan 9 .s assembly may directly branch/call into
@@ -283,15 +829,6 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 			enqueueFunc(funcKey{pkg: "runtime", fid: r.Pkg.Funcs[i].ID})
 		}
 	}
-	// Helper: for packages with Plan 9 .s files (or directly referenced by .s files),
-	// keep all Go functions in those packages so assembly CALL/JMP targets stay live.
-	asmKeepAll := make(map[string]bool)
-	for pkgPath, deps := range asmRefs {
-		asmKeepAll[pkgPath] = true
-		for _, d := range deps {
-			asmKeepAll[d] = true
-		}
-	}
 	enqueueAllInPkg := func(pkgPath string) {
 		r := readers[pkgPath]
 		if r == nil || r.Pkg == nil {
@@ -300,8 +837,15 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 		for i := range r.Pkg.Funcs {
 			enqueueFunc(funcKey{pkg: pkgPath, fid: r.Pkg.Funcs[i].ID})
 		}
+		// Assembly may also reference any global in this package.
+		for i := range r.Pkg.Globals {
+			g := &r.Pkg.Globals[i]
+			if !g.Extern {
+				markGlobalReachable(r.Pkg.Str(g.Sym))
+			}
+		}
 	}
-	// Seed 3: every package with an impure (side-effecting) init() must run,
+	// Seed 3: every package with an eager impure init() must run,
 	// and every cgo //export bridge (_cgoexp_*) is called externally from C!
 	for pkgPath, r := range readers {
 		if r == nil || r.Pkg == nil {
@@ -384,15 +928,13 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 				markPkgReachable(owner)
 			}
 		case hir.ExprGlobal:
-			if e.ExtSym != 0 {
-				sym := r.Pkg.Str(e.ExtSym)
+			sym := globalExprSym(r, e)
+			if sym != "" {
 				if fk, ok := funcBySym[sym]; ok {
 					markPkgReachable(fk.pkg)
 					enqueueFunc(fk)
-				} else if owner, ok := globalOwner[sym]; ok {
-					markPkgReachable(owner)
-				} else if owner := inferPkgOwner(sym, readers); owner != "" {
-					markPkgReachable(owner)
+				} else {
+					markGlobalReachable(sym)
 				}
 			}
 		case hir.ExprMakeIface:
@@ -449,68 +991,94 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 	}
 
 	asmEnqueued := make(map[string]bool)
-	for len(queue) > 0 {
-		fk := queue[0]
-		queue = queue[1:]
-		if asmKeepAll[fk.pkg] && !asmEnqueued[fk.pkg] {
-			asmEnqueued[fk.pkg] = true
-			enqueueAllInPkg(fk.pkg)
-		}
-		r := readers[fk.pkg]
-		if r == nil || r.Pkg == nil || int(fk.fid) >= len(r.Pkg.Funcs) {
-			continue
-		}
-		fs := &r.Pkg.Funcs[fk.fid]
-		if (fs.Flags & hir.FlagHasBody) == 0 {
-			// Bodyless //go:linkname stub (e.g. net.newUnixFile defined in os,
-			// crypto/internal/fips140hash.sha3Unwrap defined in sha3): follow
-			// through to the real body in funcBySym so it is never pruned!
-			if sym := r.Pkg.Str(fs.Sym); sym != "" {
-				if realFK, ok := funcBySym[sym]; ok && realFK != fk {
-					markPkgReachable(realFK.pkg)
-					enqueueFunc(realFK)
+	drainWork := func() {
+		for len(queue) > 0 || len(initStmtQueue) > 0 {
+			for len(initStmtQueue) > 0 {
+				dis := initStmtQueue[0]
+				initStmtQueue = initStmtQueue[1:]
+				r := readers[dis.pkg]
+				body := initBodyByPkg[dis.pkg]
+				if r == nil || body == nil || dis.stmtIdx >= len(body.Stmts) {
+					continue
 				}
+				st := &body.Stmts[dis.stmtIdx]
+				scanExpr(dis.pkg, r, &st.Target)
+				scanExpr(dis.pkg, r, &st.Expr)
+				scanExpr(dis.pkg, r, &st.Cond)
+				scanStmts(dis.pkg, r, st.Body)
+				scanStmts(dis.pkg, r, st.ElseBody)
+				scanStmts(dis.pkg, r, st.Post)
 			}
-			continue
-		}
-		body, err := r.DecodeBody(fk.fid)
-		if err != nil || body == nil {
-			continue
-		}
-		scanStmts(fk.pkg, r, body.Stmts)
-	}
-	// Ensure any reachable package with Plan 9 .s assembly has all its Go functions scanned.
-	for pkgPath := range rep.ReachablePkgs {
-		if asmKeepAll[pkgPath] && !asmEnqueued[pkgPath] {
-			asmEnqueued[pkgPath] = true
-			enqueueAllInPkg(pkgPath)
-		}
-	}
-	for len(queue) > 0 {
-		fk := queue[0]
-		queue = queue[1:]
-		r := readers[fk.pkg]
-		if r == nil || r.Pkg == nil || int(fk.fid) >= len(r.Pkg.Funcs) {
-			continue
-		}
-		fs := &r.Pkg.Funcs[fk.fid]
-		if (fs.Flags & hir.FlagHasBody) == 0 {
-			// Bodyless //go:linkname stub (e.g. net.newUnixFile defined in os,
-			// crypto/internal/fips140hash.sha3Unwrap defined in sha3): follow
-			// through to the real body in funcBySym so it is never pruned!
-			if sym := r.Pkg.Str(fs.Sym); sym != "" {
-				if realFK, ok := funcBySym[sym]; ok && realFK != fk {
-					markPkgReachable(realFK.pkg)
-					enqueueFunc(realFK)
+			if len(queue) == 0 {
+				break
+			}
+			fk := queue[0]
+			queue = queue[1:]
+			if asmKeepAll[fk.pkg] && !asmEnqueued[fk.pkg] {
+				asmEnqueued[fk.pkg] = true
+				enqueueAllInPkg(fk.pkg)
+			}
+			r := readers[fk.pkg]
+			if r == nil || r.Pkg == nil || int(fk.fid) >= len(r.Pkg.Funcs) {
+				continue
+			}
+			fs := &r.Pkg.Funcs[fk.fid]
+			if (fs.Flags & hir.FlagHasBody) == 0 {
+				// Bodyless //go:linkname stub (e.g. net.newUnixFile defined in os,
+				// crypto/internal/fips140hash.sha3Unwrap defined in sha3): follow
+				// through to the real body in funcBySym so it is never pruned!
+				if sym := r.Pkg.Str(fs.Sym); sym != "" {
+					if realFK, ok := funcBySym[sym]; ok && realFK != fk {
+						markPkgReachable(realFK.pkg)
+						enqueueFunc(realFK)
+					}
 				}
+				continue
 			}
+			body, err := r.DecodeBody(fk.fid)
+			if err != nil || body == nil {
+				continue
+			}
+			scanStmts(fk.pkg, r, body.Stmts)
+		}
+	}
+
+	drainWork()
+	// Ensure any reachable package with Plan 9 .s assembly has all its Go functions scanned
+	// to a fixed point (in case scanning an asm package marks another asm package reachable).
+	for {
+		added := false
+		for pkgPath := range rep.ReachablePkgs {
+			if asmKeepAll[pkgPath] && !asmEnqueued[pkgPath] {
+				asmEnqueued[pkgPath] = true
+				enqueueAllInPkg(pkgPath)
+				added = true
+			}
+		}
+		if !added {
+			break
+		}
+		drainWork()
+	}
+
+	// Record pruned top-level init statements for each reachable package whose
+	// pkg.init is still alive (partial pruning).
+	for pkgPath, live := range initStmtLive {
+		if !rep.ReachableInits[pkgPath] {
 			continue
 		}
-		body, err := r.DecodeBody(fk.fid)
-		if err != nil || body == nil {
-			continue
+		var pruned map[int]bool
+		for i, isLive := range live {
+			if !isLive {
+				if pruned == nil {
+					pruned = make(map[int]bool)
+				}
+				pruned[i] = true
+			}
 		}
-		scanStmts(fk.pkg, r, body.Stmts)
+		if len(pruned) > 0 {
+			rep.PrunedInitStmts[pkgPath] = pruned
+		}
 	}
 
 	for fk := range visitedFns {
