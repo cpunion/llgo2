@@ -14,11 +14,40 @@ type rtSliceHdr struct {
 	Cap  int
 }
 
+// ADR-08 Trap 3: Exact typed mirror of Go 1.27 internal/abi.*Type structs.
+// Using typed Go structs (instead of hardcoded 56/64 byte offsets) guarantees
+// automatic layout parity both before and after Option 2 (1-word *funcval -> 48B abi.Type).
+type rtAbiType struct {
+	Size_       uintptr
+	PtrBytes    uintptr
+	Hash        uint32
+	TFlag       uint8
+	Align_      uint8
+	FieldAlign_ uint8
+	Kind_       uint8
+	Equal       func(unsafe.Pointer, unsafe.Pointer) bool
+	GCData      *byte
+	Str         int32
+	PtrToThis   int32
+}
+
+type rtAbiInterfaceType struct {
+	rtAbiType
+	PkgPath *byte
+	Methods []rtImethod
+}
+
+type rtAbiMapType struct {
+	rtAbiType
+	Key  unsafe.Pointer
+	Elem unsafe.Pointer
+}
+
 func rtTypeSize(t unsafe.Pointer) int64 {
 	if t == nil {
 		return 8
 	}
-	sz := *(*int64)(t)
+	sz := int64((*rtAbiType)(t).Size_)
 	if sz <= 0 {
 		return 0
 	}
@@ -110,28 +139,31 @@ func rtIfaceE2IImpl(t unsafe.Pointer, src any, dst unsafe.Pointer) {
 		*(*[2]unsafe.Pointer)(dst) = srcPair
 		return
 	}
-	// abi.InterfaceType.Methods slice header sits at byte offset 64 (after Type:56 + PkgPath:8).
-	mhdr := *(*rtSliceHdr)(unsafe.Add(t, 64))
-	if mhdr.Len <= 0 || mhdr.Data == nil {
+	it := (*rtAbiInterfaceType)(t)
+	if len(it.Methods) == 0 {
 		*(*[2]unsafe.Pointer)(dst) = srcPair
 		return
 	}
 	// Build a runtime vtable [rtype, fn0, fn1, ...] from src's llgo2_rtype_meta.
 	meta := (*rtRTypeMeta)(unsafe.Add(srcPair[0], -48))
-	vtab := make([]unsafe.Pointer, 1+mhdr.Len)
+	vtab := make([]unsafe.Pointer, 1+len(it.Methods))
 	vtab[0] = srcPair[0]
+	ifacePkg := rtDecodeAbiName(unsafe.Pointer(it.PkgPath))
 	if meta.Magic == 0x4C4C474F32525459 && meta.Methods != nil && meta.NumMethods > 0 {
-		ims := unsafe.Slice((*rtImethod)(mhdr.Data), mhdr.Len)
 		rms := unsafe.Slice((*rtRMethod)(meta.Methods), meta.NumMethods)
-		for i := 0; i < mhdr.Len; i++ {
-			np := rtReflectResolveOff(t, ims[i].Name)
+		for i, im := range it.Methods {
+			np := rtReflectResolveOff(t, im.Name)
 			mname := rtDecodeAbiName(np)
+			wantName := mname
+			if len(mname) > 0 && !(mname[0] >= 'A' && mname[0] <= 'Z') && ifacePkg != "" {
+				wantName = ifacePkg + "." + mname
+			}
 			for j := int64(0); j < meta.NumMethods; j++ {
 				if rms[j].Name == nil || rms[j].NameLen <= 0 {
 					continue
 				}
 				rmFull := unsafe.String(rms[j].Name, rms[j].NameLen)
-				// Match either plain method name or canonical "Name(params)(results)" key.
+				// Match canonical "Name(params)(results)" or "pkg.name(params)(results)" key.
 				rmBase := rmFull
 				for k := 0; k < len(rmFull); k++ {
 					if rmFull[k] == '(' {
@@ -139,7 +171,7 @@ func rtIfaceE2IImpl(t unsafe.Pointer, src any, dst unsafe.Pointer) {
 						break
 					}
 				}
-				if rmBase == mname {
+				if rmBase == wantName || (ifacePkg == "" && rmBase == mname) {
 					vtab[1+i] = rms[j].Fn
 					break
 				}
@@ -335,8 +367,7 @@ func rtTypeKind(t unsafe.Pointer) uint8 {
 	if t == nil {
 		return 0
 	}
-	// abi.Type.Kind_ is at byte offset 23 (Size_:8, PtrBytes:8, Hash:4, TFlag:1, Align_:1, FieldAlign_:1).
-	return *(*uint8)(unsafe.Add(t, 23)) & 0x1f
+	return (*rtAbiType)(t).Kind_ & 0x1f
 }
 
 func rtMapKeyKind(keyT unsafe.Pointer) int64 {
@@ -364,19 +395,17 @@ func rtLoadScalarKey(keyT, key unsafe.Pointer) int64 {
 
 //go:linkname reflectMakemap reflect.makemap
 func reflectMakemap(t unsafe.Pointer, cap int) unsafe.Pointer {
-	// abi.MapType has Key at off 56, Elem at off 64.
-	keyT := *(*unsafe.Pointer)(unsafe.Add(t, 56))
-	elemT := *(*unsafe.Pointer)(unsafe.Add(t, 64))
-	valSz := rtTypeSize(elemT)
+	mt := (*rtAbiMapType)(t)
+	valSz := rtTypeSize(mt.Elem)
 	if valSz <= 0 {
 		valSz = 8
 	}
-	return rtMapMake(rtMapKeyKind(keyT), valSz)
+	return rtMapMake(rtMapKeyKind(mt.Key), valSz)
 }
 
 //go:linkname reflectMapaccess reflect.mapaccess
 func reflectMapaccess(t, m, key unsafe.Pointer) unsafe.Pointer {
-	keyT := *(*unsafe.Pointer)(unsafe.Add(t, 56))
+	keyT := (*rtAbiMapType)(t).Key
 	if rtTypeKind(keyT) == 24 { // abi.String
 		s := *(*string)(key)
 		return rtMapGetStr(m, unsafe.StringData(s), int64(len(s)))
@@ -394,8 +423,9 @@ func reflectMapaccessFaststr(t, m unsafe.Pointer, key string) unsafe.Pointer {
 
 //go:linkname reflectMapassign0 reflect.mapassign0
 func reflectMapassign0(t, m, key, val unsafe.Pointer) {
-	keyT := *(*unsafe.Pointer)(unsafe.Add(t, 56))
-	elemT := *(*unsafe.Pointer)(unsafe.Add(t, 64))
+	mt := (*rtAbiMapType)(t)
+	keyT := mt.Key
+	elemT := mt.Elem
 	var slot unsafe.Pointer
 	if rtTypeKind(keyT) == 24 {
 		s := *(*string)(key)
@@ -412,7 +442,7 @@ func reflectMapassign0(t, m, key, val unsafe.Pointer) {
 
 //go:linkname reflectMapassignFaststr0 reflect.mapassign_faststr0
 func reflectMapassignFaststr0(t, m unsafe.Pointer, key string, val unsafe.Pointer) {
-	elemT := *(*unsafe.Pointer)(unsafe.Add(t, 64))
+	elemT := (*rtAbiMapType)(t).Elem
 	slot := rtMapSetStr(m, unsafe.StringData(key), int64(len(key)))
 	if slot != nil {
 		rtMemmove(slot, val, rtTypeSize(elemT), false)
@@ -421,7 +451,7 @@ func reflectMapassignFaststr0(t, m unsafe.Pointer, key string, val unsafe.Pointe
 
 //go:linkname reflectMapdelete reflect.mapdelete
 func reflectMapdelete(t, m, key unsafe.Pointer) {
-	keyT := *(*unsafe.Pointer)(unsafe.Add(t, 56))
+	keyT := (*rtAbiMapType)(t).Key
 	if rtTypeKind(keyT) == 24 {
 		s := *(*string)(key)
 		rtMapDelStr(m, unsafe.StringData(s), int64(len(s)))

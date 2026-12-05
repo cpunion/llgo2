@@ -109,11 +109,136 @@ void decode_rtti_and_vtables(llgo2_session* sess,
             case TypeArray: return "[" + std::to_string(td.length) + "]" + typeDisplayName(td.elem, depth + 1);
             case TypeMap: return "map[" + typeDisplayName(static_cast<uint32_t>(td.length), depth + 1) + "]" + typeDisplayName(td.elem, depth + 1);
             case TypeChan: return "chan " + typeDisplayName(td.elem, depth + 1);
-            case TypeInterface: return td.fields.empty() ? "interface {}" : "interface { ... }";
-            case TypeStruct: return "struct { ... }";
-            case TypeSignature: return "func(...)";
+            case TypeInterface: {
+                if (td.fields.empty()) return "interface {}";
+                std::string s = "interface { ";
+                for (size_t i = 0; i < td.fields.size(); i++) {
+                    if (i > 0) s += "; ";
+                    s += td.fields[i].name;
+                }
+                return s + " }";
+            }
+            case TypeStruct: {
+                if (td.fields.empty()) return "struct {}";
+                std::string s = "struct { ";
+                for (size_t i = 0; i < td.fields.size(); i++) {
+                    if (i > 0) s += "; ";
+                    if (!td.fields[i].embedded && !td.fields[i].name.empty()) {
+                        s += td.fields[i].name + " ";
+                    }
+                    s += typeDisplayName(td.fields[i].type, depth + 1);
+                    if (!td.fields[i].tag.empty()) {
+                        s += " `" + td.fields[i].tag + "`";
+                    }
+                }
+                return s + " }";
+            }
+            case TypeSignature: {
+                std::string ps, rs;
+                size_t rc = 0;
+                for (const auto& fd : td.fields) {
+                    std::string ft = typeDisplayName(fd.type, depth + 1);
+                    if (fd.offset == 0) {
+                        if (!ps.empty()) ps += ", ";
+                        ps += ft;
+                    } else {
+                        if (!rs.empty()) rs += ", ";
+                        rs += ft;
+                        rc++;
+                    }
+                }
+                std::string s = "func(" + ps + ")";
+                if (rc == 1) s += " " + rs;
+                else if (rc > 1) s += " (" + rs + ")";
+                return s;
+            }
             default: return "";
         }
+    };
+
+    // ADR-08 Trap 2: Full canonical structural identity key for LinkOnceODR RTTI
+    // deduplication. Eliminates collisions among distinct anonymous structs, funcs,
+    // interfaces, and instantiated generic types.
+    std::function<std::string(uint32_t, int)> typeCanonicalKey;
+    typeCanonicalKey = [&](uint32_t tid, int depth) -> std::string {
+        if (tid == 0 || tid >= ul.types.size() || depth > 12) return "";
+        const auto& td = ul.types[tid];
+        if (!td.name.empty()) return td.name;
+        switch (td.kind) {
+            case TypeBool: return "bool";
+            case TypeInt: return "int";
+            case TypeInt8: return "int8";
+            case TypeInt16: return "int16";
+            case TypeInt32: return "int32";
+            case TypeInt64: return "int64";
+            case TypeUint: return "uint";
+            case TypeUint8: return "uint8";
+            case TypeUint16: return "uint16";
+            case TypeUint32: return "uint32";
+            case TypeUint64: return "uint64";
+            case TypeUintptr: return "uintptr";
+            case TypeFloat32: return "float32";
+            case TypeFloat64: return "float64";
+            case TypeComplex64: return "complex64";
+            case TypeComplex128: return "complex128";
+            case TypeString: return "string";
+            case TypeUnsafePtr: return "unsafe.Pointer";
+            case TypePointer: return "*" + typeCanonicalKey(td.elem, depth + 1);
+            case TypeSlice: return "[]" + typeCanonicalKey(td.elem, depth + 1);
+            case TypeArray: return "[" + std::to_string(td.length) + "]" + typeCanonicalKey(td.elem, depth + 1);
+            case TypeMap: return "map[" + typeCanonicalKey(static_cast<uint32_t>(td.length), depth + 1) + "]" + typeCanonicalKey(td.elem, depth + 1);
+            case TypeChan: return "chan(" + typeCanonicalKey(td.elem, depth + 1) + ")";
+            case TypeInterface: {
+                if (td.fields.empty()) return "interface{}";
+                std::string s = "interface{";
+                for (size_t i = 0; i < td.fields.size(); i++) {
+                    if (i > 0) s += ";";
+                    s += td.fields[i].name + ":" + typeCanonicalKey(td.fields[i].type, depth + 1);
+                }
+                return s + "}";
+            }
+            case TypeStruct: {
+                if (td.fields.empty()) return "struct{}";
+                std::string s = "struct{";
+                for (size_t i = 0; i < td.fields.size(); i++) {
+                    if (i > 0) s += ";";
+                    s += td.fields[i].name;
+                    if (td.fields[i].embedded) s += "@E";
+                    s += ":" + typeCanonicalKey(td.fields[i].type, depth + 1);
+                    if (!td.fields[i].tag.empty()) s += "`" + td.fields[i].tag + "`";
+                }
+                return s + "}";
+            }
+            case TypeSignature: {
+                std::string ps, rs;
+                for (const auto& fd : td.fields) {
+                    std::string ft = typeCanonicalKey(fd.type, depth + 1);
+                    if (fd.offset == 0) {
+                        if (!ps.empty()) ps += ";";
+                        ps += ft;
+                    } else {
+                        if (!rs.empty()) rs += ";";
+                        rs += ft;
+                    }
+                }
+                return "func(" + ps + ")(" + rs + ")";
+            }
+            default: return "";
+        }
+    };
+
+    auto makeCanonRTypeSym = [&](const std::string& key) -> std::string {
+        if (key.size() <= 96 && key.find('`') == std::string::npos && key.find('\n') == std::string::npos) {
+            return "__llgo2_rt." + key;
+        }
+        // Hash long or tag-rich structural keys into a compact collision-free LinkOnceODR symbol.
+        uint64_t h1 = fnv1a64(key);
+        uint64_t h2 = fnv1a64(key + "#llgo2");
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "__llgo2_rt.k.%016llx%016llx",
+                      static_cast<unsigned long long>(h1),
+                      static_cast<unsigned long long>(h2));
+        return std::string(buf);
     };
 
     auto shortPkgDisplayName = [](const std::string& full) -> std::string {
@@ -166,11 +291,11 @@ void decode_rtti_and_vtables(llgo2_session* sess,
         dvt.concrete_sym = r.str();
         dvt.concrete_tid = r.u32();
         dvt.type_hash = static_cast<uint64_t>(r.i64());
-        std::string dvtDisp = (dvt.concrete_tid < ul.types.size()) ? typeDisplayName(dvt.concrete_tid, 0) : "";
+        std::string dvtCanon = (dvt.concrete_tid < ul.types.size()) ? typeCanonicalKey(dvt.concrete_tid, 0) : "";
         if (dvt.type_hash != 0 && !dvt.concrete_sym.empty()) {
             vtableHashByTid[dvt.concrete_tid] = {dvt.concrete_sym, dvt.type_hash};
-            if (!dvtDisp.empty()) {
-                vtableHashByCanon[dvtDisp] = {dvt.concrete_sym, dvt.type_hash};
+            if (!dvtCanon.empty()) {
+                vtableHashByCanon[dvtCanon] = {dvt.concrete_sym, dvt.type_hash};
             }
         }
         uint32_t nm = r.u32();
@@ -216,8 +341,8 @@ void decode_rtti_and_vtables(llgo2_session* sess,
             if (!cur.first || dvt.numMethods > cur.second) {
                 cur = {dvt.methodsGVPtr, dvt.numMethods};
             }
-            if (!dvtDisp.empty()) {
-                auto& curC = vtableMethodsByCanon[dvtDisp];
+            if (!dvtCanon.empty()) {
+                auto& curC = vtableMethodsByCanon[dvtCanon];
                 if (!curC.first || dvt.numMethods > curC.second) {
                     curC = {dvt.methodsGVPtr, dvt.numMethods};
                 }
@@ -242,12 +367,13 @@ void decode_rtti_and_vtables(llgo2_session* sess,
             }
         }
         std::string dispName = (tid < ul.types.size()) ? typeDisplayName(tid, 0) : "";
+        std::string canonKey = (tid < ul.types.size()) ? typeCanonicalKey(tid, 0) : "";
         if ((!methodsPtr || numMethods == 0) && tid < ul.types.size()) {
             if (auto it = vtableMethodsByTid.find(tid); it != vtableMethodsByTid.end()) {
                 methodsPtr = it->second.first;
                 numMethods = it->second.second;
-            } else if (!dispName.empty()) {
-                if (auto it2 = vtableMethodsByCanon.find(dispName); it2 != vtableMethodsByCanon.end()) {
+            } else if (!canonKey.empty()) {
+                if (auto it2 = vtableMethodsByCanon.find(canonKey); it2 != vtableMethodsByCanon.end()) {
                     methodsPtr = it2->second.first;
                     numMethods = it2->second.second;
                 }
@@ -259,8 +385,8 @@ void decode_rtti_and_vtables(llgo2_session* sess,
             if (auto it = vtableHashByTid.find(tid); it != vtableHashByTid.end()) {
                 effOverrideSym = it->second.first;
                 effOverrideHash = it->second.second;
-            } else if (!dispName.empty()) {
-                if (auto it2 = vtableHashByCanon.find(dispName); it2 != vtableHashByCanon.end()) {
+            } else if (!canonKey.empty()) {
+                if (auto it2 = vtableHashByCanon.find(canonKey); it2 != vtableHashByCanon.end()) {
                     effOverrideSym = it2->second.first;
                     effOverrideHash = it2->second.second;
                 }
@@ -281,11 +407,9 @@ void decode_rtti_and_vtables(llgo2_session* sess,
                               hirKind == TypeChan || hirKind == TypeUnsafePtr);
 
         if (dispName.empty()) dispName = effOverrideSym;
-        bool isCanonical = !dispName.empty() &&
-                           dispName.find("#$") == std::string::npos &&
-                           dispName.find("...") == std::string::npos &&
-                           dispName.find("func(") == std::string::npos;
-        std::string canonSym = isCanonical ? ("__llgo2_rt." + dispName) : "";
+        if (canonKey.empty()) canonKey = effOverrideSym;
+        bool isCanonical = !canonKey.empty() && canonKey.find("#$") == std::string::npos;
+        std::string canonSym = isCanonical ? makeCanonRTypeSym(canonKey) : "";
         if (isCanonical) {
             if (auto it = rtypeCacheByCanonSym.find(canonSym); it != rtypeCacheByCanonSym.end()) {
                 if (tid < ul.types.size()) rtypeCacheByTid[tid] = it->second;
@@ -297,8 +421,8 @@ void decode_rtti_and_vtables(llgo2_session* sess,
         std::string gvTag = std::to_string(mySeq);
 
         std::string cleanDispName = stripLocalTags(dispName);
-        std::string rawSym = effOverrideSym.empty() ? cleanDispName : stripLocalTags(effOverrideSym);
-        uint64_t hash64 = effOverrideHash != 0 ? effOverrideHash : fnv1a64(rawSym);
+        std::string rawSym = effOverrideSym.empty() ? stripLocalTags(canonKey) : stripLocalTags(effOverrideSym);
+        uint64_t hash64 = effOverrideHash != 0 ? effOverrideHash : fnv1a64(canonKey.empty() ? rawSym : canonKey);
         std::string abiDisplay = shortPkgDisplayName(cleanDispName);
 
         bool isBasicNamed = (hirKind >= TypeBool && hirKind <= TypeUnsafePtr) ||

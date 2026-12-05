@@ -602,6 +602,9 @@ func (b *builder) internType(t types2.Type) TypeID {
 					if p == nil {
 						return ""
 					}
+					if p.Path() != "" {
+						return p.Path()
+					}
 					return p.Name()
 				})
 			}

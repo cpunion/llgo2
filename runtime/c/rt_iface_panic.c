@@ -104,6 +104,55 @@ bool __llgo2_iface_eq(void* va, void* da, void* vb, void* db, int64_t a_empty, i
     return false;
 }
 
+// ADR-08 Trap 4: Hashed (srcRType, dstMethodKeys) -> *vtable itab cache for
+// O(1) zero-allocation repeated dynamic interface assertions & conversions.
+typedef struct {
+    const llgo2_rtype* rt;
+    uint64_t           req_hash;
+    int64_t            num_req;
+    const char**       req_names; // exact static array pointer (or NULL for dynamic)
+    void**             vtable;    // cached immutable vtable (NULL = negative cache)
+    uint8_t            valid;
+} llgo2_itab_entry;
+
+static llgo2_itab_entry* g_itab_cache = NULL;
+static size_t            g_itab_cap = 0;
+static size_t            g_itab_len = 0;
+static llgo2_fast_mutex  g_itab_mu = {0};
+
+static inline uint64_t itab_hash_req(const llgo2_rtype* rt, const char** req_names, const int64_t* req_lens, int64_t num_req) {
+    uint64_t h = ((uint64_t)(uintptr_t)rt) * 0x9e3779b97f4a7c15ULL;
+    h ^= (uint64_t)num_req * 0xbf58476d1ce4e5b9ULL;
+    for (int64_t i = 0; i < num_req; i++) {
+        uint64_t mh = 14695981039346656037ULL;
+        const unsigned char* p = (const unsigned char*)req_names[i];
+        for (int64_t k = 0; k < req_lens[i]; k++) {
+            mh ^= p[k];
+            mh *= 1099511628211ULL;
+        }
+        h = (h * 1099511628211ULL) ^ mh;
+    }
+    h ^= h >> 33;
+    return h;
+}
+
+static void itab_cache_grow_locked(void) {
+    size_t ncap = g_itab_cap == 0 ? 128 : (g_itab_cap * 2);
+    llgo2_itab_entry* nt = (llgo2_itab_entry*)calloc(ncap, sizeof(llgo2_itab_entry));
+    if (!nt) return;
+    size_t mask = ncap - 1;
+    for (size_t i = 0; i < g_itab_cap; i++) {
+        if (g_itab_cache[i].valid) {
+            size_t idx = (size_t)g_itab_cache[i].req_hash & mask;
+            while (nt[idx].valid) idx = (idx + 1) & mask;
+            nt[idx] = g_itab_cache[i];
+        }
+    }
+    free(g_itab_cache);
+    g_itab_cache = nt;
+    g_itab_cap = ncap;
+}
+
 bool __llgo2_iface_assert(const llgo2_rtype* rt, void* data, const char** req_names, const int64_t* req_lens, int64_t num_req, llgo2_iface* out) {
     if (!rt) return false;
     if (num_req == 0) {
@@ -113,6 +162,31 @@ bool __llgo2_iface_assert(const llgo2_rtype* rt, void* data, const char** req_na
     }
     const llgo2_rtype_meta* meta = rtype_get_meta(rt);
     if (!meta) return false;
+
+    uint64_t h = itab_hash_req(rt, req_names, req_lens, num_req);
+
+    // Fast path: O(1) lookup in hashed itab cache (zero heap allocations).
+    llgo2_fast_lock(&g_itab_mu);
+    if (g_itab_cap > 0) {
+        size_t mask = g_itab_cap - 1;
+        size_t idx = (size_t)h & mask;
+        for (size_t probe = 0; probe < g_itab_cap; probe++) {
+            llgo2_itab_entry* e = &g_itab_cache[idx];
+            if (!e->valid) break;
+            if (e->rt == rt && e->req_hash == h && e->num_req == num_req && e->req_names == req_names) {
+                void** cached = e->vtable;
+                llgo2_fast_unlock(&g_itab_mu);
+                if (!cached) return false;
+                out->vtable = cached;
+                out->data = data;
+                return true;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+    llgo2_fast_unlock(&g_itab_mu);
+
+    // Miss: match full canonical method keys (including unexported pkgPath + signature).
     void** vt = (void**)calloc((size_t)(num_req + 1), sizeof(void*));
     vt[0] = (void*)rt;
     for (int64_t i = 0; i < num_req; i++) {
@@ -130,6 +204,43 @@ bool __llgo2_iface_assert(const llgo2_rtype* rt, void* data, const char** req_na
         }
         vt[i + 1] = found;
     }
+
+    // Store immutable vtable in itab cache (permanent for program lifetime).
+    llgo2_fast_lock(&g_itab_mu);
+    if ((g_itab_len + 1) * 2 >= g_itab_cap) {
+        itab_cache_grow_locked();
+    }
+    if (g_itab_cap > 0) {
+        size_t mask = g_itab_cap - 1;
+        size_t idx = (size_t)h & mask;
+        bool inserted = false;
+        for (size_t probe = 0; probe < g_itab_cap; probe++) {
+            llgo2_itab_entry* e = &g_itab_cache[idx];
+            if (!e->valid) {
+                e->rt = rt;
+                e->req_hash = h;
+                e->num_req = num_req;
+                e->req_names = req_names;
+                e->vtable = vt;
+                e->valid = 1;
+                g_itab_len++;
+                inserted = true;
+                break;
+            }
+            if (e->rt == rt && e->req_hash == h && e->num_req == num_req && e->req_names == req_names) {
+                void** existing = e->vtable;
+                llgo2_fast_unlock(&g_itab_mu);
+                free(vt);
+                out->vtable = existing;
+                out->data = data;
+                return true;
+            }
+            idx = (idx + 1) & mask;
+        }
+        (void)inserted;
+    }
+    llgo2_fast_unlock(&g_itab_mu);
+
     out->vtable = vt;
     out->data = data;
     return true;

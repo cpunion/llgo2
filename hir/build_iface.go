@@ -72,22 +72,42 @@ func (b *builder) internPointerTo(elem TypeID) TypeID {
 	return id
 }
 
+func formatNamedSym(named *types2.Named, defaultPkg string) string {
+	obj := named.Obj()
+	if obj == nil {
+		return named.String()
+	}
+	pp := defaultPkg
+	if obj.Pkg() != nil && obj.Pkg().Path() != "" {
+		pp = obj.Pkg().Path()
+	}
+	name := obj.Name()
+	if pp != "" {
+		name = pp + "." + name
+	}
+	if ta := named.TypeArgs(); ta != nil && ta.Len() > 0 {
+		parts := make([]string, ta.Len())
+		for i := 0; i < ta.Len(); i++ {
+			parts[i] = canonicalTypeKey(ta.At(i))
+		}
+		name += "[" + strings.Join(parts, ";") + "]"
+	}
+	if obj.Pkg() != nil && obj.Parent() != obj.Pkg().Scope() {
+		pos := obj.Pos()
+		name = fmt.Sprintf("%s#$%d_%d", name, pos.Line(), pos.Col())
+	}
+	return name
+}
+
 func concreteTypeSym(t types2.Type, defaultPkg string) string {
 	t = types2.Unalias(t)
 	if ptr, ok := t.(*types2.Pointer); ok {
 		if named, ok := types2.Unalias(ptr.Elem()).(*types2.Named); ok && named.Obj() != nil {
-			pp := defaultPkg
-			if named.Obj().Pkg() != nil && named.Obj().Pkg().Path() != "" {
-				pp = named.Obj().Pkg().Path()
-			}
-			return fmt.Sprintf("*%s.%s", pp, named.Obj().Name())
+			return "*" + formatNamedSym(named, defaultPkg)
 		}
 	}
 	if named, ok := t.(*types2.Named); ok && named.Obj() != nil {
-		if named.Obj().Pkg() == nil || named.Obj().Pkg().Path() == "" {
-			return named.Obj().Name()
-		}
-		return fmt.Sprintf("%s.%s", named.Obj().Pkg().Path(), named.Obj().Name())
+		return formatNamedSym(named, defaultPkg)
 	}
 	// Basic, slice, array, map, chan, struct, and pointer-to-basic types have
 	// package-independent canonical names so LinkOnceODR rtypes share identical hashes.
@@ -353,18 +373,29 @@ func canonicalTypeKey(t types2.Type) string {
 		if tt.Obj() == nil {
 			return tt.String()
 		}
-		name := tt.Obj().Name()
-		if tt.Obj().Pkg() != nil && tt.Obj().Pkg().Path() != "" {
-			name = tt.Obj().Pkg().Path() + "." + name
+		return formatNamedSym(tt, "")
+	case *types2.Struct:
+		if tt.NumFields() == 0 {
+			return "struct{}"
 		}
-		if ta := tt.TypeArgs(); ta != nil && ta.Len() > 0 {
-			var parts []string
-			for i := 0; i < ta.Len(); i++ {
-				parts = append(parts, canonicalTypeKey(ta.At(i)))
+		parts := make([]string, tt.NumFields())
+		for i := 0; i < tt.NumFields(); i++ {
+			f := tt.Field(i)
+			fn := f.Name()
+			if !f.Exported() && f.Pkg() != nil && f.Pkg().Path() != "" {
+				fn = f.Pkg().Path() + "." + fn
 			}
-			name += "[" + strings.Join(parts, ";") + "]"
+			emb := ""
+			if f.Embedded() {
+				emb = "@E"
+			}
+			tag := tt.Tag(i)
+			if tag != "" {
+				tag = "`" + strings.ReplaceAll(tag, ",", ";") + "`"
+			}
+			parts[i] = fn + emb + ":" + canonicalTypeKey(f.Type()) + tag
 		}
-		return name
+		return "struct{" + strings.Join(parts, ";") + "}"
 	case *types2.Pointer:
 		return "*" + canonicalTypeKey(tt.Elem())
 	case *types2.Slice:
