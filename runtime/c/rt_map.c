@@ -81,17 +81,6 @@ static inline char* map_arena_strdup(llgo2_map* m, const char* kptr, int64_t kle
     return copy;
 }
 
-static inline uint64_t llgo2_wymix(uint64_t a, uint64_t b) {
-#if defined(__SIZEOF_INT128__)
-    __uint128_t r = (__uint128_t)a * (__uint128_t)b;
-    return (uint64_t)r ^ (uint64_t)(r >> 64);
-#else
-    uint64_t x = a ^ b;
-    x *= 0xbf58476d1ce4e5b9ULL;
-    return x ^ (x >> 31);
-#endif
-}
-
 static inline uint64_t hash_i64(int64_t k) {
     return llgo2_wymix((uint64_t)k ^ 0xa0761d6478bd642fULL, 0xe7037ed1a0b428dbULL);
 }
@@ -659,7 +648,8 @@ bool __llgo2_map_iter_next_str(void* itp, llgo2_string* out_key, void* out_val, 
     return false;
 }
 
-static void llgo2_map_gc_scan(llgo2_map* m, void* wl_ptr, void (*mark_fn)(void*, void*)) {
+LLGO2_RT_DEF void llgo2_map_gc_scan(void* raw_m, void* wl_ptr, void (*mark_fn)(void*, void*)) {
+    llgo2_map* m = (llgo2_map*)raw_m;
     if (!m || !m->ctrl || m->cap <= 0 || m->len <= 0) return;
     int64_t cap = m->cap;
     int64_t vsz = m->val_size;
@@ -698,7 +688,8 @@ static void llgo2_map_gc_scan(llgo2_map* m, void* wl_ptr, void (*mark_fn)(void*,
     }
 }
 
-static void llgo2_map_free_contents(llgo2_map* m) {
+LLGO2_RT_DEF void llgo2_map_free_contents(void* raw_m) {
+    llgo2_map* m = (llgo2_map*)raw_m;
     if (!m) return;
     free(m->ctrl);
     free(m->ikeys);

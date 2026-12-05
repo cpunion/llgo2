@@ -1,78 +1,7 @@
-// --- Unified RTTI (Go 1.27 internal/abi.*Type + 48-byte llgo2_rtype_meta prefix) ---
-
-#define LLGO2_RTYPE_MAGIC 0x4C4C474F32525459ULL
-
-typedef struct {
-    const char* name;
-    int64_t     name_len;
-    void*       fn;
-    void*       tfn;
-} llgo2_rmethod;
-
-typedef struct {
-    uint64_t             magic;
-    int64_t              hash;
-    const char*          name;
-    int64_t              name_len;
-    const llgo2_rmethod* methods;
-    int64_t              num_methods;
-} llgo2_rtype_meta;
-
-typedef struct llgo2_rtype {
-    int64_t  size;        // 0:  abi.Type.Size_
-    int64_t  ptrdata;     // 8:  abi.Type.PtrBytes
-    uint32_t hash32;      // 16: abi.Type.Hash
-    uint8_t  tflag;       // 20: abi.Type.TFlag
-    uint8_t  align;       // 21: abi.Type.Align_
-    uint8_t  field_align; // 22: abi.Type.FieldAlign_
-    uint8_t  kind;        // 23: abi.Type.Kind_ (low 5 bits = Go abi.Kind)
-    void*    eq_fv;       // 24: abi.Type.Equal (*funcval, 1 word)
-    void*    gcdata;      // 32: abi.Type.GCData
-    int32_t  str_off;     // 40: abi.Type.Str
-    int32_t  ptr_to_this; // 44: abi.Type.PtrToThis
-} llgo2_rtype;
-
-typedef struct {
-    int32_t  pkg_path;
-    uint16_t mcount;
-    uint16_t xcount;
-    uint32_t moff;
-    uint32_t pad;
-} llgo2_abi_uncommon;
-
-typedef struct {
-    int32_t name;
-    int32_t mtyp;
-    int32_t ifn;
-    int32_t tfn;
-} llgo2_abi_method;
+// --- Unified RTTI helpers (typedefs in rt_core.h) ---
 
 extern int32_t __llgo2_reflect_add_off(void* ptr);
 extern void* __llgo2_reflect_resolve_off(void* base, int32_t off);
-
-static inline const llgo2_rtype_meta* rtype_get_meta(const llgo2_rtype* rt) {
-    if (!rt) return NULL;
-    const llgo2_rtype_meta* m = ((const llgo2_rtype_meta*)rt) - 1;
-    if (m->magic != LLGO2_RTYPE_MAGIC) return NULL;
-    return m;
-}
-
-static inline llgo2_abi_uncommon* rtype_get_uncommon(llgo2_rtype* rt) {
-    if (!rt || (rt->tflag & 1u) == 0) return NULL;
-    size_t off = 48;
-    switch (rt->kind & 0x1Fu) {
-        case 17: off = 72; break;  // Array
-        case 18: off = 64; break;  // Chan
-        case 19: off = 56; break;  // Func
-        case 20: off = 80; break;  // Interface
-        case 21: off = 136; break; // Map
-        case 22: off = 56; break;  // Pointer
-        case 23: off = 56; break;  // Slice
-        case 25: off = 80; break;  // Struct
-        default: off = 48; break;
-    }
-    return (llgo2_abi_uncommon*)((uint8_t*)rt + off);
-}
 
 static const char* rtype_decode_abi_name(const uint8_t* p, size_t* out_len) {
     if (!p) { *out_len = 0; return NULL; }
@@ -148,11 +77,6 @@ void __llgo2_rtype_set_methods_batch(const void* const* pairs, const uint16_t* c
         __llgo2_rtype_set_methods((void*)pairs[2 * i], (const llgo2_rmethod*)pairs[2 * i + 1], (int64_t)counts[i]);
     }
 }
-
-typedef struct {
-    void* vtable;
-    void* data;
-} llgo2_iface;
 
 bool LLGO2_SWIFTCALL __llgo2_type_equal_sized_fv(void* LLGO2_SWIFTSELF fv, const void* a, const void* b) {
     int64_t sz = fv ? ((const int64_t*)fv)[1] : 0;
@@ -758,7 +682,6 @@ void __llgo2_panic_pop(void* raw_frame) {
 
 extern int64_t __llgo2_pc_file_line(uintptr_t pc, char* file_out, int64_t file_cap, int64_t* line_out, uintptr_t* entry_out);
 extern int64_t __llgo2_dladdr_name(uintptr_t pc, char* out, int64_t cap, uintptr_t* entry_out);
-static int64_t llgo2_walk_fp_pairs(uintptr_t fp, uintptr_t stack_lo, uintptr_t stack_hi, uintptr_t* pcs, uintptr_t* fps, int64_t cap);
 
 __attribute__((noinline, used))
 void __llgo2_gopanic_marker(void) {
@@ -976,31 +899,11 @@ static void llgo2_panic_abort(void* vtable, void* data) {
 #define LLGO2_EH_CLASS 0x4C4C474F32474F00ULL // "LLGO2GO\0"
 
 typedef struct {
-    struct _Unwind_Exception ue;
-    llgo2_iface              val;
-    int                      recovered;
-    int                      is_goexit;
-    int                      is_fault;
-    uintptr_t*               snap_pcs;
-    uintptr_t*               snap_fps;
-    int64_t                  snap_len;
-} llgo2_eh_exception;
-
-typedef struct llgo2_eh_catch_slot {
-    struct llgo2_eh_catch_slot* prev;
-    llgo2_eh_exception*         ex;
-    int64_t                     active;
-    void*                       defer_fp;
-} llgo2_eh_catch_slot;
-
-typedef struct {
     llgo2_defer_entry* defers;
     int64_t            len;
     int64_t            cap;
     llgo2_defer_entry  inline_defers[4];
 } llgo2_dyn_defer_list;
-
-static LLGO2_TLS llgo2_eh_catch_slot* tls_eh_catch_top = NULL;
 
 static void llgo2_eh_free_ex(llgo2_eh_exception* ex) {
     if (!ex) return;
@@ -1556,7 +1459,7 @@ static void llgo2_c_rterr_RuntimeError(void* data) {
     (void)data;
 }
 
-static void panic_throw_c_runtime_error(const char* msg) {
+LLGO2_RT_DEF void panic_throw_c_runtime_error(const char* msg) {
     static const llgo2_rmethod err_methods[2] = {
         {"Error()(string)", 15, (void*)llgo2_c_rterr_Error, (void*)llgo2_c_rterr_Error},
         {"RuntimeError()()", 16, (void*)llgo2_c_rterr_RuntimeError, (void*)llgo2_c_rterr_RuntimeError},

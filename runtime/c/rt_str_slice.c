@@ -89,15 +89,12 @@ int64_t __llgo2_utf8_next(const char* s, int64_t len, int64_t pos, int32_t* out_
     return pos + 1;
 }
 
-static void panic_throw_cstr(const char* msg);
-static void panic_throw_c_runtime_error(const char* msg);
-
 void __attribute__((weak)) __llgo2_go_panic_error(const char* ptr, int64_t len) {
     (void)ptr;
     (void)len;
 }
 
-static void panic_throw_runtime_error(const char* msg) {
+LLGO2_RT_DEF void panic_throw_runtime_error(const char* msg) {
     __llgo2_go_panic_error(msg, (int64_t)strlen(msg));
     panic_throw_c_runtime_error(msg);
 }
@@ -203,7 +200,7 @@ void __llgo2_println_bool(bool v) {
     fputs(v ? "true" : "false", stderr);
 }
 
-static void llgo2_format_go_float(double v, char* out, size_t out_sz, bool force_sign) {
+LLGO2_RT_DEF void llgo2_format_go_float(double v, char* out, size_t out_sz, bool force_sign) {
     if (isnan(v)) {
         snprintf(out, out_sz, "%sNaN", force_sign ? "+" : "");
         return;
@@ -283,12 +280,6 @@ void __llgo2_println_nl(void) {
 }
 
 // --- M3 Slice Runtime Helpers ({ ptr, i64 len, i64 cap }) ---
-
-typedef struct {
-    void*   data;
-    int64_t len;
-    int64_t cap;
-} llgo2_slice;
 
 uint8_t __llgo2_zerobase = 0;
 

@@ -6,16 +6,6 @@ void __llgo2_exitsyscall(void);
 static int64_t g_sched_waiters = 0;
 static int64_t g_rq_len = 0;
 
-// Chunk-allocated coroutine pool (256 coros per chunk):
-// zero per-coro calloc, zero doubly-linked all_coros lock on spawn/exit!
-#define LLGO2_CORO_CHUNK_CAP 256
-typedef struct llgo2_coro_chunk {
-    struct llgo2_coro_chunk* next;
-    llgo2_coro               slots[LLGO2_CORO_CHUNK_CAP];
-} llgo2_coro_chunk;
-
-static llgo2_coro_chunk* g_coro_chunks = NULL;
-static llgo2_fast_mutex  g_coro_pool_mu = { 0 };
 static llgo2_coro*       g_coro_free = NULL;
 static _Atomic int32_t   g_spinning_workers = 0;
 
@@ -158,7 +148,7 @@ void __llgo2_tls_lq_flush(void) {
     SCHED_UNLOCK();
 }
 
-static inline void synctest_signal_idle_locked(llgo2_synctest_bubble* b) {
+LLGO2_RT_DEF void synctest_signal_idle_locked(llgo2_synctest_bubble* b) {
     if (b->running == 0) {
         atomic_fetch_add_explicit(&b->wake_seq, 1u, memory_order_release);
         llgo2_futex_wake(&b->wake_seq, 2);
@@ -244,7 +234,7 @@ static void coro_wake(llgo2_coro* c) {
 }
 
 // Legacy helper called while SCHED_LOCK() is already held.
-static void rq_push_locked(llgo2_coro* c) {
+LLGO2_RT_DEF void rq_push_locked(llgo2_coro* c) {
     if (!c) return;
     synctest_coro_unmark_durable(c);
     if (c->is_sync_waiter) {
@@ -272,7 +262,7 @@ static void rq_push_locked(llgo2_coro* c) {
     SCHED_SIGNAL();
 }
 
-static llgo2_coro* rq_pop_locked(void) {
+LLGO2_RT_DEF llgo2_coro* rq_pop_locked(void) {
     llgo2_coro* c = g_rq_head;
     if (!c) return NULL;
     g_rq_head = c->next;
@@ -326,7 +316,6 @@ static inline uintptr_t llgo2_strip_pac(uintptr_t pc) {
 }
 
 static bool g_next_spawn_is_main = false;
-static _Atomic bool g_main_is_coro = false;
 static _Atomic uint64_t g_next_gid = 2;
 
 static inline llgo2_coro* llgo2_root_coro(llgo2_coro* c) {
@@ -492,7 +481,7 @@ static void coro_finish_and_recycle(llgo2_coro* target) {
 }
 
 // Legacy alias kept for rt_os_sig.c sema_try_help_coro (called while SCHED_LOCK held).
-static void coro_unlink_and_free_locked(llgo2_coro* target) {
+LLGO2_RT_DEF void coro_unlink_and_free_locked(llgo2_coro* target) {
     if (target->select_n > 0) {
         select_unlink_coro_locked(target);
     }
@@ -727,8 +716,6 @@ void __llgo2_coro_select_park(void) {
     }
     __llgo2_coro_requeue_self();
 }
-
-static _Atomic bool g_bg_workers_started = false;
 
 void __llgo2_sched_ensure_bg(void);
 void __llgo2_sched_wake_one_on_detach(void);
@@ -1118,15 +1105,6 @@ static void sched_worker_loop(void) {
 
         SCHED_LOCK();
         g_busy_workers--;
-#if LLGO2_HAS_PTHREAD
-        if (atomic_load_explicit(&g_p_gate_waiters, memory_order_acquire) > 0) {
-            int64_t det = atomic_load_explicit(&g_detached_m_count, memory_order_relaxed);
-            if (atomic_load_explicit(&g_busy_workers, memory_order_relaxed) - det < g_gomaxprocs) {
-                atomic_fetch_add_explicit(&g_p_gate_futex, 1u, memory_order_release);
-                llgo2_futex_wake(&g_p_gate_futex, 1);
-            }
-        }
-#endif
         if (tls_lq_head != NULL) {
             // Flush leftover local coros to g_rq tail for FIFO fairness across all workers.
             llgo2_coro* h = tls_lq_head;
@@ -1203,15 +1181,6 @@ static void* bg_worker_entry(void* arg) {
 
         SCHED_LOCK();
         g_busy_workers--;
-#if LLGO2_HAS_PTHREAD
-        if (atomic_load_explicit(&g_p_gate_waiters, memory_order_acquire) > 0) {
-            int64_t det = atomic_load_explicit(&g_detached_m_count, memory_order_relaxed);
-            if (atomic_load_explicit(&g_busy_workers, memory_order_relaxed) - det < g_gomaxprocs) {
-                atomic_fetch_add_explicit(&g_p_gate_futex, 1u, memory_order_release);
-                llgo2_futex_wake(&g_p_gate_futex, 1);
-            }
-        }
-#endif
         if (tls_lq_head != NULL) {
             llgo2_coro* h = tls_lq_head;
             llgo2_coro* t = tls_lq_tail;
@@ -1437,7 +1406,7 @@ void __llgo2_sched_ensure_bg(void) {}
 
 void __llgo2_panic_throw(void* vtable, void* data);
 
-static void panic_throw_cstr(const char* msg) {
+LLGO2_RT_DEF void panic_throw_cstr(const char* msg) {
     static const struct {
         uint64_t magic;
         int64_t  hash;

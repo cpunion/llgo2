@@ -56,6 +56,7 @@ type Store struct {
 	mu      sync.RWMutex
 	scanMem map[string]*ScanEntry
 	apiMem  map[string][]frontend.SourceFile
+	bexpMem map[string][]byte
 }
 
 // New opens or creates an exportcache Store rooted at dir (if dir == "",
@@ -68,6 +69,7 @@ func New(dir string) *Store {
 		dir:     dir,
 		scanMem: make(map[string]*ScanEntry),
 		apiMem:  make(map[string][]frontend.SourceFile),
+		bexpMem: make(map[string][]byte),
 	}
 }
 

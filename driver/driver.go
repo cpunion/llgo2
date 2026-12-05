@@ -250,9 +250,50 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	if req.Opts.DebugInfo {
 		targetFP += ":g"
 	}
+	// Precompute ActionIDs before specialization so we know whether every
+	// non-entry dependency already has cached HIR. When all deps are cached
+	// (warm builds), specializeEntryGraph shares Phase 1's mapImporter and
+	// reuses precheckedEntryCP. When any dep is a cache miss (cold/partial
+	// builds), specializeEntryGraph uses an isolated importer so Phase 1
+	// builds every cache-miss dep in strict topological order with a single
+	// consistent *types2.Package per import path.
+	computeGraphActionIDs := func(list []*PackageFiles) map[string]string {
+		ids := make(map[string]string, len(list))
+		for _, pf := range list {
+			var nativeDigests map[string][]byte
+			if !pf.lazySources || pf.HasNativeFiles {
+				nativeDigests = collectNativeFiles(pf.Dir)
+			}
+			ids[pf.ImportPath] = ComputeActionID(pf, targetFP, req.Opts.OptLevel, ids, nativeDigests)
+		}
+		return ids
+	}
+	actionIDs := computeGraphActionIDs(pkgs)
+	allDepsCached := cache != nil && len(pkgs) > 0
+	if allDepsCached {
+		for _, pf := range pkgs[:len(pkgs)-1] {
+			if !cache.HasHIR(actionIDs[pf.ImportPath]) {
+				allDepsCached = false
+				break
+			}
+		}
+	}
+
 	imp := newMapImporter(expStore, targetFP)
+	var precheckedEntryCP *frontend.CheckedPackage
 	if req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo {
-		pkgs = specializeEntryGraph(loader, pkgs, req.Target, targetFP, imp)
+		specImp := imp
+		if !allDepsCached {
+			specImp = newMapImporter(expStore, targetFP)
+		}
+		newPkgs, checkedEntry := specializeEntryGraph(loader, pkgs, req.Target, targetFP, specImp)
+		if checkedEntry == nil {
+			// Specialization rewrote entry package or pruned deps; recompute ActionIDs.
+			pkgs = newPkgs
+			actionIDs = computeGraphActionIDs(pkgs)
+		} else if allDepsCached {
+			precheckedEntryCP = checkedEntry
+		}
 	}
 	tSpec := time.Now()
 
@@ -266,25 +307,20 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	rtCh := make(chan rtRes, 1)
 	if req.RuntimeC != "" {
 		go func() {
-			obj, rerr := cache.GetOrCompileRuntime(req.RuntimeC, targetFP, req.Opts.OptLevel, tmpDir)
+			obj, rerr := cache.GetOrCompileRuntime(req.RuntimeC, req.Target.GOOS, targetFP, req.Opts.OptLevel, tmpDir)
 			rtCh <- rtRes{obj: obj, err: rerr}
 		}()
 	} else {
 		rtCh <- rtRes{}
 	}
 
-	// Precompute deterministic ActionIDs in topological order (read-only during parallel DAG run).
-	actionIDs := make(map[string]string, len(pkgs))
+	// Precompute binary export typeKeys and DAG structures in topological order
+	// (read-only during parallel DAG run).
+	typeKeys := computeTypeKeys(pkgs, targetFP)
 	pkgByPath := make(map[string]*PackageFiles, len(pkgs))
 	pkgIdxByPath := make(map[string]int, len(pkgs))
 	dagNodes := make([]builddag.Node, len(pkgs))
 	for idx, pf := range pkgs {
-		var nativeDigests map[string][]byte
-		if !pf.lazySources || pf.HasNativeFiles {
-			nativeDigests = collectNativeFiles(pf.Dir)
-		}
-		aid := ComputeActionID(pf, targetFP, req.Opts.OptLevel, actionIDs, nativeDigests)
-		actionIDs[pf.ImportPath] = aid
 		pkgByPath[pf.ImportPath] = pf
 		pkgIdxByPath[pf.ImportPath] = idx
 		dagNodes[idx] = builddag.Node{ID: pf.ImportPath, Deps: pf.Imports}
@@ -307,44 +343,141 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	depHIRs := make(map[string]*hir.Package, len(pkgs))
 	hirReaders := make(map[string]*hir.Reader, len(pkgs))
 	checkedByPath := make(map[string]*frontend.CheckedPackage, len(pkgs))
+	hirOnceByPath := make(map[string]*sync.Once, len(pkgs))
+	for _, pf := range pkgs {
+		hirOnceByPath[pf.ImportPath] = &sync.Once{}
+	}
+	ensureHIR := func(impPath string) (*hir.Reader, bool) {
+		stateMu.RLock()
+		r := hirReaders[impPath]
+		stateMu.RUnlock()
+		if r != nil {
+			return r, true
+		}
+		once := hirOnceByPath[impPath]
+		if once == nil {
+			return nil, false
+		}
+		once.Do(func() {
+			if lr, hit := cache.LookupHIR(actionIDs[impPath]); hit {
+				stateMu.Lock()
+				if hirReaders[impPath] == nil {
+					depHIRs[impPath] = lr.Pkg
+					hirReaders[impPath] = lr
+				}
+				stateMu.Unlock()
+			}
+		})
+		stateMu.RLock()
+		r = hirReaders[impPath]
+		stateMu.RUnlock()
+		return r, r != nil
+	}
+	ensureAllHIR := func() {
+		var wg sync.WaitGroup
+		for _, pf := range pkgs {
+			p := pf.ImportPath
+			stateMu.RLock()
+			loaded := hirReaders[p] != nil
+			stateMu.RUnlock()
+			if loaded {
+				continue
+			}
+			wg.Add(1)
+			go func(impPath string) {
+				defer wg.Done()
+				ensureHIR(impPath)
+			}(p)
+		}
+		wg.Wait()
+	}
 
-	// Phase 1: Parallel Frontend + Unified HIR DAG (cache-hit packages load .llgounified directly!).
+	var entryPath string
+	if len(pkgs) > 0 {
+		entryPath = pkgs[len(pkgs)-1].ImportPath
+	}
+
+	// Phase 1: Parallel Frontend + Unified HIR DAG.
+	// Cache-hit packages defer decoding .llgounified until actually needed
+	// (either as a direct/referenced dep of a cache-miss package, or on a
+	// reachability cache miss), eliminating ~90% of warm-build HIR I/O.
 	hirErr := builddag.Run(context.Background(), dagNodes, 0, func(ctx context.Context, impPath string) error {
 		pf := pkgByPath[impPath]
 		aid := actionIDs[impPath]
 
-		if reader, hit := cache.LookupHIR(aid); hit {
-			stateMu.Lock()
-			depHIRs[pf.ImportPath] = reader.Pkg
-			hirReaders[pf.ImportPath] = reader
-			stateMu.Unlock()
-			imp.registerLazy(pf, req.Target, computeAPIKey(pf, targetFP))
+		if cache.HasHIR(aid) {
+			imp.registerLazy(pf, req.Target, computeAPIKey(pf, targetFP), typeKeys[impPath])
 			return nil
 		}
 
-		if err := pf.EnsureSources(); err != nil {
-			return fmt.Errorf("package %s: %w", pf.ImportPath, err)
+		var cp *frontend.CheckedPackage
+		if impPath == entryPath && precheckedEntryCP != nil {
+			cp = precheckedEntryCP
+		} else {
+			if err := pf.EnsureSources(); err != nil {
+				return fmt.Errorf("package %s: %w", pf.ImportPath, err)
+			}
+			var err error
+			cp, err = frontend.ParseAndCheck(frontend.Config{
+				PkgPath:   pf.ImportPath,
+				PkgDir:    pf.Dir,
+				GoVersion: pf.GoVersion,
+				Target:    req.Target,
+				Importer:  imp,
+			}, pf.Sources)
+			if err != nil {
+				return fmt.Errorf("package %s: %w", pf.ImportPath, err)
+			}
 		}
-		cp, err := frontend.ParseAndCheck(frontend.Config{
-			PkgPath:   pf.ImportPath,
-			PkgDir:    pf.Dir,
-			GoVersion: pf.GoVersion,
-			Target:    req.Target,
-			Importer:  imp,
-		}, pf.Sources)
-		if err != nil {
-			return fmt.Errorf("package %s: %w", pf.ImportPath, err)
-		}
+		// Publish the original cp into imp so every package in this build sees
+		// strictly one *types2.Package pointer per import path. If cp instantiates
+		// a cross-package generic whose dep was loaded via binary export, build a
+		// private (hirCP, astSnap) pair solely for hir.BuildWithDepsAndAST.
 		imp.putChecked(pf.ImportPath, cp)
+		hirCP, astSnap := ensureGenericASTs(pf, cp, pkgs, typeKeys, targetFP, req.Target, expStore, imp)
 		if expStore != nil {
 			apiKey := computeAPIKey(pf, targetFP)
+			tKey := typeKeys[pf.ImportPath]
 			srcs := pf.Sources
+			checkedPkg := cp.Pkg
 			apiWg.Add(1)
 			go func() {
 				defer apiWg.Done()
 				expStore.PutAPI(apiKey, srcs)
+				expStore.PutBinaryExport(tKey, checkedPkg)
 			}()
 		}
+
+		// Lazily decode HIR only for packages directly imported or referenced by
+		// cp.Info (Uses / Selections) — typically 2-6 packages instead of 95!
+		needDeps := make(map[string]bool, len(pf.Imports)+8)
+		for _, d := range pf.Imports {
+			needDeps[d] = true
+		}
+		if hirCP != nil && hirCP.Info != nil {
+			for _, obj := range hirCP.Info.Uses {
+				if obj != nil && obj.Pkg() != nil && obj.Pkg().Path() != "" {
+					needDeps[obj.Pkg().Path()] = true
+				}
+			}
+			for _, sel := range hirCP.Info.Selections {
+				if sel != nil && sel.Obj() != nil && sel.Obj().Pkg() != nil && sel.Obj().Pkg().Path() != "" {
+					needDeps[sel.Obj().Pkg().Path()] = true
+				}
+			}
+		}
+		var depWg sync.WaitGroup
+		for p := range needDeps {
+			if p == impPath || pkgByPath[p] == nil {
+				continue
+			}
+			depWg.Add(1)
+			go func(dp string) {
+				defer depWg.Done()
+				ensureHIR(dp)
+			}(p)
+		}
+		depWg.Wait()
 
 		stateMu.RLock()
 		depHIRSnap := make(map[string]*hir.Package, len(depHIRs))
@@ -352,9 +485,8 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			depHIRSnap[k] = v
 		}
 		stateMu.RUnlock()
-		astSnap := imp.snapshotASTs()
 
-		hirPkg := hir.BuildWithDepsAndAST(cp, depHIRSnap, astSnap)
+		hirPkg := hir.BuildWithDepsAndAST(hirCP, depHIRSnap, astSnap)
 		if pf.HasAsmFiles() {
 			_ = pf.EnsureAsmFiles()
 			if asmGlobals := extractAsmGlobalDefs(hirPkg.Path, pf.AsmFiles); len(asmGlobals) > 0 {
@@ -396,14 +528,14 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	// Unreachable pure-init packages (such as `unicode` when only bytes.Buffer is used)
 	// skip MIR + LLVM 22 codegen and linking completely.
 	var reachRep *reach.Report
+	var cachedPlan *cachedReachPlan
 	pruneReflect := false
 	needFieldTrack := req.FieldTrackSym != "" && HasGoExperiment("fieldtrack") && len(pkgs) > 0
-	var entryPath string
-	if len(pkgs) > 0 {
-		entryPath = pkgs[len(pkgs)-1].ImportPath
-	}
 	var ftReachRep *reach.Report
-	if ((req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo) || needFieldTrack) && len(pkgs) > 0 {
+	wantOptReach := req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo && len(pkgs) > 0
+	var reachCacheKey string
+
+	if (wantOptReach || needFieldTrack) && len(pkgs) > 0 {
 		knownPkgs := make(map[string]bool, len(pkgs))
 		for _, pf := range pkgs {
 			knownPkgs[pf.ImportPath] = true
@@ -423,19 +555,66 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			}
 			asmRefs[pf.ImportPath] = reach.ExtractAsmPkgRefs(srcs, knownPkgs)
 		}
-		rep := reach.Analyze(entryPath, hirReaders, asmRefs)
-		if req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo {
-			reachRep = rep
-			pruneReflect = !reachRep.NeedsAllMethodTables()
+
+		// Warm-build fast path: look up cached whole-program reachability plan
+		// keyed by dependency ActionIDs + entry package's interprocedural ref graph.
+		if wantOptReach && !needFieldTrack && len(req.StringOverrides) == 0 && cache != nil {
+			if entryR, ok := ensureHIR(entryPath); ok {
+				reachCacheKey = computeReachCacheKey(targetFP, pkgs, actionIDs, entryPath, entryR, asmRefs)
+				if raw, hit := cache.LookupReach(reachCacheKey); hit {
+					if plan, decOK := decodeReachPlan(raw); decOK && len(plan.pkgs) == len(pkgs) {
+						// Verify every reachable non-entry package has a cached .o on disk;
+						// otherwise fall back to full reach.Analyze so keepFuncs is exact.
+						allNonEntryCached := true
+						for _, pf := range pkgs {
+							if pf.ImportPath == entryPath {
+								continue
+							}
+							m, has := plan.pkgs[pf.ImportPath]
+							if !has {
+								allNonEntryCached = false
+								break
+							}
+							if !m.reachable {
+								continue
+							}
+							okKey := actionIDs[pf.ImportPath] + m.objKeySuffix
+							if req.Opts.FloatToUint32Sat {
+								okKey += "_f2u"
+							}
+							if _, ohit := cache.LookupObj(okKey); !ohit {
+								allNonEntryCached = false
+								break
+							}
+						}
+						if allNonEntryCached {
+							cachedPlan = plan
+							pruneReflect = plan.pruneReflect
+						}
+					}
+				}
+			}
 		}
-		if needFieldTrack {
-			ftReachRep = rep
+
+		if cachedPlan == nil {
+			ensureAllHIR()
+			rep := reach.Analyze(entryPath, hirReaders, asmRefs)
+			if wantOptReach {
+				reachRep = rep
+				pruneReflect = !reachRep.NeedsAllMethodTables()
+			}
+			if needFieldTrack {
+				ftReachRep = rep
+			}
 		}
+	} else {
+		ensureAllHIR()
 	}
 
 	// Resolve optional -ldflags (-X / -k fieldtrack).
 	var strOverrides map[string]string
 	if len(req.StringOverrides) > 0 || needFieldTrack {
+		ensureAllHIR()
 		strOverrides = make(map[string]string, len(req.StringOverrides)+1)
 		for k, v := range req.StringOverrides {
 			strOverrides[k] = v
@@ -460,21 +639,30 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	// (runtime and its dependencies first, then Kahn's topological sort breaking
 	// ties by lexicographically smallest import path) before Phase 3 so the entry
 	// `main` package can embed C `main(argc, argv)` directly into main.o.
-	initOrderPkgs := lexicalReadyPackageOrder(pkgs)
-	allInitSyms := make([]string, 0, len(initOrderPkgs)+1)
-	if hirReaders["internal/cpu"] != nil && (reachRep == nil || reachRep.ReachablePkgs["internal/cpu"]) {
-		// Initialize hardware CPU feature flags (SHA2/AES/CRC32/AVX2/etc.) BEFORE
-		// any stdlib package init runs (matching Go runtime.cpuinit).
-		allInitSyms = append(allInitSyms, "internal/cpu.__llgo2_init")
-	}
-	for _, pf := range initOrderPkgs {
-		if reachRep != nil && !reachRep.ReachablePkgs[pf.ImportPath] {
-			continue
+	var allInitSyms []string
+	if cachedPlan != nil {
+		allInitSyms = cachedPlan.allInitSyms
+	} else {
+		initOrderPkgs := lexicalReadyPackageOrder(pkgs)
+		allInitSyms = make([]string, 0, len(initOrderPkgs)+1)
+		if hirReaders["internal/cpu"] != nil && (reachRep == nil || reachRep.ReachablePkgs["internal/cpu"]) {
+			// Initialize hardware CPU feature flags (SHA2/AES/CRC32/AVX2/etc.) BEFORE
+			// any stdlib package init runs (matching Go runtime.cpuinit).
+			allInitSyms = append(allInitSyms, "internal/cpu.__llgo2_init")
 		}
-		r := hirReaders[pf.ImportPath]
-		hasOv := len(pkgStrOverrides[pf.ImportPath]) > 0
-		if r != nil && r.Pkg != nil && ((r.Pkg.HasInit && (reachRep == nil || reachRep.ReachableInits[pf.ImportPath])) || hasOv) {
-			allInitSyms = append(allInitSyms, r.Pkg.Path+".init")
+		for _, pf := range initOrderPkgs {
+			if reachRep != nil && !reachRep.ReachablePkgs[pf.ImportPath] {
+				continue
+			}
+			r := hirReaders[pf.ImportPath]
+			hasOv := len(pkgStrOverrides[pf.ImportPath]) > 0
+			if r != nil && r.Pkg != nil && ((r.Pkg.HasInit && (reachRep == nil || reachRep.ReachableInits[pf.ImportPath])) || hasOv) {
+				allInitSyms = append(allInitSyms, r.Pkg.Path+".init")
+			}
+		}
+		if reachCacheKey != "" && reachRep != nil && cache != nil {
+			plan := buildReachPlanFromReport(pkgs, hirReaders, reachRep, pruneReflect, allInitSyms, entryPath)
+			_ = cache.StoreReach(reachCacheKey, encodeReachPlan(plan))
 		}
 	}
 
@@ -496,6 +684,29 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	var codegenNodes []builddag.Node
 	pkgWeight := make(map[string]int, len(pkgs))
 	for idx, pf := range pkgs {
+		if cachedPlan != nil {
+			m := cachedPlan.pkgs[pf.ImportPath]
+			if !m.reachable {
+				outs[idx].pruned = true
+				continue
+			}
+			objKey := actionIDs[pf.ImportPath] + m.objKeySuffix
+			if m.pkgName == "main" {
+				objKey += "_em_" + mainInitHash
+			}
+			if req.Opts.FloatToUint32Sat {
+				objKey += "_f2u"
+			}
+			objKeysByPath[pf.ImportPath] = objKey
+			if cached, hit := cache.LookupObj(objKey); hit {
+				cachedObjByPath[pf.ImportPath] = cached
+			} else {
+				missPaths = append(missPaths, pf.ImportPath)
+			}
+			pkgWeight[pf.ImportPath] = m.pkgWeight
+			codegenNodes = append(codegenNodes, builddag.Node{ID: pf.ImportPath})
+			continue
+		}
 		if reachRep != nil && !reachRep.ReachablePkgs[pf.ImportPath] {
 			outs[idx].pruned = true
 			continue
@@ -546,25 +757,44 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 
 	var inlineIdx *crossPkgInlineIndex
 	if req.Opts.OptLevel >= backend.OptO2 && !req.Opts.DebugInfo && len(missPaths) > 0 {
-		// Scope inline index to packages within 2 import hops of cache-miss packages
+		// Scope inline index to packages directly referenced by cache-miss packages
 		// (full reachable set on cold build, tiny subset on warm single-file edit).
 		var scopePkgs map[string]bool
 		if len(missPaths) < len(codegenNodes) {
 			scopePkgs = make(map[string]bool, len(missPaths)*4)
-			frontier := missPaths
-			for hop := 0; hop <= maxCrossPkgInlineDepth && len(frontier) > 0; hop++ {
-				var next []string
-				for _, p := range frontier {
-					if scopePkgs[p] {
-						continue
-					}
-					scopePkgs[p] = true
-					if pf := pkgByPath[p]; pf != nil {
-						next = append(next, pf.Imports...)
+			for _, p := range missPaths {
+				scopePkgs[p] = true
+				if pf := pkgByPath[p]; pf != nil {
+					for _, dep := range pf.Imports {
+						scopePkgs[dep] = true
 					}
 				}
-				frontier = next
+				if cp := checkedByPath[p]; cp != nil && cp.Info != nil {
+					for _, obj := range cp.Info.Uses {
+						if obj != nil && obj.Pkg() != nil && obj.Pkg().Path() != "" {
+							scopePkgs[obj.Pkg().Path()] = true
+						}
+					}
+					for _, sel := range cp.Info.Selections {
+						if sel != nil && sel.Obj() != nil && sel.Obj().Pkg() != nil && sel.Obj().Pkg().Path() != "" {
+							scopePkgs[sel.Obj().Pkg().Path()] = true
+						}
+					}
+				}
 			}
+			// Lazily ensure HIR readers for the tiny scoped inline set.
+			var iwg sync.WaitGroup
+			for p := range scopePkgs {
+				if pkgByPath[p] == nil {
+					continue
+				}
+				iwg.Add(1)
+				go func(sp string) {
+					defer iwg.Done()
+					ensureHIR(sp)
+				}(p)
+			}
+			iwg.Wait()
 		}
 		inlineIdx = buildCrossPkgInlineIndex(hirReaders, actionIDs, reachRep, scopePkgs)
 	}
@@ -581,25 +811,59 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		var keepFuncs map[hir.FuncID]bool
 		var keepVTs map[int]bool
 		var prunedInitStmts map[int]bool
-		if reachRep != nil {
-			keepFuncs = reachRep.ReachableFuncs[impPath]
-			if keepFuncs == nil {
-				keepFuncs = map[hir.FuncID]bool{}
+		var isMainPkg bool
+		var pkgPath string
+		var wantInit bool
+		var hasLLGoFiles bool
+		var pkgKind directive.PackageKind
+		var pkgArg string
+		var reader *hir.Reader
+		if cachedPlan != nil {
+			m := cachedPlan.pkgs[impPath]
+			isMainPkg = m.pkgName == "main"
+			pkgPath = m.pkgPath
+			wantInit = (m.hasInit && m.reachableInit) || len(pkgStrOverrides[impPath]) > 0
+			hasLLGoFiles = m.hasLLGoFiles
+			pkgKind = m.pkgKind
+			pkgArg = m.pkgArg
+			if impPath == entryPath || hasLLGoFiles {
+				reader, _ = ensureHIR(impPath)
 			}
-			keepVTs = reachRep.ReachableVTables[impPath]
-			if keepVTs == nil {
-				keepVTs = map[int]bool{}
+			if impPath == entryPath {
+				keepFuncs = cachedPlan.entryKeepFuncs
+				if keepFuncs == nil {
+					keepFuncs = map[hir.FuncID]bool{}
+				}
+				keepVTs = cachedPlan.entryKeepVTs
+				if keepVTs == nil {
+					keepVTs = map[int]bool{}
+				}
+				prunedInitStmts = cachedPlan.entryPrunedInit
 			}
-			prunedInitStmts = reachRep.PrunedInitStmts[impPath]
+		} else {
+			if reachRep != nil {
+				keepFuncs = reachRep.ReachableFuncs[impPath]
+				if keepFuncs == nil {
+					keepFuncs = map[hir.FuncID]bool{}
+				}
+				keepVTs = reachRep.ReachableVTables[impPath]
+				if keepVTs == nil {
+					keepVTs = map[int]bool{}
+				}
+				prunedInitStmts = reachRep.PrunedInitStmts[impPath]
+			}
+			reader = hirReaders[impPath]
+			isMainPkg = reader.Pkg.Name == "main"
+			pkgPath = reader.Pkg.Path
+			wantInit = (reader.Pkg.HasInit && (reachRep == nil || reachRep.ReachableInits[impPath])) || len(pkgStrOverrides[impPath]) > 0
+			hasLLGoFiles = reader.Pkg.LLGoFiles != nil
+			pkgKind = reader.Pkg.PkgKind
+			pkgArg = reader.Pkg.PkgArg
 		}
 		objKey := objKeysByPath[impPath]
-		reader := hirReaders[impPath]
-		isMainPkg := reader.Pkg.Name == "main"
 		var out pkgBuildOut
-
-		wantInit := (reader.Pkg.HasInit && (reachRep == nil || reachRep.ReachableInits[impPath])) || len(pkgStrOverrides[impPath]) > 0
 		if wantInit {
-			out.initSym = reader.Pkg.Path + ".init"
+			out.initSym = pkgPath + ".init"
 		}
 
 		// Fast path: cached .o hit!
@@ -637,7 +901,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			opts := req.Opts
 			opts.EmitObject = true
 			for aIdx, af := range pf.AsmFiles {
-				irText, err := plan9asm.TranslatePackageAsm(reader.Pkg.Path, cp, pkgSnap, pf.Sources, af.Name, []byte(af.Src))
+				irText, err := plan9asm.TranslatePackageAsm(pkgPath, cp, pkgSnap, pf.Sources, af.Name, []byte(af.Src))
 				if err != nil {
 					return nil, fmt.Errorf("package %s: %w", pf.ImportPath, err)
 				}
@@ -671,12 +935,17 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			}
 			out.cacheHit = true
 			out.objs = append(out.objs, cachedObj)
+			if req.Target != nil && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux") {
+				if pclnObj, perr := ensureObjPCLNObj(cachedObj, req.Target.GOOS, req.Target.GOARCH, req.Target.Triple, tmpDir); perr == nil && pclnObj != "" {
+					out.objs = append(out.objs, pclnObj)
+				}
+			}
 			out.objs = append(out.objs, asmObjs...)
 			if isMainPkg {
-				out.mainSym = reader.Pkg.Path + ".main"
+				out.mainSym = pkgPath + ".main"
 				out.hasEmbeddedEntry = true
 			}
-			if reader.Pkg.LLGoFiles != nil {
+			if hasLLGoFiles && reader != nil && reader.Pkg.LLGoFiles != nil {
 				nfObjs, err := compileLLGoFiles(pf.Dir, reader.Pkg.LLGoFiles, targetFP, req.CacheDir, tmpDir)
 				if err != nil {
 					return err
@@ -685,8 +954,8 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			}
 			out.objs = append(out.objs, cgoObjsByPath[pf.ImportPath]...)
 			out.extraLinkFlags = append(out.extraLinkFlags, cgoFlagsByPath[pf.ImportPath]...)
-			if reader.Pkg.PkgKind == directive.PkgLinkExtern && reader.Pkg.PkgArg != "" {
-				out.extraLinkFlags = append(out.extraLinkFlags, strings.Fields(reader.Pkg.PkgArg)...)
+			if pkgKind == directive.PkgLinkExtern && pkgArg != "" {
+				out.extraLinkFlags = append(out.extraLinkFlags, strings.Fields(pkgArg)...)
 			}
 			if req.Target.GOOS == "darwin" {
 				if len(pf.DarwinFrameworks) > 0 {
@@ -749,6 +1018,11 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			}
 		}
 		out.objs = append(out.objs, objPath)
+		if req.Target != nil && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux") {
+			if pclnObj, perr := ensureObjPCLNObj(objPath, req.Target.GOOS, req.Target.GOARCH, req.Target.Triple, tmpDir); perr == nil && pclnObj != "" {
+				out.objs = append(out.objs, pclnObj)
+			}
+		}
 		out.objs = append(out.objs, asmObjs...)
 
 		if reader.Pkg.Name == "main" {
@@ -875,20 +1149,6 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	}
 
 	allLibs := append(append([]string(nil), req.ExtraLibs...), extraLinkFlags...)
-	if req.Target != nil && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux") {
-		pclnAsm := filepath.Join(tmpDir, "llgo2_pclntab.s")
-		if ok, perr := emitPCLNTabAsm(objFiles, req.Target.GOOS, req.Target.GOARCH, pclnAsm); perr == nil && ok {
-			pclnObj := filepath.Join(tmpDir, "llgo2_pclntab.o")
-			asmCmd := exec.Command("clang", "-c", "-x", "assembler", pclnAsm, "-o", pclnObj)
-			if req.Target.Triple != "" {
-				asmCmd = exec.Command("clang", "-target", req.Target.Triple, "-c", "-x", "assembler", pclnAsm, "-o", pclnObj)
-			}
-			if aout, aerr := asmCmd.CombinedOutput(); aerr != nil {
-				return stats, fmt.Errorf("assemble pclntab failed: %v\n%s", aerr, string(aout))
-			}
-			objFiles = append(objFiles, pclnObj)
-		}
-	}
 	if req.Target != nil && req.Target.GOOS == "darwin" {
 		allLibs = append(allLibs, "-lresolv", "-Wl,-stack_size,0x2000000")
 		if req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo {
@@ -1511,13 +1771,14 @@ func linkObjects(objs []string, runtimeC string, extraLibs []string, outputPath 
 }
 
 type lazyPkg struct {
-	pf     *PackageFiles
-	spec   *target.Spec
-	apiKey string
-	once   sync.Once
-	pkg    *types2.Package
-	cp     *frontend.CheckedPackage
-	err    error
+	pf      *PackageFiles
+	spec    *target.Spec
+	apiKey  string
+	typeKey string
+	once    sync.Once
+	pkg     *types2.Package
+	cp      *frontend.CheckedPackage
+	err     error
 }
 
 type mapImporter struct {
@@ -1525,6 +1786,7 @@ type mapImporter struct {
 	pkgs       map[string]*types2.Package
 	asts       map[string]*frontend.CheckedPackage
 	lazyByPath map[string]*lazyPkg
+	forceAST   map[string]bool
 	exp        *exportcache.Store
 	targetFP   string
 }
@@ -1539,13 +1801,210 @@ func newMapImporter(exp *exportcache.Store, targetFP string) *mapImporter {
 	}
 }
 
-func (m *mapImporter) registerLazy(pf *PackageFiles, spec *target.Spec, apiKey string) {
+func (m *mapImporter) registerLazy(pf *PackageFiles, spec *target.Spec, apiKey, typeKey string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if apiKey == "" {
 		apiKey = computeAPIKey(pf, m.targetFP)
 	}
-	m.lazyByPath[pf.ImportPath] = &lazyPkg{pf: pf, spec: spec, apiKey: apiKey}
+	if prev, ok := m.lazyByPath[pf.ImportPath]; ok && prev.typeKey == typeKey && prev.apiKey == apiKey {
+		return
+	}
+	m.lazyByPath[pf.ImportPath] = &lazyPkg{pf: pf, spec: spec, apiKey: apiKey, typeKey: typeKey}
+}
+
+func (m *mapImporter) hasAST(path string) bool {
+	m.mu.RLock()
+	cp := m.asts[path]
+	m.mu.RUnlock()
+	return cp != nil
+}
+
+func computeTypeKeys(pkgs []*PackageFiles, targetFP string) map[string]string {
+	keys := make(map[string]string, len(pkgs))
+	for _, pf := range pkgs {
+		h := sha256.New()
+		fmt.Fprintf(h, "bexp-v2\n%s\n%s\n%s\n", pf.ImportPath, targetFP, pf.GoVersion)
+		if len(pf.Sources) == 0 && len(pf.GoDigests) > 0 {
+			for _, d := range pf.GoDigests {
+				fmt.Fprintf(h, "src:%s=%s\n", d.Name, d.Sha8)
+			}
+		} else {
+			for _, sf := range pf.Sources {
+				sh := sha256.Sum256([]byte(sf.Src))
+				fmt.Fprintf(h, "src:%s=%x\n", filepath.Base(sf.Name), sh[:8])
+			}
+		}
+		for _, dep := range pf.Imports {
+			if dk, ok := keys[dep]; ok {
+				fmt.Fprintf(h, "dep:%s=%s\n", dep, dk)
+			}
+		}
+		keys[pf.ImportPath] = hex.EncodeToString(h.Sum(nil))[:20]
+	}
+	return keys
+}
+
+func collectGenericDeps(cp *frontend.CheckedPackage, out map[string]bool) {
+	if cp == nil || cp.Info == nil || cp.Pkg == nil {
+		return
+	}
+	selfPath := cp.Pkg.Path()
+	add := func(p *types2.Package) {
+		if p == nil || p.Path() == "" || p.Path() == selfPath || p.Path() == "unsafe" {
+			return
+		}
+		out[p.Path()] = true
+	}
+	for id := range cp.Info.Instances {
+		if obj := cp.Info.Uses[id]; obj != nil {
+			add(obj.Pkg())
+		}
+	}
+	for _, sel := range cp.Info.Selections {
+		if sel == nil {
+			continue
+		}
+		if fn, ok := sel.Obj().(*types2.Func); ok {
+			if fn.Origin() != fn {
+				add(fn.Pkg())
+				continue
+			}
+			if sig, ok := fn.Type().(*types2.Signature); ok && (sig.TypeParams().Len() > 0 || sig.RecvTypeParams().Len() > 0) {
+				add(fn.Pkg())
+				continue
+			}
+			rt := types2.Unalias(sel.Recv())
+			if ptr, ok := rt.(*types2.Pointer); ok {
+				rt = types2.Unalias(ptr.Elem())
+			}
+			if named, ok := rt.(*types2.Named); ok && named.TypeArgs().Len() > 0 {
+				add(fn.Pkg())
+			}
+		}
+	}
+	for _, obj := range cp.Info.Uses {
+		if fn, ok := obj.(*types2.Func); ok {
+			if fn.Origin() != fn {
+				add(fn.Pkg())
+				continue
+			}
+			if sig, ok := fn.Type().(*types2.Signature); ok && (sig.TypeParams().Len() > 0 || sig.RecvTypeParams().Len() > 0) {
+				add(fn.Pkg())
+			}
+		}
+	}
+	for _, tv := range cp.Info.Types {
+		if tv.Type == nil {
+			continue
+		}
+		rt := types2.Unalias(tv.Type)
+		if ptr, ok := rt.(*types2.Pointer); ok {
+			rt = types2.Unalias(ptr.Elem())
+		}
+		if named, ok := rt.(*types2.Named); ok && named.TypeArgs().Len() > 0 && named.NumMethods() > 0 && named.Obj() != nil {
+			add(named.Obj().Pkg())
+		}
+	}
+}
+
+// ensureGenericASTs verifies that every cross-package generic function or
+// instantiated generic method (transitively!) referenced by cp has its checked
+// AST available for HIR monomorphization. When binary export was used for any
+// package in that transitive generic closure, only those specific generic
+// dependencies are re-checked from API stubs in a consistent importer so
+// pointer identity across *types2.Package objects matches.
+func ensureGenericASTs(
+	pf *PackageFiles,
+	cp *frontend.CheckedPackage,
+	pkgs []*PackageFiles,
+	typeKeys map[string]string,
+	targetFP string,
+	spec *target.Spec,
+	expStore *exportcache.Store,
+	imp *mapImporter,
+) (*frontend.CheckedPackage, map[string]*frontend.CheckedPackage) {
+	// Walk the transitive closure of generic deps starting from cp using any
+	// ASTs already present in imp.
+	allGeneric := make(map[string]bool)
+	queue := make([]string, 0, 8)
+	enqueueFrom := func(srcCP *frontend.CheckedPackage) {
+		tmp := make(map[string]bool)
+		collectGenericDeps(srcCP, tmp)
+		for p := range tmp {
+			if !allGeneric[p] {
+				allGeneric[p] = true
+				queue = append(queue, p)
+			}
+		}
+	}
+	enqueueFrom(cp)
+	hasMissing := false
+	for len(queue) > 0 {
+		p := queue[0]
+		queue = queue[1:]
+		imp.mu.RLock()
+		depCP := imp.asts[p]
+		imp.mu.RUnlock()
+		if depCP == nil {
+			hasMissing = true
+		} else {
+			enqueueFrom(depCP)
+		}
+	}
+	if !hasMissing {
+		return cp, imp.snapshotASTs()
+	}
+	forceAST := make(map[string]bool, len(allGeneric)+4)
+	for p := range allGeneric {
+		forceAST[p] = true
+	}
+	curCP := cp
+	curImp := imp
+	for iter := 0; iter < 6; iter++ {
+		if err := pf.EnsureSources(); err != nil {
+			return curCP, curImp.snapshotASTs()
+		}
+		reImp := newMapImporter(expStore, targetFP)
+		reImp.forceAST = make(map[string]bool, len(forceAST))
+		for p := range forceAST {
+			reImp.forceAST[p] = true
+		}
+		for _, depPF := range pkgs {
+			if depPF.ImportPath == pf.ImportPath {
+				continue
+			}
+			reImp.registerLazy(depPF, spec, computeAPIKey(depPF, targetFP), typeKeys[depPF.ImportPath])
+		}
+		newCP, err := frontend.ParseAndCheck(frontend.Config{
+			PkgPath:   pf.ImportPath,
+			PkgDir:    pf.Dir,
+			GoVersion: pf.GoVersion,
+			Target:    spec,
+			Importer:  reImp,
+		}, pf.Sources)
+		if err != nil {
+			return curCP, curImp.snapshotASTs()
+		}
+		curCP = newCP
+		curImp = reImp
+		nextDeps := make(map[string]bool)
+		collectGenericDeps(curCP, nextDeps)
+		for _, depCP := range curImp.snapshotASTs() {
+			collectGenericDeps(depCP, nextDeps)
+		}
+		added := false
+		for p := range nextDeps {
+			if !forceAST[p] {
+				forceAST[p] = true
+				added = true
+			}
+		}
+		if !added {
+			break
+		}
+	}
+	return curCP, curImp.snapshotASTs()
 }
 
 func (m *mapImporter) putChecked(path string, cp *frontend.CheckedPackage) {
@@ -1573,6 +2032,16 @@ func (m *mapImporter) snapshotPkgs() map[string]*types2.Package {
 		cp[k] = v
 	}
 	return cp
+}
+
+func (m *mapImporter) loadedPaths() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]string, 0, len(m.pkgs))
+	for k := range m.pkgs {
+		out = append(out, k)
+	}
+	return out
 }
 
 func computeAPIKey(pf *PackageFiles, targetFP string) string {
@@ -1607,6 +2076,17 @@ func (m *mapImporter) Import(path string) (*types2.Package, error) {
 	}
 
 	lp.once.Do(func() {
+		// Fastest path: binary *types2.Package export data (zero syntax.Parse / types2.Check).
+		if m.exp != nil && lp.typeKey != "" && !m.forceAST[lp.pf.ImportPath] {
+			if blob, ok := m.exp.GetBinaryExport(lp.typeKey); ok {
+				if pkg, derr := exportcache.DecodePackage(blob, m, m.prefetchImports); derr == nil && pkg != nil {
+					lp.pkg = pkg
+					return
+				} else if os.Getenv("LLGO2_PROFILE") != "" {
+					fmt.Fprintf(os.Stderr, "[llgo2-profile] bexp-fallback %s: %v\n", lp.pf.ImportPath, derr)
+				}
+			}
+		}
 		// Fast path: try body-stripped API sources from exportcache!
 		if m.exp != nil {
 			apiSrcs, ok := m.exp.GetAPI(lp.apiKey)
@@ -1627,6 +2107,9 @@ func (m *mapImporter) Import(path string) (*types2.Package, error) {
 				if err == nil {
 					lp.pkg = cp.Pkg
 					lp.cp = cp
+					if lp.typeKey != "" {
+						m.exp.PutBinaryExport(lp.typeKey, cp.Pkg)
+					}
 					return
 				}
 				if os.Getenv("LLGO2_PROFILE") != "" {
@@ -1652,13 +2135,18 @@ func (m *mapImporter) Import(path string) (*types2.Package, error) {
 		}
 		lp.pkg = cp.Pkg
 		lp.cp = cp
+		if m.exp != nil && lp.typeKey != "" {
+			m.exp.PutBinaryExport(lp.typeKey, cp.Pkg)
+		}
 	})
 	if lp.err != nil {
 		return nil, lp.err
 	}
 	m.mu.Lock()
 	m.pkgs[path] = lp.pkg
-	m.asts[path] = lp.cp
+	if lp.cp != nil {
+		m.asts[path] = lp.cp
+	}
 	m.mu.Unlock()
 	return lp.pkg, nil
 }

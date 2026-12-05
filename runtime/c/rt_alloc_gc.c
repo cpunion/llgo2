@@ -2,98 +2,6 @@
 // M4: Precise Mark-Sweep GoGC + Stackless Coroutine Scheduler + Channels
 // ============================================================================
 
-typedef int32_t (*llgo2_resume_fn)(void* frame);
-
-struct llgo2_coro;
-struct llgo2_chan;
-struct llgo2_synctest_bubble;
-
-typedef struct llgo2_synctest_sleep {
-    struct llgo2_synctest_sleep* next;
-    int64_t                      when;
-    _Atomic uint32_t             wake_word;
-} llgo2_synctest_sleep;
-
-typedef struct llgo2_synctest_bubble {
-    llgo2_fast_mutex       mu;
-    _Atomic uint32_t       wake_seq;
-    int64_t                now_ns;
-    int64_t                total;
-    int64_t                running;
-    int64_t                active_refs;
-    int64_t                waiter_count;
-    _Atomic uint32_t       waiter_wake;
-    uint8_t                root_done;
-    llgo2_synctest_sleep*  sleeps;
-} llgo2_synctest_bubble;
-
-static _Atomic int32_t g_synctest_active = 0;
-static LLGO2_TLS llgo2_synctest_bubble* tls_cur_bubble = NULL;
-
-#define LLGO2_SELECT_MAX_WATCH 32
-
-typedef struct llgo2_select_node {
-    struct llgo2_coro*        coro;
-    struct llgo2_chan*        ch;
-    struct llgo2_select_node* prev;
-    struct llgo2_select_node* next;
-    uint8_t                   is_send;
-    uint8_t                   linked;
-} llgo2_select_node;
-
-typedef struct llgo2_coro {
-    llgo2_resume_fn    resume;
-    void*              frame;
-    struct llgo2_coro* next;
-    struct llgo2_coro* sync_prev;    // Saved tls_cur_coro for __llgo2_coro_run_sync DWARF unwind cleanup
-    void*              send_src;
-    void*              recv_dst;
-    bool*              recv_ok;
-    _Atomic uint32_t   wake_word;    // Futex word for __llgo2_coro_run_sync instant wakeup
-    uint8_t            handoff_done;
-    uint8_t            done;
-    _Atomic uint8_t    running;      // True while an OS worker is inside resume(frame)
-    _Atomic uint8_t    pending_wake; // Dekker handshake: woken/requeued before resume() returned
-    uint8_t            is_main;      // True for Go main.main coroutine (return exits sched)
-    uint8_t            is_sync_waiter; // Stack-allocated self in __llgo2_coro_run_sync
-    uint8_t            select_n;
-    uint8_t            select_overflow;
-    uint8_t            panic_on_fault;
-    _Atomic uint8_t    wait_reason;
-    uintptr_t          wait_pc;
-    uint64_t           gid;
-    uint64_t           creator_gid;
-    uintptr_t          creator_pcs[3];
-    llgo2_synctest_bubble* bubble;
-    _Atomic uint8_t    durably_blocked;
-    llgo2_select_node  select_nodes[LLGO2_SELECT_MAX_WATCH];
-} llgo2_coro;
-
-typedef struct llgo2_chan {
-    llgo2_fast_mutex   mu;
-    _Atomic uint8_t    has_select_waiters;
-    _Atomic uint8_t    has_select_send_waiters;
-    uint32_t           select_send_count;
-    int64_t            elem_size;
-    int64_t            cap;
-    int64_t            count;
-    int64_t            head;
-    int64_t            tail;
-    uint8_t*           buf;
-    bool               elem_has_ptr;
-    bool               closed;
-    llgo2_coro*        sendq_head;
-    llgo2_coro*        sendq_tail;
-    llgo2_coro*        recvq_head;
-    llgo2_coro*        recvq_tail;
-    uint8_t*           handoff_buf;
-    bool               has_handoff;
-    void*              select_recv_tag;
-    llgo2_select_node* select_head;
-    struct llgo2_chan* all_next;
-    llgo2_synctest_bubble* bubble;
-} llgo2_chan;
-
 typedef struct llgo2_gc_slab {
     struct llgo2_gc_slab* next;
     int32_t               live_count;
@@ -144,7 +52,6 @@ static int64_t          g_gc_cap_globals = 0;
 // --- Poisson Heap Allocation Profiler (runtime.MemProfile / runtime/pprof) ---
 extern int64_t __llgo2_nanotime(void);
 extern int64_t __llgo2_backtrace(uintptr_t* buf, int64_t cap);
-extern bool    __llgo2_pcln_contains_pc(uintptr_t raw_pc);
 
 #define LLGO2_MPROF_MAX_STK    32
 #define LLGO2_MPROF_HASH_SIZE  4096
@@ -211,7 +118,8 @@ static __attribute__((noinline)) uint32_t llgo2_mprof_record_alloc(int64_t prof_
     uintptr_t raw[LLGO2_MPROF_MAX_STK + 8];
     int64_t nraw = __llgo2_backtrace(raw, LLGO2_MPROF_MAX_STK + 8);
     int64_t start = 0;
-    while (start < nraw && start < 6 && !__llgo2_pcln_contains_pc(raw[start])) {
+    bool (*pcln_has)(uintptr_t) = __llgo2_pcln_contains_pc;
+    while (start < nraw && start < 6 && (!pcln_has || !pcln_has(raw[start]))) {
         start++;
     }
     if (start >= nraw && nraw > 2) {
@@ -336,57 +244,6 @@ uint64_t __llgo2_memstats_heap_sys(void) {
     uint64_t cur = __llgo2_memstats_live_bytes();
     return (sys > 0 && (uint64_t)sys > cur) ? (uint64_t)sys : cur;
 }
-
-static llgo2_coro*        g_all_coros = NULL;
-static llgo2_coro*        g_rq_head = NULL;
-static llgo2_coro*        g_rq_tail = NULL;
-static LLGO2_TLS llgo2_coro* tls_cur_coro = NULL;
-static llgo2_chan*        g_all_chans = NULL;
-static _Atomic int64_t    g_total_coros = 0;
-static _Atomic int64_t    g_busy_workers = 0;
-static _Atomic bool       g_sched_done = false;
-static bool               g_multi_core = false;
-
-#if LLGO2_HAS_PTHREAD
-static llgo2_fast_mutex g_gc_mu = { 0 };
-static llgo2_fast_mutex g_sched_mu = { 0 };
-static _Atomic uint32_t g_sched_futex = 0;
-static _Atomic int64_t  g_sched_waiters_atomic = 0;
-static _Atomic int64_t  g_sched_sleeping = 0;
-#define GC_LOCK()      do { if (__builtin_expect(g_multi_core, 0)) llgo2_fast_lock(&g_gc_mu); } while (0)
-#define GC_UNLOCK()    do { if (__builtin_expect(g_multi_core, 0)) llgo2_fast_unlock(&g_gc_mu); } while (0)
-#define SCHED_LOCK()   do { if (__builtin_expect(g_multi_core, 0)) llgo2_fast_lock(&g_sched_mu); } while (0)
-#define SCHED_UNLOCK() do { if (__builtin_expect(g_multi_core, 0)) llgo2_fast_unlock(&g_sched_mu); } while (0)
-static inline void sched_signal_locked(void) {
-    if (!g_multi_core) return;
-    if (atomic_load_explicit(&g_sched_waiters_atomic, memory_order_acquire) > 0) {
-        int64_t detached = atomic_load_explicit(&g_detached_m_count, memory_order_relaxed);
-        int64_t active_cpu = g_busy_workers - detached;
-        if (active_cpu < g_gomaxprocs) {
-            atomic_fetch_add_explicit(&g_sched_futex, 1u, memory_order_release);
-            if (atomic_load_explicit(&g_sched_sleeping, memory_order_acquire) > 0) {
-                llgo2_futex_wake(&g_sched_futex, 1);
-            }
-        }
-    }
-}
-static inline void sched_bcast_locked(void) {
-    if (!g_multi_core) return;
-    atomic_fetch_add_explicit(&g_sched_futex, 1u, memory_order_release);
-    if (atomic_load_explicit(&g_sched_sleeping, memory_order_acquire) > 0) {
-        llgo2_futex_wake(&g_sched_futex, 1024);
-    }
-}
-#define SCHED_SIGNAL() sched_signal_locked()
-#define SCHED_BCAST()  sched_bcast_locked()
-#else
-#define GC_LOCK()      ((void)0)
-#define GC_UNLOCK()    ((void)0)
-#define SCHED_LOCK()   ((void)0)
-#define SCHED_UNLOCK() ((void)0)
-#define SCHED_SIGNAL() ((void)0)
-#define SCHED_BCAST()  ((void)0)
-#endif
 
 // Per-thread 64 KiB TLS bump slab + thread-local GC object list:
 // eliminates global GC_LOCK() contention on every allocation!
@@ -1105,7 +962,8 @@ static void gc_drain_worklist(gc_worklist* wl) {
     while (wl->len > 0) {
         llgo2_gc_hdr* h = wl->data[--wl->len];
         if (h->is_map) {
-            llgo2_map_gc_scan((llgo2_map*)(h + 1), wl, (void (*)(void*, void*))gc_mark_ptr);
+            void (*map_scan)(void*, void*, void (*)(void*, void*)) = llgo2_map_gc_scan;
+            if (map_scan) map_scan((void*)(h + 1), wl, (void (*)(void*, void*))gc_mark_ptr);
         } else if (h->ptrdata > 0) {
             gc_scan_region_exact(wl, (void*)(h + 1), h->ptrdata, h->bitmap);
         }
@@ -1346,7 +1204,8 @@ void __llgo2_gc_collect(void) {
             llgo2_gc_hdr* fh = gc_find_hdr_sorted(&wl, (uintptr_t)g_finalizers[i].obj);
             if (fh && !fh->marked) {
                 if (fh->is_map) {
-                    llgo2_map_gc_scan((llgo2_map*)(fh + 1), &wl, (void (*)(void*, void*))gc_mark_ptr);
+                    void (*map_scan)(void*, void*, void (*)(void*, void*)) = llgo2_map_gc_scan;
+                    if (map_scan) map_scan((void*)(fh + 1), &wl, (void (*)(void*, void*))gc_mark_ptr);
                     marked_any = true;
                 } else if (fh->ptrdata > 0) {
                     gc_scan_region_exact(&wl, (void*)(fh + 1), fh->ptrdata, fh->bitmap);
@@ -1515,7 +1374,8 @@ void __llgo2_gc_collect(void) {
     while (dead_objs != NULL) {
         llgo2_gc_hdr* next = dead_objs->next;
         if (dead_objs->is_map) {
-            llgo2_map_free_contents((llgo2_map*)(dead_objs + 1));
+            void (*map_free)(void*) = llgo2_map_free_contents;
+            if (map_free) map_free((void*)(dead_objs + 1));
         }
         free(dead_objs);
         dead_objs = next;

@@ -25,9 +25,9 @@ var specializableImports = map[string]bool{
 // Passing the caller's mapImporter allows BuildModule to reuse already-checked
 // dependency *types2.Package objects (e.g. bytes, io, errors) instead of
 // re-parsing and re-checking them in Phase 1.
-func specializeEntryGraph(loader *Loader, pkgs []*PackageFiles, spec *target.Spec, targetFP string, imp *mapImporter) []*PackageFiles {
+func specializeEntryGraph(loader *Loader, pkgs []*PackageFiles, spec *target.Spec, targetFP string, imp *mapImporter) ([]*PackageFiles, *frontend.CheckedPackage) {
 	if len(pkgs) == 0 {
-		return pkgs
+		return pkgs, nil
 	}
 	entry := pkgs[len(pkgs)-1]
 	hasCandidate := false
@@ -38,16 +38,17 @@ func specializeEntryGraph(loader *Loader, pkgs []*PackageFiles, spec *target.Spe
 		}
 	}
 	if !hasCandidate {
-		return pkgs
+		return pkgs, nil
 	}
 
 	if err := entry.EnsureSources(); err != nil {
-		return pkgs
+		return pkgs, nil
 	}
 	// Lightweight types2-only check of entry package (zero HIR/MIR/LLVM work,
-	// using body-stripped API stubs from exportcache when available).
+	// using binary export data or body-stripped API stubs from exportcache).
+	typeKeys := computeTypeKeys(pkgs, targetFP)
 	for _, pf := range pkgs[:len(pkgs)-1] {
-		imp.registerLazy(pf, spec, computeAPIKey(pf, targetFP))
+		imp.registerLazy(pf, spec, computeAPIKey(pf, targetFP), typeKeys[pf.ImportPath])
 	}
 	imp.prefetchImports(entry.Imports)
 	entryCP, err := frontend.ParseAndCheck(frontend.Config{
@@ -59,12 +60,12 @@ func specializeEntryGraph(loader *Loader, pkgs []*PackageFiles, spec *target.Spe
 	}, entry.Sources)
 	if err != nil {
 		// Leave untouched so normal compilation reports the exact user error.
-		return pkgs
+		return pkgs, nil
 	}
 
 	out := specrun.Specialize(entryCP, entry.Sources)
 	if !out.Changed {
-		return pkgs
+		return pkgs, entryCP
 	}
 
 	// Update entry package sources & recompute its direct imports.
@@ -112,9 +113,9 @@ func specializeEntryGraph(loader *Loader, pkgs []*PackageFiles, spec *target.Spe
 	}
 
 	if !visit(newEntry.ImportPath) {
-		return pkgs
+		return pkgs, nil
 	}
-	return pruned
+	return pruned, nil
 }
 
 func extractImportsFromSources(sources []frontend.SourceFile) []string {

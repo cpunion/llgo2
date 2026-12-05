@@ -60,9 +60,19 @@ extern char** environ;
 #define LLGO2_TLS
 #endif
 
+// Storage qualifiers for cross-file runtime symbols (works in both parallel
+// multi-TU static archive builds and single-TU llgo2_rt.c builds).
+#ifdef LLGO2_RT_SINGLE_TU
+#define LLGO2_RT_DEF static
+#define LLGO2_RT_EXT static
+#define LLGO2_RT_WEAK_EXT static
+#else
+#define LLGO2_RT_DEF __attribute__((visibility("hidden")))
+#define LLGO2_RT_EXT extern __attribute__((visibility("hidden")))
+#define LLGO2_RT_WEAK_EXT extern __attribute__((weak, visibility("hidden")))
+#endif
+
 // ADR-08 Option 2: Uniform 1-word *funcval calling convention helpers.
-// Native targets pass *funcval in LLVM swiftself (X20 on arm64, R13 on amd64);
-// Wasm passes *funcval as plain leading parameter 0.
 #if defined(__clang__) && !defined(__wasm__)
 #define LLGO2_SWIFTCALL __attribute__((swiftcall))
 #define LLGO2_SWIFTSELF __attribute__((swift_context))
@@ -95,19 +105,457 @@ static inline bool llgo2_call_eq_fv(void* fv, const void* a, const void* b) {
     return ((eq_fv_t)fn)(fv, a, b);
 }
 
-// Cooperative preemption flag polled at loop headers / strip-mined chunk boundaries.
-_Atomic int32_t __llgo2_preempt_flag = 0;
+static inline uint64_t llgo2_wymix(uint64_t a, uint64_t b) {
+#if defined(__SIZEOF_INT128__)
+    __uint128_t r = (__uint128_t)a * (__uint128_t)b;
+    return (uint64_t)r ^ (uint64_t)(r >> 64);
+#else
+    uint64_t x = a ^ b;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    return x ^ (x >> 31);
+#endif
+}
 
-// Diagnostic counter tracking default-safe enterC/exitC transitions.
-_Atomic int64_t __llgo2_cwrap_count = 0;
-_Atomic int64_t __llgo2_in_c_count = 0;
-_Atomic int64_t __llgo2_sysmon_tick_count = 0;
-static _Atomic int64_t g_detached_m_count = 0;
-static _Atomic int64_t g_gc_parked_threads = 0;
-static _Atomic uint32_t g_gc_active_atomic = 0;
-static _Atomic uint32_t g_p_gate_futex = 0;
-static _Atomic int32_t  g_p_gate_waiters = 0;
-static int64_t  g_gomaxprocs = 1;
+// --- Core Go Runtime Value & Descriptor Types ---
+
+typedef struct {
+    const char* data;
+    int64_t     len;
+} llgo2_string;
+
+typedef struct {
+    void*   data;
+    int64_t len;
+    int64_t cap;
+} llgo2_slice;
+
+typedef struct {
+    void* vtable;
+    void* data;
+} llgo2_iface;
+
+// --- Unified RTTI (Go 1.27 internal/abi.*Type + 48-byte llgo2_rtype_meta prefix) ---
+
+#define LLGO2_RTYPE_MAGIC 0x4C4C474F32525459ULL
+
+typedef struct {
+    const char* name;
+    int64_t     name_len;
+    void*       fn;
+    void*       tfn;
+} llgo2_rmethod;
+
+typedef struct {
+    uint64_t             magic;
+    int64_t              hash;
+    const char*          name;
+    int64_t              name_len;
+    const llgo2_rmethod* methods;
+    int64_t              num_methods;
+} llgo2_rtype_meta;
+
+typedef struct llgo2_rtype {
+    int64_t  size;        // 0:  abi.Type.Size_
+    int64_t  ptrdata;     // 8:  abi.Type.PtrBytes
+    uint32_t hash32;      // 16: abi.Type.Hash
+    uint8_t  tflag;       // 20: abi.Type.TFlag
+    uint8_t  align;       // 21: abi.Type.Align_
+    uint8_t  field_align; // 22: abi.Type.FieldAlign_
+    uint8_t  kind;        // 23: abi.Type.Kind_ (low 5 bits = Go abi.Kind)
+    void*    eq_fv;       // 24: abi.Type.Equal (*funcval, 1 word)
+    void*    gcdata;      // 32: abi.Type.GCData
+    int32_t  str_off;     // 40: abi.Type.Str
+    int32_t  ptr_to_this; // 44: abi.Type.PtrToThis
+} llgo2_rtype;
+
+typedef struct {
+    int32_t  pkg_path;
+    uint16_t mcount;
+    uint16_t xcount;
+    uint32_t moff;
+    uint32_t pad;
+} llgo2_abi_uncommon;
+
+typedef struct {
+    int32_t name;
+    int32_t mtyp;
+    int32_t ifn;
+    int32_t tfn;
+} llgo2_abi_method;
+
+static inline const llgo2_rtype_meta* rtype_get_meta(const llgo2_rtype* rt) {
+    if (!rt) return NULL;
+    const llgo2_rtype_meta* m = ((const llgo2_rtype_meta*)rt) - 1;
+    if (m->magic != LLGO2_RTYPE_MAGIC) return NULL;
+    return m;
+}
+
+static inline llgo2_abi_uncommon* rtype_get_uncommon(llgo2_rtype* rt) {
+    if (!rt || (rt->tflag & 1u) == 0) return NULL;
+    size_t off = 48;
+    switch (rt->kind & 0x1Fu) {
+        case 17: off = 72; break;  // Array
+        case 18: off = 64; break;  // Chan
+        case 19: off = 56; break;  // Func
+        case 20: off = 80; break;  // Interface
+        case 21: off = 136; break; // Map
+        case 22: off = 56; break;  // Pointer
+        case 23: off = 56; break;  // Slice
+        case 25: off = 80; break;  // Struct
+        default: off = 48; break;
+    }
+    return (llgo2_abi_uncommon*)((char*)rt + off);
+}
+
+// --- Lightweight 4-byte OS Futex & Atomic Spin-Futex Lock ---
+
+static inline void llgo2_cpu_pause(void) {
+#if defined(__aarch64__) || defined(__arm64__)
+    __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    __asm__ volatile("pause" ::: "memory");
+#endif
+}
+
+static inline void llgo2_spill_callee_saved_regs(volatile uintptr_t out[16]) {
+    for (int i = 0; i < 16; i++) out[i] = 0;
+#if defined(__aarch64__) || defined(__arm64__)
+    __asm__ volatile(
+        "stp x19, x20, [%0, #0]\n\t"
+        "stp x21, x22, [%0, #16]\n\t"
+        "stp x23, x24, [%0, #32]\n\t"
+        "stp x25, x26, [%0, #48]\n\t"
+        "stp x27, x28, [%0, #64]\n\t"
+        "str x29, [%0, #80]\n\t"
+        :
+        : "r"(out)
+        : "memory");
+#elif defined(__x86_64__)
+    __asm__ volatile(
+        "movq %%rbx, 0(%0)\n\t"
+        "movq %%rbp, 8(%0)\n\t"
+        "movq %%r12, 16(%0)\n\t"
+        "movq %%r13, 24(%0)\n\t"
+        "movq %%r14, 32(%0)\n\t"
+        "movq %%r15, 40(%0)\n\t"
+        :
+        : "r"(out)
+        : "memory");
+#else
+    (void)out;
+#endif
+}
+
+static inline void llgo2_futex_wait(_Atomic uint32_t* addr, uint32_t expected) {
+#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
+    __ulock_wait(LLGO2_UL_COMPARE_AND_WAIT | LLGO2_ULF_NO_ERRNO, (void*)addr, (uint64_t)expected, 0);
+#elif defined(__linux__) && LLGO2_HAS_PTHREAD
+    syscall(SYS_futex, (uint32_t*)addr, FUTEX_WAIT_PRIVATE, expected, NULL, NULL, 0);
+#elif LLGO2_HAS_PTHREAD
+    (void)addr; (void)expected;
+    sched_yield();
+#else
+    (void)addr; (void)expected;
+#endif
+}
+
+static inline void llgo2_futex_wait_timeout(_Atomic uint32_t* addr, uint32_t expected, int64_t timeout_ns) {
+    if (timeout_ns <= 0) {
+        llgo2_futex_wait(addr, expected);
+        return;
+    }
+#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
+    int64_t us = (timeout_ns + 999) / 1000;
+    if (us < 1) us = 1;
+    if (us > 0x7fffffffLL) us = 0x7fffffffLL;
+    __ulock_wait(LLGO2_UL_COMPARE_AND_WAIT | LLGO2_ULF_NO_ERRNO, (void*)addr, (uint64_t)expected, (uint32_t)us);
+#elif defined(__linux__) && LLGO2_HAS_PTHREAD
+    struct timespec rel;
+    rel.tv_sec = (time_t)(timeout_ns / 1000000000LL);
+    rel.tv_nsec = (long)(timeout_ns % 1000000000LL);
+    syscall(SYS_futex, (uint32_t*)addr, FUTEX_WAIT_PRIVATE, expected, &rel, NULL, 0);
+#elif LLGO2_HAS_PTHREAD
+    (void)addr; (void)expected;
+    struct timespec ts;
+    ts.tv_sec = (time_t)(timeout_ns / 1000000000LL);
+    ts.tv_nsec = (long)(timeout_ns % 1000000000LL);
+    if (ts.tv_sec > 0 || ts.tv_nsec > 1000000) { ts.tv_sec = 0; ts.tv_nsec = 1000000; }
+    nanosleep(&ts, NULL);
+#else
+    (void)addr; (void)expected; (void)timeout_ns;
+#endif
+}
+
+static inline void llgo2_futex_wake(_Atomic uint32_t* addr, int count) {
+#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
+    uint32_t op = LLGO2_UL_COMPARE_AND_WAIT | LLGO2_ULF_NO_ERRNO | (count > 1 ? LLGO2_ULF_WAKE_ALL : 0u);
+    __ulock_wake(op, (void*)addr, 0);
+#elif defined(__linux__) && LLGO2_HAS_PTHREAD
+    syscall(SYS_futex, (uint32_t*)addr, FUTEX_WAKE_PRIVATE, count, NULL, NULL, 0);
+#else
+    (void)addr; (void)count;
+#endif
+}
+
+typedef struct {
+    _Atomic uint32_t state;
+} llgo2_fast_mutex;
+
+static inline void llgo2_fast_lock(llgo2_fast_mutex* m) {
+    uint32_t c = 0;
+    if (__builtin_expect(atomic_compare_exchange_strong_explicit(
+            &m->state, &c, 1u, memory_order_acquire, memory_order_relaxed), 1)) {
+        return;
+    }
+    for (int spin = 0; spin < 32; spin++) {
+        if (atomic_load_explicit(&m->state, memory_order_relaxed) == 0) {
+            c = 0;
+            if (atomic_compare_exchange_weak_explicit(
+                    &m->state, &c, 1u, memory_order_acquire, memory_order_relaxed)) {
+                return;
+            }
+        }
+        llgo2_cpu_pause();
+    }
+    if (c != 2u) {
+        c = atomic_exchange_explicit(&m->state, 2u, memory_order_acquire);
+    }
+    while (c != 0) {
+        llgo2_futex_wait(&m->state, 2u);
+        c = atomic_exchange_explicit(&m->state, 2u, memory_order_acquire);
+    }
+}
+
+static inline void llgo2_fast_unlock(llgo2_fast_mutex* m) {
+    if (__builtin_expect(atomic_fetch_sub_explicit(&m->state, 1u, memory_order_release) != 1u, 0)) {
+        atomic_store_explicit(&m->state, 0u, memory_order_release);
+        llgo2_futex_wake(&m->state, 1);
+    }
+}
+
+// --- Per-M State & Coroutine / Channel / Synctest / EH Shared Types ---
+
+#define LLGO2_WAIT_RUNNING    0u
+#define LLGO2_WAIT_CHAN_RECV  1u
+#define LLGO2_WAIT_CHAN_SEND  2u
+#define LLGO2_WAIT_SELECT     3u
+#define LLGO2_WAIT_SEMACQUIRE 4u
+#define LLGO2_WAIT_SLEEP      5u
+#define LLGO2_WAIT_RUNNABLE   6u
+
+#define LLGO2_MAX_M_STATES 640
+typedef struct __attribute__((aligned(64))) llgo2_m_state {
+    _Atomic uint64_t  in_c_since;
+    _Atomic uint32_t  detached;
+    _Atomic uint32_t  in_use;
+    _Atomic uintptr_t gc_parked_sp;
+    uintptr_t         gc_stack_hi;
+    _Atomic uintptr_t cur_coro;
+    _Atomic uintptr_t parked_fp;
+    _Atomic uintptr_t parked_resume_pc;
+    _Atomic uint8_t   wait_reason;
+    _Atomic uint8_t   gc_idle;
+#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
+    mach_port_t       mach_thread;
+#endif
+} llgo2_m_state;
+
+typedef int32_t (*llgo2_resume_fn)(void* frame);
+
+struct llgo2_coro;
+struct llgo2_chan;
+struct llgo2_synctest_bubble;
+
+typedef struct llgo2_synctest_sleep {
+    struct llgo2_synctest_sleep* next;
+    int64_t                      when;
+    _Atomic uint32_t             wake_word;
+} llgo2_synctest_sleep;
+
+typedef struct llgo2_synctest_bubble {
+    llgo2_fast_mutex       mu;
+    _Atomic uint32_t       wake_seq;
+    int64_t                now_ns;
+    int64_t                total;
+    int64_t                running;
+    int64_t                active_refs;
+    int64_t                waiter_count;
+    _Atomic uint32_t       waiter_wake;
+    uint8_t                root_done;
+    llgo2_synctest_sleep*  sleeps;
+} llgo2_synctest_bubble;
+
+#define LLGO2_SELECT_MAX_WATCH 32
+
+typedef struct llgo2_select_node {
+    struct llgo2_coro*        coro;
+    struct llgo2_chan*        ch;
+    struct llgo2_select_node* prev;
+    struct llgo2_select_node* next;
+    uint8_t                   is_send;
+    uint8_t                   linked;
+} llgo2_select_node;
+
+typedef struct llgo2_coro {
+    llgo2_resume_fn    resume;
+    void*              frame;
+    struct llgo2_coro* next;
+    struct llgo2_coro* sync_prev;
+    void*              send_src;
+    void*              recv_dst;
+    bool*              recv_ok;
+    _Atomic uint32_t   wake_word;
+    uint8_t            handoff_done;
+    uint8_t            done;
+    _Atomic uint8_t    running;
+    _Atomic uint8_t    pending_wake;
+    uint8_t            is_main;
+    uint8_t            is_sync_waiter;
+    uint8_t            select_n;
+    uint8_t            select_overflow;
+    uint8_t            panic_on_fault;
+    _Atomic uint8_t    wait_reason;
+    uintptr_t          wait_pc;
+    uint64_t           gid;
+    uint64_t           creator_gid;
+    uintptr_t          creator_pcs[3];
+    llgo2_synctest_bubble* bubble;
+    _Atomic uint8_t    durably_blocked;
+    llgo2_select_node  select_nodes[LLGO2_SELECT_MAX_WATCH];
+} llgo2_coro;
+
+typedef struct llgo2_chan {
+    llgo2_fast_mutex   mu;
+    _Atomic uint8_t    has_select_waiters;
+    _Atomic uint8_t    has_select_send_waiters;
+    uint32_t           select_send_count;
+    int64_t            elem_size;
+    int64_t            cap;
+    int64_t            count;
+    int64_t            head;
+    int64_t            tail;
+    uint8_t*           buf;
+    bool               elem_has_ptr;
+    bool               closed;
+    llgo2_coro*        sendq_head;
+    llgo2_coro*        sendq_tail;
+    llgo2_coro*        recvq_head;
+    llgo2_coro*        recvq_tail;
+    uint8_t*           handoff_buf;
+    bool               has_handoff;
+    void*              select_recv_tag;
+    llgo2_select_node* select_head;
+    struct llgo2_chan* all_next;
+    llgo2_synctest_bubble* bubble;
+} llgo2_chan;
+
+#define LLGO2_CORO_CHUNK_CAP 256
+typedef struct llgo2_coro_chunk {
+    struct llgo2_coro_chunk* next;
+    llgo2_coro               slots[LLGO2_CORO_CHUNK_CAP];
+} llgo2_coro_chunk;
+
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+typedef struct {
+    struct _Unwind_Exception ue;
+    llgo2_iface              val;
+    int                      recovered;
+    int                      is_goexit;
+    int                      is_fault;
+    uintptr_t*               snap_pcs;
+    uintptr_t*               snap_fps;
+    int64_t                  snap_len;
+} llgo2_eh_exception;
+
+typedef struct llgo2_eh_catch_slot {
+    struct llgo2_eh_catch_slot* prev;
+    llgo2_eh_exception*         ex;
+    int64_t                     active;
+    void*                       defer_fp;
+} llgo2_eh_catch_slot;
+
+LLGO2_RT_EXT LLGO2_TLS llgo2_eh_catch_slot* tls_eh_catch_top;
+#endif
+
+// --- Shared Core Globals (defined in rt_core.c) ---
+
+extern _Atomic int32_t __llgo2_preempt_flag;
+extern _Atomic int64_t __llgo2_cwrap_count;
+extern _Atomic int64_t __llgo2_in_c_count;
+extern _Atomic int64_t __llgo2_sysmon_tick_count;
+extern llgo2_m_state __llgo2_m_states[LLGO2_MAX_M_STATES];
+extern LLGO2_TLS llgo2_m_state* __llgo2_tls_m_state;
+
+LLGO2_RT_EXT _Atomic int64_t  g_detached_m_count;
+LLGO2_RT_EXT _Atomic int64_t  g_gc_parked_threads;
+LLGO2_RT_EXT _Atomic uint32_t g_gc_active_atomic;
+LLGO2_RT_EXT int64_t          g_gomaxprocs;
+LLGO2_RT_EXT _Atomic int32_t  g_m_states_hi;
+LLGO2_RT_EXT _Atomic uint32_t g_m_states_spin;
+LLGO2_RT_EXT _Atomic uint64_t g_llgo2_total_mallocs;
+LLGO2_RT_EXT _Atomic uint64_t g_llgo2_total_alloc_bytes;
+LLGO2_RT_EXT LLGO2_TLS uint8_t* tls_bump_cur;
+LLGO2_RT_EXT LLGO2_TLS uint8_t* tls_bump_end;
+
+LLGO2_RT_EXT _Atomic int32_t g_synctest_active;
+LLGO2_RT_EXT LLGO2_TLS llgo2_synctest_bubble* tls_cur_bubble;
+LLGO2_RT_EXT llgo2_coro* g_all_coros;
+LLGO2_RT_EXT llgo2_coro* g_rq_head;
+LLGO2_RT_EXT llgo2_coro* g_rq_tail;
+LLGO2_RT_EXT LLGO2_TLS llgo2_coro* tls_cur_coro;
+LLGO2_RT_EXT llgo2_chan* g_all_chans;
+LLGO2_RT_EXT _Atomic int64_t g_total_coros;
+LLGO2_RT_EXT _Atomic int64_t g_busy_workers;
+LLGO2_RT_EXT _Atomic bool    g_sched_done;
+LLGO2_RT_EXT bool            g_multi_core;
+LLGO2_RT_EXT llgo2_coro_chunk* g_coro_chunks;
+LLGO2_RT_EXT llgo2_fast_mutex  g_coro_pool_mu;
+LLGO2_RT_EXT _Atomic bool g_bg_workers_started;
+LLGO2_RT_EXT _Atomic bool g_main_is_coro;
+LLGO2_RT_EXT uint8_t      g_sigpipe_inherited_ign;
+
+#if LLGO2_HAS_PTHREAD
+LLGO2_RT_EXT llgo2_fast_mutex g_gc_mu;
+LLGO2_RT_EXT llgo2_fast_mutex g_sched_mu;
+LLGO2_RT_EXT _Atomic uint32_t g_sched_futex;
+LLGO2_RT_EXT _Atomic int64_t  g_sched_waiters_atomic;
+LLGO2_RT_EXT _Atomic int64_t  g_sched_sleeping;
+#define GC_LOCK()      do { if (__builtin_expect(g_multi_core, 0)) llgo2_fast_lock(&g_gc_mu); } while (0)
+#define GC_UNLOCK()    do { if (__builtin_expect(g_multi_core, 0)) llgo2_fast_unlock(&g_gc_mu); } while (0)
+#define SCHED_LOCK()   do { if (__builtin_expect(g_multi_core, 0)) llgo2_fast_lock(&g_sched_mu); } while (0)
+#define SCHED_UNLOCK() do { if (__builtin_expect(g_multi_core, 0)) llgo2_fast_unlock(&g_sched_mu); } while (0)
+static inline void sched_signal_locked(void) {
+    if (!g_multi_core) return;
+    if (atomic_load_explicit(&g_sched_waiters_atomic, memory_order_acquire) > 0) {
+        int64_t detached = atomic_load_explicit(&g_detached_m_count, memory_order_relaxed);
+        int64_t active_cpu = g_busy_workers - detached;
+        if (active_cpu < g_gomaxprocs) {
+            atomic_fetch_add_explicit(&g_sched_futex, 1u, memory_order_release);
+            if (atomic_load_explicit(&g_sched_sleeping, memory_order_acquire) > 0) {
+                llgo2_futex_wake(&g_sched_futex, 1);
+            }
+        }
+    }
+}
+static inline void sched_bcast_locked(void) {
+    if (!g_multi_core) return;
+    atomic_fetch_add_explicit(&g_sched_futex, 1u, memory_order_release);
+    if (atomic_load_explicit(&g_sched_sleeping, memory_order_acquire) > 0) {
+        llgo2_futex_wake(&g_sched_futex, 1024);
+    }
+}
+#define SCHED_SIGNAL() sched_signal_locked()
+#define SCHED_BCAST()  sched_bcast_locked()
+#else
+#define GC_LOCK()      ((void)0)
+#define GC_UNLOCK()    ((void)0)
+#define SCHED_LOCK()   ((void)0)
+#define SCHED_UNLOCK() ((void)0)
+#define SCHED_SIGNAL() ((void)0)
+#define SCHED_BCAST()  ((void)0)
+#endif
+
+// --- Inline Stack / Per-M / Bump Alloc Helpers ---
 
 static inline uintptr_t llgo2_current_stack_top(void) {
 #if defined(__APPLE__) && LLGO2_HAS_PTHREAD
@@ -129,46 +577,9 @@ static inline uintptr_t llgo2_current_stack_top(void) {
 #endif
 }
 
-// Goroutine wait state codes (shared between C runtime and Go runtime.Stack).
-#define LLGO2_WAIT_RUNNING    0u
-#define LLGO2_WAIT_CHAN_RECV  1u
-#define LLGO2_WAIT_CHAN_SEND  2u
-#define LLGO2_WAIT_SELECT     3u
-#define LLGO2_WAIT_SEMACQUIRE 4u
-#define LLGO2_WAIT_SLEEP      5u
-#define LLGO2_WAIT_RUNNABLE   6u
-
-// ADR-09: Per-M 64B-aligned C-call state table for ~1ns inline TLS enter/exit
-// and lazy sysmon Detach-M (zero atomic RMW, zero global cache-line bounces).
-#define LLGO2_MAX_M_STATES 640
-typedef struct __attribute__((aligned(64))) llgo2_m_state {
-    _Atomic uint64_t  in_c_since;   // 0 = in Go, 1 = entered C, >=2 = sysmon timestamp
-    _Atomic uint32_t  detached;     // 0 = normal, 1 = detached by sysmon -> exitsyscall_slow
-    _Atomic uint32_t  in_use;       // 0 = free, 1 = owned by OS thread
-    _Atomic uintptr_t gc_parked_sp; // Non-zero while parked in __llgo2_coro_run_sync
-    uintptr_t         gc_stack_hi;  // High address (top) of this OS thread's C stack
-    _Atomic uintptr_t cur_coro;         // Currently executing llgo2_coro* on this OS thread (0 if idle)
-    _Atomic uintptr_t parked_fp;        // Valid FP while parked in futex/sema/sleep (0 if running)
-    _Atomic uintptr_t parked_resume_pc; // Resume fn PC+1 when parked in __llgo2_coro_run_sync
-    _Atomic uint8_t   wait_reason;      // LLGO2_WAIT_* state while parked
-    _Atomic uint8_t   gc_idle;          // 1 while bg_worker is parked idle with no live Go roots
-#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
-    mach_port_t       mach_thread;  // Darwin Mach thread port for STW GC register+stack scan
-#endif
-} llgo2_m_state;
-
-llgo2_m_state __llgo2_m_states[LLGO2_MAX_M_STATES];
-static _Atomic int32_t g_m_states_hi = 1;
-static _Atomic uint32_t g_m_states_spin = 0;
-LLGO2_TLS llgo2_m_state* __llgo2_tls_m_state = &__llgo2_m_states[0];
-
 static inline void llgo2_m_states_lock(void) {
     while (atomic_exchange_explicit(&g_m_states_spin, 1u, memory_order_acquire) != 0u) {
-#if defined(__aarch64__) || defined(__arm64__)
-        __asm__ volatile("yield" ::: "memory");
-#elif defined(__x86_64__) || defined(__i386__)
-        __asm__ volatile("pause" ::: "memory");
-#endif
+        llgo2_cpu_pause();
     }
 }
 
@@ -231,280 +642,12 @@ static inline void llgo2_m_state_release(llgo2_m_state* m) {
     llgo2_m_states_unlock();
 }
 
-void __llgo2_exitsyscall_slow(void* raw_m) {
-    llgo2_m_state* m = (llgo2_m_state*)raw_m;
-    if (!m) return;
-    if (atomic_exchange_explicit(&m->detached, 0u, memory_order_acq_rel) != 0) {
-        atomic_fetch_sub_explicit(&g_detached_m_count, 1, memory_order_relaxed);
-    }
-}
-
-void __llgo2_rt_init(void) {
-    atomic_store_explicit(&__llgo2_preempt_flag, 0, memory_order_relaxed);
-    atomic_store_explicit(&__llgo2_m_states[0].in_c_since, 0u, memory_order_relaxed);
-    atomic_store_explicit(&__llgo2_m_states[0].detached, 0u, memory_order_relaxed);
-    atomic_store_explicit(&__llgo2_m_states[0].cur_coro, 0u, memory_order_relaxed);
-    atomic_store_explicit(&__llgo2_m_states[0].parked_fp, 0u, memory_order_relaxed);
-    atomic_store_explicit(&__llgo2_m_states[0].parked_resume_pc, 0u, memory_order_relaxed);
-    atomic_store_explicit(&__llgo2_m_states[0].wait_reason, LLGO2_WAIT_RUNNING, memory_order_relaxed);
-    atomic_store_explicit(&__llgo2_m_states[0].gc_idle, 0u, memory_order_relaxed);
-    atomic_store_explicit(&__llgo2_m_states[0].in_use, 1u, memory_order_relaxed);
-    __llgo2_m_states[0].gc_stack_hi = llgo2_current_stack_top();
-#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
-    __llgo2_m_states[0].mach_thread = mach_thread_self();
-#endif
-    __llgo2_tls_m_state = &__llgo2_m_states[0];
-#if LLGO2_HAS_PTHREAD
-    const char* env = getenv("GOMAXPROCS");
-    if (!env || !env[0]) {
-        env = getenv("LLGO2_GOMAXPROCS");
-    }
-    if (env && env[0]) {
-        int64_t n = strtoll(env, NULL, 10);
-        if (n >= 1 && n <= 64) {
-            g_gomaxprocs = n;
-        }
-    }
-#endif
-}
-
-int64_t __llgo2_num_cpu(void) {
-#if LLGO2_HAS_PTHREAD
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-    return n >= 1 ? (int64_t)n : 1;
-#else
-    return 1;
-#endif
-}
-
-// --- Lightweight 4-byte OS Futex & Atomic Spin-Futex Lock ---
-static inline void llgo2_cpu_pause(void) {
-#if defined(__aarch64__) || defined(__arm64__)
-    __asm__ volatile("yield" ::: "memory");
-#elif defined(__x86_64__) || defined(__i386__)
-    __asm__ volatile("pause" ::: "memory");
-#endif
-}
-
-// Spill callee-saved general-purpose registers onto the C stack for conservative
-// GC root scanning without pulling in libc setjmp/longjmp symbols on DWARF-EH targets.
-static inline void llgo2_spill_callee_saved_regs(volatile uintptr_t out[16]) {
-    for (int i = 0; i < 16; i++) out[i] = 0;
-#if defined(__aarch64__) || defined(__arm64__)
-    __asm__ volatile(
-        "stp x19, x20, [%0, #0]\n\t"
-        "stp x21, x22, [%0, #16]\n\t"
-        "stp x23, x24, [%0, #32]\n\t"
-        "stp x25, x26, [%0, #48]\n\t"
-        "stp x27, x28, [%0, #64]\n\t"
-        "str x29, [%0, #80]\n\t"
-        :
-        : "r"(out)
-        : "memory");
-#elif defined(__x86_64__)
-    __asm__ volatile(
-        "movq %%rbx, 0(%0)\n\t"
-        "movq %%rbp, 8(%0)\n\t"
-        "movq %%r12, 16(%0)\n\t"
-        "movq %%r13, 24(%0)\n\t"
-        "movq %%r14, 32(%0)\n\t"
-        "movq %%r15, 40(%0)\n\t"
-        :
-        : "r"(out)
-        : "memory");
-#else
-    (void)out;
-#endif
-}
-
-static inline void llgo2_futex_wait(_Atomic uint32_t* addr, uint32_t expected) {
-#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
-    __ulock_wait(LLGO2_UL_COMPARE_AND_WAIT | LLGO2_ULF_NO_ERRNO, (void*)addr, (uint64_t)expected, 0);
-#elif defined(__linux__) && LLGO2_HAS_PTHREAD
-    syscall(SYS_futex, (uint32_t*)addr, FUTEX_WAIT_PRIVATE, expected, NULL, NULL, 0);
-#elif LLGO2_HAS_PTHREAD
-    (void)addr; (void)expected;
-    sched_yield();
-#else
-    (void)addr; (void)expected;
-#endif
-}
-
-// Wait on futex up to timeout_ns nanoseconds (0 = infinite).
-static inline void llgo2_futex_wait_timeout(_Atomic uint32_t* addr, uint32_t expected, int64_t timeout_ns) {
-    if (timeout_ns <= 0) {
-        llgo2_futex_wait(addr, expected);
-        return;
-    }
-#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
-    int64_t us = (timeout_ns + 999) / 1000;
-    if (us < 1) us = 1;
-    if (us > 0x7fffffffLL) us = 0x7fffffffLL;
-    __ulock_wait(LLGO2_UL_COMPARE_AND_WAIT | LLGO2_ULF_NO_ERRNO, (void*)addr, (uint64_t)expected, (uint32_t)us);
-#elif defined(__linux__) && LLGO2_HAS_PTHREAD
-    struct timespec rel;
-    rel.tv_sec = (time_t)(timeout_ns / 1000000000LL);
-    rel.tv_nsec = (long)(timeout_ns % 1000000000LL);
-    syscall(SYS_futex, (uint32_t*)addr, FUTEX_WAIT_PRIVATE, expected, &rel, NULL, 0);
-#elif LLGO2_HAS_PTHREAD
-    (void)addr; (void)expected;
-    struct timespec ts;
-    ts.tv_sec = (time_t)(timeout_ns / 1000000000LL);
-    ts.tv_nsec = (long)(timeout_ns % 1000000000LL);
-    if (ts.tv_sec > 0 || ts.tv_nsec > 1000000) { ts.tv_sec = 0; ts.tv_nsec = 1000000; }
-    nanosleep(&ts, NULL);
-#else
-    (void)addr; (void)expected; (void)timeout_ns;
-#endif
-}
-
-static inline void llgo2_futex_wake(_Atomic uint32_t* addr, int count) {
-#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
-    uint32_t op = LLGO2_UL_COMPARE_AND_WAIT | LLGO2_ULF_NO_ERRNO | (count > 1 ? LLGO2_ULF_WAKE_ALL : 0u);
-    __ulock_wake(op, (void*)addr, 0);
-#elif defined(__linux__) && LLGO2_HAS_PTHREAD
-    syscall(SYS_futex, (uint32_t*)addr, FUTEX_WAKE_PRIVATE, count, NULL, NULL, 0);
-#else
-    (void)addr; (void)count;
-#endif
-}
-
-// 4-byte futex mutex: 0 = unlocked, 1 = locked (uncontended), 2 = locked with waiters.
-typedef struct {
-    _Atomic uint32_t state;
-} llgo2_fast_mutex;
-
-static inline void llgo2_fast_lock(llgo2_fast_mutex* m) {
-    uint32_t c = 0;
-    if (__builtin_expect(atomic_compare_exchange_strong_explicit(
-            &m->state, &c, 1u, memory_order_acquire, memory_order_relaxed), 1)) {
-        return;
-    }
-    for (int spin = 0; spin < 32; spin++) {
-        if (atomic_load_explicit(&m->state, memory_order_relaxed) == 0) {
-            c = 0;
-            if (atomic_compare_exchange_weak_explicit(
-                    &m->state, &c, 1u, memory_order_acquire, memory_order_relaxed)) {
-                return;
-            }
-        }
-        llgo2_cpu_pause();
-    }
-    if (c != 2u) {
-        c = atomic_exchange_explicit(&m->state, 2u, memory_order_acquire);
-    }
-    while (c != 0) {
-        llgo2_futex_wait(&m->state, 2u);
-        c = atomic_exchange_explicit(&m->state, 2u, memory_order_acquire);
-    }
-}
-
-static inline void llgo2_fast_unlock(llgo2_fast_mutex* m) {
-    if (__builtin_expect(atomic_fetch_sub_explicit(&m->state, 1u, memory_order_release) != 1u, 0)) {
-        atomic_store_explicit(&m->state, 0u, memory_order_release);
-        llgo2_futex_wake(&m->state, 1);
-    }
-}
-
-// __llgo2_yield is defined in rt_coro_chan.c so it can also clear select watch state.
-
-void __llgo2_enter_c(void) {
-    llgo2_m_state* m = __llgo2_tls_m_state;
-    if (__builtin_expect(m != NULL, 1)) {
-        atomic_store_explicit(&m->in_c_since, 1u, memory_order_relaxed);
-    }
-}
-
-void __llgo2_exit_c(void) {
-    llgo2_m_state* m = __llgo2_tls_m_state;
-    if (__builtin_expect(m != NULL, 1)) {
-        atomic_store_explicit(&m->in_c_since, 0u, memory_order_relaxed);
-    atomic_store_explicit(&m->cur_coro, 0u, memory_order_relaxed);
-    atomic_store_explicit(&m->parked_fp, 0u, memory_order_relaxed);
-    atomic_store_explicit(&m->parked_resume_pc, 0u, memory_order_relaxed);
-    atomic_store_explicit(&m->wait_reason, LLGO2_WAIT_RUNNING, memory_order_relaxed);
-        if (__builtin_expect(atomic_load_explicit(&m->detached, memory_order_relaxed) != 0, 0)) {
-            __llgo2_exitsyscall_slow(m);
-        }
-    }
-}
-
-int64_t __llgo2_cwrap_get(void) {
-    return atomic_load_explicit(&__llgo2_cwrap_count, memory_order_relaxed);
-}
-
-int64_t __llgo2_set_gomaxprocs(int64_t n) {
-    int64_t prev = g_gomaxprocs;
-    if (n >= 1 && n <= 64) {
-        g_gomaxprocs = n;
-    }
-    return prev;
-}
-
-int64_t __llgo2_sysmon_ticks(void) {
-    return atomic_load_explicit(&__llgo2_sysmon_tick_count, memory_order_relaxed);
-}
-
-int64_t __llgo2_time_ns(void) {
-#if LLGO2_HAS_PTHREAD
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
-#else
-    return 0;
-#endif
-}
-
-// Coroutine-friendly non-blocking mutex, WaitGroup, and atomic primitives.
-bool __llgo2_mutex_trylock(int64_t* state) {
-    int64_t expected = 0;
-    return atomic_compare_exchange_strong((_Atomic int64_t*)state, &expected, 1);
-}
-
-void __llgo2_mutex_unlock(int64_t* state) {
-    atomic_store((_Atomic int64_t*)state, 0);
-}
-
-void __llgo2_wg_add(int64_t* state, int64_t delta) {
-    atomic_fetch_add((_Atomic int64_t*)state, delta);
-}
-
-bool __llgo2_wg_is_zero(int64_t* state) {
-    return atomic_load((_Atomic int64_t*)state) <= 0;
-}
-
-int64_t __llgo2_atomic_add64(int64_t* p, int64_t delta) {
-    return atomic_fetch_add((_Atomic int64_t*)p, delta) + delta;
-}
-
-int64_t __llgo2_atomic_load64(int64_t* p) {
-    return atomic_load((_Atomic int64_t*)p);
-}
-
-// Forward declarations for M4 Precise GoGC allocator and zero-size base address.
-extern uint8_t __llgo2_zerobase;
-#define g_llgo2_zerobase __llgo2_zerobase
-void* __llgo2_alloc_gc(int64_t size, int64_t ptrdata, uint64_t bitmap);
-
-// Zero-initialized heap allocation (delegates to M4 exact GoGC allocator).
-void* __llgo2_alloc(int64_t size) {
-    return __llgo2_alloc_gc(size, 0, 0);
-}
-
-// Per-thread 64 KiB bump-pointer slab for small immutable strings & slice
-// backing buffers (<= 512 B): 2-instruction fast path with zero lock and zero
-// per-object malloc/calloc overhead.
-static _Atomic uint64_t g_llgo2_total_mallocs = 0;
-static _Atomic uint64_t g_llgo2_total_alloc_bytes = 0;
-
 static inline void llgo2_record_alloc(size_t n) {
     atomic_fetch_add_explicit(&g_llgo2_total_mallocs, 1u, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_llgo2_total_alloc_bytes, (uint64_t)n, memory_order_relaxed);
 }
 
 #define LLGO2_TLS_SLAB_SIZE (64 * 1024)
-static LLGO2_TLS uint8_t* tls_bump_cur = NULL;
-static LLGO2_TLS uint8_t* tls_bump_end = NULL;
 
 static inline void* llgo2_tls_bump_alloc(size_t n) {
     llgo2_record_alloc(n ? n : 1);
@@ -526,10 +669,55 @@ static inline void* llgo2_tls_bump_alloc(size_t n) {
     return calloc(1, n ? n : 1);
 }
 
-typedef struct {
-    const char* data;
-    int64_t     len;
-} llgo2_string;
+// --- Cross-Unit Function Prototypes ---
 
+extern uint8_t __llgo2_zerobase;
+#define g_llgo2_zerobase __llgo2_zerobase
+
+void  __llgo2_rt_init(void);
+void  __llgo2_exitsyscall_slow(void* raw_m);
+int64_t __llgo2_num_cpu(void);
+void  __llgo2_enter_c(void);
+void  __llgo2_exit_c(void);
+int64_t __llgo2_cwrap_get(void);
+int64_t __llgo2_set_gomaxprocs(int64_t n);
+int64_t __llgo2_sysmon_ticks(void);
+int64_t __llgo2_time_ns(void);
+void* __llgo2_alloc_gc(int64_t size, int64_t ptrdata, uint64_t bitmap);
+void* __llgo2_alloc(int64_t size);
+void  __llgo2_gc_collect(void);
+void  __llgo2_yield(void);
+void  __llgo2_entersyscall(void);
+void  __llgo2_exitsyscall(void);
+void  __llgo2_sched_ensure_bg(void);
+void  __llgo2_sched_wake_one_on_detach(void);
+void  __llgo2_cur_goroutine_info(uint64_t* out_gid, uint64_t* out_cgid, uintptr_t out_cpcs[3]);
+void  __llgo2_tls_lq_flush(void);
+void  __llgo2_coro_run_sync(void* resume_fn, void* frame);
+bool  __llgo2_iface_eq(void* va, void* da, void* vb, void* db, int64_t a_empty, int64_t b_empty);
+void  __llgo2_gopanic_marker(void);
+void  __llgo2_coro_pool_lock(void);
+void  __llgo2_coro_pool_unlock(void);
+int64_t __llgo2_pc_file_line(uintptr_t pc, char* file_out, int64_t file_cap, int64_t* line_out, uintptr_t* entry_out);
+
+LLGO2_RT_EXT void panic_throw_cstr(const char* msg);
+LLGO2_RT_EXT void panic_throw_c_runtime_error(const char* msg);
+LLGO2_RT_EXT void panic_throw_runtime_error(const char* msg);
+LLGO2_RT_EXT void llgo2_format_go_float(double v, char* out, size_t out_sz, bool force_sign);
+LLGO2_RT_EXT llgo2_coro* rq_pop_locked(void);
+LLGO2_RT_EXT void rq_push_locked(llgo2_coro* c);
+LLGO2_RT_EXT void coro_unlink_and_free_locked(llgo2_coro* c);
+LLGO2_RT_EXT void synctest_signal_idle_locked(llgo2_synctest_bubble* b);
+LLGO2_RT_EXT bool sema_try_help_coro(void);
+LLGO2_RT_EXT int64_t llgo2_walk_fp_pairs(uintptr_t fp, uintptr_t stack_lo, uintptr_t stack_hi, uintptr_t* pcs, uintptr_t* fps, int64_t cap);
+
+// Weak cross-unit hooks so small programs don't pull optional subsystems from rt.a.
+LLGO2_RT_WEAK_EXT void llgo2_map_gc_scan(void* raw_m, void* wl_ptr, void (*mark_fn)(void*, void*));
+LLGO2_RT_WEAK_EXT void llgo2_map_free_contents(void* raw_m);
+#ifdef LLGO2_RT_SINGLE_TU
+extern bool __llgo2_pcln_contains_pc(uintptr_t raw_pc);
+#else
+extern bool __llgo2_pcln_contains_pc(uintptr_t raw_pc) __attribute__((weak));
+#endif
 
 #endif // LLGO2_RT_CORE_H

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/xgo-dev/llgo2/backend"
@@ -38,7 +39,7 @@ func NewCache(dir string) (*Cache, error) {
 // native companion files, and dependency ActionIDs.
 func ComputeActionID(pf *PackageFiles, targetFP string, opt backend.OptLevel, depIDs map[string]string, nativeBytes map[string][]byte) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "v=llgo2-m22-eh56\npkg=%s\ntarget=%s\ngover=%s\nopt=%d\n", pf.ImportPath, targetFP, pf.GoVersion, opt)
+	fmt.Fprintf(h, "v=llgo2-m22-eh58\npkg=%s\ntarget=%s\ngover=%s\nopt=%d\n", pf.ImportPath, targetFP, pf.GoVersion, opt)
 	if len(pf.Sources) == 0 && len(pf.GoDigests) > 0 {
 		for _, d := range pf.GoDigests {
 			fmt.Fprintf(h, "src:%s=%s\n", d.Name, d.Sha8)
@@ -139,6 +140,36 @@ func (c *Cache) Lookup(actionID string) (reader *hir.Reader, objPath string, ok 
 	return r, objPath, true
 }
 
+// HasHIR reports whether a cached .llgounified HIR blob exists for actionID
+// using a single os.Stat without reading or decoding the blob.
+func (c *Cache) HasHIR(actionID string) bool {
+	if c == nil || c.Dir == "" {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(c.Dir, actionID+".llgounified"))
+	return err == nil
+}
+
+// LookupReach loads a cached serialized reachability plan.
+func (c *Cache) LookupReach(key string) ([]byte, bool) {
+	if c == nil || c.Dir == "" || key == "" {
+		return nil, false
+	}
+	data, err := os.ReadFile(filepath.Join(c.Dir, "reach_"+key+".bin"))
+	if err != nil {
+		return nil, false
+	}
+	return data, true
+}
+
+// StoreReach atomically persists a serialized reachability plan.
+func (c *Cache) StoreReach(key string, data []byte) error {
+	if c == nil || c.Dir == "" || key == "" {
+		return nil
+	}
+	return writeAtomic(filepath.Join(c.Dir, "reach_"+key+".bin"), data)
+}
+
 // Store atomically persists a package's .llgounified blob and .o object file.
 func (c *Cache) Store(actionID string, hirBlob, objBytes []byte) (objPath string, err error) {
 	if c == nil || c.Dir == "" {
@@ -192,7 +223,7 @@ func (c *Cache) LookupAsm(actionID string) []string {
 // Because runtimeC may #include sibling .c/.h files in its directory, both the
 // fast (mtime, size) sidecar check and the SHA-256 hash cover all sibling .c/.h
 // files in filepath.Dir(runtimeC).
-func (c *Cache) GetOrCompileRuntime(runtimeC, targetFP string, opt backend.OptLevel, tmpDir string) (string, error) {
+func (c *Cache) GetOrCompileRuntime(runtimeC, goos, targetFP string, opt backend.OptLevel, tmpDir string) (string, error) {
 	if runtimeC == "" {
 		return "", nil
 	}
@@ -228,10 +259,25 @@ func (c *Cache) GetOrCompileRuntime(runtimeC, targetFP string, opt backend.OptLe
 		}
 	}
 
+	// Check if modular parallel runtime units exist (rt_core.h + rt_*.c alongside llgo2_rt.c).
+	var rtUnits []string
+	rtCoreH := filepath.Join(rtDir, "rt_core.h")
+	if filepath.Base(runtimeC) == "llgo2_rt.c" {
+		if _, serr := os.Stat(rtCoreH); serr == nil {
+			for _, f := range rtFiles {
+				base := filepath.Base(f)
+				if strings.HasPrefix(base, "rt_") && strings.HasSuffix(base, ".c") {
+					rtUnits = append(rtUnits, f)
+				}
+			}
+		}
+	}
+	useParallelArchive := len(rtUnits) > 0
+
 	// Fast path: check (maxMtime, sumSize, fileCount) sidecar so warm builds skip reading & hashing.
 	var metaPath string
 	if c != nil && c.Dir != "" && sumSize > 0 {
-		mh := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d\x00%d", runtimeC, targetFP, opt, len(rtFiles))))
+		mh := sha256.Sum256([]byte(fmt.Sprintf("v4\x00%s\x00%s\x00%s\x00%d\x00%d", runtimeC, goos, targetFP, opt, len(rtFiles))))
 		metaPath = filepath.Join(c.Dir, "rtmeta_"+hex.EncodeToString(mh[:8])+".txt")
 		if mb, err := os.ReadFile(metaPath); err == nil {
 			parts := strings.Split(strings.TrimSpace(string(mb)), "\n")
@@ -248,7 +294,7 @@ func (c *Cache) GetOrCompileRuntime(runtimeC, targetFP string, opt backend.OptLe
 		}
 	}
 	h := sha256.New()
-	fmt.Fprintf(h, "rt=v2\ntarget=%s\nopt=%d\n", targetFP, opt)
+	fmt.Fprintf(h, "rt=v4\ngoos=%s\ntarget=%s\nopt=%d\npar=%v\n", goos, targetFP, opt, useParallelArchive)
 	for _, f := range rtFiles {
 		data, rerr := os.ReadFile(f)
 		if rerr != nil {
@@ -257,7 +303,11 @@ func (c *Cache) GetOrCompileRuntime(runtimeC, targetFP string, opt backend.OptLe
 		fmt.Fprintf(h, "f=%s\nlen=%d\n", filepath.Base(f), len(data))
 		h.Write(data)
 	}
-	key := "rt_" + hex.EncodeToString(h.Sum(nil))[:20] + ".o"
+	ext := ".o"
+	if useParallelArchive {
+		ext = ".a"
+	}
+	key := "rt_" + hex.EncodeToString(h.Sum(nil))[:20] + ext
 
 	outPath := filepath.Join(tmpDir, key)
 	if c != nil && c.Dir != "" {
@@ -277,17 +327,64 @@ func (c *Cache) GetOrCompileRuntime(runtimeC, targetFP string, opt backend.OptLe
 	case backend.OptOz, backend.OptOs:
 		optFlag = "-Oz"
 	}
-	seq := atomic.AddUint64(&atomicTmpSeq, 1)
-	tmpObj := fmt.Sprintf("%s.%d.%d.tmp.o", outPath, os.Getpid(), seq)
-	args := []string{"-c", optFlag, "-ffunction-sections", "-fdata-sections", "-funwind-tables", "-fexceptions", runtimeC, "-o", tmpObj}
-	cmd := exec.Command("clang", args...)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		_ = os.Remove(tmpObj)
-		return "", fmt.Errorf("driver: compile runtime C failed: %v\n%s", err, string(out))
+	extraCCFlags := []string{"-c", optFlag, "-ffunction-sections", "-fdata-sections", "-funwind-tables", "-fexceptions"}
+	if goos == "darwin" {
+		extraCCFlags = append(extraCCFlags, "-mmacosx-version-min=14.0")
 	}
-	if err := os.Rename(tmpObj, outPath); err != nil {
-		_ = os.Remove(tmpObj)
-		return "", err
+
+	seq := atomic.AddUint64(&atomicTmpSeq, 1)
+	if useParallelArchive {
+		partDir := filepath.Join(tmpDir, fmt.Sprintf("rtparts_%d_%d", os.Getpid(), seq))
+		if err := os.MkdirAll(partDir, 0o755); err != nil {
+			return "", err
+		}
+		defer os.RemoveAll(partDir)
+
+		objs := make([]string, len(rtUnits))
+		errs := make([]error, len(rtUnits))
+		var wg sync.WaitGroup
+		for i, unitPath := range rtUnits {
+			wg.Add(1)
+			go func(idx int, src string) {
+				defer wg.Done()
+				obj := filepath.Join(partDir, fmt.Sprintf("%02d_%s.o", idx, strings.TrimSuffix(filepath.Base(src), ".c")))
+				args := append(append([]string(nil), extraCCFlags...), "-include", rtCoreH, src, "-o", obj)
+				cmd := exec.Command("clang", args...)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					errs[idx] = fmt.Errorf("driver: compile runtime %s failed: %v\n%s", filepath.Base(src), err, string(out))
+					return
+				}
+				objs[idx] = obj
+			}(i, unitPath)
+		}
+		wg.Wait()
+		for _, e := range errs {
+			if e != nil {
+				return "", e
+			}
+		}
+		tmpArc := fmt.Sprintf("%s.%d.%d.tmp.a", outPath, os.Getpid(), seq)
+		arArgs := append([]string{"rcs", tmpArc}, objs...)
+		if out, err := exec.Command("ar", arArgs...).CombinedOutput(); err != nil {
+			_ = os.Remove(tmpArc)
+			return "", fmt.Errorf("driver: archive runtime failed: %v\n%s", err, string(out))
+		}
+		if err := os.Rename(tmpArc, outPath); err != nil {
+			_ = os.Remove(tmpArc)
+			return "", err
+		}
+	} else {
+		tmpObj := fmt.Sprintf("%s.%d.%d.tmp.o", outPath, os.Getpid(), seq)
+		args := append(append([]string(nil), extraCCFlags...), runtimeC, "-o", tmpObj)
+		cmd := exec.Command("clang", args...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			_ = os.Remove(tmpObj)
+			return "", fmt.Errorf("driver: compile runtime C failed: %v\n%s", err, string(out))
+		}
+		if err := os.Rename(tmpObj, outPath); err != nil {
+			_ = os.Remove(tmpObj)
+			return "", err
+		}
 	}
 	if metaPath != "" && sumSize > 0 {
 		_ = writeAtomic(metaPath, []byte(fmt.Sprintf("%d\n%d\n%s\n", maxMtime, sumSize, key)))
