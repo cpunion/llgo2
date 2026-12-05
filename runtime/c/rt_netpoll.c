@@ -23,10 +23,18 @@
 void __llgo2_entersyscall(void) {
     extern void __llgo2_tls_lq_flush(void);
     __llgo2_tls_lq_flush();
-    atomic_fetch_add_explicit(&g_detached_m_count, 1, memory_order_acq_rel);
+    int64_t det = atomic_fetch_add_explicit(&g_detached_m_count, 1, memory_order_acq_rel) + 1;
 #if LLGO2_HAS_PTHREAD
-    __llgo2_sched_ensure_bg();
-    __llgo2_sched_wake_one_on_detach();
+    if (__builtin_expect(atomic_load_explicit(&g_p_gate_waiters, memory_order_acquire) > 0, 0)) {
+        if (atomic_load_explicit(&g_busy_workers, memory_order_relaxed) - det < g_gomaxprocs) {
+            atomic_fetch_add_explicit(&g_p_gate_futex, 1u, memory_order_release);
+            llgo2_futex_wake(&g_p_gate_futex, 1);
+        }
+    }
+    if (__builtin_expect(__atomic_load_n(&g_rq_head, __ATOMIC_ACQUIRE) != NULL, 0)) {
+        __llgo2_sched_ensure_bg();
+        __llgo2_sched_wake_one_on_detach();
+    }
 #endif
 }
 

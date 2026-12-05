@@ -69,20 +69,45 @@ func (b *builder) internTupleTypes(elemTypes []TypeID) TypeID {
 	id := TypeID(len(b.pkg.Types))
 	fields := make([]FieldDesc, len(elemTypes))
 	var off int64
+	var maxAlign int64 = 1
+	var ptrEnd int64
 	hasPtrs := false
 	for i, et := range elemTypes {
-		fields[i] = FieldDesc{Type: et, Offset: off}
+		var fsz, fal int64 = 0, 1
+		var fptr bool
+		var fptrBytes int64
 		if int(et) < len(b.pkg.Types) {
-			off += b.pkg.Types[et].Size
-			if b.pkg.Types[et].HasPointers {
-				hasPtrs = true
+			ftd := b.pkg.Types[et]
+			fsz = ftd.Size
+			fal = ftd.Align
+			fptr = ftd.HasPointers
+			fptrBytes = ftd.PtrBytes
+		}
+		if fal <= 0 {
+			fal = 1
+		}
+		if fal > maxAlign {
+			maxAlign = fal
+		}
+		off = (off + fal - 1) &^ (fal - 1)
+		fields[i] = FieldDesc{Type: et, Offset: off}
+		if fptr {
+			hasPtrs = true
+			end := off + fptrBytes
+			if fptrBytes <= 0 {
+				end = off + fsz
+			}
+			if end > ptrEnd {
+				ptrEnd = end
 			}
 		}
+		off += fsz
 	}
 	b.pkg.Types = append(b.pkg.Types, TypeDesc{
 		Kind:        TypeTuple,
-		Size:        off,
-		Align:       int64(b.cp.Target.PointerSize),
+		Size:        (off + maxAlign - 1) &^ (maxAlign - 1),
+		Align:       maxAlign,
+		PtrBytes:    ptrEnd,
 		HasPointers: hasPtrs,
 		Fields:      fields,
 	})

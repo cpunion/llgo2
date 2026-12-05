@@ -301,6 +301,10 @@ int64_t __llgo2_mprof_read(void* out_raw, int64_t cap, bool inuse_zero) {
 }
 bool __llgo2_gc_is_heap_ptr(void* p) { return p != (void*)0; }
 void __llgo2_sema_acquire_durable(uint32_t* addr) { (void)addr; }
+void __llgo2_sema_acquire_ex(uint32_t* addr, bool lifo) { (void)addr; (void)lifo; }
+void __llgo2_sema_release_ex(uint32_t* addr, bool handoff) { (void)addr; (void)handoff; }
+void __llgo2_procyield(int32_t cycles) { (void)cycles; }
+bool __llgo2_can_spin(int64_t i) { (void)i; return false; }
 void* __llgo2_synctest_cur_bubble(void) { return (void*)0; }
 void* __llgo2_synctest_set_bubble(void* bp) { (void)bp; return (void*)0; }
 void* __llgo2_synctest_bubble_new(void) { return (void*)0; }

@@ -1809,9 +1809,12 @@ int llgo2_compile_unit(llgo2_session* sess,
                             }
                         }
                         llvm::Value* esz = llvm::ConstantInt::get(i64Ty, elemSz);
-                        auto* tmp = getScratchAlloca(ul.sliceStructTy());
-                        builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_slice_make"), {tmp, esz, lenV, capV});
-                        llvals[vid] = builder.CreateLoad(ul.sliceStructTy(), tmp);
+                        llvm::Value* dataPtr = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_slice_make_data"), {esz, lenV, capV});
+                        llvm::Value* sv = llvm::UndefValue::get(ul.sliceStructTy());
+                        sv = builder.CreateInsertValue(sv, dataPtr, {0});
+                        sv = builder.CreateInsertValue(sv, ul.coerceValue(builder, lenV, ul.wordIntTy(), false), {1});
+                        sv = builder.CreateInsertValue(sv, ul.coerceValue(builder, capV, ul.wordIntTy(), false), {2});
+                        llvals[vid] = sv;
                         break;
                     }
                     case OpSliceAppend: {

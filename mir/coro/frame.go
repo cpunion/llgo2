@@ -543,6 +543,486 @@ func computeLiveAcrossSuspends(fn *mir.Func, suspendSites []mir.ValueID) []mir.V
 	return out
 }
 
+// computeDeadFrameFieldsAtSuspends computes, for each suspend site in orig, the
+// sorted list of pointer-bearing coroutine frame field indices that may hold a
+// non-zero pointer before the suspend site and are guaranteed dead strictly after
+// it. Clearing these fields before suspending (or before calling an async child
+// coroutine) prevents coroutine heap frames from retaining unreachable objects.
+func computeDeadFrameFieldsAtSuspends(orig *mir.Func, fl *FrameLayout, suspendSites []mir.ValueID) map[mir.ValueID][]int32 {
+	if orig == nil || fl == nil || len(suspendSites) == 0 {
+		return nil
+	}
+	nBlks := len(orig.Blocks)
+	nVals := len(orig.Values)
+	nSusp := len(suspendSites)
+	if nBlks == 0 || nVals == 0 || nSusp > 256 {
+		return nil
+	}
+
+	// Mark blocks reachable from defer.unwind (block 0 false successor when OpDeferPush is present)
+	// so any slot/value read during panic unwind is never cleared early.
+	inUnwind := make([]bool, nBlks)
+	hasDeferPush := false
+	for _, vid := range orig.Blocks[0].Values {
+		if int(vid) < nVals && orig.Values[vid].Op == mir.OpDeferPush {
+			hasDeferPush = true
+			break
+		}
+	}
+	if hasDeferPush && orig.Blocks[0].Term == mir.TermBranch && len(orig.Blocks[0].Succs) >= 2 {
+		uw := int(orig.Blocks[0].Succs[1])
+		if uw >= 0 && uw < nBlks {
+			inUnwind[uw] = true
+			q := []int{uw}
+			for len(q) > 0 {
+				cur := q[len(q)-1]
+				q = q[:len(q)-1]
+				for _, s := range orig.Blocks[cur].Succs {
+					si := int(s)
+					if si >= 0 && si < nBlks && !inUnwind[si] {
+						inUnwind[si] = true
+						q = append(q, si)
+					}
+				}
+			}
+		}
+	}
+
+	type suspEntry struct {
+		pos int
+		idx int
+	}
+	siteIdxByVal := make(map[mir.ValueID]int, nSusp)
+	for i, sv := range suspendSites {
+		siteIdxByVal[sv] = i
+	}
+	blockSuspends := make([][]suspEntry, nBlks)
+	preds := make([][]int, nBlks)
+	defBlk := make([]int, nVals)
+	defPos := make([]int, nVals)
+	for i := 0; i < nVals; i++ {
+		defBlk[i] = -1
+		defPos[i] = -1
+	}
+
+	type useRef struct {
+		blk    int
+		pos    int
+		userID mir.ValueID // NoValue for terminator Cond/RetVal
+		argIdx int
+	}
+	dataUses := make([][]useRef, nVals)
+
+	for bi := 0; bi < nBlks; bi++ {
+		b := &orig.Blocks[bi]
+		for _, s := range b.Succs {
+			si := int(s)
+			if si >= 0 && si < nBlks {
+				preds[si] = append(preds[si], bi)
+			}
+		}
+		for pos, vid := range b.Values {
+			vi := int(vid)
+			if vi < 0 || vi >= nVals {
+				continue
+			}
+			defBlk[vi] = bi
+			defPos[vi] = pos
+			if si, ok := siteIdxByVal[vid]; ok {
+				blockSuspends[bi] = append(blockSuspends[bi], suspEntry{pos: pos, idx: si})
+			}
+			v := &orig.Values[vi]
+			args := orig.ValueArgs(vid)
+			if v.Op == mir.OpPhi {
+				if (v.Flags & mir.FlagIsMem) != 0 {
+					continue
+				}
+				for k, a := range args {
+					ai := int(a)
+					if ai >= 0 && ai < nVals && k < len(b.Preds) {
+						pb := int(b.Preds[k])
+						if pb >= 0 && pb < nBlks {
+							dataUses[ai] = append(dataUses[ai], useRef{
+								blk:    pb,
+								pos:    len(orig.Blocks[pb].Values),
+								userID: vid,
+								argIdx: k,
+							})
+						}
+					}
+				}
+				continue
+			}
+			nData := len(args)
+			if v.Op.RequiresMem() && nData > 0 {
+				nData--
+			}
+			for k := 0; k < nData; k++ {
+				ai := int(args[k])
+				if ai >= 0 && ai < nVals {
+					dataUses[ai] = append(dataUses[ai], useRef{
+						blk:    bi,
+						pos:    pos,
+						userID: vid,
+						argIdx: k,
+					})
+				}
+			}
+		}
+		termPos := len(b.Values)
+		if b.Cond != mir.NoValue && int(b.Cond) < nVals {
+			dataUses[b.Cond] = append(dataUses[b.Cond], useRef{blk: bi, pos: termPos, userID: mir.NoValue, argIdx: -1})
+		}
+		if b.RetVal != mir.NoValue && int(b.RetVal) < nVals {
+			dataUses[b.RetVal] = append(dataUses[b.RetVal], useRef{blk: bi, pos: termPos, userID: mir.NoValue, argIdx: -1})
+		}
+	}
+
+	// Track which frame fields are initialized by $alloc at entry.
+	paramFieldSet := make(map[int32]bool, len(fl.ParamFieldIdx))
+	for _, fidx := range fl.ParamFieldIdx {
+		if fidx >= 0 {
+			paramFieldSet[fidx] = true
+		}
+	}
+
+	type posRef struct {
+		blk int
+		pos int
+	}
+	type candidate struct {
+		fidx         int32
+		entryWritten bool
+		reads        []posRef
+		writes       []posRef
+		fullKills    []posRef
+	}
+
+	var cands []candidate
+	seenField := make(map[int32]bool)
+
+	// 1. Candidate AllocSlotFields (only non-address-taken pointer-bearing slots).
+	// Always mark fidx in seenField even when skipped so Step 2 (ParamFieldIdx,
+	// which aliases param-backed AllocSlotFields) never re-analyzes a skipped slot
+	// using only OpParam's entry-block use!
+	for allocVid, fidx := range fl.AllocSlotField {
+		if int(fidx) < 0 || int(fidx) >= len(fl.Fields) || !fl.Fields[fidx].HasPointers || seenField[fidx] {
+			continue
+		}
+		seenField[fidx] = true
+		addrTaken := false
+		usedInUnwind := false
+		var reads, writes, fullKills []posRef
+		for _, u := range dataUses[allocVid] {
+			if u.userID == mir.NoValue {
+				addrTaken = true
+				break
+			}
+			uv := &orig.Values[u.userID]
+			switch uv.Op {
+			case mir.OpLoad:
+				if u.argIdx == 0 {
+					if inUnwind[u.blk] {
+						usedInUnwind = true
+					}
+					reads = append(reads, posRef{blk: u.blk, pos: u.pos})
+				} else {
+					addrTaken = true
+				}
+			case mir.OpStore, mir.OpWriteBarrier:
+				if u.argIdx == 0 {
+					uargs := orig.ValueArgs(u.userID)
+					if len(uargs) >= 2 && uargs[1] == allocVid {
+						addrTaken = true
+						break
+					}
+					writes = append(writes, posRef{blk: u.blk, pos: u.pos})
+					fullKills = append(fullKills, posRef{blk: u.blk, pos: u.pos})
+				} else {
+					addrTaken = true
+				}
+			case mir.OpFieldAddr:
+				if u.argIdx != 0 {
+					addrTaken = true
+					break
+				}
+				for _, fu := range dataUses[u.userID] {
+					if fu.userID == mir.NoValue {
+						addrTaken = true
+						break
+					}
+					fuv := &orig.Values[fu.userID]
+					switch fuv.Op {
+					case mir.OpLoad:
+						if fu.argIdx == 0 {
+							if inUnwind[fu.blk] {
+								usedInUnwind = true
+							}
+							reads = append(reads, posRef{blk: fu.blk, pos: fu.pos})
+						} else {
+							addrTaken = true
+						}
+					case mir.OpStore, mir.OpWriteBarrier:
+						if fu.argIdx == 0 {
+							fuargs := orig.ValueArgs(fu.userID)
+							if len(fuargs) >= 2 && fuargs[1] == u.userID {
+								addrTaken = true
+								break
+							}
+							// Partial field store makes the slot dirty, but is NOT a full kill!
+							writes = append(writes, posRef{blk: fu.blk, pos: fu.pos})
+						} else {
+							addrTaken = true
+						}
+					default:
+						addrTaken = true
+					}
+					if addrTaken {
+						break
+					}
+				}
+			default:
+				addrTaken = true
+			}
+			if addrTaken || usedInUnwind {
+				break
+			}
+		}
+		if addrTaken || usedInUnwind {
+			continue
+		}
+		cands = append(cands, candidate{
+			fidx:         fidx,
+			entryWritten: paramFieldSet[fidx],
+			reads:        reads,
+			writes:       writes,
+			fullKills:    fullKills,
+		})
+	}
+
+	// 2. Candidate ParamFieldIdx not backed by an AllocSlotField.
+	paramValByIdx := make(map[int]mir.ValueID)
+	for vi := 0; vi < nVals; vi++ {
+		if orig.Values[vi].Op == mir.OpParam {
+			paramValByIdx[int(orig.Values[vi].AuxInt)] = mir.ValueID(vi)
+		}
+	}
+	for pi, fidx := range fl.ParamFieldIdx {
+		if fidx < 0 || int(fidx) >= len(fl.Fields) || !fl.Fields[fidx].HasPointers || seenField[fidx] {
+			continue
+		}
+		seenField[fidx] = true
+		pvid, ok := paramValByIdx[pi]
+		if !ok {
+			cands = append(cands, candidate{fidx: fidx, entryWritten: true})
+			continue
+		}
+		usedInUnwind := false
+		var reads []posRef
+		for _, u := range dataUses[pvid] {
+			if inUnwind[u.blk] {
+				usedInUnwind = true
+				break
+			}
+			reads = append(reads, posRef{blk: u.blk, pos: u.pos})
+		}
+		if usedInUnwind {
+			continue
+		}
+		cands = append(cands, candidate{
+			fidx:         fidx,
+			entryWritten: true,
+			reads:        reads,
+		})
+	}
+
+	// 3. Candidate SpillFields (pointer-bearing SSA values spilled across suspends).
+	for valVid, fidx := range fl.SpillField {
+		if fidx < 0 || int(fidx) >= len(fl.Fields) || !fl.Fields[fidx].HasPointers || seenField[fidx] {
+			continue
+		}
+		dBlk := defBlk[valVid]
+		dPos := defPos[valVid]
+		if dBlk < 0 {
+			continue
+		}
+		usedInUnwind := false
+		var reads []posRef
+		for _, u := range dataUses[valVid] {
+			if inUnwind[u.blk] {
+				usedInUnwind = true
+				break
+			}
+			reads = append(reads, posRef{blk: u.blk, pos: u.pos})
+		}
+		if usedInUnwind {
+			continue
+		}
+		seenField[fidx] = true
+		cands = append(cands, candidate{
+			fidx:      fidx,
+			reads:     reads,
+			writes:    []posRef{{blk: dBlk, pos: dPos}},
+			fullKills: []posRef{{blk: dBlk, pos: dPos}},
+		})
+	}
+
+	if len(cands) == 0 || len(cands) > 256 {
+		return nil
+	}
+
+	// Sort candidates by FieldIdx for deterministic MIR output.
+	for i := 1; i < len(cands); i++ {
+		cur := cands[i]
+		j := i - 1
+		for j >= 0 && cands[j].fidx > cur.fidx {
+			cands[j+1] = cands[j]
+			j--
+		}
+		cands[j+1] = cur
+	}
+
+	visited := make([]uint32, nBlks)
+	var epoch uint32
+	nextEpoch := func() uint32 {
+		epoch++
+		if epoch == 0 {
+			for i := range visited {
+				visited[i] = 0
+			}
+			epoch = 1
+		}
+		return epoch
+	}
+	work := make([]int, 0, 64)
+	killPosByBlk := make([][]int, nBlks)
+	liveAtSusp := make([]bool, nSusp)
+	dirtyAtSusp := make([]bool, nSusp)
+	var out map[mir.ValueID][]int32
+
+	for ci := range cands {
+		c := &cands[ci]
+		for i := 0; i < nSusp; i++ {
+			liveAtSusp[i] = false
+			dirtyAtSusp[i] = c.entryWritten
+		}
+
+		// Forward reachability from writes (skip if entryWritten -> already dirty everywhere).
+		if !c.entryWritten {
+			if len(c.writes) == 0 {
+				continue
+			}
+			ep := nextEpoch()
+			work = work[:0]
+			for _, w := range c.writes {
+				for _, se := range blockSuspends[w.blk] {
+					if se.pos > w.pos {
+						dirtyAtSusp[se.idx] = true
+					}
+				}
+				for _, s := range orig.Blocks[w.blk].Succs {
+					si := int(s)
+					if si >= 0 && si < nBlks && visited[si] != ep {
+						visited[si] = ep
+						work = append(work, si)
+					}
+				}
+			}
+			for len(work) > 0 {
+				b := work[len(work)-1]
+				work = work[:len(work)-1]
+				for _, se := range blockSuspends[b] {
+					dirtyAtSusp[se.idx] = true
+				}
+				for _, s := range orig.Blocks[b].Succs {
+					si := int(s)
+					if si >= 0 && si < nBlks && visited[si] != ep {
+						visited[si] = ep
+						work = append(work, si)
+					}
+				}
+			}
+		}
+
+		// Index full kills per block for backward liveness.
+		for _, k := range c.fullKills {
+			killPosByBlk[k.blk] = append(killPosByBlk[k.blk], k.pos)
+		}
+		latestKillBefore := func(blk, pos int) int {
+			ks := killPosByBlk[blk]
+			best := -1
+			for _, kp := range ks {
+				if kp < pos && kp > best {
+					best = kp
+				}
+			}
+			return best
+		}
+		latestKillIn := func(blk int) int {
+			ks := killPosByBlk[blk]
+			best := -1
+			for _, kp := range ks {
+				if kp > best {
+					best = kp
+				}
+			}
+			return best
+		}
+
+		// Backward liveness from all reads.
+		ep := nextEpoch()
+		work = work[:0]
+		for _, r := range c.reads {
+			kPos := latestKillBefore(r.blk, r.pos)
+			for _, se := range blockSuspends[r.blk] {
+				if se.pos > kPos && se.pos < r.pos {
+					liveAtSusp[se.idx] = true
+				}
+			}
+			if kPos < 0 {
+				for _, p := range preds[r.blk] {
+					if visited[p] != ep {
+						visited[p] = ep
+						work = append(work, p)
+					}
+				}
+			}
+		}
+		for len(work) > 0 {
+			p := work[len(work)-1]
+			work = work[:len(work)-1]
+			kPos := latestKillIn(p)
+			for _, se := range blockSuspends[p] {
+				if se.pos > kPos {
+					liveAtSusp[se.idx] = true
+				}
+			}
+			if kPos < 0 {
+				for _, pp := range preds[p] {
+					if visited[pp] != ep {
+						visited[pp] = ep
+						work = append(work, pp)
+					}
+				}
+			}
+		}
+		for _, k := range c.fullKills {
+			killPosByBlk[k.blk] = killPosByBlk[k.blk][:0]
+		}
+
+		for si := 0; si < nSusp; si++ {
+			if dirtyAtSusp[si] && !liveAtSusp[si] {
+				if out == nil {
+					out = make(map[mir.ValueID][]int32)
+				}
+				sv := suspendSites[si]
+				out[sv] = append(out[sv], c.fidx)
+			}
+		}
+	}
+	return out
+}
+
 func typeLayoutInfo(pkg *hir.Package, tid hir.TypeID, ptrSize int64) (size, align int64, hasPointers bool) {
 	if int(tid) >= len(pkg.Types) || tid == 0 {
 		return ptrSize, ptrSize, false

@@ -1024,14 +1024,51 @@ func (b *builder) internType(t types2.Type) TypeID {
 	case *types2.Tuple:
 		td.Kind = TypeTuple
 		td.Fields = make([]FieldDesc, u.Len())
+		var off int64
+		var maxAlign int64 = 1
+		var ptrEnd int64
+		hasPtrs := false
 		for i := 0; i < u.Len(); i++ {
 			v := u.At(i)
+			ftid := b.internType(v.Type())
+			var fsz, fal int64 = 0, 1
+			var fptr bool
+			var fptrBytes int64
+			if int(ftid) < len(b.pkg.Types) {
+				ftd := b.pkg.Types[ftid]
+				fsz = ftd.Size
+				fal = ftd.Align
+				fptr = ftd.HasPointers
+				fptrBytes = ftd.PtrBytes
+			}
+			if fal <= 0 {
+				fal = 1
+			}
+			if fal > maxAlign {
+				maxAlign = fal
+			}
+			off = (off + fal - 1) &^ (fal - 1)
 			td.Fields[i] = FieldDesc{
 				Name:   b.pkg.Intern(v.Name()),
-				Type:   b.internType(v.Type()),
-				Offset: int64(i),
+				Type:   ftid,
+				Offset: off,
 			}
+			if fptr {
+				hasPtrs = true
+				end := off + fptrBytes
+				if fptrBytes <= 0 {
+					end = off + fsz
+				}
+				if end > ptrEnd {
+					ptrEnd = end
+				}
+			}
+			off += fsz
 		}
+		td.Size = (off + maxAlign - 1) &^ (maxAlign - 1)
+		td.Align = maxAlign
+		td.HasPointers = hasPtrs
+		td.PtrBytes = ptrEnd
 	}
 	b.pkg.Types[id] = td
 	// Ensure *T is also interned for non-interface named types with pointer methods

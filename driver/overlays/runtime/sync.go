@@ -44,16 +44,16 @@ func internalSyncFatal(s string) { panic(s) }
 func internalSyncThrow(s string) { panic(s) }
 
 //go:linkname internalSyncSemacquireMutex internal/sync.runtime_SemacquireMutex
-func internalSyncSemacquireMutex(s *uint32, lifo bool, skipframes int) { rtSemaAcquire(s) }
+func internalSyncSemacquireMutex(s *uint32, lifo bool, skipframes int) { rtSemaAcquireEx(s, lifo) }
 
 //go:linkname internalSyncSemrelease internal/sync.runtime_Semrelease
-func internalSyncSemrelease(s *uint32, handoff bool, skipframes int) { rtSemaRelease(s) }
+func internalSyncSemrelease(s *uint32, handoff bool, skipframes int) { rtSemaReleaseEx(s, handoff) }
 
 //go:linkname internalSyncCanSpin internal/sync.runtime_canSpin
-func internalSyncCanSpin(i int) bool { return i < 4 }
+func internalSyncCanSpin(i int) bool { return rtCanSpin(i) }
 
 //go:linkname internalSyncDoSpin internal/sync.runtime_doSpin
-func internalSyncDoSpin() { rtYield() }
+func internalSyncDoSpin() { rtProcyield(30) }
 
 //go:linkname internalSyncNanotime internal/sync.runtime_nanotime
 func internalSyncNanotime() int64 { return rtNanotime() }
@@ -62,10 +62,10 @@ func internalSyncNanotime() int64 { return rtNanotime() }
 func syncFatal(s string) { panic(s) }
 
 //go:linkname syncSemacquireRWMutex sync.runtime_SemacquireRWMutex
-func syncSemacquireRWMutex(s *uint32, lifo bool, skipframes int) { rtSemaAcquire(s) }
+func syncSemacquireRWMutex(s *uint32, lifo bool, skipframes int) { rtSemaAcquireEx(s, lifo) }
 
 //go:linkname syncSemacquireRWMutexR sync.runtime_SemacquireRWMutexR
-func syncSemacquireRWMutexR(s *uint32, lifo bool, skipframes int) { rtSemaAcquire(s) }
+func syncSemacquireRWMutexR(s *uint32, lifo bool, skipframes int) { rtSemaAcquireEx(s, lifo) }
 
 //go:linkname syncSemacquireWaitGroup sync.runtime_SemacquireWaitGroup
 func syncSemacquireWaitGroup(s *uint32, synctestDurable bool) {
@@ -77,7 +77,7 @@ func syncSemacquireWaitGroup(s *uint32, synctestDurable bool) {
 }
 
 //go:linkname syncSemrelease sync.runtime_Semrelease
-func syncSemrelease(s *uint32, handoff bool, skipframes int) { rtSemaRelease(s) }
+func syncSemrelease(s *uint32, handoff bool, skipframes int) { rtSemaReleaseEx(s, handoff) }
 
 //go:linkname syncNotifyListAdd sync.runtime_notifyListAdd
 func syncNotifyListAdd(l unsafe.Pointer) uint32 { return rtNotifyAdd(l) }

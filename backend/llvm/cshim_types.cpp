@@ -335,6 +335,8 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
     } else if (sym == "__llgo2_slice_make") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty, i64Ty, i64Ty}, false);
+    } else if (sym == "__llgo2_slice_make_data") {
+        ft = llvm::FunctionType::get(ptrTy, {i64Ty, i64Ty, i64Ty}, false);
     } else if (sym == "__llgo2_slice_grow") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty, i64Ty}, false);
     } else if (sym == "__llgo2_slice_append_slice") {

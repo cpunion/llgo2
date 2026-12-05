@@ -140,7 +140,7 @@ func ToolCompile(req ToolCompileRequest) (*ToolCompileResult, error) {
 		if err != nil {
 			return nil, err
 		}
-		unit, err := buildBackendUnit(reader, req.Target, false, int(req.Opts.OptLevel), false, nil, nil, nil, nil)
+		unit, err := buildBackendUnit(reader, req.Target, false, int(req.Opts.OptLevel), false, nil, nil, nil, nil, unitBuildExtra{})
 		if err != nil {
 			return nil, err
 		}

@@ -24,8 +24,10 @@ type TestModuleRequest struct {
 	CacheDir    string
 	RuntimeC    string
 	Args        []string
-	CompileOnly bool
-	OutputPath  string
+	CompileOnly     bool
+	OutputPath      string
+	StringOverrides map[string]string
+	FieldTrackSym   string
 }
 
 // TestResult holds the combined output and exit code of a `llgo2 test` run.
@@ -302,8 +304,10 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 		Opts:       opts,
 		CacheDir:   req.CacheDir,
 		ExtraPkgs:  extraPkgs,
-		RuntimeC:   req.RuntimeC,
-		OutputPath: binPath,
+		RuntimeC:        req.RuntimeC,
+		OutputPath:      binPath,
+		StringOverrides: req.StringOverrides,
+		FieldTrackSym:   req.FieldTrackSym,
 	})
 	if err != nil {
 		return nil, err

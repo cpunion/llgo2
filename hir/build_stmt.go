@@ -445,6 +445,9 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 					}
 					out = append(out, targets[i].write(fb, ext, line))
 				}
+				if int(rhsExpr.Type) < len(fb.b.pkg.Types) && fb.b.pkg.Types[rhsExpr.Type].HasPointers {
+					out = append(out, Stmt{Kind: StmtAssign, LocalIdx: tmpIdx, Expr: Expr{Kind: ExprConstNil, Type: rhsExpr.Type, Line: line}, Line: line})
+				}
 				continue
 			}
 			if name, ok := s.Lhs.(*syntax.Name); ok && name.Value == "_" {
@@ -538,6 +541,9 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 									}
 									out = append(out, Stmt{Kind: StmtAssign, LocalIdx: idx, Expr: ext, Line: line})
 								}
+							}
+							if int(rhsExpr.Type) < len(fb.b.pkg.Types) && fb.b.pkg.Types[rhsExpr.Type].HasPointers {
+								out = append(out, Stmt{Kind: StmtAssign, LocalIdx: tmpIdx, Expr: Expr{Kind: ExprConstNil, Type: rhsExpr.Type, Line: line}, Line: line})
 							}
 							continue
 						}
@@ -1729,6 +1735,9 @@ func (fb *funcBuilder) lowerRangeChan(rc *syntax.RangeClause, cType *types2.Chan
 			}
 			loopBody = append(loopBody, fb.assignTo(rc.Lhs, vExt, line))
 		}
+	}
+	if int(tupTid) < len(fb.b.pkg.Types) && fb.b.pkg.Types[tupTid].HasPointers {
+		loopBody = append(loopBody, Stmt{Kind: StmtAssign, LocalIdx: tupIdx, Expr: Expr{Kind: ExprConstNil, Type: tupTid, Line: line}, Line: line})
 	}
 	loopBody = append(loopBody, fb.lowerStmts(body)...)
 

@@ -343,7 +343,7 @@ static llgo2_coro*        g_rq_tail = NULL;
 static LLGO2_TLS llgo2_coro* tls_cur_coro = NULL;
 static llgo2_chan*        g_all_chans = NULL;
 static _Atomic int64_t    g_total_coros = 0;
-static int64_t            g_busy_workers = 0;
+static _Atomic int64_t    g_busy_workers = 0;
 static _Atomic bool       g_sched_done = false;
 static bool               g_multi_core = false;
 
@@ -1147,6 +1147,7 @@ void __llgo2_gc_collect(void) {
         int32_t m_hi = atomic_load_explicit(&g_m_states_hi, memory_order_acquire);
         for (int32_t i = 0; i < m_hi && i < LLGO2_MAX_M_STATES; i++) {
             if (atomic_load_explicit(&__llgo2_m_states[i].in_use, memory_order_acquire) == 0) continue;
+            if (atomic_load_explicit(&__llgo2_m_states[i].gc_idle, memory_order_acquire) != 0) continue;
             mach_port_t mt = __llgo2_m_states[i].mach_thread;
             if (mt == MACH_PORT_NULL || mt == self_mt) continue;
             if (thread_suspend(mt) == KERN_SUCCESS) {

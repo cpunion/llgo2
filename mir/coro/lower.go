@@ -330,6 +330,26 @@ func buildResumeFunc(
 	}
 
 	var pendingPhis []pendingResumePhi
+	deadFieldsAtSusp := computeDeadFrameFieldsAtSuspends(orig, fl, collectSuspendSites(orig, analysis))
+
+	emitZeroFrameField := func(blk mir.BlockID, mem mir.ValueID, fidx int32, line uint32) mir.ValueID {
+		if fidx < 0 || int(fidx) >= len(fl.Fields) {
+			return mem
+		}
+		ff := fl.Fields[fidx]
+		if !ff.HasPointers {
+			return mem
+		}
+		fptr := rf.Emit(blk, mir.OpFieldAddr, fl.StructTypeID, int64(fidx), "", 0, line, frameParam)
+		zval := rf.Emit(blk, mir.OpConstNil, ff.Type, 0, "", 0, line)
+		return rf.Emit(blk, mir.OpStore, 0, 0, "", 0, line, fptr, zval, mem)
+	}
+	emitZeroDeadFields := func(blk mir.BlockID, mem mir.ValueID, svid mir.ValueID, line uint32) mir.ValueID {
+		for _, fidx := range deadFieldsAtSusp[svid] {
+			mem = emitZeroFrameField(blk, mem, fidx, line)
+		}
+		return mem
+	}
 
 	// Lower each original basic block, splitting cleanly at every suspend point.
 	for bi := range orig.Blocks {
@@ -387,6 +407,7 @@ func buildResumeFunc(
 					valPtr := rf.Emit(curBlk, mir.OpFieldAddr, fl.StructTypeID, int64(fl.SuspendValFld[vid]), "", 0, ov.Line, frameParam)
 					curMem = rf.Emit(curBlk, mir.OpStore, 0, 0, "", 0, ov.Line, chPtr, chVal, curMem)
 					curMem = rf.Emit(curBlk, mir.OpStore, 0, 0, "", 0, ov.Line, valPtr, sendVal, curMem)
+					curMem = emitZeroDeadFields(curBlk, curMem, vid, ov.Line)
 					stConst := rf.Emit(curBlk, mir.OpConstInt, int32Tid, stateIdx, "", 0, ov.Line)
 					curMem = rf.Emit(curBlk, mir.OpStore, 0, 0, "", 0, ov.Line, statePtr, stConst, curMem)
 
@@ -410,6 +431,8 @@ func buildResumeFunc(
 
 					curBlk = afterBlk
 					curMem = entryMem
+					curMem = emitZeroFrameField(curBlk, curMem, fl.SuspendChField[vid], ov.Line)
+					curMem = emitZeroFrameField(curBlk, curMem, fl.SuspendValFld[vid], ov.Line)
 					segID++
 					continue
 
@@ -419,6 +442,7 @@ func buildResumeFunc(
 
 					chPtr := rf.Emit(curBlk, mir.OpFieldAddr, fl.StructTypeID, int64(fl.SuspendChField[vid]), "", 0, ov.Line, frameParam)
 					curMem = rf.Emit(curBlk, mir.OpStore, 0, 0, "", 0, ov.Line, chPtr, chVal, curMem)
+					curMem = emitZeroDeadFields(curBlk, curMem, vid, ov.Line)
 					stConst := rf.Emit(curBlk, mir.OpConstInt, int32Tid, stateIdx, "", 0, ov.Line)
 					curMem = rf.Emit(curBlk, mir.OpStore, 0, 0, "", 0, ov.Line, statePtr, stConst, curMem)
 
@@ -456,6 +480,8 @@ func buildResumeFunc(
 					} else {
 						resVal = rf.Emit(curBlk, mir.OpLoad, ov.Type, 0, "", 0, ov.Line, aValPtr, curMem)
 					}
+					curMem = emitZeroFrameField(curBlk, curMem, fl.SuspendChField[vid], ov.Line)
+					curMem = emitZeroFrameField(curBlk, curMem, fl.SuspendValFld[vid], ov.Line)
 					valMap[vid] = resVal
 					valSeg[vid] = segID
 					if sAddr, hasSpill := spillAddr[vid]; hasSpill {
@@ -464,6 +490,7 @@ func buildResumeFunc(
 					continue
 
 				case mir.OpCoroSuspend:
+					curMem = emitZeroDeadFields(curBlk, curMem, vid, ov.Line)
 					stConst := rf.Emit(curBlk, mir.OpConstInt, int32Tid, stateIdx, "", 0, ov.Line)
 					curMem = rf.Emit(curBlk, mir.OpStore, 0, 0, "", 0, ov.Line, statePtr, stConst, curMem)
 					curMem = rf.Emit(curBlk, mir.OpForeignCall, 0, 0, "__llgo2_coro_select_park", mir.FlagNonBlocking, ov.Line, curMem)
@@ -490,8 +517,9 @@ func buildResumeFunc(
 					rf.SetBranch(curBlk, needYield, yieldBlk, afterBlk)
 					resumeTargets = append(resumeTargets, afterBlk)
 
-					// Slow path: save state, reset/requeue self, return StatusSuspended (1).
+					// Slow path: save state, clear dead frame slots, reset/requeue self, return StatusSuspended (1).
 					yMem := entryMem
+					yMem = emitZeroDeadFields(yieldBlk, yMem, vid, ov.Line)
 					stConst := rf.Emit(yieldBlk, mir.OpConstInt, int32Tid, stateIdx, "", 0, ov.Line)
 					yMem = rf.Emit(yieldBlk, mir.OpStore, 0, 0, "", 0, ov.Line, statePtr, stConst, yMem)
 					yMem = rf.Emit(yieldBlk, mir.OpForeignCall, 0, 0, "__llgo2_yield", mir.FlagNonBlocking, ov.Line, yMem)
@@ -521,6 +549,7 @@ func buildResumeFunc(
 
 						cSlot := rf.Emit(curBlk, mir.OpFieldAddr, fl.StructTypeID, int64(fl.SuspendChild[vid]), "", 0, ov.Line, frameParam)
 						curMem = rf.Emit(curBlk, mir.OpStore, 0, 0, "", 0, ov.Line, cSlot, childPtr, curMem)
+						curMem = emitZeroDeadFields(curBlk, curMem, vid, ov.Line)
 						stConst := rf.Emit(curBlk, mir.OpConstInt, int32Tid, stateIdx, "", 0, ov.Line)
 						curMem = rf.Emit(curBlk, mir.OpStore, 0, 0, "", 0, ov.Line, statePtr, stConst, curMem)
 
@@ -542,7 +571,8 @@ func buildResumeFunc(
 						sRet := rf.Emit(suspBlk, mir.OpConstInt, int32Tid, StatusSuspended, "", 0, ov.Line)
 						rf.SetReturn(suspBlk, sRet, entryMem)
 
-						// After block: extract child return value from childFrame.result if non-void.
+						// After block: extract child return value from childFrame.result if non-void,
+						// then clear sp_child so the parent frame never pins finished child frames.
 						curBlk = afterBlk
 						curMem = entryMem
 						segID++
@@ -557,6 +587,7 @@ func buildResumeFunc(
 								curMem = rf.Emit(curBlk, mir.OpStore, 0, 0, "", 0, ov.Line, sAddr, resVal, curMem)
 							}
 						}
+						curMem = emitZeroFrameField(curBlk, curMem, fl.SuspendChild[vid], ov.Line)
 						continue
 					}
 				}

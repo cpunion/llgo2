@@ -752,6 +752,13 @@ void __llgo2_coro_unwind_sync_below(void* fp) {
     }
 }
 
+// Clear stale stack spills left below SP by a suspended/exited coroutine $resume
+// frame so a subsequent resume at the same SP never inherits dead pointer words.
+static __attribute__((noinline)) void llgo2_scrub_coro_stack(void) {
+    volatile uint64_t z[64];
+    for (int i = 0; i < 64; i++) z[i] = 0;
+}
+
 void __llgo2_coro_run_sync(void* resume_fn, void* frame) {
     if (!resume_fn) return;
     llgo2_resume_fn fn = (llgo2_resume_fn)resume_fn;
@@ -784,9 +791,11 @@ void __llgo2_coro_run_sync(void* resume_fn, void* frame) {
         int32_t st = fn(frame);
         tls_cur_coro = prev;
         if (st == 0) {
+            self.frame = NULL;
             __llgo2_tls_lq_flush();
             return;
         }
+        llgo2_scrub_coro_stack();
 
 #if LLGO2_HAS_PTHREAD
         __llgo2_tls_lq_flush();
@@ -946,6 +955,7 @@ static inline void worker_exec_coro(llgo2_coro* c, bool is_bg_worker) {
     tls_cur_bubble = c->bubble;
     tls_cur_coro = c;
     int32_t status = __llgo2_coro_call_resume(c->resume, c->frame);
+    llgo2_scrub_coro_stack();
     tls_cur_coro = NULL;
     tls_cur_bubble = prev_b;
     if (my_m) atomic_store_explicit(&my_m->cur_coro, 0u, memory_order_release);
@@ -1002,6 +1012,7 @@ static void sched_worker_loop(void) {
         tls_cur_bubble = c->bubble;
         tls_cur_coro = c;
         int32_t status = __llgo2_coro_call_resume(c->resume, c->frame);
+        llgo2_scrub_coro_stack();
         tls_cur_coro = NULL;
         tls_cur_bubble = prev_b;
         if (my_m) atomic_store_explicit(&my_m->cur_coro, 0u, memory_order_release);
@@ -1107,6 +1118,15 @@ static void sched_worker_loop(void) {
 
         SCHED_LOCK();
         g_busy_workers--;
+#if LLGO2_HAS_PTHREAD
+        if (atomic_load_explicit(&g_p_gate_waiters, memory_order_acquire) > 0) {
+            int64_t det = atomic_load_explicit(&g_detached_m_count, memory_order_relaxed);
+            if (atomic_load_explicit(&g_busy_workers, memory_order_relaxed) - det < g_gomaxprocs) {
+                atomic_fetch_add_explicit(&g_p_gate_futex, 1u, memory_order_release);
+                llgo2_futex_wake(&g_p_gate_futex, 1);
+            }
+        }
+#endif
         if (tls_lq_head != NULL) {
             // Flush leftover local coros to g_rq tail for FIFO fairness across all workers.
             llgo2_coro* h = tls_lq_head;
@@ -1152,7 +1172,9 @@ static void* bg_worker_entry(void* arg) {
                     break;
                 }
             }
+            if (my_m) atomic_store_explicit(&my_m->gc_idle, 1u, memory_order_release);
             sched_futex_park_locked();
+            if (my_m) atomic_store_explicit(&my_m->gc_idle, 0u, memory_order_release);
         }
         g_bg_workers_idle--;
         llgo2_coro* c = tls_lq_pop();
@@ -1181,6 +1203,15 @@ static void* bg_worker_entry(void* arg) {
 
         SCHED_LOCK();
         g_busy_workers--;
+#if LLGO2_HAS_PTHREAD
+        if (atomic_load_explicit(&g_p_gate_waiters, memory_order_acquire) > 0) {
+            int64_t det = atomic_load_explicit(&g_detached_m_count, memory_order_relaxed);
+            if (atomic_load_explicit(&g_busy_workers, memory_order_relaxed) - det < g_gomaxprocs) {
+                atomic_fetch_add_explicit(&g_p_gate_futex, 1u, memory_order_release);
+                llgo2_futex_wake(&g_p_gate_futex, 1);
+            }
+        }
+#endif
         if (tls_lq_head != NULL) {
             llgo2_coro* h = tls_lq_head;
             llgo2_coro* t = tls_lq_tail;
@@ -1568,14 +1599,21 @@ bool __llgo2_chan_try_recv(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
         if (ch->elem_size > 0 && out_val_ptr && ch->handoff_buf) {
             llgo2_chan_copy(out_val_ptr, ch->handoff_buf, ch->elem_size);
         }
+        if (ch->elem_has_ptr && ch->elem_size > 0 && ch->handoff_buf) {
+            memset(ch->handoff_buf, 0, (size_t)ch->elem_size);
+        }
         if (out_ok_ptr) *out_ok_ptr = true;
         ch->has_handoff = false;
         chan_unlock(ch);
         return true;
     }
     if (ch->cap > 0 && ch->count > 0) {
-        if (ch->elem_size > 0 && out_val_ptr && ch->buf) {
-            llgo2_chan_copy(out_val_ptr, ch->buf + (size_t)(ch->head * ch->elem_size), ch->elem_size);
+        uint8_t* slot = ch->buf ? (ch->buf + (size_t)(ch->head * ch->elem_size)) : NULL;
+        if (ch->elem_size > 0 && out_val_ptr && slot) {
+            llgo2_chan_copy(out_val_ptr, slot, ch->elem_size);
+        }
+        if (ch->elem_has_ptr && ch->elem_size > 0 && slot) {
+            memset(slot, 0, (size_t)ch->elem_size);
         }
         if (out_ok_ptr) *out_ok_ptr = true;
         ch->head = (ch->head + 1) % ch->cap;
@@ -1747,6 +1785,9 @@ bool __llgo2_chan_try_recv_nb(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
         if (ch->elem_size > 0 && out_val_ptr && ch->handoff_buf) {
             llgo2_chan_copy(out_val_ptr, ch->handoff_buf, ch->elem_size);
         }
+        if (ch->elem_has_ptr && ch->elem_size > 0 && ch->handoff_buf) {
+            memset(ch->handoff_buf, 0, (size_t)ch->elem_size);
+        }
         if (out_ok_ptr) *out_ok_ptr = true;
         ch->has_handoff = false;
         chan_unlock(ch);
@@ -1754,8 +1795,12 @@ bool __llgo2_chan_try_recv_nb(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
         return true;
     }
     if (ch->cap > 0 && ch->count > 0) {
-        if (ch->elem_size > 0 && out_val_ptr && ch->buf) {
-            llgo2_chan_copy(out_val_ptr, ch->buf + (size_t)(ch->head * ch->elem_size), ch->elem_size);
+        uint8_t* slot = ch->buf ? (ch->buf + (size_t)(ch->head * ch->elem_size)) : NULL;
+        if (ch->elem_size > 0 && out_val_ptr && slot) {
+            llgo2_chan_copy(out_val_ptr, slot, ch->elem_size);
+        }
+        if (ch->elem_has_ptr && ch->elem_size > 0 && slot) {
+            memset(slot, 0, (size_t)ch->elem_size);
         }
         if (out_ok_ptr) *out_ok_ptr = true;
         ch->head = (ch->head + 1) % ch->cap;
@@ -1823,14 +1868,21 @@ bool __llgo2_chan_try_recv_poll(void* chp, void* out_val_ptr, bool* out_ok_ptr) 
         if (ch->elem_size > 0 && out_val_ptr && ch->handoff_buf) {
             llgo2_chan_copy(out_val_ptr, ch->handoff_buf, ch->elem_size);
         }
+        if (ch->elem_has_ptr && ch->elem_size > 0 && ch->handoff_buf) {
+            memset(ch->handoff_buf, 0, (size_t)ch->elem_size);
+        }
         if (out_ok_ptr) *out_ok_ptr = true;
         ch->has_handoff = false;
         chan_unlock(ch);
         return true;
     }
     if (ch->cap > 0 && ch->count > 0) {
-        if (ch->elem_size > 0 && out_val_ptr && ch->buf) {
-            llgo2_chan_copy(out_val_ptr, ch->buf + (size_t)(ch->head * ch->elem_size), ch->elem_size);
+        uint8_t* slot = ch->buf ? (ch->buf + (size_t)(ch->head * ch->elem_size)) : NULL;
+        if (ch->elem_size > 0 && out_val_ptr && slot) {
+            llgo2_chan_copy(out_val_ptr, slot, ch->elem_size);
+        }
+        if (ch->elem_has_ptr && ch->elem_size > 0 && slot) {
+            memset(slot, 0, (size_t)ch->elem_size);
         }
         if (out_ok_ptr) *out_ok_ptr = true;
         ch->head = (ch->head + 1) % ch->cap;

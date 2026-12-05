@@ -300,7 +300,7 @@ void __llgo2_panic_makeslice(int64_t len, int64_t cap) {
     panic_throw_runtime_error("runtime error: makeslice: cap out of range");
 }
 
-void __llgo2_slice_make(llgo2_slice* out, int64_t elem_size, int64_t len, int64_t cap) {
+void* __llgo2_slice_make_data(int64_t elem_size, int64_t len, int64_t cap) {
     if (len < 0) {
         panic_throw_runtime_error("runtime error: makeslice: len out of range");
     }
@@ -326,7 +326,11 @@ void __llgo2_slice_make(llgo2_slice* out, int64_t elem_size, int64_t len, int64_
         uint64_t bitmap = (elem_size < (int64_t)sizeof(void*)) ? 0 : ~0ULL;
         data = __llgo2_alloc_gc((int64_t)total, ptrdata, bitmap);
     }
-    out->data = data;
+    return data;
+}
+
+void __llgo2_slice_make(llgo2_slice* out, int64_t elem_size, int64_t len, int64_t cap) {
+    out->data = __llgo2_slice_make_data(elem_size, len, cap);
     out->len = len;
     out->cap = cap;
 }

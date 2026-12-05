@@ -43,9 +43,11 @@ type CompileRequest struct {
 	Importer   types2.Importer
 	Backend    backend.Backend
 	Opts       backend.Options
-	RuntimeC   string
-	OutputPath string
-	ExtraLibs  []string
+	RuntimeC        string
+	OutputPath      string
+	ExtraLibs       []string
+	StringOverrides map[string]string // -ldflags -X pkg.var=val
+	FieldTrackSym   string            // -ldflags -k=pkg.var (with GOEXPERIMENT=fieldtrack)
 }
 
 // BuildModuleRequest describes a full multi-package module build with optional
@@ -62,9 +64,11 @@ type BuildModuleRequest struct {
 	CacheDir   string
 	Overlay    map[string]string
 	ExtraPkgs  map[string]*PackageFiles // Optional in-memory package overrides (used by TestModule)
-	RuntimeC   string
-	OutputPath string
-	ExtraLibs  []string
+	RuntimeC        string
+	OutputPath      string
+	ExtraLibs       []string
+	StringOverrides map[string]string // -ldflags -X pkg.var=val
+	FieldTrackSym   string            // -ldflags -k=pkg.var (with GOEXPERIMENT=fieldtrack)
 }
 
 // BuildStats reports incremental cache effectiveness for a BuildModule run.
@@ -101,7 +105,7 @@ func CompilePackage(req CompileRequest) (*backend.Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	unit, err := buildBackendUnit(reader, req.Target, true, int(req.Opts.OptLevel), false, nil, nil, nil, nil)
+	unit, err := buildBackendUnit(reader, req.Target, true, int(req.Opts.OptLevel), false, nil, nil, nil, nil, unitBuildExtra{})
 	if err != nil {
 		return nil, err
 	}
@@ -393,7 +397,13 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	// skip MIR + LLVM 22 codegen and linking completely.
 	var reachRep *reach.Report
 	pruneReflect := false
-	if req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo && len(pkgs) > 0 {
+	needFieldTrack := req.FieldTrackSym != "" && HasGoExperiment("fieldtrack") && len(pkgs) > 0
+	var entryPath string
+	if len(pkgs) > 0 {
+		entryPath = pkgs[len(pkgs)-1].ImportPath
+	}
+	var ftReachRep *reach.Report
+	if ((req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo) || needFieldTrack) && len(pkgs) > 0 {
 		knownPkgs := make(map[string]bool, len(pkgs))
 		for _, pf := range pkgs {
 			knownPkgs[pf.ImportPath] = true
@@ -413,9 +423,37 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			}
 			asmRefs[pf.ImportPath] = reach.ExtractAsmPkgRefs(srcs, knownPkgs)
 		}
-		entryPath := pkgs[len(pkgs)-1].ImportPath
-		reachRep = reach.Analyze(entryPath, hirReaders, asmRefs)
-		pruneReflect = !reachRep.NeedsAllMethodTables()
+		rep := reach.Analyze(entryPath, hirReaders, asmRefs)
+		if req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo {
+			reachRep = rep
+			pruneReflect = !reachRep.NeedsAllMethodTables()
+		}
+		if needFieldTrack {
+			ftReachRep = rep
+		}
+	}
+
+	// Resolve optional -ldflags (-X / -k fieldtrack).
+	var strOverrides map[string]string
+	if len(req.StringOverrides) > 0 || needFieldTrack {
+		strOverrides = make(map[string]string, len(req.StringOverrides)+1)
+		for k, v := range req.StringOverrides {
+			strOverrides[k] = v
+		}
+		if needFieldTrack {
+			strOverrides[req.FieldTrackSym] = collectFieldTrack(hirReaders, ftReachRep)
+		}
+	}
+	pkgStrOverrides := make(map[string][]pkgStringOverride)
+	if len(strOverrides) > 0 {
+		for impPath, r := range hirReaders {
+			if r == nil || r.Pkg == nil {
+				continue
+			}
+			if ovs := resolvePkgStringOverrides(r.Pkg, strOverrides); len(ovs) > 0 {
+				pkgStrOverrides[impPath] = ovs
+			}
+		}
 	}
 
 	// Precompute reachable package init order in Go 1.21+ lexical ready order
@@ -434,7 +472,8 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			continue
 		}
 		r := hirReaders[pf.ImportPath]
-		if r != nil && r.Pkg != nil && r.Pkg.HasInit && (reachRep == nil || reachRep.ReachableInits[pf.ImportPath]) {
+		hasOv := len(pkgStrOverrides[pf.ImportPath]) > 0
+		if r != nil && r.Pkg != nil && ((r.Pkg.HasInit && (reachRep == nil || reachRep.ReachableInits[pf.ImportPath])) || hasOv) {
 			allInitSyms = append(allInitSyms, r.Pkg.Path+".init")
 		}
 	}
@@ -477,6 +516,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		}
 		if req.Opts.FloatToUint32Sat {
 			objKey += "_f2u"
+		}
+		if ovs := pkgStrOverrides[pf.ImportPath]; len(ovs) > 0 {
+			objKey += "_x_" + hashStringOverrides(ovs)
 		}
 		objKeysByPath[pf.ImportPath] = objKey
 		if cached, hit := cache.LookupObj(objKey); hit {
@@ -555,7 +597,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		isMainPkg := reader.Pkg.Name == "main"
 		var out pkgBuildOut
 
-		wantInit := reader.Pkg.HasInit && (reachRep == nil || reachRep.ReachableInits[impPath])
+		wantInit := (reader.Pkg.HasInit && (reachRep == nil || reachRep.ReachableInits[impPath])) || len(pkgStrOverrides[impPath]) > 0
 		if wantInit {
 			out.initSym = reader.Pkg.Path + ".init"
 		}
@@ -659,7 +701,10 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 
 		tPkgStart := time.Now()
 		// Cache miss: MIR -> passes -> LLVM 22 object emission (ONLY reachable functions)!
-		unit, err := buildBackendUnit(reader, req.Target, false, int(req.Opts.OptLevel), pruneReflect, keepFuncs, keepVTs, prunedInitStmts, inlineIdx)
+		extra := unitBuildExtra{
+			stringOverrides: pkgStrOverrides[impPath],
+		}
+		unit, err := buildBackendUnit(reader, req.Target, false, int(req.Opts.OptLevel), pruneReflect, keepFuncs, keepVTs, prunedInitStmts, inlineIdx, extra)
 		if err != nil {
 			return err
 		}
@@ -906,7 +951,7 @@ func hashReachKey(keepFuncs map[hir.FuncID]bool, prunedInitStmts map[int]bool, p
 	return hex.EncodeToString(h.Sum(nil))[:12]
 }
 
-func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, optLevel int, pruneReflect bool, keepFuncs map[hir.FuncID]bool, keepVTs map[int]bool, prunedInitStmts map[int]bool, inlineIdx *crossPkgInlineIndex) (*backend.Unit, error) {
+func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, optLevel int, pruneReflect bool, keepFuncs map[hir.FuncID]bool, keepVTs map[int]bool, prunedInitStmts map[int]bool, inlineIdx *crossPkgInlineIndex, extra unitBuildExtra) (*backend.Unit, error) {
 	unit := &backend.Unit{
 		PkgPath: reader.Pkg.Path,
 		Target:  spec,
@@ -986,6 +1031,22 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 	paramTypesBySym := make(map[string][]hir.TypeID)
 	resultTypeBySym := make(map[string]hir.TypeID)
 
+	var ovStmts []hir.Stmt
+	var ovBySymID map[hir.StrID]bool
+	if len(extra.stringOverrides) > 0 {
+		ovBySymID = make(map[hir.StrID]bool, len(extra.stringOverrides))
+		ovStmts = make([]hir.Stmt, 0, len(extra.stringOverrides))
+		for _, ov := range extra.stringOverrides {
+			ovBySymID[ov.SymID] = true
+			ovStmts = append(ovStmts, hir.Stmt{
+				Kind:   hir.StmtAssignAddr,
+				Target: hir.Expr{Kind: hir.ExprGlobal, Type: ov.Type, ExtSym: ov.SymID},
+				Expr:   hir.Expr{Kind: hir.ExprConstString, Type: ov.Type, StrVal: reader.Pkg.Intern(ov.Value)},
+			})
+		}
+	}
+	appliedOverrides := false
+
 	var localNoEscape map[string]uint64
 	if inlineIdx == nil {
 		localNoEscape = computePackageNoEscapeMasks(reader, keepFuncs)
@@ -1012,21 +1073,46 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			// Register tuple result type if needed for async multi-return.
 			fields := make([]hir.FieldDesc, len(fs.ResultTypes))
 			var off int64
+			var maxAlign int64 = 1
+			var ptrEnd int64
 			hasPtr := false
 			for ri, rt := range fs.ResultTypes {
-				fields[ri] = hir.FieldDesc{Type: rt, Offset: off}
+				var fsz, fal int64 = 0, 1
+				var fptr bool
+				var fptrBytes int64
 				if int(rt) < len(reader.Pkg.Types) {
-					off += reader.Pkg.Types[rt].Size
-					if reader.Pkg.Types[rt].HasPointers {
-						hasPtr = true
+					ftd := reader.Pkg.Types[rt]
+					fsz = ftd.Size
+					fal = ftd.Align
+					fptr = ftd.HasPointers
+					fptrBytes = ftd.PtrBytes
+				}
+				if fal <= 0 {
+					fal = 1
+				}
+				if fal > maxAlign {
+					maxAlign = fal
+				}
+				off = (off + fal - 1) &^ (fal - 1)
+				fields[ri] = hir.FieldDesc{Type: rt, Offset: off}
+				if fptr {
+					hasPtr = true
+					end := off + fptrBytes
+					if fptrBytes <= 0 {
+						end = off + fsz
+					}
+					if end > ptrEnd {
+						ptrEnd = end
 					}
 				}
+				off += fsz
 			}
 			tupID := hir.TypeID(len(reader.Pkg.Types))
 			reader.Pkg.Types = append(reader.Pkg.Types, hir.TypeDesc{
 				Kind:        hir.TypeTuple,
-				Size:        off,
-				Align:       int64(spec.PointerSize),
+				Size:        (off + maxAlign - 1) &^ (maxAlign - 1),
+				Align:       maxAlign,
+				PtrBytes:    ptrEnd,
 				HasPointers: hasPtr,
 				Fields:      fields,
 			})
@@ -1063,6 +1149,21 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				bodyCopy.Stmts = filtered
 				body = &bodyCopy
 			}
+			if (fs.Flags&hir.FlagIsInit) != 0 && len(ovStmts) > 0 {
+				merged := make([]hir.Stmt, 0, len(ovStmts)+len(body.Stmts))
+				merged = append(merged, ovStmts...)
+				for si := range body.Stmts {
+					st := &body.Stmts[si]
+					if st.Kind == hir.StmtAssignAddr && st.Target.Kind == hir.ExprGlobal && ovBySymID[st.Target.ExtSym] && st.Expr.Kind == hir.ExprConstString {
+						continue
+					}
+					merged = append(merged, *st)
+				}
+				bodyCopy := *body
+				bodyCopy.Stmts = merged
+				body = &bodyCopy
+				appliedOverrides = true
+			}
 			mfn, err := mir.BuildFunc(reader.Pkg, fs, body, spec)
 			if err != nil {
 				return nil, err
@@ -1090,6 +1191,40 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			}
 		}
 	}
+
+	if len(ovStmts) > 0 && !appliedOverrides {
+		initSym := reader.Pkg.Path + ".init"
+		initSig := &hir.FuncSummary{
+			Name:  reader.Pkg.Intern("init"),
+			Sym:   reader.Pkg.Intern(initSym),
+			Flags: hir.FlagHasBody | hir.FlagIsInit,
+		}
+		initBody := &hir.FuncBody{Stmts: ovStmts}
+		mfn, err := mir.BuildFunc(reader.Pkg, initSig, initBody, spec)
+		if err != nil {
+			return nil, err
+		}
+		mfn.Name = initSym
+		if err := mir.Verify(mfn); err != nil {
+			return nil, fmt.Errorf("MIR verification failed for %s: %w", initSym, err)
+		}
+		pOpts := pass.DefaultOptions(optLevel)
+		pOpts.Pkg = reader.Pkg
+		if err := pass.RunFunc(mfn, reader.Pkg.Types, pOpts, nil); err != nil {
+			return nil, fmt.Errorf("MIR pass failed for %s: %w", initSym, err)
+		}
+		fd := backend.FuncDecl{
+			Sym:    initSym,
+			GoName: "init",
+		}
+		classifyFuncDecl(spec, unit.Types, &fd)
+		unit.Decls = append(unit.Decls, fd)
+		unit.Funcs = append(unit.Funcs, mfn)
+		if synthMain {
+			unit.InitSyms = append(unit.InitSyms, initSym)
+		}
+	}
+	unit.Strings = reader.Pkg.Strings
 
 	// Stage M22 (ADR-07): MIR-level Function Multi-Versioning (FMV).
 	// Outlines CPU-feature-guarded SIMD subgraphs into sibling functions with explicit

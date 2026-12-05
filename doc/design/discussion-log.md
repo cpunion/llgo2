@@ -297,3 +297,24 @@ All ADR-01 through ADR-08 decisions are now approved; proceeding to execute M19�
     - **GOROOT 全量 `-directive-mode=coverage`（2,405 例，9 类指令）**：**2,288 / 2,288 适用用例 100.00% PASS**（`run` 1,057/1,057、`runoutput` 22/22、`buildrun` 1/1、`buildrundir` 2/2、`compile` 528/528、`rundir` 115/115、`runindir` 8/8、`errorcheck` 554/554、`errorcheckandrundir` 1/1；117 `not-applicable`，0 `unexpected-fail`，0 `xfail`，0 `resource-fail`）；
     - **独立 `test/` 子模块（198 包/程序）**：**196 / 198 PASS**（`test/.` 1/1、`test/go` 5/5、`test/simd` 2/2、`test/cgo` 2/2、`test/escape` 1/1、`test/syncpool` 1/1 全部 100% PASS；`test/std` **180 / 181 PASS**，仅 `test/std/net` `TestDialerTypedNetworkMethods/IPError` 与宿主 Go 1.27.4 一致失败；`test/wasm` 4/4 原生 PASS，1 例为 `wasip1` 专属）；
     - **强制门禁**：Go 1.20 零依赖门禁、`go test -count=1 ./backend/llvm ./cmd/llgo2`（120.3s，`m20_http_size = 1349.9 KiB`）及 `test/goroot` 单元门禁（13.1s）全部 100% 通过。
+- **2026-12-06 — 清零 `xfail.yaml` 全部 `timeouts` 覆写 + 排查并清理 `notapplicable.yaml` 可支持 `run`/`rundir`/`runindir` 用例（缓存键 `eh56`）**：
+  - **`sync.RWMutex` / 信号量 / `GOMAXPROCS` / GC 空闲线程优化（彻底消除 `xfail.yaml` 全部 30 条 `timeouts:` 覆写）**：
+    - `runtime/c/{rt_core.h,rt_os_sig.c,rt_coro_chan.c,rt_netpoll.c,rt_alloc_gc.c,llgo2_wasm_rt.c}` & `driver/overlays/runtime/{c_links.go,sync.go}`：
+      - 将粗糙的 64 桶全局唤醒信号量重构为 Go 风格 64 桶等待队列 `llgo2_sema_root`（支持 LIFO/FIFO、3 状态无 UAF 唤醒握手、直接 token handoff、无竞争快路径零系统调用、以及 500µs 有界软 `GOMAXPROCS` P-gate）；
+      - 新增 `__llgo2_procyield` / `__llgo2_can_spin`，将 `internalSyncDoSpin` 从写入全局 `__llgo2_preempt_flag` 的 `rtYield()` 改为纯 CPU `yield`/`pause`；
+      - `__llgo2_entersyscall` 仅在 `g_rq_head != NULL` 时才抢 `SCHED_LOCK` 唤醒后台工作线程，消除线程暴涨与全局锁风暴；
+      - 在 `llgo2_m_state` 上维护 `_Atomic uint8_t gc_idle`，Darwin STW GC 跳过休眠工作线程寄存器/栈扫描。
+    - 实测收益：`fixedbugs/issue79186.go` 从 `43.5s`（`-O 0`）/ `22.7s`（`-O 2`）降至 **`19.97s`（`-O 0`）/ `3.18s`（`-O 2`，7.1x 加速）**；`rangegen.go` 构建 `16.04s` / 运行 `588ms`（快于宿主 Go 1.27.4）；其余 13 项全部在秒级通过，[test/goroot/xfail.yaml](file:///Users/lijie/source/goplus/llgo2/test/goroot/xfail.yaml) 现已 **100% 为空**（0 `xfails`、0 `host_skips`、0 `flakes`、0 `timeouts`）。
+  - **协程帧 / `TypeTuple` / `OpSliceMake` / 栈残留指针泄漏根治（清零 4 项 GC 用例）**：
+    - `mir/coro/{frame.go,lower.go,coro_test.go}`：在 channel send/recv 与 async child call 完成后清零 `sp_ch`/`sp_val`/`sp_child`；新增 `computeDeadFrameFieldsAtSuspends` 在挂起点前清零已死非取址指针槽位（并严格跳过被 `defer.unwind` 或取址引用的参数槽位，补单测 `TestComputeDeadFrameFieldsAtSuspends`）；
+    - `hir/{build.go,build_iface.go,build_stmt.go}` & `driver/driver.go`：修复 `TypeTuple` 字节偏移与 `HasPointers`/`PtrBytes` 计算；多返回值解包与 `for range ch` 后立即清零合成 `.tuple`/`.ch_tup` 临时槽；
+    - `runtime/c/rt_str_slice.c` & `backend/llvm/{cshim_types.cpp,cshim_emit.cpp}`：新增 `__llgo2_slice_make_data` 直接寄存器返回切片数据指针，消除 `OpSliceMake` 的 24B `sret` 栈暂存泄露；
+    - `runtime/c/rt_coro_chan.c`：清零出队 channel 缓冲槽、`__llgo2_coro_run_sync` 返回清空 `self.frame`，并在协程 resume 返回后执行 `llgo2_scrub_coro_stack` 清理 512B 栈下残留 spill；
+    - 成功清理并全量通过 4 项用例：`fixedbugs/issue15277.go`、`fixedbugs/issue15281.go`（`-O 0/-O 2` 20/20 PASS）、`typeparam/chans.go`（`-O 0/-O 2` 20/20 PASS）、`typeparam/chansimp.go`（`rundir` PASS）。
+  - **支持 `GOEXPERIMENT=fieldtrack` + `-ldflags -k` / `-ldflags -X`（清零 `fixedbugs/issue20014.go`）**：
+    - 新增 [driver/flags_extra.go](file:///Users/lijie/source/goplus/llgo2/driver/flags_extra.go) 及单测 [driver/flags_extra_test.go](file:///Users/lijie/source/goplus/llgo2/driver/flags_extra_test.go)，在 `cmd/llgo2/main.go`、`driver/driver.go`、`driver/testrunner.go` 接通 `-ldflags -X pkg.var=val` 与 `-ldflags -k=pkg.var`（基于 `reach.Analyze` 全程序可达函数扫描 HIR `ExprField`/`ExprComposite` 中带 `` `go:"track"` `` 标签的结构体字段并注入包初始化）；
+    - `fixedbugs/issue20014.go`（`runindir`）在 `-O 0`/`-O 2` 及 `goroot.test`（1.34s）全部通过，从 `notapplicable.yaml` 移除；
+    - 确认其余 12 项 `run*` 确属架构/工具链边界并保留在 `notapplicable.yaml`：6 项（`issue27518b`/`issue32477`/`issue46725`/`issue57823`/`stackobj`/`stackobj3`）依赖 PC 精确栈/寄存器活跃图及 gc 栈对象图（违背 ADR-04 混合精确 GC 原生保守扫栈设计）、1 项（`maymorestack.go`）依赖 gc 动态扩栈 `morestack` hook（`llgo2` 采用固定原生栈，不支持 `morestack`）、4 项 `errorcheckandrundir`（`intrinsic`/`closure3`/`linkname`/`issue37837`）的 `.dir` 运行阶段经实测已 4/4 通过但 `errorcheck` 断言 gc `-m`/SSA 日志、1 项（`wasmmemsize.go`）使用 Plan9 Wasm 汇编 `asm_wasm.s` 及 gc 3 MiB 分配器阈值。
+  - **全量验证结果（`darwin/arm64`，Go 1.27.4，缓存键 `eh56`）**：
+    - **GOROOT 全量 `-directive-mode=coverage`（2,405 例，4 分片全跑 + `issue20014.go`）**：**2,292 / 2,292 适用用例 100.00% PASS**（`runindir` 9/9、`rundir` 116/116、`runoutput` 22/22、`compile` 528/528、`buildrun` 1/1、`buildrundir` 2/2 全部 100%，剩余 113 `not-applicable`，0 `fail`，0 `xfail`）；
+    - **强制门禁**：Go 1.20 零依赖门禁、`go test -count=1 ./backend/llvm ./cmd/llgo2`（99.2s，`m20_http_size stripped = 1382448 B / 1350.0 KiB < 1500 KiB`）、`test/goroot` 单元门禁及 `test/std` 并发/IO 包（`./sync`、`./sync/atomic`、`./testing/synctest`、`./runtime`、`./os/exec`、`./net/http`）全部 100% 通过。

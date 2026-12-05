@@ -37,7 +37,7 @@ func main() {
 	backendFlag := fs.String("backend", "auto", "codegen backend: auto, llvm, tier0")
 	tagsFlag := fs.String("tags", "", "comma- or space-separated list of additional build tags")
 	gcFlagsFlag := fs.String("gcflags", "", "accepted for go CLI compatibility")
-	_ = fs.String("ldflags", "", "accepted for go CLI compatibility")
+	ldFlagsFlag := fs.String("ldflags", "", "accepted for go CLI compatibility")
 	_ = fs.Bool("trimpath", false, "accepted for go CLI compatibility")
 	var testC *bool
 	var testV *bool
@@ -85,6 +85,7 @@ func main() {
 	defer be.Close()
 
 	floatToUint32Sat := strings.Contains(*gcFlagsFlag, "converthash=qy")
+	stringOverrides, fieldTrackSym := driver.ParseLDFlags(*ldFlagsFlag)
 	rtPath := findRuntimeC()
 	if sub == "test" {
 		cacheDir := resolveCacheDir()
@@ -116,8 +117,10 @@ func main() {
 			CacheDir:    cacheDir,
 			RuntimeC:    rtPath,
 			Args:        testArgs,
-			CompileOnly: testC != nil && *testC,
-			OutputPath:  *outPath,
+			CompileOnly:     testC != nil && *testC,
+			OutputPath:      *outPath,
+			StringOverrides: stringOverrides,
+			FieldTrackSym:   fieldTrackSym,
 		})
 		if err != nil {
 			fatal(err)
@@ -130,7 +133,7 @@ func main() {
 	}
 	if sub != "ir" {
 		if st, err := os.Stat(srcArg); err == nil && st.IsDir() {
-			runModuleCmd(sub, srcArg, nil, *outPath, spec, be, opt, *debugFlag, floatToUint32Sat, rtPath, fs.Args()[1:])
+			runModuleCmd(sub, srcArg, nil, *outPath, spec, be, opt, *debugFlag, floatToUint32Sat, stringOverrides, fieldTrackSym, rtPath, fs.Args()[1:])
 			return
 		}
 		if strings.HasSuffix(srcArg, ".go") {
@@ -146,7 +149,7 @@ func main() {
 				progArgs = args[i:]
 			}
 			dir := filepath.Dir(goFiles[0])
-			runModuleCmd(sub, dir, goFiles, *outPath, spec, be, opt, *debugFlag, floatToUint32Sat, rtPath, progArgs)
+			runModuleCmd(sub, dir, goFiles, *outPath, spec, be, opt, *debugFlag, floatToUint32Sat, stringOverrides, fieldTrackSym, rtPath, progArgs)
 			return
 		}
 	}
@@ -256,7 +259,7 @@ func resolveCacheDir() string {
 	return ""
 }
 
-func runModuleCmd(sub, dir string, goFiles []string, outPath string, spec *target.Spec, be backend.Backend, opt backend.OptLevel, debugInfo, floatToUint32Sat bool, rtPath string, progArgs []string) {
+func runModuleCmd(sub, dir string, goFiles []string, outPath string, spec *target.Spec, be backend.Backend, opt backend.OptLevel, debugInfo, floatToUint32Sat bool, stringOverrides map[string]string, fieldTrackSym, rtPath string, progArgs []string) {
 	cacheDir := resolveCacheDir()
 	var binPath string
 	if sub == "run" {
@@ -273,16 +276,18 @@ func runModuleCmd(sub, dir string, goFiles []string, outPath string, spec *targe
 		binPath = outPath
 	}
 	_, err := driver.BuildModule(driver.BuildModuleRequest{
-		ModuleDir:  dir,
-		EntryPkg:   ".",
-		EntryFiles: goFiles,
-		GOROOT:     runtime.GOROOT(),
-		Target:     spec,
-		Backend:    be,
-		Opts:       backend.Options{OptLevel: opt, EmitObject: true, DebugInfo: debugInfo, FloatToUint32Sat: floatToUint32Sat},
-		CacheDir:   cacheDir,
-		RuntimeC:   rtPath,
-		OutputPath: binPath,
+		ModuleDir:       dir,
+		EntryPkg:        ".",
+		EntryFiles:      goFiles,
+		GOROOT:          runtime.GOROOT(),
+		Target:          spec,
+		Backend:         be,
+		Opts:            backend.Options{OptLevel: opt, EmitObject: true, DebugInfo: debugInfo, FloatToUint32Sat: floatToUint32Sat},
+		CacheDir:        cacheDir,
+		RuntimeC:        rtPath,
+		OutputPath:      binPath,
+		StringOverrides: stringOverrides,
+		FieldTrackSym:   fieldTrackSym,
 	})
 	if err != nil {
 		fatal(err)

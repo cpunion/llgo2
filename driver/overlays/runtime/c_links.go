@@ -81,6 +81,9 @@ func rtAtomicSwapPtr(addr *unsafe.Pointer, new unsafe.Pointer) unsafe.Pointer
 //go:linkname rtSemaAcquire C.__llgo2_sema_acquire
 func rtSemaAcquire(addr *uint32)
 
+//go:linkname rtSemaAcquireEx C.__llgo2_sema_acquire_ex
+func rtSemaAcquireEx(addr *uint32, lifo bool)
+
 //go:linkname rtProcPin C.__llgo2_proc_pin
 func rtProcPin() int
 
@@ -89,6 +92,17 @@ func rtProcUnpin()
 
 //go:linkname rtSemaRelease C.__llgo2_sema_release
 func rtSemaRelease(addr *uint32)
+
+//go:linkname rtSemaReleaseEx C.__llgo2_sema_release_ex
+func rtSemaReleaseEx(addr *uint32, handoff bool)
+
+//llgo:nonblocking
+//go:linkname rtProcyield C.__llgo2_procyield
+func rtProcyield(cycles int32)
+
+//llgo:nonblocking
+//go:linkname rtCanSpin C.__llgo2_can_spin
+func rtCanSpin(i int) bool
 
 //go:linkname rtGosched C.__llgo2_gosched
 func rtGosched()

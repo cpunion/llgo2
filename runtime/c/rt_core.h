@@ -105,6 +105,8 @@ _Atomic int64_t __llgo2_sysmon_tick_count = 0;
 static _Atomic int64_t g_detached_m_count = 0;
 static _Atomic int64_t g_gc_parked_threads = 0;
 static _Atomic uint32_t g_gc_active_atomic = 0;
+static _Atomic uint32_t g_p_gate_futex = 0;
+static _Atomic int32_t  g_p_gate_waiters = 0;
 static int64_t  g_gomaxprocs = 1;
 
 static inline uintptr_t llgo2_current_stack_top(void) {
@@ -149,6 +151,7 @@ typedef struct __attribute__((aligned(64))) llgo2_m_state {
     _Atomic uintptr_t parked_fp;        // Valid FP while parked in futex/sema/sleep (0 if running)
     _Atomic uintptr_t parked_resume_pc; // Resume fn PC+1 when parked in __llgo2_coro_run_sync
     _Atomic uint8_t   wait_reason;      // LLGO2_WAIT_* state while parked
+    _Atomic uint8_t   gc_idle;          // 1 while bg_worker is parked idle with no live Go roots
 #if defined(__APPLE__) && LLGO2_HAS_PTHREAD
     mach_port_t       mach_thread;  // Darwin Mach thread port for STW GC register+stack scan
 #endif
@@ -187,6 +190,7 @@ static inline llgo2_m_state* llgo2_m_state_claim(void) {
             atomic_store_explicit(&__llgo2_m_states[i].parked_fp, 0u, memory_order_relaxed);
             atomic_store_explicit(&__llgo2_m_states[i].parked_resume_pc, 0u, memory_order_relaxed);
             atomic_store_explicit(&__llgo2_m_states[i].wait_reason, LLGO2_WAIT_RUNNING, memory_order_relaxed);
+            atomic_store_explicit(&__llgo2_m_states[i].gc_idle, 0u, memory_order_relaxed);
             __llgo2_m_states[i].gc_stack_hi = llgo2_current_stack_top();
 #if defined(__APPLE__) && LLGO2_HAS_PTHREAD
             __llgo2_m_states[i].mach_thread = mach_thread_self();
@@ -212,6 +216,7 @@ static inline void llgo2_m_state_release(llgo2_m_state* m) {
     atomic_store_explicit(&m->parked_fp, 0u, memory_order_relaxed);
     atomic_store_explicit(&m->parked_resume_pc, 0u, memory_order_relaxed);
     atomic_store_explicit(&m->wait_reason, LLGO2_WAIT_RUNNING, memory_order_relaxed);
+    atomic_store_explicit(&m->gc_idle, 0u, memory_order_relaxed);
     if (atomic_exchange_explicit(&m->detached, 0u, memory_order_acq_rel) != 0) {
         atomic_fetch_sub_explicit(&g_detached_m_count, 1, memory_order_relaxed);
     }
@@ -242,6 +247,7 @@ void __llgo2_rt_init(void) {
     atomic_store_explicit(&__llgo2_m_states[0].parked_fp, 0u, memory_order_relaxed);
     atomic_store_explicit(&__llgo2_m_states[0].parked_resume_pc, 0u, memory_order_relaxed);
     atomic_store_explicit(&__llgo2_m_states[0].wait_reason, LLGO2_WAIT_RUNNING, memory_order_relaxed);
+    atomic_store_explicit(&__llgo2_m_states[0].gc_idle, 0u, memory_order_relaxed);
     atomic_store_explicit(&__llgo2_m_states[0].in_use, 1u, memory_order_relaxed);
     __llgo2_m_states[0].gc_stack_hi = llgo2_current_stack_top();
 #if defined(__APPLE__) && LLGO2_HAS_PTHREAD

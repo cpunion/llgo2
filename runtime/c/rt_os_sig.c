@@ -219,29 +219,6 @@ int64_t __llgo2_nanotime(void) {
 #endif
 }
 
-#if LLGO2_HAS_PTHREAD
-typedef struct {
-    pthread_mutex_t mu;
-    pthread_cond_t  cv;
-} llgo2_sema_bucket;
-
-static llgo2_sema_bucket g_sema_buckets[64];
-static pthread_once_t g_sema_once = PTHREAD_ONCE_INIT;
-
-static void sema_init_all(void) {
-    for (int i = 0; i < 64; i++) {
-        pthread_mutex_init(&g_sema_buckets[i].mu, NULL);
-        pthread_cond_init(&g_sema_buckets[i].cv, NULL);
-    }
-}
-
-static llgo2_sema_bucket* sema_bucket_for(uint32_t* addr) {
-    pthread_once(&g_sema_once, sema_init_all);
-    size_t idx = (((uintptr_t)addr) >> 3) & 63;
-    return &g_sema_buckets[idx];
-}
-#endif
-
 static bool sema_try_help_coro(void) {
     SCHED_LOCK();
     llgo2_coro* c = rq_pop_locked();
@@ -313,23 +290,86 @@ int32_t __llgo2_gosched(void) {
     return ran ? 1 : 0;
 }
 
-void __llgo2_sema_acquire(uint32_t* addr) {
-    if (!addr) return;
+typedef struct llgo2_sema_waiter {
+    struct llgo2_sema_waiter* next;
+    struct llgo2_sema_waiter* prev;
+    uint32_t*                 addr;
+    _Atomic uint32_t          wake_word; // 2 = parked, 1 = waking, 3 = waker finished
+    uint8_t                   handed_off;
+} llgo2_sema_waiter;
+
+typedef struct __attribute__((aligned(64))) {
+    llgo2_fast_mutex   mu;
+    _Atomic int32_t    nwait;
+    llgo2_sema_waiter* head;
+    llgo2_sema_waiter* tail;
+} llgo2_sema_root;
+
+static llgo2_sema_root g_sema_roots[64];
+
+static inline bool llgo2_can_semacquire(uint32_t* addr) {
     for (;;) {
         uint32_t cur = __atomic_load_n(addr, __ATOMIC_ACQUIRE);
-        if (cur > 0) {
-            if (__atomic_compare_exchange_n(addr, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                return;
-            }
-            continue;
+        if (cur == 0) return false;
+        if (__atomic_compare_exchange_n(addr, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return true;
         }
+    }
+}
+
+void __llgo2_procyield(int32_t cycles) {
+    for (int32_t i = 0; i < cycles; i++) {
+        llgo2_cpu_pause();
+    }
+}
+
+bool __llgo2_can_spin(int64_t i) {
+    return i < 4 && g_gomaxprocs > 1;
+}
+
+void __llgo2_sema_acquire_ex(uint32_t* addr, bool lifo) {
+    if (!addr) return;
+    if (__builtin_expect(llgo2_can_semacquire(addr), 1)) {
+        return;
+    }
 #if LLGO2_HAS_PTHREAD
-        // Spin briefly before parking on direct 4-byte OS futex + Detach-M handoff.
-        for (int spin = 0; spin < 32; spin++) {
-            if (__atomic_load_n(addr, __ATOMIC_ACQUIRE) > 0) break;
+    if (g_gomaxprocs > 1) {
+        for (int spin = 0; spin < 16; spin++) {
+            if (__atomic_load_n(addr, __ATOMIC_ACQUIRE) > 0) {
+                if (llgo2_can_semacquire(addr)) return;
+            }
             llgo2_cpu_pause();
         }
-        if (__atomic_load_n(addr, __ATOMIC_ACQUIRE) > 0) continue;
+    }
+    llgo2_sema_root* root = &g_sema_roots[(((uintptr_t)addr) >> 3) & 63u];
+    for (;;) {
+        llgo2_sema_waiter w;
+        w.next = NULL;
+        w.prev = NULL;
+        w.addr = addr;
+        atomic_store_explicit(&w.wake_word, 2u, memory_order_relaxed);
+        w.handed_off = 0;
+
+        llgo2_fast_lock(&root->mu);
+        atomic_fetch_add_explicit(&root->nwait, 1, memory_order_seq_cst);
+        if (llgo2_can_semacquire(addr)) {
+            atomic_fetch_sub_explicit(&root->nwait, 1, memory_order_release);
+            llgo2_fast_unlock(&root->mu);
+            return;
+        }
+        if (lifo) {
+            w.next = root->head;
+            if (root->head) root->head->prev = &w;
+            else root->tail = &w;
+            root->head = &w;
+        } else {
+            w.prev = root->tail;
+            if (root->tail) root->tail->next = &w;
+            else root->head = &w;
+            root->tail = &w;
+        }
+        llgo2_fast_unlock(&root->mu);
+
         llgo2_m_state* my_m = __llgo2_tls_m_state;
         if (my_m) {
             my_m->gc_stack_hi = llgo2_current_stack_top();
@@ -337,21 +377,52 @@ void __llgo2_sema_acquire(uint32_t* addr) {
             atomic_store_explicit(&my_m->parked_fp, (uintptr_t)__builtin_frame_address(0), memory_order_release);
         }
         __llgo2_entersyscall();
-        while (__atomic_load_n(addr, __ATOMIC_ACQUIRE) == 0) {
-            llgo2_futex_wait((_Atomic uint32_t*)addr, 0u);
+        while (atomic_load_explicit(&w.wake_word, memory_order_acquire) == 2u) {
+            llgo2_futex_wait(&w.wake_word, 2u);
+        }
+        while (atomic_load_explicit(&w.wake_word, memory_order_acquire) != 3u) {
+            llgo2_cpu_pause();
+        }
+        // Soft GOMAXPROCS P-gate: avoid waking dozens/hundreds of contending OS threads
+        // onto all cores when GOMAXPROCS is small, bounded by 500us to stay deadlock-free.
+        if (__builtin_expect(g_multi_core && atomic_load_explicit(&g_synctest_active, memory_order_relaxed) == 0, 1)) {
+            int64_t active = atomic_load_explicit(&g_busy_workers, memory_order_relaxed) -
+                             atomic_load_explicit(&g_detached_m_count, memory_order_relaxed);
+            if (active >= g_gomaxprocs) {
+                uint32_t seq = atomic_load_explicit(&g_p_gate_futex, memory_order_acquire);
+                atomic_fetch_add_explicit(&g_p_gate_waiters, 1, memory_order_seq_cst);
+                active = atomic_load_explicit(&g_busy_workers, memory_order_relaxed) -
+                         atomic_load_explicit(&g_detached_m_count, memory_order_relaxed);
+                if (active >= g_gomaxprocs &&
+                    atomic_load_explicit(&g_p_gate_futex, memory_order_acquire) == seq) {
+                    llgo2_futex_wait_timeout(&g_p_gate_futex, seq, 500000LL);
+                }
+                atomic_fetch_sub_explicit(&g_p_gate_waiters, 1, memory_order_acq_rel);
+            }
         }
         __llgo2_exitsyscall();
         if (my_m) {
             atomic_store_explicit(&my_m->parked_fp, 0u, memory_order_release);
             atomic_store_explicit(&my_m->wait_reason, LLGO2_WAIT_RUNNING, memory_order_release);
         }
+        if (w.handed_off || llgo2_can_semacquire(addr)) {
+            return;
+        }
+    }
 #else
+    (void)lifo;
+    for (;;) {
+        if (llgo2_can_semacquire(addr)) return;
         if (sema_try_help_coro()) {
             continue;
         }
         __llgo2_yield();
-#endif
     }
+#endif
+}
+
+void __llgo2_sema_acquire(uint32_t* addr) {
+    __llgo2_sema_acquire_ex(addr, false);
 }
 
 typedef struct llgo2_synctest_sema_waiter {
@@ -412,7 +483,8 @@ void __llgo2_sema_acquire_durable(uint32_t* addr) {
     __llgo2_exitsyscall();
 }
 
-void __llgo2_sema_release(uint32_t* addr) {
+void __llgo2_sema_release_ex(uint32_t* addr, bool handoff) {
+    (void)handoff;
     if (!addr) return;
     if (__builtin_expect(atomic_load_explicit(&g_synctest_active, memory_order_relaxed) != 0, 0)) {
         llgo2_fast_lock(&g_synctest_sema_mu);
@@ -432,17 +504,51 @@ void __llgo2_sema_release(uint32_t* addr) {
             }
             pp = &w->next;
         }
-        __atomic_fetch_add(addr, 1, __ATOMIC_RELEASE);
         llgo2_fast_unlock(&g_synctest_sema_mu);
+    }
+    __atomic_fetch_add(addr, 1, __ATOMIC_SEQ_CST);
 #if LLGO2_HAS_PTHREAD
-        llgo2_futex_wake((_Atomic uint32_t*)addr, 1);
-#endif
+    llgo2_sema_root* root = &g_sema_roots[(((uintptr_t)addr) >> 3) & 63u];
+    if (__builtin_expect(atomic_load_explicit(&root->nwait, memory_order_seq_cst) == 0, 1)) {
         return;
     }
-    __atomic_fetch_add(addr, 1, __ATOMIC_RELEASE);
-#if LLGO2_HAS_PTHREAD
-    llgo2_futex_wake((_Atomic uint32_t*)addr, 1);
+    llgo2_fast_lock(&root->mu);
+    if (atomic_load_explicit(&root->nwait, memory_order_relaxed) == 0) {
+        llgo2_fast_unlock(&root->mu);
+        return;
+    }
+    llgo2_sema_waiter* w = NULL;
+    for (llgo2_sema_waiter* cur = root->head; cur != NULL; cur = cur->next) {
+        if (cur->addr == addr) {
+            w = cur;
+            break;
+        }
+    }
+    if (!w) {
+        llgo2_fast_unlock(&root->mu);
+        return;
+    }
+    if (!llgo2_can_semacquire(addr)) {
+        llgo2_fast_unlock(&root->mu);
+        return;
+    }
+    if (w->prev) w->prev->next = w->next;
+    else root->head = w->next;
+    if (w->next) w->next->prev = w->prev;
+    else root->tail = w->prev;
+    w->next = NULL;
+    w->prev = NULL;
+    atomic_fetch_sub_explicit(&root->nwait, 1, memory_order_release);
+    w->handed_off = 1;
+    llgo2_fast_unlock(&root->mu);
+    atomic_store_explicit(&w->wake_word, 1u, memory_order_release);
+    llgo2_futex_wake(&w->wake_word, 1);
+    atomic_store_explicit(&w->wake_word, 3u, memory_order_release);
 #endif
+}
+
+void __llgo2_sema_release(uint32_t* addr) {
+    __llgo2_sema_release_ex(addr, false);
 }
 
 // Per-P mutual exclusion for sync.Pool's runtime_procPin / runtime_procUnpin.

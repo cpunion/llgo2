@@ -279,7 +279,11 @@ func emitPortableFunc(
 		case mir.OpConstFloat:
 			valRef[i] = v.AuxSym
 		case mir.OpConstNil:
-			valRef[i] = "null"
+			if llType(v.Type) == "ptr" {
+				valRef[i] = "null"
+			} else {
+				valRef[i] = "zeroinitializer"
+			}
 		default:
 			valRef[i] = fmt.Sprintf("%%v%d", i)
 		}

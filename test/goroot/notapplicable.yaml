@@ -5,18 +5,6 @@
 # Applicability is global: entries must not select a Go version or platform.
 not_applicable:
   - directive: run
-    case: typeparam/chans.go
-    reason: "not applicable: the Ranger subtest requires its receiver finalizer to run after a single GC at an exact last-use boundary inside an active frame; LLGo uses conservative stack roots, so PC-precise intra-frame dead-local liveness is not currently an LLGo compatibility goal"
-  - directive: rundir
-    case: typeparam/chansimp.go
-    reason: "not applicable: the Ranger subtest requires its receiver finalizer to run after a single GC at an exact last-use boundary inside an active frame; LLGo uses conservative stack roots, so PC-precise intra-frame dead-local liveness is not currently an LLGo compatibility goal"
-  - directive: run
-    case: fixedbugs/issue15277.go
-    reason: "not applicable: this case requires precise PC-specific stack and register liveness after a value's last use inside an active frame; LLGo uses conservative stack roots, so exact intra-frame GC liveness is not currently an LLGo compatibility goal"
-  - directive: run
-    case: fixedbugs/issue15281.go
-    reason: "not applicable: this case requires precise last-use liveness across channel operations inside an active frame; LLGo uses conservative stack and register roots, so exact intra-frame GC liveness is not currently an LLGo compatibility goal"
-  - directive: run
     case: fixedbugs/issue27518b.go
     reason: "not applicable: this case requires precise stack-object and return-slot liveness across faults and defers; LLGo uses conservative stack roots, so exact intra-frame GC liveness is not currently an LLGo compatibility goal"
   - directive: run
@@ -355,9 +343,6 @@ not_applicable:
   - directive: errorcheckandrundir
     case: fixedbugs/issue37837.go
     reason: "not applicable: this case asserts cmd/compile-specific escape-analysis diagnostics; LLGo uses go/types plus LLVM and does not reproduce gc compiler diagnostic output; the language-level run stage remains covered separately; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
-  - directive: runindir
-    case: fixedbugs/issue20014.go
-    reason: "not applicable: fieldtrack is private cmd/compile and cmd/link metadata; LLGo's LLVM and native linker pipeline does not consume it; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
   - directive: errorcheck
     case: nilptr5_wasm.go
     reason: "not applicable: this case asserts cmd/compile-specific -d=nil optimization diagnostics for WebAssembly; LLGo delegates those optimizations to LLVM, so reproducing gc compiler diagnostics is not an LLGo compatibility goal"
