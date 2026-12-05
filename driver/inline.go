@@ -43,6 +43,7 @@ func buildCrossPkgInlineIndex(
 	readers map[string]*hir.Reader,
 	actionIDs map[string]string,
 	reachRep *reach.Report,
+	scopePkgs map[string]bool,
 ) *crossPkgInlineIndex {
 	idx := &crossPkgInlineIndex{
 		noEscapeMask: make(map[string]uint64),
@@ -51,6 +52,9 @@ func buildCrossPkgInlineIndex(
 	pkgPaths := make([]string, 0, len(readers))
 	for p := range readers {
 		if reachRep != nil && !reachRep.ReachablePkgs[p] {
+			continue
+		}
+		if scopePkgs != nil && !scopePkgs[p] {
 			continue
 		}
 		pkgPaths = append(pkgPaths, p)

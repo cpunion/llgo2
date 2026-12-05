@@ -239,3 +239,14 @@ All ADR-01 through ADR-08 decisions are now approved; proceeding to execute M19�
        - [simd_test.go](file:///Users/lijie/source/goplus/llgo2/layout/simd_test.go) 与 [fmv_test.go](file:///Users/lijie/source/goplus/llgo2/mir/pass/fmv_test.go)（Go 1.20 根模块单测）。
        - **未修改 GOROOT Go 1.27.3 官方 `src/simd` 测试套件实测**：`GOEXPERIMENT=simd llgo2 test -O 2 -short $GOROOT/src/simd` **24/24 全部通过**（`Emulated: false`, `HasHWCLMUL: true`）。
   - 验证门禁：Go 1.20 零依赖门禁全绿，全量 `go test -count=1 ./backend/llvm ./cmd/llgo2`（91.8s）全绿。
+- **2026-12-05 — M22-Perf（SIMD 切片内层循环 BCE + 构建管线加速 + M22 竞品基准落盘）**：
+  - **SIMD 切片 BCE 与边界检查简化**：
+    - `mir/pass/prove.go`：扩展 `runProve` 支持单写局部变量 `n := len(a)`、`idx + K <= len(s)` / `idx <= len(s) - K` headroom 事实、跨切片长度支配（`len(b) >= len(a)`），并打标 `OpSliceSub` 与 `OpSIMD(SIMDLoadSlice / SIMDStoreSlice)` 为 `FlagInBounds`；
+    - `backend/llvm/cshim_emit.cpp` & `cshim_simd.cpp`：`OpSliceSub` 对 `s[lo:]`（`hi == len(s)`）合并为单条无符号比较 `icmp ugt lo, hi`（消除冗余 `len <= cap` 检查），`SIMDLoadSlice`/`SIMDStoreSlice` 消费 `FlagInBounds` 并为冷路径添加 `MD_prof(1, 2000)` 权重；
+    - 实测 100% 安全 Go 切片代码 `dotSIMDSafe`（零 `unsafe`）在 ARM64 生成 11 指令/16 floats 无栈帧零 `panic_bounds` 的纯 NEON `ldp`+`fmla.4s` 循环：**12.23 ms**（比 `go 1.27.4` 28.13 ms 快 **2.30×**，持平 `clang -O2` 手写 NEON 12.84 ms）；新增反汇编回归门禁 `TestM22SIMDSliceBCEZeroBoundsChecks` 与 Go 1.20 单测 `TestProveSIMDSliceHeadroomBCE`。
+  - **构建速度优化（借鉴 `llgo #3220` / `go` / `tinygo` 并基于 `LLGO2_PROFILE` 实测）**：
+    - 修复 `driver/specialize.go` 传空 `apiKey = ""` 导致 `exportcache` 碰撞的隐患 + 异步 `PutAPI` + 零 AST `extractImportsFast`；
+    - `driver/driver.go` & `driver/inline.go`：缓存命中预查询 + 按需 2-hop 作用域 `buildCrossPkgInlineIndex` + Phase 3 LPT 降序调度 + P-core 并发上限（`min(12, GOMAXPROCS)`）；
+    - `backend/llvm/cshim_session.cpp`：Release 对象编译默认跳过冗余 `llvm::verifyModule`（IR 输出与 `LLGO2_VERIFY_IR=1` 仍保持全量校验）；
+    - 实测：`http-json` 冷构建 `2116ms → 1675ms`（`-Oz`: `2098ms → 1438ms`，比 `go 1.27.4` 快 **2.0×**、比 `llgo` 快 **14×**），热构建 `332ms → 197ms`（`-40.7%`）；`binary-fixed` 冷构建 `1702ms → 553ms`（**3.1×**），热构建 `176ms → 105ms`；全量 `backend/llvm` 回归套件耗时 `91.8s → 73.0s`（`-20.5%`）。
+  - 完整多编译器基准报告已落盘至 [doc/benchmarks/m22-darwin-arm64.md](file:///Users/lijie/source/goplus/llgo2/doc/benchmarks/m22-darwin-arm64.md)。

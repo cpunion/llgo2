@@ -3,6 +3,7 @@
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/IntrinsicsAArch64.h"
 #include "llvm/IR/IntrinsicsX86.h"
+#include "llvm/IR/MDBuilder.h"
 
 namespace llgo2 {
 
@@ -55,6 +56,7 @@ llvm::Value* emit_simd_op(
     llvm::BasicBlock*& curExitBB,
     uint16_t sop,
     int64_t imm,
+    uint32_t flags,
     const std::string& sym,
     llvm::ArrayRef<llvm::Value*> args,
     llvm::ArrayRef<uint32_t> argTids,
@@ -112,17 +114,21 @@ llvm::Value* emit_simd_op(
             auto* vt = llvm::cast<llvm::FixedVectorType>(retTy);
             uint64_t lanes = vt->getNumElements();
             llvm::Value* dataPtr = builder.CreateExtractValue(sl, {0});
-            llvm::Value* slLen = ul.coerceValue(builder, builder.CreateExtractValue(sl, {1}), i64Ty, false);
-            llvm::Value* need = llvm::ConstantInt::get(i64Ty, lanes);
-            llvm::Value* oob = builder.CreateICmpSLT(slLen, need);
-            auto* trapBB = llvm::BasicBlock::Create(ctx, "simd.ld.oob", llfn);
-            auto* okBB = llvm::BasicBlock::Create(ctx, "simd.ld.ok", llfn);
-            builder.CreateCondBr(oob, trapBB, okBB);
-            builder.SetInsertPoint(trapBB);
-            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_bounds"), {need, slLen});
-            builder.CreateUnreachable();
-            builder.SetInsertPoint(okBB);
-            curExitBB = okBB;
+            if ((flags & FlagInBounds) == 0) {
+                llvm::Value* slLen = ul.coerceValue(builder, builder.CreateExtractValue(sl, {1}), i64Ty, false);
+                llvm::Value* need = llvm::ConstantInt::get(i64Ty, lanes);
+                llvm::Value* oob = builder.CreateICmpULT(slLen, need);
+                auto* trapBB = llvm::BasicBlock::Create(ctx, "simd.ld.oob", llfn);
+                auto* okBB = llvm::BasicBlock::Create(ctx, "simd.ld.ok", llfn);
+                auto* br = builder.CreateCondBr(oob, trapBB, okBB);
+                llvm::MDBuilder mdb(ctx);
+                br->setMetadata(llvm::LLVMContext::MD_prof, mdb.createBranchWeights(1, 2000));
+                builder.SetInsertPoint(trapBB);
+                builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_bounds"), {need, slLen});
+                builder.CreateUnreachable();
+                builder.SetInsertPoint(okBB);
+                curExitBB = okBB;
+            }
             uint64_t elemAlign = mod.getDataLayout().getABITypeAlign(vt->getElementType()).value();
             auto* ld = builder.CreateLoad(vt, dataPtr);
             ld->setAlignment(llvm::Align(elemAlign));
@@ -136,17 +142,21 @@ llvm::Value* emit_simd_op(
             auto* vt = llvm::cast<llvm::FixedVectorType>(v->getType());
             uint64_t lanes = vt->getNumElements();
             llvm::Value* dataPtr = builder.CreateExtractValue(sl, {0});
-            llvm::Value* slLen = ul.coerceValue(builder, builder.CreateExtractValue(sl, {1}), i64Ty, false);
-            llvm::Value* need = llvm::ConstantInt::get(i64Ty, lanes);
-            llvm::Value* oob = builder.CreateICmpSLT(slLen, need);
-            auto* trapBB = llvm::BasicBlock::Create(ctx, "simd.st.oob", llfn);
-            auto* okBB = llvm::BasicBlock::Create(ctx, "simd.st.ok", llfn);
-            builder.CreateCondBr(oob, trapBB, okBB);
-            builder.SetInsertPoint(trapBB);
-            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_bounds"), {need, slLen});
-            builder.CreateUnreachable();
-            builder.SetInsertPoint(okBB);
-            curExitBB = okBB;
+            if ((flags & FlagInBounds) == 0) {
+                llvm::Value* slLen = ul.coerceValue(builder, builder.CreateExtractValue(sl, {1}), i64Ty, false);
+                llvm::Value* need = llvm::ConstantInt::get(i64Ty, lanes);
+                llvm::Value* oob = builder.CreateICmpULT(slLen, need);
+                auto* trapBB = llvm::BasicBlock::Create(ctx, "simd.st.oob", llfn);
+                auto* okBB = llvm::BasicBlock::Create(ctx, "simd.st.ok", llfn);
+                auto* br = builder.CreateCondBr(oob, trapBB, okBB);
+                llvm::MDBuilder mdb(ctx);
+                br->setMetadata(llvm::LLVMContext::MD_prof, mdb.createBranchWeights(1, 2000));
+                builder.SetInsertPoint(trapBB);
+                builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_bounds"), {need, slLen});
+                builder.CreateUnreachable();
+                builder.SetInsertPoint(okBB);
+                curExitBB = okBB;
+            }
             uint64_t elemAlign = mod.getDataLayout().getABITypeAlign(vt->getElementType()).value();
             auto* st = builder.CreateStore(v, dataPtr);
             st->setAlignment(llvm::Align(elemAlign));

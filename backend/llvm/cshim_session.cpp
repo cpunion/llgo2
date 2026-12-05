@@ -45,19 +45,21 @@ int optimize_and_emit(llgo2_session* sess,
                       llgo2_compile_result* out,
                       bool dump_ir_on_verify_err,
                       char** err_out) {
-    std::string verifyErr;
-    llvm::raw_string_ostream verifyOS(verifyErr);
-    if (llvm::verifyModule(mod, &verifyOS)) {
-        verifyOS.flush();
-        if (dump_ir_on_verify_err) {
-            std::string irDump;
-            llvm::raw_string_ostream irOS(irDump);
-            mod.print(irOS, nullptr);
-            set_err(err_out, "LLVM IR verification failed: " + verifyErr + "\n" + irDump);
-        } else {
-            set_err(err_out, "LLVM IR verification failed: " + verifyErr);
+    if (opts->emit_ir || opts->emit_bitcode || std::getenv("LLGO2_VERIFY_IR") != nullptr) {
+        std::string verifyErr;
+        llvm::raw_string_ostream verifyOS(verifyErr);
+        if (llvm::verifyModule(mod, &verifyOS)) {
+            verifyOS.flush();
+            if (dump_ir_on_verify_err) {
+                std::string irDump;
+                llvm::raw_string_ostream irOS(irDump);
+                mod.print(irOS, nullptr);
+                set_err(err_out, "LLVM IR verification failed: " + verifyErr + "\n" + irDump);
+            } else {
+                set_err(err_out, "LLVM IR verification failed: " + verifyErr);
+            }
+            return -1;
         }
-        return -1;
     }
 
     if (opts->opt_level > 0) {

@@ -494,6 +494,7 @@ llvm::Value* emit_simd_op(
     llvm::BasicBlock*& curExitBB,
     uint16_t sop,
     int64_t imm,
+    uint32_t flags,
     const std::string& sym,
     llvm::ArrayRef<llvm::Value*> args,
     llvm::ArrayRef<uint32_t> argTids,

@@ -257,3 +257,69 @@ func TestM20StackSliceAndCrossPkgNoEscapeAndMakeSliceBCE(t *testing.T) {
 		t.Fatalf("expected dominator-tree BCE to prove buf[i] FlagInBounds across nested block")
 	}
 }
+
+func TestProveSIMDSliceHeadroomBCE(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	types := []hir.TypeDesc{
+		{},                                                           // 0
+		{Kind: hir.TypeBool, Size: 1, Align: 1},                      // 1
+		{Kind: hir.TypeInt, Size: 8, Align: 8},                       // 2
+		{Kind: hir.TypeFloat32, Size: 4, Align: 4},                   // 3
+		{Kind: hir.TypeSlice, Elem: 3, Size: 24, Align: 8},           // 4: []float32
+		{Kind: hir.TypeVector, Elem: 3, Len: 4, Size: 16, Align: 16}, // 5: Float32x4
+	}
+
+	fn := mir.NewFunc("simd.bce", spec)
+	pA := fn.Emit(0, mir.OpParam, 4, 0, "a", 0, 1)
+	pB := fn.Emit(0, mir.OpParam, 4, 1, "b", 0, 1)
+	lenA := fn.Emit(0, mir.OpStringLen, 2, 0, "", 0, 2, pA)
+	lenB := fn.Emit(0, mir.OpStringLen, 2, 0, "", 0, 2, pB)
+	ltLen := fn.Emit(0, mir.OpCmpLt, 1, 0, "", 0, 3, lenB, lenA)
+
+	earlyRet := fn.NewBlock("early.ret")
+	okLen := fn.NewBlock("len.ok")
+	hdr := fn.NewBlock("loop.hdr")
+	body := fn.NewBlock("loop.body")
+	exit := fn.NewBlock("loop.exit")
+
+	fn.SetBranch(0, ltLen, earlyRet, okLen)
+	z0 := fn.Emit(earlyRet, mir.OpConstInt, 2, 0, "", 0, 4)
+	fn.SetReturn(earlyRet, z0, 0)
+
+	iSlot := fn.Emit(okLen, mir.OpAlloc, 2, 8, "i", 0, 5, 0)
+	c0 := fn.Emit(okLen, mir.OpConstInt, 2, 0, "", 0, 5)
+	st0 := fn.Emit(okLen, mir.OpStore, 0, 0, "", 0, 5, iSlot, c0, iSlot)
+	fn.SetJump(okLen, hdr)
+
+	memPhi := fn.Emit(hdr, mir.OpPhi, 0, 0, "mem", mir.FlagIsMem, 6, st0, st0)
+	iVal := fn.Emit(hdr, mir.OpLoad, 2, 0, "", 0, 6, iSlot, memPhi)
+	c16 := fn.Emit(hdr, mir.OpConstInt, 2, 16, "", 0, 6)
+	iPlus16 := fn.Emit(hdr, mir.OpAdd, 2, 0, "", 0, 6, iVal, c16)
+	cond := fn.Emit(hdr, mir.OpCmpLeq, 1, 0, "", 0, 6, iPlus16, lenA)
+	fn.SetBranch(hdr, cond, body, exit)
+
+	iB := fn.Emit(body, mir.OpLoad, 2, 0, "", 0, 7, iSlot, memPhi)
+	c12 := fn.Emit(body, mir.OpConstInt, 2, 12, "", 0, 7)
+	i12 := fn.Emit(body, mir.OpAdd, 2, 0, "", 0, 7, iB, c12)
+	subA := fn.Emit(body, mir.OpSliceSub, 4, 0, "", 0, 7, pA, i12, lenA)
+	subB := fn.Emit(body, mir.OpSliceSub, 4, 0, "", 0, 7, pB, i12, lenB)
+	ldA := fn.Emit(body, mir.OpSIMD, 5, int64(mir.SIMDLoadSlice), "simd/archsimd.LoadFloat32x4", 0, 7, subA, memPhi)
+	ldB := fn.Emit(body, mir.OpSIMD, 5, int64(mir.SIMDLoadSlice), "simd/archsimd.LoadFloat32x4", 0, 7, subB, ldA)
+	iNext := fn.Emit(body, mir.OpAdd, 2, 0, "", 0, 8, iB, c16)
+	stNext := fn.Emit(body, mir.OpStore, 0, 0, "", 0, 8, iSlot, iNext, ldB)
+	fn.Args[fn.Values[memPhi].ArgOff+1] = stNext
+	fn.SetJump(body, hdr)
+
+	cRet := fn.Emit(exit, mir.OpConstInt, 2, 1, "", 0, 9)
+	fn.SetReturn(exit, cRet, memPhi)
+
+	var stats Stats
+	if err := RunFunc(fn, types, DefaultOptions(2), &stats); err != nil {
+		t.Fatalf("RunFunc failed: %v", err)
+	}
+	for name, vid := range map[string]mir.ValueID{"subA": subA, "subB": subB, "ldA": ldA, "ldB": ldB} {
+		if (fn.Values[vid].Flags & mir.FlagInBounds) == 0 {
+			t.Errorf("expected %s to be tagged FlagInBounds; stats=%+v", name, stats)
+		}
+	}
+}

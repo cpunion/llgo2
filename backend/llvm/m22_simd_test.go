@@ -430,3 +430,100 @@ func main() {
 		t.Fatalf("expected MIDWAY_OK, got:\n%s", out)
 	}
 }
+
+func TestM22SIMDSliceBCEZeroBoundsChecks(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "go.mod"), "module simdbce\ngo 1.27\n")
+	writeFile(t, filepath.Join(dir, "main.go"), `package main
+
+import "simd/archsimd"
+
+//go:noinline
+func dotSIMDSafe(a, b []float32) float32 {
+	if len(b) < len(a) {
+		return 0
+	}
+	var acc0, acc1, acc2, acc3 archsimd.Float32x4
+	n := len(a)
+	for i := 0; i+16 <= n; i += 16 {
+		acc0 = archsimd.LoadFloat32x4(a[i:]).MulAdd(archsimd.LoadFloat32x4(b[i:]), acc0)
+		acc1 = archsimd.LoadFloat32x4(a[i+4:]).MulAdd(archsimd.LoadFloat32x4(b[i+4:]), acc1)
+		acc2 = archsimd.LoadFloat32x4(a[i+8:]).MulAdd(archsimd.LoadFloat32x4(b[i+8:]), acc2)
+		acc3 = archsimd.LoadFloat32x4(a[i+12:]).MulAdd(archsimd.LoadFloat32x4(b[i+12:]), acc3)
+	}
+	sum := acc0.Add(acc1).Add(acc2.Add(acc3))
+	return sum.GetElem(0) + sum.GetElem(1) + sum.GetElem(2) + sum.GetElem(3)
+}
+
+func main() {
+	a := make([]float32, 64)
+	b := make([]float32, 64)
+	for i := range a {
+		a[i] = float32(i + 1)
+		b[i] = 2.0
+	}
+	got := dotSIMDSafe(a, b)
+	// 2 * (64*65/2) = 4160
+	if got != 4160 {
+		panic("dotSIMDSafe mismatch")
+	}
+	println("SIMDBCE_OK")
+}
+`)
+
+	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	spec.BuildTags = append(spec.BuildTags, "goexperiment.simd")
+	be, err := llvm.New(spec, backend.OptO2, false)
+	if err != nil {
+		t.Fatalf("llvm.New: %v", err)
+	}
+	defer be.Close()
+
+	outBin := filepath.Join(dir, "simdbce")
+	if _, err := driver.BuildModule(driver.BuildModuleRequest{
+		ModuleDir:  dir,
+		EntryPkg:   ".",
+		OutputPath: outBin,
+		CacheDir:   filepath.Join(dir, "cache"),
+		Target:     spec,
+		Backend:    be,
+		GOROOT:     runtime.GOROOT(),
+		RuntimeC:   runtimeCPath(t),
+		Opts:       backend.Options{OptLevel: backend.OptO2},
+	}); err != nil {
+		t.Fatalf("BuildModule(simdbce): %v", err)
+	}
+
+	out, err := exec.Command(outBin).CombinedOutput()
+	if err != nil {
+		t.Fatalf("run simdbce failed: %v\noutput:\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "SIMDBCE_OK") {
+		t.Fatalf("expected SIMDBCE_OK, got:\n%s", out)
+	}
+
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
+		disBytes, err := exec.Command("otool", "-tv", outBin).CombinedOutput()
+		if err != nil {
+			t.Fatalf("otool -tv failed: %v", err)
+		}
+		dis := string(disBytes)
+		idx := strings.Index(dis, "_simdbce.dotSIMDSafe:")
+		if idx < 0 {
+			t.Fatalf("missing _simdbce.dotSIMDSafe symbol in disassembly")
+		}
+		fnDis := dis[idx:]
+		if nextSym := strings.Index(fnDis[1:], "\n_"); nextSym > 0 {
+			fnDis = fnDis[:nextSym+1]
+		}
+		if !strings.Contains(fnDis, "fmla.4s") {
+			t.Errorf("expected ARM64 NEON fmla.4s in dotSIMDSafe:\n%s", fnDis)
+		}
+		if strings.Contains(fnDis, "panic_bounds") {
+			t.Errorf("expected ZERO panic_bounds checks in BCE-eliminated dotSIMDSafe:\n%s", fnDis)
+		}
+	}
+}

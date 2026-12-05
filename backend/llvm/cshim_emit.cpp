@@ -1555,7 +1555,35 @@ int llgo2_compile_unit(llgo2_session* sess,
                         } else if (base->getType()->isStructTy() && base->getType()->getStructNumElements() >= 3) {
                             llvm::Value* basePtr = builder.CreateExtractValue(base, {0});
                             llvm::Value* baseCap = builder.CreateExtractValue(base, {2});
-                            emitSliceSubBounds(baseCap);
+                            uint32_t baseId = arg_of(wv, 0);
+                            uint32_t hiId = arg_of(wv, 2);
+                            // Fast Go slice invariant: for 2-index s[lo:] where hi == len(s),
+                            // 0 <= len(s) <= cap(s) always holds, so 0 <= lo <= hi <= cap
+                            // collapses to a single unsigned `lo > hi` check!
+                            bool hiIsOwnLen = !maxCap && hiId < wf.values.size() &&
+                                wf.values[hiId].op == OpStringLen &&
+                                wf.values[hiId].arg_len >= 1 &&
+                                arg_of(wf.values[hiId], 0) == baseId;
+                            if ((wv.flags & FlagInBounds) == 0) {
+                                if (hiIsOwnLen) {
+                                    auto* bad = builder.CreateICmpUGT(lo, hi);
+                                    auto* trapBB = llvm::BasicBlock::Create(sess->ctx, "sub.oob", llfn);
+                                    auto* okBB = llvm::BasicBlock::Create(sess->ctx, "sub.ok", llfn);
+                                    auto* br = builder.CreateCondBr(bad, trapBB, okBB);
+                                    llvm::MDBuilder mdb(sess->ctx);
+                                    br->setMetadata(llvm::LLVMContext::MD_prof, mdb.createBranchWeights(1, 2000));
+                                    builder.SetInsertPoint(trapBB);
+                                    auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+                                    builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_bounds"),
+                                                       {ul.coerceValue(builder, lo, i64Ty, false),
+                                                        ul.coerceValue(builder, hi, i64Ty, false)});
+                                    builder.CreateUnreachable();
+                                    builder.SetInsertPoint(okBB);
+                                    exitBBs[bi] = okBB;
+                                } else {
+                                    emitSliceSubBounds(baseCap);
+                                }
+                            }
                             llvm::Type* elemTy = (wv.type < ul.types.size()) ? ul.toLLVMType(ul.types[wv.type].elem) : llvm::Type::getInt8Ty(sess->ctx);
                             if (!elemTy || elemTy->isVoidTy()) elemTy = llvm::Type::getInt8Ty(sess->ctx);
                             llvm::Value* newPtr = builder.CreateInBoundsGEP(elemTy, basePtr, lo);
@@ -3120,7 +3148,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                         std::string simdErr;
                         llvm::BasicBlock* exitBB = exitBBs[bi];
                         llvm::Value* res = llgo2::emit_simd_op(
-                            mod, builder, ul, llfn, exitBB, sop, imm, wv.aux_sym,
+                            mod, builder, ul, llfn, exitBB, sop, imm, wv.flags, wv.aux_sym,
                             sArgs, sArgTids, lty, wv.type, &simdErr);
                         exitBBs[bi] = exitBB;
                         if (!simdErr.empty()) {
