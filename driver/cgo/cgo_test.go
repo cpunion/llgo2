@@ -20,6 +20,8 @@ func TestParseDirectives(t *testing.T) {
 // #cgo darwin LDFLAGS: -framework CoreFoundation
 // #cgo linux LDFLAGS: -lrt
 // #cgo pkg-config: zlib
+// #cgo noescape fill_buf
+// #cgo nocallback fill_buf
 import "C"
 `,
 	}}
@@ -35,6 +37,9 @@ import "C"
 	}
 	if !reflect.DeepEqual(d.PkgConfig, []string{"zlib"}) {
 		t.Fatalf("unexpected PkgConfig: %v", d.PkgConfig)
+	}
+	if !d.NoEscape["fill_buf"] || !d.NoCallback["fill_buf"] {
+		t.Fatalf("expected noescape & nocallback for fill_buf, got noescape=%v nocallback=%v", d.NoEscape, d.NoCallback)
 	}
 }
 

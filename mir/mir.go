@@ -290,6 +290,8 @@ const (
 	FlagIsMem                               // Value represents a memory token
 	FlagVolatile                            // Volatile load/store (e.g. defer active flag across setjmp/longjmp)
 	FlagStackSlice                          // Non-escaping small OpSliceMake promoted to stack alloca
+	FlagNoEnterC                            // Coalesced Tier-1 OpForeignCall: elide TLS enter (already in C)
+	FlagNoExitC                             // Coalesced Tier-1 OpForeignCall: elide TLS exit (next call exits)
 )
 
 // TermKind identifies how a basic block transfers control.
@@ -450,6 +452,12 @@ func (f *Func) Format() string {
 			}
 			if v.Flags&FlagNonBlocking != 0 {
 				extra += " [nonblocking]"
+			}
+			if v.Flags&FlagNoEnterC != 0 {
+				extra += " [noenterc]"
+			}
+			if v.Flags&FlagNoExitC != 0 {
+				extra += " [noexitc]"
 			}
 			fmt.Fprintf(&sb, "  v%d = %s(%s)%s\n", v.ID, v.Op, strings.Join(argStrs, ", "), extra)
 		}

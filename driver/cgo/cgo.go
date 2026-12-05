@@ -32,10 +32,12 @@ const (
 
 // Directives holds parsed #cgo flags from a package's import "C" preambles.
 type Directives struct {
-	CFLAGS    []string
-	CPPFLAGS  []string
-	LDFLAGS   []string
-	PkgConfig []string
+	CFLAGS     []string
+	CPPFLAGS   []string
+	LDFLAGS    []string
+	PkgConfig  []string
+	NoEscape   map[string]bool
+	NoCallback map[string]bool
 }
 
 // Request describes one package requiring cgo preprocessing.
@@ -104,6 +106,21 @@ func ParseDirectives(sources []frontend.SourceFile, spec *target.Spec) Directive
 				continue
 			}
 			rest := strings.TrimSpace(strings.TrimPrefix(t, "#cgo "))
+			// Handle colon-less Go 1.21+ `#cgo noescape <fn>` and `#cgo nocallback <fn>`.
+			if fields := strings.Fields(rest); len(fields) >= 2 && (fields[0] == "noescape" || fields[0] == "nocallback") {
+				if fields[0] == "noescape" {
+					if d.NoEscape == nil {
+						d.NoEscape = make(map[string]bool)
+					}
+					d.NoEscape[fields[1]] = true
+				} else {
+					if d.NoCallback == nil {
+						d.NoCallback = make(map[string]bool)
+					}
+					d.NoCallback[fields[1]] = true
+				}
+				continue
+			}
 			colon := strings.IndexByte(rest, ':')
 			if colon <= 0 {
 				continue
@@ -187,7 +204,7 @@ func Process(req Request) (*Result, error) {
 	objDir := req.TempDir
 	if req.CacheDir != "" {
 		h := sha256.New()
-		fmt.Fprintf(h, "cgo-v1\n%s\nmode=%d\n%s\n", req.PkgPath, req.Mode, strings.Join(cflags, " "))
+		fmt.Fprintf(h, "cgo-v2\n%s\nmode=%d\n%s\n", req.PkgPath, req.Mode, strings.Join(cflags, " "))
 		for _, sf := range req.Sources {
 			sh := sha256.Sum256([]byte(sf.Src))
 			fmt.Fprintf(h, "%s:%x\n", filepath.Base(sf.Name), sh[:8])
@@ -258,6 +275,29 @@ func Process(req Request) (*Result, error) {
 	sort.Strings(asmGen)
 	sort.Strings(cGen)
 
+	// ADR-09: Augment generated *.cgo2.c files with direct C-ABI entry points
+	// (_llgo2_<cgoSym>) so _cgo_gotypes.go calls C directly with zero _cgo_frame
+	// packing and zero _cgo_runtime_cgocall indirection.
+	directMap := make(map[string]DirectCgoFunc)
+	for _, cp := range cGen {
+		if !strings.HasSuffix(cp, ".cgo2.c") {
+			continue
+		}
+		raw, err := os.ReadFile(cp)
+		if err != nil {
+			return nil, err
+		}
+		aug, funcs := RewriteCgo2C(string(raw))
+		for sym, info := range funcs {
+			directMap[sym] = info
+		}
+		if aug != string(raw) {
+			if err := os.WriteFile(cp, []byte(aug), 0o644); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	res := &Result{
 		GoSources:  append([]frontend.SourceFile(nil), plainGo...),
 		ExtraFlags: ldflags,
@@ -269,7 +309,7 @@ func Process(req Request) (*Result, error) {
 		}
 		src := string(data)
 		if filepath.Base(p) == "_cgo_gotypes.go" {
-			src = RewriteGotypes(src)
+			src = RewriteGotypesDirect(src, directMap, dirs)
 		} else if strings.HasSuffix(p, ".cgo1.go") {
 			// _cgo_export.c defines the exported C trampoline symbol; keep the
 			// Go implementation under its normal Go symbol so they do not collide.

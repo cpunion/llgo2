@@ -37,6 +37,7 @@ type FuncDecl struct {
 	IsExternal          bool
 	HasClosureEnv       bool // Param 0 is hidden closure *funcval (.env), passed via swiftself on native
 	AvailableExternally bool // Cross-package inlineable body emitted with available_externally linkage
+	NoInline            bool // //go:noinline directive
 }
 
 // GlobalDecl describes a package-level or imported global variable.

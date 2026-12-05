@@ -170,6 +170,8 @@ enum MirFlags : uint32_t {
     FlagIsMem       = 1u << 9,
     FlagVolatile    = 1u << 10,
     FlagStackSlice  = 1u << 11,
+    FlagNoEnterC    = 1u << 12,
+    FlagNoExitC     = 1u << 13,
 };
 
 enum MirTerm : uint8_t {
@@ -295,6 +297,7 @@ struct WireDecl {
     bool has_abi = false;
     bool has_closure_env = false;
     bool available_externally = false;
+    bool no_inline = false;
     uint8_t ret_kind = RetVoid;
     std::vector<uint8_t> ret_regs;
     std::vector<WireParamABI> params_abi;
@@ -372,6 +375,7 @@ struct UnitLowering {
     llvm::Type* toLLVMType(uint32_t tid);
     llvm::Function* getOrDeclareRuntime(const std::string& sym);
     llvm::GlobalVariable* getPreemptFlag();
+    llvm::GlobalVariable* getOrDeclareTlsMState();
     llvm::Value* coerceValue(llvm::IRBuilder<>& builder, llvm::Value* v, llvm::Type* dstTy, bool isUnsigned);
 };
 

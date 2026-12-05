@@ -3,13 +3,295 @@ package cgo
 import (
 	"fmt"
 	"strings"
+
+	"github.com/xgo-dev/llgo2/directive"
 )
 
+// DirectCgoFunc describes a direct C-ABI entry point synthesized in *.cgo2.c
+// to eliminate _cgo_frame struct packing and _cgo_runtime_cgocall overhead.
+type DirectCgoFunc struct {
+	DirectSym string // e.g. "_llgo2__cgo_0e49bf56ee6b_Cfunc_c_add"
+	CName     string // e.g. "c_add", "abs", "fill"
+	HasErrno  bool   // true for _C2func_* (accepts trailing `int* _llgo2_errno_out`)
+	HasRet    bool   // true when the C function returns a non-void value
+	NumParams int
+}
+
+const cgo2DirectMarker = "\n/* llgo2-adr09-direct-cabi */\n"
+
+// RewriteCgo2C parses `go tool cgo`'s generated `*.cgo2.c` wrapper functions
+// and appends direct C-ABI entry points `_llgo2_<cgoSym>(p0, p1, ...)` that
+// call the underlying C function directly in registers without packing/unpacking
+// a `void *v` frame struct.
+func RewriteCgo2C(src string) (string, map[string]DirectCgoFunc) {
+	funcs := make(map[string]DirectCgoFunc)
+	// Strip any prior appended block so re-running is idempotent.
+	if idx := strings.Index(src, cgo2DirectMarker); idx >= 0 {
+		src = src[:idx]
+	}
+
+	lines := strings.Split(src, "\n")
+	var appended strings.Builder
+	appended.WriteString(cgo2DirectMarker)
+	emitted := 0
+
+	for i := 0; i < len(lines); i++ {
+		if strings.TrimSpace(lines[i]) != "CGO_NO_SANITIZE_THREAD" {
+			continue
+		}
+		if i+2 >= len(lines) {
+			break
+		}
+		retKind := strings.TrimSpace(lines[i+1])
+		if retKind != "void" && retKind != "int" {
+			continue
+		}
+		sigLine := strings.TrimSpace(lines[i+2])
+		if !strings.HasSuffix(sigLine, "(void *v)") {
+			continue
+		}
+		cgoSym := strings.TrimSuffix(sigLine, "(void *v)")
+		cName, isErrno, ok := parseCgoSymName(cgoSym)
+		if !ok {
+			continue
+		}
+
+		// Find matching function body `{ ... }`.
+		bodyStart := i + 3
+		for bodyStart < len(lines) && strings.TrimSpace(lines[bodyStart]) != "{" {
+			bodyStart++
+		}
+		if bodyStart >= len(lines) {
+			break
+		}
+		depth := 0
+		bodyEnd := bodyStart
+		for bodyEnd < len(lines) {
+			for _, ch := range lines[bodyEnd] {
+				if ch == '{' {
+					depth++
+				} else if ch == '}' {
+					depth--
+				}
+			}
+			if depth == 0 {
+				break
+			}
+			bodyEnd++
+		}
+		if bodyEnd >= len(lines) {
+			break
+		}
+
+		fnBody := lines[bodyStart+1 : bodyEnd]
+		info, code, ok := buildDirectCWrapper(cgoSym, cName, isErrno, fnBody)
+		if ok {
+			funcs[cgoSym] = info
+			appended.WriteString(code)
+			appended.WriteByte('\n')
+			emitted++
+		}
+		i = bodyEnd
+	}
+
+	if emitted == 0 {
+		return src, funcs
+	}
+	return src + appended.String(), funcs
+}
+
+func parseCgoSymName(sym string) (cName string, isErrno bool, ok bool) {
+	if idx := strings.Index(sym, "_C2func_"); idx >= 0 {
+		return sym[idx+len("_C2func_"):], true, true
+	}
+	if idx := strings.Index(sym, "_Cfunc_"); idx >= 0 {
+		return sym[idx+len("_Cfunc_"):], false, true
+	}
+	return "", false, false
+}
+
+func buildDirectCWrapper(cgoSym, cName string, isErrno bool, body []string) (DirectCgoFunc, string, bool) {
+	var paramDecls []string
+	var retDecl string
+	inStruct := false
+	structDepth := 0
+
+	for _, line := range body {
+		t := strings.TrimSpace(line)
+		if !inStruct {
+			if t == "struct {" {
+				inStruct = true
+				structDepth = 1
+			}
+			continue
+		}
+		if strings.Contains(t, "{") {
+			structDepth++
+			// Nested anonymous struct in cgo frame — fall back conservatively.
+			return DirectCgoFunc{}, "", false
+		}
+		if strings.HasPrefix(t, "}") {
+			structDepth--
+			if structDepth <= 0 {
+				inStruct = false
+			}
+			continue
+		}
+		if !strings.HasSuffix(t, ";") {
+			return DirectCgoFunc{}, "", false
+		}
+		decl := strings.TrimSpace(strings.TrimSuffix(t, ";"))
+		if strings.HasPrefix(decl, "char __pad") || strings.Contains(decl, ":") {
+			// Skip padding fields; bail on bitfields.
+			if strings.Contains(decl, ":") {
+				return DirectCgoFunc{}, "", false
+			}
+			continue
+		}
+		if isFieldNamed(decl, "r") {
+			retDecl = decl
+		} else if isParamField(decl, len(paramDecls)) {
+			paramDecls = append(paramDecls, decl)
+		} else {
+			return DirectCgoFunc{}, "", false
+		}
+	}
+
+	// Extract call statements between `_cgo_tsan_acquire();` and `_cgo_tsan_release();`.
+	acqIdx, relIdx := -1, -1
+	for idx, line := range body {
+		t := strings.TrimSpace(line)
+		if t == "_cgo_tsan_acquire();" && acqIdx < 0 {
+			acqIdx = idx
+		} else if t == "_cgo_tsan_release();" && acqIdx >= 0 {
+			relIdx = idx
+			break
+		}
+	}
+	if acqIdx < 0 || relIdx <= acqIdx+1 {
+		return DirectCgoFunc{}, "", false
+	}
+
+	var callLines []string
+	for idx := acqIdx + 1; idx < relIdx; idx++ {
+		t := strings.TrimSpace(body[idx])
+		if t == "" || t == "errno = 0;" || t == "_cgo_errno = errno;" {
+			continue
+		}
+		rewritten := strings.ReplaceAll(t, "_cgo_a->p", "p")
+		if strings.Contains(rewritten, "_cgo_a") {
+			return DirectCgoFunc{}, "", false
+		}
+		callLines = append(callLines, rewritten)
+	}
+	if len(callLines) == 0 {
+		return DirectCgoFunc{}, "", false
+	}
+
+	directSym := "_llgo2_" + cgoSym
+	var sb strings.Builder
+
+	retTypeExpr := "void"
+	if retDecl != "" {
+		retTypedefName := "_llgo2_ret_" + cgoSym
+		td, ok := replaceDeclIdent(retDecl, "r", retTypedefName)
+		if !ok {
+			return DirectCgoFunc{}, "", false
+		}
+		fmt.Fprintf(&sb, "typedef %s;\n", td)
+		retTypeExpr = retTypedefName
+	}
+
+	cParams := append([]string(nil), paramDecls...)
+	if isErrno {
+		cParams = append(cParams, "int* _llgo2_errno_out")
+	}
+	paramSig := "void"
+	if len(cParams) > 0 {
+		paramSig = strings.Join(cParams, ", ")
+	}
+
+	fmt.Fprintf(&sb, "CGO_NO_SANITIZE_THREAD\n%s\n%s(%s)\n{\n", retTypeExpr, directSym, paramSig)
+	if isErrno {
+		sb.WriteString("\terrno = 0;\n")
+	}
+	if retDecl != "" {
+		fmt.Fprintf(&sb, "\t%s _cgo_r;\n", retTypeExpr)
+	}
+	for _, cl := range callLines {
+		fmt.Fprintf(&sb, "\t%s\n", cl)
+	}
+	if isErrno {
+		sb.WriteString("\t*_llgo2_errno_out = errno;\n")
+	}
+	if retDecl != "" {
+		sb.WriteString("\treturn _cgo_r;\n")
+	}
+	sb.WriteString("}\n")
+
+	info := DirectCgoFunc{
+		DirectSym: directSym,
+		CName:     cName,
+		HasErrno:  isErrno,
+		HasRet:    retDecl != "",
+		NumParams: len(paramDecls),
+	}
+	return info, sb.String(), true
+}
+
+func isIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func isFieldNamed(decl, name string) bool {
+	_, ok := replaceDeclIdent(decl, name, name)
+	return ok
+}
+
+func isParamField(decl string, idx int) bool {
+	name := fmt.Sprintf("p%d", idx)
+	_, ok := replaceDeclIdent(decl, name, name)
+	return ok
+}
+
+// replaceDeclIdent replaces the declared variable identifier `ident` in a C
+// declarator (e.g. `int r`, `void* r`, `int (*r)(int)`) with `replacement`.
+func replaceDeclIdent(decl, ident, replacement string) (string, bool) {
+	// Search from right to left for a standalone occurrence of ident that is
+	// either at the end of decl or immediately followed by ')' or '['.
+	for pos := len(decl) - len(ident); pos >= 0; pos-- {
+		if decl[pos:pos+len(ident)] != ident {
+			continue
+		}
+		if pos > 0 && isIdentByte(decl[pos-1]) {
+			continue
+		}
+		end := pos + len(ident)
+		if end < len(decl) && isIdentByte(decl[end]) {
+			continue
+		}
+		if end == len(decl) || decl[end] == ')' || decl[end] == '[' {
+			return decl[:pos] + replacement + decl[end:], true
+		}
+	}
+	return "", false
+}
+
 // RewriteGotypes transforms `//go:cgo_unsafe_args` wrapper functions generated
-// by `go tool cgo` so they pack parameters and return slots into an explicit Go
-// struct with pointer-aligned results (`_ [0]uintptr`), matching `*.cgo2.c`'s
-// packed C frame layout without relying on cmd/compile's contiguous stack ABI.
+// by `go tool cgo` using the portable _cgo_frame fallback (used when *.cgo2.c
+// direct entry points are not supplied).
 func RewriteGotypes(src string) string {
+	return RewriteGotypesDirect(src, nil, Directives{})
+}
+
+// RewriteGotypesDirect transforms `//go:cgo_unsafe_args` wrappers in
+// `_cgo_gotypes.go`. Whenever `directMap` provides a direct C-ABI entry point
+// (from RewriteCgo2C), it emits a direct `//go:linkname ... C.<directSym>`
+// binding (with `//go:noescape` for `#cgo noescape` and `//llgo:nonblocking`
+// for pure libc allowlist) — eliminating `_cgo_frame` packing and
+// `_cgo_runtime_cgocall` completely. Any remaining functions fall back cleanly
+// to the packed `_cgo_frame` trampoline.
+func RewriteGotypesDirect(src string, directMap map[string]DirectCgoFunc, dirs Directives) string {
 	lines := strings.Split(src, "\n")
 	var out []string
 	for i := 0; i < len(lines); i++ {
@@ -42,7 +324,7 @@ func RewriteGotypes(src string) string {
 			out = append(out, lines[start:]...)
 			break
 		}
-		rewritten, ok := rewriteUnsafeArgsFunc(lines[start : end+1])
+		rewritten, ok := rewriteUnsafeArgsFunc(lines[start:end+1], directMap, dirs)
 		if ok {
 			out = append(out, rewritten...)
 		} else {
@@ -58,7 +340,7 @@ type paramField struct {
 	typ  string
 }
 
-func rewriteUnsafeArgsFunc(fnLines []string) ([]string, bool) {
+func rewriteUnsafeArgsFunc(fnLines []string, directMap map[string]DirectCgoFunc, dirs Directives) ([]string, bool) {
 	if len(fnLines) < 3 {
 		return nil, false
 	}
@@ -72,6 +354,7 @@ func rewriteUnsafeArgsFunc(fnLines []string) ([]string, bool) {
 	if lp < 0 {
 		return nil, false
 	}
+	fnName := strings.TrimSpace(rest[:lp])
 	rp := findMatchingParen(rest, lp)
 	if rp < 0 {
 		return nil, false
@@ -117,6 +400,13 @@ func rewriteUnsafeArgsFunc(fnLines []string) ([]string, bool) {
 		errName = results[0].name
 	}
 
+	// ADR-09 fast path: direct C-ABI call with zero _cgo_frame and zero _cgo_runtime_cgocall!
+	if info, ok := directMap[fnExpr]; ok && info.NumParams == len(params) &&
+		info.HasErrno == hasErrno && info.HasRet == (retField != nil) {
+		return emitDirectCgoBinding(fnLines[0], fnName, paramsStr, params, retField, errName, hasErrno, hasCmallocCheck, info, dirs), true
+	}
+
+	// Fallback: packed _cgo_frame trampoline.
 	var out []string
 	out = append(out, fnLines[0])
 	if len(params) == 0 && retField == nil {
@@ -166,6 +456,87 @@ func rewriteUnsafeArgsFunc(fnLines []string) ([]string, bool) {
 	out = append(out, "\treturn")
 	out = append(out, "}")
 	return out, true
+}
+
+func emitDirectCgoBinding(
+	origHeader string,
+	fnName string,
+	paramsStr string,
+	params []paramField,
+	retField *paramField,
+	errName string,
+	hasErrno bool,
+	hasCmallocCheck bool,
+	info DirectCgoFunc,
+	dirs Directives,
+) []string {
+	var directives []string
+	if dirs.NoEscape[info.CName] {
+		directives = append(directives, "//go:noescape")
+	}
+	if directive.IsAllowlistedNonBlockingC(info.CName) {
+		directives = append(directives, "//llgo:nonblocking")
+	}
+
+	// Case 1: Pure direct value-returning C function (no errno, no cmalloc throw) ->
+	// zero-body direct //go:linkname on _Cfunc_<name> itself!
+	if !hasErrno && !hasCmallocCheck && retField != nil {
+		var out []string
+		out = append(out, directives...)
+		out = append(out, fmt.Sprintf("//go:linkname %s C.%s", fnName, info.DirectSym))
+		out = append(out, fmt.Sprintf("func %s(%s) (%s %s)", fnName, paramsStr, retField.name, retField.typ))
+		return out
+	}
+
+	// Cases 2–4: void return (`_Ctype_void`), errno (`_C2func_*`), or cmalloc nil check ->
+	// emit a direct //go:linkname helper + 1-line inlineable Go wrapper.
+	helperName := "_llgo2_d_" + fnName
+	helperParams := paramsStr
+	if hasErrno {
+		if helperParams != "" {
+			helperParams += ", _errno *int32"
+		} else {
+			helperParams = "_errno *int32"
+		}
+	}
+	helperRet := ""
+	if retField != nil {
+		helperRet = " " + retField.typ
+	}
+
+	var argNames []string
+	for _, p := range params {
+		argNames = append(argNames, p.name)
+	}
+	if hasErrno {
+		argNames = append(argNames, "&_errno")
+	}
+	callArgs := strings.Join(argNames, ", ")
+
+	var out []string
+	out = append(out, directives...)
+	out = append(out, fmt.Sprintf("//go:linkname %s C.%s", helperName, info.DirectSym))
+	out = append(out, fmt.Sprintf("func %s(%s)%s", helperName, helperParams, helperRet))
+	out = append(out, origHeader)
+	if hasErrno {
+		out = append(out, "\tvar _errno int32")
+	}
+	if retField != nil {
+		out = append(out, fmt.Sprintf("\t%s = %s(%s)", retField.name, helperName, callArgs))
+	} else {
+		out = append(out, fmt.Sprintf("\t%s(%s)", helperName, callArgs))
+	}
+	if hasErrno && errName != "" {
+		out = append(out, fmt.Sprintf("\tif _errno != 0 { %s = syscall.Errno(_errno) }", errName))
+	}
+	if hasCmallocCheck && retField != nil {
+		out = append(out, fmt.Sprintf("\tif %s == nil {", retField.name))
+		out = append(out, "\t\truntime_throw(\"runtime: C malloc failed\")")
+		out = append(out, "\t}")
+	}
+	out = append(out, "\treturn")
+	out = append(out, "}")
+	return out
 }
 
 func findMatchingParen(s string, openIdx int) int {

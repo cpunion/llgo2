@@ -153,14 +153,17 @@ func main() {
 		t.Fatalf("BuildExecutable failed: %v", err)
 	}
 
-	// Verify ADR-05 in emitted LLVM IR:
-	// - Ordinary C.puts is wrapped with __llgo2_enter_c / __llgo2_exit_c.
-	// - Allowlisted C.sqrt and //llgo:nonblocking C.abs are NOT wrapped.
-	if !strings.Contains(res.IR, "call void @__llgo2_enter_c()") || !strings.Contains(res.IR, "call void @__llgo2_exit_c()") {
-		t.Fatalf("expected default-safe enterC/exitC wrapper for C.puts in IR:\n%s", res.IR)
+	// Verify ADR-09 in emitted LLVM IR:
+	// - Ordinary C.puts uses inline Per-M TLS enter/exit (ZERO __llgo2_enter_c / __llgo2_exit_c calls!).
+	// - Allowlisted C.sqrt and //llgo:nonblocking C.abs are NOT wrapped at all.
+	if strings.Contains(res.IR, "__llgo2_enter_c") || strings.Contains(res.IR, "__llgo2_exit_c") {
+		t.Fatalf("ADR-09 violation: unexpected legacy __llgo2_enter_c/__llgo2_exit_c call in IR:\n%s", res.IR)
 	}
-	if strings.Count(res.IR, "call void @__llgo2_enter_c()") != 1 {
-		t.Fatalf("expected exactly 1 enterC wrapper (only for C.puts, not C.sqrt or //llgo:nonblocking C.abs):\n%s", res.IR)
+	if !strings.Contains(res.IR, "@__llgo2_tls_m_state") || !strings.Contains(res.IR, "@__llgo2_exitsyscall_slow") {
+		t.Fatalf("expected ADR-09 inline Per-M TLS enter/exit for C.puts in IR:\n%s", res.IR)
+	}
+	if strings.Count(res.IR, "store i64 1, ptr %m.state") != 1 {
+		t.Fatalf("expected exactly 1 inline TLS enter (only for C.puts, not C.sqrt or //llgo:nonblocking C.abs):\n%s", res.IR)
 	}
 
 	cmd := exec.Command(binPath)

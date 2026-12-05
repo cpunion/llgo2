@@ -375,11 +375,17 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy, ptrTy, ptrTy, i64Ty, i64Ty}, false);
     } else if (sym == "__llgo2_iface_assert") {
         ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy, ptrTy, ptrTy, i64Ty, ptrTy}, false);
+    } else if (sym == "__llgo2_exitsyscall_slow") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy}, false);
     }
     if (!ft) return nullptr;
     auto* fn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, sym, &mod);
-    if (sym == "__llgo2_panic_bounds" || sym == "__llgo2_panic_nil" || sym == "__llgo2_panic_throw") {
+    if (sym == "__llgo2_panic_bounds" || sym == "__llgo2_panic_nil" || sym == "__llgo2_panic_throw" ||
+        sym == "__llgo2_exitsyscall_slow") {
         fn->addFnAttr(llvm::Attribute::Cold);
+    }
+    if (sym == "__llgo2_exitsyscall_slow") {
+        fn->addFnAttr(llvm::Attribute::NoUnwind);
     }
     if (sym == "__llgo2_yield") {
         // __llgo2_yield only touches runtime preemption state, never user Go
@@ -396,6 +402,17 @@ llvm::GlobalVariable* UnitLowering::getPreemptFlag() {
     return new llvm::GlobalVariable(
         mod, llvm::Type::getInt32Ty(ctx), false,
         llvm::GlobalValue::ExternalLinkage, nullptr, "__llgo2_preempt_flag");
+}
+
+llvm::GlobalVariable* UnitLowering::getOrDeclareTlsMState() {
+    if (auto* gv = mod.getGlobalVariable("__llgo2_tls_m_state")) return gv;
+    auto* ptrTy = llvm::PointerType::getUnqual(ctx);
+    auto* gv = new llvm::GlobalVariable(
+        mod, ptrTy, false, llvm::GlobalValue::ExternalLinkage,
+        nullptr, "__llgo2_tls_m_state", nullptr,
+        llvm::GlobalValue::GeneralDynamicTLSModel);
+    gv->setAlignment(llvm::Align(ptr_size));
+    return gv;
 }
 
 llvm::Value* UnitLowering::coerceValue(llvm::IRBuilder<>& builder, llvm::Value* v, llvm::Type* dstTy, bool isUnsigned) {

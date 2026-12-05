@@ -150,13 +150,21 @@ func isLLVMOverloadSuffix(seg string) bool {
 }
 
 // IsAllowlistedNonBlockingC reports whether a C symbol name is proven pure-leaf
-// and non-blocking so it may bypass the default enterC/exitC wrapper.
+// and non-blocking so it may bypass the default Per-M TLS enter/exit wrapper
+// (ADR-09 Tier 0: zero extra instructions).
 func IsAllowlistedNonBlockingC(sym string) bool {
 	switch sym {
 	case "sqrt", "sqrtf", "sin", "sinf", "cos", "cosf", "tan", "tanf",
-		"exp", "expf", "log", "logf", "pow", "powf", "fabs", "fabsf",
-		"floor", "floorf", "ceil", "ceilf", "trunc", "truncf", "fma", "fmaf",
-		"memcpy", "memmove", "memset", "memcmp", "memchr", "strlen", "strcmp", "strncmp":
+		"asin", "asinf", "acos", "acosf", "atan", "atanf", "atan2", "atan2f",
+		"sinh", "cosh", "tanh", "hypot", "fmod", "fmodf", "copysign", "ldexp", "frexp",
+		"exp", "expf", "exp2", "log", "logf", "log2", "log10", "pow", "powf",
+		"fabs", "fabsf", "floor", "floorf", "ceil", "ceilf", "trunc", "truncf",
+		"round", "roundf", "fma", "fmaf",
+		"abs", "labs", "llabs",
+		"atoi", "atol", "atoll", "strtol", "strtoll", "strtoul", "strtoull", "strtod", "strtof",
+		"memcpy", "memmove", "memset", "memcmp", "memchr",
+		"strlen", "strnlen", "strcmp", "strncmp", "strchr", "strrchr", "strstr", "strcpy", "strncpy",
+		"malloc", "calloc", "realloc", "free":
 		return true
 	default:
 		return false

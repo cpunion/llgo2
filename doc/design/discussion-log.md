@@ -182,3 +182,18 @@ All ADR-01 through ADR-08 decisions are now approved; proceeding to execute M19�
   - Tier 1 默认采用 64B 独立缓存行 Per-M TLS 状态字（内联 `store 1` / `store 0 + cbnz slow`，零函数调用、零原子 RMW）+ `sysmon` 10ms 延迟 Detach-M 防止阻塞 C 调用饿死 goroutine，并由 `mir/pass/cwrap.go` 合并块内连续 C 调用为单对 enter/exit。
   - `import "C"` 去掉 `_cgo_frame` 结构体打包与 `_cgo_runtime_cgocall` 跳板，改为原生 C ABI 直调（兼顾 Go 1.28 `cgobindings` 无 `CC` 模式）。
   - 增加指令级反汇编测试门禁，保证 Tier 0 零额外指令、Tier 1 零原子 RMW、连续调用成功合并。
+
+### 2026-12-05 (Session 4): ADR-09 实现完成 & 完整函数体 LLVM IR + 原生反汇编指令级验证通过
+- **核心落地**：
+  1. `runtime/c/{rt_core.h,rt_coro_chan.c,rt_os_sig.c}`：实现 64B 对齐 Per-M 状态表 `__llgo2_m_states` + TLS 指针 `__llgo2_tls_m_state` + 冷路径 `__llgo2_exitsyscall_slow`；`sysmon` 每 1ms 扫描并对阻塞 C ≥5ms 的 M 惰性 Detach 并唤醒/派生替补 worker；`crosscall2` 支持 C→Go→C 重入安全保存/恢复；修复单核 `sched_worker_loop` 与 `__llgo2_coro_run_sync` 统一走 `__llgo2_coro_call_resume`。
+  2. `directive/intrinsics.go` + `mir/mir.go` + `mir/pass/cwrap.go` + `mir/pass/escape.go` + `driver/inline.go`：扩展纯叶子 libc 白名单；新增 `FlagNoEnterC`/`FlagNoExitC` 与基本块内连续 Tier-1 C 调用合并 Pass (`runCWrapCoalesce`)；打通 `//go:noinline`（`backend.FuncDecl.NoInline`）及 `#cgo noescape` / `_C2func_` `_errno` 零堆分配逃逸分析。
+  3. `backend/llvm/{cshim_internal.h,cshim_types.cpp,cshim_emit.cpp}`：Tier-1 `OpForeignCall` 生成内联 Per-M TLS enter/exit（零 `__llgo2_enter_c`/`__llgo2_exit_c` 调用、零原子 RMW、冷路径 `!prof` 权重置后、合并区间复用同一 `%m.state`）。
+  4. `driver/cgo/{cgo.go,rewrite.go}`：解析 `#cgo noescape` / `#cgo nocallback`；为 `*.cgo2.c` 附加直接 C-ABI 入口 `_llgo2_<cgoSym>`，重写 `_cgo_gotypes.go` 直接 `//go:linkname ... C._llgo2_...`（彻底消除 `_cgo_frame` 打包与 `__llgo2_cgocall` 间接调用；`_C2func_` 通过栈上 `&_errno` 单次调用完成错误捕获）。
+- **指令级门禁实测结果 (`backend/llvm/m21_cgo_asm_test.go`, `darwin/arm64`, `-O2`)**：
+  - `main.callTier0Allowlist` (`C.abs`)：**2 条 LLVM IR**（`@llvm.abs.i32` + `ret`），**3 条 ARM64 指令**（`cmp`/`cneg`/`ret`）。
+  - `main.callTier0Explicit` (`//llgo:nonblocking`)：**2 条 LLVM IR**（`tail call @user_fast` + `ret`），**1 条 ARM64 指令**（`b _user_fast`）。
+  - `adr09cgo.CallCgoAbs`（`import "C"` `C.abs`）：**2 条 LLVM IR**，**1 条 ARM64 指令**（`b __llgo2__cgo_*_Cfunc_abs`），零 TLS、零 `_cgo_frame`、零 `__llgo2_cgocall`。
+  - `main.callTier1Single` / `adr09cgo.CallCgoAdd`：**精确 11 条 LLVM IR**，0 原子 RMW，0 `__llgo2_enter_c`/`__llgo2_exit_c`/`__llgo2_cgocall`。
+  - `main.callTier1Coalesced3`（3 次连续 C 调用）：**精确 15 条 LLVM IR**（3 次 `@c_work` 仅 1 对 TLS enter/exit）。
+  - `adr09cgo.CallCgoNoEscape`（`#cgo noescape` + `#cgo nocallback`）：栈 `alloca i32`（0 次 `__llgo2_alloc_gc`）且保留 Tier-1 内联 TLS（验证与 `//llgo:nonblocking` 正交）。
+  - `TestADR09SysmonLazyDetachMBlockingC`（`GOMAXPROCS=1`）：C 阻塞 120ms 时并行 Go 协程 **7ms** 完成，验证 `sysmon` 惰性 Detach-M 生效。

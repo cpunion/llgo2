@@ -91,8 +91,61 @@ _Atomic int64_t __llgo2_sysmon_tick_count = 0;
 static _Atomic int64_t g_detached_m_count = 0;
 static int64_t  g_gomaxprocs = 1;
 
+// ADR-09: Per-M 64B-aligned C-call state table for ~1ns inline TLS enter/exit
+// and lazy sysmon Detach-M (zero atomic RMW, zero global cache-line bounces).
+#define LLGO2_MAX_M_STATES 320
+typedef struct __attribute__((aligned(64))) llgo2_m_state {
+    _Atomic uint64_t in_c_since; // 0 = in Go, 1 = entered C, >=2 = sysmon timestamp
+    _Atomic uint32_t detached;   // 0 = normal, 1 = detached by sysmon -> exitsyscall_slow
+    _Atomic uint32_t in_use;     // 0 = free, 1 = owned by OS thread
+} llgo2_m_state;
+
+llgo2_m_state __llgo2_m_states[LLGO2_MAX_M_STATES];
+static _Atomic int32_t g_m_states_hi = 1;
+LLGO2_TLS llgo2_m_state* __llgo2_tls_m_state = &__llgo2_m_states[0];
+
+static inline llgo2_m_state* llgo2_m_state_claim(void) {
+    for (int32_t i = 1; i < LLGO2_MAX_M_STATES; i++) {
+        uint32_t exp = 0;
+        if (atomic_compare_exchange_strong_explicit(
+                &__llgo2_m_states[i].in_use, &exp, 1u,
+                memory_order_acq_rel, memory_order_relaxed)) {
+            atomic_store_explicit(&__llgo2_m_states[i].in_c_since, 0u, memory_order_relaxed);
+            atomic_store_explicit(&__llgo2_m_states[i].detached, 0u, memory_order_relaxed);
+            int32_t hi = atomic_load_explicit(&g_m_states_hi, memory_order_relaxed);
+            while (i + 1 > hi && !atomic_compare_exchange_weak_explicit(
+                    &g_m_states_hi, &hi, i + 1, memory_order_release, memory_order_relaxed)) {}
+            __llgo2_tls_m_state = &__llgo2_m_states[i];
+            return &__llgo2_m_states[i];
+        }
+    }
+    __llgo2_tls_m_state = &__llgo2_m_states[0];
+    return &__llgo2_m_states[0];
+}
+
+static inline void llgo2_m_state_release(llgo2_m_state* m) {
+    if (!m || m == &__llgo2_m_states[0]) return;
+    atomic_store_explicit(&m->in_c_since, 0u, memory_order_relaxed);
+    if (atomic_exchange_explicit(&m->detached, 0u, memory_order_acq_rel) != 0) {
+        atomic_fetch_sub_explicit(&g_detached_m_count, 1, memory_order_relaxed);
+    }
+    atomic_store_explicit(&m->in_use, 0u, memory_order_release);
+}
+
+void __llgo2_exitsyscall_slow(void* raw_m) {
+    llgo2_m_state* m = (llgo2_m_state*)raw_m;
+    if (!m) return;
+    if (atomic_exchange_explicit(&m->detached, 0u, memory_order_acq_rel) != 0) {
+        atomic_fetch_sub_explicit(&g_detached_m_count, 1, memory_order_relaxed);
+    }
+}
+
 void __llgo2_rt_init(void) {
     atomic_store_explicit(&__llgo2_preempt_flag, 0, memory_order_relaxed);
+    atomic_store_explicit(&__llgo2_m_states[0].in_c_since, 0u, memory_order_relaxed);
+    atomic_store_explicit(&__llgo2_m_states[0].detached, 0u, memory_order_relaxed);
+    atomic_store_explicit(&__llgo2_m_states[0].in_use, 1u, memory_order_relaxed);
+    __llgo2_tls_m_state = &__llgo2_m_states[0];
 #if LLGO2_HAS_PTHREAD
     const char* env = getenv("GOMAXPROCS");
     if (!env || !env[0]) {
@@ -217,12 +270,20 @@ static inline void llgo2_fast_unlock(llgo2_fast_mutex* m) {
 // __llgo2_yield is defined in rt_coro_chan.c so it can also clear select watch state.
 
 void __llgo2_enter_c(void) {
-    atomic_fetch_add_explicit(&__llgo2_cwrap_count, 1, memory_order_relaxed);
-    atomic_fetch_add_explicit(&__llgo2_in_c_count, 1, memory_order_relaxed);
+    llgo2_m_state* m = __llgo2_tls_m_state;
+    if (__builtin_expect(m != NULL, 1)) {
+        atomic_store_explicit(&m->in_c_since, 1u, memory_order_relaxed);
+    }
 }
 
 void __llgo2_exit_c(void) {
-    atomic_fetch_sub_explicit(&__llgo2_in_c_count, 1, memory_order_relaxed);
+    llgo2_m_state* m = __llgo2_tls_m_state;
+    if (__builtin_expect(m != NULL, 1)) {
+        atomic_store_explicit(&m->in_c_since, 0u, memory_order_relaxed);
+        if (__builtin_expect(atomic_load_explicit(&m->detached, memory_order_relaxed) != 0, 0)) {
+            __llgo2_exitsyscall_slow(m);
+        }
+    }
 }
 
 int64_t __llgo2_cwrap_get(void) {

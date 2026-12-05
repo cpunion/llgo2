@@ -14,8 +14,9 @@ type Options struct {
 	EnableEscape   bool
 	EnableProveBCE bool
 	EnableDevirt   bool
-	EnableStripMin bool
-	EnableIntrins  bool
+	EnableStripMin    bool
+	EnableIntrins     bool
+	EnableCWrapCoal   bool
 	VerifyAfter       bool
 	Pkg               *hir.Package            // Optional HIR package context (for exact vtable devirt)
 	NoEscapeParamMask func(sym string) uint64 // Optional cross-pkg param no-escape bitmask (bit k = param k does not escape)
@@ -31,9 +32,10 @@ func DefaultOptions(optLevel int) Options {
 		EnableEscape:   true,
 		EnableProveBCE: true,
 		EnableDevirt:   true,
-		EnableStripMin: true,
-		EnableIntrins:  true,
-		VerifyAfter:    true,
+		EnableStripMin:  true,
+		EnableIntrins:   true,
+		EnableCWrapCoal: true,
+		VerifyAfter:     true,
 	}
 }
 
@@ -47,6 +49,7 @@ type Stats struct {
 	LoopsStripped   int // Countable loops strip-mined for SIMD + preemption
 	IntrinsicsFound int // Calls rewritten to hardware OpIntrinsic
 	DeadFuncsPruned int // Unreachable functions pruned by DeadMethod
+	CWrapsCoalesced int // Consecutive Tier-1 C calls coalesced into one TLS region
 }
 
 // RunFunc executes the enabled per-function Go-MIR optimization passes in order.
@@ -91,6 +94,14 @@ func RunFunc(fn *mir.Func, types []hir.TypeDesc, opts Options, stats *Stats) err
 	}
 	if opts.EnableStripMin {
 		runStripMining(fn, stats)
+		if opts.VerifyAfter {
+			if err := mir.Verify(fn); err != nil {
+				return err
+			}
+		}
+	}
+	if opts.EnableCWrapCoal {
+		runCWrapCoalesce(fn, stats)
 		if opts.VerifyAfter {
 			if err := mir.Verify(fn); err != nil {
 				return err

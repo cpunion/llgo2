@@ -6,6 +6,7 @@
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Intrinsics.h"
+#include "llvm/IR/MDBuilder.h"
 
 namespace {
 
@@ -394,6 +395,7 @@ int llgo2_compile_unit(llgo2_session* sess,
         d.has_abi = (flags & 4) != 0;
         d.has_closure_env = (flags & 8) != 0;
         d.available_externally = (flags & 16) != 0;
+        d.no_inline = (flags & 32) != 0;
         if (d.available_externally) {
             avail_ext_syms.insert(d.sym);
         }
@@ -495,6 +497,9 @@ int llgo2_compile_unit(llgo2_session* sess,
         }
         if (d.has_closure_env && !ul.is_wasm && !ll_params.empty() && !sretElemTy) {
             fn->addParamAttr(0, llvm::Attribute::SwiftSelf);
+        }
+        if (d.no_inline) {
+            fn->addFnAttr(llvm::Attribute::NoInline);
         }
         ul.funcs_by_sym[d.sym] = fn;
         if (!d.go_name.empty()) ul.funcs_by_goname[d.go_name] = fn;
@@ -922,6 +927,63 @@ int llgo2_compile_unit(llgo2_session* sess,
         for (uint32_t bi : block_order) {
             const auto& wb = wf.blocks[bi];
             builder.SetInsertPoint(entryBBs[bi]);
+            llvm::Value* active_c_m_state = nullptr;
+
+            // ADR-09: ~1ns inline Per-M TLS enter/exit with region coalescing
+            // (zero function calls, zero atomic RMWs, cold out-of-line slow exit).
+            auto emitEnterC = [&](uint32_t cflags) {
+                if (ul.is_wasm) {
+                    builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_enter_c"));
+                    return;
+                }
+                if ((cflags & FlagNoEnterC) != 0) {
+                    return;
+                }
+                auto* ptrTy = llvm::PointerType::getUnqual(sess->ctx);
+                auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+                auto* mPtr = builder.CreateLoad(ptrTy, ul.getOrDeclareTlsMState(), "m.state");
+                mPtr->setAlignment(llvm::Align(ul.ptr_size));
+                auto* st = builder.CreateStore(llvm::ConstantInt::get(i64Ty, 1), mPtr);
+                st->setAlignment(llvm::Align(8));
+                active_c_m_state = mPtr;
+            };
+            auto emitExitC = [&](uint32_t cflags) {
+                if (ul.is_wasm) {
+                    builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_exit_c"));
+                    return;
+                }
+                if ((cflags & FlagNoExitC) != 0) {
+                    return;
+                }
+                auto* ptrTy = llvm::PointerType::getUnqual(sess->ctx);
+                auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+                auto* i32Ty = llvm::Type::getInt32Ty(sess->ctx);
+                auto* i8Ty  = llvm::Type::getInt8Ty(sess->ctx);
+                llvm::Value* mPtr = active_c_m_state;
+                if (!mPtr) {
+                    auto* ld = builder.CreateLoad(ptrTy, ul.getOrDeclareTlsMState(), "m.state");
+                    ld->setAlignment(llvm::Align(ul.ptr_size));
+                    mPtr = ld;
+                }
+                active_c_m_state = nullptr;
+                auto* st = builder.CreateStore(llvm::ConstantInt::get(i64Ty, 0), mPtr);
+                st->setAlignment(llvm::Align(8));
+                llvm::Value* detPtr = builder.CreateInBoundsGEP(
+                    i8Ty, mPtr, llvm::ConstantInt::get(i64Ty, 8), "m.det.ptr");
+                auto* det = builder.CreateLoad(i32Ty, detPtr, "m.det");
+                det->setAlignment(llvm::Align(4));
+                llvm::Value* isDet = builder.CreateICmpNE(det, llvm::ConstantInt::get(i32Ty, 0), "m.is.det");
+                auto* slowBB = llvm::BasicBlock::Create(sess->ctx, "c.exit.slow", llfn);
+                auto* doneBB = llvm::BasicBlock::Create(sess->ctx, "c.exit.done", llfn);
+                auto* br = builder.CreateCondBr(isDet, slowBB, doneBB);
+                llvm::MDBuilder mdb(sess->ctx);
+                br->setMetadata(llvm::LLVMContext::MD_prof, mdb.createBranchWeights(1, 2000));
+                builder.SetInsertPoint(slowBB);
+                builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_exitsyscall_slow"), {mPtr});
+                builder.CreateBr(doneBB);
+                builder.SetInsertPoint(doneBB);
+                exitBBs[bi] = doneBB;
+            };
 
             for (uint32_t vid : wb.values) {
                 const auto& wv = wf.values[vid];
@@ -3151,7 +3213,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                                 }
                             }
                             bool wrapC = (wv.op == OpForeignCall) && ((wv.flags & FlagCWrapSafe) != 0);
-                            if (wrapC) builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_enter_c"));
+                            if (wrapC) emitEnterC(wv.flags);
                             llvm::CallInst* ci = builder.CreateCall(callee, cargs);
                             if (sretSlot && sretElemTy) {
                                 ci->addParamAttr(0, llvm::Attribute::getWithStructRetType(sess->ctx, sretElemTy));
@@ -3159,7 +3221,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                             for (const auto& bv : callByvals) {
                                 ci->addParamAttr(bv.first, llvm::Attribute::getWithByValType(sess->ctx, bv.second));
                             }
-                            if (wrapC) builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_exit_c"));
+                            if (wrapC) emitExitC(wv.flags);
                             if (sretSlot && sretElemTy) {
                                 llvals[vid] = builder.CreateLoad(sretElemTy, sretSlot);
                             } else if (csig.ret_kind == RetCoerce && !lty->isVoidTy()) {
@@ -3193,12 +3255,12 @@ int llgo2_compile_unit(llgo2_session* sess,
                             }
                         }
                         bool wrapC = (wv.op == OpForeignCall) && ((wv.flags & FlagCWrapSafe) != 0);
-                        if (wrapC) builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_enter_c"));
+                        if (wrapC) emitEnterC(wv.flags);
                         llvm::CallInst* ci = builder.CreateCall(callee, cargs);
                         if (!ul.is_wasm && callee->arg_size() > 0 && callee->hasParamAttribute(0, llvm::Attribute::SwiftSelf) && !cargs.empty()) {
                             ci->addParamAttr(0, llvm::Attribute::SwiftSelf);
                         }
-                        if (wrapC) builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_exit_c"));
+                        if (wrapC) emitExitC(wv.flags);
                         if (!callee->getReturnType()->isVoidTy()) llvals[vid] = ci;
                         break;
                     }

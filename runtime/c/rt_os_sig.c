@@ -678,17 +678,37 @@ void _cgo_release_context(size_t ctxt) {
 void crosscall2(void (*fn)(void*), void* a, int n, size_t ctxt) {
     (void)n;
     (void)ctxt;
-    if (fn) {
-        fn(a);
+    if (!fn) return;
+    llgo2_m_state* m = __llgo2_tls_m_state;
+    uint64_t saved_in_c = 0;
+    if (m) {
+        saved_in_c = atomic_exchange_explicit(&m->in_c_since, 0u, memory_order_acq_rel);
+        if (__builtin_expect(atomic_load_explicit(&m->detached, memory_order_relaxed) != 0, 0)) {
+            __llgo2_exitsyscall_slow(m);
+        }
+    } else {
+        __llgo2_tls_m_state = &__llgo2_m_states[0];
+    }
+    fn(a);
+    if (m && saved_in_c != 0) {
+        atomic_store_explicit(&m->in_c_since, 1u, memory_order_relaxed);
     }
 }
 
 int32_t __llgo2_cgocall(void* fn, uintptr_t arg) {
     if (!fn) return 0;
     typedef int32_t (*cgo_fn_t)(void*);
-    __llgo2_enter_c();
+    llgo2_m_state* m = __llgo2_tls_m_state;
+    if (__builtin_expect(m != NULL, 1)) {
+        atomic_store_explicit(&m->in_c_since, 1u, memory_order_relaxed);
+    }
     int32_t rc = ((cgo_fn_t)fn)((void*)arg);
-    __llgo2_exit_c();
+    if (__builtin_expect(m != NULL, 1)) {
+        atomic_store_explicit(&m->in_c_since, 0u, memory_order_relaxed);
+        if (__builtin_expect(atomic_load_explicit(&m->detached, memory_order_relaxed) != 0, 0)) {
+            __llgo2_exitsyscall_slow(m);
+        }
+    }
     return rc;
 }
 

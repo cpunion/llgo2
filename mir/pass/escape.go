@@ -1,6 +1,8 @@
 package pass
 
 import (
+	"strings"
+
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/mir"
 )
@@ -284,7 +286,7 @@ func valueEscapes(fn *mir.Func, root mir.ValueID, uses [][]mir.ValueID, returned
 				}
 				push(u, false)
 				continue
-			case mir.OpCall:
+			case mir.OpCall, mir.OpForeignCall:
 				// Exclude trailing Mem token from data argument scan.
 				dataEnd := len(args)
 				if uv.Op.RequiresMem() && dataEnd > 0 {
@@ -293,6 +295,11 @@ func valueEscapes(fn *mir.Func, root mir.ValueID, uses [][]mir.ValueID, returned
 				mask := builtinNoEscapeParamMask(uv.AuxSym)
 				if noEscapeMask != nil {
 					mask |= noEscapeMask(uv.AuxSym)
+				}
+				// ADR-09 direct C2func errno out-pointer (last data arg) never escapes.
+				if uv.Op == mir.OpForeignCall && dataEnd > 0 && dataEnd <= 64 &&
+					strings.HasPrefix(uv.AuxSym, "_llgo2__cgo_") && strings.Contains(uv.AuxSym, "_C2func_") {
+					mask |= uint64(1) << uint(dataEnd-1)
 				}
 				escapesInCall := false
 				for k := 0; k < dataEnd; k++ {
@@ -308,7 +315,7 @@ func valueEscapes(fn *mir.Func, root mir.ValueID, uses [][]mir.ValueID, returned
 					continue
 				}
 				return true
-			case mir.OpForeignCall, mir.OpGoSpawn, mir.OpIfaceInvoke, mir.OpMakeInterface, mir.OpDeferPush,
+			case mir.OpGoSpawn, mir.OpIfaceInvoke, mir.OpMakeInterface, mir.OpDeferPush,
 				mir.OpCallClosure, mir.OpMakeClosure, mir.OpPackTuple, mir.OpSliceAppend, mir.OpMapSet:
 				// If cur is ONLY passed as the trailing Mem token, it does not escape!
 				if uv.Op.RequiresMem() && len(args) > 0 && args[len(args)-1] == cur.id {
@@ -361,6 +368,8 @@ func builtinNoEscapeParamMask(sym string) uint64 {
 		"unicode/utf8.DecodeRune", "unicode/utf8.Valid", "unicode/utf8.RuneCount",
 		"unicode/utf8.EncodeRune", "crypto/sha256.Sum256", "crypto/sha512.Sum512",
 		"crypto/md5.Sum", "crypto/sha1.Sum", "hash/crc32.ChecksumIEEE", "hash/crc32.Update":
+		return ^uint64(0)
+	case "strlen", "strnlen", "strcmp", "strncmp", "memcmp", "memchr", "memcpy", "memmove", "memset":
 		return ^uint64(0)
 	}
 	return 0

@@ -78,6 +78,9 @@ func buildCrossPkgInlineIndex(
 			}
 			if (fs.Flags & hir.FlagNoEscape) != 0 {
 				idx.noEscapeMask[sym] = ^uint64(0)
+				if linkSym := r.Pkg.Str(fs.LinkSymbol); linkSym != "" {
+					idx.noEscapeMask[linkSym] = ^uint64(0)
+				}
 			}
 			if (fs.Flags & hir.FlagHasBody) == 0 {
 				continue
@@ -179,9 +182,20 @@ func computeHIRNoEscapeMask(pkg *hir.Package, fs *hir.FuncSummary, body *hir.Fun
 			return
 		}
 		switch e.Kind {
+		case hir.ExprCall, hir.ExprForeignCall:
+			if int(e.FuncRef) < len(pkg.Funcs) && (pkg.Funcs[e.FuncRef].Flags&hir.FlagNoEscape) != 0 {
+				for i := range e.Args {
+					scanExpr(&e.Args[i])
+				}
+				return
+			}
+			for i := range e.Args {
+				markExprEscaped(&e.Args[i])
+			}
+			return
 		case hir.ExprAddr, hir.ExprClosure, hir.ExprMakeIface, hir.ExprComposite,
 			hir.ExprAppend, hir.ExprAppendSpread, hir.ExprSlice,
-			hir.ExprCall, hir.ExprExtCall, hir.ExprForeignCall,
+			hir.ExprExtCall,
 			hir.ExprCallClosure, hir.ExprIfaceCall, hir.ExprPanic:
 			// Conservatively treat any param flowing into calls, subslices,
 			// composites, closures, interfaces, or address-of as escaping.

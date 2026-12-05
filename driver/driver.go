@@ -855,6 +855,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			VariadicC:     (fs.Flags & hir.FlagVariadicC) != 0,
 			IsExternal:    isExternal,
 			HasClosureEnv: len(fs.ParamNames) > 0 && reader.Pkg.Str(fs.ParamNames[0]) == ".env",
+			NoInline:      (fs.Flags & hir.FlagNoInline) != 0,
 		}
 		classifyFuncDecl(spec, unit.Types, &fd)
 		unit.Decls = append(unit.Decls, fd)
