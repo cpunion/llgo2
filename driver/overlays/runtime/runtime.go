@@ -206,26 +206,6 @@ func coroswitch(c *coro) {
 	}
 }
 
-var randState uint64 = 0x9e3779b97f4a7c15
-
-//go:linkname runtimeRand runtime.rand
-func runtimeRand() uint64 {
-	x := randState
-	x ^= x << 13
-	x ^= x >> 7
-	x ^= x << 17
-	randState = x
-	return x
-}
-
-//go:linkname runtimeBootstrapRand runtime.bootstrapRand
-func runtimeBootstrapRand() uint64 { return runtimeRand() }
-
-//go:linkname runtimeRandn runtime.randn
-func runtimeRandn(n uint32) uint32 {
-	return uint32((uint64(uint32(runtimeRand())) * uint64(n)) >> 32)
-}
-
 type Error interface {
 	error
 	RuntimeError()
@@ -289,37 +269,6 @@ func abiFuncPCABI0(f any) uintptr {
 //go:linkname abiFuncPCABIInternal internal/abi.FuncPCABIInternal
 func abiFuncPCABIInternal(f any) uintptr {
 	return abiFuncPCABI0(f)
-}
-
-//go:linkname runtimeMemhash runtime.memhash
-func runtimeMemhash(p unsafe.Pointer, seed, s uintptr) uintptr {
-	h := uint64(seed) ^ 14695981039346656037
-	if p != nil && s > 0 {
-		b := unsafe.Slice((*byte)(p), int(s))
-		for _, c := range b {
-			h ^= uint64(c)
-			h *= 1099511628211
-		}
-	}
-	h ^= h >> 33
-	h *= 0xff51afd7ed558ccd
-	h ^= h >> 33
-	return uintptr(h)
-}
-
-//go:linkname runtimeMemhash32 runtime.memhash32
-func runtimeMemhash32(p unsafe.Pointer, seed uintptr) uintptr {
-	return runtimeMemhash(p, seed, 4)
-}
-
-//go:linkname runtimeMemhash64 runtime.memhash64
-func runtimeMemhash64(p unsafe.Pointer, seed uintptr) uintptr {
-	return runtimeMemhash(p, seed, 8)
-}
-
-//go:linkname runtimeFastrand64 runtime.fastrand64
-func runtimeFastrand64() uint64 {
-	return runtimeRand()
 }
 
 //go:linkname runtimeNanotime runtime.nanotime

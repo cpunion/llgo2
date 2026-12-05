@@ -393,8 +393,11 @@ func computeHIRNoEscapeMask(pkg *hir.Package, fs *hir.FuncSummary, body *hir.Fun
 			return
 		case hir.ExprExtCall:
 			var calleeMask uint64
-			if knownMasks != nil {
-				calleeMask = knownMasks[pkg.Str(e.ExtSym)]
+			extSym := pkg.Str(e.ExtSym)
+			if extSym == "internal/abi.NoEscape" {
+				calleeMask = ^uint64(0)
+			} else if knownMasks != nil {
+				calleeMask = knownMasks[extSym]
 			}
 			for i := range e.Args {
 				if i < 64 && (calleeMask&(uint64(1)<<uint(i))) != 0 {
@@ -645,6 +648,9 @@ func importCrossPkgInlines(
 			}
 			if ntd.Elem != 0 {
 				ntd.Elem += off.typeBase
+			}
+			if ntd.Kind == hir.TypeMap && ntd.Len != 0 {
+				ntd.Len += int64(off.typeBase)
 			}
 			if len(td.Fields) > 0 {
 				nf := make([]hir.FieldDesc, len(td.Fields))

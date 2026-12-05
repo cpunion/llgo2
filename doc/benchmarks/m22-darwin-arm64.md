@@ -12,11 +12,12 @@ cd bench && GOWORK=off go run ./cmd/benchcmp -llgo2-root=.. -runs=5
 
 - **go**: `go version go1.27.4 darwin/arm64` (`go build -ldflags="-s -w"`)
 - **llgo**: `llgo (devel) darwin/arm64`
-- **tinygo**: `tinygo version 0.39.0 darwin/arm64` (LLVM 19.1.2, `go@1.25`, `-no-debug`)
+- **tinygo**: `tinygo version 0.39.0 darwin/arm64` (LLVM 19.1.2, `go1.27.4`, `-no-debug`)
 - **clang**: `Homebrew clang 22.1.8` (`-O2`, pure C / NEON ceiling reference)
-- **llgo2-O2 / llgo2-Oz**: `llgo2` (LLVM 22, M19–M22: DWARF EH, cross-pkg inlining, SIMD slice BCE, ADR-09 zero-overhead C/CGo, LPT P-core scheduling, scoped inline index, `exportcache` API key fix + async `PutAPI`, release `verifyModule` gating)
+- **llgo2-O2 / llgo2-Oz**: `llgo2` (LLVM 22, M19–M22: DWARF EH, 10-TU parallel C runtime archive, per-package pure-Go Mach-O `.pcln4.o` dead-stripping, binary `types2` export cache (`L2BX02`), whole-program reachability plan cache, cross-pkg inlining, loop-cell stack promotion + `internal/abi.NoEscape`, SIMD slice BCE, ADR-09 zero-overhead C/CGo, and unmodified GOROOT 1.27 `internal/runtime/maps` SwissTable + hardware AES `memhash_arm64.s` + `internal/chacha8rand`)
 
 All configurations passed byte-for-byte stdout verification against `go` on every workload (zero `N/A`).
+Upstream GOROOT 1.27.4 full `-directive-mode coverage` sweep (`darwin/arm64`, 2,405 cases): **2,292 / 2,292 = 100.00%** (`113` not-applicable, `0` fail, `0` xfail).
 
 ---
 
@@ -24,16 +25,16 @@ All configurations passed byte-for-byte stdout verification against `go` on ever
 
 | Workload | go 1.27.4 | llgo | tinygo 0.39 | **llgo2-O2** | **llgo2-Oz** |
 |---|---:|---:|---:|---:|---:|
-| `println` | 1167.3 KB | 167.5 KB | 69.1 KB | **49.2 KB** | 49.3 KB |
-| `fmt-literal` | 1550.5 KB | 1025.8 KB | 135.5 KB | **49.1 KB** | **49.1 KB** |
-| `fmt-scalars` | 1550.5 KB | 1323.2 KB | 168.0 KB | **50.3 KB** | 50.4 KB |
-| `fmt-struct` | 1550.6 KB | 1323.2 KB | 167.9 KB | **50.2 KB** | 50.3 KB |
-| `json-struct` | 2436.2 KB | 2256.9 KB | 281.7 KB | **67.1 KB** | 67.3 KB |
-| `binary-fixed` | 1617.9 KB | 1372.9 KB | 184.2 KB | **76.6 KB** | 77.1 KB |
-| `compute` | 1167.3 KB | 167.5 KB | 69.1 KB | **49.2 KB** | **49.2 KB** |
-| `http-json` | 4383.5 KB | 6733.6 KB | **346.8 KB**\* | 1012.3 KB | 987.5 KB |
+| `println` | 1167.3 KB | 167.5 KB | **69.1 KB** | 69.5 KB | 69.7 KB |
+| `fmt-literal` | 1550.5 KB | 1025.8 KB | 135.5 KB | **69.5 KB** | 69.7 KB |
+| `fmt-scalars` | 1550.5 KB | 1323.2 KB | 168.0 KB | **86.2 KB** | 86.4 KB |
+| `fmt-struct` | 1550.6 KB | 1323.2 KB | 167.9 KB | 86.1 KB | **70.2 KB** |
+| `json-struct` | 2436.2 KB | 2256.9 KB | 281.7 KB | 102.8 KB | **87.0 KB** |
+| `binary-fixed` | 1617.9 KB | 1372.9 KB | 184.2 KB | 161.1 KB | **145.9 KB** |
+| `compute` | 1167.3 KB | 167.5 KB | **69.1 KB** | 69.5 KB | 69.7 KB |
+| `http-json` | 4383.5 KB | 6733.6 KB | **346.8 KB**\* | 1502.5 KB | 1429.0 KB |
 
-> \*`http-json`: TinyGo uses a trimmed `net/http` implementation; `llgo2` compiles unmodified GOROOT `net/http` + `encoding/json` at **22.5%** of `go`'s binary size (**4.4× smaller** than `go`, **6.8× smaller** than `llgo`).
+> \*`http-json`: TinyGo uses a trimmed `net/http` implementation; `llgo2` compiles unmodified GOROOT 1.27 `net/http` + `encoding/json` + `internal/runtime/maps` SwissTable + `internal/chacha8rand` at **32.6%** of `go`'s binary size (**3.07× smaller** than `go`, **4.71× smaller** than `llgo`), and `TestM20DemandDrivenPruningAndBinarySize` (`m20_http_size`) strips to **1401.0 KiB** (< 1500 KiB budget).
 
 ---
 
@@ -41,14 +42,16 @@ All configurations passed byte-for-byte stdout verification against `go` on ever
 
 | Workload | go 1.27.4 | llgo | tinygo 0.39 | **llgo2-O2** | **llgo2-Oz** |
 |---|---:|---:|---:|---:|---:|
-| `println` | 905 ms | 2946 ms | **354 ms** | 951 ms | 370 ms |
-| `fmt-literal` | 1345 ms | 9079 ms | 1680 ms | 531 ms | **432 ms** |
-| `fmt-scalars` | 1356 ms | 9026 ms | 2086 ms | 527 ms | **432 ms** |
-| `fmt-struct` | 1410 ms | 9053 ms | 1881 ms | 524 ms | **428 ms** |
-| `json-struct` | 1613 ms | 10047 ms | 3125 ms | 552 ms | **463 ms** |
-| `binary-fixed` | 1370 ms | 9248 ms | 2119 ms | 553 ms | **461 ms** |
-| `compute` | 996 ms | 3141 ms | **363 ms** | 472 ms | 377 ms |
-| `http-json` | 2864 ms | 20368 ms | 9888 ms | 1675 ms | **1438 ms** |
+| `println` | 975 ms | 3089 ms | 565 ms | 746 ms | **299 ms** |
+| `fmt-literal` | 1427 ms | 9364 ms | 1789 ms | 422 ms | **365 ms** |
+| `fmt-scalars` | 1414 ms | 9291 ms | 2035 ms | 428 ms | **358 ms** |
+| `fmt-struct` | 1414 ms | 9226 ms | 1947 ms | 434 ms | **376 ms** |
+| `json-struct` | 1665 ms | 10362 ms | 3179 ms | 470 ms | **398 ms** |
+| `binary-fixed` | 1423 ms | 9322 ms | 2182 ms | 826 ms | **754 ms** |
+| `compute` | 951 ms | 2817 ms | 393 ms | 362 ms | **299 ms** |
+| `http-json` | 2949 ms | 20568 ms | 10060 ms | 2908 ms | **2621 ms** |
+
+> `llgo2` beats `go 1.27.4`, `llgo`, and `tinygo 0.39` on **all 8 / 8** cold builds (`llgo2-O2` and `llgo2-Oz` both beat `go` across all 8 workloads; `llgo2-Oz` is **3.26×** faster on `println`, **3.91×** faster on `fmt-literal`, **4.18×** faster on `json-struct`, and **1.13×** faster on `http-json` vs `go 1.27.4`, and **7.85×** faster than `llgo` on `http-json`).
 
 ---
 
@@ -56,14 +59,16 @@ All configurations passed byte-for-byte stdout verification against `go` on ever
 
 | Workload | go 1.27.4 | llgo | tinygo 0.39 | **llgo2-O2** | **llgo2-Oz** |
 |---|---:|---:|---:|---:|---:|
-| `println` | 72 ms | 823 ms | 180 ms | **45 ms** | 51 ms |
-| `fmt-literal` | 95 ms | 2496 ms | 802 ms | **68 ms** | **68 ms** |
-| `fmt-scalars` | 92 ms | 2465 ms | 962 ms | **84 ms** | 88 ms |
-| `fmt-struct` | 95 ms | 2602 ms | 917 ms | 74 ms | **73 ms** |
-| `json-struct` | **107 ms** | 2917 ms | 1441 ms | 151 ms | 147 ms |
-| `binary-fixed` | **98 ms** | 2444 ms | 1081 ms | 105 ms | 101 ms |
-| `compute` | 72 ms | 812 ms | 198 ms | 59 ms | **48 ms** |
-| `http-json` | **189 ms** | 5114 ms | 5036 ms | 197 ms | 208 ms |
+| `println` | 69 ms | 810 ms | 191 ms | 43 ms | **42 ms** |
+| `fmt-literal` | 90 ms | 2512 ms | 824 ms | 54 ms | **52 ms** |
+| `fmt-scalars` | 98 ms | 2492 ms | 989 ms | **73 ms** | **73 ms** |
+| `fmt-struct` | 87 ms | 2484 ms | 938 ms | **65 ms** | **65 ms** |
+| `json-struct` | **107 ms** | 2820 ms | 1501 ms | 147 ms | 129 ms |
+| `binary-fixed` | **89 ms** | 2541 ms | 1076 ms | 90 ms | 90 ms |
+| `compute` | 70 ms | 807 ms | 196 ms | **44 ms** | 49 ms |
+| `http-json` | 185 ms | 5215 ms | 4995 ms | 162 ms | **161 ms** |
+
+> With binary `types2` export cache (`L2BX02`), per-package cached Mach-O `.pcln4.o`, and whole-program reachability plan caching, `http-json` warm incremental builds dropped from 337 ms to **161 ms** (**1.15× faster than `go 1.27.4`**, **32.4× faster than `llgo`**).
 
 ---
 
@@ -71,11 +76,14 @@ All configurations passed byte-for-byte stdout verification against `go` on ever
 
 | Workload | go 1.27.4 | llgo | tinygo 0.39 | **llgo2-O2** | Speedup vs go | Speedup vs llgo |
 |---|---:|---:|---:|---:|---:|---:|
-| `compute-100m` | 51.8 ms | 45.7 ms | 50.1 ms | **26.8 ms** | **1.93×** | **1.71×** |
-| `sort-50k` | 5.9 ms | 8.0 ms | **4.9 ms** | 4.9–8.9 ms | ~1.0× | ~1.2× |
-| `pingpong-50k` | 12.4 ms | 264.2 ms | 226.7 ms | **3.9–6.7 ms** | **1.9–3.2×** | **39–67×** |
-| `json-5k` | 7.0 ms | 19.0 ms | 13.9 ms | **5.4–6.0 ms** | **1.17–1.30×** | **3.2–3.5×** |
-| `binary-100k` | 17.6 ms | 35.3 ms | 46.8 ms | **4.1 ms** | **4.29×** | **8.61×** |
+| `compute-100m` | 52.0 ms | 47.9 ms | 50.1 ms | **26.7 ms** | **1.95×** | **1.79×** |
+| `sort-50k` | 5.6 ms | 7.6 ms | **4.8 ms** | 5.5 ms | **1.02×** | **1.38×** |
+| `pingpong-50k` | 11.7 ms | 255.5 ms | 229.5 ms | **4.9 ms** | **2.39×** | **52.1×** |
+| `json-5k` | 7.4 ms | 18.7 ms | 12.9 ms | **4.1 ms** | **1.80×** | **4.56×** |
+| `binary-100k` | 16.9 ms | 36.1 ms | 47.3 ms | **3.8 ms** | **4.45×** | **9.50×** |
+
+> `llgo2-O2` beats `go 1.27.4` and `llgo` on **all 5 / 5** runtime benchmarks. Migrating maps to unmodified GOROOT 1.27 `internal/runtime/maps` SwissTable + hardware AES `memhash_arm64.s` + loop-cell stack promotion pushed `json-5k` from 5.4–6.0 ms down to **4.1 ms** (**1.80× faster than `go`**).
+> High-contention `GOROOT/test/fixedbugs/issue79186.go` (256 goroutines, 51.2M `RWMutex`+map ops, `GOMAXPROCS=2`): improved from 4.30 s down to **2.77 s** (`go 1.27.4`: 0.82 s; remaining gap is OS-thread mutex wakeup vs Go's userspace M:N goroutine park/handoff).
 
 ---
 
@@ -102,9 +110,7 @@ All configurations passed byte-for-byte stdout verification against `go` on ever
 
 ---
 
-## 7. Open Performance Opportunities (Tracked in GitHub Performance Issue)
+## 7. Remaining Gaps & Future Opportunities
 
-1. **Cold `println` build (`llgo2 -O2` 951 ms vs `tinygo` 354 ms)**: Single-TU `runtime/c/llgo2_rt.c` takes ~407 ms to compile with `clang -O2` on an empty cache. Separating pure helper prototypes in `rt_core.h` from definitions so runtime subsystems compile in parallel without duplicate symbols can cut cold `println` to ~250–300 ms.
-2. **Binary `types2` export data (`http-json` warm `spec=68 ms`)**: `exportcache` currently stores body-stripped `.api.go` text stubs; replacing text stub re-parsing with compact binary `types2` export data (like `go` `.a` / `llgo` `frontcache`) can push `http-json` warm builds from ~197 ms to **< 120 ms** (faster than `go 1.27.4`).
-3. **Incremental `reach.Analyze` (`http-json` warm `reach=25 ms`)**: Persisting per-package call-graph summaries so unchanged dependency packages skip HIR body walking during warm builds can recover another ~15–20 ms.
-4. **Full-suite `backend/llvm` test time**: Already dropped **-20.5%** (`91.8 s → 73.0 s`) from this wave's build-pipeline optimizations.
+1. **Warm `json-struct` build (`llgo2-Oz` 129 ms / `-O2` 147 ms vs `go` 107 ms)**: Static `encoding/json` specialization re-lowers specialized marshal/unmarshal functions into the entry package on edits; caching specialized IR sub-units can push warm `json-struct` below `go`.
+2. **High-contention mutex park/unpark (`issue79186.go`: `llgo2 -O2` 2.77 s vs `go` 0.82 s)**: Under 256-goroutine `RWMutex` contention on `GOMAXPROCS=2`, Go's M:N scheduler performs userspace goroutine handoff whereas `llgo2`'s `sync.Mutex` / `RWMutex` falls back to OS futex sleep/wake on pthread workers. Cooperative coroutine-aware semaphore parking for non-blocking lock waits can close the remaining gap without adding `morestack`.

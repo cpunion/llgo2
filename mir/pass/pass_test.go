@@ -323,3 +323,75 @@ func TestProveSIMDSliceHeadroomBCE(t *testing.T) {
 		}
 	}
 }
+
+func TestPromoteNonEscapingLoopCellPtrs(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	types := []hir.TypeDesc{
+		{},                                      // 0
+		{Kind: hir.TypeInt, Size: 8, Align: 8},  // 1: int
+		{Kind: hir.TypePointer, Elem: 1, Size: 8, Align: 8}, // 2: *int
+	}
+
+	buildLoopCellFn := func(name string, escapeInLoop bool) (*mir.Func, mir.ValueID, mir.ValueID) {
+		fn := mir.NewFunc(name, spec)
+		slotPtr := fn.Emit(0, mir.OpAlloc, 2, 0, "g.cellp", 0, 1, 0)
+		initCell := fn.Emit(0, mir.OpHeapAlloc, 1, 8, "g", mir.FlagEscapes, 1, slotPtr)
+		stInit := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 1, slotPtr, initCell, initCell)
+		prevSlot := fn.Emit(0, mir.OpAlloc, 2, 0, "prev", 0, 1, stInit)
+		hdr := fn.NewBlock("for.hdr")
+		body := fn.NewBlock("for.body")
+		exit := fn.NewBlock("for.exit")
+		fn.SetJump(0, hdr)
+
+		memPhi := fn.Emit(hdr, mir.OpPhi, 0, 0, "mem", mir.FlagIsMem, 2, prevSlot, prevSlot)
+		c0 := fn.Emit(hdr, mir.OpConstInt, 1, 0, "", 0, 2)
+		cond := fn.Emit(hdr, mir.OpCmpEq, 1, 0, "", 0, 2, c0, c0)
+		fn.SetBranch(hdr, cond, body, exit)
+
+		cell := fn.Emit(body, mir.OpHeapAlloc, 1, 8, "g", mir.FlagEscapes, 3, memPhi)
+		stCell := fn.Emit(body, mir.OpStore, 0, 0, "", 0, 3, slotPtr, cell, cell)
+		ldPtr := fn.Emit(body, mir.OpLoad, 2, 0, "", 0, 4, slotPtr, stCell)
+		var backMem mir.ValueID
+		if escapeInLoop {
+			// Saving &g into another local slot inside a loop must NOT promote!
+			backMem = fn.Emit(body, mir.OpStore, 0, 0, "", 0, 5, prevSlot, ldPtr, stCell)
+		} else {
+			backMem = fn.Emit(body, mir.OpCall, 1, 0, "pkg.readOnly", 0, 5, ldPtr, stCell)
+		}
+		fn.Args[fn.Values[memPhi].ArgOff+1] = backMem
+		fn.SetJump(body, hdr)
+		fn.SetReturn(exit, mir.NoValue, memPhi)
+		return fn, initCell, cell
+	}
+
+	opts := DefaultOptions(2)
+	opts.NoEscapeParamMask = func(sym string) uint64 {
+		if sym == "pkg.readOnly" {
+			return 1 << 0
+		}
+		return 0
+	}
+
+	// Non-escaping loop cell MUST promote initCell to OpAlloc and eliminate loop cell.
+	fnOK, initOK, cellOK := buildLoopCellFn("loop.noesc", false)
+	var statsOK Stats
+	if err := RunFunc(fnOK, types, opts, &statsOK); err != nil {
+		t.Fatalf("RunFunc(noesc) failed: %v", err)
+	}
+	if fnOK.Values[initOK].Op != mir.OpAlloc {
+		t.Fatalf("expected non-escaping loop initCell promoted to OpAlloc, got %v", fnOK.Values[initOK].Op)
+	}
+	if fnOK.Values[cellOK].Op == mir.OpHeapAlloc {
+		t.Fatalf("expected redundant loop cell OpHeapAlloc to be eliminated")
+	}
+
+	// Loop-aliasing cell (prev = &g) MUST remain OpHeapAlloc!
+	fnEsc, initEsc, cellEsc := buildLoopCellFn("loop.esc", true)
+	var statsEsc Stats
+	if err := RunFunc(fnEsc, types, opts, &statsEsc); err != nil {
+		t.Fatalf("RunFunc(esc) failed: %v", err)
+	}
+	if fnEsc.Values[initEsc].Op != mir.OpHeapAlloc || fnEsc.Values[cellEsc].Op != mir.OpHeapAlloc {
+		t.Fatalf("escaping loop cell must NOT be promoted: init=%v cell=%v", fnEsc.Values[initEsc].Op, fnEsc.Values[cellEsc].Op)
+	}
+}

@@ -171,7 +171,11 @@ func isExprPure(r *hir.Reader, e *hir.Expr, visited map[hir.FuncID]bool) bool {
 func isKnownAllocPureFunc(sym string) bool {
 	if strings.HasPrefix(sym, "__llgo2_alloc") ||
 		strings.HasPrefix(sym, "__llgo2_slice_") ||
-		strings.HasPrefix(sym, "__llgo2_map_") ||
+		strings.HasPrefix(sym, "runtime.makemap") ||
+		strings.HasPrefix(sym, "runtime.mapaccess") ||
+		strings.HasPrefix(sym, "runtime.mapassign") ||
+		strings.HasPrefix(sym, "runtime.mapdelete") ||
+		strings.HasPrefix(sym, "runtime.mapclear") ||
 		strings.HasPrefix(sym, "__llgo2_str_") ||
 		strings.HasPrefix(sym, "__llgo2_make_") {
 		return true

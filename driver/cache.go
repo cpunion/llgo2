@@ -39,7 +39,7 @@ func NewCache(dir string) (*Cache, error) {
 // native companion files, and dependency ActionIDs.
 func ComputeActionID(pf *PackageFiles, targetFP string, opt backend.OptLevel, depIDs map[string]string, nativeBytes map[string][]byte) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "v=llgo2-m22-eh58\npkg=%s\ntarget=%s\ngover=%s\nopt=%d\n", pf.ImportPath, targetFP, pf.GoVersion, opt)
+	fmt.Fprintf(h, "v=llgo2-m22-eh68\npkg=%s\ntarget=%s\ngover=%s\nopt=%d\n", pf.ImportPath, targetFP, pf.GoVersion, opt)
 	if len(pf.Sources) == 0 && len(pf.GoDigests) > 0 {
 		for _, d := range pf.GoDigests {
 			fmt.Fprintf(h, "src:%s=%s\n", d.Name, d.Sha8)

@@ -21,8 +21,7 @@ typedef struct llgo2_gc_hdr {
     uint32_t             mprof_bucket; // 0 = unsampled, 1..N = 1-based MemProfile bucket ID
     uint8_t              marked;
     uint8_t              from_slab;
-    uint8_t              is_map;
-    uint8_t              _pad[5]; // Total 48 bytes (16-byte aligned payload for SIMD vectors)
+    uint8_t              _pad[6]; // Total 48 bytes (16-byte aligned payload for SIMD vectors)
 } llgo2_gc_hdr;
 
 typedef struct llgo2_gc_global {
@@ -358,7 +357,6 @@ void* __llgo2_alloc_gc(int64_t size, int64_t ptrdata, uint64_t bitmap) {
     hdr->mprof_bucket = 0;
     hdr->marked = 0;
     hdr->from_slab = from_slab;
-    hdr->is_map = 0;
     int64_t* rate_ptr = g_mprof_rate_ptr;
     if (__builtin_expect(rate_ptr != NULL && !tls_in_mprof && !g_gc_in_progress, 1)) {
         int64_t rate = __atomic_load_n(rate_ptr, __ATOMIC_RELAXED);
@@ -375,39 +373,6 @@ void* __llgo2_alloc_gc(int64_t size, int64_t ptrdata, uint64_t bitmap) {
             }
         }
     }
-    llgo2_tls_gc_bucket* b = gc_get_tls_bucket();
-    if (__builtin_expect(g_multi_core, 0)) {
-        llgo2_fast_lock(&b->mu);
-        hdr->next = b->head;
-        b->head = hdr;
-        if (!b->tail) b->tail = hdr;
-        b->count++;
-        llgo2_fast_unlock(&b->mu);
-    } else {
-        hdr->next = b->head;
-        b->head = hdr;
-        if (!b->tail) b->tail = hdr;
-        b->count++;
-    }
-    return (void*)(hdr + 1);
-}
-
-void* __llgo2_alloc_gc_map(int64_t size) {
-    if (size <= 0) size = 1;
-    llgo2_record_alloc((size_t)size);
-    llgo2_gc_hdr* hdr = (llgo2_gc_hdr*)calloc(1, sizeof(llgo2_gc_hdr) + (size_t)size);
-    if (!hdr) {
-        fprintf(stderr, "fatal error: out of memory allocating map (%lld bytes)\n", (long long)size);
-        abort();
-    }
-    hdr->size = size;
-    hdr->ptrdata = 0;
-    hdr->bitmap = 0;
-    hdr->slab_off = 0;
-    hdr->mprof_bucket = 0;
-    hdr->marked = 0;
-    hdr->from_slab = 0;
-    hdr->is_map = 1;
     llgo2_tls_gc_bucket* b = gc_get_tls_bucket();
     if (__builtin_expect(g_multi_core, 0)) {
         llgo2_fast_lock(&b->mu);
@@ -961,10 +926,7 @@ static size_t           g_gc_ready_cap_bytes = 0;
 static void gc_drain_worklist(gc_worklist* wl) {
     while (wl->len > 0) {
         llgo2_gc_hdr* h = wl->data[--wl->len];
-        if (h->is_map) {
-            void (*map_scan)(void*, void*, void (*)(void*, void*)) = llgo2_map_gc_scan;
-            if (map_scan) map_scan((void*)(h + 1), wl, (void (*)(void*, void*))gc_mark_ptr);
-        } else if (h->ptrdata > 0) {
+        if (h->ptrdata > 0) {
             gc_scan_region_exact(wl, (void*)(h + 1), h->ptrdata, h->bitmap);
         }
     }
@@ -1203,11 +1165,7 @@ void __llgo2_gc_collect(void) {
             if (!g_finalizers[i].active || g_finalizers[i].is_zero_arg) continue;
             llgo2_gc_hdr* fh = gc_find_hdr_sorted(&wl, (uintptr_t)g_finalizers[i].obj);
             if (fh && !fh->marked) {
-                if (fh->is_map) {
-                    void (*map_scan)(void*, void*, void (*)(void*, void*)) = llgo2_map_gc_scan;
-                    if (map_scan) map_scan((void*)(fh + 1), &wl, (void (*)(void*, void*))gc_mark_ptr);
-                    marked_any = true;
-                } else if (fh->ptrdata > 0) {
+                if (fh->ptrdata > 0) {
                     gc_scan_region_exact(&wl, (void*)(fh + 1), fh->ptrdata, fh->bitmap);
                     marked_any = true;
                 }
@@ -1370,13 +1328,9 @@ void __llgo2_gc_collect(void) {
     mach_port_deallocate(mach_task_self(), self_mt);
 #endif
 
-    // 5c. Return dead heap objects (and dead maps' internal buffers) & slabs to libc.
+    // 5c. Return dead heap objects & slabs to libc.
     while (dead_objs != NULL) {
         llgo2_gc_hdr* next = dead_objs->next;
-        if (dead_objs->is_map) {
-            void (*map_free)(void*) = llgo2_map_free_contents;
-            if (map_free) map_free((void*)(dead_objs + 1));
-        }
         free(dead_objs);
         dead_objs = next;
     }

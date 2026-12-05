@@ -135,108 +135,6 @@ void* __llgo2_reflect_resolve_off(void* base, int32_t off) {
     return (void*)((char*)base + off);
 }
 
-uintptr_t __llgo2_type_hash(const void* t_ptr, const void* p, uintptr_t seed) {
-    const llgo2_rtype* rt = (const llgo2_rtype*)t_ptr;
-    if (!rt || !p) return seed;
-    uint8_t k = rt->kind & 0x1Fu;
-    if (k == 20) { // Go abi.Interface (any or non-empty interface)
-        const llgo2_iface* iv = (const llgo2_iface*)p;
-        if (!iv->vtable) return seed ^ 0x9e3779b97f4a7c15ULL;
-        const llgo2_rtype* dyn = (const llgo2_rtype*)iv->vtable;
-        // For non-empty interfaces, iv->vtable is an abi.ITab ([Inter, Type, Hash, Fun...]).
-        // On 64-bit, offset 20..23 is zero padding so align==0 && (kind&0x1f)==0.
-        if ((dyn->kind & 0x1Fu) == 0 && dyn->align == 0) {
-            const llgo2_rtype* maybe = ((const llgo2_rtype* const*)iv->vtable)[1];
-            if (maybe && rtype_get_meta(maybe)) dyn = maybe;
-        }
-        uint64_t h = (uint64_t)seed ^ (uint64_t)dyn->hash32;
-        if ((dyn->tflag & (1u << 5)) != 0) {
-            // DirectIface (pointer/map/chan): hash pointer value directly.
-            uintptr_t pv = (uintptr_t)iv->data;
-            return __llgo2_type_hash(dyn, &pv, (uintptr_t)h);
-        }
-        return __llgo2_type_hash(dyn, iv->data, (uintptr_t)h);
-    }
-    static _Atomic uint64_t g_nan_hash_ctr = 0x517cc1b727220a95ULL;
-    if (k == 13) { // float32
-        float f = 0.0f;
-        memcpy(&f, p, 4);
-        if (f != f) {
-            uint64_t c = atomic_fetch_add_explicit(&g_nan_hash_ctr, 0x9e3779b97f4a7c15ULL, memory_order_relaxed);
-            return (uintptr_t)llgo2_wymix((uint64_t)seed ^ c, 0xe7037ed1a0b428dbULL);
-        }
-        if (f == 0.0f) f = 0.0f;
-        uint32_t bits = 0;
-        memcpy(&bits, &f, 4);
-        return (uintptr_t)llgo2_wymix((uint64_t)seed ^ (uint64_t)bits, 0xa0761d6478bd642fULL);
-    }
-    if (k == 14) { // float64
-        double d = 0.0;
-        memcpy(&d, p, 8);
-        if (d != d) {
-            uint64_t c = atomic_fetch_add_explicit(&g_nan_hash_ctr, 0x9e3779b97f4a7c15ULL, memory_order_relaxed);
-            return (uintptr_t)llgo2_wymix((uint64_t)seed ^ c, 0xe7037ed1a0b428dbULL);
-        }
-        if (d == 0.0) d = 0.0;
-        uint64_t bits = 0;
-        memcpy(&bits, &d, 8);
-        return (uintptr_t)llgo2_wymix((uint64_t)seed ^ bits, 0xa0761d6478bd642fULL);
-    }
-    if (k == 15) { // complex64
-        float re = 0.0f, im = 0.0f;
-        memcpy(&re, p, 4);
-        memcpy(&im, (const char*)p + 4, 4);
-        uintptr_t h1 = __llgo2_type_hash(&(llgo2_rtype){.size = 4, .kind = 13}, &re, seed);
-        return __llgo2_type_hash(&(llgo2_rtype){.size = 4, .kind = 13}, &im, h1);
-    }
-    if (k == 16) { // complex128
-        double re = 0.0, im = 0.0;
-        memcpy(&re, p, 8);
-        memcpy(&im, (const char*)p + 8, 8);
-        uintptr_t h1 = __llgo2_type_hash(&(llgo2_rtype){.size = 8, .kind = 14}, &re, seed);
-        return __llgo2_type_hash(&(llgo2_rtype){.size = 8, .kind = 14}, &im, h1);
-    }
-    if (k == 17) { // array: { llgo2_rtype base; const llgo2_rtype* elem; const llgo2_rtype* slice; uintptr_t len; }
-        typedef struct { llgo2_rtype base; const llgo2_rtype* elem; const llgo2_rtype* slice; uintptr_t len; } llgo2_array_rtype;
-        const llgo2_array_rtype* at = (const llgo2_array_rtype*)rt;
-        if (at->elem && at->len > 0) {
-            uintptr_t h = seed;
-            for (uintptr_t i = 0; i < at->len; i++) {
-                h = __llgo2_type_hash((void*)at->elem, (const uint8_t*)p + i * (size_t)at->elem->size, h);
-            }
-            return h;
-        }
-        return seed;
-    }
-    if (k == 25) { // struct: { llgo2_rtype base; const uint8_t* pkg_path; const llgo2_sfield* fields; int64_t len; int64_t cap; }
-        typedef struct { const uint8_t* name; const llgo2_rtype* typ; uintptr_t offset; } llgo2_sfield_abi;
-        typedef struct { llgo2_rtype base; const uint8_t* pkg_path; const llgo2_sfield_abi* fields; int64_t len; int64_t cap; } llgo2_struct_rtype;
-        const llgo2_struct_rtype* st = (const llgo2_struct_rtype*)rt;
-        uintptr_t h = seed;
-        for (int64_t i = 0; i < st->len; i++) {
-            const llgo2_sfield_abi* f = &st->fields[i];
-            if (f->name && f->name[1] == 1 && f->name[2] == '_') continue;
-            if (f->typ) {
-                h = __llgo2_type_hash((void*)f->typ, (const uint8_t*)p + f->offset, h);
-            }
-        }
-        return h;
-    }
-    const uint8_t* bytes = (const uint8_t*)p;
-    int64_t len = rt->size;
-    if (k == 24) { // string
-        const llgo2_string* s = (const llgo2_string*)p;
-        bytes = (const uint8_t*)s->data;
-        len = s->len;
-    }
-    uint64_t h = (uint64_t)seed ^ 14695981039346656037ULL;
-    for (int64_t i = 0; i < len; i++) {
-        h ^= bytes[i];
-        h *= 1099511628211ULL;
-    }
-    return (uintptr_t)h;
-}
-
 bool __llgo2_type_equal(const void* t, const void* a, const void* b) {
     if (!t || !a || !b) return a == b;
     const llgo2_rtype* rt = (const llgo2_rtype*)t;
@@ -357,43 +255,18 @@ bool LLGO2_SWIFTCALL __llgo2_type_equal_rt_fv(void* LLGO2_SWIFTSELF fv, const vo
     return __llgo2_type_equal(rt, a, b);
 }
 
+// Weak Go-side typehash bridge overridden by runtime.llgo2GoTypeHash using
+// unmodified GOROOT internal/runtime/maps.MemHash{,32,64}/StrHash (hardware AES).
+// Keeps non-map binaries 100% dead-stripped while ensuring both maps and
+// hash/maphash.Comparable use identical stdlib hashing even before any makemap.
+uintptr_t __attribute__((weak)) __llgo2_go_type_hash(const void* t, const void* p, uintptr_t seed) {
+    (void)t;
+    (void)p;
+    return seed;
+}
+
 uintptr_t LLGO2_SWIFTCALL __llgo2_map_hasher_fv(void* LLGO2_SWIFTSELF fv, const void* key_ptr, uintptr_t seed) {
     void* key_rt = fv ? ((void* const*)fv)[1] : NULL;
-    return __llgo2_type_hash(key_rt, key_ptr, seed);
-}
-
-uint64_t __llgo2_iface_key_hash(const void* p) {
-    if (!p) return 0;
-    const llgo2_iface* iv = (const llgo2_iface*)p;
-    if (!iv->vtable) return 0x9e3779b97f4a7c15ULL;
-    const llgo2_rtype* dyn = (const llgo2_rtype*)iv->vtable;
-    if ((dyn->kind & 0x1Fu) == 0 && dyn->align == 0) {
-        const llgo2_rtype* maybe = ((const llgo2_rtype* const*)iv->vtable)[1];
-        if (maybe && rtype_get_meta(maybe)) dyn = maybe;
-    }
-    if (!dyn) return 0x9e3779b97f4a7c15ULL;
-    if (!dyn->eq_fv) {
-        const llgo2_rtype_meta* m = rtype_get_meta(dyn);
-        char msg[256];
-        if (m && m->name && m->name_len > 0) {
-            snprintf(msg, sizeof(msg), "runtime error: hash of unhashable type %.*s", (int)m->name_len, m->name);
-        } else {
-            snprintf(msg, sizeof(msg), "runtime error: hash of unhashable type");
-        }
-        panic_throw_runtime_error(msg);
-    }
-    uint64_t h = (uint64_t)dyn->hash32 ^ ((uint64_t)dyn->kind << 32) ^ ((uint64_t)dyn->size << 40);
-    if ((dyn->tflag & (1u << 5)) != 0) {
-        uintptr_t pv = (uintptr_t)iv->data;
-        return (uint64_t)__llgo2_type_hash(dyn, &pv, (uintptr_t)h);
-    }
-    return (uint64_t)__llgo2_type_hash(dyn, iv->data, (uintptr_t)h);
-}
-
-bool __llgo2_iface_key_eq(const void* a, const void* b) {
-    if (!a || !b) return a == b;
-    const llgo2_iface* ia = (const llgo2_iface*)a;
-    const llgo2_iface* ib = (const llgo2_iface*)b;
-    return __llgo2_iface_eq(ia->vtable, ia->data, ib->vtable, ib->data, 1, 1);
+    return __llgo2_go_type_hash(key_rt, key_ptr, seed);
 }
 

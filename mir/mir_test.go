@@ -102,3 +102,48 @@ func TestVerifyCatchesInvariantViolations(t *testing.T) {
 		t.Fatalf("expected Mem token verifier error, got: %v", err)
 	}
 }
+
+func TestDeadCodeNestedSwitchLabelVerifies(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := `package demo
+const debugLog = false
+func Check(n int) {
+	if !debugLog {
+		return
+	}
+	for i := 0; i < n; i++ {
+		switch i {
+		case 0:
+			_ = i
+		default:
+			_ = i + 1
+		}
+	}
+}
+`
+	cp, err := frontend.ParseAndCheck(frontend.Config{
+		PkgPath:   "example.com/demo",
+		GoVersion: "go1.26",
+		Target:    spec,
+	}, []frontend.SourceFile{{Name: "dead.go", Src: src}})
+	if err != nil {
+		t.Fatalf("ParseAndCheck failed: %v", err)
+	}
+	hirPkg := hir.Build(cp)
+	for i := range hirPkg.Funcs {
+		if hirPkg.Str(hirPkg.Funcs[i].Name) == "Check" {
+			fn, err := BuildFunc(hirPkg, &hirPkg.Funcs[i], hirPkg.Bodies[hirPkg.Funcs[i].ID], spec)
+			if err != nil {
+				t.Fatalf("BuildFunc failed: %v", err)
+			}
+			if err := Verify(fn); err != nil {
+				t.Fatalf("mir.Verify failed on dead-code nested switch label: %v\n%s", err, fn.Format())
+			}
+			return
+		}
+	}
+	t.Fatal("Check function not found")
+}

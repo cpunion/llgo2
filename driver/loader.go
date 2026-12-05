@@ -556,23 +556,41 @@ func (l *Loader) LoadGraph(entryRel string) ([]*PackageFiles, error) {
 		return nil, err
 	}
 	// If any GOROOT stdlib package is in the graph (e.g. math/bits which uses
-	// //go:linkname to runtime.divideError without importing "runtime"), ensure
-	// "runtime" is present in topological order before user code.
+	// //go:linkname to runtime.divideError without importing "runtime"), or any
+	// user package uses Go maps (implemented by unmodified GOROOT
+	// internal/runtime/maps via runtime.map* entrypoints), ensure "runtime" and
+	// its transitive dependencies are present before the entry package.
 	if l.GOROOT != "" && loaded["runtime"] == nil {
-		hasStd := false
+		needRuntime := false
 		for _, pf := range order {
 			if pf.IsStd {
-				hasStd = true
+				needRuntime = true
+				break
+			}
+			if pf.EnsureSources() == nil && sourcesUseMap(pf.Sources) {
+				needRuntime = true
 				break
 			}
 		}
-		if hasStd {
-			rtPkg := llgo2RuntimePackage(l.Target, l.stdGoVersion(), l.GOROOT)
-			loaded["runtime"] = rtPkg
-			order = append([]*PackageFiles{rtPkg}, order...)
+		if needRuntime && len(order) > 0 {
+			entry := order[len(order)-1]
+			order = order[:len(order)-1]
+			if err := visit("runtime"); err != nil {
+				return nil, err
+			}
+			order = append(order, entry)
 		}
 	}
 	return order, nil
+}
+
+func sourcesUseMap(sources []frontend.SourceFile) bool {
+	for _, sf := range sources {
+		if strings.Contains(sf.Src, "map[") || strings.Contains(sf.Src, "map ") || strings.Contains(sf.Src, "map\t") {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *Loader) resolveDir(impPath string) (dir string, isStd bool, err error) {
@@ -632,9 +650,6 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 	}
 	if impPath == "runtime/cgo" {
 		return llgo2RuntimeCgoPackage(l.stdGoVersion()), nil
-	}
-	if impPath == "internal/runtime/maps" {
-		return llgo2InternalRuntimeMapsPackage(l.stdGoVersion()), nil
 	}
 	if impPath == "plugin" && (l.Target.GOOS == "darwin" || l.Target.GOOS == "linux" || l.Target.GOOS == "freebsd") {
 		return llgo2PluginPackage(l.stdGoVersion()), nil

@@ -121,14 +121,39 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 		visitedSlot: make([]uint32, n),
 	}
 	var promotedBytes int64
-	// Multi-pass fixed-point over OpHeapAlloc so captured locals stored into a
-	// stack-promoted closure .env (promoted in pass 1) promote in pass 2.
 	initialEscapes := make([]bool, n)
 	for i := range fn.Values {
 		if fn.Values[i].Op == mir.OpHeapAlloc && (fn.Values[i].Flags&(mir.FlagInLoop|mir.FlagEscapes)) != 0 {
 			initialEscapes[i] = true
 		}
 	}
+
+	// Promote non-escaping Go 1.22 per-iteration loop variable cells (.cellp):
+	// When a loop-declared local variable's address is taken (e.g., passing &g
+	// to a non-escaping pointer-receiver method inside a loop), mir/builder
+	// emits a block-0 slotPtr ("name.cellp") + initCell + per-iteration cell
+	// OpHeapAllocs with FlagEscapes. If NO loaded cell pointer escapes even
+	// conservatively with inLoop=true (never stored into another local, closure,
+	// heap, phi, or escaping callee), no pointer can outlive or alias across
+	// iterations, so all cells collapse into a single stack OpAlloc (0 allocs!).
+	if promoteNonEscapingLoopCellPtrs(fn, types, uses, valBlock, returned, &es, noEscapeMask, initialEscapes, &promotedBytes, stats) {
+		// Rebuild use lists since dead loop cell OpHeapAllocs were removed.
+		for i := range uses {
+			uses[i] = uses[i][:0]
+		}
+		for bi := range fn.Blocks {
+			for _, vid := range fn.Blocks[bi].Values {
+				for _, a := range fn.ValueArgs(vid) {
+					if int(a) < n {
+						uses[a] = append(uses[a], vid)
+					}
+				}
+			}
+		}
+	}
+
+	// Multi-pass fixed-point over OpHeapAlloc so captured locals stored into a
+	// stack-promoted closure .env (promoted in pass 1) promote in pass 2.
 	for pass := 0; pass < 3; pass++ {
 		passPromoted := 0
 		for i := range fn.Values {
@@ -574,6 +599,238 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 	return false
 }
 
+// promoteNonEscapingLoopCellPtrs collapses non-escaping Go 1.22 loop-variable
+// indirect cell pointers (name.cellp -> initCell / per-iteration cell) into a
+// single block-0 stack OpAlloc whenever every loaded cell pointer is proven not
+// to escape (checked with inLoop=true so cross-iteration aliasing is impossible).
+func promoteNonEscapingLoopCellPtrs(
+	fn *mir.Func,
+	types []hir.TypeDesc,
+	uses [][]mir.ValueID,
+	valBlock []int,
+	returned []bool,
+	es *escapeScratch,
+	noEscapeMask func(sym string) uint64,
+	initialEscapes []bool,
+	promotedBytes *int64,
+	stats *Stats,
+) bool {
+	n := len(fn.Values)
+	var dataSub map[mir.ValueID]mir.ValueID
+	var memSub map[mir.ValueID]mir.ValueID
+	var deadCells map[mir.ValueID]bool
+
+	for i := range fn.Values {
+		sv := &fn.Values[i]
+		if sv.Op != mir.OpAlloc || valBlock[i] != 0 || !strings.HasSuffix(sv.AuxSym, ".cellp") {
+			continue
+		}
+		slotPtr := mir.ValueID(i)
+		if returned[slotPtr] {
+			continue
+		}
+		var cells []mir.ValueID
+		var loads []mir.ValueID
+		initCell := mir.NoValue
+		valid := true
+		for _, u := range uses[slotPtr] {
+			uv := &fn.Values[u]
+			args := fn.ValueArgs(u)
+			dataEnd := len(args)
+			if uv.Op.RequiresMem() && dataEnd > 0 && args[dataEnd-1] == slotPtr {
+				dataEnd--
+			}
+			usedAsData := false
+			for k := 0; k < dataEnd; k++ {
+				if args[k] == slotPtr {
+					usedAsData = true
+					break
+				}
+			}
+			if !usedAsData {
+				continue
+			}
+			if uv.Op == mir.OpLoad && dataEnd >= 1 && args[0] == slotPtr {
+				loads = append(loads, u)
+				continue
+			}
+			if uv.Op == mir.OpStore && dataEnd >= 2 && args[0] == slotPtr && args[1] != slotPtr {
+				cell := args[1]
+				if int(cell) >= n || fn.Values[cell].Op != mir.OpHeapAlloc {
+					valid = false
+					break
+				}
+				cells = append(cells, cell)
+				if valBlock[cell] == 0 {
+					if initCell != mir.NoValue && initCell != cell {
+						valid = false
+						break
+					}
+					initCell = cell
+				}
+				continue
+			}
+			valid = false
+			break
+		}
+		if !valid || initCell == mir.NoValue || len(cells) == 0 {
+			continue
+		}
+
+		// Verify size budget on initCell.
+		iv := &fn.Values[initCell]
+		allocSz := iv.AuxInt
+		if allocSz <= 0 && int(iv.Type) < len(types) && iv.Type != 0 {
+			allocSz = types[iv.Type].Size
+		}
+		if allocSz > maxStackPromoteBytes || *promotedBytes+allocSz > maxFuncStackBudget {
+			continue
+		}
+
+		// Verify each cell OpHeapAlloc is ONLY used by OpStore(slotPtr, cell) or
+		// OpStore(cell, copyVal) and never escapes directly.
+		for _, c := range cells {
+			if returned[c] {
+				valid = false
+				break
+			}
+			cargs := fn.ValueArgs(c)
+			if len(cargs) != 1 {
+				valid = false
+				break
+			}
+			for _, u := range uses[c] {
+				uv := &fn.Values[u]
+				uargs := fn.ValueArgs(u)
+				dataEnd := len(uargs)
+				if uv.Op.RequiresMem() && dataEnd > 0 && uargs[dataEnd-1] == c {
+					dataEnd--
+				}
+				usedAsData := false
+				for k := 0; k < dataEnd; k++ {
+					if uargs[k] == c {
+						usedAsData = true
+						break
+					}
+				}
+				if !usedAsData {
+					continue
+				}
+				if uv.Op == mir.OpStore && dataEnd >= 2 {
+					if (uargs[0] == slotPtr && uargs[1] == c) || (uargs[0] == c && uargs[1] != c) {
+						continue
+					}
+				}
+				valid = false
+				break
+			}
+			if !valid {
+				break
+			}
+		}
+		if !valid {
+			continue
+		}
+
+		// Check every OpLoad(slotPtr) with inLoop=true so no loaded cell pointer
+		// can escape or be saved into another local/phi/closure across iterations.
+		for _, ld := range loads {
+			if es.valueEscapes(fn, types, ld, uses, returned, true, noEscapeMask) {
+				valid = false
+				break
+			}
+		}
+		if !valid {
+			continue
+		}
+
+		// Safe! Promote initCell to stack OpAlloc and collapse all loop cells to initCell.
+		iv.Op = mir.OpAlloc
+		iv.Flags &^= mir.FlagEscapes
+		iv.Flags |= mir.FlagNonNil
+		initialEscapes[initCell] = false
+		*promotedBytes += allocSz
+		stats.StackPromoted++
+
+		for _, c := range cells {
+			if c == initCell {
+				continue
+			}
+			if dataSub == nil {
+				dataSub = make(map[mir.ValueID]mir.ValueID)
+				memSub = make(map[mir.ValueID]mir.ValueID)
+				deadCells = make(map[mir.ValueID]bool)
+			}
+			dataSub[c] = initCell
+			memSub[c] = fn.ValueArgs(c)[0]
+			deadCells[c] = true
+			initialEscapes[c] = false
+			stats.StackPromoted++
+		}
+	}
+
+	if len(deadCells) == 0 {
+		return false
+	}
+
+	resolveMem := func(id mir.ValueID) mir.ValueID {
+		for {
+			next, ok := memSub[id]
+			if !ok {
+				return id
+			}
+			id = next
+		}
+	}
+
+	// Rewrite all references to collapsed loop cells and strip dead cells from blocks.
+	for bi := range fn.Blocks {
+		b := &fn.Blocks[bi]
+		kept := b.Values[:0]
+		for _, vid := range b.Values {
+			if deadCells[vid] {
+				v := &fn.Values[vid]
+				v.Op = mir.OpConstInt
+				v.AuxInt = 0
+				v.ArgLen = 0
+				v.Flags = 0
+				continue
+			}
+			v := &fn.Values[vid]
+			args := fn.ValueArgs(vid)
+			if v.Op == mir.OpPhi && (v.Flags&mir.FlagIsMem) != 0 {
+				for k := range args {
+					if _, dead := memSub[args[k]]; dead {
+						args[k] = resolveMem(args[k])
+					}
+				}
+			} else {
+				dataEnd := len(args)
+				if v.Op.RequiresMem() && dataEnd > 0 {
+					last := dataEnd - 1
+					if _, dead := memSub[args[last]]; dead {
+						args[last] = resolveMem(args[last])
+					}
+					dataEnd--
+				}
+				for k := 0; k < dataEnd; k++ {
+					if repl, ok := dataSub[args[k]]; ok {
+						args[k] = repl
+					}
+				}
+			}
+			kept = append(kept, vid)
+		}
+		b.Values = kept
+		if b.TermMem != mir.NoValue {
+			if _, dead := memSub[b.TermMem]; dead {
+				b.TermMem = resolveMem(b.TermMem)
+			}
+		}
+	}
+	return true
+}
+
 // builtinNoEscapeParamMask returns a bitmask (bit k = 1 iff parameter k is
 // guaranteed not to be retained past return) for well-known stdlib/runtime calls.
 func builtinNoEscapeParamMask(sym string) uint64 {
@@ -598,6 +855,7 @@ func builtinNoEscapeParamMask(sym string) uint64 {
 		return ^uint64(0)
 	case "strlen", "strnlen", "strcmp", "strncmp", "memcmp", "memchr", "memcpy", "memmove", "memset",
 		"__llgo2_memclr", "__llgo2_memmove", "__llgo2_memequal",
+		"internal/abi.NoEscape",
 		"reflect.mapaccess", "reflect.mapaccess_faststr",
 		"reflect.mapdelete", "reflect.mapdelete_faststr",
 		"reflect.mapassign0", "reflect.mapassign_faststr0",

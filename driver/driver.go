@@ -115,6 +115,52 @@ func CompilePackage(req CompileRequest) (*backend.Result, error) {
 // BuildExecutable compiles a single package and links it into an executable.
 func BuildExecutable(req CompileRequest) (*backend.Result, error) {
 	req.Opts.EmitObject = true
+	if sourcesUseMap(req.Sources) && runtime.GOROOT() != "" {
+		// Go maps are backed by unmodified GOROOT internal/runtime/maps via runtime.
+		tmpMod, err := os.MkdirTemp("", "llgo2-single-*")
+		if err != nil {
+			return nil, err
+		}
+		defer os.RemoveAll(tmpMod)
+		goVer := req.GoVersion
+		if goVer == "" {
+			goVer = "go1.26"
+		}
+		goModVer := strings.TrimPrefix(goVer, "go")
+		if err := os.WriteFile(filepath.Join(tmpMod, "go.mod"), []byte("module "+req.PkgPath+"\n\ngo "+goModVer+"\n"), 0o644); err != nil {
+			return nil, err
+		}
+		for i, sf := range req.Sources {
+			name := filepath.Base(sf.Name)
+			if name == "" || !strings.HasSuffix(name, ".go") {
+				name = fmt.Sprintf("src_%d.go", i)
+			}
+			if err := os.WriteFile(filepath.Join(tmpMod, name), []byte(sf.Src), 0o644); err != nil {
+				return nil, err
+			}
+		}
+		cacheDir := ""
+		if userCache, cerr := os.UserCacheDir(); cerr == nil {
+			cacheDir = filepath.Join(userCache, "llgo2", "build-cache")
+		}
+		if _, err := BuildModule(BuildModuleRequest{
+			ModuleDir:       tmpMod,
+			EntryPkg:        ".",
+			GOROOT:          runtime.GOROOT(),
+			Target:          req.Target,
+			Backend:         req.Backend,
+			Opts:            req.Opts,
+			CacheDir:        cacheDir,
+			RuntimeC:        req.RuntimeC,
+			OutputPath:      req.OutputPath,
+			ExtraLibs:       req.ExtraLibs,
+			StringOverrides: req.StringOverrides,
+			FieldTrackSym:   req.FieldTrackSym,
+		}); err != nil {
+			return nil, err
+		}
+		return &backend.Result{}, nil
+	}
 	res, err := CompilePackage(req)
 	if err != nil {
 		return nil, err
@@ -463,6 +509,23 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			for _, sel := range hirCP.Info.Selections {
 				if sel != nil && sel.Obj() != nil && sel.Obj().Pkg() != nil && sel.Obj().Pkg().Path() != "" {
 					needDeps[sel.Obj().Pkg().Path()] = true
+				}
+			}
+		}
+		// Include packages in astSnap (transitive generic deps) and their callees
+		// so monomorphized generic bodies resolve //go:linkname targets from depHIRSnap.
+		for p, acp := range astSnap {
+			needDeps[p] = true
+			if acp != nil && acp.Info != nil {
+				for _, obj := range acp.Info.Uses {
+					if obj != nil && obj.Pkg() != nil && obj.Pkg().Path() != "" {
+						needDeps[obj.Pkg().Path()] = true
+					}
+				}
+				for _, sel := range acp.Info.Selections {
+					if sel != nil && sel.Obj() != nil && sel.Obj().Pkg() != nil && sel.Obj().Pkg().Path() != "" {
+						needDeps[sel.Obj().Pkg().Path()] = true
+					}
 				}
 			}
 		}

@@ -712,8 +712,6 @@ LLGO2_RT_EXT bool sema_try_help_coro(void);
 LLGO2_RT_EXT int64_t llgo2_walk_fp_pairs(uintptr_t fp, uintptr_t stack_lo, uintptr_t stack_hi, uintptr_t* pcs, uintptr_t* fps, int64_t cap);
 
 // Weak cross-unit hooks so small programs don't pull optional subsystems from rt.a.
-LLGO2_RT_WEAK_EXT void llgo2_map_gc_scan(void* raw_m, void* wl_ptr, void (*mark_fn)(void*, void*));
-LLGO2_RT_WEAK_EXT void llgo2_map_free_contents(void* raw_m);
 #ifdef LLGO2_RT_SINGLE_TU
 extern bool __llgo2_pcln_contains_pc(uintptr_t raw_pc);
 #else

@@ -76,3 +76,47 @@ TEXT ·extrAndPair(SB), 0, $0-24
 		t.Fatalf("expected >=5 stores to %%reg_R3 (1 init + 4 .W writebacks), got %d:\n%s", r3Stores, ir)
 	}
 }
+
+func TestARM64VLD1RegPostInc(t *testing.T) {
+	src := `
+TEXT ·vld1RegPost(SB), 0, $0-16
+	MOVD p+0(FP), R0
+	MOVD off+8(FP), R10
+	VLD1.P (R0)(R10), [V2.B16]
+	VLD1 (R0), [V3.B16]
+	RET
+`
+	f, err := Parse(ArchARM64, src)
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	ir, err := Translate(f, Options{
+		TargetTriple: "arm64-apple-darwin",
+		ResolveSym:   func(sym string) string { return "test." + strings.TrimPrefix(sym, "·") },
+		Sigs: map[string]FuncSig{
+			"test.vld1RegPost": {
+				Name: "test.vld1RegPost",
+				Args: []LLVMType{Ptr, I64},
+				Ret:  Void,
+				Frame: FrameLayout{
+					Params: []FrameSlot{
+						{Offset: 0, Type: Ptr, Index: 0},
+						{Offset: 8, Type: I64, Index: 1},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Translate failed: %v", err)
+	}
+	// First load must happen BEFORE adding R10 to R0, and post-inc must add R10 (not +16).
+	loadIdx := strings.Index(ir, "load <16 x i8>")
+	addIdx := strings.Index(ir, "add i64")
+	if loadIdx < 0 || addIdx < 0 || loadIdx > addIdx {
+		t.Fatalf("expected first VLD1.P load before register post-increment add:\n%s", ir)
+	}
+	if strings.Contains(ir, ", 16\n") {
+		t.Fatalf("VLD1.P (R0)(R10) must post-increment by R10, not immediate 16:\n%s", ir)
+	}
+}

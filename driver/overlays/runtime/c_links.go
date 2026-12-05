@@ -18,45 +18,6 @@ func rtNumCPU() int64
 //go:linkname rtAlloc C.__llgo2_alloc_gc
 func rtAlloc(size, ptrdata int64, bitmap uint64) unsafe.Pointer
 
-//go:linkname rtMapLen C.__llgo2_map_len
-func rtMapLen(m unsafe.Pointer) int64
-
-//go:linkname rtMapMake C.__llgo2_map_make
-func rtMapMake(keyKind, valSize int64) unsafe.Pointer
-
-//go:linkname rtMapGetStr C.__llgo2_map_get_str
-func rtMapGetStr(m unsafe.Pointer, data *byte, length int64) unsafe.Pointer
-
-//go:linkname rtMapSetStr C.__llgo2_map_set_str
-func rtMapSetStr(m unsafe.Pointer, data *byte, length int64) unsafe.Pointer
-
-//go:linkname rtMapDelStr C.__llgo2_map_del_str
-func rtMapDelStr(m unsafe.Pointer, data *byte, length int64)
-
-//go:linkname rtMapGetInt C.__llgo2_map_get_int
-func rtMapGetInt(m unsafe.Pointer, key int64) unsafe.Pointer
-
-//go:linkname rtMapSetInt C.__llgo2_map_set_int
-func rtMapSetInt(m unsafe.Pointer, key int64) unsafe.Pointer
-
-//go:linkname rtMapDelInt C.__llgo2_map_del_int
-func rtMapDelInt(m unsafe.Pointer, key int64)
-
-//go:linkname rtMapClear C.__llgo2_map_clear
-func rtMapClear(m unsafe.Pointer)
-
-//go:linkname rtMapClone C.__llgo2_map_clone
-func rtMapClone(m unsafe.Pointer) unsafe.Pointer
-
-//go:linkname rtMapIterInit C.__llgo2_map_iter_init
-func rtMapIterInit(m unsafe.Pointer) unsafe.Pointer
-
-//go:linkname rtMapIterNextInt C.__llgo2_map_iter_next_int
-func rtMapIterNextInt(it, kOut, vOut unsafe.Pointer, valSize int64) bool
-
-//go:linkname rtMapIterNextStr C.__llgo2_map_iter_next_str
-func rtMapIterNextStr(it, kOut, vOut unsafe.Pointer, valSize int64) bool
-
 //go:linkname rtMemmove llvm.memmove
 func rtMemmove(dst, src unsafe.Pointer, size int64, isVolatile bool)
 
@@ -186,9 +147,6 @@ func rtReflectResolveOff(base unsafe.Pointer, off int32) unsafe.Pointer
 
 //go:linkname rtReflectcall C.__llgo2_reflectcall
 func rtReflectcall(stackArgsType, fn, stackArgs unsafe.Pointer, stackArgsSize, stackRetOffset, frameSize uint32, regArgs unsafe.Pointer)
-
-//go:linkname rtTypeHash C.__llgo2_type_hash
-func rtTypeHash(t, p unsafe.Pointer, seed uintptr) uintptr
 
 //go:linkname rtSchedDone C.__llgo2_sched_done
 func rtSchedDone() int32
@@ -336,9 +294,6 @@ func rtGCCycles() int64
 
 //go:linkname rtRaiseSigpipe C.__llgo2_raise_sigpipe
 func rtRaiseSigpipe()
-
-//go:linkname rtMapMakeRType C.__llgo2_map_make_rtype
-func rtMapMakeRType(keyRType unsafe.Pointer, valSize int64) unsafe.Pointer
 
 //go:linkname rtTypelinksCount C.__llgo2_typelinks_count
 func rtTypelinksCount() int64

@@ -710,20 +710,21 @@ func (c *arm64Ctx) lowerVec(op Op, postInc bool, ins Instr) (ok bool, terminated
 		if len(ins.Args) != 2 || ins.Args[0].Kind != OpMem || ins.Args[1].Kind != OpRegList || len(ins.Args[1].RegList) == 0 {
 			return true, false, fmt.Errorf("arm64 VLD1R expects mem, [Vd]: %q", ins.Raw)
 		}
-		addr, base, inc, err := c.addrI64(ins.Args[0].Mem, postInc)
+		mem := ins.Args[0].Mem
+		addr, _, _, err := c.addrI64(mem, postInc)
 		if err != nil {
 			return true, false, err
 		}
 		dstReg := ins.Args[1].RegList[0]
 		arr := strings.ToUpper(string(dstReg))
-		vecTy, elemTy, lanes := "<2 x i64>", "i64", 2
+		vecTy, elemTy, lanes, elemBytes := "<2 x i64>", "i64", 2, int64(8)
 		switch {
 		case strings.Contains(arr, ".S"):
-			vecTy, elemTy, lanes = "<4 x i32>", "i32", 4
+			vecTy, elemTy, lanes, elemBytes = "<4 x i32>", "i32", 4, 4
 		case strings.Contains(arr, ".H"):
-			vecTy, elemTy, lanes = "<8 x i16>", "i16", 8
+			vecTy, elemTy, lanes, elemBytes = "<8 x i16>", "i16", 8, 2
 		case strings.Contains(arr, ".B"):
-			vecTy, elemTy, lanes = "<16 x i8>", "i8", 16
+			vecTy, elemTy, lanes, elemBytes = "<16 x i8>", "i8", 16, 1
 		}
 		ptr := c.newTmp()
 		fmt.Fprintf(c.b, "  %%%s = inttoptr i64 %s to ptr\n", ptr, addr)
@@ -743,7 +744,7 @@ func (c *arm64Ctx) lowerVec(op Op, postInc bool, ins Instr) (ok bool, terminated
 			return true, false, err
 		}
 		if postInc {
-			if err := c.updatePostInc(base, inc); err != nil {
+			if err := c.updatePostIncMem(mem, elemBytes); err != nil {
 				return true, false, err
 			}
 		}
@@ -1053,7 +1054,7 @@ func (c *arm64Ctx) lowerVec(op Op, postInc bool, ins Instr) (ok bool, terminated
 				return true, false, fmt.Errorf("arm64 VLD1 expects mem, lane or [v,...]: %q", ins.Raw)
 			}
 			mem := ins.Args[0].Mem
-			addr, base, inc, err := c.addrI64(mem, postInc)
+			addr, _, _, err := c.addrI64(mem, postInc)
 			if err != nil {
 				return true, false, err
 			}
@@ -1069,9 +1070,6 @@ func (c *arm64Ctx) lowerVec(op Op, postInc bool, ins Instr) (ok bool, terminated
 				width = 4
 			case 'H':
 				width = 2
-			}
-			if postInc && inc == 0 {
-				inc = width
 			}
 			pt := c.newTmp()
 			fmt.Fprintf(c.b, "  %%%s = inttoptr i64 %s to ptr\n", pt, addr)
@@ -1122,14 +1120,14 @@ func (c *arm64Ctx) lowerVec(op Op, postInc bool, ins Instr) (ok bool, terminated
 				}
 			}
 			if postInc {
-				if err := c.updatePostInc(base, inc); err != nil {
+				if err := c.updatePostIncMem(mem, width); err != nil {
 					return true, false, err
 				}
 			}
 			return true, false, nil
 		}
 
-		// VLD1.P (R0), [V1.B16, V2.B16] (or 4-reg form for D2 lists)
+		// VLD1.P (R0), [V1.B16, V2.B16] or VLD1.P (R0)(R10), [V2.B16]
 		if len(ins.Args) != 2 || ins.Args[0].Kind != OpMem || ins.Args[1].Kind != OpRegList {
 			return true, false, fmt.Errorf("arm64 VLD1 expects mem, lane or [v,...]: %q", ins.Raw)
 		}
@@ -1137,7 +1135,7 @@ func (c *arm64Ctx) lowerVec(op Op, postInc bool, ins Instr) (ok bool, terminated
 			return true, false, fmt.Errorf("arm64 VLD1 unsupported reglist len=%d: %q", n, ins.Raw)
 		}
 		mem := ins.Args[0].Mem
-		addr, base, inc, err := c.addrI64(mem, postInc)
+		addr, _, _, err := c.addrI64(mem, postInc)
 		if err != nil {
 			return true, false, err
 		}
@@ -1148,10 +1146,7 @@ func (c *arm64Ctx) lowerVec(op Op, postInc bool, ins Instr) (ok bool, terminated
 				regBytes = 8
 			}
 		}
-		// Plan9 VLD1.P increments by loaded size even when mem.Off == 0.
-		if postInc && inc == 0 {
-			inc = regBytes * int64(len(ins.Args[1].RegList))
-		}
+		defaultInc := regBytes * int64(len(ins.Args[1].RegList))
 
 		for i, r := range ins.Args[1].RegList {
 			ai := addr
@@ -1181,7 +1176,7 @@ func (c *arm64Ctx) lowerVec(op Op, postInc bool, ins Instr) (ok bool, terminated
 			}
 		}
 		if postInc {
-			if err := c.updatePostInc(base, inc); err != nil {
+			if err := c.updatePostIncMem(mem, defaultInc); err != nil {
 				return true, false, err
 			}
 		}
@@ -1196,7 +1191,7 @@ func (c *arm64Ctx) lowerVec(op Op, postInc bool, ins Instr) (ok bool, terminated
 			return true, false, fmt.Errorf("arm64 VST1 unsupported reglist len=%d: %q", n, ins.Raw)
 		}
 		mem := ins.Args[1].Mem
-		addr, base, inc, err := c.addrI64(mem, postInc)
+		addr, _, _, err := c.addrI64(mem, postInc)
 		if err != nil {
 			return true, false, err
 		}
@@ -1207,9 +1202,7 @@ func (c *arm64Ctx) lowerVec(op Op, postInc bool, ins Instr) (ok bool, terminated
 				regBytes = 8
 			}
 		}
-		if postInc && inc == 0 {
-			inc = regBytes * int64(len(ins.Args[0].RegList))
-		}
+		defaultInc := regBytes * int64(len(ins.Args[0].RegList))
 		for i, r := range ins.Args[0].RegList {
 			ai := addr
 			if i != 0 {
@@ -1234,7 +1227,7 @@ func (c *arm64Ctx) lowerVec(op Op, postInc bool, ins Instr) (ok bool, terminated
 			}
 		}
 		if postInc {
-			if err := c.updatePostInc(base, inc); err != nil {
+			if err := c.updatePostIncMem(mem, defaultInc); err != nil {
 				return true, false, err
 			}
 		}

@@ -13,12 +13,17 @@ func (c *arm64Ctx) imm64(n int64) string {
 }
 
 // addrI64 computes an i64 address from a MemRef.
-// If postInc is true, mem.Off is treated as post-increment (address displacement is 0).
+// If postInc is true, mem.Off (or mem.Index for register post-increment like
+// VLD1.P (R0)(R10), [V2.B16]) is treated as post-increment and NOT added to the
+// effective address before memory access.
 func (c *arm64Ctx) addrI64(mem MemRef, postInc bool) (addr string, base Reg, inc int64, err error) {
 	base = mem.Base
 	baseVal, err := c.loadReg(base)
 	if err != nil {
 		return "", "", 0, err
+	}
+	if postInc && mem.Index != "" {
+		return baseVal, base, 0, nil
 	}
 	off := mem.Off
 	if postInc {
@@ -65,6 +70,27 @@ func (c *arm64Ctx) updatePostInc(base Reg, inc int64) error {
 	t := c.newTmp()
 	fmt.Fprintf(c.b, "  %%%s = add i64 %s, %s\n", t, baseVal, c.imm64(inc))
 	return c.storeReg(base, "%"+t)
+}
+
+func (c *arm64Ctx) updatePostIncMem(mem MemRef, defaultInc int64) error {
+	if mem.Index != "" {
+		baseVal, err := c.loadReg(mem.Base)
+		if err != nil {
+			return err
+		}
+		idxVal, err := c.loadReg(mem.Index)
+		if err != nil {
+			return err
+		}
+		t := c.newTmp()
+		fmt.Fprintf(c.b, "  %%%s = add i64 %s, %s\n", t, baseVal, idxVal)
+		return c.storeReg(mem.Base, "%"+t)
+	}
+	inc := mem.Off
+	if inc == 0 {
+		inc = defaultInc
+	}
+	return c.updatePostInc(mem.Base, inc)
 }
 
 func (c *arm64Ctx) loadMem(mem MemRef, bits int, postInc bool) (string, error) {

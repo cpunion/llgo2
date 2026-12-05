@@ -16,9 +16,6 @@ var runtimeOverlayFS embed.FS
 //go:embed overlays/runtime_cgo/*.go
 var runtimeCgoOverlayFS embed.FS
 
-//go:embed overlays/internal_runtime_maps/*.go
-var internalRuntimeMapsOverlayFS embed.FS
-
 //go:embed overlays/plugin/*.go
 var pluginOverlayFS embed.FS
 
@@ -68,7 +65,7 @@ const (
 		IsStd:      true,
 		GoVersion:  goVer,
 		Sources:    sources,
-		Imports:    nil,
+		Imports:    []string{"internal/abi", "internal/chacha8rand", "internal/runtime/atomic", "internal/runtime/maps"},
 	}
 }
 
@@ -87,23 +84,6 @@ func llgo2RuntimeCgoPackage(goVer string) *PackageFiles {
 			{Name: "<llgo2/runtime/cgo>/cgo.go", Src: string(data)},
 		},
 		Imports: []string{"sync"},
-	}
-}
-
-func llgo2InternalRuntimeMapsPackage(goVer string) *PackageFiles {
-	data, err := internalRuntimeMapsOverlayFS.ReadFile("overlays/internal_runtime_maps/maps.go")
-	if err != nil {
-		panic("driver: failed to read embedded internal/runtime/maps overlay: " + err.Error())
-	}
-	return &PackageFiles{
-		ImportPath: "internal/runtime/maps",
-		Dir:        "<llgo2/internal/runtime/maps>",
-		IsStd:      true,
-		GoVersion:  goVer,
-		Sources: []frontend.SourceFile{
-			{Name: "<llgo2/internal/runtime/maps>/maps.go", Src: string(data)},
-		},
-		Imports: []string{"internal/abi", "unsafe"},
 	}
 }
 

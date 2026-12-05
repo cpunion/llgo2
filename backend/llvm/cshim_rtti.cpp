@@ -626,10 +626,42 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
         } else if (isNamed && !isBasicNamed) {
             typePkgPath = extractTypePkgPath(cleanRawNamed);
         }
+        std::function<bool(uint32_t, int)> isRegularMemory = [&](uint32_t ctid, int depth) -> bool {
+            if (ctid == 0 || ctid >= ul.types.size() || depth > 64) return false;
+            const auto& ctd = ul.types[ctid];
+            switch (ctd.kind) {
+                case TypeBool:
+                case TypeInt: case TypeInt8: case TypeInt16: case TypeInt32: case TypeInt64:
+                case TypeUint: case TypeUint8: case TypeUint16: case TypeUint32: case TypeUint64:
+                case TypeUintptr:
+                case TypePointer: case TypeUnsafePtr: case TypeChan:
+                    return true;
+                case TypeArray:
+                    return ctd.length == 0 || isRegularMemory(ctd.elem, depth + 1);
+                case TypeStruct: {
+                    int64_t off = 0;
+                    for (const auto& f : ctd.fields) {
+                        std::string fpkg;
+                        if (splitQualName(f.name, fpkg) == "_") {
+                            return false;
+                        }
+                        if (f.offset != off) return false;
+                        if (!isRegularMemory(f.type, depth + 1)) return false;
+                        if (f.type == 0 || f.type >= ul.types.size()) return false;
+                        off += ul.types[f.type].size;
+                    }
+                    return off == ctd.size;
+                }
+                default:
+                    return false;
+            }
+        };
         bool hasUncommon = !typeMethods.empty() || !typePkgPath.empty();
+        bool regMem = isRegularMemory(tid, 0);
         uint8_t tflag = (hasUncommon ? (1u << 0) : 0u) |
                         (isNamed ? (1u << 2) : 0u) |
-                        (isDirectIface ? (1u << 5) : 0u); // TFlagUncommon | TFlagNamed | TFlagDirectIface
+                        (regMem ? (1u << 3) : 0u) |
+                        (isDirectIface ? (1u << 5) : 0u); // TFlagUncommon | TFlagNamed | TFlagRegularMemory | TFlagDirectIface
 
         // Build subtype LLVM layout so byte offsets match Go 1.27 internal/abi.*Type exactly
         // (with 48-byte abi.Type under ADR-08 Option 2 1-word *funcval).
@@ -1052,9 +1084,121 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
             llvm::Constant* elemRT = (etid > 0 && etid < ul.types.size())
                 ? buildRType(etid, "", 0, nullptr, 0, true)
                 : llvm::ConstantPointerNull::get(ptrTy);
+
+            // Compute exact Go 1.27 SwissTable group layout (GOEXPERIMENT=nomapsplitgroup:
+            // struct { ctrls uint64; slots [8]struct { key K_slot; elem V_slot } }).
+            uint64_t ptrSz = ul.ptr_size;
+            llvm::Type* kLL = (ktid > 0 && ktid < ul.types.size()) ? ul.toLLVMType(ktid) : nullptr;
+            llvm::Type* eLL = (etid > 0 && etid < ul.types.size()) ? ul.toLLVMType(etid) : nullptr;
+            uint64_t kSz = (kLL && kLL->isSized()) ? mod.getDataLayout().getTypeAllocSize(kLL) : 0;
+            uint64_t kAl = (kLL && kLL->isSized()) ? mod.getDataLayout().getABITypeAlign(kLL).value() : 1;
+            uint64_t kPtr = (ktid > 0 && ktid < ul.types.size()) ? static_cast<uint64_t>(ul.types[ktid].ptr_data) : 0;
+            uint64_t eSz = (eLL && eLL->isSized()) ? mod.getDataLayout().getTypeAllocSize(eLL) : 0;
+            uint64_t eAl = (eLL && eLL->isSized()) ? mod.getDataLayout().getABITypeAlign(eLL).value() : 1;
+            uint64_t ePtr = (etid > 0 && etid < ul.types.size()) ? static_cast<uint64_t>(ul.types[etid].ptr_data) : 0;
+            if (kAl == 0) kAl = 1;
+            if (eAl == 0) eAl = 1;
+
+            bool indirectKey = (kSz > 128);
+            bool indirectElem = (eSz > 128);
+            uint64_t ksSz = indirectKey ? ptrSz : kSz;
+            uint64_t ksAl = indirectKey ? ptrSz : kAl;
+            uint64_t ksPtr = indirectKey ? ptrSz : kPtr;
+            uint64_t esSz = indirectElem ? ptrSz : eSz;
+            uint64_t esAl = indirectElem ? ptrSz : eAl;
+            uint64_t esPtr = indirectElem ? ptrSz : ePtr;
+
+            auto alignUp64 = [](uint64_t v, uint64_t a) -> uint64_t {
+                return (a <= 1) ? v : ((v + a - 1) & ~(a - 1));
+            };
+            uint64_t elemOff = alignUp64(ksSz, esAl);
+            uint64_t slotAlign = std::max(ksAl, esAl);
+            uint64_t slotSize = alignUp64(elemOff + esSz, slotAlign);
+            uint64_t slotsOff = alignUp64(8, slotAlign);
+            uint64_t grpAlign = std::max<uint64_t>(8, slotAlign);
+            uint64_t grpSize = alignUp64(slotsOff + 8 * slotSize, grpAlign);
+            uint64_t grpPtrBytes = 0;
+            if (esPtr > 0) {
+                grpPtrBytes = slotsOff + 7 * slotSize + elemOff + esPtr;
+            } else if (ksPtr > 0) {
+                grpPtrBytes = slotsOff + 7 * slotSize + ksPtr;
+            }
+
+            // Emit compact *abi.Type descriptor for the SwissTable slot group
+            // (used by internal/runtime/maps.newarray / typedmemmove / typedmemclr).
+            // Use canonSym+".grp" when canonical so LinkOnceODR merges identical map
+            // types across packages without colliding on per-TU gvTag sequence numbers.
+            std::string grpSym = isCanonical ? (canonSym + ".grp") : ("__llgo2_mapgrp." + gvTag);
+            llvm::GlobalVariable* grpGV = mod.getGlobalVariable(grpSym);
+            if (!grpGV) {
+                auto* grpInit = llvm::ConstantStruct::get(ul.rtypeStructTy(), {
+                    llvm::ConstantInt::get(i64TyTop, grpSize),
+                    llvm::ConstantInt::get(i64TyTop, grpPtrBytes),
+                    llvm::ConstantInt::get(i32TyTop, static_cast<uint32_t>(hash64 ^ 0x67727031u)),
+                    llvm::ConstantInt::get(i8TyTop, 0),
+                    llvm::ConstantInt::get(i8TyTop, static_cast<uint8_t>(grpAlign > 255 ? 255 : grpAlign)),
+                    llvm::ConstantInt::get(i8TyTop, static_cast<uint8_t>(grpAlign > 255 ? 255 : grpAlign)),
+                    llvm::ConstantInt::get(i8TyTop, 25), // abi.Struct
+                    llvm::ConstantPointerNull::get(ptrTy),
+                    llvm::ConstantPointerNull::get(ptrTy),
+                    llvm::ConstantInt::get(i32TyTop, 0),
+                    llvm::ConstantInt::get(i32TyTop, 0),
+                });
+                grpGV = new llvm::GlobalVariable(
+                    mod, ul.rtypeStructTy(), true,
+                    isCanonical ? llvm::GlobalValue::LinkOnceODRLinkage : llvm::GlobalValue::InternalLinkage,
+                    grpInit, grpSym);
+            }
+
+            std::function<bool(uint32_t, int)> mapNeedKeyUpdate = [&](uint32_t ctid, int depth) -> bool {
+                if (ctid == 0 || ctid >= ul.types.size() || depth > 16) return false;
+                const auto& ctd = ul.types[ctid];
+                switch (ctd.kind) {
+                    case TypeFloat32: case TypeFloat64:
+                    case TypeComplex64: case TypeComplex128:
+                    case TypeString: case TypeInterface:
+                        return true;
+                    case TypeArray:
+                        return mapNeedKeyUpdate(ctd.elem, depth + 1);
+                    case TypeStruct:
+                        for (const auto& f : ctd.fields) {
+                            std::string fpkg;
+                            if (splitQualName(f.name, fpkg) == "_") continue;
+                            if (mapNeedKeyUpdate(f.type, depth + 1)) return true;
+                        }
+                        return false;
+                    default:
+                        return false;
+                }
+            };
+            std::function<bool(uint32_t, int)> mapHashMightPanic = [&](uint32_t ctid, int depth) -> bool {
+                if (ctid == 0 || ctid >= ul.types.size() || depth > 16) return false;
+                const auto& ctd = ul.types[ctid];
+                switch (ctd.kind) {
+                    case TypeInterface:
+                        return true;
+                    case TypeArray:
+                        return mapHashMightPanic(ctd.elem, depth + 1);
+                    case TypeStruct:
+                        for (const auto& f : ctd.fields) {
+                            std::string fpkg;
+                            if (splitQualName(f.name, fpkg) == "_") continue;
+                            if (mapHashMightPanic(f.type, depth + 1)) return true;
+                        }
+                        return false;
+                    default:
+                        return false;
+                }
+            };
+            uint32_t mapFlags = 0;
+            if (mapNeedKeyUpdate(ktid, 0)) mapFlags |= 1u;  // abi.MapNeedKeyUpdate
+            if (mapHashMightPanic(ktid, 0)) mapFlags |= 2u; // abi.MapHashMightPanic
+            if (indirectKey) mapFlags |= 4u;                // abi.MapIndirectKey
+            if (indirectElem) mapFlags |= 8u;               // abi.MapIndirectElem
+
             bodyVals.push_back(keyRT);
             bodyVals.push_back(elemRT);
-            bodyVals.push_back(llvm::ConstantPointerNull::get(ptrTy));
+            bodyVals.push_back(grpGV);
             auto* hashFVTy = llvm::StructType::get(sess->ctx, {ptrTy, ptrTy});
             auto* hashFV = new llvm::GlobalVariable(
                 mod, hashFVTy, true, llvm::GlobalValue::InternalLinkage,
@@ -1064,13 +1208,13 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
                 }),
                 "__llgo2_hash_fv." + gvTag);
             bodyVals.push_back(hashFV);
-            bodyVals.push_back(llvm::ConstantInt::get(i64TyTop, 0));
-            bodyVals.push_back(llvm::ConstantInt::get(i64TyTop, 0));
-            bodyVals.push_back(llvm::ConstantInt::get(i64TyTop, 0));
-            bodyVals.push_back(llvm::ConstantInt::get(i64TyTop, 0));
-            bodyVals.push_back(llvm::ConstantInt::get(i64TyTop, 0));
-            bodyVals.push_back(llvm::ConstantInt::get(i64TyTop, 0));
-            bodyVals.push_back(llvm::ConstantInt::get(i32TyTop, 0));
+            bodyVals.push_back(llvm::ConstantInt::get(i64TyTop, grpSize));
+            bodyVals.push_back(llvm::ConstantInt::get(i64TyTop, slotsOff));
+            bodyVals.push_back(llvm::ConstantInt::get(i64TyTop, slotSize));
+            bodyVals.push_back(llvm::ConstantInt::get(i64TyTop, slotsOff + elemOff));
+            bodyVals.push_back(llvm::ConstantInt::get(i64TyTop, slotSize));
+            bodyVals.push_back(llvm::ConstantInt::get(i64TyTop, elemOff));
+            bodyVals.push_back(llvm::ConstantInt::get(i32TyTop, mapFlags));
             bodyVals.push_back(llvm::ConstantInt::get(i32TyTop, 0));
         }
 

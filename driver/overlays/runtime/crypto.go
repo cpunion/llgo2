@@ -61,13 +61,3 @@ type efaceWord struct {
 	typ  unsafe.Pointer
 	data unsafe.Pointer
 }
-
-//go:linkname mapsClone maps.clone
-func mapsClone(m any) any {
-	ef := *(*efaceWord)(unsafe.Pointer(&m))
-	if ef.data == nil {
-		return m
-	}
-	out := efaceWord{typ: ef.typ, data: rtMapClone(ef.data)}
-	return *(*any)(unsafe.Pointer(&out))
-}

@@ -1,0 +1,60 @@
+//go:build llgo2
+
+package runtime
+
+import (
+	"internal/chacha8rand"
+	"internal/runtime/atomic"
+	"unsafe"
+)
+
+// Thread-safe runtime PRNG backed by unmodified GOROOT internal/chacha8rand
+// (NEON/AVX2 ChaCha8 assembly where available), lazily seeded on first call so
+// programs that never call runtime.rand dead-strip internal/chacha8rand cleanly.
+
+var (
+	randLock   atomic.Uint32
+	randInited bool
+	randState  chacha8rand.State
+)
+
+//go:linkname runtimeRand runtime.rand
+func runtimeRand() uint64 {
+	for !randLock.CompareAndSwap(0, 1) {
+		rtProcyield(1)
+	}
+	if !randInited {
+		var sec int64
+		var nsec int32
+		var mono int64
+		rtRealtimeNow(&sec, &nsec, &mono)
+		t := uint64(rtNanotime())
+		var seed [4]uint64
+		seed[0] = (uint64(sec) << 32) ^ uint64(uint32(nsec)) ^ 0x9e3779b97f4a7c15
+		seed[1] = t ^ uint64(mono) ^ 0xbf58476d1ce4e5b9
+		seed[2] = uint64(uintptr(unsafe.Pointer(&randState))) ^ 0x94d049bb133111eb
+		seed[3] = uint64(uintptr(unsafe.Pointer(&seed))) ^ (t * 0x517cc1b727220a95)
+		randState.Init64(seed)
+		randInited = true
+	}
+	v, ok := randState.Next()
+	if !ok {
+		randState.Refill()
+		v, _ = randState.Next()
+	}
+	randLock.Store(0)
+	return v
+}
+
+//go:linkname runtimeBootstrapRand runtime.bootstrapRand
+func runtimeBootstrapRand() uint64 { return runtimeRand() }
+
+//go:linkname runtimeRandn runtime.randn
+func runtimeRandn(n uint32) uint32 {
+	return uint32((uint64(uint32(runtimeRand())) * uint64(n)) >> 32)
+}
+
+//go:linkname runtimeFastrand64 runtime.fastrand64
+func runtimeFastrand64() uint64 {
+	return runtimeRand()
+}

@@ -125,6 +125,14 @@ func BuildFunc(pkg *hir.Package, fsum *hir.FuncSummary, body *hir.FuncBody, spec
 		retVal := mb.loadNamedResults(0)
 		fn.SetReturn(mb.curBlock, retVal, mb.curMem)
 	}
+	// Any pre-registered label block nested inside unreachable dead code (e.g.,
+	// a switch/loop after an unconditional return) was never lowered and has no
+	// terminator; mark it TermUnreachable so MIR verification succeeds.
+	for _, blk := range mb.labelBlocks {
+		if fn.Blocks[blk].Term == TermInvalid {
+			fn.Blocks[blk].Term = TermUnreachable
+		}
+	}
 	return fn, nil
 }
 
@@ -478,7 +486,7 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 			memPhi := mb.fn.Emit(hdrBlk, OpPhi, 0, 0, "mem", FlagIsMem, s.Line, entryMem, entryMem)
 			mb.curMem = memPhi
 
-			if (mb.fsum.Flags & hir.FlagNoSplit) == 0 {
+			if (mb.fsum.Flags&hir.FlagNoSplit) == 0 && mb.pkg.Path != "internal/runtime/maps" {
 				mb.curMem = mb.fn.Emit(hdrBlk, OpPreemptCheck, 0, 0, "", FlagInLoop, s.Line, mb.curMem)
 			}
 

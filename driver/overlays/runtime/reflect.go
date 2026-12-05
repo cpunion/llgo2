@@ -4,8 +4,6 @@ package runtime
 
 import "unsafe"
 
-var zeroVal [1024]byte
-
 // Runtime hooks pushed to internal/reflectlite, reflect, and internal/runtime/maps.
 
 type rtSliceHdr struct {
@@ -68,6 +66,13 @@ type rtSelectCase struct {
 	val unsafe.Pointer
 }
 
+func rtTypeKind(t unsafe.Pointer) uint8 {
+	if t == nil {
+		return 0
+	}
+	return (*rtAbiType)(t).Kind_ & 0x1f
+}
+
 func rtTypeSize(t unsafe.Pointer) int64 {
 	if t == nil {
 		return 8
@@ -95,14 +100,6 @@ func reflectliteChanlen(p unsafe.Pointer) int {
 		return 0
 	}
 	return int(rtChanLen(p))
-}
-
-//go:linkname reflectliteMaplen internal/reflectlite.maplen
-func reflectliteMaplen(p unsafe.Pointer) int {
-	if p == nil {
-		return 0
-	}
-	return int(rtMapLen(p))
 }
 
 func rtAllocTyped(elemT unsafe.Pointer, n int64) unsafe.Pointer {
@@ -254,35 +251,6 @@ func reflectliteIfaceE2I(t unsafe.Pointer, src any, dst unsafe.Pointer) {
 func reflectliteTypedmemmove(t unsafe.Pointer, dst, src unsafe.Pointer) {
 	rtMemmove(dst, src, rtTypeSize(t), false)
 }
-
-//go:linkname mapsFatal internal/runtime/maps.fatal
-func mapsFatal(s string) { panic(s) }
-
-//go:linkname mapsRand internal/runtime/maps.rand
-func mapsRand() uint64 { return runtimeRand() }
-
-//go:linkname mapsNewobject internal/runtime/maps.newobject
-func mapsNewobject(t unsafe.Pointer) unsafe.Pointer {
-	return rtAllocTyped(t, 1)
-}
-
-//go:linkname mapsNewarray internal/runtime/maps.newarray
-func mapsNewarray(t unsafe.Pointer, n int) unsafe.Pointer {
-	return rtAllocTyped(t, int64(n))
-}
-
-//go:linkname mapsTypedmemmove internal/runtime/maps.typedmemmove
-func mapsTypedmemmove(t, dst, src unsafe.Pointer) {
-	rtMemmove(dst, src, rtTypeSize(t), false)
-}
-
-//go:linkname mapsTypedmemclr internal/runtime/maps.typedmemclr
-func mapsTypedmemclr(t, ptr unsafe.Pointer) {
-	rtMemclr(ptr, rtTypeSize(t))
-}
-
-//go:linkname mapsTypeString internal/runtime/maps.typeString
-func mapsTypeString(t unsafe.Pointer) string { return "map" }
 
 //go:linkname reflectResolveNameOff reflect.resolveNameOff
 func reflectResolveNameOff(ptrInModule unsafe.Pointer, off int32) unsafe.Pointer {
@@ -454,219 +422,9 @@ func reflectUnsafeslice(elemT, ptr unsafe.Pointer, n int) {}
 //go:linkname reflectVerifyNotInHeapPtr reflect.verifyNotInHeapPtr
 func reflectVerifyNotInHeapPtr(p uintptr) bool { return true }
 
-//go:linkname reflectTypehash reflect.typehash
-func reflectTypehash(t, p unsafe.Pointer, h uintptr) uintptr {
-	return rtTypeHash(t, p, h)
-}
-
 //go:linkname reflectIfaceE2I reflect.ifaceE2I
 func reflectIfaceE2I(t unsafe.Pointer, src any, dst unsafe.Pointer) {
 	rtIfaceE2IImpl(t, src, dst)
-}
-
-//go:linkname reflectMaplen reflect.maplen
-func reflectMaplen(m unsafe.Pointer) int {
-	if m == nil {
-		return 0
-	}
-	return int(rtMapLen(m))
-}
-
-func rtTypeKind(t unsafe.Pointer) uint8 {
-	if t == nil {
-		return 0
-	}
-	return (*rtAbiType)(t).Kind_ & 0x1f
-}
-
-func rtMapKeyKind(keyT unsafe.Pointer) int64 {
-	k := rtTypeKind(keyT)
-	if k == 24 { // abi.String (immutable Go string)
-		return 1
-	}
-	// Float32=13, Float64=14, Complex64=15, Complex128=16, Array=17, Interface=20, Struct=25
-	if k == 13 || k == 14 || k == 15 || k == 16 || k == 17 || k == 20 || k == 25 {
-		return 2
-	}
-	return 0
-}
-
-func rtLoadScalarKey(keyT, key unsafe.Pointer) int64 {
-	sz := rtTypeSize(keyT)
-	switch sz {
-	case 1:
-		return int64(*(*uint8)(key))
-	case 2:
-		return int64(*(*uint16)(key))
-	case 4:
-		return int64(*(*uint32)(key))
-	default:
-		return *(*int64)(key)
-	}
-}
-
-//go:linkname reflectMakemap reflect.makemap
-func reflectMakemap(t unsafe.Pointer, cap int) unsafe.Pointer {
-	mt := (*rtAbiMapType)(t)
-	valSz := rtTypeSize(mt.Elem)
-	if valSz <= 0 {
-		valSz = 8
-	}
-	kk := rtMapKeyKind(mt.Key)
-	if kk == 2 {
-		return rtMapMakeRType(mt.Key, valSz)
-	}
-	return rtMapMake(kk, valSz)
-}
-
-//go:linkname reflectMapaccess reflect.mapaccess
-func reflectMapaccess(t, m, key unsafe.Pointer) unsafe.Pointer {
-	keyT := (*rtAbiMapType)(t).Key
-	if rtTypeKind(keyT) == 24 { // abi.String
-		s := *(*string)(key)
-		return rtMapGetStr(m, unsafe.StringData(s), int64(len(s)))
-	}
-	if rtMapKeyKind(keyT) != 0 {
-		return rtMapGetStr(m, (*byte)(key), rtTypeSize(keyT))
-	}
-	return rtMapGetInt(m, rtLoadScalarKey(keyT, key))
-}
-
-//go:linkname reflectMapaccessFaststr reflect.mapaccess_faststr
-func reflectMapaccessFaststr(t, m unsafe.Pointer, key string) unsafe.Pointer {
-	return rtMapGetStr(m, unsafe.StringData(key), int64(len(key)))
-}
-
-//go:linkname reflectMapassign0 reflect.mapassign0
-func reflectMapassign0(t, m, key, val unsafe.Pointer) {
-	mt := (*rtAbiMapType)(t)
-	keyT := mt.Key
-	elemT := mt.Elem
-	var slot unsafe.Pointer
-	if rtTypeKind(keyT) == 24 {
-		s := *(*string)(key)
-		slot = rtMapSetStr(m, unsafe.StringData(s), int64(len(s)))
-	} else if rtMapKeyKind(keyT) != 0 {
-		slot = rtMapSetStr(m, (*byte)(key), rtTypeSize(keyT))
-	} else {
-		slot = rtMapSetInt(m, rtLoadScalarKey(keyT, key))
-	}
-	if slot != nil {
-		rtMemmove(slot, val, rtTypeSize(elemT), false)
-	}
-}
-
-//go:linkname reflectMapassignFaststr0 reflect.mapassign_faststr0
-func reflectMapassignFaststr0(t, m unsafe.Pointer, key string, val unsafe.Pointer) {
-	elemT := (*rtAbiMapType)(t).Elem
-	slot := rtMapSetStr(m, unsafe.StringData(key), int64(len(key)))
-	if slot != nil {
-		rtMemmove(slot, val, rtTypeSize(elemT), false)
-	}
-}
-
-//go:linkname reflectMapdelete reflect.mapdelete
-func reflectMapdelete(t, m, key unsafe.Pointer) {
-	keyT := (*rtAbiMapType)(t).Key
-	if rtTypeKind(keyT) == 24 {
-		s := *(*string)(key)
-		rtMapDelStr(m, unsafe.StringData(s), int64(len(s)))
-		return
-	}
-	if rtMapKeyKind(keyT) != 0 {
-		rtMapDelStr(m, (*byte)(key), rtTypeSize(keyT))
-		return
-	}
-	rtMapDelInt(m, rtLoadScalarKey(keyT, key))
-}
-
-//go:linkname reflectMapdeleteFaststr reflect.mapdelete_faststr
-func reflectMapdeleteFaststr(t, m unsafe.Pointer, key string) {
-	rtMapDelStr(m, unsafe.StringData(key), int64(len(key)))
-}
-
-//go:linkname reflectMapclear reflect.mapclear
-func reflectMapclear(t, m unsafe.Pointer) {
-	rtMapClear(m)
-}
-
-type rtLinknameMapIter struct {
-	key  unsafe.Pointer
-	elem unsafe.Pointer
-	t    unsafe.Pointer
-	h    unsafe.Pointer
-	it   unsafe.Pointer
-}
-
-//go:linkname reflectMapiterinit reflect.mapiterinit
-func reflectMapiterinit(t, m, it unsafe.Pointer) {
-	if it == nil {
-		return
-	}
-	li := (*rtLinknameMapIter)(it)
-	li.key = nil
-	li.elem = nil
-	li.t = t
-	li.h = m
-	li.it = nil
-	if m == nil {
-		return
-	}
-	li.it = rtMapIterInit(m)
-	reflectMapiternext(it)
-}
-
-//go:linkname reflectMapiternext reflect.mapiternext
-func reflectMapiternext(it unsafe.Pointer) {
-	if it == nil {
-		return
-	}
-	li := (*rtLinknameMapIter)(it)
-	if li.it == nil || li.t == nil {
-		li.key = nil
-		li.elem = nil
-		return
-	}
-	mt := (*rtAbiMapType)(li.t)
-	keySz := rtTypeSize(mt.Key)
-	if keySz <= 0 {
-		keySz = 8
-	}
-	valSz := rtTypeSize(mt.Elem)
-	if valSz <= 0 {
-		valSz = 8
-	}
-	kbuf := rtAlloc(keySz, keySz, ^uint64(0))
-	vbuf := rtAlloc(valSz, valSz, ^uint64(0))
-	var ok bool
-	if rtMapKeyKind(mt.Key) != 0 {
-		if rtTypeKind(mt.Key) == 24 { // string
-			ok = rtMapIterNextStr(li.it, kbuf, vbuf, valSz)
-		} else {
-			var ks string
-			ok = rtMapIterNextStr(li.it, unsafe.Pointer(&ks), vbuf, valSz)
-			if ok && unsafe.StringData(ks) != nil {
-				n := int64(len(ks))
-				if n > keySz {
-					n = keySz
-				}
-				rtMemmove(kbuf, unsafe.Pointer(unsafe.StringData(ks)), n, false)
-			}
-		}
-	} else {
-		var kv int64
-		ok = rtMapIterNextInt(li.it, unsafe.Pointer(&kv), vbuf, valSz)
-		if ok {
-			rtMemmove(kbuf, unsafe.Pointer(&kv), keySz, false)
-		}
-	}
-	if !ok {
-		li.key = nil
-		li.elem = nil
-		return
-	}
-	li.key = kbuf
-	li.elem = vbuf
 }
 
 //go:linkname reflectMakechan reflect.makechan
