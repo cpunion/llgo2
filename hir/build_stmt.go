@@ -11,7 +11,7 @@ func (fb *funcBuilder) resolveType(t types2.Type) types2.Type {
 	if len(fb.typeSubst) == 0 || t == nil {
 		return t
 	}
-	return substType(t, fb.typeSubst)
+	return substTypeWithMemo(t, fb.typeSubst, fb.localTypeSubst)
 }
 
 func (fb *funcBuilder) addLocal(v *types2.Var, isParam bool) int32 {
@@ -27,6 +27,42 @@ func (fb *funcBuilder) addLocal(v *types2.Var, isParam bool) int32 {
 		InLoop:  !isParam && fb.loopDepth > 0,
 	})
 	return idx
+}
+
+func (fb *funcBuilder) addSyntheticLocal(name string, tid TypeID) int32 {
+	idx := int32(len(fb.body.Locals))
+	fb.body.Locals = append(fb.body.Locals, LocalVar{
+		Name:   fb.b.pkg.Intern(name),
+		Type:   tid,
+		InLoop: fb.loopDepth > 0,
+	})
+	return idx
+}
+
+func syntaxExprHasCall(e syntax.Expr) bool {
+	if e == nil {
+		return false
+	}
+	found := false
+	syntax.Inspect(e, func(cur syntax.Node) bool {
+		if found || cur == nil {
+			return false
+		}
+		switch x := cur.(type) {
+		case *syntax.FuncLit:
+			return false
+		case *syntax.CallExpr:
+			found = true
+			return false
+		case *syntax.Operation:
+			if x.Y == nil && x.Op == syntax.Recv {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
 }
 
 func astHasLoopDefer(stmts []syntax.Stmt) bool {
@@ -97,9 +133,53 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 			var ret Expr
 			if s.Results != nil {
 				if lst, ok := s.Results.(*syntax.ListExpr); ok {
+					// Go spec order of evaluation: evaluate call/recv expressions left-to-right
+					// before loading non-call operands (e.g. `return o, o.unmarshal()`).
+					hasLateCall := false
+					for i := 1; i < len(lst.ElemList); i++ {
+						if syntaxExprHasCall(lst.ElemList[i]) {
+							hasLateCall = true
+							break
+						}
+					}
+					hoisted := make([]int32, len(lst.ElemList))
+					for i := range hoisted {
+						hoisted[i] = -1
+					}
+					if hasLateCall {
+						for i, re := range lst.ElemList {
+							if !syntaxExprHasCall(re) {
+								continue
+							}
+							ev := fb.lowerExpr(re)
+							var dstTid TypeID
+							if effSig != nil && i < effSig.Results().Len() {
+								dstT := fb.resolveType(effSig.Results().At(i).Type())
+								srcT := fb.resolveType(fb.b.cp.Info.Types[re].Type)
+								ev = fb.maybeBoxInterface(ev, srcT, dstT, line)
+								dstTid = fb.b.internType(dstT)
+							} else {
+								dstTid = ev.Type
+							}
+							tmpIdx := fb.addSyntheticLocal(fmt.Sprintf("__ret_call_%d_%d", line, i), dstTid)
+							out = append(out, Stmt{
+								Kind:     StmtAssign,
+								LocalIdx: tmpIdx,
+								Expr:     ev,
+								Line:     line,
+							})
+							hoisted[i] = tmpIdx
+						}
+					}
 					args := make([]Expr, len(lst.ElemList))
 					var resTypes []TypeID
 					for i, re := range lst.ElemList {
+						if hoisted[i] >= 0 {
+							dstTid := fb.body.Locals[hoisted[i]].Type
+							args[i] = Expr{Kind: ExprLocal, Type: dstTid, LocalIdx: hoisted[i], Line: line}
+							resTypes = append(resTypes, dstTid)
+							continue
+						}
 						ev := fb.lowerExpr(re)
 						if effSig != nil && i < effSig.Results().Len() {
 							dstT := fb.resolveType(effSig.Results().At(i).Type())
@@ -124,8 +204,9 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 							needBox := false
 							for i := 0; i < srcTup.Len(); i++ {
 								dstT := fb.resolveType(effSig.Results().At(i).Type())
-								if _, dstIface := dstT.Underlying().(*types2.Interface); dstIface {
-									if _, srcIface := srcTup.At(i).Type().Underlying().(*types2.Interface); !srcIface {
+								if dstIface, ok := dstT.Underlying().(*types2.Interface); ok {
+									srcIface, srcIsIface := srcTup.At(i).Type().Underlying().(*types2.Interface)
+									if !srcIsIface || !types2.Identical(srcIface, dstIface) {
 										needBox = true
 										break
 									}
@@ -236,10 +317,12 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 						valTid := fb.b.internType(mType.Elem())
 						boolTid := fb.b.internType(types2.Typ[types2.Bool])
 						tupTid := fb.b.internTupleTypes([]TypeID{valTid, boolTid})
+						keyExpr := fb.lowerExpr(idxExpr.Index)
+						keyExpr = fb.maybeBoxInterface(keyExpr, fb.resolveType(fb.b.cp.Info.Types[idxExpr.Index].Type), mType.Key(), line)
 						rhsExpr = Expr{
 							Kind: ExprMapIndexOk,
 							Type: tupTid,
-							Args: []Expr{fb.lowerExpr(idxExpr.X), fb.lowerExpr(idxExpr.Index)},
+							Args: []Expr{fb.lowerExpr(idxExpr.X), keyExpr},
 							Line: line,
 						}
 					}
@@ -551,13 +634,12 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 				continue
 			}
 			inner := fb.lowerStmts([]syntax.Stmt{s.Stmt})
-			// If labeling a loop (ForStmt), attach Label directly onto the StmtFor so labeled break/continue targets it!
+			// If labeling a loop (ForStmt), attach Label onto StmtFor for labeled break/continue
+			// AND wrap in StmtLabel so `goto label` also jumps to the loop entry!
 			if len(inner) > 0 && inner[len(inner)-1].Kind == StmtFor {
 				inner[len(inner)-1].Label = lbl
-				out = append(out, inner...)
-			} else {
-				out = append(out, Stmt{Kind: StmtLabel, Label: lbl, Body: inner, Line: line})
 			}
+			out = append(out, Stmt{Kind: StmtLabel, Label: lbl, Body: inner, Line: line})
 
 		case *syntax.BlockStmt:
 			out = append(out, fb.lowerStmts(s.List)...)
@@ -569,8 +651,8 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 			line := uint32(s.Pos().Line())
 			chExpr := fb.lowerExpr(s.Chan)
 			valExpr := fb.lowerExpr(s.Value)
-			if cType, ok := fb.b.cp.Info.Types[s.Chan].Type.Underlying().(*types2.Chan); ok {
-				valExpr = fb.maybeBoxInterface(valExpr, fb.b.cp.Info.Types[s.Value].Type, cType.Elem(), line)
+			if cType, ok := fb.resolveType(fb.b.cp.Info.Types[s.Chan].Type).Underlying().(*types2.Chan); ok {
+				valExpr = fb.maybeBoxInterface(valExpr, fb.resolveType(fb.b.cp.Info.Types[s.Value].Type), cType.Elem(), line)
 			}
 			out = append(out, Stmt{Kind: StmtChanSend, Target: chExpr, Expr: valExpr, Line: line})
 
@@ -839,6 +921,7 @@ func (fb *funcBuilder) lowerRangeFunc(rc *syntax.RangeClause, seqSig *types2.Sig
 		b:              fb.b,
 		sig:            yieldSig,
 		typeSubst:      fb.typeSubst,
+		localTypeSubst: fb.localTypeSubst,
 		body:           &FuncBody{Func: fid},
 		locals:         make(map[*types2.Var]int32),
 		captured:       capMap,
@@ -1662,6 +1745,9 @@ func (fb *funcBuilder) lowerSelectLabeled(s *syntax.SelectStmt, userLbl StrID) [
 		case *syntax.SendStmt:
 			chExpr := fb.lowerExpr(comm.Chan)
 			valExpr := fb.lowerExpr(comm.Value)
+			if cType, ok := fb.resolveType(fb.b.cp.Info.Types[comm.Chan].Type).Underlying().(*types2.Chan); ok {
+				valExpr = fb.maybeBoxInterface(valExpr, fb.resolveType(fb.b.cp.Info.Types[comm.Value].Type), cType.Elem(), cLine)
+			}
 			chIdx := int32(len(fb.body.Locals))
 			fb.body.Locals = append(fb.body.Locals, LocalVar{Name: fb.b.pkg.Intern(".sel.ch"), Type: chExpr.Type})
 			valIdx := int32(len(fb.body.Locals))

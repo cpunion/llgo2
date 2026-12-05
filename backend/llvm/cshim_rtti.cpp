@@ -4,19 +4,22 @@
 
 namespace llgo2 {
 
-void decode_rtti_and_vtables(llgo2_session* sess,
-                             llvm::Module& mod,
-                             UnitLowering& ul,
-                             WireReader& r,
-                             std::vector<RTypeMethodsReg>& vtable_method_regs) {
+static llvm::Constant* rtti_engine(llgo2_session* sess,
+                                   llvm::Module& mod,
+                                   UnitLowering& ul,
+                                   WireReader* rPtr,
+                                   std::vector<RTypeMethodsReg>* vtable_method_regs,
+                                   uint32_t single_tid) {
     // 3b. Decode & emit static constant interface vtables + full Go 1.27 internal/abi.*Type descriptors.
     // Every static descriptor has layout: { llgo2.rtype_meta (48B), <exact abi.*Type>, [M x i8] abi.Name }.
     // The *abi.Type pointer points to field 1 (&wrapper.abi_type), so:
     //   - Go reflect/reflectlite reads exact abi.Type/StructType/SliceType/PtrType/ArrayType/MapType/InterfaceType;
     //   - abi.Type.Str holds the positive byte offset to the trailing abi.Name bytes;
     //   - llgo2 runtime reads ((llgo2_rtype_meta*)rt) - 1 after verifying LLGO2_RTYPE_MAGIC.
-    uint32_t n_vtables = r.u32();
-    ul.vtables.resize(n_vtables, nullptr);
+    uint32_t n_vtables = rPtr ? rPtr->u32() : 0;
+    if (rPtr) {
+        ul.vtables.resize(n_vtables, nullptr);
+    }
     auto* ptrTy = llvm::PointerType::getUnqual(sess->ctx);
     auto* i64TyTop = llvm::Type::getInt64Ty(sess->ctx);
     auto* i32TyTop = llvm::Type::getInt32Ty(sess->ctx);
@@ -100,10 +103,24 @@ void decode_rtti_and_vtables(llgo2_session* sess,
         return out;
     };
 
+    std::unordered_map<std::string, llvm::Constant*> abiNameCache;
     auto makeAbiNameGV = [&](const std::string& name, const std::string& tag, bool exported, bool embedded, const std::string& gvTag) -> llvm::Constant* {
+        std::string ck;
+        ck.reserve(name.size() + tag.size() + 4);
+        ck.push_back(exported ? '1' : '0');
+        ck.push_back(embedded ? '1' : '0');
+        ck.append(name);
+        ck.push_back('\0');
+        ck.append(tag);
+        if (auto it = abiNameCache.find(ck); it != abiNameCache.end()) {
+            return it->second;
+        }
         auto bytes = encodeAbiNameBytes(name, tag, exported, embedded);
         auto* cda = llvm::ConstantDataArray::get(sess->ctx, llvm::ArrayRef<uint8_t>(bytes));
-        return new llvm::GlobalVariable(mod, cda->getType(), true, llvm::GlobalValue::PrivateLinkage, cda, ".abiname." + gvTag);
+        auto* gv = new llvm::GlobalVariable(mod, cda->getType(), true, llvm::GlobalValue::PrivateLinkage, cda, ".abiname." + gvTag);
+        gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+        abiNameCache[ck] = gv;
+        return gv;
     };
 
     auto fnv1a64 = [](const std::string& s) -> uint64_t {
@@ -261,6 +278,7 @@ void decode_rtti_and_vtables(llgo2_session* sess,
                         rs += ft;
                     }
                 }
+                if (td.length != 0) ps += "...";
                 return "func(" + ps + ")(" + rs + ")";
             }
             default: return "";
@@ -301,7 +319,7 @@ void decode_rtti_and_vtables(llgo2_session* sess,
         for (size_t i = 0; i < s.size(); ) {
             if (i + 1 < s.size() && s[i] == '#' && s[i + 1] == '$') {
                 i += 2;
-                while (i < s.size() && s[i] >= '0' && s[i] <= '9') i++;
+                while (i < s.size() && ((s[i] >= '0' && s[i] <= '9') || s[i] == '_')) i++;
             } else {
                 out.push_back(s[i++]);
             }
@@ -326,6 +344,7 @@ void decode_rtti_and_vtables(llgo2_session* sess,
     std::unordered_map<uint32_t, std::pair<std::string, uint64_t>> vtableHashByTid;
     std::unordered_map<std::string, std::pair<std::string, uint64_t>> vtableHashByCanon;
     for (uint32_t vi = 0; vi < n_vtables; vi++) {
+        auto& r = *rPtr;
         auto& dvt = decodedVTables[vi];
         dvt.vt_sym = r.str();
         dvt.concrete_sym = r.str();
@@ -342,35 +361,43 @@ void decode_rtti_and_vtables(llgo2_session* sess,
         dvt.msyms.resize(nm);
         for (uint32_t mi = 0; mi < nm; mi++) dvt.msyms[mi] = r.str();
         uint32_t nam = r.u32();
-        std::vector<std::pair<std::string, std::string>> all_methods(nam);
+        struct AllMethodEntry { std::string name; std::string sym; std::string direct_sym; };
+        std::vector<AllMethodEntry> all_methods(nam);
         for (uint32_t mi = 0; mi < nam; mi++) {
-            all_methods[mi].first = r.str();
-            all_methods[mi].second = r.str();
+            all_methods[mi].name = r.str();
+            all_methods[mi].sym = r.str();
+            all_methods[mi].direct_sym = r.str();
         }
         dvt.methodsGVPtr = llvm::ConstantPointerNull::get(ptrTy);
         dvt.numMethods = nam;
         if (nam > 0) {
             std::vector<llvm::Constant*> rme;
             rme.reserve(nam);
+            auto resolveFnSym = [&](const std::string& ms) -> llvm::Function* {
+                if (ms.empty()) return nullptr;
+                if (auto it = ul.funcs_by_sym.find(ms); it != ul.funcs_by_sym.end()) {
+                    return it->second;
+                }
+                auto* stubTy = llvm::FunctionType::get(llvm::Type::getVoidTy(sess->ctx), false);
+                auto* f = llvm::Function::Create(stubTy, llvm::Function::ExternalLinkage, ms, &mod);
+                ul.funcs_by_sym[ms] = f;
+                return f;
+            };
             for (uint32_t mi = 0; mi < nam; mi++) {
-                const auto& mn = all_methods[mi].first;
-                const auto& ms = all_methods[mi].second;
+                const auto& mn = all_methods[mi].name;
+                const auto& ms = all_methods[mi].sym;
+                const auto& ds = all_methods[mi].direct_sym;
                 auto* mnData = llvm::ConstantDataArray::getString(sess->ctx, mn, true);
                 auto* mnGV = new llvm::GlobalVariable(
                     mod, mnData->getType(), true, llvm::GlobalValue::PrivateLinkage, mnData,
                     ".rmname." + std::to_string(vi) + "." + std::to_string(mi));
-                llvm::Function* mfn = nullptr;
-                if (auto it = ul.funcs_by_sym.find(ms); it != ul.funcs_by_sym.end()) {
-                    mfn = it->second;
-                } else if (!ms.empty()) {
-                    auto* stubTy = llvm::FunctionType::get(llvm::Type::getVoidTy(sess->ctx), false);
-                    mfn = llvm::Function::Create(stubTy, llvm::Function::ExternalLinkage, ms, &mod);
-                    ul.funcs_by_sym[ms] = mfn;
-                }
+                llvm::Function* mfn = resolveFnSym(ms);
+                llvm::Function* tfn = ds.empty() ? mfn : resolveFnSym(ds);
                 rme.push_back(llvm::ConstantStruct::get(ul.rmethodStructTy(), {
                     mnGV,
                     llvm::ConstantInt::get(i64TyTop, mn.size()),
                     mfn ? static_cast<llvm::Constant*>(mfn) : llvm::ConstantPointerNull::get(ptrTy),
+                    tfn ? static_cast<llvm::Constant*>(tfn) : llvm::ConstantPointerNull::get(ptrTy),
                 }));
             }
             auto* mArrTy = llvm::ArrayType::get(ul.rmethodStructTy(), rme.size());
@@ -394,15 +421,53 @@ void decode_rtti_and_vtables(llgo2_session* sess,
     auto* abiUncommonTy = llvm::StructType::get(sess->ctx, {i32TyTop, i16TyTop, i16TyTop, i32TyTop, i32TyTop});
     auto* abiMethodTy = llvm::StructType::get(sess->ctx, {i32TyTop, i32TyTop, i32TyTop, i32TyTop});
 
-    std::unordered_map<uint32_t, llvm::Constant*> rtypeCacheByTid;
-    std::unordered_map<std::string, llvm::Constant*> rtypeCacheByCanonSym;
-    uint32_t rtypeSeq = 0;
+    auto& rtypeCacheByTid = ul.rtype_by_tid;
+    auto& rtypeCacheByCanonSym = ul.rtype_by_canon_sym;
+    auto& rtypeSeq = ul.rtype_seq;
 
+    int inMethodSigDepth = 0;
+    struct DeferredMtypInfo {
+        llvm::GlobalVariable* wrapGV = nullptr;
+        llvm::StructType* wrapTy = nullptr;
+        uint32_t methodsBodyIdx = 0;
+        uint16_t xcount = 0;
+        std::vector<uint32_t> methodTids;
+    };
+    std::unordered_map<uint32_t, DeferredMtypInfo> deferredMtypByTid;
     std::function<llvm::Constant*(uint32_t, const std::string&, uint64_t, llvm::Constant*, int64_t, bool)> buildRType;
+    auto flushDeferredMtyp = [&](uint32_t ftid) {
+        auto it = deferredMtypByTid.find(ftid);
+        if (it == deferredMtypByTid.end()) return;
+        DeferredMtypInfo info = std::move(it->second);
+        deferredMtypByTid.erase(it);
+        llvm::Constant* z32 = llvm::ConstantInt::get(i32TyTop, 0);
+        llvm::Constant* o32 = llvm::ConstantInt::get(i32TyTop, 1);
+        for (size_t mi = 0; mi < info.xcount && mi < info.methodTids.size(); mi++) {
+            uint32_t mtid = info.methodTids[mi];
+            if (mtid == 0 || mtid >= ul.types.size()) continue;
+            const auto& mtd = ul.types[mtid];
+            if (mtd.kind == TypeSignature && mtd.fields.empty() && mtd.length == 0) continue;
+            inMethodSigDepth++;
+            llvm::Constant* mtypeRT = buildRType(mtid, "", 0, nullptr, 0, true);
+            inMethodSigDepth--;
+            llvm::Constant* slotIdx[5] = {
+                z32, o32,
+                llvm::ConstantInt::get(i32TyTop, info.methodsBodyIdx),
+                llvm::ConstantInt::get(i32TyTop, static_cast<uint32_t>(mi)),
+                o32,
+            };
+            llvm::Constant* slotPtr = llvm::ConstantExpr::getInBoundsGetElementPtr(
+                info.wrapTy, info.wrapGV, llvm::ArrayRef<llvm::Constant*>(slotIdx, 5));
+            ul.typeoff_regs.push_back({slotPtr, mtypeRT});
+        }
+    };
     buildRType = [&](uint32_t tid, const std::string& overrideSym, uint64_t overrideHash,
                      llvm::Constant* methodsPtr, int64_t numMethods, bool useCache) -> llvm::Constant* {
         if (useCache && tid < ul.types.size()) {
             if (auto it = rtypeCacheByTid.find(tid); it != rtypeCacheByTid.end()) {
+                if (inMethodSigDepth == 0) {
+                    flushDeferredMtyp(tid);
+                }
                 return it->second;
             }
         }
@@ -471,16 +536,26 @@ void decode_rtti_and_vtables(llgo2_session* sess,
                             hirKind == TypeComplex64 || hirKind == TypeComplex128;
         bool isNamed = isBasicNamed || (tid < ul.types.size() && !ul.types[tid].name.empty());
         std::vector<std::string> typeMethods;
+        std::vector<uint32_t> typeMethodTids;
         if (hirKind != TypeInterface && tid < ul.types.size()) {
-            typeMethods = ul.types[tid].methods;
+            std::vector<std::pair<std::string, uint32_t>> pairs;
+            pairs.reserve(ul.types[tid].methods.size());
+            for (size_t mi = 0; mi < ul.types[tid].methods.size(); mi++) {
+                uint32_t mtid = (mi < ul.types[tid].method_types.size()) ? ul.types[tid].method_types[mi] : 0;
+                pairs.push_back({ul.types[tid].methods[mi], mtid});
+            }
             // Go abi.UncommonType requires exported methods first (sorted), then unexported (sorted).
-            std::sort(typeMethods.begin(), typeMethods.end(), [&](const std::string& a, const std::string& b) {
-                bool ea = isExportedIdent(a);
-                bool eb = isExportedIdent(b);
+            std::sort(pairs.begin(), pairs.end(), [&](const auto& a, const auto& b) {
+                bool ea = isExportedIdent(a.first);
+                bool eb = isExportedIdent(b.first);
                 if (ea != eb) return ea;
-                return a < b;
+                return a.first < b.first;
             });
-            typeMethods.erase(std::unique(typeMethods.begin(), typeMethods.end()), typeMethods.end());
+            for (const auto& p : pairs) {
+                if (!typeMethods.empty() && typeMethods.back() == p.first) continue;
+                typeMethods.push_back(p.first);
+                typeMethodTids.push_back(p.second);
+            }
         }
         bool hasUncommon = !typeMethods.empty();
         uint8_t tflag = (hasUncommon ? (1u << 0) : 0u) |
@@ -524,7 +599,7 @@ void decode_rtti_and_vtables(llgo2_session* sess,
             bodyFieldTys.push_back(ptrTy);    // Elem (48)
             bodyFieldTys.push_back(i64TyTop); // Dir (56)
             subtypeEndOff = 64;
-        } else if (hirKind == TypeStruct || hirKind == TypeInterface) {
+        } else if (hirKind == TypeStruct || hirKind == TypeVector || hirKind == TypeInterface) {
             bodyFieldTys.push_back(ptrTy);                // PkgPath Name (48)
             bodyFieldTys.push_back(ul.sliceStructTy());   // Fields []StructField / Methods []Imethod (56..79)
             subtypeEndOff = 80;
@@ -558,8 +633,10 @@ void decode_rtti_and_vtables(llgo2_session* sess,
             bodyFieldTys.push_back(funcInOutArrTy);
             strOff += static_cast<int32_t>(funcInOutTids.size() * 8);
         }
+        uint32_t uncommonMethodsBodyIdx = 0;
         if (hasUncommon) {
             uncommonMethodsArrTy = llvm::ArrayType::get(abiMethodTy, typeMethods.size());
+            uncommonMethodsBodyIdx = static_cast<uint32_t>(bodyFieldTys.size());
             bodyFieldTys.push_back(uncommonMethodsArrTy);
             strOff += static_cast<int32_t>(typeMethods.size() * 16);
         }
@@ -614,7 +691,7 @@ void decode_rtti_and_vtables(llgo2_session* sess,
         // can attach full runtime method tables without link-order sensitivity.
         auto gvLinkage = isCanonical ? llvm::GlobalValue::LinkOnceODRLinkage : llvm::GlobalValue::InternalLinkage;
         std::string gvName = isCanonical ? canonSym : ("__llgo2_rtype." + gvTag);
-        auto* wrapGV = new llvm::GlobalVariable(mod, wrapTy, !isCanonical, gvLinkage, nullptr, gvName);
+        auto* wrapGV = new llvm::GlobalVariable(mod, wrapTy, false, gvLinkage, nullptr, gvName);
         llvm::Constant* zero32 = llvm::ConstantInt::get(i32TyTop, 0);
         llvm::Constant* one32 = llvm::ConstantInt::get(i32TyTop, 1);
         llvm::Constant* gepIdx[2] = {zero32, one32};
@@ -624,13 +701,47 @@ void decode_rtti_and_vtables(llgo2_session* sess,
         }
         if (isCanonical) {
             rtypeCacheByCanonSym[canonSym] = rtPtr;
+            ul.rtypes_by_canon[canonKey] = rtPtr;
         }
 
         // Build Equal 1-word *funcval: comparable types get static { @__llgo2_type_equal_*_fv, ... }.
+        // Recursively check structs/arrays so TypeVector (v128 contains [0]func()) and aggregates
+        // containing uncomparable fields properly report Comparable() == false.
+        std::function<bool(uint32_t, int)> isTypeComparable = [&](uint32_t ctid, int depth) -> bool {
+            if (ctid == 0 || ctid >= ul.types.size() || depth > 12) return true;
+            const auto& ctd = ul.types[ctid];
+            switch (ctd.kind) {
+                case TypeSlice:
+                case TypeMap:
+                case TypeSignature:
+                case TypeVector:
+                    return false;
+                case TypeArray:
+                    return isTypeComparable(ctd.elem, depth + 1);
+                case TypeStruct:
+                    for (const auto& fd : ctd.fields) {
+                        if (!isTypeComparable(fd.type, depth + 1)) return false;
+                    }
+                    return true;
+                default:
+                    return true;
+            }
+        };
         llvm::Constant* eqFV = llvm::ConstantPointerNull::get(ptrTy);
-        if (hirKind != TypeSlice && hirKind != TypeMap && hirKind != TypeSignature) {
+        if (isTypeComparable(tid, 0)) {
             if (hirKind == TypeString) {
                 eqFV = getOrMakeEqStrFV();
+            } else if (hirKind == TypeStruct || hirKind == TypeArray || hirKind == TypeInterface ||
+                       hirKind == TypeFloat32 || hirKind == TypeFloat64 ||
+                       hirKind == TypeComplex64 || hirKind == TypeComplex128) {
+                auto* fvTy = llvm::StructType::get(sess->ctx, {ptrTy, ptrTy});
+                eqFV = new llvm::GlobalVariable(
+                    mod, fvTy, true, llvm::GlobalValue::InternalLinkage,
+                    llvm::ConstantStruct::get(fvTy, {
+                        getOrDeclEqFn("__llgo2_type_equal_rt_fv"),
+                        rtPtr,
+                    }),
+                    "__llgo2_eq_fv_rt." + gvTag);
             } else {
                 eqFV = getOrMakeEqSizedFV(rtSize);
             }
@@ -660,6 +771,10 @@ void decode_rtti_and_vtables(llgo2_session* sess,
                 ? buildRType(etid, "", 0, nullptr, 0, true)
                 : llvm::ConstantPointerNull::get(ptrTy);
             bodyVals.push_back(elemRT);
+            if (hirKind == TypePointer && !llvm::isa<llvm::ConstantPointerNull>(elemRT)) {
+                ul.ptr_elem_by_rtype[rtPtr] = elemRT;
+                ul.ptr_rtype_regs.push_back({elemRT, rtPtr});
+            }
         } else if (hirKind == TypeSignature) {
             uint16_t outField = funcOutCount;
             if (tid < ul.types.size() && ul.types[tid].length != 0) {
@@ -742,7 +857,7 @@ void decode_rtti_and_vtables(llgo2_session* sess,
                 : llvm::ConstantPointerNull::get(ptrTy);
             bodyVals.push_back(elemRT);
             bodyVals.push_back(llvm::ConstantInt::get(i64TyTop, 3)); // BothDir
-        } else if (hirKind == TypeStruct) {
+        } else if (hirKind == TypeStruct || hirKind == TypeVector) {
             std::string pp;
             if (auto dot = cleanDispName.rfind('.'); dot != std::string::npos) {
                 pp = cleanDispName.substr(0, dot);
@@ -778,7 +893,11 @@ void decode_rtti_and_vtables(llgo2_session* sess,
                 bodyVals.push_back(llvm::Constant::getNullValue(ul.sliceStructTy()));
             }
         } else if (hirKind == TypeInterface) {
-            bodyVals.push_back(makeAbiNameGV("", "", false, false, "ipkg." + gvTag));
+            std::string ipp;
+            if (auto dot = cleanDispName.rfind('.'); dot != std::string::npos) {
+                ipp = cleanDispName.substr(0, dot);
+            }
+            bodyVals.push_back(makeAbiNameGV(ipp, "", false, false, "ipkg." + gvTag));
             if (!imethodNameOffs.empty()) {
                 auto* imTy = llvm::StructType::get(sess->ctx, {i32TyTop, i32TyTop});
                 std::vector<llvm::Constant*> imElems;
@@ -791,8 +910,30 @@ void decode_rtti_and_vtables(llgo2_session* sess,
                 }
                 auto* imArrTy = llvm::ArrayType::get(imTy, imElems.size());
                 auto* imGV = new llvm::GlobalVariable(
-                    mod, imArrTy, true, llvm::GlobalValue::InternalLinkage,
+                    mod, imArrTy, false, llvm::GlobalValue::InternalLinkage,
                     llvm::ConstantArray::get(imArrTy, imElems), "__llgo2_imethods." + gvTag);
+                if (inMethodSigDepth == 0 && tid < ul.types.size()) {
+                    inMethodSigDepth++;
+                    for (size_t ii = 0; ii < imElems.size() && ii < ul.types[tid].fields.size(); ii++) {
+                        uint32_t mtid = ul.types[tid].fields[ii].type;
+                        if (mtid > 0 && mtid < ul.types.size()) {
+                            const auto& mtd = ul.types[mtid];
+                            if (mtd.kind == TypeSignature && mtd.fields.empty() && mtd.length == 0) {
+                                continue; // kStubFuncTypeOff already resolves to canonical func()
+                            }
+                            llvm::Constant* mtypeRT = buildRType(mtid, "", 0, nullptr, 0, true);
+                            llvm::Constant* slotIdx[3] = {
+                                zero32,
+                                llvm::ConstantInt::get(i32TyTop, static_cast<uint32_t>(ii)),
+                                one32,
+                            };
+                            llvm::Constant* slotPtr = llvm::ConstantExpr::getInBoundsGetElementPtr(
+                                imArrTy, imGV, llvm::ArrayRef<llvm::Constant*>(slotIdx, 3));
+                            ul.typeoff_regs.push_back({slotPtr, mtypeRT});
+                        }
+                    }
+                    inMethodSigDepth--;
+                }
                 bodyVals.push_back(llvm::ConstantStruct::get(ul.sliceStructTy(), {
                     imGV,
                     llvm::ConstantInt::get(i64TyTop, imElems.size()),
@@ -856,13 +997,35 @@ void decode_rtti_and_vtables(llgo2_session* sess,
         if (hasUncommon) {
             std::vector<llvm::Constant*> mElems;
             mElems.reserve(uncommonMethodNameOffs.size());
-            for (int32_t mnoff : uncommonMethodNameOffs) {
+            for (size_t mi = 0; mi < uncommonMethodNameOffs.size(); mi++) {
+                int32_t mnoff = uncommonMethodNameOffs[mi];
                 mElems.push_back(llvm::ConstantStruct::get(abiMethodTy, {
                     llvm::ConstantInt::get(i32TyTop, mnoff),
                     llvm::ConstantInt::get(i32TyTop, kStubFuncTypeOff),
                     llvm::ConstantInt::get(i32TyTop, 0),
                     llvm::ConstantInt::get(i32TyTop, 0),
                 }));
+                if (inMethodSigDepth == 0 && mi < uncommonXCount && mi < typeMethodTids.size() && typeMethodTids[mi] > 0 && typeMethodTids[mi] < ul.types.size()) {
+                    const auto& mtd = ul.types[typeMethodTids[mi]];
+                    if (!(mtd.kind == TypeSignature && mtd.fields.empty() && mtd.length == 0)) {
+                        inMethodSigDepth++;
+                        llvm::Constant* mtypeRT = buildRType(typeMethodTids[mi], "", 0, nullptr, 0, true);
+                        inMethodSigDepth--;
+                        llvm::Constant* slotIdx[5] = {
+                            zero32,
+                            one32,
+                            llvm::ConstantInt::get(i32TyTop, uncommonMethodsBodyIdx),
+                            llvm::ConstantInt::get(i32TyTop, static_cast<uint32_t>(mi)),
+                            one32,
+                        };
+                        llvm::Constant* slotPtr = llvm::ConstantExpr::getInBoundsGetElementPtr(
+                            wrapTy, wrapGV, llvm::ArrayRef<llvm::Constant*>(slotIdx, 5));
+                        ul.typeoff_regs.push_back({slotPtr, mtypeRT});
+                    }
+                }
+            }
+            if (inMethodSigDepth > 0 && uncommonXCount > 0 && tid > 0 && tid < ul.types.size()) {
+                deferredMtypByTid[tid] = DeferredMtypInfo{wrapGV, wrapTy, uncommonMethodsBodyIdx, uncommonXCount, typeMethodTids};
             }
             bodyVals.push_back(llvm::ConstantArray::get(uncommonMethodsArrTy, mElems));
         }
@@ -875,22 +1038,44 @@ void decode_rtti_and_vtables(llgo2_session* sess,
             llvm::ConstantInt::get(i64TyTop, hash64),
             rawNameGV,
             llvm::ConstantInt::get(i64TyTop, rawSym.size()),
-            methodsPtr ? methodsPtr : llvm::ConstantPointerNull::get(ptrTy),
-            llvm::ConstantInt::get(i64TyTop, numMethods),
+            llvm::ConstantPointerNull::get(ptrTy),
+            llvm::ConstantInt::get(i64TyTop, 0),
         });
         auto* bodyVal = llvm::ConstantStruct::get(bodyTy, bodyVals);
         wrapGV->setInitializer(llvm::ConstantStruct::get(wrapTy, {metaVal, bodyVal, abiNameCda}));
+        // If *T has methods (e.g. *time.Time), ensure *T's descriptor is emitted so
+        // T.PtrToThis is registered at startup for reflect.PointerTo(T) / v.Addr().
+        if (inMethodSigDepth == 0 && hirKind != TypePointer && tid > 0 && tid < ul.types.size()) {
+            for (uint32_t pi = 1; pi < ul.types.size(); pi++) {
+                if (ul.types[pi].kind == TypePointer && ul.types[pi].elem == tid &&
+                    ul.types[pi].name.empty() && !ul.types[pi].methods.empty()) {
+                    buildRType(pi, "", 0, nullptr, 0, true);
+                    break;
+                }
+            }
+        }
         return rtPtr;
     };
 
-    vtable_method_regs.assign(n_vtables, RTypeMethodsReg{});
+    if (!rPtr) {
+        return buildRType(single_tid, "", 0, nullptr, 0, true);
+    }
+
+    vtable_method_regs->assign(n_vtables, RTypeMethodsReg{});
 
     for (uint32_t vi = 0; vi < n_vtables; vi++) {
         const auto& dvt = decodedVTables[vi];
+        if (dvt.concrete_tid == 0 && dvt.concrete_sym.empty()) {
+            ul.vtables[vi] = llvm::ConstantPointerNull::get(ptrTy);
+            continue;
+        }
         llvm::Constant* rtypePtr = buildRType(
             dvt.concrete_tid, dvt.concrete_sym, dvt.type_hash, dvt.methodsGVPtr, dvt.numMethods, true);
         if (dvt.numMethods > 0 && dvt.methodsGVPtr) {
-            vtable_method_regs[vi] = {rtypePtr, dvt.methodsGVPtr, dvt.numMethods};
+            (*vtable_method_regs)[vi] = {rtypePtr, dvt.methodsGVPtr, dvt.numMethods};
+            if (dvt.msyms.empty()) {
+                ul.method_rtype_regs.push_back((*vtable_method_regs)[vi]);
+            }
         }
         if (dvt.msyms.empty()) {
             ul.vtables[vi] = rtypePtr;
@@ -916,8 +1101,28 @@ void decode_rtti_and_vtables(llgo2_session* sess,
             ul.vtables[vi] = gv;
         }
     }
+    return nullptr;
+}
 
+void decode_rtti_and_vtables(llgo2_session* sess,
+                             llvm::Module& mod,
+                             UnitLowering& ul,
+                             WireReader& r,
+                             std::vector<RTypeMethodsReg>& vtable_method_regs) {
+    rtti_engine(sess, mod, ul, &r, &vtable_method_regs, 0);
+}
 
+llvm::Constant* emit_or_get_rtype(llgo2_session* sess,
+                                  llvm::Module& mod,
+                                  UnitLowering& ul,
+                                  uint32_t tid) {
+    if (tid == 0 || tid >= ul.types.size()) {
+        return llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(sess->ctx));
+    }
+    if (auto it = ul.rtype_by_tid.find(tid); it != ul.rtype_by_tid.end()) {
+        return it->second;
+    }
+    return rtti_engine(sess, mod, ul, nullptr, nullptr, tid);
 }
 
 void emit_module_epilogue(llgo2_session* sess,
@@ -930,7 +1135,7 @@ void emit_module_epilogue(llgo2_session* sess,
     // Register every package's pointer-containing globals with the exact GC via
     // @llvm.global_ctors so stdlib globals (os.Stdout, fmt.ppFree, time.Local, ...)
     // are always rooted before main() / init() run.
-    if (!gc_global_roots.empty()) {
+    if (!gc_global_roots.empty() || !ul.ptr_rtype_regs.empty() || !ul.typeoff_regs.empty() || !ul.method_rtype_regs.empty()) {
         auto* voidTy = llvm::Type::getVoidTy(sess->ctx);
         auto* i32Ty = llvm::Type::getInt32Ty(sess->ctx);
         auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
@@ -940,13 +1145,51 @@ void emit_module_epilogue(llgo2_session* sess,
             ctorTy, llvm::GlobalValue::InternalLinkage, "__llgo2_pkg_ctor", &mod);
         auto* cbb = llvm::BasicBlock::Create(sess->ctx, "entry", ctorFn);
         llvm::IRBuilder<> cb(cbb);
-        auto* regFn = ul.getOrDeclareRuntime("__llgo2_gc_register_global");
-        for (const auto& gr : gc_global_roots) {
-            cb.CreateCall(regFn, {
-                gr.gv,
-                llvm::ConstantInt::get(i64Ty, gr.ptr_data),
-                llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(gr.bitmap)),
-            });
+        if (!gc_global_roots.empty()) {
+            auto* regFn = ul.getOrDeclareRuntime("__llgo2_gc_register_global");
+            for (const auto& gr : gc_global_roots) {
+                cb.CreateCall(regFn, {
+                    gr.gv,
+                    llvm::ConstantInt::get(i64Ty, gr.ptr_data),
+                    llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(gr.bitmap)),
+                });
+            }
+        }
+        if (!ul.is_wasm && !ul.ptr_rtype_regs.empty()) {
+            std::vector<llvm::Constant*> flat;
+            flat.reserve(ul.ptr_rtype_regs.size() * 2);
+            for (const auto& pr : ul.ptr_rtype_regs) {
+                flat.push_back(pr.first);
+                flat.push_back(pr.second);
+            }
+            auto* arrTy = llvm::ArrayType::get(ptrTy, flat.size());
+            auto* tblGV = new llvm::GlobalVariable(
+                mod, arrTy, true, llvm::GlobalValue::InternalLinkage,
+                llvm::ConstantArray::get(arrTy, flat), "__llgo2_ptr_regs");
+            auto* ptrRegFn = ul.getOrDeclareRuntime("__llgo2_rtype_set_ptr_batch");
+            cb.CreateCall(ptrRegFn, {tblGV, llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(ul.ptr_rtype_regs.size()))});
+        }
+        if (!ul.is_wasm && !ul.typeoff_regs.empty()) {
+            std::vector<llvm::Constant*> flat;
+            flat.reserve(ul.typeoff_regs.size() * 2);
+            for (const auto& tr : ul.typeoff_regs) {
+                flat.push_back(tr.first);
+                flat.push_back(tr.second);
+            }
+            auto* arrTy = llvm::ArrayType::get(ptrTy, flat.size());
+            auto* tblGV = new llvm::GlobalVariable(
+                mod, arrTy, true, llvm::GlobalValue::InternalLinkage,
+                llvm::ConstantArray::get(arrTy, flat), "__llgo2_typeoff_regs");
+            auto* toRegFn = ul.getOrDeclareRuntime("__llgo2_rtype_set_type_off_batch");
+            cb.CreateCall(toRegFn, {tblGV, llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(ul.typeoff_regs.size()))});
+        }
+        if (!ul.is_wasm && !ul.method_rtype_regs.empty()) {
+            auto* mRegFn = ul.getOrDeclareRuntime("__llgo2_rtype_set_methods");
+            for (const auto& mr : ul.method_rtype_regs) {
+                cb.CreateCall(mRegFn, {
+                    mr.rtypePtr, mr.methodsPtr, llvm::ConstantInt::get(i64Ty, mr.numMethods),
+                });
+            }
         }
         cb.CreateRetVoid();
         auto* ctorElemTy = llvm::StructType::get(sess->ctx, {i32Ty, ptrTy, ptrTy});

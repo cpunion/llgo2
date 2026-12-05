@@ -605,6 +605,7 @@ func (mb *mirBuilder) lowerAddr(e *hir.Expr) ValueID {
 		var basePtr ValueID
 		if mb.typeKind(base.Type) == hir.TypePointer {
 			basePtr = mb.lowerExpr(base)
+			mb.fn.Emit(mb.curBlock, OpNilCheck, 0, 0, "", 0, e.Line, basePtr)
 		} else {
 			basePtr = mb.lowerAddr(base)
 		}

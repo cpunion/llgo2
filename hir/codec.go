@@ -84,8 +84,13 @@ func Encode(p *Package) ([]byte, error) {
 			writeBool(&sec1, f.Embedded)
 		}
 		writeUvarint(&sec1, uint64(len(td.Methods)))
-		for _, m := range td.Methods {
+		for i, m := range td.Methods {
 			writeUvarint(&sec1, uint64(m))
+			var mt TypeID
+			if i < len(td.MethodTypes) {
+				mt = td.MethodTypes[i]
+			}
+			writeUvarint(&sec1, uint64(mt))
 		}
 	}
 	writeUvarint(&sec1, uint64(len(p.Globals)))
@@ -132,6 +137,11 @@ func Encode(p *Package) ([]byte, error) {
 		for i := range vt.AllMethodNames {
 			writeUvarint(&sec1, uint64(vt.AllMethodNames[i]))
 			writeUvarint(&sec1, uint64(vt.AllMethodSyms[i]))
+			var ds StrID
+			if i < len(vt.AllMethodDirectSyms) {
+				ds = vt.AllMethodDirectSyms[i]
+			}
+			writeUvarint(&sec1, uint64(ds))
 		}
 	}
 
@@ -287,8 +297,10 @@ func Open(data []byte) (*Reader, error) {
 		nm := int(r1.readUvarint())
 		if nm > 0 {
 			td.Methods = make([]StrID, nm)
+			td.MethodTypes = make([]TypeID, nm)
 			for j := 0; j < nm; j++ {
 				td.Methods[j] = StrID(r1.readUvarint())
+				td.MethodTypes[j] = TypeID(r1.readUvarint())
 			}
 		}
 		pkg.Types[i] = td
@@ -365,9 +377,11 @@ func Open(data []byte) (*Reader, error) {
 			if nam > 0 {
 				vt.AllMethodNames = make([]StrID, nam)
 				vt.AllMethodSyms = make([]StrID, nam)
+				vt.AllMethodDirectSyms = make([]StrID, nam)
 				for j := 0; j < nam; j++ {
 					vt.AllMethodNames[j] = StrID(r1.readUvarint())
 					vt.AllMethodSyms[j] = StrID(r1.readUvarint())
+					vt.AllMethodDirectSyms[j] = StrID(r1.readUvarint())
 				}
 			}
 			pkg.VTables[i] = vt

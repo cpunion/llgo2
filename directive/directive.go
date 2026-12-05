@@ -8,8 +8,51 @@ package directive
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
+
+func parseEmbedPatterns(args string) []string {
+	var out []string
+	i := 0
+	for i < len(args) {
+		for i < len(args) && (args[i] == ' ' || args[i] == '\t') {
+			i++
+		}
+		if i >= len(args) {
+			break
+		}
+		c := args[i]
+		if c == '"' || c == '`' {
+			start := i
+			i++
+			for i < len(args) {
+				if c == '"' && args[i] == '\\' && i+1 < len(args) {
+					i += 2
+					continue
+				}
+				if args[i] == c {
+					i++
+					break
+				}
+				i++
+			}
+			tok := args[start:i]
+			if unq, err := strconv.Unquote(tok); err == nil {
+				out = append(out, unq)
+			} else {
+				out = append(out, strings.Trim(tok, "\"`"))
+			}
+		} else {
+			start := i
+			for i < len(args) && args[i] != ' ' && args[i] != '\t' {
+				i++
+			}
+			out = append(out, args[start:i])
+		}
+	}
+	return out
+}
 
 // Kind identifies a parsed directive kind.
 type Kind uint16
@@ -376,7 +419,7 @@ func (p *Pragma) Apply(d RawDirective, parseErr error) {
 	case KindLLGoSkip:
 		p.SkipNames = append(p.SkipNames, strings.Fields(d.Args)...)
 	case KindGoEmbed:
-		p.EmbedPatterns = append(p.EmbedPatterns, strings.Fields(d.Args)...)
+		p.EmbedPatterns = append(p.EmbedPatterns, parseEmbedPatterns(d.Args)...)
 	case KindExport:
 		p.Export = d.Args
 	case KindGoWasmExport, KindLLGoExport:

@@ -42,9 +42,10 @@ func BuildWithDepsAndAST(cp *frontend.CheckedPackage, deps map[string]*Package, 
 		monoMap:      make(map[string]FuncID),
 		globalMap:    make(map[*types2.Var]GlobalID),
 		extMap:       make(map[string]bool),
-		vtableMap:    make(map[string]int32),
-		thunkMap:     make(map[string]FuncID),
-		valWrapMap:   make(map[string]string),
+		vtableMap:        make(map[string]int32),
+		thunkMap:         make(map[string]FuncID),
+		valWrapMap:       make(map[string]string),
+		reflectVTVisited: make(map[string]bool),
 	}
 	// Index generic templates from imported dependency ASTs for cross-package instantiation.
 	for _, dcp := range depCPs {
@@ -135,7 +136,10 @@ func BuildWithDepsAndAST(cp *frontend.CheckedPackage, deps map[string]*Package, 
 							varInitStmts = append(varInitStmts, varInitItem{v: v, gid: gid, expr: initExpr})
 						}
 					} else if vm := cp.Meta.VarByObj[v]; vm != nil && len(vm.EmbedPatterns) > 0 && cp.PkgDir != "" {
-						if data, err := os.ReadFile(filepath.Join(cp.PkgDir, vm.EmbedPatterns[0])); err == nil {
+						if isEmbedFSType(v.Type()) {
+							entries := collectEmbedEntries(cp.PkgDir, vm.EmbedPatterns)
+							varInitStmts = append(varInitStmts, varInitItem{v: v, gid: gid, embedEntries: entries})
+						} else if data, err := os.ReadFile(filepath.Join(cp.PkgDir, vm.EmbedPatterns[0])); err == nil {
 							varInitStmts = append(varInitStmts, varInitItem{v: v, gid: gid, embedBytes: data})
 						}
 					}
@@ -195,7 +199,8 @@ type varInitItem struct {
 	multiVars  []*types2.Var
 	multiGIDs  []GlobalID
 	expr       syntax.Expr
-	embedBytes []byte
+	embedBytes   []byte
+	embedEntries []embedEntry
 }
 
 // FuncSymbol returns the canonical physical symbol name for a Go function or method.
@@ -240,10 +245,11 @@ type builder struct {
 	monoMap      map[string]FuncID
 	globalMap    map[*types2.Var]GlobalID
 	extMap       map[string]bool
-	vtableMap    map[string]int32
-	thunkMap     map[string]FuncID
-	valWrapMap   map[string]string
-	anonSeq      int
+	vtableMap        map[string]int32
+	thunkMap         map[string]FuncID
+	valWrapMap       map[string]string
+	reflectVTVisited map[string]bool
+	anonSeq          int
 }
 
 func (b *builder) registerGlobal(v *types2.Var) GlobalID {
@@ -605,20 +611,13 @@ func (b *builder) internType(t types2.Type) TypeID {
 				if i > 0 {
 					baseName += ","
 				}
-				baseName += types2.TypeString(ta.At(i), func(p *types2.Package) string {
-					if p == nil {
-						return ""
-					}
-					if p.Path() != "" {
-						return p.Path()
-					}
-					return p.Name()
-				})
+				baseName += canonicalTypeKey(ta.At(i))
 			}
 			baseName += "]"
 		}
 		if named.Obj().Pkg() != nil && named.Obj().Parent() != named.Obj().Pkg().Scope() {
-			baseName = fmt.Sprintf("%s#$%d", baseName, id)
+			pos := named.Obj().Pos()
+			baseName = fmt.Sprintf("%s#$%d_%d", baseName, pos.Line(), pos.Col())
 		}
 		td.Name = b.pkg.Intern(baseName)
 	}
@@ -643,24 +642,30 @@ func (b *builder) internType(t types2.Type) TypeID {
 				ms := collectTypeMethods(t)
 				if len(ms) > 0 {
 					seen := make(map[string]bool, len(ms))
-					names := make([]string, 0, len(ms))
+					uniq := make([]*types2.Func, 0, len(ms))
 					for _, fn := range ms {
-						if !seen[fn.Name()] {
+						if fn != nil && !seen[fn.Name()] {
 							seen[fn.Name()] = true
-							names = append(names, fn.Name())
+							uniq = append(uniq, fn)
 						}
 					}
-					sort.Slice(names, func(i, j int) bool {
-						ei := len(names[i]) > 0 && names[i][0] >= 'A' && names[i][0] <= 'Z'
-						ej := len(names[j]) > 0 && names[j][0] >= 'A' && names[j][0] <= 'Z'
+					sort.Slice(uniq, func(i, j int) bool {
+						ni, nj := uniq[i].Name(), uniq[j].Name()
+						ei := len(ni) > 0 && ni[0] >= 'A' && ni[0] <= 'Z'
+						ej := len(nj) > 0 && nj[0] >= 'A' && nj[0] <= 'Z'
 						if ei != ej {
 							return ei
 						}
-						return names[i] < names[j]
+						return ni < nj
 					})
-					td.Methods = make([]StrID, len(names))
-					for i, mn := range names {
-						td.Methods[i] = b.pkg.Intern(mn)
+					td.Methods = make([]StrID, len(uniq))
+					td.MethodTypes = make([]TypeID, len(uniq))
+					for i, fn := range uniq {
+						td.Methods[i] = b.pkg.Intern(fn.Name())
+						if sig, ok := fn.Type().(*types2.Signature); ok && sig != nil {
+							recvless := types2.NewSignatureType(nil, nil, nil, sig.Params(), sig.Results(), sig.Variadic())
+							td.MethodTypes[i] = b.internType(recvless)
+						}
 					}
 				}
 			}
@@ -671,6 +676,21 @@ func (b *builder) internType(t types2.Type) TypeID {
 		td.Elem = b.internType(elemT)
 		td.Len = lanes
 		td.IsMask = isMask
+		// Preserve underlying Go 1.27 struct fields (e.g. float32x4 v128; vals [4]float32)
+		// so reflect.TypeOf(v) emits a complete abi.StructType (NumField, DeepEqual, fmt).
+		if u, ok := t.Underlying().(*types2.Struct); ok && u.NumFields() > 0 {
+			td.Fields = make([]FieldDesc, u.NumFields())
+			for i := 0; i < u.NumFields(); i++ {
+				f := u.Field(i)
+				td.Fields[i] = FieldDesc{
+					Name:     b.pkg.Intern(f.Name()),
+					Type:     b.internType(f.Type()),
+					Offset:   0,
+					Tag:      b.pkg.Intern(u.Tag(i)),
+					Embedded: f.Embedded(),
+				}
+			}
+		}
 		b.pkg.Types[id] = td
 		return id
 	}
@@ -757,6 +777,16 @@ func (b *builder) internType(t types2.Type) TypeID {
 		}
 	}
 	b.pkg.Types[id] = td
+	// Ensure *T is also interned for non-interface named types with pointer methods
+	// (e.g. *time.Time) so reflect.PointerTo(T) resolves PtrToThis with full methods.
+	if named, ok := t.(*types2.Named); ok {
+		if _, isIface := named.Underlying().(*types2.Interface); !isIface {
+			ptrT := types2.NewPointer(t)
+			if len(collectTypeMethods(ptrT)) > 0 {
+				b.internType(ptrT)
+			}
+		}
+	}
 	return id
 }
 
@@ -920,7 +950,7 @@ func (b *builder) buildPackageInit(varInits []varInitItem, initDecls []*syntax.F
 			}
 		}
 		itemRank := func(vi varInitItem) int {
-			if vi.embedBytes != nil {
+			if vi.embedBytes != nil || vi.embedEntries != nil {
 				return 0
 			}
 			if vi.v != nil {
@@ -995,6 +1025,10 @@ func (b *builder) buildPackageInit(varInits []varInitItem, initDecls []*syntax.F
 		}
 		gSym := b.pkg.Globals[vi.gid].Sym
 		vTid := b.internType(vi.v.Type())
+		if vi.embedEntries != nil {
+			stmts = append(stmts, b.lowerEmbedFSInit(vi.v, gSym, vi.embedEntries))
+			continue
+		}
 		if vi.embedBytes != nil {
 			if sl, isSlice := vi.v.Type().Underlying().(*types2.Slice); isSlice {
 				// Emit static backing array global for //go:embed []byte.
@@ -1054,7 +1088,8 @@ func (b *builder) buildPackageInit(varInits []varInitItem, initDecls []*syntax.F
 type funcBuilder struct {
 	b            *builder
 	sig          *types2.Signature
-	typeSubst    map[*types2.TypeParam]types2.Type // Active type param substitutions when monomorphizing generics
+	typeSubst      map[*types2.TypeParam]types2.Type // Active type param substitutions when monomorphizing generics
+	localTypeSubst map[*types2.Named]*types2.Named   // Per-instantiation cache for function-local named types referencing type params
 	body         *FuncBody
 	locals       map[*types2.Var]int32
 	captured     map[*types2.Var]int32 // If inside a closure, maps captured outer var -> field idx in env struct

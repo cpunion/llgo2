@@ -14,20 +14,41 @@ func SIMDVectorSpec(T types2.Type, goarch string) (elem types2.Type, lanes int64
 	if T == nil {
 		return nil, 0, false, false
 	}
-	named, isNamed := types2.Unalias(T).(*types2.Named)
-	if !isNamed || named.Obj() == nil || named.Obj().Pkg() == nil {
-		return nil, 0, false, false
+	if named, isNamed := types2.Unalias(T).(*types2.Named); isNamed && named.Obj() != nil && named.Obj().Pkg() != nil {
+		pkgPath := named.Obj().Pkg().Path()
+		name := named.Obj().Name()
+		switch pkgPath {
+		case "simd/archsimd", "simd/internal/bridge":
+			return parseArchSIMDTypeName(name)
+		case "simd":
+			return parseMidwaySIMDTypeName(name, goarch)
+		}
 	}
-	pkgPath := named.Obj().Pkg().Path()
-	name := named.Obj().Name()
-	switch pkgPath {
-	case "simd/archsimd", "simd/internal/bridge":
-		return parseArchSIMDTypeName(name)
-	case "simd":
-		return parseMidwaySIMDTypeName(name, goarch)
-	default:
-		return nil, 0, false, false
+	// Fallback for defined types over archsimd vector structs (e.g. `type MyVec archsimd.Float32x4`):
+	// Go 1.27 archsimd vector/mask structs have the exact shape `struct { <tag> v128/v256/v512; vals [N]Elem }`.
+	if st, isStruct := T.Underlying().(*types2.Struct); isStruct && st.NumFields() == 2 {
+		f0 := st.Field(0)
+		f1 := st.Field(1)
+		if f0 != nil && f1 != nil {
+			if tagNamed, ok := types2.Unalias(f0.Type()).(*types2.Named); ok &&
+				tagNamed.Obj() != nil && tagNamed.Obj().Pkg() != nil &&
+				tagNamed.Obj().Pkg().Path() == "simd/archsimd" {
+				tn := tagNamed.Obj().Name()
+				if tn == "v128" || tn == "v256" || tn == "v512" {
+					if arr, ok := f1.Type().Underlying().(*types2.Array); ok && arr.Len() > 0 {
+						if elemBasic, ok := arr.Elem().Underlying().(*types2.Basic); ok {
+							isMask := false
+							if named, ok := types2.Unalias(T).(*types2.Named); ok && named.Obj() != nil {
+								isMask = strings.HasPrefix(named.Obj().Name(), "Mask")
+							}
+							return elemBasic, arr.Len(), isMask, true
+						}
+					}
+				}
+			}
+		}
 	}
+	return nil, 0, false, false
 }
 
 // SIMDVectorAlign returns the target-ABI alignment for a SIMD vector of byte

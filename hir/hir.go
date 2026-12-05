@@ -15,8 +15,8 @@ import (
 
 // FormatMagic and FormatVersion identify the .llgounified binary container.
 const (
-	FormatMagic   = "LL2HIR\x00\x03"
-	FormatVersion = uint32(3)
+	FormatMagic   = "LL2HIR\x00\x04"
+	FormatVersion = uint32(4)
 )
 
 // StrID indexes into Package.Strings (deduplicated UTF-8 table).
@@ -108,7 +108,8 @@ type TypeDesc struct {
 	Len         int64
 	IsMask      bool
 	Fields      []FieldDesc
-	Methods     []StrID // Method names on concrete/pointer types for abi.UncommonType (exported-first, sorted)
+	Methods     []StrID  // Method names on concrete/pointer types for abi.UncommonType (exported-first, sorted)
+	MethodTypes []TypeID // Parallel receiver-less TypeSignature IDs for abi.Method.Mtyp
 }
 
 // GlobalDesc describes a package-level variable in Section 1.
@@ -325,8 +326,9 @@ type VTableDesc struct {
 	TypeHash       uint64
 	IfaceType      TypeID
 	Methods        []StrID
-	AllMethodNames []StrID
-	AllMethodSyms  []StrID
+	AllMethodNames      []StrID
+	AllMethodSyms       []StrID
+	AllMethodDirectSyms []StrID // Direct receiver method symbols for abi.Method.Tfn (parallel to AllMethodSyms)
 }
 
 // Package is the in-memory Unified HIR representation of one compiled package.

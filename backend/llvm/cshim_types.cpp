@@ -22,7 +22,7 @@ llvm::StructType* UnitLowering::rmethodStructTy() {
     if (!go_rmethod_ty) {
         auto* i64Ty = llvm::Type::getInt64Ty(ctx);
         auto* ptrTy = llvm::PointerType::getUnqual(ctx);
-        go_rmethod_ty = llvm::StructType::create(ctx, {ptrTy, i64Ty, ptrTy}, "llgo2.rmethod");
+        go_rmethod_ty = llvm::StructType::create(ctx, {ptrTy, i64Ty, ptrTy, ptrTy}, "llgo2.rmethod");
     }
     return go_rmethod_ty;
 }
@@ -264,7 +264,7 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
     if (sym == "__llgo2_rt_init" || sym == "__llgo2_enter_c" ||
         sym == "__llgo2_exit_c" || sym == "__llgo2_yield" ||
         sym == "__llgo2_println_space" || sym == "__llgo2_println_nl" ||
-        sym == "__llgo2_panic_nil" || sym == "__llgo2_panic_div0" || sym == "__llgo2_coro_requeue_self" ||
+        sym == "__llgo2_panic_nil" || sym == "__llgo2_panic_simd_imm" || sym == "__llgo2_panic_div0" || sym == "__llgo2_coro_requeue_self" ||
         sym == "__llgo2_sched_run" || sym == "__llgo2_sched_begin_main" || sym == "__llgo2_gc_collect") {
         ft = llvm::FunctionType::get(voidTy, false);
     } else if (sym == "__llgo2_rt_init_args") {
@@ -279,6 +279,12 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty, i64Ty}, false);
     } else if (sym == "__llgo2_rtype_set_methods") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty}, false);
+    } else if (sym == "__llgo2_rtype_set_ptr" || sym == "__llgo2_rtype_set_type_off") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
+    } else if (sym == "__llgo2_rtype_set_ptr_batch" || sym == "__llgo2_rtype_set_type_off_batch") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
+    } else if (sym == "__llgo2_rtype_eq") {
+        ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy}, false);
     } else if (sym == "__llgo2_coro_spawn" || sym == "__llgo2_coro_run_sync") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
     } else if (sym == "__llgo2_chan_make") {
@@ -309,6 +315,8 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         ft = llvm::FunctionType::get(voidTy, {f64Ty}, false);
     } else if (sym == "__llgo2_println_complex") {
         ft = llvm::FunctionType::get(voidTy, {f64Ty, f64Ty}, false);
+    } else if (sym == "__llgo2_complex128_div") {
+        ft = llvm::FunctionType::get(voidTy, {f64Ty, f64Ty, f64Ty, f64Ty, ptrTy, ptrTy}, false);
     } else if (sym == "__llgo2_println_str") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
     } else if (sym == "__llgo2_println_ptr") {
@@ -367,6 +375,10 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         ft = llvm::FunctionType::get(ptrTy, {i64Ty, i64Ty, ptrTy, ptrTy}, false);
     } else if (sym == "__llgo2_hash_bytes") {
         ft = llvm::FunctionType::get(i64Ty, {ptrTy, i64Ty}, false);
+    } else if (sym == "__llgo2_iface_key_hash") {
+        ft = llvm::FunctionType::get(i64Ty, {ptrTy}, false);
+    } else if (sym == "__llgo2_iface_key_eq") {
+        ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy}, false);
     } else if (sym == "__llgo2_map_set_int" || sym == "__llgo2_map_get_int") {
         ft = llvm::FunctionType::get(ptrTy, {ptrTy, i64Ty}, false);
     } else if (sym == "__llgo2_map_del_int") {
@@ -396,7 +408,7 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
     if (!ft) return nullptr;
     auto* fn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, sym, &mod);
     if (sym == "__llgo2_panic_bounds" || sym == "__llgo2_panic_slice_to_array" ||
-        sym == "__llgo2_panic_nil" || sym == "__llgo2_panic_div0" ||
+        sym == "__llgo2_panic_nil" || sym == "__llgo2_panic_simd_imm" || sym == "__llgo2_panic_div0" ||
         sym == "__llgo2_panic_throw" || sym == "__llgo2_exitsyscall_slow") {
         fn->addFnAttr(llvm::Attribute::Cold);
     }

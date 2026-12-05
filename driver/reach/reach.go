@@ -744,6 +744,7 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 	var seenVTs []vtRef
 	vtSeenMap := make(map[vtRef]bool)
 	enqueuedAllMethods := make(map[vtRef]bool)
+	enqueuedReflectFields := make(map[vtRef]bool)
 	var enqueueAllVTMethods func(vr vtRef)
 	var markPkgReachable func(pkgPath string)
 
@@ -880,18 +881,107 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 		}
 	}
 
-	enqueueAllVTMethods = func(vr vtRef) {
-		if enqueuedAllMethods[vr] {
-			return
+	// Per-package lazy index: elemTypeID -> []ptrTypeID and concreteTypeID -> []reflectOnlyVTIdx
+	type pkgReflectIdx struct {
+		ptrOf     map[hir.TypeID][]hir.TypeID
+		reflVTsOf map[hir.TypeID][]int
+	}
+	pkgReflIndex := make(map[string]*pkgReflectIdx)
+	getPkgReflIdx := func(pkgPath string, r *hir.Reader) *pkgReflectIdx {
+		if idx, ok := pkgReflIndex[pkgPath]; ok {
+			return idx
 		}
-		enqueuedAllMethods[vr] = true
+		idx := &pkgReflectIdx{
+			ptrOf:     make(map[hir.TypeID][]hir.TypeID),
+			reflVTsOf: make(map[hir.TypeID][]int),
+		}
+		for tid, td := range r.Pkg.Types {
+			if td.Kind == hir.TypePointer && td.Elem != 0 {
+				idx.ptrOf[td.Elem] = append(idx.ptrOf[td.Elem], hir.TypeID(tid))
+			}
+		}
+		for vi := range r.Pkg.VTables {
+			vt := &r.Pkg.VTables[vi]
+			if len(vt.Methods) == 0 && len(vt.AllMethodSyms) > 0 && vt.ConcreteType != 0 {
+				idx.reflVTsOf[vt.ConcreteType] = append(idx.reflVTsOf[vt.ConcreteType], vi)
+			}
+		}
+		pkgReflIndex[pkgPath] = idx
+		return idx
+	}
+
+	enqueueAllVTMethods = func(vr vtRef) {
 		r := readers[vr.pkg]
 		if r == nil || r.Pkg == nil || vr.idx < 0 || vr.idx >= len(r.Pkg.VTables) {
 			return
 		}
 		vt := &r.Pkg.VTables[vr.idx]
-		for _, ms := range vt.AllMethodSyms {
-			enqueueSymForPkg(vr.pkg, r.Pkg.Str(ms))
+		if !enqueuedAllMethods[vr] {
+			enqueuedAllMethods[vr] = true
+			for _, ms := range vt.AllMethodSyms {
+				enqueueSymForPkg(vr.pkg, r.Pkg.Str(ms))
+			}
+			for _, ds := range vt.AllMethodDirectSyms {
+				if ds != 0 {
+					enqueueSymForPkg(vr.pkg, r.Pkg.Str(ds))
+				}
+			}
+		}
+		// Only walk nested struct/element/pointer field reflect-only vtables when
+		// package `reflect` is actually reachable (not merely dynamic iface asserts),
+		// preserving tight dead-code pruning for non-reflect binaries (e.g. net/http ServeMux).
+		if !rep.UsesReflect || enqueuedReflectFields[vr] {
+			return
+		}
+		enqueuedReflectFields[vr] = true
+		if vt.ConcreteType != 0 && int(vt.ConcreteType) < len(r.Pkg.Types) {
+			pidx := getPkgReflIdx(vr.pkg, r)
+			if len(pidx.reflVTsOf) > 0 {
+				tvis := map[hir.TypeID]bool{vt.ConcreteType: true}
+				tq := []hir.TypeID{vt.ConcreteType}
+				for len(tq) > 0 {
+					cur := tq[0]
+					tq = tq[1:]
+					for _, rvi := range pidx.reflVTsOf[cur] {
+						rvr := vtRef{pkg: vr.pkg, idx: rvi}
+						if !vtSeenMap[rvr] {
+							vtSeenMap[rvr] = true
+							seenVTs = append(seenVTs, rvr)
+						}
+						if !enqueuedAllMethods[rvr] || !enqueuedReflectFields[rvr] {
+							enqueueAllVTMethods(rvr)
+						}
+					}
+					if int(cur) >= len(r.Pkg.Types) {
+						continue
+					}
+					td := &r.Pkg.Types[cur]
+					pushT := func(nt hir.TypeID) {
+						if nt != 0 && int(nt) < len(r.Pkg.Types) && !tvis[nt] {
+							tvis[nt] = true
+							tq = append(tq, nt)
+						}
+					}
+					if td.Elem != 0 {
+						pushT(td.Elem)
+					}
+					if td.Kind == hir.TypeMap && td.Len > 0 {
+						pushT(hir.TypeID(td.Len))
+					}
+					if td.Kind == hir.TypeStruct || td.Kind == hir.TypeVector {
+						for _, f := range td.Fields {
+							fn := r.Pkg.Str(f.Name)
+							if !f.Embedded && (len(fn) == 0 || fn[0] < 'A' || fn[0] > 'Z') {
+								continue
+							}
+							pushT(f.Type)
+						}
+					}
+					for _, pt := range pidx.ptrOf[cur] {
+						pushT(pt)
+					}
+				}
+			}
 		}
 	}
 

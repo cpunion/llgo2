@@ -256,7 +256,7 @@ llvm::Value* emit_simd_op(
             auto* okBB = llvm::BasicBlock::Create(ctx, "simd.get.ok", llfn);
             builder.CreateCondBr(oob, trapBB, okBB);
             builder.SetInsertPoint(trapBB);
-            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_bounds"), {i64Idx, lim});
+            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_simd_imm"));
             builder.CreateUnreachable();
             builder.SetInsertPoint(okBB);
             curExitBB = okBB;
@@ -277,7 +277,7 @@ llvm::Value* emit_simd_op(
             auto* okBB = llvm::BasicBlock::Create(ctx, "simd.set.ok", llfn);
             builder.CreateCondBr(oob, trapBB, okBB);
             builder.SetInsertPoint(trapBB);
-            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_bounds"), {i64Idx, lim});
+            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_simd_imm"));
             builder.CreateUnreachable();
             builder.SetInsertPoint(okBB);
             curExitBB = okBB;
@@ -407,16 +407,18 @@ llvm::Value* emit_simd_op(
             llvm::Value* od = builder.CreateShuffleVector(x, y, oddMask);
             return vt->isFPOrFPVectorTy() ? builder.CreateFAdd(ev, od) : builder.CreateAdd(ev, od);
         }
-        case SIMDMulWidenLo: {
+        case SIMDMulWidenLo:
+        case SIMDMulWidenHi: {
             llvm::Value *x = argVal(0), *y = argVal(1);
             if (!x || !y || !retTy || !retTy->isVectorTy()) break;
             auto* svt = llvm::cast<llvm::FixedVectorType>(x->getType());
             auto* dvt = llvm::cast<llvm::FixedVectorType>(retTy);
             unsigned half = dvt->getNumElements();
-            llvm::SmallVector<int, 8> loMask;
-            for (unsigned i = 0; i < half; i++) loMask.push_back(static_cast<int>(i));
-            llvm::Value* lx = builder.CreateShuffleVector(x, llvm::PoisonValue::get(svt), loMask);
-            llvm::Value* ly = builder.CreateShuffleVector(y, llvm::PoisonValue::get(svt), loMask);
+            unsigned base = (static_cast<SimdOp>(sop) == SIMDMulWidenHi) ? half : 0;
+            llvm::SmallVector<int, 8> halfMask;
+            for (unsigned i = 0; i < half; i++) halfMask.push_back(static_cast<int>(base + i));
+            llvm::Value* lx = builder.CreateShuffleVector(x, llvm::PoisonValue::get(svt), halfMask);
+            llvm::Value* ly = builder.CreateShuffleVector(y, llvm::PoisonValue::get(svt), halfMask);
             bool uns = isVecElemUnsigned(ul, argTid(0));
             llvm::Value* ex = uns ? builder.CreateZExt(lx, dvt) : builder.CreateSExt(lx, dvt);
             llvm::Value* ey = uns ? builder.CreateZExt(ly, dvt) : builder.CreateSExt(ly, dvt);
@@ -489,6 +491,11 @@ llvm::Value* emit_simd_op(
             auto* vt = llvm::cast<llvm::FixedVectorType>(x->getType());
             unsigned bw = vt->getElementType()->getIntegerBitWidth();
             bool uns = isVecElemUnsigned(ul, argTid(0));
+            // ARM64 NEON SSHL/USHL reads only the signed low 8 bits of each shift lane.
+            if (bw > 8) {
+                auto* i8vt = llvm::FixedVectorType::get(llvm::Type::getInt8Ty(ctx), vt->getNumElements());
+                sv = builder.CreateSExt(builder.CreateTrunc(sv, i8vt), vt);
+            }
             llvm::Value* zero = llvm::Constant::getNullValue(vt);
             llvm::Value* bwVec = splatScalar(builder, llvm::ConstantInt::get(vt->getElementType(), bw), vt->getNumElements());
             llvm::Value* isNeg = builder.CreateICmpSLT(sv, zero);
@@ -497,7 +504,7 @@ llvm::Value* emit_simd_op(
             llvm::Value* lOob = builder.CreateICmpUGE(sv, bwVec);
             llvm::Value* lSafe = builder.CreateSelect(lOob, zero, sv);
             llvm::Value* lRes = builder.CreateSelect(lOob, zero, builder.CreateShl(x, lSafe));
-            // Right shift for sv < 0
+            // Right shift for sv < 0 (note: when bw==8 and sv==-128, negSv==-128 which is >= 8 unsigned).
             llvm::Value* rOob = builder.CreateICmpUGE(negSv, bwVec);
             llvm::Value* rRes = nullptr;
             if (uns) {
@@ -527,6 +534,67 @@ llvm::Value* emit_simd_op(
         case SIMDOnesCount: {
             llvm::Value* x = argVal(0);
             return x ? callVecIntrinsic(mod, builder, llvm::Intrinsic::ctpop, {x->getType()}, {x}) : nullptr;
+        }
+        case SIMDShiftSaturated: {
+            llvm::Value *x = argVal(0), *s = argVal(1);
+            if (!x || !s || !x->getType()->isVectorTy()) break;
+            auto* vt = llvm::cast<llvm::FixedVectorType>(x->getType());
+            bool uns = isVecElemUnsigned(ul, argTid(0));
+            llvm::Value* sv = (s->getType() == vt) ? s : builder.CreateBitCast(s, vt);
+            if (mod.getTargetTriple().isAArch64()) {
+                auto intr = uns ? llvm::Intrinsic::aarch64_neon_uqshl : llvm::Intrinsic::aarch64_neon_sqshl;
+                return callVecIntrinsic(mod, builder, intr, {vt}, {x, sv});
+            }
+            // Portable fallback: per-lane variable shift clamped to signed/unsigned bounds.
+            unsigned bw = vt->getElementType()->getIntegerBitWidth();
+            llvm::Value* zero = llvm::Constant::getNullValue(vt);
+            llvm::Value* bwVec = splatScalar(builder, llvm::ConstantInt::get(vt->getElementType(), bw), vt->getNumElements());
+            llvm::Value* isNeg = builder.CreateICmpSLT(sv, zero);
+            llvm::Value* negSv = builder.CreateNeg(sv);
+            llvm::Value* rOob = builder.CreateICmpUGE(negSv, bwVec);
+            llvm::Value* rRes = nullptr;
+            if (uns) {
+                llvm::Value* rSafe = builder.CreateSelect(rOob, zero, negSv);
+                rRes = builder.CreateSelect(rOob, zero, builder.CreateLShr(x, rSafe));
+            } else {
+                llvm::Value* maxS = splatScalar(builder, llvm::ConstantInt::get(vt->getElementType(), bw - 1), vt->getNumElements());
+                llvm::Value* rSafe = builder.CreateSelect(rOob, maxS, negSv);
+                rRes = builder.CreateAShr(x, rSafe);
+            }
+            llvm::Value* lOob = builder.CreateICmpUGE(sv, bwVec);
+            llvm::Value* lSafe = builder.CreateSelect(lOob, zero, sv);
+            llvm::Value* lSh = builder.CreateShl(x, lSafe);
+            llvm::Value* lRes = nullptr;
+            if (uns) {
+                llvm::Value* maxU = llvm::Constant::getAllOnesValue(vt);
+                llvm::Value* ovf = builder.CreateOr(
+                    builder.CreateAnd(lOob, builder.CreateICmpNE(x, zero)),
+                    builder.CreateICmpNE(builder.CreateLShr(lSh, lSafe), x));
+                lRes = builder.CreateSelect(ovf, maxU, lSh);
+            } else {
+                llvm::Value* maxS = splatScalar(builder, llvm::ConstantInt::get(vt->getElementType(), (uint64_t(1) << (bw - 1)) - 1), vt->getNumElements());
+                llvm::Value* minS = splatScalar(builder, llvm::ConstantInt::get(vt->getElementType(), uint64_t(1) << (bw - 1)), vt->getNumElements());
+                llvm::Value* xNeg = builder.CreateICmpSLT(x, zero);
+                llvm::Value* satLim = builder.CreateSelect(xNeg, minS, maxS);
+                llvm::Value* ovf = builder.CreateOr(
+                    builder.CreateAnd(lOob, builder.CreateICmpNE(x, zero)),
+                    builder.CreateICmpNE(builder.CreateAShr(lSh, lSafe), x));
+                lRes = builder.CreateSelect(ovf, satLim, lSh);
+            }
+            return builder.CreateSelect(isNeg, rRes, lRes);
+        }
+        case SIMDLeadingSignBits: {
+            llvm::Value* x = argVal(0);
+            if (!x || !x->getType()->isVectorTy()) break;
+            auto* vt = llvm::cast<llvm::FixedVectorType>(x->getType());
+            if (mod.getTargetTriple().isAArch64() && vt->getElementType()->getIntegerBitWidth() <= 32) {
+                return callVecIntrinsic(mod, builder, llvm::Intrinsic::aarch64_neon_cls, {vt}, {x});
+            }
+            unsigned bw = vt->getElementType()->getIntegerBitWidth();
+            llvm::Value* sign = builder.CreateAShr(x, splatScalar(builder, llvm::ConstantInt::get(vt->getElementType(), bw - 1), vt->getNumElements()));
+            llvm::Value* diff = builder.CreateXor(x, sign);
+            llvm::Value* lz = callVecIntrinsic(mod, builder, llvm::Intrinsic::ctlz, {vt}, {diff, builder.getInt1(false)});
+            return builder.CreateSub(lz, splatScalar(builder, llvm::ConstantInt::get(vt->getElementType(), 1), vt->getNumElements()));
         }
         case SIMDLeadingZeros: {
             llvm::Value* x = argVal(0);
@@ -579,6 +647,10 @@ llvm::Value* emit_simd_op(
             if (imm == 2) {
                 return builder.CreateOr(builder.CreateAnd(a0, a2), builder.CreateAnd(a1, builder.CreateNot(a2)));
             }
+            if (imm == 3) {
+                // ARM64 bitSelectNot(x, y, mask): if mask then y else x -> (y & mask) | (x &^ mask)
+                return builder.CreateOr(builder.CreateAnd(a1, a2), builder.CreateAnd(a0, builder.CreateNot(a2)));
+            }
             llvm::Value* maskV = (imm == 1) ? a2 : a1;
             llvm::Value* trueV = a0;
             llvm::Value* falseV = (imm == 1) ? a1 : a2;
@@ -619,9 +691,10 @@ llvm::Value* emit_simd_op(
                 llvm::Value* i1v = builder.CreateBitCast(truncB, llvm::FixedVectorType::get(llvm::Type::getInt1Ty(ctx), n));
                 return builder.CreateSExt(i1v, dvt);
             }
-            if (x->getType() == dvt) return x;
-            if (x->getType()->isVectorTy() && x->getType()->getPrimitiveSizeInBits() == dvt->getPrimitiveSizeInBits()) {
-                return builder.CreateBitCast(x, dvt);
+            if (x->getType()->isVectorTy()) {
+                // Go 1.27 simd/archsimd ToMask(): non-zero lane -> all-1s (-1), zero lane -> 0.
+                llvm::Value* nz = builder.CreateICmpNE(x, llvm::Constant::getNullValue(x->getType()));
+                return builder.CreateSExt(nz, dvt);
             }
             return x;
         }
@@ -645,6 +718,9 @@ llvm::Value* emit_simd_op(
             } else {
                 r = callVecIntrinsic(mod, builder, llvm::Intrinsic::vector_reduce_add, {vt}, {x});
             }
+            if (retTy && retTy->isVectorTy()) {
+                return builder.CreateInsertElement(llvm::Constant::getNullValue(retTy), r, builder.getInt32(0));
+            }
             return ul.coerceValue(builder, r, retTy, isVecElemUnsigned(ul, argTid(0)));
         }
         case SIMDReduceMin: {
@@ -652,9 +728,12 @@ llvm::Value* emit_simd_op(
             if (!x || !x->getType()->isVectorTy()) break;
             auto* vt = llvm::cast<llvm::FixedVectorType>(x->getType());
             auto id = vt->isFPOrFPVectorTy()
-                ? llvm::Intrinsic::vector_reduce_fmin
+                ? llvm::Intrinsic::vector_reduce_fminimum
                 : (isVecElemUnsigned(ul, argTid(0)) ? llvm::Intrinsic::vector_reduce_umin : llvm::Intrinsic::vector_reduce_smin);
             llvm::Value* r = callVecIntrinsic(mod, builder, id, {vt}, {x});
+            if (retTy && retTy->isVectorTy()) {
+                return builder.CreateInsertElement(llvm::Constant::getNullValue(retTy), r, builder.getInt32(0));
+            }
             return ul.coerceValue(builder, r, retTy, isVecElemUnsigned(ul, argTid(0)));
         }
         case SIMDReduceMax: {
@@ -662,9 +741,12 @@ llvm::Value* emit_simd_op(
             if (!x || !x->getType()->isVectorTy()) break;
             auto* vt = llvm::cast<llvm::FixedVectorType>(x->getType());
             auto id = vt->isFPOrFPVectorTy()
-                ? llvm::Intrinsic::vector_reduce_fmax
+                ? llvm::Intrinsic::vector_reduce_fmaximum
                 : (isVecElemUnsigned(ul, argTid(0)) ? llvm::Intrinsic::vector_reduce_umax : llvm::Intrinsic::vector_reduce_smax);
             llvm::Value* r = callVecIntrinsic(mod, builder, id, {vt}, {x});
+            if (retTy && retTy->isVectorTy()) {
+                return builder.CreateInsertElement(llvm::Constant::getNullValue(retTy), r, builder.getInt32(0));
+            }
             return ul.coerceValue(builder, r, retTy, isVecElemUnsigned(ul, argTid(0)));
         }
 
@@ -684,34 +766,53 @@ llvm::Value* emit_simd_op(
             auto* svt = llvm::cast<llvm::FixedVectorType>(x->getType());
             auto* dvt = llvm::cast<llvm::FixedVectorType>(retTy);
             llvm::Value* src = x;
+            bool needZeroPad = false;
+            llvm::FixedVectorType* convDstTy = dvt;
             if (svt->getNumElements() > dvt->getNumElements()) {
-                // ExtendLo* / ConvertLo*: extract low half first.
-                llvm::SmallVector<int, 16> loMask;
-                for (unsigned i = 0; i < dvt->getNumElements(); i++) loMask.push_back(static_cast<int>(i));
-                src = builder.CreateShuffleVector(x, llvm::PoisonValue::get(svt), loMask);
+                // ExtendLo* / ConvertLo* (imm==0) or ExtendHi* (imm==1): extract half first.
+                unsigned base = (imm == 1) ? (svt->getNumElements() - dvt->getNumElements()) : 0;
+                llvm::SmallVector<int, 16> halfMask;
+                for (unsigned i = 0; i < dvt->getNumElements(); i++) halfMask.push_back(static_cast<int>(base + i));
+                src = builder.CreateShuffleVector(x, llvm::PoisonValue::get(svt), halfMask);
                 svt = llvm::cast<llvm::FixedVectorType>(src->getType());
+            } else if (svt->getNumElements() < dvt->getNumElements()) {
+                // Narrowing conversion with zero upper half (e.g. Float64x2 -> Float32x4):
+                // convert <srcN x srcElem> -> <srcN x dstElem>, then zero-pad to <dstN x dstElem>.
+                convDstTy = llvm::FixedVectorType::get(dvt->getElementType(), svt->getNumElements());
+                needZeroPad = true;
             }
             bool srcUns = isVecElemUnsigned(ul, argTid(0));
             bool dstUns = isVecElemUnsigned(ul, retTid);
             auto* se = svt->getElementType();
             auto* de = dvt->getElementType();
-            if (se == de) return src;
-            if (se->isIntegerTy() && de->isFloatingPointTy()) {
-                return srcUns ? builder.CreateUIToFP(src, dvt) : builder.CreateSIToFP(src, dvt);
-            }
-            if (se->isFloatingPointTy() && de->isIntegerTy()) {
-                return dstUns ? builder.CreateFPToUI(src, dvt) : builder.CreateFPToSI(src, dvt);
-            }
-            if (se->isFloatingPointTy() && de->isFloatingPointTy()) {
-                return builder.CreateFPCast(src, dvt);
-            }
-            if (se->isIntegerTy() && de->isIntegerTy()) {
-                if (se->getIntegerBitWidth() < de->getIntegerBitWidth()) {
-                    return srcUns ? builder.CreateZExt(src, dvt) : builder.CreateSExt(src, dvt);
+            llvm::Value* res = src;
+            if (se != de) {
+                if (se->isIntegerTy() && de->isFloatingPointTy()) {
+                    res = srcUns ? builder.CreateUIToFP(src, convDstTy) : builder.CreateSIToFP(src, convDstTy);
+                } else if (se->isFloatingPointTy() && de->isIntegerTy()) {
+                    // Use saturating FP->Int intrinsics so NaN -> 0 and overflow clamps cleanly
+                    // (lowers to a single fcvtzs/fcvtzu on ARM64 NEON without LLVM poison).
+                    auto intr = dstUns ? llvm::Intrinsic::fptoui_sat : llvm::Intrinsic::fptosi_sat;
+                    res = callVecIntrinsic(mod, builder, intr, {convDstTy, svt}, {src});
+                } else if (se->isFloatingPointTy() && de->isFloatingPointTy()) {
+                    res = builder.CreateFPCast(src, convDstTy);
+                } else if (se->isIntegerTy() && de->isIntegerTy()) {
+                    if (se->getIntegerBitWidth() < de->getIntegerBitWidth()) {
+                        res = srcUns ? builder.CreateZExt(src, convDstTy) : builder.CreateSExt(src, convDstTy);
+                    } else {
+                        res = builder.CreateTrunc(src, convDstTy);
+                    }
                 }
-                return builder.CreateTrunc(src, dvt);
             }
-            return src;
+            if (needZeroPad) {
+                llvm::Value* zeroMid = llvm::Constant::getNullValue(convDstTy);
+                llvm::SmallVector<int, 16> padMask;
+                for (unsigned i = 0; i < dvt->getNumElements(); i++) {
+                    padMask.push_back(i < svt->getNumElements() ? static_cast<int>(i) : static_cast<int>(svt->getNumElements()));
+                }
+                res = builder.CreateShuffleVector(res, zeroMid, padMask);
+            }
+            return res;
         }
         case SIMDTruncTo: {
             llvm::Value* x = argVal(0);
@@ -838,20 +939,40 @@ llvm::Value* emit_simd_op(
             auto* byteVecTy = llvm::FixedVectorType::get(i8Ty, totalBytes);
             llvm::Value* bx = builder.CreateBitCast(x, byteVecTy);
             llvm::Value* by = builder.CreateBitCast(y, byteVecTy);
-            if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(shiftV)) {
-                unsigned s = static_cast<unsigned>(ci->getZExtValue()) % totalBytes;
+            // Go 1.27 archsimd ConcatShiftBytesRight(y, shift): concatenates (x_hi : y_lo)
+            // and shifts right by `shift` bytes (extracting bytes [shift .. shift+N-1] from [y, x]).
+            // Out-of-range shift (>= totalBytes) must panic with out-of-range immediate.
+            llvm::Value* sh64 = ul.coerceValue(builder, shiftV, i64Ty, ul.isUnsignedType(argTid(2)));
+            if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(sh64)) {
+                uint64_t s = ci->getZExtValue();
+                if (s >= totalBytes) {
+                    builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_simd_imm"));
+                    builder.CreateUnreachable();
+                    auto* contBB = llvm::BasicBlock::Create(ctx, "simd.ext.dead", llfn);
+                    builder.SetInsertPoint(contBB);
+                    curExitBB = contBB;
+                    return llvm::Constant::getNullValue(vt);
+                }
                 llvm::SmallVector<int, 64> mask;
                 for (unsigned i = 0; i < totalBytes; i++) mask.push_back(static_cast<int>(s + i));
-                llvm::Value* resB = builder.CreateShuffleVector(bx, by, mask);
+                llvm::Value* resB = builder.CreateShuffleVector(by, bx, mask);
                 return builder.CreateBitCast(resB, vt);
             }
-            // Dynamic shift fallback via 2x stack buffer.
+            llvm::Value* oob = builder.CreateICmpUGE(sh64, llvm::ConstantInt::get(i64Ty, totalBytes));
+            auto* trapBB = llvm::BasicBlock::Create(ctx, "simd.ext.oob", llfn);
+            auto* okBB = llvm::BasicBlock::Create(ctx, "simd.ext.ok", llfn);
+            builder.CreateCondBr(oob, trapBB, okBB);
+            builder.SetInsertPoint(trapBB);
+            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_simd_imm"));
+            builder.CreateUnreachable();
+            builder.SetInsertPoint(okBB);
+            curExitBB = okBB;
+            // Dynamic shift fallback via 2x stack buffer [y, x].
             llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
             auto* buf = eb.CreateAlloca(llvm::ArrayType::get(i8Ty, totalBytes * 2));
-            builder.CreateStore(bx, buf);
-            builder.CreateStore(by, builder.CreateInBoundsGEP(i8Ty, buf, llvm::ConstantInt::get(i64Ty, totalBytes)));
-            llvm::Value* off = builder.CreateURem(ul.coerceValue(builder, shiftV, i64Ty, true), llvm::ConstantInt::get(i64Ty, totalBytes));
-            llvm::Value* srcP = builder.CreateInBoundsGEP(i8Ty, buf, off);
+            builder.CreateStore(by, buf);
+            builder.CreateStore(bx, builder.CreateInBoundsGEP(i8Ty, buf, llvm::ConstantInt::get(i64Ty, totalBytes)));
+            llvm::Value* srcP = builder.CreateInBoundsGEP(i8Ty, buf, sh64);
             return builder.CreateLoad(vt, srcP);
         }
         case SIMDLookupOrZero: {
@@ -888,8 +1009,14 @@ llvm::Value* emit_simd_op(
             unsigned laneY = (imm == 1 || imm == 2) ? 1 : 0;
             llvm::Value* a = builder.CreateExtractElement(vx, builder.getInt32(laneX));
             llvm::Value* b = builder.CreateExtractElement(vy, builder.getInt32(laneY));
-            // Portable exact 64x64->128 GF(2) carryless multiply (LLVM lowers cleanly on all targets;
-            // on ARM64+PMULL or x86+PCLMULQDQ, hardware intrinsics can also be selected via FMV).
+            // On Apple Silicon ARM64 (apple-m1+), PMULL is always available: emit single hardware pmull64.
+            if (mod.getTargetTriple().isAArch64() && mod.getTargetTriple().isOSDarwin()) {
+                llvm::Function* pmullFn = llvm::Intrinsic::getOrInsertDeclaration(
+                    &mod, llvm::Intrinsic::aarch64_neon_pmull64);
+                llvm::Value* res = builder.CreateCall(pmullFn, {a, b});
+                return builder.CreateBitCast(res, retTy ? retTy : vt);
+            }
+            // Portable exact 64x64->128 GF(2) carryless multiply fallback.
             auto* i128Ty = llvm::Type::getIntNTy(ctx, 128);
             llvm::Value* a128 = builder.CreateZExt(a, i128Ty);
             llvm::Value* b128 = builder.CreateZExt(b, i128Ty);
@@ -929,8 +1056,95 @@ llvm::Value* emit_simd_op(
                 ul.getOrDeclareRuntime("__llgo2_alloc"),
                 {llvm::ConstantInt::get(i64Ty, sz)});
             builder.CreateStore(x, heapPtr);
+            // Resolve canonical *abi.Type for the corresponding 128-bit simd/archsimd type.
+            llvm::Constant* rtypePtr = llvm::ConstantPointerNull::get(ptrTy);
+            uint32_t stid = argTid(0);
+            std::string archKey;
+            if (stid > 0 && stid < ul.types.size()) {
+                const std::string& sn = ul.types[stid].name;
+                if (sn == "simd.Int8s") archKey = "simd/archsimd.Int8x16";
+                else if (sn == "simd.Int16s") archKey = "simd/archsimd.Int16x8";
+                else if (sn == "simd.Int32s") archKey = "simd/archsimd.Int32x4";
+                else if (sn == "simd.Int64s") archKey = "simd/archsimd.Int64x2";
+                else if (sn == "simd.Uint8s") archKey = "simd/archsimd.Uint8x16";
+                else if (sn == "simd.Uint16s") archKey = "simd/archsimd.Uint16x8";
+                else if (sn == "simd.Uint32s") archKey = "simd/archsimd.Uint32x4";
+                else if (sn == "simd.Uint64s") archKey = "simd/archsimd.Uint64x2";
+                else if (sn == "simd.Float32s") archKey = "simd/archsimd.Float32x4";
+                else if (sn == "simd.Float64s") archKey = "simd/archsimd.Float64x2";
+                else if (sn == "simd.Mask8s") archKey = "simd/archsimd.Mask8x16";
+                else if (sn == "simd.Mask16s") archKey = "simd/archsimd.Mask16x8";
+                else if (sn == "simd.Mask32s") archKey = "simd/archsimd.Mask32x4";
+                else if (sn == "simd.Mask64s") archKey = "simd/archsimd.Mask64x2";
+            }
+            if (!archKey.empty()) {
+                auto it = ul.rtypes_by_canon.find(archKey);
+                if (it != ul.rtypes_by_canon.end()) {
+                    rtypePtr = it->second;
+                } else {
+                    std::string gvName = "__llgo2_rt." + archKey;
+                    if (auto* gv = mod.getGlobalVariable(gvName)) {
+                        rtypePtr = llvm::ConstantExpr::getGetElementPtr(
+                            i8Ty, gv, llvm::ConstantInt::get(i64Ty, 48));
+                    } else {
+                        // Synthesize a canonical LinkOnceODR StructType wrapper so cross-package
+                        // type assertions `v.ToArch().(archsimd.T)` match by exact pointer identity.
+                        auto* i8TyTop = llvm::Type::getInt8Ty(ctx);
+                        std::string shortDisp = "archsimd." + archKey.substr(strlen("simd/archsimd."));
+                        std::vector<uint8_t> nameBytes = {1u, static_cast<uint8_t>(shortDisp.size())};
+                        nameBytes.insert(nameBytes.end(), shortDisp.begin(), shortDisp.end());
+                        auto* nameCda = llvm::ConstantDataArray::get(ctx, nameBytes);
+                        std::vector<uint8_t> pkgBytes = {0u, static_cast<uint8_t>(strlen("simd/archsimd"))};
+                        const char* pkgStr = "simd/archsimd";
+                        pkgBytes.insert(pkgBytes.end(), pkgStr, pkgStr + strlen(pkgStr));
+                        auto* pkgCda = llvm::ConstantDataArray::get(ctx, pkgBytes);
+                        auto* pkgGV = new llvm::GlobalVariable(
+                            mod, pkgCda->getType(), true, llvm::GlobalValue::PrivateLinkage,
+                            pkgCda, ".abiname.toarch." + shortDisp);
+                        auto* bodyTy = llvm::StructType::get(ctx, {ul.rtypeStructTy(), ptrTy, ul.sliceStructTy()});
+                        auto* wrapTy = llvm::StructType::get(ctx, {ul.rtypeMetaStructTy(), bodyTy, nameCda->getType()});
+                        uint64_t h = 14695981039346656037ULL;
+                        for (unsigned char c : archKey) { h ^= c; h *= 1099511628211ULL; }
+                        auto* abiVal = llvm::ConstantStruct::get(ul.rtypeStructTy(), {
+                            llvm::ConstantInt::get(i64Ty, sz),
+                            llvm::ConstantInt::get(i64Ty, 0),
+                            llvm::ConstantInt::get(i32Ty, static_cast<uint32_t>(h)),
+                            llvm::ConstantInt::get(i8TyTop, 4), // TFlagNamed
+                            llvm::ConstantInt::get(i8TyTop, static_cast<uint8_t>(sz > 16 ? 16 : sz)),
+                            llvm::ConstantInt::get(i8TyTop, static_cast<uint8_t>(sz > 16 ? 16 : sz)),
+                            llvm::ConstantInt::get(i8TyTop, 25), // abi.Struct
+                            llvm::ConstantPointerNull::get(ptrTy),
+                            llvm::ConstantPointerNull::get(ptrTy),
+                            llvm::ConstantInt::get(i32Ty, 80),
+                            llvm::ConstantInt::get(i32Ty, 0),
+                        });
+                        auto* bodyVal = llvm::ConstantStruct::get(bodyTy, {
+                            abiVal, pkgGV, llvm::Constant::getNullValue(ul.sliceStructTy()),
+                        });
+                        auto* symCda = llvm::ConstantDataArray::getString(ctx, archKey, true);
+                        auto* symGV = new llvm::GlobalVariable(
+                            mod, symCda->getType(), true, llvm::GlobalValue::PrivateLinkage,
+                            symCda, ".sym.toarch." + shortDisp);
+                        auto* metaVal = llvm::ConstantStruct::get(ul.rtypeMetaStructTy(), {
+                            llvm::ConstantInt::get(i64Ty, 0x4C4C474F32525459ULL),
+                            llvm::ConstantInt::get(i64Ty, h),
+                            symGV,
+                            llvm::ConstantInt::get(i64Ty, archKey.size()),
+                            llvm::ConstantPointerNull::get(ptrTy),
+                            llvm::ConstantInt::get(i64Ty, 0),
+                        });
+                        auto* wrapGV = new llvm::GlobalVariable(
+                            mod, wrapTy, false, llvm::GlobalValue::LinkOnceODRLinkage,
+                            llvm::ConstantStruct::get(wrapTy, {metaVal, bodyVal, nameCda}),
+                            gvName);
+                        llvm::Constant* gepIdx[2] = {llvm::ConstantInt::get(i32Ty, 0), llvm::ConstantInt::get(i32Ty, 1)};
+                        rtypePtr = llvm::ConstantExpr::getInBoundsGetElementPtr(wrapTy, wrapGV, gepIdx);
+                        ul.rtypes_by_canon[archKey] = rtypePtr;
+                    }
+                }
+            }
             llvm::Value* iv = llvm::UndefValue::get(ul.ifaceStructTy());
-            iv = builder.CreateInsertValue(iv, llvm::ConstantPointerNull::get(ptrTy), {0});
+            iv = builder.CreateInsertValue(iv, rtypePtr, {0});
             iv = builder.CreateInsertValue(iv, heapPtr, {1});
             return iv;
         }

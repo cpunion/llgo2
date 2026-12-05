@@ -466,7 +466,13 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		var prunedInitStmts map[int]bool
 		if reachRep != nil {
 			keepFuncs = reachRep.ReachableFuncs[impPath]
+			if keepFuncs == nil {
+				keepFuncs = map[hir.FuncID]bool{}
+			}
 			keepVTs = reachRep.ReachableVTables[impPath]
+			if keepVTs == nil {
+				keepVTs = map[int]bool{}
+			}
 			prunedInitStmts = reachRep.PrunedInitStmts[impPath]
 		}
 		objKey := objKeysByPath[impPath]
@@ -821,35 +827,37 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 
 	for vi, vt := range reader.Pkg.VTables {
 		if keepVTs != nil && !keepVTs[vi] {
-			unit.VTables = append(unit.VTables, backend.VTableDecl{
-				Sym:          reader.Pkg.Str(vt.Sym),
-				ConcreteSym:  reader.Pkg.Str(vt.ConcreteSym),
-				ConcreteType: vt.ConcreteType,
-				TypeHash:     vt.TypeHash,
-			})
+			// Pruned vtable: keep index placeholder only (ConcreteType=0) so
+			// cshim_rtti.cpp emits ZERO RTTI/ctor entries for dead types.
+			unit.VTables = append(unit.VTables, backend.VTableDecl{})
 			continue
 		}
 		ms := make([]string, len(vt.Methods))
 		for i, m := range vt.Methods {
 			ms[i] = reader.Pkg.Str(m)
 		}
-		var amNames, amSyms []string
+		var amNames, amSyms, amDirectSyms []string
 		if !pruneReflect {
 			amNames = make([]string, len(vt.AllMethodNames))
 			amSyms = make([]string, len(vt.AllMethodSyms))
+			amDirectSyms = make([]string, len(vt.AllMethodNames))
 			for i := range vt.AllMethodNames {
 				amNames[i] = reader.Pkg.Str(vt.AllMethodNames[i])
 				amSyms[i] = reader.Pkg.Str(vt.AllMethodSyms[i])
+				if i < len(vt.AllMethodDirectSyms) && vt.AllMethodDirectSyms[i] != 0 {
+					amDirectSyms[i] = reader.Pkg.Str(vt.AllMethodDirectSyms[i])
+				}
 			}
 		}
 		unit.VTables = append(unit.VTables, backend.VTableDecl{
-			Sym:            reader.Pkg.Str(vt.Sym),
-			ConcreteSym:    reader.Pkg.Str(vt.ConcreteSym),
-			ConcreteType:   vt.ConcreteType,
-			TypeHash:       vt.TypeHash,
-			Methods:        ms,
-			AllMethodNames: amNames,
-			AllMethodSyms:  amSyms,
+			Sym:                 reader.Pkg.Str(vt.Sym),
+			ConcreteSym:         reader.Pkg.Str(vt.ConcreteSym),
+			ConcreteType:        vt.ConcreteType,
+			TypeHash:            vt.TypeHash,
+			Methods:             ms,
+			AllMethodNames:      amNames,
+			AllMethodSyms:       amSyms,
+			AllMethodDirectSyms: amDirectSyms,
 		})
 	}
 
@@ -1052,6 +1060,12 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		roots = append(roots, unit.InitSyms...)
 		for _, vt := range unit.VTables {
 			roots = append(roots, vt.Methods...)
+			roots = append(roots, vt.AllMethodSyms...)
+			for _, ds := range vt.AllMethodDirectSyms {
+				if ds != "" {
+					roots = append(roots, ds)
+				}
+			}
 		}
 		for _, lf := range loweredMap {
 			roots = append(roots, lf.AllocName, lf.ResumeName, lf.SpawnName)

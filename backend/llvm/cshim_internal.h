@@ -237,6 +237,9 @@ enum SimdOp : uint16_t {
     SIMDCarrylessMul = 69,
     SIMDMulWidenLo = 70,
     SIMDToArch = 71,
+    SIMDLeadingSignBits = 72,
+    SIMDShiftSaturated = 73,
+    SIMDMulWidenHi = 74,
 };
 
 enum MirFlags : uint32_t {
@@ -326,6 +329,7 @@ struct WireType {
     uint64_t bitmap = 0;
     std::vector<WireField> fields;
     std::vector<std::string> methods;
+    std::vector<uint32_t> method_types;
 };
 
 enum CabiCallConv : uint8_t {
@@ -415,6 +419,12 @@ struct WireFunc {
     std::vector<WireBlock> blocks;
 };
 
+struct RTypeMethodsReg {
+    llvm::Constant* rtypePtr = nullptr;
+    llvm::Constant* methodsPtr = nullptr;
+    int64_t numMethods = 0;
+};
+
 struct UnitLowering {
     llvm::LLVMContext& ctx;
     llvm::Module& mod;
@@ -427,6 +437,14 @@ struct UnitLowering {
     std::unordered_map<std::string, llvm::Function*> funcs_by_goname;
     std::unordered_map<std::string, WireCABISig> cabi_by_sym;
     std::unordered_map<std::string, llvm::GlobalVariable*> globals_by_sym;
+    std::unordered_map<std::string, llvm::Constant*> rtypes_by_canon;
+    std::unordered_map<uint32_t, llvm::Constant*> rtype_by_tid;
+    std::unordered_map<std::string, llvm::Constant*> rtype_by_canon_sym;
+    uint32_t rtype_seq = 0;
+    std::unordered_map<llvm::Constant*, llvm::Constant*> ptr_elem_by_rtype;
+    std::vector<std::pair<llvm::Constant*, llvm::Constant*>> ptr_rtype_regs;
+    std::vector<std::pair<llvm::Constant*, llvm::Constant*>> typeoff_regs;
+    std::vector<RTypeMethodsReg> method_rtype_regs;
     std::vector<llvm::Constant*> vtables;
     llvm::StructType* go_string_ty = nullptr;
     llvm::StructType* go_slice_ty = nullptr;
@@ -465,12 +483,6 @@ struct GlobalRootInfo {
     uint64_t bitmap = 0;
 };
 
-struct RTypeMethodsReg {
-    llvm::Constant* rtypePtr = nullptr;
-    llvm::Constant* methodsPtr = nullptr;
-    int64_t numMethods = 0;
-};
-
 void session_set_module_layout(llgo2_session* sess, llvm::Module& mod, const std::string& triple_str);
 int optimize_and_emit(llgo2_session* sess,
                       llvm::Module& mod,
@@ -485,6 +497,11 @@ void decode_rtti_and_vtables(llgo2_session* sess,
                              UnitLowering& ul,
                              WireReader& r,
                              std::vector<RTypeMethodsReg>& vtable_method_regs);
+
+llvm::Constant* emit_or_get_rtype(llgo2_session* sess,
+                                  llvm::Module& mod,
+                                  UnitLowering& ul,
+                                  uint32_t tid);
 
 llvm::Value* emit_simd_op(
     llvm::Module& mod,

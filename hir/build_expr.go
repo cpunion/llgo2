@@ -20,6 +20,20 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 	line := uint32(e.Pos().Line())
 
 	if tv.Value != nil {
+		// If the resolved Go type is float or complex, even an integer constant
+		// (e.g. generic T(math.MaxUint64) instantiated with T=float64) must lower
+		// as a float/complex constant via Float64Val instead of int64(-1).
+		if bt, ok := resT.Underlying().(*types2.Basic); ok {
+			if bt.Info()&types2.IsFloat != 0 && (tv.Value.Kind() == constant.Int || tv.Value.Kind() == constant.Float) {
+				v, _ := constant.Float64Val(tv.Value)
+				return Expr{Kind: ExprConstFloat, Type: tid, FloatVal: v, Line: line}
+			}
+			if bt.Info()&types2.IsComplex != 0 && (tv.Value.Kind() == constant.Int || tv.Value.Kind() == constant.Float || tv.Value.Kind() == constant.Complex) {
+				re, _ := constant.Float64Val(constant.Real(tv.Value))
+				im, _ := constant.Float64Val(constant.Imag(tv.Value))
+				return Expr{Kind: ExprConstComplex, Type: tid, FloatVal: re, IntVal: int64(math.Float64bits(im)), Line: line}
+			}
+		}
 		switch tv.Value.Kind() {
 		case constant.Int:
 			if v, ok := constant.Int64Val(tv.Value); ok {
@@ -223,109 +237,7 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 		}
 
 	case *syntax.CompositeLit:
-		switch u := resT.Underlying().(type) {
-		case *types2.Struct:
-			args := make([]Expr, 0, len(x.ElemList))
-			fidxs := make([]int32, 0, len(x.ElemList))
-			for i, elt := range x.ElemList {
-				if kv, ok := elt.(*syntax.KeyValueExpr); ok {
-					if kn, ok := kv.Key.(*syntax.Name); ok {
-						fi := findStructField(u, kn.Value)
-						if fi >= 0 {
-							fidxs = append(fidxs, int32(fi))
-							ev := fb.lowerExpr(kv.Value)
-							ev = fb.maybeBoxInterface(ev, fb.b.cp.Info.Types[kv.Value].Type, u.Field(fi).Type(), line)
-							args = append(args, ev)
-						}
-					}
-				} else {
-					fidxs = append(fidxs, int32(i))
-					ev := fb.lowerExpr(elt)
-					if i < u.NumFields() {
-						ev = fb.maybeBoxInterface(ev, fb.b.cp.Info.Types[elt].Type, u.Field(i).Type(), line)
-					}
-					args = append(args, ev)
-				}
-			}
-			return Expr{Kind: ExprComposite, Type: tid, Args: args, FieldInits: fidxs, Line: line}
-		case *types2.Slice:
-			if fb.inPkgInit && len(x.ElemList) >= 4 {
-				if arrSym, arrTid, n, ok := fb.b.tryCreateConstSliceBacking(u, x); ok {
-					intTid := fb.b.internType(types2.Typ[types2.Int])
-					return Expr{
-						Kind: ExprSlice,
-						Type: tid,
-						Args: []Expr{
-							{Kind: ExprGlobal, Type: arrTid, ExtSym: arrSym, Line: line},
-							{Kind: ExprConstInt, Type: intTid, IntVal: 0, Line: line},
-							{Kind: ExprConstInt, Type: intTid, IntVal: n, Line: line},
-						},
-						Line: line,
-					}
-				}
-			}
-			args := make([]Expr, 0, len(x.ElemList))
-			fidxs := make([]int32, 0, len(x.ElemList))
-			nextIdx := int32(0)
-			for _, elt := range x.ElemList {
-				if kv, ok := elt.(*syntax.KeyValueExpr); ok {
-					if ktv := fb.b.cp.Info.Types[kv.Key]; ktv.Value != nil {
-						if ki, ok := constant.Int64Val(ktv.Value); ok {
-							nextIdx = int32(ki)
-						}
-					}
-					ev := fb.lowerExpr(kv.Value)
-					ev = fb.maybeBoxInterface(ev, fb.resolveType(fb.b.cp.Info.Types[kv.Value].Type), u.Elem(), line)
-					args = append(args, ev)
-					fidxs = append(fidxs, nextIdx)
-					nextIdx++
-				} else {
-					ev := fb.lowerExpr(elt)
-					ev = fb.maybeBoxInterface(ev, fb.resolveType(fb.b.cp.Info.Types[elt].Type), u.Elem(), line)
-					args = append(args, ev)
-					fidxs = append(fidxs, nextIdx)
-					nextIdx++
-				}
-			}
-			return Expr{Kind: ExprComposite, Type: tid, Args: args, FieldInits: fidxs, Line: line}
-		case *types2.Array:
-			args := make([]Expr, 0, len(x.ElemList))
-			fidxs := make([]int32, 0, len(x.ElemList))
-			nextIdx := int32(0)
-			for _, elt := range x.ElemList {
-				if kv, ok := elt.(*syntax.KeyValueExpr); ok {
-					if ktv := fb.b.cp.Info.Types[kv.Key]; ktv.Value != nil {
-						if ki, ok := constant.Int64Val(ktv.Value); ok {
-							nextIdx = int32(ki)
-						}
-					}
-					ev := fb.lowerExpr(kv.Value)
-					ev = fb.maybeBoxInterface(ev, fb.resolveType(fb.b.cp.Info.Types[kv.Value].Type), u.Elem(), line)
-					args = append(args, ev)
-					fidxs = append(fidxs, nextIdx)
-					nextIdx++
-				} else {
-					ev := fb.lowerExpr(elt)
-					ev = fb.maybeBoxInterface(ev, fb.resolveType(fb.b.cp.Info.Types[elt].Type), u.Elem(), line)
-					args = append(args, ev)
-					fidxs = append(fidxs, nextIdx)
-					nextIdx++
-				}
-			}
-			return Expr{Kind: ExprComposite, Type: tid, Args: args, FieldInits: fidxs, Line: line}
-		case *types2.Map:
-			args := make([]Expr, 0, len(x.ElemList)*2)
-			for _, elt := range x.ElemList {
-				if kv, ok := elt.(*syntax.KeyValueExpr); ok {
-					ke := fb.lowerExpr(kv.Key)
-					ke = fb.maybeBoxInterface(ke, fb.resolveType(fb.b.cp.Info.Types[kv.Key].Type), u.Key(), line)
-					ve := fb.lowerExpr(kv.Value)
-					ve = fb.maybeBoxInterface(ve, fb.resolveType(fb.b.cp.Info.Types[kv.Value].Type), u.Elem(), line)
-					args = append(args, ke, ve)
-				}
-			}
-			return Expr{Kind: ExprComposite, Type: tid, Args: args, Line: line}
-		}
+		return fb.lowerCompositeLit(x, resT, tid, line)
 
 	case *syntax.SliceExpr:
 		base := fb.lowerExpr(x.X)
@@ -414,6 +326,11 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 					return fb.lowerMinMax(bi.Name() == "max", tid, x.ArgList, line)
 				case "delete":
 					args := fb.lowerExprs(x.ArgList)
+					if len(args) == 2 {
+						if mt, ok := fb.resolveType(fb.b.cp.Info.Types[x.ArgList[0]].Type).Underlying().(*types2.Map); ok {
+							args[1] = fb.maybeBoxInterface(args[1], fb.resolveType(fb.b.cp.Info.Types[x.ArgList[1]].Type), mt.Key(), line)
+						}
+					}
 					return Expr{Kind: ExprDelete, Type: tid, Args: args, Line: line}
 				case "close":
 					args := fb.lowerExprs(x.ArgList)
@@ -652,6 +569,11 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 					origFn := fn.Origin()
 					if fd, isGen := fb.b.genericFuncs[origFn]; isGen {
 						targs := extractRecvTypeArgs(recvType)
+						if inst, isInst := fb.b.cp.Info.Instances[selExpr.Sel]; isInst {
+							for ti := 0; ti < inst.TypeArgs.Len(); ti++ {
+								targs = append(targs, fb.resolveType(inst.TypeArgs.At(ti)))
+							}
+						}
 						fid := fb.b.instantiateGenericFunc(origFn, fd, targs)
 						return fb.makeLocalFuncCall(fid, tid, fullArgs, line)
 					}
@@ -738,6 +660,11 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 					origFn := fn.Origin()
 					if fd, isGen := fb.b.genericFuncs[origFn]; isGen {
 						targs := extractRecvTypeArgs(recvType)
+						if inst, isInst := fb.b.cp.Info.Instances[selExpr.Sel]; isInst {
+							for ti := 0; ti < inst.TypeArgs.Len(); ti++ {
+								targs = append(targs, fb.resolveType(inst.TypeArgs.At(ti)))
+							}
+						}
 						fid := fb.b.instantiateGenericFunc(origFn, fd, targs)
 						return fb.makeLocalFuncCall(fid, tid, fullArgs, line)
 					}
@@ -799,7 +726,12 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 				}
 			}
 		}
-		return Expr{Kind: ExprIndex, Type: tid, Args: []Expr{fb.lowerExpr(x.X), fb.lowerExpr(x.Index)}, Line: line}
+		baseExpr := fb.lowerExpr(x.X)
+		idxExpr := fb.lowerExpr(x.Index)
+		if mt, ok := fb.resolveType(fb.b.cp.Info.Types[x.X].Type).Underlying().(*types2.Map); ok {
+			idxExpr = fb.maybeBoxInterface(idxExpr, fb.resolveType(fb.b.cp.Info.Types[x.Index].Type), mt.Key(), line)
+		}
+		return Expr{Kind: ExprIndex, Type: tid, Args: []Expr{baseExpr, idxExpr}, Line: line}
 	}
 	return Expr{Kind: ExprInvalid, Type: tid, Line: line}
 }
@@ -919,4 +851,121 @@ func (fb *funcBuilder) markAddrEscapes(e Expr) {
 			}
 		}
 	}
+}
+
+func (fb *funcBuilder) lowerCompositeLit(x *syntax.CompositeLit, resT types2.Type, tid TypeID, line uint32) Expr {
+	if resT == nil {
+		return Expr{Kind: ExprConstNil, Type: tid, Line: line}
+	}
+	switch u := resT.Underlying().(type) {
+	case *types2.Pointer:
+		// Go spec: elided composite literals inside []*T, [N]*T, map[K]*T have type *T
+		// and denote &T{...} allocated on the heap.
+		elemT := u.Elem()
+		elemTid := fb.b.internType(elemT)
+		inner := fb.lowerCompositeLit(x, elemT, elemTid, line)
+		return Expr{Kind: ExprAddr, Type: tid, Args: []Expr{inner}, Line: line}
+	case *types2.Struct:
+		args := make([]Expr, 0, len(x.ElemList))
+		fidxs := make([]int32, 0, len(x.ElemList))
+		for i, elt := range x.ElemList {
+			if kv, ok := elt.(*syntax.KeyValueExpr); ok {
+				if kn, ok := kv.Key.(*syntax.Name); ok {
+					fi := findStructField(u, kn.Value)
+					if fi >= 0 {
+						fidxs = append(fidxs, int32(fi))
+						ev := fb.lowerExpr(kv.Value)
+						ev = fb.maybeBoxInterface(ev, fb.resolveType(fb.b.cp.Info.Types[kv.Value].Type), u.Field(fi).Type(), line)
+						args = append(args, ev)
+					}
+				}
+			} else {
+				fidxs = append(fidxs, int32(i))
+				ev := fb.lowerExpr(elt)
+				if i < u.NumFields() {
+					ev = fb.maybeBoxInterface(ev, fb.resolveType(fb.b.cp.Info.Types[elt].Type), u.Field(i).Type(), line)
+				}
+				args = append(args, ev)
+			}
+		}
+		return Expr{Kind: ExprComposite, Type: tid, Args: args, FieldInits: fidxs, Line: line}
+	case *types2.Slice:
+		if fb.inPkgInit && len(x.ElemList) >= 4 {
+			if arrSym, arrTid, n, ok := fb.b.tryCreateConstSliceBacking(u, x); ok {
+				intTid := fb.b.internType(types2.Typ[types2.Int])
+				return Expr{
+					Kind: ExprSlice,
+					Type: tid,
+					Args: []Expr{
+						{Kind: ExprGlobal, Type: arrTid, ExtSym: arrSym, Line: line},
+						{Kind: ExprConstInt, Type: intTid, IntVal: 0, Line: line},
+						{Kind: ExprConstInt, Type: intTid, IntVal: n, Line: line},
+					},
+					Line: line,
+				}
+			}
+		}
+		args := make([]Expr, 0, len(x.ElemList))
+		fidxs := make([]int32, 0, len(x.ElemList))
+		nextIdx := int32(0)
+		for _, elt := range x.ElemList {
+			if kv, ok := elt.(*syntax.KeyValueExpr); ok {
+				if ktv := fb.b.cp.Info.Types[kv.Key]; ktv.Value != nil {
+					if ki, ok := constant.Int64Val(ktv.Value); ok {
+						nextIdx = int32(ki)
+					}
+				}
+				ev := fb.lowerExpr(kv.Value)
+				ev = fb.maybeBoxInterface(ev, fb.resolveType(fb.b.cp.Info.Types[kv.Value].Type), u.Elem(), line)
+				args = append(args, ev)
+				fidxs = append(fidxs, nextIdx)
+				nextIdx++
+			} else {
+				ev := fb.lowerExpr(elt)
+				ev = fb.maybeBoxInterface(ev, fb.resolveType(fb.b.cp.Info.Types[elt].Type), u.Elem(), line)
+				args = append(args, ev)
+				fidxs = append(fidxs, nextIdx)
+				nextIdx++
+			}
+		}
+		return Expr{Kind: ExprComposite, Type: tid, Args: args, FieldInits: fidxs, Line: line}
+	case *types2.Array:
+		args := make([]Expr, 0, len(x.ElemList))
+		fidxs := make([]int32, 0, len(x.ElemList))
+		nextIdx := int32(0)
+		for _, elt := range x.ElemList {
+			if kv, ok := elt.(*syntax.KeyValueExpr); ok {
+				if ktv := fb.b.cp.Info.Types[kv.Key]; ktv.Value != nil {
+					if ki, ok := constant.Int64Val(ktv.Value); ok {
+						nextIdx = int32(ki)
+					}
+				}
+				ev := fb.lowerExpr(kv.Value)
+				ev = fb.maybeBoxInterface(ev, fb.resolveType(fb.b.cp.Info.Types[kv.Value].Type), u.Elem(), line)
+				args = append(args, ev)
+				fidxs = append(fidxs, nextIdx)
+				nextIdx++
+			} else {
+				ev := fb.lowerExpr(elt)
+				ev = fb.maybeBoxInterface(ev, fb.resolveType(fb.b.cp.Info.Types[elt].Type), u.Elem(), line)
+				args = append(args, ev)
+				fidxs = append(fidxs, nextIdx)
+				nextIdx++
+			}
+		}
+		return Expr{Kind: ExprComposite, Type: tid, Args: args, FieldInits: fidxs, Line: line}
+	case *types2.Map:
+		args := make([]Expr, 0, len(x.ElemList)*2)
+		for _, elt := range x.ElemList {
+			if kv, ok := elt.(*syntax.KeyValueExpr); ok {
+				ke := fb.lowerExpr(kv.Key)
+				ke = fb.maybeBoxInterface(ke, fb.resolveType(fb.b.cp.Info.Types[kv.Key].Type), u.Key(), line)
+				ve := fb.lowerExpr(kv.Value)
+				ve = fb.maybeBoxInterface(ve, fb.resolveType(fb.b.cp.Info.Types[kv.Value].Type), u.Elem(), line)
+				args = append(args, ke, ve)
+			}
+		}
+		return Expr{Kind: ExprComposite, Type: tid, Args: args, Line: line}
+	}
+	return Expr{Kind: ExprConstNil, Type: tid, Line: line}
 }

@@ -547,6 +547,15 @@ func importCrossPkgInlines(
 				}
 				ntd.Methods = nm
 			}
+			if len(td.MethodTypes) > 0 {
+				nmt := make([]hir.TypeID, len(td.MethodTypes))
+				for mi, mt := range td.MethodTypes {
+					if mt != 0 {
+						nmt[mi] = mt + off.typeBase
+					}
+				}
+				ntd.MethodTypes = nmt
+			}
 			unit.Types = append(unit.Types, ntd)
 		}
 		importedPkgs[cand.pkgPath] = off

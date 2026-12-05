@@ -56,8 +56,9 @@ type VTableDecl struct {
 	ConcreteType   hir.TypeID
 	TypeHash       uint64
 	Methods        []string
-	AllMethodNames []string
-	AllMethodSyms  []string
+	AllMethodNames      []string
+	AllMethodSyms       []string
+	AllMethodDirectSyms []string
 }
 
 // TypeGCInfo carries precomputed exact GC pointer metadata for a HIR type.

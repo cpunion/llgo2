@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/internal/gofront/syntax"
@@ -465,10 +466,17 @@ func decodeAPIFiles(s string) ([]frontend.SourceFile, bool) {
 	return out, true
 }
 
+var expAtomicTmpSeq uint64
+
 func writeAtomic(path string, data []byte) error {
-	tmp := path + ".tmp"
+	seq := atomic.AddUint64(&expAtomicTmpSeq, 1)
+	tmp := fmt.Sprintf("%s.%d.%d.tmp", path, os.Getpid(), seq)
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }

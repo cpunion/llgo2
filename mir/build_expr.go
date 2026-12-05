@@ -48,11 +48,13 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		return mb.lowerAddr(&e.Args[0])
 	case hir.ExprDeref:
 		ptr := mb.lowerExpr(&e.Args[0])
+		mb.fn.Emit(mb.curBlock, OpNilCheck, 0, 0, "", 0, e.Line, ptr)
 		return mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", 0, e.Line, ptr, mb.curMem)
 	case hir.ExprField:
 		base := &e.Args[0]
 		if mb.typeKind(base.Type) == hir.TypePointer {
 			ptr := mb.lowerExpr(base)
+			mb.fn.Emit(mb.curBlock, OpNilCheck, 0, 0, "", 0, e.Line, ptr)
 			structTid := mb.pkg.Types[base.Type].Elem
 			fptr := mb.fn.Emit(mb.curBlock, OpFieldAddr, structTid, int64(e.FieldIdx), "", 0, e.Line, ptr)
 			return mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", 0, e.Line, fptr, mb.curMem)
@@ -509,6 +511,21 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 				mb.curMem = res
 				return res
 			}
+			// Zero-copy string([]byte) inside immediate string comparison (even at -O0,
+			// matching cmd/compile's bytes.Equal == 0 allocs contract).
+			markZeroCopyBytesToStr := func(arg *hir.Expr, vid ValueID) {
+				if arg.Kind == hir.ExprConvert && len(arg.Args) == 1 && int(vid) < len(mb.fn.Values) {
+					srcT := arg.Args[0].Type
+					if int(srcT) < len(mb.pkg.Types) && mb.pkg.Types[srcT].Kind == hir.TypeSlice {
+						et := mb.pkg.Types[srcT].Elem
+						if int(et) < len(mb.pkg.Types) && mb.pkg.Types[et].Kind == hir.TypeUint8 {
+							mb.fn.Values[vid].Flags |= FlagStackSlice
+						}
+					}
+				}
+			}
+			markZeroCopyBytesToStr(&e.Args[0], lhs)
+			markZeroCopyBytesToStr(&e.Args[1], rhs)
 			if e.Op == hir.BinEq || e.Op == hir.BinNeq {
 				eq := mb.fn.Emit(mb.curBlock, OpStringEq, e.Type, 0, "", 0, e.Line, lhs, rhs, mb.curMem)
 				mb.curMem = eq
@@ -740,10 +757,21 @@ func (mb *mirBuilder) lowerMinMax(e *hir.Expr) ValueID {
 	if e.Kind == hir.ExprMax {
 		cmpOp = OpCmpGt
 	}
+	ek := mb.typeKind(e.Type)
 	for i := 1; i < len(e.Args); i++ {
 		cand := mb.lowerExpr(&e.Args[i])
+		if ek == hir.TypeFloat32 || ek == hir.TypeFloat64 {
+			// Go 1.21+ spec: float min/max propagates NaN and orders -0.0 < +0.0,
+			// which matches IEEE 754-2019 llvm.minimum / llvm.maximum (single fmin/fmax).
+			intr := "llvm.minimum"
+			if e.Kind == hir.ExprMax {
+				intr = "llvm.maximum"
+			}
+			cur = mb.fn.Emit(mb.curBlock, OpIntrinsic, e.Type, -1, intr, 0, e.Line, cur, cand, mb.curMem)
+			continue
+		}
 		var takeCand ValueID
-		if mb.typeKind(e.Type) == hir.TypeString {
+		if ek == hir.TypeString {
 			c := mb.fn.Emit(mb.curBlock, OpForeignCall, 0, 0, "__llgo2_str_cmp", FlagNonBlocking, e.Line, cand, cur, mb.curMem)
 			mb.curMem = c
 			z := mb.fn.Emit(mb.curBlock, OpConstInt, 0, 0, "", 0, e.Line)

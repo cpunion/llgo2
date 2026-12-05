@@ -56,8 +56,14 @@ func runDevirt(fn *mir.Func, pkg *hir.Package, stats *Stats) {
 		}
 		mk := &fn.Values[mkID]
 		mkArgs := fn.ValueArgs(mkID)
-		if mk.AuxSym == "" || len(mkArgs) == 0 {
+		if mk.AuxSym == "" || mk.AuxInt < 0 || len(mkArgs) == 0 {
 			continue
+		}
+		if pkg != nil && int(mkArgs[0]) < len(fn.Values) {
+			srcTid := fn.Values[mkArgs[0]].Type
+			if int(srcTid) < len(pkg.Types) && pkg.Types[srcTid].Kind == hir.TypeInterface {
+				continue
+			}
 		}
 		// Rewrite OpIfaceInvoke(iface, a1, ..., mem) -> OpCall(concreteRecv, a1, ..., mem).
 		directSym := mk.AuxSym + "." + v.AuxSym

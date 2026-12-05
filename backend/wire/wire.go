@@ -14,8 +14,8 @@ import (
 
 // Magic and Version identify the Low-MIR wire format consumed by cshim.cpp.
 const (
-	Magic   = "LL2MIR\x00\x06"
-	Version = uint32(6)
+	Magic   = "LL2MIR\x00\x07"
+	Version = uint32(7)
 )
 
 // Encode serializes unit into a flat, little-endian binary buffer optimized
@@ -77,8 +77,13 @@ func Encode(unit *backend.Unit) []byte {
 			}
 		}
 		writeU32(&w, uint32(len(td.Methods)))
-		for _, m := range td.Methods {
+		for mi, m := range td.Methods {
 			writeStr(&w, strOf(m))
+			var mt hir.TypeID
+			if mi < len(td.MethodTypes) {
+				mt = td.MethodTypes[mi]
+			}
+			writeU32(&w, uint32(mt))
 		}
 	}
 
@@ -171,6 +176,11 @@ func Encode(unit *backend.Unit) []byte {
 		for i := range vt.AllMethodNames {
 			writeStr(&w, vt.AllMethodNames[i])
 			writeStr(&w, vt.AllMethodSyms[i])
+			var ds string
+			if i < len(vt.AllMethodDirectSyms) {
+				ds = vt.AllMethodDirectSyms[i]
+			}
+			writeStr(&w, ds)
 		}
 	}
 

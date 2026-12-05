@@ -95,6 +95,9 @@ const (
 	SIMDCarrylessMul          SIMDOp = 69 // carryless multiply (imm: 0=even, 1=odd, 2=evenodd, 3=oddeven)
 	SIMDMulWidenLo            SIMDOp = 70 // widening multiply of low half
 	SIMDToArch                SIMDOp = 71 // box Midway vector as empty interface (any)
+	SIMDLeadingSignBits       SIMDOp = 72 // VCLS: count leading redundant sign bits
+	SIMDShiftSaturated        SIMDOp = 73 // VSQSHL/VUQSHL: saturating variable shift
+	SIMDMulWidenHi            SIMDOp = 74 // widening multiply of high half
 )
 
 // MidwayArchStringSym maps Go 1.27 simd Midway bodyless String() methods onto
@@ -160,6 +163,12 @@ func MatchSIMDCall(sym string, pkg *hir.Package, retTid hir.TypeID) (SIMDOp, int
 		return SIMDInvalid, 0, false
 	}
 
+	// Handle generic package-level `simd.<Type>FromArch[simd/archsimd.<ArchType>]`
+	// BEFORE splitting on '.' (because the type argument contains a '.').
+	if isMidway && (strings.HasSuffix(rest, "FromArch") || strings.Contains(rest, "FromArch[")) {
+		return SIMDBitcast, 0, true
+	}
+
 	// Split method receiver if present: "Float32x4.Add" -> recv="Float32x4", name="Add".
 	recv := ""
 	name := rest
@@ -177,7 +186,7 @@ func MatchSIMDCall(sym string, pkg *hir.Package, retTid hir.TypeID) (SIMDOp, int
 		}
 	}
 
-	// Package-level Load* / Broadcast* constructors.
+	// Package-level Load* / Broadcast* / *FromArch constructors.
 	if recv == "" {
 		if strings.HasPrefix(name, "Load") {
 			if strings.HasSuffix(name, "Array") {
@@ -193,6 +202,9 @@ func MatchSIMDCall(sym string, pkg *hir.Package, retTid hir.TypeID) (SIMDOp, int
 		}
 		if strings.HasPrefix(name, "Mask") && strings.HasSuffix(name, "FromBits") {
 			return SIMDToMask, 1, true
+		}
+		if isMidway && (strings.HasSuffix(name, "FromArch") || strings.Contains(name, "FromArch[")) {
+			return SIMDBitcast, 0, true
 		}
 		return SIMDInvalid, 0, false
 	}
@@ -255,6 +267,8 @@ func MatchSIMDCall(sym string, pkg *hir.Package, retTid hir.TypeID) (SIMDOp, int
 		return SIMDAddPairs, 0, true
 	case "MulWidenLo":
 		return SIMDMulWidenLo, 0, true
+	case "MulWidenHi":
+		return SIMDMulWidenHi, 0, true
 
 	// Bitwise & Shifts
 	case "And":
@@ -275,6 +289,8 @@ func MatchSIMDCall(sym string, pkg *hir.Package, retTid hir.TypeID) (SIMDOp, int
 		return SIMDShiftAllRight, 0, true
 	case "Shift":
 		return SIMDShift, 0, true
+	case "ShiftSaturated":
+		return SIMDShiftSaturated, 0, true
 	case "RotateAllLeft":
 		return SIMDRotateAllLeft, 0, true
 	case "RotateAllRight":
@@ -283,6 +299,8 @@ func MatchSIMDCall(sym string, pkg *hir.Package, retTid hir.TypeID) (SIMDOp, int
 		return SIMDOnesCount, 0, true
 	case "LeadingZeros":
 		return SIMDLeadingZeros, 0, true
+	case "LeadingSignBits":
+		return SIMDLeadingSignBits, 0, true
 
 	// Comparisons & Masks
 	case "Equal":
@@ -297,9 +315,14 @@ func MatchSIMDCall(sym string, pkg *hir.Package, retTid hir.TypeID) (SIMDOp, int
 		return SIMDGreater, 0, true
 	case "GreaterEqual":
 		return SIMDGreaterEqual, 0, true
-	case "bitSelect":
-		// Go 1.27 archsimd internal ARM64 bitSelect(x, y, mask): (x & mask) | (y &^ mask)
+	case "bitSelect", "BitSelect":
+		// Go 1.27 archsimd ARM64 bitSelect / WASM BitSelect(x, y, mask): (x & mask) | (y &^ mask)
 		return SIMDIfElse, 2, true
+	case "bitSelectNot":
+		// Go 1.27 archsimd ARM64 bitSelectNot(x, y, mask): (y & mask) | (x &^ mask)
+		return SIMDIfElse, 3, true
+	case "asMask":
+		return SIMDBitcast, 0, true
 	case "broadcast1To2", "broadcast1To4", "broadcast1To8", "broadcast1To16":
 		return SIMDBroadcast, 1, true
 	case "IfElse":
@@ -316,10 +339,16 @@ func MatchSIMDCall(sym string, pkg *hir.Package, retTid hir.TypeID) (SIMDOp, int
 	// Reductions
 	case "ReduceSum", "Sum":
 		return SIMDReduceSum, 0, true
+	case "reduceSum":
+		return SIMDReduceSum, 1, true
 	case "ReduceMin":
 		return SIMDReduceMin, 0, true
+	case "reduceMin":
+		return SIMDReduceMin, 1, true
 	case "ReduceMax":
 		return SIMDReduceMax, 0, true
+	case "reduceMax":
+		return SIMDReduceMax, 1, true
 
 	// Permutes & Table/Crypto
 	case "InterleaveLo":
@@ -340,7 +369,7 @@ func MatchSIMDCall(sym string, pkg *hir.Package, retTid hir.TypeID) (SIMDOp, int
 		return SIMDConcatShiftBytesRight, 0, true
 	case "LookupOrZero":
 		return SIMDLookupOrZero, 0, true
-	case "CarrylessMultiplyEven":
+	case "CarrylessMultiplyEven", "carrylessMultiplyWidenLo":
 		return SIMDCarrylessMul, 0, true
 	case "CarrylessMultiplyOdd":
 		return SIMDCarrylessMul, 1, true
@@ -361,6 +390,8 @@ func MatchSIMDCall(sym string, pkg *hir.Package, retTid hir.TypeID) (SIMDOp, int
 		return SIMDBitcast, 0, true
 	case strings.HasPrefix(name, "ConvertTo"), strings.HasPrefix(name, "ConvertLo"), strings.HasPrefix(name, "ExtendLo"):
 		return SIMDConvert, 0, true
+	case strings.HasPrefix(name, "ExtendHi"):
+		return SIMDConvert, 1, true
 	case strings.HasPrefix(name, "TruncTo"):
 		return SIMDTruncTo, 0, true
 	case strings.HasPrefix(name, "SaturateTo"):

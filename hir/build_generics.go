@@ -155,6 +155,68 @@ func extractRecvTypeArgs(recvType types2.Type) []types2.Type {
 
 // substType recursively replaces *types2.TypeParam with concrete types during monomorphization.
 func substType(t types2.Type, m map[*types2.TypeParam]types2.Type) types2.Type {
+	return substTypeWithMemo(t, m, nil)
+}
+
+func typeContainsParam(t types2.Type, m map[*types2.TypeParam]types2.Type, vis map[types2.Type]bool) bool {
+	if t == nil || len(m) == 0 || vis[t] {
+		return false
+	}
+	vis[t] = true
+	switch x := t.(type) {
+	case *types2.TypeParam:
+		_, ok := m[x]
+		return ok
+	case *types2.Alias:
+		return typeContainsParam(types2.Unalias(x), m, vis)
+	case *types2.Pointer:
+		return typeContainsParam(x.Elem(), m, vis)
+	case *types2.Slice:
+		return typeContainsParam(x.Elem(), m, vis)
+	case *types2.Array:
+		return typeContainsParam(x.Elem(), m, vis)
+	case *types2.Map:
+		return typeContainsParam(x.Key(), m, vis) || typeContainsParam(x.Elem(), m, vis)
+	case *types2.Chan:
+		return typeContainsParam(x.Elem(), m, vis)
+	case *types2.Tuple:
+		for i := 0; i < x.Len(); i++ {
+			if typeContainsParam(x.At(i).Type(), m, vis) {
+				return true
+			}
+		}
+		return false
+	case *types2.Signature:
+		if x.Recv() != nil && typeContainsParam(x.Recv().Type(), m, vis) {
+			return true
+		}
+		return typeContainsParam(x.Params(), m, vis) || typeContainsParam(x.Results(), m, vis)
+	case *types2.Struct:
+		for i := 0; i < x.NumFields(); i++ {
+			if typeContainsParam(x.Field(i).Type(), m, vis) {
+				return true
+			}
+		}
+		return false
+	case *types2.Named:
+		if ta := x.TypeArgs(); ta != nil && ta.Len() > 0 {
+			for i := 0; i < ta.Len(); i++ {
+				if typeContainsParam(ta.At(i), m, vis) {
+					return true
+				}
+			}
+			return false
+		}
+		if x.Obj() != nil && (x.Obj().Pkg() == nil || x.Obj().Parent() != x.Obj().Pkg().Scope()) {
+			return typeContainsParam(x.Underlying(), m, vis)
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func substTypeWithMemo(t types2.Type, m map[*types2.TypeParam]types2.Type, memo map[*types2.Named]*types2.Named) types2.Type {
 	if t == nil || len(m) == 0 {
 		return t
 	}
@@ -164,33 +226,40 @@ func substType(t types2.Type, m map[*types2.TypeParam]types2.Type) types2.Type {
 			return rep
 		}
 		return x
+	case *types2.Alias:
+		u := types2.Unalias(x)
+		nu := substTypeWithMemo(u, m, memo)
+		if nu == u {
+			return x
+		}
+		return nu
 	case *types2.Pointer:
-		elem := substType(x.Elem(), m)
+		elem := substTypeWithMemo(x.Elem(), m, memo)
 		if elem == x.Elem() {
 			return x
 		}
 		return types2.NewPointer(elem)
 	case *types2.Slice:
-		elem := substType(x.Elem(), m)
+		elem := substTypeWithMemo(x.Elem(), m, memo)
 		if elem == x.Elem() {
 			return x
 		}
 		return types2.NewSlice(elem)
 	case *types2.Array:
-		elem := substType(x.Elem(), m)
+		elem := substTypeWithMemo(x.Elem(), m, memo)
 		if elem == x.Elem() {
 			return x
 		}
 		return types2.NewArray(elem, x.Len())
 	case *types2.Map:
-		k := substType(x.Key(), m)
-		v := substType(x.Elem(), m)
+		k := substTypeWithMemo(x.Key(), m, memo)
+		v := substTypeWithMemo(x.Elem(), m, memo)
 		if k == x.Key() && v == x.Elem() {
 			return x
 		}
 		return types2.NewMap(k, v)
 	case *types2.Chan:
-		elem := substType(x.Elem(), m)
+		elem := substTypeWithMemo(x.Elem(), m, memo)
 		if elem == x.Elem() {
 			return x
 		}
@@ -200,7 +269,7 @@ func substType(t types2.Type, m map[*types2.TypeParam]types2.Type) types2.Type {
 		vars := make([]*types2.Var, x.Len())
 		for i := 0; i < x.Len(); i++ {
 			v := x.At(i)
-			nt := substType(v.Type(), m)
+			nt := substTypeWithMemo(v.Type(), m, memo)
 			if nt != v.Type() {
 				changed = true
 				vars[i] = types2.NewVar(v.Pos(), v.Pkg(), v.Name(), nt)
@@ -216,7 +285,7 @@ func substType(t types2.Type, m map[*types2.TypeParam]types2.Type) types2.Type {
 		var recv *types2.Var
 		changed := false
 		if x.Recv() != nil {
-			nt := substType(x.Recv().Type(), m)
+			nt := substTypeWithMemo(x.Recv().Type(), m, memo)
 			if nt != x.Recv().Type() {
 				changed = true
 				recv = types2.NewVar(x.Recv().Pos(), x.Recv().Pkg(), x.Recv().Name(), nt)
@@ -224,8 +293,8 @@ func substType(t types2.Type, m map[*types2.TypeParam]types2.Type) types2.Type {
 				recv = x.Recv()
 			}
 		}
-		pTup := substType(x.Params(), m).(*types2.Tuple)
-		rTup := substType(x.Results(), m).(*types2.Tuple)
+		pTup := substTypeWithMemo(x.Params(), m, memo).(*types2.Tuple)
+		rTup := substTypeWithMemo(x.Results(), m, memo).(*types2.Tuple)
 		if !changed && pTup == x.Params() && rTup == x.Results() {
 			return x
 		}
@@ -237,7 +306,7 @@ func substType(t types2.Type, m map[*types2.TypeParam]types2.Type) types2.Type {
 		for i := 0; i < x.NumFields(); i++ {
 			f := x.Field(i)
 			tags[i] = x.Tag(i)
-			nt := substType(f.Type(), m)
+			nt := substTypeWithMemo(f.Type(), m, memo)
 			if nt != f.Type() {
 				changed = true
 				fields[i] = types2.NewField(f.Pos(), f.Pkg(), f.Name(), nt, f.Embedded())
@@ -255,7 +324,7 @@ func substType(t types2.Type, m map[*types2.TypeParam]types2.Type) types2.Type {
 			changed := false
 			newArgs := make([]types2.Type, ta.Len())
 			for i := 0; i < ta.Len(); i++ {
-				nt := substType(ta.At(i), m)
+				nt := substTypeWithMemo(ta.At(i), m, memo)
 				if nt != ta.At(i) {
 					changed = true
 				}
@@ -266,6 +335,25 @@ func substType(t types2.Type, m map[*types2.TypeParam]types2.Type) types2.Type {
 				if err == nil && inst != nil {
 					return inst
 				}
+			}
+			return x
+		}
+		// Function-local named types inside generic functions (e.g. `type result struct { res T; err error }`)
+		// have no TypeArgs of their own, yet their underlying type references enclosing TypeParams.
+		if x.Obj() != nil && (x.Obj().Pkg() == nil || x.Obj().Parent() != x.Obj().Pkg().Scope()) {
+			if memo != nil {
+				if cached, ok := memo[x]; ok {
+					return cached
+				}
+			}
+			if typeContainsParam(x.Underlying(), m, make(map[types2.Type]bool)) {
+				if memo == nil {
+					memo = make(map[*types2.Named]*types2.Named)
+				}
+				nn := types2.NewNamed(x.Obj(), nil, nil)
+				memo[x] = nn
+				nn.SetUnderlying(substTypeWithMemo(x.Underlying(), m, memo))
+				return nn
 			}
 		}
 		return x
@@ -321,7 +409,7 @@ func (b *builder) instantiateGenericFunc(origFn *types2.Func, fd *syntax.FuncDec
 	for i, ta := range typeArgs {
 		u := unaliasTypeDeep(ta)
 		cleanArgs[i] = u
-		argNames[i] = u.String()
+		argNames[i] = canonicalTypeKey(u)
 	}
 	typeArgs = cleanArgs
 	baseSym := FuncSymbol(origFn)
@@ -333,13 +421,17 @@ func (b *builder) instantiateGenericFunc(origFn *types2.Func, fd *syntax.FuncDec
 	origSig, _ := origFn.Type().(*types2.Signature)
 	tparamMap := make(map[*types2.TypeParam]types2.Type)
 	if origSig != nil {
+		argIdx := 0
 		if origSig.RecvTypeParams() != nil && origSig.RecvTypeParams().Len() > 0 {
-			for i := 0; i < origSig.RecvTypeParams().Len() && i < len(typeArgs); i++ {
-				tparamMap[origSig.RecvTypeParams().At(i)] = typeArgs[i]
+			for i := 0; i < origSig.RecvTypeParams().Len() && argIdx < len(typeArgs); i++ {
+				tparamMap[origSig.RecvTypeParams().At(i)] = typeArgs[argIdx]
+				argIdx++
 			}
-		} else if origSig.TypeParams() != nil && origSig.TypeParams().Len() > 0 {
-			for i := 0; i < origSig.TypeParams().Len() && i < len(typeArgs); i++ {
-				tparamMap[origSig.TypeParams().At(i)] = typeArgs[i]
+		}
+		if origSig.TypeParams() != nil && origSig.TypeParams().Len() > 0 {
+			for i := 0; i < origSig.TypeParams().Len() && argIdx < len(typeArgs); i++ {
+				tparamMap[origSig.TypeParams().At(i)] = typeArgs[argIdx]
+				argIdx++
 			}
 		}
 	}
@@ -389,7 +481,8 @@ func (b *builder) instantiateGenericFunc(origFn *types2.Func, fd *syntax.FuncDec
 	fb := &funcBuilder{
 		b:         b,
 		sig:       concSig,
-		typeSubst: tparamMap,
+		typeSubst:      tparamMap,
+		localTypeSubst: make(map[*types2.Named]*types2.Named),
 		body:      &FuncBody{Func: fid},
 		locals:    make(map[*types2.Var]int32),
 	}
