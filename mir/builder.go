@@ -32,7 +32,7 @@ func BuildFunc(pkg *hir.Package, fsum *hir.FuncSummary, body *hir.FuncBody, spec
 		indirectLocal: make([]bool, len(body.Locals)),
 		indirectPtrTy: make([]hir.TypeID, len(body.Locals)),
 		labelBlocks:   make(map[hir.StrID]BlockID),
-		useDynDefer:   hasDeferStmt(body.Stmts),
+		useDynDefer:   needsDynDefer(body.Stmts),
 	}
 
 	paramIdx := 0
@@ -167,8 +167,9 @@ type edgeMem struct {
 }
 
 type openDefer struct {
-	expr       hir.Expr
-	activeSlot ValueID
+	fnSlot ValueID
+	sigTid hir.TypeID
+	line   uint32
 }
 
 type mirBuilder struct {
@@ -210,22 +211,36 @@ func (mb *mirBuilder) localAddr(idx int32, line uint32) ValueID {
 	return mb.localSlot[idx]
 }
 
-func hasLoopDeferStmt(stmts []hir.Stmt) bool {
-	var walk func(list []hir.Stmt, inLoop bool) bool
-	walk = func(list []hir.Stmt, inLoop bool) bool {
+func needsDynDefer(stmts []hir.Stmt) bool {
+	count := 0
+	hasGoto := false
+	inLoopDefer := false
+	var walk func(list []hir.Stmt, inLoop bool)
+	walk = func(list []hir.Stmt, inLoop bool) {
 		for i := range list {
 			s := &list[i]
-			if s.Kind == hir.StmtDefer && inLoop {
-				return true
+			switch s.Kind {
+			case hir.StmtDefer:
+				count++
+				if inLoop {
+					inLoopDefer = true
+				}
+			case hir.StmtGoto:
+				hasGoto = true
 			}
 			nextLoop := inLoop || s.Kind == hir.StmtFor
-			if walk(s.Body, nextLoop) || walk(s.ElseBody, inLoop) || walk(s.Post, nextLoop) {
-				return true
-			}
+			walk(s.Body, nextLoop)
+			walk(s.ElseBody, inLoop)
+			walk(s.Post, nextLoop)
 		}
+	}
+	walk(stmts, false)
+	if count == 0 {
 		return false
 	}
-	return walk(stmts, false)
+	// Use dynamic defer stack only for loop/goto defers or >8 static defers;
+	// otherwise lower to zero-overhead open-coded static defers!
+	return inLoopDefer || hasGoto || count > 8
 }
 
 func hasDeferStmt(stmts []hir.Stmt) bool {
@@ -260,31 +275,23 @@ func (mb *mirBuilder) emitOpenDefers() {
 		d := mb.defers[i]
 		preBlk := mb.curBlock
 		preMem := mb.curMem
-		flag := mb.fn.Emit(preBlk, OpLoad, 0, 0, "", FlagVolatile, d.expr.Line, d.activeSlot, preMem)
-		zero := mb.fn.Emit(preBlk, OpConstInt, 0, 0, "", 0, d.expr.Line)
-		active := mb.fn.Emit(preBlk, OpCmpNeq, 0, 0, "", 0, d.expr.Line, flag, zero)
+		fv := mb.fn.Emit(preBlk, OpLoad, d.sigTid, 0, "", FlagVolatile, d.line, d.fnSlot, preMem)
+		nilV := mb.fn.Emit(preBlk, OpConstNil, d.sigTid, 0, "", 0, d.line)
+		active := mb.fn.Emit(preBlk, OpCmpNeq, 0, 0, "", 0, d.line, fv, nilV)
 		runBlk := mb.fn.NewBlock("defer.run")
 		nextBlk := mb.fn.NewBlock("defer.next")
 		mb.fn.SetBranch(preBlk, active, runBlk, nextBlk)
 
 		mb.curBlock = runBlk
-		clearZero := mb.fn.Emit(runBlk, OpConstInt, 0, 0, "", 0, d.expr.Line)
-		mb.curMem = mb.fn.Emit(runBlk, OpStore, 0, 0, "", 0, d.expr.Line, d.activeSlot, clearZero, preMem)
-		mb.lowerExpr(&d.expr)
+		clearNil := mb.fn.Emit(runBlk, OpConstNil, d.sigTid, 0, "", 0, d.line)
+		mb.curMem = mb.fn.Emit(runBlk, OpStore, 0, 0, "", FlagVolatile, d.line, d.fnSlot, clearNil, preMem)
+		mb.curMem = mb.fn.Emit(runBlk, OpCallClosure, 0, int64(d.sigTid), "", 0, d.line, fv, mb.curMem)
 		runExitBlk := mb.curBlock
 		runExitMem := mb.curMem
-		runReached := false
-		if mb.fn.Blocks[runExitBlk].Term == TermInvalid {
-			mb.fn.SetJump(runExitBlk, nextBlk)
-			runReached = true
-		}
+		mb.fn.SetJump(runExitBlk, nextBlk)
 
 		mb.curBlock = nextBlk
-		if runReached {
-			mb.curMem = mb.fn.Emit(nextBlk, OpPhi, 0, 0, "", FlagIsMem, d.expr.Line, preMem, runExitMem)
-		} else {
-			mb.curMem = preMem
-		}
+		mb.curMem = mb.fn.Emit(nextBlk, OpPhi, 0, 0, "", FlagIsMem, d.line, preMem, runExitMem)
 	}
 }
 
@@ -547,16 +554,16 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 			}
 
 		case hir.StmtDefer:
+			clVal := mb.lowerExpr(&s.Expr)
 			if mb.useDynDefer {
-				clVal := mb.lowerExpr(&s.Expr)
 				mb.curMem = mb.fn.Emit(mb.curBlock, OpDeferRun, 0, 2, "", 0, s.Line, clVal, mb.curMem)
 			} else {
-				// Open-coded LIFO defer guarded by a zero-initialized entry active slot
-				// so unreached or conditional defers never fire on early return / panic.
-				slot := mb.fn.Emit(0, OpAlloc, 0, 0, fmt.Sprintf(".defer_%d", len(mb.defers)), 0, s.Line, 0)
-				one := mb.fn.Emit(mb.curBlock, OpConstInt, 0, 1, "", 0, s.Line)
-				mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", FlagVolatile, s.Line, slot, one, mb.curMem)
-				mb.defers = append(mb.defers, openDefer{expr: s.Expr, activeSlot: slot})
+				// Open-coded LIFO defer: store pre-evaluated *funcval into a zero-initialized
+				// entry slot (nil = inactive, non-nil = active). Under native DWARF EH,
+				// zero runtime defer push/pop calls are needed and LLVM inlines static defers!
+				slot := mb.fn.Emit(0, OpAlloc, s.Expr.Type, 0, fmt.Sprintf(".defer_%d", len(mb.defers)), 0, s.Line, 0)
+				mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", FlagVolatile, s.Line, slot, clVal, mb.curMem)
+				mb.defers = append(mb.defers, openDefer{fnSlot: slot, sigTid: s.Expr.Type, line: s.Line})
 			}
 
 		case hir.StmtChanSend:

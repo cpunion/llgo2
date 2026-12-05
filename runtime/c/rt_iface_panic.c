@@ -313,9 +313,9 @@ static size_t                 g_coro_defers_cap = 0;
 static size_t                 g_coro_defers_len = 0;
 static size_t                 g_coro_defers_used = 0; // live + tombstones
 #if LLGO2_HAS_PTHREAD
-static pthread_mutex_t g_coro_defers_mu = PTHREAD_MUTEX_INITIALIZER;
-#define CORO_DEFERS_LOCK()   do { if (__builtin_expect(g_multi_core, 0)) pthread_mutex_lock(&g_coro_defers_mu); } while (0)
-#define CORO_DEFERS_UNLOCK() do { if (__builtin_expect(g_multi_core, 0)) pthread_mutex_unlock(&g_coro_defers_mu); } while (0)
+static llgo2_fast_mutex g_coro_defers_mu = { 0 };
+#define CORO_DEFERS_LOCK()   do { if (__builtin_expect(g_multi_core, 0)) llgo2_fast_lock(&g_coro_defers_mu); } while (0)
+#define CORO_DEFERS_UNLOCK() do { if (__builtin_expect(g_multi_core, 0)) llgo2_fast_unlock(&g_coro_defers_mu); } while (0)
 #else
 #define CORO_DEFERS_LOCK()   ((void)0)
 #define CORO_DEFERS_UNLOCK() ((void)0)
@@ -352,6 +352,7 @@ static void coro_defers_grow_locked(void) {
     g_coro_defers_used = g_coro_defers_len;
 }
 
+#if !defined(LLGO2_USE_DWARF_EH) || !LLGO2_USE_DWARF_EH
 void* __llgo2_coro_panic_enter(void* raw_frame, void* coro_frame) {
     llgo2_panic_frame* f = (llgo2_panic_frame*)raw_frame;
     memset(f, 0, sizeof(llgo2_panic_frame));
@@ -532,6 +533,336 @@ void __llgo2_panic_pop(void* raw_frame) {
         tls_panic_top = f->prev;
     }
 }
+#endif // !LLGO2_USE_DWARF_EH
+
+static void llgo2_panic_abort(void* vtable, void* data) {
+    if (vtable && data) {
+#ifdef __APPLE__
+        if (getenv("LLGO2_TRACE_PANIC")) {
+            void* frames[32];
+            int nf = backtrace(frames, 32);
+            backtrace_symbols_fd(frames, nf, 2);
+        }
+#endif
+        llgo2_rtype* rt = (llgo2_rtype*)vtable;
+        if ((rt->kind & 0x1Fu) == 24) { // Go abi.String
+            llgo2_string* s = (llgo2_string*)data;
+            fprintf(stderr, "panic: %.*s\n", (int)s->len, s->data ? s->data : "");
+            abort();
+        } else {
+            const llgo2_rtype_meta* meta = rtype_get_meta(rt);
+            if (meta && meta->name) {
+                fprintf(stderr, "panic: (%.*s)\n", (int)meta->name_len, meta->name);
+                abort();
+            }
+        }
+    }
+    fprintf(stderr, "panic: uncaught runtime panic\n");
+    abort();
+}
+
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+
+// --- ADR-02: Zero-Cost Native Itanium DWARF EH (invoke/landingpad, zero setjmp!) ---
+
+#define LLGO2_EH_CLASS 0x4C4C474F32474F00ULL // "LLGO2GO\0"
+
+typedef struct {
+    struct _Unwind_Exception ue;
+    llgo2_iface              val;
+    int                      recovered;
+} llgo2_eh_exception;
+
+typedef struct llgo2_eh_catch_slot {
+    struct llgo2_eh_catch_slot* prev;
+    llgo2_eh_exception*         ex;
+    int64_t                     active;
+} llgo2_eh_catch_slot;
+
+typedef struct {
+    llgo2_defer_entry* defers;
+    int64_t            len;
+    int64_t            cap;
+    llgo2_defer_entry  inline_defers[4];
+} llgo2_dyn_defer_list;
+
+static LLGO2_TLS llgo2_eh_catch_slot* tls_eh_catch_top = NULL;
+
+static void llgo2_eh_cleanup(_Unwind_Reason_Code reason, struct _Unwind_Exception* ue) {
+    (void)reason;
+    free(ue);
+}
+
+static uintptr_t eh_read_uleb128(const uint8_t** pp) {
+    const uint8_t* p = *pp;
+    uintptr_t res = 0;
+    unsigned shift = 0;
+    for (;;) {
+        uint8_t b = *p++;
+        res |= (uintptr_t)(b & 0x7Fu) << shift;
+        if ((b & 0x80u) == 0) break;
+        shift += 7;
+    }
+    *pp = p;
+    return res;
+}
+
+static intptr_t eh_read_sleb128(const uint8_t** pp) {
+    const uint8_t* p = *pp;
+    intptr_t res = 0;
+    unsigned shift = 0;
+    uint8_t b;
+    for (;;) {
+        b = *p++;
+        res |= (intptr_t)(b & 0x7Fu) << shift;
+        shift += 7;
+        if ((b & 0x80u) == 0) break;
+    }
+    if (shift < sizeof(intptr_t) * 8 && (b & 0x40u)) {
+        res |= -(intptr_t)((uintptr_t)1 << shift);
+    }
+    *pp = p;
+    return res;
+}
+
+static uintptr_t eh_read_encoded(const uint8_t** pp, uint8_t enc) {
+    if (enc == 0xFFu) return 0; // DW_EH_PE_omit
+    const uint8_t* base = *pp;
+    uintptr_t val = 0;
+    switch (enc & 0x0Fu) {
+        case 0x00u: { uintptr_t v; memcpy(&v, *pp, sizeof(v)); *pp += sizeof(v); val = v; break; }
+        case 0x01u: val = eh_read_uleb128(pp); break;
+        case 0x02u: { uint16_t v; memcpy(&v, *pp, 2); *pp += 2; val = v; break; }
+        case 0x03u: { uint32_t v; memcpy(&v, *pp, 4); *pp += 4; val = v; break; }
+        case 0x04u: { uint64_t v; memcpy(&v, *pp, 8); *pp += 8; val = (uintptr_t)v; break; }
+        case 0x09u: val = (uintptr_t)eh_read_sleb128(pp); break;
+        case 0x0Au: { int16_t v; memcpy(&v, *pp, 2); *pp += 2; val = (uintptr_t)(intptr_t)v; break; }
+        case 0x0Bu: { int32_t v; memcpy(&v, *pp, 4); *pp += 4; val = (uintptr_t)(intptr_t)v; break; }
+        case 0x0Cu: { int64_t v; memcpy(&v, *pp, 8); *pp += 8; val = (uintptr_t)v; break; }
+        default: return 0;
+    }
+    if (val != 0) {
+        if ((enc & 0x70u) == 0x10u) { // DW_EH_PE_pcrel
+            val += (uintptr_t)base;
+        }
+        if ((enc & 0x80u) != 0) { // DW_EH_PE_indirect
+            val = *(const uintptr_t*)val;
+        }
+    }
+    return val;
+}
+
+_Unwind_Reason_Code __llgo2_eh_personality(
+    int version,
+    _Unwind_Action actions,
+    uint64_t ex_class,
+    struct _Unwind_Exception* ue,
+    struct _Unwind_Context* ctx) {
+    (void)ex_class;
+    if (version != 1) return _URC_FATAL_PHASE1_ERROR;
+
+    const uint8_t* lsda = (const uint8_t*)_Unwind_GetLanguageSpecificData(ctx);
+    if (!lsda) return _URC_CONTINUE_UNWIND;
+
+    uintptr_t func_start = _Unwind_GetRegionStart(ctx);
+    uintptr_t ip = _Unwind_GetIP(ctx) - 1;
+
+    const uint8_t* p = lsda;
+    uint8_t lp_start_enc = *p++;
+    uintptr_t lp_start = (lp_start_enc != 0xFFu) ? eh_read_encoded(&p, lp_start_enc) : func_start;
+
+    uint8_t ttype_enc = *p++;
+    if (ttype_enc != 0xFFu) {
+        (void)eh_read_uleb128(&p); // skip ttype base offset (Go landingpads are catch-all)
+    }
+
+    uint8_t cs_enc = *p++;
+    uintptr_t cs_len_total = eh_read_uleb128(&p);
+    const uint8_t* cs_end = p + cs_len_total;
+
+    while (p < cs_end) {
+        uintptr_t cs_start = eh_read_encoded(&p, cs_enc);
+        uintptr_t cs_len   = eh_read_encoded(&p, cs_enc);
+        uintptr_t cs_lp    = eh_read_encoded(&p, cs_enc);
+        uintptr_t cs_act   = eh_read_uleb128(&p);
+        if (ip >= func_start + cs_start && ip < func_start + cs_start + cs_len) {
+            if (cs_lp == 0) {
+                return _URC_CONTINUE_UNWIND;
+            }
+            if ((actions & _UA_SEARCH_PHASE) != 0) {
+                return (cs_act != 0) ? _URC_HANDLER_FOUND : _URC_CONTINUE_UNWIND;
+            }
+            if ((actions & _UA_CLEANUP_PHASE) != 0) {
+                _Unwind_SetGR(ctx, __builtin_eh_return_data_regno(0), (uintptr_t)ue);
+                _Unwind_SetGR(ctx, __builtin_eh_return_data_regno(1), 1);
+                _Unwind_SetIP(ctx, lp_start + cs_lp);
+                return _URC_INSTALL_CONTEXT;
+            }
+            return _URC_CONTINUE_UNWIND;
+        }
+    }
+    return _URC_CONTINUE_UNWIND;
+}
+
+void __llgo2_eh_enter_lpad(void* raw_slot, void* raw_ue) {
+    llgo2_eh_catch_slot* s = (llgo2_eh_catch_slot*)raw_slot;
+    llgo2_eh_exception* ex = (llgo2_eh_exception*)raw_ue;
+    if (!s) return;
+    if (!s->active) {
+        s->prev = tls_eh_catch_top;
+        tls_eh_catch_top = s;
+        s->active = 1;
+    } else if (s->ex && s->ex != ex) {
+        free(s->ex);
+    }
+    s->ex = ex;
+}
+
+void __llgo2_eh_end_catch(void* raw_slot) {
+    llgo2_eh_catch_slot* s = (llgo2_eh_catch_slot*)raw_slot;
+    if (!s || !s->active) return;
+    if (tls_eh_catch_top == s) {
+        tls_eh_catch_top = s->prev;
+    } else {
+        llgo2_eh_catch_slot** cur = &tls_eh_catch_top;
+        while (*cur && *cur != s) cur = &(*cur)->prev;
+        if (*cur == s) *cur = s->prev;
+    }
+    s->active = 0;
+    llgo2_eh_exception* ex = s->ex;
+    s->ex = NULL;
+    if (!ex) return;
+    if (ex->recovered) {
+        free(ex);
+        return;
+    }
+    // Unrecovered panic: continue unwinding to the enclosing Go defer frame.
+    _Unwind_RaiseException(&ex->ue);
+    llgo2_panic_abort(ex->val.vtable, ex->val.data);
+}
+
+void __llgo2_eh_defer_push(void* raw_list, void* fv) {
+    llgo2_dyn_defer_list* dl = (llgo2_dyn_defer_list*)raw_list;
+    if (!dl || !fv) return;
+    if (!dl->defers) {
+        dl->defers = dl->inline_defers;
+        dl->cap = 4;
+    } else if (dl->len >= dl->cap) {
+        int64_t new_cap = dl->cap * 2;
+        llgo2_defer_entry* nd = NULL;
+        if (dl->defers == dl->inline_defers) {
+            nd = (llgo2_defer_entry*)malloc((size_t)new_cap * sizeof(llgo2_defer_entry));
+            if (nd) memcpy(nd, dl->inline_defers, (size_t)dl->len * sizeof(llgo2_defer_entry));
+        } else {
+            nd = (llgo2_defer_entry*)realloc(dl->defers, (size_t)new_cap * sizeof(llgo2_defer_entry));
+        }
+        if (!nd) {
+            fprintf(stderr, "fatal error: out of memory growing defer list\n");
+            abort();
+        }
+        dl->defers = nd;
+        dl->cap = new_cap;
+    }
+    dl->defers[dl->len++].fv = fv;
+}
+
+void* __llgo2_eh_defer_pop(void* raw_list) {
+    llgo2_dyn_defer_list* dl = (llgo2_dyn_defer_list*)raw_list;
+    if (!dl || dl->len <= 0) {
+        if (dl && dl->defers && dl->defers != dl->inline_defers) {
+            free(dl->defers);
+            dl->defers = NULL;
+            dl->cap = 0;
+        }
+        return NULL;
+    }
+    void* fv = dl->defers[--dl->len].fv;
+    if (dl->len == 0 && dl->defers != dl->inline_defers) {
+        free(dl->defers);
+        dl->defers = NULL;
+        dl->cap = 0;
+    }
+    return fv;
+}
+
+void __llgo2_eh_coro_defer_push(void* coro_frame, void* fv) {
+    if (!coro_frame || !fv) return;
+    CORO_DEFERS_LOCK();
+    if ((g_coro_defers_used + 1) * 2 >= g_coro_defers_cap) {
+        coro_defers_grow_locked();
+    }
+    size_t mask = g_coro_defers_cap - 1;
+    size_t idx = coro_frame_hash(coro_frame) & mask;
+    size_t first_tomb = (size_t)-1;
+    llgo2_coro_defer_slot* slot = NULL;
+    for (size_t probe = 0; probe < g_coro_defers_cap; probe++) {
+        void* k = g_coro_defers[idx].coro_frame;
+        if (k == coro_frame) {
+            slot = &g_coro_defers[idx];
+            break;
+        }
+        if (k == NULL) {
+            size_t dst = (first_tomb != (size_t)-1) ? first_tomb : idx;
+            if (g_coro_defers[dst].coro_frame == NULL) g_coro_defers_used++;
+            g_coro_defers[dst].coro_frame = coro_frame;
+            g_coro_defers[dst].defers = NULL;
+            g_coro_defers[dst].len = 0;
+            g_coro_defers[dst].cap = 0;
+            g_coro_defers_len++;
+            slot = &g_coro_defers[dst];
+            break;
+        }
+        if (k == (void*)(uintptr_t)1 && first_tomb == (size_t)-1) {
+            first_tomb = idx;
+        }
+        idx = (idx + 1) & mask;
+    }
+    if (slot) {
+        if (slot->len >= slot->cap) {
+            int64_t ncap = slot->cap > 0 ? slot->cap * 2 : 4;
+            llgo2_defer_entry* nd = (llgo2_defer_entry*)realloc(slot->defers, (size_t)ncap * sizeof(llgo2_defer_entry));
+            if (!nd) {
+                CORO_DEFERS_UNLOCK();
+                fprintf(stderr, "fatal error: out of memory growing coro defer stack\n");
+                abort();
+            }
+            slot->defers = nd;
+            slot->cap = ncap;
+        }
+        slot->defers[slot->len++].fv = fv;
+    }
+    CORO_DEFERS_UNLOCK();
+}
+
+void* __llgo2_eh_coro_defer_pop(void* coro_frame) {
+    if (!coro_frame) return NULL;
+    void* fv = NULL;
+    CORO_DEFERS_LOCK();
+    if (g_coro_defers_cap > 0 && g_coro_defers_len > 0) {
+        size_t mask = g_coro_defers_cap - 1;
+        size_t idx = coro_frame_hash(coro_frame) & mask;
+        for (size_t probe = 0; probe < g_coro_defers_cap; probe++) {
+            void* k = g_coro_defers[idx].coro_frame;
+            if (k == NULL) break;
+            if (k == coro_frame) {
+                if (g_coro_defers[idx].len > 0) {
+                    fv = g_coro_defers[idx].defers[--g_coro_defers[idx].len].fv;
+                }
+                if (g_coro_defers[idx].len == 0) {
+                    free(g_coro_defers[idx].defers);
+                    g_coro_defers[idx].defers = NULL;
+                    g_coro_defers[idx].cap = 0;
+                    g_coro_defers[idx].coro_frame = (void*)(uintptr_t)1;
+                    g_coro_defers_len--;
+                }
+                break;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+    CORO_DEFERS_UNLOCK();
+    return fv;
+}
 
 void __llgo2_panic_throw(void* vtable, void* data) {
 #ifdef __APPLE__
@@ -541,9 +872,34 @@ void __llgo2_panic_throw(void* vtable, void* data) {
         backtrace_symbols_fd(frames, nf, 2);
     }
 #endif
-    // Skip past frames that are already unwinding (a defer outside drain_jbuf
-    // called panic(r)), but STOP at any frame currently inside __llgo2_defer_drain
-    // so remaining defers in that frame still execute!
+    llgo2_eh_exception* ex = (llgo2_eh_exception*)calloc(1, sizeof(llgo2_eh_exception));
+    if (!ex) llgo2_panic_abort(vtable, data);
+    ex->ue.exception_class = LLGO2_EH_CLASS;
+    ex->ue.exception_cleanup = llgo2_eh_cleanup;
+    ex->val.vtable = vtable;
+    ex->val.data = data;
+    ex->recovered = 0;
+    _Unwind_RaiseException(&ex->ue);
+    llgo2_panic_abort(vtable, data);
+}
+
+void __llgo2_panic_finish(void* raw_frame) {
+    __llgo2_eh_end_catch(raw_frame);
+}
+
+void __llgo2_recover(llgo2_iface* out) {
+    out->vtable = NULL;
+    out->data = NULL;
+    llgo2_eh_catch_slot* s = tls_eh_catch_top;
+    if (s && s->ex && !s->ex->recovered) {
+        s->ex->recovered = 1;
+        *out = s->ex->val;
+    }
+}
+
+#else // Fallback setjmp/longjmp unwinding (Wasm / Windows / non-DWARF targets)
+
+void __llgo2_panic_throw(void* vtable, void* data) {
     while (tls_panic_top && tls_panic_top->panicking && !tls_panic_top->in_defer_drain) {
         tls_panic_top = tls_panic_top->prev;
     }
@@ -561,29 +917,7 @@ void __llgo2_panic_throw(void* vtable, void* data) {
 #endif
     }
     if (!f) {
-        if (vtable && data) {
-#ifdef __APPLE__
-            if (getenv("LLGO2_TRACE_PANIC")) {
-                void* frames[32];
-                int nf = backtrace(frames, 32);
-                backtrace_symbols_fd(frames, nf, 2);
-            }
-#endif
-            llgo2_rtype* rt = (llgo2_rtype*)vtable;
-            if ((rt->kind & 0x1Fu) == 24) { // Go abi.String
-                llgo2_string* s = (llgo2_string*)data;
-                fprintf(stderr, "panic: %.*s\n", (int)s->len, s->data ? s->data : "");
-                abort();
-            } else {
-                const llgo2_rtype_meta* meta = rtype_get_meta(rt);
-                if (meta && meta->name) {
-                    fprintf(stderr, "panic: (%.*s)\n", (int)meta->name_len, meta->name);
-                    abort();
-                }
-            }
-        }
-        fprintf(stderr, "panic: uncaught runtime panic\n");
-        abort();
+        llgo2_panic_abort(vtable, data);
     }
     f->val.vtable = vtable;
     f->val.data = data;
@@ -618,4 +952,6 @@ void __llgo2_recover(llgo2_iface* out) {
         *out = f->val;
     }
 }
+
+#endif
 

@@ -22,6 +22,10 @@
 #if defined(__APPLE__) || defined(__linux__)
 #include <dlfcn.h>
 #include <execinfo.h>
+#if defined(__x86_64__) || defined(__aarch64__)
+#define LLGO2_USE_DWARF_EH 1
+#include <unwind.h>
+#endif
 #endif
 #ifdef __APPLE__
 #include <sys/sysctl.h>

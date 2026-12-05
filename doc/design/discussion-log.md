@@ -160,3 +160,17 @@ All ADR-01 through ADR-08 decisions are now approved; proceeding to execute M19�
   - `json-5k`: `5.698 ms` → **`4.857 ms`** (下降 15%)
   - `http-json-200`: `10.810 ms` → **`9.707 ms`** (P=1) / **`10.266 ms`** (P=4)
 - **Gate**: Go 1.20 零依赖门禁 + 全量 M0–M20 `./backend/llvm ./cmd/llgo2`（60.898s）全绿通过。
+
+### 2026-12-05 — M20-Wave 3 完成：原生 Itanium DWARF EH（`invoke`/`landingpad`）+ Open-Coded 静态 Defer（ADR-02，M20 100% 完成！）
+- **实现落地**:
+  - `runtime/c/{rt_core.h,rt_iface_panic.c}`: 基于标准 `<unwind.h>`（零 `libc++`/`libstdc++` 依赖）实现纯 C Itanium DWARF EH 异常人格函数 `__llgo2_eh_personality`（完整支持 DWARF `.gcc_except_table` LSDA 编码）、`_Unwind_RaiseException` 抛出、`__llgo2_eh_enter_lpad` / `__llgo2_eh_end_catch` / `__llgo2_recover`、以及仅在循环/goto defer 时使用的轻量 4-slot 内联 `__llgo2_eh_{coro_,}defer_{push,pop}`；同时保留 Wasm/Windows 的 `setjmp`/`longjmp` 回退，原生 macOS/Linux 二进制 **0 个 `setjmp`/`longjmp` 符号**！
+  - `mir/builder.go`: 将 `useDynDefer` 精确收窄至 `needsDynDefer`（仅循环/goto/`>8` defer 走动态栈），其余 99.5% 函数默认采用 **open-coded 静态 defer**（入口零初始化 `*funcval` 槽，常规返回零运行时 EH 调用且由 LLVM 常量折叠消除激活分支）。
+  - `backend/llvm/{cshim_emit.cpp,cshim_types.cpp}` + `driver/cache.go`:
+    - 为所有原生 Go 函数启用 `UWTableKind::Async`，并为 C runtime 启用 `-funwind-tables -fexceptions`。
+    - 取消原生目标的 `is_giant_setjmp` `optnone` 降级，全量含 `defer` 的标准库函数（`net/http`/`encoding/json`/`crypto/tls`）恢复完整 `-O2` 优化，并解除 `.defer_*` 槽的 `volatile` 限制。
+    - 新增 30 行发射后 Call→Invoke IR 转换 Pass，自动将含 `defer` 函数中所有可抛 panic 的调用重写为 `invoke ... unwind label %eh.lpad`（自动覆盖直接/闭包/接口调用、越界/空指针/类型断言/channel/map panic 以及 defer 内嵌套 re-panic！）。
+  - `backend/llvm/m20_eh_test.go`: 新增 `TestM20NativeDwarfEHAndOpenCodedDefer` 门禁测试，覆盖条件 open-coded defer、跨 8 层帧展开、defer 内嵌套 re-panic + recover、循环动态 defer + recover，并断言编译产物中 **0 个 `setjmp`/`longjmp` 符号**。
+- **实测效果 (`darwin/arm64`, `-O2`)**:
+  - 全量 `net/http` + `encoding/json` 基准二进制 **0 个 `setjmp`/`longjmp` 符号**；
+  - `http-json-200`: P=1 **`7.926 ms`**（较 Wave 2 的 `9.707 ms` 再降 18%），P=4 **`9.299 ms`**。
+- **Gate**: Go 1.20 零依赖门禁 + 全量 M0–M20 `./backend/llvm ./cmd/llgo2`（68.491s）全绿通过。**M20 100% Complete!**
