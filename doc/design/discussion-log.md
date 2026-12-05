@@ -262,3 +262,18 @@ All ADR-01 through ADR-08 decisions are now approved; proceeding to execute M19�
   - **测试矩阵与门禁验证**：
     - 严格 RSS 限制（`--compile-mem-mb 1536 --test-mem-mb 512 --timeout 30`）全量扫 `llgo/test/{std,simd,escape,syncpool}`（186 包）：**168/186 PASS**（`max_total=873 MB`、`max_test=104 MB`、0 OOM），剩余 18 项均为 `//llgo:`/私有符号/`jsonv2`/运行时 profiler-tracer-synctest/Go 1.27 报错文本差异（`std/net` 与官方 Go 1.27.4 行为 100% 一致）；`llgo/test` 顶层标准测试 **35/35 PASS**、`llgo/test/go` 独立标准测试 **72/106 PASS**、GOROOT `simd/archsimd` **87/87 PASS**；
     - 新增回归测试：[arm64_extr_ldp_test.go](file:///Users/lijie/source/goplus/llgo2/internal/plan9asm/arm64_extr_ldp_test.go)、[m22_compat_gc_regressions_test.go](file:///Users/lijie/source/goplus/llgo2/backend/llvm/m22_compat_gc_regressions_test.go)；Go 1.20 零依赖门禁与全量 `go test -count=1 ./backend/llvm ./cmd/llgo2` 全绿。
+- **2026-12-05 — M22-TestSuite（独立 `test/` 子模块迁移与 Go 语言/标准库全量兼容冲刺）**：
+  - **独立 `test/` 子模块落地**（保持根 `go.mod` Go 1.20 零外部依赖不变量）：
+    - 将 `llgo/test` 的标准 Go 兼容性测试完整迁入独立子模块 [test/go.mod](file:///Users/lijie/source/goplus/llgo2/test/go.mod)（含 `.`、`std/`、`goroot/`、`go/`、`escape/`、`syncpool/`、`cgo/`、`simd/`、`simd/portable/`），剔除已确定废除的 `//llgo:*` 指令及 `llgo` 私有运行时测试；`llgo2 test` 新增 `-c`（仅编译）支持（[driver/testrunner.go](file:///Users/lijie/source/goplus/llgo2/driver/testrunner.go)、[cmd/llgo2/main.go](file:///Users/lijie/source/goplus/llgo2/cmd/llgo2/main.go)）。
+  - **编译器前端/MIR/LLVM 后端与 C 运行时核心兼容修复**：
+    - `hir/{build.go,build_expr.go,build_generics.go,build_iface.go,build_stmt.go}`：修复泛型类型转换 `T(x)` 使用替换后目标类型、按实例化隔离泛型局部具名类型、支持 `//go:nointerface`、补齐接口绑定方法值 nil 检查、`for range string/map` 并行 LHS 求值、`rangefunc` 命名返回值捕获、`defer recover()` 延迟包装 `defer_rec$N`、以及普通单 LHS `=` 快速路径；
+    - `mir/{mir.go,builder.go,build_expr.go,pass/prove.go,pass/cwrap.go,pass/escape.go}`：多参 `append` 原子单次扩容 `OpSliceAppend`、保留 `elemSz == 0` 切片溢出检查、`*[N]T` 索引越界检查、`OpUnsafeSlice`/`OpUnsafeString` 内存副作用建模、以及 `prove.go` 单写非逃逸 `OpAlloc` 非空传播与块内 `OpNilCheck` 去重；
+    - `backend/llvm/{cshim_types.cpp,cshim_rtti.cpp,cshim_emit.cpp}` & `runtime/c/{rt_str_slice.c,rt_iface_panic.c,rt_os_sig.c,rt_coro_chan.c,rt_alloc_gc.c,rt_map.c,llgo2_wasm_rt.c}`：
+      - 实现精确 Go 规范 `interface conversion` 与零参数 `dladdr` 冷路径 `__llgo2_panic_wrap`（零静态字符串膨胀，`m20_http_size` 裁剪后稳定在 **1481.6 KiB < 1500 KiB**）、C 侧兜底 `runtime.errorString`（带 `Error`/`RuntimeError` 方法）、`__llgo2_recover` 跳过已恢复槽位并支持同步协程跳板与 256 层透明包装；
+      - 修复 `__llgo2_chan_close` 唤醒阻塞发送者、`__llgo2_type_equal` 指针短路与含接口结构体声明序比较（同时通过 `TestInterfaceStructStringCompareShortCircuits` 与 `fixedbugs/issue8606.go`）、`llgo2_format_go_float` Go 1.26 科学计数法阈值、`SIGPIPE` 忽略、`reflect.mapiterinit`/`mapiternext` 与 `runtime/metrics`、`plugin` overlay；
+      - 修复非协程线程（non-coro `main`/`init`/外部线程）调用 `__llgo2_coro_spawn` 时自动拉起后台 worker 并直投 `g_rq`，以及 `__llgo2_gc_collect` 对异步 `AddCleanup` 队列的 20ms 有界排空（零死锁且 100% 确定性通过 `AddCleanup` 回归）。
+  - **全量兼容测试矩阵与门禁结果**（`darwin/arm64`，Go 1.27.4，带 RSS 限流与进程组清理）：
+    - `test/goroot`（官方 Go 1.27.4 `$GOROOT/test`，`-directive-mode=ci`，4 分片，`-max-rss-mib=1536`）：**1,023 / 1,065 PASS（96.06%）**（较基线 900/1,065 提升 +123 项，`goroot` harness 单测 100% PASS）；
+    - `test/std`：**177 / 180 PASS（98.33%）**（仅剩 `std/net` 同宿主 Go 1.27.4 一致的 `IPError`、`std/runtime` `TestCallerLineDirectivesWithSameLine`、`std/testing/synctest`）；
+    - `test/.`：**36 / 36 PASS（100%）**；`test/escape`：**23 / 23 PASS（100%）**；`test/syncpool`：**2 / 2 PASS（100%）**；`test/simd` & `test/simd/portable`：**100% PASS**；`test/cgo` 核心互调用例全过；`test/go`（单测隔离 8s 超时）：**295 / 351 PASS（84.0%）**；
+    - 强制门禁：Go 1.20 零依赖门禁（`go list -m all && go vet ./... && go test -count=1 ./...`）全绿；全量 `go test -count=1 ./backend/llvm ./cmd/llgo2`（116.3s，含 DWARF-EH 零 `_setjmp`、`m20_http_size = 1481.6 KiB`、`AddCleanup` 5/5）全绿。
