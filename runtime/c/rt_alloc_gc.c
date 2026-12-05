@@ -22,16 +22,14 @@ typedef struct llgo2_coro {
     llgo2_resume_fn    resume;
     void*              frame;
     struct llgo2_coro* next;
-    struct llgo2_coro* all_next;
-    struct llgo2_coro* all_prev;
     void*              send_src;
     void*              recv_dst;
     bool*              recv_ok;
     _Atomic uint32_t   wake_word;    // Futex word for __llgo2_coro_run_sync instant wakeup
     uint8_t            handoff_done;
     uint8_t            done;
-    uint8_t            running;      // True while an OS worker is inside resume(frame)
-    uint8_t            pending_wake; // Set if woken/requeued before resume() returned
+    _Atomic uint8_t    running;      // True while an OS worker is inside resume(frame)
+    _Atomic uint8_t    pending_wake; // Dekker handshake: woken/requeued before resume() returned
     uint8_t            is_main;      // True for Go main.main coroutine (return exits sched)
     uint8_t            is_sync_waiter; // Stack-allocated self in __llgo2_coro_run_sync
     uint8_t            select_n;
@@ -40,6 +38,8 @@ typedef struct llgo2_coro {
 } llgo2_coro;
 
 typedef struct llgo2_chan {
+    llgo2_fast_mutex   mu;
+    _Atomic uint8_t    has_select_waiters;
     int64_t            elem_size;
     int64_t            cap;
     int64_t            count;
@@ -87,21 +87,43 @@ static llgo2_coro*        g_rq_head = NULL;
 static llgo2_coro*        g_rq_tail = NULL;
 static LLGO2_TLS llgo2_coro* tls_cur_coro = NULL;
 static llgo2_chan*        g_all_chans = NULL;
-static int64_t            g_total_coros = 0;
+static _Atomic int64_t    g_total_coros = 0;
 static int64_t            g_busy_workers = 0;
-static bool               g_sched_done = false;
+static _Atomic bool       g_sched_done = false;
 static bool               g_multi_core = false;
 
 #if LLGO2_HAS_PTHREAD
 static llgo2_fast_mutex g_gc_mu = { 0 };
-static pthread_mutex_t g_sched_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t  g_sched_cv = PTHREAD_COND_INITIALIZER;
+static llgo2_fast_mutex g_sched_mu = { 0 };
+static _Atomic uint32_t g_sched_futex = 0;
+static _Atomic int64_t  g_sched_waiters_atomic = 0;
+static _Atomic int64_t  g_sched_sleeping = 0;
 #define GC_LOCK()      do { if (__builtin_expect(g_multi_core, 0)) llgo2_fast_lock(&g_gc_mu); } while (0)
 #define GC_UNLOCK()    do { if (__builtin_expect(g_multi_core, 0)) llgo2_fast_unlock(&g_gc_mu); } while (0)
-#define SCHED_LOCK()   do { if (__builtin_expect(g_multi_core, 0)) pthread_mutex_lock(&g_sched_mu); } while (0)
-#define SCHED_UNLOCK() do { if (__builtin_expect(g_multi_core, 0)) pthread_mutex_unlock(&g_sched_mu); } while (0)
-#define SCHED_SIGNAL() do { if (__builtin_expect(g_multi_core, 0)) pthread_cond_signal(&g_sched_cv); } while (0)
-#define SCHED_BCAST()  do { if (__builtin_expect(g_multi_core, 0)) pthread_cond_broadcast(&g_sched_cv); } while (0)
+#define SCHED_LOCK()   do { if (__builtin_expect(g_multi_core, 0)) llgo2_fast_lock(&g_sched_mu); } while (0)
+#define SCHED_UNLOCK() do { if (__builtin_expect(g_multi_core, 0)) llgo2_fast_unlock(&g_sched_mu); } while (0)
+static inline void sched_signal_locked(void) {
+    if (!g_multi_core) return;
+    if (atomic_load_explicit(&g_sched_waiters_atomic, memory_order_acquire) > 0) {
+        int64_t detached = atomic_load_explicit(&g_detached_m_count, memory_order_relaxed);
+        int64_t active_cpu = g_busy_workers - detached;
+        if (active_cpu < g_gomaxprocs) {
+            atomic_fetch_add_explicit(&g_sched_futex, 1u, memory_order_release);
+            if (atomic_load_explicit(&g_sched_sleeping, memory_order_acquire) > 0) {
+                llgo2_futex_wake(&g_sched_futex, 1);
+            }
+        }
+    }
+}
+static inline void sched_bcast_locked(void) {
+    if (!g_multi_core) return;
+    atomic_fetch_add_explicit(&g_sched_futex, 1u, memory_order_release);
+    if (atomic_load_explicit(&g_sched_sleeping, memory_order_acquire) > 0) {
+        llgo2_futex_wake(&g_sched_futex, 1024);
+    }
+}
+#define SCHED_SIGNAL() sched_signal_locked()
+#define SCHED_BCAST()  sched_bcast_locked()
 #else
 #define GC_LOCK()      ((void)0)
 #define GC_UNLOCK()    ((void)0)
@@ -111,10 +133,47 @@ static pthread_cond_t  g_sched_cv = PTHREAD_COND_INITIALIZER;
 #define SCHED_BCAST()  ((void)0)
 #endif
 
-// Per-thread 64 KiB TLS bump slab for small GC-managed objects (<= 2 KiB):
-// turns per-object calloc() into a 2-instruction pointer bump.
-static LLGO2_TLS uint8_t* tls_gc_cur = NULL;
-static LLGO2_TLS uint8_t* tls_gc_end = NULL;
+// Per-thread 64 KiB TLS bump slab + thread-local GC object list:
+// eliminates global GC_LOCK() contention on every allocation!
+typedef struct llgo2_tls_gc_bucket {
+    struct llgo2_tls_gc_bucket* next_bucket;
+    llgo2_fast_mutex            mu;
+    llgo2_gc_hdr*               head;
+    llgo2_gc_hdr*               tail;
+    int64_t                     count;
+} llgo2_tls_gc_bucket;
+
+static llgo2_tls_gc_bucket*     g_gc_tls_buckets = NULL;
+static LLGO2_TLS llgo2_tls_gc_bucket* tls_gc_bucket = NULL;
+static LLGO2_TLS uint8_t*       tls_gc_cur = NULL;
+static LLGO2_TLS uint8_t*       tls_gc_end = NULL;
+
+static llgo2_tls_gc_bucket* gc_get_tls_bucket(void) {
+    llgo2_tls_gc_bucket* b = tls_gc_bucket;
+    if (__builtin_expect(b != NULL, 1)) return b;
+    b = (llgo2_tls_gc_bucket*)calloc(1, sizeof(llgo2_tls_gc_bucket));
+    tls_gc_bucket = b;
+    llgo2_fast_lock(&g_gc_mu);
+    b->next_bucket = g_gc_tls_buckets;
+    g_gc_tls_buckets = b;
+    llgo2_fast_unlock(&g_gc_mu);
+    return b;
+}
+
+static void gc_flush_all_tls_buckets_locked(void) {
+    for (llgo2_tls_gc_bucket* b = g_gc_tls_buckets; b != NULL; b = b->next_bucket) {
+        llgo2_fast_lock(&b->mu);
+        if (b->head) {
+            b->tail->next = g_gc_all_objs;
+            g_gc_all_objs = b->head;
+            g_gc_live_objs += b->count;
+            b->head = NULL;
+            b->tail = NULL;
+            b->count = 0;
+        }
+        llgo2_fast_unlock(&b->mu);
+    }
+}
 
 void* __llgo2_alloc_gc(int64_t size, int64_t ptrdata, uint64_t bitmap) {
     if (size <= 0) size = 1;
@@ -148,11 +207,20 @@ void* __llgo2_alloc_gc(int64_t size, int64_t ptrdata, uint64_t bitmap) {
     hdr->bitmap = bitmap;
     hdr->marked = 0;
     hdr->from_slab = from_slab;
-    GC_LOCK();
-    hdr->next = g_gc_all_objs;
-    g_gc_all_objs = hdr;
-    g_gc_live_objs++;
-    GC_UNLOCK();
+    llgo2_tls_gc_bucket* b = gc_get_tls_bucket();
+    if (__builtin_expect(g_multi_core, 0)) {
+        llgo2_fast_lock(&b->mu);
+        hdr->next = b->head;
+        b->head = hdr;
+        if (!b->tail) b->tail = hdr;
+        b->count++;
+        llgo2_fast_unlock(&b->mu);
+    } else {
+        hdr->next = b->head;
+        b->head = hdr;
+        if (!b->tail) b->tail = hdr;
+        b->count++;
+    }
     return (void*)(hdr + 1);
 }
 
@@ -279,6 +347,7 @@ void __llgo2_stop_cleanup(uint64_t id) {
 
 void __llgo2_gc_collect(void) {
     GC_LOCK();
+    gc_flush_all_tls_buckets_locked();
     SCHED_LOCK();
     gc_worklist wl = { NULL, 0, 0 };
 
@@ -288,11 +357,8 @@ void __llgo2_gc_collect(void) {
     }
 
     // 2. Exact stackless coroutine frames (active, queued, and channel-parked).
-    for (llgo2_coro* c = g_all_coros; c != NULL; c = c->all_next) {
-        if (!c->done && c->frame) {
-            gc_mark_ptr(&wl, c->frame);
-        }
-    }
+    extern void __llgo2_coro_gc_mark_tls(void* wl_ptr, void (*mark_fn)(void*, void*));
+    __llgo2_coro_gc_mark_tls(&wl, (void (*)(void*, void*))gc_mark_ptr);
 
     // 3. Buffered channel elements containing pointers.
     for (llgo2_chan* ch = g_all_chans; ch != NULL; ch = ch->all_next) {
@@ -387,7 +453,13 @@ void __llgo2_gc_collect(void) {
     free(ready);
 }
 
-int64_t __llgo2_gc_live_count(void) { return g_gc_live_objs; }
+int64_t __llgo2_gc_live_count(void) {
+    GC_LOCK();
+    gc_flush_all_tls_buckets_locked();
+    int64_t n = g_gc_live_objs;
+    GC_UNLOCK();
+    return n;
+}
 int64_t __llgo2_gc_freed_count(void) { return g_gc_freed_objs; }
 int64_t __llgo2_gc_cycles(void) { return g_gc_cycles; }
 

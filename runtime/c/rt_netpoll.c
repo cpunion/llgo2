@@ -21,14 +21,17 @@
 // syscall-blocked workers from CPU-busy workers.
 
 void __llgo2_entersyscall(void) {
-    atomic_fetch_add_explicit(&g_detached_m_count, 1, memory_order_relaxed);
+    extern void __llgo2_tls_lq_flush(void);
+    __llgo2_tls_lq_flush();
+    atomic_fetch_add_explicit(&g_detached_m_count, 1, memory_order_acq_rel);
 #if LLGO2_HAS_PTHREAD
     __llgo2_sched_ensure_bg();
+    __llgo2_sched_wake_one_on_detach();
 #endif
 }
 
 void __llgo2_exitsyscall(void) {
-    atomic_fetch_sub_explicit(&g_detached_m_count, 1, memory_order_relaxed);
+    atomic_fetch_sub_explicit(&g_detached_m_count, 1, memory_order_acq_rel);
 }
 
 // --- OS Futex sync.Cond notifyList (directly overlays Go sync.notifyList {wait, notify}) ---

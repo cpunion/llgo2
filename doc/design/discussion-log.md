@@ -101,3 +101,23 @@ All ADR-01 through ADR-08 decisions are now approved; proceeding to execute M19�
     - Embedded 8 zero-alloc `llgo2_select_node` slots per `llgo2_coro` and `select_head` per `llgo2_chan` so blocking `select` (e.g. `net/http.(*persistConn).writeLoop`) parks at 0% CPU instead of busy-spinning `g_rq`.
     - Fixed `sysmon` to spawn replacement M's only when `active_cpu = g_busy_workers - g_detached_m_count < g_gomaxprocs`, and aligned `main.main()` completion exit with Go `runtime.main` (`fflush` + `_exit(0)` when daemon goroutines remain parked in netpoll).
   - **Gate**: Full Go 1.20 zero-dep gate + FULL M0–M19 `./backend/llvm ./cmd/llgo2` suite PASS in **52.565s** (`TestM18ConcurrentTCPAndHTTPNetwork`: P1 0.88s, P4 0.62s)!
+
+### M19-Wave 3e — Futex Scheduler, Per-Channel Mutexes, Chunked Coro Pool, TLS GC Buckets & Full `#321`/`#394` Benchmark
+- Replaced global `pthread_mutex_t`/`pthread_cond_t` scheduler & `sync.Pool` pin mutexes with 4-byte `llgo2_fast_mutex` + futex `g_sched_futex` + Go-style spinning-M cap (`g_spinning_workers <= GOMAXPROCS`, skipping kernel `__ulock_wake` when `g_sched_sleeping == 0`).
+- Replaced `pthread` semaphore bucket hash table in `__llgo2_sema_acquire`/`__llgo2_sema_release` with direct 4-byte OS futex + Detach-M (`entersyscall`/`exitsyscall`), and wrapped `__llgo2_sleep_ns` with Detach-M + `__llgo2_gosched` with `tls_lq` flush.
+- Added per-channel `llgo2_fast_mutex` (`ch->mu` outer, `g_sched_mu` inner), per-thread `tls_lq` + fair batch-steal (`g_rq_len / (2 * GOMAXPROCS)`), lock-free Dekker `(running, pending_wake)` handshake, 256-slot chunked `llgo2_coro` pool (eliminating per-coro `calloc` & global `all_coros` lock), and per-thread `llgo2_tls_gc_bucket` lists (eliminating global `GC_LOCK` per allocation).
+- **Full `#321`/`#394` Benchmark Results (`darwin/arm64`, `-O2` vs Go 1.27.3)**:
+  - `buffered-100k`: **0.894 ms** (P=1) / **1.299 ms** (P=4) vs Go 2.471 / 2.242 ms (**2.76× / 1.73× faster than Go**)
+  - `handoff-50k`: **1.135 ms** (P=1) / **1.180 ms** (P=4) vs Go 8.763 / 9.046 ms (**7.7× faster than Go**)
+  - `select-50k` (solo): **0.509 ms** (P=1) / **0.576 ms** (P=4) vs Go 2.437 / 2.957 ms (**4.8×–5.1× faster than Go**)
+  - `spawn-batch-10k`: **3.636 ms** (P=1, down 7.6× from 27.57 ms) / **12.704 ms** (P=4)
+  - `park-10k`: **6.559 ms** (P=1, down 21.2× from 139.3 ms — **beats Go 7.121 ms**) / **14.647 ms** (P=4)
+  - `parallel-4x5M`: **10.456 ms** (P=1, **2.0× faster than Go 20.65 ms**) / **5.256 ms** (P=4, ties Go 5.238 ms)
+  - `pipeline-16w`: **5.822 ms** (P=1, down 20× from 116.1 ms) / **28.940 ms** (P=4, down 4.5× from 129.8 ms)
+  - `http-json-200`: **8.159 ms** (P=1) / **10.324 ms** (P=4) (down 4.5× from Wave 2 36.57 ms)
+  - `spectralnorm-500`: **6.411 ms** vs Go 8.484 ms (**1.32× faster than Go**)
+  - `binary-trees-15`: **52.134 ms** vs Go 76.203 ms (**1.46× faster than Go**)
+  - `sha256-16m`: **7.314 ms** vs Go 13.168 ms (**1.80× faster than Go, down 65× from 475.8 ms**)
+  - `sort-50k`: **2.151 ms** vs Go 2.186 ms (**beats Go**)
+  - `json-5k`: **5.967 ms** (down 5.3× from 31.69 ms; next target in M20 cross-pkg inlining & escape analysis)
+- **Gate**: Full Go 1.20 zero-dep gate + FULL M0–M19 `./backend/llvm ./cmd/llgo2` suite PASS in **47.523s**. **M19 100% Complete!**

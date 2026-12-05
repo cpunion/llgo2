@@ -277,6 +277,7 @@ static bool sema_try_help_coro(void) {
 static __thread int32_t tls_gosched_depth = 0;
 
 int32_t __llgo2_gosched(void) {
+    __llgo2_tls_lq_flush();
 #if LLGO2_HAS_PTHREAD
     if (atomic_load_explicit(&g_bg_workers_started, memory_order_acquire)) {
         sched_yield();
@@ -301,17 +302,17 @@ void __llgo2_sema_acquire(uint32_t* addr) {
             continue;
         }
 #if LLGO2_HAS_PTHREAD
-        // A blocking semaphore wait occupies this OS thread's C stack; ensure
-        // background scheduler workers are running instead of recursively
-        // pumping coroutines onto this thread's stack (which would deadlock
-        // if an inner coroutine blocks waiting on this outer coroutine).
-        __llgo2_sched_ensure_bg();
-        llgo2_sema_bucket* b = sema_bucket_for(addr);
-        pthread_mutex_lock(&b->mu);
-        while (__atomic_load_n(addr, __ATOMIC_ACQUIRE) == 0) {
-            pthread_cond_wait(&b->cv, &b->mu);
+        // Spin briefly before parking on direct 4-byte OS futex + Detach-M handoff.
+        for (int spin = 0; spin < 32; spin++) {
+            if (__atomic_load_n(addr, __ATOMIC_ACQUIRE) > 0) break;
+            llgo2_cpu_pause();
         }
-        pthread_mutex_unlock(&b->mu);
+        if (__atomic_load_n(addr, __ATOMIC_ACQUIRE) > 0) continue;
+        __llgo2_entersyscall();
+        while (__atomic_load_n(addr, __ATOMIC_ACQUIRE) == 0) {
+            llgo2_futex_wait((_Atomic uint32_t*)addr, 0u);
+        }
+        __llgo2_exitsyscall();
 #else
         if (sema_try_help_coro()) {
             continue;
@@ -323,33 +324,20 @@ void __llgo2_sema_acquire(uint32_t* addr) {
 
 void __llgo2_sema_release(uint32_t* addr) {
     if (!addr) return;
+    __atomic_fetch_add(addr, 1, __ATOMIC_RELEASE);
 #if LLGO2_HAS_PTHREAD
-    llgo2_sema_bucket* b = sema_bucket_for(addr);
-    pthread_mutex_lock(&b->mu);
-    __atomic_fetch_add(addr, 1, __ATOMIC_RELEASE);
-    pthread_cond_broadcast(&b->cv);
-    pthread_mutex_unlock(&b->mu);
-#else
-    __atomic_fetch_add(addr, 1, __ATOMIC_RELEASE);
+    llgo2_futex_wake((_Atomic uint32_t*)addr, 1);
 #endif
 }
 
 // Per-P mutual exclusion for sync.Pool's runtime_procPin / runtime_procUnpin.
-// Guarantees each pid in [0, GOMAXPROCS) is accessed by at most one OS thread
-// at a time, eliminating concurrent sync.Pool.local[pid] data races.
+// Uses zero-init 4-byte llgo2_fast_mutex (no pthread_once, no pthread_mutex).
 #if LLGO2_HAS_PTHREAD
-static pthread_mutex_t g_pin_mu[64];
-static pthread_once_t  g_pin_once = PTHREAD_ONCE_INIT;
+static llgo2_fast_mutex g_pin_mu[64];
 static _Atomic int64_t g_pin_tid_seq = 0;
 static LLGO2_TLS int64_t tls_pin_tid = -1;
 static LLGO2_TLS int32_t tls_pin_pid = 0;
 static LLGO2_TLS int32_t tls_pin_depth = 0;
-
-static void pin_init_all(void) {
-    for (int i = 0; i < 64; i++) {
-        pthread_mutex_init(&g_pin_mu[i], NULL);
-    }
-}
 #endif
 
 int64_t __llgo2_proc_pin(void) {
@@ -358,7 +346,6 @@ int64_t __llgo2_proc_pin(void) {
         tls_pin_depth++;
         return (int64_t)tls_pin_pid;
     }
-    pthread_once(&g_pin_once, pin_init_all);
     if (tls_pin_tid < 0) {
         tls_pin_tid = atomic_fetch_add_explicit(&g_pin_tid_seq, 1, memory_order_relaxed);
     }
@@ -366,7 +353,7 @@ int64_t __llgo2_proc_pin(void) {
     if (np < 1) np = 1;
     if (np > 64) np = 64;
     int32_t pid = (int32_t)(tls_pin_tid % np);
-    pthread_mutex_lock(&g_pin_mu[pid]);
+    llgo2_fast_lock(&g_pin_mu[pid]);
     tls_pin_pid = pid;
     tls_pin_depth = 1;
     return (int64_t)pid;
@@ -380,7 +367,7 @@ void __llgo2_proc_unpin(void) {
     if (tls_pin_depth <= 0) return;
     tls_pin_depth--;
     if (tls_pin_depth == 0) {
-        pthread_mutex_unlock(&g_pin_mu[tls_pin_pid]);
+        llgo2_fast_unlock(&g_pin_mu[tls_pin_pid]);
     }
 #endif
 }
@@ -469,7 +456,9 @@ void __llgo2_sleep_ns(int64_t ns) {
     struct timespec req;
     req.tv_sec = ns / 1000000000LL;
     req.tv_nsec = ns % 1000000000LL;
+    __llgo2_entersyscall();
     nanosleep(&req, NULL);
+    __llgo2_exitsyscall();
 #endif
 }
 
