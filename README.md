@@ -52,28 +52,28 @@ Go Source (go 1.20–1.28)
 - **统一无栈协程 + 三端分层精确 GC + 纯 Go 固件打包与板卡兼容**：同一 Go-MIR 状态机覆盖 Native（8 KiB Span + O(1) 三级基数页表 + 无锁 Per-Thread `mcache` + 8 MiB 大块缓存 + 多核并行并发三色混合写屏障 GC 亚毫秒 STW）、Wasm 四正交 Profile（`wasi` 扩展系统调用 + 零 `emcc`/零 Binaryen `gojs` + `emscripten` + `emscripten-memory64`，支持 `//go:wasmimport`/`//go:wasmexport`、`GCLinear` 精确根栈、零 Asyncify）与嵌入式 MCU（动态 SRAM `GCTiny`/`GCNoGC`、纯 Go `.bin`/`.hex`/`.uf2`/ESP32 `0xE9`+SHA-256 固件打包、兼容 TinyGo/`llgo/targets/*.json` 多继承板卡配置、Layer-1 上游 LLVM 22 + `ld.lld` / Layer-2 Xtensa LLVM 22 IR 交接）。
 - **多版本 GOROOT 零补丁兼容（Go 1.22–1.27+）**：通过 `driver/overlays/runtime/compat/` 版本化薄契约桥接与后端版本感知 `abi.MapType` / `KindDirectIface` 生成，无需对 `GOROOT` 打任何源码补丁即可兼容 Go 1.22 至 1.27 全部标准库。
 
-## 基准概览（`darwin/arm64` + `wasmtime` + `QEMU MCU`，含 `marmot 08f5cfb`）
+## 基准概览（`darwin/arm64` + `wasmtime` + `QEMU MCU`，含 `llgo#3254` & `marmot 08f5cfb`）
 
-| 指标 | Workload | `go 1.27.4` | `llgo` | `tinygo 0.39` | `marmot` | **`llgo2` (M24)** |
-|---|---|---:|---:|---:|---:|---:|
-| **裁剪体积** | `fmt-literal` | 1550.5 KB | 1025.8 KB | 135.5 KB | 1056.5 KB | **50.0 KB** (`-O2`, 21× 小于 marmot) |
-| **裁剪体积** | `json-struct` | 2436.2 KB | 2256.9 KB | 281.7 KB | 1719.7 KB | **103.1 KB** (`-O2`, 16.7× 小于 marmot) |
-| **裁剪体积** | `http-json` | 4383.5 KB | 6733.6 KB | 346.8 KB\* | 5846.0 KB | **1510.4 KB** (`-Oz`, 3.87× 小于 marmot) |
-| **冷构建** | `json-struct` / `http-json` | 1890 / 3476 ms | 11284 / 21870 ms | 3354 / 10556 ms | 1045 / 2305 ms | **535 / 2900 ms** (8/8 胜 Go, 7/8 胜 marmot) |
-| **增量热编译** | `json-struct` / `http-json` | 115 / 189 ms | 3027 / 5522 ms | 1576 / 5153 ms | 373 / 726 ms | **98 / 241 ms** (8/8 胜 marmot `3–5.5×`) |
-| **核心运行时** | `compute-100m` | 54.3 ms | 47.6 ms | 51.0 ms | 62.5 ms | **27.5 ms** (`1.97×` Go / `2.27×` marmot) |
-| **核心运行时** | `pingpong-50k` | 13.0 ms | 255.4 ms | 217.8 ms | 14.1 ms | **5.9 ms** (`2.20×` Go / `2.39×` marmot) |
-| **核心运行时** | `json-5k` / `binary-100k` | 8.1 / 18.1 ms | 18.6 / 35.9 ms | 14.1 / 47.2 ms | 14.5 / 41.8 ms | **5.2 / 5.2 ms** (`2.79× / 8.04×` marmot) |
-| **Native GC** | `gc-live-500k` (500k+5×GC) | 20.2 ms / 38.0 MB | 60.0 ms / 36.0 MB | 38.6 ms / 29.5 MB | 23.8 ms / 32.4 MB | **19.3 ms / 31.4 MB** (全榜第 1，亚毫秒 STW) |
-| **Native GC** | `gc-multicore-4p` (4P 2M) | 22.3 ms | 109.0 ms | 167.6 ms | 5.8 ms\* | **15.3 ms** (`1.46×` Go / `7.12×` llgo) |
-| **高竞争锁** | `RWMutex` + Map (256G) | 1245.8 ms | — | — | 2797.5 ms | **1211.5 ms** (`2.31×` 快于 marmot) |
-| **Wasm32 体积** | `wasm-println` / `coro` / `gc-16m` | 1833 / 1835 / 1838 KB | — | 16.9 / 20.7 / 18.1 KB | — | **1.9 / 14.3 / 12.2 KB** (零 Asyncify) |
-| **Wasm32 运行** | `wasm-coro` / `gc-16m` | 30.1 / 13.9 ms | — | 7.0 / 5.0 ms | — | **5.3 / 4.8 ms** (5/5 大小+速度双胜) |
-| **嵌入式 Flash/RAM** | Cortex-M4 `println` / `gc-256k` | — | — | 10.8/2.0 · 10.9/2.0 KB | — | **900 B/128 B · 4.0/3.0 KB** |
-| **嵌入式 Flash/RAM** | ESP32-C3 `println` / `gc-256k` | — | — | 8.6/4.1 · 8.8/4.2 KB | — | **1000 B/1.1 KB · 4.6/3.0 KB** (双胜 TinyGo) |
-| **Plan 9 加密** | `AES-128-GCM` (32 MiB) | 3.79 ms | — | — | — | **3.31 ms** (`1.15×`, 9.67 GB/s) |
-| **CGo / ThinLTO** | 20M 次调用 | 16.49 ns/call | — | — | 3.34 ns/call | **1.76–1.79 ns/call** (`1.86–1.90×` marmot) |
-| **SIMD FMA** | 163.84M FMAs (安全切片 / 指针) | 28.81 / 13.36 ms | — | — | — | **14.71 ms** (`1.96×`) / **12.55 ms** (超 `clang`) |
+| 指标 | Workload | `go 1.27.4` | `llgo` | `llgo-3254` | `tinygo 0.39` | `marmot` | **`llgo2` (M24)** |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **裁剪体积** | `fmt-literal` | 1550.5 KB | 1025.8 KB | 897.3 KB | 135.5 KB | 1056.5 KB | **50.0 KB** (`-O2`, 17.9× 小于 llgo-3254) |
+| **裁剪体积** | `json-struct` | 2436.2 KB | 2256.9 KB | 2171.5 KB | 281.7 KB | 1719.7 KB | **103.1 KB** (`-O2`, 21.1× 小于 llgo-3254) |
+| **裁剪体积** | `http-json` | 4383.5 KB | 6733.6 KB | 6549.8 KB | 346.8 KB\* | 5846.0 KB | **1510.4 KB** (`-Oz`, 4.34× 小于 llgo-3254) |
+| **冷构建** | `json-struct` / `http-json` | 2493 / 4280 ms | 13991 / 31829 ms | 10238 / 20104 ms | 3854 / 12640 ms | 1291 / 2491 ms | **674 / 3545 ms** (`5.7–15.2×` 快于 llgo-3254) |
+| **增量热编译** | `json-struct` / `http-json` | 154 / 205 ms | 3447 / 7027 ms | 1038 / 1516 ms | 1753 / 5150 ms | 408 / 1366 ms | **110 / 244 ms** (`6.2–9.4×` 快于 llgo-3254) |
+| **核心运行时** | `compute-100m` | 52.3 ms | 48.0 ms | 47.6 ms | 50.3 ms | 62.0 ms | **27.8 ms** (`1.71×` llgo-3254 / `2.23×` marmot) |
+| **核心运行时** | `pingpong-50k` | 12.9 ms | 323.7 ms | 55.4 ms | 251.3 ms | 17.6 ms | **8.8 ms** (`6.30×` llgo-3254 / `2.00×` marmot) |
+| **核心运行时** | `json-5k` / `binary-100k` | 8.7 / 17.5 ms | 18.4 / 35.6 ms | 13.7 / 32.2 ms | 14.5 / 46.5 ms | 10.1 / 24.5 ms | **5.0 / 5.1 ms** (`2.74× / 6.31×` llgo-3254) |
+| **Native GC** | `gc-live-500k` (500k+5×GC) | 20.0 ms / 38.1 MB | 60.1 ms / 36.0 MB | 42.1 ms / 32.2 MB | 38.5 ms / 29.5 MB | 22.6 ms / 32.4 MB | **17.9 ms / 31.4 MB** (`2.35×` llgo-3254，亚毫秒 STW) |
+| **Native GC** | `gc-multicore-4p` (4P 2M) | 23.3 ms | 157.3 ms | 85.8 ms | 209.8 ms | 6.6 ms\* | **17.3 ms** (`4.96×` llgo-3254 / `1.35×` Go) |
+| **高竞争锁** | `RWMutex` + Map (256G) | 1225.2 ms | — | 1208.8 ms | — | 3167.3 ms | **1213.1 ms** (持平 llgo-3254，`2.61×` marmot) |
+| **Wasm32 体积** | `wasm-println` / `coro` / `gc-16m` | 1833 / 1835 / 1838 KB | — | — | 16.9 / 20.7 / 18.1 KB | — | **1.9 / 14.3 / 12.2 KB** (零 Asyncify) |
+| **Wasm32 运行** | `wasm-coro` / `gc-16m` | 30.1 / 13.9 ms | — | — | 7.0 / 5.0 ms | — | **5.3 / 4.8 ms** (5/5 大小+速度双胜) |
+| **嵌入式 Flash/RAM** | Cortex-M4 `println` / `gc-256k` | — | — | — | 10.8/2.0 · 10.9/2.0 KB | — | **900 B/128 B · 4.0/3.0 KB** |
+| **嵌入式 Flash/RAM** | ESP32-C3 `println` / `gc-256k` | — | — | — | 8.6/4.1 · 8.8/4.2 KB | — | **1000 B/1.1 KB · 4.6/3.0 KB** (双胜 TinyGo) |
+| **Plan 9 加密** | `AES-128-GCM` (32 MiB) | 3.79 ms | — | — | — | — | **3.31 ms** (`1.15×`, 9.67 GB/s) |
+| **CGo / ThinLTO** | 20M 次调用 | 16.98 ns/call | — | 1.79 ns/call | — | 3.29 ns/call | **1.76 ns/call** (`-lto`/默认，`1.87×` marmot) |
+| **SIMD FMA** | 163.84M FMAs (安全切片 / 指针) | 28.81 / 13.36 ms | — | — | — | — | **14.71 ms** (`1.96×`) / **12.55 ms** (超 `clang`) |
 
 复现全部基准（支持 `-suite=core,gc,wasm,embedded,cgo,simd,contention,all`）：
 

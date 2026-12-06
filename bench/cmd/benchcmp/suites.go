@@ -101,8 +101,8 @@ func findMarmotBin(marmotRoot string) (string, string) {
 }
 
 // runCGoSuite benchmarks 20,000,000 calls to a noinline C function across:
-// clang -O2 baseline, llgo2 Tier-0 (//llgo:nonblocking), llgo2 -lto, llgo2 Tier-1 (default import "C"), marmot, and go CGo.
-func runCGoSuite(llgo2Root, llgo2Bin, marmotRoot, tmpRoot string, runs int) []suiteRow {
+// clang -O2 baseline, llgo2 Tier-0 (//llgo:nonblocking), llgo2 -lto, llgo2 Tier-1 (default import "C"), llgo-3254, marmot, and go CGo.
+func runCGoSuite(llgo2Root, llgo2Bin, llgoPRBin, llgoPRRoot, marmotRoot, tmpRoot string, runs int) []suiteRow {
 	const cgoCalls = 20_000_000
 	const cSrc = `#include <stdint.h>
 #include <stdio.h>
@@ -267,6 +267,37 @@ func main() {
 			rows = append(rows, suiteRow{Suite: "cgo", Name: "llgo2-tier1", Label: "**`llgo2` Tier-1 (default `import \"C\"`)**", Err: err.Error()})
 		} else {
 			rows = append(rows, suiteRow{Suite: "cgo", Name: "llgo2-tier1", Label: "**`llgo2` Tier-1 (default `import \"C\"`)**", MedMs: ms})
+		}
+	}
+
+	// 3a. llgo PR #3254 CGo (if installed)
+	if llgoPRBin != "" {
+		if _, stErr := os.Stat(llgoPRBin); stErr == nil {
+			lDir := filepath.Join(suiteDir, "llgo3254_cgo")
+			_ = os.MkdirAll(lDir, 0o755)
+			_ = os.WriteFile(filepath.Join(lDir, "go.mod"), []byte("module benchcgo\ngo 1.24\n"), 0o644)
+			_ = os.WriteFile(filepath.Join(lDir, "main.go"), []byte(goCGoSrc), 0o644)
+			lOut := filepath.Join(suiteDir, "bench_llgo3254_cgo")
+			cmd := exec.CommandContext(ctx, llgoPRBin, "build", "-o", lOut, ".")
+			cmd.Dir = lDir
+			lEnv := append([]string(nil), env...)
+			if llgoPRRoot != "" {
+				lEnv = setEnv(lEnv, "LLGO_ROOT", llgoPRRoot)
+			}
+			if _, stErr := os.Stat("/opt/homebrew/opt/llvm@22/bin/clang++"); stErr == nil {
+				lEnv = prependPath(lEnv, "/opt/homebrew/opt/llvm@22/bin")
+			}
+			if _, stErr := os.Stat("/opt/homebrew/opt/lld@22/bin/ld64.lld"); stErr == nil {
+				lEnv = prependPath(lEnv, "/opt/homebrew/opt/lld@22/bin")
+			}
+			cmd.Env = lEnv
+			if out, err := cmd.CombinedOutput(); err != nil {
+				rows = append(rows, suiteRow{Suite: "cgo", Name: "llgo-3254-cgo", Label: "`llgo-3254` (`import \"C\"`)", Err: trimErr(out)})
+			} else if ms, err := runTimedBin(ctx, lOut, nil, runs, &refOut); err != nil {
+				rows = append(rows, suiteRow{Suite: "cgo", Name: "llgo-3254-cgo", Label: "`llgo-3254` (`import \"C\"`)", Err: err.Error()})
+			} else {
+				rows = append(rows, suiteRow{Suite: "cgo", Name: "llgo-3254-cgo", Label: "`llgo-3254` (`import \"C\"`)", MedMs: ms})
+			}
 		}
 	}
 
@@ -544,8 +575,8 @@ func main() {
 }
 
 // runContentionSuite benchmarks high-contention RWMutex + map workload (issue79186-style:
-// 256 goroutines, 51.2M ops, GOMAXPROCS=2) comparing official go, marmot, and llgo2 -O2.
-func runContentionSuite(llgo2Root, llgo2Bin, marmotRoot, tmpRoot string, runs int) []suiteRow {
+// 256 goroutines, 51.2M ops, GOMAXPROCS=2) comparing official go, llgo-3254, marmot, and llgo2 -O2.
+func runContentionSuite(llgo2Root, llgo2Bin, llgoPRBin, llgoPRRoot, marmotRoot, tmpRoot string, runs int) []suiteRow {
 	const contentionSrc = `package main
 
 import (
@@ -643,6 +674,36 @@ func main() {
 			rows = append(rows, suiteRow{Suite: "contention", Name: "llgo2-O2", Label: "**`llgo2 -O2`**", Err: err.Error()})
 		} else {
 			rows = append(rows, suiteRow{Suite: "contention", Name: "llgo2-O2", Label: "**`llgo2 -O2`**", MedMs: ms})
+		}
+	}
+
+	if llgoPRBin != "" {
+		if _, stErr := os.Stat(llgoPRBin); stErr == nil {
+			d := filepath.Join(suiteDir, "llgo3254")
+			_ = os.MkdirAll(d, 0o755)
+			_ = os.WriteFile(filepath.Join(d, "go.mod"), []byte("module benchcont\ngo 1.24\n"), 0o644)
+			_ = os.WriteFile(filepath.Join(d, "main.go"), []byte(contentionSrc), 0o644)
+			bin := filepath.Join(suiteDir, "llgo3254_bin")
+			cmd := exec.CommandContext(ctx, llgoPRBin, "build", "-o", bin, ".")
+			cmd.Dir = d
+			lEnv := append([]string(nil), env...)
+			if llgoPRRoot != "" {
+				lEnv = setEnv(lEnv, "LLGO_ROOT", llgoPRRoot)
+			}
+			if _, stErr := os.Stat("/opt/homebrew/opt/llvm@22/bin/clang++"); stErr == nil {
+				lEnv = prependPath(lEnv, "/opt/homebrew/opt/llvm@22/bin")
+			}
+			if _, stErr := os.Stat("/opt/homebrew/opt/lld@22/bin/ld64.lld"); stErr == nil {
+				lEnv = prependPath(lEnv, "/opt/homebrew/opt/lld@22/bin")
+			}
+			cmd.Env = lEnv
+			if out, err := cmd.CombinedOutput(); err != nil {
+				rows = append(rows, suiteRow{Suite: "contention", Name: "llgo-3254", Label: "`llgo-3254`", Err: trimErr(out)})
+			} else if ms, err := runTimedBin(ctx, bin, nil, cRuns, &refOut); err != nil {
+				rows = append(rows, suiteRow{Suite: "contention", Name: "llgo-3254", Label: "`llgo-3254`", Err: err.Error()})
+			} else {
+				rows = append(rows, suiteRow{Suite: "contention", Name: "llgo-3254", Label: "`llgo-3254`", MedMs: ms})
+			}
 		}
 	}
 

@@ -45,8 +45,9 @@ type runMetric struct {
 
 func main() {
 	llgo2Root := flag.String("llgo2-root", ".", "path to llgo2 repository root")
-	llgo3220Bin := flag.String("llgo-3220", "/tmp/llgo-3220", "optional path to llgo PR 3220+ binary")
-	llgo3220Root := flag.String("llgo-3220-root", "/Users/lijie/source/goplus/llgo", "LLGO_ROOT for llgo-3220")
+	llgo3254Bin := flag.String("llgo-3254", "/tmp/llgo-3254", "optional path to llgo PR #3254 binary")
+	llgo3220Bin := flag.String("llgo-3220", "/tmp/llgo-3220", "legacy alias path to llgo PR #3220/#3254 binary")
+	llgo3220Root := flag.String("llgo-3220-root", "/Users/lijie/source/goplus/llgo", "LLGO_ROOT for llgo-3254")
 	marmotRoot := flag.String("marmot-root", "/tmp/marmot-src", "optional path to marmot repository root")
 	onlyFlag := flag.String("only", "", "optional comma-separated list of compiler names to benchmark (e.g. go,llgo2-O2,llgo2-Oz)")
 	suiteFlag := flag.String("suite", "core", "comma-separated benchmark suites to run: core, cgo, simd, contention, gc, wasm, embedded, all")
@@ -84,7 +85,13 @@ func main() {
 	}
 	defer os.RemoveAll(tmpRoot)
 
-	compilers := detectCompilers(absRoot, tmpRoot, *llgo3220Bin, *llgo3220Root, *marmotRoot)
+	resolvedLLGoPRBin := *llgo3254Bin
+	if _, err := os.Stat(resolvedLLGoPRBin); err != nil && *llgo3220Bin != "" {
+		if _, err2 := os.Stat(*llgo3220Bin); err2 == nil {
+			resolvedLLGoPRBin = *llgo3220Bin
+		}
+	}
+	compilers := detectCompilers(absRoot, tmpRoot, resolvedLLGoPRBin, *llgo3220Root, *marmotRoot)
 	if *onlyFlag != "" {
 		want := make(map[string]bool)
 		for _, tok := range strings.Split(*onlyFlag, ",") {
@@ -137,13 +144,13 @@ func main() {
 	var extraRows []suiteRow
 	llgo2Bin := findLLGo2Bin(compilers, absRoot, tmpRoot)
 	if suites["cgo"] {
-		extraRows = append(extraRows, runCGoSuite(absRoot, llgo2Bin, *marmotRoot, tmpRoot, *runs)...)
+		extraRows = append(extraRows, runCGoSuite(absRoot, llgo2Bin, resolvedLLGoPRBin, *llgo3220Root, *marmotRoot, tmpRoot, *runs)...)
 	}
 	if suites["simd"] {
 		extraRows = append(extraRows, runSIMDSuite(absRoot, llgo2Bin, tmpRoot, *runs)...)
 	}
 	if suites["contention"] {
-		extraRows = append(extraRows, runContentionSuite(absRoot, llgo2Bin, *marmotRoot, tmpRoot, *runs)...)
+		extraRows = append(extraRows, runContentionSuite(absRoot, llgo2Bin, resolvedLLGoPRBin, *llgo3220Root, *marmotRoot, tmpRoot, *runs)...)
 	}
 	if suites["gc"] {
 		extraRows = append(extraRows, runGCSuite(compilers, tmpRoot, *runs)...)
@@ -250,12 +257,12 @@ func detectCompilers(llgo2Root, tmpRoot, llgo3220Bin, llgo3220Root, marmotRoot s
 		})
 	}
 
-	// 2b. llgo PR #3220+ (refactored build cache / CGU sharding / frontend contracts)
+	// 2b. llgo PR #3254 (pure-Go core, .llgotypes incremental cache, ssaopt & SSA-level CGU sharding)
 	if llgo3220Bin != "" {
 		if _, stErr := os.Stat(llgo3220Bin); stErr == nil {
 			ver := cmdLine(llgo3220Bin, "version")
 			list = append(list, compiler{
-				Name:    "llgo-3220",
+				Name:    "llgo-3254",
 				Version: ver,
 				Build: func(ctx context.Context, pkgDir, outBin, cacheDir, homeDir string) error {
 					cmd := exec.CommandContext(ctx, llgo3220Bin, "build", "-o", outBin, ".")

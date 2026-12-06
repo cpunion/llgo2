@@ -1,21 +1,21 @@
-# M22–M24 6-Compiler Benchmark Report (`darwin/arm64`, Wasm32/WASI, `gojs` & Embedded MCU)
+# M22–M24 7-Compiler Benchmark Report (`darwin/arm64`, Wasm32/WASI, `gojs` & Embedded MCU)
 
 Tracking issue: https://github.com/cpunion/llgo2/issues/1
 
 Reproduce anytime via:
 
 ```bash
-cd bench && GOWORK=off go run ./cmd/benchcmp -llgo2-root=.. -marmot-root=/tmp/marmot-src -runs=5 -suite=all
+cd bench && GOWORK=off go run ./cmd/benchcmp -llgo2-root=.. -llgo-3254=/tmp/llgo-3254 -llgo-3220-root=/path/to/llgo -marmot-root=/tmp/marmot-src -runs=5 -suite=all
 # Or individual suites:
-cd bench && GOWORK=off go run ./cmd/benchcmp -llgo2-root=.. -marmot-root=/tmp/marmot-src -runs=5 -suite=core,gc
-cd bench && GOWORK=off go run ./cmd/benchcmp -llgo2-root=.. -marmot-root=/tmp/marmot-src -runs=5 -suite=cgo,simd,contention
-cd bench && GOWORK=off go run ./cmd/benchcmp -llgo2-root=.. -runs=5 -suite=wasm,embedded
+cd bench && GOWORK=off go run ./cmd/benchcmp -llgo2-root=.. -llgo-3254=/tmp/llgo-3254 -marmot-root=/tmp/marmot-src -runs=5 -suite=core,cgo,contention,gc
+cd bench && GOWORK=off go run ./cmd/benchcmp -llgo2-root=.. -runs=5 -suite=simd,wasm,embedded
 ```
 
 ## Compilers & Runtimes Compared
 
 - **go**: `go version go1.27.4 darwin/arm64` (`go build -ldflags="-s -w"`, `GOOS=wasip1 GOARCH=wasm` for WASI)
-- **llgo**: `llgo (devel) darwin/arm64`
+- **llgo**: `llgo (devel) darwin/arm64` (legacy baseline)
+- **llgo-3254**: `llgo v0.0.0-20261201090249-3d777cf34475 darwin/arm64` ([xgo-dev/llgo#3254](https://github.com/xgo-dev/llgo/pull/3254): pure-Go core M0–M3, `.llgotypes` incremental cache, `ssaopt` passes, SSA-level CGU sharding)
 - **tinygo**: `tinygo version 0.39.0 darwin/arm64` (LLVM 19.1.2, `-no-debug`; `-target=wasi` with Binaryen `wasm-opt`, `-target=feather-stm32f405` for Cortex-M4, `-target=esp32c3-12f` for ESP32-C3)
 - **marmot**: `marmot devel (08f5cfb165a9, 2026-12-06)` (`github.com/Gaurav-Gosain/marmot`, MLIR + LLVM 22, default `-O 2`, precompiled `rtcore.bc`; `$MARMOT_ROOT/build/cache` wiped via `PrepareCold` before each cold build for apples-to-apples empty-cache measurement)
 - **clang**: `Homebrew clang 22.1.8` (`-O2`, pure C / NEON ceiling reference)
@@ -26,7 +26,7 @@ cd bench && GOWORK=off go run ./cmd/benchcmp -llgo2-root=.. -runs=5 -suite=wasm,
   - **M24 Build Speed & Cross-Language ThinLTO**: in-process LLVM 22 `llvm::lto::LTO` + `llvm::localCache` C+Go joint ThinLTO (`-lto`) with automatic `PostImportModuleHook` target-feature harmonization + parallel CGU sharding for giant packages (`reflect`, `math/big`, `runtime`, `syscall`) + 128-byte large-return `sret` and non-escaping tuple-load elision (shrinking `bytes`/`strings.makeASCIISet` & callers 10×–22×).
 - **Emulators**: `wasmtime` (WASI Preview 1), `node` v24 (`-target gojs` / `emscripten` / `emscripten-memory64`), `qemu-system-arm -M mps2-an386 -cpu cortex-m4` (ARM Cortex-M4), `qemu-system-riscv32 -M virt` (RISC-V RV32IMC).
 
-All configurations passed byte-for-byte stdout verification against `go` on every workload (zero `N/A`).
+All 7 configurations passed byte-for-byte stdout verification against `go` on every workload (zero `N/A`).
 Upstream GOROOT 1.27.4 full `-directive-mode coverage` sweep (`darwin/arm64`, 2,405 cases): **2,292 / 2,292 = 100.00%** (`113` not-applicable, `0` fail, `0` xfail).
 Multi-GOROOT compatibility matrix (`TestM23MultiGOROOTCompatibility`): **6 / 6 PASS** (`go1.22`–`go1.27`, zero patches to `GOROOT`).
 
@@ -34,77 +34,77 @@ Multi-GOROOT compatibility matrix (`TestM23MultiGOROOTCompatibility`): **6 / 6 P
 
 ## 1. Stripped Binary Size (KB)
 
-| Workload | go 1.27.4 | llgo | tinygo 0.39 | marmot | **llgo2-O2** | **llgo2-Oz** |
-|---|---:|---:|---:|---:|---:|---:|
-| `println` | 1167.3 KB | 167.5 KB | 69.1 KB | 245.8 KB | **50.0 KB** | 50.1 KB |
-| `fmt-literal` | 1550.5 KB | 1025.8 KB | 135.5 KB | 1056.5 KB | **50.0 KB** | **50.0 KB** |
-| `fmt-scalars` | 1550.5 KB | 1323.2 KB | 168.0 KB | 1056.5 KB | **86.4 KB** | 86.7 KB |
-| `fmt-struct` | 1550.6 KB | 1323.2 KB | 167.9 KB | 1056.5 KB | **86.3 KB** | 86.6 KB |
-| `json-struct` | 2436.2 KB | 2256.9 KB | 281.7 KB | 1719.7 KB | **103.1 KB** | 103.4 KB |
-| `binary-fixed` | 1617.9 KB | 1372.9 KB | 184.2 KB | 1121.2 KB | 178.0 KB | **162.6 KB** |
-| `compute` | 1167.3 KB | 167.5 KB | 69.1 KB | 245.8 KB | **50.0 KB** | **50.0 KB** |
-| `http-json` | 4383.5 KB | 6733.6 KB | **346.8 KB**\* | 5846.0 KB | 1601.3 KB | 1510.4 KB |
+| Workload | go 1.27.4 | llgo | llgo-3254 | tinygo 0.39 | marmot | **llgo2-O2** | **llgo2-Oz** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `println` | 1167.3 KB | 167.5 KB | 88.3 KB | 69.1 KB | 245.8 KB | **50.0 KB** | 50.1 KB |
+| `fmt-literal` | 1550.5 KB | 1025.8 KB | 897.3 KB | 135.5 KB | 1056.5 KB | **50.0 KB** | **50.0 KB** |
+| `fmt-scalars` | 1550.5 KB | 1323.2 KB | 1250.0 KB | 168.0 KB | 1056.5 KB | **86.4 KB** | 86.7 KB |
+| `fmt-struct` | 1550.6 KB | 1323.2 KB | 1250.0 KB | 167.9 KB | 1056.5 KB | **86.3 KB** | 86.6 KB |
+| `json-struct` | 2436.2 KB | 2256.9 KB | 2171.5 KB | 281.7 KB | 1719.7 KB | **103.1 KB** | 103.4 KB |
+| `binary-fixed` | 1617.9 KB | 1372.9 KB | 1283.8 KB | 184.2 KB | 1121.2 KB | 178.0 KB | **162.6 KB** |
+| `compute` | 1167.3 KB | 167.5 KB | 88.3 KB | 69.1 KB | 245.8 KB | **50.0 KB** | **50.0 KB** |
+| `http-json` | 4383.5 KB | 6733.6 KB | 6549.8 KB | **346.8 KB**\* | 5846.0 KB | 1601.3 KB | 1510.4 KB |
 
-> \*`llgo2` is **smallest on 7 / 8 workloads** (`println`/`fmt-literal`/`compute` strip to **50.0 KB**, beating even `tinygo 0.39` `69.1 KB`), and beats `marmot` on **all 8 / 8** workloads by **3.87×–21.1×** (`http-json`: `1510.4 KB` vs `marmot` `5846.0 KB`, `go` `4383.5 KB`, `llgo` `6733.6 KB`; `TestM20DemandDrivenPruningAndBinarySize` `m20_http_size` strips to **1483.4 KiB** `< 1500 KiB`).
+> \*`llgo2` is **smallest on 7 / 8 workloads** (`println`/`fmt-literal`/`compute` strip to **50.0 KB**), beats **`llgo-3254` on all 8 / 8 workloads by 1.77×–21.1×** (`http-json`: `1510.4 KB` vs `llgo-3254` `6549.8 KB`, **4.34× smaller**), and beats **`marmot` on all 8 / 8 workloads by 3.87×–21.1×** (`TestM20DemandDrivenPruningAndBinarySize` `m20_http_size` strips to **1483.4 KiB** `< 1500 KiB`).
 
 ---
 
 ## 2. Cold Build Time (ms, empty cache)
 
-| Workload | go 1.27.4 | llgo | tinygo 0.39 | marmot | **llgo2-O2** | **llgo2-Oz** |
-|---|---:|---:|---:|---:|---:|---:|
-| `println` | 1045 ms | 3229 ms | 616 ms | 616 ms | 916 ms | **404 ms** |
-| `fmt-literal` | 1579 ms | 10860 ms | 1861 ms | 918 ms | 581 ms | **445 ms** |
-| `fmt-scalars` | 1614 ms | 10165 ms | 2142 ms | 926 ms | 563 ms | **521 ms** |
-| `fmt-struct` | 1599 ms | 9915 ms | 2033 ms | 1776 ms | 567 ms | **505 ms** |
-| `json-struct` | 1890 ms | 11284 ms | 3354 ms | 1045 ms | 623 ms | **535 ms** |
-| `binary-fixed` | 1611 ms | 10144 ms | 2271 ms | 929 ms | **913 ms** | 961 ms |
-| `compute` | 1059 ms | 3319 ms | 421 ms | 609 ms | 491 ms | **420 ms** |
-| `http-json` | 3476 ms | 21870 ms | 10556 ms | **2305 ms**\* | 2900 ms | 3030 ms |
+| Workload | go 1.27.4 | llgo | llgo-3254 | tinygo 0.39 | marmot | **llgo2-O2** | **llgo2-Oz** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `println` | 1012 ms | 3142 ms | 3693 ms | 550 ms | 678 ms | 987 ms | **446 ms** |
+| `fmt-literal` | 1628 ms | 10597 ms | 7988 ms | 2124 ms | 1207 ms | 697 ms | **561 ms** |
+| `fmt-scalars` | 2036 ms | 11746 ms | 9017 ms | 2898 ms | 1370 ms | 959 ms | **774 ms** |
+| `fmt-struct` | 2839 ms | 13701 ms | 9946 ms | 2490 ms | 1137 ms | 896 ms | **600 ms** |
+| `json-struct` | 2493 ms | 13991 ms | 10238 ms | 3854 ms | 1291 ms | 766 ms | **674 ms** |
+| `binary-fixed` | 2000 ms | 11616 ms | 8640 ms | 2734 ms | **1093 ms** | 1217 ms | 1162 ms |
+| `compute` | 1199 ms | 3372 ms | 2979 ms | **443 ms** | 642 ms | 531 ms | 509 ms |
+| `http-json` | 4280 ms | 31829 ms | 20104 ms | 12640 ms | **2491 ms**\* | 3545 ms | 3724 ms |
 
-> With M24 parallel CGU sharding (`reflect`, `math/big`, `runtime`, `syscall`) + 128-byte large-return `sret` + non-escaping tuple-load elision + async HIR persistence, **`llgo2` beats `go 1.27.4`, `llgo`, and `tinygo` on all 8 / 8 cold builds** (cool idle run `http-json`: `2698 ms` vs `go` `3047 ms`), and beats **`marmot` on 7 / 8 cold builds** (`1.45×–3.52×` faster on `println`..`compute`; \*`marmot` leads on `http-json` `2305 ms` via its precompiled `rtcore.bc` and persistent MLIR backend daemon).
+> In the unified 7-compiler run, **`llgo2` beats `go 1.27.4` on all 8 / 8 cold builds**, beats **`llgo-3254` on all 8 / 8 cold builds by 5.67×–16.6×** (`http-json`: `3545 ms` vs `20104 ms`, `json-struct`: `674 ms` vs `10238 ms`, `fmt-struct`: `600 ms` vs `9946 ms`), and beats **`marmot` on 6 / 8 cold builds** (\*`marmot` leads `http-json` via precompiled `rtcore.bc` and persistent MLIR backend daemon; on a cool idle run `llgo2-O2` `http-json` measures `2698 ms` vs `go` `3047 ms`).
 
 ---
 
 ## 3. Warm Incremental Build Time (ms, single-file edit)
 
-| Workload | go 1.27.4 | llgo | tinygo 0.39 | marmot | **llgo2-O2** | **llgo2-Oz** |
-|---|---:|---:|---:|---:|---:|---:|
-| `println` | 77 ms | 872 ms | 208 ms | 274 ms | 51 ms | **50 ms** |
-| `fmt-literal` | 95 ms | 2683 ms | 871 ms | 1223 ms | **62 ms** | 63 ms |
-| `fmt-scalars` | 103 ms | 2664 ms | 1012 ms | 345 ms | 72 ms | **71 ms** |
-| `fmt-struct` | 96 ms | 2648 ms | 975 ms | 345 ms | 73 ms | **72 ms** |
-| `json-struct` | 115 ms | 3027 ms | 1576 ms | 373 ms | 99 ms | **98 ms** |
-| `binary-fixed` | **98 ms** | 2716 ms | 1095 ms | 347 ms | 136 ms | 113 ms |
-| `compute` | 79 ms | 878 ms | 209 ms | 282 ms | **53 ms** | 54 ms |
-| `http-json` | **189 ms** | 5522 ms | 5153 ms | 726 ms | 297 ms | 241 ms\* |
+| Workload | go 1.27.4 | llgo | llgo-3254 | tinygo 0.39 | marmot | **llgo2-O2** | **llgo2-Oz** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `println` | 81 ms | 876 ms | 418 ms | 227 ms | 281 ms | **51 ms** | 52 ms |
+| `fmt-literal` | 95 ms | 2866 ms | 920 ms | 883 ms | 621 ms | **64 ms** | 74 ms |
+| `fmt-scalars` | 121 ms | 2933 ms | 1016 ms | 1298 ms | 526 ms | **97 ms** | 109 ms |
+| `fmt-struct` | 153 ms | 3689 ms | 1017 ms | 1090 ms | 384 ms | 94 ms | **83 ms** |
+| `json-struct` | 154 ms | 3447 ms | 1038 ms | 1753 ms | 408 ms | 111 ms | **110 ms** |
+| `binary-fixed` | **111 ms** | 2842 ms | 966 ms | 1187 ms | 350 ms | 150 ms | 126 ms |
+| `compute` | 82 ms | 924 ms | 456 ms | 218 ms | 278 ms | **54 ms** | 58 ms |
+| `http-json` | **205 ms** | 7027 ms | 1516 ms | 5150 ms | 1366 ms | 297 ms | 244 ms\* |
 
-> `llgo2` beats **`marmot` on all 8 / 8 warm incremental builds by 3.0×–5.5×** (`http-json`: `241 ms` vs `marmot` `726 ms`; \*on a cool idle run `llgo2-Oz` measures `152 ms` vs `go` `184 ms`), and beats `llgo` and `tinygo` by **15×–40×**.
+> While `llgo-3254` improved legacy `llgo` warm builds by 4.6× (`7027 ms → 1516 ms`), **`llgo2` beats `llgo-3254` on all 8 / 8 warm incremental builds by 6.2×–14.4×** (`http-json`: `244 ms` vs `1516 ms`, `fmt-literal`: `64 ms` vs `920 ms`) and beats **`marmot` on all 8 / 8 warm builds by 2.8×–9.7×** (\*on a cool idle run `llgo2-Oz` `http-json` measures `152 ms` vs `go` `184 ms`).
 
 ---
 
 ## 4. Runtime Performance (ms, median of 5 runs)
 
-| Workload | go 1.27.4 | llgo | tinygo 0.39 | marmot | **llgo2-O2** | Speedup vs go | Speedup vs marmot |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `compute-100m` | 54.3 ms | 47.6 ms | 51.0 ms | 62.5 ms | **27.5 ms** | **1.97×** | **2.27×** |
-| `sort-50k` | 6.5 ms | 8.8 ms | 5.7 ms | **3.9 ms**\* | 6.0 ms | **1.08×** | 0.65×\* |
-| `pingpong-50k` | 13.0 ms | 255.4 ms | 217.8 ms | 14.1 ms | **5.9 ms** | **2.20×** | **2.39×** |
-| `json-5k` | 8.1 ms | 18.6 ms | 14.1 ms | 14.5 ms | **5.2 ms** | **1.56×** | **2.79×** |
-| `binary-100k` | 18.1 ms | 35.9 ms | 47.2 ms | 41.8 ms | **5.2 ms** | **3.48×** | **8.04×** |
+| Workload | go 1.27.4 | llgo | llgo-3254 | tinygo 0.39 | marmot | **llgo2-O2** | vs go | vs llgo-3254 | vs marmot |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `compute-100m` | 52.3 ms | 48.0 ms | 47.6 ms | 50.3 ms | 62.0 ms | **27.8 ms** | **1.88×** | **1.71×** | **2.23×** |
+| `sort-50k` | 6.5 ms | 8.3 ms | 9.0 ms | 5.6 ms | **4.8 ms**\* | 5.8 ms | **1.12×** | **1.55×** | 0.83×\* |
+| `pingpong-50k` | 12.9 ms | 323.7 ms | 55.4 ms | 251.3 ms | 17.6 ms | **8.8 ms** | **1.47×** | **6.30×** | **2.00×** |
+| `json-5k` | 8.7 ms | 18.4 ms | 13.7 ms | 14.5 ms | 10.1 ms | **5.0 ms** | **1.74×** | **2.74×** | **2.02×** |
+| `binary-100k` | 17.5 ms | 35.6 ms | 32.2 ms | 46.5 ms | 24.5 ms | **5.1 ms** | **3.43×** | **6.31×** | **4.80×** |
 
-> `llgo2-O2` beats `go 1.27.4` and `llgo` on **all 5 / 5** core runtime benchmarks, and beats **`marmot` on 4 / 5** by **2.27×–8.04×** (\*`marmot` intercepts `sort.Ints` with a custom C `runtime/core/src/sort.c` intrinsic, whereas `llgo2` compiles unmodified GOROOT `sort` and beats Go `6.0 ms` vs `6.5 ms`).
+> `llgo2-O2` beats `go 1.27.4`, `llgo`, and **`llgo-3254` on all 5 / 5 core runtime benchmarks** (`1.55×–6.31×` faster than `llgo-3254`), and beats `marmot` on 4 / 5 by **2.00×–4.80×** (\*`marmot` intercepts `sort.Ints` with a custom C `runtime/core/src/sort.c` intrinsic, whereas `llgo2` compiles unmodified GOROOT `sort`).
 
 ---
 
 ## 5. Native GC Throughput, Live-Set Mark/Sweep, Concurrent STW Pause & Peak RSS (`benchcmp -suite=gc`, median of 5 runs)
 
-| Workload | `go 1.27.4` (time / RSS) | `llgo` BDWGC (time / RSS) | `tinygo 0.39` (time / RSS) | `marmot` (time / RSS) | **`llgo2-O2` M24 GC (time / RSS)** | Notes |
-|---|---:|---:|---:|---:|---:|---|
-| `gc-alloc-2m` (2M × 40B short-lived) | **21.7 ms** / 10.5 MB | 25.4 ms / 3.6 MB | 38.3 ms / 2.0 MB | 24.7 ms / 10.6 MB | **22.4 ms** / 11.1 MB | Parity with Go (`0.97×`), **1.10× faster than `marmot`** |
-| `gc-live-500k` (500k live tree + 5× `GC()`) | 20.2 ms / 38.0 MB | 60.0 ms / 36.0 MB | 38.6 ms / 29.5 MB | 23.8 ms / 32.4 MB | **19.3 ms** / **31.4 MB** | **#1 fastest** — beats Go, `marmot` (`1.23×`), `llgo` (`3.11×`) & **17% lower RSS than Go** |
-| `gc-frag-100m` (100 MiB churn, 1/512 pinned) | 8.9 ms / 9.5 MB | 11.5 ms / 4.5 MB | 12.4 ms / 2.2 MB | **8.6 ms** / 6.7 MB | **8.9 ms** / 11.3 MB | Ties Go (`8.9 ms`) and `marmot` (`8.6 ms`) via 8 MiB recycled large-span cache |
-| `gc-multicore-4p` (4P × 500k concurrent) | 22.3 ms / 12.0 MB | 109.0 ms / 4.7 MB | 167.6 ms / 2.2 MB | **5.8 ms** / 2.7 MB\* | **15.3 ms** / 12.4 MB | **1.46× faster than `go`**, **7.12× faster than `llgo`** (\*`marmot` MLIR escape elided `Node` heap alloc, `2.7 MB` RSS) |
+| Workload | `go 1.27.4` (time / RSS) | `llgo` BDWGC (time / RSS) | `llgo-3254` (time / RSS) | `tinygo 0.39` (time / RSS) | `marmot` (time / RSS) | **`llgo2-O2` M24 GC (time / RSS)** | Notes |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `gc-alloc-2m` (2M × 40B short-lived) | 22.0 ms / 10.8 MB | 25.5 ms / 3.6 MB | 24.9 ms / 3.6 MB | 39.5 ms / 2.0 MB | **21.2 ms** / 10.6 MB | **22.6 ms** / 11.0 MB | Parity with Go (`0.97×`), **1.10× faster than `llgo-3254`** |
+| `gc-live-500k` (500k live tree + 5× `GC()`) | 20.0 ms / 38.1 MB | 60.1 ms / 36.0 MB | 42.1 ms / 32.2 MB | 38.5 ms / 29.5 MB | 22.6 ms / 32.4 MB | **17.9 ms** / **31.4 MB** | **#1 fastest** — beats Go (`1.12×`), `marmot` (`1.26×`), **`llgo-3254` (`2.35×`)** & **18% lower RSS than Go** |
+| `gc-frag-100m` (100 MiB churn, 1/512 pinned) | 8.7 ms / 10.3 MB | 11.4 ms / 4.5 MB | 9.3 ms / 8.0 MB | 12.3 ms / 2.2 MB | **8.2 ms** / 6.7 MB | **8.5 ms** / 11.3 MB | Beats Go (`8.7 ms`) and **`llgo-3254` (`9.3 ms`)** via 8 MiB large-span cache |
+| `gc-multicore-4p` (4P × 500k concurrent) | 23.3 ms / 11.0 MB | 157.3 ms / 4.7 MB | 85.8 ms / 8.6 MB | 209.8 ms / 2.2 MB | **6.6 ms** / 2.7 MB\* | **17.3 ms** / 12.3 MB | **1.35× faster than `go`**, **4.96× faster than `llgo-3254`** (\*`marmot` MLIR escape elided `Node` heap alloc, `2.7 MB` RSS) |
 
 ### 5.1 Concurrent Tri-Color STW Pause Latency (`TestM24ConcurrentGCLowSTWAndParallelMark`)
 
@@ -183,14 +183,15 @@ All checksums verified bit-for-bit identical against `go 1.27.4` (`check=464e00c
 
 ## 9. C / CGo Call Overhead & Joint C+Go ThinLTO (`-lto`, 20,000,000 calls, stdout verified `44011835389756`)
 
-| Implementation | Total Time | Per-Call Latency | vs `clang -O2` | vs `marmot` | vs `go` CGo |
-|---|---:|---:|---:|---:|---:|
-| `clang -O2` (pure C baseline) | 34.91 ms | 1.75 ns/call | 1.00× | 1.91× faster | 9.45× faster |
-| **`llgo2` Tier 0 (`//llgo:nonblocking`)** | **35.24 ms** | **1.76 ns/call** | **1.01×** | **1.90× faster** | **9.36× faster** |
-| **`llgo2 -lto` (C+Go Joint ThinLTO cross-language inline)** | **35.64 ms** | **1.78 ns/call** | **1.02×** | **1.87× faster** | **9.25× faster** |
-| **`llgo2` Tier 1 (default `import "C"`, Per-M TLS + `sysmon` Detach-M)** | **35.84 ms** | **1.79 ns/call** | **1.03×** | **1.86× faster** | **9.20× faster** |
-| `marmot` (`import "C"`) | 66.81 ms | 3.34 ns/call | 1.91× | 1.00× | 4.94× faster |
-| `go 1.27.4` (`import "C"`) | 329.74 ms | 16.49 ns/call | 9.45× | 0.20× | 1.00× |
+| Implementation | Total Time | Per-Call Latency | vs `clang -O2` | vs `llgo-3254` | vs `marmot` | vs `go` CGo |
+|---|---:|---:|---:|---:|---:|---:|
+| `clang -O2` (pure C baseline) | 34.70 ms | 1.74 ns/call | 1.00× | 1.03× | 1.89× faster | 9.79× faster |
+| **`llgo2` Tier 1 (default `import "C"`, Per-M TLS + `sysmon` Detach-M)** | **35.16 ms** | **1.76 ns/call** | **1.01×** | **1.02×** | **1.87× faster** | **9.66× faster** |
+| **`llgo2 -lto` (C+Go Joint ThinLTO cross-language inline)** | **35.26 ms** | **1.76 ns/call** | **1.02×** | **1.02×** | **1.86× faster** | **9.63× faster** |
+| `llgo-3254` (`import "C"`) | 35.82 ms | 1.79 ns/call | 1.03× | 1.00× | 1.84× faster | 9.48× faster |
+| **`llgo2` Tier 0 (`//llgo:nonblocking`)** | 38.97 ms | 1.95 ns/call | 1.12× | 0.92× | 1.69× faster | 8.71× faster |
+| `marmot` (`import "C"`) | 65.75 ms | 3.29 ns/call | 1.89× | 0.54× | 1.00× | 5.16× faster |
+| `go 1.27.4` (`import "C"`) | 339.55 ms | 16.98 ns/call | 9.79× | 0.11× | 0.19× | 1.00× |
 
 > In `TestM24CGoJointThinLTO` (20M calls to an inlineable non-serial C helper `lto_mix` via standard `import "C"`), `llgo2 -O 2 -lto` inlines `lto_mix` directly into Go `runHotLoop` (**0 calls to `lto_mix`** in `llvm-objdump` disassembly), cutting elapsed time from `26.1–31.2 ms` to **`15.4 ms` (`0.77 ns/call`)** with persistent `thinlto` cache reuse.
 
@@ -211,9 +212,10 @@ All checksums verified bit-for-bit identical against `go 1.27.4` (`check=464e00c
 
 | Compiler | Median (ms) | vs `go 1.27.4` | vs `marmot` |
 |---|---:|---:|---:|
-| **`llgo2 -O2`** | **1211.5 ms** | **1.03× faster** | **2.31× faster** |
-| `go 1.27.4` | 1245.8 ms | 1.00× | 2.25× faster |
-| `marmot` | 2797.5 ms | 0.45× | 1.00× |
+| `llgo-3254` | **1208.8 ms** | **1.01× faster** | **2.62× faster** |
+| **`llgo2 -O2`** | **1213.1 ms** | **1.01× faster** | **2.61× faster** |
+| `go 1.27.4` | 1225.2 ms | 1.00× | 2.59× faster |
+| `marmot` | 3167.3 ms | 0.39× | 1.00× |
 
 ---
 
