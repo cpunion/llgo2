@@ -313,6 +313,35 @@ bool __llgo2_iface_assert(const llgo2_rtype* rt, void* data, const char** req_na
     return true;
 }
 
+// Slow path for call-site 2-entry lock-free polymorphic inline cache (PIC):
+// pic layout = [rt0, vt0, rt1, vt1]. vt == (void*)1 is the negative-hit sentinel;
+// slot claim uses CAS(NULL -> (void*)1) so readers doing atomic-acquire on rt never
+// see a partially written entry.
+bool __llgo2_iface_assert_cached(const llgo2_rtype* rt, void* data, const char** req_names, const int64_t* req_lens, int64_t num_req, llgo2_iface* out, void** pic) {
+    out->vtable = NULL;
+    out->data = NULL;
+    bool ok = __llgo2_iface_assert(rt, data, req_names, req_lens, num_req, out);
+    if (pic && rt && (uintptr_t)rt > 1u) {
+        void* val = ok ? out->vtable : (void*)(uintptr_t)1;
+        for (int slot = 0; slot < 2; slot++) {
+            // Read-before-CAS: once both PIC slots are populated, megamorphic
+            // misses execute zero atomic writes (no MESI bounce across cores!).
+            void* cur = __atomic_load_n(&pic[slot * 2], __ATOMIC_RELAXED);
+            if (cur == (void*)rt) break;
+            if (cur != NULL) continue;
+            void* expected = NULL;
+            if (__atomic_compare_exchange_n(&pic[slot * 2], &expected, (void*)(uintptr_t)1,
+                    false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                __atomic_store_n(&pic[slot * 2 + 1], val, __ATOMIC_RELEASE);
+                __atomic_store_n(&pic[slot * 2], (void*)rt, __ATOMIC_RELEASE);
+                break;
+            }
+            if (expected == (void*)rt) break;
+        }
+    }
+    return ok;
+}
+
 
 static bool rtype_eq_rec(const llgo2_rtype* a, const llgo2_rtype* b, int depth) {
     if (a == b) return true;

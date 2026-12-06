@@ -162,6 +162,7 @@ enum MirOp : uint16_t {
     OpComplexReal = 85,
     OpComplexImag = 86,
     OpSIMD = 87,
+    OpChanSelect = 88,
 };
 
 // Synchronized 1-to-1 with mir.SIMDOp in mir/simd.go (ADR-07).
@@ -303,6 +304,10 @@ struct WireReader {
         if (!ok || pos + 8 > len) { ok = false; return 0; }
         int64_t v; std::memcpy(&v, data + pos, 8); pos += 8; return v;
     }
+    uint64_t u64() {
+        if (!ok || pos + 8 > len) { ok = false; return 0; }
+        uint64_t v; std::memcpy(&v, data + pos, 8); pos += 8; return v;
+    }
     std::string str() {
         uint32_t n = u32();
         if (!ok || pos + n > len) { ok = false; return {}; }
@@ -393,6 +398,7 @@ struct WireDecl {
     std::vector<WireParamABI> params_abi;
     std::vector<uint32_t> param_types;
     std::vector<uint32_t> result_types;
+    uint64_t no_escape_mask = 0;
 };
 
 struct WireValue {
@@ -582,6 +588,7 @@ struct FuncEmitCtx {
     uint32_t bi = 0;
     llvm::BasicBlock* eh_body_bb = nullptr;
     llvm::BasicBlock* eh_unwind_bb = nullptr;
+    llvm::AllocaInst* preempt_counter_alloca = nullptr;
 
     uint32_t arg_of(const WireValue& wv, uint16_t idx) const {
         return wf.args[wv.arg_off + idx];
@@ -616,6 +623,10 @@ void emit_wb_ptr_before(FuncEmitCtx& fctx, llvm::Value* slotPtr, llvm::Value* ne
 void emit_wb_store(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* val, bool isVolatile);
 void emit_wb_memmove(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* srcPtr, llvm::Value* byteLen);
 void emit_wb_memset_zero(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* byteLen);
+
+void run_post_inline_heap_to_stack(llvm::Module& mod);
+void run_inline_tlab_alloc(llvm::Module& mod);
+void run_interpreter_switch_threading(llvm::Module& mod);
 
 } // namespace llgo2
 

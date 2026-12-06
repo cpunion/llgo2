@@ -6,6 +6,7 @@
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/MDBuilder.h"
+#include "llvm/Support/ModRef.h"
 
 namespace llgo2 {
 
@@ -328,6 +329,7 @@ int llgo2_compile_unit(llgo2_session* sess,
         uint32_t n_rt = r.u32();
         d.result_types.resize(n_rt);
         for (uint32_t j = 0; j < n_rt; j++) d.result_types[j] = r.u32();
+        d.no_escape_mask = r.u64();
         if (d.has_abi) {
             d.ret_kind = r.u8();
             uint8_t n_rregs = r.u8();
@@ -441,6 +443,24 @@ int llgo2_compile_unit(llgo2_session* sess,
         }
         if (!d.target_features.empty()) {
             fn->addFnAttr("target-features", d.target_features);
+        }
+        if (d.no_escape_mask != 0 && !needsCABIWrap && d.call_conv != CallConvC && !d.variadic_c) {
+            unsigned argBase = sretElemTy ? 1u : 0u;
+            auto addrOnlyCap = llvm::Attribute::getWithCaptureInfo(
+                sess->ctx,
+                llvm::CaptureInfo(llvm::CaptureComponents::Address, llvm::CaptureComponents::None));
+            for (size_t j = 0; j < d.param_types.size() && j < 64; j++) {
+                bool noEsc = ((d.no_escape_mask & (1ULL << j)) != 0);
+                if (j == 0 && d.has_closure_env && ((d.no_escape_mask & (1ULL << 63)) != 0)) {
+                    noEsc = true;
+                }
+                if (noEsc) {
+                    unsigned llIdx = argBase + static_cast<unsigned>(j);
+                    if (llIdx < ll_params.size() && ll_params[llIdx]->isPointerTy()) {
+                        fn->addParamAttr(llIdx, addrOnlyCap);
+                    }
+                }
+            }
         }
         ul.funcs_by_sym[d.sym] = fn;
         if (!d.go_name.empty()) ul.funcs_by_goname[d.go_name] = fn;
@@ -615,12 +635,30 @@ int llgo2_compile_unit(llgo2_session* sess,
         // inlines them and drops the body before object emission.
         {
             llvm::StringRef fnName = llfn->getName();
+            uint32_t hintLimit = (opts && opts->opt_level >= 3) ? 48u : 28u;
             if (avail_ext_syms.count(wf.name)) {
                 llfn->setLinkage(llvm::GlobalValue::AvailableExternallyLinkage);
+                if (opts && opts->opt_level >= 3 && wf.values.size() <= hintLimit &&
+                    !llfn->hasFnAttribute(llvm::Attribute::NoInline)) {
+                    llfn->addFnAttr(llvm::Attribute::InlineHint);
+                }
             } else if (fnName.ends_with("$iface") || fnName.ends_with("$tfn") || fnName.ends_with("$cl") ||
                 fnName.ends_with("$gspawn") || fnName.ends_with("$gentry") ||
                 fnName.contains("$bound") || fnName.contains("[")) {
                 llfn->setLinkage(llvm::GlobalValue::LinkOnceODRLinkage);
+            }
+            if (opts && opts->opt_level >= 2 && wf.values.size() <= hintLimit &&
+                !llfn->hasFnAttribute(llvm::Attribute::NoInline) &&
+                !fnName.ends_with(".init") && !fnName.contains(".init.") &&
+                !fnName.contains("$resume") && !fnName.contains("$gentry") &&
+                !fnName.contains("$alloc") && !fnName.contains("$gspawn")) {
+                bool hasHeapAlloc = false;
+                for (const auto& v : wf.values) {
+                    if (v.op == OpHeapAlloc) { hasHeapAlloc = true; break; }
+                }
+                if (hasHeapAlloc) {
+                    llfn->addFnAttr(llvm::Attribute::InlineHint);
+                }
             }
         }
         // Preserve frame pointers on non-leaf functions so backtrace(3) / runtime.Caller
@@ -793,7 +831,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                 case OpAlloc: case OpHeapAlloc: case OpLoad: case OpStore: case OpWriteBarrier:
                 case OpCall: case OpForeignCall: case OpCallClosure:
                 case OpGoSpawn: case OpChanMake: case OpChanSend: case OpChanRecv:
-                case OpChanTrySend: case OpChanTryRecv: case OpChanClose:
+                case OpChanTrySend: case OpChanTryRecv: case OpChanSelect: case OpChanClose:
                 case OpMapMake: case OpMapGet: case OpMapSet: case OpMapDelete:
                 case OpMapIterInit: case OpMapIterNext:
                 case OpDeferPush: case OpDeferRun: case OpPanic: case OpRecover:
@@ -899,7 +937,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                 u.op == OpSliceMake || u.op == OpSliceAppend || u.op == OpSliceAppendSlice ||
                 u.op == OpMapMake || u.op == OpMapGet || u.op == OpMapSet || u.op == OpMapDelete ||
                 u.op == OpMapLen || u.op == OpChanMake || u.op == OpChanSend || u.op == OpChanRecv ||
-                u.op == OpChanClose || u.op == OpChanTrySend || u.op == OpChanTryRecv ||
+                u.op == OpChanClose || u.op == OpChanTrySend || u.op == OpChanTryRecv || u.op == OpChanSelect ||
                 u.op == OpTypeAssert || u.op == OpCopy || u.op == OpClear ||
                 u.op == OpStringConcat || u.op == OpStringEq || u.op == OpPanic ||
                 u.op == OpUnsafeSlice || u.op == OpUnsafeString ||
@@ -1215,6 +1253,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                     case OpChanClose:
                     case OpChanTrySend:
                     case OpChanTryRecv:
+                    case OpChanSelect:
                     case OpMapMake:
                     case OpMapGet:
                     case OpMapSet:
@@ -1477,7 +1516,10 @@ int llgo2_compile_unit(llgo2_session* sess,
                         if (wv.type == 0) lty = ul.wordIntTy();
                         if (ptr && !lty->isVoidTy()) {
                             auto* ld = builder.CreateLoad(lty, ptr);
-                            if ((wv.flags & FlagVolatile) != 0) {
+                            // Under DWARF EH (eh_lpad_bb != nullptr), panic edges are explicit
+                            // LLVM invoke unwind CFG edges, so defer active/fn slots do NOT need
+                            // volatile — letting SROA/GVN fold active checks and inline defer closures!
+                            if ((wv.flags & FlagVolatile) != 0 && fctx.eh_lpad_bb == nullptr) {
                                 ld->setVolatile(true);
                             }
                             llvals[vid] = ld;
@@ -1543,7 +1585,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                             }
                             break;
                         }
-                        bool isVol = (wv.flags & FlagVolatile) != 0;
+                        bool isVol = ((wv.flags & FlagVolatile) != 0) && (fctx.eh_lpad_bb == nullptr);
                         if (isWB) {
                             emit_wb_store(fctx, ptr, val, isVol);
                         } else {
@@ -1574,6 +1616,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                     case OpCoroSuspend:
                     case OpChanTrySend:
                     case OpChanTryRecv:
+                    case OpChanSelect:
                     case OpChanClose:
                     case OpCopy:
                     case OpClear:
@@ -1700,9 +1743,21 @@ int llgo2_compile_unit(llgo2_session* sess,
                         builder.CreateUnreachable();
                         builder.SetInsertPoint(okBB);
                         exitBBs[bi] = okBB;
-                        llvm::Value* fnPtr = builder.CreateLoad(ptrTy, fv);
                         llvm::Type* clSRetTy = nullptr;
                         auto* fty = ul.signatureToLLVMFuncType(static_cast<uint32_t>(wv.aux_int), true, &clSRetTy);
+                        llvm::Value* fnPtr = nullptr;
+                        if (!wv.aux_sym.empty()) {
+                            if (auto it = ul.funcs_by_sym.find(wv.aux_sym);
+                                it != ul.funcs_by_sym.end() && it->second &&
+                                it->second->getFunctionType() == fty) {
+                                // Devirtualized direct closure call (e.g. open-coded defer closure or
+                                // single-def local func literal): enables full LLVM inlining & SROA!
+                                fnPtr = it->second;
+                            }
+                        }
+                        if (!fnPtr) {
+                            fnPtr = builder.CreateLoad(ptrTy, fv);
+                        }
                         std::vector<llvm::Value*> cargs;
                         llvm::Value* clSRetPtr = nullptr;
                         unsigned argBase = 1;
@@ -1726,7 +1781,8 @@ int llgo2_compile_unit(llgo2_session* sess,
                         if (!ul.is_wasm) {
                             ci->addParamAttr(clSRetTy ? 1u : 0u, llvm::Attribute::SwiftSelf);
                         }
-                        if (is_defer_fwd_wrapper || wf.blocks[bi].label == "defer.call" || wf.blocks[bi].label == "defer.unwind") {
+                        if (is_defer_fwd_wrapper || wf.blocks[bi].label == "defer.call" ||
+                            wf.blocks[bi].label == "defer.unwind" || wf.blocks[bi].label == "defer.unwind.run") {
                             ci->setIsNoInline();
                         }
                         if (clSRetTy != nullptr) {
@@ -1994,14 +2050,56 @@ int llgo2_compile_unit(llgo2_session* sess,
                         if (wv.aux_int > 0 && opts && opts->opt_level >= 2) {
                             break;
                         }
+                        auto* i32Ty = llvm::Type::getInt32Ty(sess->ctx);
+                        llvm::MDBuilder mdb(sess->ctx);
+                        auto* coldWeights = mdb.createBranchWeights(1, 2000);
+                        // Coarsened loop preemption (AuxInt < 0, e.g. -256): countdown in a
+                        // single SROA-promoted register and poll __llgo2_preempt_flag every
+                        // |AuxInt| iterations (~100 ns max latency, 0 memory loads on fast path!).
+                        if (wv.aux_int < 0 && opts && opts->opt_level >= 2 &&
+                            !ul.is_wasm && !ul.is_embedded && !is_resume_fn) {
+                            uint32_t stride = static_cast<uint32_t>(-wv.aux_int);
+                            if (stride < 16) stride = 16;
+                            if (!fctx.preempt_counter_alloca) {
+                                llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
+                                fctx.preempt_counter_alloca = eb.CreateAlloca(i32Ty, nullptr, "preempt.cnt");
+                                fctx.preempt_counter_alloca->setAlignment(llvm::Align(4));
+                                eb.CreateStore(llvm::ConstantInt::get(i32Ty, stride), fctx.preempt_counter_alloca);
+                            }
+                            auto* cur = builder.CreateLoad(i32Ty, fctx.preempt_counter_alloca);
+                            auto* next = builder.CreateSub(cur, llvm::ConstantInt::get(i32Ty, 1));
+                            builder.CreateStore(next, fctx.preempt_counter_alloca);
+                            auto* hitZero = builder.CreateICmpEQ(next, llvm::ConstantInt::get(i32Ty, 0));
+                            auto* pollBB = llvm::BasicBlock::Create(sess->ctx, "preempt.poll", llfn);
+                            auto* yieldBB = llvm::BasicBlock::Create(sess->ctx, "preempt.yield", llfn);
+                            auto* contBB = llvm::BasicBlock::Create(sess->ctx, "preempt.cont", llfn);
+                            builder.CreateCondBr(hitZero, pollBB, contBB, coldWeights);
+
+                            builder.SetInsertPoint(pollBB);
+                            builder.CreateStore(llvm::ConstantInt::get(i32Ty, stride), fctx.preempt_counter_alloca);
+                            auto* gv = ul.getPreemptFlag();
+                            auto* flag = builder.CreateLoad(i32Ty, gv);
+                            flag->setAlignment(llvm::Align(4));
+                            flag->setAtomic(llvm::AtomicOrdering::Monotonic);
+                            auto* cmp = builder.CreateICmpNE(flag, llvm::ConstantInt::get(i32Ty, 0));
+                            builder.CreateCondBr(cmp, yieldBB, contBB, coldWeights);
+
+                            builder.SetInsertPoint(yieldBB);
+                            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_yield"));
+                            builder.CreateBr(contBB);
+
+                            builder.SetInsertPoint(contBB);
+                            exitBBs[bi] = contBB;
+                            break;
+                        }
                         auto* gv = ul.getPreemptFlag();
-                        auto* flag = builder.CreateLoad(llvm::Type::getInt32Ty(sess->ctx), gv);
+                        auto* flag = builder.CreateLoad(i32Ty, gv);
                         flag->setAlignment(llvm::Align(4));
                         flag->setAtomic(llvm::AtomicOrdering::Monotonic);
-                        auto* cmp = builder.CreateICmpNE(flag, llvm::ConstantInt::get(llvm::Type::getInt32Ty(sess->ctx), 0));
+                        auto* cmp = builder.CreateICmpNE(flag, llvm::ConstantInt::get(i32Ty, 0));
                         auto* yieldBB = llvm::BasicBlock::Create(sess->ctx, "preempt.yield", llfn);
                         auto* contBB = llvm::BasicBlock::Create(sess->ctx, "preempt.cont", llfn);
-                        builder.CreateCondBr(cmp, yieldBB, contBB);
+                        builder.CreateCondBr(cmp, yieldBB, contBB, coldWeights);
                         builder.SetInsertPoint(yieldBB);
                         builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_yield"));
                         builder.CreateBr(contBB);

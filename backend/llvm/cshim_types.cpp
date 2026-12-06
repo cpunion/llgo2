@@ -1,5 +1,6 @@
 #include "cshim_internal.h"
 #include "llvm/IR/MDBuilder.h"
+#include "llvm/Support/ModRef.h"
 
 namespace llgo2 {
 
@@ -314,6 +315,8 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy}, false);
     } else if (sym == "__llgo2_chan_try_recv" || sym == "__llgo2_chan_try_recv_nb") {
         ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy, ptrTy}, false);
+    } else if (sym == "__llgo2_selectgo") {
+        ft = llvm::FunctionType::get(i64Ty, {ptrTy, i64Ty, i1Ty}, false);
     } else if (sym == "__llgo2_chan_close") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy}, false);
     } else if (sym == "__llgo2_chan_len" || sym == "__llgo2_chan_cap") {
@@ -392,6 +395,8 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
     } else if (sym == "runtime.llgo2MapIterInit") {
         ft = llvm::FunctionType::get(ptrTy, {ptrTy, ptrTy}, false);
+    } else if (sym == "runtime.llgo2MapIterInitInPlace") {
+        ft = llvm::FunctionType::get(ptrTy, {ptrTy, ptrTy, ptrTy}, false);
     } else if (sym == "runtime.llgo2MapIterNext") {
         ft = llvm::FunctionType::get(llvm::StructType::get(ctx, {ptrTy, ptrTy}), {ptrTy}, false);
     } else if (sym == "__llgo2_panic_push") {
@@ -441,6 +446,8 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy, ptrTy, ptrTy, i64Ty, i64Ty}, false);
     } else if (sym == "__llgo2_iface_assert") {
         ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy, ptrTy, ptrTy, i64Ty, ptrTy}, false);
+    } else if (sym == "__llgo2_iface_assert_cached") {
+        ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy, ptrTy, ptrTy, i64Ty, ptrTy, ptrTy}, false);
     } else if (sym == "__llgo2_exitsyscall_slow") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy}, false);
     } else if (sym == "__llgo2_panic_bounds_u") {
@@ -465,17 +472,51 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         sym == "__llgo2_panic_slice_to_array" || sym == "__llgo2_panic_type_assert" ||
         sym == "__llgo2_panic_wrap" || sym == "__llgo2_panic_shift" ||
         sym == "__llgo2_panic_nil" || sym == "__llgo2_panic_simd_imm" || sym == "__llgo2_panic_div0" ||
-        sym == "__llgo2_panic_throw" || sym == "__llgo2_exitsyscall_slow") {
+        sym == "__llgo2_panic_throw" || sym == "__llgo2_exitsyscall_slow" ||
+        sym == "__llgo2_gc_wb_ptr" || sym == "__llgo2_gc_wb_range") {
         fn->addFnAttr(llvm::Attribute::Cold);
     }
-    if (sym == "__llgo2_exitsyscall_slow") {
+    if (sym == "__llgo2_exitsyscall_slow" ||
+        sym == "__llgo2_gc_wb_ptr" || sym == "__llgo2_gc_wb_range" ||
+        sym == "__llgo2_alloc" || sym == "__llgo2_alloc_gc") {
         fn->addFnAttr(llvm::Attribute::NoUnwind);
+    }
+    if (sym == "__llgo2_alloc" || sym == "__llgo2_alloc_gc" || sym == "__llgo2_slice_make_data") {
+        fn->addRetAttr(llvm::Attribute::NoAlias);
+        fn->addRetAttr(llvm::Attribute::NonNull);
+    }
+    auto noCapAttr = llvm::Attribute::getWithCaptureInfo(ctx, llvm::CaptureInfo::none());
+    auto markNoCap = [&](std::initializer_list<unsigned> idxs) {
+        for (unsigned idx : idxs) {
+            if (idx < fn->arg_size() && fn->getArg(idx)->getType()->isPointerTy()) {
+                fn->addParamAttr(idx, noCapAttr);
+            }
+        }
+    };
+    if (sym == "__llgo2_gc_wb_ptr" || sym == "__llgo2_gc_wb_range" ||
+        sym == "__llgo2_memclr" || sym == "__llgo2_slice_clear" ||
+        sym == "__llgo2_rune_to_str") {
+        markNoCap({0});
+    } else if (sym == "__llgo2_memequal" || sym == "__llgo2_memmove" ||
+               sym == "__llgo2_rtype_eq" ||
+               sym == "__llgo2_bytes_to_str" || sym == "__llgo2_str_to_bytes" ||
+               sym == "__llgo2_runes_to_str" || sym == "__llgo2_str_to_runes") {
+        markNoCap({0, 1});
+    } else if (sym == "__llgo2_str_eq" || sym == "__llgo2_str_cmp" || sym == "__llgo2_copy") {
+        markNoCap({0, 2});
+    } else if (sym == "__llgo2_utf8_next") {
+        markNoCap({0, 3});
+    } else if (sym == "__llgo2_type_equal") {
+        markNoCap({0, 1, 2});
+    } else if (sym == "__llgo2_iface_eq") {
+        markNoCap({0, 1, 2, 3});
     }
     if (sym == "__llgo2_yield") {
         // __llgo2_yield only touches runtime preemption state, never user Go
         // stack/heap variables — unlocking LLVM register promotion & LICM across loops!
         fn->setOnlyAccessesInaccessibleMemory();
         fn->addFnAttr(llvm::Attribute::NoUnwind);
+        fn->addFnAttr(llvm::Attribute::Cold);
     }
     funcs_by_sym[sym] = fn;
     return fn;

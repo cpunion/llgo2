@@ -146,6 +146,12 @@ const (
 	// M22 Native SIMD vector operation (ordinal 87; ADR-07).
 	// AuxInt encodes SIMDOp (low 16 bits) | immediate (bits 16..63).
 	OpSIMD
+
+	// M27 Native 1-phase blocking multi-channel select (ordinal 88).
+	// Args: (ch_0, valOrElemSlot_0, nilOrOkSlot_0, ..., ch_{N-1}, valOrElemSlot_{N-1}, nilOrOkSlot_{N-1}, mem).
+	// AuxInt: bitmask of isSend (bit i == 1 => case i is send; bit i == 0 => case i is recv).
+	// Returns chosen case index (int64, 0..N-1).
+	OpChanSelect
 )
 
 func (o Op) String() string {
@@ -238,6 +244,7 @@ func (o Op) String() string {
 		OpComplexReal:      "complex.real",
 		OpComplexImag:      "complex.imag",
 		OpSIMD:             "simd",
+		OpChanSelect:       "go.chan_select",
 	}
 	if int(o) < len(names) && names[o] != "" {
 		return names[o]
@@ -254,7 +261,7 @@ func (o Op) RequiresMem() bool {
 		OpCall, OpForeignCall, OpIntrinsic, OpSIMD, OpPreemptCheck, OpCoroSuspend,
 		OpSliceMake, OpSliceAppend, OpCallClosure,
 		OpMapMake, OpMapGet, OpMapSet, OpMapDelete, OpMapLen,
-		OpChanMake, OpChanSend, OpChanRecv, OpChanClose, OpChanTrySend, OpChanTryRecv, OpTypeAssert,
+		OpChanMake, OpChanSend, OpChanRecv, OpChanClose, OpChanTrySend, OpChanTryRecv, OpChanSelect, OpTypeAssert,
 		OpCopy, OpClear, OpSliceAppendSlice, OpUnsafeSlice, OpUnsafeString, OpPanic, OpRecover, OpMapIterInit, OpMapIterNext:
 		return true
 	default:
@@ -271,7 +278,7 @@ func (o Op) ProducesMem() bool {
 		OpCall, OpForeignCall, OpIntrinsic, OpSIMD, OpPreemptCheck, OpCoroSuspend,
 		OpSliceMake, OpSliceAppend, OpCallClosure,
 		OpMapMake, OpMapGet, OpMapSet, OpMapDelete, OpMapLen,
-		OpChanMake, OpChanSend, OpChanRecv, OpChanClose, OpChanTrySend, OpChanTryRecv, OpTypeAssert,
+		OpChanMake, OpChanSend, OpChanRecv, OpChanClose, OpChanTrySend, OpChanTryRecv, OpChanSelect, OpTypeAssert,
 		OpCopy, OpClear, OpSliceAppendSlice, OpUnsafeSlice, OpUnsafeString, OpPanic, OpRecover, OpMapIterInit, OpMapIterNext:
 		return true
 	default:

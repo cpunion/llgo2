@@ -154,6 +154,7 @@ type Node struct {
 	val  int
 }
 
+//go:noinline
 func allocNode(v int) *Node {
 	return &Node{val: v}
 }

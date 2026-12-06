@@ -394,6 +394,15 @@ func llgo2MapIterInit(t *abi.MapType, m *legacyMap) *legacyMapIter {
 	return &legacyMapIter{m: m, idx: 0}
 }
 
+func llgo2MapIterInitInPlace(t *abi.MapType, m *legacyMap, buf unsafe.Pointer) *legacyMapIter {
+	if buf != nil && unsafe.Sizeof(legacyMapIter{}) <= 192 {
+		it := (*legacyMapIter)(buf)
+		*it = legacyMapIter{m: m, idx: 0}
+		return it
+	}
+	return &legacyMapIter{m: m, idx: 0}
+}
+
 func llgo2MapIterNext(it *legacyMapIter) (unsafe.Pointer, unsafe.Pointer) {
 	if it == nil || it.m == nil {
 		return nil, nil

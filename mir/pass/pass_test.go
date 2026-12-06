@@ -555,3 +555,106 @@ func TestEscapeDynamicStringToBytesStackSlice(t *testing.T) {
 		t.Fatalf("expected escaping string->[]byte NOT to be tagged FlagStackSlice")
 	}
 }
+
+func TestM27ProveMultiStoreNonNilSlot(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	types := []hir.TypeDesc{
+		{},                                               // 0
+		{Kind: hir.TypeInt, Size: 8, Align: 8},           // 1: int
+		{Kind: hir.TypePointer, Elem: 1, Size: 8, Align: 8}, // 2: *int
+		{Kind: hir.TypePointer, Elem: 2, Size: 8, Align: 8}, // 3: **int
+		{Kind: hir.TypeBool, Size: 1, Align: 1},          // 4: bool
+	}
+
+	build := func(secondIsNilable bool) (*mir.Func, mir.ValueID) {
+		fn := mir.NewFunc("multiStoreSlot", spec)
+		bThen := fn.NewBlock("then")
+		bElse := fn.NewBlock("else")
+		bJoin := fn.NewBlock("join")
+
+		cond := fn.Emit(0, mir.OpParam, 4, 0, "cond", 0, 1)
+		maybeNil := fn.Emit(0, mir.OpParam, 2, 0, "p", 0, 1)
+		slot := fn.Emit(0, mir.OpAlloc, 3, 0, "slot", 0, 1, 0)
+		a1 := fn.Emit(0, mir.OpAlloc, 2, 0, "a1", 0, 1, slot)
+		a2 := fn.Emit(0, mir.OpAlloc, 2, 0, "a2", 0, 1, a1)
+		fn.SetBranch(0, cond, bThen, bElse)
+
+		st1 := fn.Emit(bThen, mir.OpStore, 0, 0, "", 0, 2, slot, a1, a2)
+		fn.SetJump(bThen, bJoin)
+
+		var st2 mir.ValueID
+		if secondIsNilable {
+			st2 = fn.Emit(bElse, mir.OpStore, 0, 0, "", 0, 3, slot, maybeNil, a2)
+		} else {
+			st2 = fn.Emit(bElse, mir.OpStore, 0, 0, "", 0, 3, slot, a2, a2)
+		}
+		fn.SetJump(bElse, bJoin)
+
+		joinMem := fn.Emit(bJoin, mir.OpPhi, 0, 0, "mem", mir.FlagIsMem, 4, st1, st2)
+		ld := fn.Emit(bJoin, mir.OpLoad, 2, 0, "", 0, 4, slot, joinMem)
+		nc := fn.Emit(bJoin, mir.OpNilCheck, 2, 0, "", 0, 4, ld)
+		val := fn.Emit(bJoin, mir.OpLoad, 1, 0, "", 0, 5, nc, joinMem)
+		fn.SetReturn(bJoin, val, joinMem)
+		return fn, nc
+	}
+
+	fnOK, ncOK := build(false)
+	var st1 Stats
+	if err := RunFunc(fnOK, types, DefaultOptions(2), &st1); err != nil {
+		t.Fatalf("RunFunc(non-nil multi-store) failed: %v", err)
+	}
+	if (fnOK.Values[ncOK].Flags & mir.FlagNonNil) == 0 {
+		t.Fatalf("expected multi-store non-nil slot OpNilCheck to be tagged FlagNonNil, got flags=%v", fnOK.Values[ncOK].Flags)
+	}
+
+	fnBad, ncBad := build(true)
+	var st2 Stats
+	if err := RunFunc(fnBad, types, DefaultOptions(2), &st2); err != nil {
+		t.Fatalf("RunFunc(nilable multi-store) failed: %v", err)
+	}
+	if (fnBad.Values[ncBad].Flags & mir.FlagNonNil) != 0 {
+		t.Fatalf("expected nilable multi-store OpNilCheck NOT to be tagged FlagNonNil")
+	}
+}
+
+func TestM27StripMiningCoarsenedCountdown(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	types := []hir.TypeDesc{
+		{},
+		{Kind: hir.TypeInt, Size: 8, Align: 8},
+		{Kind: hir.TypeBool, Size: 1, Align: 1},
+	}
+
+	// Build a 4-block call-free dispatch loop (hdr -> b1 / b2 -> latch -> hdr)
+	// with no single-block countable header: should be coarsened to DefaultCoarsenedPreemptStride.
+	fn := mir.NewFunc("interpLoop", spec)
+	hdr := fn.NewBlock("hdr")
+	b1 := fn.NewBlock("case1")
+	b2 := fn.NewBlock("case2")
+	latch := fn.NewBlock("latch")
+	exit := fn.NewBlock("exit")
+
+	cond := fn.Emit(0, mir.OpParam, 2, 0, "cond", 0, 1)
+	initMem := fn.Emit(0, mir.OpAlloc, 1, 0, "m", 0, 1, 0)
+	fn.SetJump(0, hdr)
+
+	memPhi := fn.Emit(hdr, mir.OpPhi, 0, 0, "mem", mir.FlagIsMem, 2, initMem, initMem)
+	poll := fn.Emit(hdr, mir.OpPreemptCheck, 0, 0, "", 0, 2, memPhi)
+	fn.Args[fn.Values[memPhi].ArgOff+1] = poll
+	fn.SetBranch(hdr, cond, b1, b2)
+
+	fn.SetJump(b1, latch)
+	fn.SetJump(b2, latch)
+	fn.SetBranch(latch, cond, hdr, exit)
+
+	zero := fn.Emit(exit, mir.OpConstInt, 1, 0, "", 0, 3)
+	fn.SetReturn(exit, zero, poll)
+
+	var st Stats
+	if err := RunFunc(fn, types, DefaultOptions(2), &st); err != nil {
+		t.Fatalf("RunFunc(interpLoop) failed: %v", err)
+	}
+	if fn.Values[poll].AuxInt != DefaultCoarsenedPreemptStride {
+		t.Fatalf("expected coarsened countdown stride %d, got %d", DefaultCoarsenedPreemptStride, fn.Values[poll].AuxInt)
+	}
+}

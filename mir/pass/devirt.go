@@ -16,9 +16,11 @@ import (
 //	OpMakeInterface: AuxSym = "<pkg>.<ConcreteType>" (or "<pkg>.(*ConcreteType)"), AuxInt = vtableIdx, arg0 = concreteVal
 //	OpIfaceInvoke:   AuxSym = "<MethodName>", AuxInt = slotIdx, arg0 = ifaceVal, arg1.. = call args, last = mem
 func runDevirt(fn *mir.Func, pkg *hir.Package, stats *Stats) {
-	// Map local stack slots storing a single known OpMakeInterface value.
+	// Map local stack slots storing a single known OpMakeInterface or OpMakeClosure value.
 	slotConcrete := make(map[mir.ValueID]mir.ValueID)
 	slotMulti := make(map[mir.ValueID]bool)
+	slotClosure := make(map[mir.ValueID]mir.ValueID)
+	slotClosureMulti := make(map[mir.ValueID]bool)
 	for i := range fn.Values {
 		v := &fn.Values[i]
 		if v.Op != mir.OpStore {
@@ -38,10 +40,43 @@ func runDevirt(fn *mir.Func, pkg *hir.Package, stats *Stats) {
 		} else {
 			slotMulti[dst] = true
 		}
+		if int(val) < len(fn.Values) && fn.Values[val].Op == mir.OpMakeClosure && fn.Values[val].AuxSym != "" {
+			if _, exists := slotClosure[dst]; exists {
+				slotClosureMulti[dst] = true
+			} else {
+				slotClosure[dst] = val
+			}
+		} else {
+			slotClosureMulti[dst] = true
+		}
 	}
 
 	for i := range fn.Values {
 		v := &fn.Values[i]
+		if v.Op == mir.OpCallClosure && v.AuxSym == "" {
+			args := fn.ValueArgs(mir.ValueID(i))
+			if len(args) >= 2 {
+				fv := args[0]
+				mkID := mir.NoValue
+				if int(fv) < len(fn.Values) {
+					if fn.Values[fv].Op == mir.OpMakeClosure && fn.Values[fv].AuxSym != "" {
+						mkID = fv
+					} else if fn.Values[fv].Op == mir.OpLoad {
+						ldArgs := fn.ValueArgs(fv)
+						if len(ldArgs) >= 1 && !slotClosureMulti[ldArgs[0]] {
+							if mk, ok := slotClosure[ldArgs[0]]; ok {
+								mkID = mk
+							}
+						}
+					}
+				}
+				if mkID != mir.NoValue {
+					v.AuxSym = fn.Values[mkID].AuxSym
+					stats.Devirtualized++
+				}
+			}
+			continue
+		}
 		if v.Op != mir.OpIfaceInvoke {
 			continue
 		}

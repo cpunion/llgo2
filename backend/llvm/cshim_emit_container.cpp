@@ -199,6 +199,24 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
             llvals[vid] = sv;
             break;
         }
+        if (!ul.is_wasm && !ul.is_embedded) {
+            auto* clen = llvm::dyn_cast<llvm::ConstantInt>(lenV);
+            auto* ccap = llvm::dyn_cast<llvm::ConstantInt>(capV);
+            if (clen && ccap && clen->isZero() && ccap->isZero()) {
+                auto* zb = mod.getGlobalVariable("__llgo2_zerobase");
+                if (!zb) {
+                    zb = new llvm::GlobalVariable(
+                        mod, llvm::Type::getInt64Ty(sess->ctx), false,
+                        llvm::GlobalValue::ExternalLinkage, nullptr, "__llgo2_zerobase");
+                }
+                llvm::Value* sv = llvm::UndefValue::get(ul.sliceStructTy());
+                sv = builder.CreateInsertValue(sv, zb, {0});
+                sv = builder.CreateInsertValue(sv, llvm::ConstantInt::get(ul.wordIntTy(), 0), {1});
+                sv = builder.CreateInsertValue(sv, llvm::ConstantInt::get(ul.wordIntTy(), 0), {2});
+                llvals[vid] = sv;
+                break;
+            }
+        }
         if ((wv.flags & FlagStackSlice) != 0 && elemSz > 0 && !is_resume_fn) {
             if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(capV)) {
                 int64_t cval = ci->getSExtValue();
@@ -789,6 +807,58 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         }
         break;
     }
+    case OpChanSelect: {
+        // Native 1-phase direct-handoff multi-channel select (`__llgo2_selectgo`).
+        auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+        auto* i1Ty = llvm::Type::getInt1Ty(sess->ctx);
+        uint16_t nData = wv.arg_len > 0 ? static_cast<uint16_t>(wv.arg_len - 1) : 0;
+        uint16_t ncases = static_cast<uint16_t>(nData / 3);
+        auto* caseTy = llvm::StructType::get(sess->ctx, {ptrTy, ptrTy, ptrTy, i64Ty});
+        llvm::Value* casesPtr = llvm::ConstantPointerNull::get(ptrTy);
+        if (ncases > 0) {
+            auto* arrTy = llvm::ArrayType::get(caseTy, ncases);
+            llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
+            auto* casesArr = eb.CreateAlloca(arrTy, nullptr, "sel.cases");
+            llvm::Value* zero64 = llvm::ConstantInt::get(i64Ty, 0);
+            for (uint16_t k = 0; k < ncases; k++) {
+                bool isSend = ((static_cast<uint64_t>(wv.aux_int) >> k) & 1ULL) != 0;
+                llvm::Value* chV = llvals[arg_of(wv, static_cast<uint16_t>(3 * k + 0))];
+                if (!chV) chV = llvm::ConstantPointerNull::get(ptrTy);
+                llvm::Value* elemPtr = llvm::ConstantPointerNull::get(ptrTy);
+                llvm::Value* okPtr = llvm::ConstantPointerNull::get(ptrTy);
+                if (isSend) {
+                    llvm::Value* varg = llvals[arg_of(wv, static_cast<uint16_t>(3 * k + 1))];
+                    if (varg && !varg->getType()->isVoidTy() && varg->getType()->isSized() &&
+                        mod.getDataLayout().getTypeAllocSize(varg->getType()) > 0) {
+                        auto* sendTmp = eb.CreateAlloca(varg->getType(), nullptr, "sel.send");
+                        builder.CreateStore(varg, sendTmp);
+                        elemPtr = sendTmp;
+                    }
+                } else {
+                    llvm::Value* eSlot = llvals[arg_of(wv, static_cast<uint16_t>(3 * k + 1))];
+                    if (eSlot && eSlot->getType()->isPointerTy()) elemPtr = eSlot;
+                    llvm::Value* oSlot = llvals[arg_of(wv, static_cast<uint16_t>(3 * k + 2))];
+                    if (oSlot && oSlot->getType()->isPointerTy()) okPtr = oSlot;
+                }
+                llvm::Value* cPtr = builder.CreateInBoundsGEP(
+                    arrTy, casesArr, {zero64, llvm::ConstantInt::get(i64Ty, k)});
+                builder.CreateStore(chV, builder.CreateStructGEP(caseTy, cPtr, 0));
+                builder.CreateStore(elemPtr, builder.CreateStructGEP(caseTy, cPtr, 1));
+                builder.CreateStore(okPtr, builder.CreateStructGEP(caseTy, cPtr, 2));
+                builder.CreateStore(
+                    llvm::ConstantInt::get(i64Ty, isSend ? 1 : 0),
+                    builder.CreateStructGEP(caseTy, cPtr, 3));
+            }
+            casesPtr = casesArr;
+        }
+        llvm::Value* chosen = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_selectgo"), {
+            casesPtr,
+            llvm::ConstantInt::get(i64Ty, ncases),
+            llvm::ConstantInt::get(i1Ty, 0),
+        });
+        llvals[vid] = ul.coerceValue(builder, chosen, lty, false);
+        break;
+    }
     case OpChanClose: {
         llvm::Value* ch = llvals[arg_of(wv, 0)];
         builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_chan_close"), {ch});
@@ -965,7 +1035,19 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         uint32_t mid = arg_of(wv, 0);
         llvm::Value* mp = llvals[mid];
         llvm::Constant* mapRT = emit_or_get_rtype(sess, mod, ul, wf.values[mid].type);
-        llvals[vid] = builder.CreateCall(ul.getOrDeclareRuntime("runtime.llgo2MapIterInit"), {mapRT, mp});
+        if (!ul.is_wasm && !ul.is_embedded) {
+            // Stack-allocate maps.Iter (192B buffer in entry block, conservatively
+            // scanned by GC): zero heap allocations for every `for k, v := range m`.
+            llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
+            auto* iterBufTy = llvm::ArrayType::get(llvm::Type::getInt64Ty(sess->ctx), 24);
+            auto* iterBuf = eb.CreateAlloca(iterBufTy, nullptr, ".mapiter");
+            iterBuf->setAlignment(llvm::Align(8));
+            llvals[vid] = builder.CreateCall(
+                ul.getOrDeclareRuntime("runtime.llgo2MapIterInitInPlace"),
+                {mapRT, mp, iterBuf});
+        } else {
+            llvals[vid] = builder.CreateCall(ul.getOrDeclareRuntime("runtime.llgo2MapIterInit"), {mapRT, mp});
+        }
         break;
     }
     case OpMapIterNext: {

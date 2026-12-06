@@ -491,46 +491,135 @@ void emit_type_assert(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm
             auto* lArrTy = llvm::ArrayType::get(i64Ty, nlens.size());
             reqLensGV = new llvm::GlobalVariable(mod, lArrTy, true, llvm::GlobalValue::PrivateLinkage, llvm::ConstantArray::get(lArrTy, nlens), ".ta.lens");
         }
-        auto* outIface = fctx.getScratchAlloca(ul.ifaceStructTy());
-        builder.CreateStore(llvm::Constant::getNullValue(ul.ifaceStructTy()), outIface);
-        llvm::Value* nonNull = builder.CreateICmpNE(vtPtr, llvm::ConstantPointerNull::get(ptrTy));
-        auto* chkBB = llvm::BasicBlock::Create(sess->ctx, "ta.chk", llfn);
-        auto* joinBB = llvm::BasicBlock::Create(sess->ctx, "ta.join", llfn);
-        llvm::BasicBlock* entryBB = builder.GetInsertBlock();
-        builder.CreateCondBr(nonNull, chkBB, joinBB);
+        llvm::Value* okVal = nullptr;
+        llvm::Value* rtVal = nullptr;
+        llvm::Value* outVal = nullptr;
+        auto* i1Ty = llvm::Type::getInt1Ty(sess->ctx);
+        llvm::Constant* nullIface = llvm::Constant::getNullValue(ul.ifaceStructTy());
 
-        builder.SetInsertPoint(chkBB);
-        llvm::Value* rtypePtr = srcIsEmpty ? vtPtr : builder.CreateLoad(
-            ptrTy, builder.CreateInBoundsGEP(ptrTy, vtPtr, llvm::ConstantInt::get(ul.wordIntTy(), 1)));
-        llvm::Value* okRes = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_iface_assert"), {
-            rtypePtr, dataPtr, reqNamesGV, reqLensGV,
-            llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(reqNames.size())),
-            outIface,
-        });
-        builder.CreateBr(joinBB);
+        bool isInitFn = wf.name.size() >= 5 &&
+            (wf.name.compare(wf.name.size() - 5, 5, ".init") == 0 ||
+             wf.name.find(".init.") != std::string::npos);
+        if (!ul.is_wasm && !ul.is_embedded && !reqNames.empty() && !isInitFn) {
+            // Lock-free 2-entry call-site PIC ([rt0, vt0, rt1, vt1]): handles both positive
+            // and negative interface assertions (e.g. io.StringWriter, io.WriterTo, ExtraIface)
+            // in ~4 instructions with zero runtime call after warmup!
+            auto* picArrTy = llvm::ArrayType::get(ptrTy, 4);
+            auto* picGV = new llvm::GlobalVariable(
+                mod, picArrTy, false, llvm::GlobalValue::PrivateLinkage,
+                llvm::ConstantAggregateZero::get(picArrTy), ".ta.pic");
+            picGV->setAlignment(llvm::Align(32));
+            llvm::Value* negSentinel = llvm::ConstantExpr::getIntToPtr(
+                llvm::ConstantInt::get(ul.wordIntTy(), 1), ptrTy);
 
-        builder.SetInsertPoint(joinBB);
-        exitBBs[bi] = joinBB;
-        auto* okPhi = builder.CreatePHI(llvm::Type::getInt1Ty(sess->ctx), 2);
-        okPhi->addIncoming(llvm::ConstantInt::get(llvm::Type::getInt1Ty(sess->ctx), 0), entryBB);
-        okPhi->addIncoming(okRes, chkBB);
-        auto* rtPhi = builder.CreatePHI(ptrTy, 2);
-        rtPhi->addIncoming(llvm::ConstantPointerNull::get(ptrTy), entryBB);
-        rtPhi->addIncoming(rtypePtr, chkBB);
-        llvm::Value* outVal = builder.CreateLoad(ul.ifaceStructTy(), outIface);
+            llvm::Value* nonNull = builder.CreateICmpNE(vtPtr, llvm::ConstantPointerNull::get(ptrTy));
+            auto* chk0BB = llvm::BasicBlock::Create(sess->ctx, "ta.pic0", llfn);
+            auto* chk1BB = llvm::BasicBlock::Create(sess->ctx, "ta.pic1", llfn);
+            auto* hitBB = llvm::BasicBlock::Create(sess->ctx, "ta.hit", llfn);
+            auto* slowBB = llvm::BasicBlock::Create(sess->ctx, "ta.slow", llfn);
+            auto* joinBB = llvm::BasicBlock::Create(sess->ctx, "ta.join", llfn);
+            llvm::BasicBlock* entryBB = builder.GetInsertBlock();
+            builder.CreateCondBr(nonNull, chk0BB, joinBB);
+
+            builder.SetInsertPoint(chk0BB);
+            llvm::Value* rtypePtr = srcIsEmpty ? vtPtr : builder.CreateLoad(
+                ptrTy, builder.CreateInBoundsGEP(ptrTy, vtPtr, llvm::ConstantInt::get(ul.wordIntTy(), 1)));
+            llvm::Value* rt0Ptr = builder.CreateInBoundsGEP(ptrTy, picGV, llvm::ConstantInt::get(ul.wordIntTy(), 0));
+            auto* rt0 = builder.CreateLoad(ptrTy, rt0Ptr);
+            rt0->setAtomic(llvm::AtomicOrdering::Acquire);
+            rt0->setAlignment(llvm::Align(ul.ptr_size));
+            builder.CreateCondBr(builder.CreateICmpEQ(rt0, rtypePtr), hitBB, chk1BB);
+
+            builder.SetInsertPoint(chk1BB);
+            llvm::Value* rt1Ptr = builder.CreateInBoundsGEP(ptrTy, picGV, llvm::ConstantInt::get(ul.wordIntTy(), 2));
+            auto* rt1 = builder.CreateLoad(ptrTy, rt1Ptr);
+            rt1->setAtomic(llvm::AtomicOrdering::Acquire);
+            rt1->setAlignment(llvm::Align(ul.ptr_size));
+            builder.CreateCondBr(builder.CreateICmpEQ(rt1, rtypePtr), hitBB, slowBB);
+
+            builder.SetInsertPoint(hitBB);
+            auto* vtSlotIdx = builder.CreatePHI(ul.wordIntTy(), 2);
+            vtSlotIdx->addIncoming(llvm::ConstantInt::get(ul.wordIntTy(), 1), chk0BB);
+            vtSlotIdx->addIncoming(llvm::ConstantInt::get(ul.wordIntTy(), 3), chk1BB);
+            llvm::Value* vtHit = builder.CreateLoad(ptrTy, builder.CreateInBoundsGEP(ptrTy, picGV, vtSlotIdx));
+            llvm::Value* posHit = builder.CreateICmpNE(vtHit, negSentinel);
+            llvm::Value* posIface = builder.CreateInsertValue(
+                builder.CreateInsertValue(llvm::UndefValue::get(ul.ifaceStructTy()), vtHit, {0}),
+                dataPtr, {1});
+            llvm::Value* outHit = builder.CreateSelect(posHit, posIface, nullIface);
+            builder.CreateBr(joinBB);
+
+            builder.SetInsertPoint(slowBB);
+            auto* outIface = fctx.getScratchAlloca(ul.ifaceStructTy());
+            llvm::Value* okRes = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_iface_assert_cached"), {
+                rtypePtr, dataPtr, reqNamesGV, reqLensGV,
+                llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(reqNames.size())),
+                outIface, picGV,
+            });
+            llvm::Value* slowOut = builder.CreateLoad(ul.ifaceStructTy(), outIface);
+            builder.CreateBr(joinBB);
+
+            builder.SetInsertPoint(joinBB);
+            exitBBs[bi] = joinBB;
+            auto* okPhi = builder.CreatePHI(i1Ty, 3);
+            okPhi->addIncoming(llvm::ConstantInt::get(i1Ty, 0), entryBB);
+            okPhi->addIncoming(posHit, hitBB);
+            okPhi->addIncoming(okRes, slowBB);
+            auto* rtPhi = builder.CreatePHI(ptrTy, 3);
+            rtPhi->addIncoming(llvm::ConstantPointerNull::get(ptrTy), entryBB);
+            rtPhi->addIncoming(rtypePtr, hitBB);
+            rtPhi->addIncoming(rtypePtr, slowBB);
+            auto* outPhi = builder.CreatePHI(ul.ifaceStructTy(), 3);
+            outPhi->addIncoming(nullIface, entryBB);
+            outPhi->addIncoming(outHit, hitBB);
+            outPhi->addIncoming(slowOut, slowBB);
+            okVal = okPhi;
+            rtVal = rtPhi;
+            outVal = outPhi;
+        } else {
+            auto* outIface = fctx.getScratchAlloca(ul.ifaceStructTy());
+            builder.CreateStore(nullIface, outIface);
+            llvm::Value* nonNull = builder.CreateICmpNE(vtPtr, llvm::ConstantPointerNull::get(ptrTy));
+            auto* chkBB = llvm::BasicBlock::Create(sess->ctx, "ta.chk", llfn);
+            auto* joinBB = llvm::BasicBlock::Create(sess->ctx, "ta.join", llfn);
+            llvm::BasicBlock* entryBB = builder.GetInsertBlock();
+            builder.CreateCondBr(nonNull, chkBB, joinBB);
+
+            builder.SetInsertPoint(chkBB);
+            llvm::Value* rtypePtr = srcIsEmpty ? vtPtr : builder.CreateLoad(
+                ptrTy, builder.CreateInBoundsGEP(ptrTy, vtPtr, llvm::ConstantInt::get(ul.wordIntTy(), 1)));
+            llvm::Value* okRes = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_iface_assert"), {
+                rtypePtr, dataPtr, reqNamesGV, reqLensGV,
+                llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(reqNames.size())),
+                outIface,
+            });
+            builder.CreateBr(joinBB);
+
+            builder.SetInsertPoint(joinBB);
+            exitBBs[bi] = joinBB;
+            auto* okPhi = builder.CreatePHI(i1Ty, 2);
+            okPhi->addIncoming(llvm::ConstantInt::get(i1Ty, 0), entryBB);
+            okPhi->addIncoming(okRes, chkBB);
+            auto* rtPhi = builder.CreatePHI(ptrTy, 2);
+            rtPhi->addIncoming(llvm::ConstantPointerNull::get(ptrTy), entryBB);
+            rtPhi->addIncoming(rtypePtr, chkBB);
+            okVal = okPhi;
+            rtVal = rtPhi;
+            outVal = builder.CreateLoad(ul.ifaceStructTy(), outIface);
+        }
         if (commaOk) {
             llvm::Value* tup = llvm::UndefValue::get(lty);
             tup = builder.CreateInsertValue(tup, outVal, {0});
-            tup = builder.CreateInsertValue(tup, okPhi, {1});
+            tup = builder.CreateInsertValue(tup, okVal, {1});
             llvals[vid] = tup;
         } else {
             auto* okBB = llvm::BasicBlock::Create(sess->ctx, "ta.ok", llfn);
             auto* panicBB = llvm::BasicBlock::Create(sess->ctx, "ta.panic", llfn);
-            builder.CreateCondBr(okPhi, okBB, panicBB);
+            builder.CreateCondBr(okVal, okBB, panicBB);
             builder.SetInsertPoint(panicBB);
             builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_type_assert"), {
                 makeCStrGV(taTypeName(srcIfaceTid, 0)),
-                rtPhi,
+                rtVal,
                 makeCStrGV(taTypeName(dstTidForMsg, 0)),
                 reqNamesGV,
                 reqLensGV,

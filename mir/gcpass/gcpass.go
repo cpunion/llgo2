@@ -217,7 +217,7 @@ func isSafepointOp(op mir.Op) bool {
 	switch op {
 	case mir.OpCall, mir.OpCallClosure, mir.OpIfaceInvoke,
 		mir.OpHeapAlloc, mir.OpPreemptCheck, mir.OpCoroSuspend,
-		mir.OpChanMake, mir.OpChanSend, mir.OpChanRecv,
+		mir.OpChanMake, mir.OpChanSend, mir.OpChanRecv, mir.OpChanSelect,
 		mir.OpSliceMake, mir.OpSliceAppend, mir.OpMapMake, mir.OpMapSet:
 		return true
 	default:

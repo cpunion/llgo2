@@ -380,6 +380,152 @@ LLGO2_RT_DEF void select_wake_ch_locked(llgo2_chan* ch) {
     atomic_store_explicit(&ch->has_select_waiters, 0u, memory_order_release);
 }
 
+static LLGO2_COLD_SIZE __attribute__((noinline)) void select_wake_batch_stackful(llgo2_coro** batch, int n_batch) {
+    int n_wakep = 0;
+    for (int i = 0; i < n_batch; i++) {
+        llgo2_coro* c = batch[i];
+        llgo2_fast_lock(&c->select_park_mu);
+        llgo2_fast_unlock(&c->select_park_mu);
+        if (llgo2_goready_nowake(c)) {
+            n_wakep++;
+        }
+        atomic_fetch_sub_explicit(&c->select_in_flight, 1u, memory_order_release);
+    }
+    for (int i = 0; i < n_wakep; i++) {
+        llgo2_gmp_wakep_ext();
+    }
+}
+
+static LLGO2_COLD_SIZE __attribute__((noinline)) void select_drain_list_all(
+    llgo2_fast_mutex* mu, llgo2_select_node** head,
+    uint32_t* send_count, llgo2_coro** batch, int* n_batch) {
+    if (__atomic_load_n(head, __ATOMIC_ACQUIRE) == NULL) return;
+    llgo2_fast_lock(mu);
+    while (*head != NULL) {
+        llgo2_select_node* n = *head;
+        *head = n->next;
+        if (*head) (*head)->prev = NULL;
+        n->prev = NULL;
+        n->next = NULL;
+        if (n->is_send && *send_count > 0) {
+            (*send_count)--;
+        }
+        bool flush = false;
+        llgo2_coro* c = n->coro;
+        if (c) {
+            if (c->is_stackful) {
+                if (atomic_exchange_explicit(&c->select_done, 1u, memory_order_acq_rel) == 0u) {
+                    atomic_fetch_add_explicit(&c->select_in_flight, 1u, memory_order_acq_rel);
+                    batch[(*n_batch)++] = c;
+                    if (*n_batch == 32) flush = true;
+                }
+            } else {
+                SCHED_LOCK();
+                rq_push_locked(c);
+                SCHED_UNLOCK();
+            }
+        }
+        __atomic_store_n(&n->linked, 0u, __ATOMIC_RELEASE);
+        if (flush) {
+            llgo2_fast_unlock(mu);
+            select_wake_batch_stackful(batch, *n_batch);
+            *n_batch = 0;
+            llgo2_fast_lock(mu);
+        }
+    }
+    *send_count = 0;
+    llgo2_fast_unlock(mu);
+}
+
+static LLGO2_COLD_SIZE __attribute__((noinline)) void select_drain_list_senders(
+    llgo2_fast_mutex* mu, llgo2_select_node** head,
+    uint32_t* send_count, llgo2_coro** batch, int* n_batch) {
+    if (__atomic_load_n(send_count, __ATOMIC_ACQUIRE) == 0u) return;
+    llgo2_fast_lock(mu);
+    llgo2_select_node* n = *head;
+    while (n != NULL) {
+        llgo2_select_node* next = n->next;
+        if (n->is_send) {
+            if (n->prev) n->prev->next = n->next;
+            else if (*head == n) *head = n->next;
+            if (n->next) n->next->prev = n->prev;
+            n->prev = NULL;
+            n->next = NULL;
+            if (*send_count > 0) (*send_count)--;
+            bool flush = false;
+            llgo2_coro* c = n->coro;
+            if (c) {
+                if (c->is_stackful) {
+                    if (atomic_exchange_explicit(&c->select_done, 1u, memory_order_acq_rel) == 0u) {
+                        atomic_fetch_add_explicit(&c->select_in_flight, 1u, memory_order_acq_rel);
+                        batch[(*n_batch)++] = c;
+                        if (*n_batch == 32) flush = true;
+                    }
+                } else {
+                    SCHED_LOCK();
+                    rq_push_locked(c);
+                    SCHED_UNLOCK();
+                }
+            }
+            __atomic_store_n(&n->linked, 0u, __ATOMIC_RELEASE);
+            if (flush) {
+                llgo2_fast_unlock(mu);
+                select_wake_batch_stackful(batch, *n_batch);
+                *n_batch = 0;
+                llgo2_fast_lock(mu);
+                next = *head;
+            }
+        }
+        n = next;
+    }
+    llgo2_fast_unlock(mu);
+}
+
+LLGO2_RT_DEF LLGO2_COLD_SIZE __attribute__((noinline)) void llgo2_select_wake_ch_slow(llgo2_chan* ch) {
+    atomic_thread_fence(memory_order_seq_cst);
+    if (__builtin_expect(atomic_load_explicit(&ch->has_select_waiters, memory_order_acquire) != 0, 0)) {
+        atomic_store_explicit(&ch->has_select_waiters, 0u, memory_order_seq_cst);
+        atomic_store_explicit(&ch->has_select_send_waiters, 0u, memory_order_seq_cst);
+        llgo2_coro* batch[32];
+        int n_batch = 0;
+        select_drain_list_all(&ch->sel_mu, &ch->select_head, &ch->select_send_count, batch, &n_batch);
+        llgo2_select_shard* shards = __atomic_load_n(&ch->sel_shards, __ATOMIC_ACQUIRE);
+        if (shards == NULL) {
+            shards = __atomic_load_n(&ch->sel_shards, __ATOMIC_ACQUIRE);
+        }
+        if (shards != NULL) {
+            for (int k = 0; k < LLGO2_SELECT_SHARDS; k++) {
+                select_drain_list_all(&shards[k].mu, &shards[k].head, &shards[k].send_count, batch, &n_batch);
+            }
+        }
+        if (n_batch > 0) {
+            select_wake_batch_stackful(batch, n_batch);
+        }
+    }
+}
+
+LLGO2_RT_DEF LLGO2_COLD_SIZE __attribute__((noinline)) void llgo2_select_wake_ch_senders_slow(llgo2_chan* ch) {
+    atomic_thread_fence(memory_order_seq_cst);
+    if (__builtin_expect(atomic_load_explicit(&ch->has_select_send_waiters, memory_order_acquire) != 0, 0)) {
+        atomic_store_explicit(&ch->has_select_send_waiters, 0u, memory_order_seq_cst);
+        llgo2_coro* batch[32];
+        int n_batch = 0;
+        select_drain_list_senders(&ch->sel_mu, &ch->select_head, &ch->select_send_count, batch, &n_batch);
+        llgo2_select_shard* shards = __atomic_load_n(&ch->sel_shards, __ATOMIC_ACQUIRE);
+        if (shards == NULL) {
+            shards = __atomic_load_n(&ch->sel_shards, __ATOMIC_ACQUIRE);
+        }
+        if (shards != NULL) {
+            for (int k = 0; k < LLGO2_SELECT_SHARDS; k++) {
+                select_drain_list_senders(&shards[k].mu, &shards[k].head, &shards[k].send_count, batch, &n_batch);
+            }
+        }
+        if (n_batch > 0) {
+            select_wake_batch_stackful(batch, n_batch);
+        }
+    }
+}
+
 
 static bool select_watch_is_ready(llgo2_coro* c, llgo2_chan* ch, uint8_t is_send) {
     if (!ch) return false;
@@ -693,6 +839,7 @@ static __attribute__((noinline)) void llgo2_scrub_coro_stack(void) {
     for (int i = 0; i < 64; i++) z[i] = 0;
 }
 
+LLGO2_COLD_SIZE
 void __llgo2_coro_run_sync(void* resume_fn, void* frame) {
     if (!resume_fn) return;
     llgo2_resume_fn fn = (llgo2_resume_fn)resume_fn;
@@ -919,7 +1066,7 @@ static inline void worker_exec_coro(llgo2_coro* c, bool is_bg_worker) {
     }
 }
 
-static void sched_worker_loop(void) {
+static LLGO2_COLD_SIZE void sched_worker_loop(void) {
     // Fast-path single-core trampoline loop (zero locks, zero syscalls).
     if (!atomic_load_explicit(&g_sched_done, memory_order_relaxed) && !g_multi_core) {
         g_busy_workers++;
@@ -1102,7 +1249,7 @@ static void sched_worker_loop(void) {
 static int64_t g_bg_workers_total = 0;
 static int64_t g_bg_workers_idle = 0;
 
-static void* bg_worker_entry(void* arg) {
+static LLGO2_COLD_SIZE void* bg_worker_entry(void* arg) {
     (void)arg;
     llgo2_m_state* my_m = llgo2_m_state_claim();
     for (;;) {
@@ -1678,6 +1825,11 @@ static llgo2_coro* gmp_global_pop_batch(llgo2_p* p, int32_t max_n) {
 }
 
 // --- Lock-Free Per-P Ring Buffer & Work-Stealing ---
+// g_active_p_mask tracks active (non-idle) Ps and is updated ONLY in p_acquire_idle /
+// p_release_idle (matching Go's sched.idlepMask) — zero global atomic writes on
+// p_runq_put / p_runq_get so per-P handoffs stay 100% L1-local!
+static _Atomic uint64_t g_active_p_mask = 0;
+
 static inline bool p_has_work(llgo2_p* p) {
     if (!p) return false;
     if (atomic_load_explicit(&p->runnext, memory_order_acquire) != NULL) return true;
@@ -1692,6 +1844,26 @@ static bool gmp_any_work_exists(void) {
     if (np > LLGO2_MAX_P) np = LLGO2_MAX_P;
     for (int32_t i = 0; i < np; i++) {
         if (p_has_work(&g_ps[i])) return true;
+    }
+    return false;
+}
+
+static bool gmp_any_stealable_work_exists(void) {
+    if (atomic_load_explicit(&g_gmp_rq_len, memory_order_acquire) > 0) return true;
+    uint64_t am = atomic_load_explicit(&g_active_p_mask, memory_order_acquire);
+    int32_t np = (int32_t)(g_gomaxprocs > 1 ? g_gomaxprocs : 1);
+    if (np > LLGO2_MAX_P) np = LLGO2_MAX_P;
+    while (am != 0ULL) {
+        int32_t i = (int32_t)__builtin_ctzll(am);
+        am &= am - 1ULL;
+        if (i >= np) break;
+        llgo2_p* p = &g_ps[i];
+        uint32_t h = atomic_load_explicit(&p->runq_head, memory_order_acquire);
+        uint32_t t = atomic_load_explicit(&p->runq_tail, memory_order_acquire);
+        if (t != h) return true;
+        if (p->direct_handoffs < 2u && atomic_load_explicit(&p->runnext, memory_order_acquire) != NULL) {
+            return true;
+        }
     }
     return false;
 }
@@ -1761,7 +1933,7 @@ static llgo2_coro* p_runq_get(llgo2_p* p) {
     }
 }
 
-static llgo2_coro* p_runq_steal(llgo2_p* dst, llgo2_p* victim, bool steal_runnext) {
+static __attribute__((noinline)) llgo2_coro* p_runq_steal(llgo2_p* dst, llgo2_p* victim, bool steal_runnext) {
     if (!victim || victim == dst) return NULL;
     for (int tries = 0; tries < 4; tries++) {
         uint32_t h = atomic_load_explicit(&victim->runq_head, memory_order_acquire);
@@ -1798,6 +1970,7 @@ static llgo2_coro* p_runq_steal(llgo2_p* dst, llgo2_p* victim, bool steal_runnex
         if (rn != NULL) {
             if (atomic_compare_exchange_strong_explicit(
                     &victim->runnext, &rn, (llgo2_coro*)NULL, memory_order_acq_rel, memory_order_relaxed)) {
+                victim->direct_handoffs = 0;
                 return rn;
             }
         }
@@ -1823,6 +1996,7 @@ static llgo2_p* p_acquire_idle(llgo2_p* prefer) {
         if (atomic_compare_exchange_strong_explicit(
                 &prefer->status, &exp, LLGO2_P_RUNNING, memory_order_acq_rel, memory_order_relaxed)) {
             atomic_fetch_sub_explicit(&g_idle_p_count, 1, memory_order_relaxed);
+            atomic_fetch_or_explicit(&g_active_p_mask, 1ULL << (uint32_t)prefer->id, memory_order_release);
             return prefer;
         }
     }
@@ -1831,6 +2005,7 @@ static llgo2_p* p_acquire_idle(llgo2_p* prefer) {
         if (atomic_compare_exchange_strong_explicit(
                 &g_ps[i].status, &exp, LLGO2_P_RUNNING, memory_order_acq_rel, memory_order_relaxed)) {
             atomic_fetch_sub_explicit(&g_idle_p_count, 1, memory_order_relaxed);
+            atomic_fetch_or_explicit(&g_active_p_mask, 1ULL << (uint32_t)i, memory_order_release);
             return &g_ps[i];
         }
     }
@@ -1841,6 +2016,7 @@ static void p_release_idle(llgo2_m_state* m) {
     llgo2_p* p = atomic_exchange_explicit(&m->cur_p, (llgo2_p*)NULL, memory_order_acq_rel);
     if (p) {
         m->old_p = p;
+        atomic_fetch_and_explicit(&g_active_p_mask, ~(1ULL << (uint32_t)p->id), memory_order_release);
         atomic_store_explicit(&p->status, LLGO2_P_IDLE, memory_order_release);
         atomic_fetch_add_explicit(&g_idle_p_count, 1, memory_order_acq_rel);
     }
@@ -1915,12 +2091,20 @@ static void llgo2_finish_switch_after_ctx(void) {
     llgo2_coro* requeue_g = cur_m->requeue_g;
     llgo2_coro* dead_g = cur_m->dead_g;
     llgo2_fast_mutex* unlock_mu = cur_m->park_unlock_mu;
+    uint8_t unlock_n = cur_m->park_unlock_n;
+    llgo2_fast_mutex* unlock_mus[LLGO2_SELECT_MAX_CASES];
+    if (__builtin_expect(unlock_n > 0, 0)) {
+        for (uint8_t i = 0; i < unlock_n; i++) {
+            unlock_mus[i] = cur_m->park_unlock_mus[i];
+        }
+    }
     llgo2_chan* wake_sel_ch = cur_m->park_wake_sel_ch;
 
     cur_m->parked_g = NULL;
     cur_m->requeue_g = NULL;
     cur_m->dead_g = NULL;
     cur_m->park_unlock_mu = NULL;
+    cur_m->park_unlock_n = 0;
     cur_m->park_wake_sel_ch = NULL;
 
     // 1. Lock-free atomic state transitions BEFORE clearing in_switch = 0.
@@ -1953,6 +2137,11 @@ static void llgo2_finish_switch_after_ctx(void) {
     // 3. Post-switch lock releases, requeue, and dead-G stack recycling (in_switch is now 0).
     if (unlock_mu) {
         llgo2_fast_unlock(unlock_mu);
+    }
+    if (__builtin_expect(unlock_n > 0, 0)) {
+        for (int i = (int)unlock_n - 1; i >= 0; i--) {
+            llgo2_fast_unlock(unlock_mus[i]);
+        }
     }
     if (wake_sel_ch) {
         select_wake_ch_if_needed(wake_sel_ch);
@@ -2090,6 +2279,36 @@ static void llgo2_g_start_trampoline(void) {
     __builtin_unreachable();
 }
 
+static inline llgo2_coro* gmp_steal_active(llgo2_p* cur_p, bool record_rn, llgo2_coro** seen_rn, int32_t* seen_vid) {
+    int32_t np = (int32_t)(g_gomaxprocs > 1 ? g_gomaxprocs : 1);
+    if (np > LLGO2_MAX_P) np = LLGO2_MAX_P;
+    uint64_t mask = atomic_load_explicit(&g_active_p_mask, memory_order_acquire) | 1ULL;
+    mask &= ~(1ULL << (uint32_t)cur_p->id);
+    if (mask == 0ULL) return NULL;
+    uint32_t rot = (uint32_t)(p_xorshift64(cur_p) & 63u);
+    uint64_t rmask = (rot == 0u) ? mask : ((mask >> rot) | (mask << (64u - rot)));
+    while (rmask != 0ULL) {
+        uint32_t bit = (uint32_t)__builtin_ctzll(rmask);
+        rmask &= rmask - 1ULL;
+        int32_t vid = (int32_t)((bit + rot) & 63u);
+        if (vid >= np || vid == cur_p->id) continue;
+        llgo2_p* victim = &g_ps[vid];
+        // Steal from victim's runq (>=2 Gs) immediately; never immediately rip a solo
+        // runnext G off its core before its producer has ~150ns to park and hand off
+        // in L1 (eliminates cross-core io.Pipe ping-pong even on iteration 0!).
+        llgo2_coro* g = p_runq_steal(cur_p, victim, false);
+        if (g) return g;
+        if (record_rn && seen_rn && *seen_rn == NULL) {
+            llgo2_coro* rn = atomic_load_explicit(&victim->runnext, memory_order_acquire);
+            if (rn != NULL) {
+                *seen_rn = rn;
+                *seen_vid = vid;
+            }
+        }
+    }
+    return NULL;
+}
+
 static llgo2_coro* gmp_find_runnable(llgo2_m_state* my_m, llgo2_p* cur_p, bool* out_was_spinning) {
     llgo2_coro* g = NULL;
     if (out_was_spinning) *out_was_spinning = false;
@@ -2106,27 +2325,22 @@ static llgo2_coro* gmp_find_runnable(llgo2_m_state* my_m, llgo2_p* cur_p, bool* 
     g = gmp_global_pop_batch(cur_p, 16);
     if (g) return g;
 
-    // 3. Lock-free Work-Stealing across random Ps (steal runnext only on final pass, matching Go).
+    // 3. Work-Stealing across active Ps only (skips idle Ps via g_active_p_mask).
     int32_t np = (int32_t)(g_gomaxprocs > 1 ? g_gomaxprocs : 1);
     if (np > LLGO2_MAX_P) np = LLGO2_MAX_P;
+    llgo2_coro* seen_rn = NULL;
+    int32_t seen_vid = -1;
     if (np > 1) {
-        for (int pass = 0; pass < 4; pass++) {
-            uint32_t start = (uint32_t)(p_xorshift64(cur_p) % (uint64_t)np);
-            for (int32_t i = 0; i < np; i++) {
-                int32_t vid = (int32_t)((start + (uint32_t)i) % (uint32_t)np);
-                if (vid == cur_p->id) continue;
-                g = p_runq_steal(cur_p, &g_ps[vid], pass >= 3);
-                if (g) {
-                    if (p_has_work(cur_p)) gmp_wakep();
-                    return g;
-                }
+        for (int pass = 0; pass < 3; pass++) {
+            g = gmp_steal_active(cur_p, pass == 2, &seen_rn, &seen_vid);
+            if (g) {
+                if (p_has_work(cur_p)) gmp_wakep();
+                return g;
             }
         }
     }
 
-    // 4. Bounded adaptive spinning (at most 2 spinning Ms at a time to prevent idle-core
-    // cacheline thrashing when active goroutines < GOMAXPROCS; Go-style resetspinning
-    // chains gmp_wakep() when a spinner finds work so high-concurrency bursts ramp rapidly).
+    // 4. Bounded adaptive spinning (at most 2 spinning Ms at a time).
     int32_t max_spin = (np <= 2) ? (np - 1) : 2;
     if (max_spin > 0) {
         int32_t cur_sp = atomic_load_explicit(&g_spinning_m_count, memory_order_relaxed);
@@ -2148,16 +2362,32 @@ static llgo2_coro* gmp_find_runnable(llgo2_m_state* my_m, llgo2_p* cur_p, bool* 
                     }
                 }
                 if ((spin & 15) == 15) {
-                    bool steal_rn = (spin == 47);
-                    uint32_t start = (uint32_t)(p_xorshift64(cur_p) % (uint64_t)np);
-                    for (int32_t i = 0; i < np; i++) {
-                        int32_t vid = (int32_t)((start + (uint32_t)i) % (uint32_t)np);
-                        if (vid == cur_p->id) continue;
-                        g = p_runq_steal(cur_p, &g_ps[vid], steal_rn);
-                        if (g) {
-                            atomic_fetch_sub_explicit(&g_spinning_m_count, 1, memory_order_release);
+                    g = gmp_steal_active(cur_p, true, &seen_rn, &seen_vid);
+                    if (g) {
+                        atomic_fetch_sub_explicit(&g_spinning_m_count, 1, memory_order_release);
+                        if (p_has_work(cur_p) || atomic_load_explicit(&g_gmp_rq_len, memory_order_relaxed) > 0) {
                             gmp_wakep();
-                            return g;
+                        }
+                        return g;
+                    }
+                    // If the exact same runnext G sat unconsumed across the spin window,
+                    // steal it (at spin>=15 when direct_handoffs==0, or at spin==47 even
+                    // if direct_handoffs>0 — ensures CPU-bound Gs never starve runnext
+                    // while 50ns synchronous ping-pong pairs always hand off in L1!).
+                    if (seen_rn != NULL && seen_vid >= 0 && seen_vid < np) {
+                        llgo2_p* victim = &g_ps[seen_vid];
+                        if (spin == 47 || victim->direct_handoffs == 0u) {
+                            llgo2_coro* exp = seen_rn;
+                            if (atomic_load_explicit(&victim->runnext, memory_order_acquire) == exp &&
+                                atomic_compare_exchange_strong_explicit(
+                                    &victim->runnext, &exp, (llgo2_coro*)NULL,
+                                    memory_order_acq_rel, memory_order_relaxed)) {
+                                victim->direct_handoffs = 0;
+                                atomic_fetch_sub_explicit(&g_spinning_m_count, 1, memory_order_release);
+                                return exp;
+                            }
+                            seen_rn = NULL;
+                            seen_vid = -1;
                         }
                     }
                 }
@@ -2203,9 +2433,11 @@ static void llgo2_m_schedule_loop(void) {
                 rechecked = false;
                 if (woken_from_park) {
                     woken_from_park = false;
-                    // Go-style resetspinning: chain wakeup so parallel fan-out ramps
-                    // 1 -> 2 -> 4 -> 8 -> N cores in microseconds without thundering herd.
-                    gmp_wakep();
+                    // Chain wakeup ONLY when remaining runnable work exists (avoids
+                    // musical-chairs futex storms when active pairs < GOMAXPROCS).
+                    if (p_has_work(cur_p) || atomic_load_explicit(&g_gmp_rq_len, memory_order_relaxed) > 0) {
+                        gmp_wakep();
+                    }
                 }
                 llgo2_switch_to(my_m, my_m->g0, next_g);
                 continue;
@@ -2219,7 +2451,7 @@ static void llgo2_m_schedule_loop(void) {
             bool need_recheck = (atomic_load_explicit(&g_gmp_rq_len, memory_order_acquire) > 0) ||
                 (!rechecked && was_spinning &&
                  atomic_load_explicit(&g_spinning_m_count, memory_order_acquire) == 0 &&
-                 gmp_any_work_exists());
+                 gmp_any_stealable_work_exists());
             if (need_recheck) {
                 cur_p = p_acquire_idle(my_m->old_p);
                 if (cur_p) {
@@ -2291,6 +2523,32 @@ LLGO2_RT_DEF void llgo2_gopark_unlock_chan(llgo2_fast_mutex* unlock_mu, llgo2_ch
 
 LLGO2_RT_DEF void llgo2_gopark_unlock(llgo2_fast_mutex* unlock_mu, uint8_t wait_reason) {
     llgo2_gopark_unlock_chan(unlock_mu, NULL, wait_reason);
+}
+
+LLGO2_RT_DEF void llgo2_gopark_unlock_multi(llgo2_fast_mutex** mus, uint8_t n, uint8_t wait_reason) {
+    llgo2_gmp_init_once();
+    llgo2_m_state* my_m = __llgo2_cur_m();
+    llgo2_coro* cur_g = __llgo2_cur_g();
+    atomic_store_explicit(&cur_g->wait_reason, wait_reason, memory_order_relaxed);
+    my_m->parked_g = cur_g;
+    my_m->park_unlock_mu = NULL;
+    my_m->park_wake_sel_ch = NULL;
+    if (n > LLGO2_SELECT_MAX_CASES) n = LLGO2_SELECT_MAX_CASES;
+    for (uint8_t i = 0; i < n; i++) {
+        my_m->park_unlock_mus[i] = mus[i];
+    }
+    my_m->park_unlock_n = n;
+
+    llgo2_p* cur_p = atomic_load_explicit(&my_m->cur_p, memory_order_acquire);
+    llgo2_coro* next_g = cur_p ? p_runq_get(cur_p) : NULL;
+    if (next_g) {
+        if (cur_p->direct_handoffs < 64u) cur_p->direct_handoffs++;
+        llgo2_switch_to(my_m, cur_g, next_g);
+        return;
+    }
+    if (cur_p) cur_p->direct_handoffs = 0;
+    llgo2_coro* g0 = llgo2_ensure_m0_g0(my_m);
+    llgo2_switch_to(my_m, cur_g, g0);
 }
 
 LLGO2_RT_DEF bool llgo2_goready_nowake(llgo2_coro* g) {
@@ -2416,6 +2674,7 @@ void __llgo2_g_spawn(void* entry_fn, void* arg_ptr) {
     atomic_fetch_add_explicit(&g_total_coros, 1, memory_order_acq_rel);
 
     if (cur_p) {
+        cur_p->direct_handoffs = 0;
         p_runq_put(cur_p, c, true);
     } else {
         gmp_global_push(c);
@@ -2426,8 +2685,12 @@ void __llgo2_g_spawn(void* entry_fn, void* arg_ptr) {
 // Blocking Go `select` park with adaptive spin budget (mirroring wasmvm#217 queue D:
 // spins briefly only when low-contention & P has no other work; immediately yields to
 // other runnable Gs in ~10ns when P is busy -> zero wasted spin & zero futex storm).
+LLGO2_COLD_SIZE
 void __llgo2_coro_select_park_blocking(void) {
     llgo2_gmp_init_once();
+    if (atomic_load_explicit(&g_legacy_select_ever_used, memory_order_relaxed) == 0u) {
+        atomic_store_explicit(&g_legacy_select_ever_used, 1u, memory_order_seq_cst);
+    }
     llgo2_coro* c = __llgo2_cur_g();
     if (!c) return;
     if (c->select_n == 0 && !c->select_overflow) {
