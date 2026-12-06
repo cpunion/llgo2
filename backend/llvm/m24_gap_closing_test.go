@@ -113,7 +113,7 @@ func main() {
 		go func(id int) {
 			defer wg.Done()
 			var sink uint64
-			for i := 0; i < 1500000; i++ {
+			for i := 0; i < 3000000; i++ {
 				tmp := allocGarbage(i ^ id)
 				sink += tmp.ID
 			}

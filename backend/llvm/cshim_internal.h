@@ -255,6 +255,7 @@ enum MirFlags : uint32_t {
     FlagNoEnterC    = 1u << 12,
     FlagNoExitC     = 1u << 13,
     FlagZeroAppend  = 1u << 14,
+    FlagStackBox    = 1u << 15,
 };
 
 enum MirTerm : uint8_t {

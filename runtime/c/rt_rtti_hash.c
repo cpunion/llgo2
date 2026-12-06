@@ -138,6 +138,9 @@ void* __llgo2_reflect_resolve_off(void* base, int32_t off) {
 bool __llgo2_type_equal(const void* t, const void* a, const void* b) {
     if (!t || !a || !b) return a == b;
     const llgo2_rtype* rt = (const llgo2_rtype*)t;
+    if (rt->eq_fv && *(void* const*)rt->eq_fv == (void*)&__llgo2_type_equal_sized_fv) {
+        return llgo2_fast_memeq(a, b, ((const int64_t*)rt->eq_fv)[1]);
+    }
     uint8_t k = rt->kind & 0x1f;
     if (k == 13) { // float32
         float fa = 0.0f, fb = 0.0f;
@@ -265,8 +268,82 @@ uintptr_t __attribute__((weak)) __llgo2_go_type_hash(const void* t, const void* 
     return seed;
 }
 
+static inline uintptr_t llgo2_fast_memhash(const void* ptr, size_t len, uintptr_t seed) {
+    const uint8_t* p = (const uint8_t*)ptr;
+    const uint64_t k0 = 0xa0761d6478bd642fULL;
+    const uint64_t k1 = 0xe7037ed1a0b428dbULL;
+    const uint64_t k2 = 0x8ebc6af09c88c6e3ULL;
+    uint64_t s = (uint64_t)seed ^ k0;
+    uint64_t a = 0, b = 0;
+    if (__builtin_expect(len <= 16u, 1)) {
+        if (len >= 8u) {
+            memcpy(&a, p, 8);
+            memcpy(&b, p + len - 8u, 8);
+        } else if (len >= 4u) {
+            uint32_t a32, b32;
+            memcpy(&a32, p, 4);
+            memcpy(&b32, p + len - 4u, 4);
+            a = a32;
+            b = b32;
+        } else if (len > 0u) {
+            a = ((uint64_t)p[0] << 16) | ((uint64_t)p[len >> 1] << 8) | (uint64_t)p[len - 1u];
+        }
+    } else if (__builtin_expect(len <= 32u, 1)) {
+        uint64_t w0, w1, w2, w3;
+        memcpy(&w0, p, 8);
+        memcpy(&w1, p + 8, 8);
+        memcpy(&w2, p + len - 16u, 8);
+        memcpy(&w3, p + len - 8u, 8);
+        s = llgo2_wymix(w0 ^ k1, w1 ^ s);
+        a = w2;
+        b = w3;
+    } else {
+        size_t rem = len;
+        while (rem > 16u) {
+            uint64_t w0, w1;
+            memcpy(&w0, p, 8);
+            memcpy(&w1, p + 8, 8);
+            s = llgo2_wymix(w0 ^ k1, w1 ^ s);
+            p += 16;
+            rem -= 16;
+        }
+        memcpy(&a, p + rem - 16u, 8);
+        memcpy(&b, p + rem - 8u, 8);
+    }
+    return (uintptr_t)llgo2_wymix(a ^ k1, b ^ s ^ (uint64_t)len ^ k2);
+}
+
 uintptr_t LLGO2_SWIFTCALL __llgo2_map_hasher_fv(void* LLGO2_SWIFTSELF fv, const void* key_ptr, uintptr_t seed) {
     void* key_rt = fv ? ((void* const*)fv)[1] : NULL;
     return __llgo2_go_type_hash(key_rt, key_ptr, seed);
+}
+
+uintptr_t LLGO2_SWIFTCALL __llgo2_map_hasher_mem_fv(void* LLGO2_SWIFTSELF fv, const void* key_ptr, uintptr_t seed) {
+    int64_t sz = fv ? ((const int64_t*)fv)[1] : 0;
+    if (__builtin_expect(sz <= 0 || !key_ptr, 0)) return seed;
+    return llgo2_fast_memhash(key_ptr, (size_t)sz, seed);
+}
+
+uintptr_t LLGO2_SWIFTCALL __llgo2_map_hasher_eface_fv(void* LLGO2_SWIFTSELF fv, const void* key_ptr, uintptr_t seed) {
+    (void)fv;
+    if (__builtin_expect(!key_ptr, 0)) return seed;
+    const llgo2_iface* ef = (const llgo2_iface*)key_ptr;
+    const llgo2_rtype* rt = (const llgo2_rtype*)ef->vtable;
+    if (!rt) return seed;
+    if (__builtin_expect(rt->eq_fv != NULL, 1)) {
+        void* eq_fn = *(void* const*)rt->eq_fv;
+        if (__builtin_expect(eq_fn == (void*)&__llgo2_type_equal_sized_fv, 1)) {
+            int64_t sz = ((const int64_t*)rt->eq_fv)[1];
+            const void* dp = ((rt->tflag & (1u << 5)) != 0) ? (const void*)&ef->data : ef->data;
+            return llgo2_fast_memhash(dp, (size_t)(sz > 0 ? sz : 0), seed ^ (uintptr_t)rt->hash32);
+        }
+        if (eq_fn == (void*)&__llgo2_type_equal_str_fv) {
+            const llgo2_string* sa = (const llgo2_string*)ef->data;
+            if (!sa || sa->len <= 0) return seed ^ (uintptr_t)rt->hash32;
+            return llgo2_fast_memhash(sa->data, (size_t)sa->len, seed ^ (uintptr_t)rt->hash32);
+        }
+    }
+    const void* dp = ((rt->tflag & (1u << 5)) != 0) ? (const void*)&ef->data : ef->data;
+    return __llgo2_go_type_hash(rt, dp, seed ^ (uintptr_t)rt->hash32);
 }
 

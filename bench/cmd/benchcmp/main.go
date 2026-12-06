@@ -50,7 +50,7 @@ func main() {
 	llgo3220Root := flag.String("llgo-3220-root", "/Users/lijie/source/goplus/llgo", "LLGO_ROOT for llgo-3254")
 	marmotRoot := flag.String("marmot-root", "/tmp/marmot-src", "optional path to marmot repository root")
 	onlyFlag := flag.String("only", "", "optional comma-separated list of compiler names to benchmark (e.g. go,llgo2-O2,llgo2-Oz)")
-	suiteFlag := flag.String("suite", "core", "comma-separated benchmark suites to run: core, cgo, simd, contention, gc, wasm, embedded, all")
+	suiteFlag := flag.String("suite", "core", "comma-separated benchmark suites to run: core, cgo, simd, contention, gc, prod, wasm, embedded, all")
 	jsonOut := flag.String("json", "", "optional path to write raw JSON report")
 	runs := flag.Int("runs", 3, "number of runtime iterations per workload")
 	flag.Parse()
@@ -65,6 +65,7 @@ func main() {
 			suites["simd"] = true
 			suites["contention"] = true
 			suites["gc"] = true
+			suites["prod"] = true
 			suites["wasm"] = true
 			suites["embedded"] = true
 		default:
@@ -154,6 +155,9 @@ func main() {
 	}
 	if suites["gc"] {
 		extraRows = append(extraRows, runGCSuite(compilers, tmpRoot, *runs)...)
+	}
+	if suites["prod"] {
+		extraRows = append(extraRows, runProdSuite(compilers, tmpRoot, *runs)...)
 	}
 	if suites["wasm"] {
 		extraRows = append(extraRows, runWasmSuite(absRoot, llgo2Bin, tmpRoot, *runs)...)
@@ -366,16 +370,28 @@ func detectCompilers(llgo2Root, tmpRoot, llgo3220Bin, llgo3220Root, marmotRoot s
 	for _, opt := range []struct {
 		name string
 		flag string
+		lto  bool
 	}{
-		{"llgo2-O2", "2"},
-		{"llgo2-Oz", "z"},
+		{"llgo2-O2", "2", false},
+		{"llgo2-O3-lto", "3", true},
+		{"llgo2-Oz", "z", false},
 	} {
 		optFlag := opt.flag
+		useLTO := opt.lto
+		ver := "llgo2 (LLVM 22, -O" + optFlag + ")"
+		if useLTO {
+			ver = "llgo2 (LLVM 22, -O" + optFlag + " -lto)"
+		}
 		list = append(list, compiler{
 			Name:    opt.name,
-			Version: "llgo2 (LLVM 22, -O" + optFlag + ")",
+			Version: ver,
 			Build: func(ctx context.Context, pkgDir, outBin, cacheDir, homeDir string) error {
-				cmd := exec.CommandContext(ctx, llgo2Bin, "build", "-O", optFlag, "-o", outBin, ".")
+				args := []string{"build", "-O", optFlag}
+				if useLTO {
+					args = append(args, "-lto")
+				}
+				args = append(args, "-o", outBin, ".")
+				cmd := exec.CommandContext(ctx, llgo2Bin, args...)
 				cmd.Dir = pkgDir
 				cmd.Env = baseEnv(cacheDir, homeDir)
 				if out, err := cmd.CombinedOutput(); err != nil {

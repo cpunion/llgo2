@@ -96,6 +96,7 @@ void emit_make_interface(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
         return;
     }
     llvm::Value* dataPtr = nullptr;
+    bool stackBox = !fctx.is_resume_fn && ((wv.flags & FlagStackBox) != 0);
     if (fctx.elidedCopyLoad[valId]) {
         llvm::Value* srcPtr = llvals[fctx.arg_of(wf.values[valId], 0)];
         uint32_t vtid = wf.values[valId].type;
@@ -106,42 +107,120 @@ void emit_make_interface(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
         int64_t pd = (vtid < ul.types.size()) ? ul.types[vtid].ptr_data : 0;
         uint64_t bm = (vtid < ul.types.size()) ? ul.types[vtid].bitmap : 0;
         auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
-        if (pd == 0) {
-            dataPtr = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_alloc"), {
-                llvm::ConstantInt::get(i64Ty, sz),
-            });
+        if (stackBox && ldTy && ldTy->isSized()) {
+            llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
+            dataPtr = eb.CreateAlloca(ldTy);
+            if (srcPtr) {
+                builder.CreateMemMove(dataPtr, llvm::MaybeAlign(1), srcPtr, llvm::MaybeAlign(1),
+                    llvm::ConstantInt::get(i64Ty, sz));
+            }
         } else {
-            dataPtr = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_alloc_gc"), {
-                llvm::ConstantInt::get(i64Ty, sz),
-                llvm::ConstantInt::get(i64Ty, pd),
-                llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(bm)),
-            });
-        }
-        if (srcPtr) {
-            builder.CreateMemMove(dataPtr, llvm::MaybeAlign(1), srcPtr, llvm::MaybeAlign(1),
-                llvm::ConstantInt::get(i64Ty, sz));
+            if (pd == 0) {
+                dataPtr = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_alloc"), {
+                    llvm::ConstantInt::get(i64Ty, sz),
+                });
+            } else {
+                dataPtr = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_alloc_gc"), {
+                    llvm::ConstantInt::get(i64Ty, sz),
+                    llvm::ConstantInt::get(i64Ty, pd),
+                    llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(bm)),
+                });
+            }
+            if (srcPtr) {
+                if (pd > 0) {
+                    emit_wb_memmove(fctx, dataPtr, srcPtr, llvm::ConstantInt::get(i64Ty, sz));
+                } else {
+                    builder.CreateMemMove(dataPtr, llvm::MaybeAlign(1), srcPtr, llvm::MaybeAlign(1),
+                        llvm::ConstantInt::get(i64Ty, sz));
+                }
+            }
         }
     } else if (val && val->getType()->isPointerTy()) {
         dataPtr = val;
     } else if (val) {
         uint32_t vtid = wf.values[valId].type;
+        uint8_t vkind = (vtid < ul.types.size()) ? ul.types[vtid].kind : 0;
         int64_t sz = (vtid < ul.types.size()) ? ul.types[vtid].size : 8;
         if (sz <= 0) sz = 8;
         int64_t pd = (vtid < ul.types.size()) ? ul.types[vtid].ptr_data : 0;
         uint64_t bm = (vtid < ul.types.size()) ? ul.types[vtid].bitmap : 0;
         auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
-        if (pd == 0) {
-            dataPtr = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_alloc"), {
+        auto getStaticU64Table = [&]() -> llvm::GlobalVariable* {
+            auto* arrTy = llvm::ArrayType::get(i64Ty, 256);
+            auto* gv = mod.getGlobalVariable("__llgo2_staticuint64s");
+            if (!gv) {
+                gv = new llvm::GlobalVariable(
+                    mod, arrTy, true, llvm::GlobalValue::ExternalLinkage, nullptr, "__llgo2_staticuint64s");
+            }
+            return gv;
+        };
+        auto getZeroVal64 = [&]() -> llvm::GlobalVariable* {
+            auto* arrTy = llvm::ArrayType::get(i64Ty, 8);
+            auto* gv = mod.getGlobalVariable("__llgo2_zero_val64");
+            if (!gv) {
+                gv = new llvm::GlobalVariable(
+                    mod, arrTy, true, llvm::GlobalValue::ExternalLinkage, nullptr, "__llgo2_zero_val64");
+            }
+            return gv;
+        };
+        bool isSmallIntKind = (vkind == TypeInt || vkind == TypeInt8 || vkind == TypeInt16 ||
+                               vkind == TypeInt32 || vkind == TypeInt64 ||
+                               vkind == TypeUint || vkind == TypeUint16 ||
+                               vkind == TypeUint32 || vkind == TypeUint64 || vkind == TypeUintptr);
+        if (auto* cVal = llvm::dyn_cast<llvm::Constant>(val);
+            cVal && cVal->isNullValue() && sz <= 64) {
+            // Compile-time zero value <= 64 B: zero-alloc immutable table.
+            dataPtr = getZeroVal64();
+        } else if ((vkind == TypeBool || vkind == TypeUint8) && val->getType()->isIntegerTy()) {
+            // bool / uint8 (0..255): unconditional zero-alloc lookup in staticuint64s[256].
+            llvm::Value* idx = builder.CreateZExtOrTrunc(val, i64Ty);
+            dataPtr = builder.CreateInBoundsGEP(i64Ty, getStaticU64Table(), idx);
+        } else if (stackBox && val->getType()->isSized()) {
+            // Proven non-escaping value boxing: stack alloca (0 heap alloc, 0 WB).
+            llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
+            dataPtr = eb.CreateAlloca(val->getType());
+            builder.CreateStore(val, dataPtr);
+        } else if (isSmallIntKind && val->getType()->isIntegerTy() && sz <= 8) {
+            // Integer boxing: zero-alloc fast path for values in [0, 255] (matching Go convT64).
+            bool isSigned = (vkind == TypeInt || vkind == TypeInt8 || vkind == TypeInt16 ||
+                             vkind == TypeInt32 || vkind == TypeInt64);
+            llvm::Value* ext = isSigned ? builder.CreateSExtOrTrunc(val, i64Ty)
+                                        : builder.CreateZExtOrTrunc(val, i64Ty);
+            llvm::Value* inRange = builder.CreateICmpULT(ext, llvm::ConstantInt::get(i64Ty, 256));
+            auto* fastBB = llvm::BasicBlock::Create(sess->ctx, "box.u64.fast", llfn);
+            auto* slowBB = llvm::BasicBlock::Create(sess->ctx, "box.u64.slow", llfn);
+            auto* joinBB = llvm::BasicBlock::Create(sess->ctx, "box.u64.join", llfn);
+            builder.CreateCondBr(inRange, fastBB, slowBB);
+            builder.SetInsertPoint(fastBB);
+            llvm::Value* fastPtr = builder.CreateInBoundsGEP(i64Ty, getStaticU64Table(), ext);
+            builder.CreateBr(joinBB);
+            builder.SetInsertPoint(slowBB);
+            llvm::Value* slowPtr = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_alloc"), {
                 llvm::ConstantInt::get(i64Ty, sz),
             });
+            builder.CreateStore(val, slowPtr);
+            builder.CreateBr(joinBB);
+            builder.SetInsertPoint(joinBB);
+            exitBBs[bi] = joinBB;
+            auto* phi = builder.CreatePHI(ptrTy, 2);
+            phi->addIncoming(fastPtr, fastBB);
+            phi->addIncoming(slowPtr, slowBB);
+            dataPtr = phi;
         } else {
-            dataPtr = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_alloc_gc"), {
-                llvm::ConstantInt::get(i64Ty, sz),
-                llvm::ConstantInt::get(i64Ty, pd),
-                llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(bm)),
-            });
+            if (pd == 0) {
+                dataPtr = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_alloc"), {
+                    llvm::ConstantInt::get(i64Ty, sz),
+                });
+                builder.CreateStore(val, dataPtr);
+            } else {
+                dataPtr = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_alloc_gc"), {
+                    llvm::ConstantInt::get(i64Ty, sz),
+                    llvm::ConstantInt::get(i64Ty, pd),
+                    llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(bm)),
+                });
+                emit_wb_store(fctx, dataPtr, val, false);
+            }
         }
-        builder.CreateStore(val, dataPtr);
     } else {
         dataPtr = llvm::ConstantPointerNull::get(ptrTy);
     }

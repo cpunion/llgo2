@@ -523,20 +523,30 @@ void __llgo2_sema_release(uint32_t* addr) {
 }
 
 // Per-P mutual exclusion for sync.Pool's runtime_procPin / runtime_procUnpin.
-// Uses zero-init 4-byte llgo2_fast_mutex (no pthread_once, no pthread_mutex).
+// Fast path in GMP mode: current M exclusively owns cur_p (0 atomics, 0 mutexes!).
+// Fallback for non-GMP / detached threads: sharded 4-byte llgo2_fast_mutex.
 #if LLGO2_HAS_PTHREAD
 static llgo2_fast_mutex g_pin_mu[64];
 static _Atomic int64_t g_pin_tid_seq = 0;
 static LLGO2_TLS int64_t tls_pin_tid = -1;
-static LLGO2_TLS int32_t tls_pin_pid = 0;
-static LLGO2_TLS int32_t tls_pin_depth = 0;
 #endif
 
 int64_t __llgo2_proc_pin(void) {
 #if LLGO2_HAS_PTHREAD
-    if (tls_pin_depth > 0) {
-        tls_pin_depth++;
-        return (int64_t)tls_pin_pid;
+    llgo2_m_state* m = __llgo2_tls_m_state;
+    if (__builtin_expect(m != NULL, 1)) {
+        if (m->pin_depth > 0) {
+            m->pin_depth++;
+            return (int64_t)m->pin_pid;
+        }
+        llgo2_p* p = atomic_load_explicit(&m->cur_p, memory_order_relaxed);
+        if (__builtin_expect(p != NULL, 1)) {
+            int32_t pid = p->id;
+            m->pin_pid = pid;
+            m->pin_depth = 1;
+            m->pin_locked = 0;
+            return (int64_t)pid;
+        }
     }
     if (tls_pin_tid < 0) {
         tls_pin_tid = atomic_fetch_add_explicit(&g_pin_tid_seq, 1, memory_order_relaxed);
@@ -546,8 +556,11 @@ int64_t __llgo2_proc_pin(void) {
     if (np > 64) np = 64;
     int32_t pid = (int32_t)(tls_pin_tid % np);
     llgo2_fast_lock(&g_pin_mu[pid]);
-    tls_pin_pid = pid;
-    tls_pin_depth = 1;
+    if (m) {
+        m->pin_pid = pid;
+        m->pin_depth = 1;
+        m->pin_locked = 1;
+    }
     return (int64_t)pid;
 #else
     return 0;
@@ -556,10 +569,12 @@ int64_t __llgo2_proc_pin(void) {
 
 void __llgo2_proc_unpin(void) {
 #if LLGO2_HAS_PTHREAD
-    if (tls_pin_depth <= 0) return;
-    tls_pin_depth--;
-    if (tls_pin_depth == 0) {
-        llgo2_fast_unlock(&g_pin_mu[tls_pin_pid]);
+    llgo2_m_state* m = __llgo2_tls_m_state;
+    if (__builtin_expect(m == NULL || m->pin_depth <= 0, 0)) return;
+    m->pin_depth--;
+    if (m->pin_depth == 0 && __builtin_expect(m->pin_locked != 0, 0)) {
+        m->pin_locked = 0;
+        llgo2_fast_unlock(&g_pin_mu[m->pin_pid]);
     }
 #endif
 }

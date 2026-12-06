@@ -51,6 +51,34 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
             llvm::ConstantStruct::get(fvTy, {getOrDeclEqFn("__llgo2_type_equal_str_fv")}),
             "__llgo2_eq_fv_str");
     };
+    auto getOrMakeEqEfaceFV = [&]() -> llvm::Constant* {
+        if (auto* gv = mod.getGlobalVariable("__llgo2_eq_fv_eface")) return gv;
+        auto* fvTy = llvm::StructType::get(sess->ctx, llvm::ArrayRef<llvm::Type*>{ptrTy});
+        return new llvm::GlobalVariable(
+            mod, fvTy, true, llvm::GlobalValue::LinkOnceODRLinkage,
+            llvm::ConstantStruct::get(fvTy, {getOrDeclEqFn("__llgo2_type_equal_eface_fv")}),
+            "__llgo2_eq_fv_eface");
+    };
+    auto getOrMakeHashMemFV = [&](int64_t sz) -> llvm::Constant* {
+        std::string nm = "__llgo2_hash_fv_mem." + std::to_string(sz);
+        if (auto* gv = mod.getGlobalVariable(nm)) return gv;
+        auto* fvTy = llvm::StructType::get(sess->ctx, {ptrTy, i64TyTop});
+        return new llvm::GlobalVariable(
+            mod, fvTy, true, llvm::GlobalValue::LinkOnceODRLinkage,
+            llvm::ConstantStruct::get(fvTy, {
+                getOrDeclHashFn("__llgo2_map_hasher_mem_fv"),
+                llvm::ConstantInt::get(i64TyTop, sz),
+            }),
+            nm);
+    };
+    auto getOrMakeHashEfaceFV = [&]() -> llvm::Constant* {
+        if (auto* gv = mod.getGlobalVariable("__llgo2_hash_fv_eface")) return gv;
+        auto* fvTy = llvm::StructType::get(sess->ctx, llvm::ArrayRef<llvm::Type*>{ptrTy});
+        return new llvm::GlobalVariable(
+            mod, fvTy, true, llvm::GlobalValue::LinkOnceODRLinkage,
+            llvm::ConstantStruct::get(fvTy, {getOrDeclHashFn("__llgo2_map_hasher_eface_fv")}),
+            "__llgo2_hash_fv_eface");
+    };
     auto getOrMakeEqSizedFV = [&](int64_t sz) -> llvm::Constant* {
         std::string nm = "__llgo2_eq_fv_sz." + std::to_string(sz);
         if (auto* gv = mod.getGlobalVariable(nm)) return gv;
@@ -661,8 +689,52 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
                     return false;
             }
         };
+        // regularMemoryPrefixBytes returns the number of contiguous leading bytes
+        // that can be compared/hashed bitwise (excluding trailing alignment padding),
+        // or -1 if the type contains interior padding, floats, strings, interfaces,
+        // blank `_` fields, or uncomparable types.
+        std::function<int64_t(uint32_t, int)> regularMemoryPrefixBytes = [&](uint32_t ctid, int depth) -> int64_t {
+            if (ctid == 0 || ctid >= ul.types.size() || depth > 64) return -1;
+            const auto& ctd = ul.types[ctid];
+            switch (ctd.kind) {
+                case TypeBool:
+                case TypeInt: case TypeInt8: case TypeInt16: case TypeInt32: case TypeInt64:
+                case TypeUint: case TypeUint8: case TypeUint16: case TypeUint32: case TypeUint64:
+                case TypeUintptr:
+                case TypePointer: case TypeUnsafePtr: case TypeChan:
+                    return ctd.size;
+                case TypeArray:
+                    if (ctd.length == 0) return 0;
+                    if (ctd.length == 1) return regularMemoryPrefixBytes(ctd.elem, depth + 1);
+                    if (isRegularMemory(ctd.elem, depth + 1)) return ctd.size;
+                    return -1;
+                case TypeStruct: {
+                    int64_t off = 0;
+                    size_t nf = ctd.fields.size();
+                    for (size_t fi = 0; fi < nf; fi++) {
+                        const auto& f = ctd.fields[fi];
+                        std::string fpkg;
+                        if (splitQualName(f.name, fpkg) == "_") return -1;
+                        if (f.offset != off) return -1;
+                        if (f.type == 0 || f.type >= ul.types.size()) return -1;
+                        if (fi + 1 < nf) {
+                            if (!isRegularMemory(f.type, depth + 1)) return -1;
+                            off += ul.types[f.type].size;
+                        } else {
+                            int64_t tail = regularMemoryPrefixBytes(f.type, depth + 1);
+                            if (tail < 0) return -1;
+                            off += tail;
+                        }
+                    }
+                    return off;
+                }
+                default:
+                    return -1;
+            }
+        };
         bool hasUncommon = !typeMethods.empty() || !typePkgPath.empty();
         bool regMem = isRegularMemory(tid, 0);
+        int64_t regMemPrefix = regMem ? rtSize : regularMemoryPrefixBytes(tid, 0);
         uint8_t tflag = (hasUncommon ? (1u << 0) : 0u) |
                         (isNamed ? (1u << 2) : 0u) |
                         (regMem ? (1u << 3) : 0u) |
@@ -861,6 +933,12 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
         if (isTypeComparable(tid, 0)) {
             if (hirKind == TypeString) {
                 eqFV = getOrMakeEqStrFV();
+            } else if (regMemPrefix >= 0) {
+                // Fast bitwise word-level equality (works for scalars, pointers,
+                // padding-free structs/arrays, AND structs with trailing alignment padding!).
+                eqFV = getOrMakeEqSizedFV(regMemPrefix);
+            } else if (hirKind == TypeInterface && tid < ul.types.size() && ul.types[tid].fields.empty()) {
+                eqFV = getOrMakeEqEfaceFV();
             } else if (hirKind == TypeStruct || hirKind == TypeArray || hirKind == TypeInterface ||
                        hirKind == TypeFloat32 || hirKind == TypeFloat64 ||
                        hirKind == TypeComplex64 || hirKind == TypeComplex128) {
@@ -1220,14 +1298,32 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
             bodyVals.push_back(keyRT);
             bodyVals.push_back(elemRT);
             bodyVals.push_back(grpGV);
-            auto* hashFVTy = llvm::StructType::get(sess->ctx, {ptrTy, ptrTy});
-            auto* hashFV = new llvm::GlobalVariable(
-                mod, hashFVTy, true, llvm::GlobalValue::InternalLinkage,
-                llvm::ConstantStruct::get(hashFVTy, {
-                    getOrDeclHashFn("__llgo2_map_hasher_fv"),
-                    keyRT,
-                }),
-                "__llgo2_hash_fv." + gvTag);
+            // Only use __llgo2_map_hasher_mem_fv for key kinds that NEVER route to
+            // internal/runtime/maps's fast32/fast64/faststr entrypoints (which hash
+            // directly with runtime.memHash32/64/Fallback instead of typ.Hasher).
+            uint8_t kKindMap = (ktid > 0 && ktid < ul.types.size()) ? ul.types[ktid].kind : 0;
+            bool usesFastScalarHash =
+                kKindMap == TypeString || kKindMap == TypeInt32 || kKindMap == TypeUint32 ||
+                kKindMap == TypeInt64 || kKindMap == TypeUint64 || kKindMap == TypeInt ||
+                kKindMap == TypeUint || kKindMap == TypeUintptr || kKindMap == TypePointer ||
+                kKindMap == TypeUnsafePtr || kKindMap == TypeChan;
+            int64_t keyMemPrefix = (!usesFastScalarHash && ktid > 0 && ktid < ul.types.size())
+                ? regularMemoryPrefixBytes(ktid, 0) : -1;
+            llvm::Constant* hashFV = nullptr;
+            if (keyMemPrefix >= 0) {
+                hashFV = getOrMakeHashMemFV(keyMemPrefix);
+            } else if (kKindMap == TypeInterface && ul.types[ktid].fields.empty()) {
+                hashFV = getOrMakeHashEfaceFV();
+            } else {
+                auto* hashFVTy = llvm::StructType::get(sess->ctx, {ptrTy, ptrTy});
+                hashFV = new llvm::GlobalVariable(
+                    mod, hashFVTy, true, llvm::GlobalValue::InternalLinkage,
+                    llvm::ConstantStruct::get(hashFVTy, {
+                        getOrDeclHashFn("__llgo2_map_hasher_fv"),
+                        keyRT,
+                    }),
+                    "__llgo2_hash_fv." + gvTag);
+            }
             bodyVals.push_back(hashFV);
             if (ul.goroot_minor >= 27) {
                 bodyVals.push_back(llvm::ConstantInt::get(wordTyTop, grpSize));

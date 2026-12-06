@@ -401,6 +401,49 @@ void emit_convert_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm:
             resS = builder.CreateInsertValue(resS, llvm::ConstantInt::get(ul.wordIntTy(), slen), {1});
             resS = builder.CreateInsertValue(resS, llvm::ConstantInt::get(ul.wordIntTy(), slen), {2});
             llvals[vid] = resS;
+        } else if (!isRuneSlice && !fctx.is_resume_fn && (wv.flags & FlagStackSlice) != 0) {
+            // Non-escaping dynamic string -> []byte: copy into a 32-byte stack buffer when
+            // len <= 32 (matching Go runtime.stringtoslicebyte(&tmpBuf, s); 0 heap allocs!).
+            llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
+            auto* arrTy = llvm::ArrayType::get(llvm::Type::getInt8Ty(sess->ctx), 32);
+            auto* sbuf = eb.CreateAlloca(arrTy);
+            sbuf->setAlignment(llvm::Align(8));
+            auto* tmp = fctx.getScratchAlloca(ul.sliceStructTy());
+            llvm::Value* isSmall = builder.CreateICmpULE(l, llvm::ConstantInt::get(i64Ty, 32));
+            auto* fastBB = llvm::BasicBlock::Create(sess->ctx, "s2b.stk", fctx.llfn);
+            auto* cpBB = llvm::BasicBlock::Create(sess->ctx, "s2b.stk.cp", fctx.llfn);
+            auto* fastDoneBB = llvm::BasicBlock::Create(sess->ctx, "s2b.stk.done", fctx.llfn);
+            auto* slowBB = llvm::BasicBlock::Create(sess->ctx, "s2b.heap", fctx.llfn);
+            auto* joinBB = llvm::BasicBlock::Create(sess->ctx, "s2b.join", fctx.llfn);
+            builder.CreateCondBr(isSmall, fastBB, slowBB);
+
+            builder.SetInsertPoint(fastBB);
+            llvm::Value* nonZero = builder.CreateICmpNE(l, llvm::ConstantInt::get(i64Ty, 0));
+            builder.CreateCondBr(nonZero, cpBB, fastDoneBB);
+
+            builder.SetInsertPoint(cpBB);
+            builder.CreateMemCpy(sbuf, llvm::MaybeAlign(8), p, llvm::MaybeAlign(1), l);
+            builder.CreateBr(fastDoneBB);
+
+            builder.SetInsertPoint(fastDoneBB);
+            llvm::Value* lw = ul.coerceValue(builder, l, ul.wordIntTy(), false);
+            llvm::Value* fastS = llvm::UndefValue::get(ul.sliceStructTy());
+            fastS = builder.CreateInsertValue(fastS, sbuf, {0});
+            fastS = builder.CreateInsertValue(fastS, lw, {1});
+            fastS = builder.CreateInsertValue(fastS, lw, {2});
+            builder.CreateBr(joinBB);
+
+            builder.SetInsertPoint(slowBB);
+            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_str_to_bytes"), {tmp, p, l});
+            llvm::Value* slowS = builder.CreateLoad(ul.sliceStructTy(), tmp);
+            builder.CreateBr(joinBB);
+
+            builder.SetInsertPoint(joinBB);
+            fctx.exitBBs[fctx.bi] = joinBB;
+            auto* phi = builder.CreatePHI(ul.sliceStructTy(), 2);
+            phi->addIncoming(fastS, fastDoneBB);
+            phi->addIncoming(slowS, slowBB);
+            llvals[vid] = phi;
         } else {
             auto* tmp = fctx.getScratchAlloca(ul.sliceStructTy());
             builder.CreateCall(ul.getOrDeclareRuntime(isRuneSlice ? "__llgo2_str_to_runes" : "__llgo2_str_to_bytes"), {tmp, p, l});

@@ -63,7 +63,7 @@ func computeLoopBlocks(fn *mir.Func) []bool {
 //     subject to per-object and per-function stack budgets.
 //  3. Tags non-escaping small constant-cap OpSliceMake with FlagStackSlice so
 //     the backend lowers them directly to stack alloca (zero heap allocation).
-func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string) uint64, stats *Stats) {
+func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string) uint64, envFieldNoEscapeMask func(sym string) uint64, stats *Stats) {
 	n := len(fn.Values)
 	if n == 0 {
 		return
@@ -117,8 +117,10 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 	// Reuse generation-stamped visited arrays across all valueEscapes calls to
 	// avoid O(N^2) allocation on large functions (e.g. unicode/strconv inits).
 	es := escapeScratch{
-		visitedPtr:  make([]uint32, n),
-		visitedSlot: make([]uint32, n),
+		visitedPtr:       make([]uint32, n),
+		visitedSlot:      make([]uint32, n),
+		visitedFieldGen:  make([]uint32, n),
+		visitedFieldMask: make([]uint64, n),
 	}
 	var promotedBytes int64
 	initialEscapes := make([]bool, n)
@@ -136,7 +138,7 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 	// conservatively with inLoop=true (never stored into another local, closure,
 	// heap, phi, or escaping callee), no pointer can outlive or alias across
 	// iterations, so all cells collapse into a single stack OpAlloc (0 allocs!).
-	if promoteNonEscapingLoopCellPtrs(fn, types, uses, valBlock, returned, &es, noEscapeMask, initialEscapes, &promotedBytes, stats) {
+	if promoteNonEscapingLoopCellPtrs(fn, types, uses, valBlock, returned, &es, noEscapeMask, envFieldNoEscapeMask, initialEscapes, &promotedBytes, stats) {
 		// Rebuild use lists since dead loop cell OpHeapAllocs were removed.
 		for i := range uses {
 			uses[i] = uses[i][:0]
@@ -176,7 +178,7 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 				continue
 			}
 			inLoop := valBlock[i] < len(inLoopBlock) && inLoopBlock[valBlock[i]]
-			if es.valueEscapes(fn, types, mir.ValueID(i), uses, returned, inLoop, noEscapeMask) {
+			if es.valueEscapes(fn, types, mir.ValueID(i), uses, returned, inLoop, noEscapeMask, envFieldNoEscapeMask) {
 				v.Flags |= mir.FlagEscapes
 				continue
 			}
@@ -210,7 +212,12 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 			vid := mir.ValueID(i)
 			dataUses := 0
 			onlyAppendSrc := false
+			lastU := mir.NoValue
 			for _, u := range uses[i] {
+				if u == lastU {
+					continue
+				}
+				lastU = u
 				uv := &fn.Values[u]
 				uargs := fn.ValueArgs(u)
 				dataEnd := len(uargs)
@@ -264,12 +271,37 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 			if promotedBytes+totalSz > maxFuncStackBudget {
 				continue
 			}
-			if es.valueEscapes(fn, types, mir.ValueID(i), uses, returned, inLoop, noEscapeMask) {
+			if es.valueEscapes(fn, types, mir.ValueID(i), uses, returned, inLoop, noEscapeMask, envFieldNoEscapeMask) {
 				continue
 			}
 			v.Flags |= mir.FlagStackSlice
 			promotedBytes += totalSz
 			stats.StackPromoted++
+			continue
+		}
+
+		// Stack-boxed non-escaping concrete-to-interface conversion (0 heap alloc!):
+		if v.Op == mir.OpMakeInterface && v.AuxInt >= 0 {
+			args := fn.ValueArgs(mir.ValueID(i))
+			if len(args) >= 1 && int(args[0]) < n {
+				srcTid := fn.Values[args[0]].Type
+				var boxSz int64 = 8
+				if int(srcTid) < len(types) && srcTid != 0 {
+					if types[srcTid].Kind == hir.TypePointer || types[srcTid].Kind == hir.TypeUnsafePtr {
+						continue // Pointer boxing already stores pointer directly (0 alloc).
+					}
+					if types[srcTid].Size > 0 {
+						boxSz = types[srcTid].Size
+					}
+				}
+				inLoop := valBlock[i] < len(inLoopBlock) && inLoopBlock[valBlock[i]]
+				if boxSz <= maxStackPromoteBytes && promotedBytes+boxSz <= maxFuncStackBudget &&
+					!es.valueEscapes(fn, types, mir.ValueID(i), uses, returned, inLoop, noEscapeMask, envFieldNoEscapeMask) {
+					v.Flags |= mir.FlagStackBox
+					promotedBytes += boxSz
+					stats.StackPromoted++
+				}
+			}
 			continue
 		}
 
@@ -335,15 +367,24 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 						}
 					}
 				}
-				// Case B: []byte("const") non-escaping small constant string -> stack copy!
+				// Case B: []byte(s) non-escaping string -> []byte conversion:
+				// constant small strings use exact stack copy; dynamic strings use a 32-byte
+				// stack buffer fast path (matching Go runtime.stringtoslicebyte(&tmpBuf, s)).
 				if dstTd.Kind == hir.TypeSlice && int(dstTd.Elem) < len(types) && types[dstTd.Elem].Kind == hir.TypeUint8 &&
-					srcV.Op == mir.OpConstString && len(srcV.AuxSym) > 0 && len(srcV.AuxSym) <= maxStackSliceBytes {
+					srcTd.Kind == hir.TypeString {
 					inLoop := valBlock[i] < len(inLoopBlock) && inLoopBlock[valBlock[i]]
-					totalSz := int64(len(srcV.AuxSym))
-					if !inLoop && promotedBytes+totalSz <= maxFuncStackBudget &&
-						!es.valueEscapes(fn, types, mir.ValueID(i), uses, returned, false, noEscapeMask) {
+					if srcV.Op == mir.OpConstString && len(srcV.AuxSym) > 0 && len(srcV.AuxSym) <= maxStackSliceBytes {
+						totalSz := int64(len(srcV.AuxSym))
+						if promotedBytes+totalSz <= maxFuncStackBudget &&
+							!es.valueEscapes(fn, types, mir.ValueID(i), uses, returned, inLoop, noEscapeMask, envFieldNoEscapeMask) {
+							v.Flags |= mir.FlagStackSlice
+							promotedBytes += totalSz
+							stats.StackPromoted++
+						}
+					} else if promotedBytes+32 <= maxFuncStackBudget &&
+						!es.valueEscapes(fn, types, mir.ValueID(i), uses, returned, inLoop, noEscapeMask, envFieldNoEscapeMask) {
 						v.Flags |= mir.FlagStackSlice
-						promotedBytes += totalSz
+						promotedBytes += 32
 						stats.StackPromoted++
 					}
 				}
@@ -353,8 +394,9 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 }
 
 type escapeNode struct {
-	id     mir.ValueID
-	isSlot bool // true if node is a local stack slot holding the tracked pointer
+	id       mir.ValueID
+	isSlot   bool  // true if node is a local stack slot holding the tracked pointer
+	fieldIdx int32 // >=0 if tracked pointer is stored only in fieldIdx of slot; -1 = whole slot
 }
 
 // isLoopLocalBlockSlot returns true iff local stack slot `slot` (OpAlloc) has
@@ -419,36 +461,54 @@ func isLoopLocalBlockSlot(fn *mir.Func, slot, storeID mir.ValueID, slotUses []mi
 }
 
 type escapeScratch struct {
-	visitedPtr  []uint32
-	visitedSlot []uint32
-	gen         uint32
-	stack       []escapeNode
+	visitedPtr       []uint32
+	visitedSlot      []uint32
+	visitedFieldGen  []uint32
+	visitedFieldMask []uint64
+	gen              uint32
+	stack            []escapeNode
 }
 
-func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root mir.ValueID, uses [][]mir.ValueID, returned []bool, inLoop bool, noEscapeMask func(sym string) uint64) bool {
+func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root mir.ValueID, uses [][]mir.ValueID, returned []bool, inLoop bool, noEscapeMask func(sym string) uint64, envFieldNoEscapeMask func(sym string) uint64) bool {
 	es.gen++
 	g := es.gen
 	if g == 0 {
 		for i := range es.visitedPtr {
 			es.visitedPtr[i] = 0
 			es.visitedSlot[i] = 0
+			es.visitedFieldGen[i] = 0
+			es.visitedFieldMask[i] = 0
 		}
 		es.gen = 1
 		g = 1
 	}
-	es.stack = append(es.stack[:0], escapeNode{id: root, isSlot: false})
+	es.stack = append(es.stack[:0], escapeNode{id: root, isSlot: false, fieldIdx: -1})
 	es.visitedPtr[root] = g
 
-	push := func(id mir.ValueID, isSlot bool) {
+	push := func(id mir.ValueID, isSlot bool, fieldIdx int32) {
 		if isSlot {
-			if es.visitedSlot[id] != g {
-				es.visitedSlot[id] = g
-				es.stack = append(es.stack, escapeNode{id: id, isSlot: true})
+			if es.visitedSlot[id] == g {
+				return
 			}
+			if fieldIdx >= 0 && fieldIdx < 64 {
+				bit := uint64(1) << uint(fieldIdx)
+				if es.visitedFieldGen[id] == g && (es.visitedFieldMask[id]&bit) != 0 {
+					return
+				}
+				if es.visitedFieldGen[id] != g {
+					es.visitedFieldGen[id] = g
+					es.visitedFieldMask[id] = 0
+				}
+				es.visitedFieldMask[id] |= bit
+				es.stack = append(es.stack, escapeNode{id: id, isSlot: true, fieldIdx: fieldIdx})
+				return
+			}
+			es.visitedSlot[id] = g
+			es.stack = append(es.stack, escapeNode{id: id, isSlot: true, fieldIdx: -1})
 		} else {
 			if es.visitedPtr[id] != g {
 				es.visitedPtr[id] = g
-				es.stack = append(es.stack, escapeNode{id: id, isSlot: false})
+				es.stack = append(es.stack, escapeNode{id: id, isSlot: false, fieldIdx: -1})
 			}
 		}
 	}
@@ -465,25 +525,38 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 			if cur.isSlot {
 				// Any load from a slot holding our pointer yields a copy of the pointer!
 				if uv.Op == mir.OpLoad && len(args) >= 1 && args[0] == cur.id {
-					push(u, false)
+					push(u, false, -1)
 					continue
 				}
 				// Storing into the slot overwrites it; does not escape our pointer.
 				if uv.Op == mir.OpStore && len(args) >= 1 && args[0] == cur.id {
 					continue
 				}
-				// Interior field address of a stack struct/env slot is itself a sub-slot.
+				// Interior field address of a stack struct/env slot is itself a sub-slot;
+				// skip unrelated fields when our pointer is known to live only in cur.fieldIdx.
 				if uv.Op == mir.OpFieldAddr && len(args) >= 1 && args[0] == cur.id {
-					push(u, true)
+					if cur.fieldIdx >= 0 && int32(uv.AuxInt) != cur.fieldIdx {
+						continue
+					}
+					push(u, true, -1)
 					continue
 				}
 				// Building a closure from a stack-promoted .env slot does not escape captured
-				// pointers stored inside it if the closure body does not escape .env or its captures.
+				// pointers stored inside field f if the closure body does not escape field f!
 				if uv.Op == mir.OpMakeClosure && len(args) >= 1 && args[0] == cur.id {
-					if inLoop || noEscapeMask == nil || (noEscapeMask(uv.AuxSym)&1) == 0 {
+					if inLoop {
 						return true
 					}
-					push(u, false)
+					fieldSafe := false
+					if cur.fieldIdx >= 1 && cur.fieldIdx < 64 && envFieldNoEscapeMask != nil {
+						fieldSafe = (envFieldNoEscapeMask(uv.AuxSym) & (uint64(1) << uint(cur.fieldIdx))) != 0
+					} else if noEscapeMask != nil {
+						fieldSafe = (noEscapeMask(uv.AuxSym) & 1) != 0
+					}
+					if !fieldSafe {
+						return true
+					}
+					push(u, false, -1)
 					continue
 				}
 				// Passing the slot's address anywhere else escapes whatever is stored in it.
@@ -521,10 +594,22 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 						// across loop iterations (zero cross-iteration aliasing).
 						if int(dst) < len(fn.Values) && fn.Values[dst].Op == mir.OpAlloc &&
 							isLoopLocalBlockSlot(fn, dst, u, uses[dst]) {
-							push(dst, true)
+							push(dst, true, -1)
 							continue
 						}
 						return true
+					}
+					// Preserve exact single-level struct/env field index so storing into env.field_k
+					// checks per-field closure capture escape instead of coarse whole-env escape!
+					if int(dst) < len(fn.Values) && fn.Values[dst].Op == mir.OpFieldAddr {
+						fargs := fn.ValueArgs(dst)
+						if len(fargs) > 0 && int(fargs[0]) < len(fn.Values) && fn.Values[fargs[0]].Op == mir.OpAlloc {
+							fidx := int32(fn.Values[dst].AuxInt)
+							if fidx >= 0 && fidx < 64 {
+								push(fargs[0], true, fidx)
+								continue
+							}
+						}
 					}
 					for int(dst) < len(fn.Values) && fn.Values[dst].Op == mir.OpFieldAddr {
 						fargs := fn.ValueArgs(dst)
@@ -534,7 +619,7 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 						dst = fargs[0]
 					}
 					if int(dst) < len(fn.Values) && fn.Values[dst].Op == mir.OpAlloc {
-						push(dst, true)
+						push(dst, true, -1)
 						continue
 					}
 					return true
@@ -547,7 +632,7 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 					continue
 				}
 				// Derived interior pointer, subslice, or unsafe slice/string view: follow its uses transitively.
-				push(u, false)
+				push(u, false, -1)
 				continue
 			case mir.OpConvert:
 				// Pointer-to-pointer conversions (e.g. *T -> unsafe.Pointer -> *U)
@@ -556,7 +641,7 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 				if uv.Type != 0 && int(uv.Type) < len(types) {
 					dk := types[uv.Type].Kind
 					if dk == hir.TypePointer || dk == hir.TypeUnsafePtr {
-						push(u, false)
+						push(u, false, -1)
 						continue
 					}
 				}
@@ -575,7 +660,43 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 				if inLoop {
 					return true
 				}
-				push(u, false)
+				push(u, false, -1)
+				continue
+			case mir.OpMakeInterface:
+				// Boxing into an interface only escapes if the resulting interface escapes.
+				if len(args) >= 1 && args[0] == cur.id {
+					push(u, false, -1)
+					continue
+				}
+				continue
+			case mir.OpTypeAssert:
+				// Type assertion x.(T) / v, ok := x.(T): if cur is only trailing Mem, ignore.
+				if len(args) > 0 && args[len(args)-1] == cur.id && args[0] != cur.id {
+					continue
+				}
+				// Extracting a non-pointer value (e.g. int, bool, uint64, scalar struct) copies
+				// by value and never retains the interface box pointer!
+				assertTid := uv.Type
+				if int(assertTid) < len(types) && assertTid != 0 {
+					td := types[assertTid]
+					if td.Kind == hir.TypeTuple && len(td.Fields) > 0 {
+						assertTid = td.Fields[0].Type
+					}
+					if int(assertTid) < len(types) && assertTid != 0 && !types[assertTid].HasPointers {
+						continue
+					}
+				}
+				push(u, false, -1)
+				continue
+			case mir.OpExtractTuple:
+				// Follow extracted pointer/interface element from a comma-ok TypeAssert tuple.
+				if len(args) >= 1 && args[0] == cur.id {
+					if uv.Type != 0 && int(uv.Type) < len(types) && !types[uv.Type].HasPointers {
+						continue
+					}
+					push(u, false, -1)
+					continue
+				}
 				continue
 			case mir.OpCall, mir.OpForeignCall:
 				// Exclude trailing Mem token from data argument scan.
@@ -614,7 +735,7 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 					if inLoop || noEscapeMask == nil || (noEscapeMask(uv.AuxSym)&((uint64(1)<<0)|(uint64(1)<<63))) == 0 {
 						return true
 					}
-					push(u, false)
+					push(u, false, -1)
 					continue
 				}
 				continue
@@ -635,7 +756,7 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 					continue
 				}
 				return true
-			case mir.OpGoSpawn, mir.OpIfaceInvoke, mir.OpMakeInterface, mir.OpDeferPush,
+			case mir.OpGoSpawn, mir.OpIfaceInvoke, mir.OpDeferPush,
 				mir.OpPackTuple, mir.OpSliceAppend, mir.OpMapSet:
 				// If cur is ONLY passed as the trailing Mem token, it does not escape!
 				if uv.Op.RequiresMem() && len(args) > 0 && args[len(args)-1] == cur.id {
@@ -683,6 +804,7 @@ func promoteNonEscapingLoopCellPtrs(
 	returned []bool,
 	es *escapeScratch,
 	noEscapeMask func(sym string) uint64,
+	envFieldNoEscapeMask func(sym string) uint64,
 	initialEscapes []bool,
 	promotedBytes *int64,
 	stats *Stats,
@@ -807,7 +929,7 @@ func promoteNonEscapingLoopCellPtrs(
 		// Check every OpLoad(slotPtr) with inLoop=true so no loaded cell pointer
 		// can escape or be saved into another local/phi/closure across iterations.
 		for _, ld := range loads {
-			if es.valueEscapes(fn, types, ld, uses, returned, true, noEscapeMask) {
+			if es.valueEscapes(fn, types, ld, uses, returned, true, noEscapeMask, envFieldNoEscapeMask) {
 				valid = false
 				break
 			}
