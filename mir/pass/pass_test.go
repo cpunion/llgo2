@@ -395,3 +395,35 @@ func TestPromoteNonEscapingLoopCellPtrs(t *testing.T) {
 		t.Fatalf("escaping loop cell must NOT be promoted: init=%v cell=%v", fnEsc.Values[initEsc].Op, fnEsc.Values[cellEsc].Op)
 	}
 }
+
+func TestStripMiningSkipsSpinWaitAndHeaderCalls(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	fn := mir.NewFunc("spinWait", spec)
+	readyPtr := fn.Emit(0, mir.OpParam, 1, 0, "ready", 0, 1)
+	limit := fn.Emit(0, mir.OpConstInt, 2, 10000, "", 0, 1)
+	initMem := fn.Emit(0, mir.OpAlloc, 2, 0, "tmp", 0, 1, 0)
+
+	hdr := fn.NewBlock("for.hdr")
+	body := fn.NewBlock("for.body")
+	exit := fn.NewBlock("for.exit")
+	fn.SetJump(0, hdr)
+
+	memPhi := fn.Emit(hdr, mir.OpPhi, 0, 0, "mem", mir.FlagIsMem, 2, initMem, initMem)
+	preempt := fn.Emit(hdr, mir.OpPreemptCheck, 0, 0, "", mir.FlagInLoop, 2, memPhi)
+	// Atomic load builtin (AuxInt >= 0) in header must prevent strip-mining!
+	cur := fn.Emit(hdr, mir.OpIntrinsic, 2, 1, "llgo.atomicLoadInt64", 0, 2, readyPtr, preempt)
+	cond := fn.Emit(hdr, mir.OpCmpLt, 3, 0, "", 0, 2, cur, limit)
+	fn.SetBranch(hdr, cond, body, exit)
+
+	fn.SetJump(body, hdr)
+	fn.Args[fn.Values[memPhi].ArgOff+1] = cur
+	fn.SetReturn(exit, mir.NoValue, cur)
+
+	var stats Stats
+	if err := RunFunc(fn, nil, DefaultOptions(2), &stats); err != nil {
+		t.Fatalf("RunFunc failed: %v", err)
+	}
+	if stats.LoopsStripped != 0 || fn.Values[preempt].AuxInt != 0 {
+		t.Fatalf("spin-wait loop with header atomic load MUST NOT be strip-mined: stats=%+v aux=%d", stats, fn.Values[preempt].AuxInt)
+	}
+}

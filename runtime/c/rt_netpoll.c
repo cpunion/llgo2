@@ -21,9 +21,18 @@
 // syscall-blocked workers from CPU-busy workers.
 
 void __llgo2_entersyscall(void) {
+    llgo2_m_state* my_m = __llgo2_cur_m();
+#if LLGO2_HAS_STACKFUL
+    if (atomic_load_explicit(&g_gmp_active, memory_order_relaxed) != 0 && my_m) {
+#ifndef LLGO2_RT_SINGLE_TU
+        if (llgo2_p_release_for_syscall)
+#endif
+            llgo2_p_release_for_syscall(my_m);
+        return;
+    }
+#endif
     extern void __llgo2_tls_lq_flush(void);
     __llgo2_tls_lq_flush();
-    llgo2_m_state* my_m = __llgo2_tls_m_state;
     if (my_m && atomic_load_explicit(&my_m->busy_depth, memory_order_relaxed) > 0) {
         atomic_fetch_add_explicit(&g_detached_m_count, 1, memory_order_acq_rel);
     }
@@ -36,7 +45,16 @@ void __llgo2_entersyscall(void) {
 }
 
 void __llgo2_exitsyscall(void) {
-    llgo2_m_state* my_m = __llgo2_tls_m_state;
+    llgo2_m_state* my_m = __llgo2_cur_m();
+#if LLGO2_HAS_STACKFUL
+    if (atomic_load_explicit(&g_gmp_active, memory_order_relaxed) != 0 && my_m) {
+#ifndef LLGO2_RT_SINGLE_TU
+        if (llgo2_p_reacquire_from_syscall)
+#endif
+            llgo2_p_reacquire_from_syscall(my_m);
+        return;
+    }
+#endif
     if (my_m && atomic_load_explicit(&my_m->busy_depth, memory_order_relaxed) > 0) {
         atomic_fetch_sub_explicit(&g_detached_m_count, 1, memory_order_acq_rel);
     }

@@ -688,6 +688,67 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         });
         break;
     }
+    case OpChanSend: {
+        // Native stackful blocking channel send: materialize value on stack (zero heap alloc!).
+        llvm::Value* ch = llvals[arg_of(wv, 0)];
+        llvm::Value* varg = llvals[arg_of(wv, 1)];
+        llvm::Value* valPtr = llvm::ConstantPointerNull::get(ptrTy);
+        if (varg && !varg->getType()->isVoidTy() && varg->getType()->isSized() &&
+            mod.getDataLayout().getTypeAllocSize(varg->getType()) > 0) {
+            auto* tmp = getScratchAlloca(varg->getType());
+            builder.CreateStore(varg, tmp);
+            valPtr = tmp;
+        }
+        builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_chan_send_blocking"), {ch, valPtr});
+        break;
+    }
+    case OpChanRecv: {
+        // Native stackful blocking channel recv (`<-ch` or `v, ok := <-ch`): zero heap alloc!
+        llvm::Value* ch = llvals[arg_of(wv, 0)];
+        if (wv.aux_sym == "ok") {
+            auto* st = llvm::cast<llvm::StructType>(lty);
+            llvm::Type* elemTy = st->getElementType(0);
+            llvm::Value* valPtr = llvm::ConstantPointerNull::get(ptrTy);
+            llvm::AllocaInst* valTmp = nullptr;
+            if (!elemTy->isVoidTy() && elemTy->isSized() && mod.getDataLayout().getTypeAllocSize(elemTy) > 0) {
+                valTmp = getScratchAlloca(elemTy, 0);
+                builder.CreateStore(llvm::Constant::getNullValue(elemTy), valTmp);
+                valPtr = valTmp;
+            }
+            auto* okTmp = getScratchAlloca(llvm::Type::getInt8Ty(sess->ctx), 1);
+            builder.CreateStore(llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0), okTmp);
+            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_chan_recv_blocking"), {ch, valPtr, okTmp});
+            llvm::Value* vLd = valTmp ? static_cast<llvm::Value*>(builder.CreateLoad(elemTy, valTmp))
+                                      : llvm::Constant::getNullValue(elemTy);
+            llvm::Value* okByte = builder.CreateLoad(llvm::Type::getInt8Ty(sess->ctx), okTmp);
+            llvm::Value* okBool = builder.CreateICmpNE(okByte, llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0));
+            llvm::Value* tup = llvm::UndefValue::get(st);
+            tup = builder.CreateInsertValue(tup, vLd, {0});
+            tup = builder.CreateInsertValue(tup, okBool, {1});
+            llvals[vid] = tup;
+        } else {
+            llvm::Value* valPtr = llvm::ConstantPointerNull::get(ptrTy);
+            llvm::AllocaInst* valTmp = nullptr;
+            if (lty && !lty->isVoidTy() && lty->isSized() && mod.getDataLayout().getTypeAllocSize(lty) > 0) {
+                valTmp = getScratchAlloca(lty, 0);
+                builder.CreateStore(llvm::Constant::getNullValue(lty), valTmp);
+                valPtr = valTmp;
+            }
+            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_chan_recv_blocking"),
+                               {ch, valPtr, llvm::ConstantPointerNull::get(ptrTy)});
+            if (valTmp) {
+                llvals[vid] = builder.CreateLoad(lty, valTmp);
+            } else if (lty && !lty->isVoidTy()) {
+                llvals[vid] = llvm::Constant::getNullValue(lty);
+            }
+        }
+        break;
+    }
+    case OpCoroSuspend: {
+        // Native stackful blocking select yield / park with adaptive spin.
+        builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_coro_select_park_blocking"));
+        break;
+    }
     case OpChanTrySend: {
         llvm::Value* ch = llvals[arg_of(wv, 0)];
         llvm::Value* varg = llvals[arg_of(wv, 1)];

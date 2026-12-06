@@ -190,6 +190,14 @@ int32_t __llgo2_sig_idle_reached(int64_t gen) {
 static LLGO2_TLS uint8_t tls_panic_on_fault = 0;
 static LLGO2_TLS uintptr_t tls_fault_addr = 0;
 
+LLGO2_RT_DEF uint8_t llgo2_get_tls_panic_on_fault(void) {
+    return tls_panic_on_fault;
+}
+
+LLGO2_RT_DEF void llgo2_set_tls_panic_on_fault(uint8_t v) {
+    tls_panic_on_fault = v;
+}
+
 #if LLGO2_HAS_PTHREAD && defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH && (defined(__APPLE__) || defined(__linux__))
 extern void __llgo2_panic_fault(uintptr_t fault_addr);
 

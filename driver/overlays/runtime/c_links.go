@@ -141,6 +141,9 @@ func rtSetGomaxprocs(n int64) int64
 //go:linkname rtNanotime C.__llgo2_nanotime
 func rtNanotime() int64
 
+//go:linkname rtTLSRandState C.__llgo2_tls_rand_state
+func rtTLSRandState() *uint64
+
 //go:linkname rtDarwinSyscallN C.__llgo2_darwin_syscalln
 func rtDarwinSyscallN(fn uintptr, args *uintptr, n int64, outR1, outR2 *uintptr) uintptr
 

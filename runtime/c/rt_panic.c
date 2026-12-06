@@ -16,6 +16,8 @@ static bool llgo2_is_c_bottom_frame_name(const char* s) {
            strcmp(s, "bg_worker_entry") == 0 ||
            strcmp(s, "sched_worker_loop") == 0 ||
            strcmp(s, "sched_pthread_entry") == 0 ||
+           strcmp(s, "llgo2_g_start_trampoline") == 0 ||
+           strcmp(s, "llgo2_m_schedule_loop") == 0 ||
            strcmp(s, "pthread_start") == 0 ||
            strcmp(s, "_pthread_start") == 0 ||
            strcmp(s, "thread_start") == 0 ||
@@ -570,6 +572,7 @@ static bool llgo2_is_transparent_wrapper_pc(void* pc) {
         strcmp(name, "__llgo2_reflectcall_arm64") == 0 || strcmp(name, "___llgo2_reflectcall_arm64") == 0 ||
         strcmp(name, "__llgo2_reflectcall_amd64") == 0 || strcmp(name, "___llgo2_reflectcall_amd64") == 0) return true;
     size_t n = strlen(name);
+    if (n >= 7 && strcmp(name + n - 7, "$gentry") == 0) return true;
     if (n >= 6 && strcmp(name + n - 6, "$thunk") == 0) return true;
     if (n >= 6 && strcmp(name + n - 6, "$bound") == 0) return true;
     if (n >= 6 && strcmp(name + n - 6, "$iface") == 0) return true;

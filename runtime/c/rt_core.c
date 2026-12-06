@@ -51,6 +51,17 @@ LLGO2_RT_DEF llgo2_fast_mutex  g_coro_pool_mu = { 0 };
 LLGO2_RT_DEF _Atomic bool g_bg_workers_started = false;
 LLGO2_RT_DEF _Atomic bool g_main_is_coro = false;
 
+LLGO2_RT_DEF llgo2_p          g_ps[LLGO2_MAX_P];
+LLGO2_RT_DEF llgo2_coro       g_main_coro;
+LLGO2_RT_DEF _Atomic uint32_t g_gmp_active = 0;
+LLGO2_RT_DEF _Atomic int32_t  g_idle_p_count = 0;
+LLGO2_RT_DEF _Atomic int32_t  g_spinning_m_count = 0;
+LLGO2_RT_DEF _Atomic uint32_t g_m_park_futex = 0;
+LLGO2_RT_DEF _Atomic int32_t  g_m_park_waiters = 0;
+LLGO2_RT_DEF _Atomic int32_t  g_select_spinners = 0;
+LLGO2_RT_DEF llgo2_fast_mutex g_select_mu = { 0 };
+LLGO2_RT_DEF llgo2_fast_mutex g_rq_mu = { 0 };
+
 #if LLGO2_HAS_PTHREAD
 LLGO2_RT_DEF llgo2_fast_mutex g_gc_mu = { 0 };
 LLGO2_RT_DEF llgo2_fast_mutex g_sched_mu = { 0 };
@@ -63,12 +74,33 @@ LLGO2_RT_DEF _Atomic int64_t  g_sched_sleeping = 0;
 LLGO2_RT_DEF LLGO2_TLS llgo2_eh_catch_slot* tls_eh_catch_top = NULL;
 #endif
 
+// No-inline TLS accessors prevent Clang -O2 from caching a pre-switch TLS pointer
+// across a stackful goroutine context switch that may resume on a different OS thread.
+__attribute__((noinline))
+LLGO2_RT_DEF llgo2_coro* __llgo2_cur_g(void) {
+    return tls_cur_coro;
+}
+
+__attribute__((noinline))
+LLGO2_RT_DEF llgo2_m_state* __llgo2_cur_m(void) {
+    return __llgo2_tls_m_state;
+}
+
 void __llgo2_exitsyscall_slow(void* raw_m) {
     llgo2_m_state* m = (llgo2_m_state*)raw_m;
     if (!m) return;
     if (atomic_exchange_explicit(&m->detached, 0u, memory_order_acq_rel) != 0) {
         atomic_fetch_sub_explicit(&g_detached_m_count, 1, memory_order_relaxed);
     }
+#if LLGO2_HAS_STACKFUL
+    if (atomic_load_explicit(&g_gmp_active, memory_order_acquire) != 0 &&
+        atomic_load_explicit(&m->cur_p, memory_order_acquire) == NULL) {
+#ifndef LLGO2_RT_SINGLE_TU
+        if (llgo2_p_reacquire_from_syscall)
+#endif
+            llgo2_p_reacquire_from_syscall(m);
+    }
+#endif
 }
 
 void __llgo2_rt_init(void) {
@@ -83,6 +115,8 @@ void __llgo2_rt_init(void) {
     atomic_store_explicit(&__llgo2_m_states[0].busy_depth, 0, memory_order_relaxed);
     atomic_store_explicit(&__llgo2_m_states[0].in_use, 1u, memory_order_relaxed);
     __llgo2_m_states[0].gc_stack_hi = llgo2_current_stack_top();
+    __llgo2_m_states[0].is_m0 = 1;
+    atomic_store_explicit(&__llgo2_m_states[0].in_switch, 0u, memory_order_relaxed);
 #if defined(__APPLE__) && LLGO2_HAS_PTHREAD
     __llgo2_m_states[0].mach_thread = mach_thread_self();
 #elif (defined(__linux__) || defined(__FreeBSD__)) && LLGO2_HAS_PTHREAD
@@ -93,15 +127,54 @@ void __llgo2_rt_init(void) {
 #endif
     __llgo2_tls_m_state = &__llgo2_m_states[0];
 #if LLGO2_HAS_PTHREAD
+    int64_t def_procs = __llgo2_num_cpu();
+    if (def_procs < 1) def_procs = 1;
+    if (def_procs > LLGO2_MAX_P) def_procs = LLGO2_MAX_P;
+    g_gomaxprocs = def_procs;
     const char* env = getenv("GOMAXPROCS");
     if (!env || !env[0]) {
         env = getenv("LLGO2_GOMAXPROCS");
     }
     if (env && env[0]) {
         int64_t n = strtoll(env, NULL, 10);
-        if (n >= 1 && n <= 64) {
+        if (n >= 1 && n <= LLGO2_MAX_P) {
             g_gomaxprocs = n;
         }
+    }
+#endif
+#if LLGO2_HAS_STACKFUL
+    for (int32_t i = 0; i < LLGO2_MAX_P; i++) {
+        g_ps[i].id = i;
+        g_ps[i].rng_state = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)(i + 1) * 0xbf58476d1ce4e5b9ULL);
+        atomic_store_explicit(&g_ps[i].status, LLGO2_P_IDLE, memory_order_relaxed);
+        atomic_store_explicit(&g_ps[i].runq_head, 0u, memory_order_relaxed);
+        atomic_store_explicit(&g_ps[i].runq_tail, 0u, memory_order_relaxed);
+        atomic_store_explicit(&g_ps[i].runnext, (llgo2_coro*)NULL, memory_order_relaxed);
+    }
+    atomic_store_explicit(&g_ps[0].status, LLGO2_P_RUNNING, memory_order_relaxed);
+    atomic_store_explicit(&__llgo2_m_states[0].cur_p, &g_ps[0], memory_order_relaxed);
+    __llgo2_m_states[0].old_p = &g_ps[0];
+    atomic_store_explicit(&g_idle_p_count, (int32_t)(g_gomaxprocs - 1), memory_order_relaxed);
+
+    uintptr_t mhi = __llgo2_m_states[0].gc_stack_hi;
+    g_main_coro.stack_hi = mhi;
+    g_main_coro.stack_lo = (mhi > (8u * 1024u * 1024u)) ? (mhi - (8u * 1024u * 1024u)) : 0;
+    g_main_coro.is_main = 1;
+    g_main_coro.is_stackful = 1;
+    g_main_coro.gid = 1;
+    atomic_store_explicit(&g_main_coro.g_state, LLGO2_G_RUNNING, memory_order_relaxed);
+    tls_cur_coro = &g_main_coro;
+#endif
+}
+
+void __llgo2_rt_exit_main(void) {
+#if LLGO2_HAS_STACKFUL
+    // If main() resumed and completed on a worker M rather than OS thread 0 (M0),
+    // exit cleanly via exit(0) (flushing stdio/atexit) instead of returning into
+    // M0's dyld start frame on a worker pthread.
+    if (__llgo2_tls_m_state != &__llgo2_m_states[0]) {
+        fflush(NULL);
+        exit(0);
     }
 #endif
 }
@@ -138,8 +211,17 @@ void __llgo2_exit_c(void) {
 
 int64_t __llgo2_set_gomaxprocs(int64_t n) {
     int64_t prev = g_gomaxprocs;
-    if (n >= 1 && n <= 64) {
+    if (n >= 1 && n <= LLGO2_MAX_P) {
         g_gomaxprocs = n;
+#if LLGO2_HAS_STACKFUL
+        int32_t idle = 0;
+        for (int32_t i = 0; i < (int32_t)n; i++) {
+            if (atomic_load_explicit(&g_ps[i].status, memory_order_acquire) == LLGO2_P_IDLE) {
+                idle++;
+            }
+        }
+        atomic_store_explicit(&g_idle_p_count, idle, memory_order_release);
+#endif
     }
     return prev;
 }
@@ -147,7 +229,7 @@ int64_t __llgo2_set_gomaxprocs(int64_t n) {
 int64_t __llgo2_time_ns(void) {
 #if LLGO2_HAS_PTHREAD
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    clock_gettime(LLGO2_CLOCK_MONO, &ts);
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 #else
     return 0;
@@ -181,4 +263,10 @@ int64_t __llgo2_atomic_load64(int64_t* p) {
 
 void* __llgo2_alloc(int64_t size) {
     return __llgo2_alloc_gc(size, 0, 0);
+}
+
+static LLGO2_TLS uint64_t tls_llgo2_rand_state = 0;
+
+uint64_t* __llgo2_tls_rand_state(void) {
+    return &tls_llgo2_rand_state;
 }

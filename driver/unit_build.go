@@ -317,45 +317,80 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		}
 	}
 
-	// Stage M4: Pure-Go stackless coroutine lowering (mir/coro) for any Async/Spawned functions.
-	loweredFuncs, loweredMap, coroAnalysis, err := coro.LowerUnit(unit.Funcs, reader.Pkg, paramTypesBySym, resultTypeBySym, int64(spec.PointerSize))
-	if err != nil {
-		return nil, err
-	}
-	unit.Funcs = loweredFuncs
-	unit.Types = reader.Pkg.Types
+	// Stage M4 / M25: Target-stratified coroutine lowering:
+	//   - Native 64-bit Unix (darwin/linux/freebsd arm64/amd64): M:N stackful goroutines
+	//     (zero $alloc/$resume state machines for MaySuspend functions, zero __llgo2_coro_run_sync).
+	//   - Wasm32 & Embedded MCU (and Windows/32-bit): pure-Go stackless Go-MIR state machines
+	//     (zero Binaryen Asyncify, ultra-tiny Wasm/MCU footprint).
+	useStackful := spec != nil && !spec.IsWasm() && !spec.Embedded &&
+		(spec.GOARCH == "arm64" || spec.GOARCH == "amd64") &&
+		(spec.GOOS == "darwin" || spec.GOOS == "linux" || spec.GOOS == "freebsd")
 
-	// Register prototypes for synthesized $alloc / $resume / $spawn functions.
 	int32Tid := findOrAddInt32(reader.Pkg)
-	unit.Types = reader.Pkg.Types
-	for _, lf := range loweredMap {
-		unit.Decls = append(unit.Decls,
-			backend.FuncDecl{
-				Sym:         lf.AllocName,
-				ParamTypes:  lf.ParamTypes,
-				ResultTypes: []hir.TypeID{lf.Layout.PtrTypeID},
-			},
-			backend.FuncDecl{
-				Sym:         lf.ResumeName,
-				ParamTypes:  []hir.TypeID{lf.Layout.PtrTypeID},
-				ResultTypes: []hir.TypeID{int32Tid},
-			},
-			backend.FuncDecl{
-				Sym:        lf.SpawnName,
-				ParamTypes: lf.ParamTypes,
-			},
-		)
-	}
-	if unit.EntryMain != "" && coroAnalysis.IsAsync(unit.EntryMain) {
-		if lf, ok := loweredMap[unit.EntryMain]; ok {
-			unit.EntryMain = lf.SpawnName
-			unit.EntryMainIsCoro = true
+	var loweredMap map[string]*coro.LoweredFunc
+	var stackfulTramps []*coro.StackfulTrampoline
+	if useStackful {
+		stackfulFuncs, tramps, err := coro.LowerStackfulUnit(unit.Funcs, reader.Pkg, paramTypesBySym, resultTypeBySym, int64(spec.PointerSize))
+		if err != nil {
+			return nil, err
 		}
-	} else if !synthMain && reader.Pkg.Name == "main" {
-		pkgMain := reader.Pkg.Path + ".main"
-		if coroAnalysis.IsAsync(pkgMain) {
-			if _, ok := loweredMap[pkgMain]; ok {
+		stackfulTramps = tramps
+		unit.Funcs = stackfulFuncs
+		unit.Types = reader.Pkg.Types
+		for _, tr := range tramps {
+			unit.Decls = append(unit.Decls,
+				backend.FuncDecl{
+					Sym:        tr.SpawnName,
+					ParamTypes: tr.ParamTypes,
+				},
+				backend.FuncDecl{
+					Sym:         tr.EntryName,
+					ParamTypes:  []hir.TypeID{tr.ArgPtrType},
+					ResultTypes: []hir.TypeID{int32Tid},
+				},
+			)
+		}
+	} else {
+		var coroAnalysis *coro.Analysis
+		var loweredFuncs []*mir.Func
+		var err error
+		loweredFuncs, loweredMap, coroAnalysis, err = coro.LowerUnit(unit.Funcs, reader.Pkg, paramTypesBySym, resultTypeBySym, int64(spec.PointerSize))
+		if err != nil {
+			return nil, err
+		}
+		unit.Funcs = loweredFuncs
+		unit.Types = reader.Pkg.Types
+
+		// Register prototypes for synthesized $alloc / $resume / $spawn functions.
+		for _, lf := range loweredMap {
+			unit.Decls = append(unit.Decls,
+				backend.FuncDecl{
+					Sym:         lf.AllocName,
+					ParamTypes:  lf.ParamTypes,
+					ResultTypes: []hir.TypeID{lf.Layout.PtrTypeID},
+				},
+				backend.FuncDecl{
+					Sym:         lf.ResumeName,
+					ParamTypes:  []hir.TypeID{lf.Layout.PtrTypeID},
+					ResultTypes: []hir.TypeID{int32Tid},
+				},
+				backend.FuncDecl{
+					Sym:        lf.SpawnName,
+					ParamTypes: lf.ParamTypes,
+				},
+			)
+		}
+		if unit.EntryMain != "" && coroAnalysis.IsAsync(unit.EntryMain) {
+			if lf, ok := loweredMap[unit.EntryMain]; ok {
+				unit.EntryMain = lf.SpawnName
 				unit.EntryMainIsCoro = true
+			}
+		} else if !synthMain && reader.Pkg.Name == "main" {
+			pkgMain := reader.Pkg.Path + ".main"
+			if coroAnalysis.IsAsync(pkgMain) {
+				if _, ok := loweredMap[pkgMain]; ok {
+					unit.EntryMainIsCoro = true
+				}
 			}
 		}
 	}
@@ -375,6 +410,9 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		}
 		for _, lf := range loweredMap {
 			roots = append(roots, lf.AllocName, lf.ResumeName, lf.SpawnName)
+		}
+		for _, tr := range stackfulTramps {
+			roots = append(roots, tr.SpawnName, tr.EntryName)
 		}
 		// Preserve C/Wasm exported functions (symbol has no package dot prefix).
 		for _, fn := range unit.Funcs {

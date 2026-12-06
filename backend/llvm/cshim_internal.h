@@ -579,6 +579,8 @@ struct FuncEmitCtx {
     uint32_t coro_unwind_blk = kNoValue;
     llvm::Value* active_c_m_state = nullptr;
     uint32_t bi = 0;
+    llvm::BasicBlock* eh_body_bb = nullptr;
+    llvm::BasicBlock* eh_unwind_bb = nullptr;
 
     uint32_t arg_of(const WireValue& wv, uint16_t idx) const {
         return wf.args[wv.arg_off + idx];
@@ -604,7 +606,9 @@ void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vecto
                     bool has_defer_push, bool has_dyn_defer);
 void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv);
 void emit_coro_sjlj_entry(FuncEmitCtx& fctx, const std::vector<llvm::BasicBlock*>& entryBBs);
-void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_bb);
+void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_bb,
+                               llvm::BasicBlock* eh_body_bb = nullptr,
+                               llvm::BasicBlock* eh_unwind_bb = nullptr);
 
 // Hybrid Yuasa+Dijkstra write-barrier helpers (native GoGC targets only; no-op on Wasm/Embedded).
 void emit_wb_ptr_before(FuncEmitCtx& fctx, llvm::Value* slotPtr, llvm::Value* newVal);

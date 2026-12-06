@@ -192,6 +192,11 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 			break
 		}
 	}
+	// Sink any remaining Block-0 escaping OpHeapAlloc (such as branch-local
+	// variables declared inside cold `if` / error paths) down to the nearest
+	// common dominator of its data uses outside loops so hot fast paths perform
+	// zero allocations.
+	sinkColdHeapAllocs(fn, inLoopBlock)
 	for i := range fn.Values {
 		v := &fn.Values[i]
 		if v.Op == mir.OpHeapAlloc {
@@ -898,6 +903,288 @@ func promoteNonEscapingLoopCellPtrs(
 	return true
 }
 
+// sinkColdHeapAllocs moves escaping Block-0 OpHeapAlloc instructions down to
+// the nearest common dominator of their non-mem data uses whenever that target
+// block is strictly dominated by Block 0 and outside all loops. This eliminates
+// eager entry-block heap allocations for variables only used on cold branches
+// (e.g. error paths, slow paths, `if frame == nil`, `if !handled`).
+func sinkColdHeapAllocs(fn *mir.Func, inLoopBlock []bool) {
+	if len(fn.Blocks) <= 1 || len(fn.Blocks[0].Values) == 0 {
+		return
+	}
+	// Quick check: any Block-0 OpHeapAlloc at all?
+	hasCand := false
+	for _, vid := range fn.Blocks[0].Values {
+		if fn.Values[vid].Op == mir.OpHeapAlloc {
+			hasCand = true
+			break
+		}
+	}
+	if !hasCand {
+		return
+	}
+
+	idom := computeEscIDom(fn)
+	nBlks := len(fn.Blocks)
+	domDepth := make([]int, nBlks)
+	for bi := 1; bi < nBlks; bi++ {
+		if idom[bi] == mir.NoBlock {
+			continue
+		}
+		d := 0
+		cur := mir.BlockID(bi)
+		for cur != 0 && cur != mir.NoBlock && d <= nBlks {
+			cur = idom[cur]
+			d++
+		}
+		domDepth[bi] = d
+	}
+	nca := func(a, b mir.BlockID) mir.BlockID {
+		if a == mir.NoBlock {
+			return b
+		}
+		if b == mir.NoBlock {
+			return a
+		}
+		for a != b {
+			if domDepth[a] > domDepth[b] {
+				a = idom[a]
+			} else if domDepth[b] > domDepth[a] {
+				b = idom[b]
+			} else {
+				a = idom[a]
+				b = idom[b]
+			}
+			if a == mir.NoBlock || b == mir.NoBlock {
+				return 0
+			}
+		}
+		return a
+	}
+
+	// Collect all data uses and pure-mem uses for Block-0 OpHeapAlloc candidates.
+	type useRef struct {
+		blk    mir.BlockID
+		val    mir.ValueID // NoValue for block terminator uses
+		argIdx int         // index into fn.Args (or -1 for TermMem)
+	}
+	isCand := make(map[mir.ValueID]bool)
+	for _, vid := range fn.Blocks[0].Values {
+		v := &fn.Values[vid]
+		if v.Op == mir.OpHeapAlloc && v.ArgLen >= 1 {
+			isCand[vid] = true
+		}
+	}
+	dataUseBlks := make(map[mir.ValueID][]mir.BlockID, len(isCand))
+	pureMemUses := make(map[mir.ValueID][]useRef, len(isCand))
+	hasUnreachableUse := make(map[mir.ValueID]bool)
+
+	for bi := range fn.Blocks {
+		b := &fn.Blocks[bi]
+		reachable := (bi == 0 || idom[bi] != mir.NoBlock)
+		if b.Cond != mir.NoValue && isCand[b.Cond] {
+			if !reachable {
+				hasUnreachableUse[b.Cond] = true
+			} else {
+				dataUseBlks[b.Cond] = append(dataUseBlks[b.Cond], b.ID)
+			}
+		}
+		if b.RetVal != mir.NoValue && isCand[b.RetVal] {
+			if !reachable {
+				hasUnreachableUse[b.RetVal] = true
+			} else {
+				dataUseBlks[b.RetVal] = append(dataUseBlks[b.RetVal], b.ID)
+			}
+		}
+		if b.TermMem != mir.NoValue && isCand[b.TermMem] {
+			pureMemUses[b.TermMem] = append(pureMemUses[b.TermMem], useRef{blk: b.ID, val: mir.NoValue, argIdx: -1})
+		}
+		for _, uid := range b.Values {
+			uv := &fn.Values[uid]
+			args := fn.ValueArgs(uid)
+			if uv.Op == mir.OpPhi {
+				isMemPhi := (uv.Flags & mir.FlagIsMem) != 0
+				for j, a := range args {
+					if !isCand[a] {
+						continue
+					}
+					if isMemPhi {
+						pureMemUses[a] = append(pureMemUses[a], useRef{blk: b.ID, val: uid, argIdx: int(uv.ArgOff) + j})
+					} else if !reachable || j >= len(b.Preds) || (b.Preds[j] != 0 && idom[b.Preds[j]] == mir.NoBlock) {
+						hasUnreachableUse[a] = true
+					} else {
+						dataUseBlks[a] = append(dataUseBlks[a], b.Preds[j])
+					}
+				}
+				continue
+			}
+			memPos := -1
+			if uv.Op.RequiresMem() && len(args) > 0 {
+				memPos = len(args) - 1
+			}
+			for j, a := range args {
+				if !isCand[a] {
+					continue
+				}
+				if j == memPos {
+					// Check if a is ALSO passed as a non-mem data arg of the same op.
+					alsoData := false
+					for k := 0; k < memPos; k++ {
+						if args[k] == a {
+							alsoData = true
+							break
+						}
+					}
+					if !alsoData {
+						pureMemUses[a] = append(pureMemUses[a], useRef{blk: b.ID, val: uid, argIdx: int(uv.ArgOff) + j})
+						continue
+					}
+				}
+				if !reachable {
+					hasUnreachableUse[a] = true
+				} else {
+					dataUseBlks[a] = append(dataUseBlks[a], b.ID)
+				}
+			}
+		}
+	}
+
+	// Process Block-0 values in forward order so chained pure-mem rewrites stay
+	// strictly dominating (each sunk OpHeapAlloc replaces its pure-mem uses with
+	// its own dominating prevMem before any subsequent OpHeapAlloc is checked).
+	b0Vals := fn.Blocks[0].Values
+	kept0 := make([]mir.ValueID, 0, len(b0Vals))
+	for _, vid := range b0Vals {
+		if !isCand[vid] || hasUnreachableUse[vid] {
+			kept0 = append(kept0, vid)
+			continue
+		}
+		dblks := dataUseBlks[vid]
+		if len(dblks) == 0 {
+			kept0 = append(kept0, vid)
+			continue
+		}
+		domBlk := mir.NoBlock
+		for _, ub := range dblks {
+			domBlk = nca(domBlk, ub)
+			if domBlk == 0 {
+				break
+			}
+		}
+		if domBlk == 0 || domBlk == mir.NoBlock || int(domBlk) >= len(inLoopBlock) || inLoopBlock[domBlk] {
+			kept0 = append(kept0, vid)
+			continue
+		}
+
+		v := &fn.Values[vid]
+		prevMem := fn.Args[v.ArgOff+uint32(v.ArgLen-1)]
+		if (fn.Values[prevMem].Flags & mir.FlagIsMem) == 0 {
+			kept0 = append(kept0, vid)
+			continue
+		}
+
+		// Rewire every pure-mem use of vid to prevMem.
+		for _, ur := range pureMemUses[vid] {
+			if ur.argIdx < 0 {
+				fn.Blocks[ur.blk].TermMem = prevMem
+			} else {
+				fn.Args[ur.argIdx] = prevMem
+			}
+		}
+
+		// Find insertion point in domBlk: after all OpPhis, and strictly before
+		// the first value in domBlk that uses vid as data.
+		tb := &fn.Blocks[domBlk]
+		insPos := 0
+		for insPos < len(tb.Values) && fn.Values[tb.Values[insPos]].Op == mir.OpPhi {
+			insPos++
+		}
+		// Pick the nearest dominating Mem token at insPos (either a mem-phi in
+		// domBlk or prevMem from Block 0).
+		memIn := prevMem
+		for k := insPos - 1; k >= 0; k-- {
+			if (fn.Values[tb.Values[k]].Flags & mir.FlagIsMem) != 0 {
+				memIn = tb.Values[k]
+				break
+			}
+		}
+		fn.Args[v.ArgOff+uint32(v.ArgLen-1)] = memIn
+		v.Block = domBlk
+		tb.Values = append(tb.Values, 0)
+		copy(tb.Values[insPos+1:], tb.Values[insPos:])
+		tb.Values[insPos] = vid
+	}
+	fn.Blocks[0].Values = kept0
+}
+
+func computeEscIDom(fn *mir.Func) []mir.BlockID {
+	n := len(fn.Blocks)
+	visited := make([]bool, n)
+	rpo := make([]mir.BlockID, 0, n)
+	var dfs func(mir.BlockID)
+	dfs = func(b mir.BlockID) {
+		visited[b] = true
+		for _, s := range fn.Blocks[b].Succs {
+			if int(s) < n && !visited[s] {
+				dfs(s)
+			}
+		}
+		rpo = append(rpo, b)
+	}
+	dfs(0)
+	for i, j := 0, len(rpo)-1; i < j; i, j = i+1, j-1 {
+		rpo[i], rpo[j] = rpo[j], rpo[i]
+	}
+	rpoNum := make([]int, n)
+	for i := range rpoNum {
+		rpoNum[i] = -1
+	}
+	for i, b := range rpo {
+		rpoNum[b] = i
+	}
+	idom := make([]mir.BlockID, n)
+	for i := range idom {
+		idom[i] = mir.NoBlock
+	}
+	idom[0] = 0
+	intersect := func(b1, b2 mir.BlockID) mir.BlockID {
+		for b1 != b2 {
+			for rpoNum[b1] > rpoNum[b2] {
+				b1 = idom[b1]
+			}
+			for rpoNum[b2] > rpoNum[b1] {
+				b2 = idom[b2]
+			}
+		}
+		return b1
+	}
+	changed := true
+	for changed {
+		changed = false
+		for _, b := range rpo {
+			if b == 0 {
+				continue
+			}
+			newIDom := mir.NoBlock
+			for _, p := range fn.Blocks[b].Preds {
+				if idom[p] == mir.NoBlock {
+					continue
+				}
+				if newIDom == mir.NoBlock {
+					newIDom = p
+				} else {
+					newIDom = intersect(p, newIDom)
+				}
+			}
+			if newIDom != mir.NoBlock && idom[b] != newIDom {
+				idom[b] = newIDom
+				changed = true
+			}
+		}
+	}
+	return idom
+}
+
 // builtinNoEscapeParamMask returns a bitmask (bit k = 1 iff parameter k is
 // guaranteed not to be retained past return) for well-known stdlib/runtime calls.
 func builtinNoEscapeParamMask(sym string) uint64 {
@@ -910,6 +1197,34 @@ func builtinNoEscapeParamMask(sym string) uint64 {
 		"bufio.(*Writer).Write",
 		"bufio.(*Reader).Read":
 		return 1 << 1 // param 1 (p []byte) does not escape
+	case "sync/atomic.StorePointer",
+		"sync/atomic.SwapPointer",
+		"sync/atomic.CompareAndSwapPointer":
+		return 1 << 0
+	case "sync.(*Mutex).Lock", "sync.(*Mutex).Unlock", "sync.(*Mutex).TryLock",
+		"sync.(*RWMutex).RLock", "sync.(*RWMutex).RUnlock",
+		"sync.(*RWMutex).Lock", "sync.(*RWMutex).Unlock",
+		"sync.(*RWMutex).TryLock", "sync.(*RWMutex).TryRLock",
+		"sync.(*WaitGroup).Add", "sync.(*WaitGroup).Done", "sync.(*WaitGroup).Wait",
+		"sync.(*Once).Do", "sync.(*Once).doSlow",
+		"internal/sync.(*Mutex).Lock", "internal/sync.(*Mutex).Unlock",
+		"internal/sync.(*Mutex).TryLock", "internal/sync.(*Mutex).lockSlow", "internal/sync.(*Mutex).unlockSlow",
+		"context.(*cancelCtx).Err",
+		"runtime.sync_runtime_Semacquire", "runtime.sync_runtime_SemacquireMutex",
+		"runtime.sync_runtime_SemacquireRWMutex", "runtime.sync_runtime_SemacquireRWMutexR",
+		"runtime.sync_runtime_Semrelease",
+		"sync/atomic.LoadInt32", "sync/atomic.LoadInt64", "sync/atomic.LoadUint32", "sync/atomic.LoadUint64", "sync/atomic.LoadUintptr", "sync/atomic.LoadPointer",
+		"sync/atomic.StoreInt32", "sync/atomic.StoreInt64", "sync/atomic.StoreUint32", "sync/atomic.StoreUint64", "sync/atomic.StoreUintptr",
+		"sync/atomic.AddInt32", "sync/atomic.AddInt64", "sync/atomic.AddUint32", "sync/atomic.AddUint64", "sync/atomic.AddUintptr",
+		"sync/atomic.SwapInt32", "sync/atomic.SwapInt64", "sync/atomic.SwapUint32", "sync/atomic.SwapUint64", "sync/atomic.SwapUintptr",
+		"sync/atomic.CompareAndSwapInt32", "sync/atomic.CompareAndSwapInt64", "sync/atomic.CompareAndSwapUint32", "sync/atomic.CompareAndSwapUint64", "sync/atomic.CompareAndSwapUintptr",
+		"sync/atomic.(*Bool).Load", "sync/atomic.(*Bool).Store", "sync/atomic.(*Bool).Swap", "sync/atomic.(*Bool).CompareAndSwap",
+		"sync/atomic.(*Int32).Load", "sync/atomic.(*Int32).Store", "sync/atomic.(*Int32).Add", "sync/atomic.(*Int32).Swap", "sync/atomic.(*Int32).CompareAndSwap",
+		"sync/atomic.(*Int64).Load", "sync/atomic.(*Int64).Store", "sync/atomic.(*Int64).Add", "sync/atomic.(*Int64).Swap", "sync/atomic.(*Int64).CompareAndSwap",
+		"sync/atomic.(*Uint32).Load", "sync/atomic.(*Uint32).Store", "sync/atomic.(*Uint32).Add", "sync/atomic.(*Uint32).Swap", "sync/atomic.(*Uint32).CompareAndSwap",
+		"sync/atomic.(*Uint64).Load", "sync/atomic.(*Uint64).Store", "sync/atomic.(*Uint64).Add", "sync/atomic.(*Uint64).Swap", "sync/atomic.(*Uint64).CompareAndSwap",
+		"sync/atomic.(*Uintptr).Load", "sync/atomic.(*Uintptr).Store", "sync/atomic.(*Uintptr).Add", "sync/atomic.(*Uintptr).Swap", "sync/atomic.(*Uintptr).CompareAndSwap":
+		return ^uint64(0)
 	case "bytes.Equal", "bytes.Compare", "bytes.Index", "bytes.IndexByte",
 		"bytes.Contains", "bytes.HasPrefix", "bytes.HasSuffix", "bytes.Count",
 		"strings.Index", "strings.IndexByte", "strings.Contains", "strings.HasPrefix", "strings.HasSuffix",

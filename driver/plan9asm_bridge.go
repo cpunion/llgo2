@@ -84,6 +84,7 @@ func translatePackageAsm(
 	// Extract single-instruction Darwin/Unix libc JMP trampolines (e.g. zsyscall_darwin_arm64.s)
 	// into naked tail-jump wrappers so all argument registers & vararg stack slots stay intact.
 	var trampIR strings.Builder
+	extractedTramps := make(map[string]bool)
 	keep := make([]p9ir.Func, 0, len(file.Funcs))
 	for _, fn := range file.Funcs {
 		resolved := resolve(llgo2TextSymForResolution(fn.Sym))
@@ -92,6 +93,7 @@ func translatePackageAsm(
 		}
 		if remote, ok := isLibcJmpTrampoline(fn, cgoImports); ok {
 			emitNakedTrampoline(&trampIR, spec, resolved, remote)
+			extractedTramps[resolved] = true
 			continue
 		}
 		keep = append(keep, fn)
@@ -130,10 +132,59 @@ func translatePackageAsm(
 	if err != nil {
 		return "", fmt.Errorf("p9ir: %s: translate %s: %w", pkgPath, sfile, err)
 	}
+	if len(extractedTramps) > 0 {
+		ir = stripExtractedTrampolineDecls(ir, extractedTramps)
+	}
 	if trampIR.Len() > 0 {
 		ir += "\n" + trampIR.String()
 	}
 	return ir, nil
+}
+
+// stripExtractedTrampolineDecls removes external global/declare lines that
+// p9ir.Translate emits when DATA relocations reference a libc_*_trampoline
+// function whose naked definition is emitted separately in trampIR.
+func stripExtractedTrampolineDecls(ir string, tramps map[string]bool) string {
+	lines := strings.Split(ir, "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		drop := false
+		if strings.HasPrefix(trimmed, "@") && strings.Contains(trimmed, "external") && strings.Contains(trimmed, "global") {
+			if sym := extractLLVMSymName(trimmed); tramps[sym] {
+				drop = true
+			}
+		} else if strings.HasPrefix(trimmed, "declare ") {
+			if idx := strings.IndexByte(trimmed, '@'); idx >= 0 {
+				if sym := extractLLVMSymName(trimmed[idx:]); tramps[sym] {
+					drop = true
+				}
+			}
+		}
+		if !drop {
+			out = append(out, line)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+func extractLLVMSymName(s string) string {
+	if !strings.HasPrefix(s, "@") {
+		return ""
+	}
+	s = s[1:]
+	if strings.HasPrefix(s, `"`) {
+		end := strings.IndexByte(s[1:], '"')
+		if end >= 0 {
+			return s[1 : 1+end]
+		}
+		return ""
+	}
+	end := strings.IndexAny(s, " =(,\t")
+	if end < 0 {
+		return s
+	}
+	return s[:end]
 }
 
 var (

@@ -38,18 +38,32 @@ func runStripMining(fn *mir.Func, stats *Stats) {
 			if preemptID == mir.NoValue || fn.Values[preemptID].AuxInt > 0 {
 				continue
 			}
+			// Verify header itself contains no calls, channels, or non-pure builtins
+			// (e.g. sync/atomic loads in spin-wait loops `for ready.Load() < n`).
+			if !blockValuesSafeForStripMine(fn, b, true) {
+				continue
+			}
 			// Verify header condition is a simple integer comparison (<, <=, >, >=).
 			if b.Cond == mir.NoValue {
 				continue
 			}
-			condOp := fn.Values[b.Cond].Op
+			condV := &fn.Values[b.Cond]
+			condOp := condV.Op
 			if condOp != mir.OpCmpLt && condOp != mir.OpCmpLeq &&
 				condOp != mir.OpCmpGt && condOp != mir.OpCmpGeq {
 				continue
 			}
-			// Verify call-free loop body (allowing already-stripped inner countable loops).
+			// Verify call-free loop body (allowing already-stripped inner countable loops)
+			// and collect local OpAlloc slots written inside the loop body.
 			bodyBlk := b.Succs[0]
-			if !isSimpleCallFreeLoopBody(fn, b.ID, bodyBlk) {
+			ok, storedAlloc := isSimpleCallFreeLoopBody(fn, b.ID, bodyBlk)
+			if !ok {
+				continue
+			}
+			// Require the header comparison to depend on a local induction variable
+			// (a header OpPhi or an OpLoad from a stack-local OpAlloc mutated in the
+			// loop body) so shared-memory spin loops are never stripped of preemption.
+			if !hasLocalInductionOperand(fn, b.ID, condV, storedAlloc) {
 				continue
 			}
 			fn.Values[preemptID].AuxInt = DefaultStripMineChunk
@@ -62,11 +76,69 @@ func runStripMining(fn *mir.Func, stats *Stats) {
 	}
 }
 
-func isSimpleCallFreeLoopBody(fn *mir.Func, hdr, start mir.BlockID) bool {
+func blockValuesSafeForStripMine(fn *mir.Func, blk *mir.Block, isHeader bool) bool {
+	for _, vid := range blk.Values {
+		v := &fn.Values[vid]
+		switch v.Op {
+		case mir.OpCall, mir.OpForeignCall, mir.OpIfaceInvoke, mir.OpCallClosure,
+			mir.OpGoSpawn, mir.OpCoroSuspend,
+			mir.OpChanSend, mir.OpChanRecv, mir.OpChanTrySend, mir.OpChanTryRecv:
+			return false
+		case mir.OpIntrinsic:
+			// Negative AuxInt denotes pure portable LLVM math/bit intrinsics
+			// (llvm.sqrt, llvm.fabs, llvm.ctpop, etc.). Non-negative AuxInt denotes
+			// llgo.* builtins (including atomics/runtime ops) which must retain
+			// preemption polls.
+			if v.AuxInt >= 0 {
+				return false
+			}
+		case mir.OpPreemptCheck:
+			// In loop body, only allow nested loops whose own header has already
+			// been proven countable & call-free (AuxInt > 0).
+			if !isHeader && v.AuxInt <= 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func hasLocalInductionOperand(fn *mir.Func, hdr mir.BlockID, condV *mir.Value, storedAlloc map[mir.ValueID]bool) bool {
+	for i := uint16(0); i < condV.ArgLen; i++ {
+		arg := fn.Args[condV.ArgOff+uint32(i)]
+		// Unwrap simple integer conversions (e.g. int32 -> int64).
+		for depth := 0; depth < 3 && arg != mir.NoValue && int(arg) < len(fn.Values); depth++ {
+			av := &fn.Values[arg]
+			if av.Op == mir.OpConvert && av.ArgLen > 0 {
+				arg = fn.Args[av.ArgOff]
+				continue
+			}
+			break
+		}
+		if arg == mir.NoValue || int(arg) >= len(fn.Values) {
+			continue
+		}
+		av := &fn.Values[arg]
+		if av.Op == mir.OpPhi && av.Block == hdr {
+			return true
+		}
+		if av.Op == mir.OpLoad && av.ArgLen > 0 {
+			ptr := fn.Args[av.ArgOff]
+			if ptr != mir.NoValue && int(ptr) < len(fn.Values) &&
+				fn.Values[ptr].Op == mir.OpAlloc && storedAlloc[ptr] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isSimpleCallFreeLoopBody(fn *mir.Func, hdr, start mir.BlockID) (bool, map[mir.ValueID]bool) {
 	if start == hdr {
-		return true
+		return false, nil
 	}
 	visited := make(map[mir.BlockID]bool, 16)
+	storedAlloc := make(map[mir.ValueID]bool, 4)
 	queue := []mir.BlockID{start}
 	visited[start] = true
 	reachesHdr := false
@@ -76,21 +148,18 @@ func isSimpleCallFreeLoopBody(fn *mir.Func, hdr, start mir.BlockID) bool {
 		queue = queue[1:]
 		steps++
 		if steps > 32 || int(cur) >= len(fn.Blocks) {
-			return false
+			return false, nil
 		}
 		blk := &fn.Blocks[cur]
+		if !blockValuesSafeForStripMine(fn, blk, false) {
+			return false, nil
+		}
 		for _, vid := range blk.Values {
 			v := &fn.Values[vid]
-			switch v.Op {
-			case mir.OpCall, mir.OpForeignCall, mir.OpIfaceInvoke, mir.OpCallClosure,
-				mir.OpGoSpawn, mir.OpCoroSuspend,
-				mir.OpChanSend, mir.OpChanRecv, mir.OpChanTrySend, mir.OpChanTryRecv:
-				return false
-			case mir.OpPreemptCheck:
-				// Only allow nested loops whose own header has already been proven
-				// countable & call-free (AuxInt > 0).
-				if v.AuxInt <= 0 {
-					return false
+			if v.Op == mir.OpStore && v.ArgLen > 0 {
+				ptr := fn.Args[v.ArgOff]
+				if ptr != mir.NoValue && int(ptr) < len(fn.Values) && fn.Values[ptr].Op == mir.OpAlloc {
+					storedAlloc[ptr] = true
 				}
 			}
 		}
@@ -115,7 +184,7 @@ func isSimpleCallFreeLoopBody(fn *mir.Func, hdr, start mir.BlockID) bool {
 							}
 						}
 						if !innerStripped {
-							return false
+							return false, nil
 						}
 					}
 					continue
@@ -126,8 +195,8 @@ func isSimpleCallFreeLoopBody(fn *mir.Func, hdr, start mir.BlockID) bool {
 		case mir.TermReturn:
 			// Early return from a call-free loop body is still bounded.
 		default:
-			return false
+			return false, nil
 		}
 	}
-	return reachesHdr
+	return reachesHdr, storedAlloc
 }

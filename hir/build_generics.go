@@ -566,6 +566,7 @@ func (b *builder) instantiateGenericFunc(origFn *types2.Func, fd *syntax.FuncDec
 		// Go 1.24+ compiler escape-analysis intrinsic; llgo2 stacks do not move,
 		// so EscapeNonString[T] is a no-op (replaces GOROOT's panic("intrinsic")).
 	} else if fd != nil && fd.Body != nil {
+		fb.mutatedOrAddr = computeMutatedOrAddrVars(b.cp.Info, fd.Body)
 		fb.hasLoopDefer = astHasLoopDefer(fd.Body.List)
 		fb.body.Stmts = fb.lowerStmts(fd.Body.List)
 	}

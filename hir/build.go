@@ -1246,6 +1246,7 @@ func (b *builder) buildFuncBody(fid FuncID, fn *types2.Func, fd *syntax.FuncDecl
 			}
 		}
 	}
+	fb.mutatedOrAddr = computeMutatedOrAddrVars(b.cp.Info, fd.Body)
 	if b.pkg.Path == "crypto/internal/constanttime" && fn.Name() == "boolToUint8" && len(fb.body.Locals) >= 1 {
 		// Go 1.26+ constant-time compiler intrinsic: lower branchlessly to
 		// `zext i1 %b to i8` via ExprConvert (zero secret-dependent branches even at -O0).
@@ -1538,6 +1539,8 @@ type funcBuilder struct {
 	body              *FuncBody
 	locals            map[*types2.Var]int32
 	captured          map[*types2.Var]int32 // If inside a closure, maps captured outer var -> field idx in env struct
+	capturedByVal     map[*types2.Var]bool  // True for read-only captured outer vars stored directly by value in .env
+	mutatedOrAddr     map[*types2.Var]bool  // Enclosing function vars mutated after init or address-taken (nil = conservative)
 	envLocalIdx       int32                 // LocalIdx of env pointer param (when captured != nil)
 	envPtrType        TypeID
 	namedResults      []int32

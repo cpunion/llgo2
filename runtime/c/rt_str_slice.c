@@ -360,6 +360,15 @@ void __llgo2_slice_grow(llgo2_slice* s, int64_t elem_size, int64_t new_len) {
         }
         new_cap = new_len;
     }
+    // Match Go runtime.growslice: round byte allocation up to the allocator's
+    // actual size-class / 8 KiB page granularity so callers like io.ReadAll
+    // receive the full usable capacity instead of repeatedly reallocating within
+    // the same page/size class.
+    uint64_t rounded = (uint64_t)__llgo2_gc_roundupsize((size_t)total);
+    if (rounded > total && rounded <= max_alloc) {
+        total = rounded;
+        new_cap = (int64_t)(total / (uint64_t)elem_size);
+    }
     int64_t ptrdata = (elem_size < (int64_t)sizeof(void*)) ? 0 : (int64_t)total;
     uint64_t bitmap = (elem_size < (int64_t)sizeof(void*)) ? 0 : ~0ULL;
     void* next = __llgo2_alloc_gc((int64_t)total, ptrdata, bitmap);
