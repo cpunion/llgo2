@@ -21,9 +21,10 @@ import (
 )
 
 type compiler struct {
-	Name    string
-	Version string
-	Build   func(ctx context.Context, pkgDir, outBin, cacheDir, homeDir string) error
+	Name        string
+	Version     string
+	PrepareCold func()
+	Build       func(ctx context.Context, pkgDir, outBin, cacheDir, homeDir string) error
 }
 
 type buildMetric struct {
@@ -136,13 +137,13 @@ func main() {
 	var extraRows []suiteRow
 	llgo2Bin := findLLGo2Bin(compilers, absRoot, tmpRoot)
 	if suites["cgo"] {
-		extraRows = append(extraRows, runCGoSuite(absRoot, llgo2Bin, tmpRoot, *runs)...)
+		extraRows = append(extraRows, runCGoSuite(absRoot, llgo2Bin, *marmotRoot, tmpRoot, *runs)...)
 	}
 	if suites["simd"] {
 		extraRows = append(extraRows, runSIMDSuite(absRoot, llgo2Bin, tmpRoot, *runs)...)
 	}
 	if suites["contention"] {
-		extraRows = append(extraRows, runContentionSuite(absRoot, llgo2Bin, tmpRoot, *runs)...)
+		extraRows = append(extraRows, runContentionSuite(absRoot, llgo2Bin, *marmotRoot, tmpRoot, *runs)...)
 	}
 	if suites["gc"] {
 		extraRows = append(extraRows, runGCSuite(compilers, tmpRoot, *runs)...)
@@ -313,15 +314,30 @@ func detectCompilers(llgo2Root, tmpRoot, llgo3220Bin, llgo3220Root, marmotRoot s
 	}
 	if mBin != "" {
 		ver := cmdLine(mBin, "version")
+		mRoot := marmotRoot
+		if mRoot == "" {
+			// Default marmot root is three levels above build/bin/marmot.
+			if realBin, err := filepath.EvalSymlinks(mBin); err == nil {
+				mRoot = filepath.Dir(filepath.Dir(filepath.Dir(realBin)))
+			}
+		}
 		list = append(list, compiler{
 			Name:    "marmot",
 			Version: ver,
+			PrepareCold: func() {
+				// marmot stores its build cache under $MARMOT_ROOT/build/cache
+				// rather than $GOCACHE/$XDG_CACHE_HOME; wipe it before each
+				// cold build so cold timings are apples-to-apples empty-cache.
+				if mRoot != "" {
+					_ = os.RemoveAll(filepath.Join(mRoot, "build", "cache"))
+				}
+			},
 			Build: func(ctx context.Context, pkgDir, outBin, cacheDir, homeDir string) error {
 				cmd := exec.CommandContext(ctx, mBin, "build", "-o", outBin, ".")
 				cmd.Dir = pkgDir
 				env := baseEnv(cacheDir, homeDir)
-				if marmotRoot != "" {
-					env = setEnv(env, "MARMOT_ROOT", marmotRoot)
+				if mRoot != "" {
+					env = setEnv(env, "MARMOT_ROOT", mRoot)
 				}
 				cmd.Env = env
 				if out, err := cmd.CombinedOutput(); err != nil {
@@ -382,6 +398,9 @@ func runBuildBench(c compiler, w workload, tmpRoot string, refOut *string) build
 	defer cancel()
 
 	// Cold build (fresh empty cache)
+	if c.PrepareCold != nil {
+		c.PrepareCold()
+	}
 	t0 := time.Now()
 	if err := c.Build(ctx, pkgDir, outBin, cacheDir, homeDir); err != nil {
 		m.Err = err.Error()

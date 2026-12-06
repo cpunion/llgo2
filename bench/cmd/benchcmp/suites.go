@@ -80,9 +80,29 @@ func runTimedBin(ctx context.Context, bin string, env []string, runs int, refOut
 	return samples[len(samples)/2], nil
 }
 
+func findMarmotBin(marmotRoot string) (string, string) {
+	mBin, _ := exec.LookPath("marmot")
+	if mBin == "" && marmotRoot != "" {
+		cand := filepath.Join(marmotRoot, "build", "bin", "marmot")
+		if _, err := os.Stat(cand); err == nil {
+			mBin = cand
+		}
+	}
+	if mBin == "" {
+		return "", ""
+	}
+	root := marmotRoot
+	if root == "" {
+		if realBin, err := filepath.EvalSymlinks(mBin); err == nil {
+			root = filepath.Dir(filepath.Dir(filepath.Dir(realBin)))
+		}
+	}
+	return mBin, root
+}
+
 // runCGoSuite benchmarks 20,000,000 calls to a noinline C function across:
-// clang -O2 baseline, llgo2 Tier-0 (//llgo:nonblocking), llgo2 Tier-1 (default import "C"), and go CGo.
-func runCGoSuite(llgo2Root, llgo2Bin, tmpRoot string, runs int) []suiteRow {
+// clang -O2 baseline, llgo2 Tier-0 (//llgo:nonblocking), llgo2 -lto, llgo2 Tier-1 (default import "C"), marmot, and go CGo.
+func runCGoSuite(llgo2Root, llgo2Bin, marmotRoot, tmpRoot string, runs int) []suiteRow {
 	const cgoCalls = 20_000_000
 	const cSrc = `#include <stdint.h>
 #include <stdio.h>
@@ -247,6 +267,29 @@ func main() {
 			rows = append(rows, suiteRow{Suite: "cgo", Name: "llgo2-tier1", Label: "**`llgo2` Tier-1 (default `import \"C\"`)**", Err: err.Error()})
 		} else {
 			rows = append(rows, suiteRow{Suite: "cgo", Name: "llgo2-tier1", Label: "**`llgo2` Tier-1 (default `import \"C\"`)**", MedMs: ms})
+		}
+	}
+
+	// 3b. marmot CGo (if installed)
+	if mBin, mRoot := findMarmotBin(marmotRoot); mBin != "" {
+		mDir := filepath.Join(suiteDir, "marmot_cgo")
+		_ = os.MkdirAll(mDir, 0o755)
+		_ = os.WriteFile(filepath.Join(mDir, "go.mod"), []byte("module benchcgo\ngo 1.24\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(mDir, "main.go"), []byte(goCGoSrc), 0o644)
+		mOut := filepath.Join(suiteDir, "bench_marmot_cgo")
+		cmd := exec.CommandContext(ctx, mBin, "build", "-o", mOut, ".")
+		cmd.Dir = mDir
+		mEnv := append([]string(nil), env...)
+		if mRoot != "" {
+			mEnv = setEnv(mEnv, "MARMOT_ROOT", mRoot)
+		}
+		cmd.Env = mEnv
+		if out, err := cmd.CombinedOutput(); err != nil {
+			rows = append(rows, suiteRow{Suite: "cgo", Name: "marmot-cgo", Label: "`marmot` (`import \"C\"`)", Err: trimErr(out)})
+		} else if ms, err := runTimedBin(ctx, mOut, nil, runs, &refOut); err != nil {
+			rows = append(rows, suiteRow{Suite: "cgo", Name: "marmot-cgo", Label: "`marmot` (`import \"C\"`)", Err: err.Error()})
+		} else {
+			rows = append(rows, suiteRow{Suite: "cgo", Name: "marmot-cgo", Label: "`marmot` (`import \"C\"`)", MedMs: ms})
 		}
 	}
 
@@ -501,8 +544,8 @@ func main() {
 }
 
 // runContentionSuite benchmarks high-contention RWMutex + map workload (issue79186-style:
-// 256 goroutines, 51.2M ops, GOMAXPROCS=2) comparing official go vs llgo2 -O2.
-func runContentionSuite(llgo2Root, llgo2Bin, tmpRoot string, runs int) []suiteRow {
+// 256 goroutines, 51.2M ops, GOMAXPROCS=2) comparing official go, marmot, and llgo2 -O2.
+func runContentionSuite(llgo2Root, llgo2Bin, marmotRoot, tmpRoot string, runs int) []suiteRow {
 	const contentionSrc = `package main
 
 import (
@@ -600,6 +643,28 @@ func main() {
 			rows = append(rows, suiteRow{Suite: "contention", Name: "llgo2-O2", Label: "**`llgo2 -O2`**", Err: err.Error()})
 		} else {
 			rows = append(rows, suiteRow{Suite: "contention", Name: "llgo2-O2", Label: "**`llgo2 -O2`**", MedMs: ms})
+		}
+	}
+
+	if mBin, mRoot := findMarmotBin(marmotRoot); mBin != "" {
+		d := filepath.Join(suiteDir, "marmot")
+		_ = os.MkdirAll(d, 0o755)
+		_ = os.WriteFile(filepath.Join(d, "go.mod"), []byte("module benchcont\ngo 1.24\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(d, "main.go"), []byte(contentionSrc), 0o644)
+		bin := filepath.Join(suiteDir, "marmot_bin")
+		cmd := exec.CommandContext(ctx, mBin, "build", "-o", bin, ".")
+		cmd.Dir = d
+		mEnv := append([]string(nil), env...)
+		if mRoot != "" {
+			mEnv = setEnv(mEnv, "MARMOT_ROOT", mRoot)
+		}
+		cmd.Env = mEnv
+		if out, err := cmd.CombinedOutput(); err != nil {
+			rows = append(rows, suiteRow{Suite: "contention", Name: "marmot", Label: "`marmot`", Err: trimErr(out)})
+		} else if ms, err := runTimedBin(ctx, bin, nil, cRuns, &refOut); err != nil {
+			rows = append(rows, suiteRow{Suite: "contention", Name: "marmot", Label: "`marmot`", Err: err.Error()})
+		} else {
+			rows = append(rows, suiteRow{Suite: "contention", Name: "marmot", Label: "`marmot`", MedMs: ms})
 		}
 	}
 
