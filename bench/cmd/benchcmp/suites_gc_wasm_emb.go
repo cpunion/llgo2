@@ -353,7 +353,7 @@ func main() {
 // `tinygo -target=wasi`, `llgo2 -target wasi -O2`, and `llgo2 -target wasi -Oz`.
 func runWasmSuite(llgo2Root, llgo2Bin, tmpRoot string, runs int) []suiteRow {
 	if _, err := exec.LookPath("wasmtime"); err != nil {
-		fmt.Println("## Suite: Wasm32 / WASI (skipped: wasmtime not installed)\n")
+		fmt.Print("## Suite: Wasm32 / WASI (skipped: wasmtime not installed)\n\n")
 		return nil
 	}
 
