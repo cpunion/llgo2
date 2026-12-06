@@ -122,14 +122,15 @@ func main() {
 			testArgs = append(testArgs, fs.Args()[1:]...)
 		}
 		res, err := driver.TestModule(driver.TestModuleRequest{
-			PkgDir:      srcArg,
-			GOROOT:      resolveGOROOT(),
-			Target:      spec,
-			Backend:     be,
-			Opts:        backend.Options{OptLevel: opt, EmitObject: true, DebugInfo: *debugFlag, FloatToUint32Sat: floatToUint32Sat},
-			CacheDir:    cacheDir,
-			RuntimeC:    rtPath,
-			Args:        testArgs,
+			PkgDir:          srcArg,
+			GOROOT:          resolveGOROOT(),
+			Target:          spec,
+			Backend:         be,
+			Opts:            backend.Options{OptLevel: opt, EmitObject: true, EnableLTO: *ltoFlag, DebugInfo: *debugFlag, FloatToUint32Sat: floatToUint32Sat},
+			CacheDir:        cacheDir,
+			RuntimeC:        rtPath,
+			ExtraLibs:       extraLibs,
+			Args:            testArgs,
 			CompileOnly:     testC != nil && *testC,
 			OutputPath:      *outPath,
 			StringOverrides: stringOverrides,

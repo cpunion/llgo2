@@ -22,8 +22,9 @@ type TestModuleRequest struct {
 	Backend     backend.Backend
 	Opts        backend.Options
 	CacheDir    string
-	RuntimeC    string
-	Args        []string
+	RuntimeC        string
+	ExtraLibs       []string
+	Args            []string
 	CompileOnly     bool
 	OutputPath      string
 	StringOverrides map[string]string
@@ -233,6 +234,21 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 	for oldMod, newDir := range modInfo.Replaces {
 		fmt.Fprintf(&goModBuf, "replace %s => %s\n", oldMod, newDir)
 	}
+	for oldMod, rep := range modInfo.ModReplaces {
+		fmt.Fprintf(&goModBuf, "replace %s => %s %s\n", oldMod, rep[0], rep[1])
+	}
+	if len(modInfo.Requires) > 0 {
+		goModBuf.WriteString("\nrequire (\n")
+		reqKeys := make([]string, 0, len(modInfo.Requires))
+		for k := range modInfo.Requires {
+			reqKeys = append(reqKeys, k)
+		}
+		sort.Strings(reqKeys)
+		for _, k := range reqKeys {
+			fmt.Fprintf(&goModBuf, "\t%s %s\n", k, modInfo.Requires[k])
+		}
+		goModBuf.WriteString(")\n")
+	}
 	if err := os.WriteFile(filepath.Join(workDir, "go.mod"), []byte(goModBuf.String()), 0o644); err != nil {
 		return nil, err
 	}
@@ -312,6 +328,7 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 		CacheDir:   req.CacheDir,
 		ExtraPkgs:  extraPkgs,
 		RuntimeC:        req.RuntimeC,
+		ExtraLibs:       req.ExtraLibs,
 		OutputPath:      binPath,
 		StringOverrides: req.StringOverrides,
 		FieldTrackSym:   req.FieldTrackSym,

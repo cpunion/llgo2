@@ -1710,6 +1710,8 @@ void emit_module_epilogue(llgo2_session* sess,
         mb.CreateCall(rtGoexitFn);
         if (entry_main_is_coro) {
             mb.CreateCall(ul.getOrDeclareRuntime("__llgo2_sched_run"));
+        } else if (!ul.is_wasm && !ul.is_embedded) {
+            mb.CreateCall(ul.getOrDeclareRuntime("__llgo2_rt_exit_main"));
         }
         mb.CreateRet(llvm::ConstantInt::get(i32Ty, 0));
     }

@@ -769,7 +769,8 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
         tup = builder.CreateInsertValue(tup, ul.coerceValue(builder, nextPos, ul.wordIntTy(), false), {1});
         llvals[vid] = tup;
         return true;
-    } else if ((wv.aux_sym == "__llgo2_coro_spawn" || wv.aux_sym == "__llgo2_coro_run_sync") && n_call_args == 2) {
+    } else if ((wv.aux_sym == "__llgo2_coro_spawn" || wv.aux_sym == "__llgo2_coro_run_sync" ||
+                wv.aux_sym == "__llgo2_g_spawn") && n_call_args == 2) {
         llvm::Value* fv = llvals[fctx.arg_of(wv, 0)];
         llvm::Value* fnPtr = (fv && fv->getType()->isPointerTy())
             ? builder.CreateLoad(ptrTy, fv) : fv;

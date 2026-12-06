@@ -618,6 +618,7 @@ int llgo2_compile_unit(llgo2_session* sess,
             if (avail_ext_syms.count(wf.name)) {
                 llfn->setLinkage(llvm::GlobalValue::AvailableExternallyLinkage);
             } else if (fnName.ends_with("$iface") || fnName.ends_with("$tfn") || fnName.ends_with("$cl") ||
+                fnName.ends_with("$gspawn") || fnName.ends_with("$gentry") ||
                 fnName.contains("$bound") || fnName.contains("[")) {
                 llfn->setLinkage(llvm::GlobalValue::LinkOnceODRLinkage);
             }
@@ -640,17 +641,26 @@ int llgo2_compile_unit(llgo2_session* sess,
             llfn->setUWTableKind(llvm::UWTableKind::Sync);
         }
 
-        // Giant package init() functions (e.g. strconv/unicode constant lookup tables)
-        // or huge setjmp/defer state-machine functions (when using setjmp fallback)
-        // trigger quadratic DAGCombiner/TokenFactor work in LLVM SelectionDAG at -O2;
-        // mark them optnone so SelectionDAG uses FastISel (ms instead of minutes).
+        // Package init() functions run once at startup: large ones (constant tables
+        // in strconv/unicode/x/text/wasmvm) dominate compile time at -O2/-O3 while
+        // their speed does not matter, so mark them optnone+cold at speed opt levels.
+        // For non-init functions (such as bytecode interpreters like runSlotsLoop that
+        // have many small switch blocks), ONLY guard against giant single basic blocks
+        // (>4000 values in one block) which trigger quadratic SelectionDAG TokenFactor.
         bool has_defer_push = false;
         bool has_dyn_defer = false;
         bool has_recover = false;
+        bool has_unsafe_op = false;
         for (const auto& v : wf.values) {
             if (v.op == OpDeferPush) has_defer_push = true;
             if (v.op == OpDeferRun && (v.aux_int == 2 || v.aux_int == 3 || v.aux_int == 4)) has_dyn_defer = true;
             if (v.op == OpRecover) has_recover = true;
+            if (v.op == OpUnsafeAdd || v.op == OpUnsafeSlice || v.op == OpUnsafeData ||
+                v.op == OpUnsafeString || v.op == OpForeignCall ||
+                (v.type < ul.types.size() &&
+                 (ul.types[v.type].kind == TypeUnsafePtr || ul.types[v.type].kind == TypeUintptr))) {
+                has_unsafe_op = true;
+            }
         }
         bool is_defer_fwd_wrapper = use_dwarf_eh && (
             wf.name.find(".defer$") != std::string::npos ||
@@ -663,13 +673,32 @@ int llgo2_compile_unit(llgo2_session* sess,
         } else if (is_defer_fwd_wrapper) {
             llfn->addFnAttr("frame-pointer", "non-leaf");
         }
-        bool is_giant_init = wf.values.size() > 800 && wf.name.size() >= 5 &&
-            wf.name.compare(wf.name.size() - 5, 5, ".init") == 0;
+        auto isPkgInitSym = [](const std::string& name) -> bool {
+            size_t end = name.size();
+            size_t hash = name.rfind('#');
+            if (hash != std::string::npos && hash + 1 < end) {
+                bool allDigits = true;
+                for (size_t k = hash + 1; k < end; k++) {
+                    if (name[k] < '0' || name[k] > '9') { allDigits = false; break; }
+                }
+                if (allDigits) end = hash;
+            }
+            return end > 5 && name.compare(end - 5, 5, ".init") == 0;
+        };
+        size_t max_bb_vals = 0;
+        for (const auto& blk : wf.blocks) {
+            if (blk.values.size() > max_bb_vals) max_bb_vals = blk.values.size();
+        }
+        bool is_speed_opt = opts && (opts->opt_level >= 1 && opts->opt_level <= 3);
+        bool is_large_init = isPkgInitSym(wf.name) && ((is_speed_opt && wf.values.size() > 200) || wf.values.size() > 800);
         bool is_giant_setjmp = !use_dwarf_eh && has_defer_push && wf.values.size() > 500;
-        bool is_giant_fn = wf.values.size() > 3000;
-        if (is_giant_init || is_giant_setjmp || is_giant_fn) {
+        bool is_giant_single_bb = max_bb_vals > 4000;
+        if (is_large_init || is_giant_setjmp || is_giant_single_bb) {
             llfn->addFnAttr(llvm::Attribute::OptimizeNone);
             llfn->addFnAttr(llvm::Attribute::NoInline);
+            if (is_large_init) {
+                llfn->addFnAttr(llvm::Attribute::Cold);
+            }
         }
 
         std::vector<llvm::BasicBlock*> entryBBs(n_blks);
@@ -1540,6 +1569,9 @@ int llgo2_compile_unit(llgo2_session* sess,
                     case OpMapDelete:
                     case OpMapLen:
                     case OpChanMake:
+                    case OpChanSend:
+                    case OpChanRecv:
+                    case OpCoroSuspend:
                     case OpChanTrySend:
                     case OpChanTryRecv:
                     case OpChanClose:
@@ -1964,6 +1996,8 @@ int llgo2_compile_unit(llgo2_session* sess,
                         }
                         auto* gv = ul.getPreemptFlag();
                         auto* flag = builder.CreateLoad(llvm::Type::getInt32Ty(sess->ctx), gv);
+                        flag->setAlignment(llvm::Align(4));
+                        flag->setAtomic(llvm::AtomicOrdering::Monotonic);
                         auto* cmp = builder.CreateICmpNE(flag, llvm::ConstantInt::get(llvm::Type::getInt32Ty(sess->ctx), 0));
                         auto* yieldBB = llvm::BasicBlock::Create(sess->ctx, "preempt.yield", llfn);
                         auto* contBB = llvm::BasicBlock::Create(sess->ctx, "preempt.cont", llfn);
@@ -2261,7 +2295,106 @@ int llgo2_compile_unit(llgo2_session* sess,
             }
         }
 
-        finalize_dwarf_eh_invokes(llfn, fctx.eh_lpad_bb);
+        finalize_dwarf_eh_invokes(llfn, fctx.eh_lpad_bb, fctx.eh_body_bb, fctx.eh_unwind_bb);
+
+        // Sound Go Type-Based Alias Analysis (scoped alias metadata):
+        // In safe Go (no unsafe.Pointer / uintptr casts), GC pointers (Ptr) and
+        // distinct scalar widths (W64 = i64/f64, W32 = i32/f32, W16 = i16) cannot alias.
+        // i8/i1 (byte/bool) remain omnipotent (no metadata -> MayAlias everything) so
+        // []byte/string/linear-memory punning is 100% preserved.
+        if (opts && opts->opt_level >= 1 && !has_unsafe_op && !llfn->hasFnAttribute(llvm::Attribute::OptimizeNone)) {
+            llvm::StringRef fnName = llfn->getName();
+            bool skipTBAA =
+                fnName.starts_with("runtime.") || fnName.starts_with("reflect.") ||
+                fnName.starts_with("syscall.") || fnName.starts_with("unsafe.") ||
+                fnName.starts_with("internal/") || fnName.starts_with("golang.org/x/sys/") ||
+                fnName.starts_with("encoding/binary.") || fnName.starts_with("math.") ||
+                fnName.starts_with("crypto/") || fnName.starts_with("hash/");
+            if (!skipTBAA) {
+                for (auto& BB : *llfn) {
+                    for (auto& I : BB) {
+                        if (llvm::isa<llvm::IntToPtrInst>(&I) || llvm::isa<llvm::PtrToIntInst>(&I)) {
+                            skipTBAA = true;
+                            break;
+                        }
+                    }
+                    if (skipTBAA) break;
+                }
+            }
+            if (!skipTBAA) {
+                enum GoTBAA : unsigned { kPtr = 0, kW64 = 1, kW32 = 2, kW16 = 3, kNumTBAA = 4 };
+                std::function<bool(llvm::Type*, unsigned&)> classifyTy = [&](llvm::Type* t, unsigned& mask) -> bool {
+                    if (!t) return false;
+                    if (t->isPointerTy()) { mask |= (1u << kPtr); return true; }
+                    if (t->isDoubleTy()) { mask |= (1u << kW64); return true; }
+                    if (t->isFloatTy()) { mask |= (1u << kW32); return true; }
+                    if (auto* it = llvm::dyn_cast<llvm::IntegerType>(t)) {
+                        switch (it->getBitWidth()) {
+                            case 64: mask |= (1u << kW64); return true;
+                            case 32: mask |= (1u << kW32); return true;
+                            case 16: mask |= (1u << kW16); return true;
+                            default: return false; // i8/i1 omnipotent
+                        }
+                    }
+                    if (auto* st = llvm::dyn_cast<llvm::StructType>(t)) {
+                        if (st->isOpaque() || st->getNumElements() == 0) return false;
+                        for (unsigned ei = 0; ei < st->getNumElements(); ei++) {
+                            if (!classifyTy(st->getElementType(ei), mask)) return false;
+                        }
+                        return true;
+                    }
+                    if (auto* at = llvm::dyn_cast<llvm::ArrayType>(t)) {
+                        return classifyTy(at->getElementType(), mask);
+                    }
+                    return false;
+                };
+                llvm::MDBuilder mdb(sess->ctx);
+                llvm::MDNode* domain = mdb.createAnonymousAliasScopeDomain("go.types");
+                llvm::MDNode* scopes[kNumTBAA] = {
+                    mdb.createAnonymousAliasScope(domain, "ptr"),
+                    mdb.createAnonymousAliasScope(domain, "w64"),
+                    mdb.createAnonymousAliasScope(domain, "w32"),
+                    mdb.createAnonymousAliasScope(domain, "w16"),
+                };
+                llvm::MDNode* inList[1u << kNumTBAA] = {};
+                llvm::MDNode* outList[1u << kNumTBAA] = {};
+                auto getLists = [&](unsigned mask, llvm::MDNode*& inMD, llvm::MDNode*& outMD) {
+                    if (!inList[mask]) {
+                        llvm::SmallVector<llvm::Metadata*, kNumTBAA> ins, outs;
+                        for (unsigned c = 0; c < kNumTBAA; c++) {
+                            if (mask & (1u << c)) ins.push_back(scopes[c]);
+                            else outs.push_back(scopes[c]);
+                        }
+                        inList[mask] = llvm::MDNode::get(sess->ctx, ins);
+                        if (!outs.empty()) outList[mask] = llvm::MDNode::get(sess->ctx, outs);
+                    }
+                    inMD = inList[mask];
+                    outMD = outList[mask];
+                };
+                for (auto& BB : *llfn) {
+                    for (auto& I : BB) {
+                        llvm::Type* accessTy = nullptr;
+                        if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+                            if (ld->isVolatile() || ld->isAtomic()) continue;
+                            if (ld->getMetadata(llvm::LLVMContext::MD_alias_scope) || ld->getMetadata(llvm::LLVMContext::MD_noalias)) continue;
+                            accessTy = ld->getType();
+                        } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+                            if (st->isVolatile() || st->isAtomic()) continue;
+                            if (st->getMetadata(llvm::LLVMContext::MD_alias_scope) || st->getMetadata(llvm::LLVMContext::MD_noalias)) continue;
+                            accessTy = st->getValueOperand()->getType();
+                        }
+                        if (!accessTy) continue;
+                        unsigned mask = 0;
+                        if (!classifyTy(accessTy, mask) || mask == 0) continue;
+                        llvm::MDNode* inMD = nullptr;
+                        llvm::MDNode* outMD = nullptr;
+                        getLists(mask, inMD, outMD);
+                        if (inMD) I.setMetadata(llvm::LLVMContext::MD_alias_scope, inMD);
+                        if (outMD) I.setMetadata(llvm::LLVMContext::MD_noalias, outMD);
+                    }
+                }
+            }
+        }
     }
 
 

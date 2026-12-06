@@ -1495,40 +1495,66 @@ func (fb *funcBuilder) lowerFuncLit(fl *syntax.FuncLit, sigTid TypeID, line uint
 		Offset: 0,
 	}
 	capMap := make(map[*types2.Var]int32, len(capVars))
+	capByVal := make(map[*types2.Var]bool)
 	capPtrExprs := make([]Expr, len(capVars))
 
 	for i, cv := range capVars {
 		vTid := fb.b.internType(fb.resolveType(cv.Type()))
 		pTid := fb.b.internPointerTo(vTid)
-		envFields[i+1] = FieldDesc{
-			Name:   fb.b.pkg.Intern(cv.Name()),
-			Type:   pTid,
-			Offset: int64(i+1) * ptrSz,
-		}
 		capMap[cv] = int32(i + 1)
 
+		var byVal bool
 		if lidx, isLocal := fb.locals[cv]; isLocal {
-			// Mark outer local as escaping so its storage cell is heap-allocated!
-			fb.body.Locals[lidx].Escapes = true
-			capPtrExprs[i] = Expr{
-				Kind: ExprAddr,
-				Type: pTid,
-				Args: []Expr{{Kind: ExprLocal, Type: vTid, LocalIdx: lidx, Line: line}},
-				Line: line,
+			vSz := int64(0)
+			if int(vTid) < len(fb.b.pkg.Types) {
+				vSz = fb.b.pkg.Types[vTid].Size
+			}
+			// Capture read-only outer locals (never reassigned, never address-taken,
+			// not named results, <= 128B) directly by value in `.env`, avoiding
+			// eager Block-0 heap cell allocations (matching Go cmd/compile).
+			if fb.mutatedOrAddr != nil && !fb.mutatedOrAddr[cv] && !fb.body.Locals[lidx].IsResult && vSz > 0 && vSz <= 128 {
+				byVal = true
+			}
+			if byVal {
+				capByVal[cv] = true
+				envFields[i+1] = FieldDesc{
+					Name: fb.b.pkg.Intern(cv.Name()),
+					Type: vTid,
+				}
+				capPtrExprs[i] = Expr{Kind: ExprLocal, Type: vTid, LocalIdx: lidx, Line: line}
+			} else {
+				// Mark outer local as escaping so its storage cell is heap-allocated!
+				fb.body.Locals[lidx].Escapes = true
+				envFields[i+1] = FieldDesc{
+					Name: fb.b.pkg.Intern(cv.Name()),
+					Type: pTid,
+				}
+				capPtrExprs[i] = Expr{
+					Kind: ExprAddr,
+					Type: pTid,
+					Args: []Expr{{Kind: ExprLocal, Type: vTid, LocalIdx: lidx, Line: line}},
+					Line: line,
+				}
 			}
 		} else if outerFieldIdx, isOuterCap := fb.captured[cv]; isOuterCap {
 			envLoad := Expr{Kind: ExprLocal, Type: fb.envPtrType, LocalIdx: fb.envLocalIdx, Line: line}
-			capPtrExprs[i] = Expr{Kind: ExprField, Type: pTid, FieldIdx: outerFieldIdx, Args: []Expr{envLoad}, Line: line}
+			if fb.capturedByVal[cv] {
+				capByVal[cv] = true
+				envFields[i+1] = FieldDesc{
+					Name: fb.b.pkg.Intern(cv.Name()),
+					Type: vTid,
+				}
+				capPtrExprs[i] = Expr{Kind: ExprField, Type: vTid, FieldIdx: outerFieldIdx, Args: []Expr{envLoad}, Line: line}
+			} else {
+				envFields[i+1] = FieldDesc{
+					Name: fb.b.pkg.Intern(cv.Name()),
+					Type: pTid,
+				}
+				capPtrExprs[i] = Expr{Kind: ExprField, Type: pTid, FieldIdx: outerFieldIdx, Args: []Expr{envLoad}, Line: line}
+			}
 		}
 	}
-	fb.b.pkg.Types[envStructTid] = TypeDesc{
-		Kind:        TypeStruct,
-		Size:        int64(len(capVars)+1) * ptrSz,
-		Align:       ptrSz,
-		PtrBytes:    int64(len(capVars)+1) * ptrSz,
-		HasPointers: len(capVars) > 0,
-		Fields:      envFields,
-	}
+	fb.b.pkg.Types[envStructTid] = layoutEnvStructDesc(fb.b.pkg, envFields, ptrSz)
 	envPtrTid := fb.b.internPointerTo(envStructTid)
 
 	// 3. Register synthesized closure function `<enclosing>.funcN` (or `<enclosing>.N` if nested).
@@ -1589,10 +1615,12 @@ func (fb *funcBuilder) lowerFuncLit(fl *syntax.FuncLit, sigTid TypeID, line uint
 		typeSubst:      fb.typeSubst,
 		localTypeSubst: fb.localTypeSubst,
 		body:        &FuncBody{Func: fid},
-		locals:      make(map[*types2.Var]int32),
-		captured:    capMap,
-		envLocalIdx: 0,
-		envPtrType:  envPtrTid,
+		locals:         make(map[*types2.Var]int32),
+		captured:       capMap,
+		capturedByVal:  capByVal,
+		mutatedOrAddr:  fb.mutatedOrAddr,
+		envLocalIdx:    0,
+		envPtrType:     envPtrTid,
 	}
 	cfb.body.Locals = append(cfb.body.Locals, LocalVar{
 		Name:    fb.b.pkg.Intern(".env"),
@@ -1634,4 +1662,196 @@ func (fb *funcBuilder) lowerFuncLit(fl *syntax.FuncLit, sigTid TypeID, line uint
 		Args:     capPtrExprs,
 		Line:     line,
 	}
+}
+
+// layoutEnvStructDesc computes exact natural-aligned field offsets, total size,
+// alignment, and GC pointer prefix (PtrBytes/HasPointers) for a closure `.env`
+// struct whose fields may mix pointer cells and read-only by-value captures.
+func layoutEnvStructDesc(pkg *Package, fields []FieldDesc, ptrSz int64) TypeDesc {
+	var off int64
+	maxAlign := ptrSz
+	if maxAlign <= 0 {
+		maxAlign = 8
+	}
+	var ptrEnd int64
+	hasPtrs := false
+	for i := range fields {
+		fSz := ptrSz
+		fAl := ptrSz
+		fHasPtr := false
+		fPtrBytes := int64(0)
+		if tid := fields[i].Type; int(tid) < len(pkg.Types) && tid != 0 {
+			td := pkg.Types[tid]
+			if td.Size > 0 {
+				fSz = td.Size
+			} else if td.Kind == TypeStruct || td.Kind == TypeArray {
+				fSz = 0
+			}
+			if td.Align > 0 {
+				fAl = td.Align
+			} else {
+				fAl = 1
+			}
+			fHasPtr = td.HasPointers
+			fPtrBytes = td.PtrBytes
+		}
+		if fAl <= 0 {
+			fAl = 1
+		}
+		if fAl > maxAlign {
+			maxAlign = fAl
+		}
+		off = (off + fAl - 1) &^ (fAl - 1)
+		fields[i].Offset = off
+		if i > 0 && (fHasPtr || fPtrBytes > 0) {
+			hasPtrs = true
+			pb := fPtrBytes
+			if pb <= 0 {
+				pb = fSz
+			}
+			if off+pb > ptrEnd {
+				ptrEnd = off + pb
+			}
+		}
+		off += fSz
+	}
+	totalSz := (off + maxAlign - 1) &^ (maxAlign - 1)
+	if totalSz < ptrSz {
+		totalSz = ptrSz
+	}
+	return TypeDesc{
+		Kind:        TypeStruct,
+		Size:        totalSz,
+		Align:       maxAlign,
+		PtrBytes:    ptrEnd,
+		HasPointers: hasPtrs,
+		Fields:      fields,
+	}
+}
+
+// computeMutatedOrAddrVars scans a function body AST (including all nested
+// closures) and returns the set of variables that are reassigned after initial
+// definition, address-taken (`&v` or `&v.f` on value types), or used as the
+// non-pointer receiver of a method value/call. Variables NOT in this set are
+// immutable after initialization and safe for closures to capture by value.
+// Returns nil if the function uses `goto` (forcing conservative pointer capture).
+func computeMutatedOrAddrVars(info *types2.Info, root syntax.Node) map[*types2.Var]bool {
+	if info == nil || root == nil {
+		return nil
+	}
+	mutated := make(map[*types2.Var]bool)
+	hasGoto := false
+
+	isIndirectType := func(e syntax.Expr) bool {
+		if tv, ok := info.Types[e]; ok && tv.Type != nil {
+			switch tv.Type.Underlying().(type) {
+			case *types2.Pointer, *types2.Slice, *types2.Map, *types2.Interface:
+				return true
+			}
+		}
+		return false
+	}
+
+	var markBaseVar func(e syntax.Expr)
+	markBaseVar = func(e syntax.Expr) {
+		for e != nil {
+			switch x := e.(type) {
+			case *syntax.ParenExpr:
+				e = x.X
+			case *syntax.SelectorExpr:
+				if isIndirectType(x.X) {
+					return
+				}
+				e = x.X
+			case *syntax.IndexExpr:
+				if isIndirectType(x.X) {
+					return
+				}
+				e = x.X
+			case *syntax.Name:
+				if obj := info.Uses[x]; obj != nil {
+					if v, ok := obj.(*types2.Var); ok {
+						mutated[v] = true
+					}
+				}
+				if obj := info.Defs[x]; obj != nil {
+					if v, ok := obj.(*types2.Var); ok {
+						mutated[v] = true
+					}
+				}
+				return
+			default:
+				return
+			}
+		}
+	}
+
+	unpackLHS := func(e syntax.Expr) []syntax.Expr {
+		if le, ok := e.(*syntax.ListExpr); ok {
+			return le.ElemList
+		}
+		if e == nil {
+			return nil
+		}
+		return []syntax.Expr{e}
+	}
+
+	syntax.Inspect(root, func(n syntax.Node) bool {
+		if n == nil || hasGoto {
+			return false
+		}
+		switch s := n.(type) {
+		case *syntax.BranchStmt:
+			if s.Tok == syntax.Goto {
+				hasGoto = true
+				return false
+			}
+		case *syntax.AssignStmt:
+			for _, le := range unpackLHS(s.Lhs) {
+				if s.Op == syntax.Def {
+					if nm, ok := le.(*syntax.Name); ok {
+						if info.Defs[nm] == nil {
+							if v, ok := info.Uses[nm].(*types2.Var); ok {
+								mutated[v] = true
+							}
+						}
+					} else {
+						markBaseVar(le)
+					}
+				} else {
+					markBaseVar(le)
+				}
+			}
+		case *syntax.RangeClause:
+			if !s.Def {
+				for _, le := range unpackLHS(s.Lhs) {
+					markBaseVar(le)
+				}
+			}
+		case *syntax.VarDecl:
+			if s.Values == nil {
+				for _, nm := range s.NameList {
+					if v, ok := info.Defs[nm].(*types2.Var); ok {
+						mutated[v] = true
+					}
+				}
+			}
+		case *syntax.Operation:
+			if s.Op == syntax.And && s.Y == nil {
+				markBaseVar(s.X)
+			}
+		case *syntax.SelectorExpr:
+			if sel := info.Selections[s]; sel != nil && sel.Kind() == types2.MethodVal {
+				if !isIndirectType(s.X) {
+					markBaseVar(s.X)
+				}
+			}
+		}
+		return true
+	})
+
+	if hasGoto {
+		return nil
+	}
+	return mutated
 }

@@ -83,7 +83,7 @@ void* __llgo2_atomic_swap_ptr(void** addr, void* new_val) {
 int64_t __llgo2_nanotime(void) {
 #if LLGO2_HAS_PTHREAD
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    clock_gettime(LLGO2_CLOCK_MONO, &ts);
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 #else
     return 0;
@@ -137,6 +137,17 @@ LLGO2_RT_DEF bool sema_try_help_coro(void) {
 static __thread int32_t tls_gosched_depth = 0;
 
 int32_t __llgo2_gosched(void) {
+#if LLGO2_HAS_STACKFUL
+    llgo2_coro* cur = __llgo2_cur_g();
+    if (cur && cur->is_stackful && !cur->is_g0 &&
+        atomic_load_explicit(&g_gmp_active, memory_order_relaxed) != 0) {
+#ifndef LLGO2_RT_SINGLE_TU
+        if (llgo2_g_yield)
+#endif
+            llgo2_g_yield();
+        return 0;
+    }
+#endif
     __llgo2_tls_lq_flush();
 #if LLGO2_HAS_PTHREAD
     if (!g_multi_core && !atomic_load_explicit(&g_bg_workers_started, memory_order_acquire)) {
@@ -171,6 +182,7 @@ typedef struct llgo2_sema_waiter {
     struct llgo2_sema_waiter* next;
     struct llgo2_sema_waiter* prev;
     uint32_t*                 addr;
+    llgo2_coro*               coro;      // Non-NULL when parked via M:N stackful gopark!
     _Atomic uint32_t          wake_word; // 2 = parked, 1 = waking, 3 = waker finished
     uint8_t                   handed_off;
 } llgo2_sema_waiter;
@@ -239,6 +251,7 @@ static void llgo2_sema_acquire_impl(uint32_t* addr, bool lifo, bool lazy_detach)
         w.next = NULL;
         w.prev = NULL;
         w.addr = addr;
+        w.coro = NULL;
         // 3-state wake protocol: 0 = queued, 2 = sleeping in futex,
         // 1 = waker claimed & waking, 3 = waker finished touching w.
         atomic_store_explicit(&w.wake_word, 0u, memory_order_relaxed);
@@ -251,6 +264,19 @@ static void llgo2_sema_acquire_impl(uint32_t* addr, bool lifo, bool lazy_detach)
             llgo2_fast_unlock(&root->mu);
             return;
         }
+#if LLGO2_HAS_STACKFUL
+        llgo2_coro* cur_g = __llgo2_cur_g();
+        bool use_g_park = (cur_g != NULL && cur_g->is_stackful && !cur_g->is_g0 &&
+                           atomic_load_explicit(&g_gmp_active, memory_order_relaxed) != 0);
+#ifndef LLGO2_RT_SINGLE_TU
+        if (use_g_park && !llgo2_gopark_unlock) use_g_park = false;
+#endif
+        if (use_g_park) {
+            w.coro = cur_g;
+        }
+#else
+        bool use_g_park = false;
+#endif
         if (lifo) {
             w.next = root->head;
             if (root->head) root->head->prev = &w;
@@ -262,6 +288,16 @@ static void llgo2_sema_acquire_impl(uint32_t* addr, bool lifo, bool lazy_detach)
             else root->head = &w;
             root->tail = &w;
         }
+#if LLGO2_HAS_STACKFUL
+        if (use_g_park) {
+            // M:N user-space park: zero OS thread blocking, zero futex syscall!
+            llgo2_gopark_unlock(&root->mu, LLGO2_WAIT_SEMACQUIRE);
+            if (w.handed_off || llgo2_can_semacquire(addr)) {
+                return;
+            }
+            continue;
+        }
+#endif
         llgo2_fast_unlock(&root->mu);
 
         // Spin briefly on our stack-private wake_word (disjoint cache line from
@@ -282,9 +318,9 @@ static void llgo2_sema_acquire_impl(uint32_t* addr, bool lifo, bool lazy_detach)
             extern void __llgo2_tls_lq_flush(void);
             __llgo2_tls_lq_flush();
 
-            llgo2_m_state* my_m = __llgo2_tls_m_state;
+            llgo2_m_state* my_m = __llgo2_cur_m();
             if (my_m) {
-                my_m->gc_stack_hi = llgo2_current_stack_top();
+                if (!my_m->gc_stack_hi) my_m->gc_stack_hi = llgo2_current_stack_top();
                 atomic_store_explicit(&my_m->wait_reason, LLGO2_WAIT_SEMACQUIRE, memory_order_release);
                 atomic_store_explicit(&my_m->parked_fp, (uintptr_t)__builtin_frame_address(0), memory_order_release);
             }
@@ -463,7 +499,17 @@ void __llgo2_sema_release_ex(uint32_t* addr, bool handoff) {
     w->prev = NULL;
     atomic_fetch_sub_explicit(&root->nwait, 1, memory_order_release);
     w->handed_off = 1;
+    llgo2_coro* wake_g = w->coro;
     llgo2_fast_unlock(&root->mu);
+#if LLGO2_HAS_STACKFUL
+    if (wake_g != NULL) {
+#ifndef LLGO2_RT_SINGLE_TU
+        if (llgo2_goready)
+#endif
+            llgo2_goready(wake_g);
+        return;
+    }
+#endif
     uint32_t prev = atomic_exchange_explicit(&w->wake_word, 1u, memory_order_acq_rel);
     if (prev == 2u) {
         llgo2_futex_wake(&w->wake_word, 1);
@@ -585,7 +631,7 @@ void __llgo2_realtime_now(int64_t* out_sec, int32_t* out_nsec, int64_t* out_mono
 #if LLGO2_HAS_PTHREAD
     struct timespec rt, mt;
     clock_gettime(CLOCK_REALTIME, &rt);
-    clock_gettime(CLOCK_MONOTONIC, &mt);
+    clock_gettime(LLGO2_CLOCK_MONO, &mt);
     if (out_sec) *out_sec = (int64_t)rt.tv_sec;
     if (out_nsec) *out_nsec = (int32_t)rt.tv_nsec;
     if (out_mono) *out_mono = (int64_t)mt.tv_sec * 1000000000LL + (int64_t)mt.tv_nsec;
@@ -602,15 +648,16 @@ void __llgo2_sleep_ns(int64_t ns) {
     struct timespec req;
     req.tv_sec = ns / 1000000000LL;
     req.tv_nsec = ns % 1000000000LL;
-    llgo2_m_state* my_m = __llgo2_tls_m_state;
+    llgo2_m_state* my_m = __llgo2_cur_m();
     if (my_m) {
-        my_m->gc_stack_hi = llgo2_current_stack_top();
+        if (!my_m->gc_stack_hi) my_m->gc_stack_hi = llgo2_current_stack_top();
         atomic_store_explicit(&my_m->wait_reason, LLGO2_WAIT_SLEEP, memory_order_release);
         atomic_store_explicit(&my_m->parked_fp, (uintptr_t)__builtin_frame_address(0), memory_order_release);
     }
     __llgo2_entersyscall();
     nanosleep(&req, NULL);
     __llgo2_exitsyscall();
+    my_m = __llgo2_cur_m();
     if (my_m) {
         atomic_store_explicit(&my_m->parked_fp, 0u, memory_order_release);
         atomic_store_explicit(&my_m->wait_reason, LLGO2_WAIT_RUNNING, memory_order_release);

@@ -15,6 +15,8 @@ func isLinkOnceODRSym(name string) bool {
 	return strings.HasSuffix(name, "$iface") ||
 		strings.HasSuffix(name, "$tfn") ||
 		strings.HasSuffix(name, "$cl") ||
+		strings.HasSuffix(name, "$gspawn") ||
+		strings.HasSuffix(name, "$gentry") ||
 		strings.Contains(name, "$bound") ||
 		strings.Contains(name, "[")
 }

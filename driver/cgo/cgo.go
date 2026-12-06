@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"go/build/constraint"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -173,6 +174,11 @@ func matchCgoCond(conds []string, goos, goarch string) bool {
 // importing "C", compiles generated C wrappers via driver/native, and returns
 // the resulting Go sources, Plan 9 .s files, .o objects, and linker flags.
 func Process(req Request) (*Result, error) {
+	if req.PkgDir != "" {
+		if abs, err := filepath.Abs(req.PkgDir); err == nil {
+			req.PkgDir = abs
+		}
+	}
 	dirs := ParseDirectives(req.Sources, req.Target)
 
 	var cgoFiles []string
@@ -188,9 +194,25 @@ func Process(req Request) (*Result, error) {
 		return &Result{GoSources: req.Sources}, nil
 	}
 
-	// Expand pkg-config if requested.
-	cflags := append(append([]string(nil), dirs.CPPFLAGS...), dirs.CFLAGS...)
-	ldflags := append([]string(nil), dirs.LDFLAGS...)
+	// Expand ${SRCDIR}, pkg-config, and CGO_CFLAGS/CGO_CPPFLAGS/CGO_LDFLAGS env vars.
+	expandSrc := func(flags []string) []string {
+		out := make([]string, 0, len(flags))
+		for _, fl := range flags {
+			if req.PkgDir != "" && strings.Contains(fl, "${SRCDIR}") {
+				fl = strings.ReplaceAll(fl, "${SRCDIR}", req.PkgDir)
+			}
+			out = append(out, fl)
+		}
+		return out
+	}
+	cflags := append(expandSrc(dirs.CPPFLAGS), expandSrc(dirs.CFLAGS)...)
+	if envCpp := strings.Fields(os.Getenv("CGO_CPPFLAGS")); len(envCpp) > 0 {
+		cflags = append(cflags, envCpp...)
+	}
+	if envC := strings.Fields(os.Getenv("CGO_CFLAGS")); len(envC) > 0 {
+		cflags = append(cflags, envC...)
+	}
+	ldflags := expandSrc(dirs.LDFLAGS)
 	if len(dirs.PkgConfig) > 0 {
 		pcArgs := append([]string{"--cflags"}, dirs.PkgConfig...)
 		if out, err := exec.Command("pkg-config", pcArgs...).Output(); err == nil {
@@ -351,5 +373,142 @@ func Process(req Request) (*Result, error) {
 		}
 		res.ObjFiles = append(res.ObjFiles, obj)
 	}
+
+	// Auto-compile standalone sibling .c / .S files in the same package directory
+	// (matching Go's cgo build rules: filename GOOS/GOARCH suffixes + //go:build tags).
+	if req.PkgDir != "" {
+		pkgEntries, rerr := os.ReadDir(req.PkgDir)
+		if rerr == nil {
+			var siblingC []string
+			for _, e := range pkgEntries {
+				if e.IsDir() {
+					continue
+				}
+				name := e.Name()
+				if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+					continue
+				}
+				ext := filepath.Ext(name)
+				if ext != ".c" && ext != ".S" && ext != ".cc" && ext != ".cpp" && ext != ".cxx" {
+					continue
+				}
+				full := filepath.Join(req.PkgDir, name)
+				if !matchNativeSiblingFile(name, full, req.Target) {
+					continue
+				}
+				siblingC = append(siblingC, full)
+			}
+			sort.Strings(siblingC)
+			for _, cp := range siblingC {
+				obj, _, err := native.CompileUnit(native.CompileRequest{
+					WorkDir:    req.PkgDir,
+					SourcePath: cp,
+					Flags:      cFlags,
+					TargetFP:   targetFP,
+					CacheDir:   req.CacheDir,
+					TempDir:    objDir,
+				})
+				if err != nil {
+					return nil, err
+				}
+				res.ObjFiles = append(res.ObjFiles, obj)
+			}
+		}
+	}
 	return res, nil
+}
+
+func matchNativeSiblingFile(name, fullPath string, spec *target.Spec) bool {
+	goos, goarch := "", ""
+	if spec != nil {
+		goos, goarch = spec.GOOS, spec.GOARCH
+	}
+	base := strings.TrimSuffix(name, filepath.Ext(name))
+	if strings.HasSuffix(base, "_test") {
+		return false
+	}
+	// Check Go's _GOOS, _GOARCH, _GOOS_GOARCH filename suffix conventions.
+	parts := strings.Split(base, "_")
+	if len(parts) >= 2 && goos != "" && goarch != "" {
+		knownOS := map[string]bool{
+			"darwin": true, "linux": true, "windows": true, "freebsd": true,
+			"netbsd": true, "openbsd": true, "dragonfly": true, "solaris": true,
+			"plan9": true, "aix": true, "android": true, "ios": true, "js": true, "wasip1": true,
+		}
+		knownArch := map[string]bool{
+			"amd64": true, "arm64": true, "386": true, "arm": true, "riscv64": true,
+			"ppc64": true, "ppc64le": true, "s390x": true, "mips": true, "mips64": true,
+			"loong64": true, "wasm": true,
+		}
+		last := parts[len(parts)-1]
+		prev := ""
+		if len(parts) >= 3 {
+			prev = parts[len(parts)-2]
+		}
+		if knownArch[last] {
+			if last != goarch {
+				return false
+			}
+			if prev != "" && knownOS[prev] && prev != goos {
+				return false
+			}
+		} else if knownOS[last] {
+			if last != goos {
+				return false
+			}
+		}
+	}
+	// Check optional //go:build or // +build constraints in leading comment lines.
+	data, err := os.ReadFile(fullPath)
+	if err != nil {
+		return true
+	}
+	tags := map[string]bool{"cgo": true, "gc": true, "llgo2": true}
+	if goos != "" {
+		tags[goos] = true
+		if goos == "darwin" || goos == "linux" || goos == "freebsd" {
+			tags["unix"] = true
+		}
+	}
+	if goarch != "" {
+		tags[goarch] = true
+	}
+	if spec != nil {
+		for _, bt := range spec.BuildTags {
+			tags[bt] = true
+		}
+	}
+	var goBuildExpr constraint.Expr
+	var plusBuildExprs []constraint.Expr
+	for _, line := range strings.Split(string(data), "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
+		if strings.HasPrefix(t, "//") {
+			if constraint.IsGoBuild(t) {
+				if ex, err := constraint.Parse(t); err == nil {
+					goBuildExpr = ex
+				}
+			} else if constraint.IsPlusBuild(t) {
+				if ex, err := constraint.Parse(t); err == nil {
+					plusBuildExprs = append(plusBuildExprs, ex)
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(t, "/*") || strings.HasPrefix(t, "*") {
+			continue
+		}
+		break
+	}
+	if goBuildExpr != nil {
+		return goBuildExpr.Eval(func(tag string) bool { return tags[tag] })
+	}
+	for _, ex := range plusBuildExprs {
+		if !ex.Eval(func(tag string) bool { return tags[tag] }) {
+			return false
+		}
+	}
+	return true
 }

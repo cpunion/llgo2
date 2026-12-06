@@ -178,19 +178,19 @@ func (fb *funcBuilder) lowerRangeFunc(rc *syntax.RangeClause, seqSig *types2.Sig
 		Offset: 0,
 	})
 	capMap := make(map[*types2.Var]int32, len(capVars))
+	capByVal := make(map[*types2.Var]bool)
 	capPtrExprs := make([]Expr, 0, len(capVars)+2)
 
 	for i, cv := range capVars {
 		vTid := fb.b.internType(fb.resolveType(cv.Type()))
 		pTid := fb.b.internPointerTo(vTid)
-		envFields = append(envFields, FieldDesc{
-			Name:   fb.b.pkg.Intern(cv.Name()),
-			Type:   pTid,
-			Offset: int64(len(envFields)) * ptrSz,
-		})
 		capMap[cv] = int32(i + 1)
 		if lidx, isLocal := fb.locals[cv]; isLocal {
 			fb.body.Locals[lidx].Escapes = true
+			envFields = append(envFields, FieldDesc{
+				Name: fb.b.pkg.Intern(cv.Name()),
+				Type: pTid,
+			})
 			capPtrExprs = append(capPtrExprs, Expr{
 				Kind: ExprAddr,
 				Type: pTid,
@@ -199,7 +199,20 @@ func (fb *funcBuilder) lowerRangeFunc(rc *syntax.RangeClause, seqSig *types2.Sig
 			})
 		} else if outerFieldIdx, isOuterCap := fb.captured[cv]; isOuterCap {
 			envLoad := Expr{Kind: ExprLocal, Type: fb.envPtrType, LocalIdx: fb.envLocalIdx, Line: line}
-			capPtrExprs = append(capPtrExprs, Expr{Kind: ExprField, Type: pTid, FieldIdx: outerFieldIdx, Args: []Expr{envLoad}, Line: line})
+			if fb.capturedByVal[cv] {
+				capByVal[cv] = true
+				envFields = append(envFields, FieldDesc{
+					Name: fb.b.pkg.Intern(cv.Name()),
+					Type: vTid,
+				})
+				capPtrExprs = append(capPtrExprs, Expr{Kind: ExprField, Type: vTid, FieldIdx: outerFieldIdx, Args: []Expr{envLoad}, Line: line})
+			} else {
+				envFields = append(envFields, FieldDesc{
+					Name: fb.b.pkg.Intern(cv.Name()),
+					Type: pTid,
+				})
+				capPtrExprs = append(capPtrExprs, Expr{Kind: ExprField, Type: pTid, FieldIdx: outerFieldIdx, Args: []Expr{envLoad}, Line: line})
+			}
 		}
 	}
 
@@ -393,14 +406,7 @@ func (fb *funcBuilder) lowerRangeFunc(rc *syntax.RangeClause, seqSig *types2.Sig
 		}
 	}
 
-	fb.b.pkg.Types[envStructTid] = TypeDesc{
-		Kind:        TypeStruct,
-		Size:        int64(len(envFields)) * ptrSz,
-		Align:       ptrSz,
-		PtrBytes:    int64(len(envFields)) * ptrSz,
-		HasPointers: len(envFields) > 0,
-		Fields:      envFields,
-	}
+	fb.b.pkg.Types[envStructTid] = layoutEnvStructDesc(fb.b.pkg, envFields, ptrSz)
 	envPtrTid := fb.b.internPointerTo(envStructTid)
 
 	// Synthesize yield function `<pkg>.yield$N(env *Env, p0, ...) bool`.
@@ -436,6 +442,8 @@ func (fb *funcBuilder) lowerRangeFunc(rc *syntax.RangeClause, seqSig *types2.Sig
 		body:           &FuncBody{Func: fid},
 		locals:         make(map[*types2.Var]int32),
 		captured:       capMap,
+		capturedByVal:  capByVal,
+		mutatedOrAddr:  fb.mutatedOrAddr,
 		envLocalIdx:    0,
 		envPtrType:     envPtrTid,
 		rangeFuncDepth: fb.rangeFuncDepth + 1,

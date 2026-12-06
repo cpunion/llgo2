@@ -17,9 +17,9 @@ import (
 )
 
 const (
-	maxCrossPkgInlineCost  = 65
-	maxCrossPkgInlinesUnit = 64
-	maxCrossPkgInlineDepth = 2
+	maxCrossPkgInlineCost  = 96
+	maxCrossPkgInlinesUnit = 512
+	maxCrossPkgInlineDepth = 3
 )
 
 type inlineCandidate struct {
@@ -106,20 +106,18 @@ func buildCrossPkgInlineIndex(
 			if fs.LinkNamespace != directive.LinkGo || fs.BuiltinOp != directive.BuiltinNone {
 				continue
 			}
-			if fs.InlineCost > 2000 {
-				continue
-			}
 			body, err := r.DecodeBody(fs.ID)
 			if err != nil || body == nil {
 				continue
 			}
 			escCands = append(escCands, escCandidate{sym: sym, pkg: r.Pkg, fs: fs, body: body})
 			isEnvClosure := len(fs.ParamNames) > 0 && r.Pkg.Str(fs.ParamNames[0]) == ".env"
-			// Register small safe non-suspending functions as available_externally candidates.
-			// Skip closures, LinkOnceODR generic instantiations ("[") and synthetic wrappers ("$")
-			// since LLVM may drop unreferenced LinkOnceODR definitions in their home .o.
+			// Register small safe non-suspending functions as cross-package inline candidates.
+			// Regular functions use available_externally; generic instantiations ("[") use
+			// linkonce_odr so LLVM can inline them freely and deduplicate if kept out-of-line.
+			// Skip closures and synthetic wrappers ("$").
 			if !isEnvClosure && fs.InlineCost > 0 && fs.InlineCost <= maxCrossPkgInlineCost &&
-				!strings.ContainsAny(sym, "[$") &&
+				!strings.Contains(sym, "$") &&
 				(fs.Flags&(hir.FlagNoInline|hir.FlagMaySuspend)) == 0 &&
 				isSafeCrossPkgInlineBody(r.Pkg, body) {
 				if _, exists := idx.inlineables[sym]; !exists {
@@ -141,15 +139,118 @@ func buildCrossPkgInlineIndex(
 	return idx
 }
 
+func collectHIRDirectCallees(pkg *hir.Package, body *hir.FuncBody) []string {
+	if pkg == nil || body == nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []string
+	var walkExpr func(e *hir.Expr)
+	walkExpr = func(e *hir.Expr) {
+		if e == nil || e.Kind == hir.ExprInvalid {
+			return
+		}
+		switch e.Kind {
+		case hir.ExprCall:
+			if int(e.FuncRef) < len(pkg.Funcs) {
+				if sym := pkg.Str(pkg.Funcs[e.FuncRef].Sym); sym != "" && !seen[sym] {
+					seen[sym] = true
+					out = append(out, sym)
+				}
+			}
+		case hir.ExprExtCall:
+			if e.ExtSym != 0 {
+				if sym := pkg.Str(e.ExtSym); sym != "" && !seen[sym] {
+					seen[sym] = true
+					out = append(out, sym)
+				}
+			}
+		case hir.ExprClosure:
+			if int(e.FuncRef) < len(pkg.Funcs) {
+				if sym := pkg.Str(pkg.Funcs[e.FuncRef].Sym); sym != "" && !seen[sym] {
+					seen[sym] = true
+					out = append(out, sym)
+				}
+			}
+		}
+		for i := range e.Args {
+			walkExpr(&e.Args[i])
+		}
+	}
+	var walkStmts func(stmts []hir.Stmt)
+	walkStmts = func(stmts []hir.Stmt) {
+		for i := range stmts {
+			st := &stmts[i]
+			walkExpr(&st.Target)
+			walkExpr(&st.Expr)
+			walkExpr(&st.Cond)
+			walkStmts(st.Body)
+			walkStmts(st.ElseBody)
+			walkStmts(st.Post)
+		}
+	}
+	walkStmts(body.Stmts)
+	return out
+}
+
+func seedStdlibNoEscapeMasks(m map[string]uint64) {
+	// Well-known stdlib/runtime synchronization & atomic calls that never retain
+	// pointers to their receiver/arguments past return (needed because `runtime`
+	// is excluded from cross-package inline scanning).
+	allParams := []string{
+		"sync.(*Mutex).Lock", "sync.(*Mutex).Unlock", "sync.(*Mutex).TryLock",
+		"sync.(*RWMutex).RLock", "sync.(*RWMutex).RUnlock",
+		"sync.(*RWMutex).Lock", "sync.(*RWMutex).Unlock",
+		"sync.(*RWMutex).TryLock", "sync.(*RWMutex).TryRLock",
+		"sync.(*WaitGroup).Add", "sync.(*WaitGroup).Done", "sync.(*WaitGroup).Wait",
+		"sync.(*Once).Do", "sync.(*Once).doSlow",
+		"internal/sync.(*Mutex).Lock", "internal/sync.(*Mutex).Unlock",
+		"internal/sync.(*Mutex).TryLock", "internal/sync.(*Mutex).lockSlow", "internal/sync.(*Mutex).unlockSlow",
+		"context.(*cancelCtx).Err",
+		"runtime.sync_runtime_Semacquire", "runtime.sync_runtime_SemacquireMutex",
+		"runtime.sync_runtime_SemacquireRWMutex", "runtime.sync_runtime_SemacquireRWMutexR",
+		"runtime.sync_runtime_Semrelease",
+		"sync/atomic.LoadInt32", "sync/atomic.LoadInt64", "sync/atomic.LoadUint32", "sync/atomic.LoadUint64", "sync/atomic.LoadUintptr", "sync/atomic.LoadPointer",
+		"sync/atomic.StoreInt32", "sync/atomic.StoreInt64", "sync/atomic.StoreUint32", "sync/atomic.StoreUint64", "sync/atomic.StoreUintptr",
+		"sync/atomic.AddInt32", "sync/atomic.AddInt64", "sync/atomic.AddUint32", "sync/atomic.AddUint64", "sync/atomic.AddUintptr",
+		"sync/atomic.SwapInt32", "sync/atomic.SwapInt64", "sync/atomic.SwapUint32", "sync/atomic.SwapUint64", "sync/atomic.SwapUintptr",
+		"sync/atomic.CompareAndSwapInt32", "sync/atomic.CompareAndSwapInt64", "sync/atomic.CompareAndSwapUint32", "sync/atomic.CompareAndSwapUint64", "sync/atomic.CompareAndSwapUintptr",
+		"sync/atomic.(*Bool).Load", "sync/atomic.(*Bool).Store", "sync/atomic.(*Bool).Swap", "sync/atomic.(*Bool).CompareAndSwap",
+		"sync/atomic.(*Int32).Load", "sync/atomic.(*Int32).Store", "sync/atomic.(*Int32).Add", "sync/atomic.(*Int32).Swap", "sync/atomic.(*Int32).CompareAndSwap",
+		"sync/atomic.(*Int64).Load", "sync/atomic.(*Int64).Store", "sync/atomic.(*Int64).Add", "sync/atomic.(*Int64).Swap", "sync/atomic.(*Int64).CompareAndSwap",
+		"sync/atomic.(*Uint32).Load", "sync/atomic.(*Uint32).Store", "sync/atomic.(*Uint32).Add", "sync/atomic.(*Uint32).Swap", "sync/atomic.(*Uint32).CompareAndSwap",
+		"sync/atomic.(*Uint64).Load", "sync/atomic.(*Uint64).Store", "sync/atomic.(*Uint64).Add", "sync/atomic.(*Uint64).Swap", "sync/atomic.(*Uint64).CompareAndSwap",
+		"sync/atomic.(*Uintptr).Load", "sync/atomic.(*Uintptr).Store", "sync/atomic.(*Uintptr).Add", "sync/atomic.(*Uintptr).Swap", "sync/atomic.(*Uintptr).CompareAndSwap",
+	}
+	for _, sym := range allParams {
+		if _, exists := m[sym]; !exists {
+			m[sym] = ^uint64(0)
+		}
+	}
+	// Pointer-storing atomics do not retain the address param (param 0), only the stored value (param 1).
+	recvOnly := []string{
+		"sync/atomic.StorePointer", "sync/atomic.SwapPointer", "sync/atomic.CompareAndSwapPointer",
+	}
+	for _, sym := range recvOnly {
+		if _, exists := m[sym]; !exists {
+			m[sym] = 1 << 0
+		}
+	}
+}
+
 func solveEscCandsNoEscape(escCands []escCandidate, out map[string]uint64) {
 	if len(escCands) == 0 {
 		return
 	}
-	optMasks := make(map[string]uint64, len(out)+len(escCands))
+	optMasks := make(map[string]uint64, len(out)+len(escCands)+64)
+	seedStdlibNoEscapeMasks(optMasks)
 	for sym, m := range out {
 		optMasks[sym] = m
 	}
-	for _, ec := range escCands {
+	callers := make(map[string][]int, len(escCands))
+	worklist := make([]int, 0, len(escCands))
+	inWork := make([]bool, len(escCands))
+	for i, ec := range escCands {
 		if _, pinned := out[ec.sym]; pinned {
 			continue
 		}
@@ -164,34 +265,37 @@ func solveEscCandsNoEscape(escCands []escCandidate, out map[string]uint64) {
 			allMask |= uint64(1) << 63
 		}
 		optMasks[ec.sym] = allMask
+		for _, callee := range collectHIRDirectCallees(ec.pkg, ec.body) {
+			callers[callee] = append(callers[callee], i)
+		}
+		worklist = append(worklist, i)
+		inWork[i] = true
 	}
-	converged := false
-	for iter := 0; iter < 32; iter++ {
-		changed := false
-		for _, ec := range escCands {
-			if _, pinned := out[ec.sym]; pinned {
-				continue
-			}
-			cur := optMasks[ec.sym]
-			if cur == 0 {
-				continue
-			}
-			next := cur & computeHIRNoEscapeMask(ec.pkg, ec.fs, ec.body, optMasks)
-			if next != cur {
-				optMasks[ec.sym] = next
-				changed = true
+	// Monotonic greatest-fixed-point worklist: optMasks[sym] only clears bits (1->0),
+	// so every candidate can shrink at most 64 times — guaranteed exact convergence
+	// on arbitrary call-graph depth in O(E) time without ever discarding results.
+	for head := 0; head < len(worklist); head++ {
+		ci := worklist[head]
+		inWork[ci] = false
+		ec := escCands[ci]
+		cur := optMasks[ec.sym]
+		if cur == 0 {
+			continue
+		}
+		next := cur & computeHIRNoEscapeMask(ec.pkg, ec.fs, ec.body, optMasks)
+		if next != cur {
+			optMasks[ec.sym] = next
+			for _, callerIdx := range callers[ec.sym] {
+				if !inWork[callerIdx] && optMasks[escCands[callerIdx].sym] != 0 {
+					inWork[callerIdx] = true
+					worklist = append(worklist, callerIdx)
+				}
 			}
 		}
-		if !changed {
-			converged = true
-			break
-		}
 	}
-	if converged {
-		for _, ec := range escCands {
-			if m := optMasks[ec.sym]; m != 0 {
-				out[ec.sym] |= m
-			}
+	for _, ec := range escCands {
+		if m := optMasks[ec.sym]; m != 0 {
+			out[ec.sym] |= m
 		}
 	}
 }
@@ -227,9 +331,6 @@ func computePackageNoEscapeMasks(reader *hir.Reader, keepFuncs map[hir.FuncID]bo
 			continue
 		}
 		if fs.LinkNamespace != directive.LinkGo || fs.BuiltinOp != directive.BuiltinNone {
-			continue
-		}
-		if fs.InlineCost > 2000 {
 			continue
 		}
 		body, err := reader.DecodeBody(fs.ID)
@@ -283,11 +384,15 @@ func computeHIRNoEscapeMask(pkg *hir.Package, fs *hir.FuncSummary, body *hir.Fun
 	var scanExpr func(e *hir.Expr)
 
 	// markAddrEscaped marks the base object whose address is taken (`&p.f`, `&s[i]`).
+	// Taking the address through a pointer dereference (`&(*p)`), pointer field
+	// (`&p.f`), or slice element (`&s[i]`) escapes the pointed-to target value
+	// (e.g. a captured variable inside `.env`), NOT the `.env` struct pointer itself!
 	markAddrEscaped = func(e *hir.Expr) {
 		if e == nil || e.Kind == hir.ExprInvalid {
 			return
 		}
-		if e.Kind == hir.ExprLocal {
+		switch e.Kind {
+		case hir.ExprLocal:
 			if p, ok := localToParam[e.LocalIdx]; ok {
 				escaped |= uint64(1) << uint(p)
 				if isEnvFunc && p == 0 {
@@ -295,6 +400,22 @@ func computeHIRNoEscapeMask(pkg *hir.Package, fs *hir.FuncSummary, body *hir.Fun
 				}
 			}
 			return
+		case hir.ExprDeref:
+			if len(e.Args) > 0 {
+				markExprEscaped(&e.Args[0])
+			}
+			return
+		case hir.ExprField:
+			if len(e.Args) > 0 && isPtrType(e.Args[0].Type) {
+				markExprEscaped(&e.Args[0])
+				return
+			}
+		case hir.ExprIndex:
+			if len(e.Args) > 0 && int(e.Args[0].Type) < len(pkg.Types) &&
+				pkg.Types[e.Args[0].Type].Kind == hir.TypeSlice {
+				markExprEscaped(&e.Args[0])
+				return
+			}
 		}
 		for i := range e.Args {
 			markAddrEscaped(&e.Args[i])
@@ -699,10 +820,23 @@ func importCrossPkgInlines(
 		return t + base
 	}
 
-	// Collect direct cross-pkg call targets from unit.Funcs (BFS up to depth 2).
+	// Collect direct cross-pkg call targets from unit.Funcs, prioritized by
+	// call-site frequency (desc) and inline cost (asc) so hot loop generic helpers
+	// (e.g. interpreter arithmetic ops) are always inlined first.
 	type workItem struct {
 		sym   string
 		depth int
+		calls int
+		cost  uint16
+	}
+	callCounts := make(map[string]int)
+	for _, fn := range unit.Funcs {
+		for i := range fn.Values {
+			v := &fn.Values[i]
+			if v.Op == mir.OpCall && v.AuxSym != "" {
+				callCounts[v.AuxSym]++
+			}
+		}
 	}
 	var queue []workItem
 	queued := make(map[string]bool)
@@ -724,12 +858,26 @@ func importCrossPkgInlines(
 				continue
 			}
 			queued[sym] = true
-			queue = append(queue, workItem{sym: sym, depth: depth})
+			queue = append(queue, workItem{
+				sym:   sym,
+				depth: depth,
+				calls: callCounts[sym],
+				cost:  cand.fs.InlineCost,
+			})
 		}
 	}
 	for _, fn := range unit.Funcs {
 		enqueueFromFunc(fn, 1)
 	}
+	sort.Slice(queue, func(i, j int) bool {
+		if queue[i].calls != queue[j].calls {
+			return queue[i].calls > queue[j].calls
+		}
+		if queue[i].cost != queue[j].cost {
+			return queue[i].cost < queue[j].cost
+		}
+		return queue[i].sym < queue[j].sym
+	})
 
 	importedCount := 0
 	for len(queue) > 0 && importedCount < maxCrossPkgInlinesUnit {
@@ -808,9 +956,12 @@ func importCrossPkgInlines(
 			shiftedResults[i] = shiftType(rt, off.typeBase)
 		}
 
+		// Generic instantiations ("[") emit with LinkOnceODRLinkage (AvailableExternally=false)
+		// so they remain self-contained if not fully inlined and deduplicate at link time.
+		useAvailExt := !strings.Contains(cand.sym, "[")
 		if di, ok := declIdx[cand.sym]; ok {
 			unit.Decls[di].IsExternal = false
-			unit.Decls[di].AvailableExternally = true
+			unit.Decls[di].AvailableExternally = useAvailExt
 			unit.Decls[di].ParamTypes = shiftedParams
 			unit.Decls[di].ResultTypes = shiftedResults
 		} else {
@@ -821,7 +972,7 @@ func importCrossPkgInlines(
 				ResultTypes:         shiftedResults,
 				LinkNamespace:       cand.fs.LinkNamespace,
 				IsExternal:          false,
-				AvailableExternally: true,
+				AvailableExternally: useAvailExt,
 			}
 			classifyFuncDecl(spec, unit.Types, &fd)
 			declIdx[cand.sym] = len(unit.Decls)

@@ -35,8 +35,8 @@
 #define LLGO2_CHUNK_MIN            (128u * 1024u)           // 128 KiB initial arena chunk
 #define LLGO2_CHUNK_MAX            (2u * 1024u * 1024u)     // 2 MiB steady-state chunk
 #define LLGO2_BATCH_BYTES          (32u * 1024u)            // 32 KiB per-thread flush batch
-#define LLGO2_LARGE_CACHE_MAX_PGS  32u                      // Cache recycled large spans <= 256 KiB
-#define LLGO2_LARGE_CACHE_MAX_BYTES (8u * 1024u * 1024u)    // 8 MiB recycled large-span cache cap
+#define LLGO2_LARGE_CACHE_MAX_PGS  64u                      // Cache recycled large spans <= 512 KiB
+#define LLGO2_LARGE_CACHE_MAX_BYTES (64u * 1024u * 1024u)   // 64 MiB recycled large-span cache cap
 #define LLGO2_WB_BUF_CAP           256u
 #define LLGO2_WBUF_ITEMS           254u                     // 16B * 254 + 16B hdr = 4080B <= 4 KiB
 #define LLGO2_MAX_GC_WORKERS       8
@@ -65,7 +65,7 @@ static bool             g_gc_tables_inited = false;
 static inline uint64_t gc_now_ns(void) {
 #if LLGO2_HAS_PTHREAD
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    clock_gettime(LLGO2_CLOCK_MONO, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 #else
     return 0;
@@ -659,10 +659,8 @@ static void gc_ensure_sigurg_installed(void) {
 
 // --- Span & Chunk Allocation (called under gc_hard_lock) ---
 
-static llgo2_tls_mcache* gc_get_mcache(void) {
-    llgo2_tls_mcache* mc = tls_gc_mcache;
-    if (__builtin_expect(mc != NULL, 1)) return mc;
-    mc = (llgo2_tls_mcache*)gc_mmap_alloc_bytes(sizeof(llgo2_tls_mcache));
+static __attribute__((noinline)) llgo2_tls_mcache* gc_alloc_mcache_slow(void) {
+    llgo2_tls_mcache* mc = (llgo2_tls_mcache*)gc_mmap_alloc_bytes(sizeof(llgo2_tls_mcache));
     if (!mc) {
         fprintf(stderr, "fatal error: out of memory allocating GC mcache\n");
         abort();
@@ -681,6 +679,12 @@ static llgo2_tls_mcache* gc_get_mcache(void) {
     __atomic_store_n(&g_gc_mcaches, mc, __ATOMIC_RELEASE);
     gc_hard_unlock();
     return mc;
+}
+
+static inline llgo2_tls_mcache* gc_get_mcache(void) {
+    llgo2_tls_mcache* mc = tls_gc_mcache;
+    if (__builtin_expect(mc != NULL, 1)) return mc;
+    return gc_alloc_mcache_slow();
 }
 
 static llgo2_gc_span* gc_alloc_raw_small_span_locked(void) {
@@ -788,11 +792,9 @@ static inline void gc_zero_small_slot(void* ptr, size_t es) {
 static inline void gc_record_scan_meta(llgo2_gc_span* s, uint32_t slot, int64_t ptrdata, uint64_t bitmap) {
     if (s->size_class == 0) return; // 8-byte scan slot is always a single pointer
     if (s->scan_bm8) {
-        uint8_t bm8 = 0;
-        for (int w = 0; w < 8 && (int64_t)w * (int64_t)sizeof(void*) < ptrdata; w++) {
-            if ((bitmap >> w) & 1ULL) bm8 |= (uint8_t)(1u << w);
-        }
-        s->scan_bm8[slot] = bm8;
+        uint32_t nw = (uint32_t)((ptrdata + (int64_t)sizeof(void*) - 1) / (int64_t)sizeof(void*));
+        uint8_t mask = (nw >= 8u) ? 0xFFu : (uint8_t)((1u << nw) - 1u);
+        s->scan_bm8[slot] = (uint8_t)(bitmap & (uint64_t)mask);
     } else if (s->scan_slots) {
         s->scan_slots[slot].bitmap = bitmap;
         s->scan_slots[slot].ptrdata = (uint32_t)ptrdata;
@@ -826,8 +828,14 @@ static inline void gc_maybe_trigger_or_pace(int64_t since, int64_t thresh) {
     if (__builtin_expect(pct < 0 || since < thresh, 1)) return;
     if (__builtin_expect(tls_in_mprof != 0, 0)) return;
     if (atomic_load_explicit(&g_gc_in_progress, memory_order_acquire) == 0u) {
-        atomic_store_explicit(&g_gc_alloc_since_gc, 0, memory_order_relaxed);
-        gc_trigger_auto_gc();
+        // Atomic CAS ensures at most one mutator triggers an auto-GC cycle per
+        // threshold crossing, preventing duplicate back-to-back STW cycles.
+        int64_t cur = atomic_load_explicit(&g_gc_alloc_since_gc, memory_order_relaxed);
+        if (cur >= thresh &&
+            atomic_compare_exchange_strong_explicit(&g_gc_alloc_since_gc, &cur, 0,
+                memory_order_acq_rel, memory_order_relaxed)) {
+            gc_trigger_auto_gc();
+        }
     } else if (since >= thresh + (thresh >> 1)) {
         // Light pacing when mutators allocate > 1.5x threshold during an active background cycle.
 #if LLGO2_HAS_PTHREAD
@@ -836,7 +844,7 @@ static inline void gc_maybe_trigger_or_pace(int64_t since, int64_t thresh) {
     }
 }
 
-static inline void gc_flush_mcache_accounting(llgo2_tls_mcache* mc, bool allow_gc) {
+static __attribute__((noinline)) void gc_flush_mcache_accounting(llgo2_tls_mcache* mc, bool allow_gc) {
     uint64_t cnt = atomic_exchange_explicit(&mc->pending_allocs, 0u, memory_order_relaxed);
     uint64_t bytes = atomic_exchange_explicit(&mc->pending_bytes, 0u, memory_order_relaxed);
     mc->since_flush_bytes = 0;
@@ -851,109 +859,140 @@ static inline void gc_flush_mcache_accounting(llgo2_tls_mcache* mc, bool allow_g
     }
 }
 
-void* __llgo2_alloc_gc(int64_t size, int64_t ptrdata, uint64_t bitmap) {
-    if (size == 0) return &__llgo2_zerobase;
-    if (size < 0) size = 1;
-    if (ptrdata > size) ptrdata = size;
-
-    llgo2_tls_mcache* mc = gc_get_mcache();
-
-    uint8_t is_scan = 0;
-    if (ptrdata > 0) {
-        if (ptrdata > 64 * (int64_t)sizeof(void*)) {
-            is_scan = 1;
-        } else if (bitmap != 0ULL) {
-            is_scan = 1;
-        }
+static __attribute__((noinline)) llgo2_gc_span* gc_refill_bin_slow(llgo2_tls_mcache* mc, uint8_t sc, uint8_t is_scan) {
+    uint8_t bin = (uint8_t)(sc * 2u + is_scan);
+    gc_hard_lock();
+    llgo2_gc_span* ns = gc_acquire_span_for_bin_locked(sc, is_scan);
+    if (ns) {
+        mc->active[bin] = ns;
     }
+    gc_hard_unlock();
+    if (!ns) {
+        fprintf(stderr, "fatal error: out of memory allocating span for class %u\n", (unsigned)sc);
+        abort();
+    }
+    return ns;
+}
 
-    // Large object path (> 4096 B): recycled large-span cache (<= 256 KiB) + mmap fallback.
-    if (__builtin_expect((size_t)size > LLGO2_MAX_SMALL, 0)) {
-        int64_t since = atomic_fetch_add_explicit(&g_gc_alloc_since_gc, size, memory_order_relaxed) + size;
-        int64_t thresh = atomic_load_explicit(&g_gc_next_threshold, memory_order_relaxed);
-        gc_maybe_trigger_or_pace(since, thresh);
+static __attribute__((noinline)) void* gc_alloc_large_slow(int64_t size, int64_t ptrdata, uint64_t bitmap, uint8_t is_scan) {
+    int64_t since = atomic_fetch_add_explicit(&g_gc_alloc_since_gc, size, memory_order_relaxed) + size;
+    int64_t thresh = atomic_load_explicit(&g_gc_next_threshold, memory_order_relaxed);
+    gc_maybe_trigger_or_pace(since, thresh);
 
-        llgo2_record_alloc((size_t)size);
-        size_t npages = ((size_t)size + LLGO2_SPAN_SIZE - 1u) >> LLGO2_SPAN_SHIFT;
-        size_t map_bytes = npages << LLGO2_SPAN_SHIFT;
-        llgo2_gc_span* s = NULL;
-        bool from_cache = false;
+    llgo2_record_alloc((size_t)size);
+    size_t npages = ((size_t)size + LLGO2_SPAN_SIZE - 1u) >> LLGO2_SPAN_SHIFT;
+    size_t map_bytes = npages << LLGO2_SPAN_SHIFT;
+    llgo2_gc_span* s = NULL;
+    bool from_cache = false;
 
-        if (npages <= LLGO2_LARGE_CACHE_MAX_PGS) {
-            gc_hard_lock();
-            s = g_gc_large_cache[npages];
-            if (s) {
-                g_gc_large_cache[npages] = s->all_next;
-                s->all_next = NULL;
-                g_gc_large_cache_bytes -= map_bytes;
-                from_cache = true;
-                if (!is_scan) {
-                    // Noscan reused large span: safe to register immediately and zero outside lock.
-                    s->elem_size = (size_t)size;
-                    s->is_scan = 0;
-                    s->is_large = 1;
-                    s->large_ptrdata = 0;
-                    s->large_bitmap = 0;
-                    s->has_mprof = 0;
-                    s->large_marked = atomic_load_explicit(&g_gc_alloc_black, memory_order_acquire) ? 1u : 0u;
-                    gc_spans_push_locked(s);
-                    gc_radix_register_span_locked(s);
-                    gc_hard_unlock();
-                    void* raw = (void*)s->base;
-                    memset(raw, 0, (size_t)size);
-                    gc_mprof_maybe_sample(raw, s, size, ptrdata);
-                    return raw;
-                }
-            }
-            gc_hard_unlock();
-            if (from_cache) {
-                // Scan reused large span: zero BEFORE making visible in radix/span table.
-                void* raw = (void*)s->base;
-                memset(raw, 0, (size_t)size);
+    if (npages <= LLGO2_LARGE_CACHE_MAX_PGS) {
+        gc_hard_lock();
+        s = g_gc_large_cache[npages];
+        if (s) {
+            g_gc_large_cache[npages] = s->all_next;
+            s->all_next = NULL;
+            g_gc_large_cache_bytes -= map_bytes;
+            from_cache = true;
+            if (!is_scan) {
+                // Noscan reused large span: safe to register immediately and zero outside lock.
                 s->elem_size = (size_t)size;
-                s->is_scan = 1;
+                s->is_scan = 0;
                 s->is_large = 1;
-                s->large_ptrdata = ptrdata;
-                s->large_bitmap = bitmap;
+                s->large_ptrdata = 0;
+                s->large_bitmap = 0;
                 s->has_mprof = 0;
-                gc_hard_lock();
                 s->large_marked = atomic_load_explicit(&g_gc_alloc_black, memory_order_acquire) ? 1u : 0u;
                 gc_spans_push_locked(s);
                 gc_radix_register_span_locked(s);
                 gc_hard_unlock();
+                void* raw = (void*)s->base;
+                memset(raw, 0, (size_t)size);
                 gc_mprof_maybe_sample(raw, s, size, ptrdata);
                 return raw;
             }
         }
-
-        void* raw = gc_mmap_alloc_bytes(map_bytes);
-        if (!raw) {
-            fprintf(stderr, "fatal error: out of memory allocating %lld bytes\n", (long long)size);
-            abort();
-        }
-        s = (llgo2_gc_span*)calloc(1, sizeof(llgo2_gc_span));
-        if (!s) {
-            gc_mmap_free_bytes(raw, map_bytes);
-            fprintf(stderr, "fatal error: out of memory allocating large span\n");
-            abort();
-        }
-        s->base = (uintptr_t)raw;
-        s->elem_size = (size_t)size;
-        s->npages = npages;
-        s->n_slots = 1;
-        s->is_scan = is_scan;
-        s->is_large = 1;
-        s->large_ptrdata = is_scan ? ptrdata : 0;
-        s->large_bitmap = is_scan ? bitmap : 0;
-        gc_hard_lock();
-        s->large_marked = atomic_load_explicit(&g_gc_alloc_black, memory_order_acquire) ? 1u : 0u;
-        gc_spans_push_locked(s);
-        gc_radix_register_span_locked(s);
-        atomic_fetch_add_explicit(&g_gc_heap_sys_atomic, (int64_t)map_bytes, memory_order_relaxed);
         gc_hard_unlock();
-        gc_mprof_maybe_sample(raw, s, size, ptrdata);
-        return raw;
+        if (from_cache) {
+            // Scan reused large span: zero BEFORE making visible in radix/span table.
+            void* raw = (void*)s->base;
+            memset(raw, 0, (size_t)size);
+            s->elem_size = (size_t)size;
+            s->is_scan = 1;
+            s->is_large = 1;
+            s->large_ptrdata = ptrdata;
+            s->large_bitmap = bitmap;
+            s->has_mprof = 0;
+            gc_hard_lock();
+            s->large_marked = atomic_load_explicit(&g_gc_alloc_black, memory_order_acquire) ? 1u : 0u;
+            gc_spans_push_locked(s);
+            gc_radix_register_span_locked(s);
+            gc_hard_unlock();
+            gc_mprof_maybe_sample(raw, s, size, ptrdata);
+            return raw;
+        }
     }
+
+    void* raw = gc_mmap_alloc_bytes(map_bytes);
+    if (!raw) {
+        fprintf(stderr, "fatal error: out of memory allocating %lld bytes\n", (long long)size);
+        abort();
+    }
+    s = (llgo2_gc_span*)calloc(1, sizeof(llgo2_gc_span));
+    if (!s) {
+        gc_mmap_free_bytes(raw, map_bytes);
+        fprintf(stderr, "fatal error: out of memory allocating large span\n");
+        abort();
+    }
+    s->base = (uintptr_t)raw;
+    s->elem_size = (size_t)size;
+    s->npages = npages;
+    s->n_slots = 1;
+    s->is_scan = is_scan;
+    s->is_large = 1;
+    s->large_ptrdata = is_scan ? ptrdata : 0;
+    s->large_bitmap = is_scan ? bitmap : 0;
+    gc_hard_lock();
+    s->large_marked = atomic_load_explicit(&g_gc_alloc_black, memory_order_acquire) ? 1u : 0u;
+    gc_spans_push_locked(s);
+    gc_radix_register_span_locked(s);
+    atomic_fetch_add_explicit(&g_gc_heap_sys_atomic, (int64_t)map_bytes, memory_order_relaxed);
+    gc_hard_unlock();
+    gc_mprof_maybe_sample(raw, s, size, ptrdata);
+    return raw;
+}
+
+size_t __llgo2_gc_roundupsize(size_t size) {
+    if (size == 0) return 0;
+    if (size > LLGO2_MAX_SMALL) {
+        return (size + LLGO2_SPAN_SIZE - 1u) & ~(size_t)(LLGO2_SPAN_SIZE - 1u);
+    }
+    if (__builtin_expect(!g_gc_tables_inited, 0)) {
+        gc_hard_lock();
+        gc_init_size_classes_locked();
+        gc_hard_unlock();
+    }
+    return k_class_sizes[gc_size_to_class(size)];
+}
+
+void* __llgo2_alloc_gc(int64_t size, int64_t ptrdata, uint64_t bitmap) {
+    if (__builtin_expect(size == 0, 0)) return &__llgo2_zerobase;
+    if (__builtin_expect(size < 0, 0)) size = 1;
+    if (ptrdata > size) ptrdata = size;
+
+    uint8_t is_scan = 0;
+    if (ptrdata > 0) {
+        if (ptrdata > 64 * (int64_t)sizeof(void*) || bitmap != 0ULL) {
+            is_scan = 1;
+        }
+    }
+
+    // Large object path (> 4096 B): outlined so small-object fast path shrink-wraps
+    // without saving callee-saved registers on the common mcache hit path.
+    if (__builtin_expect((size_t)size > LLGO2_MAX_SMALL, 0)) {
+        return gc_alloc_large_slow(size, ptrdata, bitmap, is_scan);
+    }
+
+    llgo2_tls_mcache* mc = gc_get_mcache();
 
     // Small object path (<= 4096 B): lock-free TLS mcache + batched GC trigger!
     if (__builtin_expect(mc->since_flush_bytes >= (int64_t)LLGO2_BATCH_BYTES, 0)) {
@@ -1023,17 +1062,8 @@ void* __llgo2_alloc_gc(int64_t size, int64_t ptrdata, uint64_t bitmap) {
         atomic_signal_fence(memory_order_release);
         atomic_store_explicit(&mc->in_alloc, 0u, memory_order_relaxed);
 
-        // Refill mcache[bin] under gc_hard_lock so STW cannot interleave.
-        gc_hard_lock();
-        llgo2_gc_span* ns = gc_acquire_span_for_bin_locked(sc, is_scan);
-        if (ns) {
-            mc->active[bin] = ns;
-        }
-        gc_hard_unlock();
-        if (!ns) {
-            fprintf(stderr, "fatal error: out of memory allocating span for %lld bytes\n", (long long)size);
-            abort();
-        }
+        // Refill mcache[bin] under gc_hard_lock (outlined cold helper).
+        (void)gc_refill_bin_slow(mc, sc, is_scan);
     }
 }
 
@@ -1458,10 +1488,10 @@ void __llgo2_gc_wb_ptr(void** slot, void* new_val) {
     if (keep_new && mc->wb_len < LLGO2_WB_BUF_CAP) {
         mc->wb_buf[mc->wb_len++] = new_val;
     }
-    if (mc->wb_len >= LLGO2_WB_BUF_CAP - 2u) need_flush = true;
+    if (__builtin_expect(mc->wb_len >= LLGO2_WB_BUF_CAP - 2u, 0)) need_flush = true;
     atomic_signal_fence(memory_order_release);
     atomic_store_explicit(&mc->in_alloc, 0u, memory_order_relaxed);
-    if (need_flush) gc_wb_flush_mcache(mc);
+    if (__builtin_expect(need_flush, 0)) gc_wb_flush_mcache(mc);
 }
 
 void __llgo2_gc_wb_range(void* base, int64_t bytes) {
@@ -1474,22 +1504,31 @@ void __llgo2_gc_wb_range(void* base, int64_t bytes) {
     if (lo >= hi) return;
 
     llgo2_tls_mcache* mc = NULL;
+    bool in_crit = false;
     for (uintptr_t p = lo; p < hi; p += sizeof(void*)) {
         void* w = NULL;
         memcpy(&w, (const void*)p, sizeof(void*));
         uintptr_t a = (uintptr_t)w;
         if (a < min_a || a >= max_a) continue;
-        if (!mc) mc = gc_get_mcache();
-        bool need_flush = false;
-        atomic_store_explicit(&mc->in_alloc, 1u, memory_order_relaxed);
-        atomic_signal_fence(memory_order_acq_rel);
+        if (!in_crit) {
+            if (!mc) mc = gc_get_mcache();
+            atomic_store_explicit(&mc->in_alloc, 1u, memory_order_relaxed);
+            atomic_signal_fence(memory_order_acq_rel);
+            in_crit = true;
+        }
         if (mc->wb_len < LLGO2_WB_BUF_CAP) {
             mc->wb_buf[mc->wb_len++] = w;
         }
-        if (mc->wb_len >= LLGO2_WB_BUF_CAP - 2u) need_flush = true;
+        if (__builtin_expect(mc->wb_len >= LLGO2_WB_BUF_CAP - 2u, 0)) {
+            atomic_signal_fence(memory_order_release);
+            atomic_store_explicit(&mc->in_alloc, 0u, memory_order_relaxed);
+            in_crit = false;
+            gc_wb_flush_mcache(mc);
+        }
+    }
+    if (in_crit) {
         atomic_signal_fence(memory_order_release);
         atomic_store_explicit(&mc->in_alloc, 0u, memory_order_relaxed);
-        if (need_flush) gc_wb_flush_mcache(mc);
     }
 }
 
@@ -2142,7 +2181,15 @@ static void gc_stw_enter(gc_stw_state* st) {
                 st->n_susp++;
             }
         }
-        bool busy = gc_any_mcache_in_alloc() ||
+        bool any_switch = false;
+        for (int32_t i = 0; i < m_hi && i < LLGO2_MAX_M_STATES; i++) {
+            if (atomic_load_explicit(&__llgo2_m_states[i].in_use, memory_order_acquire) != 0 &&
+                atomic_load_explicit(&__llgo2_m_states[i].in_switch, memory_order_acquire) != 0) {
+                any_switch = true;
+                break;
+            }
+        }
+        bool busy = any_switch || gc_any_mcache_in_alloc() ||
                     (atomic_load_explicit(&g_mprof_ht_mu.state, memory_order_acquire) != 0) ||
                     (atomic_load_explicit(&g_gc_work_mu.state, memory_order_acquire) != 0);
         if (!busy) break;
@@ -2181,7 +2228,15 @@ static void gc_stw_enter(gc_stw_state* st) {
             }
             if (need_retry) break;
         }
-        bool busy = need_retry || gc_any_mcache_in_alloc() ||
+        bool any_switch = false;
+        for (int32_t i = 0; i < m_hi && i < LLGO2_MAX_M_STATES; i++) {
+            if (atomic_load_explicit(&__llgo2_m_states[i].in_use, memory_order_acquire) != 0 &&
+                atomic_load_explicit(&__llgo2_m_states[i].in_switch, memory_order_acquire) != 0) {
+                any_switch = true;
+                break;
+            }
+        }
+        bool busy = need_retry || any_switch || gc_any_mcache_in_alloc() ||
                     (atomic_load_explicit(&g_mprof_ht_mu.state, memory_order_acquire) != 0) ||
                     (atomic_load_explicit(&g_gc_work_mu.state, memory_order_acquire) != 0);
         if (!busy) break;
@@ -2238,7 +2293,8 @@ static void gc_scan_all_roots_stw(gc_mark_ctx* mc, const gc_stw_state* st,
         if (caller_regs) {
             gc_scan_conservative_range(mc, (uintptr_t)caller_regs, (uintptr_t)caller_regs + 16u * sizeof(uintptr_t));
         }
-        uintptr_t stack_hi = llgo2_current_stack_top();
+        llgo2_m_state* cur_m = __llgo2_cur_m();
+        uintptr_t stack_hi = (cur_m && cur_m->gc_stack_hi != 0) ? cur_m->gc_stack_hi : llgo2_current_stack_top();
         if (caller_sp != 0 && stack_hi > caller_sp && (stack_hi - caller_sp) <= (32u * 1024u * 1024u)) {
             gc_scan_conservative_range(mc, caller_sp, stack_hi);
         }
@@ -2306,9 +2362,11 @@ static void gc_scan_all_roots_stw(gc_mark_ctx* mc, const gc_stw_state* st,
     (void)st; (void)caller_is_mutator; (void)caller_regs; (void)caller_sp;
 #endif
 
-    // 2. Exact stackless coroutine frames + saved coroutine defers.
-    extern void __llgo2_coro_gc_mark_tls(void* wl_ptr, void (*mark_fn)(void*, void*));
-    __llgo2_coro_gc_mark_tls(mc, (void (*)(void*, void*))gc_mark_ptr);
+    // 2. Exact stackless coroutine frames + parked/runnable stackful goroutine stacks + saved defers.
+    extern void __llgo2_coro_gc_mark_tls(void* wl_ptr, void (*mark_fn)(void*, void*),
+                                         void (*scan_range_fn)(void*, uintptr_t, uintptr_t));
+    __llgo2_coro_gc_mark_tls(mc, (void (*)(void*, void*))gc_mark_ptr,
+                             (void (*)(void*, uintptr_t, uintptr_t))gc_scan_conservative_range);
     extern void __llgo2_coro_defers_gc_mark(void* wl_ptr, void (*mark_fn)(void*, void*));
     __llgo2_coro_defers_gc_mark(mc, (void (*)(void*, void*))gc_mark_ptr);
 

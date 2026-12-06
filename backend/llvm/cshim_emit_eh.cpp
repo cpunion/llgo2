@@ -21,6 +21,7 @@ void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vecto
     llvm::AllocaInst*& eh_dyn_list = fctx.eh_dyn_list;
     llvm::AllocaInst*& panic_frame_alloca = fctx.panic_frame_alloca;
     llvm::BasicBlock*& eh_lpad_bb = fctx.eh_lpad_bb;
+    uint32_t eh_body_blk = kNoValue;
     uint32_t eh_unwind_blk = kNoValue;
 
     if (has_defer_push && n_blks > 0) {
@@ -30,6 +31,7 @@ void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vecto
                 if (wf.values[vid].op == OpDeferPush) {
                     if (is_resume) coro_has_defer = true;
                     if (wf.blocks[bi].term == TermBranch && wf.blocks[bi].succs.size() >= 2) {
+                        eh_body_blk = wf.blocks[bi].succs[0];
                         eh_unwind_blk = wf.blocks[bi].succs[1];
                         if (is_resume) coro_unwind_blk = eh_unwind_blk;
                     }
@@ -39,6 +41,10 @@ void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vecto
             if (eh_unwind_blk != kNoValue) break;
         }
         if (use_dwarf_eh && eh_unwind_blk != kNoValue && eh_unwind_blk < n_blks) {
+            if (eh_body_blk != kNoValue && eh_body_blk < n_blks) {
+                fctx.eh_body_bb = entryBBs[eh_body_blk];
+            }
+            fctx.eh_unwind_bb = entryBBs[eh_unwind_blk];
             llfn->setPersonalityFn(ul.getOrDeclareRuntime("__llgo2_eh_personality"));
             llfn->addFnAttr("frame-pointer", "all");
             llvm::IRBuilder<> eb(entryBBs[0]);
@@ -272,7 +278,9 @@ void emit_coro_sjlj_entry(FuncEmitCtx& fctx, const std::vector<llvm::BasicBlock*
     }
 }
 
-void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_bb) {
+void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_bb,
+                               llvm::BasicBlock* eh_body_bb,
+                               llvm::BasicBlock* eh_unwind_bb) {
     if (eh_lpad_bb) {
         auto isNoThrowHelper = [](llvm::StringRef name) -> bool {
             return name == "__llgo2_eh_enter_lpad" ||
@@ -288,13 +296,50 @@ void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_b
                    name == "__llgo2_alloc_gc" ||
                    name == "__llgo2_alloc_noscan" ||
                    name == "__llgo2_gc_add_root" ||
+                   name == "__llgo2_gc_wb_ptr" ||
+                   name == "__llgo2_gc_wb_range" ||
+                   name == "__llgo2_gc_wb_memmove" ||
+                   name == "__llgo2_gc_wb_memset" ||
+                   name == "__llgo2_gc_wb_bulk" ||
+                   name == "__llgo2_gc_wb_flush" ||
+                   name == "__llgo2_safepoint_poll" ||
+                   name == "__llgo2_preempt_check" ||
                    name == "__llgo2_str_eq" ||
                    name == "__llgo2_string_cmp" ||
                    name == "__llgo2_yield";
         };
+        // Collect entry-prologue basic blocks strictly before defer.body / defer.unwind
+        // (e.g. parameter heap-box allocations + write-barrier slow paths emitted before
+        // OpDeferPush). Calls in prologueBBs MUST NOT unwind to eh.lpad, both semantically
+        // (no defer is armed yet) and structurally (preserving SSA dominance of every
+        // prologue __llgo2_alloc_gc over eh.lpad and defer.unwind).
+        std::unordered_set<llvm::BasicBlock*> prologueBBs;
+        if (!llfn->empty() && (eh_body_bb || eh_unwind_bb)) {
+            std::vector<llvm::BasicBlock*> work;
+            llvm::BasicBlock* entry = &llfn->getEntryBlock();
+            if (entry != eh_body_bb && entry != eh_unwind_bb && entry != eh_lpad_bb) {
+                prologueBBs.insert(entry);
+                work.push_back(entry);
+            }
+            while (!work.empty()) {
+                llvm::BasicBlock* cur = work.back();
+                work.pop_back();
+                if (auto* term = cur->getTerminator()) {
+                    for (unsigned si = 0; si < term->getNumSuccessors(); si++) {
+                        llvm::BasicBlock* succ = term->getSuccessor(si);
+                        if (!succ || succ == eh_body_bb || succ == eh_unwind_bb || succ == eh_lpad_bb) {
+                            continue;
+                        }
+                        if (prologueBBs.insert(succ).second) {
+                            work.push_back(succ);
+                        }
+                    }
+                }
+            }
+        }
         std::vector<llvm::CallInst*> toConvert;
         for (auto& BB : *llfn) {
-            if (&BB == eh_lpad_bb) continue;
+            if (&BB == eh_lpad_bb || prologueBBs.count(&BB)) continue;
             for (auto& I : BB) {
                 auto* CI = llvm::dyn_cast<llvm::CallInst>(&I);
                 if (!CI || CI->isInlineAsm() || CI->doesNotThrow()) continue;

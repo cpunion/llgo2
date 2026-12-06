@@ -17,8 +17,8 @@ var (
 	randState  chacha8rand.State
 )
 
-//go:linkname rand runtime.rand
-func rand() uint64 {
+//go:noinline
+func randSeedSlow() uint64 {
 	for !rtMutexTryLock(&randLock) {
 		rtProcyield(1)
 	}
@@ -42,7 +42,27 @@ func rand() uint64 {
 		v, _ = randState.Next()
 	}
 	rtMutexUnlock(&randLock)
+	if v == 0 {
+		v = 0x9e3779b97f4a7c15
+	}
 	return v
+}
+
+//go:linkname rand runtime.rand
+func rand() uint64 {
+	sp := rtTLSRandState()
+	s := *sp
+	if s == 0 {
+		s = randSeedSlow()
+	}
+	// Per-thread lock-free SplitMix64 seeded cryptographically via internal/chacha8rand:
+	// zero allocations, zero global lock contention across concurrent workers.
+	s += 0x9e3779b97f4a7c15
+	*sp = s
+	z := s
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+	return z ^ (z >> 31)
 }
 
 //go:linkname runtimeBootstrapRand runtime.bootstrapRand

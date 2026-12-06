@@ -66,13 +66,17 @@ func ParseAndCheck(cfg Config, sources []SourceFile) (*CheckedPackage, error) {
 	lay := layout.NewContext(cfg.Target, fm)
 
 	files := make([]*syntax.File, 0, len(sources))
+	var fileLinks []fileLinkEntry
 	for _, sf := range sources {
-		f, err := parseOne(sf, bag)
+		f, links, err := parseOne(sf, bag)
 		if err != nil && !bag.HasErrors() {
 			bag.Errorf("E0001", diag.Span{File: sf.Name, StartLine: 1, StartCol: 1}, "%v", err)
 		}
 		if f != nil {
 			files = append(files, f)
+		}
+		if len(links) > 0 {
+			fileLinks = append(fileLinks, links...)
 		}
 	}
 	hasHardSyntaxErr := false
@@ -128,7 +132,7 @@ func ParseAndCheck(cfg Config, sources []SourceFile) (*CheckedPackage, error) {
 
 	// Bind pragmas onto checked types2 objects and validate LLGo semantic rules.
 	if pkg != nil {
-		bindAndValidateMeta(pkg, files, info, fm, cfg.Target, bag)
+		bindAndValidateMeta(pkg, files, fileLinks, info, fm, cfg.Target, bag)
 	}
 
 	cp := &CheckedPackage{
@@ -148,9 +152,14 @@ func ParseAndCheck(cfg Config, sources []SourceFile) (*CheckedPackage, error) {
 	return cp, nil
 }
 
+type fileLinkEntry struct {
+	pos  syntax.Pos
+	spec directive.LinkSpec
+}
+
 // parseOne parses a single file with an inline PragmaHandler so every directive
 // comment is parsed strictly ONCE during lexical/syntax scanning.
-func parseOne(sf SourceFile, bag *diag.Bag) (*syntax.File, error) {
+func parseOne(sf SourceFile, bag *diag.Bag) (*syntax.File, []fileLinkEntry, error) {
 	base := syntax.NewFileBase(sf.Name)
 	errh := func(err error) {
 		if se, ok := err.(syntax.Error); ok {
@@ -159,6 +168,7 @@ func parseOne(sf SourceFile, bag *diag.Bag) (*syntax.File, error) {
 		}
 		bag.Errorf("E0002", diag.Span{File: sf.Name}, "%v", err)
 	}
+	var fileLinks []fileLinkEntry
 	pragh := func(pos syntax.Pos, blank bool, text string, old syntax.Pragma) syntax.Pragma {
 		// syntax passes comment text starting with "go:" or full "//..." depending on comment form;
 		// normalize to "//..." for directive.ParseLine.
@@ -176,11 +186,18 @@ func parseOne(sf SourceFile, bag *diag.Bag) (*syntax.File, error) {
 		} else {
 			p = &directive.Pragma{}
 		}
+		prevLinks := len(p.Links)
 		p.Apply(d, err)
+		for i := prevLinks; i < len(p.Links); i++ {
+			if p.Links[i].Local != "" {
+				fileLinks = append(fileLinks, fileLinkEntry{pos: pos, spec: p.Links[i]})
+			}
+		}
 		return p
 	}
 	r := strings.NewReader(sf.Src)
-	return syntax.Parse(base, r, errh, pragh, syntax.CheckBranches)
+	f, err := syntax.Parse(base, r, errh, pragh, syntax.CheckBranches)
+	return f, fileLinks, err
 }
 
 func precollectPragmas(files []*syntax.File, fm *meta.FrontMeta, bag *diag.Bag) {
@@ -224,7 +241,7 @@ func precollectPragmas(files []*syntax.File, fm *meta.FrontMeta, bag *diag.Bag) 
 	}
 }
 
-func bindAndValidateMeta(pkg *types2.Package, files []*syntax.File, info *types2.Info, fm *meta.FrontMeta, spec *target.Spec, bag *diag.Bag) {
+func bindAndValidateMeta(pkg *types2.Package, files []*syntax.File, fileLinks []fileLinkEntry, info *types2.Info, fm *meta.FrontMeta, spec *target.Spec, bag *diag.Bag) {
 	// 1. Inspect package-level LLGoPackage and LLGoFiles constants.
 	if c, ok := pkg.Scope().Lookup("LLGoPackage").(*types2.Const); ok {
 		val := c.Val()
@@ -293,6 +310,9 @@ func bindAndValidateMeta(pkg *types2.Package, files []*syntax.File, info *types2
 					}
 					for i := range p.Links {
 						ls := p.Links[i]
+						if ls.Local != "" && ls.Local != fn.Name() {
+							continue
+						}
 						validateFuncLink(ls, fn, hasBody, fm, spec, d.Pos(), fmeta, bag)
 					}
 				}
@@ -320,6 +340,50 @@ func bindAndValidateMeta(pkg *types2.Package, files []*syntax.File, info *types2
 						validateVarLink(ls, d.Values != nil, pkg.Path(), spec, d.Pos(), vmeta, bag)
 					}
 					fm.VarByObj[v] = vmeta
+				}
+			}
+		}
+	}
+
+	// 3. Bind standalone / file-level `//go:linkname localname target` directives
+	// (e.g. grouped at the bottom of syscall_darwin_libSystem.go with no following decl).
+	if len(fileLinks) > 0 {
+		varHasInit := make(map[*types2.Var]bool)
+		for _, f := range files {
+			for _, decl := range f.DeclList {
+				if vd, ok := decl.(*syntax.VarDecl); ok && vd.Values != nil {
+					for _, name := range vd.NameList {
+						if v, ok := info.Defs[name].(*types2.Var); ok && v != nil {
+							varHasInit[v] = true
+						}
+					}
+				}
+			}
+		}
+		for _, fl := range fileLinks {
+			ls := fl.spec
+			obj := pkg.Scope().Lookup(ls.Local)
+			if obj == nil {
+				continue
+			}
+			switch o := obj.(type) {
+			case *types2.Func:
+				fmeta := fm.FuncByObj[o]
+				if fmeta == nil {
+					fmeta = &meta.FuncMeta{}
+					fm.FuncByObj[o] = fmeta
+				}
+				if fmeta.Link == nil {
+					validateFuncLink(ls, o, fmeta.HasBody, fm, spec, fl.pos, fmeta, bag)
+				}
+			case *types2.Var:
+				vmeta := fm.VarByObj[o]
+				if vmeta == nil {
+					vmeta = &meta.VarMeta{}
+					fm.VarByObj[o] = vmeta
+				}
+				if vmeta.Link == nil {
+					validateVarLink(ls, varHasInit[o], pkg.Path(), spec, fl.pos, vmeta, bag)
 				}
 			}
 		}
@@ -439,7 +503,7 @@ func ParseOnlyReader(name string, r io.Reader) (*syntax.File, *diag.Bag) {
 		bag.Errorf("E0001", diag.Span{File: name}, "%v", err)
 		return nil, bag
 	}
-	f, err := parseOne(SourceFile{Name: name, Src: string(data)}, bag)
+	f, _, err := parseOne(SourceFile{Name: name, Src: string(data)}, bag)
 	if err != nil && !bag.HasErrors() {
 		bag.Errorf("E0001", diag.Span{File: name}, "%v", err)
 	}

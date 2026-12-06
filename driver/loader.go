@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"go/build/constraint"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -27,6 +28,8 @@ type ModuleInfo struct {
 	GoVersion   string // Normalized "go1.xx", e.g. "go1.24"
 	WorkModules []*ModuleInfo
 	Replaces    map[string]string // module path -> local replacement dir
+	Requires    map[string]string // module path -> version (for GOMODCACHE lookup)
+	ModReplaces map[string][2]string // old module path -> {newModPath, newVersion}
 }
 
 // PackageFiles holds the resolved, build-tag-filtered sources for one package.
@@ -121,6 +124,9 @@ func ParseGoMod(dir string) (*ModuleInfo, error) {
 }
 
 func parseGoModFile(dir string) (*ModuleInfo, error) {
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
 	p := filepath.Join(dir, "go.mod")
 	f, err := os.Open(p)
 	if err != nil {
@@ -128,9 +134,16 @@ func parseGoModFile(dir string) (*ModuleInfo, error) {
 	}
 	defer f.Close()
 
-	info := &ModuleInfo{RootDir: dir, GoVersion: "go1.26", Replaces: make(map[string]string)}
+	info := &ModuleInfo{
+		RootDir:     dir,
+		GoVersion:   "go1.26",
+		Replaces:    make(map[string]string),
+		Requires:    make(map[string]string),
+		ModReplaces: make(map[string][2]string),
+	}
 	sc := bufio.NewScanner(f)
 	inReplace := false
+	inRequire := false
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if idx := strings.Index(line, "//"); idx >= 0 {
@@ -144,7 +157,15 @@ func parseGoModFile(dir string) (*ModuleInfo, error) {
 				inReplace = false
 				continue
 			}
-			parseReplaceSpec(dir, line, info.Replaces)
+			parseReplaceSpec(dir, line, info.Replaces, info.ModReplaces)
+			continue
+		}
+		if inRequire {
+			if line == ")" {
+				inRequire = false
+				continue
+			}
+			parseRequireSpec(line, info.Requires)
 			continue
 		}
 		fields := strings.Fields(line)
@@ -154,11 +175,17 @@ func parseGoModFile(dir string) (*ModuleInfo, error) {
 				info.Module = strings.Trim(fields[1], `"`)
 			case "go":
 				info.GoVersion = normalizeGoVer(fields[1])
+			case "require":
+				if fields[1] == "(" {
+					inRequire = true
+				} else {
+					parseRequireSpec(strings.TrimSpace(strings.TrimPrefix(line, "require")), info.Requires)
+				}
 			case "replace":
 				if fields[1] == "(" {
 					inReplace = true
 				} else {
-					parseReplaceSpec(dir, strings.TrimSpace(strings.TrimPrefix(line, "replace")), info.Replaces)
+					parseReplaceSpec(dir, strings.TrimSpace(strings.TrimPrefix(line, "replace")), info.Replaces, info.ModReplaces)
 				}
 			}
 		}
@@ -172,17 +199,40 @@ func parseGoModFile(dir string) (*ModuleInfo, error) {
 	return info, nil
 }
 
-func parseReplaceSpec(baseDir, spec string, replaces map[string]string) {
+func parseRequireSpec(spec string, requires map[string]string) {
+	fields := strings.Fields(spec)
+	if len(fields) < 2 {
+		return
+	}
+	modPath := strings.Trim(fields[0], `"`)
+	ver := strings.Trim(fields[1], `"`)
+	if modPath != "" && ver != "" {
+		requires[modPath] = ver
+	}
+}
+
+func parseReplaceSpec(baseDir, spec string, replaces map[string]string, modReplaces map[string][2]string) {
 	arrow := strings.Index(spec, "=>")
 	if arrow < 0 {
 		return
 	}
 	left := strings.Fields(strings.TrimSpace(spec[:arrow]))
 	right := strings.Fields(strings.TrimSpace(spec[arrow+2:]))
-	if len(left) == 0 || len(right) != 1 {
+	if len(left) == 0 {
 		return
 	}
 	oldMod := strings.Trim(left[0], `"`)
+	if len(right) == 2 && modReplaces != nil {
+		newMod := strings.Trim(right[0], `"`)
+		newVer := strings.Trim(right[1], `"`)
+		if newMod != "" && newVer != "" {
+			modReplaces[oldMod] = [2]string{newMod, newVer}
+		}
+		return
+	}
+	if len(right) != 1 {
+		return
+	}
 	newTarget := strings.Trim(right[0], `"`)
 	if !strings.HasPrefix(newTarget, ".") && !filepath.IsAbs(newTarget) {
 		return
@@ -263,7 +313,7 @@ func loadGoWork(info *ModuleInfo) {
 				inReplace = false
 				continue
 			}
-			parseReplaceSpec(workDir, line, info.Replaces)
+			parseReplaceSpec(workDir, line, info.Replaces, info.ModReplaces)
 			continue
 		}
 		fields := strings.Fields(line)
@@ -279,7 +329,7 @@ func loadGoWork(info *ModuleInfo) {
 				if fields[1] == "(" {
 					inReplace = true
 				} else {
-					parseReplaceSpec(workDir, strings.TrimSpace(strings.TrimPrefix(line, "replace")), info.Replaces)
+					parseReplaceSpec(workDir, strings.TrimSpace(strings.TrimPrefix(line, "replace")), info.Replaces, info.ModReplaces)
 				}
 			}
 		}
@@ -296,7 +346,61 @@ func loadGoWork(info *ModuleInfo) {
 		}
 		seen[wm.Module] = true
 		info.WorkModules = append(info.WorkModules, wm)
+		for k, v := range wm.Requires {
+			if _, ok := info.Requires[k]; !ok {
+				info.Requires[k] = v
+			}
+		}
 	}
+}
+
+var (
+	goModCacheOnce sync.Once
+	goModCacheDir  string
+)
+
+func resolveGoModCache() string {
+	if v := strings.TrimSpace(os.Getenv("GOMODCACHE")); v != "" {
+		return v
+	}
+	goModCacheOnce.Do(func() {
+		if gp := strings.TrimSpace(os.Getenv("GOPATH")); gp != "" {
+			first := filepath.SplitList(gp)[0]
+			if first != "" {
+				cand := filepath.Join(first, "pkg", "mod")
+				if st, err := os.Stat(cand); err == nil && st.IsDir() {
+					goModCacheDir = cand
+					return
+				}
+			}
+		}
+		if out, err := exec.Command("go", "env", "GOMODCACHE").Output(); err == nil {
+			if v := strings.TrimSpace(string(out)); v != "" {
+				goModCacheDir = v
+				return
+			}
+		}
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			goModCacheDir = filepath.Join(home, "go", "pkg", "mod")
+		}
+	})
+	return goModCacheDir
+}
+
+// escapeModCachePath applies Go's module cache case-encoding ('A'..'Z' -> "!a".."!z").
+func escapeModCachePath(p string) string {
+	var b strings.Builder
+	b.Grow(len(p) + 4)
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		if c >= 'A' && c <= 'Z' {
+			b.WriteByte('!')
+			b.WriteByte(c + ('a' - 'A'))
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 func normalizeGoVer(v string) string {
@@ -674,6 +778,39 @@ func (l *Loader) resolveDir(impPath string) (dir string, isStd bool, err error) 
 		if strings.HasPrefix(impPath, wm.Module+"/") {
 			rel := strings.TrimPrefix(impPath, wm.Module+"/")
 			return filepath.Join(wm.RootDir, filepath.FromSlash(rel)), false, nil
+		}
+	}
+	// Check go.mod external module requirements & module-to-module replaces in GOMODCACHE.
+	if modCache := resolveGoModCache(); modCache != "" && (len(l.Mod.Requires) > 0 || len(l.Mod.ModReplaces) > 0) {
+		var bestMod, targetMod, targetVer string
+		for oldMod, rep := range l.Mod.ModReplaces {
+			if impPath == oldMod || strings.HasPrefix(impPath, oldMod+"/") {
+				if len(oldMod) > len(bestMod) {
+					bestMod = oldMod
+					targetMod = rep[0]
+					targetVer = rep[1]
+				}
+			}
+		}
+		for reqMod, reqVer := range l.Mod.Requires {
+			if impPath == reqMod || strings.HasPrefix(impPath, reqMod+"/") {
+				if len(reqMod) > len(bestMod) {
+					bestMod = reqMod
+					targetMod = reqMod
+					targetVer = reqVer
+				}
+			}
+		}
+		if bestMod != "" && targetMod != "" && targetVer != "" {
+			modRoot := filepath.Join(modCache, filepath.FromSlash(escapeModCachePath(targetMod))+"@"+escapeModCachePath(targetVer))
+			cand := modRoot
+			if impPath != bestMod {
+				rel := strings.TrimPrefix(impPath, bestMod+"/")
+				cand = filepath.Join(modRoot, filepath.FromSlash(rel))
+			}
+			if st, err := os.Stat(cand); err == nil && st.IsDir() {
+				return cand, false, nil
+			}
 		}
 	}
 	if l.GOROOT != "" {

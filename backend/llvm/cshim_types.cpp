@@ -273,10 +273,12 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
     auto* ptrTy = llvm::PointerType::getUnqual(ctx);
 
     llvm::FunctionType* ft = nullptr;
-    if (sym == "__llgo2_rt_init" || sym == "__llgo2_enter_c" ||
+    if (sym == "__llgo2_rt_init" || sym == "__llgo2_rt_exit_main" || sym == "__llgo2_enter_c" ||
         sym == "__llgo2_exit_c" || sym == "__llgo2_yield" ||
         sym == "__llgo2_println_space" || sym == "__llgo2_println_nl" ||
-        sym == "__llgo2_panic_nil" || sym == "__llgo2_panic_simd_imm" || sym == "__llgo2_panic_div0" || sym == "__llgo2_coro_requeue_self" || sym == "__llgo2_coro_select_park" ||
+        sym == "__llgo2_panic_nil" || sym == "__llgo2_panic_simd_imm" || sym == "__llgo2_panic_div0" ||
+        sym == "__llgo2_coro_requeue_self" || sym == "__llgo2_coro_select_park" ||
+        sym == "__llgo2_coro_select_park_blocking" ||
         sym == "__llgo2_sched_run" || sym == "__llgo2_sched_begin_main" || sym == "__llgo2_gc_collect") {
         ft = llvm::FunctionType::get(voidTy, false);
     } else if (sym == "__llgo2_rt_init_args") {
@@ -301,8 +303,11 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
     } else if (sym == "__llgo2_rtype_eq") {
         ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy}, false);
-    } else if (sym == "__llgo2_coro_spawn" || sym == "__llgo2_coro_run_sync") {
+    } else if (sym == "__llgo2_coro_spawn" || sym == "__llgo2_coro_run_sync" ||
+               sym == "__llgo2_g_spawn" || sym == "__llgo2_chan_send_blocking") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
+    } else if (sym == "__llgo2_chan_recv_blocking") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, ptrTy}, false);
     } else if (sym == "__llgo2_chan_make") {
         ft = llvm::FunctionType::get(ptrTy, {i64Ty, i64Ty, i64Ty}, false);
     } else if (sym == "__llgo2_chan_try_send" || sym == "__llgo2_chan_try_send_nb") {
@@ -534,6 +539,54 @@ void emit_wb_ptr_before(FuncEmitCtx& fctx, llvm::Value* slotPtr, llvm::Value* ne
     fctx.exitBBs[fctx.bi] = contBB;
 }
 
+struct LLVMPtrField {
+    uint64_t offset = 0;
+    llvm::SmallVector<unsigned, 4> path;
+};
+
+static bool collectLLVMPtrFields(
+    const llvm::DataLayout& dl,
+    llvm::Type* ty,
+    uint64_t baseOff,
+    llvm::SmallVectorImpl<unsigned>& curPath,
+    llvm::SmallVectorImpl<LLVMPtrField>& out,
+    size_t maxFields) {
+    if (!ty || !ty->isSized()) return false;
+    if (ty->isPointerTy()) {
+        if (out.size() >= maxFields) return false;
+        LLVMPtrField f;
+        f.offset = baseOff;
+        f.path.append(curPath.begin(), curPath.end());
+        out.push_back(std::move(f));
+        return true;
+    }
+    if (auto* st = llvm::dyn_cast<llvm::StructType>(ty)) {
+        const llvm::StructLayout* sl = dl.getStructLayout(st);
+        for (unsigned i = 0; i < st->getNumElements(); i++) {
+            curPath.push_back(i);
+            bool ok = collectLLVMPtrFields(dl, st->getElementType(i), baseOff + sl->getElementOffset(i), curPath, out, maxFields);
+            curPath.pop_back();
+            if (!ok) return false;
+        }
+        return true;
+    }
+    if (auto* at = llvm::dyn_cast<llvm::ArrayType>(ty)) {
+        llvm::Type* et = at->getElementType();
+        if (!et->isPointerTy() && !et->isAggregateType()) return true;
+        uint64_t n = at->getNumElements();
+        if (n > maxFields) return false;
+        uint64_t elemSz = dl.getTypeAllocSize(et);
+        for (uint64_t i = 0; i < n; i++) {
+            curPath.push_back(static_cast<unsigned>(i));
+            bool ok = collectLLVMPtrFields(dl, et, baseOff + i * elemSz, curPath, out, maxFields);
+            curPath.pop_back();
+            if (!ok) return false;
+        }
+        return true;
+    }
+    return true;
+}
+
 void emit_wb_store(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* val, bool isVolatile) {
     auto& builder = fctx.builder;
     if (fctx.ul.is_wasm || fctx.ul.is_embedded || !dstPtr || !val) {
@@ -549,8 +602,53 @@ void emit_wb_store(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* val, boo
         if (isVolatile) st->setVolatile(true);
         return;
     }
-    uint64_t sz = val->getType()->isSized() ? fctx.mod.getDataLayout().getTypeAllocSize(val->getType()) : 0;
+    const auto& dl = fctx.mod.getDataLayout();
+    uint64_t sz = val->getType()->isSized() ? dl.getTypeAllocSize(val->getType()) : 0;
     if (sz < fctx.ul.ptr_size) {
+        auto* st = builder.CreateStore(val, dstPtr);
+        if (isVolatile) st->setVolatile(true);
+        return;
+    }
+    // Exact pointer-field extraction for aggregates (string, slice, interface,
+    // and small Go structs with <= 4 pointer fields): avoids scanning non-pointer
+    // integer fields (like len/cap), avoids 2x __llgo2_gc_wb_range calls, and
+    // emits a single store instruction after a single cold wb_enabled branch!
+    llvm::SmallVector<unsigned, 4> curPath;
+    llvm::SmallVector<LLVMPtrField, 4> ptrFields;
+    if (collectLLVMPtrFields(dl, val->getType(), 0, curPath, ptrFields, 4)) {
+        if (ptrFields.empty()) {
+            auto* st = builder.CreateStore(val, dstPtr);
+            if (isVolatile) st->setVolatile(true);
+            return;
+        }
+        auto& ctx = fctx.sess->ctx;
+        auto* i8Ty = llvm::Type::getInt8Ty(ctx);
+        auto* i32Ty = llvm::Type::getInt32Ty(ctx);
+        auto* i64Ty = llvm::Type::getInt64Ty(ctx);
+        auto* wbGV = fctx.ul.getOrDeclareWBEnabled();
+        auto* ld = builder.CreateLoad(i32Ty, wbGV);
+        ld->setAlignment(llvm::Align(4));
+        ld->setAtomic(llvm::AtomicOrdering::Monotonic);
+        llvm::Value* active = builder.CreateICmpNE(ld, llvm::ConstantInt::get(i32Ty, 0));
+        auto* slowBB = llvm::BasicBlock::Create(ctx, "wb.fields.slow", fctx.llfn);
+        auto* contBB = llvm::BasicBlock::Create(ctx, "wb.fields.cont", fctx.llfn);
+        builder.CreateCondBr(active, slowBB, contBB, wbColdWeights(ctx));
+
+        builder.SetInsertPoint(slowBB);
+        auto* wbPtrFn = fctx.ul.getOrDeclareRuntime("__llgo2_gc_wb_ptr");
+        for (const auto& pf : ptrFields) {
+            llvm::Value* fieldPtr = (pf.offset == 0)
+                ? dstPtr
+                : builder.CreateInBoundsGEP(i8Ty, dstPtr, llvm::ConstantInt::get(i64Ty, pf.offset));
+            llvm::Value* nv = builder.CreateExtractValue(val, pf.path);
+            nv = fctx.ul.coerceValue(builder, nv, fctx.ptrTy, true);
+            auto* call = builder.CreateCall(wbPtrFn, {fieldPtr, nv});
+            call->setCallingConv(llvm::CallingConv::C);
+        }
+        builder.CreateBr(contBB);
+
+        builder.SetInsertPoint(contBB);
+        fctx.exitBBs[fctx.bi] = contBB;
         auto* st = builder.CreateStore(val, dstPtr);
         if (isVolatile) st->setVolatile(true);
         return;

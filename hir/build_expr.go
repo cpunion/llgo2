@@ -67,8 +67,11 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 		}
 		if v, ok := fb.objOf(x).(*types2.Var); ok {
 			if fieldIdx, isCap := fb.captured[v]; isCap {
-				ptrTid := fb.b.internPointerTo(tid)
 				envLoad := Expr{Kind: ExprLocal, Type: fb.envPtrType, LocalIdx: fb.envLocalIdx, Line: line}
+				if fb.capturedByVal[v] {
+					return Expr{Kind: ExprField, Type: tid, FieldIdx: fieldIdx, Args: []Expr{envLoad}, Line: line}
+				}
+				ptrTid := fb.b.internPointerTo(tid)
 				cellPtr := Expr{Kind: ExprField, Type: ptrTid, FieldIdx: fieldIdx, Args: []Expr{envLoad}, Line: line}
 				return Expr{Kind: ExprDeref, Type: tid, Args: []Expr{cellPtr}, Line: line}
 			}

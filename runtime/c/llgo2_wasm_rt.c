@@ -1253,6 +1253,8 @@ void __llgo2_panic_slice_to_array(int64_t slen, int64_t alen) { (void)slen; (voi
 void __llgo2_rtype_set_methods_batch(const void* const* pairs, const uint16_t* counts, int64_t n) {
     (void)pairs; (void)counts; (void)n;
 }
+static uint64_t g_wasm_rand_state = 0;
+uint64_t* __llgo2_tls_rand_state(void) { return &g_wasm_rand_state; }
 __attribute__((weak)) void __llgo2_rtype_set_methods(const void* rt, const void* methods, int64_t n) {
     (void)rt; (void)methods; (void)n;
 }
