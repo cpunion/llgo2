@@ -5,6 +5,9 @@
 // Cooperative preemption flag polled at loop headers / strip-mined chunk boundaries.
 _Atomic int32_t __llgo2_preempt_flag = 0;
 
+// Concurrent tri-color hybrid write-barrier enable flag (0 = idle, 1 = concurrent mark active).
+_Atomic uint32_t __llgo2_wb_enabled = 0;
+
 // Diagnostic counter tracking default-safe enterC/exitC transitions.
 _Atomic int64_t __llgo2_cwrap_count = 0;
 _Atomic int64_t __llgo2_in_c_count = 0;
@@ -82,6 +85,11 @@ void __llgo2_rt_init(void) {
     __llgo2_m_states[0].gc_stack_hi = llgo2_current_stack_top();
 #if defined(__APPLE__) && LLGO2_HAS_PTHREAD
     __llgo2_m_states[0].mach_thread = mach_thread_self();
+#elif (defined(__linux__) || defined(__FreeBSD__)) && LLGO2_HAS_PTHREAD
+    __llgo2_m_states[0].pthread_id = pthread_self();
+    atomic_store_explicit(&__llgo2_m_states[0].stw_state, 0u, memory_order_relaxed);
+    __llgo2_m_states[0].stw_sp = 0;
+    __llgo2_m_states[0].stw_nregs = 0;
 #endif
     __llgo2_tls_m_state = &__llgo2_m_states[0];
 #if LLGO2_HAS_PTHREAD

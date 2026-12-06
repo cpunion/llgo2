@@ -146,6 +146,31 @@ func main() {
 }
 `
 
+	const llgo2LTOSrc = `package main
+
+/*
+#include <stdint.h>
+int64_t bench_step(int64_t x) {
+    return (x * 6364136223846793005LL + 1442695040888963407LL) >> 17;
+}
+*/
+import "C"
+
+//llgo:nonblocking
+//go:linkname benchStepFast C.bench_step
+func benchStepFast(x int64) int64
+
+var _ = C.int64_t(0)
+
+func main() {
+	acc := int64(1)
+	for i := 0; i < 20000000; i++ {
+		acc = benchStepFast(acc ^ int64(i))
+	}
+	println(acc)
+}
+`
+
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
@@ -188,6 +213,23 @@ func main() {
 			rows = append(rows, suiteRow{Suite: "cgo", Name: "llgo2-tier0", Label: "**`llgo2` Tier-0 (`//llgo:nonblocking`)**", Err: err.Error()})
 		} else {
 			rows = append(rows, suiteRow{Suite: "cgo", Name: "llgo2-tier0", Label: "**`llgo2` Tier-0 (`//llgo:nonblocking`)**", MedMs: ms})
+		}
+
+		// 2b. llgo2 Joint C+Go ThinLTO (-lto, cross-language C->Go inlining)
+		ltoDir := filepath.Join(suiteDir, "llgo2_lto")
+		_ = os.MkdirAll(ltoDir, 0o755)
+		_ = os.WriteFile(filepath.Join(ltoDir, "go.mod"), []byte("module benchcgo\ngo 1.24\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(ltoDir, "main.go"), []byte(llgo2LTOSrc), 0o644)
+		ltoBin := filepath.Join(suiteDir, "bench_llgo2_lto")
+		cmd = exec.CommandContext(ctx, llgo2Bin, "build", "-O", "2", "-lto", "-o", ltoBin, ".")
+		cmd.Dir = ltoDir
+		cmd.Env = env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			rows = append(rows, suiteRow{Suite: "cgo", Name: "llgo2-lto", Label: "**`llgo2 -lto`** (C+Go ThinLTO inline)", Err: trimErr(out)})
+		} else if ms, err := runTimedBin(ctx, ltoBin, nil, runs, &refOut); err != nil {
+			rows = append(rows, suiteRow{Suite: "cgo", Name: "llgo2-lto", Label: "**`llgo2 -lto`** (C+Go ThinLTO inline)", Err: err.Error()})
+		} else {
+			rows = append(rows, suiteRow{Suite: "cgo", Name: "llgo2-lto", Label: "**`llgo2 -lto`** (C+Go ThinLTO inline)", MedMs: ms})
 		}
 
 		// 3. llgo2 Tier-1 (default safe import "C")

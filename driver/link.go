@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/xgo-dev/llgo2/backend"
@@ -14,10 +15,13 @@ import (
 	"github.com/xgo-dev/llgo2/target"
 )
 
-func compileLLGoFiles(pkgDir string, spec *directive.FilesSpec, targetFP, cacheDir, tmpDir string) ([]string, error) {
+func compileLLGoFiles(pkgDir string, spec *directive.FilesSpec, targetFP, cacheDir, tmpDir string, enableLTO bool) ([]string, error) {
 	extraFlags, err := native.ExpandFlags(spec.CFlags)
 	if err != nil {
 		return nil, err
+	}
+	if enableLTO {
+		extraFlags = append([]string{"-flto=thin", "-O2"}, extraFlags...)
 	}
 	var nativeCache string
 	if cacheDir != "" {
@@ -61,6 +65,12 @@ func collectNativeFiles(dir string) map[string][]byte {
 }
 
 func linkObjectsForTarget(spec *target.Spec, cacheDir string, objs []string, runtimeC string, extraLibs []string, outputPath string) error {
+	if spec != nil && spec.IsWasm() {
+		return linkWasmTarget(spec, objs, runtimeC, extraLibs, outputPath)
+	}
+	if spec != nil && spec.Embedded {
+		return linkEmbeddedTarget(spec, objs, runtimeC, extraLibs, outputPath)
+	}
 	if spec != nil && spec.GOOS == "darwin" && (spec.GOARCH == "arm64" || spec.GOARCH == "amd64") {
 		if runtimeC == "" || strings.HasSuffix(runtimeC, ".o") || strings.HasSuffix(runtimeC, ".a") {
 			if tried, err := tryDirectDarwinLink(spec.GOARCH, cacheDir, objs, runtimeC, extraLibs, outputPath); tried {
@@ -69,6 +79,320 @@ func linkObjectsForTarget(spec *target.Spec, cacheDir string, objs []string, run
 		}
 	}
 	return linkObjects(objs, runtimeC, extraLibs, outputPath)
+}
+
+func findLLDTool(name string) (string, error) {
+	candidates := []string{
+		"/opt/homebrew/opt/lld@22/bin/" + name,
+		"/opt/homebrew/bin/" + name,
+		"/usr/local/opt/lld@22/bin/" + name,
+	}
+	for _, c := range candidates {
+		if _, err := os.Stat(c); err == nil {
+			return c, nil
+		}
+	}
+	if p, err := exec.LookPath(name); err == nil {
+		return p, nil
+	}
+	return "", fmt.Errorf("driver: %s not found in PATH or Homebrew lld@22", name)
+}
+
+func linkWasmTarget(spec *target.Spec, objs []string, runtimeObj string, extraLibs []string, outputPath string) error {
+	isGoJS := spec.WasmProvider == "gojs"
+	isEmscripten := !isGoJS && (spec.WasmProvider == "emscripten" || spec.Linker == "emcc" ||
+		spec.WasmProfile == target.WasmJ32 || spec.WasmProfile == target.WasmJ64 ||
+		strings.Contains(spec.Triple, "emscripten"))
+	if isEmscripten {
+		return linkEmscriptenTarget(spec, objs, runtimeObj, extraLibs, outputPath)
+	}
+	wasmLD, err := findLLDTool("wasm-ld")
+	if err != nil {
+		return err
+	}
+	hasEntryFlag := false
+	for _, f := range extraLibs {
+		if f == "--no-entry" || strings.HasPrefix(f, "--entry") || f == "-e" {
+			hasEntryFlag = true
+			break
+		}
+	}
+	args := []string{"--gc-sections", "--strip-debug"}
+	if !hasEntryFlag {
+		args = append(args, "--entry=_start", "--export=_start")
+	}
+	if isGoJS {
+		args = append(args, "--export-memory")
+	}
+	args = append(args, objs...)
+	if runtimeObj != "" {
+		args = append(args, runtimeObj)
+	}
+	for _, f := range extraLibs {
+		if f == "" || f == "-lm" || f == "-lpthread" || f == "-ldl" || f == "-lresolv" {
+			continue
+		}
+		if strings.HasPrefix(f, "-Wl,") {
+			args = append(args, strings.Split(strings.TrimPrefix(f, "-Wl,"), ",")...)
+			continue
+		}
+		args = append(args, f)
+	}
+	args = append(args, "-o", outputPath)
+	cmd := exec.Command(wasmLD, args...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("driver: wasm-ld link failed (%s): %v\n%s", spec.Triple, err, string(out))
+	}
+	return nil
+}
+
+func linkEmscriptenTarget(spec *target.Spec, objs []string, runtimeObj string, extraLibs []string, outputPath string) error {
+	emccBin, err := exec.LookPath("emcc")
+	if err != nil {
+		if _, stErr := os.Stat("/opt/homebrew/bin/emcc"); stErr == nil {
+			emccBin = "/opt/homebrew/bin/emcc"
+		} else {
+			return fmt.Errorf("driver: emcc not found in PATH for target %q (install Emscripten)", spec.Triple)
+		}
+	}
+	args := []string{"-O2", "-sALLOW_MEMORY_GROWTH=1", "-sEXIT_RUNTIME=1", "-Wl,--gc-sections"}
+	if spec.WasmProfile == target.WasmJ64 || strings.HasPrefix(spec.Triple, "wasm64") {
+		args = append([]string{"-m64"}, args...)
+	}
+	args = append(args, objs...)
+	if runtimeObj != "" {
+		args = append(args, runtimeObj)
+	}
+	for _, f := range extraLibs {
+		if f == "" || f == "-lm" || f == "-lpthread" || f == "-ldl" || f == "-lresolv" {
+			continue
+		}
+		args = append(args, f)
+	}
+	args = append(args, "-o", outputPath)
+	cmd := exec.Command(emccBin, args...)
+	env := os.Environ()
+	if os.Getenv("EM_NODE_JS") == "" {
+		if nodeBin, nerr := exec.LookPath("node"); nerr == nil {
+			env = append(env, "EM_NODE_JS="+nodeBin)
+		}
+	}
+	cmd.Env = env
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("driver: emcc link failed (%s): %v\n%s", spec.Triple, err, string(out))
+	}
+	return nil
+}
+
+const cortexM4LinkerScript = `ENTRY(Reset_Handler)
+MEMORY {
+    FLASH (rx)  : ORIGIN = 0x00000000, LENGTH = 512K
+    RAM   (rwx) : ORIGIN = 0x20000000, LENGTH = 256K
+}
+_estack = ORIGIN(RAM) + LENGTH(RAM);
+SECTIONS {
+    .isr_vector : {
+        . = ALIGN(4);
+        KEEP(*(.isr_vector))
+        . = ALIGN(4);
+    } > FLASH
+    .text : {
+        . = ALIGN(4);
+        *(.text .text.*)
+        *(.rodata .rodata.*)
+        . = ALIGN(4);
+    } > FLASH
+    .init_array : {
+        . = ALIGN(4);
+        __init_array_start = .;
+        KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*)))
+        KEEP(*(.init_array))
+        __init_array_end = .;
+        . = ALIGN(4);
+    } > FLASH
+    _sidata = LOADADDR(.data);
+    .data : {
+        . = ALIGN(4);
+        _sdata = .;
+        *(.data .data.* .got .got.*)
+        . = ALIGN(4);
+        _edata = .;
+    } > RAM AT> FLASH
+    .bss (NOLOAD) : {
+        . = ALIGN(4);
+        _sbss = .;
+        *(.bss .bss.*)
+        *(COMMON)
+        . = ALIGN(4);
+        _ebss = .;
+    } > RAM
+    .heap (NOLOAD) : {
+        . = ALIGN(16);
+        _heap_start = .;
+    } > RAM
+    _heap_end = _estack - 8K;
+    /DISCARD/ : {
+        *(.ARM.exidx*)
+        *(.ARM.extab*)
+        *(.comment)
+        *(.eh_frame*)
+    }
+}
+`
+
+const riscv32LinkerScript = `ENTRY(_start)
+MEMORY {
+    RAM (rwx) : ORIGIN = 0x80000000, LENGTH = 512K
+}
+_estack = ORIGIN(RAM) + LENGTH(RAM);
+SECTIONS {
+    .text : {
+        KEEP(*(.text.start))
+        *(.text .text.*)
+        *(.rodata .rodata.* .srodata .srodata.*)
+        . = ALIGN(4);
+    } > RAM
+    .init_array : {
+        . = ALIGN(4);
+        __init_array_start = .;
+        KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*)))
+        KEEP(*(.init_array))
+        __init_array_end = .;
+        . = ALIGN(4);
+    } > RAM
+    .data : {
+        . = ALIGN(4);
+        *(.data .data.* .sdata .sdata.* .got .got.* .srodata .srodata.*)
+        . = ALIGN(4);
+    } > RAM
+    .bss (NOLOAD) : {
+        . = ALIGN(4);
+        _sbss = .;
+        *(.bss .bss.* .sbss .sbss.*)
+        *(COMMON)
+        . = ALIGN(4);
+        _ebss = .;
+    } > RAM
+    .heap (NOLOAD) : {
+        . = ALIGN(16);
+        _heap_start = .;
+    } > RAM
+    _heap_end = _estack - 8K;
+    /DISCARD/ : {
+        *(.comment)
+        *(.eh_frame*)
+    }
+}
+`
+
+func findExternalXtensaClang() string {
+	if p := os.Getenv("LLGO2_ESP_CLANG"); p != "" {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	for _, name := range []string{"xtensa-esp32-elf-clang", "esp-clang"} {
+		if p, err := exec.LookPath(name); err == nil {
+			return p
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		matches, _ := filepath.Glob(filepath.Join(home, ".espressif", "tools", "esp-clang", "*", "esp-clang", "bin", "clang"))
+		if len(matches) > 0 {
+			sort.Strings(matches)
+			return matches[len(matches)-1]
+		}
+	}
+	return ""
+}
+
+func linkEmbeddedTarget(spec *target.Spec, objs []string, runtimeObj string, extraLibs []string, outputPath string) error {
+	if spec != nil && spec.IsXtensa() {
+		ccBin := findExternalXtensaClang()
+		if ccBin == "" {
+			return fmt.Errorf("driver: Xtensa link for %q requires Espressif LLVM 22 (esp-clang); install esp-clang or set LLGO2_ESP_CLANG", spec.Triple)
+		}
+		args := []string{"--target=" + spec.Triple}
+		if spec.CPU != "" {
+			args = append(args, "-mcpu="+spec.CPU)
+		}
+		args = append(args, "-nostdlib", "-Wl,--gc-sections")
+		args = append(args, objs...)
+		if runtimeObj != "" {
+			args = append(args, runtimeObj)
+		}
+		args = append(args, extraLibs...)
+		args = append(args, "-o", outputPath)
+		cmd := exec.Command(ccBin, args...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("driver: esp-clang Xtensa link failed (%s): %v\n%s", spec.Triple, err, string(out))
+		}
+		return nil
+	}
+	lld, err := findLLDTool("ld.lld")
+	if err != nil {
+		return err
+	}
+	hasScript := false
+	for _, f := range extraLibs {
+		if f == "-T" || strings.HasPrefix(f, "-T") {
+			hasScript = true
+			break
+		}
+	}
+	args := []string{"--gc-sections"}
+	var tmpScriptDir string
+	if !hasScript && spec.LinkerScript != "" {
+		if _, serr := os.Stat(spec.LinkerScript); serr == nil {
+			args = append(args, "-T", spec.LinkerScript)
+			if strings.HasPrefix(spec.Triple, "riscv32") {
+				args = append(args, "--no-relax")
+			}
+			hasScript = true
+		}
+	}
+	if !hasScript {
+		var ldScript string
+		switch {
+		case strings.HasPrefix(spec.Triple, "thumb") || strings.HasPrefix(spec.Triple, "arm"):
+			ldScript = cortexM4LinkerScript
+		case strings.HasPrefix(spec.Triple, "riscv32"):
+			ldScript = riscv32LinkerScript
+			args = append(args, "--no-relax")
+		default:
+			return fmt.Errorf("driver: no default embedded linker script for target %s (pass -T <script.ld>)", spec.Triple)
+		}
+		tmpScriptDir, err = os.MkdirTemp("", "llgo2-embld-*")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(tmpScriptDir)
+		scriptPath := filepath.Join(tmpScriptDir, "target.ld")
+		if err := os.WriteFile(scriptPath, []byte(ldScript), 0o644); err != nil {
+			return err
+		}
+		args = append(args, "-T", scriptPath)
+	}
+	args = append(args, objs...)
+	if runtimeObj != "" {
+		args = append(args, runtimeObj)
+	}
+	for _, f := range extraLibs {
+		if f == "" || f == "-lm" || f == "-lpthread" || f == "-ldl" || f == "-lresolv" {
+			continue
+		}
+		if strings.HasPrefix(f, "-Wl,") {
+			args = append(args, strings.Split(strings.TrimPrefix(f, "-Wl,"), ",")...)
+			continue
+		}
+		args = append(args, f)
+	}
+	args = append(args, "-o", outputPath)
+	cmd := exec.Command(lld, args...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("driver: ld.lld embedded link failed (%s): %v\n%s", spec.Triple, err, string(out))
+	}
+	return nil
 }
 
 func resolveDarwinSDK(cacheDir string) string {
@@ -197,6 +521,12 @@ entry:
   %r0 = insertvalue { i32, i32 } undef, i32 %rc, 0
   %r1 = insertvalue { i32, i32 } %r0, i32 %v, 1
   ret { i32, i32 } %r1
+}
+
+define weak { i32, i32 } @"internal/cpu.getsysctlbyname"(%llgo2.slice %name) {
+entry:
+  %res = call { i32, i32 } @"internal/cpu.sysctlbynameInt32"(%llgo2.slice %name)
+  ret { i32, i32 } %res
 }
 
 define weak i32 @"internal/cpu.sysctlbynameBytes"(%llgo2.slice %name, %llgo2.slice %out) {

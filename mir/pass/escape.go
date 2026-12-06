@@ -11,7 +11,7 @@ import (
 // protecting 512 KiB macOS worker pthread stacks from stack overflow).
 const (
 	maxStackPromoteBytes = 64 * 1024  // 64 KiB max single promoted object
-	maxStackSliceBytes   = 4 * 1024   // 4 KiB max stack-promoted OpSliceMake backing array
+	maxStackSliceBytes   = 16 * 1024  // 16 KiB max stack-promoted OpSliceMake backing array
 	maxFuncStackBudget   = 128 * 1024 // 128 KiB max cumulative promoted bytes per function
 )
 
@@ -239,9 +239,6 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 				continue
 			}
 			inLoop := valBlock[i] < len(inLoopBlock) && inLoopBlock[valBlock[i]]
-			if inLoop {
-				continue
-			}
 			args := fn.ValueArgs(mir.ValueID(i))
 			if len(args) < 2 {
 				continue
@@ -262,7 +259,7 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 			if promotedBytes+totalSz > maxFuncStackBudget {
 				continue
 			}
-			if es.valueEscapes(fn, types, mir.ValueID(i), uses, returned, false, noEscapeMask) {
+			if es.valueEscapes(fn, types, mir.ValueID(i), uses, returned, inLoop, noEscapeMask) {
 				continue
 			}
 			v.Flags |= mir.FlagStackSlice
@@ -353,6 +350,67 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 type escapeNode struct {
 	id     mir.ValueID
 	isSlot bool // true if node is a local stack slot holding the tracked pointer
+}
+
+// isLoopLocalBlockSlot returns true iff local stack slot `slot` (OpAlloc) has
+// `storeID` as its ONLY store in the function and every other data use is an
+// OpLoad strictly after `storeID` within the same basic block.
+func isLoopLocalBlockSlot(fn *mir.Func, slot, storeID mir.ValueID, slotUses []mir.ValueID) bool {
+	if int(storeID) >= len(fn.Values) {
+		return false
+	}
+	sblk := fn.Values[storeID].Block
+	if int(sblk) >= len(fn.Blocks) {
+		return false
+	}
+	bvals := fn.Blocks[sblk].Values
+	storePos := -1
+	for idx, vid := range bvals {
+		if vid == storeID {
+			storePos = idx
+			break
+		}
+	}
+	if storePos < 0 {
+		return false
+	}
+	for _, uid := range slotUses {
+		if uid == storeID {
+			continue
+		}
+		uv := &fn.Values[uid]
+		uargs := fn.ValueArgs(uid)
+		// Ignore trailing Mem-token-only uses of OpAlloc.
+		if uv.Op.RequiresMem() && len(uargs) > 0 && uargs[len(uargs)-1] == slot {
+			usedAsData := false
+			for k := 0; k < len(uargs)-1; k++ {
+				if uargs[k] == slot {
+					usedAsData = true
+					break
+				}
+			}
+			if !usedAsData {
+				continue
+			}
+		}
+		if uv.Op != mir.OpLoad || len(uargs) < 1 || uargs[0] != slot {
+			return false
+		}
+		if uv.Block != sblk {
+			return false
+		}
+		loadPos := -1
+		for idx := storePos + 1; idx < len(bvals); idx++ {
+			if bvals[idx] == uid {
+				loadPos = idx
+				break
+			}
+		}
+		if loadPos < 0 {
+			return false
+		}
+	}
+	return true
 }
 
 type escapeScratch struct {
@@ -450,10 +508,19 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 				// AND the allocation is not inside a loop (where storing into a local slot
 				// could keep the pointer alive across iterations, aliasing a reused stack slot!).
 				if len(args) >= 2 && args[1] == cur.id {
+					dst := args[0]
 					if inLoop {
+						// Sound loop-local single-block slot rule: if dst is a pure local OpAlloc
+						// whose ONLY store is this instruction u and every other use is an OpLoad
+						// strictly after u in the same basic block, dst cannot carry a pointer
+						// across loop iterations (zero cross-iteration aliasing).
+						if int(dst) < len(fn.Values) && fn.Values[dst].Op == mir.OpAlloc &&
+							isLoopLocalBlockSlot(fn, dst, u, uses[dst]) {
+							push(dst, true)
+							continue
+						}
 						return true
 					}
-					dst := args[0]
 					for int(dst) < len(fn.Values) && fn.Values[dst].Op == mir.OpFieldAddr {
 						fargs := fn.ValueArgs(dst)
 						if len(fargs) == 0 {

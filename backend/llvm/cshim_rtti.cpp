@@ -565,11 +565,15 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
             hirKind = ul.types[tid].kind;
         }
         uint8_t abiKind = UnitLowering::toGoABIKind(hirKind);
-        // Go 1.27 moved DirectIface from Kind_ to TFlag (abi.TFlagDirectIface = 1<<5).
-        // With ADR-08 Option 2, KindFunc is a 1-word *funcval -> TFlagDirectIface (0-alloc func->any)!
+        // Go 1.22-1.25 store DirectIface in Kind_ (abi.KindDirectIface = 1<<5);
+        // Go 1.26+ moved DirectIface to TFlag (abi.TFlagDirectIface = 1<<5).
+        // With ADR-08 Option 2, KindFunc is a 1-word *funcval -> DirectIface (0-alloc func->any)!
         bool isDirectIface = (hirKind == TypePointer || hirKind == TypeMap ||
                               hirKind == TypeChan || hirKind == TypeUnsafePtr ||
                               hirKind == TypeSignature);
+        if (isDirectIface && ul.goroot_minor < 26) {
+            abiKind |= (1u << 5);
+        }
 
         if (dispName.empty()) dispName = shortPkgDisplayName(stripLocalTags(effOverrideSym));
         if (canonKey.empty()) canonKey = canonicalStripPkgSep(effOverrideSym);
@@ -704,17 +708,34 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
         } else if (hirKind == TypeMap) {
             bodyFieldTys.push_back(ptrTy);     // Key
             bodyFieldTys.push_back(ptrTy);     // Elem
-            bodyFieldTys.push_back(ptrTy);     // Group
+            bodyFieldTys.push_back(ptrTy);     // Group (1.24+) or Bucket (1.22-1.23)
             bodyFieldTys.push_back(ptrTy);     // Hasher *funcval
-            bodyFieldTys.push_back(wordTyTop); // GroupSize uintptr
-            bodyFieldTys.push_back(wordTyTop); // KeysOff uintptr
-            bodyFieldTys.push_back(wordTyTop); // KeyStride uintptr
-            bodyFieldTys.push_back(wordTyTop); // ElemsOff uintptr
-            bodyFieldTys.push_back(wordTyTop); // ElemStride uintptr
-            bodyFieldTys.push_back(wordTyTop); // ElemOff uintptr
-            bodyFieldTys.push_back(i32TyTop);  // Flags uint32
-            if (ul.word_size == 8) {
-                bodyFieldTys.push_back(i32TyTop); // Tail pad for 8-byte aligned MapType
+            if (ul.goroot_minor >= 27) {
+                bodyFieldTys.push_back(wordTyTop); // GroupSize uintptr
+                bodyFieldTys.push_back(wordTyTop); // KeysOff uintptr
+                bodyFieldTys.push_back(wordTyTop); // KeyStride uintptr
+                bodyFieldTys.push_back(wordTyTop); // ElemsOff uintptr
+                bodyFieldTys.push_back(wordTyTop); // ElemStride uintptr
+                bodyFieldTys.push_back(wordTyTop); // ElemOff uintptr
+                bodyFieldTys.push_back(i32TyTop);  // Flags uint32
+                if (ul.word_size == 8) {
+                    bodyFieldTys.push_back(i32TyTop); // Tail pad for 8-byte aligned MapType
+                }
+            } else if (ul.goroot_minor >= 24) {
+                // Go 1.24-1.26 SwissMapType / MapType layout.
+                bodyFieldTys.push_back(wordTyTop); // GroupSize uintptr
+                bodyFieldTys.push_back(wordTyTop); // SlotSize uintptr
+                bodyFieldTys.push_back(wordTyTop); // ElemOff uintptr
+                bodyFieldTys.push_back(i32TyTop);  // Flags uint32
+                if (ul.word_size == 8) {
+                    bodyFieldTys.push_back(i32TyTop); // Tail pad
+                }
+            } else {
+                // Go 1.22-1.23 legacy abi.MapType layout.
+                bodyFieldTys.push_back(i8TyTop);  // KeySize uint8
+                bodyFieldTys.push_back(i8TyTop);  // ValueSize uint8
+                bodyFieldTys.push_back(i16TyTop); // BucketSize uint16
+                bodyFieldTys.push_back(i32TyTop); // Flags uint32
             }
         }
 
@@ -1208,15 +1229,37 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
                 }),
                 "__llgo2_hash_fv." + gvTag);
             bodyVals.push_back(hashFV);
-            bodyVals.push_back(llvm::ConstantInt::get(wordTyTop, grpSize));
-            bodyVals.push_back(llvm::ConstantInt::get(wordTyTop, slotsOff));
-            bodyVals.push_back(llvm::ConstantInt::get(wordTyTop, slotSize));
-            bodyVals.push_back(llvm::ConstantInt::get(wordTyTop, slotsOff + elemOff));
-            bodyVals.push_back(llvm::ConstantInt::get(wordTyTop, slotSize));
-            bodyVals.push_back(llvm::ConstantInt::get(wordTyTop, elemOff));
-            bodyVals.push_back(llvm::ConstantInt::get(i32TyTop, mapFlags));
-            if (ul.word_size == 8) {
-                bodyVals.push_back(llvm::ConstantInt::get(i32TyTop, 0));
+            if (ul.goroot_minor >= 27) {
+                bodyVals.push_back(llvm::ConstantInt::get(wordTyTop, grpSize));
+                bodyVals.push_back(llvm::ConstantInt::get(wordTyTop, slotsOff));
+                bodyVals.push_back(llvm::ConstantInt::get(wordTyTop, slotSize));
+                bodyVals.push_back(llvm::ConstantInt::get(wordTyTop, slotsOff + elemOff));
+                bodyVals.push_back(llvm::ConstantInt::get(wordTyTop, slotSize));
+                bodyVals.push_back(llvm::ConstantInt::get(wordTyTop, elemOff));
+                bodyVals.push_back(llvm::ConstantInt::get(i32TyTop, mapFlags));
+                if (ul.word_size == 8) {
+                    bodyVals.push_back(llvm::ConstantInt::get(i32TyTop, 0));
+                }
+            } else if (ul.goroot_minor >= 24) {
+                bodyVals.push_back(llvm::ConstantInt::get(wordTyTop, grpSize));
+                bodyVals.push_back(llvm::ConstantInt::get(wordTyTop, slotSize));
+                bodyVals.push_back(llvm::ConstantInt::get(wordTyTop, elemOff));
+                bodyVals.push_back(llvm::ConstantInt::get(i32TyTop, mapFlags));
+                if (ul.word_size == 8) {
+                    bodyVals.push_back(llvm::ConstantInt::get(i32TyTop, 0));
+                }
+            } else {
+                // Go 1.22-1.23 legacy abi.MapType flags: bit0=IndirectKey, bit1=IndirectElem, bit2=ReflexiveKey, bit3=NeedKeyUpdate, bit4=HashMightPanic
+                uint32_t legacyFlags = 0;
+                if (indirectKey) legacyFlags |= 1u;
+                if (indirectElem) legacyFlags |= 2u;
+                if (!mapNeedKeyUpdate(ktid, 0)) legacyFlags |= 4u;
+                if (mapNeedKeyUpdate(ktid, 0)) legacyFlags |= 8u;
+                if (mapHashMightPanic(ktid, 0)) legacyFlags |= 16u;
+                bodyVals.push_back(llvm::ConstantInt::get(i8TyTop, static_cast<uint8_t>(ksSz > 255 ? 255 : ksSz)));
+                bodyVals.push_back(llvm::ConstantInt::get(i8TyTop, static_cast<uint8_t>(esSz > 255 ? 255 : esSz)));
+                bodyVals.push_back(llvm::ConstantInt::get(i16TyTop, static_cast<uint16_t>(grpSize > 65535 ? 65535 : grpSize)));
+                bodyVals.push_back(llvm::ConstantInt::get(i32TyTop, legacyFlags));
             }
         }
 

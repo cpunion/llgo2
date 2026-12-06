@@ -386,10 +386,14 @@ void __llgo2_slice_append_slice(llgo2_slice* dst, const void* src_ptr, int64_t s
         return;
     }
     __llgo2_slice_grow(dst, elem_size, new_len);
+    uint8_t* dst_off = (uint8_t*)dst->data + (size_t)(old_len * elem_size);
+    int64_t byte_len = src_len * elem_size;
+    if (elem_size >= (int64_t)sizeof(void*)) llgo2_wb_range(dst_off, byte_len);
     if (src_ptr) {
-        memmove((uint8_t*)dst->data + (size_t)(old_len * elem_size), src_ptr, (size_t)(src_len * elem_size));
+        memmove(dst_off, src_ptr, (size_t)byte_len);
+        if (elem_size >= (int64_t)sizeof(void*)) llgo2_wb_range(dst_off, byte_len);
     } else {
-        memset((uint8_t*)dst->data + (size_t)(old_len * elem_size), 0, (size_t)(src_len * elem_size));
+        memset(dst_off, 0, (size_t)byte_len);
     }
 }
 
@@ -397,13 +401,18 @@ int64_t __llgo2_copy(void* dst_ptr, int64_t dst_len, const void* src_ptr, int64_
     int64_t n = dst_len < src_len ? dst_len : src_len;
     if (n <= 0 || !dst_ptr || !src_ptr) return 0;
     if (elem_size <= 0) return n;
-    memmove(dst_ptr, src_ptr, (size_t)(n * elem_size));
+    int64_t bytes = n * elem_size;
+    if (elem_size >= (int64_t)sizeof(void*)) llgo2_wb_range(dst_ptr, bytes);
+    memmove(dst_ptr, src_ptr, (size_t)bytes);
+    if (elem_size >= (int64_t)sizeof(void*)) llgo2_wb_range(dst_ptr, bytes);
     return n;
 }
 
 void __llgo2_slice_clear(void* ptr, int64_t len, int64_t elem_size) {
     if (!ptr || len <= 0 || elem_size <= 0) return;
-    memset(ptr, 0, (size_t)(len * elem_size));
+    int64_t bytes = len * elem_size;
+    if (elem_size >= (int64_t)sizeof(void*)) llgo2_wb_range(ptr, bytes);
+    memset(ptr, 0, (size_t)bytes);
 }
 
 void __llgo2_unsafe_slice_check(void* ptr, int64_t len, int64_t elem_size, int64_t is_unsigned) {

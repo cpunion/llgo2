@@ -72,7 +72,14 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 	impPath, isStd, modInfo := resolveTestPackageIdentity(absPkgDir, req.GOROOT)
 	goVer := modInfo.GoVersion
 	if isStd {
-		goVer = "go1.27"
+		if m := detectGOROOTMinor(req.GOROOT); m >= 20 {
+			goVer = fmt.Sprintf("go1.%d", m)
+		} else {
+			goVer = "go1.27"
+		}
+	}
+	if req.Opts.GOROOTMinor == 0 && req.GOROOT != "" {
+		req.Opts.GOROOTMinor = detectGOROOTMinor(req.GOROOT)
 	}
 
 	filterLoader := NewLoader(modInfo, req.GOROOT, req.Target, nil)

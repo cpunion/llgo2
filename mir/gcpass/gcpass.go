@@ -240,6 +240,24 @@ func PruneWriteBarriers(fn *mir.Func, types []hir.TypeDesc, enableConcurrentWB b
 	if fn == nil {
 		return st
 	}
+	isStackAddr := func(id mir.ValueID) bool {
+		for depth := 0; depth < 8 && int(id) < len(fn.Values); depth++ {
+			v := &fn.Values[id]
+			switch v.Op {
+			case mir.OpAlloc:
+				return true
+			case mir.OpFieldAddr, mir.OpConvert:
+				args := fn.ValueArgs(id)
+				if len(args) < 1 {
+					return false
+				}
+				id = args[0]
+			default:
+				return false
+			}
+		}
+		return false
+	}
 	for i := range fn.Values {
 		v := &fn.Values[i]
 		if v.Op != mir.OpStore {
@@ -250,7 +268,7 @@ func PruneWriteBarriers(fn *mir.Func, types []hir.TypeDesc, enableConcurrentWB b
 			continue
 		}
 		dst, val := args[0], args[1]
-		if int(dst) < len(fn.Values) && fn.Values[dst].Op == mir.OpAlloc {
+		if isStackAddr(dst) {
 			st.StackStoresElided++
 			continue
 		}
@@ -260,8 +278,20 @@ func PruneWriteBarriers(fn *mir.Func, types []hir.TypeDesc, enableConcurrentWB b
 				valHasPtr = true
 			} else {
 				vt := fn.Values[val].Type
-				if vt != 0 && int(vt) < len(types) && types[vt].HasPointers {
-					valHasPtr = true
+				if vt != 0 && int(vt) < len(types) {
+					if types[vt].HasPointers {
+						valHasPtr = true
+					}
+				} else if int(dst) < len(fn.Values) {
+					// Untyped zero/nil store (e.g. p.next = nil): inspect destination pointee type
+					// so Yuasa deletion barrier fires when overwriting a pointer slot with nil.
+					dt := fn.Values[dst].Type
+					if dt != 0 && int(dt) < len(types) && types[dt].Kind == hir.TypePointer {
+						et := types[dt].Elem
+						if et != 0 && int(et) < len(types) && types[et].HasPointers {
+							valHasPtr = true
+						}
+					}
 				}
 			}
 		}

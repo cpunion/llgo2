@@ -48,7 +48,7 @@ func main() {
 	llgo3220Root := flag.String("llgo-3220-root", "/Users/lijie/source/goplus/llgo", "LLGO_ROOT for llgo-3220")
 	marmotRoot := flag.String("marmot-root", "/tmp/marmot-src", "optional path to marmot repository root")
 	onlyFlag := flag.String("only", "", "optional comma-separated list of compiler names to benchmark (e.g. go,llgo2-O2,llgo2-Oz)")
-	suiteFlag := flag.String("suite", "core", "comma-separated benchmark suites to run: core, cgo, simd, contention, all")
+	suiteFlag := flag.String("suite", "core", "comma-separated benchmark suites to run: core, cgo, simd, contention, gc, wasm, embedded, all")
 	jsonOut := flag.String("json", "", "optional path to write raw JSON report")
 	runs := flag.Int("runs", 3, "number of runtime iterations per workload")
 	flag.Parse()
@@ -62,6 +62,9 @@ func main() {
 			suites["cgo"] = true
 			suites["simd"] = true
 			suites["contention"] = true
+			suites["gc"] = true
+			suites["wasm"] = true
+			suites["embedded"] = true
 		default:
 			suites[s] = true
 		}
@@ -140,6 +143,15 @@ func main() {
 	}
 	if suites["contention"] {
 		extraRows = append(extraRows, runContentionSuite(absRoot, llgo2Bin, tmpRoot, *runs)...)
+	}
+	if suites["gc"] {
+		extraRows = append(extraRows, runGCSuite(compilers, tmpRoot, *runs)...)
+	}
+	if suites["wasm"] {
+		extraRows = append(extraRows, runWasmSuite(absRoot, llgo2Bin, tmpRoot, *runs)...)
+	}
+	if suites["embedded"] {
+		extraRows = append(extraRows, runEmbeddedSuite(absRoot, llgo2Bin, tmpRoot, *runs)...)
 	}
 
 	if *jsonOut != "" {

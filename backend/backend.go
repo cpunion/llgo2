@@ -39,6 +39,9 @@ type FuncDecl struct {
 	AvailableExternally bool   // Cross-package inlineable body emitted with available_externally linkage
 	NoInline            bool   // //go:noinline directive or FMV-outlined target-feature guard
 	TargetFeatures      string // ADR-07 MIR FMV: LLVM "target-features" attribute (e.g. "+avx2,+avx")
+	WasmImportModule    string // //go:wasmimport <module> <name>
+	WasmImportName      string // //go:wasmimport <module> <name>
+	WasmExportName      string // //go:wasmexport <name>
 }
 
 // GlobalDecl describes a package-level or imported global variable.
@@ -91,9 +94,11 @@ type Options struct {
 	EmitObject       bool
 	EmitIR           bool
 	EmitBitcode      bool
+	EnableLTO        bool // C + Go joint ThinLTO via in-process LLVM 22 LTO
 	DebugInfo        bool
 	FunctionSections bool
 	FloatToUint32Sat bool // -gcflags=-d=converthash=qy: saturate float->uint32 (fcvtzu) instead of int64 trunc
+	GOROOTMinor      int  // Target GOROOT minor version (e.g. 22..27; 0 defaults to 27)
 }
 
 // Result holds the in-memory outputs of compiling one Unit.
@@ -113,4 +118,11 @@ type Backend interface {
 // textual LLVM IR (.ll) directly to machine code (used for Plan 9 .s assembly).
 type LLCompiler interface {
 	CompileLL(llText string, opts Options) (*Result, error)
+}
+
+// LTOLinker is optionally implemented by Backends that support in-process
+// parallel ThinLTO across Go and C/C++ LLVM bitcode files, outputting native
+// object files ready for the platform linker.
+type LTOLinker interface {
+	LinkThinLTO(bcPaths []string, outDir, cacheDir string, optLevel OptLevel) ([]string, error)
 }

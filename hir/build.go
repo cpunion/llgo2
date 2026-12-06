@@ -1170,9 +1170,16 @@ func (b *builder) registerFunc(fn *types2.Func, fd *syntax.FuncDecl) FuncID {
 		}
 		if fm.Export != "" {
 			sym = fm.Export
+			flags |= FlagExport
 		}
 		if fm.WasmExport != "" {
 			sym = fm.WasmExport
+			flags |= FlagWasmExport
+		}
+		if fm.WasmImport != nil {
+			linkNS = directive.LinkWasmImport
+			linkSym = b.pkg.Intern(fm.WasmImport.Module + "\x1f" + fm.WasmImport.Name)
+			flags |= FlagNonBlocking
 		}
 		if fm.Link != nil {
 			linkNS = fm.Link.Namespace

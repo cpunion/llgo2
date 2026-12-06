@@ -199,6 +199,15 @@ func (r *Router) CompileLL(llText string, opts backend.Options) (*backend.Result
 	return nil, fmt.Errorf("router: primary backend does not implement LLCompiler")
 }
 
+// LinkThinLTO delegates joint C + Go ThinLTO linking to the primary LLVM backend
+// when it implements backend.LTOLinker.
+func (r *Router) LinkThinLTO(bcPaths []string, outDir, cacheDir string, optLevel backend.OptLevel) ([]string, error) {
+	if ll, ok := r.primary.(backend.LTOLinker); ok {
+		return ll.LinkThinLTO(bcPaths, outDir, cacheDir, optLevel)
+	}
+	return nil, fmt.Errorf("router: primary backend does not implement LTOLinker")
+}
+
 // Close closes the primary backend and all registered target overrides.
 func (r *Router) Close() error {
 	var firstErr error

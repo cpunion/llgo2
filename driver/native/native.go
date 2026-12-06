@@ -58,9 +58,36 @@ func CompileUnit(req CompileRequest) (objPath string, cacheHit bool, err error) 
 	}
 
 	ext := strings.ToLower(filepath.Ext(req.SourcePath))
+	isCpp := ext == ".cpp" || ext == ".cc" || ext == ".cxx" || ext == ".mm"
+	isAsm := ext == ".s"
+	wantLTO := false
+	for _, f := range req.Flags {
+		if strings.HasPrefix(f, "-flto") {
+			wantLTO = true
+			break
+		}
+	}
 	cc := "clang"
-	if ext == ".cpp" || ext == ".cc" || ext == ".cxx" || ext == ".mm" {
+	if isCpp {
 		cc = "clang++"
+	}
+	// When emitting ThinLTO bitcode for joint C+Go LLVM 22 LTO, prefer LLVM 22 clang
+	// so the bitcode summary matches LLVM 22 directly with zero version upgrade overhead.
+	if wantLTO && !isAsm {
+		baseTool := "clang"
+		if isCpp {
+			baseTool = "clang++"
+		}
+		for _, cand := range []string{
+			"/opt/homebrew/opt/llvm@22/bin/" + baseTool,
+			"/usr/local/opt/llvm@22/bin/" + baseTool,
+			"/usr/lib/llvm-22/bin/" + baseTool,
+		} {
+			if _, serr := os.Stat(cand); serr == nil {
+				cc = cand
+				break
+			}
+		}
 	}
 
 	seq := atomic.AddUint64(&nativeTmpSeq, 1)
@@ -69,7 +96,12 @@ func CompileUnit(req CompileRequest) (objPath string, cacheHit bool, err error) 
 	defer os.Remove(depPath)
 
 	args := []string{"-c", "-ffunction-sections", "-fdata-sections"}
-	args = append(args, req.Flags...)
+	for _, f := range req.Flags {
+		if isAsm && strings.HasPrefix(f, "-flto") {
+			continue
+		}
+		args = append(args, f)
+	}
 	args = append(args, "-MMD", "-MF", depPath, req.SourcePath, "-o", tmpObj)
 
 	cmd := exec.Command(cc, args...)

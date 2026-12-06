@@ -14,6 +14,7 @@ import (
 	"github.com/xgo-dev/llgo2/backend/llvm"
 	"github.com/xgo-dev/llgo2/backend/router"
 	"github.com/xgo-dev/llgo2/driver"
+	"github.com/xgo-dev/llgo2/driver/firmware"
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/target"
 )
@@ -30,8 +31,13 @@ func main() {
 	}
 	fs := flag.NewFlagSet(sub, flag.ExitOnError)
 	outPath := fs.String("o", "", "output executable path")
+	oBin := fs.String("obin", "", "emit embedded raw/ESP firmware .bin image")
+	oHex := fs.String("ohex", "", "emit embedded Intel HEX .hex firmware image")
+	oUF2 := fs.String("ouf2", "", "emit embedded UF2 .uf2 firmware image")
+	oImg := fs.String("oimg", "", "emit embedded 4 MiB ESP flash .img image")
 	goVer := fs.String("gover", "go1.27", "Go language version (go1.20-go1.28)")
 	optFlag := fs.String("O", "0", "optimization level: 0, 1, 2, 3, s, z")
+	ltoFlag := fs.Bool("lto", false, "enable joint C + Go ThinLTO via in-process LLVM 22 LTO")
 	debugFlag := fs.Bool("g", false, "emit DWARF debug information")
 	namedTarget := fs.String("target", "", "named target profile (e.g. wasi, esp32c3, cortex-m4)")
 	backendFlag := fs.String("backend", "auto", "codegen backend: auto, llvm, tier0")
@@ -69,10 +75,16 @@ func main() {
 		for _, field := range strings.FieldsFunc(*tagsFlag, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' }) {
 			if field != "" {
 				spec.BuildTags = append(spec.BuildTags, field)
+				if field == "nogc" {
+					spec.DefaultGC = target.GCNoGC
+				}
 			}
 		}
 	}
 	opt := parseOpt(*optFlag)
+	if *ltoFlag && opt == backend.OptO0 {
+		opt = backend.OptO2
+	}
 	mode := router.Mode(*backendFlag)
 	var primary backend.Backend
 	if mode != router.ModeTier0 {
@@ -111,7 +123,7 @@ func main() {
 		}
 		res, err := driver.TestModule(driver.TestModuleRequest{
 			PkgDir:      srcArg,
-			GOROOT:      runtime.GOROOT(),
+			GOROOT:      resolveGOROOT(),
 			Target:      spec,
 			Backend:     be,
 			Opts:        backend.Options{OptLevel: opt, EmitObject: true, DebugInfo: *debugFlag, FloatToUint32Sat: floatToUint32Sat},
@@ -134,7 +146,7 @@ func main() {
 	}
 	if sub != "ir" && sub != "obj" {
 		if st, err := os.Stat(srcArg); err == nil && st.IsDir() {
-			runModuleCmd(sub, srcArg, nil, *outPath, spec, be, opt, *debugFlag, floatToUint32Sat, stringOverrides, fieldTrackSym, rtPath, extraLibs, fs.Args()[1:])
+			runModuleCmd(sub, srcArg, nil, *outPath, *oBin, *oHex, *oUF2, *oImg, spec, be, opt, *ltoFlag, *debugFlag, floatToUint32Sat, stringOverrides, fieldTrackSym, rtPath, extraLibs, fs.Args()[1:])
 			return
 		}
 		if strings.HasSuffix(srcArg, ".go") {
@@ -150,7 +162,7 @@ func main() {
 				progArgs = args[i:]
 			}
 			dir := filepath.Dir(goFiles[0])
-			runModuleCmd(sub, dir, goFiles, *outPath, spec, be, opt, *debugFlag, floatToUint32Sat, stringOverrides, fieldTrackSym, rtPath, extraLibs, progArgs)
+			runModuleCmd(sub, dir, goFiles, *outPath, *oBin, *oHex, *oUF2, *oImg, spec, be, opt, *ltoFlag, *debugFlag, floatToUint32Sat, stringOverrides, fieldTrackSym, rtPath, extraLibs, progArgs)
 			return
 		}
 	}
@@ -262,6 +274,13 @@ func findRuntimeC() string {
 	return ""
 }
 
+func resolveGOROOT() string {
+	if g := os.Getenv("GOROOT"); g != "" {
+		return g
+	}
+	return runtime.GOROOT()
+}
+
 func resolveCacheDir() string {
 	if c := os.Getenv("LLGO2_CACHE"); c != "" {
 		return c
@@ -273,9 +292,11 @@ func resolveCacheDir() string {
 	return ""
 }
 
-func runModuleCmd(sub, dir string, goFiles []string, outPath string, spec *target.Spec, be backend.Backend, opt backend.OptLevel, debugInfo, floatToUint32Sat bool, stringOverrides map[string]string, fieldTrackSym, rtPath string, extraLibs, progArgs []string) {
+func runModuleCmd(sub, dir string, goFiles []string, outPath, oBin, oHex, oUF2, oImg string, spec *target.Spec, be backend.Backend, opt backend.OptLevel, enableLTO, debugInfo, floatToUint32Sat bool, stringOverrides map[string]string, fieldTrackSym, rtPath string, extraLibs, progArgs []string) {
 	cacheDir := resolveCacheDir()
 	var binPath string
+	hasExtraFW := oBin != "" || oHex != "" || oUF2 != "" || oImg != ""
+	var extraFWTmp string
 	if sub == "run" {
 		tmp, err := os.MkdirTemp("", "llgo2-modrun-*")
 		if err != nil {
@@ -283,20 +304,46 @@ func runModuleCmd(sub, dir string, goFiles []string, outPath string, spec *targe
 		}
 		defer os.RemoveAll(tmp)
 		binPath = filepath.Join(tmp, "prog")
-	} else {
-		if outPath == "" {
-			outPath = "a.out"
+		if spec != nil && spec.WasmProvider == "gojs" {
+			binPath = filepath.Join(tmp, "prog.wasm")
+		} else if spec != nil && (spec.WasmProvider == "emscripten" || spec.WasmProfile == target.WasmJ32 || spec.WasmProfile == target.WasmJ64) {
+			binPath = filepath.Join(tmp, "prog.js")
+		} else if spec != nil && spec.IsWasm() {
+			binPath = filepath.Join(tmp, "prog.wasm")
+		} else if spec != nil && spec.Embedded {
+			binPath = filepath.Join(tmp, "prog.elf")
 		}
-		binPath = outPath
+	} else {
+		if outPath == "" && hasExtraFW && spec != nil && spec.Embedded {
+			var err error
+			extraFWTmp, err = os.MkdirTemp("", "llgo2-fwelf-*")
+			if err != nil {
+				fatal(err)
+			}
+			defer os.RemoveAll(extraFWTmp)
+			binPath = filepath.Join(extraFWTmp, "firmware.elf")
+		} else {
+			if outPath == "" {
+				outPath = "a.out"
+			}
+			binPath = outPath
+		}
 	}
 	_, err := driver.BuildModule(driver.BuildModuleRequest{
 		ModuleDir:       dir,
 		EntryPkg:        ".",
 		EntryFiles:      goFiles,
-		GOROOT:          runtime.GOROOT(),
+		GOROOT:          resolveGOROOT(),
 		Target:          spec,
 		Backend:         be,
-		Opts:            backend.Options{OptLevel: opt, EmitObject: true, DebugInfo: debugInfo, FloatToUint32Sat: floatToUint32Sat},
+		Opts: backend.Options{
+			OptLevel:         opt,
+			EmitObject:       true,
+			EnableLTO:        enableLTO,
+			FunctionSections: opt == backend.OptOz || opt == backend.OptOs || spec.Embedded || spec.IsWasm(),
+			DebugInfo:        debugInfo,
+			FloatToUint32Sat: floatToUint32Sat,
+		},
 		CacheDir:        cacheDir,
 		RuntimeC:        rtPath,
 		ExtraLibs:       extraLibs,
@@ -307,8 +354,38 @@ func runModuleCmd(sub, dir string, goFiles []string, outPath string, spec *targe
 	if err != nil {
 		fatal(err)
 	}
+	if sub == "build" && hasExtraFW && spec != nil && spec.Embedded {
+		binFmt := "bin"
+		if strings.HasPrefix(strings.ToLower(spec.BinaryFormat), "esp32") {
+			binFmt = strings.ToLower(spec.BinaryFormat)
+		}
+		if oBin != "" {
+			if err := firmware.ConvertELF(binPath, oBin, binFmt, spec.UF2FamilyID); err != nil {
+				fatal(err)
+			}
+		}
+		if oHex != "" {
+			if err := firmware.ConvertELF(binPath, oHex, "hex", spec.UF2FamilyID); err != nil {
+				fatal(err)
+			}
+		}
+		if oUF2 != "" {
+			if err := firmware.ConvertELF(binPath, oUF2, "uf2", spec.UF2FamilyID); err != nil {
+				fatal(err)
+			}
+		}
+		if oImg != "" {
+			imgFmt := "esp32c3-img"
+			if strings.HasPrefix(strings.ToLower(spec.BinaryFormat), "esp32") {
+				imgFmt = strings.ToLower(spec.BinaryFormat) + "-img"
+			}
+			if err := firmware.ConvertELF(binPath, oImg, imgFmt, spec.UF2FamilyID); err != nil {
+				fatal(err)
+			}
+		}
+	}
 	if sub == "run" {
-		cmd := exec.Command(binPath, progArgs...)
+		cmd := execTargetCmd(spec, binPath, progArgs)
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		if err := cmd.Run(); err != nil {
@@ -318,6 +395,39 @@ func runModuleCmd(sub, dir string, goFiles []string, outPath string, spec *targe
 			fatal(err)
 		}
 	}
+}
+
+func execTargetCmd(spec *target.Spec, binPath string, progArgs []string) *exec.Cmd {
+	if spec != nil && spec.IsWasm() {
+		if spec.WasmProvider == "gojs" {
+			runnerPath := filepath.Join(filepath.Dir(binPath), "gojs_runner.cjs")
+			_ = os.WriteFile(runnerPath, []byte(driver.GoJSRunnerScript), 0o644)
+			args := append([]string{runnerPath, binPath}, progArgs...)
+			return exec.Command("node", args...)
+		}
+		if spec.WasmProvider == "emscripten" || spec.WasmProfile == target.WasmJ32 || spec.WasmProfile == target.WasmJ64 {
+			args := append([]string{binPath}, progArgs...)
+			return exec.Command("node", args...)
+		}
+		args := append([]string{"run", binPath}, progArgs...)
+		return exec.Command("wasmtime", args...)
+	}
+	if spec != nil && spec.Embedded {
+		if strings.HasPrefix(spec.Triple, "thumb") || strings.HasPrefix(spec.Triple, "arm") {
+			return exec.Command("qemu-system-arm",
+				"-M", "mps2-an386", "-cpu", "cortex-m4",
+				"-semihosting-config", "enable=on,target=native",
+				"-nographic", "-monitor", "none", "-serial", "none",
+				"-kernel", binPath)
+		}
+		if strings.HasPrefix(spec.Triple, "riscv32") {
+			return exec.Command("qemu-system-riscv32",
+				"-M", "virt", "-bios", "none",
+				"-nographic", "-monitor", "none",
+				"-kernel", binPath)
+		}
+	}
+	return exec.Command(binPath, progArgs...)
 }
 
 func usage() {

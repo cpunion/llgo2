@@ -142,6 +142,7 @@ const (
 	LinkPy
 	LinkLLGo
 	LinkLLVM
+	LinkWasmImport
 )
 
 func (n LinkNamespace) String() string {
@@ -156,6 +157,8 @@ func (n LinkNamespace) String() string {
 		return "llgo"
 	case LinkLLVM:
 		return "llvm"
+	case LinkWasmImport:
+		return "wasmimport"
 	default:
 		return "go"
 	}

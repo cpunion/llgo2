@@ -821,11 +821,19 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 		}
 	}
 
-	// Seed 1: entry package main().
+	// Seed 1: entry package main() and any //go:wasmexport / //export functions.
 	markPkgReachable(entryPkg)
 	mainSym := entryPkg + ".main"
-	if er := readers[entryPkg]; er != nil && er.Pkg != nil && er.Pkg.Path != "" {
-		mainSym = er.Pkg.Path + ".main"
+	if er := readers[entryPkg]; er != nil && er.Pkg != nil {
+		if er.Pkg.Path != "" {
+			mainSym = er.Pkg.Path + ".main"
+		}
+		for i := range er.Pkg.Funcs {
+			fs := &er.Pkg.Funcs[i]
+			if (fs.Flags & (hir.FlagWasmExport | hir.FlagExport)) != 0 {
+				enqueueFunc(funcKey{pkg: entryPkg, fid: fs.ID})
+			}
+		}
 	}
 	if fk, ok := funcBySym[mainSym]; ok {
 		enqueueFunc(fk)
@@ -1132,6 +1140,12 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 					if realFK, ok := funcBySym[sym]; ok && realFK != fk {
 						markPkgReachable(realFK.pkg)
 						enqueueFunc(realFK)
+					} else if dot := strings.LastIndexByte(sym, '.'); dot > 0 {
+						// Bodyless cross-package linkname targeting an assembly symbol
+						// (e.g. sync -> runtime/internal/atomic.LoadAcquintptr in Go 1.22).
+						if targetPkg := sym[:dot]; readers[targetPkg] != nil {
+							markPkgReachable(targetPkg)
+						}
 					}
 				}
 				continue

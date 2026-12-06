@@ -383,6 +383,12 @@ typedef struct __attribute__((aligned(64))) llgo2_m_state {
     _Atomic int32_t   busy_depth;
 #if defined(__APPLE__) && LLGO2_HAS_PTHREAD
     mach_port_t       mach_thread;
+#elif (defined(__linux__) || defined(__FreeBSD__)) && LLGO2_HAS_PTHREAD
+    pthread_t         pthread_id;
+    _Atomic uint32_t  stw_state;      // 0=running, 1=parked-in-sigurg, 2=busy-in-alloc
+    uintptr_t         stw_sp;
+    uintptr_t         stw_regs[32];
+    int32_t           stw_nregs;
 #endif
 } llgo2_m_state;
 
@@ -656,6 +662,11 @@ static inline llgo2_m_state* llgo2_m_state_claim(void) {
             __llgo2_m_states[i].gc_stack_hi = llgo2_current_stack_top();
 #if defined(__APPLE__) && LLGO2_HAS_PTHREAD
             __llgo2_m_states[i].mach_thread = mach_thread_self();
+#elif (defined(__linux__) || defined(__FreeBSD__)) && LLGO2_HAS_PTHREAD
+            __llgo2_m_states[i].pthread_id = pthread_self();
+            atomic_store_explicit(&__llgo2_m_states[i].stw_state, 0u, memory_order_relaxed);
+            __llgo2_m_states[i].stw_sp = 0;
+            __llgo2_m_states[i].stw_nregs = 0;
 #endif
             int32_t hi = atomic_load_explicit(&g_m_states_hi, memory_order_relaxed);
             while (i + 1 > hi && !atomic_compare_exchange_weak_explicit(
@@ -689,6 +700,10 @@ static inline void llgo2_m_state_release(llgo2_m_state* m) {
     if (mt != MACH_PORT_NULL) {
         mach_port_deallocate(mach_task_self(), mt);
     }
+#elif (defined(__linux__) || defined(__FreeBSD__)) && LLGO2_HAS_PTHREAD
+    atomic_store_explicit(&m->stw_state, 0u, memory_order_relaxed);
+    m->stw_sp = 0;
+    m->stw_nregs = 0;
 #endif
     atomic_store_explicit(&m->in_use, 0u, memory_order_release);
     llgo2_m_states_unlock();
@@ -895,10 +910,35 @@ static inline void select_record_watch(llgo2_coro* c, llgo2_chan* ch, uint8_t is
 }
 
 // Weak cross-unit hooks so small programs don't pull optional subsystems from rt.a.
+extern _Atomic uint32_t __llgo2_wb_enabled;
 #ifdef LLGO2_RT_SINGLE_TU
 extern bool __llgo2_pcln_contains_pc(uintptr_t raw_pc);
+extern void __llgo2_gc_wb_ptr(void** slot, void* new_val);
+extern void __llgo2_gc_wb_range(void* base, int64_t bytes);
 #else
 extern bool __llgo2_pcln_contains_pc(uintptr_t raw_pc) __attribute__((weak));
+extern void __llgo2_gc_wb_ptr(void** slot, void* new_val) __attribute__((weak));
+extern void __llgo2_gc_wb_range(void* base, int64_t bytes) __attribute__((weak));
 #endif
+
+static inline void llgo2_wb_ptr(void** slot, void* new_val) {
+    if (__builtin_expect(atomic_load_explicit(&__llgo2_wb_enabled, memory_order_relaxed) != 0u, 0)) {
+#ifndef LLGO2_RT_SINGLE_TU
+        if (__llgo2_gc_wb_ptr)
+#endif
+            __llgo2_gc_wb_ptr(slot, new_val);
+    }
+}
+
+static inline void llgo2_wb_range(void* base, int64_t bytes) {
+    if (__builtin_expect(atomic_load_explicit(&__llgo2_wb_enabled, memory_order_relaxed) != 0u, 0)) {
+#ifndef LLGO2_RT_SINGLE_TU
+        if (__llgo2_gc_wb_range)
+#endif
+            __llgo2_gc_wb_range(base, bytes);
+    }
+}
+
+void __llgo2_gc_pause_stats(uint64_t* total_ns, uint64_t* max_ns, uint64_t* last_ns, uint64_t* ring256);
 
 #endif // LLGO2_RT_CORE_H

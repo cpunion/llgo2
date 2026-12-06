@@ -23,3 +23,18 @@ func weakMakeStrong(u unsafe.Pointer) unsafe.Pointer {
 	}
 	return rtWeakLoad(u)
 }
+
+// Go 1.23 internal/weak aliases (promoted to stdlib "weak" in Go 1.24).
+//go:linkname internalWeakRegister internal/weak.runtime_registerWeakPointer
+func internalWeakRegister(p unsafe.Pointer) unsafe.Pointer {
+	return weakRegister(p)
+}
+
+//go:linkname internalWeakMakeStrong internal/weak.runtime_makeStrongFromWeak
+func internalWeakMakeStrong(u unsafe.Pointer) unsafe.Pointer {
+	return weakMakeStrong(u)
+}
+
+// Go 1.23-1.24 unique.runtime_registerUniqueMapCleanup hook (replaced by AddCleanup in Go 1.25).
+//go:linkname uniqueRegisterCleanup unique.runtime_registerUniqueMapCleanup
+func uniqueRegisterCleanup(cleanup func()) {}

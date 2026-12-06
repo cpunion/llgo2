@@ -21,6 +21,38 @@ func rtAlloc(size, ptrdata int64, bitmap uint64) unsafe.Pointer
 //go:linkname rtMemmove llvm.memmove
 func rtMemmove(dst, src unsafe.Pointer, size int64, isVolatile bool)
 
+//go:linkname rtWBEnabled runtime.llgo2WBEnabled
+func rtWBEnabled() bool
+
+//go:linkname rtWBRange C.__llgo2_gc_wb_range
+func rtWBRange(base unsafe.Pointer, bytes int64)
+
+func rtWBMemmove(dst, src unsafe.Pointer, size int64) {
+	if size <= 0 || dst == nil || src == nil {
+		return
+	}
+	if rtWBEnabled() && size >= 8 {
+		rtWBRange(dst, size)
+		rtMemmove(dst, src, size, false)
+		rtWBRange(dst, size)
+		return
+	}
+	rtMemmove(dst, src, size, false)
+}
+
+func rtWBMemclr(ptr unsafe.Pointer, size int64) {
+	if size <= 0 || ptr == nil {
+		return
+	}
+	if rtWBEnabled() && size >= 8 {
+		rtWBRange(ptr, size)
+	}
+	rtMemset(ptr, 0, size, false)
+}
+
+//go:linkname rtGCPauseStats C.__llgo2_gc_pause_stats
+func rtGCPauseStats(totalNs, maxNs, lastNs, ring256 *uint64)
+
 //go:linkname rtMemset llvm.memset
 func rtMemset(dst unsafe.Pointer, val byte, size int64, isVolatile bool)
 
@@ -38,6 +70,18 @@ func rtAtomicStorePtr(addr *unsafe.Pointer, val unsafe.Pointer)
 
 //go:linkname rtAtomicSwapPtr C.__llgo2_atomic_swap_ptr
 func rtAtomicSwapPtr(addr *unsafe.Pointer, new unsafe.Pointer) unsafe.Pointer
+
+//llgo:nonblocking
+//go:linkname rtMutexTryLock C.__llgo2_mutex_trylock
+func rtMutexTryLock(state *int64) bool
+
+//llgo:nonblocking
+//go:linkname rtMutexUnlock C.__llgo2_mutex_unlock
+func rtMutexUnlock(state *int64)
+
+//llgo:nonblocking
+//go:linkname rtAtomicLoad64 C.__llgo2_atomic_load64
+func rtAtomicLoad64(p *int64) int64
 
 //go:linkname rtSemaAcquire C.__llgo2_sema_acquire
 func rtSemaAcquire(addr *uint32)

@@ -17,7 +17,10 @@ func TestResolveTargets(t *testing.T) {
 		{"js", "wasm", "", 4, 8, true, false, false},
 		{"wasip1", "wasm", "", 4, 8, true, false, false},
 		{"", "", "emscripten-memory64", 8, 8, false, false, false},
+		{"", "", "esp32", 4, 4, false, false, true},
+		{"", "", "esp32s3", 4, 4, false, false, true},
 		{"", "", "esp32c3", 4, 4, false, false, true},
+		{"", "", "esp32c6", 4, 4, false, false, true},
 		{"", "", "cortex-m4", 4, 4, false, false, true},
 	}
 	seen := make(map[string]string)

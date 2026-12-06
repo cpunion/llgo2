@@ -76,6 +76,7 @@ func ReadMemStats(m *MemStats) {
 		NumGC:      uint32(rtGCCycles()),
 		EnableGC:   true,
 	}
+	rtGCPauseStats(&m.PauseTotalNs, nil, nil, &m.PauseNs[0])
 }
 
 type StackRecord struct {

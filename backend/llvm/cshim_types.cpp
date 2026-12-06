@@ -1,4 +1,5 @@
 #include "cshim_internal.h"
+#include "llvm/IR/MDBuilder.h"
 
 namespace llgo2 {
 
@@ -140,7 +141,8 @@ llvm::StructType* UnitLowering::ifaceStructTy() {
     return go_iface_ty;
 }
 
-llvm::FunctionType* UnitLowering::signatureToLLVMFuncType(uint32_t sigTid, bool withLeadingPtr) {
+llvm::FunctionType* UnitLowering::signatureToLLVMFuncType(uint32_t sigTid, bool withLeadingPtr, llvm::Type** outSRetTy) {
+    if (outSRetTy) *outSRetTy = nullptr;
     std::vector<llvm::Type*> params;
     std::vector<llvm::Type*> results;
     if (withLeadingPtr) {
@@ -160,6 +162,11 @@ llvm::FunctionType* UnitLowering::signatureToLLVMFuncType(uint32_t sigTid, bool 
         retTy = results[0];
     } else if (results.size() > 1) {
         retTy = llvm::StructType::get(ctx, results);
+    }
+    if (go_type_uses_sret(mod, retTy)) {
+        if (outSRetTy) *outSRetTy = retTy;
+        params.insert(params.begin(), llvm::PointerType::getUnqual(ctx));
+        retTy = llvm::Type::getVoidTy(ctx);
     }
     return llvm::FunctionType::get(retTy, params, false);
 }
@@ -416,6 +423,10 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         ft = llvm::FunctionType::get(llvm::Type::getInt8Ty(ctx), {ptrTy, ptrTy, i64Ty}, false);
     } else if (sym == "__llgo2_memmove") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty}, false);
+    } else if (sym == "__llgo2_gc_wb_ptr") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
+    } else if (sym == "__llgo2_gc_wb_range") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
     } else if (sym == "__llgo2_bytes_to_str" || sym == "__llgo2_str_to_bytes" ||
                sym == "__llgo2_runes_to_str" || sym == "__llgo2_str_to_runes") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty}, false);
@@ -481,6 +492,164 @@ llvm::GlobalVariable* UnitLowering::getOrDeclareTlsMState() {
         llvm::GlobalValue::GeneralDynamicTLSModel);
     gv->setAlignment(llvm::Align(ptr_size));
     return gv;
+}
+
+llvm::GlobalVariable* UnitLowering::getOrDeclareWBEnabled() {
+    if (auto* gv = mod.getGlobalVariable("__llgo2_wb_enabled")) return gv;
+    auto* i32Ty = llvm::Type::getInt32Ty(ctx);
+    auto* gv = new llvm::GlobalVariable(
+        mod, i32Ty, false, llvm::GlobalValue::ExternalLinkage,
+        nullptr, "__llgo2_wb_enabled");
+    gv->setAlignment(llvm::Align(4));
+    return gv;
+}
+
+static llvm::MDNode* wbColdWeights(llvm::LLVMContext& ctx) {
+    llvm::MDBuilder mdb(ctx);
+    return mdb.createBranchWeights(1, 2000);
+}
+
+void emit_wb_ptr_before(FuncEmitCtx& fctx, llvm::Value* slotPtr, llvm::Value* newVal) {
+    if (fctx.ul.is_wasm || fctx.ul.is_embedded || !slotPtr) return;
+    auto& builder = fctx.builder;
+    auto& ctx = fctx.sess->ctx;
+    auto* i32Ty = llvm::Type::getInt32Ty(ctx);
+    auto* wbGV = fctx.ul.getOrDeclareWBEnabled();
+    auto* ld = builder.CreateLoad(i32Ty, wbGV);
+    ld->setAlignment(llvm::Align(4));
+    ld->setAtomic(llvm::AtomicOrdering::Monotonic);
+    llvm::Value* active = builder.CreateICmpNE(ld, llvm::ConstantInt::get(i32Ty, 0));
+    auto* slowBB = llvm::BasicBlock::Create(ctx, "wb.slow", fctx.llfn);
+    auto* contBB = llvm::BasicBlock::Create(ctx, "wb.cont", fctx.llfn);
+    builder.CreateCondBr(active, slowBB, contBB, wbColdWeights(ctx));
+
+    builder.SetInsertPoint(slowBB);
+    llvm::Value* nv = newVal ? fctx.ul.coerceValue(builder, newVal, fctx.ptrTy, true)
+                             : llvm::ConstantPointerNull::get(fctx.ptrTy);
+    auto* call = builder.CreateCall(fctx.ul.getOrDeclareRuntime("__llgo2_gc_wb_ptr"), {slotPtr, nv});
+    call->setCallingConv(llvm::CallingConv::C);
+    builder.CreateBr(contBB);
+
+    builder.SetInsertPoint(contBB);
+    fctx.exitBBs[fctx.bi] = contBB;
+}
+
+void emit_wb_store(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* val, bool isVolatile) {
+    auto& builder = fctx.builder;
+    if (fctx.ul.is_wasm || fctx.ul.is_embedded || !dstPtr || !val) {
+        if (dstPtr && val) {
+            auto* st = builder.CreateStore(val, dstPtr);
+            if (isVolatile) st->setVolatile(true);
+        }
+        return;
+    }
+    if (val->getType()->isPointerTy()) {
+        emit_wb_ptr_before(fctx, dstPtr, val);
+        auto* st = builder.CreateStore(val, dstPtr);
+        if (isVolatile) st->setVolatile(true);
+        return;
+    }
+    uint64_t sz = val->getType()->isSized() ? fctx.mod.getDataLayout().getTypeAllocSize(val->getType()) : 0;
+    if (sz < fctx.ul.ptr_size) {
+        auto* st = builder.CreateStore(val, dstPtr);
+        if (isVolatile) st->setVolatile(true);
+        return;
+    }
+    auto& ctx = fctx.sess->ctx;
+    auto* i32Ty = llvm::Type::getInt32Ty(ctx);
+    auto* i64Ty = llvm::Type::getInt64Ty(ctx);
+    auto* wbGV = fctx.ul.getOrDeclareWBEnabled();
+    auto* ld = builder.CreateLoad(i32Ty, wbGV);
+    ld->setAlignment(llvm::Align(4));
+    ld->setAtomic(llvm::AtomicOrdering::Monotonic);
+    llvm::Value* active = builder.CreateICmpNE(ld, llvm::ConstantInt::get(i32Ty, 0));
+    auto* slowBB = llvm::BasicBlock::Create(ctx, "wb.agg.slow", fctx.llfn);
+    auto* fastBB = llvm::BasicBlock::Create(ctx, "wb.agg.fast", fctx.llfn);
+    auto* doneBB = llvm::BasicBlock::Create(ctx, "wb.agg.done", fctx.llfn);
+    builder.CreateCondBr(active, slowBB, fastBB, wbColdWeights(ctx));
+
+    builder.SetInsertPoint(slowBB);
+    auto* szV = llvm::ConstantInt::get(i64Ty, sz);
+    auto* wbRange = fctx.ul.getOrDeclareRuntime("__llgo2_gc_wb_range");
+    builder.CreateCall(wbRange, {dstPtr, szV});
+    auto* stSlow = builder.CreateStore(val, dstPtr);
+    if (isVolatile) stSlow->setVolatile(true);
+    if (!llvm::isa<llvm::ConstantAggregateZero>(val)) {
+        builder.CreateCall(wbRange, {dstPtr, szV});
+    }
+    builder.CreateBr(doneBB);
+
+    builder.SetInsertPoint(fastBB);
+    auto* stFast = builder.CreateStore(val, dstPtr);
+    if (isVolatile) stFast->setVolatile(true);
+    builder.CreateBr(doneBB);
+
+    builder.SetInsertPoint(doneBB);
+    fctx.exitBBs[fctx.bi] = doneBB;
+}
+
+void emit_wb_memmove(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* srcPtr, llvm::Value* byteLen) {
+    auto& builder = fctx.builder;
+    if (fctx.ul.is_wasm || fctx.ul.is_embedded || !dstPtr || !srcPtr || !byteLen) {
+        if (dstPtr && srcPtr && byteLen) {
+            builder.CreateMemMove(dstPtr, llvm::MaybeAlign(1), srcPtr, llvm::MaybeAlign(1), byteLen);
+        }
+        return;
+    }
+    auto& ctx = fctx.sess->ctx;
+    auto* i32Ty = llvm::Type::getInt32Ty(ctx);
+    auto* wbGV = fctx.ul.getOrDeclareWBEnabled();
+    auto* ld = builder.CreateLoad(i32Ty, wbGV);
+    ld->setAlignment(llvm::Align(4));
+    ld->setAtomic(llvm::AtomicOrdering::Monotonic);
+    llvm::Value* active = builder.CreateICmpNE(ld, llvm::ConstantInt::get(i32Ty, 0));
+    auto* slowBB = llvm::BasicBlock::Create(ctx, "wb.mm.slow", fctx.llfn);
+    auto* fastBB = llvm::BasicBlock::Create(ctx, "wb.mm.fast", fctx.llfn);
+    auto* doneBB = llvm::BasicBlock::Create(ctx, "wb.mm.done", fctx.llfn);
+    builder.CreateCondBr(active, slowBB, fastBB, wbColdWeights(ctx));
+
+    builder.SetInsertPoint(slowBB);
+    auto* wbRange = fctx.ul.getOrDeclareRuntime("__llgo2_gc_wb_range");
+    builder.CreateCall(wbRange, {dstPtr, byteLen});
+    builder.CreateMemMove(dstPtr, llvm::MaybeAlign(1), srcPtr, llvm::MaybeAlign(1), byteLen);
+    builder.CreateCall(wbRange, {dstPtr, byteLen});
+    builder.CreateBr(doneBB);
+
+    builder.SetInsertPoint(fastBB);
+    builder.CreateMemMove(dstPtr, llvm::MaybeAlign(1), srcPtr, llvm::MaybeAlign(1), byteLen);
+    builder.CreateBr(doneBB);
+
+    builder.SetInsertPoint(doneBB);
+    fctx.exitBBs[fctx.bi] = doneBB;
+}
+
+void emit_wb_memset_zero(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* byteLen) {
+    auto& builder = fctx.builder;
+    auto& ctx = fctx.sess->ctx;
+    auto* z8 = llvm::ConstantInt::get(llvm::Type::getInt8Ty(ctx), 0);
+    if (fctx.ul.is_wasm || fctx.ul.is_embedded || !dstPtr || !byteLen) {
+        if (dstPtr && byteLen) {
+            builder.CreateMemSet(dstPtr, z8, byteLen, llvm::MaybeAlign(1));
+        }
+        return;
+    }
+    auto* i32Ty = llvm::Type::getInt32Ty(ctx);
+    auto* wbGV = fctx.ul.getOrDeclareWBEnabled();
+    auto* ld = builder.CreateLoad(i32Ty, wbGV);
+    ld->setAlignment(llvm::Align(4));
+    ld->setAtomic(llvm::AtomicOrdering::Monotonic);
+    llvm::Value* active = builder.CreateICmpNE(ld, llvm::ConstantInt::get(i32Ty, 0));
+    auto* slowBB = llvm::BasicBlock::Create(ctx, "wb.zs.slow", fctx.llfn);
+    auto* contBB = llvm::BasicBlock::Create(ctx, "wb.zs.cont", fctx.llfn);
+    builder.CreateCondBr(active, slowBB, contBB, wbColdWeights(ctx));
+
+    builder.SetInsertPoint(slowBB);
+    builder.CreateCall(fctx.ul.getOrDeclareRuntime("__llgo2_gc_wb_range"), {dstPtr, byteLen});
+    builder.CreateBr(contBB);
+
+    builder.SetInsertPoint(contBB);
+    fctx.exitBBs[fctx.bi] = contBB;
+    builder.CreateMemSet(dstPtr, z8, byteLen, llvm::MaybeAlign(1));
 }
 
 llvm::Value* UnitLowering::coerceValue(llvm::IRBuilder<>& builder, llvm::Value* v, llvm::Type* dstTy, bool isUnsigned) {
