@@ -200,24 +200,45 @@ void emit_iface_invoke(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, con
         static_cast<size_t>(wv.aux_int) < ul.types[ifaceTid].fields.size()) {
         sigTid = ul.types[ifaceTid].fields[static_cast<size_t>(wv.aux_int)].type;
     }
-    auto* fty = ul.signatureToLLVMFuncType(sigTid, true);
+    llvm::Type* ifSRetTy = nullptr;
+    auto* fty = ul.signatureToLLVMFuncType(sigTid, true, &ifSRetTy);
     std::vector<llvm::Value*> cargs;
+    llvm::Value* ifSRetPtr = nullptr;
+    unsigned argBase = 1;
+    if (ifSRetTy != nullptr) {
+        llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
+        ifSRetPtr = eb.CreateAlloca(ifSRetTy);
+        cargs.push_back(ifSRetPtr);
+        argBase = 2;
+    }
     cargs.push_back(dataPtr);
     uint16_t n_args = wv.arg_len >= 2 ? wv.arg_len - 2 : 0;
-    for (uint16_t k = 0; k < n_args && (k + 1) < fty->getNumParams(); k++) {
+    for (uint16_t k = 0; k < n_args && (k + argBase) < fty->getNumParams(); k++) {
         uint32_t aid = fctx.arg_of(wv, 1 + k);
-        llvm::Value* av = ul.coerceValue(builder, llvals[aid], fty->getParamType(k + 1), ul.isUnsignedType(wf.values[aid].type));
+        llvm::Value* av = ul.coerceValue(builder, llvals[aid], fty->getParamType(k + argBase), ul.isUnsignedType(wf.values[aid].type));
         cargs.push_back(av);
     }
     llvm::CallInst* ci = builder.CreateCall(fty, fnPtr, cargs);
-    if (!ul.is_wasm && !fctx.eh_lpad_bb && !fctx.coro_has_defer &&
+    if (ifSRetTy != nullptr) {
+        ci->addParamAttr(0, llvm::Attribute::getWithStructRetType(sess->ctx, ifSRetTy));
+    }
+    if (!ul.is_wasm && !fctx.eh_lpad_bb && !fctx.coro_has_defer && ifSRetTy == nullptr &&
         wf.name.find("$prom$") != std::string::npos && str_ends_with(wf.name, "$iface") &&
         fty == llfn->getFunctionType() &&
         wb.term == TermReturn && !wb.values.empty() && vid == wb.values.back() &&
         (fty->getReturnType()->isVoidTy() || wb.ret_val == vid)) {
         ci->setTailCallKind(llvm::CallInst::TCK_MustTail);
     }
-    if (!fty->getReturnType()->isVoidTy()) llvals[vid] = ci;
+    if (ifSRetTy != nullptr) {
+        if (fctx.valDataUseCount[vid] > 0) {
+            fctx.callSRetSlot[vid] = ifSRetPtr;
+            if (fctx.sretNeedsVal[vid]) {
+                llvals[vid] = builder.CreateLoad(ifSRetTy, ifSRetPtr);
+            }
+        }
+    } else if (!fty->getReturnType()->isVoidTy()) {
+        llvals[vid] = ci;
+    }
 }
 
 void emit_type_assert(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty) {

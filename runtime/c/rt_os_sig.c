@@ -19,7 +19,11 @@ bool __llgo2_memequal(const void* a, const void* b, int64_t size) {
 }
 
 void __llgo2_memmove(void* dst, const void* src, int64_t size) {
-    if (size > 0 && dst && src) memmove(dst, src, (size_t)size);
+    if (size > 0 && dst && src) {
+        if (size >= (int64_t)sizeof(void*)) llgo2_wb_range(dst, size);
+        memmove(dst, src, (size_t)size);
+        if (size >= (int64_t)sizeof(void*)) llgo2_wb_range(dst, size);
+    }
 }
 
 int32_t __llgo2_sysctl_i32(const char* name, int64_t nlen, int32_t* out_val) {
@@ -62,14 +66,17 @@ int32_t __llgo2_sysctl_bytes(const char* name, int64_t nlen, void* out, int64_t 
 // --- Real C11 atomic & multi-core pthread semaphore hooks for GOROOT sync/atomic & sync ---
 
 bool __llgo2_atomic_cas_ptr(void** addr, void* old_val, void* new_val) {
+    llgo2_wb_ptr(addr, new_val);
     return __atomic_compare_exchange_n(addr, &old_val, new_val, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 }
 
 void __llgo2_atomic_store_ptr(void** addr, void* val) {
+    llgo2_wb_ptr(addr, val);
     __atomic_store_n(addr, val, __ATOMIC_SEQ_CST);
 }
 
 void* __llgo2_atomic_swap_ptr(void** addr, void* new_val) {
+    llgo2_wb_ptr(addr, new_val);
     return __atomic_exchange_n(addr, new_val, __ATOMIC_SEQ_CST);
 }
 
@@ -742,7 +749,10 @@ void __llgo2_exit(int32_t code) {
 }
 
 void __llgo2_memclr(void* ptr, int64_t size) {
-    if (ptr && size > 0) memset(ptr, 0, (size_t)size);
+    if (ptr && size > 0) {
+        if (size >= (int64_t)sizeof(void*)) llgo2_wb_range(ptr, size);
+        memset(ptr, 0, (size_t)size);
+    }
 }
 
 int64_t __llgo2_getpagesize(void) {

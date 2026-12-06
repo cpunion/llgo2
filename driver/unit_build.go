@@ -193,6 +193,15 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			HasClosureEnv: len(fs.ParamNames) > 0 && reader.Pkg.Str(fs.ParamNames[0]) == ".env",
 			NoInline:      (fs.Flags & hir.FlagNoInline) != 0,
 		}
+		if fs.LinkNamespace == directive.LinkWasmImport && fs.LinkSymbol != 0 {
+			if modName, impName, ok := strings.Cut(reader.Pkg.Str(fs.LinkSymbol), "\x1f"); ok {
+				fd.WasmImportModule = modName
+				fd.WasmImportName = impName
+			}
+		}
+		if (fs.Flags & hir.FlagWasmExport) != 0 {
+			fd.WasmExportName = sym
+		}
 		classifyFuncDecl(spec, unit.Types, &fd)
 		unit.Decls = append(unit.Decls, fd)
 
@@ -378,6 +387,14 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 
 	if optLevel >= 2 && inlineIdx != nil && !hir.SkipCrossPkgInline(reader.Pkg.Path) {
 		importCrossPkgInlines(unit, reader.Pkg.Path, inlineIdx, spec, optLevel)
+	}
+
+	// M24: Rewrite heap/global pointer-containing OpStore -> OpWriteBarrier on
+	// native GoGC targets (100% of stack and NoScan scalar stores remain unbarriered).
+	if spec != nil && !spec.Embedded && !spec.IsWasm() && spec.DefaultGC == target.GCGoGC {
+		for _, fn := range unit.Funcs {
+			gcpass.PruneWriteBarriers(fn, unit.Types, true)
+		}
 	}
 
 	// Compute exact GC pointer descriptors (PtrData + 64-word Bitmap) for every type.

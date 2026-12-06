@@ -36,6 +36,7 @@ type Backend struct {
 	spec             *target.Spec
 	optLevel         backend.OptLevel
 	functionSections bool
+	irOnly           bool
 
 	mu     sync.Mutex
 	closed bool
@@ -58,6 +59,7 @@ func New(spec *target.Spec, optLevel backend.OptLevel, functionSections bool) (*
 	if err != nil {
 		return nil, err
 	}
+	b.irOnly = C.llgo2_session_has_target_machine(sess) == 0
 	b.idle = append(b.idle, sess)
 	b.all = append(b.all, sess)
 	return b, nil
@@ -151,13 +153,15 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 	}
 	defer b.releaseSession(sess)
 
+	needExternalObj := b.irOnly && opts.EmitObject
 	copts := C.llgo2_compile_opts{
 		opt_level:           C.uint8_t(opts.OptLevel),
-		emit_object:         boolU8(opts.EmitObject),
-		emit_ir:             boolU8(opts.EmitIR),
+		emit_object:         boolU8(opts.EmitObject && !needExternalObj),
+		emit_ir:             boolU8(opts.EmitIR || needExternalObj),
 		emit_bitcode:        boolU8(opts.EmitBitcode),
 		debug_info:          boolU8(opts.DebugInfo),
 		float_to_uint32_sat: boolU8(opts.FloatToUint32Sat),
+		goroot_minor:        C.uint8_t(opts.GOROOTMinor),
 	}
 	var cres C.llgo2_compile_result
 	var cErr *C.char
@@ -207,6 +211,16 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 	if cres.ir_len > 0 && cres.ir_text != nil {
 		res.IR = C.GoStringN(cres.ir_text, C.int(cres.ir_len))
 	}
+	if needExternalObj {
+		obj, herr := compileIRViaExternalClang(b.spec, res.IR, opts.OptLevel, b.functionSections || opts.FunctionSections)
+		if herr != nil {
+			return nil, fmt.Errorf("backend/llvm: %w", herr)
+		}
+		res.Object = obj
+		if !opts.EmitIR {
+			res.IR = ""
+		}
+	}
 	return res, nil
 }
 
@@ -222,13 +236,15 @@ func (b *Backend) CompileLL(llText string, opts backend.Options) (*backend.Resul
 	}
 	defer b.releaseSession(sess)
 
+	needExternalObj := b.irOnly && opts.EmitObject
 	copts := C.llgo2_compile_opts{
 		opt_level:           C.uint8_t(opts.OptLevel),
-		emit_object:         boolU8(opts.EmitObject),
-		emit_ir:             boolU8(opts.EmitIR),
+		emit_object:         boolU8(opts.EmitObject && !needExternalObj),
+		emit_ir:             boolU8(opts.EmitIR || needExternalObj),
 		emit_bitcode:        boolU8(opts.EmitBitcode),
 		debug_info:          boolU8(opts.DebugInfo),
 		float_to_uint32_sat: boolU8(opts.FloatToUint32Sat),
+		goroot_minor:        C.uint8_t(opts.GOROOTMinor),
 	}
 	var cres C.llgo2_compile_result
 	var cErr *C.char
@@ -261,6 +277,89 @@ func (b *Backend) CompileLL(llText string, opts backend.Options) (*backend.Resul
 	}
 	if cres.ir_len > 0 && cres.ir_text != nil {
 		res.IR = C.GoStringN(cres.ir_text, C.int(cres.ir_len))
+	}
+	if needExternalObj {
+		obj, herr := compileIRViaExternalClang(b.spec, res.IR, opts.OptLevel, b.functionSections || opts.FunctionSections)
+		if herr != nil {
+			return nil, fmt.Errorf("backend/llvm: %w", herr)
+		}
+		res.Object = obj
+		if !opts.EmitIR {
+			res.IR = ""
+		}
+	}
+	return res, nil
+}
+
+// LinkThinLTO runs in-process LLVM 22 parallel ThinLTO across Go and C/C++
+// bitcode inputs, writing native object files into outDir (reusing cacheDir).
+func (b *Backend) LinkThinLTO(bcPaths []string, outDir, cacheDir string, optLevel backend.OptLevel) ([]string, error) {
+	if len(bcPaths) == 0 {
+		return nil, nil
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return nil, err
+	}
+	if cacheDir != "" {
+		_ = os.MkdirAll(cacheDir, 0o755)
+	}
+	triple := ""
+	cpu := ""
+	features := ""
+	if b.spec != nil {
+		triple = b.spec.Triple
+		cpu = b.spec.CPU
+		features = b.spec.Features
+	}
+	cTriple := C.CString(triple)
+	defer C.free(unsafe.Pointer(cTriple))
+	cCPU := C.CString(cpu)
+	defer C.free(unsafe.Pointer(cCPU))
+	cFeat := C.CString(features)
+	defer C.free(unsafe.Pointer(cFeat))
+	cCache := C.CString(cacheDir)
+	defer C.free(unsafe.Pointer(cCache))
+	cOut := C.CString(outDir)
+	defer C.free(unsafe.Pointer(cOut))
+
+	cPaths := make([]*C.char, len(bcPaths))
+	for i, p := range bcPaths {
+		cPaths[i] = C.CString(p)
+	}
+	defer func() {
+		for _, cp := range cPaths {
+			C.free(unsafe.Pointer(cp))
+		}
+	}()
+
+	var outArr **C.char
+	var outN C.size_t
+	var cErr *C.char
+	rc := C.llgo2_run_thinlto(
+		cTriple, cCPU, cFeat,
+		C.uint8_t(optLevel),
+		cCache, cOut,
+		(**C.char)(unsafe.Pointer(&cPaths[0])), C.size_t(len(cPaths)),
+		&outArr, &outN, &cErr,
+	)
+	if rc != 0 {
+		msg := "ThinLTO failed"
+		if cErr != nil {
+			msg = C.GoString(cErr)
+			C.llgo2_string_free(cErr)
+		}
+		return nil, fmt.Errorf("backend/llvm: %s", msg)
+	}
+	defer C.llgo2_string_array_free(outArr, outN)
+
+	res := make([]string, 0, int(outN))
+	if outN > 0 && outArr != nil {
+		slice := unsafe.Slice(outArr, int(outN))
+		for _, p := range slice {
+			if p != nil {
+				res = append(res, C.GoString(p))
+			}
+		}
 	}
 	return res, nil
 }

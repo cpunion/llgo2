@@ -84,6 +84,12 @@ func timeRuntimeNow() (sec int64, nsec int32, mono int64) {
 	return sec, nsec, mono
 }
 
+// Go 1.22-1.23 time.now (renamed to time.runtimeNow in Go 1.24).
+//go:linkname timeNowLegacy time.now
+func timeNowLegacy() (sec int64, nsec int32, mono int64) {
+	return timeRuntimeNow()
+}
+
 //go:linkname timeRuntimeNano time.runtimeNano
 func timeRuntimeNano() int64 {
 	if b := rtSynctestCurBubble(); b != nil {

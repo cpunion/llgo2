@@ -202,7 +202,8 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         if ((wv.flags & FlagStackSlice) != 0 && elemSz > 0 && !is_resume_fn) {
             if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(capV)) {
                 int64_t cval = ci->getSExtValue();
-                if (cval > 0 && cval <= 4096 && cval * elemSz <= 4096) {
+                int64_t maxStackBytes = ul.is_embedded ? 512 : 16384;
+                if (cval > 0 && cval <= maxStackBytes && cval * elemSz <= maxStackBytes) {
                     llvm::Value* zero64 = llvm::ConstantInt::get(i64Ty, 0);
                     llvm::Value* badLen = builder.CreateOr(
                         builder.CreateICmpSLT(lenV, zero64),
@@ -278,14 +279,20 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         slicePhi->addIncoming(fastSlice, fastBB);
         slicePhi->addIncoming(grownSlice, growBB);
         llvm::Value* ptr = builder.CreateExtractValue(slicePhi, {0});
+        uint32_t sliceElemTid = (wv.type < ul.types.size()) ? ul.types[wv.type].elem : 0;
+        bool elemHasPtr = (sliceElemTid > 0 && sliceElemTid < ul.types.size() && ul.types[sliceElemTid].ptr_data > 0);
         for (uint16_t k = 0; k < nElems; k++) {
             uint32_t evId = arg_of(wv, 1 + k);
             llvm::Value* ev = llvals[evId];
-            llvm::Type* elemTy = (wv.type < ul.types.size()) ? ul.toLLVMType(ul.types[wv.type].elem) : ev->getType();
+            llvm::Type* elemTy = (sliceElemTid > 0) ? ul.toLLVMType(sliceElemTid) : ev->getType();
             ev = ul.coerceValue(builder, ev, elemTy, ul.isUnsignedType(wf.values[evId].type));
             llvm::Value* idxV = (k == 0) ? oldLen : builder.CreateAdd(oldLen, llvm::ConstantInt::get(i64Ty, k));
             llvm::Value* dst = builder.CreateInBoundsGEP(elemTy, ptr, idxV);
-            builder.CreateStore(ev, dst);
+            if (elemHasPtr && !ul.is_wasm && !ul.is_embedded) {
+                emit_wb_store(fctx, dst, ev, false);
+            } else {
+                builder.CreateStore(ev, dst);
+            }
         }
         llvals[vid] = slicePhi;
         break;
@@ -485,7 +492,12 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
             builder.CreateStore(kv, ktmp);
             slotPtr = builder.CreateCall(ul.getOrDeclareRuntime("runtime.mapassign"), {mapRT, mp, ktmp});
         }
-        builder.CreateStore(vv, slotPtr);
+        bool mapValHasPtr = (etid > 0 && etid < ul.types.size() && ul.types[etid].ptr_data > 0);
+        if (mapValHasPtr && !ul.is_wasm && !ul.is_embedded) {
+            emit_wb_store(fctx, slotPtr, vv, false);
+        } else {
+            builder.CreateStore(vv, slotPtr);
+        }
         break;
     }
     case OpMapGet: {
@@ -797,11 +809,23 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         auto* zeroMemBB = llvm::BasicBlock::Create(sess->ctx, "apps.zero", llfn);
         llvm::Value* hasSrcPtr = builder.CreateICmpNE(srcPtr, llvm::ConstantPointerNull::get(ptrTy));
         builder.CreateCondBr(hasSrcPtr, cpyMemBB, zeroMemBB);
+        uint32_t appElemTid = (wv.type < ul.types.size()) ? ul.types[wv.type].elem : 0;
+        bool appElemHasPtr = (appElemTid > 0 && appElemTid < ul.types.size() && ul.types[appElemTid].ptr_data > 0);
         builder.SetInsertPoint(cpyMemBB);
-        builder.CreateMemMove(dstOff, llvm::MaybeAlign(1), srcPtr, llvm::MaybeAlign(1), byteLen);
+        if (appElemHasPtr && !ul.is_wasm && !ul.is_embedded) {
+            emit_wb_memmove(fctx, dstOff, srcPtr, byteLen);
+        } else {
+            builder.CreateMemMove(dstOff, llvm::MaybeAlign(1), srcPtr, llvm::MaybeAlign(1), byteLen);
+        }
+        llvm::BasicBlock* cpyEndBB = builder.GetInsertBlock();
         builder.CreateBr(joinBB);
         builder.SetInsertPoint(zeroMemBB);
-        builder.CreateMemSet(dstOff, llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0), byteLen, llvm::MaybeAlign(1));
+        if (appElemHasPtr && !ul.is_wasm && !ul.is_embedded) {
+            emit_wb_memset_zero(fctx, dstOff, byteLen);
+        } else {
+            builder.CreateMemSet(dstOff, llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0), byteLen, llvm::MaybeAlign(1));
+        }
+        llvm::BasicBlock* zeroEndBB = builder.GetInsertBlock();
         builder.CreateBr(joinBB);
 
         builder.SetInsertPoint(growBB);
@@ -817,8 +841,8 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         exitBBs[bi] = joinBB;
         auto* slicePhi = builder.CreatePHI(ul.sliceStructTy(), 4);
         slicePhi->addIncoming(fastSlice, fastBB);
-        slicePhi->addIncoming(fastSlice, cpyMemBB);
-        slicePhi->addIncoming(fastSlice, zeroMemBB);
+        slicePhi->addIncoming(fastSlice, cpyEndBB);
+        slicePhi->addIncoming(fastSlice, zeroEndBB);
         slicePhi->addIncoming(grownSlice, growBB);
         llvals[vid] = slicePhi;
         break;

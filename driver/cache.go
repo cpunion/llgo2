@@ -16,6 +16,7 @@ import (
 
 	"github.com/xgo-dev/llgo2/backend"
 	"github.com/xgo-dev/llgo2/hir"
+	"github.com/xgo-dev/llgo2/target"
 )
 
 // Cache manages content-addressed .llgounified (Unified HIR) and .o artifacts
@@ -156,6 +157,63 @@ func (c *Cache) StoreObj(objKey string, objBytes []byte) (string, error) {
 	return objPath, nil
 }
 
+// LookupObjs retrieves one or more cached object file paths for objKey,
+// supporting both single-object (.o) and parallel CGU-sharded (.s0.o..sK.o) entries.
+func (c *Cache) LookupObjs(objKey string) ([]string, bool) {
+	if c == nil || c.Dir == "" {
+		return nil, false
+	}
+	single := filepath.Join(c.Dir, objKey+".o")
+	if _, err := os.Stat(single); err == nil {
+		return []string{single}, true
+	}
+	manifest := filepath.Join(c.Dir, objKey+".shards")
+	raw, err := os.ReadFile(manifest)
+	if err != nil {
+		return nil, false
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || n <= 1 || n > 16 {
+		return nil, false
+	}
+	paths := make([]string, n)
+	for i := 0; i < n; i++ {
+		p := filepath.Join(c.Dir, fmt.Sprintf("%s.s%d.o", objKey, i))
+		if _, err := os.Stat(p); err != nil {
+			return nil, false
+		}
+		paths[i] = p
+	}
+	return paths, true
+}
+
+// StoreObjs atomically persists one or more CGU-sharded object files under objKey.
+func (c *Cache) StoreObjs(objKey string, blobs [][]byte) ([]string, error) {
+	if c == nil || c.Dir == "" || len(blobs) == 0 {
+		return nil, nil
+	}
+	if len(blobs) == 1 {
+		p, err := c.StoreObj(objKey, blobs[0])
+		if err != nil {
+			return nil, err
+		}
+		return []string{p}, nil
+	}
+	paths := make([]string, len(blobs))
+	for i, b := range blobs {
+		p := filepath.Join(c.Dir, fmt.Sprintf("%s.s%d.o", objKey, i))
+		if err := writeAtomic(p, b); err != nil {
+			return nil, err
+		}
+		paths[i] = p
+	}
+	manifest := filepath.Join(c.Dir, objKey+".shards")
+	if err := writeAtomic(manifest, []byte(strconv.Itoa(len(blobs)))); err != nil {
+		return nil, err
+	}
+	return paths, nil
+}
+
 // Lookup retrieves a cached Unified HIR Reader (lazy Sec 3!) and object file
 // path when actionID is present in the cache.
 func (c *Cache) Lookup(actionID string) (reader *hir.Reader, objPath string, ok bool) {
@@ -256,51 +314,74 @@ func (c *Cache) LookupAsm(actionID string) []string {
 	return paths
 }
 
-// GetOrCompileRuntime compiles runtimeC into a relocatable .o with section-level
-// dead-stripping flags and caches it by content hash + target + opt level.
-// Because runtimeC may #include sibling .c/.h files in its directory, both the
-// fast (mtime, size) sidecar check and the SHA-256 hash cover all sibling .c/.h
-// files in filepath.Dir(runtimeC).
+// GetOrCompileRuntime compiles runtimeC into a relocatable .o/.a with
+// section-level dead-stripping flags and caches it by content hash + target + opt level.
 func (c *Cache) GetOrCompileRuntime(runtimeC, goos, targetFP string, opt backend.OptLevel, tmpDir string) (string, error) {
+	return c.GetOrCompileRuntimeForTarget(runtimeC, &target.Spec{GOOS: goos}, targetFP, opt, tmpDir)
+}
+
+// GetOrCompileRuntimeForTarget compiles the appropriate C runtime (native
+// modular llgo2_rt.c or freestanding llgo2_wasm_rt.c for Wasm/Embedded targets)
+// and caches it by content hash + target + opt level.
+func (c *Cache) GetOrCompileRuntimeForTarget(runtimeC string, spec *target.Spec, targetFP string, opt backend.OptLevel, tmpDir string) (string, error) {
 	if runtimeC == "" {
 		return "", nil
 	}
+	goos := ""
+	if spec != nil {
+		goos = spec.GOOS
+	}
+	isFreestanding := spec != nil && (spec.IsWasm() || spec.Embedded)
+	if isFreestanding && filepath.Base(runtimeC) == "llgo2_rt.c" {
+		cand := filepath.Join(filepath.Dir(runtimeC), "llgo2_wasm_rt.c")
+		if _, err := os.Stat(cand); err == nil {
+			runtimeC = cand
+		}
+	}
 	rtDir := filepath.Dir(runtimeC)
-	entries, err := os.ReadDir(rtDir)
 	var rtFiles []string
 	var maxMtime, sumSize int64
-	if err == nil {
-		for _, de := range entries {
-			if de.IsDir() {
-				continue
-			}
-			name := de.Name()
-			if !strings.HasSuffix(name, ".c") && !strings.HasSuffix(name, ".h") {
-				continue
-			}
-			full := filepath.Join(rtDir, name)
-			if st, serr := de.Info(); serr == nil {
-				rtFiles = append(rtFiles, full)
-				if mt := st.ModTime().UnixNano(); mt > maxMtime {
-					maxMtime = mt
-				}
-				sumSize += st.Size()
-			}
-		}
-		sort.Strings(rtFiles)
-	}
-	if len(rtFiles) == 0 {
+	if isFreestanding {
 		rtFiles = []string{runtimeC}
 		if st, serr := os.Stat(runtimeC); serr == nil {
 			maxMtime = st.ModTime().UnixNano()
 			sumSize = st.Size()
+		}
+	} else {
+		entries, err := os.ReadDir(rtDir)
+		if err == nil {
+			for _, de := range entries {
+				if de.IsDir() {
+					continue
+				}
+				name := de.Name()
+				if !strings.HasSuffix(name, ".c") && !strings.HasSuffix(name, ".h") {
+					continue
+				}
+				full := filepath.Join(rtDir, name)
+				if st, serr := de.Info(); serr == nil {
+					rtFiles = append(rtFiles, full)
+					if mt := st.ModTime().UnixNano(); mt > maxMtime {
+						maxMtime = mt
+					}
+					sumSize += st.Size()
+				}
+			}
+			sort.Strings(rtFiles)
+		}
+		if len(rtFiles) == 0 {
+			rtFiles = []string{runtimeC}
+			if st, serr := os.Stat(runtimeC); serr == nil {
+				maxMtime = st.ModTime().UnixNano()
+				sumSize = st.Size()
+			}
 		}
 	}
 
 	// Check if modular parallel runtime units exist (rt_core.h + rt_*.c alongside llgo2_rt.c).
 	var rtUnits []string
 	rtCoreH := filepath.Join(rtDir, "rt_core.h")
-	if filepath.Base(runtimeC) == "llgo2_rt.c" {
+	if !isFreestanding && filepath.Base(runtimeC) == "llgo2_rt.c" {
 		if _, serr := os.Stat(rtCoreH); serr == nil {
 			for _, f := range rtFiles {
 				base := filepath.Base(f)
@@ -312,10 +393,81 @@ func (c *Cache) GetOrCompileRuntime(runtimeC, goos, targetFP string, opt backend
 	}
 	useParallelArchive := len(rtUnits) > 0
 
+	optFlag := "-O2"
+	switch opt {
+	case backend.OptO0:
+		optFlag = "-O0"
+	case backend.OptOz, backend.OptOs:
+		optFlag = "-Oz"
+	}
+	var extraCCFlags []string
+	if isFreestanding {
+		rtOptFlag := optFlag
+		// Keep Wasm GCLinear runtime hot loops at -O2 even under -Oz so wasm-gc-reclaim
+		// stays at full speed while --gc-sections strips all unused functions (~1.6 KB println).
+		if spec.IsWasm() && (opt == backend.OptOz || opt == backend.OptOs) {
+			rtOptFlag = "-O2"
+		}
+		extraCCFlags = []string{"-c", rtOptFlag, "-ffreestanding", "-ffunction-sections", "-fdata-sections"}
+		if spec.IsWasm() {
+			isGoJS := spec.WasmProvider == "gojs"
+			isWasm64 := spec.WasmProfile == target.WasmJ64 || strings.HasPrefix(spec.Triple, "wasm64")
+			isEmscripten := !isGoJS && (spec.WasmProvider == "emscripten" || spec.WasmProfile == target.WasmJ32 || spec.WasmProfile == target.WasmJ64 || strings.Contains(spec.Triple, "emscripten"))
+			if isWasm64 {
+				extraCCFlags = append(extraCCFlags, "--target=wasm64-unknown-emscripten", "-DLLGO2_WASM_WIDE_GO=1")
+			} else if isEmscripten {
+				extraCCFlags = append(extraCCFlags, "--target=wasm32-unknown-emscripten")
+				if spec.IsWasm32WideGo() {
+					extraCCFlags = append(extraCCFlags, "-DLLGO2_WASM_WIDE_GO=1")
+				}
+			} else {
+				extraCCFlags = append(extraCCFlags, "--target=wasm32-unknown-unknown")
+				if spec.IsWasm32WideGo() {
+					extraCCFlags = append(extraCCFlags, "-DLLGO2_WASM_WIDE_GO=1")
+				}
+			}
+			if isEmscripten {
+				extraCCFlags = append(extraCCFlags, "-DLLGO2_EMSCRIPTEN=1")
+			} else if isGoJS {
+				extraCCFlags = append(extraCCFlags, "-DLLGO2_GOJS=1")
+			} else if spec.WasmProfile == target.WasmW32 || spec.GOOS == "wasip1" {
+				extraCCFlags = append(extraCCFlags, "-DLLGO2_WASI=1")
+			}
+		} else if spec.Embedded {
+			extraCCFlags = append(extraCCFlags, "-DLLGO2_BAREMETAL=1")
+			switch {
+			case strings.HasPrefix(spec.Triple, "thumb") || strings.HasPrefix(spec.Triple, "arm"):
+				cpu := spec.CPU
+				if cpu == "" {
+					cpu = "cortex-m4"
+				}
+				extraCCFlags = append(extraCCFlags, "--target=thumbv7em-none-eabi", "-mcpu="+cpu, "-mthumb")
+			case strings.HasPrefix(spec.Triple, "riscv32"):
+				extraCCFlags = append(extraCCFlags, "--target=riscv32-unknown-elf", "-march=rv32imc", "-mabi=ilp32")
+			case spec.IsXtensa():
+				extraCCFlags = append(extraCCFlags, "--target="+spec.Triple)
+				if spec.CPU != "" {
+					extraCCFlags = append(extraCCFlags, "-mcpu="+spec.CPU)
+				}
+			default:
+				extraCCFlags = append(extraCCFlags, "--target="+spec.Triple)
+			}
+		}
+		if spec.DefaultGC == target.GCNoGC {
+			extraCCFlags = append(extraCCFlags, "-DLLGO2_GC_NOGC=1")
+		}
+	} else {
+		extraCCFlags = []string{"-c", optFlag, "-ffunction-sections", "-fdata-sections", "-funwind-tables", "-fexceptions"}
+		if goos == "darwin" {
+			extraCCFlags = append(extraCCFlags, "-mmacosx-version-min=14.0")
+		}
+	}
+	ccFlagsKey := strings.Join(extraCCFlags, " ")
+
 	// Fast path: check (maxMtime, sumSize, fileCount) sidecar so warm builds skip reading & hashing.
 	var metaPath string
 	if c != nil && c.Dir != "" && sumSize > 0 {
-		mh := sha256.Sum256([]byte(fmt.Sprintf("v4\x00%s\x00%s\x00%s\x00%d\x00%d", runtimeC, goos, targetFP, opt, len(rtFiles))))
+		mh := sha256.Sum256([]byte(fmt.Sprintf("v5\x00%s\x00%s\x00%s\x00%s\x00%d\x00%d", runtimeC, goos, targetFP, ccFlagsKey, opt, len(rtFiles))))
 		metaPath = filepath.Join(c.Dir, "rtmeta_"+hex.EncodeToString(mh[:8])+".txt")
 		if mb, err := os.ReadFile(metaPath); err == nil {
 			parts := strings.Split(strings.TrimSpace(string(mb)), "\n")
@@ -332,7 +484,7 @@ func (c *Cache) GetOrCompileRuntime(runtimeC, goos, targetFP string, opt backend
 		}
 	}
 	h := sha256.New()
-	fmt.Fprintf(h, "rt=v4\ngoos=%s\ntarget=%s\nopt=%d\npar=%v\n", goos, targetFP, opt, useParallelArchive)
+	fmt.Fprintf(h, "rt=v5\ngoos=%s\ntarget=%s\ncc=%s\nopt=%d\npar=%v\n", goos, targetFP, ccFlagsKey, opt, useParallelArchive)
 	for _, f := range rtFiles {
 		data, rerr := os.ReadFile(f)
 		if rerr != nil {
@@ -356,18 +508,6 @@ func (c *Cache) GetOrCompileRuntime(runtimeC, goos, targetFP string, opt backend
 			}
 			return outPath, nil
 		}
-	}
-
-	optFlag := "-O2"
-	switch opt {
-	case backend.OptO0:
-		optFlag = "-O0"
-	case backend.OptOz, backend.OptOs:
-		optFlag = "-Oz"
-	}
-	extraCCFlags := []string{"-c", optFlag, "-ffunction-sections", "-fdata-sections", "-funwind-tables", "-fexceptions"}
-	if goos == "darwin" {
-		extraCCFlags = append(extraCCFlags, "-mmacosx-version-min=14.0")
 	}
 
 	seq := atomic.AddUint64(&atomicTmpSeq, 1)
@@ -412,9 +552,16 @@ func (c *Cache) GetOrCompileRuntime(runtimeC, goos, targetFP string, opt backend
 			return "", err
 		}
 	} else {
+		ccBin := "clang"
+		if spec != nil && spec.IsXtensa() {
+			ccBin = findExternalXtensaClang()
+			if ccBin == "" {
+				return "", fmt.Errorf("driver: Xtensa target %q requires Espressif LLVM 22 (esp-clang); install esp-clang or set LLGO2_ESP_CLANG", spec.Triple)
+			}
+		}
 		tmpObj := fmt.Sprintf("%s.%d.%d.tmp.o", outPath, os.Getpid(), seq)
 		args := append(append([]string(nil), extraCCFlags...), runtimeC, "-o", tmpObj)
-		cmd := exec.Command("clang", args...)
+		cmd := exec.Command(ccBin, args...)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			_ = os.Remove(tmpObj)
 			return "", fmt.Errorf("driver: compile runtime C failed: %v\n%s", err, string(out))

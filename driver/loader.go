@@ -342,6 +342,25 @@ func NewLoader(mod *ModuleInfo, goroot string, spec *target.Spec, overlay map[st
 		tags[bt] = true
 	}
 	gorootMinor := detectGOROOTMinor(goroot)
+	// Match Go's per-version default buildcfg experiment tags so unmodified GOROOT
+	// stdlib packages select the exact same source files as official `go`.
+	switch spec.GOARCH {
+	case "amd64", "arm64", "loong64", "ppc64", "ppc64le", "riscv64":
+		tags["goexperiment.regabiwrappers"] = true
+		tags["goexperiment.regabiargs"] = true
+	}
+	if gorootMinor > 0 && gorootMinor <= 24 {
+		tags["goexperiment.coverageredesign"] = true
+	}
+	if gorootMinor == 22 {
+		tags["goexperiment.allocheaders"] = true
+		tags["goexperiment.exectracer2"] = true
+	}
+	if gorootMinor == 24 || gorootMinor == 25 {
+		tags["goexperiment.aliastypeparams"] = true
+		tags["goexperiment.swissmap"] = true
+		tags["goexperiment.synchashtriemap"] = true
+	}
 	if gorootMinor >= 27 {
 		// Go 1.27 enables GOEXPERIMENT=jsonv2 in its baseline buildcfg.
 		tags["goexperiment.jsonv2"] = true
@@ -535,12 +554,17 @@ func (l *Loader) LoadGraph(entryRel string) ([]*PackageFiles, error) {
 		// without a Go import statement (e.g. sync/atomic/asm.s -> internal/runtime/atomic
 		// -> internal/cpu.ARM64). Ensure those packages are present in the build graph.
 		if l.GOROOT != "" {
-			if impPath == "sync/atomic" {
-				if err := visit("internal/runtime/atomic"); err != nil {
+			gminor := detectGOROOTMinor(l.GOROOT)
+			if impPath == "sync/atomic" || impPath == "sync" {
+				atomPkg := "internal/runtime/atomic"
+				if gminor > 0 && gminor <= 22 {
+					atomPkg = "runtime/internal/atomic"
+				}
+				if err := visit(atomPkg); err != nil {
 					return err
 				}
 			}
-			if impPath == "internal/runtime/atomic" {
+			if impPath == "internal/runtime/atomic" || impPath == "runtime/internal/atomic" {
 				if err := visit("internal/cpu"); err != nil {
 					return err
 				}
@@ -560,7 +584,10 @@ func (l *Loader) LoadGraph(entryRel string) ([]*PackageFiles, error) {
 	// user package uses Go maps (implemented by unmodified GOROOT
 	// internal/runtime/maps via runtime.map* entrypoints), ensure "runtime" and
 	// its transitive dependencies are present before the entry package.
-	if l.GOROOT != "" && loaded["runtime"] == nil {
+	// On freestanding Wasm/Embedded targets, llgo2_wasm_rt.c provides weak
+	// runtime.map* directly, so do not force GOROOT runtime unless explicitly imported.
+	isFreestanding := l.Target != nil && (l.Target.IsWasm() || l.Target.Embedded)
+	if l.GOROOT != "" && loaded["runtime"] == nil && !isFreestanding {
 		needRuntime := l.ForceRuntime
 		for _, pf := range order {
 			if needRuntime {

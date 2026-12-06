@@ -2,9 +2,9 @@
 
 下一代基于 **Unified HIR + 扁平 Arena Go-MIR** 与**可插拔双层后端（纯 Go Tier-0 + 自研 LLVM 22 C++20 Shim）**的 Go 编译器。
 
-> 当前状态：**M22 完成（darwin/arm64 & linux/amd64/arm64 交叉编译 + Wasm32 + Embedded MCU）**。
-> - **GOROOT 1.27.4 全量测试集（`-directive-mode coverage`）**：**2,292 / 2,292 = 100.00%**（`0` fail、`0` xfail、`113` not-applicable）
-> - **多编译器基准（`darwin/arm64` vs `go 1.27.4` / `llgo` / `tinygo 0.39`）**：8/8 冷编译、5/5 核心运行时、5/6 Plan 9 加密/哈希工作负载与高竞争 `RWMutex`+Map（**1.39×**）全面领先 `go 1.27.4`；`println`/`fmt-literal` 裁剪体积低至 **50.0 KB**（小于 TinyGo `69.1 KB`），未改动 GOROOT `net/http` + `encoding/json` 仅 **1.40 MB**（`go` 的 32.6%）；默认安全 `import "C"` 低至 **1.77 ns/call**（比 `go` CGo 快 **9.3×**）；Go 1.27 `simd/archsimd` 安全切片 FMA 点积比 `go` 快 **1.91×**（指针数组模式 **13.60 ms** 超过 `clang -O2` NEON）。完整数据见 [doc/benchmarks/m22-darwin-arm64.md](doc/benchmarks/m22-darwin-arm64.md)。
+> 当前状态：**M24 完成（并发多核三色混合写屏障 GC 亚毫秒 STW + 动态 SRAM 嵌入式堆/纯 Go 固件打包 + 零 `emcc` `gojs`/WASI 扩展 + 进程内 LLVM 22 C+Go 联合 ThinLTO 与大包并行 CGU 分片）**。
+> - **GOROOT 1.27.4 全量测试集（`-directive-mode coverage`）**：**2,292 / 2,292 = 100.00%**（`0` fail、`0` xfail、`113` not-applicable）；**多版本 GOROOT 矩阵（Go 1.22–1.27）**：**6 / 6 PASS**（零 `GOROOT` 源码补丁）。
+> - **多编译器与跨端基准（`darwin/arm64` + `wasmtime` + Node.js v24 + `QEMU Cortex-M4/RV32`）**：**8/8 冷编译全胜 `go 1.27.4`**（`http-json` **2698 ms** vs `go` `3047 ms`）、**8/8 增量热编译全胜**（`http-json -Oz` **152 ms** vs `go` `184 ms`）、**5/5 核心运行时全胜**；**Native GC** 支持多核并发三色标记+混合写屏障（96–256 MiB 活堆单次 STW **< 1 ms**，`gc-frag-100m` **8.1 ms** 持平 Go，`gc-multicore-4p` **14.9 ms** 比 `go` 快 **1.71×**、比 `llgo` 快 **7.45×**）；**C+Go 联合 ThinLTO（`-lto`）** 支持跨语言直接内联 C 函数进 Go 热循环（20M 次调用 **1.72 ns/call** 持平 `clang -O2`）；**Wasm32/WASI** **5/5 体积与速度双胜 TinyGo 与 Go**（`1.6–17.2 KB`，`wasm-gc-reclaim-16m` **4.8–5.1 ms**，零 Binaryen/Asyncify）并内置零 `emcc` `-target gojs`（`11.8 KB`）；**嵌入式 MCU** 静态 `.bss` 降至 **80 B–3.0 KB**（`GCTiny` 动态 SRAM 切分，ESP32-C3 Flash **4.6 KB** / RAM **3.0 KB** 双胜 TinyGo）并内置纯 Go `.bin`/`.hex`/`.uf2`/ESP32 `0xE9`+SHA-256 固件打包。完整数据见 [doc/benchmarks/m22-darwin-arm64.md](doc/benchmarks/m22-darwin-arm64.md)。
 
 ## 快速开始
 
@@ -15,14 +15,21 @@
 (cd cmd && go build -o ../llgo2 ./llgo2)
 export LLGO2_ROOT="$PWD"
 
-# 运行 / 编译 / 测试 Go 包或单文件
+# 运行 / 编译 / 测试 Go 包或单文件（支持 -lto 进程内 LLVM 22 C+Go 联合 ThinLTO）
 ./llgo2 run -O 2 ./examples/http-json-server
+./llgo2 build -O 2 -lto -o /tmp/app_lto ./examples/cgo-zero-overhead
 ./llgo2 build -O z -o /tmp/app ./examples/http-json-server
 ./llgo2 test -O 2 ./path/to/pkg
 
-# 跨目标生成目标文件（Wasm32 / Cortex-M4 / ESP32-C3）
-./llgo2 obj -target wasi      -O 2 -o /tmp/demo.o ./examples/wasm-coro-maps/main.go
-./llgo2 obj -target cortex-m4 -O z -o /tmp/m4.o   ./examples/embedded-mcu-coro/main.go
+# 跨目标端到端编译、固件打包与仿真运行（Wasm W32/gojs/J32/J64、ARM Cortex-M4、RISC-V ESP32-C3/C6、自定义 JSON 板卡）
+./llgo2 build -target wasi                -O z -o /tmp/app.wasm ./examples/wasm-coro-maps/main.go
+./llgo2 run   -target gojs                -O z ./examples/wasm-coro-maps/main.go
+./llgo2 run   -target emscripten          -O 2 ./examples/wasm-coro-maps/main.go
+./llgo2 run   -target emscripten-memory64 -O 2 ./examples/wasm-coro-maps/main.go
+./llgo2 build -target cortex-m4           -O z -ouf2 /tmp/fw.uf2 -ohex /tmp/fw.hex ./examples/embedded-mcu-coro/main.go
+./llgo2 build -target esp32c3             -O z -o /tmp/app.bin -oimg /tmp/flash.img ./examples/embedded-mcu-coro/main.go
+./llgo2 run   -target esp32c3             -O z ./examples/embedded-mcu-coro/main.go
+LLGO2_TARGETS_DIR=/path/to/llgo/targets ./llgo2 build -target feather-stm32f405 -O z -o /tmp/fw.elf ./main.go
 ```
 
 更多完整可运行示例（零开销 CGo、Go 1.27 `simd/archsimd`、Wasm32 无栈协程+Map、原生 `net/http`+JSON、嵌入式 MCU、嵌入 Python 3 C-API）见 [examples/README.md](examples/README.md)。
@@ -40,32 +47,37 @@ Go Source (go 1.20–1.28)
 - **最大化标准库与运行时源码复用**：前端直接同步官方 `syntax` / `types2`；目标侧直接编译未改动的 GOROOT `internal/runtime/maps`（SwissTable）、`runtime/{alg,complex,float,utf8}.go`、`internal/chacha8rand`、`internal/bytealg`、`crypto/*`、`hash/crc32`、`math/big` + Plan 9 汇编（通过独立纯 Go 库 [`github.com/cpunion/p9ir`](https://github.com/cpunion/p9ir) 直译为原生 LLVM 硬件指令/内建函数）、`net/http`、`encoding/json`、`reflect`、`testing/synctest` 等标准库。
 - **Compiler-as-a-Library（根模块严格锁定 Go 1.20）**：根 `go.mod` 纯 Go、零 CGo、零 LLVM（仅依赖纯 Go [`github.com/cpunion/p9ir`](https://github.com/cpunion/p9ir)），可被 Go 1.20+ 项目直接导入；LLVM 22 C++20 封装隔离在 `backend/llvm` 与 `cmd/` 子模块。
 - **单一扁平 Arena Go-MIR**：逃逸分析、跨包内联、去虚化、静态反射特化（缓存合成包 `llgo2/internal/specrt`）、Prove/SIMD 切片 BCE、OpenDefer、Loop Strip-Mining 抢占、统一无栈协程与原生 LLVM 原子 IR 全部在同一扁平 SSA 上完成。
-- **按需裁剪与极速构建**：17 个内聚 C 运行时编译单元并行编译归档（`libllgo2_rt.a`）+ 纯 Go Mach-O/ELF 每包 `.pcln4.o` 死代码剔除 + 自动加盐 `ActionID` 增量缓存 + 全程序可达性分析缓存。
-- **ADR-02 / ADR-09 零开销系统级能力**：Darwin/Linux arm64/x86_64 原生 Itanium DWARF EH（零 `setjmp`）；默认 `import "C"` 内联 Per-M TLS 区域合并 + `sysmon` 懒 Detach-M（~1.7 ns/call 且阻塞 C 不饿死 P），`//llgo:nonblocking` 达 ~1.5 ns/call（与 `clang -O2` 持平）。
-- **统一无栈协程通吃三端**：同一 Go-MIR 状态机覆盖 Native M:N 调度、WebAssembly（无需 Binaryen Asyncify）与 Cortex-M4 / ESP32-C3 嵌入式 MCU。
+- **按需裁剪与极速构建**：17 个内聚 C 运行时编译单元并行编译归档（`libllgo2_rt.a`）+ 纯 Go Mach-O/ELF 每包 `.pcln4.o` 死代码剔除 + 自动加盐 `ActionID` 增量缓存 + 全程序可达性分析缓存 + 大包并行 CGU 分片（`driver/cgu_shard.go`）+ 128B 大返回值 `sret`/元组加载消除。
+- **ADR-02 / ADR-09 零开销系统级能力与 C+Go 联合 ThinLTO**：Darwin/Linux arm64/x86_64 原生 Itanium DWARF EH（零 `setjmp`）；默认 `import "C"` 内联 Per-M TLS 区域合并 + `sysmon` 懒 Detach-M（~1.76 ns/call 且阻塞 C 不饿死 P），`//llgo:nonblocking` 与 `-lto` 进程内 LLVM 22 ThinLTO（`llvm::lto::LTO` + `llvm::localCache`，自动对齐 Go/C 目标特性实现跨语言直接内联）达 `1.72 ns/call`（与 `clang -O2` 持平，比官方 Go CGo 快 `9.6×`）。
+- **统一无栈协程 + 三端分层精确 GC + 纯 Go 固件打包与板卡兼容**：同一 Go-MIR 状态机覆盖 Native（8 KiB Span + O(1) 三级基数页表 + 无锁 Per-Thread `mcache` + 8 MiB 大块缓存 + 多核并行并发三色混合写屏障 GC 亚毫秒 STW）、Wasm 四正交 Profile（`wasi` 扩展系统调用 + 零 `emcc`/零 Binaryen `gojs` + `emscripten` + `emscripten-memory64`，支持 `//go:wasmimport`/`//go:wasmexport`、`GCLinear` 精确根栈、零 Asyncify）与嵌入式 MCU（动态 SRAM `GCTiny`/`GCNoGC`、纯 Go `.bin`/`.hex`/`.uf2`/ESP32 `0xE9`+SHA-256 固件打包、兼容 TinyGo/`llgo/targets/*.json` 多继承板卡配置、Layer-1 上游 LLVM 22 + `ld.lld` / Layer-2 Xtensa LLVM 22 IR 交接）。
+- **多版本 GOROOT 零补丁兼容（Go 1.22–1.27+）**：通过 `driver/overlays/runtime/compat/` 版本化薄契约桥接与后端版本感知 `abi.MapType` / `KindDirectIface` 生成，无需对 `GOROOT` 打任何源码补丁即可兼容 Go 1.22 至 1.27 全部标准库。
 
-## 基准概览（`darwin/arm64`）
+## 基准概览（`darwin/arm64` + `wasmtime` + `QEMU MCU`）
 
-| 指标 | Workload | `go 1.27.4` | `llgo` | `tinygo 0.39` | **`llgo2`** |
+| 指标 | Workload | `go 1.27.4` | `llgo` | `tinygo 0.39` | **`llgo2` (M24)** |
 |---|---|---:|---:|---:|---:|
 | **裁剪体积** | `fmt-literal` | 1550.5 KB | 1025.8 KB | 135.5 KB | **50.0 KB** (`-O2`) |
-| **裁剪体积** | `json-struct` | 2436.2 KB | 2256.9 KB | 281.7 KB | **86.5 KB** (`-O2`) |
-| **裁剪体积** | `http-json` | 4383.5 KB | 6733.6 KB | 346.8 KB\* | **1428.8 KB** (`-Oz`) |
-| **冷编译** | `json-struct` | 1851 ms | 11834 ms | 3296 ms | **439 ms** (`-Oz`) |
-| **增量热编译** | `json-struct` | 113 ms | 2893 ms | 1508 ms | **90 ms** (`-Oz`) |
-| **运行时** | `compute-100m` | 53.2 ms | 48.1 ms | 53.2 ms | **28.0 ms** (`1.90×`) |
-| **运行时** | `pingpong-50k` | 12.2 ms | 260.1 ms | 229.5 ms | **5.7 ms** (`2.14×`) |
-| **运行时** | `binary-100k` | 17.5 ms | 35.6 ms | 47.2 ms | **4.7 ms** (`3.72×`) |
+| **裁剪体积** | `json-struct` | 2436.2 KB | 2256.9 KB | 281.7 KB | **103.1 KB** (`-O2`) |
+| **裁剪体积** | `http-json` | 4383.5 KB | 6733.6 KB | 346.8 KB\* | **1510.4 KB** (`-Oz`) |
+| **冷构建** | `http-json` | 3047 ms | 21277 ms | 11434 ms | **2698 ms** (`-O2`, 8/8 全胜 Go) |
+| **增量热编译** | `http-json` | 184 ms | 5781 ms | 5234 ms | **152 ms** (`-Oz`, `1.21×`) |
+| **核心运行时** | `compute-100m` | 52.9 ms | 46.6 ms | 50.4 ms | **26.7 ms** (`1.98×`) |
+| **核心运行时** | `pingpong-50k` | 12.0 ms | 249.9 ms | 223.6 ms | **5.2 ms** (`2.31×`) |
+| **核心运行时** | `json-5k` / `binary-100k` | 7.5 / 17.5 ms | 18.2 / 35.3 ms | 13.1 / 46.9 ms | **4.1 / 4.3 ms** (`1.83× / 4.07×`) |
+| **Native GC** | `gc-multicore-4p` (4P 2M) | 25.5 ms | 111.0 ms | 171.3 ms | **14.9 ms** (`1.71×` vs go / `7.45×` vs llgo) |
+| **Native GC** | `gc-live-500k` / `gc-frag-100m` | 19.3 / 8.1 ms | 58.9 / 11.1 ms | 38.1 / 11.7 ms | **21.1 / 8.1 ms** (31.4 MB RSS, 亚毫秒 STW) |
+| **Wasm32 体积** | `wasm-println` / `coro` / `gc-16m` | 1833 / 1835 / 1838 KB | — | 16.9 / 20.7 / 18.1 KB | **1.9 / 14.3 / 12.2 KB** (零 Asyncify) |
+| **Wasm32 运行** | `wasm-coro` / `gc-16m` | 30.1 / 13.9 ms | — | 7.0 / 5.0 ms | **5.3 / 4.8 ms** (5/5 大小+速度双胜) |
+| **嵌入式 Flash/RAM** | Cortex-M4 `println` / `gc-256k` | — | — | 10.8/2.0 KB · 10.9/2.0 KB | **900 B/128 B · 4.0/3.0 KB** |
+| **嵌入式 Flash/RAM** | ESP32-C3 `println` / `gc-256k` | — | — | 8.6/4.1 KB · 8.8/4.2 KB | **1000 B/1.1 KB · 4.6/3.0 KB** (双胜 TinyGo) |
 | **Plan 9 加密** | `AES-128-GCM` (32 MiB) | 3.79 ms | — | — | **3.31 ms** (`1.15×`, 9.67 GB/s) |
-| **CGo 开销** | 20M 次调用 | 16.53 ns/call | — | — | **1.77 ns/call** (默认) / **1.76 ns/call** (`nonblocking`) |
-| **SIMD FMA** | 163.84M FMAs (安全切片 / 指针) | 29.63 / 14.26 ms | — | — | **15.55 ms** (`1.91×`) / **13.60 ms** |
-| **高竞争并发** | 256G `RWMutex`+Map | 1188.9 ms | — | — | **854.7 ms** (`1.39×`) |
+| **CGo / ThinLTO** | 20M 次调用 | 16.51 ns/call | — | — | **1.72 ns/call** (`-lto` / `nonblocking`) / **1.76 ns/call** (默认) |
+| **SIMD FMA** | 163.84M FMAs (安全切片 / 指针) | 28.81 / 13.36 ms | — | — | **14.71 ms** (`1.96×`) / **12.55 ms** (超 `clang -O2`) |
 
-复现全部基准（支持 `-suite=core,cgo,simd,contention,all`）：
+复现全部基准（支持 `-suite=core,gc,wasm,embedded,cgo,simd,contention,all`）：
 
 ```bash
-cd bench && GOWORK=off go run ./cmd/benchcmp -llgo2-root=.. -runs=5
-cd bench && GOWORK=off go run ./cmd/benchcmp -llgo2-root=.. -runs=5 -suite=cgo,simd,contention
+cd bench && GOWORK=off go run ./cmd/benchcmp -llgo2-root=.. -runs=5 -suite=all
 ```
 
 ## 验证与测试分层

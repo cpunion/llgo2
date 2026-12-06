@@ -20,6 +20,7 @@ import (
 	"github.com/xgo-dev/llgo2/directive"
 	"github.com/xgo-dev/llgo2/driver/builddag"
 	"github.com/xgo-dev/llgo2/driver/exportcache"
+	"github.com/xgo-dev/llgo2/driver/firmware"
 	"github.com/xgo-dev/llgo2/driver/reach"
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/hir"
@@ -113,7 +114,11 @@ func CompilePackage(req CompileRequest) (*backend.Result, error) {
 // BuildExecutable compiles a single package and links it into an executable.
 func BuildExecutable(req CompileRequest) (*backend.Result, error) {
 	req.Opts.EmitObject = true
-	if sourcesNeedRuntimeForSinglePkg(req.Sources) && runtime.GOROOT() != "" {
+	isFreestanding := req.Target != nil && (req.Target.IsWasm() || req.Target.Embedded)
+	if isFreestanding {
+		req.Opts.FunctionSections = true
+	}
+	if !isFreestanding && sourcesNeedRuntimeForSinglePkg(req.Sources) && runtime.GOROOT() != "" {
 		// Go maps, UTF-8 rune codecs, and complex128 division reuse unmodified GOROOT runtime.
 		tmpMod, err := os.MkdirTemp("", "llgo2-single-*")
 		if err != nil {
@@ -178,6 +183,20 @@ func BuildExecutable(req CompileRequest) (*backend.Result, error) {
 	objPath := filepath.Join(tmpDir, "pkg.o")
 	if err := os.WriteFile(objPath, res.Object, 0o644); err != nil {
 		return nil, err
+	}
+	if isFreestanding {
+		rtObj := ""
+		if req.RuntimeC != "" {
+			var rerr error
+			rtObj, rerr = (*Cache)(nil).GetOrCompileRuntimeForTarget(req.RuntimeC, req.Target, req.Target.Fingerprint(), req.Opts.OptLevel, tmpDir)
+			if rerr != nil {
+				return nil, rerr
+			}
+		}
+		if err := linkObjectsForTarget(req.Target, "", []string{objPath}, rtObj, req.ExtraLibs, req.OutputPath); err != nil {
+			return nil, err
+		}
+		return res, nil
 	}
 	if err := linkObjects([]string{objPath}, req.RuntimeC, req.ExtraLibs, req.OutputPath); err != nil {
 		return nil, err
@@ -253,6 +272,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	prof := os.Getenv("LLGO2_PROFILE") != ""
 	profDetail := os.Getenv("LLGO2_PROFILE") == "2"
 	t0 := time.Now()
+	if req.Opts.GOROOTMinor == 0 && req.GOROOT != "" {
+		req.Opts.GOROOTMinor = detectGOROOTMinor(req.GOROOT)
+	}
 	loader := NewLoader(mod, req.GOROOT, req.Target, req.Overlay)
 	loader.Exp = expStore
 	loader.ForceRuntime = req.forceRuntime
@@ -352,7 +374,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	rtCh := make(chan rtRes, 1)
 	if req.RuntimeC != "" && !req.CompileOnly {
 		go func() {
-			obj, rerr := cache.GetOrCompileRuntime(req.RuntimeC, req.Target.GOOS, targetFP, req.Opts.OptLevel, tmpDir)
+			obj, rerr := cache.GetOrCompileRuntimeForTarget(req.RuntimeC, req.Target, targetFP, req.Opts.OptLevel, tmpDir)
 			rtCh <- rtRes{obj: obj, err: rerr}
 		}()
 	} else {
@@ -384,6 +406,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	outs := make([]pkgBuildOut, len(pkgs))
 
 	var apiWg sync.WaitGroup
+	defer apiWg.Wait()
 	var stateMu sync.RWMutex
 	depHIRs := make(map[string]*hir.Package, len(pkgs))
 	hirReaders := make(map[string]*hir.Reader, len(pkgs))
@@ -573,9 +596,13 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			return err
 		}
 		if cache != nil {
-			if err := cache.StoreHIR(aid, hirBlob); err != nil {
-				return err
-			}
+			aidCopy := aid
+			blobCopy := hirBlob
+			apiWg.Add(1)
+			go func() {
+				defer apiWg.Done()
+				_ = cache.StoreHIR(aidCopy, blobCopy)
+			}()
 		}
 		reader, err := hir.Open(hirBlob)
 		if err != nil {
@@ -591,7 +618,10 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	if hirErr != nil {
 		return stats, hirErr
 	}
-	if req.GOROOT != "" && !req.forceRuntime && pkgByPath["runtime"] == nil {
+	isFreestandingTarget := req.Target != nil && (req.Target.IsWasm() || req.Target.Embedded)
+	ltoLinker, hasLTOLinker := req.Backend.(backend.LTOLinker)
+	useLTO := req.Opts.EnableLTO && !isFreestandingTarget && hasLTOLinker && !req.CompileOnly
+	if req.GOROOT != "" && !req.forceRuntime && pkgByPath["runtime"] == nil && !isFreestandingTarget {
 		for _, pf := range pkgs {
 			if r, ok := ensureHIR(pf.ImportPath); ok && hirUsesRuntimeBuiltins(r) {
 				apiWg.Wait()
@@ -660,6 +690,12 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 							okKey := actionIDs[pf.ImportPath] + m.objKeySuffix
 							if req.Opts.FloatToUint32Sat {
 								okKey += "_f2u"
+							}
+							if req.Opts.GOROOTMinor > 0 && req.Opts.GOROOTMinor != 27 {
+								okKey += fmt.Sprintf("_g%d", req.Opts.GOROOTMinor)
+							}
+							if useLTO {
+								okKey += "_lto"
 							}
 							if _, ohit := cache.LookupObj(okKey); !ohit {
 								allNonEntryCached = false
@@ -749,7 +785,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	// cross-package inline index, so warm builds with 99% cache hits only scan
 	// packages imported by actual cache-miss packages (inspired by llgo #3220).
 	objKeysByPath := make(map[string]string, len(pkgs))
-	cachedObjByPath := make(map[string]string, len(pkgs))
+	cachedObjByPath := make(map[string][]string, len(pkgs))
 	var missPaths []string
 	var mainInitHash string
 	{
@@ -776,8 +812,14 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			if req.Opts.FloatToUint32Sat {
 				objKey += "_f2u"
 			}
+			if req.Opts.GOROOTMinor > 0 && req.Opts.GOROOTMinor != 27 {
+				objKey += fmt.Sprintf("_g%d", req.Opts.GOROOTMinor)
+			}
+			if useLTO {
+				objKey += "_lto"
+			}
 			objKeysByPath[pf.ImportPath] = objKey
-			if cached, hit := cache.LookupObj(objKey); hit {
+			if cached, hit := cache.LookupObjs(objKey); hit {
 				cachedObjByPath[pf.ImportPath] = cached
 			} else {
 				missPaths = append(missPaths, pf.ImportPath)
@@ -807,11 +849,17 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		if req.Opts.FloatToUint32Sat {
 			objKey += "_f2u"
 		}
+		if req.Opts.GOROOTMinor > 0 && req.Opts.GOROOTMinor != 27 {
+			objKey += fmt.Sprintf("_g%d", req.Opts.GOROOTMinor)
+		}
 		if ovs := pkgStrOverrides[pf.ImportPath]; len(ovs) > 0 {
 			objKey += "_x_" + hashStringOverrides(ovs)
 		}
+		if useLTO {
+			objKey += "_lto"
+		}
 		objKeysByPath[pf.ImportPath] = objKey
-		if cached, hit := cache.LookupObj(objKey); hit {
+		if cached, hit := cache.LookupObjs(objKey); hit {
 			cachedObjByPath[pf.ImportPath] = cached
 		} else {
 			missPaths = append(missPaths, pf.ImportPath)
@@ -883,6 +931,11 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	if cgWorkers > 12 {
 		cgWorkers = 12 // Avoid trapping giant LLVM -O2 units on slower efficiency cores.
 	}
+	llvmSemCap := cgWorkers
+	if llvmSemCap < 4 {
+		llvmSemCap = 4
+	}
+	llvmSem := make(chan struct{}, llvmSemCap)
 	cgErr := builddag.Run(context.Background(), codegenNodes, cgWorkers, func(ctx context.Context, impPath string) error {
 		idx := pkgIdxByPath[impPath]
 		pf := pkgByPath[impPath]
@@ -1007,16 +1060,18 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			return uncachedPaths, nil
 		}
 
-		if cachedObj, hit := cachedObjByPath[impPath]; hit {
+		if cachedObjs, hit := cachedObjByPath[impPath]; hit {
 			asmObjs, err := compilePkgAsm()
 			if err != nil {
 				return err
 			}
 			out.cacheHit = true
-			out.objs = append(out.objs, cachedObj)
-			if req.Target != nil && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux") {
-				if pclnObj, perr := ensureObjPCLNObj(cachedObj, req.Target.GOOS, req.Target.GOARCH, req.Target.Triple, tmpDir); perr == nil && pclnObj != "" {
-					out.objs = append(out.objs, pclnObj)
+			out.objs = append(out.objs, cachedObjs...)
+			if !useLTO && req.Target != nil && !req.Target.Embedded && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux") {
+				for _, co := range cachedObjs {
+					if pclnObj, perr := ensureObjPCLNObj(co, req.Target.GOOS, req.Target.GOARCH, req.Target.Triple, tmpDir); perr == nil && pclnObj != "" {
+						out.objs = append(out.objs, pclnObj)
+					}
 				}
 			}
 			out.objs = append(out.objs, asmObjs...)
@@ -1025,7 +1080,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 				out.hasEmbeddedEntry = true
 			}
 			if hasLLGoFiles && reader != nil && reader.Pkg.LLGoFiles != nil {
-				nfObjs, err := compileLLGoFiles(pf.Dir, reader.Pkg.LLGoFiles, targetFP, req.CacheDir, tmpDir)
+				nfObjs, err := compileLLGoFiles(pf.Dir, reader.Pkg.LLGoFiles, targetFP, req.CacheDir, tmpDir, useLTO)
 				if err != nil {
 					return err
 				}
@@ -1066,15 +1121,71 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			out.hasEmbeddedEntry = true
 		}
 		opts := req.Opts
-		opts.EmitObject = true
-		res, err := req.Backend.CompileUnit(unit, opts)
-		if err != nil {
-			return fmt.Errorf("codegen %s: %w", pf.ImportPath, err)
+		if useLTO {
+			opts.EmitObject = false
+			opts.EmitBitcode = true
+		} else {
+			opts.EmitObject = true
+		}
+		if isFreestandingTarget {
+			opts.FunctionSections = true
+		}
+		var shards []*backend.Unit
+		if !useLTO && !isMainPkg && !isFreestandingTarget && req.Opts.OptLevel >= backend.OptO1 && req.Opts.OptLevel <= backend.OptO3 {
+			shards = shardBackendUnit(unit)
+		} else {
+			shards = []*backend.Unit{unit}
+		}
+
+		objBlobs := make([][]byte, len(shards))
+		if len(shards) == 1 {
+			llvmSem <- struct{}{}
+			res, err := req.Backend.CompileUnit(shards[0], opts)
+			<-llvmSem
+			if err != nil {
+				return fmt.Errorf("codegen %s: %w", pf.ImportPath, err)
+			}
+			if useLTO {
+				objBlobs[0] = res.Bitcode
+			} else {
+				objBlobs[0] = res.Object
+			}
+		} else {
+			shardErrs := make([]error, len(shards))
+			var swg sync.WaitGroup
+			for si := 1; si < len(shards); si++ {
+				swg.Add(1)
+				go func(sIdx int) {
+					defer swg.Done()
+					llvmSem <- struct{}{}
+					sres, serr := req.Backend.CompileUnit(shards[sIdx], opts)
+					<-llvmSem
+					if serr != nil {
+						shardErrs[sIdx] = serr
+						return
+					}
+					objBlobs[sIdx] = sres.Object
+				}(si)
+			}
+			llvmSem <- struct{}{}
+			s0res, s0err := req.Backend.CompileUnit(shards[0], opts)
+			<-llvmSem
+			if s0err != nil {
+				shardErrs[0] = s0err
+			} else {
+				objBlobs[0] = s0res.Object
+			}
+			swg.Wait()
+			for si, serr := range shardErrs {
+				if serr != nil {
+					return fmt.Errorf("codegen %s (shard %d): %w", pf.ImportPath, si, serr)
+				}
+			}
 		}
 		if profDetail && time.Since(tPkgStart) >= 30*time.Millisecond {
-			fmt.Fprintf(os.Stderr, "  [cg] %-32s total=%4dms mir=%3dms llvm=%4dms funcs=%d\n",
+			fmt.Fprintf(os.Stderr, "  [cg] %-32s total=%4dms mir=%3dms llvm=%4dms funcs=%d shards=%d\n",
 				pf.ImportPath, time.Since(tPkgStart).Milliseconds(), tPkgMIR.Sub(tPkgStart).Milliseconds(),
-				time.Since(tPkgMIR).Milliseconds(), len(unit.Funcs))
+				time.Since(tPkgMIR).Milliseconds(), len(unit.Funcs), len(shards))
 		}
 
 		// Compile real Plan 9 assembly (.s) files BEFORE caching the Go object so
@@ -1084,22 +1195,37 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			return err
 		}
 
-		var objPath string
+		var objPaths []string
 		if cache != nil {
-			objPath, err = cache.StoreObj(objKey, res.Object)
+			objPaths, err = cache.StoreObjs(objKey, objBlobs)
 			if err != nil {
 				return err
 			}
 		} else {
-			objPath = filepath.Join(tmpDir, fmt.Sprintf("pkg_%d.o", idx))
-			if err := os.WriteFile(objPath, res.Object, 0o644); err != nil {
-				return err
+			ext := ".o"
+			if useLTO {
+				ext = ".bc"
+			}
+			objPaths = make([]string, len(objBlobs))
+			for si, blob := range objBlobs {
+				var op string
+				if len(objBlobs) == 1 {
+					op = filepath.Join(tmpDir, fmt.Sprintf("pkg_%d%s", idx, ext))
+				} else {
+					op = filepath.Join(tmpDir, fmt.Sprintf("pkg_%d_s%d%s", idx, si, ext))
+				}
+				if err := os.WriteFile(op, blob, 0o644); err != nil {
+					return err
+				}
+				objPaths[si] = op
 			}
 		}
-		out.objs = append(out.objs, objPath)
-		if req.Target != nil && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux") {
-			if pclnObj, perr := ensureObjPCLNObj(objPath, req.Target.GOOS, req.Target.GOARCH, req.Target.Triple, tmpDir); perr == nil && pclnObj != "" {
-				out.objs = append(out.objs, pclnObj)
+		out.objs = append(out.objs, objPaths...)
+		if !useLTO && req.Target != nil && !req.Target.Embedded && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux") {
+			for _, op := range objPaths {
+				if pclnObj, perr := ensureObjPCLNObj(op, req.Target.GOOS, req.Target.GOARCH, req.Target.Triple, tmpDir); perr == nil && pclnObj != "" {
+					out.objs = append(out.objs, pclnObj)
+				}
 			}
 		}
 		out.objs = append(out.objs, asmObjs...)
@@ -1112,7 +1238,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			}
 		}
 		if reader.Pkg.LLGoFiles != nil {
-			nfObjs, err := compileLLGoFiles(pf.Dir, reader.Pkg.LLGoFiles, targetFP, req.CacheDir, tmpDir)
+			nfObjs, err := compileLLGoFiles(pf.Dir, reader.Pkg.LLGoFiles, targetFP, req.CacheDir, tmpDir, useLTO)
 			if err != nil {
 				return err
 			}
@@ -1228,12 +1354,12 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	}
 
 	allLibs := append(append([]string(nil), req.ExtraLibs...), extraLinkFlags...)
-	if req.Target != nil && req.Target.GOOS == "darwin" {
+	if req.Target != nil && !req.Target.Embedded && !req.Target.IsWasm() && req.Target.GOOS == "darwin" {
 		allLibs = append(allLibs, "-lresolv", "-Wl,-stack_size,0x2000000")
 		if req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo {
 			allLibs = append(allLibs, "-Wl,-dead_strip")
 		}
-	} else if req.Target != nil && req.Target.GOOS == "linux" && req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo {
+	} else if req.Target != nil && !req.Target.Embedded && !req.Target.IsWasm() && req.Target.GOOS == "linux" && req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo {
 		allLibs = append(allLibs, "-Wl,--gc-sections")
 	}
 	rt := <-rtCh
@@ -1244,9 +1370,70 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		apiWg.Wait()
 		return stats, nil
 	}
-	if err := linkObjectsForTarget(req.Target, req.CacheDir, objFiles, rt.obj, allLibs, req.OutputPath); err != nil {
+	linkOut := req.OutputPath
+	fwFmt := ""
+	if req.Target != nil && req.Target.Embedded && req.OutputPath != "" {
+		switch strings.ToLower(filepath.Ext(req.OutputPath)) {
+		case ".bin":
+			if strings.HasPrefix(strings.ToLower(req.Target.BinaryFormat), "esp32") {
+				fwFmt = strings.ToLower(req.Target.BinaryFormat)
+			} else {
+				fwFmt = "bin"
+			}
+		case ".hex":
+			fwFmt = "hex"
+		case ".uf2":
+			fwFmt = "uf2"
+		case ".img":
+			if strings.HasPrefix(strings.ToLower(req.Target.BinaryFormat), "esp32") {
+				fwFmt = strings.ToLower(req.Target.BinaryFormat) + "-img"
+			} else {
+				fwFmt = "esp32c3-img"
+			}
+		}
+		if fwFmt != "" {
+			linkOut = filepath.Join(tmpDir, "firmware.elf")
+		}
+	}
+	if useLTO {
+		var bcFiles, nativeObjs []string
+		for _, p := range objFiles {
+			if isBitcodeFile(p) {
+				bcFiles = append(bcFiles, p)
+			} else {
+				nativeObjs = append(nativeObjs, p)
+			}
+		}
+		if len(bcFiles) > 0 {
+			ltoOutDir := filepath.Join(tmpDir, "lto_objs")
+			ltoCacheDir := ""
+			if req.CacheDir != "" {
+				ltoCacheDir = filepath.Join(req.CacheDir, "thinlto")
+			}
+			ltoObjs, lerr := ltoLinker.LinkThinLTO(bcFiles, ltoOutDir, ltoCacheDir, req.Opts.OptLevel)
+			if lerr != nil {
+				apiWg.Wait()
+				return stats, fmt.Errorf("driver: ThinLTO failed: %w", lerr)
+			}
+			if req.Target != nil && !req.Target.Embedded && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux") {
+				for _, lo := range ltoObjs {
+					if pclnObj, perr := ensureObjPCLNObj(lo, req.Target.GOOS, req.Target.GOARCH, req.Target.Triple, tmpDir); perr == nil && pclnObj != "" {
+						nativeObjs = append(nativeObjs, pclnObj)
+					}
+				}
+			}
+			objFiles = append(ltoObjs, nativeObjs...)
+		}
+	}
+	if err := linkObjectsForTarget(req.Target, req.CacheDir, objFiles, rt.obj, allLibs, linkOut); err != nil {
 		apiWg.Wait()
 		return stats, err
+	}
+	if fwFmt != "" {
+		if err := firmware.ConvertELF(linkOut, req.OutputPath, fwFmt, req.Target.UF2FamilyID); err != nil {
+			apiWg.Wait()
+			return stats, err
+		}
 	}
 	apiWg.Wait()
 	if prof {
@@ -1407,4 +1594,27 @@ func hashReachKey(keepFuncs map[hir.FuncID]bool, prunedInitStmts map[int]bool, p
 	}
 	return hex.EncodeToString(h.Sum(nil))[:12]
 }
+
+// isBitcodeFile returns true if path begins with raw LLVM bitcode ('B','C',0xc0,0xde)
+// or Darwin/ELF LLVM bitcode wrapper (0xde,0xc0,0x17,0x0b).
+func isBitcodeFile(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var hdr [4]byte
+	n, err := f.Read(hdr[:])
+	if err != nil || n < 4 {
+		return false
+	}
+	if hdr[0] == 'B' && hdr[1] == 'C' && hdr[2] == 0xc0 && hdr[3] == 0xde {
+		return true
+	}
+	if hdr[0] == 0xde && hdr[1] == 0xc0 && hdr[2] == 0x17 && hdr[3] == 0x0b {
+		return true
+	}
+	return false
+}
+
 

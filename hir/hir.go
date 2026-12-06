@@ -50,6 +50,8 @@ const (
 	FlagIsInit                                   // Package init function
 	FlagUintptrEscapes                           // //go:uintptrescapes
 	FlagNoInterface                              // //go:nointerface
+	FlagWasmExport                               // //go:wasmexport <name>
+	FlagExport                                   // //export <name>
 )
 
 // TypeKind classifies canonical HIR types.

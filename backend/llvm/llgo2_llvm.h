@@ -25,6 +25,7 @@ typedef struct llgo2_compile_opts {
     uint8_t emit_bitcode;
     uint8_t debug_info;
     uint8_t float_to_uint32_sat;
+    uint8_t goroot_minor; // 0 = default (27); e.g. 22..27 for abi.MapType / KindDirectIface
 } llgo2_compile_opts;
 
 typedef struct llgo2_compile_result {
@@ -38,6 +39,7 @@ typedef struct llgo2_compile_result {
 
 void           llgo2_llvm_init(void);
 llgo2_session* llgo2_session_create(const llgo2_session_opts* opts, char** err_out);
+int            llgo2_session_has_target_machine(llgo2_session* sess);
 void           llgo2_session_destroy(llgo2_session* sess);
 
 // Single CGo crossing per package: decodes Low-MIR wire bytes, builds LLVM IR,
@@ -56,8 +58,23 @@ int llgo2_compile_ll(llgo2_session* sess,
                      llgo2_compile_result* out,
                      char** err_out);
 
+// Runs in-process LLVM 22 parallel ThinLTO across Go + C/C++ bitcode inputs,
+// writing native object files into out_dir (using optional persistent cache_dir).
+int llgo2_run_thinlto(const char* triple,
+                      const char* cpu,
+                      const char* features,
+                      uint8_t opt_level,
+                      const char* cache_dir,
+                      const char* out_dir,
+                      const char* const* bc_paths,
+                      size_t num_bc,
+                      char*** out_obj_paths,
+                      size_t* num_out_objs,
+                      char** err_out);
+
 void llgo2_result_free(llgo2_compile_result* res);
 void llgo2_string_free(char* s);
+void llgo2_string_array_free(char** arr, size_t n);
 
 #ifdef __cplusplus
 }

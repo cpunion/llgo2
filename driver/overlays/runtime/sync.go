@@ -67,15 +67,6 @@ func syncSemacquireRWMutex(s *uint32, lifo bool, skipframes int) { rtSemaAcquire
 //go:linkname syncSemacquireRWMutexR sync.runtime_SemacquireRWMutexR
 func syncSemacquireRWMutexR(s *uint32, lifo bool, skipframes int) { rtSemaAcquireEx(s, lifo) }
 
-//go:linkname syncSemacquireWaitGroup sync.runtime_SemacquireWaitGroup
-func syncSemacquireWaitGroup(s *uint32, synctestDurable bool) {
-	if synctestDurable && rtSynctestCurBubble() != nil {
-		rtSemaAcquireDurable(s)
-		return
-	}
-	rtSemaAcquire(s)
-}
-
 //go:linkname syncSemrelease sync.runtime_Semrelease
 func syncSemrelease(s *uint32, handoff bool, skipframes int) { rtSemaReleaseEx(s, handoff) }
 

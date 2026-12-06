@@ -29,6 +29,7 @@ struct llgo2_session {
     llvm::LLVMContext ctx;
     std::unique_ptr<llvm::TargetMachine> tm;
     std::string triple;
+    std::string fallback_datalayout;
     uint8_t default_opt = 0;
     ~llgo2_session();
 };
@@ -383,6 +384,9 @@ struct WireDecl {
     bool available_externally = false;
     bool no_inline = false;
     std::string target_features;
+    std::string wasm_import_module;
+    std::string wasm_import_name;
+    std::string wasm_export_name;
     uint8_t ret_kind = RetVoid;
     std::vector<uint8_t> ret_regs;
     std::vector<WireParamABI> params_abi;
@@ -433,6 +437,8 @@ struct UnitLowering {
     uint32_t ptr_size = 8;
     uint32_t word_size = 8;
     bool is_wasm = false;
+    bool is_embedded = false;
+    uint8_t goroot_minor = 27;
     std::vector<WireType> types;
     std::vector<llvm::Type*> llvm_types;
     std::unordered_map<std::string, llvm::Function*> funcs_by_sym;
@@ -471,12 +477,13 @@ struct UnitLowering {
     llvm::StructType* stringStructTy();
     llvm::StructType* sliceStructTy();
     llvm::StructType* ifaceStructTy();
-    llvm::FunctionType* signatureToLLVMFuncType(uint32_t sigTid, bool withLeadingPtr);
+    llvm::FunctionType* signatureToLLVMFuncType(uint32_t sigTid, bool withLeadingPtr, llvm::Type** outSRetTy = nullptr);
     bool isUnsignedType(uint32_t tid) const;
     llvm::Type* toLLVMType(uint32_t tid);
     llvm::Function* getOrDeclareRuntime(const std::string& sym);
     llvm::GlobalVariable* getPreemptFlag();
     llvm::GlobalVariable* getOrDeclareTlsMState();
+    llvm::GlobalVariable* getOrDeclareWBEnabled();
     llvm::Value* coerceValue(llvm::IRBuilder<>& builder, llvm::Value* v, llvm::Type* dstTy, bool isUnsigned);
 };
 
@@ -531,6 +538,13 @@ void emit_module_epilogue(llgo2_session* sess,
                           const std::vector<std::string>& init_syms);
 
 // Shared utility helpers for MIR-to-LLVM emission modules.
+static constexpr uint64_t kGoSRetThresholdBytes = 128;
+
+inline bool go_type_uses_sret(const llvm::Module& mod, llvm::Type* ty) {
+    return ty != nullptr && ty->isAggregateType() && ty->isSized() &&
+           mod.getDataLayout().getTypeAllocSize(ty) > kGoSRetThresholdBytes;
+}
+
 llvm::Type* cabi_coerce_type(llvm::LLVMContext& ctx, const std::vector<uint8_t>& regs);
 std::string bare_field_name(const std::string& raw);
 bool is_blank_field_name(const std::string& raw);
@@ -550,6 +564,7 @@ struct FuncEmitCtx {
     std::vector<bool>& elidedCopyLoad;
     std::vector<uint32_t>& callSRetDst;
     std::vector<llvm::Value*>& callSRetSlot;
+    std::vector<bool>& sretNeedsVal;
     std::vector<uint32_t>& valDataUseCount;
     std::vector<RTypeMethodsReg>& vtable_method_regs;
     std::unordered_map<std::string, llvm::Constant*>& cstrDedupCache;
@@ -590,6 +605,12 @@ void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vecto
 void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv);
 void emit_coro_sjlj_entry(FuncEmitCtx& fctx, const std::vector<llvm::BasicBlock*>& entryBBs);
 void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_bb);
+
+// Hybrid Yuasa+Dijkstra write-barrier helpers (native GoGC targets only; no-op on Wasm/Embedded).
+void emit_wb_ptr_before(FuncEmitCtx& fctx, llvm::Value* slotPtr, llvm::Value* newVal);
+void emit_wb_store(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* val, bool isVolatile);
+void emit_wb_memmove(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* srcPtr, llvm::Value* byteLen);
+void emit_wb_memset_zero(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* byteLen);
 
 } // namespace llgo2
 

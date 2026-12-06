@@ -4,7 +4,6 @@ package runtime
 
 import (
 	"internal/chacha8rand"
-	"internal/runtime/atomic"
 	"unsafe"
 )
 
@@ -13,14 +12,14 @@ import (
 // programs that never call runtime.rand dead-strip internal/chacha8rand cleanly.
 
 var (
-	randLock   atomic.Uint32
+	randLock   int64
 	randInited bool
 	randState  chacha8rand.State
 )
 
 //go:linkname rand runtime.rand
 func rand() uint64 {
-	for !randLock.CompareAndSwap(0, 1) {
+	for !rtMutexTryLock(&randLock) {
 		rtProcyield(1)
 	}
 	if !randInited {
@@ -42,7 +41,7 @@ func rand() uint64 {
 		randState.Refill()
 		v, _ = randState.Next()
 	}
-	randLock.Store(0)
+	rtMutexUnlock(&randLock)
 	return v
 }
 

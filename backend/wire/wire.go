@@ -137,9 +137,18 @@ func Encode(unit *backend.Unit) []byte {
 		if d.TargetFeatures != "" {
 			flags |= 1 << 6
 		}
+		hasWasmMeta := d.WasmImportModule != "" || d.WasmImportName != "" || d.WasmExportName != ""
+		if hasWasmMeta {
+			flags |= 1 << 7
+		}
 		w.WriteByte(flags)
 		if d.TargetFeatures != "" {
 			writeStr(&w, d.TargetFeatures)
+		}
+		if hasWasmMeta {
+			writeStr(&w, d.WasmImportModule)
+			writeStr(&w, d.WasmImportName)
+			writeStr(&w, d.WasmExportName)
 		}
 		writeU32(&w, uint32(len(d.ParamTypes)))
 		for _, pt := range d.ParamTypes {

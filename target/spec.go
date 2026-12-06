@@ -165,6 +165,7 @@ type Spec struct {
 	BigEndian    bool
 	CABI         CABIKind
 	WasmProfile  WasmProfile
+	WasmProvider string // Optional Wasm host provider ("wasi", "emscripten", "gojs")
 	ClosureEnv   ClosureEnvABI
 	DefaultGC    GCMode
 	DefaultSched SchedMode
@@ -173,6 +174,16 @@ type Spec struct {
 	CPU          string
 	Features     string
 	BuildTags    []string
+	Linker       string   // Optional linker override ("ld.lld", "wasm-ld", "emcc")
+	LinkerScript string   // Optional resolved linker script path (.ld)
+	CFlags       []string // Optional extra C flags from target JSON
+	LDFlags      []string // Optional extra linker flags from target JSON
+	ExtraFiles   []string // Optional resolved companion .c/.S files from target JSON
+	Emulator     string   // Optional emulator command template ("{}" -> binary path)
+	BinaryFormat string   // Optional firmware image format ("esp32", "esp32c3", "esp32c6", "esp32s3", "uf2")
+	UF2FamilyID  string   // Optional UF2 family ID (e.g. "0xe48bff56" for RP2040)
+	StackSize    int64    // Optional default stack size in bytes
+	SpecDir      string   // Directory of loaded JSON target spec, if any
 }
 
 // IsWindows reports whether the target runs on Windows (allowing stdcall.).
@@ -183,6 +194,13 @@ func (s *Spec) IsWindows() bool {
 // IsWasm reports whether the target compiles to WebAssembly.
 func (s *Spec) IsWasm() bool {
 	return s != nil && (s.GOARCH == "wasm" || s.WasmProfile != WasmNone)
+}
+
+// IsXtensa reports whether the target uses the Xtensa architecture (ESP32 / S2 / S3),
+// which uses the optional Layer-2 LLVM 22 IR-handoff to Espressif esp-clang when
+// host LLVM was built without the out-of-tree Xtensa backend.
+func (s *Spec) IsXtensa() bool {
+	return s != nil && strings.HasPrefix(s.Triple, "xtensa")
 }
 
 // IsWasm32WideGo reports whether physical pointers are 4 bytes while Go words
@@ -200,22 +218,24 @@ func (s *Spec) HasWideGoWord() bool {
 // relevant properties of the target spec for build and Unified HIR caching.
 func (s *Spec) Fingerprint() string {
 	h := sha256.New()
-	fmt.Fprintf(h, "name=%s\ngoos=%s\ngoarch=%s\ntriple=%s\nptr=%d\nword=%d\nalign=%d\nbe=%v\ncabi=%s\nwasm=%s\nenv=%s\ngc=%s\nsched=%s\ncwrap=%d\nemb=%v\ncpu=%s\nfeat=%s\ntags=%s\n",
+	fmt.Fprintf(h, "name=%s\ngoos=%s\ngoarch=%s\ntriple=%s\nptr=%d\nword=%d\nalign=%d\nbe=%v\ncabi=%s\nwasm=%s\nwprov=%s\nenv=%s\ngc=%s\nsched=%s\ncwrap=%d\nemb=%v\ncpu=%s\nfeat=%s\ntags=%s\nld=%s\nlds=%s\ncf=%s\nldf=%s\n",
 		s.Name, s.GOOS, s.GOARCH, s.Triple,
 		s.PointerSize, s.GoWordSize, s.MaxAlign, s.BigEndian,
-		s.CABI, s.WasmProfile, s.ClosureEnv, s.DefaultGC, s.DefaultSched, s.DefaultCWrap,
+		s.CABI, s.WasmProfile, s.WasmProvider, s.ClosureEnv, s.DefaultGC, s.DefaultSched, s.DefaultCWrap,
 		s.Embedded, s.CPU, s.Features, strings.Join(s.BuildTags, ","),
+		s.Linker, s.LinkerScript, strings.Join(s.CFlags, " "), strings.Join(s.LDFlags, " "),
 	)
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
-// Resolve builds a canonical Spec for a standard GOOS/GOARCH pair or named
-// profile (such as "wasi", "emscripten", "emscripten-memory64", "esp32",
-// "esp32c3", "cortex-m4").
+// Resolve builds a canonical Spec for a standard GOOS/GOARCH pair, a named
+// built-in profile, or a TinyGo/llgo-compatible target JSON file/name (resolved
+// via direct .json path or LLGO2_TARGETS_DIR).
 func Resolve(goos, goarch, named string) (*Spec, error) {
-	if named != "" {
-		return resolveNamed(named)
-	}
+	return ResolveWithDirs(goos, goarch, named)
+}
+
+func resolveGOOSArch(goos, goarch string) (*Spec, error) {
 	if goos == "" || goarch == "" {
 		return nil, fmt.Errorf("target: both GOOS and GOARCH are required when no named target is given")
 	}
@@ -274,15 +294,17 @@ func Resolve(goos, goarch, named string) (*Spec, error) {
 		return &Spec{
 			GOOS: "js", GOARCH: "wasm", Triple: "wasm32-unknown-emscripten",
 			PointerSize: 4, GoWordSize: 8, MaxAlign: 8,
-			CABI: CABIWasmILP32, WasmProfile: WasmJ32, ClosureEnv: EnvExplicit,
-			DefaultGC: GCLinear, DefaultSched: SchedCoroWasm, DefaultCWrap: CWrapSafeDefault,
+			CABI: CABIWasmILP32, WasmProfile: WasmJ32, WasmProvider: "emscripten", ClosureEnv: EnvExplicit,
+			DefaultGC: GCLinear, DefaultSched: SchedCoroWasm, DefaultCWrap: CWrapUnwrapped,
+			Linker: "emcc",
 		}, nil
 	case "wasip1/wasm":
 		return &Spec{
 			GOOS: "wasip1", GOARCH: "wasm", Triple: "wasm32-unknown-wasip1",
 			PointerSize: 4, GoWordSize: 8, MaxAlign: 8,
-			CABI: CABIWasmILP32, WasmProfile: WasmW32, ClosureEnv: EnvExplicit,
-			DefaultGC: GCLinear, DefaultSched: SchedCoroWasm, DefaultCWrap: CWrapSafeDefault,
+			CABI: CABIWasmILP32, WasmProfile: WasmW32, WasmProvider: "wasi", ClosureEnv: EnvExplicit,
+			DefaultGC: GCLinear, DefaultSched: SchedCoroWasm, DefaultCWrap: CWrapUnwrapped,
+			Linker: "wasm-ld",
 		}, nil
 	default:
 		return nil, fmt.Errorf("target: unsupported GOOS/GOARCH %s/%s", goos, goarch)
@@ -295,6 +317,15 @@ func resolveNamed(name string) (*Spec, error) {
 		s, _ := Resolve("wasip1", "wasm", "")
 		s.Name = "wasi"
 		return s, nil
+	case "gojs":
+		return &Spec{
+			Name: "gojs", GOOS: "js", GOARCH: "wasm", Triple: "wasm32-unknown-unknown",
+			PointerSize: 4, GoWordSize: 8, MaxAlign: 8,
+			CABI: CABIWasmILP32, WasmProfile: WasmJ32, WasmProvider: "gojs", ClosureEnv: EnvExplicit,
+			DefaultGC: GCLinear, DefaultSched: SchedCoroWasm, DefaultCWrap: CWrapUnwrapped,
+			Linker:    "wasm-ld",
+			BuildTags: []string{"llgo.wasm.gojs"},
+		}, nil
 	case "emscripten":
 		s, _ := Resolve("js", "wasm", "")
 		s.Name = "emscripten"
@@ -304,33 +335,51 @@ func resolveNamed(name string) (*Spec, error) {
 		return &Spec{
 			Name: "emscripten-memory64", GOOS: "js", GOARCH: "wasm", Triple: "wasm64-unknown-emscripten",
 			PointerSize: 8, GoWordSize: 8, MaxAlign: 8,
-			CABI: CABIWasmLP64, WasmProfile: WasmJ64, ClosureEnv: EnvExplicit,
-			DefaultGC: GCLinear, DefaultSched: SchedCoroWasm, DefaultCWrap: CWrapSafeDefault,
-			BuildTags: []string{"llgo.wasm.emscripten", "llgo.wasm.memory64"},
+			CABI: CABIWasmLP64, WasmProfile: WasmJ64, WasmProvider: "emscripten", ClosureEnv: EnvExplicit,
+			DefaultGC: GCLinear, DefaultSched: SchedCoroWasm, DefaultCWrap: CWrapUnwrapped,
+			Linker:    "emcc",
+			BuildTags: []string{"llgo.wasm.emscripten", "llgo.wasm.emscripten.memory64", "llgo.wasm.memory64"},
 		}, nil
 	case "esp32":
 		return &Spec{
 			Name: "esp32", GOOS: "linux", GOARCH: "arm", Triple: "xtensa-esp32-elf",
 			PointerSize: 4, GoWordSize: 4, MaxAlign: 4,
 			CABI: CABIEmbedded, ClosureEnv: EnvExplicit,
-			DefaultGC: GCTiny, DefaultSched: SchedCoroBaremetal, DefaultCWrap: CWrapSafeDefault,
-			Embedded: true, CPU: "esp32", BuildTags: []string{"baremetal", "esp32"},
+			DefaultGC: GCTiny, DefaultSched: SchedCoroBaremetal, DefaultCWrap: CWrapUnwrapped,
+			Embedded: true, CPU: "esp32", BinaryFormat: "esp32", BuildTags: []string{"baremetal", "esp32", "xtensa"},
+		}, nil
+	case "esp32s3":
+		return &Spec{
+			Name: "esp32s3", GOOS: "linux", GOARCH: "arm", Triple: "xtensa-esp32s3-elf",
+			PointerSize: 4, GoWordSize: 4, MaxAlign: 4,
+			CABI: CABIEmbedded, ClosureEnv: EnvExplicit,
+			DefaultGC: GCTiny, DefaultSched: SchedCoroBaremetal, DefaultCWrap: CWrapUnwrapped,
+			Embedded: true, CPU: "esp32s3", BinaryFormat: "esp32s3", BuildTags: []string{"baremetal", "esp32s3", "xtensa"},
 		}, nil
 	case "esp32c3":
 		return &Spec{
 			Name: "esp32c3", GOOS: "linux", GOARCH: "arm", Triple: "riscv32-unknown-elf",
 			PointerSize: 4, GoWordSize: 4, MaxAlign: 4,
 			CABI: CABIEmbedded, ClosureEnv: EnvNest,
-			DefaultGC: GCTiny, DefaultSched: SchedCoroBaremetal, DefaultCWrap: CWrapSafeDefault,
-			Embedded: true, CPU: "generic-rv32", Features: "+c,+m",
+			DefaultGC: GCTiny, DefaultSched: SchedCoroBaremetal, DefaultCWrap: CWrapUnwrapped,
+			Embedded: true, CPU: "generic-rv32", Features: "+c,+m", BinaryFormat: "esp32c3",
 			BuildTags: []string{"baremetal", "esp32c3", "riscv32"},
+		}, nil
+	case "esp32c6":
+		return &Spec{
+			Name: "esp32c6", GOOS: "linux", GOARCH: "arm", Triple: "riscv32-unknown-elf",
+			PointerSize: 4, GoWordSize: 4, MaxAlign: 4,
+			CABI: CABIEmbedded, ClosureEnv: EnvNest,
+			DefaultGC: GCTiny, DefaultSched: SchedCoroBaremetal, DefaultCWrap: CWrapUnwrapped,
+			Embedded: true, CPU: "generic-rv32", Features: "+c,+m,+a", BinaryFormat: "esp32c6",
+			BuildTags: []string{"baremetal", "esp32c6", "riscv32"},
 		}, nil
 	case "cortex-m4":
 		return &Spec{
 			Name: "cortex-m4", GOOS: "linux", GOARCH: "arm", Triple: "thumbv7em-none-eabi",
 			PointerSize: 4, GoWordSize: 4, MaxAlign: 4,
 			CABI: CABIEmbedded, ClosureEnv: EnvSwiftself,
-			DefaultGC: GCTiny, DefaultSched: SchedCoroBaremetal, DefaultCWrap: CWrapSafeDefault,
+			DefaultGC: GCTiny, DefaultSched: SchedCoroBaremetal, DefaultCWrap: CWrapUnwrapped,
 			Embedded: true, CPU: "cortex-m4",
 			BuildTags: []string{"baremetal", "cortexm", "cortexm4"},
 		}, nil

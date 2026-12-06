@@ -810,7 +810,7 @@ func (fb *funcBuilder) makeLocalFuncCall(fid FuncID, tid TypeID, args []Expr, li
 	if fsum.LinkNamespace == directive.LinkLLVM {
 		return Expr{Kind: ExprBuiltin, Type: tid, FuncRef: fid, Builtin: directive.BuiltinNone, Args: args, Line: line}
 	}
-	if fsum.LinkNamespace == directive.LinkC || fsum.LinkNamespace == directive.LinkStdcall {
+	if fsum.LinkNamespace == directive.LinkC || fsum.LinkNamespace == directive.LinkStdcall || fsum.LinkNamespace == directive.LinkWasmImport {
 		return Expr{Kind: ExprForeignCall, Type: tid, FuncRef: fid, Args: args, Line: line}
 	}
 	return Expr{Kind: ExprCall, Type: tid, FuncRef: fid, Args: args, Line: line}

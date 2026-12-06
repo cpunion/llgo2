@@ -175,7 +175,7 @@ func reflectliteIfaceE2I(t unsafe.Pointer, src any, dst unsafe.Pointer) {
 
 //go:linkname reflectliteTypedmemmove internal/reflectlite.typedmemmove
 func reflectliteTypedmemmove(t unsafe.Pointer, dst, src unsafe.Pointer) {
-	rtMemmove(dst, src, rtTypeSize(t), false)
+	rtWBMemmove(dst, src, rtTypeSize(t))
 }
 
 //go:linkname reflectResolveNameOff reflect.resolveNameOff
@@ -274,6 +274,24 @@ func reflectCompiledTypelinks() ([]unsafe.Pointer, [][]unsafe.Pointer) {
 	return out, nil
 }
 
+// Go 1.22-1.26 reflect.typelinks (replaced by reflect.compiledTypelinks in Go 1.27).
+// reflect.typesByString computes (*abi.Type)(add(sections[i], uintptr(offset[i][j]))),
+// so each type is returned as its own 1-entry section with offset 0 (safe across ASLR/heap).
+//
+//go:linkname reflectTypelinks reflect.typelinks
+func reflectTypelinks() (sections []unsafe.Pointer, offset [][]int32) {
+	out, _ := reflectCompiledTypelinks()
+	if len(out) == 0 {
+		return nil, nil
+	}
+	zeroOff := []int32{0}
+	offsets := make([][]int32, len(out))
+	for i := range out {
+		offsets[i] = zeroOff
+	}
+	return out, offsets
+}
+
 //go:linkname reflectAdjustAIXGCData reflect.adjustAIXGCDataForRuntime
 func reflectAdjustAIXGCData(p *byte) *byte { return p }
 
@@ -294,22 +312,22 @@ func reflectMemmove(dst, src unsafe.Pointer, size uintptr) {
 
 //go:linkname reflectTypedmemmove reflect.typedmemmove
 func reflectTypedmemmove(t, dst, src unsafe.Pointer) {
-	rtMemmove(dst, src, rtTypeSize(t), false)
+	rtWBMemmove(dst, src, rtTypeSize(t))
 }
 
 //go:linkname reflectTypedmemclr reflect.typedmemclr
 func reflectTypedmemclr(t, ptr unsafe.Pointer) {
-	rtMemclr(ptr, rtTypeSize(t))
+	rtWBMemclr(ptr, rtTypeSize(t))
 }
 
 //go:linkname reflectTypedmemclrpartial reflect.typedmemclrpartial
 func reflectTypedmemclrpartial(t, ptr unsafe.Pointer, off, size uintptr) {
-	rtMemclr(unsafe.Add(ptr, off), int64(size))
+	rtWBMemclr(unsafe.Add(ptr, off), int64(size))
 }
 
 //go:linkname reflectTypedarrayclear reflect.typedarrayclear
 func reflectTypedarrayclear(elemT, ptr unsafe.Pointer, n int) {
-	rtMemclr(ptr, rtTypeSize(elemT)*int64(n))
+	rtWBMemclr(ptr, rtTypeSize(elemT)*int64(n))
 }
 
 //go:linkname reflectTypedslicecopy reflect.typedslicecopy
@@ -319,7 +337,7 @@ func reflectTypedslicecopy(elemT unsafe.Pointer, dst, src rtSliceHdr) int {
 		n = src.Len
 	}
 	if n > 0 {
-		rtMemmove(dst.Data, src.Data, rtTypeSize(elemT)*int64(n), false)
+		rtWBMemmove(dst.Data, src.Data, rtTypeSize(elemT)*int64(n))
 	}
 	return n
 }

@@ -38,14 +38,15 @@ func preprocessCgoGraph(
 			fmt.Fprintf(os.Stderr, "[llgo2-profile] cgo.Process %s (lazy=%v hasC=%v)\n", pf.ImportPath, pf.lazySources, pf.HasImportC)
 		}
 		cres, err := cgo.Process(cgo.Request{
-			PkgPath:  pf.ImportPath,
-			PkgDir:   pf.Dir,
-			GOROOT:   req.GOROOT,
-			Target:   req.Target,
-			Sources:  pf.Sources,
-			CacheDir: req.CacheDir,
-			TempDir:  tmpDir,
-			Mode:     cgoMode,
+			PkgPath:   pf.ImportPath,
+			PkgDir:    pf.Dir,
+			GOROOT:    req.GOROOT,
+			Target:    req.Target,
+			Sources:   pf.Sources,
+			CacheDir:  req.CacheDir,
+			TempDir:   tmpDir,
+			Mode:      cgoMode,
+			EnableLTO: req.Opts.EnableLTO,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("package %s: %w", pf.ImportPath, err)

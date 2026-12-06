@@ -3,7 +3,7 @@
 #include <mutex>
 
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/Bitcode/BitcodeWriter.h"
+#include "llvm/Bitcode/BitcodeWriterPass.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/MC/TargetRegistry.h"
@@ -35,7 +35,11 @@ void set_err(char** err_out, const std::string& msg) {
 
 void session_set_module_layout(llgo2_session* sess, llvm::Module& mod, const std::string& triple_str) {
     mod.setTargetTriple(llvm::Triple(triple_str));
-    mod.setDataLayout(sess->tm->createDataLayout());
+    if (sess->tm) {
+        mod.setDataLayout(sess->tm->createDataLayout());
+    } else if (!sess->fallback_datalayout.empty()) {
+        mod.setDataLayout(sess->fallback_datalayout);
+    }
 }
 
 int optimize_and_emit(llgo2_session* sess,
@@ -62,7 +66,23 @@ int optimize_and_emit(llgo2_session* sess,
         }
     }
 
-    if (opts->opt_level > 0) {
+    if (sess->tm) {
+        llvm::StringRef cpu = sess->tm->getTargetCPU();
+        llvm::StringRef feats = sess->tm->getTargetFeatureString();
+        if (!cpu.empty() || !feats.empty()) {
+            for (llvm::Function& F : mod) {
+                if (F.isDeclaration()) continue;
+                if (!cpu.empty() && !F.hasFnAttribute("target-cpu")) {
+                    F.addFnAttr("target-cpu", cpu);
+                }
+                if (!feats.empty() && !F.hasFnAttribute("target-features")) {
+                    F.addFnAttr("target-features", feats);
+                }
+            }
+        }
+    }
+
+    if (opts->opt_level > 0 || opts->emit_bitcode) {
         llvm::LoopAnalysisManager LAM;
         llvm::FunctionAnalysisManager FAM;
         llvm::CGSCCAnalysisManager CGAM;
@@ -75,19 +95,48 @@ int optimize_and_emit(llgo2_session* sess,
         PB.registerLoopAnalyses(LAM);
         PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
 
-        llvm::OptimizationLevel level = llvm::OptimizationLevel::O2;
-        switch (opts->opt_level) {
-            case 1: level = llvm::OptimizationLevel::O1; break;
-            case 2: level = llvm::OptimizationLevel::O2; break;
-            case 3: level = llvm::OptimizationLevel::O3; break;
-            case 4: level = llvm::OptimizationLevel::Os; break;
-            case 5: level = llvm::OptimizationLevel::Oz; break;
+        if (opts->opt_level > 0) {
+            llvm::OptimizationLevel level = llvm::OptimizationLevel::O2;
+            switch (opts->opt_level) {
+                case 1: level = llvm::OptimizationLevel::O1; break;
+                case 2: level = llvm::OptimizationLevel::O2; break;
+                case 3: level = llvm::OptimizationLevel::O3; break;
+                case 4: level = llvm::OptimizationLevel::Os; break;
+                case 5: level = llvm::OptimizationLevel::Oz; break;
+            }
+            if (opts->emit_bitcode && !opts->emit_object) {
+                auto MPM = PB.buildThinLTOPreLinkDefaultPipeline(level);
+                MPM.run(mod, MAM);
+            } else {
+                auto MPM = PB.buildPerModuleDefaultPipeline(level);
+                MPM.run(mod, MAM);
+            }
         }
-        auto MPM = PB.buildPerModuleDefaultPipeline(level);
-        MPM.run(mod, MAM);
-    }
 
-    if (opts->emit_ir) {
+        if (opts->emit_ir) {
+            std::string ir;
+            llvm::raw_string_ostream os(ir);
+            mod.print(os, nullptr);
+            os.flush();
+            out->ir_text = dup_string(ir);
+            out->ir_len = ir.size();
+        }
+
+        if (opts->emit_bitcode) {
+            llvm::SmallVector<char, 0> bcBuf;
+            llvm::raw_svector_ostream bcOS(bcBuf);
+            llvm::ModulePassManager bcPM;
+            bcPM.addPass(llvm::BitcodeWriterPass(
+                bcOS, /*ShouldPreserveUseListOrder=*/false,
+                /*EmitSummaryIndex=*/true, /*EmitModuleHash=*/true));
+            bcPM.run(mod, MAM);
+            out->bc_len = bcBuf.size();
+            out->bc_data = static_cast<uint8_t*>(std::malloc(bcBuf.size()));
+            if (out->bc_data && !bcBuf.empty()) {
+                std::memcpy(out->bc_data, bcBuf.data(), bcBuf.size());
+            }
+        }
+    } else if (opts->emit_ir) {
         std::string ir;
         llvm::raw_string_ostream os(ir);
         mod.print(os, nullptr);
@@ -96,18 +145,12 @@ int optimize_and_emit(llgo2_session* sess,
         out->ir_len = ir.size();
     }
 
-    if (opts->emit_bitcode) {
-        llvm::SmallVector<char, 0> bcBuf;
-        llvm::raw_svector_ostream bcOS(bcBuf);
-        llvm::WriteBitcodeToFile(mod, bcOS);
-        out->bc_len = bcBuf.size();
-        out->bc_data = static_cast<uint8_t*>(std::malloc(bcBuf.size()));
-        if (out->bc_data && !bcBuf.empty()) {
-            std::memcpy(out->bc_data, bcBuf.data(), bcBuf.size());
-        }
-    }
-
     if (opts->emit_object) {
+        if (!sess->tm) {
+            set_err(err_out, "LLVM IR-only session cannot emit object directly for " + triple_str + " (requires external toolchain IR handoff)");
+            llgo2_result_free(out);
+            return -1;
+        }
         llvm::SmallVector<char, 0> objBuf;
         llvm::raw_svector_ostream objOS(objBuf);
         llvm::legacy::PassManager codegenPM;
@@ -150,10 +193,20 @@ llgo2_session* llgo2_session_create(const llgo2_session_opts* opts, char** err_o
         return nullptr;
     }
     std::string err;
-    llvm::Triple triple(opts->triple);
+    std::string tripleStr(opts->triple);
+    llvm::Triple triple(tripleStr);
     const llvm::Target* target = llvm::TargetRegistry::lookupTarget(triple, err);
     if (!target) {
-        llgo2::set_err(err_out, "llvm target lookup failed for " + std::string(opts->triple) + ": " + err);
+        // Layer-2 external LLVM 22 IR-handoff mode for out-of-tree embedded targets
+        // (e.g., Espressif Xtensa ESP32/ESP32-S3 when host LLVM 22 lacks Xtensa).
+        if (tripleStr.rfind("xtensa", 0) == 0) {
+            auto* sess = new llgo2_session();
+            sess->triple = tripleStr;
+            sess->fallback_datalayout = "e-m:e-p:32:32-v1:8:8-i64:64-i128:128-n32";
+            sess->default_opt = opts->opt_level;
+            return sess;
+        }
+        llgo2::set_err(err_out, "llvm target lookup failed for " + tripleStr + ": " + err);
         return nullptr;
     }
     llvm::TargetOptions topts;
@@ -184,6 +237,10 @@ llgo2_session* llgo2_session_create(const llgo2_session_opts* opts, char** err_o
     sess->triple = opts->triple;
     sess->default_opt = opts->opt_level;
     return sess;
+}
+
+int llgo2_session_has_target_machine(llgo2_session* sess) {
+    return (sess && sess->tm != nullptr) ? 1 : 0;
 }
 
 void llgo2_session_destroy(llgo2_session* sess) {

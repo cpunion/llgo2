@@ -21,7 +21,8 @@ static bool tryEmitGoAtomicIntrinsic(
     if (ul.is_wasm || ul.word_size < 8 || nArgs == 0) return false;
     const std::string& sym = wv.aux_sym;
     const bool isSync = sym.rfind("sync/atomic.", 0) == 0;
-    const bool isRT = !isSync && sym.rfind("internal/runtime/atomic.", 0) == 0;
+    const bool isRT = !isSync && (sym.rfind("internal/runtime/atomic.", 0) == 0 ||
+                                  sym.rfind("runtime/internal/atomic.", 0) == 0);
     if (!isSync && !isRT) return false;
     std::string fn = isSync ? sym.substr(12) : sym.substr(24);
 
@@ -47,11 +48,14 @@ static bool tryEmitGoAtomicIntrinsic(
         }
         return true;
     };
-    auto emitStore = [&](llvm::Type* valTy, uint64_t align, llvm::AtomicOrdering ord) -> bool {
+    auto emitStore = [&](llvm::Type* valTy, uint64_t align, llvm::AtomicOrdering ord, bool wb = false) -> bool {
         if (nArgs != 2) return false;
         llvm::Value* v = llvals[fctx.arg_of(wv, 1)];
         if (!v) return false;
         v = ul.coerceValue(builder, v, valTy, false);
+        if (wb && valTy == ptrTy) {
+            emit_wb_ptr_before(fctx, addr, v);
+        }
         auto* st = builder.CreateStore(v, addr);
         st->setAlignment(llvm::Align(align));
         st->setAtomic(ord);
@@ -71,11 +75,14 @@ static bool tryEmitGoAtomicIntrinsic(
         }
         return true;
     };
-    auto emitRMW = [&](llvm::AtomicRMWInst::BinOp op, llvm::Type* valTy, uint64_t align) -> bool {
+    auto emitRMW = [&](llvm::AtomicRMWInst::BinOp op, llvm::Type* valTy, uint64_t align, bool wb = false) -> bool {
         if (nArgs != 2) return false;
         llvm::Value* v = llvals[fctx.arg_of(wv, 1)];
         if (!v) return false;
         v = ul.coerceValue(builder, v, valTy, false);
+        if (wb && valTy == ptrTy) {
+            emit_wb_ptr_before(fctx, addr, v);
+        }
         auto* old = builder.CreateAtomicRMW(
             op, addr, v, llvm::MaybeAlign(align),
             llvm::AtomicOrdering::SequentiallyConsistent);
@@ -84,13 +91,16 @@ static bool tryEmitGoAtomicIntrinsic(
         }
         return true;
     };
-    auto emitCAS = [&](llvm::Type* valTy, uint64_t align) -> bool {
+    auto emitCAS = [&](llvm::Type* valTy, uint64_t align, bool wb = false) -> bool {
         if (nArgs != 3) return false;
         llvm::Value* oldV = llvals[fctx.arg_of(wv, 1)];
         llvm::Value* newV = llvals[fctx.arg_of(wv, 2)];
         if (!oldV || !newV) return false;
         oldV = ul.coerceValue(builder, oldV, valTy, false);
         newV = ul.coerceValue(builder, newV, valTy, false);
+        if (wb && valTy == ptrTy) {
+            emit_wb_ptr_before(fctx, addr, newV);
+        }
         auto* cx = builder.CreateAtomicCmpXchg(
             addr, oldV, newV, llvm::MaybeAlign(align),
             llvm::AtomicOrdering::SequentiallyConsistent,
@@ -108,7 +118,7 @@ static bool tryEmitGoAtomicIntrinsic(
         if (fn == "StoreInt32" || fn == "StoreUint32") return emitStore(i32Ty, 4, llvm::AtomicOrdering::SequentiallyConsistent);
         if (fn == "StoreInt64" || fn == "StoreUint64") return emitStore(i64Ty, 8, llvm::AtomicOrdering::SequentiallyConsistent);
         if (fn == "StoreUintptr") return emitStore(wordTy, ul.ptr_size, llvm::AtomicOrdering::SequentiallyConsistent);
-        if (fn == "StorePointer") return emitStore(ptrTy, ul.ptr_size, llvm::AtomicOrdering::SequentiallyConsistent);
+        if (fn == "StorePointer") return emitStore(ptrTy, ul.ptr_size, llvm::AtomicOrdering::SequentiallyConsistent, true);
 
         if (fn == "AddInt32" || fn == "AddUint32") return emitAdd(i32Ty, 4);
         if (fn == "AddInt64" || fn == "AddUint64") return emitAdd(i64Ty, 8);
@@ -117,12 +127,12 @@ static bool tryEmitGoAtomicIntrinsic(
         if (fn == "SwapInt32" || fn == "SwapUint32") return emitRMW(llvm::AtomicRMWInst::Xchg, i32Ty, 4);
         if (fn == "SwapInt64" || fn == "SwapUint64") return emitRMW(llvm::AtomicRMWInst::Xchg, i64Ty, 8);
         if (fn == "SwapUintptr") return emitRMW(llvm::AtomicRMWInst::Xchg, wordTy, ul.ptr_size);
-        if (fn == "SwapPointer") return emitRMW(llvm::AtomicRMWInst::Xchg, ptrTy, ul.ptr_size);
+        if (fn == "SwapPointer") return emitRMW(llvm::AtomicRMWInst::Xchg, ptrTy, ul.ptr_size, true);
 
         if (fn == "CompareAndSwapInt32" || fn == "CompareAndSwapUint32") return emitCAS(i32Ty, 4);
         if (fn == "CompareAndSwapInt64" || fn == "CompareAndSwapUint64") return emitCAS(i64Ty, 8);
         if (fn == "CompareAndSwapUintptr") return emitCAS(wordTy, ul.ptr_size);
-        if (fn == "CompareAndSwapPointer") return emitCAS(ptrTy, ul.ptr_size);
+        if (fn == "CompareAndSwapPointer") return emitCAS(ptrTy, ul.ptr_size, true);
 
         if (fn == "AndInt32" || fn == "AndUint32") return emitRMW(llvm::AtomicRMWInst::And, i32Ty, 4);
         if (fn == "AndInt64" || fn == "AndUint64") return emitRMW(llvm::AtomicRMWInst::And, i64Ty, 8);
@@ -549,6 +559,21 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
     auto& llvals = fctx.llvals;
     uint32_t bi = fctx.bi;
 
+    // Fast inline load of @__llgo2_wb_enabled for runtime typedmemmove/typedmemclr on llvm.memmove/memset.
+    if (wv.aux_sym == "runtime.llgo2WBEnabled") {
+        auto* i1Ty = llvm::Type::getInt1Ty(sess->ctx);
+        if (ul.is_wasm || ul.is_embedded) {
+            llvals[vid] = llvm::ConstantInt::get(i1Ty, 0);
+            return true;
+        }
+        auto* i32Ty = llvm::Type::getInt32Ty(sess->ctx);
+        auto* ld = builder.CreateLoad(i32Ty, ul.getOrDeclareWBEnabled());
+        ld->setAlignment(llvm::Align(4));
+        ld->setAtomic(llvm::AtomicOrdering::Monotonic);
+        llvals[vid] = builder.CreateICmpNE(ld, llvm::ConstantInt::get(i32Ty, 0));
+        return true;
+    }
+
     // Lower cross-package `//go:linkname ... llvm.*` calls via dynamic LLVM 22 intrinsic resolver.
     uint16_t n_call_args_pre = wv.arg_len > 0 ? wv.arg_len - 1 : 0;
     if (wv.aux_sym.rfind("llvm.", 0) == 0) {
@@ -701,8 +726,9 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
     std::vector<llvm::Value*> cargs;
     if (wv.aux_sym == "__llgo2_println_str" && n_call_args == 1) {
         llvm::Value* sv = llvals[fctx.arg_of(wv, 0)];
+        auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
         cargs.push_back(builder.CreateExtractValue(sv, {0}));
-        cargs.push_back(builder.CreateExtractValue(sv, {1}));
+        cargs.push_back(ul.coerceValue(builder, builder.CreateExtractValue(sv, {1}), i64Ty, false));
     } else if (wv.aux_sym == "__llgo2_println_complex" && n_call_args == 1) {
         llvm::Value* cv = llvals[fctx.arg_of(wv, 0)];
         auto* f64Ty = llvm::Type::getDoubleTy(sess->ctx);
@@ -721,10 +747,11 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
     } else if (wv.aux_sym == "__llgo2_str_cmp" && n_call_args == 2) {
         llvm::Value* a = llvals[fctx.arg_of(wv, 0)];
         llvm::Value* b = llvals[fctx.arg_of(wv, 1)];
+        auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
         cargs.push_back(builder.CreateExtractValue(a, {0}));
-        cargs.push_back(builder.CreateExtractValue(a, {1}));
+        cargs.push_back(ul.coerceValue(builder, builder.CreateExtractValue(a, {1}), i64Ty, false));
         cargs.push_back(builder.CreateExtractValue(b, {0}));
-        cargs.push_back(builder.CreateExtractValue(b, {1}));
+        cargs.push_back(ul.coerceValue(builder, builder.CreateExtractValue(b, {1}), i64Ty, false));
     } else if (wv.aux_sym == "__llgo2_utf8_next" && n_call_args == 2) {
         // Unpack string + pos, pass &runeTmp, return {i32 rune, i64 nextPos} tuple!
         llvm::Value* sv = llvals[fctx.arg_of(wv, 0)];
@@ -865,6 +892,9 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
         if (goSRetTy != nullptr) {
             if (fctx.callSRetDst[vid] == kNoValue && fctx.valDataUseCount[vid] > 0) {
                 fctx.callSRetSlot[vid] = goSRetPtr;
+                if (fctx.sretNeedsVal[vid]) {
+                    llvals[vid] = builder.CreateLoad(goSRetTy, goSRetPtr);
+                }
             }
         } else if (!callee->getReturnType()->isVoidTy()) {
             llvals[vid] = ci;
@@ -881,7 +911,9 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
         ci->setIsNoInline();
     }
     if (wrapC) fctx.emitExitC(wv.flags);
-    if (!callee->getReturnType()->isVoidTy()) llvals[vid] = ci;
+    if (!callee->getReturnType()->isVoidTy()) {
+        llvals[vid] = (!lty->isVoidTy() && ci->getType() != lty) ? ul.coerceValue(builder, ci, lty, false) : ci;
+    }
     return true;
 }
 

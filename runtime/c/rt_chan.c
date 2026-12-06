@@ -23,6 +23,11 @@ void* __llgo2_chan_make(int64_t elem_size, int64_t cap, int64_t elem_has_ptr) {
 
 static inline void llgo2_chan_copy(void* dst, const void* src, int64_t elem_size) {
     if (__builtin_expect(elem_size == 8, 1)) {
+        if (__builtin_expect(atomic_load_explicit(&__llgo2_wb_enabled, memory_order_relaxed) != 0u, 0)) {
+            void* nv = NULL;
+            memcpy(&nv, src, 8);
+            llgo2_wb_ptr((void**)dst, nv);
+        }
         uint64_t v;
         memcpy(&v, src, 8);
         memcpy(dst, &v, 8);
@@ -33,7 +38,9 @@ static inline void llgo2_chan_copy(void* dst, const void* src, int64_t elem_size
     } else if (elem_size == 1) {
         *(uint8_t*)dst = *(const uint8_t*)src;
     } else if (elem_size > 0) {
+        if (elem_size >= (int64_t)sizeof(void*)) llgo2_wb_range(dst, elem_size);
         memcpy(dst, src, (size_t)elem_size);
+        if (elem_size >= (int64_t)sizeof(void*)) llgo2_wb_range(dst, elem_size);
     }
 }
 

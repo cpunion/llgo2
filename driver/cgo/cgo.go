@@ -42,14 +42,15 @@ type Directives struct {
 
 // Request describes one package requiring cgo preprocessing.
 type Request struct {
-	PkgPath  string
-	PkgDir   string
-	GOROOT   string
-	Target   *target.Spec
-	Sources  []frontend.SourceFile
-	CacheDir string
-	TempDir  string
-	Mode     Mode
+	PkgPath   string
+	PkgDir    string
+	GOROOT    string
+	Target    *target.Spec
+	Sources   []frontend.SourceFile
+	CacheDir  string
+	TempDir   string
+	Mode      Mode
+	EnableLTO bool
 }
 
 // Result contains the cgo-lowered artifacts ready for llgo2's normal Go + Plan 9 .s + linker pipeline.
@@ -333,6 +334,9 @@ func Process(req Request) (*Result, error) {
 		targetFP = req.Target.Fingerprint()
 	}
 	cFlags := append([]string{"-O2", "-I" + objDir, "-I" + req.PkgDir}, cflags...)
+	if req.EnableLTO {
+		cFlags = append([]string{"-flto=thin"}, cFlags...)
+	}
 	for _, cp := range cGen {
 		obj, _, err := native.CompileUnit(native.CompileRequest{
 			WorkDir:    req.PkgDir,
