@@ -35,7 +35,6 @@ static llgo2_gc_slab*  g_gc_slabs = NULL;
 static int64_t         g_gc_live_objs = 0;
 static int64_t         g_gc_freed_objs = 0;
 static int64_t         g_gc_live_slabs = 0;
-static int64_t         g_gc_freed_slabs = 0;
 static int64_t         g_gc_cycles = 0;
 static _Atomic int64_t g_gc_alloc_since_gc = 0;
 static _Atomic int64_t g_gc_next_threshold = 8 * 1024 * 1024;
@@ -48,169 +47,8 @@ static llgo2_gc_global* g_gc_globals = NULL;
 static int64_t          g_gc_num_globals = 0;
 static int64_t          g_gc_cap_globals = 0;
 
-// --- Poisson Heap Allocation Profiler (runtime.MemProfile / runtime/pprof) ---
-extern int64_t __llgo2_nanotime(void);
-extern int64_t __llgo2_backtrace(uintptr_t* buf, int64_t cap);
-
-#define LLGO2_MPROF_MAX_STK    32
-#define LLGO2_MPROF_HASH_SIZE  4096
-#define LLGO2_MPROF_CHUNK_BITS 10
-#define LLGO2_MPROF_CHUNK_SIZE (1u << LLGO2_MPROF_CHUNK_BITS)
-#define LLGO2_MPROF_MAX_CHUNKS 1024
-
-typedef struct llgo2_mprof_bucket {
-    struct llgo2_mprof_bucket* hash_next;
-    uint32_t         id;         // 1-based stable bucket ID
-    int32_t          nstk;
-    uint64_t         hash;
-    int64_t          size;       // object size (16 for tiny <=16B noscan, else exact)
-    _Atomic int64_t  alloc_objs;
-    _Atomic int64_t  free_objs;
-    uintptr_t        stk[LLGO2_MPROF_MAX_STK];
-} llgo2_mprof_bucket;
-
-typedef struct llgo2_mprof_crecord {
-    int64_t   size;
-    int64_t   alloc_objs;
-    int64_t   free_objs;
-    int64_t   nstk;
-    uintptr_t stk[LLGO2_MPROF_MAX_STK];
-} llgo2_mprof_crecord;
-
-static int64_t*            g_mprof_rate_ptr = NULL;
-static llgo2_fast_mutex    g_mprof_mu = {0};
-static llgo2_mprof_bucket* g_mprof_hash[LLGO2_MPROF_HASH_SIZE];
-static llgo2_mprof_bucket* g_mprof_chunks[LLGO2_MPROF_MAX_CHUNKS];
-static _Atomic uint32_t    g_mprof_count = 0;
-
-static __thread int64_t  tls_mprof_next_sample = 0;
-static __thread int64_t  tls_mprof_last_rate = 0;
-static __thread uint64_t tls_mprof_rng = 0;
-static __thread uint8_t  tls_in_mprof = 0;
-
-void __llgo2_mprof_set_rate_ptr(void* ptr) {
-    g_mprof_rate_ptr = (int64_t*)ptr;
-}
-
-static inline int64_t llgo2_mprof_next_sample(int64_t rate) {
-    if (rate <= 0) return INT64_MAX;
-    if (rate == 1) return 0;
-    uint64_t x = tls_mprof_rng;
-    if (__builtin_expect(x == 0, 0)) {
-        x = (uint64_t)__llgo2_nanotime() ^ ((uintptr_t)&x * 0x9e3779b97f4a7c15ULL);
-        if (x == 0) x = 0x517cc1b727220a95ULL;
-    }
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    tls_mprof_rng = x;
-    uint64_t r = x * 0x2545F4914F6CDD1DULL;
-    // Uniform u in (0, 1] using 53 mantissa bits -> exact Exp(mean=rate).
-    double u = (double)((r >> 11) + 1ULL) / (double)((1ULL << 53) + 1ULL);
-    int64_t d = (int64_t)(-log(u) * (double)rate) + 1;
-    if (d < 1) d = 1;
-    return d;
-}
-
-static __attribute__((noinline)) uint32_t llgo2_mprof_record_alloc(int64_t prof_sz) {
-    tls_in_mprof = 1;
-    uintptr_t raw[LLGO2_MPROF_MAX_STK + 8];
-    int64_t nraw = __llgo2_backtrace(raw, LLGO2_MPROF_MAX_STK + 8);
-    int64_t start = 0;
-    bool (*pcln_has)(uintptr_t) = __llgo2_pcln_contains_pc;
-    while (start < nraw && start < 6 && (!pcln_has || !pcln_has(raw[start]))) {
-        start++;
-    }
-    if (start >= nraw && nraw > 2) {
-        start = 2; // Fallback when binary has no pclntab
-    }
-    int32_t nstk = (int32_t)(nraw - start);
-    if (nstk < 0) nstk = 0;
-    if (nstk > LLGO2_MPROF_MAX_STK) nstk = LLGO2_MPROF_MAX_STK;
-    uintptr_t stk[LLGO2_MPROF_MAX_STK];
-    uint64_t h = (uint64_t)prof_sz * 0x9e3779b97f4a7c15ULL;
-    for (int32_t i = 0; i < nstk; i++) {
-        stk[i] = raw[start + i];
-        h ^= stk[i] + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-    }
-
-    uint32_t hidx = (uint32_t)(h & (LLGO2_MPROF_HASH_SIZE - 1));
-    llgo2_fast_lock(&g_mprof_mu);
-    llgo2_mprof_bucket* found = NULL;
-    for (llgo2_mprof_bucket* b = g_mprof_hash[hidx]; b != NULL; b = b->hash_next) {
-        if (b->hash == h && b->size == prof_sz && b->nstk == nstk &&
-            (nstk == 0 || memcmp(b->stk, stk, (size_t)nstk * sizeof(uintptr_t)) == 0)) {
-            found = b;
-            break;
-        }
-    }
-    if (!found) {
-        uint32_t idx = atomic_load_explicit(&g_mprof_count, memory_order_relaxed);
-        uint32_t ci = idx >> LLGO2_MPROF_CHUNK_BITS;
-        uint32_t co = idx & (LLGO2_MPROF_CHUNK_SIZE - 1);
-        if (ci < LLGO2_MPROF_MAX_CHUNKS) {
-            if (!g_mprof_chunks[ci]) {
-                g_mprof_chunks[ci] = (llgo2_mprof_bucket*)calloc(LLGO2_MPROF_CHUNK_SIZE, sizeof(llgo2_mprof_bucket));
-            }
-            if (g_mprof_chunks[ci]) {
-                found = &g_mprof_chunks[ci][co];
-                found->id = idx + 1;
-                found->nstk = nstk;
-                found->hash = h;
-                found->size = prof_sz;
-                atomic_store_explicit(&found->alloc_objs, 0, memory_order_relaxed);
-                atomic_store_explicit(&found->free_objs, 0, memory_order_relaxed);
-                if (nstk > 0) memcpy(found->stk, stk, (size_t)nstk * sizeof(uintptr_t));
-                found->hash_next = g_mprof_hash[hidx];
-                g_mprof_hash[hidx] = found;
-                atomic_store_explicit(&g_mprof_count, idx + 1, memory_order_release);
-            }
-        }
-    }
-    uint32_t bid = 0;
-    if (found) {
-        atomic_fetch_add_explicit(&found->alloc_objs, 1, memory_order_relaxed);
-        bid = found->id;
-    }
-    llgo2_fast_unlock(&g_mprof_mu);
-    tls_in_mprof = 0;
-    return bid;
-}
-
-static inline void llgo2_mprof_record_free_stw(uint32_t bid) {
-    if (bid == 0) return;
-    uint32_t idx = bid - 1;
-    uint32_t ci = idx >> LLGO2_MPROF_CHUNK_BITS;
-    uint32_t co = idx & (LLGO2_MPROF_CHUNK_SIZE - 1);
-    if (ci < LLGO2_MPROF_MAX_CHUNKS && g_mprof_chunks[ci]) {
-        atomic_fetch_add_explicit(&g_mprof_chunks[ci][co].free_objs, 1, memory_order_relaxed);
-    }
-}
-
-int64_t __llgo2_mprof_read(void* out_raw, int64_t cap, bool inuse_zero) {
-    uint32_t total = atomic_load_explicit(&g_mprof_count, memory_order_acquire);
-    llgo2_mprof_crecord* out = (llgo2_mprof_crecord*)out_raw;
-    int64_t matched = 0;
-    for (uint32_t idx = 0; idx < total; idx++) {
-        uint32_t ci = idx >> LLGO2_MPROF_CHUNK_BITS;
-        uint32_t co = idx & (LLGO2_MPROF_CHUNK_SIZE - 1);
-        llgo2_mprof_bucket* b = &g_mprof_chunks[ci][co];
-        int64_t ao = atomic_load_explicit(&b->alloc_objs, memory_order_relaxed);
-        int64_t fo = atomic_load_explicit(&b->free_objs, memory_order_relaxed);
-        if (ao == 0) continue;
-        if (!inuse_zero && ao <= fo) continue;
-        if (out && matched < cap) {
-            out[matched].size = b->size;
-            out[matched].alloc_objs = ao;
-            out[matched].free_objs = fo;
-            out[matched].nstk = b->nstk;
-            for (int32_t k = 0; k < b->nstk; k++) out[matched].stk[k] = b->stk[k];
-            for (int32_t k = b->nstk; k < LLGO2_MPROF_MAX_STK; k++) out[matched].stk[k] = 0;
-        }
-        matched++;
-    }
-    return matched;
-}
+static LLGO2_TLS int64_t tls_mprof_next_sample = 0;
+static LLGO2_TLS int64_t tls_mprof_last_rate = 0;
 
 static inline int64_t gc_compute_threshold(int64_t live_bytes, int32_t pct) {
     if (pct < 0) return INT64_MAX;
@@ -364,12 +202,12 @@ void* __llgo2_alloc_gc(int64_t size, int64_t ptrdata, uint64_t bitmap) {
             int64_t prof_sz = (size <= 16 && ptrdata == 0) ? 16 : size;
             if (__builtin_expect(rate != tls_mprof_last_rate, 0)) {
                 tls_mprof_last_rate = rate;
-                tls_mprof_next_sample = llgo2_mprof_next_sample(rate);
+                tls_mprof_next_sample = g_mprof_next_sample_fn(rate);
             }
             tls_mprof_next_sample -= prof_sz;
             if (__builtin_expect(tls_mprof_next_sample < 0, 0)) {
-                tls_mprof_next_sample = llgo2_mprof_next_sample(rate);
-                hdr->mprof_bucket = llgo2_mprof_record_alloc(prof_sz);
+                tls_mprof_next_sample = g_mprof_next_sample_fn(rate);
+                hdr->mprof_bucket = g_mprof_record_alloc_fn(prof_sz);
             }
         }
     }
@@ -1237,7 +1075,7 @@ void __llgo2_gc_collect(void) {
         llgo2_gc_hdr* h = *pp;
         if (!h->marked) {
             if (h->mprof_bucket != 0) {
-                llgo2_mprof_record_free_stw(h->mprof_bucket);
+                if (g_mprof_record_free_stw_fn) g_mprof_record_free_stw_fn(h->mprof_bucket);
             }
             *pp = h->next;
             if (!h->from_slab) {
@@ -1276,7 +1114,6 @@ void __llgo2_gc_collect(void) {
             s->next = dead_slabs;
             dead_slabs = s;
             g_gc_live_slabs--;
-            g_gc_freed_slabs++;
         } else {
             sp = &s->next;
         }
@@ -1402,16 +1239,7 @@ void __llgo2_gc_collect(void) {
 #endif
 }
 
-int64_t __llgo2_gc_live_count(void) {
-    gc_hard_lock();
-    gc_flush_all_tls_buckets_locked();
-    int64_t n = g_gc_live_objs;
-    gc_hard_unlock();
-    return n;
-}
 int64_t __llgo2_gc_freed_count(void) { return g_gc_freed_objs; }
-int64_t __llgo2_gc_live_slabs(void) { return g_gc_live_slabs; }
-int64_t __llgo2_gc_freed_slabs(void) { return g_gc_freed_slabs; }
 int64_t __llgo2_gc_cycles(void) { return g_gc_cycles; }
 
 bool __llgo2_gc_is_heap_ptr(void* p) {

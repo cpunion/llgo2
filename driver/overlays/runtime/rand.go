@@ -18,8 +18,8 @@ var (
 	randState  chacha8rand.State
 )
 
-//go:linkname runtimeRand runtime.rand
-func runtimeRand() uint64 {
+//go:linkname rand runtime.rand
+func rand() uint64 {
 	for !randLock.CompareAndSwap(0, 1) {
 		rtProcyield(1)
 	}
@@ -47,14 +47,14 @@ func runtimeRand() uint64 {
 }
 
 //go:linkname runtimeBootstrapRand runtime.bootstrapRand
-func runtimeBootstrapRand() uint64 { return runtimeRand() }
+func runtimeBootstrapRand() uint64 { return rand() }
 
 //go:linkname runtimeRandn runtime.randn
 func runtimeRandn(n uint32) uint32 {
-	return uint32((uint64(uint32(runtimeRand())) * uint64(n)) >> 32)
+	return uint32((uint64(uint32(rand())) * uint64(n)) >> 32)
 }
 
 //go:linkname runtimeFastrand64 runtime.fastrand64
 func runtimeFastrand64() uint64 {
-	return runtimeRand()
+	return rand()
 }

@@ -190,6 +190,21 @@ static inline const llgo2_rtype_meta* rtype_get_meta(const llgo2_rtype* rt) {
     return m;
 }
 
+static inline const char* rtype_decode_abi_name(const uint8_t* p, size_t* out_len) {
+    if (!p) { *out_len = 0; return NULL; }
+    size_t n = 0;
+    unsigned shift = 0;
+    size_t idx = 1;
+    while (idx < 10) {
+        uint8_t c = p[idx++];
+        n |= (size_t)(c & 0x7Fu) << shift;
+        if ((c & 0x80u) == 0) break;
+        shift += 7;
+    }
+    *out_len = n;
+    return (const char*)(p + idx);
+}
+
 static inline llgo2_abi_uncommon* rtype_get_uncommon(llgo2_rtype* rt) {
     if (!rt || (rt->tflag & 1u) == 0) return NULL;
     size_t off = 48;
@@ -245,6 +260,14 @@ static inline void llgo2_spill_callee_saved_regs(volatile uintptr_t out[16]) {
         : "memory");
 #else
     (void)out;
+#endif
+}
+
+static inline uintptr_t llgo2_strip_pac(uintptr_t pc) {
+#if defined(__aarch64__) || defined(__arm64__)
+    return pc & (uintptr_t)0x0000FFFFFFFFFFFFULL;
+#else
+    return pc;
 #endif
 }
 
@@ -458,6 +481,25 @@ typedef struct llgo2_coro_chunk {
     llgo2_coro               slots[LLGO2_CORO_CHUNK_CAP];
 } llgo2_coro_chunk;
 
+typedef struct {
+    void* fv;
+} llgo2_defer_entry;
+
+typedef struct {
+    void*              coro_frame;
+    llgo2_defer_entry* defers;
+    int64_t            len;
+    int64_t            cap;
+} llgo2_coro_defer_slot;
+
+static inline size_t coro_frame_hash(void* p) {
+    uintptr_t x = (uintptr_t)p;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return (size_t)x;
+}
+
 #if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
 typedef struct {
     struct _Unwind_Exception ue;
@@ -499,6 +541,11 @@ LLGO2_RT_EXT _Atomic uint64_t g_llgo2_total_mallocs;
 LLGO2_RT_EXT _Atomic uint64_t g_llgo2_total_alloc_bytes;
 LLGO2_RT_EXT LLGO2_TLS uint8_t* tls_bump_cur;
 LLGO2_RT_EXT LLGO2_TLS uint8_t* tls_bump_end;
+LLGO2_RT_EXT int64_t*         g_mprof_rate_ptr;
+LLGO2_RT_EXT LLGO2_TLS uint8_t tls_in_mprof;
+LLGO2_RT_EXT int64_t          (*g_mprof_next_sample_fn)(int64_t rate);
+LLGO2_RT_EXT uint32_t         (*g_mprof_record_alloc_fn)(int64_t prof_sz);
+LLGO2_RT_EXT void             (*g_mprof_record_free_stw_fn)(uint32_t bid);
 
 LLGO2_RT_EXT _Atomic int32_t g_synctest_active;
 LLGO2_RT_EXT LLGO2_TLS llgo2_synctest_bubble* tls_cur_bubble;
@@ -684,9 +731,7 @@ void  __llgo2_exitsyscall_slow(void* raw_m);
 int64_t __llgo2_num_cpu(void);
 void  __llgo2_enter_c(void);
 void  __llgo2_exit_c(void);
-int64_t __llgo2_cwrap_get(void);
 int64_t __llgo2_set_gomaxprocs(int64_t n);
-int64_t __llgo2_sysmon_ticks(void);
 int64_t __llgo2_time_ns(void);
 void* __llgo2_alloc_gc(int64_t size, int64_t ptrdata, uint64_t bitmap);
 void* __llgo2_alloc(int64_t size);
@@ -701,20 +746,153 @@ void  __llgo2_tls_lq_flush(void);
 void  __llgo2_coro_run_sync(void* resume_fn, void* frame);
 bool  __llgo2_iface_eq(void* va, void* da, void* vb, void* db, int64_t a_empty, int64_t b_empty);
 void  __llgo2_gopanic_marker(void);
+void  __llgo2_panic_throw(void* vtable, void* data);
 void  __llgo2_coro_pool_lock(void);
 void  __llgo2_coro_pool_unlock(void);
 int64_t __llgo2_pc_file_line(uintptr_t pc, char* file_out, int64_t file_cap, int64_t* line_out, uintptr_t* entry_out);
+int32_t __llgo2_reflect_add_off(void* ptr);
+void* __llgo2_reflect_resolve_off(void* base, int32_t off);
 
+LLGO2_RT_EXT void llgo2_panic_abort(void* vtable, void* data);
+LLGO2_RT_EXT llgo2_coro_defer_slot* g_coro_defers;
+LLGO2_RT_EXT size_t                 g_coro_defers_cap;
+LLGO2_RT_EXT size_t                 g_coro_defers_len;
+LLGO2_RT_EXT size_t                 g_coro_defers_used;
+#if LLGO2_HAS_PTHREAD
+LLGO2_RT_EXT llgo2_fast_mutex       g_coro_defers_mu;
+#define CORO_DEFERS_LOCK()   do { if (__builtin_expect(g_multi_core, 0)) llgo2_fast_lock(&g_coro_defers_mu); } while (0)
+#define CORO_DEFERS_UNLOCK() do { if (__builtin_expect(g_multi_core, 0)) llgo2_fast_unlock(&g_coro_defers_mu); } while (0)
+#else
+#define CORO_DEFERS_LOCK()   ((void)0)
+#define CORO_DEFERS_UNLOCK() ((void)0)
+#endif
+LLGO2_RT_EXT void coro_defers_grow_locked(void);
 LLGO2_RT_EXT void panic_throw_cstr(const char* msg);
 LLGO2_RT_EXT void panic_throw_c_runtime_error(const char* msg);
 LLGO2_RT_EXT void panic_throw_runtime_error(const char* msg);
 LLGO2_RT_EXT void llgo2_format_go_float(double v, char* out, size_t out_sz, bool force_sign);
 LLGO2_RT_EXT llgo2_coro* rq_pop_locked(void);
 LLGO2_RT_EXT void rq_push_locked(llgo2_coro* c);
+LLGO2_RT_EXT void coro_wake(llgo2_coro* c);
 LLGO2_RT_EXT void coro_unlink_and_free_locked(llgo2_coro* c);
-LLGO2_RT_EXT void synctest_signal_idle_locked(llgo2_synctest_bubble* b);
+LLGO2_RT_EXT void select_unlink_coro_locked(llgo2_coro* c);
+LLGO2_RT_EXT void select_wake_ch_locked(llgo2_chan* ch);
 LLGO2_RT_EXT bool sema_try_help_coro(void);
 LLGO2_RT_EXT int64_t llgo2_walk_fp_pairs(uintptr_t fp, uintptr_t stack_lo, uintptr_t stack_hi, uintptr_t* pcs, uintptr_t* fps, int64_t cap);
+
+// --- Shared Inline Queue / Synctest / Select Helpers ---
+
+static inline void wq_push(llgo2_coro** head, llgo2_coro** tail, llgo2_coro* c) {
+    c->next = NULL;
+    if (*tail) {
+        (*tail)->next = c;
+        *tail = c;
+    } else {
+        *head = *tail = c;
+    }
+}
+
+static inline llgo2_coro* wq_pop(llgo2_coro** head, llgo2_coro** tail) {
+    llgo2_coro* c = *head;
+    if (!c) return NULL;
+    *head = c->next;
+    if (!*head) *tail = NULL;
+    c->next = NULL;
+    return c;
+}
+
+static inline void synctest_signal_idle_locked(llgo2_synctest_bubble* b) {
+    if (b->running == 0) {
+        atomic_fetch_add_explicit(&b->wake_seq, 1u, memory_order_release);
+        llgo2_futex_wake(&b->wake_seq, 2);
+    }
+}
+
+static inline void synctest_coro_mark_durable(llgo2_coro* c) {
+    if (!c) return;
+    llgo2_synctest_bubble* b = c->bubble;
+    if (__builtin_expect(b == NULL, 1)) return;
+    uint8_t exp = 0;
+    if (atomic_compare_exchange_strong_explicit(&c->durably_blocked, &exp, 1u,
+            memory_order_acq_rel, memory_order_relaxed)) {
+        llgo2_fast_lock(&b->mu);
+        b->running--;
+        synctest_signal_idle_locked(b);
+        llgo2_fast_unlock(&b->mu);
+    }
+}
+
+static inline void synctest_coro_unmark_durable(llgo2_coro* c) {
+    if (!c) return;
+    llgo2_synctest_bubble* b = c->bubble;
+    if (__builtin_expect(b == NULL, 1)) return;
+    if (atomic_exchange_explicit(&c->durably_blocked, 0u, memory_order_acq_rel) != 0) {
+        llgo2_fast_lock(&b->mu);
+        b->running++;
+        llgo2_fast_unlock(&b->mu);
+    }
+}
+
+static inline void synctest_coro_finish(llgo2_coro* target) {
+    if (!target) return;
+    llgo2_synctest_bubble* b = target->bubble;
+    if (__builtin_expect(b == NULL, 1)) return;
+    uint8_t was_dur = atomic_exchange_explicit(&target->durably_blocked, 0u, memory_order_acq_rel);
+    target->bubble = NULL;
+    llgo2_fast_lock(&b->mu);
+    if (!was_dur) b->running--;
+    b->total--;
+    synctest_signal_idle_locked(b);
+    llgo2_fast_unlock(&b->mu);
+}
+
+static inline void select_wake_ch_if_needed(llgo2_chan* ch) {
+    atomic_thread_fence(memory_order_seq_cst);
+    if (__builtin_expect(atomic_load_explicit(&ch->has_select_waiters, memory_order_acquire) != 0, 0)) {
+        SCHED_LOCK();
+        select_wake_ch_locked(ch);
+        SCHED_UNLOCK();
+    }
+}
+
+static inline void select_wake_ch_senders_if_needed(llgo2_chan* ch) {
+    atomic_thread_fence(memory_order_seq_cst);
+    if (__builtin_expect(atomic_load_explicit(&ch->has_select_send_waiters, memory_order_acquire) != 0, 0)) {
+        SCHED_LOCK();
+        llgo2_select_node* n = ch->select_head;
+        while (n != NULL) {
+            llgo2_select_node* next = n->next;
+            if (n->is_send) {
+                llgo2_coro* c = n->coro;
+                select_unlink_coro_locked(c);
+                if (c) rq_push_locked(c);
+                if (next && !next->linked) next = ch->select_head;
+            }
+            n = next;
+        }
+        SCHED_UNLOCK();
+    }
+}
+
+static inline void select_record_watch(llgo2_coro* c, llgo2_chan* ch, uint8_t is_send) {
+    if (!c || !ch || c->select_overflow) return;
+    for (uint8_t i = 0; i < c->select_n; i++) {
+        if (c->select_nodes[i].ch == ch && c->select_nodes[i].is_send == is_send) {
+            return;
+        }
+    }
+    if (c->select_n >= LLGO2_SELECT_MAX_WATCH) {
+        c->select_overflow = 1;
+        return;
+    }
+    llgo2_select_node* n = &c->select_nodes[c->select_n++];
+    n->coro = c;
+    n->ch = ch;
+    n->prev = NULL;
+    n->next = NULL;
+    n->is_send = is_send;
+    n->linked = 0;
+}
 
 // Weak cross-unit hooks so small programs don't pull optional subsystems from rt.a.
 #ifdef LLGO2_RT_SINGLE_TU

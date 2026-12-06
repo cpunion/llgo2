@@ -2,34 +2,91 @@
 
 下一代基于 **Unified HIR + 扁平 Arena Go-MIR** 与**可插拔双层后端（纯 Go Tier-0 + 自研 LLVM 22 C++20 Shim）**的 Go 编译器。
 
-> 状态：**规范与架构定稿，进入 M0 实现阶段**。竞品调研、原有实现复盘与研究分支实测对比见 [doc/research/prior-art.md](doc/research/prior-art.md)。
+> 当前状态：**M22 完成（darwin/arm64 & linux/amd64/arm64 交叉编译 + Wasm32 + Embedded MCU）**。
+> - **GOROOT 1.27.4 全量测试集（`-directive-mode coverage`）**：**2,292 / 2,292 = 100.00%**（`0` fail、`0` xfail、`113` not-applicable）
+> - **多编译器基准（`darwin/arm64` vs `go 1.27.4` / `llgo` / `tinygo 0.39`）**：8/8 冷编译、8/8 增量热编译、5/5 核心运行时全面领先 `go 1.27.4` 与 `llgo`；未改动的 GOROOT `net/http` + `encoding/json` 裁剪后仅 **1.40 MB**（`go` 的 32.6%）；默认安全 `import "C"` 低至 **~1.7 ns/call**（比 `go` CGo 快 **~10×**）；Go 1.27 `simd/archsimd` 安全切片 FMA 点积比 `go` 快 **2.3×** 且与 `clang -O2` NEON 持平。完整数据见 [doc/benchmarks/m22-darwin-arm64.md](doc/benchmarks/m22-darwin-arm64.md)。
+
+## 快速开始
+
+前置依赖：Go 1.27+（或 Go 1.20 导入根模块库）与 LLVM 22（如 macOS `brew install llvm@22`）。
+
+```bash
+# 构建 llgo2 CLI（仅 cmd/ 与 backend/llvm/ 依赖 LLVM 22）
+(cd cmd && go build -o ../llgo2 ./llgo2)
+export LLGO2_ROOT="$PWD"
+
+# 运行 / 编译 / 测试 Go 包或单文件
+./llgo2 run -O 2 ./examples/http-json-server
+./llgo2 build -O z -o /tmp/app ./examples/http-json-server
+./llgo2 test -O 2 ./path/to/pkg
+
+# 跨目标生成目标文件（Wasm32 / Cortex-M4 / ESP32-C3）
+./llgo2 obj -target wasi      -O 2 -o /tmp/demo.o ./examples/wasm-coro-maps/main.go
+./llgo2 obj -target cortex-m4 -O z -o /tmp/m4.o   ./examples/embedded-mcu-coro/main.go
+```
+
+更多完整可运行示例（零开销 CGo、Go 1.27 `simd/archsimd`、Wasm32 无栈协程+Map、原生 `net/http`+JSON、嵌入式 MCU、嵌入 Python 3 C-API）见 [examples/README.md](examples/README.md)。
 
 ## 核心架构特性
 
 ```text
 Go Source (go 1.20–1.28)
   -> Official syntax + types2 (零侵入同步 + 外部侧表 FrontMeta / *layout.Context)
-  -> Unified HIR (.llgounified 分节按需懒解码)
+  -> Unified HIR (.llgounified 分节按需懒解码 + 二进制类型导出缓存 L2BX02)
   -> Flat Arena Go-MIR (全编译器唯一 SSA，显式 Mem 令牌)
   -> Pluggable Backends: Pure-Go Tier-0  |  Self-Owned LLVM 22 C++20 Shim (1 CGo/pkg)
 ```
 
-- **Go 1.20–1.28 源码兼容 & 最大化标准库重用**：编译器零侵入同步官方 `syntax`/`types2` 并全量复用 Go 标准库组件；目标侧 95%+ GOROOT 标准库与 `runtime` 闭环子系统直接源码复用。
-- **Compiler-as-a-Library（支持 Go 1.20 导入）**：根模块严格锁定 `go 1.20`、零外部依赖、零 CGo、零 LLVM，哪怕用 Go 1.20 宿主机导入也能编译 `go 1.20`–`go 1.28` 目标源码。
-- **单一扁平 Arena Go-MIR（淘汰 `x/tools/go/ssa` 热路径）**：Escape、Inliner、Devirt、反射/方法表死代码裁剪、Prove(BCE)、OpenDefer、硬件内联、Loop Strip-Mining 抢占、统一无栈协程与 GC 写屏障全部在单一扁平 SSA 上完成。
-- **自研 LLVM 22 批量 C++20 Shim（取代 `github.com/xgo-dev/llvm`）**：每包仅 1 次 CGo 传输紧凑 Low-MIR 二进制流，原生解锁 LLVM 22 `PassBuilder`、TBAA、自动向量化、ThinLTO/C+Go 联合 LTO 与低资源 `-Oz` 优化。
-- **统一无栈协程 + 三级防饿死抢占 + 默认安全 C 互操作**：一套状态机通吃 Native M:N、WebAssembly（彻底取代 Binaryen Asyncify）与 Embedded MCU（无 OS 线程）；普通 C 调用默认轻量 `enterC/exitC` 包裹防止饿死，白名单/`//llgo:nonblocking` 保持 ~2 ns 零包装直调。
-- **完整保留 LLGo 能力范围**：`//go:linkname`（`C.`/`stdcall.`/`py.`/`llgo.`/`llvm.`）、`//llgo:link`、`//llgo:cdecl`/`//llgo:stdcall`、`structs.HostLayout`、`LLGoPackage`/`LLGoFiles`、经典 `cgo` + Go 1.28 `cgobindings`、`//export`、Plan 9 汇编翻译、`//go:wasmimport`/`//go:wasmexport`，覆盖 Native、WebAssembly（J32/J64/W32）与 290+ Embedded 目标。
+- **最大化标准库与运行时源码复用**：前端直接同步官方 `syntax` / `types2`；目标侧直接编译未改动的 GOROOT `internal/runtime/maps`（SwissTable）、`runtime/{alg,complex,float,utf8}.go`、`internal/chacha8rand`、`internal/bytealg` + Plan 9 汇编（含 ARM64 硬件 AES `memhash_arm64.s`）、`net/http`、`encoding/json`、`reflect`、`testing/synctest` 等标准库。
+- **Compiler-as-a-Library（根模块严格锁定 Go 1.20）**：根 `go.mod` 零外部依赖、零 CGo、零 LLVM，可被 Go 1.20+ 项目直接导入；LLVM 22 C++20 封装隔离在 `backend/llvm` 与 `cmd/` 子模块。
+- **单一扁平 Arena Go-MIR**：逃逸分析、跨包内联、去虚化、静态反射特化（缓存合成包 `llgo2/internal/specrt`）、Prove/SIMD 切片 BCE、OpenDefer、Loop Strip-Mining 抢占、统一无栈协程与原生 LLVM 原子 IR 全部在同一扁平 SSA 上完成。
+- **按需裁剪与极速构建**：17 个内聚 C 运行时编译单元并行编译归档（`libllgo2_rt.a`）+ 纯 Go Mach-O/ELF 每包 `.pcln4.o` 死代码剔除 + 自动加盐 `ActionID` 增量缓存 + 全程序可达性分析缓存。
+- **ADR-02 / ADR-09 零开销系统级能力**：Darwin/Linux arm64/x86_64 原生 Itanium DWARF EH（零 `setjmp`）；默认 `import "C"` 内联 Per-M TLS 区域合并 + `sysmon` 懒 Detach-M（~1.7 ns/call 且阻塞 C 不饿死 P），`//llgo:nonblocking` 达 ~1.5 ns/call（与 `clang -O2` 持平）。
+- **统一无栈协程通吃三端**：同一 Go-MIR 状态机覆盖 Native M:N 调度、WebAssembly（无需 Binaryen Asyncify）与 Cortex-M4 / ESP32-C3 嵌入式 MCU。
 
-## 设计文档（`doc/design/`）
+## 基准概览（`darwin/arm64`）
 
-- [完整语言与扩展规范](doc/design/language-spec.md)：Go 1.20–1.28 特性矩阵、全部指令（`//go:*`/`//llgo:*`/`//llgointernal:*`/`//export`）、链接命名空间、`LLGoPackage`/`LLGoFiles`、闭包与布局 ABI、全部 `llgo.*` 内建指令与 `llvm.*` 内联清单。
-- [总体架构设计](doc/design/architecture.md)：五维权衡矩阵、多模块布局、编译流水线、量化目标、M0–M6 路线图与核心 ADR。
-- [前端、Unified HIR 与扁平 Go-MIR 设计](doc/design/frontend.md)：官方 `syntax`/`types2` 薄同步、严格单遍解析、LLGo 语义差异表、GOROOT 极致复用、Unified HIR 懒解码格式与扁平 Arena Go-MIR。
-- [自研 LLVM 22 后端封装设计](doc/design/llvm-backend.md)：1-CGo-per-package 二进制 Low-MIR 协议与极简 C++20 RAII Shim 设计。
-- [无栈协程、抢占机制与内存管理设计](doc/design/coro-and-gc.md)：自研 Go-MIR 统一无栈协程、三级防饿死抢占（Strip-Mining）、模块化 GC 与全精确 vs 混合精确收益定量对比。
-- [C 生态集成与多目标平台设计](doc/design/c-interop-and-targets.md)：默认安全包裹（`enterC/exitC`）的 C 集成契约、零开销 `cgo`、Go 1.28 `cgobindings`、Python/JS 互操作以及 Native / WebAssembly / Embedded 目标架构。
+| 指标 | Workload | `go 1.27.4` | `llgo` | `tinygo 0.39` | **`llgo2`** |
+|---|---|---:|---:|---:|---:|
+| **裁剪体积** | `fmt-literal` | 1550.5 KB | 1025.8 KB | 135.5 KB | **69.5 KB** (`-O2`) |
+| **裁剪体积** | `json-struct` | 2436.2 KB | 2256.9 KB | 281.7 KB | **87.0 KB** (`-Oz`) |
+| **裁剪体积** | `http-json` | 4383.5 KB | 6733.6 KB | 346.8 KB\* | **1428.5 KB** (`-Oz`) |
+| **冷编译** | `json-struct` | 1702 ms | 10977 ms | 3321 ms | **397 ms** (`-Oz`) |
+| **增量热编译** | `http-json` | 200 ms | 5248 ms | 5210 ms | **150 ms** (`-Oz`) |
+| **运行时** | `compute-100m` | 53.0 ms | 47.4 ms | 50.7 ms | **27.3 ms** (`1.94×`) |
+| **运行时** | `pingpong-50k` | 11.9 ms | 267.7 ms | 221.7 ms | **5.3 ms** (`2.25×`) |
+| **运行时** | `binary-100k` | 17.3 ms | 35.0 ms | 47.1 ms | **4.4 ms** (`3.93×`) |
+| **CGo 开销** | 20M 次调用 | 17.04 ns/call | 1.53 ns/call\* | — | **1.77 ns/call** (默认) / **1.46 ns/call** (`nonblocking`) |
+| **SIMD FMA** | 163.84M FMAs (安全切片) | 28.13 ms | — | — | **12.23 ms** (`2.30×`) |
 
-## 调研与背景分析（`doc/research/`）
+复现全部基准（支持 `-suite=core,cgo,simd,contention,all`）：
 
-- [竞品、官方编译器与研究分支调研分析](doc/research/prior-art.md)：Marmot、`xgo-dev/llgo#3220`、Go `cmd/compile`、`cpunion/llgo#394`、`cpunion/go#321` 与 `github.com/xgo-dev/llvm` 的实测复盘与架构启示。
+```bash
+cd bench && GOWORK=off go run ./cmd/benchcmp -llgo2-root=.. -runs=5
+cd bench && GOWORK=off go run ./cmd/benchcmp -llgo2-root=.. -runs=5 -suite=cgo,simd,contention
+```
+
+## 验证与测试分层
+
+```bash
+# 1. 根模块 Go 1.20 零依赖 / 零 CGo 合同检查
+GOWORK=off CGO_ENABLED=0 go1.20 list -m all && GOWORK=off CGO_ENABLED=0 go1.20 vet ./... && GOWORK=off CGO_ENABLED=0 go1.20 test -count=1 ./...
+
+# 2. LLVM 22 后端与 CLI 全量测试
+go test -count=1 ./backend/llvm ./cmd/llgo2
+
+# 3. 上游 GOROOT 1.27 集成测试与全量 coverage 扫描
+cd test && GOWORK=off go test -count=1 -skip '^TestGoRootRunCases$' ./goroot/...
+```
+
+## 设计与调研文档
+
+- [doc/benchmarks/m22-darwin-arm64.md](doc/benchmarks/m22-darwin-arm64.md)：M22 多编译器完整实测报告（体积 / 冷热编译 / 运行时 / CGo / SIMD / 高竞争）
+- [doc/design/architecture.md](doc/design/architecture.md)：总体架构、模块分层、编译流水线与核心 ADR
+- [doc/design/language-spec.md](doc/design/language-spec.md)：Go 1.20–1.28 语言支持与扩展指令规范
+- [doc/design/frontend.md](doc/design/frontend.md)：前端同步、Unified HIR 与扁平 Go-MIR 设计
+- [doc/design/llvm-backend.md](doc/design/llvm-backend.md)：自研 LLVM 22 批量 C++20 Shim 设计
+- [doc/design/coro-and-gc.md](doc/design/coro-and-gc.md)：统一无栈协程、抢占机制与内存管理
+- [doc/design/c-interop-and-targets.md](doc/design/c-interop-and-targets.md)：ADR-09 C/CGo 零开销互操作与多目标平台架构
+- [doc/design/discussion-log.md](doc/design/discussion-log.md)：开发与架构演进记录
+- [doc/research/prior-art.md](doc/research/prior-art.md)：竞品、官方编译器与研究分支调研分析

@@ -126,6 +126,14 @@ func specializeEntryGraph(loader *Loader, pkgs []*PackageFiles, spec *target.Spe
 	if !visit(newEntry.ImportPath) {
 		return pkgs, nil
 	}
+	if loader != nil && loader.ForceRuntime && !visited["runtime"] && len(pruned) > 0 {
+		entry := pruned[len(pruned)-1]
+		pruned = pruned[:len(pruned)-1]
+		if !visit("runtime") {
+			return pkgs, nil
+		}
+		pruned = append(pruned, entry)
+	}
 	return pruned, nil
 }
 

@@ -2,7 +2,10 @@
 
 package runtime
 
-import "unsafe"
+import (
+	"internal/abi"
+	"unsafe"
+)
 
 const Compiler = "gc"
 
@@ -62,7 +65,7 @@ func SetFinalizer(obj any, finalizer any) {
 	objPair := *(*[2]unsafe.Pointer)(unsafe.Pointer(&obj))
 	objT := objPair[0]
 	objPtr := objPair[1]
-	if rtTypeKind(objT) != 22 { // abi.Pointer
+	if rtTypeKind(objT) != abi.Pointer {
 		panic("runtime.SetFinalizer: first argument is not a pointer")
 	}
 	if objPtr == nil {
@@ -75,49 +78,43 @@ func SetFinalizer(obj any, finalizer any) {
 	finPair := *(*[2]unsafe.Pointer)(unsafe.Pointer(&finalizer))
 	finT := finPair[0]
 	finFV := finPair[1]
-	if rtTypeKind(finT) != 19 { // abi.Func
+	if rtTypeKind(finT) != abi.Func {
 		panic("runtime.SetFinalizer: second argument is not a function")
 	}
 	if finFV == nil {
 		rtSetFinalizer(objPtr, nil)
 		return
 	}
-	ft := (*rtAbiFuncType)(finT)
-	inCount := int(ft.InCount)
-	outCount := int(ft.OutCount & 0x7fff)
-	isVariadic := (ft.OutCount & 0x8000) != 0
-	if inCount != 1 || isVariadic {
+	ft := (*abi.FuncType)(finT)
+	if ft.NumIn() != 1 || ft.IsVariadic() {
 		panic("runtime.SetFinalizer: cannot pass argument to finalizer")
 	}
-	ioOff := unsafe.Sizeof(rtAbiFuncType{})
-	if ft.TFlag&1 != 0 { // abi.TFlagUncommon
-		ioOff += 16
-	}
-	inOut := unsafe.Slice((*unsafe.Pointer)(unsafe.Add(finT, ioOff)), inCount+outCount)
-	argT := inOut[0]
-	argKind := rtTypeKind(argT)
+	argAbiT := ft.In(0)
+	argT := unsafe.Pointer(argAbiT)
+	argKind := argAbiT.Kind()
 	ok := false
 	var ifaceTab unsafe.Pointer
 	if argT == objT {
 		ok = true
-	} else if argKind == 22 { // pointer: assignable if underlying elem type matches & one is unnamed
-		objElem := (*rtAbiPtrType)(objT).Elem
-		argElem := (*rtAbiPtrType)(argT).Elem
-		if objElem == argElem && ((*rtAbiType)(objT).TFlag&4 == 0 || (*rtAbiType)(argT).TFlag&4 == 0) {
+	} else if argKind == abi.Pointer { // pointer: assignable if underlying elem type matches & one is unnamed
+		objElem := (*abi.PtrType)(objT).Elem
+		argElem := (*abi.PtrType)(argT).Elem
+		if objElem == argElem && ((*abi.Type)(objT).TFlag&abi.TFlagNamed == 0 || argAbiT.TFlag&abi.TFlagNamed == 0) {
 			ok = true
 		}
-	} else if argKind == 20 { // interface: assignable if objT implements argT
+	} else if argKind == abi.Interface { // interface: assignable if objT implements argT
 		ifaceTab, ok = rtBuildIfaceTab(objT, argT, false)
 	}
 	if !ok {
 		panic("runtime.SetFinalizer: cannot pass argument to finalizer")
 	}
+	outs := ft.OutSlice()
 	var retSize int64
-	if outCount == 1 {
-		retSize = rtTypeSize(inOut[1])
-	} else if outCount > 1 {
-		for i := 0; i < outCount; i++ {
-			sz := rtTypeSize(inOut[1+i])
+	if len(outs) == 1 {
+		retSize = rtTypeSize(unsafe.Pointer(outs[0]))
+	} else if len(outs) > 1 {
+		for _, ot := range outs {
+			sz := rtTypeSize(unsafe.Pointer(ot))
 			retSize += (sz + 7) &^ 7
 		}
 	}

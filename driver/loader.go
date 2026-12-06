@@ -317,9 +317,10 @@ type Loader struct {
 	Target  *target.Spec
 	Overlay   map[string]string        // Optional absolute-path -> source override
 	ExtraPkgs map[string]*PackageFiles // Optional import-path -> prebuilt package override
-	Tags      map[string]bool
-	Exp     *exportcache.Store // Optional scan & API cache
-	tagFP   string
+	Tags         map[string]bool
+	Exp          *exportcache.Store // Optional scan & API cache
+	ForceRuntime bool               // Force loading "runtime" even for zero-stdlib packages
+	tagFP        string
 }
 
 // NewLoader builds a pure-Go package graph loader for mod, goroot, and target.
@@ -561,8 +562,11 @@ func (l *Loader) LoadGraph(entryRel string) ([]*PackageFiles, error) {
 	// internal/runtime/maps via runtime.map* entrypoints), ensure "runtime" and
 	// its transitive dependencies are present before the entry package.
 	if l.GOROOT != "" && loaded["runtime"] == nil {
-		needRuntime := false
+		needRuntime := l.ForceRuntime
 		for _, pf := range order {
+			if needRuntime {
+				break
+			}
 			if pf.IsStd {
 				needRuntime = true
 				break
@@ -587,6 +591,24 @@ func (l *Loader) LoadGraph(entryRel string) ([]*PackageFiles, error) {
 func sourcesUseMap(sources []frontend.SourceFile) bool {
 	for _, sf := range sources {
 		if strings.Contains(sf.Src, "map[") || strings.Contains(sf.Src, "map ") || strings.Contains(sf.Src, "map\t") {
+			return true
+		}
+	}
+	return false
+}
+
+// sourcesNeedRuntimeForSinglePkg is a fast pre-check used by BuildExecutable so
+// single-package builds using maps, UTF-8 string ranges, rune/int->string
+// conversions, or complex division delegate cleanly to BuildModule + GOROOT runtime.
+func sourcesNeedRuntimeForSinglePkg(sources []frontend.SourceFile) bool {
+	if sourcesUseMap(sources) {
+		return true
+	}
+	for _, sf := range sources {
+		s := sf.Src
+		if strings.Contains(s, "rune") || strings.Contains(s, "complex") ||
+			strings.Contains(s, "range ") || strings.Contains(s, "range\t") ||
+			strings.Contains(s, "string(") {
 			return true
 		}
 	}

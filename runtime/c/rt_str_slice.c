@@ -42,51 +42,38 @@ int64_t __llgo2_str_cmp(const char* a_ptr, int64_t a_len,
     return 0;
 }
 
-// Decodes one UTF-8 rune at byte offset pos; stores rune in *out_rune and returns next byte offset.
-int64_t __llgo2_utf8_next(const char* s, int64_t len, int64_t pos, int32_t* out_rune) {
-    if (!s || pos < 0 || pos >= len) {
-        if (out_rune) *out_rune = 0xFFFD;
-        return len;
+void __llgo2_make_nozero(llgo2_slice* out, int64_t n) {
+    if (n < 0) n = 0;
+    out->data = (n > 0) ? __llgo2_alloc_gc(n, 0, 0) : NULL;
+    out->len = n;
+    out->cap = n;
+}
+
+void __llgo2_bytes_to_str(llgo2_string* out, const void* ptr, int64_t len) {
+    if (!ptr || len <= 0) {
+        out->data = "";
+        out->len = 0;
+        return;
     }
-    uint8_t b0 = (uint8_t)s[pos];
-    if (b0 < 0x80) {
-        if (out_rune) *out_rune = (int32_t)b0;
-        return pos + 1;
+    char* buf = (char*)llgo2_tls_bump_alloc((size_t)(len + 1));
+    memcpy(buf, ptr, (size_t)len);
+    buf[len] = '\0';
+    out->data = buf;
+    out->len = len;
+}
+
+void __llgo2_str_to_bytes(llgo2_slice* out, const void* ptr, int64_t len) {
+    if (!ptr || len <= 0) {
+        out->data = &__llgo2_zerobase;
+        out->len = 0;
+        out->cap = 0;
+        return;
     }
-    if ((b0 & 0xE0) == 0xC0 && pos + 1 < len) {
-        uint8_t b1 = (uint8_t)s[pos + 1];
-        if ((b1 & 0xC0) == 0x80) {
-            int32_t r = ((int32_t)(b0 & 0x1F) << 6) | (int32_t)(b1 & 0x3F);
-            if (r >= 0x80) {
-                if (out_rune) *out_rune = r;
-                return pos + 2;
-            }
-        }
-    } else if ((b0 & 0xF0) == 0xE0 && pos + 2 < len) {
-        uint8_t b1 = (uint8_t)s[pos + 1];
-        uint8_t b2 = (uint8_t)s[pos + 2];
-        if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
-            int32_t r = ((int32_t)(b0 & 0x0F) << 12) | ((int32_t)(b1 & 0x3F) << 6) | (int32_t)(b2 & 0x3F);
-            if (r >= 0x800 && (r < 0xD800 || r > 0xDFFF)) {
-                if (out_rune) *out_rune = r;
-                return pos + 3;
-            }
-        }
-    } else if ((b0 & 0xF8) == 0xF0 && pos + 3 < len) {
-        uint8_t b1 = (uint8_t)s[pos + 1];
-        uint8_t b2 = (uint8_t)s[pos + 2];
-        uint8_t b3 = (uint8_t)s[pos + 3];
-        if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80) {
-            int32_t r = ((int32_t)(b0 & 0x07) << 18) | ((int32_t)(b1 & 0x3F) << 12) |
-                        ((int32_t)(b2 & 0x3F) << 6) | (int32_t)(b3 & 0x3F);
-            if (r >= 0x10000 && r <= 0x10FFFF) {
-                if (out_rune) *out_rune = r;
-                return pos + 4;
-            }
-        }
-    }
-    if (out_rune) *out_rune = 0xFFFD;
-    return pos + 1;
+    char* buf = (char*)__llgo2_alloc_gc(len, 0, 0);
+    memcpy(buf, ptr, (size_t)len);
+    out->data = buf;
+    out->len = len;
+    out->cap = len;
 }
 
 void __attribute__((weak)) __llgo2_go_panic_error(const char* ptr, int64_t len) {
@@ -253,6 +240,13 @@ void __llgo2_println_float(double v) {
     fputs(buf, stderr);
 }
 
+void __llgo2_println_complex(double re, double im) {
+    char rbuf[64], ibuf[64];
+    llgo2_format_go_float(re, rbuf, sizeof(rbuf), false);
+    llgo2_format_go_float(im, ibuf, sizeof(ibuf), true);
+    fprintf(stderr, "(%s%si)", rbuf, ibuf);
+}
+
 void __llgo2_println_str(const char* data, int64_t len) {
     if (data && len > 0) {
         fwrite(data, 1, (size_t)len, stderr);
@@ -340,7 +334,21 @@ void __llgo2_slice_grow(llgo2_slice* s, int64_t elem_size, int64_t new_len) {
         s->len = new_len;
         return;
     }
-    int64_t new_cap = s->cap > 0 ? s->cap * 2 : 4;
+    // Go 1.27 runtime.nextslicecap curve: 2x below 256, smooth transition to 1.25x above 256.
+    int64_t new_cap = s->cap;
+    int64_t double_cap = new_cap + new_cap;
+    if (new_len > double_cap) {
+        new_cap = new_len;
+    } else if (s->cap < 256) {
+        new_cap = double_cap > 0 ? double_cap : 4;
+    } else {
+        while ((uint64_t)new_cap < (uint64_t)new_len) {
+            new_cap += (new_cap + 3 * 256) >> 2;
+        }
+        if (new_cap <= 0) {
+            new_cap = new_len;
+        }
+    }
     if (new_cap < new_len) {
         new_cap = new_len;
     }
@@ -443,42 +451,4 @@ void __llgo2_unsafe_string_check(void* ptr, int64_t len, int64_t is_unsigned) {
     }
 }
 
-static inline double llgo2_inf2one(double f) {
-    double g = isinf(f) ? 1.0 : 0.0;
-    return copysign(g, f);
-}
-
-// Go runtime.complex128div (Smith's Algorithm 116 + C99 G.5.1 Inf/NaN rules).
-void __llgo2_complex128_div(double a, double b, double c, double d, double* out_r, double* out_i) {
-    double e, f;
-    if (fabs(c) >= fabs(d)) {
-        double ratio = d / c;
-        double denom = c + ratio * d;
-        e = (a + b * ratio) / denom;
-        f = (b - a * ratio) / denom;
-    } else {
-        double ratio = c / d;
-        double denom = d + ratio * c;
-        e = (a * ratio + b) / denom;
-        f = (b * ratio - a) / denom;
-    }
-    if (isnan(e) && isnan(f)) {
-        if (c == 0.0 && d == 0.0 && (!isnan(a) || !isnan(b))) {
-            e = copysign(INFINITY, c) * a;
-            f = copysign(INFINITY, c) * b;
-        } else if ((isinf(a) || isinf(b)) && isfinite(c) && isfinite(d)) {
-            a = llgo2_inf2one(a);
-            b = llgo2_inf2one(b);
-            e = INFINITY * (a * c + b * d);
-            f = INFINITY * (b * c - a * d);
-        } else if ((isinf(c) || isinf(d)) && isfinite(a) && isfinite(b)) {
-            c = llgo2_inf2one(c);
-            d = llgo2_inf2one(d);
-            e = 0.0 * (a * c + b * d);
-            f = 0.0 * (b * c - a * d);
-        }
-    }
-    if (out_r) *out_r = e;
-    if (out_i) *out_i = f;
-}
 

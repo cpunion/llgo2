@@ -179,6 +179,27 @@ void __llgo2_sched_run(void) {
     }
 }
 
+void __llgo2_coro_run_sync(void* resume_fn, void* frame) {
+    if (!resume_fn) return;
+    llgo2_coro* prev = g_cur_coro;
+    llgo2_coro self;
+    mem_zero(&self, sizeof(self));
+    self.resume = (llgo2_resume_fn)resume_fn;
+    self.frame = frame;
+    rq_push(&self);
+    int done = 0;
+    while (!done && g_rq_head != 0) {
+        llgo2_coro* c = rq_pop();
+        g_cur_coro = c;
+        int32_t st = c->resume(c->frame);
+        g_cur_coro = 0;
+        if (c == &self && st == 0) {
+            done = 1;
+        }
+    }
+    g_cur_coro = prev;
+}
+
 int64_t __llgo2_chan_len(void* chp) {
     llgo2_chan* ch = (llgo2_chan*)chp;
     return ch ? ch->count : 0;

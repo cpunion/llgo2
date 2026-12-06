@@ -48,9 +48,27 @@ func main() {
 	llgo3220Root := flag.String("llgo-3220-root", "/Users/lijie/source/goplus/llgo", "LLGO_ROOT for llgo-3220")
 	marmotRoot := flag.String("marmot-root", "/tmp/marmot-src", "optional path to marmot repository root")
 	onlyFlag := flag.String("only", "", "optional comma-separated list of compiler names to benchmark (e.g. go,llgo2-O2,llgo2-Oz)")
+	suiteFlag := flag.String("suite", "core", "comma-separated benchmark suites to run: core, cgo, simd, contention, all")
 	jsonOut := flag.String("json", "", "optional path to write raw JSON report")
 	runs := flag.Int("runs", 3, "number of runtime iterations per workload")
 	flag.Parse()
+
+	suites := make(map[string]bool)
+	for _, tok := range strings.Split(*suiteFlag, ",") {
+		switch s := strings.TrimSpace(strings.ToLower(tok)); s {
+		case "":
+		case "all":
+			suites["core"] = true
+			suites["cgo"] = true
+			suites["simd"] = true
+			suites["contention"] = true
+		default:
+			suites[s] = true
+		}
+	}
+	if len(suites) == 0 {
+		suites["core"] = true
+	}
 
 	absRoot, err := filepath.Abs(*llgo2Root)
 	if err != nil {
@@ -85,30 +103,44 @@ func main() {
 	}
 	fmt.Println()
 
-	// 1. Build size + Cold / Warm build benchmarks.
 	var buildResults []buildMetric
-	for _, w := range sizeAndBuildWorkloads {
-		var refOut string
-		for _, c := range compilers {
-			m := runBuildBench(c, w, tmpRoot, &refOut)
-			buildResults = append(buildResults, m)
-		}
-	}
-
-	// 2. Runtime performance benchmarks.
 	var runResults []runMetric
-	for _, w := range runtimeWorkloads {
-		var refOut string
-		for _, c := range compilers {
-			m := runPerfBench(c, w, tmpRoot, *runs, &refOut)
-			runResults = append(runResults, m)
+	if suites["core"] {
+		// 1. Build size + Cold / Warm build benchmarks.
+		for _, w := range sizeAndBuildWorkloads {
+			var refOut string
+			for _, c := range compilers {
+				m := runBuildBench(c, w, tmpRoot, &refOut)
+				buildResults = append(buildResults, m)
+			}
 		}
+
+		// 2. Runtime performance benchmarks.
+		for _, w := range runtimeWorkloads {
+			var refOut string
+			for _, c := range compilers {
+				m := runPerfBench(c, w, tmpRoot, *runs, &refOut)
+				runResults = append(runResults, m)
+			}
+		}
+
+		printSizeTable(compilers, sizeAndBuildWorkloads, buildResults)
+		printColdBuildTable(compilers, sizeAndBuildWorkloads, buildResults)
+		printWarmBuildTable(compilers, sizeAndBuildWorkloads, buildResults)
+		printRuntimeTable(compilers, runtimeWorkloads, runResults)
 	}
 
-	printSizeTable(compilers, sizeAndBuildWorkloads, buildResults)
-	printColdBuildTable(compilers, sizeAndBuildWorkloads, buildResults)
-	printWarmBuildTable(compilers, sizeAndBuildWorkloads, buildResults)
-	printRuntimeTable(compilers, runtimeWorkloads, runResults)
+	var extraRows []suiteRow
+	llgo2Bin := findLLGo2Bin(compilers, absRoot, tmpRoot)
+	if suites["cgo"] {
+		extraRows = append(extraRows, runCGoSuite(absRoot, llgo2Bin, tmpRoot, *runs)...)
+	}
+	if suites["simd"] {
+		extraRows = append(extraRows, runSIMDSuite(absRoot, llgo2Bin, tmpRoot, *runs)...)
+	}
+	if suites["contention"] {
+		extraRows = append(extraRows, runContentionSuite(absRoot, llgo2Bin, tmpRoot, *runs)...)
+	}
 
 	if *jsonOut != "" {
 		report := map[string]any{
@@ -116,6 +148,7 @@ func main() {
 			"compilers": compilers,
 			"build":     buildResults,
 			"runtime":   runResults,
+			"suites":    extraRows,
 		}
 		data, _ := json.MarshalIndent(report, "", "  ")
 		_ = os.WriteFile(*jsonOut, data, 0o644)

@@ -1,0 +1,331 @@
+#include "cshim_internal.h"
+
+#include "llvm/IR/DebugInfoMetadata.h"
+#include "llvm/IR/Intrinsics.h"
+
+namespace llgo2 {
+
+void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vector<llvm::BasicBlock*>& entryBBs,
+                    bool has_defer_push, bool has_dyn_defer) {
+    llgo2_session* sess = fctx.sess;
+    llvm::Module& mod = fctx.mod;
+    UnitLowering& ul = fctx.ul;
+    const WireFunc& wf = fctx.wf;
+    llvm::Function* llfn = fctx.llfn;
+    llvm::PointerType* ptrTy = fctx.ptrTy;
+    uint32_t n_blks = static_cast<uint32_t>(entryBBs.size());
+    bool use_dwarf_eh = fctx.use_dwarf_eh;
+    bool& coro_has_defer = fctx.coro_has_defer;
+    uint32_t& coro_unwind_blk = fctx.coro_unwind_blk;
+    llvm::AllocaInst*& eh_catch_slot = fctx.eh_catch_slot;
+    llvm::AllocaInst*& eh_dyn_list = fctx.eh_dyn_list;
+    llvm::AllocaInst*& panic_frame_alloca = fctx.panic_frame_alloca;
+    llvm::BasicBlock*& eh_lpad_bb = fctx.eh_lpad_bb;
+    uint32_t eh_unwind_blk = kNoValue;
+
+    if (has_defer_push && n_blks > 0) {
+        bool is_resume = llfn->getName().ends_with("$resume") && llfn->arg_size() >= 1;
+        for (uint32_t bi = 0; bi < n_blks; bi++) {
+            for (uint32_t vid : wf.blocks[bi].values) {
+                if (wf.values[vid].op == OpDeferPush) {
+                    if (is_resume) coro_has_defer = true;
+                    if (wf.blocks[bi].term == TermBranch && wf.blocks[bi].succs.size() >= 2) {
+                        eh_unwind_blk = wf.blocks[bi].succs[1];
+                        if (is_resume) coro_unwind_blk = eh_unwind_blk;
+                    }
+                    break;
+                }
+            }
+            if (eh_unwind_blk != kNoValue) break;
+        }
+        if (use_dwarf_eh && eh_unwind_blk != kNoValue && eh_unwind_blk < n_blks) {
+            llfn->setPersonalityFn(ul.getOrDeclareRuntime("__llgo2_eh_personality"));
+            llfn->addFnAttr("frame-pointer", "all");
+            llvm::IRBuilder<> eb(entryBBs[0]);
+            if (fnLoc) eb.SetCurrentDebugLocation(fnLoc);
+            auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+            auto* catchArrTy = llvm::ArrayType::get(i64Ty, 4);
+            eh_catch_slot = eb.CreateAlloca(catchArrTy, nullptr, ".eh.catch");
+            eb.CreateStore(llvm::ConstantAggregateZero::get(catchArrTy), eh_catch_slot);
+            if (has_dyn_defer && !coro_has_defer) {
+                auto* dynArrTy = llvm::ArrayType::get(i64Ty, 7);
+                eh_dyn_list = eb.CreateAlloca(dynArrTy, nullptr, ".eh.defers");
+                eb.CreateStore(llvm::ConstantAggregateZero::get(dynArrTy), eh_dyn_list);
+            }
+            eh_lpad_bb = llvm::BasicBlock::Create(sess->ctx, "eh.lpad", llfn);
+            llvm::IRBuilder<> lpb(eh_lpad_bb);
+            if (fnLoc) lpb.SetCurrentDebugLocation(fnLoc);
+            auto* lpTy = llvm::StructType::get(sess->ctx, {ptrTy, llvm::Type::getInt32Ty(sess->ctx)});
+            auto* lp = lpb.CreateLandingPad(lpTy, 1, "eh.lp");
+            lp->addClause(llvm::ConstantPointerNull::get(ptrTy));
+            llvm::Value* exPtr = lpb.CreateExtractValue(lp, {0}, "eh.ex");
+            llvm::Function* faFn = llvm::Intrinsic::getOrInsertDeclaration(
+                &mod, llvm::Intrinsic::frameaddress, {ptrTy});
+            llvm::Value* fpVal = lpb.CreateCall(faFn, {lpb.getInt32(0)});
+            lpb.CreateCall(ul.getOrDeclareRuntime("__llgo2_eh_enter_lpad"), {eh_catch_slot, exPtr, fpVal});
+            lpb.CreateBr(entryBBs[eh_unwind_blk]);
+        } else if (coro_has_defer) {
+            llvm::IRBuilder<> eb(entryBBs[0]);
+            auto* frameArrTy = llvm::ArrayType::get(llvm::Type::getInt64Ty(sess->ctx), 96);
+            panic_frame_alloca = eb.CreateAlloca(frameArrTy, nullptr, ".panic.frame");
+        }
+    }
+}
+
+void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
+    llgo2_session* sess = fctx.sess;
+    llvm::Module& mod = fctx.mod;
+    UnitLowering& ul = fctx.ul;
+    const WireFunc& wf = fctx.wf;
+    llvm::Function* llfn = fctx.llfn;
+    llvm::IRBuilder<>& builder = fctx.builder;
+    llvm::PointerType* ptrTy = fctx.ptrTy;
+    auto& llvals = fctx.llvals;
+    auto& exitBBs = fctx.exitBBs;
+    uint32_t bi = fctx.bi;
+    bool use_dwarf_eh = fctx.use_dwarf_eh;
+    bool coro_has_defer = fctx.coro_has_defer;
+    llvm::BasicBlock* eh_lpad_bb = fctx.eh_lpad_bb;
+    llvm::AllocaInst* eh_catch_slot = fctx.eh_catch_slot;
+    llvm::AllocaInst* eh_dyn_list = fctx.eh_dyn_list;
+    llvm::AllocaInst*& panic_frame_alloca = fctx.panic_frame_alloca;
+    auto arg_of = [&](const WireValue& v, uint16_t idx) -> uint32_t { return fctx.arg_of(v, idx); };
+    auto getScratchAlloca = [&](llvm::Type* ty, int slot = 0) -> llvm::AllocaInst* {
+        return fctx.getScratchAlloca(ty, slot);
+    };
+
+    switch (wv.op) {
+    case OpDeferPush: {
+        if (eh_lpad_bb) {
+            // ADR-02: Native DWARF EH uses zero-cost invoke/landingpad!
+            llvals[vid] = llvm::ConstantInt::get(ul.wordIntTy(), 0);
+            break;
+        }
+        if (coro_has_defer && panic_frame_alloca) {
+            // Already installed & armed by coro.defer.entry before switch(state).
+            llvals[vid] = llvm::ConstantInt::get(ul.wordIntTy(), 0);
+            break;
+        }
+        // Fallback setjmp/longjmp panic/defer frame (Wasm / Windows).
+        llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
+        auto* frameArrTy = llvm::ArrayType::get(llvm::Type::getInt64Ty(sess->ctx), 96);
+        panic_frame_alloca = eb.CreateAlloca(frameArrTy, nullptr, ".panic.frame");
+        llvm::Value* jbufPtr = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_push"), {panic_frame_alloca});
+        const char* sjSym = (sess->triple.find("windows") != std::string::npos ||
+                             sess->triple.find("wasm") != std::string::npos)
+            ? "setjmp" : "_setjmp";
+        llvm::Value* sj = builder.CreateCall(ul.getOrDeclareRuntime(sjSym), {jbufPtr});
+        llvals[vid] = ul.coerceValue(builder, sj, ul.wordIntTy(), false);
+        break;
+    }
+    case OpDeferRun: {
+        if (wv.aux_int == 5) {
+            llvm::Value* fp = llvals[arg_of(wv, 0)];
+            llvm::Value* fv = llvals[arg_of(wv, 1)];
+            if (fp && fp->getType()->isPointerTy() && fv && fv->getType()->isPointerTy()) {
+                const char* pushSym = use_dwarf_eh ? "__llgo2_eh_foreign_defer_push" : "__llgo2_defer_push";
+                builder.CreateCall(ul.getOrDeclareRuntime(pushSym), {fp, fv});
+            }
+            break;
+        }
+        if (eh_lpad_bb && eh_catch_slot) {
+            if (wv.aux_int == 0) {
+                // Normal return pop: zero-cost no-op under DWARF EH!
+            } else if (wv.aux_int == 1) {
+                // End of unwind (or dynamic-defer normal return): inline active guard!
+                auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+                auto* catchArrTy = llvm::ArrayType::get(i64Ty, 4);
+                llvm::Value* activePtr = builder.CreateInBoundsGEP(
+                    catchArrTy, eh_catch_slot,
+                    {llvm::ConstantInt::get(i64Ty, 0), llvm::ConstantInt::get(i64Ty, 2)});
+                llvm::Value* activeVal = builder.CreateLoad(i64Ty, activePtr);
+                llvm::Value* isActive = builder.CreateICmpNE(activeVal, llvm::ConstantInt::get(i64Ty, 0));
+                auto* endBB = llvm::BasicBlock::Create(sess->ctx, "eh.end", llfn);
+                auto* doneBB = llvm::BasicBlock::Create(sess->ctx, "eh.done", llfn);
+                builder.CreateCondBr(isActive, endBB, doneBB);
+                builder.SetInsertPoint(endBB);
+                builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_eh_end_catch"), {eh_catch_slot});
+                builder.CreateBr(doneBB);
+                builder.SetInsertPoint(doneBB);
+                exitBBs[bi] = doneBB;
+            } else if (wv.aux_int == 2) {
+                llvm::Value* fv = llvals[arg_of(wv, 0)];
+                if (fv && fv->getType()->isPointerTy()) {
+                    if (coro_has_defer) {
+                        builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_eh_coro_defer_push"), {llfn->getArg(0), fv});
+                    } else if (eh_dyn_list) {
+                        builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_eh_defer_push"), {eh_dyn_list, fv});
+                    }
+                }
+            } else if (wv.aux_int == 3) {
+                llvm::Value* listArg = coro_has_defer
+                    ? static_cast<llvm::Value*>(llfn->getArg(0))
+                    : static_cast<llvm::Value*>(eh_dyn_list);
+                if (listArg) {
+                    const char* popSym = coro_has_defer ? "__llgo2_eh_coro_defer_pop" : "__llgo2_eh_defer_pop";
+                    auto* loopBB = llvm::BasicBlock::Create(sess->ctx, "eh.drain.loop", llfn);
+                    auto* callBB = llvm::BasicBlock::Create(sess->ctx, "eh.drain.call", llfn);
+                    auto* doneBB = llvm::BasicBlock::Create(sess->ctx, "eh.drain.done", llfn);
+                    builder.CreateBr(loopBB);
+                    builder.SetInsertPoint(loopBB);
+                    llvm::Value* fv = builder.CreateCall(ul.getOrDeclareRuntime(popSym), {listArg});
+                    llvm::Value* hasMore = builder.CreateICmpNE(fv, llvm::ConstantPointerNull::get(ptrTy));
+                    builder.CreateCondBr(hasMore, callBB, doneBB);
+                    builder.SetInsertPoint(callBB);
+                    llvm::Value* fnPtr = builder.CreateLoad(ptrTy, fv);
+                    auto* fv0Ty = llvm::FunctionType::get(llvm::Type::getVoidTy(sess->ctx), {ptrTy}, false);
+                    auto* ci = builder.CreateCall(fv0Ty, fnPtr, {fv});
+                    if (!ul.is_wasm) ci->addParamAttr(0, llvm::Attribute::SwiftSelf);
+                    builder.CreateBr(loopBB);
+                    builder.SetInsertPoint(doneBB);
+                    exitBBs[bi] = doneBB;
+                }
+            } else if (wv.aux_int == 4) {
+                if (coro_has_defer) {
+                    llvm::Value* pi = builder.CreatePtrToInt(llfn->getArg(0), ul.wordIntTy());
+                    llvm::Value* tagged = builder.CreateOr(pi, llvm::ConstantInt::get(ul.wordIntTy(), 1));
+                    llvals[vid] = builder.CreateIntToPtr(tagged, ptrTy);
+                } else if (eh_dyn_list) {
+                    llvals[vid] = eh_dyn_list;
+                } else {
+                    llvals[vid] = llvm::ConstantPointerNull::get(ptrTy);
+                }
+            }
+            break;
+        }
+        if (panic_frame_alloca) {
+            if (wv.aux_int == 0) {
+                builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_pop"), {panic_frame_alloca});
+            } else if (wv.aux_int == 1) {
+                builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_finish"), {panic_frame_alloca});
+            } else if (wv.aux_int == 2) {
+                llvm::Value* fv = llvals[arg_of(wv, 0)];
+                if (fv && fv->getType()->isPointerTy()) {
+                    builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_defer_push"), {panic_frame_alloca, fv});
+                }
+            } else if (wv.aux_int == 3) {
+                builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_defer_drain"), {panic_frame_alloca});
+            } else if (wv.aux_int == 4) {
+                llvals[vid] = panic_frame_alloca;
+            }
+        }
+        break;
+    }
+    case OpPanic: {
+        llvm::Value* iv = llvals[arg_of(wv, 0)];
+        llvm::Value* vt = llvm::ConstantPointerNull::get(ptrTy);
+        llvm::Value* dp = llvm::ConstantPointerNull::get(ptrTy);
+        if (iv && iv->getType()->isStructTy() && iv->getType()->getStructNumElements() >= 2) {
+            vt = builder.CreateExtractValue(iv, {0});
+            dp = builder.CreateExtractValue(iv, {1});
+        }
+        builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_throw"), {vt, dp});
+        break;
+    }
+    case OpRecover: {
+        auto* tmp = getScratchAlloca(ul.ifaceStructTy());
+        llvm::Value* fpVal = llvm::ConstantPointerNull::get(ptrTy);
+        if (use_dwarf_eh) {
+            llvm::Function* faFn = llvm::Intrinsic::getOrInsertDeclaration(
+                &mod, llvm::Intrinsic::frameaddress, {ptrTy});
+            fpVal = builder.CreateCall(faFn, {builder.getInt32(0)});
+        }
+        const char* recSym = (wf.name.find(".defer_rec$") != std::string::npos)
+            ? "__llgo2_recover_deferred" : "__llgo2_recover";
+        builder.CreateCall(ul.getOrDeclareRuntime(recSym), {tmp, fpVal});
+        llvals[vid] = builder.CreateLoad(ul.ifaceStructTy(), tmp);
+        break;
+    }
+        default:
+            break;
+    }
+}
+
+void emit_coro_sjlj_entry(FuncEmitCtx& fctx, const std::vector<llvm::BasicBlock*>& entryBBs) {
+    llgo2_session* sess = fctx.sess;
+    UnitLowering& ul = fctx.ul;
+    llvm::Function* llfn = fctx.llfn;
+    llvm::IRBuilder<>& builder = fctx.builder;
+    auto& exitBBs = fctx.exitBBs;
+    uint32_t bi = fctx.bi;
+    uint32_t n_blks = static_cast<uint32_t>(entryBBs.size());
+    llvm::BasicBlock* eh_lpad_bb = fctx.eh_lpad_bb;
+    bool coro_has_defer = fctx.coro_has_defer;
+    llvm::AllocaInst* panic_frame_alloca = fctx.panic_frame_alloca;
+    uint32_t coro_unwind_blk = fctx.coro_unwind_blk;
+
+    if (bi == 0 && !eh_lpad_bb && coro_has_defer && panic_frame_alloca) {
+        llvm::Value* jbufPtr = builder.CreateCall(
+            ul.getOrDeclareRuntime("__llgo2_coro_panic_enter"),
+            {panic_frame_alloca, llfn->getArg(0)});
+        const char* sjSym = (sess->triple.find("windows") != std::string::npos ||
+                             sess->triple.find("wasm") != std::string::npos)
+            ? "setjmp" : "_setjmp";
+        llvm::Value* sj = builder.CreateCall(ul.getOrDeclareRuntime(sjSym), {jbufPtr});
+        if (coro_unwind_blk != kNoValue && coro_unwind_blk < n_blks) {
+            auto* dispBB = llvm::BasicBlock::Create(sess->ctx, "coro.defer.dispatch", llfn);
+            llvm::Value* isNormal = builder.CreateICmpEQ(sj, llvm::ConstantInt::get(sj->getType(), 0));
+            builder.CreateCondBr(isNormal, dispBB, entryBBs[coro_unwind_blk]);
+            builder.SetInsertPoint(dispBB);
+            exitBBs[bi] = dispBB;
+        }
+    }
+}
+
+void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_bb) {
+    if (eh_lpad_bb) {
+        auto isNoThrowHelper = [](llvm::StringRef name) -> bool {
+            return name == "__llgo2_eh_enter_lpad" ||
+                   name == "__llgo2_eh_end_catch" ||
+                   name == "__llgo2_eh_defer_push" ||
+                   name == "__llgo2_eh_foreign_defer_push" ||
+                   name == "__llgo2_eh_defer_pop" ||
+                   name == "__llgo2_eh_coro_defer_push" ||
+                   name == "__llgo2_eh_coro_defer_pop" ||
+                   name == "__llgo2_recover" ||
+                   name == "__llgo2_recover_deferred" ||
+                   name == "__llgo2_alloc" ||
+                   name == "__llgo2_alloc_gc" ||
+                   name == "__llgo2_alloc_noscan" ||
+                   name == "__llgo2_gc_add_root" ||
+                   name == "__llgo2_str_eq" ||
+                   name == "__llgo2_string_cmp" ||
+                   name == "__llgo2_yield";
+        };
+        std::vector<llvm::CallInst*> toConvert;
+        for (auto& BB : *llfn) {
+            if (&BB == eh_lpad_bb) continue;
+            for (auto& I : BB) {
+                auto* CI = llvm::dyn_cast<llvm::CallInst>(&I);
+                if (!CI || CI->isInlineAsm() || CI->doesNotThrow()) continue;
+                if (auto* CF = CI->getCalledFunction()) {
+                    if (CF->isIntrinsic() || isNoThrowHelper(CF->getName())) continue;
+                }
+                toConvert.push_back(CI);
+            }
+        }
+        for (llvm::CallInst* CI : toConvert) {
+            llvm::BasicBlock* BB = CI->getParent();
+            llvm::BasicBlock* contBB = BB->splitBasicBlock(std::next(CI->getIterator()), "eh.cont");
+            BB->getTerminator()->eraseFromParent();
+            std::vector<llvm::Value*> callArgs(CI->arg_begin(), CI->arg_end());
+            auto* II = llvm::InvokeInst::Create(
+                CI->getFunctionType(),
+                CI->getCalledOperand(),
+                contBB,
+                eh_lpad_bb,
+                callArgs,
+                CI->getName(),
+                BB);
+            II->setCallingConv(CI->getCallingConv());
+            II->setAttributes(CI->getAttributes());
+            II->setDebugLoc(CI->getDebugLoc());
+            if (!CI->getType()->isVoidTy()) {
+                CI->replaceAllUsesWith(II);
+            }
+            CI->eraseFromParent();
+        }
+    }
+}
+
+} // namespace llgo2

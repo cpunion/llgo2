@@ -30,7 +30,7 @@ func main() {
 	}
 	fs := flag.NewFlagSet(sub, flag.ExitOnError)
 	outPath := fs.String("o", "", "output executable path")
-	goVer := fs.String("gover", "go1.26", "Go language version (go1.20-go1.28)")
+	goVer := fs.String("gover", "go1.27", "Go language version (go1.20-go1.28)")
 	optFlag := fs.String("O", "0", "optimization level: 0, 1, 2, 3, s, z")
 	debugFlag := fs.Bool("g", false, "emit DWARF debug information")
 	namedTarget := fs.String("target", "", "named target profile (e.g. wasi, esp32c3, cortex-m4)")
@@ -86,6 +86,7 @@ func main() {
 
 	floatToUint32Sat := strings.Contains(*gcFlagsFlag, "converthash=qy")
 	stringOverrides, fieldTrackSym := driver.ParseLDFlags(*ldFlagsFlag)
+	extraLibs := strings.Fields(os.Getenv("CGO_LDFLAGS"))
 	rtPath := findRuntimeC()
 	if sub == "test" {
 		cacheDir := resolveCacheDir()
@@ -131,9 +132,9 @@ func main() {
 		}
 		return
 	}
-	if sub != "ir" {
+	if sub != "ir" && sub != "obj" {
 		if st, err := os.Stat(srcArg); err == nil && st.IsDir() {
-			runModuleCmd(sub, srcArg, nil, *outPath, spec, be, opt, *debugFlag, floatToUint32Sat, stringOverrides, fieldTrackSym, rtPath, fs.Args()[1:])
+			runModuleCmd(sub, srcArg, nil, *outPath, spec, be, opt, *debugFlag, floatToUint32Sat, stringOverrides, fieldTrackSym, rtPath, extraLibs, fs.Args()[1:])
 			return
 		}
 		if strings.HasSuffix(srcArg, ".go") {
@@ -149,7 +150,7 @@ func main() {
 				progArgs = args[i:]
 			}
 			dir := filepath.Dir(goFiles[0])
-			runModuleCmd(sub, dir, goFiles, *outPath, spec, be, opt, *debugFlag, floatToUint32Sat, stringOverrides, fieldTrackSym, rtPath, progArgs)
+			runModuleCmd(sub, dir, goFiles, *outPath, spec, be, opt, *debugFlag, floatToUint32Sat, stringOverrides, fieldTrackSym, rtPath, extraLibs, progArgs)
 			return
 		}
 	}
@@ -165,10 +166,12 @@ func main() {
 		Sources:   []frontend.SourceFile{{Name: srcArg, Src: string(srcBytes)}},
 		Backend:   be,
 		RuntimeC:  rtPath,
+		ExtraLibs: extraLibs,
 		Opts: backend.Options{
 			OptLevel:         opt,
 			EmitIR:           sub == "ir",
 			EmitObject:       sub != "ir",
+			FunctionSections: sub == "obj" && (opt == backend.OptOz || opt == backend.OptOs),
 			DebugInfo:        *debugFlag,
 			FloatToUint32Sat: floatToUint32Sat,
 		},
@@ -181,6 +184,17 @@ func main() {
 			fatal(err)
 		}
 		fmt.Print(res.IR)
+	case "obj":
+		res, err := driver.CompilePackage(req)
+		if err != nil {
+			fatal(err)
+		}
+		if *outPath == "" {
+			*outPath = "a.o"
+		}
+		if err := os.WriteFile(*outPath, res.Object, 0o644); err != nil {
+			fatal(err)
+		}
 	case "build":
 		if *outPath == "" {
 			*outPath = "a.out"
@@ -259,7 +273,7 @@ func resolveCacheDir() string {
 	return ""
 }
 
-func runModuleCmd(sub, dir string, goFiles []string, outPath string, spec *target.Spec, be backend.Backend, opt backend.OptLevel, debugInfo, floatToUint32Sat bool, stringOverrides map[string]string, fieldTrackSym, rtPath string, progArgs []string) {
+func runModuleCmd(sub, dir string, goFiles []string, outPath string, spec *target.Spec, be backend.Backend, opt backend.OptLevel, debugInfo, floatToUint32Sat bool, stringOverrides map[string]string, fieldTrackSym, rtPath string, extraLibs, progArgs []string) {
 	cacheDir := resolveCacheDir()
 	var binPath string
 	if sub == "run" {
@@ -285,6 +299,7 @@ func runModuleCmd(sub, dir string, goFiles []string, outPath string, spec *targe
 		Opts:            backend.Options{OptLevel: opt, EmitObject: true, DebugInfo: debugInfo, FloatToUint32Sat: floatToUint32Sat},
 		CacheDir:        cacheDir,
 		RuntimeC:        rtPath,
+		ExtraLibs:       extraLibs,
 		OutputPath:      binPath,
 		StringOverrides: stringOverrides,
 		FieldTrackSym:   fieldTrackSym,
@@ -306,7 +321,7 @@ func runModuleCmd(sub, dir string, goFiles []string, outPath string, spec *targe
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: llgo2 <build|run|test|ir> [-o out] [-O 0|2|s|z] [-g] [-gover go1.26] [-target name] [-backend auto|llvm|tier0] <file.go|dir>")
+	fmt.Fprintln(os.Stderr, "usage: llgo2 <build|run|test|ir|obj> [-o out] [-O 0|2|s|z] [-g] [-gover go1.27] [-target name] [-backend auto|llvm|tier0] <file.go|dir>")
 }
 
 func fatal(err error) {

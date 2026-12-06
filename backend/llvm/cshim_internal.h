@@ -557,6 +557,11 @@ struct FuncEmitCtx {
     bool coro_has_defer;
     bool is_resume_fn;
     bool is_defer_fwd_wrapper;
+    bool use_dwarf_eh = false;
+    llvm::AllocaInst* panic_frame_alloca = nullptr;
+    llvm::AllocaInst* eh_catch_slot = nullptr;
+    llvm::AllocaInst* eh_dyn_list = nullptr;
+    uint32_t coro_unwind_blk = kNoValue;
     llvm::Value* active_c_m_state = nullptr;
     uint32_t bi = 0;
 
@@ -579,6 +584,12 @@ void emit_cmp_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv);
 void emit_convert_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty);
 bool emit_intrinsic_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty, char** err_out);
 bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty, char** err_out);
+bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty);
+void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vector<llvm::BasicBlock*>& entryBBs,
+                    bool has_defer_push, bool has_dyn_defer);
+void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv);
+void emit_coro_sjlj_entry(FuncEmitCtx& fctx, const std::vector<llvm::BasicBlock*>& entryBBs);
+void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_bb);
 
 } // namespace llgo2
 

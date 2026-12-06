@@ -24,9 +24,14 @@ LLGO2_RT_DEF _Atomic uint64_t g_llgo2_total_mallocs = 0;
 LLGO2_RT_DEF _Atomic uint64_t g_llgo2_total_alloc_bytes = 0;
 LLGO2_RT_DEF LLGO2_TLS uint8_t* tls_bump_cur = NULL;
 LLGO2_RT_DEF LLGO2_TLS uint8_t* tls_bump_end = NULL;
+LLGO2_RT_DEF int64_t*         g_mprof_rate_ptr = NULL;
+LLGO2_RT_DEF LLGO2_TLS uint8_t tls_in_mprof = 0;
+LLGO2_RT_DEF int64_t          (*g_mprof_next_sample_fn)(int64_t rate) = NULL;
+LLGO2_RT_DEF uint32_t         (*g_mprof_record_alloc_fn)(int64_t prof_sz) = NULL;
+LLGO2_RT_DEF void             (*g_mprof_record_free_stw_fn)(uint32_t bid) = NULL;
 
 // Shared scheduler / synctest / coroutine state (zero-initialized BSS so
-// small single-threaded programs never pull rt_coro_chan.o from rt.a).
+// small single-threaded programs never pull rt_coro_sched.o from rt.a).
 LLGO2_RT_DEF _Atomic int32_t g_synctest_active = 0;
 LLGO2_RT_DEF LLGO2_TLS llgo2_synctest_bubble* tls_cur_bubble = NULL;
 LLGO2_RT_DEF llgo2_coro* g_all_coros = NULL;
@@ -123,20 +128,12 @@ void __llgo2_exit_c(void) {
     }
 }
 
-int64_t __llgo2_cwrap_get(void) {
-    return atomic_load_explicit(&__llgo2_cwrap_count, memory_order_relaxed);
-}
-
 int64_t __llgo2_set_gomaxprocs(int64_t n) {
     int64_t prev = g_gomaxprocs;
     if (n >= 1 && n <= 64) {
         g_gomaxprocs = n;
     }
     return prev;
-}
-
-int64_t __llgo2_sysmon_ticks(void) {
-    return atomic_load_explicit(&__llgo2_sysmon_tick_count, memory_order_relaxed);
 }
 
 int64_t __llgo2_time_ns(void) {

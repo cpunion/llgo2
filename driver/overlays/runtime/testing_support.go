@@ -7,7 +7,7 @@ import "unsafe"
 // Standard Go runtime APIs required by unmodified GOROOT testing, runtime/debug,
 // runtime/pprof, runtime/trace, and internal/fuzz.
 
-func Version() string { return "go1.27.3" }
+func Version() string { return defaultGoVersion }
 
 func LockOSThread()   {}
 func UnlockOSThread() {}

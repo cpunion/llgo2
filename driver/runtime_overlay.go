@@ -4,7 +4,10 @@ import (
 	"embed"
 	"fmt"
 	"io/fs"
+	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/target"
@@ -33,17 +36,19 @@ func llgo2RuntimePackage(spec *target.Spec, goVer, goroot string) *PackageFiles 
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 
+	rtGoVer := detectGorootVersion(goroot, goVer)
 	sources := make([]frontend.SourceFile, 0, len(entries)+1)
 	sources = append(sources, frontend.SourceFile{
 		Name: "<llgo2/runtime>/target_consts.go",
 		Src: fmt.Sprintf(`package runtime
 
 const (
-	GOOS          = %q
-	GOARCH        = %q
-	defaultGOROOT = %q
+	GOOS             = %q
+	GOARCH           = %q
+	defaultGOROOT    = %q
+	defaultGoVersion = %q
 )
-`, spec.GOOS, spec.GOARCH, goroot),
+`, spec.GOOS, spec.GOARCH, goroot, rtGoVer),
 	})
 	for _, ent := range entries {
 		if ent.IsDir() {
@@ -58,6 +63,18 @@ const (
 			Src:  string(data),
 		})
 	}
+	// Reuse unmodified pure-Go GOROOT src/runtime files directly (zero patches).
+	if goroot != "" {
+		for _, name := range []string{"alg.go", "complex.go", "float.go", "utf8.go"} {
+			p := filepath.Join(goroot, "src", "runtime", name)
+			if data, rerr := os.ReadFile(p); rerr == nil {
+				sources = append(sources, frontend.SourceFile{
+					Name: p,
+					Src:  string(data),
+				})
+			}
+		}
+	}
 
 	return &PackageFiles{
 		ImportPath: "runtime",
@@ -65,7 +82,15 @@ const (
 		IsStd:      true,
 		GoVersion:  goVer,
 		Sources:    sources,
-		Imports:    []string{"internal/abi", "internal/chacha8rand", "internal/runtime/atomic", "internal/runtime/maps"},
+		Imports: []string{
+			"internal/abi",
+			"internal/byteorder",
+			"internal/chacha8rand",
+			"internal/goarch",
+			"internal/runtime/atomic",
+			"internal/runtime/maps",
+			"internal/runtime/sys",
+		},
 	}
 }
 
@@ -85,6 +110,24 @@ func llgo2RuntimeCgoPackage(goVer string) *PackageFiles {
 		},
 		Imports: []string{"sync"},
 	}
+}
+
+func detectGorootVersion(goroot, fallback string) string {
+	if goroot != "" {
+		if data, err := os.ReadFile(filepath.Join(goroot, "VERSION")); err == nil {
+			line := strings.TrimSpace(strings.SplitN(string(data), "\n", 2)[0])
+			if line != "" {
+				return line
+			}
+		}
+	}
+	if fallback != "" {
+		if strings.HasPrefix(fallback, "go") {
+			return fallback
+		}
+		return "go" + fallback
+	}
+	return "go1.27"
 }
 
 func llgo2PluginPackage(goVer string) *PackageFiles {

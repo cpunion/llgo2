@@ -23,6 +23,7 @@ import (
 	"github.com/xgo-dev/llgo2/driver/reach"
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/hir"
+	"github.com/xgo-dev/llgo2/internal/gofront/syntax"
 	"github.com/xgo-dev/llgo2/internal/gofront/types2"
 	"github.com/xgo-dev/llgo2/internal/plan9asm"
 	"github.com/xgo-dev/llgo2/target"
@@ -40,6 +41,7 @@ type CompileRequest struct {
 	RuntimeC        string
 	OutputPath      string
 	CompileOnly     bool // Compile all packages to object files without linking
+	forceRuntime    bool // Internal retry flag when HIR needs GOROOT runtime builtins
 	ExtraLibs       []string
 	StringOverrides map[string]string // -ldflags -X pkg.var=val
 	FieldTrackSym   string            // -ldflags -k=pkg.var (with GOEXPERIMENT=fieldtrack)
@@ -62,6 +64,7 @@ type BuildModuleRequest struct {
 	RuntimeC        string
 	OutputPath      string
 	CompileOnly     bool // Compile all packages to object files without linking
+	forceRuntime    bool // Internal retry flag when HIR needs GOROOT runtime builtins
 	ExtraLibs       []string
 	StringOverrides map[string]string // -ldflags -X pkg.var=val
 	FieldTrackSym   string            // -ldflags -k=pkg.var (with GOEXPERIMENT=fieldtrack)
@@ -111,8 +114,8 @@ func CompilePackage(req CompileRequest) (*backend.Result, error) {
 // BuildExecutable compiles a single package and links it into an executable.
 func BuildExecutable(req CompileRequest) (*backend.Result, error) {
 	req.Opts.EmitObject = true
-	if sourcesUseMap(req.Sources) && runtime.GOROOT() != "" {
-		// Go maps are backed by unmodified GOROOT internal/runtime/maps via runtime.
+	if sourcesNeedRuntimeForSinglePkg(req.Sources) && runtime.GOROOT() != "" {
+		// Go maps, UTF-8 rune codecs, and complex128 division reuse unmodified GOROOT runtime.
 		tmpMod, err := os.MkdirTemp("", "llgo2-single-*")
 		if err != nil {
 			return nil, err
@@ -253,6 +256,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	t0 := time.Now()
 	loader := NewLoader(mod, req.GOROOT, req.Target, req.Overlay)
 	loader.Exp = expStore
+	loader.ForceRuntime = req.forceRuntime
 	extraPkgs := make(map[string]*PackageFiles, len(req.ExtraPkgs)+1)
 	for k, v := range req.ExtraPkgs {
 		extraPkgs[k] = v
@@ -478,14 +482,21 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		imp.putChecked(pf.ImportPath, cp)
 		hirCP, astSnap := ensureGenericASTs(pf, cp, pkgs, typeKeys, targetFP, req.Target, expStore, imp)
 		if expStore != nil {
-			apiKey := computeAPIKey(pf, targetFP)
+			hasGenerics := pkgHasGenericDecls(cp)
+			apiKey := ""
+			var srcs []frontend.SourceFile
+			if hasGenerics {
+				apiKey = computeAPIKey(pf, targetFP)
+				srcs = pf.Sources
+			}
 			tKey := typeKeys[pf.ImportPath]
-			srcs := pf.Sources
 			checkedPkg := cp.Pkg
 			apiWg.Add(1)
 			go func() {
 				defer apiWg.Done()
-				expStore.PutAPI(apiKey, srcs)
+				if hasGenerics {
+					expStore.PutAPI(apiKey, srcs)
+				}
 				expStore.PutBinaryExport(tKey, checkedPkg)
 			}()
 		}
@@ -580,6 +591,16 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	})
 	if hirErr != nil {
 		return stats, hirErr
+	}
+	if req.GOROOT != "" && !req.forceRuntime && pkgByPath["runtime"] == nil {
+		for _, pf := range pkgs {
+			if r, ok := ensureHIR(pf.ImportPath); ok && hirUsesRuntimeBuiltins(r) {
+				apiWg.Wait()
+				req2 := req
+				req2.forceRuntime = true
+				return BuildModule(req2)
+			}
+		}
 	}
 	tHIR := time.Now()
 
@@ -1243,6 +1264,120 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			stats.TotalPackages, stats.CacheHits, stats.CacheMisses, stats.CompiledPkgs)
 	}
 	return stats, nil
+}
+
+func hirUsesRuntimeBuiltins(r *hir.Reader) bool {
+	if r == nil || r.Pkg == nil {
+		return false
+	}
+	types := r.Pkg.Types
+	for i := range types {
+		if types[i].Kind == hir.TypeMap {
+			return true
+		}
+	}
+	isIntKind := func(k hir.TypeKind) bool {
+		return (k >= hir.TypeInt && k <= hir.TypeUintptr)
+	}
+	isRuneSlice := func(tid hir.TypeID) bool {
+		if int(tid) >= len(types) || types[tid].Kind != hir.TypeSlice {
+			return false
+		}
+		elem := types[tid].Elem
+		return int(elem) < len(types) && types[elem].Kind == hir.TypeInt32
+	}
+	var checkExpr func(e *hir.Expr) bool
+	checkExpr = func(e *hir.Expr) bool {
+		if e == nil {
+			return false
+		}
+		switch e.Kind {
+		case hir.ExprStrNextRune:
+			return true
+		case hir.ExprBinary:
+			if e.Op == hir.BinDiv && int(e.Type) < len(types) {
+				k := types[e.Type].Kind
+				if k == hir.TypeComplex64 || k == hir.TypeComplex128 {
+					return true
+				}
+			}
+		case hir.ExprConvert:
+			if len(e.Args) >= 1 && int(e.Type) < len(types) && int(e.Args[0].Type) < len(types) {
+				dstK := types[e.Type].Kind
+				srcT := e.Args[0].Type
+				srcK := types[srcT].Kind
+				if dstK == hir.TypeString && (isIntKind(srcK) || isRuneSlice(srcT)) {
+					return true
+				}
+				if srcK == hir.TypeString && isRuneSlice(e.Type) {
+					return true
+				}
+			}
+		}
+		for i := range e.Args {
+			if checkExpr(&e.Args[i]) {
+				return true
+			}
+		}
+		return false
+	}
+	var checkStmts func(stmts []hir.Stmt) bool
+	checkStmts = func(stmts []hir.Stmt) bool {
+		for i := range stmts {
+			st := &stmts[i]
+			if checkExpr(&st.Cond) || checkExpr(&st.Target) || checkExpr(&st.Expr) {
+				return true
+			}
+			if checkStmts(st.Body) || checkStmts(st.ElseBody) || checkStmts(st.Post) {
+				return true
+			}
+		}
+		return false
+	}
+	for i := range r.Pkg.Funcs {
+		fs := &r.Pkg.Funcs[i]
+		if (fs.Flags & hir.FlagHasBody) == 0 {
+			continue
+		}
+		body, err := r.DecodeBody(fs.ID)
+		if err != nil || body == nil {
+			continue
+		}
+		if checkStmts(body.Stmts) {
+			return true
+		}
+	}
+	return false
+}
+
+func pkgHasGenericDecls(cp *frontend.CheckedPackage) bool {
+	if cp == nil {
+		return false
+	}
+	for _, f := range cp.Files {
+		for _, decl := range f.DeclList {
+			switch d := decl.(type) {
+			case *syntax.FuncDecl:
+				if len(d.TParamList) > 0 {
+					return true
+				}
+				if d.Recv != nil {
+					rt := d.Recv.Type
+					if p, ok := rt.(*syntax.Operation); ok && p.Op == syntax.Mul && p.Y == nil {
+						rt = p.X
+					}
+					if _, ok := rt.(*syntax.IndexExpr); ok {
+						return true
+					}
+				}
+			case *syntax.TypeDecl:
+				if len(d.TParamList) > 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func hashReachKey(keepFuncs map[hir.FuncID]bool, prunedInitStmts map[int]bool, pruneReflect bool) string {

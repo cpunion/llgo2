@@ -2,7 +2,10 @@
 
 package runtime
 
-import "unsafe"
+import (
+	"internal/abi"
+	"unsafe"
+)
 
 // Runtime hooks pushed to internal/reflectlite, reflect, and internal/runtime/maps.
 
@@ -12,53 +15,6 @@ type rtSliceHdr struct {
 	Cap  int
 }
 
-// ADR-08 Trap 3: Exact typed mirror of Go 1.27 internal/abi.*Type structs.
-// Using typed Go structs (instead of hardcoded 56/64 byte offsets) guarantees
-// automatic layout parity both before and after Option 2 (1-word *funcval -> 48B abi.Type).
-type rtAbiType struct {
-	Size_       uintptr
-	PtrBytes    uintptr
-	Hash        uint32
-	TFlag       uint8
-	Align_      uint8
-	FieldAlign_ uint8
-	Kind_       uint8
-	Equal       func(unsafe.Pointer, unsafe.Pointer) bool
-	GCData      *byte
-	Str         int32
-	PtrToThis   int32
-}
-
-type rtAbiPtrType struct {
-	rtAbiType
-	Elem unsafe.Pointer
-}
-
-type rtAbiFuncType struct {
-	rtAbiType
-	InCount  uint16
-	OutCount uint16
-	_pad     uint32
-}
-
-type rtAbiInterfaceType struct {
-	rtAbiType
-	PkgPath *byte
-	Methods []rtImethod
-}
-
-type rtAbiMapType struct {
-	rtAbiType
-	Key  unsafe.Pointer
-	Elem unsafe.Pointer
-}
-
-type rtAbiChanType struct {
-	rtAbiType
-	Elem unsafe.Pointer
-	Dir  uintptr
-}
-
 type rtSelectCase struct {
 	dir int // 1=SelectSend, 2=SelectRecv, 3=SelectDefault
 	typ unsafe.Pointer
@@ -66,18 +22,18 @@ type rtSelectCase struct {
 	val unsafe.Pointer
 }
 
-func rtTypeKind(t unsafe.Pointer) uint8 {
+func rtTypeKind(t unsafe.Pointer) abi.Kind {
 	if t == nil {
-		return 0
+		return abi.Invalid
 	}
-	return (*rtAbiType)(t).Kind_ & 0x1f
+	return (*abi.Type)(t).Kind()
 }
 
 func rtTypeSize(t unsafe.Pointer) int64 {
 	if t == nil {
 		return 8
 	}
-	sz := int64((*rtAbiType)(t).Size_)
+	sz := int64((*abi.Type)(t).Size_)
 	if sz <= 0 {
 		return 0
 	}
@@ -111,7 +67,7 @@ func rtAllocTyped(elemT unsafe.Pointer, n int64) unsafe.Pointer {
 	if total <= 0 {
 		total = 8
 	}
-	if elemT != nil && (*rtAbiType)(elemT).PtrBytes > 0 {
+	if elemT != nil && (*abi.Type)(elemT).PtrBytes > 0 {
 		return rtAlloc(total, total, ^uint64(0))
 	}
 	return rtAlloc(total, 0, 0)
@@ -121,7 +77,7 @@ func rtBuildIfaceTab(concreteT, ifaceT unsafe.Pointer, allowPartial bool) (unsaf
 	if concreteT == nil || ifaceT == nil {
 		return nil, false
 	}
-	it := (*rtAbiInterfaceType)(ifaceT)
+	it := (*abi.InterfaceType)(ifaceT)
 	if len(it.Methods) == 0 {
 		return concreteT, true
 	}
@@ -134,14 +90,14 @@ func rtBuildIfaceTab(concreteT, ifaceT unsafe.Pointer, allowPartial bool) (unsaf
 	vtab := make([]unsafe.Pointer, 3+len(it.Methods))
 	vtab[0] = ifaceT
 	vtab[1] = concreteT
-	vtab[2] = unsafe.Pointer(uintptr((*rtAbiType)(concreteT).Hash))
+	vtab[2] = unsafe.Pointer(uintptr((*abi.Type)(concreteT).Hash))
 	allFound := hasMethods
 	if hasMethods {
 		rms := unsafe.Slice((*rtRMethod)(meta.Methods), meta.NumMethods)
-		ifacePkg := rtDecodeAbiName(unsafe.Pointer(it.PkgPath))
+		ifacePkg := it.PkgPath.Name()
 		for i, im := range it.Methods {
-			np := rtReflectResolveOff(ifaceT, im.Name)
-			mname := rtDecodeAbiName(np)
+			np := rtReflectResolveOff(ifaceT, int32(im.Name))
+			mname := abi.Name{Bytes: (*byte)(np)}.Name()
 			wantName := mname
 			if len(mname) > 0 && !(mname[0] >= 'A' && mname[0] <= 'Z') && ifacePkg != "" {
 				wantName = ifacePkg + "." + mname
@@ -181,31 +137,6 @@ func reflectliteUnsafeNew(t unsafe.Pointer) unsafe.Pointer {
 	return rtAllocTyped(t, 1)
 }
 
-// rtDecodeAbiName reads the name string from an abi.Name byte sequence:
-// [flags:1B][uvarint len][name bytes...].
-func rtDecodeAbiName(p unsafe.Pointer) string {
-	if p == nil {
-		return ""
-	}
-	b := unsafe.Slice((*byte)(p), 256)
-	n := 0
-	shift := uint(0)
-	idx := 1
-	for idx < len(b) {
-		c := b[idx]
-		idx++
-		n |= int(c&0x7f) << shift
-		if c&0x80 == 0 {
-			break
-		}
-		shift += 7
-	}
-	if n <= 0 || idx+n > len(b) {
-		return ""
-	}
-	return unsafe.String(&b[idx], n)
-}
-
 type rtRTypeMeta struct {
 	Magic      uint64
 	Hash       uint64
@@ -220,11 +151,6 @@ type rtRMethod struct {
 	NameLen int64
 	Fn      unsafe.Pointer
 	TFn     unsafe.Pointer
-}
-
-type rtImethod struct {
-	Name int32
-	Typ  int32
 }
 
 // rtIfaceE2IImpl converts an empty interface value src into a (possibly non-empty)
@@ -276,9 +202,9 @@ func rtAbiTypeString(rt unsafe.Pointer) string {
 	if rt == nil {
 		return ""
 	}
-	t := (*rtAbiType)(rt)
-	s := rtDecodeAbiName(rtReflectResolveOff(rt, t.Str))
-	if t.TFlag&2 != 0 && len(s) > 0 { // abi.TFlagExtraStar
+	t := (*abi.Type)(rt)
+	s := abi.Name{Bytes: (*byte)(rtReflectResolveOff(rt, int32(t.Str)))}.Name()
+	if t.TFlag&abi.TFlagExtraStar != 0 && len(s) > 0 {
 		return s[1:]
 	}
 	return s
@@ -398,14 +324,35 @@ func reflectTypedslicecopy(elemT unsafe.Pointer, dst, src rtSliceHdr) int {
 	return n
 }
 
+// nextSliceCap mirrors GOROOT src/runtime/slice.go nextslicecap (2x below 256,
+// smooth transition to 1.25x above 256).
+func nextSliceCap(newLen, oldCap int) int {
+	newcap := oldCap
+	doublecap := newcap + newcap
+	if newLen > doublecap {
+		return newLen
+	}
+	const threshold = 256
+	if oldCap < threshold {
+		return doublecap
+	}
+	for {
+		newcap += (newcap + 3*threshold) >> 2
+		if uint(newcap) >= uint(newLen) {
+			break
+		}
+	}
+	if newcap <= 0 {
+		return newLen
+	}
+	return newcap
+}
+
 //go:linkname reflectGrowslice reflect.growslice
 func reflectGrowslice(elemT unsafe.Pointer, old rtSliceHdr, num int) rtSliceHdr {
 	esz := rtTypeSize(elemT)
 	need := old.Len + num
-	ncap := old.Cap * 2
-	if ncap < need {
-		ncap = need
-	}
+	ncap := nextSliceCap(need, old.Cap)
 	if ncap < 4 {
 		ncap = 4
 	}
@@ -429,10 +376,11 @@ func reflectIfaceE2I(t unsafe.Pointer, src any, dst unsafe.Pointer) {
 
 //go:linkname reflectMakechan reflect.makechan
 func reflectMakechan(t unsafe.Pointer, size int) unsafe.Pointer {
-	ct := (*rtAbiChanType)(t)
-	elemSz := rtTypeSize(ct.Elem)
+	ct := (*abi.ChanType)(t)
+	elemPtr := unsafe.Pointer(ct.Elem)
+	elemSz := rtTypeSize(elemPtr)
 	elemHasPtr := int64(0)
-	if ct.Elem != nil && (*rtAbiType)(ct.Elem).PtrBytes > 0 {
+	if ct.Elem != nil && ct.Elem.PtrBytes > 0 {
 		elemHasPtr = 1
 	}
 	return rtChanMake(elemSz, int64(size), elemHasPtr)

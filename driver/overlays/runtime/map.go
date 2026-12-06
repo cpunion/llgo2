@@ -31,6 +31,7 @@ var mapsErrNilAssign error
 
 func init() {
 	mapsErrNilAssign = plainError("assignment to entry in nil map")
+	ensureMapsAlgInit()
 }
 
 // --- Runtime hooks pushed into unmodified GOROOT internal/runtime/maps ---
@@ -39,7 +40,7 @@ func init() {
 func mapsFatal(s string) { panic(s) }
 
 //go:linkname mapsRand internal/runtime/maps.rand
-func mapsRand() uint64 { return runtimeRand() }
+func mapsRand() uint64 { return rand() }
 
 //go:linkname mapsNewobject internal/runtime/maps.newobject
 func mapsNewobject(t *abi.Type) unsafe.Pointer {
@@ -95,142 +96,9 @@ func ensureMapsAlgInitSlow() {
 	}
 }
 
-// --- Pure-Go stdlib-compatible typehash (mirrors GOROOT runtime/alg.go) ---
-// Uses internal/runtime/maps.MemHash{,32,64} and StrHash so general map
-// rehashing, reflect.MapIndex, and compiler fast32/fast64/faststr paths all
-// produce 100% bit-identical hashes (with hardware AES when available).
-
-func llgo2TypeHash(tRaw, p unsafe.Pointer, seed uintptr) uintptr {
-	if tRaw == nil || p == nil {
-		return seed
-	}
-	t := (*abi.Type)(tRaw)
-	if t.TFlag&abi.TFlagRegularMemory != 0 {
-		switch t.Size_ {
-		case 4:
-			return maps.MemHash32(*(*uint32)(p), seed)
-		case 8:
-			return maps.MemHash64(*(*uint64)(p), seed)
-		default:
-			return maps.MemHash(p, seed, t.Size_)
-		}
-	}
-	switch t.Kind() {
-	case abi.Bool, abi.Int8, abi.Uint8, abi.Int16, abi.Uint16:
-		return maps.MemHash(p, seed, t.Size_)
-	case abi.Int32, abi.Uint32:
-		return maps.MemHash32(*(*uint32)(p), seed)
-	case abi.Int64, abi.Uint64:
-		return maps.MemHash64(*(*uint64)(p), seed)
-	case abi.Int, abi.Uint, abi.Uintptr, abi.Pointer, abi.UnsafePointer, abi.Chan:
-		if unsafe.Sizeof(uintptr(0)) == 8 {
-			return maps.MemHash64(*(*uint64)(p), seed)
-		}
-		return maps.MemHash32(*(*uint32)(p), seed)
-	case abi.String:
-		return maps.StrHash(*(*string)(p), seed)
-	case abi.Float32:
-		f := *(*float32)(p)
-		if f == 0 {
-			return maps.MemHash32(0, seed)
-		}
-		if f != f {
-			return maps.MemHash64(runtimeRand(), seed)
-		}
-		return maps.MemHash32(*(*uint32)(p), seed)
-	case abi.Float64:
-		d := *(*float64)(p)
-		if d == 0 {
-			return maps.MemHash64(0, seed)
-		}
-		if d != d {
-			return maps.MemHash64(runtimeRand(), seed)
-		}
-		return maps.MemHash64(*(*uint64)(p), seed)
-	case abi.Complex64:
-		c := (*[2]float32)(p)
-		var h uintptr
-		if c[0] == 0 {
-			h = maps.MemHash32(0, seed)
-		} else if c[0] != c[0] {
-			h = maps.MemHash64(runtimeRand(), seed)
-		} else {
-			h = maps.MemHash32(*(*uint32)(unsafe.Pointer(&c[0])), seed)
-		}
-		if c[1] == 0 {
-			return maps.MemHash32(0, h)
-		}
-		if c[1] != c[1] {
-			return maps.MemHash64(runtimeRand(), h)
-		}
-		return maps.MemHash32(*(*uint32)(unsafe.Pointer(&c[1])), h)
-	case abi.Complex128:
-		c := (*[2]float64)(p)
-		var h uintptr
-		if c[0] == 0 {
-			h = maps.MemHash64(0, seed)
-		} else if c[0] != c[0] {
-			h = maps.MemHash64(runtimeRand(), seed)
-		} else {
-			h = maps.MemHash64(*(*uint64)(unsafe.Pointer(&c[0])), seed)
-		}
-		if c[1] == 0 {
-			return maps.MemHash64(0, h)
-		}
-		if c[1] != c[1] {
-			return maps.MemHash64(runtimeRand(), h)
-		}
-		return maps.MemHash64(*(*uint64)(unsafe.Pointer(&c[1])), h)
-	case abi.Interface:
-		it := (*abi.InterfaceType)(tRaw)
-		var dyn *abi.Type
-		var pdata *unsafe.Pointer
-		if len(it.Methods) == 0 {
-			a := (*abi.EmptyInterface)(p)
-			dyn = a.Type
-			pdata = &a.Data
-		} else {
-			a := (*abi.NonEmptyInterface)(p)
-			if a.ITab == nil {
-				return seed
-			}
-			dyn = a.ITab.Type
-			pdata = &a.Data
-		}
-		if dyn == nil {
-			return seed
-		}
-		if dyn.Equal == nil {
-			panic(errorString("hash of unhashable type " + rtAbiTypeString(unsafe.Pointer(dyn))))
-		}
-		h := maps.MemHash64(uint64(dyn.Hash), seed)
-		if dyn.IsDirectIface() {
-			return llgo2TypeHash(unsafe.Pointer(dyn), unsafe.Pointer(pdata), h)
-		}
-		return llgo2TypeHash(unsafe.Pointer(dyn), *pdata, h)
-	case abi.Array:
-		a := (*abi.ArrayType)(tRaw)
-		h := seed
-		for i := uintptr(0); i < a.Len; i++ {
-			h = llgo2TypeHash(unsafe.Pointer(a.Elem), unsafe.Add(p, i*a.Elem.Size_), h)
-		}
-		return h
-	case abi.Struct:
-		s := (*abi.StructType)(tRaw)
-		h := seed
-		for _, f := range s.Fields {
-			if f.Name.IsBlank() {
-				continue
-			}
-			h = llgo2TypeHash(unsafe.Pointer(f.Typ), unsafe.Add(p, f.Offset), h)
-		}
-		return h
-	default:
-		panic(errorString("hash of unhashable type " + rtAbiTypeString(tRaw)))
-	}
-}
-
 // --- Core map entrypoints called by compiler codegen (mirrors GOROOT runtime/map.go) ---
+// Type hashing (typehash, memhash, memhash32, memhash64, strhash, reflect.typehash)
+// is compiled directly from unmodified GOROOT src/runtime/alg.go.
 
 const maxMapAlloc = uintptr(1) << (unsafe.Sizeof(uintptr(0))*6 - 2) // 64 TiB on 64-bit, 4 MiB*64 on 32-bit
 
@@ -345,38 +213,11 @@ func llgo2MapIterNext(it *maps.Iter) (unsafe.Pointer, unsafe.Pointer) {
 
 //go:linkname llgo2GoTypeHash __llgo2_go_type_hash
 func llgo2GoTypeHash(tRaw, p unsafe.Pointer, seed uintptr) uintptr {
-	ensureMapsAlgInit()
-	return llgo2TypeHash(tRaw, p, seed)
-}
-
-//go:linkname runtimeMemhash runtime.memhash
-func runtimeMemhash(p unsafe.Pointer, seed, s uintptr) uintptr {
-	ensureMapsAlgInit()
-	return maps.MemHash(p, seed, s)
-}
-
-//go:linkname runtimeMemhash32 runtime.memhash32
-func runtimeMemhash32(p unsafe.Pointer, seed uintptr) uintptr {
-	if p == nil {
+	if tRaw == nil || p == nil {
 		return seed
 	}
 	ensureMapsAlgInit()
-	return maps.MemHash32(*(*uint32)(p), seed)
-}
-
-//go:linkname runtimeMemhash64 runtime.memhash64
-func runtimeMemhash64(p unsafe.Pointer, seed uintptr) uintptr {
-	if p == nil {
-		return seed
-	}
-	ensureMapsAlgInit()
-	return maps.MemHash64(*(*uint64)(p), seed)
-}
-
-//go:linkname reflectTypehash reflect.typehash
-func reflectTypehash(t, p unsafe.Pointer, h uintptr) uintptr {
-	ensureMapsAlgInit()
-	return llgo2TypeHash(t, p, h)
+	return typehash((*abi.Type)(tRaw), p, seed)
 }
 
 //go:linkname reflectliteMaplen internal/reflectlite.maplen
