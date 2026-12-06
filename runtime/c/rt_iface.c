@@ -62,9 +62,7 @@ void __llgo2_rtype_set_methods_batch(const void* const* pairs, const uint16_t* c
 
 bool LLGO2_SWIFTCALL __llgo2_type_equal_sized_fv(void* LLGO2_SWIFTSELF fv, const void* a, const void* b) {
     int64_t sz = fv ? ((const int64_t*)fv)[1] : 0;
-    if (sz <= 0 || a == b) return true;
-    if (!a || !b) return false;
-    return memcmp(a, b, (size_t)sz) == 0;
+    return llgo2_fast_memeq(a, b, sz);
 }
 
 bool LLGO2_SWIFTCALL __llgo2_type_equal_str_fv(void* LLGO2_SWIFTSELF fv, const void* a, const void* b) {
@@ -74,8 +72,17 @@ bool LLGO2_SWIFTCALL __llgo2_type_equal_str_fv(void* LLGO2_SWIFTSELF fv, const v
     const llgo2_string* sa = (const llgo2_string*)a;
     const llgo2_string* sb = (const llgo2_string*)b;
     if (sa->len != sb->len) return false;
-    if (sa->len <= 0) return true;
-    return memcmp(sa->data, sb->data, (size_t)sa->len) == 0;
+    if (sa->len <= 0 || sa->data == sb->data) return true;
+    return llgo2_fast_memeq(sa->data, sb->data, sa->len);
+}
+
+bool LLGO2_SWIFTCALL __llgo2_type_equal_eface_fv(void* LLGO2_SWIFTSELF fv, const void* a, const void* b) {
+    (void)fv;
+    if (a == b) return true;
+    if (!a || !b) return false;
+    const llgo2_iface* ia = (const llgo2_iface*)a;
+    const llgo2_iface* ib = (const llgo2_iface*)b;
+    return __llgo2_iface_eq(ia->vtable, ia->data, ib->vtable, ib->data, 1, 1);
 }
 
 bool __llgo2_iface_eq(void* va, void* da, void* vb, void* db, int64_t a_empty, int64_t b_empty) {
@@ -121,6 +128,17 @@ bool __llgo2_iface_eq(void* va, void* da, void* vb, void* db, int64_t a_empty, i
     }
     if (da == db) return true;
     if (!da || !db) return false;
+    void* eq_fn = *(void* const*)ra->eq_fv;
+    if (__builtin_expect(eq_fn == (void*)&__llgo2_type_equal_sized_fv, 1)) {
+        return llgo2_fast_memeq(da, db, ((const int64_t*)ra->eq_fv)[1]);
+    }
+    if (eq_fn == (void*)&__llgo2_type_equal_str_fv) {
+        const llgo2_string* sa = (const llgo2_string*)da;
+        const llgo2_string* sb = (const llgo2_string*)db;
+        if (sa->len != sb->len) return false;
+        if (sa->len <= 0 || sa->data == sb->data) return true;
+        return llgo2_fast_memeq(sa->data, sb->data, sa->len);
+    }
     return llgo2_call_eq_fv(ra->eq_fv, da, db);
 }
 

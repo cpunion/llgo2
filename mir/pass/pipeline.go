@@ -18,8 +18,9 @@ type Options struct {
 	EnableIntrins     bool
 	EnableCWrapCoal   bool
 	VerifyAfter       bool
-	Pkg               *hir.Package            // Optional HIR package context (for exact vtable devirt)
-	NoEscapeParamMask func(sym string) uint64 // Optional cross-pkg param no-escape bitmask (bit k = param k does not escape)
+	Pkg                  *hir.Package            // Optional HIR package context (for exact vtable devirt)
+	NoEscapeParamMask    func(sym string) uint64 // Optional cross-pkg param no-escape bitmask (bit k = param k does not escape)
+	EnvFieldNoEscapeMask func(sym string) uint64 // Optional closure .env per-field no-escape bitmask (bit f = env field f does not escape)
 }
 
 // DefaultOptions returns the standard pass configuration for optLevel.
@@ -77,7 +78,7 @@ func RunFunc(fn *mir.Func, types []hir.TypeDesc, opts Options, stats *Stats) err
 		}
 	}
 	if opts.EnableEscape {
-		runEscape(fn, types, opts.NoEscapeParamMask, stats)
+		runEscape(fn, types, opts.NoEscapeParamMask, opts.EnvFieldNoEscapeMask, stats)
 		if opts.VerifyAfter {
 			if err := mir.Verify(fn); err != nil {
 				return err

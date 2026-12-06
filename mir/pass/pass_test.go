@@ -427,3 +427,131 @@ func TestStripMiningSkipsSpinWaitAndHeaderCalls(t *testing.T) {
 		t.Fatalf("spin-wait loop with header atomic load MUST NOT be strip-mined: stats=%+v aux=%d", stats, fn.Values[preempt].AuxInt)
 	}
 }
+
+func TestEscapeStackBoxMakeInterface(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	types := []hir.TypeDesc{
+		{}, // 0
+		{Kind: hir.TypeInt, Size: 8, Align: 8},       // 1: int
+		{Kind: hir.TypeInterface, Size: 16, Align: 8}, // 2: any
+	}
+
+	buildFn := func(name string, escapeRet bool) (*mir.Func, mir.ValueID) {
+		fn := mir.NewFunc(name, spec)
+		x := fn.Emit(0, mir.OpParam, 1, 0, "x", 0, 1)
+		initMem := fn.Emit(0, mir.OpAlloc, 1, 0, "m", 0, 1, 0)
+		boxed := fn.Emit(0, mir.OpMakeInterface, 2, 0, "", 0, 2, x)
+		if escapeRet {
+			fn.SetReturn(0, boxed, initMem)
+		} else {
+			c := fn.Emit(0, mir.OpCall, 1, 0, "pkg.consumeAny", 0, 3, boxed, initMem)
+			fn.SetReturn(0, c, c)
+		}
+		return fn, boxed
+	}
+
+	opts := DefaultOptions(2)
+	opts.NoEscapeParamMask = func(sym string) uint64 {
+		if sym == "pkg.consumeAny" {
+			return 1 << 0
+		}
+		return 0
+	}
+
+	fnLocal, boxLocal := buildFn("iface.local", false)
+	var st1 Stats
+	if err := RunFunc(fnLocal, types, opts, &st1); err != nil {
+		t.Fatalf("RunFunc(local) failed: %v", err)
+	}
+	if (fnLocal.Values[boxLocal].Flags & mir.FlagStackBox) == 0 {
+		t.Fatalf("expected non-escaping OpMakeInterface to be tagged FlagStackBox")
+	}
+
+	fnEsc, boxEsc := buildFn("iface.esc", true)
+	var st2 Stats
+	if err := RunFunc(fnEsc, types, opts, &st2); err != nil {
+		t.Fatalf("RunFunc(esc) failed: %v", err)
+	}
+	if (fnEsc.Values[boxEsc].Flags & mir.FlagStackBox) != 0 {
+		t.Fatalf("expected escaping OpMakeInterface NOT to be tagged FlagStackBox")
+	}
+}
+
+func TestEscapeZeroAppendDuplicateUse(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	types := []hir.TypeDesc{
+		{}, // 0
+		{Kind: hir.TypeUint8, Size: 1, Align: 1},        // 1: byte
+		{Kind: hir.TypeSlice, Elem: 1, Size: 24, Align: 8}, // 2: []byte
+		{Kind: hir.TypeInt, Size: 8, Align: 8},          // 3: int
+	}
+
+	// Mirrors `buf = append(buf, make([]byte, n)...)` / `io.ReadAll` where the
+	// OpSliceMake result is referenced in two operand positions of OpSliceAppendSlice.
+	fn := mir.NewFunc("zeroAppendDupUse", spec)
+	dst := fn.Emit(0, mir.OpParam, 2, 0, "dst", 0, 1)
+	n := fn.Emit(0, mir.OpParam, 3, 0, "n", 0, 1)
+	initMem := fn.Emit(0, mir.OpAlloc, 3, 0, "m", 0, 1, 0)
+	mk := fn.Emit(0, mir.OpSliceMake, 2, 0, "", 0, 2, n, n, initMem)
+	app := fn.Emit(0, mir.OpSliceAppendSlice, 2, 0, "", 0, 3, dst, mk, mk)
+	fn.SetReturn(0, app, app)
+
+	var st Stats
+	if err := RunFunc(fn, types, DefaultOptions(2), &st); err != nil {
+		t.Fatalf("RunFunc failed: %v", err)
+	}
+	if (fn.Values[mk].Flags & mir.FlagZeroAppend) == 0 {
+		t.Fatalf("expected OpSliceMake with duplicate operand use in OpSliceAppendSlice to be tagged FlagZeroAppend")
+	}
+}
+
+func TestEscapeDynamicStringToBytesStackSlice(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	types := []hir.TypeDesc{
+		{}, // 0
+		{Kind: hir.TypeUint8, Size: 1, Align: 1},        // 1: byte
+		{Kind: hir.TypeSlice, Elem: 1, Size: 24, Align: 8}, // 2: []byte
+		{Kind: hir.TypeString, Size: 16, Align: 8},      // 3: string
+		{Kind: hir.TypeInt, Size: 8, Align: 8},          // 4: int
+	}
+
+	buildFn := func(name string, escapeRet bool) (*mir.Func, mir.ValueID) {
+		fn := mir.NewFunc(name, spec)
+		s := fn.Emit(0, mir.OpParam, 3, 0, "s", 0, 1)
+		initMem := fn.Emit(0, mir.OpAlloc, 4, 0, "m", 0, 1, 0)
+		conv := fn.Emit(0, mir.OpConvert, 2, 0, "", 0, 2, s)
+		if escapeRet {
+			fn.SetReturn(0, conv, initMem)
+		} else {
+			c := fn.Emit(0, mir.OpCall, 4, 0, "pkg.crcBytes", 0, 3, conv, initMem)
+			fn.SetReturn(0, c, c)
+		}
+		return fn, conv
+	}
+
+	opts := DefaultOptions(2)
+	opts.NoEscapeParamMask = func(sym string) uint64 {
+		if sym == "pkg.crcBytes" {
+			return 1 << 0
+		}
+		return 0
+	}
+
+	fnOK, convOK := buildFn("str2bytes.noesc", false)
+	var st1 Stats
+	if err := RunFunc(fnOK, types, opts, &st1); err != nil {
+		t.Fatalf("RunFunc(noesc) failed: %v", err)
+	}
+	if (fnOK.Values[convOK].Flags & mir.FlagStackSlice) == 0 {
+		t.Fatalf("expected non-escaping dynamic string->[]byte to be tagged FlagStackSlice")
+	}
+
+	fnEsc, convEsc := buildFn("str2bytes.esc", true)
+	var st2 Stats
+	if err := RunFunc(fnEsc, types, opts, &st2); err != nil {
+		t.Fatalf("RunFunc(esc) failed: %v", err)
+	}
+	if (fnEsc.Values[convEsc].Flags & mir.FlagStackSlice) != 0 {
+		t.Fatalf("expected escaping string->[]byte NOT to be tagged FlagStackSlice")
+	}
+}

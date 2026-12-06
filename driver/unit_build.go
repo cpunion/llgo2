@@ -111,8 +111,9 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 	appliedOverrides := false
 
 	var localNoEscape map[string]uint64
+	var localEnvNoEscape map[string]uint64
 	if inlineIdx == nil {
-		localNoEscape = computePackageNoEscapeMasks(reader, keepFuncs)
+		localNoEscape, localEnvNoEscape = computePackageNoEscapeMasks(reader, keepFuncs)
 	}
 	for i := range reader.Pkg.Funcs {
 		fs := &reader.Pkg.Funcs[i]
@@ -248,8 +249,12 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			pOpts.Pkg = reader.Pkg
 			if inlineIdx != nil {
 				pOpts.NoEscapeParamMask = inlineIdx.NoEscapeMask
+				pOpts.EnvFieldNoEscapeMask = inlineIdx.EnvFieldNoEscapeMask
 			} else if len(localNoEscape) > 0 {
 				pOpts.NoEscapeParamMask = func(sym string) uint64 { return localNoEscape[sym] }
+				if len(localEnvNoEscape) > 0 {
+					pOpts.EnvFieldNoEscapeMask = func(sym string) uint64 { return localEnvNoEscape[sym] }
+				}
 			}
 			if err := pass.RunFunc(mfn, reader.Pkg.Types, pOpts, nil); err != nil {
 				return nil, fmt.Errorf("MIR pass failed for %s: %w", sym, err)

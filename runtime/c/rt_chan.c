@@ -7,12 +7,12 @@ void* __llgo2_chan_make(int64_t elem_size, int64_t cap, int64_t elem_has_ptr) {
         panic_throw_runtime_error("makechan: size out of range");
     }
     // Allocate channel header on the GC heap with exact ptrdata-prefix covering
-    // only {buf, handoff_buf} (2 pointer words, bitmap = 3): zero global lock,
+    // only {buf, handoff_buf, sel_shards} (3 pointer words, bitmap = 7): zero global lock,
     // zero memory leak for short-lived channels (context.Done, io.Pipe, HTTP).
     llgo2_chan* ch = (llgo2_chan*)__llgo2_alloc_gc(
         (int64_t)sizeof(llgo2_chan),
-        (int64_t)(2u * sizeof(void*)),
-        3ULL);
+        (int64_t)(3u * sizeof(void*)),
+        7ULL);
     ch->elem_size = elem_size;
     ch->cap = cap;
     ch->elem_has_ptr = elem_has_ptr != 0;
@@ -98,7 +98,7 @@ void __llgo2_chan_send_blocking(void* chp, void* val_ptr) {
                 llgo2_chan_copy(ch->buf + (size_t)(ch->tail * ch->elem_size), val_ptr, ch->elem_size, ch->elem_has_ptr);
             }
             ch->tail = (ch->tail + 1) % ch->cap;
-            ch->count++;
+            __atomic_store_n(&ch->count, ch->count + 1, __ATOMIC_RELEASE);
             chan_unlock(ch);
             select_wake_ch_if_needed(ch);
             return;
@@ -146,7 +146,7 @@ void __llgo2_chan_recv_blocking(void* chp, void* out_val_ptr, bool* out_ok_ptr) 
                 memset(ch->handoff_buf, 0, (size_t)ch->elem_size);
             }
             if (out_ok_ptr) *out_ok_ptr = true;
-            ch->has_handoff = false;
+            __atomic_store_n(&ch->has_handoff, false, __ATOMIC_RELEASE);
             chan_unlock(ch);
             return;
         }
@@ -160,7 +160,7 @@ void __llgo2_chan_recv_blocking(void* chp, void* out_val_ptr, bool* out_ok_ptr) 
             }
             if (out_ok_ptr) *out_ok_ptr = true;
             ch->head = (ch->head + 1) % ch->cap;
-            ch->count--;
+            int64_t new_cnt = ch->count - 1;
             llgo2_coro* wake_sender = NULL;
             if (ch->sendq_head != NULL) {
                 wake_sender = wq_pop(&ch->sendq_head, &ch->sendq_tail);
@@ -168,9 +168,10 @@ void __llgo2_chan_recv_blocking(void* chp, void* out_val_ptr, bool* out_ok_ptr) 
                     llgo2_chan_copy(ch->buf + (size_t)(ch->tail * ch->elem_size), wake_sender->send_src, ch->elem_size, ch->elem_has_ptr);
                 }
                 ch->tail = (ch->tail + 1) % ch->cap;
-                ch->count++;
+                new_cnt++;
                 wake_sender->handoff_done = 1;
             }
+            __atomic_store_n(&ch->count, new_cnt, __ATOMIC_RELEASE);
             chan_unlock(ch);
             if (wake_sender) {
                 coro_wake(wake_sender);
@@ -268,7 +269,7 @@ bool __llgo2_chan_try_send(void* chp, void* val_ptr) {
             llgo2_chan_copy(ch->buf + (size_t)(ch->tail * ch->elem_size), val_ptr, ch->elem_size, ch->elem_has_ptr);
         }
         ch->tail = (ch->tail + 1) % ch->cap;
-        ch->count++;
+        __atomic_store_n(&ch->count, ch->count + 1, __ATOMIC_RELEASE);
         chan_unlock(ch);
         select_wake_ch_if_needed(ch);
         return true;
@@ -309,7 +310,7 @@ bool __llgo2_chan_try_recv(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
             memset(ch->handoff_buf, 0, (size_t)ch->elem_size);
         }
         if (out_ok_ptr) *out_ok_ptr = true;
-        ch->has_handoff = false;
+        __atomic_store_n(&ch->has_handoff, false, __ATOMIC_RELEASE);
         chan_unlock(ch);
         return true;
     }
@@ -323,7 +324,7 @@ bool __llgo2_chan_try_recv(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
         }
         if (out_ok_ptr) *out_ok_ptr = true;
         ch->head = (ch->head + 1) % ch->cap;
-        ch->count--;
+        int64_t new_cnt = ch->count - 1;
         llgo2_coro* wake_sender = NULL;
         if (ch->sendq_head != NULL) {
             wake_sender = wq_pop(&ch->sendq_head, &ch->sendq_tail);
@@ -331,9 +332,10 @@ bool __llgo2_chan_try_recv(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
                 llgo2_chan_copy(ch->buf + (size_t)(ch->tail * ch->elem_size), wake_sender->send_src, ch->elem_size, ch->elem_has_ptr);
             }
             ch->tail = (ch->tail + 1) % ch->cap;
-            ch->count++;
+            new_cnt++;
             wake_sender->handoff_done = 1;
         }
+        __atomic_store_n(&ch->count, new_cnt, __ATOMIC_RELEASE);
         chan_unlock(ch);
         if (wake_sender) {
             coro_wake(wake_sender);
@@ -389,10 +391,11 @@ void __llgo2_chan_close(void* chp) {
         chan_unlock(ch);
         panic_throw_cstr("close of closed channel");
     }
-    ch->closed = true;
+    __atomic_store_n(&ch->closed, true, __ATOMIC_RELEASE);
     // Detach entire recvq and sendq in O(1) under ch->mu, then wake waiters in batch!
     llgo2_coro* waiters = ch->recvq_head;
-    ch->recvq_head = ch->recvq_tail = NULL;
+    ch->recvq_tail = NULL;
+    __atomic_store_n(&ch->recvq_head, (llgo2_coro*)NULL, __ATOMIC_RELEASE);
     for (llgo2_coro* r = waiters; r != NULL; r = r->next) {
         if (ch->elem_size > 0 && r->recv_dst) {
             memset(r->recv_dst, 0, (size_t)ch->elem_size);
@@ -401,7 +404,8 @@ void __llgo2_chan_close(void* chp) {
         r->handoff_done = 1;
     }
     llgo2_coro* senders = ch->sendq_head;
-    ch->sendq_head = ch->sendq_tail = NULL;
+    ch->sendq_tail = NULL;
+    __atomic_store_n(&ch->sendq_head, (llgo2_coro*)NULL, __ATOMIC_RELEASE);
     chan_unlock(ch);
 
     while (waiters) {
@@ -426,6 +430,23 @@ bool __llgo2_chan_try_send_nb(void* chp, void* val_ptr) {
     if (__builtin_expect(ch->bubble != NULL && ch->bubble != tls_cur_bubble, 0)) {
         panic_throw_cstr("synctest: send on channel created in another bubble");
     }
+    void* self_tag = tls_cur_coro ? (void*)tls_cur_coro : (void*)(uintptr_t)1;
+    // Lock-free fast path for non-blocking send in select (matches Go runtime/chan.go).
+    if (__builtin_expect(!__atomic_load_n(&ch->closed, __ATOMIC_ACQUIRE) &&
+                         __atomic_load_n(&ch->recvq_head, __ATOMIC_ACQUIRE) == NULL, 1)) {
+        if (ch->cap > 0) {
+            if (__atomic_load_n(&ch->count, __ATOMIC_ACQUIRE) >= ch->cap) {
+                select_record_watch(tls_cur_coro, ch, 1);
+                return false;
+            }
+        } else {
+            void* tag = __atomic_load_n(&ch->select_recv_tag, __ATOMIC_ACQUIRE);
+            if (tag == NULL || tag == self_tag || __atomic_load_n(&ch->has_handoff, __ATOMIC_ACQUIRE)) {
+                select_record_watch(tls_cur_coro, ch, 1);
+                return false;
+            }
+        }
+    }
     chan_lock(ch);
     if (ch->closed) {
         chan_unlock(ch);
@@ -448,13 +469,12 @@ bool __llgo2_chan_try_send_nb(void* chp, void* val_ptr) {
             llgo2_chan_copy(ch->buf + (size_t)(ch->tail * ch->elem_size), val_ptr, ch->elem_size, ch->elem_has_ptr);
         }
         ch->tail = (ch->tail + 1) % ch->cap;
-        ch->count++;
+        __atomic_store_n(&ch->count, ch->count + 1, __ATOMIC_RELEASE);
         chan_unlock(ch);
         select_wake_ch_if_needed(ch);
         if (tls_cur_coro) { tls_cur_coro->select_n = 0; tls_cur_coro->select_overflow = 0; }
         return true;
     }
-    void* self_tag = tls_cur_coro ? (void*)tls_cur_coro : (void*)(uintptr_t)1;
     if (ch->cap == 0 && ch->select_recv_tag != NULL && ch->select_recv_tag != self_tag && !ch->has_handoff) {
         if (ch->elem_size > 0) {
             if (!ch->handoff_buf) {
@@ -468,8 +488,8 @@ bool __llgo2_chan_try_send_nb(void* chp, void* val_ptr) {
                 llgo2_chan_copy(ch->handoff_buf, val_ptr, ch->elem_size, ch->elem_has_ptr);
             }
         }
-        ch->has_handoff = true;
-        ch->select_recv_tag = NULL;
+        __atomic_store_n(&ch->has_handoff, true, __ATOMIC_RELEASE);
+        __atomic_store_n(&ch->select_recv_tag, (void*)NULL, __ATOMIC_RELEASE);
         chan_unlock(ch);
         select_wake_ch_if_needed(ch);
         if (tls_cur_coro) { tls_cur_coro->select_n = 0; tls_cur_coro->select_overflow = 0; }
@@ -486,6 +506,26 @@ bool __llgo2_chan_try_recv_nb(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
     if (__builtin_expect(ch->bubble != NULL && ch->bubble != tls_cur_bubble, 0)) {
         panic_throw_cstr("synctest: receive on channel created in another bubble");
     }
+    void* self_tag = tls_cur_coro ? (void*)tls_cur_coro : (void*)(uintptr_t)1;
+    // Lock-free fast path for non-blocking recv in select (matches Go runtime/chan.go):
+    // eliminates ch->mu lock & cacheline contention across 32+ workers polling shared
+    // stop / ctx.Done() / io.Pipe p.done channels.
+    if (__builtin_expect(!__atomic_load_n(&ch->closed, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&ch->has_handoff, __ATOMIC_ACQUIRE), 1)) {
+        if (ch->cap > 0) {
+            if (__atomic_load_n(&ch->count, __ATOMIC_ACQUIRE) == 0) {
+                select_record_watch(tls_cur_coro, ch, 0);
+                return false;
+            }
+        } else if (__atomic_load_n(&ch->sendq_head, __ATOMIC_ACQUIRE) == NULL &&
+                   atomic_load_explicit(&ch->has_select_send_waiters, memory_order_acquire) == 0u) {
+            void* tag = __atomic_load_n(&ch->select_recv_tag, __ATOMIC_ACQUIRE);
+            if (tag == self_tag || tag == LLGO2_SELECT_RECV_MULTI) {
+                select_record_watch(tls_cur_coro, ch, 0);
+                return false;
+            }
+        }
+    }
     chan_lock(ch);
     if (ch->has_handoff) {
         if (ch->elem_size > 0 && out_val_ptr && ch->handoff_buf) {
@@ -495,7 +535,7 @@ bool __llgo2_chan_try_recv_nb(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
             memset(ch->handoff_buf, 0, (size_t)ch->elem_size);
         }
         if (out_ok_ptr) *out_ok_ptr = true;
-        ch->has_handoff = false;
+        __atomic_store_n(&ch->has_handoff, false, __ATOMIC_RELEASE);
         chan_unlock(ch);
         if (tls_cur_coro) { tls_cur_coro->select_n = 0; tls_cur_coro->select_overflow = 0; }
         return true;
@@ -510,7 +550,7 @@ bool __llgo2_chan_try_recv_nb(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
         }
         if (out_ok_ptr) *out_ok_ptr = true;
         ch->head = (ch->head + 1) % ch->cap;
-        ch->count--;
+        int64_t new_cnt = ch->count - 1;
         llgo2_coro* wake_sender = NULL;
         if (ch->sendq_head != NULL) {
             wake_sender = wq_pop(&ch->sendq_head, &ch->sendq_tail);
@@ -518,9 +558,10 @@ bool __llgo2_chan_try_recv_nb(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
                 llgo2_chan_copy(ch->buf + (size_t)(ch->tail * ch->elem_size), wake_sender->send_src, ch->elem_size, ch->elem_has_ptr);
             }
             ch->tail = (ch->tail + 1) % ch->cap;
-            ch->count++;
+            new_cnt++;
             wake_sender->handoff_done = 1;
         }
+        __atomic_store_n(&ch->count, new_cnt, __ATOMIC_RELEASE);
         chan_unlock(ch);
         if (wake_sender) {
             coro_wake(wake_sender);
@@ -547,14 +588,18 @@ bool __llgo2_chan_try_recv_nb(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
             memset(out_val_ptr, 0, (size_t)ch->elem_size);
         }
         if (out_ok_ptr) *out_ok_ptr = false;
-        ch->select_recv_tag = NULL;
+        __atomic_store_n(&ch->select_recv_tag, (void*)NULL, __ATOMIC_RELEASE);
         chan_unlock(ch);
         if (tls_cur_coro) { tls_cur_coro->select_n = 0; tls_cur_coro->select_overflow = 0; }
         return true;
     }
     bool notify_sel = false;
     if (ch->cap == 0) {
-        ch->select_recv_tag = tls_cur_coro ? (void*)tls_cur_coro : (void*)(uintptr_t)1;
+        void* prev_tag = ch->select_recv_tag;
+        void* new_tag = (prev_tag == NULL || prev_tag == self_tag) ? self_tag : LLGO2_SELECT_RECV_MULTI;
+        if (new_tag != prev_tag) {
+            __atomic_store_n(&ch->select_recv_tag, new_tag, __ATOMIC_RELEASE);
+        }
         notify_sel = true;
     }
     chan_unlock(ch);
@@ -578,7 +623,7 @@ bool __llgo2_chan_try_recv_poll(void* chp, void* out_val_ptr, bool* out_ok_ptr) 
             memset(ch->handoff_buf, 0, (size_t)ch->elem_size);
         }
         if (out_ok_ptr) *out_ok_ptr = true;
-        ch->has_handoff = false;
+        __atomic_store_n(&ch->has_handoff, false, __ATOMIC_RELEASE);
         chan_unlock(ch);
         return true;
     }
@@ -592,7 +637,7 @@ bool __llgo2_chan_try_recv_poll(void* chp, void* out_val_ptr, bool* out_ok_ptr) 
         }
         if (out_ok_ptr) *out_ok_ptr = true;
         ch->head = (ch->head + 1) % ch->cap;
-        ch->count--;
+        int64_t new_cnt = ch->count - 1;
         llgo2_coro* wake_sender = NULL;
         if (ch->sendq_head != NULL) {
             wake_sender = wq_pop(&ch->sendq_head, &ch->sendq_tail);
@@ -600,9 +645,10 @@ bool __llgo2_chan_try_recv_poll(void* chp, void* out_val_ptr, bool* out_ok_ptr) 
                 llgo2_chan_copy(ch->buf + (size_t)(ch->tail * ch->elem_size), wake_sender->send_src, ch->elem_size, ch->elem_has_ptr);
             }
             ch->tail = (ch->tail + 1) % ch->cap;
-            ch->count++;
+            new_cnt++;
             wake_sender->handoff_done = 1;
         }
+        __atomic_store_n(&ch->count, new_cnt, __ATOMIC_RELEASE);
         chan_unlock(ch);
         if (wake_sender) {
             coro_wake(wake_sender);
