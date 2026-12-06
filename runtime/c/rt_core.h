@@ -452,7 +452,10 @@ typedef struct __attribute__((aligned(64))) llgo2_m_state {
     uintptr_t                    g0_stack_base;
     uintptr_t                    g0_stack_hi;
     size_t                       g0_stack_sz;
+#define LLGO2_SELECT_MAX_CASES 16
     llgo2_fast_mutex*            park_unlock_mu;
+    llgo2_fast_mutex*            park_unlock_mus[LLGO2_SELECT_MAX_CASES];
+    uint8_t                      park_unlock_n;
     struct llgo2_chan*           park_wake_sel_ch;
     struct llgo2_coro*           parked_g;
     struct llgo2_coro*           requeue_g;
@@ -517,6 +520,36 @@ typedef struct llgo2_select_node {
     uint8_t                   linked;
 } llgo2_select_node;
 
+typedef struct llgo2_select_case {
+    void*   ch;
+    void*   elem;
+    bool*   recv_ok;
+    int64_t is_send;
+} llgo2_select_case;
+
+typedef struct llgo2_sudog_shard {
+    llgo2_fast_mutex    mu;
+    struct llgo2_sudog* head;
+    struct llgo2_sudog* tail;
+} __attribute__((aligned(64))) llgo2_sudog_shard;
+
+typedef struct llgo2_sudog {
+    struct llgo2_coro*        g;
+    struct llgo2_chan*        ch;
+    struct llgo2_sudog_shard* shard;
+    void*                     elem;
+    bool*                     recv_ok;
+    struct llgo2_sudog*       prev;
+    struct llgo2_sudog*       next;
+    _Atomic uint32_t*         select_done;
+    int64_t*                  select_winner;
+    int64_t                   case_idx;
+    uint8_t                   is_send;
+    uint8_t                   in_queue;
+    uint8_t                   handoff_done;
+    uint8_t                   is_closed_wake;
+} llgo2_sudog;
+
 typedef struct llgo2_coro {
     llgo2_g_ctx        ctx;
     uintptr_t          stack_base;
@@ -554,16 +587,18 @@ typedef struct llgo2_coro {
     llgo2_fast_mutex   select_park_mu;
     _Atomic uint32_t   select_done;
     _Atomic uint32_t   select_in_flight;
+    llgo2_sudog        inline_sg;
     llgo2_select_node  select_nodes[LLGO2_SELECT_MAX_WATCH];
 } llgo2_coro;
 
-// ptrdata-prefix layout: buf, handoff_buf & sel_shards are the ONLY GC-traced pointers
-// (ptrdata = 3 * sizeof(void*), bitmap = 7). Channels live on the GC heap so
-// short-lived channels are reclaimed automatically with zero global lock.
+// ptrdata-prefix layout: buf, handoff_buf, sel_shards & recvq_shards are the ONLY
+// GC-traced pointers (ptrdata = 4 * sizeof(void*), bitmap = 15). Channels live on the
+// GC heap so short-lived channels are reclaimed automatically with zero global lock.
 typedef struct llgo2_chan {
-    uint8_t*           buf;
-    uint8_t*           handoff_buf;
+    uint8_t*            buf;
+    uint8_t*            handoff_buf;
     llgo2_select_shard* sel_shards;
+    llgo2_sudog_shard*  recvq_shards;
     llgo2_fast_mutex   mu;
     llgo2_fast_mutex   sel_mu;
     _Atomic uint8_t    has_select_waiters;
@@ -576,10 +611,10 @@ typedef struct llgo2_chan {
     int64_t            tail;
     bool               elem_has_ptr;
     bool               closed;
-    llgo2_coro*        sendq_head;
-    llgo2_coro*        sendq_tail;
-    llgo2_coro*        recvq_head;
-    llgo2_coro*        recvq_tail;
+    llgo2_sudog*       sendq_head;
+    llgo2_sudog*       sendq_tail;
+    llgo2_sudog*       recvq_head;
+    llgo2_sudog*       recvq_tail;
     bool               has_handoff;
     void*              select_recv_tag;
     llgo2_select_node* select_head;
@@ -651,8 +686,15 @@ LLGO2_RT_EXT _Atomic int32_t  g_m_states_hi;
 LLGO2_RT_EXT _Atomic uint32_t g_m_states_spin;
 LLGO2_RT_EXT _Atomic uint64_t g_llgo2_total_mallocs;
 LLGO2_RT_EXT _Atomic uint64_t g_llgo2_total_alloc_bytes;
+#ifdef __clang__
+#define LLGO2_COLD_SIZE __attribute__((cold, minsize))
+#else
+#define LLGO2_COLD_SIZE __attribute__((cold))
+#endif
+
 LLGO2_RT_EXT LLGO2_TLS uint8_t* tls_bump_cur;
 LLGO2_RT_EXT LLGO2_TLS uint8_t* tls_bump_end;
+extern LLGO2_TLS void*          __llgo2_tls_mc;
 LLGO2_RT_EXT int64_t*         g_mprof_rate_ptr;
 LLGO2_RT_EXT LLGO2_TLS uint8_t tls_in_mprof;
 LLGO2_RT_EXT int64_t          (*g_mprof_next_sample_fn)(int64_t rate);
@@ -871,6 +913,7 @@ int64_t __llgo2_set_gomaxprocs(int64_t n);
 int64_t __llgo2_time_ns(void);
 void* __llgo2_alloc_gc(int64_t size, int64_t ptrdata, uint64_t bitmap);
 void* __llgo2_alloc_gc_noscan_raw(int64_t size);
+void* __llgo2_alloc_tlab_slow(int64_t size, int64_t ptrdata, uint64_t bitmap);
 size_t __llgo2_gc_roundupsize(size_t size);
 void* __llgo2_alloc(int64_t size);
 void  __llgo2_gc_collect(void);
@@ -879,7 +922,9 @@ void  __llgo2_g_spawn(void* entry_fn, void* arg_ptr);
 void  __llgo2_rt_exit_main(void);
 void  __llgo2_chan_send_blocking(void* chp, void* val_ptr);
 void  __llgo2_chan_recv_blocking(void* chp, void* out_val_ptr, bool* out_ok_ptr);
+int64_t __llgo2_selectgo(llgo2_select_case* cases, int64_t ncases, bool has_default);
 void  __llgo2_coro_select_park_blocking(void);
+uint64_t* __llgo2_tls_rand_state(void);
 void  __llgo2_entersyscall(void);
 void  __llgo2_exitsyscall(void);
 void  __llgo2_sched_ensure_bg(void);
@@ -888,11 +933,13 @@ void  __llgo2_cur_goroutine_info(uint64_t* out_gid, uint64_t* out_cgid, uintptr_
 void  __llgo2_tls_lq_flush(void);
 void  __llgo2_coro_run_sync(void* resume_fn, void* frame);
 
+LLGO2_RT_EXT _Atomic uint8_t g_legacy_select_ever_used;
 LLGO2_RT_EXT llgo2_coro* __llgo2_cur_g(void);
 LLGO2_RT_EXT llgo2_m_state* __llgo2_cur_m(void);
 #ifdef LLGO2_RT_SINGLE_TU
 LLGO2_RT_EXT void llgo2_gopark_unlock(llgo2_fast_mutex* unlock_mu, uint8_t wait_reason);
 LLGO2_RT_EXT void llgo2_gopark_unlock_chan(llgo2_fast_mutex* unlock_mu, llgo2_chan* wake_sel_ch, uint8_t wait_reason);
+LLGO2_RT_EXT void llgo2_gopark_unlock_multi(llgo2_fast_mutex** mus, uint8_t n, uint8_t wait_reason);
 LLGO2_RT_EXT void llgo2_goready(llgo2_coro* g);
 LLGO2_RT_EXT bool llgo2_goready_nowake(llgo2_coro* g);
 LLGO2_RT_EXT void llgo2_gmp_wakep_ext(void);
@@ -904,6 +951,7 @@ LLGO2_RT_EXT void llgo2_set_tls_panic_on_fault(uint8_t v);
 #else
 LLGO2_RT_WEAK_EXT void llgo2_gopark_unlock(llgo2_fast_mutex* unlock_mu, uint8_t wait_reason);
 LLGO2_RT_WEAK_EXT void llgo2_gopark_unlock_chan(llgo2_fast_mutex* unlock_mu, llgo2_chan* wake_sel_ch, uint8_t wait_reason);
+LLGO2_RT_WEAK_EXT void llgo2_gopark_unlock_multi(llgo2_fast_mutex** mus, uint8_t n, uint8_t wait_reason);
 LLGO2_RT_WEAK_EXT void llgo2_goready(llgo2_coro* g);
 LLGO2_RT_WEAK_EXT bool llgo2_goready_nowake(llgo2_coro* g);
 LLGO2_RT_WEAK_EXT void llgo2_gmp_wakep_ext(void);
@@ -997,6 +1045,63 @@ LLGO2_RT_EXT bool sema_try_help_coro(void);
 LLGO2_RT_EXT int64_t llgo2_walk_fp_pairs(uintptr_t fp, uintptr_t stack_lo, uintptr_t stack_hi, uintptr_t* pcs, uintptr_t* fps, int64_t cap);
 
 // --- Shared Inline Queue / Synctest / Select Helpers ---
+
+static inline void sudog_push(llgo2_sudog** head, llgo2_sudog** tail, llgo2_sudog* sg) {
+    sg->next = NULL;
+    sg->prev = *tail;
+    sg->in_queue = 1;
+    if (*tail) {
+        (*tail)->next = sg;
+        *tail = sg;
+    } else {
+        *tail = sg;
+        __atomic_store_n(head, sg, __ATOMIC_RELEASE);
+    }
+}
+
+static inline void sudog_unlink(llgo2_sudog** head, llgo2_sudog** tail, llgo2_sudog* sg) {
+    if (!sg->in_queue) return;
+    if (sg->prev) {
+        sg->prev->next = sg->next;
+    } else if (*head == sg) {
+        __atomic_store_n(head, sg->next, __ATOMIC_RELEASE);
+    }
+    if (sg->next) {
+        sg->next->prev = sg->prev;
+    } else if (*tail == sg) {
+        *tail = sg->prev;
+    }
+    sg->prev = NULL;
+    sg->next = NULL;
+    sg->in_queue = 0;
+}
+
+static inline llgo2_sudog* sudog_pop_valid(llgo2_sudog** head, llgo2_sudog** tail) {
+    while (*head != NULL) {
+        llgo2_sudog* sg = *head;
+        llgo2_sudog* nxt = sg->next;
+        __atomic_store_n(head, nxt, __ATOMIC_RELEASE);
+        if (nxt) {
+            nxt->prev = NULL;
+        } else {
+            *tail = NULL;
+        }
+        sg->prev = NULL;
+        sg->next = NULL;
+        sg->in_queue = 0;
+        if (sg->select_done != NULL) {
+            uint32_t expected = 0u;
+            if (!atomic_compare_exchange_strong_explicit(
+                    sg->select_done, &expected, 1u,
+                    memory_order_acq_rel, memory_order_acquire)) {
+                // Another channel already won this select; skip stale waiter.
+                continue;
+            }
+        }
+        return sg;
+    }
+    return NULL;
+}
 
 static inline void wq_push(llgo2_coro** head, llgo2_coro** tail, llgo2_coro* c) {
     c->next = NULL;
@@ -1129,165 +1234,21 @@ static inline void select_unlink_coro_per_chan(llgo2_coro* c) {
     c->select_overflow = 0;
 }
 
-static inline void select_wake_batch_stackful(llgo2_coro** batch, int n_batch) {
-    int n_wakep = 0;
-    for (int i = 0; i < n_batch; i++) {
-        llgo2_coro* c = batch[i];
-        // Synchronize with c's select_park_mu critical section so c has either seen
-        // select_done == 1 and avoided parking, or finished switching to G_WAITING.
-        llgo2_fast_lock(&c->select_park_mu);
-        llgo2_fast_unlock(&c->select_park_mu);
-        if (llgo2_goready_nowake(c)) {
-            n_wakep++;
-        }
-        // Decrement select_in_flight BEFORE kernel __ulock_wake in gmp_wakep so c
-        // never spins in select_unlink_coro_per_chan while waker is in kernel space.
-        atomic_fetch_sub_explicit(&c->select_in_flight, 1u, memory_order_release);
-    }
-    for (int i = 0; i < n_wakep; i++) {
-        llgo2_gmp_wakep_ext();
-    }
-}
-
-static inline void select_drain_list_all(llgo2_fast_mutex* mu, llgo2_select_node** head,
-                                         uint32_t* send_count, llgo2_coro** batch, int* n_batch) {
-    if (__atomic_load_n(head, __ATOMIC_ACQUIRE) == NULL) return;
-    llgo2_fast_lock(mu);
-    while (*head != NULL) {
-        llgo2_select_node* n = *head;
-        *head = n->next;
-        if (*head) (*head)->prev = NULL;
-        n->prev = NULL;
-        n->next = NULL;
-        if (n->is_send && *send_count > 0) {
-            (*send_count)--;
-        }
-        bool flush = false;
-        llgo2_coro* c = n->coro;
-        if (c) {
-            if (c->is_stackful) {
-                if (atomic_exchange_explicit(&c->select_done, 1u, memory_order_acq_rel) == 0u) {
-                    atomic_fetch_add_explicit(&c->select_in_flight, 1u, memory_order_acq_rel);
-                    batch[(*n_batch)++] = c;
-                    if (*n_batch == 32) flush = true;
-                }
-            } else {
-                SCHED_LOCK();
-                rq_push_locked(c);
-                SCHED_UNLOCK();
-            }
-        }
-        // Publish linked = 0 AFTER select_in_flight++ so select_unlink_coro_per_chan
-        // cannot return while this waker still has an in-flight llgo2_goready(c).
-        __atomic_store_n(&n->linked, 0u, __ATOMIC_RELEASE);
-        if (flush) {
-            llgo2_fast_unlock(mu);
-            select_wake_batch_stackful(batch, *n_batch);
-            *n_batch = 0;
-            llgo2_fast_lock(mu);
-        }
-    }
-    *send_count = 0;
-    llgo2_fast_unlock(mu);
-}
-
-static inline void select_drain_list_senders(llgo2_fast_mutex* mu, llgo2_select_node** head,
-                                             uint32_t* send_count, llgo2_coro** batch, int* n_batch) {
-    if (__atomic_load_n(send_count, __ATOMIC_ACQUIRE) == 0u) return;
-    llgo2_fast_lock(mu);
-    llgo2_select_node* n = *head;
-    while (n != NULL) {
-        llgo2_select_node* next = n->next;
-        if (n->is_send) {
-            if (n->prev) n->prev->next = n->next;
-            else if (*head == n) *head = n->next;
-            if (n->next) n->next->prev = n->prev;
-            n->prev = NULL;
-            n->next = NULL;
-            if (*send_count > 0) (*send_count)--;
-            bool flush = false;
-            llgo2_coro* c = n->coro;
-            if (c) {
-                if (c->is_stackful) {
-                    if (atomic_exchange_explicit(&c->select_done, 1u, memory_order_acq_rel) == 0u) {
-                        atomic_fetch_add_explicit(&c->select_in_flight, 1u, memory_order_acq_rel);
-                        batch[(*n_batch)++] = c;
-                        if (*n_batch == 32) flush = true;
-                    }
-                } else {
-                    SCHED_LOCK();
-                    rq_push_locked(c);
-                    SCHED_UNLOCK();
-                }
-            }
-            __atomic_store_n(&n->linked, 0u, __ATOMIC_RELEASE);
-            if (flush) {
-                llgo2_fast_unlock(mu);
-                select_wake_batch_stackful(batch, *n_batch);
-                *n_batch = 0;
-                llgo2_fast_lock(mu);
-                next = *head;
-            }
-        }
-        n = next;
-    }
-    llgo2_fast_unlock(mu);
-}
+LLGO2_RT_EXT void llgo2_select_wake_ch_slow(llgo2_chan* ch);
+LLGO2_RT_EXT void llgo2_select_wake_ch_senders_slow(llgo2_chan* ch);
 
 static inline void select_wake_ch_if_needed(llgo2_chan* ch) {
-    atomic_thread_fence(memory_order_seq_cst);
-    if (__builtin_expect(atomic_load_explicit(&ch->has_select_waiters, memory_order_acquire) != 0, 0)) {
-        // Clear flags with seq_cst BEFORE draining all shards (Dekker pair with
-        // waiter's link-then-set(has_select_waiters=1, seq_cst)): any waiter that links
-        // after our drain runs strictly after this store and restores has_select_waiters = 1.
-        atomic_store_explicit(&ch->has_select_waiters, 0u, memory_order_seq_cst);
-        atomic_store_explicit(&ch->has_select_send_waiters, 0u, memory_order_seq_cst);
-        llgo2_coro* batch[32];
-        int n_batch = 0;
-        select_drain_list_all(&ch->sel_mu, &ch->select_head, &ch->select_send_count, batch, &n_batch);
-        llgo2_select_shard* shards = __atomic_load_n(&ch->sel_shards, __ATOMIC_ACQUIRE);
-        if (shards != NULL) {
-            for (int k = 0; k < LLGO2_SELECT_SHARDS; k++) {
-                select_drain_list_all(&shards[k].mu, &shards[k].head, &shards[k].send_count, batch, &n_batch);
-            }
-        } else {
-            llgo2_select_shard* shards2 = __atomic_load_n(&ch->sel_shards, __ATOMIC_ACQUIRE);
-            if (shards2 != NULL) {
-                for (int k = 0; k < LLGO2_SELECT_SHARDS; k++) {
-                    select_drain_list_all(&shards2[k].mu, &shards2[k].head, &shards2[k].send_count, batch, &n_batch);
-                }
-            }
-        }
-        if (n_batch > 0) {
-            select_wake_batch_stackful(batch, n_batch);
-        }
+    if (__builtin_expect(atomic_load_explicit(&g_legacy_select_ever_used, memory_order_relaxed) == 0u, 1)) {
+        return;
     }
+    llgo2_select_wake_ch_slow(ch);
 }
 
 static inline void select_wake_ch_senders_if_needed(llgo2_chan* ch) {
-    atomic_thread_fence(memory_order_seq_cst);
-    if (__builtin_expect(atomic_load_explicit(&ch->has_select_send_waiters, memory_order_acquire) != 0, 0)) {
-        atomic_store_explicit(&ch->has_select_send_waiters, 0u, memory_order_seq_cst);
-        llgo2_coro* batch[32];
-        int n_batch = 0;
-        select_drain_list_senders(&ch->sel_mu, &ch->select_head, &ch->select_send_count, batch, &n_batch);
-        llgo2_select_shard* shards = __atomic_load_n(&ch->sel_shards, __ATOMIC_ACQUIRE);
-        if (shards != NULL) {
-            for (int k = 0; k < LLGO2_SELECT_SHARDS; k++) {
-                select_drain_list_senders(&shards[k].mu, &shards[k].head, &shards[k].send_count, batch, &n_batch);
-            }
-        } else {
-            llgo2_select_shard* shards2 = __atomic_load_n(&ch->sel_shards, __ATOMIC_ACQUIRE);
-            if (shards2 != NULL) {
-                for (int k = 0; k < LLGO2_SELECT_SHARDS; k++) {
-                    select_drain_list_senders(&shards2[k].mu, &shards2[k].head, &shards2[k].send_count, batch, &n_batch);
-                }
-            }
-        }
-        if (n_batch > 0) {
-            select_wake_batch_stackful(batch, n_batch);
-        }
+    if (__builtin_expect(atomic_load_explicit(&g_legacy_select_ever_used, memory_order_relaxed) == 0u, 1)) {
+        return;
     }
+    llgo2_select_wake_ch_senders_slow(ch);
 }
 
 static inline void select_record_watch(llgo2_coro* c, llgo2_chan* ch, uint8_t is_send) {

@@ -107,7 +107,7 @@ func BuildFunc(pkg *hir.Package, fsum *hir.FuncSummary, body *hir.FuncBody, spec
 			if mb.hasPanicFrame {
 				mb.curMem = fn.Emit(mb.curBlock, OpDeferRun, 0, 0, "", 0, 0, mb.curMem)
 			}
-			mb.emitOpenDefers(0)
+			mb.emitOpenDefers(0, false)
 		}
 		fn.SetReturn(mb.curBlock, NoValue, mb.curMem)
 	}
@@ -119,7 +119,7 @@ func BuildFunc(pkg *hir.Package, fsum *hir.FuncSummary, body *hir.FuncBody, spec
 		if mb.useDynDefer {
 			mb.curMem = fn.Emit(mb.curBlock, OpDeferRun, 0, 3, "", 0, 0, mb.curMem)
 		} else {
-			mb.emitOpenDefers(0)
+			mb.emitOpenDefers(0, true)
 		}
 		mb.curMem = fn.Emit(mb.curBlock, OpDeferRun, 0, 1, "", 0, 0, mb.curMem)
 		retVal := mb.loadNamedResults(0)
@@ -288,7 +288,11 @@ func (mb *mirBuilder) preRegisterLabels(stmts []hir.Stmt) {
 	}
 }
 
-func (mb *mirBuilder) emitOpenDefers(callLine uint32) {
+func (mb *mirBuilder) emitOpenDefers(callLine uint32, inUnwind bool) {
+	runLabel := "defer.run"
+	if inUnwind {
+		runLabel = "defer.unwind.run"
+	}
 	for i := len(mb.defers) - 1; i >= 0; i-- {
 		d := mb.defers[i]
 		ln := callLine
@@ -300,7 +304,7 @@ func (mb *mirBuilder) emitOpenDefers(callLine uint32) {
 		act := mb.fn.Emit(preBlk, OpLoad, 0, 0, "", FlagVolatile, ln, d.activeSlot, preMem)
 		zero := mb.fn.Emit(preBlk, OpConstInt, 0, 0, "", 0, ln)
 		active := mb.fn.Emit(preBlk, OpCmpNeq, 0, 0, "", 0, ln, act, zero)
-		runBlk := mb.fn.NewBlock("defer.run")
+		runBlk := mb.fn.NewBlock(runLabel)
 		nextBlk := mb.fn.NewBlock("defer.next")
 		mb.fn.SetBranch(preBlk, active, runBlk, nextBlk)
 
@@ -354,7 +358,7 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 					if mb.hasPanicFrame {
 						mb.curMem = mb.fn.Emit(mb.curBlock, OpDeferRun, 0, 0, "", 0, s.Line, mb.curMem)
 					}
-					mb.emitOpenDefers(s.Line)
+					mb.emitOpenDefers(s.Line, false)
 				}
 				retVal = mb.loadNamedResults(s.Line)
 			} else if mb.useDynDefer {
@@ -364,7 +368,7 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 				if mb.hasPanicFrame {
 					mb.curMem = mb.fn.Emit(mb.curBlock, OpDeferRun, 0, 0, "", 0, s.Line, mb.curMem)
 				}
-				mb.emitOpenDefers(s.Line)
+				mb.emitOpenDefers(s.Line, false)
 			}
 			mb.fn.SetReturn(mb.curBlock, retVal, mb.curMem)
 
@@ -475,6 +479,12 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 			}
 
 		case hir.StmtFor:
+			if mb.useNativeStackful() {
+				if cases, ok := mb.matchBlockingSelectFor(s); ok {
+					mb.lowerNativeBlockingSelect(s, cases)
+					break
+				}
+			}
 			hdrBlk := mb.fn.NewBlock("for.hdr")
 			bodyBlk := mb.fn.NewBlock("for.body")
 			postBlk := mb.fn.NewBlock("for.post")
@@ -1007,5 +1017,176 @@ func (mb *mirBuilder) lowerCompositeInto(dstPtr ValueID, e *hir.Expr) {
 				mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, fptr, preVals[i], mb.curMem)
 			}
 		}
+	}
+}
+
+func (mb *mirBuilder) useNativeStackful() bool {
+	s := mb.spec
+	return s != nil && !s.IsWasm() && !s.Embedded &&
+		(s.GOARCH == "arm64" || s.GOARCH == "amd64") &&
+		(s.GOOS == "darwin" || s.GOOS == "linux" || s.GOOS == "freebsd")
+}
+
+type blockingSelectCase struct {
+	isSend   bool
+	chExpr   *hir.Expr
+	valExpr  *hir.Expr
+	tmpIdx   int32
+	tupTid   hir.TypeID
+	boolTid  hir.TypeID
+	thenBody []hir.Stmt
+	line     uint32
+}
+
+// matchBlockingSelectFor recognizes the blocking select StmtFor chain emitted
+// by hir/build_switch.go:lowerSelectLabeled (1..16 send/recv cases ending in
+// StmtYield).
+func (mb *mirBuilder) matchBlockingSelectFor(s *hir.Stmt) ([]blockingSelectCase, bool) {
+	if s.Cond.Kind != hir.ExprInvalid || len(s.Post) != 0 || s.Label != 0 {
+		return nil, false
+	}
+	cur := s.Body
+	var cases []blockingSelectCase
+	for len(cur) > 0 {
+		if len(cur) == 1 && cur[0].Kind == hir.StmtYield {
+			if len(cases) >= 1 && len(cases) <= 16 {
+				return cases, true
+			}
+			return nil, false
+		}
+		if len(cases) >= 16 {
+			return nil, false
+		}
+		// Send case: [StmtIf{Cond: ExprChanTrySend(ch, val), Body: [...user..., StmtBreak{0}], ElseBody: next}]
+		if len(cur) == 1 && cur[0].Kind == hir.StmtIf &&
+			cur[0].Cond.Kind == hir.ExprChanTrySend && len(cur[0].Cond.Args) == 2 &&
+			len(cur[0].Body) >= 1 &&
+			cur[0].Body[len(cur[0].Body)-1].Kind == hir.StmtBreak &&
+			cur[0].Body[len(cur[0].Body)-1].Label == 0 {
+			cases = append(cases, blockingSelectCase{
+				isSend:   true,
+				chExpr:   &cur[0].Cond.Args[0],
+				valExpr:  &cur[0].Cond.Args[1],
+				thenBody: cur[0].Body[:len(cur[0].Body)-1],
+				line:     cur[0].Line,
+			})
+			cur = cur[0].ElseBody
+			continue
+		}
+		// Recv case: [StmtAssign(tmpIdx, ExprChanTryRecv(ch)), StmtIf{Cond: ExprExtract(2, Local(tmpIdx)), Body: [...user..., StmtBreak{0}], ElseBody: next}]
+		if len(cur) == 2 && cur[0].Kind == hir.StmtAssign &&
+			cur[0].Expr.Kind == hir.ExprChanTryRecv && len(cur[0].Expr.Args) == 1 &&
+			cur[1].Kind == hir.StmtIf &&
+			cur[1].Cond.Kind == hir.ExprExtract && cur[1].Cond.FieldIdx == 2 &&
+			len(cur[1].Cond.Args) == 1 && cur[1].Cond.Args[0].Kind == hir.ExprLocal &&
+			cur[1].Cond.Args[0].LocalIdx == cur[0].LocalIdx &&
+			len(cur[1].Body) >= 1 &&
+			cur[1].Body[len(cur[1].Body)-1].Kind == hir.StmtBreak &&
+			cur[1].Body[len(cur[1].Body)-1].Label == 0 {
+			tupTid := cur[0].Expr.Type
+			if int(tupTid) >= len(mb.pkg.Types) || len(mb.pkg.Types[tupTid].Fields) != 3 {
+				return nil, false
+			}
+			cases = append(cases, blockingSelectCase{
+				isSend:   false,
+				chExpr:   &cur[0].Expr.Args[0],
+				tmpIdx:   cur[0].LocalIdx,
+				tupTid:   tupTid,
+				boolTid:  cur[1].Cond.Type,
+				thenBody: cur[1].Body[:len(cur[1].Body)-1],
+				line:     cur[0].Line,
+			})
+			cur = cur[1].ElseBody
+			continue
+		}
+		return nil, false
+	}
+	return nil, false
+}
+
+// lowerNativeBlockingSelect lowers a blocking Go `select` directly to a single
+// 1-phase direct-handoff OpChanSelect (`__llgo2_selectgo`) + case dispatch,
+// eliminating 2-phase poll/park/re-poll loops and handoff_buf allocations.
+func (mb *mirBuilder) lowerNativeBlockingSelect(s *hir.Stmt, cases []blockingSelectCase) {
+	n := len(cases)
+	args := make([]ValueID, 0, 3*n+1)
+	elemSlots := make([]ValueID, n)
+	okSlots := make([]ValueID, n)
+	var isSendMask int64
+	for i, c := range cases {
+		chVal := mb.lowerExpr(c.chExpr)
+		if c.isSend {
+			isSendMask |= int64(1) << uint(i)
+			sendVal := mb.lowerExpr(c.valExpr)
+			nilVal := mb.fn.Emit(mb.curBlock, OpConstNil, 0, 0, "", 0, c.line)
+			args = append(args, chVal, sendVal, nilVal)
+		} else {
+			elemTid := mb.pkg.Types[c.tupTid].Fields[0].Type
+			if mb.typeSize(elemTid) > 0 {
+				elemSlots[i] = mb.fn.Emit(0, OpAlloc, elemTid, 0, fmt.Sprintf(".sel_v_%d", i), 0, c.line, 0)
+			} else {
+				elemSlots[i] = mb.fn.Emit(mb.curBlock, OpConstNil, 0, 0, "", 0, c.line)
+			}
+			okSlots[i] = mb.fn.Emit(0, OpAlloc, c.boolTid, 0, fmt.Sprintf(".sel_ok_%d", i), 0, c.line, 0)
+			args = append(args, chVal, elemSlots[i], okSlots[i])
+		}
+	}
+	args = append(args, mb.curMem)
+	chosen := mb.fn.Emit(mb.curBlock, OpChanSelect, 0, isSendMask, "", 0, s.Line, args...)
+	mb.curMem = chosen
+	selMem := chosen
+
+	exitBlk := mb.fn.NewBlock("sel.exit")
+	var exitEdges []edgeMem
+
+	for i, c := range cases {
+		idxC := mb.fn.Emit(mb.curBlock, OpConstInt, 0, int64(i), "", 0, c.line)
+		isCase := mb.fn.Emit(mb.curBlock, OpCmpEq, 0, 0, "", 0, c.line, chosen, idxC)
+		caseBlk := mb.fn.NewBlock(fmt.Sprintf("sel.case.%d", i))
+		var nextBlk BlockID
+		if i+1 < n {
+			nextBlk = mb.fn.NewBlock(fmt.Sprintf("sel.next.%d", i))
+		} else {
+			nextBlk = mb.fn.NewBlock("sel.unreach")
+		}
+		mb.fn.SetBranch(mb.curBlock, isCase, caseBlk, nextBlk)
+
+		mb.curBlock = caseBlk
+		mb.curMem = selMem
+		if !c.isSend {
+			elemTid := mb.pkg.Types[c.tupTid].Fields[0].Type
+			var valLd ValueID
+			if mb.typeSize(elemTid) > 0 {
+				valLd = mb.fn.Emit(mb.curBlock, OpLoad, elemTid, 0, "", 0, c.line, elemSlots[i], selMem)
+			} else {
+				valLd = mb.fn.Emit(mb.curBlock, OpConstNil, elemTid, 0, "", 0, c.line)
+			}
+			okLd := mb.fn.Emit(mb.curBlock, OpLoad, c.boolTid, 0, "", 0, c.line, okSlots[i], selMem)
+			readyTrue := mb.fn.Emit(mb.curBlock, OpConstBool, c.boolTid, 1, "", 0, c.line)
+			tup := mb.fn.Emit(mb.curBlock, OpPackTuple, c.tupTid, 0, "", 0, c.line, valLd, okLd, readyTrue)
+			mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, c.line, mb.localAddr(c.tmpIdx, c.line), tup, selMem)
+		}
+		mb.lowerStmts(c.thenBody)
+		if mb.fn.Blocks[mb.curBlock].Term == TermInvalid {
+			exitEdges = append(exitEdges, edgeMem{blk: mb.curBlock, mem: mb.curMem})
+			mb.fn.SetJump(mb.curBlock, exitBlk)
+		}
+
+		mb.curBlock = nextBlk
+		mb.curMem = selMem
+	}
+	mb.fn.Blocks[mb.curBlock].Term = TermUnreachable
+
+	mb.curBlock = exitBlk
+	if len(exitEdges) == 0 {
+		mb.fn.Blocks[exitBlk].Term = TermUnreachable
+	} else if len(exitEdges) == 1 {
+		mb.curMem = exitEdges[0].mem
+	} else {
+		margs := make([]ValueID, len(exitEdges))
+		for k, em := range exitEdges {
+			margs[k] = em.mem
+		}
+		mb.curMem = mb.fn.Emit(exitBlk, OpPhi, 0, 0, "mem", FlagIsMem, s.Line, margs...)
 	}
 }

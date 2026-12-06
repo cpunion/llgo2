@@ -1,26 +1,45 @@
 // Dynamic reflect offset registry, typelinks, and runtime type hash/equality.
 
 // Dynamic reflect offset registry (for reflect.addReflectOff / resolveNameOff / resolveTypeOff).
-static void** g_reflect_offs = NULL;
-static int32_t g_reflect_off_len = 0;
-static int32_t g_reflect_off_cap = 0;
+// Chunked append-only table: writers allocate immutable 4096-entry chunks under mutex
+// and publish with release semantics; readers resolve in 3 instructions completely lock-free!
+#define LLGO2_REFLECT_OFF_CHUNK_SHIFT 12u
+#define LLGO2_REFLECT_OFF_CHUNK_SIZE  (1u << LLGO2_REFLECT_OFF_CHUNK_SHIFT)
+#define LLGO2_REFLECT_OFF_MAX_CHUNKS  1024u
+static void**          g_reflect_off_chunks[LLGO2_REFLECT_OFF_MAX_CHUNKS];
+static _Atomic int32_t g_reflect_off_len = 0;
 #if LLGO2_HAS_PTHREAD
-static pthread_mutex_t g_reflect_off_mu = PTHREAD_MUTEX_INITIALIZER;
+static llgo2_fast_mutex g_reflect_off_mu = { 0 };
 #endif
 
 int32_t __llgo2_reflect_add_off(void* ptr) {
 #if LLGO2_HAS_PTHREAD
-    pthread_mutex_lock(&g_reflect_off_mu);
+    llgo2_fast_lock(&g_reflect_off_mu);
 #endif
-    if (g_reflect_off_len >= g_reflect_off_cap) {
-        int32_t ncap = g_reflect_off_cap ? g_reflect_off_cap * 2 : 256;
-        g_reflect_offs = (void**)realloc(g_reflect_offs, (size_t)ncap * sizeof(void*));
-        g_reflect_off_cap = ncap;
-    }
-    int32_t idx = g_reflect_off_len++;
-    g_reflect_offs[idx] = ptr;
+    int32_t idx = atomic_load_explicit(&g_reflect_off_len, memory_order_relaxed);
+    uint32_t ci = (uint32_t)idx >> LLGO2_REFLECT_OFF_CHUNK_SHIFT;
+    uint32_t sub = (uint32_t)idx & (LLGO2_REFLECT_OFF_CHUNK_SIZE - 1u);
+    if (ci >= LLGO2_REFLECT_OFF_MAX_CHUNKS) {
 #if LLGO2_HAS_PTHREAD
-    pthread_mutex_unlock(&g_reflect_off_mu);
+        llgo2_fast_unlock(&g_reflect_off_mu);
+#endif
+        return 0;
+    }
+    void** chunk = g_reflect_off_chunks[ci];
+    if (!chunk) {
+        chunk = (void**)calloc(LLGO2_REFLECT_OFF_CHUNK_SIZE, sizeof(void*));
+        if (!chunk) {
+#if LLGO2_HAS_PTHREAD
+            llgo2_fast_unlock(&g_reflect_off_mu);
+#endif
+            return 0;
+        }
+        __atomic_store_n(&g_reflect_off_chunks[ci], chunk, __ATOMIC_RELEASE);
+    }
+    chunk[sub] = ptr;
+    atomic_store_explicit(&g_reflect_off_len, idx + 1, memory_order_release);
+#if LLGO2_HAS_PTHREAD
+    llgo2_fast_unlock(&g_reflect_off_mu);
 #endif
     return (int32_t)(0x40000000u | (uint32_t)idx);
 }
@@ -122,14 +141,13 @@ void* __llgo2_reflect_resolve_off(void* base, int32_t off) {
     if (off == 0x7FFFFFFF) return (void*)&g_llgo2_stub_func_rtype;
     if (((uint32_t)off & 0x40000000u) != 0) {
         int32_t idx = (int32_t)((uint32_t)off & 0x3FFFFFFFu);
-#if LLGO2_HAS_PTHREAD
-        pthread_mutex_lock(&g_reflect_off_mu);
-#endif
-        void* res = (idx >= 0 && idx < g_reflect_off_len) ? g_reflect_offs[idx] : NULL;
-#if LLGO2_HAS_PTHREAD
-        pthread_mutex_unlock(&g_reflect_off_mu);
-#endif
-        return res;
+        if (idx < 0 || idx >= atomic_load_explicit(&g_reflect_off_len, memory_order_acquire)) {
+            return NULL;
+        }
+        void** chunk = __atomic_load_n(
+            &g_reflect_off_chunks[(uint32_t)idx >> LLGO2_REFLECT_OFF_CHUNK_SHIFT],
+            __ATOMIC_ACQUIRE);
+        return chunk ? chunk[(uint32_t)idx & (LLGO2_REFLECT_OFF_CHUNK_SIZE - 1u)] : NULL;
     }
     if (!base || off < 0) return NULL;
     return (void*)((char*)base + off);

@@ -74,6 +74,96 @@ func runStripMining(fn *mir.Func, stats *Stats) {
 			break
 		}
 	}
+	coarsenNonBlockingLoops(fn, stats)
+}
+
+// DefaultCoarsenedPreemptStride polls __llgo2_preempt_flag every 256 iterations
+// (~100 ns latency) via a 1-register countdown in call-free compound loops and
+// large multi-block switch/interpreter loops without channel/foreign ops.
+const DefaultCoarsenedPreemptStride int64 = -256
+
+func coarsenNonBlockingLoops(fn *mir.Func, stats *Stats) {
+	nb := len(fn.Blocks)
+	if nb == 0 {
+		return
+	}
+	// Precompute dominators or simple loop membership via backward reachability
+	// from backedges (pred >= hdr) to hdr.
+	for bi := range fn.Blocks {
+		hdr := &fn.Blocks[bi]
+		preemptID := mir.NoValue
+		for _, vid := range hdr.Values {
+			if fn.Values[vid].Op == mir.OpPreemptCheck {
+				preemptID = vid
+				break
+			}
+		}
+		if preemptID == mir.NoValue || fn.Values[preemptID].AuxInt != 0 {
+			continue
+		}
+		// Collect natural loop blocks from all backedges (p >= bi) reaching hdr.
+		inLoop := make([]bool, nb)
+		inLoop[bi] = true
+		var work []int
+		for _, p := range hdr.Preds {
+			pi := int(p)
+			if pi >= bi && pi < nb && !inLoop[pi] {
+				inLoop[pi] = true
+				work = append(work, pi)
+			}
+		}
+		if len(work) == 0 {
+			continue
+		}
+		for len(work) > 0 {
+			cur := work[len(work)-1]
+			work = work[:len(work)-1]
+			for _, p := range fn.Blocks[cur].Preds {
+				pi := int(p)
+				if pi > bi && pi < nb && !inLoop[pi] {
+					inLoop[pi] = true
+					work = append(work, pi)
+				}
+			}
+		}
+		loopBlocks := 0
+		hasCall := false
+		hasBlockingOrForeign := false
+		hasAtomicIntrinsic := false
+		for k := bi; k < nb; k++ {
+			if !inLoop[k] {
+				continue
+			}
+			loopBlocks++
+			for _, vid := range fn.Blocks[k].Values {
+				v := &fn.Values[vid]
+				switch v.Op {
+				case mir.OpChanSend, mir.OpChanRecv, mir.OpChanTrySend, mir.OpChanTryRecv, mir.OpChanSelect,
+					mir.OpCoroSuspend, mir.OpForeignCall:
+					hasBlockingOrForeign = true
+				case mir.OpCall, mir.OpIfaceInvoke, mir.OpCallClosure, mir.OpGoSpawn:
+					hasCall = true
+				case mir.OpIntrinsic:
+					if v.AuxInt >= 0 {
+						hasAtomicIntrinsic = true
+					}
+				}
+			}
+			if hasBlockingOrForeign {
+				break
+			}
+		}
+		if hasBlockingOrForeign {
+			continue
+		}
+		// Coarsen large multi-block dispatch / interpreter loops (>= 12 blocks,
+		// no channel/foreign ops) and multi-branch call-free inner loops (>= 4 blocks)
+		// without bloating trivial 2-block loops with countdown boilerplate.
+		if (!hasCall && !hasAtomicIntrinsic && loopBlocks >= 4) || loopBlocks >= 12 {
+			fn.Values[preemptID].AuxInt = DefaultCoarsenedPreemptStride
+			stats.LoopsStripped++
+		}
+	}
 }
 
 func blockValuesSafeForStripMine(fn *mir.Func, blk *mir.Block, isHeader bool) bool {
@@ -82,7 +172,7 @@ func blockValuesSafeForStripMine(fn *mir.Func, blk *mir.Block, isHeader bool) bo
 		switch v.Op {
 		case mir.OpCall, mir.OpForeignCall, mir.OpIfaceInvoke, mir.OpCallClosure,
 			mir.OpGoSpawn, mir.OpCoroSuspend,
-			mir.OpChanSend, mir.OpChanRecv, mir.OpChanTrySend, mir.OpChanTryRecv:
+			mir.OpChanSend, mir.OpChanRecv, mir.OpChanTrySend, mir.OpChanTryRecv, mir.OpChanSelect:
 			return false
 		case mir.OpIntrinsic:
 			// Negative AuxInt denotes pure portable LLVM math/bit intrinsics

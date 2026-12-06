@@ -135,7 +135,7 @@ static void llgo2_panic_print_value(void* vtable, void* data) {
     fprintf(stderr, "panic: uncaught runtime panic\n");
 }
 
-static void llgo2_panic_abort_ex(void* vtable, void* data, const uintptr_t* snap_pcs, int64_t snap_len) {
+static LLGO2_COLD_SIZE void llgo2_panic_abort_ex(void* vtable, void* data, const uintptr_t* snap_pcs, int64_t snap_len) {
     llgo2_panic_print_value(vtable, data);
     uint64_t gid = 1, cgid = 0;
     uintptr_t cpcs[3] = {0, 0, 0};
@@ -994,6 +994,7 @@ static const char* rtype_pkg_path(const llgo2_rtype* rt, size_t* out_len) {
     return NULL;
 }
 
+LLGO2_COLD_SIZE
 void __llgo2_panic_type_assert(const char* iface_name, const void* actual_rt_raw, const char* target_name,
                                const char** req_names, const int64_t* req_lens, int64_t num_req,
                                const void* target_rt_raw) {

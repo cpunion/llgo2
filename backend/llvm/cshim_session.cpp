@@ -2,18 +2,32 @@
 
 #include <mutex>
 
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/CaptureTracking.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Bitcode/BitcodeWriterPass.h"
+#include "llvm/IR/Dominators.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/LegacyPassManager.h"
+#include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Passes/OptimizationLevel.h"
 #include "llvm/Passes/PassBuilder.h"
+#include "llvm/Support/CommandLine.h"
+#include "llvm/Support/ModRef.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Target/TargetOptions.h"
 #include "llvm/TargetParser/Triple.h"
+#include "llvm/Transforms/InstCombine/InstCombine.h"
+#include "llvm/Transforms/Scalar/DeadStoreElimination.h"
+#include "llvm/Transforms/Scalar/EarlyCSE.h"
+#include "llvm/Transforms/Scalar/SROA.h"
+#include "llvm/Transforms/Scalar/SimplifyCFG.h"
+#include "llvm/Transforms/Utils/ValueMapper.h"
 
 llgo2_session::~llgo2_session() = default;
 
@@ -39,6 +53,695 @@ void session_set_module_layout(llgo2_session* sess, llvm::Module& mod, const std
         mod.setDataLayout(sess->tm->createDataLayout());
     } else if (!sess->fallback_datalayout.empty()) {
         mod.setDataLayout(sess->fallback_datalayout);
+    }
+}
+
+namespace {
+
+struct H2SCaptureTracker : public llvm::CaptureTracker {
+    bool Captured = false;
+    llvm::SmallPtrSet<llvm::CallBase*, 8> WBCalls;
+
+    void tooManyUses() override { Captured = true; }
+
+    Action captured(const llvm::Use* U, llvm::UseCaptureInfo CI) override {
+        auto* User = U->getUser();
+        if (llvm::isa<llvm::ReturnInst>(User) || llvm::isa<llvm::PtrToIntInst>(User)) {
+            Captured = true;
+            return Stop;
+        }
+        if (auto* CB = llvm::dyn_cast<llvm::CallBase>(User)) {
+            if (auto* Callee = CB->getCalledFunction()) {
+                llvm::StringRef Name = Callee->getName();
+                if ((Name == "__llgo2_gc_wb_ptr" || Name == "__llgo2_gc_wb_range") &&
+                    U->getOperandNo() == 0) {
+                    WBCalls.insert(const_cast<llvm::CallBase*>(CB));
+                    return ContinueIgnoringReturn;
+                }
+            }
+        }
+        if (llvm::capturesAnyProvenance(CI.UseCC)) {
+            Captured = true;
+            return Stop;
+        }
+        if (llvm::capturesAnything(CI.ResultCC)) {
+            return Continue;
+        }
+        return ContinueIgnoringReturn;
+    }
+};
+
+} // namespace
+
+void run_post_inline_heap_to_stack(llvm::Module& mod) {
+    llvm::Triple triple(mod.getTargetTriple());
+    if (triple.isWasm() || triple.getArch() == llvm::Triple::avr ||
+        triple.getArch() == llvm::Triple::xtensa ||
+        triple.isThumb() || !triple.isArch64Bit()) {
+        return;
+    }
+
+    llvm::SmallVector<llvm::Function*, 32> modifiedFuncs;
+    auto& ctx = mod.getContext();
+    auto* i8Ty = llvm::Type::getInt8Ty(ctx);
+    auto* i64Ty = llvm::Type::getInt64Ty(ctx);
+    auto* z8 = llvm::ConstantInt::get(i8Ty, 0);
+
+    for (llvm::Function& F : mod) {
+        if (F.isDeclaration() || F.empty() || F.hasOptNone() || F.callsFunctionThatReturnsTwice()) {
+            continue;
+        }
+        llvm::StringRef FName = F.getName();
+        if (FName.contains("$resume") || FName.contains("$gentry") || FName.contains("$alloc") ||
+            FName.starts_with("__llgo2_") || FName.starts_with("runtime.")) {
+            continue;
+        }
+
+        // Quick scan to avoid building DominatorTree/LoopInfo for functions with no alloc calls.
+        llvm::SmallVector<llvm::CallBase*, 8> allocs;
+        for (llvm::BasicBlock& BB : F) {
+            for (llvm::Instruction& I : BB) {
+                auto* CB = llvm::dyn_cast<llvm::CallBase>(&I);
+                if (!CB) continue;
+                auto* Callee = CB->getCalledFunction();
+                if (!Callee) continue;
+                llvm::StringRef CName = Callee->getName();
+                if (CName != "__llgo2_alloc" && CName != "__llgo2_alloc_gc") continue;
+                if (CB->arg_size() < 1) continue;
+                auto* SzCI = llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(0));
+                if (!SzCI) continue;
+                uint64_t sz = SzCI->getZExtValue();
+                if (sz == 0 || sz > 1024) continue;
+                allocs.push_back(CB);
+            }
+        }
+        if (allocs.empty()) continue;
+
+        llvm::DominatorTree DT(F);
+        llvm::LoopInfo LI(DT);
+        uint64_t fnBudgetBytes = 0;
+        bool fnModified = false;
+
+        // Multi-pass (up to 2) in case promoting an outer object frees an inner one.
+        for (int pass = 0; pass < 2; pass++) {
+            bool passChanged = false;
+            llvm::SmallVector<llvm::CallBase*, 8> remaining;
+            for (llvm::CallBase* CB : allocs) {
+                uint64_t sz = llvm::cast<llvm::ConstantInt>(CB->getArgOperand(0))->getZExtValue();
+                if (fnBudgetBytes + sz > 4096) {
+                    remaining.push_back(CB);
+                    continue;
+                }
+                llvm::Loop* cbLoop = LI.getLoopFor(CB->getParent());
+                H2SCaptureTracker tracker;
+                llvm::PointerMayBeCaptured(CB, &tracker);
+                if (tracker.Captured) {
+                    remaining.push_back(CB);
+                    continue;
+                }
+                if (cbLoop != nullptr) {
+                    // Loop-nested promotion is safe iff every transitive use of CB stays
+                    // strictly inside cbLoop within a single iteration (no PHIs, no uses
+                    // outside cbLoop, no pointer-identity comparisons against non-null,
+                    // and no pointer-returning calls whose result is used).
+                    bool loopSafe = true;
+                    llvm::SmallVector<llvm::Value*, 16> wl;
+                    llvm::SmallPtrSet<llvm::Value*, 32> seen;
+                    wl.push_back(CB);
+                    seen.insert(CB);
+                    while (!wl.empty() && loopSafe) {
+                        llvm::Value* V = wl.pop_back_val();
+                        for (llvm::Use& U : V->uses()) {
+                            auto* UI = llvm::dyn_cast<llvm::Instruction>(U.getUser());
+                            if (!UI || !cbLoop->contains(UI->getParent()) || llvm::isa<llvm::PHINode>(UI)) {
+                                loopSafe = false;
+                                break;
+                            }
+                            if (llvm::isa<llvm::LoadInst>(UI)) {
+                                continue;
+                            }
+                            if (auto* SI = llvm::dyn_cast<llvm::StoreInst>(UI)) {
+                                if (U.getOperandNo() != 1) {
+                                    loopSafe = false;
+                                    break;
+                                }
+                                continue;
+                            }
+                            if (auto* IC = llvm::dyn_cast<llvm::ICmpInst>(UI)) {
+                                llvm::Value* other = IC->getOperand(1 - U.getOperandNo());
+                                if (!llvm::isa<llvm::ConstantPointerNull>(other)) {
+                                    loopSafe = false;
+                                    break;
+                                }
+                                continue;
+                            }
+                            if (llvm::isa<llvm::GetElementPtrInst>(UI) ||
+                                llvm::isa<llvm::BitCastInst>(UI) ||
+                                llvm::isa<llvm::AddrSpaceCastInst>(UI) ||
+                                llvm::isa<llvm::SelectInst>(UI)) {
+                                if (seen.size() >= 64) {
+                                    loopSafe = false;
+                                    break;
+                                }
+                                if (seen.insert(UI).second) {
+                                    wl.push_back(UI);
+                                }
+                                continue;
+                            }
+                            if (auto* CallU = llvm::dyn_cast<llvm::CallBase>(UI)) {
+                                // Already verified non-capturing by PointerMayBeCaptured;
+                                // disallow used pointer-typed return values conservatively.
+                                if (CallU->getType()->isPointerTy() && !CallU->use_empty()) {
+                                    loopSafe = false;
+                                    break;
+                                }
+                                continue;
+                            }
+                            loopSafe = false;
+                            break;
+                        }
+                    }
+                    if (!loopSafe) {
+                        remaining.push_back(CB);
+                        continue;
+                    }
+                }
+
+                // Promote CB -> entry-block alloca [sz x i8] + zero memset + strip dead WBs!
+                llvm::Align align(sz >= 16 ? 16 : 8);
+                llvm::IRBuilder<> entryB(&F.getEntryBlock(), F.getEntryBlock().begin());
+                auto* arrTy = llvm::ArrayType::get(i8Ty, sz);
+                auto* AI = entryB.CreateAlloca(arrTy, nullptr, "h2s.stack");
+                AI->setAlignment(align);
+
+                llvm::IRBuilder<> atB(CB);
+                atB.CreateMemSet(AI, z8, llvm::ConstantInt::get(i64Ty, sz), llvm::MaybeAlign(align));
+
+                // Erase write-barrier calls targeting the newly stack-promoted object.
+                for (llvm::CallBase* wbCB : tracker.WBCalls) {
+                    if (wbCB->use_empty()) {
+                        if (auto* wbII = llvm::dyn_cast<llvm::InvokeInst>(wbCB)) {
+                            llvm::BranchInst::Create(wbII->getNormalDest(), wbII->getIterator());
+                            wbII->getUnwindDest()->removePredecessor(wbII->getParent());
+                        }
+                        wbCB->eraseFromParent();
+                    }
+                }
+
+                if (auto* II = llvm::dyn_cast<llvm::InvokeInst>(CB)) {
+                    llvm::BranchInst::Create(II->getNormalDest(), II->getIterator());
+                    II->getUnwindDest()->removePredecessor(II->getParent());
+                }
+                CB->replaceAllUsesWith(AI);
+                CB->eraseFromParent();
+
+                fnBudgetBytes += sz;
+                fnModified = true;
+                passChanged = true;
+            }
+            if (!passChanged || remaining.empty()) break;
+            allocs = std::move(remaining);
+        }
+
+        if (fnModified) {
+            // CRITICAL LLVM IR INVARIANT: a `tail` / `musttail` call is forbidden from
+            // accessing any caller `alloca`. Clear `tail` on calls in F after promoting
+            // heap allocations to stack allocas so DSE/AliasAnalysis never treat stores
+            // to the promoted alloca before a call as dead!
+            for (llvm::BasicBlock& BB : F) {
+                for (llvm::Instruction& I : BB) {
+                    if (auto* CI = llvm::dyn_cast<llvm::CallInst>(&I)) {
+                        if (CI->isTailCall() && !CI->isMustTailCall()) {
+                            CI->setTailCallKind(llvm::CallInst::TCK_None);
+                        }
+                    }
+                }
+            }
+            modifiedFuncs.push_back(&F);
+        }
+    }
+
+    if (modifiedFuncs.empty()) return;
+
+    // Run targeted post-promotion cleanup (SROA + InstCombine + SimplifyCFG + EarlyCSE + DSE)
+    // so promoted structs scalarize into registers and empty wb.slow diamonds vanish.
+    llvm::LoopAnalysisManager LAM;
+    llvm::FunctionAnalysisManager FAM;
+    llvm::CGSCCAnalysisManager CGAM;
+    llvm::ModuleAnalysisManager MAM;
+    llvm::PassBuilder PB;
+    PB.registerModuleAnalyses(MAM);
+    PB.registerCGSCCAnalyses(CGAM);
+    PB.registerFunctionAnalyses(FAM);
+    PB.registerLoopAnalyses(LAM);
+    PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+
+    llvm::FunctionPassManager FPM;
+    FPM.addPass(llvm::SimplifyCFGPass());
+    FPM.addPass(llvm::SROAPass(llvm::SROAOptions::ModifyCFG));
+    FPM.addPass(llvm::EarlyCSEPass());
+    FPM.addPass(llvm::InstCombinePass());
+    FPM.addPass(llvm::DSEPass());
+    FPM.addPass(llvm::SimplifyCFGPass());
+
+    for (llvm::Function* F : modifiedFuncs) {
+        FPM.run(*F, FAM);
+    }
+}
+
+// M27: Interpreter / large-switch loop latch unmerger.
+// In Go bytecode interpreters (`for { switch op { case ...: goto write } write: ... }`),
+// all switch arms converge onto a tiny shared latch/epilog block before jumping to the
+// loop header's jump-table SwitchInst, preventing LLVM's MachineTailDuplicator from
+// threading independent indirect-branch predictors (`br xN`) per opcode.
+// Cloning the tiny latch block (<= 16 insns) into simple non-call switch arms removes
+// the extra unconditional branch AND exposes direct predecessors to the dispatch header!
+void run_interpreter_switch_threading(llvm::Module& mod) {
+    llvm::Triple triple(mod.getTargetTriple());
+    if (triple.isWasm() || triple.getArch() == llvm::Triple::avr ||
+        triple.getArch() == llvm::Triple::xtensa ||
+        triple.isThumb() || !triple.isArch64Bit()) {
+        return;
+    }
+
+    for (llvm::Function& F : mod) {
+        if (F.isDeclaration() || F.empty() || F.hasOptNone() || F.callsFunctionThatReturnsTwice()) {
+            continue;
+        }
+        // Quick scan: only analyze functions containing a large SwitchInst (>= 16 cases).
+        llvm::SmallVector<llvm::SwitchInst*, 4> bigSwitches;
+        for (llvm::BasicBlock& BB : F) {
+            if (auto* SW = llvm::dyn_cast<llvm::SwitchInst>(BB.getTerminator())) {
+                if (SW->getNumCases() >= 16) {
+                    bigSwitches.push_back(SW);
+                }
+            }
+        }
+        if (bigSwitches.empty()) continue;
+
+        llvm::DominatorTree DT(F);
+        llvm::LoopInfo LI(DT);
+        llvm::SmallPtrSet<llvm::BasicBlock*, 4> handledLatches;
+
+        for (llvm::SwitchInst* SW : bigSwitches) {
+            llvm::Loop* L = LI.getLoopFor(SW->getParent());
+            if (!L) continue;
+            llvm::BasicBlock* Header = L->getHeader();
+            if (!Header) continue;
+
+            // Find candidate small shared latch blocks feeding Header with >= 8 predecessors in L.
+            llvm::SmallVector<llvm::BasicBlock*, 4> candLatches;
+            for (llvm::BasicBlock* Pred : llvm::predecessors(Header)) {
+                if (Pred == Header || !L->contains(Pred) || handledLatches.count(Pred)) continue;
+                if (llvm::pred_size(Pred) >= 8) {
+                    candLatches.push_back(Pred);
+                }
+            }
+
+            for (llvm::BasicBlock* Latch : candLatches) {
+                if (Latch->hasAddressTaken()) continue;
+                auto* LBr = llvm::dyn_cast<llvm::BranchInst>(Latch->getTerminator());
+                if (!LBr) continue;
+                bool selfLoop = false;
+                for (unsigned s = 0; s < LBr->getNumSuccessors(); s++) {
+                    if (LBr->getSuccessor(s) == Latch) { selfLoop = true; break; }
+                }
+                if (selfLoop) continue;
+
+                // Validate Latch size and instructions (no calls, allocas, atomics, EH).
+                unsigned nonPhiCount = 0;
+                bool safeLatch = true;
+                auto isDirectSucc = [&](llvm::BasicBlock* BB) {
+                    for (unsigned s = 0; s < LBr->getNumSuccessors(); s++) {
+                        if (LBr->getSuccessor(s) == BB) return true;
+                    }
+                    return false;
+                };
+                for (llvm::Instruction& I : *Latch) {
+                    if (!llvm::isa<llvm::PHINode>(I)) {
+                        nonPhiCount++;
+                        if (nonPhiCount > 16) { safeLatch = false; break; }
+                        if (llvm::isa<llvm::AllocaInst>(I) || llvm::isa<llvm::CallBase>(I) ||
+                            llvm::isa<llvm::FenceInst>(I) || llvm::isa<llvm::AtomicRMWInst>(I) ||
+                            llvm::isa<llvm::AtomicCmpXchgInst>(I) || I.isEHPad()) {
+                            safeLatch = false;
+                            break;
+                        }
+                    }
+                    // Every use of any Latch-defined value outside Latch MUST be a PHINode
+                    // in a direct successor of Latch (preserves strict SSA dominance).
+                    for (llvm::User* U : I.users()) {
+                        auto* UI = llvm::dyn_cast<llvm::Instruction>(U);
+                        if (!UI) { safeLatch = false; break; }
+                        if (UI->getParent() == Latch) continue;
+                        auto* PN = llvm::dyn_cast<llvm::PHINode>(UI);
+                        if (!PN || !isDirectSucc(PN->getParent())) {
+                            safeLatch = false;
+                            break;
+                        }
+                    }
+                    if (!safeLatch) break;
+                }
+                if (!safeLatch) continue;
+
+                // Collect eligible simple switch-arm predecessors of Latch.
+                llvm::SmallVector<llvm::BasicBlock*, 64> predsToClone;
+                for (llvm::BasicBlock* P : llvm::predecessors(Latch)) {
+                    if (predsToClone.size() >= 64) break;
+                    if (P == Latch || P == Header || !L->contains(P)) continue;
+                    auto* PBr = llvm::dyn_cast<llvm::BranchInst>(P->getTerminator());
+                    if (!PBr || !PBr->isUnconditional() || PBr->getSuccessor(0) != Latch) continue;
+                    if (P->size() > 40) continue;
+                    bool hasCall = false;
+                    for (llvm::Instruction& PI : *P) {
+                        if (auto* CB = llvm::dyn_cast<llvm::CallBase>(&PI)) {
+                            if (!llvm::isa<llvm::IntrinsicInst>(CB)) { hasCall = true; break; }
+                        }
+                    }
+                    if (hasCall) continue;
+                    predsToClone.push_back(P);
+                }
+                if (predsToClone.size() < 4) continue;
+                handledLatches.insert(Latch);
+
+                for (llvm::BasicBlock* P : predsToClone) {
+                    llvm::ValueToValueMapTy VMap;
+                    for (llvm::PHINode& PN : Latch->phis()) {
+                        VMap[&PN] = PN.getIncomingValueForBlock(P);
+                    }
+                    // Erase P's unconditional jump to Latch and clone Latch's non-PHI insns.
+                    P->getTerminator()->eraseFromParent();
+                    for (llvm::Instruction& I : *Latch) {
+                        if (llvm::isa<llvm::PHINode>(I)) continue;
+                        llvm::Instruction* Clone = I.clone();
+                        Clone->insertInto(P, P->end());
+                        VMap[&I] = Clone;
+                    }
+                    for (llvm::Instruction& I : *Latch) {
+                        if (llvm::isa<llvm::PHINode>(I)) continue;
+                        auto* Clone = llvm::cast<llvm::Instruction>(VMap[&I]);
+                        llvm::RemapInstruction(Clone, VMap,
+                            llvm::RF_NoModuleLevelChanges | llvm::RF_IgnoreMissingLocals);
+                    }
+                    // Update PHINodes in each direct successor of Latch.
+                    llvm::SmallPtrSet<llvm::BasicBlock*, 2> seenSuccs;
+                    for (unsigned s = 0; s < LBr->getNumSuccessors(); s++) {
+                        llvm::BasicBlock* Succ = LBr->getSuccessor(s);
+                        if (!seenSuccs.insert(Succ).second) continue;
+                        // Count how many edges Latch->Succ existed (usually 1).
+                        for (llvm::PHINode& SPN : Succ->phis()) {
+                            llvm::Value* Inc = SPN.getIncomingValueForBlock(Latch);
+                            if (auto it = VMap.find(Inc); it != VMap.end()) {
+                                Inc = it->second;
+                            }
+                            SPN.addIncoming(Inc, P);
+                        }
+                    }
+                    // Remove P from Latch's PHINodes (P no longer branches to Latch).
+                    for (llvm::PHINode& PN : Latch->phis()) {
+                        PN.removeIncomingValue(P, /*DeletePHIIfEmpty=*/false);
+                    }
+                }
+
+                if (llvm::pred_empty(Latch)) {
+                    llvm::SmallPtrSet<llvm::BasicBlock*, 2> seenSuccs;
+                    for (unsigned s = 0; s < LBr->getNumSuccessors(); s++) {
+                        llvm::BasicBlock* Succ = LBr->getSuccessor(s);
+                        if (seenSuccs.insert(Succ).second) {
+                            Succ->removePredecessor(Latch);
+                        }
+                    }
+                    Latch->eraseFromParent();
+                }
+            }
+        }
+    }
+}
+
+// M27: Inline LLVM IR TLAB bump-pointer allocation fast path for constant-size
+// small heap allocations (`__llgo2_alloc(1..128)` and `__llgo2_alloc_gc(1..64)`).
+// Runs AFTER `run_post_inline_heap_to_stack` so non-escaping post-inline allocs
+// are still promoted to stack `alloca` first, and every surviving hot small heap
+// alloc executes a 5-8 instruction lock-free TLS bump instead of calling into C.
+void run_inline_tlab_alloc(llvm::Module& mod) {
+    llvm::Triple triple(mod.getTargetTriple());
+    if (triple.isWasm() || triple.isOSUnknown() || triple.isOSWindows() || !triple.isArch64Bit()) {
+        return;
+    }
+    if (!triple.isOSDarwin() && !triple.isOSLinux() && !triple.isOSFreeBSD()) {
+        return;
+    }
+
+    llvm::Function* allocNoScanFn = mod.getFunction("__llgo2_alloc");
+    llvm::Function* allocGCFn = mod.getFunction("__llgo2_alloc_gc");
+    if (!allocNoScanFn && !allocGCFn) return;
+
+    auto sizeToClass = [](int64_t sz, int64_t& elemSize) -> uint32_t {
+        static const int64_t kSizes[9] = {8, 16, 32, 48, 64, 80, 96, 112, 128};
+        for (uint32_t sc = 0; sc < 9; sc++) {
+            if (sz <= kSizes[sc]) {
+                elemSize = kSizes[sc];
+                return sc;
+            }
+        }
+        elemSize = 0;
+        return 99;
+    };
+
+    struct TlabSite {
+        llvm::CallInst* ci;
+        int64_t sz;
+        int64_t pd;
+        uint64_t bitmap;
+        int64_t elemSize;
+        uint32_t sc;
+        uint32_t bin;
+        uint8_t bm8;
+        bool isScan;
+    };
+
+    llvm::LLVMContext& ctx = mod.getContext();
+    auto* ptrTy = llvm::PointerType::getUnqual(ctx);
+    auto* i8Ty = llvm::Type::getInt8Ty(ctx);
+    auto* i64Ty = llvm::Type::getInt64Ty(ctx);
+
+    llvm::GlobalVariable* tlsMcGV = nullptr;
+    llvm::Function* slowFn = nullptr;
+    llvm::MDNode* likelyWeights = nullptr;
+
+    auto ensureHelpers = [&]() {
+        if (!tlsMcGV) {
+            tlsMcGV = mod.getGlobalVariable("__llgo2_tls_mc");
+            if (!tlsMcGV) {
+                tlsMcGV = new llvm::GlobalVariable(
+                    mod, ptrTy, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+                    "__llgo2_tls_mc", nullptr, llvm::GlobalValue::GeneralDynamicTLSModel);
+                tlsMcGV->setAlignment(llvm::Align(8));
+            }
+        }
+        if (!slowFn) {
+            auto* sft = llvm::FunctionType::get(ptrTy, {i64Ty, i64Ty, i64Ty}, false);
+            slowFn = llvm::cast<llvm::Function>(mod.getOrInsertFunction("__llgo2_alloc_tlab_slow", sft).getCallee());
+            slowFn->addRetAttr(llvm::Attribute::NoAlias);
+            slowFn->addRetAttr(llvm::Attribute::NonNull);
+            slowFn->addFnAttr(llvm::Attribute::NoUnwind);
+            slowFn->addFnAttr(llvm::Attribute::Cold);
+        }
+        if (!likelyWeights) {
+            llvm::MDBuilder mdb(ctx);
+            likelyWeights = mdb.createBranchWeights(2000, 1);
+        }
+    };
+
+    for (llvm::Function& F : mod) {
+        if (F.isDeclaration() || F.hasOptNone() || F.hasMinSize() || F.hasOptSize()) continue;
+        if (F.hasFnAttribute(llvm::Attribute::Cold)) continue;
+        llvm::StringRef fname = F.getName();
+        if (fname.starts_with("runtime.") || fname.starts_with("__llgo2_") ||
+            fname.ends_with(".init") || fname.contains(".init.")) {
+            continue;
+        }
+
+        // Quick scan: count instructions & check if F has any constant small alloc call.
+        size_t totalInsns = 0;
+        bool anyCandidate = false;
+        for (llvm::BasicBlock& BB : F) {
+            totalInsns += BB.size();
+            for (llvm::Instruction& I : BB) {
+                if (auto* CI = llvm::dyn_cast<llvm::CallInst>(&I)) {
+                    llvm::Function* callee = CI->getCalledFunction();
+                    if (callee == allocNoScanFn || callee == allocGCFn) {
+                        anyCandidate = true;
+                    }
+                }
+            }
+        }
+        if (!anyCandidate) continue;
+
+        // Expand ONLY in: (1) allocations inside a loop, OR (2) tiny hot leaf
+        // constructors (<= 24 IR insns, <= 2 alloc sites). Keeps cold/error code compact.
+        bool isSmallHelper = (totalInsns <= 24);
+        std::unique_ptr<llvm::DominatorTree> DT;
+        std::unique_ptr<llvm::LoopInfo> LI;
+        if (!isSmallHelper) {
+            DT = std::make_unique<llvm::DominatorTree>(F);
+            LI = std::make_unique<llvm::LoopInfo>(*DT);
+            if (LI->empty()) continue;
+        }
+
+        llvm::SmallVector<TlabSite, 4> sites;
+        for (llvm::BasicBlock& BB : F) {
+            llvm::StringRef bname = BB.getName();
+            if (bname.contains("panic") || bname.contains("unwind") || bname.contains("lpad")) {
+                continue;
+            }
+            if (!isSmallHelper) {
+                llvm::Loop* L = LI->getLoopFor(&BB);
+                if (!L || L->getBlocks().size() > 6) continue;
+                bool hasHeavyCall = false;
+                for (llvm::BasicBlock* LBB : L->getBlocks()) {
+                    for (llvm::Instruction& LI_I : *LBB) {
+                        auto* CB = llvm::dyn_cast<llvm::CallBase>(&LI_I);
+                        if (!CB || llvm::isa<llvm::IntrinsicInst>(CB)) continue;
+                        llvm::Function* cf = CB->getCalledFunction();
+                        if (cf == allocNoScanFn || cf == allocGCFn ||
+                            (cf && (cf->getName() == "__llgo2_yield" ||
+                                    cf->getName() == "__llgo2_gc_wb_ptr" ||
+                                    cf->getName().starts_with("__llgo2_panic_")))) {
+                            continue;
+                        }
+                        hasHeavyCall = true;
+                        break;
+                    }
+                    if (hasHeavyCall) break;
+                }
+                if (hasHeavyCall) continue;
+            }
+            for (llvm::Instruction& I : BB) {
+                auto* CI = llvm::dyn_cast<llvm::CallInst>(&I);
+                if (!CI) continue;
+                llvm::Function* callee = CI->getCalledFunction();
+                if (!callee) continue;
+                if (callee != allocNoScanFn && callee != allocGCFn) continue;
+                if (CI->arg_size() < 1) continue;
+                auto* szC = llvm::dyn_cast<llvm::ConstantInt>(CI->getArgOperand(0));
+                if (!szC) continue;
+                int64_t sz = szC->getSExtValue();
+                if (sz < 1 || sz > 128) continue;
+
+                int64_t pd = 0;
+                uint64_t bm = 0;
+                bool isScan = false;
+                if (callee == allocGCFn) {
+                    if (CI->arg_size() < 3) continue;
+                    auto* pdC = llvm::dyn_cast<llvm::ConstantInt>(CI->getArgOperand(1));
+                    auto* bmC = llvm::dyn_cast<llvm::ConstantInt>(CI->getArgOperand(2));
+                    if (!pdC || !bmC) continue;
+                    pd = pdC->getSExtValue();
+                    if (pd > sz) pd = sz;
+                    if (pd < 0) pd = 0;
+                    bm = bmC->getZExtValue();
+                    isScan = (pd > 0 && bm != 0ULL);
+                    if (isScan && sz > 64) continue;
+                }
+                int64_t es = 0;
+                uint32_t sc = sizeToClass(sz, es);
+                if (sc >= 9u) continue;
+                uint32_t bin = sc * 2u + (isScan ? 1u : 0u);
+                uint8_t bm8 = 0;
+                if (isScan && sc >= 1u) {
+                    uint32_t nw = static_cast<uint32_t>((pd + 7) / 8);
+                    uint8_t mask = (nw >= 8u) ? 0xFFu : static_cast<uint8_t>((1u << nw) - 1u);
+                    bm8 = static_cast<uint8_t>(bm & static_cast<uint64_t>(mask));
+                }
+                sites.push_back({CI, sz, pd, bm, es, sc, bin, bm8, isScan});
+                if (sites.size() >= 2) break;
+            }
+            if (sites.size() >= 2) break;
+        }
+        if (sites.empty()) continue;
+
+        ensureHelpers();
+        for (const TlabSite& st : sites) {
+            llvm::CallInst* CI = st.ci;
+            llvm::BasicBlock* origBB = CI->getParent();
+            llvm::DebugLoc dl = CI->getDebugLoc();
+            llvm::BasicBlock* doneBB = origBB->splitBasicBlock(CI, "tlab.done");
+            origBB->getTerminator()->eraseFromParent();
+
+            auto* tryBB = llvm::BasicBlock::Create(ctx, "tlab.try", &F, doneBB);
+            auto* hitBB = llvm::BasicBlock::Create(ctx, "tlab.hit", &F, doneBB);
+            auto* missBB = llvm::BasicBlock::Create(ctx, "tlab.miss", &F, doneBB);
+            auto* slowBB = llvm::BasicBlock::Create(ctx, "tlab.slow", &F, doneBB);
+
+            llvm::IRBuilder<> b(origBB);
+            if (F.getSubprogram()) b.SetCurrentDebugLocation(dl);
+
+            // Volatile load prevents hoisting across goroutine OS-thread migrations.
+            auto* mcLoad = b.CreateLoad(ptrTy, tlsMcGV, /*isVolatile=*/true, "tlab.mc");
+            mcLoad->setAlignment(llvm::Align(8));
+            llvm::Value* mcOk = b.CreateICmpNE(mcLoad, llvm::ConstantPointerNull::get(ptrTy));
+            auto* br1 = b.CreateCondBr(mcOk, tryBB, slowBB);
+            br1->setMetadata(llvm::LLVMContext::MD_prof, likelyWeights);
+
+            b.SetInsertPoint(tryBB);
+            llvm::Value* inAllocP = b.CreateInBoundsGEP(i8Ty, mcLoad, b.getInt64(8));
+            auto* st1 = b.CreateStore(b.getInt32(1), inAllocP);
+            st1->setAtomic(llvm::AtomicOrdering::Monotonic);
+            st1->setAlignment(llvm::Align(4));
+            b.CreateFence(llvm::AtomicOrdering::AcquireRelease, llvm::SyncScope::SingleThread);
+
+            int64_t binOff = 16 + static_cast<int64_t>(st.bin) * 32;
+            llvm::Value* ptrP = b.CreateInBoundsGEP(i8Ty, mcLoad, b.getInt64(binOff));
+            llvm::Value* endP = b.CreateInBoundsGEP(i8Ty, mcLoad, b.getInt64(binOff + 8));
+            auto* curP = b.CreateLoad(ptrTy, ptrP, "tlab.p");
+            curP->setAlignment(llvm::Align(8));
+            auto* endV = b.CreateLoad(ptrTy, endP, "tlab.end");
+            endV->setAlignment(llvm::Align(8));
+            llvm::Value* hasSlot = b.CreateICmpULT(curP, endV);
+            auto* br2 = b.CreateCondBr(hasSlot, hitBB, missBB);
+            br2->setMetadata(llvm::LLVMContext::MD_prof, likelyWeights);
+
+            b.SetInsertPoint(hitBB);
+            llvm::Value* nextP = b.CreateInBoundsGEP(i8Ty, curP, b.getInt64(st.elemSize));
+            auto* stPtr = b.CreateStore(nextP, ptrP);
+            stPtr->setAlignment(llvm::Align(8));
+            if (st.isScan && st.sc >= 1u) {
+                llvm::Value* metaPP = b.CreateInBoundsGEP(i8Ty, mcLoad, b.getInt64(binOff + 16));
+                auto* mp = b.CreateLoad(ptrTy, metaPP, "tlab.mp");
+                mp->setAlignment(llvm::Align(8));
+                auto* stBm = b.CreateStore(b.getInt8(st.bm8), mp);
+                stBm->setAlignment(llvm::Align(1));
+                llvm::Value* nextMP = b.CreateInBoundsGEP(i8Ty, mp, b.getInt64(1));
+                auto* stMP = b.CreateStore(nextMP, metaPP);
+                stMP->setAlignment(llvm::Align(8));
+            }
+            b.CreateFence(llvm::AtomicOrdering::Release, llvm::SyncScope::SingleThread);
+            auto* st0 = b.CreateStore(b.getInt32(0), inAllocP);
+            st0->setAtomic(llvm::AtomicOrdering::Monotonic);
+            st0->setAlignment(llvm::Align(4));
+            b.CreateBr(doneBB);
+
+            b.SetInsertPoint(missBB);
+            b.CreateFence(llvm::AtomicOrdering::Release, llvm::SyncScope::SingleThread);
+            auto* st0m = b.CreateStore(b.getInt32(0), inAllocP);
+            st0m->setAtomic(llvm::AtomicOrdering::Monotonic);
+            st0m->setAlignment(llvm::Align(4));
+            b.CreateBr(slowBB);
+
+            b.SetInsertPoint(slowBB);
+            auto* slowCall = b.CreateCall(slowFn, {
+                b.getInt64(st.sz), b.getInt64(st.pd), b.getInt64(static_cast<int64_t>(st.bitmap))
+            });
+            b.CreateBr(doneBB);
+
+            auto* phi = llvm::PHINode::Create(ptrTy, 2, "tlab.res", CI->getIterator());
+            if (F.getSubprogram()) phi->setDebugLoc(dl);
+            phi->addIncoming(curP, hitBB);
+            phi->addIncoming(slowCall, slowBB);
+            CI->replaceAllUsesWith(phi);
+            CI->eraseFromParent();
+        }
     }
 }
 
@@ -110,6 +813,13 @@ int optimize_and_emit(llgo2_session* sess,
             } else {
                 auto MPM = PB.buildPerModuleDefaultPipeline(level);
                 MPM.run(mod, MAM);
+                if (opts->opt_level >= 2) {
+                    run_post_inline_heap_to_stack(mod);
+                    if (opts->opt_level <= 3) {
+                        run_inline_tlab_alloc(mod);
+                    }
+                    run_interpreter_switch_threading(mod);
+                }
             }
         }
 
@@ -183,6 +893,13 @@ void llgo2_llvm_init(void) {
         llvm::InitializeAllTargetMCs();
         llvm::InitializeAllAsmParsers();
         llvm::InitializeAllAsmPrinters();
+        // M27: Tune LLVM 22 machine tail-duplication so bytecode interpreters thread
+        // independent indirect branches (`br xN`) into hot opcode arms.
+        static const char* kLlvmArgs[] = {
+            "llgo2",
+            "-tail-dup-indirect-size=32",
+        };
+        llvm::cl::ParseCommandLineOptions(2, kLlvmArgs);
     });
 }
 

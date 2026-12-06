@@ -432,6 +432,35 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		importCrossPkgInlines(unit, reader.Pkg.Path, inlineIdx, spec, optLevel)
 	}
 
+	// M27: Propagate proven inter-procedural non-escaping parameter bitmasks to LLVM IR
+	// `captures(address)` attributes (skipping sync/runtime/atomic primitives) so LLVM's
+	// post-inline Heap-to-Stack pass can stack-promote factory allocations (e.g. NewEncoder).
+	if optLevel >= 2 {
+		var lookupNoEscape func(string) uint64
+		if inlineIdx != nil {
+			lookupNoEscape = inlineIdx.NoEscapeMask
+		} else if len(localNoEscape) > 0 {
+			lookupNoEscape = func(s string) uint64 { return localNoEscape[s] }
+		}
+		if lookupNoEscape != nil {
+			for i := range unit.Decls {
+				d := &unit.Decls[i]
+				if d.NoEscapeParamMask != 0 || d.VariadicC || d.LinkNamespace != directive.LinkGo {
+					continue
+				}
+				sym := d.Sym
+				if strings.HasPrefix(sym, "runtime.") ||
+					strings.HasPrefix(sym, "sync.") ||
+					strings.HasPrefix(sym, "internal/sync.") ||
+					strings.HasPrefix(sym, "sync/atomic.") ||
+					strings.HasPrefix(sym, "context.") {
+					continue
+				}
+				d.NoEscapeParamMask = lookupNoEscape(sym)
+			}
+		}
+	}
+
 	// M24: Rewrite heap/global pointer-containing OpStore -> OpWriteBarrier on
 	// native GoGC targets (100% of stack and NoScan scalar stores remain unbarriered).
 	if spec != nil && !spec.Embedded && !spec.IsWasm() && spec.DefaultGC == target.GCGoGC {

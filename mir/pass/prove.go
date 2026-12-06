@@ -45,10 +45,14 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 			}
 			continue
 		}
-		if v.Op == mir.OpLoad {
+		if v.Op == mir.OpLoad || (v.Op == mir.OpPhi && (v.Flags&mir.FlagIsMem) != 0) {
 			continue
 		}
-		for _, a := range args {
+		scanArgs := args
+		if v.Op.RequiresMem() && len(scanArgs) > 0 {
+			scanArgs = scanArgs[:len(scanArgs)-1]
+		}
+		for _, a := range scanArgs {
 			if int(a) < nv && fn.Values[a].Op == mir.OpAlloc {
 				slotEscapesAddr[a] = true
 			}
@@ -65,20 +69,98 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 			v.Flags |= mir.FlagNonNil
 		}
 	}
-	// Propagate non-nil through single-store, non-address-taken OpAlloc slots
-	// (eliminates redundant OpNilCheck on prepareAssignTarget's `.lhs.p` temps!).
+	// Propagate non-nil through non-address-taken OpAlloc slots whose non-init stores
+	// are ALL guaranteed non-nil and which are never loaded before being stored on any
+	// path from block 0 (handles both single-store `.lhs.p` temps and reassigned
+	// loop pointers like `in := &instructions[pc]; ... in = &instructions[pc]` whose
+	// block-0 declaration emitted an implicit dead zero-init OpConstNil store).
+	slotStores := make(map[mir.ValueID][]mir.ValueID)
+	isDeadZeroInit := func(storeID mir.ValueID) bool {
+		sv := &fn.Values[storeID]
+		if sv.Op != mir.OpStore || sv.Block != 0 {
+			return false
+		}
+		args := fn.ValueArgs(storeID)
+		return len(args) >= 2 && int(args[1]) < nv && fn.Values[args[1]].Op == mir.OpConstNil
+	}
 	for i := range fn.Values {
 		v := &fn.Values[i]
-		if v.Op == mir.OpLoad {
+		if v.Op == mir.OpStore {
 			args := fn.ValueArgs(mir.ValueID(i))
-			if len(args) >= 1 {
-				slot := args[0]
-				if slotStoreCount[slot] == 1 && !slotEscapesAddr[slot] {
-					sv := slotSingleVal[slot]
-					if int(sv) < nv && nonNil[sv] {
-						nonNil[i] = true
-						v.Flags |= mir.FlagNonNil
+			if len(args) >= 2 && int(args[0]) < nv && fn.Values[args[0]].Op == mir.OpAlloc && !slotEscapesAddr[args[0]] {
+				if !isDeadZeroInit(mir.ValueID(i)) {
+					slotStores[args[0]] = append(slotStores[args[0]], args[1])
+				}
+			}
+		}
+	}
+	slotDefBeforeUse := func(slot mir.ValueID) bool {
+		// DFS from block 0 along blocks that do NOT execute a real (non-zero-init)
+		// store to `slot` before loading it. If any load of `slot` is reachable
+		// before a real store to `slot`, return false.
+		visited := make([]bool, nb)
+		stack := []int{0}
+		visited[0] = true
+		for len(stack) > 0 {
+			bi := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			stored := false
+			for _, vid := range fn.Blocks[bi].Values {
+				v := &fn.Values[vid]
+				if v.Op == mir.OpLoad {
+					args := fn.ValueArgs(vid)
+					if len(args) >= 1 && args[0] == slot {
+						return false // Load reachable before any real store!
 					}
+				} else if v.Op == mir.OpStore {
+					args := fn.ValueArgs(vid)
+					if len(args) >= 1 && args[0] == slot && !isDeadZeroInit(vid) {
+						stored = true
+						break
+					}
+				}
+			}
+			if !stored {
+				for _, succ := range fn.Blocks[bi].Succs {
+					si := int(succ)
+					if si >= 0 && si < nb && !visited[si] {
+						visited[si] = true
+						stack = append(stack, si)
+					}
+				}
+			}
+		}
+		return true
+	}
+	slotGuaranteedNonNil := make(map[mir.ValueID]bool)
+	for pass := 0; pass < 2; pass++ {
+		changed := false
+		for slot, vals := range slotStores {
+			if slotGuaranteedNonNil[slot] || len(vals) == 0 {
+				continue
+			}
+			allNN := true
+			for _, sv := range vals {
+				if int(sv) >= nv || !nonNil[sv] {
+					allNN = false
+					break
+				}
+			}
+			if allNN && ((slotStoreCount[slot] == 1 && len(vals) == 1) || slotDefBeforeUse(slot)) {
+				slotGuaranteedNonNil[slot] = true
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+		for i := range fn.Values {
+			v := &fn.Values[i]
+			if v.Op == mir.OpLoad && !nonNil[i] {
+				args := fn.ValueArgs(mir.ValueID(i))
+				if len(args) >= 1 && slotGuaranteedNonNil[args[0]] {
+					nonNil[i] = true
+					v.Flags |= mir.FlagNonNil
 				}
 			}
 		}

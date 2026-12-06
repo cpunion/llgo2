@@ -175,6 +175,8 @@ void emit_cmp_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
             llvals[vid] = (wv.op == OpCmpNeq) ? builder.CreateICmpNE(rv, nullP) : builder.CreateICmpEQ(rv, nullP);
         } else {
             auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+            auto* i1Ty = llvm::Type::getInt1Ty(sess->ctx);
+            llvm::Value* nullP = llvm::ConstantPointerNull::get(ptrTy);
             llvm::Value* lv = builder.CreateExtractValue(lhs, {0});
             llvm::Value* rv = builder.CreateExtractValue(rhs, {0});
             llvm::Value* ld = builder.CreateExtractValue(lhs, {1});
@@ -183,12 +185,40 @@ void emit_cmp_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
             uint32_t rtid = wf.values[rid].type;
             int64_t lEmpty = (ltid < ul.types.size() && ul.types[ltid].kind == TypeInterface && ul.types[ltid].fields.empty()) ? 1 : 0;
             int64_t rEmpty = (rtid < ul.types.size() && ul.types[rtid].kind == TypeInterface && ul.types[rtid].fields.empty()) ? 1 : 0;
-            llvm::Value* eq = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_iface_eq"), {
-                lv, ld, rv, rd,
-                llvm::ConstantInt::get(i64Ty, lEmpty),
-                llvm::ConstantInt::get(i64Ty, rEmpty),
-            });
-            llvals[vid] = (wv.op == OpCmpNeq) ? builder.CreateNot(eq) : eq;
+            if (lEmpty == 0 && rEmpty == 0 && fctx.opts && fctx.opts->opt_level >= 3) {
+                // Inline nil fast-path for non-empty interfaces (e.g. `err == io.EOF`
+                // when `err == nil`): resolves in 2 insns with zero runtime call.
+                llvm::Value* lvNull = builder.CreateICmpEQ(lv, nullP);
+                llvm::Value* rvNull = builder.CreateICmpEQ(rv, nullP);
+                llvm::Value* anyNull = builder.CreateOr(lvNull, rvNull);
+                llvm::BasicBlock* curBB = builder.GetInsertBlock();
+                auto* slowBB = llvm::BasicBlock::Create(sess->ctx, "ife.slow", llfn);
+                auto* joinBB = llvm::BasicBlock::Create(sess->ctx, "ife.join", llfn);
+                llvm::Value* fastEq = builder.CreateAnd(lvNull, rvNull);
+                builder.CreateCondBr(anyNull, joinBB, slowBB);
+
+                builder.SetInsertPoint(slowBB);
+                llvm::Value* slowEq = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_iface_eq"), {
+                    lv, ld, rv, rd,
+                    llvm::ConstantInt::get(i64Ty, lEmpty),
+                    llvm::ConstantInt::get(i64Ty, rEmpty),
+                });
+                builder.CreateBr(joinBB);
+
+                builder.SetInsertPoint(joinBB);
+                exitBBs[bi] = joinBB;
+                auto* eqPhi = builder.CreatePHI(i1Ty, 2);
+                eqPhi->addIncoming(fastEq, curBB);
+                eqPhi->addIncoming(slowEq, slowBB);
+                llvals[vid] = (wv.op == OpCmpNeq) ? builder.CreateNot(eqPhi) : eqPhi;
+            } else {
+                llvm::Value* eq = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_iface_eq"), {
+                    lv, ld, rv, rd,
+                    llvm::ConstantInt::get(i64Ty, lEmpty),
+                    llvm::ConstantInt::get(i64Ty, rEmpty),
+                });
+                llvals[vid] = (wv.op == OpCmpNeq) ? builder.CreateNot(eq) : eq;
+            }
         }
     } else if (lhs->getType() == ul.complex64StructTy() || lhs->getType() == ul.complex128StructTy()) {
         llvm::Value* lr = builder.CreateExtractValue(lhs, {0});

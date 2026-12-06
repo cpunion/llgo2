@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	maxCrossPkgInlineCost  = 96
-	maxCrossPkgInlinesUnit = 512
+	maxCrossPkgInlineCost  = 120
+	maxCrossPkgInlinesUnit = 544
 	maxCrossPkgInlineDepth = 3
 )
 
@@ -223,6 +223,10 @@ func seedStdlibNoEscapeMasks(m map[string]uint64) {
 		"sync/atomic.(*Uint32).Load", "sync/atomic.(*Uint32).Store", "sync/atomic.(*Uint32).Add", "sync/atomic.(*Uint32).Swap", "sync/atomic.(*Uint32).CompareAndSwap",
 		"sync/atomic.(*Uint64).Load", "sync/atomic.(*Uint64).Store", "sync/atomic.(*Uint64).Add", "sync/atomic.(*Uint64).Swap", "sync/atomic.(*Uint64).CompareAndSwap",
 		"sync/atomic.(*Uintptr).Load", "sync/atomic.(*Uintptr).Store", "sync/atomic.(*Uintptr).Add", "sync/atomic.(*Uintptr).Swap", "sync/atomic.(*Uintptr).CompareAndSwap",
+		"reflect.Value.Int", "reflect.Value.Uint", "reflect.Value.Float", "reflect.Value.Bool",
+		"reflect.Value.Kind", "reflect.Value.Len", "reflect.Value.Cap",
+		"reflect.Value.IsNil", "reflect.Value.IsZero", "reflect.Value.IsValid",
+		"reflect.Value.CanAddr", "reflect.Value.CanSet", "reflect.Value.CanInterface",
 	}
 	for _, sym := range allParams {
 		if _, exists := m[sym]; !exists {
@@ -245,6 +249,8 @@ func solveEscCandsNoEscape(escCands []escCandidate, out map[string]uint64, outEn
 		return
 	}
 	optMasks := make(map[string]uint64, len(out)+len(escCands)+64)
+	optEnvFields := make(map[string]uint64, len(escCands)/4+16)
+	optEnvValFields := make(map[string]uint64, len(escCands)/4+16)
 	seedStdlibNoEscapeMasks(optMasks)
 	for sym, m := range out {
 		optMasks[sym] = m
@@ -265,6 +271,8 @@ func solveEscCandsNoEscape(escCands []escCandidate, out map[string]uint64, outEn
 			allMask = ^uint64(0)
 		} else if len(ec.fs.ParamNames) > 0 && ec.pkg.Str(ec.fs.ParamNames[0]) == ".env" {
 			allMask |= uint64(1) << 63
+			optEnvFields[ec.sym] = ^uint64(1)
+			optEnvValFields[ec.sym] = ^uint64(1)
 		}
 		optMasks[ec.sym] = allMask
 		for _, callee := range collectHIRDirectCallees(ec.pkg, ec.body) {
@@ -273,25 +281,44 @@ func solveEscCandsNoEscape(escCands []escCandidate, out map[string]uint64, outEn
 		worklist = append(worklist, i)
 		inWork[i] = true
 	}
-	// Monotonic greatest-fixed-point worklist: optMasks[sym] only clears bits (1->0),
-	// so every candidate can shrink at most 64 times — guaranteed exact convergence
-	// on arbitrary call-graph depth in O(E) time without ever discarding results.
+	// Monotonic greatest-fixed-point worklist: optMasks[sym], optEnvFields[sym],
+	// and optEnvValFields[sym] only clear bits (1->0), guaranteeing exact convergence.
 	for head := 0; head < len(worklist); head++ {
 		ci := worklist[head]
 		inWork[ci] = false
 		ec := escCands[ci]
 		cur := optMasks[ec.sym]
-		if cur == 0 {
+		curEF, hasEF := optEnvFields[ec.sym]
+		curEV := optEnvValFields[ec.sym]
+		if cur == 0 && (!hasEF || (curEF == 0 && curEV == 0)) {
 			continue
 		}
-		pm, _ := computeHIRNoEscapeMask(ec.pkg, ec.fs, ec.body, optMasks)
+		pm, efm, evm := computeHIRNoEscapeMask(ec.pkg, ec.fs, ec.body, optMasks, optEnvFields, optEnvValFields)
 		next := cur & pm
-		if next != cur {
+		changed := next != cur
+		if changed {
 			optMasks[ec.sym] = next
+		}
+		if hasEF {
+			nextEF := curEF & efm
+			nextEV := curEV & evm
+			if nextEF != curEF {
+				optEnvFields[ec.sym] = nextEF
+				changed = true
+			}
+			if nextEV != curEV {
+				optEnvValFields[ec.sym] = nextEV
+				changed = true
+			}
+		}
+		if changed {
 			for _, callerIdx := range callers[ec.sym] {
-				if !inWork[callerIdx] && optMasks[escCands[callerIdx].sym] != 0 {
-					inWork[callerIdx] = true
-					worklist = append(worklist, callerIdx)
+				if !inWork[callerIdx] {
+					csym := escCands[callerIdx].sym
+					if optMasks[csym] != 0 || optEnvFields[csym] != 0 || optEnvValFields[csym] != 0 {
+						inWork[callerIdx] = true
+						worklist = append(worklist, callerIdx)
+					}
 				}
 			}
 		}
@@ -301,8 +328,7 @@ func solveEscCandsNoEscape(escCands []escCandidate, out map[string]uint64, outEn
 			out[ec.sym] |= m
 		}
 		if outEnvFields != nil && len(ec.fs.ParamNames) > 0 && ec.pkg.Str(ec.fs.ParamNames[0]) == ".env" {
-			_, efm := computeHIRNoEscapeMask(ec.pkg, ec.fs, ec.body, optMasks)
-			if efm != 0 {
+			if efm := optEnvFields[ec.sym]; efm != 0 {
 				outEnvFields[ec.sym] |= efm
 			}
 		}
@@ -375,19 +401,21 @@ func (idx *crossPkgInlineIndex) EnvFieldNoEscapeMask(sym string) uint64 {
 //
 // Tracks local variable aliases (e.g., `.ptr = p` emitted for `*p |= v`, `p.n++`, or
 // `q := p`) to a fixed point so pointer compound assignments never false-escape params.
-func computeHIRNoEscapeMask(pkg *hir.Package, fs *hir.FuncSummary, body *hir.FuncBody, knownMasks map[string]uint64) (uint64, uint64) {
+func computeHIRNoEscapeMask(pkg *hir.Package, fs *hir.FuncSummary, body *hir.FuncBody, knownMasks map[string]uint64, knownEnvFields map[string]uint64, knownEnvValFields map[string]uint64) (uint64, uint64, uint64) {
 	nParams := len(fs.ParamTypes)
 	if nParams == 0 || nParams > 64 {
-		return 0, 0
+		return 0, 0, 0
 	}
 	nLocals := len(body.Locals)
 	localParamMask := make([]uint64, nLocals)
 	localIsEnvPtr := make([]bool, nLocals)
 	var localEnvFieldMask []uint64
+	var localEnvValMask []uint64
 
 	isEnvFunc := len(fs.ParamNames) > 0 && pkg.Str(fs.ParamNames[0]) == ".env"
 	if isEnvFunc {
 		localEnvFieldMask = make([]uint64, nLocals)
+		localEnvValMask = make([]uint64, nLocals)
 	}
 	paramIdx := 0
 	for li, lv := range body.Locals {
@@ -400,43 +428,55 @@ func computeHIRNoEscapeMask(pkg *hir.Package, fs *hir.FuncSummary, body *hir.Fun
 		}
 	}
 	if paramIdx != nParams {
-		return 0, 0
+		return 0, 0, 0
 	}
 
 	isPtrType := func(tid hir.TypeID) bool {
 		return int(tid) < len(pkg.Types) && pkg.Types[tid].Kind == hir.TypePointer
 	}
+	sliceElemHasPointers := func(tid hir.TypeID) bool {
+		if int(tid) >= len(pkg.Types) || tid == 0 {
+			return true
+		}
+		td := pkg.Types[tid]
+		if td.Kind == hir.TypeSlice && int(td.Elem) < len(pkg.Types) && td.Elem != 0 {
+			return pkg.Types[td.Elem].HasPointers
+		}
+		return true
+	}
 
 	escaped := uint64(0)
 	envSelfEscaped := false
-	envFieldsEscaped := uint64(0)
-	var exprMasks func(e *hir.Expr) (uint64, bool, uint64)
-	var exprAddrMasks func(e *hir.Expr) (uint64, bool, uint64)
+	envFieldsEscaped := uint64(0)    // env.field_k itself escaped (address of captured var)
+	envFieldsValEscaped := uint64(0) // env.field_k OR *env.field_k escaped (value of captured var)
+	var exprMasks func(e *hir.Expr) (uint64, bool, uint64, uint64)
+	var exprAddrMasks func(e *hir.Expr) (uint64, bool, uint64, uint64)
 	var markExprEscaped func(e *hir.Expr)
 	var markAddrEscaped func(e *hir.Expr)
 	var scanExpr func(e *hir.Expr)
 
 	// exprAddrMasks computes which param/env-field masks are aliased by taking &e.
-	exprAddrMasks = func(e *hir.Expr) (uint64, bool, uint64) {
+	exprAddrMasks = func(e *hir.Expr) (uint64, bool, uint64, uint64) {
 		if e == nil || e.Kind == hir.ExprInvalid {
-			return 0, false, 0
+			return 0, false, 0, 0
 		}
 		switch e.Kind {
 		case hir.ExprLocal:
 			li := int(e.LocalIdx)
 			if li >= 0 && li < nLocals {
-				var efm uint64
+				var efm, evm uint64
 				if isEnvFunc {
 					efm = localEnvFieldMask[li]
+					evm = localEnvValMask[li]
 				}
-				return localParamMask[li], localIsEnvPtr[li], efm
+				return localParamMask[li], localIsEnvPtr[li], efm, evm
 			}
-			return 0, false, 0
+			return 0, false, 0, 0
 		case hir.ExprDeref:
 			if len(e.Args) > 0 {
 				return exprMasks(&e.Args[0])
 			}
-			return 0, false, 0
+			return 0, false, 0, 0
 		case hir.ExprField:
 			if len(e.Args) > 0 && isPtrType(e.Args[0].Type) {
 				return exprMasks(&e.Args[0])
@@ -447,85 +487,117 @@ func computeHIRNoEscapeMask(pkg *hir.Package, fs *hir.FuncSummary, body *hir.Fun
 				return exprMasks(&e.Args[0])
 			}
 		}
-		var pm, efm uint64
+		var pm, efm, evm uint64
 		var ie bool
 		for i := range e.Args {
-			p, env, ef := exprAddrMasks(&e.Args[i])
+			p, env, ef, ev := exprAddrMasks(&e.Args[i])
 			pm |= p
 			ie = ie || env
 			efm |= ef
+			evm |= ev
 		}
-		return pm, ie, efm
+		return pm, ie, efm, evm
 	}
 
 	// exprMasks computes which param/env-field values could be held by evaluating e.
-	exprMasks = func(e *hir.Expr) (uint64, bool, uint64) {
+	exprMasks = func(e *hir.Expr) (uint64, bool, uint64, uint64) {
 		if e == nil || e.Kind == hir.ExprInvalid {
-			return 0, false, 0
+			return 0, false, 0, 0
 		}
 		switch e.Kind {
 		case hir.ExprLocal:
 			li := int(e.LocalIdx)
 			if li >= 0 && li < nLocals {
-				var efm uint64
+				var efm, evm uint64
 				if isEnvFunc {
 					efm = localEnvFieldMask[li]
+					evm = localEnvValMask[li]
 				}
-				return localParamMask[li], localIsEnvPtr[li], efm
+				return localParamMask[li], localIsEnvPtr[li], efm, evm
 			}
-			return 0, false, 0
+			return 0, false, 0, 0
 		case hir.ExprAddr:
 			if len(e.Args) > 0 {
 				return exprAddrMasks(&e.Args[0])
 			}
-			return 0, false, 0
+			return 0, false, 0, 0
 		case hir.ExprField:
 			if len(e.Args) > 0 && isPtrType(e.Args[0].Type) {
 				if isEnvFunc {
-					_, ie, _ := exprMasks(&e.Args[0])
+					_, ie, _, _ := exprMasks(&e.Args[0])
 					if ie {
 						if e.FieldIdx >= 1 && e.FieldIdx < 64 {
-							return 1, false, uint64(1) << uint(e.FieldIdx)
+							bit := uint64(1) << uint(e.FieldIdx)
+							return 1, false, bit, bit
 						}
-						return 1, false, ^uint64(0)
+						return 1, false, ^uint64(0), ^uint64(0)
 					}
 				}
-				return 0, false, 0
+				return 0, false, 0, 0
 			}
 			if len(e.Args) > 0 {
 				return exprMasks(&e.Args[0])
 			}
-			return 0, false, 0
+			return 0, false, 0, 0
 		case hir.ExprSlice:
 			if len(e.Args) > 0 {
 				return exprMasks(&e.Args[0])
 			}
-			return 0, false, 0
+			return 0, false, 0, 0
+		case hir.ExprAppendSpread, hir.ExprAppend:
+			// append(dst, src...) / append(dst, elems...): dst may be returned directly;
+			// copied scalar elements (e.g. []byte) never retain src's backing array or pointers.
+			if len(e.Args) > 0 {
+				pm, ie, efm, evm := exprMasks(&e.Args[0])
+				if sliceElemHasPointers(e.Type) {
+					for i := 1; i < len(e.Args); i++ {
+						p, env, ef, ev := exprMasks(&e.Args[i])
+						pm |= p
+						ie = ie || env
+						efm |= ef
+						evm |= ev
+					}
+				}
+				return pm, ie, efm, evm
+			}
+			return 0, false, 0, 0
 		case hir.ExprConvert:
 			if len(e.Args) == 1 && int(e.Type) < len(pkg.Types) && int(e.Args[0].Type) < len(pkg.Types) {
 				dstK := pkg.Types[e.Type].Kind
 				srcK := pkg.Types[e.Args[0].Type].Kind
 				if (dstK == hir.TypeString && srcK == hir.TypeSlice) || (dstK == hir.TypeSlice && srcK == hir.TypeString) {
-					return 0, false, 0
+					return 0, false, 0, 0
 				}
 				return exprMasks(&e.Args[0])
 			}
-			return 0, false, 0
-		case hir.ExprDeref, hir.ExprIndex, hir.ExprLen, hir.ExprCap,
+			return 0, false, 0, 0
+		case hir.ExprDeref:
+			if isEnvFunc && len(e.Args) == 1 && e.Args[0].Kind == hir.ExprField && len(e.Args[0].Args) > 0 && isPtrType(e.Args[0].Args[0].Type) {
+				_, ie, _, _ := exprMasks(&e.Args[0].Args[0])
+				if ie {
+					if e.Args[0].FieldIdx >= 1 && e.Args[0].FieldIdx < 64 {
+						return 0, false, 0, uint64(1) << uint(e.Args[0].FieldIdx)
+					}
+					return 0, false, 0, ^uint64(0)
+				}
+			}
+			return 0, false, 0, 0
+		case hir.ExprIndex, hir.ExprLen, hir.ExprCap,
 			hir.ExprBinary, hir.ExprUnary,
 			hir.ExprCall, hir.ExprForeignCall, hir.ExprExtCall, hir.ExprCallClosure,
 			hir.ExprConstInt, hir.ExprConstFloat, hir.ExprConstBool, hir.ExprConstString, hir.ExprConstNil:
-			return 0, false, 0
+			return 0, false, 0, 0
 		default:
-			var pm, efm uint64
+			var pm, efm, evm uint64
 			var ie bool
 			for i := range e.Args {
-				p, env, ef := exprMasks(&e.Args[i])
+				p, env, ef, ev := exprMasks(&e.Args[i])
 				pm |= p
 				ie = ie || env
 				efm |= ef
+				evm |= ev
 			}
-			return pm, ie, efm
+			return pm, ie, efm, evm
 		}
 	}
 
@@ -544,6 +616,7 @@ func computeHIRNoEscapeMask(pkg *hir.Package, fs *hir.FuncSummary, body *hir.Fun
 				}
 				if isEnvFunc {
 					envFieldsEscaped |= localEnvFieldMask[li]
+					envFieldsValEscaped |= localEnvValMask[li]
 				}
 			}
 			return
@@ -584,6 +657,7 @@ func computeHIRNoEscapeMask(pkg *hir.Package, fs *hir.FuncSummary, body *hir.Fun
 				}
 				if isEnvFunc {
 					envFieldsEscaped |= localEnvFieldMask[li]
+					envFieldsValEscaped |= localEnvValMask[li]
 				}
 			}
 			return
@@ -594,13 +668,16 @@ func computeHIRNoEscapeMask(pkg *hir.Package, fs *hir.FuncSummary, body *hir.Fun
 				// coarse bit 0), without escaping the .env struct pointer itself (bit 63) or
 				// any other captured variable in .env!
 				if isEnvFunc {
-					_, ie, _ := exprMasks(&e.Args[0])
+					_, ie, _, _ := exprMasks(&e.Args[0])
 					if ie {
 						escaped |= 1
 						if e.FieldIdx >= 1 && e.FieldIdx < 64 {
-							envFieldsEscaped |= uint64(1) << uint(e.FieldIdx)
+							bit := uint64(1) << uint(e.FieldIdx)
+							envFieldsEscaped |= bit
+							envFieldsValEscaped |= bit
 						} else {
 							envFieldsEscaped = ^uint64(0)
+							envFieldsValEscaped = ^uint64(0)
 						}
 						return
 					}
@@ -608,7 +685,26 @@ func computeHIRNoEscapeMask(pkg *hir.Package, fs *hir.FuncSummary, body *hir.Fun
 				scanExpr(&e.Args[0])
 				return
 			}
-		case hir.ExprDeref, hir.ExprIndex, hir.ExprLen, hir.ExprCap:
+		case hir.ExprDeref:
+			if isEnvFunc && len(e.Args) == 1 && e.Args[0].Kind == hir.ExprField && len(e.Args[0].Args) > 0 && isPtrType(e.Args[0].Args[0].Type) {
+				_, ie, _, _ := exprMasks(&e.Args[0].Args[0])
+				if ie {
+					// Dereferencing *env.field_k and escaping the loaded value escapes the
+					// captured variable's VALUE (envFieldsValEscaped), NOT its stack address
+					// &var (envFieldsEscaped)!
+					if e.Args[0].FieldIdx >= 1 && e.Args[0].FieldIdx < 64 {
+						envFieldsValEscaped |= uint64(1) << uint(e.Args[0].FieldIdx)
+					} else {
+						envFieldsValEscaped = ^uint64(0)
+					}
+					return
+				}
+			}
+			for i := range e.Args {
+				scanExpr(&e.Args[i])
+			}
+			return
+		case hir.ExprIndex, hir.ExprLen, hir.ExprCap:
 			for i := range e.Args {
 				scanExpr(&e.Args[i])
 			}
@@ -732,8 +828,54 @@ func computeHIRNoEscapeMask(pkg *hir.Package, fs *hir.FuncSummary, body *hir.Fun
 				}
 			}
 			return
-		case hir.ExprClosure, hir.ExprMakeIface, hir.ExprComposite,
-			hir.ExprAppend, hir.ExprIfaceCall, hir.ExprPanic:
+		case hir.ExprAppend:
+			// append(dst, elems...) only retains dst (Args[0]); scalar elems contain no pointers.
+			if len(e.Args) > 0 {
+				markExprEscaped(&e.Args[0])
+				elemHasPtrs := sliceElemHasPointers(e.Type)
+				for i := 1; i < len(e.Args); i++ {
+					if elemHasPtrs {
+						markExprEscaped(&e.Args[i])
+					} else {
+						scanExpr(&e.Args[i])
+					}
+				}
+			}
+			return
+		case hir.ExprClosure:
+			// If the closure's .env pointer itself does not escape inside the closure body
+			// (bit 63 of knownMasks[cfSym]), check field-level escape masks:
+			//   - ExprAddr(&p) requires neither &p nor *(&p) to escape (knownEnvValFields)
+			//   - direct value capture requires env.field not to escape (knownEnvFields)
+			var efMask, evMask uint64
+			if knownMasks != nil && knownEnvFields != nil && int(e.FuncRef) < len(pkg.Funcs) {
+				cfSym := pkg.Str(pkg.Funcs[e.FuncRef].Sym)
+				if (knownMasks[cfSym] & (uint64(1) << 63)) != 0 {
+					efMask = knownEnvFields[cfSym]
+					if knownEnvValFields != nil {
+						evMask = knownEnvValFields[cfSym]
+					}
+				}
+			}
+			for i := range e.Args {
+				bit := uint64(1) << uint(i+1)
+				ok := false
+				if i+1 < 64 {
+					if e.Args[i].Kind == hir.ExprAddr {
+						ok = (evMask & bit) != 0
+					} else {
+						ok = (efMask & bit) != 0
+					}
+				}
+				if ok {
+					scanExpr(&e.Args[i])
+				} else {
+					markExprEscaped(&e.Args[i])
+				}
+			}
+			return
+		case hir.ExprMakeIface, hir.ExprComposite,
+			hir.ExprIfaceCall, hir.ExprPanic:
 			for i := range e.Args {
 				markExprEscaped(&e.Args[i])
 			}
@@ -768,7 +910,7 @@ func computeHIRNoEscapeMask(pkg *hir.Package, fs *hir.FuncSummary, body *hir.Fun
 				scanExpr(&st.Expr)
 				li := int(st.LocalIdx)
 				if li >= 0 && li < nLocals {
-					pm, ie, efm := exprMasks(&st.Expr)
+					pm, ie, efm, evm := exprMasks(&st.Expr)
 					if (localParamMask[li] | pm) != localParamMask[li] {
 						localParamMask[li] |= pm
 						aliasChanged = true
@@ -777,9 +919,15 @@ func computeHIRNoEscapeMask(pkg *hir.Package, fs *hir.FuncSummary, body *hir.Fun
 						localIsEnvPtr[li] = true
 						aliasChanged = true
 					}
-					if isEnvFunc && (localEnvFieldMask[li]|efm) != localEnvFieldMask[li] {
-						localEnvFieldMask[li] |= efm
-						aliasChanged = true
+					if isEnvFunc {
+						if (localEnvFieldMask[li] | efm) != localEnvFieldMask[li] {
+							localEnvFieldMask[li] |= efm
+							aliasChanged = true
+						}
+						if (localEnvValMask[li] | evm) != localEnvValMask[li] {
+							localEnvValMask[li] |= evm
+							aliasChanged = true
+						}
 					}
 				}
 			case hir.StmtAssignAddr:
@@ -813,14 +961,15 @@ func computeHIRNoEscapeMask(pkg *hir.Package, fs *hir.FuncSummary, body *hir.Fun
 		allMask = ^uint64(0)
 	}
 	res := allMask &^ escaped
-	var envFieldMask uint64
+	var envFieldMask, envValMask uint64
 	if isEnvFunc && !envSelfEscaped {
 		if nParams < 64 {
 			res |= uint64(1) << 63
 		}
-		envFieldMask = (^uint64(1)) &^ envFieldsEscaped // bits 1..63 that did NOT escape
+		envFieldMask = (^uint64(1)) &^ envFieldsEscaped    // bits 1..63 whose address did NOT escape
+		envValMask = (^uint64(1)) &^ envFieldsValEscaped   // bits 1..63 whose address & value did NOT escape
 	}
-	return res, envFieldMask
+	return res, envFieldMask, envValMask
 }
 
 func isSafeCrossPkgInlineBody(pkg *hir.Package, body *hir.FuncBody) bool {

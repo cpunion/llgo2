@@ -158,6 +158,7 @@ func Encode(unit *backend.Unit) []byte {
 		for _, rt := range d.ResultTypes {
 			writeU32(&w, uint32(rt))
 		}
+		writeU64(&w, d.NoEscapeParamMask)
 		if d.ABI != nil {
 			w.WriteByte(byte(d.ABI.Return.Kind))
 			w.WriteByte(byte(len(d.ABI.Return.CoerceRegs)))
@@ -265,6 +266,12 @@ func writeU32(w *bytes.Buffer, v uint32) {
 func writeI64(w *bytes.Buffer, v int64) {
 	var b [8]byte
 	binary.LittleEndian.PutUint64(b[:], uint64(v))
+	w.Write(b[:])
+}
+
+func writeU64(w *bytes.Buffer, v uint64) {
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], v)
 	w.Write(b[:])
 }
 

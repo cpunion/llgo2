@@ -73,7 +73,7 @@ static inline uint64_t gc_now_ns(void) {
 #endif
 }
 
-static void gc_init_size_classes_locked(void) {
+static LLGO2_COLD_SIZE void gc_init_size_classes_locked(void) {
     if (__builtin_expect(g_gc_tables_inited, 1)) return;
     for (uint32_t c = 0; c < LLGO2_NUM_CLASSES; c++) {
         uint32_t es = k_class_sizes[c];
@@ -303,17 +303,36 @@ static inline llgo2_gc_span* gc_span_of(uintptr_t addr) {
 
 // --- Global Heap State, Span Vector, Large-Span Cache & Per-Thread Cache ---
 
+#define LLGO2_TLAB_NUM_SC   9u  // sc 0..8: 8..128 B noscan, 8..64 B (sc 0..4) scan
+#define LLGO2_TLAB_NUM_BINS (LLGO2_TLAB_NUM_SC * 2u) // 18 bins: bin = sc*2 + is_scan
+
+// Fixed 32-byte inline bump-pointer TLAB bin layout (must match run_inline_tlab_alloc in cshim_session.cpp).
+typedef struct llgo2_tlab_bin {
+    uint8_t*       ptr;      // +0:  next pre-zeroed slot (ptr < end => fast-path hit)
+    uint8_t*       end;      // +8:  end of contiguous pre-allocated run in span
+    uint8_t*       meta_ptr; // +16: &span->scan_bm8[slot] for scan sc 1..4 (NULL otherwise)
+    llgo2_gc_span* span;     // +24: owning span (for STW tail flush)
+} llgo2_tlab_bin;
+
 typedef struct __attribute__((aligned(64))) llgo2_tls_mcache {
-    struct llgo2_tls_mcache* next;
-    _Atomic uint32_t         in_alloc;       // 1 during fast-path bit/wb update (STW checks == 0)
-    uint32_t                 wb_len;         // Buffered pointers in wb_buf
-    _Atomic uint64_t         pending_allocs; // Exact unflushed alloc count
-    _Atomic uint64_t         pending_bytes;  // Exact unflushed alloc bytes
+    struct llgo2_tls_mcache* next;           // +0
+    _Atomic uint32_t         in_alloc;       // +8:  1 during fast-path bit/tlab update (STW checks == 0)
+    uint32_t                 wb_len;         // +12: buffered pointers in wb_buf
+    llgo2_tlab_bin           tlab[LLGO2_TLAB_NUM_BINS]; // +16: inline LLVM IR TLAB fast bins
+    _Atomic uint64_t         pending_allocs; // Exact unflushed alloc count (incl. TLAB batch)
+    _Atomic uint64_t         pending_bytes;  // Exact unflushed alloc bytes (incl. TLAB batch)
     int64_t                  since_flush_bytes;
     llgo2_gc_span*           active[LLGO2_NUM_BINS];
+    llgo2_gc_span*           bin_reserve[LLGO2_NUM_BINS]; // Lock-free per-M reserve spans for sc >= 18
     llgo2_gc_span*           large_cache[LLGO2_MCACHE_LARGE_MAX_PGS + 1u];
     void*                    wb_buf[LLGO2_WB_BUF_CAP];
 } llgo2_tls_mcache;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && UINTPTR_MAX > 0xFFFFFFFFu
+_Static_assert(offsetof(llgo2_tls_mcache, in_alloc) == 8, "llgo2_tls_mcache.in_alloc ABI offset");
+_Static_assert(offsetof(llgo2_tls_mcache, tlab) == 16, "llgo2_tls_mcache.tlab ABI offset");
+_Static_assert(sizeof(llgo2_tlab_bin) == 32, "llgo2_tlab_bin ABI size");
+#endif
 
 typedef struct llgo2_gc_global {
     void*    addr;
@@ -336,7 +355,7 @@ static llgo2_gc_chunk*   g_gc_chunks = NULL;
 static llgo2_gc_chunk*   g_gc_cur_chunk = NULL;
 static size_t            g_gc_next_chunk_size = LLGO2_CHUNK_MIN;
 static llgo2_tls_mcache* g_gc_mcaches = NULL;
-static LLGO2_TLS llgo2_tls_mcache* tls_gc_mcache = NULL;
+#define tls_gc_mcache (*(llgo2_tls_mcache**)&__llgo2_tls_mc)
 
 static int64_t           g_gc_freed_objs = 0;
 static _Atomic int64_t   g_gc_cycles = 0;
@@ -428,7 +447,7 @@ static inline size_t gc_ptr_hash(void* p) {
     return (size_t)x;
 }
 
-static void gc_mprof_ht_rehash_locked(size_t ncap) {
+static LLGO2_COLD_SIZE void gc_mprof_ht_rehash_locked(size_t ncap) {
     llgo2_mprof_ht_entry* nt = (llgo2_mprof_ht_entry*)gc_mmap_alloc_bytes(ncap * sizeof(llgo2_mprof_ht_entry));
     if (!nt) return;
     size_t mask = ncap - 1u;
@@ -449,7 +468,7 @@ static void gc_mprof_ht_rehash_locked(size_t ncap) {
     g_mprof_ht_live = live;
 }
 
-static void gc_mprof_ht_insert(void* obj, uint32_t bucket) {
+static LLGO2_COLD_SIZE void gc_mprof_ht_insert(void* obj, uint32_t bucket) {
     if (!obj || bucket == 0) return;
     llgo2_fast_lock(&g_mprof_ht_mu);
     if (g_mprof_ht_cap == 0) {
@@ -486,7 +505,7 @@ static void gc_mprof_ht_insert(void* obj, uint32_t bucket) {
 }
 
 // Called ONLY during STW (zero allocations, zero locks needed).
-static void gc_mprof_free_stw(void* obj) {
+static LLGO2_COLD_SIZE void gc_mprof_free_stw(void* obj) {
     if (!obj || g_mprof_ht_cap == 0 || g_mprof_ht_live == 0) return;
     size_t mask = g_mprof_ht_cap - 1u;
     size_t idx = gc_ptr_hash(obj) & mask;
@@ -534,14 +553,78 @@ int32_t __llgo2_set_gc_percent(int32_t in) {
     return old;
 }
 
+static inline void gc_mcache_tlab_unused(const llgo2_tls_mcache* mc, uint64_t* out_objs, uint64_t* out_bytes) {
+    uint64_t uobjs = 0, ubytes = 0;
+    for (uint32_t b = 0; b < LLGO2_TLAB_NUM_BINS; b++) {
+        uint8_t* p = __atomic_load_n(&mc->tlab[b].ptr, __ATOMIC_RELAXED);
+        uint8_t* e = __atomic_load_n(&mc->tlab[b].end, __ATOMIC_RELAXED);
+        if (p != NULL && e > p) {
+            size_t rem = (size_t)(e - p);
+            if (rem <= LLGO2_SPAN_SIZE) {
+                size_t es = k_class_sizes[b >> 1];
+                uobjs += (uint64_t)(rem / es);
+                ubytes += (uint64_t)rem;
+            }
+        }
+    }
+    if (out_objs) *out_objs = uobjs;
+    if (out_bytes) *out_bytes = ubytes;
+}
+
 static uint64_t gc_sum_pending_allocs(uint64_t* out_bytes) {
     uint64_t cnt = 0, bytes = 0;
     for (llgo2_tls_mcache* mc = __atomic_load_n(&g_gc_mcaches, __ATOMIC_ACQUIRE); mc != NULL; mc = mc->next) {
-        cnt += atomic_load_explicit(&mc->pending_allocs, memory_order_relaxed);
-        bytes += atomic_load_explicit(&mc->pending_bytes, memory_order_relaxed);
+        uint64_t mc_cnt = atomic_load_explicit(&mc->pending_allocs, memory_order_relaxed);
+        uint64_t mc_bytes = atomic_load_explicit(&mc->pending_bytes, memory_order_relaxed);
+        uint64_t uobjs = 0, ubytes = 0;
+        gc_mcache_tlab_unused(mc, &uobjs, &ubytes);
+        cnt += (mc_cnt > uobjs) ? (mc_cnt - uobjs) : 0;
+        bytes += (mc_bytes > ubytes) ? (mc_bytes - ubytes) : 0;
     }
     if (out_bytes) *out_bytes = bytes;
     return cnt;
+}
+
+// Reclaim all unused inline-TLAB tail slots back to their spans during STW
+// (all mutators are suspended with in_alloc == 0).
+static LLGO2_COLD_SIZE void gc_flush_mcache_tlab_stw(llgo2_tls_mcache* mc) {
+    uint64_t uobjs = 0, ubytes = 0;
+    for (uint32_t b = 0; b < LLGO2_TLAB_NUM_BINS; b++) {
+        uint8_t* p = mc->tlab[b].ptr;
+        uint8_t* e = mc->tlab[b].end;
+        llgo2_gc_span* s = mc->tlab[b].span;
+        if (s != NULL && p != NULL && e > p) {
+            size_t es = s->elem_size;
+            uint32_t unused = (uint32_t)((size_t)(e - p) / es);
+            uint32_t first_slot = (uint32_t)(((uintptr_t)p - s->base) / es);
+            uint32_t w = first_slot >> 6;
+            uint32_t bit0 = first_slot & 63u;
+            if (unused > 0 && w < s->n_words && bit0 + unused <= 64u) {
+                uint64_t mask = (unused == 64u) ? ~0ULL : (((1ULL << unused) - 1ULL) << bit0);
+                s->alloc_bits[w] &= ~mask;
+                s->mark_bits[w] &= ~mask;
+                if (w == s->scan_word) {
+                    s->cur_free_mask |= mask;
+                } else if (w < s->scan_word) {
+                    s->scan_word = (uint16_t)w;
+                    uint64_t valid = (w + 1u == s->n_words) ? s->last_word_mask : ~0ULL;
+                    s->cur_free_mask = (~s->alloc_bits[w]) & valid;
+                }
+            }
+            uobjs += unused;
+            ubytes += (uint64_t)unused * (uint64_t)es;
+        }
+        mc->tlab[b].ptr = NULL;
+        mc->tlab[b].end = NULL;
+        mc->tlab[b].meta_ptr = NULL;
+        mc->tlab[b].span = NULL;
+    }
+    if (uobjs > 0 || ubytes > 0) {
+        uint64_t pc = atomic_load_explicit(&mc->pending_allocs, memory_order_relaxed);
+        uint64_t pb = atomic_load_explicit(&mc->pending_bytes, memory_order_relaxed);
+        atomic_store_explicit(&mc->pending_allocs, pc > uobjs ? (pc - uobjs) : 0, memory_order_relaxed);
+        atomic_store_explicit(&mc->pending_bytes, pb > ubytes ? (pb - ubytes) : 0, memory_order_relaxed);
+    }
 }
 
 uint64_t __llgo2_memstats_live_bytes(void) {
@@ -662,7 +745,7 @@ static void gc_ensure_sigurg_installed(void) {
 
 // --- Span & Chunk Allocation (called under gc_hard_lock) ---
 
-static __attribute__((noinline)) llgo2_tls_mcache* gc_alloc_mcache_slow(void) {
+static LLGO2_COLD_SIZE __attribute__((noinline)) llgo2_tls_mcache* gc_alloc_mcache_slow(void) {
     llgo2_tls_mcache* mc = (llgo2_tls_mcache*)gc_mmap_alloc_bytes(sizeof(llgo2_tls_mcache));
     if (!mc) {
         fprintf(stderr, "fatal error: out of memory allocating GC mcache\n");
@@ -839,8 +922,8 @@ static inline void gc_maybe_trigger_or_pace(int64_t since, int64_t thresh) {
                 memory_order_acq_rel, memory_order_relaxed)) {
             gc_trigger_auto_gc();
         }
-    } else if (since >= thresh + (thresh >> 1)) {
-        // Light pacing when mutators allocate > 1.5x threshold during an active background cycle.
+    } else if (since >= thresh * 2) {
+        // Light pacing when mutators allocate > 2x threshold during an active background cycle.
 #if LLGO2_HAS_PTHREAD
         sched_yield();
 #endif
@@ -848,8 +931,14 @@ static inline void gc_maybe_trigger_or_pace(int64_t since, int64_t thresh) {
 }
 
 static __attribute__((noinline)) void gc_flush_mcache_accounting(llgo2_tls_mcache* mc, bool allow_gc) {
-    uint64_t cnt = atomic_exchange_explicit(&mc->pending_allocs, 0u, memory_order_relaxed);
-    uint64_t bytes = atomic_exchange_explicit(&mc->pending_bytes, 0u, memory_order_relaxed);
+    uint64_t uobjs = 0, ubytes = 0;
+    gc_mcache_tlab_unused(mc, &uobjs, &ubytes);
+    uint64_t pend_cnt = atomic_load_explicit(&mc->pending_allocs, memory_order_relaxed);
+    uint64_t pend_bytes = atomic_load_explicit(&mc->pending_bytes, memory_order_relaxed);
+    uint64_t cnt = (pend_cnt > uobjs) ? (pend_cnt - uobjs) : 0;
+    uint64_t bytes = (pend_bytes > ubytes) ? (pend_bytes - ubytes) : 0;
+    atomic_store_explicit(&mc->pending_allocs, uobjs, memory_order_relaxed);
+    atomic_store_explicit(&mc->pending_bytes, ubytes, memory_order_relaxed);
     mc->since_flush_bytes = 0;
     if (cnt > 0) atomic_fetch_add_explicit(&g_llgo2_total_mallocs, cnt, memory_order_relaxed);
     if (bytes > 0) {
@@ -864,10 +953,42 @@ static __attribute__((noinline)) void gc_flush_mcache_accounting(llgo2_tls_mcach
 
 static __attribute__((noinline)) llgo2_gc_span* gc_refill_bin_slow(llgo2_tls_mcache* mc, uint8_t sc, uint8_t is_scan) {
     uint8_t bin = (uint8_t)(sc * 2u + is_scan);
+    // Lock-free per-M reserve span pop (protected by mc->in_alloc against async STW!).
+#if LLGO2_HAS_PTHREAD
+    if (__builtin_expect(atomic_load_explicit(&g_gc_stw_active, memory_order_relaxed) != 0u, 0)) {
+        while (atomic_load_explicit(&g_gc_stw_active, memory_order_acquire) != 0u) {
+            sched_yield();
+        }
+    }
+#endif
+    atomic_store_explicit(&mc->in_alloc, 1u, memory_order_relaxed);
+    atomic_signal_fence(memory_order_acq_rel);
+    llgo2_gc_span* r = mc->bin_reserve[bin];
+    if (r != NULL) {
+        mc->bin_reserve[bin] = r->bin_next;
+        r->bin_next = NULL;
+        mc->active[bin] = r;
+        atomic_signal_fence(memory_order_release);
+        atomic_store_explicit(&mc->in_alloc, 0u, memory_order_relaxed);
+        return r;
+    }
+    atomic_signal_fence(memory_order_release);
+    atomic_store_explicit(&mc->in_alloc, 0u, memory_order_relaxed);
+
     gc_hard_lock();
     llgo2_gc_span* ns = gc_acquire_span_for_bin_locked(sc, is_scan);
     if (ns) {
         mc->active[bin] = ns;
+        // Batch-acquire extra spans for large small-classes (>= 512 B, where one 8 KiB span
+        // holds only 2..16 objects) under the SAME lock acquisition -> 3x-4x fewer lock trips
+        // while keeping per-M reserve RSS compact!
+        int extra = (sc >= 28u) ? 3 : ((sc >= 18u) ? 2 : 0);
+        for (int k = 0; k < extra; k++) {
+            llgo2_gc_span* rs = gc_acquire_span_for_bin_locked(sc, is_scan);
+            if (!rs) break;
+            rs->bin_next = mc->bin_reserve[bin];
+            mc->bin_reserve[bin] = rs;
+        }
     }
     gc_hard_unlock();
     if (!ns) {
@@ -877,7 +998,7 @@ static __attribute__((noinline)) llgo2_gc_span* gc_refill_bin_slow(llgo2_tls_mca
     return ns;
 }
 
-static __attribute__((noinline)) void* gc_alloc_large_slow(int64_t size, int64_t ptrdata, uint64_t bitmap, uint8_t is_scan, bool zero_mem) {
+static LLGO2_COLD_SIZE __attribute__((noinline)) void* gc_alloc_large_slow(int64_t size, int64_t ptrdata, uint64_t bitmap, uint8_t is_scan, bool zero_mem) {
     size_t npages = ((size_t)size + LLGO2_SPAN_SIZE - 1u) >> LLGO2_SPAN_SHIFT;
     size_t map_bytes = npages << LLGO2_SPAN_SHIFT;
 
@@ -957,10 +1078,13 @@ static __attribute__((noinline)) void* gc_alloc_large_slow(int64_t size, int64_t
                 s->large_marked = atomic_load_explicit(&g_gc_alloc_black, memory_order_acquire) ? 1u : 0u;
                 gc_spans_push_locked(s);
                 gc_radix_register_span_locked(s);
-                // Batch-refill up to 3 spans into per-M cache under the same lock acquisition!
+                // Batch-refill up to 4 spans (capped at 256 KiB) into per-M cache under the same lock!
                 if (npages <= LLGO2_MCACHE_LARGE_MAX_PGS) {
                     llgo2_tls_mcache* mc = tls_gc_mcache;
-                    for (int k = 0; mc != NULL && k < 3 && g_gc_large_cache[npages] != NULL; k++) {
+                    int max_batch = (int)((256u * 1024u) / map_bytes);
+                    if (max_batch < 3) max_batch = 3;
+                    if (max_batch > 4) max_batch = 4;
+                    for (int k = 0; mc != NULL && k < max_batch && g_gc_large_cache[npages] != NULL; k++) {
                         llgo2_gc_span* bs = g_gc_large_cache[npages];
                         g_gc_large_cache[npages] = bs->all_next;
                         g_gc_large_cache_bytes -= map_bytes;
@@ -1229,6 +1353,132 @@ void* __llgo2_alloc_gc_noscan_raw(int64_t size) {
         atomic_signal_fence(memory_order_release);
         atomic_store_explicit(&mc->in_alloc, 0u, memory_order_relaxed);
         (void)gc_refill_bin_slow(mc, sc, 0);
+    }
+}
+
+// Slow-path refill for inline LLVM IR TLAB bump-pointer allocator (`run_inline_tlab_alloc`).
+// Pre-commits a contiguous zeroed run of slots from mc->active[bin] into mc->tlab[bin]
+// when concurrent mark and heap profiling are inactive, returning the first slot directly.
+void* __llgo2_alloc_tlab_slow(int64_t size, int64_t ptrdata, uint64_t bitmap) {
+    if (__builtin_expect(size <= 0, 0)) {
+        return size == 0 ? &__llgo2_zerobase : __llgo2_alloc_gc(size, ptrdata, bitmap);
+    }
+    if (ptrdata > size) ptrdata = size;
+    uint8_t is_scan = (ptrdata > 0 && (ptrdata > 64 * (int64_t)sizeof(void*) || bitmap != 0ULL)) ? 1u : 0u;
+
+    // During concurrent mark (alloc-black) or active heap profiling, keep TLAB empty
+    // and delegate to __llgo2_alloc_gc for exact black-allocation / mprof sampling.
+    int64_t* rate_ptr = g_mprof_rate_ptr;
+    bool mprof_on = (rate_ptr != NULL && __atomic_load_n(rate_ptr, __ATOMIC_RELAXED) > 0);
+    if (__builtin_expect(atomic_load_explicit(&g_gc_alloc_black, memory_order_relaxed) != 0u ||
+                         mprof_on ||
+                         (size_t)size > 128u ||
+                         (is_scan && (size_t)size > 64u), 0)) {
+        return __llgo2_alloc_gc(size, ptrdata, bitmap);
+    }
+
+    llgo2_tls_mcache* mc = gc_get_mcache();
+    if (__builtin_expect(mc->since_flush_bytes >= (int64_t)LLGO2_BATCH_BYTES, 0)) {
+        gc_flush_mcache_accounting(mc, true);
+        if (__builtin_expect(atomic_load_explicit(&g_gc_alloc_black, memory_order_relaxed) != 0u, 0)) {
+            return __llgo2_alloc_gc(size, ptrdata, bitmap);
+        }
+    }
+
+    uint8_t sc = gc_size_to_class((size_t)size);
+    uint8_t bin = (uint8_t)(sc * 2u + is_scan);
+
+    for (;;) {
+#if LLGO2_HAS_PTHREAD
+        if (__builtin_expect(atomic_load_explicit(&g_gc_stw_active, memory_order_relaxed) != 0u, 0)) {
+            while (atomic_load_explicit(&g_gc_stw_active, memory_order_acquire) != 0u) {
+                sched_yield();
+            }
+            if (atomic_load_explicit(&g_gc_alloc_black, memory_order_relaxed) != 0u) {
+                return __llgo2_alloc_gc(size, ptrdata, bitmap);
+            }
+        }
+#endif
+        atomic_store_explicit(&mc->in_alloc, 1u, memory_order_relaxed);
+        atomic_signal_fence(memory_order_acq_rel);
+        if (__builtin_expect(atomic_load_explicit(&g_gc_alloc_black, memory_order_relaxed) != 0u, 0)) {
+            atomic_signal_fence(memory_order_release);
+            atomic_store_explicit(&mc->in_alloc, 0u, memory_order_relaxed);
+            return __llgo2_alloc_gc(size, ptrdata, bitmap);
+        }
+        llgo2_gc_span* s = mc->active[bin];
+        if (__builtin_expect(s != NULL, 1)) {
+            uint64_t fm = s->cur_free_mask;
+            if (__builtin_expect(fm == 0ULL, 0)) {
+                uint16_t w = s->scan_word + 1u;
+                while (w < s->n_words) {
+                    uint64_t valid = (w + 1u == s->n_words) ? s->last_word_mask : ~0ULL;
+                    uint64_t cand = (~s->alloc_bits[w]) & valid;
+                    if (cand != 0ULL) {
+                        s->scan_word = w;
+                        fm = cand;
+                        break;
+                    }
+                    w++;
+                }
+            }
+            if (__builtin_expect(fm != 0ULL, 1)) {
+                int bit0 = __builtin_ctzll(fm);
+                uint64_t shifted = fm >> bit0;
+                uint64_t inv = ~shifted;
+                int run = (inv == 0ULL) ? (64 - bit0) : __builtin_ctzll(inv);
+                if (run > 64 - bit0) run = 64 - bit0;
+                size_t es = s->elem_size;
+                int max_run = (int)(2048u / es);
+                if (max_run < 1) max_run = 1;
+                if (max_run > 64) max_run = 64;
+                if (run > max_run) run = max_run;
+
+                uint64_t run_mask = (run == 64) ? ~0ULL : (((1ULL << run) - 1ULL) << bit0);
+                s->cur_free_mask = fm & ~run_mask;
+                uint16_t w = s->scan_word;
+                uint32_t slot0 = (uint32_t)w * 64u + (uint32_t)bit0;
+                uint8_t* base_p = (uint8_t*)(s->base + (uintptr_t)slot0 * es);
+                size_t run_bytes = (size_t)run * es;
+                if (s->was_swept != 0) {
+                    memset(base_p, 0, run_bytes);
+                }
+                if (is_scan && s->scan_bm8) {
+                    memset(&s->scan_bm8[slot0], 0, (size_t)run);
+                    gc_record_scan_meta(s, slot0, ptrdata, bitmap);
+                }
+                // Publish alloc_bits AFTER zeroing memory & clearing scan_bm8!
+                s->alloc_bits[w] |= run_mask;
+
+                if (run > 1) {
+                    mc->tlab[bin].ptr = base_p + es;
+                    mc->tlab[bin].end = base_p + run_bytes;
+                    mc->tlab[bin].meta_ptr = (is_scan && s->scan_bm8) ? (&s->scan_bm8[slot0 + 1u]) : NULL;
+                    mc->tlab[bin].span = s;
+                } else {
+                    mc->tlab[bin].ptr = NULL;
+                    mc->tlab[bin].end = NULL;
+                    mc->tlab[bin].meta_ptr = NULL;
+                    mc->tlab[bin].span = NULL;
+                }
+                atomic_store_explicit(&mc->pending_allocs,
+                    atomic_load_explicit(&mc->pending_allocs, memory_order_relaxed) + (uint64_t)run,
+                    memory_order_relaxed);
+                atomic_store_explicit(&mc->pending_bytes,
+                    atomic_load_explicit(&mc->pending_bytes, memory_order_relaxed) + (uint64_t)run_bytes,
+                    memory_order_relaxed);
+                mc->since_flush_bytes += (int64_t)run_bytes;
+
+                atomic_signal_fence(memory_order_release);
+                atomic_store_explicit(&mc->in_alloc, 0u, memory_order_relaxed);
+                return (void*)base_p;
+            }
+            s->in_mcache = 0;
+            mc->active[bin] = NULL;
+        }
+        atomic_signal_fence(memory_order_release);
+        atomic_store_explicit(&mc->in_alloc, 0u, memory_order_relaxed);
+        (void)gc_refill_bin_slow(mc, sc, is_scan);
     }
 }
 
@@ -1814,7 +2064,7 @@ static void* gc_worker_thread_main(void* arg) {
     return NULL;
 }
 
-static void gc_ensure_workers_started(void) {
+static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_ensure_workers_started(void) {
     if (__builtin_expect(g_gc_workers_inited, 1)) return;
     pthread_mutex_lock(&g_gc_pool_mu);
     if (!g_gc_workers_inited) {
@@ -1902,7 +2152,7 @@ static pthread_mutex_t g_gc_bg_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_gc_bg_cv = PTHREAD_COND_INITIALIZER;
 static bool            g_gc_bg_started = false;
 static bool            g_gc_bg_requested = false;
-static void gc_collect_cycle(bool concurrent, bool caller_is_mutator, const volatile uintptr_t* caller_regs, uintptr_t caller_sp);
+static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool concurrent, bool caller_is_mutator, const volatile uintptr_t* caller_regs, uintptr_t caller_sp);
 
 static void* gc_bg_thread_main(void* arg) {
     (void)arg;
@@ -2319,7 +2569,7 @@ typedef struct {
 #endif
 } gc_stw_state;
 
-static void gc_stw_enter(gc_stw_state* st) {
+static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_stw_enter(gc_stw_state* st) {
     memset(st, 0, sizeof(*st));
     // Strict lock order: g_gc_mu -> g_sched_mu -> g_cleanup_mu -> g_coro_pool_mu -> g_m_states_spin.
     extern void __llgo2_coro_pool_lock(void);
@@ -2423,7 +2673,7 @@ static void gc_stw_enter(gc_stw_state* st) {
 #endif
 }
 
-static uint64_t gc_stw_leave_keep_hard_lock(gc_stw_state* st, bool rebuild_fin_ht) {
+static LLGO2_COLD_SIZE __attribute__((noinline)) uint64_t gc_stw_leave_keep_hard_lock(gc_stw_state* st, bool rebuild_fin_ht) {
     extern void __llgo2_coro_pool_unlock(void);
 #if defined(__APPLE__) && LLGO2_HAS_PTHREAD
     for (int32_t k = 0; k < st->n_susp; k++) thread_resume(st->suspended[k]);
@@ -2454,7 +2704,7 @@ static uint64_t gc_stw_leave_keep_hard_lock(gc_stw_state* st, bool rebuild_fin_h
     return elapsed;
 }
 
-static void gc_scan_all_roots_stw(gc_mark_ctx* mc, const gc_stw_state* st,
+static __attribute__((noinline)) void gc_scan_all_roots_stw(gc_mark_ctx* mc, const gc_stw_state* st,
                                   bool caller_is_mutator, const volatile uintptr_t* caller_regs, uintptr_t caller_sp) {
     // 1. Exact global pointer roots.
     for (int64_t i = 0; i < g_gc_num_globals; i++) {
@@ -2575,7 +2825,7 @@ static void gc_scan_all_roots_stw(gc_mark_ctx* mc, const gc_stw_state* st,
 
 // --- Full GC Cycle: Concurrent Tri-Color (Auto) or Synchronous Parallel (runtime.GC) ---
 
-static void gc_collect_cycle(bool concurrent, bool caller_is_mutator, const volatile uintptr_t* caller_regs, uintptr_t caller_sp) {
+static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool concurrent, bool caller_is_mutator, const volatile uintptr_t* caller_regs, uintptr_t caller_sp) {
 #if LLGO2_HAS_PTHREAD
     pthread_mutex_lock(&g_gc_cycle_mu);
     // Lazily spawn parallel mark/sweep helpers once heap grows past 512 KiB (64 spans).
@@ -2597,6 +2847,7 @@ static void gc_collect_cycle(bool concurrent, bool caller_is_mutator, const vola
         // ======================= STW 1: Mark Setup & Root Scan =======================
         gc_stw_enter(&stw);
         for (llgo2_tls_mcache* mc = g_gc_mcaches; mc != NULL; mc = mc->next) {
+            gc_flush_mcache_tlab_stw(mc);
             uint64_t cnt = atomic_exchange_explicit(&mc->pending_allocs, 0u, memory_order_relaxed);
             uint64_t bytes = atomic_exchange_explicit(&mc->pending_bytes, 0u, memory_order_relaxed);
             mc->since_flush_bytes = 0;
@@ -2635,6 +2886,7 @@ static void gc_collect_cycle(bool concurrent, bool caller_is_mutator, const vola
 
     gc_mark_ctx root_mc = { NULL, NULL, min_a, max_a, false };
     for (llgo2_tls_mcache* mc = g_gc_mcaches; mc != NULL; mc = mc->next) {
+        gc_flush_mcache_tlab_stw(mc);
         uint64_t cnt = atomic_exchange_explicit(&mc->pending_allocs, 0u, memory_order_relaxed);
         uint64_t bytes = atomic_exchange_explicit(&mc->pending_bytes, 0u, memory_order_relaxed);
         mc->since_flush_bytes = 0;
@@ -2652,6 +2904,14 @@ static void gc_collect_cycle(bool concurrent, bool caller_is_mutator, const vola
             if (mc->active[b]) {
                 mc->active[b]->in_mcache = 0;
                 mc->active[b] = NULL;
+            }
+            llgo2_gc_span* rs = mc->bin_reserve[b];
+            mc->bin_reserve[b] = NULL;
+            while (rs) {
+                llgo2_gc_span* nxt = rs->bin_next;
+                rs->bin_next = NULL;
+                rs->in_mcache = 0;
+                rs = nxt;
             }
         }
         for (uint32_t p = 0; p <= LLGO2_MCACHE_LARGE_MAX_PGS; p++) {

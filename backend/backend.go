@@ -42,6 +42,7 @@ type FuncDecl struct {
 	WasmImportModule    string // //go:wasmimport <module> <name>
 	WasmImportName      string // //go:wasmimport <module> <name>
 	WasmExportName      string // //go:wasmexport <name>
+	NoEscapeParamMask   uint64 // Bitmask of pointer params proven not to escape provenance (bit 63 = .env self)
 }
 
 // GlobalDecl describes a package-level or imported global variable.

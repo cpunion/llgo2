@@ -161,6 +161,16 @@ int llgo2_run_thinlto(const char* triple,
         return true;
     };
 
+    // M27: Run post-inline LLVM IR Heap-to-Stack promotion, inline TLAB fast-path
+    // allocation, and interpreter switch-latch threading after cross-module ThinLTO.
+    conf.PreCodeGenModuleHook = [](unsigned, const llvm::Module& CM) -> bool {
+        auto& M = const_cast<llvm::Module&>(CM);
+        llgo2::run_post_inline_heap_to_stack(M);
+        llgo2::run_inline_tlab_alloc(M);
+        llgo2::run_interpreter_switch_threading(M);
+        return true;
+    };
+
     std::mutex diagMu;
     std::string diagErr;
     conf.DiagHandler = [&](const llvm::DiagnosticInfo& di) {

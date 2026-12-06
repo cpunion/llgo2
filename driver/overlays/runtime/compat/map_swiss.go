@@ -194,6 +194,18 @@ func llgo2MapIterInit(t *abiMapType, m *maps.Map) *maps.Iter {
 	return it
 }
 
+func llgo2MapIterInitInPlace(t *abiMapType, m *maps.Map, buf unsafe.Pointer) *maps.Iter {
+	if buf != nil && unsafe.Sizeof(maps.Iter{}) <= 192 {
+		it := (*maps.Iter)(buf)
+		*it = maps.Iter{}
+		it.Init(t, m)
+		return it
+	}
+	it := new(maps.Iter)
+	it.Init(t, m)
+	return it
+}
+
 func llgo2MapIterNext(it *maps.Iter) (unsafe.Pointer, unsafe.Pointer) {
 	if it == nil {
 		return nil, nil
