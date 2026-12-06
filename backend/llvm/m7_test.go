@@ -204,7 +204,7 @@ Done:
 
 // TestM7RealGOROOTPlan9AssemblyBytealg compiles the REAL GOROOT internal/bytealg
 // and internal/cpu packages INCLUDING their real architecture Plan 9 assembly (.s)
-// files via pure-Go internal/plan9asm + in-memory LLVM 22 llgo2_compile_ll (zero
+// files via pure-Go github.com/cpunion/p9ir + in-memory LLVM 22 llgo2_compile_ll (zero
 // stdlib fallback, zero xgo-dev/llvm!) and verifies runtime output byte-for-byte.
 func TestM7RealGOROOTPlan9AssemblyBytealg(t *testing.T) {
 	src := `package main

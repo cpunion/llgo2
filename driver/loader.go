@@ -17,7 +17,6 @@ import (
 	"github.com/xgo-dev/llgo2/driver/exportcache"
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/internal/gofront/syntax"
-	"github.com/xgo-dev/llgo2/internal/plan9asm"
 	"github.com/xgo-dev/llgo2/target"
 )
 
@@ -332,7 +331,7 @@ func NewLoader(mod *ModuleInfo, goroot string, spec *target.Spec, overlay map[st
 	tags["llgo2"] = true
 	// ADR-04: Use real Plan 9 assembly (.s) on supported native architectures
 	// (amd64/arm64/386/arm) instead of purego/math_big_pure_go scalar fallbacks.
-	if spec.Embedded || !plan9asm.ArchSupported(spec.GOARCH) || spec.GOARCH == "wasm" {
+	if spec.Embedded || !plan9AsmArchSupported(spec.GOARCH) || spec.GOARCH == "wasm" {
 		tags["purego"] = true
 		tags["math_big_pure_go"] = true
 	}
@@ -769,7 +768,7 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 				continue
 			}
 			goNames = append(goNames, name)
-		} else if strings.HasSuffix(name, ".s") && plan9asm.ArchSupported(l.Target.GOARCH) {
+		} else if strings.HasSuffix(name, ".s") && plan9AsmArchSupported(l.Target.GOARCH) {
 			if strings.HasSuffix(name, "_test.s") {
 				continue
 			}

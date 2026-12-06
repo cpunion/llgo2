@@ -25,7 +25,6 @@ import (
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/internal/gofront/syntax"
 	"github.com/xgo-dev/llgo2/internal/gofront/types2"
-	"github.com/xgo-dev/llgo2/internal/plan9asm"
 	"github.com/xgo-dev/llgo2/target"
 )
 
@@ -981,7 +980,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			opts := req.Opts
 			opts.EmitObject = true
 			for aIdx, af := range pf.AsmFiles {
-				irText, err := plan9asm.TranslatePackageAsm(pkgPath, cp, pkgSnap, pf.Sources, af.Name, []byte(af.Src))
+				irText, err := translatePackageAsm(pkgPath, cp, pkgSnap, pf.Sources, af.Name, []byte(af.Src))
 				if err != nil {
 					return nil, fmt.Errorf("package %s: %w", pf.ImportPath, err)
 				}

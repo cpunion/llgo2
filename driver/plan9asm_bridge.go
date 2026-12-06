@@ -1,4 +1,4 @@
-package plan9asm
+package driver
 
 import (
 	"bytes"
@@ -8,15 +8,16 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/cpunion/p9ir"
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/internal/gofront/types2"
 	"github.com/xgo-dev/llgo2/layout"
 	"github.com/xgo-dev/llgo2/target"
 )
 
-// ArchSupported reports whether internal/plan9asm supports translating Plan 9
+// plan9AsmArchSupported reports whether p9ir supports translating Plan 9
 // assembly (.s) files for the given GOARCH.
-func ArchSupported(goarch string) bool {
+func plan9AsmArchSupported(goarch string) bool {
 	switch goarch {
 	case "amd64", "386", "arm", "arm64", "wasm":
 		return true
@@ -25,13 +26,13 @@ func ArchSupported(goarch string) bool {
 	}
 }
 
-// TranslatePackageAsm binds a Go package's types2 declarations and layout to a
+// translatePackageAsm binds a Go package's types2 declarations and layout to a
 // Plan 9 assembly (.s) file and translates it directly into portable LLVM IR
-// text (.ll) with zero external dependencies and zero CGo.
+// text (.ll) via pure-Go github.com/cpunion/p9ir (zero CGo, zero LLVM C++).
 //
 // If the file contains no TEXT, DATA, or GLOBL directives (e.g. a pure comment
-// or guard stub), TranslatePackageAsm returns ("", nil).
-func TranslatePackageAsm(
+// or guard stub), translatePackageAsm returns ("", nil).
+func translatePackageAsm(
 	pkgPath string,
 	cp *frontend.CheckedPackage,
 	depPkgs map[string]*types2.Package,
@@ -40,18 +41,18 @@ func TranslatePackageAsm(
 	src []byte,
 ) (string, error) {
 	if cp == nil || cp.Pkg == nil || cp.Pkg.Scope() == nil {
-		return "", fmt.Errorf("plan9asm: %s: missing checked package", pkgPath)
+		return "", fmt.Errorf("p9ir: %s: missing checked package", pkgPath)
 	}
 	if pkgPath == "" {
 		pkgPath = cp.Pkg.Path()
 	}
 	spec := cp.Target
 	if spec == nil {
-		return "", fmt.Errorf("plan9asm: %s: missing target spec", pkgPath)
+		return "", fmt.Errorf("p9ir: %s: missing target spec", pkgPath)
 	}
 	arch, err := llgo2ArchFor(spec.GOARCH)
 	if err != nil {
-		return "", fmt.Errorf("plan9asm: %s: %w", pkgPath, err)
+		return "", fmt.Errorf("p9ir: %s: %w", pkgPath, err)
 	}
 
 	if spec.GOARCH == "amd64" {
@@ -65,14 +66,14 @@ func TranslatePackageAsm(
 		src = expandTypes2AsmHeader(src, cp.Pkg, cp.Layout)
 	}
 
-	file, err := Parse(arch, string(src))
+	file, err := p9ir.Parse(arch, string(src))
 	if err != nil {
 		// Go stdlib includes empty/comment-only .s marker files (e.g. internal/cpu/cpu.s)
 		// solely to allow //go:linkname without -complete. Skip those cleanly.
 		if strings.Contains(err.Error(), "no TEXT directive found") {
 			return "", nil
 		}
-		return "", fmt.Errorf("plan9asm: %s: parse %s: %w", pkgPath, sfile, err)
+		return "", fmt.Errorf("p9ir: %s: parse %s: %w", pkgPath, sfile, err)
 	}
 	if len(file.Funcs) == 0 && len(file.Data) == 0 && len(file.Globl) == 0 {
 		return "", nil
@@ -83,7 +84,7 @@ func TranslatePackageAsm(
 	// Extract single-instruction Darwin/Unix libc JMP trampolines (e.g. zsyscall_darwin_arm64.s)
 	// into naked tail-jump wrappers so all argument registers & vararg stack slots stay intact.
 	var trampIR strings.Builder
-	keep := make([]Func, 0, len(file.Funcs))
+	keep := make([]p9ir.Func, 0, len(file.Funcs))
 	for _, fn := range file.Funcs {
 		resolved := resolve(llgo2TextSymForResolution(fn.Sym))
 		if !shouldKeepLLGo2Func(pkgPath, spec.GOOS, spec.GOARCH, resolved) {
@@ -105,7 +106,7 @@ func TranslatePackageAsm(
 
 	linknames := collectLinknames(cp, goSources)
 	manual := extraLLGo2AsmSigs(pkgPath, spec.GOARCH)
-	manualSig := func(resolved string) (FuncSig, bool) {
+	manualSig := func(resolved string) (p9ir.FuncSig, bool) {
 		fs, ok := manual[resolved]
 		if ok && fs.Name == "" {
 			fs.Name = resolved
@@ -117,17 +118,17 @@ func TranslatePackageAsm(
 
 	sigs, err := buildTypes2SigsForAsmFile(pkgPath, cp, file, resolve, spec, linknames, manualSig)
 	if err != nil {
-		return "", fmt.Errorf("plan9asm: %s: sigs %s: %w", pkgPath, sfile, err)
+		return "", fmt.Errorf("p9ir: %s: sigs %s: %w", pkgPath, sfile, err)
 	}
 
-	ir, err := Translate(file, Options{
+	ir, err := p9ir.Translate(file, p9ir.Options{
 		TargetTriple: spec.Triple,
 		ResolveSym:   resolve,
 		Sigs:         sigs,
 		Goarch:       spec.GOARCH,
 	})
 	if err != nil {
-		return "", fmt.Errorf("plan9asm: %s: translate %s: %w", pkgPath, sfile, err)
+		return "", fmt.Errorf("p9ir: %s: translate %s: %w", pkgPath, sfile, err)
 	}
 	if trampIR.Len() > 0 {
 		ir += "\n" + trampIR.String()
@@ -151,16 +152,16 @@ func llgo2TextSymForResolution(sym string) string {
 	return llgo2ABISuffixRe.ReplaceAllString(sym, "")
 }
 
-func llgo2ArchFor(goarch string) (Arch, error) {
+func llgo2ArchFor(goarch string) (p9ir.Arch, error) {
 	switch goarch {
 	case "amd64", "386":
-		return ArchAMD64, nil
+		return p9ir.ArchAMD64, nil
 	case "arm":
-		return ArchARM, nil
+		return p9ir.ArchARM, nil
 	case "arm64":
-		return ArchARM64, nil
+		return p9ir.ArchARM64, nil
 	case "wasm":
-		return ArchWASM, nil
+		return p9ir.ArchWASM, nil
 	default:
 		return "", fmt.Errorf("unsupported arch %q", goarch)
 	}
@@ -187,11 +188,11 @@ func collectCgoImportDynamic(goSources []frontend.SourceFile) map[string]string 
 	return m
 }
 
-func isLibcJmpTrampoline(fn Func, cgoImports map[string]string) (string, bool) {
+func isLibcJmpTrampoline(fn p9ir.Func, cgoImports map[string]string) (string, bool) {
 	// Parser includes the leading OpTEXT directive in fn.Instrs.
-	var body []Instr
+	var body []p9ir.Instr
 	for _, ins := range fn.Instrs {
-		if ins.Op == OpTEXT || ins.Op == OpLABEL {
+		if ins.Op == p9ir.OpTEXT || ins.Op == p9ir.OpLABEL {
 			continue
 		}
 		body = append(body, ins)
@@ -203,7 +204,7 @@ func isLibcJmpTrampoline(fn Func, cgoImports map[string]string) (string, bool) {
 	if ins.Op != "JMP" && ins.Op != "B" {
 		return "", false
 	}
-	if len(ins.Args) != 1 || ins.Args[0].Kind != OpSym {
+	if len(ins.Args) != 1 || ins.Args[0].Kind != p9ir.OpSym {
 		return "", false
 	}
 	sym := strings.TrimSuffix(llgo2StripABISuffix(ins.Args[0].Sym), "(SB)")
@@ -263,60 +264,60 @@ func shouldKeepLLGo2Func(pkgPath, goos, goarch, resolved string) bool {
 	return true
 }
 
-func extraLLGo2AsmSigs(pkgPath, goarch string) map[string]FuncSig {
-	manual := map[string]FuncSig{
+func extraLLGo2AsmSigs(pkgPath, goarch string) map[string]p9ir.FuncSig {
+	manual := map[string]p9ir.FuncSig{
 		"runtime.memmove": {
 			Name: "__llgo2_memmove",
-			Args: []LLVMType{Ptr, Ptr, I64},
-			Ret:  Void,
+			Args: []p9ir.LLVMType{p9ir.Ptr, p9ir.Ptr, p9ir.I64},
+			Ret:  p9ir.Void,
 		},
 	}
 	if pkgPath == "internal/bytealg" {
 		switch goarch {
 		case "386":
-			manual["internal/bytealg.cmpbody"] = FuncSig{
-				Args:    []LLVMType{Ptr, I32, Ptr, I32, Ptr},
-				Ret:     Void,
-				ArgRegs: []Reg{SI, BX, DI, DX, AX},
+			manual["internal/bytealg.cmpbody"] = p9ir.FuncSig{
+				Args:    []p9ir.LLVMType{p9ir.Ptr, p9ir.I32, p9ir.Ptr, p9ir.I32, p9ir.Ptr},
+				Ret:     p9ir.Void,
+				ArgRegs: []p9ir.Reg{p9ir.SI, p9ir.BX, p9ir.DI, p9ir.DX, p9ir.AX},
 			}
-			manual["internal/bytealg.memeqbody"] = FuncSig{
-				Args:    []LLVMType{Ptr, Ptr, I32, Ptr},
-				Ret:     Void,
-				ArgRegs: []Reg{SI, DI, BX, AX},
+			manual["internal/bytealg.memeqbody"] = p9ir.FuncSig{
+				Args:    []p9ir.LLVMType{p9ir.Ptr, p9ir.Ptr, p9ir.I32, p9ir.Ptr},
+				Ret:     p9ir.Void,
+				ArgRegs: []p9ir.Reg{p9ir.SI, p9ir.DI, p9ir.BX, p9ir.AX},
 			}
 		case "arm":
-			manual["internal/bytealg.cmpbody"] = FuncSig{
-				Args:    []LLVMType{Ptr, I32, Ptr, I32, Ptr},
-				Ret:     Void,
-				ArgRegs: []Reg{"R2", "R0", "R3", "R1", "R7"},
+			manual["internal/bytealg.cmpbody"] = p9ir.FuncSig{
+				Args:    []p9ir.LLVMType{p9ir.Ptr, p9ir.I32, p9ir.Ptr, p9ir.I32, p9ir.Ptr},
+				Ret:     p9ir.Void,
+				ArgRegs: []p9ir.Reg{"R2", "R0", "R3", "R1", "R7"},
 			}
-			manual["internal/bytealg.memeqbody"] = FuncSig{
-				Args:    []LLVMType{Ptr, Ptr, I32, Ptr},
-				Ret:     Void,
-				ArgRegs: []Reg{"R0", "R2", "R1", "R7"},
+			manual["internal/bytealg.memeqbody"] = p9ir.FuncSig{
+				Args:    []p9ir.LLVMType{p9ir.Ptr, p9ir.Ptr, p9ir.I32, p9ir.Ptr},
+				Ret:     p9ir.Void,
+				ArgRegs: []p9ir.Reg{"R0", "R2", "R1", "R7"},
 			}
-			manual["internal/bytealg.countbytebody"] = FuncSig{
-				Args:    []LLVMType{Ptr, I32, LLVMType("i8"), Ptr},
-				Ret:     Void,
-				ArgRegs: []Reg{"R0", "R1", "R2", "R7"},
+			manual["internal/bytealg.countbytebody"] = p9ir.FuncSig{
+				Args:    []p9ir.LLVMType{p9ir.Ptr, p9ir.I32, p9ir.LLVMType("i8"), p9ir.Ptr},
+				Ret:     p9ir.Void,
+				ArgRegs: []p9ir.Reg{"R0", "R1", "R2", "R7"},
 			}
-			manual["internal/bytealg.indexbytebody"] = FuncSig{
-				Args:    []LLVMType{Ptr, I32, LLVMType("i8"), Ptr},
-				Ret:     Void,
-				ArgRegs: []Reg{"R0", "R1", "R2", "R5"},
+			manual["internal/bytealg.indexbytebody"] = p9ir.FuncSig{
+				Args:    []p9ir.LLVMType{p9ir.Ptr, p9ir.I32, p9ir.LLVMType("i8"), p9ir.Ptr},
+				Ret:     p9ir.Void,
+				ArgRegs: []p9ir.Reg{"R0", "R1", "R2", "R5"},
 			}
 		case "arm64":
-			manual["internal/bytealg.cmpbody"] = FuncSig{Args: []LLVMType{Ptr, I64, Ptr, I64}, Ret: I64}
-			manual["internal/bytealg.memeqbody"] = FuncSig{Args: []LLVMType{Ptr, Ptr, I64}, Ret: I1}
-			manual["internal/bytealg.countbytebody"] = FuncSig{Args: []LLVMType{Ptr, I64, LLVMType("i8"), Ptr}, Ret: Void, ArgRegs: []Reg{"R0", "R2", "R1", "R8"}}
-			manual["internal/bytealg.indexbody"] = FuncSig{Args: []LLVMType{Ptr, I64, Ptr, I64, Ptr}, Ret: Void, ArgRegs: []Reg{"R0", "R1", "R2", "R3", "R9"}}
-			manual["internal/bytealg.indexbytebody"] = FuncSig{Args: []LLVMType{Ptr, LLVMType("i8"), I64, Ptr}, Ret: Void, ArgRegs: []Reg{"R0", "R1", "R2", "R8"}}
+			manual["internal/bytealg.cmpbody"] = p9ir.FuncSig{Args: []p9ir.LLVMType{p9ir.Ptr, p9ir.I64, p9ir.Ptr, p9ir.I64}, Ret: p9ir.I64}
+			manual["internal/bytealg.memeqbody"] = p9ir.FuncSig{Args: []p9ir.LLVMType{p9ir.Ptr, p9ir.Ptr, p9ir.I64}, Ret: p9ir.I1}
+			manual["internal/bytealg.countbytebody"] = p9ir.FuncSig{Args: []p9ir.LLVMType{p9ir.Ptr, p9ir.I64, p9ir.LLVMType("i8"), p9ir.Ptr}, Ret: p9ir.Void, ArgRegs: []p9ir.Reg{"R0", "R2", "R1", "R8"}}
+			manual["internal/bytealg.indexbody"] = p9ir.FuncSig{Args: []p9ir.LLVMType{p9ir.Ptr, p9ir.I64, p9ir.Ptr, p9ir.I64, p9ir.Ptr}, Ret: p9ir.Void, ArgRegs: []p9ir.Reg{"R0", "R1", "R2", "R3", "R9"}}
+			manual["internal/bytealg.indexbytebody"] = p9ir.FuncSig{Args: []p9ir.LLVMType{p9ir.Ptr, p9ir.LLVMType("i8"), p9ir.I64, p9ir.Ptr}, Ret: p9ir.Void, ArgRegs: []p9ir.Reg{"R0", "R1", "R2", "R8"}}
 		case "amd64":
-			manual["internal/bytealg.cmpbody"] = FuncSig{Args: []LLVMType{Ptr, Ptr, I64, I64}, Ret: I64, ArgRegs: []Reg{SI, DI, BX, DX}}
-			manual["internal/bytealg.countbody"] = FuncSig{Args: []LLVMType{Ptr, I64, LLVMType("i8"), Ptr}, Ret: Void, ArgRegs: []Reg{SI, BX, AX, Reg("R8")}}
-			manual["internal/bytealg.indexbody"] = FuncSig{Args: []LLVMType{Ptr, I64, Ptr, I64, Ptr, Ptr}, Ret: Void, ArgRegs: []Reg{DI, DX, Reg("R8"), AX, Reg("R10"), Reg("R11")}}
-			manual["internal/bytealg.indexbytebody"] = FuncSig{Args: []LLVMType{Ptr, I64, LLVMType("i8"), Ptr}, Ret: Void, ArgRegs: []Reg{SI, BX, AX, Reg("R8")}}
-			manual["internal/bytealg.memeqbody"] = FuncSig{Args: []LLVMType{Ptr, Ptr, I64}, Ret: I1, ArgRegs: []Reg{SI, DI, BX}}
+			manual["internal/bytealg.cmpbody"] = p9ir.FuncSig{Args: []p9ir.LLVMType{p9ir.Ptr, p9ir.Ptr, p9ir.I64, p9ir.I64}, Ret: p9ir.I64, ArgRegs: []p9ir.Reg{p9ir.SI, p9ir.DI, p9ir.BX, p9ir.DX}}
+			manual["internal/bytealg.countbody"] = p9ir.FuncSig{Args: []p9ir.LLVMType{p9ir.Ptr, p9ir.I64, p9ir.LLVMType("i8"), p9ir.Ptr}, Ret: p9ir.Void, ArgRegs: []p9ir.Reg{p9ir.SI, p9ir.BX, p9ir.AX, p9ir.Reg("R8")}}
+			manual["internal/bytealg.indexbody"] = p9ir.FuncSig{Args: []p9ir.LLVMType{p9ir.Ptr, p9ir.I64, p9ir.Ptr, p9ir.I64, p9ir.Ptr, p9ir.Ptr}, Ret: p9ir.Void, ArgRegs: []p9ir.Reg{p9ir.DI, p9ir.DX, p9ir.Reg("R8"), p9ir.AX, p9ir.Reg("R10"), p9ir.Reg("R11")}}
+			manual["internal/bytealg.indexbytebody"] = p9ir.FuncSig{Args: []p9ir.LLVMType{p9ir.Ptr, p9ir.I64, p9ir.LLVMType("i8"), p9ir.Ptr}, Ret: p9ir.Void, ArgRegs: []p9ir.Reg{p9ir.SI, p9ir.BX, p9ir.AX, p9ir.Reg("R8")}}
+			manual["internal/bytealg.memeqbody"] = p9ir.FuncSig{Args: []p9ir.LLVMType{p9ir.Ptr, p9ir.Ptr, p9ir.I64}, Ret: p9ir.I1, ArgRegs: []p9ir.Reg{p9ir.SI, p9ir.DI, p9ir.BX}}
 		}
 	}
 	return manual
@@ -468,18 +469,18 @@ func expandTypes2AsmHeader(src []byte, pkgTypes *types2.Package, lay *layout.Con
 // file. This preserves arbitrary custom register conventions and caller FP slots
 // with zero ABI mismatch and zero call overhead.
 func inlineLocalAsmHelpers(
-	file *File,
-	arch Arch,
+	file *p9ir.File,
+	arch p9ir.Arch,
 	pkgPath string,
 	scope *types2.Scope,
 	resolve func(string) string,
 	linknames map[string]string,
-	manualSig func(string) (FuncSig, bool),
+	manualSig func(string) (p9ir.FuncSig, bool),
 ) {
 	if file == nil || len(file.Funcs) == 0 || scope == nil {
 		return
 	}
-	hasDecl := func(fn Func) bool {
+	hasDecl := func(fn p9ir.Func) bool {
 		resolved := resolve(llgo2TextSymForResolution(fn.Sym))
 		if manualSig != nil {
 			if _, ok := manualSig(resolved); ok {
@@ -504,15 +505,15 @@ func inlineLocalAsmHelpers(
 		return false
 	}
 
-	jmpOp := Op("B")
-	if arch == ArchAMD64 {
-		jmpOp = Op("JMP")
+	jmpOp := p9ir.Op("B")
+	if arch == p9ir.ArchAMD64 {
+		jmpOp = p9ir.Op("JMP")
 	}
 
 	// Iterate up to 3 rounds so nested local helpers inline bottom-up.
 	inlineSite := 0
 	for round := 0; round < 3; round++ {
-		helpers := make(map[string]Func)
+		helpers := make(map[string]p9ir.Func)
 		for _, fn := range file.Funcs {
 			if !hasDecl(fn) {
 				resolved := resolve(llgo2TextSymForResolution(fn.Sym))
@@ -549,7 +550,7 @@ func inlineLocalAsmHelpers(
 			}
 		}
 
-		inlinable := make(map[string]Func)
+		inlinable := make(map[string]p9ir.Func)
 		for name, hfn := range helpers {
 			if refCount[name] > 0 && !hasNestedHelperCall[name] {
 				inlinable[name] = hfn
@@ -560,13 +561,13 @@ func inlineLocalAsmHelpers(
 		}
 
 		anyChanged := false
-		out := make([]Func, 0, len(file.Funcs))
+		out := make([]p9ir.Func, 0, len(file.Funcs))
 		for _, fn := range file.Funcs {
 			res := resolve(llgo2TextSymForResolution(fn.Sym))
 			if _, drop := inlinable[res]; drop {
 				continue
 			}
-			var newInstrs []Instr
+			var newInstrs []p9ir.Instr
 			changed := false
 			for _, ins := range fn.Instrs {
 				base, isTail, ok := llgo2ReferencedFunc(ins)
@@ -580,7 +581,7 @@ func inlineLocalAsmHelpers(
 						retLabel := prefix + "ret"
 						labelSet := make(map[string]bool)
 						for _, hi := range hfn.Instrs {
-							if hi.Op == OpLABEL && len(hi.Args) > 0 {
+							if hi.Op == p9ir.OpLABEL && len(hi.Args) > 0 {
 								if hi.Args[0].Sym != "" {
 									labelSet[hi.Args[0].Sym] = true
 								}
@@ -591,25 +592,25 @@ func inlineLocalAsmHelpers(
 						}
 						needRetLabel := false
 						for _, hi := range hfn.Instrs {
-							if hi.Op == OpTEXT {
+							if hi.Op == p9ir.OpTEXT {
 								continue
 							}
-							if !isTail && hi.Op == OpRET {
+							if !isTail && hi.Op == p9ir.OpRET {
 								needRetLabel = true
-								newInstrs = append(newInstrs, Instr{
+								newInstrs = append(newInstrs, p9ir.Instr{
 									Op:   jmpOp,
-									Args: []Operand{{Kind: OpIdent, Ident: retLabel}},
+									Args: []p9ir.Operand{{Kind: p9ir.OpIdent, Ident: retLabel}},
 								})
 								continue
 							}
 							cloned := hi
 							if len(hi.Args) > 0 {
-								cloned.Args = make([]Operand, len(hi.Args))
+								cloned.Args = make([]p9ir.Operand, len(hi.Args))
 								for ai, a := range hi.Args {
-									if (a.Kind == OpLabel || a.Kind == OpSym) && labelSet[a.Sym] {
+									if (a.Kind == p9ir.OpLabel || a.Kind == p9ir.OpSym) && labelSet[a.Sym] {
 										a.Sym = prefix + a.Sym
 									}
-									if a.Kind == OpIdent && labelSet[a.Ident] {
+									if a.Kind == p9ir.OpIdent && labelSet[a.Ident] {
 										a.Ident = prefix + a.Ident
 									}
 									cloned.Args[ai] = a
@@ -618,9 +619,9 @@ func inlineLocalAsmHelpers(
 							newInstrs = append(newInstrs, cloned)
 						}
 						if needRetLabel {
-							newInstrs = append(newInstrs, Instr{
-								Op:   OpLABEL,
-								Args: []Operand{{Kind: OpLabel, Sym: retLabel}},
+							newInstrs = append(newInstrs, p9ir.Instr{
+								Op:   p9ir.OpLABEL,
+								Args: []p9ir.Operand{{Kind: p9ir.OpLabel, Sym: retLabel}},
 							})
 						}
 						continue
@@ -641,7 +642,7 @@ func inlineLocalAsmHelpers(
 }
 
 type types2SigBuilder struct {
-	sigs      map[string]FuncSig
+	sigs      map[string]p9ir.FuncSig
 	localSigs map[string]bool
 	scope     *types2.Scope
 	lay       *layout.Context
@@ -649,20 +650,20 @@ type types2SigBuilder struct {
 	pkgPath   string
 	resolve   func(sym string) string
 	spec      *target.Spec
-	manualSig func(string) (FuncSig, bool)
+	manualSig func(string) (p9ir.FuncSig, bool)
 }
 
 func buildTypes2SigsForAsmFile(
 	pkgPath string,
 	cp *frontend.CheckedPackage,
-	file *File,
+	file *p9ir.File,
 	resolve func(string) string,
 	spec *target.Spec,
 	linknames map[string]string,
-	manualSig func(string) (FuncSig, bool),
-) (map[string]FuncSig, error) {
+	manualSig func(string) (p9ir.FuncSig, bool),
+) (map[string]p9ir.FuncSig, error) {
 	b := &types2SigBuilder{
-		sigs:      make(map[string]FuncSig, len(file.Funcs)),
+		sigs:      make(map[string]p9ir.FuncSig, len(file.Funcs)),
 		localSigs: make(map[string]bool),
 		scope:     cp.Pkg.Scope(),
 		lay:       cp.Layout,
@@ -686,7 +687,7 @@ func buildTypes2SigsForAsmFile(
 	return b.sigs, nil
 }
 
-func (b *types2SigBuilder) addDeclaredFuncSigs(file *File) error {
+func (b *types2SigBuilder) addDeclaredFuncSigs(file *p9ir.File) error {
 	for i := range file.Funcs {
 		textSym := file.Funcs[i].Sym
 		sym := llgo2StripABISuffix(textSym)
@@ -737,7 +738,7 @@ func (b *types2SigBuilder) addDeclaredFuncSigs(file *File) error {
 	return nil
 }
 
-func (b *types2SigBuilder) addReferencedFuncSigs(file *File) error {
+func (b *types2SigBuilder) addReferencedFuncSigs(file *p9ir.File) error {
 	for _, fn := range file.Funcs {
 		callerResolved := b.resolve(llgo2TextSymForResolution(fn.Sym))
 		callerSig, hasCallerSig := b.sigs[callerResolved]
@@ -806,7 +807,7 @@ func (b *types2SigBuilder) addGoDeclSig(sym string) error {
 	return nil
 }
 
-func llgo2ReferencedFunc(ins Instr) (base string, tailJump bool, ok bool) {
+func llgo2ReferencedFunc(ins p9ir.Instr) (base string, tailJump bool, ok bool) {
 	switch string(ins.Op) {
 	case "JMP", "B":
 		tailJump = true
@@ -814,7 +815,7 @@ func llgo2ReferencedFunc(ins Instr) (base string, tailJump bool, ok bool) {
 	default:
 		return "", false, false
 	}
-	if len(ins.Args) != 1 || ins.Args[0].Kind != OpSym {
+	if len(ins.Args) != 1 || ins.Args[0].Kind != p9ir.OpSym {
 		return "", false, false
 	}
 	s := strings.TrimSpace(ins.Args[0].Sym)
@@ -836,45 +837,45 @@ func llgo2ReferencedFunc(ins Instr) (base string, tailJump bool, ok bool) {
 	return s, tailJump, true
 }
 
-func types2FuncSigForDeclaredFunc(name string, fn *types2.Func, spec *target.Spec, lay *layout.Context, withFrame bool) (FuncSig, error) {
+func types2FuncSigForDeclaredFunc(name string, fn *types2.Func, spec *target.Spec, lay *layout.Context, withFrame bool) (p9ir.FuncSig, error) {
 	sig, ok := fn.Type().(*types2.Signature)
 	if !ok {
-		return FuncSig{}, fmt.Errorf("non-signature func %s", fn.FullName())
+		return p9ir.FuncSig{}, fmt.Errorf("non-signature func %s", fn.FullName())
 	}
 	if sig.Recv() != nil {
-		return FuncSig{}, fmt.Errorf("methods in asm not supported: %s", fn.FullName())
+		return p9ir.FuncSig{}, fmt.Errorf("methods in asm not supported: %s", fn.FullName())
 	}
 	if sig.Variadic() {
-		return FuncSig{}, fmt.Errorf("variadic asm not supported: %s", fn.FullName())
+		return p9ir.FuncSig{}, fmt.Errorf("variadic asm not supported: %s", fn.FullName())
 	}
 	word := int64(spec.GoWordSize)
 	if withFrame {
 		args, frameParams, nextOff, err := types2LLVMArgsAndSlots(sig.Params(), spec, lay, 0, false)
 		if err != nil {
-			return FuncSig{}, fmt.Errorf("%s: %w", fn.FullName(), err)
+			return p9ir.FuncSig{}, fmt.Errorf("%s: %w", fn.FullName(), err)
 		}
 		nextOff = alignOff(nextOff, word)
 		retTys, frameResults, _, err := types2LLVMArgsAndSlots(sig.Results(), spec, lay, nextOff, true)
 		if err != nil {
-			return FuncSig{}, fmt.Errorf("%s: %w", fn.FullName(), err)
+			return p9ir.FuncSig{}, fmt.Errorf("%s: %w", fn.FullName(), err)
 		}
-		return FuncSig{Name: name, Args: args, Ret: tupleRetType(retTys), Frame: FrameLayout{Params: frameParams, Results: frameResults}}, nil
+		return p9ir.FuncSig{Name: name, Args: args, Ret: tupleRetType(retTys), Frame: p9ir.FrameLayout{Params: frameParams, Results: frameResults}}, nil
 	}
 	args, _, _, err := types2LLVMArgsAndSlots(sig.Params(), spec, lay, 0, false)
 	if err != nil {
-		return FuncSig{}, fmt.Errorf("%s: %w", fn.FullName(), err)
+		return p9ir.FuncSig{}, fmt.Errorf("%s: %w", fn.FullName(), err)
 	}
 	retTys, _, _, err := types2LLVMArgsAndSlots(sig.Results(), spec, lay, 0, false)
 	if err != nil {
-		return FuncSig{}, fmt.Errorf("%s: %w", fn.FullName(), err)
+		return p9ir.FuncSig{}, fmt.Errorf("%s: %w", fn.FullName(), err)
 	}
-	return FuncSig{Name: name, Args: args, Ret: tupleRetType(retTys)}, nil
+	return p9ir.FuncSig{Name: name, Args: args, Ret: tupleRetType(retTys)}, nil
 }
 
-func tupleRetType(ts []LLVMType) LLVMType {
+func tupleRetType(ts []p9ir.LLVMType) p9ir.LLVMType {
 	switch len(ts) {
 	case 0:
-		return Void
+		return p9ir.Void
 	case 1:
 		return ts[0]
 	default:
@@ -882,82 +883,82 @@ func tupleRetType(ts []LLVMType) LLVMType {
 		for i, t := range ts {
 			parts[i] = string(t)
 		}
-		return LLVMType("{ " + strings.Join(parts, ", ") + " }")
+		return p9ir.LLVMType("{ " + strings.Join(parts, ", ") + " }")
 	}
 }
 
 type framePart struct {
 	Offset int64
-	Type   LLVMType
+	Type   p9ir.LLVMType
 	Field  int
 }
 
 func types2FrameParts(t types2.Type, spec *target.Spec) ([]framePart, bool) {
 	word := int64(spec.GoWordSize)
-	wordTy := I64
+	wordTy := p9ir.I64
 	if word == 4 {
-		wordTy = I32
+		wordTy = p9ir.I32
 	}
 	switch u := types2.Unalias(t).Underlying().(type) {
 	case *types2.Basic:
 		if u.Kind() == types2.String {
-			return []framePart{{Offset: 0, Type: Ptr, Field: 0}, {Offset: word, Type: wordTy, Field: 1}}, true
+			return []framePart{{Offset: 0, Type: p9ir.Ptr, Field: 0}, {Offset: word, Type: wordTy, Field: 1}}, true
 		}
 	case *types2.Slice:
-		return []framePart{{Offset: 0, Type: Ptr, Field: 0}, {Offset: word, Type: wordTy, Field: 1}, {Offset: 2 * word, Type: wordTy, Field: 2}}, true
+		return []framePart{{Offset: 0, Type: p9ir.Ptr, Field: 0}, {Offset: word, Type: wordTy, Field: 1}, {Offset: 2 * word, Type: wordTy, Field: 2}}, true
 	case *types2.Interface:
-		return []framePart{{Offset: 0, Type: Ptr, Field: 0}, {Offset: word, Type: Ptr, Field: 1}}, true
+		return []framePart{{Offset: 0, Type: p9ir.Ptr, Field: 0}, {Offset: word, Type: p9ir.Ptr, Field: 1}}, true
 	}
 	return nil, false
 }
 
-func types2LLVMType(t types2.Type, spec *target.Spec) (LLVMType, error) {
+func types2LLVMType(t types2.Type, spec *target.Spec) (p9ir.LLVMType, error) {
 	word := spec.GoWordSize
 	t = types2.Unalias(t)
 	switch tt := t.(type) {
 	case *types2.Basic:
 		switch tt.Kind() {
 		case types2.Bool:
-			return I1, nil
+			return p9ir.I1, nil
 		case types2.UnsafePointer:
-			return Ptr, nil
+			return p9ir.Ptr, nil
 		case types2.Int8, types2.Uint8:
-			return LLVMType("i8"), nil
+			return p9ir.LLVMType("i8"), nil
 		case types2.Int16, types2.Uint16:
-			return LLVMType("i16"), nil
+			return p9ir.LLVMType("i16"), nil
 		case types2.Int32, types2.Uint32:
-			return I32, nil
+			return p9ir.I32, nil
 		case types2.Int64, types2.Uint64:
-			return I64, nil
+			return p9ir.I64, nil
 		case types2.Int, types2.Uint, types2.Uintptr:
 			if word == 8 {
-				return I64, nil
+				return p9ir.I64, nil
 			}
-			return I32, nil
+			return p9ir.I32, nil
 		case types2.Float32:
-			return LLVMType("float"), nil
+			return p9ir.LLVMType("float"), nil
 		case types2.Float64:
-			return LLVMType("double"), nil
+			return p9ir.LLVMType("double"), nil
 		case types2.String:
 			if word == 8 {
-				return LLVMType("{ ptr, i64 }"), nil
+				return p9ir.LLVMType("{ ptr, i64 }"), nil
 			}
-			return LLVMType("{ ptr, i32 }"), nil
+			return p9ir.LLVMType("{ ptr, i32 }"), nil
 		default:
 			return "", fmt.Errorf("unsupported basic type %s", tt.String())
 		}
 	case *types2.Pointer, *types2.Signature, *types2.Map, *types2.Chan:
-		return Ptr, nil
+		return p9ir.Ptr, nil
 	case *types2.Slice:
 		if word == 8 {
-			return LLVMType("{ ptr, i64, i64 }"), nil
+			return p9ir.LLVMType("{ ptr, i64, i64 }"), nil
 		}
-		return LLVMType("{ ptr, i32, i32 }"), nil
+		return p9ir.LLVMType("{ ptr, i32, i32 }"), nil
 	case *types2.Interface:
-		return LLVMType("{ ptr, ptr }"), nil
+		return p9ir.LLVMType("{ ptr, ptr }"), nil
 	case *types2.Struct:
 		if tt.NumFields() == 0 {
-			return LLVMType("[0 x i8]"), nil
+			return p9ir.LLVMType("[0 x i8]"), nil
 		}
 		return "", fmt.Errorf("unsupported struct type %s", tt.String())
 	case *types2.Named:
@@ -967,7 +968,7 @@ func types2LLVMType(t types2.Type, spec *target.Spec) (LLVMType, error) {
 	}
 }
 
-func types2LLVMArgsAndSlots(tup *types2.Tuple, spec *target.Spec, lay *layout.Context, startOff int64, flattenAgg bool) (args []LLVMType, slots []FrameSlot, nextOff int64, err error) {
+func types2LLVMArgsAndSlots(tup *types2.Tuple, spec *target.Spec, lay *layout.Context, startOff int64, flattenAgg bool) (args []p9ir.LLVMType, slots []p9ir.FrameSlot, nextOff int64, err error) {
 	if tup == nil || tup.Len() == 0 {
 		return nil, nil, startOff, nil
 	}
@@ -981,7 +982,7 @@ func types2LLVMArgsAndSlots(tup *types2.Tuple, spec *target.Spec, lay *layout.Co
 			if flattenAgg {
 				for _, p := range parts {
 					args = append(args, p.Type)
-					slots = append(slots, FrameSlot{Offset: off + p.Offset, Type: p.Type, Index: argIdx, Field: -1})
+					slots = append(slots, p9ir.FrameSlot{Offset: off + p.Offset, Type: p.Type, Index: argIdx, Field: -1})
 					argIdx++
 				}
 			} else {
@@ -991,7 +992,7 @@ func types2LLVMArgsAndSlots(tup *types2.Tuple, spec *target.Spec, lay *layout.Co
 				}
 				args = append(args, ty)
 				for _, p := range parts {
-					slots = append(slots, FrameSlot{Offset: off + p.Offset, Type: p.Type, Index: argIdx, Field: p.Field})
+					slots = append(slots, p9ir.FrameSlot{Offset: off + p.Offset, Type: p.Type, Index: argIdx, Field: p.Field})
 				}
 				argIdx++
 			}
@@ -1003,7 +1004,7 @@ func types2LLVMArgsAndSlots(tup *types2.Tuple, spec *target.Spec, lay *layout.Co
 			return nil, nil, 0, e
 		}
 		args = append(args, ty)
-		slots = append(slots, FrameSlot{Offset: off, Type: ty, Index: argIdx, Field: -1})
+		slots = append(slots, p9ir.FrameSlot{Offset: off, Type: ty, Index: argIdx, Field: -1})
 		argIdx++
 		off += tl.Size
 	}

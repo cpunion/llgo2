@@ -177,7 +177,7 @@ func TestM11Go128CgoBindingsTrampolinePipeline(t *testing.T) {
 	}
 	// Exercises the exact Go 1.28 `cgo -binding` artifact shape:
 	// _cgo_gotypes.go prototype + _cgo_trampolines.s Plan 9 assembly compiled
-	// through internal/plan9asm -> LLVM 22 alongside user Go code.
+	// through github.com/cpunion/p9ir -> LLVM 22 alongside user Go code.
 	var asmSrc string
 	if runtime.GOARCH == "arm64" {
 		asmSrc = `#include "textflag.h"

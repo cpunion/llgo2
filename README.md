@@ -4,7 +4,7 @@
 
 > 当前状态：**M22 完成（darwin/arm64 & linux/amd64/arm64 交叉编译 + Wasm32 + Embedded MCU）**。
 > - **GOROOT 1.27.4 全量测试集（`-directive-mode coverage`）**：**2,292 / 2,292 = 100.00%**（`0` fail、`0` xfail、`113` not-applicable）
-> - **多编译器基准（`darwin/arm64` vs `go 1.27.4` / `llgo` / `tinygo 0.39`）**：8/8 冷编译、8/8 增量热编译、5/5 核心运行时全面领先 `go 1.27.4` 与 `llgo`；未改动的 GOROOT `net/http` + `encoding/json` 裁剪后仅 **1.40 MB**（`go` 的 32.6%）；默认安全 `import "C"` 低至 **~1.7 ns/call**（比 `go` CGo 快 **~10×**）；Go 1.27 `simd/archsimd` 安全切片 FMA 点积比 `go` 快 **2.3×** 且与 `clang -O2` NEON 持平。完整数据见 [doc/benchmarks/m22-darwin-arm64.md](doc/benchmarks/m22-darwin-arm64.md)。
+> - **多编译器基准（`darwin/arm64` vs `go 1.27.4` / `llgo` / `tinygo 0.39`）**：8/8 冷编译、5/5 核心运行时、5/6 Plan 9 加密/哈希工作负载与高竞争 `RWMutex`+Map（**1.39×**）全面领先 `go 1.27.4`；`println`/`fmt-literal` 裁剪体积低至 **50.0 KB**（小于 TinyGo `69.1 KB`），未改动 GOROOT `net/http` + `encoding/json` 仅 **1.40 MB**（`go` 的 32.6%）；默认安全 `import "C"` 低至 **1.77 ns/call**（比 `go` CGo 快 **9.3×**）；Go 1.27 `simd/archsimd` 安全切片 FMA 点积比 `go` 快 **1.91×**（指针数组模式 **13.60 ms** 超过 `clang -O2` NEON）。完整数据见 [doc/benchmarks/m22-darwin-arm64.md](doc/benchmarks/m22-darwin-arm64.md)。
 
 ## 快速开始
 
@@ -37,8 +37,8 @@ Go Source (go 1.20–1.28)
   -> Pluggable Backends: Pure-Go Tier-0  |  Self-Owned LLVM 22 C++20 Shim (1 CGo/pkg)
 ```
 
-- **最大化标准库与运行时源码复用**：前端直接同步官方 `syntax` / `types2`；目标侧直接编译未改动的 GOROOT `internal/runtime/maps`（SwissTable）、`runtime/{alg,complex,float,utf8}.go`、`internal/chacha8rand`、`internal/bytealg` + Plan 9 汇编（含 ARM64 硬件 AES `memhash_arm64.s`）、`net/http`、`encoding/json`、`reflect`、`testing/synctest` 等标准库。
-- **Compiler-as-a-Library（根模块严格锁定 Go 1.20）**：根 `go.mod` 零外部依赖、零 CGo、零 LLVM，可被 Go 1.20+ 项目直接导入；LLVM 22 C++20 封装隔离在 `backend/llvm` 与 `cmd/` 子模块。
+- **最大化标准库与运行时源码复用**：前端直接同步官方 `syntax` / `types2`；目标侧直接编译未改动的 GOROOT `internal/runtime/maps`（SwissTable）、`runtime/{alg,complex,float,utf8}.go`、`internal/chacha8rand`、`internal/bytealg`、`crypto/*`、`hash/crc32`、`math/big` + Plan 9 汇编（通过独立纯 Go 库 [`github.com/cpunion/p9ir`](https://github.com/cpunion/p9ir) 直译为原生 LLVM 硬件指令/内建函数）、`net/http`、`encoding/json`、`reflect`、`testing/synctest` 等标准库。
+- **Compiler-as-a-Library（根模块严格锁定 Go 1.20）**：根 `go.mod` 纯 Go、零 CGo、零 LLVM（仅依赖纯 Go [`github.com/cpunion/p9ir`](https://github.com/cpunion/p9ir)），可被 Go 1.20+ 项目直接导入；LLVM 22 C++20 封装隔离在 `backend/llvm` 与 `cmd/` 子模块。
 - **单一扁平 Arena Go-MIR**：逃逸分析、跨包内联、去虚化、静态反射特化（缓存合成包 `llgo2/internal/specrt`）、Prove/SIMD 切片 BCE、OpenDefer、Loop Strip-Mining 抢占、统一无栈协程与原生 LLVM 原子 IR 全部在同一扁平 SSA 上完成。
 - **按需裁剪与极速构建**：17 个内聚 C 运行时编译单元并行编译归档（`libllgo2_rt.a`）+ 纯 Go Mach-O/ELF 每包 `.pcln4.o` 死代码剔除 + 自动加盐 `ActionID` 增量缓存 + 全程序可达性分析缓存。
 - **ADR-02 / ADR-09 零开销系统级能力**：Darwin/Linux arm64/x86_64 原生 Itanium DWARF EH（零 `setjmp`）；默认 `import "C"` 内联 Per-M TLS 区域合并 + `sysmon` 懒 Detach-M（~1.7 ns/call 且阻塞 C 不饿死 P），`//llgo:nonblocking` 达 ~1.5 ns/call（与 `clang -O2` 持平）。
@@ -48,16 +48,18 @@ Go Source (go 1.20–1.28)
 
 | 指标 | Workload | `go 1.27.4` | `llgo` | `tinygo 0.39` | **`llgo2`** |
 |---|---|---:|---:|---:|---:|
-| **裁剪体积** | `fmt-literal` | 1550.5 KB | 1025.8 KB | 135.5 KB | **69.5 KB** (`-O2`) |
-| **裁剪体积** | `json-struct` | 2436.2 KB | 2256.9 KB | 281.7 KB | **87.0 KB** (`-Oz`) |
-| **裁剪体积** | `http-json` | 4383.5 KB | 6733.6 KB | 346.8 KB\* | **1428.5 KB** (`-Oz`) |
-| **冷编译** | `json-struct` | 1702 ms | 10977 ms | 3321 ms | **397 ms** (`-Oz`) |
-| **增量热编译** | `http-json` | 200 ms | 5248 ms | 5210 ms | **150 ms** (`-Oz`) |
-| **运行时** | `compute-100m` | 53.0 ms | 47.4 ms | 50.7 ms | **27.3 ms** (`1.94×`) |
-| **运行时** | `pingpong-50k` | 11.9 ms | 267.7 ms | 221.7 ms | **5.3 ms** (`2.25×`) |
-| **运行时** | `binary-100k` | 17.3 ms | 35.0 ms | 47.1 ms | **4.4 ms** (`3.93×`) |
-| **CGo 开销** | 20M 次调用 | 17.04 ns/call | 1.53 ns/call\* | — | **1.77 ns/call** (默认) / **1.46 ns/call** (`nonblocking`) |
-| **SIMD FMA** | 163.84M FMAs (安全切片) | 28.13 ms | — | — | **12.23 ms** (`2.30×`) |
+| **裁剪体积** | `fmt-literal` | 1550.5 KB | 1025.8 KB | 135.5 KB | **50.0 KB** (`-O2`) |
+| **裁剪体积** | `json-struct` | 2436.2 KB | 2256.9 KB | 281.7 KB | **86.5 KB** (`-O2`) |
+| **裁剪体积** | `http-json` | 4383.5 KB | 6733.6 KB | 346.8 KB\* | **1428.8 KB** (`-Oz`) |
+| **冷编译** | `json-struct` | 1851 ms | 11834 ms | 3296 ms | **439 ms** (`-Oz`) |
+| **增量热编译** | `json-struct` | 113 ms | 2893 ms | 1508 ms | **90 ms** (`-Oz`) |
+| **运行时** | `compute-100m` | 53.2 ms | 48.1 ms | 53.2 ms | **28.0 ms** (`1.90×`) |
+| **运行时** | `pingpong-50k` | 12.2 ms | 260.1 ms | 229.5 ms | **5.7 ms** (`2.14×`) |
+| **运行时** | `binary-100k` | 17.5 ms | 35.6 ms | 47.2 ms | **4.7 ms** (`3.72×`) |
+| **Plan 9 加密** | `AES-128-GCM` (32 MiB) | 3.79 ms | — | — | **3.31 ms** (`1.15×`, 9.67 GB/s) |
+| **CGo 开销** | 20M 次调用 | 16.53 ns/call | — | — | **1.77 ns/call** (默认) / **1.76 ns/call** (`nonblocking`) |
+| **SIMD FMA** | 163.84M FMAs (安全切片 / 指针) | 29.63 / 14.26 ms | — | — | **15.55 ms** (`1.91×`) / **13.60 ms** |
+| **高竞争并发** | 256G `RWMutex`+Map | 1188.9 ms | — | — | **854.7 ms** (`1.39×`) |
 
 复现全部基准（支持 `-suite=core,cgo,simd,contention,all`）：
 
@@ -69,7 +71,7 @@ cd bench && GOWORK=off go run ./cmd/benchcmp -llgo2-root=.. -runs=5 -suite=cgo,s
 ## 验证与测试分层
 
 ```bash
-# 1. 根模块 Go 1.20 零依赖 / 零 CGo 合同检查
+# 1. 根模块 Go 1.20 纯 Go / 零 CGo / 零 LLVM 合同检查
 GOWORK=off CGO_ENABLED=0 go1.20 list -m all && GOWORK=off CGO_ENABLED=0 go1.20 vet ./... && GOWORK=off CGO_ENABLED=0 go1.20 test -count=1 ./...
 
 # 2. LLVM 22 后端与 CLI 全量测试

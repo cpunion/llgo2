@@ -1,0 +1,4 @@
+github.com/cpunion/p9ir v0.1.1 h1:OFnlxMkjqPXK/x+ADvq9JYvqP0nf7rx9qX3iaJTWyE8=
+github.com/cpunion/p9ir v0.1.1/go.mod h1:r9TOFXF7xWiuWQjcmZuVPV4EDP2bcPzAwJ3IZnaEg2Y=
+golang.org/x/arch v0.14.0 h1:z9JUEZWr8x4rR0OU6c4/4t6E6jOZ8/QBS2bBYBm4tx4=
+golang.org/x/arch v0.14.0/go.mod h1:FEVrYAQjsQXMVJ1nsMoVVXPZg6p2JE2mx8psSWTDQys=
