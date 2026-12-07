@@ -79,6 +79,12 @@ LLGO2_RT_DEF llgo2_coro       g_main_coro;
 LLGO2_RT_DEF _Atomic uint32_t g_gmp_active = 0;
 LLGO2_RT_DEF _Atomic uint8_t  g_legacy_select_ever_used = 0;
 LLGO2_RT_DEF _Atomic uint32_t g_gc_stw_active = 0;
+
+LLGO2_RT_DEF LLGO2_COLD_SIZE __attribute__((noinline)) void llgo2_gc_wait_stw_done(void) {
+    while (atomic_load_explicit(&g_gc_stw_active, memory_order_acquire) != 0u) {
+        llgo2_futex_wait(&g_gc_stw_active, 1u);
+    }
+}
 LLGO2_RT_DEF _Atomic int32_t  g_idle_p_count = 0;
 LLGO2_RT_DEF _Atomic int32_t  g_spinning_m_count = 0;
 LLGO2_RT_DEF _Atomic uint32_t g_m_park_futex = 0;

@@ -8,6 +8,9 @@
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/DiagnosticPrinter.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/LTO/Config.h"
 #include "llvm/LTO/LTO.h"
@@ -17,6 +20,197 @@
 #include "llvm/Support/Threading.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/TargetParser/Triple.h"
+
+namespace {
+
+// M28: Guarded Whole-Program Devirtualization (WPD) for ThinLTO.
+// Rewrites indirect interface calls tagged with `!llgo2.iface` whose closed-world
+// reachable implementations have 1 (monomorphic) or 2 (bimorphic) targets into
+// a 1-instruction guarded direct call (`if fnPtr == @target { call @target } else { indirect }`).
+// 100% sound even with reflection/dynamic itabs because the fallback preserves exact indirect dispatch.
+void run_guarded_wpd(llvm::Module& M,
+                     const std::unordered_map<std::string, std::vector<std::string>>& wpdMap) {
+    if (wpdMap.empty()) return;
+    unsigned mdKind = M.getContext().getMDKindID("llgo2.iface");
+    llvm::MDBuilder mdb(M.getContext());
+    llvm::MDNode* monoWeights = mdb.createBranchWeights(2000, 1);
+    llvm::MDNode* biWeights = mdb.createBranchWeights(2000, 1000);
+
+    for (llvm::Function& F : M) {
+        if (F.isDeclaration() || F.empty() || F.hasOptNone() || F.callsFunctionThatReturnsTwice()) {
+            continue;
+        }
+        llvm::SmallVector<llvm::CallBase*, 8> sites;
+        for (llvm::BasicBlock& BB : F) {
+            for (llvm::Instruction& I : BB) {
+                auto* CB = llvm::dyn_cast<llvm::CallBase>(&I);
+                if (!CB || CB->getCalledFunction() != nullptr) continue;
+                if (llvm::isa<llvm::InlineAsm>(CB->getCalledOperand())) continue;
+                if (auto* CI = llvm::dyn_cast<llvm::CallInst>(CB); CI && CI->isMustTailCall()) continue;
+                if (CB->getMetadata(mdKind) != nullptr) {
+                    sites.push_back(CB);
+                }
+            }
+        }
+        for (llvm::CallBase* CB : sites) {
+            llvm::MDNode* md = CB->getMetadata(mdKind);
+            if (!md || md->getNumOperands() < 1) continue;
+            auto* mds = llvm::dyn_cast<llvm::MDString>(md->getOperand(0));
+            if (!mds) continue;
+            auto it = wpdMap.find(mds->getString().str());
+            if (it == wpdMap.end() || it->second.empty() || it->second.size() > 2) continue;
+
+            llvm::FunctionType* fty = CB->getFunctionType();
+            llvm::SmallVector<llvm::Function*, 2> targets;
+            bool okTargets = true;
+            for (const std::string& sym : it->second) {
+                llvm::Function* fn = M.getFunction(sym);
+                if (fn != nullptr) {
+                    if (fn->getFunctionType() != fty || fn->isVarArg() ||
+                        fn->getCallingConv() != CB->getCallingConv()) {
+                        okTargets = false;
+                        break;
+                    }
+                } else {
+                    fn = llvm::Function::Create(fty, llvm::GlobalValue::ExternalLinkage, sym, &M);
+                    fn->setCallingConv(CB->getCallingConv());
+                }
+                targets.push_back(fn);
+            }
+            if (!okTargets || targets.empty()) continue;
+
+            // Clear metadata so the fallback call is never revisited.
+            CB->setMetadata(mdKind, nullptr);
+
+            llvm::Value* fnPtr = CB->getCalledOperand();
+            llvm::SmallVector<llvm::Value*, 8> callArgs(CB->args());
+            llvm::DebugLoc dl = CB->getDebugLoc();
+            llvm::AttributeList callAttrs = CB->getAttributes();
+            bool hasRet = !CB->getType()->isVoidTy();
+
+            if (auto* CI = llvm::dyn_cast<llvm::CallInst>(CB)) {
+                llvm::BasicBlock* origBB = CI->getParent();
+                llvm::BasicBlock* joinBB = origBB->splitBasicBlock(CI, "wpd.join");
+                origBB->getTerminator()->eraseFromParent();
+
+                auto* indBB = llvm::BasicBlock::Create(M.getContext(), "wpd.ind", &F, joinBB);
+                CI->moveBefore(indBB->end());
+                {
+                    llvm::IRBuilder<> ib(indBB);
+                    if (F.getSubprogram()) ib.SetCurrentDebugLocation(dl);
+                    ib.CreateBr(joinBB);
+                }
+
+                llvm::SmallVector<std::pair<llvm::Value*, llvm::BasicBlock*>, 3> incoming;
+                incoming.push_back({CI, indBB});
+
+                llvm::BasicBlock* curTestBB = origBB;
+                for (size_t ti = 0; ti < targets.size(); ti++) {
+                    auto* directBB = llvm::BasicBlock::Create(M.getContext(), "wpd.dir", &F, indBB);
+                    llvm::BasicBlock* nextFalseBB = (ti + 1 < targets.size())
+                        ? llvm::BasicBlock::Create(M.getContext(), "wpd.chk", &F, indBB)
+                        : indBB;
+                    {
+                        llvm::IRBuilder<> tb(curTestBB);
+                        if (F.getSubprogram()) tb.SetCurrentDebugLocation(dl);
+                        llvm::Value* eq = tb.CreateICmpEQ(fnPtr, targets[ti]);
+                        auto* br = tb.CreateCondBr(eq, directBB, nextFalseBB);
+                        br->setMetadata(llvm::LLVMContext::MD_prof,
+                                        (ti == 0 && targets.size() == 2) ? biWeights : monoWeights);
+                    }
+                    {
+                        llvm::IRBuilder<> db(directBB);
+                        if (F.getSubprogram()) db.SetCurrentDebugLocation(dl);
+                        llvm::CallInst* dci = db.CreateCall(fty, targets[ti], callArgs);
+                        dci->setCallingConv(CI->getCallingConv());
+                        dci->setAttributes(callAttrs);
+                        db.CreateBr(joinBB);
+                        incoming.push_back({dci, directBB});
+                    }
+                    curTestBB = nextFalseBB;
+                }
+
+                if (hasRet) {
+                    auto* phi = llvm::PHINode::Create(
+                        CI->getType(), static_cast<unsigned>(incoming.size()), "wpd.res", joinBB->begin());
+                    if (F.getSubprogram()) phi->setDebugLoc(dl);
+                    CI->replaceAllUsesWith(phi);
+                    for (const auto& inc : incoming) {
+                        phi->addIncoming(inc.first, inc.second);
+                    }
+                }
+            } else if (auto* II = llvm::dyn_cast<llvm::InvokeInst>(CB)) {
+                llvm::BasicBlock* origBB = II->getParent();
+                llvm::BasicBlock* normBB = II->getNormalDest();
+                llvm::BasicBlock* unwdBB = II->getUnwindDest();
+                auto* joinBB = llvm::BasicBlock::Create(M.getContext(), "wpd.join", &F, normBB);
+                auto* indBB = llvm::BasicBlock::Create(M.getContext(), "wpd.ind", &F, joinBB);
+
+                // Redirect normBB PHIs from origBB -> joinBB.
+                for (llvm::PHINode& PN : normBB->phis()) {
+                    PN.replaceIncomingBlockWith(origBB, joinBB);
+                }
+                // Snapshot unwindDest PHI incoming values for origBB before rewriting.
+                llvm::SmallVector<std::pair<llvm::PHINode*, llvm::Value*>, 4> unwdPhis;
+                for (llvm::PHINode& PN : unwdBB->phis()) {
+                    unwdPhis.push_back({&PN, PN.getIncomingValueForBlock(origBB)});
+                }
+
+                II->moveBefore(indBB->end());
+                II->setNormalDest(joinBB);
+                for (auto& up : unwdPhis) {
+                    up.first->replaceIncomingBlockWith(origBB, indBB);
+                }
+
+                llvm::SmallVector<std::pair<llvm::Value*, llvm::BasicBlock*>, 3> incoming;
+                incoming.push_back({II, indBB});
+
+                llvm::BasicBlock* curTestBB = origBB;
+                for (size_t ti = 0; ti < targets.size(); ti++) {
+                    auto* directBB = llvm::BasicBlock::Create(M.getContext(), "wpd.dir", &F, indBB);
+                    llvm::BasicBlock* nextFalseBB = (ti + 1 < targets.size())
+                        ? llvm::BasicBlock::Create(M.getContext(), "wpd.chk", &F, indBB)
+                        : indBB;
+                    {
+                        llvm::IRBuilder<> tb(curTestBB);
+                        if (F.getSubprogram()) tb.SetCurrentDebugLocation(dl);
+                        llvm::Value* eq = tb.CreateICmpEQ(fnPtr, targets[ti]);
+                        auto* br = tb.CreateCondBr(eq, directBB, nextFalseBB);
+                        br->setMetadata(llvm::LLVMContext::MD_prof,
+                                        (ti == 0 && targets.size() == 2) ? biWeights : monoWeights);
+                    }
+                    {
+                        llvm::IRBuilder<> db(directBB);
+                        if (F.getSubprogram()) db.SetCurrentDebugLocation(dl);
+                        llvm::InvokeInst* dii = db.CreateInvoke(fty, targets[ti], joinBB, unwdBB, callArgs);
+                        dii->setCallingConv(II->getCallingConv());
+                        dii->setAttributes(callAttrs);
+                        incoming.push_back({dii, directBB});
+                        for (auto& up : unwdPhis) {
+                            up.first->addIncoming(up.second, directBB);
+                        }
+                    }
+                    curTestBB = nextFalseBB;
+                }
+
+                {
+                    llvm::IRBuilder<> jb(joinBB);
+                    if (F.getSubprogram()) jb.SetCurrentDebugLocation(dl);
+                    if (hasRet) {
+                        auto* phi = jb.CreatePHI(II->getType(), static_cast<unsigned>(incoming.size()), "wpd.res");
+                        II->replaceAllUsesWith(phi);
+                        for (const auto& inc : incoming) {
+                            phi->addIncoming(inc.first, inc.second);
+                        }
+                    }
+                    jb.CreateBr(normBB);
+                }
+            }
+        }
+    }
+}
+
+} // namespace
 
 extern "C" {
 
@@ -36,6 +230,9 @@ int llgo2_run_thinlto(const char* triple,
                       const char* out_dir,
                       const char* const* bc_paths,
                       size_t num_bc,
+                      const char* const* wpd_keys,
+                      const char* const* wpd_targets,
+                      size_t num_wpd,
                       char*** out_obj_paths,
                       size_t* num_out_objs,
                       char** err_out) {
@@ -101,6 +298,36 @@ int llgo2_run_thinlto(const char* triple,
         }
     }
 
+    // Filter WPD map to targets that are prevailing defined symbols in this link unit.
+    std::unordered_map<std::string, std::vector<std::string>> wpdMap;
+    if (wpd_keys && wpd_targets && num_wpd > 0) {
+        wpdMap.reserve(num_wpd);
+        for (size_t wi = 0; wi < num_wpd; wi++) {
+            if (!wpd_keys[wi] || !wpd_targets[wi]) continue;
+            std::string raw(wpd_targets[wi]);
+            std::vector<std::string> tgts;
+            size_t pos = 0;
+            bool allDefined = true;
+            while (pos <= raw.size()) {
+                size_t sep = raw.find('\x1f', pos);
+                std::string sym = (sep == std::string::npos) ? raw.substr(pos) : raw.substr(pos, sep - pos);
+                if (!sym.empty()) {
+                    // Mach-O symbol names in InputFile may carry a leading '_' prefix.
+                    if (prevailing.count(sym) == 0 && prevailing.count("_" + sym) == 0) {
+                        allDefined = false;
+                        break;
+                    }
+                    tgts.push_back(std::move(sym));
+                }
+                if (sep == std::string::npos) break;
+                pos = sep + 1;
+            }
+            if (allDefined && !tgts.empty() && tgts.size() <= 2) {
+                wpdMap.emplace(std::string(wpd_keys[wi]), std::move(tgts));
+            }
+        }
+    }
+
     // 3. Configure LLVM 22 in-process parallel ThinLTO.
     llvm::lto::Config conf;
     llvm::Triple targetTriple((triple && triple[0]) ? std::string(triple) : std::string());
@@ -133,7 +360,7 @@ int llgo2_run_thinlto(const char* triple,
     // Harmonize target-cpu / target-features between Go-emitted bitcode and
     // Clang-emitted C/C++ bitcode after cross-module importing so LLVM's
     // inliner can inline imported C functions directly into Go callers.
-    conf.PostImportModuleHook = [](unsigned, const llvm::Module& CM) -> bool {
+    conf.PostImportModuleHook = [&wpdMap](unsigned, const llvm::Module& CM) -> bool {
         auto& M = const_cast<llvm::Module&>(CM);
         std::string commonCPU;
         std::string commonFeats;
@@ -158,15 +385,19 @@ int llgo2_run_thinlto(const char* triple,
                 }
             }
         }
+        run_guarded_wpd(M, wpdMap);
+        llgo2::run_cold_branch_hinting(M);
         return true;
     };
 
-    // M27: Run post-inline LLVM IR Heap-to-Stack promotion, inline TLAB fast-path
-    // allocation, and interpreter switch-latch threading after cross-module ThinLTO.
-    conf.PreCodeGenModuleHook = [](unsigned, const llvm::Module& CM) -> bool {
+    // M27/M28: Run post-inline LLVM IR Heap-to-Stack + stack WB elision, inline TLAB
+    // fast-path allocation (expanded at -O3 with straight-line TLS reuse), and
+    // interpreter switch-latch threading after cross-module ThinLTO.
+    bool aggTlab = (opt_level >= 3);
+    conf.PreCodeGenModuleHook = [aggTlab](unsigned, const llvm::Module& CM) -> bool {
         auto& M = const_cast<llvm::Module&>(CM);
         llgo2::run_post_inline_heap_to_stack(M);
-        llgo2::run_inline_tlab_alloc(M);
+        llgo2::run_inline_tlab_alloc(M, aggTlab);
         llgo2::run_interpreter_switch_threading(M);
         return true;
     };

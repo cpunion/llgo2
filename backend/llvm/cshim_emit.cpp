@@ -635,7 +635,7 @@ int llgo2_compile_unit(llgo2_session* sess,
         // inlines them and drops the body before object emission.
         {
             llvm::StringRef fnName = llfn->getName();
-            uint32_t hintLimit = (opts && opts->opt_level >= 3) ? 48u : 28u;
+            uint32_t hintLimit = (opts && opts->opt_level >= 3) ? 48u : 20u;
             if (avail_ext_syms.count(wf.name)) {
                 llfn->setLinkage(llvm::GlobalValue::AvailableExternallyLinkage);
                 if (opts && opts->opt_level >= 3 && wf.values.size() <= hintLimit &&
@@ -647,16 +647,44 @@ int llgo2_compile_unit(llgo2_session* sess,
                 fnName.contains("$bound") || fnName.contains("[")) {
                 llfn->setLinkage(llvm::GlobalValue::LinkOnceODRLinkage);
             }
-            if (opts && opts->opt_level >= 2 && wf.values.size() <= hintLimit &&
+            if (opts && opts->opt_level >= 2 &&
                 !llfn->hasFnAttribute(llvm::Attribute::NoInline) &&
                 !fnName.ends_with(".init") && !fnName.contains(".init.") &&
                 !fnName.contains("$resume") && !fnName.contains("$gentry") &&
                 !fnName.contains("$alloc") && !fnName.contains("$gspawn")) {
-                bool hasHeapAlloc = false;
-                for (const auto& v : wf.values) {
-                    if (v.op == OpHeapAlloc) { hasHeapAlloc = true; break; }
+                bool addHint = false;
+                if (wf.values.size() <= hintLimit) {
+                    for (const auto& v : wf.values) {
+                        if (v.op == OpHeapAlloc) { addHint = true; break; }
+                    }
                 }
-                if (hasHeapAlloc) {
+                // At -O3, also mark compact loop-free helper/leaf functions with InlineHint
+                // (strictly excluding defer/EH, concurrency, and interface-dispatch functions
+                // so cold locked/defer helpers like loadLocked never poison large hot loops!).
+                if (!addHint && opts->opt_level >= 3 && wf.values.size() <= 160u && wf.blocks.size() <= 28u) {
+                    bool hasBackedge = false;
+                    for (uint32_t bi = 0; bi < wf.blocks.size(); bi++) {
+                        for (uint32_t succ : wf.blocks[bi].succs) {
+                            if (succ <= bi) { hasBackedge = true; break; }
+                        }
+                        if (hasBackedge) break;
+                    }
+                    bool hasHeavyOp = false;
+                    if (!hasBackedge) {
+                        for (const auto& v : wf.values) {
+                            if (v.op == OpDeferPush || v.op == OpDeferRun || v.op == OpRecover ||
+                                v.op == OpGoSpawn || v.op == OpChanSend || v.op == OpChanRecv ||
+                                v.op == OpChanSelect || v.op == OpIfaceInvoke) {
+                                hasHeavyOp = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!hasBackedge && !hasHeavyOp) {
+                        addHint = true;
+                    }
+                }
+                if (addHint) {
                     llfn->addFnAttr(llvm::Attribute::InlineHint);
                 }
             }
@@ -1533,6 +1561,9 @@ int llgo2_compile_unit(llgo2_session* sess,
                         }
                         bool isWB = (wv.op == OpWriteBarrier) && !ul.is_wasm && !ul.is_embedded;
                         llvm::Value* ptr = llvals[arg_of(wv, 0)];
+                        if (isWB && ptr && llvm::isa<llvm::AllocaInst>(ptr->stripInBoundsOffsets())) {
+                            isWB = false;
+                        }
                         if (storeCopySrc[vid] != kNoValue) {
                             uint32_t ldId = storeCopySrc[vid];
                             llvm::Value* srcPtr = llvals[arg_of(wf.values[ldId], 0)];

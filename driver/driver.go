@@ -368,12 +368,21 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 
 	// Kick off runtime C compilation concurrently with Go package compilation.
 	type rtRes struct {
-		obj string
-		err error
+		obj     string
+		bcPaths []string
+		err     error
 	}
+	isFreestandingEarly := req.Target != nil && (req.Target.IsWasm() || req.Target.Embedded)
+	_, hasLTOLinkerEarly := req.Backend.(backend.LTOLinker)
+	wantRuntimeLTO := req.Opts.EnableLTO && !isFreestandingEarly && hasLTOLinkerEarly && !req.CompileOnly && req.Opts.PGOGenDir == ""
 	rtCh := make(chan rtRes, 1)
 	if req.RuntimeC != "" && !req.CompileOnly {
 		go func() {
+			if wantRuntimeLTO {
+				bcs, coldArc, rerr := cache.GetOrCompileRuntimeThinLTO(req.RuntimeC, req.Target, targetFP, req.Opts.OptLevel, tmpDir)
+				rtCh <- rtRes{obj: coldArc, bcPaths: bcs, err: rerr}
+				return
+			}
 			obj, rerr := cache.GetOrCompileRuntimeForTarget(req.RuntimeC, req.Target, targetFP, req.Opts.OptLevel, tmpDir)
 			rtCh <- rtRes{obj: obj, err: rerr}
 		}()
@@ -641,6 +650,18 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	pruneReflect := false
 	needFieldTrack := req.FieldTrackSym != "" && HasGoExperiment("fieldtrack") && len(pkgs) > 0
 	var ftReachRep *reach.Report
+	pgoKeySuffix := ""
+	if req.Opts.PGOGenDir != "" {
+		ph := sha256.Sum256([]byte("gen:" + req.Opts.PGOGenDir))
+		pgoKeySuffix = "_pgogen_" + hex.EncodeToString(ph[:4])
+	} else if req.Opts.PGOProfile != "" {
+		ph := sha256.New()
+		ph.Write([]byte("use:" + req.Opts.PGOProfile))
+		if data, rerr := os.ReadFile(req.Opts.PGOProfile); rerr == nil {
+			ph.Write(data)
+		}
+		pgoKeySuffix = "_pgouse_" + hex.EncodeToString(ph.Sum(nil)[:6])
+	}
 	wantOptReach := req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo && len(pkgs) > 0
 	var reachCacheKey string
 
@@ -667,7 +688,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 
 		// Warm-build fast path: look up cached whole-program reachability plan
 		// keyed by dependency ActionIDs + entry package's interprocedural ref graph.
-		if wantOptReach && !needFieldTrack && len(req.StringOverrides) == 0 && cache != nil {
+		if wantOptReach && !needFieldTrack && len(req.StringOverrides) == 0 && pgoKeySuffix == "" && cache != nil {
 			if entryR, ok := ensureHIR(entryPath); ok {
 				reachCacheKey = computeReachCacheKey(targetFP, pkgs, actionIDs, entryPath, entryR, asmRefs)
 				if raw, hit := cache.LookupReach(reachCacheKey); hit {
@@ -818,6 +839,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			if useLTO {
 				objKey += "_lto"
 			}
+			if pgoKeySuffix != "" {
+				objKey += pgoKeySuffix
+			}
 			objKeysByPath[pf.ImportPath] = objKey
 			if cached, hit := cache.LookupObjs(objKey); hit {
 				cachedObjByPath[pf.ImportPath] = cached
@@ -857,6 +881,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		}
 		if useLTO {
 			objKey += "_lto"
+		}
+		if pgoKeySuffix != "" {
+			objKey += pgoKeySuffix
 		}
 		objKeysByPath[pf.ImportPath] = objKey
 		if cached, hit := cache.LookupObjs(objKey); hit {
@@ -1354,6 +1381,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	}
 
 	allLibs := append(append([]string(nil), req.ExtraLibs...), extraLinkFlags...)
+	if req.Opts.PGOGenDir != "" {
+		allLibs = append(allLibs, "-fprofile-instr-generate")
+	}
 	if req.Target != nil && !req.Target.Embedded && !req.Target.IsWasm() && req.Target.GOOS == "darwin" {
 		allLibs = append(allLibs, "-lresolv", "-Wl,-stack_size,0x2000000")
 		if req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo {
@@ -1404,13 +1434,20 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 				nativeObjs = append(nativeObjs, p)
 			}
 		}
+		if len(rt.bcPaths) > 0 {
+			bcFiles = append(bcFiles, rt.bcPaths...)
+		}
 		if len(bcFiles) > 0 {
+			var wpdTargets map[string][]string
+			if reachRep != nil && !req.Opts.DebugInfo {
+				wpdTargets = collectWholeProgramDevirtTargets(hirReaders, reachRep)
+			}
 			ltoOutDir := filepath.Join(tmpDir, "lto_objs")
 			ltoCacheDir := ""
 			if req.CacheDir != "" {
 				ltoCacheDir = filepath.Join(req.CacheDir, "thinlto")
 			}
-			ltoObjs, lerr := ltoLinker.LinkThinLTO(bcFiles, ltoOutDir, ltoCacheDir, req.Opts.OptLevel)
+			ltoObjs, lerr := ltoLinker.LinkThinLTO(bcFiles, ltoOutDir, ltoCacheDir, req.Opts.OptLevel, wpdTargets)
 			if lerr != nil {
 				apiWg.Wait()
 				return stats, fmt.Errorf("driver: ThinLTO failed: %w", lerr)
@@ -1450,6 +1487,102 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			stats.TotalPackages, stats.CacheHits, stats.CacheMisses, stats.CompiledPkgs)
 	}
 	return stats, nil
+}
+
+func collectWholeProgramDevirtTargets(readers map[string]*hir.Reader, reachRep *reach.Report) map[string][]string {
+	if reachRep == nil || len(readers) == 0 {
+		return nil
+	}
+	slotSet := make(map[string]map[string]struct{})
+	ifaceKeyFor := func(pkg *hir.Package, ifaceTid hir.TypeID) string {
+		if pkg == nil || ifaceTid == 0 || int(ifaceTid) >= len(pkg.Types) {
+			return ""
+		}
+		td := pkg.Types[ifaceTid]
+		if td.Kind != hir.TypeInterface || len(td.Fields) == 0 {
+			return ""
+		}
+		var b strings.Builder
+		for mi, f := range td.Fields {
+			if mi > 0 {
+				b.WriteByte(';')
+			}
+			b.WriteString(pkg.Str(f.Name))
+			b.WriteByte('(')
+			if f.Type > 0 && int(f.Type) < len(pkg.Types) {
+				firstOut := true
+				for _, pfd := range pkg.Types[f.Type].Fields {
+					var pk uint8
+					if pfd.Type > 0 && int(pfd.Type) < len(pkg.Types) {
+						pk = uint8(pkg.Types[pfd.Type].Kind)
+					}
+					if pfd.Offset == 0 {
+						fmt.Fprintf(&b, "%d,", pk)
+					} else {
+						if firstOut {
+							b.WriteString("->")
+							firstOut = false
+						}
+						fmt.Fprintf(&b, "%d,", pk)
+					}
+				}
+			}
+			b.WriteByte(')')
+		}
+		return b.String()
+	}
+	for impPath, r := range readers {
+		if r == nil || r.Pkg == nil || !reachRep.ReachablePkgs[impPath] {
+			continue
+		}
+		keepVTs := reachRep.ReachableVTables[impPath]
+		pkg := r.Pkg
+		for vi := range pkg.VTables {
+			if keepVTs != nil && !keepVTs[vi] {
+				continue
+			}
+			vt := &pkg.VTables[vi]
+			if len(vt.Methods) == 0 || vt.IfaceType == 0 {
+				continue
+			}
+			ikey := ifaceKeyFor(pkg, vt.IfaceType)
+			if ikey == "" {
+				continue
+			}
+			for si, msymID := range vt.Methods {
+				msym := pkg.Str(msymID)
+				if msym == "" {
+					continue
+				}
+				k := fmt.Sprintf("%s#%d", ikey, si)
+				s := slotSet[k]
+				if s == nil {
+					s = make(map[string]struct{}, 2)
+					slotSet[k] = s
+				}
+				s[msym] = struct{}{}
+			}
+		}
+	}
+	if len(slotSet) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(slotSet))
+	for k, s := range slotSet {
+		if len(s) == 0 || len(s) > 2 {
+			continue
+		}
+		tgts := make([]string, 0, len(s))
+		for sym := range s {
+			tgts = append(tgts, sym)
+		}
+		sort.Strings(tgts)
+		out[k] = tgts
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func hirUsesRuntimeBuiltins(r *hir.Reader) bool {

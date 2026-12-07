@@ -26,6 +26,8 @@ typedef struct llgo2_compile_opts {
     uint8_t debug_info;
     uint8_t float_to_uint32_sat;
     uint8_t goroot_minor; // 0 = default (27); e.g. 22..27 for abi.MapType / KindDirectIface
+    const char* pgo_profile; // optional .profdata path for LLVM IR PGO use
+    const char* pgo_gen_dir; // optional directory for LLVM IR PGO instrumentation
 } llgo2_compile_opts;
 
 typedef struct llgo2_compile_result {
@@ -68,6 +70,9 @@ int llgo2_run_thinlto(const char* triple,
                       const char* out_dir,
                       const char* const* bc_paths,
                       size_t num_bc,
+                      const char* const* wpd_keys,
+                      const char* const* wpd_targets,
+                      size_t num_wpd,
                       char*** out_obj_paths,
                       size_t* num_out_objs,
                       char** err_out);

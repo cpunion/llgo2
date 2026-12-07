@@ -1,4 +1,5 @@
 #include "cshim_internal.h"
+#include "llvm/IR/MDBuilder.h"
 
 #include <functional>
 
@@ -171,6 +172,17 @@ void emit_make_interface(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
             cVal && cVal->isNullValue() && sz <= 64) {
             // Compile-time zero value <= 64 B: zero-alloc immutable table.
             dataPtr = getZeroVal64();
+        } else if (auto* cVal = llvm::dyn_cast<llvm::Constant>(val);
+                   cVal && !llvm::isa<llvm::UndefValue>(cVal) && val->getType()->isSized() && !ul.is_wasm) {
+            // Compile-time constant value (string literals, ints, floats, const structs):
+            // Go interface payloads are immutable, so emit a read-only unnamed_addr constant
+            // global (0 heap allocs, 0 write barriers, ~100 B smaller per panic("const")!).
+            auto* constGV = new llvm::GlobalVariable(
+                mod, val->getType(), /*isConstant=*/true,
+                llvm::GlobalValue::PrivateLinkage, cVal, ".box.c");
+            constGV->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+            constGV->setAlignment(llvm::Align(8));
+            dataPtr = constGV;
         } else if ((vkind == TypeBool || vkind == TypeUint8) && val->getType()->isIntegerTy()) {
             // bool / uint8 (0..255): unconditional zero-alloc lookup in staticuint64s[256].
             llvm::Value* idx = builder.CreateZExtOrTrunc(val, i64Ty);
@@ -300,6 +312,42 @@ void emit_iface_invoke(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, con
     llvm::CallInst* ci = builder.CreateCall(fty, fnPtr, cargs);
     if (ifSRetTy != nullptr) {
         ci->addParamAttr(0, llvm::Attribute::getWithStructRetType(sess->ctx, ifSRetTy));
+    }
+    // M28: Tag non-empty interface calls with canonical method-set+signature key
+    // when emitting ThinLTO bitcode so llgo2_run_thinlto can perform 100%-sound
+    // guarded whole-program devirtualization (monomorphic & bimorphic).
+    if (fctx.opts && fctx.opts->emit_bitcode && !ul.is_wasm && !ul.is_embedded &&
+        ifaceTid < ul.types.size() && ul.types[ifaceTid].kind == TypeInterface &&
+        !ul.types[ifaceTid].fields.empty() && wv.aux_int >= 0) {
+        std::string wpdKey;
+        const auto& mfds = ul.types[ifaceTid].fields;
+        for (size_t mi = 0; mi < mfds.size(); mi++) {
+            if (mi > 0) wpdKey.push_back(';');
+            wpdKey += mfds[mi].name;
+            wpdKey.push_back('(');
+            uint32_t msig = mfds[mi].type;
+            if (msig > 0 && msig < ul.types.size()) {
+                bool firstOut = true;
+                for (const auto& pfd : ul.types[msig].fields) {
+                    uint8_t pk = (pfd.type > 0 && pfd.type < ul.types.size()) ? ul.types[pfd.type].kind : 0;
+                    if (pfd.offset == 0) {
+                        wpdKey += std::to_string(static_cast<unsigned>(pk));
+                        wpdKey.push_back(',');
+                    } else {
+                        if (firstOut) {
+                            wpdKey += "->";
+                            firstOut = false;
+                        }
+                        wpdKey += std::to_string(static_cast<unsigned>(pk));
+                        wpdKey.push_back(',');
+                    }
+                }
+            }
+            wpdKey.push_back(')');
+        }
+        wpdKey.push_back('#');
+        wpdKey += std::to_string(wv.aux_int);
+        ci->setMetadata("llgo2.iface", llvm::MDNode::get(sess->ctx, {llvm::MDString::get(sess->ctx, wpdKey)}));
     }
     if (!ul.is_wasm && !fctx.eh_lpad_bb && !fctx.coro_has_defer && ifSRetTy == nullptr &&
         wf.name.find("$prom$") != std::string::npos && str_ends_with(wf.name, "$iface") &&
@@ -645,22 +693,65 @@ void emit_type_assert(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm
     builder.SetInsertPoint(chkBB);
     llvm::Value* rtypePtr = srcIsEmpty ? vtPtr : builder.CreateLoad(
         ptrTy, builder.CreateInBoundsGEP(ptrTy, vtPtr, llvm::ConstantInt::get(ul.wordIntTy(), 1)));
-    auto* i32Ty = llvm::Type::getInt32Ty(sess->ctx);
-    llvm::Value* hashPtr = builder.CreateStructGEP(ul.rtypeStructTy(), rtypePtr, 2);
-    llvm::Value* actualHash = builder.CreateLoad(i32Ty, hashPtr);
-    llvm::Value* match = builder.CreateICmpEQ(actualHash, llvm::ConstantInt::get(i32Ty, static_cast<uint32_t>(wv.aux_int)));
     uint32_t targetTid = dstTidForMsg;
-    llvm::BasicBlock* missFromSlow = nullptr;
+    llvm::SmallVector<llvm::BasicBlock*, 2> missRTypePreds;
     if (!ul.is_wasm && targetTid > 0 && targetTid < ul.types.size()) {
-        auto* slowChkBB = llvm::BasicBlock::Create(sess->ctx, "ta.slow", llfn);
-        builder.CreateCondBr(match, hitBB, slowChkBB);
-        builder.SetInsertPoint(slowChkBB);
         llvm::Constant* targetRT = emit_or_get_rtype(sess, mod, ul, targetTid);
-        llvm::Value* eqSlow = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_rtype_eq"), {rtypePtr, targetRT});
-        builder.CreateCondBr(eqSlow, hitBB, missBB);
-        missFromSlow = slowChkBB;
+        auto isNamedTid = [&](uint32_t tid) -> bool {
+            if (tid == 0 || tid >= ul.types.size()) return false;
+            const auto& t = ul.types[tid];
+            return (t.kind >= TypeBool && t.kind <= TypeUnsafePtr) ||
+                   t.kind == TypeComplex64 || t.kind == TypeComplex128 ||
+                   !t.name.empty();
+        };
+        auto* baseGV = llvm::dyn_cast<llvm::GlobalVariable>(targetRT->stripPointerCasts());
+        bool isCanonTarget = (baseGV != nullptr && baseGV->hasLinkOnceODRLinkage());
+        bool targetNamed = isNamedTid(targetTid);
+        bool targetPtrToNamed = (ul.types[targetTid].kind == TypePointer &&
+                                 isNamedTid(ul.types[targetTid].elem));
+        // M28: Canonical named types and canonical pointers-to-named types have a
+        // unique LinkOnceODR *abi.Type address across the whole program (and
+        // elemRT->ptr_to_this is registered in global_ctors before Go code runs),
+        // so single-instruction pointer equality is exact with zero rtype loads or calls!
+        bool exactPtrOnly = isCanonTarget && (targetNamed || targetPtrToNamed);
+        llvm::Value* ptrEq = builder.CreateICmpEQ(rtypePtr, targetRT);
+        if (exactPtrOnly) {
+            builder.CreateCondBr(ptrEq, hitBB, missBB);
+            missRTypePreds.push_back(chkBB);
+        } else {
+            // For unnamed / local types, hit immediately on pointer match, then reject
+            // mismatched kind or namedness inline before calling __llgo2_rtype_eq.
+            auto* kindChkBB = llvm::BasicBlock::Create(sess->ctx, "ta.kind", llfn);
+            auto* slowChkBB = llvm::BasicBlock::Create(sess->ctx, "ta.slow", llfn);
+            builder.CreateCondBr(ptrEq, hitBB, kindChkBB);
+
+            builder.SetInsertPoint(kindChkBB);
+            auto* i8Ty = llvm::Type::getInt8Ty(sess->ctx);
+            llvm::Value* kindVal = builder.CreateLoad(i8Ty, builder.CreateStructGEP(ul.rtypeStructTy(), rtypePtr, 6));
+            llvm::Value* kindLow = builder.CreateAnd(kindVal, llvm::ConstantInt::get(i8Ty, 0x1Fu));
+            uint8_t wantKind = UnitLowering::toGoABIKind(ul.types[targetTid].kind) & 0x1Fu;
+            llvm::Value* kindEq = builder.CreateICmpEQ(kindLow, llvm::ConstantInt::get(i8Ty, wantKind));
+            llvm::Value* tflagVal = builder.CreateLoad(i8Ty, builder.CreateStructGEP(ul.rtypeStructTy(), rtypePtr, 3));
+            llvm::Value* namedBit = builder.CreateAnd(tflagVal, llvm::ConstantInt::get(i8Ty, 4u));
+            llvm::Value* namedEq = builder.CreateICmpEQ(namedBit, llvm::ConstantInt::get(i8Ty, targetNamed ? 4u : 0u));
+            llvm::Value* maybeSame = builder.CreateAnd(kindEq, namedEq);
+            llvm::MDBuilder mdb(sess->ctx);
+            auto* slowBr = builder.CreateCondBr(maybeSame, slowChkBB, missBB);
+            slowBr->setMetadata(llvm::LLVMContext::MD_prof, mdb.createBranchWeights(1, 2000));
+            missRTypePreds.push_back(kindChkBB);
+
+            builder.SetInsertPoint(slowChkBB);
+            llvm::Value* eqSlow = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_rtype_eq"), {rtypePtr, targetRT});
+            builder.CreateCondBr(eqSlow, hitBB, missBB);
+            missRTypePreds.push_back(slowChkBB);
+        }
     } else {
+        auto* i32Ty = llvm::Type::getInt32Ty(sess->ctx);
+        llvm::Value* hashPtr = builder.CreateStructGEP(ul.rtypeStructTy(), rtypePtr, 2);
+        llvm::Value* actualHash = builder.CreateLoad(i32Ty, hashPtr);
+        llvm::Value* match = builder.CreateICmpEQ(actualHash, llvm::ConstantInt::get(i32Ty, static_cast<uint32_t>(wv.aux_int)));
         builder.CreateCondBr(match, hitBB, missBB);
+        missRTypePreds.push_back(chkBB);
     }
 
     builder.SetInsertPoint(hitBB);
@@ -669,9 +760,11 @@ void emit_type_assert(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm
 
     builder.SetInsertPoint(missBB);
     if (!commaOk) {
-        auto* missRTPhi = builder.CreatePHI(ptrTy, 2);
+        auto* missRTPhi = builder.CreatePHI(ptrTy, static_cast<unsigned>(1 + missRTypePreds.size()));
         missRTPhi->addIncoming(llvm::ConstantPointerNull::get(ptrTy), entryBB);
-        missRTPhi->addIncoming(rtypePtr, missFromSlow ? missFromSlow : chkBB);
+        for (llvm::BasicBlock* mp : missRTypePreds) {
+            missRTPhi->addIncoming(rtypePtr, mp);
+        }
         llvm::Constant* panicTargetRT = (!ul.is_wasm && targetTid > 0 && targetTid < ul.types.size())
             ? emit_or_get_rtype(sess, mod, ul, targetTid)
             : llvm::ConstantPointerNull::get(ptrTy);

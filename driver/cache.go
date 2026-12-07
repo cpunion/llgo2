@@ -397,6 +397,8 @@ func (c *Cache) GetOrCompileRuntimeForTarget(runtimeC string, spec *target.Spec,
 	switch opt {
 	case backend.OptO0:
 		optFlag = "-O0"
+	case backend.OptO3:
+		optFlag = "-O3"
 	case backend.OptOz, backend.OptOs:
 		optFlag = "-Oz"
 	}
@@ -575,6 +577,233 @@ func (c *Cache) GetOrCompileRuntimeForTarget(runtimeC string, spec *target.Spec,
 		_ = writeAtomic(metaPath, []byte(fmt.Sprintf("%d\n%d\n%s\n", maxMtime, sumSize, key)))
 	}
 	return outPath, nil
+}
+
+// GetOrCompileRuntimeThinLTO compiles hot modular C runtime units (GC/WB, iface,
+// RTTI/hash, str/slice, chan, core) to ThinLTO bitcode (.bc) so LLVM 22 ThinLTO
+// inlines C runtime fast paths directly into Go callers and eliminates DYLD stubs,
+// while archiving the remaining cold/signal/coro units into a native companion .a.
+func (c *Cache) GetOrCompileRuntimeThinLTO(runtimeC string, spec *target.Spec, targetFP string, opt backend.OptLevel, tmpDir string) ([]string, string, error) {
+	if runtimeC == "" || (spec != nil && (spec.IsWasm() || spec.Embedded)) || filepath.Base(runtimeC) != "llgo2_rt.c" {
+		obj, err := c.GetOrCompileRuntimeForTarget(runtimeC, spec, targetFP, opt, tmpDir)
+		return nil, obj, err
+	}
+	rtDir := filepath.Dir(runtimeC)
+	rtCoreH := filepath.Join(rtDir, "rt_core.h")
+	if _, err := os.Stat(rtCoreH); err != nil {
+		obj, err := c.GetOrCompileRuntimeForTarget(runtimeC, spec, targetFP, opt, tmpDir)
+		return nil, obj, err
+	}
+	entries, err := os.ReadDir(rtDir)
+	if err != nil {
+		obj, err := c.GetOrCompileRuntimeForTarget(runtimeC, spec, targetFP, opt, tmpDir)
+		return nil, obj, err
+	}
+	var rtFiles, hotUnits, coldUnits []string
+	var maxMtime, sumSize int64
+	hotSet := map[string]bool{
+		"rt_alloc_gc.c":  true,
+		"rt_iface.c":     true,
+		"rt_rtti_hash.c": true,
+		"rt_str_slice.c": true,
+		"rt_chan.c":      true,
+		"rt_core.c":      true,
+	}
+	for _, de := range entries {
+		if de.IsDir() {
+			continue
+		}
+		name := de.Name()
+		if !strings.HasSuffix(name, ".c") && !strings.HasSuffix(name, ".h") {
+			continue
+		}
+		full := filepath.Join(rtDir, name)
+		if st, serr := de.Info(); serr == nil {
+			rtFiles = append(rtFiles, full)
+			if mt := st.ModTime().UnixNano(); mt > maxMtime {
+				maxMtime = mt
+			}
+			sumSize += st.Size()
+		}
+		if strings.HasPrefix(name, "rt_") && strings.HasSuffix(name, ".c") {
+			if hotSet[name] {
+				hotUnits = append(hotUnits, full)
+			} else {
+				coldUnits = append(coldUnits, full)
+			}
+		}
+	}
+	if len(hotUnits) == 0 {
+		obj, err := c.GetOrCompileRuntimeForTarget(runtimeC, spec, targetFP, opt, tmpDir)
+		return nil, obj, err
+	}
+	sort.Strings(rtFiles)
+	sort.Strings(hotUnits)
+	sort.Strings(coldUnits)
+
+	optFlag := "-O2"
+	switch opt {
+	case backend.OptO0:
+		optFlag = "-O0"
+	case backend.OptO3:
+		optFlag = "-O3"
+	case backend.OptOz, backend.OptOs:
+		optFlag = "-Oz"
+	}
+	goos := ""
+	goarch := ""
+	if spec != nil {
+		goos = spec.GOOS
+		goarch = spec.GOARCH
+	}
+	baseFlags := []string{"-c", optFlag, "-ffunction-sections", "-fdata-sections", "-funwind-tables", "-fexceptions"}
+	if goos == "darwin" {
+		baseFlags = append(baseFlags, "-mmacosx-version-min=14.0")
+	}
+	bcFlags := append([]string(nil), baseFlags...)
+	bcFlags = append(bcFlags, "-flto=thin")
+	if goos == "darwin" && goarch == "arm64" {
+		bcFlags = append(bcFlags, "-mcpu=apple-m1")
+	}
+	ccFlagsKey := strings.Join(bcFlags, " ")
+
+	checkBundle := func(dir string) ([]string, string, bool) {
+		coldArc := filepath.Join(dir, "cold.a")
+		if len(coldUnits) > 0 {
+			if _, err := os.Stat(coldArc); err != nil {
+				return nil, "", false
+			}
+		} else {
+			coldArc = ""
+		}
+		bcs := make([]string, len(hotUnits))
+		for i, src := range hotUnits {
+			p := filepath.Join(dir, strings.TrimSuffix(filepath.Base(src), ".c")+".bc")
+			if _, err := os.Stat(p); err != nil {
+				return nil, "", false
+			}
+			bcs[i] = p
+		}
+		return bcs, coldArc, true
+	}
+
+	var metaPath string
+	if c != nil && c.Dir != "" && sumSize > 0 {
+		mh := sha256.Sum256([]byte(fmt.Sprintf("rtlto_v1\x00%s\x00%s\x00%s\x00%s\x00%d\x00%d", runtimeC, goos, targetFP, ccFlagsKey, opt, len(rtFiles))))
+		metaPath = filepath.Join(c.Dir, "rtltometa_"+hex.EncodeToString(mh[:8])+".txt")
+		if mb, err := os.ReadFile(metaPath); err == nil {
+			parts := strings.Split(strings.TrimSpace(string(mb)), "\n")
+			if len(parts) == 3 {
+				mt, e1 := strconv.ParseInt(parts[0], 10, 64)
+				sz, e2 := strconv.ParseInt(parts[1], 10, 64)
+				if e1 == nil && e2 == nil && mt == maxMtime && sz == sumSize {
+					if bcs, arc, ok := checkBundle(filepath.Join(c.Dir, parts[2])); ok {
+						return bcs, arc, nil
+					}
+				}
+			}
+		}
+	}
+
+	h := sha256.New()
+	fmt.Fprintf(h, "rt=lto_v1\ngoos=%s\ntarget=%s\ncc=%s\nopt=%d\n", goos, targetFP, ccFlagsKey, opt)
+	for _, f := range rtFiles {
+		data, rerr := os.ReadFile(f)
+		if rerr != nil {
+			return nil, "", rerr
+		}
+		fmt.Fprintf(h, "f=%s\nlen=%d\n", filepath.Base(f), len(data))
+		h.Write(data)
+	}
+	key := "rt_lto_" + hex.EncodeToString(h.Sum(nil))[:20]
+	bundleDir := filepath.Join(tmpDir, key)
+	if c != nil && c.Dir != "" {
+		bundleDir = filepath.Join(c.Dir, key)
+		if bcs, arc, ok := checkBundle(bundleDir); ok {
+			if metaPath != "" && sumSize > 0 {
+				_ = writeAtomic(metaPath, []byte(fmt.Sprintf("%d\n%d\n%s\n", maxMtime, sumSize, key)))
+			}
+			return bcs, arc, nil
+		}
+	}
+
+	seq := atomic.AddUint64(&atomicTmpSeq, 1)
+	stageDir := filepath.Join(tmpDir, fmt.Sprintf("rtltostage_%d_%d", os.Getpid(), seq))
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+		return nil, "", err
+	}
+	defer os.RemoveAll(stageDir)
+	if err := os.MkdirAll(bundleDir, 0o755); err != nil {
+		return nil, "", err
+	}
+
+	totalUnits := len(hotUnits) + len(coldUnits)
+	coldObjs := make([]string, len(coldUnits))
+	bcOut := make([]string, len(hotUnits))
+	errs := make([]error, totalUnits)
+	var wg sync.WaitGroup
+	for i, unitPath := range hotUnits {
+		wg.Add(1)
+		go func(idx int, src string) {
+			defer wg.Done()
+			name := strings.TrimSuffix(filepath.Base(src), ".c") + ".bc"
+			tmpBC := filepath.Join(stageDir, name)
+			args := append(append([]string(nil), bcFlags...), "-include", rtCoreH, src, "-o", tmpBC)
+			if out, err := exec.Command("clang", args...).CombinedOutput(); err != nil {
+				errs[idx] = fmt.Errorf("driver: compile ThinLTO runtime %s failed: %v\n%s", filepath.Base(src), err, string(out))
+				return
+			}
+			dstBC := filepath.Join(bundleDir, name)
+			data, rerr := os.ReadFile(tmpBC)
+			if rerr != nil {
+				errs[idx] = rerr
+				return
+			}
+			if werr := writeAtomic(dstBC, data); werr != nil {
+				errs[idx] = werr
+				return
+			}
+			bcOut[idx] = dstBC
+		}(i, unitPath)
+	}
+	for i, unitPath := range coldUnits {
+		wg.Add(1)
+		go func(idx int, src string) {
+			defer wg.Done()
+			obj := filepath.Join(stageDir, fmt.Sprintf("%02d_%s.o", idx, strings.TrimSuffix(filepath.Base(src), ".c")))
+			args := append(append([]string(nil), baseFlags...), "-include", rtCoreH, src, "-o", obj)
+			if out, err := exec.Command("clang", args...).CombinedOutput(); err != nil {
+				errs[len(hotUnits)+idx] = fmt.Errorf("driver: compile cold runtime %s failed: %v\n%s", filepath.Base(src), err, string(out))
+				return
+			}
+			coldObjs[idx] = obj
+		}(i, unitPath)
+	}
+	wg.Wait()
+	for _, e := range errs {
+		if e != nil {
+			return nil, "", e
+		}
+	}
+
+	coldArc := ""
+	if len(coldObjs) > 0 {
+		coldArc = filepath.Join(bundleDir, "cold.a")
+		tmpArc := fmt.Sprintf("%s.%d.%d.tmp.a", coldArc, os.Getpid(), seq)
+		arArgs := append([]string{"rcs", tmpArc}, coldObjs...)
+		if out, err := exec.Command("ar", arArgs...).CombinedOutput(); err != nil {
+			_ = os.Remove(tmpArc)
+			return nil, "", fmt.Errorf("driver: archive cold runtime failed: %v\n%s", err, string(out))
+		}
+		if err := os.Rename(tmpArc, coldArc); err != nil {
+			_ = os.Remove(tmpArc)
+			return nil, "", err
+		}
+	}
+	if metaPath != "" && sumSize > 0 {
+		_ = writeAtomic(metaPath, []byte(fmt.Sprintf("%d\n%d\n%s\n", maxMtime, sumSize, key)))
+	}
+	return bcOut, coldArc, nil
 }
 
 var atomicTmpSeq uint64

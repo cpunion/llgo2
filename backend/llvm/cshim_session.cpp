@@ -17,6 +17,7 @@
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ModRef.h"
+#include "llvm/Support/PGOOptions.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
@@ -93,6 +94,51 @@ struct H2SCaptureTracker : public llvm::CaptureTracker {
 
 } // namespace
 
+// M28: Attach static cold branch weights (`MD_prof {2000, 1}`) to branches leading
+// to cold runtime paths (`Attribute::Cold` calls such as panic/slice_grow/yield or
+// `unreachable`). This discounts cold blocks in LLVM InlineCost (unlocking inlining
+// of error-checked helpers into large interpreter loops) and improves block placement
+// and register allocation priority on hot arms.
+void run_cold_branch_hinting(llvm::Module& mod) {
+    auto& ctx = mod.getContext();
+    llvm::MDBuilder MDB(ctx);
+    llvm::MDNode* trueLikely = MDB.createBranchWeights(2000, 1);
+    llvm::MDNode* falseLikely = MDB.createBranchWeights(1, 2000);
+
+    auto isColdBlock = [](const llvm::BasicBlock* BB) -> bool {
+        if (!BB) return false;
+        const llvm::Instruction* term = BB->getTerminator();
+        if (llvm::isa_and_nonnull<llvm::UnreachableInst>(term)) return true;
+        unsigned count = 0;
+        for (const llvm::Instruction& I : *BB) {
+            if (++count > 16) break;
+            if (auto* CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+                if (auto* Callee = CB->getCalledFunction()) {
+                    if (Callee->hasFnAttribute(llvm::Attribute::Cold)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
+
+    for (llvm::Function& F : mod) {
+        if (F.isDeclaration() || F.empty() || F.hasOptNone()) continue;
+        for (llvm::BasicBlock& BB : F) {
+            auto* BI = llvm::dyn_cast<llvm::BranchInst>(BB.getTerminator());
+            if (!BI || !BI->isConditional() || BI->getMetadata(llvm::LLVMContext::MD_prof) != nullptr) {
+                continue;
+            }
+            bool c0 = isColdBlock(BI->getSuccessor(0));
+            bool c1 = isColdBlock(BI->getSuccessor(1));
+            if (c0 != c1) {
+                BI->setMetadata(llvm::LLVMContext::MD_prof, c0 ? falseLikely : trueLikely);
+            }
+        }
+    }
+}
+
 void run_post_inline_heap_to_stack(llvm::Module& mod) {
     llvm::Triple triple(mod.getTargetTriple());
     if (triple.isWasm() || triple.getArch() == llvm::Triple::avr ||
@@ -112,8 +158,43 @@ void run_post_inline_heap_to_stack(llvm::Module& mod) {
             continue;
         }
         llvm::StringRef FName = F.getName();
+
+        // M28: Strip post-inline write barriers targeting stack AllocaInst slots
+        // (e.g. inlined struct helpers in runtime.mapaccess2_fast64 writing to local
+        // groupReference allocas). Eliminates both useless runtime WB calls AND
+        // frees LLVM SROA to scalarize stack structs into registers!
+        bool stackWBStripped = false;
+        if (!FName.starts_with("__llgo2_")) {
+            llvm::SmallVector<llvm::CallBase*, 8> deadStackWBs;
+            for (llvm::BasicBlock& BB : F) {
+                for (llvm::Instruction& I : BB) {
+                    auto* CB = llvm::dyn_cast<llvm::CallBase>(&I);
+                    if (!CB || !CB->use_empty() || CB->arg_size() < 1) continue;
+                    auto* Callee = CB->getCalledFunction();
+                    if (!Callee) continue;
+                    llvm::StringRef CName = Callee->getName();
+                    if (CName != "__llgo2_gc_wb_ptr" && CName != "__llgo2_gc_wb_range") continue;
+                    llvm::Value* base = CB->getArgOperand(0)->stripInBoundsOffsets();
+                    if (llvm::isa<llvm::AllocaInst>(base)) {
+                        deadStackWBs.push_back(CB);
+                    }
+                }
+            }
+            for (llvm::CallBase* wbCB : deadStackWBs) {
+                if (auto* wbII = llvm::dyn_cast<llvm::InvokeInst>(wbCB)) {
+                    llvm::BranchInst::Create(wbII->getNormalDest(), wbII->getIterator());
+                    wbII->getUnwindDest()->removePredecessor(wbII->getParent());
+                }
+                wbCB->eraseFromParent();
+                stackWBStripped = true;
+            }
+        }
+
         if (FName.contains("$resume") || FName.contains("$gentry") || FName.contains("$alloc") ||
             FName.starts_with("__llgo2_") || FName.starts_with("runtime.")) {
+            if (stackWBStripped) {
+                modifiedFuncs.push_back(&F);
+            }
             continue;
         }
 
@@ -135,7 +216,12 @@ void run_post_inline_heap_to_stack(llvm::Module& mod) {
                 allocs.push_back(CB);
             }
         }
-        if (allocs.empty()) continue;
+        if (allocs.empty()) {
+            if (stackWBStripped) {
+                modifiedFuncs.push_back(&F);
+            }
+            continue;
+        }
 
         llvm::DominatorTree DT(F);
         llvm::LoopInfo LI(DT);
@@ -277,6 +363,8 @@ void run_post_inline_heap_to_stack(llvm::Module& mod) {
                     }
                 }
             }
+            modifiedFuncs.push_back(&F);
+        } else if (stackWBStripped) {
             modifiedFuncs.push_back(&F);
         }
     }
@@ -478,12 +566,15 @@ void run_interpreter_switch_threading(llvm::Module& mod) {
     }
 }
 
-// M27: Inline LLVM IR TLAB bump-pointer allocation fast path for constant-size
+// M27/M28: Inline LLVM IR TLAB bump-pointer allocation fast path for constant-size
 // small heap allocations (`__llgo2_alloc(1..128)` and `__llgo2_alloc_gc(1..64)`).
 // Runs AFTER `run_post_inline_heap_to_stack` so non-escaping post-inline allocs
 // are still promoted to stack `alloca` first, and every surviving hot small heap
 // alloc executes a 5-8 instruction lock-free TLS bump instead of calling into C.
-void run_inline_tlab_alloc(llvm::Module& mod) {
+// At `-O3`/ThinLTO (`aggressive = true`), covers hot non-cold allocs across larger
+// functions (up to 8 sites/fn) and reuses the TLS mcache pointer across consecutive
+// straight-line allocations with no intervening suspension calls (cutting _tlv_get_addr).
+void run_inline_tlab_alloc(llvm::Module& mod, bool aggressive) {
     llvm::Triple triple(mod.getTargetTriple());
     if (triple.isWasm() || triple.isOSUnknown() || triple.isOSWindows() || !triple.isArch64Bit()) {
         return;
@@ -518,6 +609,7 @@ void run_inline_tlab_alloc(llvm::Module& mod) {
         uint32_t bin;
         uint8_t bm8;
         bool isScan;
+        bool reusePrevMc;
     };
 
     llvm::LLVMContext& ctx = mod.getContext();
@@ -553,6 +645,8 @@ void run_inline_tlab_alloc(llvm::Module& mod) {
         }
     };
 
+    const size_t maxSitesPerFn = aggressive ? 8u : 2u;
+
     for (llvm::Function& F : mod) {
         if (F.isDeclaration() || F.hasOptNone() || F.hasMinSize() || F.hasOptSize()) continue;
         if (F.hasFnAttribute(llvm::Attribute::Cold)) continue;
@@ -577,25 +671,36 @@ void run_inline_tlab_alloc(llvm::Module& mod) {
             }
         }
         if (!anyCandidate) continue;
+        if (aggressive && totalInsns > 1600) continue;
 
-        // Expand ONLY in: (1) allocations inside a loop, OR (2) tiny hot leaf
-        // constructors (<= 24 IR insns, <= 2 alloc sites). Keeps cold/error code compact.
-        bool isSmallHelper = (totalInsns <= 24);
+        bool isSmallHelper = (!aggressive && totalInsns <= 24);
         std::unique_ptr<llvm::DominatorTree> DT;
         std::unique_ptr<llvm::LoopInfo> LI;
-        if (!isSmallHelper) {
+        if (!aggressive && !isSmallHelper) {
             DT = std::make_unique<llvm::DominatorTree>(F);
             LI = std::make_unique<llvm::LoopInfo>(*DT);
             if (LI->empty()) continue;
         }
 
-        llvm::SmallVector<TlabSite, 4> sites;
+        llvm::SmallVector<TlabSite, 8> sites;
         for (llvm::BasicBlock& BB : F) {
             llvm::StringRef bname = BB.getName();
-            if (bname.contains("panic") || bname.contains("unwind") || bname.contains("lpad")) {
+            if (bname.contains("panic") || bname.contains("unwind") || bname.contains("lpad") ||
+                (aggressive && (bname.contains("cold") || llvm::isa_and_nonnull<llvm::UnreachableInst>(BB.getTerminator())))) {
                 continue;
             }
-            if (!isSmallHelper) {
+            if (aggressive) {
+                bool isColdBB = false;
+                for (llvm::Instruction& BI : BB) {
+                    if (auto* CB = llvm::dyn_cast<llvm::CallBase>(&BI)) {
+                        if (auto* cf = CB->getCalledFunction(); cf && cf->hasFnAttribute(llvm::Attribute::Cold)) {
+                            isColdBB = true;
+                            break;
+                        }
+                    }
+                }
+                if (isColdBB) continue;
+            } else if (!isSmallHelper) {
                 llvm::Loop* L = LI->getLoopFor(&BB);
                 if (!L || L->getBlocks().size() > 6) continue;
                 bool hasHeavyCall = false;
@@ -617,36 +722,48 @@ void run_inline_tlab_alloc(llvm::Module& mod) {
                 }
                 if (hasHeavyCall) continue;
             }
+            bool hasPrevInBlock = false;
             for (llvm::Instruction& I : BB) {
                 auto* CI = llvm::dyn_cast<llvm::CallInst>(&I);
-                if (!CI) continue;
+                if (!CI) {
+                    if (llvm::isa<llvm::InvokeInst>(&I)) {
+                        hasPrevInBlock = false;
+                    }
+                    continue;
+                }
                 llvm::Function* callee = CI->getCalledFunction();
-                if (!callee) continue;
-                if (callee != allocNoScanFn && callee != allocGCFn) continue;
-                if (CI->arg_size() < 1) continue;
+                if (callee != allocNoScanFn && callee != allocGCFn) {
+                    if (!llvm::isa<llvm::IntrinsicInst>(CI) &&
+                        !(callee && (callee->getName() == "__llgo2_gc_wb_ptr" ||
+                                     callee->getName() == "__llgo2_gc_wb_range"))) {
+                        hasPrevInBlock = false;
+                    }
+                    continue;
+                }
+                if (CI->arg_size() < 1) { hasPrevInBlock = false; continue; }
                 auto* szC = llvm::dyn_cast<llvm::ConstantInt>(CI->getArgOperand(0));
-                if (!szC) continue;
+                if (!szC) { hasPrevInBlock = false; continue; }
                 int64_t sz = szC->getSExtValue();
-                if (sz < 1 || sz > 128) continue;
+                if (sz < 1 || sz > 128) { hasPrevInBlock = false; continue; }
 
                 int64_t pd = 0;
                 uint64_t bm = 0;
                 bool isScan = false;
                 if (callee == allocGCFn) {
-                    if (CI->arg_size() < 3) continue;
+                    if (CI->arg_size() < 3) { hasPrevInBlock = false; continue; }
                     auto* pdC = llvm::dyn_cast<llvm::ConstantInt>(CI->getArgOperand(1));
                     auto* bmC = llvm::dyn_cast<llvm::ConstantInt>(CI->getArgOperand(2));
-                    if (!pdC || !bmC) continue;
+                    if (!pdC || !bmC) { hasPrevInBlock = false; continue; }
                     pd = pdC->getSExtValue();
                     if (pd > sz) pd = sz;
                     if (pd < 0) pd = 0;
                     bm = bmC->getZExtValue();
                     isScan = (pd > 0 && bm != 0ULL);
-                    if (isScan && sz > 64) continue;
+                    if (isScan && sz > 64) { hasPrevInBlock = false; continue; }
                 }
                 int64_t es = 0;
                 uint32_t sc = sizeToClass(sz, es);
-                if (sc >= 9u) continue;
+                if (sc >= 9u) { hasPrevInBlock = false; continue; }
                 uint32_t bin = sc * 2u + (isScan ? 1u : 0u);
                 uint8_t bm8 = 0;
                 if (isScan && sc >= 1u) {
@@ -654,15 +771,19 @@ void run_inline_tlab_alloc(llvm::Module& mod) {
                     uint8_t mask = (nw >= 8u) ? 0xFFu : static_cast<uint8_t>((1u << nw) - 1u);
                     bm8 = static_cast<uint8_t>(bm & static_cast<uint64_t>(mask));
                 }
-                sites.push_back({CI, sz, pd, bm, es, sc, bin, bm8, isScan});
-                if (sites.size() >= 2) break;
+                sites.push_back({CI, sz, pd, bm, es, sc, bin, bm8, isScan, hasPrevInBlock});
+                hasPrevInBlock = true;
+                if (sites.size() >= maxSitesPerFn) break;
             }
-            if (sites.size() >= 2) break;
+            if (sites.size() >= maxSitesPerFn) break;
         }
         if (sites.empty()) continue;
 
         ensureHelpers();
-        for (const TlabSite& st : sites) {
+        llvm::Value* prevMcAfter = nullptr;
+        for (size_t si = 0; si < sites.size(); si++) {
+            const TlabSite& st = sites[si];
+            bool nextReuses = (si + 1 < sites.size() && sites[si + 1].reusePrevMc);
             llvm::CallInst* CI = st.ci;
             llvm::BasicBlock* origBB = CI->getParent();
             llvm::DebugLoc dl = CI->getDebugLoc();
@@ -678,8 +799,17 @@ void run_inline_tlab_alloc(llvm::Module& mod) {
             if (F.getSubprogram()) b.SetCurrentDebugLocation(dl);
 
             // Volatile load prevents hoisting across goroutine OS-thread migrations.
-            auto* mcLoad = b.CreateLoad(ptrTy, tlsMcGV, /*isVolatile=*/true, "tlab.mc");
-            mcLoad->setAlignment(llvm::Align(8));
+            // When consecutive sites lie in the same straight-line block with no
+            // intervening calls, reuse the previous fast-path mc pointer (slow path
+            // feeds null so any migration safely falls through to slowBB).
+            llvm::Value* mcLoad = nullptr;
+            if (st.reusePrevMc && prevMcAfter != nullptr) {
+                mcLoad = prevMcAfter;
+            } else {
+                auto* ld = b.CreateLoad(ptrTy, tlsMcGV, /*isVolatile=*/true, "tlab.mc");
+                ld->setAlignment(llvm::Align(8));
+                mcLoad = ld;
+            }
             llvm::Value* mcOk = b.CreateICmpNE(mcLoad, llvm::ConstantPointerNull::get(ptrTy));
             auto* br1 = b.CreateCondBr(mcOk, tryBB, slowBB);
             br1->setMetadata(llvm::LLVMContext::MD_prof, likelyWeights);
@@ -739,6 +869,15 @@ void run_inline_tlab_alloc(llvm::Module& mod) {
             if (F.getSubprogram()) phi->setDebugLoc(dl);
             phi->addIncoming(curP, hitBB);
             phi->addIncoming(slowCall, slowBB);
+            if (nextReuses) {
+                auto* mcPhi = llvm::PHINode::Create(ptrTy, 2, "tlab.mc.next", phi->getIterator());
+                if (F.getSubprogram()) mcPhi->setDebugLoc(dl);
+                mcPhi->addIncoming(mcLoad, hitBB);
+                mcPhi->addIncoming(llvm::ConstantPointerNull::get(ptrTy), slowBB);
+                prevMcAfter = mcPhi;
+            } else {
+                prevMcAfter = nullptr;
+            }
             CI->replaceAllUsesWith(phi);
             CI->eraseFromParent();
         }
@@ -791,7 +930,17 @@ int optimize_and_emit(llgo2_session* sess,
         llvm::CGSCCAnalysisManager CGAM;
         llvm::ModuleAnalysisManager MAM;
 
-        llvm::PassBuilder PB(sess->tm.get());
+        std::optional<llvm::PGOOptions> pgoOpt;
+        bool hasPGOUse = (opts->pgo_profile != nullptr && opts->pgo_profile[0] != '\0');
+        bool hasPGOGen = (opts->pgo_gen_dir != nullptr && opts->pgo_gen_dir[0] != '\0');
+        if (hasPGOGen) {
+            std::string pat = std::string(opts->pgo_gen_dir) + "/llgo2_%p_%m.profraw";
+            pgoOpt = llvm::PGOOptions(pat, "", "", "", llvm::PGOOptions::IRInstr);
+        } else if (hasPGOUse) {
+            pgoOpt = llvm::PGOOptions(opts->pgo_profile, "", "", "", llvm::PGOOptions::IRUse);
+        }
+
+        llvm::PassBuilder PB(sess->tm.get(), llvm::PipelineTuningOptions(), pgoOpt);
         PB.registerModuleAnalyses(MAM);
         PB.registerCGSCCAnalyses(CGAM);
         PB.registerFunctionAnalyses(FAM);
@@ -807,6 +956,9 @@ int optimize_and_emit(llgo2_session* sess,
                 case 4: level = llvm::OptimizationLevel::Os; break;
                 case 5: level = llvm::OptimizationLevel::Oz; break;
             }
+            if (opts->opt_level == 3 && !hasPGOUse) {
+                run_cold_branch_hinting(mod);
+            }
             if (opts->emit_bitcode && !opts->emit_object) {
                 auto MPM = PB.buildThinLTOPreLinkDefaultPipeline(level);
                 MPM.run(mod, MAM);
@@ -816,7 +968,7 @@ int optimize_and_emit(llgo2_session* sess,
                 if (opts->opt_level >= 2) {
                     run_post_inline_heap_to_stack(mod);
                     if (opts->opt_level <= 3) {
-                        run_inline_tlab_alloc(mod);
+                        run_inline_tlab_alloc(mod, opts->opt_level == 3);
                     }
                     run_interpreter_switch_threading(mod);
                 }
@@ -893,13 +1045,15 @@ void llgo2_llvm_init(void) {
         llvm::InitializeAllTargetMCs();
         llvm::InitializeAllAsmParsers();
         llvm::InitializeAllAsmPrinters();
-        // M27: Tune LLVM 22 machine tail-duplication so bytecode interpreters thread
-        // independent indirect branches (`br xN`) into hot opcode arms.
+        // M27/M28: Tune LLVM 22 machine tail-duplication (indirect branch threading)
+        // and ThinLTO cross-module import + InlineHint thresholds for large dispatchers.
         static const char* kLlvmArgs[] = {
             "llgo2",
             "-tail-dup-indirect-size=32",
+            "-import-instr-limit=250",
+            "-inlinehint-threshold=450",
         };
-        llvm::cl::ParseCommandLineOptions(2, kLlvmArgs);
+        llvm::cl::ParseCommandLineOptions(4, kLlvmArgs);
     });
 }
 

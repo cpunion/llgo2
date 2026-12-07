@@ -38,6 +38,8 @@ func main() {
 	goVer := fs.String("gover", "go1.27", "Go language version (go1.20-go1.28)")
 	optFlag := fs.String("O", "0", "optimization level: 0, 1, 2, 3, s, z")
 	ltoFlag := fs.Bool("lto", false, "enable joint C + Go ThinLTO via in-process LLVM 22 LTO")
+	pgoFlag := fs.String("pgo", "", "path to LLVM .profdata profile for PGO optimization")
+	pgoGenFlag := fs.String("pgo-gen", "", "directory for LLVM PGO instrumentation .profraw output")
 	debugFlag := fs.Bool("g", false, "emit DWARF debug information")
 	namedTarget := fs.String("target", "", "named target profile (e.g. wasi, esp32c3, cortex-m4)")
 	backendFlag := fs.String("backend", "auto", "codegen backend: auto, llvm, tier0")
@@ -82,7 +84,7 @@ func main() {
 		}
 	}
 	opt := parseOpt(*optFlag)
-	if *ltoFlag && opt == backend.OptO0 {
+	if (*ltoFlag || *pgoFlag != "" || *pgoGenFlag != "") && opt == backend.OptO0 {
 		opt = backend.OptO2
 	}
 	mode := router.Mode(*backendFlag)
@@ -126,7 +128,7 @@ func main() {
 			GOROOT:          resolveGOROOT(),
 			Target:          spec,
 			Backend:         be,
-			Opts:            backend.Options{OptLevel: opt, EmitObject: true, EnableLTO: *ltoFlag, DebugInfo: *debugFlag, FloatToUint32Sat: floatToUint32Sat},
+			Opts:            backend.Options{OptLevel: opt, EmitObject: true, EnableLTO: *ltoFlag, DebugInfo: *debugFlag, FloatToUint32Sat: floatToUint32Sat, PGOProfile: *pgoFlag, PGOGenDir: *pgoGenFlag},
 			CacheDir:        cacheDir,
 			RuntimeC:        rtPath,
 			ExtraLibs:       extraLibs,
@@ -147,7 +149,7 @@ func main() {
 	}
 	if sub != "ir" && sub != "obj" {
 		if st, err := os.Stat(srcArg); err == nil && st.IsDir() {
-			runModuleCmd(sub, srcArg, nil, *outPath, *oBin, *oHex, *oUF2, *oImg, spec, be, opt, *ltoFlag, *debugFlag, floatToUint32Sat, stringOverrides, fieldTrackSym, rtPath, extraLibs, fs.Args()[1:])
+			runModuleCmd(sub, srcArg, nil, *outPath, *oBin, *oHex, *oUF2, *oImg, spec, be, opt, *ltoFlag, *pgoFlag, *pgoGenFlag, *debugFlag, floatToUint32Sat, stringOverrides, fieldTrackSym, rtPath, extraLibs, fs.Args()[1:])
 			return
 		}
 		if strings.HasSuffix(srcArg, ".go") {
@@ -163,7 +165,7 @@ func main() {
 				progArgs = args[i:]
 			}
 			dir := filepath.Dir(goFiles[0])
-			runModuleCmd(sub, dir, goFiles, *outPath, *oBin, *oHex, *oUF2, *oImg, spec, be, opt, *ltoFlag, *debugFlag, floatToUint32Sat, stringOverrides, fieldTrackSym, rtPath, extraLibs, progArgs)
+			runModuleCmd(sub, dir, goFiles, *outPath, *oBin, *oHex, *oUF2, *oImg, spec, be, opt, *ltoFlag, *pgoFlag, *pgoGenFlag, *debugFlag, floatToUint32Sat, stringOverrides, fieldTrackSym, rtPath, extraLibs, progArgs)
 			return
 		}
 	}
@@ -293,7 +295,7 @@ func resolveCacheDir() string {
 	return ""
 }
 
-func runModuleCmd(sub, dir string, goFiles []string, outPath, oBin, oHex, oUF2, oImg string, spec *target.Spec, be backend.Backend, opt backend.OptLevel, enableLTO, debugInfo, floatToUint32Sat bool, stringOverrides map[string]string, fieldTrackSym, rtPath string, extraLibs, progArgs []string) {
+func runModuleCmd(sub, dir string, goFiles []string, outPath, oBin, oHex, oUF2, oImg string, spec *target.Spec, be backend.Backend, opt backend.OptLevel, enableLTO bool, pgoProfile, pgoGenDir string, debugInfo, floatToUint32Sat bool, stringOverrides map[string]string, fieldTrackSym, rtPath string, extraLibs, progArgs []string) {
 	cacheDir := resolveCacheDir()
 	var binPath string
 	hasExtraFW := oBin != "" || oHex != "" || oUF2 != "" || oImg != ""
@@ -341,6 +343,8 @@ func runModuleCmd(sub, dir string, goFiles []string, outPath, oBin, oHex, oUF2, 
 			OptLevel:         opt,
 			EmitObject:       true,
 			EnableLTO:        enableLTO,
+			PGOProfile:       pgoProfile,
+			PGOGenDir:        pgoGenDir,
 			FunctionSections: opt == backend.OptOz || opt == backend.OptOs || spec.Embedded || spec.IsWasm(),
 			DebugInfo:        debugInfo,
 			FloatToUint32Sat: floatToUint32Sat,

@@ -1,6 +1,6 @@
 // Runtime interface assertions, itab cache, and RTTI structural equality.
 
-void __llgo2_rtype_set_methods(void* rt_ptr, const llgo2_rmethod* methods, int64_t num_methods) {
+LLGO2_COLD_SIZE void __llgo2_rtype_set_methods(void* rt_ptr, const llgo2_rmethod* methods, int64_t num_methods) {
     if (!rt_ptr || !methods || num_methods <= 0) return;
     llgo2_rtype_meta* m = ((llgo2_rtype_meta*)rt_ptr) - 1;
     if (m->magic != LLGO2_RTYPE_MAGIC) return;
@@ -89,28 +89,39 @@ bool __llgo2_iface_eq(void* va, void* da, void* vb, void* db, int64_t a_empty, i
     if (!va && !vb) return true;
     if (!va || !vb) return false;
     const llgo2_rtype* ra = a_empty ? (const llgo2_rtype*)va : ((const llgo2_rtype* const*)va)[1];
-    const llgo2_rtype* rb = b_empty ? (const llgo2_rtype*)vb : ((const llgo2_rtype* const*)vb)[1];
-    // Defensive unwrap ONLY when ra is an abi.ITab passed with a_empty=1 (e.g. generic struct/array eq).
-    // In abi.ITab on 64-bit, offset 20..23 is zero padding so align==0 && (kind&0x1f)==0,
-    // whereas every valid abi.Type has align>=1 and (kind&0x1f) in 1..26.
-    if (ra && (ra->kind & 0x1f) == 0 && ra->align == 0) {
-        uintptr_t fw = ((const uintptr_t*)va)[1];
-        if (fw >= 0x10000 && (fw & 7) == 0) {
-            const llgo2_rtype* maybe = (const llgo2_rtype*)fw;
-            if (rtype_get_meta(maybe)) ra = maybe;
+    if (__builtin_expect(a_empty == b_empty && va == vb, 1)) {
+        if (a_empty && ra && __builtin_expect((ra->kind & 0x1f) == 0 && ra->align == 0, 0)) {
+            uintptr_t fw = ((const uintptr_t*)va)[1];
+            if (fw >= 0x10000 && (fw & 7) == 0) {
+                const llgo2_rtype* maybe = (const llgo2_rtype*)fw;
+                if (rtype_get_meta(maybe)) ra = maybe;
+            }
         }
-    }
-    if (rb && (rb->kind & 0x1f) == 0 && rb->align == 0) {
-        uintptr_t fw = ((const uintptr_t*)vb)[1];
-        if (fw >= 0x10000 && (fw & 7) == 0) {
-            const llgo2_rtype* maybe = (const llgo2_rtype*)fw;
-            if (rtype_get_meta(maybe)) rb = maybe;
+        if (!ra) return true;
+    } else {
+        const llgo2_rtype* rb = b_empty ? (const llgo2_rtype*)vb : ((const llgo2_rtype* const*)vb)[1];
+        // Defensive unwrap ONLY when ra is an abi.ITab passed with a_empty=1 (e.g. generic struct/array eq).
+        // In abi.ITab on 64-bit, offset 20..23 is zero padding so align==0 && (kind&0x1f)==0,
+        // whereas every valid abi.Type has align>=1 and (kind&0x1f) in 1..26.
+        if (ra && __builtin_expect((ra->kind & 0x1f) == 0 && ra->align == 0, 0)) {
+            uintptr_t fw = ((const uintptr_t*)va)[1];
+            if (fw >= 0x10000 && (fw & 7) == 0) {
+                const llgo2_rtype* maybe = (const llgo2_rtype*)fw;
+                if (rtype_get_meta(maybe)) ra = maybe;
+            }
         }
-    }
-    if (!ra || !rb) return ra == rb;
-    if (ra != rb) {
-        if (ra->hash32 != rb->hash32 || ra->kind != rb->kind || ra->size != rb->size) {
-            return false;
+        if (rb && __builtin_expect((rb->kind & 0x1f) == 0 && rb->align == 0, 0)) {
+            uintptr_t fw = ((const uintptr_t*)vb)[1];
+            if (fw >= 0x10000 && (fw & 7) == 0) {
+                const llgo2_rtype* maybe = (const llgo2_rtype*)fw;
+                if (rtype_get_meta(maybe)) rb = maybe;
+            }
+        }
+        if (!ra || !rb) return ra == rb;
+        if (ra != rb) {
+            if (ra->hash32 != rb->hash32 || ra->kind != rb->kind || ra->size != rb->size) {
+                return false;
+            }
         }
     }
     if (!ra->eq_fv) {
@@ -126,13 +137,14 @@ bool __llgo2_iface_eq(void* va, void* da, void* vb, void* db, int64_t a_empty, i
     if ((ra->tflag & (1u << 5)) != 0) { // abi.TFlagDirectIface
         return da == db;
     }
-    if (da == db) return true;
-    if (!da || !db) return false;
+    if (!da || !db) return da == db;
     void* eq_fn = *(void* const*)ra->eq_fv;
     if (__builtin_expect(eq_fn == (void*)&__llgo2_type_equal_sized_fv, 1)) {
+        if (da == db) return true;
         return llgo2_fast_memeq(da, db, ((const int64_t*)ra->eq_fv)[1]);
     }
     if (eq_fn == (void*)&__llgo2_type_equal_str_fv) {
+        if (da == db) return true;
         const llgo2_string* sa = (const llgo2_string*)da;
         const llgo2_string* sb = (const llgo2_string*)db;
         if (sa->len != sb->len) return false;

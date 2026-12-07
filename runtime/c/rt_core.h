@@ -436,6 +436,7 @@ typedef struct __attribute__((aligned(64))) llgo2_p {
 typedef struct __attribute__((aligned(64))) llgo2_m_state {
     _Atomic uint64_t   in_c_since;
     _Atomic uint32_t   detached;
+    uint8_t            in_syscall_p;
     _Atomic uint32_t   in_use;
     _Atomic uint32_t   in_switch;
     _Atomic uintptr_t  gc_parked_sp;
@@ -723,6 +724,7 @@ LLGO2_RT_EXT llgo2_p          g_ps[LLGO2_MAX_P];
 LLGO2_RT_EXT llgo2_coro       g_main_coro;
 LLGO2_RT_EXT _Atomic uint32_t g_gmp_active;
 LLGO2_RT_EXT _Atomic uint32_t g_gc_stw_active;
+LLGO2_RT_EXT void llgo2_gc_wait_stw_done(void);
 LLGO2_RT_EXT _Atomic int32_t  g_idle_p_count;
 LLGO2_RT_EXT _Atomic int32_t  g_spinning_m_count;
 LLGO2_RT_EXT _Atomic uint32_t g_m_park_futex;
@@ -913,6 +915,7 @@ int64_t __llgo2_set_gomaxprocs(int64_t n);
 int64_t __llgo2_time_ns(void);
 void* __llgo2_alloc_gc(int64_t size, int64_t ptrdata, uint64_t bitmap);
 void* __llgo2_alloc_gc_noscan_raw(int64_t size);
+void* __llgo2_alloc_gc_noscan_raw_ex(int64_t size, bool* out_zeroed);
 void* __llgo2_alloc_tlab_slow(int64_t size, int64_t ptrdata, uint64_t bitmap);
 size_t __llgo2_gc_roundupsize(size_t size);
 void* __llgo2_alloc(int64_t size);

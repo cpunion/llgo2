@@ -320,7 +320,7 @@ void __llgo2_slice_make(llgo2_slice* out, int64_t elem_size, int64_t len, int64_
     out->cap = cap;
 }
 
-static bool slice_grow_ex(llgo2_slice* s, int64_t elem_size, int64_t new_len, bool zero_appended) {
+static __attribute__((noinline)) bool slice_grow_ex(llgo2_slice* s, int64_t elem_size, int64_t new_len, bool zero_appended, bool elem_has_ptr) {
     if (new_len < 0) {
         panic_throw_runtime_error("runtime error: growslice: len out of range");
     }
@@ -369,20 +369,23 @@ static bool slice_grow_ex(llgo2_slice* s, int64_t elem_size, int64_t new_len, bo
         total = rounded;
         new_cap = (int64_t)(total / (uint64_t)elem_size);
     }
-    int64_t ptrdata = (elem_size < (int64_t)sizeof(void*)) ? 0 : (int64_t)total;
-    uint64_t bitmap = (elem_size < (int64_t)sizeof(void*)) ? 0 : ~0ULL;
+    int64_t ptrdata = (!elem_has_ptr || elem_size < (int64_t)sizeof(void*)) ? 0 : (int64_t)total;
+    uint64_t bitmap = (ptrdata == 0) ? 0 : ~0ULL;
     void* next;
     int64_t old_bytes = (s->data && s->len > 0) ? (s->len * elem_size) : 0;
     if (ptrdata == 0) {
-        // Noscan slice growth: allocate raw unzeroed memory, copy live prefix, and
-        // zero ONLY the uncopied tail (matching Go runtime.growslice memclrNoHeapPointers).
-        next = __llgo2_alloc_gc_noscan_raw((int64_t)total);
+        // Noscan slice growth: allocate raw memory, copy live prefix, and
+        // zero ONLY the uncopied tail when the backing pages are not already OS-zeroed.
+        bool already_zeroed = false;
+        next = __llgo2_alloc_gc_noscan_raw_ex((int64_t)total, &already_zeroed);
         if (old_bytes > 0) {
             memcpy(next, s->data, (size_t)old_bytes);
         }
-        int64_t zero_from = zero_appended ? old_bytes : (new_len * elem_size);
-        if ((uint64_t)zero_from < total) {
-            memset((uint8_t*)next + zero_from, 0, (size_t)(total - (uint64_t)zero_from));
+        if (!already_zeroed) {
+            int64_t zero_from = zero_appended ? old_bytes : (new_len * elem_size);
+            if ((uint64_t)zero_from < total) {
+                memset((uint8_t*)next + zero_from, 0, (size_t)(total - (uint64_t)zero_from));
+            }
         }
     } else {
         next = __llgo2_alloc_gc((int64_t)total, ptrdata, bitmap);
@@ -399,12 +402,17 @@ static bool slice_grow_ex(llgo2_slice* s, int64_t elem_size, int64_t new_len, bo
 }
 
 void __llgo2_slice_grow(llgo2_slice* s, int64_t elem_size, int64_t new_len) {
-    (void)slice_grow_ex(s, elem_size, new_len, true);
+    bool elem_has_ptr = (elem_size > 0);
+    if (elem_size < 0) elem_size = -elem_size;
+    if (elem_size < (int64_t)sizeof(void*)) elem_has_ptr = false;
+    (void)slice_grow_ex(s, elem_size, new_len, true, elem_has_ptr);
 }
-
 
 void __llgo2_slice_append_slice(llgo2_slice* dst, const void* src_ptr, int64_t src_len, int64_t elem_size) {
     if (!dst || src_len <= 0) return;
+    bool elem_has_ptr = (elem_size > 0);
+    if (elem_size < 0) elem_size = -elem_size;
+    if (elem_size < (int64_t)sizeof(void*)) elem_has_ptr = false;
     int64_t old_len = dst->len;
     int64_t new_len = 0;
     if (__builtin_add_overflow(old_len, src_len, &new_len) || new_len < 0) {
@@ -416,15 +424,15 @@ void __llgo2_slice_append_slice(llgo2_slice* dst, const void* src_ptr, int64_t s
         if (dst->cap < new_len) dst->cap = new_len;
         return;
     }
-    bool grew = slice_grow_ex(dst, elem_size, new_len, src_ptr == NULL);
+    bool grew = slice_grow_ex(dst, elem_size, new_len, src_ptr == NULL, elem_has_ptr);
     uint8_t* dst_off = (uint8_t*)dst->data + (size_t)(old_len * elem_size);
     int64_t byte_len = src_len * elem_size;
     if (src_ptr) {
-        if (elem_size >= (int64_t)sizeof(void*)) llgo2_wb_range(dst_off, byte_len);
+        if (elem_has_ptr) llgo2_wb_range(dst_off, byte_len);
         memmove(dst_off, src_ptr, (size_t)byte_len);
-        if (elem_size >= (int64_t)sizeof(void*)) llgo2_wb_range(dst_off, byte_len);
+        if (elem_has_ptr) llgo2_wb_range(dst_off, byte_len);
     } else if (!grew) {
-        if (elem_size >= (int64_t)sizeof(void*)) llgo2_wb_range(dst_off, byte_len);
+        if (elem_has_ptr) llgo2_wb_range(dst_off, byte_len);
         memset(dst_off, 0, (size_t)byte_len);
     }
 }

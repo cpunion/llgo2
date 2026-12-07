@@ -201,9 +201,9 @@ func (r *Router) CompileLL(llText string, opts backend.Options) (*backend.Result
 
 // LinkThinLTO delegates joint C + Go ThinLTO linking to the primary LLVM backend
 // when it implements backend.LTOLinker.
-func (r *Router) LinkThinLTO(bcPaths []string, outDir, cacheDir string, optLevel backend.OptLevel) ([]string, error) {
+func (r *Router) LinkThinLTO(bcPaths []string, outDir, cacheDir string, optLevel backend.OptLevel, wpdTargets map[string][]string) ([]string, error) {
 	if ll, ok := r.primary.(backend.LTOLinker); ok {
-		return ll.LinkThinLTO(bcPaths, outDir, cacheDir, optLevel)
+		return ll.LinkThinLTO(bcPaths, outDir, cacheDir, optLevel, wpdTargets)
 	}
 	return nil, fmt.Errorf("router: primary backend does not implement LTOLinker")
 }

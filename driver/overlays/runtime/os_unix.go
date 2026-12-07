@@ -54,13 +54,13 @@ func syscallRuntimeClearenv(env map[string]int) {
 }
 
 //go:linkname syscallBeforeFork syscall.runtime_BeforeFork
-func syscallBeforeFork() {}
+func syscallBeforeFork() { rtGCBeforeFork() }
 
 //go:linkname syscallAfterFork syscall.runtime_AfterFork
-func syscallAfterFork() {}
+func syscallAfterFork() { rtGCAfterFork() }
 
 //go:linkname syscallAfterForkInChild syscall.runtime_AfterForkInChild
-func syscallAfterForkInChild() {}
+func syscallAfterForkInChild() { rtGCAfterForkChild() }
 
 //go:linkname syscallBeforeExec syscall.runtime_BeforeExec
 func syscallBeforeExec() {}

@@ -473,8 +473,17 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         sym == "__llgo2_panic_wrap" || sym == "__llgo2_panic_shift" ||
         sym == "__llgo2_panic_nil" || sym == "__llgo2_panic_simd_imm" || sym == "__llgo2_panic_div0" ||
         sym == "__llgo2_panic_throw" || sym == "__llgo2_exitsyscall_slow" ||
-        sym == "__llgo2_gc_wb_ptr" || sym == "__llgo2_gc_wb_range") {
+        sym == "__llgo2_gc_wb_ptr" || sym == "__llgo2_gc_wb_range" ||
+        sym == "__llgo2_slice_grow") {
         fn->addFnAttr(llvm::Attribute::Cold);
+    }
+    if (sym == "__llgo2_panic_throw" || sym == "__llgo2_panic_bounds" ||
+        sym == "__llgo2_panic_bounds_u" || sym == "__llgo2_panic_makeslice" ||
+        sym == "__llgo2_panic_slice_bounds" || sym == "__llgo2_panic_slice_to_array" ||
+        sym == "__llgo2_panic_type_assert" || sym == "__llgo2_panic_wrap" ||
+        sym == "__llgo2_panic_shift" || sym == "__llgo2_panic_nil" ||
+        sym == "__llgo2_panic_simd_imm" || sym == "__llgo2_panic_div0") {
+        fn->addFnAttr(llvm::Attribute::NoReturn);
     }
     if (sym == "__llgo2_exitsyscall_slow" ||
         sym == "__llgo2_gc_wb_ptr" || sym == "__llgo2_gc_wb_range" ||
