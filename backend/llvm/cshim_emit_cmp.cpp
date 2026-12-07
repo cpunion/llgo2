@@ -417,7 +417,20 @@ void emit_convert_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm:
                 isRuneSlice = true;
             }
         }
-        if (!isRuneSlice && !fctx.is_resume_fn && (wv.flags & FlagStackSlice) != 0 &&
+        if (!isRuneSlice && (wv.flags & FlagZeroCopyBytes) != 0) {
+            // Read-only non-escaping []byte(s): alias string backing bytes directly (0 alloc, 0 copy).
+            // Preserve Go's non-nil guarantee for []byte("") using branchless select with __llgo2_zerobase.
+            auto* ptrTy = llvm::PointerType::getUnqual(sess->ctx);
+            llvm::Value* zb = mod.getOrInsertGlobal("__llgo2_zerobase", llvm::Type::getInt8Ty(sess->ctx));
+            llvm::Value* isNull = builder.CreateICmpEQ(p, llvm::ConstantPointerNull::get(ptrTy));
+            llvm::Value* nonNullP = builder.CreateSelect(isNull, zb, p);
+            llvm::Value* lw = ul.coerceValue(builder, l, ul.wordIntTy(), false);
+            llvm::Value* resS = llvm::UndefValue::get(ul.sliceStructTy());
+            resS = builder.CreateInsertValue(resS, nonNullP, {0});
+            resS = builder.CreateInsertValue(resS, lw, {1});
+            resS = builder.CreateInsertValue(resS, lw, {2});
+            llvals[vid] = resS;
+        } else if (!isRuneSlice && !fctx.is_resume_fn && (wv.flags & FlagStackSlice) != 0 &&
             sid < wf.values.size() && wf.values[sid].op == OpConstString &&
             !wf.values[sid].aux_sym.empty() && wf.values[sid].aux_sym.size() <= 4096) {
             uint64_t slen = static_cast<uint64_t>(wf.values[sid].aux_sym.size());

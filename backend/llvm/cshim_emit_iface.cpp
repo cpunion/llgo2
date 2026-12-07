@@ -599,11 +599,13 @@ void emit_type_assert(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm
 
             builder.SetInsertPoint(slowBB);
             auto* outIface = fctx.getScratchAlloca(ul.ifaceStructTy());
-            llvm::Value* okRes = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_iface_assert_cached"), {
+            auto* slowCall = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_iface_assert_cached"), {
                 rtypePtr, dataPtr, reqNamesGV, reqLensGV,
                 llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(reqNames.size())),
                 outIface, picGV,
             });
+            slowCall->addFnAttr(llvm::Attribute::Cold);
+            llvm::Value* okRes = slowCall;
             llvm::Value* slowOut = builder.CreateLoad(ul.ifaceStructTy(), outIface);
             builder.CreateBr(joinBB);
 
@@ -734,15 +736,19 @@ void emit_type_assert(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm
             llvm::Value* tflagVal = builder.CreateLoad(i8Ty, builder.CreateStructGEP(ul.rtypeStructTy(), rtypePtr, 3));
             llvm::Value* namedBit = builder.CreateAnd(tflagVal, llvm::ConstantInt::get(i8Ty, 4u));
             llvm::Value* namedEq = builder.CreateICmpEQ(namedBit, llvm::ConstantInt::get(i8Ty, targetNamed ? 4u : 0u));
-            llvm::Value* maybeSame = builder.CreateAnd(kindEq, namedEq);
+            llvm::Value* actualSize = builder.CreateLoad(ul.wordIntTy(), builder.CreateStructGEP(ul.rtypeStructTy(), rtypePtr, 0));
+            llvm::Value* targetSize = builder.CreateLoad(ul.wordIntTy(), builder.CreateStructGEP(ul.rtypeStructTy(), targetRT, 0));
+            llvm::Value* sizeEq = builder.CreateICmpEQ(actualSize, targetSize);
+            llvm::Value* maybeSame = builder.CreateAnd(builder.CreateAnd(kindEq, namedEq), sizeEq);
             llvm::MDBuilder mdb(sess->ctx);
             auto* slowBr = builder.CreateCondBr(maybeSame, slowChkBB, missBB);
             slowBr->setMetadata(llvm::LLVMContext::MD_prof, mdb.createBranchWeights(1, 2000));
             missRTypePreds.push_back(kindChkBB);
 
             builder.SetInsertPoint(slowChkBB);
-            llvm::Value* eqSlow = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_rtype_eq"), {rtypePtr, targetRT});
-            builder.CreateCondBr(eqSlow, hitBB, missBB);
+            auto* eqSlowCall = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_rtype_eq"), {rtypePtr, targetRT});
+            eqSlowCall->addFnAttr(llvm::Attribute::Cold);
+            builder.CreateCondBr(eqSlowCall, hitBB, missBB);
             missRTypePreds.push_back(slowChkBB);
         }
     } else {

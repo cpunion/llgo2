@@ -417,8 +417,14 @@ int llgo2_run_thinlto(const char* triple,
         }
     };
 
+    unsigned ltoThreads = llvm::heavyweight_hardware_concurrency().compute_thread_count();
+    if (ltoThreads > 8u) ltoThreads = 8u;
+    if (const char* envT = std::getenv("LLGO2_LTO_THREADS"); envT && envT[0]) {
+        int v = std::atoi(envT);
+        if (v >= 1 && v <= 32) ltoThreads = static_cast<unsigned>(v);
+    }
     llvm::lto::ThinBackend backend =
-        llvm::lto::createInProcessThinBackend(llvm::heavyweight_hardware_concurrency());
+        llvm::lto::createInProcessThinBackend(llvm::hardware_concurrency(ltoThreads));
     llvm::lto::LTO lto(std::move(conf), std::move(backend));
 
     for (size_t fi = 0; fi < loaded.size(); fi++) {

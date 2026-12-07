@@ -113,8 +113,9 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 	var localNoEscape map[string]uint64
 	var localRetAlias map[string]uint64
 	var localEnvNoEscape map[string]uint64
+	var localSummaries map[string]pass.FuncEscapeSummary
 	if inlineIdx == nil {
-		localNoEscape, localRetAlias, localEnvNoEscape = computePackageNoEscapeMasks(reader, keepFuncs)
+		localNoEscape, localRetAlias, localEnvNoEscape, localSummaries = computePackageNoEscapeMasks(reader, keepFuncs)
 	}
 	for i := range reader.Pkg.Funcs {
 		fs := &reader.Pkg.Funcs[i]
@@ -252,7 +253,9 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				pOpts.NoEscapeParamMask = inlineIdx.NoEscapeMask
 				pOpts.RetAliasParamMask = inlineIdx.RetAliasMask
 				pOpts.EnvFieldNoEscapeMask = inlineIdx.EnvFieldNoEscapeMask
-			} else if len(localNoEscape) > 0 || len(localRetAlias) > 0 {
+				pOpts.EscapeSummary = inlineIdx.EscapeSummary
+				pOpts.IfaceEscapeSummary = inlineIdx.IfaceEscapeSummary
+			} else if len(localNoEscape) > 0 || len(localRetAlias) > 0 || len(localSummaries) > 0 {
 				if len(localNoEscape) > 0 {
 					pOpts.NoEscapeParamMask = func(sym string) uint64 { return localNoEscape[sym] }
 				}
@@ -261,6 +264,9 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				}
 				if len(localEnvNoEscape) > 0 {
 					pOpts.EnvFieldNoEscapeMask = func(sym string) uint64 { return localEnvNoEscape[sym] }
+				}
+				if len(localSummaries) > 0 {
+					pOpts.EscapeSummary = func(sym string) pass.FuncEscapeSummary { return localSummaries[sym] }
 				}
 			}
 			if err := pass.RunFunc(mfn, reader.Pkg.Types, pOpts, nil); err != nil {

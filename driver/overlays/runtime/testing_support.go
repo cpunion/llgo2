@@ -298,7 +298,7 @@ func debugSetPanicOnFault(new bool) bool {
 
 //go:linkname debugSetMemoryLimit runtime/debug.setMemoryLimit
 func debugSetMemoryLimit(in int64) int64 {
-	old := dbgMemLimit
+	old := rtSetMemoryLimit(in)
 	if in >= 0 {
 		dbgMemLimit = in
 	}
@@ -317,13 +317,53 @@ func cfileGetCovCounterList() []struct {
 }
 
 //go:linkname debugFreeOSMemory runtime/debug.freeOSMemory
-func debugFreeOSMemory() {}
+func debugFreeOSMemory() {
+	rtFreeOSMemory()
+}
 
 //go:linkname debugModinfo runtime/debug.modinfo
 func debugModinfo() string { return "" }
 
 //go:linkname debugReadGCStats runtime/debug.readGCStats
-func debugReadGCStats(pauses *[]uint64) {}
+func debugReadGCStats(pauses *[]uint64) {
+	if pauses == nil {
+		return
+	}
+	var totalNs, maxNs, lastNs uint64
+	var ring [256]uint64
+	rtGCPauseStats(&totalNs, &maxNs, &lastNs, &ring[0])
+	numGC := uint64(rtGCCycles())
+	n := int(numGC)
+	if n > 256 {
+		n = 256
+	}
+	buf := *pauses
+	need := 2*n + 3
+	if cap(buf) < need {
+		buf = make([]uint64, need)
+	} else {
+		buf = buf[:need]
+	}
+	// Populate n recent pause durations followed by n end timestamps (ns).
+	var sec int64
+	var nsec int32
+	var mono int64
+	rtRealtimeNow(&sec, &nsec, &mono)
+	nowUnix := uint64(sec)*1_000_000_000 + uint64(nsec)
+	for i := 0; i < n; i++ {
+		idx := (int(numGC) - 1 - i) & 255
+		buf[i] = ring[idx]
+		buf[n+i] = nowUnix
+	}
+	if numGC == 0 {
+		buf[2*n] = 0
+	} else {
+		buf[2*n] = nowUnix
+	}
+	buf[2*n+1] = numGC
+	buf[2*n+2] = totalNs
+	*pauses = buf
+}
 
 //go:linkname pprofCyclesPerSecond runtime/pprof.runtime_cyclesPerSecond
 func pprofCyclesPerSecond() int64 { return 1000000000 }

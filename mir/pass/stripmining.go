@@ -128,8 +128,10 @@ func coarsenNonBlockingLoops(fn *mir.Func, stats *Stats) {
 		}
 		loopBlocks := 0
 		hasCall := false
+		hasHeaderBlockingOrAtomic := false
 		hasBlockingOrForeign := false
 		hasAtomicIntrinsic := false
+		hasInnerMaskGuard := false
 		for k := bi; k < nb; k++ {
 			if !inLoop[k] {
 				continue
@@ -141,25 +143,54 @@ func coarsenNonBlockingLoops(fn *mir.Func, stats *Stats) {
 				case mir.OpChanSend, mir.OpChanRecv, mir.OpChanTrySend, mir.OpChanTryRecv, mir.OpChanSelect,
 					mir.OpCoroSuspend, mir.OpForeignCall:
 					hasBlockingOrForeign = true
+					if k == bi {
+						hasHeaderBlockingOrAtomic = true
+					}
 				case mir.OpCall, mir.OpIfaceInvoke, mir.OpCallClosure, mir.OpGoSpawn:
 					hasCall = true
 				case mir.OpIntrinsic:
 					if v.AuxInt >= 0 {
 						hasAtomicIntrinsic = true
+						if k == bi {
+							hasHeaderBlockingOrAtomic = true
+						}
+					}
+				case mir.OpBitAnd:
+					// Detect bounded modular polling guards like `steps&63 != 63` in short
+					// call-free coalescing loops (bounded to <= 256 iterations).
+					if v.ArgLen >= 2 {
+						a1 := fn.Args[v.ArgOff+1]
+						if int(a1) < len(fn.Values) && fn.Values[a1].Op == mir.OpConstInt &&
+							fn.Values[a1].AuxInt > 0 && fn.Values[a1].AuxInt <= 255 {
+							hasInnerMaskGuard = true
+						}
 					}
 				}
 			}
-			if hasBlockingOrForeign {
-				break
-			}
+		}
+		// Short call-free, atomic-free loops bounded by a small bitmask guard
+		// (e.g. `for in.Count != 0 && ... && steps&63 != 63` inside an interpreter
+		// loop) terminate in <= 256 iterations and need zero per-iteration polling.
+		if !hasCall && !hasBlockingOrForeign && !hasAtomicIntrinsic && hasInnerMaskGuard && loopBlocks <= 12 {
+			fn.Values[preemptID].AuxInt = DefaultStripMineChunk
+			stats.LoopsStripped++
+			continue
+		}
+		// Large multi-block dispatch / interpreter loops (>= 12 blocks whose header
+		// has no blocking/atomic op) safely coarsen to a 256-iter register countdown
+		// (~100 ns latency) even when cold opcode cases invoke foreign/channel helpers
+		// (which are themselves safepoints).
+		if loopBlocks >= 12 && !hasHeaderBlockingOrAtomic {
+			fn.Values[preemptID].AuxInt = DefaultCoarsenedPreemptStride
+			stats.LoopsStripped++
+			continue
 		}
 		if hasBlockingOrForeign {
 			continue
 		}
-		// Coarsen large multi-block dispatch / interpreter loops (>= 12 blocks,
-		// no channel/foreign ops) and multi-branch call-free inner loops (>= 4 blocks)
-		// without bloating trivial 2-block loops with countdown boilerplate.
-		if (!hasCall && !hasAtomicIntrinsic && loopBlocks >= 4) || loopBlocks >= 12 {
+		// Coarsen multi-branch call-free inner loops (>= 4 blocks) without bloating
+		// trivial 2-block loops with countdown boilerplate.
+		if !hasCall && !hasAtomicIntrinsic && loopBlocks >= 4 {
 			fn.Values[preemptID].AuxInt = DefaultCoarsenedPreemptStride
 			stats.LoopsStripped++
 		}

@@ -693,8 +693,6 @@ LLGO2_RT_EXT _Atomic uint64_t g_llgo2_total_alloc_bytes;
 #define LLGO2_COLD_SIZE __attribute__((cold))
 #endif
 
-LLGO2_RT_EXT LLGO2_TLS uint8_t* tls_bump_cur;
-LLGO2_RT_EXT LLGO2_TLS uint8_t* tls_bump_end;
 extern LLGO2_TLS void*          __llgo2_tls_mc;
 LLGO2_RT_EXT int64_t*         g_mprof_rate_ptr;
 LLGO2_RT_EXT LLGO2_TLS uint8_t tls_in_mprof;
@@ -875,28 +873,6 @@ static inline void llgo2_m_state_release(llgo2_m_state* m) {
 static inline void llgo2_record_alloc(size_t n) {
     atomic_fetch_add_explicit(&g_llgo2_total_mallocs, 1u, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_llgo2_total_alloc_bytes, (uint64_t)n, memory_order_relaxed);
-}
-
-#define LLGO2_TLS_SLAB_SIZE (64 * 1024)
-
-static inline void* llgo2_tls_bump_alloc(size_t n) {
-    llgo2_record_alloc(n ? n : 1);
-    if (n <= 512) {
-        size_t aligned = (n + 15u) & ~15u;
-        if (aligned == 0) aligned = 16;
-        if (__builtin_expect(tls_bump_cur != NULL && (size_t)(tls_bump_end - tls_bump_cur) >= aligned, 1)) {
-            uint8_t* p = tls_bump_cur;
-            tls_bump_cur = p + aligned;
-            return p;
-        }
-        uint8_t* slab = (uint8_t*)calloc(1, LLGO2_TLS_SLAB_SIZE);
-        if (slab) {
-            tls_bump_cur = slab + aligned;
-            tls_bump_end = slab + LLGO2_TLS_SLAB_SIZE;
-            return slab;
-        }
-    }
-    return calloc(1, n ? n : 1);
 }
 
 // --- Cross-Unit Function Prototypes ---

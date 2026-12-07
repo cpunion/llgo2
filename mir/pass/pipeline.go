@@ -8,6 +8,18 @@ import (
 	"github.com/xgo-dev/llgo2/mir"
 )
 
+// FuncEscapeSummary encodes Go/LLGo-style interprocedural per-parameter escape
+// and read-only facts computed by monotonic fixed-point analysis over HIR.
+type FuncEscapeSummary struct {
+	NoEscapeMask    uint64    // Bit k: param k escapes to neither heap nor return (bit 63: .env self)
+	RetAliasMask    uint64    // Bit k: param k may flow to one or more return slots (never heap)
+	RetSlotMask     [4]uint64 // RetSlotMask[r] bit k: param k may flow to return tuple slot r (0..3)
+	PtrNoEscapeMask uint64    // Bit k: pointer param k itself never escapes (only *param content may; derefs >= 1)
+	CalleeOnlyMask  uint64    // Bit k: func-valued param k is only invoked (never stored to heap/return)
+	ReadOnlyMask    uint64    // Bit k: []byte/ptr param k is never mutated and never escapes (zero-copy []byte(s))
+	EnvFieldMask    uint64    // For .env closures: bit f (1..63): env field f address never escapes
+}
+
 // Options controls which Go-MIR optimization passes run.
 type Options struct {
 	OptLevel       int // 0 = O0 (semantic-preserving only), >=1 = optimize
@@ -18,10 +30,12 @@ type Options struct {
 	EnableIntrins     bool
 	EnableCWrapCoal   bool
 	VerifyAfter       bool
-	Pkg                  *hir.Package            // Optional HIR package context (for exact vtable devirt)
-	NoEscapeParamMask    func(sym string) uint64 // Optional cross-pkg param no-escape bitmask (bit k = param k does not escape)
-	RetAliasParamMask    func(sym string) uint64 // Optional cross-pkg param->return-only bitmask (bit k = param k only aliases into return value)
-	EnvFieldNoEscapeMask func(sym string) uint64 // Optional closure .env per-field no-escape bitmask (bit f = env field f does not escape)
+	Pkg                  *hir.Package                    // Optional HIR package context (for exact vtable devirt)
+	NoEscapeParamMask    func(sym string) uint64         // Optional cross-pkg param no-escape bitmask (bit k = param k does not escape)
+	RetAliasParamMask    func(sym string) uint64         // Optional cross-pkg param->return-only bitmask (bit k = param k only aliases into return value)
+	EnvFieldNoEscapeMask func(sym string) uint64         // Optional closure .env per-field no-escape bitmask (bit f = env field f does not escape)
+	EscapeSummary        func(sym string) FuncEscapeSummary                // Optional rich Go/LLGo-style interprocedural summary
+	IfaceEscapeSummary   func(methodName string, numParams int) FuncEscapeSummary // Optional closed-world interface method escape summary
 }
 
 // DefaultOptions returns the standard pass configuration for optLevel.
@@ -79,7 +93,7 @@ func RunFunc(fn *mir.Func, types []hir.TypeDesc, opts Options, stats *Stats) err
 		}
 	}
 	if opts.EnableEscape {
-		runEscape(fn, types, opts.NoEscapeParamMask, opts.RetAliasParamMask, opts.EnvFieldNoEscapeMask, stats)
+		runEscape(fn, types, opts.NoEscapeParamMask, opts.RetAliasParamMask, opts.EnvFieldNoEscapeMask, opts.EscapeSummary, opts.IfaceEscapeSummary, stats)
 		if opts.VerifyAfter {
 			if err := mir.Verify(fn); err != nil {
 				return err

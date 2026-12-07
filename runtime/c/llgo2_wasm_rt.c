@@ -1227,6 +1227,18 @@ bool __llgo2_gc_is_heap_ptr(void* p) {
 void* __llgo2_alloc(int64_t size) { return __llgo2_alloc_gc(size, 0, 0); }
 void* __llgo2_alloc_gc_noscan_raw(int64_t size) { return __llgo2_alloc_gc(size, 0, 0); }
 int32_t __llgo2_set_gc_percent(int32_t in) { int32_t o = g_rt_gc_percent; g_rt_gc_percent = in; return o; }
+int64_t __llgo2_set_memory_limit(int64_t in) { (void)in; return (int64_t)0x7fffffffffffffffLL; }
+void __llgo2_free_os_memory(void) { __llgo2_gc_collect(); }
+int64_t __llgo2_atomic_load64(int64_t* p) { return p ? *p : 0; }
+int64_t __llgo2_atomic_add64(int64_t* p, int64_t d) { if (!p) return 0; *p += d; return *p; }
+bool __llgo2_mutex_trylock(int64_t* state) { if (!state || *state != 0) return false; *state = 1; return true; }
+void __llgo2_mutex_unlock(int64_t* state) { if (state) *state = 0; }
+int64_t __llgo2_cur_pid(void) { return 0; }
+int64_t __llgo2_proc_pin(void) { return 0; }
+void __llgo2_proc_unpin(void) {}
+uint32_t __llgo2_timer_seq(void) { return 0; }
+void __llgo2_timer_wake(void) {}
+void __llgo2_timer_wait(uint32_t expected_seq, int64_t wait_ns) { (void)expected_seq; (void)wait_ns; }
 int64_t __llgo2_gc_freed_count(void) { return (int64_t)g_rt_freed_objs; }
 int64_t __llgo2_gc_cycles(void) { return (int64_t)g_rt_gc_cycles; }
 uint64_t __llgo2_memstats_mallocs(void) { return g_rt_total_mallocs; }

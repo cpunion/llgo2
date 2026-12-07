@@ -220,7 +220,7 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         if ((wv.flags & FlagStackSlice) != 0 && elemSz > 0 && !is_resume_fn) {
             if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(capV)) {
                 int64_t cval = ci->getSExtValue();
-                int64_t maxStackBytes = ul.is_embedded ? 512 : 16384;
+                int64_t maxStackBytes = ul.is_embedded ? 512 : 65536;
                 if (cval > 0 && cval <= maxStackBytes && cval * elemSz <= maxStackBytes) {
                     llvm::Value* zero64 = llvm::ConstantInt::get(i64Ty, 0);
                     llvm::Value* badLen = builder.CreateOr(
@@ -289,17 +289,62 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         bool growElemHasPtr = (growElemTid == 0 || growElemTid >= ul.types.size() || ul.types[growElemTid].ptr_data > 0);
         int64_t encGrowEsz = (!growElemHasPtr && rawGrowEsz > 0 && !ul.is_wasm && !ul.is_embedded) ? -rawGrowEsz : rawGrowEsz;
         llvm::Value* esz = llvm::ConstantInt::get(i64Ty, encGrowEsz);
-        auto* tmp = getScratchAlloca(ul.sliceStructTy());
-        builder.CreateStore(sv, tmp);
-        builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_slice_grow"), {tmp, esz, newLen});
-        llvm::Value* grownSlice = builder.CreateLoad(ul.sliceStructTy(), tmp);
-        builder.CreateBr(joinBB);
+        llvm::Value* grownSlice = nullptr;
+        llvm::BasicBlock* growEndBB = growBB;
+        if (!is_resume_fn && (wv.flags & FlagStackAppend) != 0 && rawGrowEsz > 0 && rawGrowEsz <= 32) {
+            // Non-escaping append from nil: use a 32-byte entry stack buffer when
+            // oldCap == 0 && newLen * elemSz <= 32, preserving 8/16/32-byte cap classes.
+            int64_t maxStackElems = 32 / rawGrowEsz;
+            llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
+            auto* sbuf = eb.CreateAlloca(llvm::ArrayType::get(llvm::Type::getInt8Ty(sess->ctx), 32));
+            sbuf->setAlignment(llvm::Align(8));
+            llvm::Value* isEmptyCap = builder.CreateICmpEQ(oldCap, llvm::ConstantInt::get(i64Ty, 0));
+            llvm::Value* fitsStack = builder.CreateICmpULE(newLen, llvm::ConstantInt::get(i64Ty, maxStackElems));
+            llvm::Value* useStk = builder.CreateAnd(isEmptyCap, fitsStack);
+            auto* stkGrowBB = llvm::BasicBlock::Create(sess->ctx, "app.stk", llfn);
+            auto* heapGrowBB = llvm::BasicBlock::Create(sess->ctx, "app.heap", llfn);
+            auto* growMergeBB = llvm::BasicBlock::Create(sess->ctx, "app.grow.m", llfn);
+            builder.CreateCondBr(useStk, stkGrowBB, heapGrowBB);
+
+            builder.SetInsertPoint(stkGrowBB);
+            if (growElemHasPtr) {
+                builder.CreateMemSet(sbuf, llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0),
+                                     llvm::ConstantInt::get(i64Ty, 32), llvm::MaybeAlign(8));
+            }
+            llvm::Value* stkCap = llvm::ConstantInt::get(ul.wordIntTy(), maxStackElems);
+            llvm::Value* stkSlice = llvm::UndefValue::get(ul.sliceStructTy());
+            stkSlice = builder.CreateInsertValue(stkSlice, sbuf, {0});
+            stkSlice = builder.CreateInsertValue(stkSlice, ul.coerceValue(builder, newLen, ul.wordIntTy(), false), {1});
+            stkSlice = builder.CreateInsertValue(stkSlice, stkCap, {2});
+            builder.CreateBr(growMergeBB);
+
+            builder.SetInsertPoint(heapGrowBB);
+            auto* tmp = getScratchAlloca(ul.sliceStructTy());
+            builder.CreateStore(sv, tmp);
+            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_slice_grow"), {tmp, esz, newLen});
+            llvm::Value* heapSlice = builder.CreateLoad(ul.sliceStructTy(), tmp);
+            builder.CreateBr(growMergeBB);
+
+            builder.SetInsertPoint(growMergeBB);
+            auto* gphi = builder.CreatePHI(ul.sliceStructTy(), 2);
+            gphi->addIncoming(stkSlice, stkGrowBB);
+            gphi->addIncoming(heapSlice, heapGrowBB);
+            grownSlice = gphi;
+            growEndBB = growMergeBB;
+            builder.CreateBr(joinBB);
+        } else {
+            auto* tmp = getScratchAlloca(ul.sliceStructTy());
+            builder.CreateStore(sv, tmp);
+            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_slice_grow"), {tmp, esz, newLen});
+            grownSlice = builder.CreateLoad(ul.sliceStructTy(), tmp);
+            builder.CreateBr(joinBB);
+        }
 
         builder.SetInsertPoint(joinBB);
         exitBBs[bi] = joinBB;
         auto* slicePhi = builder.CreatePHI(ul.sliceStructTy(), 2);
         slicePhi->addIncoming(fastSlice, fastBB);
-        slicePhi->addIncoming(grownSlice, growBB);
+        slicePhi->addIncoming(grownSlice, growEndBB);
         llvm::Value* ptr = builder.CreateExtractValue(slicePhi, {0});
         uint32_t sliceElemTid = (wv.type < ul.types.size()) ? ul.types[wv.type].elem : 0;
         bool elemHasPtr = (sliceElemTid > 0 && sliceElemTid < ul.types.size() && ul.types[sliceElemTid].ptr_data > 0);

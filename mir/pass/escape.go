@@ -11,7 +11,7 @@ import (
 // protecting 512 KiB macOS worker pthread stacks from stack overflow).
 const (
 	maxStackPromoteBytes = 64 * 1024  // 64 KiB max single promoted object
-	maxStackSliceBytes   = 16 * 1024  // 16 KiB max stack-promoted OpSliceMake backing array
+	maxStackSliceBytes   = 64 * 1024  // 64 KiB max stack-promoted OpSliceMake backing array (matches Go)
 	maxFuncStackBudget   = 128 * 1024 // 128 KiB max cumulative promoted bytes per function
 )
 
@@ -63,7 +63,7 @@ func computeLoopBlocks(fn *mir.Func) []bool {
 //     subject to per-object and per-function stack budgets.
 //  3. Tags non-escaping small constant-cap OpSliceMake with FlagStackSlice so
 //     the backend lowers them directly to stack alloca (zero heap allocation).
-func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string) uint64, retAliasMask func(sym string) uint64, envFieldNoEscapeMask func(sym string) uint64, stats *Stats) {
+func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string) uint64, retAliasMask func(sym string) uint64, envFieldNoEscapeMask func(sym string) uint64, escSummary func(sym string) FuncEscapeSummary, ifaceEscSummary func(methodName string, numParams int) FuncEscapeSummary, stats *Stats) {
 	n := len(fn.Values)
 	if n == 0 {
 		return
@@ -117,10 +117,17 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 	// Reuse generation-stamped visited arrays across all valueEscapes calls to
 	// avoid O(N^2) allocation on large functions (e.g. unicode/strconv inits).
 	es := escapeScratch{
-		visitedPtr:       make([]uint32, n),
-		visitedSlot:      make([]uint32, n),
-		visitedFieldGen:  make([]uint32, n),
-		visitedFieldMask: make([]uint64, n),
+		visitedPtr:           make([]uint32, n),
+		visitedSlot:          make([]uint32, n),
+		visitedFieldGen:      make([]uint32, n),
+		visitedFieldMask:     make([]uint64, n),
+		visitedTupleGen:      make([]uint32, n),
+		visitedTupleMask:     make([]uint8, n),
+		visitedSlotTupleGen:  make([]uint32, n),
+		visitedSlotTupleMask: make([]uint8, n),
+		inLoopBlock:          inLoopBlock,
+		selfAppendID:         mir.NoValue,
+		ifaceEscSummary:      ifaceEscSummary,
 	}
 	var promotedBytes int64
 	initialEscapes := make([]bool, n)
@@ -138,7 +145,7 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 	// conservatively with inLoop=true (never stored into another local, closure,
 	// heap, phi, or escaping callee), no pointer can outlive or alias across
 	// iterations, so all cells collapse into a single stack OpAlloc (0 allocs!).
-	if promoteNonEscapingLoopCellPtrs(fn, types, uses, valBlock, returned, &es, noEscapeMask, retAliasMask, envFieldNoEscapeMask, initialEscapes, &promotedBytes, stats) {
+	if promoteNonEscapingLoopCellPtrs(fn, types, uses, valBlock, returned, &es, noEscapeMask, retAliasMask, envFieldNoEscapeMask, escSummary, initialEscapes, &promotedBytes, stats) {
 		// Rebuild use lists since dead loop cell OpHeapAllocs were removed.
 		for i := range uses {
 			uses[i] = uses[i][:0]
@@ -178,7 +185,7 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 				continue
 			}
 			inLoop := valBlock[i] < len(inLoopBlock) && inLoopBlock[valBlock[i]]
-			if es.valueEscapes(fn, types, mir.ValueID(i), uses, returned, inLoop, noEscapeMask, retAliasMask, envFieldNoEscapeMask) {
+			if es.valueEscapes(fn, types, mir.ValueID(i), uses, returned, inLoop, noEscapeMask, retAliasMask, envFieldNoEscapeMask, escSummary) {
 				v.Flags |= mir.FlagEscapes
 				continue
 			}
@@ -271,12 +278,67 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 			if promotedBytes+totalSz > maxFuncStackBudget {
 				continue
 			}
-			if es.valueEscapes(fn, types, mir.ValueID(i), uses, returned, inLoop, noEscapeMask, retAliasMask, envFieldNoEscapeMask) {
+			if es.valueEscapes(fn, types, mir.ValueID(i), uses, returned, inLoop, noEscapeMask, retAliasMask, envFieldNoEscapeMask, escSummary) {
 				continue
 			}
 			v.Flags |= mir.FlagStackSlice
 			promotedBytes += totalSz
 			stats.StackPromoted++
+			continue
+		}
+
+		// Non-escaping append from nil: 32-byte stack buffer fast path (Go 1.25+ / appendstack).
+		if v.Op == mir.OpSliceAppend && !returned[i] {
+			elemSz := v.AuxInt
+			if elemSz > 0 && elemSz <= 32 && promotedBytes+32 <= maxFuncStackBudget {
+				args := fn.ValueArgs(mir.ValueID(i))
+				if len(args) >= 3 && int(args[0]) < n {
+					inSlice := &fn.Values[args[0]]
+					inLoop := valBlock[i] < len(inLoopBlock) && inLoopBlock[valBlock[i]]
+					eligible := false
+					checkInLoop := inLoop
+					if inSlice.Op == mir.OpConstNil && !inLoop {
+						eligible = true
+					} else if inSlice.Op == mir.OpLoad {
+						largs := fn.ValueArgs(args[0])
+						if len(largs) >= 1 && int(largs[0]) < n && fn.Values[largs[0]].Op == mir.OpAlloc {
+							slot := largs[0]
+							if valBlock[slot] < len(inLoopBlock) && !inLoopBlock[valBlock[slot]] {
+								// Classic `var b []T; for ... { b = append(b, x) }` where slot is
+								// only ever written by OpConstNil or this exact OpSliceAppend.
+								onlyNilOrSelf := true
+								for _, su := range uses[slot] {
+									suv := &fn.Values[su]
+									if suv.Op == mir.OpStore {
+										sargs := fn.ValueArgs(su)
+										if len(sargs) >= 2 && sargs[0] == slot {
+											svid := sargs[1]
+											if svid != mir.ValueID(i) && (int(svid) >= n || fn.Values[svid].Op != mir.OpConstNil || (valBlock[su] < len(inLoopBlock) && inLoopBlock[valBlock[su]])) {
+												onlyNilOrSelf = false
+												break
+											}
+										}
+									}
+								}
+								if onlyNilOrSelf {
+									eligible = true
+									checkInLoop = false
+								}
+							}
+						}
+					}
+					if eligible {
+						es.selfAppendID = mir.ValueID(i)
+						escapes := es.valueEscapes(fn, types, mir.ValueID(i), uses, returned, checkInLoop, noEscapeMask, retAliasMask, envFieldNoEscapeMask, escSummary)
+						es.selfAppendID = mir.NoValue
+						if !escapes {
+							v.Flags |= mir.FlagStackAppend
+							promotedBytes += 32
+							stats.StackPromoted++
+						}
+					}
+				}
+			}
 			continue
 		}
 
@@ -296,7 +358,7 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 				}
 				inLoop := valBlock[i] < len(inLoopBlock) && inLoopBlock[valBlock[i]]
 				if boxSz <= maxStackPromoteBytes && promotedBytes+boxSz <= maxFuncStackBudget &&
-					!es.valueEscapes(fn, types, mir.ValueID(i), uses, returned, inLoop, noEscapeMask, retAliasMask, envFieldNoEscapeMask) {
+					!es.valueEscapes(fn, types, mir.ValueID(i), uses, returned, inLoop, noEscapeMask, retAliasMask, envFieldNoEscapeMask, escSummary) {
 					v.Flags |= mir.FlagStackBox
 					promotedBytes += boxSz
 					stats.StackPromoted++
@@ -368,21 +430,84 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 					}
 				}
 				// Case B: []byte(s) non-escaping string -> []byte conversion:
-				// constant small strings use exact stack copy; dynamic strings use a 32-byte
-				// stack buffer fast path (matching Go runtime.stringtoslicebyte(&tmpBuf, s)).
+				// 1. Read-only uses (direct reads, copy/append src, or ReadOnlyMask callee params):
+				//    zero-copy alias to string backing bytes (FlagZeroCopyBytes, 0 alloc, 0 copy).
+				// 2. Otherwise constant small strings use exact stack copy; dynamic strings use a
+				//    32-byte stack buffer fast path (matching Go runtime.stringtoslicebyte(&tmpBuf, s)).
 				if dstTd.Kind == hir.TypeSlice && int(dstTd.Elem) < len(types) && types[dstTd.Elem].Kind == hir.TypeUint8 &&
 					srcTd.Kind == hir.TypeString {
+					vid := mir.ValueID(i)
+					if !returned[i] && len(uses[i]) > 0 {
+						allRO := true
+						for _, u := range uses[i] {
+							uv := &fn.Values[u]
+							uargs := fn.ValueArgs(u)
+							dataEnd := len(uargs)
+							if uv.Op.RequiresMem() && dataEnd > 0 && uargs[dataEnd-1] == vid {
+								dataEnd--
+							}
+							usedAsData := false
+							for k := 0; k < dataEnd; k++ {
+								if uargs[k] == vid {
+									usedAsData = true
+									break
+								}
+							}
+							if !usedAsData {
+								continue
+							}
+							switch uv.Op {
+							case mir.OpSliceIndex, mir.OpStringLen, mir.OpSliceCap, mir.OpNilCheck, mir.OpCmpEq, mir.OpCmpNeq:
+							case mir.OpCopy, mir.OpSliceAppendSlice:
+								if dataEnd < 2 || uargs[0] == vid {
+									allRO = false
+								}
+							case mir.OpCall, mir.OpForeignCall:
+								var roMask uint64
+								if escSummary != nil {
+									roMask = escSummary(uv.AuxSym).ReadOnlyMask
+								}
+								for k := 0; k < dataEnd; k++ {
+									if uargs[k] == vid && (k >= 64 || (roMask&(uint64(1)<<uint(k))) == 0) {
+										allRO = false
+										break
+									}
+								}
+							case mir.OpIfaceInvoke:
+								var roMask uint64
+								if ifaceEscSummary != nil {
+									roMask = ifaceEscSummary(uv.AuxSym, dataEnd).ReadOnlyMask
+								}
+								for k := 0; k < dataEnd; k++ {
+									if uargs[k] == vid && (k >= 64 || (roMask&(uint64(1)<<uint(k))) == 0) {
+										allRO = false
+										break
+									}
+								}
+							default:
+								allRO = false
+							}
+							if !allRO {
+								break
+							}
+						}
+						if allRO {
+							v.Flags |= mir.FlagZeroCopyBytes
+							stats.StackPromoted++
+							continue
+						}
+					}
 					inLoop := valBlock[i] < len(inLoopBlock) && inLoopBlock[valBlock[i]]
 					if srcV.Op == mir.OpConstString && len(srcV.AuxSym) > 0 && len(srcV.AuxSym) <= maxStackSliceBytes {
 						totalSz := int64(len(srcV.AuxSym))
 						if promotedBytes+totalSz <= maxFuncStackBudget &&
-							!es.valueEscapes(fn, types, mir.ValueID(i), uses, returned, inLoop, noEscapeMask, retAliasMask, envFieldNoEscapeMask) {
+							!es.valueEscapes(fn, types, mir.ValueID(i), uses, returned, inLoop, noEscapeMask, retAliasMask, envFieldNoEscapeMask, escSummary) {
 							v.Flags |= mir.FlagStackSlice
 							promotedBytes += totalSz
 							stats.StackPromoted++
 						}
 					} else if promotedBytes+32 <= maxFuncStackBudget &&
-						!es.valueEscapes(fn, types, mir.ValueID(i), uses, returned, inLoop, noEscapeMask, retAliasMask, envFieldNoEscapeMask) {
+						!es.valueEscapes(fn, types, mir.ValueID(i), uses, returned, inLoop, noEscapeMask, retAliasMask, envFieldNoEscapeMask, escSummary) {
 						v.Flags |= mir.FlagStackSlice
 						promotedBytes += 32
 						stats.StackPromoted++
@@ -394,9 +519,10 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 }
 
 type escapeNode struct {
-	id       mir.ValueID
-	isSlot   bool  // true if node is a local stack slot holding the tracked pointer
-	fieldIdx int32 // >=0 if tracked pointer is stored only in fieldIdx of slot; -1 = whole slot
+	id            mir.ValueID
+	isSlot        bool  // true if node is a local stack slot holding the tracked pointer
+	fieldIdx      int32 // >=0 if tracked pointer is stored only in fieldIdx of slot; -1 = whole slot
+	tupleSlotMask uint8 // non-zero bitmask (bits 0..3) when only specific tuple slots carry our pointer
 }
 
 // isLoopLocalBlockSlot returns true iff local stack slot `slot` (OpAlloc) has
@@ -461,15 +587,22 @@ func isLoopLocalBlockSlot(fn *mir.Func, slot, storeID mir.ValueID, slotUses []mi
 }
 
 type escapeScratch struct {
-	visitedPtr       []uint32
-	visitedSlot      []uint32
-	visitedFieldGen  []uint32
-	visitedFieldMask []uint64
-	gen              uint32
-	stack            []escapeNode
+	visitedPtr           []uint32
+	visitedSlot          []uint32
+	visitedFieldGen      []uint32
+	visitedFieldMask     []uint64
+	visitedTupleGen      []uint32
+	visitedTupleMask     []uint8
+	visitedSlotTupleGen  []uint32
+	visitedSlotTupleMask []uint8
+	inLoopBlock          []bool
+	selfAppendID         mir.ValueID
+	ifaceEscSummary      func(methodName string, numParams int) FuncEscapeSummary
+	gen                  uint32
+	stack                []escapeNode
 }
 
-func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root mir.ValueID, uses [][]mir.ValueID, returned []bool, inLoop bool, noEscapeMask func(sym string) uint64, retAliasMask func(sym string) uint64, envFieldNoEscapeMask func(sym string) uint64) bool {
+func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root mir.ValueID, uses [][]mir.ValueID, returned []bool, inLoop bool, noEscapeMask func(sym string) uint64, retAliasMask func(sym string) uint64, envFieldNoEscapeMask func(sym string) uint64, escSummary func(sym string) FuncEscapeSummary) bool {
 	es.gen++
 	g := es.gen
 	if g == 0 {
@@ -478,6 +611,10 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 			es.visitedSlot[i] = 0
 			es.visitedFieldGen[i] = 0
 			es.visitedFieldMask[i] = 0
+			es.visitedTupleGen[i] = 0
+			es.visitedTupleMask[i] = 0
+			es.visitedSlotTupleGen[i] = 0
+			es.visitedSlotTupleMask[i] = 0
 		}
 		es.gen = 1
 		g = 1
@@ -512,6 +649,44 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 			}
 		}
 	}
+	pushTuple := func(id mir.ValueID, slotMask uint8) {
+		if slotMask == 0 {
+			push(id, false, -1)
+			return
+		}
+		if es.visitedPtr[id] == g {
+			return
+		}
+		if es.visitedTupleGen[id] == g && (es.visitedTupleMask[id]&slotMask) == slotMask {
+			return
+		}
+		if es.visitedTupleGen[id] != g {
+			es.visitedTupleGen[id] = g
+			es.visitedTupleMask[id] = 0
+		}
+		newBits := slotMask &^ es.visitedTupleMask[id]
+		es.visitedTupleMask[id] |= newBits
+		es.stack = append(es.stack, escapeNode{id: id, isSlot: false, fieldIdx: -1, tupleSlotMask: newBits})
+	}
+	pushSlotTuple := func(id mir.ValueID, slotMask uint8) {
+		if slotMask == 0 {
+			push(id, true, -1)
+			return
+		}
+		if es.visitedSlot[id] == g {
+			return
+		}
+		if es.visitedSlotTupleGen[id] == g && (es.visitedSlotTupleMask[id]&slotMask) == slotMask {
+			return
+		}
+		if es.visitedSlotTupleGen[id] != g {
+			es.visitedSlotTupleGen[id] = g
+			es.visitedSlotTupleMask[id] = 0
+		}
+		newBits := slotMask &^ es.visitedSlotTupleMask[id]
+		es.visitedSlotTupleMask[id] |= newBits
+		es.stack = append(es.stack, escapeNode{id: id, isSlot: true, fieldIdx: -1, tupleSlotMask: newBits})
+	}
 
 	for len(es.stack) > 0 {
 		cur := es.stack[len(es.stack)-1]
@@ -530,7 +705,11 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 					if uv.Type != 0 && int(uv.Type) < len(types) && !types[uv.Type].HasPointers && types[uv.Type].Kind != hir.TypeUintptr {
 						continue
 					}
-					push(u, false, -1)
+					if cur.tupleSlotMask != 0 {
+						pushTuple(u, cur.tupleSlotMask)
+					} else {
+						push(u, false, -1)
+					}
 					continue
 				}
 				// Storing into the slot overwrites it; does not escape our pointer.
@@ -538,9 +717,12 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 					continue
 				}
 				// Interior field address of a stack struct/env slot is itself a sub-slot;
-				// skip unrelated fields when our pointer is known to live only in cur.fieldIdx.
+				// skip unrelated fields when our pointer is known to live only in cur.fieldIdx or cur.tupleSlotMask.
 				if uv.Op == mir.OpFieldAddr && len(args) >= 1 && args[0] == cur.id {
 					if cur.fieldIdx >= 0 && int32(uv.AuxInt) != cur.fieldIdx {
+						continue
+					}
+					if cur.tupleSlotMask != 0 && uv.AuxInt >= 0 && uv.AuxInt < 4 && (cur.tupleSlotMask&(uint8(1)<<uint(uv.AuxInt))) == 0 {
 						continue
 					}
 					push(u, true, -1)
@@ -563,6 +745,55 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 					}
 					push(u, false, -1)
 					continue
+				}
+				// Passing a stack slot's address (&slot) to a call whose NoEscapeMask proves
+				// neither &slot nor *slot escapes keeps pointers stored inside slot on stack!
+				if uv.Op == mir.OpCall || uv.Op == mir.OpForeignCall {
+					dataEnd := len(args)
+					if uv.Op.RequiresMem() && dataEnd > 0 {
+						dataEnd--
+					}
+					mask := builtinNoEscapeParamMask(uv.AuxSym)
+					if noEscapeMask != nil {
+						mask |= noEscapeMask(uv.AuxSym)
+					}
+					if escSummary != nil {
+						mask |= escSummary(uv.AuxSym).NoEscapeMask
+					}
+					if uv.Op == mir.OpForeignCall && dataEnd > 0 && dataEnd <= 64 &&
+						strings.HasPrefix(uv.AuxSym, "_llgo2__cgo_") && strings.Contains(uv.AuxSym, "_C2func_") {
+						mask |= uint64(1) << uint(dataEnd-1)
+					}
+					slotEsc := false
+					for k := 0; k < dataEnd; k++ {
+						if args[k] == cur.id && (k >= 64 || (mask&(uint64(1)<<uint(k))) == 0) {
+							slotEsc = true
+							break
+						}
+					}
+					if !slotEsc {
+						continue
+					}
+				}
+				// Passing a stack slot's address (&slot) to a closed-world non-escaping interface method.
+				if uv.Op == mir.OpIfaceInvoke && es.ifaceEscSummary != nil {
+					dataEnd := len(args)
+					if uv.Op.RequiresMem() && dataEnd > 0 {
+						dataEnd--
+					}
+					mask := es.ifaceEscSummary(uv.AuxSym, dataEnd).NoEscapeMask
+					if mask != 0 {
+						slotEsc := false
+						for k := 0; k < dataEnd; k++ {
+							if args[k] == cur.id && (k >= 64 || (mask&(uint64(1)<<uint(k))) == 0) {
+								slotEsc = true
+								break
+							}
+						}
+						if !slotEsc {
+							continue
+						}
+					}
 				}
 				// Passing the slot's address anywhere else escapes whatever is stored in it.
 				if uv.Op.RequiresMem() && len(args) > 0 && args[len(args)-1] == cur.id {
@@ -624,7 +855,11 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 						dst = fargs[0]
 					}
 					if int(dst) < len(fn.Values) && fn.Values[dst].Op == mir.OpAlloc {
-						push(dst, true, -1)
+						if cur.tupleSlotMask != 0 && dst == args[0] {
+							pushSlotTuple(dst, cur.tupleSlotMask)
+						} else {
+							push(dst, true, -1)
+						}
 						continue
 					}
 					return true
@@ -696,11 +931,38 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 			case mir.OpExtractTuple, mir.OpFieldExtract:
 				// Follow extracted pointer/interface/slice element from a tuple or value struct.
 				if len(args) >= 1 && args[0] == cur.id {
+					if uv.Op == mir.OpExtractTuple && cur.tupleSlotMask != 0 {
+						if uv.AuxInt >= 0 && uv.AuxInt < 4 && (cur.tupleSlotMask&(uint8(1)<<uint(uv.AuxInt))) == 0 {
+							continue
+						}
+					}
 					if uv.Type != 0 && int(uv.Type) < len(types) && !types[uv.Type].HasPointers && types[uv.Type].Kind != hir.TypeUintptr {
 						continue
 					}
 					push(u, false, -1)
 					continue
+				}
+				continue
+			case mir.OpPackTuple:
+				var slotMask uint8
+				dataEnd := len(args)
+				if uv.Op.RequiresMem() && dataEnd > 0 {
+					dataEnd--
+				}
+				overflow := false
+				for k := 0; k < dataEnd; k++ {
+					if args[k] == cur.id {
+						if k < 4 {
+							slotMask |= uint8(1) << uint(k)
+						} else {
+							overflow = true
+						}
+					}
+				}
+				if overflow {
+					push(u, false, -1)
+				} else if slotMask != 0 {
+					pushTuple(u, slotMask)
 				}
 				continue
 			case mir.OpCall, mir.OpForeignCall:
@@ -717,13 +979,24 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 				if retAliasMask != nil {
 					retMask |= retAliasMask(uv.AuxSym)
 				}
+				var sum FuncEscapeSummary
+				if escSummary != nil {
+					sum = escSummary(uv.AuxSym)
+					mask |= sum.NoEscapeMask
+					retMask |= sum.RetAliasMask
+				}
 				// ADR-09 direct C2func errno out-pointer (last data arg) never escapes.
 				if uv.Op == mir.OpForeignCall && dataEnd > 0 && dataEnd <= 64 &&
 					strings.HasPrefix(uv.AuxSym, "_llgo2__cgo_") && strings.Contains(uv.AuxSym, "_C2func_") {
 					mask |= uint64(1) << uint(dataEnd-1)
 				}
+				// PtrNoEscapeMask (derefs >= 1): valid for direct pointer objects (isSlot == false)
+				// whose own address is passed to a callee that only leaks dereferenced content.
+				ptrOnlyMask := sum.PtrNoEscapeMask
 				escapesInCall := false
 				flowsToRet := false
+				var retSlotBits uint8
+				retSlotUnknown := false
 				for k := 0; k < dataEnd; k++ {
 					if args[k] != cur.id {
 						continue
@@ -731,8 +1004,23 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 					if k < 64 && (mask&(uint64(1)<<uint(k))) != 0 {
 						continue
 					}
+					if k < 64 && (ptrOnlyMask&(uint64(1)<<uint(k))) != 0 {
+						continue
+					}
 					if !inLoop && k < 64 && (retMask&(uint64(1)<<uint(k))) != 0 {
 						flowsToRet = true
+						bit := uint64(1) << uint(k)
+						var matched uint8
+						for r := 0; r < 4; r++ {
+							if (sum.RetSlotMask[r] & bit) != 0 {
+								matched |= uint8(1) << uint(r)
+							}
+						}
+						if matched != 0 {
+							retSlotBits |= matched
+						} else {
+							retSlotUnknown = true
+						}
 						continue
 					}
 					escapesInCall = true
@@ -740,7 +1028,11 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 				}
 				if !escapesInCall {
 					if flowsToRet {
-						push(u, false, -1)
+						if retSlotUnknown || retSlotBits == 0 {
+							push(u, false, -1)
+						} else {
+							pushTuple(u, retSlotBits)
+						}
 					}
 					continue
 				}
@@ -750,7 +1042,14 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 				// if not in a loop, the closure body AuxSym does not escape .env itself
 				// (bit 0 or bit 63 of noEscapeMask), and the closure value itself does not escape.
 				if len(args) >= 1 && args[0] == cur.id {
-					if inLoop || noEscapeMask == nil || (noEscapeMask(uv.AuxSym)&((uint64(1)<<0)|(uint64(1)<<63))) == 0 {
+					var cmask uint64
+					if noEscapeMask != nil {
+						cmask |= noEscapeMask(uv.AuxSym)
+					}
+					if escSummary != nil {
+						cmask |= escSummary(uv.AuxSym).NoEscapeMask
+					}
+					if inLoop || (cmask&((uint64(1)<<0)|(uint64(1)<<63))) == 0 {
 						return true
 					}
 					push(u, false, -1)
@@ -759,23 +1058,133 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 				continue
 			case mir.OpCallClosure:
 				// Calling closure args[0](args[1:]...) does not escape the callee closure args[0] itself.
+				// When runDevirt resolved uv.AuxSym, also honor the closure body's escape summary on args[1:]!
 				dataEnd := len(args)
 				if uv.Op.RequiresMem() && dataEnd > 0 {
 					dataEnd--
 				}
-				passedAsArg := false
-				for k := 1; k < dataEnd; k++ {
-					if args[k] == cur.id {
-						passedAsArg = true
-						break
+				var cmask, cretMask, cptrMask uint64
+				if uv.AuxSym != "" {
+					if noEscapeMask != nil {
+						cmask |= noEscapeMask(uv.AuxSym)
+					}
+					if retAliasMask != nil {
+						cretMask |= retAliasMask(uv.AuxSym)
+					}
+					if escSummary != nil {
+						cs := escSummary(uv.AuxSym)
+						cmask |= cs.NoEscapeMask
+						cretMask |= cs.RetAliasMask
+						cptrMask |= cs.PtrNoEscapeMask
 					}
 				}
-				if !passedAsArg {
+				escapesInClosure := false
+				flowsToRet := false
+				for k := 1; k < dataEnd; k++ {
+					if args[k] != cur.id {
+						continue
+					}
+					if k < 64 && ((cmask|cptrMask)&(uint64(1)<<uint(k))) != 0 {
+						continue
+					}
+					if !inLoop && k < 64 && (cretMask&(uint64(1)<<uint(k))) != 0 {
+						flowsToRet = true
+						continue
+					}
+					escapesInClosure = true
+					break
+				}
+				if !escapesInClosure {
+					if flowsToRet {
+						push(u, false, -1)
+					}
 					continue
 				}
 				return true
-			case mir.OpGoSpawn, mir.OpIfaceInvoke, mir.OpDeferPush,
-				mir.OpPackTuple, mir.OpSliceAppend, mir.OpMapSet:
+			case mir.OpDeferRun:
+				// Dynamic defer push (AuxInt == 2) outside loops runs before function exit!
+				if uv.AuxInt == 2 && !inLoop && (int(uv.Block) >= len(es.inLoopBlock) || !es.inLoopBlock[uv.Block]) {
+					if len(args) >= 1 && args[0] == cur.id {
+						continue
+					}
+				}
+				if uv.Op.RequiresMem() && len(args) > 0 && args[len(args)-1] == cur.id {
+					passedAsData := false
+					for k := 0; k < len(args)-1; k++ {
+						if args[k] == cur.id {
+							passedAsData = true
+							break
+						}
+					}
+					if !passedAsData {
+						continue
+					}
+				}
+				return true
+			case mir.OpSliceAppend:
+				// Allow self-looping `b = append(b, x)` when testing FlagStackAppend candidate.
+				if es.selfAppendID != mir.NoValue && u == es.selfAppendID && len(args) >= 1 && args[0] == cur.id {
+					usedAsElem := false
+					dataEnd := len(args)
+					if uv.Op.RequiresMem() && dataEnd > 0 {
+						dataEnd--
+					}
+					for k := 1; k < dataEnd; k++ {
+						if args[k] == cur.id {
+							usedAsElem = true
+							break
+						}
+					}
+					if !usedAsElem {
+						continue
+					}
+				}
+				if uv.Op.RequiresMem() && len(args) > 0 && args[len(args)-1] == cur.id {
+					passedAsData := false
+					for k := 0; k < len(args)-1; k++ {
+						if args[k] == cur.id {
+							passedAsData = true
+							break
+						}
+					}
+					if !passedAsData {
+						continue
+					}
+				}
+				return true
+			case mir.OpIfaceInvoke:
+				dataEnd := len(args)
+				if uv.Op.RequiresMem() && dataEnd > 0 {
+					dataEnd--
+				}
+				usedAsData := false
+				for k := 0; k < dataEnd; k++ {
+					if args[k] == cur.id {
+						usedAsData = true
+						break
+					}
+				}
+				if !usedAsData {
+					continue
+				}
+				if es.ifaceEscSummary != nil {
+					isum := es.ifaceEscSummary(uv.AuxSym, dataEnd)
+					safeMask := isum.NoEscapeMask | isum.PtrNoEscapeMask
+					if safeMask != 0 {
+						esc := false
+						for k := 0; k < dataEnd; k++ {
+							if args[k] == cur.id && (k >= 64 || (safeMask&(uint64(1)<<uint(k))) == 0) {
+								esc = true
+								break
+							}
+						}
+						if !esc {
+							continue
+						}
+					}
+				}
+				return true
+			case mir.OpGoSpawn, mir.OpDeferPush, mir.OpMapSet:
 				// If cur is ONLY passed as the trailing Mem token, it does not escape!
 				if uv.Op.RequiresMem() && len(args) > 0 && args[len(args)-1] == cur.id {
 					passedAsData := false
@@ -824,6 +1233,7 @@ func promoteNonEscapingLoopCellPtrs(
 	noEscapeMask func(sym string) uint64,
 	retAliasMask func(sym string) uint64,
 	envFieldNoEscapeMask func(sym string) uint64,
+	escSummary func(sym string) FuncEscapeSummary,
 	initialEscapes []bool,
 	promotedBytes *int64,
 	stats *Stats,
@@ -948,7 +1358,7 @@ func promoteNonEscapingLoopCellPtrs(
 		// Check every OpLoad(slotPtr) with inLoop=true so no loaded cell pointer
 		// can escape or be saved into another local/phi/closure across iterations.
 		for _, ld := range loads {
-			if es.valueEscapes(fn, types, ld, uses, returned, true, noEscapeMask, retAliasMask, envFieldNoEscapeMask) {
+			if es.valueEscapes(fn, types, ld, uses, returned, true, noEscapeMask, retAliasMask, envFieldNoEscapeMask, escSummary) {
 				valid = false
 				break
 			}
