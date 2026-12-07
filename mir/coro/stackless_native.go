@@ -1868,6 +1868,7 @@ func lowerSingleBodyNativeCoro(
 	// stores/loads/scrubs and frees a callee-saved register on every `$coro` frame!
 	bf := mir.NewFunc(bodyName, orig.Target)
 	bf.Line = orig.Line
+	bf.IsCoro = true
 	entryMem := mir.ValueID(0)
 
 	tlsParam := bf.Emit(0, mir.OpParam, rawPtrTid, 0, ".tls", 0, orig.Line)
@@ -2632,6 +2633,7 @@ func lowerSingleBodyNativeCoro(
 	// into `*retOut` only on StatusDone (cold path).
 	rf := mir.NewFunc(resumeName, orig.Target)
 	rf.Line = orig.Line
+	rf.IsCoroResume = true
 	rMem := mir.ValueID(0)
 	rFrame := rf.Emit(0, mir.OpParam, fl.PtrTypeID, 0, ".frame", 0, orig.Line)
 	rRetOut := rf.Emit(0, mir.OpParam, rawPtrTid, 1, ".retout", 0, orig.Line)
@@ -2773,6 +2775,7 @@ func buildCoroBridge(
 				bodyName := orig.Name + "$coro"
 				bf := mir.NewFunc(bodyName, orig.Target)
 				bf.Line = orig.Line
+				bf.IsCoro = true
 				mem := mir.ValueID(0)
 				tlsP := bf.Emit(0, mir.OpParam, rawPtrTid, 0, ".tls", 0, orig.Line)
 				_ = bf.Emit(0, mir.OpParam, rawPtrTid, 1, ".frame", 0, orig.Line)
@@ -2842,6 +2845,7 @@ func buildCoroBridge(
 	bodyName := orig.Name + "$coro"
 	bf := mir.NewFunc(bodyName, orig.Target)
 	bf.Line = orig.Line
+	bf.IsCoro = true
 	mem := mir.ValueID(0)
 	_ = bf.Emit(0, mir.OpParam, rawPtrTid, 0, ".tls", 0, orig.Line)
 	_ = bf.Emit(0, mir.OpParam, rawPtrTid, 1, ".frame", 0, orig.Line)

@@ -12,8 +12,9 @@ func pollServerInit() {}
 
 //go:linkname pollOpen internal/poll.runtime_pollOpen
 func pollOpen(fd uintptr) (uintptr, int) {
-	ctx := rtNetpollOpen(int32(fd))
-	return uintptr(ctx), 0
+	var errno int32
+	ctx := rtNetpollOpenEx(fd, &errno)
+	return uintptr(ctx), int(errno)
 }
 
 //go:linkname pollClose internal/poll.runtime_pollClose
@@ -52,7 +53,11 @@ func pollWait(ctx uintptr, mode int) int {
 }
 
 //go:linkname pollWaitCanceled internal/poll.runtime_pollWaitCanceled
-func pollWaitCanceled(ctx uintptr, mode int) {}
+func pollWaitCanceled(ctx uintptr, mode int) {
+	if ctx != 0 {
+		rtNetpollWaitCanceled(unsafe.Pointer(ctx), int32(mode))
+	}
+}
 
 //go:linkname pollIsServerDescriptor internal/poll.runtime_isPollServerDescriptor
 func pollIsServerDescriptor(fd uintptr) bool { return false }

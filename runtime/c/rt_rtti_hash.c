@@ -8,19 +8,19 @@
 #define LLGO2_REFLECT_OFF_MAX_CHUNKS  1024u
 static void***         g_reflect_off_chunks = NULL;
 static _Atomic int32_t g_reflect_off_len = 0;
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_OS
 static llgo2_fast_mutex g_reflect_off_mu = { 0 };
 #endif
 
 int32_t __llgo2_reflect_add_off(void* ptr) {
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_OS
     llgo2_fast_lock(&g_reflect_off_mu);
 #endif
     int32_t idx = atomic_load_explicit(&g_reflect_off_len, memory_order_relaxed);
     uint32_t ci = (uint32_t)idx >> LLGO2_REFLECT_OFF_CHUNK_SHIFT;
     uint32_t sub = (uint32_t)idx & (LLGO2_REFLECT_OFF_CHUNK_SIZE - 1u);
     if (ci >= LLGO2_REFLECT_OFF_MAX_CHUNKS) {
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_OS
         llgo2_fast_unlock(&g_reflect_off_mu);
 #endif
         return 0;
@@ -29,7 +29,7 @@ int32_t __llgo2_reflect_add_off(void* ptr) {
     if (!chunks) {
         chunks = (void***)calloc(LLGO2_REFLECT_OFF_MAX_CHUNKS, sizeof(void**));
         if (!chunks) {
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_OS
             llgo2_fast_unlock(&g_reflect_off_mu);
 #endif
             return 0;
@@ -40,7 +40,7 @@ int32_t __llgo2_reflect_add_off(void* ptr) {
     if (!chunk) {
         chunk = (void**)calloc(LLGO2_REFLECT_OFF_CHUNK_SIZE, sizeof(void*));
         if (!chunk) {
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_OS
             llgo2_fast_unlock(&g_reflect_off_mu);
 #endif
             return 0;
@@ -49,7 +49,7 @@ int32_t __llgo2_reflect_add_off(void* ptr) {
     }
     chunk[sub] = ptr;
     atomic_store_explicit(&g_reflect_off_len, idx + 1, memory_order_release);
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_OS
     llgo2_fast_unlock(&g_reflect_off_mu);
 #endif
     return (int32_t)(0x40000000u | (uint32_t)idx);

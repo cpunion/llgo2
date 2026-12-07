@@ -332,6 +332,8 @@ int llgo2_compile_unit(llgo2_session* sess,
         d.available_externally = (flags & 16) != 0;
         d.no_inline = (flags & 32) != 0;
         d.no_normal_safepoint = (flags2 & 1) != 0;
+        d.is_coro = (flags2 & 2) != 0;
+        d.is_coro_resume = (flags2 & 4) != 0;
         if ((flags & 64) != 0) {
             d.target_features = r.str();
         }
@@ -449,11 +451,17 @@ int llgo2_compile_unit(llgo2_session* sess,
         if (sretElemTy) {
             fn->addParamAttr(0, llvm::Attribute::getWithStructRetType(sess->ctx, sretElemTy));
         }
-        if (!ul.is_wasm && str_ends_with(d.sym, "$coro")) {
-            unsigned tlsIdx = sretElemTy ? 1u : 0u;
-            if (tlsIdx + 1u < ll_params.size() && ll_params[tlsIdx]->isPointerTy()) {
-                fn->addParamAttr(tlsIdx, llvm::Attribute::get(sess->ctx, "llgo2-tls"));
+        if (d.is_coro) {
+            fn->addFnAttr("llgo2-coro");
+            if (!ul.is_wasm) {
+                unsigned tlsIdx = sretElemTy ? 1u : 0u;
+                if (tlsIdx + 1u < ll_params.size() && ll_params[tlsIdx]->isPointerTy()) {
+                    fn->addParamAttr(tlsIdx, llvm::Attribute::get(sess->ctx, "llgo2-tls"));
+                }
             }
+        }
+        if (d.is_coro_resume) {
+            fn->addFnAttr("llgo2-coro-resume");
         }
         for (const auto& bv : byvalAttrs) {
             fn->addParamAttr(bv.first, llvm::Attribute::getWithByValType(sess->ctx, bv.second));
@@ -688,8 +696,9 @@ int llgo2_compile_unit(llgo2_session* sess,
             }
             if (opts && opts->opt_level >= 2 &&
                 !llfn->hasFnAttribute(llvm::Attribute::NoInline) &&
+                !llfn->hasFnAttribute("llgo2-coro") && !llfn->hasFnAttribute("llgo2-coro-resume") &&
                 !fnName.ends_with(".init") && !fnName.contains(".init.") &&
-                !fnName.contains("$resume") && !fnName.contains("$coro") && !fnName.contains("$gentry") &&
+                !fnName.contains("$gentry") &&
                 !fnName.contains("$alloc") && !fnName.contains("$gspawn")) {
                 bool addHint = false;
                 if (wf.values.size() <= hintLimit) {
@@ -819,7 +828,8 @@ int llgo2_compile_unit(llgo2_session* sess,
         llvm::AllocaInst* eh_catch_slot = nullptr;
         llvm::AllocaInst* eh_dyn_list = nullptr;
         llvm::BasicBlock* eh_lpad_bb = nullptr;
-        bool is_resume_fn = llfn->getName().ends_with("$resume");
+        bool is_coro_fn = llfn->hasFnAttribute("llgo2-coro");
+        bool is_resume_fn = llfn->hasFnAttribute("llgo2-coro-resume");
         bool coro_has_defer = false;
         uint32_t coro_unwind_blk = kNoValue;
         llvm::DISubprogram* sp = nullptr;
@@ -1264,7 +1274,7 @@ int llgo2_compile_unit(llgo2_session* sess,
             sess, mod, ul, opts, wf, llfn, builder, ptrTy,
             llvals, exitBBs, elidedCopyLoad, callSRetDst, callSRetSlot, sretNeedsVal, valDataUseCount,
             vtable_method_regs, cstrDedupCache,
-            eh_lpad_bb, coro_has_defer, is_resume_fn, is_defer_fwd_wrapper,
+            eh_lpad_bb, coro_has_defer, is_coro_fn, is_resume_fn, is_defer_fwd_wrapper,
             use_dwarf_eh, panic_frame_alloca, eh_catch_slot, eh_dyn_list, coro_unwind_blk,
         };
         emit_eh_prolog(fctx, fnLoc, entryBBs, has_defer_push, has_dyn_defer);
@@ -2267,6 +2277,12 @@ int llgo2_compile_unit(llgo2_session* sess,
                     break;
                 }
                 case TermReturn:
+                    if (!fctx.use_dwarf_eh && fctx.coro_has_defer && fctx.panic_frame_alloca &&
+                        fctx.is_coro_fn) {
+                        builder.CreateCall(
+                            ul.getOrDeclareRuntime("__llgo2_panic_pop"),
+                            {fctx.panic_frame_alloca});
+                    }
                     if (fnSRetTy != nullptr) {
                         llvm::Value* sretArg = llfn->getArg(0);
                         uint64_t sz = mod.getDataLayout().getTypeAllocSize(fnSRetTy);

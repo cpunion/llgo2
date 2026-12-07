@@ -396,6 +396,8 @@ struct WireDecl {
     bool available_externally = false;
     bool no_inline = false;
     bool no_normal_safepoint = false;
+    bool is_coro = false;
+    bool is_coro_resume = false;
     std::string target_features;
     std::string wasm_import_module;
     std::string wasm_import_name;
@@ -586,6 +588,7 @@ struct FuncEmitCtx {
     std::unordered_map<std::string, llvm::Constant*>& cstrDedupCache;
     llvm::BasicBlock* eh_lpad_bb;
     bool coro_has_defer;
+    bool is_coro_fn;
     bool is_resume_fn;
     bool is_defer_fwd_wrapper;
     bool use_dwarf_eh = false;
@@ -647,7 +650,7 @@ void run_late_lower_gc_frame(llvm::Module& mod);
 // requireLiveUse=true so an argument whose uses were eliminated (and thus may
 // have been replaced with `poison` at call sites) is never revived.
 inline llvm::Argument* findCoroTlsArg(llvm::Function& F, bool requireLiveUse) {
-    if (!F.getName().ends_with("$coro")) return nullptr;
+    if (!F.hasFnAttribute("llgo2-coro")) return nullptr;
     for (unsigned i = 0, e = F.arg_size(); i < e; ++i) {
         if (F.hasParamAttribute(i, "llgo2-tls")) {
             llvm::Argument* arg = F.getArg(i);

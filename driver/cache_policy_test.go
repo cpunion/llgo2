@@ -130,3 +130,22 @@ func TestAsmSrcHasDirectives(t *testing.T) {
 		t.Fatal("expected real Plan 9 assembly with TEXT directive to return true")
 	}
 }
+
+func TestMatchFilenameOSArchWindowsUnix(t *testing.T) {
+	spec, err := target.Resolve("windows", "arm64", "")
+	if err != nil {
+		t.Fatalf("resolve target: %v", err)
+	}
+	l := &Loader{Target: spec, Tags: map[string]bool{"windows": true, "arm64": true}}
+	// Go's go/build/syslist.go does NOT treat "unix" as a GOOS filename suffix:
+	// files like net/dnsclient_unix.go rely on //go:build tags, not filename filtering.
+	if !l.matchFilenameOSArch("dnsclient_unix.go") {
+		t.Fatal("expected dnsclient_unix.go to pass filename OS/arch filtering on windows/arm64")
+	}
+	if l.matchFilenameOSArch("fd_linux.go") {
+		t.Fatal("expected fd_linux.go to be excluded on windows/arm64")
+	}
+	if !l.matchFilenameOSArch("fd_windows.go") {
+		t.Fatal("expected fd_windows.go to match windows/arm64")
+	}
+}

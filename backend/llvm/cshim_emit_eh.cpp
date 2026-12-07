@@ -25,15 +25,17 @@ void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vecto
     uint32_t eh_unwind_blk = kNoValue;
 
     if (has_defer_push && n_blks > 0) {
-        bool is_resume = llfn->getName().ends_with("$resume") && llfn->arg_size() >= 1;
+        bool is_resume = fctx.is_resume_fn && llfn->arg_size() >= 1;
+        bool is_sjlj_coro = !use_dwarf_eh && fctx.is_coro_fn;
+        bool is_coro_eh = is_resume || is_sjlj_coro;
         for (uint32_t bi = 0; bi < n_blks; bi++) {
             for (uint32_t vid : wf.blocks[bi].values) {
                 if (wf.values[vid].op == OpDeferPush) {
-                    if (is_resume) coro_has_defer = true;
+                    if (is_coro_eh) coro_has_defer = true;
                     if (wf.blocks[bi].term == TermBranch && wf.blocks[bi].succs.size() >= 2) {
                         eh_body_blk = wf.blocks[bi].succs[0];
                         eh_unwind_blk = wf.blocks[bi].succs[1];
-                        if (is_resume) coro_unwind_blk = eh_unwind_blk;
+                        if (is_coro_eh) coro_unwind_blk = eh_unwind_blk;
                     }
                     break;
                 }
@@ -79,6 +81,13 @@ void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vecto
             auto* frameArrTy = llvm::ArrayType::get(llvm::Type::getInt64Ty(sess->ctx), 96);
             panic_frame_alloca = eb.CreateAlloca(frameArrTy, nullptr, ".panic.frame");
             panic_frame_alloca->setMetadata("llgo2.no_gc_root", llvm::MDNode::get(sess->ctx, {}));
+            // Zero header fields (prev..inline_defers) so coro.dispatch can restore defers
+            // and TermReturn can safely call __llgo2_panic_pop on every path.
+            eb.CreateMemSet(
+                panic_frame_alloca,
+                llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0),
+                llvm::ConstantInt::get(llvm::Type::getInt64Ty(sess->ctx), 128),
+                llvm::MaybeAlign(8));
         }
     }
 }
@@ -112,19 +121,22 @@ void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
             llvals[vid] = llvm::ConstantInt::get(ul.wordIntTy(), 0);
             break;
         }
-        if (coro_has_defer && panic_frame_alloca) {
+        if (coro_has_defer && panic_frame_alloca && !fctx.is_coro_fn) {
             // Already installed & armed by coro.defer.entry before switch(state).
             llvals[vid] = llvm::ConstantInt::get(ul.wordIntTy(), 0);
             break;
         }
         // Fallback setjmp/longjmp panic/defer frame (Wasm / Windows).
-        llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
-        auto* frameArrTy = llvm::ArrayType::get(llvm::Type::getInt64Ty(sess->ctx), 96);
-        panic_frame_alloca = eb.CreateAlloca(frameArrTy, nullptr, ".panic.frame");
+        if (!panic_frame_alloca) {
+            llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
+            auto* frameArrTy = llvm::ArrayType::get(llvm::Type::getInt64Ty(sess->ctx), 96);
+            panic_frame_alloca = eb.CreateAlloca(frameArrTy, nullptr, ".panic.frame");
+            panic_frame_alloca->setMetadata("llgo2.no_gc_root", llvm::MDNode::get(sess->ctx, {}));
+        }
         llvm::Value* jbufPtr = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_push"), {panic_frame_alloca});
-        const char* sjSym = (sess->triple.find("windows") != std::string::npos ||
-                             sess->triple.find("wasm") != std::string::npos)
-            ? "setjmp" : "_setjmp";
+        const char* sjSym = (sess->triple.find("windows") != std::string::npos)
+            ? "__llgo2_setjmp"
+            : ((sess->triple.find("wasm") != std::string::npos) ? "setjmp" : "_setjmp");
         llvm::Value* sj = builder.CreateCall(ul.getOrDeclareRuntime(sjSym), {jbufPtr});
         llvals[vid] = ul.coerceValue(builder, sj, ul.wordIntTy(), false);
         break;
@@ -245,6 +257,10 @@ void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
                 builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_defer_drain"), {panic_frame_alloca});
             } else if (wv.aux_int == 4) {
                 llvals[vid] = panic_frame_alloca;
+            } else if ((wv.aux_int == 6 || wv.aux_int == 7) && !ul.is_wasm && !ul.is_embedded) {
+                builder.CreateCall(
+                    ul.getOrDeclareRuntime("__llgo2_sjlj_set_inline_defer"),
+                    {panic_frame_alloca, llvm::ConstantInt::get(llvm::Type::getInt64Ty(sess->ctx), wv.aux_int == 6 ? 1 : 0)});
             }
         }
         break;
@@ -262,8 +278,10 @@ void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
     }
     case OpRecover: {
         auto* tmp = getScratchAlloca(ul.ifaceStructTy());
-        if (wv.aux_int == 1 && eh_catch_slot) {
-            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_recover_inline"), {tmp, eh_catch_slot});
+        if (wv.aux_int == 1 && (eh_catch_slot || (!ul.is_wasm && !ul.is_embedded && panic_frame_alloca))) {
+            llvm::Value* recSlot = eh_catch_slot ? static_cast<llvm::Value*>(eh_catch_slot)
+                                                 : static_cast<llvm::Value*>(panic_frame_alloca);
+            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_recover_inline"), {tmp, recSlot});
             llvals[vid] = builder.CreateLoad(ul.ifaceStructTy(), tmp);
             break;
         }
@@ -297,13 +315,29 @@ void emit_coro_sjlj_entry(FuncEmitCtx& fctx, const std::vector<llvm::BasicBlock*
     llvm::AllocaInst* panic_frame_alloca = fctx.panic_frame_alloca;
     uint32_t coro_unwind_blk = fctx.coro_unwind_blk;
 
-    if (bi == 0 && !eh_lpad_bb && coro_has_defer && panic_frame_alloca) {
-        llvm::Value* jbufPtr = builder.CreateCall(
-            ul.getOrDeclareRuntime("__llgo2_coro_panic_enter"),
-            {panic_frame_alloca, llfn->getArg(0)});
-        const char* sjSym = (sess->triple.find("windows") != std::string::npos ||
-                             sess->triple.find("wasm") != std::string::npos)
-            ? "setjmp" : "_setjmp";
+    bool is_coro_fn = fctx.is_coro_fn;
+    bool should_arm = false;
+    if (!eh_lpad_bb && coro_has_defer && panic_frame_alloca) {
+        if (is_coro_fn) {
+            should_arm = (fctx.wf.blocks[bi].label == "coro.dispatch");
+        } else {
+            should_arm = (bi == 0);
+        }
+    }
+    if (should_arm) {
+        llvm::Value* jbufPtr = nullptr;
+        if (is_coro_fn) {
+            jbufPtr = builder.CreateCall(
+                ul.getOrDeclareRuntime("__llgo2_panic_push_resume"),
+                {panic_frame_alloca});
+        } else {
+            jbufPtr = builder.CreateCall(
+                ul.getOrDeclareRuntime("__llgo2_coro_panic_enter"),
+                {panic_frame_alloca, llfn->getArg(0)});
+        }
+        const char* sjSym = (sess->triple.find("windows") != std::string::npos)
+            ? "__llgo2_setjmp"
+            : ((sess->triple.find("wasm") != std::string::npos) ? "setjmp" : "_setjmp");
         llvm::Value* sj = builder.CreateCall(ul.getOrDeclareRuntime(sjSym), {jbufPtr});
         if (coro_unwind_blk != kNoValue && coro_unwind_blk < n_blks) {
             auto* dispBB = llvm::BasicBlock::Create(sess->ctx, "coro.defer.dispatch", llfn);

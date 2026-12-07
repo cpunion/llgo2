@@ -166,6 +166,9 @@ func main() {
 	defer be.Close()
 
 	bin := filepath.Join(dir, "m31_prec")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
 	_, err = driver.BuildModule(driver.BuildModuleRequest{
 		ModuleDir:  dir,
 		EntryPkg:   ".",
@@ -192,6 +195,9 @@ func main() {
 	}
 
 	nmBin, err := exec.LookPath("nm")
+	if err != nil {
+		nmBin, err = exec.LookPath("llvm-nm")
+	}
 	if err != nil {
 		t.Skip("nm not found")
 	}
@@ -689,6 +695,9 @@ func main() {
 	defer be.Close()
 
 	bin := filepath.Join(tmp, "m31_guard4")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
 	_, err = driver.BuildModule(driver.BuildModuleRequest{
 		ModuleDir:  pkgDir,
 		EntryPkg:   ".",
@@ -965,6 +974,9 @@ func main() {
 	t.Setenv("LLGO2_VERIFY_GC_IR", "1")
 	t.Setenv("LLGO2_LTO_THREADS", "2")
 	bin := filepath.Join(tmp, "m31_regabi")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
 	_, err = driver.BuildModule(driver.BuildModuleRequest{
 		ModuleDir:  pkgDir,
 		EntryPkg:   ".",

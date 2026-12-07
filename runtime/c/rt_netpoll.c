@@ -5,7 +5,9 @@
 //   Mode 2: Go-style Detach-M (entersyscall/exitsyscall P-handoff) for blocking
 //           syscalls, CGo, non-pollable fds, and optional LLGO2_IO_MODE=detach.
 
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_WINDOWS
+#define LLGO2_NETPOLL_IOCP 1
+#elif LLGO2_HAS_PTHREAD
 #include <poll.h>
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
 #include <sys/event.h>
@@ -316,23 +318,39 @@ void __llgo2_notify_one(void* lp) {
 
 typedef struct llgo2_poll_desc {
     struct llgo2_poll_desc* free_next;
-    int32_t          fd;
+    uintptr_t        fd;
     uint8_t          use_fallback_poll;
-    uint8_t          _pad[3];
+    uint8_t          _pad[7];
     _Atomic int32_t  refcnt;  // 1 while open + 1 per active pollWait; recycled only at 0
     _Atomic int32_t  closing;
     _Atomic int64_t    rd; // read deadline (monotonic ns): 0=none, <0=expired
     _Atomic int64_t    wd; // write deadline (monotonic ns): 0=none, <0=expired
-    _Atomic uintptr_t  rg; // 0=idle, 1=ready(edge), 2=futex, >2=parked llgo2_coro*
-    _Atomic uintptr_t  wg; // 0=idle, 1=ready(edge), 2=futex, >2=parked llgo2_coro*
+    _Atomic uintptr_t  rg; // 0=idle, 1=ready(edge/IOCP), 2=futex, >2=parked llgo2_coro*
+    _Atomic uintptr_t  wg; // 0=idle, 1=ready(edge/IOCP), 2=futex, >2=parked llgo2_coro*
 } llgo2_poll_desc;
 
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_OS
 static llgo2_fast_mutex g_pd_mu = { 0 };
 static llgo2_poll_desc* g_pd_free = NULL;
 
 static _Atomic int32_t  g_netpoll_inited = 0; // 0=uninit, 1=initing, 2=ready, -1=detach-only
+#if defined(LLGO2_NETPOLL_IOCP)
+static HANDLE           g_netpoll_iocp = NULL;
+// Matches Go internal/poll.operation prefix on 64-bit Windows:
+//   OVERLAPPED (32B) + runtimeCtx (uintptr, +32) + mode (int32, +40)
+typedef struct llgo2_win_poll_op {
+    OVERLAPPED ov;
+    void*      runtime_ctx;
+    int32_t    mode;
+} llgo2_win_poll_op;
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && UINTPTR_MAX > 0xFFFFFFFFu
+_Static_assert(sizeof(OVERLAPPED) == 32, "Windows OVERLAPPED size");
+_Static_assert(offsetof(llgo2_win_poll_op, runtime_ctx) == 32, "win_poll_op.runtime_ctx offset");
+_Static_assert(offsetof(llgo2_win_poll_op, mode) == 40, "win_poll_op.mode offset");
+#endif
+#else
 static int              g_netpoll_fd = -1;
+#endif
 
 static inline void pd_wake_slot(_Atomic uintptr_t* slot) {
     uintptr_t old = atomic_exchange_explicit(slot, (uintptr_t)1u, memory_order_acq_rel);
@@ -346,12 +364,48 @@ static inline void pd_wake_slot(_Atomic uintptr_t* slot) {
     }
 }
 
-#if defined(LLGO2_NETPOLL_KQUEUE) || defined(LLGO2_NETPOLL_EPOLL)
+// Wake waiter due to close/deadline without fabricating a real I/O completion token (1).
+static inline void pd_wake_slot_err(_Atomic uintptr_t* slot) {
+    uintptr_t cur = atomic_load_explicit(slot, memory_order_acquire);
+    while (cur >= (uintptr_t)2u) {
+        if (atomic_compare_exchange_weak_explicit(slot, &cur, (uintptr_t)0u, memory_order_acq_rel, memory_order_acquire)) {
+            if (cur > (uintptr_t)2u) {
+#ifndef LLGO2_RT_SINGLE_TU
+                if (llgo2_goready)
+#endif
+                    llgo2_goready((llgo2_coro*)cur);
+            } else {
+                llgo2_futex_wake((_Atomic uint32_t*)slot, 2);
+            }
+            return;
+        }
+    }
+}
+
+#if defined(LLGO2_NETPOLL_KQUEUE) || defined(LLGO2_NETPOLL_EPOLL) || defined(LLGO2_NETPOLL_IOCP)
 static void* netpoll_loop_entry(void* arg) {
     (void)arg;
     __llgo2_tls_m_state = NULL;
     for (;;) {
-#if defined(LLGO2_NETPOLL_KQUEUE)
+#if defined(LLGO2_NETPOLL_IOCP)
+        OVERLAPPED_ENTRY evs[64];
+        ULONG n = 0;
+        if (!GetQueuedCompletionStatusEx(g_netpoll_iocp, evs, 64, &n, INFINITE, FALSE)) {
+            DWORD err = GetLastError();
+            if (err == WAIT_TIMEOUT || err == WAIT_IO_COMPLETION) continue;
+            break;
+        }
+        for (ULONG i = 0; i < n; i++) {
+            llgo2_poll_desc* pd = (llgo2_poll_desc*)(uintptr_t)evs[i].lpCompletionKey;
+            llgo2_win_poll_op* op = (llgo2_win_poll_op*)evs[i].lpOverlapped;
+            if (!pd || !op || op->runtime_ctx != (void*)pd) continue;
+            if (op->mode == 'w') {
+                pd_wake_slot(&pd->wg);
+            } else if (op->mode == 'r') {
+                pd_wake_slot(&pd->rg);
+            }
+        }
+#elif defined(LLGO2_NETPOLL_KQUEUE)
         struct kevent evs[64];
         int n = kevent(g_netpoll_fd, NULL, 0, evs, 64, NULL);
         if (n < 0) {
@@ -410,14 +464,23 @@ static void netpoll_ensure_init(void) {
         atomic_store_explicit(&g_netpoll_inited, -1, memory_order_release);
         return;
     }
-#if defined(LLGO2_NETPOLL_KQUEUE)
+#if defined(LLGO2_NETPOLL_IOCP)
+    HANDLE iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+    if (iocp != NULL) {
+        g_netpoll_iocp = iocp;
+        if (llgo2_os_thread_spawn(netpoll_loop_entry, NULL, 0)) {
+            atomic_store_explicit(&g_netpoll_inited, 2, memory_order_release);
+            return;
+        }
+        CloseHandle(iocp);
+        g_netpoll_iocp = NULL;
+    }
+#elif defined(LLGO2_NETPOLL_KQUEUE)
     int kq = kqueue();
     if (kq >= 0) {
         fcntl(kq, F_SETFD, FD_CLOEXEC);
         g_netpoll_fd = kq;
-        pthread_t tid;
-        if (pthread_create(&tid, NULL, netpoll_loop_entry, NULL) == 0) {
-            pthread_detach(tid);
+        if (llgo2_os_thread_spawn(netpoll_loop_entry, NULL, 0)) {
             atomic_store_explicit(&g_netpoll_inited, 2, memory_order_release);
             return;
         }
@@ -428,9 +491,7 @@ static void netpoll_ensure_init(void) {
     int ep = epoll_create1(EPOLL_CLOEXEC);
     if (ep >= 0) {
         g_netpoll_fd = ep;
-        pthread_t tid;
-        if (pthread_create(&tid, NULL, netpoll_loop_entry, NULL) == 0) {
-            pthread_detach(tid);
+        if (llgo2_os_thread_spawn(netpoll_loop_entry, NULL, 0)) {
             atomic_store_explicit(&g_netpoll_inited, 2, memory_order_release);
             return;
         }
@@ -441,7 +502,7 @@ static void netpoll_ensure_init(void) {
     atomic_store_explicit(&g_netpoll_inited, -1, memory_order_release);
 }
 
-static llgo2_poll_desc* pd_alloc(int32_t fd) {
+static llgo2_poll_desc* pd_alloc(uintptr_t fd) {
     llgo2_fast_lock(&g_pd_mu);
     llgo2_poll_desc* pd = g_pd_free;
     if (pd) {
@@ -472,12 +533,27 @@ static inline void pd_release(llgo2_poll_desc* pd) {
     }
 }
 
-LLGO2_COLD_SIZE void* __llgo2_netpoll_open(int32_t fd) {
+LLGO2_COLD_SIZE void* __llgo2_netpoll_open_ex(uintptr_t fd, int32_t* out_errno) {
+    if (out_errno) *out_errno = 0;
     netpoll_ensure_init();
     __llgo2_sched_ensure_bg();
-    int flags = fcntl(fd, F_GETFL, 0);
+#if defined(LLGO2_NETPOLL_IOCP)
+    if (atomic_load_explicit(&g_netpoll_inited, memory_order_acquire) != 2 || g_netpoll_iocp == NULL) {
+        if (out_errno) *out_errno = (int32_t)ERROR_INVALID_HANDLE;
+        return NULL;
+    }
+    llgo2_poll_desc* pd = pd_alloc(fd);
+    if (CreateIoCompletionPort((HANDLE)fd, g_netpoll_iocp, (ULONG_PTR)pd, 0) == NULL) {
+        if (out_errno) *out_errno = (int32_t)GetLastError();
+        pd_release(pd);
+        return NULL;
+    }
+    return pd;
+#else
+    int ifd = (int)fd;
+    int flags = fcntl(ifd, F_GETFL, 0);
     if (flags >= 0 && (flags & O_NONBLOCK) == 0) {
-        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        fcntl(ifd, F_SETFL, flags | O_NONBLOCK);
     }
     llgo2_poll_desc* pd = pd_alloc(fd);
     if (atomic_load_explicit(&g_netpoll_inited, memory_order_acquire) != 2) {
@@ -486,8 +562,8 @@ LLGO2_COLD_SIZE void* __llgo2_netpoll_open(int32_t fd) {
     }
 #if defined(LLGO2_NETPOLL_KQUEUE)
     struct kevent evs[2];
-    EV_SET(&evs[0], (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_CLEAR | EV_RECEIPT, 0, 0, pd);
-    EV_SET(&evs[1], (uintptr_t)fd, EVFILT_WRITE, EV_ADD | EV_CLEAR | EV_RECEIPT, 0, 0, pd);
+    EV_SET(&evs[0], fd, EVFILT_READ, EV_ADD | EV_CLEAR | EV_RECEIPT, 0, 0, pd);
+    EV_SET(&evs[1], fd, EVFILT_WRITE, EV_ADD | EV_CLEAR | EV_RECEIPT, 0, 0, pd);
     int rc = kevent(g_netpoll_fd, evs, 2, evs, 2, NULL);
     if (rc < 0 || ((evs[0].flags & EV_ERROR) && evs[0].data != 0 &&
                    (evs[1].flags & EV_ERROR) && evs[1].data != 0)) {
@@ -497,21 +573,27 @@ LLGO2_COLD_SIZE void* __llgo2_netpoll_open(int32_t fd) {
     struct epoll_event ev;
     ev.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET;
     ev.data.ptr = pd;
-    if (epoll_ctl(g_netpoll_fd, EPOLL_CTL_ADD, fd, &ev) != 0) {
+    if (epoll_ctl(g_netpoll_fd, EPOLL_CTL_ADD, ifd, &ev) != 0) {
         pd->use_fallback_poll = 1;
     }
 #else
     pd->use_fallback_poll = 1;
 #endif
     return pd;
+#endif
+}
+
+LLGO2_COLD_SIZE void* __llgo2_netpoll_open(int32_t fd) {
+    int32_t err = 0;
+    return __llgo2_netpoll_open_ex((uintptr_t)(intptr_t)fd, &err);
 }
 
 void __llgo2_netpoll_unblock(void* ctx) {
     if (!ctx) return;
     llgo2_poll_desc* pd = (llgo2_poll_desc*)ctx;
     atomic_store_explicit(&pd->closing, 1, memory_order_release);
-    pd_wake_slot(&pd->rg);
-    pd_wake_slot(&pd->wg);
+    pd_wake_slot_err(&pd->rg);
+    pd_wake_slot_err(&pd->wg);
 }
 
 void __llgo2_netpoll_close(void* ctx) {
@@ -521,15 +603,15 @@ void __llgo2_netpoll_close(void* ctx) {
     if (!pd->use_fallback_poll && atomic_load_explicit(&g_netpoll_inited, memory_order_acquire) == 2) {
 #if defined(LLGO2_NETPOLL_KQUEUE)
         struct kevent evs[2];
-        EV_SET(&evs[0], (uintptr_t)pd->fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-        EV_SET(&evs[1], (uintptr_t)pd->fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+        EV_SET(&evs[0], pd->fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+        EV_SET(&evs[1], pd->fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
         kevent(g_netpoll_fd, evs, 2, NULL, 0, NULL);
 #elif defined(LLGO2_NETPOLL_EPOLL)
-        epoll_ctl(g_netpoll_fd, EPOLL_CTL_DEL, pd->fd, NULL);
+        epoll_ctl(g_netpoll_fd, EPOLL_CTL_DEL, (int)pd->fd, NULL);
 #endif
     }
-    pd_wake_slot(&pd->rg);
-    pd_wake_slot(&pd->wg);
+    pd_wake_slot_err(&pd->rg);
+    pd_wake_slot_err(&pd->wg);
     // Recycle pd only once open ref + all active pollWait callers have exited.
     pd_release(pd);
 }
@@ -562,11 +644,11 @@ void __llgo2_netpoll_set_deadline(void* ctx, int64_t d, int32_t mode) {
     }
     if (mode == 'r' || mode == ('r' + 'w')) {
         atomic_store_explicit(&pd->rd, deadline, memory_order_release);
-        if (deadline < 0) pd_wake_slot(&pd->rg);
+        if (deadline < 0) pd_wake_slot_err(&pd->rg);
     }
     if (mode == 'w' || mode == ('r' + 'w')) {
         atomic_store_explicit(&pd->wd, deadline, memory_order_release);
-        if (deadline < 0) pd_wake_slot(&pd->wg);
+        if (deadline < 0) pd_wake_slot_err(&pd->wg);
     }
 }
 
@@ -577,17 +659,18 @@ void __llgo2_netpoll_wake_deadline(void* ctx, int32_t mode) {
         int64_t now = __llgo2_time_ns();
         if (mode == 'r' || mode == ('r' + 'w')) {
             int64_t rd = atomic_load_explicit(&pd->rd, memory_order_acquire);
-            if (rd < 0 || (rd > 0 && now >= rd)) pd_wake_slot(&pd->rg);
+            if (rd < 0 || (rd > 0 && now >= rd)) pd_wake_slot_err(&pd->rg);
         }
         if (mode == 'w' || mode == ('r' + 'w')) {
             int64_t wd = atomic_load_explicit(&pd->wd, memory_order_acquire);
-            if (wd < 0 || (wd > 0 && now >= wd)) pd_wake_slot(&pd->wg);
+            if (wd < 0 || (wd > 0 && now >= wd)) pd_wake_slot_err(&pd->wg);
         }
     }
     pd_release(pd);
 }
 
 static int32_t netpoll_wait_fallback(llgo2_poll_desc* pd, int32_t mode) {
+#if LLGO2_HAS_PTHREAD
     short ev = (mode == 'w') ? POLLOUT : POLLIN;
     __llgo2_entersyscall();
     for (;;) {
@@ -613,7 +696,7 @@ static int32_t netpoll_wait_fallback(llgo2_poll_desc* pd, int32_t mode) {
             if (ms < 1) ms = 1;
             if (ms < timeout_ms) timeout_ms = (int)ms;
         }
-        struct pollfd pfd = { pd->fd, ev, 0 };
+        struct pollfd pfd = { (int)pd->fd, ev, 0 };
         int n = poll(&pfd, 1, timeout_ms);
         if (n > 0) {
             if (pfd.revents & POLLNVAL) {
@@ -626,6 +709,10 @@ static int32_t netpoll_wait_fallback(llgo2_poll_desc* pd, int32_t mode) {
             }
         }
     }
+#else
+    (void)pd; (void)mode;
+    return LLGO2_POLL_ERR_CLOSING;
+#endif
 }
 
 static int32_t netpoll_wait_coro_step(llgo2_poll_desc* pd, int32_t mode, bool* out_parked) {
@@ -828,12 +915,45 @@ intptr_t __llgo2_netpoll_wait(void* ctx, int32_t mode) {
     pd_release(pd);
     return res;
 }
+
+void __llgo2_netpoll_wait_canceled(void* ctx, int32_t mode) {
+#if defined(LLGO2_NETPOLL_IOCP)
+    if (!ctx) return;
+    llgo2_poll_desc* pd = (llgo2_poll_desc*)ctx;
+    atomic_fetch_add_explicit(&pd->refcnt, 1, memory_order_acquire);
+    _Atomic uintptr_t* slot = (mode == 'w') ? &pd->wg : &pd->rg;
+    __llgo2_entersyscall();
+    for (;;) {
+        uintptr_t cur = atomic_load_explicit(slot, memory_order_acquire);
+        if (cur == (uintptr_t)1u) {
+            if (atomic_compare_exchange_strong_explicit(slot, &cur, (uintptr_t)0u, memory_order_acq_rel, memory_order_relaxed)) {
+                break;
+            }
+            continue;
+        }
+        uintptr_t exp = (uintptr_t)0u;
+        if (atomic_compare_exchange_strong_explicit(slot, &exp, (uintptr_t)2u, memory_order_acq_rel, memory_order_acquire)) {
+            llgo2_futex_wait((_Atomic uint32_t*)slot, 2u);
+            uintptr_t after = atomic_exchange_explicit(slot, (uintptr_t)0u, memory_order_acq_rel);
+            if (after == (uintptr_t)1u) break;
+        } else if (exp != (uintptr_t)1u) {
+            llgo2_futex_wait_timeout((_Atomic uint32_t*)slot, (uint32_t)exp, 1000000);
+        }
+    }
+    __llgo2_exitsyscall();
+    pd_release(pd);
 #else
+    (void)ctx; (void)mode;
+#endif
+}
+#else
+LLGO2_COLD_SIZE void* __llgo2_netpoll_open_ex(uintptr_t fd, int32_t* out_errno) { (void)fd; if (out_errno) *out_errno = 0; return NULL; }
 LLGO2_COLD_SIZE void* __llgo2_netpoll_open(int32_t fd) { (void)fd; return NULL; }
 void __llgo2_netpoll_unblock(void* ctx) { (void)ctx; }
 void __llgo2_netpoll_close(void* ctx) { (void)ctx; }
 int32_t __llgo2_netpoll_reset(void* ctx, int32_t mode) { (void)ctx; (void)mode; return LLGO2_POLL_ERR_CLOSING; }
 void __llgo2_netpoll_set_deadline(void* ctx, int64_t d, int32_t mode) { (void)ctx; (void)d; (void)mode; }
 void __llgo2_netpoll_wake_deadline(void* ctx, int32_t mode) { (void)ctx; (void)mode; }
-int32_t __llgo2_netpoll_wait(void* ctx, int32_t mode) { (void)ctx; (void)mode; return LLGO2_POLL_ERR_CLOSING; }
+intptr_t __llgo2_netpoll_wait(void* ctx, int32_t mode) { (void)ctx; (void)mode; return LLGO2_POLL_ERR_CLOSING; }
+void __llgo2_netpoll_wait_canceled(void* ctx, int32_t mode) { (void)ctx; (void)mode; }
 #endif

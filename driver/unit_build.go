@@ -428,14 +428,16 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				Sym:         nc.BodyName,
 				ParamTypes:  bodyParams,
 				ResultTypes: flattenResultTypes(nc.ResultType),
+				IsCoro:      true,
 			}
 			classifyFuncDecl(spec, unit.Types, &bodyDecl)
 			unit.Decls = append(unit.Decls, bodyDecl)
 			if nc.ResumeFunc != nil {
 				resumeDecl := backend.FuncDecl{
-					Sym:         nc.ResumeName,
-					ParamTypes:  []hir.TypeID{nc.FramePtrTid, rawPtrTid},
-					ResultTypes: []hir.TypeID{int32Tid},
+					Sym:          nc.ResumeName,
+					ParamTypes:   []hir.TypeID{nc.FramePtrTid, rawPtrTid},
+					ResultTypes:  []hir.TypeID{int32Tid},
+					IsCoroResume: true,
 				}
 				classifyFuncDecl(spec, unit.Types, &resumeDecl)
 				unit.Decls = append(unit.Decls, resumeDecl)
@@ -465,6 +467,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 						ParamTypes:  bodyParams,
 						ResultTypes: origDecl.ResultTypes,
 						IsExternal:  true,
+						IsCoro:      true,
 					}
 					classifyFuncDecl(spec, unit.Types, &extDecl)
 					unit.Decls = append(unit.Decls, extDecl)
@@ -509,9 +512,10 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 					ResultTypes: []hir.TypeID{lf.Layout.PtrTypeID},
 				},
 				backend.FuncDecl{
-					Sym:         lf.ResumeName,
-					ParamTypes:  []hir.TypeID{lf.Layout.PtrTypeID},
-					ResultTypes: []hir.TypeID{int32Tid},
+					Sym:          lf.ResumeName,
+					ParamTypes:   []hir.TypeID{lf.Layout.PtrTypeID},
+					ResultTypes:  []hir.TypeID{int32Tid},
+					IsCoroResume: true,
 				},
 				backend.FuncDecl{
 					Sym:        lf.SpawnName,

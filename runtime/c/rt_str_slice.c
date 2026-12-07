@@ -78,7 +78,7 @@ void __llgo2_str_to_bytes(llgo2_slice* out, const void* ptr, int64_t len) {
     out->cap = len;
 }
 
-void __attribute__((weak, visibility("default"))) __llgo2_go_panic_error(const char* ptr, int64_t len) {
+void __attribute__((weak)) LLGO2_VIS_DEFAULT __llgo2_go_panic_error(const char* ptr, int64_t len) {
     (void)ptr;
     (void)len;
 }
@@ -170,7 +170,7 @@ void __llgo2_panic_simd_imm(void) {
     panic_throw_runtime_error("runtime error: out-of-range immediate for simd intrinsic");
 }
 
-void __attribute__((weak, visibility("default"))) __llgo2_go_panic_div0(void) {}
+void __attribute__((weak)) LLGO2_VIS_DEFAULT __llgo2_go_panic_div0(void) {}
 
 void __llgo2_panic_div0(void) {
     __llgo2_go_panic_div0();

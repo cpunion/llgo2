@@ -39,6 +39,8 @@ type FuncDecl struct {
 	AvailableExternally bool   // Cross-package inlineable body emitted with available_externally linkage
 	NoInline            bool   // //go:noinline directive or FMV-outlined target-feature guard
 	NoNormalSafepoint   bool   // Proven whole-program non-GC-safepoint on normal return (2B precise GC)
+	IsCoro              bool   // Stackless native coroutine body (extra tls/frame prefix args)
+	IsCoroResume        bool   // Coroutine uniform resume trampoline
 	TargetFeatures      string // ADR-07 MIR FMV: LLVM "target-features" attribute (e.g. "+avx2,+avx")
 	WasmImportModule    string // //go:wasmimport <module> <name>
 	WasmImportName      string // //go:wasmimport <module> <name>

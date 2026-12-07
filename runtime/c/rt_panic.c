@@ -204,7 +204,11 @@ static LLGO2_COLD_SIZE void llgo2_panic_abort_ex(void* vtable, void* data, const
         }
     }
     fflush(stderr);
+#ifdef _WIN32
+    TerminateProcess(GetCurrentProcess(), 2);
+#else
     _exit(2);
+#endif
 }
 
 LLGO2_RT_DEF void llgo2_panic_abort(void* vtable, void* data) {
@@ -216,7 +220,7 @@ LLGO2_RT_DEF llgo2_coro_defer_slot* g_coro_defers = NULL;
 LLGO2_RT_DEF size_t                 g_coro_defers_cap = 0;
 LLGO2_RT_DEF size_t                 g_coro_defers_len = 0;
 LLGO2_RT_DEF size_t                 g_coro_defers_used = 0;
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_OS
 LLGO2_RT_DEF llgo2_fast_mutex       g_coro_defers_mu = { 0 };
 #endif
 
@@ -241,6 +245,20 @@ LLGO2_RT_DEF void coro_defers_grow_locked(void) {
     g_coro_defers = ns;
     g_coro_defers_cap = new_cap;
     g_coro_defers_used = g_coro_defers_len;
+}
+
+void __llgo2_coro_defers_gc_mark(void* wl_ptr, void (*mark_fn)(void*, void*)) {
+    if (!g_coro_defers || g_coro_defers_cap == 0 || g_coro_defers_len == 0) return;
+    for (size_t i = 0; i < g_coro_defers_cap; i++) {
+        void* k = g_coro_defers[i].coro_frame;
+        if (k && k != (void*)(uintptr_t)1 && g_coro_defers[i].defers) {
+            for (int64_t j = 0; j < g_coro_defers[i].len; j++) {
+                if (g_coro_defers[i].defers[j].fv) {
+                    mark_fn(wl_ptr, g_coro_defers[i].defers[j].fv);
+                }
+            }
+        }
+    }
 }
 
 
@@ -826,20 +844,6 @@ void* __llgo2_eh_coro_defer_pop(void* coro_frame) {
     return fv;
 }
 
-void __llgo2_coro_defers_gc_mark(void* wl_ptr, void (*mark_fn)(void*, void*)) {
-    if (!g_coro_defers || g_coro_defers_cap == 0 || g_coro_defers_len == 0) return;
-    for (size_t i = 0; i < g_coro_defers_cap; i++) {
-        void* k = g_coro_defers[i].coro_frame;
-        if (k && k != (void*)(uintptr_t)1 && g_coro_defers[i].defers) {
-            for (int64_t j = 0; j < g_coro_defers[i].len; j++) {
-                if (g_coro_defers[i].defers[j].fv) {
-                    mark_fn(wl_ptr, g_coro_defers[i].defers[j].fv);
-                }
-            }
-        }
-    }
-}
-
 void __llgo2_panic_throw(void* vtable, void* data) {
 #ifdef __APPLE__
     if (getenv("LLGO2_TRACE_PANIC")) {
@@ -885,6 +889,8 @@ void __llgo2_eh_coro_handle_exit(void* raw_ue) {
 void __llgo2_panic_finish(void* raw_frame) {
     __llgo2_eh_end_catch(raw_frame);
 }
+
+#endif // LLGO2_USE_DWARF_EH (unwind implementation; runtime error helpers below are shared)
 
 static llgo2_string llgo2_c_rterr_Error(void* data) {
     if (!data) {
@@ -1017,6 +1023,7 @@ void __llgo2_panic_fault(uintptr_t fault_addr) {
     ae->msg.len = (int64_t)n;
     ae->addr = fault_addr;
     LLGO2_GC_UNROOT1();
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
     llgo2_eh_exception* ex = (llgo2_eh_exception*)calloc(1, sizeof(llgo2_eh_exception));
     if (!ex) llgo2_panic_abort((void*)&addr_err_rtype.rt, ae);
     ex->ue.exception_class = LLGO2_EH_CLASS;
@@ -1028,6 +1035,9 @@ void __llgo2_panic_fault(uintptr_t fault_addr) {
     llgo2_capture_panic_snap(ex);
     _Unwind_RaiseException(&ex->ue);
     llgo2_panic_abort_ex((void*)&addr_err_rtype.rt, ae, ex->snap_pcs, ex->snap_len);
+#else
+    __llgo2_panic_throw((void*)&addr_err_rtype.rt, ae);
+#endif
 }
 
 void __llgo2_panic_shift(void) {
@@ -1118,6 +1128,7 @@ void __llgo2_panic_type_assert(const char* iface_name, const void* actual_rt_raw
     panic_throw_c_runtime_error(buf);
 }
 
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
 void __llgo2_recover(llgo2_iface* out, void* caller_fp) {
     out->vtable = NULL;
     out->data = NULL;

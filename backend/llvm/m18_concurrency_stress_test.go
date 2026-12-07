@@ -34,6 +34,9 @@ func buildAndRunModuleWithEnv(t *testing.T, name, mainSrc string, extraEnv ...st
 	defer be.Close()
 
 	bin := filepath.Join(dir, name)
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
 	_, err = driver.BuildModule(driver.BuildModuleRequest{
 		ModuleDir:  dir,
 		EntryPkg:   ".",

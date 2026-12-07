@@ -190,7 +190,8 @@ void run_post_inline_heap_to_stack(llvm::Module& mod) {
             }
         }
 
-        if (FName.contains("$resume") || FName.contains("$coro") || FName.contains("$gentry") || FName.contains("$alloc") ||
+        if (F.hasFnAttribute("llgo2-coro") || F.hasFnAttribute("llgo2-coro-resume") ||
+            FName.contains("$gentry") || FName.contains("$alloc") ||
             FName.starts_with("__llgo2_") || FName.starts_with("runtime.")) {
             if (stackWBStripped) {
                 modifiedFuncs.push_back(&F);

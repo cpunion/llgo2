@@ -13,6 +13,8 @@ package llvm
 #cgo darwin LDFLAGS: -L/opt/homebrew/opt/llvm@22/lib -Wl,-rpath,/opt/homebrew/opt/llvm@22/lib -lLLVM-22
 #cgo linux CXXFLAGS: -I/usr/lib/llvm-22/include -std=c++17 -fno-exceptions
 #cgo linux LDFLAGS: -L/usr/lib/llvm-22/lib -Wl,-rpath,/usr/lib/llvm-22/lib -lLLVM-22
+#cgo windows CXXFLAGS: -IC:/msys64/clangarm64/include -std=c++17 -fno-exceptions
+#cgo windows LDFLAGS: -LC:/msys64/clangarm64/lib -lLLVM-22
 
 #include <stdlib.h>
 #include "llgo2_llvm.h"

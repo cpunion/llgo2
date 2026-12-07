@@ -299,7 +299,9 @@ func main() {
 		t.Fatalf("llgo2 BuildExecutable failed: %v", err)
 	}
 
-	out, err := exec.Command(binPath).CombinedOutput()
+	cmd := exec.Command(binPath)
+	cmd.Env = append(os.Environ(), "GOMAXPROCS=1")
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("preempt binary failed: %v\n%s", err, string(out))
 	}
@@ -356,6 +358,9 @@ func main() {
 	}
 	if !strings.Contains(res.IR, `main.worker$resume`) || !strings.Contains(res.IR, `main.main$resume`) {
 		t.Fatalf("expected pure-Go mir/coro $resume functions in Wasm32 IR:\n%s", res.IR)
+	}
+	if !strings.Contains(res.IR, `"llgo2-coro-resume"`) {
+		t.Fatalf("expected structured llgo2-coro-resume attribute in Wasm32 IR:\n%s", res.IR)
 	}
 	t.Logf("M4 Wasm32 stackless coroutine object emitted cleanly: %d bytes (\\x00asm, zero Asyncify, zero llvm.coro)", len(res.Object))
 }

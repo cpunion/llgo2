@@ -136,10 +136,10 @@ func BuildFuncWithResolver(
 			mb.curMem = fn.Emit(mb.curBlock, OpDeferRun, 0, 1, "", 0, 0, mb.curMem)
 			fn.SetReturn(mb.curBlock, NoValue, mb.curMem)
 		} else {
+			mb.emitOpenDefers(0, false)
 			if mb.hasPanicFrame {
 				mb.curMem = fn.Emit(mb.curBlock, OpDeferRun, 0, 0, "", 0, 0, mb.curMem)
 			}
-			mb.emitOpenDefers(0, false)
 			fn.SetReturn(mb.curBlock, NoValue, mb.curMem)
 		}
 	}
@@ -159,10 +159,10 @@ func BuildFuncWithResolver(
 				}
 				mb.curMem = fn.Emit(mb.deferRetBlk, OpPhi, 0, 0, "", FlagIsMem, 0, mems...)
 			}
+			mb.emitOpenDefers(0, false)
 			if mb.hasPanicFrame {
 				mb.curMem = fn.Emit(mb.curBlock, OpDeferRun, 0, 0, "", 0, 0, mb.curMem)
 			}
-			mb.emitOpenDefers(0, false)
 			var retVal ValueID = NoValue
 			if len(mb.namedResultIndices()) > 0 {
 				retVal = mb.loadNamedResults(0)
@@ -464,7 +464,8 @@ func (mb *mirBuilder) tryInlineOpenDefer(e *hir.Expr) (calleeBody *hir.FuncBody,
 	if !valid {
 		return nil, false, false, false
 	}
-	if hasRecover && (isSynth || !specUsesDwarfEH(mb.spec)) {
+	canInlineRecover := specUsesDwarfEH(mb.spec) || (mb.spec != nil && mb.spec.GOOS == "windows")
+	if hasRecover && (isSynth || !canInlineRecover) {
 		return nil, false, false, false
 	}
 	return cbody, hasEnv, isSynth, true
@@ -590,7 +591,7 @@ func (mb *mirBuilder) emitOpenDefers(callLine uint32, inUnwind bool) {
 		clearZero := mb.fn.Emit(runBlk, OpConstInt, 0, 0, "", 0, ln)
 		mb.curMem = mb.fn.Emit(runBlk, OpStore, 0, 0, "", FlagVolatile, ln, d.activeSlot, clearZero, preMem)
 		if d.inlined {
-			if inUnwind && !d.isSyntheticDefer && specUsesDwarfEH(mb.spec) {
+			if inUnwind && !d.isSyntheticDefer {
 				mb.curMem = mb.fn.Emit(mb.curBlock, OpDeferRun, 0, 6, "", 0, ln, mb.curMem)
 			}
 			afterBodyBlk := mb.fn.NewBlock("defer.body.done")
@@ -688,7 +689,7 @@ func (mb *mirBuilder) emitOpenDefers(callLine uint32, inUnwind bool) {
 					}
 					mb.curMem = mb.fn.Emit(afterBodyBlk, OpPhi, 0, 0, "mem", FlagIsMem, ln, margs...)
 				}
-				if inUnwind && !d.isSyntheticDefer && specUsesDwarfEH(mb.spec) {
+				if inUnwind && !d.isSyntheticDefer {
 					mb.curMem = mb.fn.Emit(mb.curBlock, OpDeferRun, 0, 7, "", 0, ln, mb.curMem)
 				}
 				runExitMem := mb.curMem
@@ -774,20 +775,20 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 					mb.curMem = mb.fn.Emit(mb.curBlock, OpDeferRun, 0, 3, "", 0, s.Line, mb.curMem)
 					mb.curMem = mb.fn.Emit(mb.curBlock, OpDeferRun, 0, 1, "", 0, s.Line, mb.curMem)
 				} else {
+					mb.emitOpenDefers(s.Line, false)
 					if mb.hasPanicFrame {
 						mb.curMem = mb.fn.Emit(mb.curBlock, OpDeferRun, 0, 0, "", 0, s.Line, mb.curMem)
 					}
-					mb.emitOpenDefers(s.Line, false)
 				}
 				retVal = mb.loadNamedResults(s.Line)
 			} else if mb.useDynDefer {
 				mb.curMem = mb.fn.Emit(mb.curBlock, OpDeferRun, 0, 3, "", 0, s.Line, mb.curMem)
 				mb.curMem = mb.fn.Emit(mb.curBlock, OpDeferRun, 0, 1, "", 0, s.Line, mb.curMem)
 			} else {
+				mb.emitOpenDefers(s.Line, false)
 				if mb.hasPanicFrame {
 					mb.curMem = mb.fn.Emit(mb.curBlock, OpDeferRun, 0, 0, "", 0, s.Line, mb.curMem)
 				}
-				mb.emitOpenDefers(s.Line, false)
 			}
 			mb.fn.SetReturn(mb.curBlock, retVal, mb.curMem)
 

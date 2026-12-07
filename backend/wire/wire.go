@@ -147,6 +147,12 @@ func Encode(unit *backend.Unit) []byte {
 		if d.NoNormalSafepoint {
 			flags2 |= 1 << 0
 		}
+		if d.IsCoro {
+			flags2 |= 1 << 1
+		}
+		if d.IsCoroResume {
+			flags2 |= 1 << 2
+		}
 		w.WriteByte(flags2)
 		if d.TargetFeatures != "" {
 			writeStr(&w, d.TargetFeatures)

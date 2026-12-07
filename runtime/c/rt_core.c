@@ -342,7 +342,7 @@ LLGO2_RT_DEF _Atomic int32_t  g_select_spinners = 0;
 LLGO2_RT_DEF llgo2_fast_mutex g_select_mu = { 0 };
 LLGO2_RT_DEF llgo2_fast_mutex g_rq_mu = { 0 };
 
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_OS
 LLGO2_RT_DEF llgo2_fast_mutex g_gc_mu = { 0 };
 LLGO2_RT_DEF llgo2_fast_mutex g_sched_mu = { 0 };
 #endif
@@ -413,7 +413,7 @@ void __llgo2_rt_init(void) {
 #endif
     __llgo2_tls_m_state = &__llgo2_m0_state;
     __llgo2_tls.cur_m = &__llgo2_m0_state;
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_OS
     int64_t def_procs = __llgo2_num_cpu();
     if (def_procs < 1) def_procs = 1;
     if (def_procs > LLGO2_MAX_P) def_procs = LLGO2_MAX_P;
@@ -445,7 +445,11 @@ void __llgo2_rt_exit_main(void) {
 }
 
 int64_t __llgo2_num_cpu(void) {
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_WINDOWS
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return si.dwNumberOfProcessors >= 1 ? (int64_t)si.dwNumberOfProcessors : 1;
+#elif LLGO2_HAS_PTHREAD
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     return n >= 1 ? (int64_t)n : 1;
 #else
@@ -494,7 +498,24 @@ int64_t __llgo2_set_gomaxprocs(int64_t n) {
 }
 
 int64_t __llgo2_time_ns(void) {
-#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_WINDOWS
+    static _Atomic int64_t g_qpf = 0;
+    int64_t freq = atomic_load_explicit(&g_qpf, memory_order_relaxed);
+    if (__builtin_expect(freq == 0, 0)) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        freq = f.QuadPart > 0 ? (int64_t)f.QuadPart : 10000000LL;
+        atomic_store_explicit(&g_qpf, freq, memory_order_relaxed);
+    }
+    LARGE_INTEGER cnt;
+    QueryPerformanceCounter(&cnt);
+    int64_t q = (int64_t)cnt.QuadPart;
+#if defined(__SIZEOF_INT128__)
+    return (int64_t)(((__int128)q * (__int128)1000000000LL) / (__int128)freq);
+#else
+    return (q / freq) * 1000000000LL + ((q % freq) * 1000000000LL) / freq;
+#endif
+#elif defined(__APPLE__) && LLGO2_HAS_PTHREAD
     return (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 #elif LLGO2_HAS_PTHREAD
     struct timespec ts;

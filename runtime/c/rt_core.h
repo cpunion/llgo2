@@ -15,8 +15,26 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if !defined(__wasm__) && !defined(LLGO2_BAREMETAL)
+#if defined(_WIN32)
+#define LLGO2_HAS_WINDOWS 1
+#define LLGO2_HAS_PTHREAD 0
+#define LLGO2_HAS_OS      1
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <synchapi.h>
+#include <process.h>
+#include <io.h>
+#include <errno.h>
+#include <setjmp.h>
+#define LLGO2_TLS _Thread_local
+#elif !defined(__wasm__) && !defined(LLGO2_BAREMETAL)
+#define LLGO2_HAS_WINDOWS 0
 #define LLGO2_HAS_PTHREAD 1
+#define LLGO2_HAS_OS      1
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -68,7 +86,9 @@ extern char** environ;
 #define LLGO2_CLOCK_MONO CLOCK_MONOTONIC
 #endif
 #else
+#define LLGO2_HAS_WINDOWS 0
 #define LLGO2_HAS_PTHREAD 0
+#define LLGO2_HAS_OS      0
 #define LLGO2_TLS
 #endif
 
@@ -78,10 +98,20 @@ extern char** environ;
 #define LLGO2_RT_DEF static
 #define LLGO2_RT_EXT static
 #define LLGO2_RT_WEAK_EXT static
+#define LLGO2_VIS_DEFAULT
+#elif defined(_WIN32)
+#define LLGO2_RT_DEF
+#define LLGO2_RT_EXT extern
+// COFF weak externals get resolved to 0 (bad ARM64 range thunk) when the same TU
+// also defines the symbol; with -ffunction-sections + --gc-sections strong externs
+// still dead-strip unused runtime units cleanly.
+#define LLGO2_RT_WEAK_EXT extern
+#define LLGO2_VIS_DEFAULT
 #else
 #define LLGO2_RT_DEF __attribute__((visibility("hidden")))
 #define LLGO2_RT_EXT extern __attribute__((visibility("hidden")))
 #define LLGO2_RT_WEAK_EXT extern __attribute__((weak, visibility("hidden")))
+#define LLGO2_VIS_DEFAULT __attribute__((visibility("default")))
 #endif
 
 // ADR-08 Option 2: Uniform 1-word *funcval calling convention helpers.
@@ -261,8 +291,19 @@ static inline uintptr_t llgo2_strip_pac(uintptr_t pc) {
 #endif
 }
 
+static inline void llgo2_os_yield(void) {
+#if LLGO2_HAS_WINDOWS
+    SwitchToThread();
+#elif LLGO2_HAS_PTHREAD
+    sched_yield();
+#endif
+}
+
 static inline void llgo2_futex_wait(_Atomic uint32_t* addr, uint32_t expected) {
-#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_WINDOWS
+    uint32_t exp = expected;
+    WaitOnAddress((volatile void*)addr, &exp, sizeof(uint32_t), INFINITE);
+#elif defined(__APPLE__) && LLGO2_HAS_PTHREAD
     __ulock_wait(LLGO2_UL_COMPARE_AND_WAIT | LLGO2_ULF_NO_ERRNO, (void*)addr, (uint64_t)expected, 0);
 #elif defined(__linux__) && LLGO2_HAS_PTHREAD
     syscall(SYS_futex, (uint32_t*)addr, FUTEX_WAIT_PRIVATE, expected, NULL, NULL, 0);
@@ -279,7 +320,13 @@ static inline void llgo2_futex_wait_timeout(_Atomic uint32_t* addr, uint32_t exp
         llgo2_futex_wait(addr, expected);
         return;
     }
-#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_WINDOWS
+    int64_t ms = (timeout_ns + 999999LL) / 1000000LL;
+    if (ms < 1) ms = 1;
+    if (ms > 0x7ffffffeLL) ms = 0x7ffffffeLL;
+    uint32_t exp = expected;
+    WaitOnAddress((volatile void*)addr, &exp, sizeof(uint32_t), (DWORD)ms);
+#elif defined(__APPLE__) && LLGO2_HAS_PTHREAD
     int64_t us = (timeout_ns + 999) / 1000;
     if (us < 1) us = 1;
     if (us > 0x7fffffffLL) us = 0x7fffffffLL;
@@ -302,7 +349,13 @@ static inline void llgo2_futex_wait_timeout(_Atomic uint32_t* addr, uint32_t exp
 }
 
 static inline void llgo2_futex_wake(_Atomic uint32_t* addr, int count) {
-#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_WINDOWS
+    if (count > 1) {
+        WakeByAddressAll((void*)addr);
+    } else {
+        WakeByAddressSingle((void*)addr);
+    }
+#elif defined(__APPLE__) && LLGO2_HAS_PTHREAD
     uint32_t op = LLGO2_UL_COMPARE_AND_WAIT | LLGO2_ULF_NO_ERRNO | (count > 1 ? LLGO2_ULF_WAKE_ALL : 0u);
     __ulock_wake(op, (void*)addr, 0);
 #elif defined(__linux__) && LLGO2_HAS_PTHREAD
@@ -310,6 +363,111 @@ static inline void llgo2_futex_wake(_Atomic uint32_t* addr, int count) {
 #else
     (void)addr; (void)count;
 #endif
+}
+
+// --- Portable OS Mutex / Condvar / Thread / Once (POSIX & Native Win32) ---
+
+#if LLGO2_HAS_WINDOWS
+typedef SRWLOCK llgo2_os_mutex_t;
+#define LLGO2_OS_MUTEX_INIT SRWLOCK_INIT
+static inline void llgo2_os_mutex_lock(llgo2_os_mutex_t* m)   { AcquireSRWLockExclusive(m); }
+static inline void llgo2_os_mutex_unlock(llgo2_os_mutex_t* m) { ReleaseSRWLockExclusive(m); }
+
+typedef CONDITION_VARIABLE llgo2_os_cond_t;
+#define LLGO2_OS_COND_INIT CONDITION_VARIABLE_INIT
+static inline void llgo2_os_cond_wait(llgo2_os_cond_t* cv, llgo2_os_mutex_t* m) {
+    SleepConditionVariableSRW(cv, m, INFINITE, 0);
+}
+static inline bool llgo2_os_cond_timedwait_ms(llgo2_os_cond_t* cv, llgo2_os_mutex_t* m, uint32_t ms) {
+    return SleepConditionVariableSRW(cv, m, (DWORD)ms, 0) != 0;
+}
+static inline void llgo2_os_cond_signal(llgo2_os_cond_t* cv)    { WakeConditionVariable(cv); }
+static inline void llgo2_os_cond_broadcast(llgo2_os_cond_t* cv) { WakeAllConditionVariable(cv); }
+
+typedef struct {
+    void* (*fn)(void*);
+    void*   arg;
+} llgo2_win_thread_arg;
+
+static unsigned __stdcall llgo2_win_thread_tramp(void* raw) {
+    llgo2_win_thread_arg a = *(llgo2_win_thread_arg*)raw;
+    free(raw);
+    a.fn(a.arg);
+    return 0;
+}
+
+static inline bool llgo2_os_thread_spawn(void* (*fn)(void*), void* arg, size_t stack_bytes) {
+    llgo2_win_thread_arg* a = (llgo2_win_thread_arg*)malloc(sizeof(llgo2_win_thread_arg));
+    if (!a) return false;
+    a->fn = fn;
+    a->arg = arg;
+    uintptr_t h = _beginthreadex(NULL, (unsigned)stack_bytes, llgo2_win_thread_tramp, a, 0, NULL);
+    if (h == 0) {
+        free(a);
+        return false;
+    }
+    CloseHandle((HANDLE)h);
+    return true;
+}
+#elif LLGO2_HAS_PTHREAD
+typedef pthread_mutex_t llgo2_os_mutex_t;
+#define LLGO2_OS_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
+static inline void llgo2_os_mutex_lock(llgo2_os_mutex_t* m)   { pthread_mutex_lock(m); }
+static inline void llgo2_os_mutex_unlock(llgo2_os_mutex_t* m) { pthread_mutex_unlock(m); }
+
+typedef pthread_cond_t llgo2_os_cond_t;
+#define LLGO2_OS_COND_INIT PTHREAD_COND_INITIALIZER
+static inline void llgo2_os_cond_wait(llgo2_os_cond_t* cv, llgo2_os_mutex_t* m) {
+    pthread_cond_wait(cv, m);
+}
+static inline bool llgo2_os_cond_timedwait_ms(llgo2_os_cond_t* cv, llgo2_os_mutex_t* m, uint32_t ms) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += (time_t)(ms / 1000u);
+    ts.tv_nsec += (long)((ms % 1000u) * 1000000u);
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    return pthread_cond_timedwait(cv, m, &ts) == 0;
+}
+static inline void llgo2_os_cond_signal(llgo2_os_cond_t* cv)    { pthread_cond_signal(cv); }
+static inline void llgo2_os_cond_broadcast(llgo2_os_cond_t* cv) { pthread_cond_broadcast(cv); }
+
+static inline bool llgo2_os_thread_spawn(void* (*fn)(void*), void* arg, size_t stack_bytes) {
+    pthread_t pt;
+    if (stack_bytes > 0) {
+        pthread_attr_t attr;
+        if (pthread_attr_init(&attr) == 0) {
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            pthread_attr_setstacksize(&attr, stack_bytes);
+            int rc = pthread_create(&pt, &attr, fn, arg);
+            pthread_attr_destroy(&attr);
+            return rc == 0;
+        }
+    }
+    if (pthread_create(&pt, NULL, fn, arg) == 0) {
+        pthread_detach(pt);
+        return true;
+    }
+    return false;
+}
+#endif
+
+typedef _Atomic uint32_t llgo2_os_once_t;
+#define LLGO2_OS_ONCE_INIT 0u
+static inline void llgo2_os_once(llgo2_os_once_t* once, void (*fn)(void)) {
+    if (__builtin_expect(atomic_load_explicit(once, memory_order_acquire) == 2u, 1)) return;
+    uint32_t exp = 0u;
+    if (atomic_compare_exchange_strong_explicit(once, &exp, 1u, memory_order_acq_rel, memory_order_acquire)) {
+        fn();
+        atomic_store_explicit(once, 2u, memory_order_release);
+        llgo2_futex_wake(once, 256);
+        return;
+    }
+    while (atomic_load_explicit(once, memory_order_acquire) != 2u) {
+        llgo2_futex_wait(once, 1u);
+    }
 }
 
 typedef struct {
@@ -360,7 +518,7 @@ static inline void llgo2_fast_unlock(llgo2_fast_mutex* m) {
 
 #define LLGO2_WAIT_NETPOLL    7u
 
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_OS
 #define LLGO2_HAS_GMP 1
 #else
 #define LLGO2_HAS_GMP 0
@@ -781,7 +939,7 @@ LLGO2_RT_EXT _Atomic int32_t  g_select_spinners;
 LLGO2_RT_EXT llgo2_fast_mutex g_select_mu;
 LLGO2_RT_EXT llgo2_fast_mutex g_rq_mu;
 
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_OS
 LLGO2_RT_EXT llgo2_fast_mutex g_gc_mu;
 LLGO2_RT_EXT llgo2_fast_mutex g_sched_mu;
 #define GC_LOCK()      do { if (__builtin_expect(g_multi_core, 0)) llgo2_fast_lock(&g_gc_mu); } while (0)
@@ -798,7 +956,11 @@ LLGO2_RT_EXT llgo2_fast_mutex g_sched_mu;
 // --- Inline Stack / Per-M / Bump Alloc Helpers ---
 
 static inline uintptr_t llgo2_current_stack_top(void) {
-#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_WINDOWS
+    ULONG_PTR lo = 0, hi = 0;
+    GetCurrentThreadStackLimits(&lo, &hi);
+    return (uintptr_t)hi;
+#elif defined(__APPLE__) && LLGO2_HAS_PTHREAD
     return (uintptr_t)pthread_get_stackaddr_np(pthread_self());
 #elif defined(__linux__) && LLGO2_HAS_PTHREAD
     pthread_attr_t attr;
@@ -988,6 +1150,8 @@ void  __llgo2_eh_dyn_defer_restore(void* list, void* saved);
 void* __llgo2_sleep_park_begin(void);
 void  __llgo2_sleep_park_commit(void* coro_ptr);
 void  __llgo2_sleep_wake_coro(void* coro_ptr);
+void* __llgo2_netpoll_open_ex(uintptr_t fd, int32_t* out_errno);
+void  __llgo2_netpoll_wait_canceled(void* ctx, int32_t mode);
 void  __llgo2_netpoll_wake_deadline(void* ctx, int32_t mode);
 intptr_t __llgo2_netpoll_wait(void* ctx, int32_t mode);
 void  __llgo2_rt_exit_main(void);
@@ -1079,12 +1243,17 @@ int64_t __llgo2_pc_file_line(uintptr_t pc, char* file_out, int64_t file_cap, int
 int32_t __llgo2_reflect_add_off(void* ptr);
 void* __llgo2_reflect_resolve_off(void* base, int32_t off);
 
+#ifdef LLGO2_RT_SINGLE_TU
+LLGO2_RT_EXT int32_t llgo2_sjlj_run_coro_step(llgo2_coro* c, bool is_entry);
+#else
+LLGO2_RT_WEAK_EXT int32_t llgo2_sjlj_run_coro_step(llgo2_coro* c, bool is_entry);
+#endif
 LLGO2_RT_EXT void llgo2_panic_abort(void* vtable, void* data);
 LLGO2_RT_EXT llgo2_coro_defer_slot* g_coro_defers;
 LLGO2_RT_EXT size_t                 g_coro_defers_cap;
 LLGO2_RT_EXT size_t                 g_coro_defers_len;
 LLGO2_RT_EXT size_t                 g_coro_defers_used;
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_OS
 LLGO2_RT_EXT llgo2_fast_mutex       g_coro_defers_mu;
 #define CORO_DEFERS_LOCK()   do { if (__builtin_expect(g_multi_core, 0)) llgo2_fast_lock(&g_coro_defers_mu); } while (0)
 #define CORO_DEFERS_UNLOCK() do { if (__builtin_expect(g_multi_core, 0)) llgo2_fast_unlock(&g_coro_defers_mu); } while (0)
@@ -1312,7 +1481,7 @@ static inline void select_record_watch(llgo2_coro* c, llgo2_chan* ch, uint8_t is
 
 // Weak cross-unit hooks so small programs don't pull optional subsystems from rt.a.
 extern _Atomic uint32_t __llgo2_wb_enabled;
-#ifdef LLGO2_RT_SINGLE_TU
+#if defined(LLGO2_RT_SINGLE_TU) || defined(_WIN32)
 extern bool __llgo2_pcln_contains_pc(uintptr_t raw_pc);
 extern bool __llgo2_pcln_has_entries(void);
 extern void __llgo2_gc_wb_ptr(void** slot, void* new_val);

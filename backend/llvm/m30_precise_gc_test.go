@@ -360,6 +360,9 @@ func main() {
 			}
 			defer be.Close()
 			bin := filepath.Join(t.TempDir(), "m30_precise_gc")
+			if runtime.GOOS == "windows" {
+				bin += ".exe"
+			}
 			_, err = driver.BuildModule(driver.BuildModuleRequest{
 				ModuleDir:  modDir,
 				EntryPkg:   ".",

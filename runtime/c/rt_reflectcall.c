@@ -42,7 +42,7 @@ void __llgo2_register_reflect_hooks(void* call_reflect_fn, void* call_method_fn)
     g_llgo2_call_method  = (llgo2_reflect_hook_t)call_method_fn;
 }
 
-__attribute__((visibility("default")))
+LLGO2_VIS_DEFAULT
 void __llgo2_dispatch_makefunc(void* ctxt, void* caller_sp, void* sret_buf, void* regs, int is_method) {
     llgo2_reflect_hook_t hook = is_method ? g_llgo2_call_method : g_llgo2_call_reflect;
     if (!hook) {
@@ -83,6 +83,11 @@ void __llgo2_dispatch_makefunc(void* ctxt, void* caller_sp, void* sret_buf, void
 #else
 #define LLGO2_ASM_SYM(name) name
 #endif
+#ifdef _WIN32
+#define LLGO2_CFI(dir) ""
+#else
+#define LLGO2_CFI(dir) "  " dir "\n"
+#endif
 
 #if defined(__aarch64__) || defined(__arm64__)
 
@@ -99,22 +104,22 @@ __asm__(
     ".p2align 2\n"
     ".globl " LLGO2_ASM_SYM("__llgo2_reflectcall_arm64") "\n"
     LLGO2_ASM_SYM("__llgo2_reflectcall_arm64") ":\n"
-    "  .cfi_startproc\n"
+    LLGO2_CFI(".cfi_startproc")
     "  stp x29, x30, [sp, #-64]!\n"
-    "  .cfi_def_cfa_offset 64\n"
-    "  .cfi_offset x29, -64\n"
-    "  .cfi_offset x30, -56\n"
+    LLGO2_CFI(".cfi_def_cfa_offset 64")
+    LLGO2_CFI(".cfi_offset x29, -64")
+    LLGO2_CFI(".cfi_offset x30, -56")
     "  stp x19, x20, [sp, #16]\n"
-    "  .cfi_offset x19, -48\n"
-    "  .cfi_offset x20, -40\n"
+    LLGO2_CFI(".cfi_offset x19, -48")
+    LLGO2_CFI(".cfi_offset x20, -40")
     "  stp x21, x22, [sp, #32]\n"
-    "  .cfi_offset x21, -32\n"
-    "  .cfi_offset x22, -24\n"
+    LLGO2_CFI(".cfi_offset x21, -32")
+    LLGO2_CFI(".cfi_offset x22, -24")
     "  stp x23, x24, [sp, #48]\n"
-    "  .cfi_offset x23, -16\n"
-    "  .cfi_offset x24, -8\n"
+    LLGO2_CFI(".cfi_offset x23, -16")
+    LLGO2_CFI(".cfi_offset x24, -8")
     "  mov x29, sp\n"
-    "  .cfi_def_cfa x29, 64\n"
+    LLGO2_CFI(".cfi_def_cfa x29, 64")
     "  mov x20, x0\n"             // swiftself = fv
     "  mov x21, x1\n"             // code = *(void**)fv
     "  mov x19, x2\n"             // regs = &regArgs
@@ -155,9 +160,9 @@ __asm__(
     "  ldp x21, x22, [sp, #32]\n"
     "  ldp x19, x20, [sp, #16]\n"
     "  ldp x29, x30, [sp], #64\n"
-    "  .cfi_def_cfa sp, 0\n"
+    LLGO2_CFI(".cfi_def_cfa sp, 0")
     "  ret\n"
-    "  .cfi_endproc\n"
+    LLGO2_CFI(".cfi_endproc")
 );
 
 // reflect.makeFuncStub & reflect.methodValueCall (ARM64)
@@ -166,19 +171,19 @@ __asm__(
 // Each entry has its own .cfi_startproc/.cfi_endproc so DWARF EH unwinds cleanly
 // through panics inside MakeFunc / Method wrappers and dladdr reports exact symbol names.
 #define LLGO2_ARM64_MAKEFUNC_BODY(is_method_imm) \
-    "  .cfi_startproc\n" \
+    LLGO2_CFI(".cfi_startproc") \
     "  stp x29, x30, [sp, #-48]!\n" \
-    "  .cfi_def_cfa_offset 48\n" \
-    "  .cfi_offset x29, -48\n" \
-    "  .cfi_offset x30, -40\n" \
+    LLGO2_CFI(".cfi_def_cfa_offset 48") \
+    LLGO2_CFI(".cfi_offset x29, -48") \
+    LLGO2_CFI(".cfi_offset x30, -40") \
     "  stp x19, x20, [sp, #16]\n" \
-    "  .cfi_offset x19, -32\n" \
-    "  .cfi_offset x20, -24\n" \
+    LLGO2_CFI(".cfi_offset x19, -32") \
+    LLGO2_CFI(".cfi_offset x20, -24") \
     "  stp x21, x22, [sp, #32]\n" \
-    "  .cfi_offset x21, -16\n" \
-    "  .cfi_offset x22, -8\n" \
+    LLGO2_CFI(".cfi_offset x21, -16") \
+    LLGO2_CFI(".cfi_offset x22, -8") \
     "  mov x29, sp\n" \
-    "  .cfi_def_cfa x29, 48\n" \
+    LLGO2_CFI(".cfi_def_cfa x29, 48") \
     "  add x22, sp, #48\n" \
     "  mov x21, x8\n" \
     "  mov w19, #" is_method_imm "\n" \
@@ -217,9 +222,9 @@ __asm__(
     "  ldp x21, x22, [sp, #32]\n" \
     "  ldp x19, x20, [sp, #16]\n" \
     "  ldp x29, x30, [sp], #48\n" \
-    "  .cfi_def_cfa sp, 0\n" \
+    LLGO2_CFI(".cfi_def_cfa sp, 0") \
     "  ret\n" \
-    "  .cfi_endproc\n"
+    LLGO2_CFI(".cfi_endproc")
 
 __asm__(
     ".text\n"

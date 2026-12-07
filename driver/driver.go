@@ -1451,7 +1451,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		if req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo {
 			allLibs = append(allLibs, "-Wl,-dead_strip")
 		}
-	} else if req.Target != nil && !req.Target.Embedded && !req.Target.IsWasm() && req.Target.GOOS == "linux" && req.Opts.OptLevel > backend.OptO0 {
+	} else if req.Target != nil && !req.Target.Embedded && !req.Target.IsWasm() && (req.Target.GOOS == "linux" || req.Target.GOOS == "windows") && req.Opts.OptLevel > backend.OptO0 {
 		allLibs = append(allLibs, "-Wl,--gc-sections")
 	}
 	rt := <-rtCh

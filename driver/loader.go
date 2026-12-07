@@ -503,7 +503,7 @@ func NewLoader(mod *ModuleInfo, goroot string, spec *target.Spec, overlay map[st
 		Target:  spec,
 		Overlay: overlay,
 		Tags:    tags,
-		tagFP:   strings.Join(tagList, ","),
+		tagFP:   compilerBinarySalt() + "|" + strings.Join(tagList, ","),
 	}
 }
 
@@ -854,7 +854,7 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 	}
 	// Fast path: when no overlays target dir and directory mtime matches cached
 	// scan entry, skip os.ReadDir, build-tag checks, and AST import parsing!
-	hasDirOverlay := impPath == "reflect"
+	hasDirOverlay := impPath == "reflect" || (impPath == "syscall" && l.Target != nil && l.Target.GOOS == "windows")
 	for k := range l.Overlay {
 		if filepath.Dir(k) == dir {
 			hasDirOverlay = true
@@ -982,6 +982,34 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 				}
 			}
 		}
+	}
+	if impPath == "syscall" && l.Target != nil && l.Target.GOOS == "windows" {
+		// Wire __LoadLibraryExW and __GetProcAddress directly as var initializers in
+		// dll_windows.go so go/types.InitOrder statically guarantees they initialize
+		// before package-level vars (e.g. Stdin = getStdHandle(...)) in syscall.
+		for i := range pf.Sources {
+			if filepath.Base(pf.Sources[i].Name) == "dll_windows.go" {
+				pf.Sources[i].Src = strings.Replace(pf.Sources[i].Src,
+					"__LoadLibraryExW unsafe.Pointer",
+					"__LoadLibraryExW = llgo2WinLoadLibraryExWAddr()", 1)
+				pf.Sources[i].Src = strings.Replace(pf.Sources[i].Src,
+					"__GetProcAddress unsafe.Pointer",
+					"__GetProcAddress = llgo2WinGetProcAddressAddr()", 1)
+			}
+		}
+		pf.Sources = append(pf.Sources, frontend.SourceFile{
+			Name: filepath.Join(dir, "llgo2_syscall_win_init.go"),
+			Src: `package syscall
+
+import "unsafe"
+
+//go:linkname llgo2WinLoadLibraryExWAddr C.__llgo2_win_loadlibraryexw_addr
+func llgo2WinLoadLibraryExWAddr() unsafe.Pointer
+
+//go:linkname llgo2WinGetProcAddressAddr C.__llgo2_win_getprocaddress_addr
+func llgo2WinGetProcAddressAddr() unsafe.Pointer
+`,
+		})
 	}
 	// ADR-08: Align unmodified GOROOT reflect.funcLayout register counts with llgo2's
 	// native LLVM ABI and register callReflect/callMethod hooks for MakeFunc/MethodValue.
@@ -1276,7 +1304,7 @@ var knownOS = map[string]bool{
 	"freebsd": true, "hurd": true, "illumos": true, "ios": true,
 	"js": true, "linux": true, "nacl": true, "netbsd": true,
 	"openbsd": true, "plan9": true, "solaris": true, "wasip1": true,
-	"windows": true, "zos": true, "unix": true,
+	"windows": true, "zos": true,
 }
 
 var knownArch = map[string]bool{

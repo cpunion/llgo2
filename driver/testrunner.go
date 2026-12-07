@@ -304,7 +304,11 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 		return nil, err
 	}
 
-	binPath := filepath.Join(tmpDir, "test.bin")
+	exeSuffix := ""
+	if req.Target != nil && req.Target.GOOS == "windows" {
+		exeSuffix = ".exe"
+	}
+	binPath := filepath.Join(tmpDir, "test.bin"+exeSuffix)
 	if req.CompileOnly {
 		if req.OutputPath != "" {
 			if abs, aerr := filepath.Abs(req.OutputPath); aerr == nil {
@@ -313,7 +317,7 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 				binPath = req.OutputPath
 			}
 		} else {
-			binPath = filepath.Join(absPkgDir, filepath.Base(absPkgDir)+".test")
+			binPath = filepath.Join(absPkgDir, filepath.Base(absPkgDir)+".test"+exeSuffix)
 		}
 	}
 	opts := req.Opts
@@ -340,9 +344,19 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 		return &TestResult{Tests: allTestNames}, nil
 	}
 
-	runArgs := req.Args
+	runArgs := append([]string(nil), req.Args...)
 	if len(runArgs) == 0 {
 		runArgs = []string{"-test.v"}
+	}
+	hasTimeout := false
+	for _, a := range runArgs {
+		if a == "-test.timeout" || strings.HasPrefix(a, "-test.timeout=") {
+			hasTimeout = true
+			break
+		}
+	}
+	if !hasTimeout {
+		runArgs = append(runArgs, "-test.timeout=10m0s")
 	}
 	out, runErr := runTestBinary(binPath, absPkgDir, runArgs)
 	res := &TestResult{

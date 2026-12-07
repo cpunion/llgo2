@@ -356,6 +356,8 @@ type Func struct {
 	Target         *target.Spec
 	TargetFeatures string // ADR-07 MIR FMV: LLVM "target-features" attribute (e.g. "+avx2,+avx")
 	NoInline       bool   // Prevent LLVM from hoisting FMV-outlined instructions above feature guards
+	IsCoro         bool   // Stackless native coroutine body (extra tls/frame prefix args)
+	IsCoroResume   bool   // Coroutine uniform resume trampoline
 	ParamTypes     []hir.TypeID
 	ResultTypes    []hir.TypeID
 	Blocks         []Block

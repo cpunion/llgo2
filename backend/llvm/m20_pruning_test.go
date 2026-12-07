@@ -53,7 +53,11 @@ func main() {
 	}
 	defer be.Close()
 
-	bin := filepath.Join(httpDir, "m20_http_size")
+	exeSuffix := ""
+	if runtime.GOOS == "windows" {
+		exeSuffix = ".exe"
+	}
+	bin := filepath.Join(httpDir, "m20_http_size"+exeSuffix)
 	_, err = driver.BuildModule(driver.BuildModuleRequest{
 		ModuleDir:  httpDir,
 		EntryPkg:   ".",
@@ -75,7 +79,11 @@ func main() {
 	if !strings.Contains(string(out), "M20_HTTP_PRUNE_OK") {
 		t.Fatalf("unexpected output: %s", string(out))
 	}
-	if stripBin, err := exec.LookPath("strip"); err == nil {
+	stripBin, err := exec.LookPath("strip")
+	if err != nil {
+		stripBin, err = exec.LookPath("llvm-strip")
+	}
+	if err == nil {
 		if sout, serr := exec.Command(stripBin, bin).CombinedOutput(); serr != nil {
 			t.Fatalf("strip failed: %v\n%s", serr, string(sout))
 		}
@@ -142,7 +150,11 @@ func TestM20MinimalHelloTieredRuntimeSize(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(helloDir, "main.go"), []byte("package main\nfunc main() { println(\"hello\") }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	helloBin := filepath.Join(helloDir, "hello")
+	exeSuffix := ""
+	if runtime.GOOS == "windows" {
+		exeSuffix = ".exe"
+	}
+	helloBin := filepath.Join(helloDir, "hello"+exeSuffix)
 	_, err = driver.BuildModule(driver.BuildModuleRequest{
 		ModuleDir:  helloDir,
 		EntryPkg:   ".",
@@ -161,7 +173,11 @@ func TestM20MinimalHelloTieredRuntimeSize(t *testing.T) {
 	if err != nil || strings.TrimSpace(string(out)) != "hello" {
 		t.Fatalf("run hello failed: err=%v out=%q", err, string(out))
 	}
-	if nmBin, err := exec.LookPath("nm"); err == nil {
+	nmBin, nmErr := exec.LookPath("nm")
+	if nmErr != nil {
+		nmBin, nmErr = exec.LookPath("llvm-nm")
+	}
+	if nmErr == nil {
 		if nmOut, nerr := exec.Command(nmBin, helloBin).CombinedOutput(); nerr == nil {
 			syms := string(nmOut)
 			for _, forbidden := range []string{"__llgo2_rt_init", "__llgo2_alloc_gc", "__llgo2_sched_run"} {
@@ -171,7 +187,11 @@ func TestM20MinimalHelloTieredRuntimeSize(t *testing.T) {
 			}
 		}
 	}
-	if stripBin, err := exec.LookPath("strip"); err == nil {
+	stripBin, stripErr := exec.LookPath("strip")
+	if stripErr != nil {
+		stripBin, stripErr = exec.LookPath("llvm-strip")
+	}
+	if stripErr == nil {
 		if sout, serr := exec.Command(stripBin, helloBin).CombinedOutput(); serr != nil {
 			t.Fatalf("strip hello failed: %v\n%s", serr, string(sout))
 		}
@@ -203,7 +223,7 @@ func main() {
 	if err := os.WriteFile(filepath.Join(allocDir, "main.go"), []byte(allocSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	allocBin := filepath.Join(allocDir, "alloc_only")
+	allocBin := filepath.Join(allocDir, "alloc_only"+exeSuffix)
 	_, err = driver.BuildModule(driver.BuildModuleRequest{
 		ModuleDir:  allocDir,
 		EntryPkg:   ".",
@@ -222,7 +242,7 @@ func main() {
 	if err != nil || strings.TrimSpace(string(aout)) != "45" {
 		t.Fatalf("run alloc_only failed: err=%v out=%q", err, string(aout))
 	}
-	if nmBin, err := exec.LookPath("nm"); err == nil {
+	if nmErr == nil {
 		if nmOut, nerr := exec.Command(nmBin, allocBin).CombinedOutput(); nerr == nil {
 			if strings.Contains(string(nmOut), "__llgo2_sched_run") {
 				t.Fatalf("alloc_only unexpectedly linked __llgo2_sched_run")

@@ -98,6 +98,11 @@ func linkObjectsForTarget(spec *target.Spec, cacheDir string, objs []string, run
 				extraLibs = append([]string{"-fuse-ld=" + lldPath, "-Wl,-z,pack-relative-relocs", "-Wl,--icf=safe"}, extraLibs...)
 			}
 		}
+	} else if spec != nil && spec.GOOS == "windows" {
+		extraLibs = append(append([]string(nil), extraLibs...),
+			"-Wl,--icf=safe",
+			"-lws2_32", "-lsynchronization", "-ladvapi32", "-lkernel32", "-luserenv", "-lntdll",
+		)
 	}
 	return linkObjects(objs, runtimeC, extraLibs, outputPath)
 }

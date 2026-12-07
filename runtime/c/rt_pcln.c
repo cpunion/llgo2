@@ -172,7 +172,7 @@ int64_t __llgo2_backtrace(uintptr_t* buf, int64_t cap) {
         char dummy_f[8];
         (void)__llgo2_pc_file_line((uintptr_t)&__llgo2_backtrace, dummy_f, 8, &dummy_ln, &dummy_ent);
     }
-#if (defined(__APPLE__) || defined(__linux__)) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
+#if (defined(__APPLE__) || defined(__linux__) || defined(_WIN32)) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
     uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
     uintptr_t stack_hi = llgo2_current_stack_top();
     uintptr_t stack_lo = fp;
@@ -181,8 +181,13 @@ int64_t __llgo2_backtrace(uintptr_t* buf, int64_t cap) {
     }
     int64_t n = llgo2_walk_fp_spliced(fp, stack_lo, stack_hi, buf, cap);
     if (n > 0) return n;
+#if defined(_WIN32)
+    USHORT wn = RtlCaptureStackBackTrace(0, (ULONG)(cap > 128 ? 128 : cap), (PVOID*)buf, NULL);
+    return (int64_t)wn;
+#else
     int bn = backtrace((void**)buf, (int)(cap > 128 ? 128 : cap));
     return bn > 0 ? (int64_t)bn : 0;
+#endif
 #elif defined(__APPLE__) || defined(__linux__)
     int n = backtrace((void**)buf, (int)(cap > 128 ? 128 : cap));
     return n > 0 ? (int64_t)n : 0;
@@ -191,8 +196,8 @@ int64_t __llgo2_backtrace(uintptr_t* buf, int64_t cap) {
 #endif
 }
 
-#if LLGO2_HAS_PTHREAD
-static pthread_mutex_t g_stackall_mu = PTHREAD_MUTEX_INITIALIZER;
+#if LLGO2_HAS_OS
+static llgo2_os_mutex_t g_stackall_mu = LLGO2_OS_MUTEX_INIT;
 #endif
 
 static inline bool stackall_seen_gid(const uint64_t* seen, int64_t nseen, uint64_t gid) {
@@ -231,7 +236,7 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
         int64_t hdr_pos = pos;
         pos += 7;
         int64_t npc = 0;
-#if (defined(__APPLE__) || defined(__linux__)) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
+#if (defined(__APPLE__) || defined(__linux__) || defined(_WIN32)) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
         uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
         uintptr_t shi = llgo2_current_stack_top();
         if (shi <= fp || (shi - fp) > (64u * 1024u * 1024u)) shi = 0;
@@ -263,8 +268,8 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
         }
     }
 
-#if LLGO2_HAS_PTHREAD
-    pthread_mutex_lock(&g_stackall_mu);
+#if LLGO2_HAS_OS
+    llgo2_os_mutex_lock(&g_stackall_mu);
     // Obey the exact same global lock order as GC (g_gc_mu -> coro_pool -> m_states).
     llgo2_fast_lock(&g_gc_mu);
     __llgo2_coro_pool_lock();
@@ -452,7 +457,7 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
     llgo2_m_states_unlock();
     __llgo2_coro_pool_unlock();
     llgo2_fast_unlock(&g_gc_mu);
-    pthread_mutex_unlock(&g_stackall_mu);
+    llgo2_os_mutex_unlock(&g_stackall_mu);
 #endif
 
     return overflow ? -pos : pos;
@@ -503,8 +508,8 @@ static size_t            g_pcln_len = 0;
 static llgo2_pcln_pool*  g_pcln_pools = NULL;
 static uint32_t          g_pcln_npools = 0;
 static uint32_t          g_pcln_pools_cap = 0;
-#if LLGO2_HAS_PTHREAD
-static pthread_once_t    g_pcln_once = PTHREAD_ONCE_INIT;
+#if LLGO2_HAS_OS
+static llgo2_os_once_t   g_pcln_once = LLGO2_OS_ONCE_INIT;
 #else
 static bool              g_pcln_inited = false;
 #endif
@@ -704,8 +709,8 @@ static bool llgo2_pcln_is_wrapper_pc(uintptr_t raw_pc) {
 }
 
 static inline void pcln_ensure_init(void) {
-#if LLGO2_HAS_PTHREAD
-    pthread_once(&g_pcln_once, pcln_init_once);
+#if LLGO2_HAS_OS
+    llgo2_os_once(&g_pcln_once, pcln_init_once);
 #else
     if (!g_pcln_inited) { g_pcln_inited = true; pcln_init_once(); }
 #endif
@@ -792,7 +797,157 @@ LLGO2_COLD_SIZE int64_t __llgo2_pc_file_line(uintptr_t pc, char* file_out, int64
     return pcln_format_file(e->pool_idx, cur_file_idx, file_out, file_cap);
 }
 
-__attribute__((weak, visibility("default"))) const char* const __llgo2_main_pkg_prefix = NULL;
+__attribute__((weak)) LLGO2_VIS_DEFAULT const char* const __llgo2_main_pkg_prefix = NULL;
+
+#if defined(_WIN32) && UINTPTR_MAX > 0xFFFFFFFFu
+typedef struct {
+    uintptr_t   start;
+    const char* name;
+} llgo2_pe_sym_ent;
+
+static llgo2_pe_sym_ent* g_pe_syms = NULL;
+static size_t            g_pe_syms_len = 0;
+static char*             g_pe_strtab = NULL;
+static llgo2_os_once_t   g_pe_syms_once = LLGO2_OS_ONCE_INIT;
+
+static int pe_sym_cmp(const void* a, const void* b) {
+    uintptr_t sa = ((const llgo2_pe_sym_ent*)a)->start;
+    uintptr_t sb = ((const llgo2_pe_sym_ent*)b)->start;
+    return (sa > sb) - (sa < sb);
+}
+
+static void pe_syms_init_once(void) {
+    HMODULE mod = GetModuleHandleW(NULL);
+    if (!mod) return;
+    uintptr_t base = (uintptr_t)mod;
+    WCHAR path[1024];
+    DWORD plen = GetModuleFileNameW(mod, path, 1024);
+    if (plen == 0 || plen >= 1024) return;
+    FILE* fp = _wfopen(path, L"rb");
+    if (!fp) return;
+    IMAGE_DOS_HEADER dos;
+    if (fread(&dos, 1, sizeof(dos), fp) != sizeof(dos) || dos.e_magic != IMAGE_DOS_SIGNATURE) {
+        fclose(fp);
+        return;
+    }
+    if (fseek(fp, dos.e_lfanew, SEEK_SET) != 0) { fclose(fp); return; }
+    DWORD sig = 0;
+    IMAGE_FILE_HEADER fh;
+    if (fread(&sig, 1, sizeof(sig), fp) != sizeof(sig) || sig != IMAGE_NT_SIGNATURE ||
+        fread(&fh, 1, sizeof(fh), fp) != sizeof(fh)) {
+        fclose(fp);
+        return;
+    }
+    if (fh.PointerToSymbolTable == 0 || fh.NumberOfSymbols == 0) {
+        fclose(fp);
+        return;
+    }
+    if (fseek(fp, (long)fh.SizeOfOptionalHeader, SEEK_CUR) != 0) { fclose(fp); return; }
+    IMAGE_SECTION_HEADER* secs = (IMAGE_SECTION_HEADER*)malloc(fh.NumberOfSections * sizeof(IMAGE_SECTION_HEADER));
+    if (!secs || fread(secs, sizeof(IMAGE_SECTION_HEADER), fh.NumberOfSections, fp) != fh.NumberOfSections) {
+        free(secs);
+        fclose(fp);
+        return;
+    }
+    size_t sym_bytes = (size_t)fh.NumberOfSymbols * sizeof(IMAGE_SYMBOL);
+    IMAGE_SYMBOL* syms = (IMAGE_SYMBOL*)malloc(sym_bytes);
+    if (!syms || fseek(fp, (long)fh.PointerToSymbolTable, SEEK_SET) != 0 ||
+        fread(syms, 1, sym_bytes, fp) != sym_bytes) {
+        free(syms);
+        free(secs);
+        fclose(fp);
+        return;
+    }
+    DWORD str_sz = 0;
+    if (fread(&str_sz, 1, sizeof(str_sz), fp) != sizeof(str_sz) || str_sz < 4) {
+        free(syms);
+        free(secs);
+        fclose(fp);
+        return;
+    }
+    char* strtab = (char*)malloc((size_t)str_sz + 1u);
+    if (!strtab) { free(syms); free(secs); fclose(fp); return; }
+    memset(strtab, 0, 4);
+    if (str_sz > 4 && fread(strtab + 4, 1, (size_t)(str_sz - 4), fp) != (size_t)(str_sz - 4)) {
+        free(strtab); free(syms); free(secs); fclose(fp); return;
+    }
+    strtab[str_sz] = '\0';
+    fclose(fp);
+
+    size_t count = 0;
+    for (DWORD i = 0; i < fh.NumberOfSymbols; i++) {
+        const IMAGE_SYMBOL* s = &syms[i];
+        if (s->SectionNumber > 0 && s->SectionNumber <= (SHORT)fh.NumberOfSections &&
+            (s->StorageClass == IMAGE_SYM_CLASS_EXTERNAL || s->StorageClass == IMAGE_SYM_CLASS_STATIC) &&
+            (secs[s->SectionNumber - 1].Characteristics & IMAGE_SCN_CNT_CODE) != 0) {
+            count++;
+        }
+        i += s->NumberOfAuxSymbols;
+    }
+    if (count > 0) {
+        // Reserve extra space at end of strtab for short (<=8B) inline COFF names.
+        char* full_str = (char*)realloc(strtab, (size_t)str_sz + 1u + count * 10u);
+        if (full_str) {
+            strtab = full_str;
+            size_t short_pos = (size_t)str_sz + 1u;
+            llgo2_pe_sym_ent* arr = (llgo2_pe_sym_ent*)malloc(count * sizeof(llgo2_pe_sym_ent));
+            if (arr) {
+                size_t k = 0;
+                for (DWORD i = 0; i < fh.NumberOfSymbols; i++) {
+                    const IMAGE_SYMBOL* s = &syms[i];
+                    if (s->SectionNumber > 0 && s->SectionNumber <= (SHORT)fh.NumberOfSections &&
+                        (s->StorageClass == IMAGE_SYM_CLASS_EXTERNAL || s->StorageClass == IMAGE_SYM_CLASS_STATIC) &&
+                        (secs[s->SectionNumber - 1].Characteristics & IMAGE_SCN_CNT_CODE) != 0) {
+                        const char* nm = NULL;
+                        if (s->N.Name.Short == 0) {
+                            DWORD off = s->N.Name.Long;
+                            if (off >= 4 && off < str_sz) nm = strtab + off;
+                        } else {
+                            char* dst = strtab + short_pos;
+                            memcpy(dst, s->N.ShortName, 8);
+                            dst[8] = '\0';
+                            short_pos += 9;
+                            nm = dst;
+                        }
+                        if (nm && nm[0] && nm[0] != '.') {
+                            arr[k].start = base + (uintptr_t)secs[s->SectionNumber - 1].VirtualAddress + (uintptr_t)s->Value;
+                            arr[k].name = nm;
+                            k++;
+                        }
+                    }
+                    i += s->NumberOfAuxSymbols;
+                }
+                qsort(arr, k, sizeof(llgo2_pe_sym_ent), pe_sym_cmp);
+                g_pe_strtab = strtab;
+                g_pe_syms = arr;
+                g_pe_syms_len = k;
+                strtab = NULL;
+            }
+        }
+    }
+    free(strtab);
+    free(syms);
+    free(secs);
+}
+
+static const char* pe_symtab_lookup(uintptr_t pc, uintptr_t* entry_out) {
+    llgo2_os_once(&g_pe_syms_once, pe_syms_init_once);
+    if (!g_pe_syms || g_pe_syms_len == 0) return NULL;
+    size_t lo = 0, hi = g_pe_syms_len;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (g_pe_syms[mid].start <= pc) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo == 0) return NULL;
+    const llgo2_pe_sym_ent* e = &g_pe_syms[lo - 1];
+    if (pc >= e->start && (pc - e->start) < (16u * 1024u * 1024u)) {
+        if (entry_out) *entry_out = e->start;
+        return e->name;
+    }
+    return NULL;
+}
+#endif
 
 #if defined(__linux__) && UINTPTR_MAX > 0xFFFFFFFFu
 typedef struct {
@@ -932,8 +1087,11 @@ int64_t __llgo2_dladdr_name(uintptr_t pc, char* out, int64_t cap, uintptr_t* ent
         out[n] = '\0';
         return (int64_t)n;
     }
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
     const char* s = NULL;
+#if defined(_WIN32) && UINTPTR_MAX > 0xFFFFFFFFu
+    s = pe_symtab_lookup(pc, entry_out);
+#else
     Dl_info info;
     memset(&info, 0, sizeof(info));
     bool has_dl = (dladdr((const void*)pc, &info) != 0);
@@ -950,6 +1108,7 @@ int64_t __llgo2_dladdr_name(uintptr_t pc, char* out, int64_t cap, uintptr_t* ent
         if (entry_out) *entry_out = (uintptr_t)info.dli_saddr;
         s = info.dli_fname;
     }
+#endif
     if (s) {
         const char* mp = __llgo2_main_pkg_prefix;
         if (mp && mp[0]) {

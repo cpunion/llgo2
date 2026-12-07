@@ -102,6 +102,11 @@ const (
 	if gorootMinor < 26 {
 		addCompat("syscall_pre126.go")
 	}
+	if spec != nil && spec.GOOS == "windows" {
+		addCompat("os_windows.go")
+	} else {
+		addCompat("syscall_unix.go")
+	}
 	if gorootMinor <= 22 {
 		addCompat("timer_go122.go")
 		if spec != nil && spec.GOOS == "linux" {

@@ -230,6 +230,12 @@ func TestRegisterReturnABIAndMemPhiNonPromotion(t *testing.T) {
 		t.Fatalf("expected 1 lowered coro, got %d", len(res.Coros))
 	}
 	nc := res.Coros[0]
+	if !nc.BodyFunc.IsCoro || nc.BodyFunc.IsCoroResume {
+		t.Fatalf("expected BodyFunc IsCoro=true IsCoroResume=false, got IsCoro=%v IsCoroResume=%v", nc.BodyFunc.IsCoro, nc.BodyFunc.IsCoroResume)
+	}
+	if nc.ResumeFunc == nil || !nc.ResumeFunc.IsCoroResume || nc.ResumeFunc.IsCoro {
+		t.Fatalf("expected ResumeFunc IsCoroResume=true IsCoro=false")
+	}
 	if nc.ResultType != intTid {
 		t.Fatalf("expected register-return ResultType=%d, got %d", intTid, nc.ResultType)
 	}

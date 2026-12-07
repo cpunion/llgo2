@@ -78,6 +78,7 @@ bool isKnownNonSafepointCallee(const llvm::Function* Callee) {
                N == "__llgo2_recover" ||
                N == "__llgo2_recover_deferred" ||
                N == "__llgo2_recover_inline" ||
+               N == "__llgo2_sjlj_set_inline_defer" ||
                N == "__llgo2_coro_unwind_sync_below" ||
                N == "__llgo2_tls_ptr" ||
                N == "__llgo2_coro_get_susp" ||

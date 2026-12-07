@@ -282,6 +282,12 @@ func rtNumGoroutine() int64
 //go:linkname rtNetpollOpen C.__llgo2_netpoll_open
 func rtNetpollOpen(fd int32) unsafe.Pointer
 
+//go:linkname rtNetpollOpenEx C.__llgo2_netpoll_open_ex
+func rtNetpollOpenEx(fd uintptr, outErr *int32) unsafe.Pointer
+
+//go:linkname rtNetpollWaitCanceled C.__llgo2_netpoll_wait_canceled
+func rtNetpollWaitCanceled(ctx unsafe.Pointer, mode int32)
+
 //go:linkname rtNetpollClose C.__llgo2_netpoll_close
 func rtNetpollClose(ctx unsafe.Pointer)
 
@@ -486,3 +492,18 @@ func rtLinuxSyscall6(trap, a1, a2, a3, a4, a5, a6 uintptr, errOut *uintptr) uint
 
 //go:linkname rtLinuxRawVforkSyscall C.__llgo2_linux_raw_vfork_syscall
 func rtLinuxRawVforkSyscall(trap, a1, a2, a3 uintptr, errOut *uintptr) uintptr
+
+//go:linkname rtWinSyscallN C.__llgo2_win_syscalln
+func rtWinSyscallN(fn uintptr, args *uintptr, n int64, outR1, outR2 *uintptr) uintptr
+
+//go:linkname rtWinQPC C.__llgo2_win_qpc
+func rtWinQPC() int64
+
+//go:linkname rtWinQPF C.__llgo2_win_qpf
+func rtWinQPF() int64
+
+//go:linkname rtWinIsProcFeature C.__llgo2_win_is_proc_feature
+func rtWinIsProcFeature(feature uint32) int32
+
+//go:linkname rtWinGetSystemDir C.__llgo2_win_get_system_dir
+func rtWinGetSystemDir(buf *byte, cap int64) int64
