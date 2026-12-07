@@ -459,7 +459,7 @@ func (c *Cache) GetOrCompileRuntimeForTarget(runtimeC string, spec *target.Spec,
 			extraCCFlags = append(extraCCFlags, "-DLLGO2_GC_NOGC=1")
 		}
 	} else {
-		extraCCFlags = []string{"-c", optFlag, "-ffunction-sections", "-fdata-sections", "-funwind-tables", "-fexceptions"}
+		extraCCFlags = []string{"-c", optFlag, "-ffunction-sections", "-fdata-sections", "-fvisibility=hidden", "-funwind-tables", "-fexceptions"}
 		if goos == "darwin" {
 			extraCCFlags = append(extraCCFlags, "-mmacosx-version-min=14.0")
 		}
@@ -656,7 +656,7 @@ func (c *Cache) GetOrCompileRuntimeThinLTO(runtimeC string, spec *target.Spec, t
 		goos = spec.GOOS
 		goarch = spec.GOARCH
 	}
-	baseFlags := []string{"-c", optFlag, "-ffunction-sections", "-fdata-sections", "-funwind-tables", "-fexceptions"}
+	baseFlags := []string{"-c", optFlag, "-ffunction-sections", "-fdata-sections", "-fvisibility=hidden", "-funwind-tables", "-fexceptions"}
 	if goos == "darwin" {
 		baseFlags = append(baseFlags, "-mmacosx-version-min=14.0")
 	}

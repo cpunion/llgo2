@@ -1976,22 +1976,11 @@ void __llgo2_procyield(int32_t cycles) { (void)cycles; }
 bool __llgo2_can_spin(int64_t i) { (void)i; return false; }
 void* __llgo2_synctest_cur_bubble(void) { return (void*)0; }
 void* __llgo2_synctest_set_bubble(void* bp) { (void)bp; return (void*)0; }
-void* __llgo2_synctest_bubble_new(void) { return (void*)0; }
-void __llgo2_synctest_bubble_free(void* bp) { (void)bp; }
-int64_t __llgo2_synctest_now(void* bp) { (void)bp; return 0; }
-void __llgo2_synctest_advance_now(void* bp, int64_t next_ns) { (void)bp; (void)next_ns; }
-void __llgo2_synctest_mark_root_done(void* bp) { (void)bp; }
-int32_t __llgo2_synctest_root_done(void* bp) { (void)bp; return 1; }
-int64_t __llgo2_synctest_total(void* bp) { (void)bp; return 0; }
-int64_t __llgo2_synctest_running(void* bp) { (void)bp; return 0; }
-void __llgo2_synctest_acquire(void* bp) { (void)bp; }
-void __llgo2_synctest_release(void* bp) { (void)bp; }
-int32_t __llgo2_synctest_wait_idle(void* bp) { (void)bp; return 0; }
-int32_t __llgo2_synctest_wait(void* bp) { (void)bp; return 0; }
-int32_t __llgo2_synctest_try_wake_waiter(void* bp) { (void)bp; return 0; }
-void __llgo2_synctest_sleep(void* bp, int64_t ns) { (void)bp; (void)ns; }
-int64_t __llgo2_synctest_next_sleep(void* bp) { (void)bp; return 0; }
-int32_t __llgo2_synctest_fire_sleeps(void* bp, int64_t now) { (void)bp; (void)now; return 0; }
+void __llgo2_synctest_active_add(int32_t delta) { (void)delta; }
+void __llgo2_fast_lock_u32(uint32_t* mu) { (void)mu; }
+void __llgo2_fast_unlock_u32(uint32_t* mu) { (void)mu; }
+void __llgo2_futex_wait_sys(uint32_t* addr, uint32_t expected) { (void)addr; (void)expected; }
+void __llgo2_futex_wake_n(uint32_t* addr, int32_t n) { (void)addr; (void)n; }
 
 // --- Freestanding weak memory / string / slice helpers (GC-aware!) ---
 

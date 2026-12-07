@@ -1776,6 +1776,7 @@ void emit_module_epilogue(llgo2_session* sess,
                           const std::vector<GlobalRootInfo>& gc_global_roots,
                           const std::string& entry_main,
                           bool entry_main_is_coro,
+                          uint8_t rt_init_flags,
                           const std::vector<std::string>& init_syms) {
     // Register every package's pointer-containing globals with the exact GC via
     // @llvm.global_ctors so stdlib globals (os.Stdout, fmt.ppFree, time.Local, ...)
@@ -1952,8 +1953,16 @@ void emit_module_epilogue(llgo2_session* sess,
         auto* i32Ty = llvm::Type::getInt32Ty(sess->ctx);
         auto* ptrTy = llvm::PointerType::getUnqual(sess->ctx);
 
-        // Emit DWARF-EH goroutine resume trampoline so runtime.Goexit() cleanly
-        // unwinds all defers and terminates only the calling goroutine (e.g. t.Skip/t.Fatal).
+        // Stage 4: Pay-for-what-you-use tiered runtime initialization.
+        const bool rt_pruned = (rt_init_flags & 1u) != 0;
+        const bool uses_alloc = !rt_pruned || (rt_init_flags & 2u) != 0;
+        const bool uses_conc = !rt_pruned || (rt_init_flags & 4u) != 0 || entry_main_is_coro;
+        const bool uses_args = !rt_pruned || (rt_init_flags & 8u) != 0;
+        const bool uses_panic = !rt_pruned || (rt_init_flags & 16u) != 0;
+        const bool need_rt_init = uses_alloc || uses_conc || uses_panic || !init_syms.empty();
+
+        // Emit DWARF-EH goroutine resume trampolines only when concurrency is reachable
+        // so single-threaded/minimal programs never pull DWARF EH + GC + coro_sched.
         bool use_dwarf_eh = !ul.is_wasm &&
             ((sess->triple.find("apple") != std::string::npos ||
               sess->triple.find("darwin") != std::string::npos ||
@@ -1962,7 +1971,7 @@ void emit_module_epilogue(llgo2_session* sess,
              (sess->triple.find("aarch64") != std::string::npos ||
               sess->triple.find("arm64") != std::string::npos ||
               sess->triple.find("x86_64") != std::string::npos));
-        if (use_dwarf_eh && !mod.getFunction("__llgo2_coro_call_resume")) {
+        if (use_dwarf_eh && uses_conc && !mod.getFunction("__llgo2_coro_call_resume")) {
             auto* trampTy = llvm::FunctionType::get(i32Ty, {ptrTy, ptrTy}, false);
             auto* trampFn = llvm::Function::Create(
                 trampTy, llvm::GlobalValue::ExternalLinkage, "__llgo2_coro_call_resume", &mod);
@@ -1984,7 +1993,7 @@ void emit_module_epilogue(llgo2_session* sess,
             tb.CreateCall(ul.getOrDeclareRuntime("__llgo2_eh_coro_handle_exit"), {exPtr});
             tb.CreateRet(llvm::ConstantInt::get(i32Ty, 0));
         }
-        if (use_dwarf_eh && !mod.getFunction("__llgo2_coro_call_resume2")) {
+        if (use_dwarf_eh && uses_conc && !mod.getFunction("__llgo2_coro_call_resume2")) {
             auto* trampTy = llvm::FunctionType::get(i32Ty, {ptrTy, ptrTy, ptrTy}, false);
             auto* trampFn = llvm::Function::Create(
                 trampTy, llvm::GlobalValue::ExternalLinkage, "__llgo2_coro_call_resume2", &mod);
@@ -2011,7 +2020,7 @@ void emit_module_epilogue(llgo2_session* sess,
         auto* mainTy = llvm::FunctionType::get(i32Ty, {i32Ty, ptrTy}, false);
         // Record the entry main package's symbol prefix so runtime.FuncForPC reports
         // "main.<fn>" even when go.mod gives the main package a non-"main" module path.
-        {
+        if (need_rt_init || uses_args) {
             std::string mainPfx;
             if (entry_main.size() > 12 && entry_main.compare(entry_main.size() - 12, 12, ".main$gspawn") == 0) {
                 mainPfx = entry_main.substr(0, entry_main.size() - 11);
@@ -2031,8 +2040,12 @@ void emit_module_epilogue(llgo2_session* sess,
         auto* cMain = llvm::Function::Create(mainTy, llvm::Function::ExternalLinkage, "main", &mod);
         auto* entryBB = llvm::BasicBlock::Create(sess->ctx, "entry", cMain);
         llvm::IRBuilder<> mb(entryBB);
-        mb.CreateCall(ul.getOrDeclareRuntime("__llgo2_rt_init"));
-        mb.CreateCall(ul.getOrDeclareRuntime("__llgo2_rt_init_args"), {cMain->getArg(0), cMain->getArg(1)});
+        if (need_rt_init) {
+            mb.CreateCall(ul.getOrDeclareRuntime("__llgo2_rt_init"));
+        }
+        if (uses_args) {
+            mb.CreateCall(ul.getOrDeclareRuntime("__llgo2_rt_init_args"), {cMain->getArg(0), cMain->getArg(1)});
+        }
         llvm::Function* goMain = nullptr;
         if (auto it = ul.funcs_by_sym.find(entry_main); it != ul.funcs_by_sym.end()) {
             goMain = it->second;
@@ -2041,50 +2054,56 @@ void emit_module_epilogue(llgo2_session* sess,
                 llvm::FunctionType::get(voidTy, false),
                 llvm::Function::ExternalLinkage, entry_main, &mod);
         }
-        auto* rtMainTy = llvm::FunctionType::get(voidTy, false);
-        auto* rtMainFn = llvm::Function::Create(rtMainTy, llvm::GlobalValue::ExternalLinkage, "runtime.main", &mod);
-        rtMainFn->addFnAttr(llvm::Attribute::NoInline);
-        rtMainFn->addFnAttr("frame-pointer", "all");
-        {
-            auto* rmb = llvm::BasicBlock::Create(sess->ctx, "entry", rtMainFn);
-            llvm::IRBuilder<> rb(rmb);
-            for (const auto& isym : init_syms) {
-                llvm::Function* initFn = nullptr;
-                if (auto it = ul.funcs_by_sym.find(isym); it != ul.funcs_by_sym.end()) {
-                    initFn = it->second;
-                } else {
-                    initFn = llvm::Function::Create(
-                        llvm::FunctionType::get(voidTy, false),
-                        llvm::Function::ExternalLinkage, isym, &mod);
-                    ul.funcs_by_sym[isym] = initFn;
+        if (!need_rt_init && !uses_args && !entry_main_is_coro && init_syms.empty()) {
+            // Minimal zero-runtime binary (e.g. println("hello")): invoke goMain directly.
+            mb.CreateCall(goMain);
+            mb.CreateRet(llvm::ConstantInt::get(i32Ty, 0));
+        } else {
+            auto* rtMainTy = llvm::FunctionType::get(voidTy, false);
+            auto* rtMainFn = llvm::Function::Create(rtMainTy, llvm::GlobalValue::ExternalLinkage, "runtime.main", &mod);
+            rtMainFn->addFnAttr(llvm::Attribute::NoInline);
+            rtMainFn->addFnAttr("frame-pointer", "all");
+            {
+                auto* rmb = llvm::BasicBlock::Create(sess->ctx, "entry", rtMainFn);
+                llvm::IRBuilder<> rb(rmb);
+                for (const auto& isym : init_syms) {
+                    llvm::Function* initFn = nullptr;
+                    if (auto it = ul.funcs_by_sym.find(isym); it != ul.funcs_by_sym.end()) {
+                        initFn = it->second;
+                    } else {
+                        initFn = llvm::Function::Create(
+                            llvm::FunctionType::get(voidTy, false),
+                            llvm::Function::ExternalLinkage, isym, &mod);
+                        ul.funcs_by_sym[isym] = initFn;
+                    }
+                    rb.CreateCall(initFn);
+                    if (!ul.is_wasm && !ul.is_embedded && uses_conc) {
+                        rb.CreateCall(ul.getOrDeclareRuntime("__llgo2_run_init_susp"));
+                    }
                 }
-                rb.CreateCall(initFn);
-                if (!ul.is_wasm && !ul.is_embedded) {
-                    rb.CreateCall(ul.getOrDeclareRuntime("__llgo2_run_init_susp"));
+                if (entry_main_is_coro) {
+                    rb.CreateCall(ul.getOrDeclareRuntime("__llgo2_sched_begin_main"));
                 }
+                rb.CreateCall(goMain);
+                rb.CreateRetVoid();
             }
+            auto* rtGoexitFn = llvm::Function::Create(rtMainTy, llvm::GlobalValue::ExternalLinkage, "runtime.goexit", &mod);
+            rtGoexitFn->addFnAttr(llvm::Attribute::NoInline);
+            rtGoexitFn->addFnAttr("frame-pointer", "all");
+            {
+                auto* rgb = llvm::BasicBlock::Create(sess->ctx, "entry", rtGoexitFn);
+                llvm::IRBuilder<> gb(rgb);
+                gb.CreateCall(rtMainFn);
+                gb.CreateRetVoid();
+            }
+            mb.CreateCall(rtGoexitFn);
             if (entry_main_is_coro) {
-                rb.CreateCall(ul.getOrDeclareRuntime("__llgo2_sched_begin_main"));
+                mb.CreateCall(ul.getOrDeclareRuntime("__llgo2_sched_run"));
+            } else if (!ul.is_wasm && !ul.is_embedded && uses_conc) {
+                mb.CreateCall(ul.getOrDeclareRuntime("__llgo2_rt_exit_main"));
             }
-            rb.CreateCall(goMain);
-            rb.CreateRetVoid();
+            mb.CreateRet(llvm::ConstantInt::get(i32Ty, 0));
         }
-        auto* rtGoexitFn = llvm::Function::Create(rtMainTy, llvm::GlobalValue::ExternalLinkage, "runtime.goexit", &mod);
-        rtGoexitFn->addFnAttr(llvm::Attribute::NoInline);
-        rtGoexitFn->addFnAttr("frame-pointer", "all");
-        {
-            auto* rgb = llvm::BasicBlock::Create(sess->ctx, "entry", rtGoexitFn);
-            llvm::IRBuilder<> gb(rgb);
-            gb.CreateCall(rtMainFn);
-            gb.CreateRetVoid();
-        }
-        mb.CreateCall(rtGoexitFn);
-        if (entry_main_is_coro) {
-            mb.CreateCall(ul.getOrDeclareRuntime("__llgo2_sched_run"));
-        } else if (!ul.is_wasm && !ul.is_embedded) {
-            mb.CreateCall(ul.getOrDeclareRuntime("__llgo2_rt_exit_main"));
-        }
-        mb.CreateRet(llvm::ConstantInt::get(i32Ty, 0));
     }
 
     // Hide linker-deduplicated compiler metadata globals (__llgo2_rt.*, __llgo2_gcdata.*,

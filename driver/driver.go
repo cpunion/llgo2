@@ -822,9 +822,16 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	objKeysByPath := make(map[string]string, len(pkgs))
 	cachedObjByPath := make(map[string][]string, len(pkgs))
 	var missPaths []string
+	var runtimeInitFlags uint8
+	if cachedPlan != nil {
+		runtimeInitFlags = cachedPlan.runtimeInitFlags
+	} else if reachRep != nil {
+		runtimeInitFlags = reachRep.RuntimeInitFlags()
+	}
 	var mainInitHash string
 	{
 		ih := sha256.New()
+		ih.Write([]byte{runtimeInitFlags})
 		for _, sym := range allInitSyms {
 			ih.Write([]byte(sym))
 			ih.Write([]byte{0})
@@ -1168,6 +1175,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		tPkgMIR := time.Now()
 		if isMainPkg {
 			unit.InitSyms = allInitSyms
+			unit.RuntimeInitFlags = runtimeInitFlags
 			if unit.EntryMain == "" {
 				unit.EntryMain = reader.Pkg.Path + ".main"
 			}
@@ -1361,12 +1369,13 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	// Only emit a separate entry.o if main.o did not already embed C main(argc, argv).
 	if !hasEmbeddedEntry {
 		entryUnit := &backend.Unit{
-			PkgPath:         "__llgo2_entry",
-			Target:          req.Target,
-			Types:           []hir.TypeDesc{{Kind: hir.TypeInvalid}},
-			EntryMain:       mainSym,
-			EntryMainIsCoro: mainIsCoro,
-			InitSyms:        initSyms,
+			PkgPath:          "__llgo2_entry",
+			Target:           req.Target,
+			Types:            []hir.TypeDesc{{Kind: hir.TypeInvalid}},
+			EntryMain:        mainSym,
+			EntryMainIsCoro:  mainIsCoro,
+			RuntimeInitFlags: runtimeInitFlags,
+			InitSyms:         initSyms,
 		}
 		entryRes, err := req.Backend.CompileUnit(entryUnit, backend.Options{OptLevel: req.Opts.OptLevel, EmitObject: true})
 		if err != nil {

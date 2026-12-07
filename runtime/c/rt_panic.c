@@ -12,12 +12,8 @@ static bool llgo2_is_c_bottom_frame_name(const char* s) {
     if (!s || !s[0]) return false;
     if (strcmp(s, "__llgo2_coro_call_resume") == 0 || strcmp(s, "___llgo2_coro_call_resume") == 0) return true;
     if (s[0] == '_') s++;
-    return strcmp(s, "worker_exec_coro") == 0 ||
-           strcmp(s, "bg_worker_entry") == 0 ||
-           strcmp(s, "sched_worker_loop") == 0 ||
-           strcmp(s, "sched_pthread_entry") == 0 ||
-           strcmp(s, "llgo2_g_start_trampoline") == 0 ||
-           strcmp(s, "llgo2_m_schedule_loop") == 0 ||
+    return strcmp(s, "llgo2_m_schedule_loop") == 0 ||
+           strcmp(s, "llgo2_run_coro_chain") == 0 ||
            strcmp(s, "pthread_start") == 0 ||
            strcmp(s, "_pthread_start") == 0 ||
            strcmp(s, "thread_start") == 0 ||
@@ -309,15 +305,20 @@ static void llgo2_eh_cleanup(_Unwind_Reason_Code reason, struct _Unwind_Exceptio
 
 static bool llgo2_is_panic_helper_pc(uintptr_t raw_pc) {
     if (!raw_pc) return true;
+    // Every Go function (including the panicking call site) is in pclntab;
+    // C runtime panic/signal helpers (__llgo2_panic*, llgo2_sigsegv_*) are not.
+    if (__llgo2_pcln_contains_pc(raw_pc)) return false;
     char nbuf[128];
     uintptr_t ent = 0;
     int64_t nl = __llgo2_dladdr_name(raw_pc - 1u, nbuf, (int64_t)sizeof(nbuf), &ent);
-    if (nl <= 0) return false;
+    if (nl <= 0) return true;
     const char* s = nbuf;
     if (strncmp(s, "__llgo2_", 8) == 0 || strncmp(s, "___llgo2_", 9) == 0) return true;
     if (strncmp(s, "llgo2_", 6) == 0 || strncmp(s, "_llgo2_", 7) == 0) return true;
     if (strncmp(s, "panic_throw_", 12) == 0 || strncmp(s, "_panic_throw_", 13) == 0) return true;
-    return false;
+    // With -fvisibility=hidden, dladdr maps hidden C panic/signal helpers onto
+    // the nearest preceding exported Go symbol; trust pclntab when populated.
+    return __llgo2_pcln_has_entries();
 }
 
 __attribute__((noinline))
@@ -535,10 +536,7 @@ _Unwind_Reason_Code __llgo2_eh_personality(
     return _URC_CONTINUE_UNWIND;
 }
 
-extern void __llgo2_coro_unwind_sync_below(void* fp);
-
 void __llgo2_eh_enter_lpad(void* raw_slot, void* raw_ue, void* defer_fp) {
-    __llgo2_coro_unwind_sync_below(defer_fp);
     llgo2_eh_catch_slot* s = (llgo2_eh_catch_slot*)raw_slot;
     llgo2_eh_exception* ex = (llgo2_eh_exception*)raw_ue;
     if (!s) return;

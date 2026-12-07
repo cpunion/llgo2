@@ -93,6 +93,15 @@ func rtMutexTryLock(state *int64) bool
 //go:linkname rtMutexUnlock C.__llgo2_mutex_unlock
 func rtMutexUnlock(state *int64)
 
+//go:linkname rtAtomicLoadAcq32 internal/runtime/atomic.LoadAcq
+func rtAtomicLoadAcq32(ptr *uint32) uint32
+
+//go:linkname rtAtomicStoreRel32 internal/runtime/atomic.StoreRel
+func rtAtomicStoreRel32(ptr *uint32, val uint32)
+
+//go:linkname rtAtomicAdd32 internal/runtime/atomic.Xadd
+func rtAtomicAdd32(ptr *uint32, delta int32) uint32
+
 //go:linkname rtAtomicLoad64 internal/runtime/atomic.Load64
 func rtAtomicLoad64(p *int64) int64
 
@@ -451,50 +460,17 @@ func rtSynctestCurBubble() unsafe.Pointer
 //go:linkname rtSynctestSetBubble C.__llgo2_synctest_set_bubble
 func rtSynctestSetBubble(b unsafe.Pointer) unsafe.Pointer
 
-//go:linkname rtSynctestBubbleNew C.__llgo2_synctest_bubble_new
-func rtSynctestBubbleNew() unsafe.Pointer
+//go:linkname rtSynctestActiveAdd C.__llgo2_synctest_active_add
+func rtSynctestActiveAdd(delta int32)
 
-//go:linkname rtSynctestBubbleFree C.__llgo2_synctest_bubble_free
-func rtSynctestBubbleFree(b unsafe.Pointer)
+//go:linkname rtFastLockU32 C.__llgo2_fast_lock_u32
+func rtFastLockU32(mu *uint32)
 
-//go:linkname rtSynctestNow C.__llgo2_synctest_now
-func rtSynctestNow(b unsafe.Pointer) int64
+//go:linkname rtFastUnlockU32 C.__llgo2_fast_unlock_u32
+func rtFastUnlockU32(mu *uint32)
 
-//go:linkname rtSynctestAdvanceNow C.__llgo2_synctest_advance_now
-func rtSynctestAdvanceNow(b unsafe.Pointer, nextNs int64)
+//go:linkname rtFutexWaitSys C.__llgo2_futex_wait_sys
+func rtFutexWaitSys(addr *uint32, expected uint32)
 
-//go:linkname rtSynctestMarkRootDone C.__llgo2_synctest_mark_root_done
-func rtSynctestMarkRootDone(b unsafe.Pointer)
-
-//go:linkname rtSynctestRootDone C.__llgo2_synctest_root_done
-func rtSynctestRootDone(b unsafe.Pointer) int32
-
-//go:linkname rtSynctestTotal C.__llgo2_synctest_total
-func rtSynctestTotal(b unsafe.Pointer) int64
-
-//go:linkname rtSynctestRunning C.__llgo2_synctest_running
-func rtSynctestRunning(b unsafe.Pointer) int64
-
-//go:linkname rtSynctestAcquire C.__llgo2_synctest_acquire
-func rtSynctestAcquire(b unsafe.Pointer)
-
-//go:linkname rtSynctestRelease C.__llgo2_synctest_release
-func rtSynctestRelease(b unsafe.Pointer)
-
-//go:linkname rtSynctestWaitIdle C.__llgo2_synctest_wait_idle
-func rtSynctestWaitIdle(b unsafe.Pointer) int32
-
-//go:linkname rtSynctestWait C.__llgo2_synctest_wait
-func rtSynctestWait(b unsafe.Pointer) int32
-
-//go:linkname rtSynctestTryWakeWaiter C.__llgo2_synctest_try_wake_waiter
-func rtSynctestTryWakeWaiter(b unsafe.Pointer) int32
-
-//go:linkname rtSynctestSleep C.__llgo2_synctest_sleep
-func rtSynctestSleep(b unsafe.Pointer, ns int64)
-
-//go:linkname rtSynctestNextSleep C.__llgo2_synctest_next_sleep
-func rtSynctestNextSleep(b unsafe.Pointer) int64
-
-//go:linkname rtSynctestFireSleeps C.__llgo2_synctest_fire_sleeps
-func rtSynctestFireSleeps(b unsafe.Pointer, now int64) int32
+//go:linkname rtFutexWakeN C.__llgo2_futex_wake_n
+func rtFutexWakeN(addr *uint32, n int32)

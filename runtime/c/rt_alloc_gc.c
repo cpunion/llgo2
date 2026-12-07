@@ -408,7 +408,6 @@ static _Atomic uint64_t  g_gc_pause_total_ns = 0;
 static _Atomic uint64_t  g_gc_pause_max_ns = 0;
 static _Atomic uint64_t  g_gc_pause_last_ns = 0;
 static uint64_t          g_gc_pause_ring[256];
-static uint32_t          g_gc_pause_ring_idx = 0;
 
 void __llgo2_gc_collect(void);
 static void gc_trigger_auto_gc(void);
@@ -2862,6 +2861,7 @@ void __llgo2_call_finalizer(void* fv, uintptr_t arg0, uintptr_t arg1, int64_t re
     } else if (ret_size > 0) {
         memset(stack_ret, 0, (size_t)ret_size);
     }
+    __llgo2_coro_nosuspend_enter();
 #if defined(__aarch64__) || defined(__arm64__)
     register void*     r_fv   __asm__("x20") = fv;
     register uintptr_t r_a0   __asm__("x0")  = arg0;
@@ -2890,6 +2890,7 @@ void __llgo2_call_finalizer(void* fv, uintptr_t arg0, uintptr_t arg1, int64_t re
     (void)arg1;
     llgo2_call_fv1(fv, (void*)arg0);
 #endif
+    __llgo2_coro_nosuspend_exit();
     if (heap_ret) free(ret_buf);
 }
 
@@ -2949,8 +2950,8 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_stw_enter(gc_stw_state*
         uint64_t now_ns = 0;
 
         for (int32_t i = 0; i < m_hi; i++) {
-            llgo2_m_state* m = &__llgo2_m_states[i];
-            if (m == self_m) continue;
+            llgo2_m_state* m = llgo2_m_state_at(i);
+            if (!m || m == self_m) continue;
             if (atomic_load_explicit(&m->in_use, memory_order_acquire) == 0u) continue;
             if (atomic_load_explicit(&m->gc_idle, memory_order_seq_cst) != 0u) continue;
             if (atomic_load_explicit(&m->in_c_since, memory_order_acquire) != 0u) {
@@ -2998,8 +2999,8 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_stw_enter(gc_stw_state*
                                   (atomic_load_explicit(&g_mprof_ht_mu.state, memory_order_acquire) == 0u) &&
                                   (atomic_load_explicit(&g_gc_work_mu.state, memory_order_acquire) == 0u);
                 for (int32_t i = 0; still_safe && i < m_hi2; i++) {
-                    llgo2_m_state* m = &__llgo2_m_states[i];
-                    if (m == self_m) continue;
+                    llgo2_m_state* m = llgo2_m_state_at(i);
+                    if (!m || m == self_m) continue;
                     if (atomic_load_explicit(&m->in_use, memory_order_acquire) == 0u) continue;
                     if (atomic_load_explicit(&m->gc_idle, memory_order_seq_cst) != 0u) continue;
                     if (c_is_marked[i] && c_mark_time[i] != 0u &&
@@ -3032,7 +3033,8 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_stw_enter(gc_stw_state*
 static LLGO2_COLD_SIZE __attribute__((noinline)) uint64_t gc_stw_leave_keep_hard_lock(gc_stw_state* st, bool rebuild_fin_ht) {
     extern void __llgo2_coro_pool_unlock(void);
     for (int32_t k = 0; k < st->n_c_marked; k++) {
-        atomic_fetch_and_explicit(&__llgo2_m_states[st->c_marked[k]].detached, ~LLGO2_DETACH_GC_STW, memory_order_release);
+        llgo2_m_state* m = llgo2_m_state_at(st->c_marked[k]);
+        if (m) atomic_fetch_and_explicit(&m->detached, ~LLGO2_DETACH_GC_STW, memory_order_release);
     }
     atomic_store_explicit(&__llgo2_preempt_flag, 0, memory_order_relaxed);
     atomic_store_explicit(&g_gc_stw_active, 0u, memory_order_release);
@@ -3060,8 +3062,8 @@ static __attribute__((noinline)) void gc_scan_all_roots_stw(gc_mark_ctx* mc, boo
     int32_t m_hi = atomic_load_explicit(&g_m_states_hi, memory_order_acquire);
     if (m_hi > LLGO2_MAX_M_STATES) m_hi = LLGO2_MAX_M_STATES;
     for (int32_t i = 0; i < m_hi; i++) {
-        llgo2_m_state* m = &__llgo2_m_states[i];
-        if (atomic_load_explicit(&m->in_use, memory_order_acquire) == 0u) continue;
+        llgo2_m_state* m = llgo2_m_state_at(i);
+        if (!m || atomic_load_explicit(&m->in_use, memory_order_acquire) == 0u) continue;
         if (m->gc_frame_slot != NULL) {
             llgo2_gc_frame* top = *m->gc_frame_slot;
             if (top != NULL) gc_scan_shadow_frames(mc, top);
@@ -3099,21 +3101,6 @@ static __attribute__((noinline)) void gc_scan_all_roots_stw(gc_mark_ctx* mc, boo
                              (void (*)(void*, void*))gc_scan_eh_catch_chain);
     extern void __llgo2_coro_defers_gc_mark(void* wl_ptr, void (*mark_fn)(void*, void*));
     __llgo2_coro_defers_gc_mark(mc, (void (*)(void*, void*))gc_mark_ptr);
-
-    // 3. Buffered channel elements containing pointers.
-    for (llgo2_chan* ch = g_all_chans; ch != NULL; ch = ch->all_next) {
-        if (ch->elem_has_ptr && ch->buf && ch->count > 0) {
-            for (int64_t k = 0; k < ch->count; k++) {
-                int64_t idx = (ch->head + k) % ch->cap;
-                uint8_t* slotp = ch->buf + (size_t)(idx * ch->elem_size);
-                for (int64_t off = 0; off + (int64_t)sizeof(void*) <= ch->elem_size; off += (int64_t)sizeof(void*)) {
-                    void* child = NULL;
-                    memcpy(&child, slotp + off, sizeof(void*));
-                    if (child) gc_mark_ptr(mc, child);
-                }
-            }
-        }
-    }
 
     // 3b. Registered finalizer/cleanup closures (NOT the watched objects) + in-flight ready finalizers.
     for (int64_t i = 0; i < g_fin_len; i++) {
@@ -3611,15 +3598,6 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
             }
         }
         pthread_mutex_unlock(&g_cleanup_mu);
-        __llgo2_exitsyscall();
-    }
-    if (caller_is_mutator && g_multi_core && g_gomaxprocs <= 1 && g_rq_head != NULL) {
-        void* snap = (void*)g_rq_head;
-        __llgo2_entersyscall();
-        for (int tries = 0; tries < 20 && (void*)g_rq_head == snap; tries++) {
-            sched_yield();
-            if ((void*)g_rq_head == snap) usleep(50);
-        }
         __llgo2_exitsyscall();
     }
 #endif

@@ -29,11 +29,12 @@ func Encode(unit *backend.Unit) []byte {
 	writeU32(&w, uint32(unit.Target.PointerSize))
 	writeU32(&w, uint32(unit.Target.GoWordSize))
 	writeStr(&w, unit.EntryMain)
+	var entryFlags byte
 	if unit.EntryMainIsCoro {
-		w.WriteByte(1)
-	} else {
-		w.WriteByte(0)
+		entryFlags |= 1
 	}
+	entryFlags |= (unit.RuntimeInitFlags & 0x1F) << 1
+	w.WriteByte(entryFlags)
 	writeU32(&w, uint32(len(unit.InitSyms)))
 	for _, s := range unit.InitSyms {
 		writeStr(&w, s)

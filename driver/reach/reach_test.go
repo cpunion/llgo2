@@ -219,3 +219,53 @@ func main() { _ = sub.GetShared() }
 		t.Fatalf("expected heavy to stay pruned when only sub.Shared is read")
 	}
 }
+
+func TestRuntimeInitFeaturePruning(t *testing.T) {
+	// 1. Pure println("hello"): needs none of alloc/concurrency/args/panic.
+	rHello, _ := buildTestHIR(t, "hello", `package main
+func main() { println("hello") }
+`, memImp{}, map[string]*hir.Package{})
+	repHello := Analyze("hello", map[string]*hir.Reader{"hello": rHello}, nil)
+	if repHello.UsesAlloc || repHello.UsesConcurrency || repHello.UsesArgs || repHello.UsesPanic {
+		t.Fatalf("minimal hello should not require runtime init features, got alloc=%v conc=%v args=%v panic=%v",
+			repHello.UsesAlloc, repHello.UsesConcurrency, repHello.UsesArgs, repHello.UsesPanic)
+	}
+
+	// 2. Heap allocation only: needs alloc, not concurrency.
+	rAlloc, _ := buildTestHIR(t, "allocapp", `package main
+func main() {
+	s := make([]int, 8)
+	s[0] = 42
+	println(s[0])
+}
+`, memImp{}, map[string]*hir.Package{})
+	repAlloc := Analyze("allocapp", map[string]*hir.Reader{"allocapp": rAlloc}, nil)
+	if !repAlloc.UsesAlloc {
+		t.Fatalf("expected allocapp to set UsesAlloc")
+	}
+	if repAlloc.UsesConcurrency {
+		t.Fatalf("expected allocapp not to set UsesConcurrency")
+	}
+
+	// 3. Goroutine / channel: sets UsesConcurrency.
+	rConc, _ := buildTestHIR(t, "concapp", `package main
+func main() {
+	ch := make(chan int, 1)
+	go func() { ch <- 1 }()
+	println(<-ch)
+}
+`, memImp{}, map[string]*hir.Package{})
+	repConc := Analyze("concapp", map[string]*hir.Reader{"concapp": rConc}, nil)
+	if !repConc.UsesConcurrency {
+		t.Fatalf("expected concapp to set UsesConcurrency")
+	}
+
+	// 4. Explicit panic: sets UsesPanic.
+	rPanic, _ := buildTestHIR(t, "panicapp", `package main
+func main() { panic("boom") }
+`, memImp{}, map[string]*hir.Package{})
+	repPanic := Analyze("panicapp", map[string]*hir.Reader{"panicapp": rPanic}, nil)
+	if !repPanic.UsesPanic {
+		t.Fatalf("expected panicapp to set UsesPanic")
+	}
+}

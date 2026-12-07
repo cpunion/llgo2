@@ -72,22 +72,33 @@ type TypeGCInfo struct {
 	Bitmap  uint64
 }
 
+// RuntimeInitFlags bitmask (Stage 4 pay-for-what-you-use tiered runtime init).
+// When RuntimeInitPruned is 0 (default zero value), all runtime init hooks are emitted.
+const (
+	RuntimeInitPruned      uint8 = 1 << 0
+	RuntimeUsesAlloc       uint8 = 1 << 1
+	RuntimeUsesConcurrency uint8 = 1 << 2
+	RuntimeUsesArgs        uint8 = 1 << 3
+	RuntimeUsesPanic       uint8 = 1 << 4
+)
+
 // Unit is one self-contained compilation unit lowered to Low-MIR and handed to
 // a Backend in a single batch call.
 type Unit struct {
-	PkgPath         string
-	Target          *target.Spec
-	Types           []hir.TypeDesc
-	Strings         []string     // Package string table (indexed by hir.StrID) for RTTI names/tags
-	Files           []string     // Deduplicated source/directive filenames (1-based index in Line>>20)
-	TypeGC          []TypeGCInfo // Parallel to Types: exact ptrdata + 64-word bitmap
-	Globals         []GlobalDecl
-	Decls           []FuncDecl
-	VTables         []VTableDecl
-	Funcs           []*mir.Func
-	EntryMain       string   // Non-empty when this unit synthesizes C main()
-	EntryMainIsCoro bool     // True when EntryMain is a $spawn symbol driven by __llgo2_sched_run()
-	InitSyms        []string // Ordered package init() symbols invoked before EntryMain
+	PkgPath          string
+	Target           *target.Spec
+	Types            []hir.TypeDesc
+	Strings          []string     // Package string table (indexed by hir.StrID) for RTTI names/tags
+	Files            []string     // Deduplicated source/directive filenames (1-based index in Line>>20)
+	TypeGC           []TypeGCInfo // Parallel to Types: exact ptrdata + 64-word bitmap
+	Globals          []GlobalDecl
+	Decls            []FuncDecl
+	VTables          []VTableDecl
+	Funcs            []*mir.Func
+	EntryMain        string   // Non-empty when this unit synthesizes C main()
+	EntryMainIsCoro  bool     // True when EntryMain is a $spawn symbol driven by __llgo2_sched_run()
+	RuntimeInitFlags uint8    // Tiered runtime init bitmask (RuntimeInitPruned | RuntimeUses*)
+	InitSyms         []string // Ordered package init() symbols invoked before EntryMain
 }
 
 // Options controls code generation and output formats.

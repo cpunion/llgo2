@@ -83,7 +83,7 @@ typedef struct {
     uintptr_t pcs[LLGO2_PPROF_MAX_FRAMES];
 } llgo2_pprof_sample;
 
-static llgo2_pprof_sample g_pprof_ring[LLGO2_PPROF_RING_CAP];
+static llgo2_pprof_sample* g_pprof_ring = NULL;
 static _Atomic uint32_t g_pprof_head = 0;
 static _Atomic uint32_t g_pprof_tail = 0;
 static _Atomic int32_t g_pprof_active = 0;
@@ -126,7 +126,7 @@ static void llgo2_sigprof_handler(int sig, siginfo_t* info, void* uctx) {
 #else
     (void)uctx;
 #endif
-    if (pc == 0) return;
+    if (pc == 0 || !g_pprof_ring) return;
     uint32_t tail = atomic_load_explicit(&g_pprof_tail, memory_order_relaxed);
     uint32_t head = atomic_load_explicit(&g_pprof_head, memory_order_acquire);
     if ((tail - head) >= LLGO2_PPROF_RING_CAP - 1) return;
@@ -158,6 +158,10 @@ void __llgo2_pprof_set_cpu_rate(int64_t hz) {
 #if LLGO2_HAS_PTHREAD && (defined(__APPLE__) || defined(__linux__))
     if (hz > 0) {
         if (hz > 1000) hz = 1000;
+        if (!g_pprof_ring) {
+            g_pprof_ring = (llgo2_pprof_sample*)calloc(LLGO2_PPROF_RING_CAP, sizeof(llgo2_pprof_sample));
+            if (!g_pprof_ring) return;
+        }
         atomic_store_explicit(&g_pprof_active, 0, memory_order_release);
         atomic_store_explicit(&g_pprof_head, 0, memory_order_release);
         atomic_store_explicit(&g_pprof_tail, 0, memory_order_release);
@@ -212,7 +216,7 @@ int64_t __llgo2_pprof_read_cpu(uint64_t* out_data, int64_t cap, int64_t* out_nre
     }
     uint32_t head = atomic_load_explicit(&g_pprof_head, memory_order_relaxed);
     uint32_t tail = atomic_load_explicit(&g_pprof_tail, memory_order_acquire);
-    while (head != tail) {
+    while (g_pprof_ring && head != tail) {
         llgo2_pprof_sample* s = &g_pprof_ring[head & (LLGO2_PPROF_RING_CAP - 1)];
         uint32_t d = s->depth;
         if (d > LLGO2_PPROF_MAX_FRAMES) d = LLGO2_PPROF_MAX_FRAMES;

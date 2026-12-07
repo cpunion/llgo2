@@ -42,9 +42,8 @@ func IsLeafSuspendSym(sym string) bool {
 		"runtime.semacquire", "__llgo2_semacquire", "__llgo2_sema_acquire", "__llgo2_sema_acquire_ex", "__llgo2_sema_acquire_durable",
 		"sync.runtime_notifyListWait", "runtime.syncNotifyListWait", "__llgo2_notify_wait",
 		"internal/synctest.Wait", "testing/synctest.Wait",
-		"__llgo2_synctest_wait", "__llgo2_synctest_wait_idle", "__llgo2_synctest_sleep",
 		"__llgo2_selectgo", "__llgo2_chan_send_blocking", "__llgo2_chan_recv_blocking",
-		"__llgo2_coro_select_park",
+		"__llgo2_coro_select_park_blocking",
 		"reflect.rselect", "reflect.chanrecv", "reflect.chansend",
 		"reflect.Value.Recv", "reflect.Value.Send", "reflect.Select":
 		return true
@@ -2273,7 +2272,7 @@ func lowerSingleBodyNativeCoro(
 						newArgs = append(newArgs, curMem)
 					}
 					if ov.Op == mir.OpCoroSuspend {
-						curMem = bf.Emit(curBlk, mir.OpForeignCall, 0, 0, "__llgo2_coro_select_park", mir.FlagNonBlocking, ov.Line, curMem)
+						curMem = bf.Emit(curBlk, mir.OpForeignCall, 0, 0, "__llgo2_coro_select_park_blocking", mir.FlagNonBlocking, ov.Line, curMem)
 					} else {
 						fastRes = bf.Emit(curBlk, ov.Op, ov.Type, ov.AuxInt, ov.AuxSym, ov.Flags, ov.Line, newArgs...)
 						if ov.Op.ProducesMem() {

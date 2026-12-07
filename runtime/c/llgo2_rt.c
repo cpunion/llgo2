@@ -4,12 +4,12 @@
 #define LLGO2_RT_SINGLE_TU 1
 #include "rt_core.h"
 #include "rt_core.c"
+#include "rt_println.c"
 #include "rt_str_slice.c"
 #include "rt_mprof.c"
 #include "rt_alloc_gc.c"
 #include "rt_coro_sched.c"
 #include "rt_chan.c"
-#include "rt_synctest.c"
 #include "rt_iface.c"
 #include "rt_panic.c"
 #include "rt_panic_sjlj.c"

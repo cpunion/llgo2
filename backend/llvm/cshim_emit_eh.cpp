@@ -202,14 +202,21 @@ void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
                     llvals[vid] = llvm::ConstantPointerNull::get(ptrTy);
                 }
             } else if (wv.aux_int == 6) {
-                // Mask eh_catch_slot->defer_fp = (void*)1 while executing an inlined user
-                // defer closure body in defer.unwind so callee helpers cannot falsely recover.
+                // Tag eh_catch_slot->defer_fp = (frameaddress(0) | 1) while executing an inlined
+                // user defer closure body in defer.unwind: bit 0 prevents nested callees from
+                // matching parent_fp == defer_fp for recover(), while preserving the exact frame
+                // pointer for runtime.Callers/Caller panic stack splicing.
                 auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
                 auto* catchArrTy = llvm::ArrayType::get(i64Ty, 4);
                 llvm::Value* fpSlotPtr = builder.CreateInBoundsGEP(
                     catchArrTy, eh_catch_slot,
                     {llvm::ConstantInt::get(i64Ty, 0), llvm::ConstantInt::get(i64Ty, 3)});
-                builder.CreateStore(llvm::ConstantInt::get(i64Ty, 1), fpSlotPtr);
+                llvm::Function* faFn = llvm::Intrinsic::getOrInsertDeclaration(
+                    &mod, llvm::Intrinsic::frameaddress, {ptrTy});
+                llvm::Value* fpVal = builder.CreateCall(faFn, {builder.getInt32(0)});
+                llvm::Value* taggedFp = builder.CreateOr(
+                    builder.CreatePtrToInt(fpVal, i64Ty), llvm::ConstantInt::get(i64Ty, 1));
+                builder.CreateStore(taggedFp, fpSlotPtr);
             } else if (wv.aux_int == 7) {
                 // Restore eh_catch_slot->defer_fp = frameaddress(0) after inlined defer body.
                 auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);

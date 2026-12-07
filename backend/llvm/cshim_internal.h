@@ -549,6 +549,7 @@ void emit_module_epilogue(llgo2_session* sess,
                           const std::vector<GlobalRootInfo>& gc_global_roots,
                           const std::string& entry_main,
                           bool entry_main_is_coro,
+                          uint8_t rt_init_flags,
                           const std::vector<std::string>& init_syms);
 
 // Shared utility helpers for MIR-to-LLVM emission modules.

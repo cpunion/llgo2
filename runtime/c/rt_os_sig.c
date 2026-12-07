@@ -92,52 +92,6 @@ int64_t __llgo2_nanotime(void) {
 #endif
 }
 
-LLGO2_RT_DEF bool sema_try_help_coro(void) {
-    SCHED_LOCK();
-    llgo2_coro* c = rq_pop_locked();
-    if (!c) {
-        SCHED_UNLOCK();
-        return false;
-    }
-    c->running = 1;
-    c->pending_wake = 0;
-    g_busy_workers++;
-    if (__llgo2_tls_m_state) {
-        atomic_fetch_add_explicit(&__llgo2_tls_m_state->busy_depth, 1, memory_order_release);
-    }
-    SCHED_UNLOCK();
-
-    llgo2_coro* saved = tls_cur_coro;
-    llgo2_synctest_bubble* saved_b = tls_cur_bubble;
-    tls_cur_bubble = c->bubble;
-    tls_cur_coro = c;
-    int32_t status = c->resume(c->frame);
-    tls_cur_coro = saved;
-    tls_cur_bubble = saved_b;
-
-    SCHED_LOCK();
-    c->running = 0;
-    if (__llgo2_tls_m_state) {
-        atomic_fetch_sub_explicit(&__llgo2_tls_m_state->busy_depth, 1, memory_order_release);
-    }
-    g_busy_workers--;
-    if (status == 0) {
-        c->done = 1;
-        coro_unlink_and_free_locked(c);
-        if (g_total_coros == 0) {
-            g_sched_done = true;
-            SCHED_BCAST();
-        }
-    } else if (c->pending_wake) {
-        c->pending_wake = 0;
-        rq_push_locked(c);
-    }
-    SCHED_UNLOCK();
-    return true;
-}
-
-static __thread int32_t tls_gosched_depth = 0;
-
 static int32_t gosched_leaf_resume(void* leaf_frame, void* ret_out) {
     (void)leaf_frame; (void)ret_out;
     return 0;
@@ -158,34 +112,12 @@ int32_t __llgo2_gosched(void) {
         return 0;
     }
 #endif
-    __llgo2_tls_lq_flush();
 #if LLGO2_HAS_PTHREAD
-    if (!g_multi_core && !atomic_load_explicit(&g_bg_workers_started, memory_order_acquire)) {
-        if (g_rq_head != NULL) {
-            __llgo2_sched_ensure_bg();
-        }
-    }
-    if (g_multi_core || atomic_load_explicit(&g_bg_workers_started, memory_order_acquire)) {
-        void* snap = (void*)g_rq_head;
-        __llgo2_entersyscall();
-        if (g_gomaxprocs <= 1 && snap != NULL) {
-            for (int tries = 0; tries < 20 && (void*)g_rq_head == snap; tries++) {
-                sched_yield();
-                if ((void*)g_rq_head == snap) usleep(50);
-            }
-        } else {
-            sched_yield();
-        }
-        __llgo2_exitsyscall();
-        return 0;
-    }
-    return 0;
+    __llgo2_entersyscall();
+    sched_yield();
+    __llgo2_exitsyscall();
 #endif
-    if (tls_gosched_depth >= 8) return 0;
-    tls_gosched_depth++;
-    bool ran = sema_try_help_coro();
-    tls_gosched_depth--;
-    return ran ? 1 : 0;
+    return 0;
 }
 
 typedef struct __attribute__((aligned(64))) {
@@ -248,9 +180,8 @@ void __llgo2_procyield(int32_t cycles) {
 
 bool __llgo2_can_spin(int64_t i) {
     if (i >= 4 || g_gomaxprocs <= 1) return false;
-    int64_t active = atomic_load_explicit(&g_busy_workers, memory_order_relaxed) -
-                     atomic_load_explicit(&g_detached_m_count, memory_order_relaxed);
-    return active <= g_gomaxprocs;
+    return (atomic_load_explicit(&g_idle_p_count, memory_order_relaxed) +
+            atomic_load_explicit(&g_spinning_m_count, memory_order_relaxed)) < (g_gomaxprocs - 1);
 }
 
 static void llgo2_sema_acquire_impl(uint32_t* addr, bool lifo, bool lazy_detach) {
@@ -353,9 +284,6 @@ static void llgo2_sema_acquire_impl(uint32_t* addr, bool lifo, bool lazy_detach)
         uint32_t expected = 0u;
         if (atomic_compare_exchange_strong_explicit(&w.wake_word, &expected, 2u,
                 memory_order_acq_rel, memory_order_acquire)) {
-            extern void __llgo2_tls_lq_flush(void);
-            __llgo2_tls_lq_flush();
-
             llgo2_m_state* my_m = __llgo2_cur_m();
             if (my_m) {
                 if (!my_m->gc_stack_hi) my_m->gc_stack_hi = llgo2_current_stack_top();
@@ -369,7 +297,7 @@ static void llgo2_sema_acquire_impl(uint32_t* addr, bool lifo, bool lazy_detach)
             // & starvation-mode storms), while sysmon still detaches any thread
             // continuously blocked for >= 5ms with queued g_rq work (deadlock-free).
             bool use_lazy = lazy_detach && my_m != NULL &&
-                            atomic_load_explicit(&my_m->busy_depth, memory_order_relaxed) > 0 &&
+                            atomic_load_explicit(&my_m->cur_p, memory_order_relaxed) != NULL &&
                             g_gomaxprocs > 1;
             if (use_lazy) {
                 llgo2_m_enter_gc_idle(my_m);
@@ -800,21 +728,26 @@ int64_t __llgo2_executable_path(char* buf, int64_t cap);
 // if package `os` is NOT linked, this weak symbol resolves cleanly with zero
 // undefined-symbol errors.
 #if defined(__APPLE__)
-__attribute__((weak)) llgo2_string llgo2_os_executable_path __asm__("_os.executablePath") = { NULL, 0 };
+__attribute__((weak, visibility("default"))) llgo2_string llgo2_os_executable_path __asm__("_os.executablePath") = { NULL, 0 };
 #else
-__attribute__((weak)) llgo2_string llgo2_os_executable_path __asm__("os.executablePath") = { NULL, 0 };
+__attribute__((weak, visibility("default"))) llgo2_string llgo2_os_executable_path __asm__("os.executablePath") = { NULL, 0 };
 #endif
-static char g_llgo2_exec_path_buf[4096];
 
 LLGO2_RT_DEF uint8_t g_sigpipe_inherited_ign = 0;
 
 void __llgo2_rt_init_args(int32_t argc, char** argv) {
     g_argc = argc;
     g_argv = argv;
-    int64_t ep_len = __llgo2_executable_path(g_llgo2_exec_path_buf, (int64_t)sizeof(g_llgo2_exec_path_buf));
+    char tmp_exec[4096];
+    int64_t ep_len = __llgo2_executable_path(tmp_exec, (int64_t)sizeof(tmp_exec));
     if (ep_len > 0) {
-        llgo2_os_executable_path.data = g_llgo2_exec_path_buf;
-        llgo2_os_executable_path.len = ep_len;
+        char* copy = (char*)malloc((size_t)ep_len + 1);
+        if (copy) {
+            memcpy(copy, tmp_exec, (size_t)ep_len);
+            copy[ep_len] = '\0';
+            llgo2_os_executable_path.data = copy;
+            llgo2_os_executable_path.len = ep_len;
+        }
     }
 #if LLGO2_HAS_PTHREAD && (defined(__APPLE__) || defined(__linux__))
     {

@@ -22,12 +22,34 @@ type Report struct {
 	PrunedInitStmts        map[string]map[int]bool         // pkgPath -> top-level pkg.init stmt indices pruned as dead
 	UsesReflect            bool                            // true if reflect/reflectlite is reachable
 	UsesDynamicIfaceAssert bool                            // true if a non-empty interface type assertion is reachable
+	UsesAlloc              bool                            // true if heap allocation / GC may occur
+	UsesConcurrency        bool                            // true if goroutines, channels, sync, timers, or netpoll may be used
+	UsesArgs               bool                            // true if os.Args / executablePath / SIGPIPE init may be used
+	UsesPanic              bool                            // true if panic / recover / defer / bounds / nil-deref / runtime fault may occur
 }
 
 // NeedsAllMethodTables reports whether concrete-to-interface vtables must emit
 // full reflection method tables (AllMethodNames/AllMethodSyms).
 func (r *Report) NeedsAllMethodTables() bool {
 	return r.UsesReflect || r.UsesDynamicIfaceAssert
+}
+
+// RuntimeInitFlags encodes Stage 4 tiered runtime init flags matching backend.Runtime*.
+func (r *Report) RuntimeInitFlags() uint8 {
+	flags := uint8(1 << 0) // backend.RuntimeInitPruned
+	if r.UsesAlloc || r.UsesConcurrency || r.UsesPanic || r.UsesReflect || len(r.ReachableInits) > 0 {
+		flags |= 1 << 1 // backend.RuntimeUsesAlloc
+	}
+	if r.UsesConcurrency {
+		flags |= 1 << 2 // backend.RuntimeUsesConcurrency
+	}
+	if r.UsesArgs {
+		flags |= 1 << 3 // backend.RuntimeUsesArgs
+	}
+	if r.UsesPanic || r.UsesConcurrency || r.UsesReflect {
+		flags |= 1 << 4 // backend.RuntimeUsesPanic
+	}
+	return flags
 }
 
 type funcKey struct {
@@ -1006,6 +1028,22 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 			return
 		}
 		rep.ReachablePkgs[pkgPath] = true
+		switch pkgPath {
+		case "runtime", "sync", "time", "net", "os/signal", "os/exec", "testing", "testing/synctest", "runtime/cgo", "runtime/pprof":
+			rep.UsesConcurrency = true
+			rep.UsesAlloc = true
+			rep.UsesPanic = true
+		}
+		switch pkgPath {
+		case "os", "flag", "syscall", "net", "runtime", "testing", "os/exec", "os/signal":
+			rep.UsesArgs = true
+			rep.UsesAlloc = true
+			rep.UsesPanic = true
+		}
+		if pkgPath == "reflect" || pkgPath == "internal/reflectlite" || pkgPath == "internal/runtime/maps" {
+			rep.UsesAlloc = true
+			rep.UsesPanic = true
+		}
 		if pkgPath == "reflect" || pkgPath == "internal/reflectlite" {
 			if !rep.UsesReflect {
 				rep.UsesReflect = true
@@ -1232,9 +1270,37 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 			return
 		}
 		switch e.Kind {
-		case hir.ExprCall, hir.ExprForeignCall:
+		case hir.ExprCall:
 			enqueueFunc(funcKey{pkg: pkgPath, fid: e.FuncRef})
+		case hir.ExprForeignCall:
+			enqueueFunc(funcKey{pkg: pkgPath, fid: e.FuncRef})
+			sym := r.Pkg.Str(e.ExtSym)
+			if sym == "" && int(e.FuncRef) < len(r.Pkg.Funcs) {
+				fs := &r.Pkg.Funcs[e.FuncRef]
+				if fs.LinkSymbol != 0 {
+					sym = r.Pkg.Str(fs.LinkSymbol)
+				} else {
+					sym = r.Pkg.Str(fs.Sym)
+				}
+			}
+			if sym != "write" && sym != "puts" && sym != "putchar" && !strings.HasPrefix(sym, "__llgo2_println_") {
+				rep.UsesAlloc = true
+				rep.UsesPanic = true
+				if strings.HasPrefix(sym, "__llgo2_g_") || strings.HasPrefix(sym, "__llgo2_coro_") ||
+					strings.HasPrefix(sym, "__llgo2_chan_") || strings.HasPrefix(sym, "__llgo2_sched_") ||
+					strings.HasPrefix(sym, "__llgo2_sema") || strings.HasPrefix(sym, "__llgo2_timer_") ||
+					strings.HasPrefix(sym, "__llgo2_netpoll") || strings.HasPrefix(sym, "__llgo2_gosched") ||
+					strings.HasPrefix(sym, "__llgo2_enter") || strings.HasPrefix(sym, "__llgo2_synctest_") ||
+					strings.HasPrefix(sym, "__llgo2_cgocall") || !strings.HasPrefix(sym, "__llgo2_") {
+					rep.UsesConcurrency = true
+				}
+				if strings.HasPrefix(sym, "__llgo2_arg_") || strings.HasPrefix(sym, "__llgo2_env_") ||
+					strings.HasPrefix(sym, "__llgo2_executable_path") || strings.HasPrefix(sym, "__llgo2_sigpipe") {
+					rep.UsesArgs = true
+				}
+			}
 		case hir.ExprClosure:
+			rep.UsesAlloc = true
 			if e.ExtSym != 0 {
 				sym := r.Pkg.Str(e.ExtSym)
 				if fk, ok := funcBySym[sym]; ok {
@@ -1248,6 +1314,8 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 			}
 		case hir.ExprExtCall:
 			sym := r.Pkg.Str(e.ExtSym)
+			rep.UsesAlloc = true
+			rep.UsesPanic = true
 			if fk, ok := funcBySym[sym]; ok {
 				markPkgReachable(fk.pkg)
 				enqueueFunc(fk)
@@ -1256,6 +1324,43 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 			} else if owner := inferPkgOwner(sym, readers); owner != "" {
 				markPkgReachable(owner)
 			}
+		case hir.ExprChanRecv, hir.ExprChanRecvOk, hir.ExprClose, hir.ExprChanTrySend, hir.ExprChanTryRecv:
+			rep.UsesConcurrency = true
+			rep.UsesAlloc = true
+			rep.UsesPanic = true
+		case hir.ExprMake:
+			rep.UsesAlloc = true
+			rep.UsesPanic = true
+			if int(e.Type) < len(r.Pkg.Types) && r.Pkg.Types[e.Type].Kind == hir.TypeChan {
+				rep.UsesConcurrency = true
+			}
+		case hir.ExprNew, hir.ExprAppend, hir.ExprAppendSpread, hir.ExprMapIndexOk, hir.ExprMapIterInit, hir.ExprDelete, hir.ExprAddr:
+			rep.UsesAlloc = true
+			rep.UsesPanic = true
+		case hir.ExprComposite:
+			if int(e.Type) < len(r.Pkg.Types) {
+				k := r.Pkg.Types[e.Type].Kind
+				if k == hir.TypeSlice || k == hir.TypeMap {
+					rep.UsesAlloc = true
+					rep.UsesPanic = true
+				}
+			}
+		case hir.ExprConvert:
+			if int(e.Type) < len(r.Pkg.Types) {
+				k := r.Pkg.Types[e.Type].Kind
+				if k == hir.TypeString || k == hir.TypeSlice || k == hir.TypeInterface {
+					rep.UsesAlloc = true
+				}
+			}
+		case hir.ExprBinary:
+			if e.Op == hir.BinDiv || e.Op == hir.BinRem {
+				rep.UsesPanic = true
+			} else if e.Op == hir.BinAdd && int(e.Type) < len(r.Pkg.Types) && r.Pkg.Types[e.Type].Kind == hir.TypeString {
+				rep.UsesAlloc = true
+			}
+		case hir.ExprPanic, hir.ExprRecover, hir.ExprIndex, hir.ExprSlice, hir.ExprDeref,
+			hir.ExprIfaceCall, hir.ExprCallClosure, hir.ExprUnsafeSlice, hir.ExprUnsafeString:
+			rep.UsesPanic = true
 		case hir.ExprGlobal:
 			sym := globalExprSym(r, e)
 			if sym != "" {
@@ -1267,6 +1372,8 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 				}
 			}
 		case hir.ExprMakeIface:
+			rep.UsesAlloc = true
+			rep.UsesPanic = true
 			idx := int(e.IntVal)
 			if idx == -3 {
 				// Non-empty interface narrowing (e.g. net.Conn -> io.Reader) looks up
@@ -1292,6 +1399,7 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 				}
 			}
 		case hir.ExprTypeAssert:
+			rep.UsesPanic = true
 			// Non-empty interface type assertion (IntVal == -1) inspects runtime method tables.
 			if e.IntVal == -1 {
 				if !rep.UsesDynamicIfaceAssert {
@@ -1310,6 +1418,17 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 	scanStmts = func(pkgPath string, r *hir.Reader, stmts []hir.Stmt) {
 		for i := range stmts {
 			st := &stmts[i]
+			switch st.Kind {
+			case hir.StmtGo, hir.StmtChanSend, hir.StmtYield:
+				rep.UsesConcurrency = true
+				rep.UsesAlloc = true
+				rep.UsesPanic = true
+			case hir.StmtDefer:
+				rep.UsesPanic = true
+				rep.UsesAlloc = true
+			case hir.StmtReallocLocal:
+				rep.UsesAlloc = true
+			}
 			scanExpr(pkgPath, r, &st.Target)
 			scanExpr(pkgPath, r, &st.Expr)
 			scanExpr(pkgPath, r, &st.Cond)

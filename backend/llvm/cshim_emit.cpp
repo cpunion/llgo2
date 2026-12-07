@@ -167,7 +167,9 @@ int llgo2_compile_unit(llgo2_session* sess,
     uint32_t ptr_size = r.u32();
     uint32_t word_size = r.u32();
     std::string entry_main = r.str();
-    bool entry_main_is_coro = r.u8() != 0;
+    uint8_t entry_flags = r.u8();
+    bool entry_main_is_coro = (entry_flags & 1u) != 0;
+    uint8_t rt_init_flags = (entry_flags >> 1) & 0x1Fu;
     uint32_t n_inits = r.u32();
     std::vector<std::string> init_syms(n_inits);
     for (uint32_t i = 0; i < n_inits; i++) init_syms[i] = r.str();
@@ -2594,7 +2596,7 @@ int llgo2_compile_unit(llgo2_session* sess,
     }
 
 
-    emit_module_epilogue(sess, mod, ul, gc_global_roots, entry_main, entry_main_is_coro, init_syms);
+    emit_module_epilogue(sess, mod, ul, gc_global_roots, entry_main, entry_main_is_coro, rt_init_flags, init_syms);
 
     if (dib) {
         dib->finalize();

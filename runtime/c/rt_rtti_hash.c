@@ -6,7 +6,7 @@
 #define LLGO2_REFLECT_OFF_CHUNK_SHIFT 12u
 #define LLGO2_REFLECT_OFF_CHUNK_SIZE  (1u << LLGO2_REFLECT_OFF_CHUNK_SHIFT)
 #define LLGO2_REFLECT_OFF_MAX_CHUNKS  1024u
-static void**          g_reflect_off_chunks[LLGO2_REFLECT_OFF_MAX_CHUNKS];
+static void***         g_reflect_off_chunks = NULL;
 static _Atomic int32_t g_reflect_off_len = 0;
 #if LLGO2_HAS_PTHREAD
 static llgo2_fast_mutex g_reflect_off_mu = { 0 };
@@ -25,7 +25,18 @@ int32_t __llgo2_reflect_add_off(void* ptr) {
 #endif
         return 0;
     }
-    void** chunk = g_reflect_off_chunks[ci];
+    void*** chunks = __atomic_load_n(&g_reflect_off_chunks, __ATOMIC_RELAXED);
+    if (!chunks) {
+        chunks = (void***)calloc(LLGO2_REFLECT_OFF_MAX_CHUNKS, sizeof(void**));
+        if (!chunks) {
+#if LLGO2_HAS_PTHREAD
+            llgo2_fast_unlock(&g_reflect_off_mu);
+#endif
+            return 0;
+        }
+        __atomic_store_n(&g_reflect_off_chunks, chunks, __ATOMIC_RELEASE);
+    }
+    void** chunk = chunks[ci];
     if (!chunk) {
         chunk = (void**)calloc(LLGO2_REFLECT_OFF_CHUNK_SIZE, sizeof(void*));
         if (!chunk) {
@@ -34,7 +45,7 @@ int32_t __llgo2_reflect_add_off(void* ptr) {
 #endif
             return 0;
         }
-        __atomic_store_n(&g_reflect_off_chunks[ci], chunk, __ATOMIC_RELEASE);
+        __atomic_store_n(&chunks[ci], chunk, __ATOMIC_RELEASE);
     }
     chunk[sub] = ptr;
     atomic_store_explicit(&g_reflect_off_len, idx + 1, memory_order_release);
@@ -144,8 +155,10 @@ void* __llgo2_reflect_resolve_off(void* base, int32_t off) {
         if (idx < 0 || idx >= atomic_load_explicit(&g_reflect_off_len, memory_order_acquire)) {
             return NULL;
         }
+        void*** chunks = __atomic_load_n(&g_reflect_off_chunks, __ATOMIC_ACQUIRE);
+        if (!chunks) return NULL;
         void** chunk = __atomic_load_n(
-            &g_reflect_off_chunks[(uint32_t)idx >> LLGO2_REFLECT_OFF_CHUNK_SHIFT],
+            &chunks[(uint32_t)idx >> LLGO2_REFLECT_OFF_CHUNK_SHIFT],
             __ATOMIC_ACQUIRE);
         return chunk ? chunk[(uint32_t)idx & (LLGO2_REFLECT_OFF_CHUNK_SIZE - 1u)] : NULL;
     }
@@ -280,7 +293,7 @@ bool LLGO2_SWIFTCALL __llgo2_type_equal_rt_fv(void* LLGO2_SWIFTSELF fv, const vo
 // unmodified GOROOT internal/runtime/maps.MemHash{,32,64}/StrHash (hardware AES).
 // Keeps non-map binaries 100% dead-stripped while ensuring both maps and
 // hash/maphash.Comparable use identical stdlib hashing even before any makemap.
-uintptr_t __attribute__((weak)) __llgo2_go_type_hash(const void* t, const void* p, uintptr_t seed) {
+uintptr_t __attribute__((weak, visibility("default"))) __llgo2_go_type_hash(const void* t, const void* p, uintptr_t seed) {
     (void)t;
     (void)p;
     return seed;

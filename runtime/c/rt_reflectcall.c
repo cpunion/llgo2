@@ -42,6 +42,7 @@ void __llgo2_register_reflect_hooks(void* call_reflect_fn, void* call_method_fn)
     g_llgo2_call_method  = (llgo2_reflect_hook_t)call_method_fn;
 }
 
+__attribute__((visibility("default")))
 void __llgo2_dispatch_makefunc(void* ctxt, void* caller_sp, void* sret_buf, void* regs, int is_method) {
     llgo2_reflect_hook_t hook = is_method ? g_llgo2_call_method : g_llgo2_call_reflect;
     if (!hook) {
@@ -363,11 +364,12 @@ __asm__(
 
 #else
 
-void __attribute__((weak)) reflect_makeFuncStub_fallback(void) {}
-void __attribute__((weak)) reflect_methodValueCall_fallback(void) {}
+void __attribute__((weak, visibility("default"))) reflect_makeFuncStub_fallback(void) {}
+void __attribute__((weak, visibility("default"))) reflect_methodValueCall_fallback(void) {}
 
 #endif
 
+__attribute__((visibility("default")))
 void __llgo2_reflectcall(
     const void* stack_args_type,
     void*       fv,
