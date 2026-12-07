@@ -72,7 +72,14 @@ func linkObjectsForTarget(spec *target.Spec, cacheDir string, objs []string, run
 		return linkEmbeddedTarget(spec, objs, runtimeC, extraLibs, outputPath)
 	}
 	if spec != nil && spec.GOOS == "darwin" && (spec.GOARCH == "arm64" || spec.GOARCH == "amd64") {
-		if runtimeC == "" || strings.HasSuffix(runtimeC, ".o") || strings.HasSuffix(runtimeC, ".a") {
+		needsClangDriver := false
+		for _, fl := range extraLibs {
+			if strings.HasPrefix(fl, "-fprofile-") {
+				needsClangDriver = true
+				break
+			}
+		}
+		if !needsClangDriver && (runtimeC == "" || strings.HasSuffix(runtimeC, ".o") || strings.HasSuffix(runtimeC, ".a")) {
 			if tried, err := tryDirectDarwinLink(spec.GOARCH, cacheDir, objs, runtimeC, extraLibs, outputPath); tried {
 				return err
 			}

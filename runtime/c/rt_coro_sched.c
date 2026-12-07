@@ -1848,6 +1848,22 @@ static bool gmp_any_work_exists(void) {
     return false;
 }
 
+static bool gmp_any_idle_p_has_work(void) {
+    uint64_t am = atomic_load_explicit(&g_active_p_mask, memory_order_acquire);
+    int32_t np = (int32_t)(g_gomaxprocs > 1 ? g_gomaxprocs : 1);
+    if (np > LLGO2_MAX_P) np = LLGO2_MAX_P;
+    while (am != 0ULL) {
+        int32_t i = (int32_t)__builtin_ctzll(am);
+        am &= am - 1ULL;
+        if (i >= np) break;
+        llgo2_p* p = &g_ps[i];
+        if (atomic_load_explicit(&p->status, memory_order_acquire) == LLGO2_P_IDLE && p_has_work(p)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool gmp_any_stealable_work_exists(void) {
     if (atomic_load_explicit(&g_gmp_rq_len, memory_order_acquire) > 0) return true;
     uint64_t am = atomic_load_explicit(&g_active_p_mask, memory_order_acquire);
@@ -1991,6 +2007,35 @@ static inline uint64_t p_xorshift64(llgo2_p* p) {
 static llgo2_p* p_acquire_idle(llgo2_p* prefer) {
     int32_t np = (int32_t)(g_gomaxprocs > 1 ? g_gomaxprocs : 1);
     if (np > LLGO2_MAX_P) np = LLGO2_MAX_P;
+    // 1. Prefer an idle P that already holds local runnable work (e.g. handed off
+    //    from a blocking syscall/netpoll) so work resumes immediately in L1 with
+    //    zero stealing and never strands on an idle P.
+    if (prefer && prefer->id < np && p_has_work(prefer)) {
+        uint32_t exp = LLGO2_P_IDLE;
+        if (atomic_compare_exchange_strong_explicit(
+                &prefer->status, &exp, LLGO2_P_RUNNING, memory_order_acq_rel, memory_order_relaxed)) {
+            atomic_fetch_sub_explicit(&g_idle_p_count, 1, memory_order_relaxed);
+            atomic_fetch_or_explicit(&g_active_p_mask, 1ULL << (uint32_t)prefer->id, memory_order_release);
+            return prefer;
+        }
+    }
+    uint64_t wm = atomic_load_explicit(&g_active_p_mask, memory_order_acquire);
+    while (wm != 0ULL) {
+        int32_t i = (int32_t)__builtin_ctzll(wm);
+        wm &= wm - 1ULL;
+        if (i >= np) break;
+        llgo2_p* cand = &g_ps[i];
+        if (atomic_load_explicit(&cand->status, memory_order_acquire) == LLGO2_P_IDLE && p_has_work(cand)) {
+            uint32_t exp = LLGO2_P_IDLE;
+            if (atomic_compare_exchange_strong_explicit(
+                    &cand->status, &exp, LLGO2_P_RUNNING, memory_order_acq_rel, memory_order_relaxed)) {
+                atomic_fetch_sub_explicit(&g_idle_p_count, 1, memory_order_relaxed);
+                atomic_fetch_or_explicit(&g_active_p_mask, 1ULL << (uint32_t)i, memory_order_release);
+                return cand;
+            }
+        }
+    }
+    // 2. Otherwise prefer our previous P for cache affinity, then any idle P.
     if (prefer && prefer->id < np) {
         uint32_t exp = LLGO2_P_IDLE;
         if (atomic_compare_exchange_strong_explicit(
@@ -2016,17 +2061,39 @@ static void p_release_idle(llgo2_m_state* m) {
     llgo2_p* p = atomic_exchange_explicit(&m->cur_p, (llgo2_p*)NULL, memory_order_acq_rel);
     if (p) {
         m->old_p = p;
-        atomic_fetch_and_explicit(&g_active_p_mask, ~(1ULL << (uint32_t)p->id), memory_order_release);
+        if (!p_has_work(p)) {
+            atomic_fetch_and_explicit(&g_active_p_mask, ~(1ULL << (uint32_t)p->id), memory_order_release);
+        }
         atomic_store_explicit(&p->status, LLGO2_P_IDLE, memory_order_release);
-        atomic_fetch_add_explicit(&g_idle_p_count, 1, memory_order_acq_rel);
+        atomic_fetch_add_explicit(&g_idle_p_count, 1, memory_order_seq_cst);
     }
 }
 
 static void* gmp_worker_entry(void* arg);
 
+static _Atomic int32_t g_gmp_spawning_ms = 0;
+static _Atomic int32_t g_syscall_p_count = 0;
+
 static void gmp_spawn_worker_m(void) {
+    // Cap worker Ms to GOMAXPROCS + detached/syscall Ms AND in-flight spawns <= idle Ps.
+    int32_t np = (int32_t)(g_gomaxprocs > 1 ? g_gomaxprocs : 1);
+    if (np > LLGO2_MAX_P) np = LLGO2_MAX_P;
+    int32_t max_workers = np + atomic_load_explicit(&g_detached_m_count, memory_order_relaxed) +
+                          atomic_load_explicit(&g_syscall_p_count, memory_order_relaxed);
+    if (max_workers < 1) max_workers = 1;
+    if (max_workers > 512) max_workers = 512;
+    if (atomic_load_explicit(&g_gmp_workers_total, memory_order_relaxed) >= max_workers) return;
+    int32_t sp = atomic_load_explicit(&g_gmp_spawning_ms, memory_order_acquire);
+    for (;;) {
+        int32_t idle = atomic_load_explicit(&g_idle_p_count, memory_order_acquire);
+        if (idle <= 0 || sp >= idle) return;
+        if (atomic_compare_exchange_weak_explicit(
+                &g_gmp_spawning_ms, &sp, sp + 1, memory_order_acq_rel, memory_order_relaxed)) {
+            break;
+        }
+    }
     int32_t cur = atomic_load_explicit(&g_gmp_workers_total, memory_order_relaxed);
-    while (cur < 512) {
+    while (cur < max_workers) {
         if (atomic_compare_exchange_weak_explicit(
                 &g_gmp_workers_total, &cur, cur + 1, memory_order_acq_rel, memory_order_relaxed)) {
             pthread_attr_t attr;
@@ -2040,11 +2107,13 @@ static void gmp_spawn_worker_m(void) {
                 pthread_detach(tid);
             } else {
                 atomic_fetch_sub_explicit(&g_gmp_workers_total, 1, memory_order_relaxed);
+                atomic_fetch_sub_explicit(&g_gmp_spawning_ms, 1, memory_order_release);
             }
             if (has_attr) pthread_attr_destroy(&attr);
             return;
         }
     }
+    atomic_fetch_sub_explicit(&g_gmp_spawning_ms, 1, memory_order_release);
 }
 
 static _Atomic uint32_t g_wake_pending = 0;
@@ -2054,7 +2123,7 @@ static inline void gmp_wakep(void) {
     if (atomic_load_explicit(&g_spinning_m_count, memory_order_acquire) > 0) return;
     if (atomic_load_explicit(&g_wake_pending, memory_order_relaxed) != 0u) return;
     if (atomic_exchange_explicit(&g_wake_pending, 1u, memory_order_acq_rel) != 0u) return;
-    if (atomic_load_explicit(&g_m_park_waiters, memory_order_acquire) > 0) {
+    if (atomic_load_explicit(&g_m_park_waiters, memory_order_seq_cst) > 0) {
         atomic_fetch_add_explicit(&g_m_park_futex, 1u, memory_order_release);
         llgo2_futex_wake(&g_m_park_futex, 1);
         return;
@@ -2190,9 +2259,7 @@ static void llgo2_switch_to(llgo2_m_state* my_m, llgo2_coro* from_g, llgo2_coro*
             from_g->panic_on_fault = llgo2_get_tls_panic_on_fault();
     }
     if (__builtin_expect(atomic_load_explicit(&g_gc_stw_active, memory_order_relaxed) != 0u, 0)) {
-        while (atomic_load_explicit(&g_gc_stw_active, memory_order_acquire) != 0u) {
-            sched_yield();
-        }
+        llgo2_gc_wait_stw_done();
     }
     // Set in_switch = 1 BEFORE marking to_g RUNNING so STW GC never skips scanning
     // to_g's stack while this M is still on from_g's stack.
@@ -2293,10 +2360,10 @@ static inline llgo2_coro* gmp_steal_active(llgo2_p* cur_p, bool record_rn, llgo2
         int32_t vid = (int32_t)((bit + rot) & 63u);
         if (vid >= np || vid == cur_p->id) continue;
         llgo2_p* victim = &g_ps[vid];
-        // Steal from victim's runq (>=2 Gs) immediately; never immediately rip a solo
-        // runnext G off its core before its producer has ~150ns to park and hand off
-        // in L1 (eliminates cross-core io.Pipe ping-pong even on iteration 0!).
-        llgo2_coro* g = p_runq_steal(cur_p, victim, false);
+        // Steal from victim's runq (>=2 Gs) immediately; also steal runnext immediately
+        // if victim is IDLE (no active M running on victim to perform an L1 handoff).
+        bool steal_rn = (atomic_load_explicit(&victim->status, memory_order_acquire) == LLGO2_P_IDLE);
+        llgo2_coro* g = p_runq_steal(cur_p, victim, steal_rn);
         if (g) return g;
         if (record_rn && seen_rn && *seen_rn == NULL) {
             llgo2_coro* rn = atomic_load_explicit(&victim->runnext, memory_order_acquire);
@@ -2408,9 +2475,7 @@ static inline void llgo2_m_exit_gc_idle(llgo2_m_state* my_m) {
         // STW is active and may have skipped suspending us while gc_idle == 1.
         // Re-assert gc_idle = 1 and wait until STW finishes.
         atomic_store_explicit(&my_m->gc_idle, 1u, memory_order_seq_cst);
-        while (atomic_load_explicit(&g_gc_stw_active, memory_order_acquire) != 0u) {
-            sched_yield();
-        }
+        llgo2_gc_wait_stw_done();
     }
 }
 
@@ -2435,7 +2500,8 @@ static void llgo2_m_schedule_loop(void) {
                     woken_from_park = false;
                     // Chain wakeup ONLY when remaining runnable work exists (avoids
                     // musical-chairs futex storms when active pairs < GOMAXPROCS).
-                    if (p_has_work(cur_p) || atomic_load_explicit(&g_gmp_rq_len, memory_order_relaxed) > 0) {
+                    if (p_has_work(cur_p) || atomic_load_explicit(&g_gmp_rq_len, memory_order_relaxed) > 0 ||
+                        gmp_any_idle_p_has_work()) {
                         gmp_wakep();
                     }
                 }
@@ -2468,7 +2534,8 @@ static void llgo2_m_schedule_loop(void) {
         atomic_fetch_add_explicit(&g_m_park_waiters, 1, memory_order_seq_cst);
         atomic_store_explicit(&my_m->gc_idle, 1u, memory_order_seq_cst);
         if (atomic_load_explicit(&g_idle_p_count, memory_order_seq_cst) > 0 &&
-            atomic_load_explicit(&g_gmp_rq_len, memory_order_acquire) > 0) {
+            (atomic_load_explicit(&g_gmp_rq_len, memory_order_acquire) > 0 ||
+             gmp_any_idle_p_has_work())) {
             llgo2_m_exit_gc_idle(my_m);
             atomic_fetch_sub_explicit(&g_m_park_waiters, 1, memory_order_acq_rel);
             continue;
@@ -2494,6 +2561,11 @@ static void* gmp_worker_entry(void* arg) {
     my_m->g0 = &g0;
     my_m->g0_stack_hi = g0.stack_hi;
     tls_cur_coro = &g0;
+    llgo2_p* init_p = p_acquire_idle(NULL);
+    if (init_p) {
+        atomic_store_explicit(&my_m->cur_p, init_p, memory_order_release);
+    }
+    atomic_fetch_sub_explicit(&g_gmp_spawning_ms, 1, memory_order_release);
     llgo2_m_schedule_loop();
     llgo2_m_state_release(my_m);
     return NULL;
@@ -2837,9 +2909,17 @@ LLGO2_RT_DEF void llgo2_p_release_for_syscall(llgo2_m_state* m) {
     llgo2_p* p = atomic_exchange_explicit(&m->cur_p, (llgo2_p*)NULL, memory_order_acq_rel);
     if (p) {
         m->old_p = p;
+        m->in_syscall_p = 1;
+        atomic_fetch_add_explicit(&g_syscall_p_count, 1, memory_order_acq_rel);
+        bool has_work = p_has_work(p);
+        if (has_work) {
+            p->direct_handoffs = 0;
+        } else {
+            atomic_fetch_and_explicit(&g_active_p_mask, ~(1ULL << (uint32_t)p->id), memory_order_release);
+        }
         atomic_store_explicit(&p->status, LLGO2_P_IDLE, memory_order_release);
-        atomic_fetch_add_explicit(&g_idle_p_count, 1, memory_order_acq_rel);
-        if (p_has_work(p) || atomic_load_explicit(&g_gmp_rq_len, memory_order_acquire) > 0) {
+        atomic_fetch_add_explicit(&g_idle_p_count, 1, memory_order_seq_cst);
+        if (has_work || atomic_load_explicit(&g_gmp_rq_len, memory_order_acquire) > 0) {
             gmp_wakep();
         }
     }
@@ -2847,6 +2927,10 @@ LLGO2_RT_DEF void llgo2_p_release_for_syscall(llgo2_m_state* m) {
 
 LLGO2_RT_DEF void llgo2_p_reacquire_from_syscall(llgo2_m_state* m) {
     if (!m) return;
+    if (m->in_syscall_p) {
+        m->in_syscall_p = 0;
+        atomic_fetch_sub_explicit(&g_syscall_p_count, 1, memory_order_release);
+    }
     if (atomic_load_explicit(&m->cur_p, memory_order_acquire) != NULL) return;
     llgo2_p* p = p_acquire_idle(m->old_p);
     if (p) {
@@ -2883,8 +2967,13 @@ LLGO2_RT_DEF void llgo2_gmp_sysmon_retake(llgo2_m_state* m) {
         m->old_p = p;
         atomic_store_explicit(&m->detached, 1u, memory_order_release);
         atomic_fetch_add_explicit(&g_detached_m_count, 1, memory_order_relaxed);
+        if (p_has_work(p)) {
+            p->direct_handoffs = 0;
+        } else {
+            atomic_fetch_and_explicit(&g_active_p_mask, ~(1ULL << (uint32_t)p->id), memory_order_release);
+        }
         atomic_store_explicit(&p->status, LLGO2_P_IDLE, memory_order_release);
-        atomic_fetch_add_explicit(&g_idle_p_count, 1, memory_order_acq_rel);
+        atomic_fetch_add_explicit(&g_idle_p_count, 1, memory_order_seq_cst);
         gmp_wakep();
     }
 }

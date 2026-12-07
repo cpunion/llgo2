@@ -624,8 +624,9 @@ void emit_wb_store(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* val, boo
 void emit_wb_memmove(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* srcPtr, llvm::Value* byteLen);
 void emit_wb_memset_zero(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* byteLen);
 
+void run_cold_branch_hinting(llvm::Module& mod);
 void run_post_inline_heap_to_stack(llvm::Module& mod);
-void run_inline_tlab_alloc(llvm::Module& mod);
+void run_inline_tlab_alloc(llvm::Module& mod, bool aggressive = false);
 void run_interpreter_switch_threading(llvm::Module& mod);
 
 } // namespace llgo2

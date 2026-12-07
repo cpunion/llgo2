@@ -22,6 +22,8 @@ import "C"
 import (
 	"fmt"
 	"os"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -154,6 +156,15 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 	defer b.releaseSession(sess)
 
 	needExternalObj := b.irOnly && opts.EmitObject
+	var cPGOProf, cPGOGen *C.char
+	if opts.PGOProfile != "" {
+		cPGOProf = C.CString(opts.PGOProfile)
+		defer C.free(unsafe.Pointer(cPGOProf))
+	}
+	if opts.PGOGenDir != "" {
+		cPGOGen = C.CString(opts.PGOGenDir)
+		defer C.free(unsafe.Pointer(cPGOGen))
+	}
 	copts := C.llgo2_compile_opts{
 		opt_level:           C.uint8_t(opts.OptLevel),
 		emit_object:         boolU8(opts.EmitObject && !needExternalObj),
@@ -162,6 +173,8 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 		debug_info:          boolU8(opts.DebugInfo),
 		float_to_uint32_sat: boolU8(opts.FloatToUint32Sat),
 		goroot_minor:        C.uint8_t(opts.GOROOTMinor),
+		pgo_profile:         cPGOProf,
+		pgo_gen_dir:         cPGOGen,
 	}
 	var cres C.llgo2_compile_result
 	var cErr *C.char
@@ -237,6 +250,15 @@ func (b *Backend) CompileLL(llText string, opts backend.Options) (*backend.Resul
 	defer b.releaseSession(sess)
 
 	needExternalObj := b.irOnly && opts.EmitObject
+	var cPGOProf, cPGOGen *C.char
+	if opts.PGOProfile != "" {
+		cPGOProf = C.CString(opts.PGOProfile)
+		defer C.free(unsafe.Pointer(cPGOProf))
+	}
+	if opts.PGOGenDir != "" {
+		cPGOGen = C.CString(opts.PGOGenDir)
+		defer C.free(unsafe.Pointer(cPGOGen))
+	}
 	copts := C.llgo2_compile_opts{
 		opt_level:           C.uint8_t(opts.OptLevel),
 		emit_object:         boolU8(opts.EmitObject && !needExternalObj),
@@ -245,6 +267,8 @@ func (b *Backend) CompileLL(llText string, opts backend.Options) (*backend.Resul
 		debug_info:          boolU8(opts.DebugInfo),
 		float_to_uint32_sat: boolU8(opts.FloatToUint32Sat),
 		goroot_minor:        C.uint8_t(opts.GOROOTMinor),
+		pgo_profile:         cPGOProf,
+		pgo_gen_dir:         cPGOGen,
 	}
 	var cres C.llgo2_compile_result
 	var cErr *C.char
@@ -293,7 +317,7 @@ func (b *Backend) CompileLL(llText string, opts backend.Options) (*backend.Resul
 
 // LinkThinLTO runs in-process LLVM 22 parallel ThinLTO across Go and C/C++
 // bitcode inputs, writing native object files into outDir (reusing cacheDir).
-func (b *Backend) LinkThinLTO(bcPaths []string, outDir, cacheDir string, optLevel backend.OptLevel) ([]string, error) {
+func (b *Backend) LinkThinLTO(bcPaths []string, outDir, cacheDir string, optLevel backend.OptLevel, wpdTargets map[string][]string) ([]string, error) {
 	if len(bcPaths) == 0 {
 		return nil, nil
 	}
@@ -332,6 +356,38 @@ func (b *Backend) LinkThinLTO(bcPaths []string, outDir, cacheDir string, optLeve
 		}
 	}()
 
+	var cWPDKeys, cWPDTargets []*C.char
+	var wpdKeysPtr, wpdTargetsPtr **C.char
+	if len(wpdTargets) > 0 {
+		keys := make([]string, 0, len(wpdTargets))
+		for k := range wpdTargets {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		cWPDKeys = make([]*C.char, 0, len(keys))
+		cWPDTargets = make([]*C.char, 0, len(keys))
+		for _, k := range keys {
+			tgts := wpdTargets[k]
+			if len(tgts) == 0 || len(tgts) > 2 {
+				continue
+			}
+			cWPDKeys = append(cWPDKeys, C.CString(k))
+			cWPDTargets = append(cWPDTargets, C.CString(strings.Join(tgts, "\x1f")))
+		}
+		defer func() {
+			for _, p := range cWPDKeys {
+				C.free(unsafe.Pointer(p))
+			}
+			for _, p := range cWPDTargets {
+				C.free(unsafe.Pointer(p))
+			}
+		}()
+		if len(cWPDKeys) > 0 {
+			wpdKeysPtr = (**C.char)(unsafe.Pointer(&cWPDKeys[0]))
+			wpdTargetsPtr = (**C.char)(unsafe.Pointer(&cWPDTargets[0]))
+		}
+	}
+
 	var outArr **C.char
 	var outN C.size_t
 	var cErr *C.char
@@ -340,6 +396,7 @@ func (b *Backend) LinkThinLTO(bcPaths []string, outDir, cacheDir string, optLeve
 		C.uint8_t(optLevel),
 		cCache, cOut,
 		(**C.char)(unsafe.Pointer(&cPaths[0])), C.size_t(len(cPaths)),
+		wpdKeysPtr, wpdTargetsPtr, C.size_t(len(cWPDKeys)),
 		&outArr, &outN, &cErr,
 	)
 	if rc != 0 {

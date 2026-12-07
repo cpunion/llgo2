@@ -391,7 +391,7 @@ static inline void pd_release(llgo2_poll_desc* pd) {
     }
 }
 
-void* __llgo2_netpoll_open(int32_t fd) {
+LLGO2_COLD_SIZE void* __llgo2_netpoll_open(int32_t fd) {
     netpoll_ensure_init();
     __llgo2_sched_ensure_bg();
     int flags = fcntl(fd, F_GETFL, 0);
@@ -643,7 +643,7 @@ int32_t __llgo2_netpoll_wait(void* ctx, int32_t mode) {
     return res;
 }
 #else
-void* __llgo2_netpoll_open(int32_t fd) { (void)fd; return NULL; }
+LLGO2_COLD_SIZE void* __llgo2_netpoll_open(int32_t fd) { (void)fd; return NULL; }
 void __llgo2_netpoll_unblock(void* ctx) { (void)ctx; }
 void __llgo2_netpoll_close(void* ctx) { (void)ctx; }
 int32_t __llgo2_netpoll_reset(void* ctx, int32_t mode) { (void)ctx; (void)mode; return LLGO2_POLL_ERR_CLOSING; }

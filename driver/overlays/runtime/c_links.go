@@ -9,6 +9,15 @@ import "unsafe"
 //go:linkname gcCollect C.__llgo2_gc_collect
 func gcCollect()
 
+//go:linkname rtGCBeforeFork C.__llgo2_gc_before_fork
+func rtGCBeforeFork()
+
+//go:linkname rtGCAfterFork C.__llgo2_gc_after_fork
+func rtGCAfterFork()
+
+//go:linkname rtGCAfterForkChild C.__llgo2_gc_after_fork_child
+func rtGCAfterForkChild()
+
 //go:linkname rtYield C.__llgo2_yield
 func rtYield()
 

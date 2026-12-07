@@ -98,8 +98,10 @@ type Options struct {
 	EnableLTO        bool // C + Go joint ThinLTO via in-process LLVM 22 LTO
 	DebugInfo        bool
 	FunctionSections bool
-	FloatToUint32Sat bool // -gcflags=-d=converthash=qy: saturate float->uint32 (fcvtzu) instead of int64 trunc
-	GOROOTMinor      int  // Target GOROOT minor version (e.g. 22..27; 0 defaults to 27)
+	FloatToUint32Sat bool   // -gcflags=-d=converthash=qy: saturate float->uint32 (fcvtzu) instead of int64 trunc
+	GOROOTMinor      int    // Target GOROOT minor version (e.g. 22..27; 0 defaults to 27)
+	PGOProfile       string // -pgo=<file.profdata>: LLVM IR PGO profile for optimization
+	PGOGenDir        string // -pgo-gen=<dir>: LLVM IR PGO instrumentation output directory
 }
 
 // Result holds the in-memory outputs of compiling one Unit.
@@ -125,5 +127,5 @@ type LLCompiler interface {
 // parallel ThinLTO across Go and C/C++ LLVM bitcode files, outputting native
 // object files ready for the platform linker.
 type LTOLinker interface {
-	LinkThinLTO(bcPaths []string, outDir, cacheDir string, optLevel OptLevel) ([]string, error)
+	LinkThinLTO(bcPaths []string, outDir, cacheDir string, optLevel OptLevel, wpdTargets map[string][]string) ([]string, error)
 }

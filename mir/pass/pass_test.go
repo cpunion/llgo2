@@ -658,3 +658,61 @@ func TestM27StripMiningCoarsenedCountdown(t *testing.T) {
 		t.Fatalf("expected coarsened countdown stride %d, got %d", DefaultCoarsenedPreemptStride, fn.Values[poll].AuxInt)
 	}
 }
+
+func TestM28RetAliasEscapeAndFieldExtract(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	types := []hir.TypeDesc{
+		{},
+		{Kind: hir.TypeInt, Size: 8, Align: 8},
+		{Kind: hir.TypePointer, Elem: 1, Size: 8, Align: 8, HasPointers: true, PtrBytes: 8},
+		{Kind: hir.TypeStruct, Size: 16, Align: 8, HasPointers: true, PtrBytes: 8, Fields: []hir.FieldDesc{
+			{Type: 2, Offset: 0},
+			{Type: 1, Offset: 8},
+		}},
+	}
+
+	build := func(escapeRet bool) (*mir.Func, mir.ValueID) {
+		fn := mir.NewFunc("retAliasCaller", spec)
+		initMem := fn.Emit(0, mir.OpInitMem, 0, 0, "mem0", mir.FlagIsMem, 1)
+		obj := fn.Emit(0, mir.OpHeapAlloc, 2, 0, "x", 0, 2, initMem)
+		// Call wrap(obj) returning value struct { ptr *int, tag int } where param 0 aliases return only.
+		res := fn.Emit(0, mir.OpCall, 3, 0, "pkg.wrap", 0, 3, obj, obj)
+		if escapeRet {
+			ptrField := fn.Emit(0, mir.OpFieldExtract, 2, 0, "", 0, 4, res)
+			fn.SetReturn(0, ptrField, res)
+		} else {
+			tagField := fn.Emit(0, mir.OpFieldExtract, 1, 1, "", 0, 4, res)
+			ptrField := fn.Emit(0, mir.OpFieldExtract, 2, 0, "", 0, 5, res)
+			v := fn.Emit(0, mir.OpLoad, 1, 0, "", 0, 6, ptrField, res)
+			sum := fn.Emit(0, mir.OpAdd, 1, 0, "", 0, 7, tagField, v)
+			fn.SetReturn(0, sum, res)
+		}
+		return fn, obj
+	}
+
+	opts := DefaultOptions(2)
+	opts.RetAliasParamMask = func(sym string) uint64 {
+		if sym == "pkg.wrap" {
+			return 1 << 0
+		}
+		return 0
+	}
+
+	fnLocal, objLocal := build(false)
+	var stLocal Stats
+	if err := RunFunc(fnLocal, types, opts, &stLocal); err != nil {
+		t.Fatalf("RunFunc(local) failed: %v", err)
+	}
+	if fnLocal.Values[objLocal].Op != mir.OpAlloc {
+		t.Fatalf("expected non-escaping ret-alias arg to promote to stack OpAlloc, got %v", fnLocal.Values[objLocal].Op)
+	}
+
+	fnEsc, objEsc := build(true)
+	var stEsc Stats
+	if err := RunFunc(fnEsc, types, opts, &stEsc); err != nil {
+		t.Fatalf("RunFunc(escape) failed: %v", err)
+	}
+	if fnEsc.Values[objEsc].Op != mir.OpHeapAlloc {
+		t.Fatalf("expected returned ret-alias arg to remain OpHeapAlloc, got %v", fnEsc.Values[objEsc].Op)
+	}
+}

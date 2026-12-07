@@ -246,7 +246,7 @@ func PruneWriteBarriers(fn *mir.Func, types []hir.TypeDesc, enableConcurrentWB b
 			switch v.Op {
 			case mir.OpAlloc:
 				return true
-			case mir.OpFieldAddr, mir.OpConvert:
+			case mir.OpFieldAddr, mir.OpSliceElemAddr, mir.OpConvert:
 				args := fn.ValueArgs(id)
 				if len(args) < 1 {
 					return false

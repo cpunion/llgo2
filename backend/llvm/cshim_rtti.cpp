@@ -43,6 +43,12 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
         if (!ul.is_wasm) f->addParamAttr(0, llvm::Attribute::SwiftSelf);
         return f;
     };
+    std::unordered_set<uint32_t> mapKeyTids;
+    for (const auto& td : ul.types) {
+        if (td.kind == TypeMap && td.key > 0 && td.key < ul.types.size()) {
+            mapKeyTids.insert(td.key);
+        }
+    }
     auto getOrMakeEqStrFV = [&]() -> llvm::Constant* {
         if (auto* gv = mod.getGlobalVariable("__llgo2_eq_fv_str")) return gv;
         auto* fvTy = llvm::StructType::get(sess->ctx, llvm::ArrayRef<llvm::Type*>{ptrTy});
@@ -735,6 +741,227 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
         bool hasUncommon = !typeMethods.empty() || !typePkgPath.empty();
         bool regMem = isRegularMemory(tid, 0);
         int64_t regMemPrefix = regMem ? rtSize : regularMemoryPrefixBytes(tid, 0);
+
+        // M28: Emit compiled specialized equal/hash functions for canonical comparable
+        // non-regular structs (internal padding, strings, floats, interfaces, <= 12 fields)
+        // so map lookups and interface comparisons avoid runtime reflection field-table loops.
+        enum SpecFieldKind { SK_Int, SK_F32, SK_F64, SK_String, SK_Iface };
+        struct SpecField {
+            SpecFieldKind kind;
+            int64_t offset;
+            int64_t size;
+            bool isEmptyIface;
+        };
+        auto classifyStructFields = [&](uint32_t stid, bool forHash, std::vector<SpecField>& out,
+                                        bool& hasFloat, bool& hasIface) -> bool {
+            if (ul.is_wasm || ul.is_embedded || ul.word_size != 8) return false;
+            if (stid == 0 || stid >= ul.types.size()) return false;
+            const auto& std = ul.types[stid];
+            if (std.kind != TypeStruct || std.fields.empty() || std.fields.size() > 12) return false;
+            out.clear();
+            hasFloat = false;
+            hasIface = false;
+            for (const auto& f : std.fields) {
+                std::string fpkg;
+                if (splitQualName(f.name, fpkg) == "_") continue;
+                if (f.type == 0 || f.type >= ul.types.size()) return false;
+                const auto& ftd = ul.types[f.type];
+                if (ftd.kind == TypeString) {
+                    out.push_back({SK_String, f.offset, 16, false});
+                } else if (ftd.kind == TypeFloat32) {
+                    if (forHash) return false;
+                    hasFloat = true;
+                    out.push_back({SK_F32, f.offset, 4, false});
+                } else if (ftd.kind == TypeFloat64) {
+                    if (forHash) return false;
+                    hasFloat = true;
+                    out.push_back({SK_F64, f.offset, 8, false});
+                } else if (ftd.kind == TypeInterface) {
+                    bool isEmp = ftd.fields.empty();
+                    if (forHash && !isEmp) return false;
+                    hasIface = true;
+                    out.push_back({SK_Iface, f.offset, 16, isEmp});
+                } else {
+                    int64_t pref = regularMemoryPrefixBytes(f.type, 0);
+                    if (pref == 0) continue;
+                    if (pref == 1 || pref == 2 || pref == 4 || pref == 8 || pref == 16) {
+                        out.push_back({SK_Int, f.offset, pref, false});
+                    } else {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+        auto emitSpecializedStructEqFV = [&](uint32_t stid, const std::string& stCanonSym) -> llvm::Constant* {
+            if (stCanonSym.empty()) return nullptr;
+            std::vector<SpecField> sfields;
+            bool hasFloat = false, hasIface = false;
+            if (!classifyStructFields(stid, false, sfields, hasFloat, hasIface)) return nullptr;
+            if (sfields.empty()) return getOrMakeEqSizedFV(0);
+            std::string fvName = stCanonSym + ".eqfv";
+            if (auto* gv = mod.getGlobalVariable(fvName)) return gv;
+            std::string fnName = stCanonSym + ".eq";
+            llvm::Function* fn = mod.getFunction(fnName);
+            if (!fn) {
+                auto* fty = llvm::FunctionType::get(i1TyTop, {ptrTy, ptrTy, ptrTy}, false);
+                fn = llvm::Function::Create(fty, llvm::GlobalValue::LinkOnceODRLinkage, fnName, &mod);
+                fn->setVisibility(llvm::GlobalValue::HiddenVisibility);
+                fn->addParamAttr(0, llvm::Attribute::SwiftSelf);
+                if (!hasIface) fn->addFnAttr(llvm::Attribute::NoUnwind);
+
+                auto* entryBB = llvm::BasicBlock::Create(sess->ctx, "entry", fn);
+                auto* falseBB = llvm::BasicBlock::Create(sess->ctx, "ret.false", fn);
+                llvm::IRBuilder<> fb(falseBB);
+                fb.CreateRet(llvm::ConstantInt::get(i1TyTop, 0));
+
+                llvm::IRBuilder<> b(entryBB);
+                llvm::Value* aPtr = fn->getArg(1);
+                llvm::Value* bPtr = fn->getArg(2);
+                if (!hasFloat && !hasIface) {
+                    auto* sameBB = llvm::BasicBlock::Create(sess->ctx, "ret.true", fn);
+                    llvm::IRBuilder<> tb(sameBB);
+                    tb.CreateRet(llvm::ConstantInt::get(i1TyTop, 1));
+                    auto* cmpBB = llvm::BasicBlock::Create(sess->ctx, "cmp", fn);
+                    b.CreateCondBr(b.CreateICmpEQ(aPtr, bPtr), sameBB, cmpBB);
+                    b.SetInsertPoint(cmpBB);
+                }
+                auto emitFieldCmp = [&](const SpecField& sf, bool strLenOnly) {
+                    llvm::Value* pa = (sf.offset == 0) ? aPtr : b.CreateInBoundsGEP(i8TyTop, aPtr, b.getInt64(sf.offset));
+                    llvm::Value* pb = (sf.offset == 0) ? bPtr : b.CreateInBoundsGEP(i8TyTop, bPtr, b.getInt64(sf.offset));
+                    llvm::Value* ok = nullptr;
+                    if (sf.kind == SK_Int) {
+                        if (sf.size == 16) {
+                            llvm::Value* a0 = b.CreateLoad(i64TyTop, pa);
+                            llvm::Value* b0 = b.CreateLoad(i64TyTop, pb);
+                            llvm::Value* pa1 = b.CreateInBoundsGEP(i8TyTop, pa, b.getInt64(8));
+                            llvm::Value* pb1 = b.CreateInBoundsGEP(i8TyTop, pb, b.getInt64(8));
+                            llvm::Value* a1 = b.CreateLoad(i64TyTop, pa1);
+                            llvm::Value* b1 = b.CreateLoad(i64TyTop, pb1);
+                            ok = b.CreateAnd(b.CreateICmpEQ(a0, b0), b.CreateICmpEQ(a1, b1));
+                        } else {
+                            llvm::Type* it = llvm::Type::getIntNTy(sess->ctx, static_cast<unsigned>(sf.size * 8));
+                            ok = b.CreateICmpEQ(b.CreateLoad(it, pa), b.CreateLoad(it, pb));
+                        }
+                    } else if (sf.kind == SK_F32) {
+                        auto* ft = llvm::Type::getFloatTy(sess->ctx);
+                        ok = b.CreateFCmpOEQ(b.CreateLoad(ft, pa), b.CreateLoad(ft, pb));
+                    } else if (sf.kind == SK_F64) {
+                        auto* dt = llvm::Type::getDoubleTy(sess->ctx);
+                        ok = b.CreateFCmpOEQ(b.CreateLoad(dt, pa), b.CreateLoad(dt, pb));
+                    } else if (sf.kind == SK_String) {
+                        llvm::Value* la = b.CreateLoad(i64TyTop, b.CreateInBoundsGEP(i8TyTop, pa, b.getInt64(8)));
+                        llvm::Value* lb = b.CreateLoad(i64TyTop, b.CreateInBoundsGEP(i8TyTop, pb, b.getInt64(8)));
+                        if (strLenOnly) {
+                            ok = b.CreateICmpEQ(la, lb);
+                        } else {
+                            llvm::Value* da = b.CreateLoad(ptrTy, pa);
+                            llvm::Value* db = b.CreateLoad(ptrTy, pb);
+                            ok = b.CreateCall(ul.getOrDeclareRuntime("__llgo2_str_eq"), {da, la, db, lb});
+                        }
+                    } else if (sf.kind == SK_Iface) {
+                        llvm::Value* va = b.CreateLoad(ptrTy, pa);
+                        llvm::Value* da = b.CreateLoad(ptrTy, b.CreateInBoundsGEP(i8TyTop, pa, b.getInt64(8)));
+                        llvm::Value* vb = b.CreateLoad(ptrTy, pb);
+                        llvm::Value* db = b.CreateLoad(ptrTy, b.CreateInBoundsGEP(i8TyTop, pb, b.getInt64(8)));
+                        llvm::Value* emp = b.getInt64(sf.isEmptyIface ? 1 : 0);
+                        ok = b.CreateCall(ul.getOrDeclareRuntime("__llgo2_iface_eq"), {va, da, vb, db, emp, emp});
+                    }
+                    auto* nextBB = llvm::BasicBlock::Create(sess->ctx, "next", fn);
+                    b.CreateCondBr(ok, nextBB, falseBB);
+                    b.SetInsertPoint(nextBB);
+                };
+                if (hasIface) {
+                    for (const auto& sf : sfields) emitFieldCmp(sf, false);
+                } else {
+                    for (const auto& sf : sfields) {
+                        if (sf.kind != SK_String) emitFieldCmp(sf, false);
+                        else emitFieldCmp(sf, true);
+                    }
+                    for (const auto& sf : sfields) {
+                        if (sf.kind == SK_String) emitFieldCmp(sf, false);
+                    }
+                }
+                b.CreateRet(llvm::ConstantInt::get(i1TyTop, 1));
+            }
+            auto* fvTy = llvm::StructType::get(sess->ctx, llvm::ArrayRef<llvm::Type*>{ptrTy});
+            auto* gv = new llvm::GlobalVariable(
+                mod, fvTy, true, llvm::GlobalValue::LinkOnceODRLinkage,
+                llvm::ConstantStruct::get(fvTy, {fn}), fvName);
+            gv->setVisibility(llvm::GlobalValue::HiddenVisibility);
+            return gv;
+        };
+        auto emitSpecializedStructHashFV = [&](uint32_t stid, const std::string& stCanonSym) -> llvm::Constant* {
+            if (stCanonSym.empty()) return nullptr;
+            std::vector<SpecField> sfields;
+            bool hasFloat = false, hasIface = false;
+            if (!classifyStructFields(stid, true, sfields, hasFloat, hasIface)) return nullptr;
+            if (sfields.empty()) return getOrMakeHashMemFV(0);
+            std::string fvName = stCanonSym + ".hashfv";
+            if (auto* gv = mod.getGlobalVariable(fvName)) return gv;
+            std::string fnName = stCanonSym + ".hash";
+            llvm::Function* fn = mod.getFunction(fnName);
+            if (!fn) {
+                auto* fty = llvm::FunctionType::get(wordTyTop, {ptrTy, ptrTy, wordTyTop}, false);
+                fn = llvm::Function::Create(fty, llvm::GlobalValue::LinkOnceODRLinkage, fnName, &mod);
+                fn->setVisibility(llvm::GlobalValue::HiddenVisibility);
+                fn->addParamAttr(0, llvm::Attribute::SwiftSelf);
+                if (!hasIface) fn->addFnAttr(llvm::Attribute::NoUnwind);
+
+                auto* entryBB = llvm::BasicBlock::Create(sess->ctx, "entry", fn);
+                llvm::IRBuilder<> b(entryBB);
+                auto* i128Ty = llvm::Type::getInt128Ty(sess->ctx);
+                llvm::Value* k0 = b.getInt64(0xa0761d6478bd642fULL);
+                llvm::Value* k1 = b.getInt64(0xe7037ed1a0b428dbULL);
+                llvm::Value* k2 = b.getInt64(0x8ebc6af09c88c6e3ULL);
+                auto emitWymix = [&](llvm::Value* x, llvm::Value* y) -> llvm::Value* {
+                    llvm::Value* prod = b.CreateMul(b.CreateZExt(x, i128Ty), b.CreateZExt(y, i128Ty));
+                    llvm::Value* lo = b.CreateTrunc(prod, i64TyTop);
+                    llvm::Value* hi = b.CreateTrunc(b.CreateLShr(prod, llvm::ConstantInt::get(i128Ty, 64)), i64TyTop);
+                    return b.CreateXor(lo, hi);
+                };
+                llvm::Value* keyPtr = fn->getArg(1);
+                llvm::Value* h = b.CreateXor(fn->getArg(2), k0);
+                llvm::Function* memhashFn = nullptr;
+                for (const auto& sf : sfields) {
+                    llvm::Value* fp = (sf.offset == 0) ? keyPtr : b.CreateInBoundsGEP(i8TyTop, keyPtr, b.getInt64(sf.offset));
+                    if (sf.kind == SK_Int) {
+                        if (sf.size == 16) {
+                            llvm::Value* v0 = b.CreateLoad(i64TyTop, fp);
+                            llvm::Value* v1 = b.CreateLoad(i64TyTop, b.CreateInBoundsGEP(i8TyTop, fp, b.getInt64(8)));
+                            h = emitWymix(b.CreateXor(v0, k1), b.CreateXor(v1, h));
+                        } else {
+                            llvm::Type* it = llvm::Type::getIntNTy(sess->ctx, static_cast<unsigned>(sf.size * 8));
+                            llvm::Value* v = b.CreateLoad(it, fp);
+                            if (sf.size < 8) v = b.CreateZExt(v, i64TyTop);
+                            h = emitWymix(b.CreateXor(v, k1), b.CreateXor(h, k2));
+                        }
+                    } else if (sf.kind == SK_String) {
+                        if (!memhashFn) {
+                            auto* mft = llvm::FunctionType::get(i64TyTop, {ptrTy, i64TyTop, i64TyTop}, false);
+                            memhashFn = llvm::cast<llvm::Function>(mod.getOrInsertFunction("__llgo2_memhash", mft).getCallee());
+                            memhashFn->addFnAttr(llvm::Attribute::NoUnwind);
+                        }
+                        llvm::Value* sp = b.CreateLoad(ptrTy, fp);
+                        llvm::Value* sl = b.CreateLoad(i64TyTop, b.CreateInBoundsGEP(i8TyTop, fp, b.getInt64(8)));
+                        h = emitWymix(b.CreateXor(sl, k1), b.CreateXor(h, k2));
+                        h = b.CreateCall(memhashFn, {sp, sl, h});
+                    } else if (sf.kind == SK_Iface) {
+                        auto* efFn = getOrDeclHashFn("__llgo2_map_hasher_eface_fv");
+                        auto* ci = b.CreateCall(efFn, {llvm::ConstantPointerNull::get(ptrTy), fp, h});
+                        if (!ul.is_wasm) ci->addParamAttr(0, llvm::Attribute::SwiftSelf);
+                        h = ci;
+                    }
+                }
+                b.CreateRet(h);
+            }
+            auto* fvTy = llvm::StructType::get(sess->ctx, llvm::ArrayRef<llvm::Type*>{ptrTy});
+            auto* gv = new llvm::GlobalVariable(
+                mod, fvTy, true, llvm::GlobalValue::LinkOnceODRLinkage,
+                llvm::ConstantStruct::get(fvTy, {fn}), fvName);
+            gv->setVisibility(llvm::GlobalValue::HiddenVisibility);
+            return gv;
+        };
         uint8_t tflag = (hasUncommon ? (1u << 0) : 0u) |
                         (isNamed ? (1u << 2) : 0u) |
                         (regMem ? (1u << 3) : 0u) |
@@ -939,6 +1166,19 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
                 eqFV = getOrMakeEqSizedFV(regMemPrefix);
             } else if (hirKind == TypeInterface && tid < ul.types.size() && ul.types[tid].fields.empty()) {
                 eqFV = getOrMakeEqEfaceFV();
+            } else if (hirKind == TypeStruct && isCanonical &&
+                       (mapKeyTids.count(tid) || sess->default_opt >= 3)) {
+                eqFV = emitSpecializedStructEqFV(tid, canonSym);
+                if (!eqFV) {
+                    auto* fvTy = llvm::StructType::get(sess->ctx, {ptrTy, ptrTy});
+                    eqFV = new llvm::GlobalVariable(
+                        mod, fvTy, true, llvm::GlobalValue::InternalLinkage,
+                        llvm::ConstantStruct::get(fvTy, {
+                            getOrDeclEqFn("__llgo2_type_equal_rt_fv"),
+                            rtPtr,
+                        }),
+                        "__llgo2_eq_fv_rt." + gvTag);
+                }
             } else if (hirKind == TypeStruct || hirKind == TypeArray || hirKind == TypeInterface ||
                        hirKind == TypeFloat32 || hirKind == TypeFloat64 ||
                        hirKind == TypeComplex64 || hirKind == TypeComplex128) {
@@ -1314,7 +1554,14 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
                 hashFV = getOrMakeHashMemFV(keyMemPrefix);
             } else if (kKindMap == TypeInterface && ul.types[ktid].fields.empty()) {
                 hashFV = getOrMakeHashEfaceFV();
-            } else {
+            } else if (kKindMap == TypeStruct && ktid > 0 && ktid < ul.types.size()) {
+                std::string keyCanon = typeCanonicalKey(ktid, 0);
+                bool keyCanonOk = !keyCanon.empty() && keyCanon.find("#$") == std::string::npos;
+                if (keyCanonOk) {
+                    hashFV = emitSpecializedStructHashFV(ktid, makeCanonRTypeSym(keyCanon));
+                }
+            }
+            if (!hashFV) {
                 auto* hashFVTy = llvm::StructType::get(sess->ctx, {ptrTy, ptrTy});
                 hashFV = new llvm::GlobalVariable(
                     mod, hashFVTy, true, llvm::GlobalValue::InternalLinkage,

@@ -284,7 +284,11 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         builder.CreateBr(joinBB);
 
         builder.SetInsertPoint(growBB);
-        llvm::Value* esz = llvm::ConstantInt::get(i64Ty, wv.aux_int >= 0 ? wv.aux_int : 0);
+        int64_t rawGrowEsz = wv.aux_int >= 0 ? wv.aux_int : 0;
+        uint32_t growElemTid = (wv.type < ul.types.size()) ? ul.types[wv.type].elem : 0;
+        bool growElemHasPtr = (growElemTid == 0 || growElemTid >= ul.types.size() || ul.types[growElemTid].ptr_data > 0);
+        int64_t encGrowEsz = (!growElemHasPtr && rawGrowEsz > 0 && !ul.is_wasm && !ul.is_embedded) ? -rawGrowEsz : rawGrowEsz;
+        llvm::Value* esz = llvm::ConstantInt::get(i64Ty, encGrowEsz);
         auto* tmp = getScratchAlloca(ul.sliceStructTy());
         builder.CreateStore(sv, tmp);
         builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_slice_grow"), {tmp, esz, newLen});
@@ -426,6 +430,10 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
                     builder.SetInsertPoint(okBB);
                     exitBBs[bi] = okBB;
                 } else {
+                    // Go slice invariant: 0 <= len(s) <= cap(s). Exposing this lets LLVM
+                    // prove hi <= cap(s) automatically whenever hi <= len(s) was already checked.
+                    llvm::Value* baseLen = builder.CreateExtractValue(base, {1});
+                    builder.CreateAssumption(builder.CreateICmpULE(baseLen, baseCap));
                     emitSliceSubBounds(baseCap, false);
                 }
             }
@@ -962,8 +970,10 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         builder.SetInsertPoint(growBB);
         auto* tmp = getScratchAlloca(ul.sliceStructTy());
         builder.CreateStore(dst, tmp);
+        bool growAppHasPtr = (appElemTid == 0 || appElemTid >= ul.types.size() || ul.types[appElemTid].ptr_data > 0);
+        int64_t encAppEsz = (!growAppHasPtr && elemSz > 0 && !ul.is_wasm && !ul.is_embedded) ? -elemSz : elemSz;
         builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_slice_append_slice"), {
-            tmp, srcPtr, srcLen, llvm::ConstantInt::get(i64Ty, elemSz),
+            tmp, srcPtr, srcLen, llvm::ConstantInt::get(i64Ty, encAppEsz),
         });
         llvm::Value* grownSlice = builder.CreateLoad(ul.sliceStructTy(), tmp);
         builder.CreateBr(joinBB);

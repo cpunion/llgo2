@@ -704,7 +704,7 @@ bool __llgo2_pcln_contains_pc(uintptr_t raw_pc) {
     return pc >= e->start && pc < e->end;
 }
 
-int64_t __llgo2_pc_file_line(uintptr_t pc, char* file_out, int64_t file_cap, int64_t* line_out, uintptr_t* entry_out) {
+LLGO2_COLD_SIZE int64_t __llgo2_pc_file_line(uintptr_t pc, char* file_out, int64_t file_cap, int64_t* line_out, uintptr_t* entry_out) {
     if (line_out) *line_out = 0;
     if (entry_out) *entry_out = 0;
     if (!pc) return 0;

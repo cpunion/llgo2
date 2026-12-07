@@ -331,6 +331,11 @@ static inline uintptr_t llgo2_fast_memhash(const void* ptr, size_t len, uintptr_
     return (uintptr_t)llgo2_wymix(a ^ k1, b ^ s ^ (uint64_t)len ^ k2);
 }
 
+uintptr_t __llgo2_memhash(const void* ptr, int64_t len, uintptr_t seed) {
+    if (__builtin_expect(len <= 0 || !ptr, 0)) return seed;
+    return llgo2_fast_memhash(ptr, (size_t)len, seed);
+}
+
 uintptr_t LLGO2_SWIFTCALL __llgo2_map_hasher_fv(void* LLGO2_SWIFTSELF fv, const void* key_ptr, uintptr_t seed) {
     void* key_rt = fv ? ((void* const*)fv)[1] : NULL;
     return __llgo2_go_type_hash(key_rt, key_ptr, seed);

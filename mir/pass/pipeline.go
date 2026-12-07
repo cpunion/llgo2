@@ -20,6 +20,7 @@ type Options struct {
 	VerifyAfter       bool
 	Pkg                  *hir.Package            // Optional HIR package context (for exact vtable devirt)
 	NoEscapeParamMask    func(sym string) uint64 // Optional cross-pkg param no-escape bitmask (bit k = param k does not escape)
+	RetAliasParamMask    func(sym string) uint64 // Optional cross-pkg param->return-only bitmask (bit k = param k only aliases into return value)
 	EnvFieldNoEscapeMask func(sym string) uint64 // Optional closure .env per-field no-escape bitmask (bit f = env field f does not escape)
 }
 
@@ -78,7 +79,7 @@ func RunFunc(fn *mir.Func, types []hir.TypeDesc, opts Options, stats *Stats) err
 		}
 	}
 	if opts.EnableEscape {
-		runEscape(fn, types, opts.NoEscapeParamMask, opts.EnvFieldNoEscapeMask, stats)
+		runEscape(fn, types, opts.NoEscapeParamMask, opts.RetAliasParamMask, opts.EnvFieldNoEscapeMask, stats)
 		if opts.VerifyAfter {
 			if err := mir.Verify(fn); err != nil {
 				return err
