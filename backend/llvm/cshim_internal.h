@@ -493,7 +493,9 @@ struct UnitLowering {
     llvm::StructType* stringStructTy();
     llvm::StructType* sliceStructTy();
     llvm::StructType* ifaceStructTy();
-    llvm::FunctionType* signatureToLLVMFuncType(uint32_t sigTid, bool withLeadingPtr, llvm::Type** outSRetTy = nullptr);
+    llvm::FunctionType* signatureToLLVMFuncType(
+        uint32_t sigTid, bool withLeadingPtr, llvm::Type** outSRetTy = nullptr,
+        std::vector<llvm::Type*>* outIndirectParamTys = nullptr);
     bool isUnsignedType(uint32_t tid) const;
     llvm::Type* toLLVMType(uint32_t tid);
     llvm::Function* getOrDeclareRuntime(const std::string& sym);
@@ -557,10 +559,16 @@ void emit_module_epilogue(llgo2_session* sess,
 
 // Shared utility helpers for MIR-to-LLVM emission modules.
 static constexpr uint64_t kGoSRetThresholdBytes = 128;
+static constexpr uint64_t kGoIndirectParamThresholdBytes = 256;
 
 inline bool go_type_uses_sret(const llvm::Module& mod, llvm::Type* ty) {
     return ty != nullptr && ty->isAggregateType() && ty->isSized() &&
            mod.getDataLayout().getTypeAllocSize(ty) > kGoSRetThresholdBytes;
+}
+
+inline bool go_type_uses_indirect_param(const llvm::Module& mod, llvm::Type* ty) {
+    return ty != nullptr && ty->isAggregateType() && ty->isSized() &&
+           mod.getDataLayout().getTypeAllocSize(ty) > kGoIndirectParamThresholdBytes;
 }
 
 llvm::Type* cabi_coerce_type(llvm::LLVMContext& ctx, const std::vector<uint8_t>& regs);
@@ -591,6 +599,8 @@ struct FuncEmitCtx {
     bool is_coro_fn;
     bool is_resume_fn;
     bool is_defer_fwd_wrapper;
+    bool is_coro_entry_wrapper = false;
+    bool is_tail_wrapper = false;
     bool use_dwarf_eh = false;
     llvm::AllocaInst* panic_frame_alloca = nullptr;
     llvm::AllocaInst* eh_catch_slot = nullptr;
@@ -624,6 +634,7 @@ void emit_cmp_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv);
 void emit_convert_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty);
 bool emit_intrinsic_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty, char** err_out);
 bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty, char** err_out);
+llvm::Value* marshal_go_call_arg(FuncEmitCtx& fctx, uint32_t aid, llvm::Type* expectedParamTy, llvm::Type* indirectOrigTy = nullptr);
 bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty);
 void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vector<llvm::BasicBlock*>& entryBBs,
                     bool has_defer_push, bool has_dyn_defer);

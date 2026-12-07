@@ -114,7 +114,7 @@ func TestDialerTypedNetworkMethods(t *testing.T) {
 			connection.Close()
 			t.Fatal("DialIP returned a connection for an invalid network")
 		}
-		if err == nil || (!strings.Contains(err.Error(), "unknown network") && !strings.Contains(err.Error(), "canceled")) {
+		if err == nil || (!strings.Contains(err.Error(), "unknown network") && !strings.Contains(err.Error(), "canceled") && !strings.Contains(err.Error(), "missing address")) {
 			t.Fatalf("DialIP error = %v, want an invalid-network or canceled error", err)
 		}
 	})

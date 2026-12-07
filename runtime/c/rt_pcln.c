@@ -432,25 +432,40 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
             if (n_seen < 1024) seen_gids[n_seen++] = gid;
             uint8_t wr = atomic_load_explicit(&c->wait_reason, memory_order_acquire);
             if (wr == LLGO2_WAIT_RUNNING) wr = LLGO2_WAIT_RUNNABLE;
-            if (!overflow && pos + 8 <= cap) {
-                uintptr_t wpc = 0;
-                if (c->frame) {
-                    llgo2_coro_frame_hdr* h = (llgo2_coro_frame_hdr*)c->frame;
-                    if (h->resume_fn) wpc = (uintptr_t)h->resume_fn + 1u;
+            // Walk the full suspended stackless coroutine chain (outer -> ... -> inner),
+            // then emit PCs inner-to-outer (Go traceback order: deepest frame first).
+            uintptr_t chain_pcs[1024];
+            int64_t nchain = 0;
+            if (c->frame) {
+                llgo2_coro_frame_hdr* h = (llgo2_coro_frame_hdr*)c->frame;
+                while (h && h != &c->leaf_frame && nchain < 1024) {
+                    if (h->resume_fn) {
+                        chain_pcs[nchain++] = (uintptr_t)h->resume_fn + 1u;
+                    }
+                    llgo2_coro_frame_hdr* next = h->child;
+                    if (next == h) break;
+                    h = next;
                 }
-                if (!wpc && c->entry_fn) wpc = (uintptr_t)c->entry_fn + 1u;
+            }
+            if (nchain == 0 && c->entry_fn) {
+                chain_pcs[nchain++] = (uintptr_t)c->entry_fn + 1u;
+            }
+            if (nchain == 0) continue;
+            if (!overflow && pos + 7 + nchain <= cap) {
                 out[pos + 0] = (uintptr_t)gid;
                 out[pos + 1] = (uintptr_t)wr;
                 out[pos + 2] = (uintptr_t)c->creator_gid;
                 out[pos + 3] = c->creator_pcs[0];
                 out[pos + 4] = c->creator_pcs[1];
                 out[pos + 5] = c->creator_pcs[2];
-                out[pos + 6] = 1u;
-                out[pos + 7] = wpc;
+                out[pos + 6] = (uintptr_t)nchain;
+                for (int64_t ci = 0; ci < nchain; ci++) {
+                    out[pos + 7 + ci] = chain_pcs[nchain - 1 - ci];
+                }
             } else {
                 overflow = true;
             }
-            pos += 8;
+            pos += 7 + nchain;
         }
     }
 

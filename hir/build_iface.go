@@ -1114,10 +1114,17 @@ func (b *builder) getOrCreateMethodExprThunk(fn *types2.Func, recvT types2.Type,
 		body.Stmts = []Stmt{{Kind: StmtExpr, Expr: callExpr}, {Kind: StmtReturn}}
 	}
 	var targetLine uint32
+	thunkFlags := FlagHasBody | FlagExportableBody
 	if monoFID != 0 && int(monoFID) < len(b.pkg.Funcs) {
 		targetLine = b.pkg.Funcs[monoFID].Line
+		if (b.pkg.Funcs[monoFID].Flags & FlagUintptrEscapes) != 0 {
+			thunkFlags |= FlagUintptrEscapes
+		}
 	} else if origFID, ok := b.funcMap[fn]; ok && int(origFID) < len(b.pkg.Funcs) {
 		targetLine = b.pkg.Funcs[origFID].Line
+		if (b.pkg.Funcs[origFID].Flags & FlagUintptrEscapes) != 0 {
+			thunkFlags |= FlagUintptrEscapes
+		}
 	} else if fn != nil {
 		targetLine = b.encodePos(fn.Pos())
 	}
@@ -1128,7 +1135,7 @@ func (b *builder) getOrCreateMethodExprThunk(fn *types2.Func, recvT types2.Type,
 		ParamNames:  pNames,
 		ParamTypes:  pTypes,
 		ResultTypes: rTypes,
-		Flags:       FlagHasBody | FlagExportableBody,
+		Flags:       thunkFlags,
 		Line:        targetLine,
 	})
 	b.pkg.Bodies[fid] = body
@@ -1437,10 +1444,17 @@ func (b *builder) getOrCreateBoundMethodThunk(fn *types2.Func, recvType types2.T
 		body.Stmts = []Stmt{{Kind: StmtExpr, Expr: callExpr}, {Kind: StmtReturn}}
 	}
 	var targetLine uint32
+	thunkFlags := FlagHasBody | FlagExportableBody
 	if monoFID != 0 && int(monoFID) < len(b.pkg.Funcs) {
 		targetLine = b.pkg.Funcs[monoFID].Line
+		if (b.pkg.Funcs[monoFID].Flags & FlagUintptrEscapes) != 0 {
+			thunkFlags |= FlagUintptrEscapes
+		}
 	} else if origFID, ok := b.funcMap[fn]; ok && int(origFID) < len(b.pkg.Funcs) {
 		targetLine = b.pkg.Funcs[origFID].Line
+		if (b.pkg.Funcs[origFID].Flags & FlagUintptrEscapes) != 0 {
+			thunkFlags |= FlagUintptrEscapes
+		}
 	} else if fn != nil {
 		targetLine = b.encodePos(fn.Pos())
 	}
@@ -1451,7 +1465,7 @@ func (b *builder) getOrCreateBoundMethodThunk(fn *types2.Func, recvType types2.T
 		ParamNames:  pNames,
 		ParamTypes:  pTypes,
 		ResultTypes: rTypes,
-		Flags:       FlagHasBody | FlagExportableBody,
+		Flags:       thunkFlags,
 		Line:        targetLine,
 	})
 	b.pkg.Bodies[fid] = body

@@ -513,6 +513,33 @@ func (b *builder) instantiateGenericFunc(origFn *types2.Func, fd *syntax.FuncDec
 	if fd != nil {
 		genLine = b.encodePos(fd.Pos())
 	}
+	genFlags := FlagHasBody | FlagExportableBody
+	metaCP := b.cp
+	if dcp, ok := b.genericCP[origFn]; ok && dcp != nil {
+		metaCP = dcp
+	}
+	if metaCP != nil && metaCP.Meta != nil {
+		if fm := metaCP.Meta.FuncByObj[origFn]; fm != nil {
+			if fm.NoInline {
+				genFlags |= FlagNoInline
+			}
+			if fm.NoSplit {
+				genFlags |= FlagNoSplit
+			}
+			if fm.NoEscape {
+				genFlags |= FlagNoEscape
+			}
+			if fm.UintptrEscape {
+				genFlags |= FlagUintptrEscapes
+			}
+			if fm.NoInterface {
+				genFlags |= FlagNoInterface
+			}
+			if fm.NonBlocking {
+				genFlags |= FlagNonBlocking
+			}
+		}
+	}
 	b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
 		ID:          fid,
 		Name:        b.pkg.Intern(monoSym),
@@ -521,7 +548,7 @@ func (b *builder) instantiateGenericFunc(origFn *types2.Func, fd *syntax.FuncDec
 		ParamNames:  pNames,
 		ParamTypes:  pTypes,
 		ResultTypes: rTypes,
-		Flags:       FlagHasBody | FlagExportableBody,
+		Flags:       genFlags,
 		Line:        genLine,
 	})
 

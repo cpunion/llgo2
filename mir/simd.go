@@ -104,41 +104,7 @@ const (
 // MidwayArchStringSym maps Go 1.27 simd Midway bodyless String() methods onto
 // the concrete 128-bit simd/archsimd String() implementation (identical ABI).
 func MidwayArchStringSym(sym string) string {
-	if !strings.HasPrefix(sym, "simd.") || !strings.HasSuffix(sym, ".String") {
-		return ""
-	}
-	recv := sym[len("simd.") : len(sym)-len(".String")]
-	switch recv {
-	case "Int8s":
-		return "simd/archsimd.Int8x16.String"
-	case "Int16s":
-		return "simd/archsimd.Int16x8.String"
-	case "Int32s":
-		return "simd/archsimd.Int32x4.String"
-	case "Int64s":
-		return "simd/archsimd.Int64x2.String"
-	case "Uint8s":
-		return "simd/archsimd.Uint8x16.String"
-	case "Uint16s":
-		return "simd/archsimd.Uint16x8.String"
-	case "Uint32s":
-		return "simd/archsimd.Uint32x4.String"
-	case "Uint64s":
-		return "simd/archsimd.Uint64x2.String"
-	case "Float32s":
-		return "simd/archsimd.Float32x4.String"
-	case "Float64s":
-		return "simd/archsimd.Float64x2.String"
-	case "Mask8s":
-		return "simd/archsimd.Mask8x16.String"
-	case "Mask16s":
-		return "simd/archsimd.Mask16x8.String"
-	case "Mask32s":
-		return "simd/archsimd.Mask32x4.String"
-	case "Mask64s":
-		return "simd/archsimd.Mask64x2.String"
-	}
-	return ""
+	return hir.MidwayArchStringSym(sym)
 }
 
 // MatchSIMDCall maps Go 1.27 `simd/archsimd` and `simd` (Midway) function and

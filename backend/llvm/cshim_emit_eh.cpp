@@ -203,6 +203,16 @@ void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
                     builder.SetInsertPoint(doneBB);
                     exitBBs[bi] = doneBB;
                 }
+            } else if (wv.aux_int == 8) {
+                llvm::Value* listArg = coro_has_defer
+                    ? static_cast<llvm::Value*>(llfn->getArg(0))
+                    : static_cast<llvm::Value*>(eh_dyn_list);
+                if (listArg) {
+                    const char* popSym = coro_has_defer ? "__llgo2_eh_coro_defer_pop" : "__llgo2_eh_defer_pop";
+                    llvals[vid] = builder.CreateCall(ul.getOrDeclareRuntime(popSym), {listArg});
+                } else {
+                    llvals[vid] = llvm::ConstantPointerNull::get(ptrTy);
+                }
             } else if (wv.aux_int == 4) {
                 if (coro_has_defer) {
                     llvm::Value* pi = builder.CreatePtrToInt(llfn->getArg(0), ul.wordIntTy());
@@ -255,6 +265,8 @@ void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
                 }
             } else if (wv.aux_int == 3) {
                 builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_defer_drain"), {panic_frame_alloca});
+            } else if (wv.aux_int == 8) {
+                llvals[vid] = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_defer_pop"), {panic_frame_alloca});
             } else if (wv.aux_int == 4) {
                 llvals[vid] = panic_frame_alloca;
             } else if ((wv.aux_int == 6 || wv.aux_int == 7) && !ul.is_wasm && !ul.is_embedded) {
@@ -361,6 +373,7 @@ void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_b
                    name == "__llgo2_eh_defer_pop" ||
                    name == "__llgo2_eh_coro_defer_push" ||
                    name == "__llgo2_eh_coro_defer_pop" ||
+                   name == "__llgo2_defer_pop" ||
                    name == "__llgo2_recover" ||
                    name == "__llgo2_recover_deferred" ||
                    name == "__llgo2_recover_inline" ||

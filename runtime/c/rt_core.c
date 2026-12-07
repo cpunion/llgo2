@@ -483,15 +483,10 @@ int64_t __llgo2_set_gomaxprocs(int64_t n) {
     if (n >= 1 && n <= LLGO2_MAX_P) {
         g_gomaxprocs = n;
 #if LLGO2_HAS_GMP
-        if (g_ps != NULL) {
-            int32_t idle = 0;
-            for (int32_t i = 0; i < (int32_t)n; i++) {
-                if (atomic_load_explicit(&g_ps[i].status, memory_order_acquire) == LLGO2_P_IDLE) {
-                    idle++;
-                }
-            }
-            atomic_store_explicit(&g_idle_p_count, idle, memory_order_release);
-        }
+#ifndef LLGO2_RT_SINGLE_TU
+        if (llgo2_gmp_on_set_gomaxprocs)
+#endif
+            llgo2_gmp_on_set_gomaxprocs(prev, n);
 #endif
     }
     return prev;

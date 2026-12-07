@@ -298,7 +298,8 @@ void emit_iface_invoke(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, con
         sigTid = ul.types[ifaceTid].fields[static_cast<size_t>(wv.aux_int)].type;
     }
     llvm::Type* ifSRetTy = nullptr;
-    auto* fty = ul.signatureToLLVMFuncType(sigTid, true, &ifSRetTy);
+    std::vector<llvm::Type*> ifIndirectTys;
+    auto* fty = ul.signatureToLLVMFuncType(sigTid, true, &ifSRetTy, &ifIndirectTys);
     std::vector<llvm::Value*> cargs;
     llvm::Value* ifSRetPtr = nullptr;
     unsigned argBase = 1;
@@ -312,10 +313,14 @@ void emit_iface_invoke(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, con
     uint16_t n_args = wv.arg_len >= 2 ? wv.arg_len - 2 : 0;
     for (uint16_t k = 0; k < n_args && (k + argBase) < fty->getNumParams(); k++) {
         uint32_t aid = fctx.arg_of(wv, 1 + k);
-        llvm::Value* av = ul.coerceValue(builder, llvals[aid], fty->getParamType(k + argBase), ul.isUnsignedType(wf.values[aid].type));
-        cargs.push_back(av);
+        unsigned pi = k + argBase;
+        llvm::Type* indTy = (pi < ifIndirectTys.size()) ? ifIndirectTys[pi] : nullptr;
+        cargs.push_back(marshal_go_call_arg(fctx, aid, fty->getParamType(pi), indTy));
     }
     llvm::CallInst* ci = builder.CreateCall(fty, fnPtr, cargs);
+    if (!fctx.is_tail_wrapper) {
+        ci->setTailCallKind(llvm::CallInst::TCK_NoTail);
+    }
     if (ifSRetTy != nullptr) {
         ci->addParamAttr(0, llvm::Attribute::getWithStructRetType(sess->ctx, ifSRetTy));
     }

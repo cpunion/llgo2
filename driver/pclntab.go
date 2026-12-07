@@ -759,8 +759,6 @@ func encodeObjPCLNFuncs(p *objPCLN, goarch string) ([]byte, []pclnEncodedFunc) {
 	for _, fn := range p.funcs {
 		if strings.HasSuffix(fn.sym, "$resume") {
 			hasResume[strings.TrimSuffix(fn.sym, "$resume")] = true
-		} else if strings.HasSuffix(fn.sym, "$coro") {
-			hasResume[strings.TrimSuffix(fn.sym, "$coro")] = true
 		}
 	}
 	seenSym := make(map[string]bool, len(p.funcs))

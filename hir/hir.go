@@ -10,6 +10,8 @@
 package hir
 
 import (
+	"strings"
+
 	"github.com/xgo-dev/llgo2/directive"
 )
 
@@ -349,6 +351,10 @@ func scanExprAtomics(pkg *Package, e *Expr, hasAny, hasCAS *bool) {
 	}
 	var sym string
 	switch e.Kind {
+	case ExprChanTryRecv, ExprChanTrySend:
+		// Non-blocking `select { case <-stop: ... default: ... }` polling inside `for {}`
+		// must be cooperatively preemptible so other goroutines can signal `stop` under GOMAXPROCS=1.
+		*hasAny = true
 	case ExprCall:
 		if pkg != nil && int(e.FuncRef) < len(pkg.Funcs) {
 			sym = pkg.Str(pkg.Funcs[e.FuncRef].Sym)
@@ -569,4 +575,44 @@ func (p *Package) InternFile(path string) uint32 {
 	idx := uint32(len(p.Files))
 	p.fileIdx[path] = idx
 	return idx
+}
+
+// MidwayArchStringSym maps Go 1.27 simd Midway bodyless String() methods onto
+// the concrete 128-bit simd/archsimd String() implementation (identical ABI).
+func MidwayArchStringSym(sym string) string {
+	if !strings.HasPrefix(sym, "simd.") || !strings.HasSuffix(sym, ".String") {
+		return ""
+	}
+	recv := sym[len("simd.") : len(sym)-len(".String")]
+	switch recv {
+	case "Int8s":
+		return "simd/archsimd.Int8x16.String"
+	case "Int16s":
+		return "simd/archsimd.Int16x8.String"
+	case "Int32s":
+		return "simd/archsimd.Int32x4.String"
+	case "Int64s":
+		return "simd/archsimd.Int64x2.String"
+	case "Uint8s":
+		return "simd/archsimd.Uint8x16.String"
+	case "Uint16s":
+		return "simd/archsimd.Uint16x8.String"
+	case "Uint32s":
+		return "simd/archsimd.Uint32x4.String"
+	case "Uint64s":
+		return "simd/archsimd.Uint64x2.String"
+	case "Float32s":
+		return "simd/archsimd.Float32x4.String"
+	case "Float64s":
+		return "simd/archsimd.Float64x2.String"
+	case "Mask8s":
+		return "simd/archsimd.Mask8x16.String"
+	case "Mask16s":
+		return "simd/archsimd.Mask16x8.String"
+	case "Mask32s":
+		return "simd/archsimd.Mask32x4.String"
+	case "Mask64s":
+		return "simd/archsimd.Mask64x2.String"
+	}
+	return ""
 }

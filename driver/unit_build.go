@@ -276,6 +276,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				return nil, err
 			}
 			mfn.Name = sym
+			mfn.NoInline = (fs.Flags & hir.FlagNoInline) != 0
 			if err := mir.Verify(mfn); err != nil {
 				return nil, fmt.Errorf("MIR verification failed for %s: %w", sym, err)
 			}
@@ -367,6 +368,56 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		}
 	}
 
+	// Preserve Go call frames for intra-package callers of runtime.Caller/Callers/Stack
+	// (up to 2 hops, e.g. callerOuter -> callerMiddle -> callerInner -> runtime.Caller,
+	// or log.Printf -> log.Output -> runtime.Caller) so LLVM inlining does not erase frames.
+	if len(unit.Funcs) > 0 {
+		callerNoInline := make(map[string]bool)
+		for _, fn := range unit.Funcs {
+			for i := range fn.Values {
+				v := &fn.Values[i]
+				if v.Op == mir.OpCall && (v.AuxSym == "runtime.Caller" || v.AuxSym == "runtime.Callers" ||
+					v.AuxSym == "runtime.Stack" || v.AuxSym == "runtime/debug.Stack") {
+					callerNoInline[fn.Name] = true
+					break
+				}
+			}
+		}
+		for hop := 0; hop < 2 && len(callerNoInline) > 0; hop++ {
+			var next []string
+			for _, fn := range unit.Funcs {
+				if callerNoInline[fn.Name] {
+					continue
+				}
+				for i := range fn.Values {
+					v := &fn.Values[i]
+					if v.Op == mir.OpCall && callerNoInline[v.AuxSym] {
+						next = append(next, fn.Name)
+						break
+					}
+				}
+			}
+			if len(next) == 0 {
+				break
+			}
+			for _, sym := range next {
+				callerNoInline[sym] = true
+			}
+		}
+		if len(callerNoInline) > 0 {
+			for _, fn := range unit.Funcs {
+				if callerNoInline[fn.Name] {
+					fn.NoInline = true
+				}
+			}
+			for i := range unit.Decls {
+				if callerNoInline[unit.Decls[i].Sym] {
+					unit.Decls[i].NoInline = true
+				}
+			}
+		}
+	}
+
 	// Stage 3B (1A): Pure M:N Stackless Coroutines on all native targets!
 	//   - Native OS targets: Single-Body Lazy-Materialization (`try_sync` + `resume`),
 	//     zero mmap goroutine stacks, zero context-switch asm, zero heap alloc on
@@ -430,6 +481,10 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				ResultTypes: flattenResultTypes(nc.ResultType),
 				IsCoro:      true,
 			}
+			if nc.BodyFunc != nil {
+				bodyDecl.NoInline = nc.BodyFunc.NoInline
+				bodyDecl.TargetFeatures = nc.BodyFunc.TargetFeatures
+			}
 			classifyFuncDecl(spec, unit.Types, &bodyDecl)
 			unit.Decls = append(unit.Decls, bodyDecl)
 			if nc.ResumeFunc != nil {
@@ -466,6 +521,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 						Sym:         coroSym,
 						ParamTypes:  bodyParams,
 						ResultTypes: origDecl.ResultTypes,
+						NoInline:    origDecl.NoInline,
 						IsExternal:  true,
 						IsCoro:      true,
 					}

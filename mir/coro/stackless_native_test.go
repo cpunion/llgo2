@@ -257,3 +257,52 @@ func TestRegisterReturnABIAndMemPhiNonPromotion(t *testing.T) {
 		}
 	}
 }
+
+func TestStacklessNativePreservesNoInlineAndMidwaySym(t *testing.T) {
+	if got := hir.MidwayArchStringSym("simd.Uint8s.String"); got != "simd/archsimd.Uint8x16.String" {
+		t.Fatalf("MidwayArchStringSym(simd.Uint8s.String) = %q, want simd/archsimd.Uint8x16.String", got)
+	}
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	pkg := &hir.Package{Path: "demo", Name: "demo"}
+	pkg.Types = []hir.TypeDesc{
+		{},
+		{Kind: hir.TypeInt, Size: 8, Align: 8},
+		{Kind: hir.TypeChan, Elem: 1, Size: 8, Align: 8},
+	}
+	intTid := hir.TypeID(1)
+	chanTid := hir.TypeID(2)
+
+	fn := mir.NewFunc("demo.noinlineRecv", spec)
+	fn.NoInline = true
+	fn.TargetFeatures = "+neon"
+	chP := fn.Emit(0, mir.OpParam, chanTid, 0, "ch", 0, 1)
+	rv := fn.Emit(0, mir.OpChanRecv, intTid, 8, "", 0, 2, chP, mir.ValueID(0))
+	fn.SetReturn(0, rv, rv)
+
+	ext := &ExternalMaySuspend{
+		WholeProgram: true,
+		Funcs:        map[string]bool{"demo.noinlineRecv": true},
+		IfaceMethods: map[string]bool{},
+		ClosureSigs:  map[string]bool{},
+	}
+	res, err := LowerNativeStacklessUnit(
+		[]*mir.Func{fn}, pkg,
+		map[string][]hir.TypeID{"demo.noinlineRecv": {chanTid}},
+		map[string]hir.TypeID{"demo.noinlineRecv": intTid},
+		map[string]bool{},
+		ext, 8, "",
+	)
+	if err != nil {
+		t.Fatalf("LowerNativeStacklessUnit failed: %v", err)
+	}
+	if len(res.Coros) != 1 {
+		t.Fatalf("expected 1 coro, got %d", len(res.Coros))
+	}
+	bf := res.Coros[0].BodyFunc
+	if !bf.NoInline {
+		t.Fatalf("expected BodyFunc to preserve NoInline=true")
+	}
+	if bf.TargetFeatures != "+neon" {
+		t.Fatalf("expected BodyFunc to preserve TargetFeatures=+neon, got %q", bf.TargetFeatures)
+	}
+}

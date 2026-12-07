@@ -142,17 +142,29 @@ llvm::StructType* UnitLowering::ifaceStructTy() {
     return go_iface_ty;
 }
 
-llvm::FunctionType* UnitLowering::signatureToLLVMFuncType(uint32_t sigTid, bool withLeadingPtr, llvm::Type** outSRetTy) {
+llvm::FunctionType* UnitLowering::signatureToLLVMFuncType(
+    uint32_t sigTid, bool withLeadingPtr, llvm::Type** outSRetTy,
+    std::vector<llvm::Type*>* outIndirectParamTys) {
     if (outSRetTy) *outSRetTy = nullptr;
+    if (outIndirectParamTys) outIndirectParamTys->clear();
     std::vector<llvm::Type*> params;
     std::vector<llvm::Type*> results;
     if (withLeadingPtr) {
         params.push_back(llvm::PointerType::getUnqual(ctx));
+        if (outIndirectParamTys) outIndirectParamTys->push_back(nullptr);
     }
     if (sigTid < types.size() && types[sigTid].kind == TypeSignature) {
+        auto* ptrTy = llvm::PointerType::getUnqual(ctx);
         for (const auto& f : types[sigTid].fields) {
             if (f.offset == 0) {
-                params.push_back(toLLVMType(f.type));
+                llvm::Type* pty = toLLVMType(f.type);
+                if (go_type_uses_indirect_param(mod, pty)) {
+                    params.push_back(ptrTy);
+                    if (outIndirectParamTys) outIndirectParamTys->push_back(pty);
+                } else {
+                    params.push_back(pty);
+                    if (outIndirectParamTys) outIndirectParamTys->push_back(nullptr);
+                }
             } else {
                 results.push_back(toLLVMType(f.type));
             }
@@ -167,6 +179,7 @@ llvm::FunctionType* UnitLowering::signatureToLLVMFuncType(uint32_t sigTid, bool 
     if (go_type_uses_sret(mod, retTy)) {
         if (outSRetTy) *outSRetTy = retTy;
         params.insert(params.begin(), llvm::PointerType::getUnqual(ctx));
+        if (outIndirectParamTys) outIndirectParamTys->insert(outIndirectParamTys->begin(), nullptr);
         retTy = llvm::Type::getVoidTy(ctx);
     }
     return llvm::FunctionType::get(retTy, params, false);
@@ -443,7 +456,7 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
     } else if (sym == "__llgo2_eh_end_catch" || sym == "__llgo2_eh_coro_handle_exit") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy}, false);
-    } else if (sym == "__llgo2_eh_defer_pop" || sym == "__llgo2_eh_coro_defer_pop") {
+    } else if (sym == "__llgo2_eh_defer_pop" || sym == "__llgo2_eh_coro_defer_pop" || sym == "__llgo2_defer_pop") {
         ft = llvm::FunctionType::get(ptrTy, {ptrTy}, false);
     } else if (sym == "setjmp" || sym == "_setjmp" || sym == "__llgo2_setjmp") {
         ft = llvm::FunctionType::get(llvm::Type::getInt32Ty(ctx), {ptrTy}, false);

@@ -821,7 +821,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			}
 		}
 		if reachCacheKey != "" && reachRep != nil && cache != nil {
-			plan := buildReachPlanFromReport(pkgs, hirReaders, reachRep, pruneReflect, maySuspendFP, allInitSyms, entryPath)
+			plan := buildReachPlanFromReport(pkgs, hirReaders, reachRep, pruneReflect, maySuspendIdx, allInitSyms, entryPath)
 			_ = cache.StoreReach(reachCacheKey, encodeReachPlan(plan))
 		}
 	}
@@ -900,12 +900,12 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		} else if pruneReflect {
 			objKey = aid + "_nr"
 		}
+		if msFP := maySuspendIdx.PkgFingerprint(pf.ImportPath); msFP != "" {
+			objKey += "_ms_" + msFP
+		}
 		r := hirReaders[pf.ImportPath]
 		if r != nil && r.Pkg != nil && r.Pkg.Name == "main" {
 			objKey += "_em_" + mainInitHash
-		}
-		if maySuspendFP != "" {
-			objKey += "_ms_" + maySuspendFP
 		}
 		if req.Opts.FloatToUint32Sat {
 			objKey += "_f2u"

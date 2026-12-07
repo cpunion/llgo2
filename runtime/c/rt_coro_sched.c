@@ -418,6 +418,7 @@ static void* sysmon_pthread_entry(void* arg) {
         }
     }
     llgo2_os_mutex_unlock(&g_sysmon_mu);
+    atomic_store_explicit(&g_bg_sysmon_started, false, memory_order_release);
     return NULL;
 }
 #else
@@ -427,9 +428,12 @@ void __llgo2_sched_ensure_bg(void) {}
 static void llgo2_gmp_init_once(void);
 static void llgo2_m_schedule_loop(bool stop_on_init);
 
+static _Atomic bool g_main_sched_started = false;
+
 void __llgo2_sched_run(void) {
     llgo2_gmp_init_once();
     atomic_store_explicit(&g_sched_done, false, memory_order_release);
+    atomic_store_explicit(&g_main_sched_started, true, memory_order_release);
     llgo2_m_schedule_loop(false);
 }
 
@@ -595,7 +599,7 @@ static bool gmp_any_stealable_work_exists(void) {
 // Returns true if g was placed into an empty runnext while p->runq was also empty
 // (single-waiter handoff candidate).
 static bool p_runq_put(llgo2_p* p, llgo2_coro* g, bool next) {
-    if (!p) {
+    if (!p || p->id >= g_gomaxprocs) {
         gmp_global_push(g);
         return false;
     }
@@ -765,15 +769,19 @@ static llgo2_p* p_acquire_idle(llgo2_p* prefer) {
     return NULL;
 }
 
+static inline void gmp_wakep(void);
+
 static void p_release_idle(llgo2_m_state* m) {
     llgo2_p* p = atomic_exchange_explicit(&m->cur_p, (llgo2_p*)NULL, memory_order_acq_rel);
     if (p) {
         m->old_p = p;
         int32_t np = (int32_t)(g_gomaxprocs > 1 ? g_gomaxprocs : 1);
+        bool drained = false;
         if (p->id >= np) {
             llgo2_coro* stranded;
             while ((stranded = p_runq_get(p)) != NULL) {
                 gmp_global_push(stranded);
+                drained = true;
             }
         }
         if (!p_has_work(p)) {
@@ -782,6 +790,9 @@ static void p_release_idle(llgo2_m_state* m) {
         atomic_store_explicit(&p->status, LLGO2_P_IDLE, memory_order_release);
         if (p->id < np) {
             atomic_fetch_add_explicit(&g_idle_p_count, 1, memory_order_seq_cst);
+        }
+        if (drained) {
+            gmp_wakep();
         }
     }
 }
@@ -914,10 +925,6 @@ static void llgo2_run_coro_chain(llgo2_m_state* my_m, llgo2_p* cur_p, llgo2_coro
         atomic_store_explicit(&my_m->cur_coro, (uintptr_t)g, memory_order_release);
         llgo2_synctest_bubble* prev_b = tls_cur_bubble;
         tls_cur_bubble = g->bubble;
-#ifndef LLGO2_RT_SINGLE_TU
-        if (llgo2_set_tls_panic_on_fault)
-#endif
-            llgo2_set_tls_panic_on_fault(g->panic_on_fault);
 
         llgo2_gc_frame* saved_gc = __llgo2_tls.gc_frame;
         __llgo2_tls.gc_frame = NULL;
@@ -962,10 +969,6 @@ static void llgo2_run_coro_chain(llgo2_m_state* my_m, llgo2_p* cur_p, llgo2_coro
         }
 
         __llgo2_tls.gc_frame = saved_gc;
-#ifndef LLGO2_RT_SINGLE_TU
-        if (llgo2_get_tls_panic_on_fault)
-#endif
-            g->panic_on_fault = llgo2_get_tls_panic_on_fault();
         tls_cur_bubble = prev_b;
         tls_cur_coro = NULL;
         __llgo2_tls.cur_coro = NULL;
@@ -1246,7 +1249,9 @@ static void llgo2_m_schedule_loop(bool stop_on_init) {
         if (stop_on_init && __builtin_expect(atomic_load_explicit(&g_init_susp_done, memory_order_acquire), 0)) {
             return;
         }
-        if (!stop_on_init && atomic_load_explicit(&g_total_coros, memory_order_acquire) == 0) {
+        if (!stop_on_init &&
+            atomic_load_explicit(&g_main_sched_started, memory_order_acquire) &&
+            atomic_load_explicit(&g_total_coros, memory_order_acquire) == 0) {
             atomic_store_explicit(&g_sched_done, true, memory_order_release);
             llgo2_gmp_wake_all();
             return;
@@ -1290,6 +1295,7 @@ static void* gmp_worker_entry(void* arg) {
     llgo2_m_schedule_loop(false);
     p_release_idle(my_m);
     llgo2_m_state_release(my_m);
+    atomic_fetch_sub_explicit(&g_gmp_workers_total, 1, memory_order_release);
     return NULL;
 }
 
@@ -1776,6 +1782,15 @@ LLGO2_RT_DEF void llgo2_p_release_for_syscall(llgo2_m_state* m) {
         m->old_p = p;
         m->in_syscall_p = 1;
         atomic_fetch_add_explicit(&g_syscall_p_count, 1, memory_order_acq_rel);
+        int32_t np = (int32_t)(g_gomaxprocs > 1 ? g_gomaxprocs : 1);
+        bool drained = false;
+        if (p->id >= np) {
+            llgo2_coro* stranded;
+            while ((stranded = p_runq_get(p)) != NULL) {
+                gmp_global_push(stranded);
+                drained = true;
+            }
+        }
         bool has_work = p_has_work(p);
         if (has_work) {
             p->direct_handoffs = 0;
@@ -1783,8 +1798,10 @@ LLGO2_RT_DEF void llgo2_p_release_for_syscall(llgo2_m_state* m) {
             atomic_fetch_and_explicit(&g_active_p_mask, ~(1ULL << (uint32_t)p->id), memory_order_release);
         }
         atomic_store_explicit(&p->status, LLGO2_P_IDLE, memory_order_release);
-        atomic_fetch_add_explicit(&g_idle_p_count, 1, memory_order_seq_cst);
-        if (has_work || atomic_load_explicit(&g_gmp_rq_len, memory_order_acquire) > 0) {
+        if (p->id < np) {
+            atomic_fetch_add_explicit(&g_idle_p_count, 1, memory_order_seq_cst);
+        }
+        if (drained || has_work || atomic_load_explicit(&g_gmp_rq_len, memory_order_acquire) > 0) {
             gmp_wakep();
         }
     }
@@ -1829,17 +1846,60 @@ LLGO2_RT_DEF void llgo2_gmp_sysmon_retake(llgo2_m_state* m) {
         m->old_p = p;
         atomic_fetch_or_explicit(&m->detached, LLGO2_DETACH_SYSMON, memory_order_release);
         atomic_fetch_add_explicit(&g_detached_m_count, 1, memory_order_relaxed);
-        bool has_work = p_has_work(p) || (atomic_load_explicit(&g_gmp_rq_len, memory_order_acquire) > 0);
+        int32_t np = (int32_t)(g_gomaxprocs > 1 ? g_gomaxprocs : 1);
+        bool drained = false;
+        if (p->id >= np) {
+            llgo2_coro* stranded;
+            while ((stranded = p_runq_get(p)) != NULL) {
+                gmp_global_push(stranded);
+                drained = true;
+            }
+        }
+        bool has_work = drained || p_has_work(p) || (atomic_load_explicit(&g_gmp_rq_len, memory_order_acquire) > 0);
         if (p_has_work(p)) {
             p->direct_handoffs = 0;
         } else {
             atomic_fetch_and_explicit(&g_active_p_mask, ~(1ULL << (uint32_t)p->id), memory_order_release);
         }
         atomic_store_explicit(&p->status, LLGO2_P_IDLE, memory_order_release);
-        atomic_fetch_add_explicit(&g_idle_p_count, 1, memory_order_seq_cst);
+        if (p->id < np) {
+            atomic_fetch_add_explicit(&g_idle_p_count, 1, memory_order_seq_cst);
+        }
         if (has_work) {
             gmp_wakep();
         }
+    }
+}
+
+LLGO2_RT_DEF void llgo2_gmp_on_set_gomaxprocs(int64_t prev, int64_t n) {
+    if (g_ps == NULL) return;
+    bool drained = false;
+    if (n < prev) {
+        int32_t hi = (int32_t)prev;
+        if (hi > LLGO2_MAX_P) hi = LLGO2_MAX_P;
+        for (int32_t i = (int32_t)n; i < hi; i++) {
+            uint32_t st = LLGO2_P_IDLE;
+            if (atomic_compare_exchange_strong_explicit(
+                    &g_ps[i].status, &st, LLGO2_P_RUNNING, memory_order_acq_rel, memory_order_relaxed)) {
+                llgo2_coro* stranded;
+                while ((stranded = p_runq_get(&g_ps[i])) != NULL) {
+                    gmp_global_push(stranded);
+                    drained = true;
+                }
+                atomic_fetch_and_explicit(&g_active_p_mask, ~(1ULL << (uint32_t)i), memory_order_release);
+                atomic_store_explicit(&g_ps[i].status, LLGO2_P_IDLE, memory_order_release);
+            }
+        }
+    }
+    int32_t idle = 0;
+    for (int32_t i = 0; i < (int32_t)n; i++) {
+        if (atomic_load_explicit(&g_ps[i].status, memory_order_acquire) == LLGO2_P_IDLE) {
+            idle++;
+        }
+    }
+    atomic_store_explicit(&g_idle_p_count, idle, memory_order_release);
+    if (drained || (n > prev && gmp_any_work_exists())) {
+        gmp_wakep();
     }
 }
 

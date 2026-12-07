@@ -1848,6 +1848,18 @@ void lowerFunctionGCFrame(llvm::Function& F,
         }
     }
 
+    // When F has DWARF EH landingpads, an async hardware fault (SIGSEGV under
+    // debug.SetPanicOnFault) can transfer directly into eh.lpad without traversing
+    // an LLVM `invoke` edge. Spill `gcSlotPtr` to a volatile entry slot so landingpads,
+    // returns, and TLS-reusing calls never read an uninitialized register spill!
+    llvm::AllocaInst* lpadGcSlotAI = nullptr;
+    if (!useLazyPush && !lpads.empty() && gcSlotPtr) {
+        llvm::IRBuilder<> sb(&entryBB, entryBB.begin());
+        lpadGcSlotAI = sb.CreateAlloca(ptrTy, nullptr, "gc.slot.eh");
+        auto* st = eb.CreateStore(gcSlotPtr, lpadGcSlotAI);
+        st->setVolatile(true);
+    }
+
     // 10. Emit definition-site stores for every active SSA root!
     for (uint32_t ai = 0; ai < numActive; ai++) {
         const RootKey& rk = roots[activeList[ai]];
@@ -1989,14 +2001,22 @@ void lowerFunctionGCFrame(llvm::Function& F,
                 }
             }
             for (llvm::CallInst* CI : tlsCalls) {
-                CI->replaceAllUsesWith(gcSlotPtr);
+                if (lpadGcSlotAI) {
+                    llvm::IRBuilder<> tb(CI);
+                    if (auto dl = locFor(CI)) tb.SetCurrentDebugLocation(dl);
+                    llvm::Value* slotP = tb.CreateLoad(ptrTy, lpadGcSlotAI, /*isVolatile=*/true, "tls.reuse");
+                    CI->replaceAllUsesWith(slotP);
+                } else {
+                    CI->replaceAllUsesWith(gcSlotPtr);
+                }
                 CI->eraseFromParent();
             }
         }
         for (llvm::LandingPadInst* LP : lpads) {
             llvm::IRBuilder<> lb(LP->getNextNode());
             if (auto dl = locFor(LP)) lb.SetCurrentDebugLocation(dl);
-            lb.CreateStore(frameAI, gcSlotPtr);
+            llvm::Value* slotP = lpadGcSlotAI ? lb.CreateLoad(ptrTy, lpadGcSlotAI, /*isVolatile=*/true) : gcSlotPtr;
+            lb.CreateStore(frameAI, slotP);
         }
         for (llvm::BasicBlock& BB : F) {
             llvm::Instruction* Term = BB.getTerminator();
@@ -2004,8 +2024,9 @@ void lowerFunctionGCFrame(llvm::Function& F,
                 llvm::isa_and_nonnull<llvm::ResumeInst>(Term)) {
                 llvm::IRBuilder<> rb(Term);
                 if (auto dl = locFor(Term)) rb.SetCurrentDebugLocation(dl);
+                llvm::Value* slotP = lpadGcSlotAI ? rb.CreateLoad(ptrTy, lpadGcSlotAI, /*isVolatile=*/true) : gcSlotPtr;
                 llvm::Value* prevV = rb.CreateLoad(ptrTy, frameAI);
-                rb.CreateStore(prevV, gcSlotPtr);
+                rb.CreateStore(prevV, slotP);
             }
         }
     }

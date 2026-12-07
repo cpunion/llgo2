@@ -339,6 +339,22 @@ void __llgo2_eh_dyn_defer_restore(void* raw_frame, void* saved) {
     }
 }
 
+void* __llgo2_defer_pop(void* raw_frame) {
+    llgo2_panic_frame* f = (llgo2_panic_frame*)raw_frame;
+    if (!f) return NULL;
+    while (f->defers_len > 0) {
+        llgo2_defer_entry d = f->defers[--f->defers_len];
+        if (d.fv) return d.fv;
+    }
+    if (f->defers) {
+        if (f->defers != f->inline_defers) free(f->defers);
+        f->defers = NULL;
+        f->defers_len = 0;
+        f->defers_cap = 0;
+    }
+    return NULL;
+}
+
 void __llgo2_defer_drain(void* raw_frame) {
     llgo2_panic_frame* f = (llgo2_panic_frame*)raw_frame;
     if (!f) return;

@@ -239,11 +239,11 @@ func computeReachCacheKey(targetFP string, pkgs []*PackageFiles, actionIDs map[s
 	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
-func buildReachPlanFromReport(pkgs []*PackageFiles, hirReaders map[string]*hir.Reader, reachRep *reach.Report, pruneReflect bool, maySuspendFP string, allInitSyms []string, entryPath string) *cachedReachPlan {
+func buildReachPlanFromReport(pkgs []*PackageFiles, hirReaders map[string]*hir.Reader, reachRep *reach.Report, pruneReflect bool, maySuspendIdx *maySuspendIndex, allInitSyms []string, entryPath string) *cachedReachPlan {
 	plan := &cachedReachPlan{
 		pruneReflect:     pruneReflect,
 		runtimeInitFlags: reachRep.RuntimeInitFlags(),
-		maySuspendFP:     maySuspendFP,
+		maySuspendFP:     "",
 		allInitSyms:      append([]string(nil), allInitSyms...),
 		pkgs:             make(map[string]cachedPkgReachMeta, len(pkgs)),
 	}
@@ -267,6 +267,9 @@ func buildReachPlanFromReport(pkgs []*PackageFiles, hirReaders map[string]*hir.R
 			keepFuncs := reachRep.ReachableFuncs[impPath]
 			prunedInit := reachRep.PrunedInitStmts[impPath]
 			m.objKeySuffix = "_f" + hashReachKey(keepFuncs, prunedInit, pruneReflect)
+			if msFP := maySuspendIdx.PkgFingerprint(impPath); msFP != "" {
+				m.objKeySuffix += "_ms_" + msFP
+			}
 			m.pkgWeight = len(keepFuncs)
 			if impPath == entryPath {
 				plan.entryKeepFuncs = keepFuncs

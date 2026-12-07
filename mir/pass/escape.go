@@ -1463,6 +1463,260 @@ func SinkColdHeapAllocs(fn *mir.Func) {
 	sinkColdHeapAllocs(fn, computeLoopBlocks(fn))
 }
 
+// TrySplitColdPromotedAlloc keeps a Block-0 stack OpAlloc `aid` on the stack for
+// the fast path and materializes a heap copy (`OpHeapAlloc` + load/store) ONLY
+// at the entry of the lowest closed non-loop exit region dominated by a block
+// `domBlk != 0` covering all `unsafeUseBlks`. Returns true if the split succeeded.
+func TrySplitColdPromotedAlloc(fn *mir.Func, aid mir.ValueID, sz int64, unsafeUseBlks []mir.BlockID, rootAlloc []mir.ValueID) bool {
+	if fn == nil || len(fn.Blocks) <= 1 || int(aid) >= len(fn.Values) || len(unsafeUseBlks) == 0 {
+		return false
+	}
+	av := fn.Values[aid]
+	if av.Op != mir.OpAlloc || av.Block != 0 {
+		return false
+	}
+	nBlks := len(fn.Blocks)
+	idom := computeEscIDom(fn)
+	inLoop := computeLoopBlocks(fn)
+	domDepth := make([]int, nBlks)
+	for bi := 1; bi < nBlks; bi++ {
+		if idom[bi] == mir.NoBlock {
+			continue
+		}
+		d := 0
+		cur := mir.BlockID(bi)
+		for cur != 0 && cur != mir.NoBlock && d <= nBlks {
+			cur = idom[cur]
+			d++
+		}
+		domDepth[bi] = d
+	}
+	nca := func(a, b mir.BlockID) mir.BlockID {
+		if a == mir.NoBlock {
+			return b
+		}
+		if b == mir.NoBlock {
+			return a
+		}
+		for a != b {
+			if domDepth[a] > domDepth[b] {
+				a = idom[a]
+			} else if domDepth[b] > domDepth[a] {
+				b = idom[b]
+			} else {
+				a = idom[a]
+				b = idom[b]
+			}
+			if a == mir.NoBlock || b == mir.NoBlock {
+				return 0
+			}
+		}
+		return a
+	}
+
+	domBlk := mir.NoBlock
+	for _, ub := range unsafeUseBlks {
+		if int(ub) >= nBlks || (ub != 0 && idom[ub] == mir.NoBlock) {
+			return false
+		}
+		domBlk = nca(domBlk, ub)
+		if domBlk == 0 {
+			return false
+		}
+	}
+	if domBlk == 0 || domBlk == mir.NoBlock {
+		return false
+	}
+
+	buildDomSet := func(root mir.BlockID) []bool {
+		ds := make([]bool, nBlks)
+		ds[root] = true
+		for bi := 1; bi < nBlks; bi++ {
+			cur := mir.BlockID(bi)
+			for steps := 0; cur != 0 && cur != mir.NoBlock && steps <= nBlks; steps++ {
+				if cur == root {
+					ds[bi] = true
+					break
+				}
+				cur = idom[cur]
+			}
+		}
+		return ds
+	}
+
+	var domSet []bool
+	for domBlk != 0 && domBlk != mir.NoBlock {
+		if !inLoop[domBlk] {
+			ds := buildDomSet(domBlk)
+			ok := true
+			// Closed exit region: no backedge into domBlk and no edge leaving ds.
+			for _, p := range fn.Blocks[domBlk].Preds {
+				if int(p) < nBlks && ds[p] {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				for bi := 0; bi < nBlks && ok; bi++ {
+					if !ds[bi] {
+						continue
+					}
+					for _, s := range fn.Blocks[bi].Succs {
+						if int(s) >= nBlks || !ds[s] {
+							ok = false
+							break
+						}
+					}
+				}
+			}
+			// No OpPhi in domBlk may use aid directly, and no derived pointer of aid
+			// defined outside ds may be used inside ds.
+			if ok {
+				tb := &fn.Blocks[domBlk]
+				for _, uid := range tb.Values {
+					uv := &fn.Values[uid]
+					if uv.Op != mir.OpPhi {
+						break
+					}
+					for _, a := range fn.ValueArgs(uid) {
+						if a == aid || (int(a) < len(rootAlloc) && rootAlloc[a] == aid) {
+							ok = false
+							break
+						}
+					}
+					if !ok {
+						break
+					}
+				}
+			}
+			if ok {
+				for bi := 0; bi < nBlks && ok; bi++ {
+					if !ds[bi] {
+						continue
+					}
+					b := &fn.Blocks[bi]
+					checkExternalDerived := func(a mir.ValueID) bool {
+						if a == mir.NoValue || a == aid || int(a) >= len(rootAlloc) || rootAlloc[a] != aid {
+							return true
+						}
+						return ds[fn.Values[a].Block]
+					}
+					if !checkExternalDerived(b.Cond) || !checkExternalDerived(b.RetVal) {
+						ok = false
+						break
+					}
+					for _, uid := range b.Values {
+						for _, a := range fn.ValueArgs(uid) {
+							if !checkExternalDerived(a) {
+								ok = false
+								break
+							}
+						}
+						if !ok {
+							break
+						}
+					}
+				}
+			}
+			if ok {
+				domSet = ds
+				break
+			}
+		}
+		domBlk = idom[domBlk]
+	}
+	if domBlk == 0 || domBlk == mir.NoBlock || domSet == nil {
+		return false
+	}
+
+	// Find entry insertion point and live incoming memory token in domBlk.
+	tb := &fn.Blocks[domBlk]
+	insPos := 0
+	memIn := mir.NoValue
+	for insPos < len(tb.Values) && fn.Values[tb.Values[insPos]].Op == mir.OpPhi {
+		if (fn.Values[tb.Values[insPos]].Flags & mir.FlagIsMem) != 0 {
+			memIn = tb.Values[insPos]
+		}
+		insPos++
+	}
+	if memIn == mir.NoValue {
+		for k := insPos; k < len(tb.Values); k++ {
+			uv := &fn.Values[tb.Values[k]]
+			if uv.Op.RequiresMem() && uv.ArgLen > 0 {
+				m := fn.Args[uv.ArgOff+uint32(uv.ArgLen-1)]
+				if int(m) < len(fn.Values) && (fn.Values[m].Flags&mir.FlagIsMem) != 0 {
+					memIn = m
+					break
+				}
+			}
+		}
+	}
+	if memIn == mir.NoValue && tb.TermMem != mir.NoValue && int(tb.TermMem) < len(fn.Values) &&
+		(fn.Values[tb.TermMem].Flags&mir.FlagIsMem) != 0 {
+		memIn = tb.TermMem
+	}
+	if memIn == mir.NoValue {
+		return false
+	}
+	// Ensure memIn is defined strictly before insPos (outside domSet, or as a phi in domBlk).
+	memInBlk := fn.Values[memIn].Block
+	if domSet[memInBlk] && memInBlk != domBlk {
+		return false
+	}
+
+	// Emit heap clone (`h = OpHeapAlloc`, `ld = OpLoad(aid)`, `st = OpStore(h, ld)`)
+	// and splice right at insPos in domBlk.
+	h := fn.Emit(domBlk, mir.OpHeapAlloc, av.Type, sz, av.AuxSym, mir.FlagEscapes, av.Line, memIn)
+	ld := fn.Emit(domBlk, mir.OpLoad, av.Type, 0, "", 0, av.Line, aid, h)
+	st := fn.Emit(domBlk, mir.OpStore, 0, 0, "", 0, av.Line, h, ld, h)
+
+	tb = &fn.Blocks[domBlk]
+	nAfter := len(tb.Values)
+	copy(tb.Values[insPos+3:nAfter], tb.Values[insPos:nAfter-3])
+	tb.Values[insPos+0] = h
+	tb.Values[insPos+1] = ld
+	tb.Values[insPos+2] = st
+
+	// Rewire every reference to `aid` -> `h` and incoming `memIn` -> `st` inside domSet.
+	for bi := 0; bi < nBlks; bi++ {
+		if !domSet[bi] {
+			continue
+		}
+		b := &fn.Blocks[bi]
+		if b.Cond == aid {
+			b.Cond = h
+		}
+		if b.RetVal == aid {
+			b.RetVal = h
+		}
+		if b.TermMem == memIn {
+			b.TermMem = st
+		}
+		startK := 0
+		if mir.BlockID(bi) == domBlk {
+			startK = insPos + 3
+		}
+		for k := startK; k < len(b.Values); k++ {
+			uid := b.Values[k]
+			uv := &fn.Values[uid]
+			memPos := -1
+			if uv.Op.RequiresMem() && uv.ArgLen > 0 {
+				memPos = int(uv.ArgLen) - 1
+			}
+			for j := 0; j < int(uv.ArgLen); j++ {
+				ai := int(uv.ArgOff) + j
+				a := fn.Args[ai]
+				if (j == memPos || (uv.Op == mir.OpPhi && (uv.Flags&mir.FlagIsMem) != 0)) && a == memIn {
+					fn.Args[ai] = st
+				} else if a == aid {
+					fn.Args[ai] = h
+				}
+			}
+		}
+	}
+	return true
+}
+
 // sinkColdHeapAllocs moves escaping Block-0 OpHeapAlloc instructions down to
 // the nearest common dominator of their non-mem data uses whenever that target
 // block is strictly dominated by Block 0 and outside all loops. This eliminates

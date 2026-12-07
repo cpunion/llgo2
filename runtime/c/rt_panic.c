@@ -579,6 +579,16 @@ static bool llgo2_is_transparent_wrapper_pc(void* pc) {
     char name[256];
     uintptr_t ent = 0;
     if (__llgo2_dladdr_name((uintptr_t)pc, name, (int64_t)sizeof(name), &ent) <= 0) return false;
+    // Normalize coroutine-lowered wrapper symbols (e.g. reflect.callReflect$coro/$resume)
+    // so transparent reflection/runtime wrappers remain transparent when coroutine-lowered.
+    size_t n = strlen(name);
+    if (n > 7 && strcmp(name + n - 7, "$resume") == 0) {
+        name[n - 7] = '\0';
+        n -= 7;
+    } else if (n > 5 && strcmp(name + n - 5, "$coro") == 0) {
+        name[n - 5] = '\0';
+        n -= 5;
+    }
     if (strstr(name, ".defer$") != NULL) return true;
     if (strcmp(name, "__llgo2_coro_call_resume") == 0 || strcmp(name, "___llgo2_coro_call_resume") == 0 ||
         strcmp(name, "__llgo2_coro_call_resume2") == 0 || strcmp(name, "___llgo2_coro_call_resume2") == 0 ||
@@ -592,7 +602,6 @@ static bool llgo2_is_transparent_wrapper_pc(void* pc) {
         strcmp(name, "__llgo2_reflectcall") == 0 || strcmp(name, "___llgo2_reflectcall") == 0 ||
         strcmp(name, "__llgo2_reflectcall_arm64") == 0 || strcmp(name, "___llgo2_reflectcall_arm64") == 0 ||
         strcmp(name, "__llgo2_reflectcall_amd64") == 0 || strcmp(name, "___llgo2_reflectcall_amd64") == 0) return true;
-    size_t n = strlen(name);
     if (n >= 7 && strcmp(name + n - 7, "$gentry") == 0) return true;
     if (n >= 6 && strcmp(name + n - 6, "$thunk") == 0) return true;
     if (n >= 6 && strcmp(name + n - 6, "$bound") == 0) return true;

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/xgo-dev/llgo2/directive"
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/target"
 )
@@ -90,6 +91,11 @@ func BuildFuncWithResolver(
 			pv := fn.Emit(0, OpParam, lv.Type, int64(paramIdx), pkg.Str(lv.Name), 0, 0)
 			st := fn.Emit(0, OpStore, 0, 0, "", 0, 0, slot, pv, mb.curMem)
 			mb.curMem = st
+			if (fsum.Flags&hir.FlagUintptrEscapes) != 0 && mb.typeKind(lv.Type) == hir.TypeUintptr {
+				upTid := mb.ensureUnsafePtrTypeID()
+				kp := fn.Emit(0, OpConvert, upTid, 0, "", 0, 0, pv)
+				mb.uintptrEscKeep = append(mb.uintptrEscKeep, kp)
+			}
 			paramIdx++
 		}
 	}
@@ -132,14 +138,16 @@ func BuildFuncWithResolver(
 			mb.deferRetMems = append(mb.deferRetMems, edgeMem{blk: mb.curBlock, mem: mb.curMem})
 			fn.SetJump(mb.curBlock, mb.deferRetBlk)
 		} else if mb.useDynDefer {
-			mb.curMem = fn.Emit(mb.curBlock, OpDeferRun, 0, 3, "", 0, 0, mb.curMem)
+			mb.emitDynDeferDrain(0, false)
 			mb.curMem = fn.Emit(mb.curBlock, OpDeferRun, 0, 1, "", 0, 0, mb.curMem)
+			mb.emitUintptrEscKeepAlive(0)
 			fn.SetReturn(mb.curBlock, NoValue, mb.curMem)
 		} else {
 			mb.emitOpenDefers(0, false)
 			if mb.hasPanicFrame {
 				mb.curMem = fn.Emit(mb.curBlock, OpDeferRun, 0, 0, "", 0, 0, mb.curMem)
 			}
+			mb.emitUintptrEscKeepAlive(0)
 			fn.SetReturn(mb.curBlock, NoValue, mb.curMem)
 		}
 	}
@@ -175,6 +183,7 @@ func BuildFuncWithResolver(
 				}
 				retVal = fn.Emit(mb.curBlock, OpPackTuple, 0, 0, "", 0, 0, vals...)
 			}
+			mb.emitUintptrEscKeepAlive(0)
 			fn.SetReturn(mb.curBlock, retVal, mb.curMem)
 		}
 	}
@@ -184,12 +193,13 @@ func BuildFuncWithResolver(
 		mb.curBlock = unwindBlk
 		mb.curMem = entryDeferMem
 		if mb.useDynDefer {
-			mb.curMem = fn.Emit(mb.curBlock, OpDeferRun, 0, 3, "", 0, 0, mb.curMem)
+			mb.emitDynDeferDrain(0, true)
 		} else {
 			mb.emitOpenDefers(0, true)
 		}
 		mb.curMem = fn.Emit(mb.curBlock, OpDeferRun, 0, 1, "", 0, 0, mb.curMem)
 		retVal := mb.loadNamedResults(0)
+		mb.emitUintptrEscKeepAlive(0)
 		fn.SetReturn(mb.curBlock, retVal, mb.curMem)
 	}
 	// Any pre-registered label block nested inside unreachable dead code (e.g.,
@@ -298,6 +308,32 @@ type mirBuilder struct {
 	inlineRetBlk        BlockID
 	inlineRetMems       []edgeMem
 	inlineDeferEnv      *inlineDeferEnv
+	uintptrEscKeep      []ValueID
+}
+
+func (mb *mirBuilder) ensureUnsafePtrTypeID() hir.TypeID {
+	for i := 1; i < len(mb.pkg.Types); i++ {
+		if mb.pkg.Types[i].Kind == hir.TypeUnsafePtr {
+			return hir.TypeID(i)
+		}
+	}
+	ptrSz := int64(8)
+	if mb.spec != nil && mb.spec.PointerSize > 0 {
+		ptrSz = int64(mb.spec.PointerSize)
+	}
+	tid := hir.TypeID(len(mb.pkg.Types))
+	mb.pkg.Types = append(mb.pkg.Types, hir.TypeDesc{
+		Kind:  hir.TypeUnsafePtr,
+		Size:  ptrSz,
+		Align: ptrSz,
+	})
+	return tid
+}
+
+func (mb *mirBuilder) emitUintptrEscKeepAlive(line uint32) {
+	for _, kp := range mb.uintptrEscKeep {
+		mb.curMem = mb.fn.Emit(mb.curBlock, OpIntrinsic, 0, int64(directive.BuiltinKeepAlive), "", 0, line, kp, mb.curMem)
+	}
 }
 
 func specUsesDwarfEH(spec *target.Spec) bool {
@@ -397,6 +433,20 @@ func (mb *mirBuilder) tryInlineOpenDefer(e *hir.Expr) (calleeBody *hir.FuncBody,
 		switch ex.Kind {
 		case hir.ExprRecover:
 			hasRecover = true
+		case hir.ExprCall:
+			if int(ex.FuncRef) < len(mb.pkg.Funcs) {
+				switch mb.pkg.Str(mb.pkg.Funcs[ex.FuncRef].Sym) {
+				case "runtime.Caller", "runtime.Callers", "runtime.Stack", "runtime/debug.Stack":
+					valid = false
+					return
+				}
+			}
+		case hir.ExprExtCall:
+			switch mb.pkg.Str(ex.ExtSym) {
+			case "runtime.Caller", "runtime.Callers", "runtime.Stack", "runtime/debug.Stack":
+				valid = false
+				return
+			}
 		case hir.ExprLocal:
 			if hasEnv && ex.LocalIdx == 0 && !inEnvField {
 				valid = false
@@ -565,6 +615,31 @@ func (mb *mirBuilder) preRegisterLabels(stmts []hir.Stmt) {
 		mb.preRegisterLabels(s.ElseBody)
 		mb.preRegisterLabels(s.Post)
 	}
+}
+
+func (mb *mirBuilder) emitDynDeferDrain(line uint32, inUnwind bool) {
+	loopBlk := mb.fn.NewBlock("defer.drain.loop")
+	callLabel := "defer.call"
+	if inUnwind {
+		callLabel = "defer.unwind.run"
+	}
+	callBlk := mb.fn.NewBlock(callLabel)
+	doneBlk := mb.fn.NewBlock("defer.drain.done")
+	preMem := mb.curMem
+	mb.fn.SetJump(mb.curBlock, loopBlk)
+
+	memPhi := mb.fn.Emit(loopBlk, OpPhi, 0, 0, "mem", FlagIsMem, line, preMem, preMem)
+	fv := mb.fn.Emit(loopBlk, OpDeferRun, 0, 8, "", 0, line, memPhi)
+	nilVal := mb.fn.Emit(loopBlk, OpConstNil, 0, 0, "", 0, line)
+	hasMore := mb.fn.Emit(loopBlk, OpCmpNeq, 0, 0, "", 0, line, fv, nilVal)
+	mb.fn.SetBranch(loopBlk, hasMore, callBlk, doneBlk)
+
+	callMem := mb.fn.Emit(callBlk, OpCallClosure, 0, 0, ".dyn_defer", 0, line, fv, fv)
+	mb.fn.SetJump(callBlk, loopBlk)
+	mb.fn.Args[mb.fn.Values[memPhi].ArgOff+1] = callMem
+
+	mb.curBlock = doneBlk
+	mb.curMem = fv
 }
 
 func (mb *mirBuilder) emitOpenDefers(callLine uint32, inUnwind bool) {
@@ -772,7 +847,7 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 					}
 				}
 				if mb.useDynDefer {
-					mb.curMem = mb.fn.Emit(mb.curBlock, OpDeferRun, 0, 3, "", 0, s.Line, mb.curMem)
+					mb.emitDynDeferDrain(s.Line, false)
 					mb.curMem = mb.fn.Emit(mb.curBlock, OpDeferRun, 0, 1, "", 0, s.Line, mb.curMem)
 				} else {
 					mb.emitOpenDefers(s.Line, false)
@@ -782,7 +857,7 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 				}
 				retVal = mb.loadNamedResults(s.Line)
 			} else if mb.useDynDefer {
-				mb.curMem = mb.fn.Emit(mb.curBlock, OpDeferRun, 0, 3, "", 0, s.Line, mb.curMem)
+				mb.emitDynDeferDrain(s.Line, false)
 				mb.curMem = mb.fn.Emit(mb.curBlock, OpDeferRun, 0, 1, "", 0, s.Line, mb.curMem)
 			} else {
 				mb.emitOpenDefers(s.Line, false)
@@ -790,6 +865,7 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 					mb.curMem = mb.fn.Emit(mb.curBlock, OpDeferRun, 0, 0, "", 0, s.Line, mb.curMem)
 				}
 			}
+			mb.emitUintptrEscKeepAlive(s.Line)
 			mb.fn.SetReturn(mb.curBlock, retVal, mb.curMem)
 
 		case hir.StmtReallocLocal:

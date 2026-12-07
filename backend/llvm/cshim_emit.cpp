@@ -385,6 +385,7 @@ int llgo2_compile_unit(llgo2_session* sess,
         llvm::Type* ll_ret = llvm::Type::getVoidTy(sess->ctx);
         llvm::Type* sretElemTy = nullptr;
         std::vector<std::pair<unsigned, llvm::Type*>> byvalAttrs;
+        std::vector<std::pair<unsigned, llvm::Type*>> goIndirectParams;
 
         if (needsCABIWrap) {
             auto* ptrTyC = llvm::PointerType::getUnqual(sess->ctx);
@@ -424,7 +425,16 @@ int llgo2_compile_unit(llgo2_session* sess,
             }
             ul.cabi_by_sym[d.sym] = std::move(csig);
         } else {
-            for (uint32_t pt : d.param_types) ll_params.push_back(ul.toLLVMType(pt));
+            auto* ptrTyG = llvm::PointerType::getUnqual(sess->ctx);
+            for (uint32_t pt : d.param_types) {
+                llvm::Type* pty = ul.toLLVMType(pt);
+                if (d.call_conv != CallConvC && go_type_uses_indirect_param(mod, pty)) {
+                    goIndirectParams.push_back({static_cast<unsigned>(ll_params.size()), pty});
+                    ll_params.push_back(ptrTyG);
+                } else {
+                    ll_params.push_back(pty);
+                }
+            }
             if (d.result_types.size() == 1) {
                 ll_ret = ul.toLLVMType(d.result_types[0]);
             } else if (d.result_types.size() > 1) {
@@ -436,6 +446,7 @@ int llgo2_compile_unit(llgo2_session* sess,
             if (d.call_conv != CallConvC && go_type_uses_sret(mod, ll_ret)) {
                 sretElemTy = ll_ret;
                 ll_params.insert(ll_params.begin(), llvm::PointerType::getUnqual(sess->ctx));
+                for (auto& gp : goIndirectParams) gp.first += 1u;
                 ll_ret = llvm::Type::getVoidTy(sess->ctx);
             }
         }
@@ -466,6 +477,9 @@ int llgo2_compile_unit(llgo2_session* sess,
         for (const auto& bv : byvalAttrs) {
             fn->addParamAttr(bv.first, llvm::Attribute::getWithByValType(sess->ctx, bv.second));
         }
+        for (const auto& gp : goIndirectParams) {
+            fn->addParamAttr(gp.first, llvm::Attribute::get(sess->ctx, "llgo2-indirect-param"));
+        }
         if (d.has_closure_env && !ul.is_wasm && !ll_params.empty()) {
             unsigned envIdx = sretElemTy ? 1u : 0u;
             if (envIdx < ll_params.size()) {
@@ -493,7 +507,8 @@ int llgo2_compile_unit(llgo2_session* sess,
                 }
                 if (noEsc) {
                     unsigned llIdx = argBase + static_cast<unsigned>(j);
-                    if (llIdx < ll_params.size() && ll_params[llIdx]->isPointerTy()) {
+                    if (llIdx < ll_params.size() && ll_params[llIdx]->isPointerTy() &&
+                        !go_type_uses_indirect_param(mod, ul.toLLVMType(d.param_types[j]))) {
                         fn->addParamAttr(llIdx, addrOnlyCap);
                     }
                 }
@@ -740,6 +755,25 @@ int llgo2_compile_unit(llgo2_session* sess,
         // Preserve frame pointers on non-leaf functions so backtrace(3) / runtime.Caller
         // / profilers walk the full Go call stack with zero leaf-function overhead.
         llfn->addFnAttr("frame-pointer", "non-leaf");
+        // Go semantics forbid sibling tail-call elimination on Go functions so
+        // runtime.Caller / runtime.Callers / panic tracebacks preserve every Go frame.
+        // Compiler-generated forwarding trampolines ($iface, $thunk, $bound, $tfn, $cl,
+        // $gentry, $resume, and full-coro entry wrappers that have a companion F$resume)
+        // keep tail calls enabled so wrapper + body never double-count stack frames.
+        // Tail-pass coroutines (F + F$coro with NO F$resume) keep their real body in F
+        // and MUST disable tail calls!
+        bool isCoroEntryWrapper = !llfn->hasFnAttribute("llgo2-coro") &&
+            !llfn->hasFnAttribute("llgo2-coro-resume") &&
+            ul.funcs_by_sym.count(wf.name + "$resume") > 0;
+        bool isTailWrapper = false;
+        {
+            llvm::StringRef fnName = llfn->getName();
+            isTailWrapper = isCoroEntryWrapper ||
+                llfn->hasFnAttribute("llgo2-coro-resume") ||
+                fnName.ends_with("$iface") || fnName.ends_with("$thunk") ||
+                fnName.ends_with("$bound") || fnName.ends_with("$tfn") ||
+                fnName.ends_with("$cl") || fnName.ends_with("$gentry");
+        }
 
         // ADR-02: Native Itanium DWARF EH (zero-cost invoke/landingpad on darwin/linux
         // arm64/x86_64; fallback to setjmp/longjmp on Wasm / Windows).
@@ -764,11 +798,17 @@ int llgo2_compile_unit(llgo2_session* sess,
         bool has_defer_push = false;
         bool has_dyn_defer = false;
         bool has_recover = false;
+        bool has_caller_introspect = false;
         bool has_unsafe_op = false;
         for (const auto& v : wf.values) {
             if (v.op == OpDeferPush) has_defer_push = true;
-            if (v.op == OpDeferRun && (v.aux_int == 2 || v.aux_int == 3 || v.aux_int == 4)) has_dyn_defer = true;
+            if (v.op == OpDeferRun && (v.aux_int == 2 || v.aux_int == 3 || v.aux_int == 4 || v.aux_int == 8)) has_dyn_defer = true;
             if (v.op == OpRecover) has_recover = true;
+            if (v.op == OpCall &&
+                (v.aux_sym == "runtime.Caller" || v.aux_sym == "runtime.Callers" ||
+                 v.aux_sym == "runtime.Stack" || v.aux_sym == "runtime/debug.Stack")) {
+                has_caller_introspect = true;
+            }
             if (v.op == OpUnsafeAdd || v.op == OpUnsafeSlice || v.op == OpUnsafeData ||
                 v.op == OpUnsafeString || v.op == OpForeignCall ||
                 (v.type < ul.types.size() &&
@@ -784,6 +824,8 @@ int llgo2_compile_unit(llgo2_session* sess,
         if (has_recover) {
             llfn->addFnAttr(llvm::Attribute::NoInline);
             llfn->addFnAttr("frame-pointer", "all");
+        } else if (has_caller_introspect) {
+            llfn->addFnAttr(llvm::Attribute::NoInline);
         } else if (is_defer_fwd_wrapper) {
             llfn->addFnAttr("frame-pointer", "non-leaf");
         }
@@ -1035,6 +1077,10 @@ int llgo2_compile_unit(llgo2_session* sess,
                 if ((u.op == OpStore || u.op == OpWriteBarrier) && k == 1) continue;
                 if (u.op == OpExtractTuple && k == 0) continue;
                 if (elidedPackRet[vid]) continue;
+                if ((u.op == OpCall || ((u.op == OpCallClosure || u.op == OpIfaceInvoke) && k >= 1)) &&
+                    go_type_uses_indirect_param(mod, ul.toLLVMType(wf.values[aid].type))) {
+                    continue;
+                }
                 sretNeedsVal[aid] = true;
             }
         }
@@ -1110,10 +1156,11 @@ int llgo2_compile_unit(llgo2_session* sess,
                 uint32_t stMem = wf.args[st.arg_off + st.arg_len - 1];
                 if (ldId < n_vals && valDataUseCount[ldId] == 1) {
                     const auto& ld = wf.values[ldId];
-                    if (ld.op == OpLoad && valUseCount[ldId] == 1 && (ld.flags & FlagVolatile) == 0 && ld.arg_len >= 2 &&
+                    if (ld.op == OpLoad && valUseCount[ldId] == 1 && ld.arg_len >= 2 &&
                         sameOrFreshAllocMem(stMem, wf.args[ld.arg_off + ld.arg_len - 1])) {
                         llvm::Type* ldTy = ul.toLLVMType(ld.type);
-                        if (ldTy && ldTy->isAggregateType() && ldTy->isSized() &&
+                        bool volOk = ((ld.flags & FlagVolatile) == 0) || go_type_uses_indirect_param(mod, ldTy);
+                        if (volOk && ldTy && ldTy->isAggregateType() && ldTy->isSized() &&
                             mod.getDataLayout().getTypeAllocSize(ldTy) > 64) {
                             elidedCopyLoad[ldId] = true;
                             storeCopySrc[vid] = ldId;
@@ -1127,6 +1174,37 @@ int llgo2_compile_unit(llgo2_session* sess,
                             callSRetDst[ldId] = dstId;
                             elidedSRetStore[vid] = true;
                         }
+                    }
+                }
+            } else if ((st.op == OpCall || st.op == OpCallClosure || st.op == OpIfaceInvoke) && st.arg_len >= 2) {
+                llvm::Function* directCallee = nullptr;
+                unsigned directOff = 0;
+                if (st.op == OpCall) {
+                    auto it = ul.funcs_by_sym.find(st.aux_sym);
+                    if (it == ul.funcs_by_sym.end() || !it->second) continue;
+                    directCallee = it->second;
+                    if (directCallee->arg_size() > 0 && directCallee->getParamStructRetType(0) != nullptr) {
+                        directOff = 1;
+                    }
+                }
+                uint32_t callMem = wf.args[st.arg_off + st.arg_len - 1];
+                uint16_t startK = (st.op == OpCall) ? 0 : 1;
+                uint16_t endK = st.arg_len - 1;
+                for (uint16_t k = startK; k < endK; k++) {
+                    if (directCallee != nullptr) {
+                        unsigned pi = static_cast<unsigned>(k) + directOff;
+                        if (pi >= directCallee->arg_size() || !directCallee->hasParamAttribute(pi, "llgo2-indirect-param")) {
+                            continue;
+                        }
+                    }
+                    uint32_t ldId = wf.args[st.arg_off + k];
+                    if (ldId >= n_vals || valDataUseCount[ldId] != 1 || elidedCopyLoad[ldId] || elidedTupleLoad[ldId]) continue;
+                    const auto& ld = wf.values[ldId];
+                    if (ld.op != OpLoad || ld.arg_len < 2 || valBlock[ldId] != valBlock[vid]) continue;
+                    llvm::Type* ldTy = ul.toLLVMType(ld.type);
+                    if (!go_type_uses_indirect_param(mod, ldTy)) continue;
+                    if (sameOrFreshAllocMem(callMem, wf.args[ld.arg_off + ld.arg_len - 1])) {
+                        elidedTupleLoad[ldId] = true;
                     }
                 }
             } else if ((st.op == OpCmpEq || st.op == OpCmpNeq) && st.arg_len >= 2) {
@@ -1275,6 +1353,7 @@ int llgo2_compile_unit(llgo2_session* sess,
             llvals, exitBBs, elidedCopyLoad, callSRetDst, callSRetSlot, sretNeedsVal, valDataUseCount,
             vtable_method_regs, cstrDedupCache,
             eh_lpad_bb, coro_has_defer, is_coro_fn, is_resume_fn, is_defer_fwd_wrapper,
+            isCoroEntryWrapper, isTailWrapper,
             use_dwarf_eh, panic_frame_alloca, eh_catch_slot, eh_dyn_list, coro_unwind_blk,
         };
         emit_eh_prolog(fctx, fnLoc, entryBBs, has_defer_push, has_dyn_defer);
@@ -1368,7 +1447,16 @@ int llgo2_compile_unit(llgo2_session* sess,
                     case OpParam: {
                         unsigned argIdx = static_cast<unsigned>(wv.aux_int) + (fnSRetTy ? 1u : 0u);
                         if (wv.aux_int >= 0 && static_cast<size_t>(argIdx) < llfn->arg_size()) {
-                            llvals[vid] = llfn->getArg(argIdx);
+                            llvm::Value* argV = llfn->getArg(argIdx);
+                            if (llfn->hasParamAttribute(argIdx, "llgo2-indirect-param") &&
+                                argV->getType()->isPointerTy() && go_type_uses_indirect_param(mod, lty)) {
+                                callSRetSlot[vid] = argV;
+                                if (sretNeedsVal[vid]) {
+                                    llvals[vid] = builder.CreateLoad(lty, argV);
+                                }
+                            } else {
+                                llvals[vid] = argV;
+                            }
                         }
                         break;
                     }
@@ -1608,10 +1696,15 @@ int llgo2_compile_unit(llgo2_session* sess,
                         if (wv.type == 0) lty = ul.wordIntTy();
                         if (ptr && !lty->isVoidTy()) {
                             auto* ld = builder.CreateLoad(lty, ptr);
-                            // Under DWARF EH (eh_lpad_bb != nullptr), panic edges are explicit
-                            // LLVM invoke unwind CFG edges, so defer active/fn slots do NOT need
-                            // volatile — letting SROA/GVN fold active checks and inline defer closures!
-                            if ((wv.flags & FlagVolatile) != 0 && fctx.eh_lpad_bb == nullptr) {
+                            // Under DWARF EH (eh_lpad_bb != nullptr), explicit calls have LLVM invoke
+                            // unwind edges so internal `.defer_*` active/fn slots do NOT need volatile
+                            // (letting SROA/GVN fold active checks and inline defer closures).
+                            // Keep volatile on user named-result slots so hardware faults (SIGSEGV
+                            // under debug.SetPanicOnFault) preserve the last written result value!
+                            uint32_t ptrId = arg_of(wv, 0);
+                            bool isInternalDefer = ptrId < n_vals && wf.values[ptrId].op == OpAlloc &&
+                                wf.values[ptrId].aux_sym.rfind(".defer_", 0) == 0;
+                            if ((wv.flags & FlagVolatile) != 0 && (fctx.eh_lpad_bb == nullptr || !isInternalDefer)) {
                                 ld->setVolatile(true);
                             }
                             llvals[vid] = ld;
@@ -1680,7 +1773,11 @@ int llgo2_compile_unit(llgo2_session* sess,
                             }
                             break;
                         }
-                        bool isVol = ((wv.flags & FlagVolatile) != 0) && (fctx.eh_lpad_bb == nullptr);
+                        uint32_t stPtrId = arg_of(wv, 0);
+                        bool isInternalDeferSt = stPtrId < n_vals && wf.values[stPtrId].op == OpAlloc &&
+                            wf.values[stPtrId].aux_sym.rfind(".defer_", 0) == 0;
+                        bool isVol = ((wv.flags & FlagVolatile) != 0) &&
+                            (fctx.eh_lpad_bb == nullptr || !isInternalDeferSt);
                         if (isWB) {
                             emit_wb_store(fctx, ptr, val, isVol);
                         } else {
@@ -1839,7 +1936,8 @@ int llgo2_compile_unit(llgo2_session* sess,
                         builder.SetInsertPoint(okBB);
                         exitBBs[bi] = okBB;
                         llvm::Type* clSRetTy = nullptr;
-                        auto* fty = ul.signatureToLLVMFuncType(static_cast<uint32_t>(wv.aux_int), true, &clSRetTy);
+                        std::vector<llvm::Type*> clIndirectTys;
+                        auto* fty = ul.signatureToLLVMFuncType(static_cast<uint32_t>(wv.aux_int), true, &clSRetTy, &clIndirectTys);
                         llvm::Value* fnPtr = nullptr;
                         if (!wv.aux_sym.empty()) {
                             if (auto it = ul.funcs_by_sym.find(wv.aux_sym);
@@ -1866,10 +1964,14 @@ int llgo2_compile_unit(llgo2_session* sess,
                         uint16_t n_args = wv.arg_len >= 2 ? wv.arg_len - 2 : 0; // exclude closure + trailing mem
                         for (uint16_t k = 0; k < n_args && (k + argBase) < fty->getNumParams(); k++) {
                             uint32_t aid = arg_of(wv, 1 + k);
-                            llvm::Value* av = ul.coerceValue(builder, llvals[aid], fty->getParamType(k + argBase), ul.isUnsignedType(wf.values[aid].type));
-                            cargs.push_back(av);
+                            unsigned pi = k + argBase;
+                            llvm::Type* indTy = (pi < clIndirectTys.size()) ? clIndirectTys[pi] : nullptr;
+                            cargs.push_back(marshal_go_call_arg(fctx, aid, fty->getParamType(pi), indTy));
                         }
                         llvm::CallInst* ci = builder.CreateCall(fty, fnPtr, cargs);
+                        if (!fctx.is_tail_wrapper) {
+                            ci->setTailCallKind(llvm::CallInst::TCK_NoTail);
+                        }
                         if (clSRetTy != nullptr) {
                             ci->addParamAttr(0, llvm::Attribute::getWithStructRetType(sess->ctx, clSRetTy));
                         }

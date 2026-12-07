@@ -4,6 +4,7 @@ import (
 	"math"
 	"strconv"
 
+	"github.com/xgo-dev/llgo2/directive"
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/target"
 )
@@ -356,14 +357,39 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		fnSym := mb.pkg.Str(mb.pkg.Funcs[e.FuncRef].Sym)
 		return mb.fn.Emit(mb.curBlock, OpMakeClosure, e.Type, 0, fnSym, 0, e.Line, envPtr)
 	case hir.ExprCallClosure:
+		isUintptrEscapes := len(e.Args) > 0 && e.Args[0].Kind == hir.ExprClosure &&
+			int(e.Args[0].FuncRef) < len(mb.pkg.Funcs) &&
+			(mb.pkg.Funcs[e.Args[0].FuncRef].Flags&hir.FlagUintptrEscapes) != 0
 		args := make([]ValueID, 0, len(e.Args)+1)
+		var keepAlivePtrs []ValueID
 		for i := range e.Args {
+			if i > 0 && isUintptrEscapes && mb.typeKind(e.Args[i].Type) == hir.TypeUintptr {
+				argExpr := &e.Args[i]
+				if argExpr.Kind == hir.ExprConvert && len(argExpr.Args) == 1 {
+					srcKind := mb.typeKind(argExpr.Args[0].Type)
+					if srcKind == hir.TypeUnsafePtr || srcKind == hir.TypePointer {
+						rawP := mb.lowerExpr(&argExpr.Args[0])
+						keepAlivePtrs = append(keepAlivePtrs, rawP)
+						uVal := mb.fn.Emit(mb.curBlock, OpConvert, argExpr.Type, 0, "", 0, e.Line, rawP)
+						args = append(args, uVal)
+						continue
+					}
+				}
+				uVal := mb.lowerExpr(argExpr)
+				rawP := mb.fn.Emit(mb.curBlock, OpConvert, mb.ensureUnsafePtrTypeID(), 0, "", 0, e.Line, uVal)
+				keepAlivePtrs = append(keepAlivePtrs, rawP)
+				args = append(args, uVal)
+				continue
+			}
 			args = mb.appendCallArg(args, &e.Args[i], e.Line)
 		}
 		args = append(args, mb.curMem)
 		sigTid := int64(e.Args[0].Type)
 		res := mb.fn.Emit(mb.curBlock, OpCallClosure, e.Type, sigTid, "", 0, e.Line, args...)
 		mb.curMem = res
+		for _, kp := range keepAlivePtrs {
+			mb.curMem = mb.fn.Emit(mb.curBlock, OpIntrinsic, 0, int64(directive.BuiltinKeepAlive), "", 0, e.Line, kp, mb.curMem)
+		}
 		return res
 	case hir.ExprMakeIface:
 		val := mb.lowerExpr(&e.Args[0])
@@ -605,17 +631,53 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 			return mb.fn.Emit(mb.curBlock, OpNeg, e.Type, 0, "", 0, e.Line, x)
 		}
 	case hir.ExprCall, hir.ExprForeignCall, hir.ExprBuiltin, hir.ExprExtCall:
+		isUintptrEscapes := false
+		if e.Kind == hir.ExprExtCall {
+			for _, ex := range mb.pkg.Externals {
+				if ex.Sym == e.ExtSym {
+					if (ex.Flags & hir.FlagUintptrEscapes) != 0 {
+						isUintptrEscapes = true
+					}
+					break
+				}
+			}
+		} else if e.Kind == hir.ExprCall && int(e.FuncRef) < len(mb.pkg.Funcs) {
+			if (mb.pkg.Funcs[e.FuncRef].Flags & hir.FlagUintptrEscapes) != 0 {
+				isUintptrEscapes = true
+			}
+		}
 		args := make([]ValueID, 0, len(e.Args)+1)
+		var keepAlivePtrs []ValueID
+		lowerCallArg := func(argExpr *hir.Expr) {
+			if isUintptrEscapes && mb.typeKind(argExpr.Type) == hir.TypeUintptr {
+				if argExpr.Kind == hir.ExprConvert && len(argExpr.Args) == 1 {
+					srcKind := mb.typeKind(argExpr.Args[0].Type)
+					if srcKind == hir.TypeUnsafePtr || srcKind == hir.TypePointer {
+						rawP := mb.lowerExpr(&argExpr.Args[0])
+						keepAlivePtrs = append(keepAlivePtrs, rawP)
+						uVal := mb.fn.Emit(mb.curBlock, OpConvert, argExpr.Type, 0, "", 0, e.Line, rawP)
+						args = append(args, uVal)
+						return
+					}
+				}
+				uVal := mb.lowerExpr(argExpr)
+				rawP := mb.fn.Emit(mb.curBlock, OpConvert, mb.ensureUnsafePtrTypeID(), 0, "", 0, e.Line, uVal)
+				keepAlivePtrs = append(keepAlivePtrs, rawP)
+				args = append(args, uVal)
+				return
+			}
+			args = mb.appendCallArg(args, argExpr, e.Line)
+		}
 		if len(e.Args) >= 2 && e.Args[0].Kind == hir.ExprAddr && len(e.Args[0].Args) == 1 && mb.hasDeferredAddrNilCheck(&e.Args[0].Args[0]) {
 			baseVal, steps := mb.evalAddrBase(&e.Args[0].Args[0])
 			args = append(args, 0)
 			for i := 1; i < len(e.Args); i++ {
-				args = mb.appendCallArg(args, &e.Args[i], e.Line)
+				lowerCallArg(&e.Args[i])
 			}
 			args[0] = mb.finishDeferredAddr(baseVal, steps)
 		} else {
 			for i := range e.Args {
-				args = mb.appendCallArg(args, &e.Args[i], e.Line)
+				lowerCallArg(&e.Args[i])
 			}
 		}
 		args = append(args, mb.curMem)
@@ -681,6 +743,9 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		}
 		res := mb.fn.Emit(mb.curBlock, op, e.Type, auxInt, sym, flags, e.Line, args...)
 		mb.curMem = res
+		for _, kp := range keepAlivePtrs {
+			mb.curMem = mb.fn.Emit(mb.curBlock, OpIntrinsic, 0, int64(directive.BuiltinKeepAlive), "", 0, e.Line, kp, mb.curMem)
+		}
 		return res
 	case hir.ExprIndex:
 		if mb.typeKind(e.Args[0].Type) == hir.TypeMap {

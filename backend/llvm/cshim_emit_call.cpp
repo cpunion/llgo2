@@ -1018,16 +1018,16 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
         }
         for (uint16_t k = 0; k < n_call_args && (fty->isVarArg() || (k + paramOff) < fty->getNumParams()); k++) {
             uint32_t aid = fctx.arg_of(wv, k);
-            llvm::Value* av = llvals[aid];
             unsigned pi = k + paramOff;
             if (pi < fty->getNumParams()) {
-                if (!av) {
-                    av = llvm::Constant::getNullValue(fty->getParamType(pi));
-                } else {
-                    av = ul.coerceValue(builder, av, fty->getParamType(pi), ul.isUnsignedType(wf.values[aid].type));
+                llvm::Type* indTy = nullptr;
+                if (callee->hasParamAttribute(pi, "llgo2-indirect-param") && aid < wf.values.size()) {
+                    indTy = ul.toLLVMType(wf.values[aid].type);
                 }
+                cargs.push_back(marshal_go_call_arg(fctx, aid, fty->getParamType(pi), indTy));
+            } else {
+                cargs.push_back(llvals[aid]);
             }
-            cargs.push_back(av);
         }
         // Pad any missing fixed params with zero values.
         while (cargs.size() < fty->getNumParams()) {
@@ -1036,6 +1036,9 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
         bool wrapC = (wv.op == OpForeignCall) && ((wv.flags & FlagCWrapSafe) != 0);
         if (wrapC) fctx.emitEnterC(wv.flags);
         llvm::CallInst* ci = builder.CreateCall(callee, cargs);
+        if (wv.op == OpCall && !fctx.is_tail_wrapper) {
+            ci->setTailCallKind(llvm::CallInst::TCK_NoTail);
+        }
         if (goSRetTy != nullptr) {
             ci->addParamAttr(0, llvm::Attribute::getWithStructRetType(sess->ctx, goSRetTy));
         }
@@ -1044,7 +1047,9 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
             ci->addParamAttr(envIdx, llvm::Attribute::SwiftSelf);
         }
         const auto& blbl = wf.blocks[bi].label;
-        if (fctx.is_defer_fwd_wrapper || blbl == "defer.call" ||
+        if (fctx.is_defer_fwd_wrapper ||
+            (fctx.is_coro_entry_wrapper && wv.op == OpCall && callee->hasFnAttribute("llgo2-coro")) ||
+            blbl == "defer.call" ||
             blbl == "defer.unwind" || blbl == "defer.unwind.run" ||
             blbl == "coro.defer.unwind" || blbl == "coro.defer.unwind.run") {
             ci->setIsNoInline();
@@ -1065,11 +1070,16 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
     bool wrapC = (wv.op == OpForeignCall) && ((wv.flags & FlagCWrapSafe) != 0);
     if (wrapC) fctx.emitEnterC(wv.flags);
     llvm::CallInst* ci = builder.CreateCall(callee, cargs);
+    if (wv.op == OpCall && !fctx.is_tail_wrapper) {
+        ci->setTailCallKind(llvm::CallInst::TCK_NoTail);
+    }
     if (!ul.is_wasm && callee->arg_size() > 0 && callee->hasParamAttribute(0, llvm::Attribute::SwiftSelf) && !cargs.empty()) {
         ci->addParamAttr(0, llvm::Attribute::SwiftSelf);
     }
     const auto& blbl2 = wf.blocks[bi].label;
-    if (fctx.is_defer_fwd_wrapper || blbl2 == "defer.call" ||
+    if (fctx.is_defer_fwd_wrapper ||
+        (fctx.is_coro_entry_wrapper && wv.op == OpCall && callee->hasFnAttribute("llgo2-coro")) ||
+        blbl2 == "defer.call" ||
         blbl2 == "defer.unwind" || blbl2 == "defer.unwind.run" ||
         blbl2 == "coro.defer.unwind" || blbl2 == "coro.defer.unwind.run") {
         ci->setIsNoInline();
@@ -1079,6 +1089,34 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
         llvals[vid] = (!lty->isVoidTy() && ci->getType() != lty) ? ul.coerceValue(builder, ci, lty, false) : ci;
     }
     return true;
+}
+
+llvm::Value* marshal_go_call_arg(FuncEmitCtx& fctx, uint32_t aid, llvm::Type* expectedParamTy, llvm::Type* indirectOrigTy) {
+    if (indirectOrigTy && expectedParamTy && expectedParamTy->isPointerTy() &&
+        go_type_uses_indirect_param(fctx.mod, indirectOrigTy)) {
+        llvm::IRBuilder<> eb(&fctx.llfn->getEntryBlock(), fctx.llfn->getEntryBlock().begin());
+        auto* tmp = eb.CreateAlloca(indirectOrigTy, nullptr, ".arg.tmp");
+        uint64_t sz = fctx.mod.getDataLayout().getTypeAllocSize(indirectOrigTy);
+        llvm::Value* szV = llvm::ConstantInt::get(llvm::Type::getInt64Ty(fctx.sess->ctx), sz);
+        if (aid < fctx.callSRetSlot.size() && fctx.callSRetSlot[aid] != nullptr) {
+            fctx.builder.CreateMemMove(tmp, llvm::MaybeAlign(1), fctx.callSRetSlot[aid], llvm::MaybeAlign(1), szV);
+        } else if (aid < fctx.llvals.size() && fctx.llvals[aid] != nullptr) {
+            llvm::Value* av = fctx.llvals[aid];
+            if (llvm::isa<llvm::ConstantAggregateZero>(av)) {
+                fctx.builder.CreateMemSet(
+                    tmp, llvm::ConstantInt::get(llvm::Type::getInt8Ty(fctx.sess->ctx), 0), szV, llvm::MaybeAlign(1));
+            } else {
+                fctx.builder.CreateStore(av, tmp);
+            }
+        } else {
+            fctx.builder.CreateMemSet(
+                tmp, llvm::ConstantInt::get(llvm::Type::getInt8Ty(fctx.sess->ctx), 0), szV, llvm::MaybeAlign(1));
+        }
+        return tmp;
+    }
+    llvm::Value* av = (aid < fctx.llvals.size()) ? fctx.llvals[aid] : nullptr;
+    if (!av) return llvm::Constant::getNullValue(expectedParamTy);
+    return fctx.ul.coerceValue(fctx.builder, av, expectedParamTy, fctx.ul.isUnsignedType(fctx.wf.values[aid].type));
 }
 
 } // namespace llgo2

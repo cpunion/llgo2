@@ -19,6 +19,17 @@ import (
 type maySuspendIndex struct {
 	ext         *coro.ExternalMaySuspend
 	fingerprint string
+	pkgFP       map[string]string
+}
+
+func (idx *maySuspendIndex) PkgFingerprint(impPath string) string {
+	if idx == nil {
+		return ""
+	}
+	if fp, ok := idx.pkgFP[impPath]; ok && fp != "" {
+		return fp
+	}
+	return idx.fingerprint
 }
 
 // buildMaySuspendIndex computes the exact closed-world fixpoint of functions,
@@ -38,6 +49,7 @@ func buildMaySuspendIndex(
 	}
 
 	type msNode struct {
+		pkgPath      string
 		sym          string
 		maySusp      bool
 		reason       string
@@ -311,7 +323,7 @@ func buildMaySuspendIndex(
 			}
 			idx := len(nodes)
 			bySym[sym] = idx
-			nodes = append(nodes, msNode{sym: sym})
+			nodes = append(nodes, msNode{pkgPath: p, sym: sym})
 			nd := &nodes[idx]
 			if coro.IsLeafSuspendSym(sym) || (fs.Flags&hir.FlagMaySuspend) != 0 {
 				markReason(nd, "self-leaf")
@@ -420,6 +432,9 @@ func buildMaySuspendIndex(
 					if int(e.FuncRef) < len(pkg.Funcs) {
 						cfs := &pkg.Funcs[e.FuncRef]
 						csym := pkg.Str(cfs.Sym)
+						if mapped := hir.MidwayArchStringSym(csym); mapped != "" {
+							csym = mapped
+						}
 						lsym := pkg.Str(cfs.LinkSymbol)
 						if coro.IsLeafSuspendSym(csym) || coro.IsLeafSuspendSym(lsym) {
 							markReason(nd, "leaf:"+csym)
@@ -429,6 +444,9 @@ func buildMaySuspendIndex(
 					}
 				case hir.ExprExtCall:
 					csym := pkg.Str(e.ExtSym)
+					if mapped := hir.MidwayArchStringSym(csym); mapped != "" {
+						csym = mapped
+					}
 					if csym != "" {
 						if coro.IsLeafSuspendSym(csym) {
 							markReason(nd, "leaf:"+csym)
@@ -445,6 +463,9 @@ func buildMaySuspendIndex(
 					} else if int(e.FuncRef) < len(pkg.Funcs) {
 						cfs := &pkg.Funcs[e.FuncRef]
 						csym := pkg.Str(cfs.Sym)
+						if mapped := hir.MidwayArchStringSym(csym); mapped != "" {
+							csym = mapped
+						}
 						lsym := pkg.Str(cfs.LinkSymbol)
 						if coro.IsLeafSuspendSym(csym) || coro.IsLeafSuspendSym(lsym) {
 							markReason(nd, "leaf:"+lsym)
@@ -677,6 +698,15 @@ func buildMaySuspendIndex(
 				}
 			}
 		}
+		// Bridge //go:linkname opaque pointer callback signatures
+		// (iter.newcoro(func(*iter.coro)) -> runtime.newcoro(func(*runtime.coro))).
+		if ext.ClosureSigs["F(*S:iter.coro)->()"] && !ext.ClosureSigs["F(*S:runtime.coro)->()"] {
+			ext.ClosureSigs["F(*S:runtime.coro)->()"] = true
+			if debugMS {
+				closureReason["F(*S:runtime.coro)->()"] = "linkname:iter.coro"
+			}
+			changed = true
+		}
 		// 3. Propagate into callers.
 		for i := range nodes {
 			nd := &nodes[i]
@@ -769,10 +799,86 @@ func buildMaySuspendIndex(
 		}
 	}
 
-	// Compute deterministic short fingerprint for object cache invalidation
-	// (automatically invalidated whenever the compiler binary changes via compilerBinarySalt).
+	// Compute deterministic per-package fingerprints so stdlib object caches
+	// remain valid across distinct main/test packages whose own functions change,
+	// while still invalidating immediately whenever any MaySuspend fact observed
+	// by package P (own funcs, callees, externals, iface/closure sigs) changes.
+	pkgNodes := make(map[string][]*msNode, len(pkgPaths))
+	for i := range nodes {
+		nd := &nodes[i]
+		pkgNodes[nd.pkgPath] = append(pkgNodes[nd.pkgPath], nd)
+	}
+	salt := compilerBinarySalt()
+	hashSortedKeys := func(h interface{ Write([]byte) (int, error) }, tag string, m map[string]struct{}) {
+		if len(m) == 0 {
+			fmt.Fprintf(h, "%s=0:", tag)
+			return
+		}
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		fmt.Fprintf(h, "%s=%d:", tag, len(keys))
+		for _, k := range keys {
+			fmt.Fprintf(h, "%s,", k)
+		}
+	}
+	pkgFP := make(map[string]string, len(pkgPaths))
+	for _, p := range pkgPaths {
+		fSet := make(map[string]struct{})
+		dSet := make(map[string]struct{})
+		iSet := make(map[string]struct{})
+		cSet := make(map[string]struct{})
+		addSym := func(s string) {
+			if s == "" {
+				return
+			}
+			if ext.Funcs[s] {
+				fSet[s] = struct{}{}
+			}
+			if ext.DirectCoroSyms[s] {
+				dSet[s] = struct{}{}
+			}
+		}
+		pkg := readers[p].Pkg
+		for i := range pkg.Funcs {
+			fs := &pkg.Funcs[i]
+			addSym(pkg.Str(fs.Sym))
+			if fs.LinkSymbol != 0 {
+				addSym(pkg.Str(fs.LinkSymbol))
+			}
+		}
+		for i := range pkg.Externals {
+			addSym(pkg.Str(pkg.Externals[i].Sym))
+		}
+		for _, nd := range pkgNodes[p] {
+			addSym(nd.sym)
+			for _, cs := range nd.directCalls {
+				addSym(cs)
+			}
+			for _, ik := range nd.ifaceKeys {
+				if ext.IfaceMethods[ik] {
+					iSet[ik] = struct{}{}
+				}
+			}
+			for _, ck := range nd.closureKeys {
+				if ext.ClosureSigs[ck] {
+					cSet[ck] = struct{}{}
+				}
+			}
+		}
+		ph := sha256.New()
+		fmt.Fprintf(ph, "ms_pkg:%s:", salt)
+		hashSortedKeys(ph, "f", fSet)
+		hashSortedKeys(ph, "d", dSet)
+		hashSortedKeys(ph, "i", iSet)
+		hashSortedKeys(ph, "c", cSet)
+		pkgFP[p] = hex.EncodeToString(ph.Sum(nil))[:10]
+	}
+
 	h := sha256.New()
-	fmt.Fprintf(h, "ms_coro:%s:", compilerBinarySalt())
+	fmt.Fprintf(h, "ms_coro:%s:", salt)
 	writeSorted := func(tag string, m map[string]bool) {
 		keys := make([]string, 0, len(m))
 		for k, v := range m {
@@ -793,5 +899,6 @@ func buildMaySuspendIndex(
 	return &maySuspendIndex{
 		ext:         ext,
 		fingerprint: hex.EncodeToString(h.Sum(nil))[:10],
+		pkgFP:       pkgFP,
 	}
 }

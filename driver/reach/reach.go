@@ -243,7 +243,7 @@ func knownRegistrarTarget(sym string) (string, bool) {
 	case "crypto/internal/impl.Register":
 		return "crypto/internal/impl.allImplementations", true
 	case "image.RegisterFormat":
-		return "image.formats", true
+		return "image.atomicFormats", true
 	}
 	return "", false
 }
@@ -1224,10 +1224,20 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 		}
 	}
 
+	enqueueMappedSym := func(sym string) {
+		if mapped := hir.MidwayArchStringSym(sym); mapped != "" {
+			if fk, ok := funcBySym[mapped]; ok {
+				markPkgReachable(fk.pkg)
+				enqueueFunc(fk)
+			}
+		}
+	}
+
 	enqueueSymForPkg := func(curPkg, sym string) {
 		if sym == "" {
 			return
 		}
+		enqueueMappedSym(sym)
 		if fid, ok := localFuncBySym[curPkg][sym]; ok {
 			markPkgReachable(curPkg)
 			enqueueFunc(funcKey{pkg: curPkg, fid: fid})
@@ -1353,6 +1363,9 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 		switch e.Kind {
 		case hir.ExprCall:
 			enqueueFunc(funcKey{pkg: pkgPath, fid: e.FuncRef})
+			if int(e.FuncRef) < len(r.Pkg.Funcs) {
+				enqueueMappedSym(r.Pkg.Str(r.Pkg.Funcs[e.FuncRef].Sym))
+			}
 		case hir.ExprForeignCall:
 			enqueueFunc(funcKey{pkg: pkgPath, fid: e.FuncRef})
 			sym := r.Pkg.Str(e.ExtSym)
@@ -1384,6 +1397,7 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 			rep.UsesAlloc = true
 			if e.ExtSym != 0 {
 				sym := r.Pkg.Str(e.ExtSym)
+				enqueueMappedSym(sym)
 				if fk, ok := funcBySym[sym]; ok {
 					markPkgReachable(fk.pkg)
 					enqueueFunc(fk)
@@ -1397,6 +1411,7 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 			sym := r.Pkg.Str(e.ExtSym)
 			rep.UsesAlloc = true
 			rep.UsesPanic = true
+			enqueueMappedSym(sym)
 			if fk, ok := funcBySym[sym]; ok {
 				markPkgReachable(fk.pkg)
 				enqueueFunc(fk)

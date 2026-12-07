@@ -716,3 +716,52 @@ func TestM28RetAliasEscapeAndFieldExtract(t *testing.T) {
 		t.Fatalf("expected returned ret-alias arg to remain OpHeapAlloc, got %v", fnEsc.Values[objEsc].Op)
 	}
 }
+
+func TestTrySplitColdPromotedAlloc(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	fn := mir.NewFunc("splitCold", spec)
+	bFast := fn.NewBlock("fast")
+	bSlow := fn.NewBlock("slow")
+
+	cond := fn.Emit(0, mir.OpParam, 4, 0, "cond", 0, 1)
+	p := fn.Emit(0, mir.OpParam, 1, 1, "x", 0, 1)
+	slot := fn.Emit(0, mir.OpAlloc, 1, 0, "slot", 0, 1, 0)
+	st0 := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 1, slot, p, slot)
+	fn.SetBranch(0, cond, bFast, bSlow)
+
+	// Fast path reads slot without taking its address.
+	fastVal := fn.Emit(bFast, mir.OpLoad, 1, 0, "", 0, 2, slot, st0)
+	fn.SetReturn(bFast, fastVal, st0)
+
+	// Cold slow path escapes slot in a closed exit region.
+	slowCall := fn.Emit(bSlow, mir.OpCall, 1, 0, "pkg.slow", 0, 3, slot, st0)
+	fn.SetReturn(bSlow, slowCall, slowCall)
+
+	if err := mir.Verify(fn); err != nil {
+		t.Fatalf("initial MIR invalid: %v", err)
+	}
+	rootAlloc := make([]mir.ValueID, len(fn.Values))
+	for i := range rootAlloc {
+		rootAlloc[i] = mir.NoValue
+	}
+	rootAlloc[slot] = slot
+	if !TrySplitColdPromotedAlloc(fn, slot, 8, []mir.BlockID{bSlow}, rootAlloc) {
+		t.Fatalf("expected TrySplitColdPromotedAlloc to succeed for closed cold exit branch")
+	}
+	if err := mir.Verify(fn); err != nil {
+		t.Fatalf("split MIR invalid: %v\n%s", err, fn.Format())
+	}
+	if fn.Values[slot].Op != mir.OpAlloc {
+		t.Fatalf("expected fast-path Block-0 slot to remain stack OpAlloc, got %v", fn.Values[slot].Op)
+	}
+	foundColdHeap := false
+	for _, vid := range fn.Blocks[bSlow].Values {
+		if fn.Values[vid].Op == mir.OpHeapAlloc {
+			foundColdHeap = true
+			break
+		}
+	}
+	if !foundColdHeap {
+		t.Fatalf("expected OpHeapAlloc to be materialized inside cold exit block:\n%s", fn.Format())
+	}
+}

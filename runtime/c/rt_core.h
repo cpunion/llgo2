@@ -1175,8 +1175,7 @@ LLGO2_RT_EXT void llgo2_gmp_wakep_ext(void);
 LLGO2_RT_EXT void llgo2_gmp_init_ext(void);
 LLGO2_RT_EXT void llgo2_p_release_for_syscall(llgo2_m_state* m);
 LLGO2_RT_EXT void llgo2_p_reacquire_from_syscall(llgo2_m_state* m);
-LLGO2_RT_EXT uint8_t llgo2_get_tls_panic_on_fault(void);
-LLGO2_RT_EXT void llgo2_set_tls_panic_on_fault(uint8_t v);
+LLGO2_RT_EXT void llgo2_gmp_on_set_gomaxprocs(int64_t prev, int64_t n);
 #else
 LLGO2_RT_WEAK_EXT void llgo2_goready(llgo2_coro* g);
 LLGO2_RT_WEAK_EXT bool llgo2_goready_nowake(llgo2_coro* g);
@@ -1184,8 +1183,7 @@ LLGO2_RT_WEAK_EXT void llgo2_gmp_wakep_ext(void);
 LLGO2_RT_WEAK_EXT void llgo2_gmp_init_ext(void);
 LLGO2_RT_WEAK_EXT void llgo2_p_release_for_syscall(llgo2_m_state* m);
 LLGO2_RT_WEAK_EXT void llgo2_p_reacquire_from_syscall(llgo2_m_state* m);
-LLGO2_RT_WEAK_EXT uint8_t llgo2_get_tls_panic_on_fault(void);
-LLGO2_RT_WEAK_EXT void llgo2_set_tls_panic_on_fault(uint8_t v);
+LLGO2_RT_WEAK_EXT void llgo2_gmp_on_set_gomaxprocs(int64_t prev, int64_t n);
 #endif
 bool  __llgo2_iface_eq(void* va, void* da, void* vb, void* db, int64_t a_empty, int64_t b_empty);
 bool LLGO2_SWIFTCALL __llgo2_type_equal_sized_fv(void* LLGO2_SWIFTSELF fv, const void* a, const void* b);

@@ -3068,7 +3068,9 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) uint64_t gc_stw_leave_keep_hard
         llgo2_m_state* m = llgo2_m_state_at(st->c_marked[k]);
         if (m) atomic_fetch_and_explicit(&m->detached, ~LLGO2_DETACH_GC_STW, memory_order_release);
     }
-    atomic_store_explicit(&__llgo2_preempt_flag, 0, memory_order_relaxed);
+    // Leave __llgo2_preempt_flag set so cooperative coro loops returning from
+    // runtime.GC() still observe pending sysmon preemption ticks (__llgo2_yield
+    // clears __llgo2_preempt_flag on the next poll).
     atomic_store_explicit(&g_gc_stw_active, 0u, memory_order_release);
     llgo2_futex_wake(&g_gc_stw_active, 256);
     uint64_t elapsed = gc_now_ns() - st->t_start_ns;

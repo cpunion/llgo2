@@ -464,32 +464,91 @@ func LowerNativeStacklessUnit(
 	}
 
 	// Precompute known constant-closure slots per function so open-coded `defer mu.Unlock()`
-	// doesn't spuriously look like an arbitrary suspending `func()` closure call.
+	// and `f := func() {...}; defer f()` don't spuriously look like arbitrary suspending `func()` calls.
 	knownSlotClosure := make(map[string]map[mir.ValueID]string, len(funcs))
 	for _, fn := range funcs {
-		slotSym := make(map[mir.ValueID]string)
-		slotMulti := make(map[mir.ValueID]bool)
+		// Reject any OpAlloc slot whose address escapes to anything other than OpLoad/OpStore dst.
+		// Strip the trailing memory-chain arg on RequiresMem ops (and skip memory-chain OpPhi),
+		// since OpAlloc itself produces a memory token consumed by subsequent memory ops!
+		slotAddrEscapes := make(map[mir.ValueID]bool)
 		for i := range fn.Values {
 			v := &fn.Values[i]
-			if v.Op != mir.OpStore {
+			if v.Op == mir.OpPhi && (v.Flags&mir.FlagIsMem) != 0 {
 				continue
 			}
 			args := fn.ValueArgs(mir.ValueID(i))
-			if len(args) < 2 {
-				continue
+			nData := len(args)
+			if v.Op.RequiresMem() && nData > 0 {
+				nData--
 			}
-			dst, src := args[0], args[1]
-			if int(dst) >= len(fn.Values) || fn.Values[dst].Op != mir.OpAlloc {
-				continue
-			}
-			if int(src) < len(fn.Values) && fn.Values[src].Op == mir.OpMakeClosure && fn.Values[src].AuxSym != "" {
-				if prev, ok := slotSym[dst]; ok && prev != fn.Values[src].AuxSym {
-					slotMulti[dst] = true
-				} else {
-					slotSym[dst] = fn.Values[src].AuxSym
+			for ai := 0; ai < nData; ai++ {
+				a := args[ai]
+				if int(a) >= len(fn.Values) || fn.Values[a].Op != mir.OpAlloc {
+					continue
 				}
-			} else {
-				slotMulti[dst] = true
+				if (v.Op == mir.OpLoad && ai == 0) || ((v.Op == mir.OpStore || v.Op == mir.OpWriteBarrier) && ai == 0) {
+					continue
+				}
+				slotAddrEscapes[a] = true
+			}
+		}
+		slotSym := make(map[mir.ValueID]string)
+		slotMulti := make(map[mir.ValueID]bool)
+		// Run a small fixpoint (up to 4 hops) so `f := func()...; defer f()`
+		// (OpStore(fSlot, OpMakeClosure) -> OpStore(deferSlot, OpLoad(fSlot))) resolves cleanly.
+		for iter := 0; iter < 4; iter++ {
+			changed := false
+			for i := range fn.Values {
+				v := &fn.Values[i]
+				if v.Op != mir.OpStore && v.Op != mir.OpWriteBarrier {
+					continue
+				}
+				args := fn.ValueArgs(mir.ValueID(i))
+				if len(args) < 2 {
+					continue
+				}
+				dst, src := args[0], args[1]
+				if int(dst) >= len(fn.Values) || fn.Values[dst].Op != mir.OpAlloc || slotAddrEscapes[dst] || slotMulti[dst] {
+					continue
+				}
+				resolved := ""
+				if int(src) < len(fn.Values) {
+					sv := &fn.Values[src]
+					if sv.Op == mir.OpMakeClosure && sv.AuxSym != "" {
+						resolved = sv.AuxSym
+					} else if sv.Op == mir.OpLoad {
+						largs := fn.ValueArgs(src)
+						if len(largs) >= 1 && !slotMulti[largs[0]] && !slotAddrEscapes[largs[0]] {
+							if s, ok := slotSym[largs[0]]; ok {
+								resolved = s
+							} else if iter < 3 && int(largs[0]) < len(fn.Values) && fn.Values[largs[0]].Op == mir.OpAlloc {
+								// Wait for source slot to resolve on next pass.
+								continue
+							}
+						}
+					}
+				}
+				if resolved != "" {
+					if prev, ok := slotSym[dst]; ok {
+						if prev != resolved {
+							slotMulti[dst] = true
+							delete(slotSym, dst)
+							changed = true
+						}
+					} else {
+						slotSym[dst] = resolved
+						changed = true
+					}
+				} else {
+					slotMulti[dst] = true
+					if _, had := slotSym[dst]; had {
+						delete(slotSym, dst)
+						changed = true
+					}
+				}
+			}
+			if !changed {
+				break
 			}
 		}
 		for s := range slotMulti {
@@ -560,6 +619,55 @@ func LowerNativeStacklessUnit(
 			return ext.IfaceMethods[key]
 		case mir.OpCallClosure:
 			if len(args) < 2 {
+				return false
+			}
+			// Dynamic defer drain loop: can suspend iff any pushed dynamic defer in
+			// this function (OpDeferRun(2)) can suspend or a foreign range-over-func
+			// defer frame was captured (OpDeferRun(4)).
+			if v.AuxSym == ".dyn_defer" {
+				if ext == nil || !ext.WholeProgram {
+					return true
+				}
+				for i := range fn.Values {
+					dv := &fn.Values[i]
+					if dv.Op != mir.OpDeferRun {
+						continue
+					}
+					if dv.AuxInt == 4 {
+						if ext.ClosureSigs["F()->()"] {
+							return true
+						}
+						continue
+					}
+					if dv.AuxInt == 2 {
+						dargs := fn.ValueArgs(mir.ValueID(i))
+						if len(dargs) < 1 {
+							continue
+						}
+						clID := dargs[0]
+						resolved := ""
+						if int(clID) < len(fn.Values) {
+							cv := &fn.Values[clID]
+							if cv.Op == mir.OpMakeClosure && cv.AuxSym != "" {
+								resolved = cv.AuxSym
+							} else if cv.Op == mir.OpLoad {
+								largs := fn.ValueArgs(clID)
+								if len(largs) >= 1 {
+									if sm := knownSlotClosure[fn.Name]; sm != nil {
+										resolved = sm[largs[0]]
+									}
+								}
+							}
+						}
+						if resolved != "" {
+							if IsLeafSuspendSym(resolved) || (!IsNeverSuspendSym(resolved) && maySuspend[resolved]) {
+								return true
+							}
+						} else if ext.ClosureSigs["F()->()"] {
+							return true
+						}
+					}
+				}
 				return false
 			}
 			// Check if calling a known non-suspending closure (e.g. open-coded defer mu.Unlock()).
@@ -1061,6 +1169,34 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 			}
 		}
 	}
+	isSafeNonSuspendingCallUse := func(uid mir.ValueID, uv *mir.Value) bool {
+		if siteSet[uid] {
+			return false
+		}
+		if !liveSet[uid] {
+			return true
+		}
+		_, _, retHasPtr := typeLayoutInfo(pkg, uv.Type, ptrSize)
+		if !retHasPtr {
+			return true
+		}
+		if uv.Op == mir.OpCall || uv.Op == mir.OpForeignCall {
+			switch uv.AuxSym {
+			case "runtime.mapaccess1", "runtime.mapaccess2",
+				"runtime.mapaccess1_fast32", "runtime.mapaccess2_fast32",
+				"runtime.mapaccess1_fast64", "runtime.mapaccess2_fast64",
+				"runtime.mapaccess1_faststr", "runtime.mapaccess2_faststr",
+				"runtime.mapassign", "runtime.mapassign_fast32",
+				"runtime.mapassign_fast64", "runtime.mapassign_faststr",
+				"runtime.mapdelete", "runtime.mapdelete_fast32",
+				"runtime.mapdelete_fast64", "runtime.mapdelete_faststr",
+				"runtime.llgo2MapIterNext",
+				"__llgo2_str_eq", "__llgo2_str_concat", "__llgo2_rtype_eq":
+				return true
+			}
+		}
+		return false
+	}
 	isSafeShortTempPtrSlot := func(dst mir.ValueID) bool {
 		if int(dst) >= nVals || fn.Values[dst].Op != mir.OpAlloc || isSelScratch(&fn.Values[dst]) || liveAllocSet[dst] {
 			return false
@@ -1085,6 +1221,10 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 						if len(luargs) < 1 || luargs[0] != uid || (len(luargs) >= 2 && luargs[1] == uid) {
 							return false
 						}
+					case mir.OpCall, mir.OpIfaceInvoke, mir.OpCallClosure, mir.OpForeignCall:
+						if !isSafeNonSuspendingCallUse(luid, luv) {
+							return false
+						}
 					default:
 						return false
 					}
@@ -1097,10 +1237,12 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 	}
 
 	unsafeAlloc := make(map[mir.ValueID]bool)
+	unsafeUseBlks := make(map[mir.ValueID][]mir.BlockID)
 	dbgPromote := os.Getenv("LLGO2_DEBUG_PROMOTE") == "1"
 	unsafeWhy := make(map[mir.ValueID]string)
-	markUnsafe := func(ra mir.ValueID, why string) {
+	markUnsafe := func(ra mir.ValueID, blk mir.BlockID, why string) {
 		unsafeAlloc[ra] = true
+		unsafeUseBlks[ra] = append(unsafeUseBlks[ra], blk)
 		if dbgPromote && unsafeWhy[ra] == "" {
 			unsafeWhy[ra] = why
 		}
@@ -1121,7 +1263,7 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 					continue
 				}
 			}
-			markUnsafe(rootAlloc[vid], fmt.Sprintf("rule1:live_v%d(%v)", vid, v.Op))
+			markUnsafe(rootAlloc[vid], v.Block, fmt.Sprintf("rule1:live_v%d(%v)", vid, v.Op))
 		}
 	}
 
@@ -1167,57 +1309,49 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 				// non-suspending call is safe if its result does not survive a suspend,
 				// OR its return type cannot carry a pointer, OR it is a known non-aliasing
 				// runtime map/string/rtti lookup (never returns &key).
-				if !siteSet[vid] {
-					if !liveSet[vid] {
-						continue
-					}
-					_, _, retHasPtr := typeLayoutInfo(pkg, v.Type, ptrSize)
-					if !retHasPtr {
-						continue
-					}
-					if v.Op == mir.OpCall || v.Op == mir.OpForeignCall {
-						switch v.AuxSym {
-						case "runtime.mapaccess1", "runtime.mapaccess2",
-							"runtime.mapaccess1_fast32", "runtime.mapaccess2_fast32",
-							"runtime.mapaccess1_fast64", "runtime.mapaccess2_fast64",
-							"runtime.mapaccess1_faststr", "runtime.mapaccess2_faststr",
-							"runtime.mapassign", "runtime.mapassign_fast32",
-							"runtime.mapassign_fast64", "runtime.mapassign_faststr",
-							"runtime.mapdelete", "runtime.mapdelete_fast32",
-							"runtime.mapdelete_fast64", "runtime.mapdelete_faststr",
-							"runtime.llgo2MapIterNext",
-							"__llgo2_str_eq", "__llgo2_str_concat", "__llgo2_rtype_eq":
-							continue
-						}
-					}
+				if isSafeNonSuspendingCallUse(vid, v) {
+					continue
 				}
 			}
-			markUnsafe(ra, fmt.Sprintf("rule2:use_v%d(%v,%s,k=%d,site=%v,live=%v)", vid, v.Op, v.AuxSym, k, siteSet[vid], liveSet[vid]))
+			markUnsafe(ra, v.Block, fmt.Sprintf("rule2:use_v%d(%v,%s,k=%d,site=%v,live=%v)", vid, v.Op, v.AuxSym, k, siteSet[vid], liveSet[vid]))
 		}
 	}
 
-	// Promote unsafe OpAllocs in-place to OpHeapAlloc!
+	// Promote unsafe OpAllocs: when all unsafe uses live in a closed cold exit
+	// region (e.g. slow path of reflect.Value.SetMapIndex), split the allocation
+	// into that cold branch so the fast path stays 0-alloc on the stack; otherwise
+	// promote in-place to OpHeapAlloc and sink if possible.
 	promotedIDs := make([]mir.ValueID, 0, len(unsafeAlloc))
 	for aid := range unsafeAlloc {
 		promotedIDs = append(promotedIDs, aid)
 	}
 	sort.Slice(promotedIDs, func(i, j int) bool { return promotedIDs[i] < promotedIDs[j] })
+	inPlacePromoted := false
 	for _, aid := range promotedIDs {
 		v := &fn.Values[aid]
 		sz, _, _ := typeLayoutInfo(pkg, v.Type, ptrSize)
+		if pass.TrySplitColdPromotedAlloc(fn, aid, sz, unsafeUseBlks[aid], rootAlloc) {
+			if dbgPromote {
+				fmt.Fprintf(os.Stderr, "[PROMOTE-SPLIT] %s: v%d (%s, sz=%d) <= %s\n", fn.Name, aid, v.AuxSym, sz, unsafeWhy[aid])
+			}
+			continue
+		}
 		if dbgPromote {
 			fmt.Fprintf(os.Stderr, "[PROMOTE] %s: v%d (%s, sz=%d) <= %s\n", fn.Name, aid, v.AuxSym, sz, unsafeWhy[aid])
 		}
+		v = &fn.Values[aid]
 		v.Op = mir.OpHeapAlloc
 		v.AuxInt = sz
 		v.Flags |= mir.FlagEscapes
+		inPlacePromoted = true
 	}
 	// Sink any promoted Block-0 OpHeapAlloc that is only used inside a cold/non-loop
 	// branch (e.g. error cleanup or guest-event path) down to its LCA dominator block
 	// so the hot fast path never allocates it!
-	if len(promotedIDs) > 0 {
+	if inPlacePromoted {
 		pass.SinkColdHeapAllocs(fn)
 	}
+	nVals = len(fn.Values)
 
 	// Exact per-instruction stack-buffer safety for $coro functions:
 	// Short-lived stack-boxed interfaces (FlagStackBox), stack slices (FlagStackSlice),
@@ -1828,7 +1962,7 @@ func lowerSingleBodyNativeCoro(
 	hasDynDefer := false
 	for i := range orig.Values {
 		v := &orig.Values[i]
-		if v.Op == mir.OpDeferRun && (v.AuxInt == 2 || v.AuxInt == 3 || v.AuxInt == 4) {
+		if v.Op == mir.OpDeferRun && (v.AuxInt == 2 || v.AuxInt == 3 || v.AuxInt == 4 || v.AuxInt == 8) {
 			hasDynDefer = true
 			break
 		}
@@ -1868,6 +2002,8 @@ func lowerSingleBodyNativeCoro(
 	// stores/loads/scrubs and frees a callee-saved register on every `$coro` frame!
 	bf := mir.NewFunc(bodyName, orig.Target)
 	bf.Line = orig.Line
+	bf.NoInline = orig.NoInline
+	bf.TargetFeatures = orig.TargetFeatures
 	bf.IsCoro = true
 	entryMem := mir.ValueID(0)
 
@@ -2735,109 +2871,135 @@ func buildCoroBridge(
 	rawPtrTid := ensureBasicType(pkg, hir.TypeUnsafePtr, ptrSize, ptrSize)
 	hasRet := !isVoidType(pkg, resultType)
 
-	// Fast forwarding bridge: if orig is a trivial 1-block direct tail wrapper
-	// (`func (m *Mutex) Lock() { m.mu.Lock() }`) whose target is itself in directCoroSet,
-	// forward directly to `target$coro(tls, nil, args...) -> R` with zero TLS lookup!
-	if len(orig.Blocks) == 1 && orig.Blocks[0].Term == mir.TermReturn {
-		b0 := &orig.Blocks[0]
-		var tailCall mir.ValueID = mir.NoValue
-		for i := len(b0.Values) - 1; i >= 0; i-- {
-			v := &orig.Values[b0.Values[i]]
-			if v.Op == mir.OpCall && v.AuxSym != "" && v.AuxSym != orig.Name && directCoroSet[v.AuxSym] {
-				tailCall = b0.Values[i]
+	// Clone orig directly into `F$coro(tls, frame, args...) -> R` so coro-to-coro
+	// calls into tail-passthrough functions (single-block or multi-block, e.g.
+	// slog.(*Logger).Info, sync.(*Mutex).Lock) execute directly with zero extra
+	// bridge stack frame and zero redundant TLS lookup (and never double-count
+	// runtime.Callers skip frames!).
+	if len(orig.Blocks) <= 32 && len(orig.Values) <= 256 {
+		bodyName := orig.Name + "$coro"
+		bf := mir.NewFunc(bodyName, orig.Target)
+		bf.Line = orig.Line
+		bf.NoInline = orig.NoInline
+		bf.TargetFeatures = orig.TargetFeatures
+		bf.IsCoro = true
+		for bi := 1; bi < len(orig.Blocks); bi++ {
+			bf.NewBlock(orig.Blocks[bi].Label)
+		}
+		tlsP := bf.Emit(0, mir.OpParam, rawPtrTid, 0, ".tls", 0, orig.Line)
+		_ = bf.Emit(0, mir.OpParam, rawPtrTid, 1, ".frame", 0, orig.Line)
+		pMap := make(map[int]mir.ValueID, len(paramTypes))
+		for pi, pt := range paramTypes {
+			pMap[pi] = bf.Emit(0, mir.OpParam, pt, int64(pi+2), fmt.Sprintf("p%d", pi), 0, orig.Line)
+		}
+		vMap := make([]mir.ValueID, len(orig.Values))
+		for i := range vMap {
+			vMap[i] = mir.NoValue
+		}
+		type pendingPhi struct {
+			origID mir.ValueID
+			newID  mir.ValueID
+		}
+		var phis []pendingPhi
+		cloneOK := true
+		for bi := range orig.Blocks {
+			if !cloneOK {
 				break
 			}
-		}
-		if tailCall != mir.NoValue {
-			tcv := &orig.Values[tailCall]
-			okFwd := true
-			if hasRet && b0.RetVal != tailCall {
-				okFwd = false
-			}
-			for _, vid := range b0.Values {
+			blk := mir.BlockID(bi)
+			ob := &orig.Blocks[bi]
+			for _, vid := range ob.Values {
 				v := &orig.Values[vid]
-				if vid == tailCall {
-					continue
-				}
 				switch v.Op {
-				case mir.OpInitMem, mir.OpParam, mir.OpFieldAddr, mir.OpNilCheck, mir.OpConvert,
-					mir.OpConstInt, mir.OpConstBool, mir.OpConstNil, mir.OpConstFloat, mir.OpConstString:
-				default:
-					okFwd = false
-				}
-			}
-			if okFwd {
-				if unitCoroSites == nil || len(unitCoroSites[tcv.AuxSym]) == 0 {
-					if calledExtCoros != nil {
-						calledExtCoros[tcv.AuxSym] = true
+				case mir.OpInitMem:
+					vMap[vid] = 0
+				case mir.OpParam:
+					pid, ok := pMap[int(v.AuxInt)]
+					if !ok {
+						cloneOK = false
+						break
 					}
-				}
-				bodyName := orig.Name + "$coro"
-				bf := mir.NewFunc(bodyName, orig.Target)
-				bf.Line = orig.Line
-				bf.IsCoro = true
-				mem := mir.ValueID(0)
-				tlsP := bf.Emit(0, mir.OpParam, rawPtrTid, 0, ".tls", 0, orig.Line)
-				_ = bf.Emit(0, mir.OpParam, rawPtrTid, 1, ".frame", 0, orig.Line)
-				pMap := make(map[int]mir.ValueID, len(paramTypes))
-				for pi, pt := range paramTypes {
-					pMap[pi] = bf.Emit(0, mir.OpParam, pt, int64(pi+2), fmt.Sprintf("p%d", pi), 0, orig.Line)
-				}
-				vMap := make([]mir.ValueID, len(orig.Values))
-				for i := range vMap {
-					vMap[i] = mir.NoValue
-				}
-				for _, vid := range b0.Values {
-					v := &orig.Values[vid]
-					if vid == tailCall {
-						oargs := orig.ValueArgs(vid)
+					vMap[vid] = pid
+				case mir.OpPhi:
+					oargs := orig.ValueArgs(vid)
+					placeholder := make([]mir.ValueID, len(oargs))
+					nv := bf.Emit(blk, mir.OpPhi, v.Type, v.AuxInt, v.AuxSym, v.Flags, v.Line, placeholder...)
+					vMap[vid] = nv
+					phis = append(phis, pendingPhi{origID: vid, newID: nv})
+				default:
+					oargs := orig.ValueArgs(vid)
+					if v.Op == mir.OpCall && v.AuxSym != "" && v.AuxSym != orig.Name && directCoroSet[v.AuxSym] {
+						if unitCoroSites == nil || len(unitCoroSites[v.AuxSym]) == 0 {
+							if calledExtCoros != nil {
+								calledExtCoros[v.AuxSym] = true
+							}
+						}
 						nd := len(oargs)
+						var memArg mir.ValueID
 						if v.Op.RequiresMem() && nd > 0 {
 							nd--
+							memArg = vMap[oargs[nd]]
 						}
 						cArgs := make([]mir.ValueID, 0, 2+nd+1)
-						cArgs = append(cArgs, tlsP, bf.Emit(0, mir.OpConstNil, rawPtrTid, 0, "", 0, 0))
+						cArgs = append(cArgs, tlsP, bf.Emit(blk, mir.OpConstNil, rawPtrTid, 0, "", 0, 0))
 						for k := 0; k < nd; k++ {
 							cArgs = append(cArgs, vMap[oargs[k]])
 						}
-						cArgs = append(cArgs, mem)
-						if hasRet {
-							rv := bf.Emit(0, mir.OpCall, resultType, 0, v.AuxSym+"$coro", v.Flags, v.Line, cArgs...)
-							bf.SetReturn(0, rv, rv)
-						} else {
-							mem = bf.Emit(0, mir.OpCall, 0, 0, v.AuxSym+"$coro", v.Flags, v.Line, cArgs...)
-							bf.SetReturn(0, mir.NoValue, mem)
+						if v.Op.RequiresMem() {
+							cArgs = append(cArgs, memArg)
 						}
-						break
-					}
-					switch v.Op {
-					case mir.OpInitMem:
-						vMap[vid] = mem
-					case mir.OpParam:
-						vMap[vid] = pMap[int(v.AuxInt)]
-					default:
-						oargs := orig.ValueArgs(vid)
+						vMap[vid] = bf.Emit(blk, mir.OpCall, v.Type, v.AuxInt, v.AuxSym+"$coro", v.Flags, v.Line, cArgs...)
+					} else {
 						nargs := make([]mir.ValueID, len(oargs))
 						for k, a := range oargs {
 							nargs[k] = vMap[a]
 						}
-						nv := bf.Emit(0, v.Op, v.Type, v.AuxInt, v.AuxSym, v.Flags, v.Line, nargs...)
-						vMap[vid] = nv
-						if v.Op.ProducesMem() {
-							mem = nv
-						}
+						vMap[vid] = bf.Emit(blk, v.Op, v.Type, v.AuxInt, v.AuxSym, v.Flags, v.Line, nargs...)
 					}
 				}
-				if err := mir.Verify(bf); err == nil {
-					return &NativeCoroFunc{
-						OrigName:    orig.Name,
-						BodyName:    bodyName,
-						ParamTypes:  paramTypes,
-						ResultType:  resultType,
-						FramePtrTid: rawPtrTid,
-						BodyFunc:    bf,
-					}, nil
+			}
+			if !cloneOK {
+				break
+			}
+			switch ob.Term {
+			case mir.TermJump:
+				bf.SetJump(blk, ob.Succs[0])
+			case mir.TermBranch:
+				bf.SetBranch(blk, vMap[ob.Cond], ob.Succs[0], ob.Succs[1])
+			case mir.TermReturn:
+				rv := mir.NoValue
+				if ob.RetVal != mir.NoValue {
+					rv = vMap[ob.RetVal]
 				}
+				rm := mir.NoValue
+				if ob.TermMem != mir.NoValue {
+					rm = vMap[ob.TermMem]
+				}
+				bf.SetReturn(blk, rv, rm)
+			case mir.TermUnreachable:
+				bf.Blocks[blk].Term = mir.TermUnreachable
+			default:
+				cloneOK = false
+			}
+		}
+		if cloneOK {
+			for _, pp := range phis {
+				oargs := orig.ValueArgs(pp.origID)
+				pv := &bf.Values[pp.newID]
+				for k, a := range oargs {
+					bf.Args[pv.ArgOff+uint32(k)] = vMap[a]
+				}
+			}
+			if err := mir.Verify(bf); err == nil {
+				return &NativeCoroFunc{
+					OrigName:    orig.Name,
+					BodyName:    bodyName,
+					ParamTypes:  paramTypes,
+					ResultType:  resultType,
+					FramePtrTid: rawPtrTid,
+					WrapperFunc: orig,
+					BodyFunc:    bf,
+				}, nil
 			}
 		}
 	}
@@ -2845,6 +3007,8 @@ func buildCoroBridge(
 	bodyName := orig.Name + "$coro"
 	bf := mir.NewFunc(bodyName, orig.Target)
 	bf.Line = orig.Line
+	bf.NoInline = orig.NoInline
+	bf.TargetFeatures = orig.TargetFeatures
 	bf.IsCoro = true
 	mem := mir.ValueID(0)
 	_ = bf.Emit(0, mir.OpParam, rawPtrTid, 0, ".tls", 0, orig.Line)
@@ -2963,21 +3127,51 @@ func buildStacklessSpawnTrampolines(
 		pTypes := spawnTargets[sym]
 		rType := resultTypeBySym[sym]
 
+		// For //go:uintptrescapes goroutine targets (e.g. `go consumeUintptrEscapes(..., uintptr(p))`),
+		// store uintptr arguments as unsafe.Pointer inside the heap-allocated `.gargs` box
+		// so GC scans them even after the spawning caller has returned!
+		isUintptrEsc := false
+		for i := range pkg.Funcs {
+			if pkg.Str(pkg.Funcs[i].Sym) == sym && (pkg.Funcs[i].Flags&hir.FlagUintptrEscapes) != 0 {
+				isUintptrEsc = true
+				break
+			}
+		}
+		if !isUintptrEsc {
+			for i := range pkg.Externals {
+				if pkg.Str(pkg.Externals[i].Sym) == sym && (pkg.Externals[i].Flags&hir.FlagUintptrEscapes) != 0 {
+					isUintptrEsc = true
+					break
+				}
+			}
+		}
+		boxTypes := pTypes
+		if isUintptrEsc && len(pTypes) > 0 {
+			boxTypes = make([]hir.TypeID, len(pTypes))
+			for pi, pt := range pTypes {
+				if int(pt) < len(pkg.Types) && pkg.Types[pt].Kind == hir.TypeUintptr {
+					boxTypes[pi] = unsafePtrTid
+				} else {
+					boxTypes[pi] = pt
+				}
+			}
+		}
+
 		spawnName := sym + "$gspawn"
 		entryName := sym + "$gentry"
 		spawnNameBySym[sym] = spawnName
 
 		directZero := len(pTypes) == 0
-		directOnePtr := len(pTypes) == 1 && isDirectPointerParam(pkg, pTypes[0])
+		directOnePtr := len(pTypes) == 1 && isDirectPointerParam(pkg, boxTypes[0])
 
 		var boxStructTid, boxPtrTid hir.TypeID
 		var boxSize int64
 		var paramFieldIdx []int
 
 		if !directZero && !directOnePtr {
-			boxStructTid, boxPtrTid, boxSize, paramFieldIdx = buildStackfulArgBoxType(pkg, sym, pTypes, ptrSize)
+			boxStructTid, boxPtrTid, boxSize, paramFieldIdx = buildStackfulArgBoxType(pkg, sym, boxTypes, ptrSize)
 		} else if directOnePtr {
-			boxPtrTid = pTypes[0]
+			boxPtrTid = boxTypes[0]
 		} else {
 			boxPtrTid = unsafePtrTid
 		}
@@ -2990,12 +3184,20 @@ func buildStacklessSpawnTrampolines(
 		case directZero:
 			argPtr = sf.Emit(0, mir.OpConstNil, unsafePtrTid, 0, "", 0, 0)
 		case directOnePtr:
-			argPtr = sf.Emit(0, mir.OpParam, pTypes[0], 0, "p0", 0, 0)
+			pv := sf.Emit(0, mir.OpParam, pTypes[0], 0, "p0", 0, 0)
+			if boxTypes[0] != pTypes[0] {
+				argPtr = sf.Emit(0, mir.OpConvert, boxTypes[0], 0, "", 0, 0, pv)
+			} else {
+				argPtr = pv
+			}
 		default:
 			boxPtr := sf.Emit(0, mir.OpHeapAlloc, boxStructTid, boxSize, ".gargs", mir.FlagEscapes, 0, curMem)
 			curMem = boxPtr
 			for pi, pt := range pTypes {
 				pv := sf.Emit(0, mir.OpParam, pt, int64(pi), fmt.Sprintf("p%d", pi), 0, 0)
+				if boxTypes[pi] != pt {
+					pv = sf.Emit(0, mir.OpConvert, boxTypes[pi], 0, "", 0, 0, pv)
+				}
 				fptr := sf.Emit(0, mir.OpFieldAddr, boxStructTid, int64(paramFieldIdx[pi]), "", 0, 0, boxPtr)
 				curMem = sf.Emit(0, mir.OpStore, 0, 0, "", 0, 0, fptr, pv, curMem)
 			}
@@ -3018,11 +3220,18 @@ func buildStacklessSpawnTrampolines(
 		switch {
 		case directZero:
 		case directOnePtr:
-			callArgs = append(callArgs, eArg)
+			av := eArg
+			if boxTypes[0] != pTypes[0] {
+				av = ef.Emit(0, mir.OpConvert, pTypes[0], 0, "", 0, 0, av)
+			}
+			callArgs = append(callArgs, av)
 		default:
 			for pi, pt := range pTypes {
 				fptr := ef.Emit(0, mir.OpFieldAddr, boxStructTid, int64(paramFieldIdx[pi]), "", 0, 0, eArg)
-				lv := ef.Emit(0, mir.OpLoad, pt, 0, "", 0, 0, fptr, eMem)
+				lv := ef.Emit(0, mir.OpLoad, boxTypes[pi], 0, "", 0, 0, fptr, eMem)
+				if boxTypes[pi] != pt {
+					lv = ef.Emit(0, mir.OpConvert, pt, 0, "", 0, 0, lv)
+				}
 				callArgs = append(callArgs, lv)
 			}
 		}

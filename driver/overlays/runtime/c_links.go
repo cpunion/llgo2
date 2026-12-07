@@ -6,6 +6,7 @@ import "unsafe"
 
 // C runtime bridges implemented in runtime/c/llgo2_rt.c.
 
+//llgo:nonblocking
 //go:linkname gcCollect C.__llgo2_gc_collect
 func gcCollect()
 
