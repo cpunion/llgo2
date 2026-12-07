@@ -240,7 +240,8 @@ extern void __llgo2_reflectcall_amd64(
     void*    code,
     void*    regs,
     void*    stack_args,
-    uint32_t stack_arg_bytes);
+    uint32_t stack_arg_bytes,
+    void*    stack_ret_ptr);
 
 __asm__(
     ".text\n"
@@ -264,6 +265,7 @@ __asm__(
     "  movq %rdi, %r13\n"         // swiftself = fv
     "  movq %rsi, %r12\n"         // code = *(void**)fv
     "  movq %rdx, %rbx\n"         // regs = &regArgs
+    "  movq %r9, %r14\n"          // sret buffer (NULL if register return)
     "  movl %r8d, %eax\n"
     "  testl %eax, %eax\n"
     "  jz 2f\n"
@@ -280,6 +282,8 @@ __asm__(
     "  jmp 1b\n"
     "2:\n"
     "  movq 0(%rbx), %rdi\n"
+    "  testq %r14, %r14\n"
+    "  cmovnzq %r14, %rdi\n"      // hidden sret in %rdi when stack_ret_ptr != NULL
     "  movq 8(%rbx), %rsi\n"
     "  movq 16(%rbx), %rdx\n"
     "  movq 24(%rbx), %rcx\n"
@@ -296,6 +300,7 @@ __asm__(
     "  callq *%r12\n"
     "  movq %rax, 0(%rbx)\n"
     "  movq %rdx, 8(%rbx)\n"
+    "  movq %rcx, 16(%rbx)\n"
     "  movsd %xmm0, 72(%rbx)\n"
     "  movsd %xmm1, 80(%rbx)\n"
     "  leaq -32(%rbp), %rsp\n"
@@ -342,6 +347,7 @@ __asm__(
     "  callq " LLGO2_ASM_SYM("__llgo2_dispatch_makefunc") "\n" \
     "  movq 0(%rsp), %rax\n" \
     "  movq 8(%rsp), %rdx\n" \
+    "  movq 16(%rsp), %rcx\n" \
     "  movsd 72(%rsp), %xmm0\n" \
     "  movsd 80(%rsp), %xmm1\n" \
     "  movq %rbp, %rsp\n" \
@@ -399,7 +405,7 @@ void __llgo2_reflectcall(
 #if defined(__aarch64__) || defined(__arm64__)
     __llgo2_reflectcall_arm64(fv, code, regs, stack_args, stack_arg_bytes, stack_ret_ptr);
 #elif defined(__x86_64__)
-    __llgo2_reflectcall_amd64(fv, code, regs, stack_args, stack_arg_bytes);
+    __llgo2_reflectcall_amd64(fv, code, regs, stack_args, stack_arg_bytes, stack_ret_ptr);
 #else
     (void)stack_arg_bytes;
     (void)stack_ret_ptr;

@@ -630,6 +630,62 @@ uintptr_t __llgo2_darwin_syscalln(uintptr_t fn, const uintptr_t* args, int64_t n
 #endif
 }
 
+#if defined(__linux__)
+#ifndef CLONE_VM
+#define CLONE_VM 0x00000100u
+#endif
+#ifndef CLONE_VFORK
+#define CLONE_VFORK 0x00004000u
+#endif
+#endif
+
+uintptr_t __llgo2_linux_syscall6(uintptr_t trap, uintptr_t a1, uintptr_t a2, uintptr_t a3,
+                                 uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t* err_out) {
+#if defined(__linux__)
+    long r = syscall((long)trap, a1, a2, a3, a4, a5, a6);
+    if (r < 0) {
+        if (err_out) *err_out = (uintptr_t)errno;
+        return (uintptr_t)-1;
+    }
+    if (err_out) *err_out = 0;
+    return (uintptr_t)r;
+#else
+    (void)trap; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    if (err_out) *err_out = 38; // ENOSYS
+    return (uintptr_t)-1;
+#endif
+}
+
+uintptr_t __llgo2_linux_raw_vfork_syscall(uintptr_t trap, uintptr_t a1, uintptr_t a2, uintptr_t a3,
+                                          uintptr_t* err_out) {
+#if defined(__linux__)
+    // Clear CLONE_VM|CLONE_VFORK when invoked via a C wrapper so the child gets
+    // a copy-on-write stack instead of sharing the parent's LLVM/C frame before execve.
+    if (trap == (uintptr_t)SYS_clone && a2 == 0) {
+        a1 &= ~(uintptr_t)(CLONE_VM | CLONE_VFORK);
+    }
+#ifdef SYS_clone3
+    uint64_t clone3_buf[32];
+    if (trap == (uintptr_t)SYS_clone3 && a1 != 0 && a2 >= sizeof(uint64_t) && a2 <= sizeof(clone3_buf)) {
+        memcpy(clone3_buf, (const void*)a1, (size_t)a2);
+        clone3_buf[0] &= ~(uint64_t)(CLONE_VM | CLONE_VFORK);
+        a1 = (uintptr_t)clone3_buf;
+    }
+#endif
+    long r = syscall((long)trap, a1, a2, a3);
+    if (r < 0) {
+        if (err_out) *err_out = (uintptr_t)errno;
+        return (uintptr_t)-1;
+    }
+    if (err_out) *err_out = 0;
+    return (uintptr_t)r;
+#else
+    (void)trap; (void)a1; (void)a2; (void)a3;
+    if (err_out) *err_out = 38; // ENOSYS
+    return (uintptr_t)-1;
+#endif
+}
+
 void __llgo2_realtime_now(int64_t* out_sec, int32_t* out_nsec, int64_t* out_mono) {
 #if LLGO2_HAS_PTHREAD
     struct timespec rt, mt;

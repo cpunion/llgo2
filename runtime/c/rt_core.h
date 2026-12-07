@@ -1,6 +1,10 @@
 #ifndef LLGO2_RT_CORE_H
 #define LLGO2_RT_CORE_H
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include <inttypes.h>
 #include <math.h>
 #include <stdatomic.h>
@@ -49,6 +53,7 @@ extern int __ulock_wake(uint32_t operation, void* addr, uint64_t wake_value);
 #define LLGO2_ULF_WAKE_ALL        0x00000100u
 #define LLGO2_ULF_NO_ERRNO        0x01000000u
 #elif defined(__linux__)
+#include <elf.h>
 #include <linux/futex.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>

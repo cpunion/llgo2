@@ -291,6 +291,33 @@ static llvm::Value* emitDynamicLLVMIntrinsic(
         return nullptr;
     }
 
+    // Ensure target-specific intrinsics have their required LLVM subtarget feature
+    // on the enclosing function even when compiling for generic CPU targets (e.g. Linux).
+    if (auto* bb = builder.GetInsertBlock()) {
+        if (auto* curFn = bb->getParent()) {
+            const char* reqFeat = nullptr;
+            if (sym.rfind("llvm.aarch64.crc32", 0) == 0) reqFeat = "+crc";
+            else if (sym.rfind("llvm.aarch64.crypto.aes", 0) == 0) reqFeat = "+aes";
+            else if (sym.rfind("llvm.aarch64.crypto.sha3", 0) == 0) reqFeat = "+sha3";
+            else if (sym.rfind("llvm.aarch64.crypto.sha", 0) == 0) reqFeat = "+sha2";
+            else if (sym.rfind("llvm.x86.sse42.", 0) == 0) reqFeat = "+sse4.2,+crc32";
+            else if (sym.rfind("llvm.x86.avx2.", 0) == 0) reqFeat = "+avx2,+avx";
+            else if (sym.rfind("llvm.x86.avx.", 0) == 0) reqFeat = "+avx";
+            else if (sym.rfind("llvm.x86.aesni.", 0) == 0) reqFeat = "+aes,+sse2";
+            else if (sym.rfind("llvm.x86.sha", 0) == 0) reqFeat = "+sha,+sse2";
+            if (reqFeat) {
+                std::string cur = curFn->hasFnAttribute("target-features")
+                                      ? curFn->getFnAttribute("target-features").getValueAsString().str()
+                                      : std::string();
+                if (cur.find(reqFeat) == std::string::npos) {
+                    if (!cur.empty()) cur += ",";
+                    cur += reqFeat;
+                    curFn->addFnAttr("target-features", cur);
+                }
+            }
+        }
+    }
+
     llvm::Function* intrFn = nullptr;
     llvm::SmallVector<llvm::Value*, 8> callArgs(rawArgs.begin(), rawArgs.end());
 

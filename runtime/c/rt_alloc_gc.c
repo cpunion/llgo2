@@ -114,7 +114,24 @@ static void* gc_mmap_alloc_bytes(size_t bytes) {
     size_t sz = (bytes + 16383u) & ~(size_t)16383u;
     if (sz == 0) sz = 16384u;
     void* p = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
-    return (p == MAP_FAILED) ? NULL : p;
+    if (p == MAP_FAILED) return NULL;
+    if (__builtin_expect(((uintptr_t)p & (LLGO2_SPAN_SIZE - 1u)) == 0u, 1)) {
+        return p;
+    }
+    // On 4 KiB page OSes (Linux arm64/amd64, macOS amd64), mmap may land on an
+    // odd 4 KiB page. Over-allocate by LLGO2_SPAN_SIZE (8 KiB) and unmap slack
+    // so every span base aligns strictly with the 8 KiB radix page table!
+    munmap(p, sz);
+    size_t over = sz + LLGO2_SPAN_SIZE;
+    uint8_t* raw = (uint8_t*)mmap(NULL, over, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (raw == MAP_FAILED) return NULL;
+    uintptr_t u = (uintptr_t)raw;
+    uintptr_t aligned = (u + LLGO2_SPAN_SIZE - 1u) & LLGO2_SPAN_MASK;
+    size_t lead = (size_t)(aligned - u);
+    size_t trail = LLGO2_SPAN_SIZE - lead;
+    if (lead > 0) munmap(raw, lead);
+    if (trail > 0) munmap((uint8_t*)aligned + sz, trail);
+    return (void*)aligned;
 #else
     void* p = NULL;
     size_t sz = (bytes + LLGO2_SPAN_SIZE - 1u) & ~(size_t)(LLGO2_SPAN_SIZE - 1u);
@@ -2139,6 +2156,7 @@ static void gc_scan_eh_catch_chain(gc_mark_ctx* mc, void* top) {
 static void gc_worker_drain_loop(uintptr_t min_a, uintptr_t max_a, bool parallel) {
     gc_mark_ctx mc = { NULL, NULL, min_a, max_a, parallel };
     uint32_t iter = 0;
+    bool is_active = true;
     for (;;) {
         if (!mc.cur || mc.cur->len == 0) {
             if (mc.cur) {
@@ -2154,38 +2172,58 @@ static void gc_worker_drain_loop(uintptr_t min_a, uintptr_t max_a, bool parallel
                     mc.cur = b;
                 } else {
                     if (!parallel) break;
-                    atomic_fetch_add_explicit(&g_gc_mark_waiting, 1u, memory_order_acq_rel);
-                    int32_t rem = atomic_fetch_sub_explicit(&g_gc_mark_active, 1, memory_order_acq_rel) - 1;
-                    if (rem == 0 && atomic_load_explicit(&g_gc_full_wbuf_count, memory_order_acquire) == 0u) {
-                        atomic_store_explicit(&g_gc_mark_done, 1u, memory_order_release);
-                        atomic_fetch_sub_explicit(&g_gc_mark_waiting, 1u, memory_order_relaxed);
-                        break;
-                    }
-                    // Spin briefly for stolen work from another active worker.
+                    // Atomic work-stealing & termination check under g_gc_work_mu so
+                    // pop + active++ and empty + active-- + done=1 can never race.
                     gc_wbuf* stolen = NULL;
                     uint32_t spins = 0;
-                    while (atomic_load_explicit(&g_gc_mark_done, memory_order_acquire) == 0u) {
-                        stolen = gc_wbuf_pop_full();
-                        if (stolen) {
-                            atomic_fetch_add_explicit(&g_gc_mark_active, 1, memory_order_acq_rel);
+                    for (;;) {
+                        llgo2_fast_lock(&g_gc_work_mu);
+                        if (g_gc_full_wbufs != NULL) {
+                            stolen = g_gc_full_wbufs;
+                            g_gc_full_wbufs = stolen->next;
+                            stolen->next = NULL;
+                            atomic_fetch_sub_explicit(&g_gc_full_wbuf_count, 1u, memory_order_relaxed);
+                            if (!is_active) {
+                                atomic_fetch_add_explicit(&g_gc_mark_active, 1, memory_order_relaxed);
+                                atomic_fetch_sub_explicit(&g_gc_mark_waiting, 1u, memory_order_relaxed);
+                                is_active = true;
+                            }
+                            llgo2_fast_unlock(&g_gc_work_mu);
                             break;
                         }
-                        if (atomic_load_explicit(&g_gc_mark_active, memory_order_acquire) == 0 &&
-                            atomic_load_explicit(&g_gc_full_wbuf_count, memory_order_acquire) == 0u) {
+                        if (is_active) {
+                            is_active = false;
+                            atomic_fetch_add_explicit(&g_gc_mark_waiting, 1u, memory_order_relaxed);
+                            atomic_fetch_sub_explicit(&g_gc_mark_active, 1, memory_order_relaxed);
+                        }
+                        if (atomic_load_explicit(&g_gc_mark_active, memory_order_relaxed) == 0 &&
+                            g_gc_full_wbufs == NULL) {
                             atomic_store_explicit(&g_gc_mark_done, 1u, memory_order_release);
+                            atomic_fetch_sub_explicit(&g_gc_mark_waiting, 1u, memory_order_relaxed);
+                            llgo2_fast_unlock(&g_gc_work_mu);
                             break;
                         }
-                        if (++spins < 256u) {
+                        if (atomic_load_explicit(&g_gc_mark_done, memory_order_acquire) != 0u) {
+                            atomic_fetch_sub_explicit(&g_gc_mark_waiting, 1u, memory_order_relaxed);
+                            llgo2_fast_unlock(&g_gc_work_mu);
+                            break;
+                        }
+                        llgo2_fast_unlock(&g_gc_work_mu);
+                        // Wait briefly without holding g_gc_work_mu until new work or termination.
+                        while (atomic_load_explicit(&g_gc_full_wbuf_count, memory_order_acquire) == 0u &&
+                               atomic_load_explicit(&g_gc_mark_done, memory_order_acquire) == 0u &&
+                               atomic_load_explicit(&g_gc_mark_active, memory_order_acquire) > 0) {
+                            if (++spins < 256u) {
 #if LLGO2_HAS_PTHREAD
-                            llgo2_cpu_pause();
+                                llgo2_cpu_pause();
 #endif
-                        } else {
+                            } else {
 #if LLGO2_HAS_PTHREAD
-                            sched_yield();
+                                sched_yield();
 #endif
+                            }
                         }
                     }
-                    atomic_fetch_sub_explicit(&g_gc_mark_waiting, 1u, memory_order_relaxed);
                     if (!stolen) break;
                     mc.cur = stolen;
                 }

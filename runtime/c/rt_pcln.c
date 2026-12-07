@@ -794,6 +794,129 @@ LLGO2_COLD_SIZE int64_t __llgo2_pc_file_line(uintptr_t pc, char* file_out, int64
 
 __attribute__((weak, visibility("default"))) const char* const __llgo2_main_pkg_prefix = NULL;
 
+#if defined(__linux__) && UINTPTR_MAX > 0xFFFFFFFFu
+typedef struct {
+    uintptr_t   start;
+    uintptr_t   end;
+    const char* name;
+} llgo2_elf_sym_ent;
+
+static llgo2_elf_sym_ent* g_elf_syms = NULL;
+static size_t             g_elf_syms_len = 0;
+static char*              g_elf_strtab = NULL;
+static pthread_once_t     g_elf_syms_once = PTHREAD_ONCE_INIT;
+
+static int elf_sym_cmp(const void* a, const void* b) {
+    uintptr_t sa = ((const llgo2_elf_sym_ent*)a)->start;
+    uintptr_t sb = ((const llgo2_elf_sym_ent*)b)->start;
+    return (sa > sb) - (sa < sb);
+}
+
+static void elf_syms_init_once(void) {
+    Dl_info self_info;
+    memset(&self_info, 0, sizeof(self_info));
+    if (dladdr((const void*)&elf_syms_init_once, &self_info) == 0) return;
+    int fd = open("/proc/self/exe", O_RDONLY);
+    if (fd < 0) return;
+    Elf64_Ehdr ehdr;
+    if (pread(fd, &ehdr, sizeof(ehdr), 0) != (ssize_t)sizeof(ehdr) ||
+        memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
+        ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr.e_shoff == 0 || ehdr.e_shnum == 0 || ehdr.e_shentsize != sizeof(Elf64_Shdr)) {
+        close(fd);
+        return;
+    }
+    uintptr_t bias = (ehdr.e_type == ET_DYN) ? (uintptr_t)self_info.dli_fbase : 0u;
+    size_t sh_bytes = (size_t)ehdr.e_shnum * sizeof(Elf64_Shdr);
+    Elf64_Shdr* shdrs = (Elf64_Shdr*)malloc(sh_bytes);
+    if (!shdrs) { close(fd); return; }
+    if (pread(fd, shdrs, sh_bytes, (off_t)ehdr.e_shoff) != (ssize_t)sh_bytes) {
+        free(shdrs);
+        close(fd);
+        return;
+    }
+    int sym_idx = -1;
+    for (uint16_t i = 0; i < ehdr.e_shnum; i++) {
+        if (shdrs[i].sh_type == SHT_SYMTAB) { sym_idx = (int)i; break; }
+    }
+    if (sym_idx < 0 || shdrs[sym_idx].sh_link >= ehdr.e_shnum ||
+        shdrs[sym_idx].sh_entsize != sizeof(Elf64_Sym)) {
+        free(shdrs);
+        close(fd);
+        return;
+    }
+    const Elf64_Shdr* sym_sh = &shdrs[sym_idx];
+    const Elf64_Shdr* str_sh = &shdrs[sym_sh->sh_link];
+    char* strtab = (char*)malloc((size_t)str_sh->sh_size + 1u);
+    Elf64_Sym* syms = (Elf64_Sym*)malloc((size_t)sym_sh->sh_size);
+    if (!strtab || !syms ||
+        pread(fd, strtab, (size_t)str_sh->sh_size, (off_t)str_sh->sh_offset) != (ssize_t)str_sh->sh_size ||
+        pread(fd, syms, (size_t)sym_sh->sh_size, (off_t)sym_sh->sh_offset) != (ssize_t)sym_sh->sh_size) {
+        free(strtab);
+        free(syms);
+        free(shdrs);
+        close(fd);
+        return;
+    }
+    strtab[str_sh->sh_size] = '\0';
+    size_t nsyms = (size_t)(sym_sh->sh_size / sizeof(Elf64_Sym));
+    size_t count = 0;
+    for (size_t i = 0; i < nsyms; i++) {
+        if (ELF64_ST_TYPE(syms[i].st_info) == STT_FUNC &&
+            syms[i].st_shndx != SHN_UNDEF &&
+            syms[i].st_size > 0 &&
+            syms[i].st_name > 0 && syms[i].st_name < str_sh->sh_size) {
+            count++;
+        }
+    }
+    if (count > 0) {
+        llgo2_elf_sym_ent* arr = (llgo2_elf_sym_ent*)malloc(count * sizeof(llgo2_elf_sym_ent));
+        if (arr) {
+            size_t k = 0;
+            for (size_t i = 0; i < nsyms; i++) {
+                if (ELF64_ST_TYPE(syms[i].st_info) == STT_FUNC &&
+                    syms[i].st_shndx != SHN_UNDEF &&
+                    syms[i].st_size > 0 &&
+                    syms[i].st_name > 0 && syms[i].st_name < str_sh->sh_size) {
+                    uintptr_t st = bias + (uintptr_t)syms[i].st_value;
+                    arr[k].start = st;
+                    arr[k].end = st + (uintptr_t)syms[i].st_size;
+                    arr[k].name = strtab + syms[i].st_name;
+                    k++;
+                }
+            }
+            qsort(arr, k, sizeof(llgo2_elf_sym_ent), elf_sym_cmp);
+            g_elf_strtab = strtab;
+            g_elf_syms = arr;
+            g_elf_syms_len = k;
+            strtab = NULL;
+        }
+    }
+    free(strtab);
+    free(syms);
+    free(shdrs);
+    close(fd);
+}
+
+static const char* elf_symtab_lookup(uintptr_t pc, uintptr_t* entry_out) {
+    pthread_once(&g_elf_syms_once, elf_syms_init_once);
+    if (!g_elf_syms || g_elf_syms_len == 0) return NULL;
+    size_t lo = 0, hi = g_elf_syms_len;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (g_elf_syms[mid].start <= pc) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo == 0) return NULL;
+    const llgo2_elf_sym_ent* e = &g_elf_syms[lo - 1];
+    if (pc >= e->start && pc < e->end) {
+        if (entry_out) *entry_out = e->start;
+        return e->name;
+    }
+    return NULL;
+}
+#endif
+
 int64_t __llgo2_dladdr_name(uintptr_t pc, char* out, int64_t cap, uintptr_t* entry_out) {
     if (entry_out) *entry_out = 0;
     if (!pc || !out || cap <= 0) return 0;
@@ -810,35 +933,47 @@ int64_t __llgo2_dladdr_name(uintptr_t pc, char* out, int64_t cap, uintptr_t* ent
         return (int64_t)n;
     }
 #if defined(__APPLE__) || defined(__linux__)
+    const char* s = NULL;
     Dl_info info;
-    if (dladdr((const void*)pc, &info) != 0) {
+    memset(&info, 0, sizeof(info));
+    bool has_dl = (dladdr((const void*)pc, &info) != 0);
+    if (has_dl && info.dli_sname) {
         if (entry_out) *entry_out = (uintptr_t)info.dli_saddr;
-        const char* s = info.dli_sname ? info.dli_sname : info.dli_fname;
-        if (s) {
-            const char* mp = __llgo2_main_pkg_prefix;
-            if (mp && mp[0]) {
-                size_t mplen = strlen(mp);
-                if (strncmp(s, mp, mplen) == 0) {
-                    const char* rest = s + mplen;
-                    size_t rlen = strlen(rest);
-                    size_t n = 5 + rlen;
-                    if ((int64_t)n >= cap) n = (size_t)(cap - 1);
-                    if (n >= 5) {
-                        memcpy(out, "main.", 5);
-                        memcpy(out + 5, rest, n - 5);
-                    } else {
-                        memcpy(out, "main.", n);
-                    }
-                    out[n] = '\0';
-                    return (int64_t)n;
+        s = info.dli_sname;
+    }
+#if defined(__linux__) && UINTPTR_MAX > 0xFFFFFFFFu
+    if (!s) {
+        s = elf_symtab_lookup(pc, entry_out);
+    }
+#endif
+    if (!s && has_dl) {
+        if (entry_out) *entry_out = (uintptr_t)info.dli_saddr;
+        s = info.dli_fname;
+    }
+    if (s) {
+        const char* mp = __llgo2_main_pkg_prefix;
+        if (mp && mp[0]) {
+            size_t mplen = strlen(mp);
+            if (strncmp(s, mp, mplen) == 0) {
+                const char* rest = s + mplen;
+                size_t rlen = strlen(rest);
+                size_t n = 5 + rlen;
+                if ((int64_t)n >= cap) n = (size_t)(cap - 1);
+                if (n >= 5) {
+                    memcpy(out, "main.", 5);
+                    memcpy(out + 5, rest, n - 5);
+                } else {
+                    memcpy(out, "main.", n);
                 }
+                out[n] = '\0';
+                return (int64_t)n;
             }
-            size_t n = strlen(s);
-            if ((int64_t)n >= cap) n = (size_t)(cap - 1);
-            memcpy(out, s, n);
-            out[n] = '\0';
-            return (int64_t)n;
         }
+        size_t n = strlen(s);
+        if ((int64_t)n >= cap) n = (size_t)(cap - 1);
+        memcpy(out, s, n);
+        out[n] = '\0';
+        return (int64_t)n;
     }
 #endif
     return 0;

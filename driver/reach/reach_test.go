@@ -269,3 +269,60 @@ func main() { panic("boom") }
 		t.Fatalf("expected panicapp to set UsesPanic")
 	}
 }
+
+func TestReachAsmPkgDeferredRegistrarNoCascade(t *testing.T) {
+	imp := memImp{}
+	depHIRs := map[string]*hir.Package{}
+
+	rImpl, pImpl := buildTestHIR(t, "crypto/internal/impl", `package impl
+var allImplementations []string
+func Register(pkg, name string, avail *bool) { allImplementations = append(allImplementations, pkg+":"+name) }
+func List() []string { return allImplementations }
+`, imp, depHIRs)
+	imp["crypto/internal/impl"] = pImpl
+	depHIRs["crypto/internal/impl"] = rImpl.Pkg
+
+	rUsed, pUsed := buildTestHIR(t, "usedasm", `package usedasm
+import "crypto/internal/impl"
+var useFast = true
+func init() { impl.Register("used", "fast", &useFast) }
+func Hash(x int) int { if useFast { return x + 1 }; return x }
+`, imp, depHIRs)
+	imp["usedasm"] = pUsed
+	depHIRs["usedasm"] = rUsed.Pkg
+
+	rDead, pDead := buildTestHIR(t, "deadasm", `package deadasm
+import "crypto/internal/impl"
+var useAVX = true
+func init() { impl.Register("dead", "avx", &useAVX) }
+func Heavy() int { return 999 }
+`, imp, depHIRs)
+	imp["deadasm"] = pDead
+	depHIRs["deadasm"] = rDead.Pkg
+
+	rApp, _ := buildTestHIR(t, "app", `package main
+import (
+	"usedasm"
+	_ "deadasm"
+)
+func main() { println(usedasm.Hash(41)) }
+`, imp, depHIRs)
+
+	asmRefs := map[string][]string{
+		"usedasm": nil,
+		"deadasm": nil,
+	}
+	rep := Analyze("app", map[string]*hir.Reader{
+		"crypto/internal/impl": rImpl,
+		"usedasm":              rUsed,
+		"deadasm":              rDead,
+		"app":                  rApp,
+	}, asmRefs)
+
+	if !rep.ReachablePkgs["usedasm"] {
+		t.Fatalf("expected usedasm to be reachable")
+	}
+	if rep.ReachablePkgs["deadasm"] {
+		t.Fatalf("expected unused deadasm NOT to cascade-wake when usedasm is reached")
+	}
+}

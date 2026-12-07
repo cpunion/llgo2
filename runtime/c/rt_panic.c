@@ -558,9 +558,9 @@ void __llgo2_eh_enter_lpad(void* raw_slot, void* raw_ue, void* defer_fp) {
 static bool llgo2_is_transparent_wrapper_pc(void* pc) {
 #if defined(__APPLE__) || defined(__linux__)
     if (!pc) return false;
-    Dl_info info;
-    if (!dladdr(pc, &info) || !info.dli_sname) return false;
-    const char* name = info.dli_sname;
+    char name[256];
+    uintptr_t ent = 0;
+    if (__llgo2_dladdr_name((uintptr_t)pc, name, (int64_t)sizeof(name), &ent) <= 0) return false;
     if (strstr(name, ".defer$") != NULL) return true;
     if (strcmp(name, "__llgo2_coro_call_resume") == 0 || strcmp(name, "___llgo2_coro_call_resume") == 0 ||
         strcmp(name, "__llgo2_coro_call_resume2") == 0 || strcmp(name, "___llgo2_coro_call_resume2") == 0 ||
@@ -590,11 +590,10 @@ static bool llgo2_is_transparent_wrapper_pc(void* pc) {
 static bool llgo2_is_coro_sync_trampoline(void* child_ret_pc, void* parent_ret_pc) {
 #if defined(__APPLE__) || defined(__linux__)
     if (!child_ret_pc || !parent_ret_pc) return false;
-    Dl_info ci, pi;
-    if (!dladdr(child_ret_pc, &ci) || !ci.dli_sname) return false;
-    if (!dladdr(parent_ret_pc, &pi) || !pi.dli_sname) return false;
-    const char* cname = ci.dli_sname;
-    const char* pname = pi.dli_sname;
+    char cname[256], pname[256];
+    uintptr_t cent = 0, pent = 0;
+    if (__llgo2_dladdr_name((uintptr_t)child_ret_pc, cname, (int64_t)sizeof(cname), &cent) <= 0) return false;
+    if (__llgo2_dladdr_name((uintptr_t)parent_ret_pc, pname, (int64_t)sizeof(pname), &pent) <= 0) return false;
     size_t cn = strlen(cname);
     size_t pn = strlen(pname);
     // Synchronous coroutine call: `foo` calls `foo$resume` or `foo$coro` directly.
@@ -927,9 +926,9 @@ void __llgo2_panic_wrap(void) {
 #if defined(__APPLE__) || defined(__linux__)
     void* ret = __builtin_return_address(0);
     if (ret) {
-        Dl_info info;
-        if (dladdr((const char*)ret - 1, &info) && info.dli_sname) {
-            const char* name = info.dli_sname;
+        char name[256];
+        uintptr_t ent = 0;
+        if (__llgo2_dladdr_name((uintptr_t)ret - 1u, name, (int64_t)sizeof(name), &ent) > 0) {
             size_t n = strlen(name);
             if (n > 6 && strcmp(name + n - 6, "$iface") == 0) {
                 size_t full_len = n - 6;

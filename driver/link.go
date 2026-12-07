@@ -85,6 +85,20 @@ func linkObjectsForTarget(spec *target.Spec, cacheDir string, objs []string, run
 			}
 		}
 	}
+	if spec != nil && spec.GOOS == "linux" {
+		if lldPath, err := findLLDTool("ld.lld"); err == nil {
+			hasFuseLD := false
+			for _, f := range extraLibs {
+				if strings.HasPrefix(f, "-fuse-ld=") {
+					hasFuseLD = true
+					break
+				}
+			}
+			if !hasFuseLD {
+				extraLibs = append([]string{"-fuse-ld=" + lldPath, "-Wl,-z,pack-relative-relocs", "-Wl,--icf=safe"}, extraLibs...)
+			}
+		}
+	}
 	return linkObjects(objs, runtimeC, extraLibs, outputPath)
 }
 
@@ -93,6 +107,7 @@ func findLLDTool(name string) (string, error) {
 		"/opt/homebrew/opt/lld@22/bin/" + name,
 		"/opt/homebrew/bin/" + name,
 		"/usr/local/opt/lld@22/bin/" + name,
+		"/usr/lib/llvm-22/bin/" + name,
 	}
 	for _, c := range candidates {
 		if _, err := os.Stat(c); err == nil {

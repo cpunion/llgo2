@@ -360,7 +360,10 @@ void emit_iface_invoke(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, con
         fty == llfn->getFunctionType() &&
         wb.term == TermReturn && !wb.values.empty() && vid == wb.values.back() &&
         (fty->getReturnType()->isVoidTy() || wb.ret_val == vid)) {
-        ci->setTailCallKind(llvm::CallInst::TCK_MustTail);
+        // Use TCK_Tail (not TCK_MustTail): on x86-64 SysV/Win64, multi-value
+        // struct returns >16B (e.g. io.Reader.Read -> (int, error)) are lowered
+        // to implicit sret by X86ISelLowering, where `musttail` aborts LLVM.
+        ci->setTailCallKind(llvm::CallInst::TCK_Tail);
     }
     if (ifSRetTy != nullptr) {
         if (fctx.valDataUseCount[vid] > 0) {

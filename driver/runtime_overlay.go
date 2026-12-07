@@ -104,6 +104,9 @@ const (
 	}
 	if gorootMinor <= 22 {
 		addCompat("timer_go122.go")
+		if spec != nil && spec.GOOS == "linux" {
+			addCompat("syscall_linux_go122.go")
+		}
 	}
 
 	var gorootFiles []string

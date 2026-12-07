@@ -474,3 +474,15 @@ func rtFutexWaitSys(addr *uint32, expected uint32)
 
 //go:linkname rtFutexWakeN C.__llgo2_futex_wake_n
 func rtFutexWakeN(addr *uint32, n int32)
+
+//go:linkname rtEnterSyscall C.__llgo2_entersyscall
+func rtEnterSyscall()
+
+//go:linkname rtExitSyscall C.__llgo2_exitsyscall
+func rtExitSyscall()
+
+//go:linkname rtLinuxSyscall6 C.__llgo2_linux_syscall6
+func rtLinuxSyscall6(trap, a1, a2, a3, a4, a5, a6 uintptr, errOut *uintptr) uintptr
+
+//go:linkname rtLinuxRawVforkSyscall C.__llgo2_linux_raw_vfork_syscall
+func rtLinuxRawVforkSyscall(trap, a1, a2, a3 uintptr, errOut *uintptr) uintptr

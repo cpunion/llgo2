@@ -126,7 +126,13 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			continue
 		}
 		isExternal := (fs.Flags & hir.FlagHasBody) == 0
-		if !isExternal && keepFuncs != nil && !keepFuncs[fs.ID] {
+		synthSIMDIntrinsic := false
+		if isExternal && reader.Pkg.Path == "simd/archsimd" && fs.LinkSymbol == 0 &&
+			(keepFuncs == nil || keepFuncs[fs.ID]) {
+			isExternal = false
+			synthSIMDIntrinsic = true
+		}
+		if !isExternal && !synthSIMDIntrinsic && keepFuncs != nil && !keepFuncs[fs.ID] {
 			isExternal = true
 		}
 		sym := reader.Pkg.Str(fs.Sym)
@@ -214,7 +220,27 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		classifyFuncDecl(spec, unit.Types, &fd)
 		unit.Decls = append(unit.Decls, fd)
 
-		if !isExternal {
+		if synthSIMDIntrinsic {
+			mfn := mir.NewFunc(sym, spec)
+			mfn.Line = fs.Line
+			retTid := resultTypeBySym[sym]
+			if sop, imm, ok := mir.MatchSIMDCall(sym, reader.Pkg, retTid); ok {
+				args := make([]mir.ValueID, 0, len(fs.ParamTypes)+1)
+				for pi, pt := range fs.ParamTypes {
+					args = append(args, mfn.Emit(0, mir.OpParam, pt, int64(pi), "", 0, 0))
+				}
+				args = append(args, 0) // v0 = OpInitMem
+				res := mfn.Emit(0, mir.OpSIMD, retTid, int64(sop)|(imm<<16), sym, 0, fs.Line, args...)
+				if len(fs.ResultTypes) > 0 {
+					mfn.SetReturn(0, res, res)
+				} else {
+					mfn.SetReturn(0, mir.NoValue, res)
+				}
+			} else {
+				mfn.Blocks[0].Term = mir.TermUnreachable
+			}
+			unit.Funcs = append(unit.Funcs, mfn)
+		} else if !isExternal {
 			body, err := reader.DecodeBody(fs.ID)
 			if err != nil {
 				return nil, err

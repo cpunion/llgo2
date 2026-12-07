@@ -962,8 +962,15 @@ int optimize_and_emit(llgo2_session* sess,
                 if (!cpu.empty() && !F.hasFnAttribute("target-cpu")) {
                     F.addFnAttr("target-cpu", cpu);
                 }
-                if (!feats.empty() && !F.hasFnAttribute("target-features")) {
-                    F.addFnAttr("target-features", feats);
+                if (!feats.empty()) {
+                    if (!F.hasFnAttribute("target-features")) {
+                        F.addFnAttr("target-features", feats);
+                    } else {
+                        std::string existing = F.getFnAttribute("target-features").getValueAsString().str();
+                        if (existing.find(feats.str()) == std::string::npos) {
+                            F.addFnAttr("target-features", feats.str() + "," + existing);
+                        }
+                    }
                 }
             }
         }
@@ -1112,24 +1119,32 @@ llgo2_session* llgo2_session_create(const llgo2_session_opts* opts, char** err_o
     }
     std::string err;
     std::string tripleStr(opts->triple);
+    // Layer-2 external LLVM 22 IR-handoff mode for Espressif Xtensa ESP32/ESP32-S3:
+    // always use the Espressif datalayout & esp-clang handoff even when upstream
+    // LLVM builds include experimental Xtensa (which lacks esp32s3 / PIC support).
+    if (tripleStr.rfind("xtensa", 0) == 0) {
+        auto* sess = new llgo2_session();
+        sess->triple = tripleStr;
+        sess->fallback_datalayout = "e-m:e-p:32:32-v1:8:8-i64:64-i128:128-n32";
+        sess->default_opt = opts->opt_level;
+        return sess;
+    }
     llvm::Triple triple(tripleStr);
     const llvm::Target* target = llvm::TargetRegistry::lookupTarget(triple, err);
     if (!target) {
-        // Layer-2 external LLVM 22 IR-handoff mode for out-of-tree embedded targets
-        // (e.g., Espressif Xtensa ESP32/ESP32-S3 when host LLVM 22 lacks Xtensa).
-        if (tripleStr.rfind("xtensa", 0) == 0) {
-            auto* sess = new llgo2_session();
-            sess->triple = tripleStr;
-            sess->fallback_datalayout = "e-m:e-p:32:32-v1:8:8-i64:64-i128:128-n32";
-            sess->default_opt = opts->opt_level;
-            return sess;
-        }
         llgo2::set_err(err_out, "llvm target lookup failed for " + tripleStr + ": " + err);
         return nullptr;
     }
     llvm::TargetOptions topts;
-    topts.FunctionSections = opts->function_sections != 0;
-    topts.DataSections = opts->function_sections != 0;
+    // Enable per-function/per-data sections on ELF and COFF so --gc-sections,
+    // --icf=safe, and /OPT:REF,/OPT:ICF match Mach-O MH_SUBSECTIONS_VIA_SYMBOLS.
+    bool splitSections = (opts->function_sections != 0) ||
+                         triple.isOSBinFormatELF() || triple.isOSBinFormatCOFF();
+    topts.FunctionSections = splitSections;
+    topts.DataSections = splitSections;
+    if (triple.isOSBinFormatELF()) {
+        topts.UseInitArray = true;
+    }
 
     auto optLevel = llvm::CodeGenOptLevel::None;
     switch (opts->opt_level) {

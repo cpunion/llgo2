@@ -119,3 +119,14 @@ func TestEnsureGenericASTsTransitiveBinaryExport(t *testing.T) {
 		t.Fatal("ensureGenericASTs missed transitive generic dep example.com/c")
 	}
 }
+
+func TestAsmSrcHasDirectives(t *testing.T) {
+	dummy := "//go:build amd64 || arm64\n\n// Empty file to allow bodyless functions.\n"
+	if asmSrcHasDirectives(dummy) {
+		t.Fatal("expected comment-only dummy.s to have no assembly directives")
+	}
+	realAsm := "#include \"textflag.h\"\nTEXT ·foo(SB),NOSPLIT,$0\n\tRET\n"
+	if !asmSrcHasDirectives(realAsm) {
+		t.Fatal("expected real Plan 9 assembly with TEXT directive to return true")
+	}
+}

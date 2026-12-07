@@ -19,9 +19,11 @@ type pclnRow struct {
 }
 
 type pclnFunc struct {
-	sym  string
-	size uint32
-	rows []pclnRow
+	sym    string
+	size   uint32
+	rows   []pclnRow
+	sect   elf.SectionIndex
+	symIdx uint32
 }
 
 type objPCLN struct {
@@ -326,29 +328,130 @@ func extractMachoObjPCLN(objPath string) (*objPCLN, error) {
 	return out, nil
 }
 
+func elfDWARFWithFuncSections(ef *elf.File, esyms []elf.Symbol, sectBase map[elf.SectionIndex]uint64) (*dwarf.Data, error) {
+	if ef.Class != elf.ELFCLASS64 || ef.Data != elf.ELFDATA2LSB {
+		return ef.DWARF()
+	}
+	readAndReloc := func(name string) []byte {
+		sec := ef.Section(name)
+		if sec == nil {
+			return nil
+		}
+		raw, err := sec.Data()
+		if err != nil {
+			return nil
+		}
+		data := append([]byte(nil), raw...)
+		relaSec := ef.Section(".rela" + name)
+		if relaSec == nil {
+			return data
+		}
+		rdata, err := relaSec.Data()
+		if err != nil {
+			return data
+		}
+		for off := 0; off+24 <= len(rdata); off += 24 {
+			rOff := binary.LittleEndian.Uint64(rdata[off : off+8])
+			rInfo := binary.LittleEndian.Uint64(rdata[off+8 : off+16])
+			rAddend := int64(binary.LittleEndian.Uint64(rdata[off+16 : off+24]))
+			symIdx := int(elf.R_SYM64(rInfo))
+			if symIdx <= 0 || symIdx-1 >= len(esyms) {
+				continue
+			}
+			sym := esyms[symIdx-1]
+			val := sectBase[sym.Section] + sym.Value + uint64(rAddend)
+			rType := elf.R_TYPE64(rInfo)
+			switch ef.Machine {
+			case elf.EM_X86_64:
+				switch elf.R_X86_64(rType) {
+				case elf.R_X86_64_64:
+					if rOff+8 <= uint64(len(data)) {
+						binary.LittleEndian.PutUint64(data[rOff:rOff+8], val)
+					}
+				case elf.R_X86_64_32, elf.R_X86_64_32S:
+					if rOff+4 <= uint64(len(data)) {
+						binary.LittleEndian.PutUint32(data[rOff:rOff+4], uint32(val))
+					}
+				}
+			case elf.EM_AARCH64:
+				switch elf.R_AARCH64(rType) {
+				case elf.R_AARCH64_ABS64:
+					if rOff+8 <= uint64(len(data)) {
+						binary.LittleEndian.PutUint64(data[rOff:rOff+8], val)
+					}
+				case elf.R_AARCH64_ABS32:
+					if rOff+4 <= uint64(len(data)) {
+						binary.LittleEndian.PutUint32(data[rOff:rOff+4], uint32(val))
+					}
+				}
+			}
+		}
+		return data
+	}
+	abbrev := readAndReloc(".debug_abbrev")
+	info := readAndReloc(".debug_info")
+	line := readAndReloc(".debug_line")
+	str := readAndReloc(".debug_str")
+	if len(info) == 0 || len(line) == 0 {
+		return nil, nil
+	}
+	dw, err := dwarf.New(abbrev, nil, nil, info, line, nil, nil, str)
+	if err != nil {
+		return nil, err
+	}
+	for _, extra := range []string{".debug_line_str", ".debug_addr", ".debug_str_offsets", ".debug_rnglists"} {
+		if b := readAndReloc(extra); len(b) > 0 {
+			_ = dw.AddSection(extra, b)
+		}
+	}
+	return dw, nil
+}
+
 func extractELFObjPCLN(objPath string) (*objPCLN, error) {
 	ef, err := elf.Open(objPath)
 	if err != nil {
 		return nil, nil
 	}
 	defer ef.Close()
-	dw, err := ef.DWARF()
-	if err != nil || dw == nil {
-		return &objPCLN{}, nil
-	}
 	esyms, err := ef.Symbols()
 	if err != nil {
 		return &objPCLN{}, nil
 	}
+
+	// With -ffunction-sections, each ELF function lives in its own .text.<fn>
+	// section with sh_addr=0 and s.Value=0. Assign synthetic non-overlapping
+	// virtual bases to executable sections and relocate .debug_line/.debug_info
+	// against those bases so dwarf.LineReader maps every entry to its exact func.
+	sectBase := make(map[elf.SectionIndex]uint64)
+	execCount := 0
+	var nextBase uint64 = 0x10000
+	for si, sec := range ef.Sections {
+		if sec != nil && (sec.Flags&elf.SHF_EXECINSTR) != 0 && sec.Size > 0 {
+			execCount++
+			sectBase[elf.SectionIndex(si)] = nextBase
+			nextBase += (sec.Size + 15) &^ uint64(15)
+		}
+	}
+
+	var dw *dwarf.Data
+	if execCount > 1 {
+		dw, err = elfDWARFWithFuncSections(ef, esyms, sectBase)
+	} else {
+		dw, err = ef.DWARF()
+	}
+	if err != nil || dw == nil {
+		return &objPCLN{}, nil
+	}
 	type textSym struct {
-		name string
-		sect elf.SectionIndex
-		addr uint64
-		size uint64
-		rows []pclnRow
+		name   string
+		sect   elf.SectionIndex
+		symIdx uint32
+		addr   uint64
+		size   uint64
+		rows   []pclnRow
 	}
 	var syms []textSym
-	for _, s := range esyms {
+	for k, s := range esyms {
 		if elf.ST_TYPE(s.Info) != elf.STT_FUNC || s.Section == elf.SHN_UNDEF || s.Size == 0 {
 			continue
 		}
@@ -359,11 +462,16 @@ func extractELFObjPCLN(objPath string) (*objPCLN, error) {
 		if !isGoPCLNSym(s.Name, false) {
 			continue
 		}
+		addr := s.Value
+		if execCount > 1 {
+			addr += sectBase[s.Section]
+		}
 		syms = append(syms, textSym{
-			name: s.Name,
-			sect: s.Section,
-			addr: s.Value,
-			size: s.Size,
+			name:   s.Name,
+			sect:   s.Section,
+			symIdx: uint32(k + 1), // ef.Symbols() skips ELF symbol index 0
+			addr:   addr,
+			size:   s.Size,
 		})
 	}
 	if len(syms) == 0 {
@@ -435,9 +543,11 @@ func extractELFObjPCLN(objPath string) (*objPCLN, error) {
 			continue
 		}
 		out.funcs = append(out.funcs, pclnFunc{
-			sym:  syms[i].name,
-			size: uint32(syms[i].size),
-			rows: syms[i].rows,
+			sym:    syms[i].name,
+			size:   uint32(syms[i].size),
+			rows:   syms[i].rows,
+			sect:   syms[i].sect,
+			symIdx: syms[i].symIdx,
 		})
 	}
 	return out, nil
@@ -620,6 +730,8 @@ type pclnEncodedFunc struct {
 	inlineVal uint32 // non-zero when isInline=true: (fileIdx<<19)|line
 	isInline  bool
 	stream    []byte
+	sect      elf.SectionIndex
+	symIdx    uint32
 }
 
 func encodeObjPCLNFuncs(p *objPCLN, goarch string) ([]byte, []pclnEncodedFunc) {
@@ -671,6 +783,8 @@ func encodeObjPCLNFuncs(p *objPCLN, goarch string) ([]byte, []pclnEncodedFunc) {
 					size:      fn.size | 0x80000000 | wrapBit,
 					inlineVal: (fi << 19) | (ln & 0x7FFFF),
 					isInline:  true,
+					sect:      fn.sect,
+					symIdx:    fn.symIdx,
 				})
 				continue
 			}
@@ -679,6 +793,8 @@ func encodeObjPCLNFuncs(p *objPCLN, goarch string) ([]byte, []pclnEncodedFunc) {
 			sym:    fn.sym,
 			size:   (fn.size & 0x3FFFFFFF) | wrapBit,
 			stream: encodePCLNStream(fn.rows, gIdxs, pcShift),
+			sect:   fn.sect,
+			symIdx: fn.symIdx,
 		})
 	}
 	if len(funcs) == 0 {

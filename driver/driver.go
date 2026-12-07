@@ -672,16 +672,26 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		}
 		asmRefs := make(map[string][]string)
 		for _, pf := range pkgs {
-			if !pf.HasAsmFiles() {
+			// reflect's Plan 9 .s files (makeFuncStub/methodValueCall) are skipped
+			// by plan9asm_bridge.go and replaced by rt_reflectcall.c; excluding
+			// reflect from asmKeepAll lets reachability prune unused StructOf/FuncOf/etc.
+			if !pf.HasAsmFiles() || pf.ImportPath == "reflect" {
 				continue
 			}
 			_ = pf.EnsureAsmFiles()
 			if len(pf.AsmFiles) == 0 {
 				continue
 			}
-			srcs := make([]string, len(pf.AsmFiles))
-			for i, af := range pf.AsmFiles {
-				srcs[i] = af.Src
+			srcs := make([]string, 0, len(pf.AsmFiles))
+			hasRealAsm := false
+			for _, af := range pf.AsmFiles {
+				srcs = append(srcs, af.Src)
+				if !hasRealAsm && asmSrcHasDirectives(af.Src) {
+					hasRealAsm = true
+				}
+			}
+			if !hasRealAsm {
+				continue
 			}
 			asmRefs[pf.ImportPath] = reach.ExtractAsmPkgRefs(srcs, knownPkgs)
 		}
@@ -1124,13 +1134,20 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 				return err
 			}
 			out.cacheHit = true
-			out.objs = append(out.objs, cachedObjs...)
 			if !useLTO && req.Target != nil && !req.Target.Embedded && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux") {
 				for _, co := range cachedObjs {
-					if pclnObj, perr := ensureObjPCLNObj(co, req.Target.GOOS, req.Target.GOARCH, req.Target.Triple, tmpDir); perr == nil && pclnObj != "" {
-						out.objs = append(out.objs, pclnObj)
+					if pclnObj, replaces, perr := ensureObjPCLNObj(co, req.Target.GOOS, req.Target.GOARCH, req.Target.Triple, tmpDir); perr == nil && pclnObj != "" {
+						if replaces {
+							out.objs = append(out.objs, pclnObj)
+						} else {
+							out.objs = append(out.objs, co, pclnObj)
+						}
+					} else {
+						out.objs = append(out.objs, co)
 					}
 				}
+			} else {
+				out.objs = append(out.objs, cachedObjs...)
 			}
 			out.objs = append(out.objs, asmObjs...)
 			if isMainPkg {
@@ -1284,13 +1301,20 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 				objPaths[si] = op
 			}
 		}
-		out.objs = append(out.objs, objPaths...)
 		if !useLTO && req.Target != nil && !req.Target.Embedded && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux") {
 			for _, op := range objPaths {
-				if pclnObj, perr := ensureObjPCLNObj(op, req.Target.GOOS, req.Target.GOARCH, req.Target.Triple, tmpDir); perr == nil && pclnObj != "" {
-					out.objs = append(out.objs, pclnObj)
+				if pclnObj, replaces, perr := ensureObjPCLNObj(op, req.Target.GOOS, req.Target.GOARCH, req.Target.Triple, tmpDir); perr == nil && pclnObj != "" {
+					if replaces {
+						out.objs = append(out.objs, pclnObj)
+					} else {
+						out.objs = append(out.objs, op, pclnObj)
+					}
+				} else {
+					out.objs = append(out.objs, op)
 				}
 			}
+		} else {
+			out.objs = append(out.objs, objPaths...)
 		}
 		out.objs = append(out.objs, asmObjs...)
 
@@ -1427,7 +1451,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		if req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo {
 			allLibs = append(allLibs, "-Wl,-dead_strip")
 		}
-	} else if req.Target != nil && !req.Target.Embedded && !req.Target.IsWasm() && req.Target.GOOS == "linux" && req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo {
+	} else if req.Target != nil && !req.Target.Embedded && !req.Target.IsWasm() && req.Target.GOOS == "linux" && req.Opts.OptLevel > backend.OptO0 {
 		allLibs = append(allLibs, "-Wl,--gc-sections")
 	}
 	rt := <-rtCh
@@ -1491,9 +1515,13 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 				return stats, fmt.Errorf("driver: ThinLTO failed: %w", lerr)
 			}
 			if req.Target != nil && !req.Target.Embedded && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux") {
-				for _, lo := range ltoObjs {
-					if pclnObj, perr := ensureObjPCLNObj(lo, req.Target.GOOS, req.Target.GOARCH, req.Target.Triple, tmpDir); perr == nil && pclnObj != "" {
-						nativeObjs = append(nativeObjs, pclnObj)
+				for i, lo := range ltoObjs {
+					if pclnObj, replaces, perr := ensureObjPCLNObj(lo, req.Target.GOOS, req.Target.GOARCH, req.Target.Triple, tmpDir); perr == nil && pclnObj != "" {
+						if replaces {
+							ltoObjs[i] = pclnObj
+						} else {
+							nativeObjs = append(nativeObjs, pclnObj)
+						}
 					}
 				}
 			}
@@ -1784,6 +1812,24 @@ func isBitcodeFile(path string) bool {
 	}
 	if hdr[0] == 0xde && hdr[1] == 0xc0 && hdr[2] == 0x17 && hdr[3] == 0x0b {
 		return true
+	}
+	return false
+}
+
+// asmSrcHasDirectives reports whether a Plan 9 .s source file contains actual
+// assembly definitions (TEXT/GLOBL/DATA) rather than being an empty marker file
+// like stdlib's dummy.s.
+func asmSrcHasDirectives(src string) bool {
+	for _, line := range strings.Split(src, "\n") {
+		s := strings.TrimSpace(line)
+		if s == "" || strings.HasPrefix(s, "//") || strings.HasPrefix(s, "/*") || strings.HasPrefix(s, "#") {
+			continue
+		}
+		if strings.HasPrefix(s, "TEXT ") || strings.HasPrefix(s, "TEXT\t") ||
+			strings.HasPrefix(s, "GLOBL ") || strings.HasPrefix(s, "GLOBL\t") ||
+			strings.HasPrefix(s, "DATA ") || strings.HasPrefix(s, "DATA\t") {
+			return true
+		}
 	}
 	return false
 }

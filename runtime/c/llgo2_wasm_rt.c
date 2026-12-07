@@ -1981,6 +1981,20 @@ void __llgo2_fast_lock_u32(uint32_t* mu) { (void)mu; }
 void __llgo2_fast_unlock_u32(uint32_t* mu) { (void)mu; }
 void __llgo2_futex_wait_sys(uint32_t* addr, uint32_t expected) { (void)addr; (void)expected; }
 void __llgo2_futex_wake_n(uint32_t* addr, int32_t n) { (void)addr; (void)n; }
+void __llgo2_entersyscall(void) {}
+void __llgo2_exitsyscall(void) {}
+uintptr_t __llgo2_linux_syscall6(uintptr_t trap, uintptr_t a1, uintptr_t a2, uintptr_t a3,
+                                 uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t* err_out) {
+    (void)trap; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    if (err_out) *err_out = 38;
+    return (uintptr_t)-1;
+}
+uintptr_t __llgo2_linux_raw_vfork_syscall(uintptr_t trap, uintptr_t a1, uintptr_t a2, uintptr_t a3,
+                                          uintptr_t* err_out) {
+    (void)trap; (void)a1; (void)a2; (void)a3;
+    if (err_out) *err_out = 38;
+    return (uintptr_t)-1;
+}
 
 // --- Freestanding weak memory / string / slice helpers (GC-aware!) ---
 

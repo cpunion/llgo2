@@ -25,17 +25,23 @@ func asmQuoteSym(sym string) string {
 }
 
 
-func ensureObjPCLNObj(objPath, goos, goarch, triple, tmpDir string) (string, error) {
+func ensureObjPCLNObj(objPath, goos, goarch, triple, tmpDir string) (string, bool, error) {
 	if (goos != "darwin" && goos != "linux") || !strings.HasSuffix(objPath, ".o") {
-		return "", nil
+		return "", false, nil
 	}
-	pclnObjPath := objPath + ".pcln4.o"
+	suffix := ".pcln4.o"
+	replacesOrig := false
+	if goos == "linux" {
+		suffix = ".pcln5.o"
+		replacesOrig = true
+	}
+	pclnObjPath := objPath + suffix
 	if _, err := os.Stat(pclnObjPath); err == nil {
-		return pclnObjPath, nil
+		return pclnObjPath, replacesOrig, nil
 	}
-	emptySentinel := objPath + ".pcln4.empty"
+	emptySentinel := objPath + suffix + ".empty"
 	if _, err := os.Stat(emptySentinel); err == nil {
-		return "", nil
+		return "", false, nil
 	}
 
 	var parsed *objPCLN
@@ -48,26 +54,37 @@ func ensureObjPCLNObj(objPath, goos, goarch, triple, tmpDir string) (string, err
 	}
 	if err != nil || parsed == nil || len(parsed.funcs) == 0 {
 		_ = writeAtomic(emptySentinel, nil)
-		return "", nil
+		return "", false, nil
 	}
 	filePoolBytes, funcs := encodeObjPCLNFuncs(parsed, goarch)
 	if len(funcs) == 0 {
 		_ = writeAtomic(emptySentinel, nil)
-		return "", nil
+		return "", false, nil
 	}
 
 	if goos == "darwin" {
 		objBytes, werr := writeDarwinPCLNObj(goarch, filePoolBytes, funcs)
 		if werr != nil {
-			return "", werr
+			return "", false, werr
 		}
 		if err := writeAtomic(pclnObjPath, objBytes); err != nil {
-			return "", err
+			return "", false, err
 		}
-		return pclnObjPath, nil
+		return pclnObjPath, false, nil
 	}
 
-	// Linux ELF: emit per-object self-contained assembly once and cache .pcln2.o.
+	// Linux ELF: embed per-function SHF_LINK_ORDER llgo2_pcln sections directly
+	// into a cached copy of the ELF object (zero clang subprocesses, exact
+	// --gc-sections compatibility matching Mach-O S_ATTR_LIVE_SUPPORT).
+	if objBytes, werr := writeAugmentedELFPCLNObj(objPath, goarch, filePoolBytes, funcs); werr == nil && len(objBytes) > 0 {
+		if err := writeAtomic(pclnObjPath, objBytes); err != nil {
+			return "", false, err
+		}
+		return pclnObjPath, true, nil
+	}
+
+	// Fallback for non-ELF64 / huge section counts: separate SHF_GNU_RETAIN sidecar.
+	replacesOrig = false
 	asmFile := filepath.Join(tmpDir, fmt.Sprintf("pcln_%d_%d.s", os.Getpid(), atomic.AddUint64(&atomicTmpSeq, 1)))
 	var sb strings.Builder
 	writeBytes := func(data []byte) {
@@ -97,7 +114,7 @@ func ensureObjPCLNObj(objPath, goos, goarch, triple, tmpDir string) (string, err
 			writeBytes(fn.stream)
 		}
 	}
-	sb.WriteString(".section .llgo2_pcln,\"a\",@progbits\n.p2align 2\n")
+	sb.WriteString(".section llgo2_pcln,\"aR\",@progbits\n.p2align 2\n")
 	for i, fn := range funcs {
 		qsym := asmQuoteSym(fn.sym)
 		fmt.Fprintf(&sb, "\t.long %s - .\n", qsym)
@@ -105,7 +122,7 @@ func ensureObjPCLNObj(objPath, goos, goarch, triple, tmpDir string) (string, err
 		fmt.Fprintf(&sb, "\t.long .L_pclnd_%d - .\n", i)
 	}
 	if err := os.WriteFile(asmFile, []byte(sb.String()), 0o644); err != nil {
-		return "", err
+		return "", false, err
 	}
 	defer os.Remove(asmFile)
 	tmpObj := fmt.Sprintf("%s.%d.%d.tmp.o", pclnObjPath, os.Getpid(), atomic.AddUint64(&atomicTmpSeq, 1))
@@ -115,13 +132,13 @@ func ensureObjPCLNObj(objPath, goos, goarch, triple, tmpDir string) (string, err
 	}
 	if aout, aerr := asmCmd.CombinedOutput(); aerr != nil {
 		_ = os.Remove(tmpObj)
-		return "", fmt.Errorf("assemble per-obj pclntab failed: %v\n%s", aerr, string(aout))
+		return "", false, fmt.Errorf("assemble per-obj pclntab failed: %v\n%s", aerr, string(aout))
 	}
 	if err := os.Rename(tmpObj, pclnObjPath); err != nil {
 		_ = os.Remove(tmpObj)
-		return "", err
+		return "", false, err
 	}
-	return pclnObjPath, nil
+	return pclnObjPath, false, nil
 }
 
 // emitPCLNTabAsm extracts DWARF line info from all compiled Go .o files (using
@@ -296,7 +313,7 @@ func emitPCLNTabAsm(objPaths []string, goos, goarch, outAsmPath string) (bool, e
 			writeBytes(fn.stream)
 		}
 
-		w.WriteString(".section .llgo2_pcln,\"a\",@progbits\n")
+		w.WriteString(".section llgo2_pcln,\"aR\",@progbits\n")
 		w.WriteString(".p2align 2\n")
 		for i, fn := range funcs {
 			qsym := asmQuoteSym(fn.sym)

@@ -242,6 +242,7 @@ enum SimdOp : uint16_t {
     SIMDLeadingSignBits = 72,
     SIMDShiftSaturated = 73,
     SIMDMulWidenHi = 74,
+    SIMDAESEnc = 75,
 };
 
 enum MirFlags : uint32_t {

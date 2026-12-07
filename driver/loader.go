@@ -987,29 +987,138 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 	// native LLVM ABI and register callReflect/callMethod hooks for MakeFunc/MethodValue.
 	if impPath == "reflect" {
 		intRegs, floatRegs := 8, 8
-		if l.Target.GOARCH == "amd64" {
+		amd64SysV := l.Target.GOARCH == "amd64" && l.Target.GOOS != "windows"
+		if amd64SysV {
 			intRegs, floatRegs = 6, 8
+			for i := range pf.Sources {
+				if filepath.Base(pf.Sources[i].Name) == "abi.go" {
+					pf.Sources[i].Src = strings.Replace(pf.Sources[i].Src, "func newAbiDesc(", "func origNewAbiDesc(", 1)
+				}
+			}
+		} else if l.Target.GOARCH == "amd64" {
+			intRegs, floatRegs = 4, 4
 		} else if l.Target.IsWasm() {
 			intRegs, floatRegs = 0, 0
+		}
+		amd64Extra := ""
+		callReflectBody := `	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
+	callReflect(ctxt, frame, retValid, regs)`
+		callMethodBody := `	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
+	callMethod(ctxt, frame, retValid, regs)`
+		if amd64SysV {
+			// On x86-64 SysV ABI, LLVM RetCC_X86_64_C returns at most 3 int regs
+			// (%rax,%rdx,%rcx) and 2 float regs (%xmm0,%xmm1). Any larger return
+			// uses a hidden sret pointer in %rdi (slot 0), shifting integer args
+			// into %rsi..%r9 (slots 1..5) and placing all results contiguously at
+			// *(%rdi) = stackArgs + retOffset.
+			amd64Extra = `
+func newAbiDesc(t *funcType, rcvr *abi.Type) abiDesc {
+	abid := origNewAbiDesc(t, rcvr)
+	if abid.ret.stackBytes == 0 && abid.ret.iregs <= 3 && abid.ret.fregs <= 2 {
+		return abid
+	}
+	spill := uintptr(0)
+	stackPtrs := new(bitVector)
+	inRegPtrs := abi.IntArgRegBitmap{}
+	var in abiSeq
+	in.iregs = 1 // reserve %rdi (ireg 0) for LLVM hidden sret pointer
+	if rcvr != nil {
+		stkStep, isPtr := in.addRcvr(rcvr)
+		if stkStep != nil {
+			if isPtr {
+				stackPtrs.append(1)
+			} else {
+				stackPtrs.append(0)
+			}
+		} else {
+			spill += goarch.PtrSize
+			if isPtr {
+				inRegPtrs.Set(in.steps[0].ireg)
+			}
+		}
+	}
+	for _, arg := range t.InSlice() {
+		stkStep := in.addArg(arg)
+		if stkStep != nil {
+			addTypeBits(stackPtrs, stkStep.stkOff, arg)
+		} else {
+			spill = align(spill, uintptr(arg.Align()))
+			spill += arg.Size()
+			for _, st := range in.stepsForValue(len(in.valueStart) - 1) {
+				if st.kind == abiStepPointer {
+					inRegPtrs.Set(st.ireg)
+				}
+			}
+		}
+	}
+	spill = align(spill, goarch.PtrSize)
+	stackCallArgsSize := in.stackBytes
+	retOffset := align(in.stackBytes, goarch.PtrSize)
+	var out abiSeq
+	out.stackBytes = retOffset
+	for _, res := range t.OutSlice() {
+		out.valueStart = append(out.valueStart, len(out.steps))
+		if res.Size() == 0 {
+			continue
+		}
+		out.stackAssign(res.Size(), uintptr(res.Align()))
+		stkStep := &out.steps[len(out.steps)-1]
+		addTypeBits(stackPtrs, stkStep.stkOff, res)
+	}
+	out.stackBytes -= retOffset
+	return abiDesc{in, out, stackCallArgsSize, retOffset, spill, stackPtrs, inRegPtrs, abi.IntArgRegBitmap{}}
+}
+
+func llgo2DispatchAMD64SRet(abid abiDesc, frame unsafe.Pointer, retValid *bool, regs *abi.RegArgs, invoke func(unsafe.Pointer)) {
+	if abid.ret.stackBytes == 0 {
+		invoke(frame)
+		return
+	}
+	sretBuf := unsafe.Pointer(regs.Ints[0])
+	total := abid.retOffset + abid.ret.stackBytes
+	buf := make([]byte, total)
+	if abid.stackCallArgsSize > 0 && frame != nil {
+		copy(buf[:abid.stackCallArgsSize], unsafe.Slice((*byte)(frame), abid.stackCallArgsSize))
+	}
+	invoke(unsafe.Pointer(&buf[0]))
+	if *retValid && sretBuf != nil {
+		copy(unsafe.Slice((*byte)(sretBuf), abid.ret.stackBytes), buf[abid.retOffset:total])
+	}
+	regs.Ints[0] = uintptr(sretBuf)
+}
+`
+			callReflectBody = `	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
+	_, _, abid := funcLayout(ctxt.ftyp, nil)
+	llgo2DispatchAMD64SRet(abid, frame, retValid, regs, func(f unsafe.Pointer) {
+		callReflect(ctxt, f, retValid, regs)
+	})`
+			callMethodBody = `	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
+	_, ftyp, _ := methodReceiver("call", ctxt.rcvr, ctxt.method)
+	_, _, abid := funcLayout(ftyp, nil)
+	llgo2DispatchAMD64SRet(abid, frame, retValid, regs, func(f unsafe.Pointer) {
+		callMethod(ctxt, f, retValid, regs)
+	})`
+		}
+		extraImport := ""
+		if amd64SysV {
+			extraImport = "\n\t\"internal/goarch\""
 		}
 		initSrc := fmt.Sprintf(`package reflect
 
 import (
-	"internal/abi"
+	"internal/abi"%s
 	"unsafe"
 )
 
 //go:linkname llgo2RegisterReflectHooks C.__llgo2_register_reflect_hooks
 func llgo2RegisterReflectHooks(callReflectFn, callMethodFn unsafe.Pointer)
-
+%s
 func llgo2CallReflectEntry(ctxt *makeFuncImpl, frame unsafe.Pointer, retValid *bool, regs *abi.RegArgs) {
-	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
-	callReflect(ctxt, frame, retValid, regs)
+%s
 }
 
 func llgo2CallMethodEntry(ctxt *methodValue, frame unsafe.Pointer, retValid *bool, regs *abi.RegArgs) {
-	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
-	callMethod(ctxt, frame, retValid, regs)
+%s
 }
 
 func init() {
@@ -1020,7 +1129,7 @@ func init() {
 		unsafe.Pointer(abi.FuncPCABI0(llgo2CallMethodEntry)),
 	)
 }
-`, intRegs, floatRegs)
+`, extraImport, amd64Extra, callReflectBody, callMethodBody, intRegs, floatRegs)
 		pf.Sources = append(pf.Sources, frontend.SourceFile{
 			Name: filepath.Join(dir, "llgo2_reflect_init.go"),
 			Src:  initSrc,

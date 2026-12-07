@@ -351,6 +351,9 @@ int llgo2_run_thinlto(const char* triple,
     conf.CGOptLevel = (opt_level >= 3) ? llvm::CodeGenOptLevel::Aggressive : llvm::CodeGenOptLevel::Default;
     conf.Options.FunctionSections = true;
     conf.Options.DataSections = true;
+    if (targetTriple.isOSBinFormatELF()) {
+        conf.Options.UseInitArray = true;
+    }
     conf.DisableVerify = true;
     conf.KeepSymbolNameCopies = true;
     if (triple && triple[0]) {

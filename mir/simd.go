@@ -98,6 +98,7 @@ const (
 	SIMDLeadingSignBits       SIMDOp = 72 // VCLS: count leading redundant sign bits
 	SIMDShiftSaturated        SIMDOp = 73 // VSQSHL/VUQSHL: saturating variable shift
 	SIMDMulWidenHi            SIMDOp = 74 // widening multiply of high half
+	SIMDAESEnc                SIMDOp = 75 // AES single encrypt round (AESENC)
 )
 
 // MidwayArchStringSym maps Go 1.27 simd Midway bodyless String() methods onto
@@ -318,12 +319,12 @@ func MatchSIMDCall(sym string, pkg *hir.Package, retTid hir.TypeID) (SIMDOp, int
 	case "bitSelect", "BitSelect":
 		// Go 1.27 archsimd ARM64 bitSelect / WASM BitSelect(x, y, mask): (x & mask) | (y &^ mask)
 		return SIMDIfElse, 2, true
-	case "bitSelectNot":
-		// Go 1.27 archsimd ARM64 bitSelectNot(x, y, mask): (y & mask) | (x &^ mask)
+	case "bitSelectNot", "blend":
+		// Go 1.27 archsimd ARM64 bitSelectNot / AMD64 blend(y, x, mask): (x & mask) | (y &^ mask)
 		return SIMDIfElse, 3, true
 	case "asMask":
 		return SIMDBitcast, 0, true
-	case "broadcast1To2", "broadcast1To4", "broadcast1To8", "broadcast1To16":
+	case "broadcast1To2", "broadcast1To4", "broadcast1To8", "broadcast1To16", "broadcast1To32", "broadcast1To64":
 		return SIMDBroadcast, 1, true
 	case "IfElse":
 		return SIMDIfElse, 0, true
@@ -377,6 +378,8 @@ func MatchSIMDCall(sym string, pkg *hir.Package, retTid hir.TypeID) (SIMDOp, int
 		return SIMDCarrylessMul, 2, true
 	case "CarrylessMultiplyOddEven":
 		return SIMDCarrylessMul, 3, true
+	case "AESEncryptOneRound":
+		return SIMDAESEnc, 0, true
 	}
 
 	// Prefix-family operations (BitsTo*, ReshapeTo*, As*, ConvertTo*, ExtendLo*, TruncTo*, SaturateTo*, ToInt*).
