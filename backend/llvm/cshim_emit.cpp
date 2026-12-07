@@ -306,12 +306,14 @@ int llgo2_compile_unit(llgo2_session* sess,
         d.link_ns = r.u8();
         d.call_conv = r.u8();
         uint8_t flags = r.u8();
+        uint8_t flags2 = r.u8();
         d.variadic_c = (flags & 1) != 0;
         d.is_external = (flags & 2) != 0;
         d.has_abi = (flags & 4) != 0;
         d.has_closure_env = (flags & 8) != 0;
         d.available_externally = (flags & 16) != 0;
         d.no_inline = (flags & 32) != 0;
+        d.no_normal_safepoint = (flags2 & 1) != 0;
         if ((flags & 64) != 0) {
             d.target_features = r.str();
         }
@@ -440,6 +442,9 @@ int llgo2_compile_unit(llgo2_session* sess,
         }
         if (d.no_inline) {
             fn->addFnAttr(llvm::Attribute::NoInline);
+        }
+        if (d.no_normal_safepoint) {
+            fn->addFnAttr("llgo2-no-normal-safepoint");
         }
         if (!d.target_features.empty()) {
             fn->addFnAttr("target-features", d.target_features);
@@ -628,6 +633,9 @@ int llgo2_compile_unit(llgo2_session* sess,
             llfn = llvm::Function::Create(fty, llvm::Function::ExternalLinkage, wf.name, &mod);
             ul.funcs_by_sym[wf.name] = llfn;
         }
+
+        // Tag every Go function definition for 2B post-inline precise GC lowering.
+        llfn->addFnAttr("llgo2-go-fn");
 
         // Deduplicate cross-package synthesized wrappers ($iface, $cl, $bound) and
         // monomorphized generic instantiations ([...]) via linkonce_odr linkage,

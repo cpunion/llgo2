@@ -313,12 +313,48 @@ void run_post_inline_heap_to_stack(llvm::Module& mod) {
                     }
                 }
 
-                // Promote CB -> entry-block alloca [sz x i8] + zero memset + strip dead WBs!
+                // Promote CB -> typed entry-block alloca (preserving exact ptr fields for
+                // 2B precise GC across SROA!) + zero memset + strip dead WBs!
                 llvm::Align align(sz >= 16 ? 16 : 8);
                 llvm::IRBuilder<> entryB(&F.getEntryBlock(), F.getEntryBlock().begin());
-                auto* arrTy = llvm::ArrayType::get(i8Ty, sz);
-                auto* AI = entryB.CreateAlloca(arrTy, nullptr, "h2s.stack");
+                uint64_t pd = 0;
+                uint64_t bm = 0;
+                if (auto* callee = CB->getCalledFunction();
+                    callee && callee->getName() == "__llgo2_alloc_gc" && CB->arg_size() >= 3) {
+                    if (auto* pdCI = llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(1))) {
+                        int64_t v = pdCI->getSExtValue();
+                        pd = v > 0 ? static_cast<uint64_t>(v) : 0;
+                    } else {
+                        pd = sz;
+                    }
+                    if (auto* bmCI = llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(2))) {
+                        bm = bmCI->getZExtValue();
+                    } else {
+                        bm = ~0ULL;
+                    }
+                    if (pd > sz) pd = sz;
+                }
+                llvm::Type* allocTy = llvm::ArrayType::get(i8Ty, sz);
+                if (pd > 0 && (pd > 512 || bm != 0ULL)) {
+                    auto* ptrTy = llvm::PointerType::getUnqual(ctx);
+                    llvm::SmallVector<llvm::Type*, 16> fields;
+                    uint64_t off = 0;
+                    while (off + 8 <= sz) {
+                        uint64_t w = off >> 3;
+                        bool isPtr = (off + 8 <= pd) && (w >= 64 || ((bm >> w) & 1ULL) != 0);
+                        fields.push_back(isPtr ? static_cast<llvm::Type*>(ptrTy) : static_cast<llvm::Type*>(i64Ty));
+                        off += 8;
+                    }
+                    if (off < sz) {
+                        fields.push_back(llvm::ArrayType::get(i8Ty, sz - off));
+                    }
+                    allocTy = llvm::StructType::get(ctx, fields, /*isPacked=*/true);
+                }
+                auto* AI = entryB.CreateAlloca(allocTy, nullptr, "h2s.stack");
                 AI->setAlignment(align);
+                if (pd > 0 && CB->getParent() != &F.getEntryBlock()) {
+                    entryB.CreateMemSet(AI, z8, llvm::ConstantInt::get(i64Ty, sz), llvm::MaybeAlign(align));
+                }
 
                 llvm::IRBuilder<> atB(CB);
                 atB.CreateMemSet(AI, z8, llvm::ConstantInt::get(i64Ty, sz), llvm::MaybeAlign(align));
@@ -1013,6 +1049,8 @@ int optimize_and_emit(llgo2_session* sess,
             llgo2_result_free(out);
             return -1;
         }
+        // 2B Optimized Late-Lower Precise Shadow Stack GC (post-inline, post-SROA, post-TLAB).
+        run_late_lower_gc_frame(mod);
         llvm::SmallVector<char, 0> objBuf;
         llvm::raw_svector_ostream objOS(objBuf);
         llvm::legacy::PassManager codegenPM;

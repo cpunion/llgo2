@@ -399,6 +399,7 @@ int llgo2_run_thinlto(const char* triple,
         llgo2::run_post_inline_heap_to_stack(M);
         llgo2::run_inline_tlab_alloc(M, aggTlab);
         llgo2::run_interpreter_switch_threading(M);
+        llgo2::run_late_lower_gc_frame(M);
         return true;
     };
 

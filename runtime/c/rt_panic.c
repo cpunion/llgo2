@@ -270,12 +270,14 @@ LLGO2_RT_DEF void panic_throw_cstr(const char* msg) {
         0x4C4C474F32525459ULL, 0, "string", 6, NULL, 0,
         16, 8, 0, 4, 8, 8, 24, NULL, NULL, 0, 0
     };
-    llgo2_string* s = (llgo2_string*)__llgo2_alloc_gc(sizeof(llgo2_string), 1, 0);
+    llgo2_string* s = (llgo2_string*)__llgo2_alloc_gc(sizeof(llgo2_string), (int64_t)sizeof(void*), 1ULL);
+    LLGO2_GC_ROOT1(s);
     size_t n = strlen(msg);
     char* copy = (char*)__llgo2_alloc_gc((int64_t)n + 1, 0, 0);
     memcpy(copy, msg, n + 1);
     s->data = copy;
     s->len = (int64_t)n;
+    LLGO2_GC_UNROOT1();
     __llgo2_panic_throw((void*)&str_rtype.size, s);
 }
 
@@ -611,6 +613,7 @@ static void llgo2_goexit_main_park(llgo2_eh_exception* ex) {
 #if LLGO2_HAS_PTHREAD
     // Go spec: calling runtime.Goexit on main/init goroutine lets other
     // goroutines keep running until one calls os.Exit or all finish (deadlock).
+    llgo2_m_enter_gc_idle(__llgo2_cur_m());
     while (atomic_load_explicit(&g_total_coros, memory_order_acquire) > 0 &&
            !atomic_load_explicit(&g_sched_done, memory_order_acquire)) {
         usleep(1000);
@@ -860,12 +863,14 @@ LLGO2_RT_DEF void panic_throw_c_runtime_error(const char* msg) {
         {16, 8, 0x52544552u, 4, 8, 8, 24, NULL, NULL, 0, 0},
     };
     llgo2_string* s = (llgo2_string*)__llgo2_alloc_gc(sizeof(llgo2_string), 8, 1);
+    LLGO2_GC_ROOT1(s);
     size_t n = msg ? strlen(msg) : 0;
     char* copy = (char*)__llgo2_alloc_gc((int64_t)n + 1, 0, 0);
     if (n > 0) memcpy(copy, msg, n);
     copy[n] = '\0';
     s->data = copy;
     s->len = (int64_t)n;
+    LLGO2_GC_UNROOT1();
     __llgo2_panic_throw((void*)&err_rtype.rt, s);
 }
 
@@ -956,12 +961,14 @@ void __llgo2_panic_fault(uintptr_t fault_addr) {
                  (unsigned long long)fault_addr);
     }
     llgo2_c_addr_err* ae = (llgo2_c_addr_err*)__llgo2_alloc_gc(sizeof(llgo2_c_addr_err), 8, 1);
+    LLGO2_GC_ROOT1(ae);
     size_t n = strlen(buf);
     char* copy = (char*)__llgo2_alloc_gc((int64_t)n + 1, 0, 0);
     memcpy(copy, buf, n + 1);
     ae->msg.data = copy;
     ae->msg.len = (int64_t)n;
     ae->addr = fault_addr;
+    LLGO2_GC_UNROOT1();
     llgo2_eh_exception* ex = (llgo2_eh_exception*)calloc(1, sizeof(llgo2_eh_exception));
     if (!ex) llgo2_panic_abort((void*)&addr_err_rtype.rt, ae);
     ex->ue.exception_class = LLGO2_EH_CLASS;

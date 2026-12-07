@@ -22,6 +22,7 @@
 
 void __llgo2_entersyscall(void) {
     llgo2_m_state* my_m = __llgo2_cur_m();
+    llgo2_m_enter_gc_idle(my_m);
 #if LLGO2_HAS_STACKFUL
     if (atomic_load_explicit(&g_gmp_active, memory_order_relaxed) != 0 && my_m) {
 #ifndef LLGO2_RT_SINGLE_TU
@@ -46,6 +47,7 @@ void __llgo2_entersyscall(void) {
 
 void __llgo2_exitsyscall(void) {
     llgo2_m_state* my_m = __llgo2_cur_m();
+    llgo2_m_exit_gc_idle(my_m);
 #if LLGO2_HAS_STACKFUL
     if (atomic_load_explicit(&g_gmp_active, memory_order_relaxed) != 0 && my_m) {
 #ifndef LLGO2_RT_SINGLE_TU
@@ -269,6 +271,7 @@ static inline void pd_wake_slot(_Atomic uint32_t* slot) {
 #if defined(LLGO2_NETPOLL_KQUEUE) || defined(LLGO2_NETPOLL_EPOLL)
 static void* netpoll_loop_entry(void* arg) {
     (void)arg;
+    __llgo2_tls_m_state = NULL;
     for (;;) {
 #if defined(LLGO2_NETPOLL_KQUEUE)
         struct kevent evs[64];

@@ -241,35 +241,6 @@ static inline void llgo2_cpu_pause(void) {
 #endif
 }
 
-static inline void llgo2_spill_callee_saved_regs(volatile uintptr_t out[16]) {
-    for (int i = 0; i < 16; i++) out[i] = 0;
-#if defined(__aarch64__) || defined(__arm64__)
-    __asm__ volatile(
-        "stp x19, x20, [%0, #0]\n\t"
-        "stp x21, x22, [%0, #16]\n\t"
-        "stp x23, x24, [%0, #32]\n\t"
-        "stp x25, x26, [%0, #48]\n\t"
-        "stp x27, x28, [%0, #64]\n\t"
-        "str x29, [%0, #80]\n\t"
-        :
-        : "r"(out)
-        : "memory");
-#elif defined(__x86_64__)
-    __asm__ volatile(
-        "movq %%rbx, 0(%0)\n\t"
-        "movq %%rbp, 8(%0)\n\t"
-        "movq %%r12, 16(%0)\n\t"
-        "movq %%r13, 24(%0)\n\t"
-        "movq %%r14, 32(%0)\n\t"
-        "movq %%r15, 40(%0)\n\t"
-        :
-        : "r"(out)
-        : "memory");
-#else
-    (void)out;
-#endif
-}
-
 static inline uintptr_t llgo2_strip_pac(uintptr_t pc) {
 #if defined(__aarch64__) || defined(__arm64__)
     return pc & (uintptr_t)0x0000FFFFFFFFFFFFULL;
@@ -432,6 +403,55 @@ typedef struct __attribute__((aligned(64))) llgo2_p {
     struct llgo2_coro*          runq[LLGO2_P_RUNQ_CAP];
 } llgo2_p;
 
+// --- 2B Late-Lowered Precise Shadow Stack GC Frame ABI ---
+// Layout MUST match backend/llvm/cshim_gc_precise.cpp:
+//   +0:  prev (llgo2_gc_frame*)
+//   +8:  nslots (uint32_t)
+//   +12: nranges (uint32_t)
+//   +16: void* slots[nslots]
+//   +16 + nslots*sizeof(void*): llgo2_gc_range_root ranges[nranges]
+
+typedef struct llgo2_gc_range_root {
+    void*     base;
+    uintptr_t ptrdata;
+    uint64_t  bitmap;
+} llgo2_gc_range_root;
+
+typedef struct llgo2_gc_frame {
+    struct llgo2_gc_frame* prev;
+    uint32_t               nslots;
+    uint32_t               nranges;
+} llgo2_gc_frame;
+
+typedef struct llgo2_gc_frame_1 {
+    llgo2_gc_frame hdr;
+    void*          slot0;
+} llgo2_gc_frame_1;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && UINTPTR_MAX > 0xFFFFFFFFu
+_Static_assert(sizeof(llgo2_gc_frame) == 16, "llgo2_gc_frame ABI size");
+_Static_assert(sizeof(llgo2_gc_range_root) == 24, "llgo2_gc_range_root ABI size");
+_Static_assert(offsetof(llgo2_gc_frame_1, slot0) == 16, "llgo2_gc_frame_1.slot0 ABI offset");
+#endif
+
+extern LLGO2_TLS llgo2_gc_frame* __llgo2_tls_gc_frame;
+
+#define LLGO2_GC_ROOT1(p)                                               \
+    llgo2_gc_frame_1 _llgo2_gc_r1;                                      \
+    _llgo2_gc_r1.hdr.prev = __llgo2_tls_gc_frame;                       \
+    _llgo2_gc_r1.hdr.nslots = 1u;                                       \
+    _llgo2_gc_r1.hdr.nranges = 0u;                                      \
+    _llgo2_gc_r1.slot0 = (void*)(p);                                    \
+    __llgo2_tls_gc_frame = &_llgo2_gc_r1.hdr
+
+#define LLGO2_GC_UNROOT1()                                              \
+    do {                                                                \
+        __llgo2_tls_gc_frame = _llgo2_gc_r1.hdr.prev;                   \
+    } while (0)
+
+#define LLGO2_DETACH_SYSMON 1u
+#define LLGO2_DETACH_GC_STW 2u
+
 #define LLGO2_MAX_M_STATES 640
 typedef struct __attribute__((aligned(64))) llgo2_m_state {
     _Atomic uint64_t   in_c_since;
@@ -439,13 +459,14 @@ typedef struct __attribute__((aligned(64))) llgo2_m_state {
     uint8_t            in_syscall_p;
     _Atomic uint32_t   in_use;
     _Atomic uint32_t   in_switch;
-    _Atomic uintptr_t  gc_parked_sp;
+    _Atomic uint32_t   gc_idle;
+    llgo2_gc_frame**   gc_frame_slot;
+    void**             eh_catch_slot;
     uintptr_t          gc_stack_hi;
     _Atomic uintptr_t  cur_coro;
     _Atomic uintptr_t  parked_fp;
     _Atomic uintptr_t  parked_resume_pc;
     _Atomic uint8_t    wait_reason;
-    _Atomic uint8_t    gc_idle;
     _Atomic int32_t              busy_depth;
     _Atomic(struct llgo2_p*)     cur_p;
     struct llgo2_p*              old_p;
@@ -469,12 +490,13 @@ typedef struct __attribute__((aligned(64))) llgo2_m_state {
     mach_port_t        mach_thread;
 #elif (defined(__linux__) || defined(__FreeBSD__)) && LLGO2_HAS_PTHREAD
     pthread_t          pthread_id;
-    _Atomic uint32_t   stw_state;      // 0=running, 1=parked-in-sigurg, 2=busy-in-alloc
-    uintptr_t          stw_sp;
-    uintptr_t          stw_regs[32];
-    int32_t            stw_nregs;
 #endif
 } llgo2_m_state;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(offsetof(llgo2_m_state, in_c_since) == 0, "llgo2_m_state.in_c_since ABI offset");
+_Static_assert(offsetof(llgo2_m_state, detached) == 8, "llgo2_m_state.detached ABI offset");
+#endif
 
 typedef int32_t (*llgo2_resume_fn)(void* frame);
 
@@ -559,6 +581,7 @@ typedef struct llgo2_coro {
     size_t             stack_mmap_sz;
     llgo2_resume_fn    resume;
     void*              frame;
+    llgo2_gc_frame*    gc_frame;
     void*              eh_catch_top;
     struct llgo2_coro* next;
     struct llgo2_coro* sync_prev;
@@ -804,6 +827,20 @@ static inline void llgo2_m_states_unlock(void) {
     atomic_store_explicit(&g_m_states_spin, 0u, memory_order_release);
 }
 
+static inline void llgo2_m_enter_gc_idle(llgo2_m_state* m) {
+    if (m) atomic_fetch_add_explicit(&m->gc_idle, 1u, memory_order_seq_cst);
+}
+
+static inline void llgo2_m_exit_gc_idle(llgo2_m_state* m) {
+    if (!m) return;
+    uint32_t prev = atomic_fetch_sub_explicit(&m->gc_idle, 1u, memory_order_seq_cst);
+    if (prev == 1u) {
+        if (__builtin_expect(atomic_load_explicit(&g_gc_stw_active, memory_order_seq_cst) != 0u, 0)) {
+            llgo2_gc_wait_stw_done();
+        }
+    }
+}
+
 static inline llgo2_m_state* llgo2_m_state_claim(void) {
     llgo2_m_states_lock();
     for (int32_t i = 1; i < LLGO2_MAX_M_STATES; i++) {
@@ -813,27 +850,32 @@ static inline llgo2_m_state* llgo2_m_state_claim(void) {
                 memory_order_acq_rel, memory_order_relaxed)) {
             atomic_store_explicit(&__llgo2_m_states[i].in_c_since, 0u, memory_order_relaxed);
             atomic_store_explicit(&__llgo2_m_states[i].detached, 0u, memory_order_relaxed);
-            atomic_store_explicit(&__llgo2_m_states[i].gc_parked_sp, 0u, memory_order_relaxed);
             atomic_store_explicit(&__llgo2_m_states[i].cur_coro, 0u, memory_order_relaxed);
             atomic_store_explicit(&__llgo2_m_states[i].parked_fp, 0u, memory_order_relaxed);
             atomic_store_explicit(&__llgo2_m_states[i].parked_resume_pc, 0u, memory_order_relaxed);
             atomic_store_explicit(&__llgo2_m_states[i].wait_reason, LLGO2_WAIT_RUNNING, memory_order_relaxed);
             atomic_store_explicit(&__llgo2_m_states[i].gc_idle, 0u, memory_order_relaxed);
             atomic_store_explicit(&__llgo2_m_states[i].busy_depth, 0, memory_order_relaxed);
+            __llgo2_m_states[i].gc_frame_slot = &__llgo2_tls_gc_frame;
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+            __llgo2_m_states[i].eh_catch_slot = (void**)&tls_eh_catch_top;
+#else
+            __llgo2_m_states[i].eh_catch_slot = NULL;
+#endif
             __llgo2_m_states[i].gc_stack_hi = llgo2_current_stack_top();
 #if defined(__APPLE__) && LLGO2_HAS_PTHREAD
             __llgo2_m_states[i].mach_thread = mach_thread_self();
 #elif (defined(__linux__) || defined(__FreeBSD__)) && LLGO2_HAS_PTHREAD
             __llgo2_m_states[i].pthread_id = pthread_self();
-            atomic_store_explicit(&__llgo2_m_states[i].stw_state, 0u, memory_order_relaxed);
-            __llgo2_m_states[i].stw_sp = 0;
-            __llgo2_m_states[i].stw_nregs = 0;
 #endif
             int32_t hi = atomic_load_explicit(&g_m_states_hi, memory_order_relaxed);
             while (i + 1 > hi && !atomic_compare_exchange_weak_explicit(
                     &g_m_states_hi, &hi, i + 1, memory_order_release, memory_order_relaxed)) {}
             llgo2_m_states_unlock();
             __llgo2_tls_m_state = &__llgo2_m_states[i];
+            if (__builtin_expect(atomic_load_explicit(&g_gc_stw_active, memory_order_acquire) != 0u, 0)) {
+                llgo2_gc_wait_stw_done();
+            }
             return &__llgo2_m_states[i];
         }
     }
@@ -852,7 +894,10 @@ static inline void llgo2_m_state_release(llgo2_m_state* m) {
     atomic_store_explicit(&m->wait_reason, LLGO2_WAIT_RUNNING, memory_order_relaxed);
     atomic_store_explicit(&m->gc_idle, 0u, memory_order_relaxed);
     atomic_store_explicit(&m->busy_depth, 0, memory_order_relaxed);
-    if (atomic_exchange_explicit(&m->detached, 0u, memory_order_acq_rel) != 0) {
+    m->gc_frame_slot = NULL;
+    m->eh_catch_slot = NULL;
+    uint32_t prev_det = atomic_exchange_explicit(&m->detached, 0u, memory_order_acq_rel);
+    if ((prev_det & LLGO2_DETACH_SYSMON) != 0u) {
         atomic_fetch_sub_explicit(&g_detached_m_count, 1, memory_order_relaxed);
     }
 #if defined(__APPLE__) && LLGO2_HAS_PTHREAD
@@ -861,10 +906,6 @@ static inline void llgo2_m_state_release(llgo2_m_state* m) {
     if (mt != MACH_PORT_NULL) {
         mach_port_deallocate(mach_task_self(), mt);
     }
-#elif (defined(__linux__) || defined(__FreeBSD__)) && LLGO2_HAS_PTHREAD
-    atomic_store_explicit(&m->stw_state, 0u, memory_order_relaxed);
-    m->stw_sp = 0;
-    m->stw_nregs = 0;
 #endif
     atomic_store_explicit(&m->in_use, 0u, memory_order_release);
     llgo2_m_states_unlock();
@@ -896,6 +937,24 @@ void* __llgo2_alloc_tlab_slow(int64_t size, int64_t ptrdata, uint64_t bitmap);
 size_t __llgo2_gc_roundupsize(size_t size);
 void* __llgo2_alloc(int64_t size);
 void  __llgo2_gc_collect(void);
+#if defined(__clang__) && (defined(__aarch64__) || defined(__x86_64__))
+#define LLGO2_GC_CC __attribute__((noinline, preserve_all))
+#else
+#define LLGO2_GC_CC __attribute__((noinline))
+#endif
+
+LLGO2_GC_CC void  __llgo2_gc_push(llgo2_gc_frame* f);
+LLGO2_GC_CC void  __llgo2_gc_push1(llgo2_gc_frame* f);
+LLGO2_GC_CC void  __llgo2_gc_push2(llgo2_gc_frame* f);
+LLGO2_GC_CC void  __llgo2_gc_push3(llgo2_gc_frame* f);
+LLGO2_GC_CC void  __llgo2_gc_push4(llgo2_gc_frame* f);
+LLGO2_GC_CC void  __llgo2_gc_push_r1(llgo2_gc_frame* f, uint64_t k_pd, void* base, uint64_t bm);
+LLGO2_GC_CC void  __llgo2_gc_push_kr(llgo2_gc_frame* f, uint64_t kr);
+LLGO2_GC_CC void  __llgo2_gc_push_nz(llgo2_gc_frame* f, uint64_t kr);
+LLGO2_GC_CC void  __llgo2_gc_push_nz_r1(llgo2_gc_frame* f, uint64_t k_pd, void* base, uint64_t bm);
+LLGO2_GC_CC void  __llgo2_gc_pop(llgo2_gc_frame* f);
+LLGO2_GC_CC llgo2_gc_frame* __llgo2_gc_top(void);
+LLGO2_GC_CC void  __llgo2_gc_set_top(llgo2_gc_frame* f);
 void  __llgo2_yield(void);
 void  __llgo2_g_spawn(void* entry_fn, void* arg_ptr);
 void  __llgo2_rt_exit_main(void);

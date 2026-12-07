@@ -220,7 +220,9 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         if ((wv.flags & FlagStackSlice) != 0 && elemSz > 0 && !is_resume_fn) {
             if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(capV)) {
                 int64_t cval = ci->getSExtValue();
-                int64_t maxStackBytes = ul.is_embedded ? 512 : 65536;
+                uint32_t slElemTid = (wv.type < ul.types.size()) ? ul.types[wv.type].elem : 0;
+                bool slElemHasPtr = (slElemTid > 0 && slElemTid < ul.types.size() && ul.types[slElemTid].ptr_data > 0);
+                int64_t maxStackBytes = ul.is_embedded ? 512 : (slElemHasPtr ? 4096 : 65536);
                 if (cval > 0 && cval <= maxStackBytes && cval * elemSz <= maxStackBytes) {
                     llvm::Value* zero64 = llvm::ConstantInt::get(i64Ty, 0);
                     llvm::Value* badLen = builder.CreateOr(
@@ -238,9 +240,24 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
                     exitBBs[bi] = okBB;
                     uint64_t totalBytes = static_cast<uint64_t>(cval * elemSz);
                     llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
-                    auto* arrTy = llvm::ArrayType::get(llvm::Type::getInt8Ty(sess->ctx), totalBytes);
+                    llvm::Type* arrTy = llvm::ArrayType::get(llvm::Type::getInt8Ty(sess->ctx), totalBytes);
+                    if (slElemHasPtr) {
+                        llvm::Type* ety = ul.toLLVMType(slElemTid);
+                        if (ety && ety->isSized() &&
+                            mod.getDataLayout().getTypeAllocSize(ety) == static_cast<uint64_t>(elemSz)) {
+                            arrTy = llvm::ArrayType::get(ety, static_cast<uint64_t>(cval));
+                        } else {
+                            // Fallback: word-level pointer array so 2B precise GC always sees pointer words.
+                            arrTy = llvm::ArrayType::get(ptrTy, (totalBytes + ul.ptr_size - 1) / ul.ptr_size);
+                        }
+                    }
                     auto* buf = eb.CreateAlloca(arrTy);
                     buf->setAlignment(llvm::Align(8));
+                    if (slElemHasPtr) {
+                        // Entry zero-init guarantees safe GC scanning before smake.ok is reached.
+                        eb.CreateMemSet(buf, llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0),
+                                        llvm::ConstantInt::get(i64Ty, totalBytes), llvm::MaybeAlign(8));
+                    }
                     builder.CreateMemSet(buf, llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0),
                                          llvm::ConstantInt::get(i64Ty, totalBytes), llvm::MaybeAlign(8));
                     llvm::Value* sv = llvm::UndefValue::get(ul.sliceStructTy());
@@ -296,8 +313,22 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
             // oldCap == 0 && newLen * elemSz <= 32, preserving 8/16/32-byte cap classes.
             int64_t maxStackElems = 32 / rawGrowEsz;
             llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
-            auto* sbuf = eb.CreateAlloca(llvm::ArrayType::get(llvm::Type::getInt8Ty(sess->ctx), 32));
+            llvm::Type* sbufTy = llvm::ArrayType::get(llvm::Type::getInt8Ty(sess->ctx), 32);
+            if (growElemHasPtr) {
+                llvm::Type* ety = (growElemTid > 0 && growElemTid < ul.types.size()) ? ul.toLLVMType(growElemTid) : nullptr;
+                if (ety && ety->isSized() &&
+                    mod.getDataLayout().getTypeAllocSize(ety) == static_cast<uint64_t>(rawGrowEsz)) {
+                    sbufTy = llvm::ArrayType::get(ety, static_cast<uint64_t>(maxStackElems));
+                } else {
+                    sbufTy = llvm::ArrayType::get(ptrTy, 32 / ul.ptr_size);
+                }
+            }
+            auto* sbuf = eb.CreateAlloca(sbufTy);
             sbuf->setAlignment(llvm::Align(8));
+            if (growElemHasPtr) {
+                eb.CreateMemSet(sbuf, llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0),
+                                llvm::ConstantInt::get(i64Ty, 32), llvm::MaybeAlign(8));
+            }
             llvm::Value* isEmptyCap = builder.CreateICmpEQ(oldCap, llvm::ConstantInt::get(i64Ty, 0));
             llvm::Value* fitsStack = builder.CreateICmpULE(newLen, llvm::ConstantInt::get(i64Ty, maxStackElems));
             llvm::Value* useStk = builder.CreateAnd(isEmptyCap, fitsStack);

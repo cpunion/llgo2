@@ -48,6 +48,7 @@ LLGO2_TLS llgo2_m_state* __llgo2_tls_m_state = &__llgo2_m_states[0];
 LLGO2_RT_DEF _Atomic uint64_t g_llgo2_total_mallocs = 0;
 LLGO2_RT_DEF _Atomic uint64_t g_llgo2_total_alloc_bytes = 0;
 LLGO2_TLS void*                 __llgo2_tls_mc = NULL;
+LLGO2_TLS llgo2_gc_frame*       __llgo2_tls_gc_frame = NULL;
 LLGO2_RT_DEF int64_t*         g_mprof_rate_ptr = NULL;
 LLGO2_RT_DEF LLGO2_TLS uint8_t tls_in_mprof = 0;
 LLGO2_RT_DEF int64_t          (*g_mprof_next_sample_fn)(int64_t rate) = NULL;
@@ -79,9 +80,160 @@ LLGO2_RT_DEF _Atomic uint8_t  g_legacy_select_ever_used = 0;
 LLGO2_RT_DEF _Atomic uint32_t g_gc_stw_active = 0;
 
 LLGO2_RT_DEF LLGO2_COLD_SIZE __attribute__((noinline)) void llgo2_gc_wait_stw_done(void) {
+    llgo2_m_state* m = __llgo2_cur_m();
+    if (m) atomic_fetch_add_explicit(&m->gc_idle, 1u, memory_order_seq_cst);
     while (atomic_load_explicit(&g_gc_stw_active, memory_order_acquire) != 0u) {
         llgo2_futex_wait(&g_gc_stw_active, 1u);
     }
+    if (m) {
+        uint32_t prev = atomic_fetch_sub_explicit(&m->gc_idle, 1u, memory_order_seq_cst);
+        if (prev == 1u) {
+            while (__builtin_expect(atomic_load_explicit(&g_gc_stw_active, memory_order_seq_cst) != 0u, 0)) {
+                atomic_fetch_add_explicit(&m->gc_idle, 1u, memory_order_seq_cst);
+                while (atomic_load_explicit(&g_gc_stw_active, memory_order_acquire) != 0u) {
+                    llgo2_futex_wait(&g_gc_stw_active, 1u);
+                }
+                atomic_fetch_sub_explicit(&m->gc_idle, 1u, memory_order_seq_cst);
+            }
+        }
+    }
+}
+
+// Non-inlined TLS shadow-stack push/pop/top/restore helpers: guarantees LLVM
+// never caches a pre-migration TLS address in a callee-saved register across
+// safepoint calls that may resume on another OS thread, while keeping per-function
+// prologues to 1-2 instructions (compact code size + L1 i-cache density).
+LLGO2_GC_CC
+void __llgo2_gc_push(llgo2_gc_frame* f) {
+    f->prev = __llgo2_tls_gc_frame;
+    __llgo2_tls_gc_frame = f;
+}
+
+LLGO2_GC_CC
+void __llgo2_gc_push1(llgo2_gc_frame* f) {
+    f->prev = __llgo2_tls_gc_frame;
+    f->nslots = 1u;
+    f->nranges = 0u;
+    ((void**)((uint8_t*)f + sizeof(llgo2_gc_frame)))[0] = NULL;
+    __llgo2_tls_gc_frame = f;
+}
+
+LLGO2_GC_CC
+void __llgo2_gc_push2(llgo2_gc_frame* f) {
+    f->prev = __llgo2_tls_gc_frame;
+    f->nslots = 2u;
+    f->nranges = 0u;
+    void** s = (void**)((uint8_t*)f + sizeof(llgo2_gc_frame));
+    s[0] = NULL; s[1] = NULL;
+    __llgo2_tls_gc_frame = f;
+}
+
+LLGO2_GC_CC
+void __llgo2_gc_push3(llgo2_gc_frame* f) {
+    f->prev = __llgo2_tls_gc_frame;
+    f->nslots = 3u;
+    f->nranges = 0u;
+    void** s = (void**)((uint8_t*)f + sizeof(llgo2_gc_frame));
+    s[0] = NULL; s[1] = NULL; s[2] = NULL;
+    __llgo2_tls_gc_frame = f;
+}
+
+LLGO2_GC_CC
+void __llgo2_gc_push4(llgo2_gc_frame* f) {
+    f->prev = __llgo2_tls_gc_frame;
+    f->nslots = 4u;
+    f->nranges = 0u;
+    void** s = (void**)((uint8_t*)f + sizeof(llgo2_gc_frame));
+    s[0] = NULL; s[1] = NULL; s[2] = NULL; s[3] = NULL;
+    __llgo2_tls_gc_frame = f;
+}
+
+LLGO2_GC_CC
+#if defined(__clang__)
+__attribute__((no_builtin))
+#endif
+void __llgo2_gc_push_r1(llgo2_gc_frame* f, uint64_t k_pd, void* base, uint64_t bm) {
+    uint32_t k = (uint32_t)(k_pd & 0xFFFFFFFFu);
+    uint64_t pd = (uint64_t)(k_pd >> 32);
+    f->prev = __llgo2_tls_gc_frame;
+    f->nslots = k;
+    f->nranges = 1u;
+    void** s = (void**)((uint8_t*)f + sizeof(llgo2_gc_frame));
+    if (k == 1u) {
+        s[0] = NULL;
+    } else if (k == 2u) {
+        s[0] = NULL;
+        s[1] = NULL;
+    } else if (k > 2u) {
+        void* volatile* vs = (void* volatile*)s;
+        for (uint32_t i = 0; i < k; i++) {
+            vs[i] = NULL;
+        }
+    }
+    llgo2_gc_range_root* rg = (llgo2_gc_range_root*)(s + k);
+    rg->base = base;
+    rg->ptrdata = pd;
+    rg->bitmap = bm;
+    __llgo2_tls_gc_frame = f;
+}
+
+LLGO2_GC_CC
+#if defined(__clang__)
+__attribute__((no_builtin))
+#endif
+void __llgo2_gc_push_kr(llgo2_gc_frame* f, uint64_t kr) {
+    uint32_t k = (uint32_t)(kr & 0xFFFFFFFFu);
+    uint32_t r = (uint32_t)(kr >> 32);
+    f->prev = __llgo2_tls_gc_frame;
+    f->nslots = k;
+    f->nranges = r;
+    void* volatile* vs = (void* volatile*)((uint8_t*)f + sizeof(llgo2_gc_frame));
+    for (uint32_t i = 0; i < k; i++) {
+        vs[i] = NULL;
+    }
+    __llgo2_tls_gc_frame = f;
+}
+
+// No-zero lazy-push variants: caller already zeroed slots[0..k-1] at entry
+// before any definition-site stores; only initialize header/range & link TLS.
+LLGO2_GC_CC
+void __llgo2_gc_push_nz(llgo2_gc_frame* f, uint64_t kr) {
+    uint32_t k = (uint32_t)(kr & 0xFFFFFFFFu);
+    uint32_t r = (uint32_t)(kr >> 32);
+    f->prev = __llgo2_tls_gc_frame;
+    f->nslots = k;
+    f->nranges = r;
+    __llgo2_tls_gc_frame = f;
+}
+
+LLGO2_GC_CC
+void __llgo2_gc_push_nz_r1(llgo2_gc_frame* f, uint64_t k_pd, void* base, uint64_t bm) {
+    uint32_t k = (uint32_t)(k_pd & 0xFFFFFFFFu);
+    uint64_t pd = (uint64_t)(k_pd >> 32);
+    f->prev = __llgo2_tls_gc_frame;
+    f->nslots = k;
+    f->nranges = 1u;
+    void** s = (void**)((uint8_t*)f + sizeof(llgo2_gc_frame));
+    llgo2_gc_range_root* rg = (llgo2_gc_range_root*)(s + k);
+    rg->base = base;
+    rg->ptrdata = pd;
+    rg->bitmap = bm;
+    __llgo2_tls_gc_frame = f;
+}
+
+LLGO2_GC_CC
+void __llgo2_gc_pop(llgo2_gc_frame* f) {
+    __llgo2_tls_gc_frame = f->prev;
+}
+
+LLGO2_GC_CC
+llgo2_gc_frame* __llgo2_gc_top(void) {
+    return __llgo2_tls_gc_frame;
+}
+
+LLGO2_GC_CC
+void __llgo2_gc_set_top(llgo2_gc_frame* f) {
+    __llgo2_tls_gc_frame = f;
 }
 LLGO2_RT_DEF _Atomic int32_t  g_idle_p_count = 0;
 LLGO2_RT_DEF _Atomic int32_t  g_spinning_m_count = 0;
@@ -118,8 +270,15 @@ LLGO2_RT_DEF llgo2_m_state* __llgo2_cur_m(void) {
 void __llgo2_exitsyscall_slow(void* raw_m) {
     llgo2_m_state* m = (llgo2_m_state*)raw_m;
     if (!m) return;
-    if (atomic_exchange_explicit(&m->detached, 0u, memory_order_acq_rel) != 0) {
+    if (__builtin_expect(atomic_load_explicit(&g_gc_stw_active, memory_order_acquire) != 0u, 0)) {
+        llgo2_gc_wait_stw_done();
+    }
+    uint32_t prev = atomic_fetch_and_explicit(&m->detached, ~(LLGO2_DETACH_SYSMON | LLGO2_DETACH_GC_STW), memory_order_acq_rel);
+    if ((prev & LLGO2_DETACH_SYSMON) != 0u) {
         atomic_fetch_sub_explicit(&g_detached_m_count, 1, memory_order_relaxed);
+    }
+    if (__builtin_expect(atomic_load_explicit(&g_gc_stw_active, memory_order_seq_cst) != 0u, 0)) {
+        llgo2_gc_wait_stw_done();
     }
 #if LLGO2_HAS_STACKFUL
     if (atomic_load_explicit(&g_gmp_active, memory_order_acquire) != 0 &&
@@ -143,6 +302,12 @@ void __llgo2_rt_init(void) {
     atomic_store_explicit(&__llgo2_m_states[0].gc_idle, 0u, memory_order_relaxed);
     atomic_store_explicit(&__llgo2_m_states[0].busy_depth, 0, memory_order_relaxed);
     atomic_store_explicit(&__llgo2_m_states[0].in_use, 1u, memory_order_relaxed);
+    __llgo2_m_states[0].gc_frame_slot = &__llgo2_tls_gc_frame;
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+    __llgo2_m_states[0].eh_catch_slot = (void**)&tls_eh_catch_top;
+#else
+    __llgo2_m_states[0].eh_catch_slot = NULL;
+#endif
     __llgo2_m_states[0].gc_stack_hi = llgo2_current_stack_top();
     __llgo2_m_states[0].is_m0 = 1;
     atomic_store_explicit(&__llgo2_m_states[0].in_switch, 0u, memory_order_relaxed);
@@ -150,9 +315,6 @@ void __llgo2_rt_init(void) {
     __llgo2_m_states[0].mach_thread = mach_thread_self();
 #elif (defined(__linux__) || defined(__FreeBSD__)) && LLGO2_HAS_PTHREAD
     __llgo2_m_states[0].pthread_id = pthread_self();
-    atomic_store_explicit(&__llgo2_m_states[0].stw_state, 0u, memory_order_relaxed);
-    __llgo2_m_states[0].stw_sp = 0;
-    __llgo2_m_states[0].stw_nregs = 0;
 #endif
     __llgo2_tls_m_state = &__llgo2_m_states[0];
 #if LLGO2_HAS_PTHREAD

@@ -391,6 +391,7 @@ struct WireDecl {
     bool has_closure_env = false;
     bool available_externally = false;
     bool no_inline = false;
+    bool no_normal_safepoint = false;
     std::string target_features;
     std::string wasm_import_module;
     std::string wasm_import_name;
@@ -630,6 +631,7 @@ void run_cold_branch_hinting(llvm::Module& mod);
 void run_post_inline_heap_to_stack(llvm::Module& mod);
 void run_inline_tlab_alloc(llvm::Module& mod, bool aggressive = false);
 void run_interpreter_switch_threading(llvm::Module& mod);
+void run_late_lower_gc_frame(llvm::Module& mod);
 
 } // namespace llgo2
 

@@ -17,14 +17,32 @@ void* __llgo2_chan_make(int64_t elem_size, int64_t cap, int64_t elem_has_ptr) {
     ch->elem_has_ptr = elem_has_ptr != 0;
     ch->bubble = tls_cur_bubble;
     if (cap > 0 && elem_size > 0) {
+        LLGO2_GC_ROOT1(ch);
         int64_t buf_sz = cap * elem_size;
+        uint8_t* b;
         if (ch->elem_has_ptr) {
-            ch->buf = (uint8_t*)__llgo2_alloc_gc(buf_sz, buf_sz, ~0ULL);
+            b = (uint8_t*)__llgo2_alloc_gc(buf_sz, buf_sz, ~0ULL);
         } else {
-            ch->buf = (uint8_t*)__llgo2_alloc(buf_sz);
+            b = (uint8_t*)__llgo2_alloc(buf_sz);
         }
+        llgo2_wb_ptr((void**)&ch->buf, b);
+        ch->buf = b;
+        LLGO2_GC_UNROOT1();
     }
     return ch;
+}
+
+static void chan_ensure_handoff_buf_unlocked(llgo2_chan* ch) {
+    if (!ch || ch->elem_size <= 0 || __atomic_load_n(&ch->handoff_buf, __ATOMIC_ACQUIRE) != NULL) {
+        return;
+    }
+    uint8_t* hb = ch->elem_has_ptr
+        ? (uint8_t*)__llgo2_alloc_gc(ch->elem_size, ch->elem_size, ~0ULL)
+        : (uint8_t*)__llgo2_alloc(ch->elem_size);
+    if (!hb) return;
+    llgo2_wb_ptr((void**)&ch->handoff_buf, hb);
+    uint8_t* exp = NULL;
+    (void)__atomic_compare_exchange_n(&ch->handoff_buf, &exp, hb, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
 }
 
 static __attribute__((noinline)) void llgo2_chan_copy_slow(void* dst, const void* src, int64_t elem_size, bool elem_has_ptr) {
@@ -325,15 +343,10 @@ static __attribute__((noinline)) int select_try_case_locked(
         if (__builtin_expect(ch->cap == 0 && ch->select_recv_tag != NULL &&
                              ch->select_recv_tag != self_tag && !ch->has_handoff, 0)) {
             if (ch->elem_size > 0) {
-                if (!ch->handoff_buf) {
-                    uint8_t* hb = ch->elem_has_ptr
-                        ? (uint8_t*)__llgo2_alloc_gc(ch->elem_size, ch->elem_size, ~0ULL)
-                        : (uint8_t*)__llgo2_alloc(ch->elem_size);
-                    llgo2_wb_ptr((void**)&ch->handoff_buf, hb);
-                    ch->handoff_buf = hb;
-                }
+                uint8_t* hb = __atomic_load_n(&ch->handoff_buf, __ATOMIC_ACQUIRE);
+                if (!hb) return -2; // Needs unlocked handoff_buf allocation
                 if (sc->elem) {
-                    llgo2_chan_copy(ch->handoff_buf, sc->elem, ch->elem_size, ch->elem_has_ptr);
+                    llgo2_chan_copy(hb, sc->elem, ch->elem_size, ch->elem_has_ptr);
                 }
             }
             __atomic_store_n(&ch->has_handoff, true, __ATOMIC_RELEASE);
@@ -592,6 +605,13 @@ retry_lock_pass: ;
         llgo2_coro* peer = NULL;
         bool notify_sel = false;
         int rc = select_try_case_locked(ch, &cases[idx], self_tag, &peer, &notify_sel);
+        if (rc == -2) {
+            if (use_locks) {
+                for (int j = (int)nmus - 1; j >= 0; j--) llgo2_fast_unlock(lock_mus[j]);
+            }
+            chan_ensure_handoff_buf_unlocked(ch);
+            goto retry_lock_pass;
+        }
         if (rc != 0) {
             if (use_locks) {
                 for (int j = (int)nmus - 1; j >= 0; j--) llgo2_fast_unlock(lock_mus[j]);
@@ -979,6 +999,7 @@ LLGO2_COLD_SIZE bool __llgo2_chan_try_send_nb(void* chp, void* val_ptr) {
             }
         }
     }
+retry_send_nb:
     chan_lock(ch);
     if (ch->closed) {
         chan_unlock(ch);
@@ -1005,15 +1026,14 @@ LLGO2_COLD_SIZE bool __llgo2_chan_try_send_nb(void* chp, void* val_ptr) {
     }
     if (ch->cap == 0 && ch->select_recv_tag != NULL && ch->select_recv_tag != self_tag && !ch->has_handoff) {
         if (ch->elem_size > 0) {
-            if (!ch->handoff_buf) {
-                uint8_t* hb = ch->elem_has_ptr
-                    ? (uint8_t*)__llgo2_alloc_gc(ch->elem_size, ch->elem_size, ~0ULL)
-                    : (uint8_t*)__llgo2_alloc(ch->elem_size);
-                llgo2_wb_ptr((void**)&ch->handoff_buf, hb);
-                ch->handoff_buf = hb;
+            uint8_t* hb = __atomic_load_n(&ch->handoff_buf, __ATOMIC_ACQUIRE);
+            if (!hb) {
+                chan_unlock(ch);
+                chan_ensure_handoff_buf_unlocked(ch);
+                goto retry_send_nb;
             }
             if (val_ptr) {
-                llgo2_chan_copy(ch->handoff_buf, val_ptr, ch->elem_size, ch->elem_has_ptr);
+                llgo2_chan_copy(hb, val_ptr, ch->elem_size, ch->elem_has_ptr);
             }
         }
         __atomic_store_n(&ch->has_handoff, true, __ATOMIC_RELEASE);

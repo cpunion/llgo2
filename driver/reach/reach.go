@@ -192,7 +192,10 @@ func isKnownAllocPureFunc(sym string) bool {
 		"crypto/internal/fips140.RecordApproved":
 		return true
 	}
-	if strings.HasPrefix(sym, "sync.OnceValue[") || strings.HasPrefix(sym, "sync.OnceValues[") {
+	if strings.HasPrefix(sym, "sync.OnceValue[") ||
+		strings.HasPrefix(sym, "sync.OnceValues[") ||
+		strings.HasPrefix(sym, "reflect.TypeFor[") ||
+		sym == "reflect.TypeOf" {
 		return true
 	}
 	return false
@@ -215,28 +218,236 @@ func knownRegistrarTarget(sym string) (string, bool) {
 	switch sym {
 	case "crypto.RegisterHash":
 		return "crypto.hashes", true
+	case "crypto/internal/impl.Register":
+		return "crypto/internal/impl.allImplementations", true
 	case "image.RegisterFormat":
 		return "image.formats", true
 	}
 	return "", false
 }
 
+// stmtRegistrarTarget checks whether st only performs package-local pure operations
+// and one or more calls to a single known stdlib registrar (e.g. crypto.RegisterHash
+// or `if cpu.ARM64 { crypto/internal/impl.Register(...) }`). Returns that registrar's
+// backing registry global symbol if so.
+func stmtRegistrarTarget(pkgPath string, r *hir.Reader, st *hir.Stmt, pa *pureAnalyzer) (string, bool) {
+	if st == nil {
+		return "", false
+	}
+	var regGlobal string
+	var walk func(s *hir.Stmt) bool
+	walk = func(s *hir.Stmt) bool {
+		if s == nil {
+			return true
+		}
+		switch s.Kind {
+		case hir.StmtNop:
+			return true
+		case hir.StmtExpr:
+			if s.Expr.Kind == hir.ExprExtCall || s.Expr.Kind == hir.ExprCall {
+				var calleeSym string
+				if s.Expr.Kind == hir.ExprExtCall {
+					calleeSym = r.Pkg.Str(s.Expr.ExtSym)
+				} else if int(s.Expr.FuncRef) < len(r.Pkg.Funcs) {
+					calleeSym = r.Pkg.Str(r.Pkg.Funcs[s.Expr.FuncRef].Sym)
+				}
+				if target, ok := knownRegistrarTarget(calleeSym); ok {
+					for ai := range s.Expr.Args {
+						if !pa.isExprAllocPure(pkgPath, r, &s.Expr.Args[ai], make(map[funcKey]bool)) {
+							return false
+						}
+					}
+					if regGlobal == "" {
+						regGlobal = target
+					} else if regGlobal != target {
+						return false
+					}
+					return true
+				}
+			}
+			return pa.isStmtPkgLocalPure(pkgPath, r, s, make(map[funcKey]bool))
+		case hir.StmtIf:
+			if !pa.isExprPkgLocalPure(pkgPath, r, &s.Cond, make(map[funcKey]bool)) {
+				return false
+			}
+			for i := range s.Body {
+				if !walk(&s.Body[i]) {
+					return false
+				}
+			}
+			for i := range s.ElseBody {
+				if !walk(&s.ElseBody[i]) {
+					return false
+				}
+			}
+			return true
+		default:
+			return pa.isStmtPkgLocalPure(pkgPath, r, s, make(map[funcKey]bool))
+		}
+	}
+	if !walk(st) || regGlobal == "" {
+		return "", false
+	}
+	return regGlobal, true
+}
+
 // pureAnalyzer performs cross-package allocation-purity and package-local
 // purity analysis over Unified HIR bodies.
 type pureAnalyzer struct {
-	readers   map[string]*hir.Reader
-	funcBySym map[string]funcKey
-	allocMemo map[funcKey]bool
-	localMemo map[funcKey]bool
+	readers    map[string]*hir.Reader
+	funcBySym  map[string]funcKey
+	allocMemo  map[funcKey]bool
+	argMutMemo map[funcKey]bool
+	localMemo  map[funcKey]bool
 }
 
 func newPureAnalyzer(readers map[string]*hir.Reader, funcBySym map[string]funcKey) *pureAnalyzer {
 	return &pureAnalyzer{
-		readers:   readers,
-		funcBySym: funcBySym,
-		allocMemo: make(map[funcKey]bool),
-		localMemo: make(map[funcKey]bool),
+		readers:    readers,
+		funcBySym:  funcBySym,
+		allocMemo:  make(map[funcKey]bool),
+		argMutMemo: make(map[funcKey]bool),
+		localMemo:  make(map[funcKey]bool),
 	}
+}
+
+// isFuncArgMutPure reports whether fk never touches any package global variable
+// and never performs external side effects (I/O, panics, goroutines, channels,
+// indirect calls), only reading/mutating its own locals, freshly allocated heap
+// values, and pointers passed in via its parameters (e.g. new(big.Int).SetInt64(1),
+// new(field.Element).One()). Safe in allocation-pure global initializers whenever
+// every non-scalar argument at the call site is freshly allocated.
+func (pa *pureAnalyzer) isFuncArgMutPure(fk funcKey, visiting map[funcKey]bool) bool {
+	if res, ok := pa.argMutMemo[fk]; ok {
+		return res
+	}
+	if visiting[fk] {
+		return true
+	}
+	r := pa.readers[fk.pkg]
+	if r == nil || r.Pkg == nil || int(fk.fid) >= len(r.Pkg.Funcs) {
+		return false
+	}
+	fs := &r.Pkg.Funcs[fk.fid]
+	sym := r.Pkg.Str(fs.Sym)
+	if isKnownAllocPureFunc(sym) {
+		pa.argMutMemo[fk] = true
+		return true
+	}
+	if (fs.Flags & hir.FlagHasBody) == 0 {
+		if realFK, ok := pa.funcBySym[sym]; ok && realFK != fk {
+			return pa.isFuncArgMutPure(realFK, visiting)
+		}
+		pa.argMutMemo[fk] = false
+		return false
+	}
+	body, err := r.DecodeBody(fk.fid)
+	if err != nil || body == nil {
+		pa.argMutMemo[fk] = false
+		return false
+	}
+	visiting[fk] = true
+	pure := pa.areStmtsArgMutPure(fk.pkg, r, body.Stmts, visiting)
+	delete(visiting, fk)
+	if len(visiting) == 0 || !pure {
+		pa.argMutMemo[fk] = pure
+	}
+	return pure
+}
+
+func (pa *pureAnalyzer) areStmtsArgMutPure(pkgPath string, r *hir.Reader, stmts []hir.Stmt, visiting map[funcKey]bool) bool {
+	for i := range stmts {
+		st := &stmts[i]
+		switch st.Kind {
+		case hir.StmtGo, hir.StmtDefer, hir.StmtChanSend, hir.StmtYield:
+			return false
+		case hir.StmtAssignAddr:
+			if !pa.isExprArgMutPure(pkgPath, r, &st.Target, visiting) ||
+				!pa.isExprArgMutPure(pkgPath, r, &st.Expr, visiting) {
+				return false
+			}
+		default:
+			if !pa.isExprArgMutPure(pkgPath, r, &st.Target, visiting) ||
+				!pa.isExprArgMutPure(pkgPath, r, &st.Expr, visiting) ||
+				!pa.isExprArgMutPure(pkgPath, r, &st.Cond, visiting) {
+				return false
+			}
+		}
+		if !pa.areStmtsArgMutPure(pkgPath, r, st.Body, visiting) ||
+			!pa.areStmtsArgMutPure(pkgPath, r, st.ElseBody, visiting) ||
+			!pa.areStmtsArgMutPure(pkgPath, r, st.Post, visiting) {
+			return false
+		}
+	}
+	return true
+}
+
+func (pa *pureAnalyzer) isExprArgMutPure(pkgPath string, r *hir.Reader, e *hir.Expr, visiting map[funcKey]bool) bool {
+	if e == nil || e.Kind == hir.ExprInvalid {
+		return true
+	}
+	switch e.Kind {
+	case hir.ExprGlobal,
+		hir.ExprForeignCall, hir.ExprCallClosure, hir.ExprIfaceCall,
+		hir.ExprPrintln, hir.ExprChanRecv, hir.ExprChanRecvOk,
+		hir.ExprClose, hir.ExprChanTrySend, hir.ExprChanTryRecv,
+		hir.ExprPanic, hir.ExprRecover,
+		hir.ExprDelete:
+		return false
+	case hir.ExprExtCall:
+		sym := r.Pkg.Str(e.ExtSym)
+		if !isKnownAllocPureFunc(sym) {
+			fk, ok := pa.funcBySym[sym]
+			if !ok || !pa.isFuncArgMutPure(fk, visiting) {
+				return false
+			}
+		}
+	case hir.ExprCall:
+		if !pa.isFuncArgMutPure(funcKey{pkg: pkgPath, fid: e.FuncRef}, visiting) {
+			return false
+		}
+	}
+	for i := range e.Args {
+		if !pa.isExprArgMutPure(pkgPath, r, &e.Args[i], visiting) {
+			return false
+		}
+	}
+	return true
+}
+
+func isScalarTypeKind(k hir.TypeKind) bool {
+	switch k {
+	case hir.TypeBool, hir.TypeInt, hir.TypeInt8, hir.TypeInt16, hir.TypeInt32, hir.TypeInt64,
+		hir.TypeUint, hir.TypeUint8, hir.TypeUint16, hir.TypeUint32, hir.TypeUint64, hir.TypeUintptr,
+		hir.TypeFloat32, hir.TypeFloat64, hir.TypeComplex64, hir.TypeComplex128, hir.TypeString:
+		return true
+	}
+	return false
+}
+
+// isFreshOrScalarArg reports whether e cannot alias any pre-existing mutable global memory
+// (it is either a value of scalar/string type, or a freshly allocated object/literal).
+func (pa *pureAnalyzer) isFreshOrScalarArg(pkgPath string, r *hir.Reader, e *hir.Expr, visiting map[funcKey]bool) bool {
+	if e == nil || e.Kind == hir.ExprInvalid {
+		return true
+	}
+	if int(e.Type) < len(r.Pkg.Types) && isScalarTypeKind(r.Pkg.Types[e.Type].Kind) {
+		return pa.isExprAllocPure(pkgPath, r, e, visiting)
+	}
+	switch e.Kind {
+	case hir.ExprConstInt, hir.ExprConstFloat, hir.ExprConstBool,
+		hir.ExprConstString, hir.ExprConstNil, hir.ExprConstComplex,
+		hir.ExprNew, hir.ExprMake, hir.ExprComposite:
+		return pa.isExprAllocPure(pkgPath, r, e, visiting)
+	case hir.ExprAddr:
+		if len(e.Args) == 1 && e.Args[0].Kind == hir.ExprComposite {
+			return pa.isExprAllocPure(pkgPath, r, e, visiting)
+		}
+		return false
+	case hir.ExprCall, hir.ExprExtCall:
+		return pa.isExprAllocPure(pkgPath, r, e, visiting)
+	}
+	return false
 }
 
 func (pa *pureAnalyzer) isFuncAllocPure(fk funcKey, visiting map[funcKey]bool) bool {
@@ -356,13 +567,33 @@ func (pa *pureAnalyzer) isExprAllocPure(pkgPath string, r *hir.Reader, e *hir.Ex
 		sym := r.Pkg.Str(e.ExtSym)
 		if !isKnownAllocPureFunc(sym) {
 			fk, ok := pa.funcBySym[sym]
-			if !ok || !pa.isFuncAllocPure(fk, visiting) {
+			if !ok {
 				return false
+			}
+			if !pa.isFuncAllocPure(fk, visiting) {
+				if !pa.isFuncArgMutPure(fk, make(map[funcKey]bool)) {
+					return false
+				}
+				for i := range e.Args {
+					if !pa.isFreshOrScalarArg(pkgPath, r, &e.Args[i], visiting) {
+						return false
+					}
+				}
+				return true
 			}
 		}
 	case hir.ExprCall:
-		if !pa.isFuncAllocPure(funcKey{pkg: pkgPath, fid: e.FuncRef}, visiting) {
-			return false
+		fk := funcKey{pkg: pkgPath, fid: e.FuncRef}
+		if !pa.isFuncAllocPure(fk, visiting) {
+			if !pa.isFuncArgMutPure(fk, make(map[funcKey]bool)) {
+				return false
+			}
+			for i := range e.Args {
+				if !pa.isFreshOrScalarArg(pkgPath, r, &e.Args[i], visiting) {
+					return false
+				}
+			}
+			return true
 		}
 	}
 	for i := range e.Args {
@@ -667,6 +898,7 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 			continue
 		}
 		allowDefer := pkgPath != "runtime" && pkgPath != "internal/cpu" && !asmKeepAll[pkgPath]
+		allowRegDefer := pkgPath != "runtime" && pkgPath != "internal/cpu"
 		classes := make([]initStmtClass, len(body.Stmts))
 		initStmtLive[pkgPath] = make([]bool, len(body.Stmts))
 		hasImpure := false
@@ -683,28 +915,16 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 						continue
 					}
 				}
-				// Case 1b: pure single-target stdlib registrar (e.g. crypto.RegisterHash).
-				if st.Kind == hir.StmtExpr && (st.Expr.Kind == hir.ExprExtCall || st.Expr.Kind == hir.ExprCall) {
-					var calleeSym string
-					if st.Expr.Kind == hir.ExprExtCall {
-						calleeSym = r.Pkg.Str(st.Expr.ExtSym)
-					} else if int(st.Expr.FuncRef) < len(r.Pkg.Funcs) {
-						calleeSym = r.Pkg.Str(r.Pkg.Funcs[st.Expr.FuncRef].Sym)
-					}
-					if regGlobal, ok := knownRegistrarTarget(calleeSym); ok {
-						argsPure := true
-						for ai := range st.Expr.Args {
-							if !pa.isExprAllocPure(pkgPath, r, &st.Expr.Args[ai], make(map[funcKey]bool)) {
-								argsPure = false
-								break
-							}
-						}
-						if argsPure {
-							classes[i] = initStmtDeferred
-							deferredByGlobal[regGlobal] = append(deferredByGlobal[regGlobal], deferredInitStmt{pkg: pkgPath, stmtIdx: i})
-							continue
-						}
-					}
+			}
+			if allowRegDefer && !stmtUsesLocal(st) {
+				// Case 1b: pure single-target stdlib registrar (e.g. crypto.RegisterHash,
+				// crypto/internal/impl.Register), including guarded `if cpu.ARM64 { impl.Register(...) }`.
+				// Safe even on asmKeepAll packages: if the package is ever reached, eagerAll
+				// runs all init stmts; if the registry is ever read, deferredByGlobal wakes up the package.
+				if regGlobal, ok := stmtRegistrarTarget(pkgPath, r, st, pa); ok {
+					classes[i] = initStmtDeferred
+					deferredByGlobal[regGlobal] = append(deferredByGlobal[regGlobal], deferredInitStmt{pkg: pkgPath, stmtIdx: i})
+					continue
 				}
 			}
 			// Case 2: package-local pure (e.g. fips140.CAST, pure local table setup).

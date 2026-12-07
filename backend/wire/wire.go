@@ -142,6 +142,11 @@ func Encode(unit *backend.Unit) []byte {
 			flags |= 1 << 7
 		}
 		w.WriteByte(flags)
+		var flags2 byte
+		if d.NoNormalSafepoint {
+			flags2 |= 1 << 0
+		}
+		w.WriteByte(flags2)
 		if d.TargetFeatures != "" {
 			writeStr(&w, d.TargetFeatures)
 		}

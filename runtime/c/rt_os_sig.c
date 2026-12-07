@@ -336,6 +336,7 @@ static void llgo2_sema_acquire_impl(uint32_t* addr, bool lifo, bool lazy_detach)
                             atomic_load_explicit(&my_m->busy_depth, memory_order_relaxed) > 0 &&
                             g_gomaxprocs > 1;
             if (use_lazy) {
+                llgo2_m_enter_gc_idle(my_m);
                 atomic_store_explicit(&my_m->in_c_since, 1u, memory_order_relaxed);
             } else {
                 __llgo2_entersyscall();
@@ -345,6 +346,7 @@ static void llgo2_sema_acquire_impl(uint32_t* addr, bool lifo, bool lazy_detach)
             }
             if (use_lazy) {
                 atomic_store_explicit(&my_m->in_c_since, 0u, memory_order_seq_cst);
+                llgo2_m_exit_gc_idle(my_m);
                 if (__builtin_expect(atomic_load_explicit(&my_m->detached, memory_order_seq_cst) != 0, 0)) {
                     __llgo2_exitsyscall_slow(my_m);
                 }

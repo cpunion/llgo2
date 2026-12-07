@@ -445,6 +445,18 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		importCrossPkgInlines(unit, reader.Pkg.Path, inlineIdx, spec, optLevel)
 	}
 
+	// Stage 3A (2B Precise GC): Propagate whole-program NoNormalSafepoint facts
+	// across packages and shards so cross-module calls to pure leaf Go helpers never
+	// force shadow-stack frames on callers.
+	if inlineIdx != nil && len(inlineIdx.noNormalSafepoint) > 0 {
+		for i := range unit.Decls {
+			d := &unit.Decls[i]
+			if !d.VariadicC && d.LinkNamespace == directive.LinkGo && inlineIdx.IsNoNormalSafepoint(d.Sym) {
+				d.NoNormalSafepoint = true
+			}
+		}
+	}
+
 	// M27: Propagate proven inter-procedural non-escaping parameter bitmasks to LLVM IR
 	// `captures(address)` attributes (skipping sync/runtime/atomic primitives) so LLVM's
 	// post-inline Heap-to-Stack pass can stack-promote factory allocations (e.g. NewEncoder).

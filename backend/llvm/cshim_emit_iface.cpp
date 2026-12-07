@@ -111,6 +111,9 @@ void emit_make_interface(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
         if (stackBox && ldTy && ldTy->isSized()) {
             llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
             dataPtr = eb.CreateAlloca(ldTy);
+            if (pd > 0) {
+                eb.CreateStore(llvm::Constant::getNullValue(ldTy), dataPtr);
+            }
             if (srcPtr) {
                 builder.CreateMemMove(dataPtr, llvm::MaybeAlign(1), srcPtr, llvm::MaybeAlign(1),
                     llvm::ConstantInt::get(i64Ty, sz));
@@ -191,6 +194,9 @@ void emit_make_interface(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
             // Proven non-escaping value boxing: stack alloca (0 heap alloc, 0 WB).
             llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
             dataPtr = eb.CreateAlloca(val->getType());
+            if (pd > 0) {
+                eb.CreateStore(llvm::Constant::getNullValue(val->getType()), dataPtr);
+            }
             builder.CreateStore(val, dataPtr);
         } else if (isSmallIntKind && val->getType()->isIntegerTy() && sz <= 8) {
             // Integer boxing: zero-alloc fast path for values in [0, 255] (matching Go convT64).

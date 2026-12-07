@@ -38,6 +38,7 @@ type FuncDecl struct {
 	HasClosureEnv       bool // Param 0 is hidden closure *funcval (.env), passed via swiftself on native
 	AvailableExternally bool   // Cross-package inlineable body emitted with available_externally linkage
 	NoInline            bool   // //go:noinline directive or FMV-outlined target-feature guard
+	NoNormalSafepoint   bool   // Proven whole-program non-GC-safepoint on normal return (2B precise GC)
 	TargetFeatures      string // ADR-07 MIR FMV: LLVM "target-features" attribute (e.g. "+avx2,+avx")
 	WasmImportModule    string // //go:wasmimport <module> <name>
 	WasmImportName      string // //go:wasmimport <module> <name>

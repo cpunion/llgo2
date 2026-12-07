@@ -54,9 +54,12 @@ void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vecto
             eh_catch_slot = eb.CreateAlloca(catchArrTy, nullptr, ".eh.catch");
             eb.CreateStore(llvm::ConstantAggregateZero::get(catchArrTy), eh_catch_slot);
             if (has_dyn_defer && !coro_has_defer) {
-                auto* dynArrTy = llvm::ArrayType::get(i64Ty, 7);
-                eh_dyn_list = eb.CreateAlloca(dynArrTy, nullptr, ".eh.defers");
-                eb.CreateStore(llvm::ConstantAggregateZero::get(dynArrTy), eh_dyn_list);
+                // Exact typed layout of llgo2_dyn_defer_list: { ptr defers, i64 len, i64 cap, [4 x ptr] inline_defers }
+                // so 2B precise GC scans all deferred closure pointers without metadata loss under SROA.
+                auto* dynListTy = llvm::StructType::get(
+                    sess->ctx, {ptrTy, i64Ty, i64Ty, llvm::ArrayType::get(ptrTy, 4)});
+                eh_dyn_list = eb.CreateAlloca(dynListTy, nullptr, ".eh.defers");
+                eb.CreateStore(llvm::ConstantAggregateZero::get(dynListTy), eh_dyn_list);
             }
             eh_lpad_bb = llvm::BasicBlock::Create(sess->ctx, "eh.lpad", llfn);
             llvm::IRBuilder<> lpb(eh_lpad_bb);
