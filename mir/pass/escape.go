@@ -1454,6 +1454,15 @@ func promoteNonEscapingLoopCellPtrs(
 	return true
 }
 
+// SinkColdHeapAllocs sinks escaping Block-0 OpHeapAlloc instructions down to
+// the nearest common dominator of their non-mem data uses outside all loops.
+func SinkColdHeapAllocs(fn *mir.Func) {
+	if fn == nil || len(fn.Blocks) <= 1 || len(fn.Blocks[0].Values) == 0 {
+		return
+	}
+	sinkColdHeapAllocs(fn, computeLoopBlocks(fn))
+}
+
 // sinkColdHeapAllocs moves escaping Block-0 OpHeapAlloc instructions down to
 // the nearest common dominator of their non-mem data uses whenever that target
 // block is strictly dominated by Block 0 and outside all loops. This eliminates

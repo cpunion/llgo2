@@ -2,6 +2,7 @@ package mir
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/target"
@@ -12,6 +13,20 @@ import (
 // default-safe C call wrapping flags, open-coded LIFO defers, and cooperative
 // loop preemption checks.
 func BuildFunc(pkg *hir.Package, fsum *hir.FuncSummary, body *hir.FuncBody, spec *target.Spec) (*Func, error) {
+	return BuildFuncWithResolver(pkg, fsum, body, spec, nil)
+}
+
+// BuildFuncWithResolver is identical to BuildFunc, with an optional same-package
+// body resolver used to inline open-coded defer closures directly into defer.ret
+// and defer.unwind (eliminating heap-promoted .env / captured-local allocations
+// in stackless coroutines).
+func BuildFuncWithResolver(
+	pkg *hir.Package,
+	fsum *hir.FuncSummary,
+	body *hir.FuncBody,
+	spec *target.Spec,
+	resolveBody func(hir.FuncID) (*hir.FuncBody, error),
+) (*Func, error) {
 	if pkg == nil || fsum == nil || body == nil {
 		return nil, fmt.Errorf("mir/builder: nil package, summary, or body")
 	}
@@ -26,6 +41,7 @@ func BuildFunc(pkg *hir.Package, fsum *hir.FuncSummary, body *hir.FuncBody, spec
 		fsum:          fsum,
 		body:          body,
 		spec:          spec,
+		resolveBody:   resolveBody,
 		fn:            fn,
 		curBlock:      0,
 		curMem:        0, // v0 = OpInitMem
@@ -84,7 +100,19 @@ func BuildFunc(pkg *hir.Package, fsum *hir.FuncSummary, body *hir.FuncBody, spec
 	// If this function uses `defer`, install a lightweight setjmp panic landing pad!
 	var unwindBlk BlockID = NoBlock
 	var entryDeferMem ValueID = mb.curMem
+	mb.deferRetBlk = NoBlock
 	if hasDeferStmt(body.Stmts) {
+		if !mb.useDynDefer && countReturnStmts(body.Stmts) > 1 {
+			if len(mb.namedResultIndices()) == 0 && len(fsum.ResultTypes) > 0 {
+				mb.deferRetSlots = make([]ValueID, len(fsum.ResultTypes))
+				for k, rtid := range fsum.ResultTypes {
+					slot := fn.Emit(0, OpAlloc, rtid, 0, fmt.Sprintf(".defer.ret_%d", k), 0, 0, mb.curMem)
+					mb.curMem = slot
+					mb.deferRetSlots[k] = slot
+				}
+			}
+			mb.deferRetBlk = fn.NewBlock("defer.ret")
+		}
 		mb.hasPanicFrame = true
 		jmpRes := fn.Emit(0, OpDeferPush, 0, 0, "", 0, 0, mb.curMem)
 		mb.curMem = jmpRes
@@ -100,16 +128,55 @@ func BuildFunc(pkg *hir.Package, fsum *hir.FuncSummary, body *hir.FuncBody, spec
 	mb.lowerStmts(body.Stmts)
 
 	if fn.Blocks[mb.curBlock].Term == TermInvalid {
-		if mb.useDynDefer {
+		if mb.deferRetBlk != NoBlock {
+			mb.deferRetMems = append(mb.deferRetMems, edgeMem{blk: mb.curBlock, mem: mb.curMem})
+			fn.SetJump(mb.curBlock, mb.deferRetBlk)
+		} else if mb.useDynDefer {
 			mb.curMem = fn.Emit(mb.curBlock, OpDeferRun, 0, 3, "", 0, 0, mb.curMem)
 			mb.curMem = fn.Emit(mb.curBlock, OpDeferRun, 0, 1, "", 0, 0, mb.curMem)
+			fn.SetReturn(mb.curBlock, NoValue, mb.curMem)
 		} else {
 			if mb.hasPanicFrame {
 				mb.curMem = fn.Emit(mb.curBlock, OpDeferRun, 0, 0, "", 0, 0, mb.curMem)
 			}
 			mb.emitOpenDefers(0, false)
+			fn.SetReturn(mb.curBlock, NoValue, mb.curMem)
 		}
-		fn.SetReturn(mb.curBlock, NoValue, mb.curMem)
+	}
+
+	// Emit single shared open-coded defer return epilogue (collapses N return sites into 1!).
+	if mb.deferRetBlk != NoBlock {
+		if len(mb.deferRetMems) == 0 {
+			fn.Blocks[mb.deferRetBlk].Term = TermUnreachable
+		} else {
+			mb.curBlock = mb.deferRetBlk
+			if len(mb.deferRetMems) == 1 {
+				mb.curMem = mb.deferRetMems[0].mem
+			} else {
+				mems := make([]ValueID, len(mb.deferRetMems))
+				for i, em := range mb.deferRetMems {
+					mems[i] = em.mem
+				}
+				mb.curMem = fn.Emit(mb.deferRetBlk, OpPhi, 0, 0, "", FlagIsMem, 0, mems...)
+			}
+			if mb.hasPanicFrame {
+				mb.curMem = fn.Emit(mb.curBlock, OpDeferRun, 0, 0, "", 0, 0, mb.curMem)
+			}
+			mb.emitOpenDefers(0, false)
+			var retVal ValueID = NoValue
+			if len(mb.namedResultIndices()) > 0 {
+				retVal = mb.loadNamedResults(0)
+			} else if len(mb.deferRetSlots) == 1 {
+				retVal = fn.Emit(mb.curBlock, OpLoad, fsum.ResultTypes[0], 0, "", 0, 0, mb.deferRetSlots[0], mb.curMem)
+			} else if len(mb.deferRetSlots) > 1 {
+				vals := make([]ValueID, len(mb.deferRetSlots))
+				for k, sl := range mb.deferRetSlots {
+					vals[k] = fn.Emit(mb.curBlock, OpLoad, fsum.ResultTypes[k], 0, "", 0, 0, sl, mb.curMem)
+				}
+				retVal = fn.Emit(mb.curBlock, OpPackTuple, 0, 0, "", 0, 0, vals...)
+			}
+			fn.SetReturn(mb.curBlock, retVal, mb.curMem)
+		}
 	}
 
 	// Populate panic unwind landing pad (runs LIFO defers + recover check / rethrow).
@@ -179,29 +246,228 @@ type edgeMem struct {
 	mem ValueID
 }
 
+type inlineDeferCap struct {
+	isByRefLocal bool
+	outerLocal   int32
+	valSlot      ValueID
+}
+
+type inlineDeferEnv struct {
+	hasEnv             bool
+	caps               []inlineDeferCap
+	outerBody          *hir.FuncBody
+	outerLocalSlot     []ValueID
+	outerIndirectLocal []bool
+	outerIndirectPtrTy []hir.TypeID
+}
+
 type openDefer struct {
-	fnSlot     ValueID
-	activeSlot ValueID
-	sigTid     hir.TypeID
-	line       uint32
+	fnSlot           ValueID
+	activeSlot       ValueID
+	sigTid           hir.TypeID
+	line             uint32
+	inlined          bool
+	hasEnv           bool
+	isSyntheticDefer bool
+	inlineBody       *hir.FuncBody
+	inlineCaps       []inlineDeferCap
 }
 
 type mirBuilder struct {
-	pkg           *hir.Package
-	fsum          *hir.FuncSummary
-	body          *hir.FuncBody
-	spec          *target.Spec
-	fn            *Func
-	curBlock      BlockID
-	curMem        ValueID
-	localSlot     []ValueID
-	indirectLocal []bool
-	indirectPtrTy []hir.TypeID
-	loops         []*loopCtx
-	defers        []openDefer // Open-coded LIFO defer stack guarded by per-defer active flags
-	hasPanicFrame bool
-	useDynDefer   bool
-	labelBlocks   map[hir.StrID]BlockID
+	pkg                 *hir.Package
+	fsum                *hir.FuncSummary
+	body                *hir.FuncBody
+	spec                *target.Spec
+	resolveBody         func(hir.FuncID) (*hir.FuncBody, error)
+	fn                  *Func
+	curBlock            BlockID
+	curMem              ValueID
+	localSlot           []ValueID
+	indirectLocal       []bool
+	indirectPtrTy       []hir.TypeID
+	loops               []*loopCtx
+	defers              []openDefer // Open-coded LIFO defer stack guarded by per-defer active flags
+	hasPanicFrame       bool
+	useDynDefer         bool
+	deferRetBlk         BlockID   // Shared normal-return epilogue block when >1 returns & open-coded defers
+	deferRetSlots       []ValueID // Unnamed return value slots for shared defer.ret epilogue
+	deferRetMems        []edgeMem // Incoming memory edges into defer.ret
+	labelBlocks         map[hir.StrID]BlockID
+	inInlineDefer       bool
+	inInlineDeferUnwind bool
+	inlineRetBlk        BlockID
+	inlineRetMems       []edgeMem
+	inlineDeferEnv      *inlineDeferEnv
+}
+
+func specUsesDwarfEH(spec *target.Spec) bool {
+	if spec == nil || spec.IsWasm() || spec.Embedded {
+		return false
+	}
+	return (spec.GOOS == "darwin" || spec.GOOS == "linux") &&
+		(spec.GOARCH == "arm64" || spec.GOARCH == "amd64")
+}
+
+func (mb *mirBuilder) lookupFuncBody(fid hir.FuncID) *hir.FuncBody {
+	if mb.pkg != nil && mb.pkg.Bodies != nil {
+		if b := mb.pkg.Bodies[fid]; b != nil {
+			return b
+		}
+	}
+	if mb.resolveBody != nil {
+		if b, err := mb.resolveBody(fid); err == nil && b != nil {
+			return b
+		}
+	}
+	return nil
+}
+
+func (mb *mirBuilder) matchInlineDeferCap(e *hir.Expr) (inlineDeferCap, bool) {
+	if mb.inlineDeferEnv == nil || !mb.inlineDeferEnv.hasEnv || e == nil {
+		return inlineDeferCap{}, false
+	}
+	if e.Kind == hir.ExprField && len(e.Args) == 1 &&
+		e.Args[0].Kind == hir.ExprLocal && e.Args[0].LocalIdx == 0 &&
+		e.FieldIdx >= 1 && int(e.FieldIdx-1) < len(mb.inlineDeferEnv.caps) {
+		return mb.inlineDeferEnv.caps[e.FieldIdx-1], true
+	}
+	return inlineDeferCap{}, false
+}
+
+func (mb *mirBuilder) outerLocalAddr(idx int32, line uint32) ValueID {
+	env := mb.inlineDeferEnv
+	if int(idx) >= 0 && int(idx) < len(env.outerIndirectLocal) && env.outerIndirectLocal[idx] {
+		return mb.fn.Emit(mb.curBlock, OpLoad, env.outerIndirectPtrTy[idx], 0, "", 0, line, env.outerLocalSlot[idx], mb.curMem)
+	}
+	return env.outerLocalSlot[idx]
+}
+
+// tryInlineOpenDefer checks whether an open-coded `defer` closure literal can
+// be safely inlined directly into defer.ret / defer.unwind without allocating
+// an `.env` struct or taking addresses of outer locals across suspend sites.
+func (mb *mirBuilder) tryInlineOpenDefer(e *hir.Expr) (calleeBody *hir.FuncBody, hasEnv bool, isSynth bool, ok bool) {
+	if mb.inInlineDefer || e == nil || e.Kind != hir.ExprClosure {
+		return nil, false, false, false
+	}
+	if int(e.FuncRef) < 0 || int(e.FuncRef) >= len(mb.pkg.Funcs) {
+		return nil, false, false, false
+	}
+	cfs := &mb.pkg.Funcs[e.FuncRef]
+	if (cfs.Flags&hir.FlagHasBody) == 0 ||
+		(cfs.Flags&(hir.FlagNoInline|hir.FlagNoSplit|hir.FlagIsInit|hir.FlagGeneric|hir.FlagVariadicC)) != 0 {
+		return nil, false, false, false
+	}
+	if len(cfs.ResultTypes) != 0 {
+		return nil, false, false, false
+	}
+	sym := mb.pkg.Str(cfs.Sym)
+	if strings.Contains(sym, ".defer_rec$") {
+		return nil, false, false, false
+	}
+	isSynth = strings.Contains(sym, ".defer$") || strings.HasSuffix(sym, "$bound") || strings.HasSuffix(sym, "$thunk")
+	if len(e.Args) > 0 {
+		if len(cfs.ParamTypes) != 1 || len(cfs.ParamNames) != 1 || mb.pkg.Str(cfs.ParamNames[0]) != ".env" {
+			return nil, false, false, false
+		}
+		hasEnv = true
+		for i := range e.Args {
+			if e.Args[i].Type == 0 {
+				return nil, false, false, false
+			}
+		}
+	} else {
+		if len(cfs.ParamTypes) != 0 {
+			return nil, false, false, false
+		}
+	}
+	cbody := mb.lookupFuncBody(e.FuncRef)
+	if cbody == nil {
+		return nil, false, false, false
+	}
+	const maxInlineDeferStmts = 48
+	stmtCount := 0
+	hasRecover := false
+	valid := true
+	var checkExpr func(ex *hir.Expr, inEnvField bool)
+	var checkStmts func(list []hir.Stmt)
+	checkExpr = func(ex *hir.Expr, inEnvField bool) {
+		if !valid || ex == nil || ex.Kind == hir.ExprInvalid {
+			return
+		}
+		switch ex.Kind {
+		case hir.ExprRecover:
+			hasRecover = true
+		case hir.ExprLocal:
+			if hasEnv && ex.LocalIdx == 0 && !inEnvField {
+				valid = false
+				return
+			}
+		case hir.ExprField:
+			if hasEnv && len(ex.Args) == 1 && ex.Args[0].Kind == hir.ExprLocal && ex.Args[0].LocalIdx == 0 {
+				if ex.FieldIdx < 1 || int(ex.FieldIdx-1) >= len(e.Args) {
+					valid = false
+				}
+				return
+			}
+		}
+		for i := range ex.Args {
+			checkExpr(&ex.Args[i], false)
+		}
+	}
+	checkStmts = func(list []hir.Stmt) {
+		for i := range list {
+			if !valid {
+				return
+			}
+			stmtCount++
+			if stmtCount > maxInlineDeferStmts {
+				valid = false
+				return
+			}
+			st := &list[i]
+			switch st.Kind {
+			case hir.StmtDefer, hir.StmtGoto, hir.StmtLabel:
+				valid = false
+				return
+			case hir.StmtAssign:
+				if hasEnv && st.LocalIdx == 0 {
+					valid = false
+					return
+				}
+				checkExpr(&st.Expr, false)
+			case hir.StmtReallocLocal:
+				if hasEnv && st.LocalIdx == 0 {
+					valid = false
+					return
+				}
+				checkExpr(&st.Expr, false)
+			case hir.StmtAssignAddr:
+				// Forbid direct overwrite of an env slot itself (writes to *env.p via ExprDeref are fine).
+				if hasEnv && st.Target.Kind == hir.ExprField && len(st.Target.Args) == 1 &&
+					st.Target.Args[0].Kind == hir.ExprLocal && st.Target.Args[0].LocalIdx == 0 {
+					valid = false
+					return
+				}
+				checkExpr(&st.Target, false)
+				checkExpr(&st.Expr, false)
+			default:
+				checkExpr(&st.Cond, false)
+				checkExpr(&st.Target, false)
+				checkExpr(&st.Expr, false)
+			}
+			checkStmts(st.Body)
+			checkStmts(st.ElseBody)
+			checkStmts(st.Post)
+		}
+	}
+	checkStmts(cbody.Stmts)
+	if !valid {
+		return nil, false, false, false
+	}
+	if hasRecover && (isSynth || !specUsesDwarfEH(mb.spec)) {
+		return nil, false, false, false
+	}
+	return cbody, hasEnv, isSynth, true
 }
 
 func (mb *mirBuilder) findPtrTypeID(elem hir.TypeID) hir.TypeID {
@@ -274,6 +540,18 @@ func hasDeferStmt(stmts []hir.Stmt) bool {
 	return false
 }
 
+func countReturnStmts(stmts []hir.Stmt) int {
+	n := 0
+	for i := range stmts {
+		s := &stmts[i]
+		if s.Kind == hir.StmtReturn {
+			n++
+		}
+		n += countReturnStmts(s.Body) + countReturnStmts(s.ElseBody) + countReturnStmts(s.Post)
+	}
+	return n
+}
+
 func (mb *mirBuilder) preRegisterLabels(stmts []hir.Stmt) {
 	for i := range stmts {
 		s := &stmts[i]
@@ -311,14 +589,123 @@ func (mb *mirBuilder) emitOpenDefers(callLine uint32, inUnwind bool) {
 		mb.curBlock = runBlk
 		clearZero := mb.fn.Emit(runBlk, OpConstInt, 0, 0, "", 0, ln)
 		mb.curMem = mb.fn.Emit(runBlk, OpStore, 0, 0, "", FlagVolatile, ln, d.activeSlot, clearZero, preMem)
-		fv := mb.fn.Emit(runBlk, OpLoad, d.sigTid, 0, "", FlagVolatile, ln, d.fnSlot, mb.curMem)
-		mb.curMem = mb.fn.Emit(runBlk, OpCallClosure, 0, int64(d.sigTid), "", 0, ln, fv, mb.curMem)
-		runExitBlk := mb.curBlock
-		runExitMem := mb.curMem
-		mb.fn.SetJump(runExitBlk, nextBlk)
+		if d.inlined {
+			if inUnwind && !d.isSyntheticDefer && specUsesDwarfEH(mb.spec) {
+				mb.curMem = mb.fn.Emit(mb.curBlock, OpDeferRun, 0, 6, "", 0, ln, mb.curMem)
+			}
+			afterBodyBlk := mb.fn.NewBlock("defer.body.done")
+			savedBody := mb.body
+			savedLocalSlot := mb.localSlot
+			savedIndirectLocal := mb.indirectLocal
+			savedIndirectPtrTy := mb.indirectPtrTy
+			savedInInline := mb.inInlineDefer
+			savedInUnwind := mb.inInlineDeferUnwind
+			savedRetBlk := mb.inlineRetBlk
+			savedRetMems := mb.inlineRetMems
+			savedEnv := mb.inlineDeferEnv
 
-		mb.curBlock = nextBlk
-		mb.curMem = mb.fn.Emit(nextBlk, OpPhi, 0, 0, "", FlagIsMem, ln, preMem, runExitMem)
+			mb.body = d.inlineBody
+			mb.localSlot = make([]ValueID, len(d.inlineBody.Locals))
+			mb.indirectLocal = make([]bool, len(d.inlineBody.Locals))
+			mb.indirectPtrTy = make([]hir.TypeID, len(d.inlineBody.Locals))
+			for li, lv := range d.inlineBody.Locals {
+				if d.hasEnv && li == 0 {
+					continue
+				}
+				var slot ValueID
+				if lv.Escapes && lv.InLoop && !lv.IsParam {
+					ptrTid := mb.findPtrTypeID(lv.Type)
+					if ptrTid != 0 {
+						sz := mb.typeSize(lv.Type)
+						if sz <= 0 {
+							sz = 8
+						}
+						slotPtr := mb.fn.Emit(0, OpAlloc, ptrTid, 0, mb.pkg.Str(lv.Name)+".cellp", 0, ln, 0)
+						initCell := mb.fn.Emit(mb.curBlock, OpHeapAlloc, lv.Type, sz, mb.pkg.Str(lv.Name), FlagEscapes, ln, mb.curMem)
+						mb.curMem = initCell
+						mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, ln, slotPtr, initCell, mb.curMem)
+						slot = slotPtr
+						mb.indirectLocal[li] = true
+						mb.indirectPtrTy[li] = ptrTid
+					}
+				}
+				if slot == 0 {
+					if lv.Escapes {
+						sz := mb.typeSize(lv.Type)
+						if sz <= 0 {
+							sz = 8
+						}
+						slot = mb.fn.Emit(mb.curBlock, OpHeapAlloc, lv.Type, sz, mb.pkg.Str(lv.Name), 0, ln, mb.curMem)
+						mb.curMem = slot
+					} else {
+						slot = mb.fn.Emit(0, OpAlloc, lv.Type, 0, mb.pkg.Str(lv.Name), 0, ln, 0)
+					}
+				}
+				mb.localSlot[li] = slot
+			}
+			mb.inInlineDefer = true
+			mb.inInlineDeferUnwind = inUnwind
+			mb.inlineRetBlk = afterBodyBlk
+			mb.inlineRetMems = nil
+			mb.inlineDeferEnv = &inlineDeferEnv{
+				hasEnv:             d.hasEnv,
+				caps:               d.inlineCaps,
+				outerBody:          savedBody,
+				outerLocalSlot:     savedLocalSlot,
+				outerIndirectLocal: savedIndirectLocal,
+				outerIndirectPtrTy: savedIndirectPtrTy,
+			}
+
+			mb.lowerStmts(d.inlineBody.Stmts)
+			if mb.fn.Blocks[mb.curBlock].Term == TermInvalid {
+				mb.inlineRetMems = append(mb.inlineRetMems, edgeMem{blk: mb.curBlock, mem: mb.curMem})
+				mb.fn.SetJump(mb.curBlock, afterBodyBlk)
+			}
+			retMems := mb.inlineRetMems
+
+			mb.body = savedBody
+			mb.localSlot = savedLocalSlot
+			mb.indirectLocal = savedIndirectLocal
+			mb.indirectPtrTy = savedIndirectPtrTy
+			mb.inInlineDefer = savedInInline
+			mb.inInlineDeferUnwind = savedInUnwind
+			mb.inlineRetBlk = savedRetBlk
+			mb.inlineRetMems = savedRetMems
+			mb.inlineDeferEnv = savedEnv
+
+			if len(retMems) == 0 {
+				mb.fn.Blocks[afterBodyBlk].Term = TermUnreachable
+				mb.curBlock = nextBlk
+				mb.curMem = preMem
+			} else {
+				mb.curBlock = afterBodyBlk
+				if len(retMems) == 1 {
+					mb.curMem = retMems[0].mem
+				} else {
+					margs := make([]ValueID, len(retMems))
+					for k, em := range retMems {
+						margs[k] = em.mem
+					}
+					mb.curMem = mb.fn.Emit(afterBodyBlk, OpPhi, 0, 0, "mem", FlagIsMem, ln, margs...)
+				}
+				if inUnwind && !d.isSyntheticDefer && specUsesDwarfEH(mb.spec) {
+					mb.curMem = mb.fn.Emit(mb.curBlock, OpDeferRun, 0, 7, "", 0, ln, mb.curMem)
+				}
+				runExitMem := mb.curMem
+				mb.fn.SetJump(mb.curBlock, nextBlk)
+				mb.curBlock = nextBlk
+				mb.curMem = mb.fn.Emit(nextBlk, OpPhi, 0, 0, "", FlagIsMem, ln, preMem, runExitMem)
+			}
+		} else {
+			fv := mb.fn.Emit(runBlk, OpLoad, d.sigTid, 0, "", FlagVolatile, ln, d.fnSlot, mb.curMem)
+			mb.curMem = mb.fn.Emit(runBlk, OpCallClosure, 0, int64(d.sigTid), "", 0, ln, fv, mb.curMem)
+			runExitBlk := mb.curBlock
+			runExitMem := mb.curMem
+			mb.fn.SetJump(runExitBlk, nextBlk)
+
+			mb.curBlock = nextBlk
+			mb.curMem = mb.fn.Emit(nextBlk, OpPhi, 0, 0, "", FlagIsMem, ln, preMem, runExitMem)
+		}
 	}
 }
 
@@ -332,14 +719,46 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 		}
 		switch s.Kind {
 		case hir.StmtReturn:
+			if mb.inInlineDefer {
+				mb.inlineRetMems = append(mb.inlineRetMems, edgeMem{blk: mb.curBlock, mem: mb.curMem})
+				mb.fn.SetJump(mb.curBlock, mb.inlineRetBlk)
+				break
+			}
 			retVal := NoValue
 			if s.Expr.Kind != hir.ExprInvalid {
 				retVal = mb.lowerExpr(&s.Expr)
 			}
+			resIdxs := mb.namedResultIndices()
+			// Fast path: jump to shared open-coded defer epilogue when >1 return sites exist.
+			if mb.deferRetBlk != NoBlock {
+				if len(resIdxs) > 0 {
+					if retVal != NoValue {
+						if len(resIdxs) == 1 {
+							mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, s.Line, mb.localAddr(int32(resIdxs[0]), s.Line), retVal, mb.curMem)
+						} else {
+							for k, idx := range resIdxs {
+								ev := mb.fn.Emit(mb.curBlock, OpExtractTuple, mb.body.Locals[idx].Type, int64(k), "", 0, s.Line, retVal)
+								mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, s.Line, mb.localAddr(int32(idx), s.Line), ev, mb.curMem)
+							}
+						}
+					}
+				} else if len(mb.deferRetSlots) > 0 && retVal != NoValue {
+					if len(mb.deferRetSlots) == 1 {
+						mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, s.Line, mb.deferRetSlots[0], retVal, mb.curMem)
+					} else {
+						for k, sl := range mb.deferRetSlots {
+							ev := mb.fn.Emit(mb.curBlock, OpExtractTuple, mb.fsum.ResultTypes[k], int64(k), "", 0, s.Line, retVal)
+							mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, s.Line, sl, ev, mb.curMem)
+						}
+					}
+				}
+				mb.deferRetMems = append(mb.deferRetMems, edgeMem{blk: mb.curBlock, mem: mb.curMem})
+				mb.fn.SetJump(mb.curBlock, mb.deferRetBlk)
+				break
+			}
 			// If defers exist and the function has named results, store explicit
 			// return values into named result slots BEFORE running defers, then
 			// reload them afterward so deferred closures can observe/modify them.
-			resIdxs := mb.namedResultIndices()
 			if (len(mb.defers) > 0 || mb.useDynDefer) && len(resIdxs) > 0 {
 				if retVal != NoValue {
 					if len(resIdxs) == 1 {
@@ -428,12 +847,20 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 				continue
 			}
 			ptr := mb.lowerAddr(&s.Target)
+			var sflags ValueFlags
+			if mb.hasPanicFrame && mb.inlineDeferEnv != nil && s.Target.Kind == hir.ExprDeref && len(s.Target.Args) == 1 {
+				if cap, ok := mb.matchInlineDeferCap(&s.Target.Args[0]); ok && cap.isByRefLocal &&
+					int(cap.outerLocal) >= 0 && int(cap.outerLocal) < len(mb.inlineDeferEnv.outerBody.Locals) &&
+					mb.inlineDeferEnv.outerBody.Locals[cap.outerLocal].IsResult {
+					sflags = FlagVolatile
+				}
+			}
 			if s.Expr.Kind == hir.ExprComposite && (mb.typeKind(s.Expr.Type) == hir.TypeArray || mb.typeKind(s.Expr.Type) == hir.TypeStruct) {
 				mb.lowerCompositeInto(ptr, &s.Expr)
 				continue
 			}
 			val := mb.lowerExpr(&s.Expr)
-			mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, s.Line, ptr, val, mb.curMem)
+			mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", sflags, s.Line, ptr, val, mb.curMem)
 
 		case hir.StmtExpr:
 			mb.lowerExpr(&s.Expr)
@@ -497,7 +924,11 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 			mb.curMem = memPhi
 
 			if (mb.fsum.Flags&hir.FlagNoSplit) == 0 && !hir.SuppressLoopPreempt(mb.pkg.Path) {
-				mb.curMem = mb.fn.Emit(hdrBlk, OpPreemptCheck, 0, 0, "", FlagInLoop, s.Line, mb.curMem)
+				pFlags := FlagInLoop
+				if !hir.NeedsLoopPreempt(mb.pkg, s) {
+					pFlags |= FlagBoundedLoop
+				}
+				mb.curMem = mb.fn.Emit(hdrBlk, OpPreemptCheck, 0, 0, "", pFlags, s.Line, mb.curMem)
 			}
 
 			var exitEdges []edgeMem
@@ -606,6 +1037,70 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 				mb.curMem = mb.fn.Emit(mb.curBlock, OpDeferRun, 0, 5, "", 0, s.Line, framePtr, clVal, mb.curMem)
 				break
 			}
+			if !mb.useDynDefer {
+				if cbody, hasEnv, isSynth, ok := mb.tryInlineOpenDefer(&s.Expr); ok {
+					deferIdx := len(mb.defers)
+					actSlot := mb.fn.Emit(0, OpAlloc, 0, 0, fmt.Sprintf(".defer_act_%d", deferIdx), 0, s.Line, 0)
+					var caps []inlineDeferCap
+					if hasEnv && len(s.Expr.Args) > 0 {
+						caps = make([]inlineDeferCap, len(s.Expr.Args))
+						ce := &s.Expr
+						deferRecvCheck := len(ce.Args) >= 2 && ce.Args[0].Kind == hir.ExprAddr && len(ce.Args[0].Args) == 1 && mb.hasDeferredAddrNilCheck(&ce.Args[0].Args[0])
+						if deferRecvCheck {
+							baseVal, steps := mb.evalAddrBase(&ce.Args[0].Args[0])
+							for ci := 1; ci < len(ce.Args); ci++ {
+								ca := &ce.Args[ci]
+								if ca.Kind == hir.ExprAddr && len(ca.Args) == 1 && ca.Args[0].Kind == hir.ExprLocal {
+									li := ca.Args[0].LocalIdx
+									if int(li) >= 0 && int(li) < len(mb.localSlot) && !mb.indirectLocal[li] {
+										caps[ci] = inlineDeferCap{isByRefLocal: true, outerLocal: li}
+										continue
+									}
+								}
+								cslot := mb.fn.Emit(0, OpAlloc, ca.Type, 0, fmt.Sprintf(".defer_cap_%d_%d", deferIdx, ci), 0, s.Line, 0)
+								cv := mb.lowerExpr(ca)
+								mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", FlagVolatile, s.Line, cslot, cv, mb.curMem)
+								caps[ci] = inlineDeferCap{valSlot: cslot}
+							}
+							recvAddr := mb.finishDeferredAddr(baseVal, steps)
+							cslot0 := mb.fn.Emit(0, OpAlloc, ce.Args[0].Type, 0, fmt.Sprintf(".defer_cap_%d_0", deferIdx), 0, s.Line, 0)
+							mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", FlagVolatile, s.Line, cslot0, recvAddr, mb.curMem)
+							caps[0] = inlineDeferCap{valSlot: cslot0}
+						} else {
+							for ci := range ce.Args {
+								ca := &ce.Args[ci]
+								if ca.Kind == hir.ExprAddr && len(ca.Args) == 1 && ca.Args[0].Kind == hir.ExprLocal {
+									li := ca.Args[0].LocalIdx
+									if int(li) >= 0 && int(li) < len(mb.localSlot) && !mb.indirectLocal[li] {
+										caps[ci] = inlineDeferCap{isByRefLocal: true, outerLocal: li}
+										continue
+									}
+								}
+								cslot := mb.fn.Emit(0, OpAlloc, ca.Type, 0, fmt.Sprintf(".defer_cap_%d_%d", deferIdx, ci), 0, s.Line, 0)
+								cv := mb.lowerExpr(ca)
+								if ce.BoolVal && ci == 0 && mb.typeKind(ca.Type) == hir.TypeInterface {
+									mb.fn.Emit(mb.curBlock, OpNilCheck, 0, 0, "", 0, s.Line, cv)
+								}
+								mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", FlagVolatile, s.Line, cslot, cv, mb.curMem)
+								caps[ci] = inlineDeferCap{valSlot: cslot}
+							}
+						}
+					}
+					one := mb.fn.Emit(mb.curBlock, OpConstInt, 0, 1, "", 0, s.Line)
+					mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", FlagVolatile, s.Line, actSlot, one, mb.curMem)
+					mb.defers = append(mb.defers, openDefer{
+						activeSlot:       actSlot,
+						sigTid:           s.Expr.Type,
+						line:             s.Line,
+						inlined:          true,
+						hasEnv:           hasEnv,
+						isSyntheticDefer: isSynth,
+						inlineBody:       cbody,
+						inlineCaps:       caps,
+					})
+					break
+				}
+			}
 			clVal := mb.lowerExpr(&s.Expr)
 			if mb.useDynDefer {
 				mb.curMem = mb.fn.Emit(mb.curBlock, OpDeferRun, 0, 2, "", 0, s.Line, clVal, mb.curMem)
@@ -649,10 +1144,16 @@ func (mb *mirBuilder) lowerAddr(e *hir.Expr) ValueID {
 	case hir.ExprGlobal:
 		return mb.fn.Emit(mb.curBlock, OpGlobalAddr, e.Type, 0, mb.pkg.Str(e.ExtSym), 0, e.Line)
 	case hir.ExprDeref:
+		if cap, ok := mb.matchInlineDeferCap(&e.Args[0]); ok && cap.isByRefLocal {
+			return mb.outerLocalAddr(cap.outerLocal, e.Line)
+		}
 		ptr := mb.lowerExpr(&e.Args[0])
 		mb.fn.Emit(mb.curBlock, OpNilCheck, 0, 0, "", 0, e.Line, ptr)
 		return ptr
 	case hir.ExprField:
+		if cap, ok := mb.matchInlineDeferCap(e); ok && !cap.isByRefLocal {
+			return cap.valSlot
+		}
 		base := &e.Args[0]
 		var basePtr ValueID
 		if mb.typeKind(base.Type) == hir.TypePointer {
@@ -732,8 +1233,16 @@ func (mb *mirBuilder) hasDeferredAddrNilCheck(e *hir.Expr) bool {
 	if e == nil {
 		return false
 	}
+	if _, ok := mb.matchInlineDeferCap(e); ok {
+		return false
+	}
 	switch e.Kind {
 	case hir.ExprDeref:
+		if len(e.Args) == 1 {
+			if cap, ok := mb.matchInlineDeferCap(&e.Args[0]); ok && cap.isByRefLocal {
+				return false
+			}
+		}
 		return true
 	case hir.ExprField:
 		base := &e.Args[0]

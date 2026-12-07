@@ -2,6 +2,7 @@ package driver
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/xgo-dev/llgo2/backend"
@@ -93,6 +94,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 
 	paramTypesBySym := make(map[string][]hir.TypeID)
 	resultTypeBySym := make(map[string]hir.TypeID)
+	hasClosureEnvBySym := make(map[string]bool)
 
 	var ovStmts []hir.Stmt
 	var ovBySymID map[hir.StrID]bool
@@ -185,6 +187,10 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			resultTypeBySym[sym] = tupID
 		}
 
+		hasEnv := len(fs.ParamNames) > 0 && reader.Pkg.Str(fs.ParamNames[0]) == ".env"
+		if hasEnv {
+			hasClosureEnvBySym[sym] = true
+		}
 		fd := backend.FuncDecl{
 			Sym:           sym,
 			GoName:        goName,
@@ -193,7 +199,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			LinkNamespace: fs.LinkNamespace,
 			VariadicC:     (fs.Flags & hir.FlagVariadicC) != 0,
 			IsExternal:    isExternal,
-			HasClosureEnv: len(fs.ParamNames) > 0 && reader.Pkg.Str(fs.ParamNames[0]) == ".env",
+			HasClosureEnv: hasEnv,
 			NoInline:      (fs.Flags & hir.FlagNoInline) != 0,
 		}
 		if fs.LinkNamespace == directive.LinkWasmImport && fs.LinkSymbol != 0 {
@@ -239,7 +245,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				body = &bodyCopy
 				appliedOverrides = true
 			}
-			mfn, err := mir.BuildFunc(reader.Pkg, fs, body, spec)
+			mfn, err := mir.BuildFuncWithResolver(reader.Pkg, fs, body, spec, reader.DecodeBody)
 			if err != nil {
 				return nil, err
 			}
@@ -335,38 +341,127 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		}
 	}
 
-	// Stage M4 / M25: Target-stratified coroutine lowering:
-	//   - Native 64-bit Unix (darwin/linux/freebsd arm64/amd64): M:N stackful goroutines
-	//     (zero $alloc/$resume state machines for MaySuspend functions, zero __llgo2_coro_run_sync).
-	//   - Wasm32 & Embedded MCU (and Windows/32-bit): pure-Go stackless Go-MIR state machines
-	//     (zero Binaryen Asyncify, ultra-tiny Wasm/MCU footprint).
-	useStackful := spec != nil && !spec.IsWasm() && !spec.Embedded &&
-		(spec.GOARCH == "arm64" || spec.GOARCH == "amd64") &&
-		(spec.GOOS == "darwin" || spec.GOOS == "linux" || spec.GOOS == "freebsd")
+	// Stage 3B (1A): Pure M:N Stackless Coroutines on all native targets!
+	//   - Native OS targets: Single-Body Lazy-Materialization (`try_sync` + `resume`),
+	//     zero mmap goroutine stacks, zero context-switch asm, zero heap alloc on
+	//     non-blocking calls.
+	//   - Wasm32 & Embedded MCU: legacy compact stackless Go-MIR state machines.
+	useNativeStackless := spec != nil && !spec.IsWasm() && !spec.Embedded
 
 	int32Tid := findOrAddInt32(reader.Pkg)
+	rawPtrTid := findOrAddUnsafePtr(reader.Pkg, int64(spec.PointerSize))
 	var loweredMap map[string]*coro.LoweredFunc
+	var nativeCoros []*coro.NativeCoroFunc
 	var stackfulTramps []*coro.StackfulTrampoline
-	if useStackful {
-		stackfulFuncs, tramps, err := coro.LowerStackfulUnit(unit.Funcs, reader.Pkg, paramTypesBySym, resultTypeBySym, int64(spec.PointerSize))
+	if useNativeStackless {
+		mainSym := ""
+		if reader.Pkg.Name == "main" {
+			mainSym = reader.Pkg.Path + ".main"
+		}
+		msExt := extra.maySuspendExt
+		if msExt == nil && synthMain {
+			msIdx := buildMaySuspendIndex(map[string]*hir.Reader{reader.Pkg.Path: reader}, nil)
+			msExt = msIdx.ext
+		}
+		nres, err := coro.LowerNativeStacklessUnit(
+			unit.Funcs, reader.Pkg, paramTypesBySym, resultTypeBySym,
+			hasClosureEnvBySym, msExt, int64(spec.PointerSize), mainSym,
+		)
 		if err != nil {
 			return nil, err
 		}
-		stackfulTramps = tramps
-		unit.Funcs = stackfulFuncs
+		nativeCoros = nres.Coros
+		stackfulTramps = nres.Spawns
+		unit.Funcs = nres.Funcs
 		unit.Types = reader.Pkg.Types
-		for _, tr := range tramps {
-			unit.Decls = append(unit.Decls,
-				backend.FuncDecl{
-					Sym:        tr.SpawnName,
-					ParamTypes: tr.ParamTypes,
-				},
-				backend.FuncDecl{
-					Sym:         tr.EntryName,
-					ParamTypes:  []hir.TypeID{tr.ArgPtrType},
+		localCoroDefs := make(map[string]bool, len(nres.Coros))
+		flattenResultTypes := func(rtid hir.TypeID) []hir.TypeID {
+			if rtid == 0 || int(rtid) >= len(unit.Types) {
+				return nil
+			}
+			td := &unit.Types[rtid]
+			switch td.Kind {
+			case hir.TypeInvalid, hir.TypeVoid:
+				return nil
+			case hir.TypeTuple:
+				out := make([]hir.TypeID, len(td.Fields))
+				for i, f := range td.Fields {
+					out[i] = f.Type
+				}
+				return out
+			default:
+				return []hir.TypeID{rtid}
+			}
+		}
+		for _, nc := range nres.Coros {
+			localCoroDefs[nc.BodyName] = true
+			bodyParams := make([]hir.TypeID, 0, 2+len(nc.ParamTypes))
+			bodyParams = append(bodyParams, rawPtrTid, nc.FramePtrTid)
+			bodyParams = append(bodyParams, nc.ParamTypes...)
+			bodyDecl := backend.FuncDecl{
+				Sym:         nc.BodyName,
+				ParamTypes:  bodyParams,
+				ResultTypes: flattenResultTypes(nc.ResultType),
+			}
+			classifyFuncDecl(spec, unit.Types, &bodyDecl)
+			unit.Decls = append(unit.Decls, bodyDecl)
+			if nc.ResumeFunc != nil {
+				resumeDecl := backend.FuncDecl{
+					Sym:         nc.ResumeName,
+					ParamTypes:  []hir.TypeID{nc.FramePtrTid, rawPtrTid},
 					ResultTypes: []hir.TypeID{int32Tid},
-				},
-			)
+				}
+				classifyFuncDecl(spec, unit.Types, &resumeDecl)
+				unit.Decls = append(unit.Decls, resumeDecl)
+			}
+		}
+		if len(nres.CalledExtCoros) > 0 {
+			declBySym := make(map[string]backend.FuncDecl, len(unit.Decls))
+			for _, d := range unit.Decls {
+				declBySym[d.Sym] = d
+			}
+			extSyms := make([]string, 0, len(nres.CalledExtCoros))
+			for sym := range nres.CalledExtCoros {
+				extSyms = append(extSyms, sym)
+			}
+			sort.Strings(extSyms)
+			for _, sym := range extSyms {
+				coroSym := sym + "$coro"
+				if localCoroDefs[coroSym] {
+					continue
+				}
+				if origDecl, ok := declBySym[sym]; ok {
+					bodyParams := make([]hir.TypeID, 0, 2+len(origDecl.ParamTypes))
+					bodyParams = append(bodyParams, rawPtrTid, rawPtrTid)
+					bodyParams = append(bodyParams, origDecl.ParamTypes...)
+					extDecl := backend.FuncDecl{
+						Sym:         coroSym,
+						ParamTypes:  bodyParams,
+						ResultTypes: origDecl.ResultTypes,
+						IsExternal:  true,
+					}
+					classifyFuncDecl(spec, unit.Types, &extDecl)
+					unit.Decls = append(unit.Decls, extDecl)
+				}
+			}
+		}
+		for _, tr := range nres.Spawns {
+			spawnDecl := backend.FuncDecl{
+				Sym:        tr.SpawnName,
+				ParamTypes: tr.ParamTypes,
+			}
+			classifyFuncDecl(spec, unit.Types, &spawnDecl)
+			entryDecl := backend.FuncDecl{
+				Sym:         tr.EntryName,
+				ParamTypes:  []hir.TypeID{tr.ArgPtrType},
+				ResultTypes: []hir.TypeID{int32Tid},
+			}
+			classifyFuncDecl(spec, unit.Types, &entryDecl)
+			unit.Decls = append(unit.Decls, spawnDecl, entryDecl)
+		}
+		if nres.MainEntryFn != "" && mainSym != "" {
+			unit.EntryMain = mainSym + "$gspawn"
+			unit.EntryMainIsCoro = true
 		}
 	} else {
 		var coroAnalysis *coro.Analysis
@@ -429,6 +524,12 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		for _, lf := range loweredMap {
 			roots = append(roots, lf.AllocName, lf.ResumeName, lf.SpawnName)
 		}
+		for _, nc := range nativeCoros {
+			roots = append(roots, nc.BodyName)
+			if nc.ResumeName != "" {
+				roots = append(roots, nc.ResumeName)
+			}
+		}
 		for _, tr := range stackfulTramps {
 			roots = append(roots, tr.SpawnName, tr.EntryName)
 		}
@@ -442,7 +543,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 	}
 
 	if optLevel >= 2 && inlineIdx != nil && !hir.SkipCrossPkgInline(reader.Pkg.Path) {
-		importCrossPkgInlines(unit, reader.Pkg.Path, inlineIdx, spec, optLevel)
+		importCrossPkgInlines(unit, reader.Pkg.Path, inlineIdx, spec, optLevel, extra.maySuspendExt)
 	}
 
 	// Stage 3A (2B Precise GC): Propagate whole-program NoNormalSafepoint facts
@@ -531,6 +632,26 @@ func findOrAddInt32(pkg *hir.Package) hir.TypeID {
 	}
 	id := hir.TypeID(len(pkg.Types))
 	pkg.Types = append(pkg.Types, hir.TypeDesc{Kind: hir.TypeInt32, Size: 4, Align: 4})
+	return id
+}
+
+func findOrAddUnsafePtr(pkg *hir.Package, ptrSize int64) hir.TypeID {
+	if ptrSize <= 0 {
+		ptrSize = 8
+	}
+	for i := 1; i < len(pkg.Types); i++ {
+		if pkg.Types[i].Kind == hir.TypeUnsafePtr && pkg.Types[i].Name == 0 {
+			return hir.TypeID(i)
+		}
+	}
+	id := hir.TypeID(len(pkg.Types))
+	pkg.Types = append(pkg.Types, hir.TypeDesc{
+		Kind:        hir.TypeUnsafePtr,
+		Size:        ptrSize,
+		Align:       ptrSize,
+		HasPointers: true,
+		PtrBytes:    ptrSize,
+	})
 	return id
 }
 

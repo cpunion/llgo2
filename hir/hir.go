@@ -295,6 +295,153 @@ type Stmt struct {
 	Line     uint32
 }
 
+// ExprHasCallOrBlock reports whether e contains any function/interface/closure
+// call or blocking channel operation.
+func ExprHasCallOrBlock(e *Expr) bool {
+	if e == nil || e.Kind == ExprInvalid {
+		return false
+	}
+	switch e.Kind {
+	case ExprCall, ExprExtCall, ExprForeignCall,
+		ExprIfaceCall, ExprCallClosure,
+		ExprChanRecv, ExprChanRecvOk:
+		return true
+	}
+	for i := range e.Args {
+		if ExprHasCallOrBlock(&e.Args[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAtomicSym(sym string) (isAtomic bool, isCAS bool) {
+	if sym == "" {
+		return false, false
+	}
+	if len(sym) > 12 && sym[:12] == "sync/atomic." {
+		isAtomic = true
+	} else if len(sym) > 24 && sym[:24] == "internal/runtime/atomic." {
+		isAtomic = true
+	} else if len(sym) > 15 && sym[:15] == "__llgo2_atomic_" {
+		isAtomic = true
+	}
+	if !isAtomic {
+		return false, false
+	}
+	// Distinguish lock-free CAS retry loops from spin-wait loops.
+	for i := 0; i+3 <= len(sym); i++ {
+		if (sym[i] == 'C' || sym[i] == 'c') &&
+			(sym[i+1] == 'A' || sym[i+1] == 'a') &&
+			(sym[i+2] == 'S' || sym[i+2] == 's') {
+			return true, true
+		}
+		if i+14 <= len(sym) && sym[i:i+14] == "CompareAndSwap" {
+			return true, true
+		}
+	}
+	return true, false
+}
+
+func scanExprAtomics(pkg *Package, e *Expr, hasAny, hasCAS *bool) {
+	if e == nil || e.Kind == ExprInvalid {
+		return
+	}
+	var sym string
+	switch e.Kind {
+	case ExprCall:
+		if pkg != nil && int(e.FuncRef) < len(pkg.Funcs) {
+			sym = pkg.Str(pkg.Funcs[e.FuncRef].Sym)
+		}
+	case ExprExtCall, ExprForeignCall:
+		if pkg != nil {
+			sym = pkg.Str(e.ExtSym)
+		}
+	}
+	if a, c := isAtomicSym(sym); a {
+		*hasAny = true
+		if c {
+			*hasCAS = true
+		}
+	}
+	for i := range e.Args {
+		scanExprAtomics(pkg, &e.Args[i], hasAny, hasCAS)
+	}
+}
+
+func scanStmtsAtomics(pkg *Package, stmts []Stmt, hasAny, hasCAS *bool) {
+	for i := range stmts {
+		s := &stmts[i]
+		scanExprAtomics(pkg, &s.Target, hasAny, hasCAS)
+		scanExprAtomics(pkg, &s.Expr, hasAny, hasCAS)
+		scanExprAtomics(pkg, &s.Cond, hasAny, hasCAS)
+		scanStmtsAtomics(pkg, s.Body, hasAny, hasCAS)
+		scanStmtsAtomics(pkg, s.ElseBody, hasAny, hasCAS)
+		scanStmtsAtomics(pkg, s.Post, hasAny, hasCAS)
+	}
+}
+
+func loopBodyHasEscape(stmts []Stmt, outerLabel StrID, innerLoopDepth int) bool {
+	for i := range stmts {
+		s := &stmts[i]
+		switch s.Kind {
+		case StmtReturn, StmtGoto:
+			return true
+		case StmtBreak:
+			if innerLoopDepth == 0 || (s.Label != 0 && s.Label == outerLabel) {
+				return true
+			}
+		case StmtFor:
+			if loopBodyHasEscape(s.Body, outerLabel, innerLoopDepth+1) {
+				return true
+			}
+		case StmtIf:
+			if loopBodyHasEscape(s.Body, outerLabel, innerLoopDepth) ||
+				loopBodyHasEscape(s.ElseBody, outerLabel, innerLoopDepth) {
+				return true
+			}
+		case StmtLabel:
+			if loopBodyHasEscape(s.Body, outerLabel, innerLoopDepth) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// NeedsLoopPreempt reports whether a StmtFor requires a stackless cooperative
+// preemption suspend point on its own (independent of any blocking calls inside
+// its body). True for:
+//  1. Syntactically infinite `for {}` loops with no escaping break/return/goto.
+//  2. Loops whose condition performs an atomic synchronization op (e.g. `for !done.Load() {}`
+//     or `for !mu.CompareAndSwap(0, 1) {}`).
+//  3. Unconditional `for {}` spin-wait loops reading an atomic without a lock-free CAS retry.
+//
+// Finite pure data-processing loops (e.g. strconv.formatBits, aes.cryptBlocks,
+// maps.getWithKey, slices/sort) stay 100% native code with lightweight GC STW
+// safepoints instead of infecting their transitive callers into coroutines.
+func NeedsLoopPreempt(pkg *Package, st *Stmt) bool {
+	if st == nil || st.Kind != StmtFor {
+		return false
+	}
+	var condAtomic, condCAS bool
+	scanExprAtomics(pkg, &st.Cond, &condAtomic, &condCAS)
+	if condAtomic {
+		return true
+	}
+	if st.Cond.Kind == ExprInvalid {
+		if !loopBodyHasEscape(st.Body, st.Label, 0) {
+			return true
+		}
+		var bodyAtomic, bodyCAS bool
+		scanStmtsAtomics(pkg, st.Body, &bodyAtomic, &bodyCAS)
+		if bodyAtomic && !bodyCAS {
+			return true
+		}
+	}
+	return false
+}
+
 // LocalVar describes a function-local variable or parameter in a lazy HIR body.
 type LocalVar struct {
 	Name     StrID

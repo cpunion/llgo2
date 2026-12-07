@@ -5,10 +5,11 @@ package hir
 // "internal/runtime/maps" across mir, driver, reach, and inline.
 
 // SuppressLoopPreempt reports whether loop back-edge preemption checks should
-// be suppressed for pkgPath (matching Go's -+ compiling-runtime rule so
-// internal/runtime/maps probe/mutation loops never yield mid-mapassign).
+// be suppressed for pkgPath (matching Go's -+ compiling-runtime rule so runtime
+// internal spinlocks and internal/runtime/maps probe/mutation loops never yield
+// mid-critical-section or infect stdlib into coroutines).
 func SuppressLoopPreempt(pkgPath string) bool {
-	return pkgPath == "internal/runtime/maps"
+	return pkgPath == "runtime" || pkgPath == "internal/runtime/maps" || pkgPath == "internal/runtime/atomic"
 }
 
 // SkipCrossPkgInline reports whether pkgPath should be excluded from

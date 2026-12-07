@@ -28,7 +28,9 @@ void crosscall2(void (*fn)(void*), void* a, int n, size_t ctxt) {
     } else {
         __llgo2_tls_m_state = &__llgo2_m_states[0];
     }
+    __llgo2_coro_nosuspend_enter();
     fn(a);
+    __llgo2_coro_nosuspend_exit();
     if (m && saved_in_c != 0) {
         atomic_store_explicit(&m->in_c_since, 1u, memory_order_relaxed);
     }
@@ -413,7 +415,9 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
     for (llgo2_coro_chunk* ch = g_coro_chunks; ch != NULL; ch = ch->next) {
         for (int i = 0; i < LLGO2_CORO_CHUNK_CAP; i++) {
             llgo2_coro* c = &ch->slots[i];
-            if (c->done || !c->resume) continue;
+            if (c->done) continue;
+            if (!c->entry_fn && !c->resume && !c->frame) continue;
+            if (atomic_load_explicit(&c->g_state, memory_order_acquire) == LLGO2_G_RUNNING) continue;
             if (atomic_load_explicit(&c->running, memory_order_acquire) != 0) continue;
             uint64_t gid = c->gid != 0 ? c->gid : 1ULL;
             if (stackall_seen_gid(seen_gids, n_seen, gid)) continue;
@@ -421,6 +425,13 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
             uint8_t wr = atomic_load_explicit(&c->wait_reason, memory_order_acquire);
             if (wr == LLGO2_WAIT_RUNNING) wr = LLGO2_WAIT_RUNNABLE;
             if (!overflow && pos + 8 <= cap) {
+                uintptr_t wpc = 0;
+                if (c->frame) {
+                    llgo2_coro_frame_hdr* h = (llgo2_coro_frame_hdr*)c->frame;
+                    if (h->resume_fn) wpc = (uintptr_t)h->resume_fn + 1u;
+                }
+                if (!wpc && c->entry_fn) wpc = (uintptr_t)c->entry_fn + 1u;
+                if (!wpc && c->resume) wpc = (uintptr_t)c->resume + 1u;
                 out[pos + 0] = (uintptr_t)gid;
                 out[pos + 1] = (uintptr_t)wr;
                 out[pos + 2] = (uintptr_t)c->creator_gid;
@@ -428,7 +439,7 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
                 out[pos + 4] = c->creator_pcs[1];
                 out[pos + 5] = c->creator_pcs[2];
                 out[pos + 6] = 1u;
-                out[pos + 7] = c->wait_pc ? c->wait_pc : ((uintptr_t)c->resume + 1u);
+                out[pos + 7] = wpc;
             } else {
                 overflow = true;
             }

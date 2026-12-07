@@ -10,6 +10,7 @@ import (
 
 	"github.com/xgo-dev/llgo2/driver/reach"
 	"github.com/xgo-dev/llgo2/hir"
+	"github.com/xgo-dev/llgo2/mir/coro"
 )
 
 // pkgStringOverride describes a resolved package-level string global override
@@ -25,6 +26,7 @@ type pkgStringOverride struct {
 // (zero-valued on normal builds with zero overhead).
 type unitBuildExtra struct {
 	stringOverrides []pkgStringOverride
+	maySuspendExt   *coro.ExternalMaySuspend
 }
 
 // ParseLDFlags parses Go linker flags relevant to llgo2 compilation:

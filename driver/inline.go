@@ -12,6 +12,7 @@ import (
 	"github.com/xgo-dev/llgo2/driver/reach"
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/mir"
+	"github.com/xgo-dev/llgo2/mir/coro"
 	"github.com/xgo-dev/llgo2/mir/pass"
 	"github.com/xgo-dev/llgo2/target"
 )
@@ -243,6 +244,12 @@ func buildClosedWorldIfaceSummaries(
 			}
 			for ai := 0; ai < len(vt.AllMethodNames) && ai < len(vt.AllMethodSyms); ai++ {
 				mname := pkg.Str(vt.AllMethodNames[ai])
+				if idx := strings.IndexByte(mname, '('); idx >= 0 {
+					mname = mname[:idx]
+				}
+				if dot := strings.LastIndexByte(mname, '.'); dot >= 0 {
+					mname = mname[:dot] + "\x1f" + mname[dot+1:]
+				}
 				msym := pkg.Str(vt.AllMethodSyms[ai])
 				if np, ok := paramCount[msym]; ok {
 					addMethod(mname, msym, np)
@@ -1970,6 +1977,7 @@ func importCrossPkgInlines(
 	idx *crossPkgInlineIndex,
 	spec *target.Spec,
 	optLevel int,
+	maySuspendExt *coro.ExternalMaySuspend,
 ) {
 	if idx == nil || len(idx.inlineables) == 0 || optLevel < 2 {
 		return
@@ -2116,6 +2124,9 @@ func importCrossPkgInlines(
 			}
 			sym := v.AuxSym
 			if defined[sym] || queued[sym] {
+				continue
+			}
+			if coro.IsLeafSuspendSym(sym) || (maySuspendExt != nil && maySuspendExt.Funcs[sym]) {
 				continue
 			}
 			cand, ok := idx.inlineables[sym]

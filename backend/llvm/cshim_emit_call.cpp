@@ -758,6 +758,101 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
         return false;
     }
     uint16_t n_call_args = wv.arg_len > 0 ? wv.arg_len - 1 : 0;
+    if (wv.op == OpForeignCall) {
+        if (wv.aux_sym == "__llgo2_coro_get_susp") {
+            llvm::Value* tlsP = fctx.getTlsPtr();
+            llvm::Value* suspSlot = builder.CreateConstInBoundsGEP1_64(llvm::Type::getInt8Ty(sess->ctx), tlsP, 8);
+            llvals[vid] = builder.CreateLoad(ptrTy, suspSlot, "coro.susp");
+            return true;
+        }
+        if (wv.aux_sym == "__llgo2_coro_set_susp" && n_call_args >= 1) {
+            llvm::Value* tlsP = fctx.getTlsPtr();
+            llvm::Value* suspSlot = builder.CreateConstInBoundsGEP1_64(llvm::Type::getInt8Ty(sess->ctx), tlsP, 8);
+            llvm::Value* fp = llvals[fctx.arg_of(wv, 0)];
+            if (!fp) fp = llvm::ConstantPointerNull::get(ptrTy);
+            builder.CreateStore(fp, suspSlot);
+            return true;
+        }
+        if (wv.aux_sym == "__llgo2_coro_copy_payload" && n_call_args >= 3) {
+            llvm::Value* dstP = llvals[fctx.arg_of(wv, 0)];
+            llvm::Value* srcP = llvals[fctx.arg_of(wv, 1)];
+            llvm::Value* lenV = llvals[fctx.arg_of(wv, 2)];
+            if (dstP && srcP && lenV) {
+                auto* ciLen = llvm::dyn_cast<llvm::ConstantInt>(lenV);
+                // Inline tiny frames (<= 32B) for zero-call-overhead fast suspend/resume;
+                // emit a 3-instruction cold runtime call for larger frames so LLVM never
+                // unrolls cold frame copies into dozens of ldp/stp instructions!
+                if (ciLen && ciLen->getZExtValue() <= 32) {
+                    auto* i8Ty = llvm::Type::getInt8Ty(sess->ctx);
+                    llvm::Value* d = builder.CreateConstInBoundsGEP1_64(i8Ty, dstP, 24);
+                    llvm::Value* s = builder.CreateConstInBoundsGEP1_64(i8Ty, srcP, 24);
+                    builder.CreateMemCpy(d, llvm::Align(8), s, llvm::Align(8),
+                                         ul.coerceValue(builder, lenV, ul.wordIntTy(), false));
+                } else {
+                    auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+                    builder.CreateCall(
+                        ul.getOrDeclareRuntime("__llgo2_coro_copy_payload"),
+                        {dstP, srcP, ul.coerceValue(builder, lenV, i64Ty, false)});
+                }
+            }
+            return true;
+        }
+        if (wv.aux_sym == "__llgo2_coro_init_hdr" && n_call_args >= 2) {
+            llvm::Value* frameP = llvals[fctx.arg_of(wv, 0)];
+            llvm::Value* fv = llvals[fctx.arg_of(wv, 1)];
+            llvm::Value* fnPtr = (fv && fv->getType()->isPointerTy())
+                ? builder.CreateLoad(ptrTy, fv) : fv;
+            auto* i8Ty = llvm::Type::getInt8Ty(sess->ctx);
+            auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+            builder.CreateStore(llvm::ConstantPointerNull::get(ptrTy), frameP);
+            builder.CreateStore(fnPtr, builder.CreateConstInBoundsGEP1_64(i8Ty, frameP, 8));
+            builder.CreateStore(llvm::ConstantInt::get(i64Ty, 0), builder.CreateConstInBoundsGEP1_64(i8Ty, frameP, 16));
+            return true;
+        }
+        if (wv.aux_sym == "__llgo2_coro_resume_child" && n_call_args >= 2) {
+            llvm::Value* childP = llvals[fctx.arg_of(wv, 0)];
+            llvm::Value* retOutP = llvals[fctx.arg_of(wv, 1)];
+            if (!retOutP) retOutP = llvm::ConstantPointerNull::get(ptrTy);
+            auto* i8Ty = llvm::Type::getInt8Ty(sess->ctx);
+            auto* i32Ty = llvm::Type::getInt32Ty(sess->ctx);
+            llvm::Value* fnSlot = builder.CreateConstInBoundsGEP1_64(i8Ty, childP, 8);
+            llvm::Value* resumeFn = builder.CreateLoad(ptrTy, fnSlot, "child.resume");
+            auto* resumeFT = llvm::FunctionType::get(i32Ty, {ptrTy, ptrTy}, false);
+            llvals[vid] = builder.CreateCall(resumeFT, resumeFn, {childP, retOutP});
+            return true;
+        }
+        if (wv.aux_sym == "__llgo2_coro_select_resume" && n_call_args >= 2) {
+            llvm::Value* childP = llvals[fctx.arg_of(wv, 0)];
+            llvm::Value* outChosenP = llvals[fctx.arg_of(wv, 1)];
+            auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+            uint16_t nCaseArgs = static_cast<uint16_t>(n_call_args - 2);
+            uint16_t ncases = static_cast<uint16_t>(nCaseArgs / 3);
+            llvm::Value* arrPtr = llvm::ConstantPointerNull::get(ptrTy);
+            if (nCaseArgs > 0) {
+                auto* arrTy = llvm::ArrayType::get(ptrTy, nCaseArgs);
+                llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
+                auto* arrAlloca = eb.CreateAlloca(arrTy, nullptr, "sel.res.ptrs");
+                llvm::Value* z64 = llvm::ConstantInt::get(i64Ty, 0);
+                for (uint16_t k = 0; k < nCaseArgs; k++) {
+                    llvm::Value* av = llvals[fctx.arg_of(wv, static_cast<uint16_t>(2 + k))];
+                    llvm::Value* pv = (av && av->getType()->isPointerTy())
+                        ? av : llvm::ConstantPointerNull::get(ptrTy);
+                    llvm::Value* ep = builder.CreateInBoundsGEP(arrTy, arrAlloca, {z64, llvm::ConstantInt::get(i64Ty, k)});
+                    builder.CreateStore(pv, ep);
+                }
+                arrPtr = arrAlloca;
+            }
+            llvm::Function* selResFn = ul.getOrDeclareRuntime("__llgo2_coro_select_resume");
+            llvals[vid] = builder.CreateCall(selResFn, {
+                childP,
+                outChosenP,
+                arrPtr,
+                llvm::ConstantInt::get(i64Ty, ncases),
+                llvm::ConstantInt::get(i64Ty, static_cast<uint64_t>(wv.aux_int)),
+            });
+            return true;
+        }
+    }
     std::vector<llvm::Value*> cargs;
     if (wv.aux_sym == "__llgo2_println_str" && n_call_args == 1) {
         llvm::Value* sv = llvals[fctx.arg_of(wv, 0)];
@@ -921,7 +1016,10 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
         if (!ul.is_wasm && callee->arg_size() > envIdx && callee->hasParamAttribute(envIdx, llvm::Attribute::SwiftSelf) && cargs.size() > envIdx) {
             ci->addParamAttr(envIdx, llvm::Attribute::SwiftSelf);
         }
-        if (fctx.is_defer_fwd_wrapper || wf.blocks[bi].label == "defer.call" || wf.blocks[bi].label == "defer.unwind") {
+        const auto& blbl = wf.blocks[bi].label;
+        if (fctx.is_defer_fwd_wrapper || blbl == "defer.call" ||
+            blbl == "defer.unwind" || blbl == "defer.unwind.run" ||
+            blbl == "coro.defer.unwind" || blbl == "coro.defer.unwind.run") {
             ci->setIsNoInline();
         }
         if (wrapC) fctx.emitExitC(wv.flags);
@@ -943,7 +1041,10 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
     if (!ul.is_wasm && callee->arg_size() > 0 && callee->hasParamAttribute(0, llvm::Attribute::SwiftSelf) && !cargs.empty()) {
         ci->addParamAttr(0, llvm::Attribute::SwiftSelf);
     }
-    if (fctx.is_defer_fwd_wrapper || wf.blocks[bi].label == "defer.call" || wf.blocks[bi].label == "defer.unwind") {
+    const auto& blbl2 = wf.blocks[bi].label;
+    if (fctx.is_defer_fwd_wrapper || blbl2 == "defer.call" ||
+        blbl2 == "defer.unwind" || blbl2 == "defer.unwind.run" ||
+        blbl2 == "coro.defer.unwind" || blbl2 == "coro.defer.unwind.run") {
         ci->setIsNoInline();
     }
     if (wrapC) fctx.emitExitC(wv.flags);

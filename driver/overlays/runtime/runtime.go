@@ -249,6 +249,8 @@ func runtimeGetStaticuint64s() *[256]uint64 { return &staticUint64s }
 
 //go:linkname runtimeReflectcall runtime.reflectcall
 func runtimeReflectcall(stackArgsType, fn, stackArgs unsafe.Pointer, stackArgsSize, stackRetOffset, frameSize uint32, regArgs unsafe.Pointer) {
+	rtCoroNoSuspendEnter()
+	defer rtCoroNoSuspendExit()
 	rtReflectcall(stackArgsType, fn, stackArgs, stackArgsSize, stackRetOffset, frameSize, regArgs)
 }
 

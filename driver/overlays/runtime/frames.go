@@ -50,12 +50,15 @@ func cleanSymbolName(name string) string {
 		name = name[:len(name)-6]
 	} else if len(name) > 7 && name[len(name)-7:] == "$resume" {
 		name = name[:len(name)-7]
+	} else if len(name) > 5 && name[len(name)-5:] == "$coro" {
+		name = name[:len(name)-5]
 	}
 	return name
 }
 
 func isCBottomFrameName(name string) bool {
-	if name == "__llgo2_coro_call_resume" || name == "___llgo2_coro_call_resume" {
+	if name == "__llgo2_coro_call_resume" || name == "___llgo2_coro_call_resume" ||
+		name == "__llgo2_coro_call_resume2" || name == "___llgo2_coro_call_resume2" {
 		return true
 	}
 	if len(name) > 0 && name[0] == '_' {
@@ -63,6 +66,7 @@ func isCBottomFrameName(name string) bool {
 	}
 	switch name {
 	case "worker_exec_coro", "bg_worker_entry",
+		"llgo2_run_coro_chain", "llgo2_m_schedule_loop", "gmp_worker_entry",
 		"sched_worker_loop", "sched_pthread_entry", "pthread_start",
 		"_pthread_start", "thread_start", "main", "start",
 		"runtime.main", "runtime.goexit":
@@ -81,7 +85,8 @@ func isSpawnWrapperName(name string) bool {
 		(len(name) >= 7 && name[:7] == "_llgo2_") {
 		return true
 	}
-	if len(name) >= 6 && name[len(name)-6:] == "$spawn" {
+	if (len(name) >= 6 && name[len(name)-6:] == "$spawn") ||
+		(len(name) >= 7 && (name[len(name)-7:] == "$gspawn" || name[len(name)-7:] == "$gentry")) {
 		return true
 	}
 	for i := 0; i+4 <= len(name); i++ {
@@ -106,6 +111,8 @@ func waitReasonName(code uintptr) string {
 		return "sleep"
 	case 6:
 		return "runnable"
+	case 7:
+		return "IO wait"
 	default:
 		return "running"
 	}

@@ -113,6 +113,15 @@ func timeSleep(ns int64) {
 		rtSynctestSleep(b, ns)
 		return
 	}
+	if ns <= 0 {
+		Gosched()
+		return
+	}
+	if coro := rtSleepParkBegin(); coro != nil {
+		armSleepTimer(ns, coro)
+		rtSleepParkCommit(coro)
+		return
+	}
 	rtSleepNs(ns)
 }
 

@@ -709,6 +709,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 								continue
 							}
 							okKey := actionIDs[pf.ImportPath] + m.objKeySuffix
+							if !isFreestandingTarget && plan.maySuspendFP != "" {
+								okKey += "_ms_" + plan.maySuspendFP
+							}
 							if req.Opts.FloatToUint32Sat {
 								okKey += "_f2u"
 							}
@@ -745,6 +748,17 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		}
 	} else {
 		ensureAllHIR()
+	}
+
+	var maySuspendIdx *maySuspendIndex
+	var maySuspendFP string
+	if !isFreestandingTarget {
+		if cachedPlan != nil {
+			maySuspendFP = cachedPlan.maySuspendFP
+		} else {
+			maySuspendIdx = buildMaySuspendIndex(hirReaders, reachRep)
+			maySuspendFP = maySuspendIdx.fingerprint
+		}
 	}
 
 	// Resolve optional -ldflags (-X / -k fieldtrack).
@@ -797,7 +811,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			}
 		}
 		if reachCacheKey != "" && reachRep != nil && cache != nil {
-			plan := buildReachPlanFromReport(pkgs, hirReaders, reachRep, pruneReflect, allInitSyms, entryPath)
+			plan := buildReachPlanFromReport(pkgs, hirReaders, reachRep, pruneReflect, maySuspendFP, allInitSyms, entryPath)
 			_ = cache.StoreReach(reachCacheKey, encodeReachPlan(plan))
 		}
 	}
@@ -829,6 +843,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			objKey := actionIDs[pf.ImportPath] + m.objKeySuffix
 			if m.pkgName == "main" {
 				objKey += "_em_" + mainInitHash
+			}
+			if maySuspendFP != "" {
+				objKey += "_ms_" + maySuspendFP
 			}
 			if req.Opts.FloatToUint32Sat {
 				objKey += "_f2u"
@@ -869,6 +886,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		r := hirReaders[pf.ImportPath]
 		if r != nil && r.Pkg != nil && r.Pkg.Name == "main" {
 			objKey += "_em_" + mainInitHash
+		}
+		if maySuspendFP != "" {
+			objKey += "_ms_" + maySuspendFP
 		}
 		if req.Opts.FloatToUint32Sat {
 			objKey += "_f2u"
@@ -951,6 +971,10 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			iwg.Wait()
 		}
 		inlineIdx = buildCrossPkgInlineIndex(hirReaders, actionIDs, reachRep, scopePkgs)
+	}
+	if !isFreestandingTarget && len(missPaths) > 0 && maySuspendIdx == nil {
+		ensureAllHIR()
+		maySuspendIdx = buildMaySuspendIndex(hirReaders, reachRep)
 	}
 
 	tReach := time.Now()
@@ -1134,6 +1158,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		extra := unitBuildExtra{
 			stringOverrides: pkgStrOverrides[impPath],
 		}
+		if maySuspendIdx != nil {
+			extra.maySuspendExt = maySuspendIdx.ext
+		}
 		unit, err := buildBackendUnit(reader, req.Target, false, int(req.Opts.OptLevel), pruneReflect, keepFuncs, keepVTs, prunedInitStmts, inlineIdx, extra)
 		if err != nil {
 			return err
@@ -1141,8 +1168,10 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		tPkgMIR := time.Now()
 		if isMainPkg {
 			unit.InitSyms = allInitSyms
-			unit.EntryMain = reader.Pkg.Path + ".main"
-			if unit.EntryMainIsCoro {
+			if unit.EntryMain == "" {
+				unit.EntryMain = reader.Pkg.Path + ".main"
+			}
+			if unit.EntryMainIsCoro && !strings.HasSuffix(unit.EntryMain, "$gspawn") && !strings.HasSuffix(unit.EntryMain, "$spawn") {
 				unit.EntryMain = reader.Pkg.Path + ".main$spawn"
 			}
 			out.hasEmbeddedEntry = true
@@ -1258,11 +1287,11 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		out.objs = append(out.objs, asmObjs...)
 
 		if reader.Pkg.Name == "main" {
-			out.mainSym = reader.Pkg.Path + ".main"
-			if unit.EntryMainIsCoro {
-				out.mainSym = reader.Pkg.Path + ".main$spawn"
-				out.mainIsCoro = true
+			out.mainSym = unit.EntryMain
+			if out.mainSym == "" {
+				out.mainSym = reader.Pkg.Path + ".main"
 			}
+			out.mainIsCoro = unit.EntryMainIsCoro
 		}
 		if reader.Pkg.LLGoFiles != nil {
 			nfObjs, err := compileLLGoFiles(pf.Dir, reader.Pkg.LLGoFiles, targetFP, req.CacheDir, tmpDir, useLTO)

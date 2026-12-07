@@ -181,6 +181,8 @@ func emitPCLNTabAsm(objPaths []string, goos, goarch, outAsmPath string) (bool, e
 			seenSym[fn.sym] = true
 			if strings.HasSuffix(fn.sym, "$resume") {
 				hasResume[strings.TrimSuffix(fn.sym, "$resume")] = true
+			} else if strings.HasSuffix(fn.sym, "$coro") {
+				hasResume[strings.TrimSuffix(fn.sym, "$coro")] = true
 			}
 			rawFuncs = append(rawFuncs, rawObjFunc{fn: fn, gIdxs: gIdxs})
 		}
@@ -188,6 +190,9 @@ func emitPCLNTabAsm(objPaths []string, goos, goarch, outAsmPath string) (bool, e
 	var funcs []mergedFunc
 	for _, rf := range rawFuncs {
 		fn := rf.fn
+		if strings.HasSuffix(fn.sym, "$resume") {
+			continue
+		}
 		gIdxs := rf.gIdxs
 		var wrapBit uint32
 		if isWrapperPCLNSym(fn.sym, hasResume) {

@@ -52,6 +52,7 @@ void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vecto
             auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
             auto* catchArrTy = llvm::ArrayType::get(i64Ty, 4);
             eh_catch_slot = eb.CreateAlloca(catchArrTy, nullptr, ".eh.catch");
+            eh_catch_slot->setMetadata("llgo2.no_gc_root", llvm::MDNode::get(sess->ctx, {}));
             eb.CreateStore(llvm::ConstantAggregateZero::get(catchArrTy), eh_catch_slot);
             if (has_dyn_defer && !coro_has_defer) {
                 // Exact typed layout of llgo2_dyn_defer_list: { ptr defers, i64 len, i64 cap, [4 x ptr] inline_defers }
@@ -77,6 +78,7 @@ void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vecto
             llvm::IRBuilder<> eb(entryBBs[0]);
             auto* frameArrTy = llvm::ArrayType::get(llvm::Type::getInt64Ty(sess->ctx), 96);
             panic_frame_alloca = eb.CreateAlloca(frameArrTy, nullptr, ".panic.frame");
+            panic_frame_alloca->setMetadata("llgo2.no_gc_root", llvm::MDNode::get(sess->ctx, {}));
         }
     }
 }
@@ -199,6 +201,26 @@ void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
                 } else {
                     llvals[vid] = llvm::ConstantPointerNull::get(ptrTy);
                 }
+            } else if (wv.aux_int == 6) {
+                // Mask eh_catch_slot->defer_fp = (void*)1 while executing an inlined user
+                // defer closure body in defer.unwind so callee helpers cannot falsely recover.
+                auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+                auto* catchArrTy = llvm::ArrayType::get(i64Ty, 4);
+                llvm::Value* fpSlotPtr = builder.CreateInBoundsGEP(
+                    catchArrTy, eh_catch_slot,
+                    {llvm::ConstantInt::get(i64Ty, 0), llvm::ConstantInt::get(i64Ty, 3)});
+                builder.CreateStore(llvm::ConstantInt::get(i64Ty, 1), fpSlotPtr);
+            } else if (wv.aux_int == 7) {
+                // Restore eh_catch_slot->defer_fp = frameaddress(0) after inlined defer body.
+                auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+                auto* catchArrTy = llvm::ArrayType::get(i64Ty, 4);
+                llvm::Value* fpSlotPtr = builder.CreateInBoundsGEP(
+                    catchArrTy, eh_catch_slot,
+                    {llvm::ConstantInt::get(i64Ty, 0), llvm::ConstantInt::get(i64Ty, 3)});
+                llvm::Function* faFn = llvm::Intrinsic::getOrInsertDeclaration(
+                    &mod, llvm::Intrinsic::frameaddress, {ptrTy});
+                llvm::Value* fpVal = builder.CreateCall(faFn, {builder.getInt32(0)});
+                builder.CreateStore(builder.CreatePtrToInt(fpVal, i64Ty), fpSlotPtr);
             }
             break;
         }
@@ -233,6 +255,11 @@ void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
     }
     case OpRecover: {
         auto* tmp = getScratchAlloca(ul.ifaceStructTy());
+        if (wv.aux_int == 1 && eh_catch_slot) {
+            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_recover_inline"), {tmp, eh_catch_slot});
+            llvals[vid] = builder.CreateLoad(ul.ifaceStructTy(), tmp);
+            break;
+        }
         llvm::Value* fpVal = llvm::ConstantPointerNull::get(ptrTy);
         if (use_dwarf_eh) {
             llvm::Function* faFn = llvm::Intrinsic::getOrInsertDeclaration(
@@ -295,6 +322,7 @@ void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_b
                    name == "__llgo2_eh_coro_defer_pop" ||
                    name == "__llgo2_recover" ||
                    name == "__llgo2_recover_deferred" ||
+                   name == "__llgo2_recover_inline" ||
                    name == "__llgo2_alloc" ||
                    name == "__llgo2_alloc_gc" ||
                    name == "__llgo2_alloc_noscan" ||
@@ -309,7 +337,22 @@ void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_b
                    name == "__llgo2_preempt_check" ||
                    name == "__llgo2_str_eq" ||
                    name == "__llgo2_string_cmp" ||
-                   name == "__llgo2_yield";
+                   name == "__llgo2_tls_ptr" ||
+                   name == "__llgo2_coro_get_susp" ||
+                   name == "__llgo2_coro_set_susp" ||
+                   name == "__llgo2_coro_init_hdr" ||
+                   name == "__llgo2_coro_scrub" ||
+                   name == "__llgo2_coro_set_susp_wb" ||
+                   name == "__llgo2_coro_save_frame" ||
+                   name == "__llgo2_coro_copy_payload" ||
+                   name == "__llgo2_eh_dyn_defer_save" ||
+                   name == "__llgo2_eh_dyn_defer_restore" ||
+                   name == "__llgo2_sleep_park_begin" ||
+                   name == "__llgo2_sleep_park_commit" ||
+                   name == "__llgo2_sleep_wake_coro" ||
+                   name == "__llgo2_netpoll_wake_deadline" ||
+                   name == "__llgo2_yield" ||
+                   name == "__llgo2_gc_safepoint";
         };
         // Collect entry-prologue basic blocks strictly before defer.body / defer.unwind
         // (e.g. parameter heap-box allocations + write-barrier slow paths emitted before
@@ -330,7 +373,8 @@ void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_b
                 if (auto* term = cur->getTerminator()) {
                     for (unsigned si = 0; si < term->getNumSuccessors(); si++) {
                         llvm::BasicBlock* succ = term->getSuccessor(si);
-                        if (!succ || succ == eh_body_bb || succ == eh_unwind_bb || succ == eh_lpad_bb) {
+                        if (!succ || succ == eh_body_bb || succ == eh_unwind_bb || succ == eh_lpad_bb ||
+                            succ->getName().starts_with("coro.resume.")) {
                             continue;
                         }
                         if (prologueBBs.insert(succ).second) {

@@ -600,7 +600,12 @@ func isWrapperPCLNSym(name string, hasResume map[string]bool) bool {
 		strings.HasSuffix(name, "$tfn") ||
 		strings.HasSuffix(name, "$bound") ||
 		strings.HasSuffix(name, "$thunk") ||
+		strings.HasSuffix(name, "$gspawn") ||
+		strings.HasSuffix(name, "$gentry") ||
 		strings.Contains(name, ".defer$") {
+		return true
+	}
+	if strings.HasSuffix(name, "$resume") && hasResume[strings.TrimSuffix(name, "$resume")] {
 		return true
 	}
 	if hasResume[name] {
@@ -642,12 +647,14 @@ func encodeObjPCLNFuncs(p *objPCLN, goarch string) ([]byte, []pclnEncodedFunc) {
 	for _, fn := range p.funcs {
 		if strings.HasSuffix(fn.sym, "$resume") {
 			hasResume[strings.TrimSuffix(fn.sym, "$resume")] = true
+		} else if strings.HasSuffix(fn.sym, "$coro") {
+			hasResume[strings.TrimSuffix(fn.sym, "$coro")] = true
 		}
 	}
 	seenSym := make(map[string]bool, len(p.funcs))
 	funcs := make([]pclnEncodedFunc, 0, len(p.funcs))
 	for _, fn := range p.funcs {
-		if seenSym[fn.sym] {
+		if seenSym[fn.sym] || strings.HasSuffix(fn.sym, "$resume") {
 			continue
 		}
 		seenSym[fn.sym] = true

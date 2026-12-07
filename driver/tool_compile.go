@@ -11,6 +11,7 @@ import (
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/internal/gofront/types2"
+	"github.com/xgo-dev/llgo2/mir/coro"
 	"github.com/xgo-dev/llgo2/target"
 )
 
@@ -140,7 +141,9 @@ func ToolCompile(req ToolCompileRequest) (*ToolCompileResult, error) {
 		if err != nil {
 			return nil, err
 		}
-		unit, err := buildBackendUnit(reader, req.Target, false, int(req.Opts.OptLevel), false, nil, nil, nil, nil, unitBuildExtra{})
+		unit, err := buildBackendUnit(reader, req.Target, false, int(req.Opts.OptLevel), false, nil, nil, nil, nil, unitBuildExtra{
+			maySuspendExt: &coro.ExternalMaySuspend{WholeProgram: false},
+		})
 		if err != nil {
 			return nil, err
 		}

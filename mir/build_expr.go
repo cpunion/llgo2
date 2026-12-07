@@ -46,10 +46,19 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 	case hir.ExprAddr:
 		return mb.lowerAddr(&e.Args[0])
 	case hir.ExprDeref:
+		if cap, ok := mb.matchInlineDeferCap(&e.Args[0]); ok && cap.isByRefLocal {
+			return mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", 0, e.Line, mb.outerLocalAddr(cap.outerLocal, e.Line), mb.curMem)
+		}
 		ptr := mb.lowerExpr(&e.Args[0])
 		mb.fn.Emit(mb.curBlock, OpNilCheck, 0, 0, "", 0, e.Line, ptr)
 		return mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", 0, e.Line, ptr, mb.curMem)
 	case hir.ExprField:
+		if cap, ok := mb.matchInlineDeferCap(e); ok {
+			if cap.isByRefLocal {
+				return mb.outerLocalAddr(cap.outerLocal, e.Line)
+			}
+			return mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", FlagVolatile, e.Line, cap.valSlot, mb.curMem)
+		}
 		base := &e.Args[0]
 		if mb.typeKind(base.Type) == hir.TypePointer {
 			ptr := mb.lowerExpr(base)
@@ -508,6 +517,14 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		mb.curMem = mb.fn.Emit(mb.curBlock, OpPanic, 0, 0, "", 0, e.Line, v, mb.curMem)
 		return mb.curMem
 	case hir.ExprRecover:
+		if mb.inInlineDefer {
+			if !mb.inInlineDeferUnwind {
+				return mb.fn.Emit(mb.curBlock, OpConstNil, e.Type, 0, "", 0, e.Line)
+			}
+			res := mb.fn.Emit(mb.curBlock, OpRecover, e.Type, 1, "", 0, e.Line, mb.curMem)
+			mb.curMem = res
+			return res
+		}
 		res := mb.fn.Emit(mb.curBlock, OpRecover, e.Type, 0, "", 0, e.Line, mb.curMem)
 		mb.curMem = res
 		return res

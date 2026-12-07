@@ -50,6 +50,7 @@ static void llgo2_clean_sym_copy(const char* src, char* dst, size_t cap) {
     size_t n = strlen(src);
     if (n > 6 && strcmp(src + n - 6, "$thunk") == 0) n -= 6;
     else if (n > 7 && strcmp(src + n - 7, "$resume") == 0) n -= 7;
+    else if (n > 5 && strcmp(src + n - 5, "$coro") == 0) n -= 5;
     if (n >= cap) n = cap - 1;
     memcpy(dst, src, n);
     dst[n] = '\0';
@@ -545,6 +546,7 @@ void __llgo2_eh_enter_lpad(void* raw_slot, void* raw_ue, void* defer_fp) {
         s->prev = tls_eh_catch_top;
         tls_eh_catch_top = s;
         s->active = 1;
+        __llgo2_coro_nosuspend_enter();
     } else if (s->ex && s->ex != ex) {
         llgo2_eh_free_ex(s->ex);
     }
@@ -563,6 +565,7 @@ static bool llgo2_is_transparent_wrapper_pc(void* pc) {
     const char* name = info.dli_sname;
     if (strstr(name, ".defer$") != NULL) return true;
     if (strcmp(name, "__llgo2_coro_call_resume") == 0 || strcmp(name, "___llgo2_coro_call_resume") == 0 ||
+        strcmp(name, "__llgo2_coro_call_resume2") == 0 || strcmp(name, "___llgo2_coro_call_resume2") == 0 ||
         strcmp(name, "__llgo2_coro_run_sync") == 0 || strcmp(name, "___llgo2_coro_run_sync") == 0 ||
         strcmp(name, "reflect.makeFuncStub") == 0 || strcmp(name, "reflect.methodValueCall") == 0 ||
         strcmp(name, "__llgo2_dispatch_makefunc") == 0 || strcmp(name, "___llgo2_dispatch_makefunc") == 0 ||
@@ -596,8 +599,15 @@ static bool llgo2_is_coro_sync_trampoline(void* child_ret_pc, void* parent_ret_p
     const char* pname = pi.dli_sname;
     size_t cn = strlen(cname);
     size_t pn = strlen(pname);
-    // Synchronous coroutine call: `foo` calls `foo$resume` directly.
+    // Synchronous coroutine call: `foo` calls `foo$resume` or `foo$coro` directly.
     if (cn > 7 && strcmp(cname + cn - 7, "$resume") == 0 && pn == cn - 7 && memcmp(cname, pname, pn) == 0) {
+        return true;
+    }
+    if (cn > 5 && strcmp(cname + cn - 5, "$coro") == 0 && pn == cn - 5 && memcmp(cname, pname, pn) == 0) {
+        return true;
+    }
+    if (cn > 5 && strcmp(cname + cn - 5, "$coro") == 0 && pn > 7 && strcmp(pname + pn - 7, "$resume") == 0 &&
+        cn - 5 == pn - 7 && memcmp(cname, pname, cn - 5) == 0) {
         return true;
     }
     return false;
@@ -636,6 +646,7 @@ void __llgo2_eh_end_catch(void* raw_slot) {
         if (*cur == s) *cur = s->prev;
     }
     s->active = 0;
+    __llgo2_coro_nosuspend_exit();
     llgo2_eh_exception* ex = s->ex;
     s->ex = NULL;
     if (!ex) return;
@@ -687,6 +698,46 @@ void* __llgo2_eh_defer_pop(void* raw_list) {
         dl->cap = 0;
     }
     return fv;
+}
+
+typedef struct {
+    llgo2_defer_entry* defers; // offset 0 -> GC-traced (ptrdata=8, bitmap=1)
+    int64_t            len;
+    int64_t            cap;
+} llgo2_saved_dyn_defers;
+
+void* __llgo2_eh_dyn_defer_save(void* raw_list) {
+    llgo2_dyn_defer_list* dl = (llgo2_dyn_defer_list*)raw_list;
+    if (!dl || dl->len <= 0 || !dl->defers) return NULL;
+    llgo2_defer_entry* arr = dl->defers;
+    int64_t len = dl->len;
+    int64_t cap = dl->cap;
+    if (arr == dl->inline_defers) {
+        int64_t byte_sz = len * (int64_t)sizeof(llgo2_defer_entry);
+        arr = (llgo2_defer_entry*)__llgo2_alloc_gc(byte_sz, byte_sz, ~0ULL);
+        memcpy(arr, dl->inline_defers, (size_t)byte_sz);
+        cap = len;
+    }
+    LLGO2_GC_ROOT1(arr);
+    llgo2_saved_dyn_defers* sv = (llgo2_saved_dyn_defers*)__llgo2_alloc_gc(
+        (int64_t)sizeof(llgo2_saved_dyn_defers), (int64_t)sizeof(void*), 1ULL);
+    sv->defers = arr;
+    sv->len = len;
+    sv->cap = cap;
+    LLGO2_GC_UNROOT1();
+    dl->defers = NULL;
+    dl->len = 0;
+    dl->cap = 0;
+    return sv;
+}
+
+void __llgo2_eh_dyn_defer_restore(void* raw_list, void* saved) {
+    llgo2_dyn_defer_list* dl = (llgo2_dyn_defer_list*)raw_list;
+    llgo2_saved_dyn_defers* sv = (llgo2_saved_dyn_defers*)saved;
+    if (!dl || !sv || sv->len <= 0 || !sv->defers) return;
+    dl->defers = sv->defers;
+    dl->len = sv->len;
+    dl->cap = sv->cap;
 }
 
 void __llgo2_eh_coro_defer_push(void* coro_frame, void* fv) {
@@ -1123,6 +1174,16 @@ void __llgo2_recover_deferred(llgo2_iface* out, void* defer_rec_fp) {
     void* enclosing_fp = ((void**)defer_rec_fp)[0];
     if (!enclosing_fp) return;
     __llgo2_recover(out, enclosing_fp);
+}
+
+void __llgo2_recover_inline(llgo2_iface* out, void* raw_slot) {
+    out->vtable = NULL;
+    out->data = NULL;
+    llgo2_eh_catch_slot* s = (llgo2_eh_catch_slot*)raw_slot;
+    if (s && s->active && s->ex && !s->ex->recovered && !s->ex->is_goexit) {
+        s->ex->recovered = 1;
+        *out = s->ex->val;
+    }
 }
 
 

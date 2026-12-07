@@ -53,6 +53,22 @@ bool str_ends_with(const std::string& s, const char* suf) {
     return s.size() >= sl && s.compare(s.size() - sl, sl, suf) == 0;
 }
 
+llvm::Value* FuncEmitCtx::getTlsPtr() {
+    if (llfn) {
+        if (llvm::Argument* tlsArg = findCoroTlsArg(*llfn, /*requireLiveUse=*/false)) {
+            return tlsArg;
+        }
+    }
+    llvm::BasicBlock* curBB = builder.GetInsertBlock();
+    if (cached_tls_ptr && cached_tls_bb == curBB) return cached_tls_ptr;
+    llvm::Function* tlsFn = ul.getOrDeclareRuntime("__llgo2_tls_ptr");
+    llvm::CallInst* tlsP = builder.CreateCall(tlsFn, {}, "llgo2.tls");
+    tlsP->setCallingConv(tlsFn->getCallingConv());
+    cached_tls_ptr = tlsP;
+    cached_tls_bb = curBB;
+    return tlsP;
+}
+
 llvm::Constant* FuncEmitCtx::getOrMakeCStrGV(const std::string& s, const char* pfx) {
     if (auto it = cstrDedupCache.find(s); it != cstrDedupCache.end()) {
         return it->second;
@@ -431,6 +447,12 @@ int llgo2_compile_unit(llgo2_session* sess,
         if (sretElemTy) {
             fn->addParamAttr(0, llvm::Attribute::getWithStructRetType(sess->ctx, sretElemTy));
         }
+        if (!ul.is_wasm && str_ends_with(d.sym, "$coro")) {
+            unsigned tlsIdx = sretElemTy ? 1u : 0u;
+            if (tlsIdx + 1u < ll_params.size() && ll_params[tlsIdx]->isPointerTy()) {
+                fn->addParamAttr(tlsIdx, llvm::Attribute::get(sess->ctx, "llgo2-tls"));
+            }
+        }
         for (const auto& bv : byvalAttrs) {
             fn->addParamAttr(bv.first, llvm::Attribute::getWithByValType(sess->ctx, bv.second));
         }
@@ -650,15 +672,22 @@ int llgo2_compile_unit(llgo2_session* sess,
                     !llfn->hasFnAttribute(llvm::Attribute::NoInline)) {
                     llfn->addFnAttr(llvm::Attribute::InlineHint);
                 }
-            } else if (fnName.ends_with("$iface") || fnName.ends_with("$tfn") || fnName.ends_with("$cl") ||
-                fnName.ends_with("$gspawn") || fnName.ends_with("$gentry") ||
-                fnName.contains("$bound") || fnName.contains("[")) {
-                llfn->setLinkage(llvm::GlobalValue::LinkOnceODRLinkage);
+            } else {
+                llvm::StringRef baseName = fnName;
+                if (baseName.ends_with("$coro")) baseName = baseName.drop_back(5);
+                else if (baseName.ends_with("$resume")) baseName = baseName.drop_back(7);
+                else if (baseName.ends_with("$alloc")) baseName = baseName.drop_back(6);
+                else if (baseName.ends_with("$spawn")) baseName = baseName.drop_back(6);
+                if (baseName.ends_with("$iface") || baseName.ends_with("$tfn") || baseName.ends_with("$cl") ||
+                    baseName.ends_with("$gspawn") || baseName.ends_with("$gentry") ||
+                    baseName.contains("$bound") || baseName.contains("[")) {
+                    llfn->setLinkage(llvm::GlobalValue::LinkOnceODRLinkage);
+                }
             }
             if (opts && opts->opt_level >= 2 &&
                 !llfn->hasFnAttribute(llvm::Attribute::NoInline) &&
                 !fnName.ends_with(".init") && !fnName.contains(".init.") &&
-                !fnName.contains("$resume") && !fnName.contains("$gentry") &&
+                !fnName.contains("$resume") && !fnName.contains("$coro") && !fnName.contains("$gentry") &&
                 !fnName.contains("$alloc") && !fnName.contains("$gspawn")) {
                 bool addHint = false;
                 if (wf.values.size() <= hintLimit) {
@@ -1417,15 +1446,30 @@ int llgo2_compile_unit(llgo2_session* sess,
                         if (lty->isVoidTy()) lty = ul.wordIntTy();
                         llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
                         auto* ai = eb.CreateAlloca(lty, nullptr, wv.aux_sym);
+                        if (wv.aux_sym.rfind(".coro.ret", 0) == 0) {
+                            // Survive ThinLTO DiscardValueNames so late GC lowering always elides
+                            // rooting write-only-on-exit coroutine return slots.
+                            ai->setMetadata("llgo2.no_gc_root", llvm::MDNode::get(sess->ctx, {}));
+                        }
                         llvm::Instruction* initSt = nullptr;
                         if (lty->isAggregateType() && lty->isSized() &&
                             mod.getDataLayout().getTypeAllocSize(lty) > 64) {
                             uint64_t sz = mod.getDataLayout().getTypeAllocSize(lty);
-                            initSt = eb.CreateMemSet(
-                                ai,
-                                llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0),
-                                llvm::ConstantInt::get(llvm::Type::getInt64Ty(sess->ctx), sz),
-                                llvm::MaybeAlign(1));
+                            if (sz > 128 && !ul.is_wasm && !ul.is_embedded) {
+                                auto* i32Ty = llvm::Type::getInt32Ty(sess->ctx);
+                                auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+                                auto* memsetFT = llvm::FunctionType::get(ptrTy, {ptrTy, i32Ty, i64Ty}, false);
+                                auto memsetFn = mod.getOrInsertFunction("memset", memsetFT);
+                                initSt = eb.CreateCall(
+                                    memsetFn,
+                                    {ai, llvm::ConstantInt::get(i32Ty, 0), llvm::ConstantInt::get(i64Ty, sz)});
+                            } else {
+                                initSt = eb.CreateMemSet(
+                                    ai,
+                                    llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0),
+                                    llvm::ConstantInt::get(llvm::Type::getInt64Ty(sess->ctx), sz),
+                                    llvm::MaybeAlign(8));
+                            }
                         } else {
                             initSt = eb.CreateStore(llvm::Constant::getNullValue(lty), ai);
                         }
@@ -1820,8 +1864,10 @@ int llgo2_compile_unit(llgo2_session* sess,
                         if (!ul.is_wasm) {
                             ci->addParamAttr(clSRetTy ? 1u : 0u, llvm::Attribute::SwiftSelf);
                         }
-                        if (is_defer_fwd_wrapper || wf.blocks[bi].label == "defer.call" ||
-                            wf.blocks[bi].label == "defer.unwind" || wf.blocks[bi].label == "defer.unwind.run") {
+                        const auto& blbl = wf.blocks[bi].label;
+                        if (is_defer_fwd_wrapper || blbl == "defer.call" ||
+                            blbl == "defer.unwind" || blbl == "defer.unwind.run" ||
+                            blbl == "coro.defer.unwind" || blbl == "coro.defer.unwind.run") {
                             ci->setIsNoInline();
                         }
                         if (clSRetTy != nullptr) {
@@ -2116,7 +2162,7 @@ int llgo2_compile_unit(llgo2_session* sess,
 
                             builder.SetInsertPoint(pollBB);
                             builder.CreateStore(llvm::ConstantInt::get(i32Ty, stride), fctx.preempt_counter_alloca);
-                            auto* gv = ul.getPreemptFlag();
+                            auto* gv = ul.getGcStwFlag();
                             auto* flag = builder.CreateLoad(i32Ty, gv);
                             flag->setAlignment(llvm::Align(4));
                             flag->setAtomic(llvm::AtomicOrdering::Monotonic);
@@ -2124,14 +2170,15 @@ int llgo2_compile_unit(llgo2_session* sess,
                             builder.CreateCondBr(cmp, yieldBB, contBB, coldWeights);
 
                             builder.SetInsertPoint(yieldBB);
-                            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_yield"));
+                            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_gc_safepoint"));
                             builder.CreateBr(contBB);
 
                             builder.SetInsertPoint(contBB);
                             exitBBs[bi] = contBB;
                             break;
                         }
-                        auto* gv = ul.getPreemptFlag();
+                        bool useGcSafepointOnly = !ul.is_wasm && !ul.is_embedded;
+                        auto* gv = useGcSafepointOnly ? ul.getGcStwFlag() : ul.getPreemptFlag();
                         auto* flag = builder.CreateLoad(i32Ty, gv);
                         flag->setAlignment(llvm::Align(4));
                         flag->setAtomic(llvm::AtomicOrdering::Monotonic);
@@ -2140,7 +2187,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                         auto* contBB = llvm::BasicBlock::Create(sess->ctx, "preempt.cont", llfn);
                         builder.CreateCondBr(cmp, yieldBB, contBB, coldWeights);
                         builder.SetInsertPoint(yieldBB);
-                        builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_yield"));
+                        builder.CreateCall(ul.getOrDeclareRuntime(useGcSafepointOnly ? "__llgo2_gc_safepoint" : "__llgo2_yield"));
                         builder.CreateBr(contBB);
                         builder.SetInsertPoint(contBB);
                         exitBBs[bi] = contBB;
@@ -2202,7 +2249,19 @@ int llgo2_compile_unit(llgo2_session* sess,
                             cv = llvm::ConstantInt::get(i1Ty, 0);
                         }
                     }
-                    builder.CreateCondBr(cv, entryBBs[wb.succs[0]], entryBBs[wb.succs[1]]);
+                    auto* tBB = entryBBs[wb.succs[0]];
+                    auto* fBB = entryBBs[wb.succs[1]];
+                    auto* br = builder.CreateCondBr(cv, tBB, fBB);
+                    llvm::StringRef tName = tBB->getName();
+                    llvm::StringRef fName = fBB->getName();
+                    if (tName.starts_with("coro.susp.") || tName.starts_with("coro.preempt.") ||
+                        tName == "coro.alloc.common" || tName == "coro.dispatch" || tName == "gentry.susp") {
+                        llvm::MDBuilder mdb(sess->ctx);
+                        br->setMetadata(llvm::LLVMContext::MD_prof, mdb.createBranchWeights(1, 2000));
+                    } else if (fName == "coro.resusp") {
+                        llvm::MDBuilder mdb(sess->ctx);
+                        br->setMetadata(llvm::LLVMContext::MD_prof, mdb.createBranchWeights(2000, 1));
+                    }
                     break;
                 }
                 case TermReturn:

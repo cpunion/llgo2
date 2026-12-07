@@ -308,6 +308,7 @@ const (
 	FlagStackBox                            // Non-escaping OpMakeInterface value boxed on stack alloca (0 heap alloc)
 	FlagZeroCopyBytes                       // Non-escaping read-only []byte(s) aliases string backing bytes directly (0 alloc, 0 copy)
 	FlagStackAppend                         // Non-escaping append(nil, ...) uses a 32-byte stack buffer fast path before heap growth
+	FlagBoundedLoop                         // OpPreemptCheck belongs to a bounded counted loop (GC safepoint only, not coroutine suspend site)
 )
 
 // TermKind identifies how a basic block transfers control.

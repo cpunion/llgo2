@@ -1,0 +1,797 @@
+package driver
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+
+	"github.com/xgo-dev/llgo2/directive"
+	"github.com/xgo-dev/llgo2/driver/reach"
+	"github.com/xgo-dev/llgo2/hir"
+	"github.com/xgo-dev/llgo2/mir/coro"
+)
+
+// maySuspendIndex holds closed-world whole-program suspension facts computed
+// once over all reachable HIR packages (at every opt level -O0..-O3/-g).
+type maySuspendIndex struct {
+	ext         *coro.ExternalMaySuspend
+	fingerprint string
+}
+
+// buildMaySuspendIndex computes the exact closed-world fixpoint of functions,
+// interface method signatures, and closure signatures that may suspend a
+// stackless coroutine (channel ops, select, netpoll, sync mutex/sema/cond,
+// timers/sleep, Gosched, synctest, and non-trivial preemptible loops).
+func buildMaySuspendIndex(
+	readers map[string]*hir.Reader,
+	reachRep *reach.Report,
+) *maySuspendIndex {
+	ext := &coro.ExternalMaySuspend{
+		WholeProgram:   true,
+		Funcs:          make(map[string]bool),
+		IfaceMethods:   make(map[string]bool),
+		ClosureSigs:    make(map[string]bool),
+		DirectCoroSyms: make(map[string]bool),
+	}
+
+	type msNode struct {
+		sym          string
+		maySusp      bool
+		reason       string
+		directCalls  []string
+		ifaceKeys    []string // CanonicalMethodSigKey
+		closureKeys  []string // CanonicalFuncSigKey
+		isClosureKey string   // non-empty if address-taken via ExprClosure
+	}
+	debugMS := os.Getenv("LLGO2_DEBUG_MAYSUSPEND") == "1"
+	markReason := func(nd *msNode, r string) {
+		nd.maySusp = true
+		if debugMS && nd.reason == "" {
+			nd.reason = r
+		}
+	}
+
+	// Collect reachable packages in deterministic order.
+	pkgPaths := make([]string, 0, len(readers))
+	for p, r := range readers {
+		if r == nil || r.Pkg == nil {
+			continue
+		}
+		if reachRep != nil && !reachRep.ReachablePkgs[p] {
+			continue
+		}
+		pkgPaths = append(pkgPaths, p)
+	}
+	sort.Strings(pkgPaths)
+
+	// Map every known function symbol to its canonical method & closure signature keys.
+	methodSigBySym := make(map[string]string, 4096)
+	closureSigBySym := make(map[string]string, 4096)
+	for _, p := range pkgPaths {
+		pkg := readers[p].Pkg
+		for i := range pkg.Funcs {
+			fs := &pkg.Funcs[i]
+			sym := pkg.Str(fs.Sym)
+			if sym == "" {
+				continue
+			}
+			if len(fs.ParamTypes) >= 1 {
+				methodSigBySym[sym] = coro.CanonicalFuncSigKey(pkg, fs.ParamTypes[1:], fs.ResultTypes)
+			}
+			cParams := fs.ParamTypes
+			if len(fs.ParamNames) > 0 && pkg.Str(fs.ParamNames[0]) == ".env" && len(cParams) > 0 {
+				cParams = cParams[1:]
+			}
+			closureSigBySym[sym] = coro.CanonicalFuncSigKey(pkg, cParams, fs.ResultTypes)
+		}
+	}
+
+	// Collect all closed-world interface method targets keyed by exact interface
+	// type + method (`<CanonicalTypeKey(ifaceTid)>::<bareMethodName>`), isolating
+	// distinct interfaces that happen to share a method signature (e.g. io.Writer
+	// vs hash.Hash).
+	ifaceTargets := make(map[string][]string)
+	ifaceSeen := make(map[string]map[string]struct{})
+	addIfaceTarget := func(key, msym string) {
+		if key == "" || msym == "" {
+			return
+		}
+		s := ifaceSeen[key]
+		if s == nil {
+			s = make(map[string]struct{}, 4)
+			ifaceSeen[key] = s
+		}
+		if _, dup := s[msym]; dup {
+			return
+		}
+		s[msym] = struct{}{}
+		ifaceTargets[key] = append(ifaceTargets[key], msym)
+	}
+
+	// Track every concrete type's method table (from reachable VTables) so we
+	// can accurately match dynamic type assertions / interface conversions x.(I)
+	// ONLY against concrete types that implement ALL methods of interface I!
+	type concreteMethodEntry struct {
+		sig  string
+		syms []string
+	}
+	type concreteTypeMethods struct {
+		byName map[string][]concreteMethodEntry // normalized method name ("Name" or "pkg.name") -> entries with sig
+	}
+	var allConcreteTypes []concreteTypeMethods
+	seenConcrete := make(map[string]bool)
+
+	type ifaceMethodReq struct {
+		matchName string // "Name" (exported) or "pkg.name" (unexported), matching vt.AllMethodNames before '('
+		bare      string // bare method name without pkg prefix, matching CanonicalIfaceMethodKey
+		sig       string
+	}
+	type ifaceSpec struct {
+		key     string
+		methods []ifaceMethodReq
+	}
+	usedIfaces := make(map[string]ifaceSpec)
+	var recordIfaceType func(pkg *hir.Package, tid hir.TypeID)
+	recordIfaceType = func(pkg *hir.Package, tid hir.TypeID) {
+		if pkg == nil || tid == 0 || int(tid) >= len(pkg.Types) {
+			return
+		}
+		itd := &pkg.Types[tid]
+		if itd.Kind == hir.TypeTuple {
+			for _, f := range itd.Fields {
+				recordIfaceType(pkg, f.Type)
+			}
+			return
+		}
+		if itd.Kind != hir.TypeInterface || len(itd.Fields) == 0 {
+			return
+		}
+		ikey := coro.CanonicalTypeKey(pkg, tid)
+		if _, exists := usedIfaces[ikey]; exists {
+			return
+		}
+		reqs := make([]ifaceMethodReq, len(itd.Fields))
+		for fi, f := range itd.Fields {
+			raw := pkg.Str(f.Name)
+			matchName := strings.ReplaceAll(raw, "\x1f", ".")
+			bare := raw
+			if idx := strings.LastIndexByte(bare, '\x1f'); idx >= 0 {
+				bare = bare[idx+1:]
+			}
+			reqs[fi] = ifaceMethodReq{
+				matchName: matchName,
+				bare:      bare,
+				sig:       coro.CanonicalSigTypeKey(pkg, f.Type, nil, 0),
+			}
+		}
+		usedIfaces[ikey] = ifaceSpec{key: ikey, methods: reqs}
+	}
+
+	for _, p := range pkgPaths {
+		pkg := readers[p].Pkg
+		var keepVTs map[int]bool
+		if reachRep != nil {
+			keepVTs = reachRep.ReachableVTables[p]
+		}
+		for vi := range pkg.VTables {
+			if keepVTs != nil && !keepVTs[vi] {
+				continue
+			}
+			vt := &pkg.VTables[vi]
+			if vt.IfaceType != 0 && int(vt.IfaceType) < len(pkg.Types) {
+				itd := pkg.Types[vt.IfaceType]
+				if itd.Kind == hir.TypeInterface && len(itd.Fields) > 0 {
+					recordIfaceType(pkg, vt.IfaceType)
+					for si, msymID := range vt.Methods {
+						if si >= len(itd.Fields) {
+							break
+						}
+						mname := pkg.Str(itd.Fields[si].Name)
+						msym := pkg.Str(msymID)
+						if mname == "" || msym == "" {
+							continue
+						}
+						key := coro.CanonicalIfaceMethodKey(pkg, vt.IfaceType, mname, si, nil, 0)
+						addIfaceTarget(key, msym)
+					}
+				}
+			}
+			if len(vt.AllMethodNames) > 0 {
+				ctKey := p + "#" + pkg.Str(vt.ConcreteSym)
+				if !seenConcrete[ctKey] {
+					seenConcrete[ctKey] = true
+					cm := concreteTypeMethods{byName: make(map[string][]concreteMethodEntry, len(vt.AllMethodNames))}
+					addCM := func(mname, sym string) {
+						sig, ok := methodSigBySym[sym]
+						if !ok || mname == "" || sym == "" {
+							return
+						}
+						// vt.AllMethodNames uses canonicalMethodKey format:
+						// "Name(params)(results)" or "pkg/path.name(params)(results)".
+						matchName := mname
+						if idx := strings.IndexByte(matchName, '('); idx >= 0 {
+							matchName = matchName[:idx]
+						}
+						matchName = strings.ReplaceAll(matchName, "\x1f", ".")
+						entries := cm.byName[matchName]
+						for ei := range entries {
+							if entries[ei].sig == sig {
+								entries[ei].syms = append(entries[ei].syms, sym)
+								cm.byName[matchName] = entries
+								return
+							}
+						}
+						cm.byName[matchName] = append(entries, concreteMethodEntry{sig: sig, syms: []string{sym}})
+					}
+					for ai := 0; ai < len(vt.AllMethodNames) && ai < len(vt.AllMethodSyms); ai++ {
+						mname := pkg.Str(vt.AllMethodNames[ai])
+						addCM(mname, pkg.Str(vt.AllMethodSyms[ai]))
+						if ai < len(vt.AllMethodDirectSyms) {
+							addCM(mname, pkg.Str(vt.AllMethodDirectSyms[ai]))
+						}
+					}
+					if len(cm.byName) > 0 {
+						allConcreteTypes = append(allConcreteTypes, cm)
+					}
+				}
+			}
+		}
+	}
+
+	// Track all truly escaping address-taken functions/closures grouped by canonical signature.
+	closureTargets := make(map[string][]string)
+	closureTargetSeen := make(map[string]map[string]struct{})
+	addClosureTarget := func(sym string) {
+		sig, ok := closureSigBySym[sym]
+		if !ok || sym == "" {
+			return
+		}
+		s := closureTargetSeen[sig]
+		if s == nil {
+			s = make(map[string]struct{}, 4)
+			closureTargetSeen[sig] = s
+		}
+		if _, dup := s[sym]; dup {
+			return
+		}
+		s[sym] = struct{}{}
+		closureTargets[sig] = append(closureTargets[sig], sym)
+	}
+
+	var nodes []msNode
+	bySym := make(map[string]int, 4096)
+
+	exprTypes := func(exprs []hir.Expr) []hir.TypeID {
+		if len(exprs) == 0 {
+			return nil
+		}
+		out := make([]hir.TypeID, len(exprs))
+		for i := range exprs {
+			out[i] = exprs[i].Type
+		}
+		return out
+	}
+
+	// Scan all reachable function bodies (INCLUDING FlagIsInit!).
+	for _, p := range pkgPaths {
+		r := readers[p]
+		pkg := r.Pkg
+		suppressLoopPreempt := hir.SuppressLoopPreempt(pkg.Path)
+		var keepFuncs map[hir.FuncID]bool
+		if reachRep != nil {
+			keepFuncs = reachRep.ReachableFuncs[p]
+		}
+		for i := range pkg.Funcs {
+			fs := &pkg.Funcs[i]
+			if keepFuncs != nil && !keepFuncs[fs.ID] && (fs.Flags&hir.FlagIsInit) == 0 {
+				continue
+			}
+			sym := pkg.Str(fs.Sym)
+			if sym == "" {
+				continue
+			}
+			if (fs.Flags & hir.FlagHasBody) == 0 {
+				continue
+			}
+			if (fs.Flags & (hir.FlagGeneric | hir.FlagVariadicC)) != 0 {
+				continue
+			}
+			if fs.LinkNamespace != directive.LinkGo || fs.BuiltinOp != directive.BuiltinNone {
+				continue
+			}
+			body, err := r.DecodeBody(fs.ID)
+			if err != nil || body == nil {
+				continue
+			}
+			if _, dup := bySym[sym]; dup {
+				continue
+			}
+			idx := len(nodes)
+			bySym[sym] = idx
+			nodes = append(nodes, msNode{sym: sym})
+			nd := &nodes[idx]
+			if coro.IsLeafSuspendSym(sym) || (fs.Flags&hir.FlagMaySuspend) != 0 {
+				markReason(nd, "self-leaf")
+			}
+			fnSuppressPreempt := suppressLoopPreempt || (fs.Flags&hir.FlagNoSplit) != 0
+
+			// Pre-scan for constant-local closure bindings (`q := strconv.Quote; q(x)`)
+			// so calling a single-assigned local function variable resolves directly
+			// to its target symbol instead of polluting closure signatures (like `func(string) string`
+			// contaminating `net/netip.parseAddrError.Error` -> `error.Error()`!).
+			constLocalSym := make(map[int32]string)
+			dirtyLocal := make(map[int32]bool)
+			localValEscapes := make(map[int32]bool)
+			for li, lv := range body.Locals {
+				if lv.IsParam {
+					dirtyLocal[int32(li)] = true
+				}
+			}
+			var prescanExpr func(e *hir.Expr, inCalleePos bool)
+			var prescanStmts func(stmts []hir.Stmt)
+			prescanExpr = func(e *hir.Expr, inCalleePos bool) {
+				if e == nil || e.Kind == hir.ExprInvalid {
+					return
+				}
+				switch e.Kind {
+				case hir.ExprLocal:
+					if !inCalleePos {
+						localValEscapes[e.LocalIdx] = true
+					}
+					return
+				case hir.ExprAddr:
+					if len(e.Args) >= 1 && e.Args[0].Kind == hir.ExprLocal {
+						dirtyLocal[e.Args[0].LocalIdx] = true
+						localValEscapes[e.Args[0].LocalIdx] = true
+					}
+				case hir.ExprCallClosure:
+					if len(e.Args) >= 1 {
+						prescanExpr(&e.Args[0], true)
+						for j := 1; j < len(e.Args); j++ {
+							prescanExpr(&e.Args[j], false)
+						}
+						return
+					}
+				}
+				for j := range e.Args {
+					prescanExpr(&e.Args[j], false)
+				}
+			}
+			prescanStmts = func(stmts []hir.Stmt) {
+				for j := range stmts {
+					st := &stmts[j]
+					switch st.Kind {
+					case hir.StmtAssign:
+						if st.Expr.Kind == hir.ExprClosure && int(st.Expr.FuncRef) < len(pkg.Funcs) {
+							csym := pkg.Str(pkg.Funcs[st.Expr.FuncRef].Sym)
+							if csym == "" {
+								dirtyLocal[st.LocalIdx] = true
+							} else if prev, ok := constLocalSym[st.LocalIdx]; ok && prev != csym {
+								dirtyLocal[st.LocalIdx] = true
+							} else {
+								constLocalSym[st.LocalIdx] = csym
+							}
+						} else {
+							dirtyLocal[st.LocalIdx] = true
+						}
+						prescanExpr(&st.Expr, false)
+					case hir.StmtReallocLocal:
+						dirtyLocal[st.LocalIdx] = true
+						prescanExpr(&st.Expr, false)
+					case hir.StmtDefer:
+						prescanExpr(&st.Cond, false)
+						prescanExpr(&st.Expr, true)
+					case hir.StmtAssignAddr, hir.StmtChanSend, hir.StmtYield:
+						prescanExpr(&st.Target, false)
+						prescanExpr(&st.Expr, false)
+					case hir.StmtReturn, hir.StmtExpr, hir.StmtGo:
+						prescanExpr(&st.Expr, false)
+					case hir.StmtIf:
+						prescanExpr(&st.Cond, false)
+						prescanStmts(st.Body)
+						prescanStmts(st.ElseBody)
+					case hir.StmtFor:
+						prescanExpr(&st.Cond, false)
+						prescanStmts(st.Body)
+						prescanStmts(st.Post)
+					case hir.StmtLabel:
+						prescanStmts(st.Body)
+					}
+				}
+			}
+			prescanStmts(body.Stmts)
+			for li := range dirtyLocal {
+				delete(constLocalSym, li)
+			}
+
+			var visitExpr func(e *hir.Expr)
+			var visitStmts func(stmts []hir.Stmt)
+			visitExpr = func(e *hir.Expr) {
+				if e == nil || e.Kind == hir.ExprInvalid {
+					return
+				}
+				switch e.Kind {
+				case hir.ExprChanRecv, hir.ExprChanRecvOk:
+					markReason(nd, "chan-recv")
+				case hir.ExprCall:
+					if int(e.FuncRef) < len(pkg.Funcs) {
+						cfs := &pkg.Funcs[e.FuncRef]
+						csym := pkg.Str(cfs.Sym)
+						lsym := pkg.Str(cfs.LinkSymbol)
+						if coro.IsLeafSuspendSym(csym) || coro.IsLeafSuspendSym(lsym) {
+							markReason(nd, "leaf:"+csym)
+						} else if csym != "" && !coro.IsNeverSuspendSym(csym) {
+							nd.directCalls = append(nd.directCalls, csym)
+						}
+					}
+				case hir.ExprExtCall:
+					csym := pkg.Str(e.ExtSym)
+					if csym != "" {
+						if coro.IsLeafSuspendSym(csym) {
+							markReason(nd, "leaf:"+csym)
+						} else if !coro.IsNeverSuspendSym(csym) {
+							nd.directCalls = append(nd.directCalls, csym)
+						}
+					}
+				case hir.ExprForeignCall:
+					if e.ExtSym != 0 {
+						csym := pkg.Str(e.ExtSym)
+						if coro.IsLeafSuspendSym(csym) {
+							markReason(nd, "leaf:"+csym)
+						}
+					} else if int(e.FuncRef) < len(pkg.Funcs) {
+						cfs := &pkg.Funcs[e.FuncRef]
+						csym := pkg.Str(cfs.Sym)
+						lsym := pkg.Str(cfs.LinkSymbol)
+						if coro.IsLeafSuspendSym(csym) || coro.IsLeafSuspendSym(lsym) {
+							markReason(nd, "leaf:"+lsym)
+						}
+					}
+				case hir.ExprClosure:
+					if int(e.FuncRef) < len(pkg.Funcs) {
+						csym := pkg.Str(pkg.Funcs[e.FuncRef].Sym)
+						if csym != "" {
+							addClosureTarget(csym)
+						}
+					}
+				case hir.ExprIfaceCall:
+					mname := pkg.Str(e.StrVal)
+					if mname != "" && len(e.Args) >= 1 {
+						recordIfaceType(pkg, e.Args[0].Type)
+						key := coro.CanonicalIfaceMethodKey(pkg, e.Args[0].Type, mname, int(e.FieldIdx), exprTypes(e.Args[1:]), e.Type)
+						nd.ifaceKeys = append(nd.ifaceKeys, key)
+					}
+				case hir.ExprTypeAssert, hir.ExprConvert:
+					recordIfaceType(pkg, e.Type)
+				case hir.ExprCallClosure:
+					if len(e.Args) >= 1 {
+						// Direct closure literal call: resolve target precisely without
+						// escaping the closure into closureTargets!
+						if e.Args[0].Kind == hir.ExprClosure && int(e.Args[0].FuncRef) < len(pkg.Funcs) {
+							cfs := &pkg.Funcs[e.Args[0].FuncRef]
+							csym := pkg.Str(cfs.Sym)
+							lsym := pkg.Str(cfs.LinkSymbol)
+							if coro.IsLeafSuspendSym(csym) || coro.IsLeafSuspendSym(lsym) {
+								markReason(nd, "leaf:"+csym)
+							} else if csym != "" && !coro.IsNeverSuspendSym(csym) {
+								nd.directCalls = append(nd.directCalls, csym)
+							}
+							for j := range e.Args[0].Args {
+								visitExpr(&e.Args[0].Args[j])
+							}
+							for j := 1; j < len(e.Args); j++ {
+								visitExpr(&e.Args[j])
+							}
+							return
+						}
+						if e.Args[0].Kind == hir.ExprLocal {
+							if csym, ok := constLocalSym[e.Args[0].LocalIdx]; ok {
+								if coro.IsLeafSuspendSym(csym) {
+									markReason(nd, "leaf:"+csym)
+								} else if !coro.IsNeverSuspendSym(csym) {
+									nd.directCalls = append(nd.directCalls, csym)
+								}
+								for j := 1; j < len(e.Args); j++ {
+									visitExpr(&e.Args[j])
+								}
+								return
+							}
+						}
+						key := coro.CanonicalSigTypeKey(pkg, e.Args[0].Type, exprTypes(e.Args[1:]), e.Type)
+						nd.closureKeys = append(nd.closureKeys, key)
+					}
+				}
+				for j := range e.Args {
+					visitExpr(&e.Args[j])
+				}
+			}
+			visitStmts = func(stmts []hir.Stmt) {
+				for j := range stmts {
+					st := &stmts[j]
+					switch st.Kind {
+					case hir.StmtChanSend, hir.StmtYield:
+						markReason(nd, "chan-send/yield")
+						visitExpr(&st.Target)
+						visitExpr(&st.Expr)
+					case hir.StmtFor:
+						// Only syntactically infinite loops or atomic spin-wait loops force
+						// a function to become MaySuspend on their own (matching mir/builder.go).
+						if !fnSuppressPreempt && hir.NeedsLoopPreempt(pkg, st) {
+							markReason(nd, "loop-preempt")
+						}
+						visitExpr(&st.Cond)
+						visitStmts(st.Body)
+						visitStmts(st.Post)
+					case hir.StmtGo:
+						// Spawning a goroutine does NOT suspend the caller and does NOT escape
+						// the spawned closure into closureTargets; visit only arg/capture exprs.
+						if st.Expr.Kind == hir.ExprCallClosure && len(st.Expr.Args) > 0 && st.Expr.Args[0].Kind == hir.ExprClosure {
+							for k := range st.Expr.Args[0].Args {
+								visitExpr(&st.Expr.Args[0].Args[k])
+							}
+							for k := 1; k < len(st.Expr.Args); k++ {
+								visitExpr(&st.Expr.Args[k])
+							}
+						} else {
+							for k := range st.Expr.Args {
+								visitExpr(&st.Expr.Args[k])
+							}
+						}
+					case hir.StmtDefer:
+						visitExpr(&st.Cond)
+						if st.Expr.Kind == hir.ExprClosure && int(st.Expr.FuncRef) < len(pkg.Funcs) {
+							// Resolve deferred thunk directly so suspending defers mark the
+							// enclosing function MaySuspend without polluting 0/0 closureTargets!
+							cfs := &pkg.Funcs[st.Expr.FuncRef]
+							csym := pkg.Str(cfs.Sym)
+							lsym := pkg.Str(cfs.LinkSymbol)
+							if coro.IsLeafSuspendSym(csym) || coro.IsLeafSuspendSym(lsym) {
+								markReason(nd, "defer-leaf:"+csym)
+							} else if csym != "" && !coro.IsNeverSuspendSym(csym) {
+								nd.directCalls = append(nd.directCalls, csym)
+							}
+							for k := range st.Expr.Args {
+								visitExpr(&st.Expr.Args[k])
+							}
+						} else if st.Expr.Kind == hir.ExprLocal {
+							if csym, ok := constLocalSym[st.Expr.LocalIdx]; ok {
+								if coro.IsLeafSuspendSym(csym) {
+									markReason(nd, "defer-leaf:"+csym)
+								} else if !coro.IsNeverSuspendSym(csym) {
+									nd.directCalls = append(nd.directCalls, csym)
+								}
+							} else {
+								visitExpr(&st.Expr)
+								nd.closureKeys = append(nd.closureKeys, coro.CanonicalSigTypeKey(pkg, st.Expr.Type, nil, 0))
+							}
+						} else {
+							visitExpr(&st.Expr)
+							nd.closureKeys = append(nd.closureKeys, coro.CanonicalSigTypeKey(pkg, st.Expr.Type, nil, 0))
+						}
+					case hir.StmtAssign:
+						if _, ok := constLocalSym[st.LocalIdx]; ok && !localValEscapes[st.LocalIdx] && st.Expr.Kind == hir.ExprClosure {
+							for k := range st.Expr.Args {
+								visitExpr(&st.Expr.Args[k])
+							}
+						} else {
+							visitExpr(&st.Expr)
+						}
+					case hir.StmtReturn, hir.StmtExpr, hir.StmtReallocLocal:
+						visitExpr(&st.Expr)
+					case hir.StmtAssignAddr:
+						visitExpr(&st.Target)
+						visitExpr(&st.Expr)
+					case hir.StmtIf:
+						visitExpr(&st.Cond)
+						visitStmts(st.Body)
+						visitStmts(st.ElseBody)
+					case hir.StmtLabel:
+						visitStmts(st.Body)
+					}
+				}
+			}
+			visitStmts(body.Stmts)
+		}
+	}
+
+	// Match every reachable boxed concrete type against every used non-empty
+	// interface (supporting dynamic `any.(I)` type assertions & iface conversions)
+	// ONLY when the concrete type satisfies ALL methods of interface I!
+	for _, ispec := range usedIfaces {
+		for _, cm := range allConcreteTypes {
+			satisfies := true
+			for _, req := range ispec.methods {
+				entries := cm.byName[req.matchName]
+				found := false
+				for _, en := range entries {
+					if en.sig == req.sig {
+						found = true
+						break
+					}
+				}
+				if !found {
+					satisfies = false
+					break
+				}
+			}
+			if !satisfies {
+				continue
+			}
+			for _, req := range ispec.methods {
+				key := ispec.key + "::" + req.bare
+				for _, en := range cm.byName[req.matchName] {
+					if en.sig == req.sig {
+						for _, msym := range en.syms {
+							addIfaceTarget(key, msym)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Seed ext.Funcs with known leaf symbols & directly suspending nodes.
+	for i := range nodes {
+		if nodes[i].maySusp {
+			ext.Funcs[nodes[i].sym] = true
+		}
+	}
+
+	// Bottom-up fixpoint across direct calls, closed-world interface methods, and closures!
+	ifaceReason := make(map[string]string)
+	closureReason := make(map[string]string)
+	for changed := true; changed; {
+		changed = false
+		// 1. Propagate from concrete methods -> interface method signatures.
+		for key, syms := range ifaceTargets {
+			if ext.IfaceMethods[key] {
+				continue
+			}
+			for _, msym := range syms {
+				if ext.Funcs[msym] || coro.IsLeafSuspendSym(msym) {
+					ext.IfaceMethods[key] = true
+					if debugMS {
+						ifaceReason[key] = msym
+					}
+					changed = true
+					break
+				}
+			}
+		}
+		// 2. Propagate from address-taken closures -> closure signatures.
+		for sig, syms := range closureTargets {
+			if ext.ClosureSigs[sig] {
+				continue
+			}
+			for _, csym := range syms {
+				if ext.Funcs[csym] || coro.IsLeafSuspendSym(csym) {
+					ext.ClosureSigs[sig] = true
+					if debugMS {
+						closureReason[sig] = csym
+					}
+					changed = true
+					break
+				}
+			}
+		}
+		// 3. Propagate into callers.
+		for i := range nodes {
+			nd := &nodes[i]
+			if nd.maySusp {
+				continue
+			}
+			hit := false
+			why := ""
+			for _, csym := range nd.directCalls {
+				if ext.Funcs[csym] || coro.IsLeafSuspendSym(csym) {
+					hit = true
+					why = "call:" + csym
+					break
+				}
+			}
+			if !hit {
+				for _, ik := range nd.ifaceKeys {
+					if ext.IfaceMethods[ik] {
+						hit = true
+						why = "iface:" + ik + "<-" + ifaceReason[ik]
+						break
+					}
+				}
+			}
+			if !hit {
+				for _, ck := range nd.closureKeys {
+					if ext.ClosureSigs[ck] {
+						hit = true
+						why = "closure:" + ck + "<-" + closureReason[ck]
+						break
+					}
+				}
+			}
+			if hit {
+				markReason(nd, why)
+				ext.Funcs[nd.sym] = true
+				changed = true
+			}
+		}
+	}
+	// Populate exact closed-world set of regular Go functions guaranteed to define
+	// `sym + "$coro"` so cross-package MaySuspend -> MaySuspend direct calls bypass
+	// wrapper F and avoid TLS `get_susp` checks on the synchronous fast path.
+	for _, p := range pkgPaths {
+		pkg := readers[p].Pkg
+		var keepFuncs map[hir.FuncID]bool
+		if reachRep != nil {
+			keepFuncs = reachRep.ReachableFuncs[p]
+		}
+		for i := range pkg.Funcs {
+			fs := &pkg.Funcs[i]
+			if keepFuncs != nil && !keepFuncs[fs.ID] {
+				continue
+			}
+			if (fs.Flags&hir.FlagHasBody) == 0 ||
+				(fs.Flags&(hir.FlagIsInit|hir.FlagGeneric|hir.FlagVariadicC)) != 0 ||
+				fs.LinkNamespace != directive.LinkGo ||
+				fs.BuiltinOp != directive.BuiltinNone ||
+				fs.LinkSymbol != 0 {
+				continue
+			}
+			sym := pkg.Str(fs.Sym)
+			if sym == "" || !ext.Funcs[sym] || strings.Contains(sym, "$") ||
+				coro.IsLeafSuspendSym(sym) || coro.IsNeverSuspendSym(sym) ||
+				strings.HasPrefix(sym, "runtime.") || strings.HasPrefix(sym, "internal/runtime/") ||
+				strings.HasPrefix(sym, "__llgo2_") {
+				continue
+			}
+			if len(fs.ParamNames) > 0 && pkg.Str(fs.ParamNames[0]) == ".env" {
+				continue
+			}
+			ext.DirectCoroSyms[sym] = true
+		}
+	}
+
+	if debugMS {
+		fmt.Fprintf(os.Stderr, "[MAYSUSPEND] funcs=%d ifaces=%d closures=%d\n", len(ext.Funcs), len(ext.IfaceMethods), len(ext.ClosureSigs))
+		for k, src := range ifaceReason {
+			fmt.Fprintf(os.Stderr, "  IFACE %s <- %s\n", k, src)
+		}
+		for k, src := range closureReason {
+			fmt.Fprintf(os.Stderr, "  CLOSURE %s <- %s\n", k, src)
+		}
+		for i := range nodes {
+			if nodes[i].maySusp && (nodes[i].reason == "self-leaf" || nodes[i].reason == "loop-preempt" ||
+				nodes[i].reason == "chan-recv" || nodes[i].reason == "chan-send/yield" ||
+				len(nodes[i].reason) > 5 && nodes[i].reason[:5] == "leaf:") {
+				fmt.Fprintf(os.Stderr, "  ROOT %s [%s]\n", nodes[i].sym, nodes[i].reason)
+			}
+		}
+	}
+
+	// Compute deterministic short fingerprint for object cache invalidation
+	// (automatically invalidated whenever the compiler binary changes via compilerBinarySalt).
+	h := sha256.New()
+	fmt.Fprintf(h, "ms_coro:%s:", compilerBinarySalt())
+	writeSorted := func(tag string, m map[string]bool) {
+		keys := make([]string, 0, len(m))
+		for k, v := range m {
+			if v {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		fmt.Fprintf(h, "%s=%d:", tag, len(keys))
+		for _, k := range keys {
+			fmt.Fprintf(h, "%s,", k)
+		}
+	}
+	writeSorted("f", ext.Funcs)
+	writeSorted("i", ext.IfaceMethods)
+	writeSorted("c", ext.ClosureSigs)
+
+	return &maySuspendIndex{
+		ext:         ext,
+		fingerprint: hex.EncodeToString(h.Sum(nil))[:10],
+	}
+}

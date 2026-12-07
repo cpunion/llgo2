@@ -346,30 +346,32 @@ static inline void llgo2_fast_unlock(llgo2_fast_mutex* m) {
 #define LLGO2_WAIT_SLEEP      5u
 #define LLGO2_WAIT_RUNNABLE   6u
 
-#if LLGO2_HAS_PTHREAD && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
-#define LLGO2_HAS_STACKFUL 1
+#define LLGO2_WAIT_NETPOLL    7u
+
+#if LLGO2_HAS_PTHREAD
+#define LLGO2_HAS_GMP 1
 #else
-#define LLGO2_HAS_STACKFUL 0
+#define LLGO2_HAS_GMP 0
 #endif
 
-// Callee-saved CPU context for Native M:N stackful goroutines (~10 ns context switch).
-#if defined(__aarch64__) || defined(__arm64__)
-typedef struct __attribute__((aligned(16))) llgo2_g_ctx {
-    uint64_t x19, x20, x21, x22, x23, x24, x25, x26, x27, x28; // 0..72
-    uint64_t fp, lr;                                          // 80, 88
-    uint64_t sp;                                              // 96
-    uint64_t _pad;                                            // 104
-    uint64_t d8, d9, d10, d11, d12, d13, d14, d15;            // 112..168
-} llgo2_g_ctx;
-#elif defined(__x86_64__)
-typedef struct __attribute__((aligned(16))) llgo2_g_ctx {
-    uint64_t rbx, rbp, r12, r13, r14, r15; // 0..40
-    uint64_t rsp, rip;                     // 48, 56
-} llgo2_g_ctx;
-#else
-typedef struct llgo2_g_ctx {
-    uintptr_t sp;
-} llgo2_g_ctx;
+// Uniform 24-byte header at offset 0 of EVERY materialized stackless coroutine
+// heap frame (matches mir/coro/stackless_native.go).
+// GC ptrdata covers offset 0 (child ptr, bit 0 = 1); resume_fn/state/flags are non-GC.
+typedef int32_t (*llgo2_coro_resume_fn)(void* frame, void* ret_out);
+typedef int32_t (*llgo2_coro_entry_fn)(void* arg);
+
+typedef struct llgo2_coro_frame_hdr {
+    struct llgo2_coro_frame_hdr* child;     // +0  GC-traced child frame ptr
+    llgo2_coro_resume_fn         resume_fn; // +8  static resume code ptr
+    int32_t                      state;     // +16 resume state id
+    uint32_t                     flags;     // +20 reserved
+} llgo2_coro_frame_hdr;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && UINTPTR_MAX > 0xFFFFFFFFu
+_Static_assert(sizeof(llgo2_coro_frame_hdr) == 24, "llgo2_coro_frame_hdr ABI size");
+_Static_assert(offsetof(llgo2_coro_frame_hdr, child) == 0, "hdr.child ABI offset");
+_Static_assert(offsetof(llgo2_coro_frame_hdr, resume_fn) == 8, "hdr.resume_fn ABI offset");
+_Static_assert(offsetof(llgo2_coro_frame_hdr, state) == 16, "hdr.state ABI offset");
 #endif
 
 #define LLGO2_G_IDLE      0u
@@ -377,7 +379,8 @@ typedef struct llgo2_g_ctx {
 #define LLGO2_G_RUNNING   2u
 #define LLGO2_G_PARKING   3u
 #define LLGO2_G_WAITING   4u
-#define LLGO2_G_DEAD      5u
+#define LLGO2_G_WOKEN     5u
+#define LLGO2_G_DEAD      6u
 
 #define LLGO2_MAX_P       64
 #define LLGO2_P_RUNQ_CAP  256
@@ -388,6 +391,7 @@ typedef struct llgo2_g_ctx {
 
 struct llgo2_coro;
 struct llgo2_p;
+struct llgo2_m_state;
 
 typedef struct __attribute__((aligned(64))) llgo2_p {
     int32_t                     id;
@@ -398,8 +402,6 @@ typedef struct __attribute__((aligned(64))) llgo2_p {
     uint32_t                    sched_tick;
     uint32_t                    direct_handoffs;
     uint64_t                    rng_state;
-    void*                       stack_free;
-    int32_t                     stack_free_n;
     struct llgo2_coro*          runq[LLGO2_P_RUNQ_CAP];
 } llgo2_p;
 
@@ -428,25 +430,46 @@ typedef struct llgo2_gc_frame_1 {
     void*          slot0;
 } llgo2_gc_frame_1;
 
+// Unified per-M TLS state: ONE TLS lookup caches GC shadow stack, stackless
+// coroutine unwind chain (susp_frame), cur_coro, cur_m, gc_mcache, and eh_catch_top!
+// Because Stage 3B stackless frames NEVER migrate OS threads mid-activation,
+// `&__llgo2_tls` is invariant across every function call!
+typedef struct llgo2_tls_state {
+    llgo2_gc_frame*        gc_frame;            // +0
+    llgo2_coro_frame_hdr*  susp_frame;          // +8
+    struct llgo2_coro*     cur_coro;            // +16
+    struct llgo2_m_state*  cur_m;               // +24
+    void*                  gc_mcache;           // +32
+    void*                  eh_catch_top;        // +40
+    int32_t                no_suspend_depth;    // +48 Guard 1: >0 -> park on M (detach P) instead of stackless suspend
+    int32_t                no_suspend_expected; // +52 Guard 1: >0 inside known boundaries (reflect/EH/export)
+} llgo2_tls_state;
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && UINTPTR_MAX > 0xFFFFFFFFu
 _Static_assert(sizeof(llgo2_gc_frame) == 16, "llgo2_gc_frame ABI size");
 _Static_assert(sizeof(llgo2_gc_range_root) == 24, "llgo2_gc_range_root ABI size");
 _Static_assert(offsetof(llgo2_gc_frame_1, slot0) == 16, "llgo2_gc_frame_1.slot0 ABI offset");
+_Static_assert(offsetof(llgo2_tls_state, gc_frame) == 0, "tls.gc_frame ABI offset");
+_Static_assert(offsetof(llgo2_tls_state, susp_frame) == 8, "tls.susp_frame ABI offset");
+_Static_assert(offsetof(llgo2_tls_state, cur_coro) == 16, "tls.cur_coro ABI offset");
+_Static_assert(offsetof(llgo2_tls_state, cur_m) == 24, "tls.cur_m ABI offset");
+_Static_assert(offsetof(llgo2_tls_state, gc_mcache) == 32, "tls.gc_mcache ABI offset");
 #endif
 
-extern LLGO2_TLS llgo2_gc_frame* __llgo2_tls_gc_frame;
+extern LLGO2_TLS llgo2_tls_state __llgo2_tls;
+#define __llgo2_tls_gc_frame (__llgo2_tls.gc_frame)
 
 #define LLGO2_GC_ROOT1(p)                                               \
     llgo2_gc_frame_1 _llgo2_gc_r1;                                      \
-    _llgo2_gc_r1.hdr.prev = __llgo2_tls_gc_frame;                       \
+    _llgo2_gc_r1.hdr.prev = __llgo2_tls.gc_frame;                       \
     _llgo2_gc_r1.hdr.nslots = 1u;                                       \
     _llgo2_gc_r1.hdr.nranges = 0u;                                      \
     _llgo2_gc_r1.slot0 = (void*)(p);                                    \
-    __llgo2_tls_gc_frame = &_llgo2_gc_r1.hdr
+    __llgo2_tls.gc_frame = &_llgo2_gc_r1.hdr
 
 #define LLGO2_GC_UNROOT1()                                              \
     do {                                                                \
-        __llgo2_tls_gc_frame = _llgo2_gc_r1.hdr.prev;                   \
+        __llgo2_tls.gc_frame = _llgo2_gc_r1.hdr.prev;                   \
     } while (0)
 
 #define LLGO2_DETACH_SYSMON 1u
@@ -458,8 +481,8 @@ typedef struct __attribute__((aligned(64))) llgo2_m_state {
     _Atomic uint32_t   detached;
     uint8_t            in_syscall_p;
     _Atomic uint32_t   in_use;
-    _Atomic uint32_t   in_switch;
     _Atomic uint32_t   gc_idle;
+    llgo2_tls_state*   tls_state;
     llgo2_gc_frame**   gc_frame_slot;
     void**             eh_catch_slot;
     uintptr_t          gc_stack_hi;
@@ -470,18 +493,6 @@ typedef struct __attribute__((aligned(64))) llgo2_m_state {
     _Atomic int32_t              busy_depth;
     _Atomic(struct llgo2_p*)     cur_p;
     struct llgo2_p*              old_p;
-    struct llgo2_coro*           g0;
-    uintptr_t                    g0_stack_base;
-    uintptr_t                    g0_stack_hi;
-    size_t                       g0_stack_sz;
-#define LLGO2_SELECT_MAX_CASES 16
-    llgo2_fast_mutex*            park_unlock_mu;
-    llgo2_fast_mutex*            park_unlock_mus[LLGO2_SELECT_MAX_CASES];
-    uint8_t                      park_unlock_n;
-    struct llgo2_chan*           park_wake_sel_ch;
-    struct llgo2_coro*           parked_g;
-    struct llgo2_coro*           requeue_g;
-    struct llgo2_coro*           dead_g;
     int32_t                      pin_depth;
     int32_t                      pin_pid;
     uint8_t                      pin_locked;
@@ -573,46 +584,61 @@ typedef struct llgo2_sudog {
     uint8_t                   is_closed_wake;
 } llgo2_sudog;
 
+typedef struct llgo2_sema_waiter {
+    struct llgo2_sema_waiter* next;
+    struct llgo2_sema_waiter* prev;
+    uint32_t*                 addr;
+    struct llgo2_coro*        coro;      // Non-NULL when parked via M:N stackless park!
+    _Atomic uint32_t          wake_word; // 2 = parked, 1 = waking, 3 = waker finished
+    uint8_t                   handed_off;
+} llgo2_sema_waiter;
+
+// Slim pure M:N stackless goroutine descriptor (~320 bytes, ZERO mmap stacks!).
 typedef struct llgo2_coro {
-    llgo2_g_ctx        ctx;
-    uintptr_t          stack_base;
-    uintptr_t          stack_lo;
-    uintptr_t          stack_hi;
-    size_t             stack_mmap_sz;
-    llgo2_resume_fn    resume;
-    void*              frame;
-    llgo2_gc_frame*    gc_frame;
-    void*              eh_catch_top;
-    struct llgo2_coro* next;
-    struct llgo2_coro* sync_prev;
-    void*              send_src;
-    void*              recv_dst;
-    bool*              recv_ok;
-    _Atomic uint32_t   wake_word;
-    _Atomic uint32_t   g_state;
-    uint8_t            is_stackful;
-    uint8_t            is_g0;
-    uint8_t            handoff_done;
-    uint8_t            done;
-    _Atomic uint8_t    running;
-    _Atomic uint8_t    pending_wake;
-    uint8_t            is_main;
-    uint8_t            is_sync_waiter;
-    uint8_t            select_n;
-    uint8_t            select_overflow;
-    uint8_t            panic_on_fault;
-    _Atomic uint8_t    wait_reason;
-    uintptr_t          wait_pc;
-    uint64_t           gid;
-    uint64_t           creator_gid;
-    uintptr_t          creator_pcs[3];
+    llgo2_coro_entry_fn   entry_fn;
+    void*                 arg_ptr;        // GC-traced initial arg before first suspend
+    llgo2_resume_fn       resume;         // legacy 1-arg resume (Wasm/compat)
+    void*                 frame;          // GC-traced top llgo2_coro_frame_hdr*
+    struct llgo2_coro*    next;
+    struct llgo2_coro*    sync_prev;
+    llgo2_coro_frame_hdr  leaf_frame;     // Inline 24B zero-alloc leaf frame!
+    void*                 leaf_arg0;      // GC-traced (ch / pd / sel_state / bubble)
+    void*                 leaf_heap_buf;  // GC-traced (channel elem > 32B)
+    void*                 cached_sel_state; // Reusable GC-traced llgo2_select_state* (0 alloc on repeated select!)
+    uint64_t              leaf_arg1;      // mode / elem_size / ticket / lifo
+    uint64_t              leaf_arg2;
+    uint64_t              leaf_buf[4];    // 32B inline channel handoff buffer!
+    llgo2_sudog           inline_sg;
+    llgo2_sema_waiter     leaf_sema;      // Inline semaphore waiter (zero alloc!)
+    struct llgo2_coro*    leaf_notify_next;
+    void*                 leaf_notify_lp;
+    uint32_t              leaf_notify_ticket;
+    _Atomic uint32_t      wake_word;
+    _Atomic uint32_t      g_state;
+    _Atomic uint32_t      m_park_futex;   // Guard 1: futex woken when park_on_m == 1
+    uint8_t               park_on_m;      // Guard 1: 1 while blocked in M-fallback (no_suspend_depth > 0)
+    uint8_t               handoff_done;
+    uint8_t               done;
+    uint8_t               leaf_ok;
+    uint8_t               leaf_has_ptr;
+    uint8_t               requeue_tail;
+    _Atomic uint8_t       running;
+    _Atomic uint8_t       pending_wake;
+    uint8_t               is_main;
+    uint8_t               is_sync_waiter;
+    uint8_t               select_n;
+    uint8_t               select_overflow;
+    uint8_t               panic_on_fault;
+    _Atomic uint8_t       wait_reason;
+    uint64_t              gid;
+    uint64_t              creator_gid;
+    uintptr_t             creator_pcs[3];
     llgo2_synctest_bubble* bubble;
-    _Atomic uint8_t    durably_blocked;
-    llgo2_fast_mutex   select_park_mu;
-    _Atomic uint32_t   select_done;
-    _Atomic uint32_t   select_in_flight;
-    llgo2_sudog        inline_sg;
-    llgo2_select_node  select_nodes[LLGO2_SELECT_MAX_WATCH];
+    _Atomic uint8_t       durably_blocked;
+    llgo2_fast_mutex      select_park_mu;
+    _Atomic uint32_t      select_done;
+    _Atomic uint32_t      select_in_flight;
+    llgo2_select_node*    select_nodes;   // Lazily allocated ONLY if legacy select used!
 } llgo2_coro;
 
 // ptrdata-prefix layout: buf, handoff_buf, sel_shards & recvq_shards are the ONLY
@@ -744,8 +770,10 @@ LLGO2_RT_EXT uint8_t      g_sigpipe_inherited_ign;
 LLGO2_RT_EXT llgo2_p          g_ps[LLGO2_MAX_P];
 LLGO2_RT_EXT llgo2_coro       g_main_coro;
 LLGO2_RT_EXT _Atomic uint32_t g_gmp_active;
-LLGO2_RT_EXT _Atomic uint32_t g_gc_stw_active;
+extern _Atomic uint32_t __llgo2_gc_stw_active;
+#define g_gc_stw_active __llgo2_gc_stw_active
 LLGO2_RT_EXT void llgo2_gc_wait_stw_done(void);
+void __llgo2_gc_safepoint(void);
 LLGO2_RT_EXT _Atomic int32_t  g_idle_p_count;
 LLGO2_RT_EXT _Atomic int32_t  g_spinning_m_count;
 LLGO2_RT_EXT _Atomic uint32_t g_m_park_futex;
@@ -856,7 +884,8 @@ static inline llgo2_m_state* llgo2_m_state_claim(void) {
             atomic_store_explicit(&__llgo2_m_states[i].wait_reason, LLGO2_WAIT_RUNNING, memory_order_relaxed);
             atomic_store_explicit(&__llgo2_m_states[i].gc_idle, 0u, memory_order_relaxed);
             atomic_store_explicit(&__llgo2_m_states[i].busy_depth, 0, memory_order_relaxed);
-            __llgo2_m_states[i].gc_frame_slot = &__llgo2_tls_gc_frame;
+            __llgo2_m_states[i].tls_state = &__llgo2_tls;
+            __llgo2_m_states[i].gc_frame_slot = &__llgo2_tls.gc_frame;
 #if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
             __llgo2_m_states[i].eh_catch_slot = (void**)&tls_eh_catch_top;
 #else
@@ -873,6 +902,7 @@ static inline llgo2_m_state* llgo2_m_state_claim(void) {
                     &g_m_states_hi, &hi, i + 1, memory_order_release, memory_order_relaxed)) {}
             llgo2_m_states_unlock();
             __llgo2_tls_m_state = &__llgo2_m_states[i];
+            __llgo2_tls.cur_m = &__llgo2_m_states[i];
             if (__builtin_expect(atomic_load_explicit(&g_gc_stw_active, memory_order_acquire) != 0u, 0)) {
                 llgo2_gc_wait_stw_done();
             }
@@ -881,6 +911,7 @@ static inline llgo2_m_state* llgo2_m_state_claim(void) {
     }
     llgo2_m_states_unlock();
     __llgo2_tls_m_state = &__llgo2_m_states[0];
+    __llgo2_tls.cur_m = &__llgo2_m_states[0];
     return &__llgo2_m_states[0];
 }
 
@@ -894,6 +925,7 @@ static inline void llgo2_m_state_release(llgo2_m_state* m) {
     atomic_store_explicit(&m->wait_reason, LLGO2_WAIT_RUNNING, memory_order_relaxed);
     atomic_store_explicit(&m->gc_idle, 0u, memory_order_relaxed);
     atomic_store_explicit(&m->busy_depth, 0, memory_order_relaxed);
+    m->tls_state = NULL;
     m->gc_frame_slot = NULL;
     m->eh_catch_slot = NULL;
     uint32_t prev_det = atomic_exchange_explicit(&m->detached, 0u, memory_order_acq_rel);
@@ -943,20 +975,41 @@ void  __llgo2_gc_collect(void);
 #define LLGO2_GC_CC __attribute__((noinline))
 #endif
 
-LLGO2_GC_CC void  __llgo2_gc_push(llgo2_gc_frame* f);
-LLGO2_GC_CC void  __llgo2_gc_push1(llgo2_gc_frame* f);
-LLGO2_GC_CC void  __llgo2_gc_push2(llgo2_gc_frame* f);
-LLGO2_GC_CC void  __llgo2_gc_push3(llgo2_gc_frame* f);
-LLGO2_GC_CC void  __llgo2_gc_push4(llgo2_gc_frame* f);
-LLGO2_GC_CC void  __llgo2_gc_push_r1(llgo2_gc_frame* f, uint64_t k_pd, void* base, uint64_t bm);
-LLGO2_GC_CC void  __llgo2_gc_push_kr(llgo2_gc_frame* f, uint64_t kr);
-LLGO2_GC_CC void  __llgo2_gc_push_nz(llgo2_gc_frame* f, uint64_t kr);
-LLGO2_GC_CC void  __llgo2_gc_push_nz_r1(llgo2_gc_frame* f, uint64_t k_pd, void* base, uint64_t bm);
+LLGO2_GC_CC llgo2_tls_state* __llgo2_tls_ptr(void);
+LLGO2_GC_CC llgo2_gc_frame** __llgo2_gc_push(llgo2_gc_frame* f);
+LLGO2_GC_CC llgo2_gc_frame** __llgo2_gc_push1(llgo2_gc_frame* f);
+LLGO2_GC_CC llgo2_gc_frame** __llgo2_gc_push2(llgo2_gc_frame* f);
+LLGO2_GC_CC llgo2_gc_frame** __llgo2_gc_push3(llgo2_gc_frame* f);
+LLGO2_GC_CC llgo2_gc_frame** __llgo2_gc_push4(llgo2_gc_frame* f);
+LLGO2_GC_CC llgo2_gc_frame** __llgo2_gc_push_r1(llgo2_gc_frame* f, uint64_t k_pd, void* base, uint64_t bm);
+LLGO2_GC_CC llgo2_gc_frame** __llgo2_gc_push_kr(llgo2_gc_frame* f, uint64_t kr);
+LLGO2_GC_CC llgo2_gc_frame** __llgo2_gc_push_nz(llgo2_gc_frame* f, uint64_t kr);
+LLGO2_GC_CC llgo2_gc_frame** __llgo2_gc_push_nz_r1(llgo2_gc_frame* f, uint64_t k_pd, void* base, uint64_t bm);
 LLGO2_GC_CC void  __llgo2_gc_pop(llgo2_gc_frame* f);
 LLGO2_GC_CC llgo2_gc_frame* __llgo2_gc_top(void);
 LLGO2_GC_CC void  __llgo2_gc_set_top(llgo2_gc_frame* f);
 void  __llgo2_yield(void);
 void  __llgo2_g_spawn(void* entry_fn, void* arg_ptr);
+void  __llgo2_run_init_susp(void);
+void  __llgo2_coro_init_hdr(void* frame, void* resume_fn);
+void  __llgo2_coro_scrub(void* frame, int64_t ptrdata);
+void  __llgo2_coro_set_susp_wb(void* frame, int64_t ptrdata);
+void  __llgo2_coro_save_frame(void* frame, const void* local_frame, int64_t nbytes, int64_t ptrdata);
+void  __llgo2_coro_copy_payload(void* dst, const void* src, int64_t nbytes);
+void  __llgo2_coro_nosuspend_enter(void);
+void  __llgo2_coro_nosuspend_exit(void);
+LLGO2_RT_EXT void llgo2_coro_park_on_m_fallback(llgo2_coro* cur, void* ret_out);
+void* __llgo2_coro_get_susp(void);
+void  __llgo2_coro_set_susp(void* frame);
+int32_t __llgo2_coro_resume_child(void* child, void* ret_out);
+int32_t __llgo2_coro_select_resume(void* child, int64_t* out_chosen, void** case_ptrs, int64_t ncases, uint64_t is_send_mask);
+void* __llgo2_eh_dyn_defer_save(void* list);
+void  __llgo2_eh_dyn_defer_restore(void* list, void* saved);
+void* __llgo2_sleep_park_begin(void);
+void  __llgo2_sleep_park_commit(void* coro_ptr);
+void  __llgo2_sleep_wake_coro(void* coro_ptr);
+void  __llgo2_netpoll_wake_deadline(void* ctx, int32_t mode);
+intptr_t __llgo2_netpoll_wait(void* ctx, int32_t mode);
 void  __llgo2_rt_exit_main(void);
 void  __llgo2_chan_send_blocking(void* chp, void* val_ptr);
 void  __llgo2_chan_recv_blocking(void* chp, void* out_val_ptr, bool* out_ok_ptr);
@@ -975,25 +1028,19 @@ LLGO2_RT_EXT _Atomic uint8_t g_legacy_select_ever_used;
 LLGO2_RT_EXT llgo2_coro* __llgo2_cur_g(void);
 LLGO2_RT_EXT llgo2_m_state* __llgo2_cur_m(void);
 #ifdef LLGO2_RT_SINGLE_TU
-LLGO2_RT_EXT void llgo2_gopark_unlock(llgo2_fast_mutex* unlock_mu, uint8_t wait_reason);
-LLGO2_RT_EXT void llgo2_gopark_unlock_chan(llgo2_fast_mutex* unlock_mu, llgo2_chan* wake_sel_ch, uint8_t wait_reason);
-LLGO2_RT_EXT void llgo2_gopark_unlock_multi(llgo2_fast_mutex** mus, uint8_t n, uint8_t wait_reason);
 LLGO2_RT_EXT void llgo2_goready(llgo2_coro* g);
 LLGO2_RT_EXT bool llgo2_goready_nowake(llgo2_coro* g);
 LLGO2_RT_EXT void llgo2_gmp_wakep_ext(void);
-LLGO2_RT_EXT void llgo2_g_yield(void);
+LLGO2_RT_EXT void llgo2_gmp_init_ext(void);
 LLGO2_RT_EXT void llgo2_p_release_for_syscall(llgo2_m_state* m);
 LLGO2_RT_EXT void llgo2_p_reacquire_from_syscall(llgo2_m_state* m);
 LLGO2_RT_EXT uint8_t llgo2_get_tls_panic_on_fault(void);
 LLGO2_RT_EXT void llgo2_set_tls_panic_on_fault(uint8_t v);
 #else
-LLGO2_RT_WEAK_EXT void llgo2_gopark_unlock(llgo2_fast_mutex* unlock_mu, uint8_t wait_reason);
-LLGO2_RT_WEAK_EXT void llgo2_gopark_unlock_chan(llgo2_fast_mutex* unlock_mu, llgo2_chan* wake_sel_ch, uint8_t wait_reason);
-LLGO2_RT_WEAK_EXT void llgo2_gopark_unlock_multi(llgo2_fast_mutex** mus, uint8_t n, uint8_t wait_reason);
 LLGO2_RT_WEAK_EXT void llgo2_goready(llgo2_coro* g);
 LLGO2_RT_WEAK_EXT bool llgo2_goready_nowake(llgo2_coro* g);
 LLGO2_RT_WEAK_EXT void llgo2_gmp_wakep_ext(void);
-LLGO2_RT_WEAK_EXT void llgo2_g_yield(void);
+LLGO2_RT_WEAK_EXT void llgo2_gmp_init_ext(void);
 LLGO2_RT_WEAK_EXT void llgo2_p_release_for_syscall(llgo2_m_state* m);
 LLGO2_RT_WEAK_EXT void llgo2_p_reacquire_from_syscall(llgo2_m_state* m);
 LLGO2_RT_WEAK_EXT uint8_t llgo2_get_tls_panic_on_fault(void);
@@ -1208,7 +1255,7 @@ static inline void synctest_coro_finish(llgo2_coro* target) {
 }
 
 static inline void select_unlink_coro_per_chan(llgo2_coro* c) {
-    if (!c) return;
+    if (!c || !c->select_nodes) return;
     atomic_store_explicit(&c->select_done, 1u, memory_order_release);
     for (uint8_t i = 0; i < c->select_n; i++) {
         llgo2_select_node* n = &c->select_nodes[i];
@@ -1291,6 +1338,10 @@ static inline void select_wake_ch_senders_if_needed(llgo2_chan* ch) {
 
 static inline void select_record_watch(llgo2_coro* c, llgo2_chan* ch, uint8_t is_send) {
     if (!c || !ch || c->select_overflow) return;
+    if (!c->select_nodes) {
+        c->select_nodes = (llgo2_select_node*)calloc(LLGO2_SELECT_MAX_WATCH, sizeof(llgo2_select_node));
+        if (!c->select_nodes) { c->select_overflow = 1; return; }
+    }
     for (uint8_t i = 0; i < c->select_n; i++) {
         if (c->select_nodes[i].ch == ch && c->select_nodes[i].is_send == is_send) {
             return;

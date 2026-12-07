@@ -12,7 +12,7 @@ import (
 	"github.com/xgo-dev/llgo2/hir"
 )
 
-const reachCacheMagic = "LREACH1\x00"
+const reachCacheMagic = "LREACH01"
 
 type cachedPkgReachMeta struct {
 	impPath       string
@@ -30,6 +30,7 @@ type cachedPkgReachMeta struct {
 
 type cachedReachPlan struct {
 	pruneReflect    bool
+	maySuspendFP    string
 	allInitSyms     []string
 	pkgs            map[string]cachedPkgReachMeta
 	entryKeepFuncs  map[hir.FuncID]bool
@@ -58,6 +59,7 @@ func computeReachCacheKey(targetFP string, pkgs []*PackageFiles, actionIDs map[s
 	}
 
 	writeStr(reachCacheMagic)
+	writeStr(compilerBinarySalt())
 	writeStr(targetFP)
 	writeStr(entryPath)
 
@@ -176,6 +178,8 @@ func computeReachCacheKey(targetFP string, pkgs []*PackageFiles, actionIDs map[s
 		case hir.ExprTypeAssert:
 			writeU32(uint32(e.Kind))
 			writeU32(uint32(e.IntVal))
+		case hir.ExprChanRecv, hir.ExprChanRecvOk:
+			writeU32(uint32(e.Kind))
 		}
 		for i := range e.Args {
 			hashExpr(&e.Args[i])
@@ -185,6 +189,10 @@ func computeReachCacheKey(targetFP string, pkgs []*PackageFiles, actionIDs map[s
 	hashStmts = func(stmts []hir.Stmt) {
 		for i := range stmts {
 			s := &stmts[i]
+			switch s.Kind {
+			case hir.StmtGo, hir.StmtChanSend, hir.StmtYield, hir.StmtFor:
+				writeU32(uint32(s.Kind))
+			}
 			hashExpr(&s.Target)
 			hashExpr(&s.Expr)
 			hashExpr(&s.Cond)
@@ -219,9 +227,10 @@ func computeReachCacheKey(targetFP string, pkgs []*PackageFiles, actionIDs map[s
 	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
-func buildReachPlanFromReport(pkgs []*PackageFiles, hirReaders map[string]*hir.Reader, reachRep *reach.Report, pruneReflect bool, allInitSyms []string, entryPath string) *cachedReachPlan {
+func buildReachPlanFromReport(pkgs []*PackageFiles, hirReaders map[string]*hir.Reader, reachRep *reach.Report, pruneReflect bool, maySuspendFP string, allInitSyms []string, entryPath string) *cachedReachPlan {
 	plan := &cachedReachPlan{
 		pruneReflect: pruneReflect,
+		maySuspendFP: maySuspendFP,
 		allInitSyms:  append([]string(nil), allInitSyms...),
 		pkgs:         make(map[string]cachedPkgReachMeta, len(pkgs)),
 	}
@@ -274,6 +283,7 @@ func encodeReachPlan(p *cachedReachPlan) []byte {
 	} else {
 		buf.WriteByte(0)
 	}
+	writeStr(p.maySuspendFP)
 	writeU32(uint32(len(p.allInitSyms)))
 	for _, s := range p.allInitSyms {
 		writeStr(s)
@@ -357,6 +367,10 @@ func decodeReachPlan(data []byte) (*cachedReachPlan, bool) {
 	}
 
 	pr, ok := readByte()
+	if !ok {
+		return nil, false
+	}
+	msFP, ok := readStr()
 	if !ok {
 		return nil, false
 	}
@@ -447,6 +461,7 @@ func decodeReachPlan(data []byte) (*cachedReachPlan, bool) {
 
 	return &cachedReachPlan{
 		pruneReflect:    pr != 0,
+		maySuspendFP:    msFP,
 		allInitSyms:     allInit,
 		pkgs:            pkgs,
 		entryKeepFuncs:  kf,

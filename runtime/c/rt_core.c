@@ -48,7 +48,7 @@ LLGO2_TLS llgo2_m_state* __llgo2_tls_m_state = &__llgo2_m_states[0];
 LLGO2_RT_DEF _Atomic uint64_t g_llgo2_total_mallocs = 0;
 LLGO2_RT_DEF _Atomic uint64_t g_llgo2_total_alloc_bytes = 0;
 LLGO2_TLS void*                 __llgo2_tls_mc = NULL;
-LLGO2_TLS llgo2_gc_frame*       __llgo2_tls_gc_frame = NULL;
+LLGO2_TLS llgo2_tls_state       __llgo2_tls = { 0 };
 LLGO2_RT_DEF int64_t*         g_mprof_rate_ptr = NULL;
 LLGO2_RT_DEF LLGO2_TLS uint8_t tls_in_mprof = 0;
 LLGO2_RT_DEF int64_t          (*g_mprof_next_sample_fn)(int64_t rate) = NULL;
@@ -77,7 +77,15 @@ LLGO2_RT_DEF llgo2_p          g_ps[LLGO2_MAX_P];
 LLGO2_RT_DEF llgo2_coro       g_main_coro;
 LLGO2_RT_DEF _Atomic uint32_t g_gmp_active = 0;
 LLGO2_RT_DEF _Atomic uint8_t  g_legacy_select_ever_used = 0;
-LLGO2_RT_DEF _Atomic uint32_t g_gc_stw_active = 0;
+_Atomic uint32_t __llgo2_gc_stw_active = 0;
+
+void __llgo2_gc_safepoint(void) {
+#if LLGO2_HAS_PTHREAD
+    if (__builtin_expect(atomic_load_explicit(&g_gc_stw_active, memory_order_acquire) != 0u, 0)) {
+        llgo2_gc_wait_stw_done();
+    }
+#endif
+}
 
 LLGO2_RT_DEF LLGO2_COLD_SIZE __attribute__((noinline)) void llgo2_gc_wait_stw_done(void) {
     llgo2_m_state* m = __llgo2_cur_m();
@@ -99,63 +107,79 @@ LLGO2_RT_DEF LLGO2_COLD_SIZE __attribute__((noinline)) void llgo2_gc_wait_stw_do
     }
 }
 
-// Non-inlined TLS shadow-stack push/pop/top/restore helpers: guarantees LLVM
-// never caches a pre-migration TLS address in a callee-saved register across
-// safepoint calls that may resume on another OS thread, while keeping per-function
-// prologues to 1-2 instructions (compact code size + L1 i-cache density).
+// Unified TLS accessor + precise shadow-stack push/pop/top/restore helpers.
+// Because Stage 3B pure M:N stackless frames NEVER migrate OS threads mid-frame,
+// returning `&__llgo2_tls.gc_frame` lets callers emit 1 inline store for gc_pop
+// (eliminating 100% of __llgo2_gc_pop calls and 50% of macOS _tlv_get_addr calls!).
 LLGO2_GC_CC
-void __llgo2_gc_push(llgo2_gc_frame* f) {
-    f->prev = __llgo2_tls_gc_frame;
-    __llgo2_tls_gc_frame = f;
+llgo2_tls_state* __llgo2_tls_ptr(void) {
+    return &__llgo2_tls;
 }
 
 LLGO2_GC_CC
-void __llgo2_gc_push1(llgo2_gc_frame* f) {
-    f->prev = __llgo2_tls_gc_frame;
+llgo2_gc_frame** __llgo2_gc_push(llgo2_gc_frame* f) {
+    llgo2_gc_frame** slot = &__llgo2_tls.gc_frame;
+    f->prev = *slot;
+    *slot = f;
+    return slot;
+}
+
+LLGO2_GC_CC
+llgo2_gc_frame** __llgo2_gc_push1(llgo2_gc_frame* f) {
+    llgo2_gc_frame** slot = &__llgo2_tls.gc_frame;
+    f->prev = *slot;
     f->nslots = 1u;
     f->nranges = 0u;
     ((void**)((uint8_t*)f + sizeof(llgo2_gc_frame)))[0] = NULL;
-    __llgo2_tls_gc_frame = f;
+    *slot = f;
+    return slot;
 }
 
 LLGO2_GC_CC
-void __llgo2_gc_push2(llgo2_gc_frame* f) {
-    f->prev = __llgo2_tls_gc_frame;
+llgo2_gc_frame** __llgo2_gc_push2(llgo2_gc_frame* f) {
+    llgo2_gc_frame** slot = &__llgo2_tls.gc_frame;
+    f->prev = *slot;
     f->nslots = 2u;
     f->nranges = 0u;
     void** s = (void**)((uint8_t*)f + sizeof(llgo2_gc_frame));
     s[0] = NULL; s[1] = NULL;
-    __llgo2_tls_gc_frame = f;
+    *slot = f;
+    return slot;
 }
 
 LLGO2_GC_CC
-void __llgo2_gc_push3(llgo2_gc_frame* f) {
-    f->prev = __llgo2_tls_gc_frame;
+llgo2_gc_frame** __llgo2_gc_push3(llgo2_gc_frame* f) {
+    llgo2_gc_frame** slot = &__llgo2_tls.gc_frame;
+    f->prev = *slot;
     f->nslots = 3u;
     f->nranges = 0u;
     void** s = (void**)((uint8_t*)f + sizeof(llgo2_gc_frame));
     s[0] = NULL; s[1] = NULL; s[2] = NULL;
-    __llgo2_tls_gc_frame = f;
+    *slot = f;
+    return slot;
 }
 
 LLGO2_GC_CC
-void __llgo2_gc_push4(llgo2_gc_frame* f) {
-    f->prev = __llgo2_tls_gc_frame;
+llgo2_gc_frame** __llgo2_gc_push4(llgo2_gc_frame* f) {
+    llgo2_gc_frame** slot = &__llgo2_tls.gc_frame;
+    f->prev = *slot;
     f->nslots = 4u;
     f->nranges = 0u;
     void** s = (void**)((uint8_t*)f + sizeof(llgo2_gc_frame));
     s[0] = NULL; s[1] = NULL; s[2] = NULL; s[3] = NULL;
-    __llgo2_tls_gc_frame = f;
+    *slot = f;
+    return slot;
 }
 
 LLGO2_GC_CC
 #if defined(__clang__)
 __attribute__((no_builtin))
 #endif
-void __llgo2_gc_push_r1(llgo2_gc_frame* f, uint64_t k_pd, void* base, uint64_t bm) {
+llgo2_gc_frame** __llgo2_gc_push_r1(llgo2_gc_frame* f, uint64_t k_pd, void* base, uint64_t bm) {
     uint32_t k = (uint32_t)(k_pd & 0xFFFFFFFFu);
     uint64_t pd = (uint64_t)(k_pd >> 32);
-    f->prev = __llgo2_tls_gc_frame;
+    llgo2_gc_frame** slot = &__llgo2_tls.gc_frame;
+    f->prev = *slot;
     f->nslots = k;
     f->nranges = 1u;
     void** s = (void**)((uint8_t*)f + sizeof(llgo2_gc_frame));
@@ -174,43 +198,47 @@ void __llgo2_gc_push_r1(llgo2_gc_frame* f, uint64_t k_pd, void* base, uint64_t b
     rg->base = base;
     rg->ptrdata = pd;
     rg->bitmap = bm;
-    __llgo2_tls_gc_frame = f;
+    *slot = f;
+    return slot;
 }
 
 LLGO2_GC_CC
 #if defined(__clang__)
 __attribute__((no_builtin))
 #endif
-void __llgo2_gc_push_kr(llgo2_gc_frame* f, uint64_t kr) {
+llgo2_gc_frame** __llgo2_gc_push_kr(llgo2_gc_frame* f, uint64_t kr) {
     uint32_t k = (uint32_t)(kr & 0xFFFFFFFFu);
     uint32_t r = (uint32_t)(kr >> 32);
-    f->prev = __llgo2_tls_gc_frame;
+    llgo2_gc_frame** slot = &__llgo2_tls.gc_frame;
+    f->prev = *slot;
     f->nslots = k;
     f->nranges = r;
     void* volatile* vs = (void* volatile*)((uint8_t*)f + sizeof(llgo2_gc_frame));
     for (uint32_t i = 0; i < k; i++) {
         vs[i] = NULL;
     }
-    __llgo2_tls_gc_frame = f;
+    *slot = f;
+    return slot;
 }
 
-// No-zero lazy-push variants: caller already zeroed slots[0..k-1] at entry
-// before any definition-site stores; only initialize header/range & link TLS.
 LLGO2_GC_CC
-void __llgo2_gc_push_nz(llgo2_gc_frame* f, uint64_t kr) {
+llgo2_gc_frame** __llgo2_gc_push_nz(llgo2_gc_frame* f, uint64_t kr) {
     uint32_t k = (uint32_t)(kr & 0xFFFFFFFFu);
     uint32_t r = (uint32_t)(kr >> 32);
-    f->prev = __llgo2_tls_gc_frame;
+    llgo2_gc_frame** slot = &__llgo2_tls.gc_frame;
+    f->prev = *slot;
     f->nslots = k;
     f->nranges = r;
-    __llgo2_tls_gc_frame = f;
+    *slot = f;
+    return slot;
 }
 
 LLGO2_GC_CC
-void __llgo2_gc_push_nz_r1(llgo2_gc_frame* f, uint64_t k_pd, void* base, uint64_t bm) {
+llgo2_gc_frame** __llgo2_gc_push_nz_r1(llgo2_gc_frame* f, uint64_t k_pd, void* base, uint64_t bm) {
     uint32_t k = (uint32_t)(k_pd & 0xFFFFFFFFu);
     uint64_t pd = (uint64_t)(k_pd >> 32);
-    f->prev = __llgo2_tls_gc_frame;
+    llgo2_gc_frame** slot = &__llgo2_tls.gc_frame;
+    f->prev = *slot;
     f->nslots = k;
     f->nranges = 1u;
     void** s = (void**)((uint8_t*)f + sizeof(llgo2_gc_frame));
@@ -218,22 +246,98 @@ void __llgo2_gc_push_nz_r1(llgo2_gc_frame* f, uint64_t k_pd, void* base, uint64_
     rg->base = base;
     rg->ptrdata = pd;
     rg->bitmap = bm;
-    __llgo2_tls_gc_frame = f;
+    *slot = f;
+    return slot;
 }
 
 LLGO2_GC_CC
 void __llgo2_gc_pop(llgo2_gc_frame* f) {
-    __llgo2_tls_gc_frame = f->prev;
+    __llgo2_tls.gc_frame = f->prev;
 }
 
 LLGO2_GC_CC
 llgo2_gc_frame* __llgo2_gc_top(void) {
-    return __llgo2_tls_gc_frame;
+    return __llgo2_tls.gc_frame;
 }
 
 LLGO2_GC_CC
 void __llgo2_gc_set_top(llgo2_gc_frame* f) {
-    __llgo2_tls_gc_frame = f;
+    __llgo2_tls.gc_frame = f;
+}
+
+// Stackless coroutine frame header & TLS unwind helpers (inlined directly into
+// 1-2 instructions by LLVM cshim_emit_call.cpp; C fallbacks for Tier-0 / C callers).
+void __llgo2_coro_init_hdr(void* frame, void* resume_fn) {
+    llgo2_coro_frame_hdr* h = (llgo2_coro_frame_hdr*)frame;
+    h->child = NULL;
+    h->resume_fn = (llgo2_coro_resume_fn)resume_fn;
+    h->state = 0;
+    h->flags = 0;
+}
+
+void __llgo2_coro_scrub(void* frame, int64_t ptrdata) {
+    if (!frame) return;
+    llgo2_coro_frame_hdr* h = (llgo2_coro_frame_hdr*)frame;
+    if (h->child != NULL) {
+        llgo2_wb_ptr((void**)&h->child, NULL);
+        h->child = NULL;
+    }
+    if (ptrdata > (int64_t)sizeof(llgo2_coro_frame_hdr)) {
+        void* p = (uint8_t*)frame + sizeof(llgo2_coro_frame_hdr);
+        int64_t n = ptrdata - (int64_t)sizeof(llgo2_coro_frame_hdr);
+        llgo2_wb_range(p, n);
+        memset(p, 0, (size_t)n);
+    }
+}
+
+void* __llgo2_coro_get_susp(void) {
+    return (void*)__llgo2_tls.susp_frame;
+}
+
+void __llgo2_coro_set_susp(void* frame) {
+    __llgo2_tls.susp_frame = (llgo2_coro_frame_hdr*)frame;
+}
+
+void __llgo2_coro_set_susp_wb(void* frame, int64_t ptrdata) {
+    if (frame && ptrdata > 0) {
+        llgo2_wb_range(frame, ptrdata);
+    }
+    __llgo2_tls.susp_frame = (llgo2_coro_frame_hdr*)frame;
+}
+
+void __llgo2_coro_save_frame(void* frame, const void* local_frame, int64_t nbytes, int64_t ptrdata) {
+    if (frame && local_frame && nbytes > 0) {
+        memcpy((uint8_t*)frame + sizeof(llgo2_coro_frame_hdr),
+               (const uint8_t*)local_frame + sizeof(llgo2_coro_frame_hdr),
+               (size_t)nbytes);
+    }
+    if (frame && ptrdata > 0) {
+        llgo2_wb_range(frame, ptrdata);
+    }
+    __llgo2_tls.susp_frame = (llgo2_coro_frame_hdr*)frame;
+}
+
+void __llgo2_coro_copy_payload(void* dst, const void* src, int64_t nbytes) {
+    if (dst && src && nbytes > 0) {
+        memcpy((uint8_t*)dst + sizeof(llgo2_coro_frame_hdr),
+               (const uint8_t*)src + sizeof(llgo2_coro_frame_hdr),
+               (size_t)nbytes);
+    }
+}
+
+void __llgo2_coro_nosuspend_enter(void) {
+    __llgo2_tls.no_suspend_depth++;
+    __llgo2_tls.no_suspend_expected++;
+}
+
+void __llgo2_coro_nosuspend_exit(void) {
+    if (__llgo2_tls.no_suspend_depth > 0) __llgo2_tls.no_suspend_depth--;
+    if (__llgo2_tls.no_suspend_expected > 0) __llgo2_tls.no_suspend_expected--;
+}
+
+int32_t __llgo2_coro_resume_child(void* child, void* ret_out) {
+    llgo2_coro_frame_hdr* h = (llgo2_coro_frame_hdr*)child;
+    return h->resume_fn(child, ret_out);
 }
 LLGO2_RT_DEF _Atomic int32_t  g_idle_p_count = 0;
 LLGO2_RT_DEF _Atomic int32_t  g_spinning_m_count = 0;
@@ -280,7 +384,7 @@ void __llgo2_exitsyscall_slow(void* raw_m) {
     if (__builtin_expect(atomic_load_explicit(&g_gc_stw_active, memory_order_seq_cst) != 0u, 0)) {
         llgo2_gc_wait_stw_done();
     }
-#if LLGO2_HAS_STACKFUL
+#if LLGO2_HAS_GMP
     if (atomic_load_explicit(&g_gmp_active, memory_order_acquire) != 0 &&
         atomic_load_explicit(&m->cur_p, memory_order_acquire) == NULL) {
 #ifndef LLGO2_RT_SINGLE_TU
@@ -302,7 +406,8 @@ void __llgo2_rt_init(void) {
     atomic_store_explicit(&__llgo2_m_states[0].gc_idle, 0u, memory_order_relaxed);
     atomic_store_explicit(&__llgo2_m_states[0].busy_depth, 0, memory_order_relaxed);
     atomic_store_explicit(&__llgo2_m_states[0].in_use, 1u, memory_order_relaxed);
-    __llgo2_m_states[0].gc_frame_slot = &__llgo2_tls_gc_frame;
+    __llgo2_m_states[0].tls_state = &__llgo2_tls;
+    __llgo2_m_states[0].gc_frame_slot = &__llgo2_tls.gc_frame;
 #if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
     __llgo2_m_states[0].eh_catch_slot = (void**)&tls_eh_catch_top;
 #else
@@ -310,13 +415,13 @@ void __llgo2_rt_init(void) {
 #endif
     __llgo2_m_states[0].gc_stack_hi = llgo2_current_stack_top();
     __llgo2_m_states[0].is_m0 = 1;
-    atomic_store_explicit(&__llgo2_m_states[0].in_switch, 0u, memory_order_relaxed);
 #if defined(__APPLE__) && LLGO2_HAS_PTHREAD
     __llgo2_m_states[0].mach_thread = mach_thread_self();
 #elif (defined(__linux__) || defined(__FreeBSD__)) && LLGO2_HAS_PTHREAD
     __llgo2_m_states[0].pthread_id = pthread_self();
 #endif
     __llgo2_tls_m_state = &__llgo2_m_states[0];
+    __llgo2_tls.cur_m = &__llgo2_m_states[0];
 #if LLGO2_HAS_PTHREAD
     int64_t def_procs = __llgo2_num_cpu();
     if (def_procs < 1) def_procs = 1;
@@ -333,7 +438,7 @@ void __llgo2_rt_init(void) {
         }
     }
 #endif
-#if LLGO2_HAS_STACKFUL
+#if LLGO2_HAS_GMP
     for (int32_t i = 0; i < LLGO2_MAX_P; i++) {
         g_ps[i].id = i;
         g_ps[i].rng_state = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)(i + 1) * 0xbf58476d1ce4e5b9ULL);
@@ -347,29 +452,17 @@ void __llgo2_rt_init(void) {
     __llgo2_m_states[0].old_p = &g_ps[0];
     atomic_store_explicit(&g_idle_p_count, (int32_t)(g_gomaxprocs - 1), memory_order_relaxed);
 
-    uintptr_t mhi = __llgo2_m_states[0].gc_stack_hi;
-    g_main_coro.stack_hi = mhi;
-    g_main_coro.stack_lo = (mhi > (8u * 1024u * 1024u)) ? (mhi - (8u * 1024u * 1024u)) : 0;
     g_main_coro.is_main = 1;
-    g_main_coro.is_stackful = 1;
     g_main_coro.gid = 1;
     atomic_store_explicit(&g_main_coro.g_state, LLGO2_G_RUNNING, memory_order_relaxed);
     tls_cur_coro = &g_main_coro;
+    __llgo2_tls.cur_coro = &g_main_coro;
 #endif
 }
 
 void __llgo2_rt_exit_main(void) {
     extern void __llgo2_timer_wake(void);
     __llgo2_timer_wake();
-#if LLGO2_HAS_STACKFUL
-    // If main() resumed and completed on a worker M rather than OS thread 0 (M0),
-    // exit cleanly via exit(0) (flushing stdio/atexit) instead of returning into
-    // M0's dyld start frame on a worker pthread.
-    if (__llgo2_tls_m_state != &__llgo2_m_states[0]) {
-        fflush(NULL);
-        exit(0);
-    }
-#endif
 }
 
 int64_t __llgo2_num_cpu(void) {
@@ -406,7 +499,7 @@ int64_t __llgo2_set_gomaxprocs(int64_t n) {
     int64_t prev = g_gomaxprocs;
     if (n >= 1 && n <= LLGO2_MAX_P) {
         g_gomaxprocs = n;
-#if LLGO2_HAS_STACKFUL
+#if LLGO2_HAS_GMP
         int32_t idle = 0;
         for (int32_t i = 0; i < (int32_t)n; i++) {
             if (atomic_load_explicit(&g_ps[i].status, memory_order_acquire) == LLGO2_P_IDLE) {

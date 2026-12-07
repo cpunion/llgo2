@@ -190,7 +190,7 @@ void run_post_inline_heap_to_stack(llvm::Module& mod) {
             }
         }
 
-        if (FName.contains("$resume") || FName.contains("$gentry") || FName.contains("$alloc") ||
+        if (FName.contains("$resume") || FName.contains("$coro") || FName.contains("$gentry") || FName.contains("$alloc") ||
             FName.starts_with("__llgo2_") || FName.starts_with("runtime.")) {
             if (stackWBStripped) {
                 modifiedFuncs.push_back(&F);
@@ -700,14 +700,15 @@ void run_inline_tlab_alloc(llvm::Module& mod, bool aggressive) {
             for (llvm::Instruction& I : BB) {
                 if (auto* CI = llvm::dyn_cast<llvm::CallInst>(&I)) {
                     llvm::Function* callee = CI->getCalledFunction();
-                    if (callee == allocNoScanFn || callee == allocGCFn) {
+                    if (callee && (callee == allocNoScanFn || callee == allocGCFn)) {
                         anyCandidate = true;
                     }
                 }
             }
         }
         if (!anyCandidate) continue;
-        if (aggressive && totalInsns > 1600) continue;
+        llvm::Argument* coroTlsArg = findCoroTlsArg(F, /*requireLiveUse=*/true);
+        if (aggressive && totalInsns > (coroTlsArg ? 6000u : 1600u)) continue;
 
         bool isSmallHelper = (!aggressive && totalInsns <= 24);
         std::unique_ptr<llvm::DominatorTree> DT;
@@ -745,10 +746,11 @@ void run_inline_tlab_alloc(llvm::Module& mod, bool aggressive) {
                         auto* CB = llvm::dyn_cast<llvm::CallBase>(&LI_I);
                         if (!CB || llvm::isa<llvm::IntrinsicInst>(CB)) continue;
                         llvm::Function* cf = CB->getCalledFunction();
-                        if (cf == allocNoScanFn || cf == allocGCFn ||
-                            (cf && (cf->getName() == "__llgo2_yield" ||
-                                    cf->getName() == "__llgo2_gc_wb_ptr" ||
-                                    cf->getName().starts_with("__llgo2_panic_")))) {
+                        if (cf && (cf == allocNoScanFn || cf == allocGCFn ||
+                                   cf->getName() == "__llgo2_yield" ||
+                                   cf->getName() == "__llgo2_gc_safepoint" ||
+                                   cf->getName() == "__llgo2_gc_wb_ptr" ||
+                                   cf->getName().starts_with("__llgo2_panic_"))) {
                             continue;
                         }
                         hasHeavyCall = true;
@@ -768,7 +770,7 @@ void run_inline_tlab_alloc(llvm::Module& mod, bool aggressive) {
                     continue;
                 }
                 llvm::Function* callee = CI->getCalledFunction();
-                if (callee != allocNoScanFn && callee != allocGCFn) {
+                if (!callee || (callee != allocNoScanFn && callee != allocGCFn)) {
                     if (!llvm::isa<llvm::IntrinsicInst>(CI) &&
                         !(callee && (callee->getName() == "__llgo2_gc_wb_ptr" ||
                                      callee->getName() == "__llgo2_gc_wb_range"))) {
@@ -841,6 +843,13 @@ void run_inline_tlab_alloc(llvm::Module& mod, bool aggressive) {
             llvm::Value* mcLoad = nullptr;
             if (st.reusePrevMc && prevMcAfter != nullptr) {
                 mcLoad = prevMcAfter;
+            } else if (coroTlsArg) {
+                // Direct 1-instruction load from passed `&__llgo2_tls` param (offset +32 == gc_mcache),
+                // avoiding dyld `_tlv_get_addr` on macOS and redundant TLS lookup on Linux!
+                llvm::Value* mcSlot = b.CreateConstInBoundsGEP1_64(i8Ty, coroTlsArg, 32);
+                auto* ld = b.CreateLoad(ptrTy, mcSlot, "tlab.mc");
+                ld->setAlignment(llvm::Align(8));
+                mcLoad = ld;
             } else {
                 auto* ld = b.CreateLoad(ptrTy, tlsMcGV, /*isVolatile=*/true, "tlab.mc");
                 ld->setAlignment(llvm::Align(8));

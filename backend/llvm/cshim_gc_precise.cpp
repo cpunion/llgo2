@@ -77,7 +77,18 @@ bool isKnownNonSafepointCallee(const llvm::Function* Callee) {
                N == "__llgo2_goexit" ||
                N == "__llgo2_recover" ||
                N == "__llgo2_recover_deferred" ||
+               N == "__llgo2_recover_inline" ||
                N == "__llgo2_coro_unwind_sync_below" ||
+               N == "__llgo2_tls_ptr" ||
+               N == "__llgo2_coro_get_susp" ||
+               N == "__llgo2_coro_set_susp" ||
+               N == "__llgo2_coro_init_hdr" ||
+               N == "__llgo2_coro_scrub" ||
+               N == "__llgo2_eh_dyn_defer_restore" ||
+               N == "__llgo2_sleep_park_begin" ||
+               N == "__llgo2_sleep_park_commit" ||
+               N == "__llgo2_sleep_wake_coro" ||
+               N == "__llgo2_netpoll_wake_deadline" ||
                N.starts_with("__llgo2_println_") ||
                N == "__llgo2_atomic_add64" ||
                N == "__llgo2_atomic_load64" ||
@@ -457,6 +468,14 @@ bool isNonGCOrBorrowed(llvm::Value* V,
         (void)C;
         return true;
     }
+    if (auto* CB = llvm::dyn_cast<llvm::CallBase>(V)) {
+        if (const llvm::Function* Callee = CB->getCalledFunction()) {
+            llvm::StringRef N = Callee->getName();
+            if (N == "__llgo2_tls_ptr" || N == "__llgo2_tls_rand_state") {
+                return true;
+            }
+        }
+    }
     if (!visited.insert(V).second) {
         // Cycle backedge through PHI: neutral; other incoming edges decide.
         return true;
@@ -602,6 +621,14 @@ bool isAllocaPtrsInitedBeforeFirstSafepointInEntry(
 bool isAllocaUnneededForGC(llvm::AllocaInst* AI,
                            const llvm::DataLayout& DL,
                            const ModuleSafepointSummary& spSummary) {
+    // Coroutine return out-params (`.coro.ret` in entry wrapper F, `.coro.ret_t*` in F$coro)
+    // are strictly write-only-on-exit buffers: written right before StatusDone (zero safepoints
+    // after write) and immediately loaded into an SSA register on return, so they never hold
+    // live GC pointers across any safepoint.
+    if (AI->getName().starts_with(".coro.ret") ||
+        AI->getMetadata("llgo2.no_gc_root") != nullptr) {
+        return true;
+    }
     // Walk through GEP / BitCast / AddrSpaceCast to inspect every actual leaf use.
     llvm::SmallVector<llvm::Value*, 16> worklist;
     llvm::SmallPtrSet<const llvm::Value*, 32> seen;
@@ -826,14 +853,15 @@ struct GCHelpers {
             return fn;
         };
         auto* ptrVoidFT = llvm::FunctionType::get(voidTy, {ptrTy}, false);
-        push1Fn = getFn("__llgo2_gc_push1", ptrVoidFT);
-        push2Fn = getFn("__llgo2_gc_push2", ptrVoidFT);
-        push3Fn = getFn("__llgo2_gc_push3", ptrVoidFT);
-        push4Fn = getFn("__llgo2_gc_push4", ptrVoidFT);
-        pushR1Fn = getFn("__llgo2_gc_push_r1", llvm::FunctionType::get(voidTy, {ptrTy, i64Ty, ptrTy, i64Ty}, false));
-        pushKRFn = getFn("__llgo2_gc_push_kr", llvm::FunctionType::get(voidTy, {ptrTy, i64Ty}, false));
-        pushNZFn = getFn("__llgo2_gc_push_nz", llvm::FunctionType::get(voidTy, {ptrTy, i64Ty}, false));
-        pushNZR1Fn = getFn("__llgo2_gc_push_nz_r1", llvm::FunctionType::get(voidTy, {ptrTy, i64Ty, ptrTy, i64Ty}, false));
+        auto* ptrPtrFT = llvm::FunctionType::get(ptrTy, {ptrTy}, false);
+        push1Fn = getFn("__llgo2_gc_push1", ptrPtrFT);
+        push2Fn = getFn("__llgo2_gc_push2", ptrPtrFT);
+        push3Fn = getFn("__llgo2_gc_push3", ptrPtrFT);
+        push4Fn = getFn("__llgo2_gc_push4", ptrPtrFT);
+        pushR1Fn = getFn("__llgo2_gc_push_r1", llvm::FunctionType::get(ptrTy, {ptrTy, i64Ty, ptrTy, i64Ty}, false));
+        pushKRFn = getFn("__llgo2_gc_push_kr", llvm::FunctionType::get(ptrTy, {ptrTy, i64Ty}, false));
+        pushNZFn = getFn("__llgo2_gc_push_nz", llvm::FunctionType::get(ptrTy, {ptrTy, i64Ty}, false));
+        pushNZR1Fn = getFn("__llgo2_gc_push_nz_r1", llvm::FunctionType::get(ptrTy, {ptrTy, i64Ty, ptrTy, i64Ty}, false));
         popFn = getFn("__llgo2_gc_pop", ptrVoidFT);
         topFn = getFn("__llgo2_gc_top", llvm::FunctionType::get(ptrTy, {}, false));
         setTopFn = getFn("__llgo2_gc_set_top", ptrVoidFT);
@@ -853,6 +881,27 @@ void lowerFunctionGCFrame(llvm::Function& F,
     llvm::Module& M = *F.getParent();
     llvm::LLVMContext& ctx = M.getContext();
     const llvm::DataLayout& DL = M.getDataLayout();
+
+    // Stage 3B: `$coro` functions receive `&__llgo2_tls` (offset 0 == gc_frame)
+    // as a tagged `llgo2-tls` parameter. Only reuse it if it is still live after
+    // optimization (otherwise DAE may have replaced callers' argument with poison).
+    llvm::Value* coroTlsArg = findCoroTlsArg(F, /*requireLiveUse=*/true);
+    if (coroTlsArg) {
+        llvm::SmallVector<llvm::CallInst*, 8> tlsCalls;
+        for (llvm::BasicBlock& BB : F) {
+            for (llvm::Instruction& I : BB) {
+                if (auto* CI = llvm::dyn_cast<llvm::CallInst>(&I)) {
+                    if (auto* CF = CI->getCalledFunction(); CF && CF->getName() == "__llgo2_tls_ptr") {
+                        tlsCalls.push_back(CI);
+                    }
+                }
+            }
+        }
+        for (llvm::CallInst* CI : tlsCalls) {
+            CI->replaceAllUsesWith(coroTlsArg);
+            CI->eraseFromParent();
+        }
+    }
 
     // 1. Collect all safepoint calls and DWARF EH landingpads.
     llvm::SmallVector<llvm::CallBase*, 16> safepoints;
@@ -1578,6 +1627,7 @@ void lowerFunctionGCFrame(llvm::Function& F,
     llvm::SmallPtrSet<const llvm::CallBase*, 16> activeSPSet;
     llvm::DenseMap<const llvm::CallBase*, std::pair<bool, bool>> lazyPushAtCB; // (mayPushed, mustPushed)
     llvm::SmallVector<std::tuple<llvm::ReturnInst*, bool, bool>, 8> lazyRetInfo;
+    llvm::SmallVector<llvm::CallInst*, 8> lazyTlsReuse;
     if (lpads.empty() && K <= 6 && R <= 1) {
         for (llvm::CallBase* CB : safepoints) {
             bool hasLive = (R > 0);
@@ -1690,6 +1740,12 @@ void lowerFunctionGCFrame(llvm::Function& F,
                                 }
                                 curMay = true;
                                 curMust = true;
+                            } else if (curMust) {
+                                if (auto* CI = llvm::dyn_cast<llvm::CallInst>(CB)) {
+                                    if (auto* CF = CI->getCalledFunction(); CF && CF->getName() == "__llgo2_tls_ptr") {
+                                        lazyTlsReuse.push_back(CI);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1697,27 +1753,70 @@ void lowerFunctionGCFrame(llvm::Function& F,
                         lazyRetInfo.push_back({RI, curMay, curMust});
                     }
                 }
-                if (lazySites >= 1 && lazySites <= 6) {
+                if (lazySites >= 1 && lazySites <= 10) {
                     useLazyPush = true;
                 }
             }
         }
     }
 
+    auto emitInlineCoroPush = [&](llvm::IRBuilder<>& pb, bool zeroSlots) -> llvm::Value* {
+        // Inline 6-instruction shadow-stack push directly against passed `coroTlsArg`
+        // (`&__llgo2_tls.gc_frame`), eliminating out-of-line `gc_push*` + `_tlv_get_addr`!
+        llvm::Value* prev = pb.CreateLoad(ptrTy, coroTlsArg, "gc.prev");
+        pb.CreateStore(prev, frameAI);
+        pb.CreateStore(pb.getInt32(K), pb.CreateStructGEP(frameTy, frameAI, 1));
+        pb.CreateStore(pb.getInt32(R), pb.CreateStructGEP(frameTy, frameAI, 2));
+        if (zeroSlots && K > 0) {
+            if (K <= 6) {
+                for (uint32_t c = 0; c < K; c++) {
+                    pb.CreateStore(nullPtr, getSlotPtr(pb, c));
+                }
+            } else {
+                pb.CreateMemSet(getSlotPtr(pb, 0), pb.getInt8(0), pb.getInt64(uint64_t(K) * 8), llvm::Align(8));
+            }
+        }
+        if (R > 0) {
+            auto* rangesBase = pb.CreateStructGEP(frameTy, frameAI, 4);
+            for (uint32_t ri = 0; ri < R; ri++) {
+                const RangeEntry& re = ranges[ri];
+                llvm::Value* basePtr = re.ai;
+                if (re.byteOffset > 0) {
+                    basePtr = pb.CreateInBoundsGEP(i8Ty, re.ai, llvm::ConstantInt::get(i64Ty, re.byteOffset));
+                }
+                auto* rPtr = pb.CreateInBoundsGEP(rangesArrTy, rangesBase, {pb.getInt32(0), pb.getInt32(ri)});
+                pb.CreateStore(basePtr, pb.CreateStructGEP(rangeStructTy, rPtr, 0));
+                pb.CreateStore(llvm::ConstantInt::get(i64Ty, re.ptrdata), pb.CreateStructGEP(rangeStructTy, rPtr, 1));
+                pb.CreateStore(llvm::ConstantInt::get(i64Ty, re.bitmap), pb.CreateStructGEP(rangeStructTy, rPtr, 2));
+            }
+        }
+        pb.CreateStore(frameAI, coroTlsArg);
+        return coroTlsArg;
+    };
+
+    llvm::Value* gcSlotPtr = nullptr;
+    llvm::AllocaInst* gcSlotAI = nullptr;
     if (useLazyPush) {
         // Fast path entry: mark frame unpushed (prev = 1 sentinel) & zero K<=6 slots inline (1-3 cycles!).
+        if (!coroTlsArg) {
+            gcSlotAI = eb.CreateAlloca(ptrTy, nullptr, "gc.slot.ptr");
+        }
         llvm::Value* sentinel = llvm::ConstantExpr::getIntToPtr(llvm::ConstantInt::get(i64Ty, 1), ptrTy);
         eb.CreateStore(sentinel, frameAI);
         for (uint32_t c = 0; c < K; c++) {
             eb.CreateStore(nullPtr, getSlotPtr(eb, c));
         }
+    } else if (coroTlsArg) {
+        gcSlotPtr = emitInlineCoroPush(eb, /*zeroSlots=*/true);
     } else {
-        // Initialize header + zero slots[0..K-1] + ranges + link onto __llgo2_tls_gc_frame!
+        // Initialize header + zero slots[0..K-1] + ranges + link onto &__llgo2_tls.gc_frame!
+        // Because Stage 3B stackless frames never migrate OS threads mid-activation,
+        // the returned `&__llgo2_tls.gc_frame` slot pointer stays invariant for inline pop/EH!
         if (R == 0 && K >= 1 && K <= 4) {
             llvm::Function* pfn = (K == 1) ? helpers.push1Fn :
                                   (K == 2) ? helpers.push2Fn :
                                   (K == 3) ? helpers.push3Fn : helpers.push4Fn;
-            helpers.emitCall(eb, pfn, {frameAI});
+            gcSlotPtr = helpers.emitCall(eb, pfn, {frameAI}, "gc.slot");
         } else if (R == 1) {
             const RangeEntry& re = ranges[0];
             llvm::Value* basePtr = re.ai;
@@ -1725,9 +1824,9 @@ void lowerFunctionGCFrame(llvm::Function& F,
                 basePtr = eb.CreateInBoundsGEP(i8Ty, re.ai, llvm::ConstantInt::get(i64Ty, re.byteOffset));
             }
             uint64_t kpd = static_cast<uint64_t>(K) | (re.ptrdata << 32);
-            helpers.emitCall(eb, helpers.pushR1Fn,
-                             {frameAI, llvm::ConstantInt::get(i64Ty, kpd), basePtr,
-                              llvm::ConstantInt::get(i64Ty, re.bitmap)});
+            gcSlotPtr = helpers.emitCall(eb, helpers.pushR1Fn,
+                                         {frameAI, llvm::ConstantInt::get(i64Ty, kpd), basePtr,
+                                          llvm::ConstantInt::get(i64Ty, re.bitmap)}, "gc.slot");
         } else {
             if (R > 0) {
                 auto* rangesBase = eb.CreateStructGEP(frameTy, frameAI, 4);
@@ -1744,7 +1843,7 @@ void lowerFunctionGCFrame(llvm::Function& F,
                 }
             }
             uint64_t kr = static_cast<uint64_t>(K) | (static_cast<uint64_t>(R) << 32);
-            helpers.emitCall(eb, helpers.pushKRFn, {frameAI, llvm::ConstantInt::get(i64Ty, kr)});
+            gcSlotPtr = helpers.emitCall(eb, helpers.pushKRFn, {frameAI, llvm::ConstantInt::get(i64Ty, kr)}, "gc.slot");
         }
     }
 
@@ -1788,6 +1887,11 @@ void lowerFunctionGCFrame(llvm::Function& F,
     if (useLazyPush) {
         llvm::Value* sentinel = llvm::ConstantExpr::getIntToPtr(llvm::ConstantInt::get(i64Ty, 1), ptrTy);
         auto emitLazyPushCall = [&](llvm::IRBuilder<>& pb) {
+            if (coroTlsArg) {
+                emitInlineCoroPush(pb, /*zeroSlots=*/false);
+                return;
+            }
+            llvm::Value* sp = nullptr;
             if (R == 1) {
                 const RangeEntry& re = ranges[0];
                 llvm::Value* basePtr = re.ai;
@@ -1795,13 +1899,14 @@ void lowerFunctionGCFrame(llvm::Function& F,
                     basePtr = pb.CreateInBoundsGEP(i8Ty, re.ai, llvm::ConstantInt::get(i64Ty, re.byteOffset));
                 }
                 uint64_t kpd = static_cast<uint64_t>(K) | (re.ptrdata << 32);
-                helpers.emitCall(pb, helpers.pushNZR1Fn,
-                                 {frameAI, llvm::ConstantInt::get(i64Ty, kpd), basePtr,
-                                  llvm::ConstantInt::get(i64Ty, re.bitmap)});
+                sp = helpers.emitCall(pb, helpers.pushNZR1Fn,
+                                      {frameAI, llvm::ConstantInt::get(i64Ty, kpd), basePtr,
+                                       llvm::ConstantInt::get(i64Ty, re.bitmap)}, "gc.slot");
             } else {
                 uint64_t kr = static_cast<uint64_t>(K);
-                helpers.emitCall(pb, helpers.pushNZFn, {frameAI, llvm::ConstantInt::get(i64Ty, kr)});
+                sp = helpers.emitCall(pb, helpers.pushNZFn, {frameAI, llvm::ConstantInt::get(i64Ty, kr)}, "gc.slot");
             }
+            pb.CreateStore(sp, gcSlotAI);
         };
         for (llvm::CallBase* CB : safepoints) {
             auto it = lazyPushAtCB.find(CB);
@@ -1835,7 +1940,9 @@ void lowerFunctionGCFrame(llvm::Function& F,
             if (mustP) {
                 llvm::IRBuilder<> rb(RI);
                 if (dl) rb.SetCurrentDebugLocation(dl);
-                helpers.emitCall(rb, helpers.popFn, {frameAI});
+                llvm::Value* slotP = coroTlsArg ? coroTlsArg : rb.CreateLoad(ptrTy, gcSlotAI);
+                llvm::Value* prevV = rb.CreateLoad(ptrTy, frameAI);
+                rb.CreateStore(prevV, slotP);
             } else {
                 llvm::BasicBlock* curBB = RI->getParent();
                 llvm::BasicBlock* retBB = curBB->splitBasicBlock(RI, "gc.lpop.ret");
@@ -1849,15 +1956,46 @@ void lowerFunctionGCFrame(llvm::Function& F,
 
                 llvm::IRBuilder<> dp(doPopBB);
                 if (dl) dp.SetCurrentDebugLocation(dl);
-                helpers.emitCall(dp, helpers.popFn, {frameAI});
+                llvm::Value* slotP = coroTlsArg ? coroTlsArg : dp.CreateLoad(ptrTy, gcSlotAI);
+                dp.CreateStore(prevV, slotP);
                 dp.CreateBr(retBB);
             }
         }
+        // Reuse cached `&__llgo2_tls` (gcSlotAI, offset 0 == gc_frame) for any
+        // `__llgo2_tls_ptr()` call strictly dominated by a lazy gc_push_nz call.
+        if (gcSlotAI) {
+            for (llvm::CallInst* CI : lazyTlsReuse) {
+                llvm::IRBuilder<> tb(CI);
+                if (auto dl = locFor(CI)) tb.SetCurrentDebugLocation(dl);
+                llvm::Value* slotP = tb.CreateLoad(ptrTy, gcSlotAI, "tls.reuse");
+                CI->replaceAllUsesWith(slotP);
+                CI->eraseFromParent();
+            }
+        }
     } else {
+        // Reuse entry `gcSlotPtr` (`&__llgo2_tls.gc_frame` == `&__llgo2_tls`,
+        // _Static_assert'd offset 0) for every `__llgo2_tls_ptr()` call in F,
+        // eliminating redundant dyld `_tlv_get_addr` calls on macOS/Linux.
+        if (gcSlotPtr) {
+            llvm::SmallVector<llvm::CallInst*, 8> tlsCalls;
+            for (llvm::BasicBlock& BB : F) {
+                for (llvm::Instruction& I : BB) {
+                    if (auto* CI = llvm::dyn_cast<llvm::CallInst>(&I)) {
+                        if (auto* CF = CI->getCalledFunction(); CF && CF->getName() == "__llgo2_tls_ptr") {
+                            tlsCalls.push_back(CI);
+                        }
+                    }
+                }
+            }
+            for (llvm::CallInst* CI : tlsCalls) {
+                CI->replaceAllUsesWith(gcSlotPtr);
+                CI->eraseFromParent();
+            }
+        }
         for (llvm::LandingPadInst* LP : lpads) {
             llvm::IRBuilder<> lb(LP->getNextNode());
             if (auto dl = locFor(LP)) lb.SetCurrentDebugLocation(dl);
-            helpers.emitCall(lb, helpers.setTopFn, {frameAI});
+            lb.CreateStore(frameAI, gcSlotPtr);
         }
         for (llvm::BasicBlock& BB : F) {
             llvm::Instruction* Term = BB.getTerminator();
@@ -1865,7 +2003,8 @@ void lowerFunctionGCFrame(llvm::Function& F,
                 llvm::isa_and_nonnull<llvm::ResumeInst>(Term)) {
                 llvm::IRBuilder<> rb(Term);
                 if (auto dl = locFor(Term)) rb.SetCurrentDebugLocation(dl);
-                helpers.emitCall(rb, helpers.popFn, {frameAI});
+                llvm::Value* prevV = rb.CreateLoad(ptrTy, frameAI);
+                rb.CreateStore(prevV, gcSlotPtr);
             }
         }
     }

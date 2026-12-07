@@ -1984,13 +1984,38 @@ void emit_module_epilogue(llgo2_session* sess,
             tb.CreateCall(ul.getOrDeclareRuntime("__llgo2_eh_coro_handle_exit"), {exPtr});
             tb.CreateRet(llvm::ConstantInt::get(i32Ty, 0));
         }
+        if (use_dwarf_eh && !mod.getFunction("__llgo2_coro_call_resume2")) {
+            auto* trampTy = llvm::FunctionType::get(i32Ty, {ptrTy, ptrTy, ptrTy}, false);
+            auto* trampFn = llvm::Function::Create(
+                trampTy, llvm::GlobalValue::ExternalLinkage, "__llgo2_coro_call_resume2", &mod);
+            trampFn->setPersonalityFn(ul.getOrDeclareRuntime("__llgo2_eh_personality"));
+            trampFn->setUWTableKind(llvm::UWTableKind::Async);
+            auto* tEntry = llvm::BasicBlock::Create(sess->ctx, "entry", trampFn);
+            auto* tOk = llvm::BasicBlock::Create(sess->ctx, "ok", trampFn);
+            auto* tLpad = llvm::BasicBlock::Create(sess->ctx, "lpad", trampFn);
+            llvm::IRBuilder<> tb(tEntry);
+            auto* resumeFT = llvm::FunctionType::get(i32Ty, {ptrTy, ptrTy}, false);
+            auto* res = tb.CreateInvoke(resumeFT, trampFn->getArg(0), tOk, tLpad,
+                                        {trampFn->getArg(1), trampFn->getArg(2)});
+            tb.SetInsertPoint(tOk);
+            tb.CreateRet(res);
+            tb.SetInsertPoint(tLpad);
+            auto* lpTy = llvm::StructType::get(sess->ctx, {ptrTy, i32Ty});
+            auto* lp = tb.CreateLandingPad(lpTy, 1);
+            lp->addClause(llvm::ConstantPointerNull::get(ptrTy));
+            llvm::Value* exPtr = tb.CreateExtractValue(lp, {0});
+            tb.CreateCall(ul.getOrDeclareRuntime("__llgo2_eh_coro_handle_exit"), {exPtr});
+            tb.CreateRet(llvm::ConstantInt::get(i32Ty, 0));
+        }
 
         auto* mainTy = llvm::FunctionType::get(i32Ty, {i32Ty, ptrTy}, false);
         // Record the entry main package's symbol prefix so runtime.FuncForPC reports
         // "main.<fn>" even when go.mod gives the main package a non-"main" module path.
         {
             std::string mainPfx;
-            if (entry_main.size() > 11 && entry_main.compare(entry_main.size() - 11, 11, ".main$spawn") == 0) {
+            if (entry_main.size() > 12 && entry_main.compare(entry_main.size() - 12, 12, ".main$gspawn") == 0) {
+                mainPfx = entry_main.substr(0, entry_main.size() - 11);
+            } else if (entry_main.size() > 11 && entry_main.compare(entry_main.size() - 11, 11, ".main$spawn") == 0) {
                 mainPfx = entry_main.substr(0, entry_main.size() - 10);
             } else if (entry_main.size() > 5 && entry_main.compare(entry_main.size() - 5, 5, ".main") == 0) {
                 mainPfx = entry_main.substr(0, entry_main.size() - 4);
@@ -2034,6 +2059,9 @@ void emit_module_epilogue(llgo2_session* sess,
                     ul.funcs_by_sym[isym] = initFn;
                 }
                 rb.CreateCall(initFn);
+                if (!ul.is_wasm && !ul.is_embedded) {
+                    rb.CreateCall(ul.getOrDeclareRuntime("__llgo2_run_init_susp"));
+                }
             }
             if (entry_main_is_coro) {
                 rb.CreateCall(ul.getOrDeclareRuntime("__llgo2_sched_begin_main"));

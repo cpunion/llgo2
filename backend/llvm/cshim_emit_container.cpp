@@ -1121,7 +1121,7 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         uint32_t mid = arg_of(wv, 0);
         llvm::Value* mp = llvals[mid];
         llvm::Constant* mapRT = emit_or_get_rtype(sess, mod, ul, wf.values[mid].type);
-        if (!ul.is_wasm && !ul.is_embedded) {
+        if (!ul.is_wasm && !ul.is_embedded && !is_resume_fn && (wv.flags & FlagEscapes) == 0) {
             // Stack-allocate maps.Iter (192B buffer in entry block, conservatively
             // scanned by GC): zero heap allocations for every `for k, v := range m`.
             llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());

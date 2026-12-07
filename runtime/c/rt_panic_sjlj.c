@@ -282,6 +282,11 @@ void __llgo2_recover_deferred(llgo2_iface* out, void* defer_rec_fp) {
     out->data = NULL;
 }
 
+void __llgo2_recover_inline(llgo2_iface* out, void* raw_slot) {
+    (void)raw_slot;
+    __llgo2_recover(out, NULL);
+}
+
 
 #else
 typedef int llgo2_rt_panic_sjlj_unused_t;

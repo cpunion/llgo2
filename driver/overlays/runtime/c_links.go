@@ -202,6 +202,18 @@ func rtRealtimeNow(sec *int64, nsec *int32, mono *int64)
 //go:linkname rtSleepNs C.__llgo2_sleep_ns
 func rtSleepNs(ns int64)
 
+//llgo:nonblocking
+//go:linkname rtSleepParkBegin C.__llgo2_sleep_park_begin
+func rtSleepParkBegin() unsafe.Pointer
+
+//llgo:nonblocking
+//go:linkname rtSleepParkCommit C.__llgo2_sleep_park_commit
+func rtSleepParkCommit(coro unsafe.Pointer)
+
+//llgo:nonblocking
+//go:linkname rtSleepWakeCoro C.__llgo2_sleep_wake_coro
+func rtSleepWakeCoro(coro unsafe.Pointer)
+
 //go:linkname rtArgCount C.__llgo2_arg_count
 func rtArgCount() int64
 
@@ -244,6 +256,14 @@ func rtReflectResolveOff(base unsafe.Pointer, off int32) unsafe.Pointer
 //go:linkname rtReflectcall C.__llgo2_reflectcall
 func rtReflectcall(stackArgsType, fn, stackArgs unsafe.Pointer, stackArgsSize, stackRetOffset, frameSize uint32, regArgs unsafe.Pointer)
 
+//go:linkname rtCoroNoSuspendEnter C.__llgo2_coro_nosuspend_enter
+//llgo:nonblocking
+func rtCoroNoSuspendEnter()
+
+//go:linkname rtCoroNoSuspendExit C.__llgo2_coro_nosuspend_exit
+//llgo:nonblocking
+func rtCoroNoSuspendExit()
+
 //go:linkname rtSchedDone C.__llgo2_sched_done
 func rtSchedDone() int32
 
@@ -262,11 +282,15 @@ func rtNetpollReset(ctx unsafe.Pointer, mode int32) int32
 //go:linkname rtNetpollSetDeadline C.__llgo2_netpoll_set_deadline
 func rtNetpollSetDeadline(ctx unsafe.Pointer, d int64, mode int32)
 
+//llgo:nonblocking
+//go:linkname rtNetpollWakeDeadline C.__llgo2_netpoll_wake_deadline
+func rtNetpollWakeDeadline(ctx unsafe.Pointer, mode int32)
+
 //go:linkname rtNetpollUnblock C.__llgo2_netpoll_unblock
 func rtNetpollUnblock(ctx unsafe.Pointer)
 
 //go:linkname rtNetpollWait C.__llgo2_netpoll_wait
-func rtNetpollWait(ctx unsafe.Pointer, mode int32) int32
+func rtNetpollWait(ctx unsafe.Pointer, mode int32) int
 
 //go:linkname rtNotifyAdd C.__llgo2_notify_add
 func rtNotifyAdd(l unsafe.Pointer) uint32

@@ -1239,6 +1239,26 @@ void __llgo2_proc_unpin(void) {}
 uint32_t __llgo2_timer_seq(void) { return 0; }
 void __llgo2_timer_wake(void) {}
 void __llgo2_timer_wait(uint32_t expected_seq, int64_t wait_ns) { (void)expected_seq; (void)wait_ns; }
+void __llgo2_run_init_susp(void) {}
+void __llgo2_coro_scrub(void* frame, int64_t ptrdata) { (void)frame; (void)ptrdata; }
+void __llgo2_coro_set_susp_wb(void* frame, int64_t ptrdata) { (void)frame; (void)ptrdata; }
+void __llgo2_coro_save_frame(void* frame, const void* local_frame, int64_t nbytes, int64_t ptrdata) {
+    (void)ptrdata;
+    if (frame && local_frame && nbytes > 0) {
+        __builtin_memcpy((uint8_t*)frame + 24, (const uint8_t*)local_frame + 24, (size_t)nbytes);
+    }
+}
+void __llgo2_coro_copy_payload(void* dst, const void* src, int64_t nbytes) {
+    if (dst && src && nbytes > 0) {
+        __builtin_memcpy((uint8_t*)dst + 24, (const uint8_t*)src + 24, (size_t)nbytes);
+    }
+}
+void __llgo2_coro_nosuspend_enter(void) {}
+void __llgo2_coro_nosuspend_exit(void) {}
+void* __llgo2_sleep_park_begin(void) { return NULL; }
+void __llgo2_sleep_park_commit(void* coro_ptr) { (void)coro_ptr; }
+void __llgo2_sleep_wake_coro(void* coro_ptr) { (void)coro_ptr; }
+void __llgo2_netpoll_wake_deadline(void* ctx, int32_t mode) { (void)ctx; (void)mode; }
 int64_t __llgo2_gc_freed_count(void) { return (int64_t)g_rt_freed_objs; }
 int64_t __llgo2_gc_cycles(void) { return (int64_t)g_rt_gc_cycles; }
 uint64_t __llgo2_memstats_mallocs(void) { return g_rt_total_mallocs; }
@@ -1268,6 +1288,8 @@ void __llgo2_rt_init(void) {
     }
 }
 void __llgo2_rt_init_args(int argc, char** argv) { (void)argc; (void)argv; }
+uint32_t __llgo2_gc_stw_active = 0;
+void __llgo2_gc_safepoint(void) {}
 void __llgo2_yield(void) { __llgo2_preempt_flag = 0; }
 void __llgo2_enter_c(void) {}
 void __llgo2_exit_c(void) {}

@@ -777,6 +777,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) llgo2_tls_mcache* gc_alloc_mcac
         abort();
     }
     tls_gc_mcache = mc;
+    __llgo2_tls.gc_mcache = mc;
     gc_hard_lock();
     gc_init_size_classes_locked();
     if (g_gc_conc_mode < 0) {
@@ -1683,12 +1684,20 @@ void* __llgo2_alloc_tlab_slow(int64_t size, int64_t ptrdata, uint64_t bitmap) {
     if (ptrdata > size) ptrdata = size;
     uint8_t is_scan = (ptrdata > 0 && (ptrdata > 64 * (int64_t)sizeof(void*) || bitmap != 0ULL)) ? 1u : 0u;
 
-    // During concurrent mark (alloc-black) or active heap profiling, keep TLAB empty
-    // and delegate to __llgo2_alloc_gc for exact black-allocation / mprof sampling.
+    // During concurrent mark (alloc-black) or when the next Poisson heap profile
+    // sample falls within this <= 2048 B TLAB refill batch, delegate to
+    // __llgo2_alloc_gc for exact black-allocation / mprof sampling.
+    // For default MemProfileRate=512 KiB, >99.5% of refills stay on inline TLAB!
     int64_t* rate_ptr = g_mprof_rate_ptr;
-    bool mprof_on = (rate_ptr != NULL && __atomic_load_n(rate_ptr, __ATOMIC_RELAXED) > 0);
+    int64_t mprof_rate = (rate_ptr != NULL) ? __atomic_load_n(rate_ptr, __ATOMIC_RELAXED) : 0;
+    if (__builtin_expect(mprof_rate > 0, 1)) {
+        if (__builtin_expect(mprof_rate != tls_mprof_last_rate, 0)) {
+            tls_mprof_last_rate = mprof_rate;
+            tls_mprof_next_sample = g_mprof_next_sample_fn(mprof_rate);
+        }
+    }
     if (__builtin_expect(atomic_load_explicit(&g_gc_alloc_black, memory_order_relaxed) != 0u ||
-                         mprof_on ||
+                         (mprof_rate > 0 && (mprof_rate <= 2048 || tls_mprof_next_sample <= 2048)) ||
                          (size_t)size > 128u ||
                          (is_scan && (size_t)size > 64u), 0)) {
         return __llgo2_alloc_gc(size, ptrdata, bitmap);
@@ -1783,6 +1792,9 @@ void* __llgo2_alloc_tlab_slow(int64_t size, int64_t ptrdata, uint64_t bitmap) {
                     atomic_load_explicit(&mc->pending_bytes, memory_order_relaxed) + (uint64_t)run_bytes,
                     memory_order_relaxed);
                 mc->since_flush_bytes += (int64_t)run_bytes;
+                if (mprof_rate > 0) {
+                    tls_mprof_next_sample -= (int64_t)run_bytes;
+                }
 
                 atomic_signal_fence(memory_order_release);
                 atomic_store_explicit(&mc->in_alloc, 0u, memory_order_relaxed);
@@ -2972,17 +2984,6 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_stw_enter(gc_stw_state*
                         (atomic_load_explicit(&g_mprof_ht_mu.state, memory_order_acquire) != 0u) ||
                         (atomic_load_explicit(&g_gc_work_mu.state, memory_order_acquire) != 0u);
             if (!busy) {
-                for (int32_t i = 0; i < m_hi; i++) {
-                    llgo2_m_state* m = &__llgo2_m_states[i];
-                    if (m != self_m &&
-                        atomic_load_explicit(&m->in_use, memory_order_acquire) != 0u &&
-                        atomic_load_explicit(&m->in_switch, memory_order_acquire) != 0u) {
-                        busy = true;
-                        break;
-                    }
-                }
-            }
-            if (!busy) {
                 // Acquire runtime locks in strict canonical order now that all Ms are parked.
                 gc_hard_lock();
                 SCHED_LOCK();
@@ -3000,10 +3001,6 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_stw_enter(gc_stw_state*
                     llgo2_m_state* m = &__llgo2_m_states[i];
                     if (m == self_m) continue;
                     if (atomic_load_explicit(&m->in_use, memory_order_acquire) == 0u) continue;
-                    if (atomic_load_explicit(&m->in_switch, memory_order_acquire) != 0u) {
-                        still_safe = false;
-                        break;
-                    }
                     if (atomic_load_explicit(&m->gc_idle, memory_order_seq_cst) != 0u) continue;
                     if (c_is_marked[i] && c_mark_time[i] != 0u &&
                         atomic_load_explicit(&m->in_c_since, memory_order_acquire) != 0u) {
@@ -3069,21 +3066,26 @@ static __attribute__((noinline)) void gc_scan_all_roots_stw(gc_mark_ctx* mc, boo
             llgo2_gc_frame* top = *m->gc_frame_slot;
             if (top != NULL) gc_scan_shadow_frames(mc, top);
         }
+        if (m->tls_state != NULL && m->tls_state->susp_frame != NULL) {
+            gc_mark_ptr(mc, (void*)m->tls_state->susp_frame);
+        }
         if (m->eh_catch_slot != NULL) {
             void* eh_top = *m->eh_catch_slot;
             if (eh_top != NULL) gc_scan_eh_catch_chain(mc, eh_top);
         }
     }
     // Also cover a calling mutator thread that didn't claim a dedicated M slot (fallback to M0).
-    if (caller_is_mutator && (self_m == NULL || self_m->gc_frame_slot != &__llgo2_tls_gc_frame)) {
-        if (__llgo2_tls_gc_frame != NULL) gc_scan_shadow_frames(mc, __llgo2_tls_gc_frame);
+    if (caller_is_mutator && (self_m == NULL || self_m->gc_frame_slot != &__llgo2_tls.gc_frame)) {
+        if (__llgo2_tls.gc_frame != NULL) gc_scan_shadow_frames(mc, __llgo2_tls.gc_frame);
+        if (__llgo2_tls.susp_frame != NULL) gc_mark_ptr(mc, (void*)__llgo2_tls.susp_frame);
 #if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
         if (tls_eh_catch_top != NULL) gc_scan_eh_catch_chain(mc, (void*)tls_eh_catch_top);
 #endif
     }
 #else
     (void)caller_is_mutator;
-    if (__llgo2_tls_gc_frame != NULL) gc_scan_shadow_frames(mc, __llgo2_tls_gc_frame);
+    if (__llgo2_tls.gc_frame != NULL) gc_scan_shadow_frames(mc, __llgo2_tls.gc_frame);
+    if (__llgo2_tls.susp_frame != NULL) gc_mark_ptr(mc, (void*)__llgo2_tls.susp_frame);
 #endif
 
     // 2. Exact stackless coroutine frames + parked/runnable goroutine shadow frames + saved defers.

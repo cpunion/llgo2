@@ -275,13 +275,33 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
 
     llvm::FunctionType* ft = nullptr;
     if (sym == "__llgo2_rt_init" || sym == "__llgo2_rt_exit_main" || sym == "__llgo2_enter_c" ||
-        sym == "__llgo2_exit_c" || sym == "__llgo2_yield" ||
+        sym == "__llgo2_exit_c" || sym == "__llgo2_yield" || sym == "__llgo2_gc_safepoint" ||
         sym == "__llgo2_println_space" || sym == "__llgo2_println_nl" ||
         sym == "__llgo2_panic_nil" || sym == "__llgo2_panic_simd_imm" || sym == "__llgo2_panic_div0" ||
         sym == "__llgo2_coro_requeue_self" || sym == "__llgo2_coro_select_park" ||
-        sym == "__llgo2_coro_select_park_blocking" ||
+        sym == "__llgo2_coro_select_park_blocking" || sym == "__llgo2_run_init_susp" ||
         sym == "__llgo2_sched_run" || sym == "__llgo2_sched_begin_main" || sym == "__llgo2_gc_collect") {
         ft = llvm::FunctionType::get(voidTy, false);
+    } else if (sym == "__llgo2_tls_ptr" || sym == "__llgo2_coro_get_susp" || sym == "__llgo2_sleep_park_begin") {
+        ft = llvm::FunctionType::get(ptrTy, false);
+    } else if (sym == "__llgo2_coro_set_susp" || sym == "__llgo2_sleep_park_commit" || sym == "__llgo2_sleep_wake_coro") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy}, false);
+    } else if (sym == "__llgo2_coro_init_hdr" || sym == "__llgo2_eh_dyn_defer_restore") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
+    } else if (sym == "__llgo2_coro_save_frame") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty, i64Ty}, false);
+    } else if (sym == "__llgo2_coro_copy_payload") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty}, false);
+    } else if (sym == "__llgo2_coro_scrub" || sym == "__llgo2_coro_set_susp_wb") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
+    } else if (sym == "__llgo2_eh_dyn_defer_save") {
+        ft = llvm::FunctionType::get(ptrTy, {ptrTy}, false);
+    } else if (sym == "__llgo2_coro_resume_child") {
+        ft = llvm::FunctionType::get(llvm::Type::getInt32Ty(ctx), {ptrTy, ptrTy}, false);
+    } else if (sym == "__llgo2_coro_select_resume") {
+        ft = llvm::FunctionType::get(llvm::Type::getInt32Ty(ctx), {ptrTy, ptrTy, ptrTy, i64Ty, i64Ty}, false);
+    } else if (sym == "__llgo2_netpoll_wake_deadline") {
+        ft = llvm::FunctionType::get(voidTy, {ptrTy, llvm::Type::getInt32Ty(ctx)}, false);
     } else if (sym == "__llgo2_rt_init_args") {
         ft = llvm::FunctionType::get(voidTy, {llvm::Type::getInt32Ty(ctx), ptrTy}, false);
     } else if (sym == "__llgo2_memclr") {
@@ -407,7 +427,7 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
     } else if (sym == "__llgo2_panic_pop" || sym == "__llgo2_panic_finish" || sym == "__llgo2_defer_drain") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy}, false);
-    } else if (sym == "__llgo2_recover" || sym == "__llgo2_recover_deferred") {
+    } else if (sym == "__llgo2_recover" || sym == "__llgo2_recover_deferred" || sym == "__llgo2_recover_inline") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
     } else if (sym == "__llgo2_defer_push") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
@@ -474,7 +494,10 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         sym == "__llgo2_panic_nil" || sym == "__llgo2_panic_simd_imm" || sym == "__llgo2_panic_div0" ||
         sym == "__llgo2_panic_throw" || sym == "__llgo2_exitsyscall_slow" ||
         sym == "__llgo2_gc_wb_ptr" || sym == "__llgo2_gc_wb_range" ||
-        sym == "__llgo2_slice_grow") {
+        sym == "__llgo2_slice_grow" ||
+        sym == "__llgo2_coro_save_frame" || sym == "__llgo2_coro_set_susp_wb" ||
+        sym == "__llgo2_coro_init_hdr" || sym == "__llgo2_coro_scrub" ||
+        sym == "__llgo2_coro_select_resume") {
         fn->addFnAttr(llvm::Attribute::Cold);
     }
     if (sym == "__llgo2_panic_throw" || sym == "__llgo2_panic_bounds" ||
@@ -487,10 +510,26 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
     }
     if (sym == "__llgo2_exitsyscall_slow" ||
         sym == "__llgo2_gc_wb_ptr" || sym == "__llgo2_gc_wb_range" ||
-        sym == "__llgo2_alloc" || sym == "__llgo2_alloc_gc") {
+        sym == "__llgo2_alloc" || sym == "__llgo2_alloc_gc" ||
+        sym == "__llgo2_tls_ptr" || sym == "__llgo2_coro_get_susp" ||
+        sym == "__llgo2_coro_set_susp" || sym == "__llgo2_coro_init_hdr" ||
+        sym == "__llgo2_coro_scrub" || sym == "__llgo2_coro_set_susp_wb" || sym == "__llgo2_coro_save_frame" || sym == "__llgo2_coro_copy_payload" ||
+        sym == "__llgo2_eh_dyn_defer_save" || sym == "__llgo2_eh_dyn_defer_restore" ||
+        sym == "__llgo2_sleep_park_begin" || sym == "__llgo2_sleep_park_commit" ||
+        sym == "__llgo2_sleep_wake_coro" || sym == "__llgo2_netpoll_wake_deadline") {
         fn->addFnAttr(llvm::Attribute::NoUnwind);
     }
-    if (sym == "__llgo2_alloc" || sym == "__llgo2_alloc_gc" || sym == "__llgo2_slice_make_data") {
+    if (sym == "__llgo2_tls_ptr") {
+        fn->setMemoryEffects(llvm::MemoryEffects::none());
+        fn->addFnAttr(llvm::Attribute::WillReturn);
+        fn->addRetAttr(llvm::Attribute::NonNull);
+        llvm::Triple tt(mod.getTargetTriple());
+        if (!is_wasm && !is_embedded && (tt.isAArch64() || tt.getArch() == llvm::Triple::x86_64)) {
+            fn->setCallingConv(llvm::CallingConv::PreserveAll);
+        }
+    }
+    if (sym == "__llgo2_alloc" || sym == "__llgo2_alloc_gc" ||
+        sym == "__llgo2_slice_make_data") {
         fn->addRetAttr(llvm::Attribute::NoAlias);
         fn->addRetAttr(llvm::Attribute::NonNull);
     }
@@ -520,9 +559,9 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
     } else if (sym == "__llgo2_iface_eq") {
         markNoCap({0, 1, 2, 3});
     }
-    if (sym == "__llgo2_yield") {
-        // __llgo2_yield only touches runtime preemption state, never user Go
-        // stack/heap variables — unlocking LLVM register promotion & LICM across loops!
+    if (sym == "__llgo2_yield" || sym == "__llgo2_gc_safepoint") {
+        // __llgo2_yield / __llgo2_gc_safepoint only touch runtime preemption/STW state,
+        // never user Go stack/heap variables — unlocking LLVM register promotion & LICM!
         fn->setOnlyAccessesInaccessibleMemory();
         fn->addFnAttr(llvm::Attribute::NoUnwind);
         fn->addFnAttr(llvm::Attribute::Cold);
@@ -536,6 +575,13 @@ llvm::GlobalVariable* UnitLowering::getPreemptFlag() {
     return new llvm::GlobalVariable(
         mod, llvm::Type::getInt32Ty(ctx), false,
         llvm::GlobalValue::ExternalLinkage, nullptr, "__llgo2_preempt_flag");
+}
+
+llvm::GlobalVariable* UnitLowering::getGcStwFlag() {
+    if (auto* gv = mod.getGlobalVariable("__llgo2_gc_stw_active")) return gv;
+    return new llvm::GlobalVariable(
+        mod, llvm::Type::getInt32Ty(ctx), false,
+        llvm::GlobalValue::ExternalLinkage, nullptr, "__llgo2_gc_stw_active");
 }
 
 llvm::GlobalVariable* UnitLowering::getOrDeclareTlsMState() {

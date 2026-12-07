@@ -247,6 +247,8 @@ enum SimdOp : uint16_t {
 enum MirFlags : uint32_t {
     FlagNonNil      = 1u << 0,
     FlagInBounds    = 1u << 1,
+    FlagNoScan      = 1u << 2,
+    FlagEscapes     = 1u << 3,
     FlagCWrapSafe   = 1u << 5,
     FlagNonBlocking = 1u << 6,
     FlagVariadicC   = 1u << 7,
@@ -259,6 +261,7 @@ enum MirFlags : uint32_t {
     FlagStackBox      = 1u << 15,
     FlagZeroCopyBytes = 1u << 16,
     FlagStackAppend   = 1u << 17,
+    FlagBoundedLoop   = 1u << 18,
 };
 
 enum MirTerm : uint8_t {
@@ -492,6 +495,7 @@ struct UnitLowering {
     llvm::Type* toLLVMType(uint32_t tid);
     llvm::Function* getOrDeclareRuntime(const std::string& sym);
     llvm::GlobalVariable* getPreemptFlag();
+    llvm::GlobalVariable* getGcStwFlag();
     llvm::GlobalVariable* getOrDeclareTlsMState();
     llvm::GlobalVariable* getOrDeclareWBEnabled();
     llvm::Value* coerceValue(llvm::IRBuilder<>& builder, llvm::Value* v, llvm::Type* dstTy, bool isUnsigned);
@@ -592,6 +596,8 @@ struct FuncEmitCtx {
     llvm::BasicBlock* eh_body_bb = nullptr;
     llvm::BasicBlock* eh_unwind_bb = nullptr;
     llvm::AllocaInst* preempt_counter_alloca = nullptr;
+    llvm::Value* cached_tls_ptr = nullptr;
+    llvm::BasicBlock* cached_tls_bb = nullptr;
 
     uint32_t arg_of(const WireValue& wv, uint16_t idx) const {
         return wf.args[wv.arg_off + idx];
@@ -600,6 +606,7 @@ struct FuncEmitCtx {
         llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
         return eb.CreateAlloca(ty);
     }
+    llvm::Value* getTlsPtr();
     llvm::Constant* getOrMakeCStrGV(const std::string& s, const char* pfx);
     void emitEnterC(uint32_t cflags);
     void emitExitC(uint32_t cflags);
@@ -632,6 +639,23 @@ void run_post_inline_heap_to_stack(llvm::Module& mod);
 void run_inline_tlab_alloc(llvm::Module& mod, bool aggressive = false);
 void run_interpreter_switch_threading(llvm::Module& mod);
 void run_late_lower_gc_frame(llvm::Module& mod);
+
+// Returns the tagged `&__llgo2_tls` argument of a `$coro` function.
+// After LLVM optimization (e.g. ThinLTO / DeadArgumentElimination), set
+// requireLiveUse=true so an argument whose uses were eliminated (and thus may
+// have been replaced with `poison` at call sites) is never revived.
+inline llvm::Argument* findCoroTlsArg(llvm::Function& F, bool requireLiveUse) {
+    if (!F.getName().ends_with("$coro")) return nullptr;
+    for (unsigned i = 0, e = F.arg_size(); i < e; ++i) {
+        if (F.hasParamAttribute(i, "llgo2-tls")) {
+            llvm::Argument* arg = F.getArg(i);
+            if (!arg->getType()->isPointerTy()) return nullptr;
+            if (requireLiveUse && arg->use_empty()) return nullptr;
+            return arg;
+        }
+    }
+    return nullptr;
+}
 
 } // namespace llgo2
 

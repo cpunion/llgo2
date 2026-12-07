@@ -31,7 +31,11 @@ func pollReset(ctx uintptr, mode int) int {
 //go:linkname pollSetDeadline internal/poll.runtime_pollSetDeadline
 func pollSetDeadline(ctx uintptr, d int64, mode int) {
 	if ctx != 0 {
-		rtNetpollSetDeadline(unsafe.Pointer(ctx), d, int32(mode))
+		p := unsafe.Pointer(ctx)
+		rtNetpollSetDeadline(p, d, int32(mode))
+		if d > 0 {
+			armNetpollDeadlineTimer(p, d, int32(mode))
+		}
 	}
 }
 
@@ -44,7 +48,7 @@ func pollUnblock(ctx uintptr) {
 
 //go:linkname pollWait internal/poll.runtime_pollWait
 func pollWait(ctx uintptr, mode int) int {
-	return int(rtNetpollWait(unsafe.Pointer(ctx), int32(mode)))
+	return rtNetpollWait(unsafe.Pointer(ctx), int32(mode))
 }
 
 //go:linkname pollWaitCanceled internal/poll.runtime_pollWaitCanceled

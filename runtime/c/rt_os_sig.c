@@ -138,15 +138,23 @@ LLGO2_RT_DEF bool sema_try_help_coro(void) {
 
 static __thread int32_t tls_gosched_depth = 0;
 
+static int32_t gosched_leaf_resume(void* leaf_frame, void* ret_out) {
+    (void)leaf_frame; (void)ret_out;
+    return 0;
+}
+
 int32_t __llgo2_gosched(void) {
-#if LLGO2_HAS_STACKFUL
-    llgo2_coro* cur = __llgo2_cur_g();
-    if (cur && cur->is_stackful && !cur->is_g0 &&
-        atomic_load_explicit(&g_gmp_active, memory_order_relaxed) != 0) {
-#ifndef LLGO2_RT_SINGLE_TU
-        if (llgo2_g_yield)
-#endif
-            llgo2_g_yield();
+#if LLGO2_HAS_GMP
+    llgo2_coro* cur = tls_cur_coro;
+    if (cur != NULL && __llgo2_tls.no_suspend_depth == 0 &&
+        atomic_load_explicit(&g_gmp_active, memory_order_relaxed) != 0u) {
+        cur->requeue_tail = 1;
+        cur->leaf_frame.child = NULL;
+        cur->leaf_frame.resume_fn = gosched_leaf_resume;
+        cur->leaf_frame.state = 1;
+        cur->leaf_frame.flags = 0;
+        atomic_store_explicit(&cur->g_state, LLGO2_G_WOKEN, memory_order_release);
+        __llgo2_tls.susp_frame = &cur->leaf_frame;
         return 0;
     }
 #endif
@@ -180,15 +188,6 @@ int32_t __llgo2_gosched(void) {
     return ran ? 1 : 0;
 }
 
-typedef struct llgo2_sema_waiter {
-    struct llgo2_sema_waiter* next;
-    struct llgo2_sema_waiter* prev;
-    uint32_t*                 addr;
-    llgo2_coro*               coro;      // Non-NULL when parked via M:N stackful gopark!
-    _Atomic uint32_t          wake_word; // 2 = parked, 1 = waking, 3 = waker finished
-    uint8_t                   handed_off;
-} llgo2_sema_waiter;
-
 typedef struct __attribute__((aligned(64))) {
     llgo2_fast_mutex   mu;
     _Atomic int32_t    nwait;
@@ -197,6 +196,30 @@ typedef struct __attribute__((aligned(64))) {
 } llgo2_sema_root;
 
 static llgo2_sema_root g_sema_roots[64];
+
+static void llgo2_sema_acquire_impl(uint32_t* addr, bool lifo, bool lazy_detach);
+
+static int32_t sema_acquire_leaf_resume(void* leaf_frame, void* ret_out) {
+    (void)leaf_frame; (void)ret_out;
+    llgo2_coro* cur = tls_cur_coro;
+    if (!cur) return 0;
+    uint32_t* addr = cur->leaf_sema.addr;
+    bool lifo = (cur->leaf_arg1 != 0u);
+    bool lazy_detach = (cur->leaf_arg2 != 0u);
+    if (cur->leaf_sema.handed_off) {
+        cur->leaf_sema.handed_off = 0;
+        cur->leaf_sema.addr = NULL;
+        return 0;
+    }
+    __llgo2_tls.susp_frame = NULL;
+    llgo2_sema_acquire_impl(addr, lifo, lazy_detach);
+    if (__llgo2_tls.susp_frame != NULL) {
+        __llgo2_tls.susp_frame = NULL;
+        return 1;
+    }
+    cur->leaf_sema.addr = NULL;
+    return 0;
+}
 
 static inline bool llgo2_can_semacquire(uint32_t* addr) {
     for (;;) {
@@ -266,18 +289,41 @@ static void llgo2_sema_acquire_impl(uint32_t* addr, bool lifo, bool lazy_detach)
             llgo2_fast_unlock(&root->mu);
             return;
         }
-#if LLGO2_HAS_STACKFUL
-        llgo2_coro* cur_g = __llgo2_cur_g();
-        bool use_g_park = (cur_g != NULL && cur_g->is_stackful && !cur_g->is_g0 &&
-                           atomic_load_explicit(&g_gmp_active, memory_order_relaxed) != 0);
-#ifndef LLGO2_RT_SINGLE_TU
-        if (use_g_park && !llgo2_gopark_unlock) use_g_park = false;
-#endif
+#if LLGO2_HAS_GMP
+        llgo2_coro* cur_g = tls_cur_coro;
+        bool use_g_park = (cur_g != NULL && __llgo2_tls.no_suspend_depth == 0 &&
+                           atomic_load_explicit(&g_gmp_active, memory_order_relaxed) != 0u);
         if (use_g_park) {
-            w.coro = cur_g;
+            llgo2_sema_waiter* gw = &cur_g->leaf_sema;
+            gw->next = NULL;
+            gw->prev = NULL;
+            gw->addr = addr;
+            gw->coro = cur_g;
+            atomic_store_explicit(&gw->wake_word, 0u, memory_order_relaxed);
+            gw->handed_off = 0;
+            cur_g->leaf_arg1 = lifo ? 1u : 0u;
+            cur_g->leaf_arg2 = lazy_detach ? 1u : 0u;
+            if (lifo) {
+                gw->next = root->head;
+                if (root->head) root->head->prev = gw;
+                else root->tail = gw;
+                root->head = gw;
+            } else {
+                gw->prev = root->tail;
+                if (root->tail) root->tail->next = gw;
+                else root->head = gw;
+                root->tail = gw;
+            }
+            cur_g->leaf_frame.child = NULL;
+            cur_g->leaf_frame.resume_fn = sema_acquire_leaf_resume;
+            cur_g->leaf_frame.state = 1;
+            cur_g->leaf_frame.flags = 0;
+            atomic_store_explicit(&cur_g->wait_reason, LLGO2_WAIT_SEMACQUIRE, memory_order_release);
+            atomic_store_explicit(&cur_g->g_state, LLGO2_G_PARKING, memory_order_release);
+            llgo2_fast_unlock(&root->mu);
+            __llgo2_tls.susp_frame = &cur_g->leaf_frame;
+            return;
         }
-#else
-        bool use_g_park = false;
 #endif
         if (lifo) {
             w.next = root->head;
@@ -290,16 +336,6 @@ static void llgo2_sema_acquire_impl(uint32_t* addr, bool lifo, bool lazy_detach)
             else root->head = &w;
             root->tail = &w;
         }
-#if LLGO2_HAS_STACKFUL
-        if (use_g_park) {
-            // M:N user-space park: zero OS thread blocking, zero futex syscall!
-            llgo2_gopark_unlock(&root->mu, LLGO2_WAIT_SEMACQUIRE);
-            if (w.handed_off || llgo2_can_semacquire(addr)) {
-                return;
-            }
-            continue;
-        }
-#endif
         llgo2_fast_unlock(&root->mu);
 
         // Spin briefly on our stack-private wake_word (disjoint cache line from
@@ -505,7 +541,7 @@ void __llgo2_sema_release_ex(uint32_t* addr, bool handoff) {
     w->handed_off = 1;
     llgo2_coro* wake_g = w->coro;
     llgo2_fast_unlock(&root->mu);
-#if LLGO2_HAS_STACKFUL
+#if LLGO2_HAS_GMP
     if (wake_g != NULL) {
 #ifndef LLGO2_RT_SINGLE_TU
         if (llgo2_goready)
