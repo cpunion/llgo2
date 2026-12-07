@@ -3,14 +3,17 @@
 llgo2_string __llgo2_str_concat(const char* a_ptr, int64_t a_len,
                                 const char* b_ptr, int64_t b_len) {
     int64_t total = a_len + b_len;
-    char* buf = (char*)llgo2_tls_bump_alloc((size_t)(total + 1));
+    if (total <= 0) {
+        llgo2_string empty = { "", 0 };
+        return empty;
+    }
+    char* buf = (char*)__llgo2_alloc_gc_noscan_raw(total);
     if (a_len > 0 && a_ptr) {
         memcpy(buf, a_ptr, (size_t)a_len);
     }
     if (b_len > 0 && b_ptr) {
         memcpy(buf + a_len, b_ptr, (size_t)b_len);
     }
-    buf[total] = '\0';
     llgo2_string out = { buf, total };
     return out;
 }
@@ -44,7 +47,7 @@ int64_t __llgo2_str_cmp(const char* a_ptr, int64_t a_len,
 
 void __llgo2_make_nozero(llgo2_slice* out, int64_t n) {
     if (n < 0) n = 0;
-    out->data = (n > 0) ? __llgo2_alloc_gc(n, 0, 0) : NULL;
+    out->data = (n > 0) ? __llgo2_alloc_gc_noscan_raw(n) : &__llgo2_zerobase;
     out->len = n;
     out->cap = n;
 }
@@ -55,9 +58,8 @@ void __llgo2_bytes_to_str(llgo2_string* out, const void* ptr, int64_t len) {
         out->len = 0;
         return;
     }
-    char* buf = (char*)llgo2_tls_bump_alloc((size_t)(len + 1));
+    char* buf = (char*)__llgo2_alloc_gc_noscan_raw(len);
     memcpy(buf, ptr, (size_t)len);
-    buf[len] = '\0';
     out->data = buf;
     out->len = len;
 }
@@ -69,7 +71,7 @@ void __llgo2_str_to_bytes(llgo2_slice* out, const void* ptr, int64_t len) {
         out->cap = 0;
         return;
     }
-    char* buf = (char*)__llgo2_alloc_gc(len, 0, 0);
+    char* buf = (char*)__llgo2_alloc_gc_noscan_raw(len);
     memcpy(buf, ptr, (size_t)len);
     out->data = buf;
     out->len = len;

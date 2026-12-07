@@ -71,6 +71,11 @@ func rtMemclr(ptr unsafe.Pointer, size int64) {
 	}
 }
 
+// Inline LLVM atomic IR instructions via internal/runtime/atomic.* (0 C call overhead).
+
+//go:linkname rtAtomicLoadPtr internal/runtime/atomic.Loadp
+func rtAtomicLoadPtr(addr *unsafe.Pointer) unsafe.Pointer
+
 //go:linkname rtAtomicCASPtr C.__llgo2_atomic_cas_ptr
 func rtAtomicCASPtr(addr *unsafe.Pointer, old, new unsafe.Pointer) bool
 
@@ -88,9 +93,44 @@ func rtMutexTryLock(state *int64) bool
 //go:linkname rtMutexUnlock C.__llgo2_mutex_unlock
 func rtMutexUnlock(state *int64)
 
-//llgo:nonblocking
-//go:linkname rtAtomicLoad64 C.__llgo2_atomic_load64
+//go:linkname rtAtomicLoad64 internal/runtime/atomic.Load64
 func rtAtomicLoad64(p *int64) int64
+
+//go:linkname rtAtomicLoadAcq64 internal/runtime/atomic.LoadAcq64
+func rtAtomicLoadAcq64(p *int64) int64
+
+//go:linkname rtAtomicStore64 internal/runtime/atomic.Store64
+func rtAtomicStore64(p *int64, v int64)
+
+//go:linkname rtAtomicStoreRel64 internal/runtime/atomic.StoreRel64
+func rtAtomicStoreRel64(p *int64, v int64)
+
+//go:linkname rtAtomicCAS64 internal/runtime/atomic.Cas64
+func rtAtomicCAS64(p *int64, old, new int64) bool
+
+//go:linkname rtAtomicAdd64 internal/runtime/atomic.Xadd64
+func rtAtomicAdd64(p *int64, delta int64) int64
+
+//llgo:nonblocking
+//go:linkname rtCurPID C.__llgo2_cur_pid
+func rtCurPID() int64
+
+//llgo:nonblocking
+//go:linkname rtTimerSeq C.__llgo2_timer_seq
+func rtTimerSeq() uint32
+
+//llgo:nonblocking
+//go:linkname rtTimerWake C.__llgo2_timer_wake
+func rtTimerWake()
+
+//go:linkname rtTimerWait C.__llgo2_timer_wait
+func rtTimerWait(expectedSeq uint32, waitNs int64)
+
+//go:linkname rtSetMemoryLimit C.__llgo2_set_memory_limit
+func rtSetMemoryLimit(in int64) int64
+
+//go:linkname rtFreeOSMemory C.__llgo2_free_os_memory
+func rtFreeOSMemory()
 
 //go:linkname rtSemaAcquire C.__llgo2_sema_acquire
 func rtSemaAcquire(addr *uint32)

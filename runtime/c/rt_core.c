@@ -47,8 +47,6 @@ LLGO2_TLS llgo2_m_state* __llgo2_tls_m_state = &__llgo2_m_states[0];
 
 LLGO2_RT_DEF _Atomic uint64_t g_llgo2_total_mallocs = 0;
 LLGO2_RT_DEF _Atomic uint64_t g_llgo2_total_alloc_bytes = 0;
-LLGO2_RT_DEF LLGO2_TLS uint8_t* tls_bump_cur = NULL;
-LLGO2_RT_DEF LLGO2_TLS uint8_t* tls_bump_end = NULL;
 LLGO2_TLS void*                 __llgo2_tls_mc = NULL;
 LLGO2_RT_DEF int64_t*         g_mprof_rate_ptr = NULL;
 LLGO2_RT_DEF LLGO2_TLS uint8_t tls_in_mprof = 0;
@@ -199,6 +197,8 @@ void __llgo2_rt_init(void) {
 }
 
 void __llgo2_rt_exit_main(void) {
+    extern void __llgo2_timer_wake(void);
+    __llgo2_timer_wake();
 #if LLGO2_HAS_STACKFUL
     // If main() resumed and completed on a worker M rather than OS thread 0 (M0),
     // exit cleanly via exit(0) (flushing stdio/atexit) instead of returning into
@@ -258,7 +258,9 @@ int64_t __llgo2_set_gomaxprocs(int64_t n) {
 }
 
 int64_t __llgo2_time_ns(void) {
-#if LLGO2_HAS_PTHREAD
+#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
+    return (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#elif LLGO2_HAS_PTHREAD
     struct timespec ts;
     clock_gettime(LLGO2_CLOCK_MONO, &ts);
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;

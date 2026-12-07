@@ -18,7 +18,8 @@ static bool tryEmitGoAtomicIntrinsic(
     llvm::Type* lty,
     uint16_t nArgs) {
     auto& ul = fctx.ul;
-    if (ul.is_wasm || ul.word_size < 8 || nArgs == 0) return false;
+    if (nArgs == 0) return false;
+    const bool singleThreaded = (ul.is_wasm || ul.is_embedded || ul.word_size < 8);
     const std::string& sym = wv.aux_sym;
     const bool isSync = sym.rfind("sync/atomic.", 0) == 0;
     const bool isRT = !isSync && (sym.rfind("internal/runtime/atomic.", 0) == 0 ||
@@ -38,11 +39,14 @@ static bool tryEmitGoAtomicIntrinsic(
     llvm::Value* addr = llvals[fctx.arg_of(wv, 0)];
     if (!addr || !addr->getType()->isPointerTy()) return false;
 
+    auto effAlign = [&](uint64_t align) -> uint64_t {
+        return singleThreaded ? std::min<uint64_t>(align, ul.ptr_size) : align;
+    };
     auto emitLoad = [&](llvm::Type* valTy, uint64_t align, llvm::AtomicOrdering ord) -> bool {
         if (nArgs != 1) return false;
         auto* ld = builder.CreateLoad(valTy, addr);
-        ld->setAlignment(llvm::Align(align));
-        ld->setAtomic(ord);
+        ld->setAlignment(llvm::Align(effAlign(align)));
+        if (!singleThreaded) ld->setAtomic(ord);
         if (lty && !lty->isVoidTy()) {
             llvals[vid] = ul.coerceValue(builder, ld, lty, ul.isUnsignedType(wv.type));
         }
@@ -57,8 +61,8 @@ static bool tryEmitGoAtomicIntrinsic(
             emit_wb_ptr_before(fctx, addr, v);
         }
         auto* st = builder.CreateStore(v, addr);
-        st->setAlignment(llvm::Align(align));
-        st->setAtomic(ord);
+        st->setAlignment(llvm::Align(effAlign(align)));
+        if (!singleThreaded) st->setAtomic(ord);
         return true;
     };
     auto emitAdd = [&](llvm::Type* valTy, uint64_t align) -> bool {
@@ -66,10 +70,19 @@ static bool tryEmitGoAtomicIntrinsic(
         llvm::Value* d = llvals[fctx.arg_of(wv, 1)];
         if (!d) return false;
         d = ul.coerceValue(builder, d, valTy, false);
-        auto* old = builder.CreateAtomicRMW(
-            llvm::AtomicRMWInst::Add, addr, d, llvm::MaybeAlign(align),
-            llvm::AtomicOrdering::SequentiallyConsistent);
-        llvm::Value* nv = builder.CreateAdd(old, d);
+        llvm::Value* nv = nullptr;
+        if (singleThreaded) {
+            auto* old = builder.CreateLoad(valTy, addr);
+            old->setAlignment(llvm::Align(effAlign(align)));
+            nv = builder.CreateAdd(old, d);
+            auto* st = builder.CreateStore(nv, addr);
+            st->setAlignment(llvm::Align(effAlign(align)));
+        } else {
+            auto* old = builder.CreateAtomicRMW(
+                llvm::AtomicRMWInst::Add, addr, d, llvm::MaybeAlign(align),
+                llvm::AtomicOrdering::SequentiallyConsistent);
+            nv = builder.CreateAdd(old, d);
+        }
         if (lty && !lty->isVoidTy()) {
             llvals[vid] = ul.coerceValue(builder, nv, lty, ul.isUnsignedType(wv.type));
         }
@@ -83,9 +96,21 @@ static bool tryEmitGoAtomicIntrinsic(
         if (wb && valTy == ptrTy) {
             emit_wb_ptr_before(fctx, addr, v);
         }
-        auto* old = builder.CreateAtomicRMW(
-            op, addr, v, llvm::MaybeAlign(align),
-            llvm::AtomicOrdering::SequentiallyConsistent);
+        llvm::Value* old = nullptr;
+        if (singleThreaded) {
+            auto* cur = builder.CreateLoad(valTy, addr);
+            cur->setAlignment(llvm::Align(effAlign(align)));
+            old = cur;
+            llvm::Value* nv = v;
+            if (op == llvm::AtomicRMWInst::And) nv = builder.CreateAnd(cur, v);
+            else if (op == llvm::AtomicRMWInst::Or) nv = builder.CreateOr(cur, v);
+            auto* st = builder.CreateStore(nv, addr);
+            st->setAlignment(llvm::Align(effAlign(align)));
+        } else {
+            old = builder.CreateAtomicRMW(
+                op, addr, v, llvm::MaybeAlign(align),
+                llvm::AtomicOrdering::SequentiallyConsistent);
+        }
         if (lty && !lty->isVoidTy()) {
             llvals[vid] = ul.coerceValue(builder, old, lty, ul.isUnsignedType(wv.type));
         }
@@ -100,6 +125,16 @@ static bool tryEmitGoAtomicIntrinsic(
         newV = ul.coerceValue(builder, newV, valTy, false);
         if (wb && valTy == ptrTy) {
             emit_wb_ptr_before(fctx, addr, newV);
+        }
+        if (singleThreaded) {
+            auto* cur = builder.CreateLoad(valTy, addr);
+            cur->setAlignment(llvm::Align(effAlign(align)));
+            llvm::Value* eq = builder.CreateICmpEQ(cur, oldV);
+            llvm::Value* nextV = builder.CreateSelect(eq, newV, cur);
+            auto* st = builder.CreateStore(nextV, addr);
+            st->setAlignment(llvm::Align(effAlign(align)));
+            llvals[vid] = eq;
+            return true;
         }
         auto* cx = builder.CreateAtomicCmpXchg(
             addr, oldV, newV, llvm::MaybeAlign(align),

@@ -160,8 +160,9 @@ typedef struct llgo2_page_chunk {
     void*                    raw_base;
     size_t                   raw_size;
     uintptr_t                base;
-    uint64_t                 free_bits[LLGO2_PAGE_CHUNK_WORDS]; // 1 = free 8 KiB page
-    uint64_t                 zero_bits[LLGO2_PAGE_CHUNK_WORDS]; // 1 = OS-fresh zeroed page
+    uint64_t                 free_bits[LLGO2_PAGE_CHUNK_WORDS];      // 1 = free 8 KiB page
+    uint64_t                 zero_bits[LLGO2_PAGE_CHUNK_WORDS];      // 1 = OS-fresh zeroed page
+    uint64_t                 scavenged_bits[LLGO2_PAGE_CHUNK_WORDS]; // 1 = advised reusable/dontneed
     uint16_t                 total_pages;
     uint16_t                 free_pages;
     uint16_t                 idle_cycles;
@@ -394,6 +395,8 @@ static _Atomic int64_t   g_gc_cycles = 0;
 static _Atomic int64_t   g_gc_alloc_since_gc = 0;
 static _Atomic int64_t   g_gc_next_threshold = 8 * 1024 * 1024;
 static _Atomic int32_t   g_gc_percent = 100;
+static _Atomic int64_t   g_gc_mem_limit = INT64_MAX;
+static _Atomic int32_t   g_gc_env_inited = 0;
 static _Atomic int64_t   g_gc_live_bytes_atomic = 0;
 static _Atomic int64_t   g_gc_heap_sys_atomic = 0;
 static _Atomic uint32_t  g_gc_in_progress = 0;
@@ -567,21 +570,93 @@ static inline void gc_hard_unlock(void) {
 #endif
 }
 
+static int64_t gc_parse_mem_limit_env(const char* s) {
+    if (!s || !*s) return INT64_MAX;
+    if (strcmp(s, "off") == 0) return INT64_MAX;
+    uint64_t val = 0;
+    const char* p = s;
+    if (*p < '0' || *p > '9') return INT64_MAX;
+    while (*p >= '0' && *p <= '9') {
+        uint64_t d = (uint64_t)(*p - '0');
+        if (val > ((uint64_t)INT64_MAX - d) / 10u) return INT64_MAX;
+        val = val * 10u + d;
+        p++;
+    }
+    uint64_t mult = 1u;
+    if (*p == '\0' || strcmp(p, "B") == 0) mult = 1u;
+    else if (strcmp(p, "KiB") == 0) mult = 1024u;
+    else if (strcmp(p, "MiB") == 0) mult = 1024u * 1024u;
+    else if (strcmp(p, "GiB") == 0) mult = 1024u * 1024u * 1024u;
+    else if (strcmp(p, "TiB") == 0) mult = 1024ULL * 1024ULL * 1024ULL * 1024ULL;
+    else return INT64_MAX;
+    if (val > (uint64_t)INT64_MAX / mult) return INT64_MAX;
+    return (int64_t)(val * mult);
+}
+
+static void gc_init_env_once(void) {
+    if (__builtin_expect(atomic_load_explicit(&g_gc_env_inited, memory_order_acquire) != 0, 1)) return;
+    if (atomic_exchange_explicit(&g_gc_env_inited, 1, memory_order_acq_rel) == 0) {
+        const char* gogc = getenv("GOGC");
+        if (gogc && *gogc) {
+            if (strcmp(gogc, "off") == 0) {
+                atomic_store_explicit(&g_gc_percent, -1, memory_order_relaxed);
+            } else {
+                int v = atoi(gogc);
+                atomic_store_explicit(&g_gc_percent, (int32_t)v, memory_order_relaxed);
+            }
+        }
+        const char* ml = getenv("GOMEMLIMIT");
+        if (ml && *ml) {
+            int64_t lim = gc_parse_mem_limit_env(ml);
+            atomic_store_explicit(&g_gc_mem_limit, lim, memory_order_relaxed);
+        }
+    }
+}
+
 static inline int64_t gc_compute_threshold(int64_t live_bytes, int32_t pct) {
-    if (pct < 0) return INT64_MAX;
-    if (pct == 0) return 512 * 1024;
-    int64_t base = live_bytes < (4 * 1024 * 1024) ? (4 * 1024 * 1024) : live_bytes;
-    if (pct > 1000000) return INT64_MAX / 2;
-    int64_t t = (base / 100) * (int64_t)pct;
-    if (t < 4 * 1024 * 1024) t = 4 * 1024 * 1024;
+    gc_init_env_once();
+    int64_t limit = atomic_load_explicit(&g_gc_mem_limit, memory_order_relaxed);
+    int64_t t = INT64_MAX;
+    if (pct == 0) {
+        t = 512 * 1024;
+    } else if (pct > 0) {
+        int64_t base = live_bytes < (4 * 1024 * 1024) ? (4 * 1024 * 1024) : live_bytes;
+        if (pct > 1000000) {
+            t = INT64_MAX / 2;
+        } else {
+            t = (base / 100) * (int64_t)pct;
+            if (t < 4 * 1024 * 1024) t = 4 * 1024 * 1024;
+        }
+    }
+    if (limit > 0 && limit < INT64_MAX) {
+        // Soft GOMEMLIMIT pacer: keep live + headroom inside limit, with 256 KiB floor
+        // to avoid degenerate continuous GC thrashing if live set itself exceeds limit.
+        int64_t headroom = limit - live_bytes;
+        if (headroom < 256 * 1024) headroom = 256 * 1024;
+        if (headroom < t) t = headroom;
+    }
     return t;
 }
 
 int32_t __llgo2_set_gc_percent(int32_t in) {
+    gc_init_env_once();
     int32_t old = atomic_exchange_explicit(&g_gc_percent, in, memory_order_acq_rel);
     int64_t live = atomic_load_explicit(&g_gc_live_bytes_atomic, memory_order_relaxed);
     int64_t thresh = gc_compute_threshold(live, in);
     atomic_store_explicit(&g_gc_next_threshold, thresh, memory_order_release);
+    return old;
+}
+
+int64_t __llgo2_set_memory_limit(int64_t in) {
+    gc_init_env_once();
+    int64_t old = atomic_load_explicit(&g_gc_mem_limit, memory_order_acquire);
+    if (in >= 0) {
+        old = atomic_exchange_explicit(&g_gc_mem_limit, in, memory_order_acq_rel);
+        int64_t live = atomic_load_explicit(&g_gc_live_bytes_atomic, memory_order_relaxed);
+        int32_t pct = atomic_load_explicit(&g_gc_percent, memory_order_relaxed);
+        int64_t thresh = gc_compute_threshold(live, pct);
+        atomic_store_explicit(&g_gc_next_threshold, thresh, memory_order_release);
+    }
     return old;
 }
 
@@ -947,6 +1022,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) bool gc_page_alloc_locked(size_
         if ((chosen->zero_bits[w] & mask) != mask) all_zero = false;
         chosen->free_bits[w] &= ~mask;
         chosen->zero_bits[w] &= ~mask;
+        chosen->scavenged_bits[w] &= ~mask;
         rem -= take;
         w++;
         b = 0;
@@ -3457,28 +3533,73 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
             }
         }
     }
-    // Scavenge completely empty 4 MiB coalescing page chunks beyond warm working-set headroom.
+    // Scavenge completely empty 4 MiB coalescing page chunks beyond warm working-set headroom,
+    // and lazily madvise large contiguous free runs (>= 128 KiB) in partial chunks once per run.
     llgo2_page_chunk* dead_pchunks = NULL;
     {
+        int64_t mem_lim = atomic_load_explicit(&g_gc_mem_limit, memory_order_relaxed);
         size_t keep_free_pgs = (live_bytes > 0) ? ((size_t)live_bytes >> LLGO2_SPAN_SHIFT) : 0u;
-        if (keep_free_pgs < 2048u) keep_free_pgs = 2048u; // >= 16 MiB warm headroom
-        if (keep_free_pgs > 6144u) keep_free_pgs = 6144u; // <= 48 MiB cap for compact RSS
+        if (keep_free_pgs < 1024u) keep_free_pgs = 1024u; // >= 8 MiB warm headroom (compact RSS)
+        if (keep_free_pgs > 3072u) keep_free_pgs = 3072u; // <= 24 MiB cap
+        if (mem_lim > 0 && mem_lim < INT64_MAX) {
+            keep_free_pgs = 256u; // 2 MiB under explicit GOMEMLIMIT
+        }
+        size_t scav_budget_pgs = (g_page_free_pages > keep_free_pgs) ? (g_page_free_pages - keep_free_pgs) : 0u;
         llgo2_page_chunk** pp = &g_page_chunks;
         while (*pp != NULL) {
             llgo2_page_chunk* pch = *pp;
             if (pch->free_pages == pch->total_pages) {
                 pch->idle_cycles++;
                 if (g_page_free_pages > keep_free_pgs &&
-                    (pch->idle_cycles >= 2u || g_page_free_pages > keep_free_pgs * 2u)) {
+                    (pch->idle_cycles >= 1u || g_page_free_pages > keep_free_pgs * 2u)) {
                     *pp = pch->next;
                     pch->next = dead_pchunks;
                     dead_pchunks = pch;
                     g_page_free_pages -= pch->free_pages;
+                    if (scav_budget_pgs >= pch->free_pages) scav_budget_pgs -= pch->free_pages;
+                    else scav_budget_pgs = 0u;
                     atomic_fetch_sub_explicit(&g_gc_heap_sys_atomic, (int64_t)pch->raw_size, memory_order_relaxed);
                     continue;
                 }
             } else {
                 pch->idle_cycles = 0;
+                if (mem_lim > 0 && mem_lim < INT64_MAX && scav_budget_pgs >= 16u && pch->free_pages >= 16u) {
+                    uint32_t run_start = 0, run_len = 0;
+                    for (uint32_t p = 0; p <= pch->total_pages; p++) {
+                        bool avail = false;
+                        if (p < pch->total_pages) {
+                            uint32_t w = p >> 6, b = p & 63u;
+                            uint64_t bit = 1ULL << b;
+                            avail = ((pch->free_bits[w] & bit) != 0ULL) && ((pch->scavenged_bits[w] & bit) == 0ULL);
+                        }
+                        if (avail) {
+                            if (run_len == 0) run_start = p;
+                            run_len++;
+                        } else {
+                            if (run_len >= 16u) {
+                                size_t adv_bytes = (size_t)run_len << LLGO2_SPAN_SHIFT;
+                                void* adv_ptr = (void*)(pch->base + ((size_t)run_start << LLGO2_SPAN_SHIFT));
+#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
+                                madvise(adv_ptr, adv_bytes, MADV_FREE_REUSABLE);
+#elif defined(__linux__) && LLGO2_HAS_PTHREAD
+                                madvise(adv_ptr, adv_bytes, MADV_DONTNEED);
+#else
+                                (void)adv_ptr; (void)adv_bytes;
+#endif
+                                for (uint32_t q = run_start; q < run_start + run_len; q++) {
+                                    pch->scavenged_bits[q >> 6] |= (1ULL << (q & 63u));
+#if defined(__linux__) && LLGO2_HAS_PTHREAD
+                                    pch->zero_bits[q >> 6] |= (1ULL << (q & 63u));
+#endif
+                                }
+                                if (scav_budget_pgs >= run_len) scav_budget_pgs -= run_len;
+                                else scav_budget_pgs = 0u;
+                                if (scav_budget_pgs < 16u) break;
+                            }
+                            run_len = 0;
+                        }
+                    }
+                }
             }
             pp = &pch->next;
         }
@@ -3624,6 +3745,123 @@ bool __llgo2_gc_is_heap_ptr(void* p) {
 
 void __llgo2_set_preempt(int32_t v) {
     atomic_store_explicit(&__llgo2_preempt_flag, v, memory_order_relaxed);
+}
+
+static void gc_madvise_free_bytes(void* p, size_t bytes) {
+    if (!p || bytes == 0) return;
+#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
+    madvise(p, bytes, MADV_FREE_REUSABLE);
+#elif defined(__linux__) && LLGO2_HAS_PTHREAD
+    madvise(p, bytes, MADV_DONTNEED);
+#endif
+}
+
+LLGO2_COLD_SIZE void __llgo2_free_os_memory(void) {
+    __llgo2_gc_collect();
+    llgo2_gc_span* dead_large = NULL;
+    llgo2_page_chunk* dead_pchunks = NULL;
+    llgo2_gc_chunk* dead_chunks = NULL;
+    gc_hard_lock();
+    // 1. Evict all cached large spans back to page pool or direct unmap.
+    for (size_t np = 1; np <= LLGO2_LARGE_CACHE_MAX_PGS; np++) {
+        llgo2_gc_span* s = g_gc_large_cache[np];
+        g_gc_large_cache[np] = NULL;
+        while (s != NULL) {
+            llgo2_gc_span* next = s->all_next;
+            s->all_next = NULL;
+            size_t map_bytes = s->npages << LLGO2_SPAN_SHIFT;
+            if (g_gc_large_cache_bytes >= map_bytes) g_gc_large_cache_bytes -= map_bytes;
+            else g_gc_large_cache_bytes = 0;
+            if (s->page_chunk != NULL) {
+                gc_page_free_locked(s->page_chunk, s->page_idx, s->npages);
+                gc_free_span_struct_locked(s);
+            } else {
+                s->all_next = dead_large;
+                dead_large = s;
+                atomic_fetch_sub_explicit(&g_gc_heap_sys_atomic, (int64_t)map_bytes, memory_order_relaxed);
+            }
+            s = next;
+        }
+    }
+    // 2. Unmap all completely empty coalescing page chunks; madvise partial chunks' free runs.
+    llgo2_page_chunk** pp = &g_page_chunks;
+    while (*pp != NULL) {
+        llgo2_page_chunk* pch = *pp;
+        if (pch->free_pages == pch->total_pages) {
+            *pp = pch->next;
+            pch->next = dead_pchunks;
+            dead_pchunks = pch;
+            g_page_free_pages -= pch->free_pages;
+            atomic_fetch_sub_explicit(&g_gc_heap_sys_atomic, (int64_t)pch->raw_size, memory_order_relaxed);
+            continue;
+        }
+        // Advise OS to reclaim contiguous free page runs >= 64 KiB in partial chunks.
+        uint32_t run_start = 0, run_len = 0;
+        for (uint32_t p = 0; p < pch->total_pages; p++) {
+            uint32_t w = p >> 6, b = p & 63u;
+            bool is_free = ((pch->free_bits[w] >> b) & 1ULL) != 0ULL;
+            if (is_free) {
+                if (run_len == 0) run_start = p;
+                run_len++;
+            } else {
+                if (run_len >= 8u) {
+                    gc_madvise_free_bytes((void*)(pch->base + ((size_t)run_start << LLGO2_SPAN_SHIFT)),
+                                         (size_t)run_len << LLGO2_SPAN_SHIFT);
+                }
+                run_len = 0;
+            }
+        }
+        if (run_len >= 8u) {
+            gc_madvise_free_bytes((void*)(pch->base + ((size_t)run_start << LLGO2_SPAN_SHIFT)),
+                                 (size_t)run_len << LLGO2_SPAN_SHIFT);
+        }
+        pp = &pch->next;
+    }
+    // 3. Unmap completely empty small-span chunks.
+    llgo2_gc_chunk** cp = &g_gc_chunks;
+    while (*cp != NULL) {
+        llgo2_gc_chunk* ch = *cp;
+        if (ch != g_gc_cur_chunk && ch->live_spans == 0 && ch->bump_off >= ch->size) {
+            llgo2_gc_span** fp = &g_gc_free_spans;
+            while (*fp != NULL) {
+                if ((*fp)->chunk == ch) {
+                    llgo2_gc_span* ds = *fp;
+                    *fp = ds->bin_next;
+                    g_gc_free_span_count--;
+                    gc_free_span_struct_locked(ds);
+                } else {
+                    fp = &(*fp)->bin_next;
+                }
+            }
+            *cp = ch->next;
+            ch->next = dead_chunks;
+            dead_chunks = ch;
+            atomic_fetch_sub_explicit(&g_gc_heap_sys_atomic, (int64_t)ch->size, memory_order_relaxed);
+            continue;
+        }
+        cp = &ch->next;
+    }
+    gc_hard_unlock();
+    while (dead_large != NULL) {
+        llgo2_gc_span* s = dead_large;
+        dead_large = s->all_next;
+        gc_mmap_free_bytes((void*)s->base, s->npages << LLGO2_SPAN_SHIFT);
+        gc_hard_lock();
+        gc_free_span_struct_locked(s);
+        gc_hard_unlock();
+    }
+    while (dead_pchunks != NULL) {
+        llgo2_page_chunk* pch = dead_pchunks;
+        dead_pchunks = pch->next;
+        gc_mmap_free_bytes(pch->raw_base, pch->raw_size);
+        free(pch);
+    }
+    while (dead_chunks != NULL) {
+        llgo2_gc_chunk* ch = dead_chunks;
+        dead_chunks = ch->next;
+        gc_mmap_free_bytes((void*)ch->base, ch->size);
+        free(ch);
+    }
 }
 
 // M28: Fork-safety hooks wired to syscall.runtime_{BeforeFork,AfterFork,AfterForkInChild}.

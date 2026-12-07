@@ -81,7 +81,9 @@ void* __llgo2_atomic_swap_ptr(void** addr, void* new_val) {
 }
 
 int64_t __llgo2_nanotime(void) {
-#if LLGO2_HAS_PTHREAD
+#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
+    return (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#elif LLGO2_HAS_PTHREAD
     struct timespec ts;
     clock_gettime(LLGO2_CLOCK_MONO, &ts);
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
@@ -531,6 +533,26 @@ static _Atomic int64_t g_pin_tid_seq = 0;
 static LLGO2_TLS int64_t tls_pin_tid = -1;
 #endif
 
+int64_t __llgo2_cur_pid(void) {
+#if LLGO2_HAS_PTHREAD
+    llgo2_m_state* m = __llgo2_tls_m_state;
+    if (__builtin_expect(m != NULL, 1)) {
+        llgo2_p* p = atomic_load_explicit(&m->cur_p, memory_order_relaxed);
+        if (__builtin_expect(p != NULL, 1)) {
+            return (int64_t)p->id;
+        }
+    }
+    int64_t tid = tls_pin_tid;
+    if (tid < 0) {
+        tid = atomic_fetch_add_explicit(&g_pin_tid_seq, 1, memory_order_relaxed);
+        tls_pin_tid = tid;
+    }
+    return tid & 63;
+#else
+    return 0;
+#endif
+}
+
 int64_t __llgo2_proc_pin(void) {
 #if LLGO2_HAS_PTHREAD
     llgo2_m_state* m = __llgo2_tls_m_state;
@@ -677,6 +699,46 @@ void __llgo2_sleep_ns(int64_t ns) {
         atomic_store_explicit(&my_m->parked_fp, 0u, memory_order_release);
         atomic_store_explicit(&my_m->wait_reason, LLGO2_WAIT_RUNNING, memory_order_release);
     }
+#endif
+}
+
+// --- Event-Driven Zero-Polling Timer Futex Wait/Wake ---
+static _Atomic uint32_t g_timer_wake_seq = 0;
+
+uint32_t __llgo2_timer_seq(void) {
+    return atomic_load_explicit(&g_timer_wake_seq, memory_order_acquire);
+}
+
+void __llgo2_timer_wake(void) {
+    atomic_fetch_add_explicit(&g_timer_wake_seq, 1u, memory_order_release);
+#if LLGO2_HAS_PTHREAD
+    llgo2_futex_wake(&g_timer_wake_seq, 1);
+#endif
+}
+
+void __llgo2_timer_wait(uint32_t expected_seq, int64_t wait_ns) {
+#if LLGO2_HAS_PTHREAD
+    if (atomic_load_explicit(&g_timer_wake_seq, memory_order_acquire) != expected_seq) return;
+    llgo2_m_state* my_m = __llgo2_cur_m();
+    if (my_m) {
+        if (!my_m->gc_stack_hi) my_m->gc_stack_hi = llgo2_current_stack_top();
+        atomic_store_explicit(&my_m->wait_reason, LLGO2_WAIT_SLEEP, memory_order_release);
+        atomic_store_explicit(&my_m->parked_fp, (uintptr_t)__builtin_frame_address(0), memory_order_release);
+    }
+    __llgo2_entersyscall();
+    if (wait_ns < 0) {
+        llgo2_futex_wait(&g_timer_wake_seq, expected_seq);
+    } else if (wait_ns > 0) {
+        llgo2_futex_wait_timeout(&g_timer_wake_seq, expected_seq, wait_ns);
+    }
+    __llgo2_exitsyscall();
+    my_m = __llgo2_cur_m();
+    if (my_m) {
+        atomic_store_explicit(&my_m->parked_fp, 0u, memory_order_release);
+        atomic_store_explicit(&my_m->wait_reason, LLGO2_WAIT_RUNNING, memory_order_release);
+    }
+#else
+    (void)expected_seq; (void)wait_ns;
 #endif
 }
 
