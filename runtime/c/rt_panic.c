@@ -152,6 +152,12 @@ static LLGO2_COLD_SIZE void llgo2_panic_abort_ex(void* vtable, void* data, const
         if (shi <= fp || (shi - fp) > (64u * 1024u * 1024u)) shi = 0;
         n = llgo2_walk_fp_pairs(fp, fp, shi, fallback_pcs, NULL, 256);
         pcs = fallback_pcs;
+        int64_t skip = 0;
+        while (skip < n && skip < 16 && llgo2_is_panic_helper_pc(pcs[skip])) {
+            skip++;
+        }
+        pcs += skip;
+        n -= skip;
 #else
         n = 0;
 #endif
@@ -314,6 +320,7 @@ LLGO2_RT_DEF bool llgo2_is_panic_helper_pc(uintptr_t raw_pc) {
     if (strncmp(s, "__llgo2_", 8) == 0 || strncmp(s, "___llgo2_", 9) == 0) return true;
     if (strncmp(s, "llgo2_", 6) == 0 || strncmp(s, "_llgo2_", 7) == 0) return true;
     if (strncmp(s, "panic_throw_", 12) == 0 || strncmp(s, "_panic_throw_", 13) == 0) return true;
+    if (strncmp(s, "sjlj_", 5) == 0 || strncmp(s, "_sjlj_", 6) == 0) return true;
     // With -fvisibility=hidden, dladdr maps hidden C panic/signal helpers onto
     // the nearest preceding exported Go symbol; trust pclntab when populated.
     return __llgo2_pcln_has_entries();

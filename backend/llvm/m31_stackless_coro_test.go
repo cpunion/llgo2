@@ -214,7 +214,7 @@ func main() {
 		".hashWriteOnly",
 		".pureClosureCall",
 		".constLocalClosureCall",
-		".valBlockingReader.ReadVal$iface",
+		".valBlockingReader.ReadVal$direct$iface",
 	}
 	for _, base := range mustExistPure {
 		if !strings.Contains(syms, base+"\n") && !strings.Contains(syms, base+"\r") {

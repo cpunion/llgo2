@@ -7,6 +7,10 @@ flakes:
     directive: run
     case: fixedbugs/issue75764.go
     reason: "flaky timing ratio on hosted macOS VM runners (e.g. 9.85 vs 9 threshold)"
+  - platform: windows/arm64
+    directive: run
+    case: fixedbugs/issue75764.go
+    reason: "flaky timing ratio on hosted Windows VM runners (e.g. 9.71 vs 9 threshold)"
 xfails:
   # Cross-platform known runtime / GC / reflect issues under Stage 2B/3B
   - platform: darwin/arm64

@@ -106,7 +106,7 @@ static inline void sjlj_free_snap(llgo2_panic_frame* f) {
 #endif
 }
 
-static inline void* sjlj_caller_fp(void) {
+static __attribute__((always_inline)) inline void* sjlj_caller_fp(void) {
 #if LLGO2_HAS_WINDOWS && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
     void* fp = __builtin_frame_address(0);
     if (fp && (((uintptr_t)fp & 7u) == 0)) {

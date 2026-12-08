@@ -126,7 +126,7 @@ extern char** environ;
 void __llgo2_coro_nosuspend_enter(void);
 void __llgo2_coro_nosuspend_exit(void);
 
-static inline void llgo2_call_fv0(void* fv) {
+static __attribute__((always_inline)) inline void llgo2_call_fv0(void* fv) {
     if (!fv) return;
     void* fn = *(void**)fv;
     if (!fn) return;
