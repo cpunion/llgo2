@@ -94,17 +94,24 @@ def main() -> int:
     failed: list[tuple[str, int, str]] = []
     t0 = time.monotonic()
 
+    test_go_mod = (root / "test" / "go.mod").is_file()
     print(
         f"Running {len(packages)} test packages with {llgo2_bin} (-O {args.opt}, timeout={args.timeout}s)",
         flush=True,
     )
     for idx, pkg in enumerate(packages, 1):
-        pkg_arg = "./" + pkg
+        if test_go_mod and (pkg == "test" or pkg.startswith("test/")):
+            run_cwd = root / "test"
+            sub = pkg.removeprefix("test/") if pkg.startswith("test/") else ""
+            pkg_arg = "./" + sub if sub else "."
+        else:
+            run_cwd = root
+            pkg_arg = "./" + pkg
         cmd = [llgo2_bin, "test", "-O", args.opt, pkg_arg]
         try:
             proc = subprocess.run(
                 cmd,
-                cwd=str(root),
+                cwd=str(run_cwd),
                 env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

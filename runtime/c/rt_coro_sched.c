@@ -1739,6 +1739,18 @@ void __llgo2_coro_select_park_blocking(void) {
                 atomic_store_explicit(&ch->has_select_send_waiters, 1u, memory_order_seq_cst);
             }
         }
+        if (!n->is_send && ch->cap == 0) {
+            llgo2_fast_lock(&ch->mu);
+            if (!ch->closed) {
+                void* prev_tag = ch->select_recv_tag;
+                void* new_tag = (prev_tag == NULL || prev_tag == (void*)c) ? (void*)c : LLGO2_SELECT_RECV_MULTI;
+                if (new_tag != prev_tag) {
+                    __atomic_store_n(&ch->select_recv_tag, new_tag, __ATOMIC_RELEASE);
+                }
+            }
+            llgo2_fast_unlock(&ch->mu);
+            select_wake_ch_senders_if_needed(ch);
+        }
     }
     atomic_thread_fence(memory_order_seq_cst);
     bool any_ready = false;

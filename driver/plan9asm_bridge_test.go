@@ -74,3 +74,55 @@ MAKE_FUNC_FN(·f1,1)
 		t.Fatalf("amd64 IR missing callq i_x")
 	}
 }
+
+func TestFixP9IRVperm2i128(t *testing.T) {
+	// 1. Direct pattern test
+	in := strings.Join([]string{
+		`  %t1 = bitcast <32 x i8> %y0 to <4 x i64>`,
+		`  %t2 = bitcast <32 x i8> %y1 to <4 x i64>`,
+		`  %t3 = shufflevector <4 x i64> %t1, <4 x i64> %t2, <4 x i32> <i32 3, i32 7, i32 0, i32 4>`,
+	}, "\n")
+	got := fixP9IRVperm2i128(in)
+	want := `<4 x i32> <i32 6, i32 7, i32 0, i32 1>`
+	if !strings.Contains(got, want) {
+		t.Fatalf("fixP9IRVperm2i128 direct mismatch:\ngot:\n%s\nwant substring: %s", got, want)
+	}
+
+	// 2. End-to-end p9ir.Parse + p9ir.Translate + fixP9IRVperm2i128 for sha512 VPERM2F128 forms
+	const asmSrc = `
+TEXT ·vpermTest(SB),$0-0
+	VPERM2F128 $0x03, Y6, Y7, Y0
+	VPERM2F128 $0x00, Y0, Y0, Y4
+	VPERM2F128 $0x11, Y7, Y7, Y2
+	RET
+`
+	file, err := p9ir.Parse(p9ir.ArchAMD64, asmSrc)
+	if err != nil {
+		t.Fatalf("p9ir.Parse: %v", err)
+	}
+	linuxAmd64, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	ir, err := p9ir.Translate(file, p9ir.Options{
+		TargetTriple: linuxAmd64.Triple,
+		Goarch:       "amd64",
+		ResolveSym:   llgo2ResolveSym("pkg", nil),
+		Sigs: map[string]p9ir.FuncSig{
+			"pkg.vpermTest": {Name: "pkg.vpermTest", Ret: p9ir.Void},
+		},
+	})
+	if err != nil {
+		t.Fatalf("p9ir.Translate: %v", err)
+	}
+	fixed := fixP9IRVperm2i128(ir)
+	for _, mask := range []string{
+		`<4 x i32> <i32 6, i32 7, i32 0, i32 1>`,
+		`<4 x i32> <i32 0, i32 1, i32 0, i32 1>`,
+		`<4 x i32> <i32 2, i32 3, i32 2, i32 3>`,
+	} {
+		if !strings.Contains(fixed, mask) {
+			t.Fatalf("fixed IR missing mask %s:\n%s", mask, fixed)
+		}
+	}
+}

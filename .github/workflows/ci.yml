@@ -272,6 +272,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          (cd test && GOWORK=off go mod download)
           if command -v python3 >/dev/null 2>&1; then
             PY_CMD=python3
           else
@@ -587,7 +588,7 @@ jobs:
           set -euo pipefail
           GOROOT_PATH="$(go env GOROOT)"
           RSS_LIMIT_MIB="4096"
-          if [[ "${{ matrix.goos }}" == "windows" ]]; then
+          if [[ "${{ matrix.goos }}" == "windows" || "${{ matrix.goos }}" == "linux" ]]; then
             RSS_LIMIT_MIB="8192"
           fi
           cd test

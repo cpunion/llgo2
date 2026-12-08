@@ -360,7 +360,7 @@ func Process(req Request) (*Result, error) {
 	}
 	cFlags := append([]string{"-O2", "-I" + objDir, "-I" + req.PkgDir}, cflags...)
 	if req.Target == nil || (!req.Target.IsWasm() && !req.Target.Embedded && req.Target.GOOS != "windows") {
-		cFlags = append(cFlags, "-funwind-tables", "-fexceptions", "-fno-omit-frame-pointer")
+		cFlags = append(cFlags, "-funwind-tables", "-fexceptions", "-fno-omit-frame-pointer", "-mno-omit-leaf-frame-pointer")
 	}
 	if req.EnableLTO {
 		cFlags = append([]string{"-flto=thin"}, cFlags...)

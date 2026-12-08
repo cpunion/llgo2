@@ -137,6 +137,9 @@ func translatePackageAsm(
 	if err != nil {
 		return "", fmt.Errorf("p9ir: %s: translate %s: %w", pkgPath, sfile, err)
 	}
+	if spec.GOARCH == "amd64" {
+		ir = fixP9IRVperm2i128(ir)
+	}
 	if len(extractedTramps) > 0 {
 		ir = stripExtractedTrampolineDecls(ir, extractedTramps)
 	}
@@ -1291,4 +1294,46 @@ func alignOff(off, a int64) int64 {
 		return off
 	}
 	return off + (a - m)
+}
+
+var vperm2i128ShufRe = regexp.MustCompile(`^(\s*%[A-Za-z0-9_.$]+\s*=\s*shufflevector\s+<4\s+x\s+i64>\s+%[A-Za-z0-9_.$]+,\s*<4\s+x\s+i64>\s+%[A-Za-z0-9_.$]+,\s*<4\s+x\s+i32>\s+)<i32\s+(\d+),\s*i32\s+(\d+),\s*i32\s+(\d+),\s*i32\s+(\d+)>(.*)$`)
+
+// fixP9IRVperm2i128 works around a VPERM2I128/VPERM2F128 mask bug in p9ir v0.1.1
+// where 128-bit lane indices (0..3) are emitted on <4 x i64> as <A, A+4, C, C+4>
+// instead of contiguous 64-bit element pairs <2*A, 2*A+1, 2*C, 2*C+1>.
+func fixP9IRVperm2i128(ir string) string {
+	if !strings.Contains(ir, "shufflevector <4 x i64>") {
+		return ir
+	}
+	lines := strings.Split(ir, "\n")
+	changed := false
+	for i := 2; i < len(lines); i++ {
+		l0 := lines[i-2]
+		l1 := lines[i-1]
+		if !strings.Contains(l0, "= bitcast <32 x i8> ") || !strings.HasSuffix(l0, " to <4 x i64>") ||
+			!strings.Contains(l1, "= bitcast <32 x i8> ") || !strings.HasSuffix(l1, " to <4 x i64>") {
+			continue
+		}
+		m := vperm2i128ShufRe.FindStringSubmatch(lines[i])
+		if m == nil {
+			continue
+		}
+		a, e0 := strconv.Atoi(m[2])
+		b, e1 := strconv.Atoi(m[3])
+		c, e2 := strconv.Atoi(m[4])
+		d, e3 := strconv.Atoi(m[5])
+		if e0 != nil || e1 != nil || e2 != nil || e3 != nil {
+			continue
+		}
+		if a < 0 || a > 3 || b != a+4 || c < 0 || c > 3 || d != c+4 {
+			continue
+		}
+		lines[i] = fmt.Sprintf("%s<i32 %d, i32 %d, i32 %d, i32 %d>%s",
+			m[1], a*2, a*2+1, c*2, c*2+1, m[6])
+		changed = true
+	}
+	if !changed {
+		return ir
+	}
+	return strings.Join(lines, "\n")
 }

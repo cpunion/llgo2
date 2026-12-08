@@ -574,6 +574,15 @@ LLGO2_COLD_SIZE void* __llgo2_netpoll_open_ex(uintptr_t fd, int32_t* out_errno) 
     ev.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET;
     ev.data.ptr = pd;
     if (epoll_ctl(g_netpoll_fd, EPOLL_CTL_ADD, ifd, &ev) != 0) {
+        int err = errno;
+        if (err == EPERM) {
+            if (flags >= 0 && (flags & O_NONBLOCK) == 0) {
+                fcntl(ifd, F_SETFL, flags);
+            }
+            if (out_errno) *out_errno = err;
+            pd_release(pd);
+            return NULL;
+        }
         pd->use_fallback_poll = 1;
     }
 #else

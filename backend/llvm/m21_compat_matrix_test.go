@@ -197,6 +197,9 @@ func main() {
 	defer be.Close()
 
 	outBin := filepath.Join(dir, "m21edge")
+	if runtime.GOOS == "windows" {
+		outBin += ".exe"
+	}
 	_, err = driver.BuildModule(driver.BuildModuleRequest{
 		ModuleDir:  dir,
 		EntryPkg:   ".",

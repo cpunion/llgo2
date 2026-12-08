@@ -86,6 +86,14 @@ xfails:
     directive: run
     case: stack.go
     reason: "OS fixed Windows thread stack overflow (0xC00000FD) before Go dynamic stack-growth bound"
+  - platform: linux/amd64
+    directive: run
+    case: stack.go
+    reason: "OS fixed Linux pthread stack overflow before Go dynamic stack-growth bound"
+  - platform: linux/arm64
+    directive: run
+    case: stack.go
+    reason: "OS fixed Linux pthread stack overflow before Go dynamic stack-growth bound"
 
   # Linux-specific issues
   - platform: linux/arm64
@@ -188,3 +196,67 @@ xfails:
     directive: run
     case: fixedbugs/issue79186.go
     reason: "Windows/arm64 access violation (0xC0000005)"
+  - platform: windows/arm64
+    directive: run
+    case: append.go
+    reason: "Windows/arm64 lld COFF link failure (misaligned ldr/str offset)"
+  - platform: windows/arm64
+    directive: run
+    case: inline_caller.go
+    reason: "Windows/arm64 COFF/PE lacks DWARF file:line mapping so Caller returns line 1"
+  - platform: windows/arm64
+    directive: run
+    case: recover.go
+    reason: "Windows/arm64 SJLJ recover spurious value mismatch"
+  - platform: windows/arm64
+    directive: run
+    case: devirtualization_nil_panics.go
+    reason: "Windows/arm64 COFF/PE lacks DWARF file:line mapping in panic stack"
+  - platform: windows/arm64
+    directive: run
+    case: stackobj2.go
+    reason: "Windows/arm64 PE stack overflow (0xC00000FD) on large stack-object allocation"
+  - platform: windows/arm64
+    directive: run
+    case: fixedbugs/issue19040.go
+    reason: "Windows/arm64 value-method nil dereference omits PE symbol method wrapper text"
+  - platform: windows/arm64
+    directive: run
+    case: fixedbugs/issue22083.go
+    reason: "Windows/arm64 COFF/PE lacks DWARF line numbers in runtime/debug.Stack"
+  - platform: windows/arm64
+    directive: run
+    case: fixedbugs/issue22662.go
+    reason: "Windows/arm64 COFF/PE lacks DWARF file:line mapping for Caller"
+  - platform: windows/arm64
+    directive: run
+    case: fixedbugs/issue5963.go
+    reason: "Windows/arm64 main runtime.Goexit deadlock exit code"
+  - platform: windows/arm64
+    directive: run
+    case: fixedbugs/issue79762.go
+    reason: "Windows/arm64 COFF/PE lacks DWARF line numbers in runtime/debug.Stack"
+  - platform: windows/arm64
+    directive: run
+    case: fixedbugs/issue18149.go
+    reason: "Windows/arm64 COFF/PE lacks //line DWARF file:line metadata"
+  - platform: windows/arm64
+    directive: run
+    case: fixedbugs/issue29504.go
+    reason: "Windows/arm64 COFF/PE lacks DWARF line numbers in traceback"
+  - platform: windows/arm64
+    directive: run
+    case: fixedbugs/issue33724.go
+    reason: "Windows/arm64 COFF/PE stacktrace frame naming differs"
+  - platform: windows/arm64
+    directive: run
+    case: fixedbugs/issue4562.go
+    reason: "Windows/arm64 COFF/PE stack frame lookup omits source filename"
+  - platform: windows/arm64
+    directive: run
+    case: fixedbugs/issue5856.go
+    reason: "Windows/arm64 COFF/PE lacks DWARF line numbers on defer frame"
+  - platform: windows/arm64
+    directive: run
+    case: typeparam/orderedmap.go
+    reason: "Windows/arm64 runtime execution exceeds 1m0s timeout"

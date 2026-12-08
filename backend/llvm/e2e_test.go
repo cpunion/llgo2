@@ -99,9 +99,14 @@ func main() {
 		if err := cmd.Run(); err != nil {
 			t.Fatalf("running llgo2 binary (opt=%d) failed: %v\nstderr:\n%s", opt, err, gotErr.String())
 		}
-		if gotOut.String() != wantOut || gotErr.String() != wantErr {
+		norm := func(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }
+		gotOutNorm := norm(gotOut.String())
+		gotErrNorm := norm(gotErr.String())
+		wantOutNorm := norm(wantOut)
+		wantErrNorm := norm(wantErr)
+		if gotOutNorm != wantOutNorm || gotErrNorm != wantErrNorm {
 			t.Fatalf("differential mismatch (opt=%d):\ngot  stdout=%q stderr=%q\nwant stdout=%q stderr=%q",
-				opt, gotOut.String(), gotErr.String(), wantOut, wantErr)
+				opt, gotOutNorm, gotErrNorm, wantOutNorm, wantErrNorm)
 		}
 	}
 }
