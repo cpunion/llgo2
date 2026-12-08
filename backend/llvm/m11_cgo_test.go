@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -241,7 +242,7 @@ func main() {
 	if err != nil {
 		t.Fatalf("bindings trampoline run failed: %v\n%s", err, string(out))
 	}
-	if string(out) != "binding=42\n" {
+	if strings.ReplaceAll(string(out), "\r\n", "\n") != "binding=42\n" {
 		t.Fatalf("got %q, want %q", string(out), "binding=42\n")
 	}
 }

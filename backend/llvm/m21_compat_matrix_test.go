@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xgo-dev/llgo2/backend"
 	"github.com/xgo-dev/llgo2/backend/llvm"
@@ -210,7 +211,9 @@ func main() {
 	if err != nil {
 		t.Fatalf("BuildModule failed: %v", err)
 	}
-	out, err := exec.CommandContext(context.Background(), outBin).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, outBin).CombinedOutput()
 	if err != nil {
 		t.Fatalf("run failed: %v\n%s", err, out)
 	}

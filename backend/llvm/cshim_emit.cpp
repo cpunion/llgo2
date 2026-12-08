@@ -1355,8 +1355,9 @@ int llgo2_compile_unit(llgo2_session* sess,
                         }
                     } else if (ld.op == OpCall && valBlock[ldId] == valBlock[vid] &&
                                sameOrFreshAllocMem(stMem, ldId) && dstId < n_vals &&
-                               (wf.values[dstId].op == OpAlloc || wf.values[dstId].op == OpGlobalAddr ||
-                                (valBlock[dstId] == valBlock[ldId] && valPos[dstId] < valPos[ldId]))) {
+                               ((valBlock[dstId] == valBlock[ldId] && valPos[dstId] < valPos[ldId]) ||
+                                ((wf.values[dstId].op == OpAlloc || wf.values[dstId].op == OpGlobalAddr) &&
+                                 valBlock[dstId] < valBlock[ldId]))) {
                         llvm::Type* cTy = ul.toLLVMType(ld.type);
                         if (go_type_uses_sret(mod, cTy)) {
                             callSRetDst[ldId] = dstId;

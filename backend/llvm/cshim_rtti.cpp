@@ -2314,6 +2314,9 @@ void emit_module_epilogue(llgo2_session* sess,
                     rb.CreateCall(ul.getOrDeclareRuntime("__llgo2_sched_begin_main"));
                 }
                 rb.CreateCall(goMain);
+                if (entry_main_is_coro) {
+                    rb.CreateCall(ul.getOrDeclareRuntime("__llgo2_sched_run"));
+                }
                 rb.CreateRetVoid();
             }
             auto* rtGoexitFn = llvm::Function::Create(rtMainTy, llvm::GlobalValue::ExternalLinkage, "runtime.goexit", &mod);
@@ -2326,9 +2329,7 @@ void emit_module_epilogue(llgo2_session* sess,
                 gb.CreateRetVoid();
             }
             mb.CreateCall(rtGoexitFn);
-            if (entry_main_is_coro) {
-                mb.CreateCall(ul.getOrDeclareRuntime("__llgo2_sched_run"));
-            } else if (!ul.is_wasm && !ul.is_embedded && uses_conc) {
+            if (!entry_main_is_coro && !ul.is_wasm && !ul.is_embedded && uses_conc) {
                 mb.CreateCall(ul.getOrDeclareRuntime("__llgo2_rt_exit_main"));
             }
             if (!ul.is_wasm && !ul.is_embedded && !has_pgo_gen) {

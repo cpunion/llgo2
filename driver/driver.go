@@ -203,7 +203,7 @@ func BuildExecutable(req CompileRequest) (*backend.Result, error) {
 		}
 		return res, nil
 	}
-	if err := linkObjects([]string{objPath}, req.RuntimeC, req.ExtraLibs, req.OutputPath); err != nil {
+	if err := linkObjectsForTarget(req.Target, "", []string{objPath}, req.RuntimeC, req.ExtraLibs, req.OutputPath); err != nil {
 		return nil, err
 	}
 	return res, nil

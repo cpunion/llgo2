@@ -1050,7 +1050,6 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 		// Never enqueue pkg.init directly into the whole-body queue when it has
 		// statement-level tracking; its live statements are scanned via initStmtQueue.
 		if initFID, ok := initFuncByPkg[fk.pkg]; ok && fk.fid == initFID && initBodyByPkg[fk.pkg] != nil {
-			visitedFns[fk] = true
 			return
 		}
 		visitedFns[fk] = true

@@ -132,7 +132,11 @@ func llgo2GoTypeHash(tRaw, p unsafe.Pointer, seed uintptr) uintptr {
 	if tRaw == nil || p == nil {
 		return seed
 	}
-	return typehash((*abi.Type)(tRaw), p, seed)
+	t := (*abi.Type)(tRaw)
+	if t.Equal == nil {
+		panic(errorString("hash of unhashable type " + rtAbiTypeString(unsafe.Pointer(t))))
+	}
+	return typehash(t, p, seed)
 }
 
 //go:linkname reflectTypehash reflect.typehash

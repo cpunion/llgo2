@@ -326,3 +326,58 @@ func main() { println(usedasm.Hash(41)) }
 		t.Fatalf("expected unused deadasm NOT to cascade-wake when usedasm is reached")
 	}
 }
+
+func TestEnqueueInitWithoutLiveStmtDoesNotMarkInitReachable(t *testing.T) {
+	imp := memImp{}
+	depHIRs := map[string]*hir.Package{}
+
+	rCrypto, pCrypto := buildTestHIR(t, "crypto", `package crypto
+var hashes []func()
+func RegisterHash(h uint, f func()) { hashes = append(hashes, f) }
+func Checksum(x int) int { return x + 1 }
+`, imp, depHIRs)
+	imp["crypto"] = pCrypto
+	depHIRs["crypto"] = rCrypto.Pkg
+
+	rHash, pHash := buildTestHIR(t, "crypto/md5", `package md5
+import "crypto"
+func init() { crypto.RegisterHash(1, New) }
+func New() {}
+func Sum(x int) int { return x + 2 }
+`, imp, depHIRs)
+	imp["crypto/md5"] = pHash
+	depHIRs["crypto/md5"] = rHash.Pkg
+
+	rApp, _ := buildTestHIR(t, "app", `package main
+import (
+	"crypto"
+	"crypto/md5"
+)
+func main() { println(crypto.Checksum(md5.Sum(40))) }
+`, imp, depHIRs)
+
+	rep := Analyze("app", map[string]*hir.Reader{
+		"crypto":     rCrypto,
+		"crypto/md5": rHash,
+		"app":        rApp,
+	}, nil)
+
+	if rep.ReachableInits["crypto/md5"] {
+		t.Fatalf("expected crypto/md5 init to remain pruned when 0 init statements are live")
+	}
+	var initFID hir.FuncID
+	foundInit := false
+	for _, fn := range rHash.Pkg.Funcs {
+		if rHash.Pkg.Str(fn.Name) == "init" {
+			initFID = fn.ID
+			foundInit = true
+			break
+		}
+	}
+	if !foundInit {
+		t.Fatalf("expected crypto/md5 to contain an init function")
+	}
+	if rep.ReachableFuncs["crypto/md5"][initFID] {
+		t.Fatalf("expected crypto/md5.init (fid=%d) NOT to be marked in ReachableFuncs when 0 init statements are live", initFID)
+	}
+}

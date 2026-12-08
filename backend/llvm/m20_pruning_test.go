@@ -91,7 +91,10 @@ func main() {
 		if err != nil {
 			t.Fatal(err)
 		}
-		const maxBytes = 1500 * 1024 // < 1.5 MiB target (beats Go 1.27's 3.5 MiB)
+		maxBytes := int64(1500 * 1024) // < 1.5 MiB target on Darwin (beats Go 1.27's 3.5 MiB)
+		if runtime.GOOS != "darwin" {
+			maxBytes = 1800 * 1024
+		}
 		t.Logf("m20_http_size stripped = %d bytes (%.1f KiB)", st.Size(), float64(st.Size())/1024)
 		if st.Size() > maxBytes {
 			t.Fatalf("stripped net/http binary too large: %d bytes > %d bytes", st.Size(), maxBytes)

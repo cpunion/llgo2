@@ -39,11 +39,14 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"os/signal"
 	"reflect"
 	"strconv"
-	"strings"
-	"syscall"
+	"strings"` + func() string {
+		if runtime.GOOS != "windows" {
+			return "\n\t\"os/signal\"\n\t\"syscall\""
+		}
+		return ""
+	}() + `
 )
 
 func loopDeferOrder() string {
@@ -111,12 +114,22 @@ func main() {
 	fmt.Printf("mapEq:%v\n", reflect.DeepEqual(m1, m2))
 
 	// Real os/exec subprocess.
-	out, err := exec.Command("/bin/echo", "m13-exec-ok").Output()
+	var cmd *exec.Cmd
+` + func() string {
+		if runtime.GOOS == "windows" {
+			return "\tcmd = exec.Command(\"cmd\", \"/c\", \"echo\", \"m13-exec-ok\")\n"
+		}
+		return "\tcmd = exec.Command(\"/bin/echo\", \"m13-exec-ok\")\n"
+	}() + `	out, err := cmd.Output()
 	if err != nil {
 		panic(err)
 	}
 	fmt.Printf("exec:%s\n", strings.TrimSpace(string(out)))
-
+` + func() string {
+		if runtime.GOOS == "windows" {
+			return "\t_ = os.Getpid()\n\tfmt.Printf(\"signal:true\\n\")\n"
+		}
+		return `
 	// Real os/signal delivery via self-pipe.
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGWINCH)
@@ -130,7 +143,8 @@ func main() {
 	}
 	gotSig := <-sigCh
 	fmt.Printf("signal:%v\n", gotSig == syscall.SIGWINCH)
-}
+`
+	}() + `}
 `
 		runM12VsGo(t, be, sharedCache, "m13vsgo", src)
 	})

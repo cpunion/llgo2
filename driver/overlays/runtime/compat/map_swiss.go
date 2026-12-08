@@ -228,7 +228,11 @@ func llgo2GoTypeHash(tRaw, p unsafe.Pointer, seed uintptr) uintptr {
 		return seed
 	}
 	ensureMapsAlgInit()
-	return typehash((*abi.Type)(tRaw), p, seed)
+	t := (*abi.Type)(tRaw)
+	if t.Equal == nil {
+		panic(errorString("hash of unhashable type " + toRType(t).string()))
+	}
+	return typehash(t, p, seed)
 }
 
 //go:linkname reflectliteMaplen internal/reflectlite.maplen

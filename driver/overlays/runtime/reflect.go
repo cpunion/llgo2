@@ -9,6 +9,10 @@ import (
 
 // Runtime hooks pushed to internal/reflectlite, reflect, and internal/runtime/maps.
 
+func init() {
+	rtRttiMaterialize()
+}
+
 type rtSliceHdr struct {
 	Data unsafe.Pointer
 	Len  int

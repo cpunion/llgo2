@@ -4,6 +4,26 @@
 
 ---
 
+## 概览：Go vs LLGo vs LLGo2 核心架构差异
+
+- **Go (`cmd/compile`)**：官方纯 Go 一体化编译器（有栈 M:N + StackMap GC）。兼容与编译最快，但 CGo 重（~16 ns）、产物偏大（~1.1–1.8 MB）。
+- **LLGo（`llgo-3254` / `llgo#394`）**：`x/tools/ssa` + 逐指令 CGo 调 LLVM。支持 C/Python/MCU，但受限于 SSA 重对象图、BDWGC / LLVM `CoroSplit` / Binaryen Asyncify 导致的编译与体积瓶颈。
+- **LLGo2**：**扁平 Arena Go-MIR + 批量 LLVM 22 Shim（1 CGo/包）+ 纯 Go 统一无栈协程**。零补丁复用官方前端与 GOROOT，三端精确 GC，默认 `1.74 ns/call` CGo，Prod 几何平均 **`1.75×` Go**，`println` **32.8 KB** / `wasm-println` **1.7 KB**。
+
+| 架构维度 | Go (`cmd/compile`) | LLGo (`llgo-3254` / `llgo#394`) | LLGo2（核心设计） |
+| :--- | :--- | :--- | :--- |
+| **前端与 IR** | `syntax`/`types2` → Arena SSA | `go/types` + `x/tools/ssa`（重对象图） | **Unified HIR（懒解码）→ 扁平 Arena Go-MIR**（优化全在纯 Go MIR 完成） |
+| **后端隔离** | 纯 Go 自研后端 | `xgo-dev/llvm`（每包数万次 CGo） | **Go 1.20 零依赖根模块**；**1 次 CGo/包** 批量 Shim + 纯 Go `p9ir` 汇编 |
+| **协程模型** | 有栈 M:N（`go#321` SSA 无栈探索） | 1:1 栈 / LLVM `CoroSplit`（缺 `try_sync`） | **纯 Go 统一无栈状态机**（`try_sync` + 防饿死抢占，全平台共用） |
+| **GC** | 并发三色混合写屏障 + StackMap | 默认 BDWGC / `#394` 活跃栈保守 | **三端精确 GC**：Native **2B Shadow-Stack + 混合写屏障** / Wasm `GCLinear` / MCU `GCTiny` |
+| **异常/defer** | 运行时栈展开 / Open-coded | `setjmp`/`longjmp` / 平台 EH | **零开销 Itanium DWARF EH** + Windows 12 指令 SJLJ + **Wasm SJLJ `recover()`** |
+| **C 互操作** | `_cgo_runtime_cgocall` (~16.1 ns) | `C.` / `py.` / `stdcall` / ThinLTO | **默认零帧 `import "C"` (`1.74 ns`) + C+Go ThinLTO**；支持 `py`/`stdcall`/`cgobindings` |
+| **标准库复用** | 原生全部标准库与 CLI | 部分运行时/标准库定制覆写 | **零 `GOROOT` 补丁**（Go 1.22–1.27）+ 薄 `runtime` overlay + Go CLI / `go.work` |
+| **Wasm / MCU** | WASI/JS ~1.8–2.6 MB；无 MCU | Wasm 依赖 Binaryen Asyncify | **零 Asyncify / 零 `emcc`**；`wasm-println` **1.7 KB**；290+ MCU 纯 Go 固件打包 |
+| **最新实测** | 基线（`http-json` 4.28 MB） | `llgo-3254`: `http-json` 6.40 MB, Prod `0.54×` | 增量 **`54–260 ms`**，`http-json` **`1.23 MB`**，Prod **`1.75×` Go**，Suite A **6/8 小于 Go** |
+
+---
+
 ## 一、四大实现方案架构全景对照
 
 ```mermaid

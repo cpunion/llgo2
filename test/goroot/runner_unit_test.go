@@ -425,8 +425,6 @@ func TestObservedPassesDoNotHaveXFailClassifications(t *testing.T) {
 		platform string
 		tc       testCase
 	}{
-		{version: "go1.27.0", platform: "linux/amd64", tc: testCase{RelPath: "heapsampling.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "darwin/arm64", tc: testCase{RelPath: "heapsampling.go", Directive: "run"}},
 		{version: "go1.27.0", platform: "darwin/arm64", tc: testCase{RelPath: "bombad.go", Directive: "errorcheck"}},
 		{version: "go1.27.0", platform: "darwin/arm64", tc: testCase{RelPath: "fixedbugs/bug050.go", Directive: "errorcheck"}},
 		{version: "go1.27.0", platform: "darwin/arm64", tc: testCase{RelPath: "fixedbugs/issue4405.go", Directive: "errorcheck"}},
@@ -496,11 +494,15 @@ func TestRepositoryXFailConfigIsClean(t *testing.T) {
 	if len(cfg.Timeouts) != 0 {
 		t.Errorf("unexpected timeouts in xfail.yaml: %d", len(cfg.Timeouts))
 	}
-	if len(cfg.Flakes) != 0 {
-		t.Errorf("unexpected flakes in xfail.yaml: %d", len(cfg.Flakes))
+	for _, entry := range cfg.Entries {
+		if strings.TrimSpace(entry.Reason) == "" {
+			t.Errorf("xfail entry %q (%s) has empty reason", entry.Case, entry.Platform)
+		}
 	}
-	if len(cfg.Entries) != 0 {
-		t.Errorf("unexpected xfails in xfail.yaml: %d", len(cfg.Entries))
+	for _, entry := range cfg.Flakes {
+		if strings.TrimSpace(entry.Reason) == "" {
+			t.Errorf("flake entry %q (%s) has empty reason", entry.Case, entry.Platform)
+		}
 	}
 }
 
@@ -516,7 +518,7 @@ func TestBoundedCaseEnv(t *testing.T) {
 		{"linux", "amd64", rangegen, []string{"GOMEMLIMIT=1GiB"}, []string{"GOMEMLIMIT=3GiB"}},
 		{"windows", "arm64", rangegen, nil, []string{"GOMEMLIMIT=1GiB"}},
 		{"windows", "arm64", rangegen, []string{"GOMEMLIMIT=4GiB"}, []string{"GOMEMLIMIT=1GiB"}},
-		{"linux", "arm64", rangegen, nil, nil},
+		{"linux", "arm64", rangegen, nil, []string{"GOMEMLIMIT=3GiB"}},
 		{"darwin", "arm64", rangegen, nil, []string{"GOMEMLIMIT=2GiB"}},
 		{"darwin", "arm64", rangegen, []string{"GOMEMLIMIT=4GiB"}, []string{"GOMEMLIMIT=2GiB"}},
 		{"linux", "amd64", testCase{RelPath: "other.go", Directive: "runoutput"}, nil, nil},

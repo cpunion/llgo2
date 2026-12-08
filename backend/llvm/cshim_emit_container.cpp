@@ -180,15 +180,21 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         if ((wv.flags & FlagZeroAppend) != 0) {
             // Fused append(dst, make([]E, n)...): validate len/cap and return {NULL, len, cap}
             // so OpSliceAppendSlice zero-fills directly without allocating a temp buffer!
-            llvm::Value* zero64 = llvm::ConstantInt::get(i64Ty, 0);
-            llvm::Value* bad = builder.CreateOr(
-                builder.CreateICmpSLT(lenV, zero64),
-                builder.CreateOr(builder.CreateICmpSLT(capV, zero64), builder.CreateICmpSGT(lenV, capV)));
+            uint64_t maxCap = (elemSz > 0)
+                ? ((uint64_t(1) << 48) / static_cast<uint64_t>(elemSz))
+                : static_cast<uint64_t>(INT64_MAX);
+            llvm::Value* maxCapV = llvm::ConstantInt::get(i64Ty, maxCap);
+            llvm::Value* badLen = builder.CreateICmpUGT(lenV, maxCapV);
+            llvm::Value* badCap = builder.CreateOr(
+                builder.CreateICmpUGT(capV, maxCapV), builder.CreateICmpSGT(lenV, capV));
+            llvm::Value* bad = builder.CreateOr(badLen, badCap);
             auto* trapBB = llvm::BasicBlock::Create(sess->ctx, "zmake.oob", llfn);
             auto* okBB = llvm::BasicBlock::Create(sess->ctx, "zmake.ok", llfn);
             builder.CreateCondBr(bad, trapBB, okBB);
             builder.SetInsertPoint(trapBB);
-            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_bounds"), {lenV, capV});
+            llvm::Value* panicLen = builder.CreateSelect(
+                badLen, llvm::ConstantInt::get(i64Ty, -1), lenV);
+            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_makeslice"), {panicLen, capV});
             builder.CreateUnreachable();
             builder.SetInsertPoint(okBB);
             exitBBs[bi] = okBB;
