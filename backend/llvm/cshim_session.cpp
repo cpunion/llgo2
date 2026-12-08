@@ -7,6 +7,7 @@
 #include "llvm/Analysis/CaptureTracking.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Bitcode/BitcodeWriterPass.h"
+#include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/LegacyPassManager.h"
@@ -1072,6 +1073,24 @@ int optimize_and_emit(llgo2_session* sess,
                     if (opts->opt_level <= 3) {
                         run_inline_tlab_alloc(mod, opts->opt_level == 3);
                         run_interpreter_switch_threading(mod);
+                    }
+                }
+            }
+        }
+
+        if (!opts->debug_info) {
+            for (llvm::Function& F : mod) {
+                if (F.isDeclaration() || !F.getSubprogram()) continue;
+                for (llvm::BasicBlock& BB : F) {
+                    for (llvm::Instruction& I : BB) {
+                        if (llvm::DebugLoc dl = I.getDebugLoc()) {
+                            if (const llvm::DILocation* loc = dl.get(); loc && loc->getInlinedAt()) {
+                                while (const llvm::DILocation* ia = loc->getInlinedAt()) {
+                                    loc = ia;
+                                }
+                                I.setDebugLoc(llvm::DebugLoc(loc));
+                            }
+                        }
                     }
                 }
             }

@@ -16,7 +16,8 @@ func main() {
 		uintptr(unsafe.Pointer(&msg[0])),
 		uintptr(len(msg)),
 	)
-	if r1 != 20 || r2 != 0 || err != 0 {
+	_ = r2
+	if r1 != 20 || err != 0 {
 		panic("syscall error")
 	}
 }

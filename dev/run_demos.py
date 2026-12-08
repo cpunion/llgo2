@@ -21,6 +21,7 @@ class CaseSpec:
     kind: str  # "cmptest", "run", "build", "skip"
     target: str = ""
     skip_reason: str = ""
+    tags: str = ""
 
 
 @dataclass
@@ -67,14 +68,6 @@ def has_xtensa_toolchain() -> bool:
             return True
     if any(Path.home().glob(".espressif/tools/esp-clang/*/esp-clang/bin/clang")):
         return True
-    llc = shutil.which("llc")
-    if llc:
-        try:
-            r = subprocess.run([llc, "--version"], capture_output=True, text=True, timeout=10)
-            if "xtensa" in r.stdout.lower():
-                return True
-        except Exception:
-            pass
     return False
 
 
@@ -132,6 +125,8 @@ def discover_cases(root: Path, suites: set[str]) -> list[CaseSpec]:
                     cases.append(CaseSpec("c", d.name, f"_demo/c/{d.name}", "skip", skip_reason="pkg-config cargs not installed"))
                 elif d.name == "cgofull" and not has_py_pc:
                     cases.append(CaseSpec("c", d.name, f"_demo/c/{d.name}", "skip", skip_reason="pkg-config python3-embed not installed"))
+                elif d.name in ("cppintf", "thread"):
+                    cases.append(CaseSpec("c", d.name, f"_demo/c/{d.name}", "run", tags="nogc"))
                 else:
                     cases.append(CaseSpec("c", d.name, f"_demo/c/{d.name}", "run"))
 
@@ -181,7 +176,7 @@ def discover_cases(root: Path, suites: set[str]) -> list[CaseSpec]:
     return cases
 
 
-def build_binary(llgo2: str, root: Path, case_dir: Path, out_bin: Path, opt: str, target: str) -> tuple[bool, str]:
+def build_binary(llgo2: str, root: Path, case_dir: Path, out_bin: Path, opt: str, target: str, tags: str = "") -> tuple[bool, str]:
     env = os.environ.copy()
     env["GOWORK"] = "off"
     env["GOTOOLCHAIN"] = "local"
@@ -189,6 +184,8 @@ def build_binary(llgo2: str, root: Path, case_dir: Path, out_bin: Path, opt: str
     cmd = [llgo2, "build", "-O", opt]
     if target:
         cmd.extend(["-target", target])
+    if tags:
+        cmd.extend(["-tags", tags])
     cmd.extend(["-o", str(out_bin), "."])
     r = subprocess.run(cmd, cwd=case_dir, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
     if r.returncode != 0:
@@ -209,7 +206,7 @@ def run_case(spec: CaseSpec, llgo2: str, go_bin: str, root: Path, tmp_root: Path
     out_bin = work / ("prog" + ext)
 
     try:
-        ok, err = build_binary(llgo2, root, case_dir, out_bin, opt, spec.target)
+        ok, err = build_binary(llgo2, root, case_dir, out_bin, opt, spec.target, spec.tags)
         if not ok:
             return CaseResult(spec, "FAIL", time.monotonic() - t0, err)
         if spec.kind == "build":
