@@ -2361,7 +2361,12 @@ static void gc_scan_eh_catch_chain(gc_mark_ctx* mc, void* top) {
         }
     }
 #else
-    (void)mc; (void)top;
+    if (top != NULL) {
+#ifndef LLGO2_RT_SINGLE_TU
+        if (__llgo2_sjlj_panic_gc_mark)
+#endif
+            __llgo2_sjlj_panic_gc_mark(top, mc, (void (*)(void*, void*))gc_mark_ptr);
+    }
 #endif
 }
 
@@ -3399,12 +3404,15 @@ static __attribute__((noinline)) void gc_scan_all_roots_stw(gc_mark_ctx* mc, boo
         if (__llgo2_tls.susp_frame != NULL) gc_mark_ptr(mc, (void*)__llgo2_tls.susp_frame);
 #if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
         if (tls_eh_catch_top != NULL) gc_scan_eh_catch_chain(mc, (void*)tls_eh_catch_top);
+#else
+        if (__llgo2_tls.eh_catch_top != NULL) gc_scan_eh_catch_chain(mc, __llgo2_tls.eh_catch_top);
 #endif
     }
 #else
     (void)caller_is_mutator;
     if (__llgo2_tls.gc_frame != NULL) gc_scan_shadow_frames(mc, __llgo2_tls.gc_frame);
     if (__llgo2_tls.susp_frame != NULL) gc_mark_ptr(mc, (void*)__llgo2_tls.susp_frame);
+    if (__llgo2_tls.eh_catch_top != NULL) gc_scan_eh_catch_chain(mc, __llgo2_tls.eh_catch_top);
 #endif
 
     // 2. Exact stackless coroutine frames + parked/runnable goroutine shadow frames + saved defers.

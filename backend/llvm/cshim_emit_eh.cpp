@@ -84,12 +84,12 @@ void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vecto
             auto* frameArrTy = llvm::ArrayType::get(llvm::Type::getInt64Ty(sess->ctx), 96);
             panic_frame_alloca = eb.CreateAlloca(frameArrTy, nullptr, ".panic.frame");
             panic_frame_alloca->setMetadata("llgo2.no_gc_root", llvm::MDNode::get(sess->ctx, {}));
-            // Zero header fields (prev..inline_defers) so coro.dispatch can restore defers
+            // Zero header fields (prev..snap_len) so coro.dispatch can restore defers
             // and TermReturn can safely call __llgo2_panic_pop on every path.
             eb.CreateMemSet(
                 panic_frame_alloca,
                 llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0),
-                llvm::ConstantInt::get(llvm::Type::getInt64Ty(sess->ctx), 128),
+                llvm::ConstantInt::get(llvm::Type::getInt64Ty(sess->ctx), 144),
                 llvm::MaybeAlign(8));
         }
     }

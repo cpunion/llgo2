@@ -167,7 +167,27 @@ static void sjlj_capture_panic_snap(llgo2_panic_frame* f) {
 }
 #endif
 
-static LLGO2_TLS llgo2_panic_frame* tls_panic_top = NULL;
+static inline llgo2_panic_frame* sjlj_panic_top_get(void) {
+    return (llgo2_panic_frame*)__llgo2_tls.eh_catch_top;
+}
+static inline void sjlj_panic_top_set(llgo2_panic_frame* f) {
+    __llgo2_tls.eh_catch_top = (void*)f;
+}
+
+LLGO2_RT_DEF void __llgo2_sjlj_panic_gc_mark(void* top, void* wl_ptr, void (*mark_fn)(void*, void*)) {
+    for (llgo2_panic_frame* f = (llgo2_panic_frame*)top; f != NULL; f = f->prev) {
+        if (f->panicking) {
+            if (f->val.vtable) mark_fn(wl_ptr, f->val.vtable);
+            if (f->val.data) mark_fn(wl_ptr, f->val.data);
+        }
+        if (f->defers != NULL) {
+            for (int64_t i = 0; i < f->defers_len; i++) {
+                if (f->defers[i].fv) mark_fn(wl_ptr, f->defers[i].fv);
+            }
+        }
+    }
+}
+
 static LLGO2_TLS void*              tls_goexit_jbuf = NULL;
 static LLGO2_TLS llgo2_gc_frame*    tls_goexit_gc_frame = NULL;
 
@@ -176,7 +196,7 @@ LLGO2_RT_DEF int32_t llgo2_sjlj_run_coro_step(llgo2_coro* c, bool is_entry) {
     llgo2_jmp_buf jb;
     void* prev_jb = tls_goexit_jbuf;
     llgo2_gc_frame* prev_gc = tls_goexit_gc_frame;
-    llgo2_panic_frame* prev_ptop = tls_panic_top;
+    llgo2_panic_frame* prev_ptop = sjlj_panic_top_get();
     tls_goexit_jbuf = (void*)&jb;
     tls_goexit_gc_frame = __llgo2_tls.gc_frame;
     int32_t rc = 0;
@@ -191,7 +211,7 @@ LLGO2_RT_DEF int32_t llgo2_sjlj_run_coro_step(llgo2_coro* c, bool is_entry) {
         // Caught runtime.Goexit() cleanly!
         __llgo2_tls.gc_frame = tls_goexit_gc_frame;
         __llgo2_tls.susp_frame = NULL;
-        tls_panic_top = prev_ptop;
+        sjlj_panic_top_set(prev_ptop);
         rc = 0;
     }
     tls_goexit_jbuf = prev_jb;
@@ -236,8 +256,8 @@ void* __llgo2_coro_panic_enter(void* raw_frame, void* coro_frame) {
     f->defer_fp = sjlj_caller_fp();
 #endif
     f->saved_gc_frame = __llgo2_tls.gc_frame;
-    f->prev = tls_panic_top;
-    tls_panic_top = f;
+    f->prev = sjlj_panic_top_get();
+    sjlj_panic_top_set(f);
 #if LLGO2_HAS_OS
     return (void*)&f->jbuf;
 #else
@@ -311,8 +331,8 @@ void __llgo2_coro_panic_suspend(void* raw_frame, void* coro_frame) {
         f->defers_cap = 0;
     }
     sjlj_free_snap(f);
-    if (tls_panic_top == f) {
-        tls_panic_top = f->prev;
+    if (sjlj_panic_top_get() == f) {
+        sjlj_panic_top_set(f->prev);
     }
 }
 
@@ -324,8 +344,8 @@ void* __llgo2_panic_push(void* raw_frame) {
     f->defer_fp = sjlj_caller_fp();
 #endif
     f->saved_gc_frame = __llgo2_tls.gc_frame;
-    f->prev = tls_panic_top;
-    tls_panic_top = f;
+    f->prev = sjlj_panic_top_get();
+    sjlj_panic_top_set(f);
 #if LLGO2_HAS_OS
     return (void*)&f->jbuf;
 #else
@@ -351,8 +371,8 @@ void* __llgo2_panic_push_resume(void* raw_frame) {
     f->snap_len = 0;
 #endif
     f->saved_gc_frame = __llgo2_tls.gc_frame;
-    f->prev = tls_panic_top;
-    tls_panic_top = f;
+    f->prev = sjlj_panic_top_get();
+    sjlj_panic_top_set(f);
 #if LLGO2_HAS_OS
     return (void*)&f->jbuf;
 #else
@@ -382,6 +402,7 @@ void __llgo2_defer_push(void* raw_frame, void* fv) {
         f->defers = nd;
         f->defers_cap = new_cap;
     }
+    llgo2_wb_ptr((void**)&f->defers[f->defers_len].fv, fv);
     f->defers[f->defers_len].fv = fv;
     f->defers_len++;
 }
@@ -466,11 +487,18 @@ void __llgo2_defer_drain(void* raw_frame) {
         if (!d.fv) continue;
         f->in_defer_drain = 1;
 #if LLGO2_HAS_OS
+        llgo2_gc_frame* saved_drain_gc = __llgo2_tls.gc_frame;
         if (LLGO2_SETJMP(f->drain_jbuf) == 0) {
+            LLGO2_GC_ROOT1(d.fv);
             llgo2_call_fv0(d.fv);
+            LLGO2_GC_UNROOT1();
+        } else {
+            __llgo2_tls.gc_frame = saved_drain_gc;
         }
 #else
+        LLGO2_GC_ROOT1(d.fv);
         llgo2_call_fv0(d.fv);
+        LLGO2_GC_UNROOT1();
 #endif
         f->in_defer_drain = 0;
     }
@@ -496,15 +524,17 @@ void __llgo2_panic_pop(void* raw_frame) {
     if (f) {
         sjlj_free_snap(f);
     }
-    if (tls_panic_top == f) {
-        tls_panic_top = f->prev;
+    if (sjlj_panic_top_get() == f) {
+        sjlj_panic_top_set(f->prev);
     }
 }
 
 static void sjlj_throw_with_snap(void* vtable, void* data, uint8_t is_goexit,
                                  uintptr_t* inh_pcs, uintptr_t* inh_fps, int64_t inh_len) {
-    llgo2_panic_frame* f = tls_panic_top;
+    llgo2_panic_frame* f = sjlj_panic_top_get();
     if (f && f->in_defer_drain) {
+        llgo2_wb_ptr((void**)&f->val.vtable, vtable);
+        llgo2_wb_ptr((void**)&f->val.data, data);
         f->val.vtable = vtable;
         f->val.data = data;
         f->panicking = 1;
@@ -558,6 +588,8 @@ static void sjlj_throw_with_snap(void* vtable, void* data, uint8_t is_goexit,
         }
         llgo2_panic_abort(vtable, data);
     }
+    llgo2_wb_ptr((void**)&f->val.vtable, vtable);
+    llgo2_wb_ptr((void**)&f->val.data, data);
     f->val.vtable = vtable;
     f->val.data = data;
     f->panicking = 1;
@@ -619,8 +651,8 @@ void __llgo2_panic_finish(void* raw_frame) {
     f->snap_fps = NULL;
     f->snap_len = 0;
 #endif
-    if (tls_panic_top == f) {
-        tls_panic_top = f->prev;
+    if (sjlj_panic_top_get() == f) {
+        sjlj_panic_top_set(f->prev);
     }
     if (rethrow) {
         sjlj_throw_with_snap(v.vtable, v.data, is_goexit, inh_pcs, inh_fps, inh_len);
@@ -639,7 +671,7 @@ void __llgo2_recover(llgo2_iface* out, void* caller_fp) {
     out->vtable = NULL;
     out->data = NULL;
 #if LLGO2_HAS_WINDOWS && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
-    llgo2_panic_frame* f = tls_panic_top;
+    llgo2_panic_frame* f = sjlj_panic_top_get();
     while (f && (!f->panicking || f->recovered)) {
         f = f->prev;
     }
@@ -673,7 +705,7 @@ void __llgo2_recover(llgo2_iface* out, void* caller_fp) {
     }
 #else
     (void)caller_fp;
-    llgo2_panic_frame* f = tls_panic_top;
+    llgo2_panic_frame* f = sjlj_panic_top_get();
     while (f && f->panicking && f->recovered) {
         f = f->prev;
     }
@@ -691,7 +723,7 @@ void __llgo2_recover_deferred(llgo2_iface* out, void* defer_rec_fp) {
     if (!defer_rec_fp || (((uintptr_t)defer_rec_fp & 7u) != 0)) return;
     void* parent_fp = ((void**)defer_rec_fp)[0];
     if (!parent_fp || (((uintptr_t)parent_fp & 7u) != 0)) return;
-    for (llgo2_panic_frame* c = tls_panic_top; c != NULL; c = c->prev) {
+    for (llgo2_panic_frame* c = sjlj_panic_top_get(); c != NULL; c = c->prev) {
         if (c->drain_fp == parent_fp) {
             parent_fp = ((void**)parent_fp)[0];
             break;
@@ -716,7 +748,7 @@ void __llgo2_recover_inline(llgo2_iface* out, void* raw_slot) {
 
 LLGO2_RT_DEF void* llgo2_sjlj_panic_head(void) {
 #if LLGO2_HAS_WINDOWS
-    return (void*)tls_panic_top;
+    return (void*)sjlj_panic_top_get();
 #else
     return NULL;
 #endif

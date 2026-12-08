@@ -52,7 +52,9 @@
 #include <ucontext.h>
 #endif
 #if defined(__x86_64__) || defined(__aarch64__)
+#ifndef LLGO2_USE_DWARF_EH
 #define LLGO2_USE_DWARF_EH 1
+#endif
 #include <unwind.h>
 #endif
 #endif
@@ -1125,7 +1127,7 @@ static inline llgo2_m_state* llgo2_m_state_claim(void) {
 #if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
                 slot->eh_catch_slot = (void**)&tls_eh_catch_top;
 #else
-                slot->eh_catch_slot = NULL;
+                slot->eh_catch_slot = &__llgo2_tls.eh_catch_top;
 #endif
                 slot->gc_stack_hi = llgo2_current_stack_top();
 #if defined(__APPLE__) && LLGO2_HAS_PTHREAD
@@ -1394,10 +1396,14 @@ static inline void llgo2_ensure_rtti_materialized(void) {
     }
 }
 
+#if !defined(LLGO2_USE_DWARF_EH) || !LLGO2_USE_DWARF_EH
 #ifdef LLGO2_RT_SINGLE_TU
 LLGO2_RT_EXT int32_t llgo2_sjlj_run_coro_step(llgo2_coro* c, bool is_entry);
+LLGO2_RT_EXT void __llgo2_sjlj_panic_gc_mark(void* top, void* wl_ptr, void (*mark_fn)(void*, void*));
 #else
 LLGO2_RT_WEAK_EXT int32_t llgo2_sjlj_run_coro_step(llgo2_coro* c, bool is_entry);
+LLGO2_RT_WEAK_EXT void __llgo2_sjlj_panic_gc_mark(void* top, void* wl_ptr, void (*mark_fn)(void*, void*));
+#endif
 #endif
 LLGO2_RT_EXT void llgo2_panic_abort(void* vtable, void* data);
 LLGO2_RT_EXT llgo2_coro_defer_slot* g_coro_defers;

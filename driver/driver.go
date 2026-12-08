@@ -1181,7 +1181,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 				if err != nil {
 					return fmt.Errorf("expand link flags for %s: %w", impPath, err)
 				}
-				out.extraLinkFlags = append(out.extraLinkFlags, native.NormalizeLinkFlags(lf)...)
+				out.extraLinkFlags = append(out.extraLinkFlags, native.NormalizeLinkFlags(lf, req.Target.GOOS)...)
 			}
 			if req.Target.GOOS == "darwin" {
 				if len(pf.DarwinFrameworks) > 0 {
@@ -1356,7 +1356,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			if err != nil {
 				return fmt.Errorf("expand link flags for %s: %w", impPath, err)
 			}
-			out.extraLinkFlags = append(out.extraLinkFlags, native.NormalizeLinkFlags(lf)...)
+			out.extraLinkFlags = append(out.extraLinkFlags, native.NormalizeLinkFlags(lf, req.Target.GOOS)...)
 		}
 		if req.Target.GOOS == "darwin" {
 			if len(pf.DarwinFrameworks) > 0 {

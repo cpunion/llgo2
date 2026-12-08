@@ -160,7 +160,7 @@ func ExpandFlags(raw string) ([]string, error) {
 // NormalizeLinkFlags converts bare library tokens (e.g. "c++" or "/opt/foo/bar"
 // from `LLGoPackage = "link: c++"`) into "-l..." / "-L..." linker flags while
 // preserving flags ("-..."), archives, objects, and existing library file paths.
-func NormalizeLinkFlags(args []string) []string {
+func NormalizeLinkFlags(args []string, goos string) []string {
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
 		return args
 	}
@@ -177,7 +177,11 @@ func NormalizeLinkFlags(args []string) []string {
 		return args
 	}
 	out := make([]string, 0, len(args)+1)
-	out = append(out, "-l"+lib)
+	if dir == "" && lib == "c++" && goos == "linux" {
+		out = append(out, "-lstdc++")
+	} else {
+		out = append(out, "-l"+lib)
+	}
 	if dir = strings.TrimRight(dir, "/\\"); dir != "" {
 		out = append(out, "-L"+dir)
 	}

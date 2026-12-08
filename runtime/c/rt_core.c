@@ -421,7 +421,7 @@ void __llgo2_rt_init(void) {
 #if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
     __llgo2_m0_state.eh_catch_slot = (void**)&tls_eh_catch_top;
 #else
-    __llgo2_m0_state.eh_catch_slot = NULL;
+    __llgo2_m0_state.eh_catch_slot = &__llgo2_tls.eh_catch_top;
 #endif
     __llgo2_m0_state.gc_stack_hi = llgo2_current_stack_top();
     __llgo2_m0_state.is_m0 = 1;

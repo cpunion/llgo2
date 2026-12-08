@@ -1617,7 +1617,7 @@ func (mb *mirBuilder) useNativeStackful() bool {
 	s := mb.spec
 	return s != nil && !s.IsWasm() && !s.Embedded &&
 		(s.GOARCH == "arm64" || s.GOARCH == "amd64") &&
-		(s.GOOS == "darwin" || s.GOOS == "linux" || s.GOOS == "freebsd")
+		(s.GOOS == "darwin" || s.GOOS == "linux" || s.GOOS == "freebsd" || s.GOOS == "windows")
 }
 
 type blockingSelectCase struct {
