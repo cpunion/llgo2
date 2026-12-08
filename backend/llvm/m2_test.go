@@ -352,3 +352,39 @@ func execBinary(t *testing.T, bin string) (string, string) {
 	}
 	return strings.ReplaceAll(outBuf.String(), "\r\n", "\n"), strings.ReplaceAll(errBuf.String(), "\r\n", "\n")
 }
+
+func TestTupleCallArgForwardingBothArches(t *testing.T) {
+	src := `package main
+
+func f() (int, int) { return 1, 2 }
+
+func consume(args ...any) int { return len(args) }
+
+func main() { _ = consume(f()) }
+`
+	for _, goarch := range []string{"amd64", "arm64"} {
+		spec, err := target.Resolve("linux", goarch, "")
+		if err != nil {
+			t.Fatalf("target.Resolve(linux/%s): %v", goarch, err)
+		}
+		be, err := llvm.New(spec, backend.OptO0, true)
+		if err != nil {
+			t.Fatalf("llvm.New(linux/%s): %v", goarch, err)
+		}
+		res, cerr := driver.CompilePackage(driver.CompileRequest{
+			PkgPath:   "main",
+			GoVersion: "go1.26",
+			Target:    spec,
+			Sources:   []frontend.SourceFile{{Name: "main.go", Src: src}},
+			Backend:   be,
+			Opts:      backend.Options{OptLevel: backend.OptO0, EmitIR: true},
+		})
+		be.Close()
+		if cerr != nil {
+			t.Fatalf("CompilePackage(linux/%s) failed: %v", goarch, cerr)
+		}
+		if !strings.Contains(res.IR, `tupadapt$1"(i64 `) {
+			t.Fatalf("linux/%s expected scalar-unpacked tupadapt$1 signature, got IR:\n%s", goarch, res.IR)
+		}
+	}
+}

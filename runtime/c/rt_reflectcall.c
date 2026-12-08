@@ -32,7 +32,7 @@ typedef struct {
     uint8_t   regPtrs[(LLGO2_ABI_INT_REGS + 7) / 8];
 } llgo2_makefunc_ctxt;
 
-typedef void (*llgo2_reflect_hook_t)(void* ctxt, void* frame, bool* retValid, void* regs);
+typedef void (*llgo2_reflect_hook_t)(void* ctxt, void* frame, bool* retValid, void* regs, void* sret_buf);
 
 static llgo2_reflect_hook_t g_llgo2_call_reflect = NULL;
 static llgo2_reflect_hook_t g_llgo2_call_method  = NULL;
@@ -50,32 +50,32 @@ void __llgo2_dispatch_makefunc(void* ctxt, void* caller_sp, void* sret_buf, void
                 is_method ? "callMethod" : "callReflect");
         abort();
     }
-    const llgo2_makefunc_ctxt* mc = (const llgo2_makefunc_ctxt*)ctxt;
-    uintptr_t argLen = mc ? mc->argLen : 0;
+    llgo2_abi_regargs* ra = (llgo2_abi_regargs*)regs;
+    if (ra) {
+        memset(ra->Ptrs, 0, sizeof(ra->Ptrs));
+        memset(ra->ReturnIsPtr, 0, sizeof(ra->ReturnIsPtr));
+    }
+    struct {
+        llgo2_gc_frame      hdr;
+        void*               slot0;
+        llgo2_gc_range_root ranges[2];
+    } gcf;
+    gcf.hdr.prev = __llgo2_tls.gc_frame;
+    gcf.hdr.nslots = 1;
+    gcf.hdr.nranges = ra ? 2u : 0u;
+    gcf.slot0 = ctxt;
+    if (ra) {
+        gcf.ranges[0].base = ra->Ints;
+        gcf.ranges[0].ptrdata = sizeof(ra->Ints);
+        gcf.ranges[0].bitmap = ~0ULL;
+        gcf.ranges[1].base = ra->Ptrs;
+        gcf.ranges[1].ptrdata = sizeof(ra->Ptrs);
+        gcf.ranges[1].bitmap = ~0ULL;
+    }
+    __llgo2_tls.gc_frame = &gcf.hdr;
     bool retValid = false;
-    if (argLen == 0 && sret_buf != NULL) {
-        hook(ctxt, sret_buf, &retValid, regs);
-        return;
-    }
-    if (sret_buf == NULL) {
-        hook(ctxt, caller_sp, &retValid, regs);
-        return;
-    }
-    // Combined stack args + indirect return buffer: assemble contiguous frame.
-    uint8_t stack_buf[512];
-    size_t ret_off = (argLen + 7) & ~(size_t)7;
-    if (ret_off < sizeof(stack_buf)) {
-        memset(stack_buf, 0, sizeof(stack_buf));
-        if (caller_sp && argLen > 0) {
-            memcpy(stack_buf, caller_sp, argLen);
-        }
-        hook(ctxt, stack_buf, &retValid, regs);
-        if (retValid) {
-            memcpy(sret_buf, stack_buf + ret_off, sizeof(stack_buf) - ret_off);
-        }
-        return;
-    }
-    hook(ctxt, caller_sp, &retValid, regs);
+    hook(ctxt, caller_sp, &retValid, regs, sret_buf);
+    __llgo2_tls.gc_frame = gcf.hdr.prev;
 }
 
 #ifdef __APPLE__

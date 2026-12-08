@@ -615,6 +615,10 @@ static bool llgo2_is_transparent_wrapper_pc(void* pc) {
         strcmp(name, "reflect.makeFuncStub") == 0 || strcmp(name, "reflect.methodValueCall") == 0 ||
         strcmp(name, "__llgo2_dispatch_makefunc") == 0 || strcmp(name, "___llgo2_dispatch_makefunc") == 0 ||
         strcmp(name, "reflect.llgo2CallReflectEntry") == 0 || strcmp(name, "reflect.llgo2CallMethodEntry") == 0 ||
+        strncmp(name, "reflect.llgo2CallReflectEntry.", 30) == 0 ||
+        strncmp(name, "reflect.llgo2CallMethodEntry.", 29) == 0 ||
+        strcmp(name, "reflect.llgo2DispatchAMD64SRet") == 0 ||
+        strcmp(name, "reflect.llgo2DispatchSRet") == 0 ||
         strcmp(name, "reflect.callReflect") == 0 || strcmp(name, "reflect.callMethod") == 0 ||
         strcmp(name, "reflect.Value.Call") == 0 || strcmp(name, "reflect.Value.CallSlice") == 0 ||
         strcmp(name, "reflect.Value.call") == 0 || strcmp(name, "runtime.reflectcall") == 0 ||

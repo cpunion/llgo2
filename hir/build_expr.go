@@ -927,7 +927,23 @@ func (fb *funcBuilder) adaptTupleCallArg(tupExpr Expr, tup *types2.Tuple, callee
 	fid := FuncID(len(b.pkg.Funcs))
 
 	tupTid := tupExpr.Type
-	paramRef := Expr{Kind: ExprLocal, Type: tupTid, LocalIdx: 0, Line: line}
+	paramNames := make([]StrID, tup.Len())
+	paramTypes := make([]TypeID, tup.Len())
+	locals := make([]LocalVar, tup.Len())
+	for i := 0; i < tup.Len(); i++ {
+		srcT := fb.resolveType(tup.At(i).Type())
+		elemTid := b.internType(srcT)
+		if int(tupTid) < len(b.pkg.Types) && i < len(b.pkg.Types[tupTid].Fields) {
+			elemTid = b.pkg.Types[tupTid].Fields[i].Type
+		}
+		pname := b.pkg.Intern(fmt.Sprintf(".tup%d", i))
+		paramNames[i] = pname
+		paramTypes[i] = elemTid
+		locals[i] = LocalVar{Name: pname, Type: elemTid, IsParam: true}
+	}
+	elemExpr := func(i int) Expr {
+		return Expr{Kind: ExprLocal, Type: paramTypes[i], LocalIdx: int32(i), Line: line}
+	}
 	nFixed := calleeSig.Params().Len()
 	if calleeSig.Variadic() {
 		nFixed--
@@ -937,11 +953,7 @@ func (fb *funcBuilder) adaptTupleCallArg(tupExpr Expr, tup *types2.Tuple, callee
 	for i := 0; i < nFixed && i < tup.Len(); i++ {
 		srcT := fb.resolveType(tup.At(i).Type())
 		dstT := fb.resolveType(calleeSig.Params().At(i).Type())
-		elemTid := b.internType(srcT)
-		if int(tupTid) < len(b.pkg.Types) && i < len(b.pkg.Types[tupTid].Fields) {
-			elemTid = b.pkg.Types[tupTid].Fields[i].Type
-		}
-		ext := Expr{Kind: ExprExtract, Type: elemTid, FieldIdx: int32(i), Args: []Expr{paramRef}, Line: line}
+		ext := elemExpr(i)
 		ext = fb.maybeBoxInterface(ext, srcT, dstT, line)
 		outArgs = append(outArgs, ext)
 		outTypes = append(outTypes, ext.Type)
@@ -957,11 +969,7 @@ func (fb *funcBuilder) adaptTupleCallArg(tupExpr Expr, tup *types2.Tuple, callee
 		var tailIdxs []int32
 		for i := nFixed; i < tup.Len(); i++ {
 			srcT := fb.resolveType(tup.At(i).Type())
-			elemTid := b.internType(srcT)
-			if int(tupTid) < len(b.pkg.Types) && i < len(b.pkg.Types[tupTid].Fields) {
-				elemTid = b.pkg.Types[tupTid].Fields[i].Type
-			}
-			ext := Expr{Kind: ExprExtract, Type: elemTid, FieldIdx: int32(i), Args: []Expr{paramRef}, Line: line}
+			ext := elemExpr(i)
 			if elemT != nil {
 				ext = fb.maybeBoxInterface(ext, srcT, elemT, line)
 			}
@@ -973,12 +981,7 @@ func (fb *funcBuilder) adaptTupleCallArg(tupExpr Expr, tup *types2.Tuple, callee
 		outTypes = append(outTypes, varSliceTid)
 	} else {
 		for i := nFixed; i < tup.Len(); i++ {
-			srcT := fb.resolveType(tup.At(i).Type())
-			elemTid := b.internType(srcT)
-			if int(tupTid) < len(b.pkg.Types) && i < len(b.pkg.Types[tupTid].Fields) {
-				elemTid = b.pkg.Types[tupTid].Fields[i].Type
-			}
-			ext := Expr{Kind: ExprExtract, Type: elemTid, FieldIdx: int32(i), Args: []Expr{paramRef}, Line: line}
+			ext := elemExpr(i)
 			outArgs = append(outArgs, ext)
 			outTypes = append(outTypes, ext.Type)
 		}
@@ -996,16 +999,14 @@ func (fb *funcBuilder) adaptTupleCallArg(tupExpr Expr, tup *types2.Tuple, callee
 		ID:          fid,
 		Name:        b.pkg.Intern(fnName),
 		Sym:         b.pkg.Intern(fnSym),
-		ParamNames:  []StrID{b.pkg.Intern(".tup")},
-		ParamTypes:  []TypeID{tupTid},
+		ParamNames:  paramNames,
+		ParamTypes:  paramTypes,
 		ResultTypes: outTypes,
 		Flags:       FlagHasBody | FlagExportableBody,
 	})
 	b.pkg.Bodies[fid] = &FuncBody{
 		Func: fid,
-		Locals: []LocalVar{
-			{Name: b.pkg.Intern(".tup"), Type: tupTid, IsParam: true},
-		},
+		Locals: locals,
 		Stmts: []Stmt{
 			{Kind: StmtReturn, Expr: retExpr, Line: line},
 		},

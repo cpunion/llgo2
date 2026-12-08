@@ -5,7 +5,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 
@@ -101,6 +100,7 @@ func linkObjectsForTarget(spec *target.Spec, cacheDir string, objs []string, run
 		}
 	} else if spec != nil && spec.GOOS == "windows" {
 		extraLibs = append(append([]string(nil), extraLibs...),
+			"-Wl,--stack,8388608",
 			"-Wl,--icf=safe",
 			"-lws2_32", "-lsynchronization", "-ladvapi32", "-lkernel32", "-luserenv", "-lntdll",
 		)
@@ -357,24 +357,24 @@ func linkEmbeddedTarget(spec *target.Spec, objs []string, runtimeObj string, ext
 		}
 		return nil
 	}
-	var (
-		lld  string
-		err  error
-		args []string
-	)
-	if runtime.GOOS == "windows" {
-		if lldBin, lerr := findLLDTool("lld"); lerr == nil {
-			lld = lldBin
-			args = []string{"-flavor", "gnu", "--gc-sections"}
-		}
+	lld, err := findLLDTool("ld.lld")
+	if err != nil {
+		return err
 	}
-	if lld == "" {
-		lld, err = findLLDTool("ld.lld")
-		if err != nil {
-			return err
-		}
-		args = []string{"--gc-sections"}
+	var args []string
+	switch {
+	case strings.HasPrefix(spec.Triple, "thumb") || strings.HasPrefix(spec.Triple, "arm"):
+		args = append(args, "-m", "armelf")
+	case strings.HasPrefix(spec.Triple, "riscv32"):
+		args = append(args, "-m", "elf32lriscv")
+	case strings.HasPrefix(spec.Triple, "riscv64"):
+		args = append(args, "-m", "elf64lriscv")
+	case strings.HasPrefix(spec.Triple, "aarch64"):
+		args = append(args, "-m", "aarch64elf")
+	case strings.HasPrefix(spec.Triple, "x86_64"):
+		args = append(args, "-m", "elf_x86_64")
 	}
+	args = append(args, "--gc-sections")
 	hasScript := false
 	for _, f := range extraLibs {
 		if f == "-T" || strings.HasPrefix(f, "-T") {

@@ -2,6 +2,10 @@
 // Kept minimal so small programs link without pulling in optional subsystems
 // (map, netpoll, reflectcall, synctest, pclntab) from libllgo2_rt.a.
 
+#if defined(_WIN32)
+#include <fcntl.h>
+#endif
+
 // Cooperative preemption flag polled at loop headers / strip-mined chunk boundaries.
 _Atomic int32_t __llgo2_preempt_flag = 0;
 
@@ -399,6 +403,10 @@ void __llgo2_exitsyscall_slow(void* raw_m) {
 }
 
 void __llgo2_rt_init(void) {
+#if defined(_WIN32)
+    _setmode(_fileno(stdout), _O_BINARY);
+    _setmode(_fileno(stderr), _O_BINARY);
+#endif
     atomic_store_explicit(&__llgo2_preempt_flag, 0, memory_order_relaxed);
     atomic_store_explicit(&__llgo2_m0_state.in_c_since, 0u, memory_order_relaxed);
     atomic_store_explicit(&__llgo2_m0_state.detached, 0u, memory_order_relaxed);

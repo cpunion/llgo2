@@ -1397,9 +1397,15 @@ func llgo2WinGetProcAddressAddr() unsafe.Pointer
 			}
 		}
 		amd64Extra := ""
-		callReflectBody := `	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
+		callReflectBody := `	_ = sretBuf
+	llgo2CoroNoSuspendEnter()
+	defer llgo2CoroNoSuspendExit()
+	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
 	callReflect(ctxt, frame, retValid, regs)`
-		callMethodBody := `	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
+		callMethodBody := `	_ = sretBuf
+	llgo2CoroNoSuspendEnter()
+	defer llgo2CoroNoSuspendExit()
+	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
 	callMethod(ctxt, frame, retValid, regs)`
 		if amd64SysV {
 			// On x86-64 SysV ABI, LLVM RetCC_X86_64_C returns at most 3 int regs
@@ -1461,7 +1467,8 @@ func llgo2DispatchAMD64SRet(abid abiDesc, frame unsafe.Pointer, retValid *bool, 
 	}
 	sretBuf := unsafe.Pointer(regs.Ints[0])
 	total := abid.retOffset + abid.ret.stackBytes
-	buf := make([]byte, total)
+	words := make([]unsafe.Pointer, (total+goarch.PtrSize-1)/goarch.PtrSize)
+	buf := unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), total)
 	if abid.stackCallArgsSize > 0 && frame != nil {
 		copy(buf[:abid.stackCallArgsSize], unsafe.Slice((*byte)(frame), abid.stackCallArgsSize))
 	}
@@ -1472,15 +1479,63 @@ func llgo2DispatchAMD64SRet(abid abiDesc, frame unsafe.Pointer, retValid *bool, 
 	regs.Ints[0] = uintptr(sretBuf)
 }
 `
-			callReflectBody = `	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
+			callReflectBody = `	_ = sretBuf
+	llgo2CoroNoSuspendEnter()
+	defer llgo2CoroNoSuspendExit()
+	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
 	_, _, abid := funcLayout(ctxt.ftyp, nil)
 	llgo2DispatchAMD64SRet(abid, frame, retValid, regs, func(f unsafe.Pointer) {
 		callReflect(ctxt, f, retValid, regs)
 	})`
-			callMethodBody = `	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
+			callMethodBody = `	_ = sretBuf
+	llgo2CoroNoSuspendEnter()
+	defer llgo2CoroNoSuspendExit()
+	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
 	_, ftyp, _ := methodReceiver("call", ctxt.rcvr, ctxt.method)
 	_, _, abid := funcLayout(ftyp, nil)
 	llgo2DispatchAMD64SRet(abid, frame, retValid, regs, func(f unsafe.Pointer) {
+		callMethod(ctxt, f, retValid, regs)
+	})`
+		} else if intRegs > 0 {
+			amd64Extra = `
+func llgo2DispatchSRet(abid abiDesc, frame, sretBuf unsafe.Pointer, retValid *bool, invoke func(unsafe.Pointer)) {
+	if sretBuf == nil {
+		invoke(frame)
+		return
+	}
+	if abid.stackCallArgsSize == 0 && abid.retOffset == 0 {
+		invoke(sretBuf)
+		return
+	}
+	total := abid.retOffset + abid.ret.stackBytes
+	if total == 0 {
+		invoke(frame)
+		return
+	}
+	words := make([]unsafe.Pointer, (total+goarch.PtrSize-1)/goarch.PtrSize)
+	buf := unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), total)
+	if abid.stackCallArgsSize > 0 && frame != nil {
+		copy(buf[:abid.stackCallArgsSize], unsafe.Slice((*byte)(frame), abid.stackCallArgsSize))
+	}
+	invoke(unsafe.Pointer(&buf[0]))
+	if *retValid && abid.ret.stackBytes > 0 {
+		copy(unsafe.Slice((*byte)(sretBuf), abid.ret.stackBytes), buf[abid.retOffset:total])
+	}
+}
+`
+			callReflectBody = `	llgo2CoroNoSuspendEnter()
+	defer llgo2CoroNoSuspendExit()
+	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
+	_, _, abid := funcLayout(ctxt.ftyp, nil)
+	llgo2DispatchSRet(abid, frame, sretBuf, retValid, func(f unsafe.Pointer) {
+		callReflect(ctxt, f, retValid, regs)
+	})`
+			callMethodBody = `	llgo2CoroNoSuspendEnter()
+	defer llgo2CoroNoSuspendExit()
+	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
+	_, ftyp, _ := methodReceiver("call", ctxt.rcvr, ctxt.method)
+	_, _, abid := funcLayout(ftyp, nil)
+	llgo2DispatchSRet(abid, frame, sretBuf, retValid, func(f unsafe.Pointer) {
 		callMethod(ctxt, f, retValid, regs)
 	})`
 		}
@@ -1637,12 +1692,18 @@ import (
 
 //go:linkname llgo2RegisterReflectHooks C.__llgo2_register_reflect_hooks
 func llgo2RegisterReflectHooks(callReflectFn, callMethodFn unsafe.Pointer)
+
+//go:linkname llgo2CoroNoSuspendEnter C.__llgo2_coro_nosuspend_enter
+func llgo2CoroNoSuspendEnter()
+
+//go:linkname llgo2CoroNoSuspendExit C.__llgo2_coro_nosuspend_exit
+func llgo2CoroNoSuspendExit()
 %s%s
-func llgo2CallReflectEntry(ctxt *makeFuncImpl, frame unsafe.Pointer, retValid *bool, regs *abi.RegArgs) {
+func llgo2CallReflectEntry(ctxt *makeFuncImpl, frame unsafe.Pointer, retValid *bool, regs *abi.RegArgs, sretBuf unsafe.Pointer) {
 %s
 }
 
-func llgo2CallMethodEntry(ctxt *methodValue, frame unsafe.Pointer, retValid *bool, regs *abi.RegArgs) {
+func llgo2CallMethodEntry(ctxt *methodValue, frame unsafe.Pointer, retValid *bool, regs *abi.RegArgs, sretBuf unsafe.Pointer) {
 %s
 }
 

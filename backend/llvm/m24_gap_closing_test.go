@@ -49,6 +49,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type Node struct {
@@ -132,7 +133,21 @@ func main() {
 	wg.Wait()
 
 	var msAfter runtime.MemStats
-	runtime.ReadMemStats(&msAfter)
+	var extraSink uint64
+	for round := 0; round < 10; round++ {
+		runtime.ReadMemStats(&msAfter)
+		if msAfter.NumGC > msBefore.NumGC {
+			break
+		}
+		for i := 0; i < 500000; i++ {
+			tmp := allocGarbage(i ^ round)
+			extraSink += tmp.ID
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if extraSink == 1<<63 {
+		panic("unreachable")
+	}
 
 	// Verify graph integrity: all N nodes and every Alt pointer must still have valid ID in [1..N]!
 	var sumID uint64

@@ -20,6 +20,17 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
     auto getScratchAlloca = [&](llvm::Type* ty, int slot = 0) -> llvm::AllocaInst* {
         return fctx.getScratchAlloca(ty, slot);
     };
+    auto clearScratch = [&](llvm::AllocaInst* ai, llvm::Type* ty) {
+        if (!ai || !ty || ty->isVoidTy() || !ty->isSized()) return;
+        if (ty->isIntOrIntVectorTy() || ty->isFPOrFPVectorTy()) return;
+        uint64_t sz = mod.getDataLayout().getTypeAllocSize(ty);
+        if (sz == 0) return;
+        if (sz <= 64) {
+            builder.CreateStore(llvm::Constant::getNullValue(ty), ai);
+        } else {
+            builder.CreateMemSet(ai, llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0), sz, ai->getAlign());
+        }
+    };
 
     switch (wv.op) {
     case OpStringLen: {
@@ -599,6 +610,7 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
             auto* ktmp = getScratchAlloca(kv->getType());
             builder.CreateStore(kv, ktmp);
             slotPtr = builder.CreateCall(ul.getOrDeclareRuntime("runtime.mapassign"), {mapRT, mp, ktmp});
+            clearScratch(ktmp, kv->getType());
         }
         bool mapValHasPtr = (etid > 0 && etid < ul.types.size() && ul.types[etid].ptr_data > 0);
         if (mapValHasPtr && !ul.is_wasm && !ul.is_embedded) {
@@ -661,6 +673,7 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
                 auto* ktmp = getScratchAlloca(kv->getType());
                 builder.CreateStore(kv, ktmp);
                 elemPtr = builder.CreateCall(ul.getOrDeclareRuntime("runtime.mapaccess1"), {mapRT, mp, ktmp});
+                clearScratch(ktmp, kv->getType());
             }
             llvals[vid] = builder.CreateLoad(valTy, elemPtr);
         } else {
@@ -679,6 +692,7 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
                 auto* ktmp = getScratchAlloca(kv->getType());
                 builder.CreateStore(kv, ktmp);
                 resPair = builder.CreateCall(ul.getOrDeclareRuntime("runtime.mapaccess2"), {mapRT, mp, ktmp});
+                clearScratch(ktmp, kv->getType());
             }
             llvm::Value* slotPtr = builder.CreateExtractValue(resPair, {0});
             llvm::Value* found = builder.CreateExtractValue(resPair, {1});
@@ -747,6 +761,7 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
             auto* ktmp = getScratchAlloca(kv->getType());
             builder.CreateStore(kv, ktmp);
             builder.CreateCall(ul.getOrDeclareRuntime("runtime.mapdelete"), {mapRT, mp, ktmp});
+            clearScratch(ktmp, kv->getType());
         }
         break;
     }
@@ -801,13 +816,15 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         llvm::Value* ch = llvals[arg_of(wv, 0)];
         llvm::Value* varg = llvals[arg_of(wv, 1)];
         llvm::Value* valPtr = llvm::ConstantPointerNull::get(ptrTy);
+        llvm::AllocaInst* tmp = nullptr;
         if (varg && !varg->getType()->isVoidTy() && varg->getType()->isSized() &&
             mod.getDataLayout().getTypeAllocSize(varg->getType()) > 0) {
-            auto* tmp = getScratchAlloca(varg->getType());
+            tmp = getScratchAlloca(varg->getType());
             builder.CreateStore(varg, tmp);
             valPtr = tmp;
         }
         builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_chan_send_blocking"), {ch, valPtr});
+        clearScratch(tmp, varg ? varg->getType() : nullptr);
         break;
     }
     case OpChanRecv: {
@@ -828,6 +845,7 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
             builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_chan_recv_blocking"), {ch, valPtr, okTmp});
             llvm::Value* vLd = valTmp ? static_cast<llvm::Value*>(builder.CreateLoad(elemTy, valTmp))
                                       : llvm::Constant::getNullValue(elemTy);
+            clearScratch(valTmp, elemTy);
             llvm::Value* okByte = builder.CreateLoad(llvm::Type::getInt8Ty(sess->ctx), okTmp);
             llvm::Value* okBool = builder.CreateICmpNE(okByte, llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0));
             llvm::Value* tup = llvm::UndefValue::get(st);
@@ -846,6 +864,7 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
                                {ch, valPtr, llvm::ConstantPointerNull::get(ptrTy)});
             if (valTmp) {
                 llvals[vid] = builder.CreateLoad(lty, valTmp);
+                clearScratch(valTmp, lty);
             } else if (lty && !lty->isVoidTy()) {
                 llvals[vid] = llvm::Constant::getNullValue(lty);
             }
@@ -865,6 +884,7 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
             auto* tmp = getScratchAlloca(varg->getType());
             builder.CreateStore(varg, tmp);
             llvals[vid] = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_chan_try_send_nb"), {ch, tmp});
+            clearScratch(tmp, varg->getType());
         } else {
             llvals[vid] = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_chan_try_send"), {ch, varg});
         }
@@ -883,6 +903,7 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
             builder.CreateStore(llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0), okTmp);
             llvm::Value* ready = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_chan_try_recv_nb"), {ch, valTmp, okTmp});
             llvm::Value* vLd = builder.CreateLoad(elemTy, valTmp);
+            clearScratch(valTmp, elemTy);
             llvm::Value* okByte = builder.CreateLoad(llvm::Type::getInt8Ty(sess->ctx), okTmp);
             llvm::Value* okBool = builder.CreateICmpNE(okByte, llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0));
             llvm::Value* tup = llvm::UndefValue::get(st);

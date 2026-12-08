@@ -1138,7 +1138,7 @@ static inline void gc_record_scan_meta(llgo2_gc_span* s, uint32_t slot, int64_t 
 static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_mprof_maybe_sample_slow(
     llgo2_tls_mcache* mc, void* obj, llgo2_gc_span* s, int64_t size, int64_t ptrdata, int64_t* rate_ptr) {
     if (__builtin_expect(tls_in_mprof ||
-        atomic_load_explicit(&g_gc_in_progress, memory_order_relaxed) != 0u, 1)) return;
+        atomic_load_explicit(&g_gc_stw_active, memory_order_relaxed) != 0u, 1)) return;
     int64_t rate = __atomic_load_n(rate_ptr, __ATOMIC_RELAXED);
     if (__builtin_expect(rate <= 0, 1)) return;
     int64_t prof_sz = (size <= 16 && ptrdata == 0) ? 16 : size;
@@ -1162,7 +1162,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_mprof_maybe_sample_slow
 static inline void gc_mprof_maybe_sample(llgo2_tls_mcache* mc, void* obj, llgo2_gc_span* s, int64_t size, int64_t ptrdata) {
     int64_t* rate_ptr = g_mprof_rate_ptr;
     if (__builtin_expect(rate_ptr == NULL, 1)) return;
-    if (__builtin_expect(atomic_load_explicit(&g_gc_in_progress, memory_order_relaxed) != 0u, 0)) return;
+    if (__builtin_expect(atomic_load_explicit(&g_gc_stw_active, memory_order_relaxed) != 0u, 0)) return;
     int64_t rate = __atomic_load_n(rate_ptr, __ATOMIC_RELAXED);
     if (__builtin_expect(rate <= 0, 1)) return;
     int64_t prof_sz = (size <= 16 && ptrdata == 0) ? 16 : size;
@@ -1454,7 +1454,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void* gc_alloc_large_slow(int64
                     memset(raw, 0, (size_t)size);
                 }
                 if (out_zeroed) *out_zeroed = all_zero || zero_mem;
-                gc_mprof_maybe_sample(NULL, raw, s, size, ptrdata);
+                gc_mprof_maybe_sample(gc_get_mcache(), raw, s, size, ptrdata);
                 return keep_raw;
             }
             // Scan large span: release lock before zeroing reused pages so lock hold stays tiny!
@@ -1473,7 +1473,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void* gc_alloc_large_slow(int64
                 gc_radix_register_span_locked(s);
                 gc_hard_unlock();
                 if (out_zeroed) *out_zeroed = true;
-                gc_mprof_maybe_sample(NULL, keep_raw, s, size, ptrdata);
+                gc_mprof_maybe_sample(gc_get_mcache(), keep_raw, s, size, ptrdata);
                 return keep_raw;
             }
             gc_hard_unlock();
@@ -1494,7 +1494,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void* gc_alloc_large_slow(int64
             gc_radix_register_span_locked(s);
             gc_hard_unlock();
             if (out_zeroed) *out_zeroed = true;
-            gc_mprof_maybe_sample(NULL, raw, s, size, ptrdata);
+            gc_mprof_maybe_sample(gc_get_mcache(), raw, s, size, ptrdata);
             return keep_raw;
         }
         gc_hard_unlock();
@@ -1531,7 +1531,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void* gc_alloc_large_slow(int64
     atomic_fetch_add_explicit(&g_gc_heap_sys_atomic, (int64_t)map_bytes, memory_order_relaxed);
     gc_hard_unlock();
     if (out_zeroed) *out_zeroed = true;
-    gc_mprof_maybe_sample(NULL, raw, s, size, ptrdata);
+    gc_mprof_maybe_sample(gc_get_mcache(), raw, s, size, ptrdata);
     return keep_raw;
 }
 

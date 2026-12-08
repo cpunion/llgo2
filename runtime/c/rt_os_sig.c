@@ -950,9 +950,50 @@ __attribute__((weak, visibility("default"))) llgo2_string llgo2_os_executable_pa
 LLGO2_RT_DEF uint8_t g_sigpipe_inherited_ign = 0;
 static char g_llgo2_exec_path_buf[4096];
 
+#if LLGO2_HAS_WINDOWS
+extern int64_t __llgo2_dladdr_name(uintptr_t pc, char* out, int64_t cap, uintptr_t* entry_out);
+
+static LONG WINAPI llgo2_win_unhandled_exc(EXCEPTION_POINTERS* ep) {
+    if (!ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    uintptr_t pc = 0, sp = 0, lr = 0;
+    if (ep->ContextRecord) {
+#if defined(_M_ARM64) || defined(__aarch64__) || defined(__arm64__)
+        pc = (uintptr_t)ep->ContextRecord->Pc;
+        sp = (uintptr_t)ep->ContextRecord->Sp;
+        lr = (uintptr_t)ep->ContextRecord->Lr;
+#elif defined(_M_X64) || defined(__x86_64__)
+        pc = (uintptr_t)ep->ContextRecord->Rip;
+        sp = (uintptr_t)ep->ContextRecord->Rsp;
+#endif
+    }
+    uintptr_t faddr = 0;
+    if (ep->ExceptionRecord->NumberParameters >= 2) {
+        faddr = (uintptr_t)ep->ExceptionRecord->ExceptionInformation[1];
+    }
+    char sym[256];
+    sym[0] = '\0';
+    uintptr_t ent = 0;
+    if (pc != 0) {
+        __llgo2_dladdr_name(pc, sym, (int64_t)sizeof(sym), &ent);
+    }
+    fprintf(stderr, "llgo2 win32 exception code=0x%08lx pc=0x%llx sp=0x%llx lr=0x%llx addr=0x%llx sym=%s+0x%llx\n",
+            (unsigned long)code,
+            (unsigned long long)pc, (unsigned long long)sp, (unsigned long long)lr,
+            (unsigned long long)faddr,
+            sym[0] ? sym : "<unknown>",
+            ent ? (unsigned long long)(pc - ent) : 0ULL);
+    fflush(stderr);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
 void __llgo2_rt_init_args(int32_t argc, char** argv) {
     g_argc = argc;
     g_argv = argv;
+#if LLGO2_HAS_WINDOWS
+    SetUnhandledExceptionFilter(llgo2_win_unhandled_exc);
+#endif
     int64_t ep_len = __llgo2_executable_path(g_llgo2_exec_path_buf, (int64_t)sizeof(g_llgo2_exec_path_buf));
     if (ep_len > 0) {
         g_llgo2_exec_path_buf[ep_len] = '\0';

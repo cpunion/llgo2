@@ -1522,12 +1522,22 @@ void lowerFunctionGCFrame(llvm::Function& F,
     llvm::Instruction* lastInsertedGEP = nullptr;
 
     if (!rangedAllocas.empty()) {
-        auto eraseLifetimeIntrinsics = [](llvm::AllocaInst* AI) {
+        auto zeroAndEraseLifetimeIntrinsics = [&](const RangedAllocaInfo& ra) {
             llvm::SmallVector<llvm::Instruction*, 4> dead;
-            for (llvm::User* U : AI->users()) {
+            for (llvm::User* U : ra.ai->users()) {
                 if (auto* II = llvm::dyn_cast<llvm::IntrinsicInst>(U)) {
                     auto id = II->getIntrinsicID();
-                    if (id == llvm::Intrinsic::lifetime_start || id == llvm::Intrinsic::lifetime_end) {
+                    if (id == llvm::Intrinsic::lifetime_end) {
+                        llvm::IRBuilder<> zb(II);
+                        if (auto dl = locFor(II)) zb.SetCurrentDebugLocation(dl);
+                        llvm::Type* aty = ra.ai->getAllocatedType();
+                        if (ra.allocSize <= 32 && aty->isSized()) {
+                            zb.CreateStore(llvm::Constant::getNullValue(aty), ra.ai);
+                        } else {
+                            zb.CreateMemSet(ra.ai, zb.getInt8(0), zb.getInt64(ra.allocSize), ra.align);
+                        }
+                        dead.push_back(II);
+                    } else if (id == llvm::Intrinsic::lifetime_start) {
                         dead.push_back(II);
                     }
                 }
@@ -1539,7 +1549,7 @@ void lowerFunctionGCFrame(llvm::Function& F,
         llvm::SmallVector<uint64_t, 32> allOffsets;
         if (rangedAllocas.size() == 1) {
             auto& ra = rangedAllocas[0];
-            eraseLifetimeIntrinsics(ra.ai);
+            zeroAndEraseLifetimeIntrinsics(ra);
             // Hoist static entry alloca to entryBB start so it always dominates
             // zero-init and gc_push_r1 even if another instruction preceded it.
             ra.ai->moveBefore(entryBB, entryBB.begin());
@@ -1579,7 +1589,7 @@ void lowerFunctionGCFrame(llvm::Function& F,
             // Erase lifetime intrinsics on merged allocas BEFORE taking gepPt so
             // gepPt can never point at an erased lifetime.start instruction.
             for (auto& ra : rangedAllocas) {
-                eraseLifetimeIntrinsics(ra.ai);
+                zeroAndEraseLifetimeIntrinsics(ra);
             }
             // Keep all static entry allocas contiguous at the top of entryBB by placing
             // the field GEPs right after the last leading entry AllocaInst.

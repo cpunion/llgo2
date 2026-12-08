@@ -12,70 +12,36 @@ xfails:
   - platform: darwin/arm64
     directive: run
     case: heapsampling.go
-    reason: "runtime.MemProfileRate statistical sampling diverges under TLAB and shadow-stack GC"
+    reason: "stackless coroutine runtime.Gosched() unwinds caller frames (allocInterleaved1..3) before $resume; physical backtrace omits unwound coroutine callers"
   - platform: linux/arm64
     directive: run
     case: heapsampling.go
-    reason: "runtime.MemProfileRate statistical sampling diverges under TLAB and shadow-stack GC"
+    reason: "stackless coroutine runtime.Gosched() unwinds caller frames (allocInterleaved1..3) before $resume; physical backtrace omits unwound coroutine callers"
   - platform: linux/amd64
     directive: run
     case: heapsampling.go
-    reason: "runtime.MemProfileRate statistical sampling diverges under TLAB and shadow-stack GC"
+    reason: "stackless coroutine runtime.Gosched() unwinds caller frames (allocInterleaved1..3) before $resume; physical backtrace omits unwound coroutine callers"
   - platform: windows/arm64
     directive: run
     case: heapsampling.go
-    reason: "runtime.MemProfileRate statistical sampling diverges under TLAB and shadow-stack GC"
-
-  - platform: darwin/arm64
-    directive: run
-    case: fixedbugs/issue15281.go
-    reason: "precise intra-loop dead-local slice retention delta under conservative shadow-stack roots"
-  - platform: linux/arm64
-    directive: run
-    case: fixedbugs/issue15281.go
-    reason: "precise intra-loop dead-local slice retention delta under conservative shadow-stack roots"
-  - platform: linux/amd64
-    directive: run
-    case: fixedbugs/issue15281.go
-    reason: "precise intra-loop dead-local slice retention delta under conservative shadow-stack roots"
-  - platform: windows/arm64
-    directive: run
-    case: fixedbugs/issue15281.go
-    reason: "precise intra-loop dead-local slice retention delta under conservative shadow-stack roots"
-
-  - platform: darwin/arm64
-    directive: run
-    case: fixedbugs/issue25897b.go
-    reason: "GOMAXPROCS(1) reflect.MethodByName goroutine dispatch stalls under runtime.GC() with Stage 3B coroutines"
-  - platform: linux/arm64
-    directive: run
-    case: fixedbugs/issue25897b.go
-    reason: "GOMAXPROCS(1) reflect.MethodByName goroutine dispatch stalls under runtime.GC() with Stage 3B coroutines"
-  - platform: linux/amd64
-    directive: run
-    case: fixedbugs/issue25897b.go
-    reason: "GOMAXPROCS(1) reflect.MethodByName goroutine dispatch stalls under runtime.GC() with Stage 3B coroutines"
-  - platform: windows/arm64
-    directive: run
-    case: fixedbugs/issue25897b.go
-    reason: "GOMAXPROCS(1) reflect.MethodByName goroutine dispatch stalls under runtime.GC() with Stage 3B coroutines"
+    reason: "stackless coroutine runtime.Gosched() unwinds caller frames (allocInterleaved1..3) before $resume; physical backtrace omits unwound coroutine callers"
 
   - platform: darwin/arm64
     directive: run
     case: fixedbugs/issue45045.go
-    reason: "finalizer delivery timing after map key overwrite waits indefinitely under current GC finalizer queue"
+    reason: "finalizer delivery timing after map key overwrite waits indefinitely under -O0 without lifetime_end slot clearing"
   - platform: linux/arm64
     directive: run
     case: fixedbugs/issue45045.go
-    reason: "finalizer delivery timing after map key overwrite waits indefinitely under current GC finalizer queue"
+    reason: "finalizer delivery timing after map key overwrite waits indefinitely under -O0 without lifetime_end slot clearing"
   - platform: linux/amd64
     directive: run
     case: fixedbugs/issue45045.go
-    reason: "finalizer delivery timing after map key overwrite waits indefinitely under current GC finalizer queue"
+    reason: "finalizer delivery timing after map key overwrite waits indefinitely under -O0 without lifetime_end slot clearing"
   - platform: windows/arm64
     directive: run
     case: fixedbugs/issue45045.go
-    reason: "finalizer delivery timing after map key overwrite waits indefinitely under current GC finalizer queue"
+    reason: "finalizer delivery timing after map key overwrite waits indefinitely under -O0 without lifetime_end slot clearing"
 
   # Platform-specific stack growth limits on native OS thread stacks
   - platform: darwin/arm64
@@ -104,14 +70,6 @@ xfails:
     directive: run
     case: nilptr.go
     reason: "Linux PIE/ASLR places global dummy offset > 256 MiB triggering dummy too far out"
-  - platform: linux/arm64
-    directive: run
-    case: recover.go
-    reason: "Linux ELF test9reflect1 misses transparent reflect wrapper during recover frame lookup"
-  - platform: linux/amd64
-    directive: run
-    case: recover.go
-    reason: "Linux ELF test9reflect1 misses transparent reflect wrapper during recover frame lookup"
 
   # Linux/amd64-specific issues
   - platform: linux/amd64
@@ -124,34 +82,10 @@ xfails:
     reason: "finalizer profiling loop times out on linux/amd64"
   - platform: linux/amd64
     directive: run
-    case: fixedbugs/bug184.go
-    reason: "linux/amd64 type string / interface runtime assertion failure"
-  - platform: linux/amd64
-    directive: run
-    case: fixedbugs/bug271.go
-    reason: "linux/amd64 codegen failure prints BUG"
-  - platform: linux/amd64
-    directive: run
     case: fixedbugs/issue15277.go
     reason: "linux/amd64 conservative shadow-stack GC retains slice delta > 1MB after drop"
-  - platform: linux/amd64
-    directive: run
-    case: fixedbugs/issue28390.go
-    reason: "linux/amd64 struct map field evaluation order mismatch"
-  - platform: linux/amd64
-    directive: run
-    case: typeparam/mdempsky/17.go
-    reason: "linux/amd64 generic method nil dereference in main.test.match"
 
-  # Windows/arm64-specific issues (PE stack reserve, DWARF/SJLJ recover, frame symbolization)
-  - platform: windows/arm64
-    directive: run
-    case: peano.go
-    reason: "Windows PE 1 MiB default stack reserve overflows (0xC00000FD) on deep Peano recursion"
-  - platform: windows/arm64
-    directive: run
-    case: fixedbugs/splitload_pointer_compare.go
-    reason: "Windows/arm64 PE stack overflow (0xC00000FD)"
+  # Windows/arm64-specific issues (DWARF/SJLJ recover, frame symbolization)
   - platform: windows/arm64
     directive: run
     case: recover1.go
@@ -212,10 +146,6 @@ xfails:
     directive: run
     case: devirtualization_nil_panics.go
     reason: "Windows/arm64 COFF/PE lacks DWARF file:line mapping in panic stack"
-  - platform: windows/arm64
-    directive: run
-    case: stackobj2.go
-    reason: "Windows/arm64 PE stack overflow (0xC00000FD) on large stack-object allocation"
   - platform: windows/arm64
     directive: run
     case: fixedbugs/issue19040.go

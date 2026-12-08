@@ -85,7 +85,7 @@ static inline llgo2_coro* chan_deliver_to_recv_sudog(llgo2_chan* ch, llgo2_sudog
         llgo2_chan_copy(r->elem, val_ptr, ch->elem_size, ch->elem_has_ptr);
     }
     if (r->recv_ok) *r->recv_ok = true;
-    if (r->select_winner) *r->select_winner = r->case_idx;
+    if (r->select_winner) __atomic_store_n(r->select_winner, r->case_idx, __ATOMIC_RELEASE);
     r->handoff_done = 1;
     llgo2_coro* rg = r->g;
     if (rg && r == &rg->inline_sg) rg->handoff_done = 1;
@@ -97,7 +97,7 @@ static inline llgo2_coro* chan_take_from_send_sudog(llgo2_chan* ch, llgo2_sudog*
         llgo2_chan_copy(out_val_ptr, s->elem, ch->elem_size, ch->elem_has_ptr);
     }
     if (out_ok_ptr) *out_ok_ptr = true;
-    if (s->select_winner) *s->select_winner = s->case_idx;
+    if (s->select_winner) __atomic_store_n(s->select_winner, s->case_idx, __ATOMIC_RELEASE);
     s->handoff_done = 1;
     llgo2_coro* sg = s->g;
     if (sg && s == &sg->inline_sg) sg->handoff_done = 1;
@@ -109,7 +109,7 @@ static inline llgo2_coro* chan_buf_push_from_send_sudog(llgo2_chan* ch, llgo2_su
         llgo2_chan_copy(ch->buf + (size_t)(ch->tail * ch->elem_size), s->elem, ch->elem_size, ch->elem_has_ptr);
     }
     ch->tail = (ch->tail + 1) % ch->cap;
-    if (s->select_winner) *s->select_winner = s->case_idx;
+    if (s->select_winner) __atomic_store_n(s->select_winner, s->case_idx, __ATOMIC_RELEASE);
     s->handoff_done = 1;
     llgo2_coro* sg = s->g;
     if (sg && s == &sg->inline_sg) sg->handoff_done = 1;
@@ -631,7 +631,11 @@ int32_t __llgo2_coro_select_resume(void* child, int64_t* out_chosen, void** case
         return 1;
     }
     int64_t ncases = st->ncases;
-    int64_t winner = st->winner;
+    int64_t winner = __atomic_load_n(&st->winner, __ATOMIC_ACQUIRE);
+    if (winner < 0) {
+        atomic_store_explicit(&cur->g_state, LLGO2_G_PARKING, memory_order_release);
+        return 1;
+    }
     bool use_locks = st->use_locks;
 
     // Unlink any remaining losing sudogs (sharded cases lock ONLY their per-P shard!).
@@ -1126,7 +1130,7 @@ void __llgo2_chan_close(void* chp) {
                 memset(r->elem, 0, (size_t)ch->elem_size);
             }
             if (r->recv_ok) *r->recv_ok = false;
-            if (r->select_winner) *r->select_winner = r->case_idx;
+            if (r->select_winner) __atomic_store_n(r->select_winner, r->case_idx, __ATOMIC_RELEASE);
             r->handoff_done = 1;
             llgo2_coro* rg = r->g;
             if (rg && r == &rg->inline_sg) rg->handoff_done = 1;
@@ -1136,7 +1140,7 @@ void __llgo2_chan_close(void* chp) {
             llgo2_sudog* s = sudog_pop_valid(&ch->sendq_head, &ch->sendq_tail);
             if (!s) break;
             s->is_closed_wake = 1;
-            if (s->select_winner) *s->select_winner = s->case_idx;
+            if (s->select_winner) __atomic_store_n(s->select_winner, s->case_idx, __ATOMIC_RELEASE);
             llgo2_coro* sg = s->g;
             if (sg) to_wake[nw++] = sg;
         }
@@ -1159,7 +1163,7 @@ void __llgo2_chan_close(void* chp) {
                     llgo2_sudog* r = sudog_pop_valid(&rshards[si].head, &rshards[si].tail);
                     if (!r) break;
                     if (r->recv_ok) *r->recv_ok = false;
-                    if (r->select_winner) *r->select_winner = r->case_idx;
+                    if (r->select_winner) __atomic_store_n(r->select_winner, r->case_idx, __ATOMIC_RELEASE);
                     r->handoff_done = 1;
                     llgo2_coro* rg = r->g;
                     if (rg && r == &rg->inline_sg) rg->handoff_done = 1;
