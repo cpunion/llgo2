@@ -30,6 +30,9 @@ func buildAndDiffM9(t *testing.T, src string, opt backend.OptLevel) (*driver.Bui
 	}
 
 	outBin := filepath.Join(tmp, "app_bin")
+	if runtime.GOOS == "windows" {
+		outBin += ".exe"
+	}
 	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
 	if err != nil {
 		t.Fatal(err)

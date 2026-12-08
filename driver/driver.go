@@ -1146,7 +1146,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 				return err
 			}
 			out.cacheHit = true
-			if !useLTO && req.Target != nil && !req.Target.Embedded && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux") {
+			if !useLTO && req.Target != nil && !req.Target.Embedded && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux" || req.Target.GOOS == "windows") {
 				for _, co := range cachedObjs {
 					if pclnObj, replaces, perr := ensureObjPCLNObj(co, req.Target.GOOS, req.Target.GOARCH, req.Target.Triple, tmpDir); perr == nil && pclnObj != "" {
 						if replaces {
@@ -1313,7 +1313,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 				objPaths[si] = op
 			}
 		}
-		if !useLTO && req.Target != nil && !req.Target.Embedded && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux") {
+		if !useLTO && req.Target != nil && !req.Target.Embedded && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux" || req.Target.GOOS == "windows") {
 			for _, op := range objPaths {
 				if pclnObj, replaces, perr := ensureObjPCLNObj(op, req.Target.GOOS, req.Target.GOARCH, req.Target.Triple, tmpDir); perr == nil && pclnObj != "" {
 					if replaces {
@@ -1531,7 +1531,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 				apiWg.Wait()
 				return stats, fmt.Errorf("driver: ThinLTO failed: %w", lerr)
 			}
-			if req.Target != nil && !req.Target.Embedded && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux") {
+			if req.Target != nil && !req.Target.Embedded && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux" || req.Target.GOOS == "windows") {
 				for i, lo := range ltoObjs {
 					if pclnObj, replaces, perr := ensureObjPCLNObj(lo, req.Target.GOOS, req.Target.GOARCH, req.Target.Triple, tmpDir); perr == nil && pclnObj != "" {
 						if replaces {

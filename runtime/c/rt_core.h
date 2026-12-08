@@ -1373,6 +1373,14 @@ static inline bool llgo2_fast_memeq(const void* a, const void* b, int64_t sz) {
 }
 void  __llgo2_gopanic_marker(void);
 void  __llgo2_panic_throw(void* vtable, void* data);
+int64_t __llgo2_dladdr_name(uintptr_t pc, char* out, int64_t cap, uintptr_t* entry_out);
+LLGO2_RT_EXT bool llgo2_is_panic_helper_pc(uintptr_t raw_pc);
+LLGO2_RT_EXT bool llgo2_is_transparent_wrapper_pc(void* pc);
+LLGO2_RT_EXT bool llgo2_is_coro_sync_trampoline(void* child_ret_pc, void* parent_ret_pc);
+#if !defined(LLGO2_USE_DWARF_EH) || !LLGO2_USE_DWARF_EH
+LLGO2_RT_EXT void* llgo2_sjlj_panic_head(void);
+LLGO2_RT_EXT bool llgo2_sjlj_panic_snap_match(void** cursor, uintptr_t next_fp, const uintptr_t** out_pcs, const uintptr_t** out_fps, int64_t* out_len, bool* out_inlined, uintptr_t* out_dfp);
+#endif
 void  __llgo2_coro_pool_lock(void);
 void  __llgo2_coro_pool_unlock(void);
 int64_t __llgo2_pc_file_line(uintptr_t pc, char* file_out, int64_t file_cap, int64_t* line_out, uintptr_t* entry_out);

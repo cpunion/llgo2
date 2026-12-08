@@ -83,49 +83,9 @@ xfails:
   - platform: linux/amd64
     directive: run
     case: fixedbugs/issue15277.go
-    reason: "linux/amd64 conservative shadow-stack GC retains slice delta > 1MB after drop"
+    reason: "caller-rooted-arguments precise shadow-stack ABI keeps caller argument alive across callee runtime.GC() calls"
 
-  # Windows/arm64-specific issues (DWARF/SJLJ recover, frame symbolization)
-  - platform: windows/arm64
-    directive: run
-    case: recover1.go
-    reason: "Windows/arm64 SJLJ recover spurious value mismatch"
-  - platform: windows/arm64
-    directive: run
-    case: fixedbugs/bug347.go
-    reason: "Windows/arm64 COFF/PE caller frame lookup cannot find caller"
-  - platform: windows/arm64
-    directive: run
-    case: fixedbugs/bug348.go
-    reason: "Windows/arm64 exit status 2 under SJLJ unwind"
-  - platform: windows/arm64
-    directive: run
-    case: fixedbugs/issue14646.go
-    reason: "Windows/arm64 COFF/PE line/file lookup reports main.main.func1 line 1"
-  - platform: windows/arm64
-    directive: run
-    case: fixedbugs/issue7690.go
-    reason: "Windows/arm64 stack trace missing main.main in first trace"
-  - platform: windows/arm64
-    directive: run
-    case: fixedbugs/issue27201.go
-    reason: "Windows/arm64 exit status 2"
-  - platform: windows/arm64
-    directive: run
-    case: fixedbugs/issue73916.go
-    reason: "Windows/arm64 exit status 2"
-  - platform: windows/arm64
-    directive: run
-    case: fixedbugs/issue73916b.go
-    reason: "Windows/arm64 exit status 2"
-  - platform: windows/arm64
-    directive: run
-    case: fixedbugs/issue73917.go
-    reason: "Windows/arm64 exit status 2"
-  - platform: windows/arm64
-    directive: run
-    case: fixedbugs/issue73920.go
-    reason: "Windows/arm64 exit status 2"
+  # Windows/arm64-specific issues
   - platform: windows/arm64
     directive: run
     case: fixedbugs/issue79186.go
@@ -134,59 +94,3 @@ xfails:
     directive: run
     case: append.go
     reason: "Windows/arm64 lld COFF link failure (misaligned ldr/str offset)"
-  - platform: windows/arm64
-    directive: run
-    case: inline_caller.go
-    reason: "Windows/arm64 COFF/PE lacks DWARF file:line mapping so Caller returns line 1"
-  - platform: windows/arm64
-    directive: run
-    case: recover.go
-    reason: "Windows/arm64 SJLJ recover spurious value mismatch"
-  - platform: windows/arm64
-    directive: run
-    case: devirtualization_nil_panics.go
-    reason: "Windows/arm64 COFF/PE lacks DWARF file:line mapping in panic stack"
-  - platform: windows/arm64
-    directive: run
-    case: fixedbugs/issue19040.go
-    reason: "Windows/arm64 value-method nil dereference omits PE symbol method wrapper text"
-  - platform: windows/arm64
-    directive: run
-    case: fixedbugs/issue22083.go
-    reason: "Windows/arm64 COFF/PE lacks DWARF line numbers in runtime/debug.Stack"
-  - platform: windows/arm64
-    directive: run
-    case: fixedbugs/issue22662.go
-    reason: "Windows/arm64 COFF/PE lacks DWARF file:line mapping for Caller"
-  - platform: windows/arm64
-    directive: run
-    case: fixedbugs/issue5963.go
-    reason: "Windows/arm64 main runtime.Goexit deadlock exit code"
-  - platform: windows/arm64
-    directive: run
-    case: fixedbugs/issue79762.go
-    reason: "Windows/arm64 COFF/PE lacks DWARF line numbers in runtime/debug.Stack"
-  - platform: windows/arm64
-    directive: run
-    case: fixedbugs/issue18149.go
-    reason: "Windows/arm64 COFF/PE lacks //line DWARF file:line metadata"
-  - platform: windows/arm64
-    directive: run
-    case: fixedbugs/issue29504.go
-    reason: "Windows/arm64 COFF/PE lacks DWARF line numbers in traceback"
-  - platform: windows/arm64
-    directive: run
-    case: fixedbugs/issue33724.go
-    reason: "Windows/arm64 COFF/PE stacktrace frame naming differs"
-  - platform: windows/arm64
-    directive: run
-    case: fixedbugs/issue4562.go
-    reason: "Windows/arm64 COFF/PE stack frame lookup omits source filename"
-  - platform: windows/arm64
-    directive: run
-    case: fixedbugs/issue5856.go
-    reason: "Windows/arm64 COFF/PE lacks DWARF line numbers on defer frame"
-  - platform: windows/arm64
-    directive: run
-    case: typeparam/orderedmap.go
-    reason: "Windows/arm64 runtime execution exceeds 1m0s timeout"

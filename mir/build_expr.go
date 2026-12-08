@@ -113,7 +113,12 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 				ev := mb.lowerExpr(&e.Args[i])
 				mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, eptr, ev, mb.curMem)
 			}
-			return mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", 0, e.Line, slot, mb.curMem)
+			res := mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", 0, e.Line, slot, mb.curMem)
+			if mb.typeContainsPointer(e.Type) {
+				zero := mb.fn.Emit(mb.curBlock, OpConstNil, e.Type, 0, "", 0, e.Line)
+				mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, slot, zero, mb.curMem)
+			}
+			return res
 		case hir.TypeMap:
 			valTid := mb.pkg.Types[e.Type].Elem
 			valSz := mb.typeSize(valTid)
@@ -139,7 +144,12 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 					mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, fptr, fval, mb.curMem)
 				}
 			}
-			return mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", 0, e.Line, slot, mb.curMem)
+			res := mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", 0, e.Line, slot, mb.curMem)
+			if mb.typeContainsPointer(e.Type) {
+				zero := mb.fn.Emit(mb.curBlock, OpConstNil, e.Type, 0, "", 0, e.Line)
+				mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, slot, zero, mb.curMem)
+			}
+			return res
 		}
 	case hir.ExprNew:
 		elemTid := e.Type
@@ -1149,6 +1159,34 @@ func (mb *mirBuilder) isScalarType(tid hir.TypeID) bool {
 	case hir.TypeBool, hir.TypeInt, hir.TypeInt8, hir.TypeInt16, hir.TypeInt32, hir.TypeInt64,
 		hir.TypeUint, hir.TypeUint8, hir.TypeUint16, hir.TypeUint32, hir.TypeUint64, hir.TypeUintptr:
 		return true
+	default:
+		return false
+	}
+}
+
+func (mb *mirBuilder) typeContainsPointer(tid hir.TypeID) bool {
+	return mb.typeContainsPointerRec(tid, make(map[hir.TypeID]bool))
+}
+
+func (mb *mirBuilder) typeContainsPointerRec(tid hir.TypeID, visited map[hir.TypeID]bool) bool {
+	if int(tid) <= 0 || int(tid) >= len(mb.pkg.Types) || visited[tid] {
+		return false
+	}
+	visited[tid] = true
+	td := mb.pkg.Types[tid]
+	switch td.Kind {
+	case hir.TypePointer, hir.TypeUnsafePtr, hir.TypeString, hir.TypeSlice,
+		hir.TypeMap, hir.TypeChan, hir.TypeSignature, hir.TypeInterface:
+		return true
+	case hir.TypeArray:
+		return td.Len > 0 && mb.typeContainsPointerRec(td.Elem, visited)
+	case hir.TypeStruct, hir.TypeTuple:
+		for _, f := range td.Fields {
+			if mb.typeContainsPointerRec(f.Type, visited) {
+				return true
+			}
+		}
+		return false
 	default:
 		return false
 	}

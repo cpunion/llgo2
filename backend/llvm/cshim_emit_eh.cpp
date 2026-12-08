@@ -25,6 +25,9 @@ void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vecto
     uint32_t eh_unwind_blk = kNoValue;
 
     if (has_defer_push && n_blks > 0) {
+        if (!use_dwarf_eh && !ul.is_wasm && !ul.is_embedded) {
+            llfn->addFnAttr("frame-pointer", "all");
+        }
         bool is_resume = fctx.is_resume_fn && llfn->arg_size() >= 1;
         bool is_sjlj_coro = !use_dwarf_eh && fctx.is_coro_fn;
         bool is_coro_eh = is_resume || is_sjlj_coro;
@@ -298,7 +301,10 @@ void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
             break;
         }
         llvm::Value* fpVal = llvm::ConstantPointerNull::get(ptrTy);
-        if (use_dwarf_eh) {
+        if (use_dwarf_eh || (!ul.is_wasm && !ul.is_embedded)) {
+            if (!use_dwarf_eh) {
+                llfn->addFnAttr("frame-pointer", "all");
+            }
             llvm::Function* faFn = llvm::Intrinsic::getOrInsertDeclaration(
                 &mod, llvm::Intrinsic::frameaddress, {ptrTy});
             fpVal = builder.CreateCall(faFn, {builder.getInt32(0)});

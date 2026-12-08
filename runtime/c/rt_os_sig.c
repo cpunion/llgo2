@@ -957,11 +957,16 @@ static LONG WINAPI llgo2_win_unhandled_exc(EXCEPTION_POINTERS* ep) {
     if (!ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
     DWORD code = ep->ExceptionRecord->ExceptionCode;
     uintptr_t pc = 0, sp = 0, lr = 0;
+    uintptr_t x0 = 0, x1 = 0, x2 = 0, x3 = 0;
     if (ep->ContextRecord) {
 #if defined(_M_ARM64) || defined(__aarch64__) || defined(__arm64__)
         pc = (uintptr_t)ep->ContextRecord->Pc;
         sp = (uintptr_t)ep->ContextRecord->Sp;
         lr = (uintptr_t)ep->ContextRecord->Lr;
+        x0 = (uintptr_t)ep->ContextRecord->X[0];
+        x1 = (uintptr_t)ep->ContextRecord->X[1];
+        x2 = (uintptr_t)ep->ContextRecord->X[2];
+        x3 = (uintptr_t)ep->ContextRecord->X[3];
 #elif defined(_M_X64) || defined(__x86_64__)
         pc = (uintptr_t)ep->ContextRecord->Rip;
         sp = (uintptr_t)ep->ContextRecord->Rsp;
@@ -977,12 +982,22 @@ static LONG WINAPI llgo2_win_unhandled_exc(EXCEPTION_POINTERS* ep) {
     if (pc != 0) {
         __llgo2_dladdr_name(pc, sym, (int64_t)sizeof(sym), &ent);
     }
-    fprintf(stderr, "llgo2 win32 exception code=0x%08lx pc=0x%llx sp=0x%llx lr=0x%llx addr=0x%llx sym=%s+0x%llx\n",
+    char lrsym[256];
+    lrsym[0] = '\0';
+    uintptr_t lrent = 0;
+    if (lr != 0) {
+        __llgo2_dladdr_name(lr, lrsym, (int64_t)sizeof(lrsym), &lrent);
+    }
+    fprintf(stderr, "llgo2 win32 exception code=0x%08lx pc=0x%llx sp=0x%llx lr=0x%llx addr=0x%llx sym=%s+0x%llx lrsym=%s+0x%llx x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx\n",
             (unsigned long)code,
             (unsigned long long)pc, (unsigned long long)sp, (unsigned long long)lr,
             (unsigned long long)faddr,
             sym[0] ? sym : "<unknown>",
-            ent ? (unsigned long long)(pc - ent) : 0ULL);
+            ent ? (unsigned long long)(pc - ent) : 0ULL,
+            lrsym[0] ? lrsym : "<unknown>",
+            (lrent && lr >= lrent) ? (unsigned long long)(lr - lrent) : 0ULL,
+            (unsigned long long)x0, (unsigned long long)x1,
+            (unsigned long long)x2, (unsigned long long)x3);
     fflush(stderr);
     return EXCEPTION_CONTINUE_SEARCH;
 }

@@ -100,7 +100,7 @@ func linkObjectsForTarget(spec *target.Spec, cacheDir string, objs []string, run
 		}
 	} else if spec != nil && spec.GOOS == "windows" {
 		extraLibs = append(append([]string(nil), extraLibs...),
-			"-Wl,--stack,8388608",
+			"-Wl,--stack,33554432",
 			"-Wl,--icf=safe",
 			"-lws2_32", "-lsynchronization", "-ladvapi32", "-lkernel32", "-luserenv", "-lntdll",
 		)

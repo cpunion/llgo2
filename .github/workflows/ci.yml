@@ -588,7 +588,9 @@ jobs:
           set -euo pipefail
           GOROOT_PATH="$(go env GOROOT)"
           RSS_LIMIT_MIB="4096"
-          if [[ "${{ matrix.goos }}" == "windows" || "${{ matrix.goos }}" == "linux" ]]; then
+          if [[ "${{ matrix.goos }}" == "windows" ]]; then
+            RSS_LIMIT_MIB="12288"
+          elif [[ "${{ matrix.goos }}" == "linux" ]]; then
             RSS_LIMIT_MIB="8192"
           fi
           cd test

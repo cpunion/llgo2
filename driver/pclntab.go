@@ -5,6 +5,7 @@ import (
 	"debug/dwarf"
 	"debug/elf"
 	"debug/macho"
+	"debug/pe"
 	"encoding/binary"
 	"io"
 	"os"
@@ -47,6 +48,8 @@ func loadOrExtractObjPCLN(objPath, goos string) (*objPCLN, error) {
 		parsed, err = extractMachoObjPCLN(objPath)
 	case "linux":
 		parsed, err = extractELFObjPCLN(objPath)
+	case "windows":
+		parsed, err = extractPEObjPCLN(objPath)
 	default:
 		return nil, nil
 	}
@@ -548,6 +551,244 @@ func extractELFObjPCLN(objPath string) (*objPCLN, error) {
 			rows:   syms[i].rows,
 			sect:   syms[i].sect,
 			symIdx: syms[i].symIdx,
+		})
+	}
+	return out, nil
+}
+
+func extractPEObjPCLN(objPath string) (*objPCLN, error) {
+	pf, err := pe.Open(objPath)
+	if err != nil {
+		return nil, nil
+	}
+	defer pf.Close()
+	if len(pf.Symbols) == 0 || len(pf.COFFSymbols) == 0 {
+		return &objPCLN{}, nil
+	}
+
+	// Assign synthetic non-overlapping virtual bases to every COFF code section
+	// (including -ffunction-sections COMDAT .text$fn sections whose Size holds
+	// raw byte length and VirtualSize/VirtualAddress are 0 in relocatable .o).
+	sectBase := make(map[int]uint64)
+	sectSize := make(map[int]uint64)
+	var nextBase uint64 = 0x10000
+	for si, sec := range pf.Sections {
+		if sec == nil || (sec.Characteristics&pe.IMAGE_SCN_CNT_CODE) == 0 || sec.Size == 0 {
+			continue
+		}
+		secNum := si + 1 // COFF SectionNumber is 1-based
+		sectBase[secNum] = nextBase
+		sectSize[secNum] = uint64(sec.Size)
+		nextBase += (uint64(sec.Size) + 15) &^ uint64(15)
+	}
+	if len(sectBase) == 0 {
+		return &objPCLN{}, nil
+	}
+
+	le := binary.LittleEndian
+	readAndReloc := func(name string) []byte {
+		sec := pf.Section(name)
+		if sec == nil {
+			return nil
+		}
+		raw, rerr := sec.Data()
+		if rerr != nil {
+			return nil
+		}
+		data := append([]byte(nil), raw...)
+		for _, rel := range sec.Relocs {
+			if int(rel.SymbolTableIndex) >= len(pf.COFFSymbols) {
+				continue
+			}
+			cs := pf.COFFSymbols[rel.SymbolTableIndex]
+			if cs.SectionNumber <= 0 {
+				continue
+			}
+			secBase := sectBase[int(cs.SectionNumber)]
+			off := uint64(rel.VirtualAddress)
+			switch pf.Machine {
+			case pe.IMAGE_FILE_MACHINE_ARM64:
+				switch rel.Type {
+				case 0x000E: // IMAGE_REL_ARM64_ADDR64
+					if off+8 <= uint64(len(data)) {
+						cur := le.Uint64(data[off : off+8])
+						le.PutUint64(data[off:off+8], cur+secBase+uint64(cs.Value))
+					}
+				case 0x0001: // IMAGE_REL_ARM64_ADDR32
+					if off+4 <= uint64(len(data)) {
+						cur := le.Uint32(data[off : off+4])
+						le.PutUint32(data[off:off+4], cur+uint32(secBase+uint64(cs.Value)))
+					}
+				case 0x000F: // IMAGE_REL_ARM64_SECREL
+					if off+4 <= uint64(len(data)) {
+						cur := le.Uint32(data[off : off+4])
+						le.PutUint32(data[off:off+4], cur+cs.Value)
+					}
+				}
+			case pe.IMAGE_FILE_MACHINE_AMD64:
+				switch rel.Type {
+				case 0x0001: // IMAGE_REL_AMD64_ADDR64
+					if off+8 <= uint64(len(data)) {
+						cur := le.Uint64(data[off : off+8])
+						le.PutUint64(data[off:off+8], cur+secBase+uint64(cs.Value))
+					}
+				case 0x0002: // IMAGE_REL_AMD64_ADDR32
+					if off+4 <= uint64(len(data)) {
+						cur := le.Uint32(data[off : off+4])
+						le.PutUint32(data[off:off+4], cur+uint32(secBase+uint64(cs.Value)))
+					}
+				case 0x000B: // IMAGE_REL_AMD64_SECREL
+					if off+4 <= uint64(len(data)) {
+						cur := le.Uint32(data[off : off+4])
+						le.PutUint32(data[off:off+4], cur+cs.Value)
+					}
+				}
+			}
+		}
+		return data
+	}
+
+	abbrev := readAndReloc(".debug_abbrev")
+	info := readAndReloc(".debug_info")
+	line := readAndReloc(".debug_line")
+	str := readAndReloc(".debug_str")
+	ranges := readAndReloc(".debug_ranges")
+	if len(info) == 0 || len(line) == 0 {
+		return &objPCLN{}, nil
+	}
+	dw, err := dwarf.New(abbrev, nil, nil, info, line, nil, ranges, str)
+	if err != nil || dw == nil {
+		return &objPCLN{}, nil
+	}
+	for _, extra := range []string{".debug_line_str", ".debug_addr", ".debug_str_offsets", ".debug_rnglists"} {
+		if b := readAndReloc(extra); len(b) > 0 {
+			_ = dw.AddSection(extra, b)
+		}
+	}
+
+	type textSym struct {
+		name string
+		sect int
+		addr uint64
+		size uint64
+		keep bool
+		rows []pclnRow
+	}
+	var syms []textSym
+	for _, s := range pf.Symbols {
+		if s.SectionNumber <= 0 {
+			continue
+		}
+		secNum := int(s.SectionNumber)
+		base, ok := sectBase[secNum]
+		if !ok {
+			continue
+		}
+		// IMAGE_SYM_CLASS_EXTERNAL = 2
+		if s.StorageClass != 2 {
+			continue
+		}
+		syms = append(syms, textSym{
+			name: s.Name,
+			sect: secNum,
+			addr: base + uint64(s.Value),
+			keep: isGoPCLNSym(s.Name, false),
+		})
+	}
+	if len(syms) == 0 {
+		return &objPCLN{}, nil
+	}
+	sort.Slice(syms, func(i, j int) bool {
+		if syms[i].sect != syms[j].sect {
+			return syms[i].sect < syms[j].sect
+		}
+		if syms[i].addr != syms[j].addr {
+			return syms[i].addr < syms[j].addr
+		}
+		return syms[i].name < syms[j].name
+	})
+	for i := range syms {
+		secEnd := sectBase[syms[i].sect] + sectSize[syms[i].sect]
+		end := secEnd
+		if i+1 < len(syms) && syms[i+1].sect == syms[i].sect && syms[i+1].addr > syms[i].addr {
+			end = syms[i+1].addr
+		}
+		if end > syms[i].addr {
+			syms[i].size = end - syms[i].addr
+		}
+	}
+	// Re-sort strictly by virtual address for binary search.
+	sort.Slice(syms, func(i, j int) bool { return syms[i].addr < syms[j].addr })
+
+	out := &objPCLN{}
+	fileMap := make(map[string]uint32)
+	internFile := func(f string) uint32 {
+		f = strings.ReplaceAll(f, "\\", "/")
+		if idx, ok := fileMap[f]; ok {
+			return idx
+		}
+		idx := uint32(len(out.files))
+		out.files = append(out.files, f)
+		fileMap[f] = idx
+		return idx
+	}
+
+	r := dw.Reader()
+	for {
+		ent, rerr := r.Next()
+		if rerr != nil || ent == nil {
+			break
+		}
+		if ent.Tag != dwarf.TagCompileUnit {
+			r.SkipChildren()
+			continue
+		}
+		lr, lerr := dw.LineReader(ent)
+		if lerr != nil || lr == nil {
+			continue
+		}
+		var leEntry dwarf.LineEntry
+		for {
+			lerr := lr.Next(&leEntry)
+			if lerr == io.EOF || lerr != nil {
+				break
+			}
+			if leEntry.EndSequence || leEntry.File == nil || leEntry.Line <= 0 {
+				continue
+			}
+			idx := sort.Search(len(syms), func(k int) bool { return syms[k].addr > leEntry.Address }) - 1
+			if idx < 0 || !syms[idx].keep {
+				continue
+			}
+			s := &syms[idx]
+			if leEntry.Address < s.addr || leEntry.Address >= s.addr+s.size {
+				continue
+			}
+			relPC := uint32(leEntry.Address - s.addr)
+			fidx := internFile(leEntry.File.Name)
+			ln := uint32(leEntry.Line)
+			if n := len(s.rows); n > 0 {
+				last := &s.rows[n-1]
+				if last.relPC == relPC {
+					last.fileIdx = fidx
+					last.line = ln
+					continue
+				}
+				if last.fileIdx == fidx && last.line == ln {
+					continue
+				}
+			}
+			s.rows = append(s.rows, pclnRow{relPC: relPC, fileIdx: fidx, line: ln})
+		}
+	}
+	for i := range syms {
+		if !syms[i].keep || syms[i].size == 0 || len(syms[i].rows) == 0 {
+			continue
+		}
+		out.funcs = append(out.funcs, pclnFunc{
+			sym:  syms[i].name,
+			size: uint32(syms[i].size),
+			rows: syms[i].rows,
 		})
 	}
 	return out, nil

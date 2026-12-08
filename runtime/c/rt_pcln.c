@@ -92,6 +92,8 @@ static int64_t llgo2_walk_fp_spliced(uintptr_t fp, uintptr_t stack_lo, uintptr_t
                                      uintptr_t* buf, int64_t cap) {
 #if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
     llgo2_eh_catch_slot* cs = tls_eh_catch_top;
+#elif defined(_WIN32)
+    void* cs = llgo2_sjlj_panic_head();
 #else
     void* cs = NULL;
 #endif
@@ -152,6 +154,52 @@ static int64_t llgo2_walk_fp_spliced(uintptr_t fp, uintptr_t stack_lo, uintptr_t
             fp = next_fp;
             continue;
         }
+#elif defined(_WIN32)
+        const uintptr_t* snap_pcs = NULL;
+        const uintptr_t* snap_fps = NULL;
+        int64_t snap_len = 0;
+        bool inlined_defer = false;
+        uintptr_t dfp = 0;
+        if (cs && llgo2_sjlj_panic_snap_match(&cs, next_fp, &snap_pcs, &snap_fps, &snap_len, &inlined_defer, &dfp)) {
+            if (dfp == 0u) dfp = next_fp;
+            bool via_drain = (dfp != next_fp);
+            if (inlined_defer && n < cap && !llgo2_is_skippable_rt_pc(ret_pc)) {
+                buf[n++] = ret_pc;
+            }
+            if (n < cap) buf[n++] = (uintptr_t)&__llgo2_gopanic_marker + 1u;
+            int64_t cut = -1;
+            bool exact = false;
+            for (int64_t k = 0; k < snap_len; k++) {
+                if (snap_fps[k] == dfp) {
+                    cut = k;
+                    exact = true;
+                    break;
+                }
+                if (snap_fps[k] > dfp) {
+                    cut = k - 1;
+                    break;
+                }
+            }
+            if (!exact && cut < 0 && snap_fps[snap_len - 1] < dfp) {
+                cut = snap_len - 1;
+            }
+            for (int64_t k = 0; k <= cut && n < cap; k++) {
+                if (!llgo2_is_skippable_rt_pc(snap_pcs[k])) {
+                    buf[n++] = snap_pcs[k];
+                }
+            }
+            if (!exact && !via_drain && n < cap && !llgo2_is_skippable_rt_pc(ret_pc)) {
+                buf[n++] = ret_pc;
+            }
+            if (via_drain && dfp > next_fp) {
+                prev_fp = next_fp;
+                fp = dfp;
+            } else {
+                prev_fp = fp;
+                fp = next_fp;
+            }
+            continue;
+        }
 #endif
         if (!llgo2_is_skippable_rt_pc(ret_pc)) {
             buf[n++] = ret_pc;
@@ -198,6 +246,76 @@ int64_t __llgo2_backtrace(uintptr_t* buf, int64_t cap) {
 
 #if LLGO2_HAS_OS
 static llgo2_os_mutex_t g_stackall_mu = LLGO2_OS_MUTEX_INIT;
+#endif
+
+#if defined(__linux__) && LLGO2_HAS_PTHREAD
+static _Atomic uint32_t g_linux_sa_done = 2u;
+static uintptr_t        g_linux_sa_hi = 0;
+static int64_t          g_linux_sa_npc = 0;
+static uintptr_t        g_linux_sa_pcs[1024];
+static pthread_once_t   g_linux_sa_once = PTHREAD_ONCE_INIT;
+
+static inline int llgo2_linux_stackall_sig(void) {
+#if defined(SIGRTMIN) && defined(SIGRTMAX)
+    int sig = SIGRTMIN + 2;
+    if (sig <= SIGRTMAX) return sig;
+#endif
+    return SIGUSR2;
+}
+
+static void llgo2_linux_stackall_handler(int sig, siginfo_t* info, void* uctx) {
+    (void)sig;
+    (void)info;
+    uint32_t expected = 0u;
+    if (!atomic_compare_exchange_strong_explicit(
+            &g_linux_sa_done, &expected, 3u,
+            memory_order_acq_rel, memory_order_acquire)) {
+        return;
+    }
+    int64_t npc = 0;
+    uintptr_t thi = g_linux_sa_hi;
+    ucontext_t* uc = (ucontext_t*)uctx;
+    if (uc) {
+#if defined(__aarch64__)
+        uintptr_t pc = (uintptr_t)uc->uc_mcontext.pc;
+        uintptr_t lr = (uintptr_t)uc->uc_mcontext.regs[30];
+        uintptr_t fp = (uintptr_t)uc->uc_mcontext.regs[29];
+        uintptr_t sp = (uintptr_t)uc->uc_mcontext.sp;
+        if (pc != 0) g_linux_sa_pcs[npc++] = pc + 1u;
+        if (lr != 0 && fp != 0 && (fp & 7u) == 0 && sp != 0 && fp >= sp && thi > fp + 16u &&
+            (thi - sp) <= (16u * 1024u * 1024u)) {
+            uintptr_t saved_lr = 0;
+            memcpy(&saved_lr, (const void*)(fp + 8u), sizeof(saved_lr));
+            saved_lr &= (uintptr_t)0x0000FFFFFFFFFFFFULL;
+            if (saved_lr != lr && npc < 1024) {
+                g_linux_sa_pcs[npc++] = lr;
+            }
+        }
+        if (fp != 0 && sp != 0 && thi > sp && (thi - sp) <= (16u * 1024u * 1024u)) {
+            npc += llgo2_walk_fp_pairs(fp, sp, thi, g_linux_sa_pcs + npc, NULL, 1024 - npc);
+        }
+#elif defined(__x86_64__)
+        uintptr_t pc = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+        uintptr_t fp = (uintptr_t)uc->uc_mcontext.gregs[REG_RBP];
+        uintptr_t sp = (uintptr_t)uc->uc_mcontext.gregs[REG_RSP];
+        if (pc != 0) g_linux_sa_pcs[npc++] = pc + 1u;
+        if (fp != 0 && sp != 0 && thi > sp && (thi - sp) <= (16u * 1024u * 1024u)) {
+            npc += llgo2_walk_fp_pairs(fp, sp, thi, g_linux_sa_pcs + npc, NULL, 1024 - npc);
+        }
+#endif
+    }
+    g_linux_sa_npc = npc;
+    atomic_store_explicit(&g_linux_sa_done, 1u, memory_order_release);
+}
+
+static void llgo2_linux_stackall_init_once(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = llgo2_linux_stackall_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigfillset(&sa.sa_mask);
+    sigaction(llgo2_linux_stackall_sig(), &sa, NULL);
+}
 #endif
 
 static inline bool stackall_seen_gid(const uint64_t* seen, int64_t nseen, uint64_t gid) {
@@ -381,8 +499,79 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
         thread_resume(susp_mt[k]);
     }
     mach_port_deallocate(mach_task_self(), self_mt);
+#elif defined(__linux__) && LLGO2_HAS_PTHREAD
+    pthread_once(&g_linux_sa_once, llgo2_linux_stackall_init_once);
+    int sa_sig = llgo2_linux_stackall_sig();
+    for (int32_t i = 0; i < m_hi && i < LLGO2_MAX_M_STATES; i++) {
+        llgo2_m_state* m = llgo2_m_state_at(i);
+        if (!m || m == self_m) continue;
+        if (atomic_load_explicit(&m->in_use, memory_order_acquire) == 0) continue;
+        llgo2_coro* c = (llgo2_coro*)atomic_load_explicit(&m->cur_coro, memory_order_acquire);
+        if (!c && (i > 0 || main_is_coro)) continue;
+        uint64_t gid = (c && c->gid != 0) ? c->gid : 1ULL;
+        if (stackall_seen_gid(seen_gids, n_seen, gid)) continue;
+        if (n_seen < 1024) seen_gids[n_seen++] = gid;
+        uint64_t cgid = c ? c->creator_gid : 0ULL;
+        uint8_t wr = atomic_load_explicit(&m->wait_reason, memory_order_acquire);
+        uintptr_t pfp = atomic_load_explicit(&m->parked_fp, memory_order_acquire);
+        uintptr_t prpc = atomic_load_explicit(&m->parked_resume_pc, memory_order_acquire);
+        uintptr_t thi = m->gc_stack_hi;
+        uintptr_t tmp_pcs[1024];
+        int64_t npc = 0;
+        if (pfp != 0 && thi > pfp && (thi - pfp) <= (16u * 1024u * 1024u)) {
+            if (prpc != 0) tmp_pcs[npc++] = prpc;
+            npc += llgo2_walk_fp_pairs(pfp, pfp, thi, tmp_pcs + npc, NULL, 1024 - npc);
+        } else if (m->pthread_id != (pthread_t)0) {
+            g_linux_sa_hi = thi;
+            g_linux_sa_npc = 0;
+            atomic_store_explicit(&g_linux_sa_done, 0u, memory_order_release);
+            if (pthread_kill(m->pthread_id, sa_sig) == 0) {
+                for (int spin = 0; spin < 200; spin++) {
+                    uint32_t st = atomic_load_explicit(&g_linux_sa_done, memory_order_acquire);
+                    if (st == 1u) break;
+                    if (spin < 32) {
+                        sched_yield();
+                    } else {
+                        struct timespec ts = {0, 50000}; // 50us (up to ~8ms total)
+                        nanosleep(&ts, NULL);
+                    }
+                }
+                uint32_t exp0 = 0u;
+                atomic_compare_exchange_strong_explicit(
+                    &g_linux_sa_done, &exp0, 2u,
+                    memory_order_acq_rel, memory_order_acquire);
+                while (atomic_load_explicit(&g_linux_sa_done, memory_order_acquire) == 3u) {
+                    llgo2_cpu_pause();
+                }
+                if (atomic_load_explicit(&g_linux_sa_done, memory_order_acquire) == 1u) {
+                    npc = g_linux_sa_npc;
+                    if (npc > 0 && npc <= 1024) {
+                        memcpy(tmp_pcs, g_linux_sa_pcs, (size_t)npc * sizeof(uintptr_t));
+                    } else {
+                        npc = 0;
+                    }
+                }
+            }
+            atomic_store_explicit(&g_linux_sa_done, 2u, memory_order_release);
+        }
+        if (npc > 0) {
+            if (!overflow && pos + 7 + npc <= cap) {
+                out[pos + 0] = (uintptr_t)gid;
+                out[pos + 1] = (uintptr_t)wr;
+                out[pos + 2] = (uintptr_t)cgid;
+                out[pos + 3] = c ? c->creator_pcs[0] : 0;
+                out[pos + 4] = c ? c->creator_pcs[1] : 0;
+                out[pos + 5] = c ? c->creator_pcs[2] : 0;
+                out[pos + 6] = (uintptr_t)npc;
+                memcpy(out + pos + 7, tmp_pcs, (size_t)npc * sizeof(uintptr_t));
+            } else {
+                overflow = true;
+            }
+            pos += 7 + npc;
+        }
+    }
 #else
-    // Non-Darwin fallback: walk parked M threads via parked_fp.
+    // Non-Darwin/Linux fallback (e.g. Windows): walk parked M threads via parked_fp.
     for (int32_t i = 0; i < m_hi && i < LLGO2_MAX_M_STATES; i++) {
         llgo2_m_state* m = llgo2_m_state_at(i);
         if (!m || m == self_m) continue;
@@ -635,6 +824,28 @@ static void pcln_init_once(void) {
     if (__start_llgo2_pcln && __stop_llgo2_pcln && __stop_llgo2_pcln > __start_llgo2_pcln) {
         disk = __start_llgo2_pcln;
         count = (size_t)(__stop_llgo2_pcln - __start_llgo2_pcln);
+    }
+#elif defined(_WIN32)
+    HMODULE mod = GetModuleHandleW(NULL);
+    if (mod) {
+        const uint8_t* base = (const uint8_t*)mod;
+        const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)base;
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE) {
+            const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE) {
+                const IMAGE_SECTION_HEADER* secs = IMAGE_FIRST_SECTION(nt);
+                for (WORD i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+                    if (memcmp(secs[i].Name, ".llgo2pn", 8) == 0) {
+                        DWORD vsz = secs[i].Misc.VirtualSize ? secs[i].Misc.VirtualSize : secs[i].SizeOfRawData;
+                        if (vsz >= sizeof(llgo2_pcln_disk_ent)) {
+                            disk = (const llgo2_pcln_disk_ent*)(base + secs[i].VirtualAddress);
+                            count = (size_t)vsz / sizeof(llgo2_pcln_disk_ent);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
     }
 #endif
     if (!disk || count == 0) return;

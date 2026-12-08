@@ -297,7 +297,107 @@ LLGO2_RT_DEF void panic_throw_cstr(const char* msg) {
     s->data = copy;
     s->len = (int64_t)n;
     LLGO2_GC_UNROOT1();
-    __llgo2_panic_throw((void*)&str_rtype.size, s);
+	__llgo2_panic_throw((void*)&str_rtype.size, s);
+}
+
+LLGO2_RT_DEF bool llgo2_is_panic_helper_pc(uintptr_t raw_pc) {
+    if (!raw_pc) return true;
+    // Every Go function (including the panicking call site) is in pclntab;
+    // C runtime panic/signal helpers (__llgo2_panic*, llgo2_sigsegv_*) are not.
+    if (__llgo2_pcln_contains_pc(raw_pc)) return false;
+    if (__llgo2_pcln_has_entries()) return true;
+    char nbuf[128];
+    uintptr_t ent = 0;
+    int64_t nl = __llgo2_dladdr_name(raw_pc - 1u, nbuf, (int64_t)sizeof(nbuf), &ent);
+    if (nl <= 0) return true;
+    const char* s = nbuf;
+    if (strncmp(s, "__llgo2_", 8) == 0 || strncmp(s, "___llgo2_", 9) == 0) return true;
+    if (strncmp(s, "llgo2_", 6) == 0 || strncmp(s, "_llgo2_", 7) == 0) return true;
+    if (strncmp(s, "panic_throw_", 12) == 0 || strncmp(s, "_panic_throw_", 13) == 0) return true;
+    // With -fvisibility=hidden, dladdr maps hidden C panic/signal helpers onto
+    // the nearest preceding exported Go symbol; trust pclntab when populated.
+    return __llgo2_pcln_has_entries();
+}
+
+LLGO2_RT_DEF bool llgo2_is_transparent_wrapper_pc(void* pc) {
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    if (!pc) return false;
+    char name[256];
+    uintptr_t ent = 0;
+    if (__llgo2_dladdr_name((uintptr_t)pc, name, (int64_t)sizeof(name), &ent) <= 0) return false;
+    // Normalize coroutine-lowered wrapper symbols (e.g. reflect.callReflect$coro/$resume)
+    // so transparent reflection/runtime wrappers remain transparent when coroutine-lowered.
+    size_t n = strlen(name);
+    if (n > 8 && strcmp(name + n - 8, "$rescoro") == 0) {
+        name[n - 8] = '\0';
+        n -= 8;
+    } else if (n > 7 && strcmp(name + n - 7, "$resume") == 0) {
+        name[n - 7] = '\0';
+        n -= 7;
+    } else if (n > 5 && strcmp(name + n - 5, "$coro") == 0) {
+        name[n - 5] = '\0';
+        n -= 5;
+    }
+    if (strstr(name, ".defer$") != NULL) return true;
+    if (strcmp(name, "llgo2_call_fv0") == 0 || strcmp(name, "_llgo2_call_fv0") == 0 ||
+        strcmp(name, "__llgo2_coro_call_resume") == 0 || strcmp(name, "___llgo2_coro_call_resume") == 0 ||
+        strcmp(name, "__llgo2_coro_call_resume2") == 0 || strcmp(name, "___llgo2_coro_call_resume2") == 0 ||
+        strcmp(name, "__llgo2_coro_run_sync") == 0 || strcmp(name, "___llgo2_coro_run_sync") == 0 ||
+        strcmp(name, "reflect.makeFuncStub") == 0 || strcmp(name, "reflect.methodValueCall") == 0 ||
+        strcmp(name, "__llgo2_dispatch_makefunc") == 0 || strcmp(name, "___llgo2_dispatch_makefunc") == 0 ||
+        strcmp(name, "reflect.llgo2CallReflectEntry") == 0 || strcmp(name, "reflect.llgo2CallMethodEntry") == 0 ||
+        strncmp(name, "reflect.llgo2CallReflectEntry.", 30) == 0 ||
+        strncmp(name, "reflect.llgo2CallMethodEntry.", 29) == 0 ||
+        strcmp(name, "reflect.llgo2DispatchAMD64SRet") == 0 ||
+        strcmp(name, "reflect.llgo2DispatchSRet") == 0 ||
+        strcmp(name, "reflect.callReflect") == 0 || strcmp(name, "reflect.callMethod") == 0 ||
+        strcmp(name, "reflect.Value.Call") == 0 || strcmp(name, "reflect.Value.CallSlice") == 0 ||
+        strcmp(name, "reflect.Value.call") == 0 || strcmp(name, "runtime.reflectcall") == 0 ||
+        strcmp(name, "__llgo2_reflectcall") == 0 || strcmp(name, "___llgo2_reflectcall") == 0 ||
+        strcmp(name, "__llgo2_reflectcall_arm64") == 0 || strcmp(name, "___llgo2_reflectcall_arm64") == 0 ||
+        strcmp(name, "__llgo2_reflectcall_amd64") == 0 || strcmp(name, "___llgo2_reflectcall_amd64") == 0) return true;
+    if (n >= 7 && strcmp(name + n - 7, "$gentry") == 0) return true;
+    if (n >= 6 && strcmp(name + n - 6, "$thunk") == 0) return true;
+    if (n >= 6 && strcmp(name + n - 6, "$bound") == 0) return true;
+    if (n >= 6 && strcmp(name + n - 6, "$iface") == 0) return true;
+    if (n >= 4 && strcmp(name + n - 4, "$tfn") == 0) return true;
+    return false;
+#else
+    (void)pc;
+    return false;
+#endif
+}
+
+LLGO2_RT_DEF bool llgo2_is_coro_sync_trampoline(void* child_ret_pc, void* parent_ret_pc) {
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    if (!child_ret_pc || !parent_ret_pc) return false;
+    char cname[256], pname[256];
+    uintptr_t cent = 0, pent = 0;
+    if (__llgo2_dladdr_name((uintptr_t)child_ret_pc, cname, (int64_t)sizeof(cname), &cent) <= 0) return false;
+    if (__llgo2_dladdr_name((uintptr_t)parent_ret_pc, pname, (int64_t)sizeof(pname), &pent) <= 0) return false;
+    size_t cn = strlen(cname);
+    size_t pn = strlen(pname);
+    // Synchronous coroutine call: `foo` calls `foo$resume` or `foo$coro` directly.
+    if (cn > 7 && strcmp(cname + cn - 7, "$resume") == 0 && pn == cn - 7 && memcmp(cname, pname, pn) == 0) {
+        return true;
+    }
+    if (cn > 5 && strcmp(cname + cn - 5, "$coro") == 0 && pn == cn - 5 && memcmp(cname, pname, pn) == 0) {
+        return true;
+    }
+    if (cn > 5 && strcmp(cname + cn - 5, "$coro") == 0 && pn > 7 && strcmp(pname + pn - 7, "$resume") == 0 &&
+        cn - 5 == pn - 7 && memcmp(cname, pname, cn - 5) == 0) {
+        return true;
+    }
+    if (cn > 8 && strcmp(cname + cn - 8, "$rescoro") == 0 && pn > 7 && strcmp(pname + pn - 7, "$resume") == 0 &&
+        cn - 8 == pn - 7 && memcmp(cname, pname, cn - 8) == 0) {
+        return true;
+    }
+    return false;
+#else
+    (void)child_ret_pc;
+    (void)parent_ret_pc;
+    return false;
+#endif
 }
 
 #if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
@@ -323,25 +423,6 @@ static void llgo2_eh_free_ex(llgo2_eh_exception* ex) {
 static void llgo2_eh_cleanup(_Unwind_Reason_Code reason, struct _Unwind_Exception* ue) {
     (void)reason;
     llgo2_eh_free_ex((llgo2_eh_exception*)ue);
-}
-
-static bool llgo2_is_panic_helper_pc(uintptr_t raw_pc) {
-    if (!raw_pc) return true;
-    // Every Go function (including the panicking call site) is in pclntab;
-    // C runtime panic/signal helpers (__llgo2_panic*, llgo2_sigsegv_*) are not.
-    if (__llgo2_pcln_contains_pc(raw_pc)) return false;
-    if (__llgo2_pcln_has_entries()) return true;
-    char nbuf[128];
-    uintptr_t ent = 0;
-    int64_t nl = __llgo2_dladdr_name(raw_pc - 1u, nbuf, (int64_t)sizeof(nbuf), &ent);
-    if (nl <= 0) return true;
-    const char* s = nbuf;
-    if (strncmp(s, "__llgo2_", 8) == 0 || strncmp(s, "___llgo2_", 9) == 0) return true;
-    if (strncmp(s, "llgo2_", 6) == 0 || strncmp(s, "_llgo2_", 7) == 0) return true;
-    if (strncmp(s, "panic_throw_", 12) == 0 || strncmp(s, "_panic_throw_", 13) == 0) return true;
-    // With -fvisibility=hidden, dladdr maps hidden C panic/signal helpers onto
-    // the nearest preceding exported Go symbol; trust pclntab when populated.
-    return __llgo2_pcln_has_entries();
 }
 
 __attribute__((noinline))
@@ -587,86 +668,6 @@ void __llgo2_eh_enter_lpad(void* raw_slot, void* raw_ue, void* defer_fp) {
     }
     s->ex = ex;
     s->defer_fp = defer_fp;
-}
-
-static bool llgo2_is_transparent_wrapper_pc(void* pc) {
-#if defined(__APPLE__) || defined(__linux__)
-    if (!pc) return false;
-    char name[256];
-    uintptr_t ent = 0;
-    if (__llgo2_dladdr_name((uintptr_t)pc, name, (int64_t)sizeof(name), &ent) <= 0) return false;
-    // Normalize coroutine-lowered wrapper symbols (e.g. reflect.callReflect$coro/$resume)
-    // so transparent reflection/runtime wrappers remain transparent when coroutine-lowered.
-    size_t n = strlen(name);
-    if (n > 8 && strcmp(name + n - 8, "$rescoro") == 0) {
-        name[n - 8] = '\0';
-        n -= 8;
-    } else if (n > 7 && strcmp(name + n - 7, "$resume") == 0) {
-        name[n - 7] = '\0';
-        n -= 7;
-    } else if (n > 5 && strcmp(name + n - 5, "$coro") == 0) {
-        name[n - 5] = '\0';
-        n -= 5;
-    }
-    if (strstr(name, ".defer$") != NULL) return true;
-    if (strcmp(name, "__llgo2_coro_call_resume") == 0 || strcmp(name, "___llgo2_coro_call_resume") == 0 ||
-        strcmp(name, "__llgo2_coro_call_resume2") == 0 || strcmp(name, "___llgo2_coro_call_resume2") == 0 ||
-        strcmp(name, "__llgo2_coro_run_sync") == 0 || strcmp(name, "___llgo2_coro_run_sync") == 0 ||
-        strcmp(name, "reflect.makeFuncStub") == 0 || strcmp(name, "reflect.methodValueCall") == 0 ||
-        strcmp(name, "__llgo2_dispatch_makefunc") == 0 || strcmp(name, "___llgo2_dispatch_makefunc") == 0 ||
-        strcmp(name, "reflect.llgo2CallReflectEntry") == 0 || strcmp(name, "reflect.llgo2CallMethodEntry") == 0 ||
-        strncmp(name, "reflect.llgo2CallReflectEntry.", 30) == 0 ||
-        strncmp(name, "reflect.llgo2CallMethodEntry.", 29) == 0 ||
-        strcmp(name, "reflect.llgo2DispatchAMD64SRet") == 0 ||
-        strcmp(name, "reflect.llgo2DispatchSRet") == 0 ||
-        strcmp(name, "reflect.callReflect") == 0 || strcmp(name, "reflect.callMethod") == 0 ||
-        strcmp(name, "reflect.Value.Call") == 0 || strcmp(name, "reflect.Value.CallSlice") == 0 ||
-        strcmp(name, "reflect.Value.call") == 0 || strcmp(name, "runtime.reflectcall") == 0 ||
-        strcmp(name, "__llgo2_reflectcall") == 0 || strcmp(name, "___llgo2_reflectcall") == 0 ||
-        strcmp(name, "__llgo2_reflectcall_arm64") == 0 || strcmp(name, "___llgo2_reflectcall_arm64") == 0 ||
-        strcmp(name, "__llgo2_reflectcall_amd64") == 0 || strcmp(name, "___llgo2_reflectcall_amd64") == 0) return true;
-    if (n >= 7 && strcmp(name + n - 7, "$gentry") == 0) return true;
-    if (n >= 6 && strcmp(name + n - 6, "$thunk") == 0) return true;
-    if (n >= 6 && strcmp(name + n - 6, "$bound") == 0) return true;
-    if (n >= 6 && strcmp(name + n - 6, "$iface") == 0) return true;
-    if (n >= 4 && strcmp(name + n - 4, "$tfn") == 0) return true;
-    return false;
-#else
-    (void)pc;
-    return false;
-#endif
-}
-
-static bool llgo2_is_coro_sync_trampoline(void* child_ret_pc, void* parent_ret_pc) {
-#if defined(__APPLE__) || defined(__linux__)
-    if (!child_ret_pc || !parent_ret_pc) return false;
-    char cname[256], pname[256];
-    uintptr_t cent = 0, pent = 0;
-    if (__llgo2_dladdr_name((uintptr_t)child_ret_pc, cname, (int64_t)sizeof(cname), &cent) <= 0) return false;
-    if (__llgo2_dladdr_name((uintptr_t)parent_ret_pc, pname, (int64_t)sizeof(pname), &pent) <= 0) return false;
-    size_t cn = strlen(cname);
-    size_t pn = strlen(pname);
-    // Synchronous coroutine call: `foo` calls `foo$resume` or `foo$coro` directly.
-    if (cn > 7 && strcmp(cname + cn - 7, "$resume") == 0 && pn == cn - 7 && memcmp(cname, pname, pn) == 0) {
-        return true;
-    }
-    if (cn > 5 && strcmp(cname + cn - 5, "$coro") == 0 && pn == cn - 5 && memcmp(cname, pname, pn) == 0) {
-        return true;
-    }
-    if (cn > 5 && strcmp(cname + cn - 5, "$coro") == 0 && pn > 7 && strcmp(pname + pn - 7, "$resume") == 0 &&
-        cn - 5 == pn - 7 && memcmp(cname, pname, cn - 5) == 0) {
-        return true;
-    }
-    if (cn > 8 && strcmp(cname + cn - 8, "$rescoro") == 0 && pn > 7 && strcmp(pname + pn - 7, "$resume") == 0 &&
-        cn - 8 == pn - 7 && memcmp(cname, pname, cn - 8) == 0) {
-        return true;
-    }
-    return false;
-#else
-    (void)child_ret_pc;
-    (void)parent_ret_pc;
-    return false;
-#endif
 }
 
 static void llgo2_goexit_main_park(llgo2_eh_exception* ex) {
@@ -965,7 +966,7 @@ LLGO2_RT_DEF void panic_throw_c_runtime_error(const char* msg) {
 }
 
 void __llgo2_panic_wrap(void) {
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
     void* ret = __builtin_return_address(0);
     if (ret) {
         char name[256];
