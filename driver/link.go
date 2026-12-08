@@ -99,6 +99,18 @@ func linkObjectsForTarget(spec *target.Spec, cacheDir string, objs []string, run
 				extraLibs = append([]string{"-fuse-ld=" + lldPath, "-Wl,-z,pack-relative-relocs", "-Wl,--icf=safe"}, extraLibs...)
 			}
 		}
+		needsLibCXX := false
+		for _, f := range extraLibs {
+			if f == "-lc++" || f == "-lc++abi" {
+				needsLibCXX = true
+				break
+			}
+		}
+		if needsLibCXX {
+			if st, err := os.Stat("/usr/lib/llvm-22/lib"); err == nil && st.IsDir() {
+				extraLibs = append([]string{"-L/usr/lib/llvm-22/lib", "-Wl,-rpath,/usr/lib/llvm-22/lib"}, extraLibs...)
+			}
+		}
 	} else if spec != nil && spec.GOOS == "windows" {
 		extraLibs = append(append([]string(nil), extraLibs...),
 			"-Wl,--stack,33554432",

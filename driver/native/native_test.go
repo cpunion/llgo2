@@ -82,22 +82,20 @@ func TestExpandFlagsAlternativesAndEnv(t *testing.T) {
 }
 
 func TestNormalizeLinkFlags(t *testing.T) {
-	check := func(goos string, in, want []string) {
+	check := func(in, want []string) {
 		t.Helper()
-		got := NormalizeLinkFlags(in, goos)
+		got := NormalizeLinkFlags(in)
 		if len(got) != len(want) {
-			t.Fatalf("NormalizeLinkFlags(%v, %q) = %v, want %v", in, goos, got, want)
+			t.Fatalf("NormalizeLinkFlags(%v) = %v, want %v", in, got, want)
 		}
 		for i := range want {
 			if got[i] != want[i] {
-				t.Fatalf("NormalizeLinkFlags(%v, %q)[%d] = %q, want %q", in, goos, i, got[i], want[i])
+				t.Fatalf("NormalizeLinkFlags(%v)[%d] = %q, want %q", in, i, got[i], want[i])
 			}
 		}
 	}
-	check("darwin", []string{"c++"}, []string{"-lc++"})
-	check("windows", []string{"c++"}, []string{"-lc++"})
-	check("linux", []string{"c++"}, []string{"-lstdc++"})
-	check("linux", []string{"/opt/foo/bar", "-pthread"}, []string{"-lbar", "-L/opt/foo", "-pthread"})
-	check("linux", []string{"-lm", "-lc++"}, []string{"-lm", "-lc++"})
-	check("linux", []string{"/path/to/libfoo.a"}, []string{"/path/to/libfoo.a"})
+	check([]string{"c++"}, []string{"-lc++"})
+	check([]string{"/opt/foo/bar", "-pthread"}, []string{"-lbar", "-L/opt/foo", "-pthread"})
+	check([]string{"-lm", "-lc++"}, []string{"-lm", "-lc++"})
+	check([]string{"/path/to/libfoo.a"}, []string{"/path/to/libfoo.a"})
 }

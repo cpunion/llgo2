@@ -161,7 +161,7 @@ jobs:
           codename="$(lsb_release -cs)"
           echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.asc] https://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-22 main" | sudo tee /etc/apt/sources.list.d/llvm-22.list
           sudo apt-get update
-          sudo apt-get install -y llvm-22-dev clang-22 lld-22 libunwind-22-dev libc++-22-dev
+          sudo apt-get install -y llvm-22-dev clang-22 lld-22 libunwind-22-dev libc++-22-dev libc++abi-22-dev
           echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
           echo "CC=/usr/lib/llvm-22/bin/clang" >> "$GITHUB_ENV"
           echo "CXX=/usr/lib/llvm-22/bin/clang++" >> "$GITHUB_ENV"
@@ -320,7 +320,7 @@ jobs:
           codename="$(lsb_release -cs)"
           echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.asc] https://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-22 main" | sudo tee /etc/apt/sources.list.d/llvm-22.list
           sudo apt-get update
-          sudo apt-get install -y llvm-22-dev clang-22 lld-22 libunwind-22-dev libc++-22-dev
+          sudo apt-get install -y llvm-22-dev clang-22 lld-22 libunwind-22-dev libc++-22-dev libc++abi-22-dev
           echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
           echo "CC=/usr/lib/llvm-22/bin/clang" >> "$GITHUB_ENV"
           echo "CXX=/usr/lib/llvm-22/bin/clang++" >> "$GITHUB_ENV"
@@ -537,7 +537,7 @@ jobs:
           codename="$(lsb_release -cs)"
           echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.asc] https://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-22 main" | sudo tee /etc/apt/sources.list.d/llvm-22.list
           sudo apt-get update
-          sudo apt-get install -y llvm-22-dev clang-22 lld-22 libunwind-22-dev libc++-22-dev
+          sudo apt-get install -y llvm-22-dev clang-22 lld-22 libunwind-22-dev libc++-22-dev libc++abi-22-dev
           echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
           echo "CC=/usr/lib/llvm-22/bin/clang" >> "$GITHUB_ENV"
           echo "CXX=/usr/lib/llvm-22/bin/clang++" >> "$GITHUB_ENV"

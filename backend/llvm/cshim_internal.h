@@ -20,6 +20,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
+#include "llvm/TargetParser/Triple.h"
 
 namespace llvm {
 class TargetMachine;
@@ -595,9 +596,62 @@ void emit_module_epilogue(llgo2_session* sess,
 static constexpr uint64_t kGoSRetThresholdBytes = 128;
 static constexpr uint64_t kGoIndirectParamThresholdBytes = 256;
 
+inline void count_sysv_amd64_ret_regs(const llvm::DataLayout& dl, llvm::Type* ty,
+                                      uint32_t& iregs, uint32_t& fregs, bool& force_sret) {
+    if (!ty || ty->isVoidTy() || force_sret) return;
+    if (ty->isSized() && dl.getTypeAllocSize(ty) == 0) return;
+    if (ty->isFloatingPointTy()) {
+        if (ty->isFloatTy() || ty->isDoubleTy()) {
+            fregs++;
+        } else {
+            force_sret = true;
+        }
+        return;
+    }
+    if (ty->isPointerTy()) {
+        iregs++;
+        return;
+    }
+    if (ty->isIntegerTy()) {
+        uint32_t bits = ty->getIntegerBitWidth();
+        if (bits == 0) return;
+        uint32_t words = (bits + 63u) / 64u;
+        if (words > 2u) { force_sret = true; return; }
+        iregs += words;
+        return;
+    }
+    if (auto* st = llvm::dyn_cast<llvm::StructType>(ty)) {
+        for (unsigned i = 0; i < st->getNumElements(); i++) {
+            count_sysv_amd64_ret_regs(dl, st->getElementType(i), iregs, fregs, force_sret);
+            if (force_sret) return;
+        }
+        return;
+    }
+    if (auto* at = llvm::dyn_cast<llvm::ArrayType>(ty)) {
+        uint64_t n = at->getNumElements();
+        if (n == 0) return;
+        if (n == 1) {
+            count_sysv_amd64_ret_regs(dl, at->getElementType(), iregs, fregs, force_sret);
+            return;
+        }
+        force_sret = true;
+        return;
+    }
+    force_sret = true;
+}
+
 inline bool go_type_uses_sret(const llvm::Module& mod, llvm::Type* ty) {
-    return ty != nullptr && ty->isAggregateType() && ty->isSized() &&
-           mod.getDataLayout().getTypeAllocSize(ty) > kGoSRetThresholdBytes;
+    if (ty == nullptr || !ty->isAggregateType() || !ty->isSized()) return false;
+    const llvm::DataLayout& dl = mod.getDataLayout();
+    if (dl.getTypeAllocSize(ty) > kGoSRetThresholdBytes) return true;
+    llvm::Triple triple(mod.getTargetTriple());
+    if (triple.getArch() == llvm::Triple::x86_64 && !triple.isOSWindows()) {
+        uint32_t iregs = 0, fregs = 0;
+        bool force_sret = false;
+        count_sysv_amd64_ret_regs(dl, ty, iregs, fregs, force_sret);
+        if (force_sret || iregs > 3u || fregs > 2u) return true;
+    }
+    return false;
 }
 
 inline bool go_type_uses_indirect_param(const llvm::Module& mod, llvm::Type* ty) {

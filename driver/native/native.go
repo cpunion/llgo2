@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -29,6 +30,18 @@ type CompileRequest struct {
 
 var nativeTmpSeq uint64
 
+func hasLinuxLibCXXHeaders() bool {
+	for _, p := range []string{
+		"/usr/lib/llvm-22/include/c++/v1",
+		"/usr/include/c++/v1",
+	} {
+		if st, err := os.Stat(p); err == nil && st.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
 // CompileUnit compiles a single C/C++ translation unit into a .o file, reusing
 // a cached object file whenever the source, compiler flags, target, and every
 // header listed in its Clang depfile (.d) remain byte-identical.
@@ -37,7 +50,26 @@ func CompileUnit(req CompileRequest) (objPath string, cacheHit bool, err error) 
 	if err != nil {
 		return "", false, fmt.Errorf("native: read %s: %w", req.SourcePath, err)
 	}
-	baseKey := computeBaseKey(req.SourcePath, srcBytes, req.Flags, req.TargetFP)
+	ext := strings.ToLower(filepath.Ext(req.SourcePath))
+	isCpp := ext == ".cpp" || ext == ".cc" || ext == ".cxx" || ext == ".mm"
+	isAsm := ext == ".s"
+
+	effFlags := req.Flags
+	isLinuxTarget := strings.Contains(req.TargetFP, "linux") || (req.TargetFP == "host" && runtime.GOOS == "linux")
+	if isCpp && ext != ".mm" && isLinuxTarget && hasLinuxLibCXXHeaders() {
+		hasStdlib := false
+		for _, f := range effFlags {
+			if strings.HasPrefix(f, "-stdlib=") {
+				hasStdlib = true
+				break
+			}
+		}
+		if !hasStdlib {
+			effFlags = append(append([]string(nil), effFlags...), "-stdlib=libc++")
+		}
+	}
+
+	baseKey := computeBaseKey(req.SourcePath, srcBytes, effFlags, req.TargetFP)
 
 	if req.CacheDir != "" {
 		if err := os.MkdirAll(req.CacheDir, 0o755); err != nil {
@@ -57,11 +89,8 @@ func CompileUnit(req CompileRequest) (objPath string, cacheHit bool, err error) 
 		objPath = filepath.Join(dir, "tu_"+baseKey+".o")
 	}
 
-	ext := strings.ToLower(filepath.Ext(req.SourcePath))
-	isCpp := ext == ".cpp" || ext == ".cc" || ext == ".cxx" || ext == ".mm"
-	isAsm := ext == ".s"
 	wantLTO := false
-	for _, f := range req.Flags {
+	for _, f := range effFlags {
 		if strings.HasPrefix(f, "-flto") {
 			wantLTO = true
 			break
@@ -71,9 +100,9 @@ func CompileUnit(req CompileRequest) (objPath string, cacheHit bool, err error) 
 	if isCpp {
 		cc = "clang++"
 	}
-	// When emitting ThinLTO bitcode for joint C+Go LLVM 22 LTO, prefer LLVM 22 clang
-	// so the bitcode summary matches LLVM 22 directly with zero version upgrade overhead.
-	if wantLTO && !isAsm {
+	// Prefer LLVM 22 clang/clang++ when emitting ThinLTO bitcode or compiling C++
+	// so bitcode summaries and libc++-22-dev headers/ABI match LLVM 22 directly.
+	if (wantLTO || isCpp) && !isAsm {
 		baseTool := "clang"
 		if isCpp {
 			baseTool = "clang++"
@@ -96,7 +125,7 @@ func CompileUnit(req CompileRequest) (objPath string, cacheHit bool, err error) 
 	defer os.Remove(depPath)
 
 	args := []string{"-c", "-ffunction-sections", "-fdata-sections"}
-	for _, f := range req.Flags {
+	for _, f := range effFlags {
 		if isAsm && strings.HasPrefix(f, "-flto") {
 			continue
 		}
@@ -160,7 +189,7 @@ func ExpandFlags(raw string) ([]string, error) {
 // NormalizeLinkFlags converts bare library tokens (e.g. "c++" or "/opt/foo/bar"
 // from `LLGoPackage = "link: c++"`) into "-l..." / "-L..." linker flags while
 // preserving flags ("-..."), archives, objects, and existing library file paths.
-func NormalizeLinkFlags(args []string, goos string) []string {
+func NormalizeLinkFlags(args []string) []string {
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
 		return args
 	}
@@ -177,11 +206,7 @@ func NormalizeLinkFlags(args []string, goos string) []string {
 		return args
 	}
 	out := make([]string, 0, len(args)+1)
-	if dir == "" && lib == "c++" && goos == "linux" {
-		out = append(out, "-lstdc++")
-	} else {
-		out = append(out, "-l"+lib)
-	}
+	out = append(out, "-l"+lib)
 	if dir = strings.TrimRight(dir, "/\\"); dir != "" {
 		out = append(out, "-L"+dir)
 	}

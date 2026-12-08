@@ -974,10 +974,14 @@ void lowerFunctionGCFrame(llvm::Function& F,
     llvm::LLVMContext& ctx = M.getContext();
     const llvm::DataLayout& DL = M.getDataLayout();
 
+    const bool hasReturnsTwice = F.callsFunctionThatReturnsTwice();
+
     // Stage 3B: `$coro` functions receive `&__llgo2_tls` (offset 0 == gc_frame)
     // as a tagged `llgo2-tls` parameter. Only reuse it if it is still live after
     // optimization (otherwise DAE may have replaced callers' argument with poison).
-    llvm::Value* coroTlsArg = findCoroTlsArg(F, /*requireLiveUse=*/true);
+    // For functions calling setjmp/returns_twice, avoid holding `&__llgo2_tls` in an
+    // SSA register across setjmp/longjmp; spill `gcSlotPtr` into volatile `lpadGcSlotAI`.
+    llvm::Value* coroTlsArg = hasReturnsTwice ? nullptr : findCoroTlsArg(F, /*requireLiveUse=*/true);
     if (coroTlsArg) {
         llvm::SmallVector<llvm::CallInst*, 8> tlsCalls;
         for (llvm::BasicBlock& BB : F) {
@@ -1046,7 +1050,11 @@ void lowerFunctionGCFrame(llvm::Function& F,
             }
             llvm::Type* ATy = AI->getAllocatedType();
             if (!ATy || !ATy->isSized() || !typeContainsPointer(ATy)) continue;
-            if (isAllocaUnneededForGC(AI, DL, spSummary)) continue;
+            if (AI->getName().starts_with(".coro.ret") ||
+                AI->getMetadata("llgo2.no_gc_root") != nullptr) {
+                continue;
+            }
+            if (!hasReturnsTwice && isAllocaUnneededForGC(AI, DL, spSummary)) continue;
 
             llvm::SmallVector<uint64_t, 16> offsets;
             collectTypePtrOffsets(DL, ATy, 0, offsets);
@@ -1739,7 +1747,7 @@ void lowerFunctionGCFrame(llvm::Function& F,
     llvm::SmallVector<std::pair<llvm::LandingPadInst*, bool>, 4> lazyLpadInfo;
     llvm::SmallVector<llvm::CallInst*, 8> lazyTlsReuse;
     llvm::DenseMap<const llvm::CallBase*, uint16_t> lazyDirtyBeforeCB;
-    if (K <= 16 && R <= 1) {
+    if (!hasReturnsTwice && K <= 16 && R <= 1) {
         for (llvm::CallBase* CB : safepoints) {
             bool hasLive = (R > 0);
             if (!hasLive) {
@@ -2011,7 +2019,7 @@ void lowerFunctionGCFrame(llvm::Function& F,
     // (under lazy push OR eager-entry push for large-K multi-safepoint loops).
     bool sinkLazyStores = false;
     bool lazyNeedsSentinel = false;
-    const bool trySinkStores = useLazyPush || (K <= 16 && R <= 1 && K > 4 && activeSPSet.size() >= 6 && lpads.empty());
+    const bool trySinkStores = !hasReturnsTwice && (useLazyPush || (K <= 16 && R <= 1 && K > 4 && activeSPSet.size() >= 6 && lpads.empty()));
     if (trySinkStores && !activeSPSet.empty() && activeSPSet.size() <= 32 && DT) {
         bool allDom = true;
         for (llvm::CallBase* CB : safepoints) {
@@ -2127,7 +2135,7 @@ void lowerFunctionGCFrame(llvm::Function& F,
     // an LLVM `invoke` edge. Spill `gcSlotPtr` to a volatile entry slot so landingpads,
     // returns, and TLS-reusing calls never read an uninitialized register spill!
     llvm::AllocaInst* lpadGcSlotAI = nullptr;
-    if (!useLazyPush && !lpads.empty() && gcSlotPtr) {
+    if (!useLazyPush && (!lpads.empty() || hasReturnsTwice) && gcSlotPtr) {
         llvm::IRBuilder<> sb(&entryBB, entryBB.begin());
         lpadGcSlotAI = sb.CreateAlloca(ptrTy, nullptr, "gc.slot.eh");
         auto* st = eb.CreateStore(gcSlotPtr, lpadGcSlotAI);
@@ -2603,7 +2611,7 @@ void run_late_lower_gc_frame(llvm::Module& mod) {
     GCHelpers helpers;
     for (llvm::Function& F : mod) {
         if (F.isDeclaration() || F.empty() || !F.hasFnAttribute("llgo2-go-fn") ||
-            F.hasFnAttribute("llgo2-gc-lowered") || F.callsFunctionThatReturnsTwice()) {
+            F.hasFnAttribute("llgo2-gc-lowered")) {
             continue;
         }
         F.addFnAttr("llgo2-gc-lowered");
