@@ -1528,6 +1528,16 @@ func TrySplitColdPromotedAlloc(fn *mir.Func, aid mir.ValueID, sz int64, unsafeUs
 		return false
 	}
 
+	// Never widen past an OpDeferPush defer.body block (Block 0's true successor)
+	// unless origDomBlk itself was already defer.body.
+	origDomBlk := domBlk
+	deferBodyBlk := mir.NoBlock
+	if len(fn.Blocks[0].Values) > 0 && fn.Blocks[0].Term == mir.TermBranch && len(fn.Blocks[0].Succs) >= 2 {
+		if fn.Values[fn.Blocks[0].Values[len(fn.Blocks[0].Values)-1]].Op == mir.OpDeferPush {
+			deferBodyBlk = fn.Blocks[0].Succs[0]
+		}
+	}
+
 	buildDomSet := func(root mir.BlockID) []bool {
 		ds := make([]bool, nBlks)
 		ds[root] = true
@@ -1544,88 +1554,199 @@ func TrySplitColdPromotedAlloc(fn *mir.Func, aid mir.ValueID, sz int64, unsafeUs
 		return ds
 	}
 
+	// Common structural & SSA safety checks for splitting aid at candidate domBlk/ds:
+	// no loop header/inLoop, no backedge into domBlk, no OpPhi in domBlk using aid,
+	// and no external derived pointer crossing into ds.
+	checkEntryAndDerived := func(candBlk mir.BlockID, ds []bool) bool {
+		if candBlk == 0 || candBlk == mir.NoBlock || inLoop[candBlk] {
+			return false
+		}
+		for _, p := range fn.Blocks[candBlk].Preds {
+			if int(p) < nBlks && ds[p] {
+				return false
+			}
+		}
+		tb := &fn.Blocks[candBlk]
+		for _, uid := range tb.Values {
+			uv := &fn.Values[uid]
+			if uv.Op != mir.OpPhi {
+				break
+			}
+			for _, a := range fn.ValueArgs(uid) {
+				if a == aid || (int(a) < len(rootAlloc) && rootAlloc[a] == aid) {
+					return false
+				}
+			}
+		}
+		for bi := 0; bi < nBlks; bi++ {
+			if !ds[bi] {
+				continue
+			}
+			b := &fn.Blocks[bi]
+			checkExternalDerived := func(a mir.ValueID) bool {
+				if a == mir.NoValue || a == aid || int(a) >= len(rootAlloc) || rootAlloc[a] != aid {
+					return true
+				}
+				return ds[fn.Values[a].Block]
+			}
+			if !checkExternalDerived(b.Cond) || !checkExternalDerived(b.RetVal) {
+				return false
+			}
+			for _, uid := range b.Values {
+				for _, a := range fn.ValueArgs(uid) {
+					if !checkExternalDerived(a) {
+						return false
+					}
+				}
+			}
+		}
+		return true
+	}
+
+	// Inspect all reachable uses of aid / derived pointers outside ds to distinguish:
+	// - splitModeLocal: zero data uses outside ds (non-closed regions allowed, no copy needed!)
+	// - splitModeClosed: closed exit region with no external derived pointers
+	// - splitModeWriteback: external data uses are exclusively direct OpLoad/OpStore/OpWriteBarrier
+	//   on aid AND every exiting block in ds has all successors outside ds.
+	const (
+		splitNone = iota
+		splitLocal
+		splitClosed
+		splitWriteback
+	)
+	splitMode := splitNone
 	var domSet []bool
-	for domBlk != 0 && domBlk != mir.NoBlock {
-		if !inLoop[domBlk] {
-			ds := buildDomSet(domBlk)
-			ok := true
-			// Closed exit region: no backedge into domBlk and no edge leaving ds.
-			for _, p := range fn.Blocks[domBlk].Preds {
-				if int(p) < nBlks && ds[p] {
-					ok = false
+	var exitingBlks []mir.BlockID
+
+	if ds := buildDomSet(origDomBlk); checkEntryAndDerived(origDomBlk, ds) {
+		isClosed := true
+		var exBlks []mir.BlockID
+		allExitClean := true
+		for bi := 0; bi < nBlks; bi++ {
+			if !ds[bi] {
+				continue
+			}
+			hasOut := false
+			hasIn := false
+			for _, s := range fn.Blocks[bi].Succs {
+				if int(s) >= nBlks || !ds[s] {
+					isClosed = false
+					hasOut = true
+				} else {
+					hasIn = true
+				}
+			}
+			if hasOut {
+				exBlks = append(exBlks, mir.BlockID(bi))
+				term := fn.Blocks[bi].Term
+				if hasIn || (term != mir.TermJump && term != mir.TermBranch) {
+					allExitClean = false
+				}
+			}
+		}
+		if isClosed {
+			splitMode = splitClosed
+			domSet = ds
+		} else {
+			extDataUses := 0
+			extLoadStoreOnly := true
+			isAidRef := func(a mir.ValueID) bool {
+				return a != mir.NoValue && (a == aid || (int(a) < len(rootAlloc) && rootAlloc[a] == aid))
+			}
+			for bi := 0; bi < nBlks; bi++ {
+				if ds[bi] || (bi != 0 && idom[bi] == mir.NoBlock) {
+					continue
+				}
+				b := &fn.Blocks[bi]
+				if isAidRef(b.Cond) || isAidRef(b.RetVal) {
+					extDataUses++
+					extLoadStoreOnly = false
 					break
 				}
-			}
-			if ok {
-				for bi := 0; bi < nBlks && ok; bi++ {
-					if !ds[bi] {
-						continue
-					}
-					for _, s := range fn.Blocks[bi].Succs {
-						if int(s) >= nBlks || !ds[s] {
-							ok = false
-							break
-						}
-					}
-				}
-			}
-			// No OpPhi in domBlk may use aid directly, and no derived pointer of aid
-			// defined outside ds may be used inside ds.
-			if ok {
-				tb := &fn.Blocks[domBlk]
-				for _, uid := range tb.Values {
+				for _, uid := range b.Values {
 					uv := &fn.Values[uid]
-					if uv.Op != mir.OpPhi {
-						break
-					}
-					for _, a := range fn.ValueArgs(uid) {
-						if a == aid || (int(a) < len(rootAlloc) && rootAlloc[a] == aid) {
-							ok = false
-							break
+					args := fn.ValueArgs(uid)
+					if uv.Op == mir.OpPhi {
+						if (uv.Flags & mir.FlagIsMem) != 0 {
+							continue
 						}
-					}
-					if !ok {
-						break
-					}
-				}
-			}
-			if ok {
-				for bi := 0; bi < nBlks && ok; bi++ {
-					if !ds[bi] {
-						continue
-					}
-					b := &fn.Blocks[bi]
-					checkExternalDerived := func(a mir.ValueID) bool {
-						if a == mir.NoValue || a == aid || int(a) >= len(rootAlloc) || rootAlloc[a] != aid {
-							return true
-						}
-						return ds[fn.Values[a].Block]
-					}
-					if !checkExternalDerived(b.Cond) || !checkExternalDerived(b.RetVal) {
-						ok = false
-						break
-					}
-					for _, uid := range b.Values {
-						for _, a := range fn.ValueArgs(uid) {
-							if !checkExternalDerived(a) {
-								ok = false
+						for _, a := range args {
+							if isAidRef(a) {
+								extDataUses++
+								extLoadStoreOnly = false
 								break
 							}
 						}
-						if !ok {
+						if !extLoadStoreOnly {
 							break
 						}
+						continue
+					}
+					nData := len(args)
+					if uv.Op.RequiresMem() && nData > 0 {
+						nData--
+					}
+					for k := 0; k < nData; k++ {
+						if !isAidRef(args[k]) {
+							continue
+						}
+						extDataUses++
+						if args[k] == aid && k == 0 &&
+							(uv.Op == mir.OpLoad || uv.Op == mir.OpStore || uv.Op == mir.OpWriteBarrier) {
+							continue
+						}
+						extLoadStoreOnly = false
+						break
+					}
+					if !extLoadStoreOnly {
+						break
+					}
+				}
+				if !extLoadStoreOnly {
+					break
+				}
+			}
+			if extDataUses == 0 {
+				splitMode = splitLocal
+				domSet = ds
+				exitingBlks = exBlks
+			} else if extLoadStoreOnly && allExitClean && len(exBlks) > 0 {
+				splitMode = splitWriteback
+				domSet = ds
+				exitingBlks = exBlks
+			}
+		}
+	}
+
+	if splitMode == splitNone {
+		for domBlk != 0 && domBlk != mir.NoBlock {
+			if domBlk == deferBodyBlk && origDomBlk != deferBodyBlk {
+				break
+			}
+			ds := buildDomSet(domBlk)
+			isClosed := true
+			for bi := 0; bi < nBlks && isClosed; bi++ {
+				if !ds[bi] {
+					continue
+				}
+				for _, s := range fn.Blocks[bi].Succs {
+					if int(s) >= nBlks || !ds[s] {
+						isClosed = false
+						break
 					}
 				}
 			}
-			if ok {
+			if isClosed && checkEntryAndDerived(domBlk, ds) {
+				splitMode = splitClosed
 				domSet = ds
 				break
 			}
+			domBlk = idom[domBlk]
 		}
-		domBlk = idom[domBlk]
+	} else {
+		domBlk = origDomBlk
 	}
-	if domBlk == 0 || domBlk == mir.NoBlock || domSet == nil {
+	if splitMode == splitNone || domBlk == 0 || domBlk == mir.NoBlock || domSet == nil {
 		return false
 	}
 
@@ -1664,20 +1785,31 @@ func TrySplitColdPromotedAlloc(fn *mir.Func, aid mir.ValueID, sz int64, unsafeUs
 		return false
 	}
 
-	// Emit heap clone (`h = OpHeapAlloc`, `ld = OpLoad(aid)`, `st = OpStore(h, ld)`)
-	// and splice right at insPos in domBlk.
+	// Emit heap clone (`h = OpHeapAlloc`, plus `ld = OpLoad(aid); st = OpStore(h, ld)`
+	// when aid could hold pre-existing writes outside domSet) and splice at insPos.
 	h := fn.Emit(domBlk, mir.OpHeapAlloc, av.Type, sz, av.AuxSym, mir.FlagEscapes, av.Line, memIn)
-	ld := fn.Emit(domBlk, mir.OpLoad, av.Type, 0, "", 0, av.Line, aid, h)
-	st := fn.Emit(domBlk, mir.OpStore, 0, 0, "", 0, av.Line, h, ld, h)
+	entryMem := h
+	insertN := 1
+	if splitMode != splitLocal {
+		ld := fn.Emit(domBlk, mir.OpLoad, av.Type, 0, "", 0, av.Line, aid, h)
+		st := fn.Emit(domBlk, mir.OpStore, 0, 0, "", 0, av.Line, h, ld, h)
+		entryMem = st
+		insertN = 3
+		tb = &fn.Blocks[domBlk]
+		nAfter := len(tb.Values)
+		copy(tb.Values[insPos+3:nAfter], tb.Values[insPos:nAfter-3])
+		tb.Values[insPos+0] = h
+		tb.Values[insPos+1] = ld
+		tb.Values[insPos+2] = st
+	} else {
+		tb = &fn.Blocks[domBlk]
+		nAfter := len(tb.Values)
+		copy(tb.Values[insPos+1:nAfter], tb.Values[insPos:nAfter-1])
+		tb.Values[insPos] = h
+	}
 
-	tb = &fn.Blocks[domBlk]
-	nAfter := len(tb.Values)
-	copy(tb.Values[insPos+3:nAfter], tb.Values[insPos:nAfter-3])
-	tb.Values[insPos+0] = h
-	tb.Values[insPos+1] = ld
-	tb.Values[insPos+2] = st
-
-	// Rewire every reference to `aid` -> `h` and incoming `memIn` -> `st` inside domSet.
+	// Rewire every reference to `aid` -> `h` (except memory-token args!) and
+	// incoming `memIn` -> `entryMem` inside domSet.
 	for bi := 0; bi < nBlks; bi++ {
 		if !domSet[bi] {
 			continue
@@ -1690,11 +1822,11 @@ func TrySplitColdPromotedAlloc(fn *mir.Func, aid mir.ValueID, sz int64, unsafeUs
 			b.RetVal = h
 		}
 		if b.TermMem == memIn {
-			b.TermMem = st
+			b.TermMem = entryMem
 		}
 		startK := 0
 		if mir.BlockID(bi) == domBlk {
-			startK = insPos + 3
+			startK = insPos + insertN
 		}
 		for k := startK; k < len(b.Values); k++ {
 			uid := b.Values[k]
@@ -1703,13 +1835,94 @@ func TrySplitColdPromotedAlloc(fn *mir.Func, aid mir.ValueID, sz int64, unsafeUs
 			if uv.Op.RequiresMem() && uv.ArgLen > 0 {
 				memPos = int(uv.ArgLen) - 1
 			}
+			isMemPhi := uv.Op == mir.OpPhi && (uv.Flags&mir.FlagIsMem) != 0
 			for j := 0; j < int(uv.ArgLen); j++ {
 				ai := int(uv.ArgOff) + j
 				a := fn.Args[ai]
-				if (j == memPos || (uv.Op == mir.OpPhi && (uv.Flags&mir.FlagIsMem) != 0)) && a == memIn {
-					fn.Args[ai] = st
+				if j == memPos || isMemPhi {
+					if a == memIn {
+						fn.Args[ai] = entryMem
+					}
 				} else if a == aid {
 					fn.Args[ai] = h
+				}
+			}
+		}
+	}
+
+	// For splitLocal with outgoing edges, update any outgoing OpPhi(FlagIsMem)
+	// taking memIn from a block in domSet to entryMem.
+	if splitMode == splitLocal {
+		for _, eb := range exitingBlks {
+			for _, succ := range fn.Blocks[eb].Succs {
+				if int(succ) >= nBlks || domSet[succ] {
+					continue
+				}
+				sb := &fn.Blocks[succ]
+				for _, pvid := range sb.Values {
+					pv := &fn.Values[pvid]
+					if pv.Op != mir.OpPhi {
+						break
+					}
+					if (pv.Flags & mir.FlagIsMem) == 0 {
+						continue
+					}
+					for pj, pred := range sb.Preds {
+						if pred == eb && pj < int(pv.ArgLen) && fn.Args[int(pv.ArgOff)+pj] == memIn {
+							fn.Args[int(pv.ArgOff)+pj] = entryMem
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// For splitWriteback, store the updated value from heap h back into stack aid
+	// right before leaving each exiting block in domSet.
+	if splitMode == splitWriteback {
+		for _, eb := range exitingBlks {
+			b := &fn.Blocks[eb]
+			exitMem := mir.NoValue
+			if b.TermMem != mir.NoValue && int(b.TermMem) < len(fn.Values) &&
+				(fn.Values[b.TermMem].Flags&mir.FlagIsMem) != 0 {
+				exitMem = b.TermMem
+			} else {
+				for k := len(b.Values) - 1; k >= 0; k-- {
+					vid := b.Values[k]
+					if (fn.Values[vid].Flags & mir.FlagIsMem) != 0 {
+						exitMem = vid
+						break
+					}
+				}
+				if exitMem == mir.NoValue {
+					exitMem = entryMem
+				}
+			}
+			ldOut := fn.Emit(eb, mir.OpLoad, av.Type, 0, "", 0, av.Line, h, exitMem)
+			stOut := fn.Emit(eb, mir.OpStore, 0, 0, "", 0, av.Line, aid, ldOut, exitMem)
+			b = &fn.Blocks[eb]
+			b.TermMem = stOut
+			for _, succ := range b.Succs {
+				if int(succ) >= nBlks || domSet[succ] {
+					continue
+				}
+				sb := &fn.Blocks[succ]
+				for _, pvid := range sb.Values {
+					pv := &fn.Values[pvid]
+					if pv.Op != mir.OpPhi {
+						break
+					}
+					if (pv.Flags & mir.FlagIsMem) == 0 {
+						continue
+					}
+					for pj, pred := range sb.Preds {
+						if pred == eb && pj < int(pv.ArgLen) {
+							pa := fn.Args[int(pv.ArgOff)+pj]
+							if pa == exitMem || domSet[fn.Values[pa].Block] {
+								fn.Args[int(pv.ArgOff)+pj] = stOut
+							}
+						}
+					}
 				}
 			}
 		}

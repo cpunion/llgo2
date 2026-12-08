@@ -1000,12 +1000,13 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 			memPhi := mb.fn.Emit(hdrBlk, OpPhi, 0, 0, "mem", FlagIsMem, s.Line, entryMem, entryMem)
 			mb.curMem = memPhi
 
-			if (mb.fsum.Flags&hir.FlagNoSplit) == 0 && !hir.SuppressLoopPreempt(mb.pkg.Path) {
-				pFlags := FlagInLoop
+			emitPreempt := (mb.fsum.Flags&hir.FlagNoSplit) == 0 && !hir.SuppressLoopPreempt(mb.pkg.Path)
+			var preemptFlags ValueFlags
+			if emitPreempt {
+				preemptFlags = FlagInLoop
 				if !hir.NeedsLoopPreempt(mb.pkg, s) {
-					pFlags |= FlagBoundedLoop
+					preemptFlags |= FlagBoundedLoop
 				}
-				mb.curMem = mb.fn.Emit(hdrBlk, OpPreemptCheck, 0, 0, "", pFlags, s.Line, mb.curMem)
 			}
 
 			var exitEdges []edgeMem
@@ -1014,6 +1015,9 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 				mb.fn.SetBranch(mb.curBlock, cond, bodyBlk, exitBlk)
 				exitEdges = append(exitEdges, edgeMem{blk: mb.curBlock, mem: mb.curMem})
 			} else {
+				if emitPreempt {
+					mb.curMem = mb.fn.Emit(hdrBlk, OpPreemptCheck, 0, 0, "", preemptFlags, s.Line, mb.curMem)
+				}
 				mb.fn.SetJump(mb.curBlock, bodyBlk)
 			}
 			hdrExitMem := mb.curMem
@@ -1023,6 +1027,9 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 
 			mb.curBlock = bodyBlk
 			mb.curMem = hdrExitMem
+			if s.Cond.Kind != hir.ExprInvalid && emitPreempt {
+				mb.curMem = mb.fn.Emit(bodyBlk, OpPreemptCheck, 0, 0, "", preemptFlags, s.Line, mb.curMem)
+			}
 			mb.lowerStmts(s.Body)
 			if mb.fn.Blocks[mb.curBlock].Term == TermInvalid {
 				lc.contMems = append(lc.contMems, edgeMem{blk: mb.curBlock, mem: mb.curMem})

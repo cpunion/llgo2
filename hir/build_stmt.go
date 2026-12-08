@@ -973,6 +973,48 @@ func (fb *funcBuilder) prepareAssignTarget(lhs syntax.Expr, line uint32) (assign
 	if _, isName := u.(*syntax.Name); isName {
 		return assignTarget{kind: 0, orig: u}, nil
 	}
+	// Pure value-struct field chain rooted at a named variable (`result.Lo`, `a.b.c`):
+	// its address is a fixed offset from the variable (zero pointer indirections,
+	// cannot alias/mutate during RHS evaluation or nil-panic), so skip `.lhs.p` temps.
+	if selRoot, isSel := u.(*syntax.SelectorExpr); isSel {
+		cur := syntax.Expr(selRoot)
+		pureValChain := true
+		for {
+			for {
+				if pe, ok := cur.(*syntax.ParenExpr); ok {
+					cur = pe.X
+					continue
+				}
+				break
+			}
+			if _, isName := cur.(*syntax.Name); isName {
+				break
+			}
+			se, ok := cur.(*syntax.SelectorExpr)
+			if !ok {
+				pureValChain = false
+				break
+			}
+			sel := fb.b.cp.Info.Selections[se]
+			if sel == nil || sel.Kind() != types2.FieldVal || sel.Indirect() {
+				pureValChain = false
+				break
+			}
+			baseT := fb.resolveType(fb.b.cp.Info.Types[se.X].Type)
+			if baseT == nil {
+				pureValChain = false
+				break
+			}
+			if _, isPtr := baseT.Underlying().(*types2.Pointer); isPtr {
+				pureValChain = false
+				break
+			}
+			cur = se.X
+		}
+		if pureValChain {
+			return assignTarget{kind: 0, orig: u}, nil
+		}
+	}
 	if idxExpr, ok := u.(*syntax.IndexExpr); ok {
 		xType := fb.resolveType(fb.b.cp.Info.Types[idxExpr.X].Type)
 		if mType, ok := xType.Underlying().(*types2.Map); ok {

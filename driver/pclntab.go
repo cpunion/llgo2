@@ -192,7 +192,7 @@ func extractMachoObjPCLN(objPath string) (*objPCLN, error) {
 	// Collect all executable __TEXT sections (usually section 1 = __text).
 	textSects := make(map[uint8]*macho.Section)
 	for i, sec := range mf.Sections {
-		if sec.Seg == "__TEXT" && (sec.Name == "__text" || sec.Name == "__textcoal_nt") {
+		if sec.Seg == "__TEXT" && (sec.Name == "__text" || sec.Name == "__textcoal_nt" || sec.Name == "__text_startup") {
 			textSects[uint8(i+1)] = sec
 		}
 	}

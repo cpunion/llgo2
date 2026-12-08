@@ -437,6 +437,9 @@ func rtTypelinksCount() int64
 //go:linkname rtTypelinksGet C.__llgo2_typelinks_get
 func rtTypelinksGet(idx int64) unsafe.Pointer
 
+//go:linkname rtRttiMaterialize C.__llgo2_rtti_materialize
+func rtRttiMaterialize()
+
 //go:linkname rtSetGCPercent C.__llgo2_set_gc_percent
 func rtSetGCPercent(in int32) int32
 

@@ -41,6 +41,7 @@ type FuncDecl struct {
 	NoNormalSafepoint   bool   // Proven whole-program non-GC-safepoint on normal return (2B precise GC)
 	IsCoro              bool   // Stackless native coroutine body (extra tls/frame prefix args)
 	IsCoroResume        bool   // Coroutine uniform resume trampoline
+	IsCoroCold          bool   // Cold split resume state-machine body (F$rescoro): OptimizeForSize + Cold
 	TargetFeatures      string // ADR-07 MIR FMV: LLVM "target-features" attribute (e.g. "+avx2,+avx")
 	WasmImportModule    string // //go:wasmimport <module> <name>
 	WasmImportName      string // //go:wasmimport <module> <name>
@@ -48,12 +49,20 @@ type FuncDecl struct {
 	NoEscapeParamMask   uint64 // Bitmask of pointer params proven not to escape provenance (bit 63 = .env self)
 }
 
+// GlobalReloc records a static pointer relocation inside GlobalDecl.InitBytes.
+type GlobalReloc struct {
+	Offset    uint32
+	TargetSym string // Non-empty: address of another global variable
+	TargetStr string // Non-empty: address of constant string literal bytes
+}
+
 // GlobalDecl describes a package-level or imported global variable.
 type GlobalDecl struct {
 	Sym        string
 	Type       hir.TypeID
 	IsExternal bool
-	InitBytes  []byte // Optional static little-endian constant initializer
+	InitBytes  []byte        // Optional static little-endian constant initializer
+	InitRelocs []GlobalReloc // Optional pointer relocations inside InitBytes
 }
 
 // VTableDecl describes a concrete-to-interface method dispatch table.

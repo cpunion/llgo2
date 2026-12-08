@@ -66,11 +66,30 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 	}
 
 	for _, g := range reader.Pkg.Globals {
+		var relocs []backend.GlobalReloc
+		if len(g.InitRelocs) > 0 {
+			relocs = make([]backend.GlobalReloc, len(g.InitRelocs))
+			for i, r := range g.InitRelocs {
+				var targetSym, targetStr string
+				if r.TargetSym != 0 {
+					targetSym = reader.Pkg.Str(r.TargetSym)
+				}
+				if r.TargetStr != 0 {
+					targetStr = reader.Pkg.Str(r.TargetStr)
+				}
+				relocs[i] = backend.GlobalReloc{
+					Offset:    r.Offset,
+					TargetSym: targetSym,
+					TargetStr: targetStr,
+				}
+			}
+		}
 		unit.Globals = append(unit.Globals, backend.GlobalDecl{
 			Sym:        reader.Pkg.Str(g.Sym),
 			Type:       g.Type,
 			IsExternal: g.Extern,
 			InitBytes:  g.InitBytes,
+			InitRelocs: relocs,
 		})
 	}
 	for _, ex := range reader.Pkg.Externals {
@@ -487,6 +506,20 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			}
 			classifyFuncDecl(spec, unit.Types, &bodyDecl)
 			unit.Decls = append(unit.Decls, bodyDecl)
+			if nc.ResumeBodyFunc != nil {
+				localCoroDefs[nc.ResumeBodyName] = true
+				resBodyDecl := backend.FuncDecl{
+					Sym:            nc.ResumeBodyName,
+					ParamTypes:     bodyParams,
+					ResultTypes:    flattenResultTypes(nc.ResultType),
+					NoInline:       nc.ResumeBodyFunc.NoInline,
+					TargetFeatures: nc.ResumeBodyFunc.TargetFeatures,
+					IsCoro:         true,
+					IsCoroCold:     true,
+				}
+				classifyFuncDecl(spec, unit.Types, &resBodyDecl)
+				unit.Decls = append(unit.Decls, resBodyDecl)
+			}
 			if nc.ResumeFunc != nil {
 				resumeDecl := backend.FuncDecl{
 					Sym:          nc.ResumeName,

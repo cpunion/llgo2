@@ -18,7 +18,7 @@ import (
 // FormatMagic and FormatVersion identify the .llgounified binary container.
 const (
 	FormatMagic   = "LL2HIR\x00\x05"
-	FormatVersion = uint32(5)
+	FormatVersion = uint32(6)
 )
 
 // StrID indexes into Package.Strings (deduplicated UTF-8 table).
@@ -119,15 +119,23 @@ type TypeDesc struct {
 	MethodTypes []TypeID // Parallel receiver-less TypeSignature IDs for abi.Method.Mtyp
 }
 
+// GlobalReloc records a static pointer relocation inside GlobalDesc.InitBytes.
+type GlobalReloc struct {
+	Offset    uint32
+	TargetSym StrID // Non-zero: address of another global symbol in this package
+	TargetStr StrID // Non-zero: address of a constant string literal's bytes
+}
+
 // GlobalDesc describes a package-level variable in Section 1.
 type GlobalDesc struct {
-	ID        GlobalID
-	Name      StrID
-	Sym       StrID
-	Type      TypeID
-	Extern    bool
-	Locality  directive.Locality
-	InitBytes []byte // Optional static little-endian constant initializer bytes
+	ID         GlobalID
+	Name       StrID
+	Sym        StrID
+	Type       TypeID
+	Extern     bool
+	Locality   directive.Locality
+	InitBytes  []byte        // Optional static little-endian constant initializer bytes
+	InitRelocs []GlobalReloc // Optional pointer relocations inside InitBytes
 }
 
 // FuncSummary is the fixed-stride Section 2 entry for one function or method.

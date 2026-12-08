@@ -398,6 +398,7 @@ struct WireDecl {
     bool no_normal_safepoint = false;
     bool is_coro = false;
     bool is_coro_resume = false;
+    bool is_coro_cold = false;
     std::string target_features;
     std::string wasm_import_module;
     std::string wasm_import_name;
@@ -555,6 +556,7 @@ void emit_module_epilogue(llgo2_session* sess,
                           const std::string& entry_main,
                           bool entry_main_is_coro,
                           uint8_t rt_init_flags,
+                          bool has_pgo_gen,
                           const std::vector<std::string>& init_syms);
 
 // Shared utility helpers for MIR-to-LLVM emission modules.

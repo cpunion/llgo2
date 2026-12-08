@@ -190,7 +190,7 @@ void run_post_inline_heap_to_stack(llvm::Module& mod) {
             }
         }
 
-        if (F.hasFnAttribute("llgo2-coro") || F.hasFnAttribute("llgo2-coro-resume") ||
+        if (F.hasFnAttribute("llgo2-coro-resume") || F.hasFnAttribute("llgo2-coro-cold") ||
             FName.contains("$gentry") || FName.contains("$alloc") ||
             FName.starts_with("__llgo2_") || FName.starts_with("runtime.")) {
             if (stackWBStripped) {
@@ -198,6 +198,7 @@ void run_post_inline_heap_to_stack(llvm::Module& mod) {
             }
             continue;
         }
+        const bool isCoroFn = F.hasFnAttribute("llgo2-coro");
 
         // Quick scan to avoid building DominatorTree/LoopInfo for functions with no alloc calls.
         llvm::SmallVector<llvm::CallBase*, 8> allocs;
@@ -245,6 +246,44 @@ void run_post_inline_heap_to_stack(llvm::Module& mod) {
                 if (tracker.Captured) {
                     remaining.push_back(CB);
                     continue;
+                }
+                if (isCoroFn) {
+                    // Soundness guard for $coro functions: never stack-promote an alloc
+                    // if any transitive user passes it into a coroutine or indirect call
+                    // (which could suspend while holding a pointer to the stack buffer).
+                    bool hitsCoroCall = false;
+                    llvm::SmallVector<llvm::Value*, 16> cwl;
+                    llvm::SmallPtrSet<llvm::Value*, 32> cseen;
+                    cwl.push_back(CB);
+                    cseen.insert(CB);
+                    while (!cwl.empty() && !hitsCoroCall) {
+                        llvm::Value* V = cwl.pop_back_val();
+                        for (llvm::Use& U : V->uses()) {
+                            llvm::User* Usr = U.getUser();
+                            if (auto* UCB = llvm::dyn_cast<llvm::CallBase>(Usr)) {
+                                llvm::Function* CF = UCB->getCalledFunction();
+                                if (!CF || CF->hasFnAttribute("llgo2-coro") ||
+                                    CF->hasFnAttribute("llgo2-coro-resume") ||
+                                    CF->hasFnAttribute("llgo2-coro-cold")) {
+                                    hitsCoroCall = true;
+                                    break;
+                                }
+                            } else if (llvm::isa<llvm::GetElementPtrInst>(Usr) ||
+                                       llvm::isa<llvm::BitCastInst>(Usr) ||
+                                       llvm::isa<llvm::AddrSpaceCastInst>(Usr) ||
+                                       llvm::isa<llvm::SelectInst>(Usr) ||
+                                       llvm::isa<llvm::PHINode>(Usr) ||
+                                       llvm::isa<llvm::InsertValueInst>(Usr)) {
+                                if (cseen.insert(Usr).second) {
+                                    cwl.push_back(Usr);
+                                }
+                            }
+                        }
+                    }
+                    if (hitsCoroCall) {
+                        remaining.push_back(CB);
+                        continue;
+                    }
                 }
                 if (cbLoop != nullptr) {
                     // Loop-nested promotion is safe iff every transitive use of CB stays
@@ -1106,7 +1145,7 @@ void llgo2_llvm_init(void) {
             "llgo2",
             "-tail-dup-indirect-size=32",
             "-import-instr-limit=250",
-            "-inlinehint-threshold=450",
+            "-inlinehint-threshold=600",
         };
         llvm::cl::ParseCommandLineOptions(4, kLlvmArgs);
     });

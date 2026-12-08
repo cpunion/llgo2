@@ -325,15 +325,17 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         ft = llvm::FunctionType::get(ptrTy, {i64Ty, i64Ty, i64Ty}, false);
     } else if (sym == "__llgo2_gc_register_global") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty, i64Ty}, false);
-    } else if (sym == "__llgo2_gc_register_globals_ptr_batch" || sym == "__llgo2_gc_register_globals_batch") {
+    } else if (sym == "__llgo2_gc_register_globals_ptr_batch" || sym == "__llgo2_gc_register_globals_batch" ||
+               sym == "__llgo2_gc_register_globals_ptr_batch_rel" || sym == "__llgo2_gc_register_globals_batch_rel") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
     } else if (sym == "__llgo2_rtype_set_methods") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty}, false);
-    } else if (sym == "__llgo2_rtype_set_methods_batch") {
+    } else if (sym == "__llgo2_rtype_set_methods_batch" || sym == "__llgo2_rtype_set_methods_batch_rel") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty}, false);
     } else if (sym == "__llgo2_rtype_set_ptr" || sym == "__llgo2_rtype_set_type_off") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
-    } else if (sym == "__llgo2_rtype_set_ptr_batch" || sym == "__llgo2_rtype_set_type_off_batch" || sym == "__llgo2_typelinks_add_batch") {
+    } else if (sym == "__llgo2_rtype_set_ptr_batch" || sym == "__llgo2_rtype_set_type_off_batch" || sym == "__llgo2_typelinks_add_batch" ||
+               sym == "__llgo2_rtype_set_ptr_batch_rel" || sym == "__llgo2_rtype_set_type_off_batch_rel" || sym == "__llgo2_typelinks_add_batch_rel") {
         ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
     } else if (sym == "__llgo2_rtype_eq") {
         ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy}, false);
@@ -499,6 +501,8 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         ft = llvm::FunctionType::get(voidTy, false);
     } else if (sym == "__llgo2_type_equal") {
         ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy, ptrTy}, false);
+    } else if (sym == "__llgo2_exit_fast") {
+        ft = llvm::FunctionType::get(voidTy, {llvm::Type::getInt32Ty(ctx)}, false);
     }
     if (!ft) return nullptr;
     auto* fn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, sym, &mod);

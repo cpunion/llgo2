@@ -77,12 +77,18 @@ func rtBuildIfaceTab(concreteT, ifaceT unsafe.Pointer, allowPartial bool) (unsaf
 	if concreteT == nil || ifaceT == nil {
 		return nil, false
 	}
+	rtRttiMaterialize()
 	it := (*abi.InterfaceType)(ifaceT)
 	if len(it.Methods) == 0 {
 		return concreteT, true
 	}
 	meta := (*rtRTypeMeta)(unsafe.Add(concreteT, -48))
-	hasMethods := meta.Magic == 0x4C4C474F32525459 && meta.Methods != nil && meta.NumMethods > 0
+	isRelMethods := meta.NumMethods < 0
+	numMethods := meta.NumMethods
+	if isRelMethods {
+		numMethods = -numMethods
+	}
+	hasMethods := meta.Magic == 0x4C4C474F32525459 && meta.Methods != nil && numMethods > 0
 	if !hasMethods && !allowPartial {
 		return nil, false
 	}
@@ -93,7 +99,13 @@ func rtBuildIfaceTab(concreteT, ifaceT unsafe.Pointer, allowPartial bool) (unsaf
 	vtab[2] = unsafe.Pointer(uintptr((*abi.Type)(concreteT).Hash))
 	allFound := hasMethods
 	if hasMethods {
-		rms := unsafe.Slice((*rtRMethod)(meta.Methods), meta.NumMethods)
+		var rms []rtRMethod
+		var rmsRel []rtRMethodRel
+		if isRelMethods {
+			rmsRel = unsafe.Slice((*rtRMethodRel)(meta.Methods), numMethods)
+		} else {
+			rms = unsafe.Slice((*rtRMethod)(meta.Methods), numMethods)
+		}
 		ifacePkg := it.PkgPath.Name()
 		for i, im := range it.Methods {
 			np := rtReflectResolveOff(ifaceT, int32(im.Name))
@@ -103,11 +115,28 @@ func rtBuildIfaceTab(concreteT, ifaceT unsafe.Pointer, allowPartial bool) (unsaf
 				wantName = ifacePkg + "." + mname
 			}
 			found := false
-			for j := int64(0); j < meta.NumMethods; j++ {
-				if rms[j].Name == nil || rms[j].NameLen <= 0 {
-					continue
+			for j := int64(0); j < numMethods; j++ {
+				var namePtr *byte
+				var nameLen int64
+				var fnPtr unsafe.Pointer
+				if isRelMethods {
+					if rmsRel[j].NameOff == 0 || rmsRel[j].NameLen <= 0 {
+						continue
+					}
+					namePtr = (*byte)(unsafe.Add(meta.Methods, int(rmsRel[j].NameOff)))
+					nameLen = int64(rmsRel[j].NameLen)
+					if rmsRel[j].FnOff != 0 {
+						fnPtr = unsafe.Add(meta.Methods, int(rmsRel[j].FnOff))
+					}
+				} else {
+					if rms[j].Name == nil || rms[j].NameLen <= 0 {
+						continue
+					}
+					namePtr = rms[j].Name
+					nameLen = rms[j].NameLen
+					fnPtr = rms[j].Fn
 				}
-				rmFull := unsafe.String(rms[j].Name, rms[j].NameLen)
+				rmFull := unsafe.String(namePtr, nameLen)
 				rmBase := rmFull
 				for k := 0; k < len(rmFull); k++ {
 					if rmFull[k] == '(' {
@@ -116,7 +145,7 @@ func rtBuildIfaceTab(concreteT, ifaceT unsafe.Pointer, allowPartial bool) (unsaf
 					}
 				}
 				if rmBase == wantName || (ifacePkg == "" && rmBase == mname) {
-					vtab[3+i] = rms[j].Fn
+					vtab[3+i] = fnPtr
 					found = true
 					break
 				}
@@ -151,6 +180,13 @@ type rtRMethod struct {
 	NameLen int64
 	Fn      unsafe.Pointer
 	TFn     unsafe.Pointer
+}
+
+type rtRMethodRel struct {
+	NameOff int32
+	NameLen int32
+	FnOff   int32
+	TFnOff  int32
 }
 
 // rtIfaceE2IImpl converts an empty interface value src into a (possibly non-empty)
@@ -190,6 +226,9 @@ func reflectResolveTypeOff(rtype unsafe.Pointer, off int32) unsafe.Pointer {
 
 //go:linkname reflectResolveTextOff reflect.resolveTextOff
 func reflectResolveTextOff(rtype unsafe.Pointer, off int32) unsafe.Pointer {
+	if off == 0 {
+		rtRttiMaterialize()
+	}
 	return rtReflectResolveOff(rtype, off)
 }
 

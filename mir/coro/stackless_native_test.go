@@ -305,4 +305,205 @@ func TestStacklessNativePreservesNoInlineAndMidwaySym(t *testing.T) {
 	if bf.TargetFeatures != "+neon" {
 		t.Fatalf("expected BodyFunc to preserve TargetFeatures=+neon, got %q", bf.TargetFeatures)
 	}
+	if res.Coros[0].ResumeBodyFunc != nil {
+		t.Fatalf("straight-line coroutine should not split out ResumeBodyFunc")
+	}
+}
+
+func TestStacklessNativeLoopReducibilitySplit(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	pkg := &hir.Package{Path: "demo", Name: "demo"}
+	pkg.Types = []hir.TypeDesc{
+		{},
+		{Kind: hir.TypeInt, Size: 8, Align: 8},
+		{Kind: hir.TypeBool, Size: 1, Align: 1},
+		{Kind: hir.TypeChan, Elem: 1, Size: 8, Align: 8},
+	}
+	intTid := hir.TypeID(1)
+	boolTid := hir.TypeID(2)
+	chanTid := hir.TypeID(3)
+
+	// func loopRecv(ch chan int, n int) int {
+	//   acc := 0
+	//   for i := 0; i < n; i++ { acc += <-ch }
+	//   return acc
+	// }
+	fn := mir.NewFunc("demo.loopRecv", spec)
+	chP := fn.Emit(0, mir.OpParam, chanTid, 0, "ch", 0, 1)
+	nP := fn.Emit(0, mir.OpParam, intTid, 1, "n", 0, 1)
+	zero := fn.Emit(0, mir.OpConstInt, intTid, 0, "", 0, 1)
+	one := fn.Emit(0, mir.OpConstInt, intTid, 1, "", 0, 1)
+
+	hdr := fn.NewBlock("loop.hdr")
+	body := fn.NewBlock("loop.body")
+	exit := fn.NewBlock("loop.exit")
+	fn.SetJump(0, hdr)
+
+	iPhi := fn.Emit(hdr, mir.OpPhi, intTid, 0, "i", 0, 2, zero, zero)
+	accPhi := fn.Emit(hdr, mir.OpPhi, intTid, 0, "acc", 0, 2, zero, zero)
+	memPhi := fn.Emit(hdr, mir.OpPhi, 0, 0, "mem", mir.FlagIsMem, 2, mir.ValueID(0), mir.ValueID(0))
+	cond := fn.Emit(hdr, mir.OpCmpLt, boolTid, 0, "", 0, 2, iPhi, nP)
+	fn.SetBranch(hdr, cond, body, exit)
+
+	rv := fn.Emit(body, mir.OpChanRecv, intTid, 8, "", 0, 3, chP, memPhi)
+	nextAcc := fn.Emit(body, mir.OpAdd, intTid, 0, "", 0, 3, accPhi, rv)
+	nextI := fn.Emit(body, mir.OpAdd, intTid, 0, "", 0, 3, iPhi, one)
+	fn.SetJump(body, hdr)
+
+	// Patch backedge phi args.
+	fn.Args[fn.Values[iPhi].ArgOff+1] = nextI
+	fn.Args[fn.Values[accPhi].ArgOff+1] = nextAcc
+	fn.Args[fn.Values[memPhi].ArgOff+1] = rv
+
+	fn.SetReturn(exit, accPhi, memPhi)
+	if err := mir.Verify(fn); err != nil {
+		t.Fatalf("input MIR verify failed: %v", err)
+	}
+
+	ext := &ExternalMaySuspend{
+		WholeProgram: true,
+		Funcs:        map[string]bool{"demo.loopRecv": true},
+		IfaceMethods: map[string]bool{},
+		ClosureSigs:  map[string]bool{},
+	}
+	res, err := LowerNativeStacklessUnit(
+		[]*mir.Func{fn}, pkg,
+		map[string][]hir.TypeID{"demo.loopRecv": {chanTid, intTid}},
+		map[string]hir.TypeID{"demo.loopRecv": intTid},
+		map[string]bool{},
+		ext, 8, "",
+	)
+	if err != nil {
+		t.Fatalf("LowerNativeStacklessUnit failed: %v", err)
+	}
+	if len(res.Coros) != 1 {
+		t.Fatalf("expected 1 coro, got %d", len(res.Coros))
+	}
+	nc := res.Coros[0]
+	if nc.ResumeBodyFunc == nil || nc.ResumeBodyName != "demo.loopRecv$rescoro" {
+		t.Fatalf("expected loop coroutine to emit ResumeBodyFunc demo.loopRecv$rescoro, got %v (%q)", nc.ResumeBodyFunc, nc.ResumeBodyName)
+	}
+	if !nc.ResumeBodyFunc.IsCoro || !nc.ResumeBodyFunc.NoInline {
+		t.Fatalf("expected ResumeBodyFunc IsCoro=true NoInline=true, got IsCoro=%v NoInline=%v", nc.ResumeBodyFunc.IsCoro, nc.ResumeBodyFunc.NoInline)
+	}
+	// Fast body F$coro must have NO coro.dispatch block (100% reducible loop).
+	for bi := range nc.BodyFunc.Blocks {
+		if nc.BodyFunc.Blocks[bi].Label == "coro.dispatch" {
+			t.Fatalf("fast body %s must not contain coro.dispatch:\n%s", nc.BodyFunc.Name, nc.BodyFunc.Format())
+		}
+	}
+	// Cold resume body F$rescoro must contain coro.dispatch.
+	hasDisp := false
+	for bi := range nc.ResumeBodyFunc.Blocks {
+		if nc.ResumeBodyFunc.Blocks[bi].Label == "coro.dispatch" {
+			hasDisp = true
+			break
+		}
+	}
+	if !hasDisp {
+		t.Fatalf("resume body %s missing coro.dispatch", nc.ResumeBodyFunc.Name)
+	}
+	// F$resume must call demo.loopRecv$rescoro (not demo.loopRecv$coro).
+	callsResCoro := false
+	for i := range nc.ResumeFunc.Values {
+		v := &nc.ResumeFunc.Values[i]
+		if v.Op == mir.OpCall && v.AuxSym == "demo.loopRecv$rescoro" {
+			callsResCoro = true
+			break
+		}
+	}
+	if !callsResCoro {
+		t.Fatalf("F$resume did not call demo.loopRecv$rescoro:\n%s", nc.ResumeFunc.Format())
+	}
+}
+
+func TestStacklessNonEscapingSliceTempNonPromotion(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg := hir.NewPackage("demo", "demo", "go1.26", spec.Fingerprint())
+	intTid := hir.TypeID(len(pkg.Types))
+	pkg.Types = append(pkg.Types, hir.TypeDesc{Kind: hir.TypeInt, Size: 8, Align: 8})
+	boolTid := hir.TypeID(len(pkg.Types))
+	pkg.Types = append(pkg.Types, hir.TypeDesc{Kind: hir.TypeBool, Size: 1, Align: 1})
+	chanTid := hir.TypeID(len(pkg.Types))
+	pkg.Types = append(pkg.Types, hir.TypeDesc{Kind: hir.TypeChan, Size: 8, Align: 8, PtrBytes: 8, HasPointers: true, Elem: intTid})
+	arrTid := hir.TypeID(len(pkg.Types))
+	pkg.Types = append(pkg.Types, hir.TypeDesc{Kind: hir.TypeArray, Size: 128, Align: 8, Elem: intTid, Len: 16})
+	sliceTid := hir.TypeID(len(pkg.Types))
+	pkg.Types = append(pkg.Types, hir.TypeDesc{Kind: hir.TypeSlice, Size: 24, Align: 8, PtrBytes: 8, HasPointers: true, Elem: intTid})
+
+	fn := mir.NewFunc("demo.sliceLoop", spec)
+	chP := fn.Emit(0, mir.OpParam, chanTid, 0, "ch", 0, 1)
+	slowB := fn.Emit(0, mir.OpParam, boolTid, 1, "slow", 0, 1)
+	zero := fn.Emit(0, mir.OpConstInt, intTid, 0, "", 0, 1)
+	one := fn.Emit(0, mir.OpConstInt, intTid, 1, "", 0, 1)
+	sixteen := fn.Emit(0, mir.OpConstInt, intTid, 16, "", 0, 1)
+
+	slots := fn.Emit(0, mir.OpAlloc, arrTid, 128, "slots", mir.FlagNoScan, 1, mir.ValueID(0))
+	flat := fn.Emit(0, mir.OpAlloc, sliceTid, 24, "flat", 0, 1, slots)
+	initSlice := fn.Emit(0, mir.OpSliceSub, sliceTid, 8, "", 0, 1, slots, zero, sixteen)
+	st0 := fn.Emit(0, mir.OpStore, 0, 24, "", 0, 1, flat, initSlice, flat)
+
+	slowBlk := fn.NewBlock("slow")
+	fastBlk := fn.NewBlock("fast")
+	loopHdr := fn.NewBlock("loop.hdr")
+	loopBody := fn.NewBlock("loop.body")
+	doneBlk := fn.NewBlock("done")
+	fn.SetBranch(0, slowB, slowBlk, fastBlk)
+
+	rv := fn.Emit(slowBlk, mir.OpChanRecv, intTid, 8, "", 0, 2, chP, st0)
+	fn.SetReturn(slowBlk, rv, rv)
+
+	fn.SetJump(fastBlk, loopHdr)
+	memPhi := fn.Emit(loopHdr, mir.OpPhi, 0, 0, "mem", mir.FlagIsMem, 3)
+	iPhi := fn.Emit(loopHdr, mir.OpPhi, intTid, 0, "i", 0, 3)
+	cond := fn.Emit(loopHdr, mir.OpCmpLt, boolTid, 0, "", 0, 3, iPhi, sixteen)
+	fn.SetBranch(loopHdr, cond, loopBody, doneBlk)
+
+	ld := fn.Emit(loopBody, mir.OpLoad, sliceTid, 0, "", 0, 4, flat, memPhi)
+	ln := fn.Emit(loopBody, mir.OpStringLen, intTid, 0, "", 0, 4, ld)
+	subHead := fn.Emit(loopBody, mir.OpSliceSub, sliceTid, 8, "", 0, 4, ld, zero, one)
+	callUse := fn.Emit(loopBody, mir.OpCall, 0, 0, "demo.nonSuspendingUse", 0, 4, subHead, memPhi)
+	subTail := fn.Emit(loopBody, mir.OpSliceSub, sliceTid, 8, "", 0, 4, ld, one, ln)
+	st1 := fn.Emit(loopBody, mir.OpStore, 0, 24, "", 0, 4, flat, subTail, callUse)
+	nextI := fn.Emit(loopBody, mir.OpAdd, intTid, 0, "", 0, 4, iPhi, one)
+	fn.SetJump(loopBody, loopHdr)
+
+	fn.Values[memPhi].ArgOff = uint32(len(fn.Args))
+	fn.Values[memPhi].ArgLen = 2
+	fn.Args = append(fn.Args, st0, st1)
+	fn.Values[iPhi].ArgOff = uint32(len(fn.Args))
+	fn.Values[iPhi].ArgLen = 2
+	fn.Args = append(fn.Args, zero, nextI)
+
+	fn.SetReturn(doneBlk, zero, memPhi)
+
+	ext := &ExternalMaySuspend{
+		WholeProgram: true,
+		Funcs:        map[string]bool{"demo.sliceLoop": true},
+		IfaceMethods: map[string]bool{},
+		ClosureSigs:  map[string]bool{},
+	}
+	res, err := LowerNativeStacklessUnit(
+		[]*mir.Func{fn}, pkg,
+		map[string][]hir.TypeID{"demo.sliceLoop": {chanTid, boolTid}},
+		map[string]hir.TypeID{"demo.sliceLoop": intTid},
+		map[string]bool{},
+		ext, 8, "",
+	)
+	if err != nil {
+		t.Fatalf("LowerNativeStacklessUnit failed: %v", err)
+	}
+	if len(res.Coros) != 1 {
+		t.Fatalf("expected 1 lowered coro, got %d", len(res.Coros))
+	}
+	for i := range res.Coros[0].BodyFunc.Values {
+		v := &res.Coros[0].BodyFunc.Values[i]
+		if v.Op == mir.OpHeapAlloc && (v.AuxSym == "slots" || v.AuxSym == "flat") {
+			t.Fatalf("expected non-escaping %s to remain OpAlloc on stack, got OpHeapAlloc in:\n%s",
+				v.AuxSym, res.Coros[0].BodyFunc.Format())
+		}
+	}
 }

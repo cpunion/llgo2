@@ -107,6 +107,12 @@ func Encode(unit *backend.Unit) []byte {
 		if len(g.InitBytes) > 0 {
 			w.Write(g.InitBytes)
 		}
+		writeU32(&w, uint32(len(g.InitRelocs)))
+		for _, rel := range g.InitRelocs {
+			writeU32(&w, rel.Offset)
+			writeStr(&w, rel.TargetSym)
+			writeStr(&w, rel.TargetStr)
+		}
 	}
 
 	// 3. Function declarations (external C/runtime/imported + internal Go prototypes).
@@ -152,6 +158,9 @@ func Encode(unit *backend.Unit) []byte {
 		}
 		if d.IsCoroResume {
 			flags2 |= 1 << 2
+		}
+		if d.IsCoroCold {
+			flags2 |= 1 << 3
 		}
 		w.WriteByte(flags2)
 		if d.TargetFeatures != "" {

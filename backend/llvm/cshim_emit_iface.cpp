@@ -720,7 +720,7 @@ void emit_type_assert(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm
                    t.kind == TypeComplex64 || t.kind == TypeComplex128 ||
                    !t.name.empty();
         };
-        auto* baseGV = llvm::dyn_cast<llvm::GlobalVariable>(targetRT->stripPointerCasts());
+        auto* baseGV = llvm::dyn_cast<llvm::GlobalVariable>(targetRT->stripInBoundsOffsets());
         bool isCanonTarget = (baseGV != nullptr && baseGV->hasLinkOnceODRLinkage());
         bool targetNamed = isNamedTid(targetTid);
         bool targetPtrToNamed = (ul.types[targetTid].kind == TypePointer &&

@@ -13,6 +13,7 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DebugInfoMetadata.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Verifier.h"
@@ -357,10 +358,88 @@ struct RootKeyHash {
     }
 };
 
+// Peel trivial pointer casts/GEPs (without following PHIs/Selects).
+llvm::Value* peelSimplePtr(llvm::Value* V) {
+    for (int d = 0; d < 32 && V != nullptr; d++) {
+        if (auto* BC = llvm::dyn_cast<llvm::BitCastInst>(V)) {
+            V = BC->getOperand(0);
+            continue;
+        }
+        if (auto* ASC = llvm::dyn_cast<llvm::AddrSpaceCastInst>(V)) {
+            V = ASC->getOperand(0);
+            continue;
+        }
+        if (auto* FR = llvm::dyn_cast<llvm::FreezeInst>(V)) {
+            V = FR->getOperand(0);
+            continue;
+        }
+        if (auto* GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(V)) {
+            if (GEP->isInBounds() && GEP->getPointerOperandType()->isPointerTy()) {
+                V = GEP->getPointerOperand();
+                continue;
+            }
+        }
+        break;
+    }
+    return V;
+}
+
+// If a pointer PHINode / SelectInst only produces interior pointers derived from
+// ONE common base object (ignoring cycle backedges and undef/poison) that dominates
+// V, return that common base so all derived PHIs collapse into the single base root.
+llvm::Value* unwrapSingleBasePhiOrSelect(llvm::Instruction* rootI, const llvm::DominatorTree* DT) {
+    if (!DT || !rootI || !rootI->getType()->isPointerTy()) return nullptr;
+    llvm::SmallVector<llvm::Value*, 8> work;
+    llvm::SmallPtrSet<const llvm::Value*, 8> seen;
+    seen.insert(rootI);
+    if (auto* PN = llvm::dyn_cast<llvm::PHINode>(rootI)) {
+        for (unsigned i = 0; i < PN->getNumIncomingValues(); i++) {
+            work.push_back(PN->getIncomingValue(i));
+        }
+    } else if (auto* Sel = llvm::dyn_cast<llvm::SelectInst>(rootI)) {
+        work.push_back(Sel->getTrueValue());
+        work.push_back(Sel->getFalseValue());
+    } else {
+        return nullptr;
+    }
+    llvm::Value* commonBase = nullptr;
+    while (!work.empty()) {
+        llvm::Value* cur = peelSimplePtr(work.pop_back_val());
+        if (!cur) return nullptr;
+        if (llvm::isa<llvm::UndefValue>(cur)) continue; // covers PoisonValue too
+        if (auto* PN = llvm::dyn_cast<llvm::PHINode>(cur)) {
+            if (!seen.insert(PN).second) continue; // cycle backedge
+            if (seen.size() > 8) return nullptr;
+            for (unsigned i = 0; i < PN->getNumIncomingValues(); i++) {
+                work.push_back(PN->getIncomingValue(i));
+            }
+            continue;
+        }
+        if (auto* Sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
+            if (!seen.insert(Sel).second) continue;
+            if (seen.size() > 8) return nullptr;
+            work.push_back(Sel->getTrueValue());
+            work.push_back(Sel->getFalseValue());
+            continue;
+        }
+        if (!commonBase) {
+            commonBase = cur;
+        } else if (commonBase != cur) {
+            return nullptr;
+        }
+    }
+    if (!commonBase || commonBase == rootI) return nullptr;
+    if (auto* baseI = llvm::dyn_cast<llvm::Instruction>(commonBase)) {
+        if (!DT->dominates(baseI, rootI)) return nullptr;
+    }
+    return commonBase;
+}
+
 // Unwrap zero-cost structural aliases (ExtractValue / InsertValue / BitCast /
-// AddrSpaceCast / Freeze) so composite aggregates reuse their leaf SSA pointers
-// with zero duplicate shadow slots.
-RootKey unwrapLeaf(llvm::Value* V, FieldPath path) {
+// AddrSpaceCast / Freeze / inbounds GEP / single-base PHI or Select) so composite
+// aggregates and interior pointers reuse their base SSA pointer with zero duplicate
+// shadow slots.
+RootKey unwrapLeaf(llvm::Value* V, FieldPath path, const llvm::DominatorTree* DT = nullptr) {
     for (int depth = 0; depth < 32 && V != nullptr; depth++) {
         if (path.empty()) {
             if (auto* BC = llvm::dyn_cast<llvm::BitCastInst>(V)) {
@@ -374,6 +453,18 @@ RootKey unwrapLeaf(llvm::Value* V, FieldPath path) {
             if (auto* FR = llvm::dyn_cast<llvm::FreezeInst>(V)) {
                 V = FR->getOperand(0);
                 continue;
+            }
+            if (auto* GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(V)) {
+                if (GEP->isInBounds() && GEP->getPointerOperandType()->isPointerTy()) {
+                    V = GEP->getPointerOperand();
+                    continue;
+                }
+            }
+            if (DT && (llvm::isa<llvm::PHINode>(V) || llvm::isa<llvm::SelectInst>(V))) {
+                if (llvm::Value* base = unwrapSingleBasePhiOrSelect(llvm::cast<llvm::Instruction>(V), DT)) {
+                    V = base;
+                    continue;
+                }
             }
         }
         if (auto* EV = llvm::dyn_cast<llvm::ExtractValueInst>(V)) {
@@ -975,12 +1066,16 @@ void lowerFunctionGCFrame(llvm::Function& F,
     }
 
     // 3. Collect candidate SSA RootVars (excluding non-GC origins & borrowed caller args).
+    std::unique_ptr<llvm::DominatorTree> DT;
+    if (!safepoints.empty()) {
+        DT = std::make_unique<llvm::DominatorTree>(F);
+    }
     std::vector<RootKey> roots;
     std::unordered_map<RootKey, uint32_t, RootKeyHash> rootMap;
     llvm::DenseMap<const llvm::Instruction*, llvm::SmallVector<uint32_t, 2>> defRoots;
 
     auto getOrAddRoot = [&](llvm::Value* V, const FieldPath& path) -> int32_t {
-        RootKey rk = unwrapLeaf(V, path);
+        RootKey rk = unwrapLeaf(V, path, DT.get());
         if (!rk.val || !llvm::isa<llvm::Instruction>(rk.val) || llvm::isa<llvm::LandingPadInst>(rk.val)) return -1;
         if (auto it = rootMap.find(rk); it != rootMap.end()) {
             return static_cast<int32_t>(it->second);
@@ -1627,9 +1722,10 @@ void lowerFunctionGCFrame(llvm::Function& F,
     bool useLazyPush = false;
     llvm::SmallPtrSet<const llvm::CallBase*, 16> activeSPSet;
     llvm::DenseMap<const llvm::CallBase*, std::pair<bool, bool>> lazyPushAtCB; // (mayPushed, mustPushed)
+    llvm::SmallPtrSet<const llvm::CallBase*, 16> lazyMayPushedCB;
     llvm::SmallVector<std::tuple<llvm::ReturnInst*, bool, bool>, 8> lazyRetInfo;
     llvm::SmallVector<llvm::CallInst*, 8> lazyTlsReuse;
-    if (lpads.empty() && K <= 6 && R <= 1) {
+    if (lpads.empty() && K <= 16 && R <= 1) {
         for (llvm::CallBase* CB : safepoints) {
             bool hasLive = (R > 0);
             if (!hasLive) {
@@ -1741,10 +1837,13 @@ void lowerFunctionGCFrame(llvm::Function& F,
                                 }
                                 curMay = true;
                                 curMust = true;
-                            } else if (curMust) {
-                                if (auto* CI = llvm::dyn_cast<llvm::CallInst>(CB)) {
-                                    if (auto* CF = CI->getCalledFunction(); CF && CF->getName() == "__llgo2_tls_ptr") {
-                                        lazyTlsReuse.push_back(CI);
+                            } else if (curMay) {
+                                lazyMayPushedCB.insert(CB);
+                                if (curMust) {
+                                    if (auto* CI = llvm::dyn_cast<llvm::CallInst>(CB)) {
+                                        if (auto* CF = CI->getCalledFunction(); CF && CF->getName() == "__llgo2_tls_ptr") {
+                                            lazyTlsReuse.push_back(CI);
+                                        }
                                     }
                                 }
                             }
@@ -1754,7 +1853,7 @@ void lowerFunctionGCFrame(llvm::Function& F,
                         lazyRetInfo.push_back({RI, curMay, curMust});
                     }
                 }
-                if (lazySites >= 1 && lazySites <= 10) {
+                if (lazySites >= 1 && lazySites <= 32) {
                     useLazyPush = true;
                 }
             }
@@ -1795,17 +1894,67 @@ void lowerFunctionGCFrame(llvm::Function& F,
         return coroTlsArg;
     };
 
+    // When useLazyPush is active and every active safepoint's live SSA roots
+    // strictly dominate that safepoint (true for almost all functions), sink
+    // both slot zeroing and root stores directly to the cold safepoint sites so
+    // fast paths execute ZERO gc.frame slot writes!
+    bool sinkLazyStores = false;
+    bool lazyNeedsSentinel = false;
+    if (useLazyPush && activeSPSet.size() <= 32 && DT) {
+        bool allDom = true;
+        for (llvm::CallBase* CB : safepoints) {
+            if (!activeSPSet.count(CB)) continue;
+            auto lit = liveAtSafepoint.find(CB);
+            if (lit == liveAtSafepoint.end()) continue;
+            for (int r = lit->second.find_first(); r >= 0; r = lit->second.find_next(r)) {
+                int32_t ai = rootToActive[static_cast<uint32_t>(r)];
+                if (ai < 0) continue;
+                const RootKey& rk = roots[static_cast<uint32_t>(r)];
+                if (auto* DefI = llvm::dyn_cast<llvm::Instruction>(rk.val)) {
+                    if (!DT->dominates(DefI, CB)) {
+                        allDom = false;
+                        break;
+                    }
+                }
+            }
+            if (!allDom) break;
+        }
+        if (allDom) {
+            sinkLazyStores = true;
+            for (const auto& kv : lazyPushAtCB) {
+                if (kv.second.first) { lazyNeedsSentinel = true; break; }
+            }
+            if (!lazyNeedsSentinel) {
+                for (const auto& [RI, mayP, mustP] : lazyRetInfo) {
+                    if (mayP && !mustP) { lazyNeedsSentinel = true; break; }
+                }
+            }
+        }
+    }
+    if (useLazyPush && K > 6 && !sinkLazyStores) {
+        useLazyPush = false;
+    }
+
     llvm::Value* gcSlotPtr = nullptr;
     llvm::AllocaInst* gcSlotAI = nullptr;
     if (useLazyPush) {
-        // Fast path entry: mark frame unpushed (prev = 1 sentinel) & zero K<=6 slots inline (1-3 cycles!).
         if (!coroTlsArg) {
             gcSlotAI = eb.CreateAlloca(ptrTy, nullptr, "gc.slot.ptr");
         }
-        llvm::Value* sentinel = llvm::ConstantExpr::getIntToPtr(llvm::ConstantInt::get(i64Ty, 1), ptrTy);
-        eb.CreateStore(sentinel, frameAI);
-        for (uint32_t c = 0; c < K; c++) {
-            eb.CreateStore(nullPtr, getSlotPtr(eb, c));
+        if (sinkLazyStores) {
+            // Fast path entry: zero gc.frame slot stores! Only write sentinel if
+            // some merge/return path needs to dynamically test whether frame was pushed.
+            if (lazyNeedsSentinel) {
+                llvm::Value* sentinel = llvm::ConstantExpr::getIntToPtr(llvm::ConstantInt::get(i64Ty, 1), ptrTy);
+                eb.CreateStore(sentinel, frameAI);
+            }
+        } else {
+            // Fast path entry: mark frame unpushed (prev = 1 sentinel) & zero K<=6 slots inline (1-3 cycles!).
+            llvm::Value* sentinel = llvm::ConstantExpr::getIntToPtr(llvm::ConstantInt::get(i64Ty, 1), ptrTy);
+            eb.CreateStore(sentinel, frameAI);
+            for (uint32_t c = 0; c < K; c++) {
+                eb.CreateStore(nullPtr, getSlotPtr(eb, c));
+            }
         }
     } else if (coroTlsArg) {
         gcSlotPtr = emitInlineCoroPush(eb, /*zeroSlots=*/true);
@@ -1860,39 +2009,75 @@ void lowerFunctionGCFrame(llvm::Function& F,
         st->setVolatile(true);
     }
 
-    // 10. Emit definition-site stores for every active SSA root!
-    for (uint32_t ai = 0; ai < numActive; ai++) {
-        const RootKey& rk = roots[activeList[ai]];
-        uint32_t c = color[ai];
-        auto* DefI = llvm::cast<llvm::Instruction>(rk.val);
-        llvm::IRBuilder<> sb(ctx);
-        if (auto* PN = llvm::dyn_cast<llvm::PHINode>(DefI)) {
-            sb.SetInsertPoint(&*PN->getParent()->getFirstInsertionPt());
-        } else if (auto* II = llvm::dyn_cast<llvm::InvokeInst>(DefI)) {
-            llvm::BasicBlock* SB = invokeStoreBB[II];
-            sb.SetInsertPoint(&*SB->getFirstInsertionPt());
-        } else {
-            sb.SetInsertPoint(DefI->getNextNode());
+    // 10-11. Emit SSA root stores (sunk to cold safepoints when sinkLazyStores is active,
+    //        otherwise at definition sites + zero-false-retention null stores).
+    if (sinkLazyStores) {
+        for (llvm::CallBase* CB : safepoints) {
+            if (activeSPSet.count(CB)) {
+                llvm::IRBuilder<> sb(CB);
+                if (auto dl = locFor(CB)) sb.SetCurrentDebugLocation(dl);
+                llvm::SmallVector<llvm::Value*, 16> slotVals(K, nullPtr);
+                if (auto lit = liveAtSafepoint.find(CB); lit != liveAtSafepoint.end()) {
+                    for (int r = lit->second.find_first(); r >= 0; r = lit->second.find_next(r)) {
+                        int32_t ai = rootToActive[static_cast<uint32_t>(r)];
+                        if (ai < 0) continue;
+                        const RootKey& rk = roots[static_cast<uint32_t>(r)];
+                        llvm::Value* ptrVal = rk.val;
+                        if (!rk.path.empty()) {
+                            ptrVal = sb.CreateExtractValue(ptrVal, rk.path);
+                        }
+                        if (ptrVal->getType()->isPointerTy()) {
+                            slotVals[color[static_cast<uint32_t>(ai)]] = ptrVal;
+                        }
+                    }
+                }
+                for (uint32_t c = 0; c < K; c++) {
+                    sb.CreateStore(slotVals[c], getSlotPtr(sb, c));
+                }
+            } else if (K > 0 && lazyMayPushedCB.count(CB)) {
+                // Frame may already be pushed from an earlier active safepoint, and no
+                // SSA roots are live here: clear all K slots to prevent false retention.
+                llvm::IRBuilder<> nb(CB);
+                if (auto dl = locFor(CB)) nb.SetCurrentDebugLocation(dl);
+                for (uint32_t c = 0; c < K; c++) {
+                    nb.CreateStore(nullPtr, getSlotPtr(nb, c));
+                }
+            }
         }
-        if (auto dl = locFor(DefI)) sb.SetCurrentDebugLocation(dl);
+    } else {
+        for (uint32_t ai = 0; ai < numActive; ai++) {
+            const RootKey& rk = roots[activeList[ai]];
+            uint32_t c = color[ai];
+            auto* DefI = llvm::cast<llvm::Instruction>(rk.val);
+            llvm::IRBuilder<> sb(ctx);
+            if (auto* PN = llvm::dyn_cast<llvm::PHINode>(DefI)) {
+                sb.SetInsertPoint(&*PN->getParent()->getFirstInsertionPt());
+            } else if (auto* II = llvm::dyn_cast<llvm::InvokeInst>(DefI)) {
+                llvm::BasicBlock* SB = invokeStoreBB[II];
+                sb.SetInsertPoint(&*SB->getFirstInsertionPt());
+            } else {
+                sb.SetInsertPoint(DefI->getNextNode());
+            }
+            if (auto dl = locFor(DefI)) sb.SetCurrentDebugLocation(dl);
 
-        llvm::Value* ptrVal = DefI;
-        if (!rk.path.empty()) {
-            ptrVal = sb.CreateExtractValue(DefI, rk.path);
+            llvm::Value* ptrVal = DefI;
+            if (!rk.path.empty()) {
+                ptrVal = sb.CreateExtractValue(DefI, rk.path);
+            }
+            if (ptrVal->getType()->isPointerTy()) {
+                sb.CreateStore(ptrVal, getSlotPtr(sb, c));
+            }
         }
-        if (ptrVal->getType()->isPointerTy()) {
-            sb.CreateStore(ptrVal, getSlotPtr(sb, c));
-        }
-    }
 
-    // 11. Emit zero-false-retention null stores before safepoints where a dirty slot died.
-    for (llvm::CallBase* CB : safepoints) {
-        auto it = nullSlotsBefore.find(CB);
-        if (it == nullSlotsBefore.end()) continue;
-        llvm::IRBuilder<> nb(CB);
-        if (auto dl = locFor(CB)) nb.SetCurrentDebugLocation(dl);
-        for (int c = it->second.find_first(); c >= 0; c = it->second.find_next(c)) {
-            nb.CreateStore(nullPtr, getSlotPtr(nb, static_cast<uint32_t>(c)));
+        // 11. Emit zero-false-retention null stores before safepoints where a dirty slot died.
+        for (llvm::CallBase* CB : safepoints) {
+            auto it = nullSlotsBefore.find(CB);
+            if (it == nullSlotsBefore.end()) continue;
+            llvm::IRBuilder<> nb(CB);
+            if (auto dl = locFor(CB)) nb.SetCurrentDebugLocation(dl);
+            for (int c = it->second.find_first(); c >= 0; c = it->second.find_next(c)) {
+                nb.CreateStore(nullPtr, getSlotPtr(nb, static_cast<uint32_t>(c)));
+            }
         }
     }
 

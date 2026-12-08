@@ -391,10 +391,16 @@ func mapdelete_faststr(t *abi.MapType, m *legacyMap, ky string) {
 }
 
 func llgo2MapIterInit(t *abi.MapType, m *legacyMap) *legacyMapIter {
+	if m == nil || m.used == 0 {
+		return nil
+	}
 	return &legacyMapIter{m: m, idx: 0}
 }
 
 func llgo2MapIterInitInPlace(t *abi.MapType, m *legacyMap, buf unsafe.Pointer) *legacyMapIter {
+	if m == nil || m.used == 0 {
+		return nil
+	}
 	if buf != nil && unsafe.Sizeof(legacyMapIter{}) <= 192 {
 		it := (*legacyMapIter)(buf)
 		*it = legacyMapIter{m: m, idx: 0}

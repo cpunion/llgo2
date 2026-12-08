@@ -14,6 +14,8 @@ import (
 func isLinkOnceODRSym(name string) bool {
 	base := name
 	switch {
+	case strings.HasSuffix(base, "$rescoro"):
+		base = base[:len(base)-8]
 	case strings.HasSuffix(base, "$coro"):
 		base = base[:len(base)-5]
 	case strings.HasSuffix(base, "$resume"):
@@ -132,6 +134,7 @@ func shardBackendUnit(unit *backend.Unit) []*backend.Unit {
 	for i, g := range unit.Globals {
 		g.IsExternal = true
 		g.InitBytes = nil
+		g.InitRelocs = nil
 		extGlobals[i] = g
 	}
 

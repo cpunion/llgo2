@@ -44,7 +44,8 @@ static void llgo2_clean_sym_copy(const char* src, char* dst, size_t cap) {
         return;
     }
     size_t n = strlen(src);
-    if (n > 6 && strcmp(src + n - 6, "$thunk") == 0) n -= 6;
+    if (n > 8 && strcmp(src + n - 8, "$rescoro") == 0) n -= 8;
+    else if (n > 6 && strcmp(src + n - 6, "$thunk") == 0) n -= 6;
     else if (n > 7 && strcmp(src + n - 7, "$resume") == 0) n -= 7;
     else if (n > 5 && strcmp(src + n - 5, "$coro") == 0) n -= 5;
     if (n >= cap) n = cap - 1;
@@ -93,40 +94,43 @@ static void llgo2_panic_print_value(void* vtable, void* data) {
         fprintf(stderr, "panic: %.*s\n", (int)s->len, s->data ? s->data : "");
         return;
     }
+    int64_t m_name_len = 0;
+    const char* m_name = llgo2_rtype_meta_name(meta, &m_name_len);
     // Check if type has Error()(string) method (e.g. runtime.errorAddressString / custom error)
-    if (meta && meta->methods && meta->num_methods > 0 && data) {
-        if (meta->name && meta->name_len == 26 && memcmp(meta->name, "runtime.errorAddressString", 26) == 0) {
+    llgo2_ensure_rtti_materialized();
+    if (meta && meta->methods && meta->num_methods != 0 && data) {
+        if (m_name && m_name_len == 26 && memcmp(m_name, "runtime.errorAddressString", 26) == 0) {
             llgo2_string* s = (llgo2_string*)data;
             fprintf(stderr, "panic: %.*s\n", (int)s->len, s->data ? s->data : "");
             return;
         }
     }
-    if (meta && meta->name && meta->name_len > 0) {
+    if (m_name && m_name_len > 0) {
         if (k == 2 && data) { // int
-            fprintf(stderr, "panic: %.*s(%lld)\n", (int)meta->name_len, meta->name, (long long)*(const int64_t*)data);
+            fprintf(stderr, "panic: %.*s(%lld)\n", (int)m_name_len, m_name, (long long)*(const int64_t*)data);
             return;
         }
         if (k == 3 && data) { // int8
-            fprintf(stderr, "panic: %.*s(%d)\n", (int)meta->name_len, meta->name, (int)*(const int8_t*)data);
+            fprintf(stderr, "panic: %.*s(%d)\n", (int)m_name_len, m_name, (int)*(const int8_t*)data);
             return;
         }
         if (k == 4 && data) { // int16
-            fprintf(stderr, "panic: %.*s(%d)\n", (int)meta->name_len, meta->name, (int)*(const int16_t*)data);
+            fprintf(stderr, "panic: %.*s(%d)\n", (int)m_name_len, m_name, (int)*(const int16_t*)data);
             return;
         }
         if (k == 5 && data) { // int32
-            fprintf(stderr, "panic: %.*s(%d)\n", (int)meta->name_len, meta->name, (int)*(const int32_t*)data);
+            fprintf(stderr, "panic: %.*s(%d)\n", (int)m_name_len, m_name, (int)*(const int32_t*)data);
             return;
         }
         if (k == 6 && data) { // int64
-            fprintf(stderr, "panic: %.*s(%lld)\n", (int)meta->name_len, meta->name, (long long)*(const int64_t*)data);
+            fprintf(stderr, "panic: %.*s(%lld)\n", (int)m_name_len, m_name, (long long)*(const int64_t*)data);
             return;
         }
         if (k == 9 && data) { // uint16
-            fprintf(stderr, "panic: %.*s(%u)\n", (int)meta->name_len, meta->name, (unsigned)*(const uint16_t*)data);
+            fprintf(stderr, "panic: %.*s(%u)\n", (int)m_name_len, m_name, (unsigned)*(const uint16_t*)data);
             return;
         }
-        fprintf(stderr, "panic: (%.*s)\n", (int)meta->name_len, meta->name);
+        fprintf(stderr, "panic: (%.*s)\n", (int)m_name_len, m_name);
         return;
     }
     fprintf(stderr, "panic: uncaught runtime panic\n");
@@ -582,7 +586,10 @@ static bool llgo2_is_transparent_wrapper_pc(void* pc) {
     // Normalize coroutine-lowered wrapper symbols (e.g. reflect.callReflect$coro/$resume)
     // so transparent reflection/runtime wrappers remain transparent when coroutine-lowered.
     size_t n = strlen(name);
-    if (n > 7 && strcmp(name + n - 7, "$resume") == 0) {
+    if (n > 8 && strcmp(name + n - 8, "$rescoro") == 0) {
+        name[n - 8] = '\0';
+        n -= 8;
+    } else if (n > 7 && strcmp(name + n - 7, "$resume") == 0) {
         name[n - 7] = '\0';
         n -= 7;
     } else if (n > 5 && strcmp(name + n - 5, "$coro") == 0) {
@@ -632,6 +639,10 @@ static bool llgo2_is_coro_sync_trampoline(void* child_ret_pc, void* parent_ret_p
     }
     if (cn > 5 && strcmp(cname + cn - 5, "$coro") == 0 && pn > 7 && strcmp(pname + pn - 7, "$resume") == 0 &&
         cn - 5 == pn - 7 && memcmp(cname, pname, cn - 5) == 0) {
+        return true;
+    }
+    if (cn > 8 && strcmp(cname + cn - 8, "$rescoro") == 0 && pn > 7 && strcmp(pname + pn - 7, "$resume") == 0 &&
+        cn - 8 == pn - 7 && memcmp(cname, pname, cn - 8) == 0) {
         return true;
     }
     return false;
@@ -1081,16 +1092,23 @@ void __llgo2_panic_type_assert(const char* iface_name, const void* actual_rt_raw
         panic_throw_c_runtime_error(buf);
     }
     const llgo2_rtype_meta* meta = rtype_get_meta(rt);
-    const char* aname = (meta && meta->name && meta->name_len > 0) ? meta->name : "unknown";
+    int64_t aname_len = 0;
+    const char* aname_raw = llgo2_rtype_meta_name(meta, &aname_len);
+    const char* aname = (aname_raw && aname_len > 0) ? aname_raw : "unknown";
     if (num_req > 0 && req_names && req_lens) {
+        llgo2_ensure_rtti_materialized();
         const char* missing = NULL;
         int64_t missing_len = 0;
         for (int64_t i = 0; i < num_req; i++) {
             bool found = false;
             if (meta) {
-                for (int64_t j = 0; j < meta->num_methods; j++) {
-                    if (meta->methods[j].name_len == req_lens[i] &&
-                        memcmp(meta->methods[j].name, req_names[i], (size_t)req_lens[i]) == 0) {
+                int64_t nm = llgo2_rmethod_count(meta->num_methods);
+                for (int64_t j = 0; j < nm; j++) {
+                    const char* rm_name = NULL;
+                    int64_t rm_len = 0;
+                    llgo2_rmethod_get(meta->methods, meta->num_methods, j, &rm_name, &rm_len, NULL, NULL);
+                    if (rm_len == req_lens[i] && rm_name &&
+                        memcmp(rm_name, req_names[i], (size_t)req_lens[i]) == 0) {
                         found = true;
                         break;
                     }

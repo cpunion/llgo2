@@ -110,6 +110,12 @@ func Encode(p *Package) ([]byte, error) {
 		if len(g.InitBytes) > 0 {
 			sec1.Write(g.InitBytes)
 		}
+		writeUvarint(&sec1, uint64(len(g.InitRelocs)))
+		for _, rel := range g.InitRelocs {
+			writeUvarint(&sec1, uint64(rel.Offset))
+			writeUvarint(&sec1, uint64(rel.TargetSym))
+			writeUvarint(&sec1, uint64(rel.TargetStr))
+		}
 	}
 	writeUvarint(&sec1, uint64(len(p.Externals)))
 	for _, ex := range p.Externals {
@@ -336,6 +342,17 @@ func Open(data []byte) (*Reader, error) {
 				g.InitBytes = make([]byte, initLen)
 				for j := 0; j < initLen; j++ {
 					g.InitBytes[j] = r1.readByte()
+				}
+			}
+			nRelocs := int(r1.readUvarint())
+			if nRelocs > 0 {
+				g.InitRelocs = make([]GlobalReloc, nRelocs)
+				for j := 0; j < nRelocs; j++ {
+					g.InitRelocs[j] = GlobalReloc{
+						Offset:    uint32(r1.readUvarint()),
+						TargetSym: StrID(r1.readUvarint()),
+						TargetStr: StrID(r1.readUvarint()),
+					}
 				}
 			}
 			pkg.Globals[i] = g

@@ -362,8 +362,20 @@ static llgo2_os_cond_t  g_sysmon_cv = LLGO2_OS_COND_INIT;
 LLGO2_RT_EXT void llgo2_gmp_sysmon_retake(llgo2_m_state* m);
 LLGO2_RT_EXT void llgo2_gmp_sysmon_kick_idle(void);
 
+static void* sysmon_pthread_entry(void* arg);
+
+static void llgo2_sysmon_ensure_started(void) {
+    if (__builtin_expect(atomic_load_explicit(&g_bg_sysmon_started, memory_order_acquire), 1)) {
+        return;
+    }
+    if (!atomic_exchange_explicit(&g_bg_sysmon_started, true, memory_order_acq_rel)) {
+        (void)llgo2_os_thread_spawn(sysmon_pthread_entry, NULL, 0);
+    }
+}
+
 void __llgo2_sched_ensure_bg(void) {
     llgo2_gmp_init_ext();
+    llgo2_sysmon_ensure_started();
 }
 
 static void* sysmon_pthread_entry(void* arg) {
@@ -422,6 +434,7 @@ static void* sysmon_pthread_entry(void* arg) {
     return NULL;
 }
 #else
+static inline void llgo2_sysmon_ensure_started(void) {}
 void __llgo2_sched_ensure_bg(void) {}
 #endif
 
@@ -716,6 +729,24 @@ static inline uint64_t p_xorshift64(llgo2_p* p) {
     return x;
 }
 
+static llgo2_p g_ps_storage[LLGO2_MAX_P];
+
+static inline llgo2_p* p_try_acquire_slot(int32_t idx) {
+    llgo2_p* p = &g_ps_storage[idx];
+    uint32_t exp = LLGO2_P_IDLE;
+    if (atomic_compare_exchange_strong_explicit(
+            &p->status, &exp, LLGO2_P_RUNNING, memory_order_acq_rel, memory_order_relaxed)) {
+        if (__builtin_expect(p->rng_state == 0ULL, 0)) {
+            p->id = idx;
+            p->rng_state = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)(idx + 1) * 0xbf58476d1ce4e5b9ULL);
+        }
+        atomic_fetch_sub_explicit(&g_idle_p_count, 1, memory_order_relaxed);
+        atomic_fetch_or_explicit(&g_active_p_mask, 1ULL << (uint32_t)idx, memory_order_release);
+        return p;
+    }
+    return NULL;
+}
+
 static llgo2_p* p_acquire_idle(llgo2_p* prefer) {
     int32_t np = (int32_t)(g_gomaxprocs > 1 ? g_gomaxprocs : 1);
     if (np > LLGO2_MAX_P) np = LLGO2_MAX_P;
@@ -723,13 +754,8 @@ static llgo2_p* p_acquire_idle(llgo2_p* prefer) {
     //    from a blocking syscall/netpoll) so work resumes immediately in L1 with
     //    zero stealing and never strands on an idle P.
     if (prefer && prefer->id < np && p_has_work(prefer)) {
-        uint32_t exp = LLGO2_P_IDLE;
-        if (atomic_compare_exchange_strong_explicit(
-                &prefer->status, &exp, LLGO2_P_RUNNING, memory_order_acq_rel, memory_order_relaxed)) {
-            atomic_fetch_sub_explicit(&g_idle_p_count, 1, memory_order_relaxed);
-            atomic_fetch_or_explicit(&g_active_p_mask, 1ULL << (uint32_t)prefer->id, memory_order_release);
-            return prefer;
-        }
+        llgo2_p* got = p_try_acquire_slot(prefer->id);
+        if (got) return got;
     }
     uint64_t wm = atomic_load_explicit(&g_active_p_mask, memory_order_acquire);
     while (wm != 0ULL) {
@@ -738,33 +764,18 @@ static llgo2_p* p_acquire_idle(llgo2_p* prefer) {
         if (i >= np) break;
         llgo2_p* cand = &g_ps[i];
         if (atomic_load_explicit(&cand->status, memory_order_acquire) == LLGO2_P_IDLE && p_has_work(cand)) {
-            uint32_t exp = LLGO2_P_IDLE;
-            if (atomic_compare_exchange_strong_explicit(
-                    &cand->status, &exp, LLGO2_P_RUNNING, memory_order_acq_rel, memory_order_relaxed)) {
-                atomic_fetch_sub_explicit(&g_idle_p_count, 1, memory_order_relaxed);
-                atomic_fetch_or_explicit(&g_active_p_mask, 1ULL << (uint32_t)i, memory_order_release);
-                return cand;
-            }
+            llgo2_p* got = p_try_acquire_slot(i);
+            if (got) return got;
         }
     }
     // 2. Otherwise prefer our previous P for cache affinity, then any idle P.
     if (prefer && prefer->id < np) {
-        uint32_t exp = LLGO2_P_IDLE;
-        if (atomic_compare_exchange_strong_explicit(
-                &prefer->status, &exp, LLGO2_P_RUNNING, memory_order_acq_rel, memory_order_relaxed)) {
-            atomic_fetch_sub_explicit(&g_idle_p_count, 1, memory_order_relaxed);
-            atomic_fetch_or_explicit(&g_active_p_mask, 1ULL << (uint32_t)prefer->id, memory_order_release);
-            return prefer;
-        }
+        llgo2_p* got = p_try_acquire_slot(prefer->id);
+        if (got) return got;
     }
     for (int32_t i = 0; i < np; i++) {
-        uint32_t exp = LLGO2_P_IDLE;
-        if (atomic_compare_exchange_strong_explicit(
-                &g_ps[i].status, &exp, LLGO2_P_RUNNING, memory_order_acq_rel, memory_order_relaxed)) {
-            atomic_fetch_sub_explicit(&g_idle_p_count, 1, memory_order_relaxed);
-            atomic_fetch_or_explicit(&g_active_p_mask, 1ULL << (uint32_t)i, memory_order_release);
-            return &g_ps[i];
-        }
+        llgo2_p* got = p_try_acquire_slot(i);
+        if (got) return got;
     }
     return NULL;
 }
@@ -803,6 +814,7 @@ static _Atomic int32_t g_gmp_spawning_ms = 0;
 static _Atomic int32_t g_syscall_p_count = 0;
 
 static void gmp_spawn_worker_m(void) {
+    llgo2_sysmon_ensure_started();
     // Cap worker Ms to GOMAXPROCS + detached/syscall Ms AND in-flight spawns <= idle Ps.
     int32_t np = (int32_t)(g_gomaxprocs > 1 ? g_gomaxprocs : 1);
     if (np > LLGO2_MAX_P) np = LLGO2_MAX_P;
@@ -859,15 +871,12 @@ static void llgo2_gmp_init_once(void) {
     llgo2_fast_lock(&g_sched_mu);
     if (atomic_load_explicit(&g_gmp_active, memory_order_acquire) == 0u) {
         if (!g_ps) {
-            llgo2_p* ps = (llgo2_p*)calloc(LLGO2_MAX_P, sizeof(llgo2_p));
-            for (int32_t i = 0; i < LLGO2_MAX_P; i++) {
-                ps[i].id = i;
-                ps[i].rng_state = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)(i + 1) * 0xbf58476d1ce4e5b9ULL);
-                atomic_store_explicit(&ps[i].status, LLGO2_P_IDLE, memory_order_relaxed);
-                atomic_store_explicit(&ps[i].runq_head, 0u, memory_order_relaxed);
-                atomic_store_explicit(&ps[i].runq_tail, 0u, memory_order_relaxed);
-                atomic_store_explicit(&ps[i].runnext, (llgo2_coro*)NULL, memory_order_relaxed);
-            }
+            llgo2_p* ps = g_ps_storage;
+            // Only initialize ps[0] upfront; ps[1..N-1] stay demand-zeroed in BSS and are
+            // initialized lazily on first acquisition in p_try_acquire_slot -> 0 calloc/page-faults
+            // for short-lived CLI processes.
+            ps[0].id = 0;
+            ps[0].rng_state = 0x9e3779b97f4a7c15ULL ^ 0xbf58476d1ce4e5b9ULL;
             atomic_store_explicit(&ps[0].status, LLGO2_P_RUNNING, memory_order_relaxed);
             g_ps = ps;
             atomic_store_explicit(&__llgo2_m0_state.cur_p, &ps[0], memory_order_release);
@@ -876,9 +885,6 @@ static void llgo2_gmp_init_once(void) {
         }
         g_multi_core = true;
         atomic_store_explicit(&g_gmp_active, 1u, memory_order_release);
-        if (!atomic_exchange_explicit(&g_bg_sysmon_started, true, memory_order_acq_rel)) {
-            (void)llgo2_os_thread_spawn(sysmon_pthread_entry, NULL, 0);
-        }
     }
     llgo2_fast_unlock(&g_sched_mu);
 }
@@ -1454,6 +1460,7 @@ void __llgo2_g_spawn(void* entry_fn, void* arg_ptr) {
         gmp_global_push(c);
     }
     if (!is_main) {
+        llgo2_sysmon_ensure_started();
         gmp_wakep();
     }
 }
@@ -1463,6 +1470,7 @@ void __llgo2_run_init_susp(void) {
         return;
     }
     llgo2_gmp_init_once();
+    llgo2_sysmon_ensure_started();
     llgo2_coro* c = &g_main_coro;
     c->frame = (void*)__llgo2_tls.susp_frame;
     __llgo2_tls.susp_frame = NULL;

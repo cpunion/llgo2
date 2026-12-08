@@ -966,6 +966,7 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
     }
     case OpClear: {
         auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+        auto* i8Ty = llvm::Type::getInt8Ty(sess->ctx);
         uint32_t aid0 = arg_of(wv, 0);
         llvm::Value* x = llvals[aid0];
         if (wv.aux_sym == "map") {
@@ -976,8 +977,101 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
             llvm::Value* len = ul.coerceValue(builder, builder.CreateExtractValue(x, {1}), i64Ty, false);
             llvm::Value* zero64 = llvm::ConstantInt::get(i64Ty, 0);
             llvm::Value* posLen = builder.CreateSelect(builder.CreateICmpSGT(len, zero64), len, zero64);
-            llvm::Value* nBytes = builder.CreateMul(posLen, llvm::ConstantInt::get(i64Ty, wv.aux_int > 0 ? wv.aux_int : 1));
-            builder.CreateMemSet(ptr, llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0), nBytes, llvm::MaybeAlign(1));
+            int64_t elemSz = wv.aux_int > 0 ? wv.aux_int : 1;
+            llvm::Value* nBytes = builder.CreateMul(posLen, llvm::ConstantInt::get(i64Ty, elemSz));
+            uint32_t sliceTid = wf.values[aid0].type;
+            uint32_t clearElemTid = (sliceTid < ul.types.size()) ? ul.types[sliceTid].elem : 0;
+            bool clearHasPtr = (clearElemTid > 0 && clearElemTid < ul.types.size() && ul.types[clearElemTid].ptr_data > 0);
+            if (clearHasPtr && !ul.is_wasm && !ul.is_embedded) {
+                emit_wb_memset_zero(fctx, ptr, nBytes);
+            } else if (!clearHasPtr && fctx.opts && fctx.opts->opt_level >= 2 &&
+                       !ul.is_wasm && !ul.is_embedded &&
+                       elemSz >= 8 && (elemSz % 8) == 0) {
+                // Branchless overlapping head/tail inline zeroing for small word-multiple
+                // pointer-free slices (<= 128 B) — avoids bzero DYLD stub calls and
+                // caller-saved register spills on hot frame clears (e.g. Wasm stack slots).
+                auto* i128Ty = llvm::Type::getIntNTy(sess->ctx, 128);
+                llvm::Value* z64 = llvm::ConstantInt::get(i64Ty, 0);
+                llvm::Value* z128 = llvm::ConstantInt::get(i128Ty, 0);
+                uint64_t elemAlign = 1;
+                if (clearElemTid > 0 && clearElemTid < ul.types.size() && ul.types[clearElemTid].align > 0) {
+                    elemAlign = ul.types[clearElemTid].align;
+                }
+                llvm::Align stAlign8(elemAlign >= 8 ? 8 : elemAlign);
+                llvm::Align stAlign16(elemAlign >= 16 ? 16 : (elemAlign >= 8 ? 8 : elemAlign));
+                llvm::MDBuilder mdb(sess->ctx);
+                auto* hotSmall = mdb.createBranchWeights(2000, 1);
+
+                auto* nonEmptyBB = llvm::BasicBlock::Create(sess->ctx, "clr.ne", llfn);
+                auto* le32BB = llvm::BasicBlock::Create(sess->ctx, "clr.le32", llfn);
+                auto* gt32BB = llvm::BasicBlock::Create(sess->ctx, "clr.gt32", llfn);
+                auto* le64BB = llvm::BasicBlock::Create(sess->ctx, "clr.le64", llfn);
+                auto* gt64BB = llvm::BasicBlock::Create(sess->ctx, "clr.gt64", llfn);
+                auto* le128BB = llvm::BasicBlock::Create(sess->ctx, "clr.le128", llfn);
+                auto* slowBB = llvm::BasicBlock::Create(sess->ctx, "clr.slow", llfn);
+                auto* doneBB = llvm::BasicBlock::Create(sess->ctx, "clr.done", llfn);
+
+                builder.CreateCondBr(builder.CreateICmpNE(nBytes, z64), nonEmptyBB, doneBB);
+
+                builder.SetInsertPoint(nonEmptyBB);
+                auto emitZ16 = [&](llvm::Value* base, llvm::Value* off) {
+                    auto* p = builder.CreateInBoundsGEP(i8Ty, base, off);
+                    auto* s = builder.CreateStore(z128, p);
+                    s->setAlignment(stAlign16);
+                };
+                if ((elemSz % 16) != 0) {
+                    auto* le16BB = llvm::BasicBlock::Create(sess->ctx, "clr.le16", llfn);
+                    auto* gt16BB = llvm::BasicBlock::Create(sess->ctx, "clr.gt16", llfn);
+                    builder.CreateCondBr(builder.CreateICmpULE(nBytes, llvm::ConstantInt::get(i64Ty, 16)), le16BB, gt16BB);
+                    builder.SetInsertPoint(le16BB);
+                    auto* s0 = builder.CreateStore(z64, ptr);
+                    s0->setAlignment(stAlign8);
+                    auto* pTail = builder.CreateInBoundsGEP(i8Ty, ptr, builder.CreateSub(nBytes, llvm::ConstantInt::get(i64Ty, 8)));
+                    auto* s1 = builder.CreateStore(z64, pTail);
+                    s1->setAlignment(stAlign8);
+                    builder.CreateBr(doneBB);
+                    builder.SetInsertPoint(gt16BB);
+                }
+                builder.CreateCondBr(builder.CreateICmpULE(nBytes, llvm::ConstantInt::get(i64Ty, 32)), le32BB, gt32BB);
+
+                builder.SetInsertPoint(le32BB);
+                emitZ16(ptr, z64);
+                emitZ16(ptr, builder.CreateSub(nBytes, llvm::ConstantInt::get(i64Ty, 16)));
+                builder.CreateBr(doneBB);
+
+                builder.SetInsertPoint(gt32BB);
+                builder.CreateCondBr(builder.CreateICmpULE(nBytes, llvm::ConstantInt::get(i64Ty, 64)), le64BB, gt64BB);
+
+                builder.SetInsertPoint(le64BB);
+                emitZ16(ptr, z64);
+                emitZ16(ptr, llvm::ConstantInt::get(i64Ty, 16));
+                emitZ16(ptr, builder.CreateSub(nBytes, llvm::ConstantInt::get(i64Ty, 32)));
+                emitZ16(ptr, builder.CreateSub(nBytes, llvm::ConstantInt::get(i64Ty, 16)));
+                builder.CreateBr(doneBB);
+
+                builder.SetInsertPoint(gt64BB);
+                builder.CreateCondBr(builder.CreateICmpULE(nBytes, llvm::ConstantInt::get(i64Ty, 128)), le128BB, slowBB, hotSmall);
+
+                builder.SetInsertPoint(le128BB);
+                emitZ16(ptr, z64);
+                emitZ16(ptr, llvm::ConstantInt::get(i64Ty, 16));
+                emitZ16(ptr, llvm::ConstantInt::get(i64Ty, 32));
+                emitZ16(ptr, llvm::ConstantInt::get(i64Ty, 48));
+                emitZ16(ptr, builder.CreateSub(nBytes, llvm::ConstantInt::get(i64Ty, 64)));
+                emitZ16(ptr, builder.CreateSub(nBytes, llvm::ConstantInt::get(i64Ty, 48)));
+                emitZ16(ptr, builder.CreateSub(nBytes, llvm::ConstantInt::get(i64Ty, 32)));
+                emitZ16(ptr, builder.CreateSub(nBytes, llvm::ConstantInt::get(i64Ty, 16)));
+                builder.CreateBr(doneBB);
+
+                builder.SetInsertPoint(slowBB);
+                builder.CreateMemSet(ptr, llvm::ConstantInt::get(i8Ty, 0), nBytes, llvm::MaybeAlign(elemAlign));
+                builder.CreateBr(doneBB);
+
+                builder.SetInsertPoint(doneBB);
+                exitBBs[bi] = doneBB;
+            } else {
+                builder.CreateMemSet(ptr, llvm::ConstantInt::get(i8Ty, 0), nBytes, llvm::MaybeAlign(1));
+            }
         }
         break;
     }

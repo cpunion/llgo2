@@ -195,13 +195,61 @@ typedef struct {
 } llgo2_rmethod;
 
 typedef struct {
+    int32_t name_off;
+    int32_t name_len;
+    int32_t fn_off;
+    int32_t tfn_off;
+} llgo2_rmethod_rel;
+
+static inline void* llgo2_rel_ptr(const void* base, int32_t off) {
+    return off == 0 ? NULL : (void*)((const char*)base + (intptr_t)off);
+}
+
+static inline int64_t llgo2_rmethod_count(int64_t num_methods) {
+    return num_methods < 0 ? -num_methods : num_methods;
+}
+
+static inline void llgo2_rmethod_get(const void* methods, int64_t num_methods, int64_t j,
+                                     const char** out_name, int64_t* out_len,
+                                     void** out_fn, void** out_tfn) {
+    if (num_methods < 0) {
+        const llgo2_rmethod_rel* rm = &((const llgo2_rmethod_rel*)methods)[j];
+        if (out_name) *out_name = (const char*)llgo2_rel_ptr(methods, rm->name_off);
+        if (out_len)  *out_len  = (int64_t)rm->name_len;
+        if (out_fn)   *out_fn   = llgo2_rel_ptr(methods, rm->fn_off);
+        if (out_tfn)  *out_tfn  = llgo2_rel_ptr(methods, rm->tfn_off);
+    } else {
+        const llgo2_rmethod* rm = &((const llgo2_rmethod*)methods)[j];
+        if (out_name) *out_name = rm->name;
+        if (out_len)  *out_len  = rm->name_len;
+        if (out_fn)   *out_fn   = rm->fn;
+        if (out_tfn)  *out_tfn  = rm->tfn;
+    }
+}
+
+typedef struct {
     uint64_t             magic;
     int64_t              hash;
-    const char*          name;
-    int64_t              name_len;
+    const char*          name;        // if name_len < 0: low 32 bits hold int32_t offset relative to &meta
+    int64_t              name_len;    // <0 => relative name offset, len = -name_len
     const llgo2_rmethod* methods;
-    int64_t              num_methods;
+    int64_t              num_methods; // <0 => methods points to (-num_methods) llgo2_rmethod_rel
 } llgo2_rtype_meta;
+
+static inline const char* llgo2_rtype_meta_name(const llgo2_rtype_meta* m, int64_t* out_len) {
+    if (!m) {
+        if (out_len) *out_len = 0;
+        return NULL;
+    }
+    if (m->name_len < 0) {
+        int32_t off = 0;
+        memcpy(&off, &m->name, sizeof(off));
+        if (out_len) *out_len = -m->name_len;
+        return (const char*)llgo2_rel_ptr(m, off);
+    }
+    if (out_len) *out_len = m->name_len;
+    return m->name;
+}
 
 typedef struct llgo2_rtype {
     int64_t  size;        // 0:  abi.Type.Size_
@@ -899,6 +947,11 @@ LLGO2_RT_EXT _Atomic int32_t  g_m_states_hi;
 LLGO2_RT_EXT _Atomic uint32_t g_m_states_spin;
 LLGO2_RT_EXT _Atomic uint64_t g_llgo2_total_mallocs;
 LLGO2_RT_EXT _Atomic uint64_t g_llgo2_total_alloc_bytes;
+#if defined(__clang__) || defined(__GNUC__)
+#define LLGO2_NOINLINE __attribute__((noinline))
+#else
+#define LLGO2_NOINLINE
+#endif
 #ifdef __clang__
 #define LLGO2_COLD_SIZE __attribute__((cold, minsize))
 #else
@@ -1155,6 +1208,7 @@ void  __llgo2_netpoll_wait_canceled(void* ctx, int32_t mode);
 void  __llgo2_netpoll_wake_deadline(void* ctx, int32_t mode);
 intptr_t __llgo2_netpoll_wait(void* ctx, int32_t mode);
 void  __llgo2_rt_exit_main(void);
+void  __llgo2_exit_fast(int32_t code);
 void  __llgo2_chan_send_blocking(void* chp, void* val_ptr);
 void  __llgo2_chan_recv_blocking(void* chp, void* out_val_ptr, bool* out_ok_ptr);
 int64_t __llgo2_selectgo(llgo2_select_case* cases, int64_t ncases, bool has_default);
@@ -1240,6 +1294,13 @@ void  __llgo2_coro_pool_unlock(void);
 int64_t __llgo2_pc_file_line(uintptr_t pc, char* file_out, int64_t file_cap, int64_t* line_out, uintptr_t* entry_out);
 int32_t __llgo2_reflect_add_off(void* ptr);
 void* __llgo2_reflect_resolve_off(void* base, int32_t off);
+void  __llgo2_rtti_materialize(void);
+LLGO2_RT_EXT _Atomic uint8_t g_rtti_lazy_dirty;
+static inline void llgo2_ensure_rtti_materialized(void) {
+    if (__builtin_expect(atomic_load_explicit(&g_rtti_lazy_dirty, memory_order_acquire) != 0u, 0)) {
+        __llgo2_rtti_materialize();
+    }
+}
 
 #ifdef LLGO2_RT_SINGLE_TU
 LLGO2_RT_EXT int32_t llgo2_sjlj_run_coro_step(llgo2_coro* c, bool is_entry);

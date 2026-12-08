@@ -421,6 +421,12 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
 
     // Pre-decode all vtables so every concrete type's runtime method table is known
     // before buildRType constructs canonical LinkOnceODR descriptors (even recursively).
+    struct BakedMethodEntry { std::string name; llvm::Function* mfn = nullptr; llvm::Function* tfn = nullptr; };
+    struct VTableMethodBundle {
+        llvm::Constant* methodsGVPtr = nullptr;
+        int64_t numMethods = 0;
+        std::vector<BakedMethodEntry> entries;
+    };
     struct DecodedVTable {
         std::string vt_sym;
         std::string concrete_sym;
@@ -431,8 +437,8 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
         int64_t numMethods = 0;
     };
     std::vector<DecodedVTable> decodedVTables(n_vtables);
-    std::unordered_map<uint32_t, std::pair<llvm::Constant*, int64_t>> vtableMethodsByTid;
-    std::unordered_map<std::string, std::pair<llvm::Constant*, int64_t>> vtableMethodsByCanon;
+    std::unordered_map<uint32_t, VTableMethodBundle> vtableMethodsByTid;
+    std::unordered_map<std::string, VTableMethodBundle> vtableMethodsByCanon;
     std::unordered_map<uint32_t, std::pair<std::string, uint64_t>> vtableHashByTid;
     std::unordered_map<std::string, std::pair<std::string, uint64_t>> vtableHashByCanon;
     for (uint32_t vi = 0; vi < n_vtables; vi++) {
@@ -475,35 +481,80 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
                 ul.funcs_by_sym[ms] = f;
                 return f;
             };
-            for (uint32_t mi = 0; mi < nam; mi++) {
-                const auto& mn = all_methods[mi].name;
-                const auto& ms = all_methods[mi].sym;
-                const auto& ds = all_methods[mi].direct_sym;
-                auto* mnData = llvm::ConstantDataArray::getString(sess->ctx, mn, true);
-                auto* mnGV = new llvm::GlobalVariable(
-                    mod, mnData->getType(), true, llvm::GlobalValue::PrivateLinkage, mnData,
-                    ".rmname." + std::to_string(vi) + "." + std::to_string(mi));
-                llvm::Function* mfn = resolveFnSym(ms);
-                llvm::Function* tfn = ds.empty() ? mfn : resolveFnSym(ds);
-                rme.push_back(llvm::ConstantStruct::get(ul.rmethodStructTy(), {
-                    mnGV,
-                    llvm::ConstantInt::get(i64TyTop, mn.size()),
-                    mfn ? static_cast<llvm::Constant*>(mfn) : llvm::ConstantPointerNull::get(ptrTy),
-                    tfn ? static_cast<llvm::Constant*>(tfn) : llvm::ConstantPointerNull::get(ptrTy),
-                }));
+            std::vector<BakedMethodEntry> bakedEntries;
+            bakedEntries.reserve(nam);
+            bool useRelRM = llvm::Triple(mod.getTargetTriple()).isOSBinFormatMachO();
+            if (useRelRM) {
+                auto* rmRelTy = llvm::StructType::get(sess->ctx, {i32TyTop, i32TyTop, i32TyTop, i32TyTop});
+                auto* mArrTy = llvm::ArrayType::get(rmRelTy, nam);
+                auto* mGV = new llvm::GlobalVariable(
+                    mod, mArrTy, true, llvm::GlobalValue::InternalLinkage,
+                    nullptr, "__llgo2_rmethods." + std::to_string(vi));
+                auto rel32 = [&](llvm::Constant* tgt) -> llvm::Constant* {
+                    if (!tgt || llvm::isa<llvm::ConstantPointerNull>(tgt)) {
+                        return llvm::ConstantInt::get(i32TyTop, 0);
+                    }
+                    auto* diff = llvm::ConstantExpr::getSub(
+                        llvm::ConstantExpr::getPtrToInt(tgt, i64TyTop),
+                        llvm::ConstantExpr::getPtrToInt(mGV, i64TyTop));
+                    return llvm::ConstantExpr::getTrunc(diff, i32TyTop);
+                };
+                for (uint32_t mi = 0; mi < nam; mi++) {
+                    const auto& mn = all_methods[mi].name;
+                    const auto& ms = all_methods[mi].sym;
+                    const auto& ds = all_methods[mi].direct_sym;
+                    auto* mnData = llvm::ConstantDataArray::getString(sess->ctx, mn, true);
+                    auto* mnGV = new llvm::GlobalVariable(
+                        mod, mnData->getType(), true, llvm::GlobalValue::PrivateLinkage, mnData,
+                        ".rmname." + std::to_string(vi) + "." + std::to_string(mi));
+                    llvm::Function* mfn = resolveFnSym(ms);
+                    llvm::Function* tfn = ds.empty() ? mfn : resolveFnSym(ds);
+                    bakedEntries.push_back({mn, mfn, tfn});
+                    rme.push_back(llvm::ConstantStruct::get(rmRelTy, {
+                        rel32(mnGV),
+                        llvm::ConstantInt::get(i32TyTop, static_cast<uint32_t>(mn.size())),
+                        rel32(mfn),
+                        rel32(tfn),
+                    }));
+                }
+                mGV->setInitializer(llvm::ConstantArray::get(mArrTy, rme));
+                dvt.methodsGVPtr = mGV;
+            } else {
+                for (uint32_t mi = 0; mi < nam; mi++) {
+                    const auto& mn = all_methods[mi].name;
+                    const auto& ms = all_methods[mi].sym;
+                    const auto& ds = all_methods[mi].direct_sym;
+                    auto* mnData = llvm::ConstantDataArray::getString(sess->ctx, mn, true);
+                    auto* mnGV = new llvm::GlobalVariable(
+                        mod, mnData->getType(), true, llvm::GlobalValue::PrivateLinkage, mnData,
+                        ".rmname." + std::to_string(vi) + "." + std::to_string(mi));
+                    llvm::Function* mfn = resolveFnSym(ms);
+                    llvm::Function* tfn = ds.empty() ? mfn : resolveFnSym(ds);
+                    bakedEntries.push_back({mn, mfn, tfn});
+                    rme.push_back(llvm::ConstantStruct::get(ul.rmethodStructTy(), {
+                        mnGV,
+                        llvm::ConstantInt::get(i64TyTop, mn.size()),
+                        mfn ? static_cast<llvm::Constant*>(mfn) : llvm::ConstantPointerNull::get(ptrTy),
+                        tfn ? static_cast<llvm::Constant*>(tfn) : llvm::ConstantPointerNull::get(ptrTy),
+                    }));
+                }
+                auto* mArrTy = llvm::ArrayType::get(ul.rmethodStructTy(), rme.size());
+                dvt.methodsGVPtr = new llvm::GlobalVariable(
+                    mod, mArrTy, true, llvm::GlobalValue::InternalLinkage,
+                    llvm::ConstantArray::get(mArrTy, rme), "__llgo2_rmethods." + std::to_string(vi));
             }
-            auto* mArrTy = llvm::ArrayType::get(ul.rmethodStructTy(), rme.size());
-            dvt.methodsGVPtr = new llvm::GlobalVariable(
-                mod, mArrTy, true, llvm::GlobalValue::InternalLinkage,
-                llvm::ConstantArray::get(mArrTy, rme), "__llgo2_rmethods." + std::to_string(vi));
             auto& cur = vtableMethodsByTid[dvt.concrete_tid];
-            if (!cur.first || dvt.numMethods > cur.second) {
-                cur = {dvt.methodsGVPtr, dvt.numMethods};
+            if (!cur.methodsGVPtr || dvt.numMethods > cur.numMethods) {
+                cur.methodsGVPtr = dvt.methodsGVPtr;
+                cur.numMethods = dvt.numMethods;
+                cur.entries = bakedEntries;
             }
             if (!dvtCanon.empty()) {
                 auto& curC = vtableMethodsByCanon[dvtCanon];
-                if (!curC.first || dvt.numMethods > curC.second) {
-                    curC = {dvt.methodsGVPtr, dvt.numMethods};
+                if (!curC.methodsGVPtr || dvt.numMethods > curC.numMethods) {
+                    curC.methodsGVPtr = dvt.methodsGVPtr;
+                    curC.numMethods = dvt.numMethods;
+                    curC.entries = std::move(bakedEntries);
                 }
             }
         }
@@ -512,6 +563,17 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
     auto* i16TyTop = llvm::Type::getInt16Ty(sess->ctx);
     auto* abiUncommonTy = llvm::StructType::get(sess->ctx, {i32TyTop, i16TyTop, i16TyTop, i32TyTop, i32TyTop});
     auto* abiMethodTy = llvm::StructType::get(sess->ctx, {i32TyTop, i32TyTop, i32TyTop, i32TyTop});
+    bool useRelMachO = !ul.is_wasm && llvm::Triple(mod.getTargetTriple()).isOSBinFormatMachO();
+    auto* metaRelTy = llvm::StructType::get(sess->ctx, {i64TyTop, i64TyTop, i32TyTop, i32TyTop, i64TyTop, ptrTy, i64TyTop});
+    auto relOff32Top = [&](llvm::Constant* target, llvm::Constant* base) -> llvm::Constant* {
+        if (!target || llvm::isa<llvm::ConstantPointerNull>(target)) {
+            return llvm::ConstantInt::get(i32TyTop, 0);
+        }
+        auto* diff = llvm::ConstantExpr::getSub(
+            llvm::ConstantExpr::getPtrToInt(target, i64TyTop),
+            llvm::ConstantExpr::getPtrToInt(base, i64TyTop));
+        return llvm::ConstantExpr::getTrunc(diff, i32TyTop);
+    };
 
     auto& rtypeCacheByTid = ul.rtype_by_tid;
     auto& rtypeCacheByCanonSym = ul.rtype_by_canon_sym;
@@ -565,14 +627,21 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
         }
         std::string dispName = (tid < ul.types.size()) ? typeDisplayName(tid, 0) : "";
         std::string canonKey = (tid < ul.types.size()) ? typeCanonicalKey(tid, 0) : "";
-        if ((!methodsPtr || numMethods == 0) && tid < ul.types.size()) {
+        const std::vector<BakedMethodEntry>* bakedMethodsPtr = nullptr;
+        if (tid < ul.types.size()) {
             if (auto it = vtableMethodsByTid.find(tid); it != vtableMethodsByTid.end()) {
-                methodsPtr = it->second.first;
-                numMethods = it->second.second;
+                if (!methodsPtr || numMethods == 0) {
+                    methodsPtr = it->second.methodsGVPtr;
+                    numMethods = it->second.numMethods;
+                }
+                bakedMethodsPtr = &it->second.entries;
             } else if (!canonKey.empty()) {
                 if (auto it2 = vtableMethodsByCanon.find(canonKey); it2 != vtableMethodsByCanon.end()) {
-                    methodsPtr = it2->second.first;
-                    numMethods = it2->second.second;
+                    if (!methodsPtr || numMethods == 0) {
+                        methodsPtr = it2->second.methodsGVPtr;
+                        numMethods = it2->second.numMethods;
+                    }
+                    bakedMethodsPtr = &it2->second.entries;
                 }
             }
         }
@@ -1111,7 +1180,8 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
         auto* abiNameCda = llvm::ConstantDataArray::get(sess->ctx, llvm::ArrayRef<uint8_t>(abiNameVec));
         auto* abiNameArrTy = abiNameCda->getType();
 
-        auto* wrapTy = llvm::StructType::get(sess->ctx, {ul.rtypeMetaStructTy(), bodyTy, abiNameArrTy});
+        auto* wrapMetaTy = useRelMachO ? metaRelTy : ul.rtypeMetaStructTy();
+        auto* wrapTy = llvm::StructType::get(sess->ctx, {wrapMetaTy, bodyTy, abiNameArrTy});
 
         // Pre-create GV and cache &wrapper.body BEFORE recursing into element/field types (breaks cycles).
         // Canonical LinkOnceODR descriptors live in writable data so any package's startup ctor
@@ -1344,9 +1414,20 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
                     }));
                 }
                 auto* sfArrTy = llvm::ArrayType::get(ul.abiStructFieldTy(), sfElems.size());
-                auto* sfGV = new llvm::GlobalVariable(
-                    mod, sfArrTy, true, llvm::GlobalValue::InternalLinkage,
-                    llvm::ConstantArray::get(sfArrTy, sfElems), "__llgo2_sfields." + gvTag);
+                llvm::GlobalVariable* sfGV = nullptr;
+                if (isCanonical && !canonSym.empty()) {
+                    std::string sfSym = "__llgo2_sfields." + canonSym;
+                    sfGV = mod.getGlobalVariable(sfSym, true);
+                    if (!sfGV) {
+                        sfGV = new llvm::GlobalVariable(
+                            mod, sfArrTy, true, llvm::GlobalValue::LinkOnceODRLinkage,
+                            llvm::ConstantArray::get(sfArrTy, sfElems), sfSym);
+                    }
+                } else {
+                    sfGV = new llvm::GlobalVariable(
+                        mod, sfArrTy, true, llvm::GlobalValue::InternalLinkage,
+                        llvm::ConstantArray::get(sfArrTy, sfElems), "__llgo2_sfields." + gvTag);
+                }
                 bodyVals.push_back(llvm::ConstantStruct::get(ul.sliceStructTy(), {
                     sfGV,
                     llvm::ConstantInt::get(wordTyTop, sfElems.size()),
@@ -1374,17 +1455,40 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
                 auto* imTy = llvm::StructType::get(sess->ctx, {i32TyTop, i32TyTop});
                 std::vector<llvm::Constant*> imElems;
                 imElems.reserve(imethodNameOffs.size());
-                for (int32_t noff : imethodNameOffs) {
-                    imElems.push_back(llvm::ConstantStruct::get(imTy, {
-                        llvm::ConstantInt::get(i32TyTop, noff),
-                        llvm::ConstantInt::get(i32TyTop, kStubFuncTypeOff),
-                    }));
+                bool bakeImTyp = useRelMachO && inMethodSigDepth == 0 && tid < ul.types.size();
+                if (bakeImTyp) {
+                    inMethodSigDepth++;
+                    for (size_t ii = 0; ii < imethodNameOffs.size(); ii++) {
+                        llvm::Constant* typOff = llvm::ConstantInt::get(i32TyTop, kStubFuncTypeOff);
+                        if (ii < ul.types[tid].fields.size()) {
+                            uint32_t mtid = ul.types[tid].fields[ii].type;
+                            if (mtid > 0 && mtid < ul.types.size()) {
+                                const auto& mtd = ul.types[mtid];
+                                if (!(mtd.kind == TypeSignature && mtd.fields.empty() && mtd.length == 0)) {
+                                    llvm::Constant* mtypeRT = buildRType(mtid, "", 0, nullptr, 0, true);
+                                    typOff = relOff32Top(mtypeRT, rtPtr);
+                                }
+                            }
+                        }
+                        imElems.push_back(llvm::ConstantStruct::get(imTy, {
+                            llvm::ConstantInt::get(i32TyTop, imethodNameOffs[ii]),
+                            typOff,
+                        }));
+                    }
+                    inMethodSigDepth--;
+                } else {
+                    for (int32_t noff : imethodNameOffs) {
+                        imElems.push_back(llvm::ConstantStruct::get(imTy, {
+                            llvm::ConstantInt::get(i32TyTop, noff),
+                            llvm::ConstantInt::get(i32TyTop, kStubFuncTypeOff),
+                        }));
+                    }
                 }
                 auto* imArrTy = llvm::ArrayType::get(imTy, imElems.size());
                 auto* imGV = new llvm::GlobalVariable(
-                    mod, imArrTy, false, llvm::GlobalValue::InternalLinkage,
+                    mod, imArrTy, bakeImTyp, llvm::GlobalValue::InternalLinkage,
                     llvm::ConstantArray::get(imArrTy, imElems), "__llgo2_imethods." + gvTag);
-                if (inMethodSigDepth == 0 && tid < ul.types.size()) {
+                if (!bakeImTyp && inMethodSigDepth == 0 && tid < ul.types.size()) {
                     inMethodSigDepth++;
                     for (size_t ii = 0; ii < imElems.size() && ii < ul.types[tid].fields.size(); ii++) {
                         uint32_t mtid = ul.types[tid].fields[ii].type;
@@ -1632,30 +1736,61 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
             mElems.reserve(uncommonMethodNameOffs.size());
             for (size_t mi = 0; mi < uncommonMethodNameOffs.size(); mi++) {
                 int32_t mnoff = uncommonMethodNameOffs[mi];
-                mElems.push_back(llvm::ConstantStruct::get(abiMethodTy, {
-                    llvm::ConstantInt::get(i32TyTop, mnoff),
-                    llvm::ConstantInt::get(i32TyTop, kStubFuncTypeOff),
-                    llvm::ConstantInt::get(i32TyTop, 0),
-                    llvm::ConstantInt::get(i32TyTop, 0),
-                }));
+                llvm::Constant* mtypOff = llvm::ConstantInt::get(i32TyTop, kStubFuncTypeOff);
                 if (inMethodSigDepth == 0 && mi < typeMethodTids.size() && typeMethodTids[mi] > 0 && typeMethodTids[mi] < ul.types.size()) {
                     const auto& mtd = ul.types[typeMethodTids[mi]];
                     if (!(mtd.kind == TypeSignature && mtd.fields.empty() && mtd.length == 0)) {
                         inMethodSigDepth++;
                         llvm::Constant* mtypeRT = buildRType(typeMethodTids[mi], "", 0, nullptr, 0, true);
                         inMethodSigDepth--;
-                        llvm::Constant* slotIdx[5] = {
-                            zero32,
-                            one32,
-                            llvm::ConstantInt::get(i32TyTop, uncommonMethodsBodyIdx),
-                            llvm::ConstantInt::get(i32TyTop, static_cast<uint32_t>(mi)),
-                            one32,
-                        };
-                        llvm::Constant* slotPtr = llvm::ConstantExpr::getInBoundsGetElementPtr(
-                            wrapTy, wrapGV, llvm::ArrayRef<llvm::Constant*>(slotIdx, 5));
-                        ul.typeoff_regs.push_back({slotPtr, mtypeRT});
+                        if (useRelMachO) {
+                            mtypOff = relOff32Top(mtypeRT, rtPtr);
+                        } else {
+                            llvm::Constant* slotIdx[5] = {
+                                zero32,
+                                one32,
+                                llvm::ConstantInt::get(i32TyTop, uncommonMethodsBodyIdx),
+                                llvm::ConstantInt::get(i32TyTop, static_cast<uint32_t>(mi)),
+                                one32,
+                            };
+                            llvm::Constant* slotPtr = llvm::ConstantExpr::getInBoundsGetElementPtr(
+                                wrapTy, wrapGV, llvm::ArrayRef<llvm::Constant*>(slotIdx, 5));
+                            ul.typeoff_regs.push_back({slotPtr, mtypeRT});
+                        }
                     }
                 }
+                llvm::Constant* ifnOff = llvm::ConstantInt::get(i32TyTop, 0);
+                llvm::Constant* tfnOff = llvm::ConstantInt::get(i32TyTop, 0);
+                if (useRelMachO && bakedMethodsPtr && mi < typeMethods.size()) {
+                    const std::string& want = typeMethods[mi];
+                    size_t nb = bakedMethodsPtr->size();
+                    for (size_t step = 0; step < nb; step++) {
+                        size_t j = (mi + step) % nb;
+                        const auto& be = (*bakedMethodsPtr)[j];
+                        std::string base = be.name;
+                        size_t lp = base.find('(');
+                        if (lp != std::string::npos) base.resize(lp);
+                        bool match = (base == want);
+                        if (!match) {
+                            size_t dot = base.rfind('.');
+                            if (dot != std::string::npos && base.compare(dot + 1, base.size() - dot - 1, want) == 0) {
+                                match = true;
+                            }
+                        }
+                        if (match) {
+                            if (be.mfn) ifnOff = relOff32Top(be.mfn, rtPtr);
+                            llvm::Function* tf = be.tfn ? be.tfn : be.mfn;
+                            if (tf) tfnOff = relOff32Top(tf, rtPtr);
+                            break;
+                        }
+                    }
+                }
+                mElems.push_back(llvm::ConstantStruct::get(abiMethodTy, {
+                    llvm::ConstantInt::get(i32TyTop, mnoff),
+                    mtypOff,
+                    ifnOff,
+                    tfnOff,
+                }));
             }
             if (inMethodSigDepth > 0 && uncommonXCount > 0 && tid > 0 && tid < ul.types.size()) {
                 deferredMtypByTid[tid] = DeferredMtypInfo{wrapGV, wrapTy, uncommonMethodsBodyIdx, uncommonXCount, typeMethodTids};
@@ -1666,14 +1801,27 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
         auto* rawNameData = llvm::ConstantDataArray::getString(sess->ctx, rawSym, true);
         auto* rawNameGV = new llvm::GlobalVariable(
             mod, rawNameData->getType(), true, llvm::GlobalValue::PrivateLinkage, rawNameData, ".rname." + gvTag);
-        auto* metaVal = llvm::ConstantStruct::get(ul.rtypeMetaStructTy(), {
-            llvm::ConstantInt::get(i64TyTop, kRTypeMagic),
-            llvm::ConstantInt::get(i64TyTop, hash64),
-            rawNameGV,
-            llvm::ConstantInt::get(i64TyTop, rawSym.size()),
-            llvm::ConstantPointerNull::get(ptrTy),
-            llvm::ConstantInt::get(i64TyTop, 0),
-        });
+        llvm::Constant* metaVal = nullptr;
+        if (useRelMachO) {
+            metaVal = llvm::ConstantStruct::get(metaRelTy, {
+                llvm::ConstantInt::get(i64TyTop, kRTypeMagic),
+                llvm::ConstantInt::get(i64TyTop, hash64),
+                relOff32Top(rawNameGV, wrapGV),
+                llvm::ConstantInt::get(i32TyTop, 0),
+                llvm::ConstantInt::get(i64TyTop, -static_cast<int64_t>(rawSym.size())),
+                llvm::ConstantPointerNull::get(ptrTy),
+                llvm::ConstantInt::get(i64TyTop, 0),
+            });
+        } else {
+            metaVal = llvm::ConstantStruct::get(ul.rtypeMetaStructTy(), {
+                llvm::ConstantInt::get(i64TyTop, kRTypeMagic),
+                llvm::ConstantInt::get(i64TyTop, hash64),
+                rawNameGV,
+                llvm::ConstantInt::get(i64TyTop, rawSym.size()),
+                llvm::ConstantPointerNull::get(ptrTy),
+                llvm::ConstantInt::get(i64TyTop, 0),
+            });
+        }
         auto* bodyVal = llvm::ConstantStruct::get(bodyTy, bodyVals);
         wrapGV->setInitializer(llvm::ConstantStruct::get(wrapTy, {metaVal, bodyVal, abiNameCda}));
         // If *T has methods (e.g. *time.Time), ensure *T's descriptor is emitted so
@@ -1777,6 +1925,7 @@ void emit_module_epilogue(llgo2_session* sess,
                           const std::string& entry_main,
                           bool entry_main_is_coro,
                           uint8_t rt_init_flags,
+                          bool has_pgo_gen,
                           const std::vector<std::string>& init_syms) {
     // Register every package's pointer-containing globals with the exact GC via
     // @llvm.global_ctors so stdlib globals (os.Stdout, fmt.ppFree, time.Local, ...)
@@ -1786,9 +1935,38 @@ void emit_module_epilogue(llgo2_session* sess,
         auto* i32Ty = llvm::Type::getInt32Ty(sess->ctx);
         auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
         auto* ptrTy = llvm::PointerType::getUnqual(sess->ctx);
+        bool useRelTables = !ul.is_wasm && llvm::Triple(mod.getTargetTriple()).isOSBinFormatMachO();
+        auto makeRelOff32 = [&](llvm::Constant* target, llvm::Constant* base) -> llvm::Constant* {
+            if (!target || llvm::isa<llvm::ConstantPointerNull>(target)) {
+                return llvm::ConstantInt::get(i32Ty, 0);
+            }
+            auto* diff = llvm::ConstantExpr::getSub(
+                llvm::ConstantExpr::getPtrToInt(target, i64Ty),
+                llvm::ConstantExpr::getPtrToInt(base, i64Ty));
+            return llvm::ConstantExpr::getTrunc(diff, i32Ty);
+        };
+        auto makeRelArrayGV = [&](const std::vector<llvm::Constant*>& targets, const char* name) -> llvm::GlobalVariable* {
+            auto* arrTy = llvm::ArrayType::get(i32Ty, targets.size());
+            auto* gv = new llvm::GlobalVariable(
+                mod, arrTy, true, llvm::GlobalValue::InternalLinkage, nullptr, name);
+            std::vector<llvm::Constant*> offs;
+            offs.reserve(targets.size());
+            for (auto* t : targets) offs.push_back(makeRelOff32(t, gv));
+            gv->setInitializer(llvm::ConstantArray::get(arrTy, offs));
+            return gv;
+        };
         auto* ctorTy = llvm::FunctionType::get(voidTy, false);
         auto* ctorFn = llvm::Function::Create(
             ctorTy, llvm::GlobalValue::InternalLinkage, "__llgo2_pkg_ctor", &mod);
+        if (!ul.is_wasm) {
+            llvm::Triple modTriple(mod.getTargetTriple());
+            if (modTriple.isOSBinFormatMachO()) {
+                ctorFn->setSection("__TEXT,__text_startup,regular,pure_instructions");
+            } else if (modTriple.isOSBinFormatELF()) {
+                ctorFn->setSection(".text.startup");
+            }
+        }
+        ctorFn->addFnAttr(llvm::Attribute::OptimizeForSize);
         auto* cbb = llvm::BasicBlock::Create(sess->ctx, "entry", ctorFn);
         llvm::IRBuilder<> cb(cbb);
         if (!gc_global_roots.empty()) {
@@ -1810,12 +1988,18 @@ void emit_module_epilogue(llgo2_session* sess,
                     llvm::ConstantInt::get(i64Ty, 1),
                 });
             } else if (ptrGlobals.size() > 1) {
-                auto* arrTy = llvm::ArrayType::get(ptrTy, ptrGlobals.size());
-                auto* tblGV = new llvm::GlobalVariable(
-                    mod, arrTy, true, llvm::GlobalValue::InternalLinkage,
-                    llvm::ConstantArray::get(arrTy, ptrGlobals), "__llgo2_gc_ptr_roots");
-                auto* batchFn = ul.getOrDeclareRuntime("__llgo2_gc_register_globals_ptr_batch");
-                cb.CreateCall(batchFn, {tblGV, llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(ptrGlobals.size()))});
+                if (useRelTables) {
+                    auto* tblGV = makeRelArrayGV(ptrGlobals, "__llgo2_gc_ptr_roots");
+                    auto* batchFn = ul.getOrDeclareRuntime("__llgo2_gc_register_globals_ptr_batch_rel");
+                    cb.CreateCall(batchFn, {tblGV, llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(ptrGlobals.size()))});
+                } else {
+                    auto* arrTy = llvm::ArrayType::get(ptrTy, ptrGlobals.size());
+                    auto* tblGV = new llvm::GlobalVariable(
+                        mod, arrTy, true, llvm::GlobalValue::InternalLinkage,
+                        llvm::ConstantArray::get(arrTy, ptrGlobals), "__llgo2_gc_ptr_roots");
+                    auto* batchFn = ul.getOrDeclareRuntime("__llgo2_gc_register_globals_ptr_batch");
+                    cb.CreateCall(batchFn, {tblGV, llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(ptrGlobals.size()))});
+                }
             }
             if (fullGlobals.size() == 1) {
                 auto* regFn = ul.getOrDeclareRuntime("__llgo2_gc_register_global");
@@ -1825,22 +2009,42 @@ void emit_module_epilogue(llgo2_session* sess,
                     llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(fullGlobals[0].bitmap)),
                 });
             } else if (fullGlobals.size() > 1) {
-                auto* entTy = llvm::StructType::get(sess->ctx, {ptrTy, i64Ty, i64Ty});
-                std::vector<llvm::Constant*> ents;
-                ents.reserve(fullGlobals.size());
-                for (const auto& gr : fullGlobals) {
-                    ents.push_back(llvm::ConstantStruct::get(entTy, {
-                        gr.gv,
-                        llvm::ConstantInt::get(i64Ty, gr.ptr_data),
-                        llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(gr.bitmap)),
-                    }));
+                if (useRelTables) {
+                    auto* entTy = llvm::StructType::get(sess->ctx, {i32Ty, i32Ty, i64Ty, i64Ty});
+                    auto* arrTy = llvm::ArrayType::get(entTy, fullGlobals.size());
+                    auto* tblGV = new llvm::GlobalVariable(
+                        mod, arrTy, true, llvm::GlobalValue::InternalLinkage, nullptr, "__llgo2_gc_roots");
+                    std::vector<llvm::Constant*> ents;
+                    ents.reserve(fullGlobals.size());
+                    for (const auto& gr : fullGlobals) {
+                        ents.push_back(llvm::ConstantStruct::get(entTy, {
+                            makeRelOff32(gr.gv, tblGV),
+                            llvm::ConstantInt::get(i32Ty, 0),
+                            llvm::ConstantInt::get(i64Ty, gr.ptr_data),
+                            llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(gr.bitmap)),
+                        }));
+                    }
+                    tblGV->setInitializer(llvm::ConstantArray::get(arrTy, ents));
+                    auto* batchFn = ul.getOrDeclareRuntime("__llgo2_gc_register_globals_batch_rel");
+                    cb.CreateCall(batchFn, {tblGV, llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(ents.size()))});
+                } else {
+                    auto* entTy = llvm::StructType::get(sess->ctx, {ptrTy, i64Ty, i64Ty});
+                    std::vector<llvm::Constant*> ents;
+                    ents.reserve(fullGlobals.size());
+                    for (const auto& gr : fullGlobals) {
+                        ents.push_back(llvm::ConstantStruct::get(entTy, {
+                            gr.gv,
+                            llvm::ConstantInt::get(i64Ty, gr.ptr_data),
+                            llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(gr.bitmap)),
+                        }));
+                    }
+                    auto* arrTy = llvm::ArrayType::get(entTy, ents.size());
+                    auto* tblGV = new llvm::GlobalVariable(
+                        mod, arrTy, true, llvm::GlobalValue::InternalLinkage,
+                        llvm::ConstantArray::get(arrTy, ents), "__llgo2_gc_roots");
+                    auto* batchFn = ul.getOrDeclareRuntime("__llgo2_gc_register_globals_batch");
+                    cb.CreateCall(batchFn, {tblGV, llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(ents.size()))});
                 }
-                auto* arrTy = llvm::ArrayType::get(entTy, ents.size());
-                auto* tblGV = new llvm::GlobalVariable(
-                    mod, arrTy, true, llvm::GlobalValue::InternalLinkage,
-                    llvm::ConstantArray::get(arrTy, ents), "__llgo2_gc_roots");
-                auto* batchFn = ul.getOrDeclareRuntime("__llgo2_gc_register_globals_batch");
-                cb.CreateCall(batchFn, {tblGV, llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(ents.size()))});
             }
         }
         if (!ul.is_wasm && !ul.ptr_rtype_regs.empty()) {
@@ -1853,12 +2057,18 @@ void emit_module_epilogue(llgo2_session* sess,
                 flat.push_back(pr.second);
             }
             if (!flat.empty()) {
-                auto* arrTy = llvm::ArrayType::get(ptrTy, flat.size());
-                auto* tblGV = new llvm::GlobalVariable(
-                    mod, arrTy, true, llvm::GlobalValue::InternalLinkage,
-                    llvm::ConstantArray::get(arrTy, flat), "__llgo2_ptr_regs");
-                auto* ptrRegFn = ul.getOrDeclareRuntime("__llgo2_rtype_set_ptr_batch");
-                cb.CreateCall(ptrRegFn, {tblGV, llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(flat.size() / 2))});
+                if (useRelTables) {
+                    auto* tblGV = makeRelArrayGV(flat, "__llgo2_ptr_regs");
+                    auto* ptrRegFn = ul.getOrDeclareRuntime("__llgo2_rtype_set_ptr_batch_rel");
+                    cb.CreateCall(ptrRegFn, {tblGV, llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(flat.size() / 2))});
+                } else {
+                    auto* arrTy = llvm::ArrayType::get(ptrTy, flat.size());
+                    auto* tblGV = new llvm::GlobalVariable(
+                        mod, arrTy, true, llvm::GlobalValue::InternalLinkage,
+                        llvm::ConstantArray::get(arrTy, flat), "__llgo2_ptr_regs");
+                    auto* ptrRegFn = ul.getOrDeclareRuntime("__llgo2_rtype_set_ptr_batch");
+                    cb.CreateCall(ptrRegFn, {tblGV, llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(flat.size() / 2))});
+                }
             }
         }
         if (!ul.is_wasm && !ul.typelink_regs.empty()) {
@@ -1868,12 +2078,18 @@ void emit_module_epilogue(llgo2_session* sess,
             for (auto* c : ul.typelink_regs) {
                 if (seenTL.insert(c).second) uniqTL.push_back(c);
             }
-            auto* arrTy = llvm::ArrayType::get(ptrTy, uniqTL.size());
-            auto* tblGV = new llvm::GlobalVariable(
-                mod, arrTy, true, llvm::GlobalValue::InternalLinkage,
-                llvm::ConstantArray::get(arrTy, uniqTL), "__llgo2_typelink_regs");
-            auto* tlRegFn = ul.getOrDeclareRuntime("__llgo2_typelinks_add_batch");
-            cb.CreateCall(tlRegFn, {tblGV, llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(uniqTL.size()))});
+            if (useRelTables) {
+                auto* tblGV = makeRelArrayGV(uniqTL, "__llgo2_typelink_regs");
+                auto* tlRegFn = ul.getOrDeclareRuntime("__llgo2_typelinks_add_batch_rel");
+                cb.CreateCall(tlRegFn, {tblGV, llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(uniqTL.size()))});
+            } else {
+                auto* arrTy = llvm::ArrayType::get(ptrTy, uniqTL.size());
+                auto* tblGV = new llvm::GlobalVariable(
+                    mod, arrTy, true, llvm::GlobalValue::InternalLinkage,
+                    llvm::ConstantArray::get(arrTy, uniqTL), "__llgo2_typelink_regs");
+                auto* tlRegFn = ul.getOrDeclareRuntime("__llgo2_typelinks_add_batch");
+                cb.CreateCall(tlRegFn, {tblGV, llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(uniqTL.size()))});
+            }
         }
         if (!ul.is_wasm && !ul.typeoff_regs.empty()) {
             std::vector<llvm::Constant*> flat;
@@ -1885,12 +2101,18 @@ void emit_module_epilogue(llgo2_session* sess,
                 flat.push_back(tr.second);
             }
             if (!flat.empty()) {
-                auto* arrTy = llvm::ArrayType::get(ptrTy, flat.size());
-                auto* tblGV = new llvm::GlobalVariable(
-                    mod, arrTy, true, llvm::GlobalValue::InternalLinkage,
-                    llvm::ConstantArray::get(arrTy, flat), "__llgo2_typeoff_regs");
-                auto* toRegFn = ul.getOrDeclareRuntime("__llgo2_rtype_set_type_off_batch");
-                cb.CreateCall(toRegFn, {tblGV, llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(flat.size() / 2))});
+                if (useRelTables) {
+                    auto* tblGV = makeRelArrayGV(flat, "__llgo2_typeoff_regs");
+                    auto* toRegFn = ul.getOrDeclareRuntime("__llgo2_rtype_set_type_off_batch_rel");
+                    cb.CreateCall(toRegFn, {tblGV, llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(flat.size() / 2))});
+                } else {
+                    auto* arrTy = llvm::ArrayType::get(ptrTy, flat.size());
+                    auto* tblGV = new llvm::GlobalVariable(
+                        mod, arrTy, true, llvm::GlobalValue::InternalLinkage,
+                        llvm::ConstantArray::get(arrTy, flat), "__llgo2_typeoff_regs");
+                    auto* toRegFn = ul.getOrDeclareRuntime("__llgo2_rtype_set_type_off_batch");
+                    cb.CreateCall(toRegFn, {tblGV, llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(flat.size() / 2))});
+                }
             }
         }
         if (!ul.is_wasm && !ul.method_rtype_regs.empty()) {
@@ -1908,8 +2130,9 @@ void emit_module_epilogue(llgo2_session* sess,
             }
             if (uniqMR.size() == 1) {
                 auto* mRegFn = ul.getOrDeclareRuntime("__llgo2_rtype_set_methods");
+                int64_t nm = useRelTables ? -uniqMR[0].numMethods : uniqMR[0].numMethods;
                 cb.CreateCall(mRegFn, {
-                    uniqMR[0].rtypePtr, uniqMR[0].methodsPtr, llvm::ConstantInt::get(i64Ty, uniqMR[0].numMethods),
+                    uniqMR[0].rtypePtr, uniqMR[0].methodsPtr, llvm::ConstantInt::get(i64Ty, nm),
                 });
             } else if (uniqMR.size() > 1) {
                 auto* i16Ty = llvm::Type::getInt16Ty(sess->ctx);
@@ -1922,16 +2145,22 @@ void emit_module_epilogue(llgo2_session* sess,
                     pairs.push_back(mr.methodsPtr);
                     counts.push_back(llvm::ConstantInt::get(i16Ty, static_cast<uint16_t>(mr.numMethods)));
                 }
-                auto* pArrTy = llvm::ArrayType::get(ptrTy, pairs.size());
-                auto* pGV = new llvm::GlobalVariable(
-                    mod, pArrTy, true, llvm::GlobalValue::InternalLinkage,
-                    llvm::ConstantArray::get(pArrTy, pairs), "__llgo2_method_regs");
                 auto* cArrTy = llvm::ArrayType::get(i16Ty, counts.size());
                 auto* cGV = new llvm::GlobalVariable(
                     mod, cArrTy, true, llvm::GlobalValue::InternalLinkage,
                     llvm::ConstantArray::get(cArrTy, counts), "__llgo2_method_cnts");
-                auto* mBatchFn = ul.getOrDeclareRuntime("__llgo2_rtype_set_methods_batch");
-                cb.CreateCall(mBatchFn, {pGV, cGV, llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(uniqMR.size()))});
+                if (useRelTables) {
+                    auto* pGV = makeRelArrayGV(pairs, "__llgo2_method_regs");
+                    auto* mBatchFn = ul.getOrDeclareRuntime("__llgo2_rtype_set_methods_batch_rel");
+                    cb.CreateCall(mBatchFn, {pGV, cGV, llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(uniqMR.size()))});
+                } else {
+                    auto* pArrTy = llvm::ArrayType::get(ptrTy, pairs.size());
+                    auto* pGV = new llvm::GlobalVariable(
+                        mod, pArrTy, true, llvm::GlobalValue::InternalLinkage,
+                        llvm::ConstantArray::get(pArrTy, pairs), "__llgo2_method_regs");
+                    auto* mBatchFn = ul.getOrDeclareRuntime("__llgo2_rtype_set_methods_batch");
+                    cb.CreateCall(mBatchFn, {pGV, cGV, llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(uniqMR.size()))});
+                }
             }
         }
         cb.CreateRetVoid();
@@ -2102,19 +2331,45 @@ void emit_module_epilogue(llgo2_session* sess,
             } else if (!ul.is_wasm && !ul.is_embedded && uses_conc) {
                 mb.CreateCall(ul.getOrDeclareRuntime("__llgo2_rt_exit_main"));
             }
+            if (!ul.is_wasm && !ul.is_embedded && !has_pgo_gen) {
+                mb.CreateCall(ul.getOrDeclareRuntime("__llgo2_exit_fast"), {llvm::ConstantInt::get(i32Ty, 0)});
+            }
             mb.CreateRet(llvm::ConstantInt::get(i32Ty, 0));
         }
     }
 
     // Hide linker-deduplicated compiler metadata globals (__llgo2_rt.*, __llgo2_gcdata.*,
-    // __llgo2_fv.*) on Mach-O/ELF so they coalesce across object files via private_extern/STV_HIDDEN
-    // without bloating LC_DYLD_EXPORTS_TRIE or surviving strip(1).
+    // __llgo2_fv.*) AND non-exported Go definitions on Mach-O/ELF so they coalesce across
+    // object files via private_extern/STV_HIDDEN without bloating LC_DYLD_EXPORTS_TRIE.
     {
         llvm::Triple tt(mod.getTargetTriple());
-        if (tt.isOSBinFormatMachO() || tt.isOSBinFormatELF()) {
+        if (!ul.is_wasm && (tt.isOSBinFormatMachO() || tt.isOSBinFormatELF())) {
+            auto shouldKeepDefaultVis = [](const llvm::GlobalValue& gv, llvm::StringRef nm) -> bool {
+                if (gv.hasWeakAnyLinkage() || gv.hasWeakLinkage()) {
+                    return true;
+                }
+                if (nm == "main" || nm == "_start" || nm == "WinMain" || nm == "DllMain" ||
+                    nm == "__llgo2_go_type_hash" || nm == "runtime.llgo2GoTypeHash" ||
+                    nm == "os.executablePath" || nm == "internal/cpu.__llgo2_init") {
+                    return true;
+                }
+                if (nm.starts_with("_cgo") || nm.starts_with("__cgo") || nm.starts_with("crosscall")) {
+                    return true;
+                }
+                return false;
+            };
             for (llvm::GlobalVariable& gv : mod.globals()) {
-                if (gv.hasLinkOnceODRLinkage() || gv.hasWeakODRLinkage()) {
+                if (gv.isDeclaration()) continue;
+                if (gv.hasLinkOnceODRLinkage() || gv.hasWeakODRLinkage() ||
+                    (gv.hasExternalLinkage() && !shouldKeepDefaultVis(gv, gv.getName()))) {
                     gv.setVisibility(llvm::GlobalValue::HiddenVisibility);
+                }
+            }
+            for (llvm::Function& fn : mod.functions()) {
+                if (fn.isDeclaration()) continue;
+                if (fn.hasLinkOnceODRLinkage() || fn.hasWeakODRLinkage() ||
+                    (fn.hasExternalLinkage() && !shouldKeepDefaultVis(fn, fn.getName()))) {
+                    fn.setVisibility(llvm::GlobalValue::HiddenVisibility);
                 }
             }
         }

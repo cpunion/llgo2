@@ -911,20 +911,16 @@ __attribute__((weak, visibility("default"))) llgo2_string llgo2_os_executable_pa
 #endif
 
 LLGO2_RT_DEF uint8_t g_sigpipe_inherited_ign = 0;
+static char g_llgo2_exec_path_buf[4096];
 
 void __llgo2_rt_init_args(int32_t argc, char** argv) {
     g_argc = argc;
     g_argv = argv;
-    char tmp_exec[4096];
-    int64_t ep_len = __llgo2_executable_path(tmp_exec, (int64_t)sizeof(tmp_exec));
+    int64_t ep_len = __llgo2_executable_path(g_llgo2_exec_path_buf, (int64_t)sizeof(g_llgo2_exec_path_buf));
     if (ep_len > 0) {
-        char* copy = (char*)malloc((size_t)ep_len + 1);
-        if (copy) {
-            memcpy(copy, tmp_exec, (size_t)ep_len);
-            copy[ep_len] = '\0';
-            llgo2_os_executable_path.data = copy;
-            llgo2_os_executable_path.len = ep_len;
-        }
+        g_llgo2_exec_path_buf[ep_len] = '\0';
+        llgo2_os_executable_path.data = g_llgo2_exec_path_buf;
+        llgo2_os_executable_path.len = ep_len;
     }
 #if LLGO2_HAS_PTHREAD && (defined(__APPLE__) || defined(__linux__))
     {
@@ -1058,6 +1054,16 @@ void __llgo2_unsetenv(const char* k, int64_t klen) {
 
 void __llgo2_exit(int32_t code) {
     exit(code);
+}
+
+void __llgo2_exit_fast(int32_t code) {
+#if (defined(__APPLE__) || defined(__linux__)) && LLGO2_HAS_PTHREAD
+    fflush(stdout);
+    fflush(stderr);
+    _exit(code);
+#else
+    exit(code);
+#endif
 }
 
 void __llgo2_memclr(void* ptr, int64_t size) {

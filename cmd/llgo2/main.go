@@ -272,6 +272,9 @@ func findRuntimeC() string {
 	if root := os.Getenv("LLGO2_ROOT"); root != "" {
 		candidates = append([]string{filepath.Join(root, "runtime/c/llgo2_rt.c")}, candidates...)
 	}
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "runtime", "c", "llgo2_rt.c"))
+	}
 	for _, c := range candidates {
 		if _, err := os.Stat(c); err == nil {
 			return c

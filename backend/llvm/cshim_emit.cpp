@@ -221,9 +221,60 @@ int llgo2_compile_unit(llgo2_session* sess,
     }
 
     // 2. Decode & declare globals (recording pointer-containing globals for exact GC root registration).
-    std::function<llvm::Constant*(llvm::Type*, const uint8_t*, size_t, size_t)> buildConstFromBytes;
-    buildConstFromBytes = [&](llvm::Type* ty, const uint8_t* data, size_t len, size_t off) -> llvm::Constant* {
+    struct DecodedGlobalReloc {
+        uint32_t offset = 0;
+        std::string sym;
+        std::string str;
+    };
+    struct DecodedGlobal {
+        std::string sym;
+        uint32_t tid = 0;
+        bool is_ext = false;
+        const uint8_t* init_ptr = nullptr;
+        uint32_t init_len = 0;
+        std::vector<DecodedGlobalReloc> relocs;
+        llvm::Type* ty = nullptr;
+        llvm::GlobalVariable* gv = nullptr;
+    };
+    std::unordered_map<std::string, llvm::Constant*> globalStrCache;
+    std::function<llvm::Constant*(
+        llvm::Type*, const uint8_t*, size_t, size_t,
+        const std::unordered_map<size_t, const DecodedGlobalReloc*>&)> buildConstFromBytes;
+    buildConstFromBytes = [&](
+        llvm::Type* ty, const uint8_t* data, size_t len, size_t off,
+        const std::unordered_map<size_t, const DecodedGlobalReloc*>& relocs) -> llvm::Constant* {
         if (!ty || !data || off >= len) return llvm::Constant::getNullValue(ty);
+        if (ty->isPointerTy()) {
+            auto it = relocs.find(off);
+            if (it != relocs.end()) {
+                const DecodedGlobalReloc* rel = it->second;
+                if (!rel->str.empty()) {
+                    auto cit = globalStrCache.find(rel->str);
+                    if (cit != globalStrCache.end()) {
+                        return cit->second;
+                    }
+                    auto* sd = llvm::ConstantDataArray::getString(
+                        sess->ctx, llvm::StringRef(rel->str.data(), rel->str.size()), true);
+                    auto* sgv = new llvm::GlobalVariable(
+                        mod, sd->getType(), true, llvm::GlobalValue::PrivateLinkage, sd, ".gstr");
+                    sgv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+                    globalStrCache[rel->str] = sgv;
+                    return sgv;
+                }
+                if (!rel->sym.empty()) {
+                    auto git = ul.globals_by_sym.find(rel->sym);
+                    if (git != ul.globals_by_sym.end() && git->second) {
+                        return git->second;
+                    }
+                    auto* egv = new llvm::GlobalVariable(
+                        mod, llvm::Type::getInt8Ty(sess->ctx), false,
+                        llvm::GlobalValue::ExternalLinkage, nullptr, rel->sym);
+                    ul.globals_by_sym[rel->sym] = egv;
+                    return egv;
+                }
+            }
+            return llvm::Constant::getNullValue(ty);
+        }
         if (auto* ity = llvm::dyn_cast<llvm::IntegerType>(ty)) {
             unsigned bits = ity->getBitWidth();
             uint64_t val = 0;
@@ -263,7 +314,7 @@ int llgo2_compile_unit(llgo2_session* sess,
             std::vector<llvm::Constant*> elems;
             elems.reserve(static_cast<size_t>(n));
             for (uint64_t k = 0; k < n; k++) {
-                elems.push_back(buildConstFromBytes(ety, data, len, off + static_cast<size_t>(k * esz)));
+                elems.push_back(buildConstFromBytes(ety, data, len, off + static_cast<size_t>(k * esz), relocs));
             }
             return llvm::ConstantArray::get(aty, elems);
         }
@@ -273,7 +324,7 @@ int llgo2_compile_unit(llgo2_session* sess,
             fields.reserve(sty->getNumElements());
             for (unsigned k = 0; k < sty->getNumElements(); k++) {
                 fields.push_back(buildConstFromBytes(
-                    sty->getElementType(k), data, len, off + static_cast<size_t>(sl->getElementOffset(k))));
+                    sty->getElementType(k), data, len, off + static_cast<size_t>(sl->getElementOffset(k)), relocs));
             }
             return llvm::ConstantStruct::get(sty, fields);
         }
@@ -282,36 +333,53 @@ int llgo2_compile_unit(llgo2_session* sess,
 
     std::vector<llgo2::GlobalRootInfo> gc_global_roots;
     uint32_t n_globals = r.u32();
+    std::vector<DecodedGlobal> decoded_globals;
+    decoded_globals.reserve(n_globals);
     for (uint32_t i = 0; i < n_globals; i++) {
-        std::string gsym = r.str();
-        uint32_t gtid = r.u32();
-        bool is_ext = r.u8() != 0;
-        uint32_t init_len = r.u32();
-        const uint8_t* init_ptr = nullptr;
-        if (init_len > 0) {
-            if (r.pos + init_len <= r.len) {
-                init_ptr = r.data + r.pos;
-                r.pos += init_len;
+        DecodedGlobal dg;
+        dg.sym = r.str();
+        dg.tid = r.u32();
+        dg.is_ext = r.u8() != 0;
+        dg.init_len = r.u32();
+        if (dg.init_len > 0) {
+            if (r.pos + dg.init_len <= r.len) {
+                dg.init_ptr = r.data + r.pos;
+                r.pos += dg.init_len;
             } else {
                 r.ok = false;
             }
         }
-        llvm::Type* gty = ul.toLLVMType(gtid);
-        llvm::Constant* init = nullptr;
-        if (!is_ext) {
-            if (init_ptr && init_len > 0) {
-                init = buildConstFromBytes(gty, init_ptr, init_len, 0);
-            } else {
-                init = llvm::Constant::getNullValue(gty);
-            }
+        uint32_t n_relocs = r.u32();
+        dg.relocs.resize(n_relocs);
+        for (uint32_t j = 0; j < n_relocs; j++) {
+            dg.relocs[j].offset = r.u32();
+            dg.relocs[j].sym = r.str();
+            dg.relocs[j].str = r.str();
         }
+        dg.ty = ul.toLLVMType(dg.tid);
         auto gLinkage = llvm::GlobalValue::ExternalLinkage;
-        auto* gv = new llvm::GlobalVariable(
-            mod, gty, false, gLinkage, init, gsym);
-        ul.globals_by_sym[gsym] = gv;
-        if (!is_ext && gtid < ul.types.size() && ul.types[gtid].ptr_data > 0) {
-            gc_global_roots.push_back({gv, ul.types[gtid].ptr_data, ul.types[gtid].bitmap});
+        dg.gv = new llvm::GlobalVariable(
+            mod, dg.ty, false, gLinkage, nullptr, dg.sym);
+        ul.globals_by_sym[dg.sym] = dg.gv;
+        if (!dg.is_ext && dg.tid < ul.types.size() && ul.types[dg.tid].ptr_data > 0) {
+            gc_global_roots.push_back({dg.gv, ul.types[dg.tid].ptr_data, ul.types[dg.tid].bitmap});
         }
+        decoded_globals.push_back(std::move(dg));
+    }
+    for (const DecodedGlobal& dg : decoded_globals) {
+        if (dg.is_ext) continue;
+        llvm::Constant* init = nullptr;
+        if (dg.init_ptr && dg.init_len > 0) {
+            std::unordered_map<size_t, const DecodedGlobalReloc*> relocMap;
+            relocMap.reserve(dg.relocs.size());
+            for (const auto& rel : dg.relocs) {
+                relocMap[static_cast<size_t>(rel.offset)] = &rel;
+            }
+            init = buildConstFromBytes(dg.ty, dg.init_ptr, dg.init_len, 0, relocMap);
+        } else {
+            init = llvm::Constant::getNullValue(dg.ty);
+        }
+        dg.gv->setInitializer(init);
     }
 
     // 3. Decode & declare functions (with explicit CallConv + cabi.Signature lowering).
@@ -334,6 +402,7 @@ int llgo2_compile_unit(llgo2_session* sess,
         d.no_normal_safepoint = (flags2 & 1) != 0;
         d.is_coro = (flags2 & 2) != 0;
         d.is_coro_resume = (flags2 & 4) != 0;
+        d.is_coro_cold = (flags2 & 8) != 0;
         if ((flags & 64) != 0) {
             d.target_features = r.str();
         }
@@ -473,6 +542,15 @@ int llgo2_compile_unit(llgo2_session* sess,
         }
         if (d.is_coro_resume) {
             fn->addFnAttr("llgo2-coro-resume");
+            fn->addFnAttr(llvm::Attribute::MinSize);
+            fn->addFnAttr(llvm::Attribute::OptimizeForSize);
+            fn->addFnAttr(llvm::Attribute::Cold);
+        }
+        if (d.is_coro_cold) {
+            fn->addFnAttr("llgo2-coro-cold");
+            fn->addFnAttr(llvm::Attribute::MinSize);
+            fn->addFnAttr(llvm::Attribute::OptimizeForSize);
+            fn->addFnAttr(llvm::Attribute::Cold);
         }
         for (const auto& bv : byvalAttrs) {
             fn->addParamAttr(bv.first, llvm::Attribute::getWithByValType(sess->ctx, bv.second));
@@ -495,7 +573,8 @@ int llgo2_compile_unit(llgo2_session* sess,
         if (!d.target_features.empty()) {
             fn->addFnAttr("target-features", d.target_features);
         }
-        if (d.no_escape_mask != 0 && !needsCABIWrap && d.call_conv != CallConvC && !d.variadic_c) {
+        if (d.no_escape_mask != 0 && !d.is_coro && !d.is_coro_resume && !d.is_coro_cold &&
+            !needsCABIWrap && d.call_conv != CallConvC && !d.variadic_c) {
             unsigned argBase = sretElemTy ? 1u : 0u;
             auto addrOnlyCap = llvm::Attribute::getWithCaptureInfo(
                 sess->ctx,
@@ -690,6 +769,14 @@ int llgo2_compile_unit(llgo2_session* sess,
         // inlines them and drops the body before object emission.
         {
             llvm::StringRef fnName = llfn->getName();
+            if (!ul.is_wasm && (fnName.ends_with(".init") || fnName.ends_with(".init$coro") || fnName.contains(".init."))) {
+                llvm::Triple modTriple(mod.getTargetTriple());
+                if (modTriple.isOSBinFormatMachO()) {
+                    llfn->setSection("__TEXT,__text_startup,regular,pure_instructions");
+                } else if (modTriple.isOSBinFormatELF()) {
+                    llfn->setSection(".text.startup");
+                }
+            }
             uint32_t hintLimit = (opts && opts->opt_level >= 3) ? 48u : 20u;
             if (avail_ext_syms.count(wf.name)) {
                 llfn->setLinkage(llvm::GlobalValue::AvailableExternallyLinkage);
@@ -699,7 +786,8 @@ int llgo2_compile_unit(llgo2_session* sess,
                 }
             } else {
                 llvm::StringRef baseName = fnName;
-                if (baseName.ends_with("$coro")) baseName = baseName.drop_back(5);
+                if (baseName.ends_with("$rescoro")) baseName = baseName.drop_back(8);
+                else if (baseName.ends_with("$coro")) baseName = baseName.drop_back(5);
                 else if (baseName.ends_with("$resume")) baseName = baseName.drop_back(7);
                 else if (baseName.ends_with("$alloc")) baseName = baseName.drop_back(6);
                 else if (baseName.ends_with("$spawn")) baseName = baseName.drop_back(6);
@@ -709,20 +797,29 @@ int llgo2_compile_unit(llgo2_session* sess,
                     llfn->setLinkage(llvm::GlobalValue::LinkOnceODRLinkage);
                 }
             }
+            bool isCoroBridge = llfn->hasFnAttribute("llgo2-coro") &&
+                !llfn->hasFnAttribute("llgo2-coro-cold") &&
+                fnName.ends_with("$coro") &&
+                ul.funcs_by_sym.count(wf.name.substr(0, wf.name.size() - 5) + "$resume") == 0;
+            bool isCompactCoro = llfn->hasFnAttribute("llgo2-coro") &&
+                !llfn->hasFnAttribute("llgo2-coro-cold") &&
+                fnName.ends_with("$coro");
             if (opts && opts->opt_level >= 2 &&
                 !llfn->hasFnAttribute(llvm::Attribute::NoInline) &&
-                !llfn->hasFnAttribute("llgo2-coro") && !llfn->hasFnAttribute("llgo2-coro-resume") &&
+                (!llfn->hasFnAttribute("llgo2-coro") || isCompactCoro) &&
+                !llfn->hasFnAttribute("llgo2-coro-resume") &&
                 !fnName.ends_with(".init") && !fnName.contains(".init.") &&
                 !fnName.contains("$gentry") &&
                 !fnName.contains("$alloc") && !fnName.contains("$gspawn")) {
                 bool addHint = false;
-                if (wf.values.size() <= hintLimit) {
+                if (!isCompactCoro && wf.values.size() <= hintLimit) {
                     for (const auto& v : wf.values) {
                         if (v.op == OpHeapAlloc) { addHint = true; break; }
                     }
                 }
-                // At -O3, also mark compact loop-free helper/leaf functions with InlineHint
-                // (strictly excluding defer/EH, concurrency, and interface-dispatch functions
+                // At -O3, also mark compact helper/leaf functions and tiny loop-free $coro
+                // helpers/bridges (e.g. push$coro, Memory.Load$coro, Execution.poll$coro) with InlineHint
+                // (strictly excluding defer/EH, concurrency, and multi-interface-dispatch functions
                 // so cold locked/defer helpers like loadLocked never poison large hot loops!).
                 if (!addHint && opts->opt_level >= 3 && wf.values.size() <= 160u && wf.blocks.size() <= 28u) {
                     bool hasBackedge = false;
@@ -732,18 +829,31 @@ int llgo2_compile_unit(llgo2_session* sess,
                         }
                         if (hasBackedge) break;
                     }
+                    bool allowLoop = !isCompactCoro && wf.values.size() <= 128u && wf.blocks.size() <= 16u;
+                    bool allowSingleIface = !hasBackedge &&
+                        ((isCoroBridge && wf.values.size() <= 48u && wf.blocks.size() <= 10u) ||
+                         isCompactCoro);
                     bool hasHeavyOp = false;
-                    if (!hasBackedge) {
+                    uint32_t ifaceCount = 0;
+                    if (!hasBackedge || allowLoop) {
                         for (const auto& v : wf.values) {
                             if (v.op == OpDeferPush || v.op == OpDeferRun || v.op == OpRecover ||
                                 v.op == OpGoSpawn || v.op == OpChanSend || v.op == OpChanRecv ||
-                                v.op == OpChanSelect || v.op == OpIfaceInvoke) {
+                                v.op == OpChanSelect ||
+                                (v.op == OpForeignCall && (v.flags & FlagNonBlocking) == 0)) {
                                 hasHeavyOp = true;
                                 break;
                             }
+                            if (v.op == OpIfaceInvoke) {
+                                ifaceCount++;
+                                if (!allowSingleIface || ifaceCount > 1u) {
+                                    hasHeavyOp = true;
+                                    break;
+                                }
+                            }
                         }
                     }
-                    if (!hasBackedge && !hasHeavyOp) {
+                    if ((!hasBackedge || allowLoop) && !hasHeavyOp) {
                         addHint = true;
                     }
                 }
@@ -800,10 +910,14 @@ int llgo2_compile_unit(llgo2_session* sess,
         bool has_recover = false;
         bool has_caller_introspect = false;
         bool has_unsafe_op = false;
+        bool has_blocking_foreign = false;
         for (const auto& v : wf.values) {
             if (v.op == OpDeferPush) has_defer_push = true;
             if (v.op == OpDeferRun && (v.aux_int == 2 || v.aux_int == 3 || v.aux_int == 4 || v.aux_int == 8)) has_dyn_defer = true;
             if (v.op == OpRecover) has_recover = true;
+            if (v.op == OpForeignCall && (v.flags & FlagNonBlocking) == 0 && !ul.is_wasm && !ul.is_embedded) {
+                has_blocking_foreign = true;
+            }
             if (v.op == OpCall &&
                 (v.aux_sym == "runtime.Caller" || v.aux_sym == "runtime.Callers" ||
                  v.aux_sym == "runtime.Stack" || v.aux_sym == "runtime/debug.Stack")) {
@@ -829,6 +943,16 @@ int llgo2_compile_unit(llgo2_session* sess,
         } else if (is_defer_fwd_wrapper) {
             llfn->addFnAttr("frame-pointer", "non-leaf");
         }
+        if (has_blocking_foreign) {
+            // Blocking CGo/syscall wrappers emit entersyscall/exitsyscall_slow + GC
+            // safepoints; keep larger helpers out-of-line so cold CGo branches never bloat
+            // pure-Go helpers (e.g. Memory.store / Memory.readAccess) past LLVM's inline budget,
+            // while tiny 1-call wrappers (e.g. wrapCgoAdd) still inline cleanly.
+            llfn->removeFnAttr(llvm::Attribute::InlineHint);
+            if (wf.values.size() > 32u) {
+                llfn->addFnAttr(llvm::Attribute::NoInline);
+            }
+        }
         auto isPkgInitSym = [](const std::string& name) -> bool {
             size_t end = name.size();
             size_t hash = name.rfind('#');
@@ -846,15 +970,24 @@ int llgo2_compile_unit(llgo2_session* sess,
             if (blk.values.size() > max_bb_vals) max_bb_vals = blk.values.size();
         }
         bool is_speed_opt = opts && (opts->opt_level >= 1 && opts->opt_level <= 3);
-        bool is_large_init = isPkgInitSym(wf.name) && ((is_speed_opt && wf.values.size() > 200) || wf.values.size() > 800);
+        bool is_pkg_init = isPkgInitSym(wf.name);
+        bool is_huge_init = is_pkg_init && wf.values.size() > 2500;
+        bool is_med_init = is_pkg_init && is_speed_opt && wf.values.size() > 200 && !is_huge_init;
         bool is_giant_setjmp = !use_dwarf_eh && has_defer_push && wf.values.size() > 500;
         bool is_giant_single_bb = max_bb_vals > 4000;
-        if (is_large_init || is_giant_setjmp || is_giant_single_bb) {
+        if (is_huge_init || is_giant_setjmp || is_giant_single_bb) {
             llfn->addFnAttr(llvm::Attribute::OptimizeNone);
             llfn->addFnAttr(llvm::Attribute::NoInline);
-            if (is_large_init) {
+            if (is_huge_init) {
                 llfn->addFnAttr(llvm::Attribute::Cold);
             }
+        } else if (is_med_init) {
+            // Compile medium package init() functions for size (-Os + Cold) instead of
+            // -O0 OptimizeNone: keeps compile time fast while shrinking init code ~2.5x
+            // and cutting startup execution time cleanly.
+            llfn->addFnAttr(llvm::Attribute::OptimizeForSize);
+            llfn->addFnAttr(llvm::Attribute::NoInline);
+            llfn->addFnAttr(llvm::Attribute::Cold);
         }
 
         std::vector<llvm::BasicBlock*> entryBBs(n_blks);
@@ -2714,7 +2847,8 @@ int llgo2_compile_unit(llgo2_session* sess,
     }
 
 
-    emit_module_epilogue(sess, mod, ul, gc_global_roots, entry_main, entry_main_is_coro, rt_init_flags, init_syms);
+    bool has_pgo_gen = (opts && opts->pgo_gen_dir != nullptr && opts->pgo_gen_dir[0] != '\0');
+    emit_module_epilogue(sess, mod, ul, gc_global_roots, entry_main, entry_main_is_coro, rt_init_flags, has_pgo_gen, init_syms);
 
     if (dib) {
         dib->finalize();
