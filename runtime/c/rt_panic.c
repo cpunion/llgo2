@@ -146,7 +146,7 @@ static LLGO2_COLD_SIZE void llgo2_panic_abort_ex(void* vtable, void* data, const
     const uintptr_t* pcs = snap_pcs;
     int64_t n = snap_len;
     if (!pcs || n <= 0) {
-#if (defined(__APPLE__) || defined(__linux__)) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
+#if (defined(__APPLE__) || defined(__linux__) || defined(_WIN32)) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
         uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
         uintptr_t shi = llgo2_current_stack_top();
         if (shi <= fp || (shi - fp) > (64u * 1024u * 1024u)) shi = 0;
@@ -428,7 +428,7 @@ static void llgo2_eh_cleanup(_Unwind_Reason_Code reason, struct _Unwind_Exceptio
 __attribute__((noinline))
 static void llgo2_capture_panic_snap(llgo2_eh_exception* ex) {
     if (!ex) return;
-#if (defined(__APPLE__) || defined(__linux__)) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
+#if (defined(__APPLE__) || defined(__linux__) || defined(_WIN32)) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
     uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
     uintptr_t shi = llgo2_current_stack_top();
     if (shi <= fp || (shi - fp) > (64u * 1024u * 1024u)) shi = 0;

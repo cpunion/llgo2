@@ -94,13 +94,26 @@ func ParseDirectives(sources []frontend.SourceFile, spec *target.Spec) Directive
 		if !fileImportsC(sf.Src) {
 			continue
 		}
+		inBlockComment := false
 		for _, line := range strings.Split(sf.Src, "\n") {
 			t := strings.TrimSpace(line)
-			if strings.HasPrefix(t, "//") {
+			if inBlockComment {
+				if endIdx := strings.Index(t, "*/"); endIdx >= 0 {
+					inBlockComment = false
+					t = t[:endIdx]
+				}
+				t = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(t), "*"))
+			} else if strings.HasPrefix(t, "//") {
 				t = strings.TrimSpace(strings.TrimPrefix(t, "//"))
-			} else if strings.HasPrefix(t, "/*") {
-				t = strings.TrimSpace(strings.TrimPrefix(t, "/*"))
-				t = strings.TrimSpace(strings.TrimSuffix(t, "*/"))
+			} else if idx := strings.Index(t, "/*"); idx >= 0 {
+				rest := t[idx+2:]
+				if endIdx := strings.Index(rest, "*/"); endIdx >= 0 {
+					t = rest[:endIdx]
+				} else {
+					inBlockComment = true
+					t = rest
+				}
+				t = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(t), "*"))
 			} else {
 				continue
 			}

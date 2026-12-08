@@ -2523,6 +2523,9 @@ func declareExternalFromSrcPkg(
 				IsCoro:        isCoroSym,
 				HasClosureEnv: len(fs.ParamNames) > 0 && srcPkg.Str(fs.ParamNames[0]) == ".env",
 			}
+			if fd.VariadicC && len(fd.ParamTypes) > 0 {
+				fd.ParamTypes = fd.ParamTypes[:len(fd.ParamTypes)-1]
+			}
 			classifyFuncDecl(spec, unit.Types, &fd)
 			declIdx[sym] = len(unit.Decls)
 			unit.Decls = append(unit.Decls, fd)
@@ -2532,11 +2535,16 @@ func declareExternalFromSrcPkg(
 	for _, ex := range srcPkg.Externals {
 		if !ex.IsGlobal && srcPkg.Str(ex.Sym) == lookupSym {
 			fd := backend.FuncDecl{
-				Sym:         sym,
-				ParamTypes:  prependCoroParams(shift(ex.ParamTypes)),
-				ResultTypes: shift(ex.ResultTypes),
-				IsExternal:  true,
-				IsCoro:      isCoroSym,
+				Sym:           sym,
+				ParamTypes:    prependCoroParams(shift(ex.ParamTypes)),
+				ResultTypes:   shift(ex.ResultTypes),
+				LinkNamespace: ex.LinkNamespace,
+				VariadicC:     (ex.Flags & hir.FlagVariadicC) != 0,
+				IsExternal:    true,
+				IsCoro:        isCoroSym,
+			}
+			if fd.VariadicC && len(fd.ParamTypes) > 0 {
+				fd.ParamTypes = fd.ParamTypes[:len(fd.ParamTypes)-1]
 			}
 			classifyFuncDecl(spec, unit.Types, &fd)
 			declIdx[sym] = len(unit.Decls)

@@ -201,3 +201,29 @@ func AbsVal(v int) int {
 		t.Fatalf("expected generated //go:linkname _Cfunc_abs C.abs in GoSources")
 	}
 }
+
+func TestParseDirectivesMultilineBlockComment(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	srcs := []frontend.SourceFile{{
+		Name: "pymod.go",
+		Src: `package pymod
+/*
+#cgo pkg-config: python3-embed
+ * #cgo CFLAGS: -DFOO=1
+#cgo CPPFLAGS: -I/opt/py/include
+#include <Python.h>
+*/
+import "C"
+`,
+	}}
+	d := ParseDirectives(srcs, spec)
+	if !reflect.DeepEqual(d.PkgConfig, []string{"python3-embed"}) {
+		t.Fatalf("unexpected PkgConfig: %v", d.PkgConfig)
+	}
+	if !reflect.DeepEqual(d.CFLAGS, []string{"-DFOO=1"}) {
+		t.Fatalf("unexpected CFLAGS: %v", d.CFLAGS)
+	}
+	if !reflect.DeepEqual(d.CPPFLAGS, []string{"-I/opt/py/include"}) {
+		t.Fatalf("unexpected CPPFLAGS: %v", d.CPPFLAGS)
+	}
+}

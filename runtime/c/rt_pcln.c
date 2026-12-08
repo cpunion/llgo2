@@ -83,9 +83,40 @@ LLGO2_RT_DEF int64_t llgo2_walk_fp_pairs(uintptr_t fp, uintptr_t stack_lo, uintp
     return n;
 }
 
+#if defined(_WIN32) && UINTPTR_MAX > 0xFFFFFFFFu
+static const char* pe_symtab_lookup(uintptr_t pc, uintptr_t* entry_out);
+
+static bool llgo2_win_str_ends_with(const char* s, size_t slen, const char* suf, size_t suflen) {
+    return slen >= suflen && memcmp(s + slen - suflen, suf, suflen) == 0;
+}
+
+static bool llgo2_win_is_skippable_sym(uintptr_t raw_pc) {
+    uintptr_t ent = 0;
+    const char* nm = pe_symtab_lookup(raw_pc - 1u, &ent);
+    if (!nm || !nm[0]) return false;
+    size_t len = strlen(nm);
+    if (strcmp(nm, "llgo2_sjlj_run_coro_step") == 0) return true;
+    if (llgo2_win_str_ends_with(nm, len, "$gentry", 7) ||
+        llgo2_win_str_ends_with(nm, len, "$gspawn", 7) ||
+        llgo2_win_str_ends_with(nm, len, "$thunk", 6) ||
+        llgo2_win_str_ends_with(nm, len, "$bound", 6) ||
+        llgo2_win_str_ends_with(nm, len, "$iface", 6) ||
+        llgo2_win_str_ends_with(nm, len, "$tfn", 4) ||
+        strstr(nm, ".defer$") != NULL) {
+        return true;
+    }
+    return false;
+}
+#endif
+
 static inline bool llgo2_is_skippable_rt_pc(uintptr_t raw_pc) {
     if (!raw_pc) return false;
-    return llgo2_pcln_is_wrapper_pc(raw_pc);
+    if (llgo2_pcln_is_wrapper_pc(raw_pc)) return true;
+#if defined(_WIN32) && UINTPTR_MAX > 0xFFFFFFFFu
+    return llgo2_win_is_skippable_sym(raw_pc);
+#else
+    return false;
+#endif
 }
 
 static int64_t llgo2_walk_fp_spliced(uintptr_t fp, uintptr_t stack_lo, uintptr_t stack_hi,

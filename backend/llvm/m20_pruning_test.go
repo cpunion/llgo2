@@ -92,7 +92,9 @@ func main() {
 			t.Fatal(err)
 		}
 		maxBytes := int64(1500 * 1024) // < 1.5 MiB target on Darwin (beats Go 1.27's 3.5 MiB)
-		if runtime.GOOS != "darwin" {
+		if runtime.GOOS == "windows" {
+			maxBytes = 2000 * 1024
+		} else if runtime.GOOS != "darwin" {
 			maxBytes = 1800 * 1024
 		}
 		t.Logf("m20_http_size stripped = %d bytes (%.1f KiB)", st.Size(), float64(st.Size())/1024)

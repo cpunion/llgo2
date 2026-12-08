@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -570,8 +571,7 @@ func linkCShared(spec *target.Spec, objs []string, runtimeObj string, extraLibs 
 		args = append(args, f)
 	}
 	args = append(args, "-o", outputPath)
-	cmd := exec.Command("clang", args...)
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := execClangLink(args); err != nil {
 		return fmt.Errorf("driver: shared library link failed: %v\n%s", err, string(out))
 	}
 	return nil
@@ -585,11 +585,57 @@ func linkObjects(objs []string, runtimeC string, extraLibs []string, outputPath 
 	args = append(args, "-lm")
 	args = append(args, extraLibs...)
 	args = append(args, "-o", outputPath)
-	cmd := exec.Command("clang", args...)
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := execClangLink(args); err != nil {
 		return fmt.Errorf("driver: link failed: %v\n%s", err, string(out))
 	}
 	return nil
+}
+
+func formatClangRspArg(arg string) string {
+	s := strings.ReplaceAll(arg, `\`, `/`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	return `"` + s + `"`
+}
+
+func formatClangRsp(args []string) string {
+	var b strings.Builder
+	for _, arg := range args {
+		b.WriteString(formatClangRspArg(arg))
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func shouldUseClangRsp(goos string, args []string) bool {
+	if goos == "windows" {
+		return true
+	}
+	total := 0
+	for _, a := range args {
+		total += len(a) + 1
+	}
+	return total > 8192
+}
+
+func execClangLink(args []string) ([]byte, error) {
+	if !shouldUseClangRsp(runtime.GOOS, args) {
+		return exec.Command("clang", args...).CombinedOutput()
+	}
+	rspFile, err := os.CreateTemp("", "llgo2-link-*.rsp")
+	if err != nil {
+		return exec.Command("clang", args...).CombinedOutput()
+	}
+	rspPath := rspFile.Name()
+	defer os.Remove(rspPath)
+	content := formatClangRsp(args)
+	if _, err := rspFile.WriteString(content); err != nil {
+		rspFile.Close()
+		return exec.Command("clang", args...).CombinedOutput()
+	}
+	if err := rspFile.Close(); err != nil {
+		return exec.Command("clang", args...).CombinedOutput()
+	}
+	return exec.Command("clang", "@"+rspPath).CombinedOutput()
 }
 
 

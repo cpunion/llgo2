@@ -225,3 +225,36 @@ func assertConstInt(t *testing.T, cp *CheckedPackage, name string, want int64) {
 		t.Fatalf("const %s = %d, want %d", name, got, want)
 	}
 }
+
+func TestLLGoLinkOnMethods(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	src := `package p
+type Key uint32
+// llgo:link Key.Get C.my_key_get
+func (k Key) Get() uintptr { return 0 }
+// llgo:link (*Key).Set C.my_key_set
+func (k *Key) Set(v uintptr) int32 { return 0 }
+//llgo:link Key.Del C.my_key_del
+func (k Key) Del() int32 { return 0 }
+`
+	cp, err := ParseAndCheck(Config{PkgPath: "p", GoVersion: "go1.26", Target: spec}, []SourceFile{{Name: "a.go", Src: src}})
+	if err != nil {
+		t.Fatalf("ParseAndCheck failed: %v", err)
+	}
+	want := map[string]string{
+		"Get": "my_key_get",
+		"Set": "my_key_set",
+		"Del": "my_key_del",
+	}
+	got := map[string]string{}
+	for fn, fm := range cp.Meta.FuncByObj {
+		if fm.Link != nil && fm.Link.Namespace == directive.LinkC {
+			got[fn.Name()] = fm.Link.Symbol
+		}
+	}
+	for name, sym := range want {
+		if got[name] != sym {
+			t.Fatalf("method %s link symbol = %q, want %q (all=%v)", name, got[name], sym, got)
+		}
+	}
+}

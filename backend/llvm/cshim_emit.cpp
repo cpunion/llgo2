@@ -1815,6 +1815,62 @@ int llgo2_compile_unit(llgo2_session* sess,
                     }
                     case OpGlobalAddr: {
                         if (lty->isVoidTy()) lty = ul.wordIntTy();
+                        if (wv.aux_sym.rfind("__llgo_py.", 0) == 0) {
+                            std::string rest = wv.aux_sym.substr(10);
+                            size_t dot = rest.rfind('.');
+                            std::string modName = (dot != std::string::npos) ? rest.substr(0, dot) : "builtins";
+                            std::string attrName = (dot != std::string::npos) ? rest.substr(dot + 1) : rest;
+                            auto getOrCreatePyGV = [&](const std::string& gname) -> llvm::GlobalVariable* {
+                                if (auto* existing = mod.getGlobalVariable(gname, true)) return existing;
+                                return new llvm::GlobalVariable(
+                                    mod, ptrTy, false, llvm::GlobalValue::LinkOnceODRLinkage,
+                                    llvm::ConstantPointerNull::get(ptrTy), gname);
+                            };
+                            llvm::GlobalVariable* modGV = getOrCreatePyGV("__llgo_py_mod." + modName);
+                            llvm::GlobalVariable* varGV = getOrCreatePyGV("__llgo_py_var." + modName + "." + attrName);
+                            llvm::MDBuilder mdb(sess->ctx);
+                            llvm::MDNode* coldW = mdb.createBranchWeights(1, 2000);
+                            llvm::Value* cachedVar = builder.CreateLoad(ptrTy, varGV, "py.var.cached");
+                            llvm::Value* varNull = builder.CreateICmpEQ(cachedVar, llvm::ConstantPointerNull::get(ptrTy));
+                            auto* initBB = llvm::BasicBlock::Create(sess->ctx, "py.var.init", llfn);
+                            auto* doneBB = llvm::BasicBlock::Create(sess->ctx, "py.var.done", llfn);
+                            auto* brVar = builder.CreateCondBr(varNull, initBB, doneBB);
+                            brVar->setMetadata(llvm::LLVMContext::MD_prof, coldW);
+
+                            builder.SetInsertPoint(initBB);
+                            llvm::Value* cachedMod = builder.CreateLoad(ptrTy, modGV, "py.vmod.cached");
+                            llvm::Value* modNull = builder.CreateICmpEQ(cachedMod, llvm::ConstantPointerNull::get(ptrTy));
+                            auto* impBB = llvm::BasicBlock::Create(sess->ctx, "py.vmod.imp", llfn);
+                            auto* attrBB = llvm::BasicBlock::Create(sess->ctx, "py.vmod.attr", llfn);
+                            auto* brMod = builder.CreateCondBr(modNull, impBB, attrBB);
+                            brMod->setMetadata(llvm::LLVMContext::MD_prof, coldW);
+
+                            builder.SetInsertPoint(impBB);
+                            emit_ensure_py_init(fctx);
+                            llvm::BasicBlock* impEndBB = builder.GetInsertBlock();
+                            auto* impFT = llvm::FunctionType::get(ptrTy, {ptrTy}, false);
+                            llvm::Value* loadedMod = builder.CreateCall(
+                                mod.getOrInsertFunction("PyImport_ImportModule", impFT),
+                                {fctx.getOrMakeCStrGV(modName, ".py.mod")});
+                            builder.CreateStore(loadedMod, modGV);
+                            builder.CreateBr(attrBB);
+
+                            builder.SetInsertPoint(attrBB);
+                            auto* modPhi = builder.CreatePHI(ptrTy, 2, "py.vmod");
+                            modPhi->addIncoming(cachedMod, initBB);
+                            modPhi->addIncoming(loadedMod, impEndBB);
+                            auto* getAttrFT = llvm::FunctionType::get(ptrTy, {ptrTy, ptrTy}, false);
+                            llvm::Value* resolvedVar = builder.CreateCall(
+                                mod.getOrInsertFunction("PyObject_GetAttrString", getAttrFT),
+                                {modPhi, fctx.getOrMakeCStrGV(attrName, ".py.attr")});
+                            builder.CreateStore(resolvedVar, varGV);
+                            builder.CreateBr(doneBB);
+
+                            builder.SetInsertPoint(doneBB);
+                            exitBBs[bi] = doneBB;
+                            llvals[vid] = varGV;
+                            break;
+                        }
                         if (wv.type > 0 && wv.type < ul.types.size() && ul.types[wv.type].size == 0) {
                             auto itg = ul.globals_by_sym.find(wv.aux_sym);
                             if (itg != ul.globals_by_sym.end() &&

@@ -4,6 +4,25 @@
 
 namespace llgo2 {
 
+bool is_direct_iface_type(const UnitLowering& ul, uint32_t tid, int depth) {
+    if (tid == 0 || tid >= ul.types.size() || depth > 16) return false;
+    const auto& td = ul.types[tid];
+    switch (td.kind) {
+        case TypePointer:
+        case TypeMap:
+        case TypeChan:
+        case TypeUnsafePtr:
+        case TypeSignature:
+            return true;
+        case TypeArray:
+            return td.length == 1 && is_direct_iface_type(ul, td.elem, depth + 1);
+        case TypeStruct:
+            return td.fields.size() == 1 && is_direct_iface_type(ul, td.fields[0].type, depth + 1);
+        default:
+            return false;
+    }
+}
+
 static llvm::Constant* rtti_engine(llgo2_session* sess,
                                    llvm::Module& mod,
                                    UnitLowering& ul,
@@ -275,7 +294,11 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
             case TypeSlice: return "[]" + typeDisplayName(td.elem, depth + 1);
             case TypeArray: return "[" + std::to_string(td.length) + "]" + typeDisplayName(td.elem, depth + 1);
             case TypeMap: return "map[" + typeDisplayName(td.key, depth + 1) + "]" + typeDisplayName(td.elem, depth + 1);
-            case TypeChan: return "chan " + typeDisplayName(td.elem, depth + 1);
+            case TypeChan: {
+                int64_t dir = (td.length >= 1 && td.length <= 3) ? td.length : 3;
+                std::string pfx = (dir == 1) ? "<-chan " : (dir == 2) ? "chan<- " : "chan ";
+                return pfx + typeDisplayName(td.elem, depth + 1);
+            }
             case TypeInterface: {
                 if (td.fields.empty()) return "interface {}";
                 std::string s = "interface { ";
@@ -309,10 +332,25 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
                 return s + " }";
             }
             case TypeSignature: {
+                size_t lastParam = td.fields.size();
+                for (size_t i = 0; i < td.fields.size(); i++) {
+                    if (td.fields[i].offset == 0) lastParam = i;
+                }
                 std::string ps, rs;
                 size_t rc = 0;
-                for (const auto& fd : td.fields) {
-                    std::string ft = typeDisplayName(fd.type, depth + 1);
+                for (size_t i = 0; i < td.fields.size(); i++) {
+                    const auto& fd = td.fields[i];
+                    std::string ft;
+                    if (td.length != 0 && i == lastParam) {
+                        if (fd.type > 0 && fd.type < ul.types.size() && ul.types[fd.type].kind == TypeSlice) {
+                            ft = "..." + typeDisplayName(ul.types[fd.type].elem, depth + 1);
+                        } else {
+                            ft = typeDisplayName(fd.type, depth + 1);
+                            if (ft.rfind("[]", 0) == 0) ft = "..." + ft.substr(2);
+                        }
+                    } else {
+                        ft = typeDisplayName(fd.type, depth + 1);
+                    }
                     if (fd.offset == 0) {
                         if (!ps.empty()) ps += ", ";
                         ps += ft;
@@ -362,7 +400,11 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
             case TypeSlice: return "[]" + typeCanonicalKey(td.elem, depth + 1);
             case TypeArray: return "[" + std::to_string(td.length) + "]" + typeCanonicalKey(td.elem, depth + 1);
             case TypeMap: return "map[" + typeCanonicalKey(td.key, depth + 1) + "]" + typeCanonicalKey(td.elem, depth + 1);
-            case TypeChan: return "chan(" + typeCanonicalKey(td.elem, depth + 1) + ")";
+            case TypeChan: {
+                int64_t dir = (td.length >= 1 && td.length <= 3) ? td.length : 3;
+                std::string pfx = (dir == 1) ? "<-chan(" : (dir == 2) ? "chan<-(" : "chan(";
+                return pfx + typeCanonicalKey(td.elem, depth + 1) + ")";
+            }
             case TypeInterface: {
                 if (td.fields.empty()) return "interface{}";
                 std::string s = "interface{";
@@ -584,35 +626,64 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
         llvm::GlobalVariable* wrapGV = nullptr;
         llvm::StructType* wrapTy = nullptr;
         uint32_t methodsBodyIdx = 0;
-        uint16_t xcount = 0;
         std::vector<uint32_t> methodTids;
     };
-    std::unordered_map<uint32_t, DeferredMtypInfo> deferredMtypByTid;
+    struct DeferredImethodInfo {
+        llvm::GlobalVariable* imGV = nullptr;
+        llvm::ArrayType* imArrTy = nullptr;
+        std::vector<uint32_t> fieldTids;
+    };
+    std::unordered_map<llvm::Constant*, DeferredMtypInfo> deferredMtypByPtr;
+    std::unordered_map<llvm::Constant*, DeferredImethodInfo> deferredImethodByPtr;
     std::function<llvm::Constant*(uint32_t, const std::string&, uint64_t, llvm::Constant*, int64_t, bool)> buildRType;
-    auto flushDeferredMtyp = [&](uint32_t ftid) {
-        auto it = deferredMtypByTid.find(ftid);
-        if (it == deferredMtypByTid.end()) return;
-        DeferredMtypInfo info = std::move(it->second);
-        deferredMtypByTid.erase(it);
-        llvm::Constant* z32 = llvm::ConstantInt::get(i32TyTop, 0);
-        llvm::Constant* o32 = llvm::ConstantInt::get(i32TyTop, 1);
-        for (size_t mi = 0; mi < info.xcount && mi < info.methodTids.size(); mi++) {
-            uint32_t mtid = info.methodTids[mi];
-            if (mtid == 0 || mtid >= ul.types.size()) continue;
-            const auto& mtd = ul.types[mtid];
-            if (mtd.kind == TypeSignature && mtd.fields.empty() && mtd.length == 0) continue;
-            inMethodSigDepth++;
-            llvm::Constant* mtypeRT = buildRType(mtid, "", 0, nullptr, 0, true);
-            inMethodSigDepth--;
-            llvm::Constant* slotIdx[5] = {
-                z32, o32,
-                llvm::ConstantInt::get(i32TyTop, info.methodsBodyIdx),
-                llvm::ConstantInt::get(i32TyTop, static_cast<uint32_t>(mi)),
-                o32,
-            };
-            llvm::Constant* slotPtr = llvm::ConstantExpr::getInBoundsGetElementPtr(
-                info.wrapTy, info.wrapGV, llvm::ArrayRef<llvm::Constant*>(slotIdx, 5));
-            ul.typeoff_regs.push_back({slotPtr, mtypeRT});
+    auto flushDeferredMtyp = [&](llvm::Constant* rtPtr) {
+        if (!rtPtr) return;
+        if (auto it = deferredMtypByPtr.find(rtPtr); it != deferredMtypByPtr.end()) {
+            DeferredMtypInfo info = std::move(it->second);
+            deferredMtypByPtr.erase(it);
+            llvm::Constant* z32 = llvm::ConstantInt::get(i32TyTop, 0);
+            llvm::Constant* o32 = llvm::ConstantInt::get(i32TyTop, 1);
+            for (size_t mi = 0; mi < info.methodTids.size(); mi++) {
+                uint32_t mtid = info.methodTids[mi];
+                if (mtid == 0 || mtid >= ul.types.size()) continue;
+                const auto& mtd = ul.types[mtid];
+                if (mtd.kind == TypeSignature && mtd.fields.empty() && mtd.length == 0) continue;
+                inMethodSigDepth++;
+                llvm::Constant* mtypeRT = buildRType(mtid, "", 0, nullptr, 0, true);
+                inMethodSigDepth--;
+                llvm::Constant* slotIdx[5] = {
+                    z32, o32,
+                    llvm::ConstantInt::get(i32TyTop, info.methodsBodyIdx),
+                    llvm::ConstantInt::get(i32TyTop, static_cast<uint32_t>(mi)),
+                    o32,
+                };
+                llvm::Constant* slotPtr = llvm::ConstantExpr::getInBoundsGetElementPtr(
+                    info.wrapTy, info.wrapGV, llvm::ArrayRef<llvm::Constant*>(slotIdx, 5));
+                ul.typeoff_regs.push_back({slotPtr, mtypeRT});
+            }
+        }
+        if (auto it = deferredImethodByPtr.find(rtPtr); it != deferredImethodByPtr.end()) {
+            DeferredImethodInfo info = std::move(it->second);
+            deferredImethodByPtr.erase(it);
+            llvm::Constant* z32 = llvm::ConstantInt::get(i32TyTop, 0);
+            llvm::Constant* o32 = llvm::ConstantInt::get(i32TyTop, 1);
+            for (size_t ii = 0; ii < info.fieldTids.size(); ii++) {
+                uint32_t mtid = info.fieldTids[ii];
+                if (mtid == 0 || mtid >= ul.types.size()) continue;
+                const auto& mtd = ul.types[mtid];
+                if (mtd.kind == TypeSignature && mtd.fields.empty() && mtd.length == 0) continue;
+                inMethodSigDepth++;
+                llvm::Constant* mtypeRT = buildRType(mtid, "", 0, nullptr, 0, true);
+                inMethodSigDepth--;
+                llvm::Constant* slotIdx[3] = {
+                    z32,
+                    llvm::ConstantInt::get(i32TyTop, static_cast<uint32_t>(ii)),
+                    o32,
+                };
+                llvm::Constant* slotPtr = llvm::ConstantExpr::getInBoundsGetElementPtr(
+                    info.imArrTy, info.imGV, llvm::ArrayRef<llvm::Constant*>(slotIdx, 3));
+                ul.typeoff_regs.push_back({slotPtr, mtypeRT});
+            }
         }
     };
     buildRType = [&](uint32_t tid, const std::string& overrideSym, uint64_t overrideHash,
@@ -620,7 +691,7 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
         if (useCache && tid < ul.types.size()) {
             if (auto it = rtypeCacheByTid.find(tid); it != rtypeCacheByTid.end()) {
                 if (inMethodSigDepth == 0) {
-                    flushDeferredMtyp(tid);
+                    flushDeferredMtyp(it->second);
                 }
                 return it->second;
             }
@@ -671,9 +742,7 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
         // Go 1.22-1.25 store DirectIface in Kind_ (abi.KindDirectIface = 1<<5);
         // Go 1.26+ moved DirectIface to TFlag (abi.TFlagDirectIface = 1<<5).
         // With ADR-08 Option 2, KindFunc is a 1-word *funcval -> DirectIface (0-alloc func->any)!
-        bool isDirectIface = (hirKind == TypePointer || hirKind == TypeMap ||
-                              hirKind == TypeChan || hirKind == TypeUnsafePtr ||
-                              hirKind == TypeSignature);
+        bool isDirectIface = is_direct_iface_type(ul, tid);
         if (isDirectIface && ul.goroot_minor < 26) {
             abiKind |= (1u << 5);
         }
@@ -685,11 +754,13 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
         if (isCanonical) {
             if (auto it = rtypeCacheByCanonSym.find(canonSym); it != rtypeCacheByCanonSym.end()) {
                 if (tid < ul.types.size()) rtypeCacheByTid[tid] = it->second;
+                if (inMethodSigDepth == 0) flushDeferredMtyp(it->second);
                 return it->second;
             }
         } else if (!canonKey.empty()) {
             if (auto it = ul.rtypes_by_canon.find(canonKey); it != ul.rtypes_by_canon.end()) {
                 if (tid < ul.types.size()) rtypeCacheByTid[tid] = it->second;
+                if (inMethodSigDepth == 0) flushDeferredMtyp(it->second);
                 return it->second;
             }
         }
@@ -703,9 +774,11 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
         std::string rawSym = abiDisplay.empty() ? shortPkgDisplayName(stripLocalTags(canonKey)) : abiDisplay;
         uint64_t hash64 = effOverrideHash != 0 ? effOverrideHash : fnv1a64(canonKey.empty() ? rawSym : canonKey);
 
-        bool isBasicNamed = (hirKind >= TypeBool && hirKind <= TypeUnsafePtr) ||
-                            hirKind == TypeComplex64 || hirKind == TypeComplex128;
-        bool isNamed = isBasicNamed || (tid < ul.types.size() && !ul.types[tid].name.empty());
+        bool hasUserName = (tid < ul.types.size() && !ul.types[tid].name.empty());
+        bool isBasicNamed = !hasUserName &&
+                            ((hirKind >= TypeBool && hirKind <= TypeUnsafePtr) ||
+                             hirKind == TypeComplex64 || hirKind == TypeComplex128);
+        bool isNamed = isBasicNamed || hasUserName;
         std::vector<std::string> typeMethods;
         std::vector<uint32_t> typeMethodTids;
         if (hirKind != TypeInterface && tid < ul.types.size()) {
@@ -729,7 +802,7 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
             }
         }
         std::string typePkgPath;
-        if (hirKind == TypeUnsafePtr) {
+        if (hirKind == TypeUnsafePtr && !hasUserName) {
             typePkgPath = "unsafe";
         } else if (isNamed && !isBasicNamed) {
             typePkgPath = extractTypePkgPath(cleanRawNamed);
@@ -1378,8 +1451,10 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
             llvm::Constant* elemRT = (etid > 0 && etid < ul.types.size())
                 ? buildRType(etid, "", 0, nullptr, 0, true)
                 : llvm::ConstantPointerNull::get(ptrTy);
+            int64_t chanDir = (tid < ul.types.size() && ul.types[tid].length >= 1 && ul.types[tid].length <= 3)
+                ? ul.types[tid].length : 3;
             bodyVals.push_back(elemRT);
-            bodyVals.push_back(llvm::ConstantInt::get(wordTyTop, 3)); // BothDir
+            bodyVals.push_back(llvm::ConstantInt::get(wordTyTop, chanDir));
         } else if (hirKind == TypeStruct || hirKind == TypeVector) {
             const auto& fds = (tid < ul.types.size()) ? ul.types[tid].fields : std::vector<WireField>{};
             // Per Go runtime ABI, StructType.PkgPath is non-empty iff the struct has an unexported field
@@ -1509,6 +1584,13 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
                         }
                     }
                     inMethodSigDepth--;
+                } else if (inMethodSigDepth > 0 && tid < ul.types.size() && !imElems.empty()) {
+                    std::vector<uint32_t> ftids;
+                    ftids.reserve(imElems.size());
+                    for (size_t ii = 0; ii < imElems.size() && ii < ul.types[tid].fields.size(); ii++) {
+                        ftids.push_back(ul.types[tid].fields[ii].type);
+                    }
+                    deferredImethodByPtr[rtPtr] = DeferredImethodInfo{imGV, imArrTy, std::move(ftids)};
                 }
                 bodyVals.push_back(llvm::ConstantStruct::get(ul.sliceStructTy(), {
                     imGV,
@@ -1792,8 +1874,8 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
                     tfnOff,
                 }));
             }
-            if (inMethodSigDepth > 0 && uncommonXCount > 0 && tid > 0 && tid < ul.types.size()) {
-                deferredMtypByTid[tid] = DeferredMtypInfo{wrapGV, wrapTy, uncommonMethodsBodyIdx, uncommonXCount, typeMethodTids};
+            if (inMethodSigDepth > 0 && !typeMethodTids.empty() && tid > 0 && tid < ul.types.size()) {
+                deferredMtypByPtr[rtPtr] = DeferredMtypInfo{wrapGV, wrapTy, uncommonMethodsBodyIdx, typeMethodTids};
             }
             bodyVals.push_back(llvm::ConstantArray::get(uncommonMethodsArrTy, mElems));
         }
@@ -1836,7 +1918,8 @@ static llvm::Constant* rtti_engine(llgo2_session* sess,
             }
         }
         if (hirKind == TypeMap || hirKind == TypeSlice || hirKind == TypeChan ||
-            hirKind == TypeArray || hirKind == TypeSignature) {
+            hirKind == TypeArray || hirKind == TypeSignature ||
+            (hirKind == TypeStruct && !isNamed)) {
             ul.typelink_regs.push_back(rtPtr);
         }
         return rtPtr;

@@ -21,6 +21,7 @@ import (
 	"github.com/xgo-dev/llgo2/driver/builddag"
 	"github.com/xgo-dev/llgo2/driver/exportcache"
 	"github.com/xgo-dev/llgo2/driver/firmware"
+	"github.com/xgo-dev/llgo2/driver/native"
 	"github.com/xgo-dev/llgo2/driver/reach"
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/hir"
@@ -1176,7 +1177,11 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			out.objs = append(out.objs, cgoObjsByPath[pf.ImportPath]...)
 			out.extraLinkFlags = append(out.extraLinkFlags, cgoFlagsByPath[pf.ImportPath]...)
 			if pkgKind == directive.PkgLinkExtern && pkgArg != "" {
-				out.extraLinkFlags = append(out.extraLinkFlags, strings.Fields(pkgArg)...)
+				lf, err := native.ExpandFlags(pkgArg)
+				if err != nil {
+					return fmt.Errorf("expand link flags for %s: %w", impPath, err)
+				}
+				out.extraLinkFlags = append(out.extraLinkFlags, native.NormalizeLinkFlags(lf)...)
 			}
 			if req.Target.GOOS == "darwin" {
 				if len(pf.DarwinFrameworks) > 0 {
@@ -1347,7 +1352,11 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		out.objs = append(out.objs, cgoObjsByPath[pf.ImportPath]...)
 		out.extraLinkFlags = append(out.extraLinkFlags, cgoFlagsByPath[pf.ImportPath]...)
 		if reader.Pkg.PkgKind == directive.PkgLinkExtern && reader.Pkg.PkgArg != "" {
-			out.extraLinkFlags = append(out.extraLinkFlags, strings.Fields(reader.Pkg.PkgArg)...)
+			lf, err := native.ExpandFlags(reader.Pkg.PkgArg)
+			if err != nil {
+				return fmt.Errorf("expand link flags for %s: %w", impPath, err)
+			}
+			out.extraLinkFlags = append(out.extraLinkFlags, native.NormalizeLinkFlags(lf)...)
 		}
 		if req.Target.GOOS == "darwin" {
 			if len(pf.DarwinFrameworks) > 0 {

@@ -54,3 +54,48 @@ func TestCompileUnitHeaderInvalidation(t *testing.T) {
 		t.Fatalf("expected cache miss after header edit: hit=%v err=%v", hit3, err)
 	}
 }
+
+func TestExpandFlagsAlternativesAndEnv(t *testing.T) {
+	t.Setenv("LLGO_TEST_ENV_EMPTY", "")
+	t.Setenv("LLGO_TEST_ENV_SET", "-L/opt/py -lpython3")
+
+	flags, err := ExpandFlags("$LLGO_TEST_ENV_EMPTY; ${LLGO_TEST_ENV_SET} -lm;")
+	if err != nil {
+		t.Fatalf("ExpandFlags fallback failed: %v", err)
+	}
+	want := []string{"-L/opt/py", "-lpython3", "-lm"}
+	if len(flags) != len(want) {
+		t.Fatalf("ExpandFlags got %v, want %v", flags, want)
+	}
+	for i := range want {
+		if flags[i] != want[i] {
+			t.Fatalf("ExpandFlags[%d] = %q, want %q", i, flags[i], want[i])
+		}
+	}
+
+	if got, err := ExpandFlags("  $LLGO_TEST_ENV_EMPTY ; "); err != nil || len(got) != 0 {
+		t.Fatalf("ExpandFlags all-empty got (%v, %v), want (nil, nil)", got, err)
+	}
+	if _, err := ExpandFlags("$(pkg-config --libs __nonexistent_pkg_llgo2__)"); err == nil {
+		t.Fatal("expected error for missing pkg-config package without fallback")
+	}
+}
+
+func TestNormalizeLinkFlags(t *testing.T) {
+	check := func(in, want []string) {
+		t.Helper()
+		got := NormalizeLinkFlags(in)
+		if len(got) != len(want) {
+			t.Fatalf("NormalizeLinkFlags(%v) = %v, want %v", in, got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("NormalizeLinkFlags(%v)[%d] = %q, want %q", in, i, got[i], want[i])
+			}
+		}
+	}
+	check([]string{"c++"}, []string{"-lc++"})
+	check([]string{"/opt/foo/bar", "-pthread"}, []string{"-lbar", "-L/opt/foo", "-pthread"})
+	check([]string{"-lm", "-lc++"}, []string{"-lm", "-lc++"})
+	check([]string{"/path/to/libfoo.a"}, []string{"/path/to/libfoo.a"})
+}

@@ -70,8 +70,8 @@ var _ = unsafe.Pointer(nil)
 	if err != nil {
 		t.Fatalf("CompilePackage windows/386: %v", err)
 	}
-	if !strings.Contains(res386.IR, "define x86_stdcallcc i32 @WndProc(") {
-		t.Fatalf("expected define x86_stdcallcc @WndProc in windows/386 IR, got:\n%s", res386.IR)
+	if !strings.Contains(res386.IR, "declare x86_stdcallcc i32 @WndProc(") {
+		t.Fatalf("expected declare x86_stdcallcc @WndProc in windows/386 IR, got:\n%s", res386.IR)
 	}
 	if !strings.Contains(res386.IR, "declare x86_stdcallcc i32 @DefWndProc(") {
 		t.Fatalf("expected declare x86_stdcallcc @DefWndProc in windows/386 IR, got:\n%s", res386.IR)
@@ -139,6 +139,14 @@ static MockPyObj* make_obj(int kind, const char* name) {
 
 void* PyImport_ImportModule(const char* name) {
     return make_obj(1, name);
+}
+
+int Py_IsInitialized(void) {
+    return 1;
+}
+
+void Py_InitializeEx(int initsigs) {
+    (void)initsigs;
 }
 
 void* PyObject_GetAttrString(void* mod, const char* attr) {

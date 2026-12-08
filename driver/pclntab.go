@@ -684,8 +684,8 @@ func extractPEObjPCLN(objPath string) (*objPCLN, error) {
 		if !ok {
 			continue
 		}
-		// IMAGE_SYM_CLASS_EXTERNAL = 2
-		if s.StorageClass != 2 {
+		// IMAGE_SYM_CLASS_EXTERNAL = 2, IMAGE_SYM_CLASS_STATIC = 3
+		if s.StorageClass != 2 && (s.StorageClass != 3 || strings.HasPrefix(s.Name, ".") || !isGoPCLNSym(s.Name, false)) {
 			continue
 		}
 		syms = append(syms, textSym{

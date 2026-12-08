@@ -4,11 +4,15 @@ import (
 	"fmt"
 	"go/constant"
 	"math"
+	"regexp"
+	"strings"
 
 	"github.com/xgo-dev/llgo2/directive"
 	"github.com/xgo-dev/llgo2/internal/gofront/syntax"
 	"github.com/xgo-dev/llgo2/internal/gofront/types2"
 )
+
+var asmRegPlaceholderRe = regexp.MustCompile(`\{([a-zA-Z_][a-zA-Z0-9_]*)\}`)
 
 func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 	if e == nil {
@@ -447,6 +451,10 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 			return Expr{Kind: ExprConvert, Type: tid, Args: []Expr{inner}, Line: line}
 		}
 
+		if calleeFn := fb.resolveCallTargetFunc(x.Fun); calleeFn != nil && fb.funcBuiltinOp(calleeFn) == directive.BuiltinAsm {
+			return fb.lowerAsmCall(calleeFn, tid, x.ArgList, line)
+		}
+
 		args := fb.lowerExprs(x.ArgList)
 		// Box any concrete args passed to interface parameters & pack Go variadic args into slice.
 		// Use .Underlying() so named function types (e.g. context.CancelCauseFunc, http.HandlerFunc) are handled!
@@ -480,21 +488,12 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 							if (fb.b.pkg.Funcs[fid].Flags & FlagUintptrEscapes) != 0 {
 								isUintptrEscapes = true
 							}
-						} else if fn.Pkg() != nil && fb.b.deps != nil {
-							if dp := fb.b.deps[fn.Pkg().Path()]; dp != nil {
-								targetSym := FuncSymbol(fn)
-								for fi := range dp.Funcs {
-									fs := &dp.Funcs[fi]
-									if dp.Str(fs.Sym) == targetSym || dp.Str(fs.Name) == fn.Name() {
-										if (fs.Flags & FlagVariadicC) != 0 {
-											isCVariadic = true
-										}
-										if (fs.Flags & FlagUintptrEscapes) != 0 {
-											isUintptrEscapes = true
-										}
-										break
-									}
-								}
+						} else if _, fs := fb.b.lookupDepFunc(fn); fs != nil {
+							if (fs.Flags & FlagVariadicC) != 0 {
+								isCVariadic = true
+							}
+							if (fs.Flags & FlagUintptrEscapes) != 0 {
+								isUintptrEscapes = true
 							}
 						}
 					}
@@ -828,6 +827,102 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 		return Expr{Kind: ExprIndex, Type: tid, Args: []Expr{baseExpr, idxExpr}, Line: line}
 	}
 	return Expr{Kind: ExprInvalid, Type: tid, Line: line}
+}
+
+func (fb *funcBuilder) resolveCallTargetFunc(fun syntax.Expr) *types2.Func {
+	switch f := fun.(type) {
+	case *syntax.Name:
+		fn, _ := fb.objOf(f).(*types2.Func)
+		return fn
+	case *syntax.SelectorExpr:
+		if sel := fb.b.cp.Info.Selections[f]; sel != nil {
+			fn, _ := sel.Obj().(*types2.Func)
+			return fn
+		}
+		fn, _ := fb.b.cp.Info.Uses[f.Sel].(*types2.Func)
+		return fn
+	}
+	return nil
+}
+
+func (fb *funcBuilder) funcBuiltinOp(fn *types2.Func) directive.BuiltinOp {
+	if fn == nil {
+		return directive.BuiltinNone
+	}
+	if fid, ok := fb.b.funcMap[fn]; ok {
+		return fb.b.pkg.Funcs[fid].BuiltinOp
+	}
+	if _, fs := fb.b.lookupDepFunc(fn); fs != nil {
+		return fs.BuiltinOp
+	}
+	return directive.BuiltinNone
+}
+
+func (fb *funcBuilder) makeAsmBuiltinExpr(fn *types2.Func, tid TypeID, args []Expr, line uint32) Expr {
+	if fid, ok := fb.b.funcMap[fn]; ok {
+		return Expr{Kind: ExprBuiltin, Type: tid, FuncRef: fid, Builtin: directive.BuiltinAsm, Args: args, Line: line}
+	}
+	symID := fb.b.recordExternalFunc(fn)
+	return Expr{Kind: ExprBuiltin, Type: tid, ExtSym: symID, Builtin: directive.BuiltinAsm, Args: args, Line: line}
+}
+
+func (fb *funcBuilder) lowerAsmCall(fn *types2.Func, tid TypeID, argExprs []syntax.Expr, line uint32) Expr {
+	if len(argExprs) == 0 {
+		return Expr{Kind: ExprInvalid, Type: tid, Line: line}
+	}
+	if len(argExprs) == 1 {
+		strTid := fb.b.internType(types2.Typ[types2.String])
+		emptyC := Expr{Kind: ExprConstString, Type: strTid, StrVal: fb.b.pkg.Intern(""), Line: line}
+		return fb.makeAsmBuiltinExpr(fn, tid, []Expr{fb.lowerExpr(argExprs[0]), emptyC}, line)
+	}
+	asmTemplate := ""
+	if tv := fb.b.cp.Info.Types[argExprs[0]]; tv.Value != nil && tv.Value.Kind() == constant.String {
+		asmTemplate = constant.StringVal(tv.Value)
+	}
+	regs := make(map[string]Expr)
+	if cl, ok := argExprs[1].(*syntax.CompositeLit); ok {
+		for _, elt := range cl.ElemList {
+			kv, ok := elt.(*syntax.KeyValueExpr)
+			if !ok {
+				continue
+			}
+			ktv := fb.b.cp.Info.Types[kv.Key]
+			if ktv.Value == nil || ktv.Value.Kind() != constant.String {
+				continue
+			}
+			regs[constant.StringVal(ktv.Value)] = fb.lowerExpr(kv.Value)
+		}
+	}
+	var constraints []string
+	var inputExprs []Expr
+	regIdx := make(map[string]int)
+	nextIdx := 0
+	if strings.Contains(asmTemplate, "{}") {
+		asmTemplate = strings.ReplaceAll(asmTemplate, "{}", "$0")
+		constraints = append(constraints, "=&r")
+		nextIdx = 1
+	}
+	finalAsm := asmRegPlaceholderRe.ReplaceAllStringFunc(asmTemplate, func(m string) string {
+		name := m[1 : len(m)-1]
+		valExpr, exists := regs[name]
+		if !exists {
+			return m
+		}
+		idx, seen := regIdx[name]
+		if !seen {
+			idx = nextIdx
+			nextIdx++
+			regIdx[name] = idx
+			inputExprs = append(inputExprs, valExpr)
+			constraints = append(constraints, "r")
+		}
+		return fmt.Sprintf("$%d", idx)
+	})
+	strTid := fb.b.internType(types2.Typ[types2.String])
+	a0 := Expr{Kind: ExprConstString, Type: strTid, StrVal: fb.b.pkg.Intern(finalAsm), Line: line}
+	a1 := Expr{Kind: ExprConstString, Type: strTid, StrVal: fb.b.pkg.Intern(strings.Join(constraints, ",")), Line: line}
+	callArgs := append([]Expr{a0, a1}, inputExprs...)
+	return fb.makeAsmBuiltinExpr(fn, tid, callArgs, line)
 }
 
 func (fb *funcBuilder) makeLocalFuncCall(fid FuncID, tid TypeID, args []Expr, line uint32) Expr {

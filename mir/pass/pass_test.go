@@ -1013,3 +1013,38 @@ func TestPromoteNonEscapingLoopCellPtrsEliminatesSlotPtr(t *testing.T) {
 		}
 	}
 }
+
+func TestDevirtKeepsIfaceWrapperForOpAllocPointerReceiver(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	pkg := hir.NewPackage("main", "main", "go1.26", "darwin/arm64")
+	// Type 0: T struct, Type 1: *T, Type 2: I interface, Type 3: int
+	pkg.Types = []hir.TypeDesc{
+		{Kind: hir.TypeStruct, Size: 8, Align: 8},
+		{Kind: hir.TypePointer, Size: 8, Align: 8, Elem: 0, HasPointers: true},
+		{Kind: hir.TypeInterface, Size: 16, Align: 8, HasPointers: true},
+		{Kind: hir.TypeInt, Size: 8, Align: 8},
+	}
+	pkg.VTables = []hir.VTableDesc{
+		{
+			ConcreteType: 1,
+			IfaceType:    2,
+			Methods:      []hir.StrID{pkg.Intern("main.T.Demo1$iface")},
+		},
+	}
+
+	fn := mir.NewFunc("main.testNamed1", spec)
+	slot := fn.Emit(0, mir.OpAlloc, 0, 8, "t", 0, 1, 0) // OpAlloc holds pointee Type 0, yields ptr at LLVM level!
+	mk := fn.Emit(0, mir.OpMakeInterface, 2, 0, "*main.T", 0, 2, slot)
+	inv := fn.Emit(0, mir.OpIfaceInvoke, 3, 0, "Demo1", 0, 3, mk, slot)
+	fn.SetReturn(0, inv, inv)
+
+	opts := DefaultOptions(2)
+	opts.Pkg = pkg
+	var stats Stats
+	if err := RunFunc(fn, pkg.Types, opts, &stats); err != nil {
+		t.Fatalf("RunFunc failed: %v", err)
+	}
+	if fn.Values[inv].Op != mir.OpCall || fn.Values[inv].AuxSym != "main.T.Demo1$iface" {
+		t.Fatalf("expected devirt to preserve $iface wrapper for OpAlloc, got op=%v sym=%q", fn.Values[inv].Op, fn.Values[inv].AuxSym)
+	}
+}

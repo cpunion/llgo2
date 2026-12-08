@@ -284,6 +284,22 @@ jobs:
             --include-prefix test/wasm/reflect-method-alias \
             --include-prefix test/wasm/reflect-method-value
 
+      - name: Run ported llgo _cmptest and _demo suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd _cmptest && GOWORK=off go mod download)
+          (cd _demo && GOWORK=off go mod download)
+          if [[ "${{ matrix.goos }}" == "darwin" && -d "/opt/homebrew/opt/python@3.12/lib/pkgconfig" ]]; then
+            export PKG_CONFIG_PATH="/opt/homebrew/opt/python@3.12/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          fi
+          if command -v python3 >/dev/null 2>&1; then
+            PY_CMD=python3
+          else
+            PY_CMD=python
+          fi
+          "$PY_CMD" dev/run_demos.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs 4
+
   wasm-and-embedded:
     name: Wasm (WASI & GoJS) and Embedded Targets
     runs-on: ubuntu-24.04

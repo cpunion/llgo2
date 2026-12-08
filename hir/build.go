@@ -187,6 +187,9 @@ func BuildWithDepsAndAST(cp *frontend.CheckedPackage, deps map[string]*Package, 
 				continue
 			}
 			fid := b.funcMap[fn]
+			if (b.pkg.Funcs[fid].Flags & FlagHasBody) == 0 {
+				continue
+			}
 			b.buildFuncBody(fid, fn, fd)
 		}
 	}
@@ -275,6 +278,13 @@ func (b *builder) registerGlobal(v *types2.Var) GlobalID {
 		loc = vm.Locality
 		if vm.Link != nil && vm.Link.Symbol != "" {
 			sym = vm.Link.Symbol
+			if vm.Link.Namespace == directive.LinkPy && !strings.HasPrefix(sym, "__llgo_py.") {
+				if b.pkg.PkgKind == directive.PkgPyModule && b.pkg.PkgArg != "" && !strings.Contains(sym, ".") {
+					sym = "__llgo_py." + b.pkg.PkgArg + "." + sym
+				} else {
+					sym = "__llgo_py." + sym
+				}
+			}
 		}
 	}
 	b.pkg.Globals = append(b.pkg.Globals, GlobalDesc{
@@ -636,28 +646,92 @@ func packConstScalar(buf []byte, off int64, kind types2.BasicKind, val constant.
 	}
 }
 
+func hirRecvMatches(dp *Package, paramTid TypeID, recvT types2.Type) bool {
+	if dp == nil || recvT == nil || int(paramTid) >= len(dp.Types) {
+		return false
+	}
+	td := dp.Types[paramTid]
+	rt := types2.Unalias(recvT)
+	if ptr, isPtr := rt.(*types2.Pointer); isPtr {
+		if td.Kind != TypePointer || int(td.Elem) >= len(dp.Types) {
+			return false
+		}
+		td = dp.Types[td.Elem]
+		rt = types2.Unalias(ptr.Elem())
+	} else if td.Kind == TypePointer {
+		return false
+	}
+	if named, ok := rt.(*types2.Named); ok && named.Obj() != nil {
+		wantSym := dp.Str(td.Name)
+		short := named.Obj().Name()
+		if named.Obj().Pkg() != nil && named.Obj().Pkg().Path() != "" {
+			full := named.Obj().Pkg().Path() + "." + short
+			if wantSym == full || strings.HasPrefix(wantSym, full+"[") {
+				return true
+			}
+		}
+		return wantSym == short || strings.HasSuffix(wantSym, "."+short)
+	}
+	return false
+}
+
+func (b *builder) lookupDepFunc(fn *types2.Func) (*Package, *FuncSummary) {
+	if fn == nil || fn.Pkg() == nil || b.deps == nil {
+		return nil, nil
+	}
+	dp := b.deps[fn.Pkg().Path()]
+	if dp == nil {
+		return nil, nil
+	}
+	sym := FuncSymbol(fn)
+	sig, _ := fn.Type().(*types2.Signature)
+	isMethod := sig != nil && sig.Recv() != nil
+	wantParams := 0
+	if sig != nil {
+		wantParams = sig.Params().Len()
+		if isMethod {
+			wantParams++
+		}
+	}
+	for i := range dp.Funcs {
+		fs := &dp.Funcs[i]
+		if dp.Str(fs.Sym) == sym {
+			return dp, fs
+		}
+	}
+	for i := range dp.Funcs {
+		fs := &dp.Funcs[i]
+		if fs.LinkSymbol == 0 && fs.LinkNamespace == 0 && fs.BuiltinOp == 0 {
+			continue
+		}
+		if ((fs.Flags & FlagIsMethod) != 0) != isMethod {
+			continue
+		}
+		if dp.Str(fs.Name) != fn.Name() || len(fs.ParamTypes) != wantParams {
+			continue
+		}
+		if !isMethod {
+			return dp, fs
+		}
+		if len(fs.ParamTypes) > 0 && hirRecvMatches(dp, fs.ParamTypes[0], sig.Recv().Type()) {
+			return dp, fs
+		}
+	}
+	return dp, nil
+}
+
 func (b *builder) recordExternalFunc(fn *types2.Func) StrID {
 	sym := FuncSymbol(fn)
 	var linkNS directive.LinkNamespace
 	var builtinOp directive.BuiltinOp
 	var flags SummaryFlags
-	if fn.Pkg() != nil && b.deps != nil {
-		if dp, ok := b.deps[fn.Pkg().Path()]; ok && dp != nil {
-			sig, _ := fn.Type().(*types2.Signature)
-			isMethod := sig != nil && sig.Recv() != nil
-			for i := range dp.Funcs {
-				fs := &dp.Funcs[i]
-				if dp.Str(fs.Sym) == sym || (!isMethod && dp.Str(fs.Name) == fn.Name() && (fs.LinkSymbol != 0 || fs.LinkNamespace != 0 || fs.BuiltinOp != 0)) {
-					if fs.Sym != 0 {
-						sym = dp.Str(fs.Sym)
-					}
-					linkNS = fs.LinkNamespace
-					builtinOp = fs.BuiltinOp
-					flags = fs.Flags
-					break
-				}
-			}
+	if dp, fs := b.lookupDepFunc(fn); dp != nil && fs != nil {
+		if fs.Sym != 0 {
+			sym = dp.Str(fs.Sym)
 		}
+		linkNS = fs.LinkNamespace
+		builtinOp = fs.BuiltinOp
+		flags = fs.Flags
 	}
 	symID := b.pkg.Intern(sym)
 	if b.extMap[sym] {
@@ -689,6 +763,19 @@ func (b *builder) recordExternalFunc(fn *types2.Func) StrID {
 
 func (b *builder) recordExternalGlobal(v *types2.Var) StrID {
 	sym := GlobalSymbol(v)
+	if v != nil && v.Pkg() != nil && b.deps != nil {
+		if dp, ok := b.deps[v.Pkg().Path()]; ok && dp != nil {
+			for i := range dp.Globals {
+				g := &dp.Globals[i]
+				if g.Name != 0 && dp.Str(g.Name) == v.Name() {
+					if g.Sym != 0 {
+						sym = dp.Str(g.Sym)
+					}
+					break
+				}
+			}
+		}
+	}
 	symID := b.pkg.Intern(sym)
 	if b.extMap[sym] {
 		return symID
@@ -1131,6 +1218,14 @@ func (b *builder) internType(t types2.Type) TypeID {
 	case *types2.Chan:
 		td.Kind = TypeChan
 		td.Elem = b.internType(u.Elem())
+		switch u.Dir() {
+		case types2.RecvOnly:
+			td.Len = 1 // abi.RecvDir
+		case types2.SendOnly:
+			td.Len = 2 // abi.SendDir
+		default:
+			td.Len = 3 // abi.BothDir
+		}
 	case *types2.Tuple:
 		td.Kind = TypeTuple
 		td.Fields = make([]FieldDesc, u.Len())
@@ -1249,6 +1344,9 @@ func (b *builder) registerFunc(fn *types2.Func, fd *syntax.FuncDecl) FuncID {
 	}
 
 	var flags SummaryFlags
+	if sig != nil && sig.Recv() != nil {
+		flags |= FlagIsMethod
+	}
 	if fd.Body != nil {
 		flags |= FlagHasBody | FlagExportableBody
 	}
@@ -1311,6 +1409,10 @@ func (b *builder) registerFunc(fn *types2.Func, fd *syntax.FuncDecl) FuncID {
 			}
 		}
 		builtinOp = fm.BuiltinOp
+		if linkNS == directive.LinkC || linkNS == directive.LinkStdcall || linkNS == directive.LinkPy ||
+			linkNS == directive.LinkWasmImport || linkNS == directive.LinkLLVM || builtinOp != directive.BuiltinNone {
+			flags &^= FlagHasBody | FlagExportableBody
+		}
 		if sig != nil && sig.Variadic() &&
 			(linkNS == directive.LinkC || linkNS == directive.LinkPy ||
 				builtinOp == directive.BuiltinPyList || builtinOp == directive.BuiltinPyTuple || builtinOp == directive.BuiltinString) {

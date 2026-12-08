@@ -109,6 +109,9 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				VariadicC:     (ex.Flags & hir.FlagVariadicC) != 0,
 				IsExternal:    true,
 			}
+			if fd.VariadicC && len(fd.ParamTypes) > 0 {
+				fd.ParamTypes = fd.ParamTypes[:len(fd.ParamTypes)-1]
+			}
 			classifyFuncDecl(spec, unit.Types, &fd)
 			unit.Decls = append(unit.Decls, fd)
 		}
@@ -229,6 +232,9 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			IsExternal:    isExternal,
 			HasClosureEnv: hasEnv,
 			NoInline:      (fs.Flags & hir.FlagNoInline) != 0,
+		}
+		if fd.VariadicC && len(fd.ParamTypes) > 0 {
+			fd.ParamTypes = fd.ParamTypes[:len(fd.ParamTypes)-1]
 		}
 		if fs.SigType > 0 && int(fs.SigType) < len(unit.Types) && unit.Types[fs.SigType].CallConv == directive.CallConvStdcall {
 			fd.CallConv = cabi.CallConvStdcall

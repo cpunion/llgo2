@@ -54,6 +54,7 @@ const (
 	FlagNoInterface                              // //go:nointerface
 	FlagWasmExport                               // //go:wasmexport <name>
 	FlagExport                                   // //export <name>
+	FlagIsMethod                                 // Method with receiver (distinguishes M() from package func M(r))
 )
 
 // TypeKind classifies canonical HIR types.
