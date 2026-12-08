@@ -77,25 +77,57 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install MSYS2 CLANGARM64 LLVM 22 (Windows ARM64)
+      - name: Set up MSYS2 CLANGARM64 (Windows ARM64)
         if: matrix.goos == 'windows'
+        id: setup_msys2
         uses: msys2/setup-msys2@v2
         with:
           msystem: CLANGARM64
-          location: C:\msys64
+          release: false
+          path-type: inherit
           update: true
-          install: >-
-            mingw-w64-clang-aarch64-clang
-            mingw-w64-clang-aarch64-llvm
-            mingw-w64-clang-aarch64-lld
-            mingw-w64-clang-aarch64-compiler-rt
-            mingw-w64-clang-aarch64-pkgconf
+          cache: false
+
+      - name: Install pinned LLVM 22.1.8 in MSYS2 CLANGARM64
+        if: matrix.goos == 'windows'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          repo="https://repo.msys2.org/mingw/clangarm64"
+          prefix="mingw-w64-clang-aarch64"
+          urls=(
+            "${repo}/${prefix}-clang-22.1.8-2-any.pkg.tar.zst"
+            "${repo}/${prefix}-clang-libs-22.1.8-2-any.pkg.tar.zst"
+            "${repo}/${prefix}-compiler-rt-22.1.8-2-any.pkg.tar.zst"
+            "${repo}/${prefix}-llvm-22.1.8-2-any.pkg.tar.zst"
+            "${repo}/${prefix}-llvm-libs-22.1.8-2-any.pkg.tar.zst"
+            "${repo}/${prefix}-llvm-tools-22.1.8-2-any.pkg.tar.zst"
+            "${repo}/${prefix}-lld-22.1.8-2-any.pkg.tar.zst"
+            "${repo}/${prefix}-libc++-22.1.8-1-any.pkg.tar.zst"
+            "${repo}/${prefix}-libunwind-22.1.8-1-any.pkg.tar.zst"
+          )
+          pacman --noconfirm -U --assume-installed "${prefix}-cc-libs=22.1.8" "${urls[@]}"
+          pacman --noconfirm -S --needed "${prefix}-pkgconf"
 
       - name: Configure Windows ARM64 LLVM 22 environment
         if: matrix.goos == 'windows'
         shell: pwsh
+        env:
+          MSYS2_LOCATION: ${{ steps.setup_msys2.outputs.msys2-location }}
         run: |
           $ErrorActionPreference = "Stop"
+          $msysRoot = $env:MSYS2_LOCATION
+          Write-Host "MSYS2_LOCATION => $msysRoot"
+          if (-not (Test-Path "C:\msys64\clangarm64\bin\clang.exe")) {
+            if (-not (Test-Path "C:\msys64")) {
+              cmd /c mklink /J "C:\msys64" "$msysRoot"
+            } elseif (-not (Test-Path "C:\msys64\clangarm64\bin\clang.exe")) {
+              if (Test-Path "C:\msys64\clangarm64") {
+                Remove-Item "C:\msys64\clangarm64" -Recurse -Force
+              }
+              cmd /c mklink /J "C:\msys64\clangarm64" "$msysRoot\clangarm64"
+            }
+          }
           $binDir = "C:\msys64\clangarm64\bin"
           if (-not (Test-Path (Join-Path $binDir "clang.exe"))) {
             throw "MSYS2 CLANGARM64 clang.exe not found under $binDir"
@@ -205,8 +237,6 @@ jobs:
 
       - name: Run CLI and LLVM backend tests
         shell: bash
-        env:
-          GOWORK: off
         run: |
           set -euo pipefail
           go test -count=1 ./cmd/llgo2
@@ -305,8 +335,6 @@ jobs:
 
       - name: Run Wasm & Embedded LLVM tests
         shell: bash
-        env:
-          GOWORK: off
         run: |
           set -euo pipefail
           go test -count=1 -timeout=15m ./backend/llvm -run 'Test.*(Wasm|M6B|M23|M24|Embedded)'
@@ -422,25 +450,56 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install MSYS2 CLANGARM64 LLVM 22 (Windows ARM64)
+      - name: Set up MSYS2 CLANGARM64 (Windows ARM64)
         if: matrix.goos == 'windows'
+        id: setup_msys2
         uses: msys2/setup-msys2@v2
         with:
           msystem: CLANGARM64
-          location: C:\msys64
+          release: false
+          path-type: inherit
           update: true
-          install: >-
-            mingw-w64-clang-aarch64-clang
-            mingw-w64-clang-aarch64-llvm
-            mingw-w64-clang-aarch64-lld
-            mingw-w64-clang-aarch64-compiler-rt
-            mingw-w64-clang-aarch64-pkgconf
+          cache: false
+
+      - name: Install pinned LLVM 22.1.8 in MSYS2 CLANGARM64
+        if: matrix.goos == 'windows'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          repo="https://repo.msys2.org/mingw/clangarm64"
+          prefix="mingw-w64-clang-aarch64"
+          urls=(
+            "${repo}/${prefix}-clang-22.1.8-2-any.pkg.tar.zst"
+            "${repo}/${prefix}-clang-libs-22.1.8-2-any.pkg.tar.zst"
+            "${repo}/${prefix}-compiler-rt-22.1.8-2-any.pkg.tar.zst"
+            "${repo}/${prefix}-llvm-22.1.8-2-any.pkg.tar.zst"
+            "${repo}/${prefix}-llvm-libs-22.1.8-2-any.pkg.tar.zst"
+            "${repo}/${prefix}-llvm-tools-22.1.8-2-any.pkg.tar.zst"
+            "${repo}/${prefix}-lld-22.1.8-2-any.pkg.tar.zst"
+            "${repo}/${prefix}-libc++-22.1.8-1-any.pkg.tar.zst"
+            "${repo}/${prefix}-libunwind-22.1.8-1-any.pkg.tar.zst"
+          )
+          pacman --noconfirm -U --assume-installed "${prefix}-cc-libs=22.1.8" "${urls[@]}"
+          pacman --noconfirm -S --needed "${prefix}-pkgconf"
 
       - name: Configure Windows ARM64 LLVM 22 environment
         if: matrix.goos == 'windows'
         shell: pwsh
+        env:
+          MSYS2_LOCATION: ${{ steps.setup_msys2.outputs.msys2-location }}
         run: |
           $ErrorActionPreference = "Stop"
+          $msysRoot = $env:MSYS2_LOCATION
+          if (-not (Test-Path "C:\msys64\clangarm64\bin\clang.exe")) {
+            if (-not (Test-Path "C:\msys64")) {
+              cmd /c mklink /J "C:\msys64" "$msysRoot"
+            } elseif (-not (Test-Path "C:\msys64\clangarm64\bin\clang.exe")) {
+              if (Test-Path "C:\msys64\clangarm64") {
+                Remove-Item "C:\msys64\clangarm64" -Recurse -Force
+              }
+              cmd /c mklink /J "C:\msys64\clangarm64" "$msysRoot\clangarm64"
+            }
+          }
           $binDir = "C:\msys64\clangarm64\bin"
           Add-Content -Encoding utf8 $env:GITHUB_PATH $binDir
           Add-Content -Encoding utf8 $env:GITHUB_ENV "CC=clang"
