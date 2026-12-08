@@ -51,20 +51,25 @@ type CompileRequest struct {
 // GOROOT standard library reuse, source overlays, LLGoFiles native compilation,
 // and persistent ActionID incremental caching.
 type BuildModuleRequest struct {
-	ModuleDir  string
-	EntryPkg   string   // e.g. "." or "./cmd/app"
-	EntryFiles []string // Optional explicit .go files (e.g. `llgo2 build a.go b.go`)
-	GOROOT     string
-	Target     *target.Spec
-	Backend    backend.Backend
-	Opts       backend.Options
-	CacheDir   string
-	Overlay    map[string]string
-	ExtraPkgs  map[string]*PackageFiles // Optional in-memory package overrides (used by TestModule)
+	ModuleDir       string
+	EntryPkg        string   // e.g. "." or "./cmd/app"
+	EntryFiles      []string // Optional explicit .go files (e.g. `llgo2 build a.go b.go`)
+	GOROOT          string
+	Target          *target.Spec
+	Backend         backend.Backend
+	Opts            backend.Options
+	CacheDir        string
+	Overlay         map[string]string
+	ExtraPkgs       map[string]*PackageFiles // Optional in-memory package overrides (used by TestModule)
 	RuntimeC        string
 	OutputPath      string
-	CompileOnly     bool // Compile all packages to object files without linking
-	forceRuntime    bool // Internal retry flag when HIR needs GOROOT runtime builtins
+	CompileOnly     bool   // Compile all packages to object files without linking
+	ModFile         string // Optional explicit go.mod path (-modfile)
+	ModMode         string // Optional -mod mode ("readonly", "vendor", "mod")
+	BuildMode       string // "", "default", "exe", "c-archive", "c-shared"
+	ForceRebuild    bool   // -a: bypass build cache lookups
+	VerbosePkgs     bool   // -v: print compiled package import paths
+	forceRuntime    bool   // Internal retry flag when HIR needs GOROOT runtime builtins
 	ExtraLibs       []string
 	StringOverrides map[string]string // -ldflags -X pkg.var=val
 	FieldTrackSym   string            // -ldflags -k=pkg.var (with GOEXPERIMENT=fieldtrack)
@@ -212,17 +217,19 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		return nil, fmt.Errorf("driver: Backend is required")
 	}
 	entryPkg := req.EntryPkg
-	mod, err := ParseGoMod(req.ModuleDir)
+	mod, err := ParseGoModWithOptions(req.ModuleDir, req.ModFile, req.ModMode)
 	if err != nil && os.IsNotExist(err) {
 		absDir, aerr := filepath.Abs(req.ModuleDir)
 		if aerr != nil {
 			absDir = req.ModuleDir
 		}
-		// Walk upward looking for enclosing go.mod.
+		// Walk upward looking for enclosing go.mod (or go.work).
 		cur := absDir
 		for {
-			if _, serr := os.Stat(filepath.Join(cur, "go.mod")); serr == nil {
-				if m, perr := ParseGoMod(cur); perr == nil {
+			_, hasMod := os.Stat(filepath.Join(cur, "go.mod"))
+			_, hasWork := os.Stat(filepath.Join(cur, "go.work"))
+			if hasMod == nil || hasWork == nil {
+				if m, perr := ParseGoModWithOptions(cur, req.ModFile, req.ModMode); perr == nil {
 					mod = m
 					err = nil
 					if len(req.EntryFiles) == 0 && (entryPkg == "" || entryPkg == ".") {
@@ -253,6 +260,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 				RootDir:   absDir,
 				Module:    modPath,
 				GoVersion: goVer,
+				ModMode:   req.ModMode,
 				Replaces:  make(map[string]string),
 			}
 			err = nil
@@ -261,13 +269,17 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	if err != nil {
 		return nil, err
 	}
-	cache, err := NewCache(req.CacheDir)
+	cacheDirForStore := req.CacheDir
+	if req.ForceRebuild {
+		cacheDirForStore = ""
+	}
+	cache, err := NewCache(cacheDirForStore)
 	if err != nil {
 		return nil, err
 	}
 	var expStore *exportcache.Store
-	if req.CacheDir != "" {
-		expStore = exportcache.New(filepath.Join(req.CacheDir, "exp"))
+	if cacheDirForStore != "" {
+		expStore = exportcache.New(filepath.Join(cacheDirForStore, "exp"))
 	}
 	prof := os.Getenv("LLGO2_PROFILE") != ""
 	profDetail := os.Getenv("LLGO2_PROFILE") == "2"
@@ -1386,12 +1398,17 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		extraLinkFlags = append(extraLinkFlags, o.extraLinkFlags...)
 	}
 
-	if mainSym == "" {
+	isLibraryBuild := req.BuildMode == "c-archive" || req.BuildMode == "c-shared"
+	if mainSym == "" && !isLibraryBuild {
 		return stats, fmt.Errorf("driver: entry package is not package main")
 	}
 
-	// Only emit a separate entry.o if main.o did not already embed C main(argc, argv).
-	if !hasEmbeddedEntry {
+	// Only emit a separate entry.o if main.o did not already embed C main(argc, argv)
+	// and we are not building a non-main C library.
+	if !hasEmbeddedEntry && (mainSym != "" || isLibraryBuild) {
+		if mainSym == "" {
+			mainSym = "__llgo2_noop_main"
+		}
 		entryUnit := &backend.Unit{
 			PkgPath:          "__llgo2_entry",
 			Target:           req.Target,
@@ -1528,9 +1545,40 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			objFiles = append(ltoObjs, nativeObjs...)
 		}
 	}
-	if err := linkObjectsForTarget(req.Target, req.CacheDir, objFiles, rt.obj, allLibs, linkOut); err != nil {
-		apiWg.Wait()
-		return stats, err
+	if req.VerbosePkgs {
+		for idx, pf := range pkgs {
+			if !outs[idx].pruned {
+				fmt.Fprintln(os.Stderr, pf.ImportPath)
+			}
+		}
+	}
+	switch req.BuildMode {
+	case "c-archive":
+		var exports []string
+		for _, pf := range pkgs {
+			if r, ok := ensureHIR(pf.ImportPath); ok && r != nil && r.Pkg != nil {
+				for fi := range r.Pkg.Funcs {
+					fs := &r.Pkg.Funcs[fi]
+					if (fs.Flags & hir.FlagExport) != 0 {
+						exports = append(exports, r.Pkg.Str(fs.Sym))
+					}
+				}
+			}
+		}
+		if err := linkCArchive(objFiles, rt.obj, linkOut, exports); err != nil {
+			apiWg.Wait()
+			return stats, err
+		}
+	case "c-shared":
+		if err := linkCShared(req.Target, objFiles, rt.obj, allLibs, linkOut); err != nil {
+			apiWg.Wait()
+			return stats, err
+		}
+	default:
+		if err := linkObjectsForTarget(req.Target, req.CacheDir, objFiles, rt.obj, allLibs, linkOut); err != nil {
+			apiWg.Wait()
+			return stats, err
+		}
 	}
 	if fwFmt != "" {
 		if err := firmware.ConvertELF(linkOut, req.OutputPath, fwFmt, req.Target.UF2FamilyID); err != nil {

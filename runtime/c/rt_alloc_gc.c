@@ -349,6 +349,28 @@ static inline llgo2_gc_span* gc_span_of(uintptr_t addr) {
     return __atomic_load_n(&l2->entries[i2], __ATOMIC_ACQUIRE);
 }
 
+// Fast relaxed radix lookup for GC marking where [min_addr, max_addr) was checked
+// and STW / work-buffer acquire already ordered prior radix table publications.
+static inline llgo2_gc_span* gc_span_of_mark(uintptr_t addr) {
+#if UINTPTR_MAX > 0xFFFFFFFFu
+    if (__builtin_expect((addr >> 48) != 0, 0)) {
+        for (llgo2_gc_span* s = __atomic_load_n(&g_high_va_spans, __ATOMIC_RELAXED); s != NULL; s = s->bin_next) {
+            if (addr >= s->base && addr < s->base + s->npages * LLGO2_SPAN_SIZE) return s;
+        }
+        return NULL;
+    }
+#endif
+    uintptr_t p = addr >> LLGO2_SPAN_SHIFT;
+    size_t i0 = (size_t)((p >> (LLGO2_RADIX_L1_BITS + LLGO2_RADIX_L2_BITS)) & (LLGO2_RADIX_L0_SIZE - 1u));
+    llgo2_radix_l1* l1 = __atomic_load_n(&g_radix_root[i0], __ATOMIC_RELAXED);
+    if (__builtin_expect(!l1, 0)) return NULL;
+    size_t i1 = (size_t)((p >> LLGO2_RADIX_L2_BITS) & (LLGO2_RADIX_L1_SIZE - 1u));
+    llgo2_radix_l2* l2 = __atomic_load_n(&l1->entries[i1], __ATOMIC_RELAXED);
+    if (__builtin_expect(!l2, 0)) return NULL;
+    size_t i2 = (size_t)(p & (LLGO2_RADIX_L2_SIZE - 1u));
+    return __atomic_load_n(&l2->entries[i2], __ATOMIC_RELAXED);
+}
+
 // --- Global Heap State, Span Vector, Large-Span Cache & Per-Thread Cache ---
 
 #define LLGO2_TLAB_NUM_SC   9u  // sc 0..8: 8..128 B noscan, 8..64 B (sc 0..4) scan
@@ -1999,27 +2021,34 @@ typedef struct {
     uintptr_t min_addr;
     uintptr_t max_addr;
     bool      allow_share;
+    bool      atomic_mark;
+    bool      concurrent;
+    gc_wbuf*  spare;
 } gc_mark_ctx;
 
-static llgo2_fast_mutex g_gc_work_mu = { 0 };
+static _Alignas(128) llgo2_fast_mutex g_gc_work_mu = { 0 };
 static gc_wbuf*         g_gc_full_wbufs = NULL;
-static gc_wbuf*         g_gc_empty_wbufs = NULL;
 static _Atomic uint32_t g_gc_full_wbuf_count = 0;
 static _Atomic int32_t  g_gc_mark_active = 0;
-static _Atomic uint32_t g_gc_mark_waiting = 0;
 static _Atomic uint32_t g_gc_mark_done = 0;
+static _Alignas(128) _Atomic uint32_t g_gc_mark_waiting = 0;
+static _Alignas(128) llgo2_fast_mutex g_gc_empty_mu = { 0 };
+static gc_wbuf*         g_gc_empty_wbufs = NULL;
+#if LLGO2_HAS_OS
+static int              g_gc_num_workers;
+#endif
 
 static gc_wbuf* gc_wbuf_get_empty(void) {
-    llgo2_fast_lock(&g_gc_work_mu);
+    llgo2_fast_lock(&g_gc_empty_mu);
     gc_wbuf* b = g_gc_empty_wbufs;
     if (b) {
         g_gc_empty_wbufs = b->next;
-        llgo2_fast_unlock(&g_gc_work_mu);
+        llgo2_fast_unlock(&g_gc_empty_mu);
         b->next = NULL;
         b->len = 0;
         return b;
     }
-    llgo2_fast_unlock(&g_gc_work_mu);
+    llgo2_fast_unlock(&g_gc_empty_mu);
     // Carve 16 x 4 KiB work buffers from a single 64 KiB mmap slab (never uses libc malloc!).
     const size_t slab_bytes = 64u * 1024u;
     uint8_t* slab = (uint8_t*)gc_mmap_alloc_bytes(slab_bytes);
@@ -2033,13 +2062,13 @@ static gc_wbuf* gc_wbuf_get_empty(void) {
         nb->len = 0;
         head = nb;
     }
-    llgo2_fast_lock(&g_gc_work_mu);
+    llgo2_fast_lock(&g_gc_empty_mu);
     if (head) {
         gc_wbuf* tail = (gc_wbuf*)(slab + stride);
         tail->next = g_gc_empty_wbufs;
         g_gc_empty_wbufs = head;
     }
-    llgo2_fast_unlock(&g_gc_work_mu);
+    llgo2_fast_unlock(&g_gc_empty_mu);
     gc_wbuf* first = (gc_wbuf*)slab;
     first->next = NULL;
     first->len = 0;
@@ -2049,10 +2078,10 @@ static gc_wbuf* gc_wbuf_get_empty(void) {
 static void gc_wbuf_put_empty(gc_wbuf* b) {
     if (!b) return;
     b->len = 0;
-    llgo2_fast_lock(&g_gc_work_mu);
+    llgo2_fast_lock(&g_gc_empty_mu);
     b->next = g_gc_empty_wbufs;
     g_gc_empty_wbufs = b;
-    llgo2_fast_unlock(&g_gc_work_mu);
+    llgo2_fast_unlock(&g_gc_empty_mu);
 }
 
 static void gc_wbuf_push_full(gc_wbuf* b) {
@@ -2080,24 +2109,56 @@ static gc_wbuf* gc_wbuf_pop_full(void) {
     return b;
 }
 
-static inline void gc_mctx_push(gc_mark_ctx* mc, llgo2_gc_span* s, uint32_t slot) {
+static inline gc_wbuf* gc_mctx_get_empty(gc_mark_ctx* mc) {
+    gc_wbuf* b = mc->spare;
+    if (__builtin_expect(b != NULL, 1)) {
+        mc->spare = NULL;
+        b->next = NULL;
+        b->len = 0;
+        return b;
+    }
+    return gc_wbuf_get_empty();
+}
+
+static inline void gc_mctx_put_empty(gc_mark_ctx* mc, gc_wbuf* b) {
+    if (!b) return;
+    if (__builtin_expect(mc->spare == NULL, 1)) {
+        b->len = 0;
+        b->next = NULL;
+        mc->spare = b;
+        return;
+    }
+    gc_wbuf_put_empty(b);
+}
+
+static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_mctx_push_refill(gc_mark_ctx* mc, llgo2_gc_span* s, uint32_t slot) {
+    gc_wbuf* b = mc->cur;
+    if (b) {
+        if (mc->prev == NULL) {
+            mc->prev = b;
+        } else {
+            gc_wbuf_push_full(mc->prev);
+            mc->prev = b;
+        }
+    }
+    b = gc_mctx_get_empty(mc);
+    mc->cur = b;
+    if (__builtin_expect(!b, 0)) return;
+    b->items[0].span = s;
+    b->items[0].slot = slot;
+    b->len = 1u;
+}
+
+static inline __attribute__((always_inline)) void gc_mctx_push(gc_mark_ctx* mc, llgo2_gc_span* s, uint32_t slot) {
     gc_wbuf* b = mc->cur;
     if (__builtin_expect(!b || b->len >= LLGO2_WBUF_ITEMS, 0)) {
-        if (b) {
-            if (mc->prev == NULL) {
-                mc->prev = b;
-            } else {
-                gc_wbuf_push_full(mc->prev);
-                mc->prev = b;
-            }
-        }
-        b = gc_wbuf_get_empty();
-        mc->cur = b;
-        if (__builtin_expect(!b, 0)) return;
+        gc_mctx_push_refill(mc, s, slot);
+        return;
     }
-    b->items[b->len].span = s;
-    b->items[b->len].slot = slot;
-    b->len++;
+    uint32_t len = b->len;
+    b->items[len].span = s;
+    b->items[len].slot = slot;
+    b->len = len + 1u;
 }
 
 static void gc_mctx_flush(gc_mark_ctx* mc) {
@@ -2111,28 +2172,36 @@ static void gc_mctx_flush(gc_mark_ctx* mc) {
         else gc_wbuf_put_empty(mc->prev);
         mc->prev = NULL;
     }
+    if (mc->spare) {
+        gc_wbuf_put_empty(mc->spare);
+        mc->spare = NULL;
+    }
 }
 
-// Fast early split: if idle workers are waiting and we hold >= 16 items, share half!
-static inline void gc_mctx_maybe_share(gc_mark_ctx* mc) {
-    if (!mc->allow_share) return;
-    if (__builtin_expect(atomic_load_explicit(&g_gc_mark_waiting, memory_order_relaxed) == 0u, 1)) return;
-    if (atomic_load_explicit(&g_gc_full_wbuf_count, memory_order_relaxed) >= 4u) return;
+// Chase-Lev bottom-steal: when idle workers wait, share the shallowest/oldest bottom half
+// from items[0..half-1] so workers receive huge disjoint subtrees immediately.
+static inline bool gc_mctx_maybe_share(gc_mark_ctx* mc) {
+    if (!mc->allow_share) return false;
+    if (__builtin_expect(atomic_load_explicit(&g_gc_mark_waiting, memory_order_relaxed) == 0u, 1)) return false;
+    if (atomic_load_explicit(&g_gc_full_wbuf_count, memory_order_relaxed) >= 6u) return false;
     if (mc->prev && mc->prev->len > 0) {
         gc_wbuf_push_full(mc->prev);
         mc->prev = NULL;
-        return;
+        return true;
     }
-    if (mc->cur && mc->cur->len >= 16u) {
-        gc_wbuf* nb = gc_wbuf_get_empty();
-        if (!nb) return;
+    if (mc->cur && mc->cur->len >= 2u) {
+        gc_wbuf* nb = gc_mctx_get_empty(mc);
+        if (!nb) return false;
         uint32_t half = mc->cur->len >> 1;
         uint32_t rem = mc->cur->len - half;
-        memcpy(nb->items, &mc->cur->items[rem], half * sizeof(gc_wl_item));
+        memcpy(nb->items, &mc->cur->items[0], half * sizeof(gc_wl_item));
+        memmove(&mc->cur->items[0], &mc->cur->items[half], rem * sizeof(gc_wl_item));
         nb->len = half;
         mc->cur->len = rem;
         gc_wbuf_push_full(nb);
+        return true;
     }
+    return false;
 }
 
 static inline bool gc_obj_resolve(uintptr_t addr, llgo2_gc_span** out_span, uint32_t* out_slot) {
@@ -2168,36 +2237,53 @@ static inline void gc_obj_set_marked(llgo2_gc_span* s, uint32_t slot) {
     }
 }
 
-static void gc_mark_ptr(gc_mark_ctx* mc, void* p) {
+static inline __attribute__((always_inline)) void gc_mark_ptr_fast(gc_mark_ctx* mc, void* p, llgo2_gc_span* hint_span) {
     uintptr_t addr = (uintptr_t)p;
-    if (__builtin_expect(addr < mc->min_addr || addr >= mc->max_addr, 1)) return;
-    llgo2_gc_span* s = gc_span_of(addr);
-    if (__builtin_expect(!s, 1)) return;
-    if (__builtin_expect(s->is_large, 0)) {
-        if (__atomic_load_n(&s->large_in_cache, __ATOMIC_ACQUIRE) != 0u) return;
-        if (addr >= s->base && addr < s->base + s->elem_size) {
-            if (__atomic_load_n(&s->large_marked, __ATOMIC_RELAXED) == 0u) {
-                if (__atomic_exchange_n(&s->large_marked, 1u, __ATOMIC_RELAXED) == 0u) {
-                    if (s->is_scan) gc_mctx_push(mc, s, 0);
+    if (__builtin_expect(addr < mc->min_addr || addr >= mc->max_addr, 0)) return;
+    llgo2_gc_span* s;
+    if (hint_span && __builtin_expect((addr - hint_span->base) < (hint_span->npages << LLGO2_SPAN_SHIFT), 1)) {
+        s = hint_span;
+    } else {
+        s = mc->concurrent ? gc_span_of(addr) : gc_span_of_mark(addr);
+        if (__builtin_expect(!s, 0)) return;
+        if (__builtin_expect(s->is_large, 0)) {
+            if (__atomic_load_n(&s->large_in_cache, mc->concurrent ? __ATOMIC_ACQUIRE : __ATOMIC_RELAXED) != 0u) return;
+            if (addr >= s->base && addr < s->base + s->elem_size) {
+                if (__atomic_load_n(&s->large_marked, __ATOMIC_RELAXED) == 0u) {
+                    if (!mc->atomic_mark) {
+                        s->large_marked = 1u;
+                        if (s->is_scan) gc_mctx_push(mc, s, 0);
+                    } else if (__atomic_exchange_n(&s->large_marked, 1u, __ATOMIC_RELAXED) == 0u) {
+                        if (s->is_scan) gc_mctx_push(mc, s, 0);
+                    }
                 }
             }
+            return;
         }
-        return;
     }
     uint32_t slot = gc_span_slot_of(s, addr);
     if (__builtin_expect(slot >= s->n_slots, 0)) return;
     uint32_t w = slot >> 6;
     uint64_t b = 1ULL << (slot & 63u);
-    if ((__atomic_load_n(&s->alloc_bits[w], __ATOMIC_ACQUIRE) & b) == 0ULL) return;
-    if ((__atomic_load_n(&s->mark_bits[w], __ATOMIC_RELAXED) & b) != 0ULL) return;
-    uint64_t old = __atomic_fetch_or(&s->mark_bits[w], b, __ATOMIC_RELAXED);
-    if ((old & b) != 0ULL) return;
+    if ((__atomic_load_n(&s->alloc_bits[w], mc->concurrent ? __ATOMIC_ACQUIRE : __ATOMIC_RELAXED) & b) == 0ULL) return;
+    if (!mc->atomic_mark) {
+        if ((s->mark_bits[w] & b) != 0ULL) return;
+        s->mark_bits[w] |= b;
+    } else {
+        if ((__atomic_load_n(&s->mark_bits[w], __ATOMIC_RELAXED) & b) != 0ULL) return;
+        uint64_t old = __atomic_fetch_or(&s->mark_bits[w], b, __ATOMIC_RELAXED);
+        if ((old & b) != 0ULL) return;
+    }
     if (s->is_scan) {
         gc_mctx_push(mc, s, slot);
     }
 }
 
-static void gc_scan_region_exact(gc_mark_ctx* mc, void* base, int64_t ptrdata, uint64_t bitmap) {
+static void gc_mark_ptr(gc_mark_ctx* mc, void* p) {
+    gc_mark_ptr_fast(mc, p, NULL);
+}
+
+static inline void gc_scan_region_exact(gc_mark_ctx* mc, void* base, int64_t ptrdata, uint64_t bitmap) {
     if (!base || ptrdata <= 0) return;
     int64_t ptr_sz = (int64_t)sizeof(void*);
     for (int64_t off = 0; off < ptrdata; off += ptr_sz) {
@@ -2205,14 +2291,14 @@ static void gc_scan_region_exact(gc_mark_ctx* mc, void* base, int64_t ptrdata, u
         if (word >= 64 || ((bitmap >> word) & 1ULL) != 0) {
             void* child = NULL;
             memcpy(&child, (uint8_t*)base + off, sizeof(void*));
-            if (child) gc_mark_ptr(mc, child);
+            if (child) gc_mark_ptr_fast(mc, child, NULL);
         }
     }
 }
 
-static void gc_scan_span_obj(gc_mark_ctx* mc, llgo2_gc_span* s, uint32_t slot) {
+static inline __attribute__((always_inline)) void gc_scan_span_obj_inline(gc_mark_ctx* mc, llgo2_gc_span* s, uint32_t slot) {
     if (!s->is_scan) return;
-    if (s->is_large) {
+    if (__builtin_expect(s->is_large, 0)) {
         gc_scan_region_exact(mc, (void*)s->base, s->large_ptrdata, s->large_bitmap);
         return;
     }
@@ -2220,7 +2306,7 @@ static void gc_scan_span_obj(gc_mark_ctx* mc, llgo2_gc_span* s, uint32_t slot) {
     if (s->size_class == 0) {
         void* child = NULL;
         memcpy(&child, obj, sizeof(void*));
-        if (child) gc_mark_ptr(mc, child);
+        if (child) gc_mark_ptr_fast(mc, child, s);
         return;
     }
     if (s->size_class <= 4u && s->scan_bm8) {
@@ -2230,13 +2316,17 @@ static void gc_scan_span_obj(gc_mark_ctx* mc, llgo2_gc_span* s, uint32_t slot) {
             bm &= (uint8_t)(bm - 1u);
             void* child = NULL;
             memcpy(&child, obj + (size_t)w * sizeof(void*), sizeof(void*));
-            if (child) gc_mark_ptr(mc, child);
+            if (child) gc_mark_ptr_fast(mc, child, s);
         }
         return;
     }
     if (s->size_class >= 5u && s->scan_slots) {
         gc_scan_region_exact(mc, obj, (int64_t)s->scan_slots[slot].ptrdata, s->scan_slots[slot].bitmap);
     }
+}
+
+static void gc_scan_span_obj(gc_mark_ctx* mc, llgo2_gc_span* s, uint32_t slot) {
+    gc_scan_span_obj_inline(mc, s, slot);
 }
 
 static void gc_scan_shadow_frames(gc_mark_ctx* mc, llgo2_gc_frame* top) {
@@ -2275,14 +2365,16 @@ static void gc_scan_eh_catch_chain(gc_mark_ctx* mc, void* top) {
 #endif
 }
 
-static void gc_worker_drain_loop(uintptr_t min_a, uintptr_t max_a, bool parallel) {
-    gc_mark_ctx mc = { NULL, NULL, min_a, max_a, parallel };
-    uint32_t iter = 0;
+static void gc_worker_drain_loop(uintptr_t min_a, uintptr_t max_a, bool parallel, bool concurrent) {
+    atomic_thread_fence(memory_order_acquire);
+    gc_mark_ctx mc = { NULL, NULL, min_a, max_a, parallel, parallel || concurrent, concurrent, NULL };
+    uint32_t scanned = 0;
+    uint32_t share_cooldown = 0;
     bool is_active = true;
     for (;;) {
         if (!mc.cur || mc.cur->len == 0) {
             if (mc.cur) {
-                gc_wbuf_put_empty(mc.cur);
+                gc_mctx_put_empty(&mc, mc.cur);
                 mc.cur = NULL;
             }
             if (mc.prev && mc.prev->len > 0) {
@@ -2335,11 +2427,11 @@ static void gc_worker_drain_loop(uintptr_t min_a, uintptr_t max_a, bool parallel
                         while (atomic_load_explicit(&g_gc_full_wbuf_count, memory_order_acquire) == 0u &&
                                atomic_load_explicit(&g_gc_mark_done, memory_order_acquire) == 0u &&
                                atomic_load_explicit(&g_gc_mark_active, memory_order_acquire) > 0) {
-                            if (++spins < 256u) {
+                            if (++spins < 512u) {
 #if LLGO2_HAS_OS
                                 llgo2_cpu_pause();
 #endif
-                            } else if (spins < 260u) {
+                            } else if (spins < 640u) {
 #if LLGO2_HAS_OS
                                 llgo2_os_yield();
 #endif
@@ -2347,7 +2439,7 @@ static void gc_worker_drain_loop(uintptr_t min_a, uintptr_t max_a, bool parallel
 #if LLGO2_HAS_WINDOWS
                                 SwitchToThread();
 #elif LLGO2_HAS_PTHREAD
-                                struct timespec ts = { 0, 50000L };
+                                struct timespec ts = { 0, 10000L };
                                 nanosleep(&ts, NULL);
 #endif
                             }
@@ -2361,11 +2453,32 @@ static void gc_worker_drain_loop(uintptr_t min_a, uintptr_t max_a, bool parallel
         gc_wbuf* cur = mc.cur;
         while (cur && cur->len > 0) {
             gc_wl_item it = cur->items[--cur->len];
-            gc_scan_span_obj(&mc, it.span, it.slot);
+            if (cur->len >= 4u) {
+                gc_wl_item pf = cur->items[cur->len - 4u];
+                __builtin_prefetch((const void*)(pf.span->base + (uintptr_t)pf.slot * pf.span->elem_size), 0, 1);
+                if (pf.span->scan_bm8) {
+                    __builtin_prefetch((const void*)(pf.span->scan_bm8 + pf.slot), 0, 1);
+                }
+            }
+            gc_scan_span_obj_inline(&mc, it.span, it.slot);
             cur = mc.cur;
-            if (parallel && ((++iter & 15u) == 0u)) {
-                gc_mctx_maybe_share(&mc);
-                cur = mc.cur;
+            scanned++;
+            if (scanned <= 16u) {
+                if (parallel && __builtin_expect(atomic_load_explicit(&g_gc_mark_waiting, memory_order_relaxed) != 0u, 0)) {
+                    if (cur && cur->len >= 2u) {
+                        gc_mctx_maybe_share(&mc);
+                        cur = mc.cur;
+                    }
+                }
+            } else if (share_cooldown > 0u) {
+                share_cooldown--;
+            } else if (parallel && __builtin_expect(atomic_load_explicit(&g_gc_mark_waiting, memory_order_relaxed) != 0u, 0)) {
+                if ((mc.prev && mc.prev->len > 0) || (cur && cur->len >= 6u)) {
+                    if (gc_mctx_maybe_share(&mc)) {
+                        share_cooldown = 128u;
+                        cur = mc.cur;
+                    }
+                }
             }
         }
     }
@@ -2398,9 +2511,13 @@ static LLGO2_NOINLINE void gc_wb_flush_mcache(llgo2_tls_mcache* mc) {
 
     uintptr_t min_a = atomic_load_explicit(&g_gc_min_addr, memory_order_acquire);
     uintptr_t max_a = atomic_load_explicit(&g_gc_max_addr, memory_order_acquire);
-    gc_mark_ctx mctx = { w, NULL, min_a, max_a, false };
+    gc_mark_ctx mctx = { w, NULL, min_a, max_a, false, true, true, NULL };
     for (uint32_t i = 0; i < n; i++) {
         gc_mark_ptr(&mctx, tmp[i]);
+    }
+    if (mctx.spare != NULL) {
+        gc_wbuf_put_empty(mctx.spare);
+        mctx.spare = NULL;
     }
     if (mctx.prev != NULL) {
         if (mctx.prev->len > 0) gc_wbuf_push_full(mctx.prev);
@@ -2422,7 +2539,7 @@ static LLGO2_NOINLINE void gc_wb_flush_mcache(llgo2_tls_mcache* mc) {
     }
 }
 
-void __llgo2_gc_wb_ptr(void** slot, void* new_val) {
+LLGO2_GC_MOST_CC void __llgo2_gc_wb_ptr(void** slot, void* new_val) {
     if (__builtin_expect(atomic_load_explicit(&__llgo2_wb_enabled, memory_order_relaxed) == 0u, 1)) return;
     uintptr_t min_a = atomic_load_explicit(&g_gc_min_addr, memory_order_relaxed);
     uintptr_t max_a = atomic_load_explicit(&g_gc_max_addr, memory_order_relaxed);
@@ -2450,7 +2567,7 @@ void __llgo2_gc_wb_ptr(void** slot, void* new_val) {
     if (__builtin_expect(need_flush, 0)) gc_wb_flush_mcache(mc);
 }
 
-void __llgo2_gc_wb_range(void* base, int64_t bytes) {
+LLGO2_GC_MOST_CC void __llgo2_gc_wb_range(void* base, int64_t bytes) {
     if (__builtin_expect(atomic_load_explicit(&__llgo2_wb_enabled, memory_order_relaxed) == 0u, 1)) return;
     if (!base || bytes < (int64_t)sizeof(void*)) return;
     uintptr_t min_a = atomic_load_explicit(&g_gc_min_addr, memory_order_relaxed);
@@ -2578,6 +2695,7 @@ static int       g_gc_job_done_workers = 0;
 static uintptr_t g_gc_job_min_addr = 0;
 static uintptr_t g_gc_job_max_addr = 0;
 static size_t    g_gc_job_span_count = 0;
+static bool      g_gc_job_concurrent = false;
 
 static void* gc_worker_thread_main(void* arg) {
     __llgo2_tls_m_state = NULL;
@@ -2594,11 +2712,12 @@ static void* gc_worker_thread_main(void* arg) {
         uintptr_t min_a = g_gc_job_min_addr;
         uintptr_t max_a = g_gc_job_max_addr;
         size_t nspans = g_gc_job_span_count;
+        bool job_conc = g_gc_job_concurrent;
         llgo2_os_mutex_unlock(&g_gc_pool_mu);
 
         if (wid < target) {
             if (kind == 1) {
-                gc_worker_drain_loop(min_a, max_a, true);
+                gc_worker_drain_loop(min_a, max_a, true, job_conc);
             } else if (kind == 2) {
                 gc_worker_sweep_loop(nspans);
             }
@@ -2633,12 +2752,12 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_ensure_workers_started(
     llgo2_os_mutex_unlock(&g_gc_pool_mu);
 }
 
-static void gc_run_parallel_mark(uintptr_t min_a, uintptr_t max_a, int max_helpers) {
+static void gc_run_parallel_mark(uintptr_t min_a, uintptr_t max_a, int max_helpers, bool concurrent) {
     if (atomic_load_explicit(&g_gc_full_wbuf_count, memory_order_acquire) == 0u) return;
     int helpers = g_gc_num_workers;
     if (max_helpers < helpers) helpers = max_helpers;
     if (helpers <= 0) {
-        gc_worker_drain_loop(min_a, max_a, false);
+        gc_worker_drain_loop(min_a, max_a, false, concurrent);
         return;
     }
     atomic_store_explicit(&g_gc_mark_done, 0u, memory_order_relaxed);
@@ -2651,12 +2770,13 @@ static void gc_run_parallel_mark(uintptr_t min_a, uintptr_t max_a, int max_helpe
     g_gc_job_done_workers = 0;
     g_gc_job_min_addr = min_a;
     g_gc_job_max_addr = max_a;
+    g_gc_job_concurrent = concurrent;
     g_gc_job_gen++;
     llgo2_os_cond_broadcast(&g_gc_pool_cv);
     llgo2_os_mutex_unlock(&g_gc_pool_mu);
 
     // Coordinator joins parallel mark directly!
-    gc_worker_drain_loop(min_a, max_a, true);
+    gc_worker_drain_loop(min_a, max_a, true, concurrent);
 
     llgo2_os_mutex_lock(&g_gc_pool_mu);
     while (g_gc_job_done_workers < helpers) {
@@ -3173,7 +3293,8 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_stw_enter(gc_stw_state*
         if (all_safe) {
             bool busy = gc_any_mcache_in_alloc() ||
                         (atomic_load_explicit(&g_mprof_ht_mu.state, memory_order_acquire) != 0u) ||
-                        (atomic_load_explicit(&g_gc_work_mu.state, memory_order_acquire) != 0u);
+                        (atomic_load_explicit(&g_gc_work_mu.state, memory_order_acquire) != 0u) ||
+                        (atomic_load_explicit(&g_gc_empty_mu.state, memory_order_acquire) != 0u);
             if (!busy) {
                 // Acquire runtime locks in strict canonical order now that all Ms are parked.
                 gc_hard_lock();
@@ -3187,7 +3308,8 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_stw_enter(gc_stw_state*
                 if (m_hi2 > LLGO2_MAX_M_STATES) m_hi2 = LLGO2_MAX_M_STATES;
                 bool still_safe = !gc_any_mcache_in_alloc() &&
                                   (atomic_load_explicit(&g_mprof_ht_mu.state, memory_order_acquire) == 0u) &&
-                                  (atomic_load_explicit(&g_gc_work_mu.state, memory_order_acquire) == 0u);
+                                  (atomic_load_explicit(&g_gc_work_mu.state, memory_order_acquire) == 0u) &&
+                                  (atomic_load_explicit(&g_gc_empty_mu.state, memory_order_acquire) == 0u);
                 for (int32_t i = 0; still_safe && i < m_hi2; i++) {
                     llgo2_m_state* m = llgo2_m_state_at(i);
                     if (!m || m == self_m) continue;
@@ -3361,7 +3483,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
         if (has_heap) {
             atomic_store_explicit(&__llgo2_wb_enabled, 1u, memory_order_release);
             atomic_store_explicit(&g_gc_alloc_black, 1u, memory_order_release);
-            gc_mark_ctx root_mc = { NULL, NULL, min_a, max_a, false };
+            gc_mark_ctx root_mc = { NULL, NULL, min_a, max_a, false, false, false, NULL };
             gc_scan_all_roots_stw(&root_mc, false);
             gc_mctx_flush(&root_mc);
         }
@@ -3371,7 +3493,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
         if (has_heap) {
             // ================= Concurrent Parallel Mark (0 ms STW!) ==================
             int conc_helpers = g_gc_num_workers > 1 ? (g_gc_num_workers + 1) / 2 : g_gc_num_workers;
-            gc_run_parallel_mark(min_a, max_a, conc_helpers);
+            gc_run_parallel_mark(min_a, max_a, conc_helpers, true);
         }
     }
 #endif
@@ -3384,7 +3506,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
     uintptr_t max_a = atomic_load_explicit(&g_gc_max_addr, memory_order_acquire);
     bool has_heap = (g_gc_span_count > 0 && min_a < max_a);
 
-    gc_mark_ctx root_mc = { NULL, NULL, min_a, max_a, false };
+    gc_mark_ctx root_mc = { NULL, NULL, min_a, max_a, false, false, false, NULL };
     for (llgo2_tls_mcache* mc = g_gc_mcaches; mc != NULL; mc = mc->next) {
         gc_flush_mcache_tlab_stw(mc);
         uint64_t cnt = atomic_exchange_explicit(&mc->pending_allocs, 0u, memory_order_relaxed);
@@ -3433,12 +3555,12 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
         // Drain worklist (parallel across all P-cores for sync GC or large residual STW2).
 #if LLGO2_HAS_OS
         if (!concurrent || atomic_load_explicit(&g_gc_full_wbuf_count, memory_order_acquire) >= 4u) {
-            gc_run_parallel_mark(min_a, max_a, g_gc_num_workers);
+            gc_run_parallel_mark(min_a, max_a, g_gc_num_workers, false);
         } else {
-            gc_worker_drain_loop(min_a, max_a, false);
+            gc_worker_drain_loop(min_a, max_a, false, false);
         }
 #else
-        gc_worker_drain_loop(min_a, max_a, false);
+        gc_worker_drain_loop(min_a, max_a, false, false);
 #endif
 
         // 4a. Go finalizer dependency ordering (A -> B: mark B so finalA runs before finalB).
@@ -3457,7 +3579,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
             }
             if (marked_any) {
                 gc_mctx_flush(&root_mc);
-                gc_worker_drain_loop(min_a, max_a, false);
+                gc_worker_drain_loop(min_a, max_a, false, false);
             }
         }
 

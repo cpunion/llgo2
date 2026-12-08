@@ -631,6 +631,11 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 			return mb.fn.Emit(mb.curBlock, OpNeg, e.Type, 0, "", 0, e.Line, x)
 		}
 	case hir.ExprCall, hir.ExprForeignCall, hir.ExprBuiltin, hir.ExprExtCall:
+		if (e.Kind == hir.ExprCall || e.Kind == hir.ExprExtCall) && len(e.Args) == 2 &&
+			mb.pkg != nil && mb.pkg.Path != "sync" &&
+			mb.resolveDirectCallSym(e) == "sync.(*Once).Do" {
+			return mb.lowerSyncOnceDo(e)
+		}
 		isUintptrEscapes := false
 		if e.Kind == hir.ExprExtCall {
 			for _, ex := range mb.pkg.Externals {
@@ -686,19 +691,26 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		var flags ValueFlags
 		if e.Kind == hir.ExprExtCall {
 			sym = mb.pkg.Str(e.ExtSym)
-			// Check whether this cross-package call targets an external C/stdcall symbol.
+			// Check whether this cross-package call targets an llgo.* builtin or external C/stdcall/py symbol.
 			for _, ex := range mb.pkg.Externals {
-				if ex.Sym == e.ExtSym && ex.LinkNamespace != 0 {
-					e.Kind = hir.ExprForeignCall
-					if (ex.Flags&hir.FlagNonBlocking) != 0 || (mb.spec != nil && mb.spec.DefaultCWrap == target.CWrapUnwrapped) {
-						flags |= FlagNonBlocking
-					} else {
-						flags |= FlagCWrapSafe
+				if ex.Sym == e.ExtSym {
+					if ex.BuiltinOp != directive.BuiltinNone {
+						e.Kind = hir.ExprBuiltin
+						e.Builtin = ex.BuiltinOp
+						break
 					}
-					if (ex.Flags & hir.FlagVariadicC) != 0 {
-						flags |= FlagVariadicC
+					if ex.LinkNamespace != 0 {
+						e.Kind = hir.ExprForeignCall
+						if (ex.Flags&hir.FlagNonBlocking) != 0 || (mb.spec != nil && mb.spec.DefaultCWrap == target.CWrapUnwrapped) {
+							flags |= FlagNonBlocking
+						} else {
+							flags |= FlagCWrapSafe
+						}
+						if (ex.Flags & hir.FlagVariadicC) != 0 {
+							flags |= FlagVariadicC
+						}
+						break
 					}
-					break
 				}
 			}
 		} else if int(e.FuncRef) < len(mb.pkg.Funcs) {
@@ -795,6 +807,116 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 	}
 }
 
+func (mb *mirBuilder) ensureBasicTypeID(kind hir.TypeKind, size, align int64) hir.TypeID {
+	for i := 1; i < len(mb.pkg.Types); i++ {
+		td := mb.pkg.Types[i]
+		if td.Kind == kind && td.Size == size {
+			return hir.TypeID(i)
+		}
+	}
+	tid := hir.TypeID(len(mb.pkg.Types))
+	mb.pkg.Types = append(mb.pkg.Types, hir.TypeDesc{
+		Kind:  kind,
+		Size:  size,
+		Align: align,
+	})
+	return tid
+}
+
+func (mb *mirBuilder) resolveDirectCallSym(e *hir.Expr) string {
+	if e.Kind == hir.ExprExtCall {
+		for _, ex := range mb.pkg.Externals {
+			if ex.Sym == e.ExtSym && ex.LinkNamespace != 0 {
+				return ""
+			}
+		}
+		return mb.pkg.Str(e.ExtSym)
+	}
+	if e.Kind == hir.ExprCall && int(e.FuncRef) < len(mb.pkg.Funcs) {
+		callee := &mb.pkg.Funcs[e.FuncRef]
+		if callee.Sym != 0 {
+			return mb.pkg.Str(callee.Sym)
+		}
+		if callee.LinkSymbol != 0 {
+			return mb.pkg.Str(callee.LinkSymbol)
+		}
+		return mb.pkg.Str(callee.Name)
+	}
+	return ""
+}
+
+func isSideEffectFreeOnceClosure(f *hir.Expr) bool {
+	if f == nil || f.Kind != hir.ExprClosure || f.BoolVal {
+		return false
+	}
+	for i := range f.Args {
+		ca := &f.Args[i]
+		switch ca.Kind {
+		case hir.ExprLocal, hir.ExprConstInt, hir.ExprConstFloat,
+			hir.ExprConstBool, hir.ExprConstString, hir.ExprConstNil:
+		case hir.ExprAddr:
+			if len(ca.Args) != 1 || ca.Args[0].Kind != hir.ExprLocal {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// lowerSyncOnceDo inlines sync.(*Once).Do's atomic done-check fast path at MIR
+// lowering time so calls whose f is a pure closure skip both closure allocation
+// and calling sync.(*Once).Do on every hit.
+func (mb *mirBuilder) lowerSyncOnceDo(e *hir.Expr) ValueID {
+	oExpr := &e.Args[0]
+	fExpr := &e.Args[1]
+	pureClosure := isSideEffectFreeOnceClosure(fExpr)
+
+	oVal := mb.lowerExpr(oExpr)
+	var fVal ValueID
+	if !pureClosure {
+		fVal = mb.lowerExpr(fExpr)
+	}
+	mb.fn.Emit(mb.curBlock, OpNilCheck, 0, 0, "", 0, e.Line, oVal)
+
+	uint32Tid := mb.ensureBasicTypeID(hir.TypeUint32, 4, 4)
+	boolTid := mb.ensureBasicTypeID(hir.TypeBool, 1, 1)
+	done := mb.fn.Emit(mb.curBlock, OpCall, uint32Tid, 0, "sync/atomic.LoadUint32", 0, e.Line, oVal, mb.curMem)
+	mb.curMem = done
+	zero := mb.fn.Emit(mb.curBlock, OpConstInt, uint32Tid, 0, "", 0, e.Line)
+	needSlow := mb.fn.Emit(mb.curBlock, OpCmpEq, boolTid, 0, "", 0, e.Line, done, zero)
+
+	slowBlk := mb.fn.NewBlock("once.slow")
+	contBlk := mb.fn.NewBlock("once.cont")
+	mb.fn.SetBranch(mb.curBlock, needSlow, slowBlk, contBlk)
+
+	fastBlk := mb.curBlock
+	fastMem := mb.curMem
+
+	mb.curBlock = slowBlk
+	mb.curMem = fastMem
+	if pureClosure {
+		fVal = mb.lowerExpr(fExpr)
+	}
+	mSlow := mb.fn.Emit(mb.curBlock, OpCall, 0, 0, "sync.(*Once).doSlow", 0, e.Line, oVal, fVal, mb.curMem)
+	slowEndBlk := mb.curBlock
+	mb.fn.SetJump(slowEndBlk, contBlk)
+
+	mb.curBlock = contBlk
+	preds := mb.fn.Blocks[contBlk].Preds
+	margs := make([]ValueID, len(preds))
+	for i, p := range preds {
+		if p == fastBlk {
+			margs[i] = fastMem
+		} else {
+			margs[i] = mSlow
+		}
+	}
+	mb.curMem = mb.fn.Emit(contBlk, OpPhi, 0, 0, "mem", FlagIsMem, e.Line, margs...)
+	return mb.curMem
+}
+
 func (mb *mirBuilder) lowerGoStmt(call *hir.Expr, line uint32) {
 	// Go spec: evaluate goroutine arguments synchronously in the caller BEFORE spawning.
 	switch call.Kind {
@@ -881,17 +1003,18 @@ func (mb *mirBuilder) findLoop(label hir.StrID) *loopCtx {
 }
 
 func (mb *mirBuilder) lowerMinMax(e *hir.Expr) ValueID {
-	if len(e.Args) == 0 {
+	vals, _ := mb.unpackArgs(e.Args, e.Line)
+	if len(vals) == 0 {
 		return mb.fn.Emit(mb.curBlock, OpConstInt, e.Type, 0, "", 0, e.Line)
 	}
-	cur := mb.lowerExpr(&e.Args[0])
+	cur := vals[0]
 	cmpOp := OpCmpLt
 	if e.Kind == hir.ExprMax {
 		cmpOp = OpCmpGt
 	}
 	ek := mb.typeKind(e.Type)
-	for i := 1; i < len(e.Args); i++ {
-		cand := mb.lowerExpr(&e.Args[i])
+	for i := 1; i < len(vals); i++ {
+		cand := vals[i]
 		if ek == hir.TypeFloat32 || ek == hir.TypeFloat64 {
 			// Go 1.21+ spec: float min/max propagates NaN and orders -0.0 < +0.0,
 			// which matches IEEE 754-2019 llvm.minimum / llvm.maximum (single fmin/fmax).

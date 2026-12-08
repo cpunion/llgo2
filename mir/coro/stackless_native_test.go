@@ -507,3 +507,296 @@ func TestStacklessNonEscapingSliceTempNonPromotion(t *testing.T) {
 		}
 	}
 }
+
+func TestStacklessLoopSplitSiteCap(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	pkg := &hir.Package{Path: "demo", Name: "demo"}
+	pkg.Types = []hir.TypeDesc{
+		{},
+		{Kind: hir.TypeInt, Size: 8, Align: 8},
+		{Kind: hir.TypeBool, Size: 1, Align: 1},
+		{Kind: hir.TypeChan, Elem: 1, Size: 8, Align: 8},
+	}
+	intTid := hir.TypeID(1)
+	boolTid := hir.TypeID(2)
+	chanTid := hir.TypeID(3)
+
+	fn := mir.NewFunc("demo.manySiteLoop", spec)
+	chP := fn.Emit(0, mir.OpParam, chanTid, 0, "ch", 0, 1)
+	nP := fn.Emit(0, mir.OpParam, intTid, 1, "n", 0, 1)
+	zero := fn.Emit(0, mir.OpConstInt, intTid, 0, "", 0, 1)
+	one := fn.Emit(0, mir.OpConstInt, intTid, 1, "", 0, 1)
+
+	hdr := fn.NewBlock("loop.hdr")
+	body := fn.NewBlock("loop.body")
+	exit := fn.NewBlock("loop.exit")
+	fn.SetJump(0, hdr)
+
+	iPhi := fn.Emit(hdr, mir.OpPhi, intTid, 0, "i", 0, 2, zero, zero)
+	accPhi := fn.Emit(hdr, mir.OpPhi, intTid, 0, "acc", 0, 2, zero, zero)
+	memPhi := fn.Emit(hdr, mir.OpPhi, 0, 0, "mem", mir.FlagIsMem, 2, mir.ValueID(0), mir.ValueID(0))
+	cond := fn.Emit(hdr, mir.OpCmpLt, boolTid, 0, "", 0, 2, iPhi, nP)
+	fn.SetBranch(hdr, cond, body, exit)
+
+	curMem := memPhi
+	curAcc := accPhi
+	for k := 0; k < 21; k++ {
+		rv := fn.Emit(body, mir.OpChanRecv, intTid, 8, "", 0, uint32(3+k), chP, curMem)
+		curMem = rv
+		curAcc = fn.Emit(body, mir.OpAdd, intTid, 0, "", 0, uint32(3+k), curAcc, rv)
+	}
+	nextI := fn.Emit(body, mir.OpAdd, intTid, 0, "", 0, 25, iPhi, one)
+	fn.SetJump(body, hdr)
+
+	fn.Args[fn.Values[iPhi].ArgOff+1] = nextI
+	fn.Args[fn.Values[accPhi].ArgOff+1] = curAcc
+	fn.Args[fn.Values[memPhi].ArgOff+1] = curMem
+	fn.SetReturn(exit, accPhi, memPhi)
+
+	if err := mir.Verify(fn); err != nil {
+		t.Fatalf("input MIR verify failed: %v", err)
+	}
+	ext := &ExternalMaySuspend{
+		WholeProgram: true,
+		Funcs:        map[string]bool{"demo.manySiteLoop": true},
+		IfaceMethods: map[string]bool{},
+		ClosureSigs:  map[string]bool{},
+	}
+	res, err := LowerNativeStacklessUnit(
+		[]*mir.Func{fn}, pkg,
+		map[string][]hir.TypeID{"demo.manySiteLoop": {chanTid, intTid}},
+		map[string]hir.TypeID{"demo.manySiteLoop": intTid},
+		map[string]bool{},
+		ext, 8, "",
+	)
+	if err != nil {
+		t.Fatalf("LowerNativeStacklessUnit failed: %v", err)
+	}
+	if len(res.Coros) != 1 {
+		t.Fatalf("expected 1 coro, got %d", len(res.Coros))
+	}
+	if res.Coros[0].ResumeBodyFunc != nil {
+		t.Fatalf("expected loop with 21 suspend sites to suppress $rescoro split, got %q", res.Coros[0].ResumeBodyName)
+	}
+}
+
+func TestStacklessPostSuspendMapIterAndBoxStayStack(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	pkg := &hir.Package{Path: "demo", Name: "demo"}
+	pkg.Types = []hir.TypeDesc{
+		{},
+		{Kind: hir.TypeInt, Size: 8, Align: 8},
+		{Kind: hir.TypeUnsafePtr, Size: 8, Align: 8},
+		{Kind: hir.TypeMap, Size: 8, Align: 8},
+		{Kind: hir.TypeInterface, Size: 16, Align: 8},
+		{Kind: hir.TypeChan, Elem: 1, Size: 8, Align: 8},
+	}
+	intTid := hir.TypeID(1)
+	ptrTid := hir.TypeID(2)
+	mapTid := hir.TypeID(3)
+	ifaceTid := hir.TypeID(4)
+	chanTid := hir.TypeID(5)
+
+	fn := mir.NewFunc("demo.postSuspendMapAndBox", spec)
+	chP := fn.Emit(0, mir.OpParam, chanTid, 0, "ch", 0, 1)
+	mpP := fn.Emit(0, mir.OpParam, mapTid, 1, "m", 0, 1)
+	xP := fn.Emit(0, mir.OpParam, intTid, 2, "x", 0, 1)
+	itSlot := fn.Emit(0, mir.OpAlloc, ptrTid, 0, "it", 0, 1, mir.ValueID(0))
+	boxSlot := fn.Emit(0, mir.OpAlloc, ifaceTid, 0, "boxed", 0, 1, itSlot)
+
+	// Suspend happens BEFORE both the map iter init and stack-boxed interface.
+	rv := fn.Emit(0, mir.OpChanRecv, intTid, 8, "", 0, 2, chP, boxSlot)
+	itVal := fn.Emit(0, mir.OpMapIterInit, ptrTid, 0, "", 0, 3, mpP, rv)
+	stIt := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 3, itSlot, itVal, itVal)
+	ldIt := fn.Emit(0, mir.OpLoad, ptrTid, 0, "", 0, 4, itSlot, stIt)
+	boxVal := fn.Emit(0, mir.OpMakeInterface, ifaceTid, 0, "", mir.FlagStackBox, 5, xP, ldIt)
+	stBox := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 5, boxSlot, boxVal, stIt)
+	_ = fn.Emit(0, mir.OpLoad, ifaceTid, 0, "", 0, 6, boxSlot, stBox)
+	fn.SetReturn(0, rv, stBox)
+
+	ext := &ExternalMaySuspend{
+		WholeProgram: true,
+		Funcs:        map[string]bool{"demo.postSuspendMapAndBox": true},
+		IfaceMethods: map[string]bool{},
+		ClosureSigs:  map[string]bool{},
+	}
+	res, err := LowerNativeStacklessUnit(
+		[]*mir.Func{fn}, pkg,
+		map[string][]hir.TypeID{"demo.postSuspendMapAndBox": {chanTid, mapTid, intTid}},
+		map[string]hir.TypeID{"demo.postSuspendMapAndBox": intTid},
+		map[string]bool{},
+		ext, 8, "",
+	)
+	if err != nil {
+		t.Fatalf("LowerNativeStacklessUnit failed: %v", err)
+	}
+	body := res.Coros[0].BodyFunc
+	foundIter := false
+	foundBox := false
+	for i := range body.Values {
+		v := &body.Values[i]
+		if v.Op == mir.OpMapIterInit {
+			foundIter = true
+			if (v.Flags & mir.FlagEscapes) != 0 {
+				t.Fatalf("post-suspend OpMapIterInit must not get FlagEscapes:\n%s", body.Format())
+			}
+		}
+		if v.Op == mir.OpMakeInterface {
+			foundBox = true
+			if (v.Flags & mir.FlagStackBox) == 0 {
+				t.Fatalf("post-suspend OpMakeInterface must keep FlagStackBox:\n%s", body.Format())
+			}
+		}
+	}
+	if !foundIter || !foundBox {
+		t.Fatalf("missing OpMapIterInit (%v) or OpMakeInterface (%v) in:\n%s", foundIter, foundBox, body.Format())
+	}
+}
+
+func TestStacklessNoEscapePostSuspendStaysStack(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg := &hir.Package{Path: "demo", Name: "demo"}
+	pkg.Types = []hir.TypeDesc{
+		{},
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},
+		{Kind: hir.TypeUnsafePtr, Size: 8, Align: 8, HasPointers: true},
+		{Kind: hir.TypeInterface, Size: 16, Align: 8, HasPointers: true},
+		{Kind: hir.TypeChan, Size: 8, Align: 8, Elem: 1, HasPointers: true},
+		{Kind: hir.TypeSignature, Size: 8, Align: 8, HasPointers: true, Elem: 1, Fields: []hir.FieldDesc{{Type: 2}}},
+	}
+	intTid := hir.TypeID(1)
+	uptrTid := hir.TypeID(2)
+	anyTid := hir.TypeID(3)
+	chanTid := hir.TypeID(4)
+	sigTid := hir.TypeID(5)
+
+	buildAndLower := func(name string, suspendAfter bool) *mir.Func {
+		fn := mir.NewFunc(name, spec)
+		bInit := fn.NewBlock("init")
+		bUse := fn.NewBlock("use")
+		var bAfter mir.BlockID
+		if suspendAfter {
+			bAfter = fn.NewBlock("after_susp")
+		}
+		keySlot := fn.Emit(0, mir.OpAlloc, anyTid, 16, "key", 0, 1, mir.ValueID(0))
+		inKey := fn.Emit(0, mir.OpParam, anyTid, 0, "key", 0, 1)
+		st0 := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 1, keySlot, inKey, keySlot)
+		ch := fn.Emit(0, mir.OpParam, chanTid, 1, "ch", 0, 1)
+		hashFn := fn.Emit(0, mir.OpParam, sigTid, 2, "hashFn", 0, 1)
+		fn.SetJump(0, bInit)
+
+		// Suspend site runs BEFORE abi.NoEscape(&key) + hashFn(ne).
+		rvInit := fn.Emit(bInit, mir.OpChanRecv, intTid, 8, "", 0, 2, ch, st0)
+		fn.SetJump(bInit, bUse)
+
+		ne := fn.Emit(bUse, mir.OpCall, uptrTid, 0, "internal/abi.NoEscape", 0, 3, keySlot, rvInit)
+		h := fn.Emit(bUse, mir.OpCallClosure, intTid, int64(sigTid), "", 0, 4, hashFn, ne, ne)
+		_ = fn.Emit(bUse, mir.OpLoad, anyTid, 0, "", 0, 5, keySlot, h)
+		if !suspendAfter {
+			fn.SetReturn(bUse, h, h)
+		} else {
+			fn.SetJump(bUse, bAfter)
+			rvAfter := fn.Emit(bAfter, mir.OpChanRecv, intTid, 8, "", 0, 6, ch, h)
+			_ = fn.Emit(bAfter, mir.OpLoad, anyTid, 0, "", 0, 7, keySlot, rvAfter)
+			fn.SetReturn(bAfter, rvAfter, rvAfter)
+		}
+
+		ext := &ExternalMaySuspend{
+			WholeProgram: true,
+			Funcs:        map[string]bool{name: true},
+			IfaceMethods: map[string]bool{},
+			ClosureSigs:  map[string]bool{},
+		}
+		res, err := LowerNativeStacklessUnit(
+			[]*mir.Func{fn}, pkg,
+			map[string][]hir.TypeID{name: {anyTid, chanTid, sigTid}},
+			map[string]hir.TypeID{name: intTid},
+			map[string]bool{},
+			ext, 8, "",
+		)
+		if err != nil {
+			t.Fatalf("LowerNativeStacklessUnit(%s) failed: %v", name, err)
+		}
+		return res.Coros[0].BodyFunc
+	}
+
+	hasKeyHeapAlloc := func(f *mir.Func) bool {
+		for i := range f.Values {
+			if f.Values[i].Op == mir.OpHeapAlloc && f.Values[i].AuxSym == "key" {
+				return true
+			}
+		}
+		return false
+	}
+
+	posBody := buildAndLower("demo.noescapePostSuspend", false)
+	if hasKeyHeapAlloc(posBody) {
+		t.Fatalf("expected abi.NoEscape(&key) after last suspend to keep key on stack:\n%s", posBody.Format())
+	}
+
+	negBody := buildAndLower("demo.noescapeBeforeSuspend", true)
+	if !hasKeyHeapAlloc(negBody) {
+		t.Fatalf("expected abi.NoEscape(&key) with live pointer alloc before reachable suspend to promote to OpHeapAlloc:\n%s", negBody.Format())
+	}
+}
+
+func TestStacklessNoSelfPtrHelperKeepsAllocOnStack(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg := &hir.Package{Path: "demo", Name: "demo"}
+	pkg.Types = []hir.TypeDesc{
+		{},
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},
+		{Kind: hir.TypeStruct, Size: 184, Align: 8, HasPointers: true, Fields: []hir.FieldDesc{{Offset: 0, Type: 2}}},
+		{Kind: hir.TypeChan, Size: 8, Align: 8, Elem: 1, HasPointers: true},
+	}
+	pkg.Types[2].Fields[0].Type = 3 // pointer-containing field inside struct
+	intTid := hir.TypeID(1)
+	abidTid := hir.TypeID(2)
+	chanTid := hir.TypeID(3)
+
+	fn := mir.NewFunc("demo.useNoSelfPtrHelper", spec)
+	bCall := fn.NewBlock("call")
+	bSusp := fn.NewBlock("susp")
+	abidSlot := fn.Emit(0, mir.OpAlloc, abidTid, 184, "abid", 0, 1, mir.ValueID(0))
+	ch := fn.Emit(0, mir.OpParam, chanTid, 0, "ch", 0, 1)
+	zero := fn.Emit(0, mir.OpConstInt, intTid, 0, "", 0, 1)
+	fn.SetJump(0, bCall)
+
+	// Pure helper call before a suspend site where abidSlot stays live across suspend,
+	// while the helper return value does not cross the suspend site.
+	stepRes := fn.Emit(bCall, mir.OpCall, intTid, 0, "reflect.(*abiSeq).stepsForValue", 0, 2, abidSlot, zero, abidSlot)
+	fn.SetJump(bCall, bSusp)
+
+	rv := fn.Emit(bSusp, mir.OpChanRecv, intTid, 8, "", 0, 3, ch, stepRes)
+	_ = fn.Emit(bSusp, mir.OpLoad, abidTid, 0, "", 0, 4, abidSlot, rv)
+	fn.SetReturn(bSusp, rv, rv)
+
+	ext := &ExternalMaySuspend{
+		WholeProgram: true,
+		Funcs:        map[string]bool{"demo.useNoSelfPtrHelper": true},
+		IfaceMethods: map[string]bool{},
+		ClosureSigs:  map[string]bool{},
+	}
+	res, err := LowerNativeStacklessUnit(
+		[]*mir.Func{fn}, pkg,
+		map[string][]hir.TypeID{"demo.useNoSelfPtrHelper": {chanTid}},
+		map[string]hir.TypeID{"demo.useNoSelfPtrHelper": intTid},
+		map[string]bool{},
+		ext, 8, "",
+	)
+	if err != nil {
+		t.Fatalf("LowerNativeStacklessUnit failed: %v", err)
+	}
+	body := res.Coros[0].BodyFunc
+	for i := range body.Values {
+		if body.Values[i].Op == mir.OpHeapAlloc && body.Values[i].AuxSym == "abid" {
+			t.Fatalf("expected non-self-ptr helper reflect.(*abiSeq).stepsForValue to keep abid on stack:\n%s", body.Format())
+		}
+	}
+}

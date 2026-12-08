@@ -18,7 +18,7 @@ import (
 // FormatMagic and FormatVersion identify the .llgounified binary container.
 const (
 	FormatMagic   = "LL2HIR\x00\x05"
-	FormatVersion = uint32(6)
+	FormatVersion = uint32(7)
 )
 
 // StrID indexes into Package.Strings (deduplicated UTF-8 table).
@@ -482,6 +482,7 @@ type ExternalDecl struct {
 	IsGlobal      bool
 	GlobalType    TypeID
 	LinkNamespace directive.LinkNamespace
+	BuiltinOp     directive.BuiltinOp
 	Flags         SummaryFlags
 }
 

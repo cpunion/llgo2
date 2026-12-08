@@ -24,12 +24,13 @@ const (
 )
 
 type inlineCandidate struct {
-	pkgPath  string
-	actionID string
-	sym      string
-	pkg      *hir.Package
-	fs       *hir.FuncSummary
-	body     *hir.FuncBody
+	pkgPath          string
+	actionID         string
+	sym              string
+	pkg              *hir.Package
+	fs               *hir.FuncSummary
+	body             *hir.FuncBody
+	hirDirectSuspend bool
 }
 
 // crossPkgInlineIndex is an immutable, concurrency-safe read-only index built
@@ -127,27 +128,49 @@ func buildCrossPkgInlineIndex(
 			}
 			escCands = append(escCands, cand)
 			isEnvClosure := len(fs.ParamNames) > 0 && r.Pkg.Str(fs.ParamNames[0]) == ".env"
-			// Register small safe non-suspending functions as cross-package inline candidates.
+			// Register small safe non-suspending functions (plus tiny tail-passthrough
+			// FlagMaySuspend wrappers like sync.(*Mutex).Lock whose $coro bridges can be
+			// materialized as available_externally) as cross-package inline candidates.
 			// Regular functions use available_externally; generic instantiations ("[") use
 			// linkonce_odr so LLVM can inline them freely and deduplicate if kept out-of-line.
 			// Skip closures and synthetic wrappers ("$").
-			if !isEnvClosure && fs.InlineCost > 0 && fs.InlineCost <= maxCrossPkgInlineCost &&
+			hirDirectSuspend := (fs.Flags & hir.FlagMaySuspend) != 0
+			isPlainInline := (fs.Flags&hir.FlagNoInline) == 0 && !hirDirectSuspend && fs.InlineCost <= maxCrossPkgInlineCost
+			isCoroBridgeCand := (fs.Flags&hir.FlagNoInline) == 0 && hirDirectSuspend &&
+				fs.InlineCost <= 24 && !strings.Contains(sym, "[")
+			if !isEnvClosure && fs.InlineCost > 0 &&
+				(isPlainInline || isCoroBridgeCand) &&
 				!strings.Contains(sym, "$") &&
-				(fs.Flags&(hir.FlagNoInline|hir.FlagMaySuspend)) == 0 &&
 				isSafeCrossPkgInlineBody(r.Pkg, body) {
 				if _, exists := idx.inlineables[sym]; !exists {
 					idx.inlineables[sym] = &inlineCandidate{
-						pkgPath:  pkgPath,
-						actionID: actionIDs[pkgPath],
-						sym:      sym,
-						pkg:      r.Pkg,
-						fs:       fs,
-						body:     body,
+						pkgPath:          pkgPath,
+						actionID:         actionIDs[pkgPath],
+						sym:              sym,
+						pkg:              r.Pkg,
+						fs:               fs,
+						body:             body,
+						hirDirectSuspend: hirDirectSuspend,
 					}
-					fmt.Fprintf(h, "%s=%s;", sym, actionIDs[pkgPath])
 				}
 			}
 		}
+	}
+	// Functions transitively calling runtime.Caller/Callers depend on physical
+	// stack-frame depth; exclude them from cross-package inlining so skip counts
+	// stay exact without needing virtual inline frame expansion.
+	callerSensitive := computeCallerSensitiveSyms(spCands)
+	for sym := range callerSensitive {
+		delete(idx.inlineables, sym)
+	}
+	inlineSyms := make([]string, 0, len(idx.inlineables))
+	for sym := range idx.inlineables {
+		inlineSyms = append(inlineSyms, sym)
+	}
+	sort.Strings(inlineSyms)
+	for _, sym := range inlineSyms {
+		c := idx.inlineables[sym]
+		fmt.Fprintf(h, "%s=%s;", sym, c.actionID)
 	}
 	solveEscCandsNoEscape(escCands, idx.noEscapeMask, idx.retAliasMask, idx.envFieldNoEscapeMask, idx.summaries)
 	solveWholeProgramNoNormalSafepoint(spCands, idx.noNormalSafepoint)
@@ -167,6 +190,30 @@ func buildCrossPkgInlineIndex(
 	}
 	idx.fingerprint = hex.EncodeToString(h.Sum(nil))[:10]
 	return idx
+}
+
+func computeCallerSensitiveSyms(spCands []escCandidate) map[string]bool {
+	callerSensitive := map[string]bool{
+		"runtime.Caller":  true,
+		"runtime.Callers": true,
+	}
+	revCallers := make(map[string][]string, len(spCands))
+	for _, c := range spCands {
+		for _, callee := range collectHIRDirectCallees(c.pkg, c.body) {
+			revCallers[callee] = append(revCallers[callee], c.sym)
+		}
+	}
+	work := []string{"runtime.Caller", "runtime.Callers"}
+	for head := 0; head < len(work); head++ {
+		callee := work[head]
+		for _, caller := range revCallers[callee] {
+			if !callerSensitive[caller] {
+				callerSensitive[caller] = true
+				work = append(work, caller)
+			}
+		}
+	}
+	return callerSensitive
 }
 
 // buildClosedWorldIfaceSummaries computes sound closed-world escape summaries
@@ -383,6 +430,8 @@ func seedStdlibNoEscapeMasks(m map[string]uint64) {
 		"reflect.Value.Kind", "reflect.Value.Len", "reflect.Value.Cap",
 		"reflect.Value.IsNil", "reflect.Value.IsZero", "reflect.Value.IsValid",
 		"reflect.Value.CanAddr", "reflect.Value.CanSet", "reflect.Value.CanInterface",
+		"reflect.typedmemclr", "reflect.typedmemclrpartial",
+		"internal/abi.(*RegArgs).Dump",
 	}
 	for _, sym := range allParams {
 		if _, exists := m[sym]; !exists {
@@ -430,6 +479,36 @@ func seedStdlibReadOnlyMasks(m map[string]uint64) {
 	}
 }
 
+func seedStdlibPtrNoEscapeMasks(m map[string]uint64) {
+	// reflect.call / runtime.reflectcall never retain &frametype, &stackArgs, or &regArgs
+	// past return (only pointers stored inside *stackArgs / *regArgs may escape).
+	const callMask = (1 << 0) | (1 << 2) | (1 << 6)
+	for _, sym := range []string{"reflect.call", "runtime.reflectcall"} {
+		if _, exists := m[sym]; !exists {
+			m[sym] = callMask
+		}
+	}
+	// reflect.{int,float}{To,From}Reg read/write regArgs (param 0) and caller addr (param 3)
+	// via IntRegArgAddr uintptr arithmetic without ever retaining either pointer past return.
+	const regMask = (1 << 0) | (1 << 3)
+	for _, sym := range []string{"reflect.intToReg", "reflect.intFromReg", "reflect.floatToReg", "reflect.floatFromReg"} {
+		if _, exists := m[sym]; !exists {
+			m[sym] = regMask
+		}
+	}
+	// reflect.storeRcvr(v, p): p (param 1) is only dereferenced to write receiver word.
+	if _, exists := m["reflect.storeRcvr"]; !exists {
+		m["reflect.storeRcvr"] = 1 << 1
+	}
+	// reflect.typedmemmove(t, dst, src) and reflect.memmove(dst, src, n): pointers never escape.
+	if _, exists := m["reflect.typedmemmove"]; !exists {
+		m["reflect.typedmemmove"] = (1 << 0) | (1 << 1) | (1 << 2)
+	}
+	if _, exists := m["reflect.memmove"]; !exists {
+		m["reflect.memmove"] = (1 << 0) | (1 << 1)
+	}
+}
+
 func solveEscCandsNoEscape(escCands []escCandidate, out map[string]uint64, outRetAlias map[string]uint64, outEnvFields map[string]uint64, outSummaries map[string]pass.FuncEscapeSummary) {
 	if len(escCands) == 0 {
 		return
@@ -452,6 +531,11 @@ func solveEscCandsNoEscape(escCands []escCandidate, out map[string]uint64, outRe
 	for sym, m := range optMasks {
 		optNonHeapMasks[sym] = m
 		optPtrNoEsc[sym] = m
+	}
+	seededPtrNoEsc := make(map[string]uint64, 8)
+	seedStdlibPtrNoEscapeMasks(seededPtrNoEsc)
+	for sym, m := range seededPtrNoEsc {
+		optPtrNoEsc[sym] |= m
 	}
 	for sym, m := range out {
 		optMasks[sym] = m
@@ -520,7 +604,7 @@ func solveEscCandsNoEscape(escCands []escCandidate, out map[string]uint64, outRe
 				rsChanged = true
 			}
 		}
-		nextPtr := curPtr & res.ptrNoEsc
+		nextPtr := (curPtr & res.ptrNoEsc) | seededPtrNoEsc[ec.sym]
 		nextRO := curRO & res.readOnly
 		changed := next != cur || nextNH != curNH || rsChanged || nextPtr != curPtr || nextRO != curRO
 		if changed {
@@ -590,7 +674,7 @@ func solveEscCandsNoEscape(escCands []escCandidate, out map[string]uint64, outRe
 				NoEscapeMask:    m,
 				RetAliasMask:    rm,
 				RetSlotMask:     slots,
-				PtrNoEscapeMask: optPtrNoEsc[ec.sym] | (m &^ (uint64(1) << 63)),
+				PtrNoEscapeMask: optPtrNoEsc[ec.sym] | seededPtrNoEsc[ec.sym] | (m &^ (uint64(1) << 63)),
 				CalleeOnlyMask:  m & funcParamMasks[i],
 				ReadOnlyMask:    optReadOnly[ec.sym] & m,
 				EnvFieldMask:    efm,
@@ -609,6 +693,16 @@ func solveEscCandsNoEscape(escCands []escCandidate, out map[string]uint64, outRe
 					NoEscapeMask:    ne,
 					PtrNoEscapeMask: optPtrNoEsc[sym] | ne,
 					ReadOnlyMask:    ro,
+				}
+			}
+		}
+		for sym, pne := range optPtrNoEsc {
+			if _, exists := outSummaries[sym]; !exists && pne != 0 {
+				ne := optMasks[sym]
+				outSummaries[sym] = pass.FuncEscapeSummary{
+					NoEscapeMask:    ne,
+					PtrNoEscapeMask: pne | ne,
+					ReadOnlyMask:    optReadOnly[sym] & ne,
 				}
 			}
 		}
@@ -2093,14 +2187,40 @@ func importCrossPkgInlines(
 		return t + base
 	}
 
+	// Ensure unit.Types has an unsafe.Pointer TypeID available for synthesized $coro signatures.
+	unitRawPtrTid := hir.TypeID(0)
+	for i := 1; i < len(unit.Types); i++ {
+		if unit.Types[i].Kind == hir.TypeUnsafePtr && unit.Types[i].Name == 0 {
+			unitRawPtrTid = hir.TypeID(i)
+			break
+		}
+	}
+	if unitRawPtrTid == 0 {
+		ensureCloned()
+		ptrSz := int64(8)
+		if spec != nil && spec.PointerSize > 0 {
+			ptrSz = int64(spec.PointerSize)
+		}
+		unitRawPtrTid = hir.TypeID(len(unit.Types))
+		unit.Types = append(unit.Types, hir.TypeDesc{
+			Kind:        hir.TypeUnsafePtr,
+			Size:        ptrSz,
+			Align:       ptrSz,
+			HasPointers: true,
+			PtrBytes:    ptrSz,
+		})
+	}
+
 	// Collect direct cross-pkg call targets from unit.Funcs, prioritized by
 	// call-site frequency (desc) and inline cost (asc) so hot loop generic helpers
 	// (e.g. interpreter arithmetic ops) are always inlined first.
 	type workItem struct {
-		sym   string
-		depth int
-		calls int
-		cost  uint16
+		sym       string
+		candKey   string
+		coroBridge bool
+		depth     int
+		calls     int
+		cost      uint16
 	}
 	callCounts := make(map[string]int)
 	for _, fn := range unit.Funcs {
@@ -2126,19 +2246,39 @@ func importCrossPkgInlines(
 			if defined[sym] || queued[sym] {
 				continue
 			}
-			if coro.IsLeafSuspendSym(sym) || (maySuspendExt != nil && maySuspendExt.Funcs[sym]) {
+			if coro.IsLeafSuspendSym(sym) {
 				continue
 			}
-			cand, ok := idx.inlineables[sym]
+			if maySuspendExt != nil && maySuspendExt.Funcs[sym] {
+				continue
+			}
+			candKey := sym
+			coroBridge := false
+			if strings.HasSuffix(sym, "$coro") {
+				if maySuspendExt == nil || !maySuspendExt.WholeProgram {
+					continue
+				}
+				candKey = strings.TrimSuffix(sym, "$coro")
+				coroBridge = true
+			}
+			cand, ok := idx.inlineables[candKey]
 			if !ok || cand.pkgPath == dstPkgPath {
+				continue
+			}
+			if coroBridge && (cand.fs.InlineCost > 24 || strings.Contains(cand.sym, "[")) {
+				continue
+			}
+			if !coroBridge && cand.hirDirectSuspend {
 				continue
 			}
 			queued[sym] = true
 			queue = append(queue, workItem{
-				sym:   sym,
-				depth: depth,
-				calls: callCounts[sym],
-				cost:  cand.fs.InlineCost,
+				sym:        sym,
+				candKey:    candKey,
+				coroBridge: coroBridge,
+				depth:      depth,
+				calls:      callCounts[sym],
+				cost:       cand.fs.InlineCost,
 			})
 		}
 	}
@@ -2159,17 +2299,19 @@ func importCrossPkgInlines(
 	for len(queue) > 0 && importedCount < maxCrossPkgInlinesUnit {
 		item := queue[0]
 		queue = queue[1:]
-		cand := idx.inlineables[item.sym]
-		if cand == nil || defined[cand.sym] {
+		cand := idx.inlineables[item.candKey]
+		if cand == nil || defined[item.sym] {
 			continue
 		}
-		// Check arity compatibility if caller already has a declaration for cand.sym.
-		if di, ok := declIdx[cand.sym]; ok {
-			existing := &unit.Decls[di]
-			if len(existing.ParamTypes) != len(cand.fs.ParamTypes) ||
-				len(existing.ResultTypes) != len(cand.fs.ResultTypes) ||
-				existing.HasClosureEnv {
-				continue
+		if !item.coroBridge {
+			// Check arity compatibility if caller already has a declaration for cand.sym.
+			if di, ok := declIdx[cand.sym]; ok {
+				existing := &unit.Decls[di]
+				if len(existing.ParamTypes) != len(cand.fs.ParamTypes) ||
+					len(existing.ResultTypes) != len(cand.fs.ResultTypes) ||
+					existing.HasClosureEnv {
+					continue
+				}
 			}
 		}
 
@@ -2221,11 +2363,6 @@ func importCrossPkgInlines(
 			}
 			return (nfi << 20) | (packed & 0xFFFFF)
 		}
-		mfn.Line = shiftLine(mfn.Line)
-		for i := range mfn.Values {
-			mfn.Values[i].Type = shiftType(mfn.Values[i].Type, off.typeBase)
-			mfn.Values[i].Line = shiftLine(mfn.Values[i].Line)
-		}
 
 		shiftedParams := make([]hir.TypeID, len(cand.fs.ParamTypes))
 		for i, pt := range cand.fs.ParamTypes {
@@ -2236,27 +2373,84 @@ func importCrossPkgInlines(
 			shiftedResults[i] = shiftType(rt, off.typeBase)
 		}
 
-		// Generic instantiations ("[") emit with LinkOnceODRLinkage (AvailableExternally=false)
-		// so they remain self-contained if not fully inlined and deduplicate at link time.
-		useAvailExt := !strings.Contains(cand.sym, "[")
-		if di, ok := declIdx[cand.sym]; ok {
-			unit.Decls[di].IsExternal = false
-			unit.Decls[di].AvailableExternally = useAvailExt
-			unit.Decls[di].ParamTypes = shiftedParams
-			unit.Decls[di].ResultTypes = shiftedResults
-		} else {
-			fd := backend.FuncDecl{
-				Sym:                 cand.sym,
-				GoName:              cand.pkg.Str(cand.fs.Name),
-				ParamTypes:          shiftedParams,
-				ResultTypes:         shiftedResults,
-				LinkNamespace:       cand.fs.LinkNamespace,
-				IsExternal:          false,
-				AvailableExternally: useAvailExt,
+		if item.coroBridge {
+			var resTid hir.TypeID
+			if len(cand.fs.ResultTypes) == 1 {
+				resTid = cand.fs.ResultTypes[0]
 			}
-			classifyFuncDecl(spec, unit.Types, &fd)
-			declIdx[cand.sym] = len(unit.Decls)
-			unit.Decls = append(unit.Decls, fd)
+			bridgeFn, ok := coro.LowerCrossPkgCoroBridge(
+				mfn, cand.pkg, cand.fs.ParamTypes, resTid, unitRawPtrTid, maySuspendExt,
+			)
+			if !ok {
+				continue
+			}
+			mfn = bridgeFn
+			mfn.Line = shiftLine(mfn.Line)
+			for i := range mfn.Values {
+				// Preserve unitRawPtrTid emitted by LowerCrossPkgCoroBridge; shift source package types.
+				v := &mfn.Values[i]
+				if v.Op == mir.OpParam && (v.AuxInt == 0 || v.AuxInt == 1) {
+					v.Type = unitRawPtrTid
+				} else if v.Op == mir.OpConstNil && v.Type == unitRawPtrTid {
+					// Already in unit.Types space.
+				} else {
+					v.Type = shiftType(v.Type, off.typeBase)
+				}
+				v.Line = shiftLine(v.Line)
+			}
+			bridgeParams := make([]hir.TypeID, 0, 2+len(shiftedParams))
+			bridgeParams = append(bridgeParams, unitRawPtrTid, unitRawPtrTid)
+			bridgeParams = append(bridgeParams, shiftedParams...)
+			if di, ok := declIdx[item.sym]; ok {
+				unit.Decls[di].IsExternal = false
+				unit.Decls[di].AvailableExternally = true
+				unit.Decls[di].IsCoro = true
+				unit.Decls[di].ParamTypes = bridgeParams
+				unit.Decls[di].ResultTypes = shiftedResults
+			} else {
+				fd := backend.FuncDecl{
+					Sym:                 item.sym,
+					GoName:              cand.pkg.Str(cand.fs.Name),
+					ParamTypes:          bridgeParams,
+					ResultTypes:         shiftedResults,
+					LinkNamespace:       cand.fs.LinkNamespace,
+					IsExternal:          false,
+					AvailableExternally: true,
+					IsCoro:              true,
+				}
+				classifyFuncDecl(spec, unit.Types, &fd)
+				declIdx[item.sym] = len(unit.Decls)
+				unit.Decls = append(unit.Decls, fd)
+			}
+		} else {
+			mfn.Line = shiftLine(mfn.Line)
+			for i := range mfn.Values {
+				mfn.Values[i].Type = shiftType(mfn.Values[i].Type, off.typeBase)
+				mfn.Values[i].Line = shiftLine(mfn.Values[i].Line)
+			}
+
+			// Generic instantiations ("[") emit with LinkOnceODRLinkage (AvailableExternally=false)
+			// so they remain self-contained if not fully inlined and deduplicate at link time.
+			useAvailExt := !strings.Contains(cand.sym, "[")
+			if di, ok := declIdx[cand.sym]; ok {
+				unit.Decls[di].IsExternal = false
+				unit.Decls[di].AvailableExternally = useAvailExt
+				unit.Decls[di].ParamTypes = shiftedParams
+				unit.Decls[di].ResultTypes = shiftedResults
+			} else {
+				fd := backend.FuncDecl{
+					Sym:                 cand.sym,
+					GoName:              cand.pkg.Str(cand.fs.Name),
+					ParamTypes:          shiftedParams,
+					ResultTypes:         shiftedResults,
+					LinkNamespace:       cand.fs.LinkNamespace,
+					IsExternal:          false,
+					AvailableExternally: useAvailExt,
+				}
+				classifyFuncDecl(spec, unit.Types, &fd)
+				declIdx[cand.sym] = len(unit.Decls)
+				unit.Decls = append(unit.Decls, fd)
+			}
 		}
 
 		// Declare any callees and globals referenced inside mfn that unit doesn't know yet.
@@ -2264,7 +2458,7 @@ func importCrossPkgInlines(
 			v := &mfn.Values[i]
 			if v.Op == mir.OpCall && v.AuxSym != "" {
 				if _, exists := declIdx[v.AuxSym]; !exists && !strings.HasPrefix(v.AuxSym, "__llgo2_") {
-					declareExternalFromSrcPkg(unit, cand.pkg, v.AuxSym, off.typeBase, spec, declIdx)
+					declareExternalFromSrcPkg(unit, cand.pkg, v.AuxSym, off.typeBase, unitRawPtrTid, spec, declIdx)
 				}
 			} else if v.Op == mir.OpGlobalAddr && v.AuxSym != "" {
 				if !globalDeclared[v.AuxSym] {
@@ -2273,7 +2467,7 @@ func importCrossPkgInlines(
 			}
 		}
 
-		defined[cand.sym] = true
+		defined[item.sym] = true
 		unit.Funcs = append(unit.Funcs, mfn)
 		importedCount++
 
@@ -2288,6 +2482,7 @@ func declareExternalFromSrcPkg(
 	srcPkg *hir.Package,
 	sym string,
 	typeBase hir.TypeID,
+	unitRawPtrTid hir.TypeID,
 	spec *target.Spec,
 	declIdx map[string]int,
 ) {
@@ -2300,17 +2495,32 @@ func declareExternalFromSrcPkg(
 		}
 		return out
 	}
+	isCoroSym := strings.HasSuffix(sym, "$coro")
+	lookupSym := sym
+	if isCoroSym {
+		lookupSym = strings.TrimSuffix(sym, "$coro")
+	}
+	prependCoroParams := func(ps []hir.TypeID) []hir.TypeID {
+		if !isCoroSym {
+			return ps
+		}
+		out := make([]hir.TypeID, 0, 2+len(ps))
+		out = append(out, unitRawPtrTid, unitRawPtrTid)
+		out = append(out, ps...)
+		return out
+	}
 	for i := range srcPkg.Funcs {
 		fs := &srcPkg.Funcs[i]
-		if srcPkg.Str(fs.Sym) == sym {
+		if srcPkg.Str(fs.Sym) == lookupSym {
 			fd := backend.FuncDecl{
 				Sym:           sym,
 				GoName:        srcPkg.Str(fs.Name),
-				ParamTypes:    shift(fs.ParamTypes),
+				ParamTypes:    prependCoroParams(shift(fs.ParamTypes)),
 				ResultTypes:   shift(fs.ResultTypes),
 				LinkNamespace: fs.LinkNamespace,
 				VariadicC:     (fs.Flags & hir.FlagVariadicC) != 0,
 				IsExternal:    true,
+				IsCoro:        isCoroSym,
 				HasClosureEnv: len(fs.ParamNames) > 0 && srcPkg.Str(fs.ParamNames[0]) == ".env",
 			}
 			classifyFuncDecl(spec, unit.Types, &fd)
@@ -2320,13 +2530,33 @@ func declareExternalFromSrcPkg(
 		}
 	}
 	for _, ex := range srcPkg.Externals {
-		if !ex.IsGlobal && srcPkg.Str(ex.Sym) == sym {
+		if !ex.IsGlobal && srcPkg.Str(ex.Sym) == lookupSym {
 			fd := backend.FuncDecl{
 				Sym:         sym,
-				ParamTypes:  shift(ex.ParamTypes),
+				ParamTypes:  prependCoroParams(shift(ex.ParamTypes)),
 				ResultTypes: shift(ex.ResultTypes),
 				IsExternal:  true,
+				IsCoro:      isCoroSym,
 			}
+			classifyFuncDecl(spec, unit.Types, &fd)
+			declIdx[sym] = len(unit.Decls)
+			unit.Decls = append(unit.Decls, fd)
+			return
+		}
+	}
+	if lookupSym == "sync.(*Once).doSlow" {
+		aliasSym := "sync.(*Once).Do"
+		if isCoroSym {
+			aliasSym += "$coro"
+		}
+		declareExternalFromSrcPkg(unit, srcPkg, aliasSym, typeBase, unitRawPtrTid, spec, declIdx)
+		if ai, ok := declIdx[aliasSym]; ok {
+			fd := unit.Decls[ai]
+			fd.Sym = sym
+			fd.GoName = "doSlow"
+			fd.IsExternal = true
+			fd.AvailableExternally = false
+			fd.IsCoro = isCoroSym
 			classifyFuncDecl(spec, unit.Types, &fd)
 			declIdx[sym] = len(unit.Decls)
 			unit.Decls = append(unit.Decls, fd)

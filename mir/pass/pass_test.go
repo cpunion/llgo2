@@ -765,3 +765,251 @@ func TestTrySplitColdPromotedAlloc(t *testing.T) {
 		t.Fatalf("expected OpHeapAlloc to be materialized inside cold exit block:\n%s", fn.Format())
 	}
 }
+
+func TestTrySplitColdPromotedAllocDeferUnwind(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	fn := mir.NewFunc("splitDeferUnwind", spec)
+	bBody := fn.NewBlock("defer.body")
+	bUnwind := fn.NewBlock("defer.unwind")
+
+	slot := fn.Emit(0, mir.OpAlloc, 1, 0, "didPanic", 0, 1, 0)
+	cTrue := fn.Emit(0, mir.OpConstInt, 1, 1, "", 0, 1)
+	st0 := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 1, slot, cTrue, slot)
+	dp := fn.Emit(0, mir.OpDeferPush, 0, 0, "", 0, 1, st0)
+	cZero := fn.Emit(0, mir.OpConstInt, 1, 0, "", 0, 1)
+	cmp := fn.Emit(0, mir.OpCmpEq, 4, 0, "", 0, 1, dp, cZero)
+	fn.SetBranch(0, cmp, bBody, bUnwind)
+
+	// defer.body captures &slot on heap/closure path and resets it before normal return.
+	cFalse := fn.Emit(bBody, mir.OpConstInt, 1, 0, "", 0, 2)
+	bodyCall := fn.Emit(bBody, mir.OpCall, 1, 0, "pkg.capture", 0, 2, slot, dp)
+	st1 := fn.Emit(bBody, mir.OpStore, 0, 0, "", 0, 2, slot, cFalse, bodyCall)
+	ldBody := fn.Emit(bBody, mir.OpLoad, 1, 0, "", 0, 2, slot, st1)
+	fn.SetReturn(bBody, ldBody, st1)
+
+	// defer.unwind loads named result slot after OpDeferRun; must NOT split slot into defer.body.
+	dr := fn.Emit(bUnwind, mir.OpDeferRun, 0, 1, "", 0, 3, dp)
+	ldUnwind := fn.Emit(bUnwind, mir.OpLoad, 1, 0, "", 0, 3, slot, dr)
+	fn.SetReturn(bUnwind, ldUnwind, dr)
+
+	if err := mir.Verify(fn); err != nil {
+		t.Fatalf("initial MIR invalid: %v", err)
+	}
+	rootAlloc := make([]mir.ValueID, len(fn.Values))
+	for i := range rootAlloc {
+		rootAlloc[i] = mir.NoValue
+	}
+	rootAlloc[slot] = slot
+	if TrySplitColdPromotedAlloc(fn, slot, 8, []mir.BlockID{bBody}, rootAlloc) {
+		t.Fatalf("TrySplitColdPromotedAlloc must not split slot used in defer.unwind:\n%s", fn.Format())
+	}
+}
+
+func TestTrySplitColdPromotedAllocMultiBranchClosed(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	fn := mir.NewFunc("splitMultiBranch", spec)
+	bSwitch := fn.NewBlock("switch.hdr")
+	bList := fn.NewBlock("case.list")
+	bMapHdr := fn.NewBlock("case.map.check")
+	bMap := fn.NewBlock("case.map")
+	bFast := fn.NewBlock("case.default")
+
+	slot := fn.Emit(0, mir.OpAlloc, 1, 0, "x", 0, 1, 0)
+	cInit := fn.Emit(0, mir.OpConstInt, 1, 7, "", 0, 1)
+	st0 := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 1, slot, cInit, slot)
+	cFast := fn.Emit(0, mir.OpParam, 4, 0, "cond0", 0, 1)
+	fn.SetBranch(0, cFast, bFast, bSwitch)
+
+	cIsList := fn.Emit(bSwitch, mir.OpParam, 4, 1, "isList", 0, 2)
+	fn.SetBranch(bSwitch, cIsList, bList, bMapHdr)
+
+	listCall := fn.Emit(bList, mir.OpCall, 1, 0, "pkg.useList", 0, 3, slot, st0)
+	fn.SetReturn(bList, listCall, listCall)
+
+	cIsMap := fn.Emit(bMapHdr, mir.OpParam, 4, 2, "isMap", 0, 4)
+	fn.SetBranch(bMapHdr, cIsMap, bMap, bFast)
+
+	mapCall := fn.Emit(bMap, mir.OpCall, 1, 0, "pkg.useMap", 0, 5, slot, st0)
+	fn.SetReturn(bMap, mapCall, mapCall)
+
+	fastRet := fn.Emit(bFast, mir.OpLoad, 1, 0, "", 0, 6, slot, st0)
+	fn.SetReturn(bFast, fastRet, st0)
+
+	if err := mir.Verify(fn); err != nil {
+		t.Fatalf("initial MIR invalid: %v", err)
+	}
+	rootAlloc := make([]mir.ValueID, len(fn.Values))
+	for i := range rootAlloc {
+		rootAlloc[i] = mir.NoValue
+	}
+	rootAlloc[slot] = slot
+	if !TrySplitColdPromotedAlloc(fn, slot, 48, []mir.BlockID{bList, bMap}, rootAlloc) {
+		t.Fatalf("expected multi-branch disjoint closed split to succeed")
+	}
+	if err := mir.Verify(fn); err != nil {
+		t.Fatalf("split MIR invalid: %v\n%s", err, fn.Format())
+	}
+	hasHeap := func(b mir.BlockID) bool {
+		for _, vid := range fn.Blocks[b].Values {
+			if fn.Values[vid].Op == mir.OpHeapAlloc {
+				return true
+			}
+		}
+		return false
+	}
+	if hasHeap(0) || hasHeap(bSwitch) || hasHeap(bMapHdr) || hasHeap(bFast) {
+		t.Fatalf("unexpected OpHeapAlloc outside cold branches:\n%s", fn.Format())
+	}
+	if !hasHeap(bList) || !hasHeap(bMap) {
+		t.Fatalf("expected OpHeapAlloc inside BOTH cold branches bList and bMap:\n%s", fn.Format())
+	}
+}
+
+func TestEscapeCopyingOpConvertBytesString(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},
+		{Kind: hir.TypeUint8, Size: 1, Align: 1},
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},
+		{Kind: hir.TypeArray, Size: 24, Align: 1, Elem: 1, Len: 24, HasPointers: false},
+		{Kind: hir.TypeSlice, Size: 24, Align: 8, Elem: 1, HasPointers: true},
+		{Kind: hir.TypeString, Size: 16, Align: 8, HasPointers: true},
+		{Kind: hir.TypePointer, Size: 8, Align: 8, Elem: 3, HasPointers: true},
+	}
+
+	// Case 1: Copying []byte -> string (no FlagStackSlice) leaves [24]byte on stack.
+	fnCopy := mir.NewFunc("formatBufCopy", spec)
+	buf := fnCopy.Emit(0, mir.OpHeapAlloc, 6, 24, "a", 0, 1, 0)
+	lo := fnCopy.Emit(0, mir.OpConstInt, 2, 1, "", 0, 1)
+	hi := fnCopy.Emit(0, mir.OpConstInt, 2, 10, "", 0, 1)
+	sl := fnCopy.Emit(0, mir.OpSliceSub, 4, 0, "", 0, 1, buf, lo, hi)
+	str := fnCopy.Emit(0, mir.OpConvert, 5, 0, "", 0, 2, sl)
+	fnCopy.SetReturn(0, str, buf)
+
+	var stCopy Stats
+	if err := RunFunc(fnCopy, types, DefaultOptions(2), &stCopy); err != nil {
+		t.Fatalf("RunFunc(copy) failed: %v", err)
+	}
+	if fnCopy.Values[buf].Op != mir.OpAlloc {
+		t.Fatalf("expected copying []byte->string to promote [24]byte to OpAlloc, got %v", fnCopy.Values[buf].Op)
+	}
+
+	// Case 2: Zero-copy OpConvert (FlagStackSlice) returning string MUST keep [24]byte on heap.
+	fnZC := mir.NewFunc("formatBufZeroCopy", spec)
+	buf2 := fnZC.Emit(0, mir.OpHeapAlloc, 6, 24, "a", 0, 1, 0)
+	lo2 := fnZC.Emit(0, mir.OpConstInt, 2, 1, "", 0, 1)
+	hi2 := fnZC.Emit(0, mir.OpConstInt, 2, 10, "", 0, 1)
+	sl2 := fnZC.Emit(0, mir.OpSliceSub, 4, 0, "", 0, 1, buf2, lo2, hi2)
+	str2 := fnZC.Emit(0, mir.OpConvert, 5, 0, "", mir.FlagStackSlice, 2, sl2)
+	fnZC.SetReturn(0, str2, buf2)
+
+	var stZC Stats
+	if err := RunFunc(fnZC, types, DefaultOptions(2), &stZC); err != nil {
+		t.Fatalf("RunFunc(zerocopy) failed: %v", err)
+	}
+	if fnZC.Values[buf2].Op != mir.OpHeapAlloc {
+		t.Fatalf("expected FlagStackSlice zero-copy returning string to keep OpHeapAlloc, got %v", fnZC.Values[buf2].Op)
+	}
+}
+
+func TestSinkColdHeapAllocAboveColdLoop(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},
+		{Kind: hir.TypeBool, Size: 1, Align: 1},
+		{Kind: hir.TypeUnsafePtr, Size: 8, Align: 8, HasPointers: true},
+	}
+
+	fn := mir.NewFunc("sinkAboveColdLoop", spec)
+	bCold := fn.NewBlock("cold")
+	bLoopHdr := fn.NewBlock("loop.hdr")
+	bLoopBody := fn.NewBlock("loop.body")
+	bFast := fn.NewBlock("fast")
+
+	p := fn.Emit(0, mir.OpHeapAlloc, 3, 32, "cold_val", mir.FlagEscapes, 1, 0)
+	cond := fn.Emit(0, mir.OpParam, 2, 0, "cond", 0, 1)
+	fn.SetBranch(0, cond, bCold, bFast)
+
+	fn.SetJump(bCold, bLoopHdr)
+
+	loopCond := fn.Emit(bLoopHdr, mir.OpParam, 2, 1, "loopCond", 0, 2)
+	fn.SetBranch(bLoopHdr, loopCond, bLoopBody, bFast)
+
+	callUse := fn.Emit(bLoopBody, mir.OpCall, 1, 0, "pkg.escUse", 0, 3, p, p)
+	fn.SetJump(bLoopBody, bLoopHdr)
+	_ = callUse
+
+	ret0 := fn.Emit(bFast, mir.OpConstInt, 1, 0, "", 0, 4)
+	fn.SetReturn(bFast, ret0, p)
+
+	var st Stats
+	if err := RunFunc(fn, types, DefaultOptions(2), &st); err != nil {
+		t.Fatalf("RunFunc failed: %v", err)
+	}
+	if err := mir.Verify(fn); err != nil {
+		t.Fatalf("Verify failed: %v\n%s", err, fn.Format())
+	}
+	if fn.Values[p].Block != bCold {
+		t.Fatalf("expected cold OpHeapAlloc to sink from block 0 into bCold (%d), got block %d:\n%s", bCold, fn.Values[p].Block, fn.Format())
+	}
+}
+
+func TestPromoteNonEscapingLoopCellPtrsEliminatesSlotPtr(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},
+		{Kind: hir.TypeStruct, Size: 48, Align: 8, HasPointers: true},
+		{Kind: hir.TypeUnsafePtr, Size: 8, Align: 8, HasPointers: true},
+		{Kind: hir.TypeBool, Size: 1, Align: 1},
+	}
+
+	fn := mir.NewFunc("collapseLoopCellPtr", spec)
+	hdr := fn.NewBlock("hdr")
+	body := fn.NewBlock("body")
+	exit := fn.NewBlock("exit")
+
+	slotPtr := fn.Emit(0, mir.OpAlloc, 2, 0, "x.cellp", 0, 1, 0)
+	initCell := fn.Emit(0, mir.OpHeapAlloc, 1, 48, "x", mir.FlagEscapes, 1, slotPtr)
+	st0 := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 1, slotPtr, initCell, initCell)
+	fn.SetJump(0, hdr)
+
+	memPhi := fn.Emit(hdr, mir.OpPhi, 0, 0, "mem", mir.FlagIsMem, 2, st0, st0)
+	cond := fn.Emit(hdr, mir.OpParam, 3, 0, "cond", 0, 2)
+	fn.SetBranch(hdr, cond, body, exit)
+
+	loopCell := fn.Emit(body, mir.OpHeapAlloc, 1, 48, "x", mir.FlagEscapes, 3, memPhi)
+	stLoop := fn.Emit(body, mir.OpStore, 0, 0, "", 0, 3, slotPtr, loopCell, loopCell)
+	ld := fn.Emit(body, mir.OpLoad, 2, 0, "", 0, 4, slotPtr, stLoop)
+	zero := fn.Emit(body, mir.OpConstInt, 3, 0, "", 0, 4)
+	_ = fn.Emit(body, mir.OpStore, 0, 0, "", 0, 4, ld, zero, stLoop)
+	fn.SetJump(body, hdr)
+	fn.Args[fn.Values[memPhi].ArgOff+1] = stLoop
+
+	fn.SetReturn(exit, mir.NoValue, memPhi)
+
+	var st Stats
+	if err := RunFunc(fn, types, DefaultOptions(2), &st); err != nil {
+		t.Fatalf("RunFunc failed: %v", err)
+	}
+	if err := mir.Verify(fn); err != nil {
+		t.Fatalf("Verify failed: %v\n%s", err, fn.Format())
+	}
+	for bi := range fn.Blocks {
+		for _, vid := range fn.Blocks[bi].Values {
+			v := &fn.Values[vid]
+			if v.Op == mir.OpHeapAlloc {
+				t.Fatalf("expected zero OpHeapAlloc after collapsing loop cell, remaining v%d in b%d:\n%s", vid, bi, fn.Format())
+			}
+			if v.Op == mir.OpAlloc && v.AuxSym == "x.cellp" {
+				t.Fatalf("expected redundant slotPtr x.cellp to be eliminated:\n%s", fn.Format())
+			}
+			if v.Op == mir.OpStore {
+				args := fn.ValueArgs(vid)
+				if len(args) >= 2 && args[1] == initCell {
+					t.Fatalf("expected OpStore(slotPtr, initCell) to be eliminated:\n%s", fn.Format())
+				}
+			}
+		}
+	}
+}

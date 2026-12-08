@@ -85,7 +85,12 @@ func TestListBlankRules(t *testing.T) {
 }
 
 func TestPublicAPISymbols(t *testing.T) {
-	_ = comment.DefaultLookupPackage
+	if pkg, ok := comment.DefaultLookupPackage("fmt"); !ok || pkg != "fmt" {
+		t.Fatalf("DefaultLookupPackage(\"fmt\") = (%q, %v), want (\"fmt\", true)", pkg, ok)
+	}
+	if pkg, ok := comment.DefaultLookupPackage("not_a_std_pkg_xyz"); ok || pkg != "" {
+		t.Fatalf("DefaultLookupPackage(unknown) = (%q, %v), want (\"\", false)", pkg, ok)
+	}
 
 	var _ comment.Block = &comment.Code{}
 	var _ comment.Block = &comment.Heading{}

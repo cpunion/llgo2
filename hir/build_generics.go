@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/xgo-dev/llgo2/directive"
 	"github.com/xgo-dev/llgo2/internal/gofront/syntax"
 	"github.com/xgo-dev/llgo2/internal/gofront/types2"
 )
@@ -518,6 +519,10 @@ func (b *builder) instantiateGenericFunc(origFn *types2.Func, fd *syntax.FuncDec
 	if dcp, ok := b.genericCP[origFn]; ok && dcp != nil {
 		metaCP = dcp
 	}
+	var genLinkNS directive.LinkNamespace
+	var genLinkSym StrID
+	var genBuiltinOp directive.BuiltinOp
+	genSym := monoSym
 	if metaCP != nil && metaCP.Meta != nil {
 		if fm := metaCP.Meta.FuncByObj[origFn]; fm != nil {
 			if fm.NoInline {
@@ -538,18 +543,42 @@ func (b *builder) instantiateGenericFunc(origFn *types2.Func, fd *syntax.FuncDec
 			if fm.NonBlocking {
 				genFlags |= FlagNonBlocking
 			}
+			if fm.Link != nil {
+				genLinkNS = fm.Link.Namespace
+				ts := fm.Link.Symbol
+				if genLinkNS == directive.LinkPy && ts != "" && !strings.HasPrefix(ts, "__llgo_py.") {
+					if metaCP.Meta.Pkg.Kind == directive.PkgPyModule && metaCP.Meta.Pkg.KindArg != "" && !strings.Contains(ts, ".") {
+						ts = "__llgo_py." + metaCP.Meta.Pkg.KindArg + "." + ts
+					} else {
+						ts = "__llgo_py." + ts
+					}
+				}
+				genLinkSym = b.pkg.Intern(ts)
+				if ts != "" {
+					genSym = ts
+				}
+			}
+			genBuiltinOp = fm.BuiltinOp
+			if concSig != nil && concSig.Variadic() &&
+				(genLinkNS == directive.LinkC || genLinkNS == directive.LinkPy ||
+					genBuiltinOp == directive.BuiltinPyList || genBuiltinOp == directive.BuiltinPyTuple || genBuiltinOp == directive.BuiltinString) {
+				genFlags |= FlagVariadicC
+			}
 		}
 	}
 	b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
-		ID:          fid,
-		Name:        b.pkg.Intern(monoSym),
-		Sym:         b.pkg.Intern(monoSym),
-		SigType:     b.internType(concSig),
-		ParamNames:  pNames,
-		ParamTypes:  pTypes,
-		ResultTypes: rTypes,
-		Flags:       genFlags,
-		Line:        genLine,
+		ID:            fid,
+		Name:          b.pkg.Intern(monoSym),
+		Sym:           b.pkg.Intern(genSym),
+		SigType:       b.internType(concSig),
+		ParamNames:    pNames,
+		ParamTypes:    pTypes,
+		ResultTypes:   rTypes,
+		Flags:         genFlags,
+		LinkNamespace: genLinkNS,
+		LinkSymbol:    genLinkSym,
+		BuiltinOp:     genBuiltinOp,
+		Line:          genLine,
 	})
 
 	// Lower instantiated body with active typeParam substitution map!

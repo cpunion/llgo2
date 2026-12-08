@@ -412,6 +412,7 @@ func (c *Cache) GetOrCompileRuntimeForTarget(runtimeC string, spec *target.Spec,
 		}
 		extraCCFlags = []string{"-c", rtOptFlag, "-ffreestanding", "-ffunction-sections", "-fdata-sections"}
 		if spec.IsWasm() {
+			extraCCFlags = append(extraCCFlags, "-mexception-handling", "-mllvm", "-wasm-enable-eh", "-mllvm", "-wasm-use-legacy-eh=false")
 			isGoJS := spec.WasmProvider == "gojs"
 			isWasm64 := spec.WasmProfile == target.WasmJ64 || strings.HasPrefix(spec.Triple, "wasm64")
 			isEmscripten := !isGoJS && (spec.WasmProvider == "emscripten" || spec.WasmProfile == target.WasmJ32 || spec.WasmProfile == target.WasmJ64 || strings.Contains(spec.Triple, "emscripten"))

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo2/backend"
+	"github.com/xgo-dev/llgo2/cabi"
 	"github.com/xgo-dev/llgo2/directive"
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/mir"
@@ -99,12 +100,14 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				Type:       ex.GlobalType,
 				IsExternal: true,
 			})
-		} else {
+		} else if ex.BuiltinOp == directive.BuiltinNone && ex.LinkNamespace != directive.LinkPy {
 			fd := backend.FuncDecl{
-				Sym:         reader.Pkg.Str(ex.Sym),
-				ParamTypes:  ex.ParamTypes,
-				ResultTypes: ex.ResultTypes,
-				IsExternal:  true,
+				Sym:           reader.Pkg.Str(ex.Sym),
+				ParamTypes:    ex.ParamTypes,
+				ResultTypes:   ex.ResultTypes,
+				LinkNamespace: ex.LinkNamespace,
+				VariadicC:     (ex.Flags & hir.FlagVariadicC) != 0,
+				IsExternal:    true,
 			}
 			classifyFuncDecl(spec, unit.Types, &fd)
 			unit.Decls = append(unit.Decls, fd)
@@ -141,7 +144,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 	for i := range reader.Pkg.Funcs {
 		fs := &reader.Pkg.Funcs[i]
 		goName := reader.Pkg.Str(fs.Name)
-		if fs.BuiltinOp != directive.BuiltinNone || fs.LinkNamespace == directive.LinkLLVM {
+		if fs.BuiltinOp != directive.BuiltinNone || fs.LinkNamespace == directive.LinkLLVM || fs.LinkNamespace == directive.LinkPy {
 			continue
 		}
 		isExternal := (fs.Flags & hir.FlagHasBody) == 0
@@ -226,6 +229,9 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			IsExternal:    isExternal,
 			HasClosureEnv: hasEnv,
 			NoInline:      (fs.Flags & hir.FlagNoInline) != 0,
+		}
+		if fs.SigType > 0 && int(fs.SigType) < len(unit.Types) && unit.Types[fs.SigType].CallConv == directive.CallConvStdcall {
+			fd.CallConv = cabi.CallConvStdcall
 		}
 		if fs.LinkNamespace == directive.LinkWasmImport && fs.LinkSymbol != 0 {
 			if modName, impName, ok := strings.Cut(reader.Pkg.Str(fs.LinkSymbol), "\x1f"); ok {
@@ -437,6 +443,11 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		}
 	}
 
+	// Ensure synthetic MIR-inlined runtime/sync helpers lowered from high-level
+	// calls (such as sync.(*Once).doSlow from sync.(*Once).Do) have external
+	// declarations before stackless coroutine lowering and backend emission.
+	ensureMirInjectedDecls(unit, spec)
+
 	// Stage 3B (1A): Pure M:N Stackless Coroutines on all native targets!
 	//   - Native OS targets: Single-Body Lazy-Materialization (`try_sync` + `resume`),
 	//     zero mmap goroutine stacks, zero context-switch asm, zero heap alloc on
@@ -458,6 +469,15 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		if msExt == nil && synthMain {
 			msIdx := buildMaySuspendIndex(map[string]*hir.Reader{reader.Pkg.Path: reader}, nil)
 			msExt = msIdx.ext
+		}
+		if optLevel == 4 || optLevel == 5 {
+			if msExt != nil {
+				extCopy := *msExt
+				extCopy.OptSize = true
+				msExt = &extCopy
+			} else {
+				msExt = &coro.ExternalMaySuspend{OptSize: true}
+			}
 		}
 		nres, err := coro.LowerNativeStacklessUnit(
 			unit.Funcs, reader.Pkg, paramTypesBySym, resultTypeBySym,
@@ -661,7 +681,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		unit.Funcs = pass.PruneDeadFuncs(unit.Funcs, roots, nil)
 	}
 
-	if optLevel >= 2 && inlineIdx != nil && !hir.SkipCrossPkgInline(reader.Pkg.Path) {
+	if optLevel >= 2 && optLevel <= 3 && inlineIdx != nil && !hir.SkipCrossPkgInline(reader.Pkg.Path) {
 		importCrossPkgInlines(unit, reader.Pkg.Path, inlineIdx, spec, optLevel, extra.maySuspendExt)
 	}
 
@@ -741,6 +761,47 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 	}
 
 	return unit, nil
+}
+
+func ensureMirInjectedDecls(unit *backend.Unit, spec *target.Spec) {
+	if unit == nil {
+		return
+	}
+	needDoSlow := false
+	for _, fn := range unit.Funcs {
+		for i := range fn.Values {
+			if fn.Values[i].Op == mir.OpCall && fn.Values[i].AuxSym == "sync.(*Once).doSlow" {
+				needDoSlow = true
+				break
+			}
+		}
+		if needDoSlow {
+			break
+		}
+	}
+	if !needDoSlow {
+		return
+	}
+	var onceDoDecl *backend.FuncDecl
+	for i := range unit.Decls {
+		if unit.Decls[i].Sym == "sync.(*Once).doSlow" {
+			return
+		}
+		if unit.Decls[i].Sym == "sync.(*Once).Do" {
+			onceDoDecl = &unit.Decls[i]
+		}
+	}
+	if onceDoDecl == nil {
+		return
+	}
+	fd := *onceDoDecl
+	fd.Sym = "sync.(*Once).doSlow"
+	fd.GoName = "doSlow"
+	fd.IsExternal = true
+	fd.AvailableExternally = false
+	fd.IsCoro = false
+	classifyFuncDecl(spec, unit.Types, &fd)
+	unit.Decls = append(unit.Decls, fd)
 }
 
 func findOrAddInt32(pkg *hir.Package) hir.TypeID {

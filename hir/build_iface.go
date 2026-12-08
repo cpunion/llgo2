@@ -530,10 +530,15 @@ func collectTypeMethodsRec(t types2.Type, visited map[types2.Type]bool) []*types
 		}
 		for i := 0; i < named.NumMethods(); i++ {
 			m := named.Method(i)
-			if sig, ok := m.Type().(*types2.Signature); ok && sig.Recv() != nil {
-				_, recvPtr := sig.Recv().Type().(*types2.Pointer)
-				if recvPtr && !isPtr {
+			if sig, ok := m.Type().(*types2.Signature); ok {
+				if sig.TypeParams() != nil && sig.TypeParams().Len() > 0 {
 					continue
+				}
+				if sig.Recv() != nil {
+					_, recvPtr := sig.Recv().Type().(*types2.Pointer)
+					if recvPtr && !isPtr {
+						continue
+					}
 				}
 			}
 			out = append(out, m)

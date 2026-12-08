@@ -247,10 +247,10 @@ void run_post_inline_heap_to_stack(llvm::Module& mod) {
                     remaining.push_back(CB);
                     continue;
                 }
-                if (isCoroFn) {
-                    // Soundness guard for $coro functions: never stack-promote an alloc
-                    // if any transitive user passes it into a coroutine or indirect call
-                    // (which could suspend while holding a pointer to the stack buffer).
+                // Soundness guard: never stack-promote an alloc if any transitive user passes
+                // it into a coroutine or coro wrapper (which could suspend while holding a
+                // pointer to the stack buffer), or an indirect call inside a coroutine.
+                {
                     bool hitsCoroCall = false;
                     llvm::SmallVector<llvm::Value*, 16> cwl;
                     llvm::SmallPtrSet<llvm::Value*, 32> cseen;
@@ -262,9 +262,19 @@ void run_post_inline_heap_to_stack(llvm::Module& mod) {
                             llvm::User* Usr = U.getUser();
                             if (auto* UCB = llvm::dyn_cast<llvm::CallBase>(Usr)) {
                                 llvm::Function* CF = UCB->getCalledFunction();
-                                if (!CF || CF->hasFnAttribute("llgo2-coro") ||
+                                if (!CF) {
+                                    if (isCoroFn || F.hasFnAttribute("llgo2-coro-wrapper")) {
+                                        hitsCoroCall = true;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                if (CF->hasFnAttribute("llgo2-coro") ||
                                     CF->hasFnAttribute("llgo2-coro-resume") ||
-                                    CF->hasFnAttribute("llgo2-coro-cold")) {
+                                    CF->hasFnAttribute("llgo2-coro-cold") ||
+                                    CF->hasFnAttribute("llgo2-coro-wrapper") ||
+                                    mod.getFunction((CF->getName() + "$coro").str()) != nullptr ||
+                                    mod.getFunction((CF->getName() + "$resume").str()) != nullptr) {
                                     hitsCoroCall = true;
                                     break;
                                 }
@@ -1061,8 +1071,8 @@ int optimize_and_emit(llgo2_session* sess,
                     run_post_inline_heap_to_stack(mod);
                     if (opts->opt_level <= 3) {
                         run_inline_tlab_alloc(mod, opts->opt_level == 3);
+                        run_interpreter_switch_threading(mod);
                     }
-                    run_interpreter_switch_threading(mod);
                 }
             }
         }
@@ -1146,8 +1156,10 @@ void llgo2_llvm_init(void) {
             "-tail-dup-indirect-size=32",
             "-import-instr-limit=250",
             "-inlinehint-threshold=600",
+            "-wasm-enable-sjlj",
+            "-wasm-use-legacy-eh=false",
         };
-        llvm::cl::ParseCommandLineOptions(4, kLlvmArgs);
+        llvm::cl::ParseCommandLineOptions(6, kLlvmArgs);
     });
 }
 
@@ -1197,6 +1209,13 @@ llgo2_session* llgo2_session_create(const llgo2_session_opts* opts, char** err_o
     std::string cpu = (opts->cpu && opts->cpu[0]) ? opts->cpu
                       : ((triple.isOSDarwin() && triple.isAArch64()) ? "apple-m1" : "generic");
     std::string features = (opts->features && opts->features[0]) ? opts->features : "";
+    if (triple.isWasm()) {
+        topts.ExceptionModel = llvm::ExceptionHandling::Wasm;
+        if (features.find("exception-handling") == std::string::npos) {
+            if (!features.empty()) features += ",";
+            features += "+exception-handling";
+        }
+    }
 
     auto* tm = target->createTargetMachine(
         triple, cpu, features, topts, llvm::Reloc::PIC_, std::nullopt, optLevel);

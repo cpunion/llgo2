@@ -444,6 +444,9 @@ static unsigned __stdcall llgo2_win_thread_tramp(void* raw) {
     return 0;
 }
 
+LLGO2_RT_EXT _Atomic uint64_t __llgo2_pprof_thread_creates;
+LLGO2_RT_EXT void    (*volatile __llgo2_pprof_thread_fn)(void);
+
 static inline bool llgo2_os_thread_spawn(void* (*fn)(void*), void* arg, size_t stack_bytes) {
     llgo2_win_thread_arg* a = (llgo2_win_thread_arg*)malloc(sizeof(llgo2_win_thread_arg));
     if (!a) return false;
@@ -482,6 +485,9 @@ static inline bool llgo2_os_cond_timedwait_ms(llgo2_os_cond_t* cv, llgo2_os_mute
 static inline void llgo2_os_cond_signal(llgo2_os_cond_t* cv)    { pthread_cond_signal(cv); }
 static inline void llgo2_os_cond_broadcast(llgo2_os_cond_t* cv) { pthread_cond_broadcast(cv); }
 
+LLGO2_RT_EXT _Atomic uint64_t __llgo2_pprof_thread_creates;
+LLGO2_RT_EXT void    (*volatile __llgo2_pprof_thread_fn)(void);
+
 static inline bool llgo2_os_thread_spawn(void* (*fn)(void*), void* arg, size_t stack_bytes) {
     pthread_t pt;
     if (stack_bytes > 0) {
@@ -491,11 +497,18 @@ static inline bool llgo2_os_thread_spawn(void* (*fn)(void*), void* arg, size_t s
             pthread_attr_setstacksize(&attr, stack_bytes);
             int rc = pthread_create(&pt, &attr, fn, arg);
             pthread_attr_destroy(&attr);
-            return rc == 0;
+            if (rc == 0) {
+                atomic_fetch_add_explicit(&__llgo2_pprof_thread_creates, 1u, memory_order_relaxed);
+                if (__builtin_expect(__llgo2_pprof_thread_fn != NULL, 0)) __llgo2_pprof_thread_fn();
+                return true;
+            }
+            return false;
         }
     }
     if (pthread_create(&pt, NULL, fn, arg) == 0) {
         pthread_detach(pt);
+        atomic_fetch_add_explicit(&__llgo2_pprof_thread_creates, 1u, memory_order_relaxed);
+        if (__builtin_expect(__llgo2_pprof_thread_fn != NULL, 0)) __llgo2_pprof_thread_fn();
         return true;
     }
     return false;
@@ -695,25 +708,25 @@ extern LLGO2_TLS llgo2_tls_state __llgo2_tls;
 
 #define LLGO2_MAX_M_STATES 640
 typedef struct __attribute__((aligned(64))) llgo2_m_state {
-    _Atomic uint64_t   in_c_since;
-    _Atomic uint32_t   detached;
-    uint8_t            in_syscall_p;
-    _Atomic uint32_t   in_use;
-    _Atomic uint32_t   gc_idle;
-    llgo2_tls_state*   tls_state;
-    llgo2_gc_frame**   gc_frame_slot;
-    void**             eh_catch_slot;
-    uintptr_t          gc_stack_hi;
-    _Atomic uintptr_t  cur_coro;
-    _Atomic uintptr_t  parked_fp;
-    _Atomic uintptr_t  parked_resume_pc;
-    _Atomic uint8_t    wait_reason;
-    _Atomic(struct llgo2_p*)     cur_p;
-    struct llgo2_p*              old_p;
-    int32_t                      pin_depth;
-    int32_t                      pin_pid;
-    uint8_t                      pin_locked;
+    _Atomic uint64_t             in_c_since;   // +0
+    _Atomic uint32_t             detached;     // +8
+    uint8_t                      in_syscall_p; // +12
+    _Atomic uint32_t             in_use;       // +16
+    _Atomic(struct llgo2_p*)     cur_p;        // +24
+    int32_t                      pin_depth;    // +32
+    int32_t                      pin_pid;      // +36
+    uint8_t                      pin_locked;   // +40
     uint8_t                      is_m0;
+    _Atomic uint32_t             gc_idle;
+    llgo2_tls_state*             tls_state;
+    llgo2_gc_frame**             gc_frame_slot;
+    void**                       eh_catch_slot;
+    uintptr_t                    gc_stack_hi;
+    _Atomic uintptr_t            cur_coro;
+    _Atomic uintptr_t            parked_fp;
+    _Atomic uintptr_t            parked_resume_pc;
+    _Atomic uint8_t              wait_reason;
+    struct llgo2_p*              old_p;
 #if defined(__APPLE__) && LLGO2_HAS_PTHREAD
     mach_port_t        mach_thread;
 #elif (defined(__linux__) || defined(__FreeBSD__)) && LLGO2_HAS_PTHREAD
@@ -724,6 +737,13 @@ typedef struct __attribute__((aligned(64))) llgo2_m_state {
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(offsetof(llgo2_m_state, in_c_since) == 0, "llgo2_m_state.in_c_since ABI offset");
 _Static_assert(offsetof(llgo2_m_state, detached) == 8, "llgo2_m_state.detached ABI offset");
+#if UINTPTR_MAX > 0xFFFFFFFFu
+_Static_assert(offsetof(llgo2_p, id) == 0, "llgo2_p.id ABI offset");
+_Static_assert(offsetof(llgo2_m_state, cur_p) == 24, "llgo2_m_state.cur_p ABI offset");
+_Static_assert(offsetof(llgo2_m_state, pin_depth) == 32, "llgo2_m_state.pin_depth ABI offset");
+_Static_assert(offsetof(llgo2_m_state, pin_pid) == 36, "llgo2_m_state.pin_pid ABI offset");
+_Static_assert(offsetof(llgo2_m_state, pin_locked) == 40, "llgo2_m_state.pin_locked ABI offset");
+#endif
 #endif
 
 typedef int32_t (*llgo2_resume_fn)(void* frame);
@@ -844,6 +864,11 @@ typedef struct llgo2_coro {
     _Atomic uint32_t      select_done;
     _Atomic uint32_t      select_in_flight;
     llgo2_select_node*    select_nodes;   // Lazily allocated ONLY if legacy select used!
+    void*                 prof_label;
+    _Atomic int64_t       prof_wait_t0;
+    uint8_t               prof_wait_kind; // 0=none, 1=block, 2=mutex
+    int32_t               prof_nstk;
+    uintptr_t             prof_stk[16];
 } llgo2_coro;
 
 // ptrdata-prefix layout: buf, handoff_buf, sel_shards & recvq_shards are the ONLY
@@ -982,8 +1007,24 @@ LLGO2_RT_EXT llgo2_coro       g_main_coro;
 LLGO2_RT_EXT _Atomic uint32_t g_gmp_active;
 extern _Atomic uint32_t __llgo2_gc_stw_active;
 #define g_gc_stw_active __llgo2_gc_stw_active
-LLGO2_RT_EXT void llgo2_gc_wait_stw_done(void);
-void __llgo2_gc_safepoint(void);
+#ifndef LLGO2_GC_CC
+#if defined(__clang__) && !defined(__wasm__) && (defined(__aarch64__) || defined(__x86_64__))
+#define LLGO2_GC_CC __attribute__((noinline, preserve_all))
+#else
+#define LLGO2_GC_CC __attribute__((noinline))
+#endif
+#endif
+
+#ifndef LLGO2_GC_MOST_CC
+#if defined(__clang__) && !defined(__wasm__) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
+#define LLGO2_GC_MOST_CC __attribute__((noinline, preserve_most))
+#else
+#define LLGO2_GC_MOST_CC __attribute__((noinline))
+#endif
+#endif
+
+LLGO2_RT_EXT LLGO2_GC_MOST_CC void llgo2_gc_wait_stw_done(void);
+LLGO2_GC_MOST_CC void __llgo2_gc_safepoint(void);
 LLGO2_RT_EXT _Atomic int32_t  g_idle_p_count;
 LLGO2_RT_EXT _Atomic int32_t  g_spinning_m_count;
 LLGO2_RT_EXT _Atomic uint32_t g_m_park_futex;
@@ -1164,11 +1205,6 @@ void* __llgo2_alloc_tlab_slow(int64_t size, int64_t ptrdata, uint64_t bitmap);
 size_t __llgo2_gc_roundupsize(size_t size);
 void* __llgo2_alloc(int64_t size);
 void  __llgo2_gc_collect(void);
-#if defined(__clang__) && (defined(__aarch64__) || defined(__x86_64__))
-#define LLGO2_GC_CC __attribute__((noinline, preserve_all))
-#else
-#define LLGO2_GC_CC __attribute__((noinline))
-#endif
 
 LLGO2_GC_CC llgo2_tls_state* __llgo2_tls_ptr(void);
 LLGO2_GC_CC llgo2_gc_frame** __llgo2_gc_push(llgo2_gc_frame* f);
@@ -1220,6 +1256,54 @@ void  __llgo2_sched_ensure_bg(void);
 void  __llgo2_cur_goroutine_info(uint64_t* out_gid, uint64_t* out_cgid, uintptr_t out_cpcs[3]);
 
 LLGO2_RT_EXT _Atomic uint8_t g_legacy_select_ever_used;
+
+LLGO2_RT_EXT _Atomic int64_t  __llgo2_pprof_block_rate;
+LLGO2_RT_EXT _Atomic int32_t  __llgo2_pprof_mutex_rate;
+LLGO2_RT_EXT int64_t (*volatile __llgo2_pprof_backtrace_fn)(uintptr_t* buf, int64_t cap);
+LLGO2_RT_EXT void    (*volatile __llgo2_pprof_block_stk_fn)(int64_t cycles, const uintptr_t* stk, int32_t nstk);
+LLGO2_RT_EXT void    (*volatile __llgo2_pprof_mutex_stk_fn)(int64_t cycles, const uintptr_t* stk, int32_t nstk);
+LLGO2_RT_EXT void* __llgo2_cgo_traceback_fn;
+LLGO2_RT_EXT void* __llgo2_cgo_context_fn;
+LLGO2_RT_EXT void* __llgo2_cgo_symbolizer_fn;
+LLGO2_RT_EXT uintptr_t __llgo2_sigpanic_trampoline_pc;
+LLGO2_RT_EXT int64_t __llgo2_nanotime(void);
+
+static inline void llgo2_prof_coro_park(llgo2_coro* c, uint8_t kind) {
+    if (!c) return;
+    bool enabled = (kind == 2u)
+        ? (atomic_load_explicit(&__llgo2_pprof_mutex_rate, memory_order_relaxed) > 0)
+        : (atomic_load_explicit(&__llgo2_pprof_block_rate, memory_order_relaxed) > 0);
+    if (__builtin_expect(!enabled, 1)) {
+        atomic_store_explicit(&c->prof_wait_t0, 0, memory_order_relaxed);
+        c->prof_wait_kind = 0;
+        return;
+    }
+    int64_t (*bt)(uintptr_t*, int64_t) = __llgo2_pprof_backtrace_fn;
+    c->prof_nstk = bt ? (int32_t)bt(c->prof_stk, 16) : 0;
+    c->prof_wait_kind = kind;
+    int64_t now = __llgo2_nanotime();
+    if (now == 0) now = 1;
+    atomic_store_explicit(&c->prof_wait_t0, now, memory_order_release);
+}
+
+static inline void llgo2_prof_coro_wake(llgo2_coro* c) {
+    if (!c) return;
+    int64_t t0 = atomic_load_explicit(&c->prof_wait_t0, memory_order_relaxed);
+    if (__builtin_expect(t0 == 0, 1)) return;
+    t0 = atomic_exchange_explicit(&c->prof_wait_t0, 0, memory_order_acq_rel);
+    if (t0 == 0) return;
+    uint8_t kind = c->prof_wait_kind;
+    c->prof_wait_kind = 0;
+    int64_t dt = __llgo2_nanotime() - t0;
+    if (dt < 1) dt = 1;
+    if (kind == 2u) {
+        void (*fn)(int64_t, const uintptr_t*, int32_t) = __llgo2_pprof_mutex_stk_fn;
+        if (fn) fn(dt, c->prof_stk, c->prof_nstk);
+    } else if (kind == 1u) {
+        void (*fn)(int64_t, const uintptr_t*, int32_t) = __llgo2_pprof_block_stk_fn;
+        if (fn) fn(dt, c->prof_stk, c->prof_nstk);
+    }
+}
 LLGO2_RT_EXT llgo2_coro* __llgo2_cur_g(void);
 LLGO2_RT_EXT llgo2_m_state* __llgo2_cur_m(void);
 #ifdef LLGO2_RT_SINGLE_TU
@@ -1543,13 +1627,13 @@ extern _Atomic uint32_t __llgo2_wb_enabled;
 #if defined(LLGO2_RT_SINGLE_TU) || defined(_WIN32)
 extern bool __llgo2_pcln_contains_pc(uintptr_t raw_pc);
 extern bool __llgo2_pcln_has_entries(void);
-extern void __llgo2_gc_wb_ptr(void** slot, void* new_val);
-extern void __llgo2_gc_wb_range(void* base, int64_t bytes);
+LLGO2_GC_MOST_CC extern void __llgo2_gc_wb_ptr(void** slot, void* new_val);
+LLGO2_GC_MOST_CC extern void __llgo2_gc_wb_range(void* base, int64_t bytes);
 #else
 extern bool __llgo2_pcln_contains_pc(uintptr_t raw_pc) __attribute__((weak));
 extern bool __llgo2_pcln_has_entries(void) __attribute__((weak));
-extern void __llgo2_gc_wb_ptr(void** slot, void* new_val) __attribute__((weak));
-extern void __llgo2_gc_wb_range(void* base, int64_t bytes) __attribute__((weak));
+LLGO2_GC_MOST_CC extern void __llgo2_gc_wb_ptr(void** slot, void* new_val) __attribute__((weak));
+LLGO2_GC_MOST_CC extern void __llgo2_gc_wb_range(void* base, int64_t bytes) __attribute__((weak));
 #endif
 
 static inline void llgo2_wb_ptr(void** slot, void* new_val) {

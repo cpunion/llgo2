@@ -54,6 +54,7 @@ func Encode(unit *backend.Unit) []byte {
 	writeU32(&w, uint32(len(unit.Types)))
 	for i, td := range unit.Types {
 		w.WriteByte(byte(td.Kind))
+		w.WriteByte(byte(td.CallConv))
 		writeStr(&w, strOf(td.Name))
 		writeI64(&w, td.Size)
 		writeI64(&w, td.Align)

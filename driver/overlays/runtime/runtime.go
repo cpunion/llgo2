@@ -222,6 +222,8 @@ var divideError = error(errorString("integer divide by zero"))
 //go:linkname goPanicDiv0 __llgo2_go_panic_div0
 func goPanicDiv0() { panic(divideError) }
 
+func gopanic(e any) { panic(e) }
+
 //go:linkname goPanicRuntimeError __llgo2_go_panic_error
 func goPanicRuntimeError(ptr *byte, n int64) {
 	if ptr == nil || n <= 0 {
@@ -233,6 +235,28 @@ func goPanicRuntimeError(ptr *byte, n int64) {
 		s = s[len(pfx):]
 	}
 	panic(errorString(s))
+}
+
+type TypeAssertionError struct {
+	msg string
+}
+
+func (*TypeAssertionError) RuntimeError() {}
+
+func (e *TypeAssertionError) Error() string {
+	if e == nil || e.msg == "" {
+		return "interface conversion: interface is nil, not interface"
+	}
+	return e.msg
+}
+
+//go:linkname goPanicTypeAssertionError __llgo2_go_panic_type_assert
+func goPanicTypeAssertionError(ptr *byte, n int64) {
+	var s string
+	if ptr != nil && n > 0 {
+		s = string(unsafe.Slice(ptr, int(n)))
+	}
+	panic(&TypeAssertionError{msg: s})
 }
 
 var staticUint64s [256]uint64

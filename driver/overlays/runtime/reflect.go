@@ -73,10 +73,39 @@ func rtAllocTyped(elemT unsafe.Pointer, n int64) unsafe.Pointer {
 	return rtAlloc(total, 0, 0)
 }
 
+type rtIfaceTabKey struct {
+	concreteT    unsafe.Pointer
+	ifaceT       unsafe.Pointer
+	allowPartial bool
+}
+
+type rtIfaceTabVal struct {
+	tab unsafe.Pointer
+	ok  bool
+}
+
+var (
+	rtIfaceTabLock  int64
+	rtIfaceTabCache map[rtIfaceTabKey]rtIfaceTabVal
+	rtIfaceTabRoots [][]unsafe.Pointer
+)
+
 func rtBuildIfaceTab(concreteT, ifaceT unsafe.Pointer, allowPartial bool) (unsafe.Pointer, bool) {
 	if concreteT == nil || ifaceT == nil {
 		return nil, false
 	}
+	key := rtIfaceTabKey{concreteT: concreteT, ifaceT: ifaceT, allowPartial: allowPartial}
+	for !rtMutexTryLock(&rtIfaceTabLock) {
+		rtProcyield(10)
+	}
+	if rtIfaceTabCache != nil {
+		if cached, found := rtIfaceTabCache[key]; found {
+			rtMutexUnlock(&rtIfaceTabLock)
+			return cached.tab, cached.ok
+		}
+	}
+	rtMutexUnlock(&rtIfaceTabLock)
+
 	rtRttiMaterialize()
 	it := (*abi.InterfaceType)(ifaceT)
 	if len(it.Methods) == 0 {
@@ -158,7 +187,21 @@ func rtBuildIfaceTab(concreteT, ifaceT unsafe.Pointer, allowPartial bool) (unsaf
 			}
 		}
 	}
-	return unsafe.Pointer(&vtab[0]), allFound
+	tabPtr := unsafe.Pointer(&vtab[0])
+	for !rtMutexTryLock(&rtIfaceTabLock) {
+		rtProcyield(10)
+	}
+	if rtIfaceTabCache == nil {
+		rtIfaceTabCache = make(map[rtIfaceTabKey]rtIfaceTabVal)
+	}
+	if cached, found := rtIfaceTabCache[key]; found {
+		rtMutexUnlock(&rtIfaceTabLock)
+		return cached.tab, cached.ok
+	}
+	rtIfaceTabRoots = append(rtIfaceTabRoots, vtab)
+	rtIfaceTabCache[key] = rtIfaceTabVal{tab: tabPtr, ok: allFound}
+	rtMutexUnlock(&rtIfaceTabLock)
+	return tabPtr, allFound
 }
 
 //go:linkname reflectliteUnsafeNew internal/reflectlite.unsafe_New

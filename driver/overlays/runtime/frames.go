@@ -2,6 +2,8 @@
 
 package runtime
 
+import "unsafe"
+
 // Func represents a Go function resolved from a program counter via dladdr + pclntab.
 type Func struct {
 	name  string
@@ -417,6 +419,78 @@ func formatGoroutineToBuf(buf []byte, pos *int, gid uint64, state string, pcs []
 	formatCreatorToBuf(buf, pos, creatorGID, cpcs)
 }
 
+func hasStrPrefix(s, p string) bool {
+	return len(s) >= len(p) && s[:len(p)] == p
+}
+
+func hasStrSuffix(s, suf string) bool {
+	return len(s) >= len(suf) && s[len(s)-len(suf):] == suf
+}
+
+func showSystemGoroutines() bool {
+	n := rtEnvCount()
+	for i := int64(0); i < n; i++ {
+		var l int64
+		p := rtEnvPtr(i, &l)
+		if p == nil || l <= 12 {
+			continue
+		}
+		s := unsafe.String(p, int(l))
+		if len(s) >= 12 && s[:12] == "GOTRACEBACK=" {
+			v := s[12:]
+			return v == "system" || v == "crash"
+		}
+	}
+	return false
+}
+
+func hasStrDot(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '.' {
+			return true
+		}
+	}
+	return false
+}
+
+func isSystemGoroutine(pcs []uintptr, cpcs [3]uintptr) bool {
+	for _, rawPC := range pcs {
+		if rawPC == 0 {
+			continue
+		}
+		fn := FuncForPC(rawPC - 1)
+		if fn == nil {
+			continue
+		}
+		name := fn.Name()
+		if name == "" || name == "unknown" || hasStrPrefix(name, "__llgo2_") || hasStrSuffix(name, "$gentry") || !hasStrDot(name) {
+			continue
+		}
+		if !hasStrPrefix(name, "runtime.") {
+			return false
+		}
+		if hasStrPrefix(name, "runtime.ensureCleanupWorker.func1") ||
+			hasStrPrefix(name, "runtime.runTimerManager") {
+			return true
+		}
+	}
+	for _, cpc := range cpcs {
+		if cpc == 0 {
+			continue
+		}
+		fn := FuncForPC(cpc - 1)
+		if fn == nil {
+			continue
+		}
+		name := fn.Name()
+		if hasStrPrefix(name, "runtime.ensureCleanupWorker") ||
+			hasStrPrefix(name, "runtime.ensureTimerManager") {
+			return true
+		}
+	}
+	return false
+}
+
 //go:noinline
 func Stack(buf []byte, all bool) int {
 	if len(buf) == 0 {
@@ -439,6 +513,7 @@ func Stack(buf []byte, all bool) int {
 			pos := 0
 			idx := 0
 			first := true
+			showSys := showSystemGoroutines()
 			for idx+7 <= total && pos < len(buf) {
 				gid := uint64(raw[idx+0])
 				state := waitReasonName(raw[idx+1])
@@ -449,12 +524,16 @@ func Stack(buf []byte, all bool) int {
 				if npc < 0 || idx+npc > total {
 					break
 				}
+				gpcs := raw[idx : idx+npc]
+				idx += npc
+				if !first && !showSys && isSystemGoroutine(gpcs, cpcs) {
+					continue
+				}
 				if !first {
 					appendStackStr(buf, &pos, "\n")
 				}
 				first = false
-				formatGoroutineToBuf(buf, &pos, gid, state, raw[idx:idx+npc], cgid, cpcs)
-				idx += npc
+				formatGoroutineToBuf(buf, &pos, gid, state, gpcs, cgid, cpcs)
 			}
 			return pos
 		}

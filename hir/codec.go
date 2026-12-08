@@ -123,6 +123,7 @@ func Encode(p *Package) ([]byte, error) {
 		writeBool(&sec1, ex.IsGlobal)
 		writeUvarint(&sec1, uint64(ex.GlobalType))
 		sec1.WriteByte(byte(ex.LinkNamespace))
+		writeUvarint(&sec1, uint64(ex.BuiltinOp))
 		writeUvarint(&sec1, uint64(ex.Flags))
 		writeUvarint(&sec1, uint64(len(ex.ParamTypes)))
 		for _, pt := range ex.ParamTypes {
@@ -367,6 +368,7 @@ func Open(data []byte) (*Reader, error) {
 				IsGlobal:      r1.readBool(),
 				GlobalType:    TypeID(r1.readUvarint()),
 				LinkNamespace: directive.LinkNamespace(r1.readByte()),
+				BuiltinOp:     directive.BuiltinOp(r1.readUvarint()),
 				Flags:         SummaryFlags(r1.readUvarint()),
 			}
 			npt := int(r1.readUvarint())

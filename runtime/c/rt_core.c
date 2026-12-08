@@ -72,9 +72,20 @@ LLGO2_RT_DEF llgo2_p*         g_ps = NULL;
 LLGO2_RT_DEF llgo2_coro       g_main_coro;
 LLGO2_RT_DEF _Atomic uint32_t g_gmp_active = 0;
 LLGO2_RT_DEF _Atomic uint8_t  g_legacy_select_ever_used = 0;
+LLGO2_RT_DEF _Atomic int64_t  __llgo2_pprof_block_rate = 0;
+LLGO2_RT_DEF _Atomic int32_t  __llgo2_pprof_mutex_rate = 0;
+LLGO2_RT_DEF _Atomic uint64_t __llgo2_pprof_thread_creates = 0;
+LLGO2_RT_DEF int64_t (*volatile __llgo2_pprof_backtrace_fn)(uintptr_t* buf, int64_t cap) = NULL;
+LLGO2_RT_DEF void    (*volatile __llgo2_pprof_block_stk_fn)(int64_t cycles, const uintptr_t* stk, int32_t nstk) = NULL;
+LLGO2_RT_DEF void    (*volatile __llgo2_pprof_mutex_stk_fn)(int64_t cycles, const uintptr_t* stk, int32_t nstk) = NULL;
+LLGO2_RT_DEF void    (*volatile __llgo2_pprof_thread_fn)(void) = NULL;
+LLGO2_RT_DEF void* __llgo2_cgo_traceback_fn = NULL;
+LLGO2_RT_DEF void* __llgo2_cgo_context_fn = NULL;
+LLGO2_RT_DEF void* __llgo2_cgo_symbolizer_fn = NULL;
+LLGO2_RT_DEF uintptr_t __llgo2_sigpanic_trampoline_pc = 0;
 _Atomic uint32_t __llgo2_gc_stw_active = 0;
 
-void __llgo2_gc_safepoint(void) {
+LLGO2_GC_MOST_CC void __llgo2_gc_safepoint(void) {
 #if LLGO2_HAS_PTHREAD
     if (__builtin_expect(atomic_load_explicit(&g_gc_stw_active, memory_order_acquire) != 0u, 0)) {
         llgo2_gc_wait_stw_done();
@@ -82,7 +93,7 @@ void __llgo2_gc_safepoint(void) {
 #endif
 }
 
-LLGO2_RT_DEF LLGO2_COLD_SIZE __attribute__((noinline)) void llgo2_gc_wait_stw_done(void) {
+LLGO2_RT_DEF LLGO2_COLD_SIZE LLGO2_GC_MOST_CC void llgo2_gc_wait_stw_done(void) {
     llgo2_m_state* m = __llgo2_cur_m();
     if (m) atomic_fetch_add_explicit(&m->gc_idle, 1u, memory_order_seq_cst);
     while (atomic_load_explicit(&g_gc_stw_active, memory_order_acquire) != 0u) {

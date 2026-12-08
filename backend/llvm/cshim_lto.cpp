@@ -347,8 +347,8 @@ int llgo2_run_thinlto(const char* triple,
         }
     }
     conf.RelocModel = llvm::Reloc::PIC_;
-    conf.OptLevel = (opt_level >= 3) ? 3u : 2u;
-    conf.CGOptLevel = (opt_level >= 3) ? llvm::CodeGenOptLevel::Aggressive : llvm::CodeGenOptLevel::Default;
+    conf.OptLevel = (opt_level == 3) ? 3u : 2u;
+    conf.CGOptLevel = (opt_level == 3) ? llvm::CodeGenOptLevel::Aggressive : llvm::CodeGenOptLevel::Default;
     conf.Options.FunctionSections = true;
     conf.Options.DataSections = true;
     if (targetTriple.isOSBinFormatELF()) {
@@ -396,12 +396,15 @@ int llgo2_run_thinlto(const char* triple,
     // M27/M28: Run post-inline LLVM IR Heap-to-Stack + stack WB elision, inline TLAB
     // fast-path allocation (expanded at -O3 with straight-line TLS reuse), and
     // interpreter switch-latch threading after cross-module ThinLTO.
-    bool aggTlab = (opt_level >= 3);
-    conf.PreCodeGenModuleHook = [aggTlab](unsigned, const llvm::Module& CM) -> bool {
+    bool aggTlab = (opt_level == 3);
+    bool optSize = (opt_level == 4 || opt_level == 5);
+    conf.PreCodeGenModuleHook = [aggTlab, optSize](unsigned, const llvm::Module& CM) -> bool {
         auto& M = const_cast<llvm::Module&>(CM);
         llgo2::run_post_inline_heap_to_stack(M);
-        llgo2::run_inline_tlab_alloc(M, aggTlab);
-        llgo2::run_interpreter_switch_threading(M);
+        if (!optSize) {
+            llgo2::run_inline_tlab_alloc(M, aggTlab);
+            llgo2::run_interpreter_switch_threading(M);
+        }
         llgo2::run_late_lower_gc_frame(M);
         return true;
     };

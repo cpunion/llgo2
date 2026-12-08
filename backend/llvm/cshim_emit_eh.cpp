@@ -269,7 +269,7 @@ void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
                 llvals[vid] = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_defer_pop"), {panic_frame_alloca});
             } else if (wv.aux_int == 4) {
                 llvals[vid] = panic_frame_alloca;
-            } else if ((wv.aux_int == 6 || wv.aux_int == 7) && !ul.is_wasm && !ul.is_embedded) {
+            } else if ((wv.aux_int == 6 || wv.aux_int == 7) && !ul.is_embedded) {
                 builder.CreateCall(
                     ul.getOrDeclareRuntime("__llgo2_sjlj_set_inline_defer"),
                     {panic_frame_alloca, llvm::ConstantInt::get(llvm::Type::getInt64Ty(sess->ctx), wv.aux_int == 6 ? 1 : 0)});
@@ -290,7 +290,7 @@ void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
     }
     case OpRecover: {
         auto* tmp = getScratchAlloca(ul.ifaceStructTy());
-        if (wv.aux_int == 1 && (eh_catch_slot || (!ul.is_wasm && !ul.is_embedded && panic_frame_alloca))) {
+        if (wv.aux_int == 1 && (eh_catch_slot || (!ul.is_embedded && panic_frame_alloca))) {
             llvm::Value* recSlot = eh_catch_slot ? static_cast<llvm::Value*>(eh_catch_slot)
                                                  : static_cast<llvm::Value*>(panic_frame_alloca);
             builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_recover_inline"), {tmp, recSlot});

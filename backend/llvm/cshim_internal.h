@@ -286,6 +286,14 @@ constexpr int64_t kBuiltinKeepAlive   = 9;
 constexpr int64_t kBuiltinNoEscape    = 10;
 constexpr int64_t kBuiltinUnreachable = 11;
 constexpr int64_t kBuiltinSkip        = 12;
+constexpr int64_t kBuiltinPyStr       = 13;
+constexpr int64_t kBuiltinPyList      = 14;
+constexpr int64_t kBuiltinPyTuple     = 15;
+constexpr int64_t kBuiltinAdvance     = 16;
+constexpr int64_t kBuiltinIndex       = 17;
+constexpr int64_t kBuiltinAllocCStr   = 18;
+constexpr int64_t kBuiltinString      = 19;
+constexpr int64_t kBuiltinStringData  = 20;
 constexpr uint32_t kNoValue = ~uint32_t(0);
 
 struct WireReader {
@@ -333,6 +341,7 @@ struct WireField {
 
 struct WireType {
     uint8_t kind = 0;
+    uint8_t call_conv = 0;
     std::string name;
     int64_t size = 0;
     int64_t align = 1;
@@ -352,6 +361,7 @@ enum CabiCallConv : uint8_t {
     CallConvAsync = 2,
     CallConvInternal = 3,
     CallConvIntrinsic = 4,
+    CallConvStdcall = 5,
 };
 
 enum CabiPassKind : uint8_t {

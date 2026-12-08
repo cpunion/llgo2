@@ -71,7 +71,6 @@ func TestCRAMMD5Auth(t *testing.T) {
 }
 
 func TestPublicAPISymbols(t *testing.T) {
-	_ = smtp.SendMail
 	_ = smtp.Dial
 	_ = smtp.NewClient
 	_ = smtp.CRAMMD5Auth
@@ -79,6 +78,86 @@ func TestPublicAPISymbols(t *testing.T) {
 
 	var _ smtp.Auth
 	var _ smtp.ServerInfo
+}
+
+func TestSendMail(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer ln.Close()
+
+	var bodyBuf bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			done <- err
+			return
+		}
+		defer conn.Close()
+		r := bufio.NewReader(conn)
+		w := bufio.NewWriter(conn)
+		writeLine := func(s string) error {
+			if _, err := w.WriteString(s + "\r\n"); err != nil {
+				return err
+			}
+			return w.Flush()
+		}
+		if err := writeLine("220 localhost ESMTP"); err != nil {
+			done <- err
+			return
+		}
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				done <- err
+				return
+			}
+			cmd := strings.TrimRight(line, "\r\n")
+			switch {
+			case strings.HasPrefix(cmd, "EHLO ") || strings.HasPrefix(cmd, "HELO "):
+				_ = writeLine("250 localhost")
+			case strings.HasPrefix(cmd, "MAIL FROM:"):
+				_ = writeLine("250 OK")
+			case strings.HasPrefix(cmd, "RCPT TO:"):
+				_ = writeLine("250 OK")
+			case cmd == "DATA":
+				_ = writeLine("354 End data with <CR><LF>.<CR><LF>")
+				for {
+					dl, err := r.ReadString('\n')
+					if err != nil {
+						done <- err
+						return
+					}
+					trimmed := strings.TrimRight(dl, "\r\n")
+					if trimmed == "." {
+						break
+					}
+					bodyBuf.WriteString(trimmed)
+					bodyBuf.WriteByte('\n')
+				}
+				_ = writeLine("250 Queued")
+			case cmd == "QUIT":
+				_ = writeLine("221 Bye")
+				done <- nil
+				return
+			default:
+				_ = writeLine("500 unrecognized")
+			}
+		}
+	}()
+
+	msg := []byte("Subject: Hi\r\n\r\nhello smtp")
+	if err := smtp.SendMail(ln.Addr().String(), nil, "from@example.com", []string{"to@example.com"}, msg); err != nil {
+		t.Fatalf("SendMail: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("fake SMTP server: %v", err)
+	}
+	if !strings.Contains(bodyBuf.String(), "hello smtp") {
+		t.Fatalf("SMTP server body = %q, want \"hello smtp\"", bodyBuf.String())
+	}
 }
 
 func TestClientMethodFlow(t *testing.T) {

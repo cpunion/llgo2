@@ -503,6 +503,10 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy, ptrTy}, false);
     } else if (sym == "__llgo2_exit_fast") {
         ft = llvm::FunctionType::get(voidTy, {llvm::Type::getInt32Ty(ctx)}, false);
+    } else if (sym == "__llgo2_proc_pin") {
+        ft = llvm::FunctionType::get(i64Ty, false);
+    } else if (sym == "__llgo2_proc_unpin") {
+        ft = llvm::FunctionType::get(voidTy, false);
     }
     if (!ft) return nullptr;
     auto* fn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, sym, &mod);
@@ -516,7 +520,10 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         sym == "__llgo2_slice_grow" ||
         sym == "__llgo2_coro_save_frame" || sym == "__llgo2_coro_set_susp_wb" ||
         sym == "__llgo2_coro_init_hdr" || sym == "__llgo2_coro_scrub" ||
-        sym == "__llgo2_coro_select_resume") {
+        sym == "__llgo2_coro_copy_payload" || sym == "__llgo2_coro_resume_child" ||
+        sym == "__llgo2_coro_select_resume" ||
+        sym == "__llgo2_coro_select_park" || sym == "__llgo2_coro_select_park_blocking" ||
+        sym == "__llgo2_yield" || sym == "__llgo2_gc_safepoint") {
         fn->addFnAttr(llvm::Attribute::Cold);
     }
     if (sym == "__llgo2_panic_throw" || sym == "__llgo2_panic_bounds" ||
@@ -535,8 +542,12 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         sym == "__llgo2_coro_scrub" || sym == "__llgo2_coro_set_susp_wb" || sym == "__llgo2_coro_save_frame" || sym == "__llgo2_coro_copy_payload" ||
         sym == "__llgo2_eh_dyn_defer_save" || sym == "__llgo2_eh_dyn_defer_restore" ||
         sym == "__llgo2_sleep_park_begin" || sym == "__llgo2_sleep_park_commit" ||
-        sym == "__llgo2_sleep_wake_coro" || sym == "__llgo2_netpoll_wake_deadline") {
+        sym == "__llgo2_sleep_wake_coro" || sym == "__llgo2_netpoll_wake_deadline" ||
+        sym == "__llgo2_proc_pin" || sym == "__llgo2_proc_unpin") {
         fn->addFnAttr(llvm::Attribute::NoUnwind);
+    }
+    if (sym == "__llgo2_proc_pin" || sym == "__llgo2_proc_unpin") {
+        fn->addFnAttr(llvm::Attribute::WillReturn);
     }
     if (sym == "__llgo2_tls_ptr") {
         fn->setMemoryEffects(llvm::MemoryEffects::none());
@@ -545,6 +556,11 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         llvm::Triple tt(mod.getTargetTriple());
         if (!is_wasm && !is_embedded && (tt.isAArch64() || tt.getArch() == llvm::Triple::x86_64)) {
             fn->setCallingConv(llvm::CallingConv::PreserveAll);
+        }
+    } else if (sym == "__llgo2_gc_wb_ptr" || sym == "__llgo2_gc_wb_range" || sym == "__llgo2_gc_safepoint") {
+        llvm::Triple tt(mod.getTargetTriple());
+        if (!is_wasm && !is_embedded && (tt.isAArch64() || tt.getArch() == llvm::Triple::x86_64)) {
+            fn->setCallingConv(llvm::CallingConv::PreserveMost);
         }
     }
     if (sym == "__llgo2_alloc" || sym == "__llgo2_alloc_gc" ||
@@ -646,8 +662,9 @@ void emit_wb_ptr_before(FuncEmitCtx& fctx, llvm::Value* slotPtr, llvm::Value* ne
     builder.SetInsertPoint(slowBB);
     llvm::Value* nv = newVal ? fctx.ul.coerceValue(builder, newVal, fctx.ptrTy, true)
                              : llvm::ConstantPointerNull::get(fctx.ptrTy);
-    auto* call = builder.CreateCall(fctx.ul.getOrDeclareRuntime("__llgo2_gc_wb_ptr"), {slotPtr, nv});
-    call->setCallingConv(llvm::CallingConv::C);
+    auto* wbPtrFn = fctx.ul.getOrDeclareRuntime("__llgo2_gc_wb_ptr");
+    auto* call = builder.CreateCall(wbPtrFn, {slotPtr, nv});
+    call->setCallingConv(wbPtrFn->getCallingConv());
     builder.CreateBr(contBB);
 
     builder.SetInsertPoint(contBB);
@@ -758,7 +775,7 @@ void emit_wb_store(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* val, boo
             llvm::Value* nv = builder.CreateExtractValue(val, pf.path);
             nv = fctx.ul.coerceValue(builder, nv, fctx.ptrTy, true);
             auto* call = builder.CreateCall(wbPtrFn, {fieldPtr, nv});
-            call->setCallingConv(llvm::CallingConv::C);
+            call->setCallingConv(wbPtrFn->getCallingConv());
         }
         builder.CreateBr(contBB);
 
@@ -784,11 +801,13 @@ void emit_wb_store(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* val, boo
     builder.SetInsertPoint(slowBB);
     auto* szV = llvm::ConstantInt::get(i64Ty, sz);
     auto* wbRange = fctx.ul.getOrDeclareRuntime("__llgo2_gc_wb_range");
-    builder.CreateCall(wbRange, {dstPtr, szV});
+    auto* c1 = builder.CreateCall(wbRange, {dstPtr, szV});
+    c1->setCallingConv(wbRange->getCallingConv());
     auto* stSlow = builder.CreateStore(val, dstPtr);
     if (isVolatile) stSlow->setVolatile(true);
     if (!llvm::isa<llvm::ConstantAggregateZero>(val)) {
-        builder.CreateCall(wbRange, {dstPtr, szV});
+        auto* c2 = builder.CreateCall(wbRange, {dstPtr, szV});
+        c2->setCallingConv(wbRange->getCallingConv());
     }
     builder.CreateBr(doneBB);
 
@@ -823,9 +842,11 @@ void emit_wb_memmove(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* srcPtr
 
     builder.SetInsertPoint(slowBB);
     auto* wbRange = fctx.ul.getOrDeclareRuntime("__llgo2_gc_wb_range");
-    builder.CreateCall(wbRange, {dstPtr, byteLen});
+    auto* c1 = builder.CreateCall(wbRange, {dstPtr, byteLen});
+    c1->setCallingConv(wbRange->getCallingConv());
     builder.CreateMemMove(dstPtr, llvm::MaybeAlign(1), srcPtr, llvm::MaybeAlign(1), byteLen);
-    builder.CreateCall(wbRange, {dstPtr, byteLen});
+    auto* c2 = builder.CreateCall(wbRange, {dstPtr, byteLen});
+    c2->setCallingConv(wbRange->getCallingConv());
     builder.CreateBr(doneBB);
 
     builder.SetInsertPoint(fastBB);
@@ -857,7 +878,9 @@ void emit_wb_memset_zero(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* by
     builder.CreateCondBr(active, slowBB, contBB, wbColdWeights(ctx));
 
     builder.SetInsertPoint(slowBB);
-    builder.CreateCall(fctx.ul.getOrDeclareRuntime("__llgo2_gc_wb_range"), {dstPtr, byteLen});
+    auto* wbRange = fctx.ul.getOrDeclareRuntime("__llgo2_gc_wb_range");
+    auto* c1 = builder.CreateCall(wbRange, {dstPtr, byteLen});
+    c1->setCallingConv(wbRange->getCallingConv());
     builder.CreateBr(contBB);
 
     builder.SetInsertPoint(contBB);

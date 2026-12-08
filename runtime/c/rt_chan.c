@@ -306,6 +306,9 @@ void __llgo2_chan_send_blocking(void* chp, void* val_ptr) {
         if (__builtin_expect(park_m, 0)) {
             __atomic_store_n(&cur->park_on_m, 1u, __ATOMIC_RELEASE);
         }
+        if (__builtin_expect(atomic_load_explicit(&__llgo2_pprof_block_rate, memory_order_relaxed) > 0, 0)) {
+            llgo2_prof_coro_park(cur, 1u);
+        }
         atomic_store_explicit(&cur->g_state, LLGO2_G_PARKING, memory_order_release);
         sudog_push(&ch->sendq_head, &ch->sendq_tail, sg);
         chan_unlock(ch);
@@ -477,6 +480,9 @@ void __llgo2_chan_recv_blocking(void* chp, void* out_val_ptr, bool* out_ok_ptr) 
         bool park_m = (__llgo2_tls.no_suspend_depth > 0);
         if (__builtin_expect(park_m, 0)) {
             __atomic_store_n(&cur->park_on_m, 1u, __ATOMIC_RELEASE);
+        }
+        if (__builtin_expect(atomic_load_explicit(&__llgo2_pprof_block_rate, memory_order_relaxed) > 0, 0)) {
+            llgo2_prof_coro_park(cur, 1u);
         }
         atomic_store_explicit(&cur->g_state, LLGO2_G_PARKING, memory_order_release);
         sudog_push(&ch->recvq_head, &ch->recvq_tail, sg);
@@ -1042,6 +1048,9 @@ retry_lock_pass: ;
     bool park_m = (__llgo2_tls.no_suspend_depth > 0);
     if (__builtin_expect(park_m, 0)) {
         __atomic_store_n(&cur->park_on_m, 1u, __ATOMIC_RELEASE);
+    }
+    if (__builtin_expect(atomic_load_explicit(&__llgo2_pprof_block_rate, memory_order_relaxed) > 0, 0)) {
+        llgo2_prof_coro_park(cur, 1u);
     }
     atomic_store_explicit(&cur->g_state, LLGO2_G_PARKING, memory_order_release);
     if (use_locks) {

@@ -249,6 +249,9 @@ int64_t __llgo2_pprof_read_cpu(uint64_t* out_data, int64_t cap, int64_t* out_nre
 void __llgo2_pprof_set_label(void* p) {
 #if LLGO2_HAS_PTHREAD && (defined(__APPLE__) || defined(__linux__))
     tls_pprof_label = p;
+    if (tls_cur_coro) {
+        tls_cur_coro->prof_label = p;
+    }
 #else
     (void)p;
 #endif
@@ -260,5 +263,319 @@ void* __llgo2_pprof_get_label(void) {
 #else
     return NULL;
 #endif
+}
+
+// --- Goroutine / Block / Mutex / ThreadCreate / CgoTraceback profiling ---
+
+extern int64_t __llgo2_backtrace(uintptr_t* buf, int64_t cap);
+
+#define LLGO2_PPROF_PROF_FRAMES 16
+#define LLGO2_PPROF_BUCKETS     256
+#define LLGO2_PPROF_THREADS_CAP 128
+
+typedef struct {
+    int64_t   count;
+    int64_t   cycles;
+    int32_t   nstk;
+    uint64_t  hash;
+    uintptr_t stk[LLGO2_PPROF_PROF_FRAMES];
+} llgo2_pprof_block_bucket;
+
+typedef struct {
+    llgo2_fast_mutex         mu;
+    int32_t                  used;
+    _Atomic uint64_t         seq;
+    llgo2_pprof_block_bucket buckets[LLGO2_PPROF_BUCKETS];
+} llgo2_pprof_table;
+
+static llgo2_pprof_table g_pprof_block_tbl = {0};
+static llgo2_pprof_table g_pprof_mutex_tbl = {0};
+
+typedef struct {
+    int32_t   nstk;
+    uintptr_t stk[LLGO2_PPROF_PROF_FRAMES];
+} llgo2_pprof_thread_rec;
+
+static llgo2_fast_mutex       g_pprof_thread_mu = { 0 };
+static int32_t                g_pprof_thread_count = 0;
+static llgo2_pprof_thread_rec g_pprof_threads[LLGO2_PPROF_THREADS_CAP];
+
+static void llgo2_pprof_record_table(llgo2_pprof_table* tbl, int64_t cycles, const uintptr_t* stk_in, int32_t nstk_in) {
+    if (!tbl || cycles <= 0) return;
+    uintptr_t local_stk[LLGO2_PPROF_PROF_FRAMES];
+    const uintptr_t* stk = stk_in;
+    int32_t nstk = nstk_in;
+    if (!stk || nstk <= 0) {
+        int64_t n = __llgo2_backtrace(local_stk, LLGO2_PPROF_PROF_FRAMES);
+        nstk = (int32_t)n;
+        stk = local_stk;
+    }
+    if (nstk > LLGO2_PPROF_PROF_FRAMES) nstk = LLGO2_PPROF_PROF_FRAMES;
+    if (nstk == 0) {
+        local_stk[0] = (uintptr_t)&llgo2_pprof_record_table;
+        stk = local_stk;
+        nstk = 1;
+    }
+    uint64_t h = 0x9e3779b97f4a7c15ULL;
+    for (int32_t i = 0; i < nstk; i++) {
+        h ^= (uint64_t)stk[i] + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    }
+    llgo2_fast_lock(&tbl->mu);
+    for (int32_t i = 0; i < tbl->used; i++) {
+        if (tbl->buckets[i].hash == h && tbl->buckets[i].nstk == nstk) {
+            bool same = true;
+            for (int32_t j = 0; j < nstk; j++) {
+                if (tbl->buckets[i].stk[j] != stk[j]) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) {
+                tbl->buckets[i].count++;
+                tbl->buckets[i].cycles += cycles;
+                llgo2_fast_unlock(&tbl->mu);
+                return;
+            }
+        }
+    }
+    int32_t slot = tbl->used;
+    if (slot < LLGO2_PPROF_BUCKETS) {
+        tbl->used++;
+    } else {
+        slot = (int32_t)(h & (LLGO2_PPROF_BUCKETS - 1));
+    }
+    llgo2_pprof_block_bucket* b = &tbl->buckets[slot];
+    b->count = 1;
+    b->cycles = cycles;
+    b->nstk = nstk;
+    b->hash = h;
+    for (int32_t j = 0; j < nstk; j++) {
+        b->stk[j] = stk[j];
+    }
+    llgo2_fast_unlock(&tbl->mu);
+}
+
+static void llgo2_pprof_block_cb(int64_t cycles, const uintptr_t* stk, int32_t nstk) {
+    int64_t rate = atomic_load_explicit(&__llgo2_pprof_block_rate, memory_order_relaxed);
+    if (rate <= 0) return;
+    if (rate > 1 && cycles < rate) {
+        uint64_t seq = atomic_fetch_add_explicit(&g_pprof_block_tbl.seq, 1u, memory_order_relaxed);
+        if ((seq % (uint64_t)rate) != 0) return;
+        cycles = rate;
+    }
+    llgo2_pprof_record_table(&g_pprof_block_tbl, cycles, stk, nstk);
+}
+
+static void llgo2_pprof_mutex_cb(int64_t cycles, const uintptr_t* stk, int32_t nstk) {
+    int32_t rate = atomic_load_explicit(&__llgo2_pprof_mutex_rate, memory_order_relaxed);
+    if (rate <= 0) return;
+    if (rate > 1) {
+        uint64_t seq = atomic_fetch_add_explicit(&g_pprof_mutex_tbl.seq, 1u, memory_order_relaxed);
+        if ((seq % (uint64_t)rate) != 0) return;
+        cycles *= (int64_t)rate;
+    }
+    llgo2_pprof_record_table(&g_pprof_mutex_tbl, cycles, stk, nstk);
+}
+
+void __llgo2_pprof_record_thread_create(void) {
+    llgo2_fast_lock(&g_pprof_thread_mu);
+    if (g_pprof_thread_count < LLGO2_PPROF_THREADS_CAP) {
+        llgo2_pprof_thread_rec* rec = &g_pprof_threads[g_pprof_thread_count++];
+        int64_t n = __llgo2_backtrace(rec->stk, LLGO2_PPROF_PROF_FRAMES);
+        if (n <= 0) {
+            rec->stk[0] = (uintptr_t)&__llgo2_pprof_record_thread_create;
+            n = 1;
+        }
+        rec->nstk = (int32_t)n;
+    }
+    llgo2_fast_unlock(&g_pprof_thread_mu);
+}
+
+void __llgo2_pprof_set_block_rate(int64_t rate) {
+    __llgo2_pprof_backtrace_fn = __llgo2_backtrace;
+    __llgo2_pprof_block_stk_fn = llgo2_pprof_block_cb;
+    if (rate <= 0) {
+        atomic_store_explicit(&__llgo2_pprof_block_rate, 0, memory_order_release);
+        llgo2_fast_lock(&g_pprof_block_tbl.mu);
+        g_pprof_block_tbl.used = 0;
+        llgo2_fast_unlock(&g_pprof_block_tbl.mu);
+        return;
+    }
+    atomic_store_explicit(&__llgo2_pprof_block_rate, rate, memory_order_release);
+}
+
+int32_t __llgo2_pprof_set_mutex_fraction(int32_t rate) {
+    __llgo2_pprof_backtrace_fn = __llgo2_backtrace;
+    __llgo2_pprof_mutex_stk_fn = llgo2_pprof_mutex_cb;
+    if (rate < 0) {
+        return atomic_load_explicit(&__llgo2_pprof_mutex_rate, memory_order_acquire);
+    }
+    int32_t prev = atomic_exchange_explicit(&__llgo2_pprof_mutex_rate, rate, memory_order_acq_rel);
+    if (rate == 0) {
+        llgo2_fast_lock(&g_pprof_mutex_tbl.mu);
+        g_pprof_mutex_tbl.used = 0;
+        llgo2_fast_unlock(&g_pprof_mutex_tbl.mu);
+    }
+    return prev;
+}
+
+static int64_t llgo2_pprof_read_table(llgo2_pprof_table* tbl, int64_t* out_counts, int64_t* out_cycles,
+                                      uintptr_t* out_pcs, int64_t* out_depths, int64_t max_recs, int64_t max_frames) {
+    llgo2_fast_lock(&tbl->mu);
+    int64_t total = (int64_t)tbl->used;
+    if (out_counts && out_cycles && out_pcs && out_depths && max_recs >= total) {
+        int64_t capf = max_frames < LLGO2_PPROF_PROF_FRAMES ? max_frames : LLGO2_PPROF_PROF_FRAMES;
+        for (int64_t i = 0; i < total; i++) {
+            const llgo2_pprof_block_bucket* b = &tbl->buckets[i];
+            out_counts[i] = b->count;
+            out_cycles[i] = b->cycles;
+            int64_t d = (int64_t)b->nstk;
+            if (d > capf) d = capf;
+            out_depths[i] = d;
+            for (int64_t j = 0; j < d; j++) {
+                out_pcs[i * max_frames + j] = b->stk[j];
+            }
+        }
+    }
+    llgo2_fast_unlock(&tbl->mu);
+    return total;
+}
+
+int64_t __llgo2_pprof_read_block(int64_t* out_counts, int64_t* out_cycles,
+                                 uintptr_t* out_pcs, int64_t* out_depths, int64_t max_recs, int64_t max_frames) {
+    return llgo2_pprof_read_table(&g_pprof_block_tbl, out_counts, out_cycles, out_pcs, out_depths, max_recs, max_frames);
+}
+
+int64_t __llgo2_pprof_read_mutex(int64_t* out_counts, int64_t* out_cycles,
+                                 uintptr_t* out_pcs, int64_t* out_depths, int64_t max_recs, int64_t max_frames) {
+    return llgo2_pprof_read_table(&g_pprof_mutex_tbl, out_counts, out_cycles, out_pcs, out_depths, max_recs, max_frames);
+}
+
+int64_t __llgo2_pprof_read_thread_create(uintptr_t* out_pcs, int64_t* out_depths, int64_t max_recs, int64_t max_frames) {
+    __llgo2_pprof_backtrace_fn = __llgo2_backtrace;
+    __llgo2_pprof_thread_fn = __llgo2_pprof_record_thread_create;
+    llgo2_fast_lock(&g_pprof_thread_mu);
+    if (g_pprof_thread_count == 0) {
+        // Ensure initial M0 OS thread is represented.
+        llgo2_pprof_thread_rec* rec = &g_pprof_threads[g_pprof_thread_count++];
+        int64_t n = __llgo2_backtrace(rec->stk, LLGO2_PPROF_PROF_FRAMES);
+        if (n <= 0) {
+            rec->stk[0] = (uintptr_t)&__llgo2_pprof_read_thread_create;
+            n = 1;
+        }
+        rec->nstk = (int32_t)n;
+    }
+    uint64_t spawned = atomic_load_explicit(&__llgo2_pprof_thread_creates, memory_order_relaxed);
+    int64_t total = (int64_t)g_pprof_thread_count;
+    if ((int64_t)spawned + 1 > total && total < LLGO2_PPROF_THREADS_CAP) {
+        int64_t need = (int64_t)spawned + 1;
+        if (need > LLGO2_PPROF_THREADS_CAP) need = LLGO2_PPROF_THREADS_CAP;
+        while (g_pprof_thread_count < need) {
+            g_pprof_threads[g_pprof_thread_count++] = g_pprof_threads[0];
+        }
+        total = (int64_t)g_pprof_thread_count;
+    }
+    if (out_pcs && out_depths && max_recs >= total) {
+        int64_t capf = max_frames < LLGO2_PPROF_PROF_FRAMES ? max_frames : LLGO2_PPROF_PROF_FRAMES;
+        for (int64_t i = 0; i < total; i++) {
+            int64_t d = (int64_t)g_pprof_threads[i].nstk;
+            if (d > capf) d = capf;
+            out_depths[i] = d;
+            for (int64_t j = 0; j < d; j++) {
+                out_pcs[i * max_frames + j] = g_pprof_threads[i].stk[j];
+            }
+        }
+    }
+    llgo2_fast_unlock(&g_pprof_thread_mu);
+    return total;
+}
+
+static void pprof_emit_goroutine_slot(uintptr_t* out_pcs, int64_t* out_depths, void** out_labels,
+                                      int64_t max_g, int64_t max_frames, int64_t* total,
+                                      const uintptr_t* pcs, int64_t n, uintptr_t fallback_pc, void* label) {
+    int64_t idx = (*total)++;
+    if (!out_pcs || !out_depths || idx >= max_g) return;
+    int64_t d = n;
+    if (d > max_frames) d = max_frames;
+    if (d <= 0) {
+        out_pcs[idx * max_frames] = fallback_pc;
+        d = 1;
+    } else {
+        for (int64_t j = 0; j < d; j++) {
+            out_pcs[idx * max_frames + j] = pcs[j];
+        }
+    }
+    out_depths[idx] = d;
+    if (out_labels) out_labels[idx] = label;
+}
+
+static void pprof_emit_coro_slot(llgo2_coro* c, llgo2_coro* cur,
+                                 const uintptr_t* cur_stk, int64_t cur_n,
+                                 uintptr_t* out_pcs, int64_t* out_depths, void** out_labels,
+                                 int64_t max_g, int64_t max_frames, int64_t* total) {
+    if (c == cur) {
+        pprof_emit_goroutine_slot(out_pcs, out_depths, out_labels, max_g, max_frames, total,
+                                  cur_stk, cur_n, cur_stk[0], __llgo2_pprof_get_label());
+        return;
+    }
+    if (c->prof_nstk > 0) {
+        pprof_emit_goroutine_slot(out_pcs, out_depths, out_labels, max_g, max_frames, total,
+                                  c->prof_stk, c->prof_nstk, cur_stk[0], c->prof_label);
+        return;
+    }
+    uintptr_t fb[4];
+    int64_t fn = 0;
+    if (c->frame && ((llgo2_coro_frame_hdr*)c->frame)->resume_fn) {
+        fb[fn++] = (uintptr_t)((llgo2_coro_frame_hdr*)c->frame)->resume_fn;
+    }
+    for (int k = 0; k < 3; k++) {
+        if (c->creator_pcs[k]) fb[fn++] = c->creator_pcs[k];
+    }
+    if (fn == 0) fb[fn++] = (uintptr_t)c->entry_fn;
+    pprof_emit_goroutine_slot(out_pcs, out_depths, out_labels, max_g, max_frames, total,
+                              fb, fn, cur_stk[0], c->prof_label);
+}
+
+int64_t __llgo2_pprof_goroutines(uintptr_t* out_pcs, int64_t* out_depths, void** out_labels, int64_t max_g, int64_t max_frames) {
+    __llgo2_pprof_backtrace_fn = __llgo2_backtrace;
+    uintptr_t cur_stk[LLGO2_PPROF_PROF_FRAMES];
+    int64_t cur_n = __llgo2_backtrace(cur_stk, LLGO2_PPROF_PROF_FRAMES);
+    if (cur_n <= 0) {
+        cur_stk[0] = (uintptr_t)&__llgo2_pprof_goroutines;
+        cur_n = 1;
+    }
+
+    int64_t total = 0;
+    llgo2_coro* cur = tls_cur_coro;
+    if (!atomic_load_explicit(&g_main_is_coro, memory_order_acquire) || cur == NULL) {
+        pprof_emit_goroutine_slot(out_pcs, out_depths, out_labels, max_g, max_frames, &total,
+                                  cur_stk, cur_n, cur_stk[0], __llgo2_pprof_get_label());
+    }
+    if (!g_main_coro.done && g_main_coro.entry_fn != NULL) {
+        pprof_emit_coro_slot(&g_main_coro, cur, cur_stk, cur_n,
+                             out_pcs, out_depths, out_labels, max_g, max_frames, &total);
+    }
+    llgo2_fast_lock(&g_coro_pool_mu);
+    for (llgo2_coro_chunk* ch = g_coro_chunks; ch != NULL; ch = ch->next) {
+        for (int i = 0; i < LLGO2_CORO_CHUNK_CAP; i++) {
+            llgo2_coro* c = &ch->slots[i];
+            if (c->done || c->entry_fn == NULL) continue;
+            pprof_emit_coro_slot(c, cur, cur_stk, cur_n,
+                                 out_pcs, out_depths, out_labels, max_g, max_frames, &total);
+        }
+    }
+    llgo2_fast_unlock(&g_coro_pool_mu);
+    if (total == 0) {
+        pprof_emit_goroutine_slot(out_pcs, out_depths, out_labels, max_g, max_frames, &total,
+                                  cur_stk, cur_n, cur_stk[0], __llgo2_pprof_get_label());
+    }
+    return total;
+}
+
+void __llgo2_set_cgo_traceback(int32_t version, void* traceback, void* context, void* symbolizer) {
+    (void)version;
+    __llgo2_cgo_traceback_fn = traceback;
+    __llgo2_cgo_context_fn = context;
+    __llgo2_cgo_symbolizer_fn = symbolizer;
 }
 

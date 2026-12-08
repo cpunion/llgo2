@@ -103,6 +103,20 @@ func TestIntrinsicsLookup(t *testing.T) {
 	if op, ok := LookupLLGoBuiltin("noescape"); !ok || op != BuiltinNoEscape {
 		t.Fatalf("LookupLLGoBuiltin(noescape) = (%v, %v)", op, ok)
 	}
+	for name, want := range map[string]BuiltinOp{
+		"pystr":      BuiltinPyStr,
+		"pyList":     BuiltinPyList,
+		"pyTuple":    BuiltinPyTuple,
+		"advance":    BuiltinAdvance,
+		"index":      BuiltinIndex,
+		"allocCStr":  BuiltinAllocCStr,
+		"string":     BuiltinString,
+		"stringData": BuiltinStringData,
+	} {
+		if op, ok := LookupLLGoBuiltin(name); !ok || op != want {
+			t.Fatalf("LookupLLGoBuiltin(%q) = (%v, %v), want (%v, true)", name, op, ok, want)
+		}
+	}
 	// Legacy bloated llgo.* builtins must not be accepted under ADR-05.
 	if _, ok := LookupLLGoBuiltin("atomicCmpXchgOK"); ok {
 		t.Fatal("legacy llgo.atomicCmpXchgOK must be removed under ADR-05")

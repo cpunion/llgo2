@@ -1715,17 +1715,21 @@ void lowerFunctionGCFrame(llvm::Function& F,
     auto* nullPtr = llvm::ConstantPointerNull::get(ptrTy);
 
     // 9b. Fast-path shrink-wrapping (lazy gc_push / conditional gc_pop):
-    //     When F has no landingpads and has a fast-path ReturnInst reachable from
-    //     entryBB without crossing ANY active safepoint (e.g. (*callContext).Err,
-    //     (*Transfer).check, maps.(*Iter).Next, sync.(*WaitGroup).Add), avoid
-    //     calling gc_push* / gc_pop (and dyld _tlv_get_addr) on the fast path!
+    //     When F has a fast-path ReturnInst reachable from entryBB without crossing ANY
+    //     active safepoint (e.g. (*callContext).Err, Execution.poll, maps.(*Iter).Next,
+    //     sync.(*WaitGroup).Add), avoid calling gc_push* / gc_pop (and dyld _tlv_get_addr)
+    //     on the fast path. Supports DWARF EH functions (!lpads.empty()) safely by
+    //     handling LandingPadInst restore and ResumeInst pop with volatile gc.slot.ptr.
     bool useLazyPush = false;
     llvm::SmallPtrSet<const llvm::CallBase*, 16> activeSPSet;
     llvm::DenseMap<const llvm::CallBase*, std::pair<bool, bool>> lazyPushAtCB; // (mayPushed, mustPushed)
     llvm::SmallPtrSet<const llvm::CallBase*, 16> lazyMayPushedCB;
     llvm::SmallVector<std::tuple<llvm::ReturnInst*, bool, bool>, 8> lazyRetInfo;
+    llvm::SmallVector<std::tuple<llvm::ResumeInst*, bool, bool>, 4> lazyResumeInfo;
+    llvm::SmallVector<std::pair<llvm::LandingPadInst*, bool>, 4> lazyLpadInfo;
     llvm::SmallVector<llvm::CallInst*, 8> lazyTlsReuse;
-    if (lpads.empty() && K <= 16 && R <= 1) {
+    llvm::DenseMap<const llvm::CallBase*, uint16_t> lazyDirtyBeforeCB;
+    if (K <= 16 && R <= 1) {
         for (llvm::CallBase* CB : safepoints) {
             bool hasLive = (R > 0);
             if (!hasLive) {
@@ -1738,7 +1742,8 @@ void lowerFunctionGCFrame(llvm::Function& F,
             }
         }
         if (!activeSPSet.empty()) {
-            // Check whether any ReturnInst is reachable from entryBB with zero active safepoints.
+            // Check whether any ReturnInst is reachable from entryBB via normal flow
+            // with zero active safepoints.
             llvm::SmallPtrSet<const llvm::BasicBlock*, 16> fastVis;
             llvm::SmallVector<llvm::BasicBlock*, 16> fastWL;
             fastVis.insert(&entryBB);
@@ -1760,70 +1765,148 @@ void lowerFunctionGCFrame(llvm::Function& F,
                     hasFastPathRet = true;
                     break;
                 }
-                for (llvm::BasicBlock* Succ : llvm::successors(BB)) {
-                    if (fastVis.insert(Succ).second) {
-                        fastWL.push_back(Succ);
+                if (auto* II = llvm::dyn_cast<llvm::InvokeInst>(BB->getTerminator())) {
+                    if (fastVis.insert(II->getNormalDest()).second) {
+                        fastWL.push_back(II->getNormalDest());
+                    }
+                } else {
+                    for (llvm::BasicBlock* Succ : llvm::successors(BB)) {
+                        if (fastVis.insert(Succ).second) {
+                            fastWL.push_back(Succ);
+                        }
                     }
                 }
             }
             if (hasFastPathRet) {
-                // Forward 2-bit dataflow: (mayPushed, mustPushed) across CFG.
                 std::vector<llvm::BasicBlock*> pblocks;
                 llvm::DenseMap<const llvm::BasicBlock*, uint32_t> pbbIdx;
-                // Only include blocks reachable from entryBB so unreachable blocks don't poison mustPushed.
-                llvm::SmallPtrSet<const llvm::BasicBlock*, 32> reachSet;
-                llvm::SmallVector<llvm::BasicBlock*, 32> rwl;
-                reachSet.insert(&entryBB);
-                rwl.push_back(&entryBB);
-                while (!rwl.empty()) {
-                    llvm::BasicBlock* BB = rwl.pop_back_val();
-                    pbbIdx[BB] = static_cast<uint32_t>(pblocks.size());
-                    pblocks.push_back(BB);
-                    for (llvm::BasicBlock* Succ : llvm::successors(BB)) {
-                        if (reachSet.insert(Succ).second) rwl.push_back(Succ);
-                    }
-                }
-                const uint32_t nPB = static_cast<uint32_t>(pblocks.size());
-                std::vector<uint8_t> mayIn(nPB, 0), mayOut(nPB, 0);
-                std::vector<uint8_t> mustIn(nPB, 1), mustOut(nPB, 1);
-                mustIn[0] = 0;
-                std::vector<uint8_t> bbHasSP(nPB, 0);
-                for (uint32_t bi = 0; bi < nPB; bi++) {
-                    for (llvm::Instruction& I : *pblocks[bi]) {
-                        if (auto* CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
-                            if (activeSPSet.count(CB)) { bbHasSP[bi] = 1; break; }
+                std::vector<uint8_t> mayIn, mayOut, mustIn, mustOut, bbHasSP;
+                auto runPushDataflow = [&]() {
+                    pblocks.clear();
+                    pbbIdx.clear();
+                    llvm::SmallPtrSet<const llvm::BasicBlock*, 32> reachSet;
+                    llvm::SmallVector<llvm::BasicBlock*, 32> rwl;
+                    reachSet.insert(&entryBB);
+                    rwl.push_back(&entryBB);
+                    while (!rwl.empty()) {
+                        llvm::BasicBlock* BB = rwl.pop_back_val();
+                        pbbIdx[BB] = static_cast<uint32_t>(pblocks.size());
+                        pblocks.push_back(BB);
+                        for (llvm::BasicBlock* Succ : llvm::successors(BB)) {
+                            if (reachSet.insert(Succ).second) rwl.push_back(Succ);
                         }
                     }
-                }
-                bool pchanged = true;
-                while (pchanged) {
-                    pchanged = false;
+                    const uint32_t nPB = static_cast<uint32_t>(pblocks.size());
+                    mayIn.assign(nPB, 0);
+                    mayOut.assign(nPB, 0);
+                    mustIn.assign(nPB, 1);
+                    mustOut.assign(nPB, 1);
+                    mustIn[0] = 0;
+                    bbHasSP.assign(nPB, 0);
                     for (uint32_t bi = 0; bi < nPB; bi++) {
-                        uint8_t mi = 0;
-                        uint8_t mui = (bi == 0) ? 0 : 1;
-                        if (bi != 0) {
-                            bool anyPred = false;
-                            for (llvm::BasicBlock* Pred : llvm::predecessors(pblocks[bi])) {
-                                auto pit = pbbIdx.find(Pred);
-                                if (pit == pbbIdx.end()) continue;
-                                anyPred = true;
-                                mi |= mayOut[pit->second];
-                                mui &= mustOut[pit->second];
+                        for (llvm::Instruction& I : *pblocks[bi]) {
+                            if (auto* CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+                                if (activeSPSet.count(CB)) { bbHasSP[bi] = 1; break; }
                             }
-                            if (!anyPred) mui = 0;
-                        }
-                        uint8_t mo = mi | bbHasSP[bi];
-                        uint8_t muo = mui | bbHasSP[bi];
-                        if (mi != mayIn[bi] || mo != mayOut[bi] || mui != mustIn[bi] || muo != mustOut[bi]) {
-                            mayIn[bi] = mi;
-                            mayOut[bi] = mo;
-                            mustIn[bi] = mui;
-                            mustOut[bi] = muo;
-                            pchanged = true;
                         }
                     }
+                    bool pchanged = true;
+                    while (pchanged) {
+                        pchanged = false;
+                        for (uint32_t bi = 0; bi < nPB; bi++) {
+                            uint8_t mi = 0;
+                            uint8_t mui = (bi == 0) ? 0 : 1;
+                            if (bi != 0) {
+                                bool anyPred = false;
+                                for (llvm::BasicBlock* Pred : llvm::predecessors(pblocks[bi])) {
+                                    auto pit = pbbIdx.find(Pred);
+                                    if (pit == pbbIdx.end()) continue;
+                                    anyPred = true;
+                                    mi |= mayOut[pit->second];
+                                    mui &= mustOut[pit->second];
+                                }
+                                if (!anyPred) mui = 0;
+                            }
+                            uint8_t mo = mi | bbHasSP[bi];
+                            uint8_t muo = mui | bbHasSP[bi];
+                            if (mi != mayIn[bi] || mo != mayOut[bi] || mui != mustIn[bi] || muo != mustOut[bi]) {
+                                mayIn[bi] = mi;
+                                mayOut[bi] = mo;
+                                mustIn[bi] = mui;
+                                mustOut[bi] = muo;
+                                pchanged = true;
+                            }
+                        }
+                    }
+                };
+                runPushDataflow();
+
+                // Split pure fast-path predecessors away from merged return blocks
+                // (e.g. Execution.poll fast-return vs slow context.Err()) so fast
+                // returns emit zero sentinel checks!
+                if (lpads.empty()) {
+                    bool didSplitRet = false;
+                    const uint32_t nPB0 = static_cast<uint32_t>(pblocks.size());
+                    for (uint32_t bi = 0; bi < nPB0; bi++) {
+                        llvm::BasicBlock* RetBB = pblocks[bi];
+                        auto* RI = llvm::dyn_cast_or_null<llvm::ReturnInst>(RetBB->getTerminator());
+                        if (!RI || !mayIn[bi] || mustIn[bi] || bbHasSP[bi]) continue;
+                        bool pureRetBB = true;
+                        for (llvm::Instruction& I : *RetBB) {
+                            if (&I == RI || llvm::isa<llvm::PHINode>(&I)) continue;
+                            if (auto* II = llvm::dyn_cast<llvm::IntrinsicInst>(&I)) {
+                                if (II->isAssumeLikeIntrinsic()) continue;
+                            }
+                            pureRetBB = false;
+                            break;
+                        }
+                        if (!pureRetBB) continue;
+                        llvm::SmallVector<llvm::BasicBlock*, 4> fastPreds;
+                        llvm::SmallDenseMap<const llvm::BasicBlock*, uint32_t, 8> predCounts;
+                        for (llvm::BasicBlock* Pred : llvm::predecessors(RetBB)) {
+                            predCounts[Pred]++;
+                        }
+                        for (llvm::BasicBlock* Pred : llvm::predecessors(RetBB)) {
+                            if (predCounts[Pred] != 1) continue;
+                            auto pit = pbbIdx.find(Pred);
+                            if (pit == pbbIdx.end() || mayOut[pit->second] != 0) continue;
+                            if (llvm::isa<llvm::BranchInst>(Pred->getTerminator())) {
+                                fastPreds.push_back(Pred);
+                            }
+                        }
+                        if (fastPreds.empty() || fastPreds.size() >= llvm::pred_size(RetBB)) continue;
+                        llvm::Value* origRetV = RI->getReturnValue();
+                        for (llvm::BasicBlock* Pred : fastPreds) {
+                            auto* fastRetBB = llvm::BasicBlock::Create(ctx, "gc.fast.ret", &F, RetBB);
+                            llvm::IRBuilder<> frb(fastRetBB);
+                            if (RI->getDebugLoc()) frb.SetCurrentDebugLocation(RI->getDebugLoc());
+                            llvm::Value* rv = origRetV;
+                            if (rv) {
+                                if (auto* PN = llvm::dyn_cast<llvm::PHINode>(rv)) {
+                                    if (PN->getParent() == RetBB) rv = PN->getIncomingValueForBlock(Pred);
+                                }
+                            }
+                            if (rv) frb.CreateRet(rv);
+                            else frb.CreateRetVoid();
+                            auto* PBI = llvm::cast<llvm::BranchInst>(Pred->getTerminator());
+                            for (unsigned si = 0; si < PBI->getNumSuccessors(); si++) {
+                                if (PBI->getSuccessor(si) == RetBB) {
+                                    PBI->setSuccessor(si, fastRetBB);
+                                }
+                            }
+                            for (llvm::PHINode& PN : RetBB->phis()) {
+                                PN.removeIncomingValue(Pred, /*DeletePHIIfEmpty=*/false);
+                            }
+                            didSplitRet = true;
+                        }
+                    }
+                    if (didSplitRet) {
+                        runPushDataflow();
+                    }
                 }
+
                 // Count lazy push sites (first activeSP along unpushed paths).
+                const uint32_t nPB = static_cast<uint32_t>(pblocks.size());
                 uint32_t lazySites = 0;
                 for (uint32_t bi = 0; bi < nPB; bi++) {
                     bool curMay = mayIn[bi] != 0;
@@ -1851,10 +1934,29 @@ void lowerFunctionGCFrame(llvm::Function& F,
                     }
                     if (auto* RI = llvm::dyn_cast_or_null<llvm::ReturnInst>(pblocks[bi]->getTerminator())) {
                         lazyRetInfo.push_back({RI, curMay, curMust});
+                    } else if (auto* RsI = llvm::dyn_cast_or_null<llvm::ResumeInst>(pblocks[bi]->getTerminator())) {
+                        lazyResumeInfo.push_back({RsI, curMay, curMust});
+                    }
+                    if (auto* LP = pblocks[bi]->getLandingPadInst()) {
+                        if (mayIn[bi] != 0) {
+                            lazyLpadInfo.push_back({LP, mustIn[bi] != 0});
+                        }
                     }
                 }
                 if (lazySites >= 1 && lazySites <= 32) {
-                    useLazyPush = true;
+                    bool anyMayP = false;
+                    for (const auto& kv : lazyPushAtCB) {
+                        if (kv.second.first) {
+                            anyMayP = true;
+                            break;
+                        }
+                    }
+                    // Large-K multi-safepoint loops (e.g. VM interpreter loop runSlotsLoop)
+                    // pay more for per-call sentinel checks inside the loop than one eager
+                    // inline coro push at function entry (still using sunk safepoint stores).
+                    if (!(K > 4 && activeSPSet.size() >= 6 && anyMayP)) {
+                        useLazyPush = true;
+                    }
                 }
             }
         }
@@ -1894,13 +1996,13 @@ void lowerFunctionGCFrame(llvm::Function& F,
         return coroTlsArg;
     };
 
-    // When useLazyPush is active and every active safepoint's live SSA roots
-    // strictly dominate that safepoint (true for almost all functions), sink
-    // both slot zeroing and root stores directly to the cold safepoint sites so
-    // fast paths execute ZERO gc.frame slot writes!
+    // When every active safepoint's live SSA roots strictly dominate that safepoint
+    // (true for almost all functions), sink slot stores directly to safepoint sites
+    // (under lazy push OR eager-entry push for large-K multi-safepoint loops).
     bool sinkLazyStores = false;
     bool lazyNeedsSentinel = false;
-    if (useLazyPush && activeSPSet.size() <= 32 && DT) {
+    const bool trySinkStores = useLazyPush || (K <= 16 && R <= 1 && K > 4 && activeSPSet.size() >= 6 && lpads.empty());
+    if (trySinkStores && !activeSPSet.empty() && activeSPSet.size() <= 32 && DT) {
         bool allDom = true;
         for (llvm::CallBase* CB : safepoints) {
             if (!activeSPSet.count(CB)) continue;
@@ -1921,12 +2023,22 @@ void lowerFunctionGCFrame(llvm::Function& F,
         }
         if (allDom) {
             sinkLazyStores = true;
-            for (const auto& kv : lazyPushAtCB) {
-                if (kv.second.first) { lazyNeedsSentinel = true; break; }
-            }
-            if (!lazyNeedsSentinel) {
-                for (const auto& [RI, mayP, mustP] : lazyRetInfo) {
-                    if (mayP && !mustP) { lazyNeedsSentinel = true; break; }
+            if (useLazyPush) {
+                if (!lpads.empty()) {
+                    lazyNeedsSentinel = true;
+                }
+                for (const auto& kv : lazyPushAtCB) {
+                    if (kv.second.first) { lazyNeedsSentinel = true; break; }
+                }
+                if (!lazyNeedsSentinel) {
+                    for (const auto& [RI, mayP, mustP] : lazyRetInfo) {
+                        if (mayP && !mustP) { lazyNeedsSentinel = true; break; }
+                    }
+                }
+                if (!lazyNeedsSentinel) {
+                    for (const auto& [RsI, mayP, mustP] : lazyResumeInfo) {
+                        if (mayP && !mustP) { lazyNeedsSentinel = true; break; }
+                    }
                 }
             }
         }
@@ -1940,10 +2052,13 @@ void lowerFunctionGCFrame(llvm::Function& F,
     if (useLazyPush) {
         if (!coroTlsArg) {
             gcSlotAI = eb.CreateAlloca(ptrTy, nullptr, "gc.slot.ptr");
+            if (!lpads.empty()) {
+                eb.CreateStore(nullPtr, gcSlotAI)->setVolatile(true);
+            }
         }
         if (sinkLazyStores) {
             // Fast path entry: zero gc.frame slot stores! Only write sentinel if
-            // some merge/return path needs to dynamically test whether frame was pushed.
+            // some merge/return/lpad path needs to dynamically test whether frame was pushed.
             if (lazyNeedsSentinel) {
                 llvm::Value* sentinel = llvm::ConstantExpr::getIntToPtr(llvm::ConstantInt::get(i64Ty, 1), ptrTy);
                 eb.CreateStore(sentinel, frameAI);
@@ -2009,14 +2124,248 @@ void lowerFunctionGCFrame(llvm::Function& F,
         st->setVolatile(true);
     }
 
-    // 10-11. Emit SSA root stores (sunk to cold safepoints when sinkLazyStores is active,
-    //        otherwise at definition sites + zero-false-retention null stores).
+    // 10. Emit lazy pushes FIRST when sinkLazyStores is active (so cold push slot-zeroing
+    //     always precedes the root stores emitted right before CB), and then emit SSA
+    //     root stores (only writing live or previously-dirty slots under sinkLazyStores!).
+    llvm::Value* lazySentinel = useLazyPush
+        ? llvm::ConstantExpr::getIntToPtr(llvm::ConstantInt::get(i64Ty, 1), ptrTy)
+        : nullptr;
+    llvm::DenseMap<const llvm::CallBase*, uint16_t> lazyLiveMask;
+    const uint16_t fullKMask = (K >= 16) ? uint16_t(0xFFFFu) : static_cast<uint16_t>((1u << K) - 1u);
+    bool usePostCleanup = false;
+    uint16_t alwaysLiveMask = 0;
     if (sinkLazyStores) {
         for (llvm::CallBase* CB : safepoints) {
+            if (!activeSPSet.count(CB)) continue;
+            uint16_t liveMask = 0;
+            if (auto lit = liveAtSafepoint.find(CB); lit != liveAtSafepoint.end()) {
+                for (int r = lit->second.find_first(); r >= 0; r = lit->second.find_next(r)) {
+                    int32_t ai = rootToActive[static_cast<uint32_t>(r)];
+                    if (ai < 0) continue;
+                    const RootKey& rk = roots[static_cast<uint32_t>(r)];
+                    if (rk.val->getType()->isPointerTy() || !rk.path.empty()) {
+                        uint32_t c = color[static_cast<uint32_t>(ai)];
+                        liveMask |= static_cast<uint16_t>(1u << c);
+                    }
+                }
+            }
+            lazyLiveMask[CB] = liveMask;
+        }
+        if (K > 0) {
+            std::vector<llvm::BasicBlock*> sblocks;
+            llvm::DenseMap<const llvm::BasicBlock*, uint32_t> sbbIdx;
+            for (llvm::BasicBlock& BB : F) {
+                sbbIdx[&BB] = static_cast<uint32_t>(sblocks.size());
+                sblocks.push_back(&BB);
+            }
+            const uint32_t nSB = static_cast<uint32_t>(sblocks.size());
+            if (lpads.empty() && activeSPSet.size() >= 6) {
+                // Only emit post-call cleanup in cyclic loop functions (e.g. runSlotsLoop);
+                // straight-line functions (e.g. runCall) return without revisiting dirty slots.
+                std::vector<uint8_t> spInBB(nSB, 0);
+                for (llvm::CallBase* CB : safepoints) {
+                    if (activeSPSet.count(CB)) {
+                        spInBB[sbbIdx[CB->getParent()]] = 1;
+                    }
+                }
+                std::vector<uint8_t> vis(nSB, 0);
+                llvm::SmallVector<uint32_t, 32> wl;
+                for (uint32_t start = 0; start < nSB && !usePostCleanup; start++) {
+                    if (!spInBB[start]) continue;
+                    std::fill(vis.begin(), vis.end(), 0);
+                    wl.clear();
+                    for (llvm::BasicBlock* Succ : llvm::successors(sblocks[start])) {
+                        uint32_t si = sbbIdx[Succ];
+                        if (si == start) {
+                            usePostCleanup = true;
+                            break;
+                        }
+                        if (!vis[si]) {
+                            vis[si] = 1;
+                            wl.push_back(si);
+                        }
+                    }
+                    while (!wl.empty() && !usePostCleanup) {
+                        uint32_t cur = wl.pop_back_val();
+                        for (llvm::BasicBlock* Succ : llvm::successors(sblocks[cur])) {
+                            uint32_t si = sbbIdx[Succ];
+                            if (si == start) {
+                                usePostCleanup = true;
+                                break;
+                            }
+                            if (!vis[si]) {
+                                vis[si] = 1;
+                                wl.push_back(si);
+                            }
+                        }
+                    }
+                }
+            }
+            if (usePostCleanup) {
+                alwaysLiveMask = fullKMask;
+                for (llvm::CallBase* CB : safepoints) {
+                    const llvm::Function* Callee = CB->getCalledFunction();
+                    if (Callee && Callee->doesNotReturn()) continue;
+                    alwaysLiveMask &= lazyLiveMask.lookup(CB);
+                }
+            }
+            std::vector<uint16_t> dirtyIn(nSB, 0), dirtyOut(nSB, 0);
+            bool dchanged = true;
+            while (dchanged) {
+                dchanged = false;
+                for (uint32_t bi = 0; bi < nSB; bi++) {
+                    uint16_t di = 0;
+                    if (bi != 0) {
+                        for (llvm::BasicBlock* Pred : llvm::predecessors(sblocks[bi])) {
+                            auto pit = sbbIdx.find(Pred);
+                            if (pit != sbbIdx.end()) di |= dirtyOut[pit->second];
+                        }
+                    }
+                    uint16_t cur = di;
+                    for (llvm::Instruction& I : *sblocks[bi]) {
+                        auto* CB = llvm::dyn_cast<llvm::CallBase>(&I);
+                        if (!CB || !safepointSet.count(CB)) continue;
+                        const llvm::Function* Callee = CB->getCalledFunction();
+                        if (Callee && Callee->doesNotReturn()) {
+                            cur = 0;
+                        } else if (activeSPSet.count(CB)) {
+                            uint16_t lm = lazyLiveMask.lookup(CB);
+                            cur = (usePostCleanup && llvm::isa<llvm::CallInst>(CB)) ? (lm & alwaysLiveMask) : lm;
+                        } else if (!useLazyPush || lazyMayPushedCB.count(CB)) {
+                            cur = 0;
+                        }
+                    }
+                    if (di != dirtyIn[bi] || cur != dirtyOut[bi]) {
+                        dirtyIn[bi] = di;
+                        dirtyOut[bi] = cur;
+                        dchanged = true;
+                    }
+                }
+            }
+            for (uint32_t bi = 0; bi < nSB; bi++) {
+                uint16_t cur = dirtyIn[bi];
+                for (llvm::Instruction& I : *sblocks[bi]) {
+                    auto* CB = llvm::dyn_cast<llvm::CallBase>(&I);
+                    if (!CB || !safepointSet.count(CB)) continue;
+                    const llvm::Function* Callee = CB->getCalledFunction();
+                    bool noRet = (Callee && Callee->doesNotReturn());
+                    if (activeSPSet.count(CB)) {
+                        lazyDirtyBeforeCB[CB] = cur;
+                        if (noRet) {
+                            cur = 0;
+                        } else {
+                            uint16_t lm = lazyLiveMask.lookup(CB);
+                            cur = (usePostCleanup && llvm::isa<llvm::CallInst>(CB)) ? (lm & alwaysLiveMask) : lm;
+                        }
+                    } else if (!useLazyPush || lazyMayPushedCB.count(CB)) {
+                        lazyDirtyBeforeCB[CB] = cur;
+                        cur = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    auto emitLazyPushes = [&]() {
+        auto emitLazyPushCall = [&](llvm::IRBuilder<>& pb, bool zeroOnPush) {
+            if (coroTlsArg) {
+                emitInlineCoroPush(pb, zeroOnPush);
+                return;
+            }
+            llvm::Value* sp = nullptr;
+            if (zeroOnPush) {
+                if (R == 0 && K >= 1 && K <= 4) {
+                    llvm::Function* pfn = (K == 1) ? helpers.push1Fn :
+                                          (K == 2) ? helpers.push2Fn :
+                                          (K == 3) ? helpers.push3Fn : helpers.push4Fn;
+                    sp = helpers.emitCall(pb, pfn, {frameAI}, "gc.slot");
+                } else if (R == 1) {
+                    const RangeEntry& re = ranges[0];
+                    llvm::Value* basePtr = re.ai;
+                    if (re.byteOffset > 0) {
+                        basePtr = pb.CreateInBoundsGEP(i8Ty, re.ai, llvm::ConstantInt::get(i64Ty, re.byteOffset));
+                    }
+                    uint64_t kpd = static_cast<uint64_t>(K) | (re.ptrdata << 32);
+                    sp = helpers.emitCall(pb, helpers.pushR1Fn,
+                                          {frameAI, llvm::ConstantInt::get(i64Ty, kpd), basePtr,
+                                           llvm::ConstantInt::get(i64Ty, re.bitmap)}, "gc.slot");
+                } else {
+                    if (R > 0) {
+                        auto* rangesBase = pb.CreateStructGEP(frameTy, frameAI, 4);
+                        for (uint32_t ri = 0; ri < R; ri++) {
+                            const RangeEntry& re = ranges[ri];
+                            llvm::Value* basePtr = re.ai;
+                            if (re.byteOffset > 0) {
+                                basePtr = pb.CreateInBoundsGEP(i8Ty, re.ai, llvm::ConstantInt::get(i64Ty, re.byteOffset));
+                            }
+                            auto* rPtr = pb.CreateInBoundsGEP(rangesArrTy, rangesBase, {pb.getInt32(0), pb.getInt32(ri)});
+                            pb.CreateStore(basePtr, pb.CreateStructGEP(rangeStructTy, rPtr, 0));
+                            pb.CreateStore(llvm::ConstantInt::get(i64Ty, re.ptrdata), pb.CreateStructGEP(rangeStructTy, rPtr, 1));
+                            pb.CreateStore(llvm::ConstantInt::get(i64Ty, re.bitmap), pb.CreateStructGEP(rangeStructTy, rPtr, 2));
+                        }
+                    }
+                    uint64_t kr = static_cast<uint64_t>(K) | (static_cast<uint64_t>(R) << 32);
+                    sp = helpers.emitCall(pb, helpers.pushKRFn, {frameAI, llvm::ConstantInt::get(i64Ty, kr)}, "gc.slot");
+                }
+            } else if (R == 1) {
+                const RangeEntry& re = ranges[0];
+                llvm::Value* basePtr = re.ai;
+                if (re.byteOffset > 0) {
+                    basePtr = pb.CreateInBoundsGEP(i8Ty, re.ai, llvm::ConstantInt::get(i64Ty, re.byteOffset));
+                }
+                uint64_t kpd = static_cast<uint64_t>(K) | (re.ptrdata << 32);
+                sp = helpers.emitCall(pb, helpers.pushNZR1Fn,
+                                      {frameAI, llvm::ConstantInt::get(i64Ty, kpd), basePtr,
+                                       llvm::ConstantInt::get(i64Ty, re.bitmap)}, "gc.slot");
+            } else {
+                uint64_t kr = static_cast<uint64_t>(K);
+                sp = helpers.emitCall(pb, helpers.pushNZFn, {frameAI, llvm::ConstantInt::get(i64Ty, kr)}, "gc.slot");
+            }
+            auto* st = pb.CreateStore(sp, gcSlotAI);
+            if (!lpads.empty()) st->setVolatile(true);
+        };
+        for (llvm::CallBase* CB : safepoints) {
+            auto it = lazyPushAtCB.find(CB);
+            if (it == lazyPushAtCB.end()) continue;
+            bool mayP = it->second.first;
+            uint16_t cbWriteMask = lazyLiveMask.lookup(CB) | lazyDirtyBeforeCB.lookup(CB);
+            bool zeroOnPush = sinkLazyStores && (cbWriteMask != fullKMask);
+            auto dl = locFor(CB);
+            if (!mayP) {
+                llvm::IRBuilder<> pb(CB);
+                if (dl) pb.SetCurrentDebugLocation(dl);
+                emitLazyPushCall(pb, zeroOnPush);
+            } else {
+                llvm::BasicBlock* curBB = CB->getParent();
+                llvm::BasicBlock* contBB = curBB->splitBasicBlock(CB, "gc.lpush.cont");
+                llvm::BasicBlock* doPushBB = llvm::BasicBlock::Create(ctx, "gc.lpush.do", &F, contBB);
+                curBB->getTerminator()->eraseFromParent();
+                llvm::IRBuilder<> cb(curBB);
+                if (dl) cb.SetCurrentDebugLocation(dl);
+                llvm::Value* prevV = cb.CreateLoad(ptrTy, frameAI);
+                llvm::Value* isUnpushed = cb.CreateICmpEQ(prevV, lazySentinel);
+                cb.CreateCondBr(isUnpushed, doPushBB, contBB);
+
+                llvm::IRBuilder<> dp(doPushBB);
+                if (dl) dp.SetCurrentDebugLocation(dl);
+                emitLazyPushCall(dp, zeroOnPush);
+                dp.CreateBr(contBB);
+            }
+        }
+    };
+
+    if (useLazyPush && sinkLazyStores) {
+        emitLazyPushes();
+    }
+
+    if (sinkLazyStores) {
+        for (llvm::CallBase* CB : safepoints) {
+            uint16_t dirtyMask = lazyDirtyBeforeCB.lookup(CB);
             if (activeSPSet.count(CB)) {
                 llvm::IRBuilder<> sb(CB);
                 if (auto dl = locFor(CB)) sb.SetCurrentDebugLocation(dl);
                 llvm::SmallVector<llvm::Value*, 16> slotVals(K, nullPtr);
+                uint16_t liveMask = 0;
                 if (auto lit = liveAtSafepoint.find(CB); lit != liveAtSafepoint.end()) {
                     for (int r = lit->second.find_first(); r >= 0; r = lit->second.find_next(r)) {
                         int32_t ai = rootToActive[static_cast<uint32_t>(r)];
@@ -2027,20 +2376,44 @@ void lowerFunctionGCFrame(llvm::Function& F,
                             ptrVal = sb.CreateExtractValue(ptrVal, rk.path);
                         }
                         if (ptrVal->getType()->isPointerTy()) {
-                            slotVals[color[static_cast<uint32_t>(ai)]] = ptrVal;
+                            uint32_t c = color[static_cast<uint32_t>(ai)];
+                            slotVals[c] = ptrVal;
+                            liveMask |= static_cast<uint16_t>(1u << c);
                         }
                     }
                 }
+                uint16_t writeMask = liveMask | dirtyMask;
                 for (uint32_t c = 0; c < K; c++) {
-                    sb.CreateStore(slotVals[c], getSlotPtr(sb, c));
+                    if (((writeMask >> c) & 1u) != 0u) {
+                        sb.CreateStore(slotVals[c], getSlotPtr(sb, c));
+                    }
                 }
-            } else if (K > 0 && lazyMayPushedCB.count(CB)) {
-                // Frame may already be pushed from an earlier active safepoint, and no
-                // SSA roots are live here: clear all K slots to prevent false retention.
+                if (usePostCleanup) {
+                    if (auto* CI = llvm::dyn_cast<llvm::CallInst>(CB)) {
+                        const llvm::Function* Callee = CI->getCalledFunction();
+                        if (!(Callee && Callee->doesNotReturn())) {
+                            uint16_t postZeroMask = liveMask & ~alwaysLiveMask;
+                            if (postZeroMask != 0) {
+                                llvm::IRBuilder<> pb(CI->getNextNode());
+                                if (auto dl = locFor(CI)) pb.SetCurrentDebugLocation(dl);
+                                for (uint32_t c = 0; c < K; c++) {
+                                    if (((postZeroMask >> c) & 1u) != 0u) {
+                                        pb.CreateStore(nullPtr, getSlotPtr(pb, c));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (K > 0 && (!useLazyPush || lazyMayPushedCB.count(CB)) && dirtyMask != 0) {
+                // Frame may already be pushed and holds dirty non-null pointers from an
+                // earlier active safepoint: zero only those dirty slots.
                 llvm::IRBuilder<> nb(CB);
                 if (auto dl = locFor(CB)) nb.SetCurrentDebugLocation(dl);
                 for (uint32_t c = 0; c < K; c++) {
-                    nb.CreateStore(nullPtr, getSlotPtr(nb, c));
+                    if (((dirtyMask >> c) & 1u) != 0u) {
+                        nb.CreateStore(nullPtr, getSlotPtr(nb, c));
+                    }
                 }
             }
         }
@@ -2081,83 +2454,69 @@ void lowerFunctionGCFrame(llvm::Function& F,
         }
     }
 
-    // 12. Emit lazy pushes (if shrink-wrapped), EH landingpad restores, and Return/Resume pops.
+    // 12. Emit lazy pushes (when !sinkLazyStores), EH landingpad restores, and Return/Resume pops.
     if (useLazyPush) {
-        llvm::Value* sentinel = llvm::ConstantExpr::getIntToPtr(llvm::ConstantInt::get(i64Ty, 1), ptrTy);
-        auto emitLazyPushCall = [&](llvm::IRBuilder<>& pb) {
-            if (coroTlsArg) {
-                emitInlineCoroPush(pb, /*zeroSlots=*/false);
-                return;
-            }
-            llvm::Value* sp = nullptr;
-            if (R == 1) {
-                const RangeEntry& re = ranges[0];
-                llvm::Value* basePtr = re.ai;
-                if (re.byteOffset > 0) {
-                    basePtr = pb.CreateInBoundsGEP(i8Ty, re.ai, llvm::ConstantInt::get(i64Ty, re.byteOffset));
-                }
-                uint64_t kpd = static_cast<uint64_t>(K) | (re.ptrdata << 32);
-                sp = helpers.emitCall(pb, helpers.pushNZR1Fn,
-                                      {frameAI, llvm::ConstantInt::get(i64Ty, kpd), basePtr,
-                                       llvm::ConstantInt::get(i64Ty, re.bitmap)}, "gc.slot");
-            } else {
-                uint64_t kr = static_cast<uint64_t>(K);
-                sp = helpers.emitCall(pb, helpers.pushNZFn, {frameAI, llvm::ConstantInt::get(i64Ty, kr)}, "gc.slot");
-            }
-            pb.CreateStore(sp, gcSlotAI);
-        };
-        for (llvm::CallBase* CB : safepoints) {
-            auto it = lazyPushAtCB.find(CB);
-            if (it == lazyPushAtCB.end()) continue;
-            bool mayP = it->second.first;
-            auto dl = locFor(CB);
-            if (!mayP) {
-                llvm::IRBuilder<> pb(CB);
-                if (dl) pb.SetCurrentDebugLocation(dl);
-                emitLazyPushCall(pb);
-            } else {
-                llvm::BasicBlock* curBB = CB->getParent();
-                llvm::BasicBlock* contBB = curBB->splitBasicBlock(CB, "gc.lpush.cont");
-                llvm::BasicBlock* doPushBB = llvm::BasicBlock::Create(ctx, "gc.lpush.do", &F, contBB);
-                curBB->getTerminator()->eraseFromParent();
-                llvm::IRBuilder<> cb(curBB);
-                if (dl) cb.SetCurrentDebugLocation(dl);
-                llvm::Value* prevV = cb.CreateLoad(ptrTy, frameAI);
-                llvm::Value* isUnpushed = cb.CreateICmpEQ(prevV, sentinel);
-                cb.CreateCondBr(isUnpushed, doPushBB, contBB);
-
-                llvm::IRBuilder<> dp(doPushBB);
-                if (dl) dp.SetCurrentDebugLocation(dl);
-                emitLazyPushCall(dp);
-                dp.CreateBr(contBB);
-            }
+        if (!sinkLazyStores) {
+            emitLazyPushes();
         }
-        for (const auto& [RI, mayP, mustP] : lazyRetInfo) {
-            if (!mayP) continue;
-            auto dl = locFor(RI);
+        auto loadLazySlot = [&](llvm::IRBuilder<>& b) -> llvm::Value* {
+            if (coroTlsArg) return coroTlsArg;
+            auto* ld = b.CreateLoad(ptrTy, gcSlotAI);
+            if (!lpads.empty()) ld->setVolatile(true);
+            return ld;
+        };
+        auto emitLazyExitPop = [&](llvm::Instruction* Term, bool mayP, bool mustP) {
+            if (!mayP) return;
+            auto dl = locFor(Term);
             if (mustP) {
-                llvm::IRBuilder<> rb(RI);
+                llvm::IRBuilder<> rb(Term);
                 if (dl) rb.SetCurrentDebugLocation(dl);
-                llvm::Value* slotP = coroTlsArg ? coroTlsArg : rb.CreateLoad(ptrTy, gcSlotAI);
+                llvm::Value* slotP = loadLazySlot(rb);
                 llvm::Value* prevV = rb.CreateLoad(ptrTy, frameAI);
                 rb.CreateStore(prevV, slotP);
             } else {
-                llvm::BasicBlock* curBB = RI->getParent();
-                llvm::BasicBlock* retBB = curBB->splitBasicBlock(RI, "gc.lpop.ret");
+                llvm::BasicBlock* curBB = Term->getParent();
+                llvm::BasicBlock* retBB = curBB->splitBasicBlock(Term, "gc.lpop.ret");
                 llvm::BasicBlock* doPopBB = llvm::BasicBlock::Create(ctx, "gc.lpop.do", &F, retBB);
                 curBB->getTerminator()->eraseFromParent();
                 llvm::IRBuilder<> cb(curBB);
                 if (dl) cb.SetCurrentDebugLocation(dl);
                 llvm::Value* prevV = cb.CreateLoad(ptrTy, frameAI);
-                llvm::Value* isPushed = cb.CreateICmpNE(prevV, sentinel);
+                llvm::Value* isPushed = cb.CreateICmpNE(prevV, lazySentinel);
                 cb.CreateCondBr(isPushed, doPopBB, retBB);
 
                 llvm::IRBuilder<> dp(doPopBB);
                 if (dl) dp.SetCurrentDebugLocation(dl);
-                llvm::Value* slotP = coroTlsArg ? coroTlsArg : dp.CreateLoad(ptrTy, gcSlotAI);
+                llvm::Value* slotP = loadLazySlot(dp);
                 dp.CreateStore(prevV, slotP);
                 dp.CreateBr(retBB);
             }
+        };
+        for (const auto& [LP, mustP] : lazyLpadInfo) {
+            (void)mustP;
+            llvm::Instruction* afterLP = LP->getNextNode();
+            auto dl = locFor(LP);
+            llvm::BasicBlock* curBB = LP->getParent();
+            llvm::BasicBlock* contBB = curBB->splitBasicBlock(afterLP, "gc.lpad.cont");
+            llvm::BasicBlock* doRestBB = llvm::BasicBlock::Create(ctx, "gc.lpad.rest", &F, contBB);
+            curBB->getTerminator()->eraseFromParent();
+            llvm::IRBuilder<> cb(curBB);
+            if (dl) cb.SetCurrentDebugLocation(dl);
+            llvm::Value* prevV = cb.CreateLoad(ptrTy, frameAI);
+            llvm::Value* isPushed = cb.CreateICmpNE(prevV, lazySentinel);
+            cb.CreateCondBr(isPushed, doRestBB, contBB);
+
+            llvm::IRBuilder<> dp(doRestBB);
+            if (dl) dp.SetCurrentDebugLocation(dl);
+            llvm::Value* slotP = loadLazySlot(dp);
+            dp.CreateStore(frameAI, slotP);
+            dp.CreateBr(contBB);
+        }
+        for (const auto& [RI, mayP, mustP] : lazyRetInfo) {
+            emitLazyExitPop(RI, mayP, mustP);
+        }
+        for (const auto& [RsI, mayP, mustP] : lazyResumeInfo) {
+            emitLazyExitPop(RsI, mayP, mustP);
         }
         // Reuse cached `&__llgo2_tls` (gcSlotAI, offset 0 == gc_frame) for any
         // `__llgo2_tls_ptr()` call strictly dominated by a lazy gc_push_nz call.

@@ -639,6 +639,7 @@ func packConstScalar(buf []byte, off int64, kind types2.BasicKind, val constant.
 func (b *builder) recordExternalFunc(fn *types2.Func) StrID {
 	sym := FuncSymbol(fn)
 	var linkNS directive.LinkNamespace
+	var builtinOp directive.BuiltinOp
 	var flags SummaryFlags
 	if fn.Pkg() != nil && b.deps != nil {
 		if dp, ok := b.deps[fn.Pkg().Path()]; ok && dp != nil {
@@ -646,11 +647,12 @@ func (b *builder) recordExternalFunc(fn *types2.Func) StrID {
 			isMethod := sig != nil && sig.Recv() != nil
 			for i := range dp.Funcs {
 				fs := &dp.Funcs[i]
-				if dp.Str(fs.Sym) == sym || (!isMethod && dp.Str(fs.Name) == fn.Name() && (fs.LinkSymbol != 0 || fs.LinkNamespace != 0)) {
+				if dp.Str(fs.Sym) == sym || (!isMethod && dp.Str(fs.Name) == fn.Name() && (fs.LinkSymbol != 0 || fs.LinkNamespace != 0 || fs.BuiltinOp != 0)) {
 					if fs.Sym != 0 {
 						sym = dp.Str(fs.Sym)
 					}
 					linkNS = fs.LinkNamespace
+					builtinOp = fs.BuiltinOp
 					flags = fs.Flags
 					break
 				}
@@ -679,6 +681,7 @@ func (b *builder) recordExternalFunc(fn *types2.Func) StrID {
 		ParamTypes:    pTypes,
 		ResultTypes:   rTypes,
 		LinkNamespace: linkNS,
+		BuiltinOp:     builtinOp,
 		Flags:         flags,
 	})
 	return symID
@@ -1293,16 +1296,26 @@ func (b *builder) registerFunc(fn *types2.Func, fd *syntax.FuncDecl) FuncID {
 			targetSym := fm.Link.Symbol
 			if linkNS == directive.LinkGo && (b.pkg.Name == "main" || b.pkg.Name == "llgo2undertest") && b.pkg.Path != "main" && strings.HasPrefix(targetSym, "main.") {
 				targetSym = b.pkg.Path + targetSym[len("main"):]
+			} else if linkNS == directive.LinkPy && targetSym != "" {
+				if !strings.HasPrefix(targetSym, "__llgo_py.") {
+					if b.pkg.PkgKind == directive.PkgPyModule && b.pkg.PkgArg != "" && !strings.Contains(targetSym, ".") {
+						targetSym = "__llgo_py." + b.pkg.PkgArg + "." + targetSym
+					} else {
+						targetSym = "__llgo_py." + targetSym
+					}
+				}
 			}
 			linkSym = b.pkg.Intern(targetSym)
 			if targetSym != "" {
 				sym = targetSym
 			}
-			if linkNS == directive.LinkC && sig != nil && sig.Variadic() {
-				flags |= FlagVariadicC
-			}
 		}
 		builtinOp = fm.BuiltinOp
+		if sig != nil && sig.Variadic() &&
+			(linkNS == directive.LinkC || linkNS == directive.LinkPy ||
+				builtinOp == directive.BuiltinPyList || builtinOp == directive.BuiltinPyTuple || builtinOp == directive.BuiltinString) {
+			flags |= FlagVariadicC
+		}
 	}
 
 	var fnLine uint32

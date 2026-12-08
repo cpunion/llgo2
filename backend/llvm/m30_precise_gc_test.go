@@ -11,6 +11,7 @@ import (
 	"github.com/xgo-dev/llgo2/backend"
 	"github.com/xgo-dev/llgo2/backend/llvm"
 	"github.com/xgo-dev/llgo2/driver"
+	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/target"
 )
 
@@ -387,5 +388,85 @@ func main() {
 			}
 			t.Logf("M30 Precise GC (%s) PASSED: %s", mode.name, got)
 		})
+	}
+}
+
+func TestM30GCCallConvPreserveMost(t *testing.T) {
+	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec.GOARCH != "arm64" && spec.GOARCH != "amd64" {
+		t.Skipf("PreserveMost check applies to arm64/amd64 native targets, got %s", spec.GOARCH)
+	}
+	src := `package main
+
+import "unsafe"
+
+//go:linkname rtWBRange C.__llgo2_gc_wb_range
+func rtWBRange(base unsafe.Pointer, bytes int64)
+
+//go:linkname rtGCSafepoint C.__llgo2_gc_safepoint
+func rtGCSafepoint()
+
+type box struct {
+	p *int
+}
+
+//go:noinline
+func writePtr(dst *box, v *int) {
+	dst.p = v
+}
+
+//go:noinline
+func writeRange(dst []box) {
+	rtWBRange(unsafe.Pointer(&dst[0]), int64(len(dst))*8)
+}
+
+//go:noinline
+func spinLoop(ch chan int, p *int, n int) {
+	rtGCSafepoint()
+	for i := 0; i < n; i++ {
+		*p += i
+		if ch != nil && i == 123456 {
+			*p += <-ch
+		}
+	}
+}
+
+func main() {
+	b := &box{}
+	x := new(int)
+	writePtr(b, x)
+	writeRange(make([]box, 2))
+	spinLoop(nil, x, 4)
+	println(*x)
+}
+`
+	bk, err := llvm.New(spec, backend.OptO2, false)
+	if err != nil {
+		t.Fatalf("llvm.New failed: %v", err)
+	}
+	defer bk.Close()
+
+	res, err := driver.CompilePackage(driver.CompileRequest{
+		PkgPath:   "main",
+		GoVersion: "go1.26",
+		Target:    spec,
+		Sources:   []frontend.SourceFile{{Name: "main.go", Src: src}},
+		Backend:   bk,
+		Opts:      backend.Options{OptLevel: backend.OptO2, EmitObject: true, EmitIR: true},
+	})
+	if err != nil {
+		t.Fatalf("CompilePackage failed: %v", err)
+	}
+	for _, want := range []string{
+		"preserve_mostcc void @__llgo2_gc_wb_ptr",
+		"preserve_mostcc void @__llgo2_gc_wb_range",
+		"preserve_mostcc void @__llgo2_gc_safepoint",
+	} {
+		if !strings.Contains(res.IR, want) {
+			t.Fatalf("expected %q in IR; got:\n%s", want, res.IR)
+		}
 	}
 }

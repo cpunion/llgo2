@@ -249,13 +249,13 @@ __asm__(
 static _Atomic int32_t g_fault_handler_installed = 0;
 
 static void llgo2_fault_sigaction(int sig, siginfo_t* si, void* uap) {
+    uintptr_t faddr = (uintptr_t)(si ? si->si_addr : NULL);
     bool pof = tls_cur_coro ? (tls_cur_coro->panic_on_fault != 0) : (tls_panic_on_fault != 0);
-    if (!pof) {
+    if (!pof && faddr >= 0x1000u) {
         signal(sig, SIG_DFL);
         raise(sig);
         return;
     }
-    uintptr_t faddr = (uintptr_t)(si ? si->si_addr : NULL);
     tls_fault_addr = faddr;
     ucontext_t* uc = (ucontext_t*)uap;
 #if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
@@ -298,6 +298,7 @@ static void llgo2_fault_sigaction(int sig, siginfo_t* si, void* uap) {
 }
 
 static void llgo2_install_fault_handlers(void) {
+    __llgo2_sigpanic_trampoline_pc = (uintptr_t)&__llgo2_sigpanic_trampoline;
     if (atomic_exchange_explicit(&g_fault_handler_installed, 1, memory_order_acq_rel) == 0) {
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
@@ -306,6 +307,14 @@ static void llgo2_install_fault_handlers(void) {
         sigaction(SIGSEGV, &sa, NULL);
         sigaction(SIGBUS, &sa, NULL);
     }
+}
+
+void __llgo2_install_fault_handlers(void) {
+    llgo2_install_fault_handlers();
+}
+
+__attribute__((constructor)) static void llgo2_fault_ctor(void) {
+    llgo2_install_fault_handlers();
 }
 #endif
 

@@ -32,6 +32,67 @@ Multi-GOROOT compatibility matrix (`TestM23MultiGOROOTCompatibility`): **6 / 6 P
 
 ---
 
+## Executive Visual Summary
+
+```mermaid
+xychart-beta
+    title "json-struct Stripped Binary Size (KB, lower is smaller)"
+    x-axis ["go 1.27.4", "llgo", "llgo-3254", "marmot", "tinygo 0.39", "llgo2-O2"]
+    y-axis "KB" 0 --> 2600
+    bar [2436.2, 2256.9, 2171.5, 1719.7, 281.7, 103.1]
+```
+
+```mermaid
+xychart-beta
+    title "http-json Stripped Binary Size (KB, lower is smaller)"
+    x-axis ["llgo", "llgo-3254", "marmot", "go 1.27.4", "llgo2-Oz"]
+    y-axis "KB" 0 --> 7000
+    bar [6733.6, 6549.8, 5846.0, 4383.5, 1510.4]
+```
+
+```mermaid
+xychart-beta
+    title "http-json Warm Incremental Build (ms, lower is faster)"
+    x-axis ["llgo", "tinygo 0.39", "llgo-3254", "marmot", "llgo2-Oz", "go 1.27.4"]
+    y-axis "ms" 0 --> 7500
+    bar [7027, 5150, 1516, 1366, 244, 205]
+```
+
+```mermaid
+xychart-beta
+    title "pingpong-50k Runtime (ms, lower is faster)"
+    x-axis ["llgo", "tinygo 0.39", "llgo-3254", "marmot", "go 1.27.4", "llgo2-O2"]
+    y-axis "ms" 0 --> 340
+    bar [323.7, 251.3, 55.4, 17.6, 12.9, 8.8]
+```
+
+```mermaid
+xychart-beta
+    title "gc-live-500k Mark/Sweep Time (ms, lower is faster)"
+    x-axis ["llgo BDWGC", "llgo-3254", "tinygo 0.39", "marmot", "go 1.27.4", "llgo2-O2"]
+    y-axis "ms" 0 --> 65
+    bar [60.1, 42.1, 38.5, 22.6, 20.0, 17.9]
+```
+
+```mermaid
+xychart-beta
+    title "CGo 20M Calls Per-Call Latency (ns/call, lower is faster)"
+    x-axis ["go 1.27.4", "marmot", "llgo-3254", "llgo2 Tier-1", "clang -O2"]
+    y-axis "ns/call" 0 --> 18
+    bar [16.98, 3.29, 1.79, 1.76, 1.74]
+```
+
+```mermaid
+xychart-beta
+    title "2026-12-08 Speedup vs Go 1.27.4 (line = 1.00x Go, higher is faster)"
+    x-axis ["async-32w", "stream-64k", "p3io-64K-32w", "typehash", "vm-interp", "p3io-comp", "p3io-16B-1w", "defer-rpc", "http-codec"]
+    y-axis "Speedup vs Go" 0 --> 5.2
+    bar [4.82, 1.78, 1.32, 1.27, 1.13, 1.13, 1.06, 0.98, 0.85]
+    line [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+```
+
+---
+
 ## 1. Stripped Binary Size (KB)
 
 | Workload | go 1.27.4 | llgo | llgo-3254 | tinygo 0.39 | marmot | **llgo2-O2** | **llgo2-Oz** |
@@ -223,3 +284,115 @@ All checksums verified bit-for-bit identical against `go 1.27.4` (`check=464e00c
 
 - **Zero-Patch Multi-GOROOT Compatibility (`TestM23MultiGOROOTCompatibility`)**: Compiling & running a full `net/http` + `encoding/json` + `crypto/sha256` + `reflect` + `maps` + `sort` + `sync` + `sync/atomic` + `time` + goroutines/channels program passes **6 / 6** across unmodified `go1.22`, `go1.23`, `go1.24`, `go1.25`, `go1.26`, and `go1.27` with zero source patches to `GOROOT`.
 - **Plan 9 Assembly Independence**: Extracted into standalone pure-Go module [`github.com/cpunion/p9ir`](https://github.com/cpunion/p9ir) (`v0.1.1`, Go 1.20, zero CGo, zero LLVM C++), with all three performance optimizations also backported to `xgo-dev/plan9asm` PR #61 (`86a9bc8d3`).
+
+---
+
+## 13. Post-M24 Update (2026-12-08): Concurrent GC `preserve_most` & ARM64 Fix, `prod` 6/6, `wasmvm` 4-Suite, Stdlib Verification & Cross-Platform Matrix
+
+### 13.1 Key Compiler & Runtime Changes Since M24
+- **Concurrent GC `preserve_most` & ARM64 Mark Correctness**: Switched `__llgo2_gc_wb_ptr`, `__llgo2_gc_wb_range`, `__llgo2_gc_safepoint`, and `llgo2_gc_wait_stw_done` to `preserve_most` (`LLGO2_GC_MOST_CC`); fixed concurrent mark non-atomic `mark_bits` / `large_marked` updates and ARM64 acquire ordering in `runtime/c/rt_alloc_gc.c` (separating `atomic_mark` and `concurrent` from `allow_share` in `gc_mark_ctx`).
+- **Stdlib & Runtime Completeness**: Added `runtime.TypeAssertionError` + `__llgo2_go_panic_type_assert` weak hook (`driver/overlays/runtime/runtime.go`, `runtime/c/rt_panic.c`) and `runtime.SetCgoTraceback` (`driver/overlays/runtime/cgo.go`); fixed `TestCallerLogging` (`driver/inline.go` `computeCallerSensitiveSyms`) and stackless coro `.mapiter`/Box stack residency & `$rescoro` loop-split cap (`<= 20` sites in `mir/coro/stackless_native.go`).
+
+### 13.2 Idle-CPU `benchcmp` Results (`2026-12-08`, `runs=3`)
+
+| Suite | Workload | `go 1.27.4` | `llgo2` | Ratio / Notes |
+|---|---|---:|---:|---|
+| **`core` 5/5** | `compute-100m` / `sort-50k` / `pingpong-50k` / `json-5k` / `binary-100k` | 53.1 / 10.5 / 18.6 / 12.4 / 22.2 ms | **32.8 / 9.7 / 9.6 / 8.3 / 7.7 ms** | Beats Go on **5 / 5**; `println` size `32.8 KB` vs `1167.3 KB` |
+| **`cgo` / `simd`** | 20M CGo / SIMD Slice / SIMD Ptr | 16.08 ns / 31.16 ms / **18.24 ms** | **1.82 ns / 19.34 ms** / 18.30 ms | CGo **8.8× faster**; safe-slice SIMD **1.61× faster** |
+| **`gc` 4 workloads** | `alloc-2m` / `live-500k` / `frag-100m` / `multicore-4p` | 20.6 / 20.1 / **10.5** / 19.0 ms | **14.1 / 19.5** / 12.6 / **13.0 ms** | `gc-live-500k` RSS **31.7 MB** vs Go `38.2 MB` |
+| **`prod` 6/6** | `vm` / `defer-rpc` / `async-32w` / `stream-64k` / `typehash` / `http-codec` | 1.00× baseline | **1.13× / 0.98× / 4.82× / 1.78× / 1.27× / 0.85×** | **GEOMEAN 1.47× vs Go**; `async-32w` p99 **3.71 µs** vs `233.7 µs` |
+
+### 13.3 Full `wasmvm` 4-Suite Benchmark & 64K Stress (`2026-12-08`, 0 crashes)
+
+| Suite / Artifact | `llgo2` vs `go 1.27.4` | Notes & Cross-VM Standing |
+|---|---:|---|
+| **Suite 1: Interp** | **1.00× Go** | Leads `wazero` **2.48×**, `wasmedge` **1.57×** (`function-calls` `7.65 vs 7.20 ms` remaining) |
+| **Suite 2: Native** | **0.98× Go** | Leads `wasmtime` **1.10×**, `wasmer` **1.07×**, `wazero` **1.47×** |
+| **Suite 3: CLI** | **0.90× Go** | Cold start `6.93 vs 5.25 ms` |
+| **Suite 4: `p3io`** | **1.08× Go** | `native 64K/32w` **1.32× Go**; 64K concurrent HTTP stress **20 / 20 PASS** (10/10 `GOMAXPROCS=1` + 10/10 default) |
+| **Stripped Sizes** | `5.73` / `15.77` / `17.17 MB` | `embedded` **23% smaller** than Go (`5.73 vs 7.44 MB`); `p3io` `15.77 vs 15.63 MB`; `wasmvm-cli` `17.17 vs 16.64 MB` |
+
+### 13.4 Quality & Cross-Platform Verification Matrix (`2026-12-08`)
+- **`backend/llvm` unit tests**: `go test -p 1 -count=1 ./backend/llvm` PASS (`255.372s`).
+- **Full `test/` suite (`llgo2 test -O 2`)**: **198 / 198 PASS, 0 FAIL** (`5m51s`).
+- **Stdlib symbol & real behavior check (`cmd/chore/check_std_symbols`)**: `check_std_symbols -all -modfile test/go.mod` **180 / 180 PASS** (17 stdlib packages upgraded from bare signature smoke calls to behavioral checks, including `go/ast` real Go source parsing & span `[Pos(), End())` assertions across 52 node types).
+- **Linux ARM64 (`ubuntu-2404-arm64@orb`)**: `TestM30GCCallConvPreserveMost` + **4 / 4** `llgo2 test -O 2` smokes PASS.
+- **Windows ARM64 (`clangarm64`, LLVM 22.1.8)**: `TestM30GCCallConvPreserveMost`, `./syncpool`, `./escape`, and new `./std/runtime` tests PASS (3 pre-existing `Caller` stack-unwinding tests fail in `./std/runtime`).
+
+---
+
+## 14. Prior-Art Implementation Analysis & Evolution (`llgo#394` / `go#321` / `marmot` → `llgo2`)
+
+> For detailed roadmap classification (Implemented / Intentionally Removed / Must Support P0–P2) and Chinese analysis, see [`xgo-dev/llgo#3307`](https://github.com/xgo-dev/llgo/issues/3307).
+
+```mermaid
+flowchart LR
+    subgraph L394["cpunion/llgo#394 (LLGo Coro)"]
+        L1["Package-level MaySuspend + StaticParam"]
+        L2["LLVM CoroSplit (sroa issue, no try_sync)"]
+        L3["GoGC hybrid WB (STW 0.13ms) / net/http 18.13 MiB"]
+    end
+
+    subgraph G321["cpunion/go#321 (Go Coro)"]
+        G1["Pure-Go 4-stage SSA lowering (plan/cfg/frame/lower)"]
+        G2["try_sync fast path + local promotion & frame fusion"]
+        G3["S2 RPC alloc -81.74% / MassivePark 0.231x time"]
+    end
+
+    subgraph MM["Gaurav-Gosain/marmot (MLIR+LLVM)"]
+        M1["MLIR go Dialect (Escape / BCE / vectorize)"]
+        M2["Tier-0 + background LLVM cache (fast cold build)"]
+        M3["Stackful M:N (RWMutex 3167ms) / C++ MLIR dep"]
+    end
+
+    subgraph LL2["llgo2 (Unified Synthesis)"]
+        N1["Unified HIR -> Arena Go-MIR (pure Go 1.20 core)"]
+        N2["Pure-Go mir/coro: MaySuspend + try_sync + 3-tier preemption"]
+        N3["MIR RTTI pruning (1.45 MiB) + p9ir + 2B ShadowStack GC + 1.82ns CGo"]
+    end
+
+    L1 --> N2
+    L2 -. "Replace LLVM CoroSplit" .-> N2
+    L3 -. "Prune RTTI + add p9ir/SwissMap" .-> N3
+    G1 --> N2
+    G2 --> N2
+    M1 -. "Adopt escape/BCE spirit without C++ MLIR dep" .-> N1
+```
+
+```mermaid
+xychart-beta
+    title "HTTP/Network Stripped Binary Evolution (MiB, lower is smaller; net/http vs http-json)"
+    x-axis ["llgo#394 net/http", "llgo-3254 http-json", "marmot http-json", "go1.27.4 http-json", "go1.27.3 net/http", "llgo2-Oz http-json", "llgo2 m20_http_size"]
+    y-axis "MiB" 0 --> 19
+    bar [18.13, 6.40, 5.71, 4.28, 3.48, 1.47, 1.45]
+```
+
+> **Chart workload note**: `llgo#394` (`18.13 MiB`) and `go 1.27.3` (`3.48 MiB`) measure the stripped `net/http` benchmark from `cpunion/llgo#394`; `llgo-3254` (`6549.8 KB = 6.40 MiB`), `marmot` (`5846.0 KB = 5.71 MiB`), `go 1.27.4` (`4383.5 KB = 4.28 MiB`), and `llgo2-Oz` (`1510.4 KB = 1.47 MiB`) come from Section 1 (`http-json`); `llgo2 m20_http_size` (`1483.4 KiB = 1.45 MiB`) is enforced by `TestM20DemandDrivenPruningAndBinarySize`.
+
+### 14.1 `cpunion/llgo#394` (LLGo Coro: `llvm-coro-v2-gogc` vs Go 1.27.3, 2026-12-04)
+- **Implementation**: Built on `x/tools/go/ssa` + LLVM `CoroSplit` (`llvm.coro.*`) + bottom-up package-level `MaySuspend` two-layer stack invariant (`Scheduler -> Async* -> Plain*`, 100% incremental-cache stable) + `MaySuspendWithStaticParams` (eliminates async contagion on static plain callbacks) + `corov2` M:N work-stealing scheduler + hybrid-WB concurrent tri-color `GoGC` (exact heap/coro-frame/globals, conservative active native stacks).
+- **Verified breakthroughs**: **22 / 23** concurrency microbenchmarks beat Go (Channel/Select **3.8×–4.6×**, Handoff **1.6×–2.0×**, `pipeline-16w-P4` **44%** faster); `GoGC` 256 MiB live-heap STW **0.13 ms** and steady-state churn probe **`0.28–0.68 ms`** vs Go `4.2–50.4 ms`; C call ~`2–3 ns`.
+- **Exposed bottlenecks**:
+  1. **LLVM `CoroSplit` fragility**: LLVM 22 `sroa` introduces `CoroFrame` escape-tracking blind spots and `early-cse` triggers Apple Silicon 128-bit SIMD store-to-load stalls; LLVM mid-end splitting also prevents executing a Go-level `try_sync` fast path before allocating a frame.
+  2. **Binary bloat**: stripped `net/http` reached **18.13 MiB** vs Go **3.48 MiB** (**5.21×**; full Client+Server+TLS+JSON+SHA256 `13.78 MiB` vs `llgo2` `4.62 MiB`), `hello` **2.78 MiB** (Go 1.51 MiB), `fmt.Println` **~3.5 MiB** (Go 2.40 MiB), due to unpruned reflection/interface method tables, generic runtime symbols, and inline write barriers.
+  3. **Non-GC compute & map gaps**: missing hardware intrinsics (`math.Sqrt` -> `fsqrt` missing, `nbody` **16.7×** slower; `crypto/sha256` missing ARM64 SHA2) and legacy map buckets (`map-ops` **2.09×** slower, RSS **+63%**).
+
+### 14.2 `cpunion/go#321` (Go Coro: `coro/v2-beat-go-20261201` vs Official Go, 2026-12-04)
+- **Implementation**: Pure-Go 4-stage SSA stackless lowering (`plan -> cfg -> frame -> lower/callable`) completely independent of LLVM `CoroSplit`; adds `try_sync` / `ordinaryEntry` synchronous fast path (runs on native thread stack before allocating any coro frame), non-escaping local-variable promotion + frame fusion (`86a80d5a27`), sharded nonblocking netpoll wake fanout (PR #305/#309), and 8B-aligned combined task+frame burst caches (PR #304–#310).
+- **Verified breakthroughs**: S2 RPC heap alloc dropped **−81.74%** (`20,188 → 3,679 B/req`) while CPU beat official Go (**−2.89%**); `MassivePark100k` finished in **0.231×** Go wall time (~4.3× faster) with peak RSS **37.98 vs 275.60 MiB (−86.2%)**.
+- **Exposed trade-offs**: Whole-program expansion (`coro-all`) expanded binary size by **+89.6%** (`18.08 vs 9.54 MiB`), whereas targeted on-demand expansion (`coro-pkg`) added only **+4.1%** (`9.93 MiB`); still tied to Go's `cmd/compile` backend (no LLVM 22 auto-vectorization/ThinLTO, ~17 ns CGo, ~1.8 MB Wasm, no bare-metal MCU).
+
+### 14.3 `Gaurav-Gosain/marmot` (MLIR `go` Dialect + LLVM 22)
+- **Implementation & trade-offs**: Go AST → MLIR `go` Dialect (Escape, BCE, Devirt, OpenDefer, auto-vectorization/parallelization) → LLVM 22; Tier-0 dev JIT + background LLVM cache (`rtcore.bc`) + stackful M:N goroutines + direct C calls (`~2.3–3.29 ns`). Strong MLIR escape (`gc-multicore-4p` `6.6 ms / 2.7 MB`) and fast cold `http-json` (`2491 ms`), but hard-depends on C++/CMake/MLIR 22 (breaks Go 1.20 pure-Go library importability), lacks Windows/bare-metal MCU (and downloads external WASI runtime), stackful goroutines cannot match massive-park RSS compression, and `RWMutex` contention hits `3167.3 ms` (**2.61× slower** than `llgo2`'s `1213.1 ms`).
+
+### 14.4 Evolution & Takeaway Matrix
+
+| Dimension | `cpunion/llgo#394` (`llgo coro`) | `cpunion/go#321` (`go coro`) | `Gaurav-Gosain/marmot` | **`llgo2` Synthesis & Verified Result** |
+|---|---|---|---|---|
+| **Stackless / Coro Engine** | LLVM `CoroSplit` (`sroa` bug, no `try_sync`) | Pure-Go 4-stage SSA (`plan→cfg→frame→lower`) | Stackful M:N goroutines | **Pure-Go `mir/coro`**: combines `#394` `MaySuspend/StaticParam` + `#321` 4-stage lowering across Native/Wasm/MCU |
+| **Fast Path & Frame Residency** | Allocates/splits via LLVM `coro.*` | `try_sync` + frame fusion (RPC alloc **−81.74%**) | Stackful stack-switching + MLIR escape | **Native `try_sync` lazy materialization** + `.mapiter`/Box stack residency + `$rescoro` cap `<= 20` (`async-32w` **4.82× Go**) |
+| **Anti-Starvation Preemption** | Cooperative async suspend | Cooperative + sharded netpoll wake | Cooperative / safepoints | **3-tier preemption**: Loop Strip-Mining (preserves NEON/AVX2), `enterC/exitC` + `sysmon` handoff, async timer/SysTick |
+| **Stripped Binary Size** | `net/http` **18.13 MiB** (`5.21×` Go) | `coro-all` +89.6% / `coro-pkg` +4.1% | `http-json` 5.71 MiB / `json-struct` 1.68 MiB | **MIR demand-driven RTTI/method pruning**: `http-json` **`1510.4 KB`** (`m20_http_size` **`1483.4 KiB`**), Wasm **`1.9–17.2 KB`** |
+| **GC Precision & Pauses** | `GoGC` (conservative active stacks), 256 MiB STW 0.13 ms | Official Go StackMap concurrent GC | Custom GC + MLIR escape (`multicore-4p` 6.6 ms) | **2B Shadow-Stack + concurrent tri-color hybrid-WB** (`preserve_most`): `gc-live-500k` **17.9 ms / 31.4 MB**, 96 MiB max STW **0.938 ms** |
+| **Non-GC Compute & Maps** | Missing `fsqrt` (`nbody` 16.7× slower); `map-ops` 2.09× | Bound to Go `cmd/compile` | MLIR BCE/vectorize + custom C `sort.c` | **`p9ir` Plan 9 hw lowering** (AES **9.67 GB/s**, 1.15× Go) + **SwissTable Maps** + LLVM 22 NEON (safe slice **14.71 vs 28.81 ms**) |
+| **Dependencies & Targets** | Heavy CGo `xgo-dev/llvm` + Binaryen Asyncify | Tied to Go compiler source tree | Requires C++/MLIR 22; no Win/MCU | **Pure Go 1.20 root module** + batched LLVM Shim (1 CGo/pkg) + zero-Asyncify Wasm + **290+ MCU** + macOS/Linux/Win |

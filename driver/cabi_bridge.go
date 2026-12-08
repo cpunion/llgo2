@@ -17,6 +17,10 @@ func classifyFuncDecl(spec *target.Spec, types []hir.TypeDesc, d *backend.FuncDe
 		return
 	}
 	switch {
+	case d.CallConv == cabi.CallConvStdcall:
+		d.CallConv = cabi.CallConvStdcall
+	case d.LinkNamespace == directive.LinkStdcall:
+		d.CallConv = cabi.CallConvStdcall
 	case d.LinkNamespace == directive.LinkC:
 		d.CallConv = cabi.CallConvC
 	case strings.HasSuffix(d.Sym, "$poll") || strings.HasSuffix(d.Sym, "$spawn"):

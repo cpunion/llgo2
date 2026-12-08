@@ -1,0 +1,184 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func buildTestLLGo2Binary(t *testing.T) (binPath, rootDir string) {
+	t.Helper()
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootDir = filepath.Clean(filepath.Join(wd, "..", ".."))
+	binPath = filepath.Join(t.TempDir(), "llgo2-cli-test")
+	if runtime.GOOS == "windows" {
+		binPath += ".exe"
+	}
+	cmd := exec.Command("go", "build", "-o", binPath, "./cmd/llgo2")
+	cmd.Dir = rootDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build llgo2 failed: %v\n%s", err, out)
+	}
+	return binPath, rootDir
+}
+
+func runCLI(t *testing.T, bin, rootDir, dir string, extraEnv []string, args ...string) (string, error) {
+	t.Helper()
+	cmd := exec.Command(bin, args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	env := append(os.Environ(), "LLGO2_ROOT="+rootDir, "GOWORK=off")
+	env = append(env, extraEnv...)
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func TestGoCLIVersionEnvClean(t *testing.T) {
+	bin, rootDir := buildTestLLGo2Binary(t)
+	cacheDir := filepath.Join(t.TempDir(), "cli-cache")
+
+	out, err := runCLI(t, bin, rootDir, rootDir, nil, "version")
+	if err != nil {
+		t.Fatalf("version failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "llgo2 version go1.27") || !strings.Contains(out, runtime.GOOS+"/"+runtime.GOARCH) {
+		t.Fatalf("unexpected version output: %q", out)
+	}
+
+	out, err = runCLI(t, bin, rootDir, rootDir, []string{"LLGO2_CACHE=" + cacheDir}, "env", "-json", "LLGO2_CACHE", "GOOS")
+	if err != nil {
+		t.Fatalf("env -json failed: %v\n%s", err, out)
+	}
+	var envObj map[string]string
+	if err := json.Unmarshal([]byte(out), &envObj); err != nil {
+		t.Fatalf("invalid env -json output: %v\n%s", err, out)
+	}
+	if envObj["LLGO2_CACHE"] != cacheDir || envObj["GOOS"] != runtime.GOOS {
+		t.Fatalf("unexpected env -json: %+v", envObj)
+	}
+
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cacheDir, "dummy"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err = runCLI(t, bin, rootDir, rootDir, []string{"LLGO2_CACHE=" + cacheDir}, "clean", "-cache")
+	if err != nil {
+		t.Fatalf("clean -cache failed: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(cacheDir); !os.IsNotExist(err) {
+		t.Fatalf("expected clean -cache to remove %s", cacheDir)
+	}
+}
+
+func TestGoCLICDirGOFLAGSOverlayInstallVendorBuildmode(t *testing.T) {
+	bin, rootDir := buildTestLLGo2Binary(t)
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+
+	// 1. Test -C <dir>, -overlay, GOFLAGS, and install.
+	modDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/clidemo\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mainSrc := `package main
+func val() int { return 1 }
+func main() { println("cli-res:", val()) }
+`
+	if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte(mainSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	replSrc := `package main
+func val() int { return 77 }
+func main() { println("cli-res:", val()) }
+`
+	replPath := filepath.Join(modDir, "repl_main.go.txt")
+	if err := os.WriteFile(replPath, []byte(replSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	overlayJSON, _ := json.Marshal(map[string]any{
+		"Replace": map[string]string{
+			filepath.Join(modDir, "main.go"): replPath,
+		},
+	})
+	overlayPath := filepath.Join(modDir, "overlay.json")
+	if err := os.WriteFile(overlayPath, overlayJSON, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := runCLI(t, bin, rootDir, rootDir, []string{"LLGO2_CACHE=" + cacheDir, "GOFLAGS=-O=2"}, "run", "-C", modDir, "-overlay="+overlayPath, ".")
+	if err != nil {
+		t.Fatalf("run -C -overlay failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "cli-res: 77") {
+		t.Fatalf("expected overlay replacement output cli-res: 77, got: %q", out)
+	}
+
+	// Install to custom GOBIN.
+	gobin := filepath.Join(t.TempDir(), "bin")
+	out, err = runCLI(t, bin, rootDir, modDir, []string{"LLGO2_CACHE=" + cacheDir, "GOBIN=" + gobin}, "install", ".")
+	if err != nil {
+		t.Fatalf("install failed: %v\n%s", err, out)
+	}
+	installedExe := filepath.Join(gobin, filepath.Base(modDir))
+	if runtime.GOOS == "windows" {
+		installedExe += ".exe"
+	}
+	runOut, err := exec.Command(installedExe).CombinedOutput()
+	if err != nil || !strings.Contains(string(runOut), "cli-res: 1") {
+		t.Fatalf("installed binary run failed: err=%v out=%q", err, string(runOut))
+	}
+
+	// 2. Test -mod=vendor + -buildmode=c-archive.
+	vDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(vDir, "go.mod"), []byte("module example.com/vdemo\n\ngo 1.24\nrequire example.com/dep v1.0.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	depVendor := filepath.Join(vDir, "vendor", "example.com", "dep")
+	if err := os.MkdirAll(depVendor, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(depVendor, "dep.go"), []byte("package dep\nfunc Num() int { return 42 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vDir, "main.go"), []byte("package main\nimport \"example.com/dep\"\nfunc main() { println(dep.Num()) }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	arcOut := filepath.Join(vDir, "libdemo.a")
+	out, err = runCLI(t, bin, rootDir, vDir, []string{"LLGO2_CACHE=" + cacheDir}, "build", "-mod=vendor", "-buildmode=c-archive", "-o", arcOut, ".")
+	if err != nil {
+		t.Fatalf("build -mod=vendor -buildmode=c-archive failed: %v\n%s", err, out)
+	}
+	if st, err := os.Stat(arcOut); err != nil || st.Size() == 0 {
+		t.Fatalf("expected non-empty archive %s, err=%v", arcOut, err)
+	}
+
+	// 3. Test delegated `fmt` and `list`.
+	out, err = runCLI(t, bin, rootDir, modDir, nil, "list", "-f", "{{.ImportPath}}", ".")
+	if err != nil || strings.TrimSpace(out) != "example.com/clidemo" {
+		t.Fatalf("delegated list failed: err=%v out=%q", err, out)
+	}
+	out, err = runCLI(t, bin, rootDir, modDir, nil, "fmt", ".")
+	if err != nil {
+		t.Fatalf("delegated fmt failed: err=%v out=%q", err, out)
+	}
+
+	// 4. Test unsupported -race gives clear diagnostic.
+	raceOut := filepath.Join(modDir, "r.out")
+	if runtime.GOOS == "windows" {
+		raceOut = filepath.Join(modDir, "r.exe")
+	}
+	out, err = runCLI(t, bin, rootDir, modDir, nil, "build", "-race", "-o", raceOut, ".")
+	if err == nil || !strings.Contains(out, "-race is not supported") {
+		t.Fatalf("expected -race unsupported error, got err=%v out=%q", err, out)
+	}
+}

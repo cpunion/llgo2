@@ -128,3 +128,21 @@ func TestEmbedded32Targets(t *testing.T) {
 		t.Fatalf("RISCV32 8B return mismatch: %+v", sigRV.Return)
 	}
 }
+
+func TestCallConvStdcall(t *testing.T) {
+	if CallConvStdcall.String() != "stdcall" {
+		t.Fatalf("CallConvStdcall.String() = %q, want stdcall", CallConvStdcall.String())
+	}
+	if !UsesCABI(CallConvStdcall, PolicyUnifiedCABI) || !UsesCABI(CallConvStdcall, PolicySplitGoFast) {
+		t.Fatalf("CallConvStdcall must always use CABI")
+	}
+	win32, err := target.Resolve("windows", "386", "")
+	if err != nil {
+		t.Fatalf("Resolve windows/386: %v", err)
+	}
+	i32 := Type{Kind: KindInt, Size: 4, Align: 4}
+	sig := ClassifySignature(win32, CallConvStdcall, PolicySplitGoFast, []Type{i32, i32}, []Type{i32})
+	if sig.CallConv != CallConvStdcall || !sig.UsesCABI || sig.Return.Kind != RetDirect {
+		t.Fatalf("unexpected win32 stdcall signature: %+v", sig)
+	}
+}

@@ -24,6 +24,10 @@ func TestParseAndTextRoundTrip(t *testing.T) {
 	if err := parsed.UnmarshalText(text); err != nil || parsed != want {
 		t.Fatalf("UnmarshalText = %v, %v; want %v, nil", parsed, err, want)
 	}
+	appended, err := want.AppendText([]byte("id="))
+	if err != nil || string(appended) != "id="+want.String() {
+		t.Fatalf("AppendText = %q, %v", appended, err)
+	}
 }
 
 func TestNewUUIDs(t *testing.T) {

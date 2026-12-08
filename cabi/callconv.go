@@ -26,6 +26,8 @@ const (
 	CallConvInternal CallConv = 3
 	// CallConvIntrinsic is an LLVM intrinsic or compiler builtin.
 	CallConvIntrinsic CallConv = 4
+	// CallConvStdcall is Windows 32-bit x86 stdcall convention (//llgo:link stdcall.* / //llgo:stdcall).
+	CallConvStdcall CallConv = 5
 )
 
 func (c CallConv) String() string {
@@ -40,6 +42,8 @@ func (c CallConv) String() string {
 		return "internal"
 	case CallConvIntrinsic:
 		return "intrinsic"
+	case CallConvStdcall:
+		return "stdcall"
 	default:
 		return "unknown"
 	}
@@ -62,7 +66,7 @@ const (
 // target's C ABI classifier under policy.
 func UsesCABI(cc CallConv, policy LoweringPolicy) bool {
 	switch cc {
-	case CallConvC:
+	case CallConvC, CallConvStdcall:
 		return true
 	case CallConvIntrinsic:
 		return false

@@ -267,7 +267,7 @@ func runCoro() int32 {
 	}
 
 	wasmRtC := filepath.Join("..", "..", "runtime", "c", "llgo2_wasm_rt.c")
-	ccCmd := exec.Command("clang", "--target=wasm32-unknown-unknown", "-O2", "-ffreestanding", "-c", wasmRtC, "-o", rtObj)
+	ccCmd := exec.Command("clang", "--target=wasm32-unknown-unknown", "-O2", "-ffreestanding", "-mexception-handling", "-mllvm", "-wasm-enable-eh", "-mllvm", "-wasm-use-legacy-eh=false", "-c", wasmRtC, "-o", rtObj)
 	if out, err := ccCmd.CombinedOutput(); err != nil {
 		t.Fatalf("clang wasm32 runtime failed: %v\n%s", err, string(out))
 	}
@@ -452,7 +452,7 @@ func runMaps() int32 {
 			}
 
 			wasmRtC := filepath.Join("..", "..", "runtime", "c", "llgo2_wasm_rt.c")
-			ccArgs := append([]string{"--target=wasm32-unknown-unknown", "-O2", "-ffreestanding"}, prof.cDefines...)
+			ccArgs := append([]string{"--target=wasm32-unknown-unknown", "-O2", "-ffreestanding", "-mexception-handling", "-mllvm", "-wasm-enable-eh", "-mllvm", "-wasm-use-legacy-eh=false"}, prof.cDefines...)
 			ccArgs = append(ccArgs, "-c", wasmRtC, "-o", rtObj)
 			if out, err := exec.Command("clang", ccArgs...).CombinedOutput(); err != nil {
 				t.Fatalf("%s clang wasm32 runtime failed: %v\n%s", prof.name, err, string(out))
@@ -520,5 +520,145 @@ func main() {
 			t.Fatalf("%s: must not emit llvm.coro intrinsics", named)
 		}
 		t.Logf("M6B embedded %s (%s) stackless coro ELF emitted cleanly: %d bytes (-Oz)", named, spec.Triple, len(res.Object))
+	}
+}
+
+func TestM6BWasmtimePanicDeferRecover(t *testing.T) {
+	if _, err := exec.LookPath("wasmtime"); err != nil {
+		t.Skip("wasmtime not installed")
+	}
+	wasmLD := "/opt/homebrew/opt/lld@22/bin/wasm-ld"
+	if _, err := os.Stat(wasmLD); err != nil {
+		wasmLD, err = exec.LookPath("wasm-ld")
+		if err != nil {
+			t.Skip("wasm-ld not installed")
+		}
+	}
+
+	const src = `package main
+
+func mayPanic(trigger bool) {
+	if trigger {
+		panic("wasm-boom")
+	}
+}
+
+func catchOne() (res int32) {
+	res = 1
+	defer func() {
+		if r := recover(); r != nil {
+			res += 10
+		}
+	}()
+	mayPanic(true)
+	res = 999
+	return res
+}
+
+func rethrowAndCatchOuter() (res int32) {
+	res = 0
+	defer func() {
+		if r := recover(); r != nil {
+			res += 100
+		}
+	}()
+	func() {
+		defer func() {
+			res += 20 // runs during unwind, does not recover
+		}()
+		mayPanic(true)
+	}()
+	return res
+}
+
+//export run_recover
+func runRecover() int32 {
+	a := catchOne()              // 1 + 10 = 11
+	b := rethrowAndCatchOuter()  // 20 + 100 = 120
+	return a + b                 // 131
+}
+`
+	wasmSpec, err := target.Resolve("wasip1", "wasm", "wasi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bk, err := llvmbk.New(wasmSpec, backend.OptO2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bk.Close()
+
+	res, err := driver.CompilePackage(driver.CompileRequest{
+		PkgPath:   "main",
+		GoVersion: "go1.26",
+		Target:    wasmSpec,
+		Sources:   []frontend.SourceFile{{Name: "main.go", Src: src}},
+		Backend:   bk,
+		Opts:      backend.Options{OptLevel: backend.OptO2, EmitObject: true},
+	})
+	if err != nil {
+		t.Fatalf("CompilePackage wasm recover failed: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	goObj := filepath.Join(tmpDir, "go.o")
+	rtObj := filepath.Join(tmpDir, "rt.o")
+	wasmBin := filepath.Join(tmpDir, "recover.wasm")
+	if err := os.WriteFile(goObj, res.Object, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wasmRtC := filepath.Join("..", "..", "runtime", "c", "llgo2_wasm_rt.c")
+	ccCmd := exec.Command("clang", "--target=wasm32-unknown-wasip1", "-O2", "-ffreestanding", "-ffunction-sections", "-fdata-sections",
+		"-mexception-handling", "-mllvm", "-wasm-enable-eh", "-mllvm", "-wasm-use-legacy-eh=false", "-DLLGO2_WASM_WIDE_GO=1", "-DLLGO2_WASI=1",
+		"-c", wasmRtC, "-o", rtObj)
+	if out, err := ccCmd.CombinedOutput(); err != nil {
+		t.Fatalf("clang wasm_rt failed: %v\n%s", err, string(out))
+	}
+	ldCmd := exec.Command(wasmLD, "--no-entry", "--gc-sections", "--export=run_recover", goObj, rtObj, "-o", wasmBin)
+	if out, err := ldCmd.CombinedOutput(); err != nil {
+		t.Fatalf("wasm-ld recover failed: %v\n%s", err, string(out))
+	}
+	wtOut, err := exec.Command("wasmtime", "run", "--invoke", "run_recover", wasmBin).CombinedOutput()
+	if err != nil {
+		t.Fatalf("wasmtime run_recover failed: %v\n%s", err, string(wtOut))
+	}
+	got := strings.TrimSpace(string(wtOut))
+	if !strings.HasSuffix(got, "131") {
+		t.Fatalf("wasmtime run_recover = %q, want suffix 131", got)
+	}
+
+	// Verify minimal wasm-println size remains <= 2 KB.
+	printlnDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(printlnDir, "go.mod"), []byte("module example.com/wprint\n\ngo 1.26\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(printlnDir, "main.go"), []byte("package main\nfunc main() { println(\"hi wasm\") }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bkOz, err := llvmbk.New(wasmSpec, backend.OptOz, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bkOz.Close()
+	wPrintOut := filepath.Join(printlnDir, "println.wasm")
+	if _, err := driver.BuildModule(driver.BuildModuleRequest{
+		ModuleDir:  printlnDir,
+		EntryPkg:   ".",
+		OutputPath: wPrintOut,
+		Target:     wasmSpec,
+		Backend:    bkOz,
+		GOROOT:     runtime.GOROOT(),
+		RuntimeC:   filepath.Join("..", "..", "runtime", "c", "llgo2_rt.c"),
+		Opts:       backend.Options{OptLevel: backend.OptOz},
+	}); err != nil {
+		t.Fatalf("BuildModule wasm-println failed: %v", err)
+	}
+	st, err := os.Stat(wPrintOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("Wasm SJLJ recover()=131 PASSED; wasm-println -Oz size = %d bytes", st.Size())
+	if st.Size() > 2048 {
+		t.Fatalf("wasm-println -Oz size regression: %d bytes (> 2048)", st.Size())
 	}
 }

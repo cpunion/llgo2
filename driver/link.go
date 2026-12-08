@@ -503,6 +503,66 @@ func tryDirectDarwinLink(goarch, cacheDir string, objs []string, runtimeObj stri
 	return true, nil
 }
 
+func linkCArchive(objs []string, runtimeObj, outputPath string, exports []string) error {
+	arBin, err := exec.LookPath("ar")
+	if err != nil {
+		if p, perr := findLLDTool("llvm-ar"); perr == nil {
+			arBin = p
+		} else {
+			return fmt.Errorf("driver: ar/llvm-ar not found for -buildmode=c-archive")
+		}
+	}
+	_ = os.Remove(outputPath)
+	args := append([]string{"rcs", outputPath}, objs...)
+	if runtimeObj != "" {
+		args = append(args, runtimeObj)
+	}
+	cmd := exec.Command(arBin, args...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("driver: ar failed: %v\n%s", err, string(out))
+	}
+	if len(exports) > 0 || strings.HasSuffix(outputPath, ".a") {
+		hdrPath := strings.TrimSuffix(outputPath, filepath.Ext(outputPath)) + ".h"
+		var hb strings.Builder
+		hb.WriteString("#ifndef LLGO2_C_ARCHIVE_H\n#define LLGO2_C_ARCHIVE_H\n#include <stdint.h>\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n")
+		for _, sym := range exports {
+			if sym != "" {
+				fmt.Fprintf(&hb, "/* export: %s */\n", sym)
+			}
+		}
+		hb.WriteString("#ifdef __cplusplus\n}\n#endif\n#endif\n")
+		_ = os.WriteFile(hdrPath, []byte(hb.String()), 0o644)
+	}
+	return nil
+}
+
+func linkCShared(spec *target.Spec, objs []string, runtimeObj string, extraLibs []string, outputPath string) error {
+	var args []string
+	if spec != nil && spec.GOOS == "darwin" {
+		args = append(args, "-dynamiclib", "-Wl,-undefined,dynamic_lookup")
+	} else {
+		args = append(args, "-shared")
+	}
+	args = append(args, objs...)
+	if runtimeObj != "" {
+		args = append(args, runtimeObj)
+	}
+	args = append(args, "-lm")
+	for _, f := range extraLibs {
+		// Drop executable stack-size / gc flags incompatible with shared libs on some linkers.
+		if strings.Contains(f, "-stack_size") || f == "-Wl,-dead_strip" {
+			continue
+		}
+		args = append(args, f)
+	}
+	args = append(args, "-o", outputPath)
+	cmd := exec.Command("clang", args...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("driver: shared library link failed: %v\n%s", err, string(out))
+	}
+	return nil
+}
+
 func linkObjects(objs []string, runtimeC string, extraLibs []string, outputPath string) error {
 	args := append([]string(nil), objs...)
 	if runtimeC != "" {

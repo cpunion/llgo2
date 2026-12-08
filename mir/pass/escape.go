@@ -877,12 +877,29 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 			case mir.OpConvert:
 				// Pointer-to-pointer conversions (e.g. *T -> unsafe.Pointer -> *U)
 				// preserve pointer tracking without escaping unless converted to uintptr
-				// or passed to an escaping sink.
+				// or passed to an escaping sink. Copying []byte<->string conversions
+				// never retain the source backing buffer unless marked zero-copy.
 				if uv.Type != 0 && int(uv.Type) < len(types) {
 					dk := types[uv.Type].Kind
 					if dk == hir.TypePointer || dk == hir.TypeUnsafePtr {
 						push(u, false, -1)
 						continue
+					}
+					srcTid := fn.Values[cur.id].Type
+					if srcTid != 0 && int(srcTid) < len(types) {
+						sk := types[srcTid].Kind
+						if dk == hir.TypeString && sk == hir.TypeSlice {
+							if (uv.Flags & mir.FlagStackSlice) != 0 {
+								push(u, false, -1)
+							}
+							continue
+						}
+						if dk == hir.TypeSlice && sk == hir.TypeString {
+							if (uv.Flags & mir.FlagZeroCopyBytes) != 0 {
+								push(u, false, -1)
+							}
+							continue
+						}
 					}
 				}
 				return true
@@ -1249,11 +1266,12 @@ func promoteNonEscapingLoopCellPtrs(
 			continue
 		}
 		slotPtr := mir.ValueID(i)
-		if returned[slotPtr] {
+		if returned[slotPtr] || sv.ArgLen < 1 {
 			continue
 		}
 		var cells []mir.ValueID
 		var loads []mir.ValueID
+		var stores []mir.ValueID
 		initCell := mir.NoValue
 		valid := true
 		for _, u := range uses[slotPtr] {
@@ -1284,6 +1302,7 @@ func promoteNonEscapingLoopCellPtrs(
 					break
 				}
 				cells = append(cells, cell)
+				stores = append(stores, u)
 				if valBlock[cell] == 0 {
 					if initCell != mir.NoValue && initCell != cell {
 						valid = false
@@ -1375,14 +1394,14 @@ func promoteNonEscapingLoopCellPtrs(
 		*promotedBytes += allocSz
 		stats.StackPromoted++
 
+		if dataSub == nil {
+			dataSub = make(map[mir.ValueID]mir.ValueID)
+			memSub = make(map[mir.ValueID]mir.ValueID)
+			deadCells = make(map[mir.ValueID]bool)
+		}
 		for _, c := range cells {
 			if c == initCell {
 				continue
-			}
-			if dataSub == nil {
-				dataSub = make(map[mir.ValueID]mir.ValueID)
-				memSub = make(map[mir.ValueID]mir.ValueID)
-				deadCells = make(map[mir.ValueID]bool)
 			}
 			dataSub[c] = initCell
 			memSub[c] = fn.ValueArgs(c)[0]
@@ -1390,12 +1409,37 @@ func promoteNonEscapingLoopCellPtrs(
 			initialEscapes[c] = false
 			stats.StackPromoted++
 		}
+		// Also eliminate the now-redundant .cellp slotPtr, stores into slotPtr, and
+		// OpLoad(slotPtr) indirections so initCell has zero Spilling/Storing via slotPtr
+		// and downstream stackless promotion sees direct stack reads instead of OpStore(slotPtr, initCell).
+		for _, ld := range loads {
+			dataSub[ld] = initCell
+			deadCells[ld] = true
+		}
+		for _, st := range stores {
+			stArgs := fn.ValueArgs(st)
+			if len(stArgs) > 0 {
+				memSub[st] = stArgs[len(stArgs)-1]
+				deadCells[st] = true
+			}
+		}
+		memSub[slotPtr] = fn.ValueArgs(slotPtr)[0]
+		deadCells[slotPtr] = true
 	}
 
 	if len(deadCells) == 0 {
 		return false
 	}
 
+	resolveData := func(id mir.ValueID) mir.ValueID {
+		for {
+			next, ok := dataSub[id]
+			if !ok {
+				return id
+			}
+			id = next
+		}
+	}
 	resolveMem := func(id mir.ValueID) mir.ValueID {
 		for {
 			next, ok := memSub[id]
@@ -1437,14 +1481,24 @@ func promoteNonEscapingLoopCellPtrs(
 					dataEnd--
 				}
 				for k := 0; k < dataEnd; k++ {
-					if repl, ok := dataSub[args[k]]; ok {
-						args[k] = repl
+					if _, sub := dataSub[args[k]]; sub {
+						args[k] = resolveData(args[k])
 					}
 				}
 			}
 			kept = append(kept, vid)
 		}
 		b.Values = kept
+		if b.Cond != mir.NoValue {
+			if _, sub := dataSub[b.Cond]; sub {
+				b.Cond = resolveData(b.Cond)
+			}
+		}
+		if b.RetVal != mir.NoValue {
+			if _, sub := dataSub[b.RetVal]; sub {
+				b.RetVal = resolveData(b.RetVal)
+			}
+		}
 		if b.TermMem != mir.NoValue {
 			if _, dead := memSub[b.TermMem]; dead {
 				b.TermMem = resolveMem(b.TermMem)
@@ -1530,11 +1584,73 @@ func TrySplitColdPromotedAlloc(fn *mir.Func, aid mir.ValueID, sz int64, unsafeUs
 
 	// Never widen past an OpDeferPush defer.body block (Block 0's true successor)
 	// unless origDomBlk itself was already defer.body.
+	// Also, panic unwinding in MIR transfers control implicitly from defer.body
+	// to Block 0's false successor (defer.unwind) without explicit CFG edges.
+	// If aid (or any derived pointer) has any non-mem data use reachable from
+	// defer.unwind, splitting aid into a sub-block leaves defer.unwind reading
+	// stale uninitialized Block-0 stack memory.
 	origDomBlk := domBlk
 	deferBodyBlk := mir.NoBlock
-	if len(fn.Blocks[0].Values) > 0 && fn.Blocks[0].Term == mir.TermBranch && len(fn.Blocks[0].Succs) >= 2 {
-		if fn.Values[fn.Blocks[0].Values[len(fn.Blocks[0].Values)-1]].Op == mir.OpDeferPush {
-			deferBodyBlk = fn.Blocks[0].Succs[0]
+	deferUnwindBlk := mir.NoBlock
+	if fn.Blocks[0].Term == mir.TermBranch && len(fn.Blocks[0].Succs) >= 2 {
+		for _, vid := range fn.Blocks[0].Values {
+			if fn.Values[vid].Op == mir.OpDeferPush {
+				deferBodyBlk = fn.Blocks[0].Succs[0]
+				deferUnwindBlk = fn.Blocks[0].Succs[1]
+				break
+			}
+		}
+	}
+	var unwindReach []bool
+	if deferUnwindBlk != mir.NoBlock && int(deferUnwindBlk) < nBlks {
+		unwindReach = make([]bool, nBlks)
+		wq := []mir.BlockID{deferUnwindBlk}
+		unwindReach[deferUnwindBlk] = true
+		for len(wq) > 0 {
+			cur := wq[0]
+			wq = wq[1:]
+			for _, s := range fn.Blocks[cur].Succs {
+				if int(s) < nBlks && !unwindReach[s] {
+					unwindReach[s] = true
+					wq = append(wq, s)
+				}
+			}
+		}
+		isAidUse := func(a mir.ValueID) bool {
+			return a != mir.NoValue && (a == aid || (int(a) < len(rootAlloc) && rootAlloc[a] == aid))
+		}
+		for bi := 0; bi < nBlks; bi++ {
+			if !unwindReach[bi] {
+				continue
+			}
+			b := &fn.Blocks[bi]
+			if isAidUse(b.Cond) || isAidUse(b.RetVal) {
+				return false
+			}
+			for _, uid := range b.Values {
+				uv := &fn.Values[uid]
+				args := fn.ValueArgs(uid)
+				if uv.Op == mir.OpPhi {
+					if (uv.Flags & mir.FlagIsMem) != 0 {
+						continue
+					}
+					for _, a := range args {
+						if isAidUse(a) {
+							return false
+						}
+					}
+					continue
+				}
+				nData := len(args)
+				if uv.Op.RequiresMem() && nData > 0 {
+					nData--
+				}
+				for k := 0; k < nData; k++ {
+					if isAidUse(args[k]) {
+						return false
+					}
+				}
+			}
 		}
 	}
 
@@ -1601,6 +1717,213 @@ func TrySplitColdPromotedAlloc(fn *mir.Func, aid mir.ValueID, sz int64, unsafeUs
 			}
 		}
 		return true
+	}
+
+	findEntryMem := func(candBlk mir.BlockID, ds []bool) (int, mir.ValueID, bool) {
+		tb := &fn.Blocks[candBlk]
+		insPos := 0
+		memIn := mir.NoValue
+		for insPos < len(tb.Values) && fn.Values[tb.Values[insPos]].Op == mir.OpPhi {
+			if (fn.Values[tb.Values[insPos]].Flags & mir.FlagIsMem) != 0 {
+				memIn = tb.Values[insPos]
+			}
+			insPos++
+		}
+		if memIn == mir.NoValue {
+			for k := insPos; k < len(tb.Values); k++ {
+				uv := &fn.Values[tb.Values[k]]
+				if uv.Op.RequiresMem() && uv.ArgLen > 0 {
+					m := fn.Args[uv.ArgOff+uint32(uv.ArgLen-1)]
+					if int(m) < len(fn.Values) && (fn.Values[m].Flags&mir.FlagIsMem) != 0 {
+						memIn = m
+						break
+					}
+				}
+			}
+		}
+		if memIn == mir.NoValue && tb.TermMem != mir.NoValue && int(tb.TermMem) < len(fn.Values) &&
+			(fn.Values[tb.TermMem].Flags&mir.FlagIsMem) != 0 {
+			memIn = tb.TermMem
+		}
+		if memIn == mir.NoValue {
+			return 0, mir.NoValue, false
+		}
+		// Ensure memIn is defined strictly before insPos (outside ds, or as a phi in candBlk).
+		memInBlk := fn.Values[memIn].Block
+		if ds[memInBlk] && memInBlk != candBlk {
+			return 0, mir.NoValue, false
+		}
+		return insPos, memIn, true
+	}
+
+	materializeRegion := func(candBlk mir.BlockID, ds []bool, insPos int, memIn mir.ValueID, isLocal bool) (mir.ValueID, mir.ValueID) {
+		// Emit heap clone (`h = OpHeapAlloc`, plus `ld = OpLoad(aid); st = OpStore(h, ld)`
+		// when aid could hold pre-existing writes outside ds) and splice at insPos.
+		h := fn.Emit(candBlk, mir.OpHeapAlloc, av.Type, sz, av.AuxSym, mir.FlagEscapes, av.Line, memIn)
+		entryMem := h
+		insertN := 1
+		if !isLocal {
+			ld := fn.Emit(candBlk, mir.OpLoad, av.Type, 0, "", 0, av.Line, aid, h)
+			st := fn.Emit(candBlk, mir.OpStore, 0, 0, "", 0, av.Line, h, ld, h)
+			entryMem = st
+			insertN = 3
+			tb := &fn.Blocks[candBlk]
+			nAfter := len(tb.Values)
+			copy(tb.Values[insPos+3:nAfter], tb.Values[insPos:nAfter-3])
+			tb.Values[insPos+0] = h
+			tb.Values[insPos+1] = ld
+			tb.Values[insPos+2] = st
+		} else {
+			tb := &fn.Blocks[candBlk]
+			nAfter := len(tb.Values)
+			copy(tb.Values[insPos+1:nAfter], tb.Values[insPos:nAfter-1])
+			tb.Values[insPos] = h
+		}
+
+		// Rewire every reference to `aid` -> `h` (except memory-token args!) and
+		// incoming `memIn` -> `entryMem` inside ds.
+		for bi := 0; bi < nBlks; bi++ {
+			if !ds[bi] {
+				continue
+			}
+			b := &fn.Blocks[bi]
+			if b.Cond == aid {
+				b.Cond = h
+			}
+			if b.RetVal == aid {
+				b.RetVal = h
+			}
+			if b.TermMem == memIn {
+				b.TermMem = entryMem
+			}
+			startK := 0
+			if mir.BlockID(bi) == candBlk {
+				startK = insPos + insertN
+			}
+			for k := startK; k < len(b.Values); k++ {
+				uid := b.Values[k]
+				uv := &fn.Values[uid]
+				memPos := -1
+				if uv.Op.RequiresMem() && uv.ArgLen > 0 {
+					memPos = int(uv.ArgLen) - 1
+				}
+				isMemPhi := uv.Op == mir.OpPhi && (uv.Flags&mir.FlagIsMem) != 0
+				for j := 0; j < int(uv.ArgLen); j++ {
+					ai := int(uv.ArgOff) + j
+					a := fn.Args[ai]
+					if j == memPos || isMemPhi {
+						if a == memIn {
+							fn.Args[ai] = entryMem
+						}
+					} else if a == aid {
+						fn.Args[ai] = h
+					}
+				}
+			}
+		}
+		return h, entryMem
+	}
+
+	isClosedSet := func(ds []bool) bool {
+		for bi := 0; bi < nBlks; bi++ {
+			if !ds[bi] {
+				continue
+			}
+			for _, s := range fn.Blocks[bi].Succs {
+				if int(s) >= nBlks || !ds[s] {
+					return false
+				}
+			}
+		}
+		return true
+	}
+
+	// If bad uses span >= 2 disjoint cold branches that each form a self-contained
+	// closed exit region (e.g. `switch { case xd.IsList(): ...; case xd.IsMap(): ... }`
+	// in google.golang.org/protobuf (*extensionMap).Has), materialize independent
+	// heap clones inside each cold branch instead of hoisting to their switch header.
+	if len(unsafeUseBlks) > 1 {
+		uniqBlks := make([]mir.BlockID, 0, len(unsafeUseBlks))
+		seenU := make(map[mir.BlockID]bool, len(unsafeUseBlks))
+		allValid := true
+		for _, ub := range unsafeUseBlks {
+			if ub == 0 || int(ub) >= nBlks {
+				allValid = false
+				break
+			}
+			if !seenU[ub] {
+				seenU[ub] = true
+				uniqBlks = append(uniqBlks, ub)
+			}
+		}
+		if allValid && len(uniqBlks) >= 2 {
+			strictDom := func(a, b mir.BlockID) bool {
+				cur := b
+				for steps := 0; cur != 0 && cur != mir.NoBlock && steps <= nBlks; steps++ {
+					cur = idom[cur]
+					if cur == a {
+						return true
+					}
+				}
+				return false
+			}
+			var roots []mir.BlockID
+			for _, b := range uniqBlks {
+				dominated := false
+				for _, other := range uniqBlks {
+					if other != b && strictDom(other, b) {
+						dominated = true
+						break
+					}
+				}
+				if !dominated {
+					roots = append(roots, b)
+				}
+			}
+			if len(roots) >= 2 {
+				type splitPlan struct {
+					blk    mir.BlockID
+					ds     []bool
+					insPos int
+					memIn  mir.ValueID
+				}
+				plans := make([]splitPlan, 0, len(roots))
+				seenDom := make([]bool, nBlks)
+				allOK := true
+				for _, r := range roots {
+					if r == deferBodyBlk {
+						allOK = false
+						break
+					}
+					ds := buildDomSet(r)
+					for bi := 0; bi < nBlks; bi++ {
+						if ds[bi] {
+							if seenDom[bi] || (unwindReach != nil && unwindReach[bi]) {
+								allOK = false
+								break
+							}
+							seenDom[bi] = true
+						}
+					}
+					if !allOK || !isClosedSet(ds) || !checkEntryAndDerived(r, ds) {
+						allOK = false
+						break
+					}
+					insPos, memIn, ok := findEntryMem(r, ds)
+					if !ok {
+						allOK = false
+						break
+					}
+					plans = append(plans, splitPlan{blk: r, ds: ds, insPos: insPos, memIn: memIn})
+				}
+				if allOK {
+					for _, pl := range plans {
+						materializeRegion(pl.blk, pl.ds, pl.insPos, pl.memIn, false)
+					}
+					return true
+				}
+			}
+		}
 	}
 
 	// Inspect all reachable uses of aid / derived pointers outside ds to distinguish:
@@ -1750,105 +2073,11 @@ func TrySplitColdPromotedAlloc(fn *mir.Func, aid mir.ValueID, sz int64, unsafeUs
 		return false
 	}
 
-	// Find entry insertion point and live incoming memory token in domBlk.
-	tb := &fn.Blocks[domBlk]
-	insPos := 0
-	memIn := mir.NoValue
-	for insPos < len(tb.Values) && fn.Values[tb.Values[insPos]].Op == mir.OpPhi {
-		if (fn.Values[tb.Values[insPos]].Flags & mir.FlagIsMem) != 0 {
-			memIn = tb.Values[insPos]
-		}
-		insPos++
-	}
-	if memIn == mir.NoValue {
-		for k := insPos; k < len(tb.Values); k++ {
-			uv := &fn.Values[tb.Values[k]]
-			if uv.Op.RequiresMem() && uv.ArgLen > 0 {
-				m := fn.Args[uv.ArgOff+uint32(uv.ArgLen-1)]
-				if int(m) < len(fn.Values) && (fn.Values[m].Flags&mir.FlagIsMem) != 0 {
-					memIn = m
-					break
-				}
-			}
-		}
-	}
-	if memIn == mir.NoValue && tb.TermMem != mir.NoValue && int(tb.TermMem) < len(fn.Values) &&
-		(fn.Values[tb.TermMem].Flags&mir.FlagIsMem) != 0 {
-		memIn = tb.TermMem
-	}
-	if memIn == mir.NoValue {
+	insPos, memIn, ok := findEntryMem(domBlk, domSet)
+	if !ok {
 		return false
 	}
-	// Ensure memIn is defined strictly before insPos (outside domSet, or as a phi in domBlk).
-	memInBlk := fn.Values[memIn].Block
-	if domSet[memInBlk] && memInBlk != domBlk {
-		return false
-	}
-
-	// Emit heap clone (`h = OpHeapAlloc`, plus `ld = OpLoad(aid); st = OpStore(h, ld)`
-	// when aid could hold pre-existing writes outside domSet) and splice at insPos.
-	h := fn.Emit(domBlk, mir.OpHeapAlloc, av.Type, sz, av.AuxSym, mir.FlagEscapes, av.Line, memIn)
-	entryMem := h
-	insertN := 1
-	if splitMode != splitLocal {
-		ld := fn.Emit(domBlk, mir.OpLoad, av.Type, 0, "", 0, av.Line, aid, h)
-		st := fn.Emit(domBlk, mir.OpStore, 0, 0, "", 0, av.Line, h, ld, h)
-		entryMem = st
-		insertN = 3
-		tb = &fn.Blocks[domBlk]
-		nAfter := len(tb.Values)
-		copy(tb.Values[insPos+3:nAfter], tb.Values[insPos:nAfter-3])
-		tb.Values[insPos+0] = h
-		tb.Values[insPos+1] = ld
-		tb.Values[insPos+2] = st
-	} else {
-		tb = &fn.Blocks[domBlk]
-		nAfter := len(tb.Values)
-		copy(tb.Values[insPos+1:nAfter], tb.Values[insPos:nAfter-1])
-		tb.Values[insPos] = h
-	}
-
-	// Rewire every reference to `aid` -> `h` (except memory-token args!) and
-	// incoming `memIn` -> `entryMem` inside domSet.
-	for bi := 0; bi < nBlks; bi++ {
-		if !domSet[bi] {
-			continue
-		}
-		b := &fn.Blocks[bi]
-		if b.Cond == aid {
-			b.Cond = h
-		}
-		if b.RetVal == aid {
-			b.RetVal = h
-		}
-		if b.TermMem == memIn {
-			b.TermMem = entryMem
-		}
-		startK := 0
-		if mir.BlockID(bi) == domBlk {
-			startK = insPos + insertN
-		}
-		for k := startK; k < len(b.Values); k++ {
-			uid := b.Values[k]
-			uv := &fn.Values[uid]
-			memPos := -1
-			if uv.Op.RequiresMem() && uv.ArgLen > 0 {
-				memPos = int(uv.ArgLen) - 1
-			}
-			isMemPhi := uv.Op == mir.OpPhi && (uv.Flags&mir.FlagIsMem) != 0
-			for j := 0; j < int(uv.ArgLen); j++ {
-				ai := int(uv.ArgOff) + j
-				a := fn.Args[ai]
-				if j == memPos || isMemPhi {
-					if a == memIn {
-						fn.Args[ai] = entryMem
-					}
-				} else if a == aid {
-					fn.Args[ai] = h
-				}
-			}
-		}
-	}
+	h, entryMem := materializeRegion(domBlk, domSet, insPos, memIn, splitMode == splitLocal)
 
 	// For splitLocal with outgoing edges, update any outgoing OpPhi(FlagIsMem)
 	// taking memIn from a block in domSet to entryMem.
@@ -2098,7 +2327,10 @@ func sinkColdHeapAllocs(fn *mir.Func, inLoopBlock []bool) {
 				break
 			}
 		}
-		if domBlk == 0 || domBlk == mir.NoBlock || int(domBlk) >= len(inLoopBlock) || inLoopBlock[domBlk] {
+		for domBlk != 0 && domBlk != mir.NoBlock && int(domBlk) < len(inLoopBlock) && inLoopBlock[domBlk] {
+			domBlk = idom[domBlk]
+		}
+		if domBlk == 0 || domBlk == mir.NoBlock {
 			kept0 = append(kept0, vid)
 			continue
 		}

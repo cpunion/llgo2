@@ -19,6 +19,7 @@ type ExternalMaySuspend struct {
 	// unknown cross-package Go calls, interface invokes, and closure calls
 	// conservatively assume they may suspend (still zero-alloc try_sync fast path).
 	WholeProgram   bool
+	OptSize        bool            // Optimize for binary size (-Os/-Oz): skip speed-oriented code-duplicating coro splits
 	Funcs          map[string]bool // symbol -> maySuspend
 	IfaceMethods   map[string]bool // CanonicalMethodSigKey -> maySuspend
 	ClosureSigs    map[string]bool // CanonicalFuncSigKey -> maySuspend
@@ -401,6 +402,32 @@ func isVoidType(pkg *hir.Package, tid hir.TypeID) bool {
 	return k == hir.TypeVoid || k == hir.TypeInvalid
 }
 
+// isSkipLowerSym reports symbols that must remain plain non-coro functions
+// because they are low-level runtime machinery or leaf C suspend wrappers.
+func isSkipLowerSym(sym string) bool {
+	if strings.HasPrefix(sym, "runtime.rt") ||
+		strings.HasPrefix(sym, "internal/runtime/atomic.") ||
+		strings.HasPrefix(sym, "internal/bytealg.") ||
+		strings.HasPrefix(sym, "internal/cpu.") {
+		return true
+	}
+	switch sym {
+	case "runtime.Gosched", "time.Sleep", "runtime.timeSleep",
+		"runtime.poll_runtime_pollWait", "internal/poll.runtime_pollWait",
+		"internal/sync.runtime_SemacquireMutex",
+		"sync.runtime_Semacquire", "sync.runtime_SemacquireMutex",
+		"sync.runtime_SemacquireRWMutex", "sync.runtime_SemacquireRWMutexR",
+		"sync.runtime_SemacquireWaitGroup",
+		"sync.runtime_notifyListWait",
+		"internal/synctest.Wait", "testing/synctest.Wait",
+		"runtime.goexit", "runtime.Goexit":
+		// Leaf wrappers simply call the C leaf primitive which sets tls->susp_frame
+		// directly and returns; their caller sees tls->susp_frame != nil immediately!
+		return true
+	}
+	return false
+}
+
 // LowerNativeStacklessUnit lowers a compilation unit into llgo2's 1A production
 // pure M:N stackless coroutine representation:
 //   - Plain non-MaySuspend functions remain 100% untouched native code.
@@ -437,32 +464,6 @@ func LowerNativeStacklessUnit(
 				maySuspend[s] = true
 			}
 		}
-	}
-
-	// Never coroutine-lower low-level runtime helpers that are themselves the
-	// non-suspending machinery or C-callable trampolines.
-	isSkipLowerSym := func(sym string) bool {
-		if strings.HasPrefix(sym, "runtime.rt") ||
-			strings.HasPrefix(sym, "internal/runtime/atomic.") ||
-			strings.HasPrefix(sym, "internal/bytealg.") ||
-			strings.HasPrefix(sym, "internal/cpu.") {
-			return true
-		}
-		switch sym {
-		case "runtime.Gosched", "time.Sleep", "runtime.timeSleep",
-			"runtime.poll_runtime_pollWait", "internal/poll.runtime_pollWait",
-			"internal/sync.runtime_SemacquireMutex",
-			"sync.runtime_Semacquire", "sync.runtime_SemacquireMutex",
-			"sync.runtime_SemacquireRWMutex", "sync.runtime_SemacquireRWMutexR",
-			"sync.runtime_SemacquireWaitGroup",
-			"sync.runtime_notifyListWait",
-			"internal/synctest.Wait", "testing/synctest.Wait",
-			"runtime.goexit", "runtime.Goexit":
-			// Leaf wrappers simply call the C leaf primitive which sets tls->susp_frame
-			// directly and returns; their caller sees tls->susp_frame != nil immediately!
-			return true
-		}
-		return false
 	}
 
 	// Precompute known constant-closure slots per function so open-coded `defer mu.Unlock()`
@@ -828,6 +829,7 @@ func LowerNativeStacklessUnit(
 			continue
 		}
 		if isTailSuspendPassthrough(fn, pkg, sites, resultTypeBySym[fn.Name], isSkipLowerSym) {
+			promoteUnsafeAllocasForStackless(fn, pkg, sites, ptrSize)
 			delete(sitesByFunc, fn.Name)
 		}
 	}
@@ -892,7 +894,8 @@ func LowerNativeStacklessUnit(
 		rType := resultTypeBySym[fn.Name]
 		hasEnv := hasClosureEnv[fn.Name]
 
-		nc, err := lowerSingleBodyNativeCoro(fn, pkg, sites, pTypes, rType, hasEnv, ptrSize, directCoroSet, sitesByFunc, res.CalledExtCoros)
+		optSize := ext != nil && ext.OptSize
+		nc, err := lowerSingleBodyNativeCoro(fn, pkg, sites, pTypes, rType, hasEnv, ptrSize, optSize, directCoroSet, sitesByFunc, res.CalledExtCoros)
 		if err != nil {
 			return nil, err
 		}
@@ -1020,7 +1023,7 @@ func isTailSuspendPassthrough(fn *mir.Func, pkg *hir.Package, sites []mir.ValueI
 		sv := &fn.Values[vid]
 		switch sv.Op {
 		case mir.OpCall:
-			if sv.AuxSym == "" || strings.HasPrefix(sv.AuxSym, "__llgo2_") || isSkipLowerSym(sv.AuxSym) {
+			if sv.AuxSym == "" || strings.HasPrefix(sv.AuxSym, "__llgo2_") || (isSkipLowerSym != nil && isSkipLowerSym(sv.AuxSym)) {
 				return false
 			}
 		case mir.OpIfaceInvoke, mir.OpCallClosure:
@@ -1109,6 +1112,14 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 					rootAlloc[i] = rootAlloc[args[0]]
 					changed = true
 				}
+			case mir.OpCall:
+				if v.AuxSym == "internal/abi.NoEscape" || v.AuxSym == "runtime.noescape" {
+					args := fn.ValueArgs(mir.ValueID(i))
+					if len(args) >= 1 && int(args[0]) < nVals && rootAlloc[args[0]] != mir.NoValue {
+						rootAlloc[i] = rootAlloc[args[0]]
+						changed = true
+					}
+				}
 			case mir.OpPhi:
 				if (v.Flags & mir.FlagIsMem) != 0 {
 					continue
@@ -1129,10 +1140,85 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 	for _, vid := range liveAcross {
 		liveSet[vid] = true
 	}
-	liveAllocSet := computeLiveAllocsAcrossSuspends(fn, sites, liveAcross, nil)
+	unwindBlks := computeUnwindBlocks(fn)
+	liveAllocSet := computeLiveAllocsAcrossSuspends(fn, sites, liveAcross, unwindBlks)
 	siteSet := make(map[mir.ValueID]bool, len(sites))
 	for _, s := range sites {
 		siteSet[s] = true
+	}
+
+	nBlks := len(fn.Blocks)
+	hasUnwindSuspend := false
+	preds := make([][]mir.BlockID, nBlks)
+	for bi := range fn.Blocks {
+		for _, succ := range fn.Blocks[bi].Succs {
+			if int(succ) < nBlks {
+				preds[succ] = append(preds[succ], mir.BlockID(bi))
+			}
+		}
+	}
+	blockCanReachSite := make([]bool, nBlks)
+	lastSitePosInBlock := make([]int, nBlks)
+	for i := range lastSitePosInBlock {
+		lastSitePosInBlock[i] = -1
+	}
+	valPosInBlock := make([]int, nVals)
+	for bi := range fn.Blocks {
+		for pos, vid := range fn.Blocks[bi].Values {
+			if int(vid) < nVals {
+				valPosInBlock[vid] = pos
+			}
+		}
+	}
+	var siteQ []mir.BlockID
+	for _, s := range sites {
+		if int(s) >= nVals {
+			continue
+		}
+		sb := fn.Values[s].Block
+		if int(sb) < nBlks {
+			if unwindBlks[sb] {
+				hasUnwindSuspend = true
+			}
+			if valPosInBlock[s] > lastSitePosInBlock[sb] {
+				lastSitePosInBlock[sb] = valPosInBlock[s]
+			}
+			if !blockCanReachSite[sb] {
+				blockCanReachSite[sb] = true
+				siteQ = append(siteQ, sb)
+			}
+		}
+	}
+	for head := 0; head < len(siteQ); head++ {
+		cur := siteQ[head]
+		for _, p := range preds[cur] {
+			if !blockCanReachSite[p] {
+				blockCanReachSite[p] = true
+				siteQ = append(siteQ, p)
+			}
+		}
+	}
+	blockCanReachSiteAfter := make([]bool, nBlks)
+	for bi := range fn.Blocks {
+		for _, succ := range fn.Blocks[bi].Succs {
+			if int(succ) < nBlks && blockCanReachSite[succ] {
+				blockCanReachSiteAfter[bi] = true
+				break
+			}
+		}
+	}
+	canReachSuspendAfter := func(uid mir.ValueID) bool {
+		if hasUnwindSuspend || int(uid) >= nVals {
+			return true
+		}
+		b := fn.Values[uid].Block
+		if int(b) >= nBlks {
+			return true
+		}
+		if blockCanReachSiteAfter[b] {
+			return true
+		}
+		return lastSitePosInBlock[b] > valPosInBlock[uid]
 	}
 
 	// Build lightweight data-use index to recognize short-lived HIR multi-assign
@@ -1155,9 +1241,46 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 			}
 		}
 	}
-	isSafeNonSuspendingCallUse := func(uid mir.ValueID, uv *mir.Value) bool {
+	isSafeNonSuspendingCallUse := func(ra, uid mir.ValueID, uv *mir.Value) bool {
 		if siteSet[uid] {
 			return false
+		}
+		if uv.Op == mir.OpCall || uv.Op == mir.OpForeignCall {
+			switch uv.AuxSym {
+			case "runtime.mapaccess1", "runtime.mapaccess2",
+				"runtime.mapaccess1_fast32", "runtime.mapaccess2_fast32",
+				"runtime.mapaccess1_fast64", "runtime.mapaccess2_fast64",
+				"runtime.mapaccess1_faststr", "runtime.mapaccess2_faststr",
+				"__llgo2_str_eq", "__llgo2_str_concat", "__llgo2_str_cmp", "__llgo2_rtype_eq",
+				"runtime.memequal", "runtime.strequal":
+				return true
+			}
+		}
+		isKnownNoSelfPtrHelper := func(op mir.Op, sym string) bool {
+			if op != mir.OpCall && op != mir.OpForeignCall {
+				return false
+			}
+			switch sym {
+			case "reflect.(*abiSeq).stepsForValue",
+				"reflect.storeRcvr",
+				"reflect.intToReg", "reflect.intFromReg",
+				"reflect.floatToReg", "reflect.floatFromReg",
+				"reflect.call", "runtime.reflectcall",
+				"internal/abi.(*RegArgs).Dump",
+				"reflect.typedmemmove", "reflect.typedmemclr",
+				"reflect.typedmemclrpartial", "reflect.memmove":
+				return true
+			}
+			return false
+		}
+		// If &ra (where ra is pointer-containing and live across a suspend site)
+		// is passed to a mutating call BEFORE a reachable suspend site, that call
+		// can initialize self-pointers inside ra which break on suspend/resume.
+		// Known pure/non-self-ptr stdlib helpers never install self-pointers.
+		if int(ra) < nVals && liveAllocSet[ra] && canReachSuspendAfter(uid) && !isKnownNoSelfPtrHelper(uv.Op, uv.AuxSym) {
+			if _, _, raHasPtr := typeLayoutInfo(pkg, fn.Values[ra].Type, ptrSize); raHasPtr {
+				return false
+			}
 		}
 		if !liveSet[uid] {
 			return true
@@ -1168,16 +1291,11 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 		}
 		if uv.Op == mir.OpCall || uv.Op == mir.OpForeignCall {
 			switch uv.AuxSym {
-			case "runtime.mapaccess1", "runtime.mapaccess2",
-				"runtime.mapaccess1_fast32", "runtime.mapaccess2_fast32",
-				"runtime.mapaccess1_fast64", "runtime.mapaccess2_fast64",
-				"runtime.mapaccess1_faststr", "runtime.mapaccess2_faststr",
-				"runtime.mapassign", "runtime.mapassign_fast32",
+			case "runtime.mapassign", "runtime.mapassign_fast32",
 				"runtime.mapassign_fast64", "runtime.mapassign_faststr",
 				"runtime.mapdelete", "runtime.mapdelete_fast32",
 				"runtime.mapdelete_fast64", "runtime.mapdelete_faststr",
-				"runtime.llgo2MapIterNext",
-				"__llgo2_str_eq", "__llgo2_str_concat", "__llgo2_rtype_eq":
+				"runtime.llgo2MapIterNext":
 				return true
 			}
 		}
@@ -1231,7 +1349,7 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 					}
 					return false
 				case mir.OpCall, mir.OpIfaceInvoke, mir.OpCallClosure, mir.OpForeignCall:
-					if !isSafeNonSuspendingCallUse(uid, uv) {
+					if !isSafeNonSuspendingCallUse(mir.NoValue, uid, uv) {
 						return false
 					}
 				default:
@@ -1282,7 +1400,13 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 						return false
 					}
 				case mir.OpCall, mir.OpIfaceInvoke, mir.OpCallClosure, mir.OpForeignCall:
-					if !isSafeNonSuspendingCallUse(uid, uv) {
+					if uv.Op == mir.OpCall && (uv.AuxSym == "internal/abi.NoEscape" || uv.AuxSym == "runtime.noescape") && k == 0 {
+						if liveSet[uid] || !checkAddrUses(uid, visiting, visitedVal) {
+							return false
+						}
+						continue
+					}
+					if !isSafeNonSuspendingCallUse(rootAlloc[addr], uid, uv) {
 						return false
 					}
 				default:
@@ -1384,11 +1508,14 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 			case mir.OpMapGet, mir.OpMapSet, mir.OpMapDelete, mir.OpMapLen, mir.OpCopy, mir.OpClear:
 				continue
 			case mir.OpCall, mir.OpIfaceInvoke, mir.OpCallClosure, mir.OpForeignCall:
+				if v.Op == mir.OpCall && (v.AuxSym == "internal/abi.NoEscape" || v.AuxSym == "runtime.noescape") && k == 0 {
+					continue
+				}
 				// Passing &local to a suspend site is unsafe; passing &local to a
 				// non-suspending call is safe if its result does not survive a suspend,
 				// OR its return type cannot carry a pointer, OR it is a known non-aliasing
 				// runtime map/string/rtti lookup (never returns &key).
-				if isSafeNonSuspendingCallUse(vid, v) {
+				if isSafeNonSuspendingCallUse(ra, vid, v) {
 					continue
 				}
 			}
@@ -1497,7 +1624,7 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 								if !tainted[dst] {
 									tainted[dst] = true
 									changed = true
-									if liveSet[dst] {
+									if liveAllocSet[dst] {
 										crosses = true
 									}
 								}
@@ -1542,7 +1669,7 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 			if !crosses {
 				for aid := range fn.Values {
 					if tainted[aid] && fn.Values[aid].Op == mir.OpAlloc {
-						if liveSet[mir.ValueID(aid)] {
+						if liveAllocSet[mir.ValueID(aid)] {
 							crosses = true
 							break
 						}
@@ -1765,6 +1892,38 @@ func computeLiveAllocsAcrossSuspends(
 	return live
 }
 
+// computeUnwindBlocks identifies blocks reachable from defer.unwind so any OpAlloc
+// read or surviving across panic unwind can be tracked accurately.
+func computeUnwindBlocks(fn *mir.Func) map[mir.BlockID]bool {
+	unwindBlks := make(map[mir.BlockID]bool)
+	if len(fn.Blocks) == 0 {
+		return unwindBlks
+	}
+	hasDeferPush := false
+	for _, vid := range fn.Blocks[0].Values {
+		if fn.Values[vid].Op == mir.OpDeferPush {
+			hasDeferPush = true
+			break
+		}
+	}
+	if hasDeferPush && fn.Blocks[0].Term == mir.TermBranch && len(fn.Blocks[0].Succs) >= 2 {
+		uw := fn.Blocks[0].Succs[1]
+		unwindBlks[uw] = true
+		q := []mir.BlockID{uw}
+		for len(q) > 0 {
+			cur := q[len(q)-1]
+			q = q[:len(q)-1]
+			for _, s := range fn.Blocks[cur].Succs {
+				if !unwindBlks[s] {
+					unwindBlks[s] = true
+					q = append(q, s)
+				}
+			}
+		}
+	}
+	return unwindBlks
+}
+
 func buildNativeFrameLayout(
 	fn *mir.Func,
 	pkg *hir.Package,
@@ -1799,31 +1958,7 @@ func buildNativeFrameLayout(
 
 	// Identify blocks reachable from defer.unwind so any OpAlloc read during
 	// panic unwind is marked in DeferAllocSet (restored before child->resume_fn!).
-	hasDeferPush := false
-	unwindBlks := make(map[mir.BlockID]bool)
-	if len(fn.Blocks) > 0 {
-		for _, vid := range fn.Blocks[0].Values {
-			if fn.Values[vid].Op == mir.OpDeferPush {
-				hasDeferPush = true
-				break
-			}
-		}
-		if hasDeferPush && fn.Blocks[0].Term == mir.TermBranch && len(fn.Blocks[0].Succs) >= 2 {
-			uw := fn.Blocks[0].Succs[1]
-			unwindBlks[uw] = true
-			q := []mir.BlockID{uw}
-			for len(q) > 0 {
-				cur := q[len(q)-1]
-				q = q[:len(q)-1]
-				for _, s := range fn.Blocks[cur].Succs {
-					if !unwindBlks[s] {
-						unwindBlks[s] = true
-						q = append(q, s)
-					}
-				}
-			}
-		}
-	}
+	unwindBlks := computeUnwindBlocks(fn)
 	if len(unwindBlks) > 0 {
 		fl.DeferAllocSet[mir.NoValue] = true // sentinel: function has OpDeferPush
 	}
@@ -2114,6 +2249,7 @@ func lowerSingleBodyNativeCoro(
 	resultType hir.TypeID,
 	hasEnv bool,
 	ptrSize int64,
+	optSize bool,
 	directCoroSet map[string]bool,
 	unitCoroSites map[string][]mir.ValueID,
 	calledExtCoros map[string]bool,
@@ -2152,7 +2288,9 @@ func lowerSingleBodyNativeCoro(
 	// Split fast-path F$coro (omitResume=true) from cold resume state-machine F$rescoro
 	// (MinSize+Cold) when suspend sites lie inside a loop so hot loop CFGs stay 100%
 	// reducible (enabling LLVM LICM, LoopRotate, and clean RAGreedy allocation).
-	splitLoop := hasSuspendInLoop(orig, sites)
+	// Capping loop-split $rescoro at <= 20 suspend sites keeps tight interpreter/I/O
+	// loops reducible while avoiding cold code bloat on huge multi-site state machines.
+	splitLoop := !optSize && hasSuspendInLoop(orig, sites) && len(sites) <= 20
 	resumeBodyName := ""
 	resumeTarget := bodyName
 	if splitLoop {
@@ -3130,6 +3268,165 @@ func lowerSingleBodyNativeCoro(
 		ResumeBodyFunc: rbf,
 		ResumeFunc:     rf,
 	}, nil
+}
+
+// LowerCrossPkgCoroBridge materializes an available_externally F$coro(tls, frame, args...) -> R
+// fast-path body for a tiny cross-package tail-suspend passthrough (e.g. sync.(*Mutex).Lock)
+// without mutating pkg.Types (caller passes rawPtrTid in unit.Types space or candidate pkg).
+func LowerCrossPkgCoroBridge(
+	orig *mir.Func,
+	pkg *hir.Package,
+	paramTypes []hir.TypeID,
+	resultType hir.TypeID,
+	rawPtrTid hir.TypeID,
+	ext *ExternalMaySuspend,
+) (*mir.Func, bool) {
+	if orig == nil || len(orig.Blocks) == 0 || len(orig.Blocks) > 16 || len(orig.Values) > 96 {
+		return nil, false
+	}
+	if ext == nil || !ext.WholeProgram {
+		return nil, false
+	}
+	// Reject loops (keep bridge strictly acyclic and tiny for inline profitability).
+	for bi := range orig.Blocks {
+		for _, succ := range orig.Blocks[bi].Succs {
+			if int(succ) <= bi {
+				return nil, false
+			}
+		}
+	}
+	var sites []mir.ValueID
+	for i := range orig.Values {
+		v := &orig.Values[i]
+		switch v.Op {
+		case mir.OpDeferPush, mir.OpDeferRun, mir.OpRecover, mir.OpGoSpawn,
+			mir.OpChanSend, mir.OpChanRecv, mir.OpChanSelect, mir.OpPreemptCheck,
+			mir.OpCoroSuspend, mir.OpIfaceInvoke, mir.OpCallClosure:
+			return nil, false
+		case mir.OpCall:
+			if v.AuxSym != "" && v.AuxSym != orig.Name {
+				isLeaf := IsLeafSuspendSym(v.AuxSym)
+				isExtMS := ext.Funcs[v.AuxSym]
+				if (isLeaf || isExtMS) && !ext.DirectCoroSyms[v.AuxSym] {
+					return nil, false
+				}
+				if (isLeaf || isExtMS) && !IsNeverSuspendSym(v.AuxSym) {
+					sites = append(sites, mir.ValueID(i))
+				}
+			}
+		case mir.OpForeignCall:
+			if IsLeafSuspendSym(v.AuxSym) {
+				return nil, false
+			}
+		}
+	}
+	if len(sites) > 0 && !isTailSuspendPassthrough(orig, pkg, sites, resultType, isSkipLowerSym) {
+		return nil, false
+	}
+
+	bodyName := orig.Name + "$coro"
+	bf := mir.NewFunc(bodyName, orig.Target)
+	bf.Line = orig.Line
+	bf.NoInline = orig.NoInline
+	bf.TargetFeatures = orig.TargetFeatures
+	bf.IsCoro = true
+	for bi := 1; bi < len(orig.Blocks); bi++ {
+		bf.NewBlock(orig.Blocks[bi].Label)
+	}
+	tlsP := bf.Emit(0, mir.OpParam, rawPtrTid, 0, ".tls", 0, orig.Line)
+	_ = bf.Emit(0, mir.OpParam, rawPtrTid, 1, ".frame", 0, orig.Line)
+	pMap := make(map[int]mir.ValueID, len(paramTypes))
+	for pi, pt := range paramTypes {
+		pMap[pi] = bf.Emit(0, mir.OpParam, pt, int64(pi+2), fmt.Sprintf("p%d", pi), 0, orig.Line)
+	}
+	vMap := make([]mir.ValueID, len(orig.Values))
+	for i := range vMap {
+		vMap[i] = mir.NoValue
+	}
+	type pendingPhi struct {
+		origID mir.ValueID
+		newID  mir.ValueID
+	}
+	var phis []pendingPhi
+	for bi := range orig.Blocks {
+		blk := mir.BlockID(bi)
+		ob := &orig.Blocks[bi]
+		for _, vid := range ob.Values {
+			v := &orig.Values[vid]
+			switch v.Op {
+			case mir.OpInitMem:
+				vMap[vid] = 0
+			case mir.OpParam:
+				pid, ok := pMap[int(v.AuxInt)]
+				if !ok {
+					return nil, false
+				}
+				vMap[vid] = pid
+			case mir.OpPhi:
+				oargs := orig.ValueArgs(vid)
+				placeholder := make([]mir.ValueID, len(oargs))
+				nv := bf.Emit(blk, mir.OpPhi, v.Type, v.AuxInt, v.AuxSym, v.Flags, v.Line, placeholder...)
+				vMap[vid] = nv
+				phis = append(phis, pendingPhi{origID: vid, newID: nv})
+			default:
+				oargs := orig.ValueArgs(vid)
+				if v.Op == mir.OpCall && v.AuxSym != "" && v.AuxSym != orig.Name && ext.DirectCoroSyms[v.AuxSym] {
+					nd := len(oargs)
+					var memArg mir.ValueID
+					if v.Op.RequiresMem() && nd > 0 {
+						nd--
+						memArg = vMap[oargs[nd]]
+					}
+					cArgs := make([]mir.ValueID, 0, 2+nd+1)
+					cArgs = append(cArgs, tlsP, bf.Emit(blk, mir.OpConstNil, rawPtrTid, 0, "", 0, 0))
+					for k := 0; k < nd; k++ {
+						cArgs = append(cArgs, vMap[oargs[k]])
+					}
+					if v.Op.RequiresMem() {
+						cArgs = append(cArgs, memArg)
+					}
+					vMap[vid] = bf.Emit(blk, mir.OpCall, v.Type, v.AuxInt, v.AuxSym+"$coro", v.Flags, v.Line, cArgs...)
+				} else {
+					nargs := make([]mir.ValueID, len(oargs))
+					for k, a := range oargs {
+						nargs[k] = vMap[a]
+					}
+					vMap[vid] = bf.Emit(blk, v.Op, v.Type, v.AuxInt, v.AuxSym, v.Flags, v.Line, nargs...)
+				}
+			}
+		}
+		switch ob.Term {
+		case mir.TermJump:
+			bf.SetJump(blk, ob.Succs[0])
+		case mir.TermBranch:
+			bf.SetBranch(blk, vMap[ob.Cond], ob.Succs[0], ob.Succs[1])
+		case mir.TermReturn:
+			rv := mir.NoValue
+			if ob.RetVal != mir.NoValue {
+				rv = vMap[ob.RetVal]
+			}
+			rm := mir.NoValue
+			if ob.TermMem != mir.NoValue {
+				rm = vMap[ob.TermMem]
+			}
+			bf.SetReturn(blk, rv, rm)
+		case mir.TermUnreachable:
+			bf.Blocks[blk].Term = mir.TermUnreachable
+		default:
+			return nil, false
+		}
+	}
+	for _, pp := range phis {
+		oargs := orig.ValueArgs(pp.origID)
+		pv := &bf.Values[pp.newID]
+		for k, a := range oargs {
+			bf.Args[pv.ArgOff+uint32(k)] = vMap[a]
+		}
+	}
+	if err := mir.Verify(bf); err != nil {
+		return nil, false
+	}
+	return bf, true
 }
 
 // buildCoroBridge synthesizes a tiny tail-call F$coro(tls, frame, args...) -> R

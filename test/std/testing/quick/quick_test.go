@@ -16,26 +16,51 @@ func (evenInt) Generate(r *rand.Rand, _ int) reflect.Value {
 var _ quick.Generator = evenInt(0)
 
 func TestCheckSymbolsAndConfig(t *testing.T) {
-	_ = quick.Check
-	_ = quick.CheckEqual
-
-	cfg := quick.Config{
+	cfg := &quick.Config{
 		MaxCount:      20,
 		MaxCountScale: 1.0,
 		Rand:          rand.New(rand.NewSource(1)),
+	}
+	if err := quick.Check(func(x int32) bool {
+		return int64(x)+1 > int64(x)
+	}, cfg); err != nil {
+		t.Fatalf("quick.Check unexpected failure: %v", err)
+	}
+	failErr := quick.Check(func(x int) bool {
+		return x != 0 && x*0 != 0
+	}, cfg)
+	if ce, ok := failErr.(*quick.CheckError); !ok || ce.Error() == "" || len(ce.In) == 0 {
+		t.Fatalf("expected *quick.CheckError, got %T (%v)", failErr, failErr)
+	}
+
+	if err := quick.CheckEqual(
+		func(a, b int16) int32 { return int32(a) + int32(b) },
+		func(a, b int16) int32 { return int32(b) + int32(a) },
+		cfg,
+	); err != nil {
+		t.Fatalf("quick.CheckEqual unexpected failure: %v", err)
+	}
+	eqFailErr := quick.CheckEqual(
+		func(a int16) int32 { return int32(a) },
+		func(a int16) int32 { return int32(a) + 1 },
+		cfg,
+	)
+	if ce, ok := eqFailErr.(*quick.CheckEqualError); !ok || ce.Error() == "" || len(ce.Out1) == 0 || len(ce.Out2) == 0 {
+		t.Fatalf("expected *quick.CheckEqualError, got %T (%v)", eqFailErr, eqFailErr)
+	}
+
+	cfgVals := quick.Config{
+		MaxCount:      5,
+		MaxCountScale: 1.0,
+		Rand:          rand.New(rand.NewSource(2)),
 		Values: func(args []reflect.Value, _ *rand.Rand) {
 			for i := range args {
-				args[i] = reflect.Zero(args[i].Type())
+				args[i] = reflect.ValueOf(0)
 			}
 		},
 	}
-	if cfg.MaxCount == 0 || cfg.MaxCountScale == 0 || cfg.Rand == nil || cfg.Values == nil {
-		t.Fatalf("unexpected zero config fields")
-	}
-
-	ce := &quick.CheckError{Count: 1, In: []any{1}}
-	if ce.Error() == "" {
-		t.Fatalf("CheckError.Error returned empty string")
+	if err := quick.Check(func(x int) bool { return x == 0 }, &cfgVals); err != nil {
+		t.Fatalf("quick.Check with Values failed: %v", err)
 	}
 }
 

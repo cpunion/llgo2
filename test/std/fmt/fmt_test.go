@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"testing"
 )
@@ -479,5 +480,36 @@ func TestEdgeCases(t *testing.T) {
 	s = fmt.Sprint(0, false, "")
 	if s != "0 false" {
 		t.Errorf("Zero values got %q", s)
+	}
+}
+
+func TestStdinScanFunctions(t *testing.T) {
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	origStdin := os.Stdin
+	os.Stdin = pr
+	defer func() {
+		os.Stdin = origStdin
+		_ = pr.Close()
+	}()
+
+	go func() {
+		_, _ = pw.WriteString("42\nk=7\nhello\n")
+		_ = pw.Close()
+	}()
+
+	var a int
+	if n, err := fmt.Scan(&a); err != nil || n != 1 || a != 42 {
+		t.Fatalf("fmt.Scan = (n=%d, a=%d, err=%v), want (1, 42, nil)", n, a, err)
+	}
+	var b int
+	if n, err := fmt.Scanf("k=%d\n", &b); err != nil || n != 1 || b != 7 {
+		t.Fatalf("fmt.Scanf = (n=%d, b=%d, err=%v), want (1, 7, nil)", n, b, err)
+	}
+	var c string
+	if n, err := fmt.Scanln(&c); err != nil || n != 1 || c != "hello" {
+		t.Fatalf("fmt.Scanln = (n=%d, c=%q, err=%v), want (1, \"hello\", nil)", n, c, err)
 	}
 }

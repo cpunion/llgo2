@@ -23,6 +23,14 @@ const (
 	BuiltinNoEscape    BuiltinOp = 10
 	BuiltinUnreachable BuiltinOp = 11
 	BuiltinSkip        BuiltinOp = 12
+	BuiltinPyStr       BuiltinOp = 13
+	BuiltinPyList      BuiltinOp = 14
+	BuiltinPyTuple     BuiltinOp = 15
+	BuiltinAdvance     BuiltinOp = 16
+	BuiltinIndex       BuiltinOp = 17
+	BuiltinAllocCStr   BuiltinOp = 18
+	BuiltinString      BuiltinOp = 19
+	BuiltinStringData  BuiltinOp = 20
 )
 
 var llgoBuiltins = map[string]BuiltinOp{
@@ -38,6 +46,14 @@ var llgoBuiltins = map[string]BuiltinOp{
 	"noescape":    BuiltinNoEscape,
 	"unreachable": BuiltinUnreachable,
 	"skip":        BuiltinSkip,
+	"pystr":       BuiltinPyStr,
+	"pyList":      BuiltinPyList,
+	"pyTuple":     BuiltinPyTuple,
+	"advance":     BuiltinAdvance,
+	"index":       BuiltinIndex,
+	"allocCStr":   BuiltinAllocCStr,
+	"string":      BuiltinString,
+	"stringData":  BuiltinStringData,
 }
 
 // LookupLLGoBuiltin looks up an llgo.<name> compiler instruction by the suffix

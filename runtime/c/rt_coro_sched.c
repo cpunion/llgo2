@@ -1307,6 +1307,7 @@ static void* gmp_worker_entry(void* arg) {
 
 LLGO2_RT_DEF bool llgo2_goready_nowake(llgo2_coro* g) {
     if (!g) return false;
+    llgo2_prof_coro_wake(g);
     synctest_coro_unmark_durable(g);
     if (__builtin_expect(__atomic_load_n(&g->park_on_m, __ATOMIC_ACQUIRE) != 0u, 0)) {
         // Guard 1: goroutine is parked synchronously on an M (no_suspend_depth > 0);

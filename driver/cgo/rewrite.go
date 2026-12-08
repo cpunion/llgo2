@@ -116,19 +116,14 @@ func buildDirectCWrapper(cgoSym, cName string, isErrno bool, body []string) (Dir
 	inStruct := false
 	structDepth := 0
 
-	for _, line := range body {
-		t := strings.TrimSpace(line)
+	for i := 0; i < len(body); i++ {
+		t := strings.TrimSpace(body[i])
 		if !inStruct {
 			if t == "struct {" {
 				inStruct = true
 				structDepth = 1
 			}
 			continue
-		}
-		if strings.Contains(t, "{") {
-			structDepth++
-			// Nested anonymous struct in cgo frame — fall back conservatively.
-			return DirectCgoFunc{}, "", false
 		}
 		if strings.HasPrefix(t, "}") {
 			structDepth--
@@ -137,10 +132,20 @@ func buildDirectCWrapper(cgoSym, cName string, isErrno bool, body []string) (Dir
 			}
 			continue
 		}
-		if !strings.HasSuffix(t, ";") {
+		// Handle multi-line inline struct/union field declarations (e.g. `struct { int a; } r;`)
+		// by flattening lines up to the closing brace & semicolon instead of bailing immediately.
+		declLine := t
+		subDepth := strings.Count(t, "{") - strings.Count(t, "}")
+		for subDepth > 0 && i+1 < len(body) {
+			i++
+			next := strings.TrimSpace(body[i])
+			declLine += " " + next
+			subDepth += strings.Count(next, "{") - strings.Count(next, "}")
+		}
+		if subDepth != 0 || !strings.HasSuffix(declLine, ";") {
 			return DirectCgoFunc{}, "", false
 		}
-		decl := strings.TrimSpace(strings.TrimSuffix(t, ";"))
+		decl := strings.TrimSpace(strings.TrimSuffix(declLine, ";"))
 		if strings.HasPrefix(decl, "char __pad") || strings.Contains(decl, ":") {
 			// Skip padding fields; bail on bitfields.
 			if strings.Contains(decl, ":") {
@@ -158,6 +163,7 @@ func buildDirectCWrapper(cgoSym, cName string, isErrno bool, body []string) (Dir
 	}
 
 	// Extract call statements between `_cgo_tsan_acquire();` and `_cgo_tsan_release();`.
+	// If _cgo_tsan_acquire is absent (e.g. simple void/0-arg stubs), scan the top-level body.
 	acqIdx, relIdx := -1, -1
 	for idx, line := range body {
 		t := strings.TrimSpace(line)
@@ -169,16 +175,33 @@ func buildDirectCWrapper(cgoSym, cName string, isErrno bool, body []string) (Dir
 		}
 	}
 	if acqIdx < 0 || relIdx <= acqIdx+1 {
-		return DirectCgoFunc{}, "", false
+		// Fall back to direct call statements after any `_cgo_a` struct block.
+		startScan := 0
+		for idx, line := range body {
+			if strings.Contains(line, "_cgo_a = _cgo_v;") {
+				startScan = idx + 1
+				break
+			}
+		}
+		acqIdx = startScan - 1
+		relIdx = len(body)
 	}
 
 	var callLines []string
 	for idx := acqIdx + 1; idx < relIdx; idx++ {
 		t := strings.TrimSpace(body[idx])
-		if t == "" || t == "errno = 0;" || t == "_cgo_errno = errno;" {
+		if t == "" || t == "errno = 0;" || t == "_cgo_errno = errno;" ||
+			t == "_cgo_tsan_acquire();" || t == "_cgo_tsan_release();" {
+			continue
+		}
+		if strings.HasPrefix(t, "int _cgo_errno") || strings.HasPrefix(t, "void *_cgo_v") ||
+			strings.HasPrefix(t, "__typeof__(") || t == "struct {" || strings.HasSuffix(t, "_cgo_a = v;") {
 			continue
 		}
 		rewritten := strings.ReplaceAll(t, "_cgo_a->p", "p")
+		if strings.Contains(rewritten, "_cgo_a->r") && retDecl != "" {
+			rewritten = strings.ReplaceAll(rewritten, "_cgo_a->r", "_cgo_r")
+		}
 		if strings.Contains(rewritten, "_cgo_a") {
 			return DirectCgoFunc{}, "", false
 		}

@@ -330,6 +330,7 @@ static bool llgo2_is_panic_helper_pc(uintptr_t raw_pc) {
     // Every Go function (including the panicking call site) is in pclntab;
     // C runtime panic/signal helpers (__llgo2_panic*, llgo2_sigsegv_*) are not.
     if (__llgo2_pcln_contains_pc(raw_pc)) return false;
+    if (__llgo2_pcln_has_entries()) return true;
     char nbuf[128];
     uintptr_t ent = 0;
     int64_t nl = __llgo2_dladdr_name(raw_pc - 1u, nbuf, (int64_t)sizeof(nbuf), &ent);
@@ -371,8 +372,19 @@ static void llgo2_capture_panic_snap(llgo2_eh_exception* ex) {
         }
     }
     int64_t skip = 0;
-    while (skip < n && skip < 16 && llgo2_is_panic_helper_pc(pcs[skip])) {
-        skip++;
+    if (ex->is_fault && __llgo2_sigpanic_trampoline_pc != 0) {
+        uintptr_t tramp = __llgo2_sigpanic_trampoline_pc;
+        for (int64_t i = 0; i < n && i < 12; i++) {
+            if (pcs[i] >= tramp && pcs[i] < tramp + 64u) {
+                skip = i + 1;
+                break;
+            }
+        }
+    }
+    if (skip == 0) {
+        while (skip < n && skip < 16 && llgo2_is_panic_helper_pc(pcs[skip])) {
+            skip++;
+        }
     }
     int64_t keep = n - skip;
     if (keep > 0) {
@@ -1079,6 +1091,16 @@ static const char* rtype_pkg_path(const llgo2_rtype* rt, size_t* out_len) {
     return NULL;
 }
 
+void __attribute__((weak)) LLGO2_VIS_DEFAULT __llgo2_go_panic_type_assert(const char* ptr, int64_t len) {
+    (void)ptr;
+    (void)len;
+}
+
+static void panic_throw_type_assert_error(const char* msg) {
+    __llgo2_go_panic_type_assert(msg, (int64_t)strlen(msg));
+    panic_throw_c_runtime_error(msg);
+}
+
 LLGO2_COLD_SIZE
 void __llgo2_panic_type_assert(const char* iface_name, const void* actual_rt_raw, const char* target_name,
                                const char** req_names, const int64_t* req_lens, int64_t num_req,
@@ -1089,7 +1111,7 @@ void __llgo2_panic_type_assert(const char* iface_name, const void* actual_rt_raw
     char buf[512];
     if (!rt) {
         snprintf(buf, sizeof(buf), "interface conversion: %s is nil, not %s", iname, tname);
-        panic_throw_c_runtime_error(buf);
+        panic_throw_type_assert_error(buf);
     }
     const llgo2_rtype_meta* meta = rtype_get_meta(rt);
     int64_t aname_len = 0;
@@ -1138,7 +1160,7 @@ void __llgo2_panic_type_assert(const char* iface_name, const void* actual_rt_raw
             }
         }
         snprintf(buf, sizeof(buf), "interface conversion: %s is not %s: missing method %s", aname, tname, mshort);
-        panic_throw_c_runtime_error(buf);
+        panic_throw_type_assert_error(buf);
     }
     if (strcmp(aname, tname) == 0) {
         size_t aplen = 0, tplen = 0;
@@ -1149,10 +1171,10 @@ void __llgo2_panic_type_assert(const char* iface_name, const void* actual_rt_raw
             ? "types from different packages"
             : "types from different scopes";
         snprintf(buf, sizeof(buf), "interface conversion: %s is %s, not %s (%s)", iname, aname, tname, why);
-        panic_throw_c_runtime_error(buf);
+        panic_throw_type_assert_error(buf);
     }
     snprintf(buf, sizeof(buf), "interface conversion: %s is %s, not %s", iname, aname, tname);
-    panic_throw_c_runtime_error(buf);
+    panic_throw_type_assert_error(buf);
 }
 
 #if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH

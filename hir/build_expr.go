@@ -466,10 +466,35 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 						}
 					}
 				} else if se, ok := x.Fun.(*syntax.SelectorExpr); ok {
+					var fn *types2.Func
 					if sel := fb.b.cp.Info.Selections[se]; sel != nil {
-						if fn, ok := sel.Obj().(*types2.Func); ok {
-							if fid, ok := fb.b.funcMap[fn]; ok && (fb.b.pkg.Funcs[fid].Flags&FlagUintptrEscapes) != 0 {
+						fn, _ = sel.Obj().(*types2.Func)
+					} else if obj, ok := fb.b.cp.Info.Uses[se.Sel].(*types2.Func); ok {
+						fn = obj
+					}
+					if fn != nil {
+						if fid, ok := fb.b.funcMap[fn]; ok {
+							if (fb.b.pkg.Funcs[fid].Flags & FlagVariadicC) != 0 {
+								isCVariadic = true
+							}
+							if (fb.b.pkg.Funcs[fid].Flags & FlagUintptrEscapes) != 0 {
 								isUintptrEscapes = true
+							}
+						} else if fn.Pkg() != nil && fb.b.deps != nil {
+							if dp := fb.b.deps[fn.Pkg().Path()]; dp != nil {
+								targetSym := FuncSymbol(fn)
+								for fi := range dp.Funcs {
+									fs := &dp.Funcs[fi]
+									if dp.Str(fs.Sym) == targetSym || dp.Str(fs.Name) == fn.Name() {
+										if (fs.Flags & FlagVariadicC) != 0 {
+											isCVariadic = true
+										}
+										if (fs.Flags & FlagUintptrEscapes) != 0 {
+											isUintptrEscapes = true
+										}
+										break
+									}
+								}
 							}
 						}
 					}
@@ -813,7 +838,7 @@ func (fb *funcBuilder) makeLocalFuncCall(fid FuncID, tid TypeID, args []Expr, li
 	if fsum.LinkNamespace == directive.LinkLLVM {
 		return Expr{Kind: ExprBuiltin, Type: tid, FuncRef: fid, Builtin: directive.BuiltinNone, Args: args, Line: line}
 	}
-	if fsum.LinkNamespace == directive.LinkC || fsum.LinkNamespace == directive.LinkStdcall || fsum.LinkNamespace == directive.LinkWasmImport {
+	if fsum.LinkNamespace == directive.LinkC || fsum.LinkNamespace == directive.LinkStdcall || fsum.LinkNamespace == directive.LinkPy || fsum.LinkNamespace == directive.LinkWasmImport {
 		return Expr{Kind: ExprForeignCall, Type: tid, FuncRef: fid, Args: args, Line: line}
 	}
 	return Expr{Kind: ExprCall, Type: tid, FuncRef: fid, Args: args, Line: line}

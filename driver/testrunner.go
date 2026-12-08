@@ -27,6 +27,11 @@ type TestModuleRequest struct {
 	Args            []string
 	CompileOnly     bool
 	OutputPath      string
+	Overlay         map[string]string
+	ModFile         string
+	ModMode         string
+	ForceRebuild    bool
+	VerbosePkgs     bool
 	StringOverrides map[string]string
 	FieldTrackSym   string
 }
@@ -171,11 +176,9 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 		}
 	}
 
-	sort.Strings(intTests)
-	sort.Strings(extTests)
-	sort.Strings(intBenches)
-	sort.Strings(extBenches)
-
+	// Preserve sorted-filename + declaration discovery order (matching `go test`),
+	// so tests that mutate package-level state (e.g. google/uuid TestRandPool)
+	// execute in the exact order Go's test runner uses.
 	allTestNames := make([]string, 0, len(intTests)+len(extTests))
 	allTestNames = append(allTestNames, intTests...)
 	allTestNames = append(allTestNames, extTests...)
@@ -323,14 +326,19 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 	opts := req.Opts
 	opts.EmitObject = true
 	_, err = BuildModule(BuildModuleRequest{
-		ModuleDir:  workDir,
-		EntryPkg:   ".",
-		GOROOT:     req.GOROOT,
-		Target:     req.Target,
-		Backend:    req.Backend,
-		Opts:       opts,
-		CacheDir:   req.CacheDir,
-		ExtraPkgs:  extraPkgs,
+		ModuleDir:       workDir,
+		EntryPkg:        ".",
+		GOROOT:          req.GOROOT,
+		Target:          req.Target,
+		Backend:         req.Backend,
+		Opts:            opts,
+		CacheDir:        req.CacheDir,
+		Overlay:         req.Overlay,
+		ExtraPkgs:       extraPkgs,
+		ModFile:         req.ModFile,
+		ModMode:         req.ModMode,
+		ForceRebuild:    req.ForceRebuild,
+		VerbosePkgs:     req.VerbosePkgs,
 		RuntimeC:        req.RuntimeC,
 		ExtraLibs:       req.ExtraLibs,
 		OutputPath:      binPath,
@@ -404,6 +412,30 @@ func resolveTestPackageIdentity(absPkgDir, goroot string) (impPath string, isStd
 			break
 		}
 		cur = parent
+	}
+	if modCache := resolveGoModCache(); modCache != "" {
+		if rel, err := filepath.Rel(modCache, absPkgDir); err == nil && !strings.HasPrefix(rel, "..") && rel != "." {
+			segs := strings.Split(filepath.ToSlash(rel), "/")
+			for i, seg := range segs {
+				if modSeg, verSeg, ok := strings.Cut(seg, "@"); ok && modSeg != "" {
+					modParts := append(append([]string{}, segs[:i]...), modSeg)
+					modPath := unescapeModCachePath(strings.Join(modParts, "/"))
+					modVer := unescapeModCachePath(verSeg)
+					modRoot := filepath.Join(modCache, filepath.FromSlash(strings.Join(segs[:i+1], "/")))
+					pPath := modPath
+					if i+1 < len(segs) {
+						pPath = modPath + "/" + strings.Join(segs[i+1:], "/")
+					}
+					return pPath, false, &ModuleInfo{
+						Module:    modPath,
+						GoVersion: "go1.27",
+						RootDir:   modRoot,
+						Replaces:  map[string]string{},
+						Requires:  map[string]string{modPath: modVer},
+					}
+				}
+			}
+		}
 	}
 	return "llgo2test/pkg", false, &ModuleInfo{
 		Module:    "llgo2test",

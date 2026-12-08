@@ -583,6 +583,9 @@ void emit_type_assert(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm
             llvm::BasicBlock* entryBB = builder.GetInsertBlock();
             builder.CreateCondBr(nonNull, chk0BB, joinBB);
 
+            llvm::MDBuilder mdb(sess->ctx);
+            auto* hotWeights = mdb.createBranchWeights(2000, 1);
+
             builder.SetInsertPoint(chk0BB);
             llvm::Value* rtypePtr = srcIsEmpty ? vtPtr : builder.CreateLoad(
                 ptrTy, builder.CreateInBoundsGEP(ptrTy, vtPtr, llvm::ConstantInt::get(ul.wordIntTy(), 1)));
@@ -597,7 +600,7 @@ void emit_type_assert(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm
             auto* rt1 = builder.CreateLoad(ptrTy, rt1Ptr);
             rt1->setAtomic(llvm::AtomicOrdering::Acquire);
             rt1->setAlignment(llvm::Align(ul.ptr_size));
-            builder.CreateCondBr(builder.CreateICmpEQ(rt1, rtypePtr), hitBB, slowBB);
+            builder.CreateCondBr(builder.CreateICmpEQ(rt1, rtypePtr), hitBB, slowBB, hotWeights);
 
             builder.SetInsertPoint(hitBB);
             auto* vtSlotIdx = builder.CreatePHI(ul.wordIntTy(), 2);

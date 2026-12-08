@@ -86,23 +86,135 @@ func TestPublicAPISymbols(t *testing.T) {
 		t.Fatalf("ServerError.Error() = %q, want %q", se.Error(), "boom")
 	}
 
-	// Function and method references for exported API surface coverage.
-	_ = rpc.Accept
-	_ = rpc.HandleHTTP
-	_ = rpc.Register
-	_ = rpc.RegisterName
-	_ = rpc.ServeCodec
-	_ = rpc.ServeConn
-	_ = rpc.ServeRequest
-	_ = rpc.Dial
-	_ = rpc.DialHTTP
-	_ = rpc.DialHTTPPath
-	_ = rpc.NewClient
-	_ = rpc.NewClientWithCodec
+	// Keep package-level convenience registrations exercised alongside isolated servers.
+	if err := rpc.RegisterName("ArithPkg", new(Arith)); err != nil {
+		t.Fatalf("rpc.RegisterName: %v", err)
+	}
+	if err := rpc.Register(new(Arith)); err != nil {
+		t.Fatalf("rpc.Register: %v", err)
+	}
+	rpc.HandleHTTP()
+
+	codecReq := newOneShotCodec("Arith.Add", &Args{A: 3, B: 4})
+	if err := rpc.ServeRequest(codecReq); err != nil {
+		t.Fatalf("rpc.ServeRequest: %v", err)
+	}
+	if codecReq.reply != 7 {
+		t.Fatalf("rpc.ServeRequest reply = %d, want 7", codecReq.reply)
+	}
+
+	codecLoop := newOneShotCodec("Arith.Add", &Args{A: 5, B: 6})
+	rpc.ServeCodec(codecLoop)
+	if codecLoop.reply != 11 {
+		t.Fatalf("rpc.ServeCodec reply = %d, want 11", codecLoop.reply)
+	}
+
+	sconn, cconn := net.Pipe()
+	go rpc.ServeConn(sconn)
+	cliConn := rpc.NewClient(cconn)
+	var replyConn int
+	if err := cliConn.Call("Arith.Add", &Args{A: 10, B: 15}, &replyConn); err != nil {
+		t.Fatalf("Call via rpc.ServeConn: %v", err)
+	}
+	if replyConn != 25 {
+		t.Fatalf("rpc.ServeConn reply = %d, want 25", replyConn)
+	}
+	_ = cliConn.Close()
+	_ = cconn.Close()
+	_ = sconn.Close()
+
+	sacpt, cacpt := net.Pipe()
+	acceptDone := make(chan struct{})
+	go func() {
+		rpc.Accept(&oneConnListener{conn: sacpt})
+		close(acceptDone)
+	}()
+	cliAcpt := rpc.NewClient(cacpt)
+	var replyAcpt int
+	if err := cliAcpt.Call("Arith.Add", &Args{A: 8, B: 9}, &replyAcpt); err != nil {
+		t.Fatalf("Call via rpc.Accept: %v", err)
+	}
+	if replyAcpt != 17 {
+		t.Fatalf("rpc.Accept reply = %d, want 17", replyAcpt)
+	}
+	_ = cliAcpt.Close()
+	_ = cacpt.Close()
+	_ = sacpt.Close()
+	<-acceptDone
 
 	var _ rpc.ClientCodec
 	var _ rpc.ServerCodec
 }
+
+func TestDialHTTPAndNewClientWithCodec(t *testing.T) {
+	srv := rpc.NewServer()
+	if err := srv.RegisterName("Arith", new(Arith)); err != nil {
+		t.Fatalf("RegisterName: %v", err)
+	}
+
+	// Raw TCP loopback via rpc.Dial.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer ln.Close()
+	go srv.Accept(ln)
+
+	client, err := rpc.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("rpc.Dial: %v", err)
+	}
+	var reply int
+	if err := client.Call("Arith.Add", &Args{A: 10, B: 20}, &reply); err != nil || reply != 30 {
+		t.Fatalf("Dial Call = %d, %v", reply, err)
+	}
+	_ = client.Close()
+
+	// HTTP loopback via rpc.DialHTTP and rpc.DialHTTPPath.
+	customPath := "/_custom_rpc_path_" + strings.ReplaceAll(t.Name(), "/", "_")
+	mux := http.NewServeMux()
+	mux.Handle(rpc.DefaultRPCPath, srv)
+	mux.Handle(customPath, srv)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	addr := strings.TrimPrefix(ts.URL, "http://")
+
+	hc, err := rpc.DialHTTP("tcp", addr)
+	if err != nil {
+		t.Fatalf("rpc.DialHTTP: %v", err)
+	}
+	reply = 0
+	if err := hc.Call("Arith.Add", &Args{A: 7, B: 8}, &reply); err != nil || reply != 15 {
+		t.Fatalf("DialHTTP Call = %d, %v", reply, err)
+	}
+	_ = hc.Close()
+
+	hcPath, err := rpc.DialHTTPPath("tcp", addr, customPath)
+	if err != nil {
+		t.Fatalf("rpc.DialHTTPPath: %v", err)
+	}
+	reply = 0
+	if err := hcPath.Call("Arith.Add", &Args{A: 9, B: 11}, &reply); err != nil || reply != 20 {
+		t.Fatalf("DialHTTPPath Call = %d, %v", reply, err)
+	}
+	_ = hcPath.Close()
+
+	// Custom ClientCodec path via NewClientWithCodec.
+	sconn, cconn := net.Pipe()
+	defer sconn.Close()
+	defer cconn.Close()
+	cc := rpc.NewClientWithCodec(&stubClientCodec{closeFn: cconn.Close})
+	_ = cc.Close()
+}
+
+type stubClientCodec struct {
+	closeFn func() error
+}
+
+func (s *stubClientCodec) WriteRequest(*rpc.Request, any) error   { return io.EOF }
+func (s *stubClientCodec) ReadResponseHeader(*rpc.Response) error { return io.EOF }
+func (s *stubClientCodec) ReadResponseBody(any) error             { return nil }
+func (s *stubClientCodec) Close() error                           { return s.closeFn() }
 
 func TestServerServeRequestAndServeCodec(t *testing.T) {
 	srv := rpc.NewServer()

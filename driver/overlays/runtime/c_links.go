@@ -404,6 +404,27 @@ func rtPprofSetLabel(p unsafe.Pointer)
 //go:linkname rtPprofGetLabel C.__llgo2_pprof_get_label
 func rtPprofGetLabel() unsafe.Pointer
 
+//go:linkname rtPprofGoroutines C.__llgo2_pprof_goroutines
+func rtPprofGoroutines(outPCs *uintptr, outDepths *int64, outLabels *unsafe.Pointer, maxG, maxFrames int64) int64
+
+//go:linkname rtPprofReadThreadCreate C.__llgo2_pprof_read_thread_create
+func rtPprofReadThreadCreate(outPCs *uintptr, outDepths *int64, maxRecs, maxFrames int64) int64
+
+//go:linkname rtPprofSetBlockRate C.__llgo2_pprof_set_block_rate
+func rtPprofSetBlockRate(rate int64)
+
+//go:linkname rtPprofReadBlock C.__llgo2_pprof_read_block
+func rtPprofReadBlock(outCounts, outCycles *int64, outPCs *uintptr, outDepths *int64, maxRecs, maxFrames int64) int64
+
+//go:linkname rtPprofSetMutexFraction C.__llgo2_pprof_set_mutex_fraction
+func rtPprofSetMutexFraction(rate int32) int32
+
+//go:linkname rtPprofReadMutex C.__llgo2_pprof_read_mutex
+func rtPprofReadMutex(outCounts, outCycles *int64, outPCs *uintptr, outDepths *int64, maxRecs, maxFrames int64) int64
+
+//go:linkname rtSetCgoTraceback C.__llgo2_set_cgo_traceback
+func rtSetCgoTraceback(version int32, traceback, context, symbolizer unsafe.Pointer)
+
 //go:linkname rtDlopen C.__llgo2_dlopen
 func rtDlopen(path *byte, pathLen int64, errBuf *byte, errCap int64, outErrLen *int64) unsafe.Pointer
 

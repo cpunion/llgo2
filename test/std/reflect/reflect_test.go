@@ -204,12 +204,32 @@ func TestSliceAndStringHeader(t *testing.T) {
 	strh.Len = 0
 }
 
-// Test Foo (if exists - may be internal/test-only)
-func TestFoo(t *testing.T) {
-	// Foo may not exist in all Go versions
-	// Just ensure this test compiles
-	defer func() {
-		recover() // In case Foo doesn't exist
-	}()
-	// Intentionally empty - Foo doesn't exist in standard reflect
+// Test Foo and Go 1.23 Seq/Seq2 iterators
+func TestValueSeqAndSeq2(t *testing.T) {
+	// On a slice, Value.Seq yields the index sequence 0, 1, 2.
+	idxSum := 0
+	for idx := range reflect.ValueOf([]int{10, 20, 30}).Seq() {
+		idxSum += int(idx.Int())
+	}
+	if idxSum != 3 {
+		t.Fatalf("Value.Seq slice index sum = %d, want 3", idxSum)
+	}
+
+	valSum := 0
+	idxCheckSum := 0
+	for k, v := range reflect.ValueOf([]int{10, 20, 30}).Seq2() {
+		idxCheckSum += int(k.Int())
+		valSum += int(v.Int())
+	}
+	if idxCheckSum != 3 || valSum != 60 {
+		t.Fatalf("Value.Seq2 slice sums = (%d, %d), want (3, 60)", idxCheckSum, valSum)
+	}
+
+	intSum := 0
+	for v := range reflect.ValueOf(4).Seq() {
+		intSum += int(v.Int())
+	}
+	if intSum != 6 {
+		t.Fatalf("Value.Seq(4) sum = %d, want 6", intSum)
+	}
 }

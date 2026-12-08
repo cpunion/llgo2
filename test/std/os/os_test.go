@@ -1777,3 +1777,38 @@ func TestDirEntryAndFileInfo(t *testing.T) {
 func TestExit(t *testing.T) {
 	_ = os.Exit
 }
+
+func TestFileDeadlines(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	if err := r.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	var buf [8]byte
+	_, err = r.Read(buf[:])
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("Read past deadline err = %v, want os.ErrDeadlineExceeded", err)
+	}
+
+	if err := r.SetDeadline(time.Time{}); err != nil {
+		t.Fatalf("SetDeadline reset: %v", err)
+	}
+	if err := w.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatalf("SetWriteDeadline: %v", err)
+	}
+	if _, err := w.Write([]byte("ping")); err != nil {
+		t.Fatalf("Write before deadline: %v", err)
+	}
+	if err := w.SetWriteDeadline(time.Time{}); err != nil {
+		t.Fatalf("SetWriteDeadline reset: %v", err)
+	}
+	n, err := r.Read(buf[:])
+	if err != nil || string(buf[:n]) != "ping" {
+		t.Fatalf("Read after deadline clear = (%q, %v), want \"ping\"", buf[:n], err)
+	}
+}

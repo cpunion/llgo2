@@ -1304,13 +1304,52 @@ void __llgo2_panic_slice_bounds(int64_t lo, int64_t hi, int64_t maxc, int64_t li
 }
 void __llgo2_panic_makeslice(int64_t len, int64_t cap) { (void)len; (void)cap; __builtin_trap(); }
 void __llgo2_panic_slice_to_array(int64_t slen, int64_t alen) { (void)slen; (void)alen; __builtin_trap(); }
-void __llgo2_rtype_set_methods_batch(const void* const* pairs, const uint16_t* counts, int64_t n) {
-    (void)pairs; (void)counts; (void)n;
+typedef struct {
+    const void* rt;
+    const void* methods;
+    int64_t     n;
+} llgo2_wasm_mr_entry;
+
+static llgo2_wasm_mr_entry* g_wasm_mr = NULL;
+static int32_t g_wasm_mr_len = 0;
+static int32_t g_wasm_mr_cap = 0;
+
+static void wasm_mr_add(const void* rt, const void* methods, int64_t n) {
+    if (!rt || !methods || n == 0) return;
+    int64_t an = n < 0 ? -n : n;
+    for (int32_t i = 0; i < g_wasm_mr_len; i++) {
+        if (g_wasm_mr[i].rt == rt) {
+            int64_t cur_an = g_wasm_mr[i].n < 0 ? -g_wasm_mr[i].n : g_wasm_mr[i].n;
+            if (an > cur_an) {
+                g_wasm_mr[i].methods = methods;
+                g_wasm_mr[i].n = n;
+            }
+            return;
+        }
+    }
+    if (g_wasm_mr_len >= g_wasm_mr_cap) {
+        int32_t ncap = g_wasm_mr_cap == 0 ? 64 : g_wasm_mr_cap * 2;
+        llgo2_wasm_mr_entry* nb = (llgo2_wasm_mr_entry*)__llgo2_alloc_gc((int64_t)((size_t)ncap * sizeof(llgo2_wasm_mr_entry)), 0, 0);
+        if (!nb) return;
+        if (g_wasm_mr && g_wasm_mr_len > 0) {
+            mem_copy(nb, g_wasm_mr, (uint32_t)((size_t)g_wasm_mr_len * sizeof(llgo2_wasm_mr_entry)));
+        }
+        g_wasm_mr = nb;
+        g_wasm_mr_cap = ncap;
+    }
+    g_wasm_mr[g_wasm_mr_len++] = (llgo2_wasm_mr_entry){ rt, methods, n };
+}
+
+__attribute__((weak)) void __llgo2_rtype_set_methods_batch(const void* const* pairs, const uint16_t* counts, int64_t n) {
+    if (!pairs || !counts || n <= 0) return;
+    for (int64_t i = 0; i < n; i++) {
+        wasm_mr_add(pairs[i * 2], pairs[i * 2 + 1], (int64_t)counts[i]);
+    }
 }
 static uint64_t g_wasm_rand_state = 0;
 uint64_t* __llgo2_tls_rand_state(void) { return &g_wasm_rand_state; }
 __attribute__((weak)) void __llgo2_rtype_set_methods(const void* rt, const void* methods, int64_t n) {
-    (void)rt; (void)methods; (void)n;
+    wasm_mr_add(rt, methods, n);
 }
 __attribute__((weak)) void __llgo2_rtype_set_ptr_batch(const void* const* pairs, int64_t n) {
     (void)pairs; (void)n;
@@ -1943,8 +1982,93 @@ void __llgo2_unsafe_string_check(void* ptr, int64_t len, int64_t is_unsigned) {
 }
 void __llgo2_panic_wrap(void) { __builtin_trap(); }
 void __llgo2_panic_shift(void) { __builtin_trap(); }
-void __llgo2_panic_throw(void* rt, void* data) {
-    (void)rt; (void)data;
+typedef struct llgo2_wasm_eh_iface {
+    void* vtable;
+    void* data;
+} llgo2_wasm_eh_iface;
+
+typedef struct llgo2_wasm_defer_entry {
+    void* fv;
+} llgo2_wasm_defer_entry;
+
+#if defined(__wasm__) && defined(__wasm_exception_handling__)
+typedef struct {
+    void*    id;
+    uint32_t label;
+} llgo2_wasm_jmp_buf;
+
+typedef struct {
+    void* env;
+    int   val;
+} llgo2_wasm_lj_arg;
+
+static llgo2_wasm_lj_arg g_wasm_lj_arg;
+#ifdef __wasm64__
+__asm__(".globl __c_longjmp\n.tagtype __c_longjmp i64\n__c_longjmp:\n");
+#else
+__asm__(".globl __c_longjmp\n.tagtype __c_longjmp i32\n__c_longjmp:\n");
+#endif
+
+void __wasm_setjmp(void* env, uint32_t label, void* id) {
+    llgo2_wasm_jmp_buf* jb = (llgo2_wasm_jmp_buf*)env;
+    jb->id = id;
+    jb->label = label;
+}
+
+uint32_t __wasm_setjmp_test(void* env, void* id) {
+    llgo2_wasm_jmp_buf* jb = (llgo2_wasm_jmp_buf*)env;
+    return (jb->id == id) ? jb->label : 0;
+}
+
+__attribute__((noreturn)) void __wasm_longjmp(void* env, int val) {
+    g_wasm_lj_arg.env = env;
+    g_wasm_lj_arg.val = (val == 0) ? 1 : val;
+    __builtin_wasm_throw(1, &g_wasm_lj_arg);
+}
+#endif
+
+typedef struct llgo2_wasm_panic_frame {
+    struct llgo2_wasm_panic_frame* prev;
+    llgo2_wasm_eh_iface            val;
+    llgo2_wasm_defer_entry*        defers;
+    int64_t                        defers_len;
+    int64_t                        defers_cap;
+    uint8_t                        panicking;
+    uint8_t                        recovered;
+    uint8_t                        in_defer_drain;
+    uint8_t                        is_goexit;
+    uint8_t                        in_inline_defer;
+    uint8_t                        _pad[3];
+    llgo2_wasm_defer_entry         inline_defers[4];
+#if defined(__wasm__) && defined(__wasm_exception_handling__)
+    llgo2_wasm_jmp_buf             jbuf;
+#endif
+} llgo2_wasm_panic_frame;
+
+static llgo2_wasm_panic_frame* g_wasm_panic_top = (llgo2_wasm_panic_frame*)0;
+
+static inline void wasm_call_fv0(void* fv) {
+    if (!fv) return;
+    typedef void (*fn0_t)(void*);
+    fn0_t fn = *(fn0_t*)fv;
+    if (fn) fn(fv);
+}
+
+static void wasm_sjlj_throw(void* rt, void* data, uint8_t is_goexit) {
+#if defined(__wasm__) && defined(__wasm_exception_handling__)
+    llgo2_wasm_panic_frame* f = g_wasm_panic_top;
+    if (f) {
+        f->val.vtable = rt;
+        f->val.data = data;
+        f->panicking = 1;
+        f->recovered = 0;
+        f->is_goexit = is_goexit;
+        f->in_defer_drain = 0;
+        f->in_inline_defer = 0;
+        __wasm_longjmp(&f->jbuf, 1);
+    }
+#endif
+    (void)rt; (void)data; (void)is_goexit;
     rt_console_write("panic\n", 6);
 #if defined(__arm__) && defined(__thumb__) && defined(LLGO2_BAREMETAL) && LLGO2_BAREMETAL
     arm_semihost(0x18u, (void*)0x20024u);
@@ -1953,6 +2077,11 @@ void __llgo2_panic_throw(void* rt, void* data) {
 #endif
     __builtin_trap();
 }
+
+void __llgo2_panic_throw(void* rt, void* data) {
+    wasm_sjlj_throw(rt, data, 0u);
+}
+
 void __llgo2_panic_type_assert(const char* iface_name, const void* actual_rt_raw, const char* target_name,
                                const char** req_names, const int64_t* req_lens, int64_t num_req,
                                const void* target_rt_raw) {
@@ -1960,9 +2089,339 @@ void __llgo2_panic_type_assert(const char* iface_name, const void* actual_rt_raw
     (void)req_names; (void)req_lens; (void)num_req; (void)target_rt_raw;
     __builtin_trap();
 }
-void __llgo2_recover_deferred(void* out, void* defer_rec_fp) {
+
+__attribute__((weak)) void __llgo2_goexit(void) {
+    wasm_sjlj_throw(NULL, NULL, 1u);
+}
+
+#if (!defined(LLGO2_EMSCRIPTEN) || !LLGO2_EMSCRIPTEN) && !(defined(__wasm__) && defined(__wasm_exception_handling__))
+__attribute__((weak)) int setjmp(void* env) {
+    (void)env;
+    return 0;
+}
+__attribute__((weak)) void longjmp(void* env, int val) {
+    (void)env; (void)val;
+    __builtin_trap();
+}
+#endif
+
+__attribute__((weak)) void* __llgo2_panic_push(void* raw_frame) {
+    llgo2_wasm_panic_frame* f = (llgo2_wasm_panic_frame*)raw_frame;
+    if (!f) return NULL;
+    mem_zero(f, (uint32_t)sizeof(llgo2_wasm_panic_frame));
+    f->prev = g_wasm_panic_top;
+    g_wasm_panic_top = f;
+#if defined(__wasm__) && defined(__wasm_exception_handling__)
+    return (void*)&f->jbuf;
+#else
+    return raw_frame;
+#endif
+}
+
+__attribute__((weak)) void* __llgo2_panic_push_resume(void* raw_frame) {
+    llgo2_wasm_panic_frame* f = (llgo2_wasm_panic_frame*)raw_frame;
+    if (!f) return NULL;
+    f->panicking = 0;
+    f->recovered = 0;
+    f->in_defer_drain = 0;
+    f->is_goexit = 0;
+    f->in_inline_defer = 0;
+    f->prev = g_wasm_panic_top;
+    g_wasm_panic_top = f;
+#if defined(__wasm__) && defined(__wasm_exception_handling__)
+    return (void*)&f->jbuf;
+#else
+    return raw_frame;
+#endif
+}
+
+__attribute__((weak)) void __llgo2_panic_pop(void* raw_frame) {
+    llgo2_wasm_panic_frame* f = (llgo2_wasm_panic_frame*)raw_frame;
+    if (f) {
+        f->defers = NULL;
+        f->defers_len = 0;
+        f->defers_cap = 0;
+    }
+    if (g_wasm_panic_top == f) {
+        g_wasm_panic_top = f->prev;
+    }
+}
+
+__attribute__((weak)) void __llgo2_panic_finish(void* raw_frame) {
+    llgo2_wasm_panic_frame* f = (llgo2_wasm_panic_frame*)raw_frame;
+    if (!f) return;
+    bool rethrow = (f->panicking && !f->recovered);
+    llgo2_wasm_eh_iface v = f->val;
+    uint8_t is_goexit = f->is_goexit;
+    if (g_wasm_panic_top == f) {
+        g_wasm_panic_top = f->prev;
+    }
+    if (rethrow) {
+        wasm_sjlj_throw(v.vtable, v.data, is_goexit);
+    }
+}
+
+__attribute__((weak)) void __llgo2_defer_push(void* raw_frame, void* fv) {
+    llgo2_wasm_panic_frame* f = (llgo2_wasm_panic_frame*)raw_frame;
+    if (!f || !fv) return;
+    if (!f->defers) {
+        f->defers = f->inline_defers;
+        f->defers_cap = 4;
+    } else if (f->defers_len >= f->defers_cap) {
+        int64_t new_cap = f->defers_cap * 2;
+        llgo2_wasm_defer_entry* nd = (llgo2_wasm_defer_entry*)__llgo2_alloc_gc(
+            new_cap * (int64_t)sizeof(llgo2_wasm_defer_entry),
+            new_cap * (int64_t)sizeof(llgo2_wasm_defer_entry), ~0ULL);
+        if (!nd) __builtin_trap();
+        mem_copy(nd, f->defers, (uint32_t)(f->defers_len * (int64_t)sizeof(llgo2_wasm_defer_entry)));
+        f->defers = nd;
+        f->defers_cap = new_cap;
+    }
+    f->defers[f->defers_len].fv = fv;
+    f->defers_len++;
+}
+
+__attribute__((weak)) void* __llgo2_defer_pop(void* raw_frame) {
+    llgo2_wasm_panic_frame* f = (llgo2_wasm_panic_frame*)raw_frame;
+    if (!f) return NULL;
+    while (f->defers_len > 0) {
+        llgo2_wasm_defer_entry d = f->defers[--f->defers_len];
+        if (d.fv) return d.fv;
+    }
+    f->defers = NULL;
+    f->defers_len = 0;
+    f->defers_cap = 0;
+    return NULL;
+}
+
+__attribute__((weak)) void __llgo2_defer_drain(void* raw_frame) {
+    llgo2_wasm_panic_frame* f = (llgo2_wasm_panic_frame*)raw_frame;
+    if (!f) return;
+    while (f->defers_len > 0) {
+        llgo2_wasm_defer_entry d = f->defers[--f->defers_len];
+        if (!d.fv) continue;
+        f->in_defer_drain = 1;
+        wasm_call_fv0(d.fv);
+        f->in_defer_drain = 0;
+    }
+    f->defers = NULL;
+    f->defers_len = 0;
+    f->defers_cap = 0;
+}
+
+__attribute__((weak)) void __llgo2_sjlj_set_inline_defer(void* raw_frame, int64_t slot) {
+    llgo2_wasm_panic_frame* f = (llgo2_wasm_panic_frame*)raw_frame;
+    if (f) f->in_inline_defer = (uint8_t)(slot != 0);
+}
+
+__attribute__((weak)) void __llgo2_recover(void* out_raw, void* caller_fp) {
+    (void)caller_fp;
+    llgo2_wasm_eh_iface* out = (llgo2_wasm_eh_iface*)out_raw;
+    if (!out) return;
+    out->vtable = NULL;
+    out->data = NULL;
+    llgo2_wasm_panic_frame* f = g_wasm_panic_top;
+    while (f && f->panicking && f->recovered) {
+        f = f->prev;
+    }
+    if (f && f->panicking && !f->recovered && !f->is_goexit && !f->in_inline_defer) {
+        f->recovered = 1;
+        *out = f->val;
+    }
+}
+
+__attribute__((weak)) void __llgo2_recover_deferred(void* out, void* defer_rec_fp) {
     (void)defer_rec_fp;
-    if (out) mem_zero(out, 16);
+    __llgo2_recover(out, NULL);
+}
+
+__attribute__((weak)) void __llgo2_recover_inline(void* out_raw, void* raw_slot) {
+    llgo2_wasm_eh_iface* out = (llgo2_wasm_eh_iface*)out_raw;
+    if (!out) return;
+    out->vtable = NULL;
+    out->data = NULL;
+    llgo2_wasm_panic_frame* f = (llgo2_wasm_panic_frame*)raw_slot;
+    if (f && f->panicking && !f->recovered && !f->is_goexit) {
+        f->recovered = 1;
+        *out = f->val;
+    }
+}
+
+__attribute__((weak)) void* __llgo2_coro_panic_enter(void* frame, void* coro_frame) {
+    (void)coro_frame;
+    return __llgo2_panic_push(frame);
+}
+__attribute__((weak)) void __llgo2_coro_panic_suspend(void* frame, void* coro_frame) {
+    (void)coro_frame;
+    __llgo2_panic_pop(frame);
+}
+
+static int wasm_decode_rune(const uint8_t* p, int64_t len, int32_t* out_r) {
+    if (!p || len <= 0) { if (out_r) *out_r = 0xFFFD; return 0; }
+    uint8_t b0 = p[0];
+    if (b0 < 0x80u) { if (out_r) *out_r = (int32_t)b0; return 1; }
+    if (b0 < 0xC2u) { if (out_r) *out_r = 0xFFFD; return 1; }
+    if (b0 < 0xE0u) {
+        if (len < 2 || (p[1] & 0xC0u) != 0x80u) { if (out_r) *out_r = 0xFFFD; return 1; }
+        if (out_r) *out_r = ((int32_t)(b0 & 0x1Fu) << 6) | (int32_t)(p[1] & 0x3Fu);
+        return 2;
+    }
+    if (b0 < 0xF0u) {
+        if (len < 3 || (p[1] & 0xC0u) != 0x80u || (p[2] & 0xC0u) != 0x80u) {
+            if (out_r) *out_r = 0xFFFD; return 1;
+        }
+        int32_t r = ((int32_t)(b0 & 0x0Fu) << 12) | ((int32_t)(p[1] & 0x3Fu) << 6) | (int32_t)(p[2] & 0x3Fu);
+        if (r < 0x800 || (r >= 0xD800 && r <= 0xDFFF)) { if (out_r) *out_r = 0xFFFD; return 1; }
+        if (out_r) *out_r = r;
+        return 3;
+    }
+    if (b0 <= 0xF4u) {
+        if (len < 4 || (p[1] & 0xC0u) != 0x80u || (p[2] & 0xC0u) != 0x80u || (p[3] & 0xC0u) != 0x80u) {
+            if (out_r) *out_r = 0xFFFD; return 1;
+        }
+        int32_t r = ((int32_t)(b0 & 0x07u) << 18) | ((int32_t)(p[1] & 0x3Fu) << 12) |
+                    ((int32_t)(p[2] & 0x3Fu) << 6) | (int32_t)(p[3] & 0x3Fu);
+        if (r < 0x10000 || r > 0x10FFFF) { if (out_r) *out_r = 0xFFFD; return 1; }
+        if (out_r) *out_r = r;
+        return 4;
+    }
+    if (out_r) *out_r = 0xFFFD;
+    return 1;
+}
+
+static int wasm_encode_rune(uint8_t* dst, int32_t r) {
+    uint32_t u = (uint32_t)r;
+    if (u <= 0x7Fu) { dst[0] = (uint8_t)u; return 1; }
+    if (u <= 0x7FFu) { dst[0] = (uint8_t)(0xC0u | (u >> 6)); dst[1] = (uint8_t)(0x80u | (u & 0x3Fu)); return 2; }
+    if (u > 0x10FFFFu || (u >= 0xD800u && u <= 0xDFFFu)) u = 0xFFFDu;
+    if (u <= 0xFFFFu) {
+        dst[0] = (uint8_t)(0xE0u | (u >> 12));
+        dst[1] = (uint8_t)(0x80u | ((u >> 6) & 0x3Fu));
+        dst[2] = (uint8_t)(0x80u | (u & 0x3Fu));
+        return 3;
+    }
+    dst[0] = (uint8_t)(0xF0u | (u >> 18));
+    dst[1] = (uint8_t)(0x80u | ((u >> 12) & 0x3Fu));
+    dst[2] = (uint8_t)(0x80u | ((u >> 6) & 0x3Fu));
+    dst[3] = (uint8_t)(0x80u | (u & 0x3Fu));
+    return 4;
+}
+
+__attribute__((weak)) int64_t __llgo2_utf8_next(const uint8_t* p, int64_t len, int64_t pos, int32_t* out_rune) {
+    if (!p || pos < 0 || pos >= len) {
+        if (out_rune) *out_rune = 0xFFFD;
+        return len;
+    }
+    int32_t r = 0;
+    int w = wasm_decode_rune(p + pos, len - pos, &r);
+    if (out_rune) *out_rune = r;
+    return pos + (int64_t)w;
+}
+
+__attribute__((weak)) void __llgo2_rune_to_str(llgo2_wasm_str* out, int64_t r) {
+    if (!out) return;
+    uint8_t tmp[4];
+    int32_t rr = (r < 0 || r > 0x10FFFF) ? 0xFFFD : (int32_t)r;
+    int n = wasm_encode_rune(tmp, rr);
+    char* buf = (char*)__llgo2_alloc_gc((int64_t)n, 0, 0);
+    mem_copy(buf, tmp, (uint32_t)n);
+    out->data = buf;
+    out->len = (llgo2_word_t)n;
+}
+
+__attribute__((weak)) void __llgo2_str_to_runes(llgo2_wasm_slice* out, const uint8_t* p, int64_t len) {
+    if (!out) return;
+    if (!p || len <= 0) {
+        out->data = &__llgo2_zerobase; out->len = 0; out->cap = 0; return;
+    }
+    int64_t n = 0;
+    for (int64_t pos = 0; pos < len; ) {
+        int32_t r = 0;
+        pos += (int64_t)wasm_decode_rune(p + pos, len - pos, &r);
+        n++;
+    }
+    int32_t* buf = (int32_t*)__llgo2_alloc_gc(n * 4, 0, 0);
+    int64_t idx = 0;
+    for (int64_t pos = 0; pos < len; ) {
+        int32_t r = 0;
+        pos += (int64_t)wasm_decode_rune(p + pos, len - pos, &r);
+        buf[idx++] = r;
+    }
+    out->data = buf;
+    out->len = (llgo2_word_t)n;
+    out->cap = (llgo2_word_t)n;
+}
+
+__attribute__((weak)) void __llgo2_runes_to_str(llgo2_wasm_str* out, const int32_t* rs, int64_t len) {
+    if (!out) return;
+    if (!rs || len <= 0) { out->data = ""; out->len = 0; return; }
+    uint8_t tmp[4];
+    int64_t tot = 0;
+    for (int64_t i = 0; i < len; i++) tot += (int64_t)wasm_encode_rune(tmp, rs[i]);
+    char* buf = (char*)__llgo2_alloc_gc(tot > 0 ? tot : 1, 0, 0);
+    int64_t off = 0;
+    for (int64_t i = 0; i < len; i++) off += (int64_t)wasm_encode_rune((uint8_t*)buf + off, rs[i]);
+    out->data = buf;
+    out->len = (llgo2_word_t)tot;
+}
+
+#if !defined(__wasm__) || !defined(LLGO2_WASI) || !LLGO2_WASI
+__attribute__((weak)) int32_t __llgo2_wasi_args_count(void) { return 0; }
+__attribute__((weak)) int32_t __llgo2_wasi_arg_at(int32_t idx, char* out, int32_t cap) {
+    (void)idx; (void)out; (void)cap;
+    return -1;
+}
+#endif
+__attribute__((weak)) void __llgo2_make_nozero(llgo2_wasm_slice* out, int64_t n) {
+    if (!out) return;
+    if (n <= 0) {
+        out->data = &__llgo2_zerobase;
+        out->len = 0;
+        out->cap = 0;
+        return;
+    }
+    out->data = __llgo2_alloc_gc(n, 0, 0);
+    out->len = (llgo2_word_t)n;
+    out->cap = (llgo2_word_t)n;
+}
+__attribute__((weak)) int32_t __llgo2_sysctl_i32(const void* name, int64_t nlen, int32_t* out) {
+    (void)name; (void)nlen;
+    if (out) *out = 0;
+    return -1;
+}
+__attribute__((weak)) int32_t __llgo2_sysctl_bytes(const void* name, int64_t nlen, void* out, int64_t olen) {
+    (void)name; (void)nlen; (void)out; (void)olen;
+    return -1;
+}
+
+typedef struct {
+    const char* name;
+    int64_t     name_len;
+    void*       fn;
+    void*       tfn;
+} llgo2_wasm_rmethod;
+
+typedef struct {
+    int32_t name_off;
+    int32_t name_len;
+    int32_t fn_off;
+    int32_t tfn_off;
+} llgo2_wasm_rmethod_rel;
+
+typedef struct {
+    uint64_t                  magic;
+    int64_t                   hash;
+    const char*               name;
+    int64_t                   name_len;
+    const llgo2_wasm_rmethod* methods;
+    int64_t                   num_methods;
+} llgo2_wasm_rtype_meta;
+
+#define LLGO2_WASM_RTYPE_MAGIC 0x4C4C474F32525459ULL
+
+__attribute__((weak)) void* __llgo2_reflect_resolve_off(void* base, int32_t off) {
+    if (!base || off == 0 || off == -1) return NULL;
+    return (void*)((const uint8_t*)base + (intptr_t)off);
 }
 void __llgo2_mprof_set_rate_ptr(void* ptr) { (void)ptr; }
 int64_t __llgo2_mprof_read(void* out_raw, int64_t cap, bool inuse_zero) {
@@ -2234,6 +2693,123 @@ typedef struct {
     void* vtable;
     void* data;
 } llgo2_wasm_iface;
+
+static inline const llgo2_wasm_rtype_meta* wasm_rtype_meta(const llgo2_abi_type* rt) {
+    if (!rt) return NULL;
+    const llgo2_wasm_rtype_meta* m = ((const llgo2_wasm_rtype_meta*)rt) - 1;
+    if (m->magic != LLGO2_WASM_RTYPE_MAGIC) return NULL;
+    return m;
+}
+
+__attribute__((weak)) bool __llgo2_iface_eq(void* va, void* da, void* vb, void* db, int64_t a_empty, int64_t b_empty) {
+    if (!va && !vb) return true;
+    if (!va || !vb) return false;
+    const llgo2_abi_type* ra = a_empty ? (const llgo2_abi_type*)va : ((const llgo2_abi_type* const*)va)[1];
+    const llgo2_abi_type* rb = b_empty ? (const llgo2_abi_type*)vb : ((const llgo2_abi_type* const*)vb)[1];
+    if (!ra || !rb) return ra == rb;
+    if (ra != rb) {
+        if (ra->hash != rb->hash || ra->kind != rb->kind || ra->size != rb->size) return false;
+    }
+    if (!ra->equal) __builtin_trap();
+    if ((ra->tflag & (1u << 5)) != 0) return da == db;
+    if (!da || !db) return da == db;
+    if (da == db) return true;
+    if ((ra->kind & 0x1Fu) == 24u) {
+        const llgo2_wasm_str* sa = (const llgo2_wasm_str*)da;
+        const llgo2_wasm_str* sb = (const llgo2_wasm_str*)db;
+        if (sa->len != sb->len) return false;
+        if (sa->len <= 0 || sa->data == sb->data) return true;
+        return wasm_mem_eq(sa->data, sb->data, (uint32_t)sa->len);
+    }
+    typedef bool (*llgo2_wasm_eq_fn)(void*, const void*, const void*);
+    llgo2_wasm_eq_fn fn = *(const llgo2_wasm_eq_fn*)ra->equal;
+    if (!fn) return false;
+    return fn(ra->equal, da, db);
+}
+
+__attribute__((weak)) bool __llgo2_iface_assert(const llgo2_abi_type* rt, void* data,
+                                                const char** req_names, const int64_t* req_lens,
+                                                int64_t num_req, llgo2_wasm_iface* out) {
+    if (!rt) return false;
+    if (num_req == 0) {
+        out->vtable = (void*)rt;
+        out->data = data;
+        return true;
+    }
+    const void* methods = NULL;
+    int64_t raw_nm = 0;
+    for (int32_t i = 0; i < g_wasm_mr_len; i++) {
+        if (g_wasm_mr[i].rt == (const void*)rt) {
+            methods = g_wasm_mr[i].methods;
+            raw_nm = g_wasm_mr[i].n;
+            break;
+        }
+    }
+    if (!methods || raw_nm == 0) {
+        const llgo2_wasm_rtype_meta* meta = wasm_rtype_meta(rt);
+        if (meta && meta->methods && meta->num_methods != 0) {
+            methods = (const void*)meta->methods;
+            raw_nm = meta->num_methods;
+        }
+    }
+    if (!methods || raw_nm == 0) return false;
+    int64_t nm = raw_nm < 0 ? -raw_nm : raw_nm;
+    bool is_rel = raw_nm < 0;
+    void** vt = (void**)__llgo2_alloc_gc((int64_t)((size_t)(num_req + 3) * sizeof(void*)), 0, 0);
+    if (!vt) return false;
+    vt[0] = NULL;
+    vt[1] = (void*)rt;
+    vt[2] = (void*)(uintptr_t)rt->hash;
+    for (int64_t i = 0; i < num_req; i++) {
+        void* found = NULL;
+        for (int64_t j = 0; j < nm; j++) {
+            const char* rm_name = NULL;
+            int64_t rm_len = 0;
+            void* rm_fn = NULL;
+            if (is_rel) {
+                const llgo2_wasm_rmethod_rel* rm = &((const llgo2_wasm_rmethod_rel*)methods)[j];
+                rm_name = rm->name_off ? ((const char*)methods + (intptr_t)rm->name_off) : NULL;
+                rm_len = (int64_t)rm->name_len;
+                rm_fn = rm->fn_off ? (void*)((const uint8_t*)methods + (intptr_t)rm->fn_off) : NULL;
+            } else {
+                const llgo2_wasm_rmethod* rm = &((const llgo2_wasm_rmethod*)methods)[j];
+                rm_name = rm->name;
+                rm_len = rm->name_len;
+                rm_fn = rm->fn;
+            }
+            if (rm_len == req_lens[i] && rm_name &&
+                wasm_mem_eq(rm_name, req_names[i], (uint32_t)req_lens[i])) {
+                found = rm_fn;
+                break;
+            }
+        }
+        if (!found) return false;
+        vt[i + 3] = found;
+    }
+    out->vtable = vt;
+    out->data = data;
+    return true;
+}
+
+__attribute__((weak)) bool __llgo2_iface_assert_cached(const llgo2_abi_type* rt, void* data,
+                                                       const char** req_names, const int64_t* req_lens,
+                                                       int64_t num_req, llgo2_wasm_iface* out, void** pic) {
+    out->vtable = NULL;
+    out->data = NULL;
+    bool ok = __llgo2_iface_assert(rt, data, req_names, req_lens, num_req, out);
+    if (pic && rt && (uintptr_t)rt > 1u) {
+        void* val = ok ? out->vtable : (void*)(uintptr_t)1;
+        for (int slot = 0; slot < 2; slot++) {
+            if (pic[slot * 2] == (void*)rt) break;
+            if (pic[slot * 2] == NULL) {
+                pic[slot * 2] = (void*)rt;
+                pic[slot * 2 + 1] = val;
+                break;
+            }
+        }
+    }
+    return ok;
+}
 
 __attribute__((weak)) bool __llgo2_type_equal_eface_fv(void* fv, const void* a, const void* b) {
     (void)fv;

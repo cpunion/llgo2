@@ -2115,7 +2115,7 @@ void emit_module_epilogue(llgo2_session* sess,
                 }
             }
         }
-        if (!ul.is_wasm && !ul.method_rtype_regs.empty()) {
+        if (!ul.method_rtype_regs.empty()) {
             std::unordered_map<llvm::Constant*, size_t> bestIdx;
             std::vector<RTypeMethodsReg> uniqMR;
             uniqMR.reserve(ul.method_rtype_regs.size());

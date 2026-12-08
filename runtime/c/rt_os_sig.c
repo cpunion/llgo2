@@ -182,6 +182,10 @@ static void llgo2_sema_acquire_impl(uint32_t* addr, bool lifo, bool lazy_detach)
         return;
     }
 #if LLGO2_HAS_OS
+    bool prof_enabled = lazy_detach
+        ? (__builtin_expect(atomic_load_explicit(&__llgo2_pprof_mutex_rate, memory_order_relaxed) > 0, 0))
+        : (__builtin_expect(atomic_load_explicit(&__llgo2_pprof_block_rate, memory_order_relaxed) > 0, 0));
+    int64_t prof_t0 = prof_enabled ? __llgo2_nanotime() : 0;
     // Brief bounded spin before taking root->mu avoids semaphore queue lock
     // traffic for sub-microsecond RWMutex/Mutex critical sections (~250ns on
     // Apple Silicon ISB), while keeping MESI reads low.
@@ -189,7 +193,15 @@ static void llgo2_sema_acquire_impl(uint32_t* addr, bool lifo, bool lazy_detach)
         for (int spin = 0; spin < 24; spin++) {
             llgo2_cpu_pause();
             if (__atomic_load_n(addr, __ATOMIC_ACQUIRE) > 0) {
-                if (llgo2_can_semacquire(addr)) return;
+                if (llgo2_can_semacquire(addr)) {
+                    if (prof_t0 != 0) {
+                        int64_t dt = __llgo2_nanotime() - prof_t0;
+                        if (dt < 1) dt = 1;
+                        void (*fn)(int64_t, const uintptr_t*, int32_t) = __llgo2_pprof_mutex_stk_fn;
+                        if (fn) fn(dt, NULL, 0);
+                    }
+                    return;
+                }
             }
         }
     }
@@ -210,6 +222,17 @@ static void llgo2_sema_acquire_impl(uint32_t* addr, bool lifo, bool lazy_detach)
         if (llgo2_can_semacquire(addr)) {
             atomic_fetch_sub_explicit(&root->nwait, 1, memory_order_release);
             llgo2_fast_unlock(&root->mu);
+            if (prof_t0 != 0) {
+                int64_t dt = __llgo2_nanotime() - prof_t0;
+                if (dt < 1) dt = 1;
+                if (lazy_detach) {
+                    void (*fn)(int64_t, const uintptr_t*, int32_t) = __llgo2_pprof_mutex_stk_fn;
+                    if (fn) fn(dt, NULL, 0);
+                } else {
+                    void (*fn)(int64_t, const uintptr_t*, int32_t) = __llgo2_pprof_block_stk_fn;
+                    if (fn) fn(dt, NULL, 0);
+                }
+            }
             return;
         }
 #if LLGO2_HAS_GMP
@@ -242,6 +265,9 @@ static void llgo2_sema_acquire_impl(uint32_t* addr, bool lifo, bool lazy_detach)
             cur_g->leaf_frame.state = 1;
             cur_g->leaf_frame.flags = 0;
             atomic_store_explicit(&cur_g->wait_reason, LLGO2_WAIT_SEMACQUIRE, memory_order_release);
+            if (__builtin_expect(prof_enabled, 0)) {
+                llgo2_prof_coro_park(cur_g, lazy_detach ? 2u : 1u);
+            }
             atomic_store_explicit(&cur_g->g_state, LLGO2_G_PARKING, memory_order_release);
             llgo2_fast_unlock(&root->mu);
             __llgo2_tls.susp_frame = &cur_g->leaf_frame;
@@ -320,6 +346,17 @@ finish_wait:
             llgo2_cpu_pause();
         }
         if (w.handed_off || llgo2_can_semacquire(addr)) {
+            if (prof_t0 != 0) {
+                int64_t dt = __llgo2_nanotime() - prof_t0;
+                if (dt < 1) dt = 1;
+                if (lazy_detach) {
+                    void (*fn)(int64_t, const uintptr_t*, int32_t) = __llgo2_pprof_mutex_stk_fn;
+                    if (fn) fn(dt, NULL, 0);
+                } else {
+                    void (*fn)(int64_t, const uintptr_t*, int32_t) = __llgo2_pprof_block_stk_fn;
+                    if (fn) fn(dt, NULL, 0);
+                }
+            }
             return;
         }
     }

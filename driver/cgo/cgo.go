@@ -270,6 +270,9 @@ func Process(req Request) (*Result, error) {
 	cmd := exec.Command(goBin, args...)
 	cmd.Dir = req.PkgDir
 	if out, err := cmd.CombinedOutput(); err != nil {
+		if req.Mode == ModeBindings && isUnsupportedBindingFlag(string(out)) {
+			return preprocessBindingsFallback(req, cgoFiles, plainGo, ldflags)
+		}
 		return nil, fmt.Errorf("cgo: %s failed: %v\n%s", strings.Join(args, " "), err, string(out))
 	}
 
@@ -356,6 +359,9 @@ func Process(req Request) (*Result, error) {
 		targetFP = req.Target.Fingerprint()
 	}
 	cFlags := append([]string{"-O2", "-I" + objDir, "-I" + req.PkgDir}, cflags...)
+	if req.Target == nil || (!req.Target.IsWasm() && !req.Target.Embedded && req.Target.GOOS != "windows") {
+		cFlags = append(cFlags, "-funwind-tables", "-fexceptions", "-fno-omit-frame-pointer")
+	}
 	if req.EnableLTO {
 		cFlags = append([]string{"-flto=thin"}, cFlags...)
 	}
