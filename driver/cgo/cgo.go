@@ -367,8 +367,10 @@ func Process(req Request) (*Result, error) {
 		res.AsmFiles = append(res.AsmFiles, frontend.SourceFile{Name: p, Src: string(data)})
 	}
 
+	targetOS := ""
 	targetFP := "host"
 	if req.Target != nil {
+		targetOS = req.Target.GOOS
 		targetFP = req.Target.Fingerprint()
 	}
 	cFlags := append([]string{"-O2", "-I" + objDir, "-I" + req.PkgDir}, cflags...)
@@ -383,6 +385,7 @@ func Process(req Request) (*Result, error) {
 			WorkDir:    req.PkgDir,
 			SourcePath: cp,
 			Flags:      cFlags,
+			TargetOS:   targetOS,
 			TargetFP:   targetFP,
 			CacheDir:   req.CacheDir,
 			TempDir:    objDir,
@@ -423,6 +426,7 @@ func Process(req Request) (*Result, error) {
 					WorkDir:    req.PkgDir,
 					SourcePath: cp,
 					Flags:      cFlags,
+					TargetOS:   targetOS,
 					TargetFP:   targetFP,
 					CacheDir:   req.CacheDir,
 					TempDir:    objDir,

@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xgo-dev/llgo2/directive"
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/target"
@@ -146,4 +147,134 @@ func Check(n int) {
 		}
 	}
 	t.Fatal("Check function not found")
+}
+
+func TestOpenDeferExtForeignCallDoesNotMutateHIR(t *testing.T) {
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg := hir.NewPackage("example.com/demo", "demo", "go1.26", spec.Fingerprint())
+	addType := func(td hir.TypeDesc) hir.TypeID {
+		id := hir.TypeID(len(pkg.Types))
+		pkg.Types = append(pkg.Types, td)
+		return id
+	}
+	ptrTid := addType(hir.TypeDesc{Kind: hir.TypeUnsafePtr, Size: 8, Align: 8})
+	f64Tid := addType(hir.TypeDesc{Kind: hir.TypeFloat64, Size: 8, Align: 8})
+	fnVoidTid := addType(hir.TypeDesc{Kind: hir.TypeSignature})
+	envStructTid := addType(hir.TypeDesc{
+		Kind:   hir.TypeStruct,
+		Size:   16,
+		Align:  8,
+		Fields: []hir.FieldDesc{{Name: pkg.Intern("fn"), Type: ptrTid, Offset: 0}, {Name: pkg.Intern("p"), Type: ptrTid, Offset: 8}},
+	})
+	envPtrTid := addType(hir.TypeDesc{Kind: hir.TypePointer, Size: 8, Align: 8, Elem: envStructTid})
+
+	// Funcs[0] is an unrelated C function (sqrt); must NEVER be called by defer free(p).
+	sqrtSym := pkg.Intern("sqrt")
+	pkg.Funcs = append(pkg.Funcs, hir.FuncSummary{
+		ID:            0,
+		Name:          pkg.Intern("cSqrt"),
+		Sym:           sqrtSym,
+		LinkNamespace: directive.LinkC,
+		LinkSymbol:    sqrtSym,
+		ParamTypes:    []hir.TypeID{f64Tid},
+		ResultTypes:   []hir.TypeID{f64Tid},
+	})
+	freeSym := pkg.Intern("free")
+	pkg.Externals = append(pkg.Externals, hir.ExternalDecl{
+		Sym:           freeSym,
+		LinkNamespace: directive.LinkC,
+		ParamTypes:    []hir.TypeID{ptrTid},
+	})
+
+	deferID := hir.FuncID(len(pkg.Funcs))
+	deferSym := pkg.Intern("example.com/demo.defer$1")
+	pkg.Funcs = append(pkg.Funcs, hir.FuncSummary{
+		ID:         deferID,
+		Name:       pkg.Intern("defer$1"),
+		Sym:        deferSym,
+		Flags:      hir.FlagHasBody,
+		ParamNames: []hir.StrID{pkg.Intern(".env")},
+		ParamTypes: []hir.TypeID{envPtrTid},
+	})
+	pkg.Bodies[deferID] = &hir.FuncBody{
+		Func: deferID,
+		Locals: []hir.LocalVar{
+			{Name: pkg.Intern(".env"), Type: envPtrTid, IsParam: true},
+		},
+		Stmts: []hir.Stmt{
+			{
+				Kind: hir.StmtExpr,
+				Expr: hir.Expr{
+					Kind:   hir.ExprExtCall,
+					ExtSym: freeSym,
+					Args: []hir.Expr{
+						{
+							Kind:     hir.ExprField,
+							Type:     ptrTid,
+							FieldIdx: 1,
+							Args:     []hir.Expr{{Kind: hir.ExprLocal, Type: envPtrTid, LocalIdx: 0}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	callerID := hir.FuncID(len(pkg.Funcs))
+	pkg.Funcs = append(pkg.Funcs, hir.FuncSummary{
+		ID:         callerID,
+		Name:       pkg.Intern("UseFree"),
+		Sym:        pkg.Intern("example.com/demo.UseFree"),
+		ParamTypes: []hir.TypeID{ptrTid},
+	})
+	pkg.Bodies[callerID] = &hir.FuncBody{
+		Func: callerID,
+		Locals: []hir.LocalVar{
+			{Name: pkg.Intern("p"), Type: ptrTid, IsParam: true},
+		},
+		Stmts: []hir.Stmt{
+			{
+				Kind: hir.StmtDefer,
+				Expr: hir.Expr{
+					Kind:    hir.ExprClosure,
+					Type:    fnVoidTid,
+					FuncRef: deferID,
+					Args:    []hir.Expr{{Kind: hir.ExprLocal, Type: ptrTid, LocalIdx: 0}},
+				},
+			},
+			{Kind: hir.StmtReturn},
+		},
+	}
+
+	callerFn, err := BuildFunc(pkg, &pkg.Funcs[callerID], pkg.Bodies[callerID], spec)
+	if err != nil {
+		t.Fatalf("BuildFunc(UseFree) failed: %v", err)
+	}
+	deferFn, err := BuildFunc(pkg, &pkg.Funcs[deferID], pkg.Bodies[deferID], spec)
+	if err != nil {
+		t.Fatalf("BuildFunc(defer$1) failed: %v", err)
+	}
+	freeCalls := 0
+	for _, fn := range []*Func{callerFn, deferFn} {
+		if err := Verify(fn); err != nil {
+			t.Fatalf("Verify(%s) failed: %v", fn.Name, err)
+		}
+		for _, v := range fn.Values {
+			if v.Op == OpForeignCall {
+				if v.AuxSym == "sqrt" {
+					t.Fatalf("open-coded defer corrupted external call to Funcs[0] (sqrt) in %s:\n%s", fn.Name, fn.Format())
+				}
+				if v.AuxSym == "free" {
+					freeCalls++
+				}
+			}
+		}
+	}
+	// Normal return + unwind path in callerFn + standalone deferFn = 3 free calls.
+	if freeCalls < 3 {
+		t.Fatalf("expected at least 3 foreign calls to free across normal/unwind/wrapper, got %d", freeCalls)
+	}
 }

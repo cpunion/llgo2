@@ -23,6 +23,7 @@ type CompileRequest struct {
 	WorkDir    string   // Package directory (for relative include paths)
 	SourcePath string   // Absolute path to .c/.cpp/.cc/.mm/.S file
 	Flags      []string // Extra compiler flags (-I, -D, -O2, etc.)
+	TargetOS   string   // Optional target GOOS (e.g. "linux", "darwin", "windows")
 	TargetFP   string   // Target fingerprint for cache isolation
 	CacheDir   string   // Optional persistent content-addressed cache dir
 	TempDir    string   // Scratch directory if CacheDir is empty
@@ -30,72 +31,7 @@ type CompileRequest struct {
 
 var nativeTmpSeq uint64
 
-func hasLinuxLibCXXHeaders() bool {
-	for _, p := range []string{
-		"/usr/lib/llvm-22/include/c++/v1",
-		"/usr/include/c++/v1",
-	} {
-		if st, err := os.Stat(p); err == nil && st.IsDir() {
-			return true
-		}
-	}
-	return false
-}
-
-// CompileUnit compiles a single C/C++ translation unit into a .o file, reusing
-// a cached object file whenever the source, compiler flags, target, and every
-// header listed in its Clang depfile (.d) remain byte-identical.
-func CompileUnit(req CompileRequest) (objPath string, cacheHit bool, err error) {
-	srcBytes, err := os.ReadFile(req.SourcePath)
-	if err != nil {
-		return "", false, fmt.Errorf("native: read %s: %w", req.SourcePath, err)
-	}
-	ext := strings.ToLower(filepath.Ext(req.SourcePath))
-	isCpp := ext == ".cpp" || ext == ".cc" || ext == ".cxx" || ext == ".mm"
-	isAsm := ext == ".s"
-
-	effFlags := req.Flags
-	isLinuxTarget := strings.Contains(req.TargetFP, "linux") || (req.TargetFP == "host" && runtime.GOOS == "linux")
-	if isCpp && ext != ".mm" && isLinuxTarget && hasLinuxLibCXXHeaders() {
-		hasStdlib := false
-		for _, f := range effFlags {
-			if strings.HasPrefix(f, "-stdlib=") {
-				hasStdlib = true
-				break
-			}
-		}
-		if !hasStdlib {
-			effFlags = append(append([]string(nil), effFlags...), "-stdlib=libc++")
-		}
-	}
-
-	baseKey := computeBaseKey(req.SourcePath, srcBytes, effFlags, req.TargetFP)
-
-	if req.CacheDir != "" {
-		if err := os.MkdirAll(req.CacheDir, 0o755); err != nil {
-			return "", false, err
-		}
-		metaPath := filepath.Join(req.CacheDir, "tu_"+baseKey+".meta")
-		candObj := filepath.Join(req.CacheDir, "tu_"+baseKey+".o")
-		if validCachedMeta(metaPath, candObj) {
-			return candObj, true, nil
-		}
-		objPath = candObj
-	} else {
-		dir := req.TempDir
-		if dir == "" {
-			dir = os.TempDir()
-		}
-		objPath = filepath.Join(dir, "tu_"+baseKey+".o")
-	}
-
-	wantLTO := false
-	for _, f := range effFlags {
-		if strings.HasPrefix(f, "-flto") {
-			wantLTO = true
-			break
-		}
-	}
+func resolveCompiler(isCpp, isAsm, wantLTO bool) string {
 	cc := "clang"
 	if isCpp {
 		cc = "clang++"
@@ -117,6 +53,90 @@ func CompileUnit(req CompileRequest) (objPath string, cacheHit bool, err error) 
 				break
 			}
 		}
+	}
+	return cc
+}
+
+func isLinuxCompileTarget(req CompileRequest) bool {
+	if req.TargetOS != "" {
+		return req.TargetOS == "linux"
+	}
+	if strings.Contains(req.TargetFP, "linux") {
+		return true
+	}
+	return (req.TargetFP == "" || req.TargetFP == "host") && runtime.GOOS == "linux"
+}
+
+func hasLinuxLibCXXHeaders(cc string) bool {
+	candidates := []string{
+		"/usr/lib/llvm-22/include/c++/v1",
+		"/usr/include/c++/v1",
+	}
+	if filepath.IsAbs(cc) {
+		candidates = append([]string{filepath.Join(filepath.Dir(filepath.Dir(cc)), "include", "c++", "v1")}, candidates...)
+	}
+	for _, p := range candidates {
+		if st, err := os.Stat(p); err == nil && st.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+func applyLinuxLibCXXFlag(flags []string, isCpp bool, ext string, isLinux, hasLibCXX bool) []string {
+	if !isCpp || ext == ".mm" || !isLinux || !hasLibCXX {
+		return flags
+	}
+	for _, f := range flags {
+		if strings.HasPrefix(f, "-stdlib=") {
+			return flags
+		}
+	}
+	return append(append([]string(nil), flags...), "-stdlib=libc++")
+}
+
+// CompileUnit compiles a single C/C++ translation unit into a .o file, reusing
+// a cached object file whenever the source, compiler flags, target, and every
+// header listed in its Clang depfile (.d) remain byte-identical.
+func CompileUnit(req CompileRequest) (objPath string, cacheHit bool, err error) {
+	srcBytes, err := os.ReadFile(req.SourcePath)
+	if err != nil {
+		return "", false, fmt.Errorf("native: read %s: %w", req.SourcePath, err)
+	}
+	ext := strings.ToLower(filepath.Ext(req.SourcePath))
+	isCpp := ext == ".cpp" || ext == ".cc" || ext == ".cxx" || ext == ".mm"
+	isAsm := ext == ".s"
+
+	wantLTO := false
+	for _, f := range req.Flags {
+		if strings.HasPrefix(f, "-flto") {
+			wantLTO = true
+			break
+		}
+	}
+	cc := resolveCompiler(isCpp, isAsm, wantLTO)
+
+	isLinuxTarget := isLinuxCompileTarget(req)
+	effFlags := applyLinuxLibCXXFlag(req.Flags, isCpp, ext, isLinuxTarget, isLinuxTarget && hasLinuxLibCXXHeaders(cc))
+
+	baseKey := computeBaseKey(req.SourcePath, srcBytes, effFlags, req.TargetFP)
+
+	if req.CacheDir != "" {
+		if err := os.MkdirAll(req.CacheDir, 0o755); err != nil {
+			return "", false, err
+		}
+		metaPath := filepath.Join(req.CacheDir, "tu_"+baseKey+".meta")
+		candObj := filepath.Join(req.CacheDir, "tu_"+baseKey+".o")
+		if validCachedMeta(metaPath, candObj) {
+			return candObj, true, nil
+		}
+		objPath = candObj
+	} else {
+		dir := req.TempDir
+		if dir == "" {
+			dir = os.TempDir()
+		}
+		objPath = filepath.Join(dir, "tu_"+baseKey+".o")
 	}
 
 	seq := atomic.AddUint64(&nativeTmpSeq, 1)

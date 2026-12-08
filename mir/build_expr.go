@@ -689,18 +689,22 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 
 		var sym string
 		var flags ValueFlags
-		if e.Kind == hir.ExprExtCall {
+		callKind := e.Kind
+		builtinOp := e.Builtin
+		if callKind == hir.ExprExtCall {
 			sym = mb.pkg.Str(e.ExtSym)
 			// Check whether this cross-package call targets an llgo.* builtin or external C/stdcall/py symbol.
+			// Never mutate e.Kind / e.Builtin in place: open-coded defer lowering visits
+			// the same HIR Expr multiple times (normal return, unwind path, standalone wrapper).
 			for _, ex := range mb.pkg.Externals {
 				if ex.Sym == e.ExtSym {
 					if ex.BuiltinOp != directive.BuiltinNone {
-						e.Kind = hir.ExprBuiltin
-						e.Builtin = ex.BuiltinOp
+						callKind = hir.ExprBuiltin
+						builtinOp = ex.BuiltinOp
 						break
 					}
 					if ex.LinkNamespace != 0 {
-						e.Kind = hir.ExprForeignCall
+						callKind = hir.ExprForeignCall
 						if (ex.Flags&hir.FlagNonBlocking) != 0 || (mb.spec != nil && mb.spec.DefaultCWrap == target.CWrapUnwrapped) {
 							flags |= FlagNonBlocking
 						} else {
@@ -722,7 +726,7 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 			} else {
 				sym = mb.pkg.Str(callee.Name)
 			}
-			if e.Kind == hir.ExprForeignCall {
+			if callKind == hir.ExprForeignCall {
 				if (callee.Flags&hir.FlagNonBlocking) != 0 || (mb.spec != nil && mb.spec.DefaultCWrap == target.CWrapUnwrapped) {
 					flags |= FlagNonBlocking
 				} else {
@@ -735,12 +739,12 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		}
 		op := OpCall
 		auxInt := int64(0)
-		if e.Kind == hir.ExprForeignCall {
+		if callKind == hir.ExprForeignCall {
 			op = OpForeignCall
-		} else if e.Kind == hir.ExprBuiltin {
+		} else if callKind == hir.ExprBuiltin {
 			op = OpIntrinsic
-			if e.Builtin != 0 {
-				auxInt = int64(e.Builtin)
+			if builtinOp != 0 {
+				auxInt = int64(builtinOp)
 			} else {
 				auxInt = -1 // Dynamic LLVM intrinsic (sym is "llvm.*")
 			}

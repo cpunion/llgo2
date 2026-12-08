@@ -1168,7 +1168,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 				out.hasEmbeddedEntry = true
 			}
 			if hasLLGoFiles && reader != nil && reader.Pkg.LLGoFiles != nil {
-				nfObjs, err := compileLLGoFiles(pf.Dir, reader.Pkg.LLGoFiles, targetFP, req.CacheDir, tmpDir, useLTO)
+				nfObjs, err := compileLLGoFiles(pf.Dir, reader.Pkg.LLGoFiles, req.Target.GOOS, targetFP, req.CacheDir, tmpDir, useLTO)
 				if err != nil {
 					return err
 				}
@@ -1343,7 +1343,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			out.mainIsCoro = unit.EntryMainIsCoro
 		}
 		if reader.Pkg.LLGoFiles != nil {
-			nfObjs, err := compileLLGoFiles(pf.Dir, reader.Pkg.LLGoFiles, targetFP, req.CacheDir, tmpDir, useLTO)
+			nfObjs, err := compileLLGoFiles(pf.Dir, reader.Pkg.LLGoFiles, req.Target.GOOS, targetFP, req.CacheDir, tmpDir, useLTO)
 			if err != nil {
 				return err
 			}

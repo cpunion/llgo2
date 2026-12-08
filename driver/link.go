@@ -16,7 +16,7 @@ import (
 	"github.com/xgo-dev/llgo2/target"
 )
 
-func compileLLGoFiles(pkgDir string, spec *directive.FilesSpec, targetFP, cacheDir, tmpDir string, enableLTO bool) ([]string, error) {
+func compileLLGoFiles(pkgDir string, spec *directive.FilesSpec, targetOS, targetFP, cacheDir, tmpDir string, enableLTO bool) ([]string, error) {
 	extraFlags, err := native.ExpandFlags(spec.CFlags)
 	if err != nil {
 		return nil, err
@@ -35,6 +35,7 @@ func compileLLGoFiles(pkgDir string, spec *directive.FilesSpec, targetFP, cacheD
 			WorkDir:    pkgDir,
 			SourcePath: srcPath,
 			Flags:      extraFlags,
+			TargetOS:   targetOS,
 			TargetFP:   targetFP,
 			CacheDir:   nativeCache,
 			TempDir:    tmpDir,
@@ -100,15 +101,21 @@ func linkObjectsForTarget(spec *target.Spec, cacheDir string, objs []string, run
 			}
 		}
 		needsLibCXX := false
+		hasLibCXXABI := false
 		for _, f := range extraLibs {
 			if f == "-lc++" || f == "-lc++abi" {
 				needsLibCXX = true
-				break
+			}
+			if f == "-lc++abi" {
+				hasLibCXXABI = true
 			}
 		}
 		if needsLibCXX {
 			if st, err := os.Stat("/usr/lib/llvm-22/lib"); err == nil && st.IsDir() {
 				extraLibs = append([]string{"-L/usr/lib/llvm-22/lib", "-Wl,-rpath,/usr/lib/llvm-22/lib"}, extraLibs...)
+			}
+			if !hasLibCXXABI && hasLinuxLibCXXABI() {
+				extraLibs = append(extraLibs, "-lc++abi")
 			}
 		}
 	} else if spec != nil && spec.GOOS == "windows" {
@@ -119,6 +126,21 @@ func linkObjectsForTarget(spec *target.Spec, cacheDir string, objs []string, run
 		)
 	}
 	return linkObjects(objs, runtimeC, extraLibs, outputPath)
+}
+
+func hasLinuxLibCXXABI() bool {
+	for _, p := range []string{
+		"/usr/lib/llvm-22/lib/libc++abi.so",
+		"/usr/lib/llvm-22/lib/libc++abi.a",
+		"/usr/lib/x86_64-linux-gnu/libc++abi.so",
+		"/usr/lib/aarch64-linux-gnu/libc++abi.so",
+		"/usr/lib/libc++abi.so",
+	} {
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func findLLDTool(name string) (string, error) {

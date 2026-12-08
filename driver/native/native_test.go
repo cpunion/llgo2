@@ -99,3 +99,34 @@ func TestNormalizeLinkFlags(t *testing.T) {
 	check([]string{"-lm", "-lc++"}, []string{"-lm", "-lc++"})
 	check([]string{"/path/to/libfoo.a"}, []string{"/path/to/libfoo.a"})
 }
+
+func TestLinuxLibCXXTargetAndFlags(t *testing.T) {
+	// TargetFP is a 16-char hex digest from target.Spec.Fingerprint(); Linux
+	// detection must honor TargetOS even when TargetFP contains no "linux".
+	if !isLinuxCompileTarget(CompileRequest{TargetOS: "linux", TargetFP: "a1b2c3d4e5f60708"}) {
+		t.Fatal("expected TargetOS=linux with hex TargetFP to be detected as Linux")
+	}
+	if isLinuxCompileTarget(CompileRequest{TargetOS: "darwin", TargetFP: "a1b2c3d4e5f60708"}) {
+		t.Fatal("expected TargetOS=darwin not to be detected as Linux")
+	}
+
+	got := applyLinuxLibCXXFlag([]string{"-O2"}, true, ".cpp", true, true)
+	if len(got) != 2 || got[0] != "-O2" || got[1] != "-stdlib=libc++" {
+		t.Fatalf("applyLinuxLibCXXFlag(.cpp) = %v, want [-O2 -stdlib=libc++]", got)
+	}
+	// Preserve explicit -stdlib=... override.
+	custom := applyLinuxLibCXXFlag([]string{"-O2", "-stdlib=libstdc++"}, true, ".cpp", true, true)
+	if len(custom) != 2 || custom[1] != "-stdlib=libstdc++" {
+		t.Fatalf("applyLinuxLibCXXFlag(explicit) = %v, want preserved", custom)
+	}
+	// Never add -stdlib=libc++ for C files or Objective-C++ (.mm) or non-Linux.
+	if cFlags := applyLinuxLibCXXFlag([]string{"-O2"}, false, ".c", true, true); len(cFlags) != 1 {
+		t.Fatalf("unexpected flag added for .c: %v", cFlags)
+	}
+	if mmFlags := applyLinuxLibCXXFlag([]string{"-O2"}, true, ".mm", true, true); len(mmFlags) != 1 {
+		t.Fatalf("unexpected flag added for .mm: %v", mmFlags)
+	}
+	if macFlags := applyLinuxLibCXXFlag([]string{"-O2"}, true, ".cpp", false, true); len(macFlags) != 1 {
+		t.Fatalf("unexpected flag added for non-Linux: %v", macFlags)
+	}
+}
