@@ -1023,6 +1023,8 @@ int llgo2_compile_unit(llgo2_session* sess,
         bool is_giant_setjmp = !use_dwarf_eh && has_defer_push && wf.values.size() > 500;
         bool is_giant_single_bb = max_bb_vals > 4000;
         if (is_huge_init || is_giant_setjmp || is_giant_single_bb) {
+            llfn->removeFnAttr(llvm::Attribute::OptimizeForSize);
+            llfn->removeFnAttr(llvm::Attribute::MinSize);
             llfn->addFnAttr(llvm::Attribute::OptimizeNone);
             llfn->addFnAttr(llvm::Attribute::NoInline);
             if (is_huge_init) {

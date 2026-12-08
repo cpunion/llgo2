@@ -83,6 +83,13 @@ void __llgo2_dispatch_makefunc(void* ctxt, void* caller_sp, void* sret_buf, void
 #else
 #define LLGO2_ASM_SYM(name) name
 #endif
+#ifdef __linux__
+#define LLGO2_ELF_FUNC_TYPE(name) ".type " LLGO2_ASM_SYM(name) ", %function\n"
+#define LLGO2_ELF_FUNC_SIZE(name) ".size " LLGO2_ASM_SYM(name) ", .-" LLGO2_ASM_SYM(name) "\n"
+#else
+#define LLGO2_ELF_FUNC_TYPE(name) ""
+#define LLGO2_ELF_FUNC_SIZE(name) ""
+#endif
 #ifdef _WIN32
 #define LLGO2_CFI(dir) ""
 #else
@@ -102,6 +109,7 @@ extern void __llgo2_reflectcall_arm64(
 __asm__(
     ".text\n"
     ".p2align 2\n"
+    LLGO2_ELF_FUNC_TYPE("__llgo2_reflectcall_arm64")
     ".globl " LLGO2_ASM_SYM("__llgo2_reflectcall_arm64") "\n"
     LLGO2_ASM_SYM("__llgo2_reflectcall_arm64") ":\n"
     LLGO2_CFI(".cfi_startproc")
@@ -163,6 +171,7 @@ __asm__(
     LLGO2_CFI(".cfi_def_cfa sp, 0")
     "  ret\n"
     LLGO2_CFI(".cfi_endproc")
+    LLGO2_ELF_FUNC_SIZE("__llgo2_reflectcall_arm64")
 );
 
 // reflect.makeFuncStub & reflect.methodValueCall (ARM64)
@@ -229,13 +238,17 @@ __asm__(
 __asm__(
     ".text\n"
     ".p2align 2\n"
+    LLGO2_ELF_FUNC_TYPE("reflect.makeFuncStub")
     ".globl " LLGO2_ASM_SYM("reflect.makeFuncStub") "\n"
     LLGO2_ASM_SYM("reflect.makeFuncStub") ":\n"
     LLGO2_ARM64_MAKEFUNC_BODY("0")
+    LLGO2_ELF_FUNC_SIZE("reflect.makeFuncStub")
     ".p2align 2\n"
+    LLGO2_ELF_FUNC_TYPE("reflect.methodValueCall")
     ".globl " LLGO2_ASM_SYM("reflect.methodValueCall") "\n"
     LLGO2_ASM_SYM("reflect.methodValueCall") ":\n"
     LLGO2_ARM64_MAKEFUNC_BODY("1")
+    LLGO2_ELF_FUNC_SIZE("reflect.methodValueCall")
 );
 
 #elif defined(__x86_64__)
@@ -251,6 +264,7 @@ extern void __llgo2_reflectcall_amd64(
 __asm__(
     ".text\n"
     ".p2align 4\n"
+    LLGO2_ELF_FUNC_TYPE("__llgo2_reflectcall_amd64")
     ".globl " LLGO2_ASM_SYM("__llgo2_reflectcall_amd64") "\n"
     LLGO2_ASM_SYM("__llgo2_reflectcall_amd64") ":\n"
     "  .cfi_startproc\n"
@@ -317,6 +331,7 @@ __asm__(
     "  .cfi_def_cfa %rsp, 8\n"
     "  retq\n"
     "  .cfi_endproc\n"
+    LLGO2_ELF_FUNC_SIZE("__llgo2_reflectcall_amd64")
 );
 
 #define LLGO2_AMD64_MAKEFUNC_BODY(is_method_imm) \
@@ -364,13 +379,17 @@ __asm__(
 __asm__(
     ".text\n"
     ".p2align 4\n"
+    LLGO2_ELF_FUNC_TYPE("reflect.makeFuncStub")
     ".globl " LLGO2_ASM_SYM("reflect.makeFuncStub") "\n"
     LLGO2_ASM_SYM("reflect.makeFuncStub") ":\n"
     LLGO2_AMD64_MAKEFUNC_BODY("0")
+    LLGO2_ELF_FUNC_SIZE("reflect.makeFuncStub")
     ".p2align 4\n"
+    LLGO2_ELF_FUNC_TYPE("reflect.methodValueCall")
     ".globl " LLGO2_ASM_SYM("reflect.methodValueCall") "\n"
     LLGO2_ASM_SYM("reflect.methodValueCall") ":\n"
     LLGO2_AMD64_MAKEFUNC_BODY("1")
+    LLGO2_ELF_FUNC_SIZE("reflect.methodValueCall")
 );
 
 #else

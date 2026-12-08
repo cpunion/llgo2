@@ -462,7 +462,7 @@ func (c *Cache) GetOrCompileRuntimeForTarget(runtimeC string, spec *target.Spec,
 	} else if goos == "windows" {
 		extraCCFlags = []string{"-c", optFlag, "-ffunction-sections", "-fdata-sections"}
 	} else {
-		extraCCFlags = []string{"-c", optFlag, "-ffunction-sections", "-fdata-sections", "-fvisibility=hidden", "-funwind-tables", "-fexceptions"}
+		extraCCFlags = []string{"-c", optFlag, "-ffunction-sections", "-fdata-sections", "-fvisibility=hidden", "-funwind-tables", "-fexceptions", "-fno-omit-frame-pointer"}
 		if goos == "darwin" {
 			extraCCFlags = append(extraCCFlags, "-mmacosx-version-min=14.0")
 		}

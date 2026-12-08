@@ -2440,6 +2440,7 @@ void __llgo2_fast_lock_u32(uint32_t* mu) { (void)mu; }
 void __llgo2_fast_unlock_u32(uint32_t* mu) { (void)mu; }
 void __llgo2_futex_wait_sys(uint32_t* addr, uint32_t expected) { (void)addr; (void)expected; }
 void __llgo2_futex_wake_n(uint32_t* addr, int32_t n) { (void)addr; (void)n; }
+int64_t __llgo2_get_auxv(uintptr_t* out, int64_t cap) { (void)out; (void)cap; return 0; }
 void __llgo2_entersyscall(void) {}
 void __llgo2_exitsyscall(void) {}
 uintptr_t __llgo2_linux_syscall6(uintptr_t trap, uintptr_t a1, uintptr_t a2, uintptr_t a3,

@@ -462,7 +462,7 @@ func reflectGrowslice(elemT unsafe.Pointer, old rtSliceHdr, num int) rtSliceHdr 
 	}
 	nd := rtAllocTyped(elemT, int64(ncap))
 	if old.Len > 0 && old.Data != nil && esz > 0 {
-		rtMemmove(nd, old.Data, esz*int64(old.Len), false)
+		rtWBMemmove(nd, old.Data, esz*int64(old.Len))
 	}
 	return rtSliceHdr{Data: nd, Len: old.Len, Cap: ncap}
 }

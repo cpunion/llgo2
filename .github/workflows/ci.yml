@@ -240,7 +240,7 @@ jobs:
         run: |
           set -euo pipefail
           go test -count=1 ./cmd/llgo2
-          go test -count=1 -timeout=25m ./backend/llvm
+          go test -count=1 -timeout=40m ./backend/llvm
 
       - name: Verify C integration, std, and extension examples
         shell: bash

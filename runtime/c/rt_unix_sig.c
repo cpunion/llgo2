@@ -206,21 +206,29 @@ __asm__(
 #ifdef __APPLE__
     ".globl ___llgo2_sigpanic_trampoline\n"
     "___llgo2_sigpanic_trampoline:\n"
-#else
-    ".globl __llgo2_sigpanic_trampoline\n"
-    "__llgo2_sigpanic_trampoline:\n"
-#endif
     "  .cfi_startproc\n"
     "  .cfi_def_cfa x29, 16\n"
     "  .cfi_offset x30, -8\n"
     "  .cfi_offset x29, -16\n"
-#ifdef __APPLE__
     "  bl ___llgo2_sigpanic_throw\n"
-#else
-    "  bl __llgo2_sigpanic_throw\n"
-#endif
     "  brk #1\n"
     "  .cfi_endproc\n"
+#else
+    ".type __llgo2_sigpanic_trampoline, %function\n"
+    ".globl __llgo2_sigpanic_trampoline\n"
+    "__llgo2_sigpanic_trampoline:\n"
+    "  .cfi_startproc\n"
+    "  .cfi_signal_frame\n"
+    "  .cfi_return_column 16\n"
+    "  .cfi_def_cfa x29, 32\n"
+    "  .cfi_offset x29, -32\n"
+    "  .cfi_offset x16, -24\n"
+    "  .cfi_offset x30, -16\n"
+    "  bl __llgo2_sigpanic_throw\n"
+    "  brk #1\n"
+    "  .cfi_endproc\n"
+    ".size __llgo2_sigpanic_trampoline, .-__llgo2_sigpanic_trampoline\n"
+#endif
 );
 #elif defined(__x86_64__)
 extern void __llgo2_sigpanic_trampoline(void);
@@ -230,19 +238,32 @@ __asm__(
 #ifdef __APPLE__
     ".globl ___llgo2_sigpanic_trampoline\n"
     "___llgo2_sigpanic_trampoline:\n"
-#else
-    ".globl __llgo2_sigpanic_trampoline\n"
-    "__llgo2_sigpanic_trampoline:\n"
-#endif
     "  .cfi_startproc\n"
     "  .cfi_def_cfa %rsp, 8\n"
-#ifdef __APPLE__
+    "  pushq %rbp\n"
+    "  .cfi_def_cfa_offset 16\n"
+    "  .cfi_offset %rbp, -16\n"
+    "  movq %rsp, %rbp\n"
+    "  .cfi_def_cfa_register %rbp\n"
     "  callq ___llgo2_sigpanic_throw\n"
-#else
-    "  callq __llgo2_sigpanic_throw\n"
-#endif
     "  ud2\n"
     "  .cfi_endproc\n"
+#else
+    ".type __llgo2_sigpanic_trampoline, %function\n"
+    ".globl __llgo2_sigpanic_trampoline\n"
+    "__llgo2_sigpanic_trampoline:\n"
+    "  .cfi_startproc\n"
+    "  .cfi_def_cfa %rsp, 8\n"
+    "  pushq %rbp\n"
+    "  .cfi_def_cfa_offset 16\n"
+    "  .cfi_offset %rbp, -16\n"
+    "  movq %rsp, %rbp\n"
+    "  .cfi_def_cfa_register %rbp\n"
+    "  callq __llgo2_sigpanic_throw\n"
+    "  ud2\n"
+    "  .cfi_endproc\n"
+    ".size __llgo2_sigpanic_trampoline, .-__llgo2_sigpanic_trampoline\n"
+#endif
 );
 #endif
 
@@ -272,9 +293,11 @@ static void llgo2_fault_sigaction(int sig, siginfo_t* si, void* uap) {
 #elif defined(__linux__) && defined(__aarch64__)
     uintptr_t fpc = (uintptr_t)uc->uc_mcontext.pc;
     uintptr_t orig_sp = (uintptr_t)uc->uc_mcontext.sp;
-    uintptr_t new_sp = (orig_sp - 16u) & ~(uintptr_t)15u;
+    uintptr_t new_sp = (orig_sp - 32u) & ~(uintptr_t)15u;
     ((uintptr_t*)new_sp)[0] = (uintptr_t)uc->uc_mcontext.regs[29];
     ((uintptr_t*)new_sp)[1] = (fpc == faddr) ? (uintptr_t)uc->uc_mcontext.regs[30] : (fpc + 4u);
+    ((uintptr_t*)new_sp)[2] = (uintptr_t)uc->uc_mcontext.regs[30];
+    ((uintptr_t*)new_sp)[3] = 0;
     uc->uc_mcontext.sp = new_sp;
     uc->uc_mcontext.regs[29] = new_sp;
     uc->uc_mcontext.pc = (uintptr_t)__llgo2_sigpanic_trampoline;

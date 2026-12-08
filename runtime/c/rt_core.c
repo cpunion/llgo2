@@ -599,3 +599,29 @@ void __llgo2_futex_wait_sys(uint32_t* addr, uint32_t expected) {
 void __llgo2_futex_wake_n(uint32_t* addr, int32_t n) {
     llgo2_futex_wake((_Atomic uint32_t*)addr, n);
 }
+
+int64_t __llgo2_get_auxv(uintptr_t* out, int64_t cap) {
+    if (!out || cap <= 0) return 0;
+#if defined(__linux__) && LLGO2_HAS_PTHREAD
+    int fd = open("/proc/self/auxv", O_RDONLY);
+    if (fd < 0) return 0;
+    size_t max_bytes = (size_t)cap * sizeof(uintptr_t);
+    size_t total = 0;
+    while (total < max_bytes) {
+        ssize_t n = read(fd, (char*)out + total, max_bytes - total);
+        if (n <= 0) break;
+        total += (size_t)n;
+    }
+    close(fd);
+    int64_t words = (int64_t)(total / sizeof(uintptr_t));
+    words &= ~1LL;
+    if (words >= 2 && out[words - 2] == 0 && out[words - 1] == 0) {
+        words -= 2;
+    }
+    return words;
+#else
+    (void)out;
+    (void)cap;
+    return 0;
+#endif
+}

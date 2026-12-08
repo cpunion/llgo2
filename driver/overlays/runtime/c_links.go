@@ -353,6 +353,9 @@ func rtStackAllCapture(out *uintptr, cap int64) int64
 //go:linkname rtSigEnable C.__llgo2_sig_enable
 func rtSigEnable(sig uint32)
 
+//go:linkname rtGetAuxv C.__llgo2_get_auxv
+func rtGetAuxv(out *uintptr, cap int64) int64
+
 //go:linkname rtSigDisable C.__llgo2_sig_disable
 func rtSigDisable(sig uint32)
 

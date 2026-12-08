@@ -665,6 +665,9 @@ func main() {
 
 	// Layer 2b: verify LLGO2_ESP_CLANG IR-handoff invocation contract when EmitObject=true.
 	t.Run("layer2-esp32-ir-handoff-contract", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX shell mock clang script")
+		}
 		shimDir := t.TempDir()
 		argsLog := filepath.Join(shimDir, "args.txt")
 		irLog := filepath.Join(shimDir, "handoff.ll")

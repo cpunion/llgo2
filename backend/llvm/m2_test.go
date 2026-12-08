@@ -350,5 +350,5 @@ func execBinary(t *testing.T, bin string) (string, string) {
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("exec %s failed: %v\nstderr:\n%s", bin, err, errBuf.String())
 	}
-	return outBuf.String(), errBuf.String()
+	return strings.ReplaceAll(outBuf.String(), "\r\n", "\n"), strings.ReplaceAll(errBuf.String(), "\r\n", "\n")
 }

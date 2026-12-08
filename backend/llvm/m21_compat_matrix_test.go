@@ -258,7 +258,7 @@ func TestM21UnmodifiedGOROOTStdlibSmoke(t *testing.T) {
 				Opts:     backend.Options{OptLevel: backend.OptO2},
 				CacheDir: cacheDir,
 				RuntimeC: rtC,
-				Args:     []string{"-test.short"},
+				Args:     []string{"-test.short", "-test.v"},
 			})
 			if err != nil {
 				t.Fatalf("TestModule(%s) error: %v", pkg, err)

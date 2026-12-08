@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -356,9 +357,23 @@ func linkEmbeddedTarget(spec *target.Spec, objs []string, runtimeObj string, ext
 		}
 		return nil
 	}
-	lld, err := findLLDTool("ld.lld")
-	if err != nil {
-		return err
+	var (
+		lld  string
+		err  error
+		args []string
+	)
+	if runtime.GOOS == "windows" {
+		if lldBin, lerr := findLLDTool("lld"); lerr == nil {
+			lld = lldBin
+			args = []string{"-flavor", "gnu", "--gc-sections"}
+		}
+	}
+	if lld == "" {
+		lld, err = findLLDTool("ld.lld")
+		if err != nil {
+			return err
+		}
+		args = []string{"--gc-sections"}
 	}
 	hasScript := false
 	for _, f := range extraLibs {
@@ -367,7 +382,6 @@ func linkEmbeddedTarget(spec *target.Spec, objs []string, runtimeObj string, ext
 			break
 		}
 	}
-	args := []string{"--gc-sections"}
 	var tmpScriptDir string
 	if !hasScript && spec.LinkerScript != "" {
 		if _, serr := os.Stat(spec.LinkerScript); serr == nil {

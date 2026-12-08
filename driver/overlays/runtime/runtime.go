@@ -301,7 +301,14 @@ func runtimeNanotime() int64 {
 
 //go:linkname runtimeGetAuxv runtime.getAuxv
 func runtimeGetAuxv() []uintptr {
-	return nil
+	var buf [128]uintptr
+	n := rtGetAuxv(&buf[0], int64(len(buf)))
+	if n <= 0 {
+		return nil
+	}
+	out := make([]uintptr, n)
+	copy(out, buf[:n])
+	return out
 }
 
 //go:linkname runtimeMemmove runtime.memmove
