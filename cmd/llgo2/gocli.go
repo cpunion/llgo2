@@ -2,12 +2,10 @@ package main
 
 import (
 	"encoding/json"
-	"flag"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"unicode"
@@ -241,89 +239,26 @@ func expandPackagePattern(workDir, pattern string, includeTestsOnly bool) ([]str
 	return pkgDirs, nil
 }
 
-func runGoPassthrough(sub string, args []string) {
-	goBin := "go"
-	if gr := resolveGOROOT(); gr != "" {
-		cand := filepath.Join(gr, "bin", "go")
-		if _, err := os.Stat(cand); err == nil {
-			goBin = cand
-		}
-	}
-	cmdArgs := append([]string{sub}, args...)
-	cmd := exec.Command(goBin, cmdArgs...)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		if ee, ok := err.(*exec.ExitError); ok {
-			os.Exit(ee.ExitCode())
-		}
-		fatal(err)
-	}
-}
-
-func runVersionCmd(args []string) {
-	fs := flag.NewFlagSet("version", flag.ExitOnError)
-	mFlag := fs.Bool("m", false, "print module information of binary")
-	vFlag := fs.Bool("v", false, "report unrecognized files")
-	_ = fs.Parse(args)
-	if *mFlag || *vFlag || fs.NArg() > 0 {
-		runGoPassthrough("version", args)
-		return
-	}
-	goos := runtime.GOOS
-	if v := os.Getenv("GOOS"); v != "" {
-		goos = v
-	}
-	goarch := runtime.GOARCH
-	if v := os.Getenv("GOARCH"); v != "" {
-		goarch = v
-	}
-	fmt.Printf("llgo2 version go1.27 %s/%s (llvm-22)\n", goos, goarch)
-}
-
-func runEnvCmd(args []string) {
-	fs := flag.NewFlagSet("env", flag.ExitOnError)
-	jsonFlag := fs.Bool("json", false, "output environment variables as JSON")
-	_ = fs.Parse(args)
-	if fs.NArg() == 0 && !*jsonFlag {
-		// Delegate base Go env and append LLGO2-specific variables cleanly.
-		for k, v := range collectLLGO2EnvMap() {
-			if k == "LLGO2_ROOT" || k == "LLGO2_CACHE" || k == "GOWORK" || k == "GOFLAGS" {
-				fmt.Printf("%s=%q\n", k, v)
-			}
-		}
-		runGoPassthrough("env", nil)
-		return
-	}
-	envMap := collectLLGO2EnvMap()
-	if *jsonFlag {
-		if fs.NArg() == 0 {
-			data, _ := json.MarshalIndent(envMap, "", "\t")
-			fmt.Println(string(data))
-			return
-		}
-		sub := make(map[string]string, fs.NArg())
-		for _, k := range fs.Args() {
-			sub[k] = lookupEnvVar(envMap, k)
-		}
-		data, _ := json.MarshalIndent(sub, "", "\t")
-		fmt.Println(string(data))
-		return
-	}
-	for _, k := range fs.Args() {
-		fmt.Println(lookupEnvVar(envMap, k))
-	}
-}
-
 func collectLLGO2EnvMap() map[string]string {
 	m := map[string]string{}
-	goBin := filepath.Join(resolveGOROOT(), "bin", "go")
-	if out, err := exec.Command(goBin, "env", "-json").Output(); err == nil {
-		_ = json.Unmarshal(out, &m)
+	if goBin, err := findRealGoTool(); err == nil {
+		cmd := exec.Command(goBin, "env", "-json")
+		cmd.Env = passthroughEnv()
+		if out, err := cmd.Output(); err == nil {
+			_ = json.Unmarshal(out, &m)
+		}
 	}
-	m["LLGO2_ROOT"] = resolveLLGO2RootDir()
-	m["LLGO2_CACHE"] = resolveCacheDir()
+	root := resolveLLGO2RootDir()
+	cache := resolveCacheDir()
+	m["LLGO2_ROOT"] = root
+	m["LLGO2_CACHE"] = cache
+	m["LLGO_ROOT"] = root
+	m["LLGO_BUILD_CACHE"] = cache
+	m["LLGO_LLVM_VERSION"] = detectLLVMVersion()
+	if root != "" {
+		m["LLGO2_TARGETS_DIR"] = filepath.Join(root, "targets")
+		m["LLGO_TARGETS_DIR"] = filepath.Join(root, "targets")
+	}
 	if m["GOVERSION"] == "" {
 		m["GOVERSION"] = "go1.27"
 	}
@@ -377,63 +312,6 @@ func resolveGOBIN() string {
 		return filepath.Join(home, "go", "bin")
 	}
 	return ""
-}
-
-func runCleanCmd(args []string) {
-	fs := flag.NewFlagSet("clean", flag.ExitOnError)
-	cacheFlag := fs.Bool("cache", false, "remove the entire llgo2 build cache")
-	testCacheFlag := fs.Bool("testcache", false, "expire all cached test results")
-	modCacheFlag := fs.Bool("modcache", false, "remove the entire module download cache")
-	_ = fs.Bool("i", false, "remove installed archive/binary")
-	nFlag := fs.Bool("n", false, "print clean commands without running them")
-	xFlag := fs.Bool("x", false, "print clean commands as they run")
-	_ = fs.Bool("r", false, "apply recursively")
-	_ = fs.Parse(args)
-
-	if *modCacheFlag {
-		runGoPassthrough("clean", args)
-		return
-	}
-	cdir := resolveCacheDir()
-	if *cacheFlag && cdir != "" {
-		if *nFlag || *xFlag {
-			fmt.Printf("rm -rf %s\n", cdir)
-		}
-		if !*nFlag {
-			if err := os.RemoveAll(cdir); err != nil {
-				fatal(err)
-			}
-		}
-		return
-	}
-	if *testCacheFlag && cdir != "" {
-		tdir := filepath.Join(cdir, "test")
-		if *nFlag || *xFlag {
-			fmt.Printf("rm -rf %s\n", tdir)
-		}
-		if !*nFlag {
-			_ = os.RemoveAll(tdir)
-		}
-		return
-	}
-	wd, _ := os.Getwd()
-	targets := []string{filepath.Join(wd, "a.out"), filepath.Join(wd, filepath.Base(wd))}
-	if fs.NArg() > 0 {
-		targets = nil
-		for _, a := range fs.Args() {
-			targets = append(targets, filepath.Join(wd, filepath.Base(a)))
-		}
-	}
-	for _, tp := range targets {
-		if st, err := os.Stat(tp); err == nil && !st.IsDir() {
-			if *nFlag || *xFlag {
-				fmt.Printf("rm -f %s\n", tp)
-			}
-			if !*nFlag {
-				_ = os.Remove(tp)
-			}
-		}
-	}
 }
 
 func copyExecutableFile(src, dst string) error {

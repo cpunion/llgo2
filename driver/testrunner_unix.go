@@ -10,9 +10,12 @@ import (
 	"syscall"
 )
 
-func runTestBinary(binPath, dir string, args []string) ([]byte, error) {
+func runTestBinary(binPath, dir string, args []string, stripGOFLAGS bool) ([]byte, error) {
 	cmd := exec.Command(binPath, args...)
 	cmd.Dir = dir
+	if stripGOFLAGS {
+		cmd.Env = filterOutEnvVar(os.Environ(), "GOFLAGS")
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var buf bytes.Buffer
 	cmd.Stdout = &buf

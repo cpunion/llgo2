@@ -25,7 +25,10 @@ type TestModuleRequest struct {
 	RuntimeC        string
 	ExtraLibs       []string
 	Args            []string
+	ExecCmd         []string // Optional -exec command wrapper
+	BuildMode       string   // "", "exe", "c-archive", "c-shared"
 	CompileOnly     bool
+	KeepBinary      bool   // Keep compiled test binary at OutputPath (e.g. -o / -cpuprofile / -memprofile)
 	OutputPath      string
 	Overlay         map[string]string
 	ModFile         string
@@ -34,6 +37,7 @@ type TestModuleRequest struct {
 	VerbosePkgs     bool
 	StringOverrides map[string]string
 	FieldTrackSym   string
+	StripEnvGOFLAGS bool // Strip GOFLAGS from test binary child environment
 }
 
 // TestResult holds the combined output and exit code of a `llgo2 test` run.
@@ -47,6 +51,7 @@ type discoveredTests struct {
 	pkgName    string
 	tests      []string
 	benchmarks []string
+	fuzzes     []string
 	hasMain    bool
 }
 
@@ -99,6 +104,7 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 
 	var intTests, extTests []string
 	var intBenches, extBenches []string
+	var intFuzzes, extFuzzes []string
 	hasIntTestMain := false
 	hasExtTestMain := false
 
@@ -160,6 +166,7 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 			extTestSources = append(extTestSources, frontend.SourceFile{Name: fullPath, Src: src})
 			extTests = append(extTests, dt.tests...)
 			extBenches = append(extBenches, dt.benchmarks...)
+			extFuzzes = append(extFuzzes, dt.fuzzes...)
 			if dt.hasMain {
 				hasExtTestMain = true
 			}
@@ -170,6 +177,7 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 			intTestSources = append(intTestSources, frontend.SourceFile{Name: fullPath, Src: src})
 			intTests = append(intTests, dt.tests...)
 			intBenches = append(intBenches, dt.benchmarks...)
+			intFuzzes = append(intFuzzes, dt.fuzzes...)
 			if dt.hasMain {
 				hasIntTestMain = true
 			}
@@ -256,8 +264,8 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 		return nil, err
 	}
 
-	needIntPkg := len(intTests) > 0 || len(intBenches) > 0 || hasIntTestMain
-	needExtPkg := len(extTests) > 0 || len(extBenches) > 0 || hasExtTestMain
+	needIntPkg := len(intTests) > 0 || len(intBenches) > 0 || len(intFuzzes) > 0 || hasIntTestMain
+	needExtPkg := len(extTests) > 0 || len(extBenches) > 0 || len(extFuzzes) > 0 || hasExtTestMain
 
 	var mainSrc strings.Builder
 	mainSrc.WriteString("package main\n\nimport (\n")
@@ -292,8 +300,16 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 		fmt.Fprintf(&mainSrc, "\t{Name: %q, F: _extpkg.%s},\n", bn, bn)
 	}
 	mainSrc.WriteString("}\n\n")
+	mainSrc.WriteString("var fuzzTargets = []testing.InternalFuzzTarget{\n")
+	for _, fn := range intFuzzes {
+		fmt.Fprintf(&mainSrc, "\t{Name: %q, Fn: _testpkg.%s},\n", fn, fn)
+	}
+	for _, fn := range extFuzzes {
+		fmt.Fprintf(&mainSrc, "\t{Name: %q, Fn: _extpkg.%s},\n", fn, fn)
+	}
+	mainSrc.WriteString("}\n\n")
 	mainSrc.WriteString("//go:linkname llgo2TestBinary testing.testBinary\nvar llgo2TestBinary string\n\nfunc init() { llgo2TestBinary = \"1\" }\n\nfunc main() {\n")
-	mainSrc.WriteString("\tm := testing.MainStart(testdeps.TestDeps{}, tests, benchmarks, nil, nil)\n")
+	mainSrc.WriteString("\tm := testing.MainStart(testdeps.TestDeps{}, tests, benchmarks, fuzzTargets, nil)\n")
 	if hasIntTestMain {
 		mainSrc.WriteString("\t_testpkg.TestMain(m)\n\tos.Exit(0)\n")
 	} else if hasExtTestMain {
@@ -312,7 +328,7 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 		exeSuffix = ".exe"
 	}
 	binPath := filepath.Join(tmpDir, "test.bin"+exeSuffix)
-	if req.CompileOnly {
+	if req.CompileOnly || req.KeepBinary {
 		if req.OutputPath != "" {
 			if abs, aerr := filepath.Abs(req.OutputPath); aerr == nil {
 				binPath = abs
@@ -337,6 +353,7 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 		ExtraPkgs:       extraPkgs,
 		ModFile:         req.ModFile,
 		ModMode:         req.ModMode,
+		BuildMode:       req.BuildMode,
 		ForceRebuild:    req.ForceRebuild,
 		VerbosePkgs:     req.VerbosePkgs,
 		RuntimeC:        req.RuntimeC,
@@ -366,7 +383,16 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 	if !hasTimeout {
 		runArgs = append(runArgs, "-test.timeout=10m0s")
 	}
-	out, runErr := runTestBinary(binPath, absPkgDir, runArgs)
+	execBin := binPath
+	execArgs := runArgs
+	if len(req.ExecCmd) > 0 {
+		execBin = req.ExecCmd[0]
+		execArgs = make([]string, 0, len(req.ExecCmd)+len(runArgs))
+		execArgs = append(execArgs, req.ExecCmd[1:]...)
+		execArgs = append(execArgs, binPath)
+		execArgs = append(execArgs, runArgs...)
+	}
+	out, runErr := runTestBinary(execBin, absPkgDir, execArgs, req.StripEnvGOFLAGS)
 	res := &TestResult{
 		Tests:  allTestNames,
 		Output: string(out),
@@ -519,6 +545,8 @@ func discoverTestsInFile(filename, src string) (discoveredTests, error) {
 			out.tests = append(out.tests, name)
 		} else if strings.HasPrefix(name, "Benchmark") && (len(name) == 9 || !isLowerASCII(name[9])) {
 			out.benchmarks = append(out.benchmarks, name)
+		} else if strings.HasPrefix(name, "Fuzz") && (len(name) == 4 || !isLowerASCII(name[4])) {
+			out.fuzzes = append(out.fuzzes, name)
 		}
 	}
 	return out, nil
@@ -526,4 +554,15 @@ func discoverTestsInFile(filename, src string) (discoveredTests, error) {
 
 func isLowerASCII(c byte) bool {
 	return c >= 'a' && c <= 'z'
+}
+
+func filterOutEnvVar(env []string, key string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, prefix) {
+			out = append(out, kv)
+		}
+	}
+	return out
 }

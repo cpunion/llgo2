@@ -64,6 +64,12 @@ func runToolCompile(args []string) {
 			hasEq = true
 		}
 		switch flagName {
+		case "-V":
+			fmt.Printf("compile version llgo2 %s/%s\n", currentGOOS(), currentGOARCH())
+			return
+		case "-h", "-help", "--help":
+			fmt.Fprintln(os.Stderr, "usage: llgo2 tool compile [-V] [-B] [-C] [-N] [-l] [-m] [-c N] [-complete] [-std] [-e] [-lang ver] [-d flags] file.go...")
+			return
 		case "-o":
 			outPath = flagVal
 		case "-p":
@@ -91,6 +97,8 @@ func runToolCompile(args []string) {
 			goExperiment = flagVal
 		case "-C":
 			errorCheck = true
+		case "-B", "-N", "-l", "-m", "-c":
+			// Accepted for Go / LLGo tool compile compatibility.
 		case "-d":
 			if strings.Contains(flagVal, "panic") {
 				errorCheck = true

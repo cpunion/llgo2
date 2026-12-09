@@ -3,6 +3,7 @@ package driver
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"reflect"
 	"sort"
@@ -29,11 +30,55 @@ type unitBuildExtra struct {
 	maySuspendExt   *coro.ExternalMaySuspend
 }
 
-// ParseLDFlags parses Go linker flags relevant to llgo2 compilation:
+// LDFlagsSpec holds parsed Go -ldflags options supported by llgo2.
+type LDFlagsSpec struct {
+	StringOverrides map[string]string
+	FieldTrackSym   string
+	StripSym        bool
+	StripDebug      bool
+	ExtLD           string
+	ExtLDFlags      []string
+}
+
+// GCFlagsSpec holds parsed Go -gcflags options supported by llgo2.
+type GCFlagsSpec struct {
+	Lang             string
+	DisableOpt       bool // -N
+	DisableInline    bool // -l
+	EscapeDiagLevel  int  // -m (repeatable)
+	FloatToUint32Sat bool // -d=converthash=qy
+}
+
+func stripAllPatternPrefix(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	// Check for Go package pattern prefix like `all=...` or `pkg=...` before first flag.
+	if !strings.HasPrefix(s, "-") {
+		if eq := strings.IndexByte(s, '='); eq > 0 {
+			pat := strings.TrimSpace(s[:eq])
+			if pat != "all" && pat != "." && pat != "./..." {
+				return "", fmt.Errorf("per-package flag pattern %q is not supported; use unpatterned or all=", pat)
+			}
+			s = strings.TrimSpace(s[eq+1:])
+		}
+	}
+	return s, nil
+}
+
+// ParseLDFlagsFull parses Go linker flags supported by llgo2:
 //   - -X importpath.name=value (and legacy -X importpath.name value)
 //   - -k=importpath.name (and -k importpath.name) for GOEXPERIMENT=fieldtrack
-func ParseLDFlags(raw string) (stringOverrides map[string]string, fieldTrackSym string) {
-	args := splitFlagWords(raw)
+//   - -s (omit symbol table), -w (omit DWARF), -compressdwarf
+//   - -extld <linker>, -extldflags <flags>
+func ParseLDFlagsFull(raw string) (LDFlagsSpec, error) {
+	var spec LDFlagsSpec
+	cleaned, err := stripAllPatternPrefix(raw)
+	if err != nil {
+		return spec, err
+	}
+	args := splitFlagWords(cleaned)
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
@@ -42,36 +87,129 @@ func ParseLDFlags(raw string) (stringOverrides map[string]string, fieldTrackSym 
 				i++
 				kv := args[i]
 				if eq := strings.IndexByte(kv, '='); eq > 0 {
-					if stringOverrides == nil {
-						stringOverrides = make(map[string]string)
+					if spec.StringOverrides == nil {
+						spec.StringOverrides = make(map[string]string)
 					}
-					stringOverrides[kv[:eq]] = kv[eq+1:]
+					spec.StringOverrides[kv[:eq]] = kv[eq+1:]
 				} else if i+1 < len(args) {
 					i++
-					if stringOverrides == nil {
-						stringOverrides = make(map[string]string)
+					if spec.StringOverrides == nil {
+						spec.StringOverrides = make(map[string]string)
 					}
-					stringOverrides[kv] = args[i]
+					spec.StringOverrides[kv] = args[i]
 				}
 			}
 		case strings.HasPrefix(a, "-X="):
 			kv := strings.TrimPrefix(a, "-X=")
 			if eq := strings.IndexByte(kv, '='); eq > 0 {
-				if stringOverrides == nil {
-					stringOverrides = make(map[string]string)
+				if spec.StringOverrides == nil {
+					spec.StringOverrides = make(map[string]string)
 				}
-				stringOverrides[kv[:eq]] = kv[eq+1:]
+				spec.StringOverrides[kv[:eq]] = kv[eq+1:]
 			}
 		case a == "-k":
 			if i+1 < len(args) {
 				i++
-				fieldTrackSym = args[i]
+				spec.FieldTrackSym = args[i]
 			}
 		case strings.HasPrefix(a, "-k="):
-			fieldTrackSym = strings.TrimPrefix(a, "-k=")
+			spec.FieldTrackSym = strings.TrimPrefix(a, "-k=")
+		case a == "-s":
+			spec.StripSym = true
+		case a == "-w":
+			spec.StripDebug = true
+		case a == "-compressdwarf" || strings.HasPrefix(a, "-compressdwarf="):
+			// Accepted for Go compatibility.
+		case a == "-extld":
+			if i+1 < len(args) {
+				i++
+				spec.ExtLD = args[i]
+			}
+		case strings.HasPrefix(a, "-extld="):
+			spec.ExtLD = strings.TrimPrefix(a, "-extld=")
+		case a == "-extldflags":
+			if i+1 < len(args) {
+				i++
+				spec.ExtLDFlags = append(spec.ExtLDFlags, splitFlagWords(args[i])...)
+			}
+		case strings.HasPrefix(a, "-extldflags="):
+			spec.ExtLDFlags = append(spec.ExtLDFlags, splitFlagWords(strings.TrimPrefix(a, "-extldflags="))...)
 		}
 	}
-	return stringOverrides, fieldTrackSym
+	return spec, nil
+}
+
+// ParseLDFlags parses Go linker flags relevant to llgo2 compilation:
+//   - -X importpath.name=value (and legacy -X importpath.name value)
+//   - -k=importpath.name (and -k importpath.name) for GOEXPERIMENT=fieldtrack
+func ParseLDFlags(raw string) (stringOverrides map[string]string, fieldTrackSym string) {
+	spec, _ := ParseLDFlagsFull(raw)
+	return spec.StringOverrides, spec.FieldTrackSym
+}
+
+// ParseGCFlags parses Go compiler flags (-gcflags) supported by llgo2 and rejects
+// gc-internal flags that have no meaningful implementation.
+func ParseGCFlags(raw string) (GCFlagsSpec, error) {
+	var spec GCFlagsSpec
+	cleaned, err := stripAllPatternPrefix(raw)
+	if err != nil {
+		return spec, err
+	}
+	args := splitFlagWords(cleaned)
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		name := a
+		val := ""
+		hasEq := false
+		if eq := strings.IndexByte(a, '='); eq > 0 {
+			name = a[:eq]
+			val = a[eq+1:]
+			hasEq = true
+		}
+		switch name {
+		case "-lang":
+			if !hasEq {
+				if i+1 >= len(args) {
+					return spec, fmt.Errorf("-gcflags: -lang requires a version argument")
+				}
+				i++
+				val = args[i]
+			}
+			spec.Lang = val
+		case "-N":
+			spec.DisableOpt = true
+		case "-l":
+			if !hasEq || val == "" || val == "1" || val == "true" {
+				spec.DisableInline = true
+			} else if val == "0" || val == "false" {
+				spec.DisableInline = false
+			}
+		case "-m":
+			if !hasEq || val == "" || val == "true" {
+				spec.EscapeDiagLevel++
+			} else if val == "2" {
+				spec.EscapeDiagLevel += 2
+			} else if val == "1" {
+				spec.EscapeDiagLevel++
+			}
+		case "-d":
+			if !hasEq {
+				if i+1 >= len(args) {
+					return spec, fmt.Errorf("-gcflags: -d requires an argument")
+				}
+				i++
+				val = args[i]
+			}
+			if strings.Contains(val, "converthash=qy") {
+				spec.FloatToUint32Sat = true
+			}
+		case "-B", "-e", "-complete", "-std", "-c":
+			// Accepted cleanly.
+		case "-live", "-race", "-msan", "-asan", "-wb", "-smallframes", "-shared", "-dynlink", "-+", "-h":
+			return spec, fmt.Errorf("unsupported -gcflags option %q in llgo2", name)
+		}
+	}
+	return spec, nil
 }
 
 // HasGoExperiment reports whether the named experiment is enabled via GOEXPERIMENT.
