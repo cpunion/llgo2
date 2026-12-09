@@ -422,6 +422,36 @@ func loopBodyHasEscape(stmts []Stmt, outerLabel StrID, innerLoopDepth int) bool 
 // Finite pure data-processing loops (e.g. strconv.formatBits, aes.cryptBlocks,
 // maps.getWithKey, slices/sort) stay 100% native code with lightweight GC STW
 // safepoints instead of infecting their transitive callers into coroutines.
+func countLoopStmts(stmts []Stmt, limit int) int {
+	n := 0
+	for i := range stmts {
+		n++
+		if n >= limit {
+			return n
+		}
+		s := &stmts[i]
+		if len(s.Body) > 0 {
+			n += countLoopStmts(s.Body, limit-n)
+			if n >= limit {
+				return n
+			}
+		}
+		if len(s.ElseBody) > 0 {
+			n += countLoopStmts(s.ElseBody, limit-n)
+			if n >= limit {
+				return n
+			}
+		}
+		if len(s.Post) > 0 {
+			n += countLoopStmts(s.Post, limit-n)
+			if n >= limit {
+				return n
+			}
+		}
+	}
+	return n
+}
+
 func NeedsLoopPreempt(pkg *Package, st *Stmt) bool {
 	if st == nil || st.Kind != StmtFor {
 		return false
@@ -435,10 +465,16 @@ func NeedsLoopPreempt(pkg *Package, st *Stmt) bool {
 		if !loopBodyHasEscape(st.Body, st.Label, 0) {
 			return true
 		}
-		var bodyAtomic, bodyCAS bool
-		scanStmtsAtomics(pkg, st.Body, &bodyAtomic, &bodyCAS)
-		if bodyAtomic && !bodyCAS {
-			return true
+		// Only treat small unconditional `for {}` loops containing atomic loads
+		// as spin-wait loops requiring cooperative preemption; large dispatch/interpreter
+		// loops (e.g. switch loops checking a cancellation atomic) keep GC STW safepoints
+		// without being forced into stackless coroutines.
+		if countLoopStmts(st.Body, 17) <= 16 {
+			var bodyAtomic, bodyCAS bool
+			scanStmtsAtomics(pkg, st.Body, &bodyAtomic, &bodyCAS)
+			if bodyAtomic && !bodyCAS {
+				return true
+			}
 		}
 	}
 	return false

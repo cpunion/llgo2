@@ -527,6 +527,8 @@ constexpr RuntimeFnSpec kRuntimeFns[] = {
     {"__llgo2_coro_select_resume",         "ipppqq",   RF_Cold,                                        0},
     {"__llgo2_coro_spawn",                 "vpp",      RF_None,                                        0},
     {"__llgo2_coro_run_sync",              "vpp",      RF_None,                                        0},
+    {"__llgo2_coro_nosuspend_enter",       "v",        RF_NoUnwind,                                    0},
+    {"__llgo2_coro_nosuspend_exit",        "v",        RF_NoUnwind,                                    0},
     {"__llgo2_g_spawn",                    "vpp",      RF_None,                                        0},
     {"__llgo2_sleep_park_begin",           "p",        RF_NoUnwind,                                    0},
     {"__llgo2_sleep_park_commit",          "vp",       RF_NoUnwind,                                    0},

@@ -393,6 +393,8 @@ void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_b
                    name == "__llgo2_coro_set_susp_wb" ||
                    name == "__llgo2_coro_save_frame" ||
                    name == "__llgo2_coro_copy_payload" ||
+                   name == "__llgo2_coro_nosuspend_enter" ||
+                   name == "__llgo2_coro_nosuspend_exit" ||
                    name == "__llgo2_eh_dyn_defer_save" ||
                    name == "__llgo2_eh_dyn_defer_restore" ||
                    name == "__llgo2_sleep_park_begin" ||
