@@ -1134,6 +1134,27 @@ int optimize_and_emit(llgo2_session* sess,
             llgo2_result_free(out);
             return -1;
         }
+        // At -O0, promote non-escaping local allocas to SSA before precise GC
+        // lowering so dead local pointers (e.g. a finalized object whose last
+        // use precedes runtime.GC()) do not stay pinned in gc.allocas for the
+        // entire function activation (matching -O1..-O3 exact liveness).
+        if (opts->opt_level == 0) {
+            llvm::LoopAnalysisManager LAM0;
+            llvm::FunctionAnalysisManager FAM0;
+            llvm::CGSCCAnalysisManager CGAM0;
+            llvm::ModuleAnalysisManager MAM0;
+            llvm::PassBuilder PB0;
+            PB0.registerModuleAnalyses(MAM0);
+            PB0.registerCGSCCAnalyses(CGAM0);
+            PB0.registerFunctionAnalyses(FAM0);
+            PB0.registerLoopAnalyses(LAM0);
+            PB0.crossRegisterProxies(LAM0, FAM0, CGAM0, MAM0);
+            llvm::ModulePassManager MPM0;
+            llvm::FunctionPassManager FPM0;
+            FPM0.addPass(llvm::SROAPass(llvm::SROAOptions::PreserveCFG));
+            MPM0.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(FPM0)));
+            MPM0.run(mod, MAM0);
+        }
         // 2B Optimized Late-Lower Precise Shadow Stack GC (post-inline, post-SROA, post-TLAB).
         run_late_lower_gc_frame(mod);
         llvm::SmallVector<char, 0> objBuf;
