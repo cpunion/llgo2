@@ -1,4 +1,4 @@
-package driver
+package obj
 
 import (
 	"debug/pe"
@@ -63,9 +63,9 @@ func TestExtractAndEmitWindowsPEObjPCLN(t *testing.T) {
 		t.Fatalf("static COFF symbol demo.Bar.specialized.1 must not be emitted into sidecar pcln object: %+v", seen)
 	}
 
-	pclnObj, replaces, err := ensureObjPCLNObj(objPath, "windows", "arm64", triple, tmp)
+	pclnObj, replaces, err := EnsurePCLNObj(objPath, "windows", "arm64", triple, tmp)
 	if err != nil {
-		t.Fatalf("ensureObjPCLNObj(windows) failed: %v", err)
+		t.Fatalf("EnsurePCLNObj(windows) failed: %v", err)
 	}
 	if replaces {
 		t.Fatalf("expected sidecar COFF object (replaces=false), got replaces=true")

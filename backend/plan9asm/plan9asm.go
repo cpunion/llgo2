@@ -1,4 +1,4 @@
-package driver
+package plan9asm
 
 import (
 	"bytes"
@@ -15,9 +15,9 @@ import (
 	"github.com/xgo-dev/llgo2/target"
 )
 
-// plan9AsmArchSupported reports whether p9ir supports translating Plan 9
+// ArchSupported reports whether p9ir supports translating Plan 9
 // assembly (.s) files for the given GOARCH.
-func plan9AsmArchSupported(goarch string) bool {
+func ArchSupported(goarch string) bool {
 	switch goarch {
 	case "amd64", "386", "arm", "arm64", "wasm":
 		return true
@@ -26,13 +26,13 @@ func plan9AsmArchSupported(goarch string) bool {
 	}
 }
 
-// translatePackageAsm binds a Go package's types2 declarations and layout to a
+// TranslatePackageAsm binds a Go package's types2 declarations and layout to a
 // Plan 9 assembly (.s) file and translates it directly into portable LLVM IR
 // text (.ll) via pure-Go github.com/cpunion/p9ir (zero CGo, zero LLVM C++).
 //
 // If the file contains no TEXT, DATA, or GLOBL directives (e.g. a pure comment
-// or guard stub), translatePackageAsm returns ("", nil).
-func translatePackageAsm(
+// or guard stub), TranslatePackageAsm returns ("", nil).
+func TranslatePackageAsm(
 	pkgPath string,
 	cp *frontend.CheckedPackage,
 	depPkgs map[string]*types2.Package,

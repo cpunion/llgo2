@@ -83,7 +83,7 @@ const (
 	OpStringLen     // Extract length of Go string
 	OpStringConcat  // Concatenate two Go strings (a, b, mem)
 	OpStringEq      // Compare two Go strings for equality (a, b, mem)
-	OpNilCheck      // Explicit nil check (Flags: FlagRecvNilCheck)
+	OpNilCheck      // Explicit nil check
 	OpMakeInterface // Box concrete value into interface
 	OpIfaceInvoke   // Dynamic interface method invocation
 	OpDeferPush     // Defer registration (eligible for OpenDefer lowering)
@@ -294,7 +294,7 @@ const (
 	FlagInBounds                            // Proven in-bounds (BCE elided)
 	FlagNoScan                              // Allocation contains no GC pointers
 	FlagEscapes                             // Allocation escapes to heap
-	FlagRecvNilCheck                        // Implicit method receiver nil check
+	_                                       // Reserved bit (wire compatibility with cshim_internal.h)
 	FlagCWrapSafe                           // ForeignCall wrapped with default enterC/exitC
 	FlagNonBlocking                         // ForeignCall proven/declared non-blocking (unwrapped)
 	FlagVariadicC                           // C ABI variadic call

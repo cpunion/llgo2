@@ -1,10 +1,9 @@
-package driver
+package backend
 
 import (
 	"sort"
 	"strings"
 
-	"github.com/xgo-dev/llgo2/backend"
 	"github.com/xgo-dev/llgo2/mir"
 )
 
@@ -34,7 +33,7 @@ func isLinkOnceODRSym(name string) bool {
 		strings.Contains(base, "[")
 }
 
-// shardBackendUnit partitions a large Low-MIR compilation unit (e.g. reflect,
+// ShardUnit partitions a large Low-MIR compilation unit (e.g. reflect,
 // math/big, syscall, runtime) into 2-4 balanced codegen units (CGUs) so LLVM
 // optimization and code generation execute concurrently across CPU cores on
 // cold builds.
@@ -51,9 +50,9 @@ func isLinkOnceODRSym(name string) bool {
 //     transitively references them (via MIR values or VTables), so LLVM never
 //     GlobalDCEs a linkonce_odr symbol needed by another shard and the linker
 //     deduplicates any shared copies.
-func shardBackendUnit(unit *backend.Unit) []*backend.Unit {
+func ShardUnit(unit *Unit) []*Unit {
 	if unit == nil || unit.EntryMain != "" || len(unit.Funcs) < 100 {
-		return []*backend.Unit{unit}
+		return []*Unit{unit}
 	}
 
 	availExtDecl := make(map[string]bool)
@@ -84,7 +83,7 @@ func shardBackendUnit(unit *backend.Unit) []*backend.Unit {
 	}
 
 	if len(localFuncs) < 220 {
-		return []*backend.Unit{unit}
+		return []*Unit{unit}
 	}
 
 	numShards := (len(localFuncs) + 179) / 180
@@ -95,7 +94,7 @@ func shardBackendUnit(unit *backend.Unit) []*backend.Unit {
 		numShards = maxByCount
 	}
 	if numShards < 2 {
-		return []*backend.Unit{unit}
+		return []*Unit{unit}
 	}
 
 	// LPT bin-packing by MIR value count so every shard compiles in balanced time.
@@ -130,7 +129,7 @@ func shardBackendUnit(unit *backend.Unit) []*backend.Unit {
 	}
 
 	// Prebuild external-only global declarations for shards 1..K-1.
-	extGlobals := make([]backend.GlobalDecl, len(unit.Globals))
+	extGlobals := make([]GlobalDecl, len(unit.Globals))
 	for i, g := range unit.Globals {
 		g.IsExternal = true
 		g.InitBytes = nil
@@ -138,7 +137,7 @@ func shardBackendUnit(unit *backend.Unit) []*backend.Unit {
 		extGlobals[i] = g
 	}
 
-	shards := make([]*backend.Unit, numShards)
+	shards := make([]*Unit, numShards)
 	for s := 0; s < numShards; s++ {
 		owned := make(map[string]bool, len(buckets[s]))
 		for _, fn := range buckets[s] {
@@ -169,7 +168,7 @@ func shardBackendUnit(unit *backend.Unit) []*backend.Unit {
 				}
 			}
 		}
-		scanVT := func(vt backend.VTableDecl) {
+		scanVT := func(vt VTableDecl) {
 			for _, m := range vt.Methods {
 				addShared(m)
 			}
@@ -185,8 +184,8 @@ func shardBackendUnit(unit *backend.Unit) []*backend.Unit {
 			scanFunc(fn)
 		}
 
-		var shardGlobals []backend.GlobalDecl
-		var shardVTables []backend.VTableDecl
+		var shardGlobals []GlobalDecl
+		var shardVTables []VTableDecl
 		if s == 0 {
 			shardGlobals = unit.Globals
 			shardVTables = unit.VTables
@@ -226,7 +225,7 @@ func shardBackendUnit(unit *backend.Unit) []*backend.Unit {
 			}
 		}
 		if s > 0 && len(usedVT) > 0 && len(unit.VTables) > 0 {
-			shardVTables = make([]backend.VTableDecl, len(unit.VTables))
+			shardVTables = make([]VTableDecl, len(unit.VTables))
 			for vi := range usedVT {
 				if vi >= 0 && vi < len(unit.VTables) {
 					shardVTables[vi] = unit.VTables[vi]
@@ -238,7 +237,7 @@ func shardBackendUnit(unit *backend.Unit) []*backend.Unit {
 		shardFuncs = append(shardFuncs, buckets[s]...)
 		shardFuncs = append(shardFuncs, sharedWork...)
 
-		shardDecls := make([]backend.FuncDecl, len(unit.Decls))
+		shardDecls := make([]FuncDecl, len(unit.Decls))
 		for i, d := range unit.Decls {
 			if d.AvailableExternally {
 				if !includedShared[d.Sym] {
@@ -255,7 +254,7 @@ func shardBackendUnit(unit *backend.Unit) []*backend.Unit {
 			shardDecls[i] = d
 		}
 
-		shards[s] = &backend.Unit{
+		shards[s] = &Unit{
 			PkgPath: unit.PkgPath,
 			Target:  unit.Target,
 			Types:   unit.Types,

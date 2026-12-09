@@ -381,10 +381,8 @@ struct WireType {
 enum CabiCallConv : uint8_t {
     CallConvGo = 0,
     CallConvC = 1,
-    CallConvAsync = 2,
-    CallConvInternal = 3,
-    CallConvIntrinsic = 4,
-    CallConvStdcall = 5,
+    CallConvStdcall = 2,
+    CallConvIntrinsic = 3,
 };
 
 enum CabiPassKind : uint8_t {

@@ -1,46 +1,47 @@
-package driver
+package coro
 
 import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"os"
+	"io"
 	"sort"
 	"strings"
 
 	"github.com/xgo-dev/llgo2/directive"
-	"github.com/xgo-dev/llgo2/driver/reach"
 	"github.com/xgo-dev/llgo2/hir"
-	"github.com/xgo-dev/llgo2/mir/coro"
+	"github.com/xgo-dev/llgo2/hir/reach"
 )
 
-// maySuspendIndex holds closed-world whole-program suspension facts computed
+// MaySuspendIndex holds closed-world whole-program suspension facts computed
 // once over all reachable HIR packages (at every opt level -O0..-O3/-g).
-type maySuspendIndex struct {
-	ext         *coro.ExternalMaySuspend
-	fingerprint string
+type MaySuspendIndex struct {
+	Ext         *ExternalMaySuspend
+	Fingerprint string
 	pkgFP       map[string]string
 }
 
-func (idx *maySuspendIndex) PkgFingerprint(impPath string) string {
+func (idx *MaySuspendIndex) PkgFingerprint(impPath string) string {
 	if idx == nil {
 		return ""
 	}
 	if fp, ok := idx.pkgFP[impPath]; ok && fp != "" {
 		return fp
 	}
-	return idx.fingerprint
+	return idx.Fingerprint
 }
 
-// buildMaySuspendIndex computes the exact closed-world fixpoint of functions,
+// BuildMaySuspendIndex computes the exact closed-world fixpoint of functions,
 // interface method signatures, and closure signatures that may suspend a
 // stackless coroutine (channel ops, select, netpoll, sync mutex/sema/cond,
 // timers/sleep, Gosched, synctest, and non-trivial preemptible loops).
-func buildMaySuspendIndex(
+func BuildMaySuspendIndex(
 	readers map[string]*hir.Reader,
 	reachRep *reach.Report,
-) *maySuspendIndex {
-	ext := &coro.ExternalMaySuspend{
+	salt string,
+	debugOut io.Writer,
+) *MaySuspendIndex {
+	ext := &ExternalMaySuspend{
 		WholeProgram:   true,
 		Funcs:          make(map[string]bool),
 		IfaceMethods:   make(map[string]bool),
@@ -58,7 +59,7 @@ func buildMaySuspendIndex(
 		closureKeys  []string // CanonicalFuncSigKey
 		isClosureKey string   // non-empty if address-taken via ExprClosure
 	}
-	debugMS := os.Getenv("LLGO2_DEBUG_MAYSUSPEND") == "1"
+	debugMS := debugOut != nil
 	markReason := func(nd *msNode, r string) {
 		nd.maySusp = true
 		if debugMS && nd.reason == "" {
@@ -91,13 +92,13 @@ func buildMaySuspendIndex(
 				continue
 			}
 			if len(fs.ParamTypes) >= 1 {
-				methodSigBySym[sym] = coro.CanonicalFuncSigKey(pkg, fs.ParamTypes[1:], fs.ResultTypes)
+				methodSigBySym[sym] = CanonicalFuncSigKey(pkg, fs.ParamTypes[1:], fs.ResultTypes)
 			}
 			cParams := fs.ParamTypes
 			if len(fs.ParamNames) > 0 && pkg.Str(fs.ParamNames[0]) == ".env" && len(cParams) > 0 {
 				cParams = cParams[1:]
 			}
-			closureSigBySym[sym] = coro.CanonicalFuncSigKey(pkg, cParams, fs.ResultTypes)
+			closureSigBySym[sym] = CanonicalFuncSigKey(pkg, cParams, fs.ResultTypes)
 		}
 	}
 
@@ -161,7 +162,7 @@ func buildMaySuspendIndex(
 		if itd.Kind != hir.TypeInterface || len(itd.Fields) == 0 {
 			return
 		}
-		ikey := coro.CanonicalTypeKey(pkg, tid)
+		ikey := CanonicalTypeKey(pkg, tid)
 		if _, exists := usedIfaces[ikey]; exists {
 			return
 		}
@@ -176,7 +177,7 @@ func buildMaySuspendIndex(
 			reqs[fi] = ifaceMethodReq{
 				matchName: matchName,
 				bare:      bare,
-				sig:       coro.CanonicalSigTypeKey(pkg, f.Type, nil, 0),
+				sig:       CanonicalSigTypeKey(pkg, f.Type, nil, 0),
 			}
 		}
 		usedIfaces[ikey] = ifaceSpec{key: ikey, methods: reqs}
@@ -206,7 +207,7 @@ func buildMaySuspendIndex(
 						if mname == "" || msym == "" {
 							continue
 						}
-						key := coro.CanonicalIfaceMethodKey(pkg, vt.IfaceType, mname, si, nil, 0)
+						key := CanonicalIfaceMethodKey(pkg, vt.IfaceType, mname, si, nil, 0)
 						addIfaceTarget(key, msym)
 					}
 				}
@@ -325,7 +326,7 @@ func buildMaySuspendIndex(
 			bySym[sym] = idx
 			nodes = append(nodes, msNode{pkgPath: p, sym: sym})
 			nd := &nodes[idx]
-			if coro.IsLeafSuspendSym(sym) || (fs.Flags&hir.FlagMaySuspend) != 0 {
+			if IsLeafSuspendSym(sym) || (fs.Flags&hir.FlagMaySuspend) != 0 {
 				markReason(nd, "self-leaf")
 			}
 			fnSuppressPreempt := suppressLoopPreempt || (fs.Flags&hir.FlagNoSplit) != 0
@@ -436,9 +437,9 @@ func buildMaySuspendIndex(
 							csym = mapped
 						}
 						lsym := pkg.Str(cfs.LinkSymbol)
-						if coro.IsLeafSuspendSym(csym) || coro.IsLeafSuspendSym(lsym) {
+						if IsLeafSuspendSym(csym) || IsLeafSuspendSym(lsym) {
 							markReason(nd, "leaf:"+csym)
-						} else if csym != "" && !coro.IsNeverSuspendSym(csym) {
+						} else if csym != "" && !IsNeverSuspendSym(csym) {
 							nd.directCalls = append(nd.directCalls, csym)
 						}
 					}
@@ -448,16 +449,16 @@ func buildMaySuspendIndex(
 						csym = mapped
 					}
 					if csym != "" {
-						if coro.IsLeafSuspendSym(csym) {
+						if IsLeafSuspendSym(csym) {
 							markReason(nd, "leaf:"+csym)
-						} else if !coro.IsNeverSuspendSym(csym) {
+						} else if !IsNeverSuspendSym(csym) {
 							nd.directCalls = append(nd.directCalls, csym)
 						}
 					}
 				case hir.ExprForeignCall:
 					if e.ExtSym != 0 {
 						csym := pkg.Str(e.ExtSym)
-						if coro.IsLeafSuspendSym(csym) {
+						if IsLeafSuspendSym(csym) {
 							markReason(nd, "leaf:"+csym)
 						}
 					} else if int(e.FuncRef) < len(pkg.Funcs) {
@@ -467,7 +468,7 @@ func buildMaySuspendIndex(
 							csym = mapped
 						}
 						lsym := pkg.Str(cfs.LinkSymbol)
-						if coro.IsLeafSuspendSym(csym) || coro.IsLeafSuspendSym(lsym) {
+						if IsLeafSuspendSym(csym) || IsLeafSuspendSym(lsym) {
 							markReason(nd, "leaf:"+lsym)
 						}
 					}
@@ -482,7 +483,7 @@ func buildMaySuspendIndex(
 					mname := pkg.Str(e.StrVal)
 					if mname != "" && len(e.Args) >= 1 {
 						recordIfaceType(pkg, e.Args[0].Type)
-						key := coro.CanonicalIfaceMethodKey(pkg, e.Args[0].Type, mname, int(e.FieldIdx), exprTypes(e.Args[1:]), e.Type)
+						key := CanonicalIfaceMethodKey(pkg, e.Args[0].Type, mname, int(e.FieldIdx), exprTypes(e.Args[1:]), e.Type)
 						nd.ifaceKeys = append(nd.ifaceKeys, key)
 					}
 				case hir.ExprTypeAssert, hir.ExprConvert:
@@ -495,9 +496,9 @@ func buildMaySuspendIndex(
 							cfs := &pkg.Funcs[e.Args[0].FuncRef]
 							csym := pkg.Str(cfs.Sym)
 							lsym := pkg.Str(cfs.LinkSymbol)
-							if coro.IsLeafSuspendSym(csym) || coro.IsLeafSuspendSym(lsym) {
+							if IsLeafSuspendSym(csym) || IsLeafSuspendSym(lsym) {
 								markReason(nd, "leaf:"+csym)
-							} else if csym != "" && !coro.IsNeverSuspendSym(csym) {
+							} else if csym != "" && !IsNeverSuspendSym(csym) {
 								nd.directCalls = append(nd.directCalls, csym)
 							}
 							for j := range e.Args[0].Args {
@@ -510,9 +511,9 @@ func buildMaySuspendIndex(
 						}
 						if e.Args[0].Kind == hir.ExprLocal {
 							if csym, ok := constLocalSym[e.Args[0].LocalIdx]; ok {
-								if coro.IsLeafSuspendSym(csym) {
+								if IsLeafSuspendSym(csym) {
 									markReason(nd, "leaf:"+csym)
-								} else if !coro.IsNeverSuspendSym(csym) {
+								} else if !IsNeverSuspendSym(csym) {
 									nd.directCalls = append(nd.directCalls, csym)
 								}
 								for j := 1; j < len(e.Args); j++ {
@@ -521,7 +522,7 @@ func buildMaySuspendIndex(
 								return
 							}
 						}
-						key := coro.CanonicalSigTypeKey(pkg, e.Args[0].Type, exprTypes(e.Args[1:]), e.Type)
+						key := CanonicalSigTypeKey(pkg, e.Args[0].Type, exprTypes(e.Args[1:]), e.Type)
 						nd.closureKeys = append(nd.closureKeys, key)
 					}
 				}
@@ -569,9 +570,9 @@ func buildMaySuspendIndex(
 							cfs := &pkg.Funcs[st.Expr.FuncRef]
 							csym := pkg.Str(cfs.Sym)
 							lsym := pkg.Str(cfs.LinkSymbol)
-							if coro.IsLeafSuspendSym(csym) || coro.IsLeafSuspendSym(lsym) {
+							if IsLeafSuspendSym(csym) || IsLeafSuspendSym(lsym) {
 								markReason(nd, "defer-leaf:"+csym)
-							} else if csym != "" && !coro.IsNeverSuspendSym(csym) {
+							} else if csym != "" && !IsNeverSuspendSym(csym) {
 								nd.directCalls = append(nd.directCalls, csym)
 							}
 							for k := range st.Expr.Args {
@@ -579,18 +580,18 @@ func buildMaySuspendIndex(
 							}
 						} else if st.Expr.Kind == hir.ExprLocal {
 							if csym, ok := constLocalSym[st.Expr.LocalIdx]; ok {
-								if coro.IsLeafSuspendSym(csym) {
+								if IsLeafSuspendSym(csym) {
 									markReason(nd, "defer-leaf:"+csym)
-								} else if !coro.IsNeverSuspendSym(csym) {
+								} else if !IsNeverSuspendSym(csym) {
 									nd.directCalls = append(nd.directCalls, csym)
 								}
 							} else {
 								visitExpr(&st.Expr)
-								nd.closureKeys = append(nd.closureKeys, coro.CanonicalSigTypeKey(pkg, st.Expr.Type, nil, 0))
+								nd.closureKeys = append(nd.closureKeys, CanonicalSigTypeKey(pkg, st.Expr.Type, nil, 0))
 							}
 						} else {
 							visitExpr(&st.Expr)
-							nd.closureKeys = append(nd.closureKeys, coro.CanonicalSigTypeKey(pkg, st.Expr.Type, nil, 0))
+							nd.closureKeys = append(nd.closureKeys, CanonicalSigTypeKey(pkg, st.Expr.Type, nil, 0))
 						}
 					case hir.StmtAssign:
 						if _, ok := constLocalSym[st.LocalIdx]; ok && !localValEscapes[st.LocalIdx] && st.Expr.Kind == hir.ExprClosure {
@@ -672,7 +673,7 @@ func buildMaySuspendIndex(
 				continue
 			}
 			for _, msym := range syms {
-				if ext.Funcs[msym] || coro.IsLeafSuspendSym(msym) {
+				if ext.Funcs[msym] || IsLeafSuspendSym(msym) {
 					ext.IfaceMethods[key] = true
 					if debugMS {
 						ifaceReason[key] = msym
@@ -688,7 +689,7 @@ func buildMaySuspendIndex(
 				continue
 			}
 			for _, csym := range syms {
-				if ext.Funcs[csym] || coro.IsLeafSuspendSym(csym) {
+				if ext.Funcs[csym] || IsLeafSuspendSym(csym) {
 					ext.ClosureSigs[sig] = true
 					if debugMS {
 						closureReason[sig] = csym
@@ -716,7 +717,7 @@ func buildMaySuspendIndex(
 			hit := false
 			why := ""
 			for _, csym := range nd.directCalls {
-				if ext.Funcs[csym] || coro.IsLeafSuspendSym(csym) {
+				if ext.Funcs[csym] || IsLeafSuspendSym(csym) {
 					hit = true
 					why = "call:" + csym
 					break
@@ -770,7 +771,7 @@ func buildMaySuspendIndex(
 			}
 			sym := pkg.Str(fs.Sym)
 			if sym == "" || !ext.Funcs[sym] || strings.Contains(sym, "$") ||
-				coro.IsLeafSuspendSym(sym) || coro.IsNeverSuspendSym(sym) ||
+				IsLeafSuspendSym(sym) || IsNeverSuspendSym(sym) ||
 				strings.HasPrefix(sym, "runtime.") || strings.HasPrefix(sym, "internal/runtime/") ||
 				strings.HasPrefix(sym, "__llgo2_") {
 				continue
@@ -783,18 +784,18 @@ func buildMaySuspendIndex(
 	}
 
 	if debugMS {
-		fmt.Fprintf(os.Stderr, "[MAYSUSPEND] funcs=%d ifaces=%d closures=%d\n", len(ext.Funcs), len(ext.IfaceMethods), len(ext.ClosureSigs))
+		fmt.Fprintf(debugOut, "[MAYSUSPEND] funcs=%d ifaces=%d closures=%d\n", len(ext.Funcs), len(ext.IfaceMethods), len(ext.ClosureSigs))
 		for k, src := range ifaceReason {
-			fmt.Fprintf(os.Stderr, "  IFACE %s <- %s\n", k, src)
+			fmt.Fprintf(debugOut, "  IFACE %s <- %s\n", k, src)
 		}
 		for k, src := range closureReason {
-			fmt.Fprintf(os.Stderr, "  CLOSURE %s <- %s\n", k, src)
+			fmt.Fprintf(debugOut, "  CLOSURE %s <- %s\n", k, src)
 		}
 		for i := range nodes {
 			if nodes[i].maySusp && (nodes[i].reason == "self-leaf" || nodes[i].reason == "loop-preempt" ||
 				nodes[i].reason == "chan-recv" || nodes[i].reason == "chan-send/yield" ||
 				len(nodes[i].reason) > 5 && nodes[i].reason[:5] == "leaf:") {
-				fmt.Fprintf(os.Stderr, "  ROOT %s [%s]\n", nodes[i].sym, nodes[i].reason)
+				fmt.Fprintf(debugOut, "  ROOT %s [%s]\n", nodes[i].sym, nodes[i].reason)
 			}
 		}
 	}
@@ -808,7 +809,6 @@ func buildMaySuspendIndex(
 		nd := &nodes[i]
 		pkgNodes[nd.pkgPath] = append(pkgNodes[nd.pkgPath], nd)
 	}
-	salt := compilerBinarySalt()
 	hashSortedKeys := func(h interface{ Write([]byte) (int, error) }, tag string, m map[string]struct{}) {
 		if len(m) == 0 {
 			fmt.Fprintf(h, "%s=0:", tag)
@@ -896,9 +896,9 @@ func buildMaySuspendIndex(
 	writeSorted("i", ext.IfaceMethods)
 	writeSorted("c", ext.ClosureSigs)
 
-	return &maySuspendIndex{
-		ext:         ext,
-		fingerprint: hex.EncodeToString(h.Sum(nil))[:10],
+	return &MaySuspendIndex{
+		Ext:         ext,
+		Fingerprint: hex.EncodeToString(h.Sum(nil))[:10],
 		pkgFP:       pkgFP,
 	}
 }

@@ -39,7 +39,7 @@ type SummaryFlags uint32
 
 const (
 	FlagMaySuspend      SummaryFlags = 1 << iota // May suspend (Async coroutine ABI)
-	FlagTrySyncEligible                          // Eligible for try_sync zero-frame fast path
+	_                                            // Reserved bit (.llgounified compatibility)
 	FlagNoInline                                 // //go:noinline
 	FlagNoSplit                                  // //go:nosplit
 	FlagNoEscape                                 // //go:noescape

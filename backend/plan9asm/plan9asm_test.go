@@ -1,4 +1,4 @@
-package driver
+package plan9asm
 
 import (
 	"strings"

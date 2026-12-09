@@ -8,8 +8,9 @@ import (
 	"sort"
 
 	"github.com/xgo-dev/llgo2/directive"
-	"github.com/xgo-dev/llgo2/driver/reach"
 	"github.com/xgo-dev/llgo2/hir"
+	"github.com/xgo-dev/llgo2/hir/reach"
+	"github.com/xgo-dev/llgo2/mir/coro"
 )
 
 const reachCacheMagic = "LREACH01"
@@ -239,7 +240,7 @@ func computeReachCacheKey(targetFP string, pkgs []*PackageFiles, actionIDs map[s
 	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
-func buildReachPlanFromReport(pkgs []*PackageFiles, hirReaders map[string]*hir.Reader, reachRep *reach.Report, pruneReflect bool, maySuspendIdx *maySuspendIndex, allInitSyms []string, entryPath string) *cachedReachPlan {
+func buildReachPlanFromReport(pkgs []*PackageFiles, hirReaders map[string]*hir.Reader, reachRep *reach.Report, pruneReflect bool, maySuspendIdx *coro.MaySuspendIndex, allInitSyms []string, entryPath string) *cachedReachPlan {
 	plan := &cachedReachPlan{
 		pruneReflect:     pruneReflect,
 		runtimeInitFlags: reachRep.RuntimeInitFlags(),

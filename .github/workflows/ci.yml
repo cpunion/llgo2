@@ -65,13 +65,20 @@ jobs:
             suite: backend
             shard: 0
             shards: 1
-          - name: macos-arm64-integration
+          - name: macos-arm64-integration-1
             runner: macos-15
             goos: darwin
             goarch: arm64
             suite: integration
             shard: 0
-            shards: 1
+            shards: 2
+          - name: macos-arm64-integration-2
+            runner: macos-15
+            goos: darwin
+            goarch: arm64
+            suite: integration
+            shard: 1
+            shards: 2
           - name: linux-amd64-backend
             runner: ubuntu-24.04
             goos: linux
@@ -315,7 +322,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/llgo2-cache
-          key: llgo2-cache-v1-${{ matrix.goos }}-${{ matrix.goarch }}-${{ hashFiles('backend/**', 'frontend/**', 'hir/**', 'mir/**', 'driver/**', 'cabi/**', 'directive/**', 'layout/**', 'meta/**', 'target/**', 'internal/**', 'runtime/c/**') }}
+          key: llgo2-cache-v1-${{ matrix.goos }}-${{ matrix.goarch }}-${{ hashFiles('backend/**', 'diag/**', 'frontend/**', 'hir/**', 'mir/**', 'driver/**', 'cabi/**', 'directive/**', 'layout/**', 'meta/**', 'target/**', 'internal/**', 'runtime/c/**') }}
 
       - name: Build llgo2 CLI
         shell: bash
@@ -330,7 +337,7 @@ jobs:
           fi
           echo "LLGO2_ROOT=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
           echo "LLGO2_CACHE=$RUNNER_TEMP/llgo2-cache" >> "$GITHUB_ENV"
-          echo "LLGO2_CACHE_SALT=${{ hashFiles('backend/**', 'frontend/**', 'hir/**', 'mir/**', 'driver/**', 'cabi/**', 'directive/**', 'layout/**', 'meta/**', 'target/**', 'internal/**', 'runtime/c/**') }}" >> "$GITHUB_ENV"
+          echo "LLGO2_CACHE_SALT=${{ hashFiles('backend/**', 'diag/**', 'frontend/**', 'hir/**', 'mir/**', 'driver/**', 'cabi/**', 'directive/**', 'layout/**', 'meta/**', 'target/**', 'internal/**', 'runtime/c/**') }}" >> "$GITHUB_ENV"
 
       - name: Run CLI and LLVM backend tests
         if: matrix.suite == 'all' || matrix.suite == 'backend'
@@ -472,7 +479,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/llgo2-cache
-          key: llgo2-cache-v1-wasm-${{ hashFiles('backend/**', 'frontend/**', 'hir/**', 'mir/**', 'driver/**', 'cabi/**', 'directive/**', 'layout/**', 'meta/**', 'target/**', 'internal/**', 'runtime/c/**') }}
+          key: llgo2-cache-v1-wasm-${{ hashFiles('backend/**', 'diag/**', 'frontend/**', 'hir/**', 'mir/**', 'driver/**', 'cabi/**', 'directive/**', 'layout/**', 'meta/**', 'target/**', 'internal/**', 'runtime/c/**') }}
 
       - name: Build llgo2 CLI
         shell: bash
@@ -482,7 +489,7 @@ jobs:
           echo "LLGO2_BIN=$GITHUB_WORKSPACE/llgo2" >> "$GITHUB_ENV"
           echo "LLGO2_ROOT=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
           echo "LLGO2_CACHE=$RUNNER_TEMP/llgo2-cache" >> "$GITHUB_ENV"
-          echo "LLGO2_CACHE_SALT=${{ hashFiles('backend/**', 'frontend/**', 'hir/**', 'mir/**', 'driver/**', 'cabi/**', 'directive/**', 'layout/**', 'meta/**', 'target/**', 'internal/**', 'runtime/c/**') }}" >> "$GITHUB_ENV"
+          echo "LLGO2_CACHE_SALT=${{ hashFiles('backend/**', 'diag/**', 'frontend/**', 'hir/**', 'mir/**', 'driver/**', 'cabi/**', 'directive/**', 'layout/**', 'meta/**', 'target/**', 'internal/**', 'runtime/c/**') }}" >> "$GITHUB_ENV"
 
       - name: Run Wasm & Embedded LLVM tests
         shell: bash
@@ -719,7 +726,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/llgo2-cache
-          key: llgo2-cache-v1-${{ matrix.goos }}-${{ matrix.goarch }}-${{ hashFiles('backend/**', 'frontend/**', 'hir/**', 'mir/**', 'driver/**', 'cabi/**', 'directive/**', 'layout/**', 'meta/**', 'target/**', 'internal/**', 'runtime/c/**') }}
+          key: llgo2-cache-v1-${{ matrix.goos }}-${{ matrix.goarch }}-${{ hashFiles('backend/**', 'diag/**', 'frontend/**', 'hir/**', 'mir/**', 'driver/**', 'cabi/**', 'directive/**', 'layout/**', 'meta/**', 'target/**', 'internal/**', 'runtime/c/**') }}
 
       - name: Build llgo2 CLI
         shell: bash
@@ -734,7 +741,7 @@ jobs:
           fi
           echo "LLGO2_ROOT=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
           echo "LLGO2_CACHE=$RUNNER_TEMP/llgo2-cache" >> "$GITHUB_ENV"
-          echo "LLGO2_CACHE_SALT=${{ hashFiles('backend/**', 'frontend/**', 'hir/**', 'mir/**', 'driver/**', 'cabi/**', 'directive/**', 'layout/**', 'meta/**', 'target/**', 'internal/**', 'runtime/c/**') }}" >> "$GITHUB_ENV"
+          echo "LLGO2_CACHE_SALT=${{ hashFiles('backend/**', 'diag/**', 'frontend/**', 'hir/**', 'mir/**', 'driver/**', 'cabi/**', 'directive/**', 'layout/**', 'meta/**', 'target/**', 'internal/**', 'runtime/c/**') }}" >> "$GITHUB_ENV"
 
       - name: Run GOROOT harness unit tests
         if: matrix.shard == 0
