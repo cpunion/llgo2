@@ -309,21 +309,15 @@ type Stmt struct {
 // ExprHasCallOrBlock reports whether e contains any function/interface/closure
 // call or blocking channel operation.
 func ExprHasCallOrBlock(e *Expr) bool {
-	if e == nil || e.Kind == ExprInvalid {
-		return false
-	}
-	switch e.Kind {
-	case ExprCall, ExprExtCall, ExprForeignCall,
-		ExprIfaceCall, ExprCallClosure,
-		ExprChanRecv, ExprChanRecvOk:
-		return true
-	}
-	for i := range e.Args {
-		if ExprHasCallOrBlock(&e.Args[i]) {
-			return true
+	return !WalkExpr(e, func(x *Expr) bool {
+		switch x.Kind {
+		case ExprCall, ExprExtCall, ExprForeignCall,
+			ExprIfaceCall, ExprCallClosure,
+			ExprChanRecv, ExprChanRecvOk:
+			return false
 		}
-	}
-	return false
+		return true
+	})
 }
 
 func isAtomicSym(sym string) (isAtomic bool, isCAS bool) {
@@ -354,46 +348,39 @@ func isAtomicSym(sym string) (isAtomic bool, isCAS bool) {
 	return true, false
 }
 
-func scanExprAtomics(pkg *Package, e *Expr, hasAny, hasCAS *bool) {
-	if e == nil || e.Kind == ExprInvalid {
-		return
-	}
-	var sym string
-	switch e.Kind {
-	case ExprChanTryRecv, ExprChanTrySend:
-		// Non-blocking `select { case <-stop: ... default: ... }` polling inside `for {}`
-		// must be cooperatively preemptible so other goroutines can signal `stop` under GOMAXPROCS=1.
-		*hasAny = true
-	case ExprCall:
-		if pkg != nil && int(e.FuncRef) < len(pkg.Funcs) {
-			sym = pkg.Str(pkg.Funcs[e.FuncRef].Sym)
+func scanAtomicsVisitor(pkg *Package, hasAny, hasCAS *bool) func(*Expr) bool {
+	return func(e *Expr) bool {
+		var sym string
+		switch e.Kind {
+		case ExprChanTryRecv, ExprChanTrySend:
+			// Non-blocking `select { case <-stop: ... default: ... }` polling inside `for {}`
+			// must be cooperatively preemptible so other goroutines can signal `stop` under GOMAXPROCS=1.
+			*hasAny = true
+		case ExprCall:
+			if pkg != nil && int(e.FuncRef) < len(pkg.Funcs) {
+				sym = pkg.Str(pkg.Funcs[e.FuncRef].Sym)
+			}
+		case ExprExtCall, ExprForeignCall:
+			if pkg != nil {
+				sym = pkg.Str(e.ExtSym)
+			}
 		}
-	case ExprExtCall, ExprForeignCall:
-		if pkg != nil {
-			sym = pkg.Str(e.ExtSym)
+		if a, c := isAtomicSym(sym); a {
+			*hasAny = true
+			if c {
+				*hasCAS = true
+			}
 		}
-	}
-	if a, c := isAtomicSym(sym); a {
-		*hasAny = true
-		if c {
-			*hasCAS = true
-		}
-	}
-	for i := range e.Args {
-		scanExprAtomics(pkg, &e.Args[i], hasAny, hasCAS)
+		return true
 	}
 }
 
+func scanExprAtomics(pkg *Package, e *Expr, hasAny, hasCAS *bool) {
+	WalkExpr(e, scanAtomicsVisitor(pkg, hasAny, hasCAS))
+}
+
 func scanStmtsAtomics(pkg *Package, stmts []Stmt, hasAny, hasCAS *bool) {
-	for i := range stmts {
-		s := &stmts[i]
-		scanExprAtomics(pkg, &s.Target, hasAny, hasCAS)
-		scanExprAtomics(pkg, &s.Expr, hasAny, hasCAS)
-		scanExprAtomics(pkg, &s.Cond, hasAny, hasCAS)
-		scanStmtsAtomics(pkg, s.Body, hasAny, hasCAS)
-		scanStmtsAtomics(pkg, s.ElseBody, hasAny, hasCAS)
-		scanStmtsAtomics(pkg, s.Post, hasAny, hasCAS)
-	}
+	WalkStmts(stmts, nil, scanAtomicsVisitor(pkg, hasAny, hasCAS))
 }
 
 func loopBodyHasEscape(stmts []Stmt, outerLabel StrID, innerLoopDepth int) bool {

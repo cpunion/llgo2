@@ -72,18 +72,32 @@ jobs:
             suite: integration
             shard: 0
             shards: 1
-          - name: linux-amd64
+          - name: linux-amd64-backend
             runner: ubuntu-24.04
             goos: linux
             goarch: amd64
-            suite: all
+            suite: backend
             shard: 0
             shards: 1
-          - name: linux-arm64
+          - name: linux-amd64-integration
+            runner: ubuntu-24.04
+            goos: linux
+            goarch: amd64
+            suite: integration
+            shard: 0
+            shards: 1
+          - name: linux-arm64-backend
             runner: ubuntu-24.04-arm
             goos: linux
             goarch: arm64
-            suite: all
+            suite: backend
+            shard: 0
+            shards: 1
+          - name: linux-arm64-integration
+            runner: ubuntu-24.04-arm
+            goos: linux
+            goarch: arm64
+            suite: integration
             shard: 0
             shards: 1
           - name: windows-arm64-backend-1
@@ -107,13 +121,20 @@ jobs:
             suite: backend
             shard: 2
             shards: 3
-          - name: windows-arm64-integration
+          - name: windows-arm64-integration-1
             runner: windows-11-arm
             goos: windows
             goarch: arm64
             suite: integration
             shard: 0
-            shards: 1
+            shards: 2
+          - name: windows-arm64-integration-2
+            runner: windows-11-arm
+            goos: windows
+            goarch: arm64
+            suite: integration
+            shard: 1
+            shards: 2
     steps:
       - uses: actions/checkout@v4
 
@@ -320,11 +341,11 @@ jobs:
             go test -count=1 ./cmd/llgo2
           fi
           if [[ "${{ matrix.shards }}" == "1" ]]; then
-            go test -count=1 -timeout=40m ./backend/llvm
+            go test -count=1 -timeout=18m ./backend/llvm
           else
             tests="$(go test -list '^Test' ./backend/llvm | tr -d '\r' | grep '^Test' | awk -v s="${{ matrix.shard }}" -v n="${{ matrix.shards }}" '(NR-1)%n == s' | paste -sd'|' -)"
             echo "Running backend/llvm shard ${{ matrix.shard }}/${{ matrix.shards }}: $tests"
-            go test -count=1 -timeout=30m ./backend/llvm -run "^(${tests})$"
+            go test -count=1 -timeout=18m ./backend/llvm -run "^(${tests})$"
           fi
 
       - name: Verify C integration, std, and extension examples
@@ -366,15 +387,21 @@ jobs:
             PY_CMD=python
           fi
           TEST_JOBS=2
-          PKG_JOBS=2
+          PKG_JOBS=1
           if [[ "${{ matrix.goos }}" == "linux" ]]; then
             TEST_JOBS=3
+            PKG_JOBS=2
+          elif [[ "${{ matrix.goos }}" == "windows" ]]; then
+            TEST_JOBS=1
+            PKG_JOBS=0
           fi
-          "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$TEST_JOBS" --pkg-jobs "$PKG_JOBS" --timeout 180
-          "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$TEST_JOBS" --pkg-jobs "$PKG_JOBS" --timeout 180 \
-            --include-prefix test/wasm/interface-domain \
-            --include-prefix test/wasm/reflect-method-alias \
-            --include-prefix test/wasm/reflect-method-value
+          "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$TEST_JOBS" --pkg-jobs "$PKG_JOBS" --shard-index "${{ matrix.shard }}" --shard-total "${{ matrix.shards }}" --timeout 180
+          if [[ "${{ matrix.shard }}" == "0" ]]; then
+            "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$TEST_JOBS" --pkg-jobs "$PKG_JOBS" --timeout 180 \
+              --include-prefix test/wasm/interface-domain \
+              --include-prefix test/wasm/reflect-method-alias \
+              --include-prefix test/wasm/reflect-method-value
+          fi
 
       - name: Run ported llgo _cmptest and _demo suites
         if: (matrix.suite == 'all' || matrix.suite == 'backend') && (matrix.shards == 1 || matrix.shard == 2)

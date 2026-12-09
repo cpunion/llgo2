@@ -893,8 +893,12 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 				objKey += pgoKeySuffix
 			}
 			objKeysByPath[pf.ImportPath] = objKey
-			if cached, hit := cache.LookupObjs(objKey); hit {
-				cachedObjByPath[pf.ImportPath] = cached
+			if !(req.Opts.EmitIR && !pf.IsStd) {
+				if cached, hit := cache.LookupObjs(objKey); hit {
+					cachedObjByPath[pf.ImportPath] = cached
+				} else {
+					missPaths = append(missPaths, pf.ImportPath)
+				}
 			} else {
 				missPaths = append(missPaths, pf.ImportPath)
 			}
@@ -939,8 +943,12 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			objKey += pgoKeySuffix
 		}
 		objKeysByPath[pf.ImportPath] = objKey
-		if cached, hit := cache.LookupObjs(objKey); hit {
-			cachedObjByPath[pf.ImportPath] = cached
+		if !(req.Opts.EmitIR && !pf.IsStd) {
+			if cached, hit := cache.LookupObjs(objKey); hit {
+				cachedObjByPath[pf.ImportPath] = cached
+			} else {
+				missPaths = append(missPaths, pf.ImportPath)
+			}
 		} else {
 			missPaths = append(missPaths, pf.ImportPath)
 		}

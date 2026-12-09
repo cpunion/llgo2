@@ -29,6 +29,7 @@
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
 #include "llvm/Transforms/Scalar/SROA.h"
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
+#include "llvm/Transforms/Utils/PromoteMemToReg.h"
 #include "llvm/Transforms/Utils/ValueMapper.h"
 
 llgo2_session::~llgo2_session() = default;
@@ -1133,6 +1134,36 @@ int optimize_and_emit(llgo2_session* sess,
             set_err(err_out, "LLVM IR-only session cannot emit object directly for " + triple_str + " (requires external toolchain IR handoff)");
             llgo2_result_free(out);
             return -1;
+        }
+        // At -O0, promote non-escaping scalar pointer allocas to SSA before
+        // precise GC lowering so dead local pointers (e.g. a finalized object
+        // whose last use precedes runtime.GC()) do not stay pinned in gc.allocas
+        // for the entire function activation. Avoid full SROA at -O0 because
+        // exploding large struct/array allocas across huge EH graphs (recover.go)
+        // causes multi-GB PHI blowups without downstream CFG/InstCombine cleanup.
+        if (opts->opt_level == 0) {
+            for (llvm::Function& F : mod) {
+                if (F.isDeclaration() || F.empty() || !F.hasFnAttribute("llgo2-go-fn")) {
+                    continue;
+                }
+                llvm::SmallVector<llvm::AllocaInst*, 16> ptrAllocas;
+                llvm::BasicBlock& entry = F.getEntryBlock();
+                for (llvm::Instruction& I : entry) {
+                    auto* AI = llvm::dyn_cast<llvm::AllocaInst>(&I);
+                    if (!AI) continue;
+                    if (AI->getMetadata("llgo2.no_gc_root") != nullptr ||
+                        AI->getName().starts_with(".coro.ret")) {
+                        continue;
+                    }
+                    if (AI->getAllocatedType()->isPointerTy() && llvm::isAllocaPromotable(AI)) {
+                        ptrAllocas.push_back(AI);
+                    }
+                }
+                if (!ptrAllocas.empty()) {
+                    llvm::DominatorTree DT(F);
+                    llvm::PromoteMemToReg(ptrAllocas, DT);
+                }
+            }
         }
         // 2B Optimized Late-Lower Precise Shadow Stack GC (post-inline, post-SROA, post-TLAB).
         run_late_lower_gc_frame(mod);

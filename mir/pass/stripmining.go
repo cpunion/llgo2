@@ -97,107 +97,12 @@ func runStripMining(fn *mir.Func, stats *Stats) {
 // large multi-block switch/interpreter loops without channel/foreign ops.
 const DefaultCoarsenedPreemptStride int64 = -256
 
-// computeIdoms computes immediate dominators over fn.Blocks (entry = 0) using
-// Cooper-Harvey-Kennedy iterative RPO dominance so natural loop detection is
-// completely independent of MIR block ID ordering (e.g. pre-allocated StmtLabel
-// blocks like `next:` / `transferred:` before a loop header).
-func computeIdoms(fn *mir.Func) (idom []int, rpoPos []int) {
-	nb := len(fn.Blocks)
-	idom = make([]int, nb)
-	rpoPos = make([]int, nb)
-	for i := range idom {
-		idom[i] = -1
-		rpoPos[i] = -1
-	}
-	if nb == 0 {
-		return idom, rpoPos
-	}
-	// Iterative DFS to build reverse postorder without deep recursion.
-	type frame struct {
-		b    int
-		next int
-	}
-	visited := make([]bool, nb)
-	post := make([]int, 0, nb)
-	stack := []frame{{b: 0, next: 0}}
-	visited[0] = true
-	for len(stack) > 0 {
-		top := &stack[len(stack)-1]
-		succs := fn.Blocks[top.b].Succs
-		if top.next < len(succs) {
-			s := int(succs[top.next])
-			top.next++
-			if s >= 0 && s < nb && !visited[s] {
-				visited[s] = true
-				stack = append(stack, frame{b: s, next: 0})
-			}
-		} else {
-			post = append(post, top.b)
-			stack = stack[:len(stack)-1]
-		}
-	}
-	rpo := make([]int, len(post))
-	for i := range post {
-		b := post[len(post)-1-i]
-		rpo[i] = b
-		rpoPos[b] = i
-	}
-	idom[0] = 0
-	intersect := func(b1, b2 int) int {
-		f1, f2 := b1, b2
-		for f1 != f2 {
-			for rpoPos[f1] > rpoPos[f2] {
-				f1 = idom[f1]
-			}
-			for rpoPos[f2] > rpoPos[f1] {
-				f2 = idom[f2]
-			}
-		}
-		return f1
-	}
-	for changed := true; changed; {
-		changed = false
-		for _, b := range rpo[1:] {
-			newIdom := -1
-			for _, p := range fn.Blocks[b].Preds {
-				pi := int(p)
-				if pi < 0 || pi >= nb || idom[pi] == -1 {
-					continue
-				}
-				if newIdom == -1 {
-					newIdom = pi
-				} else {
-					newIdom = intersect(pi, newIdom)
-				}
-			}
-			if newIdom != -1 && idom[b] != newIdom {
-				idom[b] = newIdom
-				changed = true
-			}
-		}
-	}
-	return idom, rpoPos
-}
-
-func domBy(idom []int, a, b int) bool {
-	if a < 0 || b < 0 || a >= len(idom) || b >= len(idom) || idom[b] == -1 {
-		return false
-	}
-	for b != a {
-		if b == 0 || idom[b] == -1 || idom[b] == b {
-			return false
-		}
-		b = idom[b]
-	}
-	return true
-}
-
 func coarsenNonBlockingLoops(fn *mir.Func, stats *Stats) {
 	nb := len(fn.Blocks)
 	if nb == 0 {
 		return
 	}
-	idom, _ := computeIdoms(fn)
+	dt := mir.ComputeDomTree(fn)
 
 	// Collect all natural loops keyed by header block index.
 	type natLoop struct {
@@ -211,7 +116,7 @@ func coarsenNonBlockingLoops(fn *mir.Func, stats *Stats) {
 		loopByHdr[i] = -1
 	}
 	for bi := range fn.Blocks {
-		if idom[bi] == -1 {
+		if !dt.Reachable(mir.BlockID(bi)) {
 			continue
 		}
 		hdr := &fn.Blocks[bi]
@@ -220,7 +125,7 @@ func coarsenNonBlockingLoops(fn *mir.Func, stats *Stats) {
 		inLoop[bi] = true
 		for _, p := range hdr.Preds {
 			pi := int(p)
-			if pi >= 0 && pi < nb && domBy(idom, bi, pi) && !inLoop[pi] {
+			if pi >= 0 && pi < nb && dt.Dominates(mir.BlockID(bi), p) && !inLoop[pi] {
 				inLoop[pi] = true
 				work = append(work, pi)
 			}
@@ -233,7 +138,7 @@ func coarsenNonBlockingLoops(fn *mir.Func, stats *Stats) {
 			work = work[:len(work)-1]
 			for _, p := range fn.Blocks[cur].Preds {
 				pi := int(p)
-				if pi >= 0 && pi < nb && pi != bi && !inLoop[pi] && domBy(idom, bi, pi) {
+				if pi >= 0 && pi < nb && pi != bi && !inLoop[pi] && dt.Dominates(mir.BlockID(bi), p) {
 					inLoop[pi] = true
 					work = append(work, pi)
 				}
@@ -311,7 +216,7 @@ func coarsenNonBlockingLoops(fn *mir.Func, stats *Stats) {
 			// A block belongs to the loop's header/condition if it is the header
 			// itself, or (when OpPreemptCheck is in for.body) if it is not dominated
 			// by for.body.
-			isHeaderOrCond := (k == bi) || (preemptBlk != bi && !domBy(idom, preemptBlk, k))
+			isHeaderOrCond := (k == bi) || (preemptBlk != bi && !dt.Dominates(mir.BlockID(preemptBlk), mir.BlockID(k)))
 			for _, vid := range fn.Blocks[k].Values {
 				v := &fn.Values[vid]
 				switch v.Op {

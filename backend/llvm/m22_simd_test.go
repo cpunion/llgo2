@@ -165,7 +165,7 @@ func main() {
 		Backend:    capBe,
 		GOROOT:     runtime.GOROOT(),
 		RuntimeC:   runtimeCPath(t),
-		Opts:       backend.Options{OptLevel: backend.OptO2},
+		Opts:       backend.Options{OptLevel: backend.OptO2, EmitIR: true},
 	})
 	if err != nil {
 		t.Fatalf("BuildModule failed: %v", err)
@@ -256,17 +256,18 @@ func main() {
 	defer be.Close()
 	capBe := &irCaptureBackend{Backend: be, targetPkg: "fmvdemo"}
 
-	// Compile-only (BuildModule will stop at link on macOS host, or we check captured IR!).
+	// Compile-only (cross-compiling linux/amd64 on macOS host, check captured IR).
 	_, buildErr := driver.BuildModule(driver.BuildModuleRequest{
-		ModuleDir:  dir,
-		EntryPkg:   ".",
-		OutputPath: filepath.Join(dir, "fmvdemo"),
-		CacheDir:   sharedTestCacheDir(t),
-		Target:     spec,
-		Backend:    capBe,
-		GOROOT:     runtime.GOROOT(),
-		RuntimeC:   runtimeCPath(t),
-		Opts:       backend.Options{OptLevel: backend.OptO2},
+		ModuleDir:   dir,
+		EntryPkg:    ".",
+		OutputPath:  filepath.Join(dir, "fmvdemo"),
+		CompileOnly: true,
+		CacheDir:    sharedTestCacheDir(t),
+		Target:      spec,
+		Backend:     capBe,
+		GOROOT:      runtime.GOROOT(),
+		RuntimeC:    runtimeCPath(t),
+		Opts:        backend.Options{OptLevel: backend.OptO2, EmitIR: true},
 	})
 
 	ir := capBe.captured["fmvdemo"]
@@ -406,7 +407,7 @@ func main() {
 		Backend:    capBe,
 		GOROOT:     runtime.GOROOT(),
 		RuntimeC:   runtimeCPath(t),
-		Opts:       backend.Options{OptLevel: backend.OptO2},
+		Opts:       backend.Options{OptLevel: backend.OptO2, EmitIR: true},
 	}); err != nil {
 		t.Fatalf("BuildModule(midwaysimd): %v", err)
 	}

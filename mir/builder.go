@@ -579,42 +579,31 @@ func needsDynDefer(stmts []hir.Stmt) bool {
 }
 
 func hasDeferStmt(stmts []hir.Stmt) bool {
-	for i := range stmts {
-		s := &stmts[i]
-		if s.Kind == hir.StmtDefer && s.Cond.Kind == hir.ExprInvalid {
-			return true
-		}
-		if hasDeferStmt(s.Body) || hasDeferStmt(s.ElseBody) || hasDeferStmt(s.Post) {
-			return true
-		}
-	}
-	return false
+	return !hir.WalkStmts(stmts, func(s *hir.Stmt) bool {
+		return !(s.Kind == hir.StmtDefer && s.Cond.Kind == hir.ExprInvalid)
+	}, nil)
 }
 
 func countReturnStmts(stmts []hir.Stmt) int {
 	n := 0
-	for i := range stmts {
-		s := &stmts[i]
+	hir.WalkStmts(stmts, func(s *hir.Stmt) bool {
 		if s.Kind == hir.StmtReturn {
 			n++
 		}
-		n += countReturnStmts(s.Body) + countReturnStmts(s.ElseBody) + countReturnStmts(s.Post)
-	}
+		return true
+	}, nil)
 	return n
 }
 
 func (mb *mirBuilder) preRegisterLabels(stmts []hir.Stmt) {
-	for i := range stmts {
-		s := &stmts[i]
+	hir.WalkStmts(stmts, func(s *hir.Stmt) bool {
 		if s.Kind == hir.StmtLabel && s.Label != 0 {
 			if _, ok := mb.labelBlocks[s.Label]; !ok {
 				mb.labelBlocks[s.Label] = mb.fn.NewBlock("lbl." + mb.pkg.Str(s.Label))
 			}
 		}
-		mb.preRegisterLabels(s.Body)
-		mb.preRegisterLabels(s.ElseBody)
-		mb.preRegisterLabels(s.Post)
-	}
+		return true
+	}, nil)
 }
 
 func (mb *mirBuilder) emitDynDeferDrain(line uint32, inUnwind bool) {

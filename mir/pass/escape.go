@@ -1530,43 +1530,10 @@ func TrySplitColdPromotedAlloc(fn *mir.Func, aid mir.ValueID, sz int64, unsafeUs
 		return false
 	}
 	nBlks := len(fn.Blocks)
-	idom := computeEscIDom(fn)
+	dt := mir.ComputeDomTree(fn)
+	idom := dt.IDom
 	inLoop := computeLoopBlocks(fn)
-	domDepth := make([]int, nBlks)
-	for bi := 1; bi < nBlks; bi++ {
-		if idom[bi] == mir.NoBlock {
-			continue
-		}
-		d := 0
-		cur := mir.BlockID(bi)
-		for cur != 0 && cur != mir.NoBlock && d <= nBlks {
-			cur = idom[cur]
-			d++
-		}
-		domDepth[bi] = d
-	}
-	nca := func(a, b mir.BlockID) mir.BlockID {
-		if a == mir.NoBlock {
-			return b
-		}
-		if b == mir.NoBlock {
-			return a
-		}
-		for a != b {
-			if domDepth[a] > domDepth[b] {
-				a = idom[a]
-			} else if domDepth[b] > domDepth[a] {
-				b = idom[b]
-			} else {
-				a = idom[a]
-				b = idom[b]
-			}
-			if a == mir.NoBlock || b == mir.NoBlock {
-				return 0
-			}
-		}
-		return a
-	}
+	nca := dt.NCA
 
 	domBlk := mir.NoBlock
 	for _, ub := range unsafeUseBlks {
@@ -2180,43 +2147,9 @@ func sinkColdHeapAllocs(fn *mir.Func, inLoopBlock []bool) {
 		return
 	}
 
-	idom := computeEscIDom(fn)
-	nBlks := len(fn.Blocks)
-	domDepth := make([]int, nBlks)
-	for bi := 1; bi < nBlks; bi++ {
-		if idom[bi] == mir.NoBlock {
-			continue
-		}
-		d := 0
-		cur := mir.BlockID(bi)
-		for cur != 0 && cur != mir.NoBlock && d <= nBlks {
-			cur = idom[cur]
-			d++
-		}
-		domDepth[bi] = d
-	}
-	nca := func(a, b mir.BlockID) mir.BlockID {
-		if a == mir.NoBlock {
-			return b
-		}
-		if b == mir.NoBlock {
-			return a
-		}
-		for a != b {
-			if domDepth[a] > domDepth[b] {
-				a = idom[a]
-			} else if domDepth[b] > domDepth[a] {
-				b = idom[b]
-			} else {
-				a = idom[a]
-				b = idom[b]
-			}
-			if a == mir.NoBlock || b == mir.NoBlock {
-				return 0
-			}
-		}
-		return a
-	}
+	dt := mir.ComputeDomTree(fn)
+	idom := dt.IDom
+	nca := dt.NCA
 
 	// Collect all data uses and pure-mem uses for Block-0 OpHeapAlloc candidates.
 	type useRef struct {
@@ -2376,91 +2309,29 @@ func sinkColdHeapAllocs(fn *mir.Func, inLoopBlock []bool) {
 	fn.Blocks[0].Values = kept0
 }
 
-func computeEscIDom(fn *mir.Func) []mir.BlockID {
-	n := len(fn.Blocks)
-	visited := make([]bool, n)
-	rpo := make([]mir.BlockID, 0, n)
-	var dfs func(mir.BlockID)
-	dfs = func(b mir.BlockID) {
-		visited[b] = true
-		for _, s := range fn.Blocks[b].Succs {
-			if int(s) < n && !visited[s] {
-				dfs(s)
-			}
-		}
-		rpo = append(rpo, b)
-	}
-	dfs(0)
-	for i, j := 0, len(rpo)-1; i < j; i, j = i+1, j-1 {
-		rpo[i], rpo[j] = rpo[j], rpo[i]
-	}
-	rpoNum := make([]int, n)
-	for i := range rpoNum {
-		rpoNum[i] = -1
-	}
-	for i, b := range rpo {
-		rpoNum[b] = i
-	}
-	idom := make([]mir.BlockID, n)
-	for i := range idom {
-		idom[i] = mir.NoBlock
-	}
-	idom[0] = 0
-	intersect := func(b1, b2 mir.BlockID) mir.BlockID {
-		for b1 != b2 {
-			for rpoNum[b1] > rpoNum[b2] {
-				b1 = idom[b1]
-			}
-			for rpoNum[b2] > rpoNum[b1] {
-				b2 = idom[b2]
-			}
-		}
-		return b1
-	}
-	changed := true
-	for changed {
-		changed = false
-		for _, b := range rpo {
-			if b == 0 {
-				continue
-			}
-			newIDom := mir.NoBlock
-			for _, p := range fn.Blocks[b].Preds {
-				if idom[p] == mir.NoBlock {
-					continue
-				}
-				if newIDom == mir.NoBlock {
-					newIDom = p
-				} else {
-					newIDom = intersect(p, newIDom)
-				}
-			}
-			if newIDom != mir.NoBlock && idom[b] != newIDom {
-				idom[b] = newIDom
-				changed = true
-			}
+var builtinNoEscapeTable = func() map[string]uint64 {
+	m := make(map[string]uint64, 140)
+	add := func(mask uint64, syms ...string) {
+		for _, s := range syms {
+			m[s] = mask
 		}
 	}
-	return idom
-}
-
-// builtinNoEscapeParamMask returns a bitmask (bit k = 1 iff parameter k is
-// guaranteed not to be retained past return) for well-known stdlib/runtime calls.
-func builtinNoEscapeParamMask(sym string) uint64 {
-	switch sym {
-	case "bytes.(*Buffer).Write",
+	add(1<<1,
+		"bytes.(*Buffer).Write",
 		"bytes.(*Buffer).Read",
 		"strings.(*Builder).Write",
 		"os.(*File).Write",
 		"os.(*File).Read",
 		"bufio.(*Writer).Write",
-		"bufio.(*Reader).Read":
-		return 1 << 1 // param 1 (p []byte) does not escape
-	case "sync/atomic.StorePointer",
+		"bufio.(*Reader).Read",
+	)
+	add(1<<0,
+		"sync/atomic.StorePointer",
 		"sync/atomic.SwapPointer",
-		"sync/atomic.CompareAndSwapPointer":
-		return 1 << 0
-	case "sync.(*Mutex).Lock", "sync.(*Mutex).Unlock", "sync.(*Mutex).TryLock",
+		"sync/atomic.CompareAndSwapPointer",
+	)
+	add(^uint64(0),
+		"sync.(*Mutex).Lock", "sync.(*Mutex).Unlock", "sync.(*Mutex).TryLock",
 		"sync.(*RWMutex).RLock", "sync.(*RWMutex).RUnlock",
 		"sync.(*RWMutex).Lock", "sync.(*RWMutex).Unlock",
 		"sync.(*RWMutex).TryLock", "sync.(*RWMutex).TryRLock",
@@ -2482,9 +2353,8 @@ func builtinNoEscapeParamMask(sym string) uint64 {
 		"sync/atomic.(*Int64).Load", "sync/atomic.(*Int64).Store", "sync/atomic.(*Int64).Add", "sync/atomic.(*Int64).Swap", "sync/atomic.(*Int64).CompareAndSwap",
 		"sync/atomic.(*Uint32).Load", "sync/atomic.(*Uint32).Store", "sync/atomic.(*Uint32).Add", "sync/atomic.(*Uint32).Swap", "sync/atomic.(*Uint32).CompareAndSwap",
 		"sync/atomic.(*Uint64).Load", "sync/atomic.(*Uint64).Store", "sync/atomic.(*Uint64).Add", "sync/atomic.(*Uint64).Swap", "sync/atomic.(*Uint64).CompareAndSwap",
-		"sync/atomic.(*Uintptr).Load", "sync/atomic.(*Uintptr).Store", "sync/atomic.(*Uintptr).Add", "sync/atomic.(*Uintptr).Swap", "sync/atomic.(*Uintptr).CompareAndSwap":
-		return ^uint64(0)
-	case "bytes.Equal", "bytes.Compare", "bytes.Index", "bytes.IndexByte",
+		"sync/atomic.(*Uintptr).Load", "sync/atomic.(*Uintptr).Store", "sync/atomic.(*Uintptr).Add", "sync/atomic.(*Uintptr).Swap", "sync/atomic.(*Uintptr).CompareAndSwap",
+		"bytes.Equal", "bytes.Compare", "bytes.Index", "bytes.IndexByte",
 		"bytes.Contains", "bytes.HasPrefix", "bytes.HasSuffix", "bytes.Count",
 		"strings.Index", "strings.IndexByte", "strings.Contains", "strings.HasPrefix", "strings.HasSuffix",
 		"strings.Count", "strings.EqualFold",
@@ -2492,9 +2362,8 @@ func builtinNoEscapeParamMask(sym string) uint64 {
 		"unicode/utf8.Valid", "unicode/utf8.ValidString",
 		"unicode/utf8.RuneCount", "unicode/utf8.RuneCountInString",
 		"unicode/utf8.EncodeRune", "crypto/sha256.Sum256", "crypto/sha512.Sum512",
-		"crypto/md5.Sum", "crypto/sha1.Sum", "hash/crc32.ChecksumIEEE", "hash/crc32.Update":
-		return ^uint64(0)
-	case "strlen", "strnlen", "strcmp", "strncmp", "memcmp", "memchr", "memcpy", "memmove", "memset",
+		"crypto/md5.Sum", "crypto/sha1.Sum", "hash/crc32.ChecksumIEEE", "hash/crc32.Update",
+		"strlen", "strnlen", "strcmp", "strncmp", "memcmp", "memchr", "memcpy", "memmove", "memset",
 		"__llgo2_memclr", "__llgo2_memmove", "__llgo2_memequal",
 		"__llgo2_darwin_syscalln", "__llgo2_realtime_now", "__llgo2_arg_ptr", "__llgo2_env_ptr",
 		"__llgo2_setenv", "__llgo2_unsetenv", "__llgo2_gc_pause_stats",
@@ -2506,15 +2375,39 @@ func builtinNoEscapeParamMask(sym string) uint64 {
 		"syscall.syscalln", "syscall.rawsyscalln",
 		"syscall.rawSyscall", "syscall.rawSyscall6",
 		"syscall.syscall", "syscall.syscall6", "syscall.syscallX", "syscall.syscall6X", "syscall.syscall9",
-		"internal/abi.NoEscape",
+		"internal/abi.NoEscape", "internal/abi.(*RegArgs).Dump",
+		"reflect.Value.Int", "reflect.Value.Uint", "reflect.Value.Float", "reflect.Value.Bool",
+		"reflect.Value.Kind", "reflect.Value.Len", "reflect.Value.Cap",
+		"reflect.Value.IsNil", "reflect.Value.IsZero", "reflect.Value.IsValid",
+		"reflect.Value.CanAddr", "reflect.Value.CanSet", "reflect.Value.CanInterface",
+		"reflect.typedmemclr", "reflect.typedmemclrpartial",
 		"reflect.mapaccess", "reflect.mapaccess_faststr",
 		"reflect.mapdelete", "reflect.mapdelete_faststr",
 		"reflect.mapassign0", "reflect.mapassign_faststr0",
 		"reflect.mapassign", "reflect.mapassign_faststr",
-		"reflect.contentEscapes":
-		return ^uint64(0)
+		"reflect.contentEscapes",
+	)
+	return m
+}()
+
+// BuiltinNoEscapeParamMask returns a bitmask (bit k = 1 iff parameter k is
+// guaranteed not to be retained past return) for well-known stdlib/runtime calls.
+func BuiltinNoEscapeParamMask(sym string) uint64 {
+	return builtinNoEscapeTable[sym]
+}
+
+// SeedBuiltinNoEscapeMasks copies all canonical built-in no-escape parameter
+// masks into m without overwriting existing entries.
+func SeedBuiltinNoEscapeMasks(m map[string]uint64) {
+	for sym, mask := range builtinNoEscapeTable {
+		if _, exists := m[sym]; !exists {
+			m[sym] = mask
+		}
 	}
-	return 0
+}
+
+func builtinNoEscapeParamMask(sym string) uint64 {
+	return builtinNoEscapeTable[sym]
 }
 
 // builtinRetAliasParamMask returns a bitmask (bit k = 1 iff parameter k does not

@@ -57,10 +57,7 @@ func loadOrExtractObjPCLN(objPath, goos string) (*objPCLN, error) {
 		return nil, err
 	}
 	if encoded := encodeObjPCLN(parsed); len(encoded) > 0 {
-		tmp := cachePath + ".tmp"
-		if werr := os.WriteFile(tmp, encoded, 0o644); werr == nil {
-			_ = os.Rename(tmp, cachePath)
-		}
+		_ = writeAtomic(cachePath, encoded)
 	}
 	return parsed, nil
 }
@@ -178,87 +175,27 @@ func isGoPCLNSym(name string, isDarwin bool) bool {
 	return strings.Contains(name, ".")
 }
 
-func extractMachoObjPCLN(objPath string) (*objPCLN, error) {
-	mf, err := macho.Open(objPath)
-	if err != nil {
-		return nil, nil
-	}
-	defer mf.Close()
-	if mf.Symtab == nil {
-		return &objPCLN{}, nil
-	}
-	dw, err := mf.DWARF()
-	if err != nil || dw == nil {
-		return &objPCLN{}, nil
-	}
+type objTextSym struct {
+	name   string
+	sect   int
+	elfSec elf.SectionIndex
+	symIdx uint32
+	addr   uint64
+	size   uint64
+	keep   bool
+	rows   []pclnRow
+}
 
-	// Collect all executable __TEXT sections (usually section 1 = __text).
-	textSects := make(map[uint8]*macho.Section)
-	for i, sec := range mf.Sections {
-		if sec.Seg == "__TEXT" && (sec.Name == "__text" || sec.Name == "__textcoal_nt" || sec.Name == "__text_startup") {
-			textSects[uint8(i+1)] = sec
-		}
-	}
-	if len(textSects) == 0 {
-		return &objPCLN{}, nil
-	}
-
-	type textSym struct {
-		name  string
-		sect  uint8
-		addr  uint64
-		size  uint64
-		keep  bool
-		rows  []pclnRow
-	}
-	var syms []textSym
-	for _, s := range mf.Symtab.Syms {
-		if _, ok := textSects[s.Sect]; !ok {
-			continue
-		}
-		// N_TYPE == N_SECT (0x0e); ignore stab entries (N_STAB = 0xe0).
-		if (s.Type&0xe0) != 0 || (s.Type&0x0e) != 0x0e {
-			continue
-		}
-		isExt := (s.Type & 0x01) != 0
-		if !isExt {
-			// Skip local labels like ltmp0 so they don't split external functions.
-			continue
-		}
-		syms = append(syms, textSym{
-			name: s.Name,
-			sect: s.Sect,
-			addr: s.Value,
-			keep: isGoPCLNSym(s.Name, true),
-		})
-	}
-	if len(syms) == 0 {
-		return &objPCLN{}, nil
-	}
-	sort.Slice(syms, func(i, j int) bool {
-		if syms[i].addr != syms[j].addr {
-			return syms[i].addr < syms[j].addr
-		}
-		return syms[i].name < syms[j].name
-	})
-	for i := range syms {
-		sec := textSects[syms[i].sect]
-		secEnd := sec.Addr + sec.Size
-		end := secEnd
-		for j := i + 1; j < len(syms); j++ {
-			if syms[j].sect == syms[i].sect && syms[j].addr > syms[i].addr {
-				end = syms[j].addr
-				break
-			}
-		}
-		if end > syms[i].addr {
-			syms[i].size = end - syms[i].addr
-		}
-	}
-
+// populateObjPCLNFromDWARF walks all DWARF compile-unit line tables in dw,
+// maps each line entry to its owning symbol in addr-sorted syms, deduplicates
+// adjacent rows, and packs the kept functions into an objPCLN.
+func populateObjPCLNFromDWARF(dw *dwarf.Data, syms []objTextSym, normalizeSlash bool) *objPCLN {
 	out := &objPCLN{}
 	fileMap := make(map[string]uint32)
 	internFile := func(f string) uint32 {
+		if normalizeSlash {
+			f = strings.ReplaceAll(f, "\\", "/")
+		}
 		if idx, ok := fileMap[f]; ok {
 			return idx
 		}
@@ -291,7 +228,6 @@ func extractMachoObjPCLN(objPath string) (*objPCLN, error) {
 			if le.EndSequence || le.File == nil || le.Line <= 0 {
 				continue
 			}
-			// Binary search owning symbol.
 			idx := sort.Search(len(syms), func(k int) bool { return syms[k].addr > le.Address }) - 1
 			if idx < 0 || !syms[idx].keep {
 				continue
@@ -323,12 +259,86 @@ func extractMachoObjPCLN(objPath string) (*objPCLN, error) {
 			continue
 		}
 		out.funcs = append(out.funcs, pclnFunc{
-			sym:  syms[i].name,
-			size: uint32(syms[i].size),
-			rows: syms[i].rows,
+			sym:    syms[i].name,
+			size:   uint32(syms[i].size),
+			rows:   syms[i].rows,
+			sect:   syms[i].elfSec,
+			symIdx: syms[i].symIdx,
 		})
 	}
-	return out, nil
+	return out
+}
+
+func extractMachoObjPCLN(objPath string) (*objPCLN, error) {
+	mf, err := macho.Open(objPath)
+	if err != nil {
+		return nil, nil
+	}
+	defer mf.Close()
+	if mf.Symtab == nil {
+		return &objPCLN{}, nil
+	}
+	dw, err := mf.DWARF()
+	if err != nil || dw == nil {
+		return &objPCLN{}, nil
+	}
+
+	// Collect all executable __TEXT sections (usually section 1 = __text).
+	textSects := make(map[int]*macho.Section)
+	for i, sec := range mf.Sections {
+		if sec.Seg == "__TEXT" && (sec.Name == "__text" || sec.Name == "__textcoal_nt" || sec.Name == "__text_startup") {
+			textSects[i+1] = sec
+		}
+	}
+	if len(textSects) == 0 {
+		return &objPCLN{}, nil
+	}
+
+	var syms []objTextSym
+	for _, s := range mf.Symtab.Syms {
+		if _, ok := textSects[int(s.Sect)]; !ok {
+			continue
+		}
+		// N_TYPE == N_SECT (0x0e); ignore stab entries (N_STAB = 0xe0).
+		if (s.Type&0xe0) != 0 || (s.Type&0x0e) != 0x0e {
+			continue
+		}
+		isExt := (s.Type & 0x01) != 0
+		if !isExt {
+			// Skip local labels like ltmp0 so they don't split external functions.
+			continue
+		}
+		syms = append(syms, objTextSym{
+			name: s.Name,
+			sect: int(s.Sect),
+			addr: s.Value,
+			keep: isGoPCLNSym(s.Name, true),
+		})
+	}
+	if len(syms) == 0 {
+		return &objPCLN{}, nil
+	}
+	sort.Slice(syms, func(i, j int) bool {
+		if syms[i].addr != syms[j].addr {
+			return syms[i].addr < syms[j].addr
+		}
+		return syms[i].name < syms[j].name
+	})
+	for i := range syms {
+		sec := textSects[syms[i].sect]
+		secEnd := sec.Addr + sec.Size
+		end := secEnd
+		for j := i + 1; j < len(syms); j++ {
+			if syms[j].sect == syms[i].sect && syms[j].addr > syms[i].addr {
+				end = syms[j].addr
+				break
+			}
+		}
+		if end > syms[i].addr {
+			syms[i].size = end - syms[i].addr
+		}
+	}
+	return populateObjPCLNFromDWARF(dw, syms, false), nil
 }
 
 func elfDWARFWithFuncSections(ef *elf.File, esyms []elf.Symbol, sectBase map[elf.SectionIndex]uint64) (*dwarf.Data, error) {
@@ -445,15 +455,7 @@ func extractELFObjPCLN(objPath string) (*objPCLN, error) {
 	if err != nil || dw == nil {
 		return &objPCLN{}, nil
 	}
-	type textSym struct {
-		name   string
-		sect   elf.SectionIndex
-		symIdx uint32
-		addr   uint64
-		size   uint64
-		rows   []pclnRow
-	}
-	var syms []textSym
+	var syms []objTextSym
 	for k, s := range esyms {
 		if elf.ST_TYPE(s.Info) != elf.STT_FUNC || s.Section == elf.SHN_UNDEF || s.Size == 0 {
 			continue
@@ -469,91 +471,20 @@ func extractELFObjPCLN(objPath string) (*objPCLN, error) {
 		if execCount > 1 {
 			addr += sectBase[s.Section]
 		}
-		syms = append(syms, textSym{
+		syms = append(syms, objTextSym{
 			name:   s.Name,
-			sect:   s.Section,
+			elfSec: s.Section,
 			symIdx: uint32(k + 1), // ef.Symbols() skips ELF symbol index 0
 			addr:   addr,
 			size:   s.Size,
+			keep:   true,
 		})
 	}
 	if len(syms) == 0 {
 		return &objPCLN{}, nil
 	}
 	sort.Slice(syms, func(i, j int) bool { return syms[i].addr < syms[j].addr })
-
-	out := &objPCLN{}
-	fileMap := make(map[string]uint32)
-	internFile := func(f string) uint32 {
-		if idx, ok := fileMap[f]; ok {
-			return idx
-		}
-		idx := uint32(len(out.files))
-		out.files = append(out.files, f)
-		fileMap[f] = idx
-		return idx
-	}
-	r := dw.Reader()
-	for {
-		ent, err := r.Next()
-		if err != nil || ent == nil {
-			break
-		}
-		if ent.Tag != dwarf.TagCompileUnit {
-			r.SkipChildren()
-			continue
-		}
-		lr, err := dw.LineReader(ent)
-		if err != nil || lr == nil {
-			continue
-		}
-		var le dwarf.LineEntry
-		for {
-			err := lr.Next(&le)
-			if err == io.EOF || err != nil {
-				break
-			}
-			if le.EndSequence || le.File == nil || le.Line <= 0 {
-				continue
-			}
-			idx := sort.Search(len(syms), func(k int) bool { return syms[k].addr > le.Address }) - 1
-			if idx < 0 {
-				continue
-			}
-			s := &syms[idx]
-			if le.Address < s.addr || le.Address >= s.addr+s.size {
-				continue
-			}
-			relPC := uint32(le.Address - s.addr)
-			fidx := internFile(le.File.Name)
-			ln := uint32(le.Line)
-			if n := len(s.rows); n > 0 {
-				last := &s.rows[n-1]
-				if last.relPC == relPC {
-					last.fileIdx = fidx
-					last.line = ln
-					continue
-				}
-				if last.fileIdx == fidx && last.line == ln {
-					continue
-				}
-			}
-			s.rows = append(s.rows, pclnRow{relPC: relPC, fileIdx: fidx, line: ln})
-		}
-	}
-	for i := range syms {
-		if len(syms[i].rows) == 0 {
-			continue
-		}
-		out.funcs = append(out.funcs, pclnFunc{
-			sym:    syms[i].name,
-			size:   uint32(syms[i].size),
-			rows:   syms[i].rows,
-			sect:   syms[i].sect,
-			symIdx: syms[i].symIdx,
-		})
-	}
-	return out, nil
+	return populateObjPCLNFromDWARF(dw, syms, false), nil
 }
 
 func extractPEObjPCLN(objPath string) (*objPCLN, error) {
@@ -666,15 +597,7 @@ func extractPEObjPCLN(objPath string) (*objPCLN, error) {
 		}
 	}
 
-	type textSym struct {
-		name string
-		sect int
-		addr uint64
-		size uint64
-		keep bool
-		rows []pclnRow
-	}
-	var syms []textSym
+	var syms []objTextSym
 	for _, s := range pf.Symbols {
 		if s.SectionNumber <= 0 {
 			continue
@@ -688,7 +611,7 @@ func extractPEObjPCLN(objPath string) (*objPCLN, error) {
 		if s.StorageClass != 2 && (s.StorageClass != 3 || strings.HasPrefix(s.Name, ".") || !isGoPCLNSym(s.Name, false)) {
 			continue
 		}
-		syms = append(syms, textSym{
+		syms = append(syms, objTextSym{
 			name: s.Name,
 			sect: secNum,
 			addr: base + uint64(s.Value),
@@ -722,79 +645,7 @@ func extractPEObjPCLN(objPath string) (*objPCLN, error) {
 	}
 	// Re-sort strictly by virtual address for binary search.
 	sort.Slice(syms, func(i, j int) bool { return syms[i].addr < syms[j].addr })
-
-	out := &objPCLN{}
-	fileMap := make(map[string]uint32)
-	internFile := func(f string) uint32 {
-		f = strings.ReplaceAll(f, "\\", "/")
-		if idx, ok := fileMap[f]; ok {
-			return idx
-		}
-		idx := uint32(len(out.files))
-		out.files = append(out.files, f)
-		fileMap[f] = idx
-		return idx
-	}
-
-	r := dw.Reader()
-	for {
-		ent, rerr := r.Next()
-		if rerr != nil || ent == nil {
-			break
-		}
-		if ent.Tag != dwarf.TagCompileUnit {
-			r.SkipChildren()
-			continue
-		}
-		lr, lerr := dw.LineReader(ent)
-		if lerr != nil || lr == nil {
-			continue
-		}
-		var leEntry dwarf.LineEntry
-		for {
-			lerr := lr.Next(&leEntry)
-			if lerr == io.EOF || lerr != nil {
-				break
-			}
-			if leEntry.EndSequence || leEntry.File == nil || leEntry.Line <= 0 {
-				continue
-			}
-			idx := sort.Search(len(syms), func(k int) bool { return syms[k].addr > leEntry.Address }) - 1
-			if idx < 0 || !syms[idx].keep {
-				continue
-			}
-			s := &syms[idx]
-			if leEntry.Address < s.addr || leEntry.Address >= s.addr+s.size {
-				continue
-			}
-			relPC := uint32(leEntry.Address - s.addr)
-			fidx := internFile(leEntry.File.Name)
-			ln := uint32(leEntry.Line)
-			if n := len(s.rows); n > 0 {
-				last := &s.rows[n-1]
-				if last.relPC == relPC {
-					last.fileIdx = fidx
-					last.line = ln
-					continue
-				}
-				if last.fileIdx == fidx && last.line == ln {
-					continue
-				}
-			}
-			s.rows = append(s.rows, pclnRow{relPC: relPC, fileIdx: fidx, line: ln})
-		}
-	}
-	for i := range syms {
-		if !syms[i].keep || syms[i].size == 0 || len(syms[i].rows) == 0 {
-			continue
-		}
-		out.funcs = append(out.funcs, pclnFunc{
-			sym:  syms[i].name,
-			size: uint32(syms[i].size),
-			rows: syms[i].rows,
-		})
-	}
-	return out, nil
+	return populateObjPCLNFromDWARF(dw, syms, true), nil
 }
 
 func appendUleb128(dst []byte, v uint64) []byte {

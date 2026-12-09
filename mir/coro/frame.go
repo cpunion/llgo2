@@ -240,11 +240,54 @@ func BuildFrameLayout(fn *mir.Func, pkg *hir.Package, analysis *Analysis, paramT
 	ordered = append(ordered, ptrFields...)
 	ordered = append(ordered, scalarFields...)
 
+	packed := packCoroFrameStruct(pkg, fn.Name, ordered, ptrSize, 1, 8, uintptrEscapes, false)
+	fl.StructTypeID = packed.StructTypeID
+	fl.PtrTypeID = packed.PtrTypeID
+	fl.Size = packed.Size
+	fl.Align = packed.Align
+	fl.PtrData = packed.PtrData
+	fl.PtrBitmap = packed.PtrBitmap
+	fl.Fields = packed.Fields
+
+	// Bind parameter indices whose backing storage is an OpAlloc slot.
+	for pi, slotVid := range paramToSlot {
+		if pi >= 0 && pi < len(fl.ParamFieldIdx) {
+			if fidx, ok := fl.AllocSlotField[slotVid]; ok {
+				fl.ParamFieldIdx[pi] = fidx
+			}
+		}
+	}
+	return fl
+}
+
+type packedFrameStruct struct {
+	StructTypeID hir.TypeID
+	PtrTypeID    hir.TypeID
+	Size         int64
+	Align        int64
+	PtrData      int64
+	PtrBitmap    []uint64
+	Fields       []FrameField
+}
+
+// packCoroFrameStruct lays out ordered coroutine frame fields, builds the exact
+// GC pointer bitmap (preserving FlagUintptrEscapes uintptr slots), and registers
+// the synthetic `$frame` struct and pointer types in pkg.Types.
+func packCoroFrameStruct(
+	pkg *hir.Package,
+	fnName string,
+	ordered []pendingField,
+	ptrSize, minAlign, minSize int64,
+	uintptrEscapes, namePtrType bool,
+) packedFrameStruct {
 	var offset int64
-	var maxAlign int64 = 1
+	maxAlign := minAlign
+	if maxAlign < 1 {
+		maxAlign = 1
+	}
 	var ptrData int64
 	hirFields := make([]hir.FieldDesc, len(ordered))
-	fl.Fields = make([]FrameField, len(ordered))
+	fields := make([]FrameField, len(ordered))
 
 	for i, pf := range ordered {
 		al := pf.align
@@ -259,7 +302,7 @@ func BuildFrameLayout(fn *mir.Func, pkg *hir.Package, analysis *Analysis, paramT
 		if pf.bind != nil {
 			pf.bind(fidx)
 		}
-		fl.Fields[i] = FrameField{
+		fields[i] = FrameField{
 			Name:        pf.name,
 			Type:        pf.tid,
 			FieldIdx:    fidx,
@@ -280,24 +323,15 @@ func BuildFrameLayout(fn *mir.Func, pkg *hir.Package, analysis *Analysis, paramT
 		offset = endOff
 	}
 
-	// Bind parameter indices whose backing storage is an OpAlloc slot.
-	for pi, slotVid := range paramToSlot {
-		if pi >= 0 && pi < len(fl.ParamFieldIdx) {
-			if fidx, ok := fl.AllocSlotField[slotVid]; ok {
-				fl.ParamFieldIdx[pi] = fidx
-			}
-		}
-	}
-
 	totalSize := alignUp(offset, maxAlign)
-	if totalSize == 0 {
-		totalSize = 8
+	if totalSize < minSize {
+		totalSize = minSize
 	}
 
 	// Build exact GC pointer bitmap (1 bit per pointer-sized word in [0, ptrData)).
 	numPtrWords := (ptrData + ptrSize - 1) / ptrSize
 	bitmap := make([]uint64, (numPtrWords+63)/64)
-	for _, f := range fl.Fields {
+	for _, f := range fields {
 		if !f.HasPointers {
 			continue
 		}
@@ -315,30 +349,36 @@ func BuildFrameLayout(fn *mir.Func, pkg *hir.Package, analysis *Analysis, paramT
 	structTid := hir.TypeID(len(pkg.Types))
 	pkg.Types = append(pkg.Types, hir.TypeDesc{
 		Kind:        hir.TypeStruct,
-		Name:        pkg.Intern(fn.Name + "$frame"),
+		Name:        pkg.Intern(fnName + "$frame"),
 		Size:        totalSize,
 		Align:       maxAlign,
 		PtrBytes:    ptrData,
 		HasPointers: ptrData > 0,
 		Fields:      hirFields,
 	})
-	ptrTid := hir.TypeID(len(pkg.Types))
-	pkg.Types = append(pkg.Types, hir.TypeDesc{
+	ptrDesc := hir.TypeDesc{
 		Kind:        hir.TypePointer,
 		Size:        ptrSize,
 		Align:       ptrSize,
 		PtrBytes:    ptrSize,
 		HasPointers: true,
 		Elem:        structTid,
-	})
+	}
+	if namePtrType {
+		ptrDesc.Name = pkg.Intern("*" + fnName + "$frame")
+	}
+	ptrTid := hir.TypeID(len(pkg.Types))
+	pkg.Types = append(pkg.Types, ptrDesc)
 
-	fl.StructTypeID = structTid
-	fl.PtrTypeID = ptrTid
-	fl.Size = totalSize
-	fl.Align = maxAlign
-	fl.PtrData = ptrData
-	fl.PtrBitmap = bitmap
-	return fl
+	return packedFrameStruct{
+		StructTypeID: structTid,
+		PtrTypeID:    ptrTid,
+		Size:         totalSize,
+		Align:        maxAlign,
+		PtrData:      ptrData,
+		PtrBitmap:    bitmap,
+		Fields:       fields,
+	}
 }
 
 func collectSuspendSites(fn *mir.Func, analysis *Analysis) []mir.ValueID {

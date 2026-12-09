@@ -113,33 +113,54 @@ func isLocalFuncPure(r *hir.Reader, fid hir.FuncID, visited map[hir.FuncID]bool)
 	return areStmtsPure(r, body.Stmts, visited)
 }
 
-func areStmtsPure(r *hir.Reader, stmts []hir.Stmt, visited map[hir.FuncID]bool) bool {
-	for i := range stmts {
-		st := &stmts[i]
-		switch st.Kind {
-		case hir.StmtGo, hir.StmtDefer, hir.StmtChanSend, hir.StmtYield:
+func isAlwaysImpureStmt(k hir.StmtKind) bool {
+	switch k {
+	case hir.StmtGo, hir.StmtDefer, hir.StmtChanSend, hir.StmtYield:
+		return true
+	}
+	return false
+}
+
+func isAlwaysImpureExpr(k hir.ExprKind) bool {
+	switch k {
+	case hir.ExprForeignCall, hir.ExprCallClosure, hir.ExprIfaceCall,
+		hir.ExprPrintln, hir.ExprChanRecv, hir.ExprChanRecvOk,
+		hir.ExprClose, hir.ExprChanTrySend, hir.ExprChanTryRecv,
+		hir.ExprPanic, hir.ExprRecover:
+		return true
+	}
+	return false
+}
+
+// checkStmtPure validates st and all nested statements using allowAssignTarget
+// for StmtAssignAddr targets and checkExpr for expression trees (checkExpr is
+// responsible for recursing into e.Args so custom short-circuits are preserved).
+func checkStmtPure(st *hir.Stmt, allowAssignTarget func(*hir.Expr) bool, checkExpr func(*hir.Expr) bool) bool {
+	return hir.WalkStmt(st, func(s *hir.Stmt) bool {
+		if isAlwaysImpureStmt(s.Kind) {
 			return false
-		case hir.StmtAssignAddr:
-			if writesExternalGlobal(r, &st.Target) {
-				return false
-			}
-			if !isExprPure(r, &st.Target, visited) || !isExprPure(r, &st.Expr, visited) {
-				return false
-			}
-		default:
-			if !isExprPure(r, &st.Target, visited) ||
-				!isExprPure(r, &st.Expr, visited) ||
-				!isExprPure(r, &st.Cond, visited) {
-				return false
-			}
 		}
-		if !areStmtsPure(r, st.Body, visited) ||
-			!areStmtsPure(r, st.ElseBody, visited) ||
-			!areStmtsPure(r, st.Post, visited) {
+		if s.Kind == hir.StmtAssignAddr && !allowAssignTarget(&s.Target) {
+			return false
+		}
+		return checkExpr(&s.Target) && checkExpr(&s.Expr) && checkExpr(&s.Cond)
+	}, nil)
+}
+
+func checkStmtsPure(stmts []hir.Stmt, allowAssignTarget func(*hir.Expr) bool, checkExpr func(*hir.Expr) bool) bool {
+	for i := range stmts {
+		if !checkStmtPure(&stmts[i], allowAssignTarget, checkExpr) {
 			return false
 		}
 	}
 	return true
+}
+
+func areStmtsPure(r *hir.Reader, stmts []hir.Stmt, visited map[hir.FuncID]bool) bool {
+	return checkStmtsPure(stmts,
+		func(t *hir.Expr) bool { return !writesExternalGlobal(r, t) },
+		func(e *hir.Expr) bool { return isExprPure(r, e, visited) },
+	)
 }
 
 func writesExternalGlobal(r *hir.Reader, e *hir.Expr) bool {
@@ -166,12 +187,10 @@ func isExprPure(r *hir.Reader, e *hir.Expr, visited map[hir.FuncID]bool) bool {
 	if e == nil || e.Kind == hir.ExprInvalid {
 		return true
 	}
-	switch e.Kind {
-	case hir.ExprForeignCall, hir.ExprCallClosure, hir.ExprIfaceCall,
-		hir.ExprPrintln, hir.ExprChanRecv, hir.ExprChanRecvOk,
-		hir.ExprClose, hir.ExprChanTrySend, hir.ExprChanTryRecv,
-		hir.ExprPanic, hir.ExprRecover:
+	if isAlwaysImpureExpr(e.Kind) {
 		return false
+	}
+	switch e.Kind {
 	case hir.ExprExtCall:
 		sym := r.Pkg.Str(e.ExtSym)
 		if !isKnownAllocPureFunc(sym) && !isKnownPkgLocalPureFunc(sym) {
@@ -378,51 +397,24 @@ func (pa *pureAnalyzer) isFuncArgMutPure(fk funcKey, visiting map[funcKey]bool) 
 }
 
 func (pa *pureAnalyzer) areStmtsArgMutPure(pkgPath string, r *hir.Reader, stmts []hir.Stmt, visiting map[funcKey]bool) bool {
-	for i := range stmts {
-		st := &stmts[i]
-		switch st.Kind {
-		case hir.StmtGo, hir.StmtDefer, hir.StmtChanSend, hir.StmtYield:
-			return false
-		case hir.StmtAssignAddr:
-			if exprReferencesGlobal(&st.Target) ||
-				!pa.isExprArgMutPure(pkgPath, r, &st.Target, visiting) ||
-				!pa.isExprArgMutPure(pkgPath, r, &st.Expr, visiting) {
-				return false
-			}
-		default:
-			if !pa.isExprArgMutPure(pkgPath, r, &st.Target, visiting) ||
-				!pa.isExprArgMutPure(pkgPath, r, &st.Expr, visiting) ||
-				!pa.isExprArgMutPure(pkgPath, r, &st.Cond, visiting) {
-				return false
-			}
-		}
-		if !pa.areStmtsArgMutPure(pkgPath, r, st.Body, visiting) ||
-			!pa.areStmtsArgMutPure(pkgPath, r, st.ElseBody, visiting) ||
-			!pa.areStmtsArgMutPure(pkgPath, r, st.Post, visiting) {
-			return false
-		}
-	}
-	return true
+	return checkStmtsPure(stmts,
+		func(t *hir.Expr) bool { return !exprReferencesGlobal(t) },
+		func(e *hir.Expr) bool { return pa.isExprArgMutPure(pkgPath, r, e, visiting) },
+	)
 }
 
 func exprReferencesGlobal(e *hir.Expr) bool {
-	if e == nil || e.Kind == hir.ExprInvalid {
-		return false
-	}
-	if e.Kind == hir.ExprGlobal {
-		return true
-	}
-	for i := range e.Args {
-		if exprReferencesGlobal(&e.Args[i]) {
-			return true
-		}
-	}
-	return false
+	return !hir.WalkExpr(e, func(x *hir.Expr) bool {
+		return x.Kind != hir.ExprGlobal
+	})
 }
 
 func (pa *pureAnalyzer) isExprArgMutPure(pkgPath string, r *hir.Reader, e *hir.Expr, visiting map[funcKey]bool) bool {
 	if e == nil || e.Kind == hir.ExprInvalid {
 		return true
+	}
+	if isAlwaysImpureExpr(e.Kind) || e.Kind == hir.ExprDelete {
+		return false
 	}
 	switch e.Kind {
 	case hir.ExprGlobal:
@@ -444,12 +436,6 @@ func (pa *pureAnalyzer) isExprArgMutPure(pkgPath string, r *hir.Reader, e *hir.E
 		if exprReferencesGlobal(e) {
 			return false
 		}
-	case hir.ExprForeignCall, hir.ExprCallClosure, hir.ExprIfaceCall,
-		hir.ExprPrintln, hir.ExprChanRecv, hir.ExprChanRecvOk,
-		hir.ExprClose, hir.ExprChanTrySend, hir.ExprChanTryRecv,
-		hir.ExprPanic, hir.ExprRecover,
-		hir.ExprDelete:
-		return false
 	case hir.ExprExtCall:
 		sym := r.Pkg.Str(e.ExtSym)
 		if !isKnownAllocPureFunc(sym) {
@@ -572,35 +558,12 @@ func (pa *pureAnalyzer) isFuncAllocPure(fk funcKey, visiting map[funcKey]bool) b
 }
 
 func (pa *pureAnalyzer) areStmtsAllocPure(pkgPath string, r *hir.Reader, fs *hir.FuncSummary, body *hir.FuncBody, stmts []hir.Stmt, visiting map[funcKey]bool) bool {
-	for i := range stmts {
-		st := &stmts[i]
-		switch st.Kind {
-		case hir.StmtGo, hir.StmtDefer, hir.StmtChanSend, hir.StmtYield:
-			return false
-		case hir.StmtAssignAddr:
-			// An allocation-pure helper must never write to globals or mutate
-			// caller memory through pointers/dereferences.
-			if !writesOnlyLocalValue(r, fs, &st.Target) {
-				return false
-			}
-			if !pa.isExprAllocPure(pkgPath, r, body, &st.Target, visiting) ||
-				!pa.isExprAllocPure(pkgPath, r, body, &st.Expr, visiting) {
-				return false
-			}
-		default:
-			if !pa.isExprAllocPure(pkgPath, r, body, &st.Target, visiting) ||
-				!pa.isExprAllocPure(pkgPath, r, body, &st.Expr, visiting) ||
-				!pa.isExprAllocPure(pkgPath, r, body, &st.Cond, visiting) {
-				return false
-			}
-		}
-		if !pa.areStmtsAllocPure(pkgPath, r, fs, body, st.Body, visiting) ||
-			!pa.areStmtsAllocPure(pkgPath, r, fs, body, st.ElseBody, visiting) ||
-			!pa.areStmtsAllocPure(pkgPath, r, fs, body, st.Post, visiting) {
-			return false
-		}
-	}
-	return true
+	return checkStmtsPure(stmts,
+		// An allocation-pure helper must never write to globals or mutate
+		// caller memory through pointers/dereferences.
+		func(t *hir.Expr) bool { return writesOnlyLocalValue(r, fs, t) },
+		func(e *hir.Expr) bool { return pa.isExprAllocPure(pkgPath, r, body, e, visiting) },
+	)
 }
 
 func writesOnlyLocalValue(r *hir.Reader, fs *hir.FuncSummary, target *hir.Expr) bool {
@@ -635,16 +598,34 @@ func writesOnlyLocalValue(r *hir.Reader, fs *hir.FuncSummary, target *hir.Expr) 
 	}
 }
 
+// checkCallAllocPure checks whether calling fk with args is allocation-pure,
+// either because fk itself is allocation-pure (argsChecked=false, caller checks
+// args) or because fk is arg-mut-pure and every argument is fresh/scalar
+// (argsChecked=true).
+func (pa *pureAnalyzer) checkCallAllocPure(pkgPath string, r *hir.Reader, body *hir.FuncBody, fk funcKey, args []hir.Expr, visiting map[funcKey]bool) (ok, argsChecked bool) {
+	if pa.isFuncAllocPure(fk, visiting) {
+		return true, false
+	}
+	if !pa.isFuncArgMutPure(fk, make(map[funcKey]bool)) {
+		return false, false
+	}
+	for i := range args {
+		if !pa.isFreshOrScalarArg(pkgPath, r, body, &args[i], visiting) {
+			return false, false
+		}
+	}
+	return true, true
+}
+
 func (pa *pureAnalyzer) isExprAllocPure(pkgPath string, r *hir.Reader, body *hir.FuncBody, e *hir.Expr, visiting map[funcKey]bool) bool {
 	if e == nil || e.Kind == hir.ExprInvalid {
 		return true
 	}
+	if isAlwaysImpureExpr(e.Kind) {
+		return false
+	}
 	switch e.Kind {
-	case hir.ExprForeignCall, hir.ExprCallClosure, hir.ExprIfaceCall,
-		hir.ExprPrintln, hir.ExprChanRecv, hir.ExprChanRecvOk,
-		hir.ExprClose, hir.ExprChanTrySend, hir.ExprChanTryRecv,
-		hir.ExprPanic, hir.ExprRecover,
-		hir.ExprDelete, hir.ExprClear, hir.ExprCopy:
+	case hir.ExprDelete, hir.ExprClear, hir.ExprCopy:
 		return false
 	case hir.ExprExtCall:
 		sym := r.Pkg.Str(e.ExtSym)
@@ -653,29 +634,20 @@ func (pa *pureAnalyzer) isExprAllocPure(pkgPath string, r *hir.Reader, body *hir
 			if !ok {
 				return false
 			}
-			if !pa.isFuncAllocPure(fk, visiting) {
-				if !pa.isFuncArgMutPure(fk, make(map[funcKey]bool)) {
-					return false
-				}
-				for i := range e.Args {
-					if !pa.isFreshOrScalarArg(pkgPath, r, body, &e.Args[i], visiting) {
-						return false
-					}
-				}
+			pure, argsChecked := pa.checkCallAllocPure(pkgPath, r, body, fk, e.Args, visiting)
+			if !pure {
+				return false
+			}
+			if argsChecked {
 				return true
 			}
 		}
 	case hir.ExprCall:
-		fk := funcKey{pkg: pkgPath, fid: e.FuncRef}
-		if !pa.isFuncAllocPure(fk, visiting) {
-			if !pa.isFuncArgMutPure(fk, make(map[funcKey]bool)) {
-				return false
-			}
-			for i := range e.Args {
-				if !pa.isFreshOrScalarArg(pkgPath, r, body, &e.Args[i], visiting) {
-					return false
-				}
-			}
+		pure, argsChecked := pa.checkCallAllocPure(pkgPath, r, body, funcKey{pkg: pkgPath, fid: e.FuncRef}, e.Args, visiting)
+		if !pure {
+			return false
+		}
+		if argsChecked {
 			return true
 		}
 	}
@@ -733,55 +705,20 @@ func (pa *pureAnalyzer) isFuncPkgLocalPure(fk funcKey, visiting map[funcKey]bool
 }
 
 func (pa *pureAnalyzer) isStmtPkgLocalPure(pkgPath string, r *hir.Reader, st *hir.Stmt, visiting map[funcKey]bool) bool {
-	if st == nil {
-		return true
-	}
-	switch st.Kind {
-	case hir.StmtGo, hir.StmtDefer, hir.StmtChanSend, hir.StmtYield:
-		return false
-	case hir.StmtAssignAddr:
-		if writesExternalGlobal(r, &st.Target) {
-			return false
-		}
-		if !pa.isExprPkgLocalPure(pkgPath, r, &st.Target, visiting) ||
-			!pa.isExprPkgLocalPure(pkgPath, r, &st.Expr, visiting) {
-			return false
-		}
-	default:
-		if !pa.isExprPkgLocalPure(pkgPath, r, &st.Target, visiting) ||
-			!pa.isExprPkgLocalPure(pkgPath, r, &st.Expr, visiting) ||
-			!pa.isExprPkgLocalPure(pkgPath, r, &st.Cond, visiting) {
-			return false
-		}
-	}
-	for i := range st.Body {
-		if !pa.isStmtPkgLocalPure(pkgPath, r, &st.Body[i], visiting) {
-			return false
-		}
-	}
-	for i := range st.ElseBody {
-		if !pa.isStmtPkgLocalPure(pkgPath, r, &st.ElseBody[i], visiting) {
-			return false
-		}
-	}
-	for i := range st.Post {
-		if !pa.isStmtPkgLocalPure(pkgPath, r, &st.Post[i], visiting) {
-			return false
-		}
-	}
-	return true
+	return checkStmtPure(st,
+		func(t *hir.Expr) bool { return !writesExternalGlobal(r, t) },
+		func(e *hir.Expr) bool { return pa.isExprPkgLocalPure(pkgPath, r, e, visiting) },
+	)
 }
 
 func (pa *pureAnalyzer) isExprPkgLocalPure(pkgPath string, r *hir.Reader, e *hir.Expr, visiting map[funcKey]bool) bool {
 	if e == nil || e.Kind == hir.ExprInvalid {
 		return true
 	}
-	switch e.Kind {
-	case hir.ExprForeignCall, hir.ExprCallClosure, hir.ExprIfaceCall,
-		hir.ExprPrintln, hir.ExprChanRecv, hir.ExprChanRecvOk,
-		hir.ExprClose, hir.ExprChanTrySend, hir.ExprChanTryRecv,
-		hir.ExprPanic, hir.ExprRecover:
+	if isAlwaysImpureExpr(e.Kind) {
 		return false
+	}
+	switch e.Kind {
 	case hir.ExprExtCall:
 		sym := r.Pkg.Str(e.ExtSym)
 		if !isKnownAllocPureFunc(sym) && !isKnownPkgLocalPureFunc(sym) {
@@ -865,46 +802,10 @@ func directGlobalTarget(r *hir.Reader, target *hir.Expr) (string, bool) {
 }
 
 func stmtUsesLocal(st *hir.Stmt) bool {
-	if st == nil {
-		return false
-	}
-	if st.Kind == hir.StmtAssign {
-		return true
-	}
-	if exprUsesLocal(&st.Target) || exprUsesLocal(&st.Expr) || exprUsesLocal(&st.Cond) {
-		return true
-	}
-	for i := range st.Body {
-		if stmtUsesLocal(&st.Body[i]) {
-			return true
-		}
-	}
-	for i := range st.ElseBody {
-		if stmtUsesLocal(&st.ElseBody[i]) {
-			return true
-		}
-	}
-	for i := range st.Post {
-		if stmtUsesLocal(&st.Post[i]) {
-			return true
-		}
-	}
-	return false
-}
-
-func exprUsesLocal(e *hir.Expr) bool {
-	if e == nil || e.Kind == hir.ExprInvalid {
-		return false
-	}
-	if e.Kind == hir.ExprLocal {
-		return true
-	}
-	for i := range e.Args {
-		if exprUsesLocal(&e.Args[i]) {
-			return true
-		}
-	}
-	return false
+	return !hir.WalkStmt(st,
+		func(s *hir.Stmt) bool { return s.Kind != hir.StmtAssign },
+		func(e *hir.Expr) bool { return e.Kind != hir.ExprLocal },
+	)
 }
 
 // Analyze performs closed-world reachability starting from entryPkg.main and
@@ -1544,13 +1445,7 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 				if r == nil || body == nil || dis.stmtIdx >= len(body.Stmts) {
 					continue
 				}
-				st := &body.Stmts[dis.stmtIdx]
-				scanExpr(dis.pkg, r, &st.Target)
-				scanExpr(dis.pkg, r, &st.Expr)
-				scanExpr(dis.pkg, r, &st.Cond)
-				scanStmts(dis.pkg, r, st.Body)
-				scanStmts(dis.pkg, r, st.ElseBody)
-				scanStmts(dis.pkg, r, st.Post)
+				scanStmts(dis.pkg, r, body.Stmts[dis.stmtIdx:dis.stmtIdx+1])
 			}
 			if len(queue) == 0 {
 				break

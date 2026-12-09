@@ -399,54 +399,7 @@ func collectHIRDirectCallees(pkg *hir.Package, body *hir.FuncBody) []string {
 }
 
 func seedStdlibNoEscapeMasks(m map[string]uint64) {
-	// Well-known stdlib/runtime synchronization & atomic calls that never retain
-	// pointers to their receiver/arguments past return (needed because `runtime`
-	// is excluded from cross-package inline scanning).
-	allParams := []string{
-		"sync.(*Mutex).Lock", "sync.(*Mutex).Unlock", "sync.(*Mutex).TryLock",
-		"sync.(*RWMutex).RLock", "sync.(*RWMutex).RUnlock",
-		"sync.(*RWMutex).Lock", "sync.(*RWMutex).Unlock",
-		"sync.(*RWMutex).TryLock", "sync.(*RWMutex).TryRLock",
-		"sync.(*WaitGroup).Add", "sync.(*WaitGroup).Done", "sync.(*WaitGroup).Wait",
-		"sync.(*Once).Do", "sync.(*Once).doSlow",
-		"internal/sync.(*Mutex).Lock", "internal/sync.(*Mutex).Unlock",
-		"internal/sync.(*Mutex).TryLock", "internal/sync.(*Mutex).lockSlow", "internal/sync.(*Mutex).unlockSlow",
-		"context.(*cancelCtx).Err",
-		"runtime.sync_runtime_Semacquire", "runtime.sync_runtime_SemacquireMutex",
-		"runtime.sync_runtime_SemacquireRWMutex", "runtime.sync_runtime_SemacquireRWMutexR",
-		"runtime.sync_runtime_Semrelease",
-		"sync/atomic.LoadInt32", "sync/atomic.LoadInt64", "sync/atomic.LoadUint32", "sync/atomic.LoadUint64", "sync/atomic.LoadUintptr", "sync/atomic.LoadPointer",
-		"sync/atomic.StoreInt32", "sync/atomic.StoreInt64", "sync/atomic.StoreUint32", "sync/atomic.StoreUint64", "sync/atomic.StoreUintptr",
-		"sync/atomic.AddInt32", "sync/atomic.AddInt64", "sync/atomic.AddUint32", "sync/atomic.AddUint64", "sync/atomic.AddUintptr",
-		"sync/atomic.SwapInt32", "sync/atomic.SwapInt64", "sync/atomic.SwapUint32", "sync/atomic.SwapUint64", "sync/atomic.SwapUintptr",
-		"sync/atomic.CompareAndSwapInt32", "sync/atomic.CompareAndSwapInt64", "sync/atomic.CompareAndSwapUint32", "sync/atomic.CompareAndSwapUint64", "sync/atomic.CompareAndSwapUintptr",
-		"sync/atomic.(*Bool).Load", "sync/atomic.(*Bool).Store", "sync/atomic.(*Bool).Swap", "sync/atomic.(*Bool).CompareAndSwap",
-		"sync/atomic.(*Int32).Load", "sync/atomic.(*Int32).Store", "sync/atomic.(*Int32).Add", "sync/atomic.(*Int32).Swap", "sync/atomic.(*Int32).CompareAndSwap",
-		"sync/atomic.(*Int64).Load", "sync/atomic.(*Int64).Store", "sync/atomic.(*Int64).Add", "sync/atomic.(*Int64).Swap", "sync/atomic.(*Int64).CompareAndSwap",
-		"sync/atomic.(*Uint32).Load", "sync/atomic.(*Uint32).Store", "sync/atomic.(*Uint32).Add", "sync/atomic.(*Uint32).Swap", "sync/atomic.(*Uint32).CompareAndSwap",
-		"sync/atomic.(*Uint64).Load", "sync/atomic.(*Uint64).Store", "sync/atomic.(*Uint64).Add", "sync/atomic.(*Uint64).Swap", "sync/atomic.(*Uint64).CompareAndSwap",
-		"sync/atomic.(*Uintptr).Load", "sync/atomic.(*Uintptr).Store", "sync/atomic.(*Uintptr).Add", "sync/atomic.(*Uintptr).Swap", "sync/atomic.(*Uintptr).CompareAndSwap",
-		"reflect.Value.Int", "reflect.Value.Uint", "reflect.Value.Float", "reflect.Value.Bool",
-		"reflect.Value.Kind", "reflect.Value.Len", "reflect.Value.Cap",
-		"reflect.Value.IsNil", "reflect.Value.IsZero", "reflect.Value.IsValid",
-		"reflect.Value.CanAddr", "reflect.Value.CanSet", "reflect.Value.CanInterface",
-		"reflect.typedmemclr", "reflect.typedmemclrpartial",
-		"internal/abi.(*RegArgs).Dump",
-	}
-	for _, sym := range allParams {
-		if _, exists := m[sym]; !exists {
-			m[sym] = ^uint64(0)
-		}
-	}
-	// Pointer-storing atomics do not retain the address param (param 0), only the stored value (param 1).
-	recvOnly := []string{
-		"sync/atomic.StorePointer", "sync/atomic.SwapPointer", "sync/atomic.CompareAndSwapPointer",
-	}
-	for _, sym := range recvOnly {
-		if _, exists := m[sym]; !exists {
-			m[sym] = 1 << 0
-		}
-	}
+	pass.SeedBuiltinNoEscapeMasks(m)
 }
 
 func seedStdlibReadOnlyMasks(m map[string]uint64) {

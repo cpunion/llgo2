@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"sync"
 	"testing"
 
 	"github.com/xgo-dev/llgo2/frontend"
@@ -78,6 +79,65 @@ func Add(a, b int) int {
 	}
 	if len(res.ObjFiles) < 1 {
 		t.Fatalf("expected compiled C wrapper .o files, got %d", len(res.ObjFiles))
+	}
+}
+
+func TestProcessClassicCgoConcurrentCache(t *testing.T) {
+	dir := t.TempDir()
+	cacheDir := filepath.Join(dir, "shared-cache")
+	src := `package cgodemo
+
+/*
+static int mul_c(int a, int b) { return a * b; }
+*/
+import "C"
+
+func Mul(a, b int) int {
+	return int(C.mul_c(C.int(a), C.int(b)))
+}
+`
+	fPath := filepath.Join(dir, "mul.go")
+	if err := os.WriteFile(fPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	spec, _ := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
+	req := Request{
+		PkgPath:  "example.com/cgodemo",
+		PkgDir:   dir,
+		GOROOT:   runtime.GOROOT(),
+		Target:   spec,
+		Sources:  []frontend.SourceFile{{Name: fPath, Src: src}},
+		CacheDir: cacheDir,
+		Mode:     ModeClassic,
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, err := Process(req)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if len(res.GoSources) < 2 || len(res.ObjFiles) < 1 {
+				errs <- os.ErrInvalid
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent cgo.Process failed: %v", err)
+	}
+	// Verify second cached invocation succeeds cleanly from published dir.
+	res, err := Process(req)
+	if err != nil {
+		t.Fatalf("cached cgo.Process failed: %v", err)
+	}
+	if len(res.GoSources) < 2 || len(res.ObjFiles) < 1 {
+		t.Fatalf("unexpected cached cgo result: go=%d obj=%d", len(res.GoSources), len(res.ObjFiles))
 	}
 }
 

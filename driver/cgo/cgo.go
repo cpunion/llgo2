@@ -237,25 +237,11 @@ func Process(req Request) (*Result, error) {
 		}
 	}
 
-	objDir := req.TempDir
-	if req.CacheDir != "" {
-		h := sha256.New()
-		fmt.Fprintf(h, "cgo-v2\n%s\nmode=%d\n%s\n", req.PkgPath, req.Mode, strings.Join(cflags, " "))
-		for _, sf := range req.Sources {
-			sh := sha256.Sum256([]byte(sf.Src))
-			fmt.Fprintf(h, "%s:%x\n", filepath.Base(sf.Name), sh[:8])
-		}
-		objDir = filepath.Join(req.CacheDir, "cgo_"+hex.EncodeToString(h.Sum(nil))[:20])
-	}
-	if objDir == "" {
-		var err error
-		objDir, err = os.MkdirTemp("", "llgo2-cgo-*")
-		if err != nil {
-			return nil, err
-		}
-	}
-	if err := os.MkdirAll(objDir, 0o755); err != nil {
-		return nil, err
+	targetOS := ""
+	targetFP := "host"
+	if req.Target != nil {
+		targetOS = req.Target.GOOS
+		targetFP = req.Target.Fingerprint()
 	}
 
 	goBin := "go"
@@ -266,27 +252,125 @@ func Process(req Request) (*Result, error) {
 		}
 	}
 
-	args := []string{"tool", "cgo", "-objdir", objDir}
-	if req.Mode == ModeBindings {
-		args = append(args, "-binding")
-	}
-	args = append(args, "--")
-	args = append(args, cflags...)
-	for _, f := range cgoFiles {
-		rel, err := filepath.Rel(req.PkgDir, f)
-		if err != nil {
-			rel = f
+	runCgo := func(dstDir string) (fallback *Result, err error) {
+		args := []string{"tool", "cgo", "-objdir", dstDir}
+		if req.Mode == ModeBindings {
+			args = append(args, "-binding")
 		}
-		args = append(args, rel)
+		args = append(args, "--")
+		args = append(args, cflags...)
+		for _, f := range cgoFiles {
+			rel, relErr := filepath.Rel(req.PkgDir, f)
+			if relErr != nil {
+				rel = f
+			}
+			args = append(args, rel)
+		}
+		cmd := exec.Command(goBin, args...)
+		cmd.Dir = req.PkgDir
+		if out, runErr := cmd.CombinedOutput(); runErr != nil {
+			if req.Mode == ModeBindings && isUnsupportedBindingFlag(string(out)) {
+				fb, fbErr := preprocessBindingsFallback(req, cgoFiles, plainGo, ldflags)
+				return fb, fbErr
+			}
+			return nil, fmt.Errorf("cgo: %s failed: %v\n%s", strings.Join(args, " "), runErr, string(out))
+		}
+		// ADR-09: Augment generated *.cgo2.c files with direct C-ABI entry points
+		// BEFORE publishing dstDir so cached cgo directories are immutable and
+		// never mutated concurrently by sibling build processes.
+		ents, rdErr := os.ReadDir(dstDir)
+		if rdErr != nil {
+			return nil, rdErr
+		}
+		for _, e := range ents {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".cgo2.c") {
+				continue
+			}
+			cp := filepath.Join(dstDir, e.Name())
+			raw, rErr := os.ReadFile(cp)
+			if rErr != nil {
+				return nil, rErr
+			}
+			aug, _ := RewriteCgo2C(string(raw))
+			if aug != string(raw) {
+				if wErr := os.WriteFile(cp, []byte(aug), 0o644); wErr != nil {
+					return nil, wErr
+				}
+			}
+		}
+		return nil, nil
 	}
 
-	cmd := exec.Command(goBin, args...)
-	cmd.Dir = req.PkgDir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		if req.Mode == ModeBindings && isUnsupportedBindingFlag(string(out)) {
-			return preprocessBindingsFallback(req, cgoFiles, plainGo, ldflags)
+	objDir := req.TempDir
+	if req.CacheDir != "" {
+		if err := os.MkdirAll(req.CacheDir, 0o755); err != nil {
+			return nil, err
 		}
-		return nil, fmt.Errorf("cgo: %s failed: %v\n%s", strings.Join(args, " "), err, string(out))
+		h := sha256.New()
+		fmt.Fprintf(h, "cgo-v3\n%s\nmode=%d\ntarget=%s\ngoroot=%s\n%s\n", req.PkgPath, req.Mode, targetFP, req.GOROOT, strings.Join(cflags, " "))
+		for _, sf := range req.Sources {
+			sh := sha256.Sum256([]byte(sf.Src))
+			fmt.Fprintf(h, "%s:%x\n", filepath.Base(sf.Name), sh[:8])
+		}
+		// Include sibling package header files so editing a local .h invalidates cache.
+		if req.PkgDir != "" {
+			if pkgEnts, rerr := os.ReadDir(req.PkgDir); rerr == nil {
+				var hdrs []string
+				for _, e := range pkgEnts {
+					if !e.IsDir() && strings.HasSuffix(e.Name(), ".h") {
+						hdrs = append(hdrs, e.Name())
+					}
+				}
+				sort.Strings(hdrs)
+				for _, name := range hdrs {
+					if data, rerr := os.ReadFile(filepath.Join(req.PkgDir, name)); rerr == nil {
+						sh := sha256.Sum256(data)
+						fmt.Fprintf(h, "hdr:%s:%x\n", name, sh[:8])
+					}
+				}
+			}
+		}
+		objDir = filepath.Join(req.CacheDir, "cgo_"+hex.EncodeToString(h.Sum(nil))[:20])
+		doneMarker := filepath.Join(objDir, ".cgo_done")
+		if _, err := os.Stat(doneMarker); err != nil {
+			workDir, mErr := os.MkdirTemp(req.CacheDir, "cgo_tmp_*")
+			if mErr != nil {
+				return nil, mErr
+			}
+			fb, runErr := runCgo(workDir)
+			if runErr != nil || fb != nil {
+				_ = os.RemoveAll(workDir)
+				return fb, runErr
+			}
+			if wErr := os.WriteFile(filepath.Join(workDir, ".cgo_done"), []byte("ok\n"), 0o644); wErr != nil {
+				_ = os.RemoveAll(workDir)
+				return nil, wErr
+			}
+			if renErr := os.Rename(workDir, objDir); renErr != nil {
+				if _, statErr := os.Stat(doneMarker); statErr == nil {
+					// Another concurrent process atomically published objDir first.
+					_ = os.RemoveAll(workDir)
+				} else {
+					// Fallback: use our private workDir for this invocation.
+					objDir = workDir
+					defer os.RemoveAll(workDir)
+				}
+			}
+		}
+	} else {
+		if objDir == "" {
+			var err error
+			objDir, err = os.MkdirTemp("", "llgo2-cgo-*")
+			if err != nil {
+				return nil, err
+			}
+		}
+		if err := os.MkdirAll(objDir, 0o755); err != nil {
+			return nil, err
+		}
+		if fb, err := runCgo(objDir); err != nil || fb != nil {
+			return fb, err
+		}
 	}
 
 	entries, err := os.ReadDir(objDir)
@@ -314,9 +398,7 @@ func Process(req Request) (*Result, error) {
 	sort.Strings(asmGen)
 	sort.Strings(cGen)
 
-	// ADR-09: Augment generated *.cgo2.c files with direct C-ABI entry points
-	// (_llgo2_<cgoSym>) so _cgo_gotypes.go calls C directly with zero _cgo_frame
-	// packing and zero _cgo_runtime_cgocall indirection.
+	// Reconstruct directMap from the (already rewritten) *.cgo2.c files read-only.
 	directMap := make(map[string]DirectCgoFunc)
 	for _, cp := range cGen {
 		if !strings.HasSuffix(cp, ".cgo2.c") {
@@ -326,14 +408,9 @@ func Process(req Request) (*Result, error) {
 		if err != nil {
 			return nil, err
 		}
-		aug, funcs := RewriteCgo2C(string(raw))
+		_, funcs := RewriteCgo2C(string(raw))
 		for sym, info := range funcs {
 			directMap[sym] = info
-		}
-		if aug != string(raw) {
-			if err := os.WriteFile(cp, []byte(aug), 0o644); err != nil {
-				return nil, err
-			}
 		}
 	}
 
@@ -367,12 +444,6 @@ func Process(req Request) (*Result, error) {
 		res.AsmFiles = append(res.AsmFiles, frontend.SourceFile{Name: p, Src: string(data)})
 	}
 
-	targetOS := ""
-	targetFP := "host"
-	if req.Target != nil {
-		targetOS = req.Target.GOOS
-		targetFP = req.Target.Fingerprint()
-	}
 	cFlags := append([]string{"-O2", "-I" + objDir, "-I" + req.PkgDir}, cflags...)
 	if req.Target == nil || (!req.Target.IsWasm() && !req.Target.Embedded) {
 		if req.Target != nil && req.Target.GOOS == "windows" {

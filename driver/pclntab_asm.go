@@ -31,19 +31,22 @@ func ensureObjPCLNObj(objPath, goos, goarch, triple, tmpDir string) (string, boo
 	if (goos != "darwin" && goos != "linux" && goos != "windows") || !strings.HasSuffix(objPath, ".o") {
 		return "", false, nil
 	}
-	suffix := ".pcln4.o"
-	replacesOrig := false
+	sidecarSuffix := ".pcln4.o"
+	if goos == "linux" || goos == "windows" {
+		sidecarSuffix = ".pcln5.side.o"
+	}
+	embPath := ""
 	if goos == "linux" {
-		suffix = ".pcln5.o"
-		replacesOrig = true
-	} else if goos == "windows" {
-		suffix = ".pcln5.o"
+		embPath = objPath + ".pcln5.emb.o"
+		if _, err := os.Stat(embPath); err == nil {
+			return embPath, true, nil
+		}
 	}
-	pclnObjPath := objPath + suffix
-	if _, err := os.Stat(pclnObjPath); err == nil {
-		return pclnObjPath, replacesOrig, nil
+	sidecarPath := objPath + sidecarSuffix
+	if _, err := os.Stat(sidecarPath); err == nil {
+		return sidecarPath, false, nil
 	}
-	emptySentinel := objPath + suffix + ".empty"
+	emptySentinel := objPath + sidecarSuffix + ".empty"
 	if _, err := os.Stat(emptySentinel); err == nil {
 		return "", false, nil
 	}
@@ -73,10 +76,10 @@ func ensureObjPCLNObj(objPath, goos, goarch, triple, tmpDir string) (string, boo
 		if werr != nil {
 			return "", false, werr
 		}
-		if err := writeAtomic(pclnObjPath, objBytes); err != nil {
+		if err := writeAtomic(sidecarPath, objBytes); err != nil {
 			return "", false, err
 		}
-		return pclnObjPath, false, nil
+		return sidecarPath, false, nil
 	}
 
 	if goos == "linux" {
@@ -84,15 +87,14 @@ func ensureObjPCLNObj(objPath, goos, goarch, triple, tmpDir string) (string, boo
 		// into a cached copy of the ELF object (zero clang subprocesses, exact
 		// --gc-sections compatibility matching Mach-O S_ATTR_LIVE_SUPPORT).
 		if objBytes, werr := writeAugmentedELFPCLNObj(objPath, goarch, filePoolBytes, funcs); werr == nil && len(objBytes) > 0 {
-			if err := writeAtomic(pclnObjPath, objBytes); err != nil {
+			if err := writeAtomic(embPath, objBytes); err != nil {
 				return "", false, err
 			}
-			return pclnObjPath, true, nil
+			return embPath, true, nil
 		}
 	}
 
 	// Fallback for non-ELF64 / huge section counts (SHF_GNU_RETAIN sidecar) or Windows COFF.
-	replacesOrig = false
 	asmFile := filepath.Join(tmpDir, fmt.Sprintf("pcln_%d_%d.s", os.Getpid(), atomic.AddUint64(&atomicTmpSeq, 1)))
 	var sb strings.Builder
 	writeBytes := func(data []byte) {
@@ -159,7 +161,7 @@ func ensureObjPCLNObj(objPath, goos, goarch, triple, tmpDir string) (string, boo
 		return "", false, err
 	}
 	defer os.Remove(asmFile)
-	tmpObj := fmt.Sprintf("%s.%d.%d.tmp.o", pclnObjPath, os.Getpid(), atomic.AddUint64(&atomicTmpSeq, 1))
+	tmpObj := fmt.Sprintf("%s.%d.%d.tmp.o", sidecarPath, os.Getpid(), atomic.AddUint64(&atomicTmpSeq, 1))
 	asmCmd := exec.Command("clang", "-c", "-x", "assembler", asmFile, "-o", tmpObj)
 	if triple != "" {
 		asmCmd = exec.Command("clang", "-target", triple, "-c", "-x", "assembler", asmFile, "-o", tmpObj)
@@ -168,11 +170,13 @@ func ensureObjPCLNObj(objPath, goos, goarch, triple, tmpDir string) (string, boo
 		_ = os.Remove(tmpObj)
 		return "", false, fmt.Errorf("assemble per-obj pclntab failed: %v\n%s", aerr, string(aout))
 	}
-	if err := os.Rename(tmpObj, pclnObjPath); err != nil {
+	if err := os.Rename(tmpObj, sidecarPath); err != nil {
 		_ = os.Remove(tmpObj)
-		return "", false, err
+		if _, serr := os.Stat(sidecarPath); serr != nil {
+			return "", false, err
+		}
 	}
-	return pclnObjPath, false, nil
+	return sidecarPath, false, nil
 }
 
 // emitPCLNTabAsm extracts DWARF line info from all compiled Go .o files (using
