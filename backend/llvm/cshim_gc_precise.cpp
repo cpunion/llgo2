@@ -53,6 +53,7 @@ bool isKnownNonSafepointCallee(const llvm::Function* Callee) {
         "__llgo2_sjlj_set_inline_defer", "__llgo2_coro_unwind_sync_below",
         "__llgo2_tls_ptr", "__llgo2_coro_get_susp", "__llgo2_coro_set_susp",
         "__llgo2_coro_init_hdr", "__llgo2_coro_scrub", "__llgo2_eh_dyn_defer_restore",
+        "__llgo2_coro_nosuspend_enter", "__llgo2_coro_nosuspend_exit",
         "__llgo2_sleep_park_begin", "__llgo2_sleep_park_commit", "__llgo2_sleep_wake_coro",
         "__llgo2_netpoll_wake_deadline",
         "__llgo2_atomic_add64", "__llgo2_atomic_load64", "__llgo2_atomic_cas_ptr",

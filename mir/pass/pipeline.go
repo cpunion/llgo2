@@ -15,6 +15,7 @@ type FuncEscapeSummary struct {
 	RetAliasMask    uint64    // Bit k: param k may flow to one or more return slots (never heap)
 	RetSlotMask     [4]uint64 // RetSlotMask[r] bit k: param k may flow to return tuple slot r (0..3)
 	PtrNoEscapeMask uint64    // Bit k: pointer param k itself never escapes (only *param content may; derefs >= 1)
+	NoSelfPtrMask   uint64    // Bit k: pointer/slice param k never escapes, never returns, and never installs self-pointers (even via abi.NoEscape)
 	CalleeOnlyMask  uint64    // Bit k: func-valued param k is only invoked (never stored to heap/return)
 	ReadOnlyMask    uint64    // Bit k: []byte/ptr param k is never mutated and never escapes (zero-copy []byte(s))
 	EnvFieldMask    uint64    // For .env closures: bit f (1..63): env field f address never escapes

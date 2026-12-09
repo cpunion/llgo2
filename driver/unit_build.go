@@ -486,7 +486,27 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			msExt = msIdx.Ext
 		}
 		dbgPromote := coroDebugWriter("LLGO2_DEBUG_PROMOTE")
-		if optLevel == 4 || optLevel == 5 || dbgPromote != nil {
+		var noSelfPtrFn func(string) uint64
+		var ifaceNoSelfPtrFn func(string, int) uint64
+		if inlineIdx != nil {
+			noSelfPtrFn = func(sym string) uint64 {
+				if sym == "internal/abi.NoEscape" || sym == "runtime.noescape" {
+					return 0
+				}
+				return inlineIdx.EscapeSummary(sym).NoSelfPtrMask | pass.BuiltinNoEscapeParamMask(sym)
+			}
+			ifaceNoSelfPtrFn = func(methodName string, numParams int) uint64 {
+				return inlineIdx.IfaceEscapeSummary(methodName, numParams).NoSelfPtrMask
+			}
+		} else if len(localSummaries) > 0 {
+			noSelfPtrFn = func(sym string) uint64 {
+				if sym == "internal/abi.NoEscape" || sym == "runtime.noescape" {
+					return 0
+				}
+				return localSummaries[sym].NoSelfPtrMask | pass.BuiltinNoEscapeParamMask(sym)
+			}
+		}
+		if optLevel == 4 || optLevel == 5 || dbgPromote != nil || noSelfPtrFn != nil {
 			if msExt != nil {
 				extCopy := *msExt
 				if optLevel == 4 || optLevel == 5 {
@@ -495,11 +515,15 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				if dbgPromote != nil {
 					extCopy.DebugPromote = dbgPromote
 				}
+				extCopy.NoSelfPtrMask = noSelfPtrFn
+				extCopy.IfaceNoSelfPtrMask = ifaceNoSelfPtrFn
 				msExt = &extCopy
 			} else {
 				msExt = &coro.ExternalMaySuspend{
-					OptSize:      optLevel == 4 || optLevel == 5,
-					DebugPromote: dbgPromote,
+					OptSize:            optLevel == 4 || optLevel == 5,
+					DebugPromote:       dbgPromote,
+					NoSelfPtrMask:      noSelfPtrFn,
+					IfaceNoSelfPtrMask: ifaceNoSelfPtrFn,
 				}
 			}
 		}

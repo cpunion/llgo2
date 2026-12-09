@@ -146,26 +146,26 @@ func BuildMaySuspendIndex(
 		key     string
 		methods []ifaceMethodReq
 	}
-	usedIfaces := make(map[string]ifaceSpec)
-	var recordIfaceType func(pkg *hir.Package, tid hir.TypeID)
-	recordIfaceType = func(pkg *hir.Package, tid hir.TypeID) {
+	type ifaceSubEdge struct {
+		srcKey  string
+		dstSpec ifaceSpec
+	}
+	// dynAssertedIfaces holds ONLY non-empty interfaces that can dynamically receive
+	// concrete types from `any` (via ExprTypeAssert, `any -> I` ExprConvert, or
+	// reflection mutation). Purely static interfaces with direct concrete->I VTables
+	// stay isolated from unrelated concrete types in allConcreteTypes!
+	dynAssertedIfaces := make(map[string]ifaceSpec)
+	var ifaceSubEdges []ifaceSubEdge
+	seenSubEdge := make(map[string]bool)
+	buildIfaceSpec := func(pkg *hir.Package, tid hir.TypeID) (ifaceSpec, bool) {
 		if pkg == nil || tid == 0 || int(tid) >= len(pkg.Types) {
-			return
+			return ifaceSpec{}, false
 		}
 		itd := &pkg.Types[tid]
-		if itd.Kind == hir.TypeTuple {
-			for _, f := range itd.Fields {
-				recordIfaceType(pkg, f.Type)
-			}
-			return
-		}
 		if itd.Kind != hir.TypeInterface || len(itd.Fields) == 0 {
-			return
+			return ifaceSpec{}, false
 		}
 		ikey := CanonicalTypeKey(pkg, tid)
-		if _, exists := usedIfaces[ikey]; exists {
-			return
-		}
 		reqs := make([]ifaceMethodReq, len(itd.Fields))
 		for fi, f := range itd.Fields {
 			raw := pkg.Str(f.Name)
@@ -180,7 +180,67 @@ func BuildMaySuspendIndex(
 				sig:       CanonicalSigTypeKey(pkg, f.Type, nil, 0),
 			}
 		}
-		usedIfaces[ikey] = ifaceSpec{key: ikey, methods: reqs}
+		return ifaceSpec{key: ikey, methods: reqs}, true
+	}
+	var recordDynIfaceType func(pkg *hir.Package, tid hir.TypeID)
+	recordDynIfaceType = func(pkg *hir.Package, tid hir.TypeID) {
+		if pkg == nil || tid == 0 || int(tid) >= len(pkg.Types) {
+			return
+		}
+		itd := &pkg.Types[tid]
+		if itd.Kind == hir.TypeTuple {
+			for _, f := range itd.Fields {
+				recordDynIfaceType(pkg, f.Type)
+			}
+			return
+		}
+		spec, ok := buildIfaceSpec(pkg, tid)
+		if !ok {
+			return
+		}
+		if _, exists := dynAssertedIfaces[spec.key]; !exists {
+			dynAssertedIfaces[spec.key] = spec
+		}
+	}
+	var recordReflectBoxedIfaces func(pkg *hir.Package, tid hir.TypeID, depth int, seen map[hir.TypeID]bool)
+	recordReflectBoxedIfaces = func(pkg *hir.Package, tid hir.TypeID, depth int, seen map[hir.TypeID]bool) {
+		if pkg == nil || tid == 0 || int(tid) >= len(pkg.Types) || depth > 16 || seen[tid] {
+			return
+		}
+		seen[tid] = true
+		td := &pkg.Types[tid]
+		switch td.Kind {
+		case hir.TypeInterface:
+			if len(td.Fields) > 0 {
+				recordDynIfaceType(pkg, tid)
+			}
+		case hir.TypePointer, hir.TypeSlice, hir.TypeArray:
+			recordReflectBoxedIfaces(pkg, td.Elem, depth+1, seen)
+		case hir.TypeMap:
+			recordReflectBoxedIfaces(pkg, td.Key, depth+1, seen)
+			recordReflectBoxedIfaces(pkg, td.Elem, depth+1, seen)
+		case hir.TypeStruct:
+			for _, f := range td.Fields {
+				recordReflectBoxedIfaces(pkg, f.Type, depth+1, seen)
+			}
+		}
+	}
+	reflectMutReachable := reachRep == nil
+	if reachRep != nil {
+		if rpkg := readers["reflect"]; rpkg != nil && rpkg.Pkg != nil {
+			if kf := reachRep.ReachableFuncs["reflect"]; len(kf) > 0 {
+				for i := range rpkg.Pkg.Funcs {
+					fs := &rpkg.Pkg.Funcs[i]
+					if !kf[fs.ID] {
+						continue
+					}
+					switch rpkg.Pkg.Str(fs.Sym) {
+					case "reflect.Value.Set", "reflect.Value.SetIterValue", "reflect.Copy", "reflect.Append", "reflect.AppendSlice", "reflect.Value.SetMapIndex":
+						reflectMutReachable = true
+					}
+				}
+			}
+		}
 	}
 
 	for _, p := range pkgPaths {
@@ -197,7 +257,6 @@ func BuildMaySuspendIndex(
 			if vt.IfaceType != 0 && int(vt.IfaceType) < len(pkg.Types) {
 				itd := pkg.Types[vt.IfaceType]
 				if itd.Kind == hir.TypeInterface && len(itd.Fields) > 0 {
-					recordIfaceType(pkg, vt.IfaceType)
 					for si, msymID := range vt.Methods {
 						if si >= len(itd.Fields) {
 							break
@@ -210,6 +269,8 @@ func BuildMaySuspendIndex(
 						key := CanonicalIfaceMethodKey(pkg, vt.IfaceType, mname, si, nil, 0)
 						addIfaceTarget(key, msym)
 					}
+				} else if reflectMutReachable && vt.ConcreteType != 0 {
+					recordReflectBoxedIfaces(pkg, vt.ConcreteType, 0, make(map[hir.TypeID]bool))
 				}
 			}
 			if len(vt.AllMethodNames) > 0 {
@@ -326,6 +387,9 @@ func BuildMaySuspendIndex(
 			bySym[sym] = idx
 			nodes = append(nodes, msNode{pkgPath: p, sym: sym})
 			nd := &nodes[idx]
+			if IsNoSuspendLeafWrapper(sym) {
+				continue
+			}
 			if IsLeafSuspendSym(sym) || (fs.Flags&hir.FlagMaySuspend) != 0 {
 				markReason(nd, "self-leaf")
 			}
@@ -439,7 +503,7 @@ func BuildMaySuspendIndex(
 						lsym := pkg.Str(cfs.LinkSymbol)
 						if IsLeafSuspendSym(csym) || IsLeafSuspendSym(lsym) {
 							markReason(nd, "leaf:"+csym)
-						} else if csym != "" && !IsNeverSuspendSym(csym) {
+						} else if csym != "" && !IsNeverSuspendSym(csym) && !IsNoSuspendLeafWrapper(csym) {
 							nd.directCalls = append(nd.directCalls, csym)
 						}
 					}
@@ -451,7 +515,7 @@ func BuildMaySuspendIndex(
 					if csym != "" {
 						if IsLeafSuspendSym(csym) {
 							markReason(nd, "leaf:"+csym)
-						} else if !IsNeverSuspendSym(csym) {
+						} else if !IsNeverSuspendSym(csym) && !IsNoSuspendLeafWrapper(csym) {
 							nd.directCalls = append(nd.directCalls, csym)
 						}
 					}
@@ -482,12 +546,45 @@ func BuildMaySuspendIndex(
 				case hir.ExprIfaceCall:
 					mname := pkg.Str(e.StrVal)
 					if mname != "" && len(e.Args) >= 1 {
-						recordIfaceType(pkg, e.Args[0].Type)
 						key := CanonicalIfaceMethodKey(pkg, e.Args[0].Type, mname, int(e.FieldIdx), exprTypes(e.Args[1:]), e.Type)
 						nd.ifaceKeys = append(nd.ifaceKeys, key)
 					}
-				case hir.ExprTypeAssert, hir.ExprConvert:
-					recordIfaceType(pkg, e.Type)
+				case hir.ExprTypeAssert:
+					recordDynIfaceType(pkg, e.Type)
+				case hir.ExprMakeIface:
+					if e.IntVal == -3 && len(e.Args) >= 1 && int(e.Args[0].Type) < len(pkg.Types) && int(e.Type) < len(pkg.Types) {
+						srcTd := &pkg.Types[e.Args[0].Type]
+						dstTd := &pkg.Types[e.Type]
+						if srcTd.Kind == hir.TypeInterface && dstTd.Kind == hir.TypeInterface && len(dstTd.Fields) > 0 {
+							if len(srcTd.Fields) == 0 {
+								recordDynIfaceType(pkg, e.Type)
+							} else if dstSpec, ok := buildIfaceSpec(pkg, e.Type); ok {
+								srcKey := CanonicalTypeKey(pkg, e.Args[0].Type)
+								ek := srcKey + "->" + dstSpec.key
+								if srcKey != dstSpec.key && !seenSubEdge[ek] {
+									seenSubEdge[ek] = true
+									ifaceSubEdges = append(ifaceSubEdges, ifaceSubEdge{srcKey: srcKey, dstSpec: dstSpec})
+								}
+							}
+						}
+					}
+				case hir.ExprConvert:
+					if len(e.Args) >= 1 && int(e.Args[0].Type) < len(pkg.Types) && int(e.Type) < len(pkg.Types) {
+						srcTd := &pkg.Types[e.Args[0].Type]
+						dstTd := &pkg.Types[e.Type]
+						if srcTd.Kind == hir.TypeInterface && dstTd.Kind == hir.TypeInterface && len(dstTd.Fields) > 0 {
+							if len(srcTd.Fields) == 0 {
+								recordDynIfaceType(pkg, e.Type)
+							} else if dstSpec, ok := buildIfaceSpec(pkg, e.Type); ok {
+								srcKey := CanonicalTypeKey(pkg, e.Args[0].Type)
+								ek := srcKey + "->" + dstSpec.key
+								if srcKey != dstSpec.key && !seenSubEdge[ek] {
+									seenSubEdge[ek] = true
+									ifaceSubEdges = append(ifaceSubEdges, ifaceSubEdge{srcKey: srcKey, dstSpec: dstSpec})
+								}
+							}
+						}
+					}
 				case hir.ExprCallClosure:
 					if len(e.Args) >= 1 {
 						// Direct closure literal call: resolve target precisely without
@@ -619,10 +716,9 @@ func BuildMaySuspendIndex(
 		}
 	}
 
-	// Match every reachable boxed concrete type against every used non-empty
-	// interface (supporting dynamic `any.(I)` type assertions & iface conversions)
-	// ONLY when the concrete type satisfies ALL methods of interface I!
-	for _, ispec := range usedIfaces {
+	// Match reachable boxed concrete types ONLY against interfaces that actually
+	// appear as dynamic type-assertion / any-conversion / reflect-mutation targets.
+	for _, ispec := range dynAssertedIfaces {
 		for _, cm := range allConcreteTypes {
 			satisfies := true
 			for _, req := range ispec.methods {
@@ -650,6 +746,25 @@ func BuildMaySuspendIndex(
 							addIfaceTarget(key, msym)
 						}
 					}
+				}
+			}
+		}
+	}
+	// Propagate concrete targets along non-empty interface-to-interface widening
+	// conversions (`srcIface -> dstIface`, e.g. `io.ReadWriteCloser -> io.Closer`)
+	// without leaking unrelated concrete types from `any`.
+	for edgeChanged := true; edgeChanged && len(ifaceSubEdges) > 0; {
+		edgeChanged = false
+		for _, edge := range ifaceSubEdges {
+			for _, req := range edge.dstSpec.methods {
+				srcKey := edge.srcKey + "::" + req.bare
+				dstKey := edge.dstSpec.key + "::" + req.bare
+				before := len(ifaceTargets[dstKey])
+				for _, msym := range ifaceTargets[srcKey] {
+					addIfaceTarget(dstKey, msym)
+				}
+				if len(ifaceTargets[dstKey]) > before {
+					edgeChanged = true
 				}
 			}
 		}
