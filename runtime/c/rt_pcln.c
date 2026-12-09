@@ -221,6 +221,117 @@ static int64_t llgo2_walk_fp_spliced(uintptr_t fp, uintptr_t stack_lo, uintptr_t
     return n;
 }
 
+#if defined(_WIN32) && defined(__x86_64__)
+// Win64 x86-64 SEH ABI sets RBP to an arbitrary frame offset (UWOP_SET_FPREG)
+// rather than chaining [saved_rbp, ret_pc]. Unwind canonically via .pdata/.xdata:
+// entry i records (pcs[i] = PC in frame i, fps[i] = canonical frame_id of frame i,
+// i.e. RSP right after unwinding frame i). Frame 0 is the immediate caller of
+// llgo2_win64_walk_frames.
+__attribute__((noinline))
+LLGO2_RT_DEF int64_t llgo2_win64_walk_frames(uintptr_t* pcs, uintptr_t* fps, int64_t cap) {
+    if (!pcs || cap <= 0) return 0;
+    CONTEXT ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    RtlCaptureContext(&ctx);
+    uintptr_t stack_lo = 0, stack_hi = 0;
+    {
+        ULONG_PTR lo = 0, hi = 0;
+        GetCurrentThreadStackLimits(&lo, &hi);
+        stack_lo = (uintptr_t)lo;
+        stack_hi = (uintptr_t)hi;
+    }
+    uintptr_t prev_pc = 0;
+    uintptr_t prev_sp = 0;
+    int64_t n = 0;
+    int64_t max_steps = cap + 64;
+    if (max_steps < 8192) max_steps = 8192;
+    for (int64_t step = 0; step < max_steps && n < cap; step++) {
+        DWORD64 image_base = 0;
+        PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(ctx.Rip, &image_base, NULL);
+        if (rf) {
+            PVOID handler_data = NULL;
+            DWORD64 establisher_frame = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, ctx.Rip, rf, &ctx,
+                             &handler_data, &establisher_frame, NULL);
+        } else {
+            uintptr_t sp = (uintptr_t)ctx.Rsp;
+            if (sp == 0 || (sp & 7u) != 0) break;
+            if (stack_lo != 0 && sp < stack_lo) break;
+            if (stack_hi != 0 && sp + 8u > stack_hi) break;
+            uintptr_t ret_pc = 0;
+            memcpy(&ret_pc, (const void*)sp, sizeof(ret_pc));
+            ctx.Rip = (DWORD64)ret_pc;
+            ctx.Rsp = (DWORD64)(sp + 8u);
+        }
+        if (step > 0 && prev_pc != 0) {
+            pcs[n] = prev_pc;
+            if (fps) fps[n] = (uintptr_t)ctx.Rsp;
+            n++;
+        }
+        if (ctx.Rip == 0) break;
+        if (prev_sp != 0 && (uintptr_t)ctx.Rsp < prev_sp) break;
+        prev_sp = (uintptr_t)ctx.Rsp;
+        prev_pc = (uintptr_t)ctx.Rip;
+    }
+    return n;
+}
+__attribute__((noinline))
+static int64_t llgo2_win64_walk_spliced(uintptr_t* buf, int64_t cap, int64_t skip_top) {
+    if (!buf || cap <= 0) return 0;
+    int64_t raw_cap = cap + skip_top + 16;
+    if (raw_cap < 256) raw_cap = 256;
+    if (raw_cap > 16384) raw_cap = 16384;
+    uintptr_t stack_pcs[256];
+    uintptr_t stack_fps[256];
+    uintptr_t* raw_pcs = stack_pcs;
+    uintptr_t* raw_fps = stack_fps;
+    if (raw_cap > 256) {
+        raw_pcs = (uintptr_t*)malloc((size_t)raw_cap * sizeof(uintptr_t));
+        raw_fps = (uintptr_t*)malloc((size_t)raw_cap * sizeof(uintptr_t));
+        if (!raw_pcs || !raw_fps) {
+            free(raw_pcs);
+            free(raw_fps);
+            raw_pcs = stack_pcs;
+            raw_fps = stack_fps;
+            raw_cap = 256;
+        }
+    }
+    int64_t wn = llgo2_win64_walk_frames(raw_pcs, raw_fps, raw_cap);
+    void* cs = llgo2_sjlj_panic_head();
+    int64_t n = 0;
+    // raw_pcs[0] is inside llgo2_win64_walk_spliced itself; start at 1 + skip_top.
+    for (int64_t i = 1 + skip_top; i < wn && n < cap; i++) {
+        uintptr_t ret_pc = raw_pcs[i];
+        uintptr_t next_fp = raw_fps[i];
+        const uintptr_t* snap_pcs = NULL;
+        const uintptr_t* snap_fps = NULL;
+        int64_t snap_len = 0;
+        bool inlined_defer = false;
+        uintptr_t dfp = 0;
+        if (cs && llgo2_sjlj_panic_snap_match(&cs, next_fp, &snap_pcs, &snap_fps, &snap_len, &inlined_defer, &dfp)) {
+            if (dfp == 0u) dfp = next_fp;
+            bool via_drain = (dfp != next_fp);
+            n = pcln_splice_panic_snap(buf, n, cap, dfp, ret_pc, inlined_defer, via_drain,
+                                       snap_pcs, snap_fps, snap_len);
+            if (via_drain && dfp > next_fp) {
+                while (i + 1 < wn && raw_fps[i + 1] <= dfp) {
+                    i++;
+                }
+            }
+            continue;
+        }
+        if (ret_pc != 0 && !llgo2_is_skippable_rt_pc(ret_pc)) {
+            buf[n++] = ret_pc;
+        }
+    }
+    if (raw_pcs != stack_pcs) {
+        free(raw_pcs);
+        free(raw_fps);
+    }
+    return n;
+}
+#endif
+
 __attribute__((noinline))
 int64_t __llgo2_backtrace(uintptr_t* buf, int64_t cap) {
     if (!buf || cap <= 0) return 0;
@@ -231,7 +342,9 @@ int64_t __llgo2_backtrace(uintptr_t* buf, int64_t cap) {
         char dummy_f[8];
         (void)__llgo2_pc_file_line((uintptr_t)&__llgo2_backtrace, dummy_f, 8, &dummy_ln, &dummy_ent);
     }
-#if (defined(__APPLE__) || defined(__linux__) || defined(_WIN32)) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
+#if defined(_WIN32) && defined(__x86_64__)
+    return llgo2_win64_walk_spliced(buf, cap, 1);
+#elif (defined(__APPLE__) || defined(__linux__) || defined(_WIN32)) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
     uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
     uintptr_t stack_hi = llgo2_current_stack_top();
     uintptr_t stack_lo = fp;
@@ -409,7 +522,20 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
         int64_t hdr_pos = pos;
         pos += 7;
         int64_t npc = 0;
-#if (defined(__APPLE__) || defined(__linux__) || defined(_WIN32)) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
+#if defined(_WIN32) && defined(__x86_64__)
+        if (pos < cap) {
+            int64_t max_f = cap - pos;
+            if (max_f > 2048) max_f = 2048;
+            npc = llgo2_win64_walk_spliced(out + pos, max_f, 1);
+            // Drop first frame (runtime.Stack itself) so output starts at Stack's caller.
+            if (npc > 1) {
+                memmove(out + pos, out + pos + 1, (size_t)(npc - 1) * sizeof(uintptr_t));
+                npc--;
+            }
+        } else {
+            overflow = true;
+        }
+#elif (defined(__APPLE__) || defined(__linux__) || defined(_WIN32)) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
         uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
         uintptr_t shi = llgo2_current_stack_top();
         if (shi <= fp || (shi - fp) > (64u * 1024u * 1024u)) shi = 0;

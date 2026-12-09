@@ -1132,6 +1132,11 @@ void __llgo2_unsetenv(const char* k, int64_t klen) {
 }
 
 void __llgo2_exit(int32_t code) {
+#if LLGO2_HAS_WINDOWS
+    fflush(stdout);
+    fflush(stderr);
+    TerminateProcess(GetCurrentProcess(), (UINT)code);
+#endif
     exit(code);
 }
 
@@ -1140,6 +1145,10 @@ void __llgo2_exit_fast(int32_t code) {
     fflush(stdout);
     fflush(stderr);
     _exit(code);
+#elif LLGO2_HAS_WINDOWS
+    fflush(stdout);
+    fflush(stderr);
+    TerminateProcess(GetCurrentProcess(), (UINT)code);
 #else
     exit(code);
 #endif

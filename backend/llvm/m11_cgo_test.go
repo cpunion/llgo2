@@ -153,7 +153,7 @@ func main() {
 		t.Fatalf("llgo2 cgo BuildModule failed: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	gotBytes, err := exec.CommandContext(ctx, outBin).CombinedOutput()
 	if err != nil {

@@ -717,13 +717,13 @@ inline bool go_type_uses_sret_impl(const llvm::DataLayout& dl, bool isSysVAmd64,
 }
 
 inline bool go_type_uses_sret(const UnitLowering& ul, llvm::Type* ty) {
-    return go_type_uses_sret_impl(ul.mod.getDataLayout(), ul.isSysVAmd64(), ty);
+    bool isAmd64 = ul.mod.getTargetTriple().getArch() == llvm::Triple::x86_64;
+    return go_type_uses_sret_impl(ul.mod.getDataLayout(), isAmd64, ty);
 }
 
 inline bool go_type_uses_sret(const llvm::Module& mod, llvm::Type* ty) {
-    const llvm::Triple& triple = mod.getTargetTriple();
-    bool isSysVAmd64 = (triple.getArch() == llvm::Triple::x86_64 && !triple.isOSWindows());
-    return go_type_uses_sret_impl(mod.getDataLayout(), isSysVAmd64, ty);
+    bool isAmd64 = mod.getTargetTriple().getArch() == llvm::Triple::x86_64;
+    return go_type_uses_sret_impl(mod.getDataLayout(), isAmd64, ty);
 }
 
 inline bool go_type_uses_indirect_param(const llvm::Module& mod, llvm::Type* ty) {

@@ -395,3 +395,64 @@ func main() {
 		t.Fatal("-debug-artifact=none left DWARF sections in output")
 	}
 }
+
+func TestGDBRealBatchPluginAndGoroutines(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("real GDB batch plugin integration test targets Linux ELF")
+	}
+	if _, err := findGDB("", nil); err != nil {
+		t.Skipf("GNU GDB 12+ with Python not available: %v", err)
+	}
+	bin, rootDir := buildTestLLGo2Binary(t)
+	cacheDir := filepath.Join(t.TempDir(), "gdb-e2e-cache")
+	modDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/gdbe2e\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src := `package main
+
+//go:noinline
+func inspectTarget(s string, sl []int) int {
+	return len(s) + len(sl)
+}
+
+func main() {
+	done := make(chan struct{})
+	go func() {
+		<-done
+	}()
+	n := inspectTarget("hello-gdb", []int{10, 20, 30})
+	println("gdb-e2e", n)
+	close(done)
+}
+`
+	if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	progPath := filepath.Join(t.TempDir(), "gdbe2e")
+	out, err := runCLI(t, bin, rootDir, modDir, []string{"LLGO2_CACHE=" + cacheDir},
+		"build", "-O0", "-o", progPath, ".")
+	if err != nil {
+		t.Fatalf("build gdbe2e failed: %v\n%s", err, out)
+	}
+
+	out, err = runCLI(t, bin, rootDir, modDir, nil,
+		"gdb", "--", "--batch", "--nx",
+		"-ex", "set pagination off",
+		"-ex", "llgo2-info",
+		"-ex", "b main",
+		"-ex", "run",
+		"-ex", "llgo2-goroutines",
+		"-ex", "continue",
+		"-ex", "quit",
+		progPath,
+	)
+	if err != nil {
+		t.Fatalf("llgo2 gdb batch session failed: %v\n%s", err, out)
+	}
+	for _, want := range []string{"LLGo2 GDB plugin active", "total active goroutines:", "gdb-e2e 12"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("llgo2 gdb batch output missing %q:\n%s", want, out)
+		}
+	}
+}

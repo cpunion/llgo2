@@ -149,7 +149,16 @@ LLGO2_RT_DEF LLGO2_COLD_SIZE void llgo2_panic_abort_ex(void* vtable, void* data,
     const uintptr_t* pcs = snap_pcs;
     int64_t n = snap_len;
     if (!pcs || n <= 0) {
-#if (defined(__APPLE__) || defined(__linux__) || defined(_WIN32)) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
+#if defined(_WIN32) && defined(__x86_64__)
+        n = llgo2_win64_walk_frames(fallback_pcs, NULL, 256);
+        pcs = fallback_pcs;
+        int64_t skip = 0;
+        while (skip < n && skip < 16 && llgo2_is_panic_helper_pc(pcs[skip])) {
+            skip++;
+        }
+        pcs += skip;
+        n -= skip;
+#elif (defined(__APPLE__) || defined(__linux__) || defined(_WIN32)) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
         uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
         uintptr_t shi = llgo2_current_stack_top();
         if (shi <= fp || (shi - fp) > (64u * 1024u * 1024u)) shi = 0;
@@ -492,14 +501,31 @@ LLGO2_RT_DEF void llgo2_capture_panic_snap_raw(bool check_fault_tramp,
     *out_fps = NULL;
     *out_len = 0;
 #if (defined(__APPLE__) || defined(__linux__) || defined(_WIN32)) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
-    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
-    uintptr_t shi = llgo2_current_stack_top();
-    if (shi <= fp || (shi - fp) > (64u * 1024u * 1024u)) shi = 0;
     int64_t cap = 512;
     uintptr_t stack_pcs[512];
     uintptr_t stack_fps[512];
     uintptr_t* pcs = stack_pcs;
     uintptr_t* fps = stack_fps;
+#if defined(_WIN32) && defined(__x86_64__)
+    int64_t n = llgo2_win64_walk_frames(pcs, fps, cap);
+    if (n == cap) {
+        cap = 8192;
+        pcs = (uintptr_t*)malloc((size_t)cap * sizeof(uintptr_t));
+        fps = (uintptr_t*)malloc((size_t)cap * sizeof(uintptr_t));
+        if (pcs && fps) {
+            n = llgo2_win64_walk_frames(pcs, fps, cap);
+        } else {
+            free(pcs);
+            free(fps);
+            pcs = stack_pcs;
+            fps = stack_fps;
+            n = 512;
+        }
+    }
+#else
+    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
+    uintptr_t shi = llgo2_current_stack_top();
+    if (shi <= fp || (shi - fp) > (64u * 1024u * 1024u)) shi = 0;
     int64_t n = llgo2_walk_fp_pairs(fp, fp, shi, pcs, fps, cap);
     if (n == cap) {
         cap = 8192;
@@ -515,6 +541,7 @@ LLGO2_RT_DEF void llgo2_capture_panic_snap_raw(bool check_fault_tramp,
             n = 512;
         }
     }
+#endif
     int64_t skip = 0;
     if (check_fault_tramp && __llgo2_sigpanic_trampoline_pc != 0) {
         uintptr_t tramp = __llgo2_sigpanic_trampoline_pc;
@@ -959,6 +986,27 @@ void __llgo2_panic_finish(void* raw_frame) {
 
 #endif // LLGO2_USE_DWARF_EH (unwind implementation; runtime error helpers below are shared)
 
+#if defined(_WIN32) && defined(__x86_64__)
+// Win64 C ABI uses hidden sret in %rcx for 16B structs, whereas LLVM Go
+// interface calls pass receiver in %rcx and return {ptr, i64} in (%rax, %rdx).
+extern void llgo2_c_rterr_Error_win64(void);
+__asm__(
+    ".text\n"
+    ".p2align 4\n"
+    "llgo2_c_rterr_Error_win64:\n"
+    "  testq %rcx, %rcx\n"
+    "  jz 1f\n"
+    "  movq 0(%rcx), %rax\n"
+    "  movq 8(%rcx), %rdx\n"
+    "  retq\n"
+    "1:\n"
+    "  xorl %eax, %eax\n"
+    "  xorl %edx, %edx\n"
+    "  retq\n"
+);
+#define LLGO2_RTERR_ERROR_FN     ((void*)llgo2_c_rterr_Error_win64)
+#define LLGO2_ADDRRTERR_ERROR_FN ((void*)llgo2_c_rterr_Error_win64)
+#else
 static llgo2_string llgo2_c_rterr_Error(void* data) {
     if (!data) {
         llgo2_string empty = {NULL, 0};
@@ -966,6 +1014,9 @@ static llgo2_string llgo2_c_rterr_Error(void* data) {
     }
     return *(const llgo2_string*)data;
 }
+#define LLGO2_RTERR_ERROR_FN     ((void*)llgo2_c_rterr_Error)
+#define LLGO2_ADDRRTERR_ERROR_FN ((void*)llgo2_c_addrrterr_Error)
+#endif
 
 static void llgo2_c_rterr_RuntimeError(void* data) {
     (void)data;
@@ -973,7 +1024,7 @@ static void llgo2_c_rterr_RuntimeError(void* data) {
 
 LLGO2_RT_DEF void panic_throw_c_runtime_error(const char* msg) {
     static const llgo2_rmethod err_methods[2] = {
-        {"Error()(string)", 15, (void*)llgo2_c_rterr_Error, (void*)llgo2_c_rterr_Error},
+        {"Error()(string)", 15, LLGO2_RTERR_ERROR_FN, LLGO2_RTERR_ERROR_FN},
         {"RuntimeError()()", 16, (void*)llgo2_c_rterr_RuntimeError, (void*)llgo2_c_rterr_RuntimeError},
     };
     static const struct {
@@ -1048,6 +1099,7 @@ typedef struct {
     uintptr_t    addr;
 } llgo2_c_addr_err;
 
+#if !(defined(_WIN32) && defined(__x86_64__))
 static llgo2_string llgo2_c_addrrterr_Error(void* data) {
     if (!data) {
         llgo2_string empty = {NULL, 0};
@@ -1055,6 +1107,7 @@ static llgo2_string llgo2_c_addrrterr_Error(void* data) {
     }
     return ((const llgo2_c_addr_err*)data)->msg;
 }
+#endif
 
 static uintptr_t llgo2_c_addrrterr_Addr(void* data) {
     return data ? ((const llgo2_c_addr_err*)data)->addr : 0;
@@ -1064,7 +1117,7 @@ __attribute__((noinline))
 void __llgo2_panic_fault(uintptr_t fault_addr) {
     static const llgo2_rmethod err_methods[3] = {
         {"Addr()(uintptr)", 15, (void*)llgo2_c_addrrterr_Addr, (void*)llgo2_c_addrrterr_Addr},
-        {"Error()(string)", 15, (void*)llgo2_c_addrrterr_Error, (void*)llgo2_c_addrrterr_Error},
+        {"Error()(string)", 15, LLGO2_ADDRRTERR_ERROR_FN, LLGO2_ADDRRTERR_ERROR_FN},
         {"RuntimeError()()", 16, (void*)llgo2_c_rterr_RuntimeError, (void*)llgo2_c_rterr_RuntimeError},
     };
     static const struct {
