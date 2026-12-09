@@ -81,6 +81,11 @@ func translatePackageAsm(
 
 	cgoImports := collectCgoImportDynamic(goSources)
 	resolve := llgo2ResolveSym(pkgPath, cgoImports)
+	if (spec.GOARCH == "arm64" || spec.GOARCH == "amd64") {
+		if stubIndices, ok := matchReflectxIcallRegabiFile(file, resolve, pkgPath); ok {
+			return emitReflectxIcallIR(spec, pkgPath, stubIndices), nil
+		}
+	}
 	// Extract single-instruction Darwin/Unix libc JMP trampolines (e.g. zsyscall_darwin_arm64.s)
 	// into naked tail-jump wrappers so all argument registers & vararg stack slots stay intact.
 	var trampIR strings.Builder
@@ -131,6 +136,9 @@ func translatePackageAsm(
 	})
 	if err != nil {
 		return "", fmt.Errorf("p9ir: %s: translate %s: %w", pkgPath, sfile, err)
+	}
+	if spec.GOARCH == "amd64" {
+		ir = fixP9IRVperm2i128(ir)
 	}
 	if len(extractedTramps) > 0 {
 		ir = stripExtractedTrampolineDecls(ir, extractedTramps)
@@ -276,6 +284,221 @@ func emitNakedTrampoline(b *strings.Builder, spec *target.Spec, sym, remote stri
 		jmpOp = "jmp"
 	}
 	fmt.Fprintf(b, "define void @%q() naked {\n  call void asm sideeffect \"%s %s\", \"\"()\n  unreachable\n}\n", sym, jmpOp, asmTarget)
+}
+
+// matchReflectxIcallRegabiFile detects goplus/reflectx's generated regabi
+// icall stub files (icall512/icall8192/icall10240), whose macro-expanded
+// f0..fN stubs reference gc-private runtime.spillArgs/unspillArgs and
+// `$argframe+0(FP)`. Returns the sorted stub indices when matched.
+func matchReflectxIcallRegabiFile(file *p9ir.File, resolve func(string) string, pkgPath string) ([]int, bool) {
+	if file == nil || len(file.Funcs) < 3 {
+		return nil, false
+	}
+	spillSym := pkgPath + ".spillArgs"
+	unspillSym := pkgPath + ".unspillArgs"
+	ixSym := pkgPath + ".i_x"
+	stubPrefix := pkgPath + ".f"
+	var hasSpill, hasUnspill, hasIX, hasArgFrame bool
+	var indices []int
+	for _, fn := range file.Funcs {
+		resolved := resolve(strings.TrimSuffix(llgo2TextSymForResolution(fn.Sym), "(SB)"))
+		switch {
+		case resolved == spillSym:
+			hasSpill = true
+		case resolved == unspillSym:
+			hasUnspill = true
+		case strings.HasPrefix(resolved, stubPrefix):
+			idxStr := strings.TrimPrefix(resolved, stubPrefix)
+			idx, err := strconv.Atoi(idxStr)
+			if err != nil || idx < 0 {
+				return nil, false
+			}
+			indices = append(indices, idx)
+			for _, ins := range fn.Instrs {
+				if (ins.Op == "CALL" || ins.Op == "BL") && len(ins.Args) == 1 && ins.Args[0].Kind == p9ir.OpSym {
+					cal := resolve(strings.TrimSuffix(llgo2TextSymForResolution(ins.Args[0].Sym), "(SB)"))
+					if cal == ixSym {
+						hasIX = true
+					}
+				}
+				for _, a := range ins.Args {
+					if strings.Contains(a.FPName, "argframe") || strings.Contains(a.Sym, "argframe") || strings.Contains(a.Ident, "argframe") {
+						hasArgFrame = true
+					}
+				}
+			}
+		}
+	}
+	if !hasSpill || !hasUnspill || !hasIX || !hasArgFrame || len(indices) == 0 {
+		return nil, false
+	}
+	return indices, true
+}
+
+func emitReflectxIcallIR(spec *target.Spec, pkgPath string, indices []int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "target triple = %q\n\n", spec.Triple)
+	spillSym := pkgPath + ".spillArgs"
+	unspillSym := pkgPath + ".unspillArgs"
+	ixSym := pkgPath + ".i_x"
+	fmt.Fprintf(&b, "define void @%q() {\n  ret void\n}\n\n", spillSym)
+	fmt.Fprintf(&b, "define void @%q() {\n  ret void\n}\n\n", unspillSym)
+	fmt.Fprintf(&b, "declare void @%q(ptr, ptr, ptr, ptr, i64)\n\n", ixSym)
+
+	asmSym := func(sym string) string {
+		if spec.GOOS == "darwin" {
+			return "_" + sym
+		}
+		return sym
+	}
+	asmLit := func(sym string) string {
+		return `\22` + asmSym(sym) + `\22`
+	}
+	emitAsm := func(line string) {
+		fmt.Fprintf(&b, "module asm %q\n", line)
+	}
+	// module asm strings use \22 for literal double-quotes inside inline asm.
+	emitRawAsm := func(line string) {
+		b.WriteString(`module asm "`)
+		b.WriteString(line)
+		b.WriteString("\"\n")
+	}
+
+	cfi := func(dir string) {
+		if spec.GOOS != "windows" {
+			emitRawAsm("  " + dir)
+		}
+	}
+	trampLabel := "L__llgo2_icall_tramp"
+
+	emitAsm(".text")
+	if spec.GOARCH == "arm64" {
+		emitAsm(".p2align 2")
+		emitRawAsm(trampLabel + ":")
+		cfi(".cfi_startproc")
+		emitAsm("  stp x29, x30, [sp, #-48]!")
+		cfi(".cfi_def_cfa_offset 48")
+		cfi(".cfi_offset x29, -48")
+		cfi(".cfi_offset x30, -40")
+		emitAsm("  stp x19, x20, [sp, #16]")
+		cfi(".cfi_offset x19, -32")
+		cfi(".cfi_offset x20, -24")
+		emitAsm("  stp x21, x22, [sp, #32]")
+		cfi(".cfi_offset x21, -16")
+		cfi(".cfi_offset x22, -8")
+		emitAsm("  mov x29, sp")
+		cfi(".cfi_def_cfa x29, 48")
+		emitAsm("  add x22, sp, #48")
+		emitAsm("  sub sp, sp, #416")
+		// Spill x0..x7 (Ints[0..7]), zero Ints[8..15], spill d0..d7 (Floats[0..7]), zero rest + retValid.
+		emitAsm("  stp x0, x1, [sp, #0]")
+		emitAsm("  stp x2, x3, [sp, #16]")
+		emitAsm("  stp x4, x5, [sp, #32]")
+		emitAsm("  stp x6, x7, [sp, #48]")
+		emitAsm("  stp xzr, xzr, [sp, #64]")
+		emitAsm("  stp xzr, xzr, [sp, #80]")
+		emitAsm("  stp xzr, xzr, [sp, #96]")
+		emitAsm("  stp xzr, xzr, [sp, #112]")
+		emitAsm("  stp d0, d1, [sp, #128]")
+		emitAsm("  stp d2, d3, [sp, #144]")
+		emitAsm("  stp d4, d5, [sp, #160]")
+		emitAsm("  stp d6, d7, [sp, #176]")
+		for off := 192; off <= 400; off += 16 {
+			emitAsm(fmt.Sprintf("  stp xzr, xzr, [sp, #%d]", off))
+		}
+		emitAsm("  mov x0, x20")
+		emitAsm("  mov x1, x22")
+		emitAsm("  add x2, sp, #400")
+		emitAsm("  mov x3, sp")
+		emitAsm("  mov x4, x17")
+		emitRawAsm("  bl " + asmLit(ixSym))
+		emitAsm("  ldp x0, x1, [sp, #0]")
+		emitAsm("  ldp x2, x3, [sp, #16]")
+		emitAsm("  ldp x4, x5, [sp, #32]")
+		emitAsm("  ldp x6, x7, [sp, #48]")
+		emitAsm("  ldp d0, d1, [sp, #128]")
+		emitAsm("  ldp d2, d3, [sp, #144]")
+		emitAsm("  ldp d4, d5, [sp, #160]")
+		emitAsm("  ldp d6, d7, [sp, #176]")
+		emitAsm("  mov sp, x29")
+		emitAsm("  ldp x21, x22, [sp, #32]")
+		emitAsm("  ldp x19, x20, [sp, #16]")
+		emitAsm("  ldp x29, x30, [sp], #48")
+		cfi(".cfi_def_cfa sp, 0")
+		emitAsm("  ret")
+		cfi(".cfi_endproc")
+		for _, idx := range indices {
+			fsym := fmt.Sprintf("%s.f%d", pkgPath, idx)
+			lit := asmLit(fsym)
+			emitAsm(".p2align 2")
+			emitRawAsm(".globl " + lit)
+			emitRawAsm(lit + ":")
+			lo := idx & 0xffff
+			hi := (idx >> 16) & 0xffff
+			emitAsm(fmt.Sprintf("  movz x17, #%d", lo))
+			if hi != 0 {
+				emitAsm(fmt.Sprintf("  movk x17, #%d, lsl #16", hi))
+			}
+			emitRawAsm("  b " + trampLabel)
+		}
+	} else {
+		// AMD64 System V ABI
+		emitAsm(".p2align 4")
+		emitRawAsm(trampLabel + ":")
+		cfi(".cfi_startproc")
+		emitAsm("  pushq %rbp")
+		cfi(".cfi_def_cfa_offset 16")
+		cfi(".cfi_offset %rbp, -16")
+		emitAsm("  movq %rsp, %rbp")
+		cfi(".cfi_def_cfa_register %rbp")
+		emitAsm("  subq $288, %rsp")
+		emitAsm("  movq %rdi, 0(%rsp)")
+		emitAsm("  movq %rsi, 8(%rsp)")
+		emitAsm("  movq %rdx, 16(%rsp)")
+		emitAsm("  movq %rcx, 24(%rsp)")
+		emitAsm("  movq %r8, 32(%rsp)")
+		emitAsm("  movq %r9, 40(%rsp)")
+		emitAsm("  movq $0, 48(%rsp)")
+		emitAsm("  movq $0, 56(%rsp)")
+		emitAsm("  movq $0, 64(%rsp)")
+		emitAsm("  movsd %xmm0, 72(%rsp)")
+		emitAsm("  movsd %xmm1, 80(%rsp)")
+		emitAsm("  movsd %xmm2, 88(%rsp)")
+		emitAsm("  movsd %xmm3, 96(%rsp)")
+		emitAsm("  movsd %xmm4, 104(%rsp)")
+		emitAsm("  movsd %xmm5, 112(%rsp)")
+		emitAsm("  movsd %xmm6, 120(%rsp)")
+		emitAsm("  movsd %xmm7, 128(%rsp)")
+		for off := 136; off <= 280; off += 8 {
+			emitAsm(fmt.Sprintf("  movq $0, %d(%%rsp)", off))
+		}
+		emitAsm("  movq %r13, %rdi")
+		emitAsm("  leaq 16(%rbp), %rsi")
+		emitAsm("  leaq 280(%rsp), %rdx")
+		emitAsm("  movq %rsp, %rcx")
+		emitAsm("  movq %r11, %r8")
+		emitRawAsm("  callq " + asmLit(ixSym))
+		emitAsm("  movq 0(%rsp), %rax")
+		emitAsm("  movq 8(%rsp), %rdx")
+		emitAsm("  movq 16(%rsp), %rcx")
+		emitAsm("  movsd 72(%rsp), %xmm0")
+		emitAsm("  movsd 80(%rsp), %xmm1")
+		emitAsm("  movq %rbp, %rsp")
+		emitAsm("  popq %rbp")
+		cfi(".cfi_def_cfa %rsp, 8")
+		emitAsm("  retq")
+		cfi(".cfi_endproc")
+		for _, idx := range indices {
+			fsym := fmt.Sprintf("%s.f%d", pkgPath, idx)
+			lit := asmLit(fsym)
+			emitAsm(".p2align 4")
+			emitRawAsm(".globl " + lit)
+			emitRawAsm(lit + ":")
+			emitAsm(fmt.Sprintf("  movl $%d, %%r11d", idx))
+			emitRawAsm("  jmp " + trampLabel)
+		}
+	}
+	return b.String()
 }
 
 func llgo2ResolveSym(pkgPath string, cgoImports map[string]string) func(string) string {
@@ -1071,4 +1294,46 @@ func alignOff(off, a int64) int64 {
 		return off
 	}
 	return off + (a - m)
+}
+
+var vperm2i128ShufRe = regexp.MustCompile(`^(\s*%[A-Za-z0-9_.$]+\s*=\s*shufflevector\s+<4\s+x\s+i64>\s+%[A-Za-z0-9_.$]+,\s*<4\s+x\s+i64>\s+%[A-Za-z0-9_.$]+,\s*<4\s+x\s+i32>\s+)<i32\s+(\d+),\s*i32\s+(\d+),\s*i32\s+(\d+),\s*i32\s+(\d+)>(.*)$`)
+
+// fixP9IRVperm2i128 works around a VPERM2I128/VPERM2F128 mask bug in p9ir v0.1.1
+// where 128-bit lane indices (0..3) are emitted on <4 x i64> as <A, A+4, C, C+4>
+// instead of contiguous 64-bit element pairs <2*A, 2*A+1, 2*C, 2*C+1>.
+func fixP9IRVperm2i128(ir string) string {
+	if !strings.Contains(ir, "shufflevector <4 x i64>") {
+		return ir
+	}
+	lines := strings.Split(ir, "\n")
+	changed := false
+	for i := 2; i < len(lines); i++ {
+		l0 := lines[i-2]
+		l1 := lines[i-1]
+		if !strings.Contains(l0, "= bitcast <32 x i8> ") || !strings.HasSuffix(l0, " to <4 x i64>") ||
+			!strings.Contains(l1, "= bitcast <32 x i8> ") || !strings.HasSuffix(l1, " to <4 x i64>") {
+			continue
+		}
+		m := vperm2i128ShufRe.FindStringSubmatch(lines[i])
+		if m == nil {
+			continue
+		}
+		a, e0 := strconv.Atoi(m[2])
+		b, e1 := strconv.Atoi(m[3])
+		c, e2 := strconv.Atoi(m[4])
+		d, e3 := strconv.Atoi(m[5])
+		if e0 != nil || e1 != nil || e2 != nil || e3 != nil {
+			continue
+		}
+		if a < 0 || a > 3 || b != a+4 || c < 0 || c > 3 || d != c+4 {
+			continue
+		}
+		lines[i] = fmt.Sprintf("%s<i32 %d, i32 %d, i32 %d, i32 %d>%s",
+			m[1], a*2, a*2+1, c*2, c*2+1, m[6])
+		changed = true
+	}
+	if !changed {
+		return ir
+	}
+	return strings.Join(lines, "\n")
 }

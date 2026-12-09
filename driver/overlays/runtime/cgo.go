@@ -1,3 +1,5 @@
+//go:build llgo2
+
 package runtime
 
 import "unsafe"
@@ -55,4 +57,20 @@ func gobytes(p unsafe.Pointer, n int) []byte {
 	buf := make([]byte, n)
 	copy(buf, src)
 	return buf
+}
+
+var (
+	cgoTraceback  unsafe.Pointer
+	cgoContext    unsafe.Pointer
+	cgoSymbolizer unsafe.Pointer
+)
+
+func SetCgoTraceback(version int, traceback, context, symbolizer unsafe.Pointer) {
+	if version != 0 {
+		panic("runtime: SetCgoTraceback: unsupported version")
+	}
+	cgoTraceback = traceback
+	cgoContext = context
+	cgoSymbolizer = symbolizer
+	rtSetCgoTraceback(int32(version), traceback, context, symbolizer)
 }

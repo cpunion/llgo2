@@ -3,4 +3,98 @@
 host_skips:
 timeouts:
 flakes:
+  - platform: darwin/arm64
+    directive: run
+    case: fixedbugs/issue75764.go
+    reason: "flaky timing ratio on hosted macOS VM runners (e.g. 9.85 vs 9 threshold)"
+  - platform: windows/arm64
+    directive: run
+    case: fixedbugs/issue75764.go
+    reason: "flaky timing ratio on hosted Windows VM runners (e.g. 9.71 vs 9 threshold)"
 xfails:
+  # Cross-platform known runtime / GC / reflect issues under Stage 2B/3B
+  - platform: darwin/arm64
+    directive: run
+    case: heapsampling.go
+    reason: "stackless coroutine runtime.Gosched() unwinds caller frames (allocInterleaved1..3) before $resume; physical backtrace omits unwound coroutine callers"
+  - platform: linux/arm64
+    directive: run
+    case: heapsampling.go
+    reason: "stackless coroutine runtime.Gosched() unwinds caller frames (allocInterleaved1..3) before $resume; physical backtrace omits unwound coroutine callers"
+  - platform: linux/amd64
+    directive: run
+    case: heapsampling.go
+    reason: "stackless coroutine runtime.Gosched() unwinds caller frames (allocInterleaved1..3) before $resume; physical backtrace omits unwound coroutine callers"
+  - platform: windows/arm64
+    directive: run
+    case: heapsampling.go
+    reason: "stackless coroutine runtime.Gosched() unwinds caller frames (allocInterleaved1..3) before $resume; physical backtrace omits unwound coroutine callers"
+
+  - platform: darwin/arm64
+    directive: run
+    case: fixedbugs/issue45045.go
+    reason: "finalizer delivery timing after map key overwrite waits indefinitely under -O0 without lifetime_end slot clearing"
+  - platform: linux/arm64
+    directive: run
+    case: fixedbugs/issue45045.go
+    reason: "finalizer delivery timing after map key overwrite waits indefinitely under -O0 without lifetime_end slot clearing"
+  - platform: linux/amd64
+    directive: run
+    case: fixedbugs/issue45045.go
+    reason: "finalizer delivery timing after map key overwrite waits indefinitely under -O0 without lifetime_end slot clearing"
+  - platform: windows/arm64
+    directive: run
+    case: fixedbugs/issue45045.go
+    reason: "finalizer delivery timing after map key overwrite waits indefinitely under -O0 without lifetime_end slot clearing"
+
+  # Platform-specific stack growth limits on native OS thread stacks
+  - platform: darwin/arm64
+    directive: run
+    case: stack.go
+    reason: "OS fixed pthread stack overflow before Go dynamic stack-growth bound"
+  - platform: windows/arm64
+    directive: run
+    case: stack.go
+    reason: "OS fixed Windows thread stack overflow (0xC00000FD) before Go dynamic stack-growth bound"
+  - platform: linux/amd64
+    directive: run
+    case: stack.go
+    reason: "OS fixed Linux pthread stack overflow before Go dynamic stack-growth bound"
+  - platform: linux/arm64
+    directive: run
+    case: stack.go
+    reason: "OS fixed Linux pthread stack overflow before Go dynamic stack-growth bound"
+
+  # Linux-specific issues
+  - platform: linux/arm64
+    directive: run
+    case: nilptr.go
+    reason: "Linux PIE/ASLR places global dummy offset > 256 MiB triggering dummy too far out"
+  - platform: linux/amd64
+    directive: run
+    case: nilptr.go
+    reason: "Linux PIE/ASLR places global dummy offset > 256 MiB triggering dummy too far out"
+
+  # Linux/amd64-specific issues
+  - platform: linux/amd64
+    directive: runoutput
+    case: convinline.go
+    reason: "x86_64 float-to-int overflow value semantics differ from cmd/compile"
+  - platform: linux/amd64
+    directive: run
+    case: finprofiled.go
+    reason: "finalizer profiling loop times out on linux/amd64"
+  - platform: linux/amd64
+    directive: run
+    case: fixedbugs/issue15277.go
+    reason: "caller-rooted-arguments precise shadow-stack ABI keeps caller argument alive across callee runtime.GC() calls"
+
+  # Windows/arm64-specific issues
+  - platform: windows/arm64
+    directive: run
+    case: fixedbugs/issue79186.go
+    reason: "Windows/arm64 access violation (0xC0000005)"
+  - platform: windows/arm64
+    directive: run
+    case: append.go
+    reason: "Windows/arm64 lld COFF link failure (misaligned ldr/str offset)"

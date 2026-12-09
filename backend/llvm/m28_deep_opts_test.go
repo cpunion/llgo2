@@ -63,6 +63,7 @@ import (
 	"os/exec"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -300,13 +301,19 @@ func testForkSafetyUnderGC() string {
 			}
 		}()
 	}
-	out, err := exec.Command("/bin/echo", "fork-gc-ok").Output()
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.Command("cmd", "/c", "echo", "fork-gc-ok")
+	} else {
+		cmd = exec.Command("/bin/echo", "fork-gc-ok")
+	}
+	out, err := cmd.Output()
 	stop.Store(true)
 	wg.Wait()
 	if err != nil {
 		panic(fmt.Sprintf("fork under GC failed: %v", err))
 	}
-	return string(out)
+	return strings.TrimSpace(string(out))
 }
 
 func main() {
@@ -338,7 +345,7 @@ func main() {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cacheDir := t.TempDir()
+	cacheDir := sharedTestCacheDir(t)
 
 	for _, mode := range []struct {
 		name string
@@ -430,7 +437,7 @@ func main() {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cacheDir := t.TempDir()
+	cacheDir := sharedTestCacheDir(t)
 	rawDir := filepath.Join(t.TempDir(), "profraw")
 	if err := os.MkdirAll(rawDir, 0o755); err != nil {
 		t.Fatal(err)

@@ -1,6 +1,7 @@
 package pprof_test
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"net/http/pprof"
@@ -41,11 +42,28 @@ func TestHandlerFactory(t *testing.T) {
 	}
 }
 
-func TestPublicAPISymbols(t *testing.T) {
-	_ = pprof.Cmdline
-	_ = pprof.Handler
-	_ = pprof.Index
-	_ = pprof.Profile
-	_ = pprof.Symbol
-	_ = pprof.Trace
+func TestSymbolProfileAndTraceHandlers(t *testing.T) {
+	reqSym := httptest.NewRequest(http.MethodGet, "/debug/pprof/symbol", nil)
+	recSym := httptest.NewRecorder()
+	pprof.Symbol(recSym, reqSym)
+	if recSym.Code != http.StatusOK || !strings.Contains(recSym.Body.String(), "num_symbols:") {
+		t.Fatalf("Symbol status=%d body=%q", recSym.Code, recSym.Body.String())
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	reqProf := httptest.NewRequest(http.MethodGet, "/debug/pprof/profile?seconds=1", nil).WithContext(ctx)
+	recProf := httptest.NewRecorder()
+	pprof.Profile(recProf, reqProf)
+	if recProf.Code != http.StatusOK && recProf.Code != http.StatusBadRequest {
+		t.Fatalf("Profile status=%d, want 200 or 400", recProf.Code)
+	}
+
+	reqTrace := httptest.NewRequest(http.MethodGet, "/debug/pprof/trace?seconds=1", nil).WithContext(ctx)
+	recTrace := httptest.NewRecorder()
+	pprof.Trace(recTrace, reqTrace)
+	if recTrace.Code != http.StatusOK && recTrace.Code != http.StatusBadRequest {
+		t.Fatalf("Trace status=%d, want 200 or 400", recTrace.Code)
+	}
 }

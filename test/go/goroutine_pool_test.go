@@ -51,8 +51,16 @@ func TestGoroutinePoolStackAndNumGoroutine(t *testing.T) {
 	// Wait briefly for finished workers to release their goroutine count and
 	// detach their traceback nodes before parking in the idle pool.
 	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if runtime.NumGoroutine() <= base {
+	var stacks string
+	var headers int
+	for {
+		n := runtime.Stack(buf, true)
+		stacks = string(buf[:n])
+		headers = countStackGoroutines(stacks)
+		if runtime.NumGoroutine() <= base && headers <= baseHeaders {
+			break
+		}
+		if !time.Now().Before(deadline) {
 			break
 		}
 		time.Sleep(time.Millisecond)
@@ -60,10 +68,6 @@ func TestGoroutinePoolStackAndNumGoroutine(t *testing.T) {
 	if got := runtime.NumGoroutine(); got > base {
 		t.Fatalf("NumGoroutine() = %d after pooled workers finished, want <= %d", got, base)
 	}
-
-	n := runtime.Stack(buf, true)
-	stacks := string(buf[:n])
-	headers := countStackGoroutines(stacks)
 	if headers > baseHeaders {
 		t.Fatalf("runtime.Stack reported %d goroutines (baseline %d); idle pool threads leaked into traceback:\n%s", headers, baseHeaders, stacks)
 	}

@@ -545,15 +545,26 @@ func TestValueFieldByIndexErr(t *testing.T) {
 
 // Test Value.Seq and Seq2 (Go 1.24+ iterators)
 func TestValueSeq(t *testing.T) {
-	// Seq returns an iterator for array/slice
 	s := []int{1, 2, 3}
 	v := reflect.ValueOf(s)
 
-	// Just check that Seq method exists
-	_ = v.Seq
+	idxSum := 0
+	for idx := range v.Seq() {
+		idxSum += int(idx.Int())
+	}
+	if idxSum != 3 {
+		t.Fatalf("Value.Seq() index sum = %d, want 3", idxSum)
+	}
 
-	// Seq2 for maps
 	m := map[string]int{"a": 1}
 	v2 := reflect.ValueOf(m)
-	_ = v2.Seq2
+	gotKey := ""
+	gotVal := 0
+	for k, val := range v2.Seq2() {
+		gotKey = k.String()
+		gotVal = int(val.Int())
+	}
+	if gotKey != "a" || gotVal != 1 {
+		t.Fatalf("Value.Seq2() = (%q, %d), want (\"a\", 1)", gotKey, gotVal)
+	}
 }

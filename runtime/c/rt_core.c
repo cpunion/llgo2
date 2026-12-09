@@ -2,6 +2,10 @@
 // Kept minimal so small programs link without pulling in optional subsystems
 // (map, netpoll, reflectcall, synctest, pclntab) from libllgo2_rt.a.
 
+#if defined(_WIN32)
+#include <fcntl.h>
+#endif
+
 // Cooperative preemption flag polled at loop headers / strip-mined chunk boundaries.
 _Atomic int32_t __llgo2_preempt_flag = 0;
 
@@ -40,14 +44,16 @@ LLGO2_RT_DEF _Atomic int64_t  g_gc_parked_threads = 0;
 LLGO2_RT_DEF _Atomic uint32_t g_gc_active_atomic = 0;
 LLGO2_RT_DEF int64_t          g_gomaxprocs = 1;
 
-llgo2_m_state __llgo2_m_states[LLGO2_MAX_M_STATES];
+llgo2_m_state __llgo2_m0_state;
+llgo2_m_state* __llgo2_m_states_extra = NULL;
 LLGO2_RT_DEF _Atomic int32_t  g_m_states_hi = 1;
 LLGO2_RT_DEF _Atomic uint32_t g_m_states_spin = 0;
-LLGO2_TLS llgo2_m_state* __llgo2_tls_m_state = &__llgo2_m_states[0];
+LLGO2_TLS llgo2_m_state* __llgo2_tls_m_state = &__llgo2_m0_state;
 
 LLGO2_RT_DEF _Atomic uint64_t g_llgo2_total_mallocs = 0;
 LLGO2_RT_DEF _Atomic uint64_t g_llgo2_total_alloc_bytes = 0;
 LLGO2_TLS void*                 __llgo2_tls_mc = NULL;
+LLGO2_TLS llgo2_tls_state       __llgo2_tls = { 0 };
 LLGO2_RT_DEF int64_t*         g_mprof_rate_ptr = NULL;
 LLGO2_RT_DEF LLGO2_TLS uint8_t tls_in_mprof = 0;
 LLGO2_RT_DEF int64_t          (*g_mprof_next_sample_fn)(int64_t rate) = NULL;
@@ -58,30 +64,290 @@ LLGO2_RT_DEF void             (*g_mprof_record_free_stw_fn)(uint32_t bid) = NULL
 // small single-threaded programs never pull rt_coro_sched.o from rt.a).
 LLGO2_RT_DEF _Atomic int32_t g_synctest_active = 0;
 LLGO2_RT_DEF LLGO2_TLS llgo2_synctest_bubble* tls_cur_bubble = NULL;
-LLGO2_RT_DEF llgo2_coro* g_all_coros = NULL;
-LLGO2_RT_DEF llgo2_coro* g_rq_head = NULL;
-LLGO2_RT_DEF llgo2_coro* g_rq_tail = NULL;
 LLGO2_RT_DEF LLGO2_TLS llgo2_coro* tls_cur_coro = NULL;
-LLGO2_RT_DEF llgo2_chan* g_all_chans = NULL;
 LLGO2_RT_DEF _Atomic int64_t g_total_coros = 0;
-LLGO2_RT_DEF _Atomic int64_t g_busy_workers = 0;
 LLGO2_RT_DEF _Atomic bool    g_sched_done = false;
 LLGO2_RT_DEF bool            g_multi_core = false;
 LLGO2_RT_DEF llgo2_coro_chunk* g_coro_chunks = NULL;
 LLGO2_RT_DEF llgo2_fast_mutex  g_coro_pool_mu = { 0 };
-LLGO2_RT_DEF _Atomic bool g_bg_workers_started = false;
 LLGO2_RT_DEF _Atomic bool g_main_is_coro = false;
 
-LLGO2_RT_DEF llgo2_p          g_ps[LLGO2_MAX_P];
+LLGO2_RT_DEF llgo2_p*         g_ps = NULL;
 LLGO2_RT_DEF llgo2_coro       g_main_coro;
 LLGO2_RT_DEF _Atomic uint32_t g_gmp_active = 0;
 LLGO2_RT_DEF _Atomic uint8_t  g_legacy_select_ever_used = 0;
-LLGO2_RT_DEF _Atomic uint32_t g_gc_stw_active = 0;
+LLGO2_RT_DEF _Atomic int64_t  __llgo2_pprof_block_rate = 0;
+LLGO2_RT_DEF _Atomic int32_t  __llgo2_pprof_mutex_rate = 0;
+LLGO2_RT_DEF _Atomic uint64_t __llgo2_pprof_thread_creates = 0;
+LLGO2_RT_DEF int64_t (*volatile __llgo2_pprof_backtrace_fn)(uintptr_t* buf, int64_t cap) = NULL;
+LLGO2_RT_DEF void    (*volatile __llgo2_pprof_block_stk_fn)(int64_t cycles, const uintptr_t* stk, int32_t nstk) = NULL;
+LLGO2_RT_DEF void    (*volatile __llgo2_pprof_mutex_stk_fn)(int64_t cycles, const uintptr_t* stk, int32_t nstk) = NULL;
+LLGO2_RT_DEF void    (*volatile __llgo2_pprof_thread_fn)(void) = NULL;
+LLGO2_RT_DEF void* __llgo2_cgo_traceback_fn = NULL;
+LLGO2_RT_DEF void* __llgo2_cgo_context_fn = NULL;
+LLGO2_RT_DEF void* __llgo2_cgo_symbolizer_fn = NULL;
+LLGO2_RT_DEF uintptr_t __llgo2_sigpanic_trampoline_pc = 0;
+_Atomic uint32_t __llgo2_gc_stw_active = 0;
 
-LLGO2_RT_DEF LLGO2_COLD_SIZE __attribute__((noinline)) void llgo2_gc_wait_stw_done(void) {
+LLGO2_GC_MOST_CC void __llgo2_gc_safepoint(void) {
+#if LLGO2_HAS_PTHREAD
+    if (__builtin_expect(atomic_load_explicit(&g_gc_stw_active, memory_order_acquire) != 0u, 0)) {
+        llgo2_gc_wait_stw_done();
+    }
+#endif
+}
+
+LLGO2_RT_DEF LLGO2_COLD_SIZE LLGO2_GC_MOST_CC void llgo2_gc_wait_stw_done(void) {
+    llgo2_m_state* m = __llgo2_cur_m();
+    if (m) atomic_fetch_add_explicit(&m->gc_idle, 1u, memory_order_seq_cst);
     while (atomic_load_explicit(&g_gc_stw_active, memory_order_acquire) != 0u) {
         llgo2_futex_wait(&g_gc_stw_active, 1u);
     }
+    if (m) {
+        uint32_t prev = atomic_fetch_sub_explicit(&m->gc_idle, 1u, memory_order_seq_cst);
+        if (prev == 1u) {
+            while (__builtin_expect(atomic_load_explicit(&g_gc_stw_active, memory_order_seq_cst) != 0u, 0)) {
+                atomic_fetch_add_explicit(&m->gc_idle, 1u, memory_order_seq_cst);
+                while (atomic_load_explicit(&g_gc_stw_active, memory_order_acquire) != 0u) {
+                    llgo2_futex_wait(&g_gc_stw_active, 1u);
+                }
+                atomic_fetch_sub_explicit(&m->gc_idle, 1u, memory_order_seq_cst);
+            }
+        }
+    }
+}
+
+// Unified TLS accessor + precise shadow-stack push/pop/top/restore helpers.
+// Because Stage 3B pure M:N stackless frames NEVER migrate OS threads mid-frame,
+// returning `&__llgo2_tls.gc_frame` lets callers emit 1 inline store for gc_pop
+// (eliminating 100% of __llgo2_gc_pop calls and 50% of macOS _tlv_get_addr calls!).
+LLGO2_GC_CC
+llgo2_tls_state* __llgo2_tls_ptr(void) {
+    return &__llgo2_tls;
+}
+
+LLGO2_GC_CC
+llgo2_gc_frame** __llgo2_gc_push(llgo2_gc_frame* f) {
+    llgo2_gc_frame** slot = &__llgo2_tls.gc_frame;
+    f->prev = *slot;
+    *slot = f;
+    return slot;
+}
+
+LLGO2_GC_CC
+llgo2_gc_frame** __llgo2_gc_push1(llgo2_gc_frame* f) {
+    llgo2_gc_frame** slot = &__llgo2_tls.gc_frame;
+    f->prev = *slot;
+    f->nslots = 1u;
+    f->nranges = 0u;
+    ((void**)((uint8_t*)f + sizeof(llgo2_gc_frame)))[0] = NULL;
+    *slot = f;
+    return slot;
+}
+
+LLGO2_GC_CC
+llgo2_gc_frame** __llgo2_gc_push2(llgo2_gc_frame* f) {
+    llgo2_gc_frame** slot = &__llgo2_tls.gc_frame;
+    f->prev = *slot;
+    f->nslots = 2u;
+    f->nranges = 0u;
+    void** s = (void**)((uint8_t*)f + sizeof(llgo2_gc_frame));
+    s[0] = NULL; s[1] = NULL;
+    *slot = f;
+    return slot;
+}
+
+LLGO2_GC_CC
+llgo2_gc_frame** __llgo2_gc_push3(llgo2_gc_frame* f) {
+    llgo2_gc_frame** slot = &__llgo2_tls.gc_frame;
+    f->prev = *slot;
+    f->nslots = 3u;
+    f->nranges = 0u;
+    void** s = (void**)((uint8_t*)f + sizeof(llgo2_gc_frame));
+    s[0] = NULL; s[1] = NULL; s[2] = NULL;
+    *slot = f;
+    return slot;
+}
+
+LLGO2_GC_CC
+llgo2_gc_frame** __llgo2_gc_push4(llgo2_gc_frame* f) {
+    llgo2_gc_frame** slot = &__llgo2_tls.gc_frame;
+    f->prev = *slot;
+    f->nslots = 4u;
+    f->nranges = 0u;
+    void** s = (void**)((uint8_t*)f + sizeof(llgo2_gc_frame));
+    s[0] = NULL; s[1] = NULL; s[2] = NULL; s[3] = NULL;
+    *slot = f;
+    return slot;
+}
+
+LLGO2_GC_CC
+#if defined(__clang__)
+__attribute__((no_builtin))
+#endif
+llgo2_gc_frame** __llgo2_gc_push_r1(llgo2_gc_frame* f, uint64_t k_pd, void* base, uint64_t bm) {
+    uint32_t k = (uint32_t)(k_pd & 0xFFFFFFFFu);
+    uint64_t pd = (uint64_t)(k_pd >> 32);
+    llgo2_gc_frame** slot = &__llgo2_tls.gc_frame;
+    f->prev = *slot;
+    f->nslots = k;
+    f->nranges = 1u;
+    void** s = (void**)((uint8_t*)f + sizeof(llgo2_gc_frame));
+    if (k == 1u) {
+        s[0] = NULL;
+    } else if (k == 2u) {
+        s[0] = NULL;
+        s[1] = NULL;
+    } else if (k > 2u) {
+        void* volatile* vs = (void* volatile*)s;
+        for (uint32_t i = 0; i < k; i++) {
+            vs[i] = NULL;
+        }
+    }
+    llgo2_gc_range_root* rg = (llgo2_gc_range_root*)(s + k);
+    rg->base = base;
+    rg->ptrdata = pd;
+    rg->bitmap = bm;
+    *slot = f;
+    return slot;
+}
+
+LLGO2_GC_CC
+#if defined(__clang__)
+__attribute__((no_builtin))
+#endif
+llgo2_gc_frame** __llgo2_gc_push_kr(llgo2_gc_frame* f, uint64_t kr) {
+    uint32_t k = (uint32_t)(kr & 0xFFFFFFFFu);
+    uint32_t r = (uint32_t)(kr >> 32);
+    llgo2_gc_frame** slot = &__llgo2_tls.gc_frame;
+    f->prev = *slot;
+    f->nslots = k;
+    f->nranges = r;
+    void* volatile* vs = (void* volatile*)((uint8_t*)f + sizeof(llgo2_gc_frame));
+    for (uint32_t i = 0; i < k; i++) {
+        vs[i] = NULL;
+    }
+    *slot = f;
+    return slot;
+}
+
+LLGO2_GC_CC
+llgo2_gc_frame** __llgo2_gc_push_nz(llgo2_gc_frame* f, uint64_t kr) {
+    uint32_t k = (uint32_t)(kr & 0xFFFFFFFFu);
+    uint32_t r = (uint32_t)(kr >> 32);
+    llgo2_gc_frame** slot = &__llgo2_tls.gc_frame;
+    f->prev = *slot;
+    f->nslots = k;
+    f->nranges = r;
+    *slot = f;
+    return slot;
+}
+
+LLGO2_GC_CC
+llgo2_gc_frame** __llgo2_gc_push_nz_r1(llgo2_gc_frame* f, uint64_t k_pd, void* base, uint64_t bm) {
+    uint32_t k = (uint32_t)(k_pd & 0xFFFFFFFFu);
+    uint64_t pd = (uint64_t)(k_pd >> 32);
+    llgo2_gc_frame** slot = &__llgo2_tls.gc_frame;
+    f->prev = *slot;
+    f->nslots = k;
+    f->nranges = 1u;
+    void** s = (void**)((uint8_t*)f + sizeof(llgo2_gc_frame));
+    llgo2_gc_range_root* rg = (llgo2_gc_range_root*)(s + k);
+    rg->base = base;
+    rg->ptrdata = pd;
+    rg->bitmap = bm;
+    *slot = f;
+    return slot;
+}
+
+LLGO2_GC_CC
+void __llgo2_gc_pop(llgo2_gc_frame* f) {
+    __llgo2_tls.gc_frame = f->prev;
+}
+
+LLGO2_GC_CC
+llgo2_gc_frame* __llgo2_gc_top(void) {
+    return __llgo2_tls.gc_frame;
+}
+
+LLGO2_GC_CC
+void __llgo2_gc_set_top(llgo2_gc_frame* f) {
+    __llgo2_tls.gc_frame = f;
+}
+
+// Stackless coroutine frame header & TLS unwind helpers (inlined directly into
+// 1-2 instructions by LLVM cshim_emit_call.cpp; C fallbacks for Tier-0 / C callers).
+void __llgo2_coro_init_hdr(void* frame, void* resume_fn) {
+    llgo2_coro_frame_hdr* h = (llgo2_coro_frame_hdr*)frame;
+    h->child = NULL;
+    h->resume_fn = (llgo2_coro_resume_fn)resume_fn;
+    h->state = 0;
+    h->flags = 0;
+}
+
+void __llgo2_coro_scrub(void* frame, int64_t ptrdata) {
+    if (!frame) return;
+    llgo2_coro_frame_hdr* h = (llgo2_coro_frame_hdr*)frame;
+    if (h->child != NULL) {
+        llgo2_wb_ptr((void**)&h->child, NULL);
+        h->child = NULL;
+    }
+    if (ptrdata > (int64_t)sizeof(llgo2_coro_frame_hdr)) {
+        void* p = (uint8_t*)frame + sizeof(llgo2_coro_frame_hdr);
+        int64_t n = ptrdata - (int64_t)sizeof(llgo2_coro_frame_hdr);
+        llgo2_wb_range(p, n);
+        memset(p, 0, (size_t)n);
+    }
+}
+
+void* __llgo2_coro_get_susp(void) {
+    return (void*)__llgo2_tls.susp_frame;
+}
+
+void __llgo2_coro_set_susp(void* frame) {
+    __llgo2_tls.susp_frame = (llgo2_coro_frame_hdr*)frame;
+}
+
+void __llgo2_coro_set_susp_wb(void* frame, int64_t ptrdata) {
+    if (frame && ptrdata > 0) {
+        llgo2_wb_range(frame, ptrdata);
+    }
+    __llgo2_tls.susp_frame = (llgo2_coro_frame_hdr*)frame;
+}
+
+void __llgo2_coro_save_frame(void* frame, const void* local_frame, int64_t nbytes, int64_t ptrdata) {
+    if (frame && local_frame && nbytes > 0) {
+        memcpy((uint8_t*)frame + sizeof(llgo2_coro_frame_hdr),
+               (const uint8_t*)local_frame + sizeof(llgo2_coro_frame_hdr),
+               (size_t)nbytes);
+    }
+    if (frame && ptrdata > 0) {
+        llgo2_wb_range(frame, ptrdata);
+    }
+    __llgo2_tls.susp_frame = (llgo2_coro_frame_hdr*)frame;
+}
+
+void __llgo2_coro_copy_payload(void* dst, const void* src, int64_t nbytes) {
+    if (dst && src && nbytes > 0) {
+        memcpy((uint8_t*)dst + sizeof(llgo2_coro_frame_hdr),
+               (const uint8_t*)src + sizeof(llgo2_coro_frame_hdr),
+               (size_t)nbytes);
+    }
+}
+
+void __llgo2_coro_nosuspend_enter(void) {
+    __llgo2_tls.no_suspend_depth++;
+    __llgo2_tls.no_suspend_expected++;
+}
+
+void __llgo2_coro_nosuspend_exit(void) {
+    if (__llgo2_tls.no_suspend_depth > 0) __llgo2_tls.no_suspend_depth--;
+    if (__llgo2_tls.no_suspend_expected > 0) __llgo2_tls.no_suspend_expected--;
+}
+
+int32_t __llgo2_coro_resume_child(void* child, void* ret_out) {
+    llgo2_coro_frame_hdr* h = (llgo2_coro_frame_hdr*)child;
+    return h->resume_fn(child, ret_out);
 }
 LLGO2_RT_DEF _Atomic int32_t  g_idle_p_count = 0;
 LLGO2_RT_DEF _Atomic int32_t  g_spinning_m_count = 0;
@@ -91,12 +357,9 @@ LLGO2_RT_DEF _Atomic int32_t  g_select_spinners = 0;
 LLGO2_RT_DEF llgo2_fast_mutex g_select_mu = { 0 };
 LLGO2_RT_DEF llgo2_fast_mutex g_rq_mu = { 0 };
 
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_OS
 LLGO2_RT_DEF llgo2_fast_mutex g_gc_mu = { 0 };
 LLGO2_RT_DEF llgo2_fast_mutex g_sched_mu = { 0 };
-LLGO2_RT_DEF _Atomic uint32_t g_sched_futex = 0;
-LLGO2_RT_DEF _Atomic int64_t  g_sched_waiters_atomic = 0;
-LLGO2_RT_DEF _Atomic int64_t  g_sched_sleeping = 0;
 #endif
 
 #if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
@@ -118,10 +381,17 @@ LLGO2_RT_DEF llgo2_m_state* __llgo2_cur_m(void) {
 void __llgo2_exitsyscall_slow(void* raw_m) {
     llgo2_m_state* m = (llgo2_m_state*)raw_m;
     if (!m) return;
-    if (atomic_exchange_explicit(&m->detached, 0u, memory_order_acq_rel) != 0) {
+    if (__builtin_expect(atomic_load_explicit(&g_gc_stw_active, memory_order_acquire) != 0u, 0)) {
+        llgo2_gc_wait_stw_done();
+    }
+    uint32_t prev = atomic_fetch_and_explicit(&m->detached, ~(LLGO2_DETACH_SYSMON | LLGO2_DETACH_GC_STW), memory_order_acq_rel);
+    if ((prev & LLGO2_DETACH_SYSMON) != 0u) {
         atomic_fetch_sub_explicit(&g_detached_m_count, 1, memory_order_relaxed);
     }
-#if LLGO2_HAS_STACKFUL
+    if (__builtin_expect(atomic_load_explicit(&g_gc_stw_active, memory_order_seq_cst) != 0u, 0)) {
+        llgo2_gc_wait_stw_done();
+    }
+#if LLGO2_HAS_GMP
     if (atomic_load_explicit(&g_gmp_active, memory_order_acquire) != 0 &&
         atomic_load_explicit(&m->cur_p, memory_order_acquire) == NULL) {
 #ifndef LLGO2_RT_SINGLE_TU
@@ -133,29 +403,44 @@ void __llgo2_exitsyscall_slow(void* raw_m) {
 }
 
 void __llgo2_rt_init(void) {
-    atomic_store_explicit(&__llgo2_preempt_flag, 0, memory_order_relaxed);
-    atomic_store_explicit(&__llgo2_m_states[0].in_c_since, 0u, memory_order_relaxed);
-    atomic_store_explicit(&__llgo2_m_states[0].detached, 0u, memory_order_relaxed);
-    atomic_store_explicit(&__llgo2_m_states[0].cur_coro, 0u, memory_order_relaxed);
-    atomic_store_explicit(&__llgo2_m_states[0].parked_fp, 0u, memory_order_relaxed);
-    atomic_store_explicit(&__llgo2_m_states[0].parked_resume_pc, 0u, memory_order_relaxed);
-    atomic_store_explicit(&__llgo2_m_states[0].wait_reason, LLGO2_WAIT_RUNNING, memory_order_relaxed);
-    atomic_store_explicit(&__llgo2_m_states[0].gc_idle, 0u, memory_order_relaxed);
-    atomic_store_explicit(&__llgo2_m_states[0].busy_depth, 0, memory_order_relaxed);
-    atomic_store_explicit(&__llgo2_m_states[0].in_use, 1u, memory_order_relaxed);
-    __llgo2_m_states[0].gc_stack_hi = llgo2_current_stack_top();
-    __llgo2_m_states[0].is_m0 = 1;
-    atomic_store_explicit(&__llgo2_m_states[0].in_switch, 0u, memory_order_relaxed);
-#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
-    __llgo2_m_states[0].mach_thread = mach_thread_self();
-#elif (defined(__linux__) || defined(__FreeBSD__)) && LLGO2_HAS_PTHREAD
-    __llgo2_m_states[0].pthread_id = pthread_self();
-    atomic_store_explicit(&__llgo2_m_states[0].stw_state, 0u, memory_order_relaxed);
-    __llgo2_m_states[0].stw_sp = 0;
-    __llgo2_m_states[0].stw_nregs = 0;
+#if defined(_WIN32)
+    _setmode(_fileno(stdout), _O_BINARY);
+    _setmode(_fileno(stderr), _O_BINARY);
 #endif
-    __llgo2_tls_m_state = &__llgo2_m_states[0];
-#if LLGO2_HAS_PTHREAD
+    atomic_store_explicit(&__llgo2_preempt_flag, 0, memory_order_relaxed);
+    atomic_store_explicit(&__llgo2_m0_state.in_c_since, 0u, memory_order_relaxed);
+    atomic_store_explicit(&__llgo2_m0_state.detached, 0u, memory_order_relaxed);
+    atomic_store_explicit(&__llgo2_m0_state.cur_coro, 0u, memory_order_relaxed);
+    atomic_store_explicit(&__llgo2_m0_state.parked_fp, 0u, memory_order_relaxed);
+    atomic_store_explicit(&__llgo2_m0_state.parked_resume_pc, 0u, memory_order_relaxed);
+    atomic_store_explicit(&__llgo2_m0_state.wait_reason, LLGO2_WAIT_RUNNING, memory_order_relaxed);
+    atomic_store_explicit(&__llgo2_m0_state.gc_idle, 0u, memory_order_relaxed);
+    atomic_store_explicit(&__llgo2_m0_state.in_use, 1u, memory_order_relaxed);
+    __llgo2_m0_state.tls_state = &__llgo2_tls;
+    __llgo2_m0_state.gc_frame_slot = &__llgo2_tls.gc_frame;
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+    __llgo2_m0_state.eh_catch_slot = (void**)&tls_eh_catch_top;
+#else
+    __llgo2_m0_state.eh_catch_slot = &__llgo2_tls.eh_catch_top;
+#endif
+    __llgo2_m0_state.gc_stack_hi = llgo2_current_stack_top();
+    __llgo2_m0_state.is_m0 = 1;
+#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
+    __llgo2_m0_state.mach_thread = mach_thread_self();
+#elif (defined(__linux__) || defined(__FreeBSD__)) && LLGO2_HAS_PTHREAD
+    __llgo2_m0_state.pthread_id = pthread_self();
+#elif LLGO2_HAS_WINDOWS
+    {
+        HANDLE cur_h = NULL;
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
+                        &cur_h, THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                        FALSE, 0);
+        __llgo2_m0_state.win_thread = cur_h;
+    }
+#endif
+    __llgo2_tls_m_state = &__llgo2_m0_state;
+    __llgo2_tls.cur_m = &__llgo2_m0_state;
+#if LLGO2_HAS_OS
     int64_t def_procs = __llgo2_num_cpu();
     if (def_procs < 1) def_procs = 1;
     if (def_procs > LLGO2_MAX_P) def_procs = LLGO2_MAX_P;
@@ -171,47 +456,27 @@ void __llgo2_rt_init(void) {
         }
     }
 #endif
-#if LLGO2_HAS_STACKFUL
-    for (int32_t i = 0; i < LLGO2_MAX_P; i++) {
-        g_ps[i].id = i;
-        g_ps[i].rng_state = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)(i + 1) * 0xbf58476d1ce4e5b9ULL);
-        atomic_store_explicit(&g_ps[i].status, LLGO2_P_IDLE, memory_order_relaxed);
-        atomic_store_explicit(&g_ps[i].runq_head, 0u, memory_order_relaxed);
-        atomic_store_explicit(&g_ps[i].runq_tail, 0u, memory_order_relaxed);
-        atomic_store_explicit(&g_ps[i].runnext, (llgo2_coro*)NULL, memory_order_relaxed);
-    }
-    atomic_store_explicit(&g_ps[0].status, LLGO2_P_RUNNING, memory_order_relaxed);
-    atomic_store_explicit(&__llgo2_m_states[0].cur_p, &g_ps[0], memory_order_relaxed);
-    __llgo2_m_states[0].old_p = &g_ps[0];
-    atomic_store_explicit(&g_idle_p_count, (int32_t)(g_gomaxprocs - 1), memory_order_relaxed);
-
-    uintptr_t mhi = __llgo2_m_states[0].gc_stack_hi;
-    g_main_coro.stack_hi = mhi;
-    g_main_coro.stack_lo = (mhi > (8u * 1024u * 1024u)) ? (mhi - (8u * 1024u * 1024u)) : 0;
+#if LLGO2_HAS_GMP
+    // g_ps is lazily allocated in llgo2_gmp_init_once() on first concurrency use.
     g_main_coro.is_main = 1;
-    g_main_coro.is_stackful = 1;
     g_main_coro.gid = 1;
     atomic_store_explicit(&g_main_coro.g_state, LLGO2_G_RUNNING, memory_order_relaxed);
     tls_cur_coro = &g_main_coro;
+    __llgo2_tls.cur_coro = &g_main_coro;
 #endif
 }
 
 void __llgo2_rt_exit_main(void) {
     extern void __llgo2_timer_wake(void);
     __llgo2_timer_wake();
-#if LLGO2_HAS_STACKFUL
-    // If main() resumed and completed on a worker M rather than OS thread 0 (M0),
-    // exit cleanly via exit(0) (flushing stdio/atexit) instead of returning into
-    // M0's dyld start frame on a worker pthread.
-    if (__llgo2_tls_m_state != &__llgo2_m_states[0]) {
-        fflush(NULL);
-        exit(0);
-    }
-#endif
 }
 
 int64_t __llgo2_num_cpu(void) {
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_WINDOWS
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return si.dwNumberOfProcessors >= 1 ? (int64_t)si.dwNumberOfProcessors : 1;
+#elif LLGO2_HAS_PTHREAD
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     return n >= 1 ? (int64_t)n : 1;
 #else
@@ -244,21 +509,35 @@ int64_t __llgo2_set_gomaxprocs(int64_t n) {
     int64_t prev = g_gomaxprocs;
     if (n >= 1 && n <= LLGO2_MAX_P) {
         g_gomaxprocs = n;
-#if LLGO2_HAS_STACKFUL
-        int32_t idle = 0;
-        for (int32_t i = 0; i < (int32_t)n; i++) {
-            if (atomic_load_explicit(&g_ps[i].status, memory_order_acquire) == LLGO2_P_IDLE) {
-                idle++;
-            }
-        }
-        atomic_store_explicit(&g_idle_p_count, idle, memory_order_release);
+#if LLGO2_HAS_GMP
+#ifndef LLGO2_RT_SINGLE_TU
+        if (llgo2_gmp_on_set_gomaxprocs)
+#endif
+            llgo2_gmp_on_set_gomaxprocs(prev, n);
 #endif
     }
     return prev;
 }
 
 int64_t __llgo2_time_ns(void) {
-#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_WINDOWS
+    static _Atomic int64_t g_qpf = 0;
+    int64_t freq = atomic_load_explicit(&g_qpf, memory_order_relaxed);
+    if (__builtin_expect(freq == 0, 0)) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        freq = f.QuadPart > 0 ? (int64_t)f.QuadPart : 10000000LL;
+        atomic_store_explicit(&g_qpf, freq, memory_order_relaxed);
+    }
+    LARGE_INTEGER cnt;
+    QueryPerformanceCounter(&cnt);
+    int64_t q = (int64_t)cnt.QuadPart;
+#if defined(__SIZEOF_INT128__)
+    return (int64_t)(((__int128)q * (__int128)1000000000LL) / (__int128)freq);
+#else
+    return (q / freq) * 1000000000LL + ((q % freq) * 1000000000LL) / freq;
+#endif
+#elif defined(__APPLE__) && LLGO2_HAS_PTHREAD
     return (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 #elif LLGO2_HAS_PTHREAD
     struct timespec ts;
@@ -302,4 +581,63 @@ static LLGO2_TLS uint64_t tls_llgo2_rand_state = 0;
 
 uint64_t* __llgo2_tls_rand_state(void) {
     return &tls_llgo2_rand_state;
+}
+
+// Minimal C primitives backing Go-implemented runtime/synctest (rt_synctest.c migrated to Go).
+void* __llgo2_synctest_cur_bubble(void) {
+    return (void*)tls_cur_bubble;
+}
+
+void* __llgo2_synctest_set_bubble(void* bp) {
+    llgo2_synctest_bubble* prev = tls_cur_bubble;
+    tls_cur_bubble = (llgo2_synctest_bubble*)bp;
+    return (void*)prev;
+}
+
+void __llgo2_synctest_active_add(int32_t delta) {
+    atomic_fetch_add_explicit(&g_synctest_active, delta, memory_order_acq_rel);
+}
+
+void __llgo2_fast_lock_u32(uint32_t* mu) {
+    llgo2_fast_lock((llgo2_fast_mutex*)mu);
+}
+
+void __llgo2_fast_unlock_u32(uint32_t* mu) {
+    llgo2_fast_unlock((llgo2_fast_mutex*)mu);
+}
+
+void __llgo2_futex_wait_sys(uint32_t* addr, uint32_t expected) {
+    __llgo2_entersyscall();
+    llgo2_futex_wait((_Atomic uint32_t*)addr, expected);
+    __llgo2_exitsyscall();
+}
+
+void __llgo2_futex_wake_n(uint32_t* addr, int32_t n) {
+    llgo2_futex_wake((_Atomic uint32_t*)addr, n);
+}
+
+int64_t __llgo2_get_auxv(uintptr_t* out, int64_t cap) {
+    if (!out || cap <= 0) return 0;
+#if defined(__linux__) && LLGO2_HAS_PTHREAD
+    int fd = open("/proc/self/auxv", O_RDONLY);
+    if (fd < 0) return 0;
+    size_t max_bytes = (size_t)cap * sizeof(uintptr_t);
+    size_t total = 0;
+    while (total < max_bytes) {
+        ssize_t n = read(fd, (char*)out + total, max_bytes - total);
+        if (n <= 0) break;
+        total += (size_t)n;
+    }
+    close(fd);
+    int64_t words = (int64_t)(total / sizeof(uintptr_t));
+    words &= ~1LL;
+    if (words >= 2 && out[words - 2] == 0 && out[words - 1] == 0) {
+        words -= 2;
+    }
+    return words;
+#else
+    (void)out;
+    (void)cap;
+    return 0;
+#endif
 }

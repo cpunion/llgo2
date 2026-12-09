@@ -76,11 +76,15 @@ func main() {
 	if err := os.WriteFile(goSrc, []byte(computeSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	goBin := filepath.Join(tmpDir, "compute_go")
+	binExt := ""
+	if runtime.GOOS == "windows" {
+		binExt = ".exe"
+	}
+	goBin := filepath.Join(tmpDir, "compute_go"+binExt)
 	if out, err := exec.Command("go", "build", "-ldflags=-s -w", "-o", goBin, goSrc).CombinedOutput(); err != nil {
 		t.Fatalf("go build failed: %v\n%s", err, string(out))
 	}
-	llgoBin := filepath.Join(tmpDir, "compute_llgo2")
+	llgoBin := filepath.Join(tmpDir, "compute_llgo2"+binExt)
 	tComp0 := time.Now()
 	_, err = driver.BuildExecutable(driver.CompileRequest{
 		PkgPath:    "main",
@@ -144,11 +148,11 @@ func main() {
 	if err := os.WriteFile(pingGoSrc, []byte(pingSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	pingGoBin := filepath.Join(tmpDir, "ping_go")
+	pingGoBin := filepath.Join(tmpDir, "ping_go"+binExt)
 	if out, err := exec.Command("go", "build", "-ldflags=-s -w", "-o", pingGoBin, pingGoSrc).CombinedOutput(); err != nil {
 		t.Fatalf("go build ping failed: %v\n%s", err, string(out))
 	}
-	pingLLBin := filepath.Join(tmpDir, "ping_llgo2")
+	pingLLBin := filepath.Join(tmpDir, "ping_llgo2"+binExt)
 	_, err = driver.BuildExecutable(driver.CompileRequest{
 		PkgPath:    "main",
 		GoVersion:  "go1.26",
@@ -204,7 +208,7 @@ func main() {
 	println(t1-t0, t2-t1, s1 == s2)
 }
 `
-	cCallBin := filepath.Join(tmpDir, "ccall_llgo2")
+	cCallBin := filepath.Join(tmpDir, "ccall_llgo2"+binExt)
 	_, err = driver.BuildExecutable(driver.CompileRequest{
 		PkgPath:    "main",
 		GoVersion:  "go1.26",

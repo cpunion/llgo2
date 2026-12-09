@@ -185,7 +185,7 @@ void emit_cmp_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
             uint32_t rtid = wf.values[rid].type;
             int64_t lEmpty = (ltid < ul.types.size() && ul.types[ltid].kind == TypeInterface && ul.types[ltid].fields.empty()) ? 1 : 0;
             int64_t rEmpty = (rtid < ul.types.size() && ul.types[rtid].kind == TypeInterface && ul.types[rtid].fields.empty()) ? 1 : 0;
-            if (lEmpty == 0 && rEmpty == 0 && fctx.opts && fctx.opts->opt_level >= 3) {
+            if (lEmpty == 0 && rEmpty == 0 && fctx.opts && fctx.opts->opt_level == 3) {
                 // Inline nil fast-path for non-empty interfaces (e.g. `err == io.EOF`
                 // when `err == nil`): resolves in 2 insns with zero runtime call.
                 llvm::Value* lvNull = builder.CreateICmpEQ(lv, nullP);

@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -15,10 +16,18 @@ import (
 	"github.com/xgo-dev/llgo2/target"
 )
 
-func compileLLGoFiles(pkgDir string, spec *directive.FilesSpec, targetFP, cacheDir, tmpDir string, enableLTO bool) ([]string, error) {
+func isCXXSourcePath(p string) bool {
+	switch strings.ToLower(filepath.Ext(p)) {
+	case ".cpp", ".cc", ".cxx", ".mm":
+		return true
+	}
+	return false
+}
+
+func compileLLGoFiles(pkgDir string, spec *directive.FilesSpec, targetOS, targetFP, cacheDir, tmpDir string, enableLTO bool) ([]string, bool, error) {
 	extraFlags, err := native.ExpandFlags(spec.CFlags)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if enableLTO {
 		extraFlags = append([]string{"-flto=thin", "-O2"}, extraFlags...)
@@ -28,22 +37,27 @@ func compileLLGoFiles(pkgDir string, spec *directive.FilesSpec, targetFP, cacheD
 		nativeCache = filepath.Join(cacheDir, "native")
 	}
 	objs := make([]string, 0, len(spec.Files))
+	hasCXX := false
 	for _, rel := range spec.Files {
 		srcPath := filepath.Join(pkgDir, filepath.FromSlash(rel))
+		if isCXXSourcePath(srcPath) {
+			hasCXX = true
+		}
 		obj, _, err := native.CompileUnit(native.CompileRequest{
 			WorkDir:    pkgDir,
 			SourcePath: srcPath,
 			Flags:      extraFlags,
+			TargetOS:   targetOS,
 			TargetFP:   targetFP,
 			CacheDir:   nativeCache,
 			TempDir:    tmpDir,
 		})
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		objs = append(objs, obj)
 	}
-	return objs, nil
+	return objs, hasCXX, nil
 }
 
 func collectNativeFiles(dir string) map[string][]byte {
@@ -85,7 +99,73 @@ func linkObjectsForTarget(spec *target.Spec, cacheDir string, objs []string, run
 			}
 		}
 	}
+	if spec != nil && spec.GOOS == "linux" {
+		if lldPath, err := findLLDTool("ld.lld"); err == nil {
+			hasFuseLD := false
+			for _, f := range extraLibs {
+				if strings.HasPrefix(f, "-fuse-ld=") {
+					hasFuseLD = true
+					break
+				}
+			}
+			if !hasFuseLD {
+				extraLibs = append([]string{"-fuse-ld=" + lldPath, "-Wl,-z,pack-relative-relocs", "-Wl,--icf=safe"}, extraLibs...)
+			}
+		}
+		needsLibCXX := false
+		hasLibCXXABI := false
+		for _, f := range extraLibs {
+			if f == "-lc++" || f == "-lc++abi" {
+				needsLibCXX = true
+			}
+			if f == "-lc++abi" {
+				hasLibCXXABI = true
+			}
+		}
+		if needsLibCXX {
+			if st, err := os.Stat("/usr/lib/llvm-22/lib"); err == nil && st.IsDir() {
+				extraLibs = append([]string{"-L/usr/lib/llvm-22/lib", "-Wl,-rpath,/usr/lib/llvm-22/lib"}, extraLibs...)
+			}
+			if !hasLibCXXABI && hasLinuxLibCXXABI() {
+				extraLibs = append(extraLibs, "-lc++abi")
+			}
+		}
+	} else if spec != nil && spec.GOOS == "windows" {
+		needsLibCXX := false
+		hasUnwind := false
+		for _, f := range extraLibs {
+			if f == "-lc++" {
+				needsLibCXX = true
+			} else if f == "-lunwind" {
+				hasUnwind = true
+			}
+		}
+		winLibs := append([]string(nil), extraLibs...)
+		if needsLibCXX && !hasUnwind {
+			winLibs = append(winLibs, "-lunwind")
+		}
+		extraLibs = append(winLibs,
+			"-Wl,--stack,33554432",
+			"-Wl,--icf=safe",
+			"-lws2_32", "-lsynchronization", "-ladvapi32", "-lkernel32", "-luserenv", "-lntdll",
+		)
+	}
 	return linkObjects(objs, runtimeC, extraLibs, outputPath)
+}
+
+func hasLinuxLibCXXABI() bool {
+	for _, p := range []string{
+		"/usr/lib/llvm-22/lib/libc++abi.so",
+		"/usr/lib/llvm-22/lib/libc++abi.a",
+		"/usr/lib/x86_64-linux-gnu/libc++abi.so",
+		"/usr/lib/aarch64-linux-gnu/libc++abi.so",
+		"/usr/lib/libc++abi.so",
+	} {
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func findLLDTool(name string) (string, error) {
@@ -93,6 +173,7 @@ func findLLDTool(name string) (string, error) {
 		"/opt/homebrew/opt/lld@22/bin/" + name,
 		"/opt/homebrew/bin/" + name,
 		"/usr/local/opt/lld@22/bin/" + name,
+		"/usr/lib/llvm-22/bin/" + name,
 	}
 	for _, c := range candidates {
 		if _, err := os.Stat(c); err == nil {
@@ -340,6 +421,20 @@ func linkEmbeddedTarget(spec *target.Spec, objs []string, runtimeObj string, ext
 	if err != nil {
 		return err
 	}
+	var args []string
+	switch {
+	case strings.HasPrefix(spec.Triple, "thumb") || strings.HasPrefix(spec.Triple, "arm"):
+		args = append(args, "-m", "armelf")
+	case strings.HasPrefix(spec.Triple, "riscv32"):
+		args = append(args, "-m", "elf32lriscv")
+	case strings.HasPrefix(spec.Triple, "riscv64"):
+		args = append(args, "-m", "elf64lriscv")
+	case strings.HasPrefix(spec.Triple, "aarch64"):
+		args = append(args, "-m", "aarch64elf")
+	case strings.HasPrefix(spec.Triple, "x86_64"):
+		args = append(args, "-m", "elf_x86_64")
+	}
+	args = append(args, "--gc-sections")
 	hasScript := false
 	for _, f := range extraLibs {
 		if f == "-T" || strings.HasPrefix(f, "-T") {
@@ -347,7 +442,6 @@ func linkEmbeddedTarget(spec *target.Spec, objs []string, runtimeObj string, ext
 			break
 		}
 	}
-	args := []string{"--gc-sections"}
 	var tmpScriptDir string
 	if !hasScript && spec.LinkerScript != "" {
 		if _, serr := os.Stat(spec.LinkerScript); serr == nil {
@@ -483,6 +577,65 @@ func tryDirectDarwinLink(goarch, cacheDir string, objs []string, runtimeObj stri
 	return true, nil
 }
 
+func linkCArchive(objs []string, runtimeObj, outputPath string, exports []string) error {
+	arBin, err := exec.LookPath("ar")
+	if err != nil {
+		if p, perr := findLLDTool("llvm-ar"); perr == nil {
+			arBin = p
+		} else {
+			return fmt.Errorf("driver: ar/llvm-ar not found for -buildmode=c-archive")
+		}
+	}
+	_ = os.Remove(outputPath)
+	args := append([]string{"rcs", outputPath}, objs...)
+	if runtimeObj != "" {
+		args = append(args, runtimeObj)
+	}
+	cmd := exec.Command(arBin, args...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("driver: ar failed: %v\n%s", err, string(out))
+	}
+	if len(exports) > 0 || strings.HasSuffix(outputPath, ".a") {
+		hdrPath := strings.TrimSuffix(outputPath, filepath.Ext(outputPath)) + ".h"
+		var hb strings.Builder
+		hb.WriteString("#ifndef LLGO2_C_ARCHIVE_H\n#define LLGO2_C_ARCHIVE_H\n#include <stdint.h>\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n")
+		for _, sym := range exports {
+			if sym != "" {
+				fmt.Fprintf(&hb, "/* export: %s */\n", sym)
+			}
+		}
+		hb.WriteString("#ifdef __cplusplus\n}\n#endif\n#endif\n")
+		_ = os.WriteFile(hdrPath, []byte(hb.String()), 0o644)
+	}
+	return nil
+}
+
+func linkCShared(spec *target.Spec, objs []string, runtimeObj string, extraLibs []string, outputPath string) error {
+	var args []string
+	if spec != nil && spec.GOOS == "darwin" {
+		args = append(args, "-dynamiclib", "-Wl,-undefined,dynamic_lookup")
+	} else {
+		args = append(args, "-shared")
+	}
+	args = append(args, objs...)
+	if runtimeObj != "" {
+		args = append(args, runtimeObj)
+	}
+	args = append(args, "-lm")
+	for _, f := range extraLibs {
+		// Drop executable stack-size / gc flags incompatible with shared libs on some linkers.
+		if strings.Contains(f, "-stack_size") || f == "-Wl,-dead_strip" {
+			continue
+		}
+		args = append(args, f)
+	}
+	args = append(args, "-o", outputPath)
+	if out, err := execClangLink(args); err != nil {
+		return fmt.Errorf("driver: shared library link failed: %v\n%s", err, string(out))
+	}
+	return nil
+}
+
 func linkObjects(objs []string, runtimeC string, extraLibs []string, outputPath string) error {
 	args := append([]string(nil), objs...)
 	if runtimeC != "" {
@@ -491,11 +644,57 @@ func linkObjects(objs []string, runtimeC string, extraLibs []string, outputPath 
 	args = append(args, "-lm")
 	args = append(args, extraLibs...)
 	args = append(args, "-o", outputPath)
-	cmd := exec.Command("clang", args...)
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := execClangLink(args); err != nil {
 		return fmt.Errorf("driver: link failed: %v\n%s", err, string(out))
 	}
 	return nil
+}
+
+func formatClangRspArg(arg string) string {
+	s := strings.ReplaceAll(arg, `\`, `/`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	return `"` + s + `"`
+}
+
+func formatClangRsp(args []string) string {
+	var b strings.Builder
+	for _, arg := range args {
+		b.WriteString(formatClangRspArg(arg))
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func shouldUseClangRsp(goos string, args []string) bool {
+	if goos == "windows" {
+		return true
+	}
+	total := 0
+	for _, a := range args {
+		total += len(a) + 1
+	}
+	return total > 8192
+}
+
+func execClangLink(args []string) ([]byte, error) {
+	if !shouldUseClangRsp(runtime.GOOS, args) {
+		return exec.Command("clang", args...).CombinedOutput()
+	}
+	rspFile, err := os.CreateTemp("", "llgo2-link-*.rsp")
+	if err != nil {
+		return exec.Command("clang", args...).CombinedOutput()
+	}
+	rspPath := rspFile.Name()
+	defer os.Remove(rspPath)
+	content := formatClangRsp(args)
+	if _, err := rspFile.WriteString(content); err != nil {
+		rspFile.Close()
+		return exec.Command("clang", args...).CombinedOutput()
+	}
+	if err := rspFile.Close(); err != nil {
+		return exec.Command("clang", args...).CombinedOutput()
+	}
+	return exec.Command("clang", "@"+rspPath).CombinedOutput()
 }
 
 

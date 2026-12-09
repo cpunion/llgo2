@@ -155,12 +155,171 @@ func MemProfile(p []MemProfileRecord, inuseZero bool) (n int, ok bool) {
 	}
 	return got, true
 }
-func GoroutineProfile(p []StackRecord) (n int, ok bool)                { return 0, true }
-func ThreadCreateProfile(p []StackRecord) (n int, ok bool)             { return 0, true }
-func BlockProfile(p []BlockProfileRecord) (n int, ok bool)             { return 0, true }
-func MutexProfile(p []BlockProfileRecord) (n int, ok bool)             { return 0, true }
-func SetBlockProfileRate(rate int)                                     {}
-func SetMutexProfileFraction(rate int) int                             { return 0 }
+type rtProfStackRecord struct {
+	Stack []uintptr
+}
+
+type rtProfBlockRecord struct {
+	Count  int64
+	Cycles int64
+	Stack  []uintptr
+}
+
+const rtProfFrames = 16
+
+func fillProfStackSlice(raw []uintptr, depth int64) []uintptr {
+	n := int(depth)
+	if n < 0 {
+		n = 0
+	}
+	if n > len(raw) {
+		n = len(raw)
+	}
+	stk := make([]uintptr, n)
+	copy(stk, raw[:n])
+	return stk
+}
+
+func fillFixedStack32(dst *[32]uintptr, raw []uintptr, depth int64) {
+	*dst = [32]uintptr{}
+	n := int(depth)
+	if n < 0 {
+		n = 0
+	}
+	if n > len(raw) {
+		n = len(raw)
+	}
+	if n > 32 {
+		n = 32
+	}
+	copy(dst[:n], raw[:n])
+}
+
+func readGoroutineProfileData(capN int, wantLabels bool) (int, []uintptr, []int64, []unsafe.Pointer) {
+	total := int(rtPprofGoroutines(nil, nil, nil, 0, rtProfFrames))
+	if total <= 0 {
+		return 0, nil, nil, nil
+	}
+	if capN < total {
+		return total, nil, nil, nil
+	}
+	pcs := make([]uintptr, capN*rtProfFrames)
+	depths := make([]int64, capN)
+	var labels []unsafe.Pointer
+	var lblPtr *unsafe.Pointer
+	if wantLabels {
+		labels = make([]unsafe.Pointer, capN)
+		lblPtr = &labels[0]
+	}
+	got := int(rtPprofGoroutines(&pcs[0], &depths[0], lblPtr, int64(capN), rtProfFrames))
+	return got, pcs, depths, labels
+}
+
+func readThreadCreateProfileData(capN int) (int, []uintptr, []int64) {
+	total := int(rtPprofReadThreadCreate(nil, nil, 0, rtProfFrames))
+	if total <= 0 {
+		return 0, nil, nil
+	}
+	if capN < total {
+		return total, nil, nil
+	}
+	pcs := make([]uintptr, capN*rtProfFrames)
+	depths := make([]int64, capN)
+	got := int(rtPprofReadThreadCreate(&pcs[0], &depths[0], int64(capN), rtProfFrames))
+	return got, pcs, depths
+}
+
+func readBlockOrMutexData(isMutex bool, capN int) (int, []int64, []int64, []uintptr, []int64) {
+	readFn := rtPprofReadBlock
+	if isMutex {
+		readFn = rtPprofReadMutex
+	}
+	total := int(readFn(nil, nil, nil, nil, 0, rtProfFrames))
+	if total <= 0 {
+		return 0, nil, nil, nil, nil
+	}
+	if capN < total {
+		return total, nil, nil, nil, nil
+	}
+	counts := make([]int64, capN)
+	cycles := make([]int64, capN)
+	pcs := make([]uintptr, capN*rtProfFrames)
+	depths := make([]int64, capN)
+	got := int(readFn(&counts[0], &cycles[0], &pcs[0], &depths[0], int64(capN), rtProfFrames))
+	return got, counts, cycles, pcs, depths
+}
+
+func GoroutineProfile(p []StackRecord) (n int, ok bool) {
+	cnt, pcs, depths, _ := readGoroutineProfileData(len(p), false)
+	if cnt == 0 {
+		return 0, true
+	}
+	if len(p) < cnt || pcs == nil {
+		return cnt, false
+	}
+	for i := 0; i < cnt; i++ {
+		off := i * rtProfFrames
+		fillFixedStack32(&p[i].Stack0, pcs[off:off+rtProfFrames], depths[i])
+	}
+	return cnt, true
+}
+
+func ThreadCreateProfile(p []StackRecord) (n int, ok bool) {
+	cnt, pcs, depths := readThreadCreateProfileData(len(p))
+	if cnt == 0 {
+		return 0, true
+	}
+	if len(p) < cnt || pcs == nil {
+		return cnt, false
+	}
+	for i := 0; i < cnt; i++ {
+		off := i * rtProfFrames
+		fillFixedStack32(&p[i].Stack0, pcs[off:off+rtProfFrames], depths[i])
+	}
+	return cnt, true
+}
+
+func BlockProfile(p []BlockProfileRecord) (n int, ok bool) {
+	cnt, counts, cycles, pcs, depths := readBlockOrMutexData(false, len(p))
+	if cnt == 0 {
+		return 0, true
+	}
+	if len(p) < cnt || pcs == nil {
+		return cnt, false
+	}
+	for i := 0; i < cnt; i++ {
+		off := i * rtProfFrames
+		p[i].Count = counts[i]
+		p[i].Cycles = cycles[i]
+		fillFixedStack32(&p[i].Stack0, pcs[off:off+rtProfFrames], depths[i])
+	}
+	return cnt, true
+}
+
+func MutexProfile(p []BlockProfileRecord) (n int, ok bool) {
+	cnt, counts, cycles, pcs, depths := readBlockOrMutexData(true, len(p))
+	if cnt == 0 {
+		return 0, true
+	}
+	if len(p) < cnt || pcs == nil {
+		return cnt, false
+	}
+	for i := 0; i < cnt; i++ {
+		off := i * rtProfFrames
+		p[i].Count = counts[i]
+		p[i].Cycles = cycles[i]
+		fillFixedStack32(&p[i].Stack0, pcs[off:off+rtProfFrames], depths[i])
+	}
+	return cnt, true
+}
+
+func SetBlockProfileRate(rate int) {
+	rtPprofSetBlockRate(int64(rate))
+}
+
+func SetMutexProfileFraction(rate int) int {
+	return int(rtPprofSetMutexFraction(int32(rate)))
+}
 func SetCPUProfileRate(hz int) {
 	rtPprofSetCPURate(int64(hz))
 }
@@ -396,9 +555,9 @@ func pprofGetProfLabel() unsafe.Pointer {
 	return rtPprofGetLabel()
 }
 
-//go:linkname pprofGoroutineProfileWithLabels runtime/pprof.runtime_goroutineProfileWithLabels
-func pprofGoroutineProfileWithLabels(p []byte, labels []unsafe.Pointer) (n int, ok bool) {
-	return 0, true
+//go:linkname pprofGoroutineProfileWithLabelsLegacy runtime/pprof.runtime_goroutineProfileWithLabels
+func pprofGoroutineProfileWithLabelsLegacy(p []rtProfStackRecord, labels []unsafe.Pointer) (n int, ok bool) {
+	return pprofGoroutineProfileWithLabels2(p, labels)
 }
 
 //go:linkname pprofMemProfile runtime.pprof_memProfileInternal
@@ -437,18 +596,66 @@ func pprofMemProfile(p []rtProfMemRecord, inuseZero bool) (n int, ok bool) {
 }
 
 //go:linkname pprofBlockProfile runtime.pprof_blockProfileInternal
-func pprofBlockProfile(p []byte) (n int, ok bool) {
-	return 0, true
+func pprofBlockProfile(p []rtProfBlockRecord) (n int, ok bool) {
+	cnt, counts, cycles, pcs, depths := readBlockOrMutexData(false, len(p))
+	if cnt == 0 {
+		return 0, true
+	}
+	if len(p) < cnt || pcs == nil {
+		return cnt, false
+	}
+	for i := 0; i < cnt; i++ {
+		off := i * rtProfFrames
+		p[i] = rtProfBlockRecord{
+			Count:  counts[i],
+			Cycles: cycles[i],
+			Stack:  fillProfStackSlice(pcs[off:off+rtProfFrames], depths[i]),
+		}
+	}
+	return cnt, true
 }
 
 //go:linkname pprofMutexProfile runtime.pprof_mutexProfileInternal
-func pprofMutexProfile(p []byte) (n int, ok bool) {
-	return 0, true
+func pprofMutexProfile(p []rtProfBlockRecord) (n int, ok bool) {
+	cnt, counts, cycles, pcs, depths := readBlockOrMutexData(true, len(p))
+	if cnt == 0 {
+		return 0, true
+	}
+	if len(p) < cnt || pcs == nil {
+		return cnt, false
+	}
+	for i := 0; i < cnt; i++ {
+		off := i * rtProfFrames
+		p[i] = rtProfBlockRecord{
+			Count:  counts[i],
+			Cycles: cycles[i],
+			Stack:  fillProfStackSlice(pcs[off:off+rtProfFrames], depths[i]),
+		}
+	}
+	return cnt, true
 }
 
 //go:linkname pprofThreadCreateProfile runtime.pprof_threadCreateInternal
-func pprofThreadCreateProfile(p []byte) (n int, ok bool) {
-	return 0, true
+func pprofThreadCreateProfile(p []rtProfStackRecord) (n int, ok bool) {
+	cnt, pcs, depths := readThreadCreateProfileData(len(p))
+	if cnt == 0 {
+		return 0, true
+	}
+	if len(p) < cnt || pcs == nil {
+		return cnt, false
+	}
+	for i := 0; i < cnt; i++ {
+		off := i * rtProfFrames
+		p[i] = rtProfStackRecord{
+			Stack: fillProfStackSlice(pcs[off:off+rtProfFrames], depths[i]),
+		}
+	}
+	return cnt, true
+}
+
+//go:linkname pprofFpunwindExpand runtime.pprof_fpunwindExpand
+func pprofFpunwindExpand(dst, src []uintptr) int {
+	return copy(dst, src)
 }
 
 //go:linkname pprofMakeProfStack runtime.pprof_makeProfStack
@@ -503,12 +710,29 @@ func traceAdvance(stopTrace bool) {
 func traceClockNow() int64 { return rtNanotime() }
 
 //go:linkname pprofGoroutineProfileWithLabels2 runtime.pprof_goroutineProfileWithLabels
-func pprofGoroutineProfileWithLabels2(p []byte, labels []unsafe.Pointer) (n int, ok bool) {
-	return 0, true
+func pprofGoroutineProfileWithLabels2(p []rtProfStackRecord, labels []unsafe.Pointer) (n int, ok bool) {
+	wantLabels := len(labels) > 0
+	cnt, pcs, depths, gotLabels := readGoroutineProfileData(len(p), wantLabels)
+	if cnt == 0 {
+		return 0, true
+	}
+	if len(p) < cnt || pcs == nil {
+		return cnt, false
+	}
+	for i := 0; i < cnt; i++ {
+		off := i * rtProfFrames
+		p[i] = rtProfStackRecord{
+			Stack: fillProfStackSlice(pcs[off:off+rtProfFrames], depths[i]),
+		}
+		if wantLabels && i < len(labels) && i < len(gotLabels) {
+			labels[i] = gotLabels[i]
+		}
+	}
+	return cnt, true
 }
 
 //go:linkname pprofGoroutineLeakProfileWithLabels runtime.pprof_goroutineLeakProfileWithLabels
-func pprofGoroutineLeakProfileWithLabels(p []byte, labels []unsafe.Pointer) (n int, ok bool) {
+func pprofGoroutineLeakProfileWithLabels(p []rtProfStackRecord, labels []unsafe.Pointer) (n int, ok bool) {
 	return 0, true
 }
 
@@ -538,7 +762,13 @@ func pprofMachVMRegion(address, regionSize *uint64, info unsafe.Pointer) int32 {
 //go:linkname pprofProcRegionFilename runtime/pprof.proc_regionfilename
 func pprofProcRegionFilename(pid int, address uint64, buf *byte, buflen int64) int32 { return 0 }
 
-func setCrashFD(fd uintptr) uintptr { return ^uintptr(0) }
+var gCrashFD uintptr = ^uintptr(0)
+
+func setCrashFD(fd uintptr) uintptr {
+	prev := gCrashFD
+	gCrashFD = fd
+	return prev
+}
 
 //go:linkname traceClockUnitsPerSecond runtime/trace.runtime_traceClockUnitsPerSecond
 func traceClockUnitsPerSecond() uint64 { return 1000000000 }

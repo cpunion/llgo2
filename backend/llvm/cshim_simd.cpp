@@ -1047,6 +1047,49 @@ llvm::Value* emit_simd_op(
             return builder.CreateBitCast(res128, retTy ? retTy : vt);
         }
 
+        case SIMDAESEnc: {
+            llvm::Value *x = argVal(0), *y = argVal(1);
+            if (!x || !y || !x->getType()->isVectorTy()) break;
+            auto* vt = llvm::cast<llvm::FixedVectorType>(x->getType());
+            auto* v2i64 = llvm::FixedVectorType::get(i64Ty, 2);
+            if (mod.getTargetTriple().isX86()) {
+                // Promote +aes,+sse2 on the enclosing function so aesenc selects on generic x86-64.
+                if (llfn) {
+                    std::string cur = llfn->hasFnAttribute("target-features")
+                                          ? llfn->getFnAttribute("target-features").getValueAsString().str()
+                                          : std::string();
+                    if (cur.find("+aes") == std::string::npos) {
+                        if (!cur.empty()) cur += ",";
+                        cur += "+aes,+sse2";
+                        llfn->addFnAttr("target-features", cur);
+                    }
+                }
+                llvm::Function* aesFn = llvm::Intrinsic::getOrInsertDeclaration(
+                    &mod, llvm::Intrinsic::x86_aesni_aesenc);
+                uint64_t totalBits = mod.getDataLayout().getTypeSizeInBits(vt);
+                if (totalBits == 128) {
+                    llvm::Value* vx = builder.CreateBitCast(x, v2i64);
+                    llvm::Value* vy = builder.CreateBitCast(y, v2i64);
+                    llvm::Value* res = builder.CreateCall(aesFn, {vx, vy});
+                    return builder.CreateBitCast(res, retTy ? retTy : vt);
+                }
+                unsigned lanes = static_cast<unsigned>(totalBits / 128);
+                auto* vWide = llvm::FixedVectorType::get(i64Ty, lanes * 2);
+                llvm::Value* vx = builder.CreateBitCast(x, vWide);
+                llvm::Value* vy = builder.CreateBitCast(y, vWide);
+                llvm::Value* out = llvm::PoisonValue::get(vWide);
+                for (unsigned l = 0; l < lanes; l++) {
+                    llvm::Value* sx = builder.CreateShuffleVector(vx, vx, {static_cast<int>(l * 2), static_cast<int>(l * 2 + 1)});
+                    llvm::Value* sy = builder.CreateShuffleVector(vy, vy, {static_cast<int>(l * 2), static_cast<int>(l * 2 + 1)});
+                    llvm::Value* sr = builder.CreateCall(aesFn, {sx, sy});
+                    out = builder.CreateInsertElement(out, builder.CreateExtractElement(sr, builder.getInt32(0)), builder.getInt32(l * 2));
+                    out = builder.CreateInsertElement(out, builder.CreateExtractElement(sr, builder.getInt32(1)), builder.getInt32(l * 2 + 1));
+                }
+                return builder.CreateBitCast(out, retTy ? retTy : vt);
+            }
+            return builder.CreateXor(x, builder.CreateBitCast(y, x->getType()));
+        }
+
         case SIMDToArch: {
             llvm::Value* x = argVal(0);
             if (!x) break;

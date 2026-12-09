@@ -2,6 +2,8 @@
 
 package runtime
 
+import "unsafe"
+
 // Func represents a Go function resolved from a program counter via dladdr + pclntab.
 type Func struct {
 	name  string
@@ -48,14 +50,19 @@ func cleanSymbolName(name string) string {
 	}
 	if len(name) > 6 && name[len(name)-6:] == "$thunk" {
 		name = name[:len(name)-6]
+	} else if len(name) > 8 && name[len(name)-8:] == "$rescoro" {
+		name = name[:len(name)-8]
 	} else if len(name) > 7 && name[len(name)-7:] == "$resume" {
 		name = name[:len(name)-7]
+	} else if len(name) > 5 && name[len(name)-5:] == "$coro" {
+		name = name[:len(name)-5]
 	}
 	return name
 }
 
 func isCBottomFrameName(name string) bool {
-	if name == "__llgo2_coro_call_resume" || name == "___llgo2_coro_call_resume" {
+	if name == "__llgo2_coro_call_resume" || name == "___llgo2_coro_call_resume" ||
+		name == "__llgo2_coro_call_resume2" || name == "___llgo2_coro_call_resume2" {
 		return true
 	}
 	if len(name) > 0 && name[0] == '_' {
@@ -63,9 +70,28 @@ func isCBottomFrameName(name string) bool {
 	}
 	switch name {
 	case "worker_exec_coro", "bg_worker_entry",
+		"llgo2_run_coro_chain", "llgo2_m_schedule_loop", "gmp_worker_entry",
+		"llgo2_sjlj_run_coro_step", "llgo2_win_thread_tramp",
 		"sched_worker_loop", "sched_pthread_entry", "pthread_start",
 		"_pthread_start", "thread_start", "main", "start",
 		"runtime.main", "runtime.goexit":
+		return true
+	}
+	return false
+}
+
+func isSchedTrampolineName(name string) bool {
+	switch name {
+	case "__llgo2_coro_call_resume", "___llgo2_coro_call_resume",
+		"__llgo2_coro_call_resume2", "___llgo2_coro_call_resume2",
+		"llgo2_m_schedule_loop", "_llgo2_m_schedule_loop",
+		"llgo2_run_coro_chain", "_llgo2_run_coro_chain",
+		"llgo2_sjlj_run_coro_step", "_llgo2_sjlj_run_coro_step",
+		"llgo2_win_thread_tramp", "_llgo2_win_thread_tramp",
+		"__llgo2_sched_run", "___llgo2_sched_run",
+		"worker_exec_coro", "_worker_exec_coro",
+		"gmp_worker_entry", "_gmp_worker_entry",
+		"bg_worker_entry", "_bg_worker_entry":
 		return true
 	}
 	return false
@@ -81,7 +107,8 @@ func isSpawnWrapperName(name string) bool {
 		(len(name) >= 7 && name[:7] == "_llgo2_") {
 		return true
 	}
-	if len(name) >= 6 && name[len(name)-6:] == "$spawn" {
+	if (len(name) >= 6 && name[len(name)-6:] == "$spawn") ||
+		(len(name) >= 7 && (name[len(name)-7:] == "$gspawn" || name[len(name)-7:] == "$gentry")) {
 		return true
 	}
 	for i := 0; i+4 <= len(name); i++ {
@@ -106,6 +133,8 @@ func waitReasonName(code uintptr) string {
 		return "sleep"
 	case 6:
 		return "runnable"
+	case 7:
+		return "IO wait"
 	default:
 		return "running"
 	}
@@ -193,7 +222,7 @@ func Callers(skip int, pc []uintptr) int {
 	if start < 0 {
 		start = 0
 	}
-	need := start + len(pc)
+	need := start + len(pc) + 16
 	var rawBuf [128]uintptr
 	var raw []uintptr
 	if need <= len(rawBuf) {
@@ -202,11 +231,26 @@ func Callers(skip int, pc []uintptr) int {
 		raw = make([]uintptr, need)
 	}
 	n := int(rtBacktrace(&raw[0], int64(len(raw))))
-	if start >= n {
+	var nbuf [128]byte
+	var ent uintptr
+	kept := 0
+	for i := 0; i < n; i++ {
+		rawPC := raw[i]
+		if rawPC == 0 {
+			continue
+		}
+		nl := rtDladdrName(rawPC-1, &nbuf[0], int64(len(nbuf)), &ent)
+		if nl > 0 && isSchedTrampolineName(unsafe.String(&nbuf[0], int(nl))) {
+			continue
+		}
+		raw[kept] = rawPC
+		kept++
+	}
+	if start >= kept {
 		return 0
 	}
 	copied := 0
-	for i := start; i < n && copied < len(pc); i++ {
+	for i := start; i < kept && copied < len(pc); i++ {
 		pc[copied] = raw[i]
 		copied++
 	}
@@ -324,20 +368,20 @@ func formatPCsWithElision(buf []byte, pos *int, pcs []uintptr) {
 
 func trimGoroutinePCs(pcs []uintptr) []uintptr {
 	n := len(pcs)
-	for n > 0 {
-		rawPC := pcs[n-1]
+	var nbuf [128]byte
+	for i := 0; i < n; i++ {
+		rawPC := pcs[i]
 		if rawPC == 0 {
-			n--
 			continue
 		}
-		var nbuf [128]byte
 		var ent uintptr
 		nl := rtDladdrName(rawPC-1, &nbuf[0], int64(len(nbuf)), &ent)
-		if nl > 0 && isCBottomFrameName(string(nbuf[:nl])) {
-			n--
-			continue
+		if nl > 0 && isCBottomFrameName(unsafe.String(&nbuf[0], int(nl))) {
+			return pcs[:i]
 		}
-		break
+	}
+	for n > 0 && pcs[n-1] == 0 {
+		n--
 	}
 	return pcs[:n]
 }
@@ -354,7 +398,7 @@ func formatCreatorToBuf(buf []byte, pos *int, creatorGID uint64, cpcs [3]uintptr
 		var nbuf [256]byte
 		var ent uintptr
 		nl := rtDladdrName(cpcs[i]-1, &nbuf[0], int64(len(nbuf)), &ent)
-		if nl > 0 && !isSpawnWrapperName(string(nbuf[:nl])) {
+		if nl > 0 && !isSpawnWrapperName(unsafe.String(&nbuf[0], int(nl))) {
 			cpc = cpcs[i]
 			break
 		}
@@ -408,6 +452,78 @@ func formatGoroutineToBuf(buf []byte, pos *int, gid uint64, state string, pcs []
 	formatCreatorToBuf(buf, pos, creatorGID, cpcs)
 }
 
+func hasStrPrefix(s, p string) bool {
+	return len(s) >= len(p) && s[:len(p)] == p
+}
+
+func hasStrSuffix(s, suf string) bool {
+	return len(s) >= len(suf) && s[len(s)-len(suf):] == suf
+}
+
+func showSystemGoroutines() bool {
+	n := rtEnvCount()
+	for i := int64(0); i < n; i++ {
+		var l int64
+		p := rtEnvPtr(i, &l)
+		if p == nil || l <= 12 {
+			continue
+		}
+		s := unsafe.String(p, int(l))
+		if len(s) >= 12 && s[:12] == "GOTRACEBACK=" {
+			v := s[12:]
+			return v == "system" || v == "crash"
+		}
+	}
+	return false
+}
+
+func hasStrDot(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '.' {
+			return true
+		}
+	}
+	return false
+}
+
+func isSystemGoroutine(pcs []uintptr, cpcs [3]uintptr) bool {
+	for _, rawPC := range pcs {
+		if rawPC == 0 {
+			continue
+		}
+		fn := FuncForPC(rawPC - 1)
+		if fn == nil {
+			continue
+		}
+		name := fn.Name()
+		if name == "" || name == "unknown" || hasStrPrefix(name, "__llgo2_") || hasStrSuffix(name, "$gentry") || !hasStrDot(name) {
+			continue
+		}
+		if !hasStrPrefix(name, "runtime.") {
+			return false
+		}
+		if hasStrPrefix(name, "runtime.ensureCleanupWorker.func1") ||
+			hasStrPrefix(name, "runtime.runTimerManager") {
+			return true
+		}
+	}
+	for _, cpc := range cpcs {
+		if cpc == 0 {
+			continue
+		}
+		fn := FuncForPC(cpc - 1)
+		if fn == nil {
+			continue
+		}
+		name := fn.Name()
+		if hasStrPrefix(name, "runtime.ensureCleanupWorker") ||
+			hasStrPrefix(name, "runtime.ensureTimerManager") {
+			return true
+		}
+	}
+	return false
+}
+
 //go:noinline
 func Stack(buf []byte, all bool) int {
 	if len(buf) == 0 {
@@ -430,6 +546,7 @@ func Stack(buf []byte, all bool) int {
 			pos := 0
 			idx := 0
 			first := true
+			showSys := showSystemGoroutines()
 			for idx+7 <= total && pos < len(buf) {
 				gid := uint64(raw[idx+0])
 				state := waitReasonName(raw[idx+1])
@@ -440,12 +557,16 @@ func Stack(buf []byte, all bool) int {
 				if npc < 0 || idx+npc > total {
 					break
 				}
+				gpcs := raw[idx : idx+npc]
+				idx += npc
+				if !first && !showSys && isSystemGoroutine(gpcs, cpcs) {
+					continue
+				}
 				if !first {
 					appendStackStr(buf, &pos, "\n")
 				}
 				first = false
-				formatGoroutineToBuf(buf, &pos, gid, state, raw[idx:idx+npc], cgid, cpcs)
-				idx += npc
+				formatGoroutineToBuf(buf, &pos, gid, state, gpcs, cgid, cpcs)
 			}
 			return pos
 		}

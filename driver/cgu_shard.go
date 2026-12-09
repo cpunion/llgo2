@@ -12,13 +12,26 @@ import (
 // backend/llvm emits with LinkOnceODRLinkage (eligible for LLVM GlobalDCE if
 // unreferenced inside their own compilation unit).
 func isLinkOnceODRSym(name string) bool {
-	return strings.HasSuffix(name, "$iface") ||
-		strings.HasSuffix(name, "$tfn") ||
-		strings.HasSuffix(name, "$cl") ||
-		strings.HasSuffix(name, "$gspawn") ||
-		strings.HasSuffix(name, "$gentry") ||
-		strings.Contains(name, "$bound") ||
-		strings.Contains(name, "[")
+	base := name
+	switch {
+	case strings.HasSuffix(base, "$rescoro"):
+		base = base[:len(base)-8]
+	case strings.HasSuffix(base, "$coro"):
+		base = base[:len(base)-5]
+	case strings.HasSuffix(base, "$resume"):
+		base = base[:len(base)-7]
+	case strings.HasSuffix(base, "$alloc"):
+		base = base[:len(base)-6]
+	case strings.HasSuffix(base, "$spawn"):
+		base = base[:len(base)-6]
+	}
+	return strings.HasSuffix(base, "$iface") ||
+		strings.HasSuffix(base, "$tfn") ||
+		strings.HasSuffix(base, "$cl") ||
+		strings.HasSuffix(base, "$gspawn") ||
+		strings.HasSuffix(base, "$gentry") ||
+		strings.Contains(base, "$bound") ||
+		strings.Contains(base, "[")
 }
 
 // shardBackendUnit partitions a large Low-MIR compilation unit (e.g. reflect,
@@ -121,6 +134,7 @@ func shardBackendUnit(unit *backend.Unit) []*backend.Unit {
 	for i, g := range unit.Globals {
 		g.IsExternal = true
 		g.InitBytes = nil
+		g.InitRelocs = nil
 		extGlobals[i] = g
 	}
 

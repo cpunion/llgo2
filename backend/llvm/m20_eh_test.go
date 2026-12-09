@@ -115,6 +115,9 @@ func main() {
 	defer be.Close()
 
 	bin := filepath.Join(dir, "m20_eh")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
 	_, err = driver.BuildModule(driver.BuildModuleRequest{
 		ModuleDir:  dir,
 		EntryPkg:   ".",
@@ -139,11 +142,13 @@ func main() {
 	}
 
 	// Verify ZERO setjmp/longjmp symbols on native darwin/linux arm64/amd64!
-	if nmBin, err := exec.LookPath("nm"); err == nil {
-		nmOut, _ := exec.Command(nmBin, "-u", bin).CombinedOutput()
-		for _, line := range strings.Split(string(nmOut), "\n") {
-			if strings.Contains(line, "setjmp") || strings.Contains(line, "longjmp") {
-				t.Fatalf("expected ZERO setjmp/longjmp symbols in native DWARF EH binary, found: %s", line)
+	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+		if nmBin, err := exec.LookPath("nm"); err == nil {
+			nmOut, _ := exec.Command(nmBin, "-u", bin).CombinedOutput()
+			for _, line := range strings.Split(string(nmOut), "\n") {
+				if strings.Contains(line, "setjmp") || strings.Contains(line, "longjmp") {
+					t.Fatalf("expected ZERO setjmp/longjmp symbols in native DWARF EH binary, found: %s", line)
+				}
 			}
 		}
 	}

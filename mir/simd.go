@@ -98,46 +98,13 @@ const (
 	SIMDLeadingSignBits       SIMDOp = 72 // VCLS: count leading redundant sign bits
 	SIMDShiftSaturated        SIMDOp = 73 // VSQSHL/VUQSHL: saturating variable shift
 	SIMDMulWidenHi            SIMDOp = 74 // widening multiply of high half
+	SIMDAESEnc                SIMDOp = 75 // AES single encrypt round (AESENC)
 )
 
 // MidwayArchStringSym maps Go 1.27 simd Midway bodyless String() methods onto
 // the concrete 128-bit simd/archsimd String() implementation (identical ABI).
 func MidwayArchStringSym(sym string) string {
-	if !strings.HasPrefix(sym, "simd.") || !strings.HasSuffix(sym, ".String") {
-		return ""
-	}
-	recv := sym[len("simd.") : len(sym)-len(".String")]
-	switch recv {
-	case "Int8s":
-		return "simd/archsimd.Int8x16.String"
-	case "Int16s":
-		return "simd/archsimd.Int16x8.String"
-	case "Int32s":
-		return "simd/archsimd.Int32x4.String"
-	case "Int64s":
-		return "simd/archsimd.Int64x2.String"
-	case "Uint8s":
-		return "simd/archsimd.Uint8x16.String"
-	case "Uint16s":
-		return "simd/archsimd.Uint16x8.String"
-	case "Uint32s":
-		return "simd/archsimd.Uint32x4.String"
-	case "Uint64s":
-		return "simd/archsimd.Uint64x2.String"
-	case "Float32s":
-		return "simd/archsimd.Float32x4.String"
-	case "Float64s":
-		return "simd/archsimd.Float64x2.String"
-	case "Mask8s":
-		return "simd/archsimd.Mask8x16.String"
-	case "Mask16s":
-		return "simd/archsimd.Mask16x8.String"
-	case "Mask32s":
-		return "simd/archsimd.Mask32x4.String"
-	case "Mask64s":
-		return "simd/archsimd.Mask64x2.String"
-	}
-	return ""
+	return hir.MidwayArchStringSym(sym)
 }
 
 // MatchSIMDCall maps Go 1.27 `simd/archsimd` and `simd` (Midway) function and
@@ -318,12 +285,12 @@ func MatchSIMDCall(sym string, pkg *hir.Package, retTid hir.TypeID) (SIMDOp, int
 	case "bitSelect", "BitSelect":
 		// Go 1.27 archsimd ARM64 bitSelect / WASM BitSelect(x, y, mask): (x & mask) | (y &^ mask)
 		return SIMDIfElse, 2, true
-	case "bitSelectNot":
-		// Go 1.27 archsimd ARM64 bitSelectNot(x, y, mask): (y & mask) | (x &^ mask)
+	case "bitSelectNot", "blend":
+		// Go 1.27 archsimd ARM64 bitSelectNot / AMD64 blend(y, x, mask): (x & mask) | (y &^ mask)
 		return SIMDIfElse, 3, true
 	case "asMask":
 		return SIMDBitcast, 0, true
-	case "broadcast1To2", "broadcast1To4", "broadcast1To8", "broadcast1To16":
+	case "broadcast1To2", "broadcast1To4", "broadcast1To8", "broadcast1To16", "broadcast1To32", "broadcast1To64":
 		return SIMDBroadcast, 1, true
 	case "IfElse":
 		return SIMDIfElse, 0, true
@@ -377,6 +344,8 @@ func MatchSIMDCall(sym string, pkg *hir.Package, retTid hir.TypeID) (SIMDOp, int
 		return SIMDCarrylessMul, 2, true
 	case "CarrylessMultiplyOddEven":
 		return SIMDCarrylessMul, 3, true
+	case "AESEncryptOneRound":
+		return SIMDAESEnc, 0, true
 	}
 
 	// Prefix-family operations (BitsTo*, ReshapeTo*, As*, ConvertTo*, ExtendLo*, TruncTo*, SaturateTo*, ToInt*).

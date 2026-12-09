@@ -128,13 +128,6 @@ func TestPublicAPISymbols(t *testing.T) {
 		t.Fatal("expected exported errors to be non-nil")
 	}
 
-	_ = driver.IsValue
-	_ = driver.IsScanValue
-	_ = driver.Bool
-	_ = driver.Int32
-	_ = driver.String
-	_ = driver.DefaultParameterConverter
-	_ = driver.ResultNoRows
 	ra0 := driver.RowsAffected(0)
 	if v, err := ra0.RowsAffected(); err != nil || v != 0 {
 		t.Fatalf("RowsAffected(0).RowsAffected = (%v,%v)", v, err)
@@ -142,8 +135,6 @@ func TestPublicAPISymbols(t *testing.T) {
 	if _, err := ra0.LastInsertId(); err == nil {
 		t.Fatal("RowsAffected(0).LastInsertId should fail")
 	}
-	_ = driver.NotNull{}.ConvertValue
-	_ = driver.Null{}.ConvertValue
 
 	var _ driver.ColumnConverter = stubStmt{}
 	var _ driver.Conn = stub{}

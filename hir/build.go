@@ -135,8 +135,9 @@ func BuildWithDepsAndAST(cp *frontend.CheckedPackage, deps map[string]*Package, 
 					gid := b.registerGlobal(v)
 					if i < len(rhsList) {
 						initExpr := rhsList[i]
-						if raw, ok := b.tryEvalConstGlobal(v.Type(), initExpr); ok {
+						if raw, relocs, ok := b.tryEvalConstGlobal(v.Type(), initExpr); ok {
 							b.pkg.Globals[gid].InitBytes = raw
+							b.pkg.Globals[gid].InitRelocs = relocs
 						} else {
 							varInitStmts = append(varInitStmts, varInitItem{v: v, gid: gid, expr: initExpr})
 						}
@@ -186,6 +187,9 @@ func BuildWithDepsAndAST(cp *frontend.CheckedPackage, deps map[string]*Package, 
 				continue
 			}
 			fid := b.funcMap[fn]
+			if (b.pkg.Funcs[fid].Flags & FlagHasBody) == 0 {
+				continue
+			}
 			b.buildFuncBody(fid, fn, fd)
 		}
 	}
@@ -274,6 +278,13 @@ func (b *builder) registerGlobal(v *types2.Var) GlobalID {
 		loc = vm.Locality
 		if vm.Link != nil && vm.Link.Symbol != "" {
 			sym = vm.Link.Symbol
+			if vm.Link.Namespace == directive.LinkPy && !strings.HasPrefix(sym, "__llgo_py.") {
+				if b.pkg.PkgKind == directive.PkgPyModule && b.pkg.PkgArg != "" && !strings.Contains(sym, ".") {
+					sym = "__llgo_py." + b.pkg.PkgArg + "." + sym
+				} else {
+					sym = "__llgo_py." + sym
+				}
+			}
 		}
 	}
 	b.pkg.Globals = append(b.pkg.Globals, GlobalDesc{
@@ -296,7 +307,7 @@ func (b *builder) tryCreateConstSliceBacking(sl *types2.Slice, cl *syntax.Compos
 		return 0, 0, 0, false
 	}
 	elemLayout := b.cp.Layout.Layout(sl.Elem())
-	if elemLayout == nil || elemLayout.Size <= 0 || elemLayout.HasPointers {
+	if elemLayout == nil || elemLayout.Size <= 0 {
 		return 0, 0, 0, false
 	}
 	// First determine total slice length (handling keyed indices if any).
@@ -323,7 +334,7 @@ func (b *builder) tryCreateConstSliceBacking(sl *types2.Slice, cl *syntax.Compos
 		return 0, 0, 0, false
 	}
 	arrT := types2.NewArray(sl.Elem(), maxLen)
-	raw, ok := b.tryEvalConstGlobal(arrT, cl)
+	raw, relocs, ok := b.tryEvalConstGlobal(arrT, cl)
 	if !ok {
 		return 0, 0, 0, false
 	}
@@ -333,43 +344,102 @@ func (b *builder) tryCreateConstSliceBacking(sl *types2.Slice, cl *syntax.Compos
 	symID := b.pkg.Intern(sym)
 	gid := GlobalID(len(b.pkg.Globals))
 	b.pkg.Globals = append(b.pkg.Globals, GlobalDesc{
-		ID:        gid,
-		Name:      symID,
-		Sym:       symID,
-		Type:      arrTid,
-		InitBytes: raw,
+		ID:         gid,
+		Name:       symID,
+		Sym:        symID,
+		Type:       arrTid,
+		InitBytes:  raw,
+		InitRelocs: relocs,
 	})
 	return symID, arrTid, maxLen, true
 }
 
-func (b *builder) tryEvalConstGlobal(t types2.Type, expr syntax.Expr) ([]byte, bool) {
+func (b *builder) tryEvalConstGlobal(t types2.Type, expr syntax.Expr) ([]byte, []GlobalReloc, bool) {
 	if t == nil || expr == nil || b.cp == nil || b.cp.Layout == nil {
-		return nil, false
+		return nil, nil, false
 	}
 	tl := b.cp.Layout.Layout(t)
-	if tl == nil || tl.Size <= 0 || tl.HasPointers || tl.Size > 1<<20 {
-		return nil, false
+	if tl == nil || tl.Size <= 0 || tl.Size > 1<<20 {
+		return nil, nil, false
 	}
 	buf := make([]byte, tl.Size)
-	if !b.packConstInto(buf, 0, t, expr) {
-		return nil, false
+	var relocs []GlobalReloc
+	origGlobals := len(b.pkg.Globals)
+	if !b.packConstInto(buf, 0, t, expr, &relocs) {
+		b.pkg.Globals = b.pkg.Globals[:origGlobals]
+		return nil, nil, false
 	}
-	return buf, true
+	return buf, relocs, true
 }
 
-func (b *builder) packConstInto(buf []byte, off int64, t types2.Type, expr syntax.Expr) bool {
+func packConstWord(buf []byte, off int64, val uint64, wordSize int) {
+	if wordSize == 4 {
+		binary.LittleEndian.PutUint32(buf[off:], uint32(val))
+		return
+	}
+	binary.LittleEndian.PutUint64(buf[off:], val)
+}
+
+func (b *builder) packConstInto(buf []byte, off int64, t types2.Type, expr syntax.Expr, relocs *[]GlobalReloc) bool {
 	if expr == nil {
 		return true
 	}
+	for {
+		p, ok := expr.(*syntax.ParenExpr)
+		if !ok {
+			break
+		}
+		expr = p.X
+	}
 	t = types2.Unalias(t)
 	u := t.Underlying()
+	ws := int(b.cp.Target.GoWordSize)
 	switch ut := u.(type) {
 	case *types2.Basic:
 		tv, ok := b.cp.Info.Types[expr]
 		if !ok || tv.Value == nil {
 			return false
 		}
-		return packConstScalar(buf, off, ut.Kind(), tv.Value, int(b.cp.Target.GoWordSize))
+		if ut.Kind() == types2.String {
+			if tv.Value.Kind() != constant.String {
+				return false
+			}
+			s := constant.StringVal(tv.Value)
+			if off+int64(ws)*2 > int64(len(buf)) {
+				return false
+			}
+			if len(s) > 0 {
+				*relocs = append(*relocs, GlobalReloc{
+					Offset:    uint32(off),
+					TargetStr: b.pkg.Intern(s),
+				})
+				packConstWord(buf, off+int64(ws), uint64(len(s)), ws)
+			}
+			return true
+		}
+		return packConstScalar(buf, off, ut.Kind(), tv.Value, ws)
+	case *types2.Slice:
+		if off+int64(ws)*3 > int64(len(buf)) {
+			return false
+		}
+		if tv, ok := b.cp.Info.Types[expr]; ok && tv.IsNil() {
+			return true
+		}
+		cl, ok := expr.(*syntax.CompositeLit)
+		if !ok || len(cl.ElemList) == 0 {
+			return false
+		}
+		symID, _, maxLen, ok := b.tryCreateConstSliceBacking(ut, cl)
+		if !ok || maxLen <= 0 {
+			return false
+		}
+		*relocs = append(*relocs, GlobalReloc{
+			Offset:    uint32(off),
+			TargetSym: symID,
+		})
+		packConstWord(buf, off+int64(ws), uint64(maxLen), ws)
+		packConstWord(buf, off+int64(ws)*2, uint64(maxLen), ws)
+		return true
 	case *types2.Array:
 		cl, ok := expr.(*syntax.CompositeLit)
 		if !ok {
@@ -398,7 +468,7 @@ func (b *builder) packConstInto(buf []byte, off int64, t types2.Type, expr synta
 			if idx < 0 || idx >= ut.Len() {
 				return false
 			}
-			if !b.packConstInto(buf, off+idx*elemStride, ut.Elem(), valExpr) {
+			if !b.packConstInto(buf, off+idx*elemStride, ut.Elem(), valExpr, relocs) {
 				return false
 			}
 			idx++
@@ -433,11 +503,58 @@ func (b *builder) packConstInto(buf []byte, off int64, t types2.Type, expr synta
 			if ut.Field(fi).Name() == "_" {
 				continue
 			}
-			if !b.packConstInto(buf, off+stLayout.Offsets[fi], ut.Field(fi).Type(), valExpr) {
+			if !b.packConstInto(buf, off+stLayout.Offsets[fi], ut.Field(fi).Type(), valExpr, relocs) {
 				return false
 			}
 		}
 		return true
+	case *types2.Pointer:
+		if off+int64(ws) > int64(len(buf)) {
+			return false
+		}
+		if tv, ok := b.cp.Info.Types[expr]; ok && tv.IsNil() {
+			return true
+		}
+		if op, ok := expr.(*syntax.Operation); ok && op.Op == syntax.And && op.Y == nil {
+			inner := op.X
+			for {
+				p, ok := inner.(*syntax.ParenExpr)
+				if !ok {
+					break
+				}
+				inner = p.X
+			}
+			if cl, ok := inner.(*syntax.CompositeLit); ok {
+				raw, elemRelocs, ok := b.tryEvalConstGlobal(ut.Elem(), cl)
+				if !ok {
+					return false
+				}
+				b.anonSeq++
+				sym := fmt.Sprintf("%s.$cptr.%d", b.pkg.Path, b.anonSeq)
+				elemTid := b.internType(ut.Elem())
+				symID := b.pkg.Intern(sym)
+				gid := GlobalID(len(b.pkg.Globals))
+				b.pkg.Globals = append(b.pkg.Globals, GlobalDesc{
+					ID:         gid,
+					Name:       symID,
+					Sym:        symID,
+					Type:       elemTid,
+					InitBytes:  raw,
+					InitRelocs: elemRelocs,
+				})
+				*relocs = append(*relocs, GlobalReloc{
+					Offset:    uint32(off),
+					TargetSym: symID,
+				})
+				return true
+			}
+		}
+		return false
+	case *types2.Map, *types2.Chan, *types2.Signature, *types2.Interface:
+		if tv, ok := b.cp.Info.Types[expr]; ok && tv.IsNil() {
+			return true
+		}
+		return false
 	default:
 		return false
 	}
@@ -529,26 +646,92 @@ func packConstScalar(buf []byte, off int64, kind types2.BasicKind, val constant.
 	}
 }
 
+func hirRecvMatches(dp *Package, paramTid TypeID, recvT types2.Type) bool {
+	if dp == nil || recvT == nil || int(paramTid) >= len(dp.Types) {
+		return false
+	}
+	td := dp.Types[paramTid]
+	rt := types2.Unalias(recvT)
+	if ptr, isPtr := rt.(*types2.Pointer); isPtr {
+		if td.Kind != TypePointer || int(td.Elem) >= len(dp.Types) {
+			return false
+		}
+		td = dp.Types[td.Elem]
+		rt = types2.Unalias(ptr.Elem())
+	} else if td.Kind == TypePointer {
+		return false
+	}
+	if named, ok := rt.(*types2.Named); ok && named.Obj() != nil {
+		wantSym := dp.Str(td.Name)
+		short := named.Obj().Name()
+		if named.Obj().Pkg() != nil && named.Obj().Pkg().Path() != "" {
+			full := named.Obj().Pkg().Path() + "." + short
+			if wantSym == full || strings.HasPrefix(wantSym, full+"[") {
+				return true
+			}
+		}
+		return wantSym == short || strings.HasSuffix(wantSym, "."+short)
+	}
+	return false
+}
+
+func (b *builder) lookupDepFunc(fn *types2.Func) (*Package, *FuncSummary) {
+	if fn == nil || fn.Pkg() == nil || b.deps == nil {
+		return nil, nil
+	}
+	dp := b.deps[fn.Pkg().Path()]
+	if dp == nil {
+		return nil, nil
+	}
+	sym := FuncSymbol(fn)
+	sig, _ := fn.Type().(*types2.Signature)
+	isMethod := sig != nil && sig.Recv() != nil
+	wantParams := 0
+	if sig != nil {
+		wantParams = sig.Params().Len()
+		if isMethod {
+			wantParams++
+		}
+	}
+	for i := range dp.Funcs {
+		fs := &dp.Funcs[i]
+		if dp.Str(fs.Sym) == sym {
+			return dp, fs
+		}
+	}
+	for i := range dp.Funcs {
+		fs := &dp.Funcs[i]
+		if fs.LinkSymbol == 0 && fs.LinkNamespace == 0 && fs.BuiltinOp == 0 {
+			continue
+		}
+		if ((fs.Flags & FlagIsMethod) != 0) != isMethod {
+			continue
+		}
+		if dp.Str(fs.Name) != fn.Name() || len(fs.ParamTypes) != wantParams {
+			continue
+		}
+		if !isMethod {
+			return dp, fs
+		}
+		if len(fs.ParamTypes) > 0 && hirRecvMatches(dp, fs.ParamTypes[0], sig.Recv().Type()) {
+			return dp, fs
+		}
+	}
+	return dp, nil
+}
+
 func (b *builder) recordExternalFunc(fn *types2.Func) StrID {
 	sym := FuncSymbol(fn)
 	var linkNS directive.LinkNamespace
+	var builtinOp directive.BuiltinOp
 	var flags SummaryFlags
-	if fn.Pkg() != nil && b.deps != nil {
-		if dp, ok := b.deps[fn.Pkg().Path()]; ok && dp != nil {
-			sig, _ := fn.Type().(*types2.Signature)
-			isMethod := sig != nil && sig.Recv() != nil
-			for i := range dp.Funcs {
-				fs := &dp.Funcs[i]
-				if dp.Str(fs.Sym) == sym || (!isMethod && dp.Str(fs.Name) == fn.Name() && (fs.LinkSymbol != 0 || fs.LinkNamespace != 0)) {
-					if fs.Sym != 0 {
-						sym = dp.Str(fs.Sym)
-					}
-					linkNS = fs.LinkNamespace
-					flags = fs.Flags
-					break
-				}
-			}
+	if dp, fs := b.lookupDepFunc(fn); dp != nil && fs != nil {
+		if fs.Sym != 0 {
+			sym = dp.Str(fs.Sym)
 		}
+		linkNS = fs.LinkNamespace
+		builtinOp = fs.BuiltinOp
+		flags = fs.Flags
 	}
 	symID := b.pkg.Intern(sym)
 	if b.extMap[sym] {
@@ -572,6 +755,7 @@ func (b *builder) recordExternalFunc(fn *types2.Func) StrID {
 		ParamTypes:    pTypes,
 		ResultTypes:   rTypes,
 		LinkNamespace: linkNS,
+		BuiltinOp:     builtinOp,
 		Flags:         flags,
 	})
 	return symID
@@ -579,6 +763,19 @@ func (b *builder) recordExternalFunc(fn *types2.Func) StrID {
 
 func (b *builder) recordExternalGlobal(v *types2.Var) StrID {
 	sym := GlobalSymbol(v)
+	if v != nil && v.Pkg() != nil && b.deps != nil {
+		if dp, ok := b.deps[v.Pkg().Path()]; ok && dp != nil {
+			for i := range dp.Globals {
+				g := &dp.Globals[i]
+				if g.Name != 0 && dp.Str(g.Name) == v.Name() {
+					if g.Sym != 0 {
+						sym = dp.Str(g.Sym)
+					}
+					break
+				}
+			}
+		}
+	}
 	symID := b.pkg.Intern(sym)
 	if b.extMap[sym] {
 		return symID
@@ -1021,6 +1218,14 @@ func (b *builder) internType(t types2.Type) TypeID {
 	case *types2.Chan:
 		td.Kind = TypeChan
 		td.Elem = b.internType(u.Elem())
+		switch u.Dir() {
+		case types2.RecvOnly:
+			td.Len = 1 // abi.RecvDir
+		case types2.SendOnly:
+			td.Len = 2 // abi.SendDir
+		default:
+			td.Len = 3 // abi.BothDir
+		}
 	case *types2.Tuple:
 		td.Kind = TypeTuple
 		td.Fields = make([]FieldDesc, u.Len())
@@ -1139,6 +1344,9 @@ func (b *builder) registerFunc(fn *types2.Func, fd *syntax.FuncDecl) FuncID {
 	}
 
 	var flags SummaryFlags
+	if sig != nil && sig.Recv() != nil {
+		flags |= FlagIsMethod
+	}
 	if fd.Body != nil {
 		flags |= FlagHasBody | FlagExportableBody
 	}
@@ -1186,16 +1394,30 @@ func (b *builder) registerFunc(fn *types2.Func, fd *syntax.FuncDecl) FuncID {
 			targetSym := fm.Link.Symbol
 			if linkNS == directive.LinkGo && (b.pkg.Name == "main" || b.pkg.Name == "llgo2undertest") && b.pkg.Path != "main" && strings.HasPrefix(targetSym, "main.") {
 				targetSym = b.pkg.Path + targetSym[len("main"):]
+			} else if linkNS == directive.LinkPy && targetSym != "" {
+				if !strings.HasPrefix(targetSym, "__llgo_py.") {
+					if b.pkg.PkgKind == directive.PkgPyModule && b.pkg.PkgArg != "" && !strings.Contains(targetSym, ".") {
+						targetSym = "__llgo_py." + b.pkg.PkgArg + "." + targetSym
+					} else {
+						targetSym = "__llgo_py." + targetSym
+					}
+				}
 			}
 			linkSym = b.pkg.Intern(targetSym)
 			if targetSym != "" {
 				sym = targetSym
 			}
-			if linkNS == directive.LinkC && sig != nil && sig.Variadic() {
-				flags |= FlagVariadicC
-			}
 		}
 		builtinOp = fm.BuiltinOp
+		if linkNS == directive.LinkC || linkNS == directive.LinkStdcall || linkNS == directive.LinkPy ||
+			linkNS == directive.LinkWasmImport || linkNS == directive.LinkLLVM || builtinOp != directive.BuiltinNone {
+			flags &^= FlagHasBody | FlagExportableBody
+		}
+		if sig != nil && sig.Variadic() &&
+			(linkNS == directive.LinkC || linkNS == directive.LinkPy ||
+				builtinOp == directive.BuiltinPyList || builtinOp == directive.BuiltinPyTuple || builtinOp == directive.BuiltinString) {
+			flags |= FlagVariadicC
+		}
 	}
 
 	var fnLine uint32

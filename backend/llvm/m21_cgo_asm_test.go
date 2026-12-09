@@ -145,6 +145,22 @@ func disassembleFunc(t *testing.T, binPath, symSubstr string) (string, []string)
 			continue
 		}
 		if inFunc && trim != "" {
+			if runtime.GOOS != "darwin" {
+				// objdump -d emits hex-only continuation lines for multi-byte x86-64
+				// padding (no mnemonic column) and trailing alignment padding (nop/int3).
+				parts := strings.Split(line, "\t")
+				if len(parts) < 3 {
+					continue
+				}
+				mnem := strings.Fields(strings.TrimSpace(parts[2]))
+				if len(mnem) == 0 {
+					continue
+				}
+				op := mnem[0]
+				if op == "int3" || op == "nop" || op == "nopl" || op == "nopw" {
+					continue
+				}
+			}
 			insns = append(insns, trim)
 		}
 	}
@@ -476,7 +492,7 @@ func wrapCgoNoEscape(v int32) int32 {
 		ModuleDir:  pkgDir,
 		EntryPkg:   ".",
 		OutputPath: binPath,
-		CacheDir:   filepath.Join(tmp, "cache"),
+		CacheDir:   sharedTestCacheDir(t),
 		Target:     spec,
 		Backend:    capBe,
 		GOROOT:     runtime.GOROOT(),
@@ -641,7 +657,7 @@ func main() {
 		ModuleDir:  pkgDir,
 		EntryPkg:   ".",
 		OutputPath: binPath,
-		CacheDir:   filepath.Join(tmp, "cache"),
+		CacheDir:   sharedTestCacheDir(t),
 		Target:     spec,
 		Backend:    be,
 		GOROOT:     runtime.GOROOT(),

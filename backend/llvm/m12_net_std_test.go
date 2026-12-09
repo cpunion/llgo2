@@ -80,7 +80,7 @@ func TestM12NetHTTPAndStdlibVsGo(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer be.Close()
-	sharedCache := filepath.Join(t.TempDir(), "cache")
+	sharedCache := sharedTestCacheDir(t)
 
 	t.Run("NetTCP_Context_Timer_SyncPool", func(t *testing.T) {
 		src := `package main

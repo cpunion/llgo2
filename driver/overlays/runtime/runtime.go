@@ -222,6 +222,8 @@ var divideError = error(errorString("integer divide by zero"))
 //go:linkname goPanicDiv0 __llgo2_go_panic_div0
 func goPanicDiv0() { panic(divideError) }
 
+func gopanic(e any) { panic(e) }
+
 //go:linkname goPanicRuntimeError __llgo2_go_panic_error
 func goPanicRuntimeError(ptr *byte, n int64) {
 	if ptr == nil || n <= 0 {
@@ -233,6 +235,28 @@ func goPanicRuntimeError(ptr *byte, n int64) {
 		s = s[len(pfx):]
 	}
 	panic(errorString(s))
+}
+
+type TypeAssertionError struct {
+	msg string
+}
+
+func (*TypeAssertionError) RuntimeError() {}
+
+func (e *TypeAssertionError) Error() string {
+	if e == nil || e.msg == "" {
+		return "interface conversion: interface is nil, not interface"
+	}
+	return e.msg
+}
+
+//go:linkname goPanicTypeAssertionError __llgo2_go_panic_type_assert
+func goPanicTypeAssertionError(ptr *byte, n int64) {
+	var s string
+	if ptr != nil && n > 0 {
+		s = string(unsafe.Slice(ptr, int(n)))
+	}
+	panic(&TypeAssertionError{msg: s})
 }
 
 var staticUint64s [256]uint64
@@ -249,6 +273,8 @@ func runtimeGetStaticuint64s() *[256]uint64 { return &staticUint64s }
 
 //go:linkname runtimeReflectcall runtime.reflectcall
 func runtimeReflectcall(stackArgsType, fn, stackArgs unsafe.Pointer, stackArgsSize, stackRetOffset, frameSize uint32, regArgs unsafe.Pointer) {
+	rtCoroNoSuspendEnter()
+	defer rtCoroNoSuspendExit()
 	rtReflectcall(stackArgsType, fn, stackArgs, stackArgsSize, stackRetOffset, frameSize, regArgs)
 }
 
@@ -275,7 +301,14 @@ func runtimeNanotime() int64 {
 
 //go:linkname runtimeGetAuxv runtime.getAuxv
 func runtimeGetAuxv() []uintptr {
-	return nil
+	var buf [128]uintptr
+	n := rtGetAuxv(&buf[0], int64(len(buf)))
+	if n <= 0 {
+		return nil
+	}
+	out := make([]uintptr, n)
+	copy(out, buf[:n])
+	return out
 }
 
 //go:linkname runtimeMemmove runtime.memmove
@@ -315,4 +348,48 @@ func runtimeMemclrNoHeapPointers(ptr unsafe.Pointer, n uintptr) {
 		return
 	}
 	rtMemclr(ptr, int64(n))
+}
+
+// Pinner is a set of Go objects each pinned to a fixed location in memory.
+// Because llgo2's GC is non-moving, retaining references until Unpin is sufficient
+// to keep pinned objects alive at their exact addresses.
+type Pinner struct {
+	pinner *pinnerState
+}
+
+type pinnerState struct {
+	refs     []unsafe.Pointer
+	refStore [4]unsafe.Pointer
+}
+
+func (p *Pinner) Pin(pointer any) {
+	if pointer == nil {
+		return
+	}
+	ef := *(*[2]unsafe.Pointer)(unsafe.Pointer(&pointer))
+	typ := (*abi.Type)(ef[0])
+	if typ == nil {
+		return
+	}
+	k := typ.Kind()
+	if k != abi.Pointer && k != abi.UnsafePointer && k != abi.Func {
+		panic(errorString("runtime.Pinner: argument is not a pointer"))
+	}
+	if ef[1] == nil {
+		return
+	}
+	if p.pinner == nil {
+		ps := new(pinnerState)
+		ps.refs = ps.refStore[:0]
+		p.pinner = ps
+	}
+	p.pinner.refs = append(p.pinner.refs, ef[1])
+}
+
+func (p *Pinner) Unpin() {
+	if p == nil || p.pinner == nil {
+		return
+	}
+	clear(p.pinner.refs)
+	p.pinner.refs = p.pinner.refStore[:0]
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/xgo-dev/llgo2/driver/builddag"
 	"github.com/xgo-dev/llgo2/driver/exportcache"
 	"github.com/xgo-dev/llgo2/driver/firmware"
+	"github.com/xgo-dev/llgo2/driver/native"
 	"github.com/xgo-dev/llgo2/driver/reach"
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/hir"
@@ -51,20 +52,25 @@ type CompileRequest struct {
 // GOROOT standard library reuse, source overlays, LLGoFiles native compilation,
 // and persistent ActionID incremental caching.
 type BuildModuleRequest struct {
-	ModuleDir  string
-	EntryPkg   string   // e.g. "." or "./cmd/app"
-	EntryFiles []string // Optional explicit .go files (e.g. `llgo2 build a.go b.go`)
-	GOROOT     string
-	Target     *target.Spec
-	Backend    backend.Backend
-	Opts       backend.Options
-	CacheDir   string
-	Overlay    map[string]string
-	ExtraPkgs  map[string]*PackageFiles // Optional in-memory package overrides (used by TestModule)
+	ModuleDir       string
+	EntryPkg        string   // e.g. "." or "./cmd/app"
+	EntryFiles      []string // Optional explicit .go files (e.g. `llgo2 build a.go b.go`)
+	GOROOT          string
+	Target          *target.Spec
+	Backend         backend.Backend
+	Opts            backend.Options
+	CacheDir        string
+	Overlay         map[string]string
+	ExtraPkgs       map[string]*PackageFiles // Optional in-memory package overrides (used by TestModule)
 	RuntimeC        string
 	OutputPath      string
-	CompileOnly     bool // Compile all packages to object files without linking
-	forceRuntime    bool // Internal retry flag when HIR needs GOROOT runtime builtins
+	CompileOnly     bool   // Compile all packages to object files without linking
+	ModFile         string // Optional explicit go.mod path (-modfile)
+	ModMode         string // Optional -mod mode ("readonly", "vendor", "mod")
+	BuildMode       string // "", "default", "exe", "c-archive", "c-shared"
+	ForceRebuild    bool   // -a: bypass build cache lookups
+	VerbosePkgs     bool   // -v: print compiled package import paths
+	forceRuntime    bool   // Internal retry flag when HIR needs GOROOT runtime builtins
 	ExtraLibs       []string
 	StringOverrides map[string]string // -ldflags -X pkg.var=val
 	FieldTrackSym   string            // -ldflags -k=pkg.var (with GOEXPERIMENT=fieldtrack)
@@ -142,9 +148,11 @@ func BuildExecutable(req CompileRequest) (*backend.Result, error) {
 				return nil, err
 			}
 		}
-		cacheDir := ""
-		if userCache, cerr := os.UserCacheDir(); cerr == nil {
-			cacheDir = filepath.Join(userCache, "llgo2", "build-cache")
+		cacheDir := os.Getenv("LLGO2_CACHE")
+		if cacheDir == "" {
+			if userCache, cerr := os.UserCacheDir(); cerr == nil {
+				cacheDir = filepath.Join(userCache, "llgo2", "build-cache")
+			}
 		}
 		if _, err := BuildModule(BuildModuleRequest{
 			ModuleDir:       tmpMod,
@@ -198,7 +206,7 @@ func BuildExecutable(req CompileRequest) (*backend.Result, error) {
 		}
 		return res, nil
 	}
-	if err := linkObjects([]string{objPath}, req.RuntimeC, req.ExtraLibs, req.OutputPath); err != nil {
+	if err := linkObjectsForTarget(req.Target, "", []string{objPath}, req.RuntimeC, req.ExtraLibs, req.OutputPath); err != nil {
 		return nil, err
 	}
 	return res, nil
@@ -212,17 +220,19 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		return nil, fmt.Errorf("driver: Backend is required")
 	}
 	entryPkg := req.EntryPkg
-	mod, err := ParseGoMod(req.ModuleDir)
+	mod, err := ParseGoModWithOptions(req.ModuleDir, req.ModFile, req.ModMode)
 	if err != nil && os.IsNotExist(err) {
 		absDir, aerr := filepath.Abs(req.ModuleDir)
 		if aerr != nil {
 			absDir = req.ModuleDir
 		}
-		// Walk upward looking for enclosing go.mod.
+		// Walk upward looking for enclosing go.mod (or go.work).
 		cur := absDir
 		for {
-			if _, serr := os.Stat(filepath.Join(cur, "go.mod")); serr == nil {
-				if m, perr := ParseGoMod(cur); perr == nil {
+			_, hasMod := os.Stat(filepath.Join(cur, "go.mod"))
+			_, hasWork := os.Stat(filepath.Join(cur, "go.work"))
+			if hasMod == nil || hasWork == nil {
+				if m, perr := ParseGoModWithOptions(cur, req.ModFile, req.ModMode); perr == nil {
 					mod = m
 					err = nil
 					if len(req.EntryFiles) == 0 && (entryPkg == "" || entryPkg == ".") {
@@ -253,6 +263,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 				RootDir:   absDir,
 				Module:    modPath,
 				GoVersion: goVer,
+				ModMode:   req.ModMode,
 				Replaces:  make(map[string]string),
 			}
 			err = nil
@@ -261,13 +272,17 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	if err != nil {
 		return nil, err
 	}
-	cache, err := NewCache(req.CacheDir)
+	cacheDirForStore := req.CacheDir
+	if req.ForceRebuild {
+		cacheDirForStore = ""
+	}
+	cache, err := NewCache(cacheDirForStore)
 	if err != nil {
 		return nil, err
 	}
 	var expStore *exportcache.Store
-	if req.CacheDir != "" {
-		expStore = exportcache.New(filepath.Join(req.CacheDir, "exp"))
+	if cacheDirForStore != "" {
+		expStore = exportcache.New(filepath.Join(cacheDirForStore, "exp"))
 	}
 	prof := os.Getenv("LLGO2_PROFILE") != ""
 	profDetail := os.Getenv("LLGO2_PROFILE") == "2"
@@ -672,16 +687,26 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		}
 		asmRefs := make(map[string][]string)
 		for _, pf := range pkgs {
-			if !pf.HasAsmFiles() {
+			// reflect's Plan 9 .s files (makeFuncStub/methodValueCall) are skipped
+			// by plan9asm_bridge.go and replaced by rt_reflectcall.c; excluding
+			// reflect from asmKeepAll lets reachability prune unused StructOf/FuncOf/etc.
+			if !pf.HasAsmFiles() || pf.ImportPath == "reflect" {
 				continue
 			}
 			_ = pf.EnsureAsmFiles()
 			if len(pf.AsmFiles) == 0 {
 				continue
 			}
-			srcs := make([]string, len(pf.AsmFiles))
-			for i, af := range pf.AsmFiles {
-				srcs[i] = af.Src
+			srcs := make([]string, 0, len(pf.AsmFiles))
+			hasRealAsm := false
+			for _, af := range pf.AsmFiles {
+				srcs = append(srcs, af.Src)
+				if !hasRealAsm && asmSrcHasDirectives(af.Src) {
+					hasRealAsm = true
+				}
+			}
+			if !hasRealAsm {
+				continue
 			}
 			asmRefs[pf.ImportPath] = reach.ExtractAsmPkgRefs(srcs, knownPkgs)
 		}
@@ -709,6 +734,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 								continue
 							}
 							okKey := actionIDs[pf.ImportPath] + m.objKeySuffix
+							if !isFreestandingTarget && plan.maySuspendFP != "" {
+								okKey += "_ms_" + plan.maySuspendFP
+							}
 							if req.Opts.FloatToUint32Sat {
 								okKey += "_f2u"
 							}
@@ -745,6 +773,17 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		}
 	} else {
 		ensureAllHIR()
+	}
+
+	var maySuspendIdx *maySuspendIndex
+	var maySuspendFP string
+	if !isFreestandingTarget {
+		if cachedPlan != nil {
+			maySuspendFP = cachedPlan.maySuspendFP
+		} else {
+			maySuspendIdx = buildMaySuspendIndex(hirReaders, reachRep)
+			maySuspendFP = maySuspendIdx.fingerprint
+		}
 	}
 
 	// Resolve optional -ldflags (-X / -k fieldtrack).
@@ -797,7 +836,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			}
 		}
 		if reachCacheKey != "" && reachRep != nil && cache != nil {
-			plan := buildReachPlanFromReport(pkgs, hirReaders, reachRep, pruneReflect, allInitSyms, entryPath)
+			plan := buildReachPlanFromReport(pkgs, hirReaders, reachRep, pruneReflect, maySuspendIdx, allInitSyms, entryPath)
 			_ = cache.StoreReach(reachCacheKey, encodeReachPlan(plan))
 		}
 	}
@@ -808,9 +847,16 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	objKeysByPath := make(map[string]string, len(pkgs))
 	cachedObjByPath := make(map[string][]string, len(pkgs))
 	var missPaths []string
+	var runtimeInitFlags uint8
+	if cachedPlan != nil {
+		runtimeInitFlags = cachedPlan.runtimeInitFlags
+	} else if reachRep != nil {
+		runtimeInitFlags = reachRep.RuntimeInitFlags()
+	}
 	var mainInitHash string
 	{
 		ih := sha256.New()
+		ih.Write([]byte{runtimeInitFlags})
 		for _, sym := range allInitSyms {
 			ih.Write([]byte(sym))
 			ih.Write([]byte{0})
@@ -829,6 +875,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			objKey := actionIDs[pf.ImportPath] + m.objKeySuffix
 			if m.pkgName == "main" {
 				objKey += "_em_" + mainInitHash
+			}
+			if maySuspendFP != "" {
+				objKey += "_ms_" + maySuspendFP
 			}
 			if req.Opts.FloatToUint32Sat {
 				objKey += "_f2u"
@@ -865,6 +914,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			objKey = aid + "_f" + hashReachKey(keepFuncs, prunedInitStmts, pruneReflect)
 		} else if pruneReflect {
 			objKey = aid + "_nr"
+		}
+		if msFP := maySuspendIdx.PkgFingerprint(pf.ImportPath); msFP != "" {
+			objKey += "_ms_" + msFP
 		}
 		r := hirReaders[pf.ImportPath]
 		if r != nil && r.Pkg != nil && r.Pkg.Name == "main" {
@@ -951,6 +1003,10 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			iwg.Wait()
 		}
 		inlineIdx = buildCrossPkgInlineIndex(hirReaders, actionIDs, reachRep, scopePkgs)
+	}
+	if !isFreestandingTarget && len(missPaths) > 0 && maySuspendIdx == nil {
+		ensureAllHIR()
+		maySuspendIdx = buildMaySuspendIndex(hirReaders, reachRep)
 	}
 
 	tReach := time.Now()
@@ -1093,13 +1149,20 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 				return err
 			}
 			out.cacheHit = true
-			out.objs = append(out.objs, cachedObjs...)
-			if !useLTO && req.Target != nil && !req.Target.Embedded && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux") {
+			if !useLTO && req.Target != nil && !req.Target.Embedded && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux" || req.Target.GOOS == "windows") {
 				for _, co := range cachedObjs {
-					if pclnObj, perr := ensureObjPCLNObj(co, req.Target.GOOS, req.Target.GOARCH, req.Target.Triple, tmpDir); perr == nil && pclnObj != "" {
-						out.objs = append(out.objs, pclnObj)
+					if pclnObj, replaces, perr := ensureObjPCLNObj(co, req.Target.GOOS, req.Target.GOARCH, req.Target.Triple, tmpDir); perr == nil && pclnObj != "" {
+						if replaces {
+							out.objs = append(out.objs, pclnObj)
+						} else {
+							out.objs = append(out.objs, co, pclnObj)
+						}
+					} else {
+						out.objs = append(out.objs, co)
 					}
 				}
+			} else {
+				out.objs = append(out.objs, cachedObjs...)
 			}
 			out.objs = append(out.objs, asmObjs...)
 			if isMainPkg {
@@ -1107,16 +1170,23 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 				out.hasEmbeddedEntry = true
 			}
 			if hasLLGoFiles && reader != nil && reader.Pkg.LLGoFiles != nil {
-				nfObjs, err := compileLLGoFiles(pf.Dir, reader.Pkg.LLGoFiles, targetFP, req.CacheDir, tmpDir, useLTO)
+				nfObjs, hasCXX, err := compileLLGoFiles(pf.Dir, reader.Pkg.LLGoFiles, req.Target.GOOS, targetFP, req.CacheDir, tmpDir, useLTO)
 				if err != nil {
 					return err
 				}
 				out.objs = append(out.objs, nfObjs...)
+				if hasCXX && req.Target.GOOS == "windows" {
+					out.extraLinkFlags = append(out.extraLinkFlags, "-lc++")
+				}
 			}
 			out.objs = append(out.objs, cgoObjsByPath[pf.ImportPath]...)
 			out.extraLinkFlags = append(out.extraLinkFlags, cgoFlagsByPath[pf.ImportPath]...)
 			if pkgKind == directive.PkgLinkExtern && pkgArg != "" {
-				out.extraLinkFlags = append(out.extraLinkFlags, strings.Fields(pkgArg)...)
+				lf, err := native.ExpandFlags(pkgArg)
+				if err != nil {
+					return fmt.Errorf("expand link flags for %s: %w", impPath, err)
+				}
+				out.extraLinkFlags = append(out.extraLinkFlags, native.NormalizeLinkFlags(lf)...)
 			}
 			if req.Target.GOOS == "darwin" {
 				if len(pf.DarwinFrameworks) > 0 {
@@ -1134,6 +1204,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		extra := unitBuildExtra{
 			stringOverrides: pkgStrOverrides[impPath],
 		}
+		if maySuspendIdx != nil {
+			extra.maySuspendExt = maySuspendIdx.ext
+		}
 		unit, err := buildBackendUnit(reader, req.Target, false, int(req.Opts.OptLevel), pruneReflect, keepFuncs, keepVTs, prunedInitStmts, inlineIdx, extra)
 		if err != nil {
 			return err
@@ -1141,8 +1214,11 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		tPkgMIR := time.Now()
 		if isMainPkg {
 			unit.InitSyms = allInitSyms
-			unit.EntryMain = reader.Pkg.Path + ".main"
-			if unit.EntryMainIsCoro {
+			unit.RuntimeInitFlags = runtimeInitFlags
+			if unit.EntryMain == "" {
+				unit.EntryMain = reader.Pkg.Path + ".main"
+			}
+			if unit.EntryMainIsCoro && !strings.HasSuffix(unit.EntryMain, "$gspawn") && !strings.HasSuffix(unit.EntryMain, "$spawn") {
 				unit.EntryMain = reader.Pkg.Path + ".main$spawn"
 			}
 			out.hasEmbeddedEntry = true
@@ -1247,34 +1323,48 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 				objPaths[si] = op
 			}
 		}
-		out.objs = append(out.objs, objPaths...)
-		if !useLTO && req.Target != nil && !req.Target.Embedded && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux") {
+		if !useLTO && req.Target != nil && !req.Target.Embedded && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux" || req.Target.GOOS == "windows") {
 			for _, op := range objPaths {
-				if pclnObj, perr := ensureObjPCLNObj(op, req.Target.GOOS, req.Target.GOARCH, req.Target.Triple, tmpDir); perr == nil && pclnObj != "" {
-					out.objs = append(out.objs, pclnObj)
+				if pclnObj, replaces, perr := ensureObjPCLNObj(op, req.Target.GOOS, req.Target.GOARCH, req.Target.Triple, tmpDir); perr == nil && pclnObj != "" {
+					if replaces {
+						out.objs = append(out.objs, pclnObj)
+					} else {
+						out.objs = append(out.objs, op, pclnObj)
+					}
+				} else {
+					out.objs = append(out.objs, op)
 				}
 			}
+		} else {
+			out.objs = append(out.objs, objPaths...)
 		}
 		out.objs = append(out.objs, asmObjs...)
 
 		if reader.Pkg.Name == "main" {
-			out.mainSym = reader.Pkg.Path + ".main"
-			if unit.EntryMainIsCoro {
-				out.mainSym = reader.Pkg.Path + ".main$spawn"
-				out.mainIsCoro = true
+			out.mainSym = unit.EntryMain
+			if out.mainSym == "" {
+				out.mainSym = reader.Pkg.Path + ".main"
 			}
+			out.mainIsCoro = unit.EntryMainIsCoro
 		}
 		if reader.Pkg.LLGoFiles != nil {
-			nfObjs, err := compileLLGoFiles(pf.Dir, reader.Pkg.LLGoFiles, targetFP, req.CacheDir, tmpDir, useLTO)
+			nfObjs, hasCXX, err := compileLLGoFiles(pf.Dir, reader.Pkg.LLGoFiles, req.Target.GOOS, targetFP, req.CacheDir, tmpDir, useLTO)
 			if err != nil {
 				return err
 			}
 			out.objs = append(out.objs, nfObjs...)
+			if hasCXX && req.Target.GOOS == "windows" {
+				out.extraLinkFlags = append(out.extraLinkFlags, "-lc++")
+			}
 		}
 		out.objs = append(out.objs, cgoObjsByPath[pf.ImportPath]...)
 		out.extraLinkFlags = append(out.extraLinkFlags, cgoFlagsByPath[pf.ImportPath]...)
 		if reader.Pkg.PkgKind == directive.PkgLinkExtern && reader.Pkg.PkgArg != "" {
-			out.extraLinkFlags = append(out.extraLinkFlags, strings.Fields(reader.Pkg.PkgArg)...)
+			lf, err := native.ExpandFlags(reader.Pkg.PkgArg)
+			if err != nil {
+				return fmt.Errorf("expand link flags for %s: %w", impPath, err)
+			}
+			out.extraLinkFlags = append(out.extraLinkFlags, native.NormalizeLinkFlags(lf)...)
 		}
 		if req.Target.GOOS == "darwin" {
 			if len(pf.DarwinFrameworks) > 0 {
@@ -1325,19 +1415,25 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		extraLinkFlags = append(extraLinkFlags, o.extraLinkFlags...)
 	}
 
-	if mainSym == "" {
+	isLibraryBuild := req.BuildMode == "c-archive" || req.BuildMode == "c-shared"
+	if mainSym == "" && !isLibraryBuild {
 		return stats, fmt.Errorf("driver: entry package is not package main")
 	}
 
-	// Only emit a separate entry.o if main.o did not already embed C main(argc, argv).
-	if !hasEmbeddedEntry {
+	// Only emit a separate entry.o if main.o did not already embed C main(argc, argv)
+	// and we are not building a non-main C library.
+	if !hasEmbeddedEntry && (mainSym != "" || isLibraryBuild) {
+		if mainSym == "" {
+			mainSym = "__llgo2_noop_main"
+		}
 		entryUnit := &backend.Unit{
-			PkgPath:         "__llgo2_entry",
-			Target:          req.Target,
-			Types:           []hir.TypeDesc{{Kind: hir.TypeInvalid}},
-			EntryMain:       mainSym,
-			EntryMainIsCoro: mainIsCoro,
-			InitSyms:        initSyms,
+			PkgPath:          "__llgo2_entry",
+			Target:           req.Target,
+			Types:            []hir.TypeDesc{{Kind: hir.TypeInvalid}},
+			EntryMain:        mainSym,
+			EntryMainIsCoro:  mainIsCoro,
+			RuntimeInitFlags: runtimeInitFlags,
+			InitSyms:         initSyms,
 		}
 		entryRes, err := req.Backend.CompileUnit(entryUnit, backend.Options{OptLevel: req.Opts.OptLevel, EmitObject: true})
 		if err != nil {
@@ -1389,7 +1485,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		if req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo {
 			allLibs = append(allLibs, "-Wl,-dead_strip")
 		}
-	} else if req.Target != nil && !req.Target.Embedded && !req.Target.IsWasm() && req.Target.GOOS == "linux" && req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo {
+	} else if req.Target != nil && !req.Target.Embedded && !req.Target.IsWasm() && (req.Target.GOOS == "linux" || req.Target.GOOS == "windows") && req.Opts.OptLevel > backend.OptO0 {
 		allLibs = append(allLibs, "-Wl,--gc-sections")
 	}
 	rt := <-rtCh
@@ -1452,19 +1548,54 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 				apiWg.Wait()
 				return stats, fmt.Errorf("driver: ThinLTO failed: %w", lerr)
 			}
-			if req.Target != nil && !req.Target.Embedded && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux") {
-				for _, lo := range ltoObjs {
-					if pclnObj, perr := ensureObjPCLNObj(lo, req.Target.GOOS, req.Target.GOARCH, req.Target.Triple, tmpDir); perr == nil && pclnObj != "" {
-						nativeObjs = append(nativeObjs, pclnObj)
+			if req.Target != nil && !req.Target.Embedded && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux" || req.Target.GOOS == "windows") {
+				for i, lo := range ltoObjs {
+					if pclnObj, replaces, perr := ensureObjPCLNObj(lo, req.Target.GOOS, req.Target.GOARCH, req.Target.Triple, tmpDir); perr == nil && pclnObj != "" {
+						if replaces {
+							ltoObjs[i] = pclnObj
+						} else {
+							nativeObjs = append(nativeObjs, pclnObj)
+						}
 					}
 				}
 			}
 			objFiles = append(ltoObjs, nativeObjs...)
 		}
 	}
-	if err := linkObjectsForTarget(req.Target, req.CacheDir, objFiles, rt.obj, allLibs, linkOut); err != nil {
-		apiWg.Wait()
-		return stats, err
+	if req.VerbosePkgs {
+		for idx, pf := range pkgs {
+			if !outs[idx].pruned {
+				fmt.Fprintln(os.Stderr, pf.ImportPath)
+			}
+		}
+	}
+	switch req.BuildMode {
+	case "c-archive":
+		var exports []string
+		for _, pf := range pkgs {
+			if r, ok := ensureHIR(pf.ImportPath); ok && r != nil && r.Pkg != nil {
+				for fi := range r.Pkg.Funcs {
+					fs := &r.Pkg.Funcs[fi]
+					if (fs.Flags & hir.FlagExport) != 0 {
+						exports = append(exports, r.Pkg.Str(fs.Sym))
+					}
+				}
+			}
+		}
+		if err := linkCArchive(objFiles, rt.obj, linkOut, exports); err != nil {
+			apiWg.Wait()
+			return stats, err
+		}
+	case "c-shared":
+		if err := linkCShared(req.Target, objFiles, rt.obj, allLibs, linkOut); err != nil {
+			apiWg.Wait()
+			return stats, err
+		}
+	default:
+		if err := linkObjectsForTarget(req.Target, req.CacheDir, objFiles, rt.obj, allLibs, linkOut); err != nil {
+			apiWg.Wait()
+			return stats, err
+		}
 	}
 	if fwFmt != "" {
 		if err := firmware.ConvertELF(linkOut, req.OutputPath, fwFmt, req.Target.UF2FamilyID); err != nil {
@@ -1746,6 +1877,24 @@ func isBitcodeFile(path string) bool {
 	}
 	if hdr[0] == 0xde && hdr[1] == 0xc0 && hdr[2] == 0x17 && hdr[3] == 0x0b {
 		return true
+	}
+	return false
+}
+
+// asmSrcHasDirectives reports whether a Plan 9 .s source file contains actual
+// assembly definitions (TEXT/GLOBL/DATA) rather than being an empty marker file
+// like stdlib's dummy.s.
+func asmSrcHasDirectives(src string) bool {
+	for _, line := range strings.Split(src, "\n") {
+		s := strings.TrimSpace(line)
+		if s == "" || strings.HasPrefix(s, "//") || strings.HasPrefix(s, "/*") || strings.HasPrefix(s, "#") {
+			continue
+		}
+		if strings.HasPrefix(s, "TEXT ") || strings.HasPrefix(s, "TEXT\t") ||
+			strings.HasPrefix(s, "GLOBL ") || strings.HasPrefix(s, "GLOBL\t") ||
+			strings.HasPrefix(s, "DATA ") || strings.HasPrefix(s, "DATA\t") {
+			return true
+		}
 	}
 	return false
 }

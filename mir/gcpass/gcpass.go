@@ -263,6 +263,10 @@ func PruneWriteBarriers(fn *mir.Func, types []hir.TypeDesc, enableConcurrentWB b
 		if v.Op != mir.OpStore {
 			continue
 		}
+		if (v.Flags & mir.FlagNoScan) != 0 {
+			st.NoScanStoresElided++
+			continue
+		}
 		args := fn.ValueArgs(mir.ValueID(i))
 		if len(args) < 2 {
 			continue

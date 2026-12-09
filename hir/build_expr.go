@@ -4,11 +4,15 @@ import (
 	"fmt"
 	"go/constant"
 	"math"
+	"regexp"
+	"strings"
 
 	"github.com/xgo-dev/llgo2/directive"
 	"github.com/xgo-dev/llgo2/internal/gofront/syntax"
 	"github.com/xgo-dev/llgo2/internal/gofront/types2"
 )
+
+var asmRegPlaceholderRe = regexp.MustCompile(`\{([a-zA-Z_][a-zA-Z0-9_]*)\}`)
 
 func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 	if e == nil {
@@ -447,6 +451,10 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 			return Expr{Kind: ExprConvert, Type: tid, Args: []Expr{inner}, Line: line}
 		}
 
+		if calleeFn := fb.resolveCallTargetFunc(x.Fun); calleeFn != nil && fb.funcBuiltinOp(calleeFn) == directive.BuiltinAsm {
+			return fb.lowerAsmCall(calleeFn, tid, x.ArgList, line)
+		}
+
 		args := fb.lowerExprs(x.ArgList)
 		// Box any concrete args passed to interface parameters & pack Go variadic args into slice.
 		// Use .Underlying() so named function types (e.g. context.CancelCauseFunc, http.HandlerFunc) are handled!
@@ -466,9 +474,25 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 						}
 					}
 				} else if se, ok := x.Fun.(*syntax.SelectorExpr); ok {
+					var fn *types2.Func
 					if sel := fb.b.cp.Info.Selections[se]; sel != nil {
-						if fn, ok := sel.Obj().(*types2.Func); ok {
-							if fid, ok := fb.b.funcMap[fn]; ok && (fb.b.pkg.Funcs[fid].Flags&FlagUintptrEscapes) != 0 {
+						fn, _ = sel.Obj().(*types2.Func)
+					} else if obj, ok := fb.b.cp.Info.Uses[se.Sel].(*types2.Func); ok {
+						fn = obj
+					}
+					if fn != nil {
+						if fid, ok := fb.b.funcMap[fn]; ok {
+							if (fb.b.pkg.Funcs[fid].Flags & FlagVariadicC) != 0 {
+								isCVariadic = true
+							}
+							if (fb.b.pkg.Funcs[fid].Flags & FlagUintptrEscapes) != 0 {
+								isUintptrEscapes = true
+							}
+						} else if _, fs := fb.b.lookupDepFunc(fn); fs != nil {
+							if (fs.Flags & FlagVariadicC) != 0 {
+								isCVariadic = true
+							}
+							if (fs.Flags & FlagUintptrEscapes) != 0 {
 								isUintptrEscapes = true
 							}
 						}
@@ -805,6 +829,102 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 	return Expr{Kind: ExprInvalid, Type: tid, Line: line}
 }
 
+func (fb *funcBuilder) resolveCallTargetFunc(fun syntax.Expr) *types2.Func {
+	switch f := fun.(type) {
+	case *syntax.Name:
+		fn, _ := fb.objOf(f).(*types2.Func)
+		return fn
+	case *syntax.SelectorExpr:
+		if sel := fb.b.cp.Info.Selections[f]; sel != nil {
+			fn, _ := sel.Obj().(*types2.Func)
+			return fn
+		}
+		fn, _ := fb.b.cp.Info.Uses[f.Sel].(*types2.Func)
+		return fn
+	}
+	return nil
+}
+
+func (fb *funcBuilder) funcBuiltinOp(fn *types2.Func) directive.BuiltinOp {
+	if fn == nil {
+		return directive.BuiltinNone
+	}
+	if fid, ok := fb.b.funcMap[fn]; ok {
+		return fb.b.pkg.Funcs[fid].BuiltinOp
+	}
+	if _, fs := fb.b.lookupDepFunc(fn); fs != nil {
+		return fs.BuiltinOp
+	}
+	return directive.BuiltinNone
+}
+
+func (fb *funcBuilder) makeAsmBuiltinExpr(fn *types2.Func, tid TypeID, args []Expr, line uint32) Expr {
+	if fid, ok := fb.b.funcMap[fn]; ok {
+		return Expr{Kind: ExprBuiltin, Type: tid, FuncRef: fid, Builtin: directive.BuiltinAsm, Args: args, Line: line}
+	}
+	symID := fb.b.recordExternalFunc(fn)
+	return Expr{Kind: ExprBuiltin, Type: tid, ExtSym: symID, Builtin: directive.BuiltinAsm, Args: args, Line: line}
+}
+
+func (fb *funcBuilder) lowerAsmCall(fn *types2.Func, tid TypeID, argExprs []syntax.Expr, line uint32) Expr {
+	if len(argExprs) == 0 {
+		return Expr{Kind: ExprInvalid, Type: tid, Line: line}
+	}
+	if len(argExprs) == 1 {
+		strTid := fb.b.internType(types2.Typ[types2.String])
+		emptyC := Expr{Kind: ExprConstString, Type: strTid, StrVal: fb.b.pkg.Intern(""), Line: line}
+		return fb.makeAsmBuiltinExpr(fn, tid, []Expr{fb.lowerExpr(argExprs[0]), emptyC}, line)
+	}
+	asmTemplate := ""
+	if tv := fb.b.cp.Info.Types[argExprs[0]]; tv.Value != nil && tv.Value.Kind() == constant.String {
+		asmTemplate = constant.StringVal(tv.Value)
+	}
+	regs := make(map[string]Expr)
+	if cl, ok := argExprs[1].(*syntax.CompositeLit); ok {
+		for _, elt := range cl.ElemList {
+			kv, ok := elt.(*syntax.KeyValueExpr)
+			if !ok {
+				continue
+			}
+			ktv := fb.b.cp.Info.Types[kv.Key]
+			if ktv.Value == nil || ktv.Value.Kind() != constant.String {
+				continue
+			}
+			regs[constant.StringVal(ktv.Value)] = fb.lowerExpr(kv.Value)
+		}
+	}
+	var constraints []string
+	var inputExprs []Expr
+	regIdx := make(map[string]int)
+	nextIdx := 0
+	if strings.Contains(asmTemplate, "{}") {
+		asmTemplate = strings.ReplaceAll(asmTemplate, "{}", "$0")
+		constraints = append(constraints, "=&r")
+		nextIdx = 1
+	}
+	finalAsm := asmRegPlaceholderRe.ReplaceAllStringFunc(asmTemplate, func(m string) string {
+		name := m[1 : len(m)-1]
+		valExpr, exists := regs[name]
+		if !exists {
+			return m
+		}
+		idx, seen := regIdx[name]
+		if !seen {
+			idx = nextIdx
+			nextIdx++
+			regIdx[name] = idx
+			inputExprs = append(inputExprs, valExpr)
+			constraints = append(constraints, "r")
+		}
+		return fmt.Sprintf("$%d", idx)
+	})
+	strTid := fb.b.internType(types2.Typ[types2.String])
+	a0 := Expr{Kind: ExprConstString, Type: strTid, StrVal: fb.b.pkg.Intern(finalAsm), Line: line}
+	a1 := Expr{Kind: ExprConstString, Type: strTid, StrVal: fb.b.pkg.Intern(strings.Join(constraints, ",")), Line: line}
+	callArgs := append([]Expr{a0, a1}, inputExprs...)
+	return fb.makeAsmBuiltinExpr(fn, tid, callArgs, line)
+}
+
 func (fb *funcBuilder) makeLocalFuncCall(fid FuncID, tid TypeID, args []Expr, line uint32) Expr {
 	fsum := fb.b.pkg.Funcs[fid]
 	if fsum.BuiltinOp != directive.BuiltinNone {
@@ -813,7 +933,7 @@ func (fb *funcBuilder) makeLocalFuncCall(fid FuncID, tid TypeID, args []Expr, li
 	if fsum.LinkNamespace == directive.LinkLLVM {
 		return Expr{Kind: ExprBuiltin, Type: tid, FuncRef: fid, Builtin: directive.BuiltinNone, Args: args, Line: line}
 	}
-	if fsum.LinkNamespace == directive.LinkC || fsum.LinkNamespace == directive.LinkStdcall || fsum.LinkNamespace == directive.LinkWasmImport {
+	if fsum.LinkNamespace == directive.LinkC || fsum.LinkNamespace == directive.LinkStdcall || fsum.LinkNamespace == directive.LinkPy || fsum.LinkNamespace == directive.LinkWasmImport {
 		return Expr{Kind: ExprForeignCall, Type: tid, FuncRef: fid, Args: args, Line: line}
 	}
 	return Expr{Kind: ExprCall, Type: tid, FuncRef: fid, Args: args, Line: line}
@@ -902,7 +1022,23 @@ func (fb *funcBuilder) adaptTupleCallArg(tupExpr Expr, tup *types2.Tuple, callee
 	fid := FuncID(len(b.pkg.Funcs))
 
 	tupTid := tupExpr.Type
-	paramRef := Expr{Kind: ExprLocal, Type: tupTid, LocalIdx: 0, Line: line}
+	paramNames := make([]StrID, tup.Len())
+	paramTypes := make([]TypeID, tup.Len())
+	locals := make([]LocalVar, tup.Len())
+	for i := 0; i < tup.Len(); i++ {
+		srcT := fb.resolveType(tup.At(i).Type())
+		elemTid := b.internType(srcT)
+		if int(tupTid) < len(b.pkg.Types) && i < len(b.pkg.Types[tupTid].Fields) {
+			elemTid = b.pkg.Types[tupTid].Fields[i].Type
+		}
+		pname := b.pkg.Intern(fmt.Sprintf(".tup%d", i))
+		paramNames[i] = pname
+		paramTypes[i] = elemTid
+		locals[i] = LocalVar{Name: pname, Type: elemTid, IsParam: true}
+	}
+	elemExpr := func(i int) Expr {
+		return Expr{Kind: ExprLocal, Type: paramTypes[i], LocalIdx: int32(i), Line: line}
+	}
 	nFixed := calleeSig.Params().Len()
 	if calleeSig.Variadic() {
 		nFixed--
@@ -912,11 +1048,7 @@ func (fb *funcBuilder) adaptTupleCallArg(tupExpr Expr, tup *types2.Tuple, callee
 	for i := 0; i < nFixed && i < tup.Len(); i++ {
 		srcT := fb.resolveType(tup.At(i).Type())
 		dstT := fb.resolveType(calleeSig.Params().At(i).Type())
-		elemTid := b.internType(srcT)
-		if int(tupTid) < len(b.pkg.Types) && i < len(b.pkg.Types[tupTid].Fields) {
-			elemTid = b.pkg.Types[tupTid].Fields[i].Type
-		}
-		ext := Expr{Kind: ExprExtract, Type: elemTid, FieldIdx: int32(i), Args: []Expr{paramRef}, Line: line}
+		ext := elemExpr(i)
 		ext = fb.maybeBoxInterface(ext, srcT, dstT, line)
 		outArgs = append(outArgs, ext)
 		outTypes = append(outTypes, ext.Type)
@@ -932,11 +1064,7 @@ func (fb *funcBuilder) adaptTupleCallArg(tupExpr Expr, tup *types2.Tuple, callee
 		var tailIdxs []int32
 		for i := nFixed; i < tup.Len(); i++ {
 			srcT := fb.resolveType(tup.At(i).Type())
-			elemTid := b.internType(srcT)
-			if int(tupTid) < len(b.pkg.Types) && i < len(b.pkg.Types[tupTid].Fields) {
-				elemTid = b.pkg.Types[tupTid].Fields[i].Type
-			}
-			ext := Expr{Kind: ExprExtract, Type: elemTid, FieldIdx: int32(i), Args: []Expr{paramRef}, Line: line}
+			ext := elemExpr(i)
 			if elemT != nil {
 				ext = fb.maybeBoxInterface(ext, srcT, elemT, line)
 			}
@@ -948,12 +1076,7 @@ func (fb *funcBuilder) adaptTupleCallArg(tupExpr Expr, tup *types2.Tuple, callee
 		outTypes = append(outTypes, varSliceTid)
 	} else {
 		for i := nFixed; i < tup.Len(); i++ {
-			srcT := fb.resolveType(tup.At(i).Type())
-			elemTid := b.internType(srcT)
-			if int(tupTid) < len(b.pkg.Types) && i < len(b.pkg.Types[tupTid].Fields) {
-				elemTid = b.pkg.Types[tupTid].Fields[i].Type
-			}
-			ext := Expr{Kind: ExprExtract, Type: elemTid, FieldIdx: int32(i), Args: []Expr{paramRef}, Line: line}
+			ext := elemExpr(i)
 			outArgs = append(outArgs, ext)
 			outTypes = append(outTypes, ext.Type)
 		}
@@ -971,16 +1094,14 @@ func (fb *funcBuilder) adaptTupleCallArg(tupExpr Expr, tup *types2.Tuple, callee
 		ID:          fid,
 		Name:        b.pkg.Intern(fnName),
 		Sym:         b.pkg.Intern(fnSym),
-		ParamNames:  []StrID{b.pkg.Intern(".tup")},
-		ParamTypes:  []TypeID{tupTid},
+		ParamNames:  paramNames,
+		ParamTypes:  paramTypes,
 		ResultTypes: outTypes,
 		Flags:       FlagHasBody | FlagExportableBody,
 	})
 	b.pkg.Bodies[fid] = &FuncBody{
 		Func: fid,
-		Locals: []LocalVar{
-			{Name: b.pkg.Intern(".tup"), Type: tupTid, IsParam: true},
-		},
+		Locals: locals,
 		Stmts: []Stmt{
 			{Kind: StmtReturn, Expr: retExpr, Line: line},
 		},

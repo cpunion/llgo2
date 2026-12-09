@@ -81,113 +81,36 @@ void* __llgo2_atomic_swap_ptr(void** addr, void* new_val) {
 }
 
 int64_t __llgo2_nanotime(void) {
-#if defined(__APPLE__) && LLGO2_HAS_PTHREAD
-    return (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-#elif LLGO2_HAS_PTHREAD
-    struct timespec ts;
-    clock_gettime(LLGO2_CLOCK_MONO, &ts);
-    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
-#else
+    return __llgo2_time_ns();
+}
+
+static int32_t gosched_leaf_resume(void* leaf_frame, void* ret_out) {
+    (void)leaf_frame; (void)ret_out;
     return 0;
-#endif
 }
-
-LLGO2_RT_DEF bool sema_try_help_coro(void) {
-    SCHED_LOCK();
-    llgo2_coro* c = rq_pop_locked();
-    if (!c) {
-        SCHED_UNLOCK();
-        return false;
-    }
-    c->running = 1;
-    c->pending_wake = 0;
-    g_busy_workers++;
-    if (__llgo2_tls_m_state) {
-        atomic_fetch_add_explicit(&__llgo2_tls_m_state->busy_depth, 1, memory_order_release);
-    }
-    SCHED_UNLOCK();
-
-    llgo2_coro* saved = tls_cur_coro;
-    llgo2_synctest_bubble* saved_b = tls_cur_bubble;
-    tls_cur_bubble = c->bubble;
-    tls_cur_coro = c;
-    int32_t status = c->resume(c->frame);
-    tls_cur_coro = saved;
-    tls_cur_bubble = saved_b;
-
-    SCHED_LOCK();
-    c->running = 0;
-    if (__llgo2_tls_m_state) {
-        atomic_fetch_sub_explicit(&__llgo2_tls_m_state->busy_depth, 1, memory_order_release);
-    }
-    g_busy_workers--;
-    if (status == 0) {
-        c->done = 1;
-        coro_unlink_and_free_locked(c);
-        if (g_total_coros == 0) {
-            g_sched_done = true;
-            SCHED_BCAST();
-        }
-    } else if (c->pending_wake) {
-        c->pending_wake = 0;
-        rq_push_locked(c);
-    }
-    SCHED_UNLOCK();
-    return true;
-}
-
-static __thread int32_t tls_gosched_depth = 0;
 
 int32_t __llgo2_gosched(void) {
-#if LLGO2_HAS_STACKFUL
-    llgo2_coro* cur = __llgo2_cur_g();
-    if (cur && cur->is_stackful && !cur->is_g0 &&
-        atomic_load_explicit(&g_gmp_active, memory_order_relaxed) != 0) {
-#ifndef LLGO2_RT_SINGLE_TU
-        if (llgo2_g_yield)
-#endif
-            llgo2_g_yield();
+#if LLGO2_HAS_GMP
+    llgo2_coro* cur = tls_cur_coro;
+    if (cur != NULL && __llgo2_tls.no_suspend_depth == 0 &&
+        atomic_load_explicit(&g_gmp_active, memory_order_relaxed) != 0u) {
+        cur->requeue_tail = 1;
+        cur->leaf_frame.child = NULL;
+        cur->leaf_frame.resume_fn = gosched_leaf_resume;
+        cur->leaf_frame.state = 1;
+        cur->leaf_frame.flags = 0;
+        atomic_store_explicit(&cur->g_state, LLGO2_G_WOKEN, memory_order_release);
+        __llgo2_tls.susp_frame = &cur->leaf_frame;
         return 0;
     }
 #endif
-    __llgo2_tls_lq_flush();
-#if LLGO2_HAS_PTHREAD
-    if (!g_multi_core && !atomic_load_explicit(&g_bg_workers_started, memory_order_acquire)) {
-        if (g_rq_head != NULL) {
-            __llgo2_sched_ensure_bg();
-        }
-    }
-    if (g_multi_core || atomic_load_explicit(&g_bg_workers_started, memory_order_acquire)) {
-        void* snap = (void*)g_rq_head;
-        __llgo2_entersyscall();
-        if (g_gomaxprocs <= 1 && snap != NULL) {
-            for (int tries = 0; tries < 20 && (void*)g_rq_head == snap; tries++) {
-                sched_yield();
-                if ((void*)g_rq_head == snap) usleep(50);
-            }
-        } else {
-            sched_yield();
-        }
-        __llgo2_exitsyscall();
-        return 0;
-    }
+#if LLGO2_HAS_OS
+    __llgo2_entersyscall();
+    llgo2_os_yield();
+    __llgo2_exitsyscall();
+#endif
     return 0;
-#endif
-    if (tls_gosched_depth >= 8) return 0;
-    tls_gosched_depth++;
-    bool ran = sema_try_help_coro();
-    tls_gosched_depth--;
-    return ran ? 1 : 0;
 }
-
-typedef struct llgo2_sema_waiter {
-    struct llgo2_sema_waiter* next;
-    struct llgo2_sema_waiter* prev;
-    uint32_t*                 addr;
-    llgo2_coro*               coro;      // Non-NULL when parked via M:N stackful gopark!
-    _Atomic uint32_t          wake_word; // 2 = parked, 1 = waking, 3 = waker finished
-    uint8_t                   handed_off;
-} llgo2_sema_waiter;
 
 typedef struct __attribute__((aligned(64))) {
     llgo2_fast_mutex   mu;
@@ -197,6 +120,30 @@ typedef struct __attribute__((aligned(64))) {
 } llgo2_sema_root;
 
 static llgo2_sema_root g_sema_roots[64];
+
+static void llgo2_sema_acquire_impl(uint32_t* addr, bool lifo, bool lazy_detach);
+
+static int32_t sema_acquire_leaf_resume(void* leaf_frame, void* ret_out) {
+    (void)leaf_frame; (void)ret_out;
+    llgo2_coro* cur = tls_cur_coro;
+    if (!cur) return 0;
+    uint32_t* addr = cur->leaf_sema.addr;
+    bool lifo = (cur->leaf_arg1 != 0u);
+    bool lazy_detach = (cur->leaf_arg2 != 0u);
+    if (cur->leaf_sema.handed_off) {
+        cur->leaf_sema.handed_off = 0;
+        cur->leaf_sema.addr = NULL;
+        return 0;
+    }
+    __llgo2_tls.susp_frame = NULL;
+    llgo2_sema_acquire_impl(addr, lifo, lazy_detach);
+    if (__llgo2_tls.susp_frame != NULL) {
+        __llgo2_tls.susp_frame = NULL;
+        return 1;
+    }
+    cur->leaf_sema.addr = NULL;
+    return 0;
+}
 
 static inline bool llgo2_can_semacquire(uint32_t* addr) {
     for (;;) {
@@ -225,9 +172,8 @@ void __llgo2_procyield(int32_t cycles) {
 
 bool __llgo2_can_spin(int64_t i) {
     if (i >= 4 || g_gomaxprocs <= 1) return false;
-    int64_t active = atomic_load_explicit(&g_busy_workers, memory_order_relaxed) -
-                     atomic_load_explicit(&g_detached_m_count, memory_order_relaxed);
-    return active <= g_gomaxprocs;
+    return (atomic_load_explicit(&g_idle_p_count, memory_order_relaxed) +
+            atomic_load_explicit(&g_spinning_m_count, memory_order_relaxed)) < (g_gomaxprocs - 1);
 }
 
 static void llgo2_sema_acquire_impl(uint32_t* addr, bool lifo, bool lazy_detach) {
@@ -235,7 +181,11 @@ static void llgo2_sema_acquire_impl(uint32_t* addr, bool lifo, bool lazy_detach)
     if (__builtin_expect(llgo2_can_semacquire(addr), 1)) {
         return;
     }
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_OS
+    bool prof_enabled = lazy_detach
+        ? (__builtin_expect(atomic_load_explicit(&__llgo2_pprof_mutex_rate, memory_order_relaxed) > 0, 0))
+        : (__builtin_expect(atomic_load_explicit(&__llgo2_pprof_block_rate, memory_order_relaxed) > 0, 0));
+    int64_t prof_t0 = prof_enabled ? __llgo2_nanotime() : 0;
     // Brief bounded spin before taking root->mu avoids semaphore queue lock
     // traffic for sub-microsecond RWMutex/Mutex critical sections (~250ns on
     // Apple Silicon ISB), while keeping MESI reads low.
@@ -243,7 +193,15 @@ static void llgo2_sema_acquire_impl(uint32_t* addr, bool lifo, bool lazy_detach)
         for (int spin = 0; spin < 24; spin++) {
             llgo2_cpu_pause();
             if (__atomic_load_n(addr, __ATOMIC_ACQUIRE) > 0) {
-                if (llgo2_can_semacquire(addr)) return;
+                if (llgo2_can_semacquire(addr)) {
+                    if (prof_t0 != 0) {
+                        int64_t dt = __llgo2_nanotime() - prof_t0;
+                        if (dt < 1) dt = 1;
+                        void (*fn)(int64_t, const uintptr_t*, int32_t) = __llgo2_pprof_mutex_stk_fn;
+                        if (fn) fn(dt, NULL, 0);
+                    }
+                    return;
+                }
             }
         }
     }
@@ -264,20 +222,57 @@ static void llgo2_sema_acquire_impl(uint32_t* addr, bool lifo, bool lazy_detach)
         if (llgo2_can_semacquire(addr)) {
             atomic_fetch_sub_explicit(&root->nwait, 1, memory_order_release);
             llgo2_fast_unlock(&root->mu);
+            if (prof_t0 != 0) {
+                int64_t dt = __llgo2_nanotime() - prof_t0;
+                if (dt < 1) dt = 1;
+                if (lazy_detach) {
+                    void (*fn)(int64_t, const uintptr_t*, int32_t) = __llgo2_pprof_mutex_stk_fn;
+                    if (fn) fn(dt, NULL, 0);
+                } else {
+                    void (*fn)(int64_t, const uintptr_t*, int32_t) = __llgo2_pprof_block_stk_fn;
+                    if (fn) fn(dt, NULL, 0);
+                }
+            }
             return;
         }
-#if LLGO2_HAS_STACKFUL
-        llgo2_coro* cur_g = __llgo2_cur_g();
-        bool use_g_park = (cur_g != NULL && cur_g->is_stackful && !cur_g->is_g0 &&
-                           atomic_load_explicit(&g_gmp_active, memory_order_relaxed) != 0);
-#ifndef LLGO2_RT_SINGLE_TU
-        if (use_g_park && !llgo2_gopark_unlock) use_g_park = false;
-#endif
+#if LLGO2_HAS_GMP
+        llgo2_coro* cur_g = tls_cur_coro;
+        bool use_g_park = (cur_g != NULL && __llgo2_tls.no_suspend_depth == 0 &&
+                           atomic_load_explicit(&g_gmp_active, memory_order_relaxed) != 0u);
         if (use_g_park) {
-            w.coro = cur_g;
+            llgo2_sema_waiter* gw = &cur_g->leaf_sema;
+            gw->next = NULL;
+            gw->prev = NULL;
+            gw->addr = addr;
+            gw->coro = cur_g;
+            atomic_store_explicit(&gw->wake_word, 0u, memory_order_relaxed);
+            gw->handed_off = 0;
+            cur_g->leaf_arg1 = lifo ? 1u : 0u;
+            cur_g->leaf_arg2 = lazy_detach ? 1u : 0u;
+            if (lifo) {
+                gw->next = root->head;
+                if (root->head) root->head->prev = gw;
+                else root->tail = gw;
+                root->head = gw;
+            } else {
+                gw->prev = root->tail;
+                if (root->tail) root->tail->next = gw;
+                else root->head = gw;
+                root->tail = gw;
+            }
+            cur_g->leaf_frame.child = NULL;
+            cur_g->leaf_frame.resume_fn = sema_acquire_leaf_resume;
+            cur_g->leaf_frame.state = 1;
+            cur_g->leaf_frame.flags = 0;
+            atomic_store_explicit(&cur_g->wait_reason, LLGO2_WAIT_SEMACQUIRE, memory_order_release);
+            if (__builtin_expect(prof_enabled, 0)) {
+                llgo2_prof_coro_park(cur_g, lazy_detach ? 2u : 1u);
+            }
+            atomic_store_explicit(&cur_g->g_state, LLGO2_G_PARKING, memory_order_release);
+            llgo2_fast_unlock(&root->mu);
+            __llgo2_tls.susp_frame = &cur_g->leaf_frame;
+            return;
         }
-#else
-        bool use_g_park = false;
 #endif
         if (lifo) {
             w.next = root->head;
@@ -290,16 +285,6 @@ static void llgo2_sema_acquire_impl(uint32_t* addr, bool lifo, bool lazy_detach)
             else root->head = &w;
             root->tail = &w;
         }
-#if LLGO2_HAS_STACKFUL
-        if (use_g_park) {
-            // M:N user-space park: zero OS thread blocking, zero futex syscall!
-            llgo2_gopark_unlock(&root->mu, LLGO2_WAIT_SEMACQUIRE);
-            if (w.handed_off || llgo2_can_semacquire(addr)) {
-                return;
-            }
-            continue;
-        }
-#endif
         llgo2_fast_unlock(&root->mu);
 
         // Spin briefly on our stack-private wake_word (disjoint cache line from
@@ -317,9 +302,6 @@ static void llgo2_sema_acquire_impl(uint32_t* addr, bool lifo, bool lazy_detach)
         uint32_t expected = 0u;
         if (atomic_compare_exchange_strong_explicit(&w.wake_word, &expected, 2u,
                 memory_order_acq_rel, memory_order_acquire)) {
-            extern void __llgo2_tls_lq_flush(void);
-            __llgo2_tls_lq_flush();
-
             llgo2_m_state* my_m = __llgo2_cur_m();
             if (my_m) {
                 if (!my_m->gc_stack_hi) my_m->gc_stack_hi = llgo2_current_stack_top();
@@ -333,9 +315,10 @@ static void llgo2_sema_acquire_impl(uint32_t* addr, bool lifo, bool lazy_detach)
             // & starvation-mode storms), while sysmon still detaches any thread
             // continuously blocked for >= 5ms with queued g_rq work (deadlock-free).
             bool use_lazy = lazy_detach && my_m != NULL &&
-                            atomic_load_explicit(&my_m->busy_depth, memory_order_relaxed) > 0 &&
+                            atomic_load_explicit(&my_m->cur_p, memory_order_relaxed) != NULL &&
                             g_gomaxprocs > 1;
             if (use_lazy) {
+                llgo2_m_enter_gc_idle(my_m);
                 atomic_store_explicit(&my_m->in_c_since, 1u, memory_order_relaxed);
             } else {
                 __llgo2_entersyscall();
@@ -345,6 +328,7 @@ static void llgo2_sema_acquire_impl(uint32_t* addr, bool lifo, bool lazy_detach)
             }
             if (use_lazy) {
                 atomic_store_explicit(&my_m->in_c_since, 0u, memory_order_seq_cst);
+                llgo2_m_exit_gc_idle(my_m);
                 if (__builtin_expect(atomic_load_explicit(&my_m->detached, memory_order_seq_cst) != 0, 0)) {
                     __llgo2_exitsyscall_slow(my_m);
                 }
@@ -362,6 +346,17 @@ finish_wait:
             llgo2_cpu_pause();
         }
         if (w.handed_off || llgo2_can_semacquire(addr)) {
+            if (prof_t0 != 0) {
+                int64_t dt = __llgo2_nanotime() - prof_t0;
+                if (dt < 1) dt = 1;
+                if (lazy_detach) {
+                    void (*fn)(int64_t, const uintptr_t*, int32_t) = __llgo2_pprof_mutex_stk_fn;
+                    if (fn) fn(dt, NULL, 0);
+                } else {
+                    void (*fn)(int64_t, const uintptr_t*, int32_t) = __llgo2_pprof_block_stk_fn;
+                    if (fn) fn(dt, NULL, 0);
+                }
+            }
             return;
         }
     }
@@ -468,7 +463,7 @@ void __llgo2_sema_release_ex(uint32_t* addr, bool handoff) {
         llgo2_fast_unlock(&g_synctest_sema_mu);
     }
     __atomic_fetch_add(addr, 1, __ATOMIC_SEQ_CST);
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_OS
     llgo2_sema_root* root = &g_sema_roots[(((uintptr_t)addr) >> 3) & 63u];
     if (__builtin_expect(atomic_load_explicit(&root->nwait, memory_order_seq_cst) == 0, 1)) {
         return;
@@ -503,7 +498,7 @@ void __llgo2_sema_release_ex(uint32_t* addr, bool handoff) {
     w->handed_off = 1;
     llgo2_coro* wake_g = w->coro;
     llgo2_fast_unlock(&root->mu);
-#if LLGO2_HAS_STACKFUL
+#if LLGO2_HAS_GMP
     if (wake_g != NULL) {
 #ifndef LLGO2_RT_SINGLE_TU
         if (llgo2_goready)
@@ -527,14 +522,14 @@ void __llgo2_sema_release(uint32_t* addr) {
 // Per-P mutual exclusion for sync.Pool's runtime_procPin / runtime_procUnpin.
 // Fast path in GMP mode: current M exclusively owns cur_p (0 atomics, 0 mutexes!).
 // Fallback for non-GMP / detached threads: sharded 4-byte llgo2_fast_mutex.
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_OS
 static llgo2_fast_mutex g_pin_mu[64];
 static _Atomic int64_t g_pin_tid_seq = 0;
 static LLGO2_TLS int64_t tls_pin_tid = -1;
 #endif
 
 int64_t __llgo2_cur_pid(void) {
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_OS
     llgo2_m_state* m = __llgo2_tls_m_state;
     if (__builtin_expect(m != NULL, 1)) {
         llgo2_p* p = atomic_load_explicit(&m->cur_p, memory_order_relaxed);
@@ -554,7 +549,7 @@ int64_t __llgo2_cur_pid(void) {
 }
 
 int64_t __llgo2_proc_pin(void) {
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_OS
     llgo2_m_state* m = __llgo2_tls_m_state;
     if (__builtin_expect(m != NULL, 1)) {
         if (m->pin_depth > 0) {
@@ -590,7 +585,7 @@ int64_t __llgo2_proc_pin(void) {
 }
 
 void __llgo2_proc_unpin(void) {
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_OS
     llgo2_m_state* m = __llgo2_tls_m_state;
     if (__builtin_expect(m == NULL || m->pin_depth <= 0, 0)) return;
     m->pin_depth--;
@@ -604,9 +599,99 @@ void __llgo2_proc_unpin(void) {
 // --- OS / Syscall / Time / Args / Env runtime hooks for real GOROOT syscall, time, os ---
 
 int32_t cliteErrno(void) {
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_OS
     return (int32_t)errno;
 #else
+    return 0;
+#endif
+}
+
+uintptr_t __llgo2_win_syscalln(uintptr_t fn, const uintptr_t* args, int64_t n, uintptr_t* out_r1, uintptr_t* out_r2) {
+#if LLGO2_HAS_WINDOWS
+    uintptr_t a[18] = {0};
+    if (args && n > 0) {
+        int64_t k = n > 18 ? 18 : n;
+        for (int64_t i = 0; i < k; i++) a[i] = args[i];
+    }
+    typedef uintptr_t (*win_fn18_t)(
+        uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
+        uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
+        uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+    __llgo2_entersyscall();
+    uintptr_t r1 = ((win_fn18_t)fn)(
+        a[0], a[1], a[2], a[3], a[4], a[5],
+        a[6], a[7], a[8], a[9], a[10], a[11],
+        a[12], a[13], a[14], a[15], a[16], a[17]);
+    DWORD err = GetLastError();
+    __llgo2_exitsyscall();
+    if (out_r1) *out_r1 = r1;
+    if (out_r2) *out_r2 = 0;
+    return (uintptr_t)err;
+#else
+    (void)fn; (void)args; (void)n;
+    if (out_r1) *out_r1 = 0;
+    if (out_r2) *out_r2 = 0;
+    return 0;
+#endif
+}
+
+void* __llgo2_win_loadlibraryexw_addr(void) {
+#if LLGO2_HAS_WINDOWS
+    return (void*)(uintptr_t)&LoadLibraryExW;
+#else
+    return NULL;
+#endif
+}
+
+void* __llgo2_win_getprocaddress_addr(void) {
+#if LLGO2_HAS_WINDOWS
+    return (void*)(uintptr_t)&GetProcAddress;
+#else
+    return NULL;
+#endif
+}
+
+int64_t __llgo2_win_qpc(void) {
+#if LLGO2_HAS_WINDOWS
+    LARGE_INTEGER cnt;
+    QueryPerformanceCounter(&cnt);
+    return (int64_t)cnt.QuadPart;
+#else
+    return 0;
+#endif
+}
+
+int64_t __llgo2_win_qpf(void) {
+#if LLGO2_HAS_WINDOWS
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    return (int64_t)freq.QuadPart;
+#else
+    return 0;
+#endif
+}
+
+int32_t __llgo2_win_is_proc_feature(uint32_t feature) {
+#if LLGO2_HAS_WINDOWS
+    return IsProcessorFeaturePresent((DWORD)feature) ? 1 : 0;
+#else
+    (void)feature;
+    return 0;
+#endif
+}
+
+int64_t __llgo2_win_get_system_dir(char* buf, int64_t cap) {
+#if LLGO2_HAS_WINDOWS
+    if (!buf || cap <= 1) return 0;
+    WCHAR wbuf[512];
+    UINT n = GetSystemDirectoryW(wbuf, 512);
+    if (n == 0 || n >= 512) return 0;
+    int ulen = WideCharToMultiByte(CP_UTF8, 0, wbuf, (int)n, buf, (int)(cap - 1), NULL, NULL);
+    if (ulen <= 0) return 0;
+    buf[ulen] = '\0';
+    return (int64_t)ulen;
+#else
+    (void)buf; (void)cap;
     return 0;
 #endif
 }
@@ -664,8 +749,73 @@ uintptr_t __llgo2_darwin_syscalln(uintptr_t fn, const uintptr_t* args, int64_t n
 #endif
 }
 
+#if defined(__linux__)
+#ifndef CLONE_VM
+#define CLONE_VM 0x00000100u
+#endif
+#ifndef CLONE_VFORK
+#define CLONE_VFORK 0x00004000u
+#endif
+#endif
+
+uintptr_t __llgo2_linux_syscall6(uintptr_t trap, uintptr_t a1, uintptr_t a2, uintptr_t a3,
+                                 uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t* err_out) {
+#if defined(__linux__)
+    long r = syscall((long)trap, a1, a2, a3, a4, a5, a6);
+    if (r < 0) {
+        if (err_out) *err_out = (uintptr_t)errno;
+        return (uintptr_t)-1;
+    }
+    if (err_out) *err_out = 0;
+    return (uintptr_t)r;
+#else
+    (void)trap; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    if (err_out) *err_out = 38; // ENOSYS
+    return (uintptr_t)-1;
+#endif
+}
+
+uintptr_t __llgo2_linux_raw_vfork_syscall(uintptr_t trap, uintptr_t a1, uintptr_t a2, uintptr_t a3,
+                                          uintptr_t* err_out) {
+#if defined(__linux__)
+    // Clear CLONE_VM|CLONE_VFORK when invoked via a C wrapper so the child gets
+    // a copy-on-write stack instead of sharing the parent's LLVM/C frame before execve.
+    if (trap == (uintptr_t)SYS_clone && a2 == 0) {
+        a1 &= ~(uintptr_t)(CLONE_VM | CLONE_VFORK);
+    }
+#ifdef SYS_clone3
+    uint64_t clone3_buf[32];
+    if (trap == (uintptr_t)SYS_clone3 && a1 != 0 && a2 >= sizeof(uint64_t) && a2 <= sizeof(clone3_buf)) {
+        memcpy(clone3_buf, (const void*)a1, (size_t)a2);
+        clone3_buf[0] &= ~(uint64_t)(CLONE_VM | CLONE_VFORK);
+        a1 = (uintptr_t)clone3_buf;
+    }
+#endif
+    long r = syscall((long)trap, a1, a2, a3);
+    if (r < 0) {
+        if (err_out) *err_out = (uintptr_t)errno;
+        return (uintptr_t)-1;
+    }
+    if (err_out) *err_out = 0;
+    return (uintptr_t)r;
+#else
+    (void)trap; (void)a1; (void)a2; (void)a3;
+    if (err_out) *err_out = 38; // ENOSYS
+    return (uintptr_t)-1;
+#endif
+}
+
 void __llgo2_realtime_now(int64_t* out_sec, int32_t* out_nsec, int64_t* out_mono) {
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_WINDOWS
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    uint64_t t100ns = ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
+    const uint64_t kEpochDiff = 116444736000000000ULL;
+    uint64_t unix100ns = (t100ns >= kEpochDiff) ? (t100ns - kEpochDiff) : 0ULL;
+    if (out_sec) *out_sec = (int64_t)(unix100ns / 10000000ULL);
+    if (out_nsec) *out_nsec = (int32_t)((unix100ns % 10000000ULL) * 100ULL);
+    if (out_mono) *out_mono = __llgo2_time_ns();
+#elif LLGO2_HAS_PTHREAD
     struct timespec rt, mt;
     clock_gettime(CLOCK_REALTIME, &rt);
     clock_gettime(LLGO2_CLOCK_MONO, &mt);
@@ -681,7 +831,35 @@ void __llgo2_realtime_now(int64_t* out_sec, int32_t* out_nsec, int64_t* out_mono
 
 void __llgo2_sleep_ns(int64_t ns) {
     if (ns <= 0) return;
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_WINDOWS
+    llgo2_m_state* my_m = __llgo2_cur_m();
+    if (my_m) {
+        if (!my_m->gc_stack_hi) my_m->gc_stack_hi = llgo2_current_stack_top();
+        atomic_store_explicit(&my_m->wait_reason, LLGO2_WAIT_SLEEP, memory_order_release);
+        atomic_store_explicit(&my_m->parked_fp, (uintptr_t)__builtin_frame_address(0), memory_order_release);
+    }
+    __llgo2_entersyscall();
+    HANDLE h = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (h != NULL) {
+        LARGE_INTEGER due;
+        int64_t ticks = (ns + 99LL) / 100LL;
+        if (ticks < 1) ticks = 1;
+        due.QuadPart = -ticks;
+        if (SetWaitableTimer(h, &due, 0, NULL, NULL, FALSE)) {
+            WaitForSingleObject(h, INFINITE);
+        }
+        CloseHandle(h);
+    } else {
+        DWORD ms = (DWORD)((ns + 999999LL) / 1000000LL);
+        Sleep(ms > 0 ? ms : 1u);
+    }
+    __llgo2_exitsyscall();
+    my_m = __llgo2_cur_m();
+    if (my_m) {
+        atomic_store_explicit(&my_m->parked_fp, 0u, memory_order_release);
+        atomic_store_explicit(&my_m->wait_reason, LLGO2_WAIT_RUNNING, memory_order_release);
+    }
+#elif LLGO2_HAS_PTHREAD
     struct timespec req;
     req.tv_sec = ns / 1000000000LL;
     req.tv_nsec = ns % 1000000000LL;
@@ -711,13 +889,13 @@ uint32_t __llgo2_timer_seq(void) {
 
 void __llgo2_timer_wake(void) {
     atomic_fetch_add_explicit(&g_timer_wake_seq, 1u, memory_order_release);
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_OS
     llgo2_futex_wake(&g_timer_wake_seq, 1);
 #endif
 }
 
 void __llgo2_timer_wait(uint32_t expected_seq, int64_t wait_ns) {
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_OS
     if (atomic_load_explicit(&g_timer_wake_seq, memory_order_acquire) != expected_seq) return;
     llgo2_m_state* my_m = __llgo2_cur_m();
     if (my_m) {
@@ -762,19 +940,78 @@ int64_t __llgo2_executable_path(char* buf, int64_t cap);
 // if package `os` is NOT linked, this weak symbol resolves cleanly with zero
 // undefined-symbol errors.
 #if defined(__APPLE__)
-__attribute__((weak)) llgo2_string llgo2_os_executable_path __asm__("_os.executablePath") = { NULL, 0 };
-#else
+__attribute__((weak, visibility("default"))) llgo2_string llgo2_os_executable_path __asm__("_os.executablePath") = { NULL, 0 };
+#elif defined(_WIN32)
 __attribute__((weak)) llgo2_string llgo2_os_executable_path __asm__("os.executablePath") = { NULL, 0 };
+#else
+__attribute__((weak, visibility("default"))) llgo2_string llgo2_os_executable_path __asm__("os.executablePath") = { NULL, 0 };
 #endif
-static char g_llgo2_exec_path_buf[4096];
 
 LLGO2_RT_DEF uint8_t g_sigpipe_inherited_ign = 0;
+static char g_llgo2_exec_path_buf[4096];
+
+#if LLGO2_HAS_WINDOWS
+extern int64_t __llgo2_dladdr_name(uintptr_t pc, char* out, int64_t cap, uintptr_t* entry_out);
+
+static LONG WINAPI llgo2_win_unhandled_exc(EXCEPTION_POINTERS* ep) {
+    if (!ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    uintptr_t pc = 0, sp = 0, lr = 0;
+    uintptr_t x0 = 0, x1 = 0, x2 = 0, x3 = 0;
+    if (ep->ContextRecord) {
+#if defined(_M_ARM64) || defined(__aarch64__) || defined(__arm64__)
+        pc = (uintptr_t)ep->ContextRecord->Pc;
+        sp = (uintptr_t)ep->ContextRecord->Sp;
+        lr = (uintptr_t)ep->ContextRecord->Lr;
+        x0 = (uintptr_t)ep->ContextRecord->X[0];
+        x1 = (uintptr_t)ep->ContextRecord->X[1];
+        x2 = (uintptr_t)ep->ContextRecord->X[2];
+        x3 = (uintptr_t)ep->ContextRecord->X[3];
+#elif defined(_M_X64) || defined(__x86_64__)
+        pc = (uintptr_t)ep->ContextRecord->Rip;
+        sp = (uintptr_t)ep->ContextRecord->Rsp;
+#endif
+    }
+    uintptr_t faddr = 0;
+    if (ep->ExceptionRecord->NumberParameters >= 2) {
+        faddr = (uintptr_t)ep->ExceptionRecord->ExceptionInformation[1];
+    }
+    char sym[256];
+    sym[0] = '\0';
+    uintptr_t ent = 0;
+    if (pc != 0) {
+        __llgo2_dladdr_name(pc, sym, (int64_t)sizeof(sym), &ent);
+    }
+    char lrsym[256];
+    lrsym[0] = '\0';
+    uintptr_t lrent = 0;
+    if (lr != 0) {
+        __llgo2_dladdr_name(lr, lrsym, (int64_t)sizeof(lrsym), &lrent);
+    }
+    fprintf(stderr, "llgo2 win32 exception code=0x%08lx pc=0x%llx sp=0x%llx lr=0x%llx addr=0x%llx sym=%s+0x%llx lrsym=%s+0x%llx x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx\n",
+            (unsigned long)code,
+            (unsigned long long)pc, (unsigned long long)sp, (unsigned long long)lr,
+            (unsigned long long)faddr,
+            sym[0] ? sym : "<unknown>",
+            ent ? (unsigned long long)(pc - ent) : 0ULL,
+            lrsym[0] ? lrsym : "<unknown>",
+            (lrent && lr >= lrent) ? (unsigned long long)(lr - lrent) : 0ULL,
+            (unsigned long long)x0, (unsigned long long)x1,
+            (unsigned long long)x2, (unsigned long long)x3);
+    fflush(stderr);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
 
 void __llgo2_rt_init_args(int32_t argc, char** argv) {
     g_argc = argc;
     g_argv = argv;
+#if LLGO2_HAS_WINDOWS
+    SetUnhandledExceptionFilter(llgo2_win_unhandled_exc);
+#endif
     int64_t ep_len = __llgo2_executable_path(g_llgo2_exec_path_buf, (int64_t)sizeof(g_llgo2_exec_path_buf));
     if (ep_len > 0) {
+        g_llgo2_exec_path_buf[ep_len] = '\0';
         llgo2_os_executable_path.data = g_llgo2_exec_path_buf;
         llgo2_os_executable_path.len = ep_len;
     }
@@ -807,7 +1044,13 @@ const char* __llgo2_arg_ptr(int64_t idx, int64_t* out_len) {
 }
 
 int64_t __llgo2_env_count(void) {
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_WINDOWS
+    char** ep = _environ;
+    if (!ep) return 0;
+    int64_t n = 0;
+    while (ep[n]) n++;
+    return n;
+#elif LLGO2_HAS_PTHREAD
     if (!environ) return 0;
     int64_t n = 0;
     while (environ[n]) n++;
@@ -818,7 +1061,21 @@ int64_t __llgo2_env_count(void) {
 }
 
 const char* __llgo2_env_ptr(int64_t idx, int64_t* out_len) {
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_WINDOWS
+    char** ep = _environ;
+    if (!ep || idx < 0) {
+        if (out_len) *out_len = 0;
+        return "";
+    }
+    int64_t n = 0;
+    while (ep[n]) {
+        if (n == idx) {
+            if (out_len) *out_len = (int64_t)strlen(ep[n]);
+            return ep[n];
+        }
+        n++;
+    }
+#elif LLGO2_HAS_PTHREAD
     if (!environ || idx < 0) {
         if (out_len) *out_len = 0;
         return "";
@@ -839,7 +1096,19 @@ const char* __llgo2_env_ptr(int64_t idx, int64_t* out_len) {
 }
 
 void __llgo2_setenv(const char* k, int64_t klen, const char* v, int64_t vlen) {
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_WINDOWS
+    if (!k || klen <= 0) return;
+    char* ks = (char*)malloc((size_t)klen + 1);
+    char* vs = (char*)malloc((size_t)vlen + 1);
+    if (!ks || !vs) { free(ks); free(vs); return; }
+    memcpy(ks, k, (size_t)klen);
+    ks[klen] = '\0';
+    if (v && vlen > 0) memcpy(vs, v, (size_t)vlen);
+    vs[vlen] = '\0';
+    _putenv_s(ks, vs);
+    free(ks);
+    free(vs);
+#elif LLGO2_HAS_PTHREAD
     if (!k || klen <= 0) return;
     char* ks = (char*)malloc((size_t)klen + 1);
     char* vs = (char*)malloc((size_t)vlen + 1);
@@ -856,7 +1125,15 @@ void __llgo2_setenv(const char* k, int64_t klen, const char* v, int64_t vlen) {
 }
 
 void __llgo2_unsetenv(const char* k, int64_t klen) {
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_WINDOWS
+    if (!k || klen <= 0) return;
+    char* ks = (char*)malloc((size_t)klen + 1);
+    if (!ks) return;
+    memcpy(ks, k, (size_t)klen);
+    ks[klen] = '\0';
+    _putenv_s(ks, "");
+    free(ks);
+#elif LLGO2_HAS_PTHREAD
     if (!k || klen <= 0) return;
     char* ks = (char*)malloc((size_t)klen + 1);
     memcpy(ks, k, (size_t)klen);
@@ -872,6 +1149,16 @@ void __llgo2_exit(int32_t code) {
     exit(code);
 }
 
+void __llgo2_exit_fast(int32_t code) {
+#if (defined(__APPLE__) || defined(__linux__)) && LLGO2_HAS_PTHREAD
+    fflush(stdout);
+    fflush(stderr);
+    _exit(code);
+#else
+    exit(code);
+#endif
+}
+
 void __llgo2_memclr(void* ptr, int64_t size) {
     if (ptr && size > 0) {
         if (size >= (int64_t)sizeof(void*)) llgo2_wb_range(ptr, size);
@@ -880,7 +1167,11 @@ void __llgo2_memclr(void* ptr, int64_t size) {
 }
 
 int64_t __llgo2_getpagesize(void) {
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_WINDOWS
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return si.dwPageSize > 0 ? (int64_t)si.dwPageSize : 4096;
+#elif LLGO2_HAS_PTHREAD
     return (int64_t)getpagesize();
 #else
     return 4096;
@@ -889,7 +1180,15 @@ int64_t __llgo2_getpagesize(void) {
 
 int64_t __llgo2_executable_path(char* buf, int64_t cap) {
     if (!buf || cap <= 1) return 0;
-#ifdef __APPLE__
+#if LLGO2_HAS_WINDOWS
+    WCHAR wbuf[1024];
+    DWORD n = GetModuleFileNameW(NULL, wbuf, 1024);
+    if (n == 0 || n >= 1024) return 0;
+    int ulen = WideCharToMultiByte(CP_UTF8, 0, wbuf, (int)n, buf, (int)(cap - 1), NULL, NULL);
+    if (ulen <= 0) return 0;
+    buf[ulen] = '\0';
+    return (int64_t)ulen;
+#elif defined(__APPLE__)
     uint32_t sz = (uint32_t)cap;
     if (_NSGetExecutablePath(buf, &sz) == 0) {
         return (int64_t)strlen(buf);

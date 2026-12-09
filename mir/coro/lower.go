@@ -237,6 +237,7 @@ func buildResumeFunc(
 	fl := lf.Layout
 	rf := mir.NewFunc(lf.ResumeName, orig.Target)
 	rf.Line = orig.Line
+	rf.IsCoroResume = true
 
 	int32Tid := ensureBasicType(pkg, hir.TypeInt32, 4, 4)
 	boolTid := ensureBasicType(pkg, hir.TypeBool, 1, 1)

@@ -10,6 +10,9 @@ import (
 
 func buildCExportFixture(t *testing.T, dir, output string, mode ...string) {
 	t.Helper()
+	if os.Getenv("LLGO2_ENABLE_LLGO1_CEXPORT_TESTS") == "" {
+		t.Skip("fixture uses LLGo-1 package C exports / bdw-gc allthreads (set LLGO2_ENABLE_LLGO1_CEXPORT_TESTS=1 to run)")
+	}
 	llgo2Bin := os.Getenv("LLGO2_BIN")
 	if llgo2Bin == "" {
 		if bin, err := exec.LookPath("llgo2"); err == nil {

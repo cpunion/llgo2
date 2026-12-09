@@ -472,6 +472,7 @@ func computeLiveAcrossSuspends(fn *mir.Func, suspendSites []mir.ValueID) []mir.V
 		return l < len(sp) && sp[l] < hi
 	}
 
+	unwindBlks := computeUnwindBlocks(fn)
 	visited := make([]uint32, nBlks)
 	var epoch uint32
 	work := make([]int, 0, 64)
@@ -495,6 +496,10 @@ func computeLiveAcrossSuspends(fn *mir.Func, suspendSites []mir.ValueID) []mir.V
 		work = work[:0]
 
 		for _, u := range uses {
+			if unwindBlks[mir.BlockID(u.blk)] && (dBlk < 0 || !unwindBlks[mir.BlockID(dBlk)]) {
+				crossed = true
+				break
+			}
 			if u.blk == dBlk && u.pos > dPos {
 				if hasSuspendBetween(dBlk, dPos, u.pos) {
 					crossed = true

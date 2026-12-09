@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xgo-dev/llgo2/backend"
 	"github.com/xgo-dev/llgo2/backend/llvm"
@@ -196,11 +197,14 @@ func main() {
 	defer be.Close()
 
 	outBin := filepath.Join(dir, "m21edge")
+	if runtime.GOOS == "windows" {
+		outBin += ".exe"
+	}
 	_, err = driver.BuildModule(driver.BuildModuleRequest{
 		ModuleDir:  dir,
 		EntryPkg:   ".",
 		OutputPath: outBin,
-		CacheDir:   filepath.Join(dir, "cache"),
+		CacheDir:   sharedTestCacheDir(t),
 		Target:     spec,
 		Backend:    be,
 		GOROOT:     runtime.GOROOT(),
@@ -210,7 +214,9 @@ func main() {
 	if err != nil {
 		t.Fatalf("BuildModule failed: %v", err)
 	}
-	out, err := exec.CommandContext(context.Background(), outBin).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, outBin).CombinedOutput()
 	if err != nil {
 		t.Fatalf("run failed: %v\n%s", err, out)
 	}
@@ -234,7 +240,7 @@ func TestM21UnmodifiedGOROOTStdlibSmoke(t *testing.T) {
 	}
 	defer be.Close()
 
-	cacheDir := filepath.Join(t.TempDir(), "cache")
+	cacheDir := sharedTestCacheDir(t)
 	rtC := runtimeCPath(t)
 	pkgs := []string{"errors", "math/bits", "hash/crc32", "encoding/base32"}
 	for _, pkg := range pkgs {
@@ -252,7 +258,7 @@ func TestM21UnmodifiedGOROOTStdlibSmoke(t *testing.T) {
 				Opts:     backend.Options{OptLevel: backend.OptO2},
 				CacheDir: cacheDir,
 				RuntimeC: rtC,
-				Args:     []string{"-test.short"},
+				Args:     []string{"-test.short", "-test.v"},
 			})
 			if err != nil {
 				t.Fatalf("TestModule(%s) error: %v", pkg, err)

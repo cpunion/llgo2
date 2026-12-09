@@ -94,13 +94,26 @@ func ParseDirectives(sources []frontend.SourceFile, spec *target.Spec) Directive
 		if !fileImportsC(sf.Src) {
 			continue
 		}
+		inBlockComment := false
 		for _, line := range strings.Split(sf.Src, "\n") {
 			t := strings.TrimSpace(line)
-			if strings.HasPrefix(t, "//") {
+			if inBlockComment {
+				if endIdx := strings.Index(t, "*/"); endIdx >= 0 {
+					inBlockComment = false
+					t = t[:endIdx]
+				}
+				t = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(t), "*"))
+			} else if strings.HasPrefix(t, "//") {
 				t = strings.TrimSpace(strings.TrimPrefix(t, "//"))
-			} else if strings.HasPrefix(t, "/*") {
-				t = strings.TrimSpace(strings.TrimPrefix(t, "/*"))
-				t = strings.TrimSpace(strings.TrimSuffix(t, "*/"))
+			} else if idx := strings.Index(t, "/*"); idx >= 0 {
+				rest := t[idx+2:]
+				if endIdx := strings.Index(rest, "*/"); endIdx >= 0 {
+					t = rest[:endIdx]
+				} else {
+					inBlockComment = true
+					t = rest
+				}
+				t = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(t), "*"))
 			} else {
 				continue
 			}
@@ -270,6 +283,9 @@ func Process(req Request) (*Result, error) {
 	cmd := exec.Command(goBin, args...)
 	cmd.Dir = req.PkgDir
 	if out, err := cmd.CombinedOutput(); err != nil {
+		if req.Mode == ModeBindings && isUnsupportedBindingFlag(string(out)) {
+			return preprocessBindingsFallback(req, cgoFiles, plainGo, ldflags)
+		}
 		return nil, fmt.Errorf("cgo: %s failed: %v\n%s", strings.Join(args, " "), err, string(out))
 	}
 
@@ -351,11 +367,20 @@ func Process(req Request) (*Result, error) {
 		res.AsmFiles = append(res.AsmFiles, frontend.SourceFile{Name: p, Src: string(data)})
 	}
 
+	targetOS := ""
 	targetFP := "host"
 	if req.Target != nil {
+		targetOS = req.Target.GOOS
 		targetFP = req.Target.Fingerprint()
 	}
 	cFlags := append([]string{"-O2", "-I" + objDir, "-I" + req.PkgDir}, cflags...)
+	if req.Target == nil || (!req.Target.IsWasm() && !req.Target.Embedded) {
+		if req.Target != nil && req.Target.GOOS == "windows" {
+			cFlags = append(cFlags, "-fno-omit-frame-pointer", "-mno-omit-leaf-frame-pointer")
+		} else {
+			cFlags = append(cFlags, "-funwind-tables", "-fexceptions", "-fno-omit-frame-pointer", "-mno-omit-leaf-frame-pointer")
+		}
+	}
 	if req.EnableLTO {
 		cFlags = append([]string{"-flto=thin"}, cFlags...)
 	}
@@ -364,6 +389,7 @@ func Process(req Request) (*Result, error) {
 			WorkDir:    req.PkgDir,
 			SourcePath: cp,
 			Flags:      cFlags,
+			TargetOS:   targetOS,
 			TargetFP:   targetFP,
 			CacheDir:   req.CacheDir,
 			TempDir:    objDir,
@@ -404,6 +430,7 @@ func Process(req Request) (*Result, error) {
 					WorkDir:    req.PkgDir,
 					SourcePath: cp,
 					Flags:      cFlags,
+					TargetOS:   targetOS,
 					TargetFP:   targetFP,
 					CacheDir:   req.CacheDir,
 					TempDir:    objDir,

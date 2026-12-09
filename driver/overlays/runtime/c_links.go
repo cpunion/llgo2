@@ -6,6 +6,7 @@ import "unsafe"
 
 // C runtime bridges implemented in runtime/c/llgo2_rt.c.
 
+//llgo:nonblocking
 //go:linkname gcCollect C.__llgo2_gc_collect
 func gcCollect()
 
@@ -92,6 +93,15 @@ func rtMutexTryLock(state *int64) bool
 //llgo:nonblocking
 //go:linkname rtMutexUnlock C.__llgo2_mutex_unlock
 func rtMutexUnlock(state *int64)
+
+//go:linkname rtAtomicLoadAcq32 internal/runtime/atomic.LoadAcq
+func rtAtomicLoadAcq32(ptr *uint32) uint32
+
+//go:linkname rtAtomicStoreRel32 internal/runtime/atomic.StoreRel
+func rtAtomicStoreRel32(ptr *uint32, val uint32)
+
+//go:linkname rtAtomicAdd32 internal/runtime/atomic.Xadd
+func rtAtomicAdd32(ptr *uint32, delta int32) uint32
 
 //go:linkname rtAtomicLoad64 internal/runtime/atomic.Load64
 func rtAtomicLoad64(p *int64) int64
@@ -202,6 +212,18 @@ func rtRealtimeNow(sec *int64, nsec *int32, mono *int64)
 //go:linkname rtSleepNs C.__llgo2_sleep_ns
 func rtSleepNs(ns int64)
 
+//llgo:nonblocking
+//go:linkname rtSleepParkBegin C.__llgo2_sleep_park_begin
+func rtSleepParkBegin() unsafe.Pointer
+
+//llgo:nonblocking
+//go:linkname rtSleepParkCommit C.__llgo2_sleep_park_commit
+func rtSleepParkCommit(coro unsafe.Pointer)
+
+//llgo:nonblocking
+//go:linkname rtSleepWakeCoro C.__llgo2_sleep_wake_coro
+func rtSleepWakeCoro(coro unsafe.Pointer)
+
 //go:linkname rtArgCount C.__llgo2_arg_count
 func rtArgCount() int64
 
@@ -244,6 +266,14 @@ func rtReflectResolveOff(base unsafe.Pointer, off int32) unsafe.Pointer
 //go:linkname rtReflectcall C.__llgo2_reflectcall
 func rtReflectcall(stackArgsType, fn, stackArgs unsafe.Pointer, stackArgsSize, stackRetOffset, frameSize uint32, regArgs unsafe.Pointer)
 
+//go:linkname rtCoroNoSuspendEnter C.__llgo2_coro_nosuspend_enter
+//llgo:nonblocking
+func rtCoroNoSuspendEnter()
+
+//go:linkname rtCoroNoSuspendExit C.__llgo2_coro_nosuspend_exit
+//llgo:nonblocking
+func rtCoroNoSuspendExit()
+
 //go:linkname rtSchedDone C.__llgo2_sched_done
 func rtSchedDone() int32
 
@@ -252,6 +282,12 @@ func rtNumGoroutine() int64
 
 //go:linkname rtNetpollOpen C.__llgo2_netpoll_open
 func rtNetpollOpen(fd int32) unsafe.Pointer
+
+//go:linkname rtNetpollOpenEx C.__llgo2_netpoll_open_ex
+func rtNetpollOpenEx(fd uintptr, outErr *int32) unsafe.Pointer
+
+//go:linkname rtNetpollWaitCanceled C.__llgo2_netpoll_wait_canceled
+func rtNetpollWaitCanceled(ctx unsafe.Pointer, mode int32)
 
 //go:linkname rtNetpollClose C.__llgo2_netpoll_close
 func rtNetpollClose(ctx unsafe.Pointer)
@@ -262,11 +298,15 @@ func rtNetpollReset(ctx unsafe.Pointer, mode int32) int32
 //go:linkname rtNetpollSetDeadline C.__llgo2_netpoll_set_deadline
 func rtNetpollSetDeadline(ctx unsafe.Pointer, d int64, mode int32)
 
+//llgo:nonblocking
+//go:linkname rtNetpollWakeDeadline C.__llgo2_netpoll_wake_deadline
+func rtNetpollWakeDeadline(ctx unsafe.Pointer, mode int32)
+
 //go:linkname rtNetpollUnblock C.__llgo2_netpoll_unblock
 func rtNetpollUnblock(ctx unsafe.Pointer)
 
 //go:linkname rtNetpollWait C.__llgo2_netpoll_wait
-func rtNetpollWait(ctx unsafe.Pointer, mode int32) int32
+func rtNetpollWait(ctx unsafe.Pointer, mode int32) int
 
 //go:linkname rtNotifyAdd C.__llgo2_notify_add
 func rtNotifyAdd(l unsafe.Pointer) uint32
@@ -312,6 +352,9 @@ func rtStackAllCapture(out *uintptr, cap int64) int64
 
 //go:linkname rtSigEnable C.__llgo2_sig_enable
 func rtSigEnable(sig uint32)
+
+//go:linkname rtGetAuxv C.__llgo2_get_auxv
+func rtGetAuxv(out *uintptr, cap int64) int64
 
 //go:linkname rtSigDisable C.__llgo2_sig_disable
 func rtSigDisable(sig uint32)
@@ -364,6 +407,27 @@ func rtPprofSetLabel(p unsafe.Pointer)
 //go:linkname rtPprofGetLabel C.__llgo2_pprof_get_label
 func rtPprofGetLabel() unsafe.Pointer
 
+//go:linkname rtPprofGoroutines C.__llgo2_pprof_goroutines
+func rtPprofGoroutines(outPCs *uintptr, outDepths *int64, outLabels *unsafe.Pointer, maxG, maxFrames int64) int64
+
+//go:linkname rtPprofReadThreadCreate C.__llgo2_pprof_read_thread_create
+func rtPprofReadThreadCreate(outPCs *uintptr, outDepths *int64, maxRecs, maxFrames int64) int64
+
+//go:linkname rtPprofSetBlockRate C.__llgo2_pprof_set_block_rate
+func rtPprofSetBlockRate(rate int64)
+
+//go:linkname rtPprofReadBlock C.__llgo2_pprof_read_block
+func rtPprofReadBlock(outCounts, outCycles *int64, outPCs *uintptr, outDepths *int64, maxRecs, maxFrames int64) int64
+
+//go:linkname rtPprofSetMutexFraction C.__llgo2_pprof_set_mutex_fraction
+func rtPprofSetMutexFraction(rate int32) int32
+
+//go:linkname rtPprofReadMutex C.__llgo2_pprof_read_mutex
+func rtPprofReadMutex(outCounts, outCycles *int64, outPCs *uintptr, outDepths *int64, maxRecs, maxFrames int64) int64
+
+//go:linkname rtSetCgoTraceback C.__llgo2_set_cgo_traceback
+func rtSetCgoTraceback(version int32, traceback, context, symbolizer unsafe.Pointer)
+
 //go:linkname rtDlopen C.__llgo2_dlopen
 func rtDlopen(path *byte, pathLen int64, errBuf *byte, errCap int64, outErrLen *int64) unsafe.Pointer
 
@@ -397,6 +461,9 @@ func rtTypelinksCount() int64
 //go:linkname rtTypelinksGet C.__llgo2_typelinks_get
 func rtTypelinksGet(idx int64) unsafe.Pointer
 
+//go:linkname rtRttiMaterialize C.__llgo2_rtti_materialize
+func rtRttiMaterialize()
+
 //go:linkname rtSetGCPercent C.__llgo2_set_gc_percent
 func rtSetGCPercent(in int32) int32
 
@@ -427,50 +494,44 @@ func rtSynctestCurBubble() unsafe.Pointer
 //go:linkname rtSynctestSetBubble C.__llgo2_synctest_set_bubble
 func rtSynctestSetBubble(b unsafe.Pointer) unsafe.Pointer
 
-//go:linkname rtSynctestBubbleNew C.__llgo2_synctest_bubble_new
-func rtSynctestBubbleNew() unsafe.Pointer
+//go:linkname rtSynctestActiveAdd C.__llgo2_synctest_active_add
+func rtSynctestActiveAdd(delta int32)
 
-//go:linkname rtSynctestBubbleFree C.__llgo2_synctest_bubble_free
-func rtSynctestBubbleFree(b unsafe.Pointer)
+//go:linkname rtFastLockU32 C.__llgo2_fast_lock_u32
+func rtFastLockU32(mu *uint32)
 
-//go:linkname rtSynctestNow C.__llgo2_synctest_now
-func rtSynctestNow(b unsafe.Pointer) int64
+//go:linkname rtFastUnlockU32 C.__llgo2_fast_unlock_u32
+func rtFastUnlockU32(mu *uint32)
 
-//go:linkname rtSynctestAdvanceNow C.__llgo2_synctest_advance_now
-func rtSynctestAdvanceNow(b unsafe.Pointer, nextNs int64)
+//go:linkname rtFutexWaitSys C.__llgo2_futex_wait_sys
+func rtFutexWaitSys(addr *uint32, expected uint32)
 
-//go:linkname rtSynctestMarkRootDone C.__llgo2_synctest_mark_root_done
-func rtSynctestMarkRootDone(b unsafe.Pointer)
+//go:linkname rtFutexWakeN C.__llgo2_futex_wake_n
+func rtFutexWakeN(addr *uint32, n int32)
 
-//go:linkname rtSynctestRootDone C.__llgo2_synctest_root_done
-func rtSynctestRootDone(b unsafe.Pointer) int32
+//go:linkname rtEnterSyscall C.__llgo2_entersyscall
+func rtEnterSyscall()
 
-//go:linkname rtSynctestTotal C.__llgo2_synctest_total
-func rtSynctestTotal(b unsafe.Pointer) int64
+//go:linkname rtExitSyscall C.__llgo2_exitsyscall
+func rtExitSyscall()
 
-//go:linkname rtSynctestRunning C.__llgo2_synctest_running
-func rtSynctestRunning(b unsafe.Pointer) int64
+//go:linkname rtLinuxSyscall6 C.__llgo2_linux_syscall6
+func rtLinuxSyscall6(trap, a1, a2, a3, a4, a5, a6 uintptr, errOut *uintptr) uintptr
 
-//go:linkname rtSynctestAcquire C.__llgo2_synctest_acquire
-func rtSynctestAcquire(b unsafe.Pointer)
+//go:linkname rtLinuxRawVforkSyscall C.__llgo2_linux_raw_vfork_syscall
+func rtLinuxRawVforkSyscall(trap, a1, a2, a3 uintptr, errOut *uintptr) uintptr
 
-//go:linkname rtSynctestRelease C.__llgo2_synctest_release
-func rtSynctestRelease(b unsafe.Pointer)
+//go:linkname rtWinSyscallN C.__llgo2_win_syscalln
+func rtWinSyscallN(fn uintptr, args *uintptr, n int64, outR1, outR2 *uintptr) uintptr
 
-//go:linkname rtSynctestWaitIdle C.__llgo2_synctest_wait_idle
-func rtSynctestWaitIdle(b unsafe.Pointer) int32
+//go:linkname rtWinQPC C.__llgo2_win_qpc
+func rtWinQPC() int64
 
-//go:linkname rtSynctestWait C.__llgo2_synctest_wait
-func rtSynctestWait(b unsafe.Pointer) int32
+//go:linkname rtWinQPF C.__llgo2_win_qpf
+func rtWinQPF() int64
 
-//go:linkname rtSynctestTryWakeWaiter C.__llgo2_synctest_try_wake_waiter
-func rtSynctestTryWakeWaiter(b unsafe.Pointer) int32
+//go:linkname rtWinIsProcFeature C.__llgo2_win_is_proc_feature
+func rtWinIsProcFeature(feature uint32) int32
 
-//go:linkname rtSynctestSleep C.__llgo2_synctest_sleep
-func rtSynctestSleep(b unsafe.Pointer, ns int64)
-
-//go:linkname rtSynctestNextSleep C.__llgo2_synctest_next_sleep
-func rtSynctestNextSleep(b unsafe.Pointer) int64
-
-//go:linkname rtSynctestFireSleeps C.__llgo2_synctest_fire_sleeps
-func rtSynctestFireSleeps(b unsafe.Pointer, now int64) int32
+//go:linkname rtWinGetSystemDir C.__llgo2_win_get_system_dir
+func rtWinGetSystemDir(buf *byte, cap int64) int64

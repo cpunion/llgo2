@@ -4,6 +4,7 @@ import (
 	"math"
 	"strconv"
 
+	"github.com/xgo-dev/llgo2/directive"
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/target"
 )
@@ -46,10 +47,19 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 	case hir.ExprAddr:
 		return mb.lowerAddr(&e.Args[0])
 	case hir.ExprDeref:
+		if cap, ok := mb.matchInlineDeferCap(&e.Args[0]); ok && cap.isByRefLocal {
+			return mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", 0, e.Line, mb.outerLocalAddr(cap.outerLocal, e.Line), mb.curMem)
+		}
 		ptr := mb.lowerExpr(&e.Args[0])
 		mb.fn.Emit(mb.curBlock, OpNilCheck, 0, 0, "", 0, e.Line, ptr)
 		return mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", 0, e.Line, ptr, mb.curMem)
 	case hir.ExprField:
+		if cap, ok := mb.matchInlineDeferCap(e); ok {
+			if cap.isByRefLocal {
+				return mb.outerLocalAddr(cap.outerLocal, e.Line)
+			}
+			return mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", FlagVolatile, e.Line, cap.valSlot, mb.curMem)
+		}
 		base := &e.Args[0]
 		if mb.typeKind(base.Type) == hir.TypePointer {
 			ptr := mb.lowerExpr(base)
@@ -347,14 +357,39 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		fnSym := mb.pkg.Str(mb.pkg.Funcs[e.FuncRef].Sym)
 		return mb.fn.Emit(mb.curBlock, OpMakeClosure, e.Type, 0, fnSym, 0, e.Line, envPtr)
 	case hir.ExprCallClosure:
+		isUintptrEscapes := len(e.Args) > 0 && e.Args[0].Kind == hir.ExprClosure &&
+			int(e.Args[0].FuncRef) < len(mb.pkg.Funcs) &&
+			(mb.pkg.Funcs[e.Args[0].FuncRef].Flags&hir.FlagUintptrEscapes) != 0
 		args := make([]ValueID, 0, len(e.Args)+1)
+		var keepAlivePtrs []ValueID
 		for i := range e.Args {
+			if i > 0 && isUintptrEscapes && mb.typeKind(e.Args[i].Type) == hir.TypeUintptr {
+				argExpr := &e.Args[i]
+				if argExpr.Kind == hir.ExprConvert && len(argExpr.Args) == 1 {
+					srcKind := mb.typeKind(argExpr.Args[0].Type)
+					if srcKind == hir.TypeUnsafePtr || srcKind == hir.TypePointer {
+						rawP := mb.lowerExpr(&argExpr.Args[0])
+						keepAlivePtrs = append(keepAlivePtrs, rawP)
+						uVal := mb.fn.Emit(mb.curBlock, OpConvert, argExpr.Type, 0, "", 0, e.Line, rawP)
+						args = append(args, uVal)
+						continue
+					}
+				}
+				uVal := mb.lowerExpr(argExpr)
+				rawP := mb.fn.Emit(mb.curBlock, OpConvert, mb.ensureUnsafePtrTypeID(), 0, "", 0, e.Line, uVal)
+				keepAlivePtrs = append(keepAlivePtrs, rawP)
+				args = append(args, uVal)
+				continue
+			}
 			args = mb.appendCallArg(args, &e.Args[i], e.Line)
 		}
 		args = append(args, mb.curMem)
 		sigTid := int64(e.Args[0].Type)
 		res := mb.fn.Emit(mb.curBlock, OpCallClosure, e.Type, sigTid, "", 0, e.Line, args...)
 		mb.curMem = res
+		for _, kp := range keepAlivePtrs {
+			mb.curMem = mb.fn.Emit(mb.curBlock, OpIntrinsic, 0, int64(directive.BuiltinKeepAlive), "", 0, e.Line, kp, mb.curMem)
+		}
 		return res
 	case hir.ExprMakeIface:
 		val := mb.lowerExpr(&e.Args[0])
@@ -508,6 +543,14 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		mb.curMem = mb.fn.Emit(mb.curBlock, OpPanic, 0, 0, "", 0, e.Line, v, mb.curMem)
 		return mb.curMem
 	case hir.ExprRecover:
+		if mb.inInlineDefer {
+			if !mb.inInlineDeferUnwind {
+				return mb.fn.Emit(mb.curBlock, OpConstNil, e.Type, 0, "", 0, e.Line)
+			}
+			res := mb.fn.Emit(mb.curBlock, OpRecover, e.Type, 1, "", 0, e.Line, mb.curMem)
+			mb.curMem = res
+			return res
+		}
 		res := mb.fn.Emit(mb.curBlock, OpRecover, e.Type, 0, "", 0, e.Line, mb.curMem)
 		mb.curMem = res
 		return res
@@ -588,38 +631,90 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 			return mb.fn.Emit(mb.curBlock, OpNeg, e.Type, 0, "", 0, e.Line, x)
 		}
 	case hir.ExprCall, hir.ExprForeignCall, hir.ExprBuiltin, hir.ExprExtCall:
+		if (e.Kind == hir.ExprCall || e.Kind == hir.ExprExtCall) && len(e.Args) == 2 &&
+			mb.pkg != nil && mb.pkg.Path != "sync" &&
+			mb.resolveDirectCallSym(e) == "sync.(*Once).Do" {
+			return mb.lowerSyncOnceDo(e)
+		}
+		isUintptrEscapes := false
+		if e.Kind == hir.ExprExtCall {
+			for _, ex := range mb.pkg.Externals {
+				if ex.Sym == e.ExtSym {
+					if (ex.Flags & hir.FlagUintptrEscapes) != 0 {
+						isUintptrEscapes = true
+					}
+					break
+				}
+			}
+		} else if e.Kind == hir.ExprCall && int(e.FuncRef) < len(mb.pkg.Funcs) {
+			if (mb.pkg.Funcs[e.FuncRef].Flags & hir.FlagUintptrEscapes) != 0 {
+				isUintptrEscapes = true
+			}
+		}
 		args := make([]ValueID, 0, len(e.Args)+1)
+		var keepAlivePtrs []ValueID
+		lowerCallArg := func(argExpr *hir.Expr) {
+			if isUintptrEscapes && mb.typeKind(argExpr.Type) == hir.TypeUintptr {
+				if argExpr.Kind == hir.ExprConvert && len(argExpr.Args) == 1 {
+					srcKind := mb.typeKind(argExpr.Args[0].Type)
+					if srcKind == hir.TypeUnsafePtr || srcKind == hir.TypePointer {
+						rawP := mb.lowerExpr(&argExpr.Args[0])
+						keepAlivePtrs = append(keepAlivePtrs, rawP)
+						uVal := mb.fn.Emit(mb.curBlock, OpConvert, argExpr.Type, 0, "", 0, e.Line, rawP)
+						args = append(args, uVal)
+						return
+					}
+				}
+				uVal := mb.lowerExpr(argExpr)
+				rawP := mb.fn.Emit(mb.curBlock, OpConvert, mb.ensureUnsafePtrTypeID(), 0, "", 0, e.Line, uVal)
+				keepAlivePtrs = append(keepAlivePtrs, rawP)
+				args = append(args, uVal)
+				return
+			}
+			args = mb.appendCallArg(args, argExpr, e.Line)
+		}
 		if len(e.Args) >= 2 && e.Args[0].Kind == hir.ExprAddr && len(e.Args[0].Args) == 1 && mb.hasDeferredAddrNilCheck(&e.Args[0].Args[0]) {
 			baseVal, steps := mb.evalAddrBase(&e.Args[0].Args[0])
 			args = append(args, 0)
 			for i := 1; i < len(e.Args); i++ {
-				args = mb.appendCallArg(args, &e.Args[i], e.Line)
+				lowerCallArg(&e.Args[i])
 			}
 			args[0] = mb.finishDeferredAddr(baseVal, steps)
 		} else {
 			for i := range e.Args {
-				args = mb.appendCallArg(args, &e.Args[i], e.Line)
+				lowerCallArg(&e.Args[i])
 			}
 		}
 		args = append(args, mb.curMem)
 
 		var sym string
 		var flags ValueFlags
-		if e.Kind == hir.ExprExtCall {
+		callKind := e.Kind
+		builtinOp := e.Builtin
+		if callKind == hir.ExprExtCall {
 			sym = mb.pkg.Str(e.ExtSym)
-			// Check whether this cross-package call targets an external C/stdcall symbol.
+			// Check whether this cross-package call targets an llgo.* builtin or external C/stdcall/py symbol.
+			// Never mutate e.Kind / e.Builtin in place: open-coded defer lowering visits
+			// the same HIR Expr multiple times (normal return, unwind path, standalone wrapper).
 			for _, ex := range mb.pkg.Externals {
-				if ex.Sym == e.ExtSym && ex.LinkNamespace != 0 {
-					e.Kind = hir.ExprForeignCall
-					if (ex.Flags&hir.FlagNonBlocking) != 0 || (mb.spec != nil && mb.spec.DefaultCWrap == target.CWrapUnwrapped) {
-						flags |= FlagNonBlocking
-					} else {
-						flags |= FlagCWrapSafe
+				if ex.Sym == e.ExtSym {
+					if ex.BuiltinOp != directive.BuiltinNone {
+						callKind = hir.ExprBuiltin
+						builtinOp = ex.BuiltinOp
+						break
 					}
-					if (ex.Flags & hir.FlagVariadicC) != 0 {
-						flags |= FlagVariadicC
+					if ex.LinkNamespace != 0 {
+						callKind = hir.ExprForeignCall
+						if (ex.Flags&hir.FlagNonBlocking) != 0 || (mb.spec != nil && mb.spec.DefaultCWrap == target.CWrapUnwrapped) {
+							flags |= FlagNonBlocking
+						} else {
+							flags |= FlagCWrapSafe
+						}
+						if (ex.Flags & hir.FlagVariadicC) != 0 {
+							flags |= FlagVariadicC
+						}
+						break
 					}
-					break
 				}
 			}
 		} else if int(e.FuncRef) < len(mb.pkg.Funcs) {
@@ -631,7 +726,7 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 			} else {
 				sym = mb.pkg.Str(callee.Name)
 			}
-			if e.Kind == hir.ExprForeignCall {
+			if callKind == hir.ExprForeignCall {
 				if (callee.Flags&hir.FlagNonBlocking) != 0 || (mb.spec != nil && mb.spec.DefaultCWrap == target.CWrapUnwrapped) {
 					flags |= FlagNonBlocking
 				} else {
@@ -644,12 +739,12 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		}
 		op := OpCall
 		auxInt := int64(0)
-		if e.Kind == hir.ExprForeignCall {
+		if callKind == hir.ExprForeignCall {
 			op = OpForeignCall
-		} else if e.Kind == hir.ExprBuiltin {
+		} else if callKind == hir.ExprBuiltin {
 			op = OpIntrinsic
-			if e.Builtin != 0 {
-				auxInt = int64(e.Builtin)
+			if builtinOp != 0 {
+				auxInt = int64(builtinOp)
 			} else {
 				auxInt = -1 // Dynamic LLVM intrinsic (sym is "llvm.*")
 			}
@@ -664,6 +759,9 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		}
 		res := mb.fn.Emit(mb.curBlock, op, e.Type, auxInt, sym, flags, e.Line, args...)
 		mb.curMem = res
+		for _, kp := range keepAlivePtrs {
+			mb.curMem = mb.fn.Emit(mb.curBlock, OpIntrinsic, 0, int64(directive.BuiltinKeepAlive), "", 0, e.Line, kp, mb.curMem)
+		}
 		return res
 	case hir.ExprIndex:
 		if mb.typeKind(e.Args[0].Type) == hir.TypeMap {
@@ -711,6 +809,116 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 	default:
 		return mb.fn.Emit(mb.curBlock, OpConstInt, e.Type, 0, "", 0, e.Line)
 	}
+}
+
+func (mb *mirBuilder) ensureBasicTypeID(kind hir.TypeKind, size, align int64) hir.TypeID {
+	for i := 1; i < len(mb.pkg.Types); i++ {
+		td := mb.pkg.Types[i]
+		if td.Kind == kind && td.Size == size {
+			return hir.TypeID(i)
+		}
+	}
+	tid := hir.TypeID(len(mb.pkg.Types))
+	mb.pkg.Types = append(mb.pkg.Types, hir.TypeDesc{
+		Kind:  kind,
+		Size:  size,
+		Align: align,
+	})
+	return tid
+}
+
+func (mb *mirBuilder) resolveDirectCallSym(e *hir.Expr) string {
+	if e.Kind == hir.ExprExtCall {
+		for _, ex := range mb.pkg.Externals {
+			if ex.Sym == e.ExtSym && ex.LinkNamespace != 0 {
+				return ""
+			}
+		}
+		return mb.pkg.Str(e.ExtSym)
+	}
+	if e.Kind == hir.ExprCall && int(e.FuncRef) < len(mb.pkg.Funcs) {
+		callee := &mb.pkg.Funcs[e.FuncRef]
+		if callee.Sym != 0 {
+			return mb.pkg.Str(callee.Sym)
+		}
+		if callee.LinkSymbol != 0 {
+			return mb.pkg.Str(callee.LinkSymbol)
+		}
+		return mb.pkg.Str(callee.Name)
+	}
+	return ""
+}
+
+func isSideEffectFreeOnceClosure(f *hir.Expr) bool {
+	if f == nil || f.Kind != hir.ExprClosure || f.BoolVal {
+		return false
+	}
+	for i := range f.Args {
+		ca := &f.Args[i]
+		switch ca.Kind {
+		case hir.ExprLocal, hir.ExprConstInt, hir.ExprConstFloat,
+			hir.ExprConstBool, hir.ExprConstString, hir.ExprConstNil:
+		case hir.ExprAddr:
+			if len(ca.Args) != 1 || ca.Args[0].Kind != hir.ExprLocal {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// lowerSyncOnceDo inlines sync.(*Once).Do's atomic done-check fast path at MIR
+// lowering time so calls whose f is a pure closure skip both closure allocation
+// and calling sync.(*Once).Do on every hit.
+func (mb *mirBuilder) lowerSyncOnceDo(e *hir.Expr) ValueID {
+	oExpr := &e.Args[0]
+	fExpr := &e.Args[1]
+	pureClosure := isSideEffectFreeOnceClosure(fExpr)
+
+	oVal := mb.lowerExpr(oExpr)
+	var fVal ValueID
+	if !pureClosure {
+		fVal = mb.lowerExpr(fExpr)
+	}
+	mb.fn.Emit(mb.curBlock, OpNilCheck, 0, 0, "", 0, e.Line, oVal)
+
+	uint32Tid := mb.ensureBasicTypeID(hir.TypeUint32, 4, 4)
+	boolTid := mb.ensureBasicTypeID(hir.TypeBool, 1, 1)
+	done := mb.fn.Emit(mb.curBlock, OpCall, uint32Tid, 0, "sync/atomic.LoadUint32", 0, e.Line, oVal, mb.curMem)
+	mb.curMem = done
+	zero := mb.fn.Emit(mb.curBlock, OpConstInt, uint32Tid, 0, "", 0, e.Line)
+	needSlow := mb.fn.Emit(mb.curBlock, OpCmpEq, boolTid, 0, "", 0, e.Line, done, zero)
+
+	slowBlk := mb.fn.NewBlock("once.slow")
+	contBlk := mb.fn.NewBlock("once.cont")
+	mb.fn.SetBranch(mb.curBlock, needSlow, slowBlk, contBlk)
+
+	fastBlk := mb.curBlock
+	fastMem := mb.curMem
+
+	mb.curBlock = slowBlk
+	mb.curMem = fastMem
+	if pureClosure {
+		fVal = mb.lowerExpr(fExpr)
+	}
+	mSlow := mb.fn.Emit(mb.curBlock, OpCall, 0, 0, "sync.(*Once).doSlow", 0, e.Line, oVal, fVal, mb.curMem)
+	slowEndBlk := mb.curBlock
+	mb.fn.SetJump(slowEndBlk, contBlk)
+
+	mb.curBlock = contBlk
+	preds := mb.fn.Blocks[contBlk].Preds
+	margs := make([]ValueID, len(preds))
+	for i, p := range preds {
+		if p == fastBlk {
+			margs[i] = fastMem
+		} else {
+			margs[i] = mSlow
+		}
+	}
+	mb.curMem = mb.fn.Emit(contBlk, OpPhi, 0, 0, "mem", FlagIsMem, e.Line, margs...)
+	return mb.curMem
 }
 
 func (mb *mirBuilder) lowerGoStmt(call *hir.Expr, line uint32) {
@@ -799,17 +1007,18 @@ func (mb *mirBuilder) findLoop(label hir.StrID) *loopCtx {
 }
 
 func (mb *mirBuilder) lowerMinMax(e *hir.Expr) ValueID {
-	if len(e.Args) == 0 {
+	vals, _ := mb.unpackArgs(e.Args, e.Line)
+	if len(vals) == 0 {
 		return mb.fn.Emit(mb.curBlock, OpConstInt, e.Type, 0, "", 0, e.Line)
 	}
-	cur := mb.lowerExpr(&e.Args[0])
+	cur := vals[0]
 	cmpOp := OpCmpLt
 	if e.Kind == hir.ExprMax {
 		cmpOp = OpCmpGt
 	}
 	ek := mb.typeKind(e.Type)
-	for i := 1; i < len(e.Args); i++ {
-		cand := mb.lowerExpr(&e.Args[i])
+	for i := 1; i < len(vals); i++ {
+		cand := vals[i]
 		if ek == hir.TypeFloat32 || ek == hir.TypeFloat64 {
 			// Go 1.21+ spec: float min/max propagates NaN and orders -0.0 < +0.0,
 			// which matches IEEE 754-2019 llvm.minimum / llvm.maximum (single fmin/fmax).

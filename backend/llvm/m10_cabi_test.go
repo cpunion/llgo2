@@ -108,7 +108,7 @@ func main() {
 		ModuleDir:  pkgDir,
 		EntryPkg:   ".",
 		OutputPath: outBin,
-		CacheDir:   filepath.Join(tmp, "cache"),
+		CacheDir:   sharedTestCacheDir(t),
 		Target:     spec,
 		Backend:    be,
 		GOROOT:     runtime.GOROOT(),
@@ -126,7 +126,8 @@ func main() {
 		t.Fatalf("run failed: %v\n%s", err, string(out))
 	}
 	want := "pt=4.5,6.75 pair=19,27 big=30,61,92\n"
-	if string(out) != want {
+	got := strings.ReplaceAll(string(out), "\r\n", "\n")
+	if got != want {
 		t.Fatalf("CABI struct interop mismatch: got %q want %q", string(out), want)
 	}
 }

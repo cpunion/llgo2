@@ -51,6 +51,11 @@ func compilerBinarySalt() string {
 	compilerSaltOnce.Do(func() {
 		h := sha256.New()
 		fmt.Fprintf(h, "schema=%s\n", actionIDSchemaVersion)
+		if envSalt := strings.TrimSpace(os.Getenv("LLGO2_CACHE_SALT")); envSalt != "" {
+			fmt.Fprintf(h, "env=%s\n", envSalt)
+			compilerSaltVal = hex.EncodeToString(h.Sum(nil))[:16]
+			return
+		}
 		if exe, err := os.Executable(); err == nil {
 			if realExe, err2 := filepath.EvalSymlinks(exe); err2 == nil {
 				exe = realExe
@@ -412,6 +417,7 @@ func (c *Cache) GetOrCompileRuntimeForTarget(runtimeC string, spec *target.Spec,
 		}
 		extraCCFlags = []string{"-c", rtOptFlag, "-ffreestanding", "-ffunction-sections", "-fdata-sections"}
 		if spec.IsWasm() {
+			extraCCFlags = append(extraCCFlags, "-mexception-handling", "-mllvm", "-wasm-enable-eh", "-mllvm", "-wasm-use-legacy-eh=false")
 			isGoJS := spec.WasmProvider == "gojs"
 			isWasm64 := spec.WasmProfile == target.WasmJ64 || strings.HasPrefix(spec.Triple, "wasm64")
 			isEmscripten := !isGoJS && (spec.WasmProvider == "emscripten" || spec.WasmProfile == target.WasmJ32 || spec.WasmProfile == target.WasmJ64 || strings.Contains(spec.Triple, "emscripten"))
@@ -458,8 +464,10 @@ func (c *Cache) GetOrCompileRuntimeForTarget(runtimeC string, spec *target.Spec,
 		if spec.DefaultGC == target.GCNoGC {
 			extraCCFlags = append(extraCCFlags, "-DLLGO2_GC_NOGC=1")
 		}
+	} else if goos == "windows" {
+		extraCCFlags = []string{"-c", optFlag, "-ffunction-sections", "-fdata-sections", "-fno-omit-frame-pointer"}
 	} else {
-		extraCCFlags = []string{"-c", optFlag, "-ffunction-sections", "-fdata-sections", "-funwind-tables", "-fexceptions"}
+		extraCCFlags = []string{"-c", optFlag, "-ffunction-sections", "-fdata-sections", "-fvisibility=hidden", "-funwind-tables", "-fexceptions", "-fno-omit-frame-pointer"}
 		if goos == "darwin" {
 			extraCCFlags = append(extraCCFlags, "-mmacosx-version-min=14.0")
 		}
@@ -549,7 +557,7 @@ func (c *Cache) GetOrCompileRuntimeForTarget(runtimeC string, spec *target.Spec,
 			_ = os.Remove(tmpArc)
 			return "", fmt.Errorf("driver: archive runtime failed: %v\n%s", err, string(out))
 		}
-		if err := os.Rename(tmpArc, outPath); err != nil {
+		if err := renameAtomic(tmpArc, outPath); err != nil {
 			_ = os.Remove(tmpArc)
 			return "", err
 		}
@@ -568,7 +576,7 @@ func (c *Cache) GetOrCompileRuntimeForTarget(runtimeC string, spec *target.Spec,
 			_ = os.Remove(tmpObj)
 			return "", fmt.Errorf("driver: compile runtime C failed: %v\n%s", err, string(out))
 		}
-		if err := os.Rename(tmpObj, outPath); err != nil {
+		if err := renameAtomic(tmpObj, outPath); err != nil {
 			_ = os.Remove(tmpObj)
 			return "", err
 		}
@@ -656,9 +664,14 @@ func (c *Cache) GetOrCompileRuntimeThinLTO(runtimeC string, spec *target.Spec, t
 		goos = spec.GOOS
 		goarch = spec.GOARCH
 	}
-	baseFlags := []string{"-c", optFlag, "-ffunction-sections", "-fdata-sections", "-funwind-tables", "-fexceptions"}
-	if goos == "darwin" {
-		baseFlags = append(baseFlags, "-mmacosx-version-min=14.0")
+	var baseFlags []string
+	if goos == "windows" {
+		baseFlags = []string{"-c", optFlag, "-ffunction-sections", "-fdata-sections"}
+	} else {
+		baseFlags = []string{"-c", optFlag, "-ffunction-sections", "-fdata-sections", "-fvisibility=hidden", "-funwind-tables", "-fexceptions"}
+		if goos == "darwin" {
+			baseFlags = append(baseFlags, "-mmacosx-version-min=14.0")
+		}
 	}
 	bcFlags := append([]string(nil), baseFlags...)
 	bcFlags = append(bcFlags, "-flto=thin")
@@ -795,7 +808,7 @@ func (c *Cache) GetOrCompileRuntimeThinLTO(runtimeC string, spec *target.Spec, t
 			_ = os.Remove(tmpArc)
 			return nil, "", fmt.Errorf("driver: archive cold runtime failed: %v\n%s", err, string(out))
 		}
-		if err := os.Rename(tmpArc, coldArc); err != nil {
+		if err := renameAtomic(tmpArc, coldArc); err != nil {
 			_ = os.Remove(tmpArc)
 			return nil, "", err
 		}
@@ -808,13 +821,29 @@ func (c *Cache) GetOrCompileRuntimeThinLTO(runtimeC string, spec *target.Spec, t
 
 var atomicTmpSeq uint64
 
+func renameAtomic(tmp, dst string) error {
+	if err := os.Rename(tmp, dst); err != nil {
+		// On Windows, os.Rename fails when dst already exists; remove and retry.
+		_ = os.Remove(dst)
+		if err2 := os.Rename(tmp, dst); err2 != nil {
+			if _, stErr := os.Stat(dst); stErr == nil {
+				// Another concurrent worker already published dst cleanly.
+				_ = os.Remove(tmp)
+				return nil
+			}
+			return err2
+		}
+	}
+	return nil
+}
+
 func writeAtomic(path string, data []byte) error {
 	seq := atomic.AddUint64(&atomicTmpSeq, 1)
 	tmp := fmt.Sprintf("%s.%d.%d.tmp", path, os.Getpid(), seq)
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := renameAtomic(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}

@@ -132,7 +132,11 @@ func llgo2GoTypeHash(tRaw, p unsafe.Pointer, seed uintptr) uintptr {
 	if tRaw == nil || p == nil {
 		return seed
 	}
-	return typehash((*abi.Type)(tRaw), p, seed)
+	t := (*abi.Type)(tRaw)
+	if t.Equal == nil {
+		panic(errorString("hash of unhashable type " + rtAbiTypeString(unsafe.Pointer(t))))
+	}
+	return typehash(t, p, seed)
 }
 
 //go:linkname reflectTypehash reflect.typehash
@@ -391,10 +395,16 @@ func mapdelete_faststr(t *abi.MapType, m *legacyMap, ky string) {
 }
 
 func llgo2MapIterInit(t *abi.MapType, m *legacyMap) *legacyMapIter {
+	if m == nil || m.used == 0 {
+		return nil
+	}
 	return &legacyMapIter{m: m, idx: 0}
 }
 
 func llgo2MapIterInitInPlace(t *abi.MapType, m *legacyMap, buf unsafe.Pointer) *legacyMapIter {
+	if m == nil || m.used == 0 {
+		return nil
+	}
 	if buf != nil && unsafe.Sizeof(legacyMapIter{}) <= 192 {
 		it := (*legacyMapIter)(buf)
 		*it = legacyMapIter{m: m, idx: 0}

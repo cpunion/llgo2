@@ -38,6 +38,10 @@ type FuncDecl struct {
 	HasClosureEnv       bool // Param 0 is hidden closure *funcval (.env), passed via swiftself on native
 	AvailableExternally bool   // Cross-package inlineable body emitted with available_externally linkage
 	NoInline            bool   // //go:noinline directive or FMV-outlined target-feature guard
+	NoNormalSafepoint   bool   // Proven whole-program non-GC-safepoint on normal return (2B precise GC)
+	IsCoro              bool   // Stackless native coroutine body (extra tls/frame prefix args)
+	IsCoroResume        bool   // Coroutine uniform resume trampoline
+	IsCoroCold          bool   // Cold split resume state-machine body (F$rescoro): OptimizeForSize + Cold
 	TargetFeatures      string // ADR-07 MIR FMV: LLVM "target-features" attribute (e.g. "+avx2,+avx")
 	WasmImportModule    string // //go:wasmimport <module> <name>
 	WasmImportName      string // //go:wasmimport <module> <name>
@@ -45,12 +49,20 @@ type FuncDecl struct {
 	NoEscapeParamMask   uint64 // Bitmask of pointer params proven not to escape provenance (bit 63 = .env self)
 }
 
+// GlobalReloc records a static pointer relocation inside GlobalDecl.InitBytes.
+type GlobalReloc struct {
+	Offset    uint32
+	TargetSym string // Non-empty: address of another global variable
+	TargetStr string // Non-empty: address of constant string literal bytes
+}
+
 // GlobalDecl describes a package-level or imported global variable.
 type GlobalDecl struct {
 	Sym        string
 	Type       hir.TypeID
 	IsExternal bool
-	InitBytes  []byte // Optional static little-endian constant initializer
+	InitBytes  []byte        // Optional static little-endian constant initializer
+	InitRelocs []GlobalReloc // Optional pointer relocations inside InitBytes
 }
 
 // VTableDecl describes a concrete-to-interface method dispatch table.
@@ -71,22 +83,33 @@ type TypeGCInfo struct {
 	Bitmap  uint64
 }
 
+// RuntimeInitFlags bitmask (Stage 4 pay-for-what-you-use tiered runtime init).
+// When RuntimeInitPruned is 0 (default zero value), all runtime init hooks are emitted.
+const (
+	RuntimeInitPruned      uint8 = 1 << 0
+	RuntimeUsesAlloc       uint8 = 1 << 1
+	RuntimeUsesConcurrency uint8 = 1 << 2
+	RuntimeUsesArgs        uint8 = 1 << 3
+	RuntimeUsesPanic       uint8 = 1 << 4
+)
+
 // Unit is one self-contained compilation unit lowered to Low-MIR and handed to
 // a Backend in a single batch call.
 type Unit struct {
-	PkgPath         string
-	Target          *target.Spec
-	Types           []hir.TypeDesc
-	Strings         []string     // Package string table (indexed by hir.StrID) for RTTI names/tags
-	Files           []string     // Deduplicated source/directive filenames (1-based index in Line>>20)
-	TypeGC          []TypeGCInfo // Parallel to Types: exact ptrdata + 64-word bitmap
-	Globals         []GlobalDecl
-	Decls           []FuncDecl
-	VTables         []VTableDecl
-	Funcs           []*mir.Func
-	EntryMain       string   // Non-empty when this unit synthesizes C main()
-	EntryMainIsCoro bool     // True when EntryMain is a $spawn symbol driven by __llgo2_sched_run()
-	InitSyms        []string // Ordered package init() symbols invoked before EntryMain
+	PkgPath          string
+	Target           *target.Spec
+	Types            []hir.TypeDesc
+	Strings          []string     // Package string table (indexed by hir.StrID) for RTTI names/tags
+	Files            []string     // Deduplicated source/directive filenames (1-based index in Line>>20)
+	TypeGC           []TypeGCInfo // Parallel to Types: exact ptrdata + 64-word bitmap
+	Globals          []GlobalDecl
+	Decls            []FuncDecl
+	VTables          []VTableDecl
+	Funcs            []*mir.Func
+	EntryMain        string   // Non-empty when this unit synthesizes C main()
+	EntryMainIsCoro  bool     // True when EntryMain is a $spawn symbol driven by __llgo2_sched_run()
+	RuntimeInitFlags uint8    // Tiered runtime init bitmask (RuntimeInitPruned | RuntimeUses*)
+	InitSyms         []string // Ordered package init() symbols invoked before EntryMain
 }
 
 // Options controls code generation and output formats.

@@ -1,6 +1,7 @@
 #include "cshim_internal.h"
 
 #include "llvm/IR/DebugInfoMetadata.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
 
 namespace llgo2 {
@@ -25,26 +26,33 @@ void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vecto
     uint32_t eh_unwind_blk = kNoValue;
 
     if (has_defer_push && n_blks > 0) {
-        bool is_resume = llfn->getName().ends_with("$resume") && llfn->arg_size() >= 1;
+        if (!use_dwarf_eh && !ul.is_wasm && !ul.is_embedded) {
+            llfn->addFnAttr("frame-pointer", "all");
+        }
+        bool is_resume = fctx.is_resume_fn && llfn->arg_size() >= 1;
+        bool is_sjlj_coro = !use_dwarf_eh && fctx.is_coro_fn;
+        bool is_coro_eh = is_resume || is_sjlj_coro;
         for (uint32_t bi = 0; bi < n_blks; bi++) {
             for (uint32_t vid : wf.blocks[bi].values) {
                 if (wf.values[vid].op == OpDeferPush) {
-                    if (is_resume) coro_has_defer = true;
+                    if (is_coro_eh) coro_has_defer = true;
                     if (wf.blocks[bi].term == TermBranch && wf.blocks[bi].succs.size() >= 2) {
                         eh_body_blk = wf.blocks[bi].succs[0];
                         eh_unwind_blk = wf.blocks[bi].succs[1];
-                        if (is_resume) coro_unwind_blk = eh_unwind_blk;
+                        if (is_coro_eh) coro_unwind_blk = eh_unwind_blk;
                     }
                     break;
                 }
             }
             if (eh_unwind_blk != kNoValue) break;
         }
-        if (use_dwarf_eh && eh_unwind_blk != kNoValue && eh_unwind_blk < n_blks) {
+        if (eh_unwind_blk != kNoValue && eh_unwind_blk < n_blks) {
             if (eh_body_blk != kNoValue && eh_body_blk < n_blks) {
                 fctx.eh_body_bb = entryBBs[eh_body_blk];
             }
             fctx.eh_unwind_bb = entryBBs[eh_unwind_blk];
+        }
+        if (use_dwarf_eh && eh_unwind_blk != kNoValue && eh_unwind_blk < n_blks) {
             llfn->setPersonalityFn(ul.getOrDeclareRuntime("__llgo2_eh_personality"));
             llfn->addFnAttr("frame-pointer", "all");
             llvm::IRBuilder<> eb(entryBBs[0]);
@@ -52,11 +60,15 @@ void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vecto
             auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
             auto* catchArrTy = llvm::ArrayType::get(i64Ty, 4);
             eh_catch_slot = eb.CreateAlloca(catchArrTy, nullptr, ".eh.catch");
+            eh_catch_slot->setMetadata("llgo2.no_gc_root", llvm::MDNode::get(sess->ctx, {}));
             eb.CreateStore(llvm::ConstantAggregateZero::get(catchArrTy), eh_catch_slot);
             if (has_dyn_defer && !coro_has_defer) {
-                auto* dynArrTy = llvm::ArrayType::get(i64Ty, 7);
-                eh_dyn_list = eb.CreateAlloca(dynArrTy, nullptr, ".eh.defers");
-                eb.CreateStore(llvm::ConstantAggregateZero::get(dynArrTy), eh_dyn_list);
+                // Exact typed layout of llgo2_dyn_defer_list: { ptr defers, i64 len, i64 cap, [4 x ptr] inline_defers }
+                // so 2B precise GC scans all deferred closure pointers without metadata loss under SROA.
+                auto* dynListTy = llvm::StructType::get(
+                    sess->ctx, {ptrTy, i64Ty, i64Ty, llvm::ArrayType::get(ptrTy, 4)});
+                eh_dyn_list = eb.CreateAlloca(dynListTy, nullptr, ".eh.defers");
+                eb.CreateStore(llvm::ConstantAggregateZero::get(dynListTy), eh_dyn_list);
             }
             eh_lpad_bb = llvm::BasicBlock::Create(sess->ctx, "eh.lpad", llfn);
             llvm::IRBuilder<> lpb(eh_lpad_bb);
@@ -74,6 +86,14 @@ void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vecto
             llvm::IRBuilder<> eb(entryBBs[0]);
             auto* frameArrTy = llvm::ArrayType::get(llvm::Type::getInt64Ty(sess->ctx), 96);
             panic_frame_alloca = eb.CreateAlloca(frameArrTy, nullptr, ".panic.frame");
+            panic_frame_alloca->setMetadata("llgo2.no_gc_root", llvm::MDNode::get(sess->ctx, {}));
+            // Zero header fields (prev..snap_len) so coro.dispatch can restore defers
+            // and TermReturn can safely call __llgo2_panic_pop on every path.
+            eb.CreateMemSet(
+                panic_frame_alloca,
+                llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0),
+                llvm::ConstantInt::get(llvm::Type::getInt64Ty(sess->ctx), 144),
+                llvm::MaybeAlign(8));
         }
     }
 }
@@ -107,19 +127,22 @@ void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
             llvals[vid] = llvm::ConstantInt::get(ul.wordIntTy(), 0);
             break;
         }
-        if (coro_has_defer && panic_frame_alloca) {
+        if (coro_has_defer && panic_frame_alloca && !fctx.is_coro_fn) {
             // Already installed & armed by coro.defer.entry before switch(state).
             llvals[vid] = llvm::ConstantInt::get(ul.wordIntTy(), 0);
             break;
         }
         // Fallback setjmp/longjmp panic/defer frame (Wasm / Windows).
-        llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
-        auto* frameArrTy = llvm::ArrayType::get(llvm::Type::getInt64Ty(sess->ctx), 96);
-        panic_frame_alloca = eb.CreateAlloca(frameArrTy, nullptr, ".panic.frame");
+        if (!panic_frame_alloca) {
+            llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
+            auto* frameArrTy = llvm::ArrayType::get(llvm::Type::getInt64Ty(sess->ctx), 96);
+            panic_frame_alloca = eb.CreateAlloca(frameArrTy, nullptr, ".panic.frame");
+            panic_frame_alloca->setMetadata("llgo2.no_gc_root", llvm::MDNode::get(sess->ctx, {}));
+        }
         llvm::Value* jbufPtr = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_push"), {panic_frame_alloca});
-        const char* sjSym = (sess->triple.find("windows") != std::string::npos ||
-                             sess->triple.find("wasm") != std::string::npos)
-            ? "setjmp" : "_setjmp";
+        const char* sjSym = (sess->triple.find("windows") != std::string::npos)
+            ? "__llgo2_setjmp"
+            : ((sess->triple.find("wasm") != std::string::npos) ? "setjmp" : "_setjmp");
         llvm::Value* sj = builder.CreateCall(ul.getOrDeclareRuntime(sjSym), {jbufPtr});
         llvals[vid] = ul.coerceValue(builder, sj, ul.wordIntTy(), false);
         break;
@@ -186,6 +209,16 @@ void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
                     builder.SetInsertPoint(doneBB);
                     exitBBs[bi] = doneBB;
                 }
+            } else if (wv.aux_int == 8) {
+                llvm::Value* listArg = coro_has_defer
+                    ? static_cast<llvm::Value*>(llfn->getArg(0))
+                    : static_cast<llvm::Value*>(eh_dyn_list);
+                if (listArg) {
+                    const char* popSym = coro_has_defer ? "__llgo2_eh_coro_defer_pop" : "__llgo2_eh_defer_pop";
+                    llvals[vid] = builder.CreateCall(ul.getOrDeclareRuntime(popSym), {listArg});
+                } else {
+                    llvals[vid] = llvm::ConstantPointerNull::get(ptrTy);
+                }
             } else if (wv.aux_int == 4) {
                 if (coro_has_defer) {
                     llvm::Value* pi = builder.CreatePtrToInt(llfn->getArg(0), ul.wordIntTy());
@@ -196,6 +229,33 @@ void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
                 } else {
                     llvals[vid] = llvm::ConstantPointerNull::get(ptrTy);
                 }
+            } else if (wv.aux_int == 6) {
+                // Tag eh_catch_slot->defer_fp = (frameaddress(0) | 1) while executing an inlined
+                // user defer closure body in defer.unwind: bit 0 prevents nested callees from
+                // matching parent_fp == defer_fp for recover(), while preserving the exact frame
+                // pointer for runtime.Callers/Caller panic stack splicing.
+                auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+                auto* catchArrTy = llvm::ArrayType::get(i64Ty, 4);
+                llvm::Value* fpSlotPtr = builder.CreateInBoundsGEP(
+                    catchArrTy, eh_catch_slot,
+                    {llvm::ConstantInt::get(i64Ty, 0), llvm::ConstantInt::get(i64Ty, 3)});
+                llvm::Function* faFn = llvm::Intrinsic::getOrInsertDeclaration(
+                    &mod, llvm::Intrinsic::frameaddress, {ptrTy});
+                llvm::Value* fpVal = builder.CreateCall(faFn, {builder.getInt32(0)});
+                llvm::Value* taggedFp = builder.CreateOr(
+                    builder.CreatePtrToInt(fpVal, i64Ty), llvm::ConstantInt::get(i64Ty, 1));
+                builder.CreateStore(taggedFp, fpSlotPtr);
+            } else if (wv.aux_int == 7) {
+                // Restore eh_catch_slot->defer_fp = frameaddress(0) after inlined defer body.
+                auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+                auto* catchArrTy = llvm::ArrayType::get(i64Ty, 4);
+                llvm::Value* fpSlotPtr = builder.CreateInBoundsGEP(
+                    catchArrTy, eh_catch_slot,
+                    {llvm::ConstantInt::get(i64Ty, 0), llvm::ConstantInt::get(i64Ty, 3)});
+                llvm::Function* faFn = llvm::Intrinsic::getOrInsertDeclaration(
+                    &mod, llvm::Intrinsic::frameaddress, {ptrTy});
+                llvm::Value* fpVal = builder.CreateCall(faFn, {builder.getInt32(0)});
+                builder.CreateStore(builder.CreatePtrToInt(fpVal, i64Ty), fpSlotPtr);
             }
             break;
         }
@@ -211,8 +271,14 @@ void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
                 }
             } else if (wv.aux_int == 3) {
                 builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_defer_drain"), {panic_frame_alloca});
+            } else if (wv.aux_int == 8) {
+                llvals[vid] = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_defer_pop"), {panic_frame_alloca});
             } else if (wv.aux_int == 4) {
                 llvals[vid] = panic_frame_alloca;
+            } else if ((wv.aux_int == 6 || wv.aux_int == 7) && !ul.is_embedded) {
+                builder.CreateCall(
+                    ul.getOrDeclareRuntime("__llgo2_sjlj_set_inline_defer"),
+                    {panic_frame_alloca, llvm::ConstantInt::get(llvm::Type::getInt64Ty(sess->ctx), wv.aux_int == 6 ? 1 : 0)});
             }
         }
         break;
@@ -230,8 +296,18 @@ void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
     }
     case OpRecover: {
         auto* tmp = getScratchAlloca(ul.ifaceStructTy());
+        if (wv.aux_int == 1 && (eh_catch_slot || (!ul.is_embedded && panic_frame_alloca))) {
+            llvm::Value* recSlot = eh_catch_slot ? static_cast<llvm::Value*>(eh_catch_slot)
+                                                 : static_cast<llvm::Value*>(panic_frame_alloca);
+            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_recover_inline"), {tmp, recSlot});
+            llvals[vid] = builder.CreateLoad(ul.ifaceStructTy(), tmp);
+            break;
+        }
         llvm::Value* fpVal = llvm::ConstantPointerNull::get(ptrTy);
-        if (use_dwarf_eh) {
+        if (use_dwarf_eh || (!ul.is_wasm && !ul.is_embedded)) {
+            if (!use_dwarf_eh) {
+                llfn->addFnAttr("frame-pointer", "all");
+            }
             llvm::Function* faFn = llvm::Intrinsic::getOrInsertDeclaration(
                 &mod, llvm::Intrinsic::frameaddress, {ptrTy});
             fpVal = builder.CreateCall(faFn, {builder.getInt32(0)});
@@ -260,13 +336,29 @@ void emit_coro_sjlj_entry(FuncEmitCtx& fctx, const std::vector<llvm::BasicBlock*
     llvm::AllocaInst* panic_frame_alloca = fctx.panic_frame_alloca;
     uint32_t coro_unwind_blk = fctx.coro_unwind_blk;
 
-    if (bi == 0 && !eh_lpad_bb && coro_has_defer && panic_frame_alloca) {
-        llvm::Value* jbufPtr = builder.CreateCall(
-            ul.getOrDeclareRuntime("__llgo2_coro_panic_enter"),
-            {panic_frame_alloca, llfn->getArg(0)});
-        const char* sjSym = (sess->triple.find("windows") != std::string::npos ||
-                             sess->triple.find("wasm") != std::string::npos)
-            ? "setjmp" : "_setjmp";
+    bool is_coro_fn = fctx.is_coro_fn;
+    bool should_arm = false;
+    if (!eh_lpad_bb && coro_has_defer && panic_frame_alloca) {
+        if (is_coro_fn) {
+            should_arm = (fctx.wf.blocks[bi].label == "coro.dispatch");
+        } else {
+            should_arm = (bi == 0);
+        }
+    }
+    if (should_arm) {
+        llvm::Value* jbufPtr = nullptr;
+        if (is_coro_fn) {
+            jbufPtr = builder.CreateCall(
+                ul.getOrDeclareRuntime("__llgo2_panic_push_resume"),
+                {panic_frame_alloca});
+        } else {
+            jbufPtr = builder.CreateCall(
+                ul.getOrDeclareRuntime("__llgo2_coro_panic_enter"),
+                {panic_frame_alloca, llfn->getArg(0)});
+        }
+        const char* sjSym = (sess->triple.find("windows") != std::string::npos)
+            ? "__llgo2_setjmp"
+            : ((sess->triple.find("wasm") != std::string::npos) ? "setjmp" : "_setjmp");
         llvm::Value* sj = builder.CreateCall(ul.getOrDeclareRuntime(sjSym), {jbufPtr});
         if (coro_unwind_blk != kNoValue && coro_unwind_blk < n_blks) {
             auto* dispBB = llvm::BasicBlock::Create(sess->ctx, "coro.defer.dispatch", llfn);
@@ -290,8 +382,10 @@ void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_b
                    name == "__llgo2_eh_defer_pop" ||
                    name == "__llgo2_eh_coro_defer_push" ||
                    name == "__llgo2_eh_coro_defer_pop" ||
+                   name == "__llgo2_defer_pop" ||
                    name == "__llgo2_recover" ||
                    name == "__llgo2_recover_deferred" ||
+                   name == "__llgo2_recover_inline" ||
                    name == "__llgo2_alloc" ||
                    name == "__llgo2_alloc_gc" ||
                    name == "__llgo2_alloc_noscan" ||
@@ -306,7 +400,22 @@ void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_b
                    name == "__llgo2_preempt_check" ||
                    name == "__llgo2_str_eq" ||
                    name == "__llgo2_string_cmp" ||
-                   name == "__llgo2_yield";
+                   name == "__llgo2_tls_ptr" ||
+                   name == "__llgo2_coro_get_susp" ||
+                   name == "__llgo2_coro_set_susp" ||
+                   name == "__llgo2_coro_init_hdr" ||
+                   name == "__llgo2_coro_scrub" ||
+                   name == "__llgo2_coro_set_susp_wb" ||
+                   name == "__llgo2_coro_save_frame" ||
+                   name == "__llgo2_coro_copy_payload" ||
+                   name == "__llgo2_eh_dyn_defer_save" ||
+                   name == "__llgo2_eh_dyn_defer_restore" ||
+                   name == "__llgo2_sleep_park_begin" ||
+                   name == "__llgo2_sleep_park_commit" ||
+                   name == "__llgo2_sleep_wake_coro" ||
+                   name == "__llgo2_netpoll_wake_deadline" ||
+                   name == "__llgo2_yield" ||
+                   name == "__llgo2_gc_safepoint";
         };
         // Collect entry-prologue basic blocks strictly before defer.body / defer.unwind
         // (e.g. parameter heap-box allocations + write-barrier slow paths emitted before
@@ -327,7 +436,8 @@ void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_b
                 if (auto* term = cur->getTerminator()) {
                     for (unsigned si = 0; si < term->getNumSuccessors(); si++) {
                         llvm::BasicBlock* succ = term->getSuccessor(si);
-                        if (!succ || succ == eh_body_bb || succ == eh_unwind_bb || succ == eh_lpad_bb) {
+                        if (!succ || succ == eh_body_bb || succ == eh_unwind_bb || succ == eh_lpad_bb ||
+                            succ->getName().starts_with("coro.resume.")) {
                             continue;
                         }
                         if (prologueBBs.insert(succ).second) {
@@ -370,6 +480,122 @@ void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_b
             }
             CI->eraseFromParent();
         }
+    }
+}
+
+void finalize_sjlj_volatile_allocas(llvm::Function* llfn,
+                                    llvm::AllocaInst* panic_frame_alloca,
+                                    llvm::BasicBlock* eh_unwind_bb) {
+    if (!llfn || llfn->empty() || !panic_frame_alloca) return;
+
+    // Collect basic blocks reachable from eh_unwind_bb (the longjmp landing path).
+    // Under C11 7.13.2.1p3 / LLVM returns_twice semantics, any non-volatile alloca
+    // modified after setjmp (in defer.body) and read in defer.unwind (or reached
+    // indirectly through an escaped stack address, e.g. stack-promoted slice backing
+    // arrays or by-ref captured defer locals) would otherwise be constant-folded by
+    // Mem2Reg/SROA/GVN along the direct entry->defer.unwind CFG edge!
+    std::unordered_set<llvm::BasicBlock*> unwindReach;
+    if (eh_unwind_bb) {
+        std::vector<llvm::BasicBlock*> work;
+        unwindReach.insert(eh_unwind_bb);
+        work.push_back(eh_unwind_bb);
+        while (!work.empty()) {
+            llvm::BasicBlock* cur = work.back();
+            work.pop_back();
+            if (auto* term = cur->getTerminator()) {
+                for (unsigned si = 0; si < term->getNumSuccessors(); si++) {
+                    llvm::BasicBlock* succ = term->getSuccessor(si);
+                    if (succ && unwindReach.insert(succ).second) {
+                        work.push_back(succ);
+                    }
+                }
+            }
+        }
+    }
+
+    llvm::BasicBlock& entryBB = llfn->getEntryBlock();
+    std::vector<llvm::AllocaInst*> volatileAllocas;
+    for (auto& I : entryBB) {
+        auto* AI = llvm::dyn_cast<llvm::AllocaInst>(&I);
+        if (!AI || AI == panic_frame_alloca || AI->getMetadata("llgo2.no_gc_root")) continue;
+
+        bool usedInUnwind = false;
+        bool addrEscapes = false;
+        std::vector<llvm::Value*> work{AI};
+        std::unordered_set<llvm::Value*> seen{AI};
+        while (!work.empty() && (!usedInUnwind || !addrEscapes)) {
+            llvm::Value* V = work.back();
+            work.pop_back();
+            for (llvm::Use& U : V->uses()) {
+                auto* Inst = llvm::dyn_cast<llvm::Instruction>(U.getUser());
+                if (!Inst) {
+                    addrEscapes = true;
+                    continue;
+                }
+                if (eh_unwind_bb && unwindReach.count(Inst->getParent())) {
+                    usedInUnwind = true;
+                }
+                if (llvm::isa<llvm::GetElementPtrInst>(Inst) ||
+                    llvm::isa<llvm::BitCastInst>(Inst) ||
+                    llvm::isa<llvm::AddrSpaceCastInst>(Inst)) {
+                    if (seen.insert(Inst).second) work.push_back(Inst);
+                } else if (auto* SI = llvm::dyn_cast<llvm::StoreInst>(Inst)) {
+                    if (U.getOperandNo() == 0) addrEscapes = true;
+                } else if (llvm::isa<llvm::LoadInst>(Inst)) {
+                    // Direct load through alloca/GEP; handled by usedInUnwind check.
+                } else if (auto* MI = llvm::dyn_cast<llvm::MemIntrinsic>(Inst)) {
+                    (void)MI;
+                } else if (auto* II = llvm::dyn_cast<llvm::IntrinsicInst>(Inst)) {
+                    auto id = II->getIntrinsicID();
+                    if (id != llvm::Intrinsic::lifetime_start &&
+                        id != llvm::Intrinsic::lifetime_end &&
+                        id != llvm::Intrinsic::dbg_declare &&
+                        id != llvm::Intrinsic::dbg_value) {
+                        addrEscapes = true;
+                    }
+                } else {
+                    // Call argument, PHI, Select, PtrToInt, ICmp, etc.
+                    addrEscapes = true;
+                }
+            }
+        }
+        if (usedInUnwind || addrEscapes || !eh_unwind_bb) {
+            volatileAllocas.push_back(AI);
+        }
+    }
+
+    llvm::ConstantInt* trueVal = llvm::ConstantInt::getTrue(llfn->getContext());
+    std::vector<llvm::Instruction*> toErase;
+    for (llvm::AllocaInst* AI : volatileAllocas) {
+        std::vector<llvm::Value*> work{AI};
+        std::unordered_set<llvm::Value*> seen{AI};
+        while (!work.empty()) {
+            llvm::Value* V = work.back();
+            work.pop_back();
+            for (llvm::Use& U : V->uses()) {
+                auto* Inst = llvm::dyn_cast<llvm::Instruction>(U.getUser());
+                if (!Inst) continue;
+                if (llvm::isa<llvm::GetElementPtrInst>(Inst) ||
+                    llvm::isa<llvm::BitCastInst>(Inst) ||
+                    llvm::isa<llvm::AddrSpaceCastInst>(Inst)) {
+                    if (seen.insert(Inst).second) work.push_back(Inst);
+                } else if (auto* LI = llvm::dyn_cast<llvm::LoadInst>(Inst)) {
+                    LI->setVolatile(true);
+                } else if (auto* SI = llvm::dyn_cast<llvm::StoreInst>(Inst)) {
+                    if (U.getOperandNo() == 1) SI->setVolatile(true);
+                } else if (auto* MI = llvm::dyn_cast<llvm::MemIntrinsic>(Inst)) {
+                    MI->setVolatile(trueVal);
+                } else if (auto* II = llvm::dyn_cast<llvm::IntrinsicInst>(Inst)) {
+                    auto id = II->getIntrinsicID();
+                    if (id == llvm::Intrinsic::lifetime_start || id == llvm::Intrinsic::lifetime_end) {
+                        toErase.push_back(II);
+                    }
+                }
+            }
+        }
+    }
+    for (llvm::Instruction* I : toErase) {
+        I->eraseFromParent();
     }
 }
 

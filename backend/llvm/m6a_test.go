@@ -160,7 +160,7 @@ func main() {
 // Go installation's GOROOT source tree and verifies byte-for-byte parity vs `go run`!
 func TestM6AGOROOTStdlibCmpAndUnicodeUTF8VsGo(t *testing.T) {
 	modDir := t.TempDir()
-	cacheDir := t.TempDir()
+	cacheDir := sharedTestCacheDir(t)
 
 	goMod := "module example.com/stdlibdemo\n\ngo 1.26\n"
 	mainSrc := `package main

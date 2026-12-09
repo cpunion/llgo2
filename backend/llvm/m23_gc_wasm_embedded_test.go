@@ -238,7 +238,7 @@ func main() {
 		Target:     spec,
 		Backend:    bk,
 		Opts:       backend.Options{OptLevel: backend.OptO2, EmitObject: true},
-		CacheDir:   t.TempDir(),
+		CacheDir:   sharedTestCacheDir(t),
 		RuntimeC:   runtimeCPath(t),
 		OutputPath: binPath,
 	})
@@ -354,7 +354,7 @@ func main() {
 		Target:     spec,
 		Backend:    bk,
 		Opts:       backend.Options{OptLevel: backend.OptO2, EmitObject: true, FunctionSections: true},
-		CacheDir:   t.TempDir(),
+		CacheDir:   sharedTestCacheDir(t),
 		RuntimeC:   runtimeCPath(t),
 		OutputPath: wasmPath,
 	})
@@ -498,7 +498,7 @@ func main() {
 				Target:     spec,
 				Backend:    bk,
 				Opts:       backend.Options{OptLevel: backend.OptOz, EmitObject: true, FunctionSections: true},
-				CacheDir:   t.TempDir(),
+				CacheDir:   sharedTestCacheDir(t),
 				RuntimeC:   runtimeCPath(t),
 				OutputPath: elfPath,
 			})
@@ -551,7 +551,7 @@ func main() {
 			Target:     spec,
 			Backend:    bk,
 			Opts:       backend.Options{OptLevel: backend.OptOz, EmitObject: true, FunctionSections: true},
-			CacheDir:   t.TempDir(),
+			CacheDir:   sharedTestCacheDir(t),
 			RuntimeC:   runtimeCPath(t),
 			OutputPath: elfPath,
 		})
@@ -665,6 +665,9 @@ func main() {
 
 	// Layer 2b: verify LLGO2_ESP_CLANG IR-handoff invocation contract when EmitObject=true.
 	t.Run("layer2-esp32-ir-handoff-contract", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX shell mock clang script")
+		}
 		shimDir := t.TempDir()
 		argsLog := filepath.Join(shimDir, "args.txt")
 		irLog := filepath.Join(shimDir, "handoff.ll")
@@ -779,7 +782,7 @@ func main() {
 			Target:     spec,
 			Backend:    bk,
 			Opts:       backend.Options{OptLevel: backend.OptO2, EmitObject: true, FunctionSections: true},
-			CacheDir:   t.TempDir(),
+			CacheDir:   sharedTestCacheDir(t),
 			RuntimeC:   runtimeCPath(t),
 			OutputPath: wasmPath,
 		})
@@ -887,7 +890,7 @@ func main() {
 				Target:     spec,
 				Backend:    bk,
 				Opts:       backend.Options{OptLevel: backend.OptO2, EmitObject: true, FunctionSections: true},
-				CacheDir:   t.TempDir(),
+				CacheDir:   sharedTestCacheDir(t),
 				RuntimeC:   runtimeCPath(t),
 				OutputPath: outJS,
 			})
@@ -958,7 +961,7 @@ func main() {
 		Target:     spec,
 		Backend:    bk,
 		Opts:       backend.Options{OptLevel: backend.OptOz, EmitObject: true, FunctionSections: true},
-		CacheDir:   t.TempDir(),
+		CacheDir:   sharedTestCacheDir(t),
 		RuntimeC:   runtimeCPath(t),
 		OutputPath: elfPath,
 	})

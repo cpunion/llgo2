@@ -30,6 +30,9 @@ func buildAndDiffM9(t *testing.T, src string, opt backend.OptLevel) (*driver.Bui
 	}
 
 	outBin := filepath.Join(tmp, "app_bin")
+	if runtime.GOOS == "windows" {
+		outBin += ".exe"
+	}
 	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
 	if err != nil {
 		t.Fatal(err)
@@ -43,7 +46,7 @@ func buildAndDiffM9(t *testing.T, src string, opt backend.OptLevel) (*driver.Bui
 		ModuleDir:  pkgDir,
 		EntryPkg:   ".",
 		OutputPath: outBin,
-		CacheDir:   filepath.Join(tmp, "cache"),
+		CacheDir:   sharedTestCacheDir(t),
 		Target:     spec,
 		Backend:    be,
 		GOROOT:     runtime.GOROOT(),

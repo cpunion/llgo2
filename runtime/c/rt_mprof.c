@@ -29,10 +29,10 @@ typedef struct llgo2_mprof_crecord {
     uintptr_t stk[LLGO2_MPROF_MAX_STK];
 } llgo2_mprof_crecord;
 
-static llgo2_fast_mutex    g_mprof_mu = {0};
-static llgo2_mprof_bucket* g_mprof_hash[LLGO2_MPROF_HASH_SIZE];
-static llgo2_mprof_bucket* g_mprof_chunks[LLGO2_MPROF_MAX_CHUNKS];
-static _Atomic uint32_t    g_mprof_count = 0;
+static llgo2_fast_mutex     g_mprof_mu = {0};
+static llgo2_mprof_bucket** g_mprof_hash = NULL;
+static llgo2_mprof_bucket** g_mprof_chunks = NULL;
+static _Atomic uint32_t     g_mprof_count = 0;
 
 static LLGO2_TLS uint64_t tls_mprof_rng = 0;
 
@@ -80,6 +80,17 @@ static __attribute__((noinline)) uint32_t llgo2_mprof_record_alloc(int64_t prof_
 
     uint32_t hidx = (uint32_t)(h & (LLGO2_MPROF_HASH_SIZE - 1));
     llgo2_fast_lock(&g_mprof_mu);
+    if (!g_mprof_hash) {
+        g_mprof_hash = (llgo2_mprof_bucket**)calloc(LLGO2_MPROF_HASH_SIZE, sizeof(llgo2_mprof_bucket*));
+    }
+    if (!g_mprof_chunks) {
+        g_mprof_chunks = (llgo2_mprof_bucket**)calloc(LLGO2_MPROF_MAX_CHUNKS, sizeof(llgo2_mprof_bucket*));
+    }
+    if (!g_mprof_hash || !g_mprof_chunks) {
+        llgo2_fast_unlock(&g_mprof_mu);
+        tls_in_mprof = 0;
+        return 0;
+    }
     llgo2_mprof_bucket* found = NULL;
     for (llgo2_mprof_bucket* b = g_mprof_hash[hidx]; b != NULL; b = b->hash_next) {
         if (b->hash == h && b->size == prof_sz && b->nstk == nstk &&
@@ -126,7 +137,7 @@ static void llgo2_mprof_record_free_stw(uint32_t bid) {
     uint32_t idx = bid - 1;
     uint32_t ci = idx >> LLGO2_MPROF_CHUNK_BITS;
     uint32_t co = idx & (LLGO2_MPROF_CHUNK_SIZE - 1);
-    if (ci < LLGO2_MPROF_MAX_CHUNKS && g_mprof_chunks[ci]) {
+    if (ci < LLGO2_MPROF_MAX_CHUNKS && g_mprof_chunks && g_mprof_chunks[ci]) {
         atomic_fetch_add_explicit(&g_mprof_chunks[ci][co].free_objs, 1, memory_order_relaxed);
     }
 }
@@ -142,6 +153,7 @@ int64_t __llgo2_mprof_read(void* out_raw, int64_t cap, bool inuse_zero) {
     uint32_t total = atomic_load_explicit(&g_mprof_count, memory_order_acquire);
     llgo2_mprof_crecord* out = (llgo2_mprof_crecord*)out_raw;
     int64_t matched = 0;
+    if (!g_mprof_chunks) return 0;
     for (uint32_t idx = 0; idx < total; idx++) {
         uint32_t ci = idx >> LLGO2_MPROF_CHUNK_BITS;
         uint32_t co = idx & (LLGO2_MPROF_CHUNK_SIZE - 1);

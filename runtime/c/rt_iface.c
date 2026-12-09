@@ -1,65 +1,5 @@
 // Runtime interface assertions, itab cache, and RTTI structural equality.
 
-LLGO2_COLD_SIZE void __llgo2_rtype_set_methods(void* rt_ptr, const llgo2_rmethod* methods, int64_t num_methods) {
-    if (!rt_ptr || !methods || num_methods <= 0) return;
-    llgo2_rtype_meta* m = ((llgo2_rtype_meta*)rt_ptr) - 1;
-    if (m->magic != LLGO2_RTYPE_MAGIC) return;
-    if (num_methods > m->num_methods) {
-        m->methods = methods;
-        m->num_methods = num_methods;
-    }
-    // Populate abi.UncommonType.Methods[i].Ifn and .Tfn so reflect.Type.Method(i).Func
-    // and reflect.Value.Method(i).Call invoke the real compiled methods.
-    llgo2_rtype* rt = (llgo2_rtype*)rt_ptr;
-    llgo2_abi_uncommon* ut = rtype_get_uncommon(rt);
-    if (!ut || ut->mcount == 0 || ut->moff == 0) return;
-    llgo2_abi_method* ams = (llgo2_abi_method*)((uint8_t*)ut + ut->moff);
-    for (uint16_t i = 0; i < ut->mcount; i++) {
-        if (ams[i].ifn != 0 && ams[i].tfn != 0) continue;
-        const uint8_t* np = (const uint8_t*)__llgo2_reflect_resolve_off(rt, ams[i].name);
-        size_t mlen = 0;
-        const char* mname = rtype_decode_abi_name(np, &mlen);
-        if (!mname || mlen == 0) continue;
-        for (int64_t j = 0; j < num_methods; j++) {
-            const llgo2_rmethod* rm = &methods[j];
-            if (!rm->name || rm->name_len <= 0) continue;
-            // rm->name is "Name(params)(results)" or "pkg/path.name(params)(results)".
-            size_t base_len = (size_t)rm->name_len;
-            for (size_t k = 0; k < base_len; k++) {
-                if (rm->name[k] == '(') { base_len = k; break; }
-            }
-            const char* cmp_ptr = rm->name;
-            size_t cmp_len = base_len;
-            if (cmp_len != mlen || memcmp(cmp_ptr, mname, mlen) != 0) {
-                // Also match unqualified suffix after last '.' for unexported methods.
-                const char* last_dot = NULL;
-                for (size_t k = 0; k < base_len; k++) {
-                    if (rm->name[k] == '.') last_dot = rm->name + k;
-                }
-                if (!last_dot) continue;
-                cmp_ptr = last_dot + 1;
-                cmp_len = base_len - (size_t)(cmp_ptr - rm->name);
-                if (cmp_len != mlen || memcmp(cmp_ptr, mname, mlen) != 0) continue;
-            }
-            if (ams[i].ifn == 0 && rm->fn) {
-                ams[i].ifn = __llgo2_reflect_add_off(rm->fn);
-            }
-            void* tfn_ptr = rm->tfn ? rm->tfn : rm->fn;
-            if (ams[i].tfn == 0 && tfn_ptr) {
-                ams[i].tfn = __llgo2_reflect_add_off(tfn_ptr);
-            }
-            break;
-        }
-    }
-}
-
-void __llgo2_rtype_set_methods_batch(const void* const* pairs, const uint16_t* counts, int64_t n) {
-    if (!pairs || !counts || n <= 0) return;
-    for (int64_t i = 0; i < n; i++) {
-        __llgo2_rtype_set_methods((void*)pairs[2 * i], (const llgo2_rmethod*)pairs[2 * i + 1], (int64_t)counts[i]);
-    }
-}
-
 bool LLGO2_SWIFTCALL __llgo2_type_equal_sized_fv(void* LLGO2_SWIFTSELF fv, const void* a, const void* b) {
     int64_t sz = fv ? ((const int64_t*)fv)[1] : 0;
     return llgo2_fast_memeq(a, b, sz);
@@ -127,8 +67,10 @@ bool __llgo2_iface_eq(void* va, void* da, void* vb, void* db, int64_t a_empty, i
     if (!ra->eq_fv) {
         const llgo2_rtype_meta* m = rtype_get_meta(ra);
         char msg[256];
-        if (m && m->name && m->name_len > 0) {
-            snprintf(msg, sizeof(msg), "runtime error: comparing uncomparable type %.*s", (int)m->name_len, m->name);
+        int64_t mn_len = 0;
+        const char* mn = llgo2_rtype_meta_name(m, &mn_len);
+        if (mn && mn_len > 0) {
+            snprintf(msg, sizeof(msg), "runtime error: comparing uncomparable type %.*s", (int)mn_len, mn);
         } else {
             snprintf(msg, sizeof(msg), "runtime error: comparing uncomparable type");
         }
@@ -272,6 +214,7 @@ bool __llgo2_iface_assert(const llgo2_rtype* rt, void* data, const char** req_na
         }
     }
 
+    llgo2_ensure_rtti_materialized();
     const llgo2_rtype_meta* meta = rtype_get_meta(rt);
     if (!meta) {
         llgo2_fast_lock(&g_itab_mu);
@@ -284,12 +227,17 @@ bool __llgo2_iface_assert(const llgo2_rtype* rt, void* data, const char** req_na
     void* stack_funs[32];
     void** funs = (num_req <= 32) ? stack_funs : (void**)malloc((size_t)num_req * sizeof(void*));
     if (!funs) return false;
+    int64_t nm = llgo2_rmethod_count(meta->num_methods);
     for (int64_t i = 0; i < num_req; i++) {
         void* found = NULL;
-        for (int64_t j = 0; j < meta->num_methods; j++) {
-            if (meta->methods[j].name_len == req_lens[i] &&
-                memcmp(meta->methods[j].name, req_names[i], (size_t)req_lens[i]) == 0) {
-                found = meta->methods[j].fn;
+        for (int64_t j = 0; j < nm; j++) {
+            const char* rm_name = NULL;
+            int64_t rm_len = 0;
+            void* rm_fn = NULL;
+            llgo2_rmethod_get(meta->methods, meta->num_methods, j, &rm_name, &rm_len, &rm_fn, NULL);
+            if (rm_len == req_lens[i] && rm_name &&
+                memcmp(rm_name, req_names[i], (size_t)req_lens[i]) == 0) {
+                found = rm_fn;
                 break;
             }
         }

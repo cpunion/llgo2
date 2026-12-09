@@ -10,13 +10,15 @@
 package hir
 
 import (
+	"strings"
+
 	"github.com/xgo-dev/llgo2/directive"
 )
 
 // FormatMagic and FormatVersion identify the .llgounified binary container.
 const (
 	FormatMagic   = "LL2HIR\x00\x05"
-	FormatVersion = uint32(5)
+	FormatVersion = uint32(7)
 )
 
 // StrID indexes into Package.Strings (deduplicated UTF-8 table).
@@ -52,6 +54,7 @@ const (
 	FlagNoInterface                              // //go:nointerface
 	FlagWasmExport                               // //go:wasmexport <name>
 	FlagExport                                   // //export <name>
+	FlagIsMethod                                 // Method with receiver (distinguishes M() from package func M(r))
 )
 
 // TypeKind classifies canonical HIR types.
@@ -117,15 +120,23 @@ type TypeDesc struct {
 	MethodTypes []TypeID // Parallel receiver-less TypeSignature IDs for abi.Method.Mtyp
 }
 
+// GlobalReloc records a static pointer relocation inside GlobalDesc.InitBytes.
+type GlobalReloc struct {
+	Offset    uint32
+	TargetSym StrID // Non-zero: address of another global symbol in this package
+	TargetStr StrID // Non-zero: address of a constant string literal's bytes
+}
+
 // GlobalDesc describes a package-level variable in Section 1.
 type GlobalDesc struct {
-	ID        GlobalID
-	Name      StrID
-	Sym       StrID
-	Type      TypeID
-	Extern    bool
-	Locality  directive.Locality
-	InitBytes []byte // Optional static little-endian constant initializer bytes
+	ID         GlobalID
+	Name       StrID
+	Sym        StrID
+	Type       TypeID
+	Extern     bool
+	Locality   directive.Locality
+	InitBytes  []byte        // Optional static little-endian constant initializer bytes
+	InitRelocs []GlobalReloc // Optional pointer relocations inside InitBytes
 }
 
 // FuncSummary is the fixed-stride Section 2 entry for one function or method.
@@ -295,6 +306,157 @@ type Stmt struct {
 	Line     uint32
 }
 
+// ExprHasCallOrBlock reports whether e contains any function/interface/closure
+// call or blocking channel operation.
+func ExprHasCallOrBlock(e *Expr) bool {
+	if e == nil || e.Kind == ExprInvalid {
+		return false
+	}
+	switch e.Kind {
+	case ExprCall, ExprExtCall, ExprForeignCall,
+		ExprIfaceCall, ExprCallClosure,
+		ExprChanRecv, ExprChanRecvOk:
+		return true
+	}
+	for i := range e.Args {
+		if ExprHasCallOrBlock(&e.Args[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAtomicSym(sym string) (isAtomic bool, isCAS bool) {
+	if sym == "" {
+		return false, false
+	}
+	if len(sym) > 12 && sym[:12] == "sync/atomic." {
+		isAtomic = true
+	} else if len(sym) > 24 && sym[:24] == "internal/runtime/atomic." {
+		isAtomic = true
+	} else if len(sym) > 15 && sym[:15] == "__llgo2_atomic_" {
+		isAtomic = true
+	}
+	if !isAtomic {
+		return false, false
+	}
+	// Distinguish lock-free CAS retry loops from spin-wait loops.
+	for i := 0; i+3 <= len(sym); i++ {
+		if (sym[i] == 'C' || sym[i] == 'c') &&
+			(sym[i+1] == 'A' || sym[i+1] == 'a') &&
+			(sym[i+2] == 'S' || sym[i+2] == 's') {
+			return true, true
+		}
+		if i+14 <= len(sym) && sym[i:i+14] == "CompareAndSwap" {
+			return true, true
+		}
+	}
+	return true, false
+}
+
+func scanExprAtomics(pkg *Package, e *Expr, hasAny, hasCAS *bool) {
+	if e == nil || e.Kind == ExprInvalid {
+		return
+	}
+	var sym string
+	switch e.Kind {
+	case ExprChanTryRecv, ExprChanTrySend:
+		// Non-blocking `select { case <-stop: ... default: ... }` polling inside `for {}`
+		// must be cooperatively preemptible so other goroutines can signal `stop` under GOMAXPROCS=1.
+		*hasAny = true
+	case ExprCall:
+		if pkg != nil && int(e.FuncRef) < len(pkg.Funcs) {
+			sym = pkg.Str(pkg.Funcs[e.FuncRef].Sym)
+		}
+	case ExprExtCall, ExprForeignCall:
+		if pkg != nil {
+			sym = pkg.Str(e.ExtSym)
+		}
+	}
+	if a, c := isAtomicSym(sym); a {
+		*hasAny = true
+		if c {
+			*hasCAS = true
+		}
+	}
+	for i := range e.Args {
+		scanExprAtomics(pkg, &e.Args[i], hasAny, hasCAS)
+	}
+}
+
+func scanStmtsAtomics(pkg *Package, stmts []Stmt, hasAny, hasCAS *bool) {
+	for i := range stmts {
+		s := &stmts[i]
+		scanExprAtomics(pkg, &s.Target, hasAny, hasCAS)
+		scanExprAtomics(pkg, &s.Expr, hasAny, hasCAS)
+		scanExprAtomics(pkg, &s.Cond, hasAny, hasCAS)
+		scanStmtsAtomics(pkg, s.Body, hasAny, hasCAS)
+		scanStmtsAtomics(pkg, s.ElseBody, hasAny, hasCAS)
+		scanStmtsAtomics(pkg, s.Post, hasAny, hasCAS)
+	}
+}
+
+func loopBodyHasEscape(stmts []Stmt, outerLabel StrID, innerLoopDepth int) bool {
+	for i := range stmts {
+		s := &stmts[i]
+		switch s.Kind {
+		case StmtReturn, StmtGoto:
+			return true
+		case StmtBreak:
+			if innerLoopDepth == 0 || (s.Label != 0 && s.Label == outerLabel) {
+				return true
+			}
+		case StmtFor:
+			if loopBodyHasEscape(s.Body, outerLabel, innerLoopDepth+1) {
+				return true
+			}
+		case StmtIf:
+			if loopBodyHasEscape(s.Body, outerLabel, innerLoopDepth) ||
+				loopBodyHasEscape(s.ElseBody, outerLabel, innerLoopDepth) {
+				return true
+			}
+		case StmtLabel:
+			if loopBodyHasEscape(s.Body, outerLabel, innerLoopDepth) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// NeedsLoopPreempt reports whether a StmtFor requires a stackless cooperative
+// preemption suspend point on its own (independent of any blocking calls inside
+// its body). True for:
+//  1. Syntactically infinite `for {}` loops with no escaping break/return/goto.
+//  2. Loops whose condition performs an atomic synchronization op (e.g. `for !done.Load() {}`
+//     or `for !mu.CompareAndSwap(0, 1) {}`).
+//  3. Unconditional `for {}` spin-wait loops reading an atomic without a lock-free CAS retry.
+//
+// Finite pure data-processing loops (e.g. strconv.formatBits, aes.cryptBlocks,
+// maps.getWithKey, slices/sort) stay 100% native code with lightweight GC STW
+// safepoints instead of infecting their transitive callers into coroutines.
+func NeedsLoopPreempt(pkg *Package, st *Stmt) bool {
+	if st == nil || st.Kind != StmtFor {
+		return false
+	}
+	var condAtomic, condCAS bool
+	scanExprAtomics(pkg, &st.Cond, &condAtomic, &condCAS)
+	if condAtomic {
+		return true
+	}
+	if st.Cond.Kind == ExprInvalid {
+		if !loopBodyHasEscape(st.Body, st.Label, 0) {
+			return true
+		}
+		var bodyAtomic, bodyCAS bool
+		scanStmtsAtomics(pkg, st.Body, &bodyAtomic, &bodyCAS)
+		if bodyAtomic && !bodyCAS {
+			return true
+		}
+	}
+	return false
+}
+
 // LocalVar describes a function-local variable or parameter in a lazy HIR body.
 type LocalVar struct {
 	Name     StrID
@@ -321,6 +483,7 @@ type ExternalDecl struct {
 	IsGlobal      bool
 	GlobalType    TypeID
 	LinkNamespace directive.LinkNamespace
+	BuiltinOp     directive.BuiltinOp
 	Flags         SummaryFlags
 }
 
@@ -422,4 +585,44 @@ func (p *Package) InternFile(path string) uint32 {
 	idx := uint32(len(p.Files))
 	p.fileIdx[path] = idx
 	return idx
+}
+
+// MidwayArchStringSym maps Go 1.27 simd Midway bodyless String() methods onto
+// the concrete 128-bit simd/archsimd String() implementation (identical ABI).
+func MidwayArchStringSym(sym string) string {
+	if !strings.HasPrefix(sym, "simd.") || !strings.HasSuffix(sym, ".String") {
+		return ""
+	}
+	recv := sym[len("simd.") : len(sym)-len(".String")]
+	switch recv {
+	case "Int8s":
+		return "simd/archsimd.Int8x16.String"
+	case "Int16s":
+		return "simd/archsimd.Int16x8.String"
+	case "Int32s":
+		return "simd/archsimd.Int32x4.String"
+	case "Int64s":
+		return "simd/archsimd.Int64x2.String"
+	case "Uint8s":
+		return "simd/archsimd.Uint8x16.String"
+	case "Uint16s":
+		return "simd/archsimd.Uint16x8.String"
+	case "Uint32s":
+		return "simd/archsimd.Uint32x4.String"
+	case "Uint64s":
+		return "simd/archsimd.Uint64x2.String"
+	case "Float32s":
+		return "simd/archsimd.Float32x4.String"
+	case "Float64s":
+		return "simd/archsimd.Float64x2.String"
+	case "Mask8s":
+		return "simd/archsimd.Mask8x16.String"
+	case "Mask16s":
+		return "simd/archsimd.Mask16x8.String"
+	case "Mask32s":
+		return "simd/archsimd.Mask32x4.String"
+	case "Mask64s":
+		return "simd/archsimd.Mask64x2.String"
+	}
+	return ""
 }

@@ -120,7 +120,9 @@ func main() {
 }
 `
 	got := buildAndRunModuleWithEnv(t, "m19_plan9asm_crypto", src)
-	if strings.TrimSpace(got) != strings.TrimSpace(want) {
-		t.Fatalf("Plan9 asm crypto/big mismatch!\ngot:\n%s\nwant:\n%s", got, want)
+	gotNorm := strings.TrimSpace(strings.ReplaceAll(got, "\r\n", "\n"))
+	wantNorm := strings.TrimSpace(strings.ReplaceAll(want, "\r\n", "\n"))
+	if gotNorm != wantNorm {
+		t.Fatalf("Plan9 asm crypto/big mismatch!\ngot:\n%s\nwant:\n%s", gotNorm, wantNorm)
 	}
 }

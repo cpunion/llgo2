@@ -7,6 +7,7 @@
 #include "llvm/Analysis/CaptureTracking.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Bitcode/BitcodeWriterPass.h"
+#include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/LegacyPassManager.h"
@@ -190,13 +191,15 @@ void run_post_inline_heap_to_stack(llvm::Module& mod) {
             }
         }
 
-        if (FName.contains("$resume") || FName.contains("$gentry") || FName.contains("$alloc") ||
+        if (F.hasFnAttribute("llgo2-coro-resume") || F.hasFnAttribute("llgo2-coro-cold") ||
+            FName.contains("$gentry") || FName.contains("$alloc") ||
             FName.starts_with("__llgo2_") || FName.starts_with("runtime.")) {
             if (stackWBStripped) {
                 modifiedFuncs.push_back(&F);
             }
             continue;
         }
+        const bool isCoroFn = F.hasFnAttribute("llgo2-coro");
 
         // Quick scan to avoid building DominatorTree/LoopInfo for functions with no alloc calls.
         llvm::SmallVector<llvm::CallBase*, 8> allocs;
@@ -244,6 +247,54 @@ void run_post_inline_heap_to_stack(llvm::Module& mod) {
                 if (tracker.Captured) {
                     remaining.push_back(CB);
                     continue;
+                }
+                // Soundness guard: never stack-promote an alloc if any transitive user passes
+                // it into a coroutine or coro wrapper (which could suspend while holding a
+                // pointer to the stack buffer), or an indirect call inside a coroutine.
+                {
+                    bool hitsCoroCall = false;
+                    llvm::SmallVector<llvm::Value*, 16> cwl;
+                    llvm::SmallPtrSet<llvm::Value*, 32> cseen;
+                    cwl.push_back(CB);
+                    cseen.insert(CB);
+                    while (!cwl.empty() && !hitsCoroCall) {
+                        llvm::Value* V = cwl.pop_back_val();
+                        for (llvm::Use& U : V->uses()) {
+                            llvm::User* Usr = U.getUser();
+                            if (auto* UCB = llvm::dyn_cast<llvm::CallBase>(Usr)) {
+                                llvm::Function* CF = UCB->getCalledFunction();
+                                if (!CF) {
+                                    if (isCoroFn || F.hasFnAttribute("llgo2-coro-wrapper")) {
+                                        hitsCoroCall = true;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                if (CF->hasFnAttribute("llgo2-coro") ||
+                                    CF->hasFnAttribute("llgo2-coro-resume") ||
+                                    CF->hasFnAttribute("llgo2-coro-cold") ||
+                                    CF->hasFnAttribute("llgo2-coro-wrapper") ||
+                                    mod.getFunction((CF->getName() + "$coro").str()) != nullptr ||
+                                    mod.getFunction((CF->getName() + "$resume").str()) != nullptr) {
+                                    hitsCoroCall = true;
+                                    break;
+                                }
+                            } else if (llvm::isa<llvm::GetElementPtrInst>(Usr) ||
+                                       llvm::isa<llvm::BitCastInst>(Usr) ||
+                                       llvm::isa<llvm::AddrSpaceCastInst>(Usr) ||
+                                       llvm::isa<llvm::SelectInst>(Usr) ||
+                                       llvm::isa<llvm::PHINode>(Usr) ||
+                                       llvm::isa<llvm::InsertValueInst>(Usr)) {
+                                if (cseen.insert(Usr).second) {
+                                    cwl.push_back(Usr);
+                                }
+                            }
+                        }
+                    }
+                    if (hitsCoroCall) {
+                        remaining.push_back(CB);
+                        continue;
+                    }
                 }
                 if (cbLoop != nullptr) {
                     // Loop-nested promotion is safe iff every transitive use of CB stays
@@ -313,12 +364,48 @@ void run_post_inline_heap_to_stack(llvm::Module& mod) {
                     }
                 }
 
-                // Promote CB -> entry-block alloca [sz x i8] + zero memset + strip dead WBs!
+                // Promote CB -> typed entry-block alloca (preserving exact ptr fields for
+                // 2B precise GC across SROA!) + zero memset + strip dead WBs!
                 llvm::Align align(sz >= 16 ? 16 : 8);
                 llvm::IRBuilder<> entryB(&F.getEntryBlock(), F.getEntryBlock().begin());
-                auto* arrTy = llvm::ArrayType::get(i8Ty, sz);
-                auto* AI = entryB.CreateAlloca(arrTy, nullptr, "h2s.stack");
+                uint64_t pd = 0;
+                uint64_t bm = 0;
+                if (auto* callee = CB->getCalledFunction();
+                    callee && callee->getName() == "__llgo2_alloc_gc" && CB->arg_size() >= 3) {
+                    if (auto* pdCI = llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(1))) {
+                        int64_t v = pdCI->getSExtValue();
+                        pd = v > 0 ? static_cast<uint64_t>(v) : 0;
+                    } else {
+                        pd = sz;
+                    }
+                    if (auto* bmCI = llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(2))) {
+                        bm = bmCI->getZExtValue();
+                    } else {
+                        bm = ~0ULL;
+                    }
+                    if (pd > sz) pd = sz;
+                }
+                llvm::Type* allocTy = llvm::ArrayType::get(i8Ty, sz);
+                if (pd > 0 && (pd > 512 || bm != 0ULL)) {
+                    auto* ptrTy = llvm::PointerType::getUnqual(ctx);
+                    llvm::SmallVector<llvm::Type*, 16> fields;
+                    uint64_t off = 0;
+                    while (off + 8 <= sz) {
+                        uint64_t w = off >> 3;
+                        bool isPtr = (off + 8 <= pd) && (w >= 64 || ((bm >> w) & 1ULL) != 0);
+                        fields.push_back(isPtr ? static_cast<llvm::Type*>(ptrTy) : static_cast<llvm::Type*>(i64Ty));
+                        off += 8;
+                    }
+                    if (off < sz) {
+                        fields.push_back(llvm::ArrayType::get(i8Ty, sz - off));
+                    }
+                    allocTy = llvm::StructType::get(ctx, fields, /*isPacked=*/true);
+                }
+                auto* AI = entryB.CreateAlloca(allocTy, nullptr, "h2s.stack");
                 AI->setAlignment(align);
+                if (pd > 0 && CB->getParent() != &F.getEntryBlock()) {
+                    entryB.CreateMemSet(AI, z8, llvm::ConstantInt::get(i64Ty, sz), llvm::MaybeAlign(align));
+                }
 
                 llvm::IRBuilder<> atB(CB);
                 atB.CreateMemSet(AI, z8, llvm::ConstantInt::get(i64Ty, sz), llvm::MaybeAlign(align));
@@ -664,14 +751,15 @@ void run_inline_tlab_alloc(llvm::Module& mod, bool aggressive) {
             for (llvm::Instruction& I : BB) {
                 if (auto* CI = llvm::dyn_cast<llvm::CallInst>(&I)) {
                     llvm::Function* callee = CI->getCalledFunction();
-                    if (callee == allocNoScanFn || callee == allocGCFn) {
+                    if (callee && (callee == allocNoScanFn || callee == allocGCFn)) {
                         anyCandidate = true;
                     }
                 }
             }
         }
         if (!anyCandidate) continue;
-        if (aggressive && totalInsns > 1600) continue;
+        llvm::Argument* coroTlsArg = findCoroTlsArg(F, /*requireLiveUse=*/true);
+        if (aggressive && totalInsns > (coroTlsArg ? 6000u : 1600u)) continue;
 
         bool isSmallHelper = (!aggressive && totalInsns <= 24);
         std::unique_ptr<llvm::DominatorTree> DT;
@@ -709,10 +797,11 @@ void run_inline_tlab_alloc(llvm::Module& mod, bool aggressive) {
                         auto* CB = llvm::dyn_cast<llvm::CallBase>(&LI_I);
                         if (!CB || llvm::isa<llvm::IntrinsicInst>(CB)) continue;
                         llvm::Function* cf = CB->getCalledFunction();
-                        if (cf == allocNoScanFn || cf == allocGCFn ||
-                            (cf && (cf->getName() == "__llgo2_yield" ||
-                                    cf->getName() == "__llgo2_gc_wb_ptr" ||
-                                    cf->getName().starts_with("__llgo2_panic_")))) {
+                        if (cf && (cf == allocNoScanFn || cf == allocGCFn ||
+                                   cf->getName() == "__llgo2_yield" ||
+                                   cf->getName() == "__llgo2_gc_safepoint" ||
+                                   cf->getName() == "__llgo2_gc_wb_ptr" ||
+                                   cf->getName().starts_with("__llgo2_panic_"))) {
                             continue;
                         }
                         hasHeavyCall = true;
@@ -732,7 +821,7 @@ void run_inline_tlab_alloc(llvm::Module& mod, bool aggressive) {
                     continue;
                 }
                 llvm::Function* callee = CI->getCalledFunction();
-                if (callee != allocNoScanFn && callee != allocGCFn) {
+                if (!callee || (callee != allocNoScanFn && callee != allocGCFn)) {
                     if (!llvm::isa<llvm::IntrinsicInst>(CI) &&
                         !(callee && (callee->getName() == "__llgo2_gc_wb_ptr" ||
                                      callee->getName() == "__llgo2_gc_wb_range"))) {
@@ -805,6 +894,13 @@ void run_inline_tlab_alloc(llvm::Module& mod, bool aggressive) {
             llvm::Value* mcLoad = nullptr;
             if (st.reusePrevMc && prevMcAfter != nullptr) {
                 mcLoad = prevMcAfter;
+            } else if (coroTlsArg) {
+                // Direct 1-instruction load from passed `&__llgo2_tls` param (offset +32 == gc_mcache),
+                // avoiding dyld `_tlv_get_addr` on macOS and redundant TLS lookup on Linux!
+                llvm::Value* mcSlot = b.CreateConstInBoundsGEP1_64(i8Ty, coroTlsArg, 32);
+                auto* ld = b.CreateLoad(ptrTy, mcSlot, "tlab.mc");
+                ld->setAlignment(llvm::Align(8));
+                mcLoad = ld;
             } else {
                 auto* ld = b.CreateLoad(ptrTy, tlsMcGV, /*isVolatile=*/true, "tlab.mc");
                 ld->setAlignment(llvm::Align(8));
@@ -917,8 +1013,15 @@ int optimize_and_emit(llgo2_session* sess,
                 if (!cpu.empty() && !F.hasFnAttribute("target-cpu")) {
                     F.addFnAttr("target-cpu", cpu);
                 }
-                if (!feats.empty() && !F.hasFnAttribute("target-features")) {
-                    F.addFnAttr("target-features", feats);
+                if (!feats.empty()) {
+                    if (!F.hasFnAttribute("target-features")) {
+                        F.addFnAttr("target-features", feats);
+                    } else {
+                        std::string existing = F.getFnAttribute("target-features").getValueAsString().str();
+                        if (existing.find(feats.str()) == std::string::npos) {
+                            F.addFnAttr("target-features", feats.str() + "," + existing);
+                        }
+                    }
                 }
             }
         }
@@ -969,8 +1072,26 @@ int optimize_and_emit(llgo2_session* sess,
                     run_post_inline_heap_to_stack(mod);
                     if (opts->opt_level <= 3) {
                         run_inline_tlab_alloc(mod, opts->opt_level == 3);
+                        run_interpreter_switch_threading(mod);
                     }
-                    run_interpreter_switch_threading(mod);
+                }
+            }
+        }
+
+        if (!opts->debug_info) {
+            for (llvm::Function& F : mod) {
+                if (F.isDeclaration() || !F.getSubprogram()) continue;
+                for (llvm::BasicBlock& BB : F) {
+                    for (llvm::Instruction& I : BB) {
+                        if (llvm::DebugLoc dl = I.getDebugLoc()) {
+                            if (const llvm::DILocation* loc = dl.get(); loc && loc->getInlinedAt()) {
+                                while (const llvm::DILocation* ia = loc->getInlinedAt()) {
+                                    loc = ia;
+                                }
+                                I.setDebugLoc(llvm::DebugLoc(loc));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1013,6 +1134,8 @@ int optimize_and_emit(llgo2_session* sess,
             llgo2_result_free(out);
             return -1;
         }
+        // 2B Optimized Late-Lower Precise Shadow Stack GC (post-inline, post-SROA, post-TLAB).
+        run_late_lower_gc_frame(mod);
         llvm::SmallVector<char, 0> objBuf;
         llvm::raw_svector_ostream objOS(objBuf);
         llvm::legacy::PassManager codegenPM;
@@ -1051,9 +1174,11 @@ void llgo2_llvm_init(void) {
             "llgo2",
             "-tail-dup-indirect-size=32",
             "-import-instr-limit=250",
-            "-inlinehint-threshold=450",
+            "-inlinehint-threshold=600",
+            "-wasm-enable-sjlj",
+            "-wasm-use-legacy-eh=false",
         };
-        llvm::cl::ParseCommandLineOptions(4, kLlvmArgs);
+        llvm::cl::ParseCommandLineOptions(6, kLlvmArgs);
     });
 }
 
@@ -1065,24 +1190,32 @@ llgo2_session* llgo2_session_create(const llgo2_session_opts* opts, char** err_o
     }
     std::string err;
     std::string tripleStr(opts->triple);
+    // Layer-2 external LLVM 22 IR-handoff mode for Espressif Xtensa ESP32/ESP32-S3:
+    // always use the Espressif datalayout & esp-clang handoff even when upstream
+    // LLVM builds include experimental Xtensa (which lacks esp32s3 / PIC support).
+    if (tripleStr.rfind("xtensa", 0) == 0) {
+        auto* sess = new llgo2_session();
+        sess->triple = tripleStr;
+        sess->fallback_datalayout = "e-m:e-p:32:32-v1:8:8-i64:64-i128:128-n32";
+        sess->default_opt = opts->opt_level;
+        return sess;
+    }
     llvm::Triple triple(tripleStr);
     const llvm::Target* target = llvm::TargetRegistry::lookupTarget(triple, err);
     if (!target) {
-        // Layer-2 external LLVM 22 IR-handoff mode for out-of-tree embedded targets
-        // (e.g., Espressif Xtensa ESP32/ESP32-S3 when host LLVM 22 lacks Xtensa).
-        if (tripleStr.rfind("xtensa", 0) == 0) {
-            auto* sess = new llgo2_session();
-            sess->triple = tripleStr;
-            sess->fallback_datalayout = "e-m:e-p:32:32-v1:8:8-i64:64-i128:128-n32";
-            sess->default_opt = opts->opt_level;
-            return sess;
-        }
         llgo2::set_err(err_out, "llvm target lookup failed for " + tripleStr + ": " + err);
         return nullptr;
     }
     llvm::TargetOptions topts;
-    topts.FunctionSections = opts->function_sections != 0;
-    topts.DataSections = opts->function_sections != 0;
+    // Enable per-function/per-data sections on ELF and COFF so --gc-sections,
+    // --icf=safe, and /OPT:REF,/OPT:ICF match Mach-O MH_SUBSECTIONS_VIA_SYMBOLS.
+    bool splitSections = (opts->function_sections != 0) ||
+                         triple.isOSBinFormatELF() || triple.isOSBinFormatCOFF();
+    topts.FunctionSections = splitSections;
+    topts.DataSections = splitSections;
+    if (triple.isOSBinFormatELF()) {
+        topts.UseInitArray = true;
+    }
 
     auto optLevel = llvm::CodeGenOptLevel::None;
     switch (opts->opt_level) {
@@ -1095,6 +1228,13 @@ llgo2_session* llgo2_session_create(const llgo2_session_opts* opts, char** err_o
     std::string cpu = (opts->cpu && opts->cpu[0]) ? opts->cpu
                       : ((triple.isOSDarwin() && triple.isAArch64()) ? "apple-m1" : "generic");
     std::string features = (opts->features && opts->features[0]) ? opts->features : "";
+    if (triple.isWasm()) {
+        topts.ExceptionModel = llvm::ExceptionHandling::Wasm;
+        if (features.find("exception-handling") == std::string::npos) {
+            if (!features.empty()) features += ",";
+            features += "+exception-handling";
+        }
+    }
 
     auto* tm = target->createTargetMachine(
         triple, cpu, features, topts, llvm::Reloc::PIC_, std::nullopt, optLevel);

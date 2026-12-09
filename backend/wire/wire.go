@@ -29,11 +29,12 @@ func Encode(unit *backend.Unit) []byte {
 	writeU32(&w, uint32(unit.Target.PointerSize))
 	writeU32(&w, uint32(unit.Target.GoWordSize))
 	writeStr(&w, unit.EntryMain)
+	var entryFlags byte
 	if unit.EntryMainIsCoro {
-		w.WriteByte(1)
-	} else {
-		w.WriteByte(0)
+		entryFlags |= 1
 	}
+	entryFlags |= (unit.RuntimeInitFlags & 0x1F) << 1
+	w.WriteByte(entryFlags)
 	writeU32(&w, uint32(len(unit.InitSyms)))
 	for _, s := range unit.InitSyms {
 		writeStr(&w, s)
@@ -53,6 +54,7 @@ func Encode(unit *backend.Unit) []byte {
 	writeU32(&w, uint32(len(unit.Types)))
 	for i, td := range unit.Types {
 		w.WriteByte(byte(td.Kind))
+		w.WriteByte(byte(td.CallConv))
 		writeStr(&w, strOf(td.Name))
 		writeI64(&w, td.Size)
 		writeI64(&w, td.Align)
@@ -106,6 +108,12 @@ func Encode(unit *backend.Unit) []byte {
 		if len(g.InitBytes) > 0 {
 			w.Write(g.InitBytes)
 		}
+		writeU32(&w, uint32(len(g.InitRelocs)))
+		for _, rel := range g.InitRelocs {
+			writeU32(&w, rel.Offset)
+			writeStr(&w, rel.TargetSym)
+			writeStr(&w, rel.TargetStr)
+		}
 	}
 
 	// 3. Function declarations (external C/runtime/imported + internal Go prototypes).
@@ -142,6 +150,20 @@ func Encode(unit *backend.Unit) []byte {
 			flags |= 1 << 7
 		}
 		w.WriteByte(flags)
+		var flags2 byte
+		if d.NoNormalSafepoint {
+			flags2 |= 1 << 0
+		}
+		if d.IsCoro {
+			flags2 |= 1 << 1
+		}
+		if d.IsCoroResume {
+			flags2 |= 1 << 2
+		}
+		if d.IsCoroCold {
+			flags2 |= 1 << 3
+		}
+		w.WriteByte(flags2)
 		if d.TargetFeatures != "" {
 			writeStr(&w, d.TargetFeatures)
 		}

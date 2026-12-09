@@ -308,6 +308,7 @@ const (
 	FlagStackBox                            // Non-escaping OpMakeInterface value boxed on stack alloca (0 heap alloc)
 	FlagZeroCopyBytes                       // Non-escaping read-only []byte(s) aliases string backing bytes directly (0 alloc, 0 copy)
 	FlagStackAppend                         // Non-escaping append(nil, ...) uses a 32-byte stack buffer fast path before heap growth
+	FlagBoundedLoop                         // OpPreemptCheck belongs to a bounded counted loop (GC safepoint only, not coroutine suspend site)
 )
 
 // TermKind identifies how a basic block transfers control.
@@ -355,6 +356,8 @@ type Func struct {
 	Target         *target.Spec
 	TargetFeatures string // ADR-07 MIR FMV: LLVM "target-features" attribute (e.g. "+avx2,+avx")
 	NoInline       bool   // Prevent LLVM from hoisting FMV-outlined instructions above feature guards
+	IsCoro         bool   // Stackless native coroutine body (extra tls/frame prefix args)
+	IsCoroResume   bool   // Coroutine uniform resume trampoline
 	ParamTypes     []hir.TypeID
 	ResultTypes    []hir.TypeID
 	Blocks         []Block

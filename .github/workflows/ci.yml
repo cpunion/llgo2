@@ -1,0 +1,732 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches: ["**"]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  pure-go-contract:
+    name: Pure-Go Root Contract (Go 1.20 & Race)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go 1.20.14
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.20.14"
+          cache: false
+
+      - name: Verify pure-Go 1.20 root module (zero CGo / zero LLVM)
+        shell: bash
+        env:
+          GOWORK: off
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          go version
+          go list -m all
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Set up Go 1.27.4
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.4"
+
+      - name: Verify root module race detector (Go 1.27.4)
+        shell: bash
+        env:
+          GOWORK: off
+        run: |
+          set -euo pipefail
+          go test -race -count=1 ./...
+
+  native:
+    name: Native (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64-backend
+            runner: macos-15
+            goos: darwin
+            goarch: arm64
+            suite: backend
+            shard: 0
+            shards: 1
+          - name: macos-arm64-integration
+            runner: macos-15
+            goos: darwin
+            goarch: arm64
+            suite: integration
+            shard: 0
+            shards: 1
+          - name: linux-amd64
+            runner: ubuntu-24.04
+            goos: linux
+            goarch: amd64
+            suite: all
+            shard: 0
+            shards: 1
+          - name: linux-arm64
+            runner: ubuntu-24.04-arm
+            goos: linux
+            goarch: arm64
+            suite: all
+            shard: 0
+            shards: 1
+          - name: windows-arm64-backend-1
+            runner: windows-11-arm
+            goos: windows
+            goarch: arm64
+            suite: backend
+            shard: 0
+            shards: 2
+          - name: windows-arm64-backend-2
+            runner: windows-11-arm
+            goos: windows
+            goarch: arm64
+            suite: backend
+            shard: 1
+            shards: 2
+          - name: windows-arm64-integration
+            runner: windows-11-arm
+            goos: windows
+            goarch: arm64
+            suite: integration
+            shard: 0
+            shards: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSYS2 CLANGARM64 (Windows ARM64)
+        if: matrix.goos == 'windows'
+        id: setup_msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANGARM64
+          release: false
+          path-type: inherit
+          update: true
+          cache: false
+
+      - name: Cache MSYS2 LLVM 22 packages (Windows ARM64)
+        if: matrix.goos == 'windows'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/msys2-llvm22-pkgs
+          key: msys2-clangarm64-llvm-22.1.8-v1
+
+      - name: Install pinned LLVM 22.1.8 in MSYS2 CLANGARM64
+        if: matrix.goos == 'windows'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          repo="https://repo.msys2.org/mingw/clangarm64"
+          prefix="mingw-w64-clang-aarch64"
+          pkg_dir="$(cygpath -u "$RUNNER_TEMP")/msys2-llvm22-pkgs"
+          mkdir -p "$pkg_dir"
+          pkgs=(
+            "${prefix}-clang-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-clang-libs-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-compiler-rt-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-llvm-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-llvm-libs-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-llvm-tools-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-lld-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-libc++-22.1.8-1-any.pkg.tar.zst"
+            "${prefix}-libunwind-22.1.8-1-any.pkg.tar.zst"
+          )
+          files=()
+          for pkg in "${pkgs[@]}"; do
+            if [[ ! -s "${pkg_dir}/${pkg}" ]]; then
+              curl -fsSL --retry 3 "${repo}/${pkg}" -o "${pkg_dir}/${pkg}.tmp"
+              mv "${pkg_dir}/${pkg}.tmp" "${pkg_dir}/${pkg}"
+            fi
+            if [[ ! -s "${pkg_dir}/${pkg}.sig" ]]; then
+              if curl -fsSL --retry 3 "${repo}/${pkg}.sig" -o "${pkg_dir}/${pkg}.sig.tmp"; then
+                mv "${pkg_dir}/${pkg}.sig.tmp" "${pkg_dir}/${pkg}.sig"
+              else
+                rm -f "${pkg_dir}/${pkg}.sig.tmp"
+              fi
+            fi
+            files+=("${pkg_dir}/${pkg}")
+          done
+          pacman --noconfirm -U --assume-installed "${prefix}-cc-libs=22.1.8" "${files[@]}"
+          pacman --noconfirm -S --needed "${prefix}-pkgconf"
+
+      - name: Configure Windows ARM64 LLVM 22 environment
+        if: matrix.goos == 'windows'
+        shell: pwsh
+        env:
+          MSYS2_LOCATION: ${{ steps.setup_msys2.outputs.msys2-location }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $msysRoot = $env:MSYS2_LOCATION
+          Write-Host "MSYS2_LOCATION => $msysRoot"
+          if (-not (Test-Path "C:\msys64\clangarm64\bin\clang.exe")) {
+            if (-not (Test-Path "C:\msys64")) {
+              cmd /c mklink /J "C:\msys64" "$msysRoot"
+            } elseif (-not (Test-Path "C:\msys64\clangarm64\bin\clang.exe")) {
+              if (Test-Path "C:\msys64\clangarm64") {
+                Remove-Item "C:\msys64\clangarm64" -Recurse -Force
+              }
+              cmd /c mklink /J "C:\msys64\clangarm64" "$msysRoot\clangarm64"
+            }
+          }
+          $binDir = "C:\msys64\clangarm64\bin"
+          if (-not (Test-Path (Join-Path $binDir "clang.exe"))) {
+            throw "MSYS2 CLANGARM64 clang.exe not found under $binDir"
+          }
+          Add-Content -Encoding utf8 $env:GITHUB_PATH $binDir
+          Add-Content -Encoding utf8 $env:GITHUB_ENV "CC=clang"
+          Add-Content -Encoding utf8 $env:GITHUB_ENV "CXX=clang++"
+          Add-Content -Encoding utf8 $env:GITHUB_ENV "CGO_ENABLED=1"
+          # Best-effort Defender exclusions to avoid per-.o/.exe real-time AV scans on CI runners.
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "C:\msys64" -ErrorAction SilentlyContinue
+          } catch {}
+          $env:PATH = "$binDir;$env:PATH"
+          $llvmVer = (& llvm-config --version).Trim()
+          Write-Host "llvm-config --version => $llvmVer"
+          if ($llvmVer -notlike "22.*") {
+            throw "Expected LLVM 22 on Windows ARM64 CLANGARM64, got $llvmVer"
+          }
+          if (-not (Test-Path "C:\msys64\clangarm64\lib\libLLVM-22.dll.a")) {
+            Get-ChildItem "C:\msys64\clangarm64\lib\libLLVM*"
+            throw "Expected C:\msys64\clangarm64\lib\libLLVM-22.dll.a"
+          }
+
+      - name: Install Linux dependencies & LLVM 22 + wasmtime
+        if: matrix.goos == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ca-certificates curl gnupg lsb-release xz-utils cmake pkg-config python3-dev qemu-system-arm
+          llvm_key="$(mktemp)"
+          trap 'rm -f "$llvm_key"' EXIT
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key -o "$llvm_key"
+          sudo install -m 0644 "$llvm_key" /usr/share/keyrings/llvm-snapshot.asc
+          codename="$(lsb_release -cs)"
+          echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.asc] https://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-22 main" | sudo tee /etc/apt/sources.list.d/llvm-22.list
+          sudo apt-get update
+          sudo apt-get install -y llvm-22-dev clang-22 lld-22 libunwind-22-dev libc++-22-dev libc++abi-22-dev
+          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
+          echo "CC=/usr/lib/llvm-22/bin/clang" >> "$GITHUB_ENV"
+          echo "CXX=/usr/lib/llvm-22/bin/clang++" >> "$GITHUB_ENV"
+
+          wt_arch="$(uname -m)"
+          wt_ver="v48.0.1"
+          wt_pkg="wasmtime-${wt_ver}-${wt_arch}-linux"
+          curl -fsSL --retry 3 "https://github.com/bytecodealliance/wasmtime/releases/download/${wt_ver}/${wt_pkg}.tar.xz" -o /tmp/wasmtime.tar.xz
+          sudo mkdir -p /opt/wasmtime
+          sudo tar -xJf /tmp/wasmtime.tar.xz -C /opt/wasmtime --strip-components=1
+          rm -f /tmp/wasmtime.tar.xz
+          echo "/opt/wasmtime" >> "$GITHUB_PATH"
+
+      - name: Install macOS dependencies & LLVM 22 + wasmtime
+        if: matrix.goos == 'darwin'
+        shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+        run: |
+          set -euo pipefail
+          for f in $(brew list --formula); do
+            case "$f" in
+              llvm|llvm@*|lld|lld@*)
+                if [[ "$f" != "llvm@22" && "$f" != "lld@22" ]]; then
+                  brew unlink "$f" || true
+                fi
+                ;;
+            esac
+          done
+          for f in llvm@22 lld@22 wasmtime python@3.12; do
+            if ! brew list --versions "$f" >/dev/null; then
+              brew install "$f"
+            fi
+          done
+          brew link --force --overwrite llvm@22 lld@22 || true
+          echo "/opt/homebrew/opt/llvm@22/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/opt/lld@22/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/opt/python@3.12/libexec/bin" >> "$GITHUB_PATH"
+
+      - name: Set up Go 1.27.4 & Python
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.4"
+
+      - name: Set up Python
+        if: matrix.goos == 'windows'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Diagnostics & toolchain versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          go version
+          clang --version
+          llvm-config --version
+          ld.lld --version || true
+
+      - name: Restore LLGO2 build cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llgo2-cache
+          key: llgo2-cache-v1-${{ matrix.goos }}-${{ matrix.goarch }}-${{ hashFiles('backend/**', 'frontend/**', 'hir/**', 'mir/**', 'driver/**', 'cabi/**', 'directive/**', 'layout/**', 'meta/**', 'target/**', 'internal/**', 'runtime/c/**') }}
+
+      - name: Build llgo2 CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.goos }}" == "windows" ]]; then
+            go build -o "$GITHUB_WORKSPACE/llgo2.exe" ./cmd/llgo2
+            echo "LLGO2_BIN=$GITHUB_WORKSPACE/llgo2.exe" >> "$GITHUB_ENV"
+          else
+            go build -o "$GITHUB_WORKSPACE/llgo2" ./cmd/llgo2
+            echo "LLGO2_BIN=$GITHUB_WORKSPACE/llgo2" >> "$GITHUB_ENV"
+          fi
+          echo "LLGO2_ROOT=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          echo "LLGO2_CACHE=$RUNNER_TEMP/llgo2-cache" >> "$GITHUB_ENV"
+          echo "LLGO2_CACHE_SALT=${{ hashFiles('backend/**', 'frontend/**', 'hir/**', 'mir/**', 'driver/**', 'cabi/**', 'directive/**', 'layout/**', 'meta/**', 'target/**', 'internal/**', 'runtime/c/**') }}" >> "$GITHUB_ENV"
+
+      - name: Run CLI and LLVM backend tests
+        if: matrix.suite == 'all' || matrix.suite == 'backend'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.shard }}" == "0" ]]; then
+            go test -count=1 ./cmd/llgo2
+          fi
+          if [[ "${{ matrix.shards }}" == "1" ]]; then
+            go test -count=1 -timeout=40m ./backend/llvm
+          else
+            tests="$(go test -list '^Test' ./backend/llvm | tr -d '\r' | grep '^Test' | awk -v s="${{ matrix.shard }}" -v n="${{ matrix.shards }}" '(NR-1)%n == s' | paste -sd'|' -)"
+            echo "Running backend/llvm shard ${{ matrix.shard }}/${{ matrix.shards }}: $tests"
+            go test -count=1 -timeout=30m ./backend/llvm -run "^(${tests})$"
+          fi
+
+      - name: Verify C integration, std, and extension examples
+        if: (matrix.suite == 'all' || matrix.suite == 'backend') && matrix.shard == 0
+        shell: bash
+        env:
+          GOWORK: off
+        run: |
+          set -euo pipefail
+          "$LLGO2_BIN" run -O 2 ./examples/cgo-zero-overhead
+          "$LLGO2_BIN" run -O 2 ./examples/http-json-server
+          if [[ "${{ matrix.goos }}" != "windows" ]]; then
+            "$LLGO2_BIN" build -O 2 -lto -o /tmp/cgo_lto_bin ./examples/cgo-zero-overhead
+            /tmp/cgo_lto_bin
+            rm -f /tmp/cgo_lto_bin
+            if command -v python3-config >/dev/null 2>&1; then
+              PY_LDFLAGS="$(python3-config --ldflags --embed || python3-config --ldflags)"
+              PY_LIBDIR="$(printf '%s\n' "$PY_LDFLAGS" | tr ' ' '\n' | grep '^-L' | head -n1 | sed 's/^-L//' || true)"
+              if [[ -n "$PY_LIBDIR" ]]; then
+                CGO_LDFLAGS="$PY_LDFLAGS -Wl,-rpath,$PY_LIBDIR" "$LLGO2_BIN" run -O 2 ./examples/python-embed
+              else
+                CGO_LDFLAGS="$PY_LDFLAGS" "$LLGO2_BIN" run -O 2 ./examples/python-embed
+              fi
+            fi
+            if [[ "${{ matrix.goarch }}" == "arm64" ]]; then
+              "$LLGO2_BIN" run -O 2 -tags goexperiment.simd ./examples/simd-neon-dot
+            fi
+          fi
+
+      - name: Run full internal test/ integration suite (std, cgo, go, simd, escape, windows)
+        if: matrix.suite == 'all' || matrix.suite == 'integration'
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd test && GOWORK=off go mod download)
+          if command -v python3 >/dev/null 2>&1; then
+            PY_CMD=python3
+          else
+            PY_CMD=python
+          fi
+          "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs 1 --timeout 180
+          "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs 1 --timeout 180 \
+            --include-prefix test/wasm/interface-domain \
+            --include-prefix test/wasm/reflect-method-alias \
+            --include-prefix test/wasm/reflect-method-value
+
+      - name: Run ported llgo _cmptest and _demo suites
+        if: (matrix.suite == 'all' || matrix.suite == 'backend') && (matrix.shards == 1 || matrix.shard == 1)
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd _cmptest && GOWORK=off go mod download)
+          (cd _demo && GOWORK=off go mod download)
+          if [[ "${{ matrix.goos }}" == "darwin" && -d "/opt/homebrew/opt/python@3.12/lib/pkgconfig" ]]; then
+            export PKG_CONFIG_PATH="/opt/homebrew/opt/python@3.12/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          fi
+          if command -v python3 >/dev/null 2>&1; then
+            PY_CMD=python3
+          else
+            PY_CMD=python
+          fi
+          DEMO_JOBS=4
+          if [[ "${{ matrix.goos }}" == "windows" ]]; then
+            DEMO_JOBS=1
+          elif [[ "${{ matrix.goos }}" == "darwin" ]]; then
+            DEMO_JOBS=2
+          fi
+          "$PY_CMD" dev/run_demos.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$DEMO_JOBS"
+
+  wasm-and-embedded:
+    name: Wasm (WASI & GoJS) and Embedded Targets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM 22, wasmtime, qemu-system-arm
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ca-certificates curl gnupg lsb-release xz-utils qemu-system-arm
+          llvm_key="$(mktemp)"
+          trap 'rm -f "$llvm_key"' EXIT
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key -o "$llvm_key"
+          sudo install -m 0644 "$llvm_key" /usr/share/keyrings/llvm-snapshot.asc
+          codename="$(lsb_release -cs)"
+          echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.asc] https://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-22 main" | sudo tee /etc/apt/sources.list.d/llvm-22.list
+          sudo apt-get update
+          sudo apt-get install -y llvm-22-dev clang-22 lld-22 libunwind-22-dev libc++-22-dev libc++abi-22-dev
+          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
+          echo "CC=/usr/lib/llvm-22/bin/clang" >> "$GITHUB_ENV"
+          echo "CXX=/usr/lib/llvm-22/bin/clang++" >> "$GITHUB_ENV"
+
+          wt_ver="v48.0.1"
+          wt_pkg="wasmtime-${wt_ver}-x86_64-linux"
+          curl -fsSL --retry 3 "https://github.com/bytecodealliance/wasmtime/releases/download/${wt_ver}/${wt_pkg}.tar.xz" -o /tmp/wasmtime.tar.xz
+          sudo mkdir -p /opt/wasmtime
+          sudo tar -xJf /tmp/wasmtime.tar.xz -C /opt/wasmtime --strip-components=1
+          rm -f /tmp/wasmtime.tar.xz
+          echo "/opt/wasmtime" >> "$GITHUB_PATH"
+
+      - name: Set up Go 1.27.4 & Node.js 22
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.4"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Restore LLGO2 build cache (Wasm & Embedded)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llgo2-cache
+          key: llgo2-cache-v1-wasm-${{ hashFiles('backend/**', 'frontend/**', 'hir/**', 'mir/**', 'driver/**', 'cabi/**', 'directive/**', 'layout/**', 'meta/**', 'target/**', 'internal/**', 'runtime/c/**') }}
+
+      - name: Build llgo2 CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          go build -o "$GITHUB_WORKSPACE/llgo2" ./cmd/llgo2
+          echo "LLGO2_BIN=$GITHUB_WORKSPACE/llgo2" >> "$GITHUB_ENV"
+          echo "LLGO2_ROOT=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          echo "LLGO2_CACHE=$RUNNER_TEMP/llgo2-cache" >> "$GITHUB_ENV"
+          echo "LLGO2_CACHE_SALT=${{ hashFiles('backend/**', 'frontend/**', 'hir/**', 'mir/**', 'driver/**', 'cabi/**', 'directive/**', 'layout/**', 'meta/**', 'target/**', 'internal/**', 'runtime/c/**') }}" >> "$GITHUB_ENV"
+
+      - name: Run Wasm & Embedded LLVM tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -count=1 -timeout=15m ./backend/llvm -run 'Test.*(Wasm|M6B|M23|M24|Embedded)'
+
+      - name: Verify WASI, GoJS, and Embedded MCU examples & Wasm integration suites
+        shell: bash
+        env:
+          GOWORK: off
+        run: |
+          set -euo pipefail
+          # 1. WASI and GoJS CLI execution (goroutines, channels, maps, fmt, and panic/defer/recover)
+          WASM_TMP="$(mktemp -d)"
+          printf 'module example.com/wasmci\n\ngo 1.26\n' > "$WASM_TMP/go.mod"
+          printf '%s\n' \
+            'package main' \
+            'func recoveredVal() (out int) {' \
+            '  defer func() {' \
+            '    if r := recover(); r != nil {' \
+            '      out = 100' \
+            '    }' \
+            '  }()' \
+            '  panic("wasm-boom")' \
+            '}' \
+            'func main() {' \
+            '  ch := make(chan int)' \
+            '  go func() { ch <- 31 }()' \
+            '  v := <-ch + recoveredVal()' \
+            '  m := map[string]int{"ans": v}' \
+            '  println("wasm-ci-ok=", m["ans"])' \
+            '}' > "$WASM_TMP/main.go"
+          out_wasi="$("$LLGO2_BIN" run -target wasi -O z "$WASM_TMP")"
+          echo "wasi => $out_wasi"
+          grep -q "wasm-ci-ok= 131" <<< "$out_wasi"
+          out_gojs="$("$LLGO2_BIN" run -target gojs -O z "$WASM_TMP")"
+          echo "gojs => $out_gojs"
+          grep -q "wasm-ci-ok= 131" <<< "$out_gojs"
+          rm -rf "$WASM_TMP"
+
+          # 2. examples/wasm-coro-maps exported invoke check via wasmtime
+          "$LLGO2_BIN" obj -target wasi -O 2 -o /tmp/wasm_demo.o ./examples/wasm-coro-maps/main.go
+          clang --target=wasm32-unknown-unknown -O2 -ffreestanding -DLLGO2_WASM_WIDE_GO=1 -c ./runtime/c/llgo2_wasm_rt.c -o /tmp/wasm_rt.o
+          wasm-ld --no-entry --export=run_demo /tmp/wasm_demo.o /tmp/wasm_rt.o -o /tmp/wasm_demo.wasm
+          res="$(wasmtime run --invoke run_demo /tmp/wasm_demo.wasm | tr -d '[:space:]')"
+          echo "wasm-coro-maps run_demo => $res"
+          test "$res" = "382"
+          rm -f /tmp/wasm_demo.o /tmp/wasm_rt.o /tmp/wasm_demo.wasm
+
+          # 3. Embedded Cortex-M4 & ESP32-C3 cross-compilation
+          "$LLGO2_BIN" obj -target cortex-m4 -O z -o /tmp/cortex_m4.o ./examples/embedded-mcu-coro/main.go
+          "$LLGO2_BIN" obj -target esp32c3 -O z -o /tmp/esp32c3.o ./examples/embedded-mcu-coro/main.go
+          test -s /tmp/cortex_m4.o
+          test -s /tmp/esp32c3.o
+          rm -f /tmp/cortex_m4.o /tmp/esp32c3.o
+
+  goroot:
+    name: GOROOT CI (${{ matrix.name }} shard ${{ matrix.shard }}/${{ matrix.shards }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-amd64
+            runner: ubuntu-24.04
+            goos: linux
+            goarch: amd64
+            shard: 0
+            shards: 1
+          - name: linux-arm64
+            runner: ubuntu-24.04-arm
+            goos: linux
+            goarch: arm64
+            shard: 0
+            shards: 1
+          - name: macos-arm64
+            runner: macos-15
+            goos: darwin
+            goarch: arm64
+            shard: 0
+            shards: 1
+          - name: windows-arm64
+            runner: windows-11-arm
+            goos: windows
+            goarch: arm64
+            shard: 0
+            shards: 2
+          - name: windows-arm64
+            runner: windows-11-arm
+            goos: windows
+            goarch: arm64
+            shard: 1
+            shards: 2
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSYS2 CLANGARM64 (Windows ARM64)
+        if: matrix.goos == 'windows'
+        id: setup_msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANGARM64
+          release: false
+          path-type: inherit
+          update: true
+          cache: false
+
+      - name: Cache MSYS2 LLVM 22 packages (Windows ARM64)
+        if: matrix.goos == 'windows'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/msys2-llvm22-pkgs
+          key: msys2-clangarm64-llvm-22.1.8-v1
+
+      - name: Install pinned LLVM 22.1.8 in MSYS2 CLANGARM64
+        if: matrix.goos == 'windows'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          repo="https://repo.msys2.org/mingw/clangarm64"
+          prefix="mingw-w64-clang-aarch64"
+          pkg_dir="$(cygpath -u "$RUNNER_TEMP")/msys2-llvm22-pkgs"
+          mkdir -p "$pkg_dir"
+          pkgs=(
+            "${prefix}-clang-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-clang-libs-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-compiler-rt-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-llvm-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-llvm-libs-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-llvm-tools-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-lld-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-libc++-22.1.8-1-any.pkg.tar.zst"
+            "${prefix}-libunwind-22.1.8-1-any.pkg.tar.zst"
+          )
+          files=()
+          for pkg in "${pkgs[@]}"; do
+            if [[ ! -s "${pkg_dir}/${pkg}" ]]; then
+              curl -fsSL --retry 3 "${repo}/${pkg}" -o "${pkg_dir}/${pkg}.tmp"
+              mv "${pkg_dir}/${pkg}.tmp" "${pkg_dir}/${pkg}"
+            fi
+            if [[ ! -s "${pkg_dir}/${pkg}.sig" ]]; then
+              if curl -fsSL --retry 3 "${repo}/${pkg}.sig" -o "${pkg_dir}/${pkg}.sig.tmp"; then
+                mv "${pkg_dir}/${pkg}.sig.tmp" "${pkg_dir}/${pkg}.sig"
+              else
+                rm -f "${pkg_dir}/${pkg}.sig.tmp"
+              fi
+            fi
+            files+=("${pkg_dir}/${pkg}")
+          done
+          pacman --noconfirm -U --assume-installed "${prefix}-cc-libs=22.1.8" "${files[@]}"
+          pacman --noconfirm -S --needed "${prefix}-pkgconf"
+
+      - name: Configure Windows ARM64 LLVM 22 environment
+        if: matrix.goos == 'windows'
+        shell: pwsh
+        env:
+          MSYS2_LOCATION: ${{ steps.setup_msys2.outputs.msys2-location }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $msysRoot = $env:MSYS2_LOCATION
+          if (-not (Test-Path "C:\msys64\clangarm64\bin\clang.exe")) {
+            if (-not (Test-Path "C:\msys64")) {
+              cmd /c mklink /J "C:\msys64" "$msysRoot"
+            } elseif (-not (Test-Path "C:\msys64\clangarm64\bin\clang.exe")) {
+              if (Test-Path "C:\msys64\clangarm64") {
+                Remove-Item "C:\msys64\clangarm64" -Recurse -Force
+              }
+              cmd /c mklink /J "C:\msys64\clangarm64" "$msysRoot\clangarm64"
+            }
+          }
+          $binDir = "C:\msys64\clangarm64\bin"
+          Add-Content -Encoding utf8 $env:GITHUB_PATH $binDir
+          Add-Content -Encoding utf8 $env:GITHUB_ENV "CC=clang"
+          Add-Content -Encoding utf8 $env:GITHUB_ENV "CXX=clang++"
+          Add-Content -Encoding utf8 $env:GITHUB_ENV "CGO_ENABLED=1"
+          # Best-effort Defender exclusions to avoid per-.o/.exe real-time AV scans on CI runners.
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "C:\msys64" -ErrorAction SilentlyContinue
+          } catch {}
+
+      - name: Install Linux dependencies & LLVM 22
+        if: matrix.goos == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ca-certificates curl gnupg lsb-release pkg-config
+          llvm_key="$(mktemp)"
+          trap 'rm -f "$llvm_key"' EXIT
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key -o "$llvm_key"
+          sudo install -m 0644 "$llvm_key" /usr/share/keyrings/llvm-snapshot.asc
+          codename="$(lsb_release -cs)"
+          echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.asc] https://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-22 main" | sudo tee /etc/apt/sources.list.d/llvm-22.list
+          sudo apt-get update
+          sudo apt-get install -y llvm-22-dev clang-22 lld-22 libunwind-22-dev libc++-22-dev libc++abi-22-dev
+          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
+          echo "CC=/usr/lib/llvm-22/bin/clang" >> "$GITHUB_ENV"
+          echo "CXX=/usr/lib/llvm-22/bin/clang++" >> "$GITHUB_ENV"
+
+      - name: Install macOS LLVM 22
+        if: matrix.goos == 'darwin'
+        shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+        run: |
+          set -euo pipefail
+          for f in $(brew list --formula); do
+            case "$f" in
+              llvm|llvm@*|lld|lld@*)
+                if [[ "$f" != "llvm@22" && "$f" != "lld@22" ]]; then
+                  brew unlink "$f" || true
+                fi
+                ;;
+            esac
+          done
+          for f in llvm@22 lld@22; do
+            if ! brew list --versions "$f" >/dev/null; then
+              brew install "$f"
+            fi
+          done
+          brew link --force --overwrite llvm@22 lld@22 || true
+          echo "/opt/homebrew/opt/llvm@22/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/opt/lld@22/bin" >> "$GITHUB_PATH"
+
+      - name: Set up Go 1.27.4
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.4"
+
+      - name: Restore LLGO2 build cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llgo2-cache
+          key: llgo2-cache-v1-${{ matrix.goos }}-${{ matrix.goarch }}-${{ hashFiles('backend/**', 'frontend/**', 'hir/**', 'mir/**', 'driver/**', 'cabi/**', 'directive/**', 'layout/**', 'meta/**', 'target/**', 'internal/**', 'runtime/c/**') }}
+
+      - name: Build llgo2 CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.goos }}" == "windows" ]]; then
+            go build -o "$GITHUB_WORKSPACE/llgo2.exe" ./cmd/llgo2
+            echo "LLGO2_BIN=$GITHUB_WORKSPACE/llgo2.exe" >> "$GITHUB_ENV"
+          else
+            go build -o "$GITHUB_WORKSPACE/llgo2" ./cmd/llgo2
+            echo "LLGO2_BIN=$GITHUB_WORKSPACE/llgo2" >> "$GITHUB_ENV"
+          fi
+          echo "LLGO2_ROOT=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          echo "LLGO2_CACHE=$RUNNER_TEMP/llgo2-cache" >> "$GITHUB_ENV"
+          echo "LLGO2_CACHE_SALT=${{ hashFiles('backend/**', 'frontend/**', 'hir/**', 'mir/**', 'driver/**', 'cabi/**', 'directive/**', 'layout/**', 'meta/**', 'target/**', 'internal/**', 'runtime/c/**') }}" >> "$GITHUB_ENV"
+
+      - name: Run GOROOT harness unit tests
+        if: matrix.shard == 0
+        shell: bash
+        env:
+          GOWORK: off
+        run: |
+          set -euo pipefail
+          cd test
+          go test -count=1 -skip '^TestGoRootRunCases$' ./goroot/...
+
+      - name: Run upstream GOROOT/test CI suite (shard ${{ matrix.shard }}/${{ matrix.shards }})
+        shell: bash
+        env:
+          GOWORK: off
+        run: |
+          set -euo pipefail
+          GOROOT_PATH="$(go env GOROOT)"
+          RSS_LIMIT_MIB="4096"
+          if [[ "${{ matrix.goos }}" == "windows" ]]; then
+            RSS_LIMIT_MIB="12288"
+          elif [[ "${{ matrix.goos }}" == "linux" ]]; then
+            RSS_LIMIT_MIB="8192"
+          fi
+          cd test
+          go test -count=1 -timeout=45m ./goroot -run '^TestGoRootRunCases$' -args \
+            -goroot "$GOROOT_PATH" \
+            -llgo "$LLGO2_BIN" \
+            -directive-mode ci \
+            -shard-index "${{ matrix.shard }}" \
+            -shard-total "${{ matrix.shards }}" \
+            -max-rss-mib "$RSS_LIMIT_MIB" \
+            -min-swap-free-mib 0 \
+            -min-memory-free-percent 0

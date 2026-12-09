@@ -26,9 +26,12 @@ type ModuleInfo struct {
 	RootDir     string
 	Module      string
 	GoVersion   string // Normalized "go1.xx", e.g. "go1.24"
+	WorkRoot    string // Enclosing go.work directory if active
+	ModFile     string // Optional explicit go.mod path (-modfile)
+	ModMode     string // Optional -mod mode ("readonly", "vendor", "mod")
 	WorkModules []*ModuleInfo
-	Replaces    map[string]string // module path -> local replacement dir
-	Requires    map[string]string // module path -> version (for GOMODCACHE lookup)
+	Replaces    map[string]string    // module path -> local replacement dir
+	Requires    map[string]string    // module path -> version (for GOMODCACHE lookup)
 	ModReplaces map[string][2]string // old module path -> {newModPath, newVersion}
 }
 
@@ -113,21 +116,150 @@ func (pf *PackageFiles) EnsureAsmFiles() error {
 }
 
 // ParseGoMod reads module path, Go language version, local replaces, and any
-// enclosing go.work workspace modules starting from dir/go.mod.
+// enclosing go.work workspace modules starting from dir/go.mod (or go.work).
 func ParseGoMod(dir string) (*ModuleInfo, error) {
-	info, err := parseGoModFile(dir)
+	return ParseGoModWithOptions(dir, "", "")
+}
+
+// ParseGoModWithOptions reads module metadata using optional explicit -modfile
+// and -mod mode ("readonly", "vendor", "mod"), and supports go.work workspace
+// roots even when dir itself does not contain a go.mod file.
+func ParseGoModWithOptions(dir, modFile, modMode string) (*ModuleInfo, error) {
+	var info *ModuleInfo
+	var err error
+	if modFile != "" {
+		absDir := dir
+		if abs, aerr := filepath.Abs(dir); aerr == nil {
+			absDir = abs
+		}
+		absMod := modFile
+		if !filepath.IsAbs(absMod) {
+			absMod = filepath.Clean(filepath.Join(absDir, absMod))
+		}
+		info, err = parseGoModPath(absDir, absMod)
+		if info != nil {
+			info.ModFile = absMod
+		}
+	} else {
+		info, err = parseGoModFile(dir)
+		if err != nil && os.IsNotExist(err) {
+			if workPath := findGoWork(dir); workPath != "" {
+				workDir := filepath.Dir(workPath)
+				info = &ModuleInfo{
+					RootDir:     workDir,
+					Module:      "__workspace__",
+					GoVersion:   "go1.26",
+					WorkRoot:    workDir,
+					Replaces:    make(map[string]string),
+					Requires:    make(map[string]string),
+					ModReplaces: make(map[string][2]string),
+				}
+				err = nil
+			}
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
+	info.ModMode = modMode
 	loadGoWork(info)
+	loadTransitiveRequires(info)
 	return info, nil
+}
+
+// loadTransitiveRequires performs a pure-Go BFS over external modules in GOMODCACHE
+// so transitive dependencies (e.g. testify -> spew) resolve without external go list calls.
+func loadTransitiveRequires(info *ModuleInfo) {
+	if info == nil || len(info.Requires) == 0 {
+		return
+	}
+	modCache := resolveGoModCache()
+	if modCache == "" {
+		return
+	}
+	type modVer struct {
+		mod string
+		ver string
+	}
+	queue := make([]modVer, 0, len(info.Requires))
+	for m, v := range info.Requires {
+		if _, ok := info.Replaces[m]; ok {
+			continue
+		}
+		if rep, ok := info.ModReplaces[m]; ok {
+			queue = append(queue, modVer{mod: rep[0], ver: rep[1]})
+		} else {
+			queue = append(queue, modVer{mod: m, ver: v})
+		}
+	}
+	visited := make(map[string]bool, len(queue)*2)
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		key := cur.mod + "@" + cur.ver
+		if visited[key] || cur.mod == "" || cur.ver == "" {
+			continue
+		}
+		visited[key] = true
+		modRoot := filepath.Join(modCache, filepath.FromSlash(escapeModCachePath(cur.mod))+"@"+escapeModCachePath(cur.ver))
+		sub, err := parseGoModFile(modRoot)
+		if err != nil {
+			continue
+		}
+		for dep, depVer := range sub.Requires {
+			if _, ok := info.Replaces[dep]; ok {
+				continue
+			}
+			if _, ok := info.ModReplaces[dep]; ok {
+				continue
+			}
+			depRoot := filepath.Join(modCache, filepath.FromSlash(escapeModCachePath(dep))+"@"+escapeModCachePath(depVer))
+			if _, stErr := os.Stat(depRoot); stErr != nil {
+				continue
+			}
+			curVer, exists := info.Requires[dep]
+			if !exists || compareSemverLite(depVer, curVer) > 0 {
+				info.Requires[dep] = depVer
+				queue = append(queue, modVer{mod: dep, ver: depVer})
+			}
+		}
+	}
+}
+
+func compareSemverLite(a, b string) int {
+	a = strings.TrimPrefix(strings.SplitN(a, "+", 2)[0], "v")
+	b = strings.TrimPrefix(strings.SplitN(b, "+", 2)[0], "v")
+	ap := strings.Split(strings.SplitN(a, "-", 2)[0], ".")
+	bp := strings.Split(strings.SplitN(b, "-", 2)[0], ".")
+	for i := 0; i < 3; i++ {
+		var av, bv int
+		if i < len(ap) {
+			av, _ = strconv.Atoi(ap[i])
+		}
+		if i < len(bp) {
+			bv, _ = strconv.Atoi(bp[i])
+		}
+		if av != bv {
+			if av > bv {
+				return 1
+			}
+			return -1
+		}
+	}
+	return 0
 }
 
 func parseGoModFile(dir string) (*ModuleInfo, error) {
 	if abs, err := filepath.Abs(dir); err == nil {
 		dir = abs
 	}
-	p := filepath.Join(dir, "go.mod")
+	return parseGoModPath(dir, filepath.Join(dir, "go.mod"))
+}
+
+func parseGoModPath(dir, p string) (*ModuleInfo, error) {
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
 	f, err := os.Open(p)
 	if err != nil {
 		return nil, err
@@ -285,7 +417,10 @@ func loadGoWork(info *ModuleInfo) {
 	defer f.Close()
 
 	workDir := filepath.Dir(workPath)
+	info.WorkRoot = workDir
 	var useDirs []string
+	workReplaces := make(map[string]string)
+	workModReplaces := make(map[string][2]string)
 	inUse := false
 	inReplace := false
 	sc := bufio.NewScanner(f)
@@ -313,12 +448,17 @@ func loadGoWork(info *ModuleInfo) {
 				inReplace = false
 				continue
 			}
-			parseReplaceSpec(workDir, line, info.Replaces, info.ModReplaces)
+			parseReplaceSpec(workDir, line, workReplaces, workModReplaces)
 			continue
 		}
 		fields := strings.Fields(line)
 		if len(fields) >= 2 {
 			switch fields[0] {
+			case "go":
+				gv := normalizeGoVer(fields[1])
+				if info.Module == "__workspace__" || parseMinor(gv) > parseMinor(info.GoVersion) {
+					info.GoVersion = gv
+				}
 			case "use":
 				if fields[1] == "(" {
 					inUse = true
@@ -329,7 +469,7 @@ func loadGoWork(info *ModuleInfo) {
 				if fields[1] == "(" {
 					inReplace = true
 				} else {
-					parseReplaceSpec(workDir, strings.TrimSpace(strings.TrimPrefix(line, "replace")), info.Replaces, info.ModReplaces)
+					parseReplaceSpec(workDir, strings.TrimSpace(strings.TrimPrefix(line, "replace")), workReplaces, workModReplaces)
 				}
 			}
 		}
@@ -346,11 +486,28 @@ func loadGoWork(info *ModuleInfo) {
 		}
 		seen[wm.Module] = true
 		info.WorkModules = append(info.WorkModules, wm)
+		for k, v := range wm.Replaces {
+			if _, ok := info.Replaces[k]; !ok {
+				info.Replaces[k] = v
+			}
+		}
+		for k, v := range wm.ModReplaces {
+			if _, ok := info.ModReplaces[k]; !ok {
+				info.ModReplaces[k] = v
+			}
+		}
 		for k, v := range wm.Requires {
-			if _, ok := info.Requires[k]; !ok {
+			if cur, ok := info.Requires[k]; !ok || compareSemverLite(v, cur) > 0 {
 				info.Requires[k] = v
 			}
 		}
+	}
+	// Apply go.work replaces last so workspace-level overrides always win.
+	for k, v := range workReplaces {
+		info.Replaces[k] = v
+	}
+	for k, v := range workModReplaces {
+		info.ModReplaces[k] = v
 	}
 }
 
@@ -403,6 +560,89 @@ func escapeModCachePath(p string) string {
 	return b.String()
 }
 
+func unescapeModCachePath(p string) string {
+	if !strings.ContainsRune(p, '!') {
+		return p
+	}
+	var b strings.Builder
+	b.Grow(len(p))
+	for i := 0; i < len(p); i++ {
+		if p[i] == '!' && i+1 < len(p) && p[i+1] >= 'a' && p[i+1] <= 'z' {
+			b.WriteByte(p[i+1] - ('a' - 'A'))
+			i++
+		} else {
+			b.WriteByte(p[i])
+		}
+	}
+	return b.String()
+}
+
+func dirHasGoFiles(dir string) bool {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range ents {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".go") {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveFromGoModCacheFallback(impPath string) (dir, modPath, modVer, modRoot string, ok bool) {
+	firstSeg := impPath
+	if idx := strings.IndexByte(firstSeg, '/'); idx >= 0 {
+		firstSeg = firstSeg[:idx]
+	}
+	if !strings.ContainsRune(firstSeg, '.') {
+		return "", "", "", "", false
+	}
+	modCache := resolveGoModCache()
+	if modCache == "" {
+		return "", "", "", "", false
+	}
+	parts := strings.Split(impPath, "/")
+	minSegs := 2
+	if len(parts) < 2 {
+		minSegs = 1
+	}
+	for k := len(parts); k >= minSegs; k-- {
+		candMod := strings.Join(parts[:k], "/")
+		escMod := escapeModCachePath(candMod)
+		modDir := filepath.Join(modCache, filepath.FromSlash(escMod))
+		parentDir := filepath.Dir(modDir)
+		prefix := filepath.Base(modDir) + "@"
+		ents, err := os.ReadDir(parentDir)
+		if err != nil {
+			continue
+		}
+		var bestDir, bestVer, bestRoot string
+		for _, ent := range ents {
+			if !ent.IsDir() || !strings.HasPrefix(ent.Name(), prefix) {
+				continue
+			}
+			ver := unescapeModCachePath(strings.TrimPrefix(ent.Name(), prefix))
+			root := filepath.Join(parentDir, ent.Name())
+			cand := root
+			if k < len(parts) {
+				cand = filepath.Join(root, filepath.FromSlash(strings.Join(parts[k:], "/")))
+			}
+			if st, err := os.Stat(cand); err == nil && st.IsDir() && dirHasGoFiles(cand) {
+				if bestVer == "" || compareSemverLite(ver, bestVer) > 0 {
+					bestDir = cand
+					bestVer = ver
+					bestRoot = root
+				}
+			}
+		}
+		if bestVer != "" {
+			return bestDir, candMod, bestVer, bestRoot, true
+		}
+	}
+	return "", "", "", "", false
+}
+
 func normalizeGoVer(v string) string {
 	v = strings.TrimPrefix(v, "go")
 	parts := strings.Split(v, ".")
@@ -441,6 +681,17 @@ func NewLoader(mod *ModuleInfo, goroot string, spec *target.Spec, overlay map[st
 	}
 	if spec.GOOS == "darwin" || spec.GOOS == "linux" || spec.GOOS == "freebsd" {
 		tags["unix"] = true
+	}
+	cgoEnabled := strings.TrimSpace(os.Getenv("CGO_ENABLED"))
+	switch cgoEnabled {
+	case "bindings":
+		tags["cgobindings"] = true
+	case "0":
+		// Explicitly disabled: neither cgo nor cgobindings is active.
+	default:
+		if spec != nil && !spec.Embedded && !spec.IsWasm() {
+			tags["cgo"] = true
+		}
 	}
 	for _, bt := range spec.BuildTags {
 		tags[bt] = true
@@ -503,7 +754,7 @@ func NewLoader(mod *ModuleInfo, goroot string, spec *target.Spec, overlay map[st
 		Target:  spec,
 		Overlay: overlay,
 		Tags:    tags,
-		tagFP:   strings.Join(tagList, ","),
+		tagFP:   compilerBinarySalt() + "|" + strings.Join(tagList, ","),
 	}
 }
 
@@ -621,10 +872,46 @@ func parseMinor(goVer string) int {
 // and all transitive imports into topological compilation order (dependencies first).
 func (l *Loader) LoadGraph(entryRel string) ([]*PackageFiles, error) {
 	entryImport := l.Mod.Module
-	if entryRel != "" && entryRel != "." {
+	if l.Mod.Module == "__workspace__" {
+		// Workspace-only root (go.work without a local go.mod): match entryRel directory against WorkModules.
+		targetDir := filepath.Clean(filepath.Join(l.Mod.RootDir, filepath.FromSlash(entryRel)))
+		matched := false
+		for _, wm := range l.Mod.WorkModules {
+			if rel, rerr := filepath.Rel(wm.RootDir, targetDir); rerr == nil && !strings.HasPrefix(rel, "..") {
+				if rel == "." || rel == "" {
+					entryImport = wm.Module
+				} else {
+					entryImport = wm.Module + "/" + filepath.ToSlash(rel)
+				}
+				matched = true
+				break
+			}
+		}
+		if !matched && len(l.Mod.WorkModules) > 0 && (entryRel == "" || entryRel == ".") {
+			entryImport = l.Mod.WorkModules[0].Module
+			matched = true
+		}
+		if !matched && strings.Contains(entryRel, "/") && !strings.HasPrefix(entryRel, ".") {
+			entryImport = entryRel
+		}
+	} else if entryRel != "" && entryRel != "." {
 		clean := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(entryRel)), "./")
 		if clean != "." && clean != "" {
-			entryImport = l.Mod.Module + "/" + clean
+			if l.Mod.Module == clean || strings.HasPrefix(clean, l.Mod.Module+"/") {
+				entryImport = clean
+			} else {
+				isWorkModImport := false
+				for _, wm := range l.Mod.WorkModules {
+					if clean == wm.Module || strings.HasPrefix(clean, wm.Module+"/") {
+						entryImport = clean
+						isWorkModImport = true
+						break
+					}
+				}
+				if !isWorkModImport {
+					entryImport = l.Mod.Module + "/" + clean
+				}
+			}
 		}
 	}
 
@@ -688,11 +975,12 @@ func (l *Loader) LoadGraph(entryRel string) ([]*PackageFiles, error) {
 	// user package uses Go maps (implemented by unmodified GOROOT
 	// internal/runtime/maps via runtime.map* entrypoints), ensure "runtime" and
 	// its transitive dependencies are present before the entry package.
-	// On freestanding Wasm/Embedded targets, llgo2_wasm_rt.c provides weak
-	// runtime.map* directly, so do not force GOROOT runtime unless explicitly imported.
+	// On freestanding Wasm/Embedded targets without stdlib imports (e.g. tiny
+	// println/map programs), llgo2_wasm_rt.c provides weak runtime.map* directly,
+	// so only force GOROOT runtime when stdlib packages are present or non-freestanding.
 	isFreestanding := l.Target != nil && (l.Target.IsWasm() || l.Target.Embedded)
-	if l.GOROOT != "" && loaded["runtime"] == nil && !isFreestanding {
-		needRuntime := l.ForceRuntime
+	if l.GOROOT != "" && loaded["runtime"] == nil {
+		needRuntime := l.ForceRuntime && !isFreestanding
 		for _, pf := range order {
 			if needRuntime {
 				break
@@ -701,7 +989,7 @@ func (l *Loader) LoadGraph(entryRel string) ([]*PackageFiles, error) {
 				needRuntime = true
 				break
 			}
-			if pf.EnsureSources() == nil && sourcesUseMap(pf.Sources) {
+			if !isFreestanding && pf.EnsureSources() == nil && sourcesUseMap(pf.Sources) {
 				needRuntime = true
 				break
 			}
@@ -780,6 +1068,40 @@ func (l *Loader) resolveDir(impPath string) (dir string, isStd bool, err error) 
 			return filepath.Join(wm.RootDir, filepath.FromSlash(rel)), false, nil
 		}
 	}
+	// Check -mod=vendor directory inside main module and workspace modules before GOMODCACHE.
+	if l.Mod.ModMode == "vendor" || l.Mod.ModMode == "" {
+		vendorRoots := []string{filepath.Join(l.Mod.RootDir, "vendor")}
+		for _, wm := range l.Mod.WorkModules {
+			vendorRoots = append(vendorRoots, filepath.Join(wm.RootDir, "vendor"))
+		}
+		for _, vr := range vendorRoots {
+			if st, err := os.Stat(vr); err != nil || !st.IsDir() {
+				continue
+			}
+			cand := filepath.Join(vr, filepath.FromSlash(impPath))
+			if st, err := os.Stat(cand); err == nil && st.IsDir() && dirHasGoFiles(cand) {
+				return cand, false, nil
+			}
+			if l.Mod.ModMode == "vendor" {
+				// Explicit -mod=vendor also checks module root without vendor fallback to cache below.
+				continue
+			}
+		}
+		if l.Mod.ModMode == "vendor" {
+			// Skip GOMODCACHE lookup under strict -mod=vendor; fall through only to GOROOT stdlib.
+			if l.GOROOT != "" {
+				cand := filepath.Join(l.GOROOT, "src", filepath.FromSlash(impPath))
+				if st, err := os.Stat(cand); err == nil && st.IsDir() {
+					return cand, true, nil
+				}
+				vcand := filepath.Join(l.GOROOT, "src", "vendor", filepath.FromSlash(impPath))
+				if st, err := os.Stat(vcand); err == nil && st.IsDir() {
+					return vcand, true, nil
+				}
+			}
+			return "", false, fmt.Errorf("driver: cannot resolve vendored package %q (mod=%s)", impPath, l.Mod.Module)
+		}
+	}
 	// Check go.mod external module requirements & module-to-module replaces in GOMODCACHE.
 	if modCache := resolveGoModCache(); modCache != "" && (len(l.Mod.Requires) > 0 || len(l.Mod.ModReplaces) > 0) {
 		var bestMod, targetMod, targetVer string
@@ -823,6 +1145,16 @@ func (l *Loader) resolveDir(impPath string) (dir string, isStd bool, err error) 
 			return vcand, true, nil
 		}
 	}
+	if candDir, modPath, modVer, modRoot, ok := resolveFromGoModCacheFallback(impPath); ok {
+		if l.Mod.Requires == nil {
+			l.Mod.Requires = make(map[string]string)
+		}
+		l.Mod.Requires[modPath] = modVer
+		if _, err := os.Stat(filepath.Join(modRoot, "go.mod")); err == nil {
+			loadTransitiveRequires(l.Mod)
+		}
+		return candDir, false, nil
+	}
 	return "", false, fmt.Errorf("driver: cannot resolve package %q (mod=%s, goroot=%s)", impPath, l.Mod.Module, l.GOROOT)
 }
 
@@ -854,7 +1186,7 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 	}
 	// Fast path: when no overlays target dir and directory mtime matches cached
 	// scan entry, skip os.ReadDir, build-tag checks, and AST import parsing!
-	hasDirOverlay := impPath == "reflect"
+	hasDirOverlay := impPath == "reflect" || (impPath == "syscall" && l.Target != nil && l.Target.GOOS == "windows")
 	for k := range l.Overlay {
 		if filepath.Dir(k) == dir {
 			hasDirOverlay = true
@@ -931,8 +1263,16 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 			if !l.matchFilenameOSArch(name) {
 				continue
 			}
+			if l.Target != nil && l.Target.IsWasm() {
+				if impPath == "internal/bytealg" && (name == "compare_native.go" || name == "indexbyte_native.go" || name == "equal_native.go") {
+					continue
+				}
+				if impPath == "math" && name == "floor_asm.go" {
+					continue
+				}
+			}
 			goNames = append(goNames, name)
-		} else if strings.HasSuffix(name, ".s") && plan9AsmArchSupported(l.Target.GOARCH) {
+		} else if strings.HasSuffix(name, ".s") && plan9AsmArchSupported(l.Target.GOARCH) && !(l.Target != nil && l.Target.IsWasm()) {
 			if strings.HasSuffix(name, "_test.s") {
 				continue
 			}
@@ -965,7 +1305,12 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 			content = string(data)
 		}
 		if !l.matchBuildConstraint(content) {
-			continue
+			forceWasmGeneric := l.Target != nil && l.Target.IsWasm() &&
+				((impPath == "internal/bytealg" && (name == "compare_generic.go" || name == "indexbyte_generic.go")) ||
+					(impPath == "math" && name == "floor_noasm.go"))
+			if !forceWasmGeneric {
+				continue
+			}
 		}
 		pf.Sources = append(pf.Sources, frontend.SourceFile{Name: full, Src: content})
 
@@ -983,33 +1328,383 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 			}
 		}
 	}
+	if impPath == "syscall" && l.Target != nil && l.Target.GOOS == "windows" {
+		// Wire __LoadLibraryExW and __GetProcAddress directly as var initializers in
+		// dll_windows.go so go/types.InitOrder statically guarantees they initialize
+		// before package-level vars (e.g. Stdin = getStdHandle(...)) in syscall.
+		for i := range pf.Sources {
+			if filepath.Base(pf.Sources[i].Name) == "dll_windows.go" {
+				pf.Sources[i].Src = strings.Replace(pf.Sources[i].Src,
+					"__LoadLibraryExW unsafe.Pointer",
+					"__LoadLibraryExW = llgo2WinLoadLibraryExWAddr()", 1)
+				pf.Sources[i].Src = strings.Replace(pf.Sources[i].Src,
+					"__GetProcAddress unsafe.Pointer",
+					"__GetProcAddress = llgo2WinGetProcAddressAddr()", 1)
+			}
+		}
+		pf.Sources = append(pf.Sources, frontend.SourceFile{
+			Name: filepath.Join(dir, "llgo2_syscall_win_init.go"),
+			Src: `package syscall
+
+import "unsafe"
+
+//go:linkname llgo2WinLoadLibraryExWAddr C.__llgo2_win_loadlibraryexw_addr
+func llgo2WinLoadLibraryExWAddr() unsafe.Pointer
+
+//go:linkname llgo2WinGetProcAddressAddr C.__llgo2_win_getprocaddress_addr
+func llgo2WinGetProcAddressAddr() unsafe.Pointer
+`,
+		})
+	}
 	// ADR-08: Align unmodified GOROOT reflect.funcLayout register counts with llgo2's
 	// native LLVM ABI and register callReflect/callMethod hooks for MakeFunc/MethodValue.
 	if impPath == "reflect" {
 		intRegs, floatRegs := 8, 8
-		if l.Target.GOARCH == "amd64" {
+		amd64SysV := l.Target.GOARCH == "amd64" && l.Target.GOOS != "windows"
+		naturalStackAlign := l.Target.GOOS == "darwin" && l.Target.GOARCH == "arm64"
+		if amd64SysV {
 			intRegs, floatRegs = 6, 8
+			for i := range pf.Sources {
+				if filepath.Base(pf.Sources[i].Name) == "abi.go" {
+					pf.Sources[i].Src = strings.Replace(pf.Sources[i].Src, "func newAbiDesc(", "func origNewAbiDesc(", 1)
+				}
+			}
+		} else if l.Target.GOARCH == "amd64" {
+			intRegs, floatRegs = 4, 4
 		} else if l.Target.IsWasm() {
 			intRegs, floatRegs = 0, 0
+		}
+		if intRegs > 0 {
+			for i := range pf.Sources {
+				switch filepath.Base(pf.Sources[i].Name) {
+				case "abi.go":
+					oldInLoop := "\tfor i, arg := range t.InSlice() {\n\t\tstkStep := in.addArg(arg)\n\t\tif stkStep != nil {\n\t\t\taddTypeBits(stackPtrs, stkStep.stkOff, arg)\n\t\t} else {\n\t\t\tspill = align(spill, uintptr(arg.Align()))\n\t\t\tspill += arg.Size()\n\t\t\tfor _, st := range in.stepsForValue(i) {\n\t\t\t\tif st.kind == abiStepPointer {\n\t\t\t\t\tinRegPtrs.Set(st.ireg)\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}"
+					newInLoop := "\tfor _, arg := range t.InSlice() {\n\t\tin.addInputArgSplit(arg, stackPtrs, &inRegPtrs, &spill)\n\t}"
+					pf.Sources[i].Src = strings.Replace(pf.Sources[i].Src, oldInLoop, newInLoop, 1)
+				case "value.go":
+					oldCallStack := "\t\t\tcase abiStepStack:\n\t\t\t\t// Copy values to the \"stack.\"\n\t\t\t\taddr := add(stackArgs, st.stkOff, \"precomputed stack arg offset\")\n\t\t\t\tif v.flag&flagIndir != 0 {\n\t\t\t\t\ttypedmemmove(&targ.t, addr, v.ptr)\n\t\t\t\t} else {\n\t\t\t\t\t*(*unsafe.Pointer)(addr) = v.ptr\n\t\t\t\t}\n\t\t\t\t// There's only one step for a stack-allocated value.\n\t\t\t\tbreak stepsLoop"
+					newCallStack := "\t\t\tcase abiStepStack:\n\t\t\t\t// Copy values to the \"stack.\"\n\t\t\t\taddr := add(stackArgs, st.stkOff, \"precomputed stack arg offset\")\n\t\t\t\tif v.flag&flagIndir != 0 {\n\t\t\t\t\tif st.size != targ.t.Size() || st.offset != 0 {\n\t\t\t\t\t\tmemmove(addr, add(v.ptr, st.offset, \"precomputed value offset\"), st.size)\n\t\t\t\t\t\tcontinue\n\t\t\t\t\t}\n\t\t\t\t\ttypedmemmove(&targ.t, addr, v.ptr)\n\t\t\t\t} else {\n\t\t\t\t\t*(*unsafe.Pointer)(addr) = v.ptr\n\t\t\t\t}\n\t\t\t\t// There's only one step for a whole stack-allocated value.\n\t\t\t\tbreak stepsLoop"
+					pf.Sources[i].Src = strings.Replace(pf.Sources[i].Src, oldCallStack, newCallStack, 1)
+
+					oldReflectWhole := "\t\t\t\tif typ.Size() > 0 {\n\t\t\t\t\ttypedmemmove(typ, v.ptr, add(ptr, st.stkOff, \"typ.size > 0\"))\n\t\t\t\t}"
+					newReflectWhole := "\t\t\t\tif len(steps) > 1 || st.size != typ.Size() || st.offset != 0 {\n\t\t\t\t\tfor _, sst := range steps {\n\t\t\t\t\t\tmemmove(add(v.ptr, sst.offset, \"precomputed value offset\"), add(ptr, sst.stkOff, \"precomputed stack arg offset\"), sst.size)\n\t\t\t\t\t}\n\t\t\t\t} else if typ.Size() > 0 {\n\t\t\t\t\ttypedmemmove(typ, v.ptr, add(ptr, st.stkOff, \"typ.size > 0\"))\n\t\t\t\t}"
+					pf.Sources[i].Src = strings.Replace(pf.Sources[i].Src, oldReflectWhole, newReflectWhole, 1)
+
+					oldReflectSplit := "\t\t\t\t\tcase abiStepStack:\n\t\t\t\t\t\tpanic(\"register-based return value has stack component\")"
+					newReflectSplit := "\t\t\t\t\tcase abiStepStack:\n\t\t\t\t\t\tmemmove(add(v.ptr, st.offset, \"precomputed value offset\"), add(ptr, st.stkOff, \"precomputed stack arg offset\"), st.size)"
+					pf.Sources[i].Src = strings.Replace(pf.Sources[i].Src, oldReflectSplit, newReflectSplit, 1)
+				}
+			}
+		}
+		amd64Extra := ""
+		callReflectBody := `	_ = sretBuf
+	llgo2CoroNoSuspendEnter()
+	defer llgo2CoroNoSuspendExit()
+	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
+	callReflect(ctxt, frame, retValid, regs)`
+		callMethodBody := `	_ = sretBuf
+	llgo2CoroNoSuspendEnter()
+	defer llgo2CoroNoSuspendExit()
+	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
+	callMethod(ctxt, frame, retValid, regs)`
+		if amd64SysV {
+			// On x86-64 SysV ABI, LLVM RetCC_X86_64_C returns at most 3 int regs
+			// (%rax,%rdx,%rcx) and 2 float regs (%xmm0,%xmm1). Any larger return
+			// uses a hidden sret pointer in %rdi (slot 0), shifting integer args
+			// into %rsi..%r9 (slots 1..5) and placing all results contiguously at
+			// *(%rdi) = stackArgs + retOffset.
+			amd64Extra = `
+func newAbiDesc(t *funcType, rcvr *abi.Type) abiDesc {
+	abid := origNewAbiDesc(t, rcvr)
+	if abid.ret.stackBytes == 0 && abid.ret.iregs <= 3 && abid.ret.fregs <= 2 {
+		return abid
+	}
+	spill := uintptr(0)
+	stackPtrs := new(bitVector)
+	inRegPtrs := abi.IntArgRegBitmap{}
+	var in abiSeq
+	in.iregs = 1 // reserve %rdi (ireg 0) for LLVM hidden sret pointer
+	if rcvr != nil {
+		stkStep, isPtr := in.addRcvr(rcvr)
+		if stkStep != nil {
+			if isPtr {
+				stackPtrs.append(1)
+			} else {
+				stackPtrs.append(0)
+			}
+		} else {
+			spill += goarch.PtrSize
+			if isPtr {
+				inRegPtrs.Set(in.steps[0].ireg)
+			}
+		}
+	}
+	for _, arg := range t.InSlice() {
+		in.addInputArgSplit(arg, stackPtrs, &inRegPtrs, &spill)
+	}
+	spill = align(spill, goarch.PtrSize)
+	stackCallArgsSize := in.stackBytes
+	retOffset := align(in.stackBytes, goarch.PtrSize)
+	var out abiSeq
+	out.stackBytes = retOffset
+	for _, res := range t.OutSlice() {
+		out.valueStart = append(out.valueStart, len(out.steps))
+		if res.Size() == 0 {
+			continue
+		}
+		out.stackAssign(res.Size(), uintptr(res.Align()))
+		stkStep := &out.steps[len(out.steps)-1]
+		addTypeBits(stackPtrs, stkStep.stkOff, res)
+	}
+	out.stackBytes -= retOffset
+	return abiDesc{in, out, stackCallArgsSize, retOffset, spill, stackPtrs, inRegPtrs, abi.IntArgRegBitmap{}}
+}
+
+func llgo2DispatchAMD64SRet(abid abiDesc, frame unsafe.Pointer, retValid *bool, regs *abi.RegArgs, invoke func(unsafe.Pointer)) {
+	if abid.ret.stackBytes == 0 {
+		invoke(frame)
+		return
+	}
+	sretBuf := unsafe.Pointer(regs.Ints[0])
+	total := abid.retOffset + abid.ret.stackBytes
+	words := make([]unsafe.Pointer, (total+goarch.PtrSize-1)/goarch.PtrSize)
+	buf := unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), total)
+	if abid.stackCallArgsSize > 0 && frame != nil {
+		copy(buf[:abid.stackCallArgsSize], unsafe.Slice((*byte)(frame), abid.stackCallArgsSize))
+	}
+	invoke(unsafe.Pointer(&buf[0]))
+	if *retValid && sretBuf != nil {
+		copy(unsafe.Slice((*byte)(sretBuf), abid.ret.stackBytes), buf[abid.retOffset:total])
+	}
+	regs.Ints[0] = uintptr(sretBuf)
+}
+`
+			callReflectBody = `	_ = sretBuf
+	llgo2CoroNoSuspendEnter()
+	defer llgo2CoroNoSuspendExit()
+	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
+	_, _, abid := funcLayout(ctxt.ftyp, nil)
+	llgo2DispatchAMD64SRet(abid, frame, retValid, regs, func(f unsafe.Pointer) {
+		callReflect(ctxt, f, retValid, regs)
+	})`
+			callMethodBody = `	_ = sretBuf
+	llgo2CoroNoSuspendEnter()
+	defer llgo2CoroNoSuspendExit()
+	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
+	_, ftyp, _ := methodReceiver("call", ctxt.rcvr, ctxt.method)
+	_, _, abid := funcLayout(ftyp, nil)
+	llgo2DispatchAMD64SRet(abid, frame, retValid, regs, func(f unsafe.Pointer) {
+		callMethod(ctxt, f, retValid, regs)
+	})`
+		} else if intRegs > 0 {
+			amd64Extra = `
+func llgo2DispatchSRet(abid abiDesc, frame, sretBuf unsafe.Pointer, retValid *bool, invoke func(unsafe.Pointer)) {
+	if sretBuf == nil {
+		invoke(frame)
+		return
+	}
+	if abid.stackCallArgsSize == 0 && abid.retOffset == 0 {
+		invoke(sretBuf)
+		return
+	}
+	total := abid.retOffset + abid.ret.stackBytes
+	if total == 0 {
+		invoke(frame)
+		return
+	}
+	words := make([]unsafe.Pointer, (total+goarch.PtrSize-1)/goarch.PtrSize)
+	buf := unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), total)
+	if abid.stackCallArgsSize > 0 && frame != nil {
+		copy(buf[:abid.stackCallArgsSize], unsafe.Slice((*byte)(frame), abid.stackCallArgsSize))
+	}
+	invoke(unsafe.Pointer(&buf[0]))
+	if *retValid && abid.ret.stackBytes > 0 {
+		copy(unsafe.Slice((*byte)(sretBuf), abid.ret.stackBytes), buf[abid.retOffset:total])
+	}
+}
+`
+			callReflectBody = `	llgo2CoroNoSuspendEnter()
+	defer llgo2CoroNoSuspendExit()
+	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
+	_, _, abid := funcLayout(ctxt.ftyp, nil)
+	llgo2DispatchSRet(abid, frame, sretBuf, retValid, func(f unsafe.Pointer) {
+		callReflect(ctxt, f, retValid, regs)
+	})`
+			callMethodBody = `	llgo2CoroNoSuspendEnter()
+	defer llgo2CoroNoSuspendExit()
+	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
+	_, ftyp, _ := methodReceiver("call", ctxt.rcvr, ctxt.method)
+	_, _, abid := funcLayout(ftyp, nil)
+	llgo2DispatchSRet(abid, frame, sretBuf, retValid, func(f unsafe.Pointer) {
+		callMethod(ctxt, f, retValid, regs)
+	})`
+		}
+		splitExtra := ""
+		if intRegs > 0 {
+			splitExtra = fmt.Sprintf(`
+const llgo2NaturalStackAlign = %v
+
+func (a *abiSeq) addInputArgSplit(t *abi.Type, stackPtrs *bitVector, inRegPtrs *abi.IntArgRegBitmap, spill *uintptr) {
+	pStart := len(a.steps)
+	a.valueStart = append(a.valueStart, pStart)
+	if t.Size() == 0 {
+		a.stackBytes = align(a.stackBytes, uintptr(t.Align()))
+		return
+	}
+	aOld := *a
+	if a.regAssign(t, 0) {
+		*spill = align(*spill, uintptr(t.Align()))
+		*spill += t.Size()
+		for _, st := range a.steps[pStart:] {
+			if st.kind == abiStepPointer {
+				inRegPtrs.Set(st.ireg)
+			}
+		}
+		return
+	}
+	*a = aOld
+	a.regAssignSplit(t, 0, stackPtrs, inRegPtrs, spill)
+}
+
+func (a *abiSeq) regAssignSplit(t *abi.Type, offset uintptr, stackPtrs *bitVector, inRegPtrs *abi.IntArgRegBitmap, spill *uintptr) {
+	switch Kind(t.Kind()) {
+	case UnsafePointer, Pointer, Chan, Map, Func:
+		a.assignIntNSplit(offset, t.Size(), 1, 0b1, stackPtrs, inRegPtrs, spill)
+	case Bool, Int, Uint, Int8, Uint8, Int16, Uint16, Int32, Uint32, Uintptr:
+		a.assignIntNSplit(offset, t.Size(), 1, 0b0, stackPtrs, inRegPtrs, spill)
+	case Int64, Uint64:
+		if goarch.PtrSize == 4 {
+			a.assignIntNSplit(offset, 4, 2, 0b0, stackPtrs, inRegPtrs, spill)
+		} else {
+			a.assignIntNSplit(offset, 8, 1, 0b0, stackPtrs, inRegPtrs, spill)
+		}
+	case Float32, Float64:
+		a.assignFloatNSplit(offset, t.Size(), 1, spill)
+	case Complex64:
+		a.assignFloatNSplit(offset, 4, 2, spill)
+	case Complex128:
+		a.assignFloatNSplit(offset, 8, 2, spill)
+	case String:
+		a.assignIntNSplit(offset, goarch.PtrSize, 2, 0b01, stackPtrs, inRegPtrs, spill)
+	case Interface:
+		a.assignIntNSplit(offset, goarch.PtrSize, 2, 0b10, stackPtrs, inRegPtrs, spill)
+	case Slice:
+		a.assignIntNSplit(offset, goarch.PtrSize, 3, 0b001, stackPtrs, inRegPtrs, spill)
+	case Array:
+		tt := (*arrayType)(unsafe.Pointer(t))
+		for i := uintptr(0); i < tt.Len; i++ {
+			a.regAssignSplit(tt.Elem, offset+i*tt.Elem.Size_, stackPtrs, inRegPtrs, spill)
+		}
+	case Struct:
+		st := (*structType)(unsafe.Pointer(t))
+		for i := range st.Fields {
+			f := &st.Fields[i]
+			a.regAssignSplit(f.Typ, offset+f.Offset, stackPtrs, inRegPtrs, spill)
+		}
+	default:
+		panic("reflect: unknown type kind in addInputArgSplit")
+	}
+}
+
+func (a *abiSeq) assignIntNSplit(offset, size uintptr, n int, ptrMap uint8, stackPtrs *bitVector, inRegPtrs *abi.IntArgRegBitmap, spill *uintptr) {
+	for i := 0; i < n; i++ {
+		off := offset + uintptr(i)*size
+		isPtr := ptrMap&(uint8(1)<<i) != 0
+		if a.iregs < intArgRegs {
+			kind := abiStepIntReg
+			if isPtr {
+				kind = abiStepPointer
+				inRegPtrs.Set(a.iregs)
+			}
+			a.steps = append(a.steps, abiStep{
+				kind:   kind,
+				offset: off,
+				size:   size,
+				ireg:   a.iregs,
+			})
+			a.iregs++
+			*spill = align(*spill, size)
+			*spill += size
+			continue
+		}
+		stkAlign := size
+		if !llgo2NaturalStackAlign && stkAlign < goarch.PtrSize {
+			stkAlign = goarch.PtrSize
+		}
+		a.stackBytes = align(a.stackBytes, stkAlign)
+		a.steps = append(a.steps, abiStep{
+			kind:   abiStepStack,
+			offset: off,
+			size:   size,
+			stkOff: a.stackBytes,
+		})
+		if isPtr {
+			for stackPtrs.n < uint32(a.stackBytes/goarch.PtrSize) {
+				stackPtrs.append(0)
+			}
+			stackPtrs.append(1)
+		}
+		a.stackBytes += size
+	}
+}
+
+func (a *abiSeq) assignFloatNSplit(offset, size uintptr, n int, spill *uintptr) {
+	for i := 0; i < n; i++ {
+		off := offset + uintptr(i)*size
+		if a.fregs < floatArgRegs && floatRegSize >= size {
+			a.steps = append(a.steps, abiStep{
+				kind:   abiStepFloatReg,
+				offset: off,
+				size:   size,
+				freg:   a.fregs,
+			})
+			a.fregs++
+			*spill = align(*spill, size)
+			*spill += size
+			continue
+		}
+		stkAlign := size
+		if !llgo2NaturalStackAlign && stkAlign < goarch.PtrSize {
+			stkAlign = goarch.PtrSize
+		}
+		a.stackBytes = align(a.stackBytes, stkAlign)
+		a.steps = append(a.steps, abiStep{
+			kind:   abiStepStack,
+			offset: off,
+			size:   size,
+			stkOff: a.stackBytes,
+		})
+		a.stackBytes += size
+	}
+}
+`, naturalStackAlign)
+		}
+		extraImport := ""
+		if amd64SysV || intRegs > 0 {
+			extraImport = "\n\t\"internal/goarch\""
 		}
 		initSrc := fmt.Sprintf(`package reflect
 
 import (
-	"internal/abi"
+	"internal/abi"%s
 	"unsafe"
 )
 
 //go:linkname llgo2RegisterReflectHooks C.__llgo2_register_reflect_hooks
 func llgo2RegisterReflectHooks(callReflectFn, callMethodFn unsafe.Pointer)
 
-func llgo2CallReflectEntry(ctxt *makeFuncImpl, frame unsafe.Pointer, retValid *bool, regs *abi.RegArgs) {
-	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
-	callReflect(ctxt, frame, retValid, regs)
+//go:linkname llgo2CoroNoSuspendEnter C.__llgo2_coro_nosuspend_enter
+func llgo2CoroNoSuspendEnter()
+
+//go:linkname llgo2CoroNoSuspendExit C.__llgo2_coro_nosuspend_exit
+func llgo2CoroNoSuspendExit()
+%s%s
+func llgo2CallReflectEntry(ctxt *makeFuncImpl, frame unsafe.Pointer, retValid *bool, regs *abi.RegArgs, sretBuf unsafe.Pointer) {
+%s
 }
 
-func llgo2CallMethodEntry(ctxt *methodValue, frame unsafe.Pointer, retValid *bool, regs *abi.RegArgs) {
-	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
-	callMethod(ctxt, frame, retValid, regs)
+func llgo2CallMethodEntry(ctxt *methodValue, frame unsafe.Pointer, retValid *bool, regs *abi.RegArgs, sretBuf unsafe.Pointer) {
+%s
 }
 
 func init() {
@@ -1020,7 +1715,7 @@ func init() {
 		unsafe.Pointer(abi.FuncPCABI0(llgo2CallMethodEntry)),
 	)
 }
-`, intRegs, floatRegs)
+`, extraImport, splitExtra, amd64Extra, callReflectBody, callMethodBody, intRegs, floatRegs)
 		pf.Sources = append(pf.Sources, frontend.SourceFile{
 			Name: filepath.Join(dir, "llgo2_reflect_init.go"),
 			Src:  initSrc,
@@ -1039,7 +1734,12 @@ func init() {
 			content = string(data)
 		}
 		if !l.matchBuildConstraint(content) {
-			continue
+			forceWasmGeneric := l.Target != nil && l.Target.IsWasm() &&
+				((impPath == "internal/bytealg" && (name == "compare_generic.go" || name == "indexbyte_generic.go")) ||
+					(impPath == "math" && name == "floor_noasm.go"))
+			if !forceWasmGeneric {
+				continue
+			}
 		}
 		pf.AsmFiles = append(pf.AsmFiles, frontend.SourceFile{Name: full, Src: content})
 	}
@@ -1167,7 +1867,7 @@ var knownOS = map[string]bool{
 	"freebsd": true, "hurd": true, "illumos": true, "ios": true,
 	"js": true, "linux": true, "nacl": true, "netbsd": true,
 	"openbsd": true, "plan9": true, "solaris": true, "wasip1": true,
-	"windows": true, "zos": true, "unix": true,
+	"windows": true, "zos": true,
 }
 
 var knownArch = map[string]bool{

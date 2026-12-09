@@ -71,7 +71,7 @@ func buildAndRunModuleCached(t *testing.T, files map[string]string, opt backend.
 
 func buildAndRunModule(t *testing.T, files map[string]string, opt backend.OptLevel) (stdout string, modDir string) {
 	t.Helper()
-	return buildAndRunModuleCached(t, files, opt, "")
+	return buildAndRunModuleCached(t, files, opt, sharedTestCacheDir(t))
 }
 
 // TestM7LanguageLongTailAndRTTIVsGo verifies Pillar 1 (Go language long-tail)
@@ -379,7 +379,7 @@ func main() {
 		},
 	}
 
-	sharedCache := t.TempDir()
+	sharedCache := sharedTestCacheDir(t)
 	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -22,12 +23,77 @@ type CompileRequest struct {
 	WorkDir    string   // Package directory (for relative include paths)
 	SourcePath string   // Absolute path to .c/.cpp/.cc/.mm/.S file
 	Flags      []string // Extra compiler flags (-I, -D, -O2, etc.)
+	TargetOS   string   // Optional target GOOS (e.g. "linux", "darwin", "windows")
 	TargetFP   string   // Target fingerprint for cache isolation
 	CacheDir   string   // Optional persistent content-addressed cache dir
 	TempDir    string   // Scratch directory if CacheDir is empty
 }
 
 var nativeTmpSeq uint64
+
+func resolveCompiler(isCpp, isAsm, wantLTO bool) string {
+	cc := "clang"
+	if isCpp {
+		cc = "clang++"
+	}
+	// Prefer LLVM 22 clang/clang++ when emitting ThinLTO bitcode or compiling C++
+	// so bitcode summaries and libc++-22-dev headers/ABI match LLVM 22 directly.
+	if (wantLTO || isCpp) && !isAsm {
+		baseTool := "clang"
+		if isCpp {
+			baseTool = "clang++"
+		}
+		for _, cand := range []string{
+			"/opt/homebrew/opt/llvm@22/bin/" + baseTool,
+			"/usr/local/opt/llvm@22/bin/" + baseTool,
+			"/usr/lib/llvm-22/bin/" + baseTool,
+		} {
+			if _, serr := os.Stat(cand); serr == nil {
+				cc = cand
+				break
+			}
+		}
+	}
+	return cc
+}
+
+func isLinuxCompileTarget(req CompileRequest) bool {
+	if req.TargetOS != "" {
+		return req.TargetOS == "linux"
+	}
+	if strings.Contains(req.TargetFP, "linux") {
+		return true
+	}
+	return (req.TargetFP == "" || req.TargetFP == "host") && runtime.GOOS == "linux"
+}
+
+func hasLinuxLibCXXHeaders(cc string) bool {
+	candidates := []string{
+		"/usr/lib/llvm-22/include/c++/v1",
+		"/usr/include/c++/v1",
+	}
+	if filepath.IsAbs(cc) {
+		candidates = append([]string{filepath.Join(filepath.Dir(filepath.Dir(cc)), "include", "c++", "v1")}, candidates...)
+	}
+	for _, p := range candidates {
+		if st, err := os.Stat(p); err == nil && st.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+func applyLinuxLibCXXFlag(flags []string, isCpp bool, ext string, isLinux, hasLibCXX bool) []string {
+	if !isCpp || ext == ".mm" || !isLinux || !hasLibCXX {
+		return flags
+	}
+	for _, f := range flags {
+		if strings.HasPrefix(f, "-stdlib=") {
+			return flags
+		}
+	}
+	return append(append([]string(nil), flags...), "-stdlib=libc++")
+}
 
 // CompileUnit compiles a single C/C++ translation unit into a .o file, reusing
 // a cached object file whenever the source, compiler flags, target, and every
@@ -37,7 +103,23 @@ func CompileUnit(req CompileRequest) (objPath string, cacheHit bool, err error) 
 	if err != nil {
 		return "", false, fmt.Errorf("native: read %s: %w", req.SourcePath, err)
 	}
-	baseKey := computeBaseKey(req.SourcePath, srcBytes, req.Flags, req.TargetFP)
+	ext := strings.ToLower(filepath.Ext(req.SourcePath))
+	isCpp := ext == ".cpp" || ext == ".cc" || ext == ".cxx" || ext == ".mm"
+	isAsm := ext == ".s"
+
+	wantLTO := false
+	for _, f := range req.Flags {
+		if strings.HasPrefix(f, "-flto") {
+			wantLTO = true
+			break
+		}
+	}
+	cc := resolveCompiler(isCpp, isAsm, wantLTO)
+
+	isLinuxTarget := isLinuxCompileTarget(req)
+	effFlags := applyLinuxLibCXXFlag(req.Flags, isCpp, ext, isLinuxTarget, isLinuxTarget && hasLinuxLibCXXHeaders(cc))
+
+	baseKey := computeBaseKey(req.SourcePath, srcBytes, effFlags, req.TargetFP)
 
 	if req.CacheDir != "" {
 		if err := os.MkdirAll(req.CacheDir, 0o755); err != nil {
@@ -57,46 +139,13 @@ func CompileUnit(req CompileRequest) (objPath string, cacheHit bool, err error) 
 		objPath = filepath.Join(dir, "tu_"+baseKey+".o")
 	}
 
-	ext := strings.ToLower(filepath.Ext(req.SourcePath))
-	isCpp := ext == ".cpp" || ext == ".cc" || ext == ".cxx" || ext == ".mm"
-	isAsm := ext == ".s"
-	wantLTO := false
-	for _, f := range req.Flags {
-		if strings.HasPrefix(f, "-flto") {
-			wantLTO = true
-			break
-		}
-	}
-	cc := "clang"
-	if isCpp {
-		cc = "clang++"
-	}
-	// When emitting ThinLTO bitcode for joint C+Go LLVM 22 LTO, prefer LLVM 22 clang
-	// so the bitcode summary matches LLVM 22 directly with zero version upgrade overhead.
-	if wantLTO && !isAsm {
-		baseTool := "clang"
-		if isCpp {
-			baseTool = "clang++"
-		}
-		for _, cand := range []string{
-			"/opt/homebrew/opt/llvm@22/bin/" + baseTool,
-			"/usr/local/opt/llvm@22/bin/" + baseTool,
-			"/usr/lib/llvm-22/bin/" + baseTool,
-		} {
-			if _, serr := os.Stat(cand); serr == nil {
-				cc = cand
-				break
-			}
-		}
-	}
-
 	seq := atomic.AddUint64(&nativeTmpSeq, 1)
 	tmpObj := fmt.Sprintf("%s.%d.%d.tmp.o", objPath, os.Getpid(), seq)
 	depPath := fmt.Sprintf("%s.%d.%d.tmp.d", objPath, os.Getpid(), seq)
 	defer os.Remove(depPath)
 
 	args := []string{"-c", "-ffunction-sections", "-fdata-sections"}
-	for _, f := range req.Flags {
+	for _, f := range effFlags {
 		if isAsm && strings.HasPrefix(f, "-flto") {
 			continue
 		}
@@ -113,7 +162,16 @@ func CompileUnit(req CompileRequest) (objPath string, cacheHit bool, err error) 
 		return "", false, fmt.Errorf("native: compile %s failed: %v\n%s", filepath.Base(req.SourcePath), err, string(out))
 	}
 	if err := os.Rename(tmpObj, objPath); err != nil {
-		return "", false, err
+		// On Windows, os.Rename fails when objPath already exists; remove and retry.
+		_ = os.Remove(objPath)
+		if err2 := os.Rename(tmpObj, objPath); err2 != nil {
+			if _, stErr := os.Stat(objPath); stErr == nil {
+				_ = os.Remove(tmpObj)
+			} else {
+				_ = os.Remove(tmpObj)
+				return "", false, err2
+			}
+		}
 	}
 
 	if req.CacheDir != "" {
@@ -126,18 +184,108 @@ func CompileUnit(req CompileRequest) (objPath string, cacheHit bool, err error) 
 	return objPath, false, nil
 }
 
-// ExpandFlags expands whitelisted $(...) command substitutions (e.g. pkg-config)
-// and splits into compiler arguments.
+// ExpandFlags expands semicolon-separated alternative flag expressions (trying each
+// non-empty alternative in order and returning the first non-empty result),
+// $VAR/${VAR} environment variables, and whitelisted $(...) command substitutions
+// (e.g. pkg-config / llvm-config).
 func ExpandFlags(raw string) ([]string, error) {
 	if strings.TrimSpace(raw) == "" {
 		return nil, nil
 	}
+	segments := splitFlagAlternatives(raw)
+	var lastErr error
+	anyOK := false
+	for _, seg := range segments {
+		if strings.TrimSpace(seg) == "" {
+			continue
+		}
+		flags, err := expandFlagSegment(seg)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		anyOK = true
+		if len(flags) > 0 {
+			return flags, nil
+		}
+	}
+	if anyOK {
+		return nil, nil
+	}
+	return nil, lastErr
+}
+
+// NormalizeLinkFlags converts bare library tokens (e.g. "c++" or "/opt/foo/bar"
+// from `LLGoPackage = "link: c++"`) into "-l..." / "-L..." linker flags while
+// preserving flags ("-..."), archives, objects, and existing library file paths.
+func NormalizeLinkFlags(args []string) []string {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return args
+	}
+	first := args[0]
+	switch strings.ToLower(filepath.Ext(first)) {
+	case ".a", ".o", ".so", ".dylib", ".lib", ".dll", ".tbd":
+		return args
+	}
+	if st, err := os.Stat(first); err == nil && !st.IsDir() {
+		return args
+	}
+	dir, lib := filepath.Split(first)
+	if lib == "" {
+		return args
+	}
+	out := make([]string, 0, len(args)+1)
+	out = append(out, "-l"+lib)
+	if dir = strings.TrimRight(dir, "/\\"); dir != "" {
+		out = append(out, "-L"+dir)
+	}
+	out = append(out, args[1:]...)
+	return out
+}
+
+func splitFlagAlternatives(raw string) []string {
+	var parts []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(raw); i++ {
+		if i+1 < len(raw) && raw[i] == '$' && raw[i+1] == '(' {
+			depth++
+			i++
+			continue
+		}
+		if raw[i] == ')' && depth > 0 {
+			depth--
+			continue
+		}
+		if raw[i] == ';' && depth == 0 {
+			parts = append(parts, raw[start:i])
+			start = i + 1
+		}
+	}
+	parts = append(parts, raw[start:])
+	return parts
+}
+
+func isEnvIdentStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+func isEnvIdentCont(c byte) bool {
+	return isEnvIdentStart(c) || (c >= '0' && c <= '9')
+}
+
+func expandFlagSegment(raw string) ([]string, error) {
 	if err := directive.ValidateCommandSubst(raw); err != nil {
 		return nil, err
 	}
 	var out strings.Builder
 	for i := 0; i < len(raw); i++ {
-		if i+1 < len(raw) && raw[i] == '$' && raw[i+1] == '(' {
+		if raw[i] != '$' || i+1 >= len(raw) {
+			out.WriteByte(raw[i])
+			continue
+		}
+		next := raw[i+1]
+		if next == '(' {
 			end := strings.IndexByte(raw[i+2:], ')')
 			if end < 0 {
 				return nil, fmt.Errorf("native: unterminated $(...)")
@@ -150,6 +298,25 @@ func ExpandFlags(raw string) ([]string, error) {
 			}
 			out.WriteString(strings.TrimSpace(string(res)))
 			i += 2 + end
+			continue
+		}
+		if next == '{' {
+			end := strings.IndexByte(raw[i+2:], '}')
+			if end < 0 {
+				return nil, fmt.Errorf("native: unterminated ${...}")
+			}
+			name := raw[i+2 : i+2+end]
+			out.WriteString(os.Getenv(name))
+			i += 2 + end
+			continue
+		}
+		if isEnvIdentStart(next) {
+			j := i + 2
+			for j < len(raw) && isEnvIdentCont(raw[j]) {
+				j++
+			}
+			out.WriteString(os.Getenv(raw[i+1 : j]))
+			i = j - 1
 			continue
 		}
 		out.WriteByte(raw[i])

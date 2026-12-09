@@ -37,6 +37,10 @@ type runtimeTimer struct {
 	f         func(any, uintptr, int64)
 	arg       any
 	bubble    unsafe.Pointer
+	sleepCoro unsafe.Pointer // non-nil for zero-alloc stackless time.Sleep wakeups
+	pollCtx   unsafe.Pointer // non-nil for zero-alloc stackless netpoll deadline wakeups
+	pollMode  int32
+	_         int32
 }
 
 type timerShard struct {
@@ -63,12 +67,8 @@ var (
 )
 
 func (sh *timerShard) lock() {
-	for i := 0; !rtAtomicCAS64(&sh.mu, 0, 1); i++ {
-		if i < 16 {
-			rtProcyield(20)
-		} else {
-			Gosched()
-		}
+	for !rtAtomicCAS64(&sh.mu, 0, 1) {
+		rtProcyield(20)
 	}
 }
 
@@ -229,9 +229,12 @@ func notifyTimerWake(when int64) {
 
 func runTimerManager() {
 	type fireItem struct {
-		f     func(any, uintptr, int64)
-		arg   any
-		delta int64
+		f         func(any, uintptr, int64)
+		arg       any
+		delta     int64
+		sleepCoro unsafe.Pointer
+		pollCtx   unsafe.Pointer
+		pollMode  int32
 	}
 	var toFire []fireItem
 	for {
@@ -288,7 +291,11 @@ func runTimerManager() {
 				} else {
 					sh.popRootLocked()
 					if rtAtomicCAS64(&top.state, timerActive, timerInactive) {
-						if top.f != nil {
+						if top.sleepCoro != nil {
+							toFire = append(toFire, fireItem{sleepCoro: top.sleepCoro})
+						} else if top.pollCtx != nil {
+							toFire = append(toFire, fireItem{pollCtx: top.pollCtx, pollMode: top.pollMode})
+						} else if top.f != nil {
 							toFire = append(toFire, fireItem{f: top.f, arg: top.arg, delta: now - top.when})
 						}
 					} else {
@@ -307,7 +314,14 @@ func runTimerManager() {
 
 		if len(toFire) > 0 {
 			for i := range toFire {
-				toFire[i].f(toFire[i].arg, 0, toFire[i].delta)
+				it := &toFire[i]
+				if it.sleepCoro != nil {
+					rtSleepWakeCoro(it.sleepCoro)
+				} else if it.pollCtx != nil {
+					rtNetpollWakeDeadline(it.pollCtx, it.pollMode)
+				} else if it.f != nil {
+					it.f(it.arg, 0, it.delta)
+				}
 			}
 			continue
 		}
@@ -343,6 +357,51 @@ func ensureTimerManager() {
 		go runTimerManager()
 		rtSynctestSetBubble(prev)
 	}
+}
+
+func armSleepTimer(ns int64, coro unsafe.Pointer) {
+	when := rtNanotime() + ns
+	if when <= 0 {
+		when = 1<<63 - 1
+	}
+	ensureTimerManager()
+	si := currentTimerShard()
+	rt := &runtimeTimer{
+		initTimer: true,
+		state:     timerActive,
+		shard:     si,
+		heapIdx:   -1,
+		when:      when,
+		sleepCoro: coro,
+	}
+	sh := &timerBuckets[si]
+	sh.lock()
+	sh.pushLocked(rt)
+	sh.unlock()
+	notifyTimerWake(when)
+}
+
+func armNetpollDeadlineTimer(ctx unsafe.Pointer, d int64, mode int32) {
+	when := rtNanotime() + d
+	if when <= 0 {
+		when = 1<<63 - 1
+	}
+	ensureTimerManager()
+	si := currentTimerShard()
+	rt := &runtimeTimer{
+		initTimer: true,
+		state:     timerActive,
+		shard:     si,
+		heapIdx:   -1,
+		when:      when,
+		pollCtx:   ctx,
+		pollMode:  mode,
+	}
+	sh := &timerBuckets[si]
+	sh.lock()
+	sh.pushLocked(rt)
+	sh.unlock()
+	notifyTimerWake(when)
 }
 
 //go:linkname timeNewTimer time.newTimer

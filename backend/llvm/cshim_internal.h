@@ -20,6 +20,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
+#include "llvm/TargetParser/Triple.h"
 
 namespace llvm {
 class TargetMachine;
@@ -242,11 +243,14 @@ enum SimdOp : uint16_t {
     SIMDLeadingSignBits = 72,
     SIMDShiftSaturated = 73,
     SIMDMulWidenHi = 74,
+    SIMDAESEnc = 75,
 };
 
 enum MirFlags : uint32_t {
     FlagNonNil      = 1u << 0,
     FlagInBounds    = 1u << 1,
+    FlagNoScan      = 1u << 2,
+    FlagEscapes     = 1u << 3,
     FlagCWrapSafe   = 1u << 5,
     FlagNonBlocking = 1u << 6,
     FlagVariadicC   = 1u << 7,
@@ -259,6 +263,7 @@ enum MirFlags : uint32_t {
     FlagStackBox      = 1u << 15,
     FlagZeroCopyBytes = 1u << 16,
     FlagStackAppend   = 1u << 17,
+    FlagBoundedLoop   = 1u << 18,
 };
 
 enum MirTerm : uint8_t {
@@ -282,6 +287,36 @@ constexpr int64_t kBuiltinKeepAlive   = 9;
 constexpr int64_t kBuiltinNoEscape    = 10;
 constexpr int64_t kBuiltinUnreachable = 11;
 constexpr int64_t kBuiltinSkip        = 12;
+constexpr int64_t kBuiltinPyStr       = 13;
+constexpr int64_t kBuiltinPyList      = 14;
+constexpr int64_t kBuiltinPyTuple     = 15;
+constexpr int64_t kBuiltinAdvance     = 16;
+constexpr int64_t kBuiltinIndex       = 17;
+constexpr int64_t kBuiltinAllocCStr     = 18;
+constexpr int64_t kBuiltinString        = 19;
+constexpr int64_t kBuiltinStringData    = 20;
+constexpr int64_t kBuiltinAllocaNew     = 21;
+constexpr int64_t kBuiltinStackSave     = 22;
+constexpr int64_t kBuiltinDeferData     = 23;
+constexpr int64_t kBuiltinSigjmpbuf     = 24;
+constexpr int64_t kBuiltinSigsetjmp     = 25;
+constexpr int64_t kBuiltinSiglongjmp    = 26;
+constexpr int64_t kBuiltinSetjmp        = 27;
+constexpr int64_t kBuiltinLongjmp       = 28;
+constexpr int64_t kBuiltinAtomicLoad    = 29;
+constexpr int64_t kBuiltinAtomicStore   = 30;
+constexpr int64_t kBuiltinAtomicAdd     = 31;
+constexpr int64_t kBuiltinAtomicSub     = 32;
+constexpr int64_t kBuiltinAtomicAnd     = 33;
+constexpr int64_t kBuiltinAtomicNand    = 34;
+constexpr int64_t kBuiltinAtomicOr      = 35;
+constexpr int64_t kBuiltinAtomicXor     = 36;
+constexpr int64_t kBuiltinAtomicMax     = 37;
+constexpr int64_t kBuiltinAtomicMin     = 38;
+constexpr int64_t kBuiltinAtomicUMax    = 39;
+constexpr int64_t kBuiltinAtomicUMin    = 40;
+constexpr int64_t kBuiltinAtomicXchg    = 41;
+constexpr int64_t kBuiltinAtomicCmpXchg = 42;
 constexpr uint32_t kNoValue = ~uint32_t(0);
 
 struct WireReader {
@@ -329,6 +364,7 @@ struct WireField {
 
 struct WireType {
     uint8_t kind = 0;
+    uint8_t call_conv = 0;
     std::string name;
     int64_t size = 0;
     int64_t align = 1;
@@ -348,6 +384,7 @@ enum CabiCallConv : uint8_t {
     CallConvAsync = 2,
     CallConvInternal = 3,
     CallConvIntrinsic = 4,
+    CallConvStdcall = 5,
 };
 
 enum CabiPassKind : uint8_t {
@@ -391,6 +428,10 @@ struct WireDecl {
     bool has_closure_env = false;
     bool available_externally = false;
     bool no_inline = false;
+    bool no_normal_safepoint = false;
+    bool is_coro = false;
+    bool is_coro_resume = false;
+    bool is_coro_cold = false;
     std::string target_features;
     std::string wasm_import_module;
     std::string wasm_import_name;
@@ -486,11 +527,14 @@ struct UnitLowering {
     llvm::StructType* stringStructTy();
     llvm::StructType* sliceStructTy();
     llvm::StructType* ifaceStructTy();
-    llvm::FunctionType* signatureToLLVMFuncType(uint32_t sigTid, bool withLeadingPtr, llvm::Type** outSRetTy = nullptr);
+    llvm::FunctionType* signatureToLLVMFuncType(
+        uint32_t sigTid, bool withLeadingPtr, llvm::Type** outSRetTy = nullptr,
+        std::vector<llvm::Type*>* outIndirectParamTys = nullptr);
     bool isUnsignedType(uint32_t tid) const;
     llvm::Type* toLLVMType(uint32_t tid);
     llvm::Function* getOrDeclareRuntime(const std::string& sym);
     llvm::GlobalVariable* getPreemptFlag();
+    llvm::GlobalVariable* getGcStwFlag();
     llvm::GlobalVariable* getOrDeclareTlsMState();
     llvm::GlobalVariable* getOrDeclareWBEnabled();
     llvm::Value* coerceValue(llvm::IRBuilder<>& builder, llvm::Value* v, llvm::Type* dstTy, bool isUnsigned);
@@ -544,14 +588,75 @@ void emit_module_epilogue(llgo2_session* sess,
                           const std::vector<GlobalRootInfo>& gc_global_roots,
                           const std::string& entry_main,
                           bool entry_main_is_coro,
+                          uint8_t rt_init_flags,
+                          bool has_pgo_gen,
                           const std::vector<std::string>& init_syms);
 
 // Shared utility helpers for MIR-to-LLVM emission modules.
 static constexpr uint64_t kGoSRetThresholdBytes = 128;
+static constexpr uint64_t kGoIndirectParamThresholdBytes = 256;
+
+inline void count_sysv_amd64_ret_regs(const llvm::DataLayout& dl, llvm::Type* ty,
+                                      uint32_t& iregs, uint32_t& fregs, bool& force_sret) {
+    if (!ty || ty->isVoidTy() || force_sret) return;
+    if (ty->isSized() && dl.getTypeAllocSize(ty) == 0) return;
+    if (ty->isFloatingPointTy()) {
+        if (ty->isFloatTy() || ty->isDoubleTy()) {
+            fregs++;
+        } else {
+            force_sret = true;
+        }
+        return;
+    }
+    if (ty->isPointerTy()) {
+        iregs++;
+        return;
+    }
+    if (ty->isIntegerTy()) {
+        uint32_t bits = ty->getIntegerBitWidth();
+        if (bits == 0) return;
+        uint32_t words = (bits + 63u) / 64u;
+        if (words > 2u) { force_sret = true; return; }
+        iregs += words;
+        return;
+    }
+    if (auto* st = llvm::dyn_cast<llvm::StructType>(ty)) {
+        for (unsigned i = 0; i < st->getNumElements(); i++) {
+            count_sysv_amd64_ret_regs(dl, st->getElementType(i), iregs, fregs, force_sret);
+            if (force_sret) return;
+        }
+        return;
+    }
+    if (auto* at = llvm::dyn_cast<llvm::ArrayType>(ty)) {
+        uint64_t n = at->getNumElements();
+        if (n == 0) return;
+        if (n == 1) {
+            count_sysv_amd64_ret_regs(dl, at->getElementType(), iregs, fregs, force_sret);
+            return;
+        }
+        force_sret = true;
+        return;
+    }
+    force_sret = true;
+}
 
 inline bool go_type_uses_sret(const llvm::Module& mod, llvm::Type* ty) {
+    if (ty == nullptr || !ty->isAggregateType() || !ty->isSized()) return false;
+    const llvm::DataLayout& dl = mod.getDataLayout();
+    if (dl.getTypeAllocSize(ty) > kGoSRetThresholdBytes) return true;
+    llvm::Triple triple(mod.getTargetTriple());
+    if (triple.getArch() == llvm::Triple::x86_64 && !triple.isOSWindows()) {
+        uint32_t iregs = 0, fregs = 0;
+        bool force_sret = false;
+        count_sysv_amd64_ret_regs(dl, ty, iregs, fregs, force_sret);
+        if (force_sret || iregs > 3u || fregs > 2u) return true;
+    }
+    return false;
+}
+
+inline bool go_type_uses_indirect_param(const llvm::Module& mod, llvm::Type* ty) {
     return ty != nullptr && ty->isAggregateType() && ty->isSized() &&
-           mod.getDataLayout().getTypeAllocSize(ty) > kGoSRetThresholdBytes;
+           mod.getDataLayout().getTypeAllocSize(ty) > kGoIndirectParamThresholdBytes;
 }
 
 llvm::Type* cabi_coerce_type(llvm::LLVMContext& ctx, const std::vector<uint8_t>& regs);
@@ -579,8 +684,11 @@ struct FuncEmitCtx {
     std::unordered_map<std::string, llvm::Constant*>& cstrDedupCache;
     llvm::BasicBlock* eh_lpad_bb;
     bool coro_has_defer;
+    bool is_coro_fn;
     bool is_resume_fn;
     bool is_defer_fwd_wrapper;
+    bool is_coro_entry_wrapper = false;
+    bool is_tail_wrapper = false;
     bool use_dwarf_eh = false;
     llvm::AllocaInst* panic_frame_alloca = nullptr;
     llvm::AllocaInst* eh_catch_slot = nullptr;
@@ -591,6 +699,8 @@ struct FuncEmitCtx {
     llvm::BasicBlock* eh_body_bb = nullptr;
     llvm::BasicBlock* eh_unwind_bb = nullptr;
     llvm::AllocaInst* preempt_counter_alloca = nullptr;
+    llvm::Value* cached_tls_ptr = nullptr;
+    llvm::BasicBlock* cached_tls_bb = nullptr;
 
     uint32_t arg_of(const WireValue& wv, uint16_t idx) const {
         return wf.args[wv.arg_off + idx];
@@ -599,6 +709,7 @@ struct FuncEmitCtx {
         llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
         return eb.CreateAlloca(ty);
     }
+    llvm::Value* getTlsPtr();
     llvm::Constant* getOrMakeCStrGV(const std::string& s, const char* pfx);
     void emitEnterC(uint32_t cflags);
     void emitExitC(uint32_t cflags);
@@ -611,6 +722,9 @@ void emit_cmp_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv);
 void emit_convert_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty);
 bool emit_intrinsic_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty, char** err_out);
 bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty, char** err_out);
+void emit_ensure_py_init(FuncEmitCtx& fctx);
+bool is_direct_iface_type(const UnitLowering& ul, uint32_t tid, int depth = 0);
+llvm::Value* marshal_go_call_arg(FuncEmitCtx& fctx, uint32_t aid, llvm::Type* expectedParamTy, llvm::Type* indirectOrigTy = nullptr);
 bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty);
 void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vector<llvm::BasicBlock*>& entryBBs,
                     bool has_defer_push, bool has_dyn_defer);
@@ -619,6 +733,9 @@ void emit_coro_sjlj_entry(FuncEmitCtx& fctx, const std::vector<llvm::BasicBlock*
 void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_bb,
                                llvm::BasicBlock* eh_body_bb = nullptr,
                                llvm::BasicBlock* eh_unwind_bb = nullptr);
+void finalize_sjlj_volatile_allocas(llvm::Function* llfn,
+                                    llvm::AllocaInst* panic_frame_alloca,
+                                    llvm::BasicBlock* eh_unwind_bb = nullptr);
 
 // Hybrid Yuasa+Dijkstra write-barrier helpers (native GoGC targets only; no-op on Wasm/Embedded).
 void emit_wb_ptr_before(FuncEmitCtx& fctx, llvm::Value* slotPtr, llvm::Value* newVal);
@@ -630,6 +747,24 @@ void run_cold_branch_hinting(llvm::Module& mod);
 void run_post_inline_heap_to_stack(llvm::Module& mod);
 void run_inline_tlab_alloc(llvm::Module& mod, bool aggressive = false);
 void run_interpreter_switch_threading(llvm::Module& mod);
+void run_late_lower_gc_frame(llvm::Module& mod);
+
+// Returns the tagged `&__llgo2_tls` argument of a `$coro` function.
+// After LLVM optimization (e.g. ThinLTO / DeadArgumentElimination), set
+// requireLiveUse=true so an argument whose uses were eliminated (and thus may
+// have been replaced with `poison` at call sites) is never revived.
+inline llvm::Argument* findCoroTlsArg(llvm::Function& F, bool requireLiveUse) {
+    if (!F.hasFnAttribute("llgo2-coro")) return nullptr;
+    for (unsigned i = 0, e = F.arg_size(); i < e; ++i) {
+        if (F.hasParamAttribute(i, "llgo2-tls")) {
+            llvm::Argument* arg = F.getArg(i);
+            if (!arg->getType()->isPointerTy()) return nullptr;
+            if (requireLiveUse && arg->use_empty()) return nullptr;
+            return arg;
+        }
+    }
+    return nullptr;
+}
 
 } // namespace llgo2
 

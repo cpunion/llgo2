@@ -6,21 +6,6 @@ import "unsafe"
 
 // Real GOROOT syscall, time, os, internal/poll, and internal/syscall/unix hooks.
 
-//go:linkname syscallSyscalln syscall.syscalln
-func syscallSyscalln(fn uintptr, args ...uintptr) (r1, r2, err uintptr) {
-	var p *uintptr
-	if len(args) > 0 {
-		p = &args[0]
-	}
-	err = rtDarwinSyscallN(fn, p, int64(len(args)), &r1, &r2)
-	return r1, r2, err
-}
-
-//go:linkname syscallRawsyscalln syscall.rawsyscalln
-func syscallRawsyscalln(fn uintptr, args ...uintptr) (r1, r2, err uintptr) {
-	return syscallSyscalln(fn, args...)
-}
-
 //go:linkname syscallRuntimeEnvs syscall.runtime_envs
 func syscallRuntimeEnvs() []string {
 	n := rtEnvCount()
@@ -113,6 +98,15 @@ func timeSleep(ns int64) {
 		rtSynctestSleep(b, ns)
 		return
 	}
+	if ns <= 0 {
+		Gosched()
+		return
+	}
+	if coro := rtSleepParkBegin(); coro != nil {
+		armSleepTimer(ns, coro)
+		rtSleepParkCommit(coro)
+		return
+	}
 	rtSleepNs(ns)
 }
 
@@ -147,6 +141,43 @@ func unixGostring(p *byte) string {
 		return ""
 	}
 	return unsafe.String(p, int(rtCStrLen(p)))
+}
+
+//go:linkname runtimeEntersyscall runtime.entersyscall
+func runtimeEntersyscall() { rtEnterSyscall() }
+
+//go:linkname runtimeExitsyscall runtime.exitsyscall
+func runtimeExitsyscall() { rtExitSyscall() }
+
+// Referenced by syscall/asm_linux_amd64.s (when 0, falls back to SYS_gettimeofday).
+var vdsoGettimeofdaySym uintptr
+
+//go:linkname runtimeVgetrandom runtime.vgetrandom
+func runtimeVgetrandom(p []byte, flags uint32) (ret int, supported bool) {
+	return 0, false
+}
+
+//go:linkname syscallRawVforkSyscall syscall.rawVforkSyscall
+func syscallRawVforkSyscall(trap, a1, a2, a3 uintptr) (r1 uintptr, err uintptr) {
+	r1 = rtLinuxRawVforkSyscall(trap, a1, a2, a3, &err)
+	return r1, err
+}
+
+//go:linkname syscallDoAllThreadsSyscall syscall.runtime_doAllThreadsSyscall
+func syscallDoAllThreadsSyscall(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2, err uintptr) {
+	r1 = rtLinuxSyscall6(trap, a1, a2, a3, a4, a5, a6, &err)
+	return r1, 0, err
+}
+
+//go:linkname syscallCgocaller syscall.cgocaller
+func syscallCgocaller(fn unsafe.Pointer, args ...uintptr) uintptr {
+	var p *uintptr
+	if len(args) > 0 {
+		p = &args[0]
+	}
+	var r1, r2 uintptr
+	rtDarwinSyscallN(uintptr(fn), p, int64(len(args)), &r1, &r2)
+	return r1
 }
 
 //go:linkname pollSemacquire internal/poll.runtime_Semacquire

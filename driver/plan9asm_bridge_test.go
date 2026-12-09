@@ -1,0 +1,128 @@
+package driver
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/cpunion/p9ir"
+	"github.com/xgo-dev/llgo2/target"
+)
+
+func TestMatchReflectxIcallRegabiAndEmitIR(t *testing.T) {
+	const src = `
+#define MAKE_FUNC_FN(NAME,INDEX) \
+TEXT NAME(SB),(NOSPLIT|WRAPPER),$432 \
+	NO_LOCAL_POINTERS \
+	ADD	$48, RSP, R20 \
+	CALL	·spillArgs(SB) \
+	MOVD	$argframe+0(FP), R3 \
+	MOVD	$INDEX, R3 \
+	CALL	·i_x(SB) \
+	CALL	·unspillArgs(SB) \
+	RET
+
+TEXT ·spillArgs(SB),NOSPLIT,$0-0
+	RET
+
+TEXT ·unspillArgs(SB),NOSPLIT,$0-0
+	RET
+
+MAKE_FUNC_FN(·f0,0)
+MAKE_FUNC_FN(·f1,1)
+`
+	file, err := p9ir.Parse(p9ir.ArchARM64, src)
+	if err != nil {
+		t.Fatalf("p9ir.Parse failed: %v", err)
+	}
+	pkgPath := "github.com/goplus/reflectx/internal/icall512"
+	resolve := llgo2ResolveSym(pkgPath, nil)
+	indices, ok := matchReflectxIcallRegabiFile(file, resolve, pkgPath)
+	if !ok {
+		t.Fatalf("expected matchReflectxIcallRegabiFile to match")
+	}
+	if len(indices) != 2 || indices[0] != 0 || indices[1] != 1 {
+		t.Fatalf("indices = %v, want [0 1]", indices)
+	}
+
+	darwinArm64, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	irArm64 := emitReflectxIcallIR(darwinArm64, pkgPath, indices)
+	for _, want := range []string{
+		`define void @"github.com/goplus/reflectx/internal/icall512.spillArgs"()`,
+		`declare void @"github.com/goplus/reflectx/internal/icall512.i_x"(ptr, ptr, ptr, ptr, i64)`,
+		`.globl \22_github.com/goplus/reflectx/internal/icall512.f0\22`,
+		`.globl \22_github.com/goplus/reflectx/internal/icall512.f1\22`,
+		`movz x17, #1`,
+		`bl \22_github.com/goplus/reflectx/internal/icall512.i_x\22`,
+	} {
+		if !strings.Contains(irArm64, want) {
+			t.Fatalf("arm64 IR missing %q", want)
+		}
+	}
+
+	linuxAmd64, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve amd64: %v", err)
+	}
+	irAmd64 := emitReflectxIcallIR(linuxAmd64, pkgPath, indices)
+	if !strings.Contains(irAmd64, `.globl \22github.com/goplus/reflectx/internal/icall512.f0\22`) {
+		t.Fatalf("amd64 IR missing ELF symbol")
+	}
+	if !strings.Contains(irAmd64, `callq \22github.com/goplus/reflectx/internal/icall512.i_x\22`) {
+		t.Fatalf("amd64 IR missing callq i_x")
+	}
+}
+
+func TestFixP9IRVperm2i128(t *testing.T) {
+	// 1. Direct pattern test
+	in := strings.Join([]string{
+		`  %t1 = bitcast <32 x i8> %y0 to <4 x i64>`,
+		`  %t2 = bitcast <32 x i8> %y1 to <4 x i64>`,
+		`  %t3 = shufflevector <4 x i64> %t1, <4 x i64> %t2, <4 x i32> <i32 3, i32 7, i32 0, i32 4>`,
+	}, "\n")
+	got := fixP9IRVperm2i128(in)
+	want := `<4 x i32> <i32 6, i32 7, i32 0, i32 1>`
+	if !strings.Contains(got, want) {
+		t.Fatalf("fixP9IRVperm2i128 direct mismatch:\ngot:\n%s\nwant substring: %s", got, want)
+	}
+
+	// 2. End-to-end p9ir.Parse + p9ir.Translate + fixP9IRVperm2i128 for sha512 VPERM2F128 forms
+	const asmSrc = `
+TEXT ·vpermTest(SB),$0-0
+	VPERM2F128 $0x03, Y6, Y7, Y0
+	VPERM2F128 $0x00, Y0, Y0, Y4
+	VPERM2F128 $0x11, Y7, Y7, Y2
+	RET
+`
+	file, err := p9ir.Parse(p9ir.ArchAMD64, asmSrc)
+	if err != nil {
+		t.Fatalf("p9ir.Parse: %v", err)
+	}
+	linuxAmd64, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	ir, err := p9ir.Translate(file, p9ir.Options{
+		TargetTriple: linuxAmd64.Triple,
+		Goarch:       "amd64",
+		ResolveSym:   llgo2ResolveSym("pkg", nil),
+		Sigs: map[string]p9ir.FuncSig{
+			"pkg.vpermTest": {Name: "pkg.vpermTest", Ret: p9ir.Void},
+		},
+	})
+	if err != nil {
+		t.Fatalf("p9ir.Translate: %v", err)
+	}
+	fixed := fixP9IRVperm2i128(ir)
+	for _, mask := range []string{
+		`<4 x i32> <i32 6, i32 7, i32 0, i32 1>`,
+		`<4 x i32> <i32 0, i32 1, i32 0, i32 1>`,
+		`<4 x i32> <i32 2, i32 3, i32 2, i32 3>`,
+	} {
+		if !strings.Contains(fixed, mask) {
+			t.Fatalf("fixed IR missing mask %s:\n%s", mask, fixed)
+		}
+	}
+}

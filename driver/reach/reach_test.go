@@ -219,3 +219,165 @@ func main() { _ = sub.GetShared() }
 		t.Fatalf("expected heavy to stay pruned when only sub.Shared is read")
 	}
 }
+
+func TestRuntimeInitFeaturePruning(t *testing.T) {
+	// 1. Pure println("hello"): needs none of alloc/concurrency/args/panic.
+	rHello, _ := buildTestHIR(t, "hello", `package main
+func main() { println("hello") }
+`, memImp{}, map[string]*hir.Package{})
+	repHello := Analyze("hello", map[string]*hir.Reader{"hello": rHello}, nil)
+	if repHello.UsesAlloc || repHello.UsesConcurrency || repHello.UsesArgs || repHello.UsesPanic {
+		t.Fatalf("minimal hello should not require runtime init features, got alloc=%v conc=%v args=%v panic=%v",
+			repHello.UsesAlloc, repHello.UsesConcurrency, repHello.UsesArgs, repHello.UsesPanic)
+	}
+
+	// 2. Heap allocation only: needs alloc, not concurrency.
+	rAlloc, _ := buildTestHIR(t, "allocapp", `package main
+func main() {
+	s := make([]int, 8)
+	s[0] = 42
+	println(s[0])
+}
+`, memImp{}, map[string]*hir.Package{})
+	repAlloc := Analyze("allocapp", map[string]*hir.Reader{"allocapp": rAlloc}, nil)
+	if !repAlloc.UsesAlloc {
+		t.Fatalf("expected allocapp to set UsesAlloc")
+	}
+	if repAlloc.UsesConcurrency {
+		t.Fatalf("expected allocapp not to set UsesConcurrency")
+	}
+
+	// 3. Goroutine / channel: sets UsesConcurrency.
+	rConc, _ := buildTestHIR(t, "concapp", `package main
+func main() {
+	ch := make(chan int, 1)
+	go func() { ch <- 1 }()
+	println(<-ch)
+}
+`, memImp{}, map[string]*hir.Package{})
+	repConc := Analyze("concapp", map[string]*hir.Reader{"concapp": rConc}, nil)
+	if !repConc.UsesConcurrency {
+		t.Fatalf("expected concapp to set UsesConcurrency")
+	}
+
+	// 4. Explicit panic: sets UsesPanic.
+	rPanic, _ := buildTestHIR(t, "panicapp", `package main
+func main() { panic("boom") }
+`, memImp{}, map[string]*hir.Package{})
+	repPanic := Analyze("panicapp", map[string]*hir.Reader{"panicapp": rPanic}, nil)
+	if !repPanic.UsesPanic {
+		t.Fatalf("expected panicapp to set UsesPanic")
+	}
+}
+
+func TestReachAsmPkgDeferredRegistrarNoCascade(t *testing.T) {
+	imp := memImp{}
+	depHIRs := map[string]*hir.Package{}
+
+	rImpl, pImpl := buildTestHIR(t, "crypto/internal/impl", `package impl
+var allImplementations []string
+func Register(pkg, name string, avail *bool) { allImplementations = append(allImplementations, pkg+":"+name) }
+func List() []string { return allImplementations }
+`, imp, depHIRs)
+	imp["crypto/internal/impl"] = pImpl
+	depHIRs["crypto/internal/impl"] = rImpl.Pkg
+
+	rUsed, pUsed := buildTestHIR(t, "usedasm", `package usedasm
+import "crypto/internal/impl"
+var useFast = true
+func init() { impl.Register("used", "fast", &useFast) }
+func Hash(x int) int { if useFast { return x + 1 }; return x }
+`, imp, depHIRs)
+	imp["usedasm"] = pUsed
+	depHIRs["usedasm"] = rUsed.Pkg
+
+	rDead, pDead := buildTestHIR(t, "deadasm", `package deadasm
+import "crypto/internal/impl"
+var useAVX = true
+func init() { impl.Register("dead", "avx", &useAVX) }
+func Heavy() int { return 999 }
+`, imp, depHIRs)
+	imp["deadasm"] = pDead
+	depHIRs["deadasm"] = rDead.Pkg
+
+	rApp, _ := buildTestHIR(t, "app", `package main
+import (
+	"usedasm"
+	_ "deadasm"
+)
+func main() { println(usedasm.Hash(41)) }
+`, imp, depHIRs)
+
+	asmRefs := map[string][]string{
+		"usedasm": nil,
+		"deadasm": nil,
+	}
+	rep := Analyze("app", map[string]*hir.Reader{
+		"crypto/internal/impl": rImpl,
+		"usedasm":              rUsed,
+		"deadasm":              rDead,
+		"app":                  rApp,
+	}, asmRefs)
+
+	if !rep.ReachablePkgs["usedasm"] {
+		t.Fatalf("expected usedasm to be reachable")
+	}
+	if rep.ReachablePkgs["deadasm"] {
+		t.Fatalf("expected unused deadasm NOT to cascade-wake when usedasm is reached")
+	}
+}
+
+func TestEnqueueInitWithoutLiveStmtDoesNotMarkInitReachable(t *testing.T) {
+	imp := memImp{}
+	depHIRs := map[string]*hir.Package{}
+
+	rCrypto, pCrypto := buildTestHIR(t, "crypto", `package crypto
+var hashes []func()
+func RegisterHash(h uint, f func()) { hashes = append(hashes, f) }
+func Checksum(x int) int { return x + 1 }
+`, imp, depHIRs)
+	imp["crypto"] = pCrypto
+	depHIRs["crypto"] = rCrypto.Pkg
+
+	rHash, pHash := buildTestHIR(t, "crypto/md5", `package md5
+import "crypto"
+func init() { crypto.RegisterHash(1, New) }
+func New() {}
+func Sum(x int) int { return x + 2 }
+`, imp, depHIRs)
+	imp["crypto/md5"] = pHash
+	depHIRs["crypto/md5"] = rHash.Pkg
+
+	rApp, _ := buildTestHIR(t, "app", `package main
+import (
+	"crypto"
+	"crypto/md5"
+)
+func main() { println(crypto.Checksum(md5.Sum(40))) }
+`, imp, depHIRs)
+
+	rep := Analyze("app", map[string]*hir.Reader{
+		"crypto":     rCrypto,
+		"crypto/md5": rHash,
+		"app":        rApp,
+	}, nil)
+
+	if rep.ReachableInits["crypto/md5"] {
+		t.Fatalf("expected crypto/md5 init to remain pruned when 0 init statements are live")
+	}
+	var initFID hir.FuncID
+	foundInit := false
+	for _, fn := range rHash.Pkg.Funcs {
+		if rHash.Pkg.Str(fn.Name) == "init" {
+			initFID = fn.ID
+			foundInit = true
+			break
+		}
+	}
+	if !foundInit {
+		t.Fatalf("expected crypto/md5 to contain an init function")
+	}
+	if rep.ReachableFuncs["crypto/md5"][initFID] {
+		t.Fatalf("expected crypto/md5.init (fid=%d) NOT to be marked in ReachableFuncs when 0 init statements are live", initFID)
+	}
+}

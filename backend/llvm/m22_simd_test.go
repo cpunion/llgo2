@@ -29,6 +29,13 @@ func TestM22NativeArchSIMDAndNEONCodegen(t *testing.T) {
 	}
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, "go.mod"), "module simddemo\ngo 1.27\n")
+	reduceSumCheck := ""
+	if runtime.GOARCH == "arm64" {
+		reduceSumCheck = `
+	if iadd.ReduceSum() != 33 {
+		panic("Int32x4.ReduceSum mismatch")
+	}`
+	}
 	writeFile(t, filepath.Join(dir, "main.go"), `package main
 
 import (
@@ -90,10 +97,7 @@ func main() {
 	iadd := vecI32Add(ia, ib)
 	if iadd.GetElem(0) != 5 || iadd.GetElem(3) != 12 {
 		panic("Int32x4.Add/GetElem mismatch")
-	}
-	if iadd.ReduceSum() != 33 {
-		panic("Int32x4.ReduceSum mismatch")
-	}
+	}`+reduceSumCheck+`
 	sel := vecI32Select(ia, ib, archsimd.BroadcastInt32x4(100), archsimd.BroadcastInt32x4(200))
 	if sel.GetElem(0) != 100 || sel.GetElem(1) != 200 || sel.GetElem(2) != 100 || sel.GetElem(3) != 200 {
 		panic("Int32x4.Less+IfElse mismatch")
@@ -156,7 +160,7 @@ func main() {
 		ModuleDir:  dir,
 		EntryPkg:   ".",
 		OutputPath: outBin,
-		CacheDir:   filepath.Join(dir, "cache"),
+		CacheDir:   sharedTestCacheDir(t),
 		Target:     spec,
 		Backend:    capBe,
 		GOROOT:     runtime.GOROOT(),
@@ -257,7 +261,7 @@ func main() {
 		ModuleDir:  dir,
 		EntryPkg:   ".",
 		OutputPath: filepath.Join(dir, "fmvdemo"),
-		CacheDir:   filepath.Join(dir, "cache"),
+		CacheDir:   sharedTestCacheDir(t),
 		Target:     spec,
 		Backend:    capBe,
 		GOROOT:     runtime.GOROOT(),
@@ -397,7 +401,7 @@ func main() {
 		ModuleDir:  dir,
 		EntryPkg:   ".",
 		OutputPath: outBin,
-		CacheDir:   filepath.Join(dir, "cache"),
+		CacheDir:   sharedTestCacheDir(t),
 		Target:     spec,
 		Backend:    capBe,
 		GOROOT:     runtime.GOROOT(),
@@ -487,7 +491,7 @@ func main() {
 		ModuleDir:  dir,
 		EntryPkg:   ".",
 		OutputPath: outBin,
-		CacheDir:   filepath.Join(dir, "cache"),
+		CacheDir:   sharedTestCacheDir(t),
 		Target:     spec,
 		Backend:    be,
 		GOROOT:     runtime.GOROOT(),

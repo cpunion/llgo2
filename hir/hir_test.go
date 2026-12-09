@@ -92,3 +92,62 @@ func Add(a, b int) int {
 		t.Fatalf("expected strictly 1 decoded body after lazy decode, got %d", len(reader.Pkg.Bodies))
 	}
 }
+
+func TestStaticGlobalInitRelocsRoundTrip(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := `package demo
+
+type Config struct {
+	Name  string
+	Tags  []string
+	Pair  [2]string
+	Child *Config
+	Extra any
+}
+
+var StaticCfg = Config{
+	Name:  "alpha",
+	Tags:  []string{"one", "two"},
+	Pair:  [2]string{"left", "right"},
+	Child: &Config{Name: "nested"},
+	Extra: nil,
+}
+`
+	cp, err := frontend.ParseAndCheck(frontend.Config{
+		PkgPath:   "example.com/staticglob",
+		GoVersion: "go1.26",
+		Target:    spec,
+	}, []frontend.SourceFile{{Name: "glob.go", Src: src}})
+	if err != nil {
+		t.Fatalf("ParseAndCheck failed: %v", err)
+	}
+	pkg := Build(cp)
+	if pkg.HasInit {
+		t.Fatalf("expected pure static globals without runtime init(), got HasInit=true")
+	}
+	blob, err := Encode(pkg)
+	if err != nil {
+		t.Fatalf("Encode failed: %v", err)
+	}
+	reader, err := Open(blob)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	var cfgGlob *GlobalDesc
+	for i := range reader.Pkg.Globals {
+		if reader.Pkg.Str(reader.Pkg.Globals[i].Name) == "StaticCfg" {
+			cfgGlob = &reader.Pkg.Globals[i]
+			break
+		}
+	}
+	if cfgGlob == nil {
+		t.Fatal("missing StaticCfg global")
+	}
+	if len(cfgGlob.InitBytes) == 0 || len(cfgGlob.InitRelocs) != 5 {
+		t.Fatalf("expected non-empty InitBytes and 5 InitRelocs on StaticCfg, got bytes=%d relocs=%d",
+			len(cfgGlob.InitBytes), len(cfgGlob.InitRelocs))
+	}
+}

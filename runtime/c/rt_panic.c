@@ -12,12 +12,11 @@ static bool llgo2_is_c_bottom_frame_name(const char* s) {
     if (!s || !s[0]) return false;
     if (strcmp(s, "__llgo2_coro_call_resume") == 0 || strcmp(s, "___llgo2_coro_call_resume") == 0) return true;
     if (s[0] == '_') s++;
-    return strcmp(s, "worker_exec_coro") == 0 ||
-           strcmp(s, "bg_worker_entry") == 0 ||
-           strcmp(s, "sched_worker_loop") == 0 ||
-           strcmp(s, "sched_pthread_entry") == 0 ||
-           strcmp(s, "llgo2_g_start_trampoline") == 0 ||
-           strcmp(s, "llgo2_m_schedule_loop") == 0 ||
+    return strcmp(s, "llgo2_m_schedule_loop") == 0 ||
+           strcmp(s, "llgo2_run_coro_chain") == 0 ||
+           strcmp(s, "llgo2_sjlj_run_coro_step") == 0 ||
+           strcmp(s, "llgo2_win_thread_tramp") == 0 ||
+           strcmp(s, "gmp_worker_entry") == 0 ||
            strcmp(s, "pthread_start") == 0 ||
            strcmp(s, "_pthread_start") == 0 ||
            strcmp(s, "thread_start") == 0 ||
@@ -48,8 +47,10 @@ static void llgo2_clean_sym_copy(const char* src, char* dst, size_t cap) {
         return;
     }
     size_t n = strlen(src);
-    if (n > 6 && strcmp(src + n - 6, "$thunk") == 0) n -= 6;
+    if (n > 8 && strcmp(src + n - 8, "$rescoro") == 0) n -= 8;
+    else if (n > 6 && strcmp(src + n - 6, "$thunk") == 0) n -= 6;
     else if (n > 7 && strcmp(src + n - 7, "$resume") == 0) n -= 7;
+    else if (n > 5 && strcmp(src + n - 5, "$coro") == 0) n -= 5;
     if (n >= cap) n = cap - 1;
     memcpy(dst, src, n);
     dst[n] = '\0';
@@ -96,46 +97,49 @@ static void llgo2_panic_print_value(void* vtable, void* data) {
         fprintf(stderr, "panic: %.*s\n", (int)s->len, s->data ? s->data : "");
         return;
     }
+    int64_t m_name_len = 0;
+    const char* m_name = llgo2_rtype_meta_name(meta, &m_name_len);
     // Check if type has Error()(string) method (e.g. runtime.errorAddressString / custom error)
-    if (meta && meta->methods && meta->num_methods > 0 && data) {
-        if (meta->name && meta->name_len == 26 && memcmp(meta->name, "runtime.errorAddressString", 26) == 0) {
+    llgo2_ensure_rtti_materialized();
+    if (meta && meta->methods && meta->num_methods != 0 && data) {
+        if (m_name && m_name_len == 26 && memcmp(m_name, "runtime.errorAddressString", 26) == 0) {
             llgo2_string* s = (llgo2_string*)data;
             fprintf(stderr, "panic: %.*s\n", (int)s->len, s->data ? s->data : "");
             return;
         }
     }
-    if (meta && meta->name && meta->name_len > 0) {
+    if (m_name && m_name_len > 0) {
         if (k == 2 && data) { // int
-            fprintf(stderr, "panic: %.*s(%lld)\n", (int)meta->name_len, meta->name, (long long)*(const int64_t*)data);
+            fprintf(stderr, "panic: %.*s(%lld)\n", (int)m_name_len, m_name, (long long)*(const int64_t*)data);
             return;
         }
         if (k == 3 && data) { // int8
-            fprintf(stderr, "panic: %.*s(%d)\n", (int)meta->name_len, meta->name, (int)*(const int8_t*)data);
+            fprintf(stderr, "panic: %.*s(%d)\n", (int)m_name_len, m_name, (int)*(const int8_t*)data);
             return;
         }
         if (k == 4 && data) { // int16
-            fprintf(stderr, "panic: %.*s(%d)\n", (int)meta->name_len, meta->name, (int)*(const int16_t*)data);
+            fprintf(stderr, "panic: %.*s(%d)\n", (int)m_name_len, m_name, (int)*(const int16_t*)data);
             return;
         }
         if (k == 5 && data) { // int32
-            fprintf(stderr, "panic: %.*s(%d)\n", (int)meta->name_len, meta->name, (int)*(const int32_t*)data);
+            fprintf(stderr, "panic: %.*s(%d)\n", (int)m_name_len, m_name, (int)*(const int32_t*)data);
             return;
         }
         if (k == 6 && data) { // int64
-            fprintf(stderr, "panic: %.*s(%lld)\n", (int)meta->name_len, meta->name, (long long)*(const int64_t*)data);
+            fprintf(stderr, "panic: %.*s(%lld)\n", (int)m_name_len, m_name, (long long)*(const int64_t*)data);
             return;
         }
         if (k == 9 && data) { // uint16
-            fprintf(stderr, "panic: %.*s(%u)\n", (int)meta->name_len, meta->name, (unsigned)*(const uint16_t*)data);
+            fprintf(stderr, "panic: %.*s(%u)\n", (int)m_name_len, m_name, (unsigned)*(const uint16_t*)data);
             return;
         }
-        fprintf(stderr, "panic: (%.*s)\n", (int)meta->name_len, meta->name);
+        fprintf(stderr, "panic: (%.*s)\n", (int)m_name_len, m_name);
         return;
     }
     fprintf(stderr, "panic: uncaught runtime panic\n");
 }
 
-static LLGO2_COLD_SIZE void llgo2_panic_abort_ex(void* vtable, void* data, const uintptr_t* snap_pcs, int64_t snap_len) {
+LLGO2_RT_DEF LLGO2_COLD_SIZE void llgo2_panic_abort_ex(void* vtable, void* data, const uintptr_t* snap_pcs, int64_t snap_len) {
     llgo2_panic_print_value(vtable, data);
     uint64_t gid = 1, cgid = 0;
     uintptr_t cpcs[3] = {0, 0, 0};
@@ -145,12 +149,18 @@ static LLGO2_COLD_SIZE void llgo2_panic_abort_ex(void* vtable, void* data, const
     const uintptr_t* pcs = snap_pcs;
     int64_t n = snap_len;
     if (!pcs || n <= 0) {
-#if (defined(__APPLE__) || defined(__linux__)) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
+#if (defined(__APPLE__) || defined(__linux__) || defined(_WIN32)) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
         uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
         uintptr_t shi = llgo2_current_stack_top();
         if (shi <= fp || (shi - fp) > (64u * 1024u * 1024u)) shi = 0;
         n = llgo2_walk_fp_pairs(fp, fp, shi, fallback_pcs, NULL, 256);
         pcs = fallback_pcs;
+        int64_t skip = 0;
+        while (skip < n && skip < 16 && llgo2_is_panic_helper_pc(pcs[skip])) {
+            skip++;
+        }
+        pcs += skip;
+        n -= skip;
 #else
         n = 0;
 #endif
@@ -207,7 +217,11 @@ static LLGO2_COLD_SIZE void llgo2_panic_abort_ex(void* vtable, void* data, const
         }
     }
     fflush(stderr);
+#ifdef _WIN32
+    TerminateProcess(GetCurrentProcess(), 2);
+#else
     _exit(2);
+#endif
 }
 
 LLGO2_RT_DEF void llgo2_panic_abort(void* vtable, void* data) {
@@ -219,7 +233,7 @@ LLGO2_RT_DEF llgo2_coro_defer_slot* g_coro_defers = NULL;
 LLGO2_RT_DEF size_t                 g_coro_defers_cap = 0;
 LLGO2_RT_DEF size_t                 g_coro_defers_len = 0;
 LLGO2_RT_DEF size_t                 g_coro_defers_used = 0;
-#if LLGO2_HAS_PTHREAD
+#if LLGO2_HAS_OS
 LLGO2_RT_DEF llgo2_fast_mutex       g_coro_defers_mu = { 0 };
 #endif
 
@@ -246,6 +260,20 @@ LLGO2_RT_DEF void coro_defers_grow_locked(void) {
     g_coro_defers_used = g_coro_defers_len;
 }
 
+void __llgo2_coro_defers_gc_mark(void* wl_ptr, void (*mark_fn)(void*, void*)) {
+    if (!g_coro_defers || g_coro_defers_cap == 0 || g_coro_defers_len == 0) return;
+    for (size_t i = 0; i < g_coro_defers_cap; i++) {
+        void* k = g_coro_defers[i].coro_frame;
+        if (k && k != (void*)(uintptr_t)1 && g_coro_defers[i].defers) {
+            for (int64_t j = 0; j < g_coro_defers[i].len; j++) {
+                if (g_coro_defers[i].defers[j].fv) {
+                    mark_fn(wl_ptr, g_coro_defers[i].defers[j].fv);
+                }
+            }
+        }
+    }
+}
+
 
 LLGO2_RT_DEF void panic_throw_cstr(const char* msg) {
     static const struct {
@@ -270,13 +298,116 @@ LLGO2_RT_DEF void panic_throw_cstr(const char* msg) {
         0x4C4C474F32525459ULL, 0, "string", 6, NULL, 0,
         16, 8, 0, 4, 8, 8, 24, NULL, NULL, 0, 0
     };
-    llgo2_string* s = (llgo2_string*)__llgo2_alloc_gc(sizeof(llgo2_string), 1, 0);
+    llgo2_string* s = (llgo2_string*)__llgo2_alloc_gc(sizeof(llgo2_string), (int64_t)sizeof(void*), 1ULL);
+    LLGO2_GC_ROOT1(s);
     size_t n = strlen(msg);
     char* copy = (char*)__llgo2_alloc_gc((int64_t)n + 1, 0, 0);
     memcpy(copy, msg, n + 1);
     s->data = copy;
     s->len = (int64_t)n;
-    __llgo2_panic_throw((void*)&str_rtype.size, s);
+    LLGO2_GC_UNROOT1();
+	__llgo2_panic_throw((void*)&str_rtype.size, s);
+}
+
+LLGO2_RT_DEF bool llgo2_is_panic_helper_pc(uintptr_t raw_pc) {
+    if (!raw_pc) return true;
+    // Every Go function (including the panicking call site) is in pclntab;
+    // C runtime panic/signal helpers (__llgo2_panic*, llgo2_sigsegv_*) are not.
+    if (__llgo2_pcln_contains_pc(raw_pc)) return false;
+    if (__llgo2_pcln_has_entries()) return true;
+    char nbuf[128];
+    uintptr_t ent = 0;
+    int64_t nl = __llgo2_dladdr_name(raw_pc - 1u, nbuf, (int64_t)sizeof(nbuf), &ent);
+    if (nl <= 0) return true;
+    const char* s = nbuf;
+    if (strncmp(s, "__llgo2_", 8) == 0 || strncmp(s, "___llgo2_", 9) == 0) return true;
+    if (strncmp(s, "llgo2_", 6) == 0 || strncmp(s, "_llgo2_", 7) == 0) return true;
+    if (strncmp(s, "panic_throw_", 12) == 0 || strncmp(s, "_panic_throw_", 13) == 0) return true;
+    if (strncmp(s, "sjlj_", 5) == 0 || strncmp(s, "_sjlj_", 6) == 0) return true;
+    // With -fvisibility=hidden, dladdr maps hidden C panic/signal helpers onto
+    // the nearest preceding exported Go symbol; trust pclntab when populated.
+    return __llgo2_pcln_has_entries();
+}
+
+LLGO2_RT_DEF bool llgo2_is_transparent_wrapper_pc(void* pc) {
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    if (!pc) return false;
+    char name[256];
+    uintptr_t ent = 0;
+    if (__llgo2_dladdr_name((uintptr_t)pc, name, (int64_t)sizeof(name), &ent) <= 0) return false;
+    // Normalize coroutine-lowered wrapper symbols (e.g. reflect.callReflect$coro/$resume)
+    // so transparent reflection/runtime wrappers remain transparent when coroutine-lowered.
+    size_t n = strlen(name);
+    if (n > 8 && strcmp(name + n - 8, "$rescoro") == 0) {
+        name[n - 8] = '\0';
+        n -= 8;
+    } else if (n > 7 && strcmp(name + n - 7, "$resume") == 0) {
+        name[n - 7] = '\0';
+        n -= 7;
+    } else if (n > 5 && strcmp(name + n - 5, "$coro") == 0) {
+        name[n - 5] = '\0';
+        n -= 5;
+    }
+    if (strstr(name, ".defer$") != NULL) return true;
+    if (strcmp(name, "llgo2_call_fv0") == 0 || strcmp(name, "_llgo2_call_fv0") == 0 ||
+        strcmp(name, "__llgo2_coro_call_resume") == 0 || strcmp(name, "___llgo2_coro_call_resume") == 0 ||
+        strcmp(name, "__llgo2_coro_call_resume2") == 0 || strcmp(name, "___llgo2_coro_call_resume2") == 0 ||
+        strcmp(name, "__llgo2_coro_run_sync") == 0 || strcmp(name, "___llgo2_coro_run_sync") == 0 ||
+        strcmp(name, "reflect.makeFuncStub") == 0 || strcmp(name, "reflect.methodValueCall") == 0 ||
+        strcmp(name, "__llgo2_dispatch_makefunc") == 0 || strcmp(name, "___llgo2_dispatch_makefunc") == 0 ||
+        strcmp(name, "reflect.llgo2CallReflectEntry") == 0 || strcmp(name, "reflect.llgo2CallMethodEntry") == 0 ||
+        strncmp(name, "reflect.llgo2CallReflectEntry.", 30) == 0 ||
+        strncmp(name, "reflect.llgo2CallMethodEntry.", 29) == 0 ||
+        strcmp(name, "reflect.llgo2DispatchAMD64SRet") == 0 ||
+        strcmp(name, "reflect.llgo2DispatchSRet") == 0 ||
+        strcmp(name, "reflect.callReflect") == 0 || strcmp(name, "reflect.callMethod") == 0 ||
+        strcmp(name, "reflect.Value.Call") == 0 || strcmp(name, "reflect.Value.CallSlice") == 0 ||
+        strcmp(name, "reflect.Value.call") == 0 || strcmp(name, "runtime.reflectcall") == 0 ||
+        strcmp(name, "__llgo2_reflectcall") == 0 || strcmp(name, "___llgo2_reflectcall") == 0 ||
+        strcmp(name, "__llgo2_reflectcall_arm64") == 0 || strcmp(name, "___llgo2_reflectcall_arm64") == 0 ||
+        strcmp(name, "__llgo2_reflectcall_amd64") == 0 || strcmp(name, "___llgo2_reflectcall_amd64") == 0) return true;
+    if (n >= 7 && strcmp(name + n - 7, "$gentry") == 0) return true;
+    if (n >= 6 && strcmp(name + n - 6, "$thunk") == 0) return true;
+    if (n >= 6 && strcmp(name + n - 6, "$bound") == 0) return true;
+    if (n >= 6 && strcmp(name + n - 6, "$iface") == 0) return true;
+    if (n >= 4 && strcmp(name + n - 4, "$tfn") == 0) return true;
+    return false;
+#else
+    (void)pc;
+    return false;
+#endif
+}
+
+LLGO2_RT_DEF bool llgo2_is_coro_sync_trampoline(void* child_ret_pc, void* parent_ret_pc) {
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    if (!child_ret_pc || !parent_ret_pc) return false;
+    char cname[256], pname[256];
+    uintptr_t cent = 0, pent = 0;
+    if (__llgo2_dladdr_name((uintptr_t)child_ret_pc, cname, (int64_t)sizeof(cname), &cent) <= 0) return false;
+    if (__llgo2_dladdr_name((uintptr_t)parent_ret_pc, pname, (int64_t)sizeof(pname), &pent) <= 0) return false;
+    size_t cn = strlen(cname);
+    size_t pn = strlen(pname);
+    // Synchronous coroutine call: `foo` calls `foo$resume` or `foo$coro` directly.
+    if (cn > 7 && strcmp(cname + cn - 7, "$resume") == 0 && pn == cn - 7 && memcmp(cname, pname, pn) == 0) {
+        return true;
+    }
+    if (cn > 5 && strcmp(cname + cn - 5, "$coro") == 0 && pn == cn - 5 && memcmp(cname, pname, pn) == 0) {
+        return true;
+    }
+    if (cn > 5 && strcmp(cname + cn - 5, "$coro") == 0 && pn > 7 && strcmp(pname + pn - 7, "$resume") == 0 &&
+        cn - 5 == pn - 7 && memcmp(cname, pname, cn - 5) == 0) {
+        return true;
+    }
+    if (cn > 8 && strcmp(cname + cn - 8, "$rescoro") == 0 && pn > 7 && strcmp(pname + pn - 7, "$resume") == 0 &&
+        cn - 8 == pn - 7 && memcmp(cname, pname, cn - 8) == 0) {
+        return true;
+    }
+    return false;
+#else
+    (void)child_ret_pc;
+    (void)parent_ret_pc;
+    return false;
+#endif
 }
 
 #if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
@@ -304,23 +435,10 @@ static void llgo2_eh_cleanup(_Unwind_Reason_Code reason, struct _Unwind_Exceptio
     llgo2_eh_free_ex((llgo2_eh_exception*)ue);
 }
 
-static bool llgo2_is_panic_helper_pc(uintptr_t raw_pc) {
-    if (!raw_pc) return true;
-    char nbuf[128];
-    uintptr_t ent = 0;
-    int64_t nl = __llgo2_dladdr_name(raw_pc - 1u, nbuf, (int64_t)sizeof(nbuf), &ent);
-    if (nl <= 0) return false;
-    const char* s = nbuf;
-    if (strncmp(s, "__llgo2_", 8) == 0 || strncmp(s, "___llgo2_", 9) == 0) return true;
-    if (strncmp(s, "llgo2_", 6) == 0 || strncmp(s, "_llgo2_", 7) == 0) return true;
-    if (strncmp(s, "panic_throw_", 12) == 0 || strncmp(s, "_panic_throw_", 13) == 0) return true;
-    return false;
-}
-
 __attribute__((noinline))
 static void llgo2_capture_panic_snap(llgo2_eh_exception* ex) {
     if (!ex) return;
-#if (defined(__APPLE__) || defined(__linux__)) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
+#if (defined(__APPLE__) || defined(__linux__) || defined(_WIN32)) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
     uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
     uintptr_t shi = llgo2_current_stack_top();
     if (shi <= fp || (shi - fp) > (64u * 1024u * 1024u)) shi = 0;
@@ -345,8 +463,19 @@ static void llgo2_capture_panic_snap(llgo2_eh_exception* ex) {
         }
     }
     int64_t skip = 0;
-    while (skip < n && skip < 16 && llgo2_is_panic_helper_pc(pcs[skip])) {
-        skip++;
+    if (ex->is_fault && __llgo2_sigpanic_trampoline_pc != 0) {
+        uintptr_t tramp = __llgo2_sigpanic_trampoline_pc;
+        for (int64_t i = 0; i < n && i < 12; i++) {
+            if (pcs[i] >= tramp && pcs[i] < tramp + 64u) {
+                skip = i + 1;
+                break;
+            }
+        }
+    }
+    if (skip == 0) {
+        while (skip < n && skip < 16 && llgo2_is_panic_helper_pc(pcs[skip])) {
+            skip++;
+        }
     }
     int64_t keep = n - skip;
     if (keep > 0) {
@@ -532,10 +661,7 @@ _Unwind_Reason_Code __llgo2_eh_personality(
     return _URC_CONTINUE_UNWIND;
 }
 
-extern void __llgo2_coro_unwind_sync_below(void* fp);
-
 void __llgo2_eh_enter_lpad(void* raw_slot, void* raw_ue, void* defer_fp) {
-    __llgo2_coro_unwind_sync_below(defer_fp);
     llgo2_eh_catch_slot* s = (llgo2_eh_catch_slot*)raw_slot;
     llgo2_eh_exception* ex = (llgo2_eh_exception*)raw_ue;
     if (!s) return;
@@ -543,6 +669,7 @@ void __llgo2_eh_enter_lpad(void* raw_slot, void* raw_ue, void* defer_fp) {
         s->prev = tls_eh_catch_top;
         tls_eh_catch_top = s;
         s->active = 1;
+        __llgo2_coro_nosuspend_enter();
     } else if (s->ex && s->ex != ex) {
         llgo2_eh_free_ex(s->ex);
     }
@@ -553,64 +680,12 @@ void __llgo2_eh_enter_lpad(void* raw_slot, void* raw_ue, void* defer_fp) {
     s->defer_fp = defer_fp;
 }
 
-static bool llgo2_is_transparent_wrapper_pc(void* pc) {
-#if defined(__APPLE__) || defined(__linux__)
-    if (!pc) return false;
-    Dl_info info;
-    if (!dladdr(pc, &info) || !info.dli_sname) return false;
-    const char* name = info.dli_sname;
-    if (strstr(name, ".defer$") != NULL) return true;
-    if (strcmp(name, "__llgo2_coro_call_resume") == 0 || strcmp(name, "___llgo2_coro_call_resume") == 0 ||
-        strcmp(name, "__llgo2_coro_run_sync") == 0 || strcmp(name, "___llgo2_coro_run_sync") == 0 ||
-        strcmp(name, "reflect.makeFuncStub") == 0 || strcmp(name, "reflect.methodValueCall") == 0 ||
-        strcmp(name, "__llgo2_dispatch_makefunc") == 0 || strcmp(name, "___llgo2_dispatch_makefunc") == 0 ||
-        strcmp(name, "reflect.llgo2CallReflectEntry") == 0 || strcmp(name, "reflect.llgo2CallMethodEntry") == 0 ||
-        strcmp(name, "reflect.callReflect") == 0 || strcmp(name, "reflect.callMethod") == 0 ||
-        strcmp(name, "reflect.Value.Call") == 0 || strcmp(name, "reflect.Value.CallSlice") == 0 ||
-        strcmp(name, "reflect.Value.call") == 0 || strcmp(name, "runtime.reflectcall") == 0 ||
-        strcmp(name, "__llgo2_reflectcall") == 0 || strcmp(name, "___llgo2_reflectcall") == 0 ||
-        strcmp(name, "__llgo2_reflectcall_arm64") == 0 || strcmp(name, "___llgo2_reflectcall_arm64") == 0 ||
-        strcmp(name, "__llgo2_reflectcall_amd64") == 0 || strcmp(name, "___llgo2_reflectcall_amd64") == 0) return true;
-    size_t n = strlen(name);
-    if (n >= 7 && strcmp(name + n - 7, "$gentry") == 0) return true;
-    if (n >= 6 && strcmp(name + n - 6, "$thunk") == 0) return true;
-    if (n >= 6 && strcmp(name + n - 6, "$bound") == 0) return true;
-    if (n >= 6 && strcmp(name + n - 6, "$iface") == 0) return true;
-    if (n >= 4 && strcmp(name + n - 4, "$tfn") == 0) return true;
-    return false;
-#else
-    (void)pc;
-    return false;
-#endif
-}
-
-static bool llgo2_is_coro_sync_trampoline(void* child_ret_pc, void* parent_ret_pc) {
-#if defined(__APPLE__) || defined(__linux__)
-    if (!child_ret_pc || !parent_ret_pc) return false;
-    Dl_info ci, pi;
-    if (!dladdr(child_ret_pc, &ci) || !ci.dli_sname) return false;
-    if (!dladdr(parent_ret_pc, &pi) || !pi.dli_sname) return false;
-    const char* cname = ci.dli_sname;
-    const char* pname = pi.dli_sname;
-    size_t cn = strlen(cname);
-    size_t pn = strlen(pname);
-    // Synchronous coroutine call: `foo` calls `foo$resume` directly.
-    if (cn > 7 && strcmp(cname + cn - 7, "$resume") == 0 && pn == cn - 7 && memcmp(cname, pname, pn) == 0) {
-        return true;
-    }
-    return false;
-#else
-    (void)child_ret_pc;
-    (void)parent_ret_pc;
-    return false;
-#endif
-}
-
 static void llgo2_goexit_main_park(llgo2_eh_exception* ex) {
     llgo2_eh_free_ex(ex);
 #if LLGO2_HAS_PTHREAD
     // Go spec: calling runtime.Goexit on main/init goroutine lets other
     // goroutines keep running until one calls os.Exit or all finish (deadlock).
+    llgo2_m_enter_gc_idle(__llgo2_cur_m());
     while (atomic_load_explicit(&g_total_coros, memory_order_acquire) > 0 &&
            !atomic_load_explicit(&g_sched_done, memory_order_acquire)) {
         usleep(1000);
@@ -633,6 +708,7 @@ void __llgo2_eh_end_catch(void* raw_slot) {
         if (*cur == s) *cur = s->prev;
     }
     s->active = 0;
+    __llgo2_coro_nosuspend_exit();
     llgo2_eh_exception* ex = s->ex;
     s->ex = NULL;
     if (!ex) return;
@@ -684,6 +760,46 @@ void* __llgo2_eh_defer_pop(void* raw_list) {
         dl->cap = 0;
     }
     return fv;
+}
+
+typedef struct {
+    llgo2_defer_entry* defers; // offset 0 -> GC-traced (ptrdata=8, bitmap=1)
+    int64_t            len;
+    int64_t            cap;
+} llgo2_saved_dyn_defers;
+
+void* __llgo2_eh_dyn_defer_save(void* raw_list) {
+    llgo2_dyn_defer_list* dl = (llgo2_dyn_defer_list*)raw_list;
+    if (!dl || dl->len <= 0 || !dl->defers) return NULL;
+    llgo2_defer_entry* arr = dl->defers;
+    int64_t len = dl->len;
+    int64_t cap = dl->cap;
+    if (arr == dl->inline_defers) {
+        int64_t byte_sz = len * (int64_t)sizeof(llgo2_defer_entry);
+        arr = (llgo2_defer_entry*)__llgo2_alloc_gc(byte_sz, byte_sz, ~0ULL);
+        memcpy(arr, dl->inline_defers, (size_t)byte_sz);
+        cap = len;
+    }
+    LLGO2_GC_ROOT1(arr);
+    llgo2_saved_dyn_defers* sv = (llgo2_saved_dyn_defers*)__llgo2_alloc_gc(
+        (int64_t)sizeof(llgo2_saved_dyn_defers), (int64_t)sizeof(void*), 1ULL);
+    sv->defers = arr;
+    sv->len = len;
+    sv->cap = cap;
+    LLGO2_GC_UNROOT1();
+    dl->defers = NULL;
+    dl->len = 0;
+    dl->cap = 0;
+    return sv;
+}
+
+void __llgo2_eh_dyn_defer_restore(void* raw_list, void* saved) {
+    llgo2_dyn_defer_list* dl = (llgo2_dyn_defer_list*)raw_list;
+    llgo2_saved_dyn_defers* sv = (llgo2_saved_dyn_defers*)saved;
+    if (!dl || !sv || sv->len <= 0 || !sv->defers) return;
+    dl->defers = sv->defers;
+    dl->len = sv->len;
+    dl->cap = sv->cap;
 }
 
 void __llgo2_eh_coro_defer_push(void* coro_frame, void* fv) {
@@ -775,20 +891,6 @@ void* __llgo2_eh_coro_defer_pop(void* coro_frame) {
     return fv;
 }
 
-void __llgo2_coro_defers_gc_mark(void* wl_ptr, void (*mark_fn)(void*, void*)) {
-    if (!g_coro_defers || g_coro_defers_cap == 0 || g_coro_defers_len == 0) return;
-    for (size_t i = 0; i < g_coro_defers_cap; i++) {
-        void* k = g_coro_defers[i].coro_frame;
-        if (k && k != (void*)(uintptr_t)1 && g_coro_defers[i].defers) {
-            for (int64_t j = 0; j < g_coro_defers[i].len; j++) {
-                if (g_coro_defers[i].defers[j].fv) {
-                    mark_fn(wl_ptr, g_coro_defers[i].defers[j].fv);
-                }
-            }
-        }
-    }
-}
-
 void __llgo2_panic_throw(void* vtable, void* data) {
 #ifdef __APPLE__
     if (getenv("LLGO2_TRACE_PANIC")) {
@@ -835,6 +937,8 @@ void __llgo2_panic_finish(void* raw_frame) {
     __llgo2_eh_end_catch(raw_frame);
 }
 
+#endif // LLGO2_USE_DWARF_EH (unwind implementation; runtime error helpers below are shared)
+
 static llgo2_string llgo2_c_rterr_Error(void* data) {
     if (!data) {
         llgo2_string empty = {NULL, 0};
@@ -860,22 +964,24 @@ LLGO2_RT_DEF void panic_throw_c_runtime_error(const char* msg) {
         {16, 8, 0x52544552u, 4, 8, 8, 24, NULL, NULL, 0, 0},
     };
     llgo2_string* s = (llgo2_string*)__llgo2_alloc_gc(sizeof(llgo2_string), 8, 1);
+    LLGO2_GC_ROOT1(s);
     size_t n = msg ? strlen(msg) : 0;
     char* copy = (char*)__llgo2_alloc_gc((int64_t)n + 1, 0, 0);
     if (n > 0) memcpy(copy, msg, n);
     copy[n] = '\0';
     s->data = copy;
     s->len = (int64_t)n;
+    LLGO2_GC_UNROOT1();
     __llgo2_panic_throw((void*)&err_rtype.rt, s);
 }
 
 void __llgo2_panic_wrap(void) {
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
     void* ret = __builtin_return_address(0);
     if (ret) {
-        Dl_info info;
-        if (dladdr((const char*)ret - 1, &info) && info.dli_sname) {
-            const char* name = info.dli_sname;
+        char name[256];
+        uintptr_t ent = 0;
+        if (__llgo2_dladdr_name((uintptr_t)ret - 1u, name, (int64_t)sizeof(name), &ent) > 0) {
             size_t n = strlen(name);
             if (n > 6 && strcmp(name + n - 6, "$iface") == 0) {
                 size_t full_len = n - 6;
@@ -956,12 +1062,15 @@ void __llgo2_panic_fault(uintptr_t fault_addr) {
                  (unsigned long long)fault_addr);
     }
     llgo2_c_addr_err* ae = (llgo2_c_addr_err*)__llgo2_alloc_gc(sizeof(llgo2_c_addr_err), 8, 1);
+    LLGO2_GC_ROOT1(ae);
     size_t n = strlen(buf);
     char* copy = (char*)__llgo2_alloc_gc((int64_t)n + 1, 0, 0);
     memcpy(copy, buf, n + 1);
     ae->msg.data = copy;
     ae->msg.len = (int64_t)n;
     ae->addr = fault_addr;
+    LLGO2_GC_UNROOT1();
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
     llgo2_eh_exception* ex = (llgo2_eh_exception*)calloc(1, sizeof(llgo2_eh_exception));
     if (!ex) llgo2_panic_abort((void*)&addr_err_rtype.rt, ae);
     ex->ue.exception_class = LLGO2_EH_CLASS;
@@ -973,6 +1082,9 @@ void __llgo2_panic_fault(uintptr_t fault_addr) {
     llgo2_capture_panic_snap(ex);
     _Unwind_RaiseException(&ex->ue);
     llgo2_panic_abort_ex((void*)&addr_err_rtype.rt, ae, ex->snap_pcs, ex->snap_len);
+#else
+    __llgo2_panic_throw((void*)&addr_err_rtype.rt, ae);
+#endif
 }
 
 void __llgo2_panic_shift(void) {
@@ -994,6 +1106,16 @@ static const char* rtype_pkg_path(const llgo2_rtype* rt, size_t* out_len) {
     return NULL;
 }
 
+void __attribute__((weak)) LLGO2_VIS_DEFAULT __llgo2_go_panic_type_assert(const char* ptr, int64_t len) {
+    (void)ptr;
+    (void)len;
+}
+
+static void panic_throw_type_assert_error(const char* msg) {
+    __llgo2_go_panic_type_assert(msg, (int64_t)strlen(msg));
+    panic_throw_c_runtime_error(msg);
+}
+
 LLGO2_COLD_SIZE
 void __llgo2_panic_type_assert(const char* iface_name, const void* actual_rt_raw, const char* target_name,
                                const char** req_names, const int64_t* req_lens, int64_t num_req,
@@ -1004,19 +1126,26 @@ void __llgo2_panic_type_assert(const char* iface_name, const void* actual_rt_raw
     char buf[512];
     if (!rt) {
         snprintf(buf, sizeof(buf), "interface conversion: %s is nil, not %s", iname, tname);
-        panic_throw_c_runtime_error(buf);
+        panic_throw_type_assert_error(buf);
     }
     const llgo2_rtype_meta* meta = rtype_get_meta(rt);
-    const char* aname = (meta && meta->name && meta->name_len > 0) ? meta->name : "unknown";
+    int64_t aname_len = 0;
+    const char* aname_raw = llgo2_rtype_meta_name(meta, &aname_len);
+    const char* aname = (aname_raw && aname_len > 0) ? aname_raw : "unknown";
     if (num_req > 0 && req_names && req_lens) {
+        llgo2_ensure_rtti_materialized();
         const char* missing = NULL;
         int64_t missing_len = 0;
         for (int64_t i = 0; i < num_req; i++) {
             bool found = false;
             if (meta) {
-                for (int64_t j = 0; j < meta->num_methods; j++) {
-                    if (meta->methods[j].name_len == req_lens[i] &&
-                        memcmp(meta->methods[j].name, req_names[i], (size_t)req_lens[i]) == 0) {
+                int64_t nm = llgo2_rmethod_count(meta->num_methods);
+                for (int64_t j = 0; j < nm; j++) {
+                    const char* rm_name = NULL;
+                    int64_t rm_len = 0;
+                    llgo2_rmethod_get(meta->methods, meta->num_methods, j, &rm_name, &rm_len, NULL, NULL);
+                    if (rm_len == req_lens[i] && rm_name &&
+                        memcmp(rm_name, req_names[i], (size_t)req_lens[i]) == 0) {
                         found = true;
                         break;
                     }
@@ -1046,7 +1175,7 @@ void __llgo2_panic_type_assert(const char* iface_name, const void* actual_rt_raw
             }
         }
         snprintf(buf, sizeof(buf), "interface conversion: %s is not %s: missing method %s", aname, tname, mshort);
-        panic_throw_c_runtime_error(buf);
+        panic_throw_type_assert_error(buf);
     }
     if (strcmp(aname, tname) == 0) {
         size_t aplen = 0, tplen = 0;
@@ -1057,12 +1186,13 @@ void __llgo2_panic_type_assert(const char* iface_name, const void* actual_rt_raw
             ? "types from different packages"
             : "types from different scopes";
         snprintf(buf, sizeof(buf), "interface conversion: %s is %s, not %s (%s)", iname, aname, tname, why);
-        panic_throw_c_runtime_error(buf);
+        panic_throw_type_assert_error(buf);
     }
     snprintf(buf, sizeof(buf), "interface conversion: %s is %s, not %s", iname, aname, tname);
-    panic_throw_c_runtime_error(buf);
+    panic_throw_type_assert_error(buf);
 }
 
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
 void __llgo2_recover(llgo2_iface* out, void* caller_fp) {
     out->vtable = NULL;
     out->data = NULL;
@@ -1116,6 +1246,16 @@ void __llgo2_recover_deferred(llgo2_iface* out, void* defer_rec_fp) {
     void* enclosing_fp = ((void**)defer_rec_fp)[0];
     if (!enclosing_fp) return;
     __llgo2_recover(out, enclosing_fp);
+}
+
+void __llgo2_recover_inline(llgo2_iface* out, void* raw_slot) {
+    out->vtable = NULL;
+    out->data = NULL;
+    llgo2_eh_catch_slot* s = (llgo2_eh_catch_slot*)raw_slot;
+    if (s && s->active && s->ex && !s->ex->recovered && !s->ex->is_goexit) {
+        s->ex->recovered = 1;
+        *out = s->ex->val;
+    }
 }
 
 

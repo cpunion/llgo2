@@ -110,6 +110,12 @@ func Encode(p *Package) ([]byte, error) {
 		if len(g.InitBytes) > 0 {
 			sec1.Write(g.InitBytes)
 		}
+		writeUvarint(&sec1, uint64(len(g.InitRelocs)))
+		for _, rel := range g.InitRelocs {
+			writeUvarint(&sec1, uint64(rel.Offset))
+			writeUvarint(&sec1, uint64(rel.TargetSym))
+			writeUvarint(&sec1, uint64(rel.TargetStr))
+		}
 	}
 	writeUvarint(&sec1, uint64(len(p.Externals)))
 	for _, ex := range p.Externals {
@@ -117,6 +123,7 @@ func Encode(p *Package) ([]byte, error) {
 		writeBool(&sec1, ex.IsGlobal)
 		writeUvarint(&sec1, uint64(ex.GlobalType))
 		sec1.WriteByte(byte(ex.LinkNamespace))
+		writeUvarint(&sec1, uint64(ex.BuiltinOp))
 		writeUvarint(&sec1, uint64(ex.Flags))
 		writeUvarint(&sec1, uint64(len(ex.ParamTypes)))
 		for _, pt := range ex.ParamTypes {
@@ -338,6 +345,17 @@ func Open(data []byte) (*Reader, error) {
 					g.InitBytes[j] = r1.readByte()
 				}
 			}
+			nRelocs := int(r1.readUvarint())
+			if nRelocs > 0 {
+				g.InitRelocs = make([]GlobalReloc, nRelocs)
+				for j := 0; j < nRelocs; j++ {
+					g.InitRelocs[j] = GlobalReloc{
+						Offset:    uint32(r1.readUvarint()),
+						TargetSym: StrID(r1.readUvarint()),
+						TargetStr: StrID(r1.readUvarint()),
+					}
+				}
+			}
 			pkg.Globals[i] = g
 		}
 	}
@@ -350,6 +368,7 @@ func Open(data []byte) (*Reader, error) {
 				IsGlobal:      r1.readBool(),
 				GlobalType:    TypeID(r1.readUvarint()),
 				LinkNamespace: directive.LinkNamespace(r1.readByte()),
+				BuiltinOp:     directive.BuiltinOp(r1.readUvarint()),
 				Flags:         SummaryFlags(r1.readUvarint()),
 			}
 			npt := int(r1.readUvarint())

@@ -23,6 +23,36 @@ const (
 	BuiltinNoEscape    BuiltinOp = 10
 	BuiltinUnreachable BuiltinOp = 11
 	BuiltinSkip        BuiltinOp = 12
+	BuiltinPyStr       BuiltinOp = 13
+	BuiltinPyList      BuiltinOp = 14
+	BuiltinPyTuple     BuiltinOp = 15
+	BuiltinAdvance     BuiltinOp = 16
+	BuiltinIndex       BuiltinOp = 17
+	BuiltinAllocCStr   BuiltinOp = 18
+	BuiltinString      BuiltinOp = 19
+	BuiltinStringData  BuiltinOp = 20
+	BuiltinAllocaNew     BuiltinOp = 21
+	BuiltinStackSave     BuiltinOp = 22
+	BuiltinDeferData     BuiltinOp = 23
+	BuiltinSigjmpbuf     BuiltinOp = 24
+	BuiltinSigsetjmp     BuiltinOp = 25
+	BuiltinSiglongjmp    BuiltinOp = 26
+	BuiltinSetjmp        BuiltinOp = 27
+	BuiltinLongjmp       BuiltinOp = 28
+	BuiltinAtomicLoad    BuiltinOp = 29
+	BuiltinAtomicStore   BuiltinOp = 30
+	BuiltinAtomicAdd     BuiltinOp = 31
+	BuiltinAtomicSub     BuiltinOp = 32
+	BuiltinAtomicAnd     BuiltinOp = 33
+	BuiltinAtomicNand    BuiltinOp = 34
+	BuiltinAtomicOr      BuiltinOp = 35
+	BuiltinAtomicXor     BuiltinOp = 36
+	BuiltinAtomicMax     BuiltinOp = 37
+	BuiltinAtomicMin     BuiltinOp = 38
+	BuiltinAtomicUMax    BuiltinOp = 39
+	BuiltinAtomicUMin    BuiltinOp = 40
+	BuiltinAtomicXchg    BuiltinOp = 41
+	BuiltinAtomicCmpXchg BuiltinOp = 42
 )
 
 var llgoBuiltins = map[string]BuiltinOp{
@@ -38,6 +68,36 @@ var llgoBuiltins = map[string]BuiltinOp{
 	"noescape":    BuiltinNoEscape,
 	"unreachable": BuiltinUnreachable,
 	"skip":        BuiltinSkip,
+	"pystr":       BuiltinPyStr,
+	"pyList":      BuiltinPyList,
+	"pyTuple":     BuiltinPyTuple,
+	"advance":     BuiltinAdvance,
+	"index":       BuiltinIndex,
+	"allocCStr":     BuiltinAllocCStr,
+	"string":        BuiltinString,
+	"stringData":    BuiltinStringData,
+	"allocaNew":     BuiltinAllocaNew,
+	"stackSave":     BuiltinStackSave,
+	"deferData":     BuiltinDeferData,
+	"sigjmpbuf":     BuiltinSigjmpbuf,
+	"sigsetjmp":     BuiltinSigsetjmp,
+	"siglongjmp":    BuiltinSiglongjmp,
+	"setjmp":        BuiltinSetjmp,
+	"longjmp":       BuiltinLongjmp,
+	"atomicLoad":    BuiltinAtomicLoad,
+	"atomicStore":   BuiltinAtomicStore,
+	"atomicAdd":     BuiltinAtomicAdd,
+	"atomicSub":     BuiltinAtomicSub,
+	"atomicAnd":     BuiltinAtomicAnd,
+	"atomicNand":    BuiltinAtomicNand,
+	"atomicOr":      BuiltinAtomicOr,
+	"atomicXor":     BuiltinAtomicXor,
+	"atomicMax":     BuiltinAtomicMax,
+	"atomicMin":     BuiltinAtomicMin,
+	"atomicUMax":    BuiltinAtomicUMax,
+	"atomicUMin":    BuiltinAtomicUMin,
+	"atomicXchg":    BuiltinAtomicXchg,
+	"atomicCmpXchg": BuiltinAtomicCmpXchg,
 }
 
 // LookupLLGoBuiltin looks up an llgo.<name> compiler instruction by the suffix

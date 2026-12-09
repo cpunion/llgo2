@@ -310,7 +310,7 @@ func bindAndValidateMeta(pkg *types2.Package, files []*syntax.File, fileLinks []
 					}
 					for i := range p.Links {
 						ls := p.Links[i]
-						if ls.Local != "" && ls.Local != fn.Name() {
+						if !matchFuncLinkLocal(ls.Local, fn) {
 							continue
 						}
 						validateFuncLink(ls, fn, hasBody, fm, spec, d.Pos(), fmeta, bag)
@@ -337,7 +337,7 @@ func bindAndValidateMeta(pkg *types2.Package, files []*syntax.File, fileLinks []
 						if ls.Local != "" && ls.Local != v.Name() {
 							continue
 						}
-						validateVarLink(ls, d.Values != nil, pkg.Path(), spec, d.Pos(), vmeta, bag)
+						validateVarLink(ls, d.Values != nil, fm.Pkg.Kind, pkg.Path(), spec, d.Pos(), vmeta, bag)
 					}
 					fm.VarByObj[v] = vmeta
 				}
@@ -364,6 +364,11 @@ func bindAndValidateMeta(pkg *types2.Package, files []*syntax.File, fileLinks []
 			ls := fl.spec
 			obj := pkg.Scope().Lookup(ls.Local)
 			if obj == nil {
+				if m := lookupMethodByLinkLocal(pkg, ls.Local); m != nil {
+					obj = m
+				}
+			}
+			if obj == nil {
 				continue
 			}
 			switch o := obj.(type) {
@@ -383,7 +388,7 @@ func bindAndValidateMeta(pkg *types2.Package, files []*syntax.File, fileLinks []
 					fm.VarByObj[o] = vmeta
 				}
 				if vmeta.Link == nil {
-					validateVarLink(ls, varHasInit[o], pkg.Path(), spec, fl.pos, vmeta, bag)
+					validateVarLink(ls, varHasInit[o], fm.Pkg.Kind, pkg.Path(), spec, fl.pos, vmeta, bag)
 				}
 			}
 		}
@@ -440,11 +445,76 @@ func validateFuncLink(ls directive.LinkSpec, fn *types2.Func, hasBody bool, fm *
 	fmeta.Link = &lsCopy
 }
 
-func validateVarLink(ls directive.LinkSpec, hasInit bool, pkgPath string, spec *target.Spec, pos syntax.Pos, vmeta *meta.VarMeta, bag *diag.Bag) {
+func matchFuncLinkLocal(local string, fn *types2.Func) bool {
+	if local == "" || local == fn.Name() {
+		return true
+	}
+	sig, ok := fn.Type().(*types2.Signature)
+	if !ok || sig.Recv() == nil {
+		return false
+	}
+	rt := types2.Unalias(sig.Recv().Type())
+	if ptr, isPtr := rt.(*types2.Pointer); isPtr {
+		if named, ok := types2.Unalias(ptr.Elem()).(*types2.Named); ok && named.Obj() != nil {
+			tname := named.Obj().Name()
+			if local == "(*"+tname+")."+fn.Name() || local == "*"+tname+"."+fn.Name() {
+				return true
+			}
+		}
+		return false
+	}
+	if named, ok := rt.(*types2.Named); ok && named.Obj() != nil {
+		return local == named.Obj().Name()+"."+fn.Name()
+	}
+	return false
+}
+
+func lookupMethodByLinkLocal(pkg *types2.Package, local string) *types2.Func {
+	dot := strings.LastIndexByte(local, '.')
+	if dot <= 0 || dot+1 >= len(local) {
+		return nil
+	}
+	recvPart := strings.TrimSpace(local[:dot])
+	methName := strings.TrimSpace(local[dot+1:])
+	wantPtr := false
+	if strings.HasPrefix(recvPart, "(*") && strings.HasSuffix(recvPart, ")") {
+		recvPart = strings.TrimSpace(recvPart[2 : len(recvPart)-1])
+		wantPtr = true
+	} else if strings.HasPrefix(recvPart, "*") {
+		recvPart = strings.TrimSpace(recvPart[1:])
+		wantPtr = true
+	}
+	tn, ok := pkg.Scope().Lookup(recvPart).(*types2.TypeName)
+	if !ok {
+		return nil
+	}
+	named, ok := types2.Unalias(tn.Type()).(*types2.Named)
+	if !ok {
+		return nil
+	}
+	for i := 0; i < named.NumMethods(); i++ {
+		m := named.Method(i)
+		if m == nil || m.Name() != methName {
+			continue
+		}
+		if sig, ok := m.Type().(*types2.Signature); ok && sig.Recv() != nil {
+			_, isPtr := types2.Unalias(sig.Recv().Type()).(*types2.Pointer)
+			if isPtr == wantPtr {
+				return m
+			}
+		}
+	}
+	return nil
+}
+
+func validateVarLink(ls directive.LinkSpec, hasInit bool, pkgKind directive.PackageKind, pkgPath string, spec *target.Spec, pos syntax.Pos, vmeta *meta.VarMeta, bag *diag.Bag) {
 	switch ls.Namespace {
 	case directive.LinkGo:
 		if !hasInit && ls.Symbol != "" {
-			if strings.HasPrefix(ls.Symbol, "_cgo_") ||
+			if pkgKind == directive.PkgDeclOnly || pkgKind == directive.PkgLinkExtern || pkgKind == directive.PkgLinkIR ||
+				strings.HasPrefix(ls.Symbol, "_cgo_") ||
+				strings.HasPrefix(ls.Local, "__cgo_") ||
+				strings.HasPrefix(ls.Local, "_cgo_") ||
 				(strings.Contains(ls.Symbol, ".") && !strings.HasPrefix(ls.Symbol, pkgPath+".")) {
 				vmeta.Extern = true
 			}
@@ -465,7 +535,13 @@ func validateVarLink(ls directive.LinkSpec, hasInit bool, pkgPath string, spec *
 			return
 		}
 		vmeta.Extern = true
-	case directive.LinkLLGo, directive.LinkLLVM, directive.LinkPy:
+	case directive.LinkPy:
+		if hasInit {
+			bag.Errorf("E0220", spanFromPos(pos), "extern py.%s variable cannot have a Go initializer", ls.Symbol)
+			return
+		}
+		vmeta.Extern = true
+	case directive.LinkLLGo, directive.LinkLLVM:
 		bag.Errorf("E0221", spanFromPos(pos), "%s linkname is not allowed on variables", ls.Namespace)
 		return
 	}

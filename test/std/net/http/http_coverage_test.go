@@ -1,6 +1,9 @@
 package http_test
 
 import (
+	"bytes"
+	"io"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -240,27 +243,49 @@ func TestHandleAndHandleFunc(t *testing.T) {
 // Test Server methods
 func TestServerMethods(t *testing.T) {
 	srv := &http.Server{
-		Addr:    ":0",
+		Addr:    ":-1",
 		Handler: http.DefaultServeMux,
 	}
 
-	// These methods exist even if we can't fully test them without starting server
-	_ = srv.ListenAndServe
-	_ = srv.ListenAndServeTLS
-	_ = srv.Serve
-	_ = srv.ServeTLS
-	_ = srv.Shutdown
+	if err := srv.ListenAndServe(); err == nil {
+		t.Fatal("Server.ListenAndServe(:-1) succeeded, want error")
+	}
+	if err := srv.ListenAndServeTLS("", ""); err == nil {
+		t.Fatal("Server.ListenAndServeTLS empty cert succeeded, want error")
+	}
 
-	// Can test Close
-	srv.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	_ = ln.Close()
+	if err := srv.Serve(ln); err == nil {
+		t.Fatal("Server.Serve on closed listener succeeded, want error")
+	}
+	if err := srv.ServeTLS(ln, "", ""); err == nil {
+		t.Fatal("Server.ServeTLS on closed listener succeeded, want error")
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatalf("Server.Close: %v", err)
+	}
 }
 
 // Test package-level server functions
 func TestServerFunctions(t *testing.T) {
-	_ = http.ListenAndServe
-	_ = http.ListenAndServeTLS
-	_ = http.Serve
-	_ = http.ServeTLS
+	if err := http.ListenAndServe(":-1", nil); err == nil {
+		t.Fatal("http.ListenAndServe(:-1) succeeded, want error")
+	}
+	if err := http.ListenAndServeTLS(":-1", "", "", nil); err == nil {
+		t.Fatal("http.ListenAndServeTLS(:-1) succeeded, want error")
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	_ = ln.Close()
+	if err := http.ServeTLS(ln, http.NotFoundHandler(), "", ""); err == nil {
+		t.Fatal("http.ServeTLS on closed listener succeeded, want error")
+	}
 }
 
 // Test Request additional methods
@@ -381,4 +406,58 @@ func TestProtocolErrorIs(t *testing.T) {
 	target := http.ErrNotSupported
 	result := pe.Is(target)
 	_ = result // Result depends on error comparison logic
+}
+
+func TestRequestFormFileAndServe(t *testing.T) {
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	fw, err := mw.CreateFormFile("upload", "hello.txt")
+	if err != nil {
+		t.Fatalf("CreateFormFile: %v", err)
+	}
+	if _, err := fw.Write([]byte("hello-upload")); err != nil {
+		t.Fatalf("Write part: %v", err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatalf("Close multipart writer: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/upload", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	f, hdr, err := req.FormFile("upload")
+	if err != nil {
+		t.Fatalf("FormFile: %v", err)
+	}
+	data, err := io.ReadAll(f)
+	_ = f.Close()
+	if err != nil || hdr.Filename != "hello.txt" || string(data) != "hello-upload" {
+		t.Fatalf("FormFile = (filename=%q, data=%q, err=%v)", hdr.Filename, data, err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("served-ok"))
+		}))
+	}()
+
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Get("http://" + ln.Addr().String() + "/ping")
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("GET http.Serve: %v", err)
+	}
+	respBody, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || string(respBody) != "served-ok" {
+		_ = ln.Close()
+		t.Fatalf("http.Serve response = (%d, %q, %v)", resp.StatusCode, respBody, err)
+	}
+	_ = ln.Close()
+	if err := <-serveDone; err == nil {
+		t.Fatal("http.Serve returned nil after listener Close")
+	}
 }

@@ -22,6 +22,49 @@ func isDirectIfaceValueType(t types2.Type) bool {
 	return false
 }
 
+func isDirectIfaceAggregate(t types2.Type, depth int) bool {
+	if t == nil || depth > 16 {
+		return false
+	}
+	switch u := t.Underlying().(type) {
+	case *types2.Array:
+		return u.Len() == 1 && (isDirectIfacePtrLeaf(u.Elem()) || isDirectIfaceAggregate(u.Elem(), depth+1))
+	case *types2.Struct:
+		return u.NumFields() == 1 && (isDirectIfacePtrLeaf(u.Field(0).Type()) || isDirectIfaceAggregate(u.Field(0).Type(), depth+1))
+	}
+	return false
+}
+
+func isDirectIfacePtrLeaf(t types2.Type) bool {
+	if t == nil {
+		return false
+	}
+	switch u := t.Underlying().(type) {
+	case *types2.Pointer, *types2.Map, *types2.Chan, *types2.Signature:
+		return true
+	case *types2.Basic:
+		return u.Kind() == types2.UnsafePointer
+	}
+	return false
+}
+
+func (b *builder) wrapDirectIfaceExpr(t types2.Type, ptrExpr Expr) Expr {
+	t = types2.Unalias(t)
+	switch u := t.Underlying().(type) {
+	case *types2.Array:
+		if u.Len() == 1 {
+			elem := b.wrapDirectIfaceExpr(u.Elem(), ptrExpr)
+			return Expr{Kind: ExprComposite, Type: b.internType(t), Args: []Expr{elem}, FieldInits: []int32{0}}
+		}
+	case *types2.Struct:
+		if u.NumFields() == 1 {
+			elem := b.wrapDirectIfaceExpr(u.Field(0).Type(), ptrExpr)
+			return Expr{Kind: ExprComposite, Type: b.internType(t), Args: []Expr{elem}, FieldInits: []int32{0}}
+		}
+	}
+	return Expr{Kind: ExprConvert, Type: b.internType(t), Args: []Expr{ptrExpr}}
+}
+
 func methodPkgPath(m *types2.Func) string {
 	if m == nil || m.Exported() || m.Pkg() == nil {
 		return ""
@@ -296,12 +339,12 @@ func (b *builder) getOrCreateVTable(srcType types2.Type, iface *types2.Interface
 			// (unless T is a DirectIface pointer-shaped value like func/map/chan boxed
 			// directly without an outer pointer).
 			if len(index) > 1 {
-				sym = b.getOrCreatePromotedWrapper(srcType, cSym, fn, index, sym)
+				sym = b.getOrCreatePromotedWrapper(srcType, cSym, fn, index, sym, false)
 			} else if sig, ok := fn.Type().(*types2.Signature); ok && sig.Recv() != nil {
 				if _, recvIsPtr := sig.Recv().Type().(*types2.Pointer); !recvIsPtr {
 					_, srcIsPtr := types2.Unalias(srcType).(*types2.Pointer)
 					if srcIsPtr || !isDirectIfaceValueType(sig.Recv().Type()) {
-						sym = b.getOrCreateValRecvWrapper(fn, sym)
+						sym = b.getOrCreateValRecvWrapper(fn, sym, !srcIsPtr && isDirectIfaceAggregate(sig.Recv().Type(), 0))
 					}
 				}
 			}
@@ -352,13 +395,18 @@ func (b *builder) getOrCreateVTable(srcType types2.Type, iface *types2.Interface
 		origSym := sym
 		directSym := sym
 		if len(index) > 1 {
-			sym = b.getOrCreatePromotedWrapper(srcType, cSym, fn, index, origSym)
-			directSym = sym
+			_, srcIsPtr := types2.Unalias(srcType).(*types2.Pointer)
+			sym = b.getOrCreatePromotedWrapper(srcType, cSym, fn, index, origSym, false)
+			if srcIsPtr {
+				directSym = sym
+			} else {
+				directSym = b.getOrCreatePromotedWrapper(srcType, cSym, fn, index, origSym, true)
+			}
 		} else if sig, ok := fn.Type().(*types2.Signature); ok && sig.Recv() != nil {
 			if _, recvIsPtr := sig.Recv().Type().(*types2.Pointer); !recvIsPtr {
 				_, srcIsPtr := types2.Unalias(srcType).(*types2.Pointer)
 				if srcIsPtr || !isDirectIfaceValueType(sig.Recv().Type()) {
-					sym = b.getOrCreateValRecvWrapper(fn, origSym)
+					sym = b.getOrCreateValRecvWrapper(fn, origSym, !srcIsPtr && isDirectIfaceAggregate(sig.Recv().Type(), 0))
 				}
 				if srcIsPtr {
 					directSym = sym
@@ -530,10 +578,15 @@ func collectTypeMethodsRec(t types2.Type, visited map[types2.Type]bool) []*types
 		}
 		for i := 0; i < named.NumMethods(); i++ {
 			m := named.Method(i)
-			if sig, ok := m.Type().(*types2.Signature); ok && sig.Recv() != nil {
-				_, recvPtr := sig.Recv().Type().(*types2.Pointer)
-				if recvPtr && !isPtr {
+			if sig, ok := m.Type().(*types2.Signature); ok {
+				if sig.TypeParams() != nil && sig.TypeParams().Len() > 0 {
 					continue
+				}
+				if sig.Recv() != nil {
+					_, recvPtr := sig.Recv().Type().(*types2.Pointer)
+					if recvPtr && !isPtr {
+						continue
+					}
 				}
 			}
 			out = append(out, m)
@@ -695,12 +748,17 @@ func (fb *funcBuilder) makeTypeAssertExpr(targetT types2.Type, xExpr Expr, resTi
 	}
 }
 
-func (b *builder) getOrCreateValRecvWrapper(fn *types2.Func, origSym string) string {
-	if wrapSym, ok := b.valWrapMap[origSym]; ok {
-		return wrapSym
-	}
+func (b *builder) getOrCreateValRecvWrapper(fn *types2.Func, origSym string, directIface bool) string {
+	key := origSym
 	wrapSym := origSym + "$iface"
-	b.valWrapMap[origSym] = wrapSym
+	if directIface {
+		key = origSym + "$direct"
+		wrapSym = origSym + "$direct$iface"
+	}
+	if existing, ok := b.valWrapMap[key]; ok {
+		return existing
+	}
+	b.valWrapMap[key] = wrapSym
 	sig, _ := fn.Type().(*types2.Signature)
 	recvValTid := b.internType(sig.Recv().Type())
 	recvPtrTid := b.internPointerTo(recvValTid)
@@ -714,11 +772,18 @@ func (b *builder) getOrCreateValRecvWrapper(fn *types2.Func, origSym string) str
 			{Name: b.pkg.Intern(".recv"), Type: recvPtrTid, IsParam: true},
 		},
 	}
-	callArgs := []Expr{{
-		Kind: ExprDeref,
-		Type: recvValTid,
-		Args: []Expr{{Kind: ExprLocal, Type: recvPtrTid, LocalIdx: 0}},
-	}}
+	recvLocal := Expr{Kind: ExprLocal, Type: recvPtrTid, LocalIdx: 0}
+	var recvArg Expr
+	if directIface {
+		recvArg = b.wrapDirectIfaceExpr(sig.Recv().Type(), recvLocal)
+	} else {
+		recvArg = Expr{
+			Kind: ExprDeref,
+			Type: recvValTid,
+			Args: []Expr{recvLocal},
+		}
+	}
+	callArgs := []Expr{recvArg}
 	for i := 0; i < sig.Params().Len(); i++ {
 		p := sig.Params().At(i)
 		pt := b.internType(p.Type())
@@ -834,42 +899,70 @@ func (b *builder) getOrCreateValDirectWrapper(fn *types2.Func, origSym string) s
 	return wrapSym
 }
 
-// getOrCreatePromotedWrapper synthesizes a vtable thunk for a method promoted
+// getOrCreatePromotedWrapper synthesizes a vtable/Tfn thunk for a method promoted
 // through embedded struct/pointer/interface fields (len(index) > 1).
-func (b *builder) getOrCreatePromotedWrapper(srcType types2.Type, cSym string, fn *types2.Func, index []int, origSym string) string {
+func (b *builder) getOrCreatePromotedWrapper(srcType types2.Type, cSym string, fn *types2.Func, index []int, origSym string, byValue bool) string {
 	key := fmt.Sprintf("prom$%s$%s$%v", cSym, fn.Name(), index)
-	if wrapSym, ok := b.valWrapMap[key]; ok {
-		return wrapSym
-	}
 	wrapSym := fmt.Sprintf("%s.%s$prom$iface", cSym, fn.Name())
+	if byValue {
+		key = fmt.Sprintf("promv$%s$%s$%v", cSym, fn.Name(), index)
+		wrapSym = fmt.Sprintf("%s.%s$prom$tfn", cSym, fn.Name())
+	}
+	if existing, ok := b.valWrapMap[key]; ok {
+		return existing
+	}
 	if _, dup := b.valWrapMap["sym$"+wrapSym]; dup {
-		wrapSym = fmt.Sprintf("%s.%s$prom$%d$iface", cSym, fn.Name(), len(b.valWrapMap))
+		if byValue {
+			wrapSym = fmt.Sprintf("%s.%s$prom$%d$tfn", cSym, fn.Name(), len(b.valWrapMap))
+		} else {
+			wrapSym = fmt.Sprintf("%s.%s$prom$%d$iface", cSym, fn.Name(), len(b.valWrapMap))
+		}
 	}
 	b.valWrapMap[key] = wrapSym
 	b.valWrapMap["sym$"+wrapSym] = wrapSym
 
 	sig, _ := fn.Type().(*types2.Signature)
-	ptrSrcType := srcType
-	if _, isPtr := types2.Unalias(srcType).(*types2.Pointer); !isPtr {
-		ptrSrcType = types2.NewPointer(srcType)
+	recvParamType := srcType
+	if !byValue {
+		if _, isPtr := types2.Unalias(srcType).(*types2.Pointer); !isPtr {
+			recvParamType = types2.NewPointer(srcType)
+		}
 	}
-	ptrSrcTid := b.internType(ptrSrcType)
+	recvParamTid := b.internType(recvParamType)
 
 	fid := FuncID(len(b.pkg.Funcs))
 	pNames := []StrID{b.pkg.Intern(".recv")}
-	pTypes := []TypeID{ptrSrcTid}
+	pTypes := []TypeID{recvParamTid}
 	body := &FuncBody{
 		Func: fid,
 		Locals: []LocalVar{
-			{Name: b.pkg.Intern(".recv"), Type: ptrSrcTid, IsParam: true},
+			{Name: b.pkg.Intern(".recv"), Type: recvParamTid, IsParam: true},
 		},
 	}
 
-	curExpr := Expr{Kind: ExprLocal, Type: ptrSrcTid, LocalIdx: 0}
-	curT := ptrSrcType
+	directUnwrap := !byValue && isDirectIfaceAggregate(srcType, 0)
+	curExpr := Expr{Kind: ExprLocal, Type: recvParamTid, LocalIdx: 0}
+	curT := recvParamType
+	if directUnwrap {
+		curT = srcType
+	}
 	for _, fIdx := range index[:len(index)-1] {
+		if directUnwrap {
+			if st, ok := types2.Unalias(curT).Underlying().(*types2.Struct); ok && fIdx == 0 && st.NumFields() == 1 {
+				ft := st.Field(0).Type()
+				curT = ft
+				if !isDirectIfaceAggregate(ft, 0) {
+					curExpr = Expr{Kind: ExprConvert, Type: b.internType(ft), Args: []Expr{curExpr}}
+					directUnwrap = false
+				}
+				continue
+			}
+			directUnwrap = false
+			curExpr = b.wrapDirectIfaceExpr(curT, curExpr)
+		}
 		baseT := types2.Unalias(curT)
-		if p, isPtr := baseT.(*types2.Pointer); isPtr {
+		p, curIsPtr := baseT.(*types2.Pointer)
+		if curIsPtr {
 			baseT = types2.Unalias(p.Elem())
 		}
 		st, ok := baseT.Underlying().(*types2.Struct)
@@ -885,6 +978,9 @@ func (b *builder) getOrCreatePromotedWrapper(srcType types2.Type, cSym string, f
 		} else if _, isIface := ft.Underlying().(*types2.Interface); isIface {
 			curExpr = fieldExpr
 			curT = ft
+		} else if byValue && !curIsPtr {
+			curExpr = fieldExpr
+			curT = ft
 		} else {
 			curExpr = Expr{Kind: ExprAddr, Type: b.internPointerTo(fTid), Args: []Expr{fieldExpr}}
 			curT = types2.NewPointer(ft)
@@ -897,7 +993,9 @@ func (b *builder) getOrCreatePromotedWrapper(srcType types2.Type, cSym string, f
 		_, recvIsPtr := types2.Unalias(recvT).(*types2.Pointer)
 		_, recvIsIface := recvT.Underlying().(*types2.Interface)
 		_, curIsPtr := types2.Unalias(curT).(*types2.Pointer)
-		if !recvIsPtr && !recvIsIface && curIsPtr {
+		if directUnwrap && !recvIsPtr && !recvIsIface {
+			curExpr = b.wrapDirectIfaceExpr(recvT, curExpr)
+		} else if !recvIsPtr && !recvIsIface && curIsPtr {
 			curExpr = Expr{Kind: ExprDeref, Type: b.internType(recvT), Args: []Expr{curExpr}}
 		}
 	}
@@ -1114,10 +1212,17 @@ func (b *builder) getOrCreateMethodExprThunk(fn *types2.Func, recvT types2.Type,
 		body.Stmts = []Stmt{{Kind: StmtExpr, Expr: callExpr}, {Kind: StmtReturn}}
 	}
 	var targetLine uint32
+	thunkFlags := FlagHasBody | FlagExportableBody
 	if monoFID != 0 && int(monoFID) < len(b.pkg.Funcs) {
 		targetLine = b.pkg.Funcs[monoFID].Line
+		if (b.pkg.Funcs[monoFID].Flags & FlagUintptrEscapes) != 0 {
+			thunkFlags |= FlagUintptrEscapes
+		}
 	} else if origFID, ok := b.funcMap[fn]; ok && int(origFID) < len(b.pkg.Funcs) {
 		targetLine = b.pkg.Funcs[origFID].Line
+		if (b.pkg.Funcs[origFID].Flags & FlagUintptrEscapes) != 0 {
+			thunkFlags |= FlagUintptrEscapes
+		}
 	} else if fn != nil {
 		targetLine = b.encodePos(fn.Pos())
 	}
@@ -1128,7 +1233,7 @@ func (b *builder) getOrCreateMethodExprThunk(fn *types2.Func, recvT types2.Type,
 		ParamNames:  pNames,
 		ParamTypes:  pTypes,
 		ResultTypes: rTypes,
-		Flags:       FlagHasBody | FlagExportableBody,
+		Flags:       thunkFlags,
 		Line:        targetLine,
 	})
 	b.pkg.Bodies[fid] = body
@@ -1437,10 +1542,17 @@ func (b *builder) getOrCreateBoundMethodThunk(fn *types2.Func, recvType types2.T
 		body.Stmts = []Stmt{{Kind: StmtExpr, Expr: callExpr}, {Kind: StmtReturn}}
 	}
 	var targetLine uint32
+	thunkFlags := FlagHasBody | FlagExportableBody
 	if monoFID != 0 && int(monoFID) < len(b.pkg.Funcs) {
 		targetLine = b.pkg.Funcs[monoFID].Line
+		if (b.pkg.Funcs[monoFID].Flags & FlagUintptrEscapes) != 0 {
+			thunkFlags |= FlagUintptrEscapes
+		}
 	} else if origFID, ok := b.funcMap[fn]; ok && int(origFID) < len(b.pkg.Funcs) {
 		targetLine = b.pkg.Funcs[origFID].Line
+		if (b.pkg.Funcs[origFID].Flags & FlagUintptrEscapes) != 0 {
+			thunkFlags |= FlagUintptrEscapes
+		}
 	} else if fn != nil {
 		targetLine = b.encodePos(fn.Pos())
 	}
@@ -1451,7 +1563,7 @@ func (b *builder) getOrCreateBoundMethodThunk(fn *types2.Func, recvType types2.T
 		ParamNames:  pNames,
 		ParamTypes:  pTypes,
 		ResultTypes: rTypes,
-		Flags:       FlagHasBody | FlagExportableBody,
+		Flags:       thunkFlags,
 		Line:        targetLine,
 	})
 	b.pkg.Bodies[fid] = body

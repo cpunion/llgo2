@@ -104,3 +104,126 @@ func containsStr(s, sub string) bool {
 	}
 	return false
 }
+
+func TestRewriteCgo2CStructReturnAndVoidDirectFastPath(t *testing.T) {
+	csrc := `
+CGO_NO_SANITIZE_THREAD
+void
+_cgo_demo_Cfunc_pair_fn(void *v)
+{
+	struct {
+		int p0;
+		struct {
+			int a;
+			int b;
+		} r;
+	} * _cgo_a = v;
+	_cgo_tsan_acquire();
+	_cgo_a->r = pair_fn(_cgo_a->p0);
+	_cgo_tsan_release();
+}
+
+CGO_NO_SANITIZE_THREAD
+void
+_cgo_demo_Cfunc_poke(void *v)
+{
+	_cgo_tsan_acquire();
+	poke();
+	_cgo_tsan_release();
+}
+`
+	aug, funcs := RewriteCgo2C(csrc)
+	if _, ok := funcs["_cgo_demo_Cfunc_pair_fn"]; !ok {
+		t.Fatalf("expected inline struct return wrapper to generate direct C entry:\n%s", aug)
+	}
+	if f, ok := funcs["_cgo_demo_Cfunc_poke"]; !ok || f.NumParams != 0 || f.HasRet {
+		t.Fatalf("expected 0-arg void C function direct entry, got ok=%v info=%+v", ok, f)
+	}
+
+	gotypes := `//go:cgo_unsafe_args
+func _Cfunc_pair_fn(p0 _Ctype_int) (r1 _Ctype_struct_pair) {
+	r1 = _cgo_runtime_cgocall(_cgo_demo_Cfunc_pair_fn, uintptr(unsafe.Pointer(&p0)))
+	return
+}
+
+//go:cgo_unsafe_args
+func _Cfunc_poke() {
+	_cgo_runtime_cgocall(_cgo_demo_Cfunc_poke, 0)
+	return
+}`
+	rewritten := RewriteGotypesDirect(gotypes, funcs, Directives{})
+	if containsStr(rewritten, "_cgo_runtime_cgocall") {
+		t.Fatalf("expected ZERO _cgo_runtime_cgocall fallback in direct rewrite:\n%s", rewritten)
+	}
+}
+
+func TestModeBindingsFallbackZeroCC(t *testing.T) {
+	t.Setenv("CC", "/usr/bin/false")
+	dir := t.TempDir()
+	src := `package binddemo
+
+/*
+#include <stdlib.h>
+int abs(int x);
+*/
+import "C"
+
+func AbsVal(v int) int {
+	return int(C.abs(C.int(v)))
+}
+`
+	fPath := filepath.Join(dir, "abs.go")
+	if err := os.WriteFile(fPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	spec, _ := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
+	res, err := Process(Request{
+		PkgPath: "example.com/binddemo",
+		PkgDir:  dir,
+		GOROOT:  runtime.GOROOT(),
+		Target:  spec,
+		Sources: []frontend.SourceFile{{Name: fPath, Src: src}},
+		Mode:    ModeBindings,
+	})
+	if err != nil {
+		t.Fatalf("ModeBindings failed with CC=/usr/bin/false: %v", err)
+	}
+	if len(res.ObjFiles) != 0 {
+		t.Fatalf("ModeBindings expected 0 compiled C object files, got %d", len(res.ObjFiles))
+	}
+	foundLinkname := false
+	for _, sf := range res.GoSources {
+		if containsStr(sf.Src, "//go:linkname _Cfunc_abs C.abs") {
+			foundLinkname = true
+		}
+	}
+	if !foundLinkname {
+		t.Fatalf("expected generated //go:linkname _Cfunc_abs C.abs in GoSources")
+	}
+}
+
+func TestParseDirectivesMultilineBlockComment(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	srcs := []frontend.SourceFile{{
+		Name: "pymod.go",
+		Src: `package pymod
+/*
+#cgo pkg-config: python3-embed
+ * #cgo CFLAGS: -DFOO=1
+#cgo CPPFLAGS: -I/opt/py/include
+#include <Python.h>
+*/
+import "C"
+`,
+	}}
+	d := ParseDirectives(srcs, spec)
+	if !reflect.DeepEqual(d.PkgConfig, []string{"python3-embed"}) {
+		t.Fatalf("unexpected PkgConfig: %v", d.PkgConfig)
+	}
+	if !reflect.DeepEqual(d.CFLAGS, []string{"-DFOO=1"}) {
+		t.Fatalf("unexpected CFLAGS: %v", d.CFLAGS)
+	}
+	if !reflect.DeepEqual(d.CPPFLAGS, []string{"-I/opt/py/include"}) {
+		t.Fatalf("unexpected CPPFLAGS: %v", d.CPPFLAGS)
+	}
+}

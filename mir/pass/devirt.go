@@ -110,15 +110,27 @@ func runDevirt(fn *mir.Func, pkg *hir.Package, stats *Stats) {
 					// If vtable stores a value-receiver $iface wrapper and the original
 					// concrete value is non-pointer, call the underlying value method directly!
 					concreteArg := mkArgs[0]
-					isPtrArg := int(concreteArg) < len(fn.Values) &&
-						int(fn.Values[concreteArg].Type) < len(pkg.Types) &&
-						pkg.Types[fn.Values[concreteArg].Type].Kind == hir.TypePointer
+					isPtrArg := false
+					if int(concreteArg) < len(fn.Values) {
+						ca := &fn.Values[concreteArg]
+						if ca.Op == mir.OpAlloc || ca.Op == mir.OpHeapAlloc || ca.Op == mir.OpGlobalAddr || ca.Op == mir.OpFieldAddr || ca.Op == mir.OpSliceElemAddr {
+							isPtrArg = true
+						} else if int(ca.Type) < len(pkg.Types) && pkg.Types[ca.Type].Kind == hir.TypePointer {
+							isPtrArg = true
+						}
+					}
+					if !isPtrArg && (strings.HasPrefix(mk.AuxSym, "*") ||
+						(int(vt.ConcreteType) < len(pkg.Types) && pkg.Types[vt.ConcreteType].Kind == hir.TypePointer)) {
+						isPtrArg = true
+					}
 					// Promoted method wrappers ($prom$iface) always take a pointer to the
 					// outer concrete type; skip devirt when concreteArg is a non-pointer value.
 					if strings.Contains(mSym, "$prom") && !isPtrArg {
 						continue
 					}
-					if strings.HasSuffix(mSym, "$iface") && !isPtrArg {
+					if strings.HasSuffix(mSym, "$direct$iface") && !isPtrArg {
+						directSym = strings.TrimSuffix(mSym, "$direct$iface")
+					} else if strings.HasSuffix(mSym, "$iface") && !isPtrArg {
 						directSym = strings.TrimSuffix(mSym, "$iface")
 					} else {
 						directSym = mSym

@@ -5,6 +5,48 @@
 
 namespace llgo2 {
 
+static llvm::Value* unwrap_direct_iface_val(llvm::IRBuilder<>& builder, UnitLowering& ul,
+                                            llvm::PointerType* ptrTy, llvm::Value* val) {
+    llvm::Value* cur = val;
+    for (int depth = 0; cur && depth < 16; depth++) {
+        llvm::Type* t = cur->getType();
+        if (t->isArrayTy() && t->getArrayNumElements() == 1) {
+            cur = builder.CreateExtractValue(cur, {0});
+        } else if (t->isStructTy() && t->getStructNumElements() == 1) {
+            cur = builder.CreateExtractValue(cur, {0});
+        } else {
+            break;
+        }
+    }
+    if (!cur) return llvm::ConstantPointerNull::get(ptrTy);
+    if (cur->getType()->isPointerTy()) return cur;
+    return ul.coerceValue(builder, cur, ptrTy, false);
+}
+
+static llvm::Value* wrap_direct_iface_val(llvm::IRBuilder<>& builder, UnitLowering& ul,
+                                          llvm::Type* targetTy, llvm::Value* dataPtr) {
+    llvm::SmallVector<llvm::Type*, 8> chain;
+    llvm::Type* curTy = targetTy;
+    for (int depth = 0; curTy && depth < 16; depth++) {
+        if (curTy->isArrayTy() && curTy->getArrayNumElements() == 1) {
+            chain.push_back(curTy);
+            curTy = curTy->getArrayElementType();
+        } else if (curTy->isStructTy() && curTy->getStructNumElements() == 1) {
+            chain.push_back(curTy);
+            curTy = curTy->getStructElementType(0);
+        } else {
+            break;
+        }
+    }
+    llvm::Value* v = (curTy && curTy->isPointerTy())
+        ? dataPtr
+        : (curTy ? ul.coerceValue(builder, dataPtr, curTy, false) : dataPtr);
+    for (size_t i = chain.size(); i > 0; i--) {
+        v = builder.CreateInsertValue(llvm::UndefValue::get(chain[i - 1]), v, {0});
+    }
+    return v;
+}
+
 void emit_make_interface(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
     auto* sess = fctx.sess;
     auto& mod = fctx.mod;
@@ -97,8 +139,21 @@ void emit_make_interface(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
         return;
     }
     llvm::Value* dataPtr = nullptr;
+    uint32_t boxTid = (valId < wf.values.size()) ? wf.values[valId].type : 0;
+    bool directIface = is_direct_iface_type(ul, boxTid);
     bool stackBox = !fctx.is_resume_fn && ((wv.flags & FlagStackBox) != 0);
-    if (fctx.elidedCopyLoad[valId]) {
+    if (directIface) {
+        if (fctx.elidedCopyLoad[valId]) {
+            llvm::Value* srcPtr = llvals[fctx.arg_of(wf.values[valId], 0)];
+            dataPtr = srcPtr ? static_cast<llvm::Value*>(builder.CreateLoad(ptrTy, srcPtr)) : llvm::ConstantPointerNull::get(ptrTy);
+        } else if (val && val->getType()->isPointerTy()) {
+            dataPtr = val;
+        } else if (val) {
+            dataPtr = unwrap_direct_iface_val(builder, ul, ptrTy, val);
+        } else {
+            dataPtr = llvm::ConstantPointerNull::get(ptrTy);
+        }
+    } else if (fctx.elidedCopyLoad[valId]) {
         llvm::Value* srcPtr = llvals[fctx.arg_of(wf.values[valId], 0)];
         uint32_t vtid = wf.values[valId].type;
         llvm::Type* ldTy = ul.toLLVMType(vtid);
@@ -111,6 +166,9 @@ void emit_make_interface(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
         if (stackBox && ldTy && ldTy->isSized()) {
             llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
             dataPtr = eb.CreateAlloca(ldTy);
+            if (pd > 0) {
+                eb.CreateStore(llvm::Constant::getNullValue(ldTy), dataPtr);
+            }
             if (srcPtr) {
                 builder.CreateMemMove(dataPtr, llvm::MaybeAlign(1), srcPtr, llvm::MaybeAlign(1),
                     llvm::ConstantInt::get(i64Ty, sz));
@@ -191,6 +249,9 @@ void emit_make_interface(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
             // Proven non-escaping value boxing: stack alloca (0 heap alloc, 0 WB).
             llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
             dataPtr = eb.CreateAlloca(val->getType());
+            if (pd > 0) {
+                eb.CreateStore(llvm::Constant::getNullValue(val->getType()), dataPtr);
+            }
             builder.CreateStore(val, dataPtr);
         } else if (isSmallIntKind && val->getType()->isIntegerTy() && sz <= 8) {
             // Integer boxing: zero-alloc fast path for values in [0, 255] (matching Go convT64).
@@ -292,7 +353,8 @@ void emit_iface_invoke(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, con
         sigTid = ul.types[ifaceTid].fields[static_cast<size_t>(wv.aux_int)].type;
     }
     llvm::Type* ifSRetTy = nullptr;
-    auto* fty = ul.signatureToLLVMFuncType(sigTid, true, &ifSRetTy);
+    std::vector<llvm::Type*> ifIndirectTys;
+    auto* fty = ul.signatureToLLVMFuncType(sigTid, true, &ifSRetTy, &ifIndirectTys);
     std::vector<llvm::Value*> cargs;
     llvm::Value* ifSRetPtr = nullptr;
     unsigned argBase = 1;
@@ -306,10 +368,14 @@ void emit_iface_invoke(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, con
     uint16_t n_args = wv.arg_len >= 2 ? wv.arg_len - 2 : 0;
     for (uint16_t k = 0; k < n_args && (k + argBase) < fty->getNumParams(); k++) {
         uint32_t aid = fctx.arg_of(wv, 1 + k);
-        llvm::Value* av = ul.coerceValue(builder, llvals[aid], fty->getParamType(k + argBase), ul.isUnsignedType(wf.values[aid].type));
-        cargs.push_back(av);
+        unsigned pi = k + argBase;
+        llvm::Type* indTy = (pi < ifIndirectTys.size()) ? ifIndirectTys[pi] : nullptr;
+        cargs.push_back(marshal_go_call_arg(fctx, aid, fty->getParamType(pi), indTy));
     }
     llvm::CallInst* ci = builder.CreateCall(fty, fnPtr, cargs);
+    if (!fctx.is_tail_wrapper) {
+        ci->setTailCallKind(llvm::CallInst::TCK_NoTail);
+    }
     if (ifSRetTy != nullptr) {
         ci->addParamAttr(0, llvm::Attribute::getWithStructRetType(sess->ctx, ifSRetTy));
     }
@@ -354,7 +420,10 @@ void emit_iface_invoke(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, con
         fty == llfn->getFunctionType() &&
         wb.term == TermReturn && !wb.values.empty() && vid == wb.values.back() &&
         (fty->getReturnType()->isVoidTy() || wb.ret_val == vid)) {
-        ci->setTailCallKind(llvm::CallInst::TCK_MustTail);
+        // Use TCK_Tail (not TCK_MustTail): on x86-64 SysV/Win64, multi-value
+        // struct returns >16B (e.g. io.Reader.Read -> (int, error)) are lowered
+        // to implicit sret by X86ISelLowering, where `musttail` aborts LLVM.
+        ci->setTailCallKind(llvm::CallInst::TCK_Tail);
     }
     if (ifSRetTy != nullptr) {
         if (fctx.valDataUseCount[vid] > 0) {
@@ -447,12 +516,31 @@ void emit_type_assert(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm
             case TypeSlice: return "[]" + taTypeName(td.elem, depth + 1);
             case TypeArray: return "[" + std::to_string(td.length) + "]" + taTypeName(td.elem, depth + 1);
             case TypeMap: return "map[" + taTypeName(td.key, depth + 1) + "]" + taTypeName(td.elem, depth + 1);
-            case TypeChan: return "chan " + taTypeName(td.elem, depth + 1);
+            case TypeChan: {
+                int64_t dir = (td.length >= 1 && td.length <= 3) ? td.length : 3;
+                std::string pfx = (dir == 1) ? "<-chan " : (dir == 2) ? "chan<- " : "chan ";
+                return pfx + taTypeName(td.elem, depth + 1);
+            }
             case TypeSignature: {
+                size_t lastParam = td.fields.size();
+                for (size_t i = 0; i < td.fields.size(); i++) {
+                    if (td.fields[i].offset == 0) lastParam = i;
+                }
                 std::string ps, rs;
                 size_t rc = 0;
-                for (const auto& fd : td.fields) {
-                    std::string ft = taTypeName(fd.type, depth + 1);
+                for (size_t i = 0; i < td.fields.size(); i++) {
+                    const auto& fd = td.fields[i];
+                    std::string ft;
+                    if (td.length != 0 && i == lastParam) {
+                        if (fd.type > 0 && fd.type < ul.types.size() && ul.types[fd.type].kind == TypeSlice) {
+                            ft = "..." + taTypeName(ul.types[fd.type].elem, depth + 1);
+                        } else {
+                            ft = taTypeName(fd.type, depth + 1);
+                            if (ft.rfind("[]", 0) == 0) ft = "..." + ft.substr(2);
+                        }
+                    } else {
+                        ft = taTypeName(fd.type, depth + 1);
+                    }
                     if (fd.offset == 0) {
                         if (!ps.empty()) ps += ", ";
                         ps += ft;
@@ -569,6 +657,9 @@ void emit_type_assert(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm
             llvm::BasicBlock* entryBB = builder.GetInsertBlock();
             builder.CreateCondBr(nonNull, chk0BB, joinBB);
 
+            llvm::MDBuilder mdb(sess->ctx);
+            auto* hotWeights = mdb.createBranchWeights(2000, 1);
+
             builder.SetInsertPoint(chk0BB);
             llvm::Value* rtypePtr = srcIsEmpty ? vtPtr : builder.CreateLoad(
                 ptrTy, builder.CreateInBoundsGEP(ptrTy, vtPtr, llvm::ConstantInt::get(ul.wordIntTy(), 1)));
@@ -583,7 +674,7 @@ void emit_type_assert(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm
             auto* rt1 = builder.CreateLoad(ptrTy, rt1Ptr);
             rt1->setAtomic(llvm::AtomicOrdering::Acquire);
             rt1->setAlignment(llvm::Align(ul.ptr_size));
-            builder.CreateCondBr(builder.CreateICmpEQ(rt1, rtypePtr), hitBB, slowBB);
+            builder.CreateCondBr(builder.CreateICmpEQ(rt1, rtypePtr), hitBB, slowBB, hotWeights);
 
             builder.SetInsertPoint(hitBB);
             auto* vtSlotIdx = builder.CreatePHI(ul.wordIntTy(), 2);
@@ -706,7 +797,7 @@ void emit_type_assert(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm
                    t.kind == TypeComplex64 || t.kind == TypeComplex128 ||
                    !t.name.empty();
         };
-        auto* baseGV = llvm::dyn_cast<llvm::GlobalVariable>(targetRT->stripPointerCasts());
+        auto* baseGV = llvm::dyn_cast<llvm::GlobalVariable>(targetRT->stripInBoundsOffsets());
         bool isCanonTarget = (baseGV != nullptr && baseGV->hasLinkOnceODRLinkage());
         bool targetNamed = isNamedTid(targetTid);
         bool targetPtrToNamed = (ul.types[targetTid].kind == TypePointer &&
@@ -761,7 +852,14 @@ void emit_type_assert(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm
     }
 
     builder.SetInsertPoint(hitBB);
-    llvm::Value* hitVal = targetTy->isPointerTy() ? dataPtr : builder.CreateLoad(targetTy, dataPtr);
+    llvm::Value* hitVal = nullptr;
+    if (targetTy->isPointerTy()) {
+        hitVal = dataPtr;
+    } else if (is_direct_iface_type(ul, targetTid)) {
+        hitVal = wrap_direct_iface_val(builder, ul, targetTy, dataPtr);
+    } else {
+        hitVal = builder.CreateLoad(targetTy, dataPtr);
+    }
     builder.CreateBr(joinBB);
 
     builder.SetInsertPoint(missBB);

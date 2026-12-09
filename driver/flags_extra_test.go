@@ -66,3 +66,17 @@ func TestResolvePkgStringOverrides(t *testing.T) {
 		t.Fatalf("unexpected resolved overrides: %+v", ovs)
 	}
 }
+
+func TestClangRspFormatting(t *testing.T) {
+	got := formatClangRsp([]string{`C:\my build\foo.o`, `-lws2_32`, `arg"with"quote`})
+	want := "\"C:/my build/foo.o\"\n\"-lws2_32\"\n\"arg\\\"with\\\"quote\"\n"
+	if got != want {
+		t.Fatalf("formatClangRsp mismatch:\ngot:\n%q\nwant:\n%q", got, want)
+	}
+	if !shouldUseClangRsp("windows", []string{"a.o"}) {
+		t.Fatal("expected shouldUseClangRsp=true on windows")
+	}
+	if shouldUseClangRsp("linux", []string{"a.o", "b.o"}) {
+		t.Fatal("expected shouldUseClangRsp=false for short linux args")
+	}
+}

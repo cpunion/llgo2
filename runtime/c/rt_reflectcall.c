@@ -32,7 +32,7 @@ typedef struct {
     uint8_t   regPtrs[(LLGO2_ABI_INT_REGS + 7) / 8];
 } llgo2_makefunc_ctxt;
 
-typedef void (*llgo2_reflect_hook_t)(void* ctxt, void* frame, bool* retValid, void* regs);
+typedef void (*llgo2_reflect_hook_t)(void* ctxt, void* frame, bool* retValid, void* regs, void* sret_buf);
 
 static llgo2_reflect_hook_t g_llgo2_call_reflect = NULL;
 static llgo2_reflect_hook_t g_llgo2_call_method  = NULL;
@@ -42,6 +42,7 @@ void __llgo2_register_reflect_hooks(void* call_reflect_fn, void* call_method_fn)
     g_llgo2_call_method  = (llgo2_reflect_hook_t)call_method_fn;
 }
 
+LLGO2_VIS_DEFAULT
 void __llgo2_dispatch_makefunc(void* ctxt, void* caller_sp, void* sret_buf, void* regs, int is_method) {
     llgo2_reflect_hook_t hook = is_method ? g_llgo2_call_method : g_llgo2_call_reflect;
     if (!hook) {
@@ -49,38 +50,50 @@ void __llgo2_dispatch_makefunc(void* ctxt, void* caller_sp, void* sret_buf, void
                 is_method ? "callMethod" : "callReflect");
         abort();
     }
-    const llgo2_makefunc_ctxt* mc = (const llgo2_makefunc_ctxt*)ctxt;
-    uintptr_t argLen = mc ? mc->argLen : 0;
+    llgo2_abi_regargs* ra = (llgo2_abi_regargs*)regs;
+    if (ra) {
+        memset(ra->Ptrs, 0, sizeof(ra->Ptrs));
+        memset(ra->ReturnIsPtr, 0, sizeof(ra->ReturnIsPtr));
+    }
+    struct {
+        llgo2_gc_frame      hdr;
+        void*               slot0;
+        llgo2_gc_range_root ranges[2];
+    } gcf;
+    gcf.hdr.prev = __llgo2_tls.gc_frame;
+    gcf.hdr.nslots = 1;
+    gcf.hdr.nranges = ra ? 2u : 0u;
+    gcf.slot0 = ctxt;
+    if (ra) {
+        gcf.ranges[0].base = ra->Ints;
+        gcf.ranges[0].ptrdata = sizeof(ra->Ints);
+        gcf.ranges[0].bitmap = ~0ULL;
+        gcf.ranges[1].base = ra->Ptrs;
+        gcf.ranges[1].ptrdata = sizeof(ra->Ptrs);
+        gcf.ranges[1].bitmap = ~0ULL;
+    }
+    __llgo2_tls.gc_frame = &gcf.hdr;
     bool retValid = false;
-    if (argLen == 0 && sret_buf != NULL) {
-        hook(ctxt, sret_buf, &retValid, regs);
-        return;
-    }
-    if (sret_buf == NULL) {
-        hook(ctxt, caller_sp, &retValid, regs);
-        return;
-    }
-    // Combined stack args + indirect return buffer: assemble contiguous frame.
-    uint8_t stack_buf[512];
-    size_t ret_off = (argLen + 7) & ~(size_t)7;
-    if (ret_off < sizeof(stack_buf)) {
-        memset(stack_buf, 0, sizeof(stack_buf));
-        if (caller_sp && argLen > 0) {
-            memcpy(stack_buf, caller_sp, argLen);
-        }
-        hook(ctxt, stack_buf, &retValid, regs);
-        if (retValid) {
-            memcpy(sret_buf, stack_buf + ret_off, sizeof(stack_buf) - ret_off);
-        }
-        return;
-    }
-    hook(ctxt, caller_sp, &retValid, regs);
+    hook(ctxt, caller_sp, &retValid, regs, sret_buf);
+    __llgo2_tls.gc_frame = gcf.hdr.prev;
 }
 
 #ifdef __APPLE__
 #define LLGO2_ASM_SYM(name) "_" name
 #else
 #define LLGO2_ASM_SYM(name) name
+#endif
+#ifdef __linux__
+#define LLGO2_ELF_FUNC_TYPE(name) ".type " LLGO2_ASM_SYM(name) ", %function\n"
+#define LLGO2_ELF_FUNC_SIZE(name) ".size " LLGO2_ASM_SYM(name) ", .-" LLGO2_ASM_SYM(name) "\n"
+#else
+#define LLGO2_ELF_FUNC_TYPE(name) ""
+#define LLGO2_ELF_FUNC_SIZE(name) ""
+#endif
+#ifdef _WIN32
+#define LLGO2_CFI(dir) ""
+#else
+#define LLGO2_CFI(dir) "  " dir "\n"
 #endif
 
 #if defined(__aarch64__) || defined(__arm64__)
@@ -96,24 +109,25 @@ extern void __llgo2_reflectcall_arm64(
 __asm__(
     ".text\n"
     ".p2align 2\n"
+    LLGO2_ELF_FUNC_TYPE("__llgo2_reflectcall_arm64")
     ".globl " LLGO2_ASM_SYM("__llgo2_reflectcall_arm64") "\n"
     LLGO2_ASM_SYM("__llgo2_reflectcall_arm64") ":\n"
-    "  .cfi_startproc\n"
+    LLGO2_CFI(".cfi_startproc")
     "  stp x29, x30, [sp, #-64]!\n"
-    "  .cfi_def_cfa_offset 64\n"
-    "  .cfi_offset x29, -64\n"
-    "  .cfi_offset x30, -56\n"
+    LLGO2_CFI(".cfi_def_cfa_offset 64")
+    LLGO2_CFI(".cfi_offset x29, -64")
+    LLGO2_CFI(".cfi_offset x30, -56")
     "  stp x19, x20, [sp, #16]\n"
-    "  .cfi_offset x19, -48\n"
-    "  .cfi_offset x20, -40\n"
+    LLGO2_CFI(".cfi_offset x19, -48")
+    LLGO2_CFI(".cfi_offset x20, -40")
     "  stp x21, x22, [sp, #32]\n"
-    "  .cfi_offset x21, -32\n"
-    "  .cfi_offset x22, -24\n"
+    LLGO2_CFI(".cfi_offset x21, -32")
+    LLGO2_CFI(".cfi_offset x22, -24")
     "  stp x23, x24, [sp, #48]\n"
-    "  .cfi_offset x23, -16\n"
-    "  .cfi_offset x24, -8\n"
+    LLGO2_CFI(".cfi_offset x23, -16")
+    LLGO2_CFI(".cfi_offset x24, -8")
     "  mov x29, sp\n"
-    "  .cfi_def_cfa x29, 64\n"
+    LLGO2_CFI(".cfi_def_cfa x29, 64")
     "  mov x20, x0\n"             // swiftself = fv
     "  mov x21, x1\n"             // code = *(void**)fv
     "  mov x19, x2\n"             // regs = &regArgs
@@ -154,9 +168,10 @@ __asm__(
     "  ldp x21, x22, [sp, #32]\n"
     "  ldp x19, x20, [sp, #16]\n"
     "  ldp x29, x30, [sp], #64\n"
-    "  .cfi_def_cfa sp, 0\n"
+    LLGO2_CFI(".cfi_def_cfa sp, 0")
     "  ret\n"
-    "  .cfi_endproc\n"
+    LLGO2_CFI(".cfi_endproc")
+    LLGO2_ELF_FUNC_SIZE("__llgo2_reflectcall_arm64")
 );
 
 // reflect.makeFuncStub & reflect.methodValueCall (ARM64)
@@ -165,19 +180,19 @@ __asm__(
 // Each entry has its own .cfi_startproc/.cfi_endproc so DWARF EH unwinds cleanly
 // through panics inside MakeFunc / Method wrappers and dladdr reports exact symbol names.
 #define LLGO2_ARM64_MAKEFUNC_BODY(is_method_imm) \
-    "  .cfi_startproc\n" \
+    LLGO2_CFI(".cfi_startproc") \
     "  stp x29, x30, [sp, #-48]!\n" \
-    "  .cfi_def_cfa_offset 48\n" \
-    "  .cfi_offset x29, -48\n" \
-    "  .cfi_offset x30, -40\n" \
+    LLGO2_CFI(".cfi_def_cfa_offset 48") \
+    LLGO2_CFI(".cfi_offset x29, -48") \
+    LLGO2_CFI(".cfi_offset x30, -40") \
     "  stp x19, x20, [sp, #16]\n" \
-    "  .cfi_offset x19, -32\n" \
-    "  .cfi_offset x20, -24\n" \
+    LLGO2_CFI(".cfi_offset x19, -32") \
+    LLGO2_CFI(".cfi_offset x20, -24") \
     "  stp x21, x22, [sp, #32]\n" \
-    "  .cfi_offset x21, -16\n" \
-    "  .cfi_offset x22, -8\n" \
+    LLGO2_CFI(".cfi_offset x21, -16") \
+    LLGO2_CFI(".cfi_offset x22, -8") \
     "  mov x29, sp\n" \
-    "  .cfi_def_cfa x29, 48\n" \
+    LLGO2_CFI(".cfi_def_cfa x29, 48") \
     "  add x22, sp, #48\n" \
     "  mov x21, x8\n" \
     "  mov w19, #" is_method_imm "\n" \
@@ -216,20 +231,24 @@ __asm__(
     "  ldp x21, x22, [sp, #32]\n" \
     "  ldp x19, x20, [sp, #16]\n" \
     "  ldp x29, x30, [sp], #48\n" \
-    "  .cfi_def_cfa sp, 0\n" \
+    LLGO2_CFI(".cfi_def_cfa sp, 0") \
     "  ret\n" \
-    "  .cfi_endproc\n"
+    LLGO2_CFI(".cfi_endproc")
 
 __asm__(
     ".text\n"
     ".p2align 2\n"
+    LLGO2_ELF_FUNC_TYPE("reflect.makeFuncStub")
     ".globl " LLGO2_ASM_SYM("reflect.makeFuncStub") "\n"
     LLGO2_ASM_SYM("reflect.makeFuncStub") ":\n"
     LLGO2_ARM64_MAKEFUNC_BODY("0")
+    LLGO2_ELF_FUNC_SIZE("reflect.makeFuncStub")
     ".p2align 2\n"
+    LLGO2_ELF_FUNC_TYPE("reflect.methodValueCall")
     ".globl " LLGO2_ASM_SYM("reflect.methodValueCall") "\n"
     LLGO2_ASM_SYM("reflect.methodValueCall") ":\n"
     LLGO2_ARM64_MAKEFUNC_BODY("1")
+    LLGO2_ELF_FUNC_SIZE("reflect.methodValueCall")
 );
 
 #elif defined(__x86_64__)
@@ -239,11 +258,13 @@ extern void __llgo2_reflectcall_amd64(
     void*    code,
     void*    regs,
     void*    stack_args,
-    uint32_t stack_arg_bytes);
+    uint32_t stack_arg_bytes,
+    void*    stack_ret_ptr);
 
 __asm__(
     ".text\n"
     ".p2align 4\n"
+    LLGO2_ELF_FUNC_TYPE("__llgo2_reflectcall_amd64")
     ".globl " LLGO2_ASM_SYM("__llgo2_reflectcall_amd64") "\n"
     LLGO2_ASM_SYM("__llgo2_reflectcall_amd64") ":\n"
     "  .cfi_startproc\n"
@@ -263,6 +284,7 @@ __asm__(
     "  movq %rdi, %r13\n"         // swiftself = fv
     "  movq %rsi, %r12\n"         // code = *(void**)fv
     "  movq %rdx, %rbx\n"         // regs = &regArgs
+    "  movq %r9, %r14\n"          // sret buffer (NULL if register return)
     "  movl %r8d, %eax\n"
     "  testl %eax, %eax\n"
     "  jz 2f\n"
@@ -279,6 +301,8 @@ __asm__(
     "  jmp 1b\n"
     "2:\n"
     "  movq 0(%rbx), %rdi\n"
+    "  testq %r14, %r14\n"
+    "  cmovnzq %r14, %rdi\n"      // hidden sret in %rdi when stack_ret_ptr != NULL
     "  movq 8(%rbx), %rsi\n"
     "  movq 16(%rbx), %rdx\n"
     "  movq 24(%rbx), %rcx\n"
@@ -295,8 +319,12 @@ __asm__(
     "  callq *%r12\n"
     "  movq %rax, 0(%rbx)\n"
     "  movq %rdx, 8(%rbx)\n"
+    "  movq %rcx, 16(%rbx)\n"
+    "  movq %r8, 24(%rbx)\n"
     "  movsd %xmm0, 72(%rbx)\n"
     "  movsd %xmm1, 80(%rbx)\n"
+    "  movsd %xmm2, 88(%rbx)\n"
+    "  movsd %xmm3, 96(%rbx)\n"
     "  leaq -32(%rbp), %rsp\n"
     "  popq %r14\n"
     "  popq %r13\n"
@@ -306,6 +334,7 @@ __asm__(
     "  .cfi_def_cfa %rsp, 8\n"
     "  retq\n"
     "  .cfi_endproc\n"
+    LLGO2_ELF_FUNC_SIZE("__llgo2_reflectcall_amd64")
 );
 
 #define LLGO2_AMD64_MAKEFUNC_BODY(is_method_imm) \
@@ -341,6 +370,7 @@ __asm__(
     "  callq " LLGO2_ASM_SYM("__llgo2_dispatch_makefunc") "\n" \
     "  movq 0(%rsp), %rax\n" \
     "  movq 8(%rsp), %rdx\n" \
+    "  movq 16(%rsp), %rcx\n" \
     "  movsd 72(%rsp), %xmm0\n" \
     "  movsd 80(%rsp), %xmm1\n" \
     "  movq %rbp, %rsp\n" \
@@ -352,22 +382,27 @@ __asm__(
 __asm__(
     ".text\n"
     ".p2align 4\n"
+    LLGO2_ELF_FUNC_TYPE("reflect.makeFuncStub")
     ".globl " LLGO2_ASM_SYM("reflect.makeFuncStub") "\n"
     LLGO2_ASM_SYM("reflect.makeFuncStub") ":\n"
     LLGO2_AMD64_MAKEFUNC_BODY("0")
+    LLGO2_ELF_FUNC_SIZE("reflect.makeFuncStub")
     ".p2align 4\n"
+    LLGO2_ELF_FUNC_TYPE("reflect.methodValueCall")
     ".globl " LLGO2_ASM_SYM("reflect.methodValueCall") "\n"
     LLGO2_ASM_SYM("reflect.methodValueCall") ":\n"
     LLGO2_AMD64_MAKEFUNC_BODY("1")
+    LLGO2_ELF_FUNC_SIZE("reflect.methodValueCall")
 );
 
 #else
 
-void __attribute__((weak)) reflect_makeFuncStub_fallback(void) {}
-void __attribute__((weak)) reflect_methodValueCall_fallback(void) {}
+void __attribute__((weak, visibility("default"))) reflect_makeFuncStub_fallback(void) {}
+void __attribute__((weak, visibility("default"))) reflect_methodValueCall_fallback(void) {}
 
 #endif
 
+__attribute__((visibility("default")))
 void __llgo2_reflectcall(
     const void* stack_args_type,
     void*       fv,
@@ -397,7 +432,7 @@ void __llgo2_reflectcall(
 #if defined(__aarch64__) || defined(__arm64__)
     __llgo2_reflectcall_arm64(fv, code, regs, stack_args, stack_arg_bytes, stack_ret_ptr);
 #elif defined(__x86_64__)
-    __llgo2_reflectcall_amd64(fv, code, regs, stack_args, stack_arg_bytes);
+    __llgo2_reflectcall_amd64(fv, code, regs, stack_args, stack_arg_bytes, stack_ret_ptr);
 #else
     (void)stack_arg_bytes;
     (void)stack_ret_ptr;

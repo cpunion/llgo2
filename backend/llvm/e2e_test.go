@@ -99,9 +99,14 @@ func main() {
 		if err := cmd.Run(); err != nil {
 			t.Fatalf("running llgo2 binary (opt=%d) failed: %v\nstderr:\n%s", opt, err, gotErr.String())
 		}
-		if gotOut.String() != wantOut || gotErr.String() != wantErr {
+		norm := func(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }
+		gotOutNorm := norm(gotOut.String())
+		gotErrNorm := norm(gotErr.String())
+		wantOutNorm := norm(wantOut)
+		wantErrNorm := norm(wantErr)
+		if gotOutNorm != wantOutNorm || gotErrNorm != wantErrNorm {
 			t.Fatalf("differential mismatch (opt=%d):\ngot  stdout=%q stderr=%q\nwant stdout=%q stderr=%q",
-				opt, gotOut.String(), gotErr.String(), wantOut, wantErr)
+				opt, gotOutNorm, gotErrNorm, wantOutNorm, wantErrNorm)
 		}
 	}
 }
@@ -231,4 +236,96 @@ func min4(n int) int {
 		return n
 	}
 	return 4
+}
+
+func TestStaticGlobalInitRelocsExec(t *testing.T) {
+	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := `package main
+
+import (
+	"fmt"
+	"runtime"
+	"strings"
+)
+
+type Node struct {
+	Label string
+	Tags  []string
+	Pair  [2]string
+	Next  *Node
+	Err   error
+}
+
+var Root = Node{
+	Label: "static-root",
+	Tags:  []string{"tag-a", "tag-b", "tag-c"},
+	Pair:  [2]string{"p0", "p1"},
+	Next: &Node{
+		Label: "static-child",
+		Tags:  []string{"nested-1"},
+	},
+	Err: nil,
+}
+
+func mutateAndGC(n int) {
+	Root.Label = strings.Repeat("H", n)
+	Root.Tags[1] = strings.Repeat("S", n+1)
+	Root.Pair[0] = strings.Repeat("P", n+2)
+	Root.Next.Label = strings.Repeat("C", n+3)
+	for i := 0; i < 4000; i++ {
+		_ = strings.Repeat("x", 64)
+	}
+	runtime.GC()
+}
+
+func main() {
+	initOut := fmt.Sprintf("%s|%s,%s,%s|%s,%s|%s|%v",
+		Root.Label, Root.Tags[0], Root.Tags[1], Root.Tags[2],
+		Root.Pair[0], Root.Pair[1], Root.Next.Label, Root.Err == nil)
+	mutateAndGC(5)
+	afterOut := fmt.Sprintf("%s|%s,%s,%s|%s,%s|%s",
+		Root.Label, Root.Tags[0], Root.Tags[1], Root.Tags[2],
+		Root.Pair[0], Root.Pair[1], Root.Next.Label)
+	fmt.Println(initOut + " :: " + afterOut)
+}
+`
+	modDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module staticglobtest\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	be, err := llvm.New(spec, backend.OptO2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer be.Close()
+	bin := filepath.Join(t.TempDir(), "static_glob_exec")
+	_, err = driver.BuildModule(driver.BuildModuleRequest{
+		ModuleDir:  modDir,
+		EntryPkg:   ".",
+		GOROOT:     runtime.GOROOT(),
+		Target:     spec,
+		Backend:    be,
+		Opts:       backend.Options{OptLevel: backend.OptO2, EmitObject: true},
+		CacheDir:   sharedTestCacheDir(t),
+		RuntimeC:   runtimeCPath(t),
+		OutputPath: bin,
+	})
+	if err != nil {
+		t.Fatalf("BuildModule failed: %v", err)
+	}
+	out, err := exec.Command(bin).CombinedOutput()
+	if err != nil {
+		t.Fatalf("run failed: %v\n%s", err, string(out))
+	}
+	got := strings.TrimSpace(string(out))
+	want := "static-root|tag-a,tag-b,tag-c|p0,p1|static-child|true :: HHHHH|tag-a,SSSSSS,tag-c|PPPPPPP,p1|CCCCCCCC"
+	if got != want {
+		t.Fatalf("static global exec mismatch:\ngot:  %q\nwant: %q", got, want)
+	}
 }
