@@ -14,23 +14,28 @@ void __llgo2_println_bool(bool v) {
 }
 
 LLGO2_RT_DEF void llgo2_format_go_float(double v, char* out, size_t out_sz, bool force_sign) {
-    if (isnan(v)) {
+    uint64_t bits = 0;
+    memcpy(&bits, &v, sizeof(bits));
+    uint64_t abs_bits = bits & 0x7FFFFFFFFFFFFFFFULL;
+    bool neg = (bits >> 63) != 0u;
+    if (abs_bits > 0x7FF0000000000000ULL) {
         snprintf(out, out_sz, "%sNaN", force_sign ? "+" : "");
         return;
     }
-    if (isinf(v)) {
-        snprintf(out, out_sz, "%sInf", signbit(v) ? "-" : "+");
+    if (abs_bits == 0x7FF0000000000000ULL) {
+        snprintf(out, out_sz, "%sInf", neg ? "-" : "+");
         return;
     }
-    if (v == 0.0) {
-        if (signbit(v) && !force_sign) {
+    if (abs_bits == 0ULL) {
+        if (neg && !force_sign) {
             snprintf(out, out_sz, "-0");
         } else {
             snprintf(out, out_sz, "%s0", force_sign ? "+" : "");
         }
         return;
     }
-    double av = fabs(v);
+    double av = 0.0;
+    memcpy(&av, &abs_bits, sizeof(av));
     if (av >= 1e6 || av < 1e-4) {
         // Go 1.26+ strconv.AppendFloat('g', -1, 64) switches to scientific notation at exp < -4 || exp >= 6.
         char tmp[64];

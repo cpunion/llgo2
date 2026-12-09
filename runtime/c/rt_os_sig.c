@@ -95,12 +95,8 @@ int32_t __llgo2_gosched(void) {
     if (cur != NULL && __llgo2_tls.no_suspend_depth == 0 &&
         atomic_load_explicit(&g_gmp_active, memory_order_relaxed) != 0u) {
         cur->requeue_tail = 1;
-        cur->leaf_frame.child = NULL;
-        cur->leaf_frame.resume_fn = gosched_leaf_resume;
-        cur->leaf_frame.state = 1;
-        cur->leaf_frame.flags = 0;
+        coro_set_leaf_frame(cur, gosched_leaf_resume);
         atomic_store_explicit(&cur->g_state, LLGO2_G_WOKEN, memory_order_release);
-        __llgo2_tls.susp_frame = &cur->leaf_frame;
         return 0;
     }
 #endif
@@ -118,6 +114,20 @@ typedef struct __attribute__((aligned(64))) {
     llgo2_sema_waiter* head;
     llgo2_sema_waiter* tail;
 } llgo2_sema_root;
+
+static inline void sema_enqueue_waiter_locked(llgo2_sema_root* root, llgo2_sema_waiter* w, bool lifo) {
+    if (lifo) {
+        w->next = root->head;
+        if (root->head) root->head->prev = w;
+        else root->tail = w;
+        root->head = w;
+    } else {
+        w->prev = root->tail;
+        if (root->tail) root->tail->next = w;
+        else root->head = w;
+        root->tail = w;
+    }
+}
 
 static llgo2_sema_root g_sema_roots[64];
 
@@ -249,42 +259,18 @@ static void llgo2_sema_acquire_impl(uint32_t* addr, bool lifo, bool lazy_detach)
             gw->handed_off = 0;
             cur_g->leaf_arg1 = lifo ? 1u : 0u;
             cur_g->leaf_arg2 = lazy_detach ? 1u : 0u;
-            if (lifo) {
-                gw->next = root->head;
-                if (root->head) root->head->prev = gw;
-                else root->tail = gw;
-                root->head = gw;
-            } else {
-                gw->prev = root->tail;
-                if (root->tail) root->tail->next = gw;
-                else root->head = gw;
-                root->tail = gw;
-            }
-            cur_g->leaf_frame.child = NULL;
-            cur_g->leaf_frame.resume_fn = sema_acquire_leaf_resume;
-            cur_g->leaf_frame.state = 1;
-            cur_g->leaf_frame.flags = 0;
+            sema_enqueue_waiter_locked(root, gw, lifo);
+            coro_set_leaf_frame(cur_g, sema_acquire_leaf_resume);
             atomic_store_explicit(&cur_g->wait_reason, LLGO2_WAIT_SEMACQUIRE, memory_order_release);
             if (__builtin_expect(prof_enabled, 0)) {
                 llgo2_prof_coro_park(cur_g, lazy_detach ? 2u : 1u);
             }
             atomic_store_explicit(&cur_g->g_state, LLGO2_G_PARKING, memory_order_release);
             llgo2_fast_unlock(&root->mu);
-            __llgo2_tls.susp_frame = &cur_g->leaf_frame;
             return;
         }
 #endif
-        if (lifo) {
-            w.next = root->head;
-            if (root->head) root->head->prev = &w;
-            else root->tail = &w;
-            root->head = &w;
-        } else {
-            w.prev = root->tail;
-            if (root->tail) root->tail->next = &w;
-            else root->head = &w;
-            root->tail = &w;
-        }
+        sema_enqueue_waiter_locked(root, &w, lifo);
         llgo2_fast_unlock(&root->mu);
 
         // Spin briefly on our stack-private wake_word (disjoint cache line from

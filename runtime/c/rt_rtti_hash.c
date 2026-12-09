@@ -116,18 +116,8 @@ static llgo2_fast_mutex g_rtti_lazy_mu = { 0 };
 
 static void llgo2_typelinks_record_batch_ex(const void* base, int64_t n, uint8_t is_rel) {
     if (!base || n <= 0) return;
-    if (g_typelink_batches_len >= g_typelink_batches_cap) {
-        int64_t nc = g_typelink_batches_cap * 2;
-        llgo2_typelink_batch* np = (llgo2_typelink_batch*)malloc(
-            (size_t)nc * sizeof(llgo2_typelink_batch));
-        if (!np) return;
-        memcpy(np, g_typelink_batches, (size_t)g_typelink_batches_len * sizeof(llgo2_typelink_batch));
-        if (g_typelink_batches != g_typelink_batches_inline) {
-            free(g_typelink_batches);
-        }
-        g_typelink_batches = np;
-        g_typelink_batches_cap = nc;
-    }
+    LLGO2_INLINE_VEC_ENSURE(llgo2_typelink_batch, g_typelink_batches, g_typelink_batches_inline,
+                            g_typelink_batches_len, g_typelink_batches_cap);
     g_typelink_batches[g_typelink_batches_len].base = base;
     g_typelink_batches[g_typelink_batches_len].n = n;
     g_typelink_batches[g_typelink_batches_len].is_rel = is_rel;
@@ -138,18 +128,8 @@ static void llgo2_typelinks_record_batch_ex(const void* base, int64_t n, uint8_t
 
 static void llgo2_rtti_record_ptr_batch(const void* base, int64_t n, uint8_t is_rel) {
     if (!base || n <= 0) return;
-    if (g_rtti_ptr_batches_len >= g_rtti_ptr_batches_cap) {
-        int64_t nc = g_rtti_ptr_batches_cap * 2;
-        llgo2_typelink_batch* np = (llgo2_typelink_batch*)malloc(
-            (size_t)nc * sizeof(llgo2_typelink_batch));
-        if (!np) return;
-        memcpy(np, g_rtti_ptr_batches, (size_t)g_rtti_ptr_batches_len * sizeof(llgo2_typelink_batch));
-        if (g_rtti_ptr_batches != g_rtti_ptr_batches_inline) {
-            free(g_rtti_ptr_batches);
-        }
-        g_rtti_ptr_batches = np;
-        g_rtti_ptr_batches_cap = nc;
-    }
+    LLGO2_INLINE_VEC_ENSURE(llgo2_typelink_batch, g_rtti_ptr_batches, g_rtti_ptr_batches_inline,
+                            g_rtti_ptr_batches_len, g_rtti_ptr_batches_cap);
     g_rtti_ptr_batches[g_rtti_ptr_batches_len].base = base;
     g_rtti_ptr_batches[g_rtti_ptr_batches_len].n = n;
     g_rtti_ptr_batches[g_rtti_ptr_batches_len].is_rel = is_rel;
@@ -318,18 +298,8 @@ void __llgo2_rtype_set_type_off_batch_rel(const int32_t* offs, int64_t n) {
 
 static void llgo2_rtti_record_method_batch(const void* a, const void* b, int64_t n, uint8_t kind) {
     if (!a || !b || n == 0) return;
-    if (g_rtti_method_batches_len >= g_rtti_method_batches_cap) {
-        int64_t nc = g_rtti_method_batches_cap * 2;
-        llgo2_rtti_method_batch* np = (llgo2_rtti_method_batch*)malloc(
-            (size_t)nc * sizeof(llgo2_rtti_method_batch));
-        if (!np) return;
-        memcpy(np, g_rtti_method_batches, (size_t)g_rtti_method_batches_len * sizeof(llgo2_rtti_method_batch));
-        if (g_rtti_method_batches != g_rtti_method_batches_inline) {
-            free(g_rtti_method_batches);
-        }
-        g_rtti_method_batches = np;
-        g_rtti_method_batches_cap = nc;
-    }
+    LLGO2_INLINE_VEC_ENSURE(llgo2_rtti_method_batch, g_rtti_method_batches, g_rtti_method_batches_inline,
+                            g_rtti_method_batches_len, g_rtti_method_batches_cap);
     g_rtti_method_batches[g_rtti_method_batches_len].a = a;
     g_rtti_method_batches[g_rtti_method_batches_len].b = b;
     g_rtti_method_batches[g_rtti_method_batches_len].n = n;

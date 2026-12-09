@@ -6,8 +6,10 @@ import "unsafe"
 
 var cgoAlwaysFalse bool
 
+//go:noinline
 func cgoUse(any) {}
 
+//go:noinline
 func cgoKeepAlive(any) {}
 
 func cgoNoCallback(bool) {}

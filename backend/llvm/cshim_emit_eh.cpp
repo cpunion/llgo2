@@ -201,7 +201,7 @@ void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
                     llvm::Value* fnPtr = builder.CreateLoad(ptrTy, fv);
                     auto* fv0Ty = llvm::FunctionType::get(llvm::Type::getVoidTy(sess->ctx), {ptrTy}, false);
                     auto* ci = builder.CreateCall(fv0Ty, fnPtr, {fv});
-                    if (!ul.is_wasm) ci->addParamAttr(0, llvm::Attribute::SwiftSelf);
+                    if (ul.useSwiftSelf()) ci->addParamAttr(0, llvm::Attribute::SwiftSelf);
                     builder.CreateBr(loopBB);
                     builder.SetInsertPoint(doneBB);
                     exitBBs[bi] = doneBB;

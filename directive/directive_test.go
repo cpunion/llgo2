@@ -6,6 +6,7 @@ func TestParseLineAndPragma(t *testing.T) {
 	lines := []string{
 		"// ordinary comment",
 		"//go:noinline",
+		"//go:uintptrkeepalive",
 		"//llgo:cdecl",
 		"// llgo:link Foo C.foo",
 		"//llgo:nonblocking",
@@ -27,7 +28,7 @@ func TestParseLineAndPragma(t *testing.T) {
 	if len(p.Errors) != 0 {
 		t.Fatalf("unexpected pragma errors: %v", p.Errors)
 	}
-	if !p.NoInline || p.CallConv != CallConvC || !p.NonBlocking || p.Locality != LocalityThread ||
+	if !p.NoInline || !p.UintptrEscape || p.CallConv != CallConvC || !p.NonBlocking || p.Locality != LocalityThread ||
 		p.Export != "Bar" || p.WasmExport != "run" || !p.SkipAll || len(p.SkipNames) != 2 ||
 		p.WasmImport == nil || p.WasmImport.Module != "env" || p.WasmImport.Name != "log" {
 		t.Fatalf("unexpected pragma state: %+v", p)
@@ -64,6 +65,9 @@ func TestDeprecatedAndErrorCases(t *testing.T) {
 	// Arguments rejected on zero-arg directives.
 	if _, _, err := ParseLine("//llgo:nonblocking fast", 5, 1); err == nil {
 		t.Fatal("expected error for //llgo:nonblocking with args")
+	}
+	if _, _, err := ParseLine("//go:uintptrkeepalive extra", 6, 1); err == nil {
+		t.Fatal("expected error for //go:uintptrkeepalive with args")
 	}
 }
 

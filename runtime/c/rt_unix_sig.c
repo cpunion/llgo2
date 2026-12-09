@@ -2,7 +2,7 @@
 
 #if LLGO2_HAS_PTHREAD
 static int g_sig_pipe[2] = { -1, -1 };
-static pthread_mutex_t g_sig_mu = PTHREAD_MUTEX_INITIALIZER;
+static llgo2_fast_mutex g_sig_mu;
 static uint8_t g_sig_ignored[65];
 static _Atomic uint8_t g_sig_enabled[65];
 static _Atomic int32_t g_sig_in_handler = 0;
@@ -90,7 +90,7 @@ static void win_sig_ensure_handler(void) {
 void __llgo2_sig_enable(uint32_t sig) {
 #if LLGO2_HAS_PTHREAD
     if (sig == 0 || sig >= 65) return;
-    pthread_mutex_lock(&g_sig_mu);
+    llgo2_fast_lock(&g_sig_mu);
     sig_ensure_pipe_locked();
     g_sig_ignored[sig] = 0;
     if (sig == (uint32_t)SIGPIPE) g_sigpipe_inherited_ign = 0;
@@ -102,7 +102,7 @@ void __llgo2_sig_enable(uint32_t sig) {
         sa.sa_flags = SA_RESTART;
         sigaction((int)sig, &sa, NULL);
     }
-    pthread_mutex_unlock(&g_sig_mu);
+    llgo2_fast_unlock(&g_sig_mu);
 #elif LLGO2_HAS_WINDOWS
     if (sig == 0 || sig >= 65) return;
     win_sig_ensure_handler();
@@ -118,7 +118,7 @@ void __llgo2_sig_enable(uint32_t sig) {
 void __llgo2_sig_disable(uint32_t sig) {
 #if LLGO2_HAS_PTHREAD
     if (sig == 0 || sig >= 65) return;
-    pthread_mutex_lock(&g_sig_mu);
+    llgo2_fast_lock(&g_sig_mu);
     g_sig_ignored[sig] = 0;
     if (sig == (uint32_t)SIGPIPE) {
         // Keep OS SIGPIPE ignored so non-stdio broken pipes still return EPIPE;
@@ -131,7 +131,7 @@ void __llgo2_sig_disable(uint32_t sig) {
         sigaction((int)sig, &sa, NULL);
     }
     atomic_store_explicit(&g_sig_enabled[sig], 0, memory_order_release);
-    pthread_mutex_unlock(&g_sig_mu);
+    llgo2_fast_unlock(&g_sig_mu);
 #elif LLGO2_HAS_WINDOWS
     if (sig == 0 || sig >= 65) return;
     llgo2_fast_lock(&g_win_sig_mu);
@@ -146,14 +146,14 @@ void __llgo2_sig_disable(uint32_t sig) {
 void __llgo2_sig_ignore(uint32_t sig) {
 #if LLGO2_HAS_PTHREAD
     if (sig == 0 || sig >= 65) return;
-    pthread_mutex_lock(&g_sig_mu);
+    llgo2_fast_lock(&g_sig_mu);
     g_sig_ignored[sig] = 1;
     atomic_store_explicit(&g_sig_enabled[sig], 0, memory_order_release);
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = SIG_IGN;
     sigaction((int)sig, &sa, NULL);
-    pthread_mutex_unlock(&g_sig_mu);
+    llgo2_fast_unlock(&g_sig_mu);
 #elif LLGO2_HAS_WINDOWS
     if (sig == 0 || sig >= 65) return;
     llgo2_fast_lock(&g_win_sig_mu);
@@ -168,7 +168,7 @@ void __llgo2_sig_ignore(uint32_t sig) {
 int32_t __llgo2_sig_ignored(uint32_t sig) {
 #if LLGO2_HAS_PTHREAD
     if (sig == 0 || sig >= 65) return 0;
-    pthread_mutex_lock(&g_sig_mu);
+    llgo2_fast_lock(&g_sig_mu);
     int32_t res = g_sig_ignored[sig] ? 1 : 0;
     if (sig == (uint32_t)SIGPIPE) {
         if (!res && g_sigpipe_inherited_ign) res = 1;
@@ -178,7 +178,7 @@ int32_t __llgo2_sig_ignored(uint32_t sig) {
             res = 1;
         }
     }
-    pthread_mutex_unlock(&g_sig_mu);
+    llgo2_fast_unlock(&g_sig_mu);
     return res;
 #elif LLGO2_HAS_WINDOWS
     if (sig == 0 || sig >= 65) return 0;
@@ -246,11 +246,11 @@ int64_t __llgo2_sig_idle_push(void) {
     while (atomic_load_explicit(&g_sig_in_handler, memory_order_acquire) > 0) {
         sched_yield();
     }
-    pthread_mutex_lock(&g_sig_mu);
+    llgo2_fast_lock(&g_sig_mu);
     uint8_t zero = 0;
     int64_t gen = atomic_fetch_add_explicit(&g_sig_idle_req, 1, memory_order_acq_rel) + 1;
     ssize_t r = write(g_sig_pipe[1], &zero, 1);
-    pthread_mutex_unlock(&g_sig_mu);
+    llgo2_fast_unlock(&g_sig_mu);
     if (r != 1) {
         atomic_fetch_add_explicit(&g_sig_idle_done, 1, memory_order_release);
     }

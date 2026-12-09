@@ -6,7 +6,6 @@
 #endif
 
 #include <inttypes.h>
-#include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -167,127 +166,9 @@ static inline uint64_t llgo2_wymix(uint64_t a, uint64_t b) {
 #endif
 }
 
-// --- Core Go Runtime Value & Descriptor Types ---
+// --- Core Go Runtime Value & Descriptor Types (shared with freestanding via rt_abi.h) ---
 
-typedef struct {
-    const char* data;
-    int64_t     len;
-} llgo2_string;
-
-typedef struct {
-    void*   data;
-    int64_t len;
-    int64_t cap;
-} llgo2_slice;
-
-typedef struct {
-    void* vtable;
-    void* data;
-} llgo2_iface;
-
-// --- Unified RTTI (Go 1.27 internal/abi.*Type + 48-byte llgo2_rtype_meta prefix) ---
-
-#define LLGO2_RTYPE_MAGIC 0x4C4C474F32525459ULL
-
-typedef struct {
-    const char* name;
-    int64_t     name_len;
-    void*       fn;
-    void*       tfn;
-} llgo2_rmethod;
-
-typedef struct {
-    int32_t name_off;
-    int32_t name_len;
-    int32_t fn_off;
-    int32_t tfn_off;
-} llgo2_rmethod_rel;
-
-static inline void* llgo2_rel_ptr(const void* base, int32_t off) {
-    return off == 0 ? NULL : (void*)((const char*)base + (intptr_t)off);
-}
-
-static inline int64_t llgo2_rmethod_count(int64_t num_methods) {
-    return num_methods < 0 ? -num_methods : num_methods;
-}
-
-static inline void llgo2_rmethod_get(const void* methods, int64_t num_methods, int64_t j,
-                                     const char** out_name, int64_t* out_len,
-                                     void** out_fn, void** out_tfn) {
-    if (num_methods < 0) {
-        const llgo2_rmethod_rel* rm = &((const llgo2_rmethod_rel*)methods)[j];
-        if (out_name) *out_name = (const char*)llgo2_rel_ptr(methods, rm->name_off);
-        if (out_len)  *out_len  = (int64_t)rm->name_len;
-        if (out_fn)   *out_fn   = llgo2_rel_ptr(methods, rm->fn_off);
-        if (out_tfn)  *out_tfn  = llgo2_rel_ptr(methods, rm->tfn_off);
-    } else {
-        const llgo2_rmethod* rm = &((const llgo2_rmethod*)methods)[j];
-        if (out_name) *out_name = rm->name;
-        if (out_len)  *out_len  = rm->name_len;
-        if (out_fn)   *out_fn   = rm->fn;
-        if (out_tfn)  *out_tfn  = rm->tfn;
-    }
-}
-
-typedef struct {
-    uint64_t             magic;
-    int64_t              hash;
-    const char*          name;        // if name_len < 0: low 32 bits hold int32_t offset relative to &meta
-    int64_t              name_len;    // <0 => relative name offset, len = -name_len
-    const llgo2_rmethod* methods;
-    int64_t              num_methods; // <0 => methods points to (-num_methods) llgo2_rmethod_rel
-} llgo2_rtype_meta;
-
-static inline const char* llgo2_rtype_meta_name(const llgo2_rtype_meta* m, int64_t* out_len) {
-    if (!m) {
-        if (out_len) *out_len = 0;
-        return NULL;
-    }
-    if (m->name_len < 0) {
-        int32_t off = 0;
-        memcpy(&off, &m->name, sizeof(off));
-        if (out_len) *out_len = -m->name_len;
-        return (const char*)llgo2_rel_ptr(m, off);
-    }
-    if (out_len) *out_len = m->name_len;
-    return m->name;
-}
-
-typedef struct llgo2_rtype {
-    int64_t  size;        // 0:  abi.Type.Size_
-    int64_t  ptrdata;     // 8:  abi.Type.PtrBytes
-    uint32_t hash32;      // 16: abi.Type.Hash
-    uint8_t  tflag;       // 20: abi.Type.TFlag
-    uint8_t  align;       // 21: abi.Type.Align_
-    uint8_t  field_align; // 22: abi.Type.FieldAlign_
-    uint8_t  kind;        // 23: abi.Type.Kind_ (low 5 bits = Go abi.Kind)
-    void*    eq_fv;       // 24: abi.Type.Equal (*funcval, 1 word)
-    void*    gcdata;      // 32: abi.Type.GCData
-    int32_t  str_off;     // 40: abi.Type.Str
-    int32_t  ptr_to_this; // 44: abi.Type.PtrToThis
-} llgo2_rtype;
-
-typedef struct {
-    int32_t  pkg_path;
-    uint16_t mcount;
-    uint16_t xcount;
-    uint32_t moff;
-    uint32_t pad;
-} llgo2_abi_uncommon;
-
-typedef struct {
-    int32_t name;
-    int32_t mtyp;
-    int32_t ifn;
-    int32_t tfn;
-} llgo2_abi_method;
-
-static inline const llgo2_rtype_meta* rtype_get_meta(const llgo2_rtype* rt) {
-    if (!rt) return NULL;
-    const llgo2_rtype_meta* m = ((const llgo2_rtype_meta*)rt) - 1;
-    if (m->magic != LLGO2_RTYPE_MAGIC) return NULL;
-    return m;
-}
+#include "rt_abi.h"
 
 static inline const char* rtype_decode_abi_name(const uint8_t* p, size_t* out_len) {
     if (!p) { *out_len = 0; return NULL; }
@@ -949,6 +830,63 @@ static inline size_t coro_frame_hash(void* p) {
     return (size_t)x;
 }
 
+static inline uint64_t llgo2_read_uleb128(const uint8_t** pp) {
+    const uint8_t* p = *pp;
+    uint64_t v = 0;
+    unsigned shift = 0;
+    for (int i = 0; i < 10; i++) {
+        uint8_t b = *p++;
+        v |= (uint64_t)(b & 0x7Fu) << shift;
+        if ((b & 0x80u) == 0) break;
+        shift += 7;
+    }
+    *pp = p;
+    return v;
+}
+
+static inline int64_t llgo2_read_sleb128(const uint8_t** pp) {
+    const uint8_t* p = *pp;
+    uint64_t v = 0;
+    unsigned shift = 0;
+    uint8_t b = 0;
+    for (int i = 0; i < 10; i++) {
+        b = *p++;
+        v |= (uint64_t)(b & 0x7Fu) << shift;
+        shift += 7;
+        if ((b & 0x80u) == 0) break;
+    }
+    if (shift < 64 && (b & 0x40u) != 0) {
+        v |= (~0ULL << shift);
+    }
+    *pp = p;
+    return (int64_t)v;
+}
+
+#define LLGO2_INLINE_VEC_ENSURE(T, ptr, inline_buf, len, cap) \
+    do { \
+        if ((len) >= (cap)) { \
+            int64_t _nc = (cap) * 2; \
+            T* _np = (T*)malloc((size_t)_nc * sizeof(T)); \
+            if (!_np) return; \
+            memcpy(_np, (ptr), (size_t)(len) * sizeof(T)); \
+            if ((ptr) != (inline_buf)) free((ptr)); \
+            (ptr) = _np; \
+            (cap) = _nc; \
+        } \
+    } while (0)
+
+static inline void coro_init_leaf_frame(llgo2_coro* c, llgo2_coro_resume_fn fn) {
+    c->leaf_frame.child = NULL;
+    c->leaf_frame.resume_fn = fn;
+    c->leaf_frame.state = 1;
+    c->leaf_frame.flags = 0;
+}
+
+static inline void coro_set_leaf_frame(llgo2_coro* c, llgo2_coro_resume_fn fn) {
+    coro_init_leaf_frame(c, fn);
+    __llgo2_tls.susp_frame = &c->leaf_frame;
+}
+
 #if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
 typedef struct {
     struct _Unwind_Exception ue;
@@ -1468,6 +1406,13 @@ LLGO2_RT_EXT llgo2_fast_mutex       g_coro_defers_mu;
 #define CORO_DEFERS_UNLOCK() ((void)0)
 #endif
 LLGO2_RT_EXT void coro_defers_grow_locked(void);
+LLGO2_RT_EXT llgo2_coro_defer_slot* llgo2_coro_defer_find_locked(void* coro_frame);
+LLGO2_RT_EXT llgo2_coro_defer_slot* llgo2_coro_defer_get_or_insert_locked(void* coro_frame);
+LLGO2_RT_EXT void llgo2_coro_defer_tombstone_locked(llgo2_coro_defer_slot* slot);
+LLGO2_RT_EXT void llgo2_capture_panic_snap_raw(bool check_fault_tramp, uintptr_t** out_pcs, uintptr_t** out_fps, int64_t* out_len);
+LLGO2_RT_EXT bool llgo2_clone_panic_snap(const uintptr_t* src_pcs, const uintptr_t* src_fps, int64_t len, uintptr_t** out_pcs, uintptr_t** out_fps, int64_t* out_len);
+LLGO2_RT_EXT bool llgo2_fp_is_direct_defer(void* caller_fp, void* self_pc, void* defer_fp, void* drain_fp);
+LLGO2_RT_EXT void llgo2_goexit_main_deadlock(void) __attribute__((noreturn));
 LLGO2_RT_EXT void panic_throw_cstr(const char* msg);
 LLGO2_RT_EXT void panic_throw_c_runtime_error(const char* msg);
 LLGO2_RT_EXT void panic_throw_runtime_error(const char* msg);

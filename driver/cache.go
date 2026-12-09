@@ -356,6 +356,14 @@ func getOrCompileRuntimeForTarget(c *Cache, runtimeC string, spec *target.Spec, 
 			maxMtime = st.ModTime().UnixNano()
 			sumSize = st.Size()
 		}
+		abiH := filepath.Join(rtDir, "rt_abi.h")
+		if st, serr := os.Stat(abiH); serr == nil {
+			rtFiles = append(rtFiles, abiH)
+			if mt := st.ModTime().UnixNano(); mt > maxMtime {
+				maxMtime = mt
+			}
+			sumSize += st.Size()
+		}
 	} else {
 		entries, err := os.ReadDir(rtDir)
 		if err == nil {

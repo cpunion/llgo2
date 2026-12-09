@@ -135,8 +135,9 @@ func buildCrossPkgInlineIndex(
 			// linkonce_odr so LLVM can inline them freely and deduplicate if kept out-of-line.
 			// Skip closures and synthetic wrappers ("$").
 			hirDirectSuspend := (fs.Flags & hir.FlagMaySuspend) != 0
-			isPlainInline := (fs.Flags&hir.FlagNoInline) == 0 && !hirDirectSuspend && fs.InlineCost <= maxCrossPkgInlineCost
-			isCoroBridgeCand := (fs.Flags&hir.FlagNoInline) == 0 && hirDirectSuspend &&
+			noInlineFlags := hir.FlagNoInline | hir.FlagUintptrEscapes
+			isPlainInline := (fs.Flags&noInlineFlags) == 0 && !hirDirectSuspend && fs.InlineCost <= maxCrossPkgInlineCost
+			isCoroBridgeCand := (fs.Flags&noInlineFlags) == 0 && hirDirectSuspend &&
 				fs.InlineCost <= 24 && !strings.Contains(sym, "[")
 			if !isEnvClosure && fs.InlineCost > 0 &&
 				(isPlainInline || isCoroBridgeCand) &&

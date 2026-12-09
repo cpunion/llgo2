@@ -548,6 +548,7 @@ struct UnitLowering {
     bool isSysVAmd64() const { return hasCap(CapSysVAmd64); }
     bool usePreserveMostCC() const { return hasCap(CapPreserveMostCC); }
     bool isNativeGoGC() const { return hasCap(CapNativeGoGC); }
+    bool useSwiftSelf() const { return !isWasm() && !isEmbedded(); }
     const char* setjmpSym() const {
         if (isWindows()) return "__llgo2_setjmp";
         if (isWasm()) return "setjmp";

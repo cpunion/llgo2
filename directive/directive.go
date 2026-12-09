@@ -65,6 +65,7 @@ const (
 	KindGoNoSplit
 	KindGoNoEscape
 	KindGoUintptrEscapes
+	KindGoUintptrKeepAlive
 	KindGoNoInterface
 	KindGoEmbed
 	KindGoWasmImport
@@ -271,6 +272,11 @@ func ParseLine(raw string, line, col uint32) (RawDirective, bool, error) {
 			return d, true, fmt.Errorf("//go:uintptrescapes does not accept arguments")
 		}
 		d.Kind = KindGoUintptrEscapes
+	case "go:uintptrkeepalive":
+		if args != "" {
+			return d, true, fmt.Errorf("//go:uintptrkeepalive does not accept arguments")
+		}
+		d.Kind = KindGoUintptrKeepAlive
 	case "go:nointerface":
 		if args != "" {
 			return d, true, fmt.Errorf("//go:nointerface does not accept arguments")
@@ -414,7 +420,7 @@ func (p *Pragma) Apply(d RawDirective, parseErr error) {
 		p.NoSplit = true
 	case KindGoNoEscape:
 		p.NoEscape = true
-	case KindGoUintptrEscapes:
+	case KindGoUintptrEscapes, KindGoUintptrKeepAlive:
 		p.UintptrEscape = true
 	case KindGoNoInterface:
 		p.NoInterface = true

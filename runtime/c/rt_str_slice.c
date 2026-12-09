@@ -174,7 +174,7 @@ void __attribute__((weak)) LLGO2_VIS_DEFAULT __llgo2_go_panic_div0(void) {}
 
 void __llgo2_panic_div0(void) {
     __llgo2_go_panic_div0();
-    panic_throw_cstr("runtime error: integer divide by zero");
+    panic_throw_c_runtime_error("runtime error: integer divide by zero");
 }
 
 // --- M3 Slice Runtime Helpers ({ ptr, i64 len, i64 cap }) ---
@@ -359,49 +359,40 @@ void __llgo2_slice_clear(void* ptr, int64_t len, int64_t elem_size) {
     memset(ptr, 0, (size_t)bytes);
 }
 
-void __llgo2_unsafe_slice_check(void* ptr, int64_t len, int64_t elem_size, int64_t is_unsigned) {
+static void unsafe_ptr_len_check(void* ptr, int64_t len, int64_t elem_size, int64_t is_unsigned,
+                                   const char* len_err, const char* nil_err) {
     if (!is_unsigned && len < 0) {
-        panic_throw_runtime_error("runtime error: unsafe.Slice: len out of range");
+        panic_throw_runtime_error(len_err);
     }
     uint64_t ulen = (uint64_t)len;
     if (ulen > (uint64_t)INT64_MAX) {
-        panic_throw_runtime_error("runtime error: unsafe.Slice: len out of range");
+        panic_throw_runtime_error(len_err);
     }
     if (!ptr) {
         if (ulen == 0) return;
-        panic_throw_runtime_error("runtime error: unsafe.Slice: ptr is nil and len is not zero");
+        panic_throw_runtime_error(nil_err);
     }
     if (elem_size <= 0 || ulen == 0) return;
     uint64_t mem = 0;
     if (__builtin_mul_overflow(ulen, (uint64_t)elem_size, &mem) || mem > ((uint64_t)1 << 48)) {
-        panic_throw_runtime_error("runtime error: unsafe.Slice: len out of range");
+        panic_throw_runtime_error(len_err);
     }
     uintptr_t avail = UINTPTR_MAX - (uintptr_t)ptr;
     if ((mem - 1) > (uint64_t)avail) {
-        panic_throw_runtime_error("runtime error: unsafe.Slice: len out of range");
+        panic_throw_runtime_error(len_err);
     }
 }
 
+void __llgo2_unsafe_slice_check(void* ptr, int64_t len, int64_t elem_size, int64_t is_unsigned) {
+    unsafe_ptr_len_check(ptr, len, elem_size, is_unsigned,
+                         "runtime error: unsafe.Slice: len out of range",
+                         "runtime error: unsafe.Slice: ptr is nil and len is not zero");
+}
+
 void __llgo2_unsafe_string_check(void* ptr, int64_t len, int64_t is_unsigned) {
-    if (!is_unsigned && len < 0) {
-        panic_throw_runtime_error("runtime error: unsafe.String: len out of range");
-    }
-    uint64_t ulen = (uint64_t)len;
-    if (ulen > (uint64_t)INT64_MAX) {
-        panic_throw_runtime_error("runtime error: unsafe.String: len out of range");
-    }
-    if (!ptr) {
-        if (ulen == 0) return;
-        panic_throw_runtime_error("runtime error: unsafe.String: ptr is nil and len is not zero");
-    }
-    if (ulen == 0) return;
-    if (ulen > ((uint64_t)1 << 48)) {
-        panic_throw_runtime_error("runtime error: unsafe.String: len out of range");
-    }
-    uintptr_t avail = UINTPTR_MAX - (uintptr_t)ptr;
-    if ((ulen - 1) > (uint64_t)avail) {
-        panic_throw_runtime_error("runtime error: unsafe.String: len out of range");
-    }
+    unsafe_ptr_len_check(ptr, len, 1, is_unsigned,
+                         "runtime error: unsafe.String: len out of range",
+                         "runtime error: unsafe.String: ptr is nil and len is not zero");
 }
 
 

@@ -221,7 +221,7 @@ struct RttiBuilder {
         if (auto* f = mod.getFunction(name)) return f;
         auto* fty = llvm::FunctionType::get(retTy, params, false);
         auto* f = llvm::Function::Create(fty, llvm::Function::ExternalLinkage, name, &mod);
-        if (!ul.isWasm()) f->addParamAttr(0, llvm::Attribute::SwiftSelf);
+        if (ul.useSwiftSelf()) f->addParamAttr(0, llvm::Attribute::SwiftSelf);
         return f;
     }
 
@@ -533,7 +533,7 @@ struct RttiBuilder {
             auto* fty = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy, ptrTy}, false);
             fn = llvm::Function::Create(fty, llvm::GlobalValue::LinkOnceODRLinkage, fnName, &mod);
             fn->setVisibility(llvm::GlobalValue::HiddenVisibility);
-            fn->addParamAttr(0, llvm::Attribute::SwiftSelf);
+            if (ul.useSwiftSelf()) fn->addParamAttr(0, llvm::Attribute::SwiftSelf);
             if (!hasIface) fn->addFnAttr(llvm::Attribute::NoUnwind);
 
             auto* entryBB = llvm::BasicBlock::Create(sess->ctx, "entry", fn);
@@ -622,7 +622,7 @@ struct RttiBuilder {
             auto* fty = llvm::FunctionType::get(wordTy, {ptrTy, ptrTy, wordTy}, false);
             fn = llvm::Function::Create(fty, llvm::GlobalValue::LinkOnceODRLinkage, fnName, &mod);
             fn->setVisibility(llvm::GlobalValue::HiddenVisibility);
-            fn->addParamAttr(0, llvm::Attribute::SwiftSelf);
+            if (ul.useSwiftSelf()) fn->addParamAttr(0, llvm::Attribute::SwiftSelf);
             if (!hasIface) fn->addFnAttr(llvm::Attribute::NoUnwind);
 
             auto* entryBB = llvm::BasicBlock::Create(sess->ctx, "entry", fn);
@@ -666,7 +666,7 @@ struct RttiBuilder {
                 } else if (sf.kind == SK_Iface) {
                     auto* efFn = getOrDeclHashFn("__llgo2_map_hasher_eface_fv");
                     auto* ci = b.CreateCall(efFn, {llvm::ConstantPointerNull::get(ptrTy), fp, h});
-                    if (!ul.isWasm()) ci->addParamAttr(0, llvm::Attribute::SwiftSelf);
+                    if (ul.useSwiftSelf()) ci->addParamAttr(0, llvm::Attribute::SwiftSelf);
                     h = ci;
                 }
             }

@@ -7,6 +7,8 @@ package runtime
 // moved the body into syscall/syscall_linux.go calling internal/runtime/syscall.Syscall6.
 
 //go:linkname syscallLinuxRawSyscall6Go122 syscall.RawSyscall6
+//go:nosplit
+//go:uintptrkeepalive
 func syscallLinuxRawSyscall6Go122(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2, err uintptr) {
 	r1 = rtLinuxSyscall6(trap, a1, a2, a3, a4, a5, a6, &err)
 	return r1, 0, err
