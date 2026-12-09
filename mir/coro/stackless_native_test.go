@@ -867,3 +867,80 @@ func TestStacklessNoSelfPtrHelperKeepsAllocOnStack(t *testing.T) {
 		}
 	}
 }
+
+func TestCanonicalTypeKeyRecursiveInterface(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg := hir.NewPackage("demo", "demo", "go1.26", spec.Fingerprint())
+	ifaceTid := hir.TypeID(len(pkg.Types))
+	pkg.Types = append(pkg.Types, hir.TypeDesc{Kind: hir.TypeInterface, Size: 16, Align: 8})
+	sigTid := hir.TypeID(len(pkg.Types))
+	pkg.Types = append(pkg.Types, hir.TypeDesc{
+		Kind: hir.TypeSignature,
+		Fields: []hir.FieldDesc{
+			{Offset: 0, Type: ifaceTid},
+			{Offset: 1, Type: ifaceTid},
+		},
+	})
+	pkg.Types[ifaceTid].Fields = []hir.FieldDesc{
+		{Name: pkg.Intern("A"), Type: sigTid},
+		{Name: pkg.Intern("B"), Type: sigTid},
+		{Name: pkg.Intern("C"), Type: sigTid},
+		{Name: pkg.Intern("D"), Type: sigTid},
+	}
+
+	got := CanonicalTypeKey(pkg, ifaceTid)
+	want := "I{A:F(I^1)->(I^1);B:F(I^1)->(I^1);C:F(I^1)->(I^1);D:F(I^1)->(I^1)}"
+	if got != want {
+		t.Fatalf("CanonicalTypeKey recursive interface mismatch:\ngot:  %s\nwant: %s", got, want)
+	}
+}
+
+func TestNativeCoroSpillSlotColoring(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg := hir.NewPackage("demo", "demo", "go1.26", spec.Fingerprint())
+	intTid := hir.TypeID(len(pkg.Types))
+	pkg.Types = append(pkg.Types, hir.TypeDesc{Kind: hir.TypeInt, Size: 8, Align: 8})
+	chanTid := hir.TypeID(len(pkg.Types))
+	pkg.Types = append(pkg.Types, hir.TypeDesc{Kind: hir.TypeChan, Size: 8, Align: 8, PtrBytes: 8, HasPointers: true, Elem: intTid})
+
+	fn := mir.NewFunc("demo.seqSuspends", spec)
+	ch := fn.Emit(0, mir.OpParam, chanTid, 0, "ch", 0, 1)
+	c1 := fn.Emit(0, mir.OpConstInt, intTid, 1, "", 0, 1)
+
+	// Three strictly sequential suspend sites with disjoint int spill values a1, a2, a3.
+	r1 := fn.Emit(0, mir.OpChanRecv, intTid, 8, "", 0, 2, ch, mir.ValueID(0))
+	a1 := fn.Emit(0, mir.OpAdd, intTid, 0, "", 0, 2, r1, c1)
+	r2 := fn.Emit(0, mir.OpChanRecv, intTid, 8, "", 0, 3, ch, r1)
+	s1 := fn.Emit(0, mir.OpAdd, intTid, 0, "", 0, 3, a1, r2) // a1 dies here!
+	a2 := fn.Emit(0, mir.OpAdd, intTid, 0, "", 0, 4, s1, c1)
+	r3 := fn.Emit(0, mir.OpChanRecv, intTid, 8, "", 0, 5, ch, r2)
+	s2 := fn.Emit(0, mir.OpAdd, intTid, 0, "", 0, 5, a2, r3) // a2 dies here!
+	a3 := fn.Emit(0, mir.OpAdd, intTid, 0, "", 0, 6, s2, c1)
+	r4 := fn.Emit(0, mir.OpChanRecv, intTid, 8, "", 0, 7, ch, r3)
+	s3 := fn.Emit(0, mir.OpAdd, intTid, 0, "", 0, 7, a3, r4) // a3 dies here!
+	fn.SetReturn(0, s3, r4)
+
+	sites := []mir.ValueID{r1, r2, r3, r4}
+	liveAcross := computeLiveAcrossSuspends(fn, sites)
+	fl := buildNativeFrameLayout(fn, pkg, sites, liveAcross, false, 8)
+
+	f1, ok1 := fl.SpillField[a1]
+	f2, ok2 := fl.SpillField[a2]
+	f3, ok3 := fl.SpillField[a3]
+	if !ok1 || !ok2 || !ok3 {
+		t.Fatalf("expected a1, a2, a3 to be spilled, got ok=(%v,%v,%v)", ok1, ok2, ok3)
+	}
+	if f1 != f2 || f2 != f3 {
+		t.Fatalf("expected disjoint-lifetime spills a1, a2, a3 to coalesce into 1 frame slot, got fields (%d, %d, %d)", f1, f2, f3)
+	}
+	// Frame should have 4 header fields + 1 chan param + 1 coalesced int slot = 6 fields (40 bytes).
+	if len(fl.Fields) != 6 {
+		t.Fatalf("expected 6 packed frame fields (4 hdr + ch + 1 colored int), got %d (size=%d)", len(fl.Fields), fl.Size)
+	}
+}

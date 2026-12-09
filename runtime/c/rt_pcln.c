@@ -457,9 +457,9 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
         if (n_seen < 1024) seen_gids[n_seen++] = gid;
         uint64_t cgid = c ? c->creator_gid : 0ULL;
         uintptr_t cpcs[3] = {
-            c ? c->creator_pcs[0] : 0,
-            c ? c->creator_pcs[1] : 0,
-            c ? c->creator_pcs[2] : 0,
+            c ? c->creator_pc : 0,
+            0,
+            0,
         };
         uint8_t wr = atomic_load_explicit(&m->wait_reason, memory_order_acquire);
         uintptr_t pfp = atomic_load_explicit(&m->parked_fp, memory_order_acquire);
@@ -590,9 +590,9 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
                 out[pos + 0] = (uintptr_t)gid;
                 out[pos + 1] = (uintptr_t)wr;
                 out[pos + 2] = (uintptr_t)cgid;
-                out[pos + 3] = c ? c->creator_pcs[0] : 0;
-                out[pos + 4] = c ? c->creator_pcs[1] : 0;
-                out[pos + 5] = c ? c->creator_pcs[2] : 0;
+                out[pos + 3] = c ? c->creator_pc : 0;
+                out[pos + 4] = 0;
+                out[pos + 5] = 0;
                 out[pos + 6] = (uintptr_t)npc;
                 memcpy(out + pos + 7, tmp_pcs, (size_t)npc * sizeof(uintptr_t));
             } else {
@@ -631,9 +631,9 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
         if (n_seen < 1024) seen_gids[n_seen++] = gid;
         uint64_t cgid = c ? c->creator_gid : 0ULL;
         uintptr_t cpcs[3] = {
-            c ? c->creator_pcs[0] : 0,
-            c ? c->creator_pcs[1] : 0,
-            c ? c->creator_pcs[2] : 0,
+            c ? c->creator_pc : 0,
+            0,
+            0,
         };
         uint8_t wr = atomic_load_explicit(&m->wait_reason, memory_order_acquire);
         uintptr_t pfp = atomic_load_explicit(&m->parked_fp, memory_order_acquire);
@@ -724,9 +724,9 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
                 out[pos + 0] = (uintptr_t)gid;
                 out[pos + 1] = (uintptr_t)wr;
                 out[pos + 2] = (uintptr_t)cgid;
-                out[pos + 3] = c ? c->creator_pcs[0] : 0;
-                out[pos + 4] = c ? c->creator_pcs[1] : 0;
-                out[pos + 5] = c ? c->creator_pcs[2] : 0;
+                out[pos + 3] = c ? c->creator_pc : 0;
+                out[pos + 4] = 0;
+                out[pos + 5] = 0;
                 out[pos + 6] = (uintptr_t)npc;
                 memcpy(out + pos + 7, tmp_pcs, (size_t)npc * sizeof(uintptr_t));
             } else {
@@ -778,9 +778,9 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
                     out[pos + 0] = (uintptr_t)gid;
                     out[pos + 1] = (uintptr_t)wr;
                     out[pos + 2] = (uintptr_t)c->creator_gid;
-                    out[pos + 3] = c->creator_pcs[0];
-                    out[pos + 4] = c->creator_pcs[1];
-                    out[pos + 5] = c->creator_pcs[2];
+                    out[pos + 3] = c->creator_pc;
+                    out[pos + 4] = 0;
+                    out[pos + 5] = 0;
                     out[pos + 6] = (uintptr_t)nchain;
                     for (int64_t ci = 0; ci < nchain; ci++) {
                         out[pos + 7 + ci] = chain_pcs[nchain - 1 - ci];

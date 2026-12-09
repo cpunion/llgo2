@@ -1418,6 +1418,10 @@ func llgo2WinGetProcAddressAddr() unsafe.Pointer
 					oldReflectSplit := "\t\t\t\t\tcase abiStepStack:\n\t\t\t\t\t\tpanic(\"register-based return value has stack component\")"
 					newReflectSplit := "\t\t\t\t\tcase abiStepStack:\n\t\t\t\t\t\tmemmove(add(v.ptr, st.offset, \"precomputed value offset\"), add(ptr, st.stkOff, \"precomputed stack arg offset\"), st.size)"
 					pf.Sources[i].Src = strings.Replace(pf.Sources[i].Src, oldReflectSplit, newReflectSplit, 1)
+
+					oldReflectCall := "\t// Call.\n\tcall(frametype, fn, stackArgs, uint32(frametype.Size()), uint32(abid.retOffset), uint32(frameSize), &regArgs)"
+					newReflectCall := "\t// Call.\n\tllgo2ReflectCall(t, abid, frametype, fn, stackArgs, uint32(frametype.Size()), uint32(abid.retOffset), uint32(frameSize), &regArgs)"
+					pf.Sources[i].Src = strings.Replace(pf.Sources[i].Src, oldReflectCall, newReflectCall, 1)
 				}
 			}
 		}
@@ -1485,9 +1489,13 @@ func newAbiDesc(t *funcType, rcvr *abi.Type) abiDesc {
 	return abiDesc{in, out, stackCallArgsSize, retOffset, spill, stackPtrs, inRegPtrs, abi.IntArgRegBitmap{}}
 }
 
-func llgo2DispatchAMD64SRet(abid abiDesc, frame unsafe.Pointer, retValid *bool, regs *abi.RegArgs, invoke func(unsafe.Pointer)) {
+func llgo2DispatchAMD64SRet(abid abiDesc, frame unsafe.Pointer, retValid *bool, regs *abi.RegArgs, mfCtxt *makeFuncImpl, mvCtxt *methodValue) {
 	if abid.ret.stackBytes == 0 {
-		invoke(frame)
+		if mvCtxt != nil {
+			callMethod(mvCtxt, frame, retValid, regs)
+		} else {
+			callReflect(mfCtxt, frame, retValid, regs)
+		}
 		return
 	}
 	sretBuf := unsafe.Pointer(regs.Ints[0])
@@ -1497,7 +1505,11 @@ func llgo2DispatchAMD64SRet(abid abiDesc, frame unsafe.Pointer, retValid *bool, 
 	if abid.stackCallArgsSize > 0 && frame != nil {
 		copy(buf[:abid.stackCallArgsSize], unsafe.Slice((*byte)(frame), abid.stackCallArgsSize))
 	}
-	invoke(unsafe.Pointer(&buf[0]))
+	if mvCtxt != nil {
+		callMethod(mvCtxt, unsafe.Pointer(&buf[0]), retValid, regs)
+	} else {
+		callReflect(mfCtxt, unsafe.Pointer(&buf[0]), retValid, regs)
+	}
 	if *retValid && sretBuf != nil {
 		copy(unsafe.Slice((*byte)(sretBuf), abid.ret.stackBytes), buf[abid.retOffset:total])
 	}
@@ -1509,32 +1521,40 @@ func llgo2DispatchAMD64SRet(abid abiDesc, frame unsafe.Pointer, retValid *bool, 
 	defer llgo2CoroNoSuspendExit()
 	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
 	_, _, abid := funcLayout(ctxt.ftyp, nil)
-	llgo2DispatchAMD64SRet(abid, frame, retValid, regs, func(f unsafe.Pointer) {
-		callReflect(ctxt, f, retValid, regs)
-	})`
+	llgo2DispatchAMD64SRet(abid, frame, retValid, regs, ctxt, nil)`
 			callMethodBody = `	_ = sretBuf
 	llgo2CoroNoSuspendEnter()
 	defer llgo2CoroNoSuspendExit()
 	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
 	_, ftyp, _ := methodReceiver("call", ctxt.rcvr, ctxt.method)
 	_, _, abid := funcLayout(ftyp, nil)
-	llgo2DispatchAMD64SRet(abid, frame, retValid, regs, func(f unsafe.Pointer) {
-		callMethod(ctxt, f, retValid, regs)
-	})`
+	llgo2DispatchAMD64SRet(abid, frame, retValid, regs, nil, ctxt)`
 		} else if intRegs > 0 {
 			amd64Extra = `
-func llgo2DispatchSRet(abid abiDesc, frame, sretBuf unsafe.Pointer, retValid *bool, invoke func(unsafe.Pointer)) {
+func llgo2DispatchSRet(abid abiDesc, frame, sretBuf unsafe.Pointer, retValid *bool, regs *abi.RegArgs, mfCtxt *makeFuncImpl, mvCtxt *methodValue) {
 	if sretBuf == nil {
-		invoke(frame)
+		if mvCtxt != nil {
+			callMethod(mvCtxt, frame, retValid, regs)
+		} else {
+			callReflect(mfCtxt, frame, retValid, regs)
+		}
 		return
 	}
 	if abid.stackCallArgsSize == 0 && abid.retOffset == 0 {
-		invoke(sretBuf)
+		if mvCtxt != nil {
+			callMethod(mvCtxt, sretBuf, retValid, regs)
+		} else {
+			callReflect(mfCtxt, sretBuf, retValid, regs)
+		}
 		return
 	}
 	total := abid.retOffset + abid.ret.stackBytes
 	if total == 0 {
-		invoke(frame)
+		if mvCtxt != nil {
+			callMethod(mvCtxt, frame, retValid, regs)
+		} else {
+			callReflect(mfCtxt, frame, retValid, regs)
+		}
 		return
 	}
 	words := make([]unsafe.Pointer, (total+goarch.PtrSize-1)/goarch.PtrSize)
@@ -1542,7 +1562,11 @@ func llgo2DispatchSRet(abid abiDesc, frame, sretBuf unsafe.Pointer, retValid *bo
 	if abid.stackCallArgsSize > 0 && frame != nil {
 		copy(buf[:abid.stackCallArgsSize], unsafe.Slice((*byte)(frame), abid.stackCallArgsSize))
 	}
-	invoke(unsafe.Pointer(&buf[0]))
+	if mvCtxt != nil {
+		callMethod(mvCtxt, unsafe.Pointer(&buf[0]), retValid, regs)
+	} else {
+		callReflect(mfCtxt, unsafe.Pointer(&buf[0]), retValid, regs)
+	}
 	if *retValid && abid.ret.stackBytes > 0 {
 		copy(unsafe.Slice((*byte)(sretBuf), abid.ret.stackBytes), buf[abid.retOffset:total])
 	}
@@ -1552,17 +1576,13 @@ func llgo2DispatchSRet(abid abiDesc, frame, sretBuf unsafe.Pointer, retValid *bo
 	defer llgo2CoroNoSuspendExit()
 	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
 	_, _, abid := funcLayout(ctxt.ftyp, nil)
-	llgo2DispatchSRet(abid, frame, sretBuf, retValid, func(f unsafe.Pointer) {
-		callReflect(ctxt, f, retValid, regs)
-	})`
+	llgo2DispatchSRet(abid, frame, sretBuf, retValid, regs, ctxt, nil)`
 			callMethodBody = `	llgo2CoroNoSuspendEnter()
 	defer llgo2CoroNoSuspendExit()
 	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
 	_, ftyp, _ := methodReceiver("call", ctxt.rcvr, ctxt.method)
 	_, _, abid := funcLayout(ftyp, nil)
-	llgo2DispatchSRet(abid, frame, sretBuf, retValid, func(f unsafe.Pointer) {
-		callMethod(ctxt, f, retValid, regs)
-	})`
+	llgo2DispatchSRet(abid, frame, sretBuf, retValid, regs, nil, ctxt)`
 		}
 		splitExtra := ""
 		if intRegs > 0 {
@@ -1700,6 +1720,153 @@ func (a *abiSeq) assignFloatNSplit(offset, size uintptr, n int, spill *uintptr) 
 			stkOff: a.stackBytes,
 		})
 		a.stackBytes += size
+	}
+}
+
+//go:linkname llgo2ReflectcallRaw C.__llgo2_reflectcall
+func llgo2ReflectcallRaw(stackArgsType, fn, stackArgs unsafe.Pointer, stackArgsSize, stackRetOffset, frameSize uint32, regArgs unsafe.Pointer)
+
+//go:linkname llgo2CoroTakeSusp C.__llgo2_coro_take_susp
+func llgo2CoroTakeSusp() unsafe.Pointer
+
+//go:linkname llgo2CoroAwaitChild C.__llgo2_coro_await_child
+func llgo2CoroAwaitChild(child, retBuf unsafe.Pointer)
+
+//go:linkname llgo2AllocGC C.__llgo2_alloc_gc
+func llgo2AllocGC(size, ptrdata int64, bitmap uint64) unsafe.Pointer
+
+// llgo2ReflectCall invokes fn directly without pinning an OS thread when the
+// target is a stackless MaySuspend Go function. Fast path (synchronous or
+// non-blocking): 1 TLS load + zero allocations. Slow path (target suspends):
+// suspends the calling goroutine stacklessly via llgo2CoroAwaitChild and
+// unpacks the flat return buffer back into (stackArgs, regArgs).
+func llgo2ReflectCall(t *funcType, abid abiDesc, frametype *abi.Type, fn, stackArgs unsafe.Pointer, stackArgsSize, stackRetOffset, frameSize uint32, regArgs *abi.RegArgs) {
+	outs := t.OutSlice()
+	if len(outs) > 1 {
+		var retSize uintptr
+		var maxAlign uintptr = 1
+		var hasPtrs bool
+		for _, ot := range outs {
+			al := uintptr(ot.Align())
+			if al == 0 {
+				al = 1
+			}
+			if al > maxAlign {
+				maxAlign = al
+			}
+			retSize = align(retSize, al)
+			retSize += ot.Size()
+			if ot.Pointers() {
+				hasPtrs = true
+			}
+		}
+		if hasPtrs && align(retSize, maxAlign) > 64*goarch.PtrSize {
+			call(frametype, fn, stackArgs, stackArgsSize, stackRetOffset, frameSize, regArgs)
+			return
+		}
+	}
+
+	llgo2ReflectcallRaw(unsafe.Pointer(frametype), fn, stackArgs, stackArgsSize, stackRetOffset, frameSize, unsafe.Pointer(regArgs))
+	child := llgo2CoroTakeSusp()
+	if child == nil {
+		return
+	}
+
+	var retBuf unsafe.Pointer
+	if len(outs) == 1 {
+		if outs[0].Size() > 0 {
+			retBuf = unsafe_New(outs[0])
+		}
+	} else if len(outs) > 1 {
+		var retSize uintptr
+		var maxAlign uintptr = 1
+		var hasPtrs bool
+		for _, ot := range outs {
+			al := uintptr(ot.Align())
+			if al == 0 {
+				al = 1
+			}
+			if al > maxAlign {
+				maxAlign = al
+			}
+			retSize = align(retSize, al)
+			retSize += ot.Size()
+			if ot.Pointers() {
+				hasPtrs = true
+			}
+		}
+		if retSize > 0 {
+			retSize = align(retSize, maxAlign)
+			if !hasPtrs {
+				b := make([]byte, retSize)
+				retBuf = unsafe.Pointer(&b[0])
+			} else {
+				var bv bitVector
+				var off uintptr
+				var ptrEnd uintptr
+				for _, ot := range outs {
+					al := uintptr(ot.Align())
+					if al == 0 {
+						al = 1
+					}
+					off = align(off, al)
+					if ot.Pointers() {
+						addTypeBits(&bv, off, ot)
+						end := off + ot.PtrBytes
+						if end > ptrEnd {
+							ptrEnd = end
+						}
+					}
+					off += ot.Size()
+				}
+				var bmp uint64
+				nwords := uint32(ptrEnd / goarch.PtrSize)
+				for w := uint32(0); w < nwords && w < 64; w++ {
+					if w < bv.n && (bv.data[w/8]&(1<<(w%%8))) != 0 {
+						bmp |= uint64(1) << w
+					}
+				}
+				retBuf = llgo2AllocGC(int64(retSize), int64(ptrEnd), bmp)
+			}
+		}
+	}
+
+	llgo2CoroAwaitChild(child, retBuf)
+
+	if len(outs) == 0 || retBuf == nil {
+		return
+	}
+	var off uintptr
+	for i, ot := range outs {
+		al := uintptr(ot.Align())
+		if al == 0 {
+			al = 1
+		}
+		off = align(off, al)
+		if ot.Size() > 0 {
+			srcBase := add(retBuf, off, "reflect async ret")
+			for _, st := range abid.ret.stepsForValue(i) {
+				src := add(srcBase, st.offset, "reflect async ret field")
+				switch st.kind {
+				case abiStepStack:
+					if ot.Pointers() && st.size == ot.Size() && st.offset == 0 {
+						typedmemmove(ot, add(stackArgs, st.stkOff, "reflect async stack ret"), srcBase)
+					} else {
+						memmove(add(stackArgs, st.stkOff, "reflect async stack ret"), src, st.size)
+					}
+				case abiStepIntReg:
+					regArgs.Ints[st.ireg] = 0
+					intToReg(regArgs, st.ireg, st.size, src)
+				case abiStepPointer:
+					p := *(*unsafe.Pointer)(src)
+					regArgs.Ints[st.ireg] = uintptr(p)
+					regArgs.Ptrs[st.ireg] = p
+				case abiStepFloatReg:
+					floatToReg(regArgs, st.freg, st.size, src)
+				}
+			}
+		}
+		off += ot.Size()
 	}
 }
 `, naturalStackAlign)

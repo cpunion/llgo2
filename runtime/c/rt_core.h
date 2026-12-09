@@ -828,7 +828,17 @@ typedef struct llgo2_sema_waiter {
     uint8_t                   handed_off;
 } llgo2_sema_waiter;
 
-// Slim pure M:N stackless goroutine descriptor (ZERO mmap stacks!).
+// Lazily allocated per-goroutine profiling state (allocated only when block or
+// mutex profiling is active; attached permanently to the pooled llgo2_coro slot
+// so concurrent pprof snapshots never race with free()).
+typedef struct llgo2_coro_prof {
+    _Atomic int64_t wait_t0;
+    int32_t         nstk;
+    uint8_t         wait_kind; // 0=none, 1=block, 2=mutex
+    uintptr_t       stk[16];
+} llgo2_coro_prof;
+
+// Slim pure M:N stackless goroutine descriptor (ZERO mmap stacks, ~304B on 64-bit).
 typedef struct llgo2_coro {
     llgo2_coro_entry_fn   entry_fn;
     void*                 arg_ptr;        // GC-traced initial arg before first suspend
@@ -840,14 +850,32 @@ typedef struct llgo2_coro {
     void*                 cached_sel_state; // Reusable GC-traced llgo2_select_state* (0 alloc on repeated select!)
     uint64_t              leaf_arg1;      // mode / elem_size / ticket / lifo
     uint64_t              leaf_arg2;
-    uint64_t              leaf_buf[4];    // 32B inline channel handoff buffer!
-    llgo2_sudog           inline_sg;
-    llgo2_sema_waiter     leaf_sema;      // Inline semaphore waiter (zero alloc!)
-    struct llgo2_coro*    leaf_notify_next;
-    void*                 leaf_notify_lp;
-    uint32_t              leaf_notify_ticket;
+    // Mutually-exclusive inline wait state (a goroutine blocks in at most one
+    // wait queue at a time: channel send/recv, semaphore, or notifyList).
+    union {
+        struct {
+            llgo2_sudog inline_sg;
+            uint64_t    leaf_buf[4];      // 32B inline channel handoff buffer!
+        };
+        llgo2_sema_waiter leaf_sema;      // Inline semaphore waiter (zero alloc!)
+        struct {
+            struct llgo2_coro* leaf_notify_next;
+            void*              leaf_notify_lp;
+            uint32_t           leaf_notify_ticket;
+        };
+    };
+    uint64_t              gid;
+    uint64_t              creator_gid;
+    uintptr_t             creator_pc;
+    llgo2_synctest_bubble* bubble;
+    llgo2_select_node*    select_nodes;   // Lazily allocated ONLY if legacy select used!
+    void*                 prof_label;
+    _Atomic(llgo2_coro_prof*) prof;       // Lazily allocated ONLY when block/mutex profiling enabled!
     _Atomic uint32_t      g_state;
     _Atomic uint32_t      m_park_futex;   // Guard 1: futex woken when park_on_m == 1
+    llgo2_fast_mutex      select_park_mu;
+    _Atomic uint32_t      select_done;
+    _Atomic uint32_t      select_in_flight;
     uint8_t               park_on_m;      // Guard 1: 1 while blocked in M-fallback (no_suspend_depth > 0)
     uint8_t               handoff_done;
     uint8_t               done;
@@ -859,21 +887,12 @@ typedef struct llgo2_coro {
     uint8_t               select_overflow;
     uint8_t               panic_on_fault;
     _Atomic uint8_t       wait_reason;
-    uint64_t              gid;
-    uint64_t              creator_gid;
-    uintptr_t             creator_pcs[3];
-    llgo2_synctest_bubble* bubble;
     _Atomic uint8_t       durably_blocked;
-    llgo2_fast_mutex      select_park_mu;
-    _Atomic uint32_t      select_done;
-    _Atomic uint32_t      select_in_flight;
-    llgo2_select_node*    select_nodes;   // Lazily allocated ONLY if legacy select used!
-    void*                 prof_label;
-    _Atomic int64_t       prof_wait_t0;
-    uint8_t               prof_wait_kind; // 0=none, 1=block, 2=mutex
-    int32_t               prof_nstk;
-    uintptr_t             prof_stk[16];
 } llgo2_coro;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && UINTPTR_MAX > 0xFFFFFFFFu
+_Static_assert(sizeof(llgo2_coro) <= 320, "llgo2_coro slim footprint regression (>320B)");
+#endif
 
 // ptrdata-prefix layout: buf, handoff_buf, sel_shards & recvq_shards are the ONLY
 // GC-traced pointers (ptrdata = 4 * sizeof(void*), bitmap = 15). Channels live on the
@@ -1249,7 +1268,9 @@ void  __llgo2_coro_nosuspend_enter(void);
 void  __llgo2_coro_nosuspend_exit(void);
 LLGO2_RT_EXT void llgo2_coro_park_on_m_fallback(llgo2_coro* cur, void* ret_out);
 void* __llgo2_coro_get_susp(void);
+void* __llgo2_coro_take_susp(void);
 void  __llgo2_coro_set_susp(void* frame);
+void  __llgo2_coro_await_child(void* child, void* ret_buf);
 int32_t __llgo2_coro_resume_child(void* child, void* ret_out);
 int32_t __llgo2_coro_select_resume(void* child, int64_t* out_chosen, void** case_ptrs, int64_t ncases, uint64_t is_send_mask);
 void* __llgo2_eh_dyn_defer_save(void* list);
@@ -1292,34 +1313,45 @@ static inline void llgo2_prof_coro_park(llgo2_coro* c, uint8_t kind) {
         ? (atomic_load_explicit(&__llgo2_pprof_mutex_rate, memory_order_relaxed) > 0)
         : (atomic_load_explicit(&__llgo2_pprof_block_rate, memory_order_relaxed) > 0);
     if (__builtin_expect(!enabled, 1)) {
-        atomic_store_explicit(&c->prof_wait_t0, 0, memory_order_relaxed);
-        c->prof_wait_kind = 0;
+        llgo2_coro_prof* p = atomic_load_explicit(&c->prof, memory_order_relaxed);
+        if (__builtin_expect(p != NULL, 0)) {
+            atomic_store_explicit(&p->wait_t0, 0, memory_order_relaxed);
+            p->wait_kind = 0;
+        }
         return;
     }
+    llgo2_coro_prof* p = atomic_load_explicit(&c->prof, memory_order_acquire);
+    if (__builtin_expect(!p, 0)) {
+        p = (llgo2_coro_prof*)calloc(1, sizeof(llgo2_coro_prof));
+        if (!p) return;
+        atomic_store_explicit(&c->prof, p, memory_order_release);
+    }
     int64_t (*bt)(uintptr_t*, int64_t) = __llgo2_pprof_backtrace_fn;
-    c->prof_nstk = bt ? (int32_t)bt(c->prof_stk, 16) : 0;
-    c->prof_wait_kind = kind;
+    p->nstk = bt ? (int32_t)bt(p->stk, 16) : 0;
+    p->wait_kind = kind;
     int64_t now = __llgo2_nanotime();
     if (now == 0) now = 1;
-    atomic_store_explicit(&c->prof_wait_t0, now, memory_order_release);
+    atomic_store_explicit(&p->wait_t0, now, memory_order_release);
 }
 
 static inline void llgo2_prof_coro_wake(llgo2_coro* c) {
     if (!c) return;
-    int64_t t0 = atomic_load_explicit(&c->prof_wait_t0, memory_order_relaxed);
+    llgo2_coro_prof* p = atomic_load_explicit(&c->prof, memory_order_acquire);
+    if (__builtin_expect(!p, 1)) return;
+    int64_t t0 = atomic_load_explicit(&p->wait_t0, memory_order_relaxed);
     if (__builtin_expect(t0 == 0, 1)) return;
-    t0 = atomic_exchange_explicit(&c->prof_wait_t0, 0, memory_order_acq_rel);
+    t0 = atomic_exchange_explicit(&p->wait_t0, 0, memory_order_acq_rel);
     if (t0 == 0) return;
-    uint8_t kind = c->prof_wait_kind;
-    c->prof_wait_kind = 0;
+    uint8_t kind = p->wait_kind;
+    p->wait_kind = 0;
     int64_t dt = __llgo2_nanotime() - t0;
     if (dt < 1) dt = 1;
     if (kind == 2u) {
         void (*fn)(int64_t, const uintptr_t*, int32_t) = __llgo2_pprof_mutex_stk_fn;
-        if (fn) fn(dt, c->prof_stk, c->prof_nstk);
+        if (fn) fn(dt, p->stk, p->nstk);
     } else if (kind == 1u) {
         void (*fn)(int64_t, const uintptr_t*, int32_t) = __llgo2_pprof_block_stk_fn;
-        if (fn) fn(dt, c->prof_stk, c->prof_nstk);
+        if (fn) fn(dt, p->stk, p->nstk);
     }
 }
 LLGO2_RT_EXT llgo2_coro* __llgo2_cur_g(void);

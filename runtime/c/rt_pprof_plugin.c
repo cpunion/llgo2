@@ -618,9 +618,10 @@ static void pprof_emit_coro_slot(llgo2_coro* c, llgo2_coro* cur,
                                   cur_stk, cur_n, cur_stk[0], __llgo2_pprof_get_label());
         return;
     }
-    if (c->prof_nstk > 0) {
+    llgo2_coro_prof* p = atomic_load_explicit(&c->prof, memory_order_acquire);
+    if (p && p->nstk > 0) {
         pprof_emit_goroutine_slot(out_pcs, out_depths, out_labels, max_g, max_frames, total,
-                                  c->prof_stk, c->prof_nstk, cur_stk[0], c->prof_label);
+                                  p->stk, p->nstk, cur_stk[0], c->prof_label);
         return;
     }
     uintptr_t fb[4];
@@ -628,9 +629,7 @@ static void pprof_emit_coro_slot(llgo2_coro* c, llgo2_coro* cur,
     if (c->frame && ((llgo2_coro_frame_hdr*)c->frame)->resume_fn) {
         fb[fn++] = (uintptr_t)((llgo2_coro_frame_hdr*)c->frame)->resume_fn;
     }
-    for (int k = 0; k < 3; k++) {
-        if (c->creator_pcs[k]) fb[fn++] = c->creator_pcs[k];
-    }
+    if (c->creator_pc) fb[fn++] = c->creator_pc;
     if (fn == 0) fb[fn++] = (uintptr_t)c->entry_fn;
     pprof_emit_goroutine_slot(out_pcs, out_depths, out_labels, max_g, max_frames, total,
                               fb, fn, cur_stk[0], c->prof_label);

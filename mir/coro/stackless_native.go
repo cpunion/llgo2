@@ -45,7 +45,7 @@ func IsLeafSuspendSym(sym string) bool {
 		"sync.runtime_notifyListWait", "runtime.syncNotifyListWait", "__llgo2_notify_wait",
 		"internal/synctest.Wait", "testing/synctest.Wait",
 		"__llgo2_selectgo", "__llgo2_chan_send_blocking", "__llgo2_chan_recv_blocking",
-		"__llgo2_coro_select_park_blocking",
+		"__llgo2_coro_select_park_blocking", "__llgo2_coro_await_child",
 		"reflect.rselect", "reflect.chanrecv", "reflect.chansend",
 		"reflect.Value.Recv", "reflect.Value.Send", "reflect.Select":
 		return true
@@ -57,10 +57,11 @@ func IsLeafSuspendSym(sym string) bool {
 // type so interface method & closure signature matching between driver (HIR)
 // and mir/coro (MIR) is 100% identical and avoids false cross-signature collisions.
 func CanonicalTypeKey(pkg *hir.Package, tid hir.TypeID) string {
-	return canonicalTypeKeyDepth(pkg, tid, 0)
+	var seenBuf [8]hir.TypeID
+	return canonicalTypeKeyDepth(pkg, tid, 0, seenBuf[:0])
 }
 
-func canonicalTypeKeyDepth(pkg *hir.Package, tid hir.TypeID, depth int) string {
+func canonicalTypeKeyDepth(pkg *hir.Package, tid hir.TypeID, depth int, seen []hir.TypeID) string {
 	if pkg == nil || tid == 0 || int(tid) >= len(pkg.Types) {
 		return "void"
 	}
@@ -108,17 +109,17 @@ func canonicalTypeKeyDepth(pkg *hir.Package, tid hir.TypeID, depth int) string {
 	case hir.TypeUnsafePtr:
 		return "p"
 	case hir.TypePointer:
-		return "*" + canonicalTypeKeyDepth(pkg, td.Elem, depth+1)
+		return "*" + canonicalTypeKeyDepth(pkg, td.Elem, depth+1, seen)
 	case hir.TypeSlice:
-		return "[]" + canonicalTypeKeyDepth(pkg, td.Elem, depth+1)
+		return "[]" + canonicalTypeKeyDepth(pkg, td.Elem, depth+1, seen)
 	case hir.TypeArray:
-		return fmt.Sprintf("[%d]%s", td.Len, canonicalTypeKeyDepth(pkg, td.Elem, depth+1))
+		return fmt.Sprintf("[%d]%s", td.Len, canonicalTypeKeyDepth(pkg, td.Elem, depth+1, seen))
 	case hir.TypeMap:
-		return "M[" + canonicalTypeKeyDepth(pkg, td.Key, depth+1) + "]" + canonicalTypeKeyDepth(pkg, td.Elem, depth+1)
+		return "M[" + canonicalTypeKeyDepth(pkg, td.Key, depth+1, seen) + "]" + canonicalTypeKeyDepth(pkg, td.Elem, depth+1, seen)
 	case hir.TypeChan:
-		return "C<" + canonicalTypeKeyDepth(pkg, td.Elem, depth+1) + ">"
+		return "C<" + canonicalTypeKeyDepth(pkg, td.Elem, depth+1, seen) + ">"
 	case hir.TypeVector:
-		return fmt.Sprintf("V%d<%s>", td.Len, canonicalTypeKeyDepth(pkg, td.Elem, depth+1))
+		return fmt.Sprintf("V%d<%s>", td.Len, canonicalTypeKeyDepth(pkg, td.Elem, depth+1, seen))
 	case hir.TypeStruct:
 		if name := pkg.Str(td.Name); name != "" {
 			return "S:" + name
@@ -131,7 +132,7 @@ func canonicalTypeKeyDepth(pkg *hir.Package, tid hir.TypeID, depth int) string {
 			}
 			sb.WriteString(pkg.Str(f.Name))
 			sb.WriteByte(':')
-			sb.WriteString(canonicalTypeKeyDepth(pkg, f.Type, depth+1))
+			sb.WriteString(canonicalTypeKeyDepth(pkg, f.Type, depth+1, seen))
 		}
 		sb.WriteByte('}')
 		return sb.String()
@@ -139,6 +140,12 @@ func canonicalTypeKeyDepth(pkg *hir.Package, tid hir.TypeID, depth int) string {
 		if len(td.Fields) == 0 {
 			return "any"
 		}
+		for k := len(seen) - 1; k >= 0; k-- {
+			if seen[k] == tid {
+				return fmt.Sprintf("I^%d", len(seen)-k)
+			}
+		}
+		nextSeen := append(seen, tid)
 		var sb strings.Builder
 		sb.WriteString("I{")
 		for i, f := range td.Fields {
@@ -147,12 +154,12 @@ func canonicalTypeKeyDepth(pkg *hir.Package, tid hir.TypeID, depth int) string {
 			}
 			sb.WriteString(stripPkgQualMethod(pkg.Str(f.Name)))
 			sb.WriteByte(':')
-			sb.WriteString(canonicalTypeKeyDepth(pkg, f.Type, depth+1))
+			sb.WriteString(canonicalTypeKeyDepth(pkg, f.Type, depth+1, nextSeen))
 		}
 		sb.WriteByte('}')
 		return sb.String()
 	case hir.TypeSignature:
-		return canonicalSigFieldsKey(pkg, td.Fields, depth+1)
+		return canonicalSigFieldsKey(pkg, td.Fields, depth+1, seen)
 	case hir.TypeTuple:
 		var sb strings.Builder
 		sb.WriteByte('(')
@@ -160,7 +167,7 @@ func canonicalTypeKeyDepth(pkg *hir.Package, tid hir.TypeID, depth int) string {
 			if i > 0 {
 				sb.WriteByte(',')
 			}
-			sb.WriteString(canonicalTypeKeyDepth(pkg, f.Type, depth+1))
+			sb.WriteString(canonicalTypeKeyDepth(pkg, f.Type, depth+1, seen))
 		}
 		sb.WriteByte(')')
 		return sb.String()
@@ -176,7 +183,7 @@ func stripPkgQualMethod(mname string) string {
 	return mname
 }
 
-func canonicalSigFieldsKey(pkg *hir.Package, fields []hir.FieldDesc, depth int) string {
+func canonicalSigFieldsKey(pkg *hir.Package, fields []hir.FieldDesc, depth int, seen []hir.TypeID) string {
 	var sb strings.Builder
 	sb.WriteString("F(")
 	first := true
@@ -188,7 +195,7 @@ func canonicalSigFieldsKey(pkg *hir.Package, fields []hir.FieldDesc, depth int) 
 			sb.WriteByte(',')
 		}
 		first = false
-		sb.WriteString(canonicalTypeKeyDepth(pkg, f.Type, depth))
+		sb.WriteString(canonicalTypeKeyDepth(pkg, f.Type, depth, seen))
 	}
 	sb.WriteString(")->(")
 	first = true
@@ -200,7 +207,7 @@ func canonicalSigFieldsKey(pkg *hir.Package, fields []hir.FieldDesc, depth int) 
 			sb.WriteByte(',')
 		}
 		first = false
-		sb.WriteString(canonicalTypeKeyDepth(pkg, f.Type, depth))
+		sb.WriteString(canonicalTypeKeyDepth(pkg, f.Type, depth, seen))
 	}
 	sb.WriteByte(')')
 	return sb.String()
@@ -208,20 +215,22 @@ func canonicalSigFieldsKey(pkg *hir.Package, fields []hir.FieldDesc, depth int) 
 
 // CanonicalFuncSigKey builds a canonical key from explicit param & result TypeID slices.
 func CanonicalFuncSigKey(pkg *hir.Package, params, results []hir.TypeID) string {
+	var seenBuf [8]hir.TypeID
+	seen := seenBuf[:0]
 	var sb strings.Builder
 	sb.WriteString("F(")
 	for i, pt := range params {
 		if i > 0 {
 			sb.WriteByte(',')
 		}
-		sb.WriteString(canonicalTypeKeyDepth(pkg, pt, 0))
+		sb.WriteString(canonicalTypeKeyDepth(pkg, pt, 0, seen))
 	}
 	sb.WriteString(")->(")
 	for i, rt := range results {
 		if i > 0 {
 			sb.WriteByte(',')
 		}
-		sb.WriteString(canonicalTypeKeyDepth(pkg, rt, 0))
+		sb.WriteString(canonicalTypeKeyDepth(pkg, rt, 0, seen))
 	}
 	sb.WriteByte(')')
 	return sb.String()
@@ -231,7 +240,8 @@ func CanonicalFuncSigKey(pkg *hir.Package, params, results []hir.TypeID) string 
 // back to explicit arg/result types when sigTid is not a TypeSignature).
 func CanonicalSigTypeKey(pkg *hir.Package, sigTid hir.TypeID, fallbackParams []hir.TypeID, fallbackRet hir.TypeID) string {
 	if pkg != nil && sigTid != 0 && int(sigTid) < len(pkg.Types) && pkg.Types[sigTid].Kind == hir.TypeSignature {
-		return canonicalSigFieldsKey(pkg, pkg.Types[sigTid].Fields, 0)
+		var seenBuf [8]hir.TypeID
+		return canonicalSigFieldsKey(pkg, pkg.Types[sigTid].Fields, 0, seenBuf[:0])
 	}
 	return CanonicalFuncSigKey(pkg, fallbackParams, flattenRetTypes(pkg, fallbackRet))
 }
@@ -2069,6 +2079,11 @@ func buildNativeFrameLayout(
 		allSpillCands = append(allSpillCands, liveAcross...)
 		allSpillCands = append(allSpillCands, extraBases...)
 	}
+	type spillCand struct {
+		vid mir.ValueID
+		tid hir.TypeID
+	}
+	var cands []spillCand
 	for _, vid := range allSpillCands {
 		v := &fn.Values[vid]
 		if v.Op == mir.OpAlloc || v.Op == mir.OpInitMem || ((v.Flags&mir.FlagIsMem) != 0 && v.Type == 0) {
@@ -2085,14 +2100,65 @@ func buildNativeFrameLayout(
 		if isVoidType(pkg, v.Type) {
 			continue
 		}
-		id := vid
 		spillTid := v.Type
 		if v.Op == mir.OpHeapAlloc || v.Op == mir.OpFieldAddr || v.Op == mir.OpSliceElemAddr || v.Op == mir.OpUnsafeAdd {
 			spillTid = rawPtrTid
 		}
-		addField(fmt.Sprintf("spill_v%d", id), spillTid, func(fidx int32) {
-			fl.SpillField[id] = fidx
-		})
+		cands = append(cands, spillCand{vid: vid, tid: spillTid})
+	}
+
+	// Exact SSA interference-graph slot coloring: when two spill candidates share
+	// the exact same HIR type (identical size, align, and GC pointer bitmap) and
+	// have strictly non-overlapping live ranges, coalesce them into one frame slot.
+	if len(cands) >= 2 && len(cands) <= 128 && len(unwindBlks) == 0 {
+		candVids := make([]mir.ValueID, len(cands))
+		for i, c := range cands {
+			candVids[i] = c.vid
+		}
+		interf := computeSpillInterference(fn, candVids)
+		type spillGroup struct {
+			tid     hir.TypeID
+			members [2]uint64
+			vids    []mir.ValueID
+		}
+		var groups []spillGroup
+		for ci, c := range cands {
+			bitW, bitM := ci>>6, uint64(1)<<uint(ci&63)
+			placed := false
+			for gi := range groups {
+				if groups[gi].tid != c.tid {
+					continue
+				}
+				if (groups[gi].members[0]&interf[ci][0]) == 0 && (groups[gi].members[1]&interf[ci][1]) == 0 {
+					groups[gi].members[bitW] |= bitM
+					groups[gi].vids = append(groups[gi].vids, c.vid)
+					placed = true
+					break
+				}
+			}
+			if !placed {
+				var g spillGroup
+				g.tid = c.tid
+				g.members[bitW] = bitM
+				g.vids = []mir.ValueID{c.vid}
+				groups = append(groups, g)
+			}
+		}
+		for gi := range groups {
+			vids := groups[gi].vids
+			addField(fmt.Sprintf("spill_v%d", vids[0]), groups[gi].tid, func(fidx int32) {
+				for _, mv := range vids {
+					fl.SpillField[mv] = fidx
+				}
+			})
+		}
+	} else {
+		for _, c := range cands {
+			id := c.vid
+			addField(fmt.Sprintf("spill_v%d", id), c.tid, func(fidx int32) {
+				fl.SpillField[id] = fidx
+			})
+		}
 	}
 
 	// Uniform 24-byte llgo2_coro_frame_hdr at offset 0:
@@ -2122,6 +2188,189 @@ func buildNativeFrameLayout(
 	fl.PtrBitmap = packed.PtrBitmap
 	fl.Fields = packed.Fields
 	return fl
+}
+
+// computeSpillInterference builds the exact symmetric SSA interference matrix
+// for up to 128 spill candidates (including rematerialized OpFieldAddr root
+// bases and predecessor-edge OpPhi inputs).
+func computeSpillInterference(fn *mir.Func, cands []mir.ValueID) [][2]uint64 {
+	m := len(cands)
+	interf := make([][2]uint64, m)
+	nBlks := len(fn.Blocks)
+	nVals := len(fn.Values)
+	if m < 2 || nBlks == 0 {
+		return interf
+	}
+	candIdx := make(map[mir.ValueID]int, m)
+	for i, vid := range cands {
+		candIdx[vid] = i
+	}
+	resolveBase := func(u mir.ValueID) mir.ValueID {
+		cur := u
+		for depth := 0; depth < 16 && int(cur) < nVals && fn.Values[cur].Op == mir.OpFieldAddr; depth++ {
+			fargs := fn.ValueArgs(cur)
+			if len(fargs) < 1 {
+				break
+			}
+			cur = fargs[0]
+		}
+		return cur
+	}
+	setBit := func(bs *[2]uint64, idx int) {
+		bs[idx>>6] |= uint64(1) << uint(idx&63)
+	}
+	clrBit := func(bs *[2]uint64, idx int) {
+		bs[idx>>6] &^= uint64(1) << uint(idx&63)
+	}
+	addInterf := func(a int, live [2]uint64) {
+		aw, am := a>>6, uint64(1)<<uint(a&63)
+		live[aw] &^= am
+		interf[a][0] |= live[0]
+		interf[a][1] |= live[1]
+		for w := 0; w < 2; w++ {
+			bits := live[w]
+			for bits != 0 {
+				low := bits & -bits
+				b := w*64
+				for tmp := low >> 1; tmp != 0; tmp >>= 1 {
+					b++
+				}
+				interf[b][aw] |= am
+				bits &^= low
+			}
+		}
+	}
+
+	// Precompute per-block def/use (non-phi) and per-predecessor phi uses.
+	blkUse := make([][2]uint64, nBlks)
+	blkDef := make([][2]uint64, nBlks)
+	blkPhiDef := make([][2]uint64, nBlks)
+	type phiEdge struct {
+		pred int
+		cidx int
+	}
+	var phiEdges []phiEdge
+
+	for bi := 0; bi < nBlks; bi++ {
+		b := &fn.Blocks[bi]
+		for _, vid := range b.Values {
+			v := &fn.Values[vid]
+			if v.Op == mir.OpPhi {
+				if (v.Flags & mir.FlagIsMem) != 0 {
+					continue
+				}
+				if ci, ok := candIdx[vid]; ok {
+					setBit(&blkPhiDef[bi], ci)
+				}
+				args := fn.ValueArgs(vid)
+				for pi, pred := range b.Preds {
+					if pi < len(args) && int(pred) >= 0 && int(pred) < nBlks {
+						if ci, ok := candIdx[resolveBase(args[pi])]; ok {
+							phiEdges = append(phiEdges, phiEdge{pred: int(pred), cidx: ci})
+						}
+					}
+				}
+				continue
+			}
+			for _, u := range fn.ValueArgs(vid) {
+				if ci, ok := candIdx[resolveBase(u)]; ok {
+					if (blkDef[bi][ci>>6] & (uint64(1) << uint(ci&63))) == 0 {
+						setBit(&blkUse[bi], ci)
+					}
+				}
+			}
+			if ci, ok := candIdx[vid]; ok {
+				setBit(&blkDef[bi], ci)
+			}
+		}
+		if b.Cond != mir.NoValue {
+			if ci, ok := candIdx[resolveBase(b.Cond)]; ok {
+				if (blkDef[bi][ci>>6] & (uint64(1) << uint(ci&63))) == 0 {
+					setBit(&blkUse[bi], ci)
+				}
+			}
+		}
+		if b.RetVal != mir.NoValue {
+			if ci, ok := candIdx[resolveBase(b.RetVal)]; ok {
+				if (blkDef[bi][ci>>6] & (uint64(1) << uint(ci&63))) == 0 {
+					setBit(&blkUse[bi], ci)
+				}
+			}
+		}
+	}
+
+	liveIn := make([][2]uint64, nBlks)
+	liveOut := make([][2]uint64, nBlks)
+	for _, pe := range phiEdges {
+		setBit(&liveOut[pe.pred], pe.cidx)
+	}
+	for changed := true; changed; {
+		changed = false
+		for bi := nBlks - 1; bi >= 0; bi-- {
+			out := liveOut[bi]
+			for _, s := range fn.Blocks[bi].Succs {
+				si := int(s)
+				if si >= 0 && si < nBlks {
+					out[0] |= liveIn[si][0] &^ blkPhiDef[si][0]
+					out[1] |= liveIn[si][1] &^ blkPhiDef[si][1]
+				}
+			}
+			in0 := blkUse[bi][0] | (out[0] &^ blkDef[bi][0]) | blkPhiDef[bi][0]
+			in1 := blkUse[bi][1] | (out[1] &^ blkDef[bi][1]) | blkPhiDef[bi][1]
+			if out != liveOut[bi] || in0 != liveIn[bi][0] || in1 != liveIn[bi][1] {
+				liveOut[bi] = out
+				liveIn[bi] = [2]uint64{in0, in1}
+				changed = true
+			}
+		}
+	}
+
+	// Backward pass per block to populate exact interference edges.
+	for bi := 0; bi < nBlks; bi++ {
+		b := &fn.Blocks[bi]
+		live := liveOut[bi]
+		if b.Cond != mir.NoValue {
+			if ci, ok := candIdx[resolveBase(b.Cond)]; ok {
+				setBit(&live, ci)
+			}
+		}
+		if b.RetVal != mir.NoValue {
+			if ci, ok := candIdx[resolveBase(b.RetVal)]; ok {
+				setBit(&live, ci)
+			}
+		}
+		for p := len(b.Values) - 1; p >= 0; p-- {
+			vid := b.Values[p]
+			v := &fn.Values[vid]
+			if v.Op == mir.OpPhi {
+				continue
+			}
+			if ci, ok := candIdx[vid]; ok {
+				addInterf(ci, live)
+				clrBit(&live, ci)
+			}
+			for _, u := range fn.ValueArgs(vid) {
+				if ci, ok := candIdx[resolveBase(u)]; ok {
+					setBit(&live, ci)
+				}
+			}
+		}
+		// All OpPhi defs at block entry execute in parallel and interfere with
+		// each other and with all remaining live-in values.
+		if blkPhiDef[bi][0] != 0 || blkPhiDef[bi][1] != 0 {
+			allLive := [2]uint64{live[0] | blkPhiDef[bi][0], live[1] | blkPhiDef[bi][1]}
+			for _, vid := range b.Values {
+				v := &fn.Values[vid]
+				if v.Op != mir.OpPhi || (v.Flags&mir.FlagIsMem) != 0 {
+					continue
+				}
+				if ci, ok := candIdx[vid]; ok {
+					addInterf(ci, allLive)
+				}
+			}
+		}
+	}
+	return interf
 }
 
 // hasSuspendInLoop reports whether any suspend site lies inside a CFG cycle.
@@ -2226,9 +2475,10 @@ func lowerSingleBodyNativeCoro(
 	// Split fast-path F$coro (omitResume=true) from cold resume state-machine F$rescoro
 	// (MinSize+Cold) when suspend sites lie inside a loop so hot loop CFGs stay 100%
 	// reducible (enabling LLVM LICM, LoopRotate, and clean RAGreedy allocation).
-	// Capping loop-split $rescoro at <= 20 suspend sites keeps tight interpreter/I/O
-	// loops reducible while avoiding cold code bloat on huge multi-site state machines.
-	splitLoop := !optSize && hasSuspendInLoop(orig, sites) && len(sites) <= 20
+	// Capping loop-split $rescoro at <= 20 suspend sites and <= 600 MIR values keeps
+	// tight interpreter/I/O loops reducible while avoiding cold code bloat on huge
+	// multi-site state machines.
+	splitLoop := !optSize && hasSuspendInLoop(orig, sites) && len(sites) <= 20 && len(orig.Values) <= 600
 	resumeBodyName := ""
 	resumeTarget := bodyName
 	if splitLoop {
@@ -2337,17 +2587,27 @@ func lowerSingleBodyNativeCoro(
 			entryMem = la
 		}
 
+		// Build deduplicated physical spill slots so colored disjoint-lifetime
+		// SSA values share a single OpAlloc/OpFieldAddr and copy once per suspend.
+		var uniqueSpillFields []int32
+		localSpillByField := make(map[int32]mir.ValueID, len(spillEntries))
 		localSpill := make(map[mir.ValueID]mir.ValueID, len(spillEntries))
 		for _, se := range spillEntries {
-			if localFrame != mir.NoValue {
-				localSpill[se.origVid] = bf.Emit(0, mir.OpFieldAddr, fl.StructTypeID, int64(se.fidx), "", 0, orig.Line, localFrame)
-			} else {
-				ff := fl.Fields[se.fidx]
-				ls := bf.Emit(0, mir.OpAlloc, ff.Type, 0, fmt.Sprintf(".spill_%d", se.origVid), 0, orig.Line, entryMem)
-				localSpill[se.origVid] = ls
-				entryMem = ls
+			ls, ok := localSpillByField[se.fidx]
+			if !ok {
+				if localFrame != mir.NoValue {
+					ls = bf.Emit(0, mir.OpFieldAddr, fl.StructTypeID, int64(se.fidx), "", 0, orig.Line, localFrame)
+				} else {
+					ff := fl.Fields[se.fidx]
+					ls = bf.Emit(0, mir.OpAlloc, ff.Type, 0, fmt.Sprintf(".spill_%d", se.fidx), 0, orig.Line, entryMem)
+					entryMem = ls
+				}
+				localSpillByField[se.fidx] = ls
+				uniqueSpillFields = append(uniqueSpillFields, se.fidx)
 			}
+			localSpill[se.origVid] = ls
 		}
+		sort.Slice(uniqueSpillFields, func(i, j int) bool { return uniqueSpillFields[i] < uniqueSpillFields[j] })
 
 		// Pre-allocate ONE reusable resume return-buffer stack slot per distinct return type
 		// (only needed in bodies that include resume dispatch).
@@ -2509,10 +2769,10 @@ func lowerSingleBodyNativeCoro(
 					lv := bf.Emit(blk, mir.OpLoad, ff.Type, 0, "", 0, line, localAlloc[ae.origVid], mem)
 					mem = emitStoreFrameField(blk, mem, fPtr, ae.fidx, lv, line)
 				}
-				for _, se := range spillEntries {
-					ff := fl.Fields[se.fidx]
-					lv := bf.Emit(blk, mir.OpLoad, ff.Type, 0, "", 0, line, localSpill[se.origVid], mem)
-					mem = emitStoreFrameField(blk, mem, fPtr, se.fidx, lv, line)
+				for _, fidx := range uniqueSpillFields {
+					ff := fl.Fields[fidx]
+					lv := bf.Emit(blk, mir.OpLoad, ff.Type, 0, "", 0, line, localSpillByField[fidx], mem)
+					mem = emitStoreFrameField(blk, mem, fPtr, fidx, lv, line)
 				}
 			}
 			if fl.DynDeferField >= 0 {
@@ -2538,11 +2798,11 @@ func lowerSingleBodyNativeCoro(
 					lv := bf.Emit(blk, mir.OpLoad, ff.Type, 0, "", 0, line, fptr, mem)
 					mem = bf.Emit(blk, mir.OpStore, 0, 0, "", 0, line, localAlloc[ae.origVid], lv, mem)
 				}
-				for _, se := range spillEntries {
-					ff := fl.Fields[se.fidx]
-					fptr := bf.Emit(blk, mir.OpFieldAddr, fl.StructTypeID, int64(se.fidx), "", 0, line, fPtr)
+				for _, fidx := range uniqueSpillFields {
+					ff := fl.Fields[fidx]
+					fptr := bf.Emit(blk, mir.OpFieldAddr, fl.StructTypeID, int64(fidx), "", 0, line, fPtr)
 					lv := bf.Emit(blk, mir.OpLoad, ff.Type, 0, "", 0, line, fptr, mem)
-					mem = bf.Emit(blk, mir.OpStore, 0, 0, "", 0, line, localSpill[se.origVid], lv, mem)
+					mem = bf.Emit(blk, mir.OpStore, 0, 0, "", 0, line, localSpillByField[fidx], lv, mem)
 				}
 			}
 			if fl.DynDeferField >= 0 {
