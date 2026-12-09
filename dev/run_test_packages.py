@@ -104,7 +104,7 @@ def main() -> int:
         flush=True,
     )
 
-    def run_one(pkg: str) -> tuple[str, int, str]:
+    def run_one(pkg: str, pkg_jobs: int = args.pkg_jobs) -> tuple[str, int, str]:
         if test_go_mod and (pkg == "test" or pkg.startswith("test/")):
             run_cwd = root / "test"
             sub = pkg.removeprefix("test/") if pkg.startswith("test/") else ""
@@ -113,8 +113,8 @@ def main() -> int:
             run_cwd = root
             pkg_arg = "./" + pkg
         cmd = [llgo2_bin, "test", "-O", args.opt]
-        if args.pkg_jobs > 0:
-            cmd.extend(["-p", str(args.pkg_jobs)])
+        if pkg_jobs > 0:
+            cmd.extend(["-p", str(pkg_jobs)])
         cmd.append(pkg_arg)
         try:
             proc = subprocess.run(
@@ -165,10 +165,15 @@ def main() -> int:
         for pkg in packages:
             record(*run_one(pkg))
     else:
-        # Warm up shared stdlib/runtime build cache with the first package before fanning out.
-        record(*run_one(packages[0]))
+        # Warm up shared stdlib/runtime build cache serially (preferring test/go so
+        # runtime/testing/fmt/os/reflect/sync/time are compiled once at full width
+        # and test/go runs without CPU/memory contention) before fanning out.
+        warm_idx = packages.index("test/go") if "test/go" in packages else 0
+        warm_pkg = packages[warm_idx]
+        rest = [p for i, p in enumerate(packages) if i != warm_idx]
+        record(*run_one(warm_pkg, pkg_jobs=0))
         with ThreadPoolExecutor(max_workers=jobs) as pool:
-            futs = [pool.submit(run_one, pkg) for pkg in packages[1:]]
+            futs = [pool.submit(run_one, pkg) for pkg in rest]
             for fut in as_completed(futs):
                 record(*fut.result())
 

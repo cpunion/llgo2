@@ -43,6 +43,7 @@ var (
 	flagLimit         = flag.Int("limit", 0, "maximum number of matching cases to run")
 	flagShardI        = flag.Int("shard-index", 0, "0-based shard index used to partition matching cases")
 	flagShardN        = flag.Int("shard-total", 1, "number of shards used to partition matching cases")
+	flagJobs          = flag.Int("jobs", 1, "number of GOROOT cases to run concurrently")
 	flagKeep          = flag.Bool("keepwork", false, "keep temporary work directories for debugging")
 	flagDirMode       = flag.String("directive-mode", "legacy", "case discovery mode: legacy, ci, runlike, or coverage")
 	flagDirective     = flag.String("directives", "", "comma-separated directive filter within the selected mode")
@@ -352,20 +353,54 @@ func TestGoRootRunCases(t *testing.T) {
 		}
 		return
 	}
-	t.Setenv("STDLIB_IMPORTCFG", writeStdlibImportCfg(t, goCmd))
-	t.Setenv("LLGO2_ROOT", repoRoot)
+	jobs := *flagJobs
+	if jobs < 1 {
+		jobs = 1
+	}
+	setTestEnv := func(k, v string) {
+		old, had := os.LookupEnv(k)
+		_ = os.Setenv(k, v)
+		t.Cleanup(func() {
+			if had {
+				_ = os.Setenv(k, old)
+			} else {
+				_ = os.Unsetenv(k)
+			}
+		})
+	}
+	setTestEnv("STDLIB_IMPORTCFG", writeStdlibImportCfg(t, goCmd))
+	setTestEnv("LLGO2_ROOT", repoRoot)
 
 	llgoBin := *flagLLGO
 	if llgoBin == "" {
 		llgoBin = buildLLGOBinary(t, repoRoot, goCmd)
 	}
 
-	fmt.Fprintf(os.Stderr, "goroot=%s goversion=%s platform=%s wasm_profile=%s shard=%d/%d cases=%d directive_mode=%s\n", goroot, envInfo.GOVERSION, targetPlatform, *flagWasmProfile, *flagShardI, *flagShardN, len(cases), mode.Name)
+	fmt.Fprintf(os.Stderr, "goroot=%s goversion=%s platform=%s wasm_profile=%s shard=%d/%d cases=%d jobs=%d directive_mode=%s\n", goroot, envInfo.GOVERSION, targetPlatform, *flagWasmProfile, *flagShardI, *flagShardN, len(cases), jobs, mode.Name)
 	progress, stopProgress := startGorootProgress(len(cases), *flagProgress)
 	defer stopProgress()
+	var sem chan struct{}
+	var heavyMu sync.RWMutex
+	if jobs > 1 {
+		sem = make(chan struct{}, jobs)
+	}
 	for i, tc := range cases {
+		i := i
 		tc := tc
 		t.Run(tc.RelPath, func(t *testing.T) {
+			if jobs > 1 && i > 0 {
+				t.Parallel()
+				isHeavy := tc.RelPath == "rangegen.go" || tc.RelPath == "gcgort.go"
+				if isHeavy {
+					heavyMu.Lock()
+					defer heavyMu.Unlock()
+				} else {
+					heavyMu.RLock()
+					defer heavyMu.RUnlock()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+				}
+			}
 			progress.StartCase(i+1, tc.RelPath)
 			defer progress.FinishCase(tc.RelPath)
 			match, reason := xfails.Match(envInfo.GOVERSION, targetPlatform, tc)
@@ -463,8 +498,12 @@ func classifyCaseResult(err error, xfail, flaky bool) caseResult {
 	}
 }
 
+var caseResultMu sync.Mutex
+
 func writeCaseResult(w io.Writer, tc testCase, result caseResult) {
+	caseResultMu.Lock()
 	fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", caseResultPrefix, tc.RelPath, tc.Directive, result)
+	caseResultMu.Unlock()
 }
 
 func toolchainGoCommand(goroot, goos string) string {

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1011,12 +1012,17 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 
 	tReach := time.Now()
 	cgWorkers := runtime.GOMAXPROCS(0)
+	if v := strings.TrimSpace(os.Getenv("LLGO2_JOBS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n < cgWorkers {
+			cgWorkers = n
+		}
+	}
 	if cgWorkers > 12 {
 		cgWorkers = 12 // Avoid trapping giant LLVM -O2 units on slower efficiency cores.
 	}
 	llvmSemCap := cgWorkers
-	if llvmSemCap < 4 {
-		llvmSemCap = 4
+	if llvmSemCap < 1 {
+		llvmSemCap = 1
 	}
 	llvmSem := make(chan struct{}, llvmSemCap)
 	cgErr := builddag.Run(context.Background(), codegenNodes, cgWorkers, func(ctx context.Context, impPath string) error {
