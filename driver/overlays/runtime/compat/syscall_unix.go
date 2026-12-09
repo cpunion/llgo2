@@ -18,5 +18,10 @@ func syscallSyscalln(fn uintptr, args ...uintptr) (r1, r2, err uintptr) {
 //go:nosplit
 //go:uintptrkeepalive
 func syscallRawsyscalln(fn uintptr, args ...uintptr) (r1, r2, err uintptr) {
-	return syscallSyscalln(fn, args...)
+	var p *uintptr
+	if len(args) > 0 {
+		p = &args[0]
+	}
+	err = rtDarwinRawSyscallN(fn, p, int64(len(args)), &r1, &r2)
+	return r1, r2, err
 }

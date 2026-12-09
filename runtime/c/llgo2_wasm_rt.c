@@ -1207,6 +1207,28 @@ bool __llgo2_gc_is_heap_ptr(void* p) {
 
 void* __llgo2_alloc(int64_t size) { return __llgo2_alloc_gc(size, 0, 0); }
 void* __llgo2_alloc_gc_noscan_raw(int64_t size) { return __llgo2_alloc_gc(size, 0, 0); }
+void* __llgo2_alloc_gc_ext(int64_t size, int64_t ptrdata, const uint8_t* gcdata) {
+    uint64_t bm = 0;
+    if (ptrdata > 0) {
+        if (gcdata) {
+            uint64_t nw = (uint64_t)((ptrdata + (int64_t)sizeof(void*) - 1) / (int64_t)sizeof(void*));
+            size_t nb = (size_t)((nw + 7u) >> 3);
+            if (nb > 8u) nb = 8u;
+            for (size_t i = 0; i < nb; i++) bm |= ((uint64_t)gcdata[i]) << (i * 8u);
+        } else {
+            bm = ~0ULL;
+        }
+    }
+    return __llgo2_alloc_gc(size, ptrdata, bm);
+}
+void* __llgo2_alloc_gc_typed(const void* elem_rt_raw, int64_t n) {
+    if (n <= 0) n = 1;
+    const llgo2_rtype* rt = (const llgo2_rtype*)elem_rt_raw;
+    if (!rt || rt->size <= 0) return &__llgo2_zerobase;
+    int64_t total = (int64_t)rt->size * n;
+    if (rt->ptrdata <= 0) return __llgo2_alloc_gc(total, 0, 0);
+    return __llgo2_alloc_gc(total, total, ~0ULL);
+}
 int32_t __llgo2_set_gc_percent(int32_t in) { int32_t o = g_rt_gc_percent; g_rt_gc_percent = in; return o; }
 int64_t __llgo2_set_memory_limit(int64_t in) { (void)in; return (int64_t)0x7fffffffffffffffLL; }
 void __llgo2_free_os_memory(void) { __llgo2_gc_collect(); }
@@ -2418,6 +2440,12 @@ uintptr_t __llgo2_linux_syscall6(uintptr_t trap, uintptr_t a1, uintptr_t a2, uin
     if (err_out) *err_out = 38;
     return (uintptr_t)-1;
 }
+uintptr_t __llgo2_linux_rawsyscall6(uintptr_t trap, uintptr_t a1, uintptr_t a2, uintptr_t a3,
+                                    uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t* err_out) {
+    (void)trap; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    if (err_out) *err_out = 38;
+    return (uintptr_t)-1;
+}
 uintptr_t __llgo2_linux_raw_vfork_syscall(uintptr_t trap, uintptr_t a1, uintptr_t a2, uintptr_t a3,
                                           uintptr_t* err_out) {
     (void)trap; (void)a1; (void)a2; (void)a3;
@@ -2534,11 +2562,19 @@ __attribute__((weak)) void __llgo2_str_concat(llgo2_wasm_str* out, const void* p
 
 __attribute__((weak)) void* __llgo2_slice_make_data(int64_t elem_size, int64_t len, int64_t cap) {
     if (len < 0 || cap < len) __builtin_trap();
+    bool elem_has_ptr = (elem_size > 0);
+    if (elem_size < 0) elem_size = -elem_size;
+    if (elem_size < (int64_t)sizeof(void*)) elem_has_ptr = false;
     if (elem_size <= 0 || cap == 0) return &__llgo2_zerobase;
     int64_t total = cap * elem_size;
-    int64_t ptrdata = (elem_size < (int64_t)sizeof(void*)) ? 0 : total;
-    uint64_t bitmap = (elem_size < (int64_t)sizeof(void*)) ? 0ULL : ~0ULL;
+    int64_t ptrdata = elem_has_ptr ? total : 0;
+    uint64_t bitmap = elem_has_ptr ? ~0ULL : 0ULL;
     return __llgo2_alloc_gc(total, ptrdata, bitmap);
+}
+
+__attribute__((weak)) void* __llgo2_slice_make_data_typed(const void* elem_rt, int64_t elem_size, int64_t len, int64_t cap) {
+    (void)elem_rt;
+    return __llgo2_slice_make_data(elem_size, len, cap);
 }
 
 __attribute__((weak)) void __llgo2_slice_make(llgo2_wasm_slice* out, int64_t elem_size, int64_t len, int64_t cap) {
@@ -2549,6 +2585,9 @@ __attribute__((weak)) void __llgo2_slice_make(llgo2_wasm_slice* out, int64_t ele
 
 __attribute__((weak)) void __llgo2_slice_grow(llgo2_wasm_slice* s, int64_t elem_size, int64_t new_len) {
     if (new_len < 0) __builtin_trap();
+    bool elem_has_ptr = (elem_size > 0);
+    if (elem_size < 0) elem_size = -elem_size;
+    if (elem_size < (int64_t)sizeof(void*)) elem_has_ptr = false;
     if (elem_size <= 0) {
         if (!s->data && new_len > 0) s->data = &__llgo2_zerobase;
         s->len = (llgo2_word_t)new_len;
@@ -2566,8 +2605,8 @@ __attribute__((weak)) void __llgo2_slice_grow(llgo2_wasm_slice* s, int64_t elem_
     int64_t new_cap = s->cap > 0 ? (int64_t)s->cap * 2 : 4;
     if (new_cap < new_len) new_cap = new_len;
     int64_t total = new_cap * elem_size;
-    int64_t ptrdata = (elem_size < (int64_t)sizeof(void*)) ? 0 : total;
-    uint64_t bitmap = (elem_size < (int64_t)sizeof(void*)) ? 0ULL : ~0ULL;
+    int64_t ptrdata = elem_has_ptr ? total : 0;
+    uint64_t bitmap = elem_has_ptr ? ~0ULL : 0ULL;
     void* nbuf = __llgo2_alloc_gc(total, ptrdata, bitmap);
     if (s->data && s->len > 0) {
         mem_copy(nbuf, s->data, (uint32_t)((int64_t)s->len * elem_size));
@@ -2578,8 +2617,14 @@ __attribute__((weak)) void __llgo2_slice_grow(llgo2_wasm_slice* s, int64_t elem_
     rt_root_pop(&rf);
 }
 
+__attribute__((weak)) void __llgo2_slice_grow_typed(llgo2_wasm_slice* s, const void* elem_rt, int64_t elem_size, int64_t new_len) {
+    (void)elem_rt;
+    __llgo2_slice_grow(s, elem_size, new_len);
+}
+
 __attribute__((weak)) void __llgo2_slice_append_slice(llgo2_wasm_slice* dst, const void* src_ptr, int64_t src_len, int64_t elem_size) {
     if (!dst || src_len <= 0) return;
+    int64_t abs_es = elem_size < 0 ? -elem_size : elem_size;
     llgo2_rt_root_frame8 rf;
     rt_root_push(&rf, 2u);
     rf.slots[0] = dst;
@@ -2587,10 +2632,15 @@ __attribute__((weak)) void __llgo2_slice_append_slice(llgo2_wasm_slice* dst, con
     int64_t old_len = (int64_t)dst->len;
     int64_t new_len = old_len + src_len;
     __llgo2_slice_grow(dst, elem_size, new_len);
-    if (elem_size > 0 && src_ptr) {
-        __llgo2_memmove((uint8_t*)dst->data + (uint32_t)(old_len * elem_size), src_ptr, src_len * elem_size);
+    if (abs_es > 0 && src_ptr) {
+        __llgo2_memmove((uint8_t*)dst->data + (uint32_t)(old_len * abs_es), src_ptr, src_len * abs_es);
     }
     rt_root_pop(&rf);
+}
+
+__attribute__((weak)) void __llgo2_slice_append_slice_typed(llgo2_wasm_slice* dst, const void* elem_rt, const void* src_ptr, int64_t src_len, int64_t elem_size) {
+    (void)elem_rt;
+    __llgo2_slice_append_slice(dst, src_ptr, src_len, elem_size);
 }
 
 __attribute__((weak)) int64_t __llgo2_copy(void* dst_ptr, int64_t dst_len, const void* src_ptr, int64_t src_len, int64_t elem_size) {

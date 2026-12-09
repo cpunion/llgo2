@@ -308,8 +308,23 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
                 }
             }
         }
-        llvm::Value* esz = llvm::ConstantInt::get(i64Ty, elemSz);
-        llvm::Value* dataPtr = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_slice_make_data"), {esz, lenV, capV});
+        uint32_t makeElemTid = (wv.type < ul.types.size()) ? ul.types[wv.type].elem : 0;
+        bool makeElemHasPtr = (makeElemTid == 0 || makeElemTid >= ul.types.size() || ul.types[makeElemTid].ptr_data > 0);
+        llvm::Value* dataPtr = nullptr;
+        if (!ul.is_wasm && !ul.is_embedded && makeElemHasPtr && elemSz > 0 &&
+            slice_elem_needs_typed_gc(ul, makeElemTid)) {
+            llvm::Constant* elemDesc = emit_or_get_gc_elem_desc(sess, mod, ul, makeElemTid);
+            if (!llvm::isa<llvm::ConstantPointerNull>(elemDesc)) {
+                dataPtr = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_slice_make_data_typed"), {
+                    elemDesc, llvm::ConstantInt::get(i64Ty, elemSz), lenV, capV,
+                });
+            }
+        }
+        if (!dataPtr) {
+            int64_t encMakeEsz = (!makeElemHasPtr && elemSz > 0 && !ul.is_wasm && !ul.is_embedded) ? -elemSz : elemSz;
+            llvm::Value* esz = llvm::ConstantInt::get(i64Ty, encMakeEsz);
+            dataPtr = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_slice_make_data"), {esz, lenV, capV});
+        }
         llvm::Value* sv = llvm::UndefValue::get(ul.sliceStructTy());
         sv = builder.CreateInsertValue(sv, dataPtr, {0});
         sv = builder.CreateInsertValue(sv, ul.coerceValue(builder, lenV, ul.wordIntTy(), false), {1});
@@ -345,6 +360,21 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         bool growElemHasPtr = (growElemTid == 0 || growElemTid >= ul.types.size() || ul.types[growElemTid].ptr_data > 0);
         int64_t encGrowEsz = (!growElemHasPtr && rawGrowEsz > 0 && !ul.is_wasm && !ul.is_embedded) ? -rawGrowEsz : rawGrowEsz;
         llvm::Value* esz = llvm::ConstantInt::get(i64Ty, encGrowEsz);
+        llvm::Constant* growElemDesc = nullptr;
+        if (!ul.is_wasm && !ul.is_embedded && growElemHasPtr && rawGrowEsz > 0 &&
+            slice_elem_needs_typed_gc(ul, growElemTid)) {
+            llvm::Constant* ed = emit_or_get_gc_elem_desc(sess, mod, ul, growElemTid);
+            if (!llvm::isa<llvm::ConstantPointerNull>(ed)) growElemDesc = ed;
+        }
+        auto emitSliceGrowCall = [&](llvm::Value* sliceTmp) {
+            if (growElemDesc) {
+                builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_slice_grow_typed"), {
+                    sliceTmp, growElemDesc, llvm::ConstantInt::get(i64Ty, rawGrowEsz), newLen,
+                });
+            } else {
+                builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_slice_grow"), {sliceTmp, esz, newLen});
+            }
+        };
         llvm::Value* grownSlice = nullptr;
         llvm::BasicBlock* growEndBB = growBB;
         if (!is_resume_fn && (wv.flags & FlagStackAppend) != 0 && rawGrowEsz > 0 && rawGrowEsz <= 32) {
@@ -375,7 +405,7 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
             builder.SetInsertPoint(heapGrowBB);
             auto* tmp = getScratchAlloca(ul.sliceStructTy());
             builder.CreateStore(sv, tmp);
-            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_slice_grow"), {tmp, esz, newLen});
+            emitSliceGrowCall(tmp);
             llvm::Value* heapSlice = builder.CreateLoad(ul.sliceStructTy(), tmp);
             builder.CreateBr(growMergeBB);
 
@@ -389,7 +419,7 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         } else {
             auto* tmp = getScratchAlloca(ul.sliceStructTy());
             builder.CreateStore(sv, tmp);
-            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_slice_grow"), {tmp, esz, newLen});
+            emitSliceGrowCall(tmp);
             grownSlice = builder.CreateLoad(ul.sliceStructTy(), tmp);
             builder.CreateBr(joinBB);
         }
@@ -990,10 +1020,22 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         auto* tmp = getScratchAlloca(ul.sliceStructTy());
         builder.CreateStore(dst, tmp);
         bool growAppHasPtr = (appElemTid == 0 || appElemTid >= ul.types.size() || ul.types[appElemTid].ptr_data > 0);
-        int64_t encAppEsz = (!growAppHasPtr && elemSz > 0 && !ul.is_wasm && !ul.is_embedded) ? -elemSz : elemSz;
-        builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_slice_append_slice"), {
-            tmp, srcPtr, srcLen, llvm::ConstantInt::get(i64Ty, encAppEsz),
-        });
+        llvm::Constant* appElemDesc = nullptr;
+        if (!ul.is_wasm && !ul.is_embedded && growAppHasPtr && elemSz > 0 &&
+            slice_elem_needs_typed_gc(ul, appElemTid)) {
+            llvm::Constant* ed = emit_or_get_gc_elem_desc(sess, mod, ul, appElemTid);
+            if (!llvm::isa<llvm::ConstantPointerNull>(ed)) appElemDesc = ed;
+        }
+        if (appElemDesc) {
+            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_slice_append_slice_typed"), {
+                tmp, appElemDesc, srcPtr, srcLen, llvm::ConstantInt::get(i64Ty, elemSz),
+            });
+        } else {
+            int64_t encAppEsz = (!growAppHasPtr && elemSz > 0 && !ul.is_wasm && !ul.is_embedded) ? -elemSz : elemSz;
+            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_slice_append_slice"), {
+                tmp, srcPtr, srcLen, llvm::ConstantInt::get(i64Ty, encAppEsz),
+            });
+        }
         llvm::Value* grownSlice = builder.CreateLoad(ul.sliceStructTy(), tmp);
         builder.CreateBr(joinBB);
 

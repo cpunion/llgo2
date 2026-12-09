@@ -195,6 +195,9 @@ void* __llgo2_slice_make_data(int64_t elem_size, int64_t len, int64_t cap) {
     if (len < 0) {
         panic_throw_runtime_error("runtime error: makeslice: len out of range");
     }
+    bool elem_has_ptr = (elem_size > 0);
+    if (elem_size < 0) elem_size = -elem_size;
+    if (elem_size < (int64_t)sizeof(void*)) elem_has_ptr = false;
     const uint64_t max_alloc = (1ULL << 48);
     uint64_t total = 0;
     if (elem_size > 0) {
@@ -213,11 +216,38 @@ void* __llgo2_slice_make_data(int64_t elem_size, int64_t len, int64_t cap) {
     }
     void* data = &__llgo2_zerobase;
     if (cap > 0 && elem_size > 0) {
-        int64_t ptrdata = (elem_size < (int64_t)sizeof(void*)) ? 0 : (int64_t)total;
-        uint64_t bitmap = (elem_size < (int64_t)sizeof(void*)) ? 0 : ~0ULL;
+        int64_t ptrdata = elem_has_ptr ? (int64_t)total : 0;
+        uint64_t bitmap = elem_has_ptr ? ~0ULL : 0ULL;
         data = __llgo2_alloc_gc((int64_t)total, ptrdata, bitmap);
     }
     return data;
+}
+
+void* __llgo2_slice_make_data_typed(const void* elem_rt, int64_t elem_size, int64_t len, int64_t cap) {
+    if (len < 0) {
+        panic_throw_runtime_error("runtime error: makeslice: len out of range");
+    }
+    const uint64_t max_alloc = (1ULL << 48);
+    uint64_t total = 0;
+    if (elem_size > 0) {
+        uint64_t len_bytes = 0;
+        if (__builtin_mul_overflow((uint64_t)len, (uint64_t)elem_size, &len_bytes) || len_bytes > max_alloc) {
+            panic_throw_runtime_error("runtime error: makeslice: len out of range");
+        }
+    }
+    if (cap < len) {
+        panic_throw_runtime_error("runtime error: makeslice: cap out of range");
+    }
+    if (elem_size > 0) {
+        if (__builtin_mul_overflow((uint64_t)cap, (uint64_t)elem_size, &total) || total > max_alloc) {
+            panic_throw_runtime_error("runtime error: makeslice: cap out of range");
+        }
+    }
+    if (cap <= 0 || elem_size <= 0) return &__llgo2_zerobase;
+    if (elem_rt) {
+        return __llgo2_alloc_gc_typed(elem_rt, cap);
+    }
+    return __llgo2_alloc_gc((int64_t)total, (int64_t)total, ~0ULL);
 }
 
 void __llgo2_slice_make(llgo2_slice* out, int64_t elem_size, int64_t len, int64_t cap) {
@@ -226,7 +256,8 @@ void __llgo2_slice_make(llgo2_slice* out, int64_t elem_size, int64_t len, int64_
     out->cap = cap;
 }
 
-static __attribute__((noinline)) bool slice_grow_ex(llgo2_slice* s, int64_t elem_size, int64_t new_len, bool zero_appended, bool elem_has_ptr) {
+static __attribute__((noinline)) bool slice_grow_ex(
+    llgo2_slice* s, const void* elem_rt, int64_t elem_size, int64_t new_len, bool zero_appended, bool elem_has_ptr) {
     if (new_len < 0) {
         panic_throw_runtime_error("runtime error: growslice: len out of range");
     }
@@ -294,7 +325,8 @@ static __attribute__((noinline)) bool slice_grow_ex(llgo2_slice* s, int64_t elem
             }
         }
     } else {
-        next = __llgo2_alloc_gc((int64_t)total, ptrdata, bitmap);
+        next = elem_rt ? __llgo2_alloc_gc_typed(elem_rt, new_cap)
+                       : __llgo2_alloc_gc((int64_t)total, ptrdata, bitmap);
         if (old_bytes > 0) {
             memcpy(next, s->data, (size_t)old_bytes);
             llgo2_wb_range(next, old_bytes);
@@ -311,7 +343,11 @@ void __llgo2_slice_grow(llgo2_slice* s, int64_t elem_size, int64_t new_len) {
     bool elem_has_ptr = (elem_size > 0);
     if (elem_size < 0) elem_size = -elem_size;
     if (elem_size < (int64_t)sizeof(void*)) elem_has_ptr = false;
-    (void)slice_grow_ex(s, elem_size, new_len, true, elem_has_ptr);
+    (void)slice_grow_ex(s, NULL, elem_size, new_len, true, elem_has_ptr);
+}
+
+void __llgo2_slice_grow_typed(llgo2_slice* s, const void* elem_rt, int64_t elem_size, int64_t new_len) {
+    (void)slice_grow_ex(s, elem_rt, elem_size, new_len, true, true);
 }
 
 void __llgo2_slice_append_slice(llgo2_slice* dst, const void* src_ptr, int64_t src_len, int64_t elem_size) {
@@ -330,7 +366,7 @@ void __llgo2_slice_append_slice(llgo2_slice* dst, const void* src_ptr, int64_t s
         if (dst->cap < new_len) dst->cap = new_len;
         return;
     }
-    bool grew = slice_grow_ex(dst, elem_size, new_len, src_ptr == NULL, elem_has_ptr);
+    bool grew = slice_grow_ex(dst, NULL, elem_size, new_len, src_ptr == NULL, elem_has_ptr);
     uint8_t* dst_off = (uint8_t*)dst->data + (size_t)(old_len * elem_size);
     int64_t byte_len = src_len * elem_size;
     if (src_ptr) {
@@ -339,6 +375,32 @@ void __llgo2_slice_append_slice(llgo2_slice* dst, const void* src_ptr, int64_t s
         if (elem_has_ptr) llgo2_wb_range(dst_off, byte_len);
     } else if (!grew) {
         if (elem_has_ptr) llgo2_wb_range(dst_off, byte_len);
+        memset(dst_off, 0, (size_t)byte_len);
+    }
+}
+
+void __llgo2_slice_append_slice_typed(llgo2_slice* dst, const void* elem_rt, const void* src_ptr, int64_t src_len, int64_t elem_size) {
+    if (!dst || src_len <= 0) return;
+    int64_t old_len = dst->len;
+    int64_t new_len = 0;
+    if (__builtin_add_overflow(old_len, src_len, &new_len) || new_len < 0) {
+        panic_throw_runtime_error("runtime error: growslice: len out of range");
+    }
+    if (elem_size <= 0) {
+        if (!dst->data) dst->data = &__llgo2_zerobase;
+        dst->len = new_len;
+        if (dst->cap < new_len) dst->cap = new_len;
+        return;
+    }
+    bool grew = slice_grow_ex(dst, elem_rt, elem_size, new_len, src_ptr == NULL, true);
+    uint8_t* dst_off = (uint8_t*)dst->data + (size_t)(old_len * elem_size);
+    int64_t byte_len = src_len * elem_size;
+    if (src_ptr) {
+        llgo2_wb_range(dst_off, byte_len);
+        memmove(dst_off, src_ptr, (size_t)byte_len);
+        llgo2_wb_range(dst_off, byte_len);
+    } else if (!grew) {
+        llgo2_wb_range(dst_off, byte_len);
         memset(dst_off, 0, (size_t)byte_len);
     }
 }

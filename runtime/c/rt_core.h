@@ -603,6 +603,7 @@ typedef struct __attribute__((aligned(64))) llgo2_m_state {
     _Atomic uint32_t             gc_idle;
     llgo2_tls_state*             tls_state;
     llgo2_gc_frame**             gc_frame_slot;
+    llgo2_gc_frame*              idle_gc_frame;
     void**                       eh_catch_slot;
     uintptr_t                    gc_stack_hi;
     _Atomic uintptr_t            cur_coro;
@@ -1045,7 +1046,11 @@ static inline void llgo2_m_states_unlock(void) {
 }
 
 static inline void llgo2_m_enter_gc_idle(llgo2_m_state* m) {
-    if (m) atomic_fetch_add_explicit(&m->gc_idle, 1u, memory_order_seq_cst);
+    if (!m) return;
+    if (atomic_load_explicit(&m->gc_idle, memory_order_relaxed) == 0u) {
+        m->idle_gc_frame = __llgo2_tls.gc_frame;
+    }
+    atomic_fetch_add_explicit(&m->gc_idle, 1u, memory_order_seq_cst);
 }
 
 static inline void llgo2_m_exit_gc_idle(llgo2_m_state* m) {
@@ -1083,6 +1088,7 @@ static inline llgo2_m_state* llgo2_m_state_claim(void) {
                 atomic_store_explicit(&slot->gc_idle, 0u, memory_order_relaxed);
                 slot->tls_state = &__llgo2_tls;
                 slot->gc_frame_slot = &__llgo2_tls.gc_frame;
+                slot->idle_gc_frame = NULL;
 #if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
                 slot->eh_catch_slot = (void**)&tls_eh_catch_top;
 #else
@@ -1132,6 +1138,7 @@ static inline void llgo2_m_state_release(llgo2_m_state* m) {
     atomic_store_explicit(&m->gc_idle, 0u, memory_order_relaxed);
     m->tls_state = NULL;
     m->gc_frame_slot = NULL;
+    m->idle_gc_frame = NULL;
     m->eh_catch_slot = NULL;
     uint32_t prev_det = atomic_exchange_explicit(&m->detached, 0u, memory_order_acq_rel);
     if ((prev_det & LLGO2_DETACH_SYSMON) != 0u) {
@@ -1174,6 +1181,8 @@ void  __llgo2_exit_c(void);
 int64_t __llgo2_set_gomaxprocs(int64_t n);
 int64_t __llgo2_time_ns(void);
 void* __llgo2_alloc_gc(int64_t size, int64_t ptrdata, uint64_t bitmap);
+void* __llgo2_alloc_gc_ext(int64_t size, int64_t ptrdata, const uint8_t* gcdata);
+void* __llgo2_alloc_gc_typed(const void* elem_rt, int64_t count);
 void* __llgo2_alloc_gc_noscan_raw(int64_t size);
 void* __llgo2_alloc_gc_noscan_raw_ex(int64_t size, bool* out_zeroed);
 void* __llgo2_alloc_tlab_slow(int64_t size, int64_t ptrdata, uint64_t bitmap);
@@ -1639,11 +1648,13 @@ extern _Atomic uint32_t __llgo2_wb_enabled;
 extern bool __llgo2_pcln_contains_pc(uintptr_t raw_pc);
 extern bool __llgo2_pcln_has_entries(void);
 LLGO2_GC_MOST_CC extern void __llgo2_gc_wb_ptr(void** slot, void* new_val);
+LLGO2_GC_MOST_CC extern void __llgo2_gc_wb_ptr_tls(void* tls_raw, void** slot, void* new_val);
 LLGO2_GC_MOST_CC extern void __llgo2_gc_wb_range(void* base, int64_t bytes);
 #else
 extern bool __llgo2_pcln_contains_pc(uintptr_t raw_pc) __attribute__((weak));
 extern bool __llgo2_pcln_has_entries(void) __attribute__((weak));
 LLGO2_GC_MOST_CC extern void __llgo2_gc_wb_ptr(void** slot, void* new_val) __attribute__((weak));
+LLGO2_GC_MOST_CC extern void __llgo2_gc_wb_ptr_tls(void* tls_raw, void** slot, void* new_val) __attribute__((weak));
 LLGO2_GC_MOST_CC extern void __llgo2_gc_wb_range(void* base, int64_t bytes) __attribute__((weak));
 #endif
 
