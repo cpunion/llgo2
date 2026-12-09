@@ -5,9 +5,35 @@
 #if defined(_WIN32)
 #include <fcntl.h>
 #if defined(__MINGW32__)
-// LLVM emits an undefined `_fltused` sentinel on x86_64-pc-windows-msvc objects;
-// MinGW UCRT does not define it, so provide it here for windows/amd64 clang64 links.
+// LLVM emits `_fltused` and `__chkstk` on x86_64-pc-windows-msvc objects;
+// MinGW UCRT does not export those MSVC CRT symbols, so provide them here
+// for windows/amd64 clang64 links.
 int _fltused = 1;
+#if defined(__x86_64__)
+__asm__(
+    ".text\n"
+    ".globl __chkstk\n"
+    ".def __chkstk; .scl 2; .type 32; .endef\n"
+    "__chkstk:\n"
+    "  pushq %rcx\n"
+    "  pushq %rax\n"
+    "  cmpq $0x1000, %rax\n"
+    "  leaq 24(%rsp), %rcx\n"
+    "  jb 2f\n"
+    "1:\n"
+    "  subq $0x1000, %rcx\n"
+    "  orq $0, (%rcx)\n"
+    "  subq $0x1000, %rax\n"
+    "  cmpq $0x1000, %rax\n"
+    "  ja 1b\n"
+    "2:\n"
+    "  subq %rax, %rcx\n"
+    "  orq $0, (%rcx)\n"
+    "  popq %rax\n"
+    "  popq %rcx\n"
+    "  retq\n"
+);
+#endif
 #endif
 #endif
 

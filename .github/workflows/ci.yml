@@ -548,11 +548,11 @@ jobs:
         run: |
           set -euo pipefail
           CLANG=/usr/lib/llvm-22/bin/clang
-          "$CLANG" --target=wasm32-wasip1 -DLLGO2_WASI=1 -O2 -ffreestanding -fno-builtin -ffunction-sections -fdata-sections -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-but-set-global -c runtime/c/llgo2_wasm_rt.c -o /tmp/rt_wasi.o
-          "$CLANG" --target=wasm32-wasip1 -DLLGO2_WASI=1 -DLLGO2_GC_NOGC=1 -O2 -ffreestanding -fno-builtin -ffunction-sections -fdata-sections -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-but-set-global -c runtime/c/llgo2_wasm_rt.c -o /tmp/rt_wasi_nogc.o
-          "$CLANG" --target=thumbv7em-none-eabihf -mcpu=cortex-m4 -DLLGO2_BAREMETAL=1 -O2 -ffreestanding -fno-builtin -ffunction-sections -fdata-sections -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-but-set-global -c runtime/c/llgo2_wasm_rt.c -o /tmp/rt_cm4.o
-          "$CLANG" --target=thumbv6m-none-eabi -mcpu=cortex-m0plus -DLLGO2_BAREMETAL=1 -O2 -ffreestanding -fno-builtin -ffunction-sections -fdata-sections -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-but-set-global -c runtime/c/llgo2_wasm_rt.c -o /tmp/rt_cm0p.o
-          "$CLANG" --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32 -DLLGO2_BAREMETAL=1 -O2 -ffreestanding -fno-builtin -ffunction-sections -fdata-sections -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-but-set-global -c runtime/c/llgo2_wasm_rt.c -o /tmp/rt_rv32.o
+          "$CLANG" --target=wasm32-wasip1 -DLLGO2_WASI=1 -O2 -ffreestanding -fno-builtin -ffunction-sections -fdata-sections -Wall -Wextra -Werror -Wno-unused-function -c runtime/c/llgo2_wasm_rt.c -o /tmp/rt_wasi.o
+          "$CLANG" --target=wasm32-wasip1 -DLLGO2_WASI=1 -DLLGO2_GC_NOGC=1 -O2 -ffreestanding -fno-builtin -ffunction-sections -fdata-sections -Wall -Wextra -Werror -Wno-unused-function -c runtime/c/llgo2_wasm_rt.c -o /tmp/rt_wasi_nogc.o
+          "$CLANG" --target=thumbv7em-none-eabihf -mcpu=cortex-m4 -DLLGO2_BAREMETAL=1 -O2 -ffreestanding -fno-builtin -ffunction-sections -fdata-sections -Wall -Wextra -Werror -Wno-unused-function -c runtime/c/llgo2_wasm_rt.c -o /tmp/rt_cm4.o
+          "$CLANG" --target=thumbv6m-none-eabi -mcpu=cortex-m0plus -DLLGO2_BAREMETAL=1 -O2 -ffreestanding -fno-builtin -ffunction-sections -fdata-sections -Wall -Wextra -Werror -Wno-unused-function -c runtime/c/llgo2_wasm_rt.c -o /tmp/rt_cm0p.o
+          "$CLANG" --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32 -DLLGO2_BAREMETAL=1 -O2 -ffreestanding -fno-builtin -ffunction-sections -fdata-sections -Wall -Wextra -Werror -Wno-unused-function -c runtime/c/llgo2_wasm_rt.c -o /tmp/rt_rv32.o
           rm -f /tmp/rt_wasi.o /tmp/rt_wasi_nogc.o /tmp/rt_cm4.o /tmp/rt_cm0p.o /tmp/rt_rv32.o
           (cd _demo/embed/targetsbuild/empty && "$LLGO2_BIN" build -target pico -ouf2 -o /tmp/ci_pico.uf2 .)
           (cd _demo/embed/targetsbuild/empty && "$LLGO2_BIN" build -target feather-nrf52840 -ozip -o /tmp/ci_nrf.zip .)
