@@ -55,7 +55,7 @@ func buildAndRunM8Package(t *testing.T, files map[string]string, env []string, a
 		ModuleDir:  pkgDir,
 		EntryPkg:   ".",
 		OutputPath: outBin,
-		CacheDir:   filepath.Join(tmp, "cache"),
+		CacheDir:   sharedTestCacheDir(t),
 		Target:     spec,
 		Backend:    be,
 		GOROOT:     runtime.GOROOT(),
@@ -326,7 +326,7 @@ func Add(a, b int) int {
 	t.Logf("M8 DWARF -g verified: IR has !DICompileUnit/!DISubprogram/!DILocation, .o (%d B) contains debug_info + debug_line", len(res.Object))
 
 	// 2. Verify `llgo2 test` (driver.TestModule) with passing + subtests + failing test detection
-	cacheDir := t.TempDir()
+	cacheDir := sharedTestCacheDir(t)
 	passDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(passDir, "go.mod"), []byte("module calc\n\ngo 1.24\n"), 0o644); err != nil {
 		t.Fatal(err)

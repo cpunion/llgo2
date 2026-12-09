@@ -46,7 +46,7 @@ func buildAndDiffM9(t *testing.T, src string, opt backend.OptLevel) (*driver.Bui
 		ModuleDir:  pkgDir,
 		EntryPkg:   ".",
 		OutputPath: outBin,
-		CacheDir:   filepath.Join(tmp, "cache"),
+		CacheDir:   sharedTestCacheDir(t),
 		Target:     spec,
 		Backend:    be,
 		GOROOT:     runtime.GOROOT(),

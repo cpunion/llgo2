@@ -71,6 +71,7 @@ func isCBottomFrameName(name string) bool {
 	switch name {
 	case "worker_exec_coro", "bg_worker_entry",
 		"llgo2_run_coro_chain", "llgo2_m_schedule_loop", "gmp_worker_entry",
+		"llgo2_sjlj_run_coro_step", "llgo2_win_thread_tramp",
 		"sched_worker_loop", "sched_pthread_entry", "pthread_start",
 		"_pthread_start", "thread_start", "main", "start",
 		"runtime.main", "runtime.goexit":
@@ -85,6 +86,8 @@ func isSchedTrampolineName(name string) bool {
 		"__llgo2_coro_call_resume2", "___llgo2_coro_call_resume2",
 		"llgo2_m_schedule_loop", "_llgo2_m_schedule_loop",
 		"llgo2_run_coro_chain", "_llgo2_run_coro_chain",
+		"llgo2_sjlj_run_coro_step", "_llgo2_sjlj_run_coro_step",
+		"llgo2_win_thread_tramp", "_llgo2_win_thread_tramp",
 		"__llgo2_sched_run", "___llgo2_sched_run",
 		"worker_exec_coro", "_worker_exec_coro",
 		"gmp_worker_entry", "_gmp_worker_entry",
@@ -237,7 +240,7 @@ func Callers(skip int, pc []uintptr) int {
 			continue
 		}
 		nl := rtDladdrName(rawPC-1, &nbuf[0], int64(len(nbuf)), &ent)
-		if nl > 0 && isSchedTrampolineName(string(nbuf[:nl])) {
+		if nl > 0 && isSchedTrampolineName(unsafe.String(&nbuf[0], int(nl))) {
 			continue
 		}
 		raw[kept] = rawPC
@@ -365,20 +368,20 @@ func formatPCsWithElision(buf []byte, pos *int, pcs []uintptr) {
 
 func trimGoroutinePCs(pcs []uintptr) []uintptr {
 	n := len(pcs)
-	for n > 0 {
-		rawPC := pcs[n-1]
+	var nbuf [128]byte
+	for i := 0; i < n; i++ {
+		rawPC := pcs[i]
 		if rawPC == 0 {
-			n--
 			continue
 		}
-		var nbuf [128]byte
 		var ent uintptr
 		nl := rtDladdrName(rawPC-1, &nbuf[0], int64(len(nbuf)), &ent)
-		if nl > 0 && isCBottomFrameName(string(nbuf[:nl])) {
-			n--
-			continue
+		if nl > 0 && isCBottomFrameName(unsafe.String(&nbuf[0], int(nl))) {
+			return pcs[:i]
 		}
-		break
+	}
+	for n > 0 && pcs[n-1] == 0 {
+		n--
 	}
 	return pcs[:n]
 }
@@ -395,7 +398,7 @@ func formatCreatorToBuf(buf []byte, pos *int, creatorGID uint64, cpcs [3]uintptr
 		var nbuf [256]byte
 		var ent uintptr
 		nl := rtDladdrName(cpcs[i]-1, &nbuf[0], int64(len(nbuf)), &ent)
-		if nl > 0 && !isSpawnWrapperName(string(nbuf[:nl])) {
+		if nl > 0 && !isSpawnWrapperName(unsafe.String(&nbuf[0], int(nl))) {
 			cpc = cpcs[i]
 			break
 		}

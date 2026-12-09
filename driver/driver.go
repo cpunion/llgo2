@@ -148,9 +148,11 @@ func BuildExecutable(req CompileRequest) (*backend.Result, error) {
 				return nil, err
 			}
 		}
-		cacheDir := ""
-		if userCache, cerr := os.UserCacheDir(); cerr == nil {
-			cacheDir = filepath.Join(userCache, "llgo2", "build-cache")
+		cacheDir := os.Getenv("LLGO2_CACHE")
+		if cacheDir == "" {
+			if userCache, cerr := os.UserCacheDir(); cerr == nil {
+				cacheDir = filepath.Join(userCache, "llgo2", "build-cache")
+			}
 		}
 		if _, err := BuildModule(BuildModuleRequest{
 			ModuleDir:       tmpMod,

@@ -204,7 +204,7 @@ func main() {
 		ModuleDir:  dir,
 		EntryPkg:   ".",
 		OutputPath: outBin,
-		CacheDir:   filepath.Join(dir, "cache"),
+		CacheDir:   sharedTestCacheDir(t),
 		Target:     spec,
 		Backend:    be,
 		GOROOT:     runtime.GOROOT(),
@@ -240,7 +240,7 @@ func TestM21UnmodifiedGOROOTStdlibSmoke(t *testing.T) {
 	}
 	defer be.Close()
 
-	cacheDir := filepath.Join(t.TempDir(), "cache")
+	cacheDir := sharedTestCacheDir(t)
 	rtC := runtimeCPath(t)
 	pkgs := []string{"errors", "math/bits", "hash/crc32", "encoding/base32"}
 	for _, pkg := range pkgs {

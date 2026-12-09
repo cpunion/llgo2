@@ -62,7 +62,11 @@ func buildAndRunModuleWithEnv(t *testing.T, name, mainSrc string, extraEnv ...st
 
 func sharedTestCacheDir(t *testing.T) string {
 	t.Helper()
-	d := filepath.Join(os.TempDir(), "llgo2-test-cache-m18")
+	if d := os.Getenv("LLGO2_CACHE"); d != "" {
+		_ = os.MkdirAll(d, 0o755)
+		return d
+	}
+	d := filepath.Join(os.TempDir(), "llgo2-test-cache")
 	_ = os.MkdirAll(d, 0o755)
 	return d
 }

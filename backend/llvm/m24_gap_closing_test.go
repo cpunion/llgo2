@@ -31,7 +31,7 @@ func TestM24ConcurrentGCLowSTWAndParallelMark(t *testing.T) {
 	defer be.Close()
 
 	modDir := t.TempDir()
-	cacheDir := t.TempDir()
+	cacheDir := sharedTestCacheDir(t)
 	outBin := filepath.Join(t.TempDir(), "m24_conc_gc")
 	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module m24concgc\n\ngo 1.27\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -234,7 +234,7 @@ func main() {
 
 func TestM24EmbeddedDynamicHeapAndFirmwareImages(t *testing.T) {
 	modDir := t.TempDir()
-	cacheDir := t.TempDir()
+	cacheDir := sharedTestCacheDir(t)
 	outDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module m24emb\n\ngo 1.27\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -409,7 +409,7 @@ func TestM24WasmGoJSAndExpandedWASI(t *testing.T) {
 		defer be.Close()
 
 		modDir := t.TempDir()
-		cacheDir := t.TempDir()
+		cacheDir := sharedTestCacheDir(t)
 		outDir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module m24gojs\n\ngo 1.27\n"), 0o644); err != nil {
 			t.Fatal(err)
@@ -504,7 +504,7 @@ func main() {
 		defer be.Close()
 
 		modDir := t.TempDir()
-		cacheDir := t.TempDir()
+		cacheDir := sharedTestCacheDir(t)
 		wasmOut := filepath.Join(t.TempDir(), "wasi_sys.wasm")
 		if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module m24wasi\n\ngo 1.27\n"), 0o644); err != nil {
 			t.Fatal(err)

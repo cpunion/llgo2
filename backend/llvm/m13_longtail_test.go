@@ -26,7 +26,7 @@ func TestM13LongTailSemanticsAndStdlib(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer be.Close()
-	sharedCache := filepath.Join(t.TempDir(), "cache")
+	sharedCache := sharedTestCacheDir(t)
 
 	// 1. Byte-for-byte vs `go run`: dynamic loop defer, panic-during-defer-drain,
 	// Go 1.22 per-iteration loop var capture, errors.As/Join + reflect map DeepEqual,

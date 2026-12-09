@@ -2,6 +2,7 @@
 """Cross-platform runner for llgo2 integration test packages under test/."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 import subprocess
 import sys
@@ -71,6 +72,7 @@ def main() -> int:
     )
     parser.add_argument("--timeout", type=int, default=180, help="Per-package timeout in seconds")
     parser.add_argument("--opt", type=str, default="2", help="Optimization level passed to -O")
+    parser.add_argument("--jobs", type=int, default=1, help="Parallel worker processes (default 1)")
     args = parser.parse_args()
 
     root = args.root.resolve()
@@ -94,12 +96,14 @@ def main() -> int:
     failed: list[tuple[str, int, str]] = []
     t0 = time.monotonic()
 
+    jobs = max(1, args.jobs)
     test_go_mod = (root / "test" / "go.mod").is_file()
     print(
-        f"Running {len(packages)} test packages with {llgo2_bin} (-O {args.opt}, timeout={args.timeout}s)",
+        f"Running {len(packages)} test packages with {llgo2_bin} (-O {args.opt}, jobs={jobs}, timeout={args.timeout}s)",
         flush=True,
     )
-    for idx, pkg in enumerate(packages, 1):
+
+    def run_one(pkg: str) -> tuple[str, int, str]:
         if test_go_mod and (pkg == "test" or pkg.startswith("test/")):
             run_cwd = root / "test"
             sub = pkg.removeprefix("test/") if pkg.startswith("test/") else ""
@@ -120,24 +124,51 @@ def main() -> int:
                 errors="replace",
             )
             if proc.returncode == 0:
-                passed.append(pkg)
-            else:
-                tail = (proc.stdout + "\n" + proc.stderr).strip()[-2000:]
-                failed.append((pkg, proc.returncode, tail))
-                print(f"FAIL [{idx}/{len(packages)}] {pkg} (rc={proc.returncode})", flush=True)
+                return pkg, 0, ""
+            combined = (proc.stdout + "\n" + proc.stderr).strip()
+            fail_hdrs = [ln for ln in combined.splitlines() if "--- FAIL:" in ln]
+            tail = combined[-8000:]
+            if fail_hdrs and len(combined) > 8000:
+                tail = "Failing tests:\n" + "\n".join(fail_hdrs) + "\n\n...tail:\n" + tail
+            return pkg, proc.returncode, tail
         except subprocess.TimeoutExpired as exc:
             out = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", "replace")
             err = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", "replace")
-            tail = (out + "\n" + err + f"\n[TIMEOUT after {args.timeout}s]").strip()[-2000:]
-            failed.append((pkg, -1, tail))
-            print(f"TIMEOUT [{idx}/{len(packages)}] {pkg} ({args.timeout}s)", flush=True)
+            tail = (out + "\n" + err + f"\n[TIMEOUT after {args.timeout}s]").strip()[-8000:]
+            return pkg, -1, tail
 
-        if idx % 20 == 0 or idx == len(packages):
+    completed = 0
+
+    def record(pkg: str, rc: int, tail: str) -> None:
+        nonlocal completed
+        completed += 1
+        if rc == 0:
+            passed.append(pkg)
+        else:
+            failed.append((pkg, rc, tail))
+            if rc == -1:
+                print(f"TIMEOUT [{completed}/{len(packages)}] {pkg} ({args.timeout}s)", flush=True)
+            else:
+                print(f"FAIL [{completed}/{len(packages)}] {pkg} (rc={rc})", flush=True)
+        if completed % 20 == 0 or completed == len(packages):
             dt = time.monotonic() - t0
             print(
-                f"Progress {idx}/{len(packages)}: {len(passed)} passed, {len(failed)} failed ({dt:.1f}s)",
+                f"Progress {completed}/{len(packages)}: {len(passed)} passed, {len(failed)} failed ({dt:.1f}s)",
                 flush=True,
             )
+
+    if jobs == 1 or len(packages) <= 1:
+        for pkg in packages:
+            record(*run_one(pkg))
+    else:
+        # Warm up shared stdlib/runtime build cache with the first package before fanning out.
+        record(*run_one(packages[0]))
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            futs = [pool.submit(run_one, pkg) for pkg in packages[1:]]
+            for fut in as_completed(futs):
+                record(*fut.result())
+
+    failed.sort(key=lambda item: item[0])
 
     dt = time.monotonic() - t0
     print(f"Summary: {len(passed)}/{len(packages)} passed, {len(failed)} failed in {dt:.1f}s", flush=True)

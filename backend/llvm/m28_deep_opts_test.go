@@ -345,7 +345,7 @@ func main() {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cacheDir := t.TempDir()
+	cacheDir := sharedTestCacheDir(t)
 
 	for _, mode := range []struct {
 		name string
@@ -437,7 +437,7 @@ func main() {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cacheDir := t.TempDir()
+	cacheDir := sharedTestCacheDir(t)
 	rawDir := filepath.Join(t.TempDir(), "profraw")
 	if err := os.MkdirAll(rawDir, 0o755); err != nil {
 		t.Fatal(err)

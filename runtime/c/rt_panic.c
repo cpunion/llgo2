@@ -14,6 +14,9 @@ static bool llgo2_is_c_bottom_frame_name(const char* s) {
     if (s[0] == '_') s++;
     return strcmp(s, "llgo2_m_schedule_loop") == 0 ||
            strcmp(s, "llgo2_run_coro_chain") == 0 ||
+           strcmp(s, "llgo2_sjlj_run_coro_step") == 0 ||
+           strcmp(s, "llgo2_win_thread_tramp") == 0 ||
+           strcmp(s, "gmp_worker_entry") == 0 ||
            strcmp(s, "pthread_start") == 0 ||
            strcmp(s, "_pthread_start") == 0 ||
            strcmp(s, "thread_start") == 0 ||

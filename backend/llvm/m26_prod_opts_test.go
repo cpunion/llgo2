@@ -198,7 +198,7 @@ func main() {
 		Target:     spec,
 		Backend:    be,
 		Opts:       backend.Options{OptLevel: backend.OptO2, EmitObject: true},
-		CacheDir:   filepath.Join(tmpDir, "cache"),
+		CacheDir:   sharedTestCacheDir(t),
 		RuntimeC:   filepath.Join("..", "..", "runtime", "c", "llgo2_rt.c"),
 		OutputPath: bin,
 	}); err != nil {

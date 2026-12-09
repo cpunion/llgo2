@@ -136,6 +136,10 @@ jobs:
           Add-Content -Encoding utf8 $env:GITHUB_ENV "CC=clang"
           Add-Content -Encoding utf8 $env:GITHUB_ENV "CXX=clang++"
           Add-Content -Encoding utf8 $env:GITHUB_ENV "CGO_ENABLED=1"
+          # Best-effort Defender exclusions to avoid per-.o/.exe real-time AV scans on CI runners.
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "C:\msys64" -ErrorAction SilentlyContinue
+          } catch {}
           $env:PATH = "$binDir;$env:PATH"
           $llvmVer = (& llvm-config --version).Trim()
           Write-Host "llvm-config --version => $llvmVer"
@@ -234,6 +238,7 @@ jobs:
             echo "LLGO2_BIN=$GITHUB_WORKSPACE/llgo2" >> "$GITHUB_ENV"
           fi
           echo "LLGO2_ROOT=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          echo "LLGO2_CACHE=$RUNNER_TEMP/llgo2-cache" >> "$GITHUB_ENV"
 
       - name: Run CLI and LLVM backend tests
         shell: bash
@@ -278,8 +283,8 @@ jobs:
           else
             PY_CMD=python
           fi
-          "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --timeout 180
-          "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --timeout 180 \
+          "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs 4 --timeout 180
+          "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs 4 --timeout 180 \
             --include-prefix test/wasm/interface-domain \
             --include-prefix test/wasm/reflect-method-alias \
             --include-prefix test/wasm/reflect-method-value
@@ -349,6 +354,7 @@ jobs:
           go build -o "$GITHUB_WORKSPACE/llgo2" ./cmd/llgo2
           echo "LLGO2_BIN=$GITHUB_WORKSPACE/llgo2" >> "$GITHUB_ENV"
           echo "LLGO2_ROOT=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          echo "LLGO2_CACHE=$RUNNER_TEMP/llgo2-cache" >> "$GITHUB_ENV"
 
       - name: Run Wasm & Embedded LLVM tests
         shell: bash
@@ -522,6 +528,10 @@ jobs:
           Add-Content -Encoding utf8 $env:GITHUB_ENV "CC=clang"
           Add-Content -Encoding utf8 $env:GITHUB_ENV "CXX=clang++"
           Add-Content -Encoding utf8 $env:GITHUB_ENV "CGO_ENABLED=1"
+          # Best-effort Defender exclusions to avoid per-.o/.exe real-time AV scans on CI runners.
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "C:\msys64" -ErrorAction SilentlyContinue
+          } catch {}
 
       - name: Install Linux dependencies & LLVM 22
         if: matrix.goos == 'linux'
@@ -585,6 +595,7 @@ jobs:
             echo "LLGO2_BIN=$GITHUB_WORKSPACE/llgo2" >> "$GITHUB_ENV"
           fi
           echo "LLGO2_ROOT=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          echo "LLGO2_CACHE=$RUNNER_TEMP/llgo2-cache" >> "$GITHUB_ENV"
 
       - name: Run GOROOT harness unit tests
         if: matrix.shard == 0

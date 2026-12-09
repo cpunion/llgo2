@@ -546,7 +546,7 @@ func TestM32GoWorkWorkspaceRootEndToEnd(t *testing.T) {
 		Target:     spec,
 		Backend:    be,
 		Opts:       backend.Options{OptLevel: backend.OptO0, EmitObject: true},
-		CacheDir:   filepath.Join(t.TempDir(), "cache"),
+		CacheDir:   sharedTestCacheDir(t),
 		RuntimeC:   filepath.Join(rootDir, "runtime", "c", "llgo2_rt.c"),
 		OutputPath: outBin,
 	})

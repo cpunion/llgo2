@@ -533,6 +533,7 @@ llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
         sym == "__llgo2_panic_shift" || sym == "__llgo2_panic_nil" ||
         sym == "__llgo2_panic_simd_imm" || sym == "__llgo2_panic_div0") {
         fn->addFnAttr(llvm::Attribute::NoReturn);
+        fn->addFnAttr(llvm::Attribute::NoMerge);
     }
     if (sym == "__llgo2_exitsyscall_slow" ||
         sym == "__llgo2_gc_wb_ptr" || sym == "__llgo2_gc_wb_range" ||

@@ -280,7 +280,7 @@ func main() {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cacheDir := t.TempDir()
+	cacheDir := sharedTestCacheDir(t)
 	for _, mode := range []struct {
 		name string
 		opt  backend.OptLevel

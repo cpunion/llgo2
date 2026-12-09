@@ -229,7 +229,7 @@ func main() {
 				Target:      spec,
 				Backend:     be,
 				Opts:        backend.Options{OptLevel: backend.OptO2, EmitObject: true},
-				CacheDir:    t.TempDir(),
+				CacheDir:    sharedTestCacheDir(t),
 				CompileOnly: true,
 			})
 			if err != nil {
@@ -364,7 +364,7 @@ func main() {
 		Target:     spec,
 		Backend:    be,
 		Opts:       backend.Options{OptLevel: backend.OptO2, EmitObject: true},
-		CacheDir:   t.TempDir(),
+		CacheDir:   sharedTestCacheDir(t),
 		RuntimeC:   runtimeCPath(t),
 		OutputPath: bin,
 	})
@@ -421,7 +421,7 @@ func TestBeta(t *testing.T) {
 		Target:   spec,
 		Backend:  be,
 		Opts:     backend.Options{OptLevel: backend.OptO0, EmitObject: true},
-		CacheDir: t.TempDir(),
+		CacheDir: sharedTestCacheDir(t),
 		RuntimeC: runtimeCPath(t),
 		Args:     []string{"-test.v", "-test.run=^TestAlpha$", "-test.count=3", "-test.parallel=2"},
 	})

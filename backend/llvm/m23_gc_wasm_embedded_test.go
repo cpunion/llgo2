@@ -238,7 +238,7 @@ func main() {
 		Target:     spec,
 		Backend:    bk,
 		Opts:       backend.Options{OptLevel: backend.OptO2, EmitObject: true},
-		CacheDir:   t.TempDir(),
+		CacheDir:   sharedTestCacheDir(t),
 		RuntimeC:   runtimeCPath(t),
 		OutputPath: binPath,
 	})
@@ -354,7 +354,7 @@ func main() {
 		Target:     spec,
 		Backend:    bk,
 		Opts:       backend.Options{OptLevel: backend.OptO2, EmitObject: true, FunctionSections: true},
-		CacheDir:   t.TempDir(),
+		CacheDir:   sharedTestCacheDir(t),
 		RuntimeC:   runtimeCPath(t),
 		OutputPath: wasmPath,
 	})
@@ -498,7 +498,7 @@ func main() {
 				Target:     spec,
 				Backend:    bk,
 				Opts:       backend.Options{OptLevel: backend.OptOz, EmitObject: true, FunctionSections: true},
-				CacheDir:   t.TempDir(),
+				CacheDir:   sharedTestCacheDir(t),
 				RuntimeC:   runtimeCPath(t),
 				OutputPath: elfPath,
 			})
@@ -551,7 +551,7 @@ func main() {
 			Target:     spec,
 			Backend:    bk,
 			Opts:       backend.Options{OptLevel: backend.OptOz, EmitObject: true, FunctionSections: true},
-			CacheDir:   t.TempDir(),
+			CacheDir:   sharedTestCacheDir(t),
 			RuntimeC:   runtimeCPath(t),
 			OutputPath: elfPath,
 		})
@@ -782,7 +782,7 @@ func main() {
 			Target:     spec,
 			Backend:    bk,
 			Opts:       backend.Options{OptLevel: backend.OptO2, EmitObject: true, FunctionSections: true},
-			CacheDir:   t.TempDir(),
+			CacheDir:   sharedTestCacheDir(t),
 			RuntimeC:   runtimeCPath(t),
 			OutputPath: wasmPath,
 		})
@@ -890,7 +890,7 @@ func main() {
 				Target:     spec,
 				Backend:    bk,
 				Opts:       backend.Options{OptLevel: backend.OptO2, EmitObject: true, FunctionSections: true},
-				CacheDir:   t.TempDir(),
+				CacheDir:   sharedTestCacheDir(t),
 				RuntimeC:   runtimeCPath(t),
 				OutputPath: outJS,
 			})
@@ -961,7 +961,7 @@ func main() {
 		Target:     spec,
 		Backend:    bk,
 		Opts:       backend.Options{OptLevel: backend.OptOz, EmitObject: true, FunctionSections: true},
-		CacheDir:   t.TempDir(),
+		CacheDir:   sharedTestCacheDir(t),
 		RuntimeC:   runtimeCPath(t),
 		OutputPath: elfPath,
 	})
