@@ -107,6 +107,20 @@ jobs:
             suite: integration
             shard: 0
             shards: 1
+          - name: windows-amd64-backend
+            runner: windows-latest
+            goos: windows
+            goarch: amd64
+            suite: backend
+            shard: 0
+            shards: 1
+          - name: windows-amd64-integration
+            runner: windows-latest
+            goos: windows
+            goarch: amd64
+            suite: integration
+            shard: 0
+            shards: 1
           - name: windows-arm64-backend-1
             runner: windows-11-arm
             goos: windows
@@ -145,31 +159,36 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up MSYS2 CLANGARM64 (Windows ARM64)
+      - name: Set up MSYS2 (Windows)
         if: matrix.goos == 'windows'
         id: setup_msys2
         uses: msys2/setup-msys2@v2
         with:
-          msystem: CLANGARM64
+          msystem: ${{ matrix.goarch == 'amd64' && 'CLANG64' || 'CLANGARM64' }}
           release: false
           path-type: inherit
           update: true
           cache: false
 
-      - name: Cache MSYS2 LLVM 22 packages (Windows ARM64)
+      - name: Cache MSYS2 LLVM 22 packages (Windows)
         if: matrix.goos == 'windows'
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/msys2-llvm22-pkgs
-          key: msys2-clangarm64-llvm-22.1.8-v1
+          key: msys2-${{ matrix.goarch == 'amd64' && 'clang64' || 'clangarm64' }}-llvm-22.1.8-v1
 
-      - name: Install pinned LLVM 22.1.8 in MSYS2 CLANGARM64
+      - name: Install pinned LLVM 22.1.8 in MSYS2 (Windows)
         if: matrix.goos == 'windows'
         shell: msys2 {0}
         run: |
           set -euo pipefail
-          repo="https://repo.msys2.org/mingw/clangarm64"
-          prefix="mingw-w64-clang-aarch64"
+          if [[ "${{ matrix.goarch }}" == "amd64" ]]; then
+            repo="https://repo.msys2.org/mingw/clang64"
+            prefix="mingw-w64-clang-x86_64"
+          else
+            repo="https://repo.msys2.org/mingw/clangarm64"
+            prefix="mingw-w64-clang-aarch64"
+          fi
           pkg_dir="$(cygpath -u "$RUNNER_TEMP")/msys2-llvm22-pkgs"
           mkdir -p "$pkg_dir"
           pkgs=(
@@ -201,28 +220,30 @@ jobs:
           pacman --noconfirm -U --assume-installed "${prefix}-cc-libs=22.1.8" "${files[@]}"
           pacman --noconfirm -S --needed "${prefix}-pkgconf"
 
-      - name: Configure Windows ARM64 LLVM 22 environment
+      - name: Configure Windows LLVM 22 environment
         if: matrix.goos == 'windows'
         shell: pwsh
         env:
           MSYS2_LOCATION: ${{ steps.setup_msys2.outputs.msys2-location }}
+          MSYS_SUBDIR: ${{ matrix.goarch == 'amd64' && 'clang64' || 'clangarm64' }}
         run: |
           $ErrorActionPreference = "Stop"
           $msysRoot = $env:MSYS2_LOCATION
-          Write-Host "MSYS2_LOCATION => $msysRoot"
-          if (-not (Test-Path "C:\msys64\clangarm64\bin\clang.exe")) {
+          $sub = $env:MSYS_SUBDIR
+          Write-Host "MSYS2_LOCATION => $msysRoot ($sub)"
+          if (-not (Test-Path "C:\msys64\$sub\bin\clang.exe")) {
             if (-not (Test-Path "C:\msys64")) {
               cmd /c mklink /J "C:\msys64" "$msysRoot"
-            } elseif (-not (Test-Path "C:\msys64\clangarm64\bin\clang.exe")) {
-              if (Test-Path "C:\msys64\clangarm64") {
-                Remove-Item "C:\msys64\clangarm64" -Recurse -Force
+            } elseif (-not (Test-Path "C:\msys64\$sub\bin\clang.exe")) {
+              if (Test-Path "C:\msys64\$sub") {
+                Remove-Item "C:\msys64\$sub" -Recurse -Force
               }
-              cmd /c mklink /J "C:\msys64\clangarm64" "$msysRoot\clangarm64"
+              cmd /c mklink /J "C:\msys64\$sub" "$msysRoot\$sub"
             }
           }
-          $binDir = "C:\msys64\clangarm64\bin"
+          $binDir = "C:\msys64\$sub\bin"
           if (-not (Test-Path (Join-Path $binDir "clang.exe"))) {
-            throw "MSYS2 CLANGARM64 clang.exe not found under $binDir"
+            throw "MSYS2 $sub clang.exe not found under $binDir"
           }
           Add-Content -Encoding utf8 $env:GITHUB_PATH $binDir
           Add-Content -Encoding utf8 $env:GITHUB_ENV "CC=clang"
@@ -236,11 +257,11 @@ jobs:
           $llvmVer = (& llvm-config --version).Trim()
           Write-Host "llvm-config --version => $llvmVer"
           if ($llvmVer -notlike "22.*") {
-            throw "Expected LLVM 22 on Windows ARM64 CLANGARM64, got $llvmVer"
+            throw "Expected LLVM 22 on Windows $sub, got $llvmVer"
           }
-          if (-not (Test-Path "C:\msys64\clangarm64\lib\libLLVM-22.dll.a")) {
-            Get-ChildItem "C:\msys64\clangarm64\lib\libLLVM*"
-            throw "Expected C:\msys64\clangarm64\lib\libLLVM-22.dll.a"
+          if (-not (Test-Path "C:\msys64\$sub\lib\libLLVM-22.dll.a")) {
+            Get-ChildItem "C:\msys64\$sub\lib\libLLVM*"
+            throw "Expected C:\msys64\$sub\lib\libLLVM-22.dll.a"
           }
 
       - name: Install Linux dependencies & LLVM 22 + wasmtime
@@ -249,7 +270,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y ca-certificates curl gnupg lsb-release xz-utils cmake pkg-config python3-dev qemu-system-arm
+          sudo apt-get install -y ca-certificates curl gnupg lsb-release xz-utils cmake pkg-config python3-dev qemu-system-arm gdb
           llvm_key="$(mktemp)"
           trap 'rm -f "$llvm_key"' EXIT
           curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key -o "$llvm_key"
@@ -347,6 +368,9 @@ jobs:
           if [[ "${{ matrix.shard }}" == "0" ]]; then
             go test -count=1 ./cmd/llgo2
           fi
+          if [[ "${{ matrix.name }}" == "linux-amd64-backend" ]]; then
+            export LLGO2_VERIFY_IR=1
+          fi
           if [[ "${{ matrix.shards }}" == "1" ]]; then
             go test -count=1 -timeout=18m ./backend/llvm
           else
@@ -399,8 +423,13 @@ jobs:
             TEST_JOBS=3
             PKG_JOBS=2
           elif [[ "${{ matrix.goos }}" == "windows" ]]; then
-            TEST_JOBS=1
-            PKG_JOBS=0
+            if [[ "${{ matrix.goarch }}" == "amd64" ]]; then
+              TEST_JOBS=2
+              PKG_JOBS=1
+            else
+              TEST_JOBS=1
+              PKG_JOBS=0
+            fi
           fi
           "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$TEST_JOBS" --pkg-jobs "$PKG_JOBS" --shard-index "${{ matrix.shard }}" --shard-total "${{ matrix.shards }}" --timeout 180
           if [[ "${{ matrix.shard }}" == "0" ]]; then
@@ -427,7 +456,11 @@ jobs:
           fi
           DEMO_JOBS=4
           if [[ "${{ matrix.goos }}" == "windows" ]]; then
-            DEMO_JOBS=1
+            if [[ "${{ matrix.goarch }}" == "amd64" ]]; then
+              DEMO_JOBS=2
+            else
+              DEMO_JOBS=1
+            fi
           elif [[ "${{ matrix.goos }}" == "darwin" ]]; then
             DEMO_JOBS=2
           fi
@@ -440,12 +473,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install LLVM 22, wasmtime, qemu-system-arm
+      - name: Install LLVM 22, wasmtime, qemu-system-arm, qemu-system-riscv32
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y ca-certificates curl gnupg lsb-release xz-utils qemu-system-arm
+          sudo apt-get install -y ca-certificates curl gnupg lsb-release xz-utils qemu-system-arm qemu-system-riscv32
           llvm_key="$(mktemp)"
           trap 'rm -f "$llvm_key"' EXIT
           curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key -o "$llvm_key"
@@ -471,9 +504,18 @@ jobs:
         with:
           go-version: "1.27.4"
 
+      - name: Set up Emscripten (emcc) for J32 & J64-memory64 E2E
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: "latest"
+
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+
+      - name: Ensure LLVM 22 precedes emsdk LLVM in PATH
+        shell: bash
+        run: echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
 
       - name: Restore LLGO2 build cache (Wasm & Embedded)
         uses: actions/cache@v4
@@ -491,11 +533,32 @@ jobs:
           echo "LLGO2_CACHE=$RUNNER_TEMP/llgo2-cache" >> "$GITHUB_ENV"
           echo "LLGO2_CACHE_SALT=${{ hashFiles('backend/**', 'diag/**', 'frontend/**', 'hir/**', 'mir/**', 'driver/**', 'cabi/**', 'directive/**', 'layout/**', 'meta/**', 'target/**', 'internal/**', 'runtime/c/**') }}" >> "$GITHUB_ENV"
 
-      - name: Run Wasm & Embedded LLVM tests
+      - name: Run Wasm & Embedded LLVM tests (with IR verification)
         shell: bash
+        env:
+          LLGO2_VERIFY_IR: "1"
         run: |
           set -euo pipefail
           go test -count=1 -timeout=15m ./backend/llvm -run 'Test.*(Wasm|M6B|M23|M24|Embedded)'
+
+      - name: Compile-check freestanding C runtime (-Werror across 5 targets) & multi-board firmware
+        shell: bash
+        env:
+          GOWORK: off
+        run: |
+          set -euo pipefail
+          CLANG=/usr/lib/llvm-22/bin/clang
+          "$CLANG" --target=wasm32-wasip1 -DLLGO2_WASI=1 -O2 -ffreestanding -fno-builtin -ffunction-sections -fdata-sections -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-but-set-global -c runtime/c/llgo2_wasm_rt.c -o /tmp/rt_wasi.o
+          "$CLANG" --target=wasm32-wasip1 -DLLGO2_WASI=1 -DLLGO2_GC_NOGC=1 -O2 -ffreestanding -fno-builtin -ffunction-sections -fdata-sections -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-but-set-global -c runtime/c/llgo2_wasm_rt.c -o /tmp/rt_wasi_nogc.o
+          "$CLANG" --target=thumbv7em-none-eabihf -mcpu=cortex-m4 -DLLGO2_BAREMETAL=1 -O2 -ffreestanding -fno-builtin -ffunction-sections -fdata-sections -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-but-set-global -c runtime/c/llgo2_wasm_rt.c -o /tmp/rt_cm4.o
+          "$CLANG" --target=thumbv6m-none-eabi -mcpu=cortex-m0plus -DLLGO2_BAREMETAL=1 -O2 -ffreestanding -fno-builtin -ffunction-sections -fdata-sections -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-but-set-global -c runtime/c/llgo2_wasm_rt.c -o /tmp/rt_cm0p.o
+          "$CLANG" --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32 -DLLGO2_BAREMETAL=1 -O2 -ffreestanding -fno-builtin -ffunction-sections -fdata-sections -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-but-set-global -c runtime/c/llgo2_wasm_rt.c -o /tmp/rt_rv32.o
+          rm -f /tmp/rt_wasi.o /tmp/rt_wasi_nogc.o /tmp/rt_cm4.o /tmp/rt_cm0p.o /tmp/rt_rv32.o
+          (cd _demo/embed/targetsbuild/empty && "$LLGO2_BIN" build -target pico -ouf2 -o /tmp/ci_pico.uf2 .)
+          (cd _demo/embed/targetsbuild/empty && "$LLGO2_BIN" build -target feather-nrf52840 -ozip -o /tmp/ci_nrf.zip .)
+          (cd _demo/embed/targetsbuild/empty && "$LLGO2_BIN" build -target esp32c3 -o /tmp/ci_esp32c3.elf .)
+          test -s /tmp/ci_pico.uf2 && test -s /tmp/ci_nrf.zip && test -s /tmp/ci_esp32c3.elf
+          rm -f /tmp/ci_pico.uf2 /tmp/ci_nrf.zip /tmp/ci_esp32c3.elf
 
       - name: Verify WASI, GoJS, and Embedded MCU examples & Wasm integration suites
         shell: bash
