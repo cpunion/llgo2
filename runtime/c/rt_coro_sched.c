@@ -120,15 +120,9 @@ void __llgo2_cur_goroutine_info(uint64_t* out_gid, uint64_t* out_creator_gid, ui
     if (out_gid) *out_gid = (r && r->gid != 0) ? r->gid : 1ULL;
     if (out_creator_gid) *out_creator_gid = r ? r->creator_gid : 0ULL;
     if (out_creator_pcs3) {
-        if (r) {
-            out_creator_pcs3[0] = r->creator_pcs[0];
-            out_creator_pcs3[1] = r->creator_pcs[1];
-            out_creator_pcs3[2] = r->creator_pcs[2];
-        } else {
-            out_creator_pcs3[0] = 0;
-            out_creator_pcs3[1] = 0;
-            out_creator_pcs3[2] = 0;
-        }
+        out_creator_pcs3[0] = r ? r->creator_pc : 0;
+        out_creator_pcs3[1] = 0;
+        out_creator_pcs3[2] = 0;
     }
 }
 
@@ -1414,10 +1408,6 @@ void __llgo2_g_spawn(void* entry_fn, void* arg_ptr) {
     c->leaf_ok = 0;
     c->requeue_tail = 0;
     c->inline_sg.handoff_done = 0;
-    c->leaf_sema.addr = NULL;
-    c->leaf_sema.coro = NULL;
-    c->leaf_notify_lp = NULL;
-    c->leaf_notify_next = NULL;
     c->is_main = is_main ? 1 : 0;
     c->handoff_done = 0;
     c->done = 0;
@@ -1427,20 +1417,25 @@ void __llgo2_g_spawn(void* entry_fn, void* arg_ptr) {
     atomic_store_explicit(&c->select_done, 0u, memory_order_relaxed);
     atomic_store_explicit(&c->select_in_flight, 0u, memory_order_relaxed);
     c->panic_on_fault = 0;
+    c->prof_label = NULL;
+    {
+        llgo2_coro_prof* p = atomic_load_explicit(&c->prof, memory_order_relaxed);
+        if (__builtin_expect(p != NULL, 0)) {
+            atomic_store_explicit(&p->wait_t0, 0, memory_order_relaxed);
+            p->wait_kind = 0;
+            p->nstk = 0;
+        }
+    }
     atomic_store_explicit(&c->wait_reason, LLGO2_WAIT_RUNNABLE, memory_order_relaxed);
     if (is_main) {
         c->gid = 1ULL;
         c->creator_gid = 0ULL;
-        c->creator_pcs[0] = 0;
-        c->creator_pcs[1] = 0;
-        c->creator_pcs[2] = 0;
+        c->creator_pc = 0;
     } else {
         c->gid = atomic_fetch_add_explicit(&g_next_gid, 1ULL, memory_order_relaxed);
         llgo2_coro* parent = __llgo2_cur_g();
         c->creator_gid = (parent && parent->gid != 0) ? parent->gid : 1ULL;
-        c->creator_pcs[0] = llgo2_strip_pac((uintptr_t)__builtin_return_address(0));
-        c->creator_pcs[1] = 0;
-        c->creator_pcs[2] = 0;
+        c->creator_pc = llgo2_strip_pac((uintptr_t)__builtin_return_address(0));
     }
     c->bubble = tls_cur_bubble;
     atomic_store_explicit(&c->durably_blocked, 0u, memory_order_relaxed);

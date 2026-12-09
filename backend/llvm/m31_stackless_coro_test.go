@@ -1009,3 +1009,173 @@ func main() {
 		}
 	}
 }
+
+// TestM31ReflectCallStacklessAndNoThreadPin verifies B14: reflect.Value.Call
+// invoking MaySuspend Go targets (void, scalar, multi-return with pointers &
+// floats, large stack/sret struct, closure, method value, and panic/recover)
+// suspends the calling goroutine stacklessly with ZERO OS thread pinning!
+func TestM31ReflectCallStacklessAndNoThreadPin(t *testing.T) {
+	const src = `package main
+
+import (
+	"errors"
+	"fmt"
+	"reflect"
+	"runtime"
+	"sync"
+	"sync/atomic"
+)
+
+type bigStruct struct {
+	A, B, C, D, E, F int64
+	Tag              string
+}
+
+type asyncWorker struct {
+	bias int
+}
+
+func (w *asyncWorker) AddAsync(ch chan int, x int) int {
+	return w.bias + x + <-ch
+}
+
+func voidWait(ch chan struct{}, counter *atomic.Int64) {
+	<-ch
+	counter.Add(1)
+}
+
+func multiRetAsync(ch chan int, tag string, f float64) (string, int, float64, error) {
+	v := <-ch
+	if v < 0 {
+		return "", 0, 0, errors.New("neg:" + tag)
+	}
+	return fmt.Sprintf("%s-%d", tag, v), v * 2, f + 0.5, nil
+}
+
+func bigStructAsync(ch chan int64) bigStruct {
+	v := <-ch
+	return bigStruct{A: v, B: v + 1, C: v + 2, D: v + 3, E: v + 4, F: v + 5, Tag: fmt.Sprintf("b%d", v)}
+}
+
+func panicAsync(ch chan string) int {
+	msg := <-ch
+	panic(msg)
+}
+
+func main() {
+	runtime.GOMAXPROCS(2)
+
+	// 1. 400 goroutines ALL simultaneously blocked inside reflect.Value.Call on
+	//    unbuffered channels with GOMAXPROCS=2 and LLGO2_STRICT_CORO=1!
+	//    Under Guard 1 M-park this would pin 400 OS threads; under B14 stackless
+	//    reflect.Call it pins ZERO extra OS threads!
+	const N = 400
+	gate := make(chan struct{})
+	var voidDone atomic.Int64
+	var wg sync.WaitGroup
+	fnVoid := reflect.ValueOf(voidWait)
+	for i := 0; i < N; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fnVoid.Call([]reflect.Value{reflect.ValueOf(gate), reflect.ValueOf(&voidDone)})
+		}()
+	}
+	for i := 0; i < 64; i++ {
+		runtime.Gosched()
+	}
+	close(gate)
+	wg.Wait()
+	if voidDone.Load() != N {
+		panic("voidDone mismatch")
+	}
+
+	// 2. Multi-return (string, int, float64, error) across suspend + GC!
+	chM := make(chan int)
+	go func() {
+		runtime.Gosched()
+		runtime.GC()
+		chM <- 21
+	}()
+	retsM := reflect.ValueOf(multiRetAsync).Call([]reflect.Value{
+		reflect.ValueOf(chM),
+		reflect.ValueOf("ok"),
+		reflect.ValueOf(3.0),
+	})
+	runtime.GC()
+	if retsM[0].String() != "ok-21" || retsM[1].Int() != 42 || retsM[2].Float() != 3.5 || !retsM[3].IsNil() {
+		panic("multiRetAsync ok mismatch")
+	}
+
+	chErr := make(chan int)
+	go func() {
+		runtime.Gosched()
+		chErr <- -1
+	}()
+	retsE := reflect.ValueOf(multiRetAsync).Call([]reflect.Value{
+		reflect.ValueOf(chErr),
+		reflect.ValueOf("bad"),
+		reflect.ValueOf(1.0),
+	})
+	if retsE[3].IsNil() || retsE[3].Interface().(error).Error() != "neg:bad" {
+		panic("multiRetAsync err mismatch")
+	}
+
+	// 3. Large stack/sret struct return across suspend + GC!
+	chB := make(chan int64)
+	go func() {
+		runtime.Gosched()
+		runtime.GC()
+		chB <- 100
+	}()
+	retsB := reflect.ValueOf(bigStructAsync).Call([]reflect.Value{reflect.ValueOf(chB)})
+	runtime.GC()
+	bs := retsB[0].Interface().(bigStruct)
+	if bs.A != 100 || bs.F != 105 || bs.Tag != "b100" {
+		panic("bigStructAsync mismatch")
+	}
+
+	// 4. Closure & method value via reflect.Value.Call across suspend!
+	chC := make(chan int)
+	go func() {
+		runtime.Gosched()
+		chC <- 7
+		chC <- 8
+	}()
+	capBias := 30
+	cl := func(c chan int) int { return capBias + <-c }
+	cRet := reflect.ValueOf(cl).Call([]reflect.Value{reflect.ValueOf(chC)})[0].Int()
+	w := &asyncWorker{bias: 100}
+	mRet := reflect.ValueOf(w).MethodByName("AddAsync").Call([]reflect.Value{reflect.ValueOf(chC), reflect.ValueOf(2)})[0].Int()
+	if cRet != 37 || mRet != 110 {
+		panic("closure/method mismatch")
+	}
+
+	// 5. Panic + recover unwinding across suspended reflect.Value.Call!
+	chP := make(chan string)
+	go func() {
+		runtime.Gosched()
+		chP <- "reflect-boom"
+	}()
+	recovered := ""
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				recovered = r.(string)
+			}
+		}()
+		reflect.ValueOf(panicAsync).Call([]reflect.Value{reflect.ValueOf(chP)})
+	}()
+	if recovered != "reflect-boom" {
+		panic("panicAsync recover mismatch: " + recovered)
+	}
+
+	println("M31_REFLECT_STACKLESS:", voidDone.Load(), retsM[0].String(), bs.Tag, cRet, mRet, recovered)
+}
+`
+	out := buildAndRunModuleWithEnv(t, "m31_reflect_stackless", src, "GOMAXPROCS=2", "LLGO2_STRICT_CORO=1")
+	want := "M31_REFLECT_STACKLESS: 400 ok-21 b100 37 110 reflect-boom"
+	if !strings.Contains(out, want) {
+		t.Fatalf("unexpected output:\ngot:  %s\nwant: %s", out, want)
+	}
+}

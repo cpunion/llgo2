@@ -7,6 +7,32 @@ import (
 	"github.com/xgo-dev/llgo2/mir"
 )
 
+// stripCoroSuffix strips a compiler-synthesized coroutine suffix from name,
+// returning the owning Go function's base symbol so coroutine families
+// ({F, F$coro, F$rescoro, F$resume, F$alloc, F$spawn, F$gspawn, F$gentry})
+// always stay together in the same CGU shard (preserving per-.o PCLN wrapper
+// detection and intra-module wrapper/body tail-call attributes).
+func stripCoroSuffix(name string) string {
+	switch {
+	case strings.HasSuffix(name, "$rescoro"):
+		return name[:len(name)-8]
+	case strings.HasSuffix(name, "$coro"):
+		return name[:len(name)-5]
+	case strings.HasSuffix(name, "$resume"):
+		return name[:len(name)-7]
+	case strings.HasSuffix(name, "$alloc"):
+		return name[:len(name)-6]
+	case strings.HasSuffix(name, "$spawn"):
+		return name[:len(name)-6]
+	case strings.HasSuffix(name, "$gspawn"):
+		return name[:len(name)-7]
+	case strings.HasSuffix(name, "$gentry"):
+		return name[:len(name)-7]
+	default:
+		return name
+	}
+}
+
 // isLinkOnceODRSym matches the synthesized wrapper/generic symbols that
 // backend/llvm emits with LinkOnceODRLinkage (eligible for LLVM GlobalDCE if
 // unreferenced inside their own compilation unit).
@@ -98,34 +124,56 @@ func ShardUnit(unit *Unit) []*Unit {
 	}
 
 	// LPT bin-packing by MIR value count so every shard compiles in balanced time.
-	// Keep package init() pinned to shard 0.
+	// Group coroutine families ({F, F$coro, F$rescoro, F$resume}) together so
+	// per-.o PCLN wrapper detection and backend coro-wrapper attributes always
+	// observe the complete family in one object file. Keep package init() pinned
+	// to shard 0.
+	type funcGroup struct {
+		base   string
+		funcs  []*mir.Func
+		values int
+	}
+	groupByBase := make(map[string]*funcGroup, len(localFuncs))
+	var groups []*funcGroup
+	for _, fn := range localFuncs {
+		base := stripCoroSuffix(fn.Name)
+		g := groupByBase[base]
+		if g == nil {
+			g = &funcGroup{base: base}
+			groupByBase[base] = g
+			groups = append(groups, g)
+		}
+		g.funcs = append(g.funcs, fn)
+		g.values += len(fn.Values)
+	}
+
 	initSym := unit.PkgPath + ".init"
 	buckets := make([][]*mir.Func, numShards)
 	bucketVals := make([]int, numShards)
-	rest := make([]*mir.Func, 0, len(localFuncs))
-	for _, fn := range localFuncs {
-		if fn.Name == initSym {
-			buckets[0] = append(buckets[0], fn)
-			bucketVals[0] += len(fn.Values)
+	rest := make([]*funcGroup, 0, len(groups))
+	for _, g := range groups {
+		if g.base == initSym {
+			buckets[0] = append(buckets[0], g.funcs...)
+			bucketVals[0] += g.values
 		} else {
-			rest = append(rest, fn)
+			rest = append(rest, g)
 		}
 	}
 	sort.SliceStable(rest, func(i, j int) bool {
-		if len(rest[i].Values) != len(rest[j].Values) {
-			return len(rest[i].Values) > len(rest[j].Values)
+		if rest[i].values != rest[j].values {
+			return rest[i].values > rest[j].values
 		}
-		return rest[i].Name < rest[j].Name
+		return rest[i].base < rest[j].base
 	})
-	for _, fn := range rest {
+	for _, g := range rest {
 		best := 0
 		for b := 1; b < numShards; b++ {
 			if bucketVals[b] < bucketVals[best] {
 				best = b
 			}
 		}
-		buckets[best] = append(buckets[best], fn)
-		bucketVals[best] += len(fn.Values)
+		buckets[best] = append(buckets[best], g.funcs...)
+		bucketVals[best] += g.values
 	}
 
 	// Prebuild external-only global declarations for shards 1..K-1.

@@ -441,12 +441,18 @@ void __llgo2_reflectcall(
 
     // Mirror returned pointer registers from Ints[] into Ptrs[] per ReturnIsPtr
     // bitmap, as required by Go 1.27 reflect.Value.call (reflect/value.go:639,660).
+    // If the callee suspended stacklessly, return registers are uninitialized:
+    // zero Ptrs[] so GC never traces garbage return-register values.
     if (regs) {
-        for (int i = 0; i < LLGO2_ABI_INT_REGS; i++) {
-            if ((regs->ReturnIsPtr[i >> 3] & (uint8_t)(1u << (i & 7))) != 0) {
-                regs->Ptrs[i] = (void*)regs->Ints[i];
-            } else {
-                regs->Ptrs[i] = NULL;
+        if (__builtin_expect(__llgo2_tls.susp_frame != NULL, 0)) {
+            memset(regs->Ptrs, 0, sizeof(regs->Ptrs));
+        } else {
+            for (int i = 0; i < LLGO2_ABI_INT_REGS; i++) {
+                if ((regs->ReturnIsPtr[i >> 3] & (uint8_t)(1u << (i & 7))) != 0) {
+                    regs->Ptrs[i] = (void*)regs->Ints[i];
+                } else {
+                    regs->Ptrs[i] = NULL;
+                }
             }
         }
     }

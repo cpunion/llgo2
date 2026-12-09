@@ -304,8 +304,51 @@ void* __llgo2_coro_get_susp(void) {
     return (void*)__llgo2_tls.susp_frame;
 }
 
+void* __llgo2_coro_take_susp(void) {
+    void* f = (void*)__llgo2_tls.susp_frame;
+    if (__builtin_expect(f != NULL, 0)) {
+        __llgo2_tls.susp_frame = NULL;
+    }
+    return f;
+}
+
 void __llgo2_coro_set_susp(void* frame) {
     __llgo2_tls.susp_frame = (llgo2_coro_frame_hdr*)frame;
+}
+
+typedef struct llgo2_reflect_await_frame {
+    llgo2_coro_frame_hdr hdr;     // +0: child (GC ptr bit 0), resume_fn, state, flags
+    void*                ret_buf; // GC-traced pointer to caller's flat Go return buffer
+} llgo2_reflect_await_frame;
+
+static int32_t llgo2_reflect_await_resume(void* frame_ptr, void* unused_ret_out) {
+    (void)unused_ret_out;
+    llgo2_reflect_await_frame* f = (llgo2_reflect_await_frame*)frame_ptr;
+    int32_t st = __llgo2_coro_resume_child(f->hdr.child, f->ret_buf);
+    if (st == 1) {
+        return 1;
+    }
+    f->hdr.child = NULL;
+    return st;
+}
+
+void __llgo2_coro_await_child(void* child, void* ret_buf) {
+    if (!child) return;
+    if (!ret_buf) {
+        __llgo2_tls.susp_frame = (llgo2_coro_frame_hdr*)child;
+        return;
+    }
+    uint64_t bmp = (1ULL << 0) | (1ULL << (offsetof(llgo2_reflect_await_frame, ret_buf) / sizeof(void*)));
+    llgo2_reflect_await_frame* f = (llgo2_reflect_await_frame*)__llgo2_alloc_gc(
+        (int64_t)sizeof(llgo2_reflect_await_frame),
+        (int64_t)sizeof(llgo2_reflect_await_frame),
+        bmp);
+    f->hdr.child = (llgo2_coro_frame_hdr*)child;
+    f->hdr.resume_fn = llgo2_reflect_await_resume;
+    f->hdr.state = 1;
+    f->hdr.flags = 0;
+    f->ret_buf = ret_buf;
+    __llgo2_tls.susp_frame = &f->hdr;
 }
 
 void __llgo2_coro_set_susp_wb(void* frame, int64_t ptrdata) {
