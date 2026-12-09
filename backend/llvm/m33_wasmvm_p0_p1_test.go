@@ -131,7 +131,8 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin)
-	cmd.Env = append(os.Environ(), "GOGC=20")
+	cmd.WaitDelay = 3 * time.Second
+	cmd.Env = append(os.Environ(), "GOGC=20", "LLGO2_STRICT_CORO=1")
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {
 		t.Fatalf("m33_fork_stress TIMED OUT (BeforeFork vs GC STW deadlock!): %s", string(out))

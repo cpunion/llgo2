@@ -4184,6 +4184,11 @@ LLGO2_COLD_SIZE void __llgo2_gc_before_fork(void) {
         }
     }
     gc_hard_lock();
+    // Prevent coroutine suspension / __llgo2_yield() between BeforeFork and
+    // AfterFork (both in the parent holding gc_hard_lock and in the forked child
+    // before execve where parent scheduler threads/locks no longer exist!).
+    __llgo2_tls.no_suspend_depth++;
+    __llgo2_tls.no_suspend_expected++;
 #endif
 }
 
@@ -4194,11 +4199,20 @@ LLGO2_COLD_SIZE void __llgo2_gc_after_fork(void) {
     if ((prev & ~LLGO2_FORK_STW_WANT) == 1u) {
         llgo2_futex_wake(&g_gc_fork_state, 256);
     }
+    if (__llgo2_tls.no_suspend_depth > 0) __llgo2_tls.no_suspend_depth--;
+    if (__llgo2_tls.no_suspend_expected > 0) __llgo2_tls.no_suspend_expected--;
 #endif
 }
 
 LLGO2_COLD_SIZE void __llgo2_gc_after_fork_child(void) {
 #if LLGO2_HAS_PTHREAD
+    // Forked child has only the single calling OS thread before execve():
+    // keep no_suspend_depth >= 1 and disable GMP/preemption so loop backedges
+    // inside forkAndExecInChild($coro) never suspend or touch parent locks.
+    if (__llgo2_tls.no_suspend_depth == 0) __llgo2_tls.no_suspend_depth = 1;
+    if (__llgo2_tls.no_suspend_expected == 0) __llgo2_tls.no_suspend_expected = 1;
+    atomic_store_explicit(&g_gmp_active, 0u, memory_order_relaxed);
+    atomic_store_explicit(&__llgo2_preempt_flag, 0, memory_order_relaxed);
     atomic_store_explicit(&g_gc_fork_state, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_gc_stw_active, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_gc_in_progress, 0u, memory_order_relaxed);
