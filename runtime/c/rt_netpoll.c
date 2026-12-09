@@ -740,10 +740,17 @@ static int32_t netpoll_wait_coro_step(llgo2_poll_desc* pd, int32_t mode, bool* o
         uintptr_t cur_v = atomic_load_explicit(slot, memory_order_acquire);
         if (cur_v == (uintptr_t)1u) {
             if (atomic_compare_exchange_strong_explicit(slot, &cur_v, (uintptr_t)0u, memory_order_acq_rel, memory_order_relaxed)) {
+#if defined(LLGO2_NETPOLL_IOCP)
+                // On Windows IOCP, token 1 corresponds 1-to-1 to a completed OVERLAPPED I/O.
+                // Once consumed, returning an error would cause internal/poll/fd_windows.go
+                // to invoke runtime_pollWaitCanceled and block forever for a second packet.
+                return LLGO2_POLL_NO_ERROR;
+#else
                 if (atomic_load_explicit(&pd->closing, memory_order_acquire) != 0) return LLGO2_POLL_ERR_CLOSING;
                 int64_t dl2 = atomic_load_explicit(dlp, memory_order_acquire);
                 if (dl2 < 0 || (dl2 > 0 && __llgo2_time_ns() >= dl2)) return LLGO2_POLL_ERR_TIMEOUT;
                 return LLGO2_POLL_NO_ERROR;
+#endif
             }
             continue;
         }
@@ -820,6 +827,10 @@ intptr_t __llgo2_netpoll_wait(void* ctx, int32_t mode) {
     uintptr_t cur_v = atomic_load_explicit(slot, memory_order_acquire);
     if (cur_v == (uintptr_t)1u) {
         if (atomic_compare_exchange_strong_explicit(slot, &cur_v, (uintptr_t)0u, memory_order_acq_rel, memory_order_relaxed)) {
+#if defined(LLGO2_NETPOLL_IOCP)
+            pd_release(pd);
+            return LLGO2_POLL_NO_ERROR;
+#else
             int32_t rc = LLGO2_POLL_NO_ERROR;
             if (atomic_load_explicit(&pd->closing, memory_order_acquire) != 0) {
                 rc = LLGO2_POLL_ERR_CLOSING;
@@ -829,6 +840,7 @@ intptr_t __llgo2_netpoll_wait(void* ctx, int32_t mode) {
             }
             pd_release(pd);
             return rc;
+#endif
         }
     }
 
@@ -888,6 +900,9 @@ intptr_t __llgo2_netpoll_wait(void* ctx, int32_t mode) {
             llgo2_futex_wait_timeout((_Atomic uint32_t*)slot, 2u, wait_ns);
             uintptr_t after = atomic_exchange_explicit(slot, (uintptr_t)0u, memory_order_acq_rel);
             if (after == (uintptr_t)1u) {
+#if defined(LLGO2_NETPOLL_IOCP)
+                res = LLGO2_POLL_NO_ERROR;
+#else
                 if (atomic_load_explicit(&pd->closing, memory_order_acquire) != 0) {
                     res = LLGO2_POLL_ERR_CLOSING;
                 } else {
@@ -898,12 +913,16 @@ intptr_t __llgo2_netpoll_wait(void* ctx, int32_t mode) {
                         res = LLGO2_POLL_NO_ERROR;
                     }
                 }
+#endif
                 break;
             }
             continue;
         }
         if (exp == (uintptr_t)1u) {
             if (atomic_compare_exchange_strong_explicit(slot, &exp, (uintptr_t)0u, memory_order_acq_rel, memory_order_relaxed)) {
+#if defined(LLGO2_NETPOLL_IOCP)
+                res = LLGO2_POLL_NO_ERROR;
+#else
                 if (atomic_load_explicit(&pd->closing, memory_order_acquire) != 0) {
                     res = LLGO2_POLL_ERR_CLOSING;
                 } else {
@@ -914,6 +933,7 @@ intptr_t __llgo2_netpoll_wait(void* ctx, int32_t mode) {
                         res = LLGO2_POLL_NO_ERROR;
                     }
                 }
+#endif
                 break;
             }
         } else {
