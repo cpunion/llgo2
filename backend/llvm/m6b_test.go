@@ -645,6 +645,7 @@ func runRecover() int32 {
 		ModuleDir:  printlnDir,
 		EntryPkg:   ".",
 		OutputPath: wPrintOut,
+		CacheDir:   sharedTestCacheDir(t),
 		Target:     wasmSpec,
 		Backend:    bkOz,
 		GOROOT:     runtime.GOROOT(),

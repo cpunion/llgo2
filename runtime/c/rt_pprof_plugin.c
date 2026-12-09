@@ -660,6 +660,8 @@ int64_t __llgo2_pprof_goroutines(uintptr_t* out_pcs, int64_t* out_depths, void**
         for (int i = 0; i < LLGO2_CORO_CHUNK_CAP; i++) {
             llgo2_coro* c = &ch->slots[i];
             if (c->done || c->entry_fn == NULL) continue;
+            uint32_t gst = atomic_load_explicit(&c->g_state, memory_order_acquire);
+            if (gst == LLGO2_G_DEAD || gst == LLGO2_G_IDLE) continue;
             pprof_emit_coro_slot(c, cur, cur_stk, cur_n,
                                  out_pcs, out_depths, out_labels, max_g, max_frames, &total);
         }

@@ -1018,6 +1018,7 @@ static void llgo2_run_coro_chain(llgo2_m_state* my_m, llgo2_p* cur_p, llgo2_coro
                 if (__builtin_expect(g->select_n > 0, 0)) {
                     select_unlink_coro_per_chan(g);
                 }
+                g->done = 1;
                 atomic_store_explicit(&g->g_state, LLGO2_G_DEAD, memory_order_release);
                 synctest_coro_finish(g);
                 atomic_fetch_sub_explicit(&g_total_coros, 1, memory_order_acq_rel);

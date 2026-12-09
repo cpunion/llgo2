@@ -139,7 +139,7 @@ static void llgo2_panic_print_value(void* vtable, void* data) {
     fprintf(stderr, "panic: uncaught runtime panic\n");
 }
 
-static LLGO2_COLD_SIZE void llgo2_panic_abort_ex(void* vtable, void* data, const uintptr_t* snap_pcs, int64_t snap_len) {
+LLGO2_RT_DEF LLGO2_COLD_SIZE void llgo2_panic_abort_ex(void* vtable, void* data, const uintptr_t* snap_pcs, int64_t snap_len) {
     llgo2_panic_print_value(vtable, data);
     uint64_t gid = 1, cgid = 0;
     uintptr_t cpcs[3] = {0, 0, 0};

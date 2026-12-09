@@ -262,6 +262,7 @@ func main() {
 		Target:     spec,
 		Backend:    be,
 		Opts:       backend.Options{OptLevel: backend.OptO2, EmitObject: true},
+		CacheDir:   sharedTestCacheDir(t),
 		RuntimeC:   runtimeCPath(t),
 		OutputPath: bin,
 	})
@@ -319,6 +320,7 @@ func main() {
 		Target:     spec,
 		Backend:    be,
 		Opts:       backend.Options{OptLevel: backend.OptO2, EmitObject: true},
+		CacheDir:   sharedTestCacheDir(t),
 		RuntimeC:   runtimeCPath(t),
 		OutputPath: bin,
 	})

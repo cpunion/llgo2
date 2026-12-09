@@ -176,6 +176,33 @@ static void sjlj_capture_panic_snap(llgo2_panic_frame* f) {
         free(fps);
     }
 }
+
+static bool sjlj_try_inherit_repanic_snap(void* vtable, void* data,
+                                          uintptr_t** out_pcs, uintptr_t** out_fps,
+                                          int64_t* out_len) {
+    for (llgo2_panic_frame* prev = (llgo2_panic_frame*)__llgo2_tls.eh_catch_top;
+         prev != NULL; prev = prev->prev) {
+        if (prev->panicking && prev->recovered && !prev->is_goexit &&
+            prev->val.vtable == vtable && prev->val.data == data &&
+            prev->snap_pcs != NULL && prev->snap_len > 0) {
+            int64_t keep = prev->snap_len;
+            uintptr_t* pcs = (uintptr_t*)malloc((size_t)keep * sizeof(uintptr_t));
+            uintptr_t* fps = (uintptr_t*)malloc((size_t)keep * sizeof(uintptr_t));
+            if (pcs && fps) {
+                memcpy(pcs, prev->snap_pcs, (size_t)keep * sizeof(uintptr_t));
+                memcpy(fps, prev->snap_fps, (size_t)keep * sizeof(uintptr_t));
+                *out_pcs = pcs;
+                *out_fps = fps;
+                *out_len = keep;
+                return true;
+            }
+            free(pcs);
+            free(fps);
+            return false;
+        }
+    }
+    return false;
+}
 #endif
 
 static inline llgo2_panic_frame* sjlj_panic_top_get(void) {
@@ -499,12 +526,16 @@ void __llgo2_defer_drain(void* raw_frame) {
         f->in_defer_drain = 1;
 #if LLGO2_HAS_OS
         llgo2_gc_frame* saved_drain_gc = __llgo2_tls.gc_frame;
+        int32_t saved_ns_depth = __llgo2_tls.no_suspend_depth;
+        int32_t saved_ns_exp = __llgo2_tls.no_suspend_expected;
         if (LLGO2_SETJMP(f->drain_jbuf) == 0) {
             LLGO2_GC_ROOT1(d.fv);
             llgo2_call_fv0(d.fv);
             LLGO2_GC_UNROOT1();
         } else {
             __llgo2_tls.gc_frame = saved_drain_gc;
+            __llgo2_tls.no_suspend_depth = saved_ns_depth;
+            __llgo2_tls.no_suspend_expected = saved_ns_exp;
         }
 #else
         LLGO2_GC_ROOT1(d.fv);
@@ -542,6 +573,11 @@ void __llgo2_panic_pop(void* raw_frame) {
 
 static void sjlj_throw_with_snap(void* vtable, void* data, uint8_t is_goexit,
                                  uintptr_t* inh_pcs, uintptr_t* inh_fps, int64_t inh_len) {
+#if LLGO2_HAS_WINDOWS && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
+    if (!is_goexit && (!inh_pcs || inh_len <= 0)) {
+        sjlj_try_inherit_repanic_snap(vtable, data, &inh_pcs, &inh_fps, &inh_len);
+    }
+#endif
     llgo2_panic_frame* f = sjlj_panic_top_get();
     if (f && f->in_defer_drain) {
         llgo2_wb_ptr((void**)&f->val.vtable, vtable);
@@ -574,9 +610,9 @@ static void sjlj_throw_with_snap(void* vtable, void* data, uint8_t is_goexit,
 #endif
     }
     if (!f) {
-        free(inh_pcs);
-        free(inh_fps);
         if (is_goexit) {
+            free(inh_pcs);
+            free(inh_fps);
 #if LLGO2_HAS_OS
             if (tls_goexit_jbuf != NULL) {
                 LLGO2_LONGJMP(*(llgo2_jmp_buf*)tls_goexit_jbuf, 1);
@@ -597,7 +633,7 @@ static void sjlj_throw_with_snap(void* vtable, void* data, uint8_t is_goexit,
             abort();
 #endif
         }
-        llgo2_panic_abort(vtable, data);
+        llgo2_panic_abort_ex(vtable, data, inh_pcs, inh_len);
     }
     llgo2_wb_ptr((void**)&f->val.vtable, vtable);
     llgo2_wb_ptr((void**)&f->val.data, data);

@@ -58,22 +58,55 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macos-arm64
+          - name: macos-arm64-backend
             runner: macos-15
             goos: darwin
             goarch: arm64
+            suite: backend
+            shard: 0
+            shards: 1
+          - name: macos-arm64-integration
+            runner: macos-15
+            goos: darwin
+            goarch: arm64
+            suite: integration
+            shard: 0
+            shards: 1
           - name: linux-amd64
             runner: ubuntu-24.04
             goos: linux
             goarch: amd64
+            suite: all
+            shard: 0
+            shards: 1
           - name: linux-arm64
             runner: ubuntu-24.04-arm
             goos: linux
             goarch: arm64
-          - name: windows-arm64
+            suite: all
+            shard: 0
+            shards: 1
+          - name: windows-arm64-backend-1
             runner: windows-11-arm
             goos: windows
             goarch: arm64
+            suite: backend
+            shard: 0
+            shards: 2
+          - name: windows-arm64-backend-2
+            runner: windows-11-arm
+            goos: windows
+            goarch: arm64
+            suite: backend
+            shard: 1
+            shards: 2
+          - name: windows-arm64-integration
+            runner: windows-11-arm
+            goos: windows
+            goarch: arm64
+            suite: integration
+            shard: 0
+            shards: 1
     steps:
       - uses: actions/checkout@v4
 
@@ -241,13 +274,23 @@ jobs:
           echo "LLGO2_CACHE=$RUNNER_TEMP/llgo2-cache" >> "$GITHUB_ENV"
 
       - name: Run CLI and LLVM backend tests
+        if: matrix.suite == 'all' || matrix.suite == 'backend'
         shell: bash
         run: |
           set -euo pipefail
-          go test -count=1 ./cmd/llgo2
-          go test -count=1 -timeout=40m ./backend/llvm
+          if [[ "${{ matrix.shard }}" == "0" ]]; then
+            go test -count=1 ./cmd/llgo2
+          fi
+          if [[ "${{ matrix.shards }}" == "1" ]]; then
+            go test -count=1 -timeout=40m ./backend/llvm
+          else
+            tests="$(go test -list '^Test' ./backend/llvm | tr -d '\r' | grep '^Test' | awk -v s="${{ matrix.shard }}" -v n="${{ matrix.shards }}" '(NR-1)%n == s' | paste -sd'|' -)"
+            echo "Running backend/llvm shard ${{ matrix.shard }}/${{ matrix.shards }}: $tests"
+            go test -count=1 -timeout=30m ./backend/llvm -run "^(${tests})$"
+          fi
 
       - name: Verify C integration, std, and extension examples
+        if: (matrix.suite == 'all' || matrix.suite == 'backend') && matrix.shard == 0
         shell: bash
         env:
           GOWORK: off
@@ -274,6 +317,7 @@ jobs:
           fi
 
       - name: Run full internal test/ integration suite (std, cgo, go, simd, escape, windows)
+        if: matrix.suite == 'all' || matrix.suite == 'integration'
         shell: bash
         run: |
           set -euo pipefail
@@ -283,13 +327,14 @@ jobs:
           else
             PY_CMD=python
           fi
-          "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs 4 --timeout 180
-          "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs 4 --timeout 180 \
+          "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs 1 --timeout 180
+          "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs 1 --timeout 180 \
             --include-prefix test/wasm/interface-domain \
             --include-prefix test/wasm/reflect-method-alias \
             --include-prefix test/wasm/reflect-method-value
 
       - name: Run ported llgo _cmptest and _demo suites
+        if: (matrix.suite == 'all' || matrix.suite == 'backend') && (matrix.shards == 1 || matrix.shard == 1)
         shell: bash
         run: |
           set -euo pipefail
@@ -303,7 +348,11 @@ jobs:
           else
             PY_CMD=python
           fi
-          "$PY_CMD" dev/run_demos.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs 4
+          DEMO_JOBS=4
+          if [[ "${{ matrix.goos }}" == "windows" || "${{ matrix.goos }}" == "darwin" ]]; then
+            DEMO_JOBS=2
+          fi
+          "$PY_CMD" dev/run_demos.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$DEMO_JOBS"
 
   wasm-and-embedded:
     name: Wasm (WASI & GoJS) and Embedded Targets

@@ -1422,6 +1422,7 @@ LLGO2_RT_WEAK_EXT void __llgo2_sjlj_panic_gc_mark(void* top, void* wl_ptr, void 
 #endif
 #endif
 LLGO2_RT_EXT void llgo2_panic_abort(void* vtable, void* data);
+LLGO2_RT_EXT void llgo2_panic_abort_ex(void* vtable, void* data, const uintptr_t* snap_pcs, int64_t snap_len);
 LLGO2_RT_EXT llgo2_coro_defer_slot* g_coro_defers;
 LLGO2_RT_EXT size_t                 g_coro_defers_cap;
 LLGO2_RT_EXT size_t                 g_coro_defers_len;

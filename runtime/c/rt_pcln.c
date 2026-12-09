@@ -601,8 +601,105 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
             pos += 7 + npc;
         }
     }
+#elif LLGO2_HAS_WINDOWS
+    DWORD   self_tid = GetCurrentThreadId();
+    HANDLE  susp_h[LLGO2_MAX_M_STATES];
+    int32_t susp_idx[LLGO2_MAX_M_STATES];
+    int32_t n_susp = 0;
+    for (int32_t i = 0; i < m_hi && i < LLGO2_MAX_M_STATES; i++) {
+        llgo2_m_state* m = llgo2_m_state_at(i);
+        if (!m || m == self_m) continue;
+        if (atomic_load_explicit(&m->in_use, memory_order_acquire) == 0) continue;
+        HANDLE wt = m->win_thread;
+        if (!wt || GetThreadId(wt) == self_tid) continue;
+        if (SuspendThread(wt) != (DWORD)-1) {
+            susp_h[n_susp] = wt;
+            susp_idx[n_susp] = i;
+            n_susp++;
+        }
+    }
+    for (int32_t k = 0; k < n_susp; k++) {
+        int32_t i = susp_idx[k];
+        llgo2_m_state* m = llgo2_m_state_at(i);
+        if (!m) continue;
+        llgo2_coro* c = (llgo2_coro*)atomic_load_explicit(&m->cur_coro, memory_order_acquire);
+        if (!c && (i > 0 || main_is_coro)) {
+            continue; // Idle background worker thread
+        }
+        uint64_t gid = (c && c->gid != 0) ? c->gid : 1ULL;
+        if (stackall_seen_gid(seen_gids, n_seen, gid)) continue;
+        if (n_seen < 1024) seen_gids[n_seen++] = gid;
+        uint64_t cgid = c ? c->creator_gid : 0ULL;
+        uintptr_t cpcs[3] = {
+            c ? c->creator_pcs[0] : 0,
+            c ? c->creator_pcs[1] : 0,
+            c ? c->creator_pcs[2] : 0,
+        };
+        uint8_t wr = atomic_load_explicit(&m->wait_reason, memory_order_acquire);
+        uintptr_t pfp = atomic_load_explicit(&m->parked_fp, memory_order_acquire);
+        uintptr_t prpc = atomic_load_explicit(&m->parked_resume_pc, memory_order_acquire);
+        uintptr_t thi = m->gc_stack_hi;
+
+        uintptr_t tmp_pcs[1024];
+        int64_t npc = 0;
+        if (pfp != 0 && thi > pfp && (thi - pfp) <= (16u * 1024u * 1024u)) {
+            if (prpc != 0) tmp_pcs[npc++] = prpc;
+            npc += llgo2_walk_fp_pairs(pfp, pfp, thi, tmp_pcs + npc, NULL, 1024 - npc);
+        } else {
+            __attribute__((aligned(16))) CONTEXT ctx;
+            memset(&ctx, 0, sizeof(ctx));
+            ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+            if (GetThreadContext(susp_h[k], &ctx)) {
+#if defined(_M_ARM64) || defined(__aarch64__) || defined(__arm64__)
+                uintptr_t pc = ((uintptr_t)ctx.Pc) & (uintptr_t)0x0000FFFFFFFFFFFFULL;
+                uintptr_t lr = ((uintptr_t)ctx.Lr) & (uintptr_t)0x0000FFFFFFFFFFFFULL;
+                uintptr_t fp = (uintptr_t)ctx.Fp;
+                uintptr_t sp = (uintptr_t)ctx.Sp;
+                if (pc != 0) tmp_pcs[npc++] = pc + 1u;
+                if (lr != 0 && fp != 0 && (fp & 7u) == 0 && sp != 0 && fp >= sp && thi > fp + 16u &&
+                    (thi - sp) <= (16u * 1024u * 1024u)) {
+                    uintptr_t saved_lr = 0;
+                    memcpy(&saved_lr, (const void*)(fp + 8u), sizeof(saved_lr));
+                    saved_lr &= (uintptr_t)0x0000FFFFFFFFFFFFULL;
+                    if (saved_lr != lr && npc < 1024) {
+                        tmp_pcs[npc++] = lr;
+                    }
+                }
+                if (fp != 0 && sp != 0 && thi > sp && (thi - sp) <= (16u * 1024u * 1024u)) {
+                    npc += llgo2_walk_fp_pairs(fp, sp, thi, tmp_pcs + npc, NULL, 1024 - npc);
+                }
+#elif defined(_M_X64) || defined(__x86_64__)
+                uintptr_t pc = (uintptr_t)ctx.Rip;
+                uintptr_t fp = (uintptr_t)ctx.Rbp;
+                uintptr_t sp = (uintptr_t)ctx.Rsp;
+                if (pc != 0) tmp_pcs[npc++] = pc + 1u;
+                if (fp != 0 && sp != 0 && thi > sp && (thi - sp) <= (16u * 1024u * 1024u)) {
+                    npc += llgo2_walk_fp_pairs(fp, sp, thi, tmp_pcs + npc, NULL, 1024 - npc);
+                }
+#endif
+            }
+        }
+        if (npc > 0) {
+            if (!overflow && pos + 7 + npc <= cap) {
+                out[pos + 0] = (uintptr_t)gid;
+                out[pos + 1] = (uintptr_t)wr;
+                out[pos + 2] = (uintptr_t)cgid;
+                out[pos + 3] = cpcs[0];
+                out[pos + 4] = cpcs[1];
+                out[pos + 5] = cpcs[2];
+                out[pos + 6] = (uintptr_t)npc;
+                memcpy(out + pos + 7, tmp_pcs, (size_t)npc * sizeof(uintptr_t));
+            } else {
+                overflow = true;
+            }
+            pos += 7 + npc;
+        }
+    }
+    for (int32_t k = 0; k < n_susp; k++) {
+        ResumeThread(susp_h[k]);
+    }
 #else
-    // Non-Darwin/Linux fallback (e.g. Windows): walk parked M threads via parked_fp.
+    // Non-Darwin/Linux/Windows fallback: walk parked M threads via parked_fp.
     for (int32_t i = 0; i < m_hi && i < LLGO2_MAX_M_STATES; i++) {
         llgo2_m_state* m = llgo2_m_state_at(i);
         if (!m || m == self_m) continue;
@@ -640,52 +737,61 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
     }
 #endif
 
-    // 3. Parked / runnable stackless coroutines in g_coro_chunks (not currently on any OS thread).
-    for (llgo2_coro_chunk* ch = g_coro_chunks; ch != NULL; ch = ch->next) {
-        for (int i = 0; i < LLGO2_CORO_CHUNK_CAP; i++) {
-            llgo2_coro* c = &ch->slots[i];
-            if (c->done) continue;
-            if (!c->entry_fn && !c->frame) continue;
-            if (atomic_load_explicit(&c->g_state, memory_order_acquire) == LLGO2_G_RUNNING) continue;
-            uint64_t gid = c->gid != 0 ? c->gid : 1ULL;
-            if (stackall_seen_gid(seen_gids, n_seen, gid)) continue;
-            if (n_seen < 1024) seen_gids[n_seen++] = gid;
-            uint8_t wr = atomic_load_explicit(&c->wait_reason, memory_order_acquire);
-            if (wr == LLGO2_WAIT_RUNNING) wr = LLGO2_WAIT_RUNNABLE;
-            // Walk the full suspended stackless coroutine chain (outer -> ... -> inner),
-            // then emit PCs inner-to-outer (Go traceback order: deepest frame first).
-            uintptr_t chain_pcs[1024];
-            int64_t nchain = 0;
-            if (c->frame) {
-                llgo2_coro_frame_hdr* h = (llgo2_coro_frame_hdr*)c->frame;
-                while (h && h != &c->leaf_frame && nchain < 1024) {
-                    if (h->resume_fn) {
-                        chain_pcs[nchain++] = (uintptr_t)h->resume_fn + 1u;
+    // 3. Parked / runnable stackless coroutines (&g_main_coro + g_coro_chunks, not currently on any OS thread).
+    llgo2_coro* main_c = (!g_main_coro.done && (g_main_coro.entry_fn || g_main_coro.frame)) ? &g_main_coro : NULL;
+    for (int phase = 0; phase < 2; phase++) {
+        llgo2_coro_chunk* ch = (phase == 0) ? NULL : g_coro_chunks;
+        for (;;) {
+            int limit = (phase == 0) ? (main_c ? 1 : 0) : (ch ? LLGO2_CORO_CHUNK_CAP : 0);
+            if (limit == 0) break;
+            for (int i = 0; i < limit; i++) {
+                llgo2_coro* c = (phase == 0) ? main_c : &ch->slots[i];
+                if (c->done) continue;
+                if (!c->entry_fn && !c->frame) continue;
+                uint32_t gst = atomic_load_explicit(&c->g_state, memory_order_acquire);
+                if (gst == LLGO2_G_RUNNING || gst == LLGO2_G_DEAD || gst == LLGO2_G_IDLE) continue;
+                uint64_t gid = c->gid != 0 ? c->gid : 1ULL;
+                if (stackall_seen_gid(seen_gids, n_seen, gid)) continue;
+                if (n_seen < 1024) seen_gids[n_seen++] = gid;
+                uint8_t wr = atomic_load_explicit(&c->wait_reason, memory_order_acquire);
+                if (wr == LLGO2_WAIT_RUNNING) wr = LLGO2_WAIT_RUNNABLE;
+                // Walk the full suspended stackless coroutine chain (outer -> ... -> inner),
+                // then emit PCs inner-to-outer (Go traceback order: deepest frame first).
+                uintptr_t chain_pcs[1024];
+                int64_t nchain = 0;
+                if (c->frame) {
+                    llgo2_coro_frame_hdr* h = (llgo2_coro_frame_hdr*)c->frame;
+                    while (h && h != &c->leaf_frame && nchain < 1024) {
+                        if (h->resume_fn) {
+                            chain_pcs[nchain++] = (uintptr_t)h->resume_fn + 1u;
+                        }
+                        llgo2_coro_frame_hdr* next = h->child;
+                        if (next == h) break;
+                        h = next;
                     }
-                    llgo2_coro_frame_hdr* next = h->child;
-                    if (next == h) break;
-                    h = next;
                 }
-            }
-            if (nchain == 0 && c->entry_fn) {
-                chain_pcs[nchain++] = (uintptr_t)c->entry_fn + 1u;
-            }
-            if (nchain == 0) continue;
-            if (!overflow && pos + 7 + nchain <= cap) {
-                out[pos + 0] = (uintptr_t)gid;
-                out[pos + 1] = (uintptr_t)wr;
-                out[pos + 2] = (uintptr_t)c->creator_gid;
-                out[pos + 3] = c->creator_pcs[0];
-                out[pos + 4] = c->creator_pcs[1];
-                out[pos + 5] = c->creator_pcs[2];
-                out[pos + 6] = (uintptr_t)nchain;
-                for (int64_t ci = 0; ci < nchain; ci++) {
-                    out[pos + 7 + ci] = chain_pcs[nchain - 1 - ci];
+                if (nchain == 0 && c->entry_fn) {
+                    chain_pcs[nchain++] = (uintptr_t)c->entry_fn + 1u;
                 }
-            } else {
-                overflow = true;
+                if (nchain == 0) continue;
+                if (!overflow && pos + 7 + nchain <= cap) {
+                    out[pos + 0] = (uintptr_t)gid;
+                    out[pos + 1] = (uintptr_t)wr;
+                    out[pos + 2] = (uintptr_t)c->creator_gid;
+                    out[pos + 3] = c->creator_pcs[0];
+                    out[pos + 4] = c->creator_pcs[1];
+                    out[pos + 5] = c->creator_pcs[2];
+                    out[pos + 6] = (uintptr_t)nchain;
+                    for (int64_t ci = 0; ci < nchain; ci++) {
+                        out[pos + 7 + ci] = chain_pcs[nchain - 1 - ci];
+                    }
+                } else {
+                    overflow = true;
+                }
+                pos += 7 + nchain;
             }
-            pos += 7 + nchain;
+            if (phase == 0) break;
+            ch = ch->next;
         }
     }
 

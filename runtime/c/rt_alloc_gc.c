@@ -686,12 +686,17 @@ static inline int64_t gc_compute_threshold(int64_t live_bytes, int32_t pct) {
     return t;
 }
 
+static void gc_bg_quiesce(void);
+
 int32_t __llgo2_set_gc_percent(int32_t in) {
     gc_init_env_once();
     int32_t old = atomic_exchange_explicit(&g_gc_percent, in, memory_order_acq_rel);
     int64_t live = atomic_load_explicit(&g_gc_live_bytes_atomic, memory_order_relaxed);
     int64_t thresh = gc_compute_threshold(live, in);
     atomic_store_explicit(&g_gc_next_threshold, thresh, memory_order_release);
+    if (in < 0) {
+        gc_bg_quiesce();
+    }
     return old;
 }
 
@@ -2818,8 +2823,10 @@ static void gc_run_parallel_sweep(size_t total_spans) {
 
 static llgo2_os_mutex_t g_gc_bg_mu = LLGO2_OS_MUTEX_INIT;
 static llgo2_os_cond_t  g_gc_bg_cv = LLGO2_OS_COND_INIT;
+static llgo2_os_cond_t  g_gc_bg_done_cv = LLGO2_OS_COND_INIT;
 static bool             g_gc_bg_started = false;
 static bool             g_gc_bg_requested = false;
+static bool             g_gc_bg_running = false;
 static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool concurrent, bool caller_is_mutator);
 
 static void* gc_bg_thread_main(void* arg) {
@@ -2831,22 +2838,46 @@ static void* gc_bg_thread_main(void* arg) {
             llgo2_os_cond_wait(&g_gc_bg_cv, &g_gc_bg_mu);
         }
         g_gc_bg_requested = false;
+        bool run = atomic_load_explicit(&g_gc_percent, memory_order_acquire) >= 0;
+        if (run) {
+            g_gc_bg_running = true;
+        }
         llgo2_os_mutex_unlock(&g_gc_bg_mu);
-        gc_collect_cycle(true, false);
+        if (run) {
+            gc_collect_cycle(true, false);
+            llgo2_os_mutex_lock(&g_gc_bg_mu);
+            g_gc_bg_running = false;
+            llgo2_os_cond_broadcast(&g_gc_bg_done_cv);
+            llgo2_os_mutex_unlock(&g_gc_bg_mu);
+        }
     }
     return NULL;
 }
 
 static void gc_ensure_bg_started(void) {
-    if (__builtin_expect(g_gc_bg_started, 1)) return;
+    if (__builtin_expect(__atomic_load_n(&g_gc_bg_started, __ATOMIC_ACQUIRE), 1)) return;
     llgo2_os_mutex_lock(&g_gc_bg_mu);
     if (!g_gc_bg_started) {
         if (llgo2_os_thread_spawn(gc_bg_thread_main, NULL, 512u * 1024u)) {
-            g_gc_bg_started = true;
+            __atomic_store_n(&g_gc_bg_started, true, __ATOMIC_RELEASE);
         }
     }
     llgo2_os_mutex_unlock(&g_gc_bg_mu);
 }
+
+static void gc_bg_quiesce(void) {
+    if (!__atomic_load_n(&g_gc_bg_started, __ATOMIC_ACQUIRE)) return;
+    __llgo2_entersyscall();
+    llgo2_os_mutex_lock(&g_gc_bg_mu);
+    g_gc_bg_requested = false;
+    while (g_gc_bg_running) {
+        llgo2_os_cond_wait(&g_gc_bg_done_cv, &g_gc_bg_mu);
+    }
+    llgo2_os_mutex_unlock(&g_gc_bg_mu);
+    __llgo2_exitsyscall();
+}
+#else
+static void gc_bg_quiesce(void) {}
 #endif // LLGO2_HAS_OS
 
 // --- Weak Pointers (O(1) lookup via radix page table) ---
@@ -3938,19 +3969,23 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
 }
 
 static void gc_trigger_auto_gc(void) {
+    int32_t pct = atomic_load_explicit(&g_gc_percent, memory_order_acquire);
+    if (pct < 0) return;
 #if LLGO2_HAS_OS
     // Use background concurrent Tri-Color GC when live set >= 4 MiB, heap >= 8 MiB
     // (1024 spans), or HeapSys >= 16 MiB so large-heap mutators only experience
-    // sub-millisecond STW1 + STW2 pauses; small mostly-dead heaps collect inline.
-    if (g_gc_conc_mode != 0 &&
+    // sub-millisecond STW1 + STW2 pauses; small mostly-dead heaps and GOGC=0 collect inline.
+    if (pct > 0 && g_gc_conc_mode != 0 &&
         (atomic_load_explicit(&g_gc_live_bytes_atomic, memory_order_relaxed) >= (4LL * 1024 * 1024) ||
          atomic_load_explicit(&g_gc_heap_sys_atomic, memory_order_relaxed) >= (16LL * 1024 * 1024) ||
          g_gc_span_count >= 1024u)) {
         gc_ensure_bg_started();
-        if (g_gc_bg_started) {
+        if (__atomic_load_n(&g_gc_bg_started, __ATOMIC_ACQUIRE)) {
             llgo2_os_mutex_lock(&g_gc_bg_mu);
-            g_gc_bg_requested = true;
-            llgo2_os_cond_signal(&g_gc_bg_cv);
+            if (atomic_load_explicit(&g_gc_percent, memory_order_acquire) >= 0) {
+                g_gc_bg_requested = true;
+                llgo2_os_cond_signal(&g_gc_bg_cv);
+            }
             llgo2_os_mutex_unlock(&g_gc_bg_mu);
             return;
         }

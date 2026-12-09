@@ -73,6 +73,7 @@ def main() -> int:
     parser.add_argument("--timeout", type=int, default=180, help="Per-package timeout in seconds")
     parser.add_argument("--opt", type=str, default="2", help="Optimization level passed to -O")
     parser.add_argument("--jobs", type=int, default=1, help="Parallel worker processes (default 1)")
+    parser.add_argument("--pkg-jobs", type=int, default=0, help="Per-process -p package parallelism (0 = default)")
     args = parser.parse_args()
 
     root = args.root.resolve()
@@ -111,7 +112,10 @@ def main() -> int:
         else:
             run_cwd = root
             pkg_arg = "./" + pkg
-        cmd = [llgo2_bin, "test", "-O", args.opt, pkg_arg]
+        cmd = [llgo2_bin, "test", "-O", args.opt]
+        if args.pkg_jobs > 0:
+            cmd.extend(["-p", str(args.pkg_jobs)])
+        cmd.append(pkg_arg)
         try:
             proc = subprocess.run(
                 cmd,
