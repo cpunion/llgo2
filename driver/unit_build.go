@@ -2,6 +2,8 @@ package driver
 
 import (
 	"fmt"
+	"io"
+	"os"
 	"sort"
 	"strings"
 
@@ -15,6 +17,13 @@ import (
 	"github.com/xgo-dev/llgo2/mir/pass"
 	"github.com/xgo-dev/llgo2/target"
 )
+
+func coroDebugWriter(envKey string) io.Writer {
+	if os.Getenv(envKey) == "1" {
+		return os.Stderr
+	}
+	return nil
+}
 
 func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, optLevel int, pruneReflect bool, keepFuncs map[hir.FuncID]bool, keepVTs map[int]bool, prunedInitStmts map[int]bool, inlineIdx *crossPkgInlineIndex, extra unitBuildExtra) (*backend.Unit, error) {
 	unit := &backend.Unit{
@@ -112,7 +121,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			if fd.VariadicC && len(fd.ParamTypes) > 0 {
 				fd.ParamTypes = fd.ParamTypes[:len(fd.ParamTypes)-1]
 			}
-			classifyFuncDecl(spec, unit.Types, &fd)
+			backend.ClassifyFuncDecl(spec, unit.Types, &fd)
 			unit.Decls = append(unit.Decls, fd)
 		}
 	}
@@ -248,7 +257,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		if (fs.Flags & hir.FlagWasmExport) != 0 {
 			fd.WasmExportName = sym
 		}
-		classifyFuncDecl(spec, unit.Types, &fd)
+		backend.ClassifyFuncDecl(spec, unit.Types, &fd)
 		unit.Decls = append(unit.Decls, fd)
 
 		if synthSIMDIntrinsic {
@@ -371,7 +380,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			Sym:    initSym,
 			GoName: "init",
 		}
-		classifyFuncDecl(spec, unit.Types, &fd)
+		backend.ClassifyFuncDecl(spec, unit.Types, &fd)
 		unit.Decls = append(unit.Decls, fd)
 		unit.Funcs = append(unit.Funcs, mfn)
 		if synthMain {
@@ -394,7 +403,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				NoInline:       cf.NoInline,
 				TargetFeatures: cf.TargetFeatures,
 			}
-			classifyFuncDecl(spec, reader.Pkg.Types, &fd)
+			backend.ClassifyFuncDecl(spec, reader.Pkg.Types, &fd)
 			unit.Decls = append(unit.Decls, fd)
 		}
 	}
@@ -473,16 +482,25 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		}
 		msExt := extra.maySuspendExt
 		if msExt == nil && synthMain {
-			msIdx := buildMaySuspendIndex(map[string]*hir.Reader{reader.Pkg.Path: reader}, nil)
-			msExt = msIdx.ext
+			msIdx := coro.BuildMaySuspendIndex(map[string]*hir.Reader{reader.Pkg.Path: reader}, nil, compilerBinarySalt(), coroDebugWriter("LLGO2_DEBUG_MAYSUSPEND"))
+			msExt = msIdx.Ext
 		}
-		if optLevel == 4 || optLevel == 5 {
+		dbgPromote := coroDebugWriter("LLGO2_DEBUG_PROMOTE")
+		if optLevel == 4 || optLevel == 5 || dbgPromote != nil {
 			if msExt != nil {
 				extCopy := *msExt
-				extCopy.OptSize = true
+				if optLevel == 4 || optLevel == 5 {
+					extCopy.OptSize = true
+				}
+				if dbgPromote != nil {
+					extCopy.DebugPromote = dbgPromote
+				}
 				msExt = &extCopy
 			} else {
-				msExt = &coro.ExternalMaySuspend{OptSize: true}
+				msExt = &coro.ExternalMaySuspend{
+					OptSize:      optLevel == 4 || optLevel == 5,
+					DebugPromote: dbgPromote,
+				}
 			}
 		}
 		nres, err := coro.LowerNativeStacklessUnit(
@@ -530,7 +548,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				bodyDecl.NoInline = nc.BodyFunc.NoInline
 				bodyDecl.TargetFeatures = nc.BodyFunc.TargetFeatures
 			}
-			classifyFuncDecl(spec, unit.Types, &bodyDecl)
+			backend.ClassifyFuncDecl(spec, unit.Types, &bodyDecl)
 			unit.Decls = append(unit.Decls, bodyDecl)
 			if nc.ResumeBodyFunc != nil {
 				localCoroDefs[nc.ResumeBodyName] = true
@@ -543,7 +561,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 					IsCoro:         true,
 					IsCoroCold:     true,
 				}
-				classifyFuncDecl(spec, unit.Types, &resBodyDecl)
+				backend.ClassifyFuncDecl(spec, unit.Types, &resBodyDecl)
 				unit.Decls = append(unit.Decls, resBodyDecl)
 			}
 			if nc.ResumeFunc != nil {
@@ -553,7 +571,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 					ResultTypes:  []hir.TypeID{int32Tid},
 					IsCoroResume: true,
 				}
-				classifyFuncDecl(spec, unit.Types, &resumeDecl)
+				backend.ClassifyFuncDecl(spec, unit.Types, &resumeDecl)
 				unit.Decls = append(unit.Decls, resumeDecl)
 			}
 		}
@@ -584,7 +602,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 						IsExternal:  true,
 						IsCoro:      true,
 					}
-					classifyFuncDecl(spec, unit.Types, &extDecl)
+					backend.ClassifyFuncDecl(spec, unit.Types, &extDecl)
 					unit.Decls = append(unit.Decls, extDecl)
 				}
 			}
@@ -594,13 +612,13 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				Sym:        tr.SpawnName,
 				ParamTypes: tr.ParamTypes,
 			}
-			classifyFuncDecl(spec, unit.Types, &spawnDecl)
+			backend.ClassifyFuncDecl(spec, unit.Types, &spawnDecl)
 			entryDecl := backend.FuncDecl{
 				Sym:         tr.EntryName,
 				ParamTypes:  []hir.TypeID{tr.ArgPtrType},
 				ResultTypes: []hir.TypeID{int32Tid},
 			}
-			classifyFuncDecl(spec, unit.Types, &entryDecl)
+			backend.ClassifyFuncDecl(spec, unit.Types, &entryDecl)
 			unit.Decls = append(unit.Decls, spawnDecl, entryDecl)
 		}
 		if nres.MainEntryFn != "" && mainSym != "" {
@@ -806,7 +824,7 @@ func ensureMirInjectedDecls(unit *backend.Unit, spec *target.Spec) {
 	fd.IsExternal = true
 	fd.AvailableExternally = false
 	fd.IsCoro = false
-	classifyFuncDecl(spec, unit.Types, &fd)
+	backend.ClassifyFuncDecl(spec, unit.Types, &fd)
 	unit.Decls = append(unit.Decls, fd)
 }
 

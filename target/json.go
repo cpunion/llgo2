@@ -324,7 +324,6 @@ func jsonToSpec(name, specDir string, j *JSONTargetSpec) (*Spec, error) {
 	isWasm := strings.HasPrefix(lowTriple, "wasm") || j.GOARCH == "wasm" || j.WasmProfile != ""
 	if isWasm {
 		s.GOARCH = "wasm"
-		s.ClosureEnv = EnvExplicit
 		s.DefaultGC = GCLinear
 		s.DefaultSched = SchedCoroWasm
 		s.DefaultCWrap = CWrapUnwrapped
@@ -401,19 +400,10 @@ func jsonToSpec(name, specDir string, j *JSONTargetSpec) (*Spec, error) {
 				s.PointerSize = 2
 				s.GoWordSize = 4
 				s.MaxAlign = 2
-				s.ClosureEnv = EnvExplicit
 			} else {
 				s.PointerSize = 4
 				s.GoWordSize = 4
 				s.MaxAlign = 4
-				switch {
-				case strings.HasPrefix(lowTriple, "thumb") || strings.HasPrefix(lowTriple, "arm"):
-					s.ClosureEnv = EnvSwiftself
-				case strings.HasPrefix(lowTriple, "riscv32"):
-					s.ClosureEnv = EnvNest
-				default:
-					s.ClosureEnv = EnvExplicit
-				}
 			}
 			if s.GOOS == "" {
 				s.GOOS = "linux"
@@ -427,15 +417,11 @@ func jsonToSpec(name, specDir string, j *JSONTargetSpec) (*Spec, error) {
 			s.GoWordSize = 8
 			s.MaxAlign = 8
 			s.CABI = CABISysV
-			s.ClosureEnv = EnvNest
 			s.DefaultGC = GCGoGC
 			s.DefaultSched = SchedCoroMN
 			s.DefaultCWrap = CWrapSafeDefault
 			if strings.Contains(lowTriple, "aarch64") || strings.Contains(lowTriple, "arm64") {
 				s.CABI = CABIAAPCS64
-				if strings.Contains(lowTriple, "darwin") || strings.Contains(lowTriple, "macosx") || strings.Contains(lowTriple, "apple") {
-					s.ClosureEnv = EnvSwiftself
-				}
 			}
 		}
 	}

@@ -180,6 +180,9 @@ func main() {
 		}
 	}
 	be := router.New(mode, primary, "llvm-22")
+	if primary != nil && llvm.FindExternalXtensaClang() != "" {
+		be.RegisterArch("xtensa", "llvm-22-xtensa-handoff", primary)
+	}
 	defer be.Close()
 
 	floatToUint32Sat := strings.Contains(*gcFlagsFlag, "converthash=qy")
@@ -267,6 +270,28 @@ func main() {
 		}
 		return
 	}
+	baseModOpts := moduleCmdOpts{
+		spec:             spec,
+		be:               be,
+		opt:              opt,
+		enableLTO:        *ltoFlag,
+		pgoProfile:       pgoProfile,
+		pgoGenDir:        *pgoGenFlag,
+		debugInfo:        *debugFlag,
+		floatToUint32Sat: floatToUint32Sat,
+		stringOverrides:  stringOverrides,
+		fieldTrackSym:    fieldTrackSym,
+		rtPath:           rtPath,
+		extraLibs:        extraLibs,
+		overlay:          overlayMap,
+		modFile:          *modFileFlag,
+		modMode:          *modFlag,
+		buildMode:        *buildModeFlag,
+		forceRebuild:     *forceRebuild,
+		verbosePkgs:      *vPkgFlag,
+		traceX:           *xTraceFlag,
+	}
+
 	if sub == "install" {
 		wd, _ := os.Getwd()
 		pkgDirs, perr := expandPackagePattern(wd, srcArg, false)
@@ -289,7 +314,11 @@ func main() {
 				fatal(terr)
 			}
 			tmpBin := filepath.Join(tmpOut, exeName)
-			runModuleCmdExt("build", pd, nil, tmpBin, "", "", "", "", spec, be, opt, *ltoFlag, pgoProfile, *pgoGenFlag, *debugFlag, floatToUint32Sat, stringOverrides, fieldTrackSym, rtPath, extraLibs, nil, overlayMap, *modFileFlag, *modFlag, *buildModeFlag, *forceRebuild, *vPkgFlag, *xTraceFlag)
+			cmdOpts := baseModOpts
+			cmdOpts.sub = "build"
+			cmdOpts.dir = pd
+			cmdOpts.outPath = tmpBin
+			runModuleCmd(cmdOpts)
 			if cerr := copyExecutableFile(tmpBin, dest); cerr != nil {
 				_ = os.RemoveAll(tmpOut)
 				fatal(cerr)
@@ -315,7 +344,12 @@ func main() {
 				} else {
 					pkgOut = filepath.Base(absPD) + targetExeSuffix(spec)
 				}
-				runModuleCmdExt("build", pd, nil, pkgOut, *oBin, *oHex, *oUF2, *oImg, spec, be, opt, *ltoFlag, pgoProfile, *pgoGenFlag, *debugFlag, floatToUint32Sat, stringOverrides, fieldTrackSym, rtPath, extraLibs, nil, overlayMap, *modFileFlag, *modFlag, *buildModeFlag, *forceRebuild, *vPkgFlag, *xTraceFlag)
+				cmdOpts := baseModOpts
+				cmdOpts.sub = "build"
+				cmdOpts.dir = pd
+				cmdOpts.outPath = pkgOut
+				cmdOpts.oBin, cmdOpts.oHex, cmdOpts.oUF2, cmdOpts.oImg = *oBin, *oHex, *oUF2, *oImg
+				runModuleCmd(cmdOpts)
 			}
 			return
 		}
@@ -331,7 +365,13 @@ func main() {
 					targetOut = filepath.Join(targetOut, filepath.Base(absDir)+targetExeSuffix(spec))
 				}
 			}
-			runModuleCmdExt(sub, srcArg, nil, targetOut, *oBin, *oHex, *oUF2, *oImg, spec, be, opt, *ltoFlag, pgoProfile, *pgoGenFlag, *debugFlag, floatToUint32Sat, stringOverrides, fieldTrackSym, rtPath, extraLibs, extraArgs, overlayMap, *modFileFlag, *modFlag, *buildModeFlag, *forceRebuild, *vPkgFlag, *xTraceFlag)
+			cmdOpts := baseModOpts
+			cmdOpts.sub = sub
+			cmdOpts.dir = srcArg
+			cmdOpts.outPath = targetOut
+			cmdOpts.oBin, cmdOpts.oHex, cmdOpts.oUF2, cmdOpts.oImg = *oBin, *oHex, *oUF2, *oImg
+			cmdOpts.progArgs = extraArgs
+			runModuleCmd(cmdOpts)
 			return
 		}
 		if strings.HasSuffix(srcArg, ".go") {
@@ -347,7 +387,14 @@ func main() {
 				progArgs = args[i:]
 			}
 			dir := filepath.Dir(goFiles[0])
-			runModuleCmdExt(sub, dir, goFiles, *outPath, *oBin, *oHex, *oUF2, *oImg, spec, be, opt, *ltoFlag, pgoProfile, *pgoGenFlag, *debugFlag, floatToUint32Sat, stringOverrides, fieldTrackSym, rtPath, extraLibs, progArgs, overlayMap, *modFileFlag, *modFlag, *buildModeFlag, *forceRebuild, *vPkgFlag, *xTraceFlag)
+			cmdOpts := baseModOpts
+			cmdOpts.sub = sub
+			cmdOpts.dir = dir
+			cmdOpts.goFiles = goFiles
+			cmdOpts.outPath = *outPath
+			cmdOpts.oBin, cmdOpts.oHex, cmdOpts.oUF2, cmdOpts.oImg = *oBin, *oHex, *oUF2, *oImg
+			cmdOpts.progArgs = progArgs
+			runModuleCmd(cmdOpts)
 			return
 		}
 	}
@@ -482,32 +529,60 @@ func resolveCacheDir() string {
 	return ""
 }
 
-func runModuleCmdExt(sub, dir string, goFiles []string, outPath, oBin, oHex, oUF2, oImg string, spec *target.Spec, be backend.Backend, opt backend.OptLevel, enableLTO bool, pgoProfile, pgoGenDir string, debugInfo, floatToUint32Sat bool, stringOverrides map[string]string, fieldTrackSym, rtPath string, extraLibs, progArgs []string, overlay map[string]string, modFile, modMode, buildMode string, forceRebuild, verbosePkgs, traceX bool) {
-	if traceX {
-		fmt.Fprintf(os.Stderr, "llgo2 %s -O%d -buildmode=%s %s\n", sub, opt, buildMode, dir)
+type moduleCmdOpts struct {
+	sub, dir         string
+	goFiles          []string
+	outPath          string
+	oBin, oHex       string
+	oUF2, oImg       string
+	spec             *target.Spec
+	be               backend.Backend
+	opt              backend.OptLevel
+	enableLTO        bool
+	pgoProfile       string
+	pgoGenDir        string
+	debugInfo        bool
+	floatToUint32Sat bool
+	stringOverrides  map[string]string
+	fieldTrackSym    string
+	rtPath           string
+	extraLibs        []string
+	progArgs         []string
+	overlay          map[string]string
+	modFile          string
+	modMode          string
+	buildMode        string
+	forceRebuild     bool
+	verbosePkgs      bool
+	traceX           bool
+}
+
+func runModuleCmd(o moduleCmdOpts) {
+	if o.traceX {
+		fmt.Fprintf(os.Stderr, "llgo2 %s -O%d -buildmode=%s %s\n", o.sub, o.opt, o.buildMode, o.dir)
 	}
 	cacheDir := resolveCacheDir()
 	var binPath string
-	hasExtraFW := oBin != "" || oHex != "" || oUF2 != "" || oImg != ""
+	hasExtraFW := o.oBin != "" || o.oHex != "" || o.oUF2 != "" || o.oImg != ""
 	var extraFWTmp string
-	if sub == "run" {
+	if o.sub == "run" {
 		tmp, err := os.MkdirTemp("", "llgo2-modrun-*")
 		if err != nil {
 			fatal(err)
 		}
 		defer os.RemoveAll(tmp)
 		binPath = filepath.Join(tmp, "prog")
-		if spec != nil && spec.WasmProvider == "gojs" {
+		if o.spec != nil && o.spec.WasmProvider == "gojs" {
 			binPath = filepath.Join(tmp, "prog.wasm")
-		} else if spec != nil && (spec.WasmProvider == "emscripten" || spec.WasmProfile == target.WasmJ32 || spec.WasmProfile == target.WasmJ64) {
+		} else if o.spec != nil && (o.spec.WasmProvider == "emscripten" || o.spec.WasmProfile == target.WasmJ32 || o.spec.WasmProfile == target.WasmJ64) {
 			binPath = filepath.Join(tmp, "prog.js")
-		} else if spec != nil && spec.IsWasm() {
+		} else if o.spec != nil && o.spec.IsWasm() {
 			binPath = filepath.Join(tmp, "prog.wasm")
-		} else if spec != nil && spec.Embedded {
+		} else if o.spec != nil && o.spec.Embedded {
 			binPath = filepath.Join(tmp, "prog.elf")
 		}
 	} else {
-		if outPath == "" && hasExtraFW && spec != nil && spec.Embedded {
+		if o.outPath == "" && hasExtraFW && o.spec != nil && o.spec.Embedded {
 			var err error
 			extraFWTmp, err = os.MkdirTemp("", "llgo2-fwelf-*")
 			if err != nil {
@@ -516,77 +591,77 @@ func runModuleCmdExt(sub, dir string, goFiles []string, outPath, oBin, oHex, oUF
 			defer os.RemoveAll(extraFWTmp)
 			binPath = filepath.Join(extraFWTmp, "firmware.elf")
 		} else {
-			if outPath == "" {
-				outPath = "a.out"
+			if o.outPath == "" {
+				o.outPath = "a.out"
 			}
-			binPath = outPath
+			binPath = o.outPath
 		}
 	}
 	_, err := driver.BuildModule(driver.BuildModuleRequest{
-		ModuleDir:       dir,
-		EntryPkg:        ".",
-		EntryFiles:      goFiles,
-		GOROOT:          resolveGOROOT(),
-		Target:          spec,
-		Backend:         be,
+		ModuleDir:  o.dir,
+		EntryPkg:   ".",
+		EntryFiles: o.goFiles,
+		GOROOT:     resolveGOROOT(),
+		Target:     o.spec,
+		Backend:    o.be,
 		Opts: backend.Options{
-			OptLevel:         opt,
+			OptLevel:         o.opt,
 			EmitObject:       true,
-			EnableLTO:        enableLTO,
-			PGOProfile:       pgoProfile,
-			PGOGenDir:        pgoGenDir,
-			FunctionSections: opt == backend.OptOz || opt == backend.OptOs || spec.Embedded || spec.IsWasm(),
-			DebugInfo:        debugInfo,
-			FloatToUint32Sat: floatToUint32Sat,
+			EnableLTO:        o.enableLTO,
+			PGOProfile:       o.pgoProfile,
+			PGOGenDir:        o.pgoGenDir,
+			FunctionSections: o.opt == backend.OptOz || o.opt == backend.OptOs || o.spec.Embedded || o.spec.IsWasm(),
+			DebugInfo:        o.debugInfo,
+			FloatToUint32Sat: o.floatToUint32Sat,
 		},
 		CacheDir:        cacheDir,
-		Overlay:         overlay,
-		ModFile:         modFile,
-		ModMode:         modMode,
-		BuildMode:       buildMode,
-		ForceRebuild:    forceRebuild,
-		VerbosePkgs:     verbosePkgs,
-		RuntimeC:        rtPath,
-		ExtraLibs:       extraLibs,
+		Overlay:         o.overlay,
+		ModFile:         o.modFile,
+		ModMode:         o.modMode,
+		BuildMode:       o.buildMode,
+		ForceRebuild:    o.forceRebuild,
+		VerbosePkgs:     o.verbosePkgs,
+		RuntimeC:        o.rtPath,
+		ExtraLibs:       o.extraLibs,
 		OutputPath:      binPath,
-		StringOverrides: stringOverrides,
-		FieldTrackSym:   fieldTrackSym,
+		StringOverrides: o.stringOverrides,
+		FieldTrackSym:   o.fieldTrackSym,
 	})
 	if err != nil {
 		fatal(err)
 	}
-	if sub == "build" && hasExtraFW && spec != nil && spec.Embedded {
+	if o.sub == "build" && hasExtraFW && o.spec != nil && o.spec.Embedded {
 		binFmt := "bin"
-		if strings.HasPrefix(strings.ToLower(spec.BinaryFormat), "esp32") {
-			binFmt = strings.ToLower(spec.BinaryFormat)
+		if strings.HasPrefix(strings.ToLower(o.spec.BinaryFormat), "esp32") {
+			binFmt = strings.ToLower(o.spec.BinaryFormat)
 		}
-		if oBin != "" {
-			if err := firmware.ConvertELF(binPath, oBin, binFmt, spec.UF2FamilyID); err != nil {
+		if o.oBin != "" {
+			if err := firmware.ConvertELF(binPath, o.oBin, binFmt, o.spec.UF2FamilyID); err != nil {
 				fatal(err)
 			}
 		}
-		if oHex != "" {
-			if err := firmware.ConvertELF(binPath, oHex, "hex", spec.UF2FamilyID); err != nil {
+		if o.oHex != "" {
+			if err := firmware.ConvertELF(binPath, o.oHex, "hex", o.spec.UF2FamilyID); err != nil {
 				fatal(err)
 			}
 		}
-		if oUF2 != "" {
-			if err := firmware.ConvertELF(binPath, oUF2, "uf2", spec.UF2FamilyID); err != nil {
+		if o.oUF2 != "" {
+			if err := firmware.ConvertELF(binPath, o.oUF2, "uf2", o.spec.UF2FamilyID); err != nil {
 				fatal(err)
 			}
 		}
-		if oImg != "" {
+		if o.oImg != "" {
 			imgFmt := "esp32c3-img"
-			if strings.HasPrefix(strings.ToLower(spec.BinaryFormat), "esp32") {
-				imgFmt = strings.ToLower(spec.BinaryFormat) + "-img"
+			if strings.HasPrefix(strings.ToLower(o.spec.BinaryFormat), "esp32") {
+				imgFmt = strings.ToLower(o.spec.BinaryFormat) + "-img"
 			}
-			if err := firmware.ConvertELF(binPath, oImg, imgFmt, spec.UF2FamilyID); err != nil {
+			if err := firmware.ConvertELF(binPath, o.oImg, imgFmt, o.spec.UF2FamilyID); err != nil {
 				fatal(err)
 			}
 		}
 	}
-	if sub == "run" {
-		cmd := execTargetCmd(spec, binPath, progArgs)
+	if o.sub == "run" {
+		cmd := execTargetCmd(o.spec, binPath, o.progArgs)
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		if err := cmd.Run(); err != nil {

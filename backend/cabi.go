@@ -1,18 +1,15 @@
-package driver
+package backend
 
 import (
-	"strings"
-
-	"github.com/xgo-dev/llgo2/backend"
 	"github.com/xgo-dev/llgo2/cabi"
 	"github.com/xgo-dev/llgo2/directive"
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/target"
 )
 
-// classifyFuncDecl populates explicit CallConv and multi-arch cabi.Signature
+// ClassifyFuncDecl populates explicit CallConv and multi-arch cabi.Signature
 // metadata on every FuncDecl in a compilation unit.
-func classifyFuncDecl(spec *target.Spec, types []hir.TypeDesc, d *backend.FuncDecl) {
+func ClassifyFuncDecl(spec *target.Spec, types []hir.TypeDesc, d *FuncDecl) {
 	if d == nil {
 		return
 	}
@@ -23,10 +20,6 @@ func classifyFuncDecl(spec *target.Spec, types []hir.TypeDesc, d *backend.FuncDe
 		d.CallConv = cabi.CallConvStdcall
 	case d.LinkNamespace == directive.LinkC:
 		d.CallConv = cabi.CallConvC
-	case strings.HasSuffix(d.Sym, "$poll") || strings.HasSuffix(d.Sym, "$spawn"):
-		d.CallConv = cabi.CallConvAsync
-	case strings.HasSuffix(d.Sym, ".init"):
-		d.CallConv = cabi.CallConvInternal
 	default:
 		d.CallConv = cabi.CallConvGo
 	}

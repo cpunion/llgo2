@@ -12,10 +12,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/xgo-dev/llgo2/backend"
 	"github.com/xgo-dev/llgo2/hir"
+	"github.com/xgo-dev/llgo2/internal/fsutil"
 	"github.com/xgo-dev/llgo2/target"
 )
 
@@ -329,6 +329,10 @@ func (c *Cache) GetOrCompileRuntime(runtimeC, goos, targetFP string, opt backend
 // modular llgo2_rt.c or freestanding llgo2_wasm_rt.c for Wasm/Embedded targets)
 // and caches it by content hash + target + opt level.
 func (c *Cache) GetOrCompileRuntimeForTarget(runtimeC string, spec *target.Spec, targetFP string, opt backend.OptLevel, tmpDir string) (string, error) {
+	return getOrCompileRuntimeForTarget(c, runtimeC, spec, targetFP, opt, tmpDir)
+}
+
+func getOrCompileRuntimeForTarget(c *Cache, runtimeC string, spec *target.Spec, targetFP string, opt backend.OptLevel, tmpDir string) (string, error) {
 	if runtimeC == "" {
 		return "", nil
 	}
@@ -520,7 +524,7 @@ func (c *Cache) GetOrCompileRuntimeForTarget(runtimeC string, spec *target.Spec,
 		}
 	}
 
-	seq := atomic.AddUint64(&atomicTmpSeq, 1)
+	seq := fsutil.NextTmpSeq()
 	if useParallelArchive {
 		partDir := filepath.Join(tmpDir, fmt.Sprintf("rtparts_%d_%d", os.Getpid(), seq))
 		if err := os.MkdirAll(partDir, 0o755); err != nil {
@@ -740,7 +744,7 @@ func (c *Cache) GetOrCompileRuntimeThinLTO(runtimeC string, spec *target.Spec, t
 		}
 	}
 
-	seq := atomic.AddUint64(&atomicTmpSeq, 1)
+	seq := fsutil.NextTmpSeq()
 	stageDir := filepath.Join(tmpDir, fmt.Sprintf("rtltostage_%d_%d", os.Getpid(), seq))
 	if err := os.MkdirAll(stageDir, 0o755); err != nil {
 		return nil, "", err
@@ -819,33 +823,15 @@ func (c *Cache) GetOrCompileRuntimeThinLTO(runtimeC string, spec *target.Spec, t
 	return bcOut, coldArc, nil
 }
 
-var atomicTmpSeq uint64
-
 func renameAtomic(tmp, dst string) error {
-	if err := os.Rename(tmp, dst); err != nil {
-		// On Windows, os.Rename fails when dst already exists; remove and retry.
-		_ = os.Remove(dst)
-		if err2 := os.Rename(tmp, dst); err2 != nil {
-			if _, stErr := os.Stat(dst); stErr == nil {
-				// Another concurrent worker already published dst cleanly.
-				_ = os.Remove(tmp)
-				return nil
-			}
-			return err2
-		}
-	}
-	return nil
+	return fsutil.RenameAtomic(tmp, dst)
 }
 
 func writeAtomic(path string, data []byte) error {
-	seq := atomic.AddUint64(&atomicTmpSeq, 1)
-	tmp := fmt.Sprintf("%s.%d.%d.tmp", path, os.Getpid(), seq)
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	if err := renameAtomic(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	return fsutil.WriteAtomic(path, data)
+}
+
+// compileRuntimeForTarget compiles runtimeC into tmpDir without a persistent Cache.
+func compileRuntimeForTarget(runtimeC string, spec *target.Spec, targetFP string, opt backend.OptLevel, tmpDir string) (string, error) {
+	return getOrCompileRuntimeForTarget(nil, runtimeC, spec, targetFP, opt, tmpDir)
 }

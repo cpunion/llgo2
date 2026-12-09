@@ -8,8 +8,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/xgo-dev/llgo2/driver/reach"
 	"github.com/xgo-dev/llgo2/hir"
+	"github.com/xgo-dev/llgo2/hir/reach"
 	"github.com/xgo-dev/llgo2/mir/coro"
 )
 

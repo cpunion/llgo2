@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/xgo-dev/llgo2/backend/plan9asm"
 	"github.com/xgo-dev/llgo2/driver/cgo"
 	"github.com/xgo-dev/llgo2/driver/exportcache"
 	"github.com/xgo-dev/llgo2/frontend"
@@ -247,6 +248,30 @@ func compareSemverLite(a, b string) int {
 		}
 	}
 	return 0
+}
+
+// findEnclosingGoMod walks upward from startDir looking for a directory
+// containing go.mod (or go.work when allowGoWork is true).
+func findEnclosingGoMod(startDir string, allowGoWork bool) (string, bool) {
+	cur, err := filepath.Abs(startDir)
+	if err != nil {
+		cur = startDir
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(cur, "go.mod")); err == nil {
+			return cur, true
+		}
+		if allowGoWork {
+			if _, err := os.Stat(filepath.Join(cur, "go.work")); err == nil {
+				return cur, true
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", false
+		}
+		cur = parent
+	}
 }
 
 func parseGoModFile(dir string) (*ModuleInfo, error) {
@@ -675,7 +700,7 @@ func NewLoader(mod *ModuleInfo, goroot string, spec *target.Spec, overlay map[st
 	tags["llgo2"] = true
 	// ADR-04: Use real Plan 9 assembly (.s) on supported native architectures
 	// (amd64/arm64/386/arm) instead of purego/math_big_pure_go scalar fallbacks.
-	if spec.Embedded || !plan9AsmArchSupported(spec.GOARCH) || spec.GOARCH == "wasm" {
+	if spec.Embedded || !plan9asm.ArchSupported(spec.GOARCH) || spec.GOARCH == "wasm" {
 		tags["purego"] = true
 		tags["math_big_pure_go"] = true
 	}
@@ -1272,7 +1297,7 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 				}
 			}
 			goNames = append(goNames, name)
-		} else if strings.HasSuffix(name, ".s") && plan9AsmArchSupported(l.Target.GOARCH) && !(l.Target != nil && l.Target.IsWasm()) {
+		} else if strings.HasSuffix(name, ".s") && plan9asm.ArchSupported(l.Target.GOARCH) && !(l.Target != nil && l.Target.IsWasm()) {
 			if strings.HasSuffix(name, "_test.s") {
 				continue
 			}

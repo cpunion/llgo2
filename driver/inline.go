@@ -9,8 +9,8 @@ import (
 
 	"github.com/xgo-dev/llgo2/backend"
 	"github.com/xgo-dev/llgo2/directive"
-	"github.com/xgo-dev/llgo2/driver/reach"
 	"github.com/xgo-dev/llgo2/hir"
+	"github.com/xgo-dev/llgo2/hir/reach"
 	"github.com/xgo-dev/llgo2/mir"
 	"github.com/xgo-dev/llgo2/mir/coro"
 	"github.com/xgo-dev/llgo2/mir/pass"
@@ -2371,7 +2371,7 @@ func importCrossPkgInlines(
 					AvailableExternally: true,
 					IsCoro:              true,
 				}
-				classifyFuncDecl(spec, unit.Types, &fd)
+				backend.ClassifyFuncDecl(spec, unit.Types, &fd)
 				declIdx[item.sym] = len(unit.Decls)
 				unit.Decls = append(unit.Decls, fd)
 			}
@@ -2400,7 +2400,7 @@ func importCrossPkgInlines(
 					IsExternal:          false,
 					AvailableExternally: useAvailExt,
 				}
-				classifyFuncDecl(spec, unit.Types, &fd)
+				backend.ClassifyFuncDecl(spec, unit.Types, &fd)
 				declIdx[cand.sym] = len(unit.Decls)
 				unit.Decls = append(unit.Decls, fd)
 			}
@@ -2479,7 +2479,7 @@ func declareExternalFromSrcPkg(
 			if fd.VariadicC && len(fd.ParamTypes) > 0 {
 				fd.ParamTypes = fd.ParamTypes[:len(fd.ParamTypes)-1]
 			}
-			classifyFuncDecl(spec, unit.Types, &fd)
+			backend.ClassifyFuncDecl(spec, unit.Types, &fd)
 			declIdx[sym] = len(unit.Decls)
 			unit.Decls = append(unit.Decls, fd)
 			return
@@ -2499,7 +2499,7 @@ func declareExternalFromSrcPkg(
 			if fd.VariadicC && len(fd.ParamTypes) > 0 {
 				fd.ParamTypes = fd.ParamTypes[:len(fd.ParamTypes)-1]
 			}
-			classifyFuncDecl(spec, unit.Types, &fd)
+			backend.ClassifyFuncDecl(spec, unit.Types, &fd)
 			declIdx[sym] = len(unit.Decls)
 			unit.Decls = append(unit.Decls, fd)
 			return
@@ -2518,7 +2518,7 @@ func declareExternalFromSrcPkg(
 			fd.IsExternal = true
 			fd.AvailableExternally = false
 			fd.IsCoro = isCoroSym
-			classifyFuncDecl(spec, unit.Types, &fd)
+			backend.ClassifyFuncDecl(spec, unit.Types, &fd)
 			declIdx[sym] = len(unit.Decls)
 			unit.Decls = append(unit.Decls, fd)
 			return

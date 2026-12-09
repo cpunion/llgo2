@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo2/backend"
-	"github.com/xgo-dev/llgo2/driver/diag"
+	"github.com/xgo-dev/llgo2/diag"
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/internal/gofront/types2"
@@ -45,18 +45,10 @@ func findEnclosingModule(startDir string) *ModuleInfo {
 	if err != nil {
 		return &ModuleInfo{RootDir: startDir}
 	}
-	cur := absDir
-	for {
-		if _, serr := os.Stat(filepath.Join(cur, "go.mod")); serr == nil {
-			if m, perr := ParseGoMod(cur); perr == nil {
-				return m
-			}
+	if modDir, ok := findEnclosingGoMod(absDir, false); ok {
+		if m, perr := ParseGoMod(modDir); perr == nil {
+			return m
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-		cur = parent
 	}
 	return &ModuleInfo{RootDir: absDir}
 }

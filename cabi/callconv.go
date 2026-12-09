@@ -20,14 +20,10 @@ const (
 	// CallConvC is an external C / cgo / //go:linkname C.* / //llgo:cdecl symbol.
 	// It ALWAYS lowers strictly via the target's native C ABI.
 	CallConvC CallConv = 1
-	// CallConvAsync is a stackless coroutine poll/resume entry point.
-	CallConvAsync CallConv = 2
-	// CallConvInternal is a compiler-synthesized helper (init, thunk, RTTI).
-	CallConvInternal CallConv = 3
-	// CallConvIntrinsic is an LLVM intrinsic or compiler builtin.
-	CallConvIntrinsic CallConv = 4
 	// CallConvStdcall is Windows 32-bit x86 stdcall convention (//llgo:link stdcall.* / //llgo:stdcall).
-	CallConvStdcall CallConv = 5
+	CallConvStdcall CallConv = 2
+	// CallConvIntrinsic is an LLVM intrinsic or compiler builtin.
+	CallConvIntrinsic CallConv = 3
 )
 
 func (c CallConv) String() string {
@@ -36,14 +32,10 @@ func (c CallConv) String() string {
 		return "go"
 	case CallConvC:
 		return "c"
-	case CallConvAsync:
-		return "async"
-	case CallConvInternal:
-		return "internal"
-	case CallConvIntrinsic:
-		return "intrinsic"
 	case CallConvStdcall:
 		return "stdcall"
+	case CallConvIntrinsic:
+		return "intrinsic"
 	default:
 		return "unknown"
 	}
@@ -58,7 +50,7 @@ const (
 	// (llgo-compatible default).
 	PolicyUnifiedCABI LoweringPolicy = iota
 	// PolicySplitGoFast lowers CallConvC through strict cabi and allows
-	// CallConvGo/CallConvInternal to use backend-native fastcc.
+	// CallConvGo to use backend-native fastcc.
 	PolicySplitGoFast
 )
 
@@ -70,7 +62,7 @@ func UsesCABI(cc CallConv, policy LoweringPolicy) bool {
 		return true
 	case CallConvIntrinsic:
 		return false
-	case CallConvGo, CallConvInternal, CallConvAsync:
+	case CallConvGo:
 		return policy == PolicyUnifiedCABI
 	default:
 		return true

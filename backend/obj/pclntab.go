@@ -1,4 +1,4 @@
-package driver
+package obj
 
 import (
 	"bytes"
@@ -11,6 +11,8 @@ import (
 	"os"
 	"sort"
 	"strings"
+
+	"github.com/xgo-dev/llgo2/internal/fsutil"
 )
 
 type pclnRow struct {
@@ -57,7 +59,7 @@ func loadOrExtractObjPCLN(objPath, goos string) (*objPCLN, error) {
 		return nil, err
 	}
 	if encoded := encodeObjPCLN(parsed); len(encoded) > 0 {
-		_ = writeAtomic(cachePath, encoded)
+		_ = fsutil.WriteAtomic(cachePath, encoded)
 	}
 	return parsed, nil
 }

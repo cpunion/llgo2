@@ -394,24 +394,16 @@ func resolveTestPackageIdentity(absPkgDir, goroot string) (impPath string, isStd
 		}
 	}
 	// Walk upward looking for go.mod.
-	cur := absPkgDir
-	for {
-		if _, err := os.Stat(filepath.Join(cur, "go.mod")); err == nil {
-			if mi, perr := ParseGoMod(cur); perr == nil {
-				rel, rerr := filepath.Rel(cur, absPkgDir)
-				if rerr == nil && rel == "." {
-					return mi.Module, false, mi
-				}
-				if rerr == nil && !strings.HasPrefix(rel, "..") {
-					return mi.Module + "/" + filepath.ToSlash(rel), false, mi
-				}
+	if modDir, ok := findEnclosingGoMod(absPkgDir, false); ok {
+		if mi, perr := ParseGoMod(modDir); perr == nil {
+			rel, rerr := filepath.Rel(modDir, absPkgDir)
+			if rerr == nil && rel == "." {
+				return mi.Module, false, mi
+			}
+			if rerr == nil && !strings.HasPrefix(rel, "..") {
+				return mi.Module + "/" + filepath.ToSlash(rel), false, mi
 			}
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-		cur = parent
 	}
 	if modCache := resolveGoModCache(); modCache != "" {
 		if rel, err := filepath.Rel(modCache, absPkgDir); err == nil && !strings.HasPrefix(rel, "..") && rel != "." {
