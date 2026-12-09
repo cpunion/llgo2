@@ -17,6 +17,7 @@ import (
 	"github.com/xgo-dev/llgo2/backend/router"
 	"github.com/xgo-dev/llgo2/driver"
 	"github.com/xgo-dev/llgo2/driver/firmware"
+	"github.com/xgo-dev/llgo2/driver/flash"
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/target"
 )
@@ -43,6 +44,9 @@ func main() {
 		return
 	case "bug":
 		runBugCmd(os.Args[2:])
+		return
+	case "monitor":
+		runMonitorCmd(os.Args[2:])
 		return
 	case "fmt", "doc", "mod", "work":
 		runGoPassthrough(sub, os.Args[2:])
@@ -80,13 +84,16 @@ func main() {
 	srcArg := "."
 	if len(cf.pkgArgs) >= 1 {
 		srcArg = cf.pkgArgs[0]
-	} else if sub != "test" && sub != "build" && sub != "install" && sub != "cmptest" {
+	} else if sub != "test" && sub != "build" && sub != "install" && sub != "cmptest" && sub != "flash" {
 		usage()
 		os.Exit(2)
 	}
 
 	spec, err := resolveTargetSpec(currentGOOS(), currentGOARCH(), cf.namedTarget)
 	if err != nil {
+		fatal(err)
+	}
+	if err := target.ApplyArchEnv(spec); err != nil {
 		fatal(err)
 	}
 	if cf.tagsFlag != "" {
@@ -196,6 +203,8 @@ func main() {
 		execCmd:          execWrapper,
 		runTimeout:       runTimeout,
 		stripGOFLAGS:     cf.hasGOFLAGS,
+		emulatorFlag:     cf.emulatorFlag,
+		portFlag:         cf.portFlag,
 		trace:            trace,
 	}
 
@@ -736,6 +745,8 @@ type moduleCmdOpts struct {
 	execCmd          []string
 	runTimeout       time.Duration
 	stripGOFLAGS     bool
+	emulatorFlag     bool
+	portFlag         string
 	trace            *buildTrace
 }
 
@@ -747,7 +758,7 @@ func runModuleCmd(o moduleCmdOpts) {
 	var binPath string
 	hasExtraFW := o.oBin != "" || o.oHex != "" || o.oUF2 != "" || o.oImg != "" || o.oZip != ""
 	var extraFWTmp string
-	if o.sub == "run" {
+	if o.sub == "run" || o.sub == "flash" {
 		tmp, err := os.MkdirTemp("", "llgo2-modrun-*")
 		if err != nil {
 			fatal(err)
@@ -764,7 +775,9 @@ func runModuleCmd(o moduleCmdOpts) {
 			binPath = filepath.Join(tmp, "prog.elf")
 		}
 	} else {
-		if o.outPath == "" && hasExtraFW && o.spec != nil && o.spec.Embedded {
+		outExt := strings.ToLower(filepath.Ext(o.outPath))
+		isFWExt := outExt == ".bin" || outExt == ".hex" || outExt == ".uf2" || outExt == ".img" || outExt == ".zip"
+		if (o.outPath == "" || isFWExt) && hasExtraFW && o.spec != nil && o.spec.Embedded {
 			var err error
 			extraFWTmp, err = os.MkdirTemp("", "llgo2-fwelf-*")
 			if err != nil {
@@ -843,11 +856,27 @@ func runModuleCmd(o moduleCmdOpts) {
 				fatal(err)
 			}
 		}
+		if o.oZip != "" {
+			if err := firmware.ConvertELF(binPath, o.oZip, "zip", o.spec.UF2FamilyID); err != nil {
+				fatal(err)
+			}
+		}
 	}
 	if o.sub == "build" && o.sizeFlag {
 		if err := emitSizeReport(binPath, o.sizeFormat, o.sizeLevel); err != nil {
 			fatal(err)
 		}
+	}
+	if o.sub == "flash" || (o.sub == "run" && o.spec != nil && o.spec.Embedded && !o.emulatorFlag && (o.spec.FlashMethod != "" || o.spec.FlashCommand != "")) {
+		if err := flash.Flash(flash.Options{
+			Spec:    o.spec,
+			ELFPath: binPath,
+			Port:    o.portFlag,
+			Verbose: o.verbosePkgs || o.traceX,
+		}); err != nil {
+			fatal(err)
+		}
+		return
 	}
 	if o.sub == "run" {
 		endRun := o.trace.span("run:"+o.dir, "run", nil)
@@ -927,7 +956,9 @@ func usage() {
 
 Commands:
   build      compile packages and dependencies (-o, -C, -O0..-Oz, -lto, -size, -debug-trace, -target, -buildmode)
-  run        compile and run Go program (-exec, -timeout, -emulator, -target)
+  run        compile and run Go program (or flash embedded board unless -emulator)
+  flash      compile and flash embedded firmware to target board (-target, -port)
+  monitor    attach to serial port and symbolize device panic addresses (-port, -baudrate)
   cmptest    compile & run with llgo2 and compare against llgo.expect or go (-gen)
   install    compile and install packages to GOBIN
   test       compile and run tests (-v, -json, -run, -skip, -list, -bench, -count, -failfast, -shuffle, -cpuprofile, -memprofile, -args)

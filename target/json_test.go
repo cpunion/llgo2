@@ -105,9 +105,9 @@ func TestJSONTargetMultiInheritanceAndCycleDetection(t *testing.T) {
 }
 
 func TestRealLLGoTargetsDirectoryCompatibility(t *testing.T) {
-	llgoTargetsDir := filepath.Join("..", "..", "llgo", "targets")
+	llgoTargetsDir := filepath.Join("..", "targets")
 	if st, err := os.Stat(llgoTargetsDir); err != nil || !st.IsDir() {
-		t.Skip("sibling ../llgo/targets directory not present")
+		t.Fatalf("bundled ../targets directory missing: %v", err)
 	}
 
 	cases := []struct {
@@ -125,6 +125,7 @@ func TestRealLLGoTargetsDirectoryCompatibility(t *testing.T) {
 		{"cortex-m4", true, false, WasmNone, 4, 4, "thumbv7em"},
 		{"cortex-m-qemu", true, false, WasmNone, 4, 4, "thumbv7m"},
 		{"feather-stm32f405", true, false, WasmNone, 4, 4, "thumbv7em"},
+		{"pico", true, false, WasmNone, 4, 4, "thumbv6m"},
 		{"esp32c3", true, false, WasmNone, 4, 4, "riscv32"},
 		{"esp32", true, false, WasmNone, 4, 4, "xtensa"},
 	}
@@ -144,7 +145,49 @@ func TestRealLLGoTargetsDirectoryCompatibility(t *testing.T) {
 			if !strings.HasPrefix(spec.Triple, tc.wantTriplePx) {
 				t.Fatalf("%s: triple=%q, want prefix %q", tc.name, spec.Triple, tc.wantTriplePx)
 			}
-			t.Logf("%s -> triple=%s cpu=%s tags=%d ld=%s", tc.name, spec.Triple, spec.CPU, len(spec.BuildTags), filepath.Base(spec.LinkerScript))
+			t.Logf("%s -> triple=%s cpu=%s tags=%d flash=%s ld=%s", tc.name, spec.Triple, spec.CPU, len(spec.BuildTags), spec.FlashMethod, filepath.Base(spec.LinkerScript))
 		})
+	}
+
+	// Verify all bundled JSON target files parse cleanly (skipping abstract mixin
+	// templates that intentionally omit llvm-target).
+	entries, err := os.ReadDir(llgoTargetsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded := 0
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+			continue
+		}
+		_, err := LoadJSONFile(filepath.Join(llgoTargetsDir, ent.Name()), llgoTargetsDir)
+		if err != nil && !strings.Contains(err.Error(), `missing required field "llvm-target"`) {
+			t.Fatalf("LoadJSONFile(%s) failed: %v", ent.Name(), err)
+		}
+		if err == nil {
+			loaded++
+		}
+	}
+	if loaded < 150 {
+		t.Fatalf("expected >= 150 concrete board targets in targets/, got %d", loaded)
+	}
+	t.Logf("verified %d concrete bundled targets/*.json", loaded)
+}
+
+func TestApplyArchEnv(t *testing.T) {
+	t.Setenv("GOAMD64", "v3")
+	s, err := Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ApplyArchEnv(s); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(s.Features, "+avx2") {
+		t.Fatalf("expected +avx2 in Features, got %q", s.Features)
+	}
+	t.Setenv("GOAMD64", "v99")
+	if err := ApplyArchEnv(s); err == nil {
+		t.Fatal("expected error for invalid GOAMD64=v99")
 	}
 }

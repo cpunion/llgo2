@@ -183,7 +183,7 @@ func runEnvCmd(args []string) {
 		envMap["LLGO_TARGET"] = *targetFlag
 		envMap["LLGO_TARGET_GOOS"] = spec.GOOS
 		envMap["LLGO_TARGET_GOARCH"] = spec.GOARCH
-		envMap["LLGO_TARGET_WASM_PROFILE"] = string(spec.WasmProfile)
+		envMap["LLGO_TARGET_WASM_PROFILE"] = spec.WasmProfile.String()
 		envMap["LLGO_TARGET_WASM_PROVIDER"] = spec.WasmProvider
 		envMap["LLGO_TARGET_LLVM_TARGET"] = spec.Triple
 		envMap["LLGO_TARGET_CPU"] = spec.CPU
@@ -191,13 +191,43 @@ func runEnvCmd(args []string) {
 		envMap["LLGO_TARGET_BUILD_TAGS"] = strings.Join(spec.BuildTags, ",")
 		envMap["LLGO_TARGET_LINKER"] = spec.Linker
 		envMap["LLGO_TARGET_LINKER_SCRIPT"] = spec.LinkerScript
+		envMap["LLGO_TARGET_LIBC"] = spec.LibC
+		envMap["LLGO_TARGET_RTLIB"] = spec.RTLib
 		envMap["LLGO_TARGET_CFLAGS"] = strings.Join(spec.CFlags, " ")
 		envMap["LLGO_TARGET_LDFLAGS"] = strings.Join(spec.LDFlags, " ")
 		envMap["LLGO_TARGET_EXTRA_FILES"] = strings.Join(spec.ExtraFiles, ",")
 		envMap["LLGO_TARGET_EMULATOR"] = spec.Emulator
+		envMap["LLGO_TARGET_GDB"] = strings.Join(spec.GDB, ",")
+		envMap["LLGO_TARGET_FLASH_METHOD"] = spec.FlashMethod
+		envMap["LLGO_TARGET_FLASH_COMMAND"] = spec.FlashCommand
+		envMap["LLGO_TARGET_SERIAL"] = spec.Serial
+		envMap["LLGO_TARGET_SERIAL_PORTS"] = strings.Join(spec.SerialPorts, ",")
 		envMap["LLGO_TARGET_BINARY_FORMAT"] = spec.BinaryFormat
 		envMap["LLGO_TARGET_UF2_FAMILY_ID"] = spec.UF2FamilyID
 		envMap["LLGO_TARGET_STACK_SIZE"] = strconv.FormatInt(spec.StackSize, 10)
+		if spec.Linker != "" {
+			if p, err := exec.LookPath(spec.Linker); err == nil {
+				envMap["LLGO_TARGET_LINKER_PATH"] = p
+			}
+		}
+		if spec.Emulator != "" {
+			if parts, err := splitQuotedFlags(spec.Emulator); err == nil && len(parts) > 0 {
+				if p, err := exec.LookPath(parts[0]); err == nil {
+					envMap["LLGO_TARGET_EMULATOR_PATH"] = p
+				}
+			}
+		}
+		for _, g := range spec.GDB {
+			if p, err := exec.LookPath(g); err == nil {
+				envMap["LLGO_TARGET_GDB_PATH"] = p
+				break
+			}
+		}
+		if spec.FlashCommand != "" {
+			if parts, err := splitQuotedFlags(spec.FlashCommand); err == nil && len(parts) > 0 {
+				envMap["LLGO_TARGET_FLASH_TOOL"] = parts[0]
+			}
+		}
 		if spec.GOOS != "" {
 			envMap["GOOS"] = spec.GOOS
 		}

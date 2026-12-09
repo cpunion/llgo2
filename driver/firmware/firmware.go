@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	maxPadBytes         = 4095
+	maxPadBytes         = 64 * 1024 // match TinyGo/objcopy padding for aligned flash segments (e.g. nRF52840 SoftDevice)
 	uf2MagicStart0      = 0x0A324655 // "UF2\n"
 	uf2MagicStart1      = 0x9E5D5157
 	uf2MagicEnd         = 0x0AB16F30
@@ -45,6 +45,8 @@ func ConvertELF(elfPath, outPath, format, uf2FamilyID string) error {
 		return WriteIntelHex(elfPath, outPath)
 	case f == "uf2":
 		return WriteUF2(elfPath, outPath, uf2FamilyID)
+	case f == "zip" || f == "dfu-zip":
+		return WriteDFUZip(elfPath, outPath)
 	case strings.HasPrefix(f, "esp32"):
 		return WriteESPImage(elfPath, outPath, f)
 	default:

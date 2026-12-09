@@ -484,6 +484,12 @@ func main() {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// QEMU -M virt maps RAM at 0x80000000 (not real ESP32-C3 IRAM/DRAM 0x40380000/0x3FC80000),
+			// so clear any board-specific linker script when booting on generic QEMU virt.
+			if tc.name == "esp32c3" {
+				spec.LinkerScript = ""
+				spec.ExtraFiles = nil
+			}
 			bk, err := llvmbk.New(spec, backend.OptOz, false)
 			if err != nil {
 				t.Fatal(err)
@@ -719,7 +725,7 @@ printf '\177ELFmockxtensa' > "$out"
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, want := range []string{"--target=xtensa-esp32-elf", "-mcpu=esp32", "-Oz", "-ffunction-sections", "-fdata-sections", "-x", "ir"} {
+		for _, want := range []string{"--target=" + spec.Triple, "-mcpu=esp32", "-Oz", "-ffunction-sections", "-fdata-sections", "-x", "ir"} {
 			if !strings.Contains(string(gotArgs), want) {
 				t.Fatalf("handoff args missing %q:\n%s", want, string(gotArgs))
 			}
@@ -728,8 +734,9 @@ printf '\177ELFmockxtensa' > "$out"
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(string(gotIR), `target triple = "xtensa-esp32-elf"`) {
-			t.Fatalf("handed-off IR missing xtensa triple")
+		wantTriple := fmt.Sprintf(`target triple = "%s"`, spec.Triple)
+		if !strings.Contains(string(gotIR), wantTriple) {
+			t.Fatalf("handed-off IR missing xtensa triple %q", wantTriple)
 		}
 		t.Logf("Layer-2 Xtensa LLVM 22 IR-handoff contract verified (%d bytes IR -> object)", len(gotIR))
 	})

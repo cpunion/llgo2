@@ -12,6 +12,7 @@
 // ============================================================================
 #define LLGO2_FREESTANDING 1
 #include "rt_abi.h"
+#include <stdarg.h>
 
 #if defined(LLGO2_GC_NOGC) && LLGO2_GC_NOGC
 #define LLGO2_USE_GC_NOGC   1
@@ -880,6 +881,8 @@ bool __llgo2_gc_is_heap_ptr(void* p) {
 
 extern uint8_t _heap_start[] __attribute__((weak));
 extern uint8_t _heap_end[] __attribute__((weak));
+extern uint8_t _heapStart[] __attribute__((weak));
+extern uint8_t _heapEnd[] __attribute__((weak));
 
 // Minimal static fallback ONLY when a custom linker script omits _heap_start/_heap_end.
 #ifndef LLGO2_TINY_FALLBACK_HEAP_SIZE
@@ -898,8 +901,8 @@ static bool     g_tiny_inited = false;
 static void tiny_ensure_init(void) {
     if (__builtin_expect(g_tiny_inited, 1)) return;
     g_tiny_inited = true;
-    uintptr_t h_start = (uintptr_t)_heap_start;
-    uintptr_t h_end = (uintptr_t)_heap_end;
+    uintptr_t h_start = (uintptr_t)_heap_start ? (uintptr_t)_heap_start : (uintptr_t)_heapStart;
+    uintptr_t h_end = (uintptr_t)_heap_end ? (uintptr_t)_heap_end : (uintptr_t)_heapEnd;
     if (h_start != 0u && h_end > h_start + 512u) {
         uint32_t avail = (uint32_t)(h_end - h_start);
         // Per 4-block group: 64B payload + 1B state + 2B ptrmap = 67 bytes (pure 32-bit div!).
@@ -1014,12 +1017,24 @@ static void tiny_scan_region(void* base, int64_t ptrdata, uint64_t bitmap) {
 __attribute__((noinline))
 static void tiny_spill_regs_and_scan_stack(void) {
     volatile uintptr_t regs[12];
-#if defined(__arm__) && defined(__thumb__)
+#if defined(__arm__) && defined(__thumb2__)
     __asm__ volatile(
         "stmia %0, {r4-r11}\n"
         :
         : "r"(regs)
         : "memory");
+    for (int i = 0; i < 8; i++) tiny_mark_ptr((void*)regs[i]);
+#elif defined(__arm__) && defined(__thumb__)
+    // Thumb-1 (Cortex-M0 / M0+, e.g. RP2040 Pico): spill r4-r7 and high r8-r11 via low scratch regs.
+    uintptr_t* p = (uintptr_t*)regs;
+    __asm__ volatile(
+        "stmia %0!, {r4-r7}\n"
+        "mov r1, r8;  mov r2, r9;  mov r3, r10\n"
+        "stmia %0!, {r1-r3}\n"
+        "mov r1, r11; str r1, [%0, #0]\n"
+        : "+l"(p)
+        :
+        : "r1", "r2", "r3", "memory");
     for (int i = 0; i < 8; i++) tiny_mark_ptr((void*)regs[i]);
 #elif defined(__riscv) && (__riscv_xlen == 32)
     __asm__ volatile(
@@ -1530,8 +1545,10 @@ static void rt_console_write(const char* p, uint32_t n) {
 
 #elif defined(__arm__) && defined(__thumb__) && defined(LLGO2_BAREMETAL) && LLGO2_BAREMETAL
 // Cortex-M4 bare-metal startup + ARM semihosting stdout & clean exit (QEMU mps2-an386 / lm3s6965evb).
-extern uint32_t _estack;
-extern uint32_t _sidata, _sdata, _edata, _sbss, _ebss;
+extern uint32_t _estack __attribute__((weak));
+extern uint32_t _stack_top __attribute__((weak));
+extern uint32_t _sidata __attribute__((weak)), _sdata __attribute__((weak)), _edata __attribute__((weak));
+extern uint32_t _sbss __attribute__((weak)), _ebss __attribute__((weak));
 extern void (*__init_array_start[])(void) __attribute__((weak));
 extern void (*__init_array_end[])(void) __attribute__((weak));
 extern int main(int argc, char** argv);
@@ -1556,12 +1573,16 @@ static void rt_console_write(const char* p, uint32_t n) {
     }
 }
 
-void Reset_Handler(void) {
+__attribute__((weak)) void Reset_Handler(void) {
     uint32_t* src = &_sidata;
     uint32_t* dst = &_sdata;
-    while (dst < &_edata) *dst++ = *src++;
-    for (uint32_t* b = &_sbss; b < &_ebss; b++) *b = 0;
-    g_rt_stack_top = (uintptr_t)&_estack;
+    if (src && dst) {
+        while (dst < &_edata) *dst++ = *src++;
+    }
+    if (&_sbss && &_ebss) {
+        for (uint32_t* b = &_sbss; b < &_ebss; b++) *b = 0;
+    }
+    g_rt_stack_top = &_estack ? (uintptr_t)&_estack : (uintptr_t)&_stack_top;
     if (__init_array_start && __init_array_end) {
         for (void (**fn)(void) = __init_array_start; fn < __init_array_end; fn++) {
             if (*fn) (*fn)();
@@ -1573,12 +1594,12 @@ void Reset_Handler(void) {
     for (;;) __asm__ volatile("wfi");
 }
 
-void Default_Handler(void) {
+__attribute__((weak)) void Default_Handler(void) {
     arm_semihost(0x18u, (void*)0x20024u);
     for (;;) __asm__ volatile("wfi");
 }
 
-__attribute__((section(".isr_vector"), used))
+__attribute__((section(".isr_vector"), weak, used))
 const void* const g_isr_vector[16] = {
     &_estack,
     Reset_Handler,
@@ -1589,8 +1610,10 @@ const void* const g_isr_vector[16] = {
 
 #elif defined(__riscv) && (__riscv_xlen == 32) && defined(LLGO2_BAREMETAL) && LLGO2_BAREMETAL
 // RISC-V RV32 bare-metal startup + QEMU virt 16550 UART + SiFive Test Finisher exit.
-extern uint32_t _estack;
-extern uint32_t _sbss, _ebss;
+extern uint32_t _estack __attribute__((weak));
+extern uint32_t _stack_top __attribute__((weak));
+extern uint32_t _sbss __attribute__((weak)), _ebss __attribute__((weak));
+extern uint32_t __bss_start __attribute__((weak)), _end __attribute__((weak));
 extern void (*__init_array_start[])(void) __attribute__((weak));
 extern void (*__init_array_end[])(void) __attribute__((weak));
 extern int main(int argc, char** argv);
@@ -1602,8 +1625,12 @@ static void rt_console_write(const char* p, uint32_t n) {
 
 __attribute__((noinline))
 void _llgo2_rv32_boot(void) {
-    for (uint32_t* b = &_sbss; b < &_ebss; b++) *b = 0;
-    g_rt_stack_top = (uintptr_t)&_estack;
+    uint32_t* bss_lo = &_sbss ? &_sbss : &__bss_start;
+    uint32_t* bss_hi = &_ebss ? &_ebss : &_end;
+    if (bss_lo && bss_hi) {
+        for (uint32_t* b = bss_lo; b < bss_hi; b++) *b = 0;
+    }
+    g_rt_stack_top = &_estack ? (uintptr_t)&_estack : (uintptr_t)&_stack_top;
     if (__init_array_start && __init_array_end) {
         for (void (**fn)(void) = __init_array_start; fn < __init_array_end; fn++) {
             if (*fn) (*fn)();
@@ -1615,12 +1642,17 @@ void _llgo2_rv32_boot(void) {
     for (;;) __asm__ volatile("wfi");
 }
 
-__attribute__((section(".text.start"), naked, used))
+__attribute__((section(".text._start"), naked, weak, used))
 void _start(void) {
     __asm__ volatile(
         ".option push\n"
         ".option norelax\n"
+        ".weak _estack\n"
+        ".weak _stack_top\n"
         "la sp, _estack\n"
+        "bnez sp, 1f\n"
+        "la sp, _stack_top\n"
+        "1:\n"
         ".option pop\n"
         "tail _llgo2_rv32_boot\n"
     );
@@ -3100,3 +3132,276 @@ __attribute__((weak)) llgo2_map_iter_res wasm_mapiternext(llgo2_wasm_map_iter* i
     }
     return r;
 }
+
+// ============================================================================
+// Weak Freestanding C Standard Library Shims (WASI / Embedded C-FFI Support)
+// Marked __attribute__((weak)) so any real libc (wasi-libc / newlib) overrides
+// them seamlessly, and --gc-sections strips them completely when unused (0 B).
+// ============================================================================
+#if !(defined(__wasm__) && defined(LLGO2_EMSCRIPTEN) && LLGO2_EMSCRIPTEN)
+
+typedef struct {
+    char*  buf;
+    size_t cap;
+    size_t len;
+    int    to_console;
+} llgo2_fmt_sink;
+
+static void fmt_sink_putc(llgo2_fmt_sink* s, char ch) {
+    if (s->to_console) {
+        rt_console_write(&ch, 1u);
+        s->len++;
+        return;
+    }
+    if (s->buf && s->cap > 0u && s->len + 1u < s->cap) {
+        s->buf[s->len] = ch;
+    }
+    s->len++;
+}
+
+static void fmt_sink_write(llgo2_fmt_sink* s, const char* p, size_t n) {
+    if (s->to_console) {
+        if (n > 0u) rt_console_write(p, (uint32_t)n);
+        s->len += n;
+        return;
+    }
+    for (size_t i = 0; i < n; i++) {
+        fmt_sink_putc(s, p[i]);
+    }
+}
+
+static void fmt_sink_uint(llgo2_fmt_sink* s, uint64_t v, unsigned base, int upper, int width, char pad) {
+    char tmp[32];
+    const char* digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+    int n = 0;
+    if (v == 0u) {
+        tmp[n++] = '0';
+    } else {
+        while (v > 0u && n < (int)sizeof(tmp)) {
+            tmp[n++] = digits[v % base];
+            v /= base;
+        }
+    }
+    for (int i = n; i < width; i++) fmt_sink_putc(s, pad);
+    for (int i = n - 1; i >= 0; i--) fmt_sink_putc(s, tmp[i]);
+}
+
+static int llgo2_vformat_sink(llgo2_fmt_sink* s, const char* fmt, va_list ap) {
+    if (!fmt) return 0;
+    for (const char* p = fmt; *p; p++) {
+        if (*p != '%') {
+            fmt_sink_putc(s, *p);
+            continue;
+        }
+        p++;
+        if (*p == '\0') break;
+        if (*p == '%') {
+            fmt_sink_putc(s, '%');
+            continue;
+        }
+        char pad = ' ';
+        int width = 0;
+        if (*p == '0') { pad = '0'; p++; }
+        while (*p >= '0' && *p <= '9') {
+            width = width * 10 + (*p - '0');
+            p++;
+        }
+        if (*p == '.') {
+            p++;
+            while (*p >= '0' && *p <= '9') p++;
+        }
+        int len_mod = 0; // 1 = l, 2 = ll, 3 = z
+        if (*p == 'l') {
+            len_mod = 1; p++;
+            if (*p == 'l') { len_mod = 2; p++; }
+        } else if (*p == 'z') {
+            len_mod = 3; p++;
+        } else if (*p == 'h') {
+            p++;
+            if (*p == 'h') p++;
+        }
+        switch (*p) {
+        case 'd':
+        case 'i': {
+            int64_t val = 0;
+            if (len_mod == 2) val = (int64_t)va_arg(ap, long long);
+            else if (len_mod == 1) val = (int64_t)va_arg(ap, long);
+            else if (len_mod == 3) val = (int64_t)va_arg(ap, ptrdiff_t);
+            else val = (int64_t)va_arg(ap, int);
+            uint64_t uv = 0;
+            if (val < 0) {
+                fmt_sink_putc(s, '-');
+                uv = (uint64_t)(-(val + 1)) + 1ULL;
+                if (width > 0) width--;
+            } else {
+                uv = (uint64_t)val;
+            }
+            fmt_sink_uint(s, uv, 10u, 0, width, pad);
+            break;
+        }
+        case 'u':
+        case 'x':
+        case 'X':
+        case 'o': {
+            uint64_t uv = 0;
+            if (len_mod == 2) uv = (uint64_t)va_arg(ap, unsigned long long);
+            else if (len_mod == 1) uv = (uint64_t)va_arg(ap, unsigned long);
+            else if (len_mod == 3) uv = (uint64_t)va_arg(ap, size_t);
+            else uv = (uint64_t)va_arg(ap, unsigned int);
+            unsigned base = (*p == 'o') ? 8u : ((*p == 'u') ? 10u : 16u);
+            fmt_sink_uint(s, uv, base, (*p == 'X'), width, pad);
+            break;
+        }
+        case 'p': {
+            uintptr_t pv = (uintptr_t)va_arg(ap, void*);
+            fmt_sink_write(s, "0x", 2u);
+            fmt_sink_uint(s, (uint64_t)pv, 16u, 0, 0, '0');
+            break;
+        }
+        case 's': {
+            const char* str = va_arg(ap, const char*);
+            if (!str) str = "(null)";
+            size_t n = 0;
+            while (str[n]) n++;
+            fmt_sink_write(s, str, n);
+            break;
+        }
+        case 'c': {
+            char ch = (char)va_arg(ap, int);
+            fmt_sink_putc(s, ch);
+            break;
+        }
+        case 'f':
+        case 'g':
+        case 'e': {
+            double dv = va_arg(ap, double);
+            if (dv < 0.0) { fmt_sink_putc(s, '-'); dv = -dv; }
+            uint64_t ip = (uint64_t)dv;
+            double frac = dv - (double)ip;
+            fmt_sink_uint(s, ip, 10u, 0, 0, '0');
+            fmt_sink_putc(s, '.');
+            uint64_t fp = (uint64_t)(frac * 1000000.0 + 0.5);
+            if (fp >= 1000000u) fp = 999999u;
+            fmt_sink_uint(s, fp, 10u, 0, 6, '0');
+            break;
+        }
+        default:
+            fmt_sink_putc(s, '%');
+            fmt_sink_putc(s, *p);
+            break;
+        }
+    }
+    if (!s->to_console && s->buf && s->cap > 0u) {
+        size_t term = s->len < s->cap ? s->len : (s->cap - 1u);
+        s->buf[term] = '\0';
+    }
+    return (int)s->len;
+}
+
+__attribute__((weak)) int vprintf(const char* fmt, va_list ap) {
+    llgo2_fmt_sink s = { (char*)0, 0u, 0u, 1 };
+    return llgo2_vformat_sink(&s, fmt, ap);
+}
+
+__attribute__((weak)) int printf(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vprintf(fmt, ap);
+    va_end(ap);
+    return n;
+}
+
+__attribute__((weak)) int fprintf(void* stream, const char* fmt, ...) {
+    (void)stream;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vprintf(fmt, ap);
+    va_end(ap);
+    return n;
+}
+
+__attribute__((weak)) int vsnprintf(char* buf, size_t cap, const char* fmt, va_list ap) {
+    llgo2_fmt_sink s = { buf, cap, 0u, 0 };
+    return llgo2_vformat_sink(&s, fmt, ap);
+}
+
+__attribute__((weak)) int snprintf(char* buf, size_t cap, const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, cap, fmt, ap);
+    va_end(ap);
+    return n;
+}
+
+__attribute__((weak)) int putchar(int c) {
+    char ch = (char)c;
+    rt_console_write(&ch, 1u);
+    return (unsigned char)ch;
+}
+
+__attribute__((weak)) int puts(const char* s) {
+    if (!s) s = "(null)";
+    size_t n = 0;
+    while (s[n]) n++;
+    if (n > 0u) rt_console_write(s, (uint32_t)n);
+    char nl = '\n';
+    rt_console_write(&nl, 1u);
+    return (int)(n + 1u);
+}
+
+__attribute__((weak)) size_t strlen(const char* s) {
+    if (!s) return 0u;
+    size_t n = 0u;
+    while (s[n]) n++;
+    return n;
+}
+
+__attribute__((weak)) int strcmp(const char* a, const char* b) {
+    while (*a && (*a == *b)) { a++; b++; }
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+
+__attribute__((weak)) int strncmp(const char* a, const char* b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (a[i] != b[i] || a[i] == '\0') {
+            return (int)(unsigned char)a[i] - (int)(unsigned char)b[i];
+        }
+    }
+    return 0;
+}
+
+__attribute__((weak)) void* malloc(size_t size) {
+    if (size == 0u) size = 1u;
+    return __llgo2_alloc((int64_t)size);
+}
+
+__attribute__((weak)) void* calloc(size_t nmemb, size_t size) {
+    size_t total = nmemb * size;
+    if (total == 0u) total = 1u;
+    return __llgo2_alloc((int64_t)total);
+}
+
+__attribute__((weak)) void* realloc(void* ptr, size_t size) {
+    if (!ptr) return malloc(size);
+    if (size == 0u) return (void*)0;
+    void* nptr = __llgo2_alloc((int64_t)size);
+    if (nptr) mem_copy(nptr, ptr, size);
+    return nptr;
+}
+
+__attribute__((weak)) void free(void* ptr) {
+    (void)ptr;
+}
+
+__attribute__((weak)) void exit(int status) {
+#if (defined(__wasm__) && defined(LLGO2_WASI) && LLGO2_WASI) || (defined(__wasm__) && defined(LLGO2_GOJS) && LLGO2_GOJS)
+    __llgo2_exit((int32_t)status);
+#else
+    (void)status;
+#endif
+    for (;;) {
+        __builtin_trap();
+    }
+}
+
+#endif // !LLGO2_EMSCRIPTEN

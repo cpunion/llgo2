@@ -1516,6 +1516,8 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			fwFmt = "hex"
 		case ".uf2":
 			fwFmt = "uf2"
+		case ".zip":
+			fwFmt = "zip"
 		case ".img":
 			if strings.HasPrefix(strings.ToLower(req.Target.BinaryFormat), "esp32") {
 				fwFmt = strings.ToLower(req.Target.BinaryFormat) + "-img"

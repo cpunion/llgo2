@@ -156,10 +156,32 @@ type Spec struct {
 	LDFlags      []string // Optional extra linker flags from target JSON
 	ExtraFiles   []string // Optional resolved companion .c/.S files from target JSON
 	Emulator     string   // Optional emulator command template ("{}" -> binary path)
-	BinaryFormat string   // Optional firmware image format ("esp32", "esp32c3", "esp32c6", "esp32s3", "uf2")
-	UF2FamilyID  string   // Optional UF2 family ID (e.g. "0xe48bff56" for RP2040)
-	StackSize    int64    // Optional default stack size in bytes
-	SpecDir      string   // Directory of loaded JSON target spec, if any
+	BinaryFormat       string   // Optional firmware image format ("esp32", "esp32c3", "esp32c6", "esp32s3", "uf2")
+	UF2FamilyID        string   // Optional UF2 family ID (e.g. "0xe48bff56" for RP2040)
+	StackSize          int64    // Optional default stack size in bytes
+	WasmInitialMemory  uint64   // Optional Wasm initial linear memory bytes (64 KiB multiple)
+	WasmMaxMemory      uint64   // Optional Wasm maximum linear memory bytes (64 KiB multiple)
+	WasmStackSize      uint64   // Optional Wasm stack size bytes (16 B multiple)
+	FlashMethod        string   // Optional board flash method ("command", "openocd", "msd", "bmp")
+	FlashCommand       string   // Optional command template ({bin}/{hex}/{uf2}/{elf}/{zip}/{port}/{root})
+	Flash1200BpsReset  bool     // Touch serial port at 1200bps before flashing
+	MSDVolumeName      []string // Mounted USB mass-storage volume names for msd flash
+	MSDFirmwareName    string   // Target filename on MSD volume (e.g. "firmware.uf2")
+	RP2040BootPatch    bool     // Patch RP2040 stage-2 CRC32 bootloader header
+	Serial             string   // Serial backend ("uart", "usb", "rtt", "none")
+	SerialPorts        []string // USB VID:PID serial port matchers
+	DebugServer        string   // Optional GDB/RSP debug server template
+	GDB                []string // Candidate GDB binary names
+	OpenOCDInterface   string   // OpenOCD interface config
+	OpenOCDTransport   string   // OpenOCD transport ("swd", "jtag", ...)
+	OpenOCDTarget      string   // OpenOCD target config
+	OpenOCDCommands    []string // Extra OpenOCD init commands
+	RTLib              string   // Runtime support library ("compiler-rt", "libgcc")
+	LibC               string   // Target libc ("picolibc", "newlib-esp32", "wasi-libc", "darwin-libSystem")
+	CodeModel          string   // LLVM code model ("default", "small", "medium", "large")
+	RelocationModel    string   // LLVM relocation model ("static", "pic", "dynamic-no-pic")
+	TargetABI          string   // Target ABI ("ilp32", "ilp32f", "lp64d", ...)
+	SpecDir            string   // Directory of loaded JSON target spec, if any
 }
 
 // IsWindows reports whether the target runs on Windows (allowing stdcall.).
