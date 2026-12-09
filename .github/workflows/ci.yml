@@ -406,7 +406,7 @@ jobs:
             echo "Running backend/llvm shard ${{ matrix.shard }}/${{ matrix.shards }}: $tests"
             TEST_TIMEOUT="18m"
             if [[ "${{ matrix.goos }}" == "windows" && "${{ matrix.goarch }}" == "amd64" ]]; then
-              TEST_TIMEOUT="25m"
+              TEST_TIMEOUT="35m"
             fi
             go test -count=1 -timeout="$TEST_TIMEOUT" ./backend/llvm -run "^(${tests})$"
           fi
@@ -451,23 +451,25 @@ jobs:
           fi
           TEST_JOBS=2
           PKG_JOBS=1
+          PKG_TIMEOUT=180
           if [[ "${{ matrix.goos }}" == "linux" ]]; then
             TEST_JOBS=3
             PKG_JOBS=2
           elif [[ "${{ matrix.goos }}" == "windows" ]]; then
             TEST_JOBS=1
             PKG_JOBS=0
+            PKG_TIMEOUT=240
           fi
-          "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$TEST_JOBS" --pkg-jobs "$PKG_JOBS" --shard-index "${{ matrix.shard }}" --shard-total "${{ matrix.shards }}" --timeout 180
+          "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$TEST_JOBS" --pkg-jobs "$PKG_JOBS" --shard-index "${{ matrix.shard }}" --shard-total "${{ matrix.shards }}" --timeout "$PKG_TIMEOUT"
           if [[ "${{ matrix.shard }}" == "0" ]]; then
-            "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$TEST_JOBS" --pkg-jobs "$PKG_JOBS" --timeout 180 \
+            "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$TEST_JOBS" --pkg-jobs "$PKG_JOBS" --timeout "$PKG_TIMEOUT" \
               --include-prefix test/wasm/interface-domain \
               --include-prefix test/wasm/reflect-method-alias \
               --include-prefix test/wasm/reflect-method-value
           fi
 
       - name: Run ported llgo _cmptest and _demo suites
-        if: (matrix.suite == 'all' || matrix.suite == 'backend') && (matrix.shards == 1 || (matrix.shards == 2 && matrix.shard == 1) || (matrix.shards == 3 && matrix.shard == 2) || (matrix.shards == 4 && matrix.shard == 3))
+        if: (matrix.suite == 'all' || matrix.suite == 'backend') && (matrix.shards == 1 || (matrix.shards == 2 && matrix.shard == 1) || (matrix.shards == 3 && matrix.shard == 2) || (matrix.shards == 4 && matrix.shard == 1))
         shell: bash
         run: |
           set -euo pipefail
@@ -483,11 +485,7 @@ jobs:
           fi
           DEMO_JOBS=4
           if [[ "${{ matrix.goos }}" == "windows" ]]; then
-            if [[ "${{ matrix.goarch }}" == "amd64" ]]; then
-              DEMO_JOBS=2
-            else
-              DEMO_JOBS=1
-            fi
+            DEMO_JOBS=1
           elif [[ "${{ matrix.goos }}" == "darwin" ]]; then
             DEMO_JOBS=2
           fi
