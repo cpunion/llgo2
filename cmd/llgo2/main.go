@@ -2,13 +2,15 @@
 package main
 
 import (
-	"flag"
+	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/xgo-dev/llgo2/backend"
 	"github.com/xgo-dev/llgo2/backend/llvm"
@@ -39,15 +41,17 @@ func main() {
 	case "clean":
 		runCleanCmd(os.Args[2:])
 		return
-	case "fmt", "doc", "mod", "work", "fix", "generate", "get", "list", "vet":
+	case "bug":
+		runBugCmd(os.Args[2:])
+		return
+	case "fmt", "doc", "mod", "work":
 		runGoPassthrough(sub, os.Args[2:])
 		return
+	case "fix", "generate", "get", "list", "vet":
+		runGoBuildPassthrough(sub, os.Args[2:])
+		return
 	case "tool":
-		if len(os.Args) >= 3 && os.Args[2] == "compile" {
-			runToolCompile(os.Args[3:])
-			return
-		}
-		runGoPassthrough(sub, os.Args[2:])
+		runToolCmd(os.Args[2:])
 		return
 	}
 
@@ -60,97 +64,33 @@ func main() {
 		}
 		rawArgs = rem
 	}
-	if sub == "build" || sub == "run" || sub == "test" || sub == "install" {
-		var err error
-		rawArgs, err = prependGOFLAGS(rawArgs)
-		if err != nil {
-			fatal(err)
-		}
-	}
 
-	fs := flag.NewFlagSet(sub, flag.ExitOnError)
-	outPath := fs.String("o", "", "output executable path")
-	oBin := fs.String("obin", "", "emit embedded raw/ESP firmware .bin image")
-	oHex := fs.String("ohex", "", "emit embedded Intel HEX .hex firmware image")
-	oUF2 := fs.String("ouf2", "", "emit embedded UF2 .uf2 firmware image")
-	oImg := fs.String("oimg", "", "emit embedded 4 MiB ESP flash .img image")
-	goVer := fs.String("gover", "go1.27", "Go language version (go1.20-go1.28)")
-	optFlag := fs.String("O", "0", "optimization level: 0, 1, 2, 3, s, z")
-	ltoFlag := fs.Bool("lto", false, "enable joint C + Go ThinLTO via in-process LLVM 22 LTO")
-	pgoFlag := fs.String("pgo", "auto", "LLVM .profdata PGO profile: auto (default.pgo), off, or path")
-	pgoGenFlag := fs.String("pgo-gen", "", "directory for LLVM PGO instrumentation .profraw output")
-	debugFlag := fs.Bool("g", false, "emit DWARF debug information")
-	namedTarget := fs.String("target", "", "named target profile (e.g. wasi, esp32c3, cortex-m4)")
-	backendFlag := fs.String("backend", "auto", "codegen backend: auto, llvm, tier0")
-	tagsFlag := fs.String("tags", "", "comma- or space-separated list of additional build tags")
-	gcFlagsFlag := fs.String("gcflags", "", "accepted for go CLI compatibility")
-	ldFlagsFlag := fs.String("ldflags", "", "accepted for go CLI compatibility")
-	asmFlagsFlag := fs.String("asmflags", "", "accepted for go CLI compatibility")
-	modFlag := fs.String("mod", "", "module download mode: readonly, vendor, or mod")
-	modFileFlag := fs.String("modfile", "", "alternate go.mod file path")
-	modCacheRWFlag := fs.Bool("modcacherw", false, "leave newly-created directories in module cache read-write")
-	overlayFlag := fs.String("overlay", "", "JSON file describing a build file overlay")
-	buildModeFlag := fs.String("buildmode", "", "build mode: default, exe, c-archive, c-shared")
-	forceRebuild := fs.Bool("a", false, "force rebuilding of already up-to-date packages")
-	dryRunFlag := fs.Bool("n", false, "print commands but do not run them")
-	xTraceFlag := fs.Bool("x", false, "print build commands")
-	vPkgFlag := fs.Bool("v", false, "print package names as they are compiled")
-	workKeepFlag := fs.Bool("work", false, "print temporary work directory and do not delete it")
-	pJobsFlag := fs.Int("p", 0, "number of programs/packages to build in parallel")
-	raceFlag := fs.Bool("race", false, "enable data race detection (unsupported)")
-	_ = fs.Bool("trimpath", false, "accepted for go CLI compatibility")
-	_ = asmFlagsFlag
-	_ = modCacheRWFlag
-	var testC *bool
-	var testShort *bool
-	var testRun *string
-	var testCount *int
-	var testParallel *int
-	var testBench *string
-	var testBenchTime *string
-	var testBenchMem *bool
-	if sub == "test" {
-		testC = fs.Bool("c", false, "compile the test binary but do not run it")
-		testShort = fs.Bool("short", false, "run shorter tests")
-		testRun = fs.String("run", "", "run only tests matching pattern")
-		testCount = fs.Int("count", 1, "run each test n times")
-		testParallel = fs.Int("parallel", 0, "allow parallel execution of tests")
-		testBench = fs.String("bench", "", "run benchmarks matching regular expression")
-		testBenchTime = fs.String("benchtime", "", "run each benchmark for duration t")
-		testBenchMem = fs.Bool("benchmem", false, "print memory allocations for benchmarks")
-	}
-	_ = fs.Parse(rawArgs)
-	if *pJobsFlag > 0 {
-		runtime.GOMAXPROCS(*pJobsFlag)
-	}
-	if *raceFlag {
-		fatal(fmt.Errorf("-race is not supported yet by llgo2"))
-	}
-	overlayMap, err := loadOverlayFile(*overlayFlag)
+	cf, err := parseCLIBuildFlags(sub, rawArgs)
 	if err != nil {
 		fatal(err)
 	}
+	if cf.pJobsFlag > 0 {
+		runtime.GOMAXPROCS(cf.pJobsFlag)
+	}
+	overlayMap, err := loadOverlayFile(cf.overlayFlag)
+	if err != nil {
+		fatal(err)
+	}
+
 	srcArg := "."
-	if fs.NArg() >= 1 {
-		srcArg = fs.Arg(0)
-	} else if sub != "test" && sub != "build" && sub != "install" {
+	if len(cf.pkgArgs) >= 1 {
+		srcArg = cf.pkgArgs[0]
+	} else if sub != "test" && sub != "build" && sub != "install" && sub != "cmptest" {
 		usage()
 		os.Exit(2)
 	}
-	goosEnv := runtime.GOOS
-	if v := os.Getenv("GOOS"); v != "" {
-		goosEnv = v
-	}
-	goarchEnv := runtime.GOARCH
-	if v := os.Getenv("GOARCH"); v != "" {
-		goarchEnv = v
-	}
-	spec, err := target.Resolve(goosEnv, goarchEnv, *namedTarget)
+
+	spec, err := resolveTargetSpec(currentGOOS(), currentGOARCH(), cf.namedTarget)
 	if err != nil {
 		fatal(err)
 	}
-	if *tagsFlag != "" {
-		for _, field := range strings.FieldsFunc(*tagsFlag, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' }) {
+	if cf.tagsFlag != "" {
+		for _, field := range strings.FieldsFunc(cf.tagsFlag, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' }) {
 			if field != "" {
 				spec.BuildTags = append(spec.BuildTags, field)
 				if field == "nogc" {
@@ -159,22 +99,38 @@ func main() {
 			}
 		}
 	}
-	pgoProfile := resolvePGOProfile(*pgoFlag, srcArg)
-	opt := parseOpt(*optFlag)
-	if (*ltoFlag || pgoProfile != "" || *pgoGenFlag != "") && opt == backend.OptO0 {
-		opt = backend.OptO2
+
+	if sub == "test" && (cf.testCPUProfile != "" || cf.testMemProfile != "") {
+		if spec.IsWasm() || spec.Embedded {
+			fatal(fmt.Errorf("-cpuprofile/-memprofile are not supported on %s/%s targets", spec.GOOS, spec.GOARCH))
+		}
 	}
-	if *dryRunFlag {
-		resolveDryRunDesc(sub, srcArg, *outPath, spec, opt)
+	if cf.pclntabLoad != "lazy" && (!spec.IsWasm() || cf.pclntabMode != "external") {
+		fatal(fmt.Errorf("-pclntab-load=%s requires a Wasm target with -pclntab=external", cf.pclntabLoad))
+	}
+
+	trace := newBuildTrace(cf.debugTrace)
+	defer func() {
+		if err := trace.flush(); err != nil {
+			fmt.Fprintf(os.Stderr, "llgo2: write -debug-trace: %v\n", err)
+		}
+	}()
+
+	pgoProfile := resolvePGOProfile(cf.pgoFlag, srcArg)
+	opt := resolveOptLevel(cf, pgoProfile)
+	if cf.dryRunFlag {
+		resolveDryRunDesc(sub, srcArg, cf.outPath, spec, opt)
 		return
 	}
-	if *workKeepFlag {
+	if cf.workKeepFlag {
 		fmt.Fprintf(os.Stderr, "WORK=%s\n", resolveCacheDir())
 	}
-	mode := router.Mode(*backendFlag)
+
+	debugInfo := cf.debugFlag && !cf.ldSpec.StripDebug && cf.wasmStrip != "debug" && cf.wasmStrip != "all"
+	mode := router.Mode(cf.backendFlag)
 	var primary backend.Backend
 	if mode != router.ModeTier0 {
-		primary, err = llvm.New(spec, opt, opt > backend.OptO0 && !*debugFlag)
+		primary, err = llvm.New(spec, opt, opt > backend.OptO0 && !debugInfo)
 		if err != nil {
 			fatal(err)
 		}
@@ -185,111 +141,62 @@ func main() {
 	}
 	defer be.Close()
 
-	floatToUint32Sat := strings.Contains(*gcFlagsFlag, "converthash=qy")
-	stringOverrides, fieldTrackSym := driver.ParseLDFlags(*ldFlagsFlag)
-	extraLibs := strings.Fields(os.Getenv("CGO_LDFLAGS"))
+	var extraLibs []string
+	extraLibs = append(extraLibs, strings.Fields(os.Getenv("CGO_LDFLAGS"))...)
+	extraLibs = append(extraLibs, cf.ldSpec.ExtLDFlags...)
+	if cf.ldSpec.StripSym && !spec.IsWasm() && !spec.Embedded {
+		if spec.GOOS == "darwin" {
+			extraLibs = append(extraLibs, "-Wl,-S")
+		} else {
+			extraLibs = append(extraLibs, "-Wl,-s")
+		}
+	}
+	var execWrapper []string
+	if cf.execFlag != "" {
+		execWrapper, err = splitQuotedFlags(cf.execFlag)
+		if err != nil {
+			fatal(fmt.Errorf("invalid -exec flag: %w", err))
+		}
+	}
+	var runTimeout time.Duration
+	if cf.timeoutFlag != "" {
+		runTimeout, _ = time.ParseDuration(cf.timeoutFlag)
+	}
+
 	rtPath := findRuntimeC()
 	if sub == "test" {
-		cacheDir := resolveCacheDir()
-		var testArgs []string
-		if vPkgFlag != nil && *vPkgFlag {
-			testArgs = append(testArgs, "-test.v")
-		}
-		if testShort != nil && *testShort {
-			testArgs = append(testArgs, "-test.short")
-		}
-		if testRun != nil && *testRun != "" {
-			testArgs = append(testArgs, "-test.run="+*testRun)
-		}
-		if testCount != nil && *testCount > 0 {
-			testArgs = append(testArgs, fmt.Sprintf("-test.count=%d", *testCount))
-		}
-		if testParallel != nil && *testParallel > 0 {
-			testArgs = append(testArgs, fmt.Sprintf("-test.parallel=%d", *testParallel))
-		}
-		if testBench != nil && *testBench != "" {
-			testArgs = append(testArgs, "-test.bench="+*testBench)
-		}
-		if testBenchTime != nil && *testBenchTime != "" {
-			testArgs = append(testArgs, "-test.benchtime="+*testBenchTime)
-		}
-		if testBenchMem != nil && *testBenchMem {
-			testArgs = append(testArgs, "-test.benchmem")
-		}
-		if fs.NArg() > 1 {
-			testArgs = append(testArgs, fs.Args()[1:]...)
-		}
-		wd, _ := os.Getwd()
-		patterns := []string{srcArg}
-		if fs.NArg() > 1 && !strings.HasPrefix(fs.Arg(1), "-") {
-			// Check for multiple package args (only when no test binary args).
-		}
-		var expanded []string
-		for _, p := range patterns {
-			dirs, perr := expandPackagePattern(wd, p, true)
-			if perr != nil {
-				fatal(perr)
-			}
-			expanded = append(expanded, dirs...)
-		}
-		overallExit := 0
-		for _, pkgDir := range expanded {
-			if *xTraceFlag {
-				fmt.Fprintf(os.Stderr, "llgo2 test %s\n", pkgDir)
-			}
-			res, err := driver.TestModule(driver.TestModuleRequest{
-				PkgDir:          pkgDir,
-				GOROOT:          resolveGOROOT(),
-				Target:          spec,
-				Backend:         be,
-				Opts:            backend.Options{OptLevel: opt, EmitObject: true, EnableLTO: *ltoFlag, DebugInfo: *debugFlag, FloatToUint32Sat: floatToUint32Sat, PGOProfile: pgoProfile, PGOGenDir: *pgoGenFlag},
-				CacheDir:        cacheDir,
-				Overlay:         overlayMap,
-				ModFile:         *modFileFlag,
-				ModMode:         *modFlag,
-				ForceRebuild:    *forceRebuild,
-				VerbosePkgs:     *vPkgFlag,
-				RuntimeC:        rtPath,
-				ExtraLibs:       extraLibs,
-				Args:            testArgs,
-				CompileOnly:     testC != nil && *testC,
-				OutputPath:      *outPath,
-				StringOverrides: stringOverrides,
-				FieldTrackSym:   fieldTrackSym,
-			})
-			if err != nil {
-				fatal(err)
-			}
-			fmt.Print(res.Output)
-			if res.ExitCode != 0 {
-				overallExit = res.ExitCode
-			}
-		}
-		if overallExit != 0 {
-			os.Exit(overallExit)
-		}
+		runTestSubcmd(cf, spec, be, opt, debugInfo, pgoProfile, overlayMap, rtPath, extraLibs, execWrapper, trace)
 		return
 	}
+
 	baseModOpts := moduleCmdOpts{
 		spec:             spec,
 		be:               be,
 		opt:              opt,
-		enableLTO:        *ltoFlag,
+		enableLTO:        cf.lto.Enabled(),
 		pgoProfile:       pgoProfile,
-		pgoGenDir:        *pgoGenFlag,
-		debugInfo:        *debugFlag,
-		floatToUint32Sat: floatToUint32Sat,
-		stringOverrides:  stringOverrides,
-		fieldTrackSym:    fieldTrackSym,
+		pgoGenDir:        cf.pgoGenFlag,
+		debugInfo:        debugInfo,
+		floatToUint32Sat: cf.gcSpec.FloatToUint32Sat,
+		stringOverrides:  cf.ldSpec.StringOverrides,
+		fieldTrackSym:    cf.ldSpec.FieldTrackSym,
 		rtPath:           rtPath,
 		extraLibs:        extraLibs,
 		overlay:          overlayMap,
-		modFile:          *modFileFlag,
-		modMode:          *modFlag,
-		buildMode:        *buildModeFlag,
-		forceRebuild:     *forceRebuild,
-		verbosePkgs:      *vPkgFlag,
-		traceX:           *xTraceFlag,
+		modFile:          cf.modFileFlag,
+		modMode:          cf.modFlag,
+		buildMode:        cf.buildModeFlag,
+		forceRebuild:     cf.forceRebuild,
+		verbosePkgs:      cf.vPkgFlag,
+		compilerVerbose:  cf.compilerVerbose,
+		traceX:           cf.xTraceFlag,
+		sizeFlag:         cf.sizeFlag,
+		sizeFormat:       cf.sizeFormat,
+		sizeLevel:        cf.sizeLevel,
+		execCmd:          execWrapper,
+		runTimeout:       runTimeout,
+		stripGOFLAGS:     cf.hasGOFLAGS,
+		trace:            trace,
 	}
 
 	if sub == "install" {
@@ -327,6 +234,32 @@ func main() {
 		}
 		return
 	}
+
+	if sub == "cmptest" {
+		cmdOpts := baseModOpts
+		cmdOpts.sub = "cmptest"
+		if st, err := os.Stat(srcArg); err == nil && st.IsDir() {
+			cmdOpts.dir = srcArg
+			if len(cf.pkgArgs) > 1 {
+				cmdOpts.progArgs = cf.pkgArgs[1:]
+			}
+		} else if strings.HasSuffix(srcArg, ".go") {
+			i := 0
+			for i < len(cf.pkgArgs) && strings.HasSuffix(cf.pkgArgs[i], ".go") {
+				cmdOpts.goFiles = append(cmdOpts.goFiles, cf.pkgArgs[i])
+				i++
+			}
+			cmdOpts.dir = filepath.Dir(cmdOpts.goFiles[0])
+			if i < len(cf.pkgArgs) {
+				cmdOpts.progArgs = cf.pkgArgs[i:]
+			}
+		} else {
+			cmdOpts.dir = srcArg
+		}
+		runCmpTestCmd(cmdOpts, cf.genExpect)
+		return
+	}
+
 	if sub != "ir" && sub != "obj" {
 		if sub == "build" && (srcArg == "..." || srcArg == "./..." || strings.HasSuffix(srcArg, "/...")) {
 			wd, _ := os.Getwd()
@@ -336,7 +269,7 @@ func main() {
 			}
 			for _, pd := range pkgDirs {
 				absPD, _ := filepath.Abs(pd)
-				pkgOut := *outPath
+				pkgOut := cf.outPath
 				if pkgOut != "" {
 					if st, err := os.Stat(pkgOut); (err == nil && st.IsDir()) || strings.HasSuffix(pkgOut, string(os.PathSeparator)) {
 						pkgOut = filepath.Join(pkgOut, filepath.Base(absPD)+targetExeSuffix(spec))
@@ -348,17 +281,21 @@ func main() {
 				cmdOpts.sub = "build"
 				cmdOpts.dir = pd
 				cmdOpts.outPath = pkgOut
-				cmdOpts.oBin, cmdOpts.oHex, cmdOpts.oUF2, cmdOpts.oImg = *oBin, *oHex, *oUF2, *oImg
+				cmdOpts.oBin = cf.oBin.Resolve(pkgOut, ".bin")
+				cmdOpts.oHex = cf.oHex.Resolve(pkgOut, ".hex")
+				cmdOpts.oUF2 = cf.oUF2.Resolve(pkgOut, ".uf2")
+				cmdOpts.oImg = cf.oImg.Resolve(pkgOut, ".img")
+				cmdOpts.oZip = cf.oZip.Resolve(pkgOut, ".zip")
 				runModuleCmd(cmdOpts)
 			}
 			return
 		}
 		if st, err := os.Stat(srcArg); err == nil && st.IsDir() {
 			var extraArgs []string
-			if fs.NArg() > 1 {
-				extraArgs = fs.Args()[1:]
+			if len(cf.pkgArgs) > 1 {
+				extraArgs = cf.pkgArgs[1:]
 			}
-			targetOut := *outPath
+			targetOut := cf.outPath
 			if sub == "build" && targetOut != "" {
 				if ost, oerr := os.Stat(targetOut); (oerr == nil && ost.IsDir()) || strings.HasSuffix(targetOut, string(os.PathSeparator)) {
 					absDir, _ := filepath.Abs(srcArg)
@@ -369,7 +306,11 @@ func main() {
 			cmdOpts.sub = sub
 			cmdOpts.dir = srcArg
 			cmdOpts.outPath = targetOut
-			cmdOpts.oBin, cmdOpts.oHex, cmdOpts.oUF2, cmdOpts.oImg = *oBin, *oHex, *oUF2, *oImg
+			cmdOpts.oBin = cf.oBin.Resolve(targetOut, ".bin")
+			cmdOpts.oHex = cf.oHex.Resolve(targetOut, ".hex")
+			cmdOpts.oUF2 = cf.oUF2.Resolve(targetOut, ".uf2")
+			cmdOpts.oImg = cf.oImg.Resolve(targetOut, ".img")
+			cmdOpts.oZip = cf.oZip.Resolve(targetOut, ".zip")
 			cmdOpts.progArgs = extraArgs
 			runModuleCmd(cmdOpts)
 			return
@@ -377,22 +318,25 @@ func main() {
 		if strings.HasSuffix(srcArg, ".go") {
 			var goFiles []string
 			var progArgs []string
-			args := fs.Args()
 			i := 0
-			for i < len(args) && strings.HasSuffix(args[i], ".go") {
-				goFiles = append(goFiles, args[i])
+			for i < len(cf.pkgArgs) && strings.HasSuffix(cf.pkgArgs[i], ".go") {
+				goFiles = append(goFiles, cf.pkgArgs[i])
 				i++
 			}
-			if i < len(args) {
-				progArgs = args[i:]
+			if i < len(cf.pkgArgs) {
+				progArgs = cf.pkgArgs[i:]
 			}
 			dir := filepath.Dir(goFiles[0])
 			cmdOpts := baseModOpts
 			cmdOpts.sub = sub
 			cmdOpts.dir = dir
 			cmdOpts.goFiles = goFiles
-			cmdOpts.outPath = *outPath
-			cmdOpts.oBin, cmdOpts.oHex, cmdOpts.oUF2, cmdOpts.oImg = *oBin, *oHex, *oUF2, *oImg
+			cmdOpts.outPath = cf.outPath
+			cmdOpts.oBin = cf.oBin.Resolve(cf.outPath, ".bin")
+			cmdOpts.oHex = cf.oHex.Resolve(cf.outPath, ".hex")
+			cmdOpts.oUF2 = cf.oUF2.Resolve(cf.outPath, ".uf2")
+			cmdOpts.oImg = cf.oImg.Resolve(cf.outPath, ".img")
+			cmdOpts.oZip = cf.oZip.Resolve(cf.outPath, ".zip")
 			cmdOpts.progArgs = progArgs
 			runModuleCmd(cmdOpts)
 			return
@@ -405,7 +349,7 @@ func main() {
 	}
 	req := driver.CompileRequest{
 		PkgPath:   "main",
-		GoVersion: *goVer,
+		GoVersion: cf.goVer,
 		Target:    spec,
 		Sources:   []frontend.SourceFile{{Name: srcArg, Src: string(srcBytes)}},
 		Backend:   be,
@@ -416,10 +360,10 @@ func main() {
 			EmitIR:           sub == "ir",
 			EmitObject:       sub != "ir",
 			FunctionSections: sub == "obj" && (opt == backend.OptOz || opt == backend.OptOs),
-			DebugInfo:        *debugFlag,
-			FloatToUint32Sat: floatToUint32Sat,
+			DebugInfo:        debugInfo,
+			FloatToUint32Sat: cf.gcSpec.FloatToUint32Sat,
 			PGOProfile:       pgoProfile,
-			PGOGenDir:        *pgoGenFlag,
+			PGOGenDir:        cf.pgoGenFlag,
 		},
 	}
 
@@ -435,19 +379,26 @@ func main() {
 		if err != nil {
 			fatal(err)
 		}
-		if *outPath == "" {
-			*outPath = "a.o"
+		out := cf.outPath
+		if out == "" {
+			out = "a.o"
 		}
-		if err := os.WriteFile(*outPath, res.Object, 0o644); err != nil {
+		if err := os.WriteFile(out, res.Object, 0o644); err != nil {
 			fatal(err)
 		}
 	case "build":
-		if *outPath == "" {
-			*outPath = "a.out"
+		out := cf.outPath
+		if out == "" {
+			out = "a.out"
 		}
-		req.OutputPath = *outPath
+		req.OutputPath = out
 		if _, err := driver.BuildExecutable(req); err != nil {
 			fatal(err)
+		}
+		if cf.sizeFlag {
+			if err := emitSizeReport(out, cf.sizeFormat, cf.sizeLevel); err != nil {
+				fatal(err)
+			}
 		}
 	case "run":
 		tmp, err := os.MkdirTemp("", "llgo2-run-*")
@@ -455,23 +406,243 @@ func main() {
 			fatal(err)
 		}
 		defer os.RemoveAll(tmp)
-		bin := filepath.Join(tmp, "prog")
+		bin := filepath.Join(tmp, "prog"+targetExeSuffix(spec))
 		req.OutputPath = bin
 		if _, err := driver.BuildExecutable(req); err != nil {
 			fatal(err)
 		}
-		cmd := exec.Command(bin, fs.Args()[1:]...)
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
-			if ee, ok := err.(*exec.ExitError); ok {
-				os.Exit(ee.ExitCode())
-			}
-			fatal(err)
+		var progArgs []string
+		if len(cf.pkgArgs) > 1 {
+			progArgs = cf.pkgArgs[1:]
 		}
+		runChildExec(exec.Command(bin, progArgs...), execWrapper, bin, progArgs, runTimeout, cf.hasGOFLAGS)
 	default:
 		usage()
 		os.Exit(2)
+	}
+}
+
+func runToolCmd(args []string) {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+		fmt.Println("compile")
+		fmt.Println("symbolize")
+		return
+	}
+	switch args[0] {
+	case "compile":
+		runToolCompile(args[1:])
+	case "symbolize":
+		runToolSymbolize(args[1:])
+	default:
+		runGoPassthrough("tool", args)
+	}
+}
+
+func runTestSubcmd(
+	cf *cliBuildFlags,
+	spec *target.Spec,
+	be backend.Backend,
+	opt backend.OptLevel,
+	debugInfo bool,
+	pgoProfile string,
+	overlayMap map[string]string,
+	rtPath string,
+	extraLibs []string,
+	execWrapper []string,
+	trace *buildTrace,
+) {
+	cacheDir := resolveCacheDir()
+	wd, _ := os.Getwd()
+	patterns := cf.pkgArgs
+	if len(patterns) == 0 {
+		patterns = []string{"."}
+	}
+	var expanded []string
+	for _, p := range patterns {
+		dirs, perr := expandPackagePattern(wd, p, true)
+		if perr != nil {
+			fatal(perr)
+		}
+		expanded = append(expanded, dirs...)
+	}
+	if len(expanded) > 1 && (cf.testCPUProfile != "" || cf.testMemProfile != "") {
+		fatal(fmt.Errorf("cannot use -cpuprofile/-memprofile with multiple packages"))
+	}
+
+	var testArgs []string
+	if cf.testJSON {
+		testArgs = append(testArgs, "-test.v=test2json")
+	} else if cf.vPkgFlag {
+		testArgs = append(testArgs, "-test.v")
+	}
+	if cf.testShort {
+		testArgs = append(testArgs, "-test.short")
+	}
+	if cf.testRun != "" {
+		testArgs = append(testArgs, "-test.run="+cf.testRun)
+	}
+	if cf.testSkip != "" {
+		testArgs = append(testArgs, "-test.skip="+cf.testSkip)
+	}
+	if cf.testList != "" {
+		testArgs = append(testArgs, "-test.list="+cf.testList)
+	}
+	if cf.testCountSet && cf.testCount >= 0 {
+		testArgs = append(testArgs, fmt.Sprintf("-test.count=%d", cf.testCount))
+	} else {
+		testArgs = append(testArgs, "-test.count=1")
+	}
+	if cf.testParallel > 0 {
+		testArgs = append(testArgs, fmt.Sprintf("-test.parallel=%d", cf.testParallel))
+	}
+	if cf.testBench != "" {
+		testArgs = append(testArgs, "-test.bench="+cf.testBench)
+	}
+	if cf.testBenchTime != "" {
+		testArgs = append(testArgs, "-test.benchtime="+cf.testBenchTime)
+	}
+	if cf.testBenchMem {
+		testArgs = append(testArgs, "-test.benchmem")
+	}
+	if cf.testFailFast {
+		testArgs = append(testArgs, "-test.failfast")
+	}
+	if cf.testShuffle != "" {
+		testArgs = append(testArgs, "-test.shuffle="+cf.testShuffle)
+	}
+	if cf.testFullPath {
+		testArgs = append(testArgs, "-test.fullpath")
+	}
+	if cf.timeoutFlag != "" {
+		testArgs = append(testArgs, "-test.timeout="+cf.timeoutFlag)
+	}
+	if cf.testOutputDir != "" {
+		absDir, _ := filepath.Abs(cf.testOutputDir)
+		_ = os.MkdirAll(absDir, 0o755)
+		testArgs = append(testArgs, "-test.outputdir="+absDir)
+	}
+	if cf.testCoverProfile != "" {
+		testArgs = append(testArgs, "-test.coverprofile="+cf.testCoverProfile)
+	}
+	if cf.testCPUProfile != "" {
+		testArgs = append(testArgs, "-test.cpuprofile="+cf.testCPUProfile)
+	}
+	if cf.testMemProfile != "" {
+		testArgs = append(testArgs, "-test.memprofile="+cf.testMemProfile)
+	}
+	if cf.testMemRateSet {
+		testArgs = append(testArgs, fmt.Sprintf("-test.memprofilerate=%d", cf.testMemProfileRate))
+	}
+	if cf.testPanicOnExit0 {
+		testArgs = append(testArgs, "-test.paniconexit0")
+	}
+	if cf.testLogFile != "" {
+		testArgs = append(testArgs, "-test.testlogfile="+cf.testLogFile)
+	}
+	if cf.testGoCoverDir != "" {
+		testArgs = append(testArgs, "-test.gocoverdir="+cf.testGoCoverDir)
+	}
+	if len(cf.testExtraArgs) > 0 {
+		testArgs = append(testArgs, cf.testExtraArgs...)
+	}
+
+	keepBin := cf.testC || cf.outPath != "" || cf.testCPUProfile != "" || cf.testMemProfile != "" || cf.testArtifacts
+	overallExit := 0
+	for _, pkgDir := range expanded {
+		if cf.xTraceFlag {
+			fmt.Fprintf(os.Stderr, "llgo2 test %s\n", pkgDir)
+		}
+		endSpan := trace.span("test:"+filepath.Base(pkgDir), "test", map[string]string{"dir": pkgDir})
+		res, err := driver.TestModule(driver.TestModuleRequest{
+			PkgDir:          pkgDir,
+			GOROOT:          resolveGOROOT(),
+			Target:          spec,
+			Backend:         be,
+			Opts:            backend.Options{OptLevel: opt, EmitObject: true, EnableLTO: cf.lto.Enabled(), DebugInfo: debugInfo, FloatToUint32Sat: cf.gcSpec.FloatToUint32Sat, PGOProfile: pgoProfile, PGOGenDir: cf.pgoGenFlag},
+			CacheDir:        cacheDir,
+			Overlay:         overlayMap,
+			ModFile:         cf.modFileFlag,
+			ModMode:         cf.modFlag,
+			BuildMode:       cf.buildModeFlag,
+			ForceRebuild:    cf.forceRebuild,
+			VerbosePkgs:     cf.vPkgFlag,
+			RuntimeC:        rtPath,
+			ExtraLibs:       extraLibs,
+			Args:            testArgs,
+			ExecCmd:         execWrapper,
+			CompileOnly:     cf.testC,
+			KeepBinary:      keepBin,
+			OutputPath:      cf.outPath,
+			StringOverrides: cf.ldSpec.StringOverrides,
+			FieldTrackSym:   cf.ldSpec.FieldTrackSym,
+			StripEnvGOFLAGS: cf.hasGOFLAGS,
+		})
+		endSpan()
+		if err != nil {
+			fatal(err)
+		}
+		if cf.testJSON && !cf.testC {
+			if err := emitTest2JSON(filepath.Base(pkgDir), res.Output); err != nil {
+				fmt.Print(res.Output)
+			}
+		} else {
+			fmt.Print(res.Output)
+		}
+		if res.ExitCode != 0 {
+			overallExit = res.ExitCode
+		}
+	}
+	if overallExit != 0 {
+		os.Exit(overallExit)
+	}
+}
+
+func emitTest2JSON(pkgName, output string) error {
+	goBin, err := findRealGoTool()
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(goBin, "tool", "test2json", "-t", "-p", pkgName)
+	cmd.Env = passthroughEnv()
+	cmd.Stdin = bytes.NewBufferString(output)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+func runChildExec(baseCmd *exec.Cmd, execWrapper []string, binPath string, progArgs []string, timeout time.Duration, stripGOFLAGS bool) {
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+	} else {
+		ctx = context.Background()
+	}
+	var cmd *exec.Cmd
+	if len(execWrapper) > 0 {
+		args := make([]string, 0, len(execWrapper)+len(progArgs))
+		args = append(args, execWrapper[1:]...)
+		args = append(args, binPath)
+		args = append(args, progArgs...)
+		cmd = exec.CommandContext(ctx, execWrapper[0], args...)
+	} else {
+		cmd = exec.CommandContext(ctx, baseCmd.Path, baseCmd.Args[1:]...)
+	}
+	if stripGOFLAGS {
+		cmd.Env = filterOutCLIEnv(os.Environ(), "GOFLAGS")
+	}
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			fatal(fmt.Errorf("command timed out after %s", timeout))
+		}
+		if ee, ok := err.(*exec.ExitError); ok {
+			os.Exit(ee.ExitCode())
+		}
+		fatal(err)
 	}
 }
 
@@ -522,6 +693,9 @@ func resolveCacheDir() string {
 	if c := os.Getenv("LLGO2_CACHE"); c != "" {
 		return c
 	}
+	if c := os.Getenv("LLGO_BUILD_CACHE"); c != "" {
+		return c
+	}
 	cacheDir, _ := os.UserCacheDir()
 	if cacheDir != "" {
 		return filepath.Join(cacheDir, "llgo2", "build-cache")
@@ -534,7 +708,7 @@ type moduleCmdOpts struct {
 	goFiles          []string
 	outPath          string
 	oBin, oHex       string
-	oUF2, oImg       string
+	oUF2, oImg, oZip string
 	spec             *target.Spec
 	be               backend.Backend
 	opt              backend.OptLevel
@@ -554,7 +728,15 @@ type moduleCmdOpts struct {
 	buildMode        string
 	forceRebuild     bool
 	verbosePkgs      bool
+	compilerVerbose  bool
 	traceX           bool
+	sizeFlag         bool
+	sizeFormat       string
+	sizeLevel        string
+	execCmd          []string
+	runTimeout       time.Duration
+	stripGOFLAGS     bool
+	trace            *buildTrace
 }
 
 func runModuleCmd(o moduleCmdOpts) {
@@ -563,7 +745,7 @@ func runModuleCmd(o moduleCmdOpts) {
 	}
 	cacheDir := resolveCacheDir()
 	var binPath string
-	hasExtraFW := o.oBin != "" || o.oHex != "" || o.oUF2 != "" || o.oImg != ""
+	hasExtraFW := o.oBin != "" || o.oHex != "" || o.oUF2 != "" || o.oImg != "" || o.oZip != ""
 	var extraFWTmp string
 	if o.sub == "run" {
 		tmp, err := os.MkdirTemp("", "llgo2-modrun-*")
@@ -571,7 +753,7 @@ func runModuleCmd(o moduleCmdOpts) {
 			fatal(err)
 		}
 		defer os.RemoveAll(tmp)
-		binPath = filepath.Join(tmp, "prog")
+		binPath = filepath.Join(tmp, "prog"+targetExeSuffix(o.spec))
 		if o.spec != nil && o.spec.WasmProvider == "gojs" {
 			binPath = filepath.Join(tmp, "prog.wasm")
 		} else if o.spec != nil && (o.spec.WasmProvider == "emscripten" || o.spec.WasmProfile == target.WasmJ32 || o.spec.WasmProfile == target.WasmJ64) {
@@ -597,6 +779,7 @@ func runModuleCmd(o moduleCmdOpts) {
 			binPath = o.outPath
 		}
 	}
+	endBuild := o.trace.span("build:"+o.dir, "build", map[string]string{"out": binPath})
 	_, err := driver.BuildModule(driver.BuildModuleRequest{
 		ModuleDir:  o.dir,
 		EntryPkg:   ".",
@@ -627,6 +810,7 @@ func runModuleCmd(o moduleCmdOpts) {
 		StringOverrides: o.stringOverrides,
 		FieldTrackSym:   o.fieldTrackSym,
 	})
+	endBuild()
 	if err != nil {
 		fatal(err)
 	}
@@ -660,16 +844,15 @@ func runModuleCmd(o moduleCmdOpts) {
 			}
 		}
 	}
-	if o.sub == "run" {
-		cmd := execTargetCmd(o.spec, binPath, o.progArgs)
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
-			if ee, ok := err.(*exec.ExitError); ok {
-				os.Exit(ee.ExitCode())
-			}
+	if o.sub == "build" && o.sizeFlag {
+		if err := emitSizeReport(binPath, o.sizeFormat, o.sizeLevel); err != nil {
 			fatal(err)
 		}
+	}
+	if o.sub == "run" {
+		endRun := o.trace.span("run:"+o.dir, "run", nil)
+		runChildExec(execTargetCmd(o.spec, binPath, o.progArgs), o.execCmd, binPath, o.progArgs, o.runTimeout, o.stripGOFLAGS)
+		endRun()
 	}
 }
 
@@ -694,6 +877,11 @@ func execTargetCmd(spec *target.Spec, binPath string, progArgs []string) *exec.C
 		return exec.Command("wasmtime", args...)
 	}
 	if spec != nil && spec.Embedded {
+		if spec.Emulator != "" {
+			if emuArgs, err := splitQuotedFlags(strings.ReplaceAll(spec.Emulator, "{}", binPath)); err == nil && len(emuArgs) > 0 {
+				return exec.Command(emuArgs[0], emuArgs[1:]...)
+			}
+		}
 		if strings.HasPrefix(spec.Triple, "thumb") || strings.HasPrefix(spec.Triple, "arm") {
 			return exec.Command("qemu-system-arm",
 				"-M", "mps2-an386", "-cpu", "cortex-m4",
@@ -738,18 +926,20 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `usage: llgo2 <command> [arguments]
 
 Commands:
-  build      compile packages and dependencies (-o, -C, -mod, -overlay, -buildmode, -O, -target)
-  run        compile and run Go program
+  build      compile packages and dependencies (-o, -C, -O0..-Oz, -lto, -size, -debug-trace, -target, -buildmode)
+  run        compile and run Go program (-exec, -timeout, -emulator, -target)
+  cmptest    compile & run with llgo2 and compare against llgo.expect or go (-gen)
   install    compile and install packages to GOBIN
-  test       compile and run tests (-v, -run, -bench, -benchmem, -count, -c, -short)
+  test       compile and run tests (-v, -json, -run, -skip, -list, -bench, -count, -failfast, -shuffle, -cpuprofile, -memprofile, -args)
   ir         emit LLVM IR for single-file package
   obj        emit object file for single-file package
-  clean      remove object files and cached build artifacts (-cache, -testcache, -modcache)
-  env        print Go and LLGo2 environment information (-json)
-  version    print LLGo2 version
-  tool       run specified toolchain tool (compile, ...)
+  clean      remove object files and cached build artifacts (-C, -cache, -testcache, -modcache)
+  env        print Go and LLGo2 environment information (-json, -changed, -w, -u, -target)
+  version    print LLGo2 version (-C, -m, -v, -json)
+  bug        start an LLGo2 bug report (-n)
+  tool       run specified toolchain tool (compile, symbolize, ...)
   fmt, doc, mod, work, fix, generate, get, list, vet
-             delegated cleanly to Go toolchain with active GOROOT/env`)
+             delegated cleanly to Go toolchain with recursion guard and -target support`)
 }
 
 func fatal(err error) {
