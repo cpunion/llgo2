@@ -101,7 +101,6 @@ func main() {
 	_ = fs.Bool("trimpath", false, "accepted for go CLI compatibility")
 	_ = asmFlagsFlag
 	_ = modCacheRWFlag
-	_ = pJobsFlag
 	var testC *bool
 	var testShort *bool
 	var testRun *string
@@ -121,6 +120,9 @@ func main() {
 		testBenchMem = fs.Bool("benchmem", false, "print memory allocations for benchmarks")
 	}
 	_ = fs.Parse(rawArgs)
+	if *pJobsFlag > 0 {
+		runtime.GOMAXPROCS(*pJobsFlag)
+	}
 	if *raceFlag {
 		fatal(fmt.Errorf("-race is not supported yet by llgo2"))
 	}

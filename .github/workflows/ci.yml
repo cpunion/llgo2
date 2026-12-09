@@ -92,14 +92,21 @@ jobs:
             goarch: arm64
             suite: backend
             shard: 0
-            shards: 2
+            shards: 3
           - name: windows-arm64-backend-2
             runner: windows-11-arm
             goos: windows
             goarch: arm64
             suite: backend
             shard: 1
-            shards: 2
+            shards: 3
+          - name: windows-arm64-backend-3
+            runner: windows-11-arm
+            goos: windows
+            goarch: arm64
+            suite: backend
+            shard: 2
+            shards: 3
           - name: windows-arm64-integration
             runner: windows-11-arm
             goos: windows
@@ -358,14 +365,19 @@ jobs:
           else
             PY_CMD=python
           fi
-          "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs 1 --timeout 180
-          "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs 1 --timeout 180 \
+          TEST_JOBS=2
+          PKG_JOBS=2
+          if [[ "${{ matrix.goos }}" == "linux" ]]; then
+            TEST_JOBS=3
+          fi
+          "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$TEST_JOBS" --pkg-jobs "$PKG_JOBS" --timeout 180
+          "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$TEST_JOBS" --pkg-jobs "$PKG_JOBS" --timeout 180 \
             --include-prefix test/wasm/interface-domain \
             --include-prefix test/wasm/reflect-method-alias \
             --include-prefix test/wasm/reflect-method-value
 
       - name: Run ported llgo _cmptest and _demo suites
-        if: (matrix.suite == 'all' || matrix.suite == 'backend') && (matrix.shards == 1 || matrix.shard == 1)
+        if: (matrix.suite == 'all' || matrix.suite == 'backend') && (matrix.shards == 1 || matrix.shard == 2)
         shell: bash
         run: |
           set -euo pipefail
@@ -715,18 +727,22 @@ jobs:
           set -euo pipefail
           GOROOT_PATH="$(go env GOROOT)"
           RSS_LIMIT_MIB="4096"
+          GOROOT_JOBS="2"
           if [[ "${{ matrix.goos }}" == "windows" ]]; then
             RSS_LIMIT_MIB="12288"
+            GOROOT_JOBS="2"
           elif [[ "${{ matrix.goos }}" == "linux" ]]; then
             RSS_LIMIT_MIB="8192"
+            GOROOT_JOBS="3"
           fi
           cd test
-          go test -count=1 -timeout=45m ./goroot -run '^TestGoRootRunCases$' -args \
+          LLGO2_JOBS=2 go test -count=1 -parallel 4 -timeout=45m ./goroot -run '^TestGoRootRunCases$' -args \
             -goroot "$GOROOT_PATH" \
             -llgo "$LLGO2_BIN" \
             -directive-mode ci \
             -shard-index "${{ matrix.shard }}" \
             -shard-total "${{ matrix.shards }}" \
+            -jobs "$GOROOT_JOBS" \
             -max-rss-mib "$RSS_LIMIT_MIB" \
             -min-swap-free-mib 0 \
             -min-memory-free-percent 0
