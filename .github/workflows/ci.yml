@@ -107,20 +107,34 @@ jobs:
             suite: integration
             shard: 0
             shards: 1
-          - name: windows-amd64-backend
+          - name: windows-amd64-backend-1
             runner: windows-latest
             goos: windows
             goarch: amd64
             suite: backend
             shard: 0
-            shards: 1
-          - name: windows-amd64-integration
+            shards: 2
+          - name: windows-amd64-backend-2
+            runner: windows-latest
+            goos: windows
+            goarch: amd64
+            suite: backend
+            shard: 1
+            shards: 2
+          - name: windows-amd64-integration-1
             runner: windows-latest
             goos: windows
             goarch: amd64
             suite: integration
             shard: 0
-            shards: 1
+            shards: 2
+          - name: windows-amd64-integration-2
+            runner: windows-latest
+            goos: windows
+            goarch: amd64
+            suite: integration
+            shard: 1
+            shards: 2
           - name: windows-arm64-backend-1
             runner: windows-11-arm
             goos: windows
@@ -440,7 +454,7 @@ jobs:
           fi
 
       - name: Run ported llgo _cmptest and _demo suites
-        if: (matrix.suite == 'all' || matrix.suite == 'backend') && (matrix.shards == 1 || matrix.shard == 2)
+        if: (matrix.suite == 'all' || matrix.suite == 'backend') && (matrix.shards == 1 || (matrix.shards == 2 && matrix.shard == 1) || (matrix.shards == 3 && matrix.shard == 2))
         shell: bash
         run: |
           set -euo pipefail

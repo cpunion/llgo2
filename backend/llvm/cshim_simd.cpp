@@ -827,7 +827,10 @@ llvm::Value* emit_simd_op(
             llvm::Value* tr = builder.CreateTrunc(x, midTy);
             llvm::Value* zeroMid = llvm::Constant::getNullValue(midTy);
             llvm::SmallVector<int, 16> mask;
-            for (unsigned i = 0; i < dvt->getNumElements(); i++) mask.push_back(static_cast<int>(i));
+            unsigned sn = svt->getNumElements();
+            for (unsigned i = 0; i < dvt->getNumElements(); i++) {
+                mask.push_back(i < sn ? static_cast<int>(i) : static_cast<int>(sn));
+            }
             return builder.CreateShuffleVector(tr, zeroMid, mask);
         }
         case SIMDSaturateTo: {
@@ -855,7 +858,10 @@ llvm::Value* emit_simd_op(
             auto* midTy = llvm::FixedVectorType::get(dvt->getElementType(), svt->getNumElements());
             llvm::Value* tr = builder.CreateTrunc(clamped, midTy);
             llvm::SmallVector<int, 16> mask;
-            for (unsigned i = 0; i < dvt->getNumElements(); i++) mask.push_back(static_cast<int>(i));
+            unsigned sn = svt->getNumElements();
+            for (unsigned i = 0; i < dvt->getNumElements(); i++) {
+                mask.push_back(i < sn ? static_cast<int>(i) : static_cast<int>(sn));
+            }
             return builder.CreateShuffleVector(tr, llvm::Constant::getNullValue(midTy), mask);
         }
 
