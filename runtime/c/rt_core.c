@@ -4,6 +4,11 @@
 
 #if defined(_WIN32)
 #include <fcntl.h>
+#if defined(__MINGW32__)
+// LLVM emits an undefined `_fltused` sentinel on x86_64-pc-windows-msvc objects;
+// MinGW UCRT does not define it, so provide it here for windows/amd64 clang64 links.
+int _fltused = 1;
+#endif
 #endif
 
 // Cooperative preemption flag polled at loop headers / strip-mined chunk boundaries.
