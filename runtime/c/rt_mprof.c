@@ -36,6 +36,24 @@ static _Atomic uint32_t     g_mprof_count = 0;
 
 static LLGO2_TLS uint64_t tls_mprof_rng = 0;
 
+// Pure IEEE-754 -ln(u) for u in (0, 1] (zero libm dependency, < 1e-9 error).
+static double llgo2_mprof_neg_log(double u) {
+    uint64_t bits = 0;
+    memcpy(&bits, &u, sizeof(bits));
+    int32_t e = (int32_t)((bits >> 52) & 0x7FFu) - 1023;
+    uint64_t mbits = (bits & 0x000FFFFFFFFFFFFFULL) | (1023ULL << 52);
+    if (mbits >= 0x3FF6A09E667F3BCDULL) { // sqrt(2)
+        mbits -= (1ULL << 52);
+        e += 1;
+    }
+    double m = 0.0;
+    memcpy(&m, &mbits, sizeof(m));
+    double t = (m - 1.0) / (m + 1.0);
+    double t2 = t * t;
+    double ln_m = 2.0 * t * (1.0 + t2 * (1.0 / 3.0 + t2 * (1.0 / 5.0 + t2 * (1.0 / 7.0 + t2 * (1.0 / 9.0)))));
+    return -(e * 0.69314718055994530942 + ln_m);
+}
+
 static int64_t llgo2_mprof_next_sample(int64_t rate) {
     if (rate <= 0) return INT64_MAX;
     if (rate == 1) return 0;
@@ -51,7 +69,7 @@ static int64_t llgo2_mprof_next_sample(int64_t rate) {
     uint64_t r = x * 0x2545F4914F6CDD1DULL;
     // Uniform u in (0, 1] using 53 mantissa bits -> exact Exp(mean=rate).
     double u = (double)((r >> 11) + 1ULL) / (double)((1ULL << 53) + 1ULL);
-    int64_t d = (int64_t)(-log(u) * (double)rate) + 1;
+    int64_t d = (int64_t)(llgo2_mprof_neg_log(u) * (double)rate) + 1;
     if (d < 1) d = 1;
     return d;
 }

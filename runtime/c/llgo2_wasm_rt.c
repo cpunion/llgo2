@@ -10,9 +10,8 @@
 //                          overhead, 0 B inline header, O(1) lookup, hardware
 //                          register + C stack scan, OOM-proof mark overflow)
 // ============================================================================
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
+#define LLGO2_FREESTANDING 1
+#include "rt_abi.h"
 
 #if defined(LLGO2_GC_NOGC) && LLGO2_GC_NOGC
 #define LLGO2_USE_GC_NOGC   1
@@ -28,45 +27,15 @@
 #define LLGO2_USE_GC_TINY   1
 #endif
 
-#if defined(LLGO2_WASM_WIDE_GO) && LLGO2_WASM_WIDE_GO
-typedef int64_t  llgo2_word_t;
-typedef uint64_t llgo2_uword_t;
-#else
-typedef int32_t  llgo2_word_t;
-typedef uint32_t llgo2_uword_t;
-#endif
-
-typedef struct {
-    const char*  data;
-    llgo2_word_t len;
-} llgo2_wasm_str;
-
-typedef struct {
-    void*        data;
-    llgo2_word_t len;
-    llgo2_word_t cap;
-} llgo2_wasm_slice;
+typedef llgo2_string llgo2_wasm_str;
+typedef llgo2_slice  llgo2_wasm_slice;
+typedef llgo2_iface  llgo2_wasm_iface;
+typedef llgo2_iface  llgo2_wasm_eh_iface;
+typedef llgo2_rtype  llgo2_abi_type;
 
 int32_t __llgo2_preempt_flag = 0;
 uint8_t __llgo2_zerobase = 0;
-const uint64_t __llgo2_staticuint64s[256] = {
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
-    32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-    48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
-    64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
-    80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95,
-    96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111,
-    112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127,
-    128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143,
-    144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159,
-    160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175,
-    176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191,
-    192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207,
-    208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223,
-    224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239,
-    240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255,
-};
+const uint64_t __llgo2_staticuint64s[256] = LLGO2_STATIC_UINT64S_INIT;
 const uint64_t __llgo2_zero_val64[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
 
 // Exact linked Wasm SSA root frame stack (populated by backend/llvm on wasm targets).
@@ -1982,10 +1951,6 @@ void __llgo2_unsafe_string_check(void* ptr, int64_t len, int64_t is_unsigned) {
 }
 void __llgo2_panic_wrap(void) { __builtin_trap(); }
 void __llgo2_panic_shift(void) { __builtin_trap(); }
-typedef struct llgo2_wasm_eh_iface {
-    void* vtable;
-    void* data;
-} llgo2_wasm_eh_iface;
 
 typedef struct llgo2_wasm_defer_entry {
     void* fv;
@@ -2394,31 +2359,6 @@ __attribute__((weak)) int32_t __llgo2_sysctl_bytes(const void* name, int64_t nle
     return -1;
 }
 
-typedef struct {
-    const char* name;
-    int64_t     name_len;
-    void*       fn;
-    void*       tfn;
-} llgo2_wasm_rmethod;
-
-typedef struct {
-    int32_t name_off;
-    int32_t name_len;
-    int32_t fn_off;
-    int32_t tfn_off;
-} llgo2_wasm_rmethod_rel;
-
-typedef struct {
-    uint64_t                  magic;
-    int64_t                   hash;
-    const char*               name;
-    int64_t                   name_len;
-    const llgo2_wasm_rmethod* methods;
-    int64_t                   num_methods;
-} llgo2_wasm_rtype_meta;
-
-#define LLGO2_WASM_RTYPE_MAGIC 0x4C4C474F32525459ULL
-
 __attribute__((weak)) void* __llgo2_reflect_resolve_off(void* base, int32_t off) {
     if (!base || off == 0 || off == -1) return NULL;
     return (void*)((const uint8_t*)base + (intptr_t)off);
@@ -2636,35 +2576,6 @@ __attribute__((weak)) void __llgo2_slice_clear(void* ptr, int64_t len, int64_t e
 
 // --- Freestanding weak Go 1.27 internal/abi.Type & M22 Map runtime (GC-traced!) ---
 
-typedef struct llgo2_abi_type {
-    llgo2_uword_t size;
-    llgo2_uword_t ptrbytes;
-    uint32_t      hash;
-    uint8_t       tflag;
-    uint8_t       align;
-    uint8_t       field_align;
-    uint8_t       kind;
-    void*         equal;
-    void*         gcdata;
-    int32_t       str;
-    int32_t       ptr_to_this;
-} llgo2_abi_type;
-
-typedef struct llgo2_abi_maptype {
-    llgo2_abi_type        base;
-    const llgo2_abi_type* key;
-    const llgo2_abi_type* elem;
-    const llgo2_abi_type* group;
-    void*                 hasher;
-    llgo2_uword_t         group_size;
-    llgo2_uword_t         keys_off;
-    llgo2_uword_t         key_stride;
-    llgo2_uword_t         elems_off;
-    llgo2_uword_t         elem_stride;
-    llgo2_uword_t         elem_off;
-    uint32_t              flags;
-} llgo2_abi_maptype;
-
 typedef struct { void* fn; int64_t size; } llgo2_eq_sized_fv;
 typedef struct { void* fn; const llgo2_abi_type* rt; } llgo2_rt_fv;
 
@@ -2690,18 +2601,6 @@ __attribute__((weak)) bool __llgo2_type_equal_rt_fv(void* fv, const void* a, con
     return wasm_mem_eq(a, b, (uint32_t)f->rt->size);
 }
 
-typedef struct {
-    void* vtable;
-    void* data;
-} llgo2_wasm_iface;
-
-static inline const llgo2_wasm_rtype_meta* wasm_rtype_meta(const llgo2_abi_type* rt) {
-    if (!rt) return NULL;
-    const llgo2_wasm_rtype_meta* m = ((const llgo2_wasm_rtype_meta*)rt) - 1;
-    if (m->magic != LLGO2_WASM_RTYPE_MAGIC) return NULL;
-    return m;
-}
-
 __attribute__((weak)) bool __llgo2_iface_eq(void* va, void* da, void* vb, void* db, int64_t a_empty, int64_t b_empty) {
     if (!va && !vb) return true;
     if (!va || !vb) return false;
@@ -2709,9 +2608,9 @@ __attribute__((weak)) bool __llgo2_iface_eq(void* va, void* da, void* vb, void* 
     const llgo2_abi_type* rb = b_empty ? (const llgo2_abi_type*)vb : ((const llgo2_abi_type* const*)vb)[1];
     if (!ra || !rb) return ra == rb;
     if (ra != rb) {
-        if (ra->hash != rb->hash || ra->kind != rb->kind || ra->size != rb->size) return false;
+        if (ra->hash32 != rb->hash32 || ra->kind != rb->kind || ra->size != rb->size) return false;
     }
-    if (!ra->equal) __builtin_trap();
+    if (!ra->eq_fv) __builtin_trap();
     if ((ra->tflag & (1u << 5)) != 0) return da == db;
     if (!da || !db) return da == db;
     if (da == db) return true;
@@ -2723,9 +2622,9 @@ __attribute__((weak)) bool __llgo2_iface_eq(void* va, void* da, void* vb, void* 
         return wasm_mem_eq(sa->data, sb->data, (uint32_t)sa->len);
     }
     typedef bool (*llgo2_wasm_eq_fn)(void*, const void*, const void*);
-    llgo2_wasm_eq_fn fn = *(const llgo2_wasm_eq_fn*)ra->equal;
+    llgo2_wasm_eq_fn fn = *(const llgo2_wasm_eq_fn*)ra->eq_fv;
     if (!fn) return false;
-    return fn(ra->equal, da, db);
+    return fn(ra->eq_fv, da, db);
 }
 
 __attribute__((weak)) bool __llgo2_iface_assert(const llgo2_abi_type* rt, void* data,
@@ -2747,37 +2646,26 @@ __attribute__((weak)) bool __llgo2_iface_assert(const llgo2_abi_type* rt, void* 
         }
     }
     if (!methods || raw_nm == 0) {
-        const llgo2_wasm_rtype_meta* meta = wasm_rtype_meta(rt);
+        const llgo2_rtype_meta* meta = rtype_get_meta(rt);
         if (meta && meta->methods && meta->num_methods != 0) {
             methods = (const void*)meta->methods;
             raw_nm = meta->num_methods;
         }
     }
     if (!methods || raw_nm == 0) return false;
-    int64_t nm = raw_nm < 0 ? -raw_nm : raw_nm;
-    bool is_rel = raw_nm < 0;
+    int64_t nm = llgo2_rmethod_count(raw_nm);
     void** vt = (void**)__llgo2_alloc_gc((int64_t)((size_t)(num_req + 3) * sizeof(void*)), 0, 0);
     if (!vt) return false;
     vt[0] = NULL;
     vt[1] = (void*)rt;
-    vt[2] = (void*)(uintptr_t)rt->hash;
+    vt[2] = (void*)(uintptr_t)rt->hash32;
     for (int64_t i = 0; i < num_req; i++) {
         void* found = NULL;
         for (int64_t j = 0; j < nm; j++) {
             const char* rm_name = NULL;
             int64_t rm_len = 0;
             void* rm_fn = NULL;
-            if (is_rel) {
-                const llgo2_wasm_rmethod_rel* rm = &((const llgo2_wasm_rmethod_rel*)methods)[j];
-                rm_name = rm->name_off ? ((const char*)methods + (intptr_t)rm->name_off) : NULL;
-                rm_len = (int64_t)rm->name_len;
-                rm_fn = rm->fn_off ? (void*)((const uint8_t*)methods + (intptr_t)rm->fn_off) : NULL;
-            } else {
-                const llgo2_wasm_rmethod* rm = &((const llgo2_wasm_rmethod*)methods)[j];
-                rm_name = rm->name;
-                rm_len = rm->name_len;
-                rm_fn = rm->fn;
-            }
+            llgo2_rmethod_get(methods, raw_nm, j, &rm_name, &rm_len, &rm_fn, NULL);
             if (rm_len == req_lens[i] && rm_name &&
                 wasm_mem_eq(rm_name, req_names[i], (uint32_t)req_lens[i])) {
                 found = rm_fn;
@@ -2851,9 +2739,9 @@ __attribute__((weak)) llgo2_uword_t __llgo2_map_hasher_eface_fv(void* fv, const 
     const void* dp = ((rt->tflag & (1u << 5)) != 0) ? (const void*)&ef->data : ef->data;
     if ((rt->kind & 0x1Fu) == 24u && dp) {
         const llgo2_wasm_str* s = (const llgo2_wasm_str*)dp;
-        return (llgo2_uword_t)wasm_fnv1a((const uint8_t*)s->data, (uint32_t)s->len, (uint32_t)(seed ^ rt->hash));
+        return (llgo2_uword_t)wasm_fnv1a((const uint8_t*)s->data, (uint32_t)s->len, (uint32_t)(seed ^ rt->hash32));
     }
-    return (llgo2_uword_t)wasm_fnv1a((const uint8_t*)dp, (uint32_t)rt->size, (uint32_t)(seed ^ rt->hash));
+    return (llgo2_uword_t)wasm_fnv1a((const uint8_t*)dp, (uint32_t)rt->size, (uint32_t)(seed ^ rt->hash32));
 }
 
 __attribute__((weak)) llgo2_uword_t __llgo2_map_hasher_fv(void* fv, const void* key, llgo2_uword_t seed) {
@@ -2910,11 +2798,11 @@ static void wasm_map_init_types(llgo2_wasm_map* m, const llgo2_abi_maptype* mt) 
     if (mt->key) {
         m->key_size = (uint32_t)mt->key->size;
         m->key_is_str = ((mt->key->kind & 0x1Fu) == 24u) ? 1u : 0u;
-        m->key_has_ptr = (mt->key->ptrbytes > 0 || m->key_is_str) ? 1u : 0u;
+        m->key_has_ptr = (mt->key->ptrdata > 0 || m->key_is_str) ? 1u : 0u;
     }
     if (mt->elem) {
         m->val_size = (uint32_t)mt->elem->size;
-        m->val_has_ptr = (mt->elem->ptrbytes > 0) ? 1u : 0u;
+        m->val_has_ptr = (mt->elem->ptrdata > 0) ? 1u : 0u;
     }
 }
 

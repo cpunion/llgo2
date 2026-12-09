@@ -92,8 +92,14 @@ void __llgo2_dispatch_makefunc(void* ctxt, void* caller_sp, void* sret_buf, void
 #endif
 #ifdef _WIN32
 #define LLGO2_CFI(dir) ""
+#if defined(__aarch64__) || defined(__arm64__)
+#define LLGO2_SEH(dir) "  " dir "\n"
+#else
+#define LLGO2_SEH(dir) ""
+#endif
 #else
 #define LLGO2_CFI(dir) "  " dir "\n"
+#define LLGO2_SEH(dir) ""
 #endif
 
 #if defined(__aarch64__) || defined(__arm64__)
@@ -111,22 +117,29 @@ __asm__(
     ".p2align 2\n"
     LLGO2_ELF_FUNC_TYPE("__llgo2_reflectcall_arm64")
     ".globl " LLGO2_ASM_SYM("__llgo2_reflectcall_arm64") "\n"
+    LLGO2_SEH(".seh_proc __llgo2_reflectcall_arm64")
     LLGO2_ASM_SYM("__llgo2_reflectcall_arm64") ":\n"
     LLGO2_CFI(".cfi_startproc")
     "  stp x29, x30, [sp, #-64]!\n"
+    LLGO2_SEH(".seh_save_fplr_x 64")
     LLGO2_CFI(".cfi_def_cfa_offset 64")
     LLGO2_CFI(".cfi_offset x29, -64")
     LLGO2_CFI(".cfi_offset x30, -56")
     "  stp x19, x20, [sp, #16]\n"
+    LLGO2_SEH(".seh_save_regp x19, 16")
     LLGO2_CFI(".cfi_offset x19, -48")
     LLGO2_CFI(".cfi_offset x20, -40")
     "  stp x21, x22, [sp, #32]\n"
+    LLGO2_SEH(".seh_save_regp x21, 32")
     LLGO2_CFI(".cfi_offset x21, -32")
     LLGO2_CFI(".cfi_offset x22, -24")
     "  stp x23, x24, [sp, #48]\n"
+    LLGO2_SEH(".seh_save_regp x23, 48")
     LLGO2_CFI(".cfi_offset x23, -16")
     LLGO2_CFI(".cfi_offset x24, -8")
     "  mov x29, sp\n"
+    LLGO2_SEH(".seh_set_fp")
+    LLGO2_SEH(".seh_endprologue")
     LLGO2_CFI(".cfi_def_cfa x29, 64")
     "  mov x20, x0\n"             // swiftself = fv
     "  mov x21, x1\n"             // code = *(void**)fv
@@ -163,14 +176,22 @@ __asm__(
     "  stp d2, d3, [x19, #144]\n"
     "  stp d4, d5, [x19, #160]\n"
     "  stp d6, d7, [x19, #176]\n"
+    LLGO2_SEH(".seh_startepilogue")
     "  mov sp, x29\n"
+    LLGO2_SEH(".seh_set_fp")
     "  ldp x23, x24, [sp, #48]\n"
+    LLGO2_SEH(".seh_save_regp x23, 48")
     "  ldp x21, x22, [sp, #32]\n"
+    LLGO2_SEH(".seh_save_regp x21, 32")
     "  ldp x19, x20, [sp, #16]\n"
+    LLGO2_SEH(".seh_save_regp x19, 16")
     "  ldp x29, x30, [sp], #64\n"
+    LLGO2_SEH(".seh_save_fplr_x 64")
+    LLGO2_SEH(".seh_endepilogue")
     LLGO2_CFI(".cfi_def_cfa sp, 0")
     "  ret\n"
     LLGO2_CFI(".cfi_endproc")
+    LLGO2_SEH(".seh_endproc")
     LLGO2_ELF_FUNC_SIZE("__llgo2_reflectcall_arm64")
 );
 
@@ -179,19 +200,26 @@ __asm__(
 // x0..x7 / d0..d7 = register args, x8 = indirect return buffer, [sp] = stack args.
 // Each entry has its own .cfi_startproc/.cfi_endproc so DWARF EH unwinds cleanly
 // through panics inside MakeFunc / Method wrappers and dladdr reports exact symbol names.
-#define LLGO2_ARM64_MAKEFUNC_BODY(is_method_imm) \
+#define LLGO2_ARM64_MAKEFUNC_BODY(sym_name, is_method_imm) \
+    LLGO2_SEH(".seh_proc " sym_name) \
+    LLGO2_ASM_SYM(sym_name) ":\n" \
     LLGO2_CFI(".cfi_startproc") \
     "  stp x29, x30, [sp, #-48]!\n" \
+    LLGO2_SEH(".seh_save_fplr_x 48") \
     LLGO2_CFI(".cfi_def_cfa_offset 48") \
     LLGO2_CFI(".cfi_offset x29, -48") \
     LLGO2_CFI(".cfi_offset x30, -40") \
     "  stp x19, x20, [sp, #16]\n" \
+    LLGO2_SEH(".seh_save_regp x19, 16") \
     LLGO2_CFI(".cfi_offset x19, -32") \
     LLGO2_CFI(".cfi_offset x20, -24") \
     "  stp x21, x22, [sp, #32]\n" \
+    LLGO2_SEH(".seh_save_regp x21, 32") \
     LLGO2_CFI(".cfi_offset x21, -16") \
     LLGO2_CFI(".cfi_offset x22, -8") \
     "  mov x29, sp\n" \
+    LLGO2_SEH(".seh_set_fp") \
+    LLGO2_SEH(".seh_endprologue") \
     LLGO2_CFI(".cfi_def_cfa x29, 48") \
     "  add x22, sp, #48\n" \
     "  mov x21, x8\n" \
@@ -227,27 +255,32 @@ __asm__(
     "  ldp d2, d3, [sp, #144]\n" \
     "  ldp d4, d5, [sp, #160]\n" \
     "  ldp d6, d7, [sp, #176]\n" \
+    LLGO2_SEH(".seh_startepilogue") \
     "  mov sp, x29\n" \
+    LLGO2_SEH(".seh_set_fp") \
     "  ldp x21, x22, [sp, #32]\n" \
+    LLGO2_SEH(".seh_save_regp x21, 32") \
     "  ldp x19, x20, [sp, #16]\n" \
+    LLGO2_SEH(".seh_save_regp x19, 16") \
     "  ldp x29, x30, [sp], #48\n" \
+    LLGO2_SEH(".seh_save_fplr_x 48") \
+    LLGO2_SEH(".seh_endepilogue") \
     LLGO2_CFI(".cfi_def_cfa sp, 0") \
     "  ret\n" \
-    LLGO2_CFI(".cfi_endproc")
+    LLGO2_CFI(".cfi_endproc") \
+    LLGO2_SEH(".seh_endproc")
 
 __asm__(
     ".text\n"
     ".p2align 2\n"
     LLGO2_ELF_FUNC_TYPE("reflect.makeFuncStub")
     ".globl " LLGO2_ASM_SYM("reflect.makeFuncStub") "\n"
-    LLGO2_ASM_SYM("reflect.makeFuncStub") ":\n"
-    LLGO2_ARM64_MAKEFUNC_BODY("0")
+    LLGO2_ARM64_MAKEFUNC_BODY("reflect.makeFuncStub", "0")
     LLGO2_ELF_FUNC_SIZE("reflect.makeFuncStub")
     ".p2align 2\n"
     LLGO2_ELF_FUNC_TYPE("reflect.methodValueCall")
     ".globl " LLGO2_ASM_SYM("reflect.methodValueCall") "\n"
-    LLGO2_ASM_SYM("reflect.methodValueCall") ":\n"
-    LLGO2_ARM64_MAKEFUNC_BODY("1")
+    LLGO2_ARM64_MAKEFUNC_BODY("reflect.methodValueCall", "1")
     LLGO2_ELF_FUNC_SIZE("reflect.methodValueCall")
 );
 

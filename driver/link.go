@@ -150,7 +150,7 @@ func linkObjectsForTarget(spec *target.Spec, cacheDir string, objs []string, run
 			"-lws2_32", "-lsynchronization", "-ladvapi32", "-lkernel32", "-luserenv", "-lntdll",
 		)
 	}
-	return linkObjects(objs, runtimeC, extraLibs, outputPath)
+	return linkObjects(spec, objs, runtimeC, extraLibs, outputPath)
 }
 
 func hasLinuxLibCXXABI() bool {
@@ -621,7 +621,11 @@ func linkCShared(spec *target.Spec, objs []string, runtimeObj string, extraLibs 
 	if runtimeObj != "" {
 		args = append(args, runtimeObj)
 	}
-	args = append(args, "-lm")
+	if spec != nil && spec.GOOS == "linux" {
+		args = append(args, "-Wl,--as-needed", "-lm", "-Wl,--no-as-needed")
+	} else {
+		args = append(args, "-lm")
+	}
 	for _, f := range extraLibs {
 		// Drop executable stack-size / gc flags incompatible with shared libs on some linkers.
 		if strings.Contains(f, "-stack_size") || f == "-Wl,-dead_strip" {
@@ -636,12 +640,16 @@ func linkCShared(spec *target.Spec, objs []string, runtimeObj string, extraLibs 
 	return nil
 }
 
-func linkObjects(objs []string, runtimeC string, extraLibs []string, outputPath string) error {
+func linkObjects(spec *target.Spec, objs []string, runtimeC string, extraLibs []string, outputPath string) error {
 	args := append([]string(nil), objs...)
 	if runtimeC != "" {
 		args = append(args, runtimeC)
 	}
-	args = append(args, "-lm")
+	if spec != nil && spec.GOOS == "linux" {
+		args = append(args, "-Wl,--as-needed", "-lm", "-Wl,--no-as-needed")
+	} else {
+		args = append(args, "-lm")
+	}
 	args = append(args, extraLibs...)
 	args = append(args, "-o", outputPath)
 	if out, err := execClangLink(args); err != nil {

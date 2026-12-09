@@ -170,14 +170,10 @@ void __llgo2_notify_wait(void* lp, uint32_t ticket) {
         cur->leaf_notify_ticket = ticket;
         cur->leaf_notify_next = g_notify_coro_head;
         g_notify_coro_head = cur;
-        cur->leaf_frame.child = NULL;
-        cur->leaf_frame.resume_fn = notify_wait_leaf_resume;
-        cur->leaf_frame.state = 1;
-        cur->leaf_frame.flags = 0;
+        coro_set_leaf_frame(cur, notify_wait_leaf_resume);
         atomic_store_explicit(&cur->wait_reason, LLGO2_WAIT_SEMACQUIRE, memory_order_release);
         atomic_store_explicit(&cur->g_state, LLGO2_G_PARKING, memory_order_release);
         llgo2_fast_unlock(&g_notify_coro_mu);
-        __llgo2_tls.susp_frame = &cur->leaf_frame;
         return;
     }
 #endif
@@ -192,6 +188,35 @@ void __llgo2_notify_wait(void* lp, uint32_t ticket) {
     __llgo2_exitsyscall();
 }
 
+static llgo2_synctest_notify_waiter* synctest_pop_notify_waiters_locked(void* lp, uint32_t limit, bool* out_bad_bubble) {
+    llgo2_synctest_notify_waiter* woken = NULL;
+    llgo2_synctest_notify_waiter** pp = &g_synctest_notify_head;
+    while (*pp != NULL) {
+        llgo2_synctest_notify_waiter* node = *pp;
+        if (node->lp == lp && (int32_t)(node->ticket - limit) < 0) {
+            *pp = node->next;
+            if (node->bubble != tls_cur_bubble) *out_bad_bubble = true;
+            llgo2_fast_lock(&node->bubble->mu);
+            node->bubble->running++;
+            llgo2_fast_unlock(&node->bubble->mu);
+            node->next = woken;
+            woken = node;
+        } else {
+            pp = &node->next;
+        }
+    }
+    return woken;
+}
+
+static void synctest_wake_notify_waiters(llgo2_synctest_notify_waiter* woken) {
+    while (woken != NULL) {
+        llgo2_synctest_notify_waiter* next = woken->next;
+        atomic_store_explicit(&woken->wake_word, 1u, memory_order_release);
+        llgo2_futex_wake(&woken->wake_word, 1);
+        woken = next;
+    }
+}
+
 void __llgo2_notify_all(void* lp) {
     if (!lp) return;
     llgo2_notify_list* l = (llgo2_notify_list*)lp;
@@ -203,29 +228,10 @@ void __llgo2_notify_all(void* lp) {
         uint32_t n = atomic_load_explicit(&l->notify, memory_order_relaxed);
         if (n != w) {
             atomic_store_explicit(&l->notify, w, memory_order_release);
-            llgo2_synctest_notify_waiter** pp = &g_synctest_notify_head;
-            while (*pp != NULL) {
-                llgo2_synctest_notify_waiter* node = *pp;
-                if (node->lp == lp && (int32_t)(node->ticket - w) < 0) {
-                    *pp = node->next;
-                    if (node->bubble != tls_cur_bubble) bad_bubble = true;
-                    llgo2_fast_lock(&node->bubble->mu);
-                    node->bubble->running++;
-                    llgo2_fast_unlock(&node->bubble->mu);
-                    node->next = woken;
-                    woken = node;
-                } else {
-                    pp = &node->next;
-                }
-            }
+            woken = synctest_pop_notify_waiters_locked(lp, w, &bad_bubble);
         }
         llgo2_fast_unlock(&g_synctest_notify_mu);
-        while (woken != NULL) {
-            llgo2_synctest_notify_waiter* next = woken->next;
-            atomic_store_explicit(&woken->wake_word, 1u, memory_order_release);
-            llgo2_futex_wake(&woken->wake_word, 1);
-            woken = next;
-        }
+        synctest_wake_notify_waiters(woken);
         if (n != w) {
             llgo2_futex_wake(&l->notify, 2);
         }
@@ -261,31 +267,12 @@ void __llgo2_notify_one(void* lp) {
             uint32_t next_n = n + 1u;
             if (atomic_compare_exchange_weak_explicit(&l->notify, &n, next_n, memory_order_acq_rel, memory_order_relaxed)) {
                 advanced = true;
-                llgo2_synctest_notify_waiter** pp = &g_synctest_notify_head;
-                while (*pp != NULL) {
-                    llgo2_synctest_notify_waiter* node = *pp;
-                    if (node->lp == lp && (int32_t)(node->ticket - next_n) < 0) {
-                        *pp = node->next;
-                        if (node->bubble != tls_cur_bubble) bad_bubble = true;
-                        llgo2_fast_lock(&node->bubble->mu);
-                        node->bubble->running++;
-                        llgo2_fast_unlock(&node->bubble->mu);
-                        node->next = woken;
-                        woken = node;
-                    } else {
-                        pp = &node->next;
-                    }
-                }
+                woken = synctest_pop_notify_waiters_locked(lp, next_n, &bad_bubble);
                 break;
             }
         }
         llgo2_fast_unlock(&g_synctest_notify_mu);
-        while (woken != NULL) {
-            llgo2_synctest_notify_waiter* next = woken->next;
-            atomic_store_explicit(&woken->wake_word, 1u, memory_order_release);
-            llgo2_futex_wake(&woken->wake_word, 1);
-            woken = next;
-        }
+        synctest_wake_notify_waiters(woken);
         if (advanced) {
             llgo2_futex_wake(&l->notify, 2);
         }
@@ -724,33 +711,41 @@ static int32_t netpoll_wait_fallback(llgo2_poll_desc* pd, int32_t mode) {
 #endif
 }
 
+static inline int32_t pd_check_err(const llgo2_poll_desc* pd, const _Atomic int64_t* dlp, bool check_sched_done) {
+    if (atomic_load_explicit(&pd->closing, memory_order_acquire) != 0 || (check_sched_done && g_sched_done)) {
+        return LLGO2_POLL_ERR_CLOSING;
+    }
+    int64_t dl = atomic_load_explicit(dlp, memory_order_acquire);
+    if (dl < 0 || (dl > 0 && __llgo2_time_ns() >= dl)) {
+        return LLGO2_POLL_ERR_TIMEOUT;
+    }
+    return LLGO2_POLL_NO_ERROR;
+}
+
+static inline int32_t pd_check_ready_err(const llgo2_poll_desc* pd, const _Atomic int64_t* dlp) {
+#if defined(LLGO2_NETPOLL_IOCP)
+    // On Windows IOCP, token 1 corresponds 1-to-1 to a completed OVERLAPPED I/O.
+    // Once consumed, returning an error would cause internal/poll/fd_windows.go
+    // to invoke runtime_pollWaitCanceled and block forever for a second packet.
+    (void)pd; (void)dlp;
+    return LLGO2_POLL_NO_ERROR;
+#else
+    return pd_check_err(pd, dlp, false);
+#endif
+}
+
 static int32_t netpoll_wait_coro_step(llgo2_poll_desc* pd, int32_t mode, bool* out_parked) {
     *out_parked = false;
     _Atomic uintptr_t* slot = (mode == 'w') ? &pd->wg : &pd->rg;
     _Atomic int64_t* dlp = (mode == 'w') ? &pd->wd : &pd->rd;
     llgo2_coro* cur = tls_cur_coro;
     for (;;) {
-        if (atomic_load_explicit(&pd->closing, memory_order_acquire) != 0 || g_sched_done) {
-            return LLGO2_POLL_ERR_CLOSING;
-        }
-        int64_t dl = atomic_load_explicit(dlp, memory_order_acquire);
-        if (dl < 0 || (dl > 0 && __llgo2_time_ns() >= dl)) {
-            return LLGO2_POLL_ERR_TIMEOUT;
-        }
+        int32_t err = pd_check_err(pd, dlp, true);
+        if (err != LLGO2_POLL_NO_ERROR) return err;
         uintptr_t cur_v = atomic_load_explicit(slot, memory_order_acquire);
         if (cur_v == (uintptr_t)1u) {
             if (atomic_compare_exchange_strong_explicit(slot, &cur_v, (uintptr_t)0u, memory_order_acq_rel, memory_order_relaxed)) {
-#if defined(LLGO2_NETPOLL_IOCP)
-                // On Windows IOCP, token 1 corresponds 1-to-1 to a completed OVERLAPPED I/O.
-                // Once consumed, returning an error would cause internal/poll/fd_windows.go
-                // to invoke runtime_pollWaitCanceled and block forever for a second packet.
-                return LLGO2_POLL_NO_ERROR;
-#else
-                if (atomic_load_explicit(&pd->closing, memory_order_acquire) != 0) return LLGO2_POLL_ERR_CLOSING;
-                int64_t dl2 = atomic_load_explicit(dlp, memory_order_acquire);
-                if (dl2 < 0 || (dl2 > 0 && __llgo2_time_ns() >= dl2)) return LLGO2_POLL_ERR_TIMEOUT;
-                return LLGO2_POLL_NO_ERROR;
-#endif
+                return pd_check_ready_err(pd, dlp);
             }
             continue;
         }
@@ -761,15 +756,13 @@ static int32_t netpoll_wait_coro_step(llgo2_poll_desc* pd, int32_t mode, bool* o
         atomic_store_explicit(&cur->g_state, LLGO2_G_PARKING, memory_order_release);
         uintptr_t exp = (uintptr_t)0u;
         if (atomic_compare_exchange_strong_explicit(slot, &exp, (uintptr_t)cur, memory_order_acq_rel, memory_order_acquire)) {
-            bool closed_now = (atomic_load_explicit(&pd->closing, memory_order_acquire) != 0);
-            int64_t dl_chk = atomic_load_explicit(dlp, memory_order_acquire);
-            bool expired_now = (dl_chk < 0 || (dl_chk > 0 && __llgo2_time_ns() >= dl_chk));
-            if (closed_now || expired_now) {
+            int32_t post_err = pd_check_err(pd, dlp, false);
+            if (post_err != LLGO2_POLL_NO_ERROR) {
                 uintptr_t me = (uintptr_t)cur;
                 if (atomic_compare_exchange_strong_explicit(slot, &me, (uintptr_t)0u, memory_order_acq_rel, memory_order_acquire)) {
                     atomic_store_explicit(&cur->g_state, LLGO2_G_RUNNING, memory_order_release);
                     cur->leaf_arg0 = NULL;
-                    return closed_now ? LLGO2_POLL_ERR_CLOSING : LLGO2_POLL_ERR_TIMEOUT;
+                    return post_err;
                 }
             }
             *out_parked = true;
@@ -813,34 +806,17 @@ intptr_t __llgo2_netpoll_wait(void* ctx, int32_t mode) {
     _Atomic int64_t* dlp = (mode == 'w') ? &pd->wd : &pd->rd;
 
     // Fast path: check closing/deadline first, then edge-triggered readiness!
-    if (atomic_load_explicit(&pd->closing, memory_order_acquire) != 0) {
+    int32_t fast_err = pd_check_err(pd, dlp, false);
+    if (fast_err != LLGO2_POLL_NO_ERROR) {
         pd_release(pd);
-        return LLGO2_POLL_ERR_CLOSING;
-    }
-    {
-        int64_t dl0 = atomic_load_explicit(dlp, memory_order_acquire);
-        if (dl0 < 0 || (dl0 > 0 && __llgo2_time_ns() >= dl0)) {
-            pd_release(pd);
-            return LLGO2_POLL_ERR_TIMEOUT;
-        }
+        return fast_err;
     }
     uintptr_t cur_v = atomic_load_explicit(slot, memory_order_acquire);
     if (cur_v == (uintptr_t)1u) {
         if (atomic_compare_exchange_strong_explicit(slot, &cur_v, (uintptr_t)0u, memory_order_acq_rel, memory_order_relaxed)) {
-#if defined(LLGO2_NETPOLL_IOCP)
-            pd_release(pd);
-            return LLGO2_POLL_NO_ERROR;
-#else
-            int32_t rc = LLGO2_POLL_NO_ERROR;
-            if (atomic_load_explicit(&pd->closing, memory_order_acquire) != 0) {
-                rc = LLGO2_POLL_ERR_CLOSING;
-            } else {
-                int64_t dl = atomic_load_explicit(dlp, memory_order_acquire);
-                if (dl < 0 || (dl > 0 && __llgo2_time_ns() >= dl)) rc = LLGO2_POLL_ERR_TIMEOUT;
-            }
+            int32_t rc = pd_check_ready_err(pd, dlp);
             pd_release(pd);
             return rc;
-#endif
         }
     }
 
@@ -851,11 +827,7 @@ intptr_t __llgo2_netpoll_wait(void* ctx, int32_t mode) {
         bool parked = false;
         int32_t rc = netpoll_wait_coro_step(pd, mode, &parked);
         if (parked) {
-            cur_g->leaf_frame.child = NULL;
-            cur_g->leaf_frame.resume_fn = netpoll_wait_leaf_resume;
-            cur_g->leaf_frame.state = 1;
-            cur_g->leaf_frame.flags = 0;
-            __llgo2_tls.susp_frame = &cur_g->leaf_frame;
+            coro_set_leaf_frame(cur_g, netpoll_wait_leaf_resume);
             return 0;
         }
         cur_g->leaf_arg0 = NULL;
@@ -886,54 +858,23 @@ intptr_t __llgo2_netpoll_wait(void* ctx, int32_t mode) {
         }
         uintptr_t exp = (uintptr_t)0u;
         if (atomic_compare_exchange_strong_explicit(slot, &exp, (uintptr_t)2u, memory_order_acq_rel, memory_order_acquire)) {
-            if (atomic_load_explicit(&pd->closing, memory_order_acquire) != 0) {
+            int32_t post_err = pd_check_err(pd, dlp, false);
+            if (post_err != LLGO2_POLL_NO_ERROR) {
                 atomic_store_explicit(slot, (uintptr_t)0u, memory_order_release);
-                res = LLGO2_POLL_ERR_CLOSING;
-                break;
-            }
-            int64_t dlChk = atomic_load_explicit(dlp, memory_order_acquire);
-            if (dlChk < 0 || (dlChk > 0 && __llgo2_time_ns() >= dlChk)) {
-                atomic_store_explicit(slot, (uintptr_t)0u, memory_order_release);
-                res = LLGO2_POLL_ERR_TIMEOUT;
+                res = post_err;
                 break;
             }
             llgo2_futex_wait_timeout((_Atomic uint32_t*)slot, 2u, wait_ns);
             uintptr_t after = atomic_exchange_explicit(slot, (uintptr_t)0u, memory_order_acq_rel);
             if (after == (uintptr_t)1u) {
-#if defined(LLGO2_NETPOLL_IOCP)
-                res = LLGO2_POLL_NO_ERROR;
-#else
-                if (atomic_load_explicit(&pd->closing, memory_order_acquire) != 0) {
-                    res = LLGO2_POLL_ERR_CLOSING;
-                } else {
-                    int64_t dl2 = atomic_load_explicit(dlp, memory_order_acquire);
-                    if (dl2 < 0 || (dl2 > 0 && __llgo2_time_ns() >= dl2)) {
-                        res = LLGO2_POLL_ERR_TIMEOUT;
-                    } else {
-                        res = LLGO2_POLL_NO_ERROR;
-                    }
-                }
-#endif
+                res = pd_check_ready_err(pd, dlp);
                 break;
             }
             continue;
         }
         if (exp == (uintptr_t)1u) {
             if (atomic_compare_exchange_strong_explicit(slot, &exp, (uintptr_t)0u, memory_order_acq_rel, memory_order_relaxed)) {
-#if defined(LLGO2_NETPOLL_IOCP)
-                res = LLGO2_POLL_NO_ERROR;
-#else
-                if (atomic_load_explicit(&pd->closing, memory_order_acquire) != 0) {
-                    res = LLGO2_POLL_ERR_CLOSING;
-                } else {
-                    int64_t dl2 = atomic_load_explicit(dlp, memory_order_acquire);
-                    if (dl2 < 0 || (dl2 > 0 && __llgo2_time_ns() >= dl2)) {
-                        res = LLGO2_POLL_ERR_TIMEOUT;
-                    } else {
-                        res = LLGO2_POLL_NO_ERROR;
-                    }
-                }
-#endif
+                res = pd_check_ready_err(pd, dlp);
                 break;
             }
         } else {

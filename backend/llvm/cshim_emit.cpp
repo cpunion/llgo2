@@ -611,7 +611,7 @@ int llgo2_compile_unit(llgo2_session* sess,
         for (const auto& gp : goIndirectParams) {
             fn->addParamAttr(gp.first, llvm::Attribute::get(sess->ctx, "llgo2-indirect-param"));
         }
-        if (d.has_closure_env && !ul.is_wasm && !ll_params.empty()) {
+        if (d.has_closure_env && ul.useSwiftSelf() && !ll_params.empty()) {
             unsigned envIdx = sretElemTy ? 1u : 0u;
             if (envIdx < ll_params.size()) {
                 fn->addParamAttr(envIdx, llvm::Attribute::SwiftSelf);
@@ -2115,7 +2115,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                         if (clSRetTy != nullptr) {
                             ci->addParamAttr(0, llvm::Attribute::getWithStructRetType(sess->ctx, clSRetTy));
                         }
-                        if (!ul.is_wasm) {
+                        if (ul.useSwiftSelf()) {
                             ci->addParamAttr(clSRetTy ? 1u : 0u, llvm::Attribute::SwiftSelf);
                         }
                         const auto& blbl = wf.blocks[bi].label;

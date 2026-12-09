@@ -50,6 +50,72 @@ __asm__(
 );
 #define LLGO2_SETJMP(buf)      __llgo2_setjmp(buf)
 #define LLGO2_LONGJMP(buf, v)  __llgo2_longjmp((buf), (v))
+#elif LLGO2_HAS_WINDOWS && defined(__x86_64__)
+// Self-contained Win64 setjmp/longjmp: avoids UCRT _setjmpex/RtlUnwindEx and
+// saves all Win64 non-volatile GPRs + XMM6-XMM15 (30 x 8 = 240 bytes).
+typedef uint64_t llgo2_jmp_buf[30];
+extern int  __llgo2_setjmp(void* buf) __attribute__((returns_twice));
+extern void __llgo2_longjmp(void* buf, int val) __attribute__((noreturn));
+__asm__(
+    ".text\n"
+    ".p2align 4\n"
+    ".globl __llgo2_setjmp\n"
+    "__llgo2_setjmp:\n"
+    "  movq %rbx, 0(%rcx)\n"
+    "  movq %rbp, 8(%rcx)\n"
+    "  movq %rdi, 16(%rcx)\n"
+    "  movq %rsi, 24(%rcx)\n"
+    "  movq %r12, 32(%rcx)\n"
+    "  movq %r13, 40(%rcx)\n"
+    "  movq %r14, 48(%rcx)\n"
+    "  movq %r15, 56(%rcx)\n"
+    "  leaq 8(%rsp), %rax\n"
+    "  movq %rax, 64(%rcx)\n"
+    "  movq (%rsp), %rax\n"
+    "  movq %rax, 72(%rcx)\n"
+    "  movdqu %xmm6,  80(%rcx)\n"
+    "  movdqu %xmm7,  96(%rcx)\n"
+    "  movdqu %xmm8,  112(%rcx)\n"
+    "  movdqu %xmm9,  128(%rcx)\n"
+    "  movdqu %xmm10, 144(%rcx)\n"
+    "  movdqu %xmm11, 160(%rcx)\n"
+    "  movdqu %xmm12, 176(%rcx)\n"
+    "  movdqu %xmm13, 192(%rcx)\n"
+    "  movdqu %xmm14, 208(%rcx)\n"
+    "  movdqu %xmm15, 224(%rcx)\n"
+    "  xorl %eax, %eax\n"
+    "  retq\n"
+    ".p2align 4\n"
+    ".globl __llgo2_longjmp\n"
+    "__llgo2_longjmp:\n"
+    "  movq 0(%rcx), %rbx\n"
+    "  movq 8(%rcx), %rbp\n"
+    "  movq 16(%rcx), %rdi\n"
+    "  movq 24(%rcx), %rsi\n"
+    "  movq 32(%rcx), %r12\n"
+    "  movq 40(%rcx), %r13\n"
+    "  movq 48(%rcx), %r14\n"
+    "  movq 56(%rcx), %r15\n"
+    "  movdqu 80(%rcx),  %xmm6\n"
+    "  movdqu 96(%rcx),  %xmm7\n"
+    "  movdqu 112(%rcx), %xmm8\n"
+    "  movdqu 128(%rcx), %xmm9\n"
+    "  movdqu 144(%rcx), %xmm10\n"
+    "  movdqu 160(%rcx), %xmm11\n"
+    "  movdqu 176(%rcx), %xmm12\n"
+    "  movdqu 192(%rcx), %xmm13\n"
+    "  movdqu 208(%rcx), %xmm14\n"
+    "  movdqu 224(%rcx), %xmm15\n"
+    "  movl %edx, %eax\n"
+    "  testl %eax, %eax\n"
+    "  jnz 1f\n"
+    "  movl $1, %eax\n"
+    "1:\n"
+    "  movq 64(%rcx), %rsp\n"
+    "  jmpq *72(%rcx)\n"
+);
+#define LLGO2_SETJMP(buf)      __llgo2_setjmp(buf)
+#define LLGO2_LONGJMP(buf, v)  __llgo2_longjmp((buf), (v))
 #elif defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
 typedef jmp_buf llgo2_jmp_buf;
 #define LLGO2_SETJMP(buf)      _setjmp(buf)
@@ -116,65 +182,21 @@ static __attribute__((always_inline)) inline void* sjlj_caller_fp(void) {
     return NULL;
 }
 
+static inline void sjlj_clear_defers(llgo2_panic_frame* f) {
+    if (f && f->defers) {
+        if (f->defers != f->inline_defers) free(f->defers);
+        f->defers = NULL;
+        f->defers_len = 0;
+        f->defers_cap = 0;
+    }
+}
+
 #if LLGO2_HAS_WINDOWS && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
 __attribute__((noinline))
 static void sjlj_capture_panic_snap(llgo2_panic_frame* f) {
     if (!f) return;
     sjlj_free_snap(f);
-    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
-    uintptr_t shi = llgo2_current_stack_top();
-    if (shi <= fp || (shi - fp) > (64u * 1024u * 1024u)) shi = 0;
-    int64_t cap = 512;
-    uintptr_t stack_pcs[512];
-    uintptr_t stack_fps[512];
-    uintptr_t* pcs = stack_pcs;
-    uintptr_t* fps = stack_fps;
-    int64_t n = llgo2_walk_fp_pairs(fp, fp, shi, pcs, fps, cap);
-    if (n == cap) {
-        cap = 8192;
-        pcs = (uintptr_t*)malloc((size_t)cap * sizeof(uintptr_t));
-        fps = (uintptr_t*)malloc((size_t)cap * sizeof(uintptr_t));
-        if (pcs && fps) {
-            n = llgo2_walk_fp_pairs(fp, fp, shi, pcs, fps, cap);
-        } else {
-            free(pcs);
-            free(fps);
-            pcs = stack_pcs;
-            fps = stack_fps;
-            n = 512;
-        }
-    }
-    int64_t skip = 0;
-    if (__llgo2_sigpanic_trampoline_pc != 0) {
-        uintptr_t tramp = __llgo2_sigpanic_trampoline_pc;
-        for (int64_t i = 0; i < n && i < 12; i++) {
-            if (pcs[i] >= tramp && pcs[i] < tramp + 128u) {
-                skip = i + 1;
-                break;
-            }
-        }
-    }
-    if (skip == 0) {
-        while (skip < n && skip < 16 && llgo2_is_panic_helper_pc(pcs[skip])) {
-            skip++;
-        }
-    }
-    int64_t keep = n - skip;
-    if (keep > 0) {
-        f->snap_pcs = (uintptr_t*)malloc((size_t)keep * sizeof(uintptr_t));
-        f->snap_fps = (uintptr_t*)malloc((size_t)keep * sizeof(uintptr_t));
-        if (f->snap_pcs && f->snap_fps) {
-            memcpy(f->snap_pcs, pcs + skip, (size_t)keep * sizeof(uintptr_t));
-            memcpy(f->snap_fps, fps + skip, (size_t)keep * sizeof(uintptr_t));
-            f->snap_len = keep;
-        } else {
-            sjlj_free_snap(f);
-        }
-    }
-    if (pcs != stack_pcs) {
-        free(pcs);
-        free(fps);
-    }
+    llgo2_capture_panic_snap_raw(true, &f->snap_pcs, &f->snap_fps, &f->snap_len);
 }
 
 static bool sjlj_try_inherit_repanic_snap(void* vtable, void* data,
@@ -185,20 +207,8 @@ static bool sjlj_try_inherit_repanic_snap(void* vtable, void* data,
         if (prev->panicking && prev->recovered && !prev->is_goexit &&
             prev->val.vtable == vtable && prev->val.data == data &&
             prev->snap_pcs != NULL && prev->snap_len > 0) {
-            int64_t keep = prev->snap_len;
-            uintptr_t* pcs = (uintptr_t*)malloc((size_t)keep * sizeof(uintptr_t));
-            uintptr_t* fps = (uintptr_t*)malloc((size_t)keep * sizeof(uintptr_t));
-            if (pcs && fps) {
-                memcpy(pcs, prev->snap_pcs, (size_t)keep * sizeof(uintptr_t));
-                memcpy(fps, prev->snap_fps, (size_t)keep * sizeof(uintptr_t));
-                *out_pcs = pcs;
-                *out_fps = fps;
-                *out_len = keep;
-                return true;
-            }
-            free(pcs);
-            free(fps);
-            return false;
+            return llgo2_clone_panic_snap(prev->snap_pcs, prev->snap_fps, prev->snap_len,
+                                          out_pcs, out_fps, out_len);
         }
     }
     return false;
@@ -268,25 +278,12 @@ void* __llgo2_coro_panic_enter(void* raw_frame, void* coro_frame) {
     memset(f, 0, sizeof(llgo2_panic_frame));
     if (coro_frame) {
         CORO_DEFERS_LOCK();
-        if (g_coro_defers_cap > 0 && g_coro_defers_len > 0) {
-            size_t mask = g_coro_defers_cap - 1;
-            size_t idx = coro_frame_hash(coro_frame) & mask;
-            for (size_t probe = 0; probe < g_coro_defers_cap; probe++) {
-                void* k = g_coro_defers[idx].coro_frame;
-                if (k == NULL) break;
-                if (k == coro_frame) {
-                    f->defers = g_coro_defers[idx].defers;
-                    f->defers_len = g_coro_defers[idx].len;
-                    f->defers_cap = g_coro_defers[idx].cap;
-                    g_coro_defers[idx].coro_frame = (void*)(uintptr_t)1; // tombstone
-                    g_coro_defers[idx].defers = NULL;
-                    g_coro_defers[idx].len = 0;
-                    g_coro_defers[idx].cap = 0;
-                    g_coro_defers_len--;
-                    break;
-                }
-                idx = (idx + 1) & mask;
-            }
+        llgo2_coro_defer_slot* slot = llgo2_coro_defer_find_locked(coro_frame);
+        if (slot) {
+            f->defers = slot->defers;
+            f->defers_len = slot->len;
+            f->defers_cap = slot->cap;
+            llgo2_coro_defer_tombstone_locked(slot);
         }
         CORO_DEFERS_UNLOCK();
     }
@@ -319,44 +316,11 @@ void __llgo2_coro_panic_suspend(void* raw_frame, void* coro_frame) {
             saved_cap = f->defers_len;
         }
         CORO_DEFERS_LOCK();
-        if (g_coro_defers_cap == 0 || (g_coro_defers_used + 1) * 2 >= g_coro_defers_cap) {
-            coro_defers_grow_locked();
-        }
-        size_t mask = g_coro_defers_cap - 1;
-        size_t idx = coro_frame_hash(coro_frame) & mask;
-        size_t first_tomb = (size_t)-1;
-        bool placed = false;
-        for (size_t probe = 0; probe < g_coro_defers_cap; probe++) {
-            void* k = g_coro_defers[idx].coro_frame;
-            if (k == NULL) {
-                size_t dst = (first_tomb != (size_t)-1) ? first_tomb : idx;
-                if (g_coro_defers[dst].coro_frame == NULL) g_coro_defers_used++;
-                g_coro_defers[dst].coro_frame = coro_frame;
-                g_coro_defers[dst].defers = saved;
-                g_coro_defers[dst].len = f->defers_len;
-                g_coro_defers[dst].cap = saved_cap;
-                g_coro_defers_len++;
-                placed = true;
-                break;
-            }
-            if (k == coro_frame) {
-                g_coro_defers[idx].defers = saved;
-                g_coro_defers[idx].len = f->defers_len;
-                g_coro_defers[idx].cap = saved_cap;
-                placed = true;
-                break;
-            }
-            if (k == (void*)(uintptr_t)1 && first_tomb == (size_t)-1) {
-                first_tomb = idx;
-            }
-            idx = (idx + 1) & mask;
-        }
-        if (!placed && first_tomb != (size_t)-1) {
-            g_coro_defers[first_tomb].coro_frame = coro_frame;
-            g_coro_defers[first_tomb].defers = saved;
-            g_coro_defers[first_tomb].len = f->defers_len;
-            g_coro_defers[first_tomb].cap = saved_cap;
-            g_coro_defers_len++;
+        llgo2_coro_defer_slot* slot = llgo2_coro_defer_get_or_insert_locked(coro_frame);
+        if (slot) {
+            slot->defers = saved;
+            slot->len = f->defers_len;
+            slot->cap = saved_cap;
         }
         CORO_DEFERS_UNLOCK();
         f->defers = NULL;
@@ -504,12 +468,7 @@ void* __llgo2_defer_pop(void* raw_frame) {
         llgo2_defer_entry d = f->defers[--f->defers_len];
         if (d.fv) return d.fv;
     }
-    if (f->defers) {
-        if (f->defers != f->inline_defers) free(f->defers);
-        f->defers = NULL;
-        f->defers_len = 0;
-        f->defers_cap = 0;
-    }
+    sjlj_clear_defers(f);
     return NULL;
 }
 
@@ -547,28 +506,44 @@ void __llgo2_defer_drain(void* raw_frame) {
 #if LLGO2_HAS_WINDOWS
     f->drain_fp = NULL;
 #endif
-    if (f->defers) {
-        if (f->defers != f->inline_defers) free(f->defers);
-        f->defers = NULL;
-        f->defers_len = 0;
-        f->defers_cap = 0;
-    }
+    sjlj_clear_defers(f);
 }
 
 void __llgo2_panic_pop(void* raw_frame) {
     llgo2_panic_frame* f = (llgo2_panic_frame*)raw_frame;
-    if (f && f->defers) {
-        if (f->defers != f->inline_defers) free(f->defers);
-        f->defers = NULL;
-        f->defers_len = 0;
-        f->defers_cap = 0;
-    }
+    sjlj_clear_defers(f);
     if (f) {
         sjlj_free_snap(f);
     }
     if (sjlj_panic_top_get() == f) {
         sjlj_panic_top_set(f->prev);
     }
+}
+
+static void sjlj_prepare_frame_throw(llgo2_panic_frame* f, void* vtable, void* data, uint8_t is_goexit,
+                                     uintptr_t* inh_pcs, uintptr_t* inh_fps, int64_t inh_len) {
+    llgo2_wb_ptr((void**)&f->val.vtable, vtable);
+    llgo2_wb_ptr((void**)&f->val.data, data);
+    f->val.vtable = vtable;
+    f->val.data = data;
+    f->panicking = 1;
+    f->recovered = 0;
+    f->is_goexit = is_goexit;
+#if LLGO2_HAS_WINDOWS && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
+    if (inh_pcs && inh_len > 0) {
+        sjlj_free_snap(f);
+        f->snap_pcs = inh_pcs;
+        f->snap_fps = inh_fps;
+        f->snap_len = inh_len;
+    } else if (!is_goexit) {
+        sjlj_capture_panic_snap(f);
+    } else {
+        sjlj_free_snap(f);
+    }
+#else
+    (void)inh_pcs; (void)inh_fps; (void)inh_len;
+#endif
+    __llgo2_tls.gc_frame = f->saved_gc_frame;
 }
 
 static void sjlj_throw_with_snap(void* vtable, void* data, uint8_t is_goexit,
@@ -580,28 +555,7 @@ static void sjlj_throw_with_snap(void* vtable, void* data, uint8_t is_goexit,
 #endif
     llgo2_panic_frame* f = sjlj_panic_top_get();
     if (f && f->in_defer_drain) {
-        llgo2_wb_ptr((void**)&f->val.vtable, vtable);
-        llgo2_wb_ptr((void**)&f->val.data, data);
-        f->val.vtable = vtable;
-        f->val.data = data;
-        f->panicking = 1;
-        f->recovered = 0;
-        f->is_goexit = is_goexit;
-#if LLGO2_HAS_WINDOWS && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
-        if (inh_pcs && inh_len > 0) {
-            sjlj_free_snap(f);
-            f->snap_pcs = inh_pcs;
-            f->snap_fps = inh_fps;
-            f->snap_len = inh_len;
-        } else if (!is_goexit) {
-            sjlj_capture_panic_snap(f);
-        } else {
-            sjlj_free_snap(f);
-        }
-#else
-        (void)inh_pcs; (void)inh_fps; (void)inh_len;
-#endif
-        __llgo2_tls.gc_frame = f->saved_gc_frame;
+        sjlj_prepare_frame_throw(f, vtable, data, is_goexit, inh_pcs, inh_fps, inh_len);
 #if LLGO2_HAS_OS
         LLGO2_LONGJMP(f->drain_jbuf, 1);
 #else
@@ -618,46 +572,12 @@ static void sjlj_throw_with_snap(void* vtable, void* data, uint8_t is_goexit,
                 LLGO2_LONGJMP(*(llgo2_jmp_buf*)tls_goexit_jbuf, 1);
             }
 #endif
-#if LLGO2_HAS_WINDOWS
-            llgo2_m_enter_gc_idle(__llgo2_cur_m());
-            while (atomic_load_explicit(&g_total_coros, memory_order_acquire) > 0 &&
-                   !atomic_load_explicit(&g_sched_done, memory_order_acquire)) {
-                Sleep(1);
-            }
-            fprintf(stderr, "fatal error: no goroutines (main called runtime.Goexit) - deadlock!\n");
-            fflush(stderr);
-            _exit(2);
-#else
-            fprintf(stderr, "fatal error: no goroutines (main called runtime.Goexit) - deadlock!\n");
-            fflush(stderr);
-            abort();
-#endif
+            llgo2_goexit_main_deadlock();
         }
         llgo2_panic_abort_ex(vtable, data, inh_pcs, inh_len);
     }
-    llgo2_wb_ptr((void**)&f->val.vtable, vtable);
-    llgo2_wb_ptr((void**)&f->val.data, data);
-    f->val.vtable = vtable;
-    f->val.data = data;
-    f->panicking = 1;
-    f->recovered = 0;
-    f->is_goexit = is_goexit;
     f->in_inline_defer = 0;
-#if LLGO2_HAS_WINDOWS && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
-    if (inh_pcs && inh_len > 0) {
-        sjlj_free_snap(f);
-        f->snap_pcs = inh_pcs;
-        f->snap_fps = inh_fps;
-        f->snap_len = inh_len;
-    } else if (!is_goexit) {
-        sjlj_capture_panic_snap(f);
-    } else {
-        sjlj_free_snap(f);
-    }
-#else
-    (void)inh_pcs; (void)inh_fps; (void)inh_len;
-#endif
-    __llgo2_tls.gc_frame = f->saved_gc_frame;
+    sjlj_prepare_frame_throw(f, vtable, data, is_goexit, inh_pcs, inh_fps, inh_len);
 #if LLGO2_HAS_OS
     LLGO2_LONGJMP(f->jbuf, 1);
 #else
@@ -726,26 +646,7 @@ void __llgo2_recover(llgo2_iface* out, void* caller_fp) {
         void* dfp = f->defer_fp;
         void* drfp = f->drain_fp;
         if (dfp != NULL || drfp != NULL) {
-            if (!caller_fp) return;
-            void* fp = caller_fp;
-            void* self_pc = __builtin_return_address(0);
-            bool matched = false;
-            for (int depth = 0; depth < 256 && fp != NULL && (((uintptr_t)fp & 7u) == 0); depth++) {
-                void* parent_fp = ((void**)fp)[0];
-                if ((drfp != NULL && parent_fp == drfp) || (dfp != NULL && parent_fp == dfp)) {
-                    matched = true;
-                    break;
-                }
-                void* ret_pc = ((void**)fp)[1];
-                bool transparent = llgo2_is_transparent_wrapper_pc(ret_pc);
-                if (!transparent && depth <= 1 && llgo2_is_coro_sync_trampoline(self_pc, ret_pc)) {
-                    transparent = true;
-                }
-                if (!transparent) break;
-                if (parent_fp <= fp) break;
-                fp = parent_fp;
-            }
-            if (!matched) return;
+            if (!llgo2_fp_is_direct_defer(caller_fp, __builtin_return_address(0), dfp, drfp)) return;
         }
         f->recovered = 1;
         *out = f->val;

@@ -119,14 +119,46 @@ static inline bool llgo2_is_skippable_rt_pc(uintptr_t raw_pc) {
 #endif
 }
 
+static int64_t pcln_splice_panic_snap(uintptr_t* buf, int64_t n, int64_t cap,
+                                      uintptr_t dfp, uintptr_t ret_pc, bool inlined_defer, bool suppress_ret_on_inexact,
+                                      const uintptr_t* snap_pcs, const uintptr_t* snap_fps, int64_t snap_len) {
+    if (inlined_defer && n < cap && !llgo2_is_skippable_rt_pc(ret_pc)) {
+        buf[n++] = ret_pc;
+    }
+    if (n < cap) buf[n++] = (uintptr_t)&__llgo2_gopanic_marker + 1u;
+    int64_t cut = -1;
+    bool exact = false;
+    for (int64_t k = 0; k < snap_len; k++) {
+        if (snap_fps[k] == dfp) {
+            cut = k;
+            exact = true;
+            break;
+        }
+        if (snap_fps[k] > dfp) {
+            cut = k - 1;
+            break;
+        }
+    }
+    if (!exact && cut < 0 && snap_fps[snap_len - 1] < dfp) {
+        cut = snap_len - 1;
+    }
+    for (int64_t k = 0; k <= cut && n < cap; k++) {
+        if (!llgo2_is_skippable_rt_pc(snap_pcs[k])) {
+            buf[n++] = snap_pcs[k];
+        }
+    }
+    if (!exact && !suppress_ret_on_inexact && n < cap && !llgo2_is_skippable_rt_pc(ret_pc)) {
+        buf[n++] = ret_pc;
+    }
+    return n;
+}
+
 static int64_t llgo2_walk_fp_spliced(uintptr_t fp, uintptr_t stack_lo, uintptr_t stack_hi,
                                      uintptr_t* buf, int64_t cap) {
 #if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
     llgo2_eh_catch_slot* cs = tls_eh_catch_top;
 #elif defined(_WIN32)
     void* cs = llgo2_sjlj_panic_head();
-#else
-    void* cs = NULL;
 #endif
     int64_t n = 0;
     uintptr_t prev_fp = 0;
@@ -152,34 +184,8 @@ static int64_t llgo2_walk_fp_spliced(uintptr_t fp, uintptr_t stack_lo, uintptr_t
         bool inlined_defer = (cs_raw_dfp & 1u) != 0u;
         if (cs && cs->active && dfp != 0u && next_fp == dfp &&
             cs->ex && cs->ex->snap_pcs && cs->ex->snap_len > 0) {
-            if (inlined_defer && n < cap && !llgo2_is_skippable_rt_pc(ret_pc)) {
-                buf[n++] = ret_pc;
-            }
-            if (n < cap) buf[n++] = (uintptr_t)&__llgo2_gopanic_marker + 1u;
-            int64_t cut = -1;
-            bool exact = false;
-            for (int64_t k = 0; k < cs->ex->snap_len; k++) {
-                if (cs->ex->snap_fps[k] == dfp) {
-                    cut = k;
-                    exact = true;
-                    break;
-                }
-                if (cs->ex->snap_fps[k] > dfp) {
-                    cut = k - 1;
-                    break;
-                }
-            }
-            if (!exact && cut < 0 && cs->ex->snap_fps[cs->ex->snap_len - 1] < dfp) {
-                cut = cs->ex->snap_len - 1;
-            }
-            for (int64_t k = 0; k <= cut && n < cap; k++) {
-                if (!llgo2_is_skippable_rt_pc(cs->ex->snap_pcs[k])) {
-                    buf[n++] = cs->ex->snap_pcs[k];
-                }
-            }
-            if (!exact && n < cap && !llgo2_is_skippable_rt_pc(ret_pc)) {
-                buf[n++] = ret_pc;
-            }
+            n = pcln_splice_panic_snap(buf, n, cap, dfp, ret_pc, inlined_defer, false,
+                                       cs->ex->snap_pcs, cs->ex->snap_fps, cs->ex->snap_len);
             cs = cs->prev;
             prev_fp = fp;
             fp = next_fp;
@@ -194,34 +200,8 @@ static int64_t llgo2_walk_fp_spliced(uintptr_t fp, uintptr_t stack_lo, uintptr_t
         if (cs && llgo2_sjlj_panic_snap_match(&cs, next_fp, &snap_pcs, &snap_fps, &snap_len, &inlined_defer, &dfp)) {
             if (dfp == 0u) dfp = next_fp;
             bool via_drain = (dfp != next_fp);
-            if (inlined_defer && n < cap && !llgo2_is_skippable_rt_pc(ret_pc)) {
-                buf[n++] = ret_pc;
-            }
-            if (n < cap) buf[n++] = (uintptr_t)&__llgo2_gopanic_marker + 1u;
-            int64_t cut = -1;
-            bool exact = false;
-            for (int64_t k = 0; k < snap_len; k++) {
-                if (snap_fps[k] == dfp) {
-                    cut = k;
-                    exact = true;
-                    break;
-                }
-                if (snap_fps[k] > dfp) {
-                    cut = k - 1;
-                    break;
-                }
-            }
-            if (!exact && cut < 0 && snap_fps[snap_len - 1] < dfp) {
-                cut = snap_len - 1;
-            }
-            for (int64_t k = 0; k <= cut && n < cap; k++) {
-                if (!llgo2_is_skippable_rt_pc(snap_pcs[k])) {
-                    buf[n++] = snap_pcs[k];
-                }
-            }
-            if (!exact && !via_drain && n < cap && !llgo2_is_skippable_rt_pc(ret_pc)) {
-                buf[n++] = ret_pc;
-            }
+            n = pcln_splice_panic_snap(buf, n, cap, dfp, ret_pc, inlined_defer, via_drain,
+                                       snap_pcs, snap_fps, snap_len);
             if (via_drain && dfp > next_fp) {
                 prev_fp = next_fp;
                 fp = dfp;
@@ -279,12 +259,71 @@ int64_t __llgo2_backtrace(uintptr_t* buf, int64_t cap) {
 static llgo2_os_mutex_t g_stackall_mu = LLGO2_OS_MUTEX_INIT;
 #endif
 
+static int64_t stackall_walk_regs(uintptr_t pc, uintptr_t lr, uintptr_t fp, uintptr_t sp,
+                                  uintptr_t thi, uintptr_t* out_pcs, int64_t max_pcs) {
+    int64_t npc = 0;
+    if (pc != 0 && npc < max_pcs) out_pcs[npc++] = pc + 1u;
+#if defined(_M_ARM64) || defined(__aarch64__) || defined(__arm64__)
+    // If suspended inside a leaf function, x30 (LR) holds the immediate caller PC
+    // and has not been pushed to [fp+8] yet.
+    if (lr != 0 && fp != 0 && (fp & 7u) == 0 && sp != 0 && fp >= sp && thi > fp + 16u &&
+        (thi - sp) <= (16u * 1024u * 1024u)) {
+        uintptr_t saved_lr = 0;
+        memcpy(&saved_lr, (const void*)(fp + 8u), sizeof(saved_lr));
+        saved_lr &= (uintptr_t)0x0000FFFFFFFFFFFFULL;
+        if (saved_lr != lr && npc < max_pcs) {
+            out_pcs[npc++] = lr;
+        }
+    }
+#else
+    (void)lr;
+#endif
+    if (fp != 0 && sp != 0 && thi > sp && (thi - sp) <= (16u * 1024u * 1024u) && npc < max_pcs) {
+        npc += llgo2_walk_fp_pairs(fp, sp, thi, out_pcs + npc, NULL, max_pcs - npc);
+    }
+    return npc;
+}
+
+static inline void stackall_emit_record(uintptr_t* out, int64_t cap, int64_t* pos, bool* overflow,
+                                        uint64_t gid, uint8_t wr, uint64_t cgid, uintptr_t cpc0,
+                                        const uintptr_t* pcs, int64_t npc, bool reverse) {
+    int64_t p = *pos;
+    if (!*overflow && p + 7 + npc <= cap) {
+        out[p + 0] = (uintptr_t)gid;
+        out[p + 1] = (uintptr_t)wr;
+        out[p + 2] = (uintptr_t)cgid;
+        out[p + 3] = cpc0;
+        out[p + 4] = 0;
+        out[p + 5] = 0;
+        out[p + 6] = (uintptr_t)npc;
+        if (reverse) {
+            for (int64_t ci = 0; ci < npc; ci++) {
+                out[p + 7 + ci] = pcs[npc - 1 - ci];
+            }
+        } else if (npc > 0) {
+            memcpy(out + p + 7, pcs, (size_t)npc * sizeof(uintptr_t));
+        }
+    } else {
+        *overflow = true;
+    }
+    *pos = p + 7 + npc;
+}
+
+static inline int64_t stackall_walk_parked(uintptr_t pfp, uintptr_t prpc, uintptr_t thi,
+                                           uintptr_t* tmp_pcs, int64_t max_pcs) {
+    if (pfp == 0 || thi <= pfp || (thi - pfp) > (16u * 1024u * 1024u)) return 0;
+    int64_t npc = 0;
+    if (prpc != 0 && npc < max_pcs) tmp_pcs[npc++] = prpc;
+    npc += llgo2_walk_fp_pairs(pfp, pfp, thi, tmp_pcs + npc, NULL, max_pcs - npc);
+    return npc;
+}
+
 #if defined(__linux__) && LLGO2_HAS_PTHREAD
 static _Atomic uint32_t g_linux_sa_done = 2u;
 static uintptr_t        g_linux_sa_hi = 0;
 static int64_t          g_linux_sa_npc = 0;
 static uintptr_t        g_linux_sa_pcs[1024];
-static pthread_once_t   g_linux_sa_once = PTHREAD_ONCE_INIT;
+static llgo2_os_once_t  g_linux_sa_once = LLGO2_OS_ONCE_INIT;
 
 static inline int llgo2_linux_stackall_sig(void) {
 #if defined(SIGRTMIN) && defined(SIGRTMAX)
@@ -308,31 +347,16 @@ static void llgo2_linux_stackall_handler(int sig, siginfo_t* info, void* uctx) {
     ucontext_t* uc = (ucontext_t*)uctx;
     if (uc) {
 #if defined(__aarch64__)
-        uintptr_t pc = (uintptr_t)uc->uc_mcontext.pc;
-        uintptr_t lr = (uintptr_t)uc->uc_mcontext.regs[30];
-        uintptr_t fp = (uintptr_t)uc->uc_mcontext.regs[29];
-        uintptr_t sp = (uintptr_t)uc->uc_mcontext.sp;
-        if (pc != 0) g_linux_sa_pcs[npc++] = pc + 1u;
-        if (lr != 0 && fp != 0 && (fp & 7u) == 0 && sp != 0 && fp >= sp && thi > fp + 16u &&
-            (thi - sp) <= (16u * 1024u * 1024u)) {
-            uintptr_t saved_lr = 0;
-            memcpy(&saved_lr, (const void*)(fp + 8u), sizeof(saved_lr));
-            saved_lr &= (uintptr_t)0x0000FFFFFFFFFFFFULL;
-            if (saved_lr != lr && npc < 1024) {
-                g_linux_sa_pcs[npc++] = lr;
-            }
-        }
-        if (fp != 0 && sp != 0 && thi > sp && (thi - sp) <= (16u * 1024u * 1024u)) {
-            npc += llgo2_walk_fp_pairs(fp, sp, thi, g_linux_sa_pcs + npc, NULL, 1024 - npc);
-        }
+        npc = stackall_walk_regs((uintptr_t)uc->uc_mcontext.pc,
+                                 (uintptr_t)uc->uc_mcontext.regs[30],
+                                 (uintptr_t)uc->uc_mcontext.regs[29],
+                                 (uintptr_t)uc->uc_mcontext.sp,
+                                 thi, g_linux_sa_pcs, 1024);
 #elif defined(__x86_64__)
-        uintptr_t pc = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
-        uintptr_t fp = (uintptr_t)uc->uc_mcontext.gregs[REG_RBP];
-        uintptr_t sp = (uintptr_t)uc->uc_mcontext.gregs[REG_RSP];
-        if (pc != 0) g_linux_sa_pcs[npc++] = pc + 1u;
-        if (fp != 0 && sp != 0 && thi > sp && (thi - sp) <= (16u * 1024u * 1024u)) {
-            npc += llgo2_walk_fp_pairs(fp, sp, thi, g_linux_sa_pcs + npc, NULL, 1024 - npc);
-        }
+        npc = stackall_walk_regs((uintptr_t)uc->uc_mcontext.gregs[REG_RIP], 0,
+                                 (uintptr_t)uc->uc_mcontext.gregs[REG_RBP],
+                                 (uintptr_t)uc->uc_mcontext.gregs[REG_RSP],
+                                 thi, g_linux_sa_pcs, 1024);
 #endif
     }
     g_linux_sa_npc = npc;
@@ -467,63 +491,27 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
         uintptr_t thi = m->gc_stack_hi;
 
         uintptr_t tmp_pcs[1024];
-        int64_t npc = 0;
-        if (pfp != 0 && thi > pfp && (thi - pfp) <= (16u * 1024u * 1024u)) {
-            if (prpc != 0) tmp_pcs[npc++] = prpc;
-            npc += llgo2_walk_fp_pairs(pfp, pfp, thi, tmp_pcs + npc, NULL, 1024 - npc);
-        } else {
+        int64_t npc = stackall_walk_parked(pfp, prpc, thi, tmp_pcs, 1024);
+        if (npc == 0) {
 #if defined(__aarch64__) || defined(__arm64__)
             arm_thread_state64_t ts;
             mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
             if (thread_get_state(susp_mt[k], ARM_THREAD_STATE64, (thread_state_t)&ts, &cnt) == KERN_SUCCESS) {
-                uintptr_t pc = ((uintptr_t)ts.__pc) & (uintptr_t)0x0000FFFFFFFFFFFFULL;
-                uintptr_t lr = ((uintptr_t)ts.__lr) & (uintptr_t)0x0000FFFFFFFFFFFFULL;
-                uintptr_t fp = (uintptr_t)ts.__fp;
-                uintptr_t sp = (uintptr_t)ts.__sp;
-                if (pc != 0) tmp_pcs[npc++] = pc + 1u;
-                // If suspended inside a leaf function (e.g. sync/atomic.LoadInt32), x30 (LR)
-                // holds the immediate caller PC and has not been pushed to [fp+8] yet.
-                if (lr != 0 && fp != 0 && (fp & 7u) == 0 && sp != 0 && fp >= sp && thi > fp + 16u &&
-                    (thi - sp) <= (16u * 1024u * 1024u)) {
-                    uintptr_t saved_lr = 0;
-                    memcpy(&saved_lr, (const void*)(fp + 8u), sizeof(saved_lr));
-                    saved_lr &= (uintptr_t)0x0000FFFFFFFFFFFFULL;
-                    if (saved_lr != lr && npc < 1024) {
-                        tmp_pcs[npc++] = lr;
-                    }
-                }
-                if (fp != 0 && sp != 0 && thi > sp && (thi - sp) <= (16u * 1024u * 1024u)) {
-                    npc += llgo2_walk_fp_pairs(fp, sp, thi, tmp_pcs + npc, NULL, 1024 - npc);
-                }
+                npc = stackall_walk_regs(((uintptr_t)ts.__pc) & (uintptr_t)0x0000FFFFFFFFFFFFULL,
+                                         ((uintptr_t)ts.__lr) & (uintptr_t)0x0000FFFFFFFFFFFFULL,
+                                         (uintptr_t)ts.__fp, (uintptr_t)ts.__sp, thi, tmp_pcs, 1024);
             }
 #elif defined(__x86_64__)
             x86_thread_state64_t ts;
             mach_msg_type_number_t cnt = x86_THREAD_STATE64_COUNT;
             if (thread_get_state(susp_mt[k], x86_THREAD_STATE64, (thread_state_t)&ts, &cnt) == KERN_SUCCESS) {
-                uintptr_t pc = (uintptr_t)ts.__rip;
-                uintptr_t fp = (uintptr_t)ts.__rbp;
-                uintptr_t sp = (uintptr_t)ts.__rsp;
-                if (pc != 0) tmp_pcs[npc++] = pc + 1u;
-                if (fp != 0 && sp != 0 && thi > sp && (thi - sp) <= (16u * 1024u * 1024u)) {
-                    npc += llgo2_walk_fp_pairs(fp, sp, thi, tmp_pcs + npc, NULL, 1024 - npc);
-                }
+                npc = stackall_walk_regs((uintptr_t)ts.__rip, 0, (uintptr_t)ts.__rbp, (uintptr_t)ts.__rsp,
+                                         thi, tmp_pcs, 1024);
             }
 #endif
         }
         if (npc > 0) {
-            if (!overflow && pos + 7 + npc <= cap) {
-                out[pos + 0] = (uintptr_t)gid;
-                out[pos + 1] = (uintptr_t)wr;
-                out[pos + 2] = (uintptr_t)cgid;
-                out[pos + 3] = cpcs[0];
-                out[pos + 4] = cpcs[1];
-                out[pos + 5] = cpcs[2];
-                out[pos + 6] = (uintptr_t)npc;
-                memcpy(out + pos + 7, tmp_pcs, (size_t)npc * sizeof(uintptr_t));
-            } else {
-                overflow = true;
-            }
-            pos += 7 + npc;
+            stackall_emit_record(out, cap, &pos, &overflow, gid, wr, cgid, cpcs[0], tmp_pcs, npc, false);
         }
     }
     for (int32_t k = 0; k < n_susp; k++) {
@@ -531,7 +519,7 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
     }
     mach_port_deallocate(mach_task_self(), self_mt);
 #elif defined(__linux__) && LLGO2_HAS_PTHREAD
-    pthread_once(&g_linux_sa_once, llgo2_linux_stackall_init_once);
+    llgo2_os_once(&g_linux_sa_once, llgo2_linux_stackall_init_once);
     int sa_sig = llgo2_linux_stackall_sig();
     for (int32_t i = 0; i < m_hi && i < LLGO2_MAX_M_STATES; i++) {
         llgo2_m_state* m = llgo2_m_state_at(i);
@@ -548,11 +536,8 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
         uintptr_t prpc = atomic_load_explicit(&m->parked_resume_pc, memory_order_acquire);
         uintptr_t thi = m->gc_stack_hi;
         uintptr_t tmp_pcs[1024];
-        int64_t npc = 0;
-        if (pfp != 0 && thi > pfp && (thi - pfp) <= (16u * 1024u * 1024u)) {
-            if (prpc != 0) tmp_pcs[npc++] = prpc;
-            npc += llgo2_walk_fp_pairs(pfp, pfp, thi, tmp_pcs + npc, NULL, 1024 - npc);
-        } else if (m->pthread_id != (pthread_t)0) {
+        int64_t npc = stackall_walk_parked(pfp, prpc, thi, tmp_pcs, 1024);
+        if (npc == 0 && m->pthread_id != (pthread_t)0) {
             g_linux_sa_hi = thi;
             g_linux_sa_npc = 0;
             atomic_store_explicit(&g_linux_sa_done, 0u, memory_order_release);
@@ -586,19 +571,7 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
             atomic_store_explicit(&g_linux_sa_done, 2u, memory_order_release);
         }
         if (npc > 0) {
-            if (!overflow && pos + 7 + npc <= cap) {
-                out[pos + 0] = (uintptr_t)gid;
-                out[pos + 1] = (uintptr_t)wr;
-                out[pos + 2] = (uintptr_t)cgid;
-                out[pos + 3] = c ? c->creator_pc : 0;
-                out[pos + 4] = 0;
-                out[pos + 5] = 0;
-                out[pos + 6] = (uintptr_t)npc;
-                memcpy(out + pos + 7, tmp_pcs, (size_t)npc * sizeof(uintptr_t));
-            } else {
-                overflow = true;
-            }
-            pos += 7 + npc;
+            stackall_emit_record(out, cap, &pos, &overflow, gid, wr, cgid, c ? c->creator_pc : 0, tmp_pcs, npc, false);
         }
     }
 #elif LLGO2_HAS_WINDOWS
@@ -641,58 +614,24 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
         uintptr_t thi = m->gc_stack_hi;
 
         uintptr_t tmp_pcs[1024];
-        int64_t npc = 0;
-        if (pfp != 0 && thi > pfp && (thi - pfp) <= (16u * 1024u * 1024u)) {
-            if (prpc != 0) tmp_pcs[npc++] = prpc;
-            npc += llgo2_walk_fp_pairs(pfp, pfp, thi, tmp_pcs + npc, NULL, 1024 - npc);
-        } else {
+        int64_t npc = stackall_walk_parked(pfp, prpc, thi, tmp_pcs, 1024);
+        if (npc == 0) {
             __attribute__((aligned(16))) CONTEXT ctx;
             memset(&ctx, 0, sizeof(ctx));
             ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
             if (GetThreadContext(susp_h[k], &ctx)) {
 #if defined(_M_ARM64) || defined(__aarch64__) || defined(__arm64__)
-                uintptr_t pc = ((uintptr_t)ctx.Pc) & (uintptr_t)0x0000FFFFFFFFFFFFULL;
-                uintptr_t lr = ((uintptr_t)ctx.Lr) & (uintptr_t)0x0000FFFFFFFFFFFFULL;
-                uintptr_t fp = (uintptr_t)ctx.Fp;
-                uintptr_t sp = (uintptr_t)ctx.Sp;
-                if (pc != 0) tmp_pcs[npc++] = pc + 1u;
-                if (lr != 0 && fp != 0 && (fp & 7u) == 0 && sp != 0 && fp >= sp && thi > fp + 16u &&
-                    (thi - sp) <= (16u * 1024u * 1024u)) {
-                    uintptr_t saved_lr = 0;
-                    memcpy(&saved_lr, (const void*)(fp + 8u), sizeof(saved_lr));
-                    saved_lr &= (uintptr_t)0x0000FFFFFFFFFFFFULL;
-                    if (saved_lr != lr && npc < 1024) {
-                        tmp_pcs[npc++] = lr;
-                    }
-                }
-                if (fp != 0 && sp != 0 && thi > sp && (thi - sp) <= (16u * 1024u * 1024u)) {
-                    npc += llgo2_walk_fp_pairs(fp, sp, thi, tmp_pcs + npc, NULL, 1024 - npc);
-                }
+                npc = stackall_walk_regs(((uintptr_t)ctx.Pc) & (uintptr_t)0x0000FFFFFFFFFFFFULL,
+                                         ((uintptr_t)ctx.Lr) & (uintptr_t)0x0000FFFFFFFFFFFFULL,
+                                         (uintptr_t)ctx.Fp, (uintptr_t)ctx.Sp, thi, tmp_pcs, 1024);
 #elif defined(_M_X64) || defined(__x86_64__)
-                uintptr_t pc = (uintptr_t)ctx.Rip;
-                uintptr_t fp = (uintptr_t)ctx.Rbp;
-                uintptr_t sp = (uintptr_t)ctx.Rsp;
-                if (pc != 0) tmp_pcs[npc++] = pc + 1u;
-                if (fp != 0 && sp != 0 && thi > sp && (thi - sp) <= (16u * 1024u * 1024u)) {
-                    npc += llgo2_walk_fp_pairs(fp, sp, thi, tmp_pcs + npc, NULL, 1024 - npc);
-                }
+                npc = stackall_walk_regs((uintptr_t)ctx.Rip, 0, (uintptr_t)ctx.Rbp, (uintptr_t)ctx.Rsp,
+                                         thi, tmp_pcs, 1024);
 #endif
             }
         }
         if (npc > 0) {
-            if (!overflow && pos + 7 + npc <= cap) {
-                out[pos + 0] = (uintptr_t)gid;
-                out[pos + 1] = (uintptr_t)wr;
-                out[pos + 2] = (uintptr_t)cgid;
-                out[pos + 3] = cpcs[0];
-                out[pos + 4] = cpcs[1];
-                out[pos + 5] = cpcs[2];
-                out[pos + 6] = (uintptr_t)npc;
-                memcpy(out + pos + 7, tmp_pcs, (size_t)npc * sizeof(uintptr_t));
-            } else {
-                overflow = true;
-            }
-            pos += 7 + npc;
+            stackall_emit_record(out, cap, &pos, &overflow, gid, wr, cgid, cpcs[0], tmp_pcs, npc, false);
         }
     }
     for (int32_t k = 0; k < n_susp; k++) {
@@ -716,23 +655,9 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
         uint64_t cgid = c ? c->creator_gid : 0ULL;
         uint8_t wr = atomic_load_explicit(&m->wait_reason, memory_order_acquire);
         uintptr_t tmp_pcs[1024];
-        int64_t npc = 0;
-        if (prpc != 0) tmp_pcs[npc++] = prpc;
-        npc += llgo2_walk_fp_pairs(pfp, pfp, thi, tmp_pcs + npc, NULL, 1024 - npc);
+        int64_t npc = stackall_walk_parked(pfp, prpc, thi, tmp_pcs, 1024);
         if (npc > 0) {
-            if (!overflow && pos + 7 + npc <= cap) {
-                out[pos + 0] = (uintptr_t)gid;
-                out[pos + 1] = (uintptr_t)wr;
-                out[pos + 2] = (uintptr_t)cgid;
-                out[pos + 3] = c ? c->creator_pc : 0;
-                out[pos + 4] = 0;
-                out[pos + 5] = 0;
-                out[pos + 6] = (uintptr_t)npc;
-                memcpy(out + pos + 7, tmp_pcs, (size_t)npc * sizeof(uintptr_t));
-            } else {
-                overflow = true;
-            }
-            pos += 7 + npc;
+            stackall_emit_record(out, cap, &pos, &overflow, gid, wr, cgid, c ? c->creator_pc : 0, tmp_pcs, npc, false);
         }
     }
 #endif
@@ -774,21 +699,8 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
                     chain_pcs[nchain++] = (uintptr_t)c->entry_fn + 1u;
                 }
                 if (nchain == 0) continue;
-                if (!overflow && pos + 7 + nchain <= cap) {
-                    out[pos + 0] = (uintptr_t)gid;
-                    out[pos + 1] = (uintptr_t)wr;
-                    out[pos + 2] = (uintptr_t)c->creator_gid;
-                    out[pos + 3] = c->creator_pc;
-                    out[pos + 4] = 0;
-                    out[pos + 5] = 0;
-                    out[pos + 6] = (uintptr_t)nchain;
-                    for (int64_t ci = 0; ci < nchain; ci++) {
-                        out[pos + 7 + ci] = chain_pcs[nchain - 1 - ci];
-                    }
-                } else {
-                    overflow = true;
-                }
-                pos += 7 + nchain;
+                stackall_emit_record(out, cap, &pos, &overflow, gid, wr, c->creator_gid, c->creator_pc,
+                                     chain_pcs, nchain, true);
             }
             if (phase == 0) break;
             ch = ch->next;
@@ -855,38 +767,6 @@ static llgo2_os_once_t   g_pcln_once = LLGO2_OS_ONCE_INIT;
 static bool              g_pcln_inited = false;
 #endif
 
-static uint64_t pcln_read_uleb(const uint8_t** pp) {
-    const uint8_t* p = *pp;
-    uint64_t v = 0;
-    unsigned shift = 0;
-    for (int i = 0; i < 10; i++) {
-        uint8_t b = *p++;
-        v |= (uint64_t)(b & 0x7Fu) << shift;
-        if ((b & 0x80u) == 0) break;
-        shift += 7;
-    }
-    *pp = p;
-    return v;
-}
-
-static int64_t pcln_read_sleb(const uint8_t** pp) {
-    const uint8_t* p = *pp;
-    uint64_t v = 0;
-    unsigned shift = 0;
-    uint8_t b = 0;
-    for (int i = 0; i < 10; i++) {
-        b = *p++;
-        v |= (uint64_t)(b & 0x7Fu) << shift;
-        shift += 7;
-        if ((b & 0x80u) == 0) break;
-    }
-    if (shift < 64 && (b & 0x40u) != 0) {
-        v |= (~0ULL << shift);
-    }
-    *pp = p;
-    return (int64_t)v;
-}
-
 static int pcln_cmp_entry(const void* a, const void* b) {
     uintptr_t sa = ((const llgo2_pcln_entry*)a)->start;
     uintptr_t sb = ((const llgo2_pcln_entry*)b)->start;
@@ -937,7 +817,7 @@ static uint16_t pcln_intern_pool(const uint8_t* raw) {
         pool->files = (llgo2_pcln_file*)malloc(nfiles * sizeof(llgo2_pcln_file));
         if (pool->files) {
             for (uint32_t i = 0; i < nfiles; i++) {
-                pool->files[i].dir_idx = (uint32_t)pcln_read_uleb(&fp);
+                pool->files[i].dir_idx = (uint32_t)llgo2_read_uleb128(&fp);
                 pool->files[i].base = (const char*)fp;
                 fp += strlen((const char*)fp) + 1;
             }
@@ -1057,18 +937,23 @@ static int64_t pcln_format_file(uint16_t pool_idx, uint32_t file_idx, char* out,
 #define LLGO2_PCLN_PC_SHIFT 0u
 #endif
 
-static bool llgo2_pcln_is_wrapper_pc(uintptr_t raw_pc) {
-    if (!raw_pc || !g_pcln_entries || g_pcln_len == 0) return false;
-    uintptr_t pc = raw_pc - 1u;
+static inline const llgo2_pcln_entry* pcln_find_entry(uintptr_t pc) {
+    if (!g_pcln_entries || g_pcln_len == 0) return NULL;
     size_t lo = 0, hi = g_pcln_len;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
         if (g_pcln_entries[mid].start <= pc) lo = mid + 1;
         else hi = mid;
     }
-    if (lo == 0) return false;
+    if (lo == 0) return NULL;
     const llgo2_pcln_entry* e = &g_pcln_entries[lo - 1];
-    return pc >= e->start && pc < e->end && e->is_wrapper != 0;
+    return (pc >= e->start && pc < e->end) ? e : NULL;
+}
+
+static bool llgo2_pcln_is_wrapper_pc(uintptr_t raw_pc) {
+    if (!raw_pc) return false;
+    const llgo2_pcln_entry* e = pcln_find_entry(raw_pc - 1u);
+    return e != NULL && e->is_wrapper != 0;
 }
 
 static inline void pcln_ensure_init(void) {
@@ -1087,17 +972,7 @@ bool __llgo2_pcln_has_entries(void) {
 bool __llgo2_pcln_contains_pc(uintptr_t raw_pc) {
     if (!raw_pc) return false;
     pcln_ensure_init();
-    if (!g_pcln_entries || g_pcln_len == 0) return false;
-    uintptr_t pc = raw_pc - 1u;
-    size_t lo = 0, hi = g_pcln_len;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        if (g_pcln_entries[mid].start <= pc) lo = mid + 1;
-        else hi = mid;
-    }
-    if (lo == 0) return false;
-    const llgo2_pcln_entry* e = &g_pcln_entries[lo - 1];
-    return pc >= e->start && pc < e->end;
+    return pcln_find_entry(raw_pc - 1u) != NULL;
 }
 
 LLGO2_COLD_SIZE int64_t __llgo2_pc_file_line(uintptr_t pc, char* file_out, int64_t file_cap, int64_t* line_out, uintptr_t* entry_out) {
@@ -1105,16 +980,8 @@ LLGO2_COLD_SIZE int64_t __llgo2_pc_file_line(uintptr_t pc, char* file_out, int64
     if (entry_out) *entry_out = 0;
     if (!pc) return 0;
     pcln_ensure_init();
-    if (!g_pcln_entries || g_pcln_len == 0) return 0;
-    size_t lo = 0, hi = g_pcln_len;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        if (g_pcln_entries[mid].start <= pc) lo = mid + 1;
-        else hi = mid;
-    }
-    if (lo == 0) return 0;
-    const llgo2_pcln_entry* e = &g_pcln_entries[lo - 1];
-    if (pc < e->start || pc >= e->end) return 0;
+    const llgo2_pcln_entry* e = pcln_find_entry(pc);
+    if (!e) return 0;
 
     uint32_t cur_file_idx = 0;
     int64_t cur_line = 0;
@@ -1123,15 +990,15 @@ LLGO2_COLD_SIZE int64_t __llgo2_pc_file_line(uintptr_t pc, char* file_out, int64
         cur_line = (int64_t)(e->inline_val & 0x7FFFFu);
     } else {
         const uint8_t* p = e->stream;
-        cur_file_idx = (uint32_t)pcln_read_uleb(&p);
-        cur_line = (int64_t)pcln_read_uleb(&p);
+        cur_file_idx = (uint32_t)llgo2_read_uleb128(&p);
+        cur_line = (int64_t)llgo2_read_uleb128(&p);
         uintptr_t cur_pc = e->start;
         uint32_t pending_file_idx = cur_file_idx;
         for (;;) {
             uint8_t b = *p++;
             if (b == 0) break;
             if (b == 1) {
-                pending_file_idx = (uint32_t)pcln_read_uleb(&p);
+                pending_file_idx = (uint32_t)llgo2_read_uleb128(&p);
                 continue;
             }
             uint64_t pc_steps = 0;
@@ -1141,11 +1008,11 @@ LLGO2_COLD_SIZE int64_t __llgo2_pc_file_line(uintptr_t pc, char* file_out, int64
                 pc_steps = (uint64_t)((v >> 4) + 1u);
                 line_delta = (int64_t)(v & 15u) - 4;
             } else if (b == 0x1Fu) {
-                pc_steps = pcln_read_uleb(&p);
-                line_delta = pcln_read_sleb(&p);
+                pc_steps = llgo2_read_uleb128(&p);
+                line_delta = llgo2_read_sleb128(&p);
             } else {
                 pc_steps = (uint64_t)(b - 1u);
-                line_delta = pcln_read_sleb(&p);
+                line_delta = llgo2_read_sleb128(&p);
             }
             uintptr_t next_pc = cur_pc + (uintptr_t)(pc_steps << LLGO2_PCLN_PC_SHIFT);
             if (next_pc > pc) break;
@@ -1322,7 +1189,8 @@ typedef struct {
 static llgo2_elf_sym_ent* g_elf_syms = NULL;
 static size_t             g_elf_syms_len = 0;
 static char*              g_elf_strtab = NULL;
-static pthread_once_t     g_elf_syms_once = PTHREAD_ONCE_INIT;
+static llgo2_os_once_t    g_elf_syms_once = LLGO2_OS_ONCE_INIT;
+extern const char         __ehdr_start[] __attribute__((weak, visibility("hidden")));
 
 static int elf_sym_cmp(const void* a, const void* b) {
     uintptr_t sa = ((const llgo2_elf_sym_ent*)a)->start;
@@ -1331,9 +1199,7 @@ static int elf_sym_cmp(const void* a, const void* b) {
 }
 
 static void elf_syms_init_once(void) {
-    Dl_info self_info;
-    memset(&self_info, 0, sizeof(self_info));
-    if (dladdr((const void*)&elf_syms_init_once, &self_info) == 0) return;
+    uintptr_t fbase = (uintptr_t)__ehdr_start;
     int fd = open("/proc/self/exe", O_RDONLY);
     if (fd < 0) return;
     Elf64_Ehdr ehdr;
@@ -1344,7 +1210,11 @@ static void elf_syms_init_once(void) {
         close(fd);
         return;
     }
-    uintptr_t bias = (ehdr.e_type == ET_DYN) ? (uintptr_t)self_info.dli_fbase : 0u;
+    if (ehdr.e_type == ET_DYN && fbase == 0u) {
+        close(fd);
+        return;
+    }
+    uintptr_t bias = (ehdr.e_type == ET_DYN) ? fbase : 0u;
     size_t sh_bytes = (size_t)ehdr.e_shnum * sizeof(Elf64_Shdr);
     Elf64_Shdr* shdrs = (Elf64_Shdr*)malloc(sh_bytes);
     if (!shdrs) { close(fd); return; }
@@ -1417,7 +1287,7 @@ static void elf_syms_init_once(void) {
 }
 
 static const char* elf_symtab_lookup(uintptr_t pc, uintptr_t* entry_out) {
-    pthread_once(&g_elf_syms_once, elf_syms_init_once);
+    llgo2_os_once(&g_elf_syms_once, elf_syms_init_once);
     if (!g_elf_syms || g_elf_syms_len == 0) return NULL;
     size_t lo = 0, hi = g_elf_syms_len;
     while (lo < hi) {
