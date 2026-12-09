@@ -415,8 +415,8 @@ void emit_iface_invoke(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, con
         wpdKey += std::to_string(wv.aux_int);
         ci->setMetadata("llgo2.iface", llvm::MDNode::get(sess->ctx, {llvm::MDString::get(sess->ctx, wpdKey)}));
     }
-    if (!ul.is_wasm && !fctx.eh_lpad_bb && !fctx.coro_has_defer && ifSRetTy == nullptr &&
-        wf.name.find("$prom$") != std::string::npos && str_ends_with(wf.name, "$iface") &&
+    if (!ul.isWasm() && !fctx.eh_lpad_bb && !fctx.coro_has_defer && ifSRetTy == nullptr &&
+        (wf.decl_flags & FuncFlagPromotedIface) != 0 &&
         fty == llfn->getFunctionType() &&
         wb.term == TermReturn && !wb.values.empty() && vid == wb.values.back() &&
         (fty->getReturnType()->isVoidTy() || wb.ret_val == vid)) {
@@ -463,130 +463,8 @@ void emit_type_assert(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm
     uint32_t srcIfaceTid = wf.values[ivId].type;
     bool srcIsEmpty = (srcIfaceTid < ul.types.size() && ul.types[srcIfaceTid].fields.empty());
 
-    std::function<std::string(uint32_t, int)> taTypeName = [&](uint32_t tid, int depth) -> std::string {
-        if (tid == 0 || tid >= ul.types.size() || depth > 6) return "interface {}";
-        const auto& td = ul.types[tid];
-        if (!td.name.empty()) {
-            std::string s;
-            for (size_t i = 0; i < td.name.size(); ) {
-                if (i + 1 < td.name.size() && td.name[i] == '#' && td.name[i + 1] == '$') {
-                    i += 2;
-                    while (i < td.name.size() && ((td.name[i] >= '0' && td.name[i] <= '9') || td.name[i] == '_')) i++;
-                } else {
-                    s.push_back(td.name[i++]);
-                }
-            }
-            size_t prefixEnd = 0;
-            while (prefixEnd < s.size() && (s[prefixEnd] == '*' || s[prefixEnd] == '[' || s[prefixEnd] == ']')) prefixEnd++;
-            size_t headEnd = s.find('[', prefixEnd);
-            if (headEnd == std::string::npos) headEnd = s.size();
-            size_t sep = s.find('\x1f', prefixEnd);
-            if (sep != std::string::npos && sep < headEnd) {
-                return s.substr(0, prefixEnd) + s.substr(sep + 1);
-            }
-            size_t dot = s.rfind('.', headEnd == 0 ? 0 : headEnd - 1);
-            if (dot != std::string::npos && dot >= prefixEnd) {
-                size_t slash = s.rfind('/', dot);
-                if (slash != std::string::npos && slash >= prefixEnd) {
-                    return s.substr(0, prefixEnd) + s.substr(slash + 1);
-                }
-            }
-            return s;
-        }
-        switch (td.kind) {
-            case TypeBool: return "bool";
-            case TypeInt: return "int";
-            case TypeInt8: return "int8";
-            case TypeInt16: return "int16";
-            case TypeInt32: return "int32";
-            case TypeInt64: return "int64";
-            case TypeUint: return "uint";
-            case TypeUint8: return "uint8";
-            case TypeUint16: return "uint16";
-            case TypeUint32: return "uint32";
-            case TypeUint64: return "uint64";
-            case TypeUintptr: return "uintptr";
-            case TypeFloat32: return "float32";
-            case TypeFloat64: return "float64";
-            case TypeComplex64: return "complex64";
-            case TypeComplex128: return "complex128";
-            case TypeString: return "string";
-            case TypeUnsafePtr: return "unsafe.Pointer";
-            case TypePointer: return "*" + taTypeName(td.elem, depth + 1);
-            case TypeSlice: return "[]" + taTypeName(td.elem, depth + 1);
-            case TypeArray: return "[" + std::to_string(td.length) + "]" + taTypeName(td.elem, depth + 1);
-            case TypeMap: return "map[" + taTypeName(td.key, depth + 1) + "]" + taTypeName(td.elem, depth + 1);
-            case TypeChan: {
-                int64_t dir = (td.length >= 1 && td.length <= 3) ? td.length : 3;
-                std::string pfx = (dir == 1) ? "<-chan " : (dir == 2) ? "chan<- " : "chan ";
-                return pfx + taTypeName(td.elem, depth + 1);
-            }
-            case TypeSignature: {
-                size_t lastParam = td.fields.size();
-                for (size_t i = 0; i < td.fields.size(); i++) {
-                    if (td.fields[i].offset == 0) lastParam = i;
-                }
-                std::string ps, rs;
-                size_t rc = 0;
-                for (size_t i = 0; i < td.fields.size(); i++) {
-                    const auto& fd = td.fields[i];
-                    std::string ft;
-                    if (td.length != 0 && i == lastParam) {
-                        if (fd.type > 0 && fd.type < ul.types.size() && ul.types[fd.type].kind == TypeSlice) {
-                            ft = "..." + taTypeName(ul.types[fd.type].elem, depth + 1);
-                        } else {
-                            ft = taTypeName(fd.type, depth + 1);
-                            if (ft.rfind("[]", 0) == 0) ft = "..." + ft.substr(2);
-                        }
-                    } else {
-                        ft = taTypeName(fd.type, depth + 1);
-                    }
-                    if (fd.offset == 0) {
-                        if (!ps.empty()) ps += ", ";
-                        ps += ft;
-                    } else {
-                        if (!rs.empty()) rs += ", ";
-                        rs += ft;
-                        rc++;
-                    }
-                }
-                std::string s = "func(" + ps + ")";
-                if (rc == 1) s += " " + rs;
-                else if (rc > 1) s += " (" + rs + ")";
-                return s;
-            }
-            case TypeInterface: {
-                if (td.fields.empty()) return "interface {}";
-                std::string s = "interface { ";
-                for (size_t i = 0; i < td.fields.size(); i++) {
-                    if (i > 0) s += "; ";
-                    s += bare_field_name(td.fields[i].name);
-                    if (td.fields[i].type > 0 && td.fields[i].type < ul.types.size()) {
-                        std::string sig = taTypeName(td.fields[i].type, depth + 1);
-                        if (sig.rfind("func", 0) == 0) sig = sig.substr(4);
-                        s += sig;
-                    }
-                }
-                return s + " }";
-            }
-            case TypeStruct: {
-                if (td.fields.empty()) return "struct {}";
-                std::string s = "struct { ";
-                for (size_t i = 0; i < td.fields.size(); i++) {
-                    if (i > 0) s += "; ";
-                    std::string fn = bare_field_name(td.fields[i].name);
-                    if (!td.fields[i].embedded && !fn.empty()) {
-                        s += fn + " ";
-                    }
-                    s += taTypeName(td.fields[i].type, depth + 1);
-                    if (!td.fields[i].tag.empty()) {
-                        s += " `" + td.fields[i].tag + "`";
-                    }
-                }
-                return s + " }";
-            }
-            default: return "interface {}";
-        }
+    auto taTypeName = [&](uint32_t tid) -> std::string {
+        return type_display_name(ul, tid, 0, 6, "interface {}");
     };
     auto makeCStrGV = [&](const std::string& s) -> llvm::Constant* {
         return fctx.getOrMakeCStrGV(s, ".ta.s");
@@ -633,10 +511,8 @@ void emit_type_assert(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm
         auto* i1Ty = llvm::Type::getInt1Ty(sess->ctx);
         llvm::Constant* nullIface = llvm::Constant::getNullValue(ul.ifaceStructTy());
 
-        bool isInitFn = wf.name.size() >= 5 &&
-            (wf.name.compare(wf.name.size() - 5, 5, ".init") == 0 ||
-             wf.name.find(".init.") != std::string::npos);
-        if (!ul.is_wasm && !ul.is_embedded && !reqNames.empty() && !isInitFn) {
+        bool isInitFn = (wf.decl_flags & FuncFlagInitLike) != 0;
+        if (ul.isNativeGoGC() && !reqNames.empty() && !isInitFn) {
             // Lock-free 2-entry call-site PIC ([rt0, vt0, rt1, vt1]): handles both positive
             // and negative interface assertions (e.g. io.StringWriter, io.WriterTo, ExtraIface)
             // in ~4 instructions with zero runtime call after warmup!
@@ -759,9 +635,9 @@ void emit_type_assert(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm
             builder.CreateCondBr(okVal, okBB, panicBB);
             builder.SetInsertPoint(panicBB);
             builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_type_assert"), {
-                makeCStrGV(taTypeName(srcIfaceTid, 0)),
+                makeCStrGV(taTypeName(srcIfaceTid)),
                 rtVal,
-                makeCStrGV(taTypeName(dstTidForMsg, 0)),
+                makeCStrGV(taTypeName(dstTidForMsg)),
                 reqNamesGV,
                 reqLensGV,
                 llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(reqNames.size())),
@@ -788,20 +664,13 @@ void emit_type_assert(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm
         ptrTy, builder.CreateInBoundsGEP(ptrTy, vtPtr, llvm::ConstantInt::get(ul.wordIntTy(), 1)));
     uint32_t targetTid = dstTidForMsg;
     llvm::SmallVector<llvm::BasicBlock*, 2> missRTypePreds;
-    if (!ul.is_wasm && targetTid > 0 && targetTid < ul.types.size()) {
+    if (!ul.isWasm() && targetTid > 0 && targetTid < ul.types.size()) {
         llvm::Constant* targetRT = emit_or_get_rtype(sess, mod, ul, targetTid);
-        auto isNamedTid = [&](uint32_t tid) -> bool {
-            if (tid == 0 || tid >= ul.types.size()) return false;
-            const auto& t = ul.types[tid];
-            return (t.kind >= TypeBool && t.kind <= TypeUnsafePtr) ||
-                   t.kind == TypeComplex64 || t.kind == TypeComplex128 ||
-                   !t.name.empty();
-        };
         auto* baseGV = llvm::dyn_cast<llvm::GlobalVariable>(targetRT->stripInBoundsOffsets());
         bool isCanonTarget = (baseGV != nullptr && baseGV->hasLinkOnceODRLinkage());
-        bool targetNamed = isNamedTid(targetTid);
+        bool targetNamed = is_named_type(ul, targetTid);
         bool targetPtrToNamed = (ul.types[targetTid].kind == TypePointer &&
-                                 isNamedTid(ul.types[targetTid].elem));
+                                 is_named_type(ul, ul.types[targetTid].elem));
         // M28: Canonical named types and canonical pointers-to-named types have a
         // unique LinkOnceODR *abi.Type address across the whole program (and
         // elemRT->ptr_to_this is registered in global_ctors before Go code runs),
@@ -873,9 +742,9 @@ void emit_type_assert(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm
             ? emit_or_get_rtype(sess, mod, ul, targetTid)
             : llvm::ConstantPointerNull::get(ptrTy);
         builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_type_assert"), {
-            makeCStrGV(taTypeName(srcIfaceTid, 0)),
+            makeCStrGV(taTypeName(srcIfaceTid)),
             missRTPhi,
-            makeCStrGV(taTypeName(dstTidForMsg, 0)),
+            makeCStrGV(taTypeName(dstTidForMsg)),
             llvm::ConstantPointerNull::get(ptrTy),
             llvm::ConstantPointerNull::get(ptrTy),
             llvm::ConstantInt::get(i64Ty, 0),

@@ -465,9 +465,46 @@ struct WireBlock {
     uint32_t term_mem = kNoValue;
 };
 
+// Synchronized with TargetCaps in backend/wire/wire.go.
+enum TargetCaps : uint32_t {
+    CapWasm           = 1u << 0,
+    CapEmbedded       = 1u << 1,
+    CapWindows        = 1u << 2,
+    CapDarwin         = 1u << 3,
+    CapLinux          = 1u << 4,
+    CapMachO          = 1u << 5,
+    CapELF            = 1u << 6,
+    CapAArch64        = 1u << 7,
+    CapX86_64         = 1u << 8,
+    CapX86_32         = 1u << 9,
+    CapDwarfEH        = 1u << 10,
+    CapSysVAmd64      = 1u << 11,
+    CapPreserveMostCC = 1u << 12,
+    CapNativeGoGC     = 1u << 13,
+};
+
+// Synchronized with FuncFlags in backend/wire/wire.go.
+enum FuncFlags : uint32_t {
+    FuncFlagPkgInit       = 1u << 0,
+    FuncFlagStartupSec    = 1u << 1,
+    FuncFlagLinkOnceODR   = 1u << 2,
+    FuncFlagCoroEntryWrap = 1u << 3,
+    FuncFlagCoroWrapper   = 1u << 4,
+    FuncFlagTailWrapper   = 1u << 5,
+    FuncFlagDeferFwdWrap  = 1u << 6,
+    FuncFlagDeferRecover  = 1u << 7,
+    FuncFlagIfaceWrapper  = 1u << 8,
+    FuncFlagPromotedIface = 1u << 9,
+    FuncFlagCompactCoro   = 1u << 10,
+    FuncFlagCoroBridge    = 1u << 11,
+    FuncFlagCoroAux       = 1u << 12,
+    FuncFlagInitLike      = 1u << 13,
+};
+
 struct WireFunc {
     std::string name;
     uint32_t line = 0;
+    uint32_t decl_flags = 0;
     std::vector<WireValue> values;
     std::vector<uint32_t> args;
     std::vector<WireBlock> blocks;
@@ -479,15 +516,43 @@ struct RTypeMethodsReg {
     int64_t numMethods = 0;
 };
 
+struct RttiBuilder;
+
 struct UnitLowering {
     llvm::LLVMContext& ctx;
     llvm::Module& mod;
     uint32_t ptr_size = 8;
     uint32_t word_size = 8;
+    uint32_t caps = 0;
     bool is_wasm = false;
     bool is_embedded = false;
     uint8_t goroot_minor = 27;
+    std::unique_ptr<RttiBuilder> rtti;
     std::vector<WireType> types;
+
+    UnitLowering(llvm::LLVMContext& c, llvm::Module& m, uint32_t ps, uint32_t ws, uint32_t tc);
+    ~UnitLowering();
+
+    bool hasCap(uint32_t c) const { return (caps & c) != 0; }
+    bool isWasm() const { return hasCap(CapWasm); }
+    bool isEmbedded() const { return hasCap(CapEmbedded); }
+    bool isWindows() const { return hasCap(CapWindows); }
+    bool isDarwin() const { return hasCap(CapDarwin); }
+    bool isLinux() const { return hasCap(CapLinux); }
+    bool isMachO() const { return hasCap(CapMachO); }
+    bool isELF() const { return hasCap(CapELF); }
+    bool isAArch64() const { return hasCap(CapAArch64); }
+    bool isX86_64() const { return hasCap(CapX86_64); }
+    bool isX86_32() const { return hasCap(CapX86_32); }
+    bool useDwarfEH() const { return hasCap(CapDwarfEH); }
+    bool isSysVAmd64() const { return hasCap(CapSysVAmd64); }
+    bool usePreserveMostCC() const { return hasCap(CapPreserveMostCC); }
+    bool isNativeGoGC() const { return hasCap(CapNativeGoGC); }
+    const char* setjmpSym() const {
+        if (isWindows()) return "__llgo2_setjmp";
+        if (isWasm()) return "setjmp";
+        return "_setjmp";
+    }
     std::vector<llvm::Type*> llvm_types;
     std::unordered_map<std::string, llvm::Function*> funcs_by_sym;
     std::unordered_map<std::string, llvm::Function*> funcs_by_goname;
@@ -638,12 +703,10 @@ inline void count_sysv_amd64_ret_regs(const llvm::DataLayout& dl, llvm::Type* ty
     force_sret = true;
 }
 
-inline bool go_type_uses_sret(const llvm::Module& mod, llvm::Type* ty) {
+inline bool go_type_uses_sret_impl(const llvm::DataLayout& dl, bool isSysVAmd64, llvm::Type* ty) {
     if (ty == nullptr || !ty->isAggregateType() || !ty->isSized()) return false;
-    const llvm::DataLayout& dl = mod.getDataLayout();
     if (dl.getTypeAllocSize(ty) > kGoSRetThresholdBytes) return true;
-    llvm::Triple triple(mod.getTargetTriple());
-    if (triple.getArch() == llvm::Triple::x86_64 && !triple.isOSWindows()) {
+    if (isSysVAmd64) {
         uint32_t iregs = 0, fregs = 0;
         bool force_sret = false;
         count_sysv_amd64_ret_regs(dl, ty, iregs, fregs, force_sret);
@@ -652,14 +715,52 @@ inline bool go_type_uses_sret(const llvm::Module& mod, llvm::Type* ty) {
     return false;
 }
 
+inline bool go_type_uses_sret(const UnitLowering& ul, llvm::Type* ty) {
+    return go_type_uses_sret_impl(ul.mod.getDataLayout(), ul.isSysVAmd64(), ty);
+}
+
+inline bool go_type_uses_sret(const llvm::Module& mod, llvm::Type* ty) {
+    const llvm::Triple& triple = mod.getTargetTriple();
+    bool isSysVAmd64 = (triple.getArch() == llvm::Triple::x86_64 && !triple.isOSWindows());
+    return go_type_uses_sret_impl(mod.getDataLayout(), isSysVAmd64, ty);
+}
+
 inline bool go_type_uses_indirect_param(const llvm::Module& mod, llvm::Type* ty) {
     return ty != nullptr && ty->isAggregateType() && ty->isSized() &&
            mod.getDataLayout().getTypeAllocSize(ty) > kGoIndirectParamThresholdBytes;
 }
 
+inline uint64_t fnv1a64(llvm::StringRef s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+inline bool is_native_64bit_opt_target(const llvm::Triple& triple) {
+    return !triple.isWasm() &&
+           triple.getArch() != llvm::Triple::avr &&
+           triple.getArch() != llvm::Triple::xtensa &&
+           !triple.isThumb() &&
+           triple.isArch64Bit();
+}
+
+inline const char* default_cpu_for_triple(const llvm::Triple& triple) {
+    return (triple.isOSDarwin() && triple.isAArch64()) ? "apple-m1" : "generic";
+}
+
 llvm::Type* cabi_coerce_type(llvm::LLVMContext& ctx, const std::vector<uint8_t>& regs);
+std::string split_qual_name(const std::string& raw, std::string& pkgOut);
 std::string bare_field_name(const std::string& raw);
 bool is_blank_field_name(const std::string& raw);
+std::string strip_local_tags(const std::string& s);
+std::string short_pkg_display_name(const std::string& full);
+const char* primitive_type_name(uint8_t hirKind);
+std::string type_display_name(const UnitLowering& ul, uint32_t tid, int depth = 0,
+                              int maxDepth = 256, const char* fallback = "");
+bool is_named_type(const UnitLowering& ul, uint32_t tid);
 bool str_ends_with(const std::string& s, const char* suf);
 
 struct FuncEmitCtx {
@@ -721,6 +822,9 @@ void emit_convert_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm:
 bool emit_intrinsic_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty, char** err_out);
 bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty, char** err_out);
 void emit_ensure_py_init(FuncEmitCtx& fctx);
+llvm::Value* emit_py_lazy_lookup(FuncEmitCtx& fctx, const std::string& sym, bool returnVarGV);
+void emit_trap_if(FuncEmitCtx& fctx, llvm::Value* cond, const char* trapSym,
+                  llvm::ArrayRef<llvm::Value*> args, const char* bbPrefix);
 bool is_direct_iface_type(const UnitLowering& ul, uint32_t tid, int depth = 0);
 llvm::Value* marshal_go_call_arg(FuncEmitCtx& fctx, uint32_t aid, llvm::Type* expectedParamTy, llvm::Type* indirectOrigTy = nullptr);
 bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty);

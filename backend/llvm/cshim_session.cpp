@@ -142,10 +142,7 @@ void run_cold_branch_hinting(llvm::Module& mod) {
 }
 
 void run_post_inline_heap_to_stack(llvm::Module& mod) {
-    llvm::Triple triple(mod.getTargetTriple());
-    if (triple.isWasm() || triple.getArch() == llvm::Triple::avr ||
-        triple.getArch() == llvm::Triple::xtensa ||
-        triple.isThumb() || !triple.isArch64Bit()) {
+    if (!is_native_64bit_opt_target(mod.getTargetTriple())) {
         return;
     }
 
@@ -493,10 +490,7 @@ void run_post_inline_heap_to_stack(llvm::Module& mod) {
 // Cloning the tiny latch block (<= 16 insns) into simple non-call switch arms removes
 // the extra unconditional branch AND exposes direct predecessors to the dispatch header!
 void run_interpreter_switch_threading(llvm::Module& mod) {
-    llvm::Triple triple(mod.getTargetTriple());
-    if (triple.isWasm() || triple.getArch() == llvm::Triple::avr ||
-        triple.getArch() == llvm::Triple::xtensa ||
-        triple.isThumb() || !triple.isArch64Bit()) {
+    if (!is_native_64bit_opt_target(mod.getTargetTriple())) {
         return;
     }
 
@@ -663,7 +657,7 @@ void run_interpreter_switch_threading(llvm::Module& mod) {
 // functions (up to 8 sites/fn) and reuses the TLS mcache pointer across consecutive
 // straight-line allocations with no intervening suspension calls (cutting _tlv_get_addr).
 void run_inline_tlab_alloc(llvm::Module& mod, bool aggressive) {
-    llvm::Triple triple(mod.getTargetTriple());
+    const llvm::Triple& triple = mod.getTargetTriple();
     if (triple.isWasm() || triple.isOSUnknown() || triple.isOSWindows() || !triple.isArch64Bit()) {
         return;
     }
@@ -1256,8 +1250,7 @@ llgo2_session* llgo2_session_create(const llgo2_session_opts* opts, char** err_o
         default: optLevel = llvm::CodeGenOptLevel::Default; break;
     }
 
-    std::string cpu = (opts->cpu && opts->cpu[0]) ? opts->cpu
-                      : ((triple.isOSDarwin() && triple.isAArch64()) ? "apple-m1" : "generic");
+    std::string cpu = (opts->cpu && opts->cpu[0]) ? opts->cpu : llgo2::default_cpu_for_triple(triple);
     std::string features = (opts->features && opts->features[0]) ? opts->features : "";
     if (triple.isWasm()) {
         topts.ExceptionModel = llvm::ExceptionHandling::Wasm;

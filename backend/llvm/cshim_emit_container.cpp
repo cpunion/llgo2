@@ -32,6 +32,82 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         }
     };
 
+    auto emitIndexBounds = [&](llvm::Value* idx, uint32_t idxId, llvm::Value* bound) {
+        const char* pbSym = ul.isUnsignedType(wf.values[idxId].type)
+            ? "__llgo2_panic_bounds_u" : "__llgo2_panic_bounds";
+        emit_trap_if(fctx, builder.CreateICmpUGE(idx, bound), pbSym, {idx, bound}, "idx");
+    };
+    auto allocTypedStackBuf = [&](uint32_t elemTid, bool elemHasPtr, int64_t elemSz,
+                                  uint64_t count, uint64_t totalBytes) -> llvm::AllocaInst* {
+        auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+        llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
+        llvm::Type* arrTy = llvm::ArrayType::get(llvm::Type::getInt8Ty(sess->ctx), totalBytes);
+        if (elemHasPtr) {
+            llvm::Type* ety = (elemTid > 0 && elemTid < ul.types.size()) ? ul.toLLVMType(elemTid) : nullptr;
+            if (ety && ety->isSized() && mod.getDataLayout().getTypeAllocSize(ety) == static_cast<uint64_t>(elemSz)) {
+                arrTy = llvm::ArrayType::get(ety, count);
+            } else {
+                arrTy = llvm::ArrayType::get(ptrTy, (totalBytes + ul.ptr_size - 1) / ul.ptr_size);
+            }
+        }
+        auto* buf = eb.CreateAlloca(arrTy);
+        buf->setAlignment(llvm::Align(8));
+        if (elemHasPtr) {
+            // Entry zero-init guarantees safe GC scanning before the slice creation point is reached.
+            eb.CreateMemSet(buf, llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0),
+                            llvm::ConstantInt::get(i64Ty, totalBytes), llvm::MaybeAlign(8));
+        }
+        return buf;
+    };
+    auto emitMapKeyCall = [&](uint32_t mapTid, llvm::Constant* mapRT, llvm::Value* mp,
+                              llvm::Value* kv, llvm::Type* elemFallbackTy,
+                              const char* baseSym, bool splitPtrFast) -> llvm::Value* {
+        auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+        auto* i32Ty = llvm::Type::getInt32Ty(sess->ctx);
+        uint32_t ktid = (mapTid < ul.types.size()) ? ul.types[mapTid].key : 0;
+        uint32_t etid = (mapTid < ul.types.size()) ? ul.types[mapTid].elem : 0;
+        uint8_t kKind = (ktid > 0 && ktid < ul.types.size()) ? ul.types[ktid].kind : 0;
+        llvm::Type* eLL = (etid > 0 && etid < ul.types.size()) ? ul.toLLVMType(etid) : elemFallbackTy;
+        uint64_t eSz = (eLL && eLL->isSized()) ? mod.getDataLayout().getTypeAllocSize(eLL) : 0;
+        uint64_t eAl = (eLL && eLL->isSized()) ? mod.getDataLayout().getABITypeAlign(eLL).value() : 1;
+        uint64_t kSz = kv->getType()->isSized() ? mod.getDataLayout().getTypeAllocSize(kv->getType()) : 0;
+        bool directElem = (eSz <= 128);
+        bool isPtrKey = (kKind == TypePointer || kKind == TypeUnsafePtr || kKind == TypeChan);
+        bool is64IntKey = (kKind == TypeInt64 || kKind == TypeUint64 || kKind == TypeInt ||
+                           kKind == TypeUint || kKind == TypeUintptr);
+        bool is32IntKey = (kKind == TypeInt32 || kKind == TypeUint32 ||
+                           (ul.word_size == 4 && (kKind == TypeInt || kKind == TypeUint || kKind == TypeUintptr)));
+
+        if (directElem && kKind == TypeString && eAl <= 2 * ul.ptr_size) {
+            return builder.CreateCall(ul.getOrDeclareRuntime(std::string(baseSym) + "_faststr"), {mapRT, mp, kv});
+        }
+        if (directElem && eAl <= 8 && ul.word_size == 8 && kSz == 8 && (is64IntKey || isPtrKey)) {
+            if (splitPtrFast && isPtrKey) {
+                return builder.CreateCall(ul.getOrDeclareRuntime(std::string(baseSym) + "_fast64ptr"), {
+                    mapRT, mp, ul.coerceValue(builder, kv, ptrTy, true),
+                });
+            }
+            return builder.CreateCall(ul.getOrDeclareRuntime(std::string(baseSym) + "_fast64"), {
+                mapRT, mp, ul.coerceValue(builder, kv, i64Ty, ul.isUnsignedType(ktid)),
+            });
+        }
+        if (directElem && kSz == 4 && (is32IntKey || (ul.word_size == 4 && isPtrKey))) {
+            if (splitPtrFast && isPtrKey) {
+                return builder.CreateCall(ul.getOrDeclareRuntime(std::string(baseSym) + "_fast32ptr"), {
+                    mapRT, mp, ul.coerceValue(builder, kv, ptrTy, true),
+                });
+            }
+            return builder.CreateCall(ul.getOrDeclareRuntime(std::string(baseSym) + "_fast32"), {
+                mapRT, mp, ul.coerceValue(builder, kv, i32Ty, ul.isUnsignedType(ktid)),
+            });
+        }
+        auto* ktmp = getScratchAlloca(kv->getType());
+        builder.CreateStore(kv, ktmp);
+        llvm::Value* res = builder.CreateCall(ul.getOrDeclareRuntime(baseSym), {mapRT, mp, ktmp});
+        clearScratch(ktmp, kv->getType());
+        return res;
+    };
+
     switch (wv.op) {
     case OpStringLen: {
         llvm::Value* sv = llvals[arg_of(wv, 0)];
@@ -81,16 +157,7 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
             llvm::Value* ptr = builder.CreateExtractValue(sv, {0});
             if (!skipBounds) {
                 llvm::Value* slen = ul.coerceValue(builder, builder.CreateExtractValue(sv, {1}), ul.wordIntTy(), false);
-                llvm::Value* oob = builder.CreateICmpUGE(idx, slen);
-                auto* trapBB = llvm::BasicBlock::Create(sess->ctx, "idx.oob", llfn);
-                auto* okBB = llvm::BasicBlock::Create(sess->ctx, "idx.ok", llfn);
-                builder.CreateCondBr(oob, trapBB, okBB);
-                builder.SetInsertPoint(trapBB);
-                const char* pbSym = ul.isUnsignedType(wf.values[idxId].type) ? "__llgo2_panic_bounds_u" : "__llgo2_panic_bounds";
-                builder.CreateCall(ul.getOrDeclareRuntime(pbSym), {idx, slen});
-                builder.CreateUnreachable();
-                builder.SetInsertPoint(okBB);
-                exitBBs[bi] = okBB;
+                emitIndexBounds(idx, idxId, slen);
             }
             llvm::Type* gepTy = (lty && !lty->isVoidTy()) ? lty : llvm::Type::getInt8Ty(sess->ctx);
             llvm::Value* gep = builder.CreateInBoundsGEP(gepTy, ptr, idx);
@@ -102,17 +169,7 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
                 arrLen = static_cast<uint64_t>(ul.types[svTid].length);
             }
             if (!skipBounds) {
-                llvm::Value* alen = llvm::ConstantInt::get(ul.wordIntTy(), arrLen);
-                llvm::Value* oob = builder.CreateICmpUGE(idx, alen);
-                auto* trapBB = llvm::BasicBlock::Create(sess->ctx, "idx.oob", llfn);
-                auto* okBB = llvm::BasicBlock::Create(sess->ctx, "idx.ok", llfn);
-                builder.CreateCondBr(oob, trapBB, okBB);
-                builder.SetInsertPoint(trapBB);
-                const char* pbSym = ul.isUnsignedType(wf.values[idxId].type) ? "__llgo2_panic_bounds_u" : "__llgo2_panic_bounds";
-                builder.CreateCall(ul.getOrDeclareRuntime(pbSym), {idx, alen});
-                builder.CreateUnreachable();
-                builder.SetInsertPoint(okBB);
-                exitBBs[bi] = okBB;
+                emitIndexBounds(idx, idxId, llvm::ConstantInt::get(ul.wordIntTy(), arrLen));
             }
             llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
             auto* tmp = eb.CreateAlloca(aty);
@@ -136,17 +193,7 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
                 arrLen = static_cast<uint64_t>(ul.types[wv.type].length);
             }
             if (!skipBounds) {
-                llvm::Value* alen = llvm::ConstantInt::get(ul.wordIntTy(), arrLen);
-                llvm::Value* oob = builder.CreateICmpUGE(idx, alen);
-                auto* trapBB = llvm::BasicBlock::Create(sess->ctx, "idx.oob", llfn);
-                auto* okBB = llvm::BasicBlock::Create(sess->ctx, "idx.ok", llfn);
-                builder.CreateCondBr(oob, trapBB, okBB);
-                builder.SetInsertPoint(trapBB);
-                const char* pbSym = ul.isUnsignedType(wf.values[idxId].type) ? "__llgo2_panic_bounds_u" : "__llgo2_panic_bounds";
-                builder.CreateCall(ul.getOrDeclareRuntime(pbSym), {idx, alen});
-                builder.CreateUnreachable();
-                builder.SetInsertPoint(okBB);
-                exitBBs[bi] = okBB;
+                emitIndexBounds(idx, idxId, llvm::ConstantInt::get(ul.wordIntTy(), arrLen));
             }
             llvals[vid] = builder.CreateInBoundsGEP(aty, base, {llvm::ConstantInt::get(ul.wordIntTy(), 0), idx});
         } else if (wv.aux_int == 2 && base) {
@@ -157,16 +204,7 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
             llvm::Value* ptr = builder.CreateExtractValue(base, {0});
             if (!skipBounds) {
                 llvm::Value* slen = ul.coerceValue(builder, builder.CreateExtractValue(base, {1}), ul.wordIntTy(), false);
-                llvm::Value* oob = builder.CreateICmpUGE(idx, slen);
-                auto* trapBB = llvm::BasicBlock::Create(sess->ctx, "idx.oob", llfn);
-                auto* okBB = llvm::BasicBlock::Create(sess->ctx, "idx.ok", llfn);
-                builder.CreateCondBr(oob, trapBB, okBB);
-                builder.SetInsertPoint(trapBB);
-                const char* pbSym = ul.isUnsignedType(wf.values[idxId].type) ? "__llgo2_panic_bounds_u" : "__llgo2_panic_bounds";
-                builder.CreateCall(ul.getOrDeclareRuntime(pbSym), {idx, slen});
-                builder.CreateUnreachable();
-                builder.SetInsertPoint(okBB);
-                exitBBs[bi] = okBB;
+                emitIndexBounds(idx, idxId, slen);
             }
             llvm::Type* gepTy = (lty && !lty->isVoidTy()) ? lty : llvm::Type::getInt8Ty(sess->ctx);
             llvals[vid] = builder.CreateInBoundsGEP(gepTy, ptr, idx);
@@ -245,36 +283,9 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
                     llvm::Value* badLen = builder.CreateOr(
                         builder.CreateICmpSLT(lenV, zero64),
                         builder.CreateICmpSGT(lenV, capV));
-                    auto* trapBB = llvm::BasicBlock::Create(sess->ctx, "smake.oob", llfn);
-                    auto* okBB = llvm::BasicBlock::Create(sess->ctx, "smake.ok", llfn);
-                    auto* br = builder.CreateCondBr(badLen, trapBB, okBB);
-                    llvm::MDBuilder mdb(sess->ctx);
-                    br->setMetadata(llvm::LLVMContext::MD_prof, mdb.createBranchWeights(1, 2000));
-                    builder.SetInsertPoint(trapBB);
-                    builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_makeslice"), {lenV, capV});
-                    builder.CreateUnreachable();
-                    builder.SetInsertPoint(okBB);
-                    exitBBs[bi] = okBB;
+                    emit_trap_if(fctx, badLen, "__llgo2_panic_makeslice", {lenV, capV}, "smake");
                     uint64_t totalBytes = static_cast<uint64_t>(cval * elemSz);
-                    llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
-                    llvm::Type* arrTy = llvm::ArrayType::get(llvm::Type::getInt8Ty(sess->ctx), totalBytes);
-                    if (slElemHasPtr) {
-                        llvm::Type* ety = ul.toLLVMType(slElemTid);
-                        if (ety && ety->isSized() &&
-                            mod.getDataLayout().getTypeAllocSize(ety) == static_cast<uint64_t>(elemSz)) {
-                            arrTy = llvm::ArrayType::get(ety, static_cast<uint64_t>(cval));
-                        } else {
-                            // Fallback: word-level pointer array so 2B precise GC always sees pointer words.
-                            arrTy = llvm::ArrayType::get(ptrTy, (totalBytes + ul.ptr_size - 1) / ul.ptr_size);
-                        }
-                    }
-                    auto* buf = eb.CreateAlloca(arrTy);
-                    buf->setAlignment(llvm::Align(8));
-                    if (slElemHasPtr) {
-                        // Entry zero-init guarantees safe GC scanning before smake.ok is reached.
-                        eb.CreateMemSet(buf, llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0),
-                                        llvm::ConstantInt::get(i64Ty, totalBytes), llvm::MaybeAlign(8));
-                    }
+                    auto* buf = allocTypedStackBuf(slElemTid, slElemHasPtr, elemSz, static_cast<uint64_t>(cval), totalBytes);
                     builder.CreateMemSet(buf, llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0),
                                          llvm::ConstantInt::get(i64Ty, totalBytes), llvm::MaybeAlign(8));
                     llvm::Value* sv = llvm::UndefValue::get(ul.sliceStructTy());
@@ -329,23 +340,7 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
             // Non-escaping append from nil: use a 32-byte entry stack buffer when
             // oldCap == 0 && newLen * elemSz <= 32, preserving 8/16/32-byte cap classes.
             int64_t maxStackElems = 32 / rawGrowEsz;
-            llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
-            llvm::Type* sbufTy = llvm::ArrayType::get(llvm::Type::getInt8Ty(sess->ctx), 32);
-            if (growElemHasPtr) {
-                llvm::Type* ety = (growElemTid > 0 && growElemTid < ul.types.size()) ? ul.toLLVMType(growElemTid) : nullptr;
-                if (ety && ety->isSized() &&
-                    mod.getDataLayout().getTypeAllocSize(ety) == static_cast<uint64_t>(rawGrowEsz)) {
-                    sbufTy = llvm::ArrayType::get(ety, static_cast<uint64_t>(maxStackElems));
-                } else {
-                    sbufTy = llvm::ArrayType::get(ptrTy, 32 / ul.ptr_size);
-                }
-            }
-            auto* sbuf = eb.CreateAlloca(sbufTy);
-            sbuf->setAlignment(llvm::Align(8));
-            if (growElemHasPtr) {
-                eb.CreateMemSet(sbuf, llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0),
-                                llvm::ConstantInt::get(i64Ty, 32), llvm::MaybeAlign(8));
-            }
+            auto* sbuf = allocTypedStackBuf(growElemTid, growElemHasPtr, rawGrowEsz, static_cast<uint64_t>(maxStackElems), 32);
             llvm::Value* isEmptyCap = builder.CreateICmpEQ(oldCap, llvm::ConstantInt::get(i64Ty, 0));
             llvm::Value* fitsStack = builder.CreateICmpULE(newLen, llvm::ConstantInt::get(i64Ty, maxStackElems));
             llvm::Value* useStk = builder.CreateAnd(isEmptyCap, fitsStack);
@@ -443,26 +438,18 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
                 auto* badLo = builder.CreateICmpUGT(lo, hi);
                 bad = builder.CreateOr(badHi, badLo);
             }
-            auto* trapBB = llvm::BasicBlock::Create(sess->ctx, "sub.oob", llfn);
-            auto* okBB = llvm::BasicBlock::Create(sess->ctx, "sub.ok", llfn);
-            auto* br = builder.CreateCondBr(bad, trapBB, okBB);
-            llvm::MDBuilder mdb(sess->ctx);
-            br->setMetadata(llvm::LLVMContext::MD_prof, mdb.createBranchWeights(1, 2000));
-            builder.SetInsertPoint(trapBB);
             auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
             int64_t flags = (isLenLimit ? 1 : 0) | (maxCap ? 2 : 0) |
                             (loUnsigned ? 4 : 0) | (hiUnsigned ? 8 : 0) | (maxUnsigned ? 16 : 0);
             llvm::Value* maxArg = maxCap ? ul.coerceValue(builder, maxCap, i64Ty, maxUnsigned)
                                          : llvm::ConstantInt::get(i64Ty, 0);
-            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_slice_bounds"),
-                               {ul.coerceValue(builder, lo, i64Ty, loUnsigned),
-                                ul.coerceValue(builder, hi, i64Ty, hiUnsigned),
-                                maxArg,
-                                ul.coerceValue(builder, limit, i64Ty, false),
-                                llvm::ConstantInt::get(i64Ty, flags)});
-            builder.CreateUnreachable();
-            builder.SetInsertPoint(okBB);
-            exitBBs[bi] = okBB;
+            emit_trap_if(fctx, bad, "__llgo2_panic_slice_bounds", {
+                ul.coerceValue(builder, lo, i64Ty, loUnsigned),
+                ul.coerceValue(builder, hi, i64Ty, hiUnsigned),
+                maxArg,
+                ul.coerceValue(builder, limit, i64Ty, false),
+                llvm::ConstantInt::get(i64Ty, flags),
+            }, "sub");
         };
         if (base->getType()->isPointerTy()) {
             // Slicing a fixed-size array or *[N]T: base is ptr, aux_int is array len.
@@ -504,24 +491,15 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
                 arg_of(wf.values[hiId], 0) == baseId;
             if ((wv.flags & FlagInBounds) == 0) {
                 if (hiIsOwnLen) {
-                    auto* bad = builder.CreateICmpUGT(lo, hi);
-                    auto* trapBB = llvm::BasicBlock::Create(sess->ctx, "sub.oob", llfn);
-                    auto* okBB = llvm::BasicBlock::Create(sess->ctx, "sub.ok", llfn);
-                    auto* br = builder.CreateCondBr(bad, trapBB, okBB);
-                    llvm::MDBuilder mdb(sess->ctx);
-                    br->setMetadata(llvm::LLVMContext::MD_prof, mdb.createBranchWeights(1, 2000));
-                    builder.SetInsertPoint(trapBB);
                     auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
                     int64_t flags = (loUnsigned ? 4 : 0);
-                    builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_slice_bounds"),
-                                       {ul.coerceValue(builder, lo, i64Ty, loUnsigned),
-                                        ul.coerceValue(builder, hi, i64Ty, false),
-                                        llvm::ConstantInt::get(i64Ty, 0),
-                                        ul.coerceValue(builder, baseCap, i64Ty, false),
-                                        llvm::ConstantInt::get(i64Ty, flags)});
-                    builder.CreateUnreachable();
-                    builder.SetInsertPoint(okBB);
-                    exitBBs[bi] = okBB;
+                    emit_trap_if(fctx, builder.CreateICmpUGT(lo, hi), "__llgo2_panic_slice_bounds", {
+                        ul.coerceValue(builder, lo, i64Ty, loUnsigned),
+                        ul.coerceValue(builder, hi, i64Ty, false),
+                        llvm::ConstantInt::get(i64Ty, 0),
+                        ul.coerceValue(builder, baseCap, i64Ty, false),
+                        llvm::ConstantInt::get(i64Ty, flags),
+                    }, "sub");
                 } else {
                     // Go slice invariant: 0 <= len(s) <= cap(s). Exposing this lets LLVM
                     // prove hi <= cap(s) automatically whenever hi <= len(s) was already checked.
@@ -561,59 +539,16 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         break;
     }
     case OpMapSet: {
-        auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
-        auto* i32Ty = llvm::Type::getInt32Ty(sess->ctx);
         uint32_t mid = arg_of(wv, 0);
-        uint32_t kid = arg_of(wv, 1);
-        uint32_t vidArg = arg_of(wv, 2);
         uint32_t mapTid = wf.values[mid].type;
         llvm::Value* mp = llvals[mid];
-        llvm::Value* kv = llvals[kid];
-        llvm::Value* vv = llvals[vidArg];
+        llvm::Value* kv = llvals[arg_of(wv, 1)];
+        llvm::Value* vv = llvals[arg_of(wv, 2)];
         llvm::Constant* mapRT = emit_or_get_rtype(sess, mod, ul, mapTid);
-
-        uint32_t ktid = (mapTid < ul.types.size()) ? ul.types[mapTid].key : 0;
+        llvm::Value* slotPtr = emitMapKeyCall(mapTid, mapRT, mp, kv, vv->getType(), "runtime.mapassign", true);
         uint32_t etid = (mapTid < ul.types.size()) ? ul.types[mapTid].elem : 0;
-        uint8_t kKind = (ktid > 0 && ktid < ul.types.size()) ? ul.types[ktid].kind : 0;
-        llvm::Type* eLL = (etid > 0 && etid < ul.types.size()) ? ul.toLLVMType(etid) : vv->getType();
-        uint64_t eSz = (eLL && eLL->isSized()) ? mod.getDataLayout().getTypeAllocSize(eLL) : 0;
-        uint64_t eAl = (eLL && eLL->isSized()) ? mod.getDataLayout().getABITypeAlign(eLL).value() : 1;
-        uint64_t kSz = kv->getType()->isSized() ? mod.getDataLayout().getTypeAllocSize(kv->getType()) : 0;
-        bool directElem = (eSz <= 128);
-
-        llvm::Value* slotPtr = nullptr;
-        if (directElem && kKind == TypeString && eAl <= 2 * ul.ptr_size) {
-            slotPtr = builder.CreateCall(ul.getOrDeclareRuntime("runtime.mapassign_faststr"), {mapRT, mp, kv});
-        } else if (directElem && eAl <= 8 && ul.word_size == 8 && kSz == 8 &&
-                   (kKind == TypeInt64 || kKind == TypeUint64 || kKind == TypeInt ||
-                    kKind == TypeUint || kKind == TypeUintptr)) {
-            slotPtr = builder.CreateCall(ul.getOrDeclareRuntime("runtime.mapassign_fast64"), {
-                mapRT, mp, ul.coerceValue(builder, kv, i64Ty, ul.isUnsignedType(ktid)),
-            });
-        } else if (directElem && eAl <= 8 && ul.word_size == 8 && kSz == 8 &&
-                   (kKind == TypePointer || kKind == TypeUnsafePtr || kKind == TypeChan)) {
-            slotPtr = builder.CreateCall(ul.getOrDeclareRuntime("runtime.mapassign_fast64ptr"), {
-                mapRT, mp, ul.coerceValue(builder, kv, ptrTy, true),
-            });
-        } else if (directElem && kSz == 4 &&
-                   (kKind == TypeInt32 || kKind == TypeUint32 ||
-                    (ul.word_size == 4 && (kKind == TypeInt || kKind == TypeUint || kKind == TypeUintptr)))) {
-            slotPtr = builder.CreateCall(ul.getOrDeclareRuntime("runtime.mapassign_fast32"), {
-                mapRT, mp, ul.coerceValue(builder, kv, i32Ty, ul.isUnsignedType(ktid)),
-            });
-        } else if (directElem && ul.word_size == 4 && kSz == 4 &&
-                   (kKind == TypePointer || kKind == TypeUnsafePtr || kKind == TypeChan)) {
-            slotPtr = builder.CreateCall(ul.getOrDeclareRuntime("runtime.mapassign_fast32ptr"), {
-                mapRT, mp, ul.coerceValue(builder, kv, ptrTy, true),
-            });
-        } else {
-            auto* ktmp = getScratchAlloca(kv->getType());
-            builder.CreateStore(kv, ktmp);
-            slotPtr = builder.CreateCall(ul.getOrDeclareRuntime("runtime.mapassign"), {mapRT, mp, ktmp});
-            clearScratch(ktmp, kv->getType());
-        }
         bool mapValHasPtr = (etid > 0 && etid < ul.types.size() && ul.types[etid].ptr_data > 0);
-        if (mapValHasPtr && !ul.is_wasm && !ul.is_embedded) {
+        if (mapValHasPtr && ul.isNativeGoGC()) {
             emit_wb_store(fctx, slotPtr, vv, false);
         } else {
             builder.CreateStore(vv, slotPtr);
@@ -621,13 +556,10 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         break;
     }
     case OpMapGet: {
-        auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
-        auto* i32Ty = llvm::Type::getInt32Ty(sess->ctx);
         uint32_t mid = arg_of(wv, 0);
-        uint32_t kid = arg_of(wv, 1);
         uint32_t mapTid = wf.values[mid].type;
         llvm::Value* mp = llvals[mid];
-        llvm::Value* kv = llvals[kid];
+        llvm::Value* kv = llvals[arg_of(wv, 1)];
         llvm::Constant* mapRT = emit_or_get_rtype(sess, mod, ul, mapTid);
 
         llvm::Type* valTy = lty;
@@ -635,65 +567,14 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         if (commaOk && lty->isStructTy() && lty->getStructNumElements() >= 2) {
             valTy = lty->getStructElementType(0);
         }
-        uint32_t ktid = (mapTid < ul.types.size()) ? ul.types[mapTid].key : 0;
-        uint32_t etid = (mapTid < ul.types.size()) ? ul.types[mapTid].elem : 0;
-        uint8_t kKind = (ktid > 0 && ktid < ul.types.size()) ? ul.types[ktid].kind : 0;
-        llvm::Type* eLL = (etid > 0 && etid < ul.types.size()) ? ul.toLLVMType(etid) : valTy;
-        uint64_t eSz = (eLL && eLL->isSized()) ? mod.getDataLayout().getTypeAllocSize(eLL) : 0;
-        uint64_t eAl = (eLL && eLL->isSized()) ? mod.getDataLayout().getABITypeAlign(eLL).value() : 1;
-        uint64_t kSz = kv->getType()->isSized() ? mod.getDataLayout().getTypeAllocSize(kv->getType()) : 0;
         uint64_t vSz = valTy->isSized() ? mod.getDataLayout().getTypeAllocSize(valTy) : 0;
-        bool directElem = (eSz <= 128);
-        bool useFastStr = directElem && kKind == TypeString && eAl <= 2 * ul.ptr_size;
-        bool useFast64 = directElem && eAl <= 8 && ul.word_size == 8 && kSz == 8 &&
-                         (kKind == TypeInt64 || kKind == TypeUint64 || kKind == TypeInt ||
-                          kKind == TypeUint || kKind == TypeUintptr ||
-                          kKind == TypePointer || kKind == TypeUnsafePtr || kKind == TypeChan);
-        bool useFast32 = directElem && kSz == 4 &&
-                         (kKind == TypeInt32 || kKind == TypeUint32 ||
-                          (ul.word_size == 4 && (kKind == TypeInt || kKind == TypeUint || kKind == TypeUintptr ||
-                                                  kKind == TypePointer || kKind == TypeUnsafePtr || kKind == TypeChan)));
-
         // When !commaOk and sizeof(V) <= abi.ZeroValSize (1024), mapaccess1*
-        // always returns a valid pointer (either the entry or &runtime.zeroVal[0]),
-        // allowing a single branchless load!
+        // always returns a valid pointer (either the entry or &runtime.zeroVal[0]).
         if (!commaOk && vSz <= 1024) {
-            llvm::Value* elemPtr = nullptr;
-            if (useFastStr) {
-                elemPtr = builder.CreateCall(ul.getOrDeclareRuntime("runtime.mapaccess1_faststr"), {mapRT, mp, kv});
-            } else if (useFast64) {
-                elemPtr = builder.CreateCall(ul.getOrDeclareRuntime("runtime.mapaccess1_fast64"), {
-                    mapRT, mp, ul.coerceValue(builder, kv, i64Ty, ul.isUnsignedType(ktid)),
-                });
-            } else if (useFast32) {
-                elemPtr = builder.CreateCall(ul.getOrDeclareRuntime("runtime.mapaccess1_fast32"), {
-                    mapRT, mp, ul.coerceValue(builder, kv, i32Ty, ul.isUnsignedType(ktid)),
-                });
-            } else {
-                auto* ktmp = getScratchAlloca(kv->getType());
-                builder.CreateStore(kv, ktmp);
-                elemPtr = builder.CreateCall(ul.getOrDeclareRuntime("runtime.mapaccess1"), {mapRT, mp, ktmp});
-                clearScratch(ktmp, kv->getType());
-            }
+            llvm::Value* elemPtr = emitMapKeyCall(mapTid, mapRT, mp, kv, valTy, "runtime.mapaccess1", false);
             llvals[vid] = builder.CreateLoad(valTy, elemPtr);
         } else {
-            llvm::Value* resPair = nullptr;
-            if (useFastStr) {
-                resPair = builder.CreateCall(ul.getOrDeclareRuntime("runtime.mapaccess2_faststr"), {mapRT, mp, kv});
-            } else if (useFast64) {
-                resPair = builder.CreateCall(ul.getOrDeclareRuntime("runtime.mapaccess2_fast64"), {
-                    mapRT, mp, ul.coerceValue(builder, kv, i64Ty, ul.isUnsignedType(ktid)),
-                });
-            } else if (useFast32) {
-                resPair = builder.CreateCall(ul.getOrDeclareRuntime("runtime.mapaccess2_fast32"), {
-                    mapRT, mp, ul.coerceValue(builder, kv, i32Ty, ul.isUnsignedType(ktid)),
-                });
-            } else {
-                auto* ktmp = getScratchAlloca(kv->getType());
-                builder.CreateStore(kv, ktmp);
-                resPair = builder.CreateCall(ul.getOrDeclareRuntime("runtime.mapaccess2"), {mapRT, mp, ktmp});
-                clearScratch(ktmp, kv->getType());
-            }
+            llvm::Value* resPair = emitMapKeyCall(mapTid, mapRT, mp, kv, valTy, "runtime.mapaccess2", false);
             llvm::Value* slotPtr = builder.CreateExtractValue(resPair, {0});
             llvm::Value* found = builder.CreateExtractValue(resPair, {1});
             auto* hitBB = llvm::BasicBlock::Create(sess->ctx, "map.hit", llfn);
@@ -723,46 +604,10 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         break;
     }
     case OpMapDelete: {
-        auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
-        auto* i32Ty = llvm::Type::getInt32Ty(sess->ctx);
         uint32_t mid = arg_of(wv, 0);
-        uint32_t kid = arg_of(wv, 1);
         uint32_t mapTid = wf.values[mid].type;
-        llvm::Value* mp = llvals[mid];
-        llvm::Value* kv = llvals[kid];
         llvm::Constant* mapRT = emit_or_get_rtype(sess, mod, ul, mapTid);
-
-        uint32_t ktid = (mapTid < ul.types.size()) ? ul.types[mapTid].key : 0;
-        uint32_t etid = (mapTid < ul.types.size()) ? ul.types[mapTid].elem : 0;
-        uint8_t kKind = (ktid > 0 && ktid < ul.types.size()) ? ul.types[ktid].kind : 0;
-        llvm::Type* eLL = (etid > 0 && etid < ul.types.size()) ? ul.toLLVMType(etid) : nullptr;
-        uint64_t eSz = (eLL && eLL->isSized()) ? mod.getDataLayout().getTypeAllocSize(eLL) : 0;
-        uint64_t eAl = (eLL && eLL->isSized()) ? mod.getDataLayout().getABITypeAlign(eLL).value() : 1;
-        uint64_t kSz = kv->getType()->isSized() ? mod.getDataLayout().getTypeAllocSize(kv->getType()) : 0;
-        bool directElem = (eSz <= 128);
-
-        if (directElem && kKind == TypeString && eAl <= 2 * ul.ptr_size) {
-            builder.CreateCall(ul.getOrDeclareRuntime("runtime.mapdelete_faststr"), {mapRT, mp, kv});
-        } else if (directElem && eAl <= 8 && ul.word_size == 8 && kSz == 8 &&
-                   (kKind == TypeInt64 || kKind == TypeUint64 || kKind == TypeInt ||
-                    kKind == TypeUint || kKind == TypeUintptr ||
-                    kKind == TypePointer || kKind == TypeUnsafePtr || kKind == TypeChan)) {
-            builder.CreateCall(ul.getOrDeclareRuntime("runtime.mapdelete_fast64"), {
-                mapRT, mp, ul.coerceValue(builder, kv, i64Ty, ul.isUnsignedType(ktid)),
-            });
-        } else if (directElem && kSz == 4 &&
-                   (kKind == TypeInt32 || kKind == TypeUint32 ||
-                    (ul.word_size == 4 && (kKind == TypeInt || kKind == TypeUint || kKind == TypeUintptr ||
-                                            kKind == TypePointer || kKind == TypeUnsafePtr || kKind == TypeChan)))) {
-            builder.CreateCall(ul.getOrDeclareRuntime("runtime.mapdelete_fast32"), {
-                mapRT, mp, ul.coerceValue(builder, kv, i32Ty, ul.isUnsignedType(ktid)),
-            });
-        } else {
-            auto* ktmp = getScratchAlloca(kv->getType());
-            builder.CreateStore(kv, ktmp);
-            builder.CreateCall(ul.getOrDeclareRuntime("runtime.mapdelete"), {mapRT, mp, ktmp});
-            clearScratch(ktmp, kv->getType());
-        }
+        emitMapKeyCall(mapTid, mapRT, llvals[mid], llvals[arg_of(wv, 1)], nullptr, "runtime.mapdelete", false);
         break;
     }
     case OpMapLen: {
@@ -827,47 +672,49 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         clearScratch(tmp, varg ? varg->getType() : nullptr);
         break;
     }
-    case OpChanRecv: {
-        // Native stackful blocking channel recv (`<-ch` or `v, ok := <-ch`): zero heap alloc!
+    case OpChanRecv:
+    case OpChanTryRecv: {
         llvm::Value* ch = llvals[arg_of(wv, 0)];
-        if (wv.aux_sym == "ok") {
-            auto* st = llvm::cast<llvm::StructType>(lty);
-            llvm::Type* elemTy = st->getElementType(0);
-            llvm::Value* valPtr = llvm::ConstantPointerNull::get(ptrTy);
-            llvm::AllocaInst* valTmp = nullptr;
-            if (!elemTy->isVoidTy() && elemTy->isSized() && mod.getDataLayout().getTypeAllocSize(elemTy) > 0) {
-                valTmp = getScratchAlloca(elemTy, 0);
-                builder.CreateStore(llvm::Constant::getNullValue(elemTy), valTmp);
-                valPtr = valTmp;
-            }
-            auto* okTmp = getScratchAlloca(llvm::Type::getInt8Ty(sess->ctx), 1);
-            builder.CreateStore(llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0), okTmp);
-            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_chan_recv_blocking"), {ch, valPtr, okTmp});
-            llvm::Value* vLd = valTmp ? static_cast<llvm::Value*>(builder.CreateLoad(elemTy, valTmp))
-                                      : llvm::Constant::getNullValue(elemTy);
-            clearScratch(valTmp, elemTy);
-            llvm::Value* okByte = builder.CreateLoad(llvm::Type::getInt8Ty(sess->ctx), okTmp);
-            llvm::Value* okBool = builder.CreateICmpNE(okByte, llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0));
+        if (wv.op == OpChanTryRecv && (wv.flags & FlagNonBlocking) == 0) {
+            llvals[vid] = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_chan_try_recv"),
+                                             {ch, llvals[arg_of(wv, 1)], llvals[arg_of(wv, 2)]});
+            break;
+        }
+        bool isTryNB = (wv.op == OpChanTryRecv);
+        bool wantOk = isTryNB || (wv.aux_sym == "ok");
+        llvm::StructType* st = wantOk ? llvm::cast<llvm::StructType>(lty) : nullptr;
+        llvm::Type* elemTy = st ? st->getElementType(0) : lty;
+        llvm::Value* valPtr = llvm::ConstantPointerNull::get(ptrTy);
+        llvm::AllocaInst* valTmp = nullptr;
+        if (elemTy && !elemTy->isVoidTy() && elemTy->isSized() &&
+            (isTryNB || mod.getDataLayout().getTypeAllocSize(elemTy) > 0)) {
+            valTmp = getScratchAlloca(elemTy, 0);
+            builder.CreateStore(llvm::Constant::getNullValue(elemTy), valTmp);
+            valPtr = valTmp;
+        }
+        auto* i8TyC = llvm::Type::getInt8Ty(sess->ctx);
+        llvm::AllocaInst* okTmp = nullptr;
+        llvm::Value* okPtr = llvm::ConstantPointerNull::get(ptrTy);
+        if (wantOk) {
+            okTmp = getScratchAlloca(i8TyC, 1);
+            builder.CreateStore(llvm::ConstantInt::get(i8TyC, 0), okTmp);
+            okPtr = okTmp;
+        }
+        llvm::Value* ready = builder.CreateCall(
+            ul.getOrDeclareRuntime(isTryNB ? "__llgo2_chan_try_recv_nb" : "__llgo2_chan_recv_blocking"),
+            {ch, valPtr, okPtr});
+        llvm::Value* vLd = valTmp ? static_cast<llvm::Value*>(builder.CreateLoad(elemTy, valTmp))
+                                  : ((elemTy && !elemTy->isVoidTy()) ? llvm::Constant::getNullValue(elemTy) : nullptr);
+        clearScratch(valTmp, elemTy);
+        if (wantOk) {
+            llvm::Value* okBool = builder.CreateICmpNE(builder.CreateLoad(i8TyC, okTmp), llvm::ConstantInt::get(i8TyC, 0));
             llvm::Value* tup = llvm::UndefValue::get(st);
             tup = builder.CreateInsertValue(tup, vLd, {0});
             tup = builder.CreateInsertValue(tup, okBool, {1});
+            if (isTryNB) tup = builder.CreateInsertValue(tup, ready, {2});
             llvals[vid] = tup;
-        } else {
-            llvm::Value* valPtr = llvm::ConstantPointerNull::get(ptrTy);
-            llvm::AllocaInst* valTmp = nullptr;
-            if (lty && !lty->isVoidTy() && lty->isSized() && mod.getDataLayout().getTypeAllocSize(lty) > 0) {
-                valTmp = getScratchAlloca(lty, 0);
-                builder.CreateStore(llvm::Constant::getNullValue(lty), valTmp);
-                valPtr = valTmp;
-            }
-            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_chan_recv_blocking"),
-                               {ch, valPtr, llvm::ConstantPointerNull::get(ptrTy)});
-            if (valTmp) {
-                llvals[vid] = builder.CreateLoad(lty, valTmp);
-                clearScratch(valTmp, lty);
-            } else if (lty && !lty->isVoidTy()) {
-                llvals[vid] = llvm::Constant::getNullValue(lty);
-            }
+        } else if (vLd) {
+            llvals[vid] = vLd;
         }
         break;
     }
@@ -880,41 +727,12 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         llvm::Value* ch = llvals[arg_of(wv, 0)];
         llvm::Value* varg = llvals[arg_of(wv, 1)];
         if ((wv.flags & FlagNonBlocking) != 0) {
-            // Select non-blocking try-send: varg is value, materialize into temp alloca.
             auto* tmp = getScratchAlloca(varg->getType());
             builder.CreateStore(varg, tmp);
             llvals[vid] = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_chan_try_send_nb"), {ch, tmp});
             clearScratch(tmp, varg->getType());
         } else {
             llvals[vid] = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_chan_try_send"), {ch, varg});
-        }
-        break;
-    }
-    case OpChanTryRecv: {
-        llvm::Value* ch = llvals[arg_of(wv, 0)];
-        if ((wv.flags & FlagNonBlocking) != 0) {
-            // Select non-blocking try-recv returning TypeTuple{Elem, ok, ready}.
-            auto* st = llvm::cast<llvm::StructType>(lty);
-            llvm::Type* elemTy = st->getElementType(0);
-            llvm::Type* i1Ty = llvm::Type::getInt1Ty(sess->ctx);
-            auto* valTmp = getScratchAlloca(elemTy, 0);
-            auto* okTmp = getScratchAlloca(llvm::Type::getInt8Ty(sess->ctx), 1);
-            builder.CreateStore(llvm::Constant::getNullValue(elemTy), valTmp);
-            builder.CreateStore(llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0), okTmp);
-            llvm::Value* ready = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_chan_try_recv_nb"), {ch, valTmp, okTmp});
-            llvm::Value* vLd = builder.CreateLoad(elemTy, valTmp);
-            clearScratch(valTmp, elemTy);
-            llvm::Value* okByte = builder.CreateLoad(llvm::Type::getInt8Ty(sess->ctx), okTmp);
-            llvm::Value* okBool = builder.CreateICmpNE(okByte, llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0));
-            llvm::Value* tup = llvm::UndefValue::get(st);
-            tup = builder.CreateInsertValue(tup, vLd, {0});
-            tup = builder.CreateInsertValue(tup, okBool, {1});
-            tup = builder.CreateInsertValue(tup, ready, {2});
-            llvals[vid] = tup;
-        } else {
-            llvm::Value* outValPtr = llvals[arg_of(wv, 1)];
-            llvm::Value* outOkPtr = llvals[arg_of(wv, 2)];
-            llvals[vid] = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_chan_try_recv"), {ch, outValPtr, outOkPtr});
         }
         break;
     }
@@ -1061,34 +879,27 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
                 }
                 builder.CreateCondBr(builder.CreateICmpULE(nBytes, llvm::ConstantInt::get(i64Ty, 32)), le32BB, gt32BB);
 
+                auto emitZ16Band = [&](uint64_t halfPairs) {
+                    for (uint64_t k = 0; k < halfPairs; k++) {
+                        emitZ16(ptr, llvm::ConstantInt::get(i64Ty, k * 16));
+                    }
+                    for (uint64_t k = halfPairs; k > 0; k--) {
+                        emitZ16(ptr, builder.CreateSub(nBytes, llvm::ConstantInt::get(i64Ty, k * 16)));
+                    }
+                    builder.CreateBr(doneBB);
+                };
                 builder.SetInsertPoint(le32BB);
-                emitZ16(ptr, z64);
-                emitZ16(ptr, builder.CreateSub(nBytes, llvm::ConstantInt::get(i64Ty, 16)));
-                builder.CreateBr(doneBB);
+                emitZ16Band(1);
 
                 builder.SetInsertPoint(gt32BB);
                 builder.CreateCondBr(builder.CreateICmpULE(nBytes, llvm::ConstantInt::get(i64Ty, 64)), le64BB, gt64BB);
-
                 builder.SetInsertPoint(le64BB);
-                emitZ16(ptr, z64);
-                emitZ16(ptr, llvm::ConstantInt::get(i64Ty, 16));
-                emitZ16(ptr, builder.CreateSub(nBytes, llvm::ConstantInt::get(i64Ty, 32)));
-                emitZ16(ptr, builder.CreateSub(nBytes, llvm::ConstantInt::get(i64Ty, 16)));
-                builder.CreateBr(doneBB);
+                emitZ16Band(2);
 
                 builder.SetInsertPoint(gt64BB);
                 builder.CreateCondBr(builder.CreateICmpULE(nBytes, llvm::ConstantInt::get(i64Ty, 128)), le128BB, slowBB, hotSmall);
-
                 builder.SetInsertPoint(le128BB);
-                emitZ16(ptr, z64);
-                emitZ16(ptr, llvm::ConstantInt::get(i64Ty, 16));
-                emitZ16(ptr, llvm::ConstantInt::get(i64Ty, 32));
-                emitZ16(ptr, llvm::ConstantInt::get(i64Ty, 48));
-                emitZ16(ptr, builder.CreateSub(nBytes, llvm::ConstantInt::get(i64Ty, 64)));
-                emitZ16(ptr, builder.CreateSub(nBytes, llvm::ConstantInt::get(i64Ty, 48)));
-                emitZ16(ptr, builder.CreateSub(nBytes, llvm::ConstantInt::get(i64Ty, 32)));
-                emitZ16(ptr, builder.CreateSub(nBytes, llvm::ConstantInt::get(i64Ty, 16)));
-                builder.CreateBr(doneBB);
+                emitZ16Band(4);
 
                 builder.SetInsertPoint(slowBB);
                 builder.CreateMemSet(ptr, llvm::ConstantInt::get(i8Ty, 0), nBytes, llvm::MaybeAlign(elemAlign));

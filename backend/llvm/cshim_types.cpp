@@ -4,6 +4,195 @@
 
 namespace llgo2 {
 
+std::string split_qual_name(const std::string& raw, std::string& pkgOut) {
+    size_t sep = raw.find('\x1f');
+    if (sep != std::string::npos) {
+        pkgOut = raw.substr(0, sep);
+        return raw.substr(sep + 1);
+    }
+    pkgOut.clear();
+    return raw;
+}
+
+std::string bare_field_name(const std::string& raw) {
+    size_t sep = raw.find('\x1f');
+    return (sep != std::string::npos) ? raw.substr(sep + 1) : raw;
+}
+
+bool is_blank_field_name(const std::string& raw) {
+    if (raw == "_") return true;
+    size_t sep = raw.find('\x1f');
+    return sep != std::string::npos && raw.size() == sep + 2 && raw[sep + 1] == '_';
+}
+
+std::string strip_local_tags(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ) {
+        if (i + 1 < s.size() && s[i] == '#' && s[i + 1] == '$') {
+            i += 2;
+            while (i < s.size() && ((s[i] >= '0' && s[i] <= '9') || s[i] == '_')) i++;
+        } else {
+            out.push_back(s[i++]);
+        }
+    }
+    return out;
+}
+
+std::string short_pkg_display_name(const std::string& full) {
+    // Convert "pkg/path\x1fpkgName.Type[args]" -> "pkgName.Type[args]"
+    // or "net/textproto.Reader" -> "textproto.Reader" while preserving type args inside [...].
+    size_t prefixEnd = 0;
+    while (prefixEnd < full.size() && (full[prefixEnd] == '*' || full[prefixEnd] == '[' || full[prefixEnd] == ']')) {
+        prefixEnd++;
+    }
+    size_t headEnd = full.find('[', prefixEnd);
+    if (headEnd == std::string::npos) headEnd = full.size();
+    size_t sep = full.find('\x1f', prefixEnd);
+    if (sep != std::string::npos && sep < headEnd) {
+        return full.substr(0, prefixEnd) + full.substr(sep + 1);
+    }
+    if (headEnd == 0) return full;
+    size_t dot = full.rfind('.', headEnd - 1);
+    if (dot == std::string::npos || dot < prefixEnd) return full;
+    size_t slash = full.rfind('/', dot);
+    if (slash == std::string::npos || slash < prefixEnd) return full;
+    return full.substr(0, prefixEnd) + full.substr(slash + 1);
+}
+
+const char* primitive_type_name(uint8_t hirKind) {
+    switch (hirKind) {
+        case TypeBool:       return "bool";
+        case TypeInt:        return "int";
+        case TypeInt8:       return "int8";
+        case TypeInt16:      return "int16";
+        case TypeInt32:      return "int32";
+        case TypeInt64:      return "int64";
+        case TypeUint:       return "uint";
+        case TypeUint8:      return "uint8";
+        case TypeUint16:     return "uint16";
+        case TypeUint32:     return "uint32";
+        case TypeUint64:     return "uint64";
+        case TypeUintptr:    return "uintptr";
+        case TypeFloat32:    return "float32";
+        case TypeFloat64:    return "float64";
+        case TypeComplex64:  return "complex64";
+        case TypeComplex128: return "complex128";
+        case TypeString:     return "string";
+        case TypeUnsafePtr:  return "unsafe.Pointer";
+        default:             return nullptr;
+    }
+}
+
+bool is_named_type(const UnitLowering& ul, uint32_t tid) {
+    if (tid == 0 || tid >= ul.types.size()) return false;
+    const auto& t = ul.types[tid];
+    return (t.kind >= TypeBool && t.kind <= TypeUnsafePtr) ||
+           t.kind == TypeComplex64 || t.kind == TypeComplex128 ||
+           !t.name.empty();
+}
+
+std::string type_display_name(const UnitLowering& ul, uint32_t tid, int depth,
+                              int maxDepth, const char* fallback) {
+    if (tid == 0 || tid >= ul.types.size() || depth > maxDepth) return fallback;
+    const auto& td = ul.types[tid];
+    if (!td.name.empty()) return short_pkg_display_name(strip_local_tags(td.name));
+    if (const char* prim = primitive_type_name(td.kind)) return prim;
+    auto rec = [&](uint32_t sub) -> std::string {
+        return type_display_name(ul, sub, depth + 1, maxDepth, fallback);
+    };
+    switch (td.kind) {
+        case TypePointer: return "*" + rec(td.elem);
+        case TypeSlice:   return "[]" + rec(td.elem);
+        case TypeArray:   return "[" + std::to_string(td.length) + "]" + rec(td.elem);
+        case TypeMap:     return "map[" + rec(td.key) + "]" + rec(td.elem);
+        case TypeChan: {
+            int64_t dir = (td.length >= 1 && td.length <= 3) ? td.length : 3;
+            const char* pfx = (dir == 1) ? "<-chan " : (dir == 2) ? "chan<- " : "chan ";
+            return std::string(pfx) + rec(td.elem);
+        }
+        case TypeInterface: {
+            if (td.fields.empty()) return "interface {}";
+            std::string s = "interface { ";
+            for (size_t i = 0; i < td.fields.size(); i++) {
+                if (i > 0) s += "; ";
+                s += bare_field_name(td.fields[i].name);
+                if (td.fields[i].type > 0 && td.fields[i].type < ul.types.size()) {
+                    std::string sig = rec(td.fields[i].type);
+                    if (sig.rfind("func", 0) == 0) sig = sig.substr(4);
+                    s += sig;
+                }
+            }
+            return s + " }";
+        }
+        case TypeStruct: {
+            if (td.fields.empty()) return "struct {}";
+            std::string s = "struct { ";
+            for (size_t i = 0; i < td.fields.size(); i++) {
+                if (i > 0) s += "; ";
+                std::string bare = bare_field_name(td.fields[i].name);
+                if (!td.fields[i].embedded && !bare.empty()) {
+                    s += bare + " ";
+                }
+                s += rec(td.fields[i].type);
+                if (!td.fields[i].tag.empty()) {
+                    s += " `" + td.fields[i].tag + "`";
+                }
+            }
+            return s + " }";
+        }
+        case TypeSignature: {
+            size_t lastParam = td.fields.size();
+            for (size_t i = 0; i < td.fields.size(); i++) {
+                if (td.fields[i].offset == 0) lastParam = i;
+            }
+            std::string ps, rs;
+            size_t rc = 0;
+            for (size_t i = 0; i < td.fields.size(); i++) {
+                const auto& fd = td.fields[i];
+                std::string ft;
+                if (td.length != 0 && i == lastParam) {
+                    if (fd.type > 0 && fd.type < ul.types.size() && ul.types[fd.type].kind == TypeSlice) {
+                        ft = "..." + rec(ul.types[fd.type].elem);
+                    } else {
+                        ft = rec(fd.type);
+                        if (ft.rfind("[]", 0) == 0) ft = "..." + ft.substr(2);
+                    }
+                } else {
+                    ft = rec(fd.type);
+                }
+                if (fd.offset == 0) {
+                    if (!ps.empty()) ps += ", ";
+                    ps += ft;
+                } else {
+                    if (!rs.empty()) rs += ", ";
+                    rs += ft;
+                    rc++;
+                }
+            }
+            std::string s = "func(" + ps + ")";
+            if (rc == 1) s += " " + rs;
+            else if (rc > 1) s += " (" + rs + ")";
+            return s;
+        }
+        default: return fallback;
+    }
+}
+
+void emit_trap_if(FuncEmitCtx& fctx, llvm::Value* cond, const char* trapSym,
+                  llvm::ArrayRef<llvm::Value*> args, const char* bbPrefix) {
+    auto& ctx = fctx.sess->ctx;
+    auto* trapBB = llvm::BasicBlock::Create(ctx, std::string(bbPrefix) + ".oob", fctx.llfn);
+    auto* okBB = llvm::BasicBlock::Create(ctx, std::string(bbPrefix) + ".ok", fctx.llfn);
+    llvm::MDBuilder mdb(ctx);
+    fctx.builder.CreateCondBr(cond, trapBB, okBB, mdb.createBranchWeights(1, 2000));
+    fctx.builder.SetInsertPoint(trapBB);
+    fctx.builder.CreateCall(fctx.ul.getOrDeclareRuntime(trapSym), args);
+    fctx.builder.CreateUnreachable();
+    fctx.builder.SetInsertPoint(okBB);
+    fctx.exitBBs[fctx.bi] = okBB;
+}
+
 llvm::StructType* UnitLowering::complex64StructTy() {
     if (!go_complex64_ty) {
         auto* f32 = llvm::Type::getFloatTy(ctx);
@@ -176,7 +365,7 @@ llvm::FunctionType* UnitLowering::signatureToLLVMFuncType(
     } else if (results.size() > 1) {
         retTy = llvm::StructType::get(ctx, results);
     }
-    if (go_type_uses_sret(mod, retTy)) {
+    if (go_type_uses_sret(*this, retTy)) {
         if (outSRetTy) *outSRetTy = retTy;
         params.insert(params.begin(), llvm::PointerType::getUnqual(ctx));
         if (outIndirectParamTys) outIndirectParamTys->insert(outIndirectParamTys->begin(), nullptr);
@@ -276,331 +465,287 @@ llvm::Type* UnitLowering::toLLVMType(uint32_t tid) {
     return res;
 }
 
+namespace {
+
+enum RuntimeFnFlags : uint16_t {
+    RF_None         = 0,
+    RF_Cold         = 1u << 0,
+    RF_NoReturn     = 1u << 1,
+    RF_NoMerge      = 1u << 2,
+    RF_NoUnwind     = 1u << 3,
+    RF_WillReturn   = 1u << 4,
+    RF_ReturnsTwice = 1u << 5,
+    RF_MemNone      = 1u << 6,
+    RF_InaccMem     = 1u << 7,
+    RF_RetNonNull   = 1u << 8,
+    RF_RetNoAlias   = 1u << 9,
+    RF_PreserveAll  = 1u << 10,
+    RF_PreserveMost = 1u << 11,
+    RF_Panic        = RF_Cold | RF_NoReturn | RF_NoMerge,
+    RF_Alloc        = RF_RetNonNull | RF_RetNoAlias,
+};
+
+// Compact runtime function descriptor: sig = "<ret><params>[*]" where:
+//   v=void, b=i1, c=i8, i=i32, q=i64, d=f64, p=ptr, s=string, R={ptr,i1}, P={ptr,ptr}, *=vararg.
+struct RuntimeFnSpec {
+    const char* name;
+    const char* sig;
+    uint16_t flags;
+    uint8_t noCapMask;
+};
+
+constexpr RuntimeFnSpec kRuntimeFns[] = {
+    // Lifecycle, scheduler & preemption
+    {"__llgo2_rt_init",                    "v",        RF_None,                                        0},
+    {"__llgo2_rt_init_args",               "vip",      RF_None,                                        0},
+    {"__llgo2_rt_exit_main",               "v",        RF_None,                                        0},
+    {"__llgo2_exit_fast",                  "vi",       RF_None,                                        0},
+    {"__llgo2_enter_c",                    "v",        RF_None,                                        0},
+    {"__llgo2_exit_c",                     "v",        RF_None,                                        0},
+    {"__llgo2_exitsyscall_slow",           "vp",       RF_Cold | RF_NoUnwind,                          0},
+    {"__llgo2_yield",                      "v",        RF_Cold | RF_NoUnwind | RF_InaccMem,            0},
+    {"__llgo2_gc_safepoint",               "v",        RF_Cold | RF_NoUnwind | RF_InaccMem | RF_PreserveMost, 0},
+    {"__llgo2_gc_collect",                 "v",        RF_None,                                        0},
+    {"__llgo2_tls_ptr",                    "p",        RF_NoUnwind | RF_WillReturn | RF_MemNone | RF_RetNonNull | RF_PreserveAll, 0},
+    {"__llgo2_proc_pin",                   "q",        RF_NoUnwind | RF_WillReturn,                    0},
+    {"__llgo2_proc_unpin",                 "v",        RF_NoUnwind | RF_WillReturn,                    0},
+    {"__llgo2_run_init_susp",              "v",        RF_None,                                        0},
+    {"__llgo2_sched_run",                  "v",        RF_None,                                        0},
+    {"__llgo2_sched_begin_main",           "v",        RF_None,                                        0},
+    // Coroutines, sleep & netpoll
+    {"__llgo2_coro_get_susp",              "p",        RF_NoUnwind,                                    0},
+    {"__llgo2_coro_set_susp",              "vp",       RF_NoUnwind,                                    0},
+    {"__llgo2_coro_init_hdr",              "vpp",      RF_Cold | RF_NoUnwind,                          0},
+    {"__llgo2_coro_save_frame",            "vppqq",    RF_Cold | RF_NoUnwind,                          0},
+    {"__llgo2_coro_copy_payload",          "vppq",     RF_Cold | RF_NoUnwind,                          0},
+    {"__llgo2_coro_scrub",                 "vpq",      RF_Cold | RF_NoUnwind,                          0},
+    {"__llgo2_coro_set_susp_wb",           "vpq",      RF_Cold | RF_NoUnwind,                          0},
+    {"__llgo2_coro_resume_child",          "ipp",      RF_Cold,                                        0},
+    {"__llgo2_coro_requeue_self",          "v",        RF_None,                                        0},
+    {"__llgo2_coro_select_park",           "v",        RF_Cold,                                        0},
+    {"__llgo2_coro_select_park_blocking",  "v",        RF_Cold,                                        0},
+    {"__llgo2_coro_select_resume",         "ipppqq",   RF_Cold,                                        0},
+    {"__llgo2_coro_spawn",                 "vpp",      RF_None,                                        0},
+    {"__llgo2_coro_run_sync",              "vpp",      RF_None,                                        0},
+    {"__llgo2_g_spawn",                    "vpp",      RF_None,                                        0},
+    {"__llgo2_sleep_park_begin",           "p",        RF_NoUnwind,                                    0},
+    {"__llgo2_sleep_park_commit",          "vp",       RF_NoUnwind,                                    0},
+    {"__llgo2_sleep_wake_coro",            "vp",       RF_NoUnwind,                                    0},
+    {"__llgo2_netpoll_wake_deadline",      "vpi",      RF_NoUnwind,                                    0},
+    // Allocation, GC write barriers & root registration
+    {"__llgo2_alloc",                      "pq",       RF_NoUnwind | RF_Alloc,                         0},
+    {"__llgo2_alloc_gc",                   "pqqq",     RF_NoUnwind | RF_Alloc,                         0},
+    {"__llgo2_gc_wb_ptr",                  "vpp",      RF_Cold | RF_NoUnwind | RF_PreserveMost,        0x1},
+    {"__llgo2_gc_wb_range",                "vpq",      RF_Cold | RF_NoUnwind | RF_PreserveMost,        0x1},
+    {"__llgo2_gc_register_global",         "vpqq",     RF_None,                                        0},
+    {"__llgo2_gc_register_globals_ptr_batch",     "vpq", RF_None,                                      0},
+    {"__llgo2_gc_register_globals_batch",         "vpq", RF_None,                                      0},
+    {"__llgo2_gc_register_globals_ptr_batch_rel", "vpq", RF_None,                                      0},
+    {"__llgo2_gc_register_globals_batch_rel",     "vpq", RF_None,                                      0},
+    // RTTI & interface runtime
+    {"__llgo2_rtype_set_methods",          "vppq",     RF_None,                                        0},
+    {"__llgo2_rtype_set_methods_batch",    "vppq",     RF_None,                                        0},
+    {"__llgo2_rtype_set_methods_batch_rel","vppq",     RF_None,                                        0},
+    {"__llgo2_rtype_set_ptr",              "vpp",      RF_None,                                        0},
+    {"__llgo2_rtype_set_type_off",         "vpp",      RF_None,                                        0},
+    {"__llgo2_rtype_set_ptr_batch",        "vpq",      RF_None,                                        0},
+    {"__llgo2_rtype_set_type_off_batch",   "vpq",      RF_None,                                        0},
+    {"__llgo2_typelinks_add_batch",        "vpq",      RF_None,                                        0},
+    {"__llgo2_rtype_set_ptr_batch_rel",    "vpq",      RF_None,                                        0},
+    {"__llgo2_rtype_set_type_off_batch_rel","vpq",     RF_None,                                        0},
+    {"__llgo2_typelinks_add_batch_rel",    "vpq",      RF_None,                                        0},
+    {"__llgo2_rtype_eq",                   "bpp",      RF_None,                                        0x3},
+    {"__llgo2_type_equal",                 "bppp",     RF_None,                                        0x7},
+    {"__llgo2_iface_eq",                   "bppppqq",  RF_None,                                        0xF},
+    {"__llgo2_iface_assert",               "bppppqp",  RF_None,                                        0},
+    {"__llgo2_iface_assert_cached",        "bppppqpp", RF_None,                                        0},
+    // Channels & select
+    {"__llgo2_chan_make",                  "pqqq",     RF_None,                                        0},
+    {"__llgo2_chan_send_blocking",         "vpp",      RF_None,                                        0},
+    {"__llgo2_chan_recv_blocking",         "vppp",     RF_None,                                        0},
+    {"__llgo2_chan_try_send",              "bpp",      RF_None,                                        0},
+    {"__llgo2_chan_try_send_nb",           "bpp",      RF_None,                                        0},
+    {"__llgo2_chan_try_recv",              "bppp",     RF_None,                                        0},
+    {"__llgo2_chan_try_recv_nb",           "bppp",     RF_None,                                        0},
+    {"__llgo2_selectgo",                   "qpqb",     RF_None,                                        0},
+    {"__llgo2_chan_close",                 "vp",       RF_None,                                        0},
+    {"__llgo2_chan_len",                   "qp",       RF_None,                                        0},
+    {"__llgo2_chan_cap",                   "qp",       RF_None,                                        0},
+    // Strings, slices, memory & math
+    {"__llgo2_memclr",                     "vpq",      RF_None,                                        0x1},
+    {"__llgo2_memequal",                   "cppq",     RF_None,                                        0x3},
+    {"__llgo2_memmove",                    "vppq",     RF_None,                                        0x3},
+    {"__llgo2_str_concat",                 "spqpq",    RF_None,                                        0},
+    {"__llgo2_str_eq",                     "bpqpq",    RF_None,                                        0x5},
+    {"__llgo2_str_cmp",                    "qpqpq",    RF_None,                                        0x5},
+    {"__llgo2_utf8_next",                  "qpqqp",    RF_None,                                        0x9},
+    {"__llgo2_bytes_to_str",               "vppq",     RF_None,                                        0x3},
+    {"__llgo2_str_to_bytes",               "vppq",     RF_None,                                        0x3},
+    {"__llgo2_runes_to_str",               "vppq",     RF_None,                                        0x3},
+    {"__llgo2_str_to_runes",               "vppq",     RF_None,                                        0x3},
+    {"__llgo2_rune_to_str",                "vpq",      RF_None,                                        0x1},
+    {"__llgo2_slice_make",                 "vpqqq",    RF_None,                                        0},
+    {"__llgo2_slice_make_data",            "pqqq",     RF_Alloc,                                       0},
+    {"__llgo2_slice_grow",                 "vpqq",     RF_Cold,                                        0},
+    {"__llgo2_slice_append_slice",         "vppqq",    RF_None,                                        0},
+    {"__llgo2_copy",                       "qpqpqq",   RF_None,                                        0x5},
+    {"__llgo2_slice_clear",                "vpqq",     RF_None,                                        0x1},
+    {"__llgo2_complex128_div",             "vddddpp",  RF_None,                                        0},
+    {"__llgo2_unsafe_slice_check",         "vpqqq",    RF_None,                                        0},
+    {"__llgo2_unsafe_string_check",        "vpqq",     RF_None,                                        0},
+    // Println builtins
+    {"__llgo2_println_space",              "v",        RF_None,                                        0},
+    {"__llgo2_println_nl",                 "v",        RF_None,                                        0},
+    {"__llgo2_println_int",                "vq",       RF_None,                                        0},
+    {"__llgo2_println_uint",               "vq",       RF_None,                                        0},
+    {"__llgo2_println_bool",               "vb",       RF_None,                                        0},
+    {"__llgo2_println_float",              "vd",       RF_None,                                        0},
+    {"__llgo2_println_complex",            "vdd",      RF_None,                                        0},
+    {"__llgo2_println_str",                "vpq",      RF_None,                                        0},
+    {"__llgo2_println_ptr",                "vp",       RF_None,                                        0},
+    {"__llgo2_println_slice",              "vpqq",     RF_None,                                        0},
+    {"__llgo2_println_iface",              "vpp",      RF_None,                                        0},
+    // Go runtime swiss-map entrypoints
+    {"runtime.makemap_small",              "p",        RF_None,                                        0},
+    {"runtime.makemap64",                  "ppqp",     RF_None,                                        0},
+    {"runtime.mapaccess1",                 "pppp",     RF_None,                                        0},
+    {"runtime.mapassign",                  "pppp",     RF_None,                                        0},
+    {"runtime.mapaccess2",                 "Rppp",     RF_None,                                        0},
+    {"runtime.mapaccess1_fast32",          "pppi",     RF_None,                                        0},
+    {"runtime.mapassign_fast32",           "pppi",     RF_None,                                        0},
+    {"runtime.mapaccess2_fast32",          "Rppi",     RF_None,                                        0},
+    {"runtime.mapassign_fast32ptr",        "pppp",     RF_None,                                        0},
+    {"runtime.mapassign_fast64ptr",        "pppp",     RF_None,                                        0},
+    {"runtime.mapaccess1_fast64",          "pppq",     RF_None,                                        0},
+    {"runtime.mapassign_fast64",           "pppq",     RF_None,                                        0},
+    {"runtime.mapaccess2_fast64",          "Rppq",     RF_None,                                        0},
+    {"runtime.mapaccess1_faststr",         "ppps",     RF_None,                                        0},
+    {"runtime.mapassign_faststr",          "ppps",     RF_None,                                        0},
+    {"runtime.mapaccess2_faststr",         "Rpps",     RF_None,                                        0},
+    {"runtime.mapdelete",                  "vppp",     RF_None,                                        0},
+    {"runtime.mapdelete_fast32",           "vppi",     RF_None,                                        0},
+    {"runtime.mapdelete_fast64",           "vppq",     RF_None,                                        0},
+    {"runtime.mapdelete_faststr",          "vpps",     RF_None,                                        0},
+    {"runtime.mapclear",                   "vpp",      RF_None,                                        0},
+    {"runtime.llgo2MapIterInit",           "ppp",      RF_None,                                        0},
+    {"runtime.llgo2MapIterInitInPlace",    "pppp",     RF_None,                                        0},
+    {"runtime.llgo2MapIterNext",           "Pp",       RF_None,                                        0},
+    // Panic, defer, recover & EH
+    {"__llgo2_panic_throw",                "vpp",      RF_Panic,                                       0},
+    {"__llgo2_panic_nil",                  "v",        RF_Panic,                                       0},
+    {"__llgo2_panic_simd_imm",             "v",        RF_Panic,                                       0},
+    {"__llgo2_panic_div0",                 "v",        RF_Panic,                                       0},
+    {"__llgo2_panic_wrap",                 "v",        RF_Panic,                                       0},
+    {"__llgo2_panic_shift",                "v",        RF_Panic,                                       0},
+    {"__llgo2_panic_bounds",               "vqq",      RF_Panic,                                       0},
+    {"__llgo2_panic_bounds_u",             "vqq",      RF_Panic,                                       0},
+    {"__llgo2_panic_makeslice",            "vqq",      RF_Panic,                                       0},
+    {"__llgo2_panic_slice_to_array",       "vqq",      RF_Panic,                                       0},
+    {"__llgo2_panic_slice_bounds",         "vqqqqq",   RF_Panic,                                       0},
+    {"__llgo2_panic_type_assert",          "vpppppqp", RF_Panic,                                       0},
+    {"__llgo2_panic_push",                 "pp",       RF_None,                                        0},
+    {"__llgo2_panic_push_resume",          "pp",       RF_None,                                        0},
+    {"__llgo2_coro_panic_enter",           "ppp",      RF_None,                                        0},
+    {"__llgo2_coro_panic_suspend",         "vpp",      RF_None,                                        0},
+    {"__llgo2_panic_pop",                  "vp",       RF_None,                                        0},
+    {"__llgo2_panic_finish",               "vp",       RF_None,                                        0},
+    {"__llgo2_defer_drain",                "vp",       RF_None,                                        0},
+    {"__llgo2_recover",                    "vpp",      RF_None,                                        0},
+    {"__llgo2_recover_deferred",           "vpp",      RF_None,                                        0},
+    {"__llgo2_recover_inline",             "vpp",      RF_None,                                        0},
+    {"__llgo2_sjlj_set_inline_defer",      "vpq",      RF_None,                                        0},
+    {"__llgo2_defer_push",                 "vpp",      RF_None,                                        0},
+    {"__llgo2_defer_pop",                  "pp",       RF_None,                                        0},
+    {"__llgo2_eh_personality",             "i*",       RF_None,                                        0},
+    {"__llgo2_eh_enter_lpad",              "vppp",     RF_None,                                        0},
+    {"__llgo2_eh_defer_push",              "vpp",      RF_None,                                        0},
+    {"__llgo2_eh_coro_defer_push",         "vpp",      RF_None,                                        0},
+    {"__llgo2_eh_foreign_defer_push",      "vpp",      RF_None,                                        0},
+    {"__llgo2_eh_end_catch",               "vp",       RF_None,                                        0},
+    {"__llgo2_eh_coro_handle_exit",        "vp",       RF_None,                                        0},
+    {"__llgo2_eh_defer_pop",               "pp",       RF_None,                                        0},
+    {"__llgo2_eh_coro_defer_pop",          "pp",       RF_None,                                        0},
+    {"__llgo2_eh_dyn_defer_save",          "pp",       RF_NoUnwind,                                    0},
+    {"__llgo2_eh_dyn_defer_restore",       "vpp",      RF_NoUnwind,                                    0},
+    {"setjmp",                             "ip",       RF_ReturnsTwice,                                0},
+    {"_setjmp",                            "ip",       RF_ReturnsTwice,                                0},
+    {"__llgo2_setjmp",                     "ip",       RF_ReturnsTwice,                                0},
+};
+
+const RuntimeFnSpec* lookupRuntimeFnSpec(const std::string& sym) {
+    static const std::unordered_map<std::string, const RuntimeFnSpec*> kTable = []() {
+        std::unordered_map<std::string, const RuntimeFnSpec*> m;
+        m.reserve(sizeof(kRuntimeFns) / sizeof(kRuntimeFns[0]) * 2);
+        for (const auto& s : kRuntimeFns) {
+            m.emplace(s.name, &s);
+        }
+        return m;
+    }();
+    auto it = kTable.find(sym);
+    return (it != kTable.end()) ? it->second : nullptr;
+}
+
+} // namespace
+
 llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
     if (auto it = funcs_by_sym.find(sym); it != funcs_by_sym.end()) {
         return it->second;
     }
-    auto* voidTy = llvm::Type::getVoidTy(ctx);
-    auto* i64Ty = llvm::Type::getInt64Ty(ctx);
-    auto* i1Ty = llvm::Type::getInt1Ty(ctx);
-    auto* f64Ty = llvm::Type::getDoubleTy(ctx);
-    auto* ptrTy = llvm::PointerType::getUnqual(ctx);
+    const RuntimeFnSpec* spec = lookupRuntimeFnSpec(sym);
+    if (!spec) return nullptr;
 
-    llvm::FunctionType* ft = nullptr;
-    if (sym == "__llgo2_rt_init" || sym == "__llgo2_rt_exit_main" || sym == "__llgo2_enter_c" ||
-        sym == "__llgo2_exit_c" || sym == "__llgo2_yield" || sym == "__llgo2_gc_safepoint" ||
-        sym == "__llgo2_println_space" || sym == "__llgo2_println_nl" ||
-        sym == "__llgo2_panic_nil" || sym == "__llgo2_panic_simd_imm" || sym == "__llgo2_panic_div0" ||
-        sym == "__llgo2_coro_requeue_self" || sym == "__llgo2_coro_select_park" ||
-        sym == "__llgo2_coro_select_park_blocking" || sym == "__llgo2_run_init_susp" ||
-        sym == "__llgo2_sched_run" || sym == "__llgo2_sched_begin_main" || sym == "__llgo2_gc_collect") {
-        ft = llvm::FunctionType::get(voidTy, false);
-    } else if (sym == "__llgo2_tls_ptr" || sym == "__llgo2_coro_get_susp" || sym == "__llgo2_sleep_park_begin") {
-        ft = llvm::FunctionType::get(ptrTy, false);
-    } else if (sym == "__llgo2_coro_set_susp" || sym == "__llgo2_sleep_park_commit" || sym == "__llgo2_sleep_wake_coro") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy}, false);
-    } else if (sym == "__llgo2_coro_init_hdr" || sym == "__llgo2_eh_dyn_defer_restore") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
-    } else if (sym == "__llgo2_coro_save_frame") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty, i64Ty}, false);
-    } else if (sym == "__llgo2_coro_copy_payload") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty}, false);
-    } else if (sym == "__llgo2_coro_scrub" || sym == "__llgo2_coro_set_susp_wb") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
-    } else if (sym == "__llgo2_eh_dyn_defer_save") {
-        ft = llvm::FunctionType::get(ptrTy, {ptrTy}, false);
-    } else if (sym == "__llgo2_coro_resume_child") {
-        ft = llvm::FunctionType::get(llvm::Type::getInt32Ty(ctx), {ptrTy, ptrTy}, false);
-    } else if (sym == "__llgo2_coro_select_resume") {
-        ft = llvm::FunctionType::get(llvm::Type::getInt32Ty(ctx), {ptrTy, ptrTy, ptrTy, i64Ty, i64Ty}, false);
-    } else if (sym == "__llgo2_netpoll_wake_deadline") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, llvm::Type::getInt32Ty(ctx)}, false);
-    } else if (sym == "__llgo2_rt_init_args") {
-        ft = llvm::FunctionType::get(voidTy, {llvm::Type::getInt32Ty(ctx), ptrTy}, false);
-    } else if (sym == "__llgo2_memclr") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
-    } else if (sym == "__llgo2_alloc") {
-        ft = llvm::FunctionType::get(ptrTy, {i64Ty}, false);
-    } else if (sym == "__llgo2_alloc_gc") {
-        ft = llvm::FunctionType::get(ptrTy, {i64Ty, i64Ty, i64Ty}, false);
-    } else if (sym == "__llgo2_gc_register_global") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty, i64Ty}, false);
-    } else if (sym == "__llgo2_gc_register_globals_ptr_batch" || sym == "__llgo2_gc_register_globals_batch" ||
-               sym == "__llgo2_gc_register_globals_ptr_batch_rel" || sym == "__llgo2_gc_register_globals_batch_rel") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
-    } else if (sym == "__llgo2_rtype_set_methods") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty}, false);
-    } else if (sym == "__llgo2_rtype_set_methods_batch" || sym == "__llgo2_rtype_set_methods_batch_rel") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty}, false);
-    } else if (sym == "__llgo2_rtype_set_ptr" || sym == "__llgo2_rtype_set_type_off") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
-    } else if (sym == "__llgo2_rtype_set_ptr_batch" || sym == "__llgo2_rtype_set_type_off_batch" || sym == "__llgo2_typelinks_add_batch" ||
-               sym == "__llgo2_rtype_set_ptr_batch_rel" || sym == "__llgo2_rtype_set_type_off_batch_rel" || sym == "__llgo2_typelinks_add_batch_rel") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
-    } else if (sym == "__llgo2_rtype_eq") {
-        ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy}, false);
-    } else if (sym == "__llgo2_coro_spawn" || sym == "__llgo2_coro_run_sync" ||
-               sym == "__llgo2_g_spawn" || sym == "__llgo2_chan_send_blocking") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
-    } else if (sym == "__llgo2_chan_recv_blocking") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, ptrTy}, false);
-    } else if (sym == "__llgo2_chan_make") {
-        ft = llvm::FunctionType::get(ptrTy, {i64Ty, i64Ty, i64Ty}, false);
-    } else if (sym == "__llgo2_chan_try_send" || sym == "__llgo2_chan_try_send_nb") {
-        ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy}, false);
-    } else if (sym == "__llgo2_chan_try_recv" || sym == "__llgo2_chan_try_recv_nb") {
-        ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy, ptrTy}, false);
-    } else if (sym == "__llgo2_selectgo") {
-        ft = llvm::FunctionType::get(i64Ty, {ptrTy, i64Ty, i1Ty}, false);
-    } else if (sym == "__llgo2_chan_close") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy}, false);
-    } else if (sym == "__llgo2_chan_len" || sym == "__llgo2_chan_cap") {
-        ft = llvm::FunctionType::get(i64Ty, {ptrTy}, false);
-    } else if (sym == "__llgo2_str_concat") {
-        ft = llvm::FunctionType::get(stringStructTy(), {ptrTy, i64Ty, ptrTy, i64Ty}, false);
-    } else if (sym == "__llgo2_str_eq") {
-        ft = llvm::FunctionType::get(i1Ty, {ptrTy, i64Ty, ptrTy, i64Ty}, false);
-    } else if (sym == "__llgo2_str_cmp") {
-        ft = llvm::FunctionType::get(i64Ty, {ptrTy, i64Ty, ptrTy, i64Ty}, false);
-    } else if (sym == "__llgo2_utf8_next") {
-        ft = llvm::FunctionType::get(i64Ty, {ptrTy, i64Ty, i64Ty, ptrTy}, false);
-    } else if (sym == "__llgo2_panic_bounds" || sym == "__llgo2_panic_makeslice" || sym == "__llgo2_panic_slice_to_array") {
-        ft = llvm::FunctionType::get(voidTy, {i64Ty, i64Ty}, false);
-    } else if (sym == "__llgo2_println_int" || sym == "__llgo2_println_uint") {
-        ft = llvm::FunctionType::get(voidTy, {i64Ty}, false);
-    } else if (sym == "__llgo2_println_bool") {
-        ft = llvm::FunctionType::get(voidTy, {i1Ty}, false);
-    } else if (sym == "__llgo2_println_float") {
-        ft = llvm::FunctionType::get(voidTy, {f64Ty}, false);
-    } else if (sym == "__llgo2_println_complex") {
-        ft = llvm::FunctionType::get(voidTy, {f64Ty, f64Ty}, false);
-    } else if (sym == "__llgo2_complex128_div") {
-        ft = llvm::FunctionType::get(voidTy, {f64Ty, f64Ty, f64Ty, f64Ty, ptrTy, ptrTy}, false);
-    } else if (sym == "__llgo2_println_str") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
-    } else if (sym == "__llgo2_println_ptr") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy}, false);
-    } else if (sym == "__llgo2_println_slice") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty, i64Ty}, false);
-    } else if (sym == "__llgo2_println_iface") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
-    } else if (sym == "__llgo2_slice_make") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty, i64Ty, i64Ty}, false);
-    } else if (sym == "__llgo2_slice_make_data") {
-        ft = llvm::FunctionType::get(ptrTy, {i64Ty, i64Ty, i64Ty}, false);
-    } else if (sym == "__llgo2_slice_grow") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty, i64Ty}, false);
-    } else if (sym == "__llgo2_slice_append_slice") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty, i64Ty}, false);
-    } else if (sym == "__llgo2_copy") {
-        ft = llvm::FunctionType::get(i64Ty, {ptrTy, i64Ty, ptrTy, i64Ty, i64Ty}, false);
-    } else if (sym == "__llgo2_slice_clear") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty, i64Ty}, false);
-    } else if (sym == "runtime.makemap_small") {
-        ft = llvm::FunctionType::get(ptrTy, {}, false);
-    } else if (sym == "runtime.makemap64") {
-        ft = llvm::FunctionType::get(ptrTy, {ptrTy, i64Ty, ptrTy}, false);
-    } else if (sym == "runtime.mapaccess1" || sym == "runtime.mapassign") {
-        ft = llvm::FunctionType::get(ptrTy, {ptrTy, ptrTy, ptrTy}, false);
-    } else if (sym == "runtime.mapaccess2") {
-        ft = llvm::FunctionType::get(llvm::StructType::get(ctx, {ptrTy, i1Ty}), {ptrTy, ptrTy, ptrTy}, false);
-    } else if (sym == "runtime.mapaccess1_fast32" || sym == "runtime.mapassign_fast32") {
-        ft = llvm::FunctionType::get(ptrTy, {ptrTy, ptrTy, llvm::Type::getInt32Ty(ctx)}, false);
-    } else if (sym == "runtime.mapaccess2_fast32") {
-        ft = llvm::FunctionType::get(llvm::StructType::get(ctx, {ptrTy, i1Ty}), {ptrTy, ptrTy, llvm::Type::getInt32Ty(ctx)}, false);
-    } else if (sym == "runtime.mapassign_fast32ptr" || sym == "runtime.mapassign_fast64ptr") {
-        ft = llvm::FunctionType::get(ptrTy, {ptrTy, ptrTy, ptrTy}, false);
-    } else if (sym == "runtime.mapaccess1_fast64" || sym == "runtime.mapassign_fast64") {
-        ft = llvm::FunctionType::get(ptrTy, {ptrTy, ptrTy, i64Ty}, false);
-    } else if (sym == "runtime.mapaccess2_fast64") {
-        ft = llvm::FunctionType::get(llvm::StructType::get(ctx, {ptrTy, i1Ty}), {ptrTy, ptrTy, i64Ty}, false);
-    } else if (sym == "runtime.mapaccess1_faststr" || sym == "runtime.mapassign_faststr") {
-        ft = llvm::FunctionType::get(ptrTy, {ptrTy, ptrTy, stringStructTy()}, false);
-    } else if (sym == "runtime.mapaccess2_faststr") {
-        ft = llvm::FunctionType::get(llvm::StructType::get(ctx, {ptrTy, i1Ty}), {ptrTy, ptrTy, stringStructTy()}, false);
-    } else if (sym == "runtime.mapdelete") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, ptrTy}, false);
-    } else if (sym == "runtime.mapdelete_fast32") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, llvm::Type::getInt32Ty(ctx)}, false);
-    } else if (sym == "runtime.mapdelete_fast64") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty}, false);
-    } else if (sym == "runtime.mapdelete_faststr") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, stringStructTy()}, false);
-    } else if (sym == "runtime.mapclear") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
-    } else if (sym == "runtime.llgo2MapIterInit") {
-        ft = llvm::FunctionType::get(ptrTy, {ptrTy, ptrTy}, false);
-    } else if (sym == "runtime.llgo2MapIterInitInPlace") {
-        ft = llvm::FunctionType::get(ptrTy, {ptrTy, ptrTy, ptrTy}, false);
-    } else if (sym == "runtime.llgo2MapIterNext") {
-        ft = llvm::FunctionType::get(llvm::StructType::get(ctx, {ptrTy, ptrTy}), {ptrTy}, false);
-    } else if (sym == "__llgo2_panic_push" || sym == "__llgo2_panic_push_resume") {
-        ft = llvm::FunctionType::get(ptrTy, {ptrTy}, false);
-    } else if (sym == "__llgo2_coro_panic_enter") {
-        ft = llvm::FunctionType::get(ptrTy, {ptrTy, ptrTy}, false);
-    } else if (sym == "__llgo2_coro_panic_suspend") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
-    } else if (sym == "__llgo2_panic_pop" || sym == "__llgo2_panic_finish" || sym == "__llgo2_defer_drain") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy}, false);
-    } else if (sym == "__llgo2_recover" || sym == "__llgo2_recover_deferred" || sym == "__llgo2_recover_inline") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
-    } else if (sym == "__llgo2_sjlj_set_inline_defer") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
-    } else if (sym == "__llgo2_defer_push") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
-    } else if (sym == "__llgo2_panic_throw") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
-    } else if (sym == "__llgo2_eh_personality") {
-        ft = llvm::FunctionType::get(llvm::Type::getInt32Ty(ctx), {}, true);
-    } else if (sym == "__llgo2_eh_enter_lpad") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, ptrTy}, false);
-    } else if (sym == "__llgo2_eh_defer_push" || sym == "__llgo2_eh_coro_defer_push" || sym == "__llgo2_eh_foreign_defer_push") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
-    } else if (sym == "__llgo2_eh_end_catch" || sym == "__llgo2_eh_coro_handle_exit") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy}, false);
-    } else if (sym == "__llgo2_eh_defer_pop" || sym == "__llgo2_eh_coro_defer_pop" || sym == "__llgo2_defer_pop") {
-        ft = llvm::FunctionType::get(ptrTy, {ptrTy}, false);
-    } else if (sym == "setjmp" || sym == "_setjmp" || sym == "__llgo2_setjmp") {
-        ft = llvm::FunctionType::get(llvm::Type::getInt32Ty(ctx), {ptrTy}, false);
-        auto* fn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, sym, &mod);
-        fn->addFnAttr(llvm::Attribute::ReturnsTwice);
-        funcs_by_sym[sym] = fn;
-        return fn;
-    } else if (sym == "__llgo2_memequal") {
-        ft = llvm::FunctionType::get(llvm::Type::getInt8Ty(ctx), {ptrTy, ptrTy, i64Ty}, false);
-    } else if (sym == "__llgo2_memmove") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty}, false);
-    } else if (sym == "__llgo2_gc_wb_ptr") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
-    } else if (sym == "__llgo2_gc_wb_range") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
-    } else if (sym == "__llgo2_bytes_to_str" || sym == "__llgo2_str_to_bytes" ||
-               sym == "__llgo2_runes_to_str" || sym == "__llgo2_str_to_runes") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty}, false);
-    } else if (sym == "__llgo2_rune_to_str") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
-    } else if (sym == "__llgo2_iface_eq") {
-        ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy, ptrTy, ptrTy, i64Ty, i64Ty}, false);
-    } else if (sym == "__llgo2_iface_assert") {
-        ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy, ptrTy, ptrTy, i64Ty, ptrTy}, false);
-    } else if (sym == "__llgo2_iface_assert_cached") {
-        ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy, ptrTy, ptrTy, i64Ty, ptrTy, ptrTy}, false);
-    } else if (sym == "__llgo2_exitsyscall_slow") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy}, false);
-    } else if (sym == "__llgo2_panic_bounds_u") {
-        ft = llvm::FunctionType::get(voidTy, {i64Ty, i64Ty}, false);
-    } else if (sym == "__llgo2_panic_slice_bounds") {
-        ft = llvm::FunctionType::get(voidTy, {i64Ty, i64Ty, i64Ty, i64Ty, i64Ty}, false);
-    } else if (sym == "__llgo2_unsafe_slice_check") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty, i64Ty, i64Ty}, false);
-    } else if (sym == "__llgo2_unsafe_string_check") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty, i64Ty}, false);
-    } else if (sym == "__llgo2_panic_type_assert") {
-        ft = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, ptrTy, ptrTy, ptrTy, i64Ty, ptrTy}, false);
-    } else if (sym == "__llgo2_panic_wrap" || sym == "__llgo2_panic_shift") {
-        ft = llvm::FunctionType::get(voidTy, false);
-    } else if (sym == "__llgo2_type_equal") {
-        ft = llvm::FunctionType::get(i1Ty, {ptrTy, ptrTy, ptrTy}, false);
-    } else if (sym == "__llgo2_exit_fast") {
-        ft = llvm::FunctionType::get(voidTy, {llvm::Type::getInt32Ty(ctx)}, false);
-    } else if (sym == "__llgo2_proc_pin") {
-        ft = llvm::FunctionType::get(i64Ty, false);
-    } else if (sym == "__llgo2_proc_unpin") {
-        ft = llvm::FunctionType::get(voidTy, false);
+    auto* ptrTy = llvm::PointerType::getUnqual(ctx);
+    auto decodeType = [&](char code) -> llvm::Type* {
+        switch (code) {
+            case 'v': return llvm::Type::getVoidTy(ctx);
+            case 'b': return llvm::Type::getInt1Ty(ctx);
+            case 'c': return llvm::Type::getInt8Ty(ctx);
+            case 'i': return llvm::Type::getInt32Ty(ctx);
+            case 'q': return llvm::Type::getInt64Ty(ctx);
+            case 'd': return llvm::Type::getDoubleTy(ctx);
+            case 'p': return ptrTy;
+            case 's': return stringStructTy();
+            case 'R': return llvm::StructType::get(ctx, {ptrTy, llvm::Type::getInt1Ty(ctx)});
+            case 'P': return llvm::StructType::get(ctx, {ptrTy, ptrTy});
+            default:  return llvm::Type::getVoidTy(ctx);
+        }
+    };
+
+    llvm::Type* retTy = decodeType(spec->sig[0]);
+    llvm::SmallVector<llvm::Type*, 8> paramTys;
+    bool isVarArg = false;
+    for (const char* p = spec->sig + 1; *p; ++p) {
+        if (*p == '*') {
+            isVarArg = true;
+            break;
+        }
+        paramTys.push_back(decodeType(*p));
     }
-    if (!ft) return nullptr;
+    auto* ft = llvm::FunctionType::get(retTy, paramTys, isVarArg);
     auto* fn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, sym, &mod);
-    if (sym == "__llgo2_panic_bounds" || sym == "__llgo2_panic_bounds_u" ||
-        sym == "__llgo2_panic_makeslice" || sym == "__llgo2_panic_slice_bounds" ||
-        sym == "__llgo2_panic_slice_to_array" || sym == "__llgo2_panic_type_assert" ||
-        sym == "__llgo2_panic_wrap" || sym == "__llgo2_panic_shift" ||
-        sym == "__llgo2_panic_nil" || sym == "__llgo2_panic_simd_imm" || sym == "__llgo2_panic_div0" ||
-        sym == "__llgo2_panic_throw" || sym == "__llgo2_exitsyscall_slow" ||
-        sym == "__llgo2_gc_wb_ptr" || sym == "__llgo2_gc_wb_range" ||
-        sym == "__llgo2_slice_grow" ||
-        sym == "__llgo2_coro_save_frame" || sym == "__llgo2_coro_set_susp_wb" ||
-        sym == "__llgo2_coro_init_hdr" || sym == "__llgo2_coro_scrub" ||
-        sym == "__llgo2_coro_copy_payload" || sym == "__llgo2_coro_resume_child" ||
-        sym == "__llgo2_coro_select_resume" ||
-        sym == "__llgo2_coro_select_park" || sym == "__llgo2_coro_select_park_blocking" ||
-        sym == "__llgo2_yield" || sym == "__llgo2_gc_safepoint") {
-        fn->addFnAttr(llvm::Attribute::Cold);
+
+    const uint16_t fl = spec->flags;
+    if (fl & RF_ReturnsTwice) fn->addFnAttr(llvm::Attribute::ReturnsTwice);
+    if (fl & RF_Cold)         fn->addFnAttr(llvm::Attribute::Cold);
+    if (fl & RF_NoReturn)     fn->addFnAttr(llvm::Attribute::NoReturn);
+    if (fl & RF_NoMerge)      fn->addFnAttr(llvm::Attribute::NoMerge);
+    if (fl & RF_NoUnwind)     fn->addFnAttr(llvm::Attribute::NoUnwind);
+    if (fl & RF_WillReturn)   fn->addFnAttr(llvm::Attribute::WillReturn);
+    if (fl & RF_MemNone)      fn->setMemoryEffects(llvm::MemoryEffects::none());
+    if (fl & RF_InaccMem)     fn->setOnlyAccessesInaccessibleMemory();
+    if (fl & RF_RetNoAlias)   fn->addRetAttr(llvm::Attribute::NoAlias);
+    if (fl & RF_RetNonNull)   fn->addRetAttr(llvm::Attribute::NonNull);
+    if (usePreserveMostCC()) {
+        if (fl & RF_PreserveAll)       fn->setCallingConv(llvm::CallingConv::PreserveAll);
+        else if (fl & RF_PreserveMost) fn->setCallingConv(llvm::CallingConv::PreserveMost);
     }
-    if (sym == "__llgo2_panic_throw" || sym == "__llgo2_panic_bounds" ||
-        sym == "__llgo2_panic_bounds_u" || sym == "__llgo2_panic_makeslice" ||
-        sym == "__llgo2_panic_slice_bounds" || sym == "__llgo2_panic_slice_to_array" ||
-        sym == "__llgo2_panic_type_assert" || sym == "__llgo2_panic_wrap" ||
-        sym == "__llgo2_panic_shift" || sym == "__llgo2_panic_nil" ||
-        sym == "__llgo2_panic_simd_imm" || sym == "__llgo2_panic_div0") {
-        fn->addFnAttr(llvm::Attribute::NoReturn);
-        fn->addFnAttr(llvm::Attribute::NoMerge);
-    }
-    if (sym == "__llgo2_exitsyscall_slow" ||
-        sym == "__llgo2_gc_wb_ptr" || sym == "__llgo2_gc_wb_range" ||
-        sym == "__llgo2_alloc" || sym == "__llgo2_alloc_gc" ||
-        sym == "__llgo2_tls_ptr" || sym == "__llgo2_coro_get_susp" ||
-        sym == "__llgo2_coro_set_susp" || sym == "__llgo2_coro_init_hdr" ||
-        sym == "__llgo2_coro_scrub" || sym == "__llgo2_coro_set_susp_wb" || sym == "__llgo2_coro_save_frame" || sym == "__llgo2_coro_copy_payload" ||
-        sym == "__llgo2_eh_dyn_defer_save" || sym == "__llgo2_eh_dyn_defer_restore" ||
-        sym == "__llgo2_sleep_park_begin" || sym == "__llgo2_sleep_park_commit" ||
-        sym == "__llgo2_sleep_wake_coro" || sym == "__llgo2_netpoll_wake_deadline" ||
-        sym == "__llgo2_proc_pin" || sym == "__llgo2_proc_unpin") {
-        fn->addFnAttr(llvm::Attribute::NoUnwind);
-    }
-    if (sym == "__llgo2_proc_pin" || sym == "__llgo2_proc_unpin") {
-        fn->addFnAttr(llvm::Attribute::WillReturn);
-    }
-    if (sym == "__llgo2_tls_ptr") {
-        fn->setMemoryEffects(llvm::MemoryEffects::none());
-        fn->addFnAttr(llvm::Attribute::WillReturn);
-        fn->addRetAttr(llvm::Attribute::NonNull);
-        llvm::Triple tt(mod.getTargetTriple());
-        if (!is_wasm && !is_embedded && (tt.isAArch64() || tt.getArch() == llvm::Triple::x86_64)) {
-            fn->setCallingConv(llvm::CallingConv::PreserveAll);
-        }
-    } else if (sym == "__llgo2_gc_wb_ptr" || sym == "__llgo2_gc_wb_range" || sym == "__llgo2_gc_safepoint") {
-        llvm::Triple tt(mod.getTargetTriple());
-        if (!is_wasm && !is_embedded && (tt.isAArch64() || tt.getArch() == llvm::Triple::x86_64)) {
-            fn->setCallingConv(llvm::CallingConv::PreserveMost);
-        }
-    }
-    if (sym == "__llgo2_alloc" || sym == "__llgo2_alloc_gc" ||
-        sym == "__llgo2_slice_make_data") {
-        fn->addRetAttr(llvm::Attribute::NoAlias);
-        fn->addRetAttr(llvm::Attribute::NonNull);
-    }
-    auto noCapAttr = llvm::Attribute::getWithCaptureInfo(ctx, llvm::CaptureInfo::none());
-    auto markNoCap = [&](std::initializer_list<unsigned> idxs) {
-        for (unsigned idx : idxs) {
-            if (idx < fn->arg_size() && fn->getArg(idx)->getType()->isPointerTy()) {
+    if (spec->noCapMask != 0) {
+        auto noCapAttr = llvm::Attribute::getWithCaptureInfo(ctx, llvm::CaptureInfo::none());
+        for (unsigned idx = 0; idx < 8 && idx < fn->arg_size(); ++idx) {
+            if ((spec->noCapMask & (1u << idx)) && fn->getArg(idx)->getType()->isPointerTy()) {
                 fn->addParamAttr(idx, noCapAttr);
             }
         }
-    };
-    if (sym == "__llgo2_gc_wb_ptr" || sym == "__llgo2_gc_wb_range" ||
-        sym == "__llgo2_memclr" || sym == "__llgo2_slice_clear" ||
-        sym == "__llgo2_rune_to_str") {
-        markNoCap({0});
-    } else if (sym == "__llgo2_memequal" || sym == "__llgo2_memmove" ||
-               sym == "__llgo2_rtype_eq" ||
-               sym == "__llgo2_bytes_to_str" || sym == "__llgo2_str_to_bytes" ||
-               sym == "__llgo2_runes_to_str" || sym == "__llgo2_str_to_runes") {
-        markNoCap({0, 1});
-    } else if (sym == "__llgo2_str_eq" || sym == "__llgo2_str_cmp" || sym == "__llgo2_copy") {
-        markNoCap({0, 2});
-    } else if (sym == "__llgo2_utf8_next") {
-        markNoCap({0, 3});
-    } else if (sym == "__llgo2_type_equal") {
-        markNoCap({0, 1, 2});
-    } else if (sym == "__llgo2_iface_eq") {
-        markNoCap({0, 1, 2, 3});
-    }
-    if (sym == "__llgo2_yield" || sym == "__llgo2_gc_safepoint") {
-        // __llgo2_yield / __llgo2_gc_safepoint only touch runtime preemption/STW state,
-        // never user Go stack/heap variables — unlocking LLVM register promotion & LICM!
-        fn->setOnlyAccessesInaccessibleMemory();
-        fn->addFnAttr(llvm::Attribute::NoUnwind);
-        fn->addFnAttr(llvm::Attribute::Cold);
     }
     funcs_by_sym[sym] = fn;
     return fn;
@@ -641,35 +786,61 @@ llvm::GlobalVariable* UnitLowering::getOrDeclareWBEnabled() {
     return gv;
 }
 
-static llvm::MDNode* wbColdWeights(llvm::LLVMContext& ctx) {
+static llvm::Value* loadWBEnabled(FuncEmitCtx& fctx) {
+    auto* i32Ty = llvm::Type::getInt32Ty(fctx.sess->ctx);
+    auto* ld = fctx.builder.CreateLoad(i32Ty, fctx.ul.getOrDeclareWBEnabled());
+    ld->setAlignment(llvm::Align(4));
+    ld->setAtomic(llvm::AtomicOrdering::Monotonic);
+    return fctx.builder.CreateICmpNE(ld, llvm::ConstantInt::get(i32Ty, 0));
+}
+
+static void callWBRuntime(FuncEmitCtx& fctx, const char* sym, llvm::ArrayRef<llvm::Value*> args) {
+    auto* fn = fctx.ul.getOrDeclareRuntime(sym);
+    auto* call = fctx.builder.CreateCall(fn, args);
+    call->setCallingConv(fn->getCallingConv());
+}
+
+template <typename SlowFn>
+static void emitWBBefore(FuncEmitCtx& fctx, const char* prefix, SlowFn&& emitSlow) {
+    auto& ctx = fctx.sess->ctx;
     llvm::MDBuilder mdb(ctx);
-    return mdb.createBranchWeights(1, 2000);
+    llvm::Value* active = loadWBEnabled(fctx);
+    auto* slowBB = llvm::BasicBlock::Create(ctx, std::string(prefix) + ".slow", fctx.llfn);
+    auto* contBB = llvm::BasicBlock::Create(ctx, std::string(prefix) + ".cont", fctx.llfn);
+    fctx.builder.CreateCondBr(active, slowBB, contBB, mdb.createBranchWeights(1, 2000));
+    fctx.builder.SetInsertPoint(slowBB);
+    emitSlow();
+    fctx.builder.CreateBr(contBB);
+    fctx.builder.SetInsertPoint(contBB);
+    fctx.exitBBs[fctx.bi] = contBB;
+}
+
+template <typename SlowFn, typename FastFn>
+static void emitWBWrap(FuncEmitCtx& fctx, const char* prefix, SlowFn&& emitSlow, FastFn&& emitFast) {
+    auto& ctx = fctx.sess->ctx;
+    llvm::MDBuilder mdb(ctx);
+    llvm::Value* active = loadWBEnabled(fctx);
+    auto* slowBB = llvm::BasicBlock::Create(ctx, std::string(prefix) + ".slow", fctx.llfn);
+    auto* fastBB = llvm::BasicBlock::Create(ctx, std::string(prefix) + ".fast", fctx.llfn);
+    auto* doneBB = llvm::BasicBlock::Create(ctx, std::string(prefix) + ".done", fctx.llfn);
+    fctx.builder.CreateCondBr(active, slowBB, fastBB, mdb.createBranchWeights(1, 2000));
+    fctx.builder.SetInsertPoint(slowBB);
+    emitSlow();
+    fctx.builder.CreateBr(doneBB);
+    fctx.builder.SetInsertPoint(fastBB);
+    emitFast();
+    fctx.builder.CreateBr(doneBB);
+    fctx.builder.SetInsertPoint(doneBB);
+    fctx.exitBBs[fctx.bi] = doneBB;
 }
 
 void emit_wb_ptr_before(FuncEmitCtx& fctx, llvm::Value* slotPtr, llvm::Value* newVal) {
-    if (fctx.ul.is_wasm || fctx.ul.is_embedded || !slotPtr) return;
-    auto& builder = fctx.builder;
-    auto& ctx = fctx.sess->ctx;
-    auto* i32Ty = llvm::Type::getInt32Ty(ctx);
-    auto* wbGV = fctx.ul.getOrDeclareWBEnabled();
-    auto* ld = builder.CreateLoad(i32Ty, wbGV);
-    ld->setAlignment(llvm::Align(4));
-    ld->setAtomic(llvm::AtomicOrdering::Monotonic);
-    llvm::Value* active = builder.CreateICmpNE(ld, llvm::ConstantInt::get(i32Ty, 0));
-    auto* slowBB = llvm::BasicBlock::Create(ctx, "wb.slow", fctx.llfn);
-    auto* contBB = llvm::BasicBlock::Create(ctx, "wb.cont", fctx.llfn);
-    builder.CreateCondBr(active, slowBB, contBB, wbColdWeights(ctx));
-
-    builder.SetInsertPoint(slowBB);
-    llvm::Value* nv = newVal ? fctx.ul.coerceValue(builder, newVal, fctx.ptrTy, true)
-                             : llvm::ConstantPointerNull::get(fctx.ptrTy);
-    auto* wbPtrFn = fctx.ul.getOrDeclareRuntime("__llgo2_gc_wb_ptr");
-    auto* call = builder.CreateCall(wbPtrFn, {slotPtr, nv});
-    call->setCallingConv(wbPtrFn->getCallingConv());
-    builder.CreateBr(contBB);
-
-    builder.SetInsertPoint(contBB);
-    fctx.exitBBs[fctx.bi] = contBB;
+    if (!fctx.ul.isNativeGoGC() || !slotPtr) return;
+    emitWBBefore(fctx, "wb", [&]() {
+        llvm::Value* nv = newVal ? fctx.ul.coerceValue(fctx.builder, newVal, fctx.ptrTy, true)
+                                 : llvm::ConstantPointerNull::get(fctx.ptrTy);
+        callWBRuntime(fctx, "__llgo2_gc_wb_ptr", {slotPtr, nv});
+    });
 }
 
 struct LLVMPtrField {
@@ -721,25 +892,24 @@ static bool collectLLVMPtrFields(
 }
 
 void emit_wb_store(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* val, bool isVolatile) {
-    auto& builder = fctx.builder;
-    if (fctx.ul.is_wasm || fctx.ul.is_embedded || !dstPtr || !val) {
-        if (dstPtr && val) {
-            auto* st = builder.CreateStore(val, dstPtr);
-            if (isVolatile) st->setVolatile(true);
-        }
+    auto emitRawStore = [&]() {
+        auto* st = fctx.builder.CreateStore(val, dstPtr);
+        if (isVolatile) st->setVolatile(true);
+    };
+    if (!dstPtr || !val) return;
+    if (!fctx.ul.isNativeGoGC()) {
+        emitRawStore();
         return;
     }
     if (val->getType()->isPointerTy()) {
         emit_wb_ptr_before(fctx, dstPtr, val);
-        auto* st = builder.CreateStore(val, dstPtr);
-        if (isVolatile) st->setVolatile(true);
+        emitRawStore();
         return;
     }
     const auto& dl = fctx.mod.getDataLayout();
     uint64_t sz = val->getType()->isSized() ? dl.getTypeAllocSize(val->getType()) : 0;
     if (sz < fctx.ul.ptr_size) {
-        auto* st = builder.CreateStore(val, dstPtr);
-        if (isVolatile) st->setVolatile(true);
+        emitRawStore();
         return;
     }
     // Exact pointer-field extraction for aggregates (string, slice, interface,
@@ -750,143 +920,66 @@ void emit_wb_store(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* val, boo
     llvm::SmallVector<LLVMPtrField, 4> ptrFields;
     if (collectLLVMPtrFields(dl, val->getType(), 0, curPath, ptrFields, 4)) {
         if (ptrFields.empty()) {
-            auto* st = builder.CreateStore(val, dstPtr);
-            if (isVolatile) st->setVolatile(true);
+            emitRawStore();
             return;
         }
         auto& ctx = fctx.sess->ctx;
         auto* i8Ty = llvm::Type::getInt8Ty(ctx);
-        auto* i32Ty = llvm::Type::getInt32Ty(ctx);
         auto* i64Ty = llvm::Type::getInt64Ty(ctx);
-        auto* wbGV = fctx.ul.getOrDeclareWBEnabled();
-        auto* ld = builder.CreateLoad(i32Ty, wbGV);
-        ld->setAlignment(llvm::Align(4));
-        ld->setAtomic(llvm::AtomicOrdering::Monotonic);
-        llvm::Value* active = builder.CreateICmpNE(ld, llvm::ConstantInt::get(i32Ty, 0));
-        auto* slowBB = llvm::BasicBlock::Create(ctx, "wb.fields.slow", fctx.llfn);
-        auto* contBB = llvm::BasicBlock::Create(ctx, "wb.fields.cont", fctx.llfn);
-        builder.CreateCondBr(active, slowBB, contBB, wbColdWeights(ctx));
-
-        builder.SetInsertPoint(slowBB);
-        auto* wbPtrFn = fctx.ul.getOrDeclareRuntime("__llgo2_gc_wb_ptr");
-        for (const auto& pf : ptrFields) {
-            llvm::Value* fieldPtr = (pf.offset == 0)
-                ? dstPtr
-                : builder.CreateInBoundsGEP(i8Ty, dstPtr, llvm::ConstantInt::get(i64Ty, pf.offset));
-            llvm::Value* nv = builder.CreateExtractValue(val, pf.path);
-            nv = fctx.ul.coerceValue(builder, nv, fctx.ptrTy, true);
-            auto* call = builder.CreateCall(wbPtrFn, {fieldPtr, nv});
-            call->setCallingConv(wbPtrFn->getCallingConv());
-        }
-        builder.CreateBr(contBB);
-
-        builder.SetInsertPoint(contBB);
-        fctx.exitBBs[fctx.bi] = contBB;
-        auto* st = builder.CreateStore(val, dstPtr);
-        if (isVolatile) st->setVolatile(true);
+        emitWBBefore(fctx, "wb.fields", [&]() {
+            for (const auto& pf : ptrFields) {
+                llvm::Value* fieldPtr = (pf.offset == 0)
+                    ? dstPtr
+                    : fctx.builder.CreateInBoundsGEP(i8Ty, dstPtr, llvm::ConstantInt::get(i64Ty, pf.offset));
+                llvm::Value* nv = fctx.builder.CreateExtractValue(val, pf.path);
+                nv = fctx.ul.coerceValue(fctx.builder, nv, fctx.ptrTy, true);
+                callWBRuntime(fctx, "__llgo2_gc_wb_ptr", {fieldPtr, nv});
+            }
+        });
+        emitRawStore();
         return;
     }
-    auto& ctx = fctx.sess->ctx;
-    auto* i32Ty = llvm::Type::getInt32Ty(ctx);
-    auto* i64Ty = llvm::Type::getInt64Ty(ctx);
-    auto* wbGV = fctx.ul.getOrDeclareWBEnabled();
-    auto* ld = builder.CreateLoad(i32Ty, wbGV);
-    ld->setAlignment(llvm::Align(4));
-    ld->setAtomic(llvm::AtomicOrdering::Monotonic);
-    llvm::Value* active = builder.CreateICmpNE(ld, llvm::ConstantInt::get(i32Ty, 0));
-    auto* slowBB = llvm::BasicBlock::Create(ctx, "wb.agg.slow", fctx.llfn);
-    auto* fastBB = llvm::BasicBlock::Create(ctx, "wb.agg.fast", fctx.llfn);
-    auto* doneBB = llvm::BasicBlock::Create(ctx, "wb.agg.done", fctx.llfn);
-    builder.CreateCondBr(active, slowBB, fastBB, wbColdWeights(ctx));
-
-    builder.SetInsertPoint(slowBB);
-    auto* szV = llvm::ConstantInt::get(i64Ty, sz);
-    auto* wbRange = fctx.ul.getOrDeclareRuntime("__llgo2_gc_wb_range");
-    auto* c1 = builder.CreateCall(wbRange, {dstPtr, szV});
-    c1->setCallingConv(wbRange->getCallingConv());
-    auto* stSlow = builder.CreateStore(val, dstPtr);
-    if (isVolatile) stSlow->setVolatile(true);
-    if (!llvm::isa<llvm::ConstantAggregateZero>(val)) {
-        auto* c2 = builder.CreateCall(wbRange, {dstPtr, szV});
-        c2->setCallingConv(wbRange->getCallingConv());
-    }
-    builder.CreateBr(doneBB);
-
-    builder.SetInsertPoint(fastBB);
-    auto* stFast = builder.CreateStore(val, dstPtr);
-    if (isVolatile) stFast->setVolatile(true);
-    builder.CreateBr(doneBB);
-
-    builder.SetInsertPoint(doneBB);
-    fctx.exitBBs[fctx.bi] = doneBB;
+    auto* szV = llvm::ConstantInt::get(llvm::Type::getInt64Ty(fctx.sess->ctx), sz);
+    emitWBWrap(
+        fctx, "wb.agg",
+        [&]() {
+            callWBRuntime(fctx, "__llgo2_gc_wb_range", {dstPtr, szV});
+            emitRawStore();
+            if (!llvm::isa<llvm::ConstantAggregateZero>(val)) {
+                callWBRuntime(fctx, "__llgo2_gc_wb_range", {dstPtr, szV});
+            }
+        },
+        emitRawStore);
 }
 
 void emit_wb_memmove(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* srcPtr, llvm::Value* byteLen) {
-    auto& builder = fctx.builder;
-    if (fctx.ul.is_wasm || fctx.ul.is_embedded || !dstPtr || !srcPtr || !byteLen) {
-        if (dstPtr && srcPtr && byteLen) {
-            builder.CreateMemMove(dstPtr, llvm::MaybeAlign(1), srcPtr, llvm::MaybeAlign(1), byteLen);
-        }
+    if (!dstPtr || !srcPtr || !byteLen) return;
+    auto emitRawMM = [&]() {
+        fctx.builder.CreateMemMove(dstPtr, llvm::MaybeAlign(1), srcPtr, llvm::MaybeAlign(1), byteLen);
+    };
+    if (!fctx.ul.isNativeGoGC()) {
+        emitRawMM();
         return;
     }
-    auto& ctx = fctx.sess->ctx;
-    auto* i32Ty = llvm::Type::getInt32Ty(ctx);
-    auto* wbGV = fctx.ul.getOrDeclareWBEnabled();
-    auto* ld = builder.CreateLoad(i32Ty, wbGV);
-    ld->setAlignment(llvm::Align(4));
-    ld->setAtomic(llvm::AtomicOrdering::Monotonic);
-    llvm::Value* active = builder.CreateICmpNE(ld, llvm::ConstantInt::get(i32Ty, 0));
-    auto* slowBB = llvm::BasicBlock::Create(ctx, "wb.mm.slow", fctx.llfn);
-    auto* fastBB = llvm::BasicBlock::Create(ctx, "wb.mm.fast", fctx.llfn);
-    auto* doneBB = llvm::BasicBlock::Create(ctx, "wb.mm.done", fctx.llfn);
-    builder.CreateCondBr(active, slowBB, fastBB, wbColdWeights(ctx));
-
-    builder.SetInsertPoint(slowBB);
-    auto* wbRange = fctx.ul.getOrDeclareRuntime("__llgo2_gc_wb_range");
-    auto* c1 = builder.CreateCall(wbRange, {dstPtr, byteLen});
-    c1->setCallingConv(wbRange->getCallingConv());
-    builder.CreateMemMove(dstPtr, llvm::MaybeAlign(1), srcPtr, llvm::MaybeAlign(1), byteLen);
-    auto* c2 = builder.CreateCall(wbRange, {dstPtr, byteLen});
-    c2->setCallingConv(wbRange->getCallingConv());
-    builder.CreateBr(doneBB);
-
-    builder.SetInsertPoint(fastBB);
-    builder.CreateMemMove(dstPtr, llvm::MaybeAlign(1), srcPtr, llvm::MaybeAlign(1), byteLen);
-    builder.CreateBr(doneBB);
-
-    builder.SetInsertPoint(doneBB);
-    fctx.exitBBs[fctx.bi] = doneBB;
+    emitWBWrap(
+        fctx, "wb.mm",
+        [&]() {
+            callWBRuntime(fctx, "__llgo2_gc_wb_range", {dstPtr, byteLen});
+            emitRawMM();
+            callWBRuntime(fctx, "__llgo2_gc_wb_range", {dstPtr, byteLen});
+        },
+        emitRawMM);
 }
 
 void emit_wb_memset_zero(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* byteLen) {
-    auto& builder = fctx.builder;
-    auto& ctx = fctx.sess->ctx;
-    auto* z8 = llvm::ConstantInt::get(llvm::Type::getInt8Ty(ctx), 0);
-    if (fctx.ul.is_wasm || fctx.ul.is_embedded || !dstPtr || !byteLen) {
-        if (dstPtr && byteLen) {
-            builder.CreateMemSet(dstPtr, z8, byteLen, llvm::MaybeAlign(1));
-        }
-        return;
+    if (!dstPtr || !byteLen) return;
+    auto* z8 = llvm::ConstantInt::get(llvm::Type::getInt8Ty(fctx.sess->ctx), 0);
+    if (fctx.ul.isNativeGoGC()) {
+        emitWBBefore(fctx, "wb.zs", [&]() {
+            callWBRuntime(fctx, "__llgo2_gc_wb_range", {dstPtr, byteLen});
+        });
     }
-    auto* i32Ty = llvm::Type::getInt32Ty(ctx);
-    auto* wbGV = fctx.ul.getOrDeclareWBEnabled();
-    auto* ld = builder.CreateLoad(i32Ty, wbGV);
-    ld->setAlignment(llvm::Align(4));
-    ld->setAtomic(llvm::AtomicOrdering::Monotonic);
-    llvm::Value* active = builder.CreateICmpNE(ld, llvm::ConstantInt::get(i32Ty, 0));
-    auto* slowBB = llvm::BasicBlock::Create(ctx, "wb.zs.slow", fctx.llfn);
-    auto* contBB = llvm::BasicBlock::Create(ctx, "wb.zs.cont", fctx.llfn);
-    builder.CreateCondBr(active, slowBB, contBB, wbColdWeights(ctx));
-
-    builder.SetInsertPoint(slowBB);
-    auto* wbRange = fctx.ul.getOrDeclareRuntime("__llgo2_gc_wb_range");
-    auto* c1 = builder.CreateCall(wbRange, {dstPtr, byteLen});
-    c1->setCallingConv(wbRange->getCallingConv());
-    builder.CreateBr(contBB);
-
-    builder.SetInsertPoint(contBB);
-    fctx.exitBBs[fctx.bi] = contBB;
-    builder.CreateMemSet(dstPtr, z8, byteLen, llvm::MaybeAlign(1));
+    fctx.builder.CreateMemSet(dstPtr, z8, byteLen, llvm::MaybeAlign(1));
 }
 
 llvm::Value* UnitLowering::coerceValue(llvm::IRBuilder<>& builder, llvm::Value* v, llvm::Type* dstTy, bool isUnsigned) {

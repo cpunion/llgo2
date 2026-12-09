@@ -159,6 +159,14 @@ func BuildWithDepsAndAST(cp *frontend.CheckedPackage, deps map[string]*Package, 
 				if fn == nil {
 					continue
 				}
+				// Go blank functions/methods (`func _()`, `func (T) _()`) cannot be
+				// referenced or called; skip lowering them unless explicitly exported.
+				if d.Name != nil && d.Name.Value == "_" {
+					fm := cp.Meta.FuncByObj[fn]
+					if fm == nil || (fm.Export == "" && fm.WasmExport == "") {
+						continue
+					}
+				}
 				if isGenericFunc(fn, d) {
 					b.genericFuncs[fn] = d
 					continue
@@ -186,7 +194,10 @@ func BuildWithDepsAndAST(cp *frontend.CheckedPackage, deps map[string]*Package, 
 			if _, isGen := b.genericFuncs[fn]; isGen {
 				continue
 			}
-			fid := b.funcMap[fn]
+			fid, ok := b.funcMap[fn]
+			if !ok {
+				continue
+			}
 			if (b.pkg.Funcs[fid].Flags & FlagHasBody) == 0 {
 				continue
 			}
@@ -1357,6 +1368,9 @@ func (b *builder) registerFunc(fn *types2.Func, fd *syntax.FuncDecl) FuncID {
 	var linkSym StrID
 	var builtinOp directive.BuiltinOp
 	sym := FuncSymbol(fn)
+	if fn.Name() == "_" {
+		sym = fmt.Sprintf("%s$%d", sym, fid)
+	}
 	if fm := b.cp.Meta.FuncByObj[fn]; fm != nil {
 		if fm.NoInline {
 			flags |= FlagNoInline

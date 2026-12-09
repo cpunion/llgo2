@@ -151,3 +151,35 @@ var StaticCfg = Config{
 			len(cfgGlob.InitBytes), len(cfgGlob.InitRelocs))
 	}
 }
+
+func TestSkipDuplicateBlankFuncs(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f1 := `package blankdemo
+type T int
+func _() { var x [1]struct{}; _ = x[0] }
+func (T) _() {}
+func Keep() int { return 42 }
+`
+	f2 := `package blankdemo
+func _() { var y [1]struct{}; _ = y[0] }
+func (T) _() {}
+`
+	cp, err := frontend.ParseAndCheck(frontend.Config{
+		PkgPath:   "example.com/blankdemo",
+		GoVersion: "go1.24",
+		Target:    spec,
+	}, []frontend.SourceFile{
+		{Name: "a.go", Src: f1},
+		{Name: "b.go", Src: f2},
+	})
+	if err != nil {
+		t.Fatalf("ParseAndCheck failed: %v", err)
+	}
+	pkg := Build(cp)
+	if len(pkg.Funcs) != 1 || pkg.Str(pkg.Funcs[0].Name) != "Keep" {
+		t.Fatalf("expected only Keep func after skipping blank func _(), got %d funcs", len(pkg.Funcs))
+	}
+}
