@@ -107,13 +107,20 @@ jobs:
             suite: backend
             shard: 2
             shards: 3
-          - name: windows-arm64-integration
+          - name: windows-arm64-integration-1
             runner: windows-11-arm
             goos: windows
             goarch: arm64
             suite: integration
             shard: 0
-            shards: 1
+            shards: 2
+          - name: windows-arm64-integration-2
+            runner: windows-11-arm
+            goos: windows
+            goarch: arm64
+            suite: integration
+            shard: 1
+            shards: 2
     steps:
       - uses: actions/checkout@v4
 
@@ -369,12 +376,17 @@ jobs:
           PKG_JOBS=2
           if [[ "${{ matrix.goos }}" == "linux" ]]; then
             TEST_JOBS=3
+          elif [[ "${{ matrix.goos }}" == "windows" ]]; then
+            TEST_JOBS=1
+            PKG_JOBS=0
           fi
-          "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$TEST_JOBS" --pkg-jobs "$PKG_JOBS" --timeout 180
-          "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$TEST_JOBS" --pkg-jobs "$PKG_JOBS" --timeout 180 \
-            --include-prefix test/wasm/interface-domain \
-            --include-prefix test/wasm/reflect-method-alias \
-            --include-prefix test/wasm/reflect-method-value
+          "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$TEST_JOBS" --pkg-jobs "$PKG_JOBS" --shard-index "${{ matrix.shard }}" --shard-total "${{ matrix.shards }}" --timeout 180
+          if [[ "${{ matrix.shard }}" == "0" ]]; then
+            "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$TEST_JOBS" --pkg-jobs "$PKG_JOBS" --timeout 180 \
+              --include-prefix test/wasm/interface-domain \
+              --include-prefix test/wasm/reflect-method-alias \
+              --include-prefix test/wasm/reflect-method-value
+          fi
 
       - name: Run ported llgo _cmptest and _demo suites
         if: (matrix.suite == 'all' || matrix.suite == 'backend') && (matrix.shards == 1 || matrix.shard == 2)

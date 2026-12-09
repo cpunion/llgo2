@@ -2108,87 +2108,14 @@ func buildNativeFrameLayout(
 	ordered = append(ordered, ptrFields...)
 	ordered = append(ordered, scalarFields...)
 
-	var offset int64
-	var maxAlign int64 = ptrSize
-	var ptrData int64
-	hirFields := make([]hir.FieldDesc, len(ordered))
-	fl.Fields = make([]FrameField, len(ordered))
-
-	for i, pf := range ordered {
-		al := pf.align
-		if al <= 0 {
-			al = 1
-		}
-		if al > maxAlign {
-			maxAlign = al
-		}
-		offset = alignUp(offset, al)
-		fidx := int32(i)
-		if pf.bind != nil {
-			pf.bind(fidx)
-		}
-		fl.Fields[i] = FrameField{
-			Name:        pf.name,
-			Type:        pf.tid,
-			FieldIdx:    fidx,
-			Offset:      offset,
-			Size:        pf.size,
-			Align:       al,
-			HasPointers: pf.hasPointers,
-		}
-		hirFields[i] = hir.FieldDesc{
-			Name:   pkg.Intern(pf.name),
-			Type:   pf.tid,
-			Offset: offset,
-		}
-		endOff := offset + pf.size
-		if pf.hasPointers {
-			ptrData = endOff
-		}
-		offset = endOff
-	}
-
-	totalSize := alignUp(offset, maxAlign)
-	if totalSize < 24 {
-		totalSize = 24
-	}
-
-	numPtrWords := (ptrData + ptrSize - 1) / ptrSize
-	bitmap := make([]uint64, (numPtrWords+63)/64)
-	for _, f := range fl.Fields {
-		if !f.HasPointers {
-			continue
-		}
-		markTypePointerBits(pkg, f.Type, f.Offset, ptrSize, bitmap)
-	}
-
-	structTid := hir.TypeID(len(pkg.Types))
-	pkg.Types = append(pkg.Types, hir.TypeDesc{
-		Kind:        hir.TypeStruct,
-		Name:        pkg.Intern(fn.Name + "$frame"),
-		Size:        totalSize,
-		Align:       maxAlign,
-		HasPointers: ptrData > 0,
-		PtrBytes:    ptrData,
-		Fields:      hirFields,
-	})
-	ptrTid := hir.TypeID(len(pkg.Types))
-	pkg.Types = append(pkg.Types, hir.TypeDesc{
-		Kind:        hir.TypePointer,
-		Name:        pkg.Intern("*" + fn.Name + "$frame"),
-		Size:        ptrSize,
-		Align:       ptrSize,
-		Elem:        structTid,
-		HasPointers: true,
-		PtrBytes:    ptrSize,
-	})
-
-	fl.StructTypeID = structTid
-	fl.PtrTypeID = ptrTid
-	fl.Size = totalSize
-	fl.Align = maxAlign
-	fl.PtrData = ptrData
-	fl.PtrBitmap = bitmap
+	packed := packCoroFrameStruct(pkg, fn.Name, ordered, ptrSize, ptrSize, 24, uintptrEscapes, true)
+	fl.StructTypeID = packed.StructTypeID
+	fl.PtrTypeID = packed.PtrTypeID
+	fl.Size = packed.Size
+	fl.Align = packed.Align
+	fl.PtrData = packed.PtrData
+	fl.PtrBitmap = packed.PtrBitmap
+	fl.Fields = packed.Fields
 	return fl
 }
 
@@ -3349,7 +3276,18 @@ func LowerCrossPkgCoroBridge(
 	if len(sites) > 0 && !isTailSuspendPassthrough(orig, pkg, sites, resultType, isSkipLowerSym) {
 		return nil, false
 	}
+	return cloneAsCoroBridge(orig, paramTypes, rawPtrTid, ext.DirectCoroSyms, nil)
+}
 
+// cloneAsCoroBridge clones orig directly into `F$coro(tls, frame, args...) -> R`,
+// rewriting direct calls to symbols in directCoroSet to `$coro` tail-passing calls.
+func cloneAsCoroBridge(
+	orig *mir.Func,
+	paramTypes []hir.TypeID,
+	rawPtrTid hir.TypeID,
+	directCoroSet map[string]bool,
+	onDirectCoroCall func(sym string),
+) (*mir.Func, bool) {
 	bodyName := orig.Name + "$coro"
 	bf := mir.NewFunc(bodyName, orig.Target)
 	bf.Line = orig.Line
@@ -3396,7 +3334,10 @@ func LowerCrossPkgCoroBridge(
 				phis = append(phis, pendingPhi{origID: vid, newID: nv})
 			default:
 				oargs := orig.ValueArgs(vid)
-				if v.Op == mir.OpCall && v.AuxSym != "" && v.AuxSym != orig.Name && ext.DirectCoroSyms[v.AuxSym] {
+				if v.Op == mir.OpCall && v.AuxSym != "" && v.AuxSym != orig.Name && directCoroSet[v.AuxSym] {
+					if onDirectCoroCall != nil {
+						onDirectCoroCall(v.AuxSym)
+					}
 					nd := len(oargs)
 					var memArg mir.ValueID
 					if v.Op.RequiresMem() && nd > 0 {
@@ -3477,130 +3418,26 @@ func buildCoroBridge(
 	// bridge stack frame and zero redundant TLS lookup (and never double-count
 	// runtime.Callers skip frames!).
 	if len(orig.Blocks) <= 32 && len(orig.Values) <= 256 {
-		bodyName := orig.Name + "$coro"
-		bf := mir.NewFunc(bodyName, orig.Target)
-		bf.Line = orig.Line
-		bf.NoInline = orig.NoInline
-		bf.TargetFeatures = orig.TargetFeatures
-		bf.IsCoro = true
-		for bi := 1; bi < len(orig.Blocks); bi++ {
-			bf.NewBlock(orig.Blocks[bi].Label)
-		}
-		tlsP := bf.Emit(0, mir.OpParam, rawPtrTid, 0, ".tls", 0, orig.Line)
-		_ = bf.Emit(0, mir.OpParam, rawPtrTid, 1, ".frame", 0, orig.Line)
-		pMap := make(map[int]mir.ValueID, len(paramTypes))
-		for pi, pt := range paramTypes {
-			pMap[pi] = bf.Emit(0, mir.OpParam, pt, int64(pi+2), fmt.Sprintf("p%d", pi), 0, orig.Line)
-		}
-		vMap := make([]mir.ValueID, len(orig.Values))
-		for i := range vMap {
-			vMap[i] = mir.NoValue
-		}
-		type pendingPhi struct {
-			origID mir.ValueID
-			newID  mir.ValueID
-		}
-		var phis []pendingPhi
-		cloneOK := true
-		for bi := range orig.Blocks {
-			if !cloneOK {
-				break
+		var pendingExt []string
+		if bf, ok := cloneAsCoroBridge(orig, paramTypes, rawPtrTid, directCoroSet, func(sym string) {
+			if unitCoroSites == nil || len(unitCoroSites[sym]) == 0 {
+				pendingExt = append(pendingExt, sym)
 			}
-			blk := mir.BlockID(bi)
-			ob := &orig.Blocks[bi]
-			for _, vid := range ob.Values {
-				v := &orig.Values[vid]
-				switch v.Op {
-				case mir.OpInitMem:
-					vMap[vid] = 0
-				case mir.OpParam:
-					pid, ok := pMap[int(v.AuxInt)]
-					if !ok {
-						cloneOK = false
-						break
-					}
-					vMap[vid] = pid
-				case mir.OpPhi:
-					oargs := orig.ValueArgs(vid)
-					placeholder := make([]mir.ValueID, len(oargs))
-					nv := bf.Emit(blk, mir.OpPhi, v.Type, v.AuxInt, v.AuxSym, v.Flags, v.Line, placeholder...)
-					vMap[vid] = nv
-					phis = append(phis, pendingPhi{origID: vid, newID: nv})
-				default:
-					oargs := orig.ValueArgs(vid)
-					if v.Op == mir.OpCall && v.AuxSym != "" && v.AuxSym != orig.Name && directCoroSet[v.AuxSym] {
-						if unitCoroSites == nil || len(unitCoroSites[v.AuxSym]) == 0 {
-							if calledExtCoros != nil {
-								calledExtCoros[v.AuxSym] = true
-							}
-						}
-						nd := len(oargs)
-						var memArg mir.ValueID
-						if v.Op.RequiresMem() && nd > 0 {
-							nd--
-							memArg = vMap[oargs[nd]]
-						}
-						cArgs := make([]mir.ValueID, 0, 2+nd+1)
-						cArgs = append(cArgs, tlsP, bf.Emit(blk, mir.OpConstNil, rawPtrTid, 0, "", 0, 0))
-						for k := 0; k < nd; k++ {
-							cArgs = append(cArgs, vMap[oargs[k]])
-						}
-						if v.Op.RequiresMem() {
-							cArgs = append(cArgs, memArg)
-						}
-						vMap[vid] = bf.Emit(blk, mir.OpCall, v.Type, v.AuxInt, v.AuxSym+"$coro", v.Flags, v.Line, cArgs...)
-					} else {
-						nargs := make([]mir.ValueID, len(oargs))
-						for k, a := range oargs {
-							nargs[k] = vMap[a]
-						}
-						vMap[vid] = bf.Emit(blk, v.Op, v.Type, v.AuxInt, v.AuxSym, v.Flags, v.Line, nargs...)
-					}
+		}); ok {
+			if calledExtCoros != nil {
+				for _, sym := range pendingExt {
+					calledExtCoros[sym] = true
 				}
 			}
-			if !cloneOK {
-				break
-			}
-			switch ob.Term {
-			case mir.TermJump:
-				bf.SetJump(blk, ob.Succs[0])
-			case mir.TermBranch:
-				bf.SetBranch(blk, vMap[ob.Cond], ob.Succs[0], ob.Succs[1])
-			case mir.TermReturn:
-				rv := mir.NoValue
-				if ob.RetVal != mir.NoValue {
-					rv = vMap[ob.RetVal]
-				}
-				rm := mir.NoValue
-				if ob.TermMem != mir.NoValue {
-					rm = vMap[ob.TermMem]
-				}
-				bf.SetReturn(blk, rv, rm)
-			case mir.TermUnreachable:
-				bf.Blocks[blk].Term = mir.TermUnreachable
-			default:
-				cloneOK = false
-			}
-		}
-		if cloneOK {
-			for _, pp := range phis {
-				oargs := orig.ValueArgs(pp.origID)
-				pv := &bf.Values[pp.newID]
-				for k, a := range oargs {
-					bf.Args[pv.ArgOff+uint32(k)] = vMap[a]
-				}
-			}
-			if err := mir.Verify(bf); err == nil {
-				return &NativeCoroFunc{
-					OrigName:    orig.Name,
-					BodyName:    bodyName,
-					ParamTypes:  paramTypes,
-					ResultType:  resultType,
-					FramePtrTid: rawPtrTid,
-					WrapperFunc: orig,
-					BodyFunc:    bf,
-				}, nil
-			}
+			return &NativeCoroFunc{
+				OrigName:    orig.Name,
+				BodyName:    bf.Name,
+				ParamTypes:  paramTypes,
+				ResultType:  resultType,
+				FramePtrTid: rawPtrTid,
+				WrapperFunc: orig,
+				BodyFunc:    bf,
+			}, nil
 		}
 	}
 

@@ -285,7 +285,7 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 	}
 
 	// 2. Compute immediate dominators over fn.Blocks (Cooper-Harvey-Kennedy).
-	idom := computeIDom(fn)
+	idom := mir.ComputeDomTree(fn).IDom
 
 	nonNegSlots := findNonNegativeSlots(fn)
 
@@ -473,10 +473,10 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 				break
 			}
 			next := idom[cur]
-			if next < 0 || next == cur {
+			if next == mir.NoBlock || int(next) == cur {
 				break
 			}
-			cur = next
+			cur = int(next)
 		}
 
 		cur = bi
@@ -495,10 +495,10 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 				break
 			}
 			next := idom[cur]
-			if next < 0 || next == cur {
+			if next == mir.NoBlock || int(next) == cur {
 				break
 			}
-			cur = next
+			cur = int(next)
 		}
 		return false
 	}
@@ -637,83 +637,6 @@ func bitmaskUpperBound(fn *mir.Func, id mir.ValueID) (int64, bool) {
 		}
 	}
 	return 0, false
-}
-
-// computeIDom computes immediate dominator indices for each block in fn.Blocks
-// using the iterative Cooper-Harvey-Kennedy algorithm (entry = block 0).
-func computeIDom(fn *mir.Func) []int {
-	nb := len(fn.Blocks)
-	idom := make([]int, nb)
-	for i := range idom {
-		idom[i] = -1
-	}
-	if nb == 0 {
-		return idom
-	}
-	// Compute RPO ordering from block 0.
-	visited := make([]bool, nb)
-	post := make([]int, 0, nb)
-	var dfs func(int)
-	dfs = func(u int) {
-		visited[u] = true
-		for _, s := range fn.Blocks[u].Succs {
-			si := int(s)
-			if si >= 0 && si < nb && !visited[si] {
-				dfs(si)
-			}
-		}
-		post = append(post, u)
-	}
-	dfs(0)
-	rpo := make([]int, len(post))
-	rpoIdx := make([]int, nb)
-	for i := range rpoIdx {
-		rpoIdx[i] = -1
-	}
-	for i := 0; i < len(post); i++ {
-		b := post[len(post)-1-i]
-		rpo[i] = b
-		rpoIdx[b] = i
-	}
-	intersect := func(b1, b2 int) int {
-		f1, f2 := b1, b2
-		for f1 != f2 {
-			for rpoIdx[f1] > rpoIdx[f2] {
-				f1 = idom[f1]
-			}
-			for rpoIdx[f2] > rpoIdx[f1] {
-				f2 = idom[f2]
-			}
-		}
-		return f1
-	}
-	idom[0] = 0
-	changed := true
-	for changed {
-		changed = false
-		for _, b := range rpo {
-			if b == 0 {
-				continue
-			}
-			newIDom := -1
-			for _, p := range fn.Blocks[b].Preds {
-				pi := int(p)
-				if pi < 0 || pi >= nb || idom[pi] == -1 {
-					continue
-				}
-				if newIDom == -1 {
-					newIDom = pi
-				} else {
-					newIDom = intersect(pi, newIDom)
-				}
-			}
-			if newIDom != -1 && idom[b] != newIDom {
-				idom[b] = newIDom
-				changed = true
-			}
-		}
-	}
-	return idom
 }
 
 func canonicalSource(fn *mir.Func, id mir.ValueID) mir.ValueID {

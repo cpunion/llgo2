@@ -310,44 +310,8 @@ func (b *builder) getOrCreateVTable(srcType types2.Type, iface *types2.Interface
 			if fn == nil {
 				continue
 			}
-			sym := FuncSymbol(fn)
-			isIfaceMethod := false
-			if sig, ok := fn.Type().(*types2.Signature); ok && sig.Recv() != nil {
-				if _, ok := sig.Recv().Type().Underlying().(*types2.Interface); ok {
-					isIfaceMethod = true
-				}
-			}
-			if !isIfaceMethod {
-				origFn := fn.Origin()
-				if fd, isGen := b.genericFuncs[origFn]; isGen {
-					ownerT := srcType
-					if len(index) > 1 {
-						ownerT = walkFieldChainType(srcType, index[:len(index)-1])
-					}
-					if targs := extractRecvTypeArgs(ownerT); len(targs) > 0 {
-						fid := b.instantiateGenericFunc(origFn, fd, targs)
-						sym = b.pkg.Str(b.pkg.Funcs[fid].Sym)
-					}
-				} else if fid, ok := b.funcMap[fn]; ok {
-					sym = b.pkg.Str(b.pkg.Funcs[fid].Sym)
-				} else {
-					sym = b.pkg.Str(b.recordExternalFunc(fn))
-				}
-			}
-			// Synthesize a pointer-receiver wrapper thunk if promoted through embedded
-			// fields (len(index) > 1) or if concrete method takes a value receiver T
-			// (unless T is a DirectIface pointer-shaped value like func/map/chan boxed
-			// directly without an outer pointer).
-			if len(index) > 1 {
-				sym = b.getOrCreatePromotedWrapper(srcType, cSym, fn, index, sym, false)
-			} else if sig, ok := fn.Type().(*types2.Signature); ok && sig.Recv() != nil {
-				if _, recvIsPtr := sig.Recv().Type().(*types2.Pointer); !recvIsPtr {
-					_, srcIsPtr := types2.Unalias(srcType).(*types2.Pointer)
-					if srcIsPtr || !isDirectIfaceValueType(sig.Recv().Type()) {
-						sym = b.getOrCreateValRecvWrapper(fn, sym, !srcIsPtr && isDirectIfaceAggregate(sig.Recv().Type(), 0))
-					}
-				}
-			}
+			origSym := b.resolveVTableMethodSym(srcType, fn, index)
+			sym, _ := b.wrapVTableMethodSym(srcType, cSym, fn, index, origSym, false)
 			mSyms[i] = b.pkg.Intern(sym)
 		}
 	}
@@ -368,55 +332,8 @@ func (b *builder) getOrCreateVTable(srcType types2.Type, iface *types2.Interface
 			lookupPkg = b.cp.Pkg
 		}
 		_, index, _ := types2.LookupFieldOrMethod(srcType, true, lookupPkg, fn.Name())
-		sym := FuncSymbol(fn)
-		isIfaceMethod := false
-		if sig, ok := fn.Type().(*types2.Signature); ok && sig.Recv() != nil {
-			if _, ok := sig.Recv().Type().Underlying().(*types2.Interface); ok {
-				isIfaceMethod = true
-			}
-		}
-		if !isIfaceMethod {
-			origFn := fn.Origin()
-			if fd, isGen := b.genericFuncs[origFn]; isGen {
-				ownerT := srcType
-				if len(index) > 1 {
-					ownerT = walkFieldChainType(srcType, index[:len(index)-1])
-				}
-				if targs := extractRecvTypeArgs(ownerT); len(targs) > 0 {
-					fid := b.instantiateGenericFunc(origFn, fd, targs)
-					sym = b.pkg.Str(b.pkg.Funcs[fid].Sym)
-				}
-			} else if fid, ok := b.funcMap[fn]; ok {
-				sym = b.pkg.Str(b.pkg.Funcs[fid].Sym)
-			} else {
-				sym = b.pkg.Str(b.recordExternalFunc(fn))
-			}
-		}
-		origSym := sym
-		directSym := sym
-		if len(index) > 1 {
-			_, srcIsPtr := types2.Unalias(srcType).(*types2.Pointer)
-			sym = b.getOrCreatePromotedWrapper(srcType, cSym, fn, index, origSym, false)
-			if srcIsPtr {
-				directSym = sym
-			} else {
-				directSym = b.getOrCreatePromotedWrapper(srcType, cSym, fn, index, origSym, true)
-			}
-		} else if sig, ok := fn.Type().(*types2.Signature); ok && sig.Recv() != nil {
-			if _, recvIsPtr := sig.Recv().Type().(*types2.Pointer); !recvIsPtr {
-				_, srcIsPtr := types2.Unalias(srcType).(*types2.Pointer)
-				if srcIsPtr || !isDirectIfaceValueType(sig.Recv().Type()) {
-					sym = b.getOrCreateValRecvWrapper(fn, origSym, !srcIsPtr && isDirectIfaceAggregate(sig.Recv().Type(), 0))
-				}
-				if srcIsPtr {
-					directSym = sym
-				} else if strings.HasPrefix(origSym, "simd/archsimd.") || strings.HasPrefix(origSym, "simd.") {
-					directSym = b.getOrCreateValDirectWrapper(fn, origSym)
-				} else {
-					directSym = origSym
-				}
-			}
-		}
+		origSym := b.resolveVTableMethodSym(srcType, fn, index)
+		sym, directSym := b.wrapVTableMethodSym(srcType, cSym, fn, index, origSym, true)
 		allMNames = append(allMNames, b.pkg.Intern(canonicalMethodKey(fn)))
 		allMSyms = append(allMSyms, b.pkg.Intern(sym))
 		allMDirectSyms = append(allMDirectSyms, b.pkg.Intern(directSym))
@@ -748,6 +665,218 @@ func (fb *funcBuilder) makeTypeAssertExpr(targetT types2.Type, xExpr Expr, resTi
 	}
 }
 
+// resolveVTableMethodSym resolves the concrete callee symbol for method fn on
+// srcType (instantiating local generic methods or recording externals as needed).
+func (b *builder) resolveVTableMethodSym(srcType types2.Type, fn *types2.Func, index []int) string {
+	sym := FuncSymbol(fn)
+	if sig, ok := fn.Type().(*types2.Signature); ok && sig.Recv() != nil {
+		if _, ok := sig.Recv().Type().Underlying().(*types2.Interface); ok {
+			return sym
+		}
+	}
+	origFn := fn.Origin()
+	if fd, isGen := b.genericFuncs[origFn]; isGen {
+		ownerT := srcType
+		if len(index) > 1 {
+			ownerT = walkFieldChainType(srcType, index[:len(index)-1])
+		}
+		if targs := extractRecvTypeArgs(ownerT); len(targs) > 0 {
+			fid := b.instantiateGenericFunc(origFn, fd, targs)
+			return b.pkg.Str(b.pkg.Funcs[fid].Sym)
+		}
+	} else if fid, ok := b.funcMap[fn]; ok {
+		return b.pkg.Str(b.pkg.Funcs[fid].Sym)
+	} else {
+		return b.pkg.Str(b.recordExternalFunc(fn))
+	}
+	return sym
+}
+
+// wrapVTableMethodSym synthesizes the interface-dispatch wrapper (Ifn) and, when
+// needDirect is true, the direct-callable wrapper (Tfn) for method fn on srcType.
+func (b *builder) wrapVTableMethodSym(srcType types2.Type, cSym string, fn *types2.Func, index []int, origSym string, needDirect bool) (ifaceSym, directSym string) {
+	ifaceSym = origSym
+	directSym = origSym
+	if len(index) > 1 {
+		_, srcIsPtr := types2.Unalias(srcType).(*types2.Pointer)
+		ifaceSym = b.getOrCreatePromotedWrapper(srcType, cSym, fn, index, origSym, false)
+		if needDirect {
+			if srcIsPtr {
+				directSym = ifaceSym
+			} else {
+				directSym = b.getOrCreatePromotedWrapper(srcType, cSym, fn, index, origSym, true)
+			}
+		}
+		return ifaceSym, directSym
+	}
+	if sig, ok := fn.Type().(*types2.Signature); ok && sig.Recv() != nil {
+		if _, recvIsPtr := sig.Recv().Type().(*types2.Pointer); !recvIsPtr {
+			_, srcIsPtr := types2.Unalias(srcType).(*types2.Pointer)
+			if srcIsPtr || !isDirectIfaceValueType(sig.Recv().Type()) {
+				ifaceSym = b.getOrCreateValRecvWrapper(fn, origSym, !srcIsPtr && isDirectIfaceAggregate(sig.Recv().Type(), 0))
+			}
+			if needDirect {
+				if srcIsPtr {
+					directSym = ifaceSym
+				} else if strings.HasPrefix(origSym, "simd/archsimd.") || strings.HasPrefix(origSym, "simd.") {
+					directSym = b.getOrCreateValDirectWrapper(fn, origSym)
+				}
+			}
+		}
+	}
+	return ifaceSym, directSym
+}
+
+// appendSigForwardParams appends parameter locals and result types from sig
+// (optionally including sig.Recv() first) to a forwarding wrapper.
+func (b *builder) appendSigForwardParams(body *FuncBody, pNames *[]StrID, pTypes *[]TypeID, sig *types2.Signature, includeRecv bool, resolve func(types2.Type) types2.Type) (args []Expr, rTypes []TypeID) {
+	if sig == nil {
+		return nil, nil
+	}
+	if resolve == nil {
+		resolve = func(t types2.Type) types2.Type { return t }
+	}
+	if includeRecv && sig.Recv() != nil {
+		pt := b.internType(resolve(sig.Recv().Type()))
+		pn := b.pkg.Intern(".recv")
+		*pNames = append(*pNames, pn)
+		*pTypes = append(*pTypes, pt)
+		idx := int32(len(body.Locals))
+		body.Locals = append(body.Locals, LocalVar{Name: pn, Type: pt, IsParam: true})
+		args = append(args, Expr{Kind: ExprLocal, Type: pt, LocalIdx: idx})
+	}
+	for i := 0; i < sig.Params().Len(); i++ {
+		p := sig.Params().At(i)
+		pt := b.internType(resolve(p.Type()))
+		pn := b.pkg.Intern(p.Name())
+		*pNames = append(*pNames, pn)
+		*pTypes = append(*pTypes, pt)
+		idx := int32(len(body.Locals))
+		body.Locals = append(body.Locals, LocalVar{Name: pn, Type: pt, IsParam: true})
+		args = append(args, Expr{Kind: ExprLocal, Type: pt, LocalIdx: idx})
+	}
+	for i := 0; i < sig.Results().Len(); i++ {
+		rTypes = append(rTypes, b.internType(resolve(sig.Results().At(i).Type())))
+	}
+	return args, rTypes
+}
+
+// appendMonoForwardParams appends parameter locals (starting at startParam) and
+// result types from an already-instantiated local FuncID to a forwarding wrapper.
+func (b *builder) appendMonoForwardParams(body *FuncBody, pNames *[]StrID, pTypes *[]TypeID, monoFID FuncID, startParam int) (args []Expr, rTypes []TypeID) {
+	monoFS := b.pkg.Funcs[monoFID]
+	for i := startParam; i < len(monoFS.ParamTypes); i++ {
+		pt := monoFS.ParamTypes[i]
+		pn := b.pkg.Intern(fmt.Sprintf("p%d", i-startParam))
+		if i < len(monoFS.ParamNames) && monoFS.ParamNames[i] != 0 {
+			pn = monoFS.ParamNames[i]
+		}
+		*pNames = append(*pNames, pn)
+		*pTypes = append(*pTypes, pt)
+		idx := int32(len(body.Locals))
+		body.Locals = append(body.Locals, LocalVar{Name: pn, Type: pt, IsParam: true})
+		args = append(args, Expr{Kind: ExprLocal, Type: pt, LocalIdx: idx})
+	}
+	rTypes = append(rTypes, monoFS.ResultTypes...)
+	return args, rTypes
+}
+
+func (b *builder) forwardResultType(rTypes []TypeID) TypeID {
+	if len(rTypes) == 1 {
+		return rTypes[0]
+	}
+	if len(rTypes) > 1 {
+		return b.internTupleTypes(rTypes)
+	}
+	return 0
+}
+
+// buildForwardCallExpr constructs the forwarding call expression for a wrapper/thunk.
+// When origSym is non-empty, external calls intern origSym directly; otherwise
+// b.recordExternalFunc(fn) is used.
+func (b *builder) buildForwardCallExpr(fn *types2.Func, sig *types2.Signature, ifaceRecv types2.Type, monoFID FuncID, hasMono bool, origSym string, callArgs []Expr, retTid TypeID) Expr {
+	if ifaceRecv != nil {
+		if recvIface, isIface := ifaceRecv.Underlying().(*types2.Interface); isIface {
+			mIdx := findInterfaceMethodSlot(recvIface, fn)
+			return Expr{Kind: ExprIfaceCall, Type: retTid, FieldIdx: int32(mIdx), StrVal: b.pkg.Intern(fn.Name()), Args: callArgs}
+		}
+	}
+	if sig != nil && sig.Recv() != nil {
+		if recvIface, isIface := sig.Recv().Type().Underlying().(*types2.Interface); isIface {
+			mIdx := findInterfaceMethodSlot(recvIface, fn)
+			return Expr{Kind: ExprIfaceCall, Type: retTid, FieldIdx: int32(mIdx), StrVal: b.pkg.Intern(fn.Name()), Args: callArgs}
+		}
+	}
+	if hasMono {
+		return Expr{Kind: ExprCall, Type: retTid, FuncRef: monoFID, Args: callArgs}
+	}
+	if origFID, ok := b.funcMap[fn]; ok {
+		return Expr{Kind: ExprCall, Type: retTid, FuncRef: origFID, Args: callArgs}
+	}
+	var extSym StrID
+	if origSym != "" {
+		extSym = b.pkg.Intern(origSym)
+	} else {
+		extSym = b.recordExternalFunc(fn)
+	}
+	return Expr{Kind: ExprExtCall, Type: retTid, ExtSym: extSym, Args: callArgs}
+}
+
+// emitForwardWrapperFunc finalizes body statements, propagates FlagUintptrEscapes
+// (and optional source line), and registers a synthesized forwarding wrapper.
+func (b *builder) emitForwardWrapperFunc(fid FuncID, wrapSym string, pNames []StrID, pTypes []TypeID, rTypes []TypeID, body *FuncBody, callExpr Expr, fn *types2.Func, propagateLine bool) {
+	if len(rTypes) > 0 {
+		body.Stmts = []Stmt{{Kind: StmtReturn, Expr: callExpr}}
+	} else {
+		body.Stmts = []Stmt{{Kind: StmtExpr, Expr: callExpr}, {Kind: StmtReturn}}
+	}
+	flags := FlagHasBody | FlagExportableBody
+	var targetLine uint32
+	if callExpr.Kind == ExprCall && int(callExpr.FuncRef) < len(b.pkg.Funcs) {
+		callee := b.pkg.Funcs[callExpr.FuncRef]
+		if (callee.Flags & FlagUintptrEscapes) != 0 {
+			flags |= FlagUintptrEscapes
+		}
+		if propagateLine {
+			targetLine = callee.Line
+		}
+	} else {
+		if callExpr.Kind == ExprExtCall {
+			for i := range b.pkg.Externals {
+				if b.pkg.Externals[i].Sym == callExpr.ExtSym {
+					if (b.pkg.Externals[i].Flags & FlagUintptrEscapes) != 0 {
+						flags |= FlagUintptrEscapes
+					}
+					break
+				}
+			}
+		}
+		if fn != nil {
+			if origFID, ok := b.funcMap[fn]; ok && int(origFID) < len(b.pkg.Funcs) {
+				if (b.pkg.Funcs[origFID].Flags & FlagUintptrEscapes) != 0 {
+					flags |= FlagUintptrEscapes
+				}
+				if propagateLine {
+					targetLine = b.pkg.Funcs[origFID].Line
+				}
+			} else if propagateLine {
+				targetLine = b.encodePos(fn.Pos())
+			}
+		}
+	}
+	b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
+		ID:          fid,
+		Name:        b.pkg.Intern(wrapSym),
+		Sym:         b.pkg.Intern(wrapSym),
+		ParamNames:  pNames,
+		ParamTypes:  pTypes,
+		ResultTypes: rTypes,
+		Flags:       flags,
+		Line:        targetLine,
+	})
+	b.pkg.Bodies[fid] = body
+}
+
 func (b *builder) getOrCreateValRecvWrapper(fn *types2.Func, origSym string, directIface bool) string {
 	key := origSym
 	wrapSym := origSym + "$iface"
@@ -783,57 +912,12 @@ func (b *builder) getOrCreateValRecvWrapper(fn *types2.Func, origSym string, dir
 			Args: []Expr{recvLocal},
 		}
 	}
-	callArgs := []Expr{recvArg}
-	for i := 0; i < sig.Params().Len(); i++ {
-		p := sig.Params().At(i)
-		pt := b.internType(p.Type())
-		pn := b.pkg.Intern(p.Name())
-		pNames = append(pNames, pn)
-		pTypes = append(pTypes, pt)
-		idx := int32(len(body.Locals))
-		body.Locals = append(body.Locals, LocalVar{Name: pn, Type: pt, IsParam: true})
-		callArgs = append(callArgs, Expr{Kind: ExprLocal, Type: pt, LocalIdx: idx})
-	}
-	var rTypes []TypeID
-	for i := 0; i < sig.Results().Len(); i++ {
-		rTypes = append(rTypes, b.internType(sig.Results().At(i).Type()))
-	}
-	var retTid TypeID
-	if len(rTypes) == 1 {
-		retTid = rTypes[0]
-	} else if len(rTypes) > 1 {
-		retTid = b.internTupleTypes(rTypes)
-	}
-	var callExpr Expr
-	if sig != nil && sig.Recv() != nil {
-		if recvIface, isIface := sig.Recv().Type().Underlying().(*types2.Interface); isIface {
-			mIdx := findInterfaceMethodSlot(recvIface, fn)
-			callExpr = Expr{Kind: ExprIfaceCall, Type: retTid, FieldIdx: int32(mIdx), StrVal: b.pkg.Intern(fn.Name()), Args: callArgs}
-		}
-	}
-	if callExpr.Kind != ExprInvalid {
-	} else if monoFID, ok := b.monoMap[origSym]; ok {
-		callExpr = Expr{Kind: ExprCall, Type: retTid, FuncRef: monoFID, Args: callArgs}
-	} else if origFID, ok := b.funcMap[fn]; ok {
-		callExpr = Expr{Kind: ExprCall, Type: retTid, FuncRef: origFID, Args: callArgs}
-	} else {
-		callExpr = Expr{Kind: ExprExtCall, Type: retTid, ExtSym: b.pkg.Intern(origSym), Args: callArgs}
-	}
-	if len(rTypes) > 0 {
-		body.Stmts = []Stmt{{Kind: StmtReturn, Expr: callExpr}}
-	} else {
-		body.Stmts = []Stmt{{Kind: StmtExpr, Expr: callExpr}, {Kind: StmtReturn}}
-	}
-	b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
-		ID:          fid,
-		Name:        b.pkg.Intern(wrapSym),
-		Sym:         b.pkg.Intern(wrapSym),
-		ParamNames:  pNames,
-		ParamTypes:  pTypes,
-		ResultTypes: rTypes,
-		Flags:       FlagHasBody | FlagExportableBody,
-	})
-	b.pkg.Bodies[fid] = body
+	restArgs, rTypes := b.appendSigForwardParams(body, &pNames, &pTypes, sig, false, nil)
+	callArgs := append([]Expr{recvArg}, restArgs...)
+	retTid := b.forwardResultType(rTypes)
+	monoFID, hasMono := b.monoMap[origSym]
+	callExpr := b.buildForwardCallExpr(fn, sig, nil, monoFID, hasMono, origSym, callArgs, retTid)
+	b.emitForwardWrapperFunc(fid, wrapSym, pNames, pTypes, rTypes, body, callExpr, fn, false)
 	return wrapSym
 }
 
@@ -859,43 +943,11 @@ func (b *builder) getOrCreateValDirectWrapper(fn *types2.Func, origSym string) s
 			{Name: b.pkg.Intern(".recv"), Type: recvValTid, IsParam: true},
 		},
 	}
-	callArgs := []Expr{{Kind: ExprLocal, Type: recvValTid, LocalIdx: 0}}
-	for i := 0; i < sig.Params().Len(); i++ {
-		p := sig.Params().At(i)
-		pt := b.internType(p.Type())
-		pn := b.pkg.Intern(p.Name())
-		pNames = append(pNames, pn)
-		pTypes = append(pTypes, pt)
-		idx := int32(len(body.Locals))
-		body.Locals = append(body.Locals, LocalVar{Name: pn, Type: pt, IsParam: true})
-		callArgs = append(callArgs, Expr{Kind: ExprLocal, Type: pt, LocalIdx: idx})
-	}
-	var rTypes []TypeID
-	for i := 0; i < sig.Results().Len(); i++ {
-		rTypes = append(rTypes, b.internType(sig.Results().At(i).Type()))
-	}
-	var retTid TypeID
-	if len(rTypes) == 1 {
-		retTid = rTypes[0]
-	} else if len(rTypes) > 1 {
-		retTid = b.internTupleTypes(rTypes)
-	}
+	restArgs, rTypes := b.appendSigForwardParams(body, &pNames, &pTypes, sig, false, nil)
+	callArgs := append([]Expr{{Kind: ExprLocal, Type: recvValTid, LocalIdx: 0}}, restArgs...)
+	retTid := b.forwardResultType(rTypes)
 	callExpr := Expr{Kind: ExprExtCall, Type: retTid, ExtSym: b.pkg.Intern(origSym), Args: callArgs}
-	if len(rTypes) > 0 {
-		body.Stmts = []Stmt{{Kind: StmtReturn, Expr: callExpr}}
-	} else {
-		body.Stmts = []Stmt{{Kind: StmtExpr, Expr: callExpr}, {Kind: StmtReturn}}
-	}
-	b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
-		ID:          fid,
-		Name:        b.pkg.Intern(wrapSym),
-		Sym:         b.pkg.Intern(wrapSym),
-		ParamNames:  pNames,
-		ParamTypes:  pTypes,
-		ResultTypes: rTypes,
-		Flags:       FlagHasBody | FlagExportableBody,
-	})
-	b.pkg.Bodies[fid] = body
+	b.emitForwardWrapperFunc(fid, wrapSym, pNames, pTypes, rTypes, body, callExpr, fn, false)
 	return wrapSym
 }
 
@@ -1000,66 +1052,12 @@ func (b *builder) getOrCreatePromotedWrapper(srcType types2.Type, cSym string, f
 		}
 	}
 
-	callArgs := []Expr{curExpr}
-	for i := 0; i < sig.Params().Len(); i++ {
-		p := sig.Params().At(i)
-		pt := b.internType(p.Type())
-		pn := b.pkg.Intern(p.Name())
-		pNames = append(pNames, pn)
-		pTypes = append(pTypes, pt)
-		idx := int32(len(body.Locals))
-		body.Locals = append(body.Locals, LocalVar{Name: pn, Type: pt, IsParam: true})
-		callArgs = append(callArgs, Expr{Kind: ExprLocal, Type: pt, LocalIdx: idx})
-	}
-	var rTypes []TypeID
-	for i := 0; i < sig.Results().Len(); i++ {
-		rTypes = append(rTypes, b.internType(sig.Results().At(i).Type()))
-	}
-	var retTid TypeID
-	if len(rTypes) == 1 {
-		retTid = rTypes[0]
-	} else if len(rTypes) > 1 {
-		retTid = b.internTupleTypes(rTypes)
-	}
-	var callExpr Expr
-	if recvIface, isIface := curT.Underlying().(*types2.Interface); isIface {
-		mIdx := 0
-		for i, im := range sortedInterfaceMethods(recvIface) {
-			if im.Name() == fn.Name() {
-				mIdx = i
-				break
-			}
-		}
-		callExpr = Expr{Kind: ExprIfaceCall, Type: retTid, FieldIdx: int32(mIdx), StrVal: b.pkg.Intern(fn.Name()), Args: callArgs}
-	} else if sig != nil && sig.Recv() != nil {
-		if recvIface, isIface := sig.Recv().Type().Underlying().(*types2.Interface); isIface {
-			mIdx := findInterfaceMethodSlot(recvIface, fn)
-			callExpr = Expr{Kind: ExprIfaceCall, Type: retTid, FieldIdx: int32(mIdx), StrVal: b.pkg.Intern(fn.Name()), Args: callArgs}
-		}
-	}
-	if callExpr.Kind != ExprInvalid {
-	} else if monoFID, ok := b.monoMap[origSym]; ok {
-		callExpr = Expr{Kind: ExprCall, Type: retTid, FuncRef: monoFID, Args: callArgs}
-	} else if origFID, ok := b.funcMap[fn]; ok {
-		callExpr = Expr{Kind: ExprCall, Type: retTid, FuncRef: origFID, Args: callArgs}
-	} else {
-		callExpr = Expr{Kind: ExprExtCall, Type: retTid, ExtSym: b.pkg.Intern(origSym), Args: callArgs}
-	}
-	if len(rTypes) > 0 {
-		body.Stmts = []Stmt{{Kind: StmtReturn, Expr: callExpr}}
-	} else {
-		body.Stmts = []Stmt{{Kind: StmtExpr, Expr: callExpr}, {Kind: StmtReturn}}
-	}
-	b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
-		ID:          fid,
-		Name:        b.pkg.Intern(wrapSym),
-		Sym:         b.pkg.Intern(wrapSym),
-		ParamNames:  pNames,
-		ParamTypes:  pTypes,
-		ResultTypes: rTypes,
-		Flags:       FlagHasBody | FlagExportableBody,
-	})
-	b.pkg.Bodies[fid] = body
+	restArgs, rTypes := b.appendSigForwardParams(body, &pNames, &pTypes, sig, false, nil)
+	callArgs := append([]Expr{curExpr}, restArgs...)
+	retTid := b.forwardResultType(rTypes)
+	monoFID, hasMono := b.monoMap[origSym]
+	callExpr := b.buildForwardCallExpr(fn, sig, curT, monoFID, hasMono, origSym, callArgs, retTid)
+	b.emitForwardWrapperFunc(fid, wrapSym, pNames, pTypes, rTypes, body, callExpr, fn, false)
 	return wrapSym
 }
 
@@ -1143,100 +1141,26 @@ func (b *builder) getOrCreateMethodExprThunk(fn *types2.Func, recvT types2.Type,
 	var restArgs []Expr
 	var rTypes []TypeID
 	if hasMono {
-		monoFS := b.pkg.Funcs[monoFID]
-		for i := 1; i < len(monoFS.ParamTypes); i++ {
-			pt := monoFS.ParamTypes[i]
-			pn := b.pkg.Intern(fmt.Sprintf("p%d", i-1))
-			if i < len(monoFS.ParamNames) && monoFS.ParamNames[i] != 0 {
-				pn = monoFS.ParamNames[i]
-			}
-			pNames = append(pNames, pn)
-			pTypes = append(pTypes, pt)
-			idx := int32(len(body.Locals))
-			body.Locals = append(body.Locals, LocalVar{Name: pn, Type: pt, IsParam: true})
-			restArgs = append(restArgs, Expr{Kind: ExprLocal, Type: pt, LocalIdx: idx})
-		}
-		rTypes = append(rTypes, monoFS.ResultTypes...)
-	} else if sig != nil {
-		for i := 0; i < sig.Params().Len(); i++ {
-			p := sig.Params().At(i)
-			pt := b.internType(resolve(p.Type()))
-			pn := b.pkg.Intern(p.Name())
-			pNames = append(pNames, pn)
-			pTypes = append(pTypes, pt)
-			idx := int32(len(body.Locals))
-			body.Locals = append(body.Locals, LocalVar{Name: pn, Type: pt, IsParam: true})
-			restArgs = append(restArgs, Expr{Kind: ExprLocal, Type: pt, LocalIdx: idx})
-		}
-		for i := 0; i < sig.Results().Len(); i++ {
-			rTypes = append(rTypes, b.internType(resolve(sig.Results().At(i).Type())))
-		}
+		restArgs, rTypes = b.appendMonoForwardParams(body, &pNames, &pTypes, monoFID, 1)
+	} else {
+		restArgs, rTypes = b.appendSigForwardParams(body, &pNames, &pTypes, sig, false, resolve)
 	}
-	var retTid TypeID
-	if len(rTypes) == 1 {
-		retTid = rTypes[0]
-	} else if len(rTypes) > 1 {
-		retTid = b.internTupleTypes(rTypes)
-	}
+	retTid := b.forwardResultType(rTypes)
 
-	var callExpr Expr
-	if recvIface, isIface := curT.Underlying().(*types2.Interface); isIface {
-		mIdx := findInterfaceMethodSlot(recvIface, fn)
-		callArgs := append([]Expr{recvExpr}, restArgs...)
-		callExpr = Expr{Kind: ExprIfaceCall, Type: retTid, FieldIdx: int32(mIdx), StrVal: b.pkg.Intern(fn.Name()), Args: callArgs}
-	} else {
-		if sig != nil && sig.Recv() != nil {
-			wantRecvT := resolve(sig.Recv().Type())
-			if _, wantPtr := wantRecvT.(*types2.Pointer); wantPtr {
-				if _, havePtr := curT.Underlying().(*types2.Pointer); !havePtr {
-					body.Locals[1].Escapes = true
-					recvExpr = Expr{Kind: ExprAddr, Type: b.internPointerTo(recvExpr.Type), Args: []Expr{recvExpr}}
-				}
-			} else if _, havePtr := curT.Underlying().(*types2.Pointer); havePtr {
-				recvExpr = Expr{Kind: ExprDeref, Type: b.pkg.Types[recvExpr.Type].Elem, Args: []Expr{recvExpr}}
+	if _, isIface := curT.Underlying().(*types2.Interface); !isIface && sig != nil && sig.Recv() != nil {
+		wantRecvT := resolve(sig.Recv().Type())
+		if _, wantPtr := wantRecvT.(*types2.Pointer); wantPtr {
+			if _, havePtr := curT.Underlying().(*types2.Pointer); !havePtr {
+				body.Locals[1].Escapes = true
+				recvExpr = Expr{Kind: ExprAddr, Type: b.internPointerTo(recvExpr.Type), Args: []Expr{recvExpr}}
 			}
-		}
-		callArgs := append([]Expr{recvExpr}, restArgs...)
-		if hasMono {
-			callExpr = Expr{Kind: ExprCall, Type: retTid, FuncRef: monoFID, Args: callArgs}
-		} else if origFID, ok := b.funcMap[fn]; ok {
-			callExpr = Expr{Kind: ExprCall, Type: retTid, FuncRef: origFID, Args: callArgs}
-		} else {
-			symID := b.recordExternalFunc(fn)
-			callExpr = Expr{Kind: ExprExtCall, Type: retTid, ExtSym: symID, Args: callArgs}
+		} else if _, havePtr := curT.Underlying().(*types2.Pointer); havePtr {
+			recvExpr = Expr{Kind: ExprDeref, Type: b.pkg.Types[recvExpr.Type].Elem, Args: []Expr{recvExpr}}
 		}
 	}
-	if len(rTypes) > 0 {
-		body.Stmts = []Stmt{{Kind: StmtReturn, Expr: callExpr}}
-	} else {
-		body.Stmts = []Stmt{{Kind: StmtExpr, Expr: callExpr}, {Kind: StmtReturn}}
-	}
-	var targetLine uint32
-	thunkFlags := FlagHasBody | FlagExportableBody
-	if monoFID != 0 && int(monoFID) < len(b.pkg.Funcs) {
-		targetLine = b.pkg.Funcs[monoFID].Line
-		if (b.pkg.Funcs[monoFID].Flags & FlagUintptrEscapes) != 0 {
-			thunkFlags |= FlagUintptrEscapes
-		}
-	} else if origFID, ok := b.funcMap[fn]; ok && int(origFID) < len(b.pkg.Funcs) {
-		targetLine = b.pkg.Funcs[origFID].Line
-		if (b.pkg.Funcs[origFID].Flags & FlagUintptrEscapes) != 0 {
-			thunkFlags |= FlagUintptrEscapes
-		}
-	} else if fn != nil {
-		targetLine = b.encodePos(fn.Pos())
-	}
-	b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
-		ID:          fid,
-		Name:        b.pkg.Intern(thunkSym),
-		Sym:         b.pkg.Intern(thunkSym),
-		ParamNames:  pNames,
-		ParamTypes:  pTypes,
-		ResultTypes: rTypes,
-		Flags:       thunkFlags,
-		Line:        targetLine,
-	})
-	b.pkg.Bodies[fid] = body
+	callArgs := append([]Expr{recvExpr}, restArgs...)
+	callExpr := b.buildForwardCallExpr(fn, nil, curT, monoFID, hasMono, "", callArgs, retTid)
+	b.emitForwardWrapperFunc(fid, thunkSym, pNames, pTypes, rTypes, body, callExpr, fn, true)
 	b.thunkMap[cacheKey] = fid
 	return fid
 }
@@ -1265,76 +1189,10 @@ func (b *builder) getOrCreateFuncValueThunk(fn *types2.Func) FuncID {
 			{Name: b.pkg.Intern(".env"), Type: envPtrTid, IsParam: true},
 		},
 	}
-	var callArgs []Expr
-	if sig != nil {
-		if sig.Recv() != nil {
-			pt := b.internType(sig.Recv().Type())
-			pn := b.pkg.Intern(".recv")
-			pNames = append(pNames, pn)
-			pTypes = append(pTypes, pt)
-			idx := int32(len(body.Locals))
-			body.Locals = append(body.Locals, LocalVar{Name: pn, Type: pt, IsParam: true})
-			callArgs = append(callArgs, Expr{Kind: ExprLocal, Type: pt, LocalIdx: idx})
-		}
-		for i := 0; i < sig.Params().Len(); i++ {
-			p := sig.Params().At(i)
-			pt := b.internType(p.Type())
-			pn := b.pkg.Intern(p.Name())
-			pNames = append(pNames, pn)
-			pTypes = append(pTypes, pt)
-			idx := int32(len(body.Locals))
-			body.Locals = append(body.Locals, LocalVar{Name: pn, Type: pt, IsParam: true})
-			callArgs = append(callArgs, Expr{Kind: ExprLocal, Type: pt, LocalIdx: idx})
-		}
-	}
-	var rTypes []TypeID
-	if sig != nil {
-		for i := 0; i < sig.Results().Len(); i++ {
-			rTypes = append(rTypes, b.internType(sig.Results().At(i).Type()))
-		}
-	}
-	var retTid TypeID
-	if len(rTypes) == 1 {
-		retTid = rTypes[0]
-	} else if len(rTypes) > 1 {
-		retTid = b.internTupleTypes(rTypes)
-	}
-	var callExpr Expr
-	if sig != nil && sig.Recv() != nil {
-		if recvIface, isIface := sig.Recv().Type().Underlying().(*types2.Interface); isIface {
-			mIdx := findInterfaceMethodSlot(recvIface, fn)
-			callExpr = Expr{Kind: ExprIfaceCall, Type: retTid, FieldIdx: int32(mIdx), StrVal: b.pkg.Intern(fn.Name()), Args: callArgs}
-		}
-	}
-	if callExpr.Kind != ExprInvalid {
-	} else if origFID, ok := b.funcMap[fn]; ok {
-		callExpr = Expr{Kind: ExprCall, Type: retTid, FuncRef: origFID, Args: callArgs}
-	} else {
-		symID := b.recordExternalFunc(fn)
-		callExpr = Expr{Kind: ExprExtCall, Type: retTid, ExtSym: symID, Args: callArgs}
-	}
-	if len(rTypes) > 0 {
-		body.Stmts = []Stmt{{Kind: StmtReturn, Expr: callExpr}}
-	} else {
-		body.Stmts = []Stmt{{Kind: StmtExpr, Expr: callExpr}, {Kind: StmtReturn}}
-	}
-	var targetLine uint32
-	if origFID, ok := b.funcMap[fn]; ok && int(origFID) < len(b.pkg.Funcs) {
-		targetLine = b.pkg.Funcs[origFID].Line
-	} else if fn != nil {
-		targetLine = b.encodePos(fn.Pos())
-	}
-	b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
-		ID:          fid,
-		Name:        b.pkg.Intern(thunkSym),
-		Sym:         b.pkg.Intern(thunkSym),
-		ParamNames:  pNames,
-		ParamTypes:  pTypes,
-		ResultTypes: rTypes,
-		Flags:       FlagHasBody | FlagExportableBody,
-		Line:        targetLine,
-	})
-	b.pkg.Bodies[fid] = body
+	callArgs, rTypes := b.appendSigForwardParams(body, &pNames, &pTypes, sig, true, nil)
+	retTid := b.forwardResultType(rTypes)
+	callExpr := b.buildForwardCallExpr(fn, sig, nil, 0, false, "", callArgs, retTid)
+	b.emitForwardWrapperFunc(fid, thunkSym, pNames, pTypes, rTypes, body, callExpr, fn, true)
 	b.thunkMap[origSym] = fid
 	return fid
 }
@@ -1360,42 +1218,10 @@ func (b *builder) getOrCreateLocalFuncValueThunk(origFID FuncID) FuncID {
 			{Name: b.pkg.Intern(".env"), Type: envPtrTid, IsParam: true},
 		},
 	}
-	var callArgs []Expr
-	for i, pt := range origFS.ParamTypes {
-		pn := b.pkg.Intern(fmt.Sprintf("p%d", i))
-		if i < len(origFS.ParamNames) && origFS.ParamNames[i] != 0 {
-			pn = origFS.ParamNames[i]
-		}
-		pNames = append(pNames, pn)
-		pTypes = append(pTypes, pt)
-		idx := int32(len(body.Locals))
-		body.Locals = append(body.Locals, LocalVar{Name: pn, Type: pt, IsParam: true})
-		callArgs = append(callArgs, Expr{Kind: ExprLocal, Type: pt, LocalIdx: idx})
-	}
-	rTypes := append([]TypeID(nil), origFS.ResultTypes...)
-	var retTid TypeID
-	if len(rTypes) == 1 {
-		retTid = rTypes[0]
-	} else if len(rTypes) > 1 {
-		retTid = b.internTupleTypes(rTypes)
-	}
+	callArgs, rTypes := b.appendMonoForwardParams(body, &pNames, &pTypes, origFID, 0)
+	retTid := b.forwardResultType(rTypes)
 	callExpr := Expr{Kind: ExprCall, Type: retTid, FuncRef: origFID, Args: callArgs}
-	if len(rTypes) > 0 {
-		body.Stmts = []Stmt{{Kind: StmtReturn, Expr: callExpr}}
-	} else {
-		body.Stmts = []Stmt{{Kind: StmtExpr, Expr: callExpr}, {Kind: StmtReturn}}
-	}
-	b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
-		ID:          fid,
-		Name:        b.pkg.Intern(thunkSym),
-		Sym:         b.pkg.Intern(thunkSym),
-		ParamNames:  pNames,
-		ParamTypes:  pTypes,
-		ResultTypes: rTypes,
-		Flags:       FlagHasBody | FlagExportableBody,
-		Line:        origFS.Line,
-	})
-	b.pkg.Bodies[fid] = body
+	b.emitForwardWrapperFunc(fid, thunkSym, pNames, pTypes, rTypes, body, callExpr, nil, true)
 	b.thunkMap[origSym] = fid
 	return fid
 }
@@ -1470,103 +1296,17 @@ func (b *builder) getOrCreateBoundMethodThunk(fn *types2.Func, recvType types2.T
 	}
 	envLoad := Expr{Kind: ExprLocal, Type: envPtrTid, LocalIdx: 0}
 	recvField := Expr{Kind: ExprField, Type: recvTid, FieldIdx: 1, Args: []Expr{envLoad}}
-	callArgs := []Expr{recvField}
+	var restArgs []Expr
 	var rTypes []TypeID
 	if hasMono {
-		monoFS := b.pkg.Funcs[monoFID]
-		for i := 1; i < len(monoFS.ParamTypes); i++ {
-			pt := monoFS.ParamTypes[i]
-			pn := b.pkg.Intern(fmt.Sprintf("p%d", i-1))
-			if i < len(monoFS.ParamNames) && monoFS.ParamNames[i] != 0 {
-				pn = monoFS.ParamNames[i]
-			}
-			pNames = append(pNames, pn)
-			pTypes = append(pTypes, pt)
-			idx := int32(len(body.Locals))
-			body.Locals = append(body.Locals, LocalVar{Name: pn, Type: pt, IsParam: true})
-			callArgs = append(callArgs, Expr{Kind: ExprLocal, Type: pt, LocalIdx: idx})
-		}
-		rTypes = append(rTypes, monoFS.ResultTypes...)
-	} else if sig != nil {
-		for i := 0; i < sig.Params().Len(); i++ {
-			p := sig.Params().At(i)
-			pt := b.internType(resolve(p.Type()))
-			pn := b.pkg.Intern(p.Name())
-			pNames = append(pNames, pn)
-			pTypes = append(pTypes, pt)
-			idx := int32(len(body.Locals))
-			body.Locals = append(body.Locals, LocalVar{Name: pn, Type: pt, IsParam: true})
-			callArgs = append(callArgs, Expr{Kind: ExprLocal, Type: pt, LocalIdx: idx})
-		}
-		for i := 0; i < sig.Results().Len(); i++ {
-			rTypes = append(rTypes, b.internType(resolve(sig.Results().At(i).Type())))
-		}
-	}
-	var retTid TypeID
-	if len(rTypes) == 1 {
-		retTid = rTypes[0]
-	} else if len(rTypes) > 1 {
-		retTid = b.internTupleTypes(rTypes)
-	}
-	var callExpr Expr
-	if recvType != nil {
-		if recvIface, isIface := recvType.Underlying().(*types2.Interface); isIface {
-			mIdx := 0
-			for i, im := range sortedInterfaceMethods(recvIface) {
-				if im.Name() == fn.Name() {
-					mIdx = i
-					break
-				}
-			}
-			callExpr = Expr{Kind: ExprIfaceCall, Type: retTid, FieldIdx: int32(mIdx), StrVal: b.pkg.Intern(fn.Name()), Args: callArgs}
-		}
-	}
-	if callExpr.Kind == ExprInvalid && sig != nil && sig.Recv() != nil {
-		if recvIface, isIface := sig.Recv().Type().Underlying().(*types2.Interface); isIface {
-			mIdx := findInterfaceMethodSlot(recvIface, fn)
-			callExpr = Expr{Kind: ExprIfaceCall, Type: retTid, FieldIdx: int32(mIdx), StrVal: b.pkg.Intern(fn.Name()), Args: callArgs}
-		}
-	}
-	if callExpr.Kind != ExprInvalid {
-	} else if hasMono {
-		callExpr = Expr{Kind: ExprCall, Type: retTid, FuncRef: monoFID, Args: callArgs}
-	} else if origFID, ok := b.funcMap[fn]; ok {
-		callExpr = Expr{Kind: ExprCall, Type: retTid, FuncRef: origFID, Args: callArgs}
+		restArgs, rTypes = b.appendMonoForwardParams(body, &pNames, &pTypes, monoFID, 1)
 	} else {
-		symID := b.recordExternalFunc(fn)
-		callExpr = Expr{Kind: ExprExtCall, Type: retTid, ExtSym: symID, Args: callArgs}
+		restArgs, rTypes = b.appendSigForwardParams(body, &pNames, &pTypes, sig, false, resolve)
 	}
-	if len(rTypes) > 0 {
-		body.Stmts = []Stmt{{Kind: StmtReturn, Expr: callExpr}}
-	} else {
-		body.Stmts = []Stmt{{Kind: StmtExpr, Expr: callExpr}, {Kind: StmtReturn}}
-	}
-	var targetLine uint32
-	thunkFlags := FlagHasBody | FlagExportableBody
-	if monoFID != 0 && int(monoFID) < len(b.pkg.Funcs) {
-		targetLine = b.pkg.Funcs[monoFID].Line
-		if (b.pkg.Funcs[monoFID].Flags & FlagUintptrEscapes) != 0 {
-			thunkFlags |= FlagUintptrEscapes
-		}
-	} else if origFID, ok := b.funcMap[fn]; ok && int(origFID) < len(b.pkg.Funcs) {
-		targetLine = b.pkg.Funcs[origFID].Line
-		if (b.pkg.Funcs[origFID].Flags & FlagUintptrEscapes) != 0 {
-			thunkFlags |= FlagUintptrEscapes
-		}
-	} else if fn != nil {
-		targetLine = b.encodePos(fn.Pos())
-	}
-	b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
-		ID:          fid,
-		Name:        b.pkg.Intern(thunkSym),
-		Sym:         b.pkg.Intern(thunkSym),
-		ParamNames:  pNames,
-		ParamTypes:  pTypes,
-		ResultTypes: rTypes,
-		Flags:       thunkFlags,
-		Line:        targetLine,
-	})
-	b.pkg.Bodies[fid] = body
+	callArgs := append([]Expr{recvField}, restArgs...)
+	retTid := b.forwardResultType(rTypes)
+	callExpr := b.buildForwardCallExpr(fn, sig, recvType, monoFID, hasMono, "", callArgs, retTid)
+	b.emitForwardWrapperFunc(fid, thunkSym, pNames, pTypes, rTypes, body, callExpr, fn, true)
 	b.thunkMap[key] = fid
 	return fid, envStructTid
 }

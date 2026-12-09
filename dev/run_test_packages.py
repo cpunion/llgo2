@@ -74,6 +74,8 @@ def main() -> int:
     parser.add_argument("--opt", type=str, default="2", help="Optimization level passed to -O")
     parser.add_argument("--jobs", type=int, default=1, help="Parallel worker processes (default 1)")
     parser.add_argument("--pkg-jobs", type=int, default=0, help="Per-process -p package parallelism (0 = default)")
+    parser.add_argument("--shard-index", type=int, default=0, help="Zero-based shard index (default 0)")
+    parser.add_argument("--shard-total", type=int, default=1, help="Total shard count (default 1)")
     args = parser.parse_args()
 
     root = args.root.resolve()
@@ -86,6 +88,10 @@ def main() -> int:
         raise SystemExit(f"llgo2 binary not found: {llgo2_bin}")
 
     packages = discover_packages(root, args.include_prefix, args.exclude_prefix)
+    if args.shard_total > 1:
+        if args.shard_index < 0 or args.shard_index >= args.shard_total:
+            raise SystemExit(f"invalid shard {args.shard_index}/{args.shard_total}")
+        packages = [p for i, p in enumerate(packages) if i % args.shard_total == args.shard_index]
     if not packages:
         raise SystemExit("no matching test packages found")
 

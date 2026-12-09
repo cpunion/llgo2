@@ -410,19 +410,25 @@ func (e *bexpEncoder) internPkg(p *types2.Package) uint64 {
 	return idx
 }
 
+func (e *bexpEncoder) checkLocalTypeObj(obj *types2.TypeName, kind string) bool {
+	if obj == nil || obj.Pkg() != e.pkg {
+		return false
+	}
+	if e.pkg.Scope().Lookup(obj.Name()) != obj {
+		if e.err == nil {
+			e.err = fmt.Errorf("bexport: non-package-scope %s type %s", kind, obj.Name())
+		}
+		return false
+	}
+	return true
+}
+
 func (e *bexpEncoder) addLocalNamed(n *types2.Named) {
 	orig := n.Origin()
 	if _, ok := e.localNamedIdx[orig]; ok {
 		return
 	}
-	obj := orig.Obj()
-	if obj == nil || obj.Pkg() != e.pkg {
-		return
-	}
-	if e.pkg.Scope().Lookup(obj.Name()) != obj {
-		if e.err == nil {
-			e.err = fmt.Errorf("bexport: non-package-scope named type %s", obj.Name())
-		}
+	if !e.checkLocalTypeObj(orig.Obj(), "named") {
 		return
 	}
 	idx := uint64(len(e.localNameds))
@@ -435,14 +441,7 @@ func (e *bexpEncoder) addLocalAlias(a *types2.Alias) {
 	if _, ok := e.localAliasIdx[orig]; ok {
 		return
 	}
-	obj := orig.Obj()
-	if obj == nil || obj.Pkg() != e.pkg {
-		return
-	}
-	if e.pkg.Scope().Lookup(obj.Name()) != obj {
-		if e.err == nil {
-			e.err = fmt.Errorf("bexport: non-package-scope alias type %s", obj.Name())
-		}
+	if !e.checkLocalTypeObj(orig.Obj(), "alias") {
 		return
 	}
 	idx := uint64(len(e.localAliases))
@@ -850,36 +849,41 @@ func (e *bexpEncoder) writeType(w *bytes.Buffer, t types2.Type) {
 	}
 }
 
-func (e *bexpEncoder) writeNamedOrigin(w *bytes.Buffer, orig *types2.Named) {
-	if idx, ok := e.localNamedIdx[orig]; ok {
-		w.WriteByte(btagLocalNamed)
+func (e *bexpEncoder) writeOrigin(w *bytes.Buffer, localTag, extTag byte, idx uint64, isLocal bool, obj *types2.TypeName, kind string) {
+	if isLocal {
+		w.WriteByte(localTag)
 		writeUvarint(w, idx)
 		return
 	}
-	obj := orig.Obj()
 	if obj == nil {
-		e.err = errors.New("bexport: named type with nil obj")
+		e.err = fmt.Errorf("bexport: %s type with nil obj", kind)
 		return
 	}
-	w.WriteByte(btagExtNamed)
+	w.WriteByte(extTag)
 	writeUvarint(w, e.internPkg(obj.Pkg()))
 	writeUvarint(w, e.internStr(obj.Name()))
 }
 
+func (e *bexpEncoder) writeNamedOrigin(w *bytes.Buffer, orig *types2.Named) {
+	idx, ok := e.localNamedIdx[orig]
+	e.writeOrigin(w, btagLocalNamed, btagExtNamed, idx, ok, orig.Obj(), "named")
+}
+
 func (e *bexpEncoder) writeAliasOrigin(w *bytes.Buffer, orig *types2.Alias) {
-	if idx, ok := e.localAliasIdx[orig]; ok {
-		w.WriteByte(btagLocalAlias)
-		writeUvarint(w, idx)
-		return
+	idx, ok := e.localAliasIdx[orig]
+	e.writeOrigin(w, btagLocalAlias, btagExtAlias, idx, ok, orig.Obj(), "alias")
+}
+
+func (e *bexpEncoder) writeTypeParamList(w *bytes.Buffer, list *types2.TypeParamList) {
+	writeUvarint(w, uint64(list.Len()))
+	for i := 0; i < list.Len(); i++ {
+		t := list.At(i)
+		writeUvarint(w, e.internStr(t.Obj().Name()))
+		e.tparams = append(e.tparams, t)
 	}
-	obj := orig.Obj()
-	if obj == nil {
-		e.err = errors.New("bexport: alias type with nil obj")
-		return
+	for i := 0; i < list.Len(); i++ {
+		e.writeType(w, list.At(i).Constraint())
 	}
-	w.WriteByte(btagExtAlias)
-	writeUvarint(w, e.internPkg(obj.Pkg()))
-	writeUvarint(w, e.internStr(obj.Name()))
 }
 
 func (e *bexpEncoder) writeSignature(w *bytes.Buffer, sig *types2.Signature, omitRecv bool) {
@@ -909,26 +913,10 @@ func (e *bexpEncoder) writeSignature(w *bytes.Buffer, sig *types2.Signature, omi
 
 	base := len(e.tparams)
 	if (flags & 4) != 0 {
-		writeUvarint(w, uint64(rtp.Len()))
-		for i := 0; i < rtp.Len(); i++ {
-			t := rtp.At(i)
-			writeUvarint(w, e.internStr(t.Obj().Name()))
-			e.tparams = append(e.tparams, t)
-		}
-		for i := 0; i < rtp.Len(); i++ {
-			e.writeType(w, rtp.At(i).Constraint())
-		}
+		e.writeTypeParamList(w, rtp)
 	}
 	if (flags & 8) != 0 {
-		writeUvarint(w, uint64(tp.Len()))
-		for i := 0; i < tp.Len(); i++ {
-			t := tp.At(i)
-			writeUvarint(w, e.internStr(t.Obj().Name()))
-			e.tparams = append(e.tparams, t)
-		}
-		for i := 0; i < tp.Len(); i++ {
-			e.writeType(w, tp.At(i).Constraint())
-		}
+		e.writeTypeParamList(w, tp)
 	}
 	if (flags & 2) != 0 {
 		writeUvarint(w, e.internStr(recv.Name()))
@@ -1564,7 +1552,7 @@ func (d *bexpDecoder) readType() (types2.Type, error) {
 			return nil, fmt.Errorf("bexport: bad local alias idx %d", idx)
 		}
 		return d.localAliases[idx], nil
-	case btagExtNamed:
+	case btagExtNamed, btagExtAlias:
 		pidx, err := d.readUvarint()
 		if err != nil {
 			return nil, err
@@ -1578,39 +1566,7 @@ func (d *bexpDecoder) readType() (types2.Type, error) {
 			return nil, err
 		}
 		return obj.Type(), nil
-	case btagExtAlias:
-		pidx, err := d.readUvarint()
-		if err != nil {
-			return nil, err
-		}
-		name, err := d.readStr()
-		if err != nil {
-			return nil, err
-		}
-		obj, err := d.lookupObj(pidx, name)
-		if err != nil {
-			return nil, err
-		}
-		return obj.Type(), nil
-	case btagNamedInst:
-		orig, err := d.readType()
-		if err != nil {
-			return nil, err
-		}
-		nArgs, err := d.readUvarint()
-		if err != nil {
-			return nil, err
-		}
-		targs := make([]types2.Type, nArgs)
-		for i := uint64(0); i < nArgs; i++ {
-			ta, err := d.readType()
-			if err != nil {
-				return nil, err
-			}
-			targs[i] = ta
-		}
-		return types2.Instantiate(d.ctxt, orig, targs, false)
-	case btagAliasInst:
+	case btagNamedInst, btagAliasInst:
 		orig, err := d.readType()
 		if err != nil {
 			return nil, err
@@ -1633,6 +1589,30 @@ func (d *bexpDecoder) readType() (types2.Type, error) {
 	}
 }
 
+func (d *bexpDecoder) readTypeParamList() ([]*types2.TypeParam, error) {
+	n, err := d.readUvarint()
+	if err != nil {
+		return nil, err
+	}
+	tps := make([]*types2.TypeParam, n)
+	for i := uint64(0); i < n; i++ {
+		tpName, err := d.readStr()
+		if err != nil {
+			return nil, err
+		}
+		tps[i] = types2.NewTypeParam(types2.NewTypeName(nopos, d.pkg, tpName, nil), nil)
+		d.tparams = append(d.tparams, tps[i])
+	}
+	for i := uint64(0); i < n; i++ {
+		c, err := d.readType()
+		if err != nil {
+			return nil, err
+		}
+		tps[i].SetConstraint(c)
+	}
+	return tps, nil
+}
+
 func (d *bexpDecoder) readSignature() (*types2.Signature, error) {
 	flags, err := d.readByte()
 	if err != nil {
@@ -1641,48 +1621,16 @@ func (d *bexpDecoder) readSignature() (*types2.Signature, error) {
 	base := len(d.tparams)
 	var recvTPs []*types2.TypeParam
 	if (flags & 4) != 0 {
-		n, err := d.readUvarint()
+		recvTPs, err = d.readTypeParamList()
 		if err != nil {
 			return nil, err
-		}
-		recvTPs = make([]*types2.TypeParam, n)
-		for i := uint64(0); i < n; i++ {
-			tpName, err := d.readStr()
-			if err != nil {
-				return nil, err
-			}
-			recvTPs[i] = types2.NewTypeParam(types2.NewTypeName(nopos, d.pkg, tpName, nil), nil)
-			d.tparams = append(d.tparams, recvTPs[i])
-		}
-		for i := uint64(0); i < n; i++ {
-			c, err := d.readType()
-			if err != nil {
-				return nil, err
-			}
-			recvTPs[i].SetConstraint(c)
 		}
 	}
 	var tps []*types2.TypeParam
 	if (flags & 8) != 0 {
-		n, err := d.readUvarint()
+		tps, err = d.readTypeParamList()
 		if err != nil {
 			return nil, err
-		}
-		tps = make([]*types2.TypeParam, n)
-		for i := uint64(0); i < n; i++ {
-			tpName, err := d.readStr()
-			if err != nil {
-				return nil, err
-			}
-			tps[i] = types2.NewTypeParam(types2.NewTypeName(nopos, d.pkg, tpName, nil), nil)
-			d.tparams = append(d.tparams, tps[i])
-		}
-		for i := uint64(0); i < n; i++ {
-			c, err := d.readType()
-			if err != nil {
-				return nil, err
-			}
-			tps[i].SetConstraint(c)
 		}
 	}
 	var recv *types2.Var

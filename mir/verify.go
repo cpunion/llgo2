@@ -72,7 +72,8 @@ func Verify(f *Func) error {
 	}
 
 	// Compute immediate dominators over reachable blocks (Cooper-Harvey-Kennedy).
-	idom := computeIDom(f)
+	dt := ComputeDomTree(f)
+	idom := dt.IDom
 
 	// Verify SSA dominance, Phi arity, and explicit Mem tokens.
 	for bi := range f.Blocks {
@@ -96,7 +97,7 @@ func Verify(f *Func) error {
 						continue
 					}
 					defBlk := f.Values[a].Block
-					if !dominates(idom, defBlk, pred) {
+					if !dt.Dominates(defBlk, pred) {
 						return fmt.Errorf("mir/verify: phi v%d arg v%d (in b%d) does not dominate pred b%d", vid, a, defBlk, pred)
 					}
 				}
@@ -113,7 +114,7 @@ func Verify(f *Func) error {
 					if valPosInBlock[a] >= pos {
 						return fmt.Errorf("mir/verify: b%d v%d uses v%d before definition", b.ID, vid, a)
 					}
-				} else if !dominates(idom, defBlk, b.ID) {
+				} else if !dt.Dominates(defBlk, b.ID) {
 					return fmt.Errorf("mir/verify: b%d v%d uses v%d (in b%d) which does not dominate b%d", b.ID, vid, a, defBlk, b.ID)
 				}
 			}
@@ -135,91 +136,4 @@ func Verify(f *Func) error {
 
 func validVal(f *Func, id ValueID) bool {
 	return id != NoValue && int(id) < len(f.Values)
-}
-
-func computeIDom(f *Func) []BlockID {
-	n := len(f.Blocks)
-	// Compute RPO order starting from entry block 0.
-	visited := make([]bool, n)
-	rpo := make([]BlockID, 0, n)
-	var dfs func(BlockID)
-	dfs = func(b BlockID) {
-		visited[b] = true
-		for _, s := range f.Blocks[b].Succs {
-			if !visited[s] {
-				dfs(s)
-			}
-		}
-		rpo = append(rpo, b)
-	}
-	dfs(0)
-	// Reverse postorder.
-	for i, j := 0, len(rpo)-1; i < j; i, j = i+1, j-1 {
-		rpo[i], rpo[j] = rpo[j], rpo[i]
-	}
-	rpoNum := make([]int, n)
-	for i := range rpoNum {
-		rpoNum[i] = -1
-	}
-	for idx, b := range rpo {
-		rpoNum[b] = idx
-	}
-
-	idom := make([]BlockID, n)
-	for i := range idom {
-		idom[i] = NoBlock
-	}
-	idom[0] = 0
-
-	intersect := func(b1, b2 BlockID) BlockID {
-		for b1 != b2 {
-			for rpoNum[b1] > rpoNum[b2] {
-				b1 = idom[b1]
-			}
-			for rpoNum[b2] > rpoNum[b1] {
-				b2 = idom[b2]
-			}
-		}
-		return b1
-	}
-
-	changed := true
-	for changed {
-		changed = false
-		for _, b := range rpo {
-			if b == 0 {
-				continue
-			}
-			newIDom := NoBlock
-			for _, p := range f.Blocks[b].Preds {
-				if idom[p] == NoBlock {
-					continue
-				}
-				if newIDom == NoBlock {
-					newIDom = p
-				} else {
-					newIDom = intersect(p, newIDom)
-				}
-			}
-			if newIDom != NoBlock && idom[b] != newIDom {
-				idom[b] = newIDom
-				changed = true
-			}
-		}
-	}
-	return idom
-}
-
-func dominates(idom []BlockID, a, b BlockID) bool {
-	if a == b {
-		return true
-	}
-	cur := b
-	for cur != NoBlock && cur != 0 {
-		cur = idom[cur]
-		if cur == a {
-			return true
-		}
-	}
-	return a == 0 && cur == 0
 }
