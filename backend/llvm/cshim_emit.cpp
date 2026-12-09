@@ -37,20 +37,77 @@ llvm::Type* cabi_coerce_type(llvm::LLVMContext& ctx, const std::vector<uint8_t>&
     return llvm::StructType::get(ctx, elts);
 }
 
-std::string bare_field_name(const std::string& raw) {
-    size_t sep = raw.find('\x1f');
-    return (sep != std::string::npos) ? raw.substr(sep + 1) : raw;
-}
-
-bool is_blank_field_name(const std::string& raw) {
-    if (raw == "_") return true;
-    size_t sep = raw.find('\x1f');
-    return sep != std::string::npos && raw.size() == sep + 2 && raw[sep + 1] == '_';
-}
-
 bool str_ends_with(const std::string& s, const char* suf) {
     size_t sl = std::strlen(suf);
     return s.size() >= sl && s.compare(s.size() - sl, sl, suf) == 0;
+}
+
+llvm::Value* emit_py_lazy_lookup(FuncEmitCtx& fctx, const std::string& sym, bool returnVarGV) {
+    auto* sess = fctx.sess;
+    auto& mod = fctx.mod;
+    auto* llfn = fctx.llfn;
+    auto& builder = fctx.builder;
+    auto* ptrTy = fctx.ptrTy;
+
+    std::string rest = sym.substr(10); // strip "__llgo_py."
+    size_t dot = rest.rfind('.');
+    std::string modName = (dot != std::string::npos) ? rest.substr(0, dot) : "builtins";
+    std::string attrName = (dot != std::string::npos) ? rest.substr(dot + 1) : rest;
+    auto getOrCreatePyGV = [&](const std::string& gname) -> llvm::GlobalVariable* {
+        if (auto* existing = mod.getGlobalVariable(gname, true)) return existing;
+        return new llvm::GlobalVariable(
+            mod, ptrTy, false, llvm::GlobalValue::LinkOnceODRLinkage,
+            llvm::ConstantPointerNull::get(ptrTy), gname);
+    };
+    llvm::GlobalVariable* modGV = getOrCreatePyGV("__llgo_py_mod." + modName);
+    llvm::GlobalVariable* symGV = getOrCreatePyGV(
+        (returnVarGV ? "__llgo_py_var." : "__llgo_py_fn.") + modName + "." + attrName);
+    llvm::MDBuilder mdb(sess->ctx);
+    llvm::MDNode* coldW = mdb.createBranchWeights(1, 2000);
+    llvm::BasicBlock* preBB = builder.GetInsertBlock();
+    llvm::Value* cachedSym = builder.CreateLoad(ptrTy, symGV, "py.sym.cached");
+    llvm::Value* symNull = builder.CreateICmpEQ(cachedSym, llvm::ConstantPointerNull::get(ptrTy));
+    auto* initBB = llvm::BasicBlock::Create(sess->ctx, "py.init", llfn);
+    auto* doneBB = llvm::BasicBlock::Create(sess->ctx, "py.done", llfn);
+    builder.CreateCondBr(symNull, initBB, doneBB, coldW);
+
+    builder.SetInsertPoint(initBB);
+    llvm::Value* cachedMod = builder.CreateLoad(ptrTy, modGV, "py.mod.cached");
+    llvm::Value* modNull = builder.CreateICmpEQ(cachedMod, llvm::ConstantPointerNull::get(ptrTy));
+    auto* impBB = llvm::BasicBlock::Create(sess->ctx, "py.imp", llfn);
+    auto* attrBB = llvm::BasicBlock::Create(sess->ctx, "py.attr", llfn);
+    builder.CreateCondBr(modNull, impBB, attrBB, coldW);
+
+    builder.SetInsertPoint(impBB);
+    emit_ensure_py_init(fctx);
+    llvm::BasicBlock* impEndBB = builder.GetInsertBlock();
+    auto* impFT = llvm::FunctionType::get(ptrTy, {ptrTy}, false);
+    llvm::Value* loadedMod = builder.CreateCall(
+        mod.getOrInsertFunction("PyImport_ImportModule", impFT),
+        {fctx.getOrMakeCStrGV(modName, ".py.mod")});
+    builder.CreateStore(loadedMod, modGV);
+    builder.CreateBr(attrBB);
+
+    builder.SetInsertPoint(attrBB);
+    auto* modPhi = builder.CreatePHI(ptrTy, 2, "py.mod");
+    modPhi->addIncoming(cachedMod, initBB);
+    modPhi->addIncoming(loadedMod, impEndBB);
+    auto* getAttrFT = llvm::FunctionType::get(ptrTy, {ptrTy, ptrTy}, false);
+    llvm::Value* resolved = builder.CreateCall(
+        mod.getOrInsertFunction("PyObject_GetAttrString", getAttrFT),
+        {modPhi, fctx.getOrMakeCStrGV(attrName, ".py.attr")});
+    builder.CreateStore(resolved, symGV);
+    builder.CreateBr(doneBB);
+
+    builder.SetInsertPoint(doneBB);
+    fctx.exitBBs[fctx.bi] = doneBB;
+    if (returnVarGV) {
+        return symGV;
+    }
+    auto* symPhi = builder.CreatePHI(ptrTy, 2, "py.fn");
+    symPhi->addIncoming(cachedSym, preBB);
+    symPhi->addIncoming(resolved, attrBB);
+    return symPhi;
 }
 
 llvm::Value* FuncEmitCtx::getTlsPtr() {
@@ -153,12 +210,12 @@ int llgo2_compile_unit(llgo2_session* sess,
     std::memset(out, 0, sizeof(*out));
 
     WireReader r{mir_buf, mir_len, 0, true};
-    if (mir_len < 12 || std::memcmp(mir_buf, "LL2MIR\x00\x08", 8) != 0) {
+    if (mir_len < 12 || std::memcmp(mir_buf, "LL2MIR\x00\x09", 8) != 0) {
         llgo2::set_err(err_out, "llgo2_compile_unit: invalid Low-MIR wire magic");
         return -1;
     }
     r.pos = 8;
-    if (r.u32() != 8) {
+    if (r.u32() != 9) {
         llgo2::set_err(err_out, "llgo2_compile_unit: unsupported wire version");
         return -1;
     }
@@ -166,6 +223,7 @@ int llgo2_compile_unit(llgo2_session* sess,
     std::string triple_str = r.str();
     uint32_t ptr_size = r.u32();
     uint32_t word_size = r.u32();
+    uint32_t target_caps = r.u32();
     std::string entry_main = r.str();
     uint8_t entry_flags = r.u8();
     bool entry_main_is_coro = (entry_flags & 1u) != 0;
@@ -180,13 +238,7 @@ int llgo2_compile_unit(llgo2_session* sess,
     llvm::Module mod(pkg_path, sess->ctx);
     llgo2::session_set_module_layout(sess, mod, triple_str);
 
-    UnitLowering ul{sess->ctx, mod, ptr_size, word_size};
-    ul.is_wasm = (triple_str.find("wasm") != std::string::npos);
-    ul.is_embedded = (triple_str.find("none") != std::string::npos ||
-                      triple_str.find("eabi") != std::string::npos ||
-                      triple_str.find("xtensa") != std::string::npos ||
-                      triple_str.find("riscv32") != std::string::npos ||
-                      triple_str.find("thumb") != std::string::npos);
+    UnitLowering ul(sess->ctx, mod, ptr_size, word_size, target_caps);
     ul.goroot_minor = (opts && opts->goroot_minor > 0) ? opts->goroot_minor : 27;
 
     // 1. Decode types (including exact GC ptrdata + bitmap + RTTI names/tags).
@@ -513,7 +565,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                 for (uint32_t rt : d.result_types) rts.push_back(ul.toLLVMType(rt));
                 ll_ret = llvm::StructType::get(sess->ctx, rts);
             }
-            if (d.call_conv != CallConvC && d.call_conv != CallConvStdcall && go_type_uses_sret(mod, ll_ret)) {
+            if (d.call_conv != CallConvC && d.call_conv != CallConvStdcall && go_type_uses_sret(ul, ll_ret)) {
                 sretElemTy = ll_ret;
                 ll_params.insert(ll_params.begin(), llvm::PointerType::getUnqual(sess->ctx));
                 for (auto& gp : goIndirectParams) gp.first += 1u;
@@ -594,17 +646,12 @@ int llgo2_compile_unit(llgo2_session* sess,
                 }
             }
         }
-        if (d.call_conv == CallConvStdcall || d.link_ns == 2) {
-            llvm::Triple tt(mod.getTargetTriple());
-            if (tt.getArch() == llvm::Triple::x86) {
-                fn->setCallingConv(llvm::CallingConv::X86_StdCall);
-            }
+        if ((d.call_conv == CallConvStdcall || d.link_ns == 2) && ul.isX86_32()) {
+            fn->setCallingConv(llvm::CallingConv::X86_StdCall);
         }
-        if (d.sym == "__llgo2_gc_wb_ptr" || d.sym == "__llgo2_gc_wb_range" || d.sym == "__llgo2_gc_safepoint") {
-            llvm::Triple tt(mod.getTargetTriple());
-            if (!ul.is_wasm && !ul.is_embedded && (tt.isAArch64() || tt.getArch() == llvm::Triple::x86_64)) {
-                fn->setCallingConv(llvm::CallingConv::PreserveMost);
-            }
+        if ((d.sym == "__llgo2_gc_wb_ptr" || d.sym == "__llgo2_gc_wb_range" || d.sym == "__llgo2_gc_safepoint") &&
+            ul.usePreserveMostCC()) {
+            fn->setCallingConv(llvm::CallingConv::PreserveMost);
         }
         ul.funcs_by_sym[d.sym] = fn;
         if (!d.go_name.empty()) ul.funcs_by_goname[d.go_name] = fn;
@@ -720,6 +767,7 @@ int llgo2_compile_unit(llgo2_session* sess,
         WireFunc wf;
         wf.name = r.str();
         wf.line = r.u32();
+        wf.decl_flags = r.u32();
         uint32_t n_vals = r.u32();
         wf.values.resize(n_vals);
         for (uint32_t i = 0; i < n_vals; i++) {
@@ -772,21 +820,25 @@ int llgo2_compile_unit(llgo2_session* sess,
             llfn = llvm::Function::Create(fty, llvm::Function::ExternalLinkage, wf.name, &mod);
             ul.funcs_by_sym[wf.name] = llfn;
         }
+        // Guard against duplicate MIR function bodies mapping to the same physical symbol.
+        if (!llfn->empty()) continue;
 
         // Tag every Go function definition for 2B post-inline precise GC lowering.
         llfn->addFnAttr("llgo2-go-fn");
+        const uint32_t dflags = wf.decl_flags;
+        if (dflags & FuncFlagIfaceWrapper) {
+            llfn->addFnAttr("llgo2-iface-wrapper");
+        }
 
         // Deduplicate cross-package synthesized wrappers ($iface, $cl, $bound) and
         // monomorphized generic instantiations ([...]) via linkonce_odr linkage,
         // or mark cross-package inline bodies as available_externally so LLVM
         // inlines them and drops the body before object emission.
         {
-            llvm::StringRef fnName = llfn->getName();
-            if (!ul.is_wasm && (fnName.ends_with(".init") || fnName.ends_with(".init$coro") || fnName.contains(".init."))) {
-                llvm::Triple modTriple(mod.getTargetTriple());
-                if (modTriple.isOSBinFormatMachO()) {
+            if (!ul.isWasm() && (dflags & FuncFlagStartupSec)) {
+                if (ul.isMachO()) {
                     llfn->setSection("__TEXT,__text_startup,regular,pure_instructions");
-                } else if (modTriple.isOSBinFormatELF()) {
+                } else if (ul.isELF()) {
                     llfn->setSection(".text.startup");
                 }
             }
@@ -798,33 +850,16 @@ int llgo2_compile_unit(llgo2_session* sess,
                     !llfn->hasFnAttribute(llvm::Attribute::NoInline)) {
                     llfn->addFnAttr(llvm::Attribute::InlineHint);
                 }
-            } else {
-                llvm::StringRef baseName = fnName;
-                if (baseName.ends_with("$rescoro")) baseName = baseName.drop_back(8);
-                else if (baseName.ends_with("$coro")) baseName = baseName.drop_back(5);
-                else if (baseName.ends_with("$resume")) baseName = baseName.drop_back(7);
-                else if (baseName.ends_with("$alloc")) baseName = baseName.drop_back(6);
-                else if (baseName.ends_with("$spawn")) baseName = baseName.drop_back(6);
-                if (baseName.ends_with("$iface") || baseName.ends_with("$tfn") || baseName.ends_with("$cl") ||
-                    baseName.ends_with("$gspawn") || baseName.ends_with("$gentry") ||
-                    baseName.contains("$bound") || baseName.contains("[")) {
-                    llfn->setLinkage(llvm::GlobalValue::LinkOnceODRLinkage);
-                }
+            } else if (dflags & FuncFlagLinkOnceODR) {
+                llfn->setLinkage(llvm::GlobalValue::LinkOnceODRLinkage);
             }
-            bool isCoroBridge = llfn->hasFnAttribute("llgo2-coro") &&
-                !llfn->hasFnAttribute("llgo2-coro-cold") &&
-                fnName.ends_with("$coro") &&
-                ul.funcs_by_sym.count(wf.name.substr(0, wf.name.size() - 5) + "$resume") == 0;
-            bool isCompactCoro = llfn->hasFnAttribute("llgo2-coro") &&
-                !llfn->hasFnAttribute("llgo2-coro-cold") &&
-                fnName.ends_with("$coro");
+            bool isCoroBridge = (dflags & FuncFlagCoroBridge) != 0;
+            bool isCompactCoro = (dflags & FuncFlagCompactCoro) != 0;
             if (opts && opts->opt_level >= 2 && opts->opt_level <= 3 &&
                 !llfn->hasFnAttribute(llvm::Attribute::NoInline) &&
                 (!llfn->hasFnAttribute("llgo2-coro") || isCompactCoro) &&
                 !llfn->hasFnAttribute("llgo2-coro-resume") &&
-                !fnName.ends_with(".init") && !fnName.contains(".init.") &&
-                !fnName.contains("$gentry") &&
-                !fnName.contains("$alloc") && !fnName.contains("$gspawn")) {
+                (dflags & (FuncFlagInitLike | FuncFlagCoroAux)) == 0) {
                 bool addHint = false;
                 if (!isCompactCoro && wf.values.size() <= hintLimit) {
                     for (const auto& v : wf.values) {
@@ -914,34 +949,15 @@ int llgo2_compile_unit(llgo2_session* sess,
         // keep tail calls enabled so wrapper + body never double-count stack frames.
         // Tail-pass coroutines (F + F$coro with NO F$resume) keep their real body in F
         // and MUST disable tail calls!
-        bool isCoroEntryWrapper = !llfn->hasFnAttribute("llgo2-coro") &&
-            !llfn->hasFnAttribute("llgo2-coro-resume") &&
-            ul.funcs_by_sym.count(wf.name + "$resume") > 0;
-        if (!llfn->hasFnAttribute("llgo2-coro") &&
-            !llfn->hasFnAttribute("llgo2-coro-resume") &&
-            (isCoroEntryWrapper || ul.funcs_by_sym.count(wf.name + "$coro") > 0)) {
+        bool isCoroEntryWrapper = (dflags & FuncFlagCoroEntryWrap) != 0;
+        if (dflags & FuncFlagCoroWrapper) {
             llfn->addFnAttr("llgo2-coro-wrapper");
         }
-        bool isTailWrapper = false;
-        {
-            llvm::StringRef fnName = llfn->getName();
-            isTailWrapper = isCoroEntryWrapper ||
-                llfn->hasFnAttribute("llgo2-coro-resume") ||
-                fnName.ends_with("$iface") || fnName.ends_with("$thunk") ||
-                fnName.ends_with("$bound") || fnName.ends_with("$tfn") ||
-                fnName.ends_with("$cl") || fnName.ends_with("$gentry");
-        }
+        bool isTailWrapper = (dflags & FuncFlagTailWrapper) != 0;
 
         // ADR-02: Native Itanium DWARF EH (zero-cost invoke/landingpad on darwin/linux
         // arm64/x86_64; fallback to setjmp/longjmp on Wasm / Windows).
-        bool use_dwarf_eh = !ul.is_wasm &&
-            ((sess->triple.find("apple") != std::string::npos ||
-              sess->triple.find("darwin") != std::string::npos ||
-              sess->triple.find("macos") != std::string::npos ||
-              sess->triple.find("linux") != std::string::npos) &&
-             (sess->triple.find("aarch64") != std::string::npos ||
-              sess->triple.find("arm64") != std::string::npos ||
-              sess->triple.find("x86_64") != std::string::npos));
+        bool use_dwarf_eh = ul.useDwarfEH();
         if (use_dwarf_eh) {
             llfn->setUWTableKind(llvm::UWTableKind::Sync);
         }
@@ -977,11 +993,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                 has_unsafe_op = true;
             }
         }
-        bool is_defer_fwd_wrapper = !ul.is_wasm && !ul.is_embedded && (
-            wf.name.find(".defer$") != std::string::npos ||
-            str_ends_with(wf.name, "$thunk") ||
-            str_ends_with(wf.name, "$bound") ||
-            str_ends_with(wf.name, "$iface"));
+        bool is_defer_fwd_wrapper = ul.isNativeGoGC() && (dflags & FuncFlagDeferFwdWrap) != 0;
         if (has_recover) {
             llfn->addFnAttr(llvm::Attribute::NoInline);
             llfn->addFnAttr("frame-pointer", "all");
@@ -991,33 +1003,17 @@ int llgo2_compile_unit(llgo2_session* sess,
             llfn->addFnAttr("frame-pointer", "non-leaf");
         }
         if (has_blocking_foreign) {
-            // Blocking CGo/syscall wrappers emit entersyscall/exitsyscall_slow + GC
-            // safepoints; keep larger helpers out-of-line so cold CGo branches never bloat
-            // pure-Go helpers (e.g. Memory.store / Memory.readAccess) past LLVM's inline budget,
-            // while tiny 1-call wrappers (e.g. wrapCgoAdd) still inline cleanly.
             llfn->removeFnAttr(llvm::Attribute::InlineHint);
             if (wf.values.size() > 32u) {
                 llfn->addFnAttr(llvm::Attribute::NoInline);
             }
         }
-        auto isPkgInitSym = [](const std::string& name) -> bool {
-            size_t end = name.size();
-            size_t hash = name.rfind('#');
-            if (hash != std::string::npos && hash + 1 < end) {
-                bool allDigits = true;
-                for (size_t k = hash + 1; k < end; k++) {
-                    if (name[k] < '0' || name[k] > '9') { allDigits = false; break; }
-                }
-                if (allDigits) end = hash;
-            }
-            return end > 5 && name.compare(end - 5, 5, ".init") == 0;
-        };
         size_t max_bb_vals = 0;
         for (const auto& blk : wf.blocks) {
             if (blk.values.size() > max_bb_vals) max_bb_vals = blk.values.size();
         }
         bool is_speed_opt = opts && (opts->opt_level >= 1 && opts->opt_level <= 3);
-        bool is_pkg_init = isPkgInitSym(wf.name);
+        bool is_pkg_init = (dflags & FuncFlagPkgInit) != 0;
         bool is_huge_init = is_pkg_init && wf.values.size() > 2500;
         bool is_med_init = is_pkg_init && is_speed_opt && wf.values.size() > 64 && !is_huge_init;
         bool is_giant_setjmp = !use_dwarf_eh && has_defer_push && wf.values.size() > 500;
@@ -1076,7 +1072,7 @@ int llgo2_compile_unit(llgo2_session* sess,
         if (fnLine == 0) fnLine = 1;
         llvm::DIFile* fnDIFile = getDIFile(fnFidx);
         std::unordered_map<uint32_t, llvm::DILexicalBlockFile*> lexFiles;
-        if (dib && fnDIFile && diFuncTy && !avail_ext_syms.count(wf.name)) {
+        if (dib && fnDIFile && diFuncTy && !avail_ext_syms.count(wf.name) && !llfn->getSubprogram()) {
             sp = dib->createFunction(
                 fnDIFile, llfn->getName(), llfn->getName(), fnDIFile, fnLine, diFuncTy, fnLine,
                 llvm::DINode::FlagPrototyped, llvm::DISubprogram::SPFlagDefinition);
@@ -1135,32 +1131,36 @@ int llgo2_compile_unit(llgo2_session* sess,
         // prevents O(N^2) SROA/InstCombine::visitAllocSite blowups (15s -> 0.2s!).
         std::vector<uint32_t> valUseCount(n_vals, 0);
         std::vector<uint32_t> valDataUseCount(n_vals, 0);
-        auto opTakesTrailingMem = [](uint8_t op) -> bool {
+        auto opHasTrailingMem = [](uint16_t op) -> bool {
             switch (op) {
                 case OpAlloc: case OpHeapAlloc: case OpLoad: case OpStore: case OpWriteBarrier:
-                case OpCall: case OpForeignCall: case OpCallClosure:
-                case OpGoSpawn: case OpChanMake: case OpChanSend: case OpChanRecv:
-                case OpChanTrySend: case OpChanTryRecv: case OpChanSelect: case OpChanClose:
-                case OpMapMake: case OpMapGet: case OpMapSet: case OpMapDelete:
+                case OpCall: case OpForeignCall: case OpCallClosure: case OpIfaceInvoke:
+                case OpIntrinsic: case OpSIMD: case OpGoSpawn:
+                case OpSliceMake: case OpSliceAppend: case OpSliceAppendSlice:
+                case OpMapMake: case OpMapGet: case OpMapSet: case OpMapDelete: case OpMapLen:
                 case OpMapIterInit: case OpMapIterNext:
+                case OpChanMake: case OpChanSend: case OpChanRecv:
+                case OpChanTrySend: case OpChanTryRecv: case OpChanSelect: case OpChanClose:
+                case OpTypeAssert: case OpCopy: case OpClear:
+                case OpStringConcat: case OpStringEq: case OpUnsafeSlice: case OpUnsafeString:
                 case OpDeferPush: case OpDeferRun: case OpPanic: case OpRecover:
                 case OpCoroSuspend: case OpPreemptCheck:
-                case OpSliceAppend: case OpSliceMake: case OpSliceAppendSlice:
                     return true;
                 default:
                     return false;
             }
         };
+        auto opDataArgCount = [&](const WireValue& u) -> uint16_t {
+            return (u.arg_len > 0 && opHasTrailingMem(u.op)) ? static_cast<uint16_t>(u.arg_len - 1) : u.arg_len;
+        };
         for (uint32_t vid = 0; vid < n_vals; vid++) {
             const auto& v = wf.values[vid];
-            bool hasMem = v.arg_len > 0 && opTakesTrailingMem(v.op);
+            uint16_t dataArgs = opDataArgCount(v);
             for (uint16_t k = 0; k < v.arg_len; k++) {
                 uint32_t a = wf.args[v.arg_off + k];
                 if (a < n_vals) {
                     valUseCount[a]++;
-                    if (!hasMem || k + 1 < v.arg_len) {
-                        valDataUseCount[a]++;
-                    }
+                    if (k < dataArgs) valDataUseCount[a]++;
                 }
             }
         }
@@ -1238,25 +1238,6 @@ int llgo2_compile_unit(llgo2_session* sess,
                 }
             }
         }
-        auto opDataArgCount = [](const WireValue& u) -> uint16_t {
-            uint16_t dataArgs = u.arg_len;
-            if (dataArgs > 0 && (u.op == OpStore || u.op == OpWriteBarrier || u.op == OpLoad || u.op == OpCall ||
-                u.op == OpForeignCall || u.op == OpCallClosure || u.op == OpIfaceInvoke ||
-                u.op == OpIntrinsic || u.op == OpSIMD || u.op == OpDeferPush || u.op == OpGoSpawn ||
-                u.op == OpSliceMake || u.op == OpSliceAppend || u.op == OpSliceAppendSlice ||
-                u.op == OpMapMake || u.op == OpMapGet || u.op == OpMapSet || u.op == OpMapDelete ||
-                u.op == OpMapLen || u.op == OpChanMake || u.op == OpChanSend || u.op == OpChanRecv ||
-                u.op == OpChanClose || u.op == OpChanTrySend || u.op == OpChanTryRecv || u.op == OpChanSelect ||
-                u.op == OpTypeAssert || u.op == OpCopy || u.op == OpClear ||
-                u.op == OpStringConcat || u.op == OpStringEq || u.op == OpPanic ||
-                u.op == OpUnsafeSlice || u.op == OpUnsafeString ||
-                u.op == OpMapIterInit || u.op == OpMapIterNext ||
-                u.op == OpAlloc || u.op == OpHeapAlloc || u.op == OpDeferRun ||
-                u.op == OpPreemptCheck || u.op == OpCoroSuspend || u.op == OpRecover)) {
-                dataArgs--;
-            }
-            return dataArgs;
-        };
         // Track whether any non-sret-aware consumer needs an SSA value loaded from callSRetSlot.
         for (uint32_t vid = 0; vid < n_vals; vid++) {
             const auto& u = wf.values[vid];
@@ -1361,7 +1342,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                                 ((wf.values[dstId].op == OpAlloc || wf.values[dstId].op == OpGlobalAddr) &&
                                  valBlock[dstId] < valBlock[ldId]))) {
                         llvm::Type* cTy = ul.toLLVMType(ld.type);
-                        if (go_type_uses_sret(mod, cTy)) {
+                        if (go_type_uses_sret(ul, cTy)) {
                             callSRetDst[ldId] = dstId;
                             elidedSRetStore[vid] = true;
                         }
@@ -1398,100 +1379,67 @@ int llgo2_compile_unit(llgo2_session* sess,
                         elidedTupleLoad[ldId] = true;
                     }
                 }
-            } else if ((st.op == OpCmpEq || st.op == OpCmpNeq) && st.arg_len >= 2) {
-                // Elide huge aggregate loads (>64B) fed directly into ==/!= in the same block!
-                // Skip structs containing blank `_` fields, padding, strings, interfaces, or floats
-                // so those compare with exact Go field semantics rather than raw memcmp.
-                std::function<bool(uint32_t, int)> isFlatMemEqType = [&](uint32_t tid, int depth) -> bool {
-                    if (tid == 0 || tid >= ul.types.size() || depth > 8) return false;
-                    const auto& td = ul.types[tid];
-                    if (td.kind == TypeString || td.kind == TypeInterface ||
-                        td.kind == TypeFloat32 || td.kind == TypeFloat64 ||
-                        td.kind == TypeComplex64 || td.kind == TypeComplex128) return false;
-                    if (td.kind == TypeArray) return isFlatMemEqType(td.elem, depth + 1);
-                    if (td.kind == TypeStruct) {
-                        llvm::Type* sty = ul.toLLVMType(tid);
-                        if (!sty || !sty->isStructTy() || !sty->isSized()) return false;
-                        uint64_t totalSz = mod.getDataLayout().getTypeAllocSize(sty);
-                        uint64_t sumFieldSz = 0;
-                        for (size_t fi = 0; fi < td.fields.size(); fi++) {
-                            if (is_blank_field_name(td.fields[fi].name)) return false;
-                            if (!isFlatMemEqType(td.fields[fi].type, depth + 1)) return false;
-                            llvm::Type* fty = ul.toLLVMType(td.fields[fi].type);
-                            if (fty && fty->isSized()) {
-                                sumFieldSz += mod.getDataLayout().getTypeAllocSize(fty);
+            } else if (((st.op == OpCmpEq || st.op == OpCmpNeq) && st.arg_len >= 2) ||
+                       (st.op == OpMakeInterface && st.arg_len >= 1 && st.aux_int >= 0)) {
+                auto isCleanBetween = [&](uint32_t ldId) -> bool {
+                    bool seenLd = false;
+                    for (uint32_t bvid : wf.blocks[valBlock[vid]].values) {
+                        if (bvid == ldId) { seenLd = true; continue; }
+                        if (bvid == vid) break;
+                        if (seenLd) {
+                            uint16_t bop = wf.values[bvid].op;
+                            if (bop == OpStore || bop == OpWriteBarrier || bop == OpCall ||
+                                bop == OpForeignCall || bop == OpIfaceInvoke || bop == OpCallClosure ||
+                                bop == OpCopy || bop == OpClear) {
+                                return false;
                             }
                         }
-                        if (sumFieldSz != totalSz) return false;
                     }
                     return true;
                 };
-                for (int side = 0; side < 2; side++) {
-                    uint32_t ldId = wf.args[st.arg_off + side];
-                    if (ldId < n_vals && valUseCount[ldId] == 1 && valBlock[ldId] == valBlock[vid]) {
-                        const auto& ld = wf.values[ldId];
-                        if (ld.op == OpLoad && (ld.flags & FlagVolatile) == 0 && ld.arg_len >= 2 &&
-                            isFlatMemEqType(ld.type, 0)) {
-                            llvm::Type* ldTy = ul.toLLVMType(ld.type);
-                            if (ldTy && (ldTy->isStructTy() || ldTy->isArrayTy()) &&
-                                ldTy != ul.stringStructTy() && ldTy != ul.sliceStructTy() &&
-                                ldTy != ul.ifaceStructTy() && ldTy != ul.complex64StructTy() &&
-                                ldTy != ul.complex128StructTy() && ldTy->isSized() &&
-                                mod.getDataLayout().getTypeAllocSize(ldTy) > 64) {
-                                // Ensure no store/call occurs between ldId and vid in this block.
-                                bool clean = true;
-                                bool seenLd = false;
-                                for (uint32_t bvid : wf.blocks[valBlock[vid]].values) {
-                                    if (bvid == ldId) { seenLd = true; continue; }
-                                    if (bvid == vid) break;
-                                    if (seenLd) {
-                                        uint8_t bop = wf.values[bvid].op;
-                                        if (bop == OpStore || bop == OpWriteBarrier || bop == OpCall ||
-                                            bop == OpForeignCall || bop == OpIfaceInvoke || bop == OpCallClosure ||
-                                            bop == OpCopy || bop == OpClear) {
-                                            clean = false;
-                                            break;
-                                        }
-                                    }
-                                }
-                                if (clean) {
-                                    elidedCopyLoad[ldId] = true;
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if (st.op == OpMakeInterface && st.arg_len >= 1 && st.aux_int >= 0) {
-                // Elide huge aggregate loads (>64B) fed directly into interface boxing
-                // (e.g. `use(*a10Mp)` on `*[1<<20]int`) so LLVM never materializes an 8 MiB SSA load.
-                uint32_t ldId = wf.args[st.arg_off];
-                if (ldId < n_vals && valUseCount[ldId] == 1 && valBlock[ldId] == valBlock[vid]) {
+                auto isLargeAggElideLoad = [&](uint32_t ldId) -> bool {
+                    if (ldId >= n_vals || valUseCount[ldId] != 1 || valBlock[ldId] != valBlock[vid]) return false;
                     const auto& ld = wf.values[ldId];
-                    if (ld.op == OpLoad && (ld.flags & FlagVolatile) == 0 && ld.arg_len >= 2) {
-                        llvm::Type* ldTy = ul.toLLVMType(ld.type);
-                        if (ldTy && (ldTy->isStructTy() || ldTy->isArrayTy()) &&
-                            ldTy != ul.stringStructTy() && ldTy != ul.sliceStructTy() &&
-                            ldTy != ul.ifaceStructTy() && ldTy != ul.complex64StructTy() &&
-                            ldTy != ul.complex128StructTy() && ldTy->isSized() &&
-                            mod.getDataLayout().getTypeAllocSize(ldTy) > 64) {
-                            bool clean = true;
-                            bool seenLd = false;
-                            for (uint32_t bvid : wf.blocks[valBlock[vid]].values) {
-                                if (bvid == ldId) { seenLd = true; continue; }
-                                if (bvid == vid) break;
-                                if (seenLd) {
-                                    uint8_t bop = wf.values[bvid].op;
-                                    if (bop == OpStore || bop == OpWriteBarrier || bop == OpCall ||
-                                        bop == OpForeignCall || bop == OpIfaceInvoke || bop == OpCallClosure ||
-                                        bop == OpCopy || bop == OpClear) {
-                                        clean = false;
-                                        break;
-                                    }
-                                }
+                    if (ld.op != OpLoad || (ld.flags & FlagVolatile) != 0 || ld.arg_len < 2) return false;
+                    llvm::Type* ldTy = ul.toLLVMType(ld.type);
+                    return ldTy && (ldTy->isStructTy() || ldTy->isArrayTy()) &&
+                           ldTy != ul.stringStructTy() && ldTy != ul.sliceStructTy() &&
+                           ldTy != ul.ifaceStructTy() && ldTy != ul.complex64StructTy() &&
+                           ldTy != ul.complex128StructTy() && ldTy->isSized() &&
+                           mod.getDataLayout().getTypeAllocSize(ldTy) > 64;
+                };
+                if (st.op == OpMakeInterface) {
+                    uint32_t ldId = wf.args[st.arg_off];
+                    if (isLargeAggElideLoad(ldId) && isCleanBetween(ldId)) {
+                        elidedCopyLoad[ldId] = true;
+                    }
+                } else {
+                    std::function<bool(uint32_t, int)> isFlatMemEqType = [&](uint32_t tid, int depth) -> bool {
+                        if (tid == 0 || tid >= ul.types.size() || depth > 8) return false;
+                        const auto& td = ul.types[tid];
+                        if (td.kind == TypeString || td.kind == TypeInterface ||
+                            td.kind == TypeFloat32 || td.kind == TypeFloat64 ||
+                            td.kind == TypeComplex64 || td.kind == TypeComplex128) return false;
+                        if (td.kind == TypeArray) return isFlatMemEqType(td.elem, depth + 1);
+                        if (td.kind == TypeStruct) {
+                            llvm::Type* sty = ul.toLLVMType(tid);
+                            if (!sty || !sty->isStructTy() || !sty->isSized()) return false;
+                            uint64_t totalSz = mod.getDataLayout().getTypeAllocSize(sty);
+                            uint64_t sumFieldSz = 0;
+                            for (const auto& fd : td.fields) {
+                                if (is_blank_field_name(fd.name)) return false;
+                                if (!isFlatMemEqType(fd.type, depth + 1)) return false;
+                                llvm::Type* fty = ul.toLLVMType(fd.type);
+                                if (fty && fty->isSized()) sumFieldSz += mod.getDataLayout().getTypeAllocSize(fty);
                             }
-                            if (clean) {
-                                elidedCopyLoad[ldId] = true;
-                            }
+                            if (sumFieldSz != totalSz) return false;
+                        }
+                        return true;
+                    };
+                    for (int side = 0; side < 2; side++) {
+                        uint32_t ldId = wf.args[st.arg_off + side];
+                        if (isLargeAggElideLoad(ldId) && isFlatMemEqType(wf.values[ldId].type, 0) && isCleanBetween(ldId)) {
+                            elidedCopyLoad[ldId] = true;
                         }
                     }
                 }
@@ -1816,59 +1764,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                     case OpGlobalAddr: {
                         if (lty->isVoidTy()) lty = ul.wordIntTy();
                         if (wv.aux_sym.rfind("__llgo_py.", 0) == 0) {
-                            std::string rest = wv.aux_sym.substr(10);
-                            size_t dot = rest.rfind('.');
-                            std::string modName = (dot != std::string::npos) ? rest.substr(0, dot) : "builtins";
-                            std::string attrName = (dot != std::string::npos) ? rest.substr(dot + 1) : rest;
-                            auto getOrCreatePyGV = [&](const std::string& gname) -> llvm::GlobalVariable* {
-                                if (auto* existing = mod.getGlobalVariable(gname, true)) return existing;
-                                return new llvm::GlobalVariable(
-                                    mod, ptrTy, false, llvm::GlobalValue::LinkOnceODRLinkage,
-                                    llvm::ConstantPointerNull::get(ptrTy), gname);
-                            };
-                            llvm::GlobalVariable* modGV = getOrCreatePyGV("__llgo_py_mod." + modName);
-                            llvm::GlobalVariable* varGV = getOrCreatePyGV("__llgo_py_var." + modName + "." + attrName);
-                            llvm::MDBuilder mdb(sess->ctx);
-                            llvm::MDNode* coldW = mdb.createBranchWeights(1, 2000);
-                            llvm::Value* cachedVar = builder.CreateLoad(ptrTy, varGV, "py.var.cached");
-                            llvm::Value* varNull = builder.CreateICmpEQ(cachedVar, llvm::ConstantPointerNull::get(ptrTy));
-                            auto* initBB = llvm::BasicBlock::Create(sess->ctx, "py.var.init", llfn);
-                            auto* doneBB = llvm::BasicBlock::Create(sess->ctx, "py.var.done", llfn);
-                            auto* brVar = builder.CreateCondBr(varNull, initBB, doneBB);
-                            brVar->setMetadata(llvm::LLVMContext::MD_prof, coldW);
-
-                            builder.SetInsertPoint(initBB);
-                            llvm::Value* cachedMod = builder.CreateLoad(ptrTy, modGV, "py.vmod.cached");
-                            llvm::Value* modNull = builder.CreateICmpEQ(cachedMod, llvm::ConstantPointerNull::get(ptrTy));
-                            auto* impBB = llvm::BasicBlock::Create(sess->ctx, "py.vmod.imp", llfn);
-                            auto* attrBB = llvm::BasicBlock::Create(sess->ctx, "py.vmod.attr", llfn);
-                            auto* brMod = builder.CreateCondBr(modNull, impBB, attrBB);
-                            brMod->setMetadata(llvm::LLVMContext::MD_prof, coldW);
-
-                            builder.SetInsertPoint(impBB);
-                            emit_ensure_py_init(fctx);
-                            llvm::BasicBlock* impEndBB = builder.GetInsertBlock();
-                            auto* impFT = llvm::FunctionType::get(ptrTy, {ptrTy}, false);
-                            llvm::Value* loadedMod = builder.CreateCall(
-                                mod.getOrInsertFunction("PyImport_ImportModule", impFT),
-                                {fctx.getOrMakeCStrGV(modName, ".py.mod")});
-                            builder.CreateStore(loadedMod, modGV);
-                            builder.CreateBr(attrBB);
-
-                            builder.SetInsertPoint(attrBB);
-                            auto* modPhi = builder.CreatePHI(ptrTy, 2, "py.vmod");
-                            modPhi->addIncoming(cachedMod, initBB);
-                            modPhi->addIncoming(loadedMod, impEndBB);
-                            auto* getAttrFT = llvm::FunctionType::get(ptrTy, {ptrTy, ptrTy}, false);
-                            llvm::Value* resolvedVar = builder.CreateCall(
-                                mod.getOrInsertFunction("PyObject_GetAttrString", getAttrFT),
-                                {modPhi, fctx.getOrMakeCStrGV(attrName, ".py.attr")});
-                            builder.CreateStore(resolvedVar, varGV);
-                            builder.CreateBr(doneBB);
-
-                            builder.SetInsertPoint(doneBB);
-                            exitBBs[bi] = doneBB;
-                            llvals[vid] = varGV;
+                            llvals[vid] = emit_py_lazy_lookup(fctx, wv.aux_sym, /*returnVarGV=*/true);
                             break;
                         }
                         if (wv.type > 0 && wv.type < ul.types.size() && ul.types[wv.type].size == 0) {
@@ -2172,16 +2068,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                             break;
                         }
                         auto* isNull = builder.CreateICmpEQ(fv, llvm::ConstantPointerNull::get(ptrTy));
-                        auto* trapBB = llvm::BasicBlock::Create(sess->ctx, "cl.nil.trap", llfn);
-                        auto* okBB = llvm::BasicBlock::Create(sess->ctx, "cl.nil.ok", llfn);
-                        auto* br = builder.CreateCondBr(isNull, trapBB, okBB);
-                        llvm::MDBuilder mdb(sess->ctx);
-                        br->setMetadata(llvm::LLVMContext::MD_prof, mdb.createBranchWeights(1, 2000));
-                        builder.SetInsertPoint(trapBB);
-                        builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_nil"));
-                        builder.CreateUnreachable();
-                        builder.SetInsertPoint(okBB);
-                        exitBBs[bi] = okBB;
+                        emit_trap_if(fctx, isNull, "__llgo2_panic_nil", {}, "cl.nil");
                         llvm::Type* clSRetTy = nullptr;
                         std::vector<llvm::Type*> clIndirectTys;
                         auto* fty = ul.signatureToLLVMFuncType(static_cast<uint32_t>(wv.aux_int), true, &clSRetTy, &clIndirectTys);
@@ -2218,11 +2105,8 @@ int llgo2_compile_unit(llgo2_session* sess,
                         llvm::CallInst* ci = builder.CreateCall(fty, fnPtr, cargs);
                         {
                             uint32_t sigTid = static_cast<uint32_t>(wv.aux_int);
-                            if (sigTid < ul.types.size() && ul.types[sigTid].call_conv == 2) {
-                                llvm::Triple tt(mod.getTargetTriple());
-                                if (tt.getArch() == llvm::Triple::x86) {
-                                    ci->setCallingConv(llvm::CallingConv::X86_StdCall);
-                                }
+                            if (sigTid < ul.types.size() && ul.types[sigTid].call_conv == 2 && ul.isX86_32()) {
+                                ci->setCallingConv(llvm::CallingConv::X86_StdCall);
                             }
                         }
                         if (!fctx.is_tail_wrapper) {
@@ -2269,19 +2153,11 @@ int llgo2_compile_unit(llgo2_session* sess,
                         }
                         if (chkPtr) {
                             llvm::Value* isNull = builder.CreateICmpEQ(chkPtr, llvm::ConstantPointerNull::get(ptrTy));
-                            auto* trapBB = llvm::BasicBlock::Create(sess->ctx, "nil.trap", llfn);
-                            auto* okBB = llvm::BasicBlock::Create(sess->ctx, "nil.ok", llfn);
-                            builder.CreateCondBr(isNull, trapBB, okBB);
-                            builder.SetInsertPoint(trapBB);
-                            if (str_ends_with(wf.name, "$iface") && wf.name.find("$prom$") == std::string::npos &&
-                                bi == 0 && p && p->getType()->isPointerTy()) {
-                                builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_wrap"));
-                            } else {
-                                builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_nil"));
-                            }
-                            builder.CreateUnreachable();
-                            builder.SetInsertPoint(okBB);
-                            exitBBs[bi] = okBB;
+                            const char* trapSym =
+                                ((wf.decl_flags & (FuncFlagIfaceWrapper | FuncFlagPromotedIface)) == FuncFlagIfaceWrapper &&
+                                 bi == 0 && p && p->getType()->isPointerTy())
+                                ? "__llgo2_panic_wrap" : "__llgo2_panic_nil";
+                            emit_trap_if(fctx, isNull, trapSym, {}, "nil");
                         }
                         break;
                     }
@@ -2369,17 +2245,8 @@ int llgo2_compile_unit(llgo2_session* sess,
                                 }
                                 auto* ciRhs = llvm::dyn_cast<llvm::ConstantInt>(rhs);
                                 if (!ciRhs || ciRhs->isZero()) {
-                                    auto* isZ = builder.CreateICmpEQ(rhs, llvm::ConstantInt::get(lty, 0));
-                                    auto* trapBB = llvm::BasicBlock::Create(sess->ctx, "div.zero", llfn);
-                                    auto* okBB = llvm::BasicBlock::Create(sess->ctx, "div.ok", llfn);
-                                    auto* br = builder.CreateCondBr(isZ, trapBB, okBB);
-                                    llvm::MDBuilder mdb(sess->ctx);
-                                    br->setMetadata(llvm::LLVMContext::MD_prof, mdb.createBranchWeights(1, 2000));
-                                    builder.SetInsertPoint(trapBB);
-                                    builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_div0"));
-                                    builder.CreateUnreachable();
-                                    builder.SetInsertPoint(okBB);
-                                    exitBBs[bi] = okBB;
+                                    emit_trap_if(fctx, builder.CreateICmpEQ(rhs, llvm::ConstantInt::get(lty, 0)),
+                                                 "__llgo2_panic_div0", {}, "div");
                                 }
                                 if (isUns) {
                                     llvals[vid] = (wv.op == OpDiv) ? builder.CreateUDiv(lhs, rhs) : builder.CreateURem(lhs, rhs);
@@ -2401,33 +2268,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                             case OpBitAnd: llvals[vid] = builder.CreateAnd(lhs, rhs); break;
                             case OpBitOr:  llvals[vid] = builder.CreateOr(lhs, rhs); break;
                             case OpBitXor: llvals[vid] = builder.CreateXor(lhs, rhs); break;
-                            case OpShl: {
-                                unsigned bw = lty->getIntegerBitWidth();
-                                auto* i64TyS = llvm::Type::getInt64Ty(sess->ctx);
-                                bool rhsUns = ul.isUnsignedType(wf.values[rid].type);
-                                llvm::Value* rawRhs64 = ul.coerceValue(builder, llvals[rid], i64TyS, rhsUns);
-                                if (!rhsUns) {
-                                    auto* ci = llvm::dyn_cast<llvm::ConstantInt>(rawRhs64);
-                                    if (!ci || ci->getSExtValue() < 0) {
-                                        llvm::Value* isNeg = builder.CreateICmpSLT(rawRhs64, llvm::ConstantInt::get(i64TyS, 0));
-                                        auto* trapBB = llvm::BasicBlock::Create(sess->ctx, "shl.neg", llfn);
-                                        auto* okBB = llvm::BasicBlock::Create(sess->ctx, "shl.ok", llfn);
-                                        builder.CreateCondBr(isNeg, trapBB, okBB);
-                                        builder.SetInsertPoint(trapBB);
-                                        builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_shift"));
-                                        builder.CreateUnreachable();
-                                        builder.SetInsertPoint(okBB);
-                                        exitBBs[bi] = okBB;
-                                    }
-                                }
-                                llvm::Value* bw64 = llvm::ConstantInt::get(i64TyS, bw);
-                                llvm::Value* zeroV = llvm::ConstantInt::get(lty, 0);
-                                llvm::Value* oob = builder.CreateICmpUGE(rawRhs64, bw64);
-                                llvm::Value* safeRhs = builder.CreateSelect(oob, zeroV, rhs);
-                                llvm::Value* shifted = builder.CreateShl(lhs, safeRhs);
-                                llvals[vid] = builder.CreateSelect(oob, zeroV, shifted);
-                                break;
-                            }
+                            case OpShl:
                             case OpShr: {
                                 unsigned bw = lty->getIntegerBitWidth();
                                 auto* i64TyS = llvm::Type::getInt64Ty(sess->ctx);
@@ -2436,23 +2277,17 @@ int llgo2_compile_unit(llgo2_session* sess,
                                 if (!rhsUns) {
                                     auto* ci = llvm::dyn_cast<llvm::ConstantInt>(rawRhs64);
                                     if (!ci || ci->getSExtValue() < 0) {
-                                        llvm::Value* isNeg = builder.CreateICmpSLT(rawRhs64, llvm::ConstantInt::get(i64TyS, 0));
-                                        auto* trapBB = llvm::BasicBlock::Create(sess->ctx, "shr.neg", llfn);
-                                        auto* okBB = llvm::BasicBlock::Create(sess->ctx, "shr.ok", llfn);
-                                        builder.CreateCondBr(isNeg, trapBB, okBB);
-                                        builder.SetInsertPoint(trapBB);
-                                        builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_shift"));
-                                        builder.CreateUnreachable();
-                                        builder.SetInsertPoint(okBB);
-                                        exitBBs[bi] = okBB;
+                                        emit_trap_if(fctx, builder.CreateICmpSLT(rawRhs64, llvm::ConstantInt::get(i64TyS, 0)),
+                                                     "__llgo2_panic_shift", {}, wv.op == OpShl ? "shl" : "shr");
                                     }
                                 }
                                 llvm::Value* bw64 = llvm::ConstantInt::get(i64TyS, bw);
                                 llvm::Value* zeroV = llvm::ConstantInt::get(lty, 0);
                                 llvm::Value* oob = builder.CreateICmpUGE(rawRhs64, bw64);
-                                if (isUns) {
+                                if (wv.op == OpShl || isUns) {
                                     llvm::Value* safeRhs = builder.CreateSelect(oob, zeroV, rhs);
-                                    llvm::Value* shifted = builder.CreateLShr(lhs, safeRhs);
+                                    llvm::Value* shifted = (wv.op == OpShl) ? builder.CreateShl(lhs, safeRhs)
+                                                                            : builder.CreateLShr(lhs, safeRhs);
                                     llvals[vid] = builder.CreateSelect(oob, zeroV, shifted);
                                 } else {
                                     llvm::Value* maxS = llvm::ConstantInt::get(lty, bw > 0 ? bw - 1 : 0);
@@ -2508,11 +2343,21 @@ int llgo2_compile_unit(llgo2_session* sess,
                         auto* i32Ty = llvm::Type::getInt32Ty(sess->ctx);
                         llvm::MDBuilder mdb(sess->ctx);
                         auto* coldWeights = mdb.createBranchWeights(1, 2000);
-                        // Coarsened loop preemption (AuxInt < 0, e.g. -256): countdown in a
-                        // single SROA-promoted register and poll __llgo2_preempt_flag every
-                        // |AuxInt| iterations (~100 ns max latency, 0 memory loads on fast path!).
-                        if (wv.aux_int < 0 && opts && opts->opt_level >= 2 &&
-                            !ul.is_wasm && !ul.is_embedded && !is_resume_fn) {
+                        auto emitFlagPoll = [&](llvm::GlobalVariable* gv, const char* fnSym, llvm::BasicBlock* contBB) {
+                            auto* flag = builder.CreateLoad(i32Ty, gv);
+                            flag->setAlignment(llvm::Align(4));
+                            flag->setAtomic(llvm::AtomicOrdering::Monotonic);
+                            auto* cmp = builder.CreateICmpNE(flag, llvm::ConstantInt::get(i32Ty, 0));
+                            auto* yieldBB = llvm::BasicBlock::Create(sess->ctx, "preempt.yield", llfn);
+                            builder.CreateCondBr(cmp, yieldBB, contBB, coldWeights);
+                            builder.SetInsertPoint(yieldBB);
+                            auto* spFn = ul.getOrDeclareRuntime(fnSym);
+                            auto* spCall = builder.CreateCall(spFn);
+                            spCall->setCallingConv(spFn->getCallingConv());
+                            builder.CreateBr(contBB);
+                        };
+                        auto* contBB = llvm::BasicBlock::Create(sess->ctx, "preempt.cont", llfn);
+                        if (wv.aux_int < 0 && opts && opts->opt_level >= 2 && ul.isNativeGoGC() && !is_resume_fn) {
                             uint32_t stride = static_cast<uint32_t>(-wv.aux_int);
                             if (stride < 16) stride = 16;
                             if (!fctx.preempt_counter_alloca) {
@@ -2524,45 +2369,18 @@ int llgo2_compile_unit(llgo2_session* sess,
                             auto* cur = builder.CreateLoad(i32Ty, fctx.preempt_counter_alloca);
                             auto* next = builder.CreateSub(cur, llvm::ConstantInt::get(i32Ty, 1));
                             builder.CreateStore(next, fctx.preempt_counter_alloca);
-                            auto* hitZero = builder.CreateICmpEQ(next, llvm::ConstantInt::get(i32Ty, 0));
                             auto* pollBB = llvm::BasicBlock::Create(sess->ctx, "preempt.poll", llfn);
-                            auto* yieldBB = llvm::BasicBlock::Create(sess->ctx, "preempt.yield", llfn);
-                            auto* contBB = llvm::BasicBlock::Create(sess->ctx, "preempt.cont", llfn);
-                            builder.CreateCondBr(hitZero, pollBB, contBB, coldWeights);
-
+                            builder.CreateCondBr(builder.CreateICmpEQ(next, llvm::ConstantInt::get(i32Ty, 0)),
+                                                 pollBB, contBB, coldWeights);
                             builder.SetInsertPoint(pollBB);
                             builder.CreateStore(llvm::ConstantInt::get(i32Ty, stride), fctx.preempt_counter_alloca);
-                            auto* gv = ul.getGcStwFlag();
-                            auto* flag = builder.CreateLoad(i32Ty, gv);
-                            flag->setAlignment(llvm::Align(4));
-                            flag->setAtomic(llvm::AtomicOrdering::Monotonic);
-                            auto* cmp = builder.CreateICmpNE(flag, llvm::ConstantInt::get(i32Ty, 0));
-                            builder.CreateCondBr(cmp, yieldBB, contBB, coldWeights);
-
-                            builder.SetInsertPoint(yieldBB);
-                            auto* spFn = ul.getOrDeclareRuntime("__llgo2_gc_safepoint");
-                            auto* spCall = builder.CreateCall(spFn);
-                            spCall->setCallingConv(spFn->getCallingConv());
-                            builder.CreateBr(contBB);
-
-                            builder.SetInsertPoint(contBB);
-                            exitBBs[bi] = contBB;
-                            break;
+                            emitFlagPoll(ul.getGcStwFlag(), "__llgo2_gc_safepoint", contBB);
+                        } else {
+                            bool useGcSafepointOnly = ul.isNativeGoGC();
+                            emitFlagPoll(useGcSafepointOnly ? ul.getGcStwFlag() : ul.getPreemptFlag(),
+                                         useGcSafepointOnly ? "__llgo2_gc_safepoint" : "__llgo2_yield",
+                                         contBB);
                         }
-                        bool useGcSafepointOnly = !ul.is_wasm && !ul.is_embedded;
-                        auto* gv = useGcSafepointOnly ? ul.getGcStwFlag() : ul.getPreemptFlag();
-                        auto* flag = builder.CreateLoad(i32Ty, gv);
-                        flag->setAlignment(llvm::Align(4));
-                        flag->setAtomic(llvm::AtomicOrdering::Monotonic);
-                        auto* cmp = builder.CreateICmpNE(flag, llvm::ConstantInt::get(i32Ty, 0));
-                        auto* yieldBB = llvm::BasicBlock::Create(sess->ctx, "preempt.yield", llfn);
-                        auto* contBB = llvm::BasicBlock::Create(sess->ctx, "preempt.cont", llfn);
-                        builder.CreateCondBr(cmp, yieldBB, contBB, coldWeights);
-                        builder.SetInsertPoint(yieldBB);
-                        auto* spFn = ul.getOrDeclareRuntime(useGcSafepointOnly ? "__llgo2_gc_safepoint" : "__llgo2_yield");
-                        auto* spCall = builder.CreateCall(spFn);
-                        spCall->setCallingConv(spFn->getCallingConv());
-                        builder.CreateBr(contBB);
                         builder.SetInsertPoint(contBB);
                         exitBBs[bi] = contBB;
                         break;
@@ -2650,78 +2468,50 @@ int llgo2_compile_unit(llgo2_session* sess,
                     if (fnSRetTy != nullptr) {
                         llvm::Value* sretArg = llfn->getArg(0);
                         uint64_t sz = mod.getDataLayout().getTypeAllocSize(fnSRetTy);
+                        auto* i64TyR = llvm::Type::getInt64Ty(sess->ctx);
+                        auto* z8R = llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0);
+                        auto writeSRetSlot = [&](llvm::Value* dstPtr, llvm::Type* slotTy, uint64_t slotSz,
+                                                 uint32_t valId, uint64_t zeroMemsetThresh) {
+                            if (valId < n_vals && elidedCopyLoad[valId]) {
+                                if (llvm::Value* srcPtr = llvals[arg_of(wf.values[valId], 0)]; srcPtr && slotSz > 0) {
+                                    builder.CreateMemMove(dstPtr, llvm::MaybeAlign(1), srcPtr, llvm::MaybeAlign(1),
+                                                          llvm::ConstantInt::get(i64TyR, slotSz));
+                                }
+                                return;
+                            }
+                            if (valId < n_vals && callSRetSlot[valId] != nullptr && slotSz > 0) {
+                                builder.CreateMemMove(dstPtr, llvm::MaybeAlign(1), callSRetSlot[valId], llvm::MaybeAlign(1),
+                                                      llvm::ConstantInt::get(i64TyR, slotSz));
+                                return;
+                            }
+                            if (valId < n_vals && llvals[valId] != nullptr) {
+                                llvm::Value* ev = ul.coerceValue(builder, llvals[valId], slotTy,
+                                                                 ul.isUnsignedType(wf.values[valId].type));
+                                if (llvm::isa<llvm::ConstantAggregateZero>(ev) && slotSz > zeroMemsetThresh) {
+                                    builder.CreateMemSet(dstPtr, z8R, llvm::ConstantInt::get(i64TyR, slotSz), llvm::MaybeAlign(1));
+                                } else {
+                                    builder.CreateStore(ev, dstPtr);
+                                }
+                                return;
+                            }
+                            if (slotSz > zeroMemsetThresh) {
+                                builder.CreateMemSet(dstPtr, z8R, llvm::ConstantInt::get(i64TyR, slotSz), llvm::MaybeAlign(1));
+                            } else {
+                                builder.CreateStore(llvm::Constant::getNullValue(slotTy), dstPtr);
+                            }
+                        };
                         if (retPackSrc[bi] != kNoValue && fnSRetTy->isStructTy()) {
                             const auto& pk = wf.values[retPackSrc[bi]];
                             auto* st = llvm::cast<llvm::StructType>(fnSRetTy);
                             for (uint16_t k = 0; k < pk.arg_len && k < st->getNumElements(); k++) {
-                                uint32_t aid = arg_of(pk, k);
                                 llvm::Type* ety = st->getElementType(k);
-                                llvm::Value* dstPtr = builder.CreateStructGEP(st, sretArg, k);
                                 uint64_t esz = ety->isSized() ? mod.getDataLayout().getTypeAllocSize(ety) : 0;
-                                if (aid < n_vals && elidedCopyLoad[aid]) {
-                                    llvm::Value* srcPtr = llvals[arg_of(wf.values[aid], 0)];
-                                    if (srcPtr && esz > 0) {
-                                        builder.CreateMemMove(
-                                            dstPtr, llvm::MaybeAlign(1),
-                                            srcPtr, llvm::MaybeAlign(1),
-                                            llvm::ConstantInt::get(llvm::Type::getInt64Ty(sess->ctx), esz));
-                                    }
-                                } else if (aid < n_vals && callSRetSlot[aid] != nullptr && esz > 0) {
-                                    builder.CreateMemMove(
-                                        dstPtr, llvm::MaybeAlign(1),
-                                        callSRetSlot[aid], llvm::MaybeAlign(1),
-                                        llvm::ConstantInt::get(llvm::Type::getInt64Ty(sess->ctx), esz));
-                                } else if (aid < n_vals && llvals[aid] != nullptr) {
-                                    llvm::Value* ev = ul.coerceValue(builder, llvals[aid], ety, ul.isUnsignedType(wf.values[aid].type));
-                                    if (llvm::isa<llvm::ConstantAggregateZero>(ev) && esz > 64) {
-                                        builder.CreateMemSet(
-                                            dstPtr, llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0),
-                                            llvm::ConstantInt::get(llvm::Type::getInt64Ty(sess->ctx), esz),
-                                            llvm::MaybeAlign(1));
-                                    } else {
-                                        builder.CreateStore(ev, dstPtr);
-                                    }
-                                } else if (esz > 64) {
-                                    builder.CreateMemSet(
-                                        dstPtr, llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0),
-                                        llvm::ConstantInt::get(llvm::Type::getInt64Ty(sess->ctx), esz),
-                                        llvm::MaybeAlign(1));
-                                } else {
-                                    builder.CreateStore(llvm::Constant::getNullValue(ety), dstPtr);
-                                }
+                                writeSRetSlot(builder.CreateStructGEP(st, sretArg, k), ety, esz, arg_of(pk, k), 64);
                             }
                         } else if (retCopySrc[bi] != kNoValue) {
-                            llvm::Value* srcPtr = llvals[arg_of(wf.values[retCopySrc[bi]], 0)];
-                            if (srcPtr) {
-                                builder.CreateMemMove(
-                                    sretArg, llvm::MaybeAlign(1),
-                                    srcPtr, llvm::MaybeAlign(1),
-                                    llvm::ConstantInt::get(llvm::Type::getInt64Ty(sess->ctx), sz));
-                            }
-                        } else if (wb.ret_val != kNoValue && wb.ret_val < n_vals && callSRetSlot[wb.ret_val] != nullptr) {
-                            builder.CreateMemMove(
-                                sretArg, llvm::MaybeAlign(1),
-                                callSRetSlot[wb.ret_val], llvm::MaybeAlign(1),
-                                llvm::ConstantInt::get(llvm::Type::getInt64Ty(sess->ctx), sz));
-                        } else if (wb.ret_val != kNoValue && llvals[wb.ret_val] != nullptr) {
-                            llvm::Value* rv = ul.coerceValue(
-                                builder, llvals[wb.ret_val], fnSRetTy,
-                                ul.isUnsignedType(wf.values[wb.ret_val].type));
-                            if (llvm::isa<llvm::ConstantAggregateZero>(rv)) {
-                                builder.CreateMemSet(
-                                    sretArg,
-                                    llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0),
-                                    llvm::ConstantInt::get(llvm::Type::getInt64Ty(sess->ctx), sz),
-                                    llvm::MaybeAlign(1));
-                            } else {
-                                builder.CreateStore(rv, sretArg);
-                            }
+                            writeSRetSlot(sretArg, fnSRetTy, sz, retCopySrc[bi], 0);
                         } else {
-                            builder.CreateMemSet(
-                                sretArg,
-                                llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0),
-                                llvm::ConstantInt::get(llvm::Type::getInt64Ty(sess->ctx), sz),
-                                llvm::MaybeAlign(1));
+                            writeSRetSlot(sretArg, fnSRetTy, sz, wb.ret_val, 0);
                         }
                         builder.CreateRetVoid();
                     } else if (wb.ret_val != kNoValue && llvals[wb.ret_val] != nullptr && !llfn->getReturnType()->isVoidTy()) {

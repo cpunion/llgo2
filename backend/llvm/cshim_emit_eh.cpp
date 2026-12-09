@@ -140,10 +140,7 @@ void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
             panic_frame_alloca->setMetadata("llgo2.no_gc_root", llvm::MDNode::get(sess->ctx, {}));
         }
         llvm::Value* jbufPtr = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_push"), {panic_frame_alloca});
-        const char* sjSym = (sess->triple.find("windows") != std::string::npos)
-            ? "__llgo2_setjmp"
-            : ((sess->triple.find("wasm") != std::string::npos) ? "setjmp" : "_setjmp");
-        llvm::Value* sj = builder.CreateCall(ul.getOrDeclareRuntime(sjSym), {jbufPtr});
+        llvm::Value* sj = builder.CreateCall(ul.getOrDeclareRuntime(ul.setjmpSym()), {jbufPtr});
         llvals[vid] = ul.coerceValue(builder, sj, ul.wordIntTy(), false);
         break;
     }
@@ -229,11 +226,9 @@ void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
                 } else {
                     llvals[vid] = llvm::ConstantPointerNull::get(ptrTy);
                 }
-            } else if (wv.aux_int == 6) {
-                // Tag eh_catch_slot->defer_fp = (frameaddress(0) | 1) while executing an inlined
-                // user defer closure body in defer.unwind: bit 0 prevents nested callees from
-                // matching parent_fp == defer_fp for recover(), while preserving the exact frame
-                // pointer for runtime.Callers/Caller panic stack splicing.
+            } else if (wv.aux_int == 6 || wv.aux_int == 7) {
+                // Tag eh_catch_slot->defer_fp = (frameaddress(0) | 1) during inlined user
+                // defer body (aux_int == 6) and restore frameaddress(0) after (aux_int == 7).
                 auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
                 auto* catchArrTy = llvm::ArrayType::get(i64Ty, 4);
                 llvm::Value* fpSlotPtr = builder.CreateInBoundsGEP(
@@ -241,21 +236,11 @@ void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
                     {llvm::ConstantInt::get(i64Ty, 0), llvm::ConstantInt::get(i64Ty, 3)});
                 llvm::Function* faFn = llvm::Intrinsic::getOrInsertDeclaration(
                     &mod, llvm::Intrinsic::frameaddress, {ptrTy});
-                llvm::Value* fpVal = builder.CreateCall(faFn, {builder.getInt32(0)});
-                llvm::Value* taggedFp = builder.CreateOr(
-                    builder.CreatePtrToInt(fpVal, i64Ty), llvm::ConstantInt::get(i64Ty, 1));
-                builder.CreateStore(taggedFp, fpSlotPtr);
-            } else if (wv.aux_int == 7) {
-                // Restore eh_catch_slot->defer_fp = frameaddress(0) after inlined defer body.
-                auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
-                auto* catchArrTy = llvm::ArrayType::get(i64Ty, 4);
-                llvm::Value* fpSlotPtr = builder.CreateInBoundsGEP(
-                    catchArrTy, eh_catch_slot,
-                    {llvm::ConstantInt::get(i64Ty, 0), llvm::ConstantInt::get(i64Ty, 3)});
-                llvm::Function* faFn = llvm::Intrinsic::getOrInsertDeclaration(
-                    &mod, llvm::Intrinsic::frameaddress, {ptrTy});
-                llvm::Value* fpVal = builder.CreateCall(faFn, {builder.getInt32(0)});
-                builder.CreateStore(builder.CreatePtrToInt(fpVal, i64Ty), fpSlotPtr);
+                llvm::Value* fpInt = builder.CreatePtrToInt(builder.CreateCall(faFn, {builder.getInt32(0)}), i64Ty);
+                if (wv.aux_int == 6) {
+                    fpInt = builder.CreateOr(fpInt, llvm::ConstantInt::get(i64Ty, 1));
+                }
+                builder.CreateStore(fpInt, fpSlotPtr);
             }
             break;
         }
@@ -304,7 +289,7 @@ void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
             break;
         }
         llvm::Value* fpVal = llvm::ConstantPointerNull::get(ptrTy);
-        if (use_dwarf_eh || (!ul.is_wasm && !ul.is_embedded)) {
+        if (use_dwarf_eh || ul.isNativeGoGC()) {
             if (!use_dwarf_eh) {
                 llfn->addFnAttr("frame-pointer", "all");
             }
@@ -312,7 +297,7 @@ void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
                 &mod, llvm::Intrinsic::frameaddress, {ptrTy});
             fpVal = builder.CreateCall(faFn, {builder.getInt32(0)});
         }
-        const char* recSym = (wf.name.find(".defer_rec$") != std::string::npos)
+        const char* recSym = ((wf.decl_flags & FuncFlagDeferRecover) != 0)
             ? "__llgo2_recover_deferred" : "__llgo2_recover";
         builder.CreateCall(ul.getOrDeclareRuntime(recSym), {tmp, fpVal});
         llvals[vid] = builder.CreateLoad(ul.ifaceStructTy(), tmp);
@@ -356,10 +341,7 @@ void emit_coro_sjlj_entry(FuncEmitCtx& fctx, const std::vector<llvm::BasicBlock*
                 ul.getOrDeclareRuntime("__llgo2_coro_panic_enter"),
                 {panic_frame_alloca, llfn->getArg(0)});
         }
-        const char* sjSym = (sess->triple.find("windows") != std::string::npos)
-            ? "__llgo2_setjmp"
-            : ((sess->triple.find("wasm") != std::string::npos) ? "setjmp" : "_setjmp");
-        llvm::Value* sj = builder.CreateCall(ul.getOrDeclareRuntime(sjSym), {jbufPtr});
+        llvm::Value* sj = builder.CreateCall(ul.getOrDeclareRuntime(ul.setjmpSym()), {jbufPtr});
         if (coro_unwind_blk != kNoValue && coro_unwind_blk < n_blks) {
             auto* dispBB = llvm::BasicBlock::Create(sess->ctx, "coro.defer.dispatch", llfn);
             llvm::Value* isNormal = builder.CreateICmpEQ(sj, llvm::ConstantInt::get(sj->getType(), 0));

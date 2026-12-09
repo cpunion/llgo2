@@ -6,17 +6,213 @@ package wire
 import (
 	"bytes"
 	"encoding/binary"
+	"strings"
 
 	"github.com/xgo-dev/llgo2/backend"
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/mir"
+	"github.com/xgo-dev/llgo2/target"
 )
 
-// Magic and Version identify the Low-MIR wire format consumed by cshim.cpp.
+// Magic and Version identify the Low-MIR wire format consumed by cshim_emit.cpp.
 const (
-	Magic   = "LL2MIR\x00\x08"
-	Version = uint32(8)
+	Magic   = "LL2MIR\x00\x09"
+	Version = uint32(9)
 )
+
+// Target capability bits precomputed once in Go from target.Spec and consumed
+// directly in C++ (synchronized with llgo2::TargetCaps in cshim_internal.h).
+const (
+	CapWasm           uint32 = 1 << 0
+	CapEmbedded       uint32 = 1 << 1
+	CapWindows        uint32 = 1 << 2
+	CapDarwin         uint32 = 1 << 3
+	CapLinux          uint32 = 1 << 4
+	CapMachO          uint32 = 1 << 5
+	CapELF            uint32 = 1 << 6
+	CapAArch64        uint32 = 1 << 7
+	CapX86_64         uint32 = 1 << 8
+	CapX86_32         uint32 = 1 << 9
+	CapDwarfEH        uint32 = 1 << 10
+	CapSysVAmd64      uint32 = 1 << 11
+	CapPreserveMostCC uint32 = 1 << 12
+	CapNativeGoGC     uint32 = 1 << 13
+)
+
+// Defined-function classification bits precomputed once in Go and carried on
+// each WireFunc (synchronized with llgo2::FuncFlags in cshim_internal.h).
+const (
+	FuncFlagPkgInit       uint32 = 1 << 0
+	FuncFlagStartupSec    uint32 = 1 << 1
+	FuncFlagLinkOnceODR   uint32 = 1 << 2
+	FuncFlagCoroEntryWrap uint32 = 1 << 3
+	FuncFlagCoroWrapper   uint32 = 1 << 4
+	FuncFlagTailWrapper   uint32 = 1 << 5
+	FuncFlagDeferFwdWrap  uint32 = 1 << 6
+	FuncFlagDeferRecover  uint32 = 1 << 7
+	FuncFlagIfaceWrapper  uint32 = 1 << 8
+	FuncFlagPromotedIface uint32 = 1 << 9
+	FuncFlagCompactCoro   uint32 = 1 << 10
+	FuncFlagCoroBridge    uint32 = 1 << 11
+	FuncFlagCoroAux       uint32 = 1 << 12
+	FuncFlagInitLike      uint32 = 1 << 13
+)
+
+func computeTargetCaps(spec *target.Spec) uint32 {
+	if spec == nil {
+		return 0
+	}
+	triple := spec.Triple
+	var caps uint32
+	if strings.Contains(triple, "wasm") {
+		caps |= CapWasm
+	}
+	if strings.Contains(triple, "none") ||
+		strings.Contains(triple, "eabi") ||
+		strings.Contains(triple, "xtensa") ||
+		strings.Contains(triple, "riscv32") ||
+		strings.Contains(triple, "thumb") {
+		caps |= CapEmbedded
+	}
+	if strings.Contains(triple, "windows") {
+		caps |= CapWindows
+	}
+	if strings.Contains(triple, "apple") ||
+		strings.Contains(triple, "darwin") ||
+		strings.Contains(triple, "macos") {
+		caps |= CapDarwin | CapMachO
+	}
+	if strings.Contains(triple, "linux") {
+		caps |= CapLinux
+	}
+	if (caps & (CapWasm | CapWindows | CapMachO)) == 0 {
+		caps |= CapELF
+	}
+	if strings.Contains(triple, "aarch64") || strings.Contains(triple, "arm64") {
+		caps |= CapAArch64
+	}
+	if strings.Contains(triple, "x86_64") || strings.Contains(triple, "amd64") {
+		caps |= CapX86_64
+	}
+	if strings.HasPrefix(triple, "i386") || strings.HasPrefix(triple, "i486") ||
+		strings.HasPrefix(triple, "i586") || strings.HasPrefix(triple, "i686") ||
+		strings.HasPrefix(triple, "x86-") {
+		caps |= CapX86_32
+	}
+	if (caps&CapWasm) == 0 && (caps&(CapDarwin|CapLinux)) != 0 && (caps&(CapAArch64|CapX86_64)) != 0 {
+		caps |= CapDwarfEH
+	}
+	if (caps&CapX86_64) != 0 && (caps&CapWindows) == 0 {
+		caps |= CapSysVAmd64
+	}
+	if (caps & (CapWasm | CapEmbedded)) == 0 {
+		caps |= CapNativeGoGC
+		if (caps & (CapAArch64 | CapX86_64)) != 0 {
+			caps |= CapPreserveMostCC
+		}
+	}
+	return caps
+}
+
+func isPkgInitSym(name string) bool {
+	end := len(name)
+	if hash := strings.LastIndexByte(name, '#'); hash >= 0 && hash+1 < end {
+		allDigits := true
+		for k := hash + 1; k < end; k++ {
+			if name[k] < '0' || name[k] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			end = hash
+		}
+	}
+	return end > 5 && name[end-5:end] == ".init"
+}
+
+func computeFuncFlags(wfName string, decl *backend.FuncDecl, declSyms map[string]bool) uint32 {
+	fnName := wfName
+	isCoro := false
+	isCoroResume := false
+	isCoroCold := false
+	if decl != nil {
+		if decl.Sym != "" {
+			fnName = decl.Sym
+		}
+		isCoro = decl.IsCoro
+		isCoroResume = decl.IsCoroResume
+		isCoroCold = decl.IsCoroCold
+	}
+	var flags uint32
+	if isPkgInitSym(wfName) {
+		flags |= FuncFlagPkgInit
+	}
+	if strings.HasSuffix(fnName, ".init") || strings.HasSuffix(fnName, ".init$coro") || strings.Contains(fnName, ".init.") {
+		flags |= FuncFlagStartupSec
+	}
+	if strings.HasSuffix(fnName, ".init") || strings.Contains(fnName, ".init.") ||
+		strings.HasSuffix(wfName, ".init") || strings.Contains(wfName, ".init.") {
+		flags |= FuncFlagInitLike
+	}
+	baseName := fnName
+	switch {
+	case strings.HasSuffix(baseName, "$rescoro"):
+		baseName = baseName[:len(baseName)-8]
+	case strings.HasSuffix(baseName, "$coro"):
+		baseName = baseName[:len(baseName)-5]
+	case strings.HasSuffix(baseName, "$resume"):
+		baseName = baseName[:len(baseName)-7]
+	case strings.HasSuffix(baseName, "$alloc"):
+		baseName = baseName[:len(baseName)-6]
+	case strings.HasSuffix(baseName, "$spawn"):
+		baseName = baseName[:len(baseName)-6]
+	}
+	if strings.HasSuffix(baseName, "$iface") || strings.HasSuffix(baseName, "$tfn") ||
+		strings.HasSuffix(baseName, "$cl") || strings.HasSuffix(baseName, "$gspawn") ||
+		strings.HasSuffix(baseName, "$gentry") || strings.Contains(baseName, "$bound") ||
+		strings.Contains(baseName, "[") {
+		flags |= FuncFlagLinkOnceODR
+	}
+	isCoroEntry := !isCoro && !isCoroResume && declSyms[wfName+"$resume"]
+	if isCoroEntry {
+		flags |= FuncFlagCoroEntryWrap
+	}
+	if !isCoro && !isCoroResume && (isCoroEntry || declSyms[wfName+"$coro"]) {
+		flags |= FuncFlagCoroWrapper
+	}
+	if isCoroEntry || isCoroResume ||
+		strings.HasSuffix(fnName, "$iface") || strings.HasSuffix(fnName, "$thunk") ||
+		strings.HasSuffix(fnName, "$bound") || strings.HasSuffix(fnName, "$tfn") ||
+		strings.HasSuffix(fnName, "$cl") || strings.HasSuffix(fnName, "$gentry") {
+		flags |= FuncFlagTailWrapper
+	}
+	if strings.Contains(wfName, ".defer$") ||
+		strings.HasSuffix(wfName, "$thunk") ||
+		strings.HasSuffix(wfName, "$bound") ||
+		strings.HasSuffix(wfName, "$iface") {
+		flags |= FuncFlagDeferFwdWrap
+	}
+	if strings.Contains(wfName, ".defer_rec$") {
+		flags |= FuncFlagDeferRecover
+	}
+	if strings.HasSuffix(wfName, "$iface") || strings.HasSuffix(fnName, "$iface") {
+		flags |= FuncFlagIfaceWrapper
+		if strings.Contains(wfName, "$prom$") {
+			flags |= FuncFlagPromotedIface
+		}
+	}
+	if isCoro && !isCoroCold && strings.HasSuffix(fnName, "$coro") {
+		flags |= FuncFlagCompactCoro
+		if len(wfName) >= 5 && !declSyms[wfName[:len(wfName)-5]+"$resume"] {
+			flags |= FuncFlagCoroBridge
+		}
+	}
+	if strings.Contains(fnName, "$gentry") || strings.Contains(fnName, "$alloc") || strings.Contains(fnName, "$gspawn") {
+		flags |= FuncFlagCoroAux
+	}
+	return flags
+}
 
 // Encode serializes unit into a flat, little-endian binary buffer optimized
 // for sequential, zero-copy decoding in C++20.
@@ -28,6 +224,7 @@ func Encode(unit *backend.Unit) []byte {
 	writeStr(&w, unit.Target.Triple)
 	writeU32(&w, uint32(unit.Target.PointerSize))
 	writeU32(&w, uint32(unit.Target.GoWordSize))
+	writeU32(&w, computeTargetCaps(unit.Target))
 	writeStr(&w, unit.EntryMain)
 	var entryFlags byte
 	if unit.EntryMainIsCoro {
@@ -222,17 +419,35 @@ func Encode(unit *backend.Unit) []byte {
 	}
 
 	// 4. Defined MIR functions.
+	declBySym := make(map[string]*backend.FuncDecl, len(unit.Decls))
+	declByGoName := make(map[string]*backend.FuncDecl, len(unit.Decls))
+	declSyms := make(map[string]bool, len(unit.Decls))
+	for i := range unit.Decls {
+		d := &unit.Decls[i]
+		if _, exists := declBySym[d.Sym]; !exists {
+			declBySym[d.Sym] = d
+		}
+		declSyms[d.Sym] = true
+		if d.GoName != "" {
+			declByGoName[d.GoName] = d
+		}
+	}
 	writeU32(&w, uint32(len(unit.Funcs)))
 	for _, fn := range unit.Funcs {
-		encodeFunc(&w, fn)
+		d := declBySym[fn.Name]
+		if d == nil {
+			d = declByGoName[fn.Name]
+		}
+		encodeFunc(&w, fn, computeFuncFlags(fn.Name, d, declSyms))
 	}
 
 	return w.Bytes()
 }
 
-func encodeFunc(w *bytes.Buffer, fn *mir.Func) {
+func encodeFunc(w *bytes.Buffer, fn *mir.Func, funcFlags uint32) {
 	writeStr(w, fn.Name)
 	writeU32(w, fn.Line)
+	writeU32(w, funcFlags)
 	writeU32(w, uint32(len(fn.Values)))
 	for i := range fn.Values {
 		v := &fn.Values[i]

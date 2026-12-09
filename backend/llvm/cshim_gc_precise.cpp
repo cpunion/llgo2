@@ -9,6 +9,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
@@ -29,130 +30,74 @@ bool isKnownNonSafepointCallee(const llvm::Function* Callee) {
     if (Callee->doesNotAccessMemory() || Callee->onlyReadsMemory()) return true;
 
     llvm::StringRef N = Callee->getName();
-    if (N.starts_with("__llgo2_")) {
-        return N == "__llgo2_gc_wb_ptr" ||
-               N == "__llgo2_gc_wb_range" ||
-               N == "__llgo2_gc_push" ||
-               N == "__llgo2_gc_push1" ||
-               N == "__llgo2_gc_push2" ||
-               N == "__llgo2_gc_push3" ||
-               N == "__llgo2_gc_push4" ||
-               N == "__llgo2_gc_push_r1" ||
-               N == "__llgo2_gc_push_kr" ||
-               N == "__llgo2_gc_push_nz" ||
-               N == "__llgo2_gc_push_nz_r1" ||
-               N == "__llgo2_gc_pop" ||
-               N == "__llgo2_gc_top" ||
-               N == "__llgo2_gc_set_top" ||
-               N == "__llgo2_memclr" ||
-               N == "__llgo2_memmove" ||
-               N == "__llgo2_memequal" ||
-               N == "__llgo2_slice_clear" ||
-               N == "__llgo2_copy" ||
-               N == "__llgo2_str_eq" ||
-               N == "__llgo2_str_cmp" ||
-               N == "__llgo2_utf8_next" ||
-               N == "__llgo2_rtype_eq" ||
-               N == "__llgo2_chan_len" ||
-               N == "__llgo2_chan_cap" ||
-               N == "__llgo2_time_ns" ||
-               N == "__llgo2_nanotime" ||
-               N == "__llgo2_realtime_now" ||
-               N == "__llgo2_cur_pid" ||
-               N == "__llgo2_proc_pin" ||
-               N == "__llgo2_proc_unpin" ||
-               N == "__llgo2_procyield" ||
-               N == "__llgo2_can_spin" ||
-               N == "__llgo2_timer_seq" ||
-               N == "__llgo2_timer_wake" ||
-               N == "__llgo2_weak_load" ||
-               N == "__llgo2_tls_rand_state" ||
-               N == "__llgo2_cstr_len" ||
-               N == "__llgo2_complex128_div" ||
-               N == "__llgo2_eh_enter_lpad" ||
-               N == "__llgo2_eh_end_catch" ||
-               N == "__llgo2_eh_defer_pop" ||
-               N == "__llgo2_eh_coro_defer_pop" ||
-               N == "__llgo2_panic_finish" ||
-               N == "__llgo2_panic_throw" ||
-               N == "__llgo2_goexit" ||
-               N == "__llgo2_recover" ||
-               N == "__llgo2_recover_deferred" ||
-               N == "__llgo2_recover_inline" ||
-               N == "__llgo2_sjlj_set_inline_defer" ||
-               N == "__llgo2_coro_unwind_sync_below" ||
-               N == "__llgo2_tls_ptr" ||
-               N == "__llgo2_coro_get_susp" ||
-               N == "__llgo2_coro_set_susp" ||
-               N == "__llgo2_coro_init_hdr" ||
-               N == "__llgo2_coro_scrub" ||
-               N == "__llgo2_eh_dyn_defer_restore" ||
-               N == "__llgo2_sleep_park_begin" ||
-               N == "__llgo2_sleep_park_commit" ||
-               N == "__llgo2_sleep_wake_coro" ||
-               N == "__llgo2_netpoll_wake_deadline" ||
-               N.starts_with("__llgo2_println_") ||
-               N == "__llgo2_atomic_add64" ||
-               N == "__llgo2_atomic_load64" ||
-               N == "__llgo2_atomic_cas_ptr" ||
-               N == "__llgo2_atomic_store_ptr" ||
-               N == "__llgo2_atomic_swap_ptr" ||
-               N == "__llgo2_mutex_trylock" ||
-               N == "__llgo2_mutex_unlock" ||
-               N == "__llgo2_wg_add" ||
-               N == "__llgo2_wg_is_zero" ||
-               N == "__llgo2_enter_c";
-    }
-    if (N.starts_with("internal/runtime/atomic.")) {
+    if (N.starts_with("internal/runtime/atomic.") || N.starts_with("__llgo2_println_")) {
         return true;
     }
-    if (N.starts_with("internal/bytealg.")) {
-        return N == "internal/bytealg.IndexByte" ||
-               N == "internal/bytealg.IndexByteString" ||
-               N == "internal/bytealg.Compare" ||
-               N == "internal/bytealg.Equal" ||
-               N == "internal/bytealg.Count" ||
-               N == "internal/bytealg.CountString" ||
-               N == "internal/bytealg.Index" ||
-               N == "internal/bytealg.IndexString" ||
-               N == "internal/bytealg.IndexRabinKarp" ||
-               N == "internal/bytealg.LastIndexByte" ||
-               N == "internal/bytealg.LastIndexByteString" ||
-               N == "internal/bytealg.Cutover";
+    static const llvm::StringSet<> kNonSafepointSyms = {
+        "__llgo2_gc_wb_ptr", "__llgo2_gc_wb_range",
+        "__llgo2_gc_push", "__llgo2_gc_push1", "__llgo2_gc_push2", "__llgo2_gc_push3",
+        "__llgo2_gc_push4", "__llgo2_gc_push_r1", "__llgo2_gc_push_kr",
+        "__llgo2_gc_push_nz", "__llgo2_gc_push_nz_r1", "__llgo2_gc_pop",
+        "__llgo2_gc_top", "__llgo2_gc_set_top",
+        "__llgo2_memclr", "__llgo2_memmove", "__llgo2_memequal", "__llgo2_slice_clear",
+        "__llgo2_copy", "__llgo2_str_eq", "__llgo2_str_cmp", "__llgo2_utf8_next",
+        "__llgo2_rtype_eq", "__llgo2_chan_len", "__llgo2_chan_cap",
+        "__llgo2_time_ns", "__llgo2_nanotime", "__llgo2_realtime_now",
+        "__llgo2_cur_pid", "__llgo2_proc_pin", "__llgo2_proc_unpin",
+        "__llgo2_procyield", "__llgo2_can_spin", "__llgo2_timer_seq", "__llgo2_timer_wake",
+        "__llgo2_weak_load", "__llgo2_tls_rand_state", "__llgo2_cstr_len",
+        "__llgo2_complex128_div", "__llgo2_eh_enter_lpad", "__llgo2_eh_end_catch",
+        "__llgo2_eh_defer_pop", "__llgo2_eh_coro_defer_pop",
+        "__llgo2_panic_finish", "__llgo2_panic_throw", "__llgo2_goexit",
+        "__llgo2_recover", "__llgo2_recover_deferred", "__llgo2_recover_inline",
+        "__llgo2_sjlj_set_inline_defer", "__llgo2_coro_unwind_sync_below",
+        "__llgo2_tls_ptr", "__llgo2_coro_get_susp", "__llgo2_coro_set_susp",
+        "__llgo2_coro_init_hdr", "__llgo2_coro_scrub", "__llgo2_eh_dyn_defer_restore",
+        "__llgo2_sleep_park_begin", "__llgo2_sleep_park_commit", "__llgo2_sleep_wake_coro",
+        "__llgo2_netpoll_wake_deadline",
+        "__llgo2_atomic_add64", "__llgo2_atomic_load64", "__llgo2_atomic_cas_ptr",
+        "__llgo2_atomic_store_ptr", "__llgo2_atomic_swap_ptr",
+        "__llgo2_mutex_trylock", "__llgo2_mutex_unlock", "__llgo2_wg_add", "__llgo2_wg_is_zero",
+        "__llgo2_enter_c",
+        "internal/bytealg.IndexByte", "internal/bytealg.IndexByteString",
+        "internal/bytealg.Compare", "internal/bytealg.Equal",
+        "internal/bytealg.Count", "internal/bytealg.CountString",
+        "internal/bytealg.Index", "internal/bytealg.IndexString",
+        "internal/bytealg.IndexRabinKarp", "internal/bytealg.LastIndexByte",
+        "internal/bytealg.LastIndexByteString", "internal/bytealg.Cutover",
+        "runtime.memequal", "runtime.memequal0", "runtime.memequal8", "runtime.memequal16",
+        "runtime.memequal32", "runtime.memequal64", "runtime.memequal128",
+        "runtime.strequal", "runtime.memhash", "runtime.memhash32", "runtime.memhash64",
+        "runtime.strhash", "runtime.fastrand", "runtime.fastrandn", "runtime.fastrand64",
+        "runtime.nanotime", "runtime.walltime", "runtime.KeepAlive",
+        "memcpy", "memmove", "memset", "memcmp", "memchr", "strlen", "strnlen",
+        "strcmp", "strncmp", "bcmp", "bzero", "abs", "labs", "llabs",
+        "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
+        "exp", "exp2", "log", "log2", "log10", "pow", "sqrt", "cbrt", "hypot",
+        "floor", "ceil", "trunc", "round", "rint", "fma", "fmod", "remainder",
+        "sinf", "cosf", "sqrtf", "floorf", "ceilf", "truncf", "roundf",
+        "clock_gettime", "clock_gettime_nsec_np", "mach_absolute_time",
+        "__error", "__errno_location",
+    };
+    return kNonSafepointSyms.count(N) != 0;
+}
+
+template <typename ReplFn>
+void replaceTlsPtrCalls(llvm::Function& F, ReplFn&& makeRepl) {
+    llvm::SmallVector<llvm::CallInst*, 8> tlsCalls;
+    for (llvm::BasicBlock& BB : F) {
+        for (llvm::Instruction& I : BB) {
+            if (auto* CI = llvm::dyn_cast<llvm::CallInst>(&I)) {
+                if (auto* CF = CI->getCalledFunction(); CF && CF->getName() == "__llgo2_tls_ptr") {
+                    tlsCalls.push_back(CI);
+                }
+            }
+        }
     }
-    if (N.starts_with("runtime.")) {
-        return N == "runtime.memequal" ||
-               N == "runtime.memequal0" ||
-               N == "runtime.memequal8" ||
-               N == "runtime.memequal16" ||
-               N == "runtime.memequal32" ||
-               N == "runtime.memequal64" ||
-               N == "runtime.memequal128" ||
-               N == "runtime.strequal" ||
-               N == "runtime.memhash" ||
-               N == "runtime.memhash32" ||
-               N == "runtime.memhash64" ||
-               N == "runtime.strhash" ||
-               N == "runtime.fastrand" ||
-               N == "runtime.fastrandn" ||
-               N == "runtime.fastrand64" ||
-               N == "runtime.nanotime" ||
-               N == "runtime.walltime" ||
-               N == "runtime.KeepAlive";
+    for (llvm::CallInst* CI : tlsCalls) {
+        CI->replaceAllUsesWith(makeRepl(CI));
+        CI->eraseFromParent();
     }
-    return N == "memcpy" || N == "memmove" || N == "memset" || N == "memcmp" ||
-           N == "memchr" || N == "strlen" || N == "strnlen" || N == "strcmp" ||
-           N == "strncmp" || N == "bcmp" || N == "bzero" || N == "abs" ||
-           N == "labs" || N == "llabs" || N == "sin" || N == "cos" || N == "tan" ||
-           N == "asin" || N == "acos" || N == "atan" || N == "atan2" ||
-           N == "exp" || N == "exp2" || N == "log" || N == "log2" || N == "log10" ||
-           N == "pow" || N == "sqrt" || N == "cbrt" || N == "hypot" ||
-           N == "floor" || N == "ceil" || N == "trunc" || N == "round" ||
-           N == "rint" || N == "fma" || N == "fmod" || N == "remainder" ||
-           N == "sinf" || N == "cosf" || N == "sqrtf" || N == "floorf" ||
-           N == "ceilf" || N == "truncf" || N == "roundf" ||
-           N == "clock_gettime" || N == "clock_gettime_nsec_np" ||
-           N == "mach_absolute_time" || N == "__error" || N == "__errno_location";
 }
 
 bool typeContainsPointer(llvm::Type* Ty) {
@@ -504,7 +449,7 @@ RootKey unwrapLeaf(llvm::Value* V, FieldPath path, const llvm::DominatorTree* DT
 // Extra safety guard: verify F never writes through or escapes the argument pointer.
 void collectImmutableRootedArgs(const llvm::Function& F,
                                 llvm::SmallPtrSetImpl<const llvm::Argument*>& out) {
-    bool isIfaceWrap = F.getName().ends_with("$iface");
+    bool isIfaceWrap = F.hasFnAttribute("llgo2-iface-wrapper") || F.getName().ends_with("$iface");
     for (const llvm::Argument& Arg : F.args()) {
         if (!Arg.getType()->isPointerTy()) continue;
         bool cand = Arg.hasSwiftSelfAttr() || (isIfaceWrap && Arg.getArgNo() == 0);
@@ -929,7 +874,7 @@ struct GCHelpers {
 
     void ensure(llvm::Module& M) {
         if (push1Fn) return;
-        llvm::Triple triple(M.getTargetTriple());
+        const llvm::Triple& triple = M.getTargetTriple();
         if (triple.isAArch64() || triple.getArch() == llvm::Triple::x86_64) {
             cc = llvm::CallingConv::PreserveAll;
         }
@@ -983,20 +928,7 @@ void lowerFunctionGCFrame(llvm::Function& F,
     // SSA register across setjmp/longjmp; spill `gcSlotPtr` into volatile `lpadGcSlotAI`.
     llvm::Value* coroTlsArg = hasReturnsTwice ? nullptr : findCoroTlsArg(F, /*requireLiveUse=*/true);
     if (coroTlsArg) {
-        llvm::SmallVector<llvm::CallInst*, 8> tlsCalls;
-        for (llvm::BasicBlock& BB : F) {
-            for (llvm::Instruction& I : BB) {
-                if (auto* CI = llvm::dyn_cast<llvm::CallInst>(&I)) {
-                    if (auto* CF = CI->getCalledFunction(); CF && CF->getName() == "__llgo2_tls_ptr") {
-                        tlsCalls.push_back(CI);
-                    }
-                }
-            }
-        }
-        for (llvm::CallInst* CI : tlsCalls) {
-            CI->replaceAllUsesWith(coroTlsArg);
-            CI->eraseFromParent();
-        }
+        replaceTlsPtrCalls(F, [&](llvm::CallInst*) -> llvm::Value* { return coroTlsArg; });
     }
 
     // 1. Collect all safepoint calls and DWARF EH landingpads.
@@ -1980,38 +1912,66 @@ void lowerFunctionGCFrame(llvm::Function& F,
         }
     }
 
+    auto rangeBasePtr = [&](llvm::IRBuilder<>& pb, const RangeEntry& re) -> llvm::Value* {
+        return (re.byteOffset > 0)
+            ? pb.CreateInBoundsGEP(i8Ty, re.ai, llvm::ConstantInt::get(i64Ty, re.byteOffset))
+            : static_cast<llvm::Value*>(re.ai);
+    };
+    auto fillRangeTable = [&](llvm::IRBuilder<>& pb) {
+        if (R == 0) return;
+        auto* rangesBase = pb.CreateStructGEP(frameTy, frameAI, 4);
+        for (uint32_t ri = 0; ri < R; ri++) {
+            const RangeEntry& re = ranges[ri];
+            auto* rPtr = pb.CreateInBoundsGEP(rangesArrTy, rangesBase, {pb.getInt32(0), pb.getInt32(ri)});
+            pb.CreateStore(rangeBasePtr(pb, re), pb.CreateStructGEP(rangeStructTy, rPtr, 0));
+            pb.CreateStore(llvm::ConstantInt::get(i64Ty, re.ptrdata), pb.CreateStructGEP(rangeStructTy, rPtr, 1));
+            pb.CreateStore(llvm::ConstantInt::get(i64Ty, re.bitmap), pb.CreateStructGEP(rangeStructTy, rPtr, 2));
+        }
+    };
     auto emitInlineCoroPush = [&](llvm::IRBuilder<>& pb, bool zeroSlots) -> llvm::Value* {
-        // Inline 6-instruction shadow-stack push directly against passed `coroTlsArg`
-        // (`&__llgo2_tls.gc_frame`), eliminating out-of-line `gc_push*` + `_tlv_get_addr`!
         llvm::Value* prev = pb.CreateLoad(ptrTy, coroTlsArg, "gc.prev");
         pb.CreateStore(prev, frameAI);
         pb.CreateStore(pb.getInt32(K), pb.CreateStructGEP(frameTy, frameAI, 1));
         pb.CreateStore(pb.getInt32(R), pb.CreateStructGEP(frameTy, frameAI, 2));
         if (zeroSlots && K > 0) {
             if (K <= 6) {
-                for (uint32_t c = 0; c < K; c++) {
-                    pb.CreateStore(nullPtr, getSlotPtr(pb, c));
-                }
+                for (uint32_t c = 0; c < K; c++) pb.CreateStore(nullPtr, getSlotPtr(pb, c));
             } else {
                 pb.CreateMemSet(getSlotPtr(pb, 0), pb.getInt8(0), pb.getInt64(uint64_t(K) * 8), llvm::Align(8));
             }
         }
-        if (R > 0) {
-            auto* rangesBase = pb.CreateStructGEP(frameTy, frameAI, 4);
-            for (uint32_t ri = 0; ri < R; ri++) {
-                const RangeEntry& re = ranges[ri];
-                llvm::Value* basePtr = re.ai;
-                if (re.byteOffset > 0) {
-                    basePtr = pb.CreateInBoundsGEP(i8Ty, re.ai, llvm::ConstantInt::get(i64Ty, re.byteOffset));
-                }
-                auto* rPtr = pb.CreateInBoundsGEP(rangesArrTy, rangesBase, {pb.getInt32(0), pb.getInt32(ri)});
-                pb.CreateStore(basePtr, pb.CreateStructGEP(rangeStructTy, rPtr, 0));
-                pb.CreateStore(llvm::ConstantInt::get(i64Ty, re.ptrdata), pb.CreateStructGEP(rangeStructTy, rPtr, 1));
-                pb.CreateStore(llvm::ConstantInt::get(i64Ty, re.bitmap), pb.CreateStructGEP(rangeStructTy, rPtr, 2));
-            }
-        }
+        fillRangeTable(pb);
         pb.CreateStore(frameAI, coroTlsArg);
         return coroTlsArg;
+    };
+    auto emitRuntimePush = [&](llvm::IRBuilder<>& pb, bool zeroOnPush) -> llvm::Value* {
+        if (coroTlsArg) return emitInlineCoroPush(pb, zeroOnPush);
+        if (zeroOnPush) {
+            if (R == 0 && K >= 1 && K <= 4) {
+                llvm::Function* pfn = (K == 1) ? helpers.push1Fn :
+                                      (K == 2) ? helpers.push2Fn :
+                                      (K == 3) ? helpers.push3Fn : helpers.push4Fn;
+                return helpers.emitCall(pb, pfn, {frameAI}, "gc.slot");
+            }
+            if (R == 1) {
+                const RangeEntry& re = ranges[0];
+                uint64_t kpd = static_cast<uint64_t>(K) | (re.ptrdata << 32);
+                return helpers.emitCall(pb, helpers.pushR1Fn,
+                                        {frameAI, llvm::ConstantInt::get(i64Ty, kpd),
+                                         rangeBasePtr(pb, re), llvm::ConstantInt::get(i64Ty, re.bitmap)}, "gc.slot");
+            }
+            fillRangeTable(pb);
+            uint64_t kr = static_cast<uint64_t>(K) | (static_cast<uint64_t>(R) << 32);
+            return helpers.emitCall(pb, helpers.pushKRFn, {frameAI, llvm::ConstantInt::get(i64Ty, kr)}, "gc.slot");
+        }
+        if (R == 1) {
+            const RangeEntry& re = ranges[0];
+            uint64_t kpd = static_cast<uint64_t>(K) | (re.ptrdata << 32);
+            return helpers.emitCall(pb, helpers.pushNZR1Fn,
+                                    {frameAI, llvm::ConstantInt::get(i64Ty, kpd),
+                                     rangeBasePtr(pb, re), llvm::ConstantInt::get(i64Ty, re.bitmap)}, "gc.slot");
+        }
+        return helpers.emitCall(pb, helpers.pushNZFn, {frameAI, llvm::ConstantInt::get(i64Ty, static_cast<uint64_t>(K))}, "gc.slot");
     };
 
     // When every active safepoint's live SSA roots strictly dominate that safepoint
@@ -2089,45 +2049,8 @@ void lowerFunctionGCFrame(llvm::Function& F,
                 eb.CreateStore(nullPtr, getSlotPtr(eb, c));
             }
         }
-    } else if (coroTlsArg) {
-        gcSlotPtr = emitInlineCoroPush(eb, /*zeroSlots=*/true);
     } else {
-        // Initialize header + zero slots[0..K-1] + ranges + link onto &__llgo2_tls.gc_frame!
-        // Because Stage 3B stackless frames never migrate OS threads mid-activation,
-        // the returned `&__llgo2_tls.gc_frame` slot pointer stays invariant for inline pop/EH!
-        if (R == 0 && K >= 1 && K <= 4) {
-            llvm::Function* pfn = (K == 1) ? helpers.push1Fn :
-                                  (K == 2) ? helpers.push2Fn :
-                                  (K == 3) ? helpers.push3Fn : helpers.push4Fn;
-            gcSlotPtr = helpers.emitCall(eb, pfn, {frameAI}, "gc.slot");
-        } else if (R == 1) {
-            const RangeEntry& re = ranges[0];
-            llvm::Value* basePtr = re.ai;
-            if (re.byteOffset > 0) {
-                basePtr = eb.CreateInBoundsGEP(i8Ty, re.ai, llvm::ConstantInt::get(i64Ty, re.byteOffset));
-            }
-            uint64_t kpd = static_cast<uint64_t>(K) | (re.ptrdata << 32);
-            gcSlotPtr = helpers.emitCall(eb, helpers.pushR1Fn,
-                                         {frameAI, llvm::ConstantInt::get(i64Ty, kpd), basePtr,
-                                          llvm::ConstantInt::get(i64Ty, re.bitmap)}, "gc.slot");
-        } else {
-            if (R > 0) {
-                auto* rangesBase = eb.CreateStructGEP(frameTy, frameAI, 4);
-                for (uint32_t ri = 0; ri < R; ri++) {
-                    const RangeEntry& re = ranges[ri];
-                    llvm::Value* basePtr = re.ai;
-                    if (re.byteOffset > 0) {
-                        basePtr = eb.CreateInBoundsGEP(i8Ty, re.ai, llvm::ConstantInt::get(i64Ty, re.byteOffset));
-                    }
-                    auto* rPtr = eb.CreateInBoundsGEP(rangesArrTy, rangesBase, {eb.getInt32(0), eb.getInt32(ri)});
-                    eb.CreateStore(basePtr, eb.CreateStructGEP(rangeStructTy, rPtr, 0));
-                    eb.CreateStore(llvm::ConstantInt::get(i64Ty, re.ptrdata), eb.CreateStructGEP(rangeStructTy, rPtr, 1));
-                    eb.CreateStore(llvm::ConstantInt::get(i64Ty, re.bitmap), eb.CreateStructGEP(rangeStructTy, rPtr, 2));
-                }
-            }
-            uint64_t kr = static_cast<uint64_t>(K) | (static_cast<uint64_t>(R) << 32);
-            gcSlotPtr = helpers.emitCall(eb, helpers.pushKRFn, {frameAI, llvm::ConstantInt::get(i64Ty, kr)}, "gc.slot");
-        }
+        gcSlotPtr = emitRuntimePush(eb, /*zeroOnPush=*/true);
     }
 
     // When F has DWARF EH landingpads, an async hardware fault (SIGSEGV under
@@ -2284,63 +2207,32 @@ void lowerFunctionGCFrame(llvm::Function& F,
         }
     }
 
+    auto emitLazySentinelBranch = [&](llvm::Instruction* splitBefore, bool branchOnEq,
+                                      const char* contName, const char* bodyName,
+                                      llvm::DebugLoc dl, auto&& emitBody) {
+        llvm::BasicBlock* curBB = splitBefore->getParent();
+        llvm::BasicBlock* contBB = curBB->splitBasicBlock(splitBefore, contName);
+        llvm::BasicBlock* bodyBB = llvm::BasicBlock::Create(ctx, bodyName, &F, contBB);
+        curBB->getTerminator()->eraseFromParent();
+        llvm::IRBuilder<> cb(curBB);
+        if (dl) cb.SetCurrentDebugLocation(dl);
+        llvm::Value* prevV = cb.CreateLoad(ptrTy, frameAI);
+        llvm::Value* cond = branchOnEq ? cb.CreateICmpEQ(prevV, lazySentinel)
+                                       : cb.CreateICmpNE(prevV, lazySentinel);
+        cb.CreateCondBr(cond, bodyBB, contBB);
+        llvm::IRBuilder<> dp(bodyBB);
+        if (dl) dp.SetCurrentDebugLocation(dl);
+        emitBody(dp, prevV);
+        dp.CreateBr(contBB);
+    };
+
     auto emitLazyPushes = [&]() {
         auto emitLazyPushCall = [&](llvm::IRBuilder<>& pb, bool zeroOnPush) {
-            if (coroTlsArg) {
-                emitInlineCoroPush(pb, zeroOnPush);
-                return;
+            llvm::Value* sp = emitRuntimePush(pb, zeroOnPush);
+            if (!coroTlsArg) {
+                auto* st = pb.CreateStore(sp, gcSlotAI);
+                if (!lpads.empty()) st->setVolatile(true);
             }
-            llvm::Value* sp = nullptr;
-            if (zeroOnPush) {
-                if (R == 0 && K >= 1 && K <= 4) {
-                    llvm::Function* pfn = (K == 1) ? helpers.push1Fn :
-                                          (K == 2) ? helpers.push2Fn :
-                                          (K == 3) ? helpers.push3Fn : helpers.push4Fn;
-                    sp = helpers.emitCall(pb, pfn, {frameAI}, "gc.slot");
-                } else if (R == 1) {
-                    const RangeEntry& re = ranges[0];
-                    llvm::Value* basePtr = re.ai;
-                    if (re.byteOffset > 0) {
-                        basePtr = pb.CreateInBoundsGEP(i8Ty, re.ai, llvm::ConstantInt::get(i64Ty, re.byteOffset));
-                    }
-                    uint64_t kpd = static_cast<uint64_t>(K) | (re.ptrdata << 32);
-                    sp = helpers.emitCall(pb, helpers.pushR1Fn,
-                                          {frameAI, llvm::ConstantInt::get(i64Ty, kpd), basePtr,
-                                           llvm::ConstantInt::get(i64Ty, re.bitmap)}, "gc.slot");
-                } else {
-                    if (R > 0) {
-                        auto* rangesBase = pb.CreateStructGEP(frameTy, frameAI, 4);
-                        for (uint32_t ri = 0; ri < R; ri++) {
-                            const RangeEntry& re = ranges[ri];
-                            llvm::Value* basePtr = re.ai;
-                            if (re.byteOffset > 0) {
-                                basePtr = pb.CreateInBoundsGEP(i8Ty, re.ai, llvm::ConstantInt::get(i64Ty, re.byteOffset));
-                            }
-                            auto* rPtr = pb.CreateInBoundsGEP(rangesArrTy, rangesBase, {pb.getInt32(0), pb.getInt32(ri)});
-                            pb.CreateStore(basePtr, pb.CreateStructGEP(rangeStructTy, rPtr, 0));
-                            pb.CreateStore(llvm::ConstantInt::get(i64Ty, re.ptrdata), pb.CreateStructGEP(rangeStructTy, rPtr, 1));
-                            pb.CreateStore(llvm::ConstantInt::get(i64Ty, re.bitmap), pb.CreateStructGEP(rangeStructTy, rPtr, 2));
-                        }
-                    }
-                    uint64_t kr = static_cast<uint64_t>(K) | (static_cast<uint64_t>(R) << 32);
-                    sp = helpers.emitCall(pb, helpers.pushKRFn, {frameAI, llvm::ConstantInt::get(i64Ty, kr)}, "gc.slot");
-                }
-            } else if (R == 1) {
-                const RangeEntry& re = ranges[0];
-                llvm::Value* basePtr = re.ai;
-                if (re.byteOffset > 0) {
-                    basePtr = pb.CreateInBoundsGEP(i8Ty, re.ai, llvm::ConstantInt::get(i64Ty, re.byteOffset));
-                }
-                uint64_t kpd = static_cast<uint64_t>(K) | (re.ptrdata << 32);
-                sp = helpers.emitCall(pb, helpers.pushNZR1Fn,
-                                      {frameAI, llvm::ConstantInt::get(i64Ty, kpd), basePtr,
-                                       llvm::ConstantInt::get(i64Ty, re.bitmap)}, "gc.slot");
-            } else {
-                uint64_t kr = static_cast<uint64_t>(K);
-                sp = helpers.emitCall(pb, helpers.pushNZFn, {frameAI, llvm::ConstantInt::get(i64Ty, kr)}, "gc.slot");
-            }
-            auto* st = pb.CreateStore(sp, gcSlotAI);
-            if (!lpads.empty()) st->setVolatile(true);
         };
         for (llvm::CallBase* CB : safepoints) {
             auto it = lazyPushAtCB.find(CB);
@@ -2354,20 +2246,10 @@ void lowerFunctionGCFrame(llvm::Function& F,
                 if (dl) pb.SetCurrentDebugLocation(dl);
                 emitLazyPushCall(pb, zeroOnPush);
             } else {
-                llvm::BasicBlock* curBB = CB->getParent();
-                llvm::BasicBlock* contBB = curBB->splitBasicBlock(CB, "gc.lpush.cont");
-                llvm::BasicBlock* doPushBB = llvm::BasicBlock::Create(ctx, "gc.lpush.do", &F, contBB);
-                curBB->getTerminator()->eraseFromParent();
-                llvm::IRBuilder<> cb(curBB);
-                if (dl) cb.SetCurrentDebugLocation(dl);
-                llvm::Value* prevV = cb.CreateLoad(ptrTy, frameAI);
-                llvm::Value* isUnpushed = cb.CreateICmpEQ(prevV, lazySentinel);
-                cb.CreateCondBr(isUnpushed, doPushBB, contBB);
-
-                llvm::IRBuilder<> dp(doPushBB);
-                if (dl) dp.SetCurrentDebugLocation(dl);
-                emitLazyPushCall(dp, zeroOnPush);
-                dp.CreateBr(contBB);
+                emitLazySentinelBranch(CB, /*branchOnEq=*/true, "gc.lpush.cont", "gc.lpush.do", dl,
+                                       [&](llvm::IRBuilder<>& dp, llvm::Value*) {
+                                           emitLazyPushCall(dp, zeroOnPush);
+                                       });
             }
         }
     };
@@ -2489,46 +2371,20 @@ void lowerFunctionGCFrame(llvm::Function& F,
             if (mustP) {
                 llvm::IRBuilder<> rb(Term);
                 if (dl) rb.SetCurrentDebugLocation(dl);
-                llvm::Value* slotP = loadLazySlot(rb);
-                llvm::Value* prevV = rb.CreateLoad(ptrTy, frameAI);
-                rb.CreateStore(prevV, slotP);
+                rb.CreateStore(rb.CreateLoad(ptrTy, frameAI), loadLazySlot(rb));
             } else {
-                llvm::BasicBlock* curBB = Term->getParent();
-                llvm::BasicBlock* retBB = curBB->splitBasicBlock(Term, "gc.lpop.ret");
-                llvm::BasicBlock* doPopBB = llvm::BasicBlock::Create(ctx, "gc.lpop.do", &F, retBB);
-                curBB->getTerminator()->eraseFromParent();
-                llvm::IRBuilder<> cb(curBB);
-                if (dl) cb.SetCurrentDebugLocation(dl);
-                llvm::Value* prevV = cb.CreateLoad(ptrTy, frameAI);
-                llvm::Value* isPushed = cb.CreateICmpNE(prevV, lazySentinel);
-                cb.CreateCondBr(isPushed, doPopBB, retBB);
-
-                llvm::IRBuilder<> dp(doPopBB);
-                if (dl) dp.SetCurrentDebugLocation(dl);
-                llvm::Value* slotP = loadLazySlot(dp);
-                dp.CreateStore(prevV, slotP);
-                dp.CreateBr(retBB);
+                emitLazySentinelBranch(Term, /*branchOnEq=*/false, "gc.lpop.ret", "gc.lpop.do", dl,
+                                       [&](llvm::IRBuilder<>& dp, llvm::Value* prevV) {
+                                           dp.CreateStore(prevV, loadLazySlot(dp));
+                                       });
             }
         };
         for (const auto& [LP, mustP] : lazyLpadInfo) {
             (void)mustP;
-            llvm::Instruction* afterLP = LP->getNextNode();
-            auto dl = locFor(LP);
-            llvm::BasicBlock* curBB = LP->getParent();
-            llvm::BasicBlock* contBB = curBB->splitBasicBlock(afterLP, "gc.lpad.cont");
-            llvm::BasicBlock* doRestBB = llvm::BasicBlock::Create(ctx, "gc.lpad.rest", &F, contBB);
-            curBB->getTerminator()->eraseFromParent();
-            llvm::IRBuilder<> cb(curBB);
-            if (dl) cb.SetCurrentDebugLocation(dl);
-            llvm::Value* prevV = cb.CreateLoad(ptrTy, frameAI);
-            llvm::Value* isPushed = cb.CreateICmpNE(prevV, lazySentinel);
-            cb.CreateCondBr(isPushed, doRestBB, contBB);
-
-            llvm::IRBuilder<> dp(doRestBB);
-            if (dl) dp.SetCurrentDebugLocation(dl);
-            llvm::Value* slotP = loadLazySlot(dp);
-            dp.CreateStore(frameAI, slotP);
-            dp.CreateBr(contBB);
+            emitLazySentinelBranch(LP->getNextNode(), /*branchOnEq=*/false, "gc.lpad.cont", "gc.lpad.rest",
+                                   locFor(LP), [&](llvm::IRBuilder<>& dp, llvm::Value*) {
+                                       dp.CreateStore(frameAI, loadLazySlot(dp));
+                                   });
         }
         for (const auto& [RI, mayP, mustP] : lazyRetInfo) {
             emitLazyExitPop(RI, mayP, mustP);
@@ -2552,27 +2408,12 @@ void lowerFunctionGCFrame(llvm::Function& F,
         // _Static_assert'd offset 0) for every `__llgo2_tls_ptr()` call in F,
         // eliminating redundant dyld `_tlv_get_addr` calls on macOS/Linux.
         if (gcSlotPtr) {
-            llvm::SmallVector<llvm::CallInst*, 8> tlsCalls;
-            for (llvm::BasicBlock& BB : F) {
-                for (llvm::Instruction& I : BB) {
-                    if (auto* CI = llvm::dyn_cast<llvm::CallInst>(&I)) {
-                        if (auto* CF = CI->getCalledFunction(); CF && CF->getName() == "__llgo2_tls_ptr") {
-                            tlsCalls.push_back(CI);
-                        }
-                    }
-                }
-            }
-            for (llvm::CallInst* CI : tlsCalls) {
-                if (lpadGcSlotAI) {
-                    llvm::IRBuilder<> tb(CI);
-                    if (auto dl = locFor(CI)) tb.SetCurrentDebugLocation(dl);
-                    llvm::Value* slotP = tb.CreateLoad(ptrTy, lpadGcSlotAI, /*isVolatile=*/true, "tls.reuse");
-                    CI->replaceAllUsesWith(slotP);
-                } else {
-                    CI->replaceAllUsesWith(gcSlotPtr);
-                }
-                CI->eraseFromParent();
-            }
+            replaceTlsPtrCalls(F, [&](llvm::CallInst* CI) -> llvm::Value* {
+                if (!lpadGcSlotAI) return gcSlotPtr;
+                llvm::IRBuilder<> tb(CI);
+                if (auto dl = locFor(CI)) tb.SetCurrentDebugLocation(dl);
+                return tb.CreateLoad(ptrTy, lpadGcSlotAI, /*isVolatile=*/true, "tls.reuse");
+            });
         }
         for (llvm::LandingPadInst* LP : lpads) {
             llvm::IRBuilder<> lb(LP->getNextNode());
@@ -2597,11 +2438,8 @@ void lowerFunctionGCFrame(llvm::Function& F,
 } // namespace
 
 void run_late_lower_gc_frame(llvm::Module& mod) {
-    llvm::Triple triple(mod.getTargetTriple());
-    if (triple.isWasm() || triple.isOSUnknown() || !triple.isArch64Bit() ||
-        triple.getArch() == llvm::Triple::avr ||
-        triple.getArch() == llvm::Triple::xtensa ||
-        triple.isThumb()) {
+    const llvm::Triple& triple = mod.getTargetTriple();
+    if (!is_native_64bit_opt_target(triple) || triple.isOSUnknown()) {
         return;
     }
 

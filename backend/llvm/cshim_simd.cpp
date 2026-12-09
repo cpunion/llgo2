@@ -1146,8 +1146,7 @@ llvm::Value* emit_simd_op(
                             pkgCda, ".abiname.toarch." + shortDisp);
                         auto* bodyTy = llvm::StructType::get(ctx, {ul.rtypeStructTy(), ptrTy, ul.sliceStructTy()});
                         auto* wrapTy = llvm::StructType::get(ctx, {ul.rtypeMetaStructTy(), bodyTy, nameCda->getType()});
-                        uint64_t h = 14695981039346656037ULL;
-                        for (unsigned char c : archKey) { h ^= c; h *= 1099511628211ULL; }
+                        uint64_t h = fnv1a64(archKey);
                         auto* abiVal = llvm::ConstantStruct::get(ul.rtypeStructTy(), {
                             llvm::ConstantInt::get(i64Ty, sz),
                             llvm::ConstantInt::get(i64Ty, 0),
