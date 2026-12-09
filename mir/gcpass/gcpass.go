@@ -36,25 +36,20 @@ func ComputeTypeGCDesc(types []hir.TypeDesc, tid hir.TypeID, ptrSize int64) Type
 	if sz <= 0 {
 		sz = ptrSize
 	}
-	var maxPtrEnd int64
-	var ptrOffsets []int64
-	collectPtrOffsets(types, tid, 0, ptrSize, &ptrOffsets)
-	for _, off := range ptrOffsets {
-		if off+ptrSize > maxPtrEnd {
-			maxPtrEnd = off + ptrSize
-		}
-	}
+	maxPtrEnd := computePtrExtent(types, tid, ptrSize, 0)
 	if maxPtrEnd == 0 {
 		return TypeGCDesc{Size: sz, PtrData: 0, NoScan: true}
 	}
+	// Cap materialized bitmap to 65,536 words (512 KiB of ptrdata -> <= 8 KiB bitmap)
+	// so synthetic unsafe-cast arrays such as (*[1<<28]*T)(ptr) compute exact PtrData
+	// in O(1) without attempting gigabyte allocations.
+	const maxExactBitmapWords = 1 << 16
 	nWords := (maxPtrEnd + ptrSize - 1) / ptrSize
-	bm := make([]uint64, (nWords+63)/64)
-	for _, off := range ptrOffsets {
-		w := off / ptrSize
-		if w >= 0 && int(w/64) < len(bm) {
-			bm[w/64] |= 1 << uint(w%64)
-		}
+	if nWords > maxExactBitmapWords {
+		nWords = maxExactBitmapWords
 	}
+	bm := make([]uint64, (nWords+63)/64)
+	fillPtrBitmapWords(types, tid, 0, ptrSize, nWords*ptrSize, bm, 0)
 	return TypeGCDesc{
 		Size:    sz,
 		PtrData: maxPtrEnd,
@@ -63,29 +58,109 @@ func ComputeTypeGCDesc(types []hir.TypeDesc, tid hir.TypeID, ptrSize int64) Type
 	}
 }
 
-func collectPtrOffsets(types []hir.TypeDesc, tid hir.TypeID, baseOff, ptrSize int64, out *[]int64) {
+// ComputeTypeGCInfo64 computes exact PtrData and the first 64-word bitmap in O(1)
+// for arbitrarily large array types with zero heap allocations.
+func ComputeTypeGCInfo64(types []hir.TypeDesc, tid hir.TypeID, ptrSize int64) (ptrData int64, bm0 uint64) {
+	if ptrSize <= 0 {
+		ptrSize = 8
+	}
 	if tid == 0 || int(tid) >= len(types) {
+		return 0, 0
+	}
+	ptrData = computePtrExtent(types, tid, ptrSize, 0)
+	if ptrData == 0 {
+		return 0, 0
+	}
+	var bm [1]uint64
+	fillPtrBitmapWords(types, tid, 0, ptrSize, 64*ptrSize, bm[:], 0)
+	return ptrData, bm[0]
+}
+
+func computePtrExtent(types []hir.TypeDesc, tid hir.TypeID, ptrSize int64, depth int) int64 {
+	if tid == 0 || int(tid) >= len(types) || depth > 256 {
+		return 0
+	}
+	td := &types[tid]
+	switch td.Kind {
+	case hir.TypePointer, hir.TypeUnsafePtr, hir.TypeMap, hir.TypeChan, hir.TypeSignature,
+		hir.TypeString, hir.TypeSlice:
+		return ptrSize
+	case hir.TypeInterface:
+		return 2 * ptrSize
+	case hir.TypeStruct, hir.TypeTuple:
+		var maxEnd int64
+		for _, f := range td.Fields {
+			e := computePtrExtent(types, f.Type, ptrSize, depth+1)
+			if e > 0 && f.Offset+e > maxEnd {
+				maxEnd = f.Offset + e
+			}
+		}
+		return maxEnd
+	case hir.TypeArray:
+		if td.Len <= 0 || td.Elem == 0 || int(td.Elem) >= len(types) {
+			return 0
+		}
+		if !types[td.Elem].HasPointers {
+			return 0
+		}
+		ep := computePtrExtent(types, td.Elem, ptrSize, depth+1)
+		if ep == 0 {
+			return 0
+		}
+		esz := types[td.Elem].Size
+		if esz <= 0 {
+			return ep
+		}
+		return (td.Len-1)*esz + ep
+	default:
+		return 0
+	}
+}
+
+func fillPtrBitmapWords(types []hir.TypeDesc, tid hir.TypeID, baseOff, ptrSize, maxBytes int64, bm []uint64, depth int) {
+	if tid == 0 || int(tid) >= len(types) || baseOff >= maxBytes || depth > 256 {
 		return
+	}
+	setBit := func(off int64) {
+		if off < 0 || off >= maxBytes {
+			return
+		}
+		w := off / ptrSize
+		idx := int(w / 64)
+		if idx < len(bm) {
+			bm[idx] |= 1 << uint(w%64)
+		}
 	}
 	td := &types[tid]
 	switch td.Kind {
 	case hir.TypePointer, hir.TypeUnsafePtr, hir.TypeMap, hir.TypeChan, hir.TypeSignature:
-		*out = append(*out, baseOff)
+		setBit(baseOff)
 	case hir.TypeString, hir.TypeSlice:
 		// Word 0 is the backing array/data pointer; len/cap are integers.
-		*out = append(*out, baseOff)
+		setBit(baseOff)
 	case hir.TypeInterface:
 		// Word 0 is static vtable ptr; Word 1 is GC-managed data ptr.
-		*out = append(*out, baseOff+ptrSize)
+		setBit(baseOff + ptrSize)
 	case hir.TypeStruct, hir.TypeTuple:
 		for _, f := range td.Fields {
-			collectPtrOffsets(types, f.Type, baseOff+f.Offset, ptrSize, out)
+			if baseOff+f.Offset >= maxBytes {
+				continue
+			}
+			fillPtrBitmapWords(types, f.Type, baseOff+f.Offset, ptrSize, maxBytes, bm, depth+1)
 		}
 	case hir.TypeArray:
-		if td.Elem != 0 && int(td.Elem) < len(types) && types[td.Elem].HasPointers {
+		if td.Len > 0 && td.Elem != 0 && int(td.Elem) < len(types) && types[td.Elem].HasPointers {
 			esz := types[td.Elem].Size
+			if esz <= 0 {
+				fillPtrBitmapWords(types, td.Elem, baseOff, ptrSize, maxBytes, bm, depth+1)
+				return
+			}
 			for i := int64(0); i < td.Len; i++ {
-				collectPtrOffsets(types, td.Elem, baseOff+i*esz, ptrSize, out)
+				off := baseOff + i*esz
+				if off >= maxBytes {
+					break
+				}
+				fillPtrBitmapWords(types, td.Elem, off, ptrSize, maxBytes, bm, depth+1)
 			}
 		}
 	}

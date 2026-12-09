@@ -761,13 +761,9 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 	// Compute exact GC pointer descriptors (PtrData + 64-word Bitmap) for every type.
 	unit.TypeGC = make([]backend.TypeGCInfo, len(unit.Types))
 	for i := range unit.Types {
-		desc := gcpass.ComputeTypeGCDesc(unit.Types, hir.TypeID(i), int64(spec.PointerSize))
-		var bm uint64
-		if len(desc.Bitmap) > 0 {
-			bm = desc.Bitmap[0]
-		}
+		ptrData, bm := gcpass.ComputeTypeGCInfo64(unit.Types, hir.TypeID(i), int64(spec.PointerSize))
 		unit.TypeGC[i] = backend.TypeGCInfo{
-			PtrData: desc.PtrData,
+			PtrData: ptrData,
 			Bitmap:  bm,
 		}
 	}

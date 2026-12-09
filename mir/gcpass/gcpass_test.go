@@ -75,3 +75,32 @@ func TestExactTypeBitmapSafepointsAndWBPruning(t *testing.T) {
 		t.Fatalf("mir.Verify failed after WB pruning: %v", err)
 	}
 }
+
+func TestHugeUnsafeCastArrayGCDescNoOOM(t *testing.T) {
+	const hugeLen = int64(1 << 28)
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},
+		{Kind: hir.TypeInt, Size: 8, Align: 8},
+		{Kind: hir.TypePointer, Size: 8, Align: 8, PtrBytes: 8, HasPointers: true},
+		{Kind: hir.TypeStruct, Size: 16, Align: 8, PtrBytes: 8, HasPointers: true, Fields: []hir.FieldDesc{
+			{Type: 2, Offset: 0},
+			{Type: 1, Offset: 8},
+		}},
+		{Kind: hir.TypeArray, Size: hugeLen * 16, Align: 8, PtrBytes: (hugeLen-1)*16 + 8, HasPointers: true, Elem: 3, Len: hugeLen},
+	}
+	wantPtrData := (hugeLen-1)*16 + 8
+	ptrData, bm0 := ComputeTypeGCInfo64(types, 4, 8)
+	if ptrData != wantPtrData {
+		t.Fatalf("ComputeTypeGCInfo64 PtrData = %d, want %d", ptrData, wantPtrData)
+	}
+	// Alternating pointer/scalar words -> bits 0, 2, 4, ..., 62 set = 0x5555555555555555
+	const wantBM = uint64(0x5555555555555555)
+	if bm0 != wantBM {
+		t.Fatalf("ComputeTypeGCInfo64 bm0 = %#x, want %#x", bm0, wantBM)
+	}
+	desc := ComputeTypeGCDesc(types, 4, 8)
+	if desc.NoScan || desc.PtrData != wantPtrData || len(desc.Bitmap) == 0 || desc.Bitmap[0] != wantBM {
+		t.Fatalf("ComputeTypeGCDesc unexpected: NoScan=%v PtrData=%d len(bm)=%d bm0=%#x",
+			desc.NoScan, desc.PtrData, len(desc.Bitmap), desc.Bitmap[0])
+	}
+}
