@@ -575,7 +575,7 @@ constexpr RuntimeFnSpec kRuntimeFns[] = {
     {"__llgo2_memclr",                     "vpq",      RF_None,                                        0x1},
     {"__llgo2_memequal",                   "cppq",     RF_None,                                        0x3},
     {"__llgo2_memmove",                    "vppq",     RF_None,                                        0x3},
-    {"__llgo2_str_concat",                 "spqpq",    RF_None,                                        0},
+    {"__llgo2_str_concat",                 "vppqpq",   RF_None,                                        0x1},
     {"__llgo2_str_eq",                     "bpqpq",    RF_None,                                        0x5},
     {"__llgo2_str_cmp",                    "qpqpq",    RF_None,                                        0x5},
     {"__llgo2_utf8_next",                  "qpqqp",    RF_None,                                        0x9},

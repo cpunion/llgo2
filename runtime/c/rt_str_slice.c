@@ -1,11 +1,13 @@
 // String, UTF-8, println, and slice runtime helpers.
 
-llgo2_string __llgo2_str_concat(const char* a_ptr, int64_t a_len,
-                                const char* b_ptr, int64_t b_len) {
+void __llgo2_str_concat(llgo2_string* out,
+                        const char* a_ptr, int64_t a_len,
+                        const char* b_ptr, int64_t b_len) {
     int64_t total = a_len + b_len;
     if (total <= 0) {
-        llgo2_string empty = { "", 0 };
-        return empty;
+        out->data = "";
+        out->len = 0;
+        return;
     }
     char* buf = (char*)__llgo2_alloc_gc_noscan_raw(total);
     if (a_len > 0 && a_ptr) {
@@ -14,8 +16,8 @@ llgo2_string __llgo2_str_concat(const char* a_ptr, int64_t a_len,
     if (b_len > 0 && b_ptr) {
         memcpy(buf + a_len, b_ptr, (size_t)b_len);
     }
-    llgo2_string out = { buf, total };
-    return out;
+    out->data = buf;
+    out->len = total;
 }
 
 bool __llgo2_str_eq(const char* a_ptr, int64_t a_len,

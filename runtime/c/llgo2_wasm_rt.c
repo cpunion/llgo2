@@ -2507,14 +2507,16 @@ __attribute__((weak)) void __llgo2_str_to_bytes(llgo2_wasm_slice* out, const voi
     out->cap = (llgo2_word_t)len;
 }
 
-__attribute__((weak)) llgo2_wasm_str __llgo2_str_concat(const void* p1, int64_t n1, const void* p2, int64_t n2) {
+__attribute__((weak)) void __llgo2_str_concat(llgo2_wasm_str* out, const void* p1, int64_t n1, const void* p2, int64_t n2) {
     if (n1 <= 0) {
-        llgo2_wasm_str r = { (const char*)p2, (llgo2_word_t)n2 };
-        return r;
+        out->data = (const char*)p2;
+        out->len = (llgo2_word_t)n2;
+        return;
     }
     if (n2 <= 0) {
-        llgo2_wasm_str r = { (const char*)p1, (llgo2_word_t)n1 };
-        return r;
+        out->data = (const char*)p1;
+        out->len = (llgo2_word_t)n1;
+        return;
     }
     llgo2_rt_root_frame8 rf;
     rt_root_push(&rf, 2u);
@@ -2526,8 +2528,8 @@ __attribute__((weak)) llgo2_wasm_str __llgo2_str_concat(const void* p1, int64_t 
     mem_copy(buf + (uint32_t)n1, p2, (uint32_t)n2);
     buf[tot] = 0;
     rt_root_pop(&rf);
-    llgo2_wasm_str r = { buf, (llgo2_word_t)tot };
-    return r;
+    out->data = buf;
+    out->len = (llgo2_word_t)tot;
 }
 
 __attribute__((weak)) void* __llgo2_slice_make_data(int64_t elem_size, int64_t len, int64_t cap) {

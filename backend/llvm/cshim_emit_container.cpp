@@ -127,12 +127,17 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         llvm::Value* b = llvals[arg_of(wv, 1)];
         auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
         auto* fn = ul.getOrDeclareRuntime("__llgo2_str_concat");
-        llvals[vid] = builder.CreateCall(fn, {
+        auto* strTy = a->getType();
+        auto* outSlot = getScratchAlloca(strTy);
+        builder.CreateCall(fn, {
+            outSlot,
             builder.CreateExtractValue(a, {0}),
             ul.coerceValue(builder, builder.CreateExtractValue(a, {1}), i64Ty, false),
             builder.CreateExtractValue(b, {0}),
             ul.coerceValue(builder, builder.CreateExtractValue(b, {1}), i64Ty, false),
         });
+        llvals[vid] = builder.CreateLoad(strTy, outSlot);
+        clearScratch(outSlot, strTy);
         break;
     }
     case OpStringEq: {
