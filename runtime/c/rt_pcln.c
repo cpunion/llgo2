@@ -243,7 +243,9 @@ LLGO2_RT_DEF int64_t llgo2_win64_walk_frames(uintptr_t* pcs, uintptr_t* fps, int
     uintptr_t prev_pc = 0;
     uintptr_t prev_sp = 0;
     int64_t n = 0;
-    for (int step = 0; step < 8192 && n < cap; step++) {
+    int64_t max_steps = cap + 64;
+    if (max_steps < 8192) max_steps = 8192;
+    for (int64_t step = 0; step < max_steps && n < cap; step++) {
         DWORD64 image_base = 0;
         PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(ctx.Rip, &image_base, NULL);
         if (rf) {
@@ -276,9 +278,25 @@ LLGO2_RT_DEF int64_t llgo2_win64_walk_frames(uintptr_t* pcs, uintptr_t* fps, int
 __attribute__((noinline))
 static int64_t llgo2_win64_walk_spliced(uintptr_t* buf, int64_t cap, int64_t skip_top) {
     if (!buf || cap <= 0) return 0;
-    uintptr_t raw_pcs[256];
-    uintptr_t raw_fps[256];
-    int64_t wn = llgo2_win64_walk_frames(raw_pcs, raw_fps, 256);
+    int64_t raw_cap = cap + skip_top + 16;
+    if (raw_cap < 256) raw_cap = 256;
+    if (raw_cap > 16384) raw_cap = 16384;
+    uintptr_t stack_pcs[256];
+    uintptr_t stack_fps[256];
+    uintptr_t* raw_pcs = stack_pcs;
+    uintptr_t* raw_fps = stack_fps;
+    if (raw_cap > 256) {
+        raw_pcs = (uintptr_t*)malloc((size_t)raw_cap * sizeof(uintptr_t));
+        raw_fps = (uintptr_t*)malloc((size_t)raw_cap * sizeof(uintptr_t));
+        if (!raw_pcs || !raw_fps) {
+            free(raw_pcs);
+            free(raw_fps);
+            raw_pcs = stack_pcs;
+            raw_fps = stack_fps;
+            raw_cap = 256;
+        }
+    }
+    int64_t wn = llgo2_win64_walk_frames(raw_pcs, raw_fps, raw_cap);
     void* cs = llgo2_sjlj_panic_head();
     int64_t n = 0;
     // raw_pcs[0] is inside llgo2_win64_walk_spliced itself; start at 1 + skip_top.
@@ -305,6 +323,10 @@ static int64_t llgo2_win64_walk_spliced(uintptr_t* buf, int64_t cap, int64_t ski
         if (ret_pc != 0 && !llgo2_is_skippable_rt_pc(ret_pc)) {
             buf[n++] = ret_pc;
         }
+    }
+    if (raw_pcs != stack_pcs) {
+        free(raw_pcs);
+        free(raw_fps);
     }
     return n;
 }

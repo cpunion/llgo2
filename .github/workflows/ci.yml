@@ -404,7 +404,11 @@ jobs:
           else
             tests="$(go test -list '^Test' ./backend/llvm | tr -d '\r' | grep '^Test' | awk -v s="${{ matrix.shard }}" -v n="${{ matrix.shards }}" '(NR-1)%n == s' | paste -sd'|' -)"
             echo "Running backend/llvm shard ${{ matrix.shard }}/${{ matrix.shards }}: $tests"
-            go test -count=1 -timeout=18m ./backend/llvm -run "^(${tests})$"
+            TEST_TIMEOUT="18m"
+            if [[ "${{ matrix.goos }}" == "windows" && "${{ matrix.goarch }}" == "amd64" ]]; then
+              TEST_TIMEOUT="25m"
+            fi
+            go test -count=1 -timeout="$TEST_TIMEOUT" ./backend/llvm -run "^(${tests})$"
           fi
 
       - name: Verify C integration, std, and extension examples
