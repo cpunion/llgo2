@@ -464,14 +464,10 @@ static LONG WINAPI llgo2_win_veh(EXCEPTION_POINTERS* ep) {
     tls_fault_addr = faddr;
 #if defined(_M_ARM64) || defined(__aarch64__) || defined(__arm64__)
     uintptr_t fpc = (uintptr_t)ep->ContextRecord->Pc;
-    uintptr_t orig_sp = (uintptr_t)ep->ContextRecord->Sp;
-    uintptr_t orig_fp = (uintptr_t)ep->ContextRecord->X[29];
     uintptr_t orig_lr = (uintptr_t)ep->ContextRecord->Lr;
-    uintptr_t new_sp = (orig_sp - 16u) & ~(uintptr_t)15u;
-    ((uintptr_t*)new_sp)[0] = orig_fp;
-    ((uintptr_t*)new_sp)[1] = orig_lr;
-    ep->ContextRecord->Sp = (DWORD64)new_sp;
-    ep->ContextRecord->X[29] = (DWORD64)new_sp;
+    // __llgo2_win_sigpanic_trampoline has a standard C prologue that pushes
+    // {X[29], Lr}, linking the faulting PC cleanly onto the existing FP chain
+    // without synthesizing a duplicate caller frame.
     ep->ContextRecord->Lr = (DWORD64)((fpc == faddr) ? orig_lr : (fpc + 4u));
     ep->ContextRecord->Pc = (DWORD64)(uintptr_t)&__llgo2_win_sigpanic_trampoline;
     return EXCEPTION_CONTINUE_EXECUTION;
