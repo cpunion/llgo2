@@ -118,7 +118,10 @@ def discover_cases(root: Path, suites: set[str]) -> list[CaseSpec]:
                 if d.name == "llama2-c" and os.environ.get("LLGO_RUN_MODEL_DEMOS", "0") != "1":
                     cases.append(CaseSpec("c", d.name, f"_demo/c/{d.name}", "skip", skip_reason="model demo"))
                 elif d.name == "helloc":
-                    cases.append(CaseSpec("c", d.name, f"_demo/c/{d.name}", "skip", skip_reason="WASI C-FFI demo"))
+                    if shutil.which("wasmtime"):
+                        cases.append(CaseSpec("c", d.name, f"_demo/c/{d.name}", "run", target="wasi"))
+                    else:
+                        cases.append(CaseSpec("c", d.name, f"_demo/c/{d.name}", "run"))
                 elif is_windows and d.name == "thread":
                     cases.append(CaseSpec("c", d.name, f"_demo/c/{d.name}", "skip", skip_reason="POSIX pthread on Windows"))
                 elif d.name == "cargs" and not has_cargs:
@@ -214,7 +217,13 @@ def run_case(spec: CaseSpec, llgo2: str, go_bin: str, root: Path, tmp_root: Path
 
         run_env = os.environ.copy()
         run_env["GOWORK"] = "off"
-        rr = subprocess.run([str(out_bin)], cwd=work, env=run_env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+        exec_cmd = [str(out_bin)]
+        if spec.target == "wasi":
+            wasmtime = shutil.which("wasmtime")
+            if not wasmtime:
+                return CaseResult(spec, "SKIP", time.monotonic() - t0, "wasmtime not installed")
+            exec_cmd = [wasmtime, str(out_bin)]
+        rr = subprocess.run(exec_cmd, cwd=work, env=run_env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
 
         if spec.kind == "run":
             if rr.returncode != 0:

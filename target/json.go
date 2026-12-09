@@ -8,35 +8,69 @@ import (
 	"strings"
 )
 
+// jsonFlexBool unmarshals both JSON booleans (`true`) and TinyGo-style string
+// booleans (`"true"`, `"false"`).
+type jsonFlexBool bool
+
+func (b *jsonFlexBool) UnmarshalJSON(data []byte) error {
+	s := strings.TrimSpace(string(data))
+	switch s {
+	case "true", `"true"`:
+		*b = true
+		return nil
+	case "false", `"false"`, `""`, "null":
+		*b = false
+		return nil
+	default:
+		return fmt.Errorf("invalid boolean value %s", s)
+	}
+}
+
 // JSONTargetSpec mirrors the TinyGo / llgo target JSON schema (targets/*.json)
 // with full multi-inheritance (`inherits`) support.
 type JSONTargetSpec struct {
-	Inherits           []string `json:"inherits,omitempty"`
-	LLVMTarget         string   `json:"llvm-target,omitempty"`
-	CPU                string   `json:"cpu,omitempty"`
-	Features           string   `json:"features,omitempty"`
-	GOOS               string   `json:"goos,omitempty"`
-	GOARCH             string   `json:"goarch,omitempty"`
-	BuildTags          []string `json:"build-tags,omitempty"`
-	GC                 string   `json:"gc,omitempty"`
-	Scheduler          string   `json:"scheduler,omitempty"`
-	Linker             string   `json:"linker,omitempty"`
-	LinkerScript       string   `json:"linkerscript,omitempty"`
-	CFlags             []string `json:"cflags,omitempty"`
-	LDFlags            []string `json:"ldflags,omitempty"`
-	ExtraFiles         []string `json:"extra-files,omitempty"`
-	WasmProfile        string   `json:"wasm-profile,omitempty"`
-	WasmProvider       string   `json:"wasm-provider,omitempty"`
-	Emulator           string   `json:"emulator,omitempty"`
-	BinaryFormat       string   `json:"binary-format,omitempty"`
-	UF2FamilyID        string   `json:"uf2-family-id,omitempty"`
-	DefaultStackSize   int64    `json:"default-stack-size,omitempty"`
-	RTLib              string   `json:"rtlib,omitempty"`
-	LibC               string   `json:"libc,omitempty"`
-	Serial             string   `json:"serial,omitempty"`
-	CodeModel          string   `json:"code-model,omitempty"`
-	RelocationModel    string   `json:"relocation-model,omitempty"`
-	TargetABI          string   `json:"target-abi,omitempty"`
+	Inherits           []string      `json:"inherits,omitempty"`
+	LLVMTarget         string        `json:"llvm-target,omitempty"`
+	CPU                string        `json:"cpu,omitempty"`
+	Features           string        `json:"features,omitempty"`
+	GOOS               string        `json:"goos,omitempty"`
+	GOARCH             string        `json:"goarch,omitempty"`
+	BuildTags          []string      `json:"build-tags,omitempty"`
+	GC                 string        `json:"gc,omitempty"`
+	Scheduler          string        `json:"scheduler,omitempty"`
+	Linker             string        `json:"linker,omitempty"`
+	LinkerScript       string        `json:"linkerscript,omitempty"`
+	CFlags             []string      `json:"cflags,omitempty"`
+	LDFlags            []string      `json:"ldflags,omitempty"`
+	ExtraFiles         []string      `json:"extra-files,omitempty"`
+	WasmProfile        string        `json:"wasm-profile,omitempty"`
+	WasmProvider       string        `json:"wasm-provider,omitempty"`
+	WasmInitialMemory  uint64        `json:"wasm-initial-memory,omitempty"`
+	WasmMaxMemory      uint64        `json:"wasm-max-memory,omitempty"`
+	WasmStackSize      uint64        `json:"wasm-stack-size,omitempty"`
+	Emulator           string        `json:"emulator,omitempty"`
+	BinaryFormat       string        `json:"binary-format,omitempty"`
+	UF2FamilyID        string        `json:"uf2-family-id,omitempty"`
+	DefaultStackSize   int64         `json:"default-stack-size,omitempty"`
+	FlashMethod        string        `json:"flash-method,omitempty"`
+	FlashCommand       string        `json:"flash-command,omitempty"`
+	Flash1200BpsReset  *jsonFlexBool `json:"flash-1200-bps-reset,omitempty"`
+	MSDVolumeName      []string      `json:"msd-volume-name,omitempty"`
+	MSDFirmwareName    string        `json:"msd-firmware-name,omitempty"`
+	RP2040BootPatch    *jsonFlexBool `json:"rp2040-boot-patch,omitempty"`
+	RTLib              string        `json:"rtlib,omitempty"`
+	LibC               string        `json:"libc,omitempty"`
+	Serial             string        `json:"serial,omitempty"`
+	SerialPorts        []string      `json:"serial-port,omitempty"`
+	DebugServer        string        `json:"debug-server,omitempty"`
+	GDB                []string      `json:"gdb,omitempty"`
+	OpenOCDInterface   string        `json:"openocd-interface,omitempty"`
+	OpenOCDTransport   string        `json:"openocd-transport,omitempty"`
+	OpenOCDTarget      string        `json:"openocd-target,omitempty"`
+	OpenOCDCommands    []string      `json:"openocd-commands,omitempty"`
+	CodeModel          string        `json:"code-model,omitempty"`
+	RelocationModel    string        `json:"relocation-model,omitempty"`
+	TargetABI          string        `json:"target-abi,omitempty"`
 }
 
 // ResolveWithDirs resolves a target Spec from GOOS/GOARCH, a built-in profile
@@ -86,7 +120,18 @@ func collectTargetSearchDirs(extra []string) []string {
 			add(part)
 		}
 	}
+	if env := os.Getenv("LLGO_TARGETS_DIR"); env != "" {
+		for _, part := range filepath.SplitList(env) {
+			add(part)
+		}
+	}
 	if root := os.Getenv("LLGO2_ROOT"); root != "" {
+		cand := filepath.Join(root, "targets")
+		if st, err := os.Stat(cand); err == nil && st.IsDir() {
+			add(cand)
+		}
+	}
+	if root := os.Getenv("LLGO_ROOT"); root != "" {
 		cand := filepath.Join(root, "targets")
 		if st, err := os.Stat(cand); err == nil && st.IsDir() {
 			add(cand)
@@ -260,6 +305,15 @@ func mergeJSONSpec(dst, src *JSONTargetSpec, srcDir string) {
 	if src.WasmProvider != "" {
 		dst.WasmProvider = src.WasmProvider
 	}
+	if src.WasmInitialMemory > 0 {
+		dst.WasmInitialMemory = src.WasmInitialMemory
+	}
+	if src.WasmMaxMemory > 0 {
+		dst.WasmMaxMemory = src.WasmMaxMemory
+	}
+	if src.WasmStackSize > 0 {
+		dst.WasmStackSize = src.WasmStackSize
+	}
 	if src.Emulator != "" {
 		dst.Emulator = src.Emulator
 	}
@@ -272,6 +326,26 @@ func mergeJSONSpec(dst, src *JSONTargetSpec, srcDir string) {
 	if src.DefaultStackSize > 0 {
 		dst.DefaultStackSize = src.DefaultStackSize
 	}
+	if src.FlashMethod != "" {
+		dst.FlashMethod = src.FlashMethod
+	}
+	if src.FlashCommand != "" {
+		dst.FlashCommand = src.FlashCommand
+	}
+	if src.Flash1200BpsReset != nil {
+		v := *src.Flash1200BpsReset
+		dst.Flash1200BpsReset = &v
+	}
+	if len(src.MSDVolumeName) > 0 {
+		dst.MSDVolumeName = append([]string(nil), src.MSDVolumeName...)
+	}
+	if src.MSDFirmwareName != "" {
+		dst.MSDFirmwareName = src.MSDFirmwareName
+	}
+	if src.RP2040BootPatch != nil {
+		v := *src.RP2040BootPatch
+		dst.RP2040BootPatch = &v
+	}
 	if src.RTLib != "" {
 		dst.RTLib = src.RTLib
 	}
@@ -280,6 +354,27 @@ func mergeJSONSpec(dst, src *JSONTargetSpec, srcDir string) {
 	}
 	if src.Serial != "" {
 		dst.Serial = src.Serial
+	}
+	if len(src.SerialPorts) > 0 {
+		dst.SerialPorts = append([]string(nil), src.SerialPorts...)
+	}
+	if src.DebugServer != "" {
+		dst.DebugServer = src.DebugServer
+	}
+	if len(src.GDB) > 0 {
+		dst.GDB = append([]string(nil), src.GDB...)
+	}
+	if src.OpenOCDInterface != "" {
+		dst.OpenOCDInterface = src.OpenOCDInterface
+	}
+	if src.OpenOCDTransport != "" {
+		dst.OpenOCDTransport = src.OpenOCDTransport
+	}
+	if src.OpenOCDTarget != "" {
+		dst.OpenOCDTarget = src.OpenOCDTarget
+	}
+	if len(src.OpenOCDCommands) > 0 {
+		dst.OpenOCDCommands = append(dst.OpenOCDCommands, src.OpenOCDCommands...)
 	}
 	if src.CodeModel != "" {
 		dst.CodeModel = src.CodeModel
@@ -300,24 +395,55 @@ func jsonToSpec(name, specDir string, j *JSONTargetSpec) (*Spec, error) {
 	lowTriple := strings.ToLower(triple)
 
 	s := &Spec{
-		Name:         name,
-		GOOS:         j.GOOS,
-		GOARCH:       j.GOARCH,
-		Triple:       triple,
-		CPU:          j.CPU,
-		Features:     j.Features,
-		BuildTags:    append([]string(nil), j.BuildTags...),
-		WasmProvider: strings.ToLower(j.WasmProvider),
-		Linker:       j.Linker,
-		LinkerScript: j.LinkerScript,
-		CFlags:       append([]string(nil), j.CFlags...),
-		LDFlags:      append([]string(nil), j.LDFlags...),
-		ExtraFiles:   append([]string(nil), j.ExtraFiles...),
-		Emulator:     j.Emulator,
-		BinaryFormat: j.BinaryFormat,
-		UF2FamilyID:  j.UF2FamilyID,
-		StackSize:    j.DefaultStackSize,
-		SpecDir:      specDir,
+		Name:              name,
+		GOOS:              j.GOOS,
+		GOARCH:            j.GOARCH,
+		Triple:            triple,
+		CPU:               j.CPU,
+		Features:          j.Features,
+		BuildTags:         append([]string(nil), j.BuildTags...),
+		WasmProvider:      strings.ToLower(j.WasmProvider),
+		WasmInitialMemory: j.WasmInitialMemory,
+		WasmMaxMemory:     j.WasmMaxMemory,
+		WasmStackSize:     j.WasmStackSize,
+		Linker:            j.Linker,
+		LinkerScript:      j.LinkerScript,
+		CFlags:            append([]string(nil), j.CFlags...),
+		LDFlags:           append([]string(nil), j.LDFlags...),
+		ExtraFiles:        append([]string(nil), j.ExtraFiles...),
+		Emulator:          j.Emulator,
+		BinaryFormat:      j.BinaryFormat,
+		UF2FamilyID:       j.UF2FamilyID,
+		StackSize:         j.DefaultStackSize,
+		FlashMethod:       j.FlashMethod,
+		FlashCommand:      j.FlashCommand,
+		Flash1200BpsReset: j.Flash1200BpsReset != nil && bool(*j.Flash1200BpsReset),
+		MSDVolumeName:     append([]string(nil), j.MSDVolumeName...),
+		MSDFirmwareName:   j.MSDFirmwareName,
+		RP2040BootPatch:   j.RP2040BootPatch != nil && bool(*j.RP2040BootPatch),
+		Serial:            j.Serial,
+		SerialPorts:       append([]string(nil), j.SerialPorts...),
+		DebugServer:       j.DebugServer,
+		GDB:               append([]string(nil), j.GDB...),
+		OpenOCDInterface:  j.OpenOCDInterface,
+		OpenOCDTransport:  j.OpenOCDTransport,
+		OpenOCDTarget:     j.OpenOCDTarget,
+		OpenOCDCommands:   append([]string(nil), j.OpenOCDCommands...),
+		RTLib:             j.RTLib,
+		LibC:              j.LibC,
+		CodeModel:         j.CodeModel,
+		RelocationModel:   j.RelocationModel,
+		TargetABI:         j.TargetABI,
+		SpecDir:           specDir,
+	}
+	if s.WasmInitialMemory != 0 && s.WasmInitialMemory%65536 != 0 {
+		return nil, fmt.Errorf("target %q: wasm-initial-memory (%d) must be a multiple of 65536", name, s.WasmInitialMemory)
+	}
+	if s.WasmMaxMemory != 0 && s.WasmMaxMemory%65536 != 0 {
+		return nil, fmt.Errorf("target %q: wasm-max-memory (%d) must be a multiple of 65536", name, s.WasmMaxMemory)
+	}
+	if s.WasmStackSize != 0 && s.WasmStackSize%16 != 0 {
+		return nil, fmt.Errorf("target %q: wasm-stack-size (%d) must be a multiple of 16", name, s.WasmStackSize)
 	}
 
 	// Classify Wasm vs Embedded vs Native from wasm-profile / triple / tags.

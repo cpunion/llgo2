@@ -1,0 +1,10 @@
+{
+	"llvm-target": "wasm32-unknown-emscripten",
+	"cpu": "generic",
+	"build-tags": ["llgo.wasm.emscripten"],
+	"goos": "js",
+	"goarch": "wasm",
+	"wasm-profile": "j32",
+	"wasm-provider": "emscripten",
+	"emulator": "node \"{root}/targets/emscripten-runner.mjs\" \"{}\""
+}

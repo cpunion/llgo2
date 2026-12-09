@@ -212,9 +212,26 @@ func linkWasmTarget(spec *target.Spec, objs []string, runtimeObj string, extraLi
 	if isGoJS {
 		args = append(args, "--export-memory")
 	}
+	if spec.WasmInitialMemory > 0 {
+		args = append(args, fmt.Sprintf("--initial-memory=%d", spec.WasmInitialMemory))
+	}
+	if spec.WasmMaxMemory > 0 {
+		args = append(args, fmt.Sprintf("--max-memory=%d", spec.WasmMaxMemory))
+	}
+	if spec.WasmStackSize > 0 {
+		args = append(args, "-z", fmt.Sprintf("stack-size=%d", spec.WasmStackSize))
+	}
 	args = append(args, objs...)
 	if runtimeObj != "" {
 		args = append(args, runtimeObj)
+	}
+	if wasiLibC := findWasiLibC(); wasiLibC != "" {
+		args = append(args, wasiLibC)
+	}
+	for _, f := range spec.LDFlags {
+		if f != "" {
+			args = append(args, expandTargetRootToken(f, spec))
+		}
 	}
 	for _, f := range extraLibs {
 		if f == "" || f == "-lm" || f == "-lpthread" || f == "-ldl" || f == "-lresolv" {
@@ -394,7 +411,99 @@ func findExternalXtensaClang() string {
 	return ""
 }
 
+func findWasiLibC() string {
+	for _, envName := range []string{"LLGO2_WASI_LIBC_DIR", "LLGO_WASI_LIBC_DIR", "WASI_SYSROOT"} {
+		dir := strings.TrimSpace(os.Getenv(envName))
+		if dir == "" {
+			continue
+		}
+		for _, rel := range []string{
+			"lib/wasm32-wasip1/libc.a",
+			"lib/wasm32-wasi/libc.a",
+			"libc.a",
+		} {
+			cand := filepath.Join(dir, rel)
+			if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+				return cand
+			}
+		}
+	}
+	return ""
+}
+
+func expandTargetRootToken(s string, spec *target.Spec) string {
+	if spec != nil && spec.SpecDir != "" && strings.Contains(s, "{root}") {
+		return strings.ReplaceAll(s, "{root}", filepath.Dir(spec.SpecDir))
+	}
+	return s
+}
+
+func compileTargetExtraFiles(spec *target.Spec) ([]string, func()) {
+	if spec == nil || len(spec.ExtraFiles) == 0 {
+		return nil, func() {}
+	}
+	ccBin := ""
+	if spec.IsXtensa() {
+		ccBin = findExternalXtensaClang()
+	} else {
+		ccBin = findClangTool()
+	}
+	if ccBin == "" {
+		return nil, func() {}
+	}
+	tmpDir, err := os.MkdirTemp("", "llgo2-extra-*")
+	if err != nil {
+		return nil, func() {}
+	}
+	cleanup := func() { _ = os.RemoveAll(tmpDir) }
+	var extraObjs []string
+	for i, src := range spec.ExtraFiles {
+		if src == "" {
+			continue
+		}
+		if st, serr := os.Stat(src); serr != nil || st.IsDir() {
+			continue
+		}
+		objOut := filepath.Join(tmpDir, fmt.Sprintf("extra_%d.o", i))
+		cargs := []string{"--target=" + spec.Triple, "-ffreestanding", "-Os", "-ffunction-sections", "-fdata-sections"}
+		if spec.CPU != "" {
+			cargs = append(cargs, "-mcpu="+spec.CPU)
+		}
+		if spec.TargetABI != "" {
+			cargs = append(cargs, "-mabi="+spec.TargetABI)
+		}
+		for _, cf := range spec.CFlags {
+			if cf != "" {
+				cargs = append(cargs, expandTargetRootToken(cf, spec))
+			}
+		}
+		cargs = append(cargs, "-c", src, "-o", objOut)
+		if err := exec.Command(ccBin, cargs...).Run(); err == nil {
+			extraObjs = append(extraObjs, objOut)
+		}
+	}
+	return extraObjs, cleanup
+}
+
+func findClangTool() string {
+	for _, c := range []string{
+		"/opt/homebrew/opt/llvm@22/bin/clang",
+		"/usr/local/opt/llvm@22/bin/clang",
+		"/usr/lib/llvm-22/bin/clang",
+	} {
+		if _, err := os.Stat(c); err == nil {
+			return c
+		}
+	}
+	if p, err := exec.LookPath("clang"); err == nil {
+		return p
+	}
+	return ""
+}
+
 func linkEmbeddedTarget(spec *target.Spec, objs []string, runtimeObj string, extraLibs []string, outputPath string) error {
+	extraObjs, cleanupExtra := compileTargetExtraFiles(spec)
+	defer cleanupExtra()
 	if spec != nil && spec.IsXtensa() {
 		ccBin := findExternalXtensaClang()
 		if ccBin == "" {
@@ -405,7 +514,16 @@ func linkEmbeddedTarget(spec *target.Spec, objs []string, runtimeObj string, ext
 			args = append(args, "-mcpu="+spec.CPU)
 		}
 		args = append(args, "-nostdlib", "-Wl,--gc-sections")
+		if spec.SpecDir != "" {
+			args = append(args, "-L"+spec.SpecDir, "-L"+filepath.Dir(spec.SpecDir))
+		}
+		if spec.LinkerScript != "" {
+			if _, serr := os.Stat(spec.LinkerScript); serr == nil {
+				args = append(args, "-T", spec.LinkerScript)
+			}
+		}
 		args = append(args, objs...)
+		args = append(args, extraObjs...)
 		if runtimeObj != "" {
 			args = append(args, runtimeObj)
 		}
@@ -435,6 +553,9 @@ func linkEmbeddedTarget(spec *target.Spec, objs []string, runtimeObj string, ext
 		args = append(args, "-m", "elf_x86_64")
 	}
 	args = append(args, "--gc-sections")
+	if spec.SpecDir != "" {
+		args = append(args, "-L", spec.SpecDir, "-L", filepath.Dir(spec.SpecDir))
+	}
 	hasScript := false
 	for _, f := range extraLibs {
 		if f == "-T" || strings.HasPrefix(f, "-T") {
@@ -446,6 +567,11 @@ func linkEmbeddedTarget(spec *target.Spec, objs []string, runtimeObj string, ext
 	if !hasScript && spec.LinkerScript != "" {
 		if _, serr := os.Stat(spec.LinkerScript); serr == nil {
 			args = append(args, "-T", spec.LinkerScript)
+			if spec.StackSize > 0 {
+				args = append(args, fmt.Sprintf("--defsym=_stack_size=%d", spec.StackSize))
+			} else if strings.HasPrefix(spec.Triple, "thumb") || strings.HasPrefix(spec.Triple, "arm") {
+				args = append(args, "--defsym=_stack_size=2048")
+			}
 			if strings.HasPrefix(spec.Triple, "riscv32") {
 				args = append(args, "--no-relax")
 			}
@@ -475,8 +601,15 @@ func linkEmbeddedTarget(spec *target.Spec, objs []string, runtimeObj string, ext
 		args = append(args, "-T", scriptPath)
 	}
 	args = append(args, objs...)
+	args = append(args, extraObjs...)
 	if runtimeObj != "" {
 		args = append(args, runtimeObj)
+	}
+	for _, f := range spec.LDFlags {
+		if f == "" || f == "--undefined=_printf_float" {
+			continue
+		}
+		args = append(args, expandTargetRootToken(f, spec))
 	}
 	for _, f := range extraLibs {
 		if f == "" || f == "-lm" || f == "-lpthread" || f == "-ldl" || f == "-lresolv" {

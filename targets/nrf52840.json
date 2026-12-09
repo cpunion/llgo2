@@ -1,0 +1,15 @@
+{
+	"inherits": ["cortex-m4"],
+	"build-tags": ["nrf52840", "nrf"],
+	"cflags": [
+		"-DNRF52840_XXAA",
+		"-I{root}/lib/CMSIS/CMSIS/Include",
+		"-I{root}/lib/nrfx/mdk"
+	],
+	"linkerscript": "targets/nrf52840.ld",
+	"extra-files": [
+		"targets/device/nrf/nrf52840.s"
+	],
+	"openocd-transport": "swd",
+	"openocd-target": "nrf51"
+}

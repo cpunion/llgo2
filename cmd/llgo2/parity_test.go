@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -209,6 +210,66 @@ func TestBeta(t *testing.T)  {}
 			"list", "-f", "{{.ImportPath}}", ".")
 		if err != nil || strings.TrimSpace(out) != "example.com/parity" {
 			t.Fatalf("recursion guard list failed: err=%v out=%q", err, out)
+		}
+	}
+
+	// 11. Wave B: bundled targets/*.json, monitor -h (without go in PATH), pico UF2 & nrf52840 DFU .zip.
+	out, err = runCLI(t, bin, rootDir, modDir, []string{"PATH="}, "monitor", "-h")
+	if err != nil || !strings.Contains(out, "-baudrate") || !strings.Contains(out, "-port") {
+		t.Fatalf("monitor -h failed: err=%v out=%q", err, out)
+	}
+	out, err = runCLI(t, bin, rootDir, rootDir, nil, "env", "-target", "pico", "-json")
+	if err != nil {
+		t.Fatalf("env -target pico -json failed: %v\n%s", err, out)
+	}
+	var picoEnv map[string]string
+	if err := json.Unmarshal([]byte(out), &picoEnv); err != nil {
+		t.Fatalf("invalid env -target pico JSON: %v\n%s", err, out)
+	}
+	if picoEnv["LLGO_TARGET_FLASH_METHOD"] != "msd" || picoEnv["LLGO_TARGET_UF2_FAMILY_ID"] != "0xe48bff56" {
+		t.Fatalf("unexpected pico target env: flash=%q uf2=%q", picoEnv["LLGO_TARGET_FLASH_METHOD"], picoEnv["LLGO_TARGET_UF2_FAMILY_ID"])
+	}
+	out, err = runCLI(t, bin, rootDir, rootDir, nil, "env", "-target", "wasi", "-json")
+	if err != nil {
+		t.Fatalf("env -target wasi -json failed: %v\n%s", err, out)
+	}
+	var wasiEnv map[string]string
+	if err := json.Unmarshal([]byte(out), &wasiEnv); err != nil {
+		t.Fatalf("invalid env -target wasi JSON: %v\n%s", err, out)
+	}
+	if wasiEnv["LLGO_TARGET_WASM_PROFILE"] != "w32" || wasiEnv["LLGO_TARGET_WASM_PROVIDER"] != "wasi" {
+		t.Fatalf("unexpected wasi target env: profile=%q provider=%q", wasiEnv["LLGO_TARGET_WASM_PROFILE"], wasiEnv["LLGO_TARGET_WASM_PROVIDER"])
+	}
+
+	emptyDir := filepath.Join(rootDir, "_demo", "embed", "targetsbuild", "empty")
+	if _, statErr := os.Stat(emptyDir); statErr == nil {
+		picoUF2 := filepath.Join(t.TempDir(), "empty.uf2")
+		if out, err = runCLI(t, bin, rootDir, emptyDir, []string{"LLGO2_CACHE=" + cacheDir},
+			"build", "-target", "pico", "-ouf2", "-o", picoUF2, "."); err != nil {
+			t.Fatalf("build -target pico -ouf2 failed: %v\n%s", err, out)
+		}
+		uf2Data, rerr := os.ReadFile(picoUF2)
+		if rerr != nil || len(uf2Data) < 512 || string(uf2Data[:4]) != "UF2\n" {
+			t.Fatalf("invalid UF2 output: err=%v len=%d", rerr, len(uf2Data))
+		}
+		nrfZip := filepath.Join(t.TempDir(), "empty.zip")
+		if out, err = runCLI(t, bin, rootDir, emptyDir, []string{"LLGO2_CACHE=" + cacheDir},
+			"build", "-target", "feather-nrf52840", "-ozip", "-o", nrfZip, "."); err != nil {
+			t.Fatalf("build -target feather-nrf52840 -ozip failed: %v\n%s", err, out)
+		}
+		zr, zerr := zip.OpenReader(nrfZip)
+		if zerr != nil {
+			t.Fatalf("open DFU zip failed: %v", zerr)
+		}
+		defer zr.Close()
+		found := map[string]bool{}
+		for _, f := range zr.File {
+			found[f.Name] = true
+		}
+		for _, want := range []string{"application.bin", "application.dat", "manifest.json"} {
+			if !found[want] {
+				t.Fatalf("DFU zip missing %q (got %v)", want, found)
+			}
 		}
 	}
 }
