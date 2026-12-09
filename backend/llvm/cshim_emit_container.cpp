@@ -33,9 +33,13 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
     };
 
     auto emitIndexBounds = [&](llvm::Value* idx, uint32_t idxId, llvm::Value* bound) {
-        const char* pbSym = ul.isUnsignedType(wf.values[idxId].type)
-            ? "__llgo2_panic_bounds_u" : "__llgo2_panic_bounds";
-        emit_trap_if(fctx, builder.CreateICmpUGE(idx, bound), pbSym, {idx, bound}, "idx");
+        bool isUns = ul.isUnsignedType(wf.values[idxId].type);
+        const char* pbSym = isUns ? "__llgo2_panic_bounds_u" : "__llgo2_panic_bounds";
+        auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+        emit_trap_if(fctx, builder.CreateICmpUGE(idx, bound), pbSym, {
+            ul.coerceValue(builder, idx, i64Ty, isUns),
+            ul.coerceValue(builder, bound, i64Ty, false),
+        }, "idx");
     };
     auto allocTypedStackBuf = [&](uint32_t elemTid, bool elemHasPtr, int64_t elemSz,
                                   uint64_t count, uint64_t totalBytes) -> llvm::AllocaInst* {
@@ -121,24 +125,26 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
     case OpStringConcat: {
         llvm::Value* a = llvals[arg_of(wv, 0)];
         llvm::Value* b = llvals[arg_of(wv, 1)];
+        auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
         auto* fn = ul.getOrDeclareRuntime("__llgo2_str_concat");
         llvals[vid] = builder.CreateCall(fn, {
             builder.CreateExtractValue(a, {0}),
-            builder.CreateExtractValue(a, {1}),
+            ul.coerceValue(builder, builder.CreateExtractValue(a, {1}), i64Ty, false),
             builder.CreateExtractValue(b, {0}),
-            builder.CreateExtractValue(b, {1}),
+            ul.coerceValue(builder, builder.CreateExtractValue(b, {1}), i64Ty, false),
         });
         break;
     }
     case OpStringEq: {
         llvm::Value* a = llvals[arg_of(wv, 0)];
         llvm::Value* b = llvals[arg_of(wv, 1)];
+        auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
         auto* fn = ul.getOrDeclareRuntime("__llgo2_str_eq");
         llvals[vid] = builder.CreateCall(fn, {
             builder.CreateExtractValue(a, {0}),
-            builder.CreateExtractValue(a, {1}),
+            ul.coerceValue(builder, builder.CreateExtractValue(a, {1}), i64Ty, false),
             builder.CreateExtractValue(b, {0}),
-            builder.CreateExtractValue(b, {1}),
+            ul.coerceValue(builder, builder.CreateExtractValue(b, {1}), i64Ty, false),
         });
         break;
     }
