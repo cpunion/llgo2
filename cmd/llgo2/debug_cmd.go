@@ -20,6 +20,7 @@ import (
 	"github.com/xgo-dev/llgo2/backend"
 	"github.com/xgo-dev/llgo2/backend/llvm"
 	"github.com/xgo-dev/llgo2/driver"
+	"github.com/xgo-dev/llgo2/driver/wasmpack"
 	"github.com/xgo-dev/llgo2/target"
 )
 
@@ -197,6 +198,7 @@ func runDebugCmd(args []string) {
 	modModeFlag := fs.String("mod", "", "module download mode")
 	forceRebuild := fs.Bool("a", false, "force rebuilding of packages")
 	verboseFlag := fs.Bool("v", false, "verbose output")
+	debugArtifactFlag := fs.String("debug-artifact", "", "Wasm DWARF packaging: inline or external")
 
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), "usage: llgo2 debug [-backend auto|lldb|gdb|wasmtime|browser] [-target platform] [build flags] [package] [-- debugger arguments...]")
@@ -232,6 +234,12 @@ func runDebugCmd(args []string) {
 				}
 			}
 		}
+	}
+	if *debugArtifactFlag == "none" {
+		fatal(errors.New("llgo2 debug: debug information is required; remove -debug-artifact=none"))
+	}
+	if *debugArtifactFlag != "" && *debugArtifactFlag != "inline" && *debugArtifactFlag != "external" {
+		fatal(fmt.Errorf("llgo2 debug: invalid -debug-artifact=%q (expected inline or external)", *debugArtifactFlag))
 	}
 	if fs.NArg() > 1 {
 		fatal(errors.New("llgo2 debug: exactly one package may be debugged"))
@@ -327,8 +335,9 @@ func runDebugCmd(args []string) {
 		BuildMode:    "exe",
 		ForceRebuild: *forceRebuild,
 		VerbosePkgs:  *verboseFlag,
-		RuntimeC:     findRuntimeC(),
-		OutputPath:   artifact,
+		RuntimeC:          findRuntimeC(),
+		OutputPath:        artifact,
+		DebugArtifactMode: *debugArtifactFlag,
 	})
 	if err != nil {
 		fatal(err)
@@ -803,17 +812,47 @@ func findWASIHost(configured string) (string, error) {
 	return "", errors.New("llgo2 debug: wasmtime or llgo-wasi-debug not found in PATH; install wasmtime or set -wasi-host / LLGO_WASI_HOST")
 }
 
+func resolveWASIDebugModule(artifact string) (string, error) {
+	raw, err := os.ReadFile(artifact)
+	if err != nil {
+		return "", fmt.Errorf("llgo2 debug: read WASI artifact %q: %w", artifact, err)
+	}
+	extURL, ok, err := wasmpack.ExternalDebugURL(raw)
+	if err != nil {
+		return "", fmt.Errorf("llgo2 debug: parse WASI artifact %q: %w", artifact, err)
+	}
+	if !ok || extURL == "" {
+		return artifact, nil
+	}
+	debugPath := extURL
+	if !filepath.IsAbs(debugPath) {
+		debugPath = filepath.Join(filepath.Dir(artifact), debugPath)
+	}
+	debugBytes, err := os.ReadFile(debugPath)
+	if err != nil {
+		return "", fmt.Errorf("llgo2 debug: read external WASI debug module %q: %w", debugPath, err)
+	}
+	if err := wasmpack.VerifyExternalDebug(raw, debugBytes); err != nil {
+		return "", fmt.Errorf("llgo2 debug: %w", err)
+	}
+	return debugPath, nil
+}
+
 func runWASIDebugSession(artifact string, opts debugSessionOptions, dbgArgs []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	host, err := findWASIHost(opts.wasiHost)
+	if err != nil {
+		return err
+	}
+	modulePath, err := resolveWASIDebugModule(artifact)
 	if err != nil {
 		return err
 	}
 	args := []string{"-O", "settings set plugin.jit-loader.gdb.enable on"}
 	args = append(args, dbgArgs...)
 	if strings.Contains(strings.ToLower(filepath.Base(host)), "wasmtime") {
-		args = append(args, "--", host, "run", "-D", "debug-info", "-O", "opt-level=0", artifact)
+		args = append(args, "--", host, "run", "-D", "debug-info", "-O", "opt-level=0", modulePath)
 	} else {
-		args = append(args, "--", host, artifact)
+		args = append(args, "--", host, modulePath)
 	}
 	return runLLDBSession(opts.lldb, args, stdin, stdout, stderr)
 }
@@ -843,6 +882,171 @@ func findChromeBinary(configured string) (string, error) {
 	return "", errors.New("llgo2 debug: Chrome/Chromium not found; install Chrome or set -chrome / LLGO_CHROME")
 }
 
+type browserDebugBundle struct {
+	deployedWasm []byte
+	debugWasm    []byte
+	sourceMap    []byte
+	srcByURL     map[string]string
+}
+
+func prepareBrowserDebugBundle(wasmPath string, opts debugSessionOptions) (*browserDebugBundle, error) {
+	raw, err := os.ReadFile(wasmPath)
+	if err != nil {
+		return nil, fmt.Errorf("llgo2 debug: read Wasm artifact %q: %w", wasmPath, err)
+	}
+	fullMod := raw
+	if extURL, ok, err := wasmpack.ExternalDebugURL(raw); err == nil && ok && extURL != "" {
+		debugPath := extURL
+		if !filepath.IsAbs(debugPath) {
+			debugPath = filepath.Join(filepath.Dir(wasmPath), debugPath)
+		}
+		if extBytes, rerr := os.ReadFile(debugPath); rerr == nil {
+			if verr := wasmpack.VerifyExternalDebug(raw, extBytes); verr != nil {
+				return nil, fmt.Errorf("llgo2 debug: %w", verr)
+			}
+			fullMod = extBytes
+		}
+	}
+
+	b := &browserDebugBundle{
+		deployedWasm: raw,
+		debugWasm:    fullMod,
+		srcByURL:     make(map[string]string),
+	}
+
+	// Externalize DWARF into /program.debug.wasm for fast browser load + Chrome DWARF extension.
+	if hasDWARF, _ := wasmpack.HasDWARF(fullMod); hasDWARF {
+		if dep, dbg, err := wasmpack.ExternalizeDWARF(fullMod, "/program.debug.wasm"); err == nil {
+			b.deployedWasm = dep
+			b.debugWasm = dbg
+		}
+		pathMaps := make([]wasmpack.PathMapping, 0, len(opts.sourceMaps))
+		for _, m := range opts.sourceMaps {
+			pathMaps = append(pathMaps, wasmpack.PathMapping{From: m.From, To: m.To})
+		}
+		// Generate WebAssembly Source Map v3 directly from DWARF .debug_line (zero browser extension required).
+		nextID := 0
+		seenLocal := make(map[string]string)
+		smJSON, _, err := wasmpack.GenerateSourceMapV3(fullMod, "program.wasm", pathMaps, func(localPath string) string {
+			if u, ok := seenLocal[localPath]; ok {
+				return u
+			}
+			u := fmt.Sprintf("/src/%d/%s", nextID, filepath.Base(localPath))
+			nextID++
+			seenLocal[localPath] = u
+			b.srcByURL[u] = localPath
+			return u
+		})
+		if err == nil && len(smJSON) > 0 {
+			b.sourceMap = smJSON
+			if attached, aerr := wasmpack.AttachSourceMapURL(b.deployedWasm, "/program.wasm.map"); aerr == nil {
+				b.deployedWasm = attached
+			}
+		}
+	}
+	return b, nil
+}
+
+func buildBrowserDebugMux(bundle *browserDebugBundle) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/program.wasm", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/wasm")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(bundle.deployedWasm)
+	})
+	mux.HandleFunc("/program.debug.wasm", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/wasm")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(bundle.debugWasm)
+	})
+	mux.HandleFunc("/program.wasm.map", func(w http.ResponseWriter, r *http.Request) {
+		if len(bundle.sourceMap) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(bundle.sourceMap)
+	})
+	mux.HandleFunc("/src/", func(w http.ResponseWriter, r *http.Request) {
+		localPath, ok := bundle.srcByURL[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		data, err := os.ReadFile(localPath)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(data)
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, `<!doctype html><html><head><meta charset="utf-8"><title>LLGo2 Browser Debug</title></head><body><h3>LLGo2 WebAssembly Debugger</h3><pre id="out">Loading /program.wasm...</pre><script>
+(async () => {
+  const out = document.getElementById("out");
+  const decoder = new TextDecoder();
+  const log = (s) => { out.textContent += s; console.log(s); };
+  const resp = await fetch("/program.wasm");
+  const bytes = await resp.arrayBuffer();
+  out.textContent = "Loaded /program.wasm (" + bytes.byteLength + " bytes, SourceMap v3 + external DWARF ready)\n";
+  let mem = null;
+  const imports = {
+    gojs: {
+      write(ptr, len) { if (mem) log(decoder.decode(new Uint8Array(mem.buffer, ptr, len))); },
+      now_ns() { return BigInt(Math.floor(performance.now() * 1e6)); },
+      exit(code) { log("\n[exit " + code + "]\n"); },
+      random(ptr, len) { if (mem) crypto.getRandomValues(new Uint8Array(mem.buffer, ptr, len)); },
+    },
+    wasi_snapshot_preview1: {
+      fd_write(fd, iovs, iovsLen, nwritten) {
+        if (!mem) return 0;
+        const dv = new DataView(mem.buffer);
+        let total = 0;
+        for (let i = 0; i < iovsLen; i++) {
+          const p = dv.getUint32(iovs + i * 8, true);
+          const l = dv.getUint32(iovs + i * 8 + 4, true);
+          log(decoder.decode(new Uint8Array(mem.buffer, p, l)));
+          total += l;
+        }
+        dv.setUint32(nwritten, total, true);
+        return 0;
+      },
+      proc_exit(code) { log("\n[wasi exit " + code + "]\n"); throw new Error("WASI exit " + code); },
+      clock_time_get(_id, _prec, outPtr) { if (mem) new DataView(mem.buffer).setBigUint64(outPtr, BigInt(Date.now()) * 1000000n, true); return 0; },
+      random_get(ptr, len) { if (mem) crypto.getRandomValues(new Uint8Array(mem.buffer, ptr, len)); return 0; },
+      args_sizes_get(c, s) { if (mem) { const dv = new DataView(mem.buffer); dv.setUint32(c, 0, true); dv.setUint32(s, 0, true); } return 0; },
+      args_get() { return 0; },
+      environ_sizes_get(c, s) { if (mem) { const dv = new DataView(mem.buffer); dv.setUint32(c, 0, true); dv.setUint32(s, 0, true); } return 0; },
+      environ_get() { return 0; },
+      fd_read() { return 0; },
+      fd_close() { return 0; },
+      path_open() { return 8; },
+    },
+  };
+  try {
+    const inst = await WebAssembly.instantiate(bytes, imports);
+    mem = inst.instance.exports.memory || null;
+    window.llgo2Wasm = inst.instance;
+    if (typeof inst.instance.exports._start === "function") {
+      inst.instance.exports._start();
+    }
+  } catch (err) {
+    log("\n[runtime] " + err + "\n");
+  }
+})();
+</script></body></html>`)
+	})
+	return mux
+}
+
 func runBrowserDebugSession(artifact string, opts debugSessionOptions, chromeArgs []string, stdout, stderr io.Writer) error {
 	chromeBin, err := findChromeBinary(opts.chrome)
 	if err != nil {
@@ -852,22 +1056,11 @@ func runBrowserDebugSession(artifact string, opts debugSessionOptions, chromeArg
 	if ext := filepath.Ext(artifact); ext == ".js" || ext == ".mjs" || ext == ".html" {
 		wasmPath = strings.TrimSuffix(artifact, ext) + ".wasm"
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/program.wasm", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/wasm")
-		http.ServeFile(w, r, wasmPath)
-	})
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = io.WriteString(w, `<!doctype html><html><head><meta charset="utf-8"><title>LLGo2 Browser Debug</title></head><body><pre id="out">Loading program.wasm...</pre><script>
-(async () => {
-  const out = document.getElementById("out");
-  const resp = await fetch("/program.wasm");
-  const bytes = await resp.arrayBuffer();
-  out.textContent = "Loaded program.wasm (" + bytes.byteLength + " bytes). Inspect in DevTools Sources tab.";
-})();
-</script></body></html>`)
-	})
+	bundle, err := prepareBrowserDebugBundle(wasmPath, opts)
+	if err != nil {
+		return err
+	}
+	mux := buildBrowserDebugMux(bundle)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -879,7 +1072,7 @@ func runBrowserDebugSession(artifact string, opts debugSessionOptions, chromeArg
 	go func() { _ = srv.Serve(ln) }()
 	defer srv.Close()
 
-	fmt.Fprintf(stdout, "llgo2 debug: serving %s at %s\n", wasmPath, url)
+	fmt.Fprintf(stdout, "llgo2 debug: serving %s (SourceMap v3 + external DWARF, %d source files) at %s\n", wasmPath, len(bundle.srcByURL), url)
 	args := make([]string, 0, len(chromeArgs)+3)
 	if opts.browserDevtools {
 		args = append(args, "--auto-open-devtools-for-tabs")

@@ -1,8 +1,11 @@
 package main
 
 import (
+	"encoding/json"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xgo-dev/llgo2/driver/wasmpack"
 	"github.com/xgo-dev/llgo2/target"
 )
 
@@ -38,7 +42,12 @@ assert p.format_go_string_bytes(b"abc", 10) == '"abc"... (len=10)'
 assert p.classify_struct_fields(["data", "len"]) == "string"
 assert p.classify_struct_fields(["data", "len", "cap"]) == "slice"
 assert p.classify_struct_fields(["vtable", "data"]) == "iface"
+assert p.classify_struct_fields(["used", "seed", "dirPtr", "dirLen"]) == "swissmap"
+assert p.classify_struct_fields(["used", "cap", "keys", "vals", "states"]) == "wasm_map"
 assert p.classify_struct_fields(["x", "y"]) == ""
+assert p.format_wait_reason(1) == "chan receive"
+assert p.format_wait_reason(7) == "IO wait"
+assert p.swissmap_occupied_slots(0x8080800580028011) == [0, 2, 4]
 print("plugin-ok")
 `
 	out, err := exec.Command(py, "-c", checkScript, dir).CombinedOutput()
@@ -219,11 +228,170 @@ func TestDebugCLISubcommandsHelpAndValidation(t *testing.T) {
 		{"lldb"},
 		{"debug", "-backend=invalid", "."},
 		{"debug", "-ldflags=-w", "."},
+		{"debug", "-debug-artifact=none", "."},
 		{"debug", "-source-map=invalid", "."},
 		{"debug", "-backend=wasmtime", "-remote=:3333", "-target=wasi", "."},
 	} {
 		if out, err := runCLI(t, bin, rootDir, rootDir, nil, bad...); err == nil {
 			t.Fatalf("expected error for %v, got success:\n%s", bad, out)
 		}
+	}
+}
+
+func TestWasmExternalDWARFSourceMapV3AndPclntabEndToEnd(t *testing.T) {
+	bin, rootDir := buildTestLLGo2Binary(t)
+	cacheDir := filepath.Join(t.TempDir(), "wasm-dbg-cache")
+	modDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/wasmdbg\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mainSrc := `package main
+
+func add(a, b int) int {
+	return a + b
+}
+
+func main() {
+	println("wasm-dbg-ok", add(20, 22))
+}
+`
+	if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte(mainSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Build with -target wasi -O0 -debug-artifact=external -pclntab=external -pclntab-load=background
+	outWasm := filepath.Join(t.TempDir(), "app.wasm")
+	out, err := runCLI(t, bin, rootDir, modDir, []string{"LLGO2_CACHE=" + cacheDir},
+		"build", "-target", "wasi", "-O0", "-debug-artifact=external", "-pclntab=external", "-pclntab-load=background", "-o", outWasm, ".")
+	if err != nil {
+		t.Fatalf("wasm external debug/pclntab build failed: %v\n%s", err, out)
+	}
+
+	deployedBytes, err := os.ReadFile(outWasm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	debugPath := strings.TrimSuffix(outWasm, ".wasm") + ".debug.wasm"
+	debugBytes, err := os.ReadFile(debugPath)
+	if err != nil {
+		t.Fatalf("expected external .debug.wasm at %s: %v", debugPath, err)
+	}
+	if hasD, _ := wasmpack.HasDWARF(deployedBytes); hasD {
+		t.Fatal("deployed .wasm still contains DWARF sections")
+	}
+	if hasS, _ := wasmpack.HasDWARF(debugBytes); !hasS {
+		t.Fatal(".debug.wasm missing DWARF sections")
+	}
+	if extURL, ok, err := wasmpack.ExternalDebugURL(deployedBytes); err != nil || !ok || extURL != "app.debug.wasm" {
+		t.Fatalf("unexpected external_debug_info: url=%q ok=%v err=%v", extURL, ok, err)
+	}
+	if err := wasmpack.VerifyExternalDebug(deployedBytes, debugBytes); err != nil {
+		t.Fatalf("VerifyExternalDebug failed: %v", err)
+	}
+	if resolved, err := resolveWASIDebugModule(outWasm); err != nil || resolved != debugPath {
+		t.Fatalf("resolveWASIDebugModule got %q (err=%v), want %q", resolved, err, debugPath)
+	}
+
+	// 2. Verify external .pclntab binary sidecar + background JS loader.
+	pclnBytes, err := os.ReadFile(outWasm + ".pclntab")
+	if err != nil {
+		t.Fatalf("expected external .pclntab sidecar: %v", err)
+	}
+	sc, err := wasmpack.DecodePclntabSidecar(pclnBytes)
+	if err != nil {
+		t.Fatalf("DecodePclntabSidecar failed: %v", err)
+	}
+	if sc.Load != "background" || len(sc.Entries) == 0 {
+		t.Fatalf("unexpected pclntab sidecar: load=%q entries=%d", sc.Load, len(sc.Entries))
+	}
+	jsLoader, err := os.ReadFile(outWasm + ".pclntab.js")
+	if err != nil || !strings.Contains(string(jsLoader), `LLGO2_PCLNTAB_LOAD = "background"`) {
+		t.Fatalf("unexpected .pclntab.js loader: err=%v content=%q", err, string(jsLoader))
+	}
+
+	// 3. Verify Browser Debug HTTP server serves Source Map v3 + external DWARF + allow-listed Go sources!
+	bundle, err := prepareBrowserDebugBundle(outWasm, debugSessionOptions{})
+	if err != nil {
+		t.Fatalf("prepareBrowserDebugBundle failed: %v", err)
+	}
+	ts := httptest.NewServer(buildBrowserDebugMux(bundle))
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/program.wasm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	servedWasm, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if smURL, ok, _ := wasmpack.SourceMapURL(servedWasm); !ok || smURL != "/program.wasm.map" {
+		t.Fatalf("served /program.wasm missing sourceMappingURL: ok=%v url=%q", ok, smURL)
+	}
+	if extURL, ok, _ := wasmpack.ExternalDebugURL(servedWasm); !ok || extURL != "/program.debug.wasm" {
+		t.Fatalf("served /program.wasm missing external_debug_info: ok=%v url=%q", ok, extURL)
+	}
+
+	resp, err = http.Get(ts.URL + "/program.wasm.map")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /program.wasm.map status=%d", resp.StatusCode)
+	}
+	var sm struct {
+		Version  int      `json:"version"`
+		Sources  []string `json:"sources"`
+		Mappings string   `json:"mappings"`
+	}
+	if err := json.Unmarshal(mapBody, &sm); err != nil {
+		t.Fatalf("invalid Source Map v3 JSON: %v", err)
+	}
+	if sm.Version != 3 || len(sm.Sources) == 0 || sm.Mappings == "" {
+		t.Fatalf("incomplete Source Map v3: version=%d sources=%d mappings_len=%d", sm.Version, len(sm.Sources), len(sm.Mappings))
+	}
+
+	// Fetch a mapped Go source file (must succeed) and verify traversal is blocked (404).
+	var mainURL string
+	for _, s := range sm.Sources {
+		if strings.HasSuffix(s, "/main.go") {
+			mainURL = s
+			break
+		}
+	}
+	if mainURL == "" {
+		t.Fatalf("Source Map v3 missing main.go in sources: %v", sm.Sources)
+	}
+	resp, err = http.Get(ts.URL + mainURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(srcBody), "wasm-dbg-ok") {
+		t.Fatalf("GET %s failed: status=%d body=%q", mainURL, resp.StatusCode, string(srcBody))
+	}
+	resp, err = http.Get(ts.URL + "/src/999/../../etc/passwd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for unmapped /src path, got %d", resp.StatusCode)
+	}
+
+	// 4. Verify -debug-artifact=none strips all DWARF cleanly.
+	strippedWasm := filepath.Join(t.TempDir(), "stripped.wasm")
+	out, err = runCLI(t, bin, rootDir, modDir, []string{"LLGO2_CACHE=" + cacheDir},
+		"build", "-target", "wasi", "-O0", "-debug-artifact=none", "-o", strippedWasm, ".")
+	if err != nil {
+		t.Fatalf("wasm -debug-artifact=none failed: %v\n%s", err, out)
+	}
+	stBytes, err := os.ReadFile(strippedWasm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasD, _ := wasmpack.HasDWARF(stBytes); hasD {
+		t.Fatal("-debug-artifact=none left DWARF sections in output")
 	}
 }

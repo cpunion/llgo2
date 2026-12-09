@@ -25,6 +25,7 @@ import (
 	"github.com/xgo-dev/llgo2/driver/exportcache"
 	"github.com/xgo-dev/llgo2/driver/firmware"
 	"github.com/xgo-dev/llgo2/driver/native"
+	"github.com/xgo-dev/llgo2/driver/wasmpack"
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/hir/reach"
@@ -76,8 +77,11 @@ type BuildModuleRequest struct {
 	VerbosePkgs     bool   // -v: print compiled package import paths
 	forceRuntime    bool   // Internal retry flag when HIR needs GOROOT runtime builtins
 	ExtraLibs       []string
-	StringOverrides map[string]string // -ldflags -X pkg.var=val
-	FieldTrackSym   string            // -ldflags -k=pkg.var (with GOEXPERIMENT=fieldtrack)
+	StringOverrides   map[string]string // -ldflags -X pkg.var=val
+	FieldTrackSym     string            // -ldflags -k=pkg.var (with GOEXPERIMENT=fieldtrack)
+	DebugArtifactMode string            // "", "inline", "external", "none" (Wasm DWARF packaging)
+	PclntabMode       string            // "", "inline", "external" (Wasm .pclntab sidecar)
+	PclntabLoad       string            // "", "lazy", "eager" (Wasm external .pclntab loader mode)
 }
 
 // BuildStats reports incremental cache effectiveness for a BuildModule run.
@@ -1577,6 +1581,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			}
 		}
 	}
+	if req.Target != nil && req.Target.IsWasm() && (req.Opts.DebugInfo || req.DebugArtifactMode == "inline" || req.DebugArtifactMode == "external") {
+		allLibs = append(allLibs, "--llgo2-preserve-debug")
+	}
 	switch req.BuildMode {
 	case "c-archive":
 		var exports []string
@@ -1611,6 +1618,12 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			return stats, err
 		}
 	}
+	if req.Target != nil && req.Target.IsWasm() && req.OutputPath != "" {
+		if err := postProcessWasmArtifacts(req); err != nil {
+			apiWg.Wait()
+			return stats, err
+		}
+	}
 	apiWg.Wait()
 	if prof {
 		tLink := time.Now()
@@ -1626,6 +1639,66 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			stats.TotalPackages, stats.CacheHits, stats.CacheMisses, stats.CompiledPkgs)
 	}
 	return stats, nil
+}
+
+func postProcessWasmArtifacts(req BuildModuleRequest) error {
+	if req.DebugArtifactMode == "" && req.PclntabMode == "" {
+		return nil
+	}
+	wasmPath := req.OutputPath
+	switch ext := strings.ToLower(filepath.Ext(wasmPath)); ext {
+	case ".js", ".mjs", ".html":
+		cand := strings.TrimSuffix(wasmPath, ext) + ".wasm"
+		if _, err := os.Stat(cand); err == nil {
+			wasmPath = cand
+		}
+	}
+	raw, err := os.ReadFile(wasmPath)
+	if err != nil {
+		return err
+	}
+	if req.PclntabMode == "external" {
+		loadMode := req.PclntabLoad
+		if loadMode == "" {
+			loadMode = "lazy"
+		}
+		sc, err := wasmpack.BuildPclntabSidecar(raw, loadMode)
+		if err != nil {
+			return fmt.Errorf("driver: build external pclntab: %w", err)
+		}
+		sidecarPath := wasmPath + ".pclntab"
+		if err := os.WriteFile(sidecarPath, sc.Encode(), 0o644); err != nil {
+			return fmt.Errorf("driver: write external pclntab %q: %w", sidecarPath, err)
+		}
+		jsLoaderPath := wasmPath + ".pclntab.js"
+		js := wasmpack.RenderPclntabJSLoader(filepath.Base(sidecarPath), loadMode)
+		if err := os.WriteFile(jsLoaderPath, []byte(js), 0o644); err != nil {
+			return fmt.Errorf("driver: write external pclntab loader %q: %w", jsLoaderPath, err)
+		}
+	}
+	switch req.DebugArtifactMode {
+	case "external":
+		debugPath := strings.TrimSuffix(wasmPath, ".wasm") + ".debug.wasm"
+		deployed, debugMod, err := wasmpack.ExternalizeDWARF(raw, filepath.Base(debugPath))
+		if err != nil {
+			return fmt.Errorf("driver: externalize Wasm DWARF: %w", err)
+		}
+		if err := os.WriteFile(debugPath, debugMod, 0o644); err != nil {
+			return fmt.Errorf("driver: write external debug Wasm %q: %w", debugPath, err)
+		}
+		if err := os.WriteFile(wasmPath, deployed, 0o644); err != nil {
+			return fmt.Errorf("driver: write deployed Wasm %q: %w", wasmPath, err)
+		}
+	case "none":
+		stripped, err := wasmpack.StripDWARF(raw)
+		if err != nil {
+			return fmt.Errorf("driver: strip Wasm DWARF: %w", err)
+		}
+		if err := os.WriteFile(wasmPath, stripped, 0o644); err != nil {
+			return fmt.Errorf("driver: write stripped Wasm %q: %w", wasmPath, err)
+		}
+	}
+	return nil
 }
 
 func collectWholeProgramDevirtTargets(readers map[string]*hir.Reader, reachRep *reach.Report) map[string][]string {

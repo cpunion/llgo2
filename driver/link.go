@@ -199,13 +199,19 @@ func linkWasmTarget(spec *target.Spec, objs []string, runtimeObj string, extraLi
 		return err
 	}
 	hasEntryFlag := false
+	preserveDebug := false
 	for _, f := range extraLibs {
 		if f == "--no-entry" || strings.HasPrefix(f, "--entry") || f == "-e" {
 			hasEntryFlag = true
-			break
+		}
+		if f == "--llgo2-preserve-debug" {
+			preserveDebug = true
 		}
 	}
-	args := []string{"--gc-sections", "--strip-debug"}
+	args := []string{"--gc-sections"}
+	if !preserveDebug {
+		args = append(args, "--strip-debug")
+	}
 	if !hasEntryFlag {
 		args = append(args, "--entry=_start", "--export=_start")
 	}
@@ -234,7 +240,7 @@ func linkWasmTarget(spec *target.Spec, objs []string, runtimeObj string, extraLi
 		}
 	}
 	for _, f := range extraLibs {
-		if f == "" || f == "-lm" || f == "-lpthread" || f == "-ldl" || f == "-lresolv" {
+		if f == "" || f == "--llgo2-preserve-debug" || f == "-lm" || f == "-lpthread" || f == "-ldl" || f == "-lresolv" {
 			continue
 		}
 		if strings.HasPrefix(f, "-Wl,") {
@@ -269,7 +275,7 @@ func linkEmscriptenTarget(spec *target.Spec, objs []string, runtimeObj string, e
 		args = append(args, runtimeObj)
 	}
 	for _, f := range extraLibs {
-		if f == "" || f == "-lm" || f == "-lpthread" || f == "-ldl" || f == "-lresolv" {
+		if f == "" || f == "--llgo2-preserve-debug" || f == "-lm" || f == "-lpthread" || f == "-ldl" || f == "-lresolv" {
 			continue
 		}
 		args = append(args, f)
@@ -613,7 +619,7 @@ func linkEmbeddedTarget(spec *target.Spec, objs []string, runtimeObj string, ext
 		args = append(args, expandTargetRootToken(f, spec))
 	}
 	for _, f := range extraLibs {
-		if f == "" || f == "-lm" || f == "-lpthread" || f == "-ldl" || f == "-lresolv" {
+		if f == "" || f == "--llgo2-preserve-debug" || f == "-lm" || f == "-lpthread" || f == "-ldl" || f == "-lresolv" {
 			continue
 		}
 		if strings.HasPrefix(f, "-Wl,") {

@@ -212,9 +212,12 @@ func main() {
 		execCmd:          execWrapper,
 		runTimeout:       runTimeout,
 		stripGOFLAGS:     cf.hasGOFLAGS,
-		emulatorFlag:     cf.emulatorFlag,
-		portFlag:         cf.portFlag,
-		trace:            trace,
+		emulatorFlag:      cf.emulatorFlag,
+		portFlag:          cf.portFlag,
+		debugArtifactMode: cf.debugArtifact,
+		pclntabMode:       cf.pclntabMode,
+		pclntabLoad:       cf.pclntabLoad,
+		trace:             trace,
 	}
 
 	if sub == "install" {
@@ -754,9 +757,12 @@ type moduleCmdOpts struct {
 	execCmd          []string
 	runTimeout       time.Duration
 	stripGOFLAGS     bool
-	emulatorFlag     bool
-	portFlag         string
-	trace            *buildTrace
+	emulatorFlag      bool
+	portFlag          string
+	debugArtifactMode string
+	pclntabMode       string
+	pclntabLoad       string
+	trace             *buildTrace
 }
 
 func runModuleCmd(o moduleCmdOpts) {
@@ -816,21 +822,24 @@ func runModuleCmd(o moduleCmdOpts) {
 			PGOProfile:       o.pgoProfile,
 			PGOGenDir:        o.pgoGenDir,
 			FunctionSections: o.opt == backend.OptOz || o.opt == backend.OptOs || o.spec.Embedded || o.spec.IsWasm(),
-			DebugInfo:        o.debugInfo,
+			DebugInfo:        o.debugInfo || o.debugArtifactMode == "external",
 			FloatToUint32Sat: o.floatToUint32Sat,
 		},
-		CacheDir:        cacheDir,
-		Overlay:         o.overlay,
-		ModFile:         o.modFile,
-		ModMode:         o.modMode,
-		BuildMode:       o.buildMode,
-		ForceRebuild:    o.forceRebuild,
-		VerbosePkgs:     o.verbosePkgs,
-		RuntimeC:        o.rtPath,
-		ExtraLibs:       o.extraLibs,
-		OutputPath:      binPath,
-		StringOverrides: o.stringOverrides,
-		FieldTrackSym:   o.fieldTrackSym,
+		CacheDir:          cacheDir,
+		Overlay:           o.overlay,
+		ModFile:           o.modFile,
+		ModMode:           o.modMode,
+		BuildMode:         o.buildMode,
+		ForceRebuild:      o.forceRebuild,
+		VerbosePkgs:       o.verbosePkgs,
+		RuntimeC:          o.rtPath,
+		ExtraLibs:         o.extraLibs,
+		OutputPath:        binPath,
+		StringOverrides:   o.stringOverrides,
+		FieldTrackSym:     o.fieldTrackSym,
+		DebugArtifactMode: o.debugArtifactMode,
+		PclntabMode:       o.pclntabMode,
+		PclntabLoad:       o.pclntabLoad,
 	})
 	endBuild()
 	if err != nil {

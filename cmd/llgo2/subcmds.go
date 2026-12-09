@@ -17,6 +17,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/xgo-dev/llgo2/driver/wasmpack"
 )
 
 // runBugCmd implements `llgo2 bug [-n] [-C dir]`.
@@ -569,30 +571,53 @@ func (t *wasmSymTable) lookupPC(pc uint64) (wasmSymLoc, bool) {
 
 func loadWasmSymbolTable(wasmPath string, wasmBytes []byte) *wasmSymTable {
 	t := &wasmSymTable{byID: map[uint64]wasmSymLoc{}}
-	// 1. Optional sidecar `<module.wasm>.pclntab` JSON map (if produced by external pclntab).
+	// 1. Optional sidecar `<module.wasm>.pclntab` (binary LLGO2PCL or JSON map).
 	if side, err := os.ReadFile(wasmPath + ".pclntab"); err == nil {
-		var sideDoc struct {
-			Locations map[string]struct {
-				Func string `json:"func"`
-				File string `json:"file"`
-				Line int    `json:"line"`
-				PC   uint64 `json:"pc"`
-			} `json:"locations"`
-		}
-		if json.Unmarshal(side, &sideDoc) == nil {
-			for k, v := range sideDoc.Locations {
-				if id, err := strconv.ParseUint(k, 10, 64); err == nil {
-					loc := wasmSymLoc{pc: v.PC, fn: v.Func, file: v.File, line: v.Line}
-					t.byID[id] = loc
-					if v.PC != 0 {
-						t.byPC = append(t.byPC, loc)
+		if sc, derr := wasmpack.DecodePclntabSidecar(side); derr == nil {
+			for i, e := range sc.Entries {
+				fn := e.FuncName
+				if fn == "" {
+					fn = "wasm_func"
+				}
+				loc := wasmSymLoc{pc: e.PC, fn: fn, file: e.File, line: int(e.Line)}
+				t.byID[uint64(i)] = loc
+				t.byPC = append(t.byPC, loc)
+			}
+		} else {
+			var sideDoc struct {
+				Locations map[string]struct {
+					Func string `json:"func"`
+					File string `json:"file"`
+					Line int    `json:"line"`
+					PC   uint64 `json:"pc"`
+				} `json:"locations"`
+			}
+			if json.Unmarshal(side, &sideDoc) == nil {
+				for k, v := range sideDoc.Locations {
+					if id, err := strconv.ParseUint(k, 10, 64); err == nil {
+						loc := wasmSymLoc{pc: v.PC, fn: v.Func, file: v.File, line: v.Line}
+						t.byID[id] = loc
+						if v.PC != 0 {
+							t.byPC = append(t.byPC, loc)
+						}
 					}
 				}
 			}
 		}
 	}
-	// 2. Parse custom DWARF sections (.debug_info/.debug_abbrev/.debug_line/.debug_str) from Wasm.
-	secs := parseWasmCustomSections(wasmBytes)
+	// 2. Follow external_debug_info sibling `.debug.wasm` if deployed Wasm stripped DWARF.
+	dwarfBytes := wasmBytes
+	if extURL, ok, err := wasmpack.ExternalDebugURL(wasmBytes); err == nil && ok && extURL != "" {
+		cand := extURL
+		if !filepath.IsAbs(cand) {
+			cand = filepath.Join(filepath.Dir(wasmPath), cand)
+		}
+		if extData, rerr := os.ReadFile(cand); rerr == nil {
+			dwarfBytes = extData
+		}
+	}
+	// 3. Parse custom DWARF sections (.debug_info/.debug_abbrev/.debug_line/.debug_str) from Wasm.
+	secs := parseWasmCustomSections(dwarfBytes)
 	if len(secs[".debug_info"]) > 0 && len(secs[".debug_line"]) > 0 {
 		dw, err := dwarf.New(secs[".debug_abbrev"], nil, nil, secs[".debug_info"], secs[".debug_line"], nil, nil, secs[".debug_str"])
 		if err == nil {
