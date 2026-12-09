@@ -113,21 +113,28 @@ jobs:
             goarch: amd64
             suite: backend
             shard: 0
-            shards: 3
+            shards: 4
           - name: windows-amd64-backend-2
             runner: windows-latest
             goos: windows
             goarch: amd64
             suite: backend
             shard: 1
-            shards: 3
+            shards: 4
           - name: windows-amd64-backend-3
             runner: windows-latest
             goos: windows
             goarch: amd64
             suite: backend
             shard: 2
-            shards: 3
+            shards: 4
+          - name: windows-amd64-backend-4
+            runner: windows-latest
+            goos: windows
+            goarch: amd64
+            suite: backend
+            shard: 3
+            shards: 4
           - name: windows-amd64-integration-1
             runner: windows-latest
             goos: windows
@@ -444,13 +451,8 @@ jobs:
             TEST_JOBS=3
             PKG_JOBS=2
           elif [[ "${{ matrix.goos }}" == "windows" ]]; then
-            if [[ "${{ matrix.goarch }}" == "amd64" ]]; then
-              TEST_JOBS=2
-              PKG_JOBS=1
-            else
-              TEST_JOBS=1
-              PKG_JOBS=0
-            fi
+            TEST_JOBS=1
+            PKG_JOBS=0
           fi
           "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$TEST_JOBS" --pkg-jobs "$PKG_JOBS" --shard-index "${{ matrix.shard }}" --shard-total "${{ matrix.shards }}" --timeout 180
           if [[ "${{ matrix.shard }}" == "0" ]]; then
@@ -461,7 +463,7 @@ jobs:
           fi
 
       - name: Run ported llgo _cmptest and _demo suites
-        if: (matrix.suite == 'all' || matrix.suite == 'backend') && (matrix.shards == 1 || (matrix.shards == 2 && matrix.shard == 1) || (matrix.shards == 3 && matrix.shard == 2))
+        if: (matrix.suite == 'all' || matrix.suite == 'backend') && (matrix.shards == 1 || (matrix.shards == 2 && matrix.shard == 1) || (matrix.shards == 3 && matrix.shard == 2) || (matrix.shards == 4 && matrix.shard == 3))
         shell: bash
         run: |
           set -euo pipefail

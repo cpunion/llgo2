@@ -986,6 +986,27 @@ void __llgo2_panic_finish(void* raw_frame) {
 
 #endif // LLGO2_USE_DWARF_EH (unwind implementation; runtime error helpers below are shared)
 
+#if defined(_WIN32) && defined(__x86_64__)
+// Win64 C ABI uses hidden sret in %rcx for 16B structs, whereas LLVM Go
+// interface calls pass receiver in %rcx and return {ptr, i64} in (%rax, %rdx).
+extern void llgo2_c_rterr_Error_win64(void);
+__asm__(
+    ".text\n"
+    ".p2align 4\n"
+    "llgo2_c_rterr_Error_win64:\n"
+    "  testq %rcx, %rcx\n"
+    "  jz 1f\n"
+    "  movq 0(%rcx), %rax\n"
+    "  movq 8(%rcx), %rdx\n"
+    "  retq\n"
+    "1:\n"
+    "  xorl %eax, %eax\n"
+    "  xorl %edx, %edx\n"
+    "  retq\n"
+);
+#define LLGO2_RTERR_ERROR_FN     ((void*)llgo2_c_rterr_Error_win64)
+#define LLGO2_ADDRRTERR_ERROR_FN ((void*)llgo2_c_rterr_Error_win64)
+#else
 static llgo2_string llgo2_c_rterr_Error(void* data) {
     if (!data) {
         llgo2_string empty = {NULL, 0};
@@ -993,6 +1014,9 @@ static llgo2_string llgo2_c_rterr_Error(void* data) {
     }
     return *(const llgo2_string*)data;
 }
+#define LLGO2_RTERR_ERROR_FN     ((void*)llgo2_c_rterr_Error)
+#define LLGO2_ADDRRTERR_ERROR_FN ((void*)llgo2_c_addrrterr_Error)
+#endif
 
 static void llgo2_c_rterr_RuntimeError(void* data) {
     (void)data;
@@ -1000,7 +1024,7 @@ static void llgo2_c_rterr_RuntimeError(void* data) {
 
 LLGO2_RT_DEF void panic_throw_c_runtime_error(const char* msg) {
     static const llgo2_rmethod err_methods[2] = {
-        {"Error()(string)", 15, (void*)llgo2_c_rterr_Error, (void*)llgo2_c_rterr_Error},
+        {"Error()(string)", 15, LLGO2_RTERR_ERROR_FN, LLGO2_RTERR_ERROR_FN},
         {"RuntimeError()()", 16, (void*)llgo2_c_rterr_RuntimeError, (void*)llgo2_c_rterr_RuntimeError},
     };
     static const struct {
@@ -1075,6 +1099,7 @@ typedef struct {
     uintptr_t    addr;
 } llgo2_c_addr_err;
 
+#if !(defined(_WIN32) && defined(__x86_64__))
 static llgo2_string llgo2_c_addrrterr_Error(void* data) {
     if (!data) {
         llgo2_string empty = {NULL, 0};
@@ -1082,6 +1107,7 @@ static llgo2_string llgo2_c_addrrterr_Error(void* data) {
     }
     return ((const llgo2_c_addr_err*)data)->msg;
 }
+#endif
 
 static uintptr_t llgo2_c_addrrterr_Addr(void* data) {
     return data ? ((const llgo2_c_addr_err*)data)->addr : 0;
@@ -1091,7 +1117,7 @@ __attribute__((noinline))
 void __llgo2_panic_fault(uintptr_t fault_addr) {
     static const llgo2_rmethod err_methods[3] = {
         {"Addr()(uintptr)", 15, (void*)llgo2_c_addrrterr_Addr, (void*)llgo2_c_addrrterr_Addr},
-        {"Error()(string)", 15, (void*)llgo2_c_addrrterr_Error, (void*)llgo2_c_addrrterr_Error},
+        {"Error()(string)", 15, LLGO2_ADDRRTERR_ERROR_FN, LLGO2_ADDRRTERR_ERROR_FN},
         {"RuntimeError()()", 16, (void*)llgo2_c_rterr_RuntimeError, (void*)llgo2_c_rterr_RuntimeError},
     };
     static const struct {
