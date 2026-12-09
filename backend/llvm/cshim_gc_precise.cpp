@@ -34,7 +34,7 @@ bool isKnownNonSafepointCallee(const llvm::Function* Callee) {
         return true;
     }
     static const llvm::StringSet<> kNonSafepointSyms = {
-        "__llgo2_gc_wb_ptr", "__llgo2_gc_wb_range",
+        "__llgo2_gc_wb_ptr", "__llgo2_gc_wb_ptr_tls", "__llgo2_gc_wb_range",
         "__llgo2_gc_push", "__llgo2_gc_push1", "__llgo2_gc_push2", "__llgo2_gc_push3",
         "__llgo2_gc_push4", "__llgo2_gc_push_r1", "__llgo2_gc_push_kr",
         "__llgo2_gc_push_nz", "__llgo2_gc_push_nz_r1", "__llgo2_gc_pop",
@@ -97,6 +97,61 @@ void replaceTlsPtrCalls(llvm::Function& F, ReplFn&& makeRepl) {
     for (llvm::CallInst* CI : tlsCalls) {
         CI->replaceAllUsesWith(makeRepl(CI));
         CI->eraseFromParent();
+    }
+}
+
+// Upgrade `__llgo2_gc_wb_ptr(slot, newVal)` -> `__llgo2_gc_wb_ptr_tls(tlsPtr, slot, newVal)`
+// and rewrite non-volatile loads of `@__llgo2_tls_mc` to `tlsPtr + 32` (`gc_mcache`)
+// whenever `gcSlotPtr` (`&__llgo2_tls`, offset 0) already dominates the entire function.
+template <typename GetTlsFn>
+void upgradeWbAndTlsMcWithSlot(llvm::Function& F, GetTlsFn&& getTlsAt) {
+    llvm::Module* M = F.getParent();
+    if (!M) return;
+    auto& ctx = M->getContext();
+    auto* ptrTy = llvm::PointerType::getUnqual(ctx);
+    auto* i8Ty = llvm::Type::getInt8Ty(ctx);
+    llvm::SmallVector<llvm::CallInst*, 8> wbCalls;
+    llvm::SmallVector<llvm::LoadInst*, 8> mcLoads;
+    for (llvm::BasicBlock& BB : F) {
+        for (llvm::Instruction& I : BB) {
+            if (auto* CI = llvm::dyn_cast<llvm::CallInst>(&I)) {
+                if (auto* CF = CI->getCalledFunction(); CF && CF->getName() == "__llgo2_gc_wb_ptr" && CI->arg_size() == 2) {
+                    wbCalls.push_back(CI);
+                }
+            } else if (auto* LI = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+                if (!LI->isVolatile() && LI->getType()->isPointerTy()) {
+                    if (auto* GV = llvm::dyn_cast<llvm::GlobalVariable>(LI->getPointerOperand());
+                        GV && GV->getName() == "__llgo2_tls_mc") {
+                        mcLoads.push_back(LI);
+                    }
+                }
+            }
+        }
+    }
+    if (!wbCalls.empty()) {
+        llvm::Function* wbTlsFn = M->getFunction("__llgo2_gc_wb_ptr_tls");
+        if (!wbTlsFn) {
+            auto* ft = llvm::FunctionType::get(llvm::Type::getVoidTy(ctx), {ptrTy, ptrTy, ptrTy}, false);
+            wbTlsFn = llvm::cast<llvm::Function>(M->getOrInsertFunction("__llgo2_gc_wb_ptr_tls", ft).getCallee());
+            wbTlsFn->addFnAttr(llvm::Attribute::NoUnwind);
+            wbTlsFn->addFnAttr(llvm::Attribute::Cold);
+            wbTlsFn->setCallingConv(wbCalls.front()->getCallingConv());
+        }
+        for (llvm::CallInst* CI : wbCalls) {
+            llvm::IRBuilder<> wb(CI);
+            if (auto dl = CI->getDebugLoc()) wb.SetCurrentDebugLocation(dl);
+            llvm::Value* tlsV = getTlsAt(CI);
+            auto* nci = wb.CreateCall(wbTlsFn, {tlsV, CI->getArgOperand(0), CI->getArgOperand(1)});
+            nci->setCallingConv(wbTlsFn->getCallingConv());
+            CI->eraseFromParent();
+        }
+    }
+    for (llvm::LoadInst* LI : mcLoads) {
+        llvm::IRBuilder<> mb(LI);
+        if (auto dl = LI->getDebugLoc()) mb.SetCurrentDebugLocation(dl);
+        llvm::Value* tlsV = getTlsAt(LI);
+        llvm::Value* mcSlot = mb.CreateConstInBoundsGEP1_64(i8Ty, tlsV, 32, "tls.mc.slot");
+        LI->setOperand(0, mcSlot);
     }
 }
 
@@ -2408,12 +2463,14 @@ void lowerFunctionGCFrame(llvm::Function& F,
         // _Static_assert'd offset 0) for every `__llgo2_tls_ptr()` call in F,
         // eliminating redundant dyld `_tlv_get_addr` calls on macOS/Linux.
         if (gcSlotPtr) {
-            replaceTlsPtrCalls(F, [&](llvm::CallInst* CI) -> llvm::Value* {
+            auto getTlsAt = [&](llvm::Instruction* I) -> llvm::Value* {
                 if (!lpadGcSlotAI) return gcSlotPtr;
-                llvm::IRBuilder<> tb(CI);
-                if (auto dl = locFor(CI)) tb.SetCurrentDebugLocation(dl);
+                llvm::IRBuilder<> tb(I);
+                if (auto dl = locFor(I)) tb.SetCurrentDebugLocation(dl);
                 return tb.CreateLoad(ptrTy, lpadGcSlotAI, /*isVolatile=*/true, "tls.reuse");
-            });
+            };
+            replaceTlsPtrCalls(F, getTlsAt);
+            upgradeWbAndTlsMcWithSlot(F, getTlsAt);
         }
         for (llvm::LandingPadInst* LP : lpads) {
             llvm::IRBuilder<> lb(LP->getNextNode());

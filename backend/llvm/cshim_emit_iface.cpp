@@ -174,17 +174,7 @@ void emit_make_interface(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
                     llvm::ConstantInt::get(i64Ty, sz));
             }
         } else {
-            if (pd == 0) {
-                dataPtr = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_alloc"), {
-                    llvm::ConstantInt::get(i64Ty, sz),
-                });
-            } else {
-                dataPtr = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_alloc_gc"), {
-                    llvm::ConstantInt::get(i64Ty, sz),
-                    llvm::ConstantInt::get(i64Ty, pd),
-                    llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(bm)),
-                });
-            }
+            dataPtr = emit_gc_alloc_for_type(fctx, vtid, sz, pd, bm);
             if (srcPtr) {
                 if (pd > 0) {
                     emit_wb_memmove(fctx, dataPtr, srcPtr, llvm::ConstantInt::get(i64Ty, sz));
@@ -280,17 +270,10 @@ void emit_make_interface(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
             phi->addIncoming(slowPtr, slowBB);
             dataPtr = phi;
         } else {
+            dataPtr = emit_gc_alloc_for_type(fctx, vtid, sz, pd, bm);
             if (pd == 0) {
-                dataPtr = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_alloc"), {
-                    llvm::ConstantInt::get(i64Ty, sz),
-                });
                 builder.CreateStore(val, dataPtr);
             } else {
-                dataPtr = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_alloc_gc"), {
-                    llvm::ConstantInt::get(i64Ty, sz),
-                    llvm::ConstantInt::get(i64Ty, pd),
-                    llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(bm)),
-                });
                 emit_wb_store(fctx, dataPtr, val, false);
             }
         }

@@ -110,20 +110,104 @@ llvm::Value* emit_py_lazy_lookup(FuncEmitCtx& fctx, const std::string& sym, bool
     return symPhi;
 }
 
+llvm::Value* FuncEmitCtx::tryGetExistingTlsPtr() {
+    if (llfn) {
+        if (llvm::Argument* tlsArg = findCoroTlsArg(*llfn, /*requireLiveUse=*/false)) {
+            return tlsArg;
+        }
+    }
+    if (cached_tls_entry) return cached_tls_entry;
+    llvm::BasicBlock* curBB = builder.GetInsertBlock();
+    if (cached_tls_ptr && cached_tls_bb == curBB) return cached_tls_ptr;
+    return nullptr;
+}
+
 llvm::Value* FuncEmitCtx::getTlsPtr() {
     if (llfn) {
         if (llvm::Argument* tlsArg = findCoroTlsArg(*llfn, /*requireLiveUse=*/false)) {
             return tlsArg;
         }
     }
+    if (cached_tls_entry) return cached_tls_entry;
     llvm::BasicBlock* curBB = builder.GetInsertBlock();
     if (cached_tls_ptr && cached_tls_bb == curBB) return cached_tls_ptr;
     llvm::Function* tlsFn = ul.getOrDeclareRuntime("__llgo2_tls_ptr");
+    // Promote TLS lookup to the function entry dominator block when no SJLJ
+    // setjmp frame is present so branches and emitWBBefore block splits never
+    // invalidate cached_tls_entry (eliminating redundant _tlv_get_addr calls).
+    if (llfn && !llfn->empty() && panic_frame_alloca == nullptr) {
+        llvm::BasicBlock* entryBB = &llfn->getEntryBlock();
+        if (curBB == entryBB) {
+            llvm::CallInst* tlsP = builder.CreateCall(tlsFn, {}, "llgo2.tls");
+            tlsP->setCallingConv(tlsFn->getCallingConv());
+            cached_tls_entry = tlsP;
+            cached_tls_ptr = tlsP;
+            cached_tls_bb = curBB;
+            return tlsP;
+        }
+        if (llvm::Instruction* term = entryBB->getTerminator()) {
+            llvm::IRBuilder<> eb(term);
+            if (auto* sp = llfn->getSubprogram()) {
+                if (auto dl = term->getDebugLoc()) {
+                    eb.SetCurrentDebugLocation(dl);
+                } else if (auto curDL = builder.getCurrentDebugLocation()) {
+                    eb.SetCurrentDebugLocation(curDL);
+                } else {
+                    eb.SetCurrentDebugLocation(llvm::DILocation::get(sess->ctx, sp->getLine(), 0, sp));
+                }
+            }
+            llvm::CallInst* tlsP = eb.CreateCall(tlsFn, {}, "llgo2.tls");
+            tlsP->setCallingConv(tlsFn->getCallingConv());
+            cached_tls_entry = tlsP;
+            cached_tls_ptr = tlsP;
+            cached_tls_bb = entryBB;
+            return tlsP;
+        }
+    }
     llvm::CallInst* tlsP = builder.CreateCall(tlsFn, {}, "llgo2.tls");
     tlsP->setCallingConv(tlsFn->getCallingConv());
     cached_tls_ptr = tlsP;
     cached_tls_bb = curBB;
     return tlsP;
+}
+
+llvm::Value* emit_gc_alloc_for_type(FuncEmitCtx& fctx, uint32_t tid, int64_t allocSize, int64_t ptrData, uint64_t bitmap) {
+    auto* i64Ty = llvm::Type::getInt64Ty(fctx.sess->ctx);
+    if (ptrData == 0) {
+        auto* allocFn = fctx.ul.getOrDeclareRuntime("__llgo2_alloc");
+        return fctx.builder.CreateCall(allocFn, {llvm::ConstantInt::get(i64Ty, allocSize)});
+    }
+    if (!fctx.ul.is_wasm && !fctx.ul.is_embedded && fctx.ul.ptr_size > 0 &&
+        ptrData > 64 * fctx.ul.ptr_size && tid > 0 && tid < fctx.ul.types.size()) {
+        const auto& td = fctx.ul.types[tid];
+        if (td.kind == TypeArray && td.length > 0 && td.elem > 0 && td.elem < fctx.ul.types.size() &&
+            fctx.ul.types[td.elem].ptr_data > 0 && fctx.ul.types[td.elem].ptr_data <= 262144 &&
+            td.size == allocSize) {
+            llvm::Constant* elemDesc = emit_or_get_gc_elem_desc(fctx.sess, fctx.mod, fctx.ul, td.elem);
+            if (!llvm::isa<llvm::ConstantPointerNull>(elemDesc)) {
+                auto* allocFn = fctx.ul.getOrDeclareRuntime("__llgo2_alloc_gc_typed");
+                return fctx.builder.CreateCall(allocFn, {
+                    elemDesc,
+                    llvm::ConstantInt::get(i64Ty, td.length),
+                });
+            }
+        }
+        llvm::Constant* gcDataPtr = emit_or_get_gcdata(fctx.sess, fctx.mod, fctx.ul, tid);
+        if (!llvm::isa<llvm::ConstantPointerNull>(gcDataPtr)) {
+            auto* allocFn = fctx.ul.getOrDeclareRuntime("__llgo2_alloc_gc_ext");
+            return fctx.builder.CreateCall(allocFn, {
+                llvm::ConstantInt::get(i64Ty, allocSize),
+                llvm::ConstantInt::get(i64Ty, ptrData),
+                gcDataPtr,
+            });
+        }
+    }
+    auto* allocFn = fctx.ul.getOrDeclareRuntime("__llgo2_alloc_gc");
+    return fctx.builder.CreateCall(allocFn, {
+        llvm::ConstantInt::get(i64Ty, allocSize),
+        llvm::ConstantInt::get(i64Ty, ptrData),
+        llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(bitmap)),
+    });
 }
 
 llvm::Constant* FuncEmitCtx::getOrMakeCStrGV(const std::string& s, const char* pfx) {
@@ -649,7 +733,8 @@ int llgo2_compile_unit(llgo2_session* sess,
         if ((d.call_conv == CallConvStdcall || d.link_ns == 2) && ul.isX86_32()) {
             fn->setCallingConv(llvm::CallingConv::X86_StdCall);
         }
-        if ((d.sym == "__llgo2_gc_wb_ptr" || d.sym == "__llgo2_gc_wb_range" || d.sym == "__llgo2_gc_safepoint") &&
+        if ((d.sym == "__llgo2_gc_wb_ptr" || d.sym == "__llgo2_gc_wb_ptr_tls" ||
+             d.sym == "__llgo2_gc_wb_range" || d.sym == "__llgo2_gc_safepoint") &&
             ul.usePreserveMostCC()) {
             fn->setCallingConv(llvm::CallingConv::PreserveMost);
         }
@@ -1728,7 +1813,6 @@ int llgo2_compile_unit(llgo2_session* sess,
                         break;
                     }
                     case OpHeapAlloc: {
-                        auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
                         int64_t llSz = -1;
                         if (lty && !lty->isVoidTy() && lty->isSized()) {
                             llSz = static_cast<int64_t>(mod.getDataLayout().getTypeAllocSize(lty));
@@ -1746,19 +1830,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                             ptrData = ul.types[wv.type].ptr_data;
                             bitmap = ul.types[wv.type].bitmap;
                         }
-                        if (ptrData == 0) {
-                            auto* allocFn = ul.getOrDeclareRuntime("__llgo2_alloc");
-                            llvals[vid] = builder.CreateCall(allocFn, {
-                                llvm::ConstantInt::get(i64Ty, allocSize),
-                            });
-                        } else {
-                            auto* allocFn = ul.getOrDeclareRuntime("__llgo2_alloc_gc");
-                            llvals[vid] = builder.CreateCall(allocFn, {
-                                llvm::ConstantInt::get(i64Ty, allocSize),
-                                llvm::ConstantInt::get(i64Ty, ptrData),
-                                llvm::ConstantInt::get(i64Ty, static_cast<int64_t>(bitmap)),
-                            });
-                        }
+                        llvals[vid] = emit_gc_alloc_for_type(fctx, wv.type, allocSize, ptrData, bitmap);
                         break;
                     }
                     case OpGlobalAddr: {

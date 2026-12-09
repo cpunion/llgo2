@@ -76,8 +76,8 @@ struct H2SCaptureTracker : public llvm::CaptureTracker {
         if (auto* CB = llvm::dyn_cast<llvm::CallBase>(User)) {
             if (auto* Callee = CB->getCalledFunction()) {
                 llvm::StringRef Name = Callee->getName();
-                if ((Name == "__llgo2_gc_wb_ptr" || Name == "__llgo2_gc_wb_range") &&
-                    U->getOperandNo() == 0) {
+                if (((Name == "__llgo2_gc_wb_ptr" || Name == "__llgo2_gc_wb_range") && U->getOperandNo() == 0) ||
+                    (Name == "__llgo2_gc_wb_ptr_tls" && U->getOperandNo() == 1)) {
                     WBCalls.insert(const_cast<llvm::CallBase*>(CB));
                     return ContinueIgnoringReturn;
                 }
@@ -172,8 +172,10 @@ void run_post_inline_heap_to_stack(llvm::Module& mod) {
                     auto* Callee = CB->getCalledFunction();
                     if (!Callee) continue;
                     llvm::StringRef CName = Callee->getName();
-                    if (CName != "__llgo2_gc_wb_ptr" && CName != "__llgo2_gc_wb_range") continue;
-                    llvm::Value* base = CB->getArgOperand(0)->stripInBoundsOffsets();
+                    if (CName != "__llgo2_gc_wb_ptr" && CName != "__llgo2_gc_wb_ptr_tls" && CName != "__llgo2_gc_wb_range") continue;
+                    unsigned slotArg = (CName == "__llgo2_gc_wb_ptr_tls") ? 1u : 0u;
+                    if (CB->arg_size() <= slotArg) continue;
+                    llvm::Value* base = CB->getArgOperand(slotArg)->stripInBoundsOffsets();
                     if (llvm::isa<llvm::AllocaInst>(base)) {
                         deadStackWBs.push_back(CB);
                     }
@@ -754,6 +756,17 @@ void run_inline_tlab_alloc(llvm::Module& mod, bool aggressive) {
         }
         if (!anyCandidate) continue;
         llvm::Argument* coroTlsArg = findCoroTlsArg(F, /*requireLiveUse=*/true);
+        llvm::Value* entryTlsPtr = coroTlsArg;
+        if (!entryTlsPtr && !F.empty() && !F.callsFunctionThatReturnsTwice()) {
+            for (llvm::Instruction& EI : F.getEntryBlock()) {
+                if (auto* ECI = llvm::dyn_cast<llvm::CallInst>(&EI)) {
+                    if (auto* ECF = ECI->getCalledFunction(); ECF && ECF->getName() == "__llgo2_tls_ptr") {
+                        entryTlsPtr = ECI;
+                        break;
+                    }
+                }
+            }
+        }
         if (aggressive && totalInsns > (coroTlsArg ? 6000u : 1600u)) continue;
 
         bool isSmallHelper = (!aggressive && totalInsns <= 24);
@@ -796,6 +809,7 @@ void run_inline_tlab_alloc(llvm::Module& mod, bool aggressive) {
                                    cf->getName() == "__llgo2_yield" ||
                                    cf->getName() == "__llgo2_gc_safepoint" ||
                                    cf->getName() == "__llgo2_gc_wb_ptr" ||
+                                   cf->getName() == "__llgo2_gc_wb_ptr_tls" ||
                                    cf->getName().starts_with("__llgo2_panic_"))) {
                             continue;
                         }
@@ -819,6 +833,7 @@ void run_inline_tlab_alloc(llvm::Module& mod, bool aggressive) {
                 if (!callee || (callee != allocNoScanFn && callee != allocGCFn)) {
                     if (!llvm::isa<llvm::IntrinsicInst>(CI) &&
                         !(callee && (callee->getName() == "__llgo2_gc_wb_ptr" ||
+                                     callee->getName() == "__llgo2_gc_wb_ptr_tls" ||
                                      callee->getName() == "__llgo2_gc_wb_range"))) {
                         hasPrevInBlock = false;
                     }
@@ -889,15 +904,19 @@ void run_inline_tlab_alloc(llvm::Module& mod, bool aggressive) {
             llvm::Value* mcLoad = nullptr;
             if (st.reusePrevMc && prevMcAfter != nullptr) {
                 mcLoad = prevMcAfter;
-            } else if (coroTlsArg) {
-                // Direct 1-instruction load from passed `&__llgo2_tls` param (offset +32 == gc_mcache),
+            } else if (entryTlsPtr) {
+                // Direct 1-instruction load from dominating `&__llgo2_tls` (offset +32 == gc_mcache),
                 // avoiding dyld `_tlv_get_addr` on macOS and redundant TLS lookup on Linux!
-                llvm::Value* mcSlot = b.CreateConstInBoundsGEP1_64(i8Ty, coroTlsArg, 32);
+                llvm::Value* mcSlot = b.CreateConstInBoundsGEP1_64(i8Ty, entryTlsPtr, 32);
                 auto* ld = b.CreateLoad(ptrTy, mcSlot, "tlab.mc");
                 ld->setAlignment(llvm::Align(8));
                 mcLoad = ld;
             } else {
-                auto* ld = b.CreateLoad(ptrTy, tlsMcGV, /*isVolatile=*/true, "tlab.mc");
+                // Stackless frames never migrate OS threads mid-activation, so a non-volatile
+                // TLS load (except under returns_twice/setjmp) allows LLVM LICM to hoist
+                // `_tlv_get_addr(&__llgo2_tls_mc)` out of allocation loops!
+                bool vol = F.callsFunctionThatReturnsTwice();
+                auto* ld = b.CreateLoad(ptrTy, tlsMcGV, vol, "tlab.mc");
                 ld->setAlignment(llvm::Align(8));
                 mcLoad = ld;
             }

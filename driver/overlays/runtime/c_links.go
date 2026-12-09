@@ -10,12 +10,15 @@ import "unsafe"
 //go:linkname gcCollect C.__llgo2_gc_collect
 func gcCollect()
 
+//llgo:nonblocking
 //go:linkname rtGCBeforeFork C.__llgo2_gc_before_fork
 func rtGCBeforeFork()
 
+//llgo:nonblocking
 //go:linkname rtGCAfterFork C.__llgo2_gc_after_fork
 func rtGCAfterFork()
 
+//llgo:nonblocking
 //go:linkname rtGCAfterForkChild C.__llgo2_gc_after_fork_child
 func rtGCAfterForkChild()
 
@@ -27,6 +30,9 @@ func rtNumCPU() int64
 
 //go:linkname rtAlloc C.__llgo2_alloc_gc
 func rtAlloc(size, ptrdata int64, bitmap uint64) unsafe.Pointer
+
+//go:linkname rtAllocGCTyped C.__llgo2_alloc_gc_typed
+func rtAllocGCTyped(elemT unsafe.Pointer, n int64) unsafe.Pointer
 
 //go:linkname rtMemmove llvm.memmove
 func rtMemmove(dst, src unsafe.Pointer, size int64, isVolatile bool)
@@ -205,6 +211,10 @@ func rtTLSRandState() *uint64
 
 //go:linkname rtDarwinSyscallN C.__llgo2_darwin_syscalln
 func rtDarwinSyscallN(fn uintptr, args *uintptr, n int64, outR1, outR2 *uintptr) uintptr
+
+//llgo:nonblocking
+//go:linkname rtDarwinRawSyscallN C.__llgo2_darwin_rawsyscalln
+func rtDarwinRawSyscallN(fn uintptr, args *uintptr, n int64, outR1, outR2 *uintptr) uintptr
 
 //go:linkname rtRealtimeNow C.__llgo2_realtime_now
 func rtRealtimeNow(sec *int64, nsec *int32, mono *int64)
@@ -518,6 +528,11 @@ func rtExitSyscall()
 //go:linkname rtLinuxSyscall6 C.__llgo2_linux_syscall6
 func rtLinuxSyscall6(trap, a1, a2, a3, a4, a5, a6 uintptr, errOut *uintptr) uintptr
 
+//llgo:nonblocking
+//go:linkname rtLinuxRawSyscall6 C.__llgo2_linux_rawsyscall6
+func rtLinuxRawSyscall6(trap, a1, a2, a3, a4, a5, a6 uintptr, errOut *uintptr) uintptr
+
+//llgo:nonblocking
 //go:linkname rtLinuxRawVforkSyscall C.__llgo2_linux_raw_vfork_syscall
 func rtLinuxRawVforkSyscall(trap, a1, a2, a3 uintptr, errOut *uintptr) uintptr
 

@@ -992,7 +992,12 @@ struct RttiBuilder {
         }
 
         uint64_t rtBitmap = (tid < ul.types.size()) ? ul.types[tid].bitmap : 0;
-        llvm::Constant* gcDataPtr = getOrMakeGCData(rtPtrData, hirKind, rtBitmap);
+        llvm::Constant* gcDataPtr = (rtPtrData > 64 * ul.ptr_size && tid < ul.types.size())
+            ? emit_or_get_gcdata(sess, mod, ul, tid)
+            : getOrMakeGCData(rtPtrData, hirKind, rtBitmap);
+        if (rtPtrData > 0 && llvm::isa<llvm::ConstantPointerNull>(gcDataPtr)) {
+            gcDataPtr = getOrMakeGCData(rtPtrData, hirKind, rtBitmap);
+        }
 
         auto* abiTypeVal = llvm::ConstantStruct::get(ul.rtypeStructTy(), {
             llvm::ConstantInt::get(wordTy, rtSize),
@@ -1581,6 +1586,180 @@ llvm::Constant* emit_or_get_rtype(llgo2_session* sess,
         return it->second;
     }
     return ensureRttiBuilder(sess, mod, ul).buildRType(tid, "", 0, nullptr, 0, true);
+}
+
+namespace {
+
+void fillExactGCBitmap(const UnitLowering& ul, uint32_t tid, int64_t baseOff,
+                       std::vector<uint8_t>& out, int depth) {
+    if (tid == 0 || tid >= ul.types.size() || depth > 256) return;
+    const auto& td = ul.types[tid];
+    if (td.ptr_data <= 0) return;
+    auto setWordBit = [&](int64_t byteOff) {
+        if (byteOff < 0 || ul.ptr_size <= 0) return;
+        int64_t w = byteOff / ul.ptr_size;
+        size_t bi = static_cast<size_t>(w >> 3);
+        if (bi < out.size()) {
+            out[bi] |= static_cast<uint8_t>(1u << (w & 7));
+        }
+    };
+    switch (td.kind) {
+        case TypePointer:
+        case TypeUnsafePtr:
+        case TypeMap:
+        case TypeChan:
+        case TypeSignature:
+        case TypeString:
+        case TypeSlice:
+            setWordBit(baseOff);
+            return;
+        case TypeInterface:
+            setWordBit(baseOff);
+            setWordBit(baseOff + ul.ptr_size);
+            return;
+        case TypeArray:
+            if (td.length > 0 && td.elem > 0 && td.elem < ul.types.size()) {
+                const auto& et = ul.types[td.elem];
+                if (et.ptr_data > 0 && et.size > 0) {
+                    int64_t maxOff = static_cast<int64_t>(out.size()) * 8 * ul.ptr_size;
+                    for (int64_t i = 0; i < td.length; i++) {
+                        int64_t off = baseOff + i * et.size;
+                        if (off >= maxOff) break;
+                        fillExactGCBitmap(ul, td.elem, off, out, depth + 1);
+                    }
+                }
+            }
+            return;
+        case TypeStruct:
+        case TypeTuple:
+            for (const auto& f : td.fields) {
+                fillExactGCBitmap(ul, f.type, baseOff + f.offset, out, depth + 1);
+            }
+            return;
+        default: {
+            int64_t nwords = (td.ptr_data + ul.ptr_size - 1) / ul.ptr_size;
+            if (nwords > 64) nwords = 64;
+            for (int64_t w = 0; w < nwords; w++) {
+                if (((td.bitmap >> static_cast<unsigned>(w)) & 1ULL) != 0ULL) {
+                    setWordBit(baseOff + w * ul.ptr_size);
+                }
+            }
+            return;
+        }
+    }
+}
+
+llvm::Constant* getOrCreateExactGCDataBytes(llgo2_session* sess, llvm::Module& mod,
+                                            const std::vector<uint8_t>& bytes,
+                                            std::string* outSuffix = nullptr) {
+    uint64_t h1 = 14695981039346656037ULL;
+    uint64_t h2 = 0xcbf29ce484222325ULL ^ 0x9e3779b97f4a7c15ULL;
+    for (uint8_t b : bytes) {
+        h1 ^= static_cast<uint64_t>(b);
+        h1 *= 1099511628211ULL;
+        h2 ^= static_cast<uint64_t>(b) + 0x51u;
+        h2 *= 0x100000001b3ULL;
+        h2 ^= (h2 >> 29);
+    }
+    char suf[64];
+    std::snprintf(suf, sizeof(suf), "x.%zu.%016llx%016llx",
+                  bytes.size(),
+                  static_cast<unsigned long long>(h1),
+                  static_cast<unsigned long long>(h2));
+    if (outSuffix) *outSuffix = suf;
+    std::string nm = std::string("__llgo2_gcdata.") + suf;
+    if (auto* gv = mod.getGlobalVariable(nm)) return gv;
+    auto* cda = llvm::ConstantDataArray::get(sess->ctx, llvm::ArrayRef<uint8_t>(bytes));
+    return new llvm::GlobalVariable(
+        mod, cda->getType(), true, llvm::GlobalValue::LinkOnceODRLinkage, cda, nm);
+}
+
+} // namespace
+
+llvm::Constant* emit_or_get_gcdata(llgo2_session* sess, llvm::Module& mod, UnitLowering& ul, uint32_t tid) {
+    auto* ptrTy = llvm::PointerType::getUnqual(sess->ctx);
+    if (tid == 0 || tid >= ul.types.size()) return llvm::ConstantPointerNull::get(ptrTy);
+    const auto& td = ul.types[tid];
+    if (td.ptr_data <= 0 || ul.ptr_size <= 0) return llvm::ConstantPointerNull::get(ptrTy);
+    if (td.ptr_data <= 64 * ul.ptr_size) {
+        uint64_t bm = td.bitmap;
+        if (bm == 0) {
+            std::vector<uint8_t> tmp(8, 0);
+            fillExactGCBitmap(ul, tid, 0, tmp, 0);
+            for (int k = 0; k < 8; k++) bm |= (static_cast<uint64_t>(tmp[k]) << (k * 8));
+            if (bm == 0) bm = (td.kind == TypeInterface) ? 3ULL : 1ULL;
+        }
+        char hexbuf[24];
+        std::snprintf(hexbuf, sizeof(hexbuf), "%llx", static_cast<unsigned long long>(bm));
+        std::string nm = std::string("__llgo2_gcdata.") + hexbuf;
+        if (auto* gv = mod.getGlobalVariable(nm)) return gv;
+        uint8_t bytes[8];
+        for (int k = 0; k < 8; k++) bytes[k] = static_cast<uint8_t>((bm >> (k * 8)) & 0xFFu);
+        auto* cda = llvm::ConstantDataArray::get(sess->ctx, llvm::ArrayRef<uint8_t>(bytes, 8));
+        return new llvm::GlobalVariable(
+            mod, cda->getType(), true, llvm::GlobalValue::LinkOnceODRLinkage, cda, nm);
+    }
+    // Cap materialized .rodata bitmap at 256 KiB ptrdata (<= 4 KiB bitmap); huge arrays
+    // use __llgo2_alloc_gc_typed with repeated element descriptors instead.
+    if (td.ptr_data > 262144) return llvm::ConstantPointerNull::get(ptrTy);
+    int64_t nwords = (td.ptr_data + ul.ptr_size - 1) / ul.ptr_size;
+    int64_t nbytes = (nwords + 7) >> 3;
+    std::vector<uint8_t> bytes(static_cast<size_t>(nbytes), 0);
+    fillExactGCBitmap(ul, tid, 0, bytes, 0);
+    return getOrCreateExactGCDataBytes(sess, mod, bytes);
+}
+
+bool slice_elem_needs_typed_gc(const UnitLowering& ul, uint32_t elemTid) {
+    if (elemTid == 0 || elemTid >= ul.types.size() || ul.ptr_size <= 0) return false;
+    const auto& et = ul.types[elemTid];
+    if (et.ptr_data <= 0 || et.size <= 0) return false;
+    if (et.ptr_data > 262144) return false;
+    if (et.ptr_data < et.size) return true;
+    if (et.ptr_data > 64 * ul.ptr_size) return true;
+    int64_t nwords = (et.ptr_data + ul.ptr_size - 1) / ul.ptr_size;
+    uint64_t allMask = (nwords >= 64) ? ~0ULL : ((1ULL << static_cast<unsigned>(nwords)) - 1ULL);
+    if (et.bitmap != 0 && (et.bitmap & allMask) != allMask) return true;
+    return false;
+}
+
+llvm::Constant* emit_or_get_gc_elem_desc(llgo2_session* sess, llvm::Module& mod, UnitLowering& ul, uint32_t elemTid) {
+    auto* ptrTy = llvm::PointerType::getUnqual(sess->ctx);
+    if (elemTid == 0 || elemTid >= ul.types.size()) return llvm::ConstantPointerNull::get(ptrTy);
+    const auto& et = ul.types[elemTid];
+    if (et.size <= 0 || et.ptr_data <= 0) return llvm::ConstantPointerNull::get(ptrTy);
+    llvm::Constant* gcDataPtr = emit_or_get_gcdata(sess, mod, ul, elemTid);
+    if (llvm::isa<llvm::ConstantPointerNull>(gcDataPtr)) {
+        return llvm::ConstantPointerNull::get(ptrTy);
+    }
+    std::string gcSuffix;
+    if (auto* gcGV = llvm::dyn_cast<llvm::GlobalVariable>(gcDataPtr)) {
+        llvm::StringRef n = gcGV->getName();
+        if (n.starts_with("__llgo2_gcdata.")) n = n.drop_front(15);
+        gcSuffix = n.str();
+    } else {
+        gcSuffix = "t" + std::to_string(elemTid);
+    }
+    std::string nm = "__llgo2_gcelem." + std::to_string(et.size) + "." + std::to_string(et.ptr_data) + "." + gcSuffix;
+    if (auto* gv = mod.getGlobalVariable(nm)) return gv;
+    auto* wordTy = ul.wordIntTy();
+    auto* i32Ty = llvm::Type::getInt32Ty(sess->ctx);
+    auto* i8Ty = llvm::Type::getInt8Ty(sess->ctx);
+    uint8_t align = static_cast<uint8_t>(et.align > 0 ? et.align : ul.ptr_size);
+    auto* init = llvm::ConstantStruct::get(ul.rtypeStructTy(), {
+        llvm::ConstantInt::get(wordTy, et.size),
+        llvm::ConstantInt::get(wordTy, et.ptr_data),
+        llvm::ConstantInt::get(i32Ty, 0),
+        llvm::ConstantInt::get(i8Ty, 0),
+        llvm::ConstantInt::get(i8Ty, align),
+        llvm::ConstantInt::get(i8Ty, align),
+        llvm::ConstantInt::get(i8Ty, 0),
+        llvm::ConstantPointerNull::get(ptrTy),
+        gcDataPtr,
+        llvm::ConstantInt::get(i32Ty, 0),
+        llvm::ConstantInt::get(i32Ty, 0),
+    });
+    return new llvm::GlobalVariable(
+        mod, ul.rtypeStructTy(), true, llvm::GlobalValue::LinkOnceODRLinkage, init, nm);
 }
 
 void emit_module_epilogue(llgo2_session* sess,

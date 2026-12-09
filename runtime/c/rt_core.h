@@ -1174,6 +1174,8 @@ void  __llgo2_exit_c(void);
 int64_t __llgo2_set_gomaxprocs(int64_t n);
 int64_t __llgo2_time_ns(void);
 void* __llgo2_alloc_gc(int64_t size, int64_t ptrdata, uint64_t bitmap);
+void* __llgo2_alloc_gc_ext(int64_t size, int64_t ptrdata, const uint8_t* gcdata);
+void* __llgo2_alloc_gc_typed(const void* elem_rt, int64_t count);
 void* __llgo2_alloc_gc_noscan_raw(int64_t size);
 void* __llgo2_alloc_gc_noscan_raw_ex(int64_t size, bool* out_zeroed);
 void* __llgo2_alloc_tlab_slow(int64_t size, int64_t ptrdata, uint64_t bitmap);
@@ -1639,11 +1641,13 @@ extern _Atomic uint32_t __llgo2_wb_enabled;
 extern bool __llgo2_pcln_contains_pc(uintptr_t raw_pc);
 extern bool __llgo2_pcln_has_entries(void);
 LLGO2_GC_MOST_CC extern void __llgo2_gc_wb_ptr(void** slot, void* new_val);
+LLGO2_GC_MOST_CC extern void __llgo2_gc_wb_ptr_tls(void* tls_raw, void** slot, void* new_val);
 LLGO2_GC_MOST_CC extern void __llgo2_gc_wb_range(void* base, int64_t bytes);
 #else
 extern bool __llgo2_pcln_contains_pc(uintptr_t raw_pc) __attribute__((weak));
 extern bool __llgo2_pcln_has_entries(void) __attribute__((weak));
 LLGO2_GC_MOST_CC extern void __llgo2_gc_wb_ptr(void** slot, void* new_val) __attribute__((weak));
+LLGO2_GC_MOST_CC extern void __llgo2_gc_wb_ptr_tls(void* tls_raw, void** slot, void* new_val) __attribute__((weak));
 LLGO2_GC_MOST_CC extern void __llgo2_gc_wb_range(void* base, int64_t bytes) __attribute__((weak));
 #endif
 

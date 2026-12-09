@@ -9,7 +9,7 @@ package runtime
 //go:uintptrkeepalive
 func syscallRawSyscall(fn, a1, a2, a3 uintptr) (r1, r2, err uintptr) {
 	args := [3]uintptr{a1, a2, a3}
-	err = rtDarwinSyscallN(fn, &args[0], 3, &r1, &r2)
+	err = rtDarwinRawSyscallN(fn, &args[0], 3, &r1, &r2)
 	return r1, r2, err
 }
 
@@ -18,7 +18,7 @@ func syscallRawSyscall(fn, a1, a2, a3 uintptr) (r1, r2, err uintptr) {
 //go:uintptrkeepalive
 func syscallRawSyscall6(fn, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2, err uintptr) {
 	args := [6]uintptr{a1, a2, a3, a4, a5, a6}
-	err = rtDarwinSyscallN(fn, &args[0], 6, &r1, &r2)
+	err = rtDarwinRawSyscallN(fn, &args[0], 6, &r1, &r2)
 	return r1, r2, err
 }
 
@@ -26,35 +26,39 @@ func syscallRawSyscall6(fn, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2, err uintptr
 //go:nosplit
 //go:uintptrkeepalive
 func syscallSyscall(fn, a1, a2, a3 uintptr) (r1, r2, err uintptr) {
-	return syscallRawSyscall(fn, a1, a2, a3)
+	args := [3]uintptr{a1, a2, a3}
+	err = rtDarwinSyscallN(fn, &args[0], 3, &r1, &r2)
+	return r1, r2, err
 }
 
 //go:linkname syscallSyscallX syscall.syscallX
 //go:nosplit
 //go:uintptrkeepalive
 func syscallSyscallX(fn, a1, a2, a3 uintptr) (r1, r2, err uintptr) {
-	return syscallRawSyscall(fn, a1, a2, a3)
+	return syscallSyscall(fn, a1, a2, a3)
 }
 
 //go:linkname syscallSyscallPtr syscall.syscallPtr
 //go:nosplit
 //go:uintptrkeepalive
 func syscallSyscallPtr(fn, a1, a2, a3 uintptr) (r1, r2, err uintptr) {
-	return syscallRawSyscall(fn, a1, a2, a3)
+	return syscallSyscall(fn, a1, a2, a3)
 }
 
 //go:linkname syscallSyscall6 syscall.syscall6
 //go:nosplit
 //go:uintptrkeepalive
 func syscallSyscall6(fn, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2, err uintptr) {
-	return syscallRawSyscall6(fn, a1, a2, a3, a4, a5, a6)
+	args := [6]uintptr{a1, a2, a3, a4, a5, a6}
+	err = rtDarwinSyscallN(fn, &args[0], 6, &r1, &r2)
+	return r1, r2, err
 }
 
 //go:linkname syscallSyscall6X syscall.syscall6X
 //go:nosplit
 //go:uintptrkeepalive
 func syscallSyscall6X(fn, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2, err uintptr) {
-	return syscallRawSyscall6(fn, a1, a2, a3, a4, a5, a6)
+	return syscallSyscall6(fn, a1, a2, a3, a4, a5, a6)
 }
 
 //go:linkname syscallSyscall9 syscall.syscall9

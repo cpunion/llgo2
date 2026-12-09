@@ -535,7 +535,10 @@ constexpr RuntimeFnSpec kRuntimeFns[] = {
     // Allocation, GC write barriers & root registration
     {"__llgo2_alloc",                      "pq",       RF_NoUnwind | RF_Alloc,                         0},
     {"__llgo2_alloc_gc",                   "pqqq",     RF_NoUnwind | RF_Alloc,                         0},
+    {"__llgo2_alloc_gc_ext",               "pqqp",     RF_NoUnwind | RF_Alloc,                         0},
+    {"__llgo2_alloc_gc_typed",             "ppq",      RF_NoUnwind | RF_Alloc,                         0},
     {"__llgo2_gc_wb_ptr",                  "vpp",      RF_Cold | RF_NoUnwind | RF_PreserveMost,        0x1},
+    {"__llgo2_gc_wb_ptr_tls",              "vppp",     RF_Cold | RF_NoUnwind | RF_PreserveMost,        0x2},
     {"__llgo2_gc_wb_range",                "vpq",      RF_Cold | RF_NoUnwind | RF_PreserveMost,        0x1},
     {"__llgo2_gc_register_global",         "vpqq",     RF_None,                                        0},
     {"__llgo2_gc_register_globals_ptr_batch",     "vpq", RF_None,                                      0},
@@ -586,8 +589,11 @@ constexpr RuntimeFnSpec kRuntimeFns[] = {
     {"__llgo2_rune_to_str",                "vpq",      RF_None,                                        0x1},
     {"__llgo2_slice_make",                 "vpqqq",    RF_None,                                        0},
     {"__llgo2_slice_make_data",            "pqqq",     RF_Alloc,                                       0},
+    {"__llgo2_slice_make_data_typed",      "ppqqq",    RF_Alloc,                                       0},
     {"__llgo2_slice_grow",                 "vpqq",     RF_Cold,                                        0},
+    {"__llgo2_slice_grow_typed",           "vppqq",    RF_Cold,                                        0},
     {"__llgo2_slice_append_slice",         "vppqq",    RF_None,                                        0},
+    {"__llgo2_slice_append_slice_typed",   "vpppqq",   RF_None,                                        0},
     {"__llgo2_copy",                       "qpqpqq",   RF_None,                                        0x5},
     {"__llgo2_slice_clear",                "vpqq",     RF_None,                                        0x1},
     {"__llgo2_complex128_div",             "vddddpp",  RF_None,                                        0},
@@ -834,12 +840,21 @@ static void emitWBWrap(FuncEmitCtx& fctx, const char* prefix, SlowFn&& emitSlow,
     fctx.exitBBs[fctx.bi] = doneBB;
 }
 
+static void emitWBPtrCall(FuncEmitCtx& fctx, llvm::Value* slotPtr, llvm::Value* nv) {
+    if (llvm::Value* tlsP = fctx.tryGetExistingTlsPtr()) {
+        callWBRuntime(fctx, "__llgo2_gc_wb_ptr_tls", {tlsP, slotPtr, nv});
+    } else {
+        callWBRuntime(fctx, "__llgo2_gc_wb_ptr", {slotPtr, nv});
+    }
+}
+
 void emit_wb_ptr_before(FuncEmitCtx& fctx, llvm::Value* slotPtr, llvm::Value* newVal) {
     if (!fctx.ul.isNativeGoGC() || !slotPtr) return;
+    if (llvm::isa<llvm::AllocaInst>(slotPtr->stripInBoundsOffsets())) return;
     emitWBBefore(fctx, "wb", [&]() {
         llvm::Value* nv = newVal ? fctx.ul.coerceValue(fctx.builder, newVal, fctx.ptrTy, true)
                                  : llvm::ConstantPointerNull::get(fctx.ptrTy);
-        callWBRuntime(fctx, "__llgo2_gc_wb_ptr", {slotPtr, nv});
+        emitWBPtrCall(fctx, slotPtr, nv);
     });
 }
 
@@ -897,7 +912,7 @@ void emit_wb_store(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* val, boo
         if (isVolatile) st->setVolatile(true);
     };
     if (!dstPtr || !val) return;
-    if (!fctx.ul.isNativeGoGC()) {
+    if (!fctx.ul.isNativeGoGC() || llvm::isa<llvm::AllocaInst>(dstPtr->stripInBoundsOffsets())) {
         emitRawStore();
         return;
     }
@@ -933,7 +948,7 @@ void emit_wb_store(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* val, boo
                     : fctx.builder.CreateInBoundsGEP(i8Ty, dstPtr, llvm::ConstantInt::get(i64Ty, pf.offset));
                 llvm::Value* nv = fctx.builder.CreateExtractValue(val, pf.path);
                 nv = fctx.ul.coerceValue(fctx.builder, nv, fctx.ptrTy, true);
-                callWBRuntime(fctx, "__llgo2_gc_wb_ptr", {fieldPtr, nv});
+                emitWBPtrCall(fctx, fieldPtr, nv);
             }
         });
         emitRawStore();

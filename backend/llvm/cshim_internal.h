@@ -799,6 +799,7 @@ struct FuncEmitCtx {
     llvm::BasicBlock* eh_body_bb = nullptr;
     llvm::BasicBlock* eh_unwind_bb = nullptr;
     llvm::AllocaInst* preempt_counter_alloca = nullptr;
+    llvm::Value* cached_tls_entry = nullptr;
     llvm::Value* cached_tls_ptr = nullptr;
     llvm::BasicBlock* cached_tls_bb = nullptr;
 
@@ -809,6 +810,7 @@ struct FuncEmitCtx {
         llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
         return eb.CreateAlloca(ty);
     }
+    llvm::Value* tryGetExistingTlsPtr();
     llvm::Value* getTlsPtr();
     llvm::Constant* getOrMakeCStrGV(const std::string& s, const char* pfx);
     void emitEnterC(uint32_t cflags);
@@ -845,6 +847,12 @@ void emit_wb_ptr_before(FuncEmitCtx& fctx, llvm::Value* slotPtr, llvm::Value* ne
 void emit_wb_store(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* val, bool isVolatile);
 void emit_wb_memmove(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* srcPtr, llvm::Value* byteLen);
 void emit_wb_memset_zero(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* byteLen);
+
+// Exact GC pointer bitmap & element descriptor helpers (>512 B structs & typed slices).
+llvm::Constant* emit_or_get_gcdata(llgo2_session* sess, llvm::Module& mod, UnitLowering& ul, uint32_t tid);
+llvm::Constant* emit_or_get_gc_elem_desc(llgo2_session* sess, llvm::Module& mod, UnitLowering& ul, uint32_t elemTid);
+bool slice_elem_needs_typed_gc(const UnitLowering& ul, uint32_t elemTid);
+llvm::Value* emit_gc_alloc_for_type(FuncEmitCtx& fctx, uint32_t tid, int64_t allocSize, int64_t ptrData, uint64_t bitmap);
 
 void run_cold_branch_hinting(llvm::Module& mod);
 void run_post_inline_heap_to_stack(llvm::Module& mod);

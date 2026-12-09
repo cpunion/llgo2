@@ -66,15 +66,13 @@ func rtAllocTyped(elemT unsafe.Pointer, n int64) unsafe.Pointer {
 	if n <= 0 {
 		n = 1
 	}
-	esz := rtTypeSize(elemT)
-	total := esz * n
-	if total <= 0 {
-		total = 8
+	if elemT != nil {
+		if (*abi.Type)(elemT).Size_ == 0 {
+			return rtAlloc(0, 0, 0)
+		}
+		return rtAllocGCTyped(elemT, n)
 	}
-	if elemT != nil && (*abi.Type)(elemT).PtrBytes > 0 {
-		return rtAlloc(total, total, ^uint64(0))
-	}
-	return rtAlloc(total, 0, 0)
+	return rtAlloc(8*n, 0, 0)
 }
 
 type rtIfaceTabKey struct {

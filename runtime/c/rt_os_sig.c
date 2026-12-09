@@ -735,6 +735,10 @@ uintptr_t __llgo2_darwin_syscalln(uintptr_t fn, const uintptr_t* args, int64_t n
 #endif
 }
 
+uintptr_t __llgo2_darwin_rawsyscalln(uintptr_t fn, const uintptr_t* args, int64_t n, uintptr_t* out_r1, uintptr_t* out_r2) {
+    return __llgo2_darwin_syscalln(fn, args, n, out_r1, out_r2);
+}
+
 #if defined(__linux__)
 #ifndef CLONE_VM
 #define CLONE_VM 0x00000100u
@@ -759,6 +763,11 @@ uintptr_t __llgo2_linux_syscall6(uintptr_t trap, uintptr_t a1, uintptr_t a2, uin
     if (err_out) *err_out = 38; // ENOSYS
     return (uintptr_t)-1;
 #endif
+}
+
+uintptr_t __llgo2_linux_rawsyscall6(uintptr_t trap, uintptr_t a1, uintptr_t a2, uintptr_t a3,
+                                    uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t* err_out) {
+    return __llgo2_linux_syscall6(trap, a1, a2, a3, a4, a5, a6, err_out);
 }
 
 uintptr_t __llgo2_linux_raw_vfork_syscall(uintptr_t trap, uintptr_t a1, uintptr_t a2, uintptr_t a3,
