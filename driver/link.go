@@ -353,6 +353,7 @@ _estack = ORIGIN(RAM) + LENGTH(RAM);
 SECTIONS {
     .text : {
         KEEP(*(.text.start))
+        KEEP(*(.text._start))
         *(.text .text.*)
         *(.rodata .rodata.* .srodata .srodata.*)
         . = ALIGN(4);

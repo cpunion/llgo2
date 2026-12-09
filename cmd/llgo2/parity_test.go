@@ -213,8 +213,13 @@ func TestBeta(t *testing.T)  {}
 		}
 	}
 
-	// 11. Wave B: bundled targets/*.json, monitor -h (without go in PATH), pico UF2 & nrf52840 DFU .zip.
-	out, err = runCLI(t, bin, rootDir, modDir, []string{"PATH="}, "monitor", "-h")
+	// 11. Wave B: bundled targets/*.json, monitor -h (without go in PATH on POSIX), pico UF2 & nrf52840 DFU .zip.
+	var monitorEnv []string
+	if runtime.GOOS != "windows" {
+		// On Windows, clearing PATH breaks DLL resolution (0xc0000135) for libLLVM-22.dll.
+		monitorEnv = []string{"PATH="}
+	}
+	out, err = runCLI(t, bin, rootDir, modDir, monitorEnv, "monitor", "-h")
 	if err != nil || !strings.Contains(out, "-baudrate") || !strings.Contains(out, "-port") {
 		t.Fatalf("monitor -h failed: err=%v out=%q", err, out)
 	}
