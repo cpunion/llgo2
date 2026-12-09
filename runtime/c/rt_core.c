@@ -407,6 +407,11 @@ LLGO2_RT_DEF llgo2_m_state* __llgo2_cur_m(void) {
 void __llgo2_exitsyscall_slow(void* raw_m) {
     llgo2_m_state* m = (llgo2_m_state*)raw_m;
     if (!m) return;
+#if LLGO2_HAS_WINDOWS
+    DWORD saved_err = GetLastError();
+#elif LLGO2_HAS_PTHREAD
+    int saved_errno = errno;
+#endif
     if (__builtin_expect(atomic_load_explicit(&g_gc_stw_active, memory_order_acquire) != 0u, 0)) {
         llgo2_gc_wait_stw_done();
     }
@@ -425,6 +430,11 @@ void __llgo2_exitsyscall_slow(void* raw_m) {
 #endif
             llgo2_p_reacquire_from_syscall(m);
     }
+#endif
+#if LLGO2_HAS_WINDOWS
+    SetLastError(saved_err);
+#elif LLGO2_HAS_PTHREAD
+    errno = saved_errno;
 #endif
 }
 

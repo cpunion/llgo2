@@ -43,6 +43,7 @@ func NumGoroutine() int {
 	return n
 }
 
+//go:noinline
 func KeepAlive(x any) {}
 
 func GOROOT() string {

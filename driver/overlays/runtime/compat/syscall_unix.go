@@ -3,6 +3,8 @@
 package runtime
 
 //go:linkname syscallSyscalln syscall.syscalln
+//go:nosplit
+//go:uintptrkeepalive
 func syscallSyscalln(fn uintptr, args ...uintptr) (r1, r2, err uintptr) {
 	var p *uintptr
 	if len(args) > 0 {
@@ -13,6 +15,8 @@ func syscallSyscalln(fn uintptr, args ...uintptr) (r1, r2, err uintptr) {
 }
 
 //go:linkname syscallRawsyscalln syscall.rawsyscalln
+//go:nosplit
+//go:uintptrkeepalive
 func syscallRawsyscalln(fn uintptr, args ...uintptr) (r1, r2, err uintptr) {
 	return syscallSyscalln(fn, args...)
 }

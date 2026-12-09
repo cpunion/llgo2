@@ -158,18 +158,24 @@ func runtimeVgetrandom(p []byte, flags uint32) (ret int, supported bool) {
 }
 
 //go:linkname syscallRawVforkSyscall syscall.rawVforkSyscall
+//go:nosplit
+//go:uintptrkeepalive
 func syscallRawVforkSyscall(trap, a1, a2, a3 uintptr) (r1 uintptr, err uintptr) {
 	r1 = rtLinuxRawVforkSyscall(trap, a1, a2, a3, &err)
 	return r1, err
 }
 
 //go:linkname syscallDoAllThreadsSyscall syscall.runtime_doAllThreadsSyscall
+//go:nosplit
+//go:uintptrkeepalive
 func syscallDoAllThreadsSyscall(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2, err uintptr) {
 	r1 = rtLinuxSyscall6(trap, a1, a2, a3, a4, a5, a6, &err)
 	return r1, 0, err
 }
 
 //go:linkname syscallCgocaller syscall.cgocaller
+//go:nosplit
+//go:uintptrkeepalive
 func syscallCgocaller(fn unsafe.Pointer, args ...uintptr) uintptr {
 	var p *uintptr
 	if len(args) > 0 {

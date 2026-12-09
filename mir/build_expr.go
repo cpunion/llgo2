@@ -364,21 +364,7 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		var keepAlivePtrs []ValueID
 		for i := range e.Args {
 			if i > 0 && isUintptrEscapes && mb.typeKind(e.Args[i].Type) == hir.TypeUintptr {
-				argExpr := &e.Args[i]
-				if argExpr.Kind == hir.ExprConvert && len(argExpr.Args) == 1 {
-					srcKind := mb.typeKind(argExpr.Args[0].Type)
-					if srcKind == hir.TypeUnsafePtr || srcKind == hir.TypePointer {
-						rawP := mb.lowerExpr(&argExpr.Args[0])
-						keepAlivePtrs = append(keepAlivePtrs, rawP)
-						uVal := mb.fn.Emit(mb.curBlock, OpConvert, argExpr.Type, 0, "", 0, e.Line, rawP)
-						args = append(args, uVal)
-						continue
-					}
-				}
-				uVal := mb.lowerExpr(argExpr)
-				rawP := mb.fn.Emit(mb.curBlock, OpConvert, mb.ensureUnsafePtrTypeID(), 0, "", 0, e.Line, uVal)
-				keepAlivePtrs = append(keepAlivePtrs, rawP)
-				args = append(args, uVal)
+				args = append(args, mb.lowerUintptrEscapeArg(&e.Args[i], e.Line, &keepAlivePtrs))
 				continue
 			}
 			args = mb.appendCallArg(args, &e.Args[i], e.Line)
@@ -655,20 +641,7 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		var keepAlivePtrs []ValueID
 		lowerCallArg := func(argExpr *hir.Expr) {
 			if isUintptrEscapes && mb.typeKind(argExpr.Type) == hir.TypeUintptr {
-				if argExpr.Kind == hir.ExprConvert && len(argExpr.Args) == 1 {
-					srcKind := mb.typeKind(argExpr.Args[0].Type)
-					if srcKind == hir.TypeUnsafePtr || srcKind == hir.TypePointer {
-						rawP := mb.lowerExpr(&argExpr.Args[0])
-						keepAlivePtrs = append(keepAlivePtrs, rawP)
-						uVal := mb.fn.Emit(mb.curBlock, OpConvert, argExpr.Type, 0, "", 0, e.Line, rawP)
-						args = append(args, uVal)
-						return
-					}
-				}
-				uVal := mb.lowerExpr(argExpr)
-				rawP := mb.fn.Emit(mb.curBlock, OpConvert, mb.ensureUnsafePtrTypeID(), 0, "", 0, e.Line, uVal)
-				keepAlivePtrs = append(keepAlivePtrs, rawP)
-				args = append(args, uVal)
+				args = append(args, mb.lowerUintptrEscapeArg(argExpr, e.Line, &keepAlivePtrs))
 				return
 			}
 			args = mb.appendCallArg(args, argExpr, e.Line)
@@ -1180,6 +1153,28 @@ func printlnRuntimeSym(pkg *hir.Package, tid hir.TypeID) string {
 		}
 	}
 	return "__llgo2_println_int"
+}
+
+func (mb *mirBuilder) lowerUintptrEscapeArg(argExpr *hir.Expr, line uint32, keepAlivePtrs *[]ValueID) ValueID {
+	if argExpr.Kind == hir.ExprConvert && len(argExpr.Args) == 1 {
+		srcKind := mb.typeKind(argExpr.Args[0].Type)
+		if srcKind == hir.TypeUnsafePtr || srcKind == hir.TypePointer {
+			rawP := mb.lowerExpr(&argExpr.Args[0])
+			*keepAlivePtrs = append(*keepAlivePtrs, rawP)
+			return mb.fn.Emit(mb.curBlock, OpConvert, argExpr.Type, 0, "", 0, line, rawP)
+		}
+		if srcKind >= hir.TypeInt && srcKind <= hir.TypeUint64 {
+			// Converting a plain integer (fd, mode, perm, len) to uintptr cannot carry a Go pointer.
+			return mb.lowerExpr(argExpr)
+		}
+	}
+	if argExpr.Kind == hir.ExprConstInt {
+		return mb.lowerExpr(argExpr)
+	}
+	uVal := mb.lowerExpr(argExpr)
+	rawP := mb.fn.Emit(mb.curBlock, OpConvert, mb.ensureUnsafePtrTypeID(), 0, "", 0, line, uVal)
+	*keepAlivePtrs = append(*keepAlivePtrs, rawP)
+	return uVal
 }
 
 func mapMirBinOp(op hir.BinaryOp) Op {

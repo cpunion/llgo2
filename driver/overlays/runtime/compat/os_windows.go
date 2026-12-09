@@ -8,6 +8,8 @@ import "unsafe"
 // and internal/cpu.
 
 //go:linkname winSyscalln syscall.syscalln
+//go:nosplit
+//go:uintptrkeepalive
 func winSyscalln(fn, n uintptr, args ...uintptr) (r1, r2, err uintptr) {
 	var p *uintptr
 	if len(args) > 0 {

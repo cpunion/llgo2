@@ -306,11 +306,39 @@ func checkMultiCoreSTWStress() int64 {
 	return total.Load()
 }
 
+// --- Test 5: //go:uintptrkeepalive keeps pointer args rooted across GC ---
+
+//go:nosplit
+//go:uintptrkeepalive
+func uintptrKeepAliveCallee(addr uintptr, dummy int) int64 {
+	runtime.GC()
+	runtime.GC()
+	p := (*Box)(unsafe.Pointer(addr))
+	return p.ID + int64(dummy)
+}
+
+func checkUintptrKeepAlive() int64 {
+	var finalized atomic.Int64
+	b := &Box{ID: 777}
+	runtime.SetFinalizer(b, func(x *Box) {
+		finalized.Add(1)
+	})
+	got := uintptrKeepAliveCallee(uintptr(unsafe.Pointer(b)), 23)
+	if finalized.Load() != 0 {
+		panic(fmt.Sprintf("uintptrkeepalive prematurely finalized: %d", finalized.Load()))
+	}
+	if got != 800 {
+		panic(fmt.Sprintf("uintptrkeepalive got %d, want 800", got))
+	}
+	return got
+}
+
 func main() {
 	fin, xor := checkZeroFalseRetention()
 	eh := checkDeepEHAndGC()
 	ibi := checkInteriorBorrowedAndIface()
 	stress := checkMultiCoreSTWStress()
+	uka := checkUintptrKeepAlive()
 	if fin != 17 {
 		panic(fmt.Sprintf("false retention! finalized=%d want 17", fin))
 	}
@@ -328,8 +356,8 @@ func main() {
 	if stress <= 0 {
 		panic(fmt.Sprintf("stress mismatch: %d", stress))
 	}
-	fmt.Printf("m30-precise-gc-ok fin=%d eh=%s ibi=%d stress>0=%v xor!=0=%v\n",
-		fin, eh, ibi, stress > 0, xor != 0)
+	fmt.Printf("m30-precise-gc-ok fin=%d eh=%s ibi=%d stress>0=%v uka=%d xor!=0=%v\n",
+		fin, eh, ibi, stress > 0, uka, xor != 0)
 }
 `
 
@@ -383,7 +411,7 @@ func main() {
 				t.Fatalf("run(%s) failed: %v\n%s", mode.name, err, string(out))
 			}
 			got := strings.TrimSpace(string(out))
-			if !strings.HasPrefix(got, "m30-precise-gc-ok fin=17 eh=boom-0 ibi=818 stress>0=true") {
+			if !strings.HasPrefix(got, "m30-precise-gc-ok fin=17 eh=boom-0 ibi=818 stress>0=true uka=800") {
 				t.Fatalf("unexpected output (%s): %q", mode.name, got)
 			}
 			t.Logf("M30 Precise GC (%s) PASSED: %s", mode.name, got)

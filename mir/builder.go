@@ -390,7 +390,7 @@ func (mb *mirBuilder) tryInlineOpenDefer(e *hir.Expr) (calleeBody *hir.FuncBody,
 	}
 	cfs := &mb.pkg.Funcs[e.FuncRef]
 	if (cfs.Flags&hir.FlagHasBody) == 0 ||
-		(cfs.Flags&(hir.FlagNoInline|hir.FlagNoSplit|hir.FlagIsInit|hir.FlagGeneric|hir.FlagVariadicC)) != 0 {
+		(cfs.Flags&(hir.FlagNoInline|hir.FlagNoSplit|hir.FlagUintptrEscapes|hir.FlagIsInit|hir.FlagGeneric|hir.FlagVariadicC)) != 0 {
 		return nil, false, false, false
 	}
 	if len(cfs.ResultTypes) != 0 {
