@@ -138,7 +138,7 @@ LLGO2_GC_MOST_CC void __llgo2_gc_safepoint(void) {
 
 LLGO2_RT_DEF LLGO2_COLD_SIZE LLGO2_GC_MOST_CC void llgo2_gc_wait_stw_done(void) {
     llgo2_m_state* m = __llgo2_cur_m();
-    if (m) atomic_fetch_add_explicit(&m->gc_idle, 1u, memory_order_seq_cst);
+    llgo2_m_enter_gc_idle(m);
     while (atomic_load_explicit(&g_gc_stw_active, memory_order_acquire) != 0u) {
         llgo2_futex_wait(&g_gc_stw_active, 1u);
     }
@@ -146,7 +146,7 @@ LLGO2_RT_DEF LLGO2_COLD_SIZE LLGO2_GC_MOST_CC void llgo2_gc_wait_stw_done(void) 
         uint32_t prev = atomic_fetch_sub_explicit(&m->gc_idle, 1u, memory_order_seq_cst);
         if (prev == 1u) {
             while (__builtin_expect(atomic_load_explicit(&g_gc_stw_active, memory_order_seq_cst) != 0u, 0)) {
-                atomic_fetch_add_explicit(&m->gc_idle, 1u, memory_order_seq_cst);
+                llgo2_m_enter_gc_idle(m);
                 while (atomic_load_explicit(&g_gc_stw_active, memory_order_acquire) != 0u) {
                     llgo2_futex_wait(&g_gc_stw_active, 1u);
                 }

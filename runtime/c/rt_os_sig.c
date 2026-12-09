@@ -787,6 +787,29 @@ uintptr_t __llgo2_linux_raw_vfork_syscall(uintptr_t trap, uintptr_t a1, uintptr_
     }
 #endif
     long r = syscall((long)trap, a1, a2, a3);
+    if (r == 0) {
+        // In the forked child! Callers like syscall.doCheckClonePidfd invoke
+        // rawVforkSyscall directly without runtime_BeforeFork/AfterForkInChild,
+        // so the child can inherit g_gc_stw_active==1 or __llgo2_preempt_flag==1
+        // from a concurrent GC STW in the parent and hang forever waiting on a
+        // GC thread that no longer exists. Clear child GC/scheduler state right
+        // here before returning to Go code!
+#ifdef LLGO2_RT_SINGLE_TU
+        extern void __llgo2_gc_after_fork_child(void);
+        __llgo2_gc_after_fork_child();
+#else
+        extern void __llgo2_gc_after_fork_child(void) __attribute__((weak));
+        if (__llgo2_gc_after_fork_child) {
+            __llgo2_gc_after_fork_child();
+        } else {
+            if (__llgo2_tls.no_suspend_depth == 0) __llgo2_tls.no_suspend_depth = 1;
+            if (__llgo2_tls.no_suspend_expected == 0) __llgo2_tls.no_suspend_expected = 1;
+            atomic_store_explicit(&g_gmp_active, 0u, memory_order_relaxed);
+            atomic_store_explicit(&__llgo2_preempt_flag, 0, memory_order_relaxed);
+            atomic_store_explicit(&g_gc_stw_active, 0u, memory_order_relaxed);
+        }
+#endif
+    }
     if (r < 0) {
         if (err_out) *err_out = (uintptr_t)errno;
         return (uintptr_t)-1;

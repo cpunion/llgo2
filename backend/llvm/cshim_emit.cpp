@@ -145,10 +145,17 @@ llvm::Value* FuncEmitCtx::getTlsPtr() {
             cached_tls_bb = curBB;
             return tlsP;
         }
-        if (llvm::Instruction* term = entryBB->getTerminator()) {
-            llvm::IRBuilder<> eb(term);
+        llvm::Instruction* insertPt = nullptr;
+        for (llvm::Instruction& I : *entryBB) {
+            if (!llvm::isa<llvm::AllocaInst>(&I)) {
+                insertPt = &I;
+                break;
+            }
+        }
+        if (insertPt) {
+            llvm::IRBuilder<> eb(insertPt);
             if (auto* sp = llfn->getSubprogram()) {
-                if (auto dl = term->getDebugLoc()) {
+                if (auto dl = insertPt->getDebugLoc()) {
                     eb.SetCurrentDebugLocation(dl);
                 } else if (auto curDL = builder.getCurrentDebugLocation()) {
                     eb.SetCurrentDebugLocation(curDL);

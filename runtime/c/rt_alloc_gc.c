@@ -3485,7 +3485,9 @@ static __attribute__((noinline)) void gc_scan_all_roots_stw(gc_mark_ctx* mc, boo
         llgo2_m_state* m = llgo2_m_state_at(i);
         if (!m || atomic_load_explicit(&m->in_use, memory_order_acquire) == 0u) continue;
         if (m->gc_frame_slot != NULL) {
-            llgo2_gc_frame* top = *m->gc_frame_slot;
+            llgo2_gc_frame* top = (atomic_load_explicit(&m->gc_idle, memory_order_acquire) != 0u)
+                                  ? m->idle_gc_frame
+                                  : *m->gc_frame_slot;
             if (top != NULL) gc_scan_shadow_frames(mc, top);
         }
         if (m->tls_state != NULL && m->tls_state->susp_frame != NULL) {

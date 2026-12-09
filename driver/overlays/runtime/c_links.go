@@ -519,9 +519,11 @@ func rtFutexWaitSys(addr *uint32, expected uint32)
 //go:linkname rtFutexWakeN C.__llgo2_futex_wake_n
 func rtFutexWakeN(addr *uint32, n int32)
 
+//llgo:nonblocking
 //go:linkname rtEnterSyscall C.__llgo2_entersyscall
 func rtEnterSyscall()
 
+//llgo:nonblocking
 //go:linkname rtExitSyscall C.__llgo2_exitsyscall
 func rtExitSyscall()
 

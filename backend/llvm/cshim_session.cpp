@@ -761,6 +761,12 @@ void run_inline_tlab_alloc(llvm::Module& mod, bool aggressive) {
             for (llvm::Instruction& EI : F.getEntryBlock()) {
                 if (auto* ECI = llvm::dyn_cast<llvm::CallInst>(&EI)) {
                     if (auto* ECF = ECI->getCalledFunction(); ECF && ECF->getName() == "__llgo2_tls_ptr") {
+                        for (llvm::Instruction& FI : F.getEntryBlock()) {
+                            if (!llvm::isa<llvm::AllocaInst>(&FI)) {
+                                if (&FI != ECI) ECI->moveBefore(FI.getIterator());
+                                break;
+                            }
+                        }
                         entryTlsPtr = ECI;
                         break;
                     }
