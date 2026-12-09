@@ -369,10 +369,11 @@ static inline void pd_wake_slot_batch(_Atomic uintptr_t* slot, int32_t* n_wake) 
 }
 
 // Wake waiter due to close/deadline without fabricating a real I/O completion token (1).
+// Uses seq_cst load to form a full Dekker barrier with closing/rd/wd stores on ARMv8.3+ (+rcpc).
 static inline void pd_wake_slot_err(_Atomic uintptr_t* slot) {
-    uintptr_t cur = atomic_load_explicit(slot, memory_order_acquire);
+    uintptr_t cur = atomic_load_explicit(slot, memory_order_seq_cst);
     while (cur >= (uintptr_t)2u) {
-        if (atomic_compare_exchange_weak_explicit(slot, &cur, (uintptr_t)0u, memory_order_acq_rel, memory_order_acquire)) {
+        if (atomic_compare_exchange_weak_explicit(slot, &cur, (uintptr_t)0u, memory_order_seq_cst, memory_order_seq_cst)) {
             if (cur > (uintptr_t)2u) {
 #ifndef LLGO2_RT_SINGLE_TU
                 if (llgo2_goready)
@@ -625,7 +626,7 @@ LLGO2_COLD_SIZE void* __llgo2_netpoll_open(int32_t fd) {
 void __llgo2_netpoll_unblock(void* ctx) {
     if (!ctx) return;
     llgo2_poll_desc* pd = (llgo2_poll_desc*)ctx;
-    atomic_store_explicit(&pd->closing, 1, memory_order_release);
+    atomic_store_explicit(&pd->closing, 1, memory_order_seq_cst);
     pd_wake_slot_err(&pd->rg);
     pd_wake_slot_err(&pd->wg);
 }
@@ -633,7 +634,7 @@ void __llgo2_netpoll_unblock(void* ctx) {
 void __llgo2_netpoll_close(void* ctx) {
     if (!ctx) return;
     llgo2_poll_desc* pd = (llgo2_poll_desc*)ctx;
-    atomic_store_explicit(&pd->closing, 1, memory_order_release);
+    atomic_store_explicit(&pd->closing, 1, memory_order_seq_cst);
     if (!pd->use_fallback_poll && atomic_load_explicit(&g_netpoll_inited, memory_order_acquire) == 2) {
 #if defined(LLGO2_NETPOLL_KQUEUE)
         struct kevent evs[2];
@@ -677,11 +678,11 @@ void __llgo2_netpoll_set_deadline(void* ctx, int64_t d, int32_t mode) {
         deadline = -1;
     }
     if (mode == 'r' || mode == ('r' + 'w')) {
-        atomic_store_explicit(&pd->rd, deadline, memory_order_release);
+        atomic_store_explicit(&pd->rd, deadline, memory_order_seq_cst);
         if (deadline < 0) pd_wake_slot_err(&pd->rg);
     }
     if (mode == 'w' || mode == ('r' + 'w')) {
-        atomic_store_explicit(&pd->wd, deadline, memory_order_release);
+        atomic_store_explicit(&pd->wd, deadline, memory_order_seq_cst);
         if (deadline < 0) pd_wake_slot_err(&pd->wg);
     }
 }
@@ -750,10 +751,10 @@ static int32_t netpoll_wait_fallback(llgo2_poll_desc* pd, int32_t mode) {
 }
 
 static inline int32_t pd_check_err(const llgo2_poll_desc* pd, const _Atomic int64_t* dlp, bool check_sched_done) {
-    if (atomic_load_explicit(&pd->closing, memory_order_acquire) != 0 || (check_sched_done && g_sched_done)) {
+    if (atomic_load_explicit(&pd->closing, memory_order_seq_cst) != 0 || (check_sched_done && g_sched_done)) {
         return LLGO2_POLL_ERR_CLOSING;
     }
-    int64_t dl = atomic_load_explicit(dlp, memory_order_acquire);
+    int64_t dl = atomic_load_explicit(dlp, memory_order_seq_cst);
     if (dl < 0 || (dl > 0 && __llgo2_time_ns() >= dl)) {
         return LLGO2_POLL_ERR_TIMEOUT;
     }
@@ -793,7 +794,7 @@ static int32_t netpoll_wait_coro_step(llgo2_poll_desc* pd, int32_t mode, bool* o
         atomic_store_explicit(&cur->wait_reason, LLGO2_WAIT_NETPOLL, memory_order_release);
         atomic_store_explicit(&cur->g_state, LLGO2_G_PARKING, memory_order_release);
         uintptr_t exp = (uintptr_t)0u;
-        if (atomic_compare_exchange_strong_explicit(slot, &exp, (uintptr_t)cur, memory_order_acq_rel, memory_order_acquire)) {
+        if (atomic_compare_exchange_strong_explicit(slot, &exp, (uintptr_t)cur, memory_order_seq_cst, memory_order_acquire)) {
             int32_t post_err = pd_check_err(pd, dlp, false);
             if (post_err != LLGO2_POLL_NO_ERROR) {
                 uintptr_t me = (uintptr_t)cur;
@@ -895,7 +896,7 @@ intptr_t __llgo2_netpoll_wait(void* ctx, int32_t mode) {
             }
         }
         uintptr_t exp = (uintptr_t)0u;
-        if (atomic_compare_exchange_strong_explicit(slot, &exp, (uintptr_t)2u, memory_order_acq_rel, memory_order_acquire)) {
+        if (atomic_compare_exchange_strong_explicit(slot, &exp, (uintptr_t)2u, memory_order_seq_cst, memory_order_acquire)) {
             int32_t post_err = pd_check_err(pd, dlp, false);
             if (post_err != LLGO2_POLL_NO_ERROR) {
                 atomic_store_explicit(slot, (uintptr_t)0u, memory_order_release);

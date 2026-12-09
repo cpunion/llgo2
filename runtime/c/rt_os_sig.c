@@ -902,11 +902,11 @@ void __llgo2_sleep_ns(int64_t ns) {
 static _Atomic uint32_t g_timer_wake_seq = 0;
 
 uint32_t __llgo2_timer_seq(void) {
-    return atomic_load_explicit(&g_timer_wake_seq, memory_order_acquire);
+    return atomic_load_explicit(&g_timer_wake_seq, memory_order_seq_cst);
 }
 
 void __llgo2_timer_wake(void) {
-    atomic_fetch_add_explicit(&g_timer_wake_seq, 1u, memory_order_release);
+    atomic_fetch_add_explicit(&g_timer_wake_seq, 1u, memory_order_seq_cst);
 #if LLGO2_HAS_OS
     llgo2_futex_wake(&g_timer_wake_seq, 1);
 #endif
@@ -914,7 +914,7 @@ void __llgo2_timer_wake(void) {
 
 void __llgo2_timer_wait(uint32_t expected_seq, int64_t wait_ns) {
 #if LLGO2_HAS_OS
-    if (atomic_load_explicit(&g_timer_wake_seq, memory_order_acquire) != expected_seq) return;
+    if (atomic_load_explicit(&g_timer_wake_seq, memory_order_seq_cst) != expected_seq) return;
     llgo2_m_state* my_m = __llgo2_cur_m();
     if (my_m) {
         if (!my_m->gc_stack_hi) my_m->gc_stack_hi = llgo2_current_stack_top();

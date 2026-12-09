@@ -83,7 +83,7 @@ func (sh *timerShard) updateNextWhenLocked() {
 	}
 	if nw != sh.cachedNext {
 		sh.cachedNext = nw
-		rtAtomicStoreRel64(&sh.nextWhen, nw)
+		rtAtomicStore64(&sh.nextWhen, nw)
 	}
 }
 
@@ -216,7 +216,7 @@ func notifyTimerWake(when int64) {
 		return
 	}
 	for {
-		gw := rtAtomicLoadAcq64(&timerState.globalNextWhen)
+		gw := rtAtomicLoad64(&timerState.globalNextWhen)
 		if gw != 0 && gw <= when {
 			return
 		}
