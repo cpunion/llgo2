@@ -977,7 +977,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                 has_unsafe_op = true;
             }
         }
-        bool is_defer_fwd_wrapper = use_dwarf_eh && (
+        bool is_defer_fwd_wrapper = !ul.is_wasm && !ul.is_embedded && (
             wf.name.find(".defer$") != std::string::npos ||
             str_ends_with(wf.name, "$thunk") ||
             str_ends_with(wf.name, "$bound") ||
