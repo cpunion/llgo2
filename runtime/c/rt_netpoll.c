@@ -112,14 +112,26 @@ static void notify_wake_coros_locked(void* lp, uint32_t notify_val) {
         }
     }
     llgo2_fast_unlock(&g_notify_coro_mu);
+    int32_t n_wake = 0;
     while (woken != NULL) {
         llgo2_coro* next = woken->leaf_notify_next;
         woken->leaf_notify_next = NULL;
 #ifndef LLGO2_RT_SINGLE_TU
-        if (llgo2_goready)
-#endif
+        if (llgo2_goready_nowake) {
+            if (llgo2_goready_nowake(woken)) n_wake++;
+        } else if (llgo2_goready) {
             llgo2_goready(woken);
+        }
+#else
+        if (llgo2_goready_nowake(woken)) n_wake++;
+#endif
         woken = next;
+    }
+    if (n_wake > 0) {
+#ifndef LLGO2_RT_SINGLE_TU
+        if (llgo2_gmp_wakep_n)
+#endif
+            llgo2_gmp_wakep_n(n_wake);
     }
 }
 
@@ -339,13 +351,18 @@ _Static_assert(offsetof(llgo2_win_poll_op, mode) == 40, "win_poll_op.mode offset
 static int              g_netpoll_fd = -1;
 #endif
 
-static inline void pd_wake_slot(_Atomic uintptr_t* slot) {
+static inline void pd_wake_slot_batch(_Atomic uintptr_t* slot, int32_t* n_wake) {
     uintptr_t old = atomic_exchange_explicit(slot, (uintptr_t)1u, memory_order_acq_rel);
     if (old > (uintptr_t)2u) {
 #ifndef LLGO2_RT_SINGLE_TU
-        if (llgo2_goready)
-#endif
+        if (llgo2_goready_nowake) {
+            if (llgo2_goready_nowake((llgo2_coro*)old) && n_wake) (*n_wake)++;
+        } else if (llgo2_goready) {
             llgo2_goready((llgo2_coro*)old);
+        }
+#else
+        if (llgo2_goready_nowake((llgo2_coro*)old) && n_wake) (*n_wake)++;
+#endif
     } else if (old == (uintptr_t)2u) {
         llgo2_futex_wake((_Atomic uint32_t*)slot, 2);
     }
@@ -382,15 +399,22 @@ static void* netpoll_loop_entry(void* arg) {
             if (err == WAIT_TIMEOUT || err == WAIT_IO_COMPLETION) continue;
             break;
         }
+        int32_t n_wake = 0;
         for (ULONG i = 0; i < n; i++) {
             llgo2_poll_desc* pd = (llgo2_poll_desc*)(uintptr_t)evs[i].lpCompletionKey;
             llgo2_win_poll_op* op = (llgo2_win_poll_op*)evs[i].lpOverlapped;
             if (!pd || !op || op->runtime_ctx != (void*)pd) continue;
             if (op->mode == 'w') {
-                pd_wake_slot(&pd->wg);
+                pd_wake_slot_batch(&pd->wg, &n_wake);
             } else if (op->mode == 'r') {
-                pd_wake_slot(&pd->rg);
+                pd_wake_slot_batch(&pd->rg, &n_wake);
             }
+        }
+        if (n_wake > 0) {
+#ifndef LLGO2_RT_SINGLE_TU
+            if (llgo2_gmp_wakep_n)
+#endif
+                llgo2_gmp_wakep_n(n_wake);
         }
 #elif defined(LLGO2_NETPOLL_KQUEUE)
         struct kevent evs[64];
@@ -399,18 +423,25 @@ static void* netpoll_loop_entry(void* arg) {
             if (errno == EINTR) continue;
             break;
         }
+        int32_t n_wake = 0;
         for (int i = 0; i < n; i++) {
             llgo2_poll_desc* pd = (llgo2_poll_desc*)evs[i].udata;
             if (!pd) continue;
             if (evs[i].filter == EVFILT_READ) {
-                pd_wake_slot(&pd->rg);
+                pd_wake_slot_batch(&pd->rg, &n_wake);
             } else if (evs[i].filter == EVFILT_WRITE) {
-                pd_wake_slot(&pd->wg);
+                pd_wake_slot_batch(&pd->wg, &n_wake);
             }
             if (evs[i].flags & (EV_EOF | EV_ERROR)) {
-                pd_wake_slot(&pd->rg);
-                pd_wake_slot(&pd->wg);
+                pd_wake_slot_batch(&pd->rg, &n_wake);
+                pd_wake_slot_batch(&pd->wg, &n_wake);
             }
+        }
+        if (n_wake > 0) {
+#ifndef LLGO2_RT_SINGLE_TU
+            if (llgo2_gmp_wakep_n)
+#endif
+                llgo2_gmp_wakep_n(n_wake);
         }
 #elif defined(LLGO2_NETPOLL_EPOLL)
         struct epoll_event evs[64];
@@ -419,16 +450,23 @@ static void* netpoll_loop_entry(void* arg) {
             if (errno == EINTR) continue;
             break;
         }
+        int32_t n_wake = 0;
         for (int i = 0; i < n; i++) {
             llgo2_poll_desc* pd = (llgo2_poll_desc*)evs[i].data.ptr;
             if (!pd) continue;
             uint32_t m = evs[i].events;
             if (m & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) {
-                pd_wake_slot(&pd->rg);
+                pd_wake_slot_batch(&pd->rg, &n_wake);
             }
             if (m & (EPOLLOUT | EPOLLHUP | EPOLLERR)) {
-                pd_wake_slot(&pd->wg);
+                pd_wake_slot_batch(&pd->wg, &n_wake);
             }
+        }
+        if (n_wake > 0) {
+#ifndef LLGO2_RT_SINGLE_TU
+            if (llgo2_gmp_wakep_n)
+#endif
+                llgo2_gmp_wakep_n(n_wake);
         }
 #endif
     }

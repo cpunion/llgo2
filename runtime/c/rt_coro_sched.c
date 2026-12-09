@@ -156,8 +156,8 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void select_wake_batch_gmp(llgo
         }
         atomic_fetch_sub_explicit(&c->select_in_flight, 1u, memory_order_release);
     }
-    for (int i = 0; i < n_wakep; i++) {
-        llgo2_gmp_wakep_ext();
+    if (n_wakep > 0) {
+        llgo2_gmp_wakep_n(n_wakep);
     }
 }
 
@@ -630,6 +630,52 @@ static llgo2_coro* p_runq_get(llgo2_p* p) {
     }
 }
 
+// Fair local runq pop for handoff chains: keeps L1-hot runnext for uncontended
+// ping-pong (t == h resets streak to 0), but caps consecutive LIFO runnext hops
+// at 4 while FIFO waiters sit in p->runq so high-concurrency bursts cannot starve
+// queued requests into a long p99 tail.
+static llgo2_coro* p_runq_get_fair(llgo2_p* p, int32_t* runnext_streak) {
+    if (!p) return NULL;
+    uint32_t h0 = atomic_load_explicit(&p->runq_head, memory_order_acquire);
+    uint32_t t0 = atomic_load_explicit(&p->runq_tail, memory_order_relaxed);
+    bool has_fifo = (t0 != h0);
+    if (has_fifo && runnext_streak && *runnext_streak >= 4) {
+        for (;;) {
+            uint32_t h = atomic_load_explicit(&p->runq_head, memory_order_acquire);
+            uint32_t t = atomic_load_explicit(&p->runq_tail, memory_order_relaxed);
+            if (t == h) break;
+            llgo2_coro* g = p->runq[h & LLGO2_P_RUNQ_MASK];
+            if (atomic_compare_exchange_strong_explicit(
+                    &p->runq_head, &h, h + 1u, memory_order_acq_rel, memory_order_relaxed)) {
+                *runnext_streak = 0;
+                return g;
+            }
+        }
+    }
+    llgo2_coro* rn = atomic_load_explicit(&p->runnext, memory_order_acquire);
+    if (rn != NULL) {
+        if (atomic_compare_exchange_strong_explicit(
+                &p->runnext, &rn, (llgo2_coro*)NULL, memory_order_acq_rel, memory_order_relaxed)) {
+            if (runnext_streak) {
+                if (has_fifo) (*runnext_streak)++;
+                else *runnext_streak = 0;
+            }
+            return rn;
+        }
+    }
+    if (runnext_streak) *runnext_streak = 0;
+    for (;;) {
+        uint32_t h = atomic_load_explicit(&p->runq_head, memory_order_acquire);
+        uint32_t t = atomic_load_explicit(&p->runq_tail, memory_order_relaxed);
+        if (t == h) return NULL;
+        llgo2_coro* g = p->runq[h & LLGO2_P_RUNQ_MASK];
+        if (atomic_compare_exchange_strong_explicit(
+                &p->runq_head, &h, h + 1u, memory_order_acq_rel, memory_order_relaxed)) {
+            return g;
+        }
+    }
+}
+
 static __attribute__((noinline)) llgo2_coro* p_runq_steal(llgo2_p* dst, llgo2_p* victim, bool steal_runnext) {
     if (!victim || victim == dst) return NULL;
     for (int tries = 0; tries < 4; tries++) {
@@ -823,6 +869,44 @@ static inline void gmp_wakep(void) {
     gmp_spawn_worker_m();
 }
 
+static void gmp_wakep_n(int32_t count) {
+    if (count <= 0) return;
+    if (count == 1) {
+        gmp_wakep();
+        return;
+    }
+    int32_t idle = atomic_load_explicit(&g_idle_p_count, memory_order_acquire);
+    if (idle <= 0) return;
+    int32_t spinning = atomic_load_explicit(&g_spinning_m_count, memory_order_acquire);
+    int32_t need = count - spinning;
+    if (need <= 0) return;
+    if (need > idle) need = idle;
+    int32_t waiters = atomic_load_explicit(&g_m_park_waiters, memory_order_seq_cst);
+    int32_t wake_n = need < waiters ? need : waiters;
+    if (wake_n > 0) {
+        atomic_store_explicit(&g_wake_pending, (wake_n == 1) ? 1u : 0u, memory_order_release);
+        atomic_fetch_add_explicit(&g_m_park_futex, 1u, memory_order_release);
+#if defined(__linux__)
+        llgo2_futex_wake(&g_m_park_futex, wake_n);
+#else
+        if (wake_n == 1 || wake_n >= waiters) {
+            llgo2_futex_wake(&g_m_park_futex, wake_n);
+        } else {
+            for (int32_t i = 0; i < wake_n; i++) {
+                llgo2_futex_wake(&g_m_park_futex, 1);
+            }
+        }
+#endif
+        need -= wake_n;
+    }
+    if (need > 0) {
+        if (need > LLGO2_MAX_P) need = LLGO2_MAX_P;
+        for (int32_t i = 0; i < need; i++) {
+            gmp_spawn_worker_m();
+        }
+    }
+}
+
 static void llgo2_gmp_init_once(void) {
     if (__builtin_expect(atomic_load_explicit(&g_gmp_active, memory_order_acquire) != 0, 1)) {
         return;
@@ -867,6 +951,7 @@ static void llgo2_gmp_wake_all(void) {
 // --- Pure Stackless Coroutine Execution Loop (Direct on M's Native OS Stack!) ---
 static void llgo2_run_coro_chain(llgo2_m_state* my_m, llgo2_p* cur_p, llgo2_coro* g, bool stop_on_init) {
     int32_t handoff_budget = 64;
+    int32_t runnext_streak = 0;
     while (g != NULL) {
         if (__builtin_expect(atomic_load_explicit(&g_gc_stw_active, memory_order_relaxed) != 0u, 0)) {
             llgo2_gc_wait_stw_done();
@@ -1025,7 +1110,21 @@ static void llgo2_run_coro_chain(llgo2_m_state* my_m, llgo2_p* cur_p, llgo2_coro
             __builtin_expect(cur_p->id >= g_gomaxprocs, 0)) {
             return;
         }
-        llgo2_coro* next_g = p_runq_get(cur_p);
+        llgo2_coro* next_g = NULL;
+        // Enforce 1/61 global runq fairness even during long local handoff chains.
+        if (__builtin_expect((++cur_p->sched_tick % 61u) == 0u, 0)) {
+            next_g = gmp_global_pop_batch(cur_p, 1);
+            if (next_g) {
+                runnext_streak = 0;
+                int32_t rem_g = atomic_load_explicit(&g_gmp_rq_len, memory_order_relaxed);
+                if (rem_g > 0) {
+                    gmp_wakep_n(rem_g);
+                }
+            }
+        }
+        if (!next_g) {
+            next_g = p_runq_get_fair(cur_p, &runnext_streak);
+        }
         if (next_g) {
             if (cur_p->direct_handoffs < 64u) cur_p->direct_handoffs++;
             g = next_g;
@@ -1079,7 +1178,13 @@ static llgo2_coro* gmp_find_runnable(llgo2_m_state* my_m, llgo2_p* cur_p, bool* 
 
     // 2. Global overflow runq batch pop.
     g = gmp_global_pop_batch(cur_p, 16);
-    if (g) return g;
+    if (g) {
+        int32_t rem_g = atomic_load_explicit(&g_gmp_rq_len, memory_order_relaxed);
+        if (rem_g > 0 || p_has_work(cur_p)) {
+            gmp_wakep_n(rem_g > 1 ? rem_g : 1);
+        }
+        return g;
+    }
 
     // 3. Work-Stealing across active Ps only (skips idle Ps via g_active_p_mask).
     int32_t np = gmp_num_procs();
@@ -1241,6 +1346,8 @@ static void llgo2_m_schedule_loop(bool stop_on_init) {
         if (atomic_load_explicit(&g_idle_p_count, memory_order_seq_cst) > 0 &&
             (atomic_load_explicit(&g_gmp_rq_len, memory_order_acquire) > 0 ||
              gmp_any_idle_p_has_work())) {
+            atomic_store_explicit(&g_wake_pending, 0u, memory_order_release);
+            woken_from_park = true;
             llgo2_m_exit_gc_idle(my_m);
             atomic_fetch_sub_explicit(&g_m_park_waiters, 1, memory_order_acq_rel);
             continue;
@@ -1328,8 +1435,8 @@ LLGO2_RT_DEF bool llgo2_goready_nowake(llgo2_coro* g) {
     return true;
 }
 
-LLGO2_RT_DEF void llgo2_gmp_wakep_ext(void) {
-    gmp_wakep();
+LLGO2_RT_DEF void llgo2_gmp_wakep_n(int32_t count) {
+    gmp_wakep_n(count);
 }
 
 LLGO2_RT_DEF void llgo2_goready(llgo2_coro* g) {
@@ -1827,11 +1934,14 @@ LLGO2_RT_DEF void llgo2_gmp_sysmon_kick_idle(void) {
             g_ps[i].direct_handoffs = 0;
         }
         atomic_store_explicit(&g_wake_pending, 0u, memory_order_release);
-        gmp_wakep();
+        int32_t rem_g = atomic_load_explicit(&g_gmp_rq_len, memory_order_relaxed);
+        gmp_wakep_n(rem_g > 1 ? rem_g : 1);
     }
 }
 
 #else // !LLGO2_HAS_GMP
+
+LLGO2_RT_DEF void llgo2_gmp_wakep_n(int32_t count) { (void)count; }
 
 void __llgo2_run_init_susp(void) {}
 void* __llgo2_sleep_park_begin(void) { return NULL; }
