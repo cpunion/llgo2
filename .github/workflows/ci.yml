@@ -113,14 +113,21 @@ jobs:
             goarch: amd64
             suite: backend
             shard: 0
-            shards: 2
+            shards: 3
           - name: windows-amd64-backend-2
             runner: windows-latest
             goos: windows
             goarch: amd64
             suite: backend
             shard: 1
-            shards: 2
+            shards: 3
+          - name: windows-amd64-backend-3
+            runner: windows-latest
+            goos: windows
+            goarch: amd64
+            suite: backend
+            shard: 2
+            shards: 3
           - name: windows-amd64-integration-1
             runner: windows-latest
             goos: windows

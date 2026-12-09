@@ -1385,17 +1385,20 @@ func llgo2WinGetProcAddressAddr() unsafe.Pointer
 	// native LLVM ABI and register callReflect/callMethod hooks for MakeFunc/MethodValue.
 	if impPath == "reflect" {
 		intRegs, floatRegs := 8, 8
-		amd64SysV := l.Target.GOARCH == "amd64" && l.Target.GOOS != "windows"
+		isAMD64 := l.Target.GOARCH == "amd64"
+		amd64Win64 := isAMD64 && l.Target.GOOS == "windows"
 		naturalStackAlign := l.Target.GOOS == "darwin" && l.Target.GOARCH == "arm64"
-		if amd64SysV {
-			intRegs, floatRegs = 6, 8
+		if isAMD64 {
+			if amd64Win64 {
+				intRegs, floatRegs = 4, 4
+			} else {
+				intRegs, floatRegs = 6, 8
+			}
 			for i := range pf.Sources {
 				if filepath.Base(pf.Sources[i].Name) == "abi.go" {
 					pf.Sources[i].Src = strings.Replace(pf.Sources[i].Src, "func newAbiDesc(", "func origNewAbiDesc(", 1)
 				}
 			}
-		} else if l.Target.GOARCH == "amd64" {
-			intRegs, floatRegs = 4, 4
 		} else if l.Target.IsWasm() {
 			intRegs, floatRegs = 0, 0
 		}
@@ -1436,12 +1439,12 @@ func llgo2WinGetProcAddressAddr() unsafe.Pointer
 	defer llgo2CoroNoSuspendExit()
 	moveMakeFuncArgPtrs(&ctxt.makeFuncCtxt, regs)
 	callMethod(ctxt, frame, retValid, regs)`
-		if amd64SysV {
-			// On x86-64 SysV ABI, LLVM RetCC_X86_64_C returns at most 3 int regs
+		if isAMD64 {
+			// On x86-64 (SysV and Win64), LLVM returns at most 3 int regs
 			// (%rax,%rdx,%rcx) and 2 float regs (%xmm0,%xmm1). Any larger return
-			// uses a hidden sret pointer in %rdi (slot 0), shifting integer args
-			// into %rsi..%r9 (slots 1..5) and placing all results contiguously at
-			// *(%rdi) = stackArgs + retOffset.
+			// uses a hidden sret pointer in slot 0 (%rdi on SysV, %rcx on Win64),
+			// shifting remaining args and placing all results contiguously at
+			// *(slot0) = stackArgs + retOffset.
 			amd64Extra = `
 func newAbiDesc(t *funcType, rcvr *abi.Type) abiDesc {
 	abid := origNewAbiDesc(t, rcvr)
@@ -1452,7 +1455,10 @@ func newAbiDesc(t *funcType, rcvr *abi.Type) abiDesc {
 	stackPtrs := new(bitVector)
 	inRegPtrs := abi.IntArgRegBitmap{}
 	var in abiSeq
-	in.iregs = 1 // reserve %rdi (ireg 0) for LLVM hidden sret pointer
+	in.iregs = 1 // reserve slot 0 (%rdi on SysV, %rcx on Win64) for LLVM hidden sret pointer
+	if llgo2Win64Positional {
+		in.fregs = 1
+	}
 	if rcvr != nil {
 		stkStep, isPtr := in.addRcvr(rcvr)
 		if stkStep != nil {
@@ -1588,6 +1594,7 @@ func llgo2DispatchSRet(abid abiDesc, frame, sretBuf unsafe.Pointer, retValid *bo
 		if intRegs > 0 {
 			splitExtra = fmt.Sprintf(`
 const llgo2NaturalStackAlign = %v
+const llgo2Win64Positional = %v
 
 func (a *abiSeq) addInputArgSplit(t *abi.Type, stackPtrs *bitVector, inRegPtrs *abi.IntArgRegBitmap, spill *uintptr) {
 	pStart := len(a.steps)
@@ -1597,7 +1604,7 @@ func (a *abiSeq) addInputArgSplit(t *abi.Type, stackPtrs *bitVector, inRegPtrs *
 		return
 	}
 	aOld := *a
-	if a.regAssign(t, 0) {
+	if !llgo2Win64Positional && a.regAssign(t, 0) {
 		*spill = align(*spill, uintptr(t.Align()))
 		*spill += t.Size()
 		for _, st := range a.steps[pStart:] {
@@ -1653,6 +1660,9 @@ func (a *abiSeq) regAssignSplit(t *abi.Type, offset uintptr, stackPtrs *bitVecto
 
 func (a *abiSeq) assignIntNSplit(offset, size uintptr, n int, ptrMap uint8, stackPtrs *bitVector, inRegPtrs *abi.IntArgRegBitmap, spill *uintptr) {
 	for i := 0; i < n; i++ {
+		if llgo2Win64Positional && a.fregs > a.iregs {
+			a.iregs = a.fregs
+		}
 		off := offset + uintptr(i)*size
 		isPtr := ptrMap&(uint8(1)<<i) != 0
 		if a.iregs < intArgRegs {
@@ -1668,6 +1678,9 @@ func (a *abiSeq) assignIntNSplit(offset, size uintptr, n int, ptrMap uint8, stac
 				ireg:   a.iregs,
 			})
 			a.iregs++
+			if llgo2Win64Positional {
+				a.fregs = a.iregs
+			}
 			*spill = align(*spill, size)
 			*spill += size
 			continue
@@ -1695,6 +1708,9 @@ func (a *abiSeq) assignIntNSplit(offset, size uintptr, n int, ptrMap uint8, stac
 
 func (a *abiSeq) assignFloatNSplit(offset, size uintptr, n int, spill *uintptr) {
 	for i := 0; i < n; i++ {
+		if llgo2Win64Positional && a.iregs > a.fregs {
+			a.fregs = a.iregs
+		}
 		off := offset + uintptr(i)*size
 		if a.fregs < floatArgRegs && floatRegSize >= size {
 			a.steps = append(a.steps, abiStep{
@@ -1704,6 +1720,9 @@ func (a *abiSeq) assignFloatNSplit(offset, size uintptr, n int, spill *uintptr) 
 				freg:   a.fregs,
 			})
 			a.fregs++
+			if llgo2Win64Positional {
+				a.iregs = a.fregs
+			}
 			*spill = align(*spill, size)
 			*spill += size
 			continue
@@ -1869,10 +1888,10 @@ func llgo2ReflectCall(t *funcType, abid abiDesc, frametype *abi.Type, fn, stackA
 		off += ot.Size()
 	}
 }
-`, naturalStackAlign)
+`, naturalStackAlign, amd64Win64)
 		}
 		extraImport := ""
-		if amd64SysV || intRegs > 0 {
+		if isAMD64 || intRegs > 0 {
 			extraImport = "\n\t\"internal/goarch\""
 		}
 		initSrc := fmt.Sprintf(`package reflect

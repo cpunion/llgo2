@@ -1419,6 +1419,9 @@ LLGO2_RT_EXT void panic_throw_runtime_error(const char* msg);
 LLGO2_RT_EXT void llgo2_format_go_float(double v, char* out, size_t out_sz, bool force_sign);
 LLGO2_RT_EXT void coro_wake(llgo2_coro* c);
 LLGO2_RT_EXT int64_t llgo2_walk_fp_pairs(uintptr_t fp, uintptr_t stack_lo, uintptr_t stack_hi, uintptr_t* pcs, uintptr_t* fps, int64_t cap);
+#if defined(_WIN32) && defined(__x86_64__)
+LLGO2_RT_EXT int64_t llgo2_win64_walk_frames(uintptr_t* pcs, uintptr_t* fps, int64_t cap);
+#endif
 
 // --- Shared Inline Queue / Synctest / Select Helpers ---
 

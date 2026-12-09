@@ -4,6 +4,7 @@
 
 #if defined(_WIN32)
 #include <fcntl.h>
+#include <math.h>
 #if defined(__MINGW32__)
 // LLVM emits `_fltused` and `__chkstk` on x86_64-pc-windows-msvc objects;
 // MinGW UCRT does not export those MSVC CRT symbols, so provide them here
@@ -35,6 +36,30 @@ __asm__(
 );
 #endif
 #endif
+// Windows UCRT does not export C23 roundevenf/roundeven (referenced by LLVM
+// lowering of simd/archsimd Float32x*.Round / Float64x*.Round).
+__attribute__((weak)) float roundevenf(float x) {
+    if (!isfinite(x)) return x;
+    float ax = fabsf(x);
+    if (ax >= 8388608.0f) return x;
+    float t = truncf(ax);
+    float d = ax - t;
+    if (d > 0.5f || (d == 0.5f && fmodf(t, 2.0f) != 0.0f)) {
+        t += 1.0f;
+    }
+    return copysignf(t, x);
+}
+__attribute__((weak)) double roundeven(double x) {
+    if (!isfinite(x)) return x;
+    double ax = fabs(x);
+    if (ax >= 4503599627370496.0) return x;
+    double t = trunc(ax);
+    double d = ax - t;
+    if (d > 0.5 || (d == 0.5 && fmod(t, 2.0) != 0.0)) {
+        t += 1.0;
+    }
+    return copysign(t, x);
+}
 #endif
 
 // Cooperative preemption flag polled at loop headers / strip-mined chunk boundaries.

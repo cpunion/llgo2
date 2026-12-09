@@ -173,7 +173,13 @@ static inline void sjlj_free_snap(llgo2_panic_frame* f) {
 }
 
 static __attribute__((always_inline)) inline void* sjlj_caller_fp(void) {
-#if LLGO2_HAS_WINDOWS && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
+#if LLGO2_HAS_WINDOWS && defined(__x86_64__)
+    uintptr_t pcs[2];
+    uintptr_t fps[2];
+    if (llgo2_win64_walk_frames(pcs, fps, 2) >= 2) {
+        return (void*)fps[1];
+    }
+#elif LLGO2_HAS_WINDOWS && (defined(__aarch64__) || defined(__arm64__))
     void* fp = __builtin_frame_address(0);
     if (fp && (((uintptr_t)fp & 7u) == 0)) {
         return ((void**)fp)[0];
@@ -476,7 +482,13 @@ __attribute__((noinline))
 void __llgo2_defer_drain(void* raw_frame) {
     llgo2_panic_frame* f = (llgo2_panic_frame*)raw_frame;
     if (!f) return;
-#if LLGO2_HAS_WINDOWS
+#if LLGO2_HAS_WINDOWS && defined(__x86_64__)
+    {
+        uintptr_t pcs[1];
+        uintptr_t fps[1];
+        f->drain_fp = (llgo2_win64_walk_frames(pcs, fps, 1) >= 1) ? (void*)fps[0] : NULL;
+    }
+#elif LLGO2_HAS_WINDOWS
     f->drain_fp = __builtin_frame_address(0);
 #endif
     while (f->defers_len > 0) {
@@ -634,10 +646,51 @@ void __llgo2_sjlj_set_inline_defer(void* raw_frame, int64_t v) {
     if (f) f->in_inline_defer = (uint8_t)(v != 0);
 }
 
+#if LLGO2_HAS_WINDOWS && defined(__x86_64__)
+static bool sjlj_win64_is_direct_defer(const uintptr_t* pcs, const uintptr_t* fps, int64_t n,
+                                       int64_t start_idx, uintptr_t self_pc,
+                                       void* defer_fp, void* drain_fp) {
+    for (int64_t i = start_idx, depth = 0; i < n && depth < 256; i++, depth++) {
+        uintptr_t pfp = fps[i];
+        if ((drain_fp != NULL && pfp == (uintptr_t)drain_fp) ||
+            (defer_fp != NULL && pfp == (uintptr_t)defer_fp)) {
+            return true;
+        }
+        void* ret_pc = (void*)pcs[i];
+        bool transparent = llgo2_is_transparent_wrapper_pc(ret_pc);
+        if (!transparent && depth <= 1 && llgo2_is_coro_sync_trampoline((void*)self_pc, ret_pc)) {
+            transparent = true;
+        }
+        if (!transparent) break;
+    }
+    return false;
+}
+#endif
+
+__attribute__((noinline))
 void __llgo2_recover(llgo2_iface* out, void* caller_fp) {
     out->vtable = NULL;
     out->data = NULL;
-#if LLGO2_HAS_WINDOWS && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
+#if LLGO2_HAS_WINDOWS && defined(__x86_64__)
+    (void)caller_fp;
+    llgo2_panic_frame* f = sjlj_panic_top_get();
+    while (f && (!f->panicking || f->recovered)) {
+        f = f->prev;
+    }
+    if (f && f->panicking && !f->recovered && !f->is_goexit && !f->in_inline_defer) {
+        void* dfp = f->defer_fp;
+        void* drfp = f->drain_fp;
+        if (dfp != NULL || drfp != NULL) {
+            uintptr_t pcs[64];
+            uintptr_t fps[64];
+            int64_t n = llgo2_win64_walk_frames(pcs, fps, 64);
+            // pcs[0] = __llgo2_recover, pcs[1] = caller D, pcs[2]/fps[2] = D's caller.
+            if (n < 3 || !sjlj_win64_is_direct_defer(pcs, fps, n, 2, pcs[1], dfp, drfp)) return;
+        }
+        f->recovered = 1;
+        *out = f->val;
+    }
+#elif LLGO2_HAS_WINDOWS && (defined(__aarch64__) || defined(__arm64__))
     llgo2_panic_frame* f = sjlj_panic_top_get();
     while (f && (!f->panicking || f->recovered)) {
         f = f->prev;
@@ -664,8 +717,42 @@ void __llgo2_recover(llgo2_iface* out, void* caller_fp) {
 #endif
 }
 
+__attribute__((noinline))
 void __llgo2_recover_deferred(llgo2_iface* out, void* defer_rec_fp) {
-#if LLGO2_HAS_WINDOWS && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
+#if LLGO2_HAS_WINDOWS && defined(__x86_64__)
+    (void)defer_rec_fp;
+    out->vtable = NULL;
+    out->data = NULL;
+    llgo2_panic_frame* f = sjlj_panic_top_get();
+    while (f && (!f->panicking || f->recovered)) {
+        f = f->prev;
+    }
+    if (f && f->panicking && !f->recovered && !f->is_goexit && !f->in_inline_defer) {
+        void* dfp = f->defer_fp;
+        void* drfp = f->drain_fp;
+        if (dfp != NULL || drfp != NULL) {
+            uintptr_t pcs[64];
+            uintptr_t fps[64];
+            int64_t n = llgo2_win64_walk_frames(pcs, fps, 64);
+            // pcs[0] = __llgo2_recover_deferred, pcs[1] = defer_rec$N,
+            // pcs[2] = drain_F (if drained) or enclosing F (if inline).
+            int64_t f_idx = 2;
+            if (f_idx < n) {
+                for (llgo2_panic_frame* c = sjlj_panic_top_get(); c != NULL; c = c->prev) {
+                    if (c->drain_fp != NULL && (uintptr_t)c->drain_fp == fps[f_idx]) {
+                        f_idx = 3;
+                        break;
+                    }
+                }
+            }
+            if (f_idx + 1 >= n || !sjlj_win64_is_direct_defer(pcs, fps, n, f_idx + 1, pcs[f_idx], dfp, drfp)) {
+                return;
+            }
+        }
+        f->recovered = 1;
+        *out = f->val;
+    }
+#elif LLGO2_HAS_WINDOWS && (defined(__aarch64__) || defined(__arm64__))
     out->vtable = NULL;
     out->data = NULL;
     if (!defer_rec_fp || (((uintptr_t)defer_rec_fp & 7u) != 0)) return;

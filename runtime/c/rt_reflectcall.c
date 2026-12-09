@@ -284,6 +284,137 @@ __asm__(
     LLGO2_ELF_FUNC_SIZE("reflect.methodValueCall")
 );
 
+#elif defined(__x86_64__) && defined(_WIN32)
+
+extern void __llgo2_reflectcall_amd64(
+    void*    fv,
+    void*    code,
+    void*    regs,
+    void*    stack_args,
+    uint32_t stack_arg_bytes,
+    void*    stack_ret_ptr);
+
+__asm__(
+    ".text\n"
+    ".p2align 4\n"
+    ".globl __llgo2_reflectcall_amd64\n"
+    ".seh_proc __llgo2_reflectcall_amd64\n"
+    "__llgo2_reflectcall_amd64:\n"
+    "  pushq %rbp\n"
+    "  .seh_pushreg %rbp\n"
+    "  movq %rsp, %rbp\n"
+    "  .seh_setframe %rbp, 0\n"
+    "  pushq %rbx\n"
+    "  .seh_pushreg %rbx\n"
+    "  pushq %rdi\n"
+    "  .seh_pushreg %rdi\n"
+    "  pushq %rsi\n"
+    "  .seh_pushreg %rsi\n"
+    "  pushq %r12\n"
+    "  .seh_pushreg %r12\n"
+    "  pushq %r13\n"
+    "  .seh_pushreg %r13\n"
+    "  pushq %r14\n"
+    "  .seh_pushreg %r14\n"
+    "  .seh_endprologue\n"
+    "  movq %rcx, %r13\n"         // swiftself = fv
+    "  movq %rdx, %r12\n"         // code = *(void**)fv
+    "  movq %r8, %rbx\n"          // regs = &regArgs
+    "  movq %r9, %rsi\n"          // stack_args
+    "  movl 48(%rbp), %edi\n"     // stack_arg_bytes
+    "  movq 56(%rbp), %r14\n"     // stack_ret_ptr (hidden sret if non-NULL)
+    "  movl %edi, %eax\n"
+    "  addq $47, %rax\n"          // 32B Win64 shadow space + 15 for 16B alignment
+    "  andq $-16, %rax\n"
+    "  subq %rax, %rsp\n"
+    "  testq %rdi, %rdi\n"
+    "  jz 2f\n"
+    "  xorq %r10, %r10\n"
+    "1:\n"
+    "  cmpq %rdi, %r10\n"
+    "  jae 2f\n"
+    "  movb (%rsi,%r10,1), %r11b\n"
+    "  movb %r11b, 32(%rsp,%r10,1)\n"
+    "  incq %r10\n"
+    "  jmp 1b\n"
+    "2:\n"
+    "  movq 0(%rbx), %rcx\n"
+    "  testq %r14, %r14\n"
+    "  cmovnzq %r14, %rcx\n"      // hidden sret in %rcx when stack_ret_ptr != NULL
+    "  movq 8(%rbx), %rdx\n"
+    "  movq 16(%rbx), %r8\n"
+    "  movq 24(%rbx), %r9\n"
+    "  movsd 72(%rbx), %xmm0\n"
+    "  movsd 80(%rbx), %xmm1\n"
+    "  movsd 88(%rbx), %xmm2\n"
+    "  movsd 96(%rbx), %xmm3\n"
+    "  callq *%r12\n"
+    "  movq %rax, 0(%rbx)\n"
+    "  movq %rdx, 8(%rbx)\n"
+    "  movq %rcx, 16(%rbx)\n"
+    "  movsd %xmm0, 72(%rbx)\n"
+    "  movsd %xmm1, 80(%rbx)\n"
+    "  leaq -48(%rbp), %rsp\n"
+    "  popq %r14\n"
+    "  popq %r13\n"
+    "  popq %r12\n"
+    "  popq %rsi\n"
+    "  popq %rdi\n"
+    "  popq %rbx\n"
+    "  popq %rbp\n"
+    "  retq\n"
+    "  .seh_endproc\n"
+);
+
+#define LLGO2_WIN64_MAKEFUNC_BODY(sym, is_method_imm) \
+    ".seh_proc " sym "\n" \
+    sym ":\n" \
+    "  pushq %rbp\n" \
+    "  .seh_pushreg %rbp\n" \
+    "  movq %rsp, %rbp\n" \
+    "  .seh_setframe %rbp, 0\n" \
+    "  subq $352, %rsp\n" \
+    "  .seh_stackalloc 352\n" \
+    "  .seh_endprologue\n" \
+    "  movq %rcx, 48(%rsp)\n" \
+    "  movq %rdx, 56(%rsp)\n" \
+    "  movq %r8,  64(%rsp)\n" \
+    "  movq %r9,  72(%rsp)\n" \
+    "  movq $0,   80(%rsp)\n" \
+    "  movq $0,   88(%rsp)\n" \
+    "  movq $0,   96(%rsp)\n" \
+    "  movq $0,  104(%rsp)\n" \
+    "  movq $0,  112(%rsp)\n" \
+    "  movsd %xmm0, 120(%rsp)\n" \
+    "  movsd %xmm1, 128(%rsp)\n" \
+    "  movsd %xmm2, 136(%rsp)\n" \
+    "  movsd %xmm3, 144(%rsp)\n" \
+    "  movq %r13, %rcx\n" \
+    "  leaq 48(%rbp), %rdx\n" \
+    "  xorq %r8, %r8\n" \
+    "  leaq 48(%rsp), %r9\n" \
+    "  movl $" is_method_imm ", 32(%rsp)\n" \
+    "  callq __llgo2_dispatch_makefunc\n" \
+    "  movq 48(%rsp), %rax\n" \
+    "  movq 56(%rsp), %rdx\n" \
+    "  movq 64(%rsp), %rcx\n" \
+    "  movsd 120(%rsp), %xmm0\n" \
+    "  movsd 128(%rsp), %xmm1\n" \
+    "  movq %rbp, %rsp\n" \
+    "  popq %rbp\n" \
+    "  retq\n" \
+    "  .seh_endproc\n"
+
+__asm__(
+    ".text\n"
+    ".p2align 4\n"
+    ".globl reflect.makeFuncStub\n"
+    LLGO2_WIN64_MAKEFUNC_BODY("reflect.makeFuncStub", "0")
+    ".p2align 4\n"
+    ".globl reflect.methodValueCall\n"
+    LLGO2_WIN64_MAKEFUNC_BODY("reflect.methodValueCall", "1")
+);
+
 #elif defined(__x86_64__)
 
 extern void __llgo2_reflectcall_amd64(
