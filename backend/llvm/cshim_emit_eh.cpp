@@ -1,6 +1,7 @@
 #include "cshim_internal.h"
 
 #include "llvm/IR/DebugInfoMetadata.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
 
 namespace llgo2 {
@@ -45,11 +46,13 @@ void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vecto
             }
             if (eh_unwind_blk != kNoValue) break;
         }
-        if (use_dwarf_eh && eh_unwind_blk != kNoValue && eh_unwind_blk < n_blks) {
+        if (eh_unwind_blk != kNoValue && eh_unwind_blk < n_blks) {
             if (eh_body_blk != kNoValue && eh_body_blk < n_blks) {
                 fctx.eh_body_bb = entryBBs[eh_body_blk];
             }
             fctx.eh_unwind_bb = entryBBs[eh_unwind_blk];
+        }
+        if (use_dwarf_eh && eh_unwind_blk != kNoValue && eh_unwind_blk < n_blks) {
             llfn->setPersonalityFn(ul.getOrDeclareRuntime("__llgo2_eh_personality"));
             llfn->addFnAttr("frame-pointer", "all");
             llvm::IRBuilder<> eb(entryBBs[0]);
@@ -477,6 +480,122 @@ void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_b
             }
             CI->eraseFromParent();
         }
+    }
+}
+
+void finalize_sjlj_volatile_allocas(llvm::Function* llfn,
+                                    llvm::AllocaInst* panic_frame_alloca,
+                                    llvm::BasicBlock* eh_unwind_bb) {
+    if (!llfn || llfn->empty() || !panic_frame_alloca) return;
+
+    // Collect basic blocks reachable from eh_unwind_bb (the longjmp landing path).
+    // Under C11 7.13.2.1p3 / LLVM returns_twice semantics, any non-volatile alloca
+    // modified after setjmp (in defer.body) and read in defer.unwind (or reached
+    // indirectly through an escaped stack address, e.g. stack-promoted slice backing
+    // arrays or by-ref captured defer locals) would otherwise be constant-folded by
+    // Mem2Reg/SROA/GVN along the direct entry->defer.unwind CFG edge!
+    std::unordered_set<llvm::BasicBlock*> unwindReach;
+    if (eh_unwind_bb) {
+        std::vector<llvm::BasicBlock*> work;
+        unwindReach.insert(eh_unwind_bb);
+        work.push_back(eh_unwind_bb);
+        while (!work.empty()) {
+            llvm::BasicBlock* cur = work.back();
+            work.pop_back();
+            if (auto* term = cur->getTerminator()) {
+                for (unsigned si = 0; si < term->getNumSuccessors(); si++) {
+                    llvm::BasicBlock* succ = term->getSuccessor(si);
+                    if (succ && unwindReach.insert(succ).second) {
+                        work.push_back(succ);
+                    }
+                }
+            }
+        }
+    }
+
+    llvm::BasicBlock& entryBB = llfn->getEntryBlock();
+    std::vector<llvm::AllocaInst*> volatileAllocas;
+    for (auto& I : entryBB) {
+        auto* AI = llvm::dyn_cast<llvm::AllocaInst>(&I);
+        if (!AI || AI == panic_frame_alloca || AI->getMetadata("llgo2.no_gc_root")) continue;
+
+        bool usedInUnwind = false;
+        bool addrEscapes = false;
+        std::vector<llvm::Value*> work{AI};
+        std::unordered_set<llvm::Value*> seen{AI};
+        while (!work.empty() && (!usedInUnwind || !addrEscapes)) {
+            llvm::Value* V = work.back();
+            work.pop_back();
+            for (llvm::Use& U : V->uses()) {
+                auto* Inst = llvm::dyn_cast<llvm::Instruction>(U.getUser());
+                if (!Inst) {
+                    addrEscapes = true;
+                    continue;
+                }
+                if (eh_unwind_bb && unwindReach.count(Inst->getParent())) {
+                    usedInUnwind = true;
+                }
+                if (llvm::isa<llvm::GetElementPtrInst>(Inst) ||
+                    llvm::isa<llvm::BitCastInst>(Inst) ||
+                    llvm::isa<llvm::AddrSpaceCastInst>(Inst)) {
+                    if (seen.insert(Inst).second) work.push_back(Inst);
+                } else if (auto* SI = llvm::dyn_cast<llvm::StoreInst>(Inst)) {
+                    if (U.getOperandNo() == 0) addrEscapes = true;
+                } else if (llvm::isa<llvm::LoadInst>(Inst)) {
+                    // Direct load through alloca/GEP; handled by usedInUnwind check.
+                } else if (auto* MI = llvm::dyn_cast<llvm::MemIntrinsic>(Inst)) {
+                    (void)MI;
+                } else if (auto* II = llvm::dyn_cast<llvm::IntrinsicInst>(Inst)) {
+                    auto id = II->getIntrinsicID();
+                    if (id != llvm::Intrinsic::lifetime_start &&
+                        id != llvm::Intrinsic::lifetime_end &&
+                        id != llvm::Intrinsic::dbg_declare &&
+                        id != llvm::Intrinsic::dbg_value) {
+                        addrEscapes = true;
+                    }
+                } else {
+                    // Call argument, PHI, Select, PtrToInt, ICmp, etc.
+                    addrEscapes = true;
+                }
+            }
+        }
+        if (usedInUnwind || addrEscapes || !eh_unwind_bb) {
+            volatileAllocas.push_back(AI);
+        }
+    }
+
+    llvm::ConstantInt* trueVal = llvm::ConstantInt::getTrue(llfn->getContext());
+    std::vector<llvm::Instruction*> toErase;
+    for (llvm::AllocaInst* AI : volatileAllocas) {
+        std::vector<llvm::Value*> work{AI};
+        std::unordered_set<llvm::Value*> seen{AI};
+        while (!work.empty()) {
+            llvm::Value* V = work.back();
+            work.pop_back();
+            for (llvm::Use& U : V->uses()) {
+                auto* Inst = llvm::dyn_cast<llvm::Instruction>(U.getUser());
+                if (!Inst) continue;
+                if (llvm::isa<llvm::GetElementPtrInst>(Inst) ||
+                    llvm::isa<llvm::BitCastInst>(Inst) ||
+                    llvm::isa<llvm::AddrSpaceCastInst>(Inst)) {
+                    if (seen.insert(Inst).second) work.push_back(Inst);
+                } else if (auto* LI = llvm::dyn_cast<llvm::LoadInst>(Inst)) {
+                    LI->setVolatile(true);
+                } else if (auto* SI = llvm::dyn_cast<llvm::StoreInst>(Inst)) {
+                    if (U.getOperandNo() == 1) SI->setVolatile(true);
+                } else if (auto* MI = llvm::dyn_cast<llvm::MemIntrinsic>(Inst)) {
+                    MI->setVolatile(trueVal);
+                } else if (auto* II = llvm::dyn_cast<llvm::IntrinsicInst>(Inst)) {
+                    auto id = II->getIntrinsicID();
+                    if (id == llvm::Intrinsic::lifetime_start || id == llvm::Intrinsic::lifetime_end) {
+                        toErase.push_back(II);
+                    }
+                }
+            }
+        }
+    }
+    for (llvm::Instruction* I : toErase) {
+        I->eraseFromParent();
     }
 }
 

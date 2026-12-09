@@ -1786,6 +1786,15 @@ func TestFileDeadlines(t *testing.T) {
 	defer r.Close()
 	defer w.Close()
 
+	if runtime.GOOS == "windows" {
+		// Standard Win32 anonymous pipes created by os.Pipe are synchronous and
+		// do not support I/O deadlines (matching upstream Go's os/timeout_test.go).
+		if err := r.SetReadDeadline(time.Now().Add(-time.Second)); !errors.Is(err, os.ErrNoDeadline) {
+			t.Fatalf("SetReadDeadline on Windows pipe = %v, want os.ErrNoDeadline", err)
+		}
+		return
+	}
+
 	if err := r.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
 		t.Fatalf("SetReadDeadline: %v", err)
 	}

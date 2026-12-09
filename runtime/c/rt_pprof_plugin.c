@@ -72,9 +72,9 @@ void* __llgo2_dlsym(void* h, const char* name, int64_t name_len, char* errbuf, i
 #endif
 }
 
-// --- Async-signal-safe SIGPROF (ITIMER_PROF) CPU profiler ---
+// --- Async-signal-safe SIGPROF (ITIMER_PROF) / Windows sampler CPU profiler ---
 
-#if LLGO2_HAS_PTHREAD && (defined(__APPLE__) || defined(__linux__))
+#if (LLGO2_HAS_PTHREAD && (defined(__APPLE__) || defined(__linux__))) || LLGO2_HAS_WINDOWS
 #define LLGO2_PPROF_RING_CAP 4096
 #define LLGO2_PPROF_MAX_FRAMES 8
 
@@ -91,7 +91,9 @@ static _Atomic int32_t g_pprof_hdr_pending = 0;
 static _Atomic int32_t g_pprof_eof_pending = 0;
 static _Atomic int64_t g_pprof_hz = 100;
 static LLGO2_TLS void* tls_pprof_label = NULL;
+#endif
 
+#if LLGO2_HAS_PTHREAD && (defined(__APPLE__) || defined(__linux__))
 static void llgo2_sigprof_handler(int sig, siginfo_t* info, void* uctx) {
     (void)sig;
     (void)info;
@@ -152,6 +154,75 @@ static void llgo2_sigprof_handler(int sig, siginfo_t* info, void* uctx) {
     s->depth = d;
     atomic_store_explicit(&g_pprof_tail, tail + 1, memory_order_release);
 }
+#elif LLGO2_HAS_WINDOWS
+static HANDLE g_win_pprof_thread = NULL;
+
+static DWORD WINAPI llgo2_win_pprof_sampler(LPVOID arg) {
+    (void)arg;
+    HANDLE proc = GetCurrentProcess();
+    while (atomic_load_explicit(&g_pprof_active, memory_order_acquire)) {
+        int64_t hz = atomic_load_explicit(&g_pprof_hz, memory_order_relaxed);
+        DWORD sleep_ms = (hz > 0) ? (DWORD)(1000 / hz) : 10u;
+        if (sleep_ms < 1u) sleep_ms = 1u;
+        Sleep(sleep_ms);
+        if (!atomic_load_explicit(&g_pprof_active, memory_order_acquire)) break;
+
+        HANDLE targets[64];
+        int ntargets = 0;
+        llgo2_m_states_lock();
+        int32_t m_hi = atomic_load_explicit(&g_m_states_hi, memory_order_acquire);
+        for (int32_t i = 0; i < m_hi && ntargets < 64; i++) {
+            llgo2_m_state* m = llgo2_m_state_at(i);
+            if (!m || !atomic_load_explicit(&m->in_use, memory_order_acquire)) continue;
+            if (!m->win_thread) continue;
+            if (atomic_load_explicit(&m->gc_idle, memory_order_relaxed) != 0u) continue;
+            if (atomic_load_explicit(&m->wait_reason, memory_order_relaxed) != LLGO2_WAIT_RUNNING) continue;
+            HANDLE dup = NULL;
+            if (DuplicateHandle(proc, m->win_thread, proc, &dup,
+                                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, 0) && dup) {
+                targets[ntargets++] = dup;
+            }
+        }
+        llgo2_m_states_unlock();
+
+        for (int i = 0; i < ntargets; i++) {
+            HANDLE h = targets[i];
+            uintptr_t pc = 0, lr = 0;
+            BOOL ok = FALSE;
+            if (SuspendThread(h) != (DWORD)-1) {
+                CONTEXT ctx;
+                memset(&ctx, 0, sizeof(ctx));
+                ctx.ContextFlags = CONTEXT_CONTROL;
+                ok = GetThreadContext(h, &ctx);
+                ResumeThread(h);
+                if (ok) {
+#if defined(_M_ARM64) || defined(__aarch64__) || defined(__arm64__)
+                    pc = (uintptr_t)ctx.Pc;
+                    lr = (uintptr_t)ctx.Lr;
+#elif defined(_M_X64) || defined(__x86_64__)
+                    pc = (uintptr_t)ctx.Rip;
+#endif
+                }
+            }
+            CloseHandle(h);
+            if (ok && pc != 0 && g_pprof_ring) {
+                uint32_t tail = atomic_load_explicit(&g_pprof_tail, memory_order_relaxed);
+                uint32_t head = atomic_load_explicit(&g_pprof_head, memory_order_acquire);
+                if ((tail - head) < LLGO2_PPROF_RING_CAP - 1) {
+                    llgo2_pprof_sample* s = &g_pprof_ring[tail & (LLGO2_PPROF_RING_CAP - 1)];
+                    uint32_t d = 0;
+                    s->pcs[d++] = pc + 1;
+                    if (lr != 0 && d < LLGO2_PPROF_MAX_FRAMES) {
+                        s->pcs[d++] = lr;
+                    }
+                    s->depth = d;
+                    atomic_store_explicit(&g_pprof_tail, tail + 1, memory_order_release);
+                }
+            }
+        }
+    }
+    return 0;
+}
 #endif
 
 void __llgo2_pprof_set_cpu_rate(int64_t hz) {
@@ -193,6 +264,35 @@ void __llgo2_pprof_set_cpu_rate(int64_t hz) {
         sigaction(SIGPROF, &sa, NULL);
         atomic_store_explicit(&g_pprof_eof_pending, 1, memory_order_release);
     }
+#elif LLGO2_HAS_WINDOWS
+    if (hz > 0) {
+        if (hz > 1000) hz = 1000;
+        if (g_win_pprof_thread != NULL) {
+            atomic_store_explicit(&g_pprof_active, 0, memory_order_release);
+            WaitForSingleObject(g_win_pprof_thread, 5000);
+            CloseHandle(g_win_pprof_thread);
+            g_win_pprof_thread = NULL;
+        }
+        if (!g_pprof_ring) {
+            g_pprof_ring = (llgo2_pprof_sample*)calloc(LLGO2_PPROF_RING_CAP, sizeof(llgo2_pprof_sample));
+            if (!g_pprof_ring) return;
+        }
+        atomic_store_explicit(&g_pprof_head, 0, memory_order_release);
+        atomic_store_explicit(&g_pprof_tail, 0, memory_order_release);
+        atomic_store_explicit(&g_pprof_hz, hz, memory_order_release);
+        atomic_store_explicit(&g_pprof_hdr_pending, 1, memory_order_release);
+        atomic_store_explicit(&g_pprof_eof_pending, 0, memory_order_release);
+        atomic_store_explicit(&g_pprof_active, 1, memory_order_release);
+        g_win_pprof_thread = CreateThread(NULL, 0, llgo2_win_pprof_sampler, NULL, 0, NULL);
+    } else {
+        atomic_store_explicit(&g_pprof_active, 0, memory_order_release);
+        if (g_win_pprof_thread != NULL) {
+            WaitForSingleObject(g_win_pprof_thread, 5000);
+            CloseHandle(g_win_pprof_thread);
+            g_win_pprof_thread = NULL;
+        }
+        atomic_store_explicit(&g_pprof_eof_pending, 1, memory_order_release);
+    }
 #else
     (void)hz;
 #endif
@@ -201,7 +301,7 @@ void __llgo2_pprof_set_cpu_rate(int64_t hz) {
 int64_t __llgo2_pprof_read_cpu(uint64_t* out_data, int64_t cap, int64_t* out_nrecs, int32_t* out_eof) {
     if (out_nrecs) *out_nrecs = 0;
     if (out_eof) *out_eof = 1;
-#if LLGO2_HAS_PTHREAD && (defined(__APPLE__) || defined(__linux__))
+#if (LLGO2_HAS_PTHREAD && (defined(__APPLE__) || defined(__linux__))) || LLGO2_HAS_WINDOWS
     int64_t pos = 0;
     int64_t nrecs = 0;
     if (atomic_exchange_explicit(&g_pprof_hdr_pending, 0, memory_order_acq_rel) != 0) {
@@ -247,7 +347,7 @@ int64_t __llgo2_pprof_read_cpu(uint64_t* out_data, int64_t cap, int64_t* out_nre
 }
 
 void __llgo2_pprof_set_label(void* p) {
-#if LLGO2_HAS_PTHREAD && (defined(__APPLE__) || defined(__linux__))
+#if (LLGO2_HAS_PTHREAD && (defined(__APPLE__) || defined(__linux__))) || LLGO2_HAS_WINDOWS
     tls_pprof_label = p;
     if (tls_cur_coro) {
         tls_cur_coro->prof_label = p;
@@ -258,7 +358,7 @@ void __llgo2_pprof_set_label(void* p) {
 }
 
 void* __llgo2_pprof_get_label(void) {
-#if LLGO2_HAS_PTHREAD && (defined(__APPLE__) || defined(__linux__))
+#if (LLGO2_HAS_PTHREAD && (defined(__APPLE__) || defined(__linux__))) || LLGO2_HAS_WINDOWS
     return tls_pprof_label;
 #else
     return NULL;

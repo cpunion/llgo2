@@ -145,8 +145,19 @@ static void sjlj_capture_panic_snap(llgo2_panic_frame* f) {
         }
     }
     int64_t skip = 0;
-    while (skip < n && skip < 16 && llgo2_is_panic_helper_pc(pcs[skip])) {
-        skip++;
+    if (__llgo2_sigpanic_trampoline_pc != 0) {
+        uintptr_t tramp = __llgo2_sigpanic_trampoline_pc;
+        for (int64_t i = 0; i < n && i < 12; i++) {
+            if (pcs[i] >= tramp && pcs[i] < tramp + 128u) {
+                skip = i + 1;
+                break;
+            }
+        }
+    }
+    if (skip == 0) {
+        while (skip < n && skip < 16 && llgo2_is_panic_helper_pc(pcs[skip])) {
+            skip++;
+        }
     }
     int64_t keep = n - skip;
     if (keep > 0) {

@@ -374,8 +374,12 @@ func Process(req Request) (*Result, error) {
 		targetFP = req.Target.Fingerprint()
 	}
 	cFlags := append([]string{"-O2", "-I" + objDir, "-I" + req.PkgDir}, cflags...)
-	if req.Target == nil || (!req.Target.IsWasm() && !req.Target.Embedded && req.Target.GOOS != "windows") {
-		cFlags = append(cFlags, "-funwind-tables", "-fexceptions", "-fno-omit-frame-pointer", "-mno-omit-leaf-frame-pointer")
+	if req.Target == nil || (!req.Target.IsWasm() && !req.Target.Embedded) {
+		if req.Target != nil && req.Target.GOOS == "windows" {
+			cFlags = append(cFlags, "-fno-omit-frame-pointer", "-mno-omit-leaf-frame-pointer")
+		} else {
+			cFlags = append(cFlags, "-funwind-tables", "-fexceptions", "-fno-omit-frame-pointer", "-mno-omit-leaf-frame-pointer")
+		}
 	}
 	if req.EnableLTO {
 		cFlags = append([]string{"-flto=thin"}, cFlags...)

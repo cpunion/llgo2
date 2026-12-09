@@ -733,6 +733,9 @@ void emit_coro_sjlj_entry(FuncEmitCtx& fctx, const std::vector<llvm::BasicBlock*
 void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_bb,
                                llvm::BasicBlock* eh_body_bb = nullptr,
                                llvm::BasicBlock* eh_unwind_bb = nullptr);
+void finalize_sjlj_volatile_allocas(llvm::Function* llfn,
+                                    llvm::AllocaInst* panic_frame_alloca,
+                                    llvm::BasicBlock* eh_unwind_bb = nullptr);
 
 // Hybrid Yuasa+Dijkstra write-barrier helpers (native GoGC targets only; no-op on Wasm/Embedded).
 void emit_wb_ptr_before(FuncEmitCtx& fctx, llvm::Value* slotPtr, llvm::Value* newVal);

@@ -20,14 +20,18 @@ func TestExtractAndEmitWindowsPEObjPCLN(t *testing.T) {
 	src := strings.Join([]string{
 		`int demo_foo(void) __asm__("demo.Foo");`,
 		`int demo_bar(int v) __asm__("demo.Bar");`,
+		`static int demo_spec(int v) __asm__("demo.Bar.specialized.1");`,
 		`#line 42 "C:\\work\\pkg\\demo\\foo.go"`,
 		`int demo_foo(void) {`,
 		`    int x = 1;`,
 		`    return x + 2;`,
 		`}`,
 		`#line 108 "C:\\work\\pkg\\demo\\bar.go"`,
+		`static __attribute__((noinline)) int demo_spec(int v) {`,
+		`    return v + 7;`,
+		`}`,
 		`int demo_bar(int v) {`,
-		`    return v * 3;`,
+		`    return demo_spec(v) * 3;`,
 		`}`,
 	}, "\n") + "\n"
 	if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
@@ -54,6 +58,9 @@ func TestExtractAndEmitWindowsPEObjPCLN(t *testing.T) {
 	}
 	if !seen["demo.Foo"] || !seen["demo.Bar"] {
 		t.Fatalf("expected demo.Foo and demo.Bar in extracted pcln funcs, got %+v", seen)
+	}
+	if seen["demo.Bar.specialized.1"] {
+		t.Fatalf("static COFF symbol demo.Bar.specialized.1 must not be emitted into sidecar pcln object: %+v", seen)
 	}
 
 	pclnObj, replaces, err := ensureObjPCLNObj(objPath, "windows", "arm64", triple, tmp)

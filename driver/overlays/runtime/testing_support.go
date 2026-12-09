@@ -762,7 +762,13 @@ func pprofMachVMRegion(address, regionSize *uint64, info unsafe.Pointer) int32 {
 //go:linkname pprofProcRegionFilename runtime/pprof.proc_regionfilename
 func pprofProcRegionFilename(pid int, address uint64, buf *byte, buflen int64) int32 { return 0 }
 
-func setCrashFD(fd uintptr) uintptr { return ^uintptr(0) }
+var gCrashFD uintptr = ^uintptr(0)
+
+func setCrashFD(fd uintptr) uintptr {
+	prev := gCrashFD
+	gCrashFD = fd
+	return prev
+}
 
 //go:linkname traceClockUnitsPerSecond runtime/trace.runtime_traceClockUnitsPerSecond
 func traceClockUnitsPerSecond() uint64 { return 1000000000 }

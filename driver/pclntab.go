@@ -692,7 +692,10 @@ func extractPEObjPCLN(objPath string) (*objPCLN, error) {
 			name: s.Name,
 			sect: secNum,
 			addr: base + uint64(s.Value),
-			keep: isGoPCLNSym(s.Name, false),
+			// Only external symbols can be referenced from the separate .pcln5.o
+			// object file; static symbols (e.g. LLVM FunctionSpecialization clones)
+			// remain in syms purely to bound adjacent external symbol sizes.
+			keep: s.StorageClass == 2 && isGoPCLNSym(s.Name, false),
 		})
 	}
 	if len(syms) == 0 {

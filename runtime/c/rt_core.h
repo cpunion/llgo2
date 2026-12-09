@@ -733,6 +733,8 @@ typedef struct __attribute__((aligned(64))) llgo2_m_state {
     mach_port_t        mach_thread;
 #elif (defined(__linux__) || defined(__FreeBSD__)) && LLGO2_HAS_PTHREAD
     pthread_t          pthread_id;
+#elif LLGO2_HAS_WINDOWS
+    HANDLE             win_thread;
 #endif
 } llgo2_m_state;
 
@@ -1134,6 +1136,14 @@ static inline llgo2_m_state* llgo2_m_state_claim(void) {
                 slot->mach_thread = mach_thread_self();
 #elif (defined(__linux__) || defined(__FreeBSD__)) && LLGO2_HAS_PTHREAD
                 slot->pthread_id = pthread_self();
+#elif LLGO2_HAS_WINDOWS
+                {
+                    HANDLE cur_h = NULL;
+                    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
+                                    &cur_h, THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                                    FALSE, 0);
+                    slot->win_thread = cur_h;
+                }
 #endif
                 int32_t hi = atomic_load_explicit(&g_m_states_hi, memory_order_relaxed);
                 while (i + 1 > hi && !atomic_compare_exchange_weak_explicit(
@@ -1175,6 +1185,12 @@ static inline void llgo2_m_state_release(llgo2_m_state* m) {
     m->mach_thread = MACH_PORT_NULL;
     if (mt != MACH_PORT_NULL) {
         mach_port_deallocate(mach_task_self(), mt);
+    }
+#elif LLGO2_HAS_WINDOWS
+    HANDLE wt = m->win_thread;
+    m->win_thread = NULL;
+    if (wt != NULL) {
+        CloseHandle(wt);
     }
 #endif
     atomic_store_explicit(&m->in_use, 0u, memory_order_release);

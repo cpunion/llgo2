@@ -40,6 +40,51 @@ static void sig_ensure_pipe_locked(void) {
         }
     }
 }
+#elif LLGO2_HAS_WINDOWS
+#define LLGO2_WIN_SIG_RING_CAP 64u
+static llgo2_fast_mutex g_win_sig_mu;
+static uint8_t g_win_sig_ring[LLGO2_WIN_SIG_RING_CAP];
+static uint32_t g_win_sig_head = 0;
+static uint32_t g_win_sig_tail = 0;
+static uint8_t g_win_sig_ignored[65];
+static _Atomic uint8_t g_win_sig_enabled[65];
+static _Atomic int32_t g_win_ctrl_installed = 0;
+static _Atomic int64_t g_win_sig_idle_req = 0;
+static _Atomic int64_t g_win_sig_idle_done = 0;
+
+static void win_sig_push_locked(uint8_t b) {
+    if ((g_win_sig_tail - g_win_sig_head) < LLGO2_WIN_SIG_RING_CAP) {
+        g_win_sig_ring[g_win_sig_tail & (LLGO2_WIN_SIG_RING_CAP - 1u)] = b;
+        g_win_sig_tail++;
+    }
+}
+
+static BOOL WINAPI llgo2_win_ctrl_handler(DWORD ctrl_type) {
+    uint32_t sig = 0;
+    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT) {
+        sig = 2u; // syscall.SIGINT (os.Interrupt)
+    } else if (ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_LOGOFF_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT) {
+        sig = 15u; // syscall.SIGTERM
+    } else {
+        return FALSE;
+    }
+    if (!atomic_load_explicit(&g_win_sig_enabled[sig], memory_order_acquire)) {
+        // Match Go's Windows runtime: when no notification channel wants the
+        // console event (including after Ignore/Stop/Reset), return FALSE so
+        // Windows applies its default process termination behavior.
+        return FALSE;
+    }
+    llgo2_fast_lock(&g_win_sig_mu);
+    win_sig_push_locked((uint8_t)sig);
+    llgo2_fast_unlock(&g_win_sig_mu);
+    return TRUE;
+}
+
+static void win_sig_ensure_handler(void) {
+    if (atomic_exchange_explicit(&g_win_ctrl_installed, 1, memory_order_acq_rel) == 0) {
+        SetConsoleCtrlHandler(llgo2_win_ctrl_handler, TRUE);
+    }
+}
 #endif
 
 void __llgo2_sig_enable(uint32_t sig) {
@@ -58,6 +103,13 @@ void __llgo2_sig_enable(uint32_t sig) {
         sigaction((int)sig, &sa, NULL);
     }
     pthread_mutex_unlock(&g_sig_mu);
+#elif LLGO2_HAS_WINDOWS
+    if (sig == 0 || sig >= 65) return;
+    win_sig_ensure_handler();
+    llgo2_fast_lock(&g_win_sig_mu);
+    g_win_sig_ignored[sig] = 0;
+    atomic_store_explicit(&g_win_sig_enabled[sig], 1, memory_order_release);
+    llgo2_fast_unlock(&g_win_sig_mu);
 #else
     (void)sig;
 #endif
@@ -80,6 +132,12 @@ void __llgo2_sig_disable(uint32_t sig) {
     }
     atomic_store_explicit(&g_sig_enabled[sig], 0, memory_order_release);
     pthread_mutex_unlock(&g_sig_mu);
+#elif LLGO2_HAS_WINDOWS
+    if (sig == 0 || sig >= 65) return;
+    llgo2_fast_lock(&g_win_sig_mu);
+    g_win_sig_ignored[sig] = 0;
+    atomic_store_explicit(&g_win_sig_enabled[sig], 0, memory_order_release);
+    llgo2_fast_unlock(&g_win_sig_mu);
 #else
     (void)sig;
 #endif
@@ -96,6 +154,12 @@ void __llgo2_sig_ignore(uint32_t sig) {
     sa.sa_handler = SIG_IGN;
     sigaction((int)sig, &sa, NULL);
     pthread_mutex_unlock(&g_sig_mu);
+#elif LLGO2_HAS_WINDOWS
+    if (sig == 0 || sig >= 65) return;
+    llgo2_fast_lock(&g_win_sig_mu);
+    g_win_sig_ignored[sig] = 1;
+    atomic_store_explicit(&g_win_sig_enabled[sig], 0, memory_order_release);
+    llgo2_fast_unlock(&g_win_sig_mu);
 #else
     (void)sig;
 #endif
@@ -115,6 +179,12 @@ int32_t __llgo2_sig_ignored(uint32_t sig) {
         }
     }
     pthread_mutex_unlock(&g_sig_mu);
+    return res;
+#elif LLGO2_HAS_WINDOWS
+    if (sig == 0 || sig >= 65) return 0;
+    llgo2_fast_lock(&g_win_sig_mu);
+    int32_t res = g_win_sig_ignored[sig] ? 1 : 0;
+    llgo2_fast_unlock(&g_win_sig_mu);
     return res;
 #else
     (void)sig;
@@ -151,6 +221,20 @@ uint32_t __llgo2_sig_try_recv(void) {
         }
         return (uint32_t)b;
     }
+#elif LLGO2_HAS_WINDOWS
+    llgo2_fast_lock(&g_win_sig_mu);
+    while (g_win_sig_head != g_win_sig_tail) {
+        uint8_t b = g_win_sig_ring[g_win_sig_head & (LLGO2_WIN_SIG_RING_CAP - 1u)];
+        g_win_sig_head++;
+        if (b == 0) {
+            atomic_fetch_add_explicit(&g_win_sig_idle_done, 1, memory_order_release);
+            continue;
+        }
+        llgo2_fast_unlock(&g_win_sig_mu);
+        return (uint32_t)b;
+    }
+    llgo2_fast_unlock(&g_win_sig_mu);
+    return 0;
 #endif
     return 0;
 }
@@ -171,6 +255,17 @@ int64_t __llgo2_sig_idle_push(void) {
         atomic_fetch_add_explicit(&g_sig_idle_done, 1, memory_order_release);
     }
     return gen;
+#elif LLGO2_HAS_WINDOWS
+    if (!atomic_load_explicit(&g_win_ctrl_installed, memory_order_acquire)) return 0;
+    llgo2_fast_lock(&g_win_sig_mu);
+    int64_t gen = atomic_fetch_add_explicit(&g_win_sig_idle_req, 1, memory_order_acq_rel) + 1;
+    if ((g_win_sig_tail - g_win_sig_head) < LLGO2_WIN_SIG_RING_CAP) {
+        win_sig_push_locked(0);
+    } else {
+        atomic_fetch_add_explicit(&g_win_sig_idle_done, 1, memory_order_release);
+    }
+    llgo2_fast_unlock(&g_win_sig_mu);
+    return gen;
 #else
     return 0;
 #endif
@@ -180,6 +275,9 @@ int32_t __llgo2_sig_idle_reached(int64_t gen) {
 #if LLGO2_HAS_PTHREAD
     if (gen <= 0) return 1;
     return atomic_load_explicit(&g_sig_idle_done, memory_order_acquire) >= gen ? 1 : 0;
+#elif LLGO2_HAS_WINDOWS
+    if (gen <= 0) return 1;
+    return atomic_load_explicit(&g_win_sig_idle_done, memory_order_acquire) >= gen ? 1 : 0;
 #else
     (void)gen;
     return 1;
@@ -341,10 +439,76 @@ void __llgo2_install_fault_handlers(void) {
 __attribute__((constructor)) static void llgo2_fault_ctor(void) {
     llgo2_install_fault_handlers();
 }
+#elif LLGO2_HAS_WINDOWS
+extern void __llgo2_panic_fault(uintptr_t fault_addr);
+
+__attribute__((noinline, used))
+void __llgo2_win_sigpanic_trampoline(void) {
+    __llgo2_panic_fault(tls_fault_addr);
+}
+
+static LONG WINAPI llgo2_win_veh(EXCEPTION_POINTERS* ep) {
+    if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) return EXCEPTION_CONTINUE_SEARCH;
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_IN_PAGE_ERROR) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    uintptr_t faddr = 0;
+    if (ep->ExceptionRecord->NumberParameters >= 2) {
+        faddr = (uintptr_t)ep->ExceptionRecord->ExceptionInformation[1];
+    }
+    bool pof = tls_cur_coro ? (tls_cur_coro->panic_on_fault != 0) : (tls_panic_on_fault != 0);
+    if (!pof && faddr >= 0x1000u) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    tls_fault_addr = faddr;
+#if defined(_M_ARM64) || defined(__aarch64__) || defined(__arm64__)
+    uintptr_t fpc = (uintptr_t)ep->ContextRecord->Pc;
+    uintptr_t orig_sp = (uintptr_t)ep->ContextRecord->Sp;
+    uintptr_t orig_fp = (uintptr_t)ep->ContextRecord->X[29];
+    uintptr_t orig_lr = (uintptr_t)ep->ContextRecord->Lr;
+    uintptr_t new_sp = (orig_sp - 16u) & ~(uintptr_t)15u;
+    ((uintptr_t*)new_sp)[0] = orig_fp;
+    ((uintptr_t*)new_sp)[1] = orig_lr;
+    ep->ContextRecord->Sp = (DWORD64)new_sp;
+    ep->ContextRecord->X[29] = (DWORD64)new_sp;
+    ep->ContextRecord->Lr = (DWORD64)((fpc == faddr) ? orig_lr : (fpc + 4u));
+    ep->ContextRecord->Pc = (DWORD64)(uintptr_t)&__llgo2_win_sigpanic_trampoline;
+    return EXCEPTION_CONTINUE_EXECUTION;
+#elif defined(_M_X64) || defined(__x86_64__)
+    uintptr_t fpc = (uintptr_t)ep->ContextRecord->Rip;
+    if (fpc != faddr) {
+        uintptr_t new_sp = (uintptr_t)ep->ContextRecord->Rsp - 8u;
+        *(uintptr_t*)new_sp = fpc + 1u;
+        ep->ContextRecord->Rsp = (DWORD64)new_sp;
+    }
+    ep->ContextRecord->Rip = (DWORD64)(uintptr_t)&__llgo2_win_sigpanic_trampoline;
+    return EXCEPTION_CONTINUE_EXECUTION;
+#else
+    return EXCEPTION_CONTINUE_SEARCH;
+#endif
+}
+
+static _Atomic int32_t g_win_fault_handler_installed = 0;
+
+static void llgo2_install_fault_handlers(void) {
+    __llgo2_sigpanic_trampoline_pc = (uintptr_t)&__llgo2_win_sigpanic_trampoline;
+    if (atomic_exchange_explicit(&g_win_fault_handler_installed, 1, memory_order_acq_rel) == 0) {
+        AddVectoredExceptionHandler(1, llgo2_win_veh);
+    }
+}
+
+void __llgo2_install_fault_handlers(void) {
+    llgo2_install_fault_handlers();
+}
+
+__attribute__((constructor)) static void llgo2_fault_ctor(void) {
+    llgo2_install_fault_handlers();
+}
 #endif
 
 int32_t __llgo2_set_panic_on_fault(int32_t v) {
-#if LLGO2_HAS_PTHREAD && defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH && (defined(__APPLE__) || defined(__linux__))
+#if (LLGO2_HAS_PTHREAD && defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH && (defined(__APPLE__) || defined(__linux__))) || LLGO2_HAS_WINDOWS
     if (v) {
         llgo2_install_fault_handlers();
     }

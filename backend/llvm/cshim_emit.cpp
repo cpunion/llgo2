@@ -2874,6 +2874,9 @@ int llgo2_compile_unit(llgo2_session* sess,
         }
 
         finalize_dwarf_eh_invokes(llfn, fctx.eh_lpad_bb, fctx.eh_body_bb, fctx.eh_unwind_bb);
+        if (fctx.panic_frame_alloca != nullptr) {
+            finalize_sjlj_volatile_allocas(llfn, fctx.panic_frame_alloca, fctx.eh_unwind_bb);
+        }
 
         // Sound Go Type-Based Alias Analysis (scoped alias metadata):
         // In safe Go (no unsafe.Pointer / uintptr casts), GC pointers (Ptr) and

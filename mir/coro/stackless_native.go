@@ -2456,6 +2456,20 @@ func lowerSingleBodyNativeCoro(
 			bf.SetBranch(0, isResume, dispatchBlk, origEntry[0])
 		}
 
+		unwindBlks := computeUnwindBlocks(orig)
+		origDefBlk := make([]int, len(orig.Values))
+		for i := range origDefBlk {
+			origDefBlk[i] = -1
+		}
+		for bi := range orig.Blocks {
+			for _, vid := range orig.Blocks[bi].Values {
+				if int(vid) < len(origDefBlk) {
+					origDefBlk[vid] = bi
+				}
+			}
+		}
+		curInUnwind := false
+
 		// Map original values -> emitted values within the current segment.
 		valMap := make([]mir.ValueID, len(orig.Values))
 		for i := range valMap {
@@ -2507,13 +2521,18 @@ func lowerSingleBodyNativeCoro(
 				}
 			}
 			// In full-resume bodies, values crossing a suspend site must reload from
-			// localSpill because afterBlk can be entered directly from coro.dispatch.
+			// localSpill because afterBlk (and coro.defer.unwind on SJLJ resume) can
+			// be entered directly from coro.dispatch bypassing coro.entry.
 			// In omitResume fast bodies, original SSA dominance holds everywhere!
 			if !omitResume {
-				if ls, hasSpill := localSpill[origVid]; hasSpill && valSeg[origVid] != segID {
-					ff := fl.Fields[fl.SpillField[origVid]]
-					ld := bf.Emit(curBlk, mir.OpLoad, ff.Type, 0, "", 0, ov.Line, ls, curMem)
-					return ld, curMem
+				if ls, hasSpill := localSpill[origVid]; hasSpill {
+					dBlk := origDefBlk[origVid]
+					crossesUnwind := curInUnwind && (dBlk < 0 || !unwindBlks[mir.BlockID(dBlk)])
+					if valSeg[origVid] != segID || crossesUnwind {
+						ff := fl.Fields[fl.SpillField[origVid]]
+						ld := bf.Emit(curBlk, mir.OpLoad, ff.Type, 0, "", 0, ov.Line, ls, curMem)
+						return ld, curMem
+					}
 				}
 			}
 			if ov.Op == mir.OpParam {
@@ -2639,6 +2658,7 @@ func lowerSingleBodyNativeCoro(
 		for _, bi := range blockOrder {
 			ob := &orig.Blocks[bi]
 			curBlk := origEntry[bi]
+			curInUnwind = unwindBlks[mir.BlockID(bi)]
 			curMem := entryMem
 			segID++
 			deferredPhiSpills = deferredPhiSpills[:0]

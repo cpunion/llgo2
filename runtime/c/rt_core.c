@@ -429,6 +429,14 @@ void __llgo2_rt_init(void) {
     __llgo2_m0_state.mach_thread = mach_thread_self();
 #elif (defined(__linux__) || defined(__FreeBSD__)) && LLGO2_HAS_PTHREAD
     __llgo2_m0_state.pthread_id = pthread_self();
+#elif LLGO2_HAS_WINDOWS
+    {
+        HANDLE cur_h = NULL;
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
+                        &cur_h, THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                        FALSE, 0);
+        __llgo2_m0_state.win_thread = cur_h;
+    }
 #endif
     __llgo2_tls_m_state = &__llgo2_m0_state;
     __llgo2_tls.cur_m = &__llgo2_m0_state;
