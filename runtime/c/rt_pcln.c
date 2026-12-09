@@ -231,7 +231,21 @@ int64_t __llgo2_backtrace(uintptr_t* buf, int64_t cap) {
         char dummy_f[8];
         (void)__llgo2_pc_file_line((uintptr_t)&__llgo2_backtrace, dummy_f, 8, &dummy_ln, &dummy_ent);
     }
-#if (defined(__APPLE__) || defined(__linux__) || defined(_WIN32)) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
+#if defined(_WIN32) && defined(__x86_64__)
+    // Win64 x86-64 SEH ABI sets RBP to an arbitrary frame offset (UWOP_SET_FPREG)
+    // rather than chaining [saved_rbp, ret_pc], so use the OS .pdata/.xdata unwinder.
+    PVOID raw_pcs[128];
+    ULONG want = (ULONG)(cap > 128 ? 128 : cap);
+    USHORT wn = RtlCaptureStackBackTrace(1, want, raw_pcs, NULL);
+    int64_t n = 0;
+    for (USHORT i = 0; i < wn && n < cap; i++) {
+        uintptr_t pc = (uintptr_t)raw_pcs[i];
+        if (pc != 0 && !llgo2_is_skippable_rt_pc(pc)) {
+            buf[n++] = pc;
+        }
+    }
+    return n;
+#elif (defined(__APPLE__) || defined(__linux__) || defined(_WIN32)) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
     uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
     uintptr_t stack_hi = llgo2_current_stack_top();
     uintptr_t stack_lo = fp;
@@ -409,7 +423,26 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
         int64_t hdr_pos = pos;
         pos += 7;
         int64_t npc = 0;
-#if (defined(__APPLE__) || defined(__linux__) || defined(_WIN32)) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
+#if defined(_WIN32) && defined(__x86_64__)
+        if (pos < cap) {
+            int64_t max_f = cap - pos;
+            if (max_f > 128) max_f = 128;
+            PVOID raw_pcs[128];
+            USHORT wn = RtlCaptureStackBackTrace(1, (ULONG)max_f, raw_pcs, NULL);
+            for (USHORT i = 0; i < wn && npc < max_f; i++) {
+                uintptr_t pc = (uintptr_t)raw_pcs[i];
+                if (pc != 0 && !llgo2_is_skippable_rt_pc(pc)) {
+                    out[pos + npc++] = pc;
+                }
+            }
+            if (npc > 1) {
+                memmove(out + pos, out + pos + 1, (size_t)(npc - 1) * sizeof(uintptr_t));
+                npc--;
+            }
+        } else {
+            overflow = true;
+        }
+#elif (defined(__APPLE__) || defined(__linux__) || defined(_WIN32)) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
         uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
         uintptr_t shi = llgo2_current_stack_top();
         if (shi <= fp || (shi - fp) > (64u * 1024u * 1024u)) shi = 0;
