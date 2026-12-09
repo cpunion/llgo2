@@ -497,7 +497,7 @@ func wrapCgoNoEscape(v int32) int32 {
 		Backend:    capBe,
 		GOROOT:     runtime.GOROOT(),
 		RuntimeC:   runtimeCPath(t),
-		Opts:       backend.Options{OptLevel: backend.OptO2},
+		Opts:       backend.Options{OptLevel: backend.OptO2, EmitIR: true},
 	})
 	if err != nil {
 		t.Fatalf("BuildModule failed: %v", err)
