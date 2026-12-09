@@ -966,9 +966,18 @@ static void llgo2_run_coro_chain(llgo2_m_state* my_m, llgo2_p* cur_p, llgo2_coro
                     // without waiting for daemon/background goroutines (which may
                     // currently own M0 inside a blocking C/syscall wait such as
                     // __llgo2_cleanup_dequeue, timer, net.Accept, or select{}).
+                    // Use fast OS process termination (matching __llgo2_exit_fast) rather
+                    // than CRT exit(0), which runs DLL_PROCESS_DETACH / atexit teardown
+                    // while background worker/GC threads are still active on Windows.
                     fflush(stdout);
                     fflush(stderr);
+#if LLGO2_HAS_WINDOWS
+                    TerminateProcess(GetCurrentProcess(), 0);
+#elif LLGO2_HAS_PTHREAD
+                    _exit(0);
+#else
                     exit(0);
+#endif
                 }
                 atomic_store_explicit(&g_sched_done, true, memory_order_release);
                 llgo2_gmp_wake_all();

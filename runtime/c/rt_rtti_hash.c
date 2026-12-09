@@ -91,6 +91,9 @@ static void**  g_typelinks = NULL;
 static int64_t g_typelinks_len = 0;
 static int64_t g_typelinks_cap = 0;
 static uint8_t g_typelinks_dirty = 0;
+#if LLGO2_HAS_OS
+static llgo2_fast_mutex g_typelinks_mu = { 0 };
+#endif
 
 static llgo2_typelink_batch g_rtti_ptr_batches_inline[512];
 static llgo2_typelink_batch* g_rtti_ptr_batches = g_rtti_ptr_batches_inline;
@@ -116,6 +119,9 @@ static llgo2_fast_mutex g_rtti_lazy_mu = { 0 };
 
 static void llgo2_typelinks_record_batch_ex(const void* base, int64_t n, uint8_t is_rel) {
     if (!base || n <= 0) return;
+#if LLGO2_HAS_OS
+    llgo2_fast_lock(&g_typelinks_mu);
+#endif
     LLGO2_INLINE_VEC_ENSURE(llgo2_typelink_batch, g_typelink_batches, g_typelink_batches_inline,
                             g_typelink_batches_len, g_typelink_batches_cap);
     g_typelink_batches[g_typelink_batches_len].base = base;
@@ -124,6 +130,9 @@ static void llgo2_typelinks_record_batch_ex(const void* base, int64_t n, uint8_t
     g_typelink_batches_len++;
     g_typelink_batches_total += n;
     g_typelinks_dirty = 1;
+#if LLGO2_HAS_OS
+    llgo2_fast_unlock(&g_typelinks_mu);
+#endif
 }
 
 static void llgo2_rtti_record_ptr_batch(const void* base, int64_t n, uint8_t is_rel) {
@@ -141,11 +150,13 @@ static void llgo2_typelinks_record_batch(void* const* rts, int64_t n) {
     llgo2_typelinks_record_batch_ex((const void*)rts, n, 0);
 }
 
-static void llgo2_typelinks_materialize(void) {
+static void llgo2_typelinks_materialize_locked(void) {
     if (!g_typelinks_dirty) return;
-    g_typelinks_dirty = 0;
     int64_t est = g_typelinks_len + g_typelink_batches_total;
-    if (est <= 0) return;
+    if (est <= 0) {
+        g_typelinks_dirty = 0;
+        return;
+    }
     size_t hcap = 64u;
     while (hcap < (size_t)est * 2u) hcap <<= 1;
     void** htab = (void**)calloc(hcap, sizeof(void*));
@@ -186,36 +197,66 @@ static void llgo2_typelinks_materialize(void) {
     }
     g_typelink_batches_len = 0;
     g_typelink_batches_total = 0;
+    g_typelinks_dirty = 0;
     free(htab);
 }
 
 static void llgo2_typelinks_add(void* rt) {
     if (!rt) return;
-    if (g_typelinks_dirty) llgo2_typelinks_materialize();
+#if LLGO2_HAS_OS
+    llgo2_fast_lock(&g_typelinks_mu);
+#endif
+    if (g_typelinks_dirty) llgo2_typelinks_materialize_locked();
     for (int64_t i = 0; i < g_typelinks_len; i++) {
-        if (g_typelinks[i] == rt) return;
+        if (g_typelinks[i] == rt) {
+#if LLGO2_HAS_OS
+            llgo2_fast_unlock(&g_typelinks_mu);
+#endif
+            return;
+        }
     }
     if (g_typelinks_len >= g_typelinks_cap) {
         int64_t nc = g_typelinks_cap == 0 ? 64 : g_typelinks_cap * 2;
         void** np = (void**)realloc(g_typelinks, (size_t)nc * sizeof(void*));
-        if (!np) return;
+        if (!np) {
+#if LLGO2_HAS_OS
+            llgo2_fast_unlock(&g_typelinks_mu);
+#endif
+            return;
+        }
         g_typelinks = np;
         g_typelinks_cap = nc;
     }
     g_typelinks[g_typelinks_len++] = rt;
+#if LLGO2_HAS_OS
+    llgo2_fast_unlock(&g_typelinks_mu);
+#endif
 }
 
 int64_t __llgo2_typelinks_count(void) {
     llgo2_ensure_rtti_materialized();
-    if (g_typelinks_dirty) llgo2_typelinks_materialize();
-    return g_typelinks_len;
+#if LLGO2_HAS_OS
+    llgo2_fast_lock(&g_typelinks_mu);
+#endif
+    if (g_typelinks_dirty) llgo2_typelinks_materialize_locked();
+    int64_t n = g_typelinks_len;
+#if LLGO2_HAS_OS
+    llgo2_fast_unlock(&g_typelinks_mu);
+#endif
+    return n;
 }
 
 void* __llgo2_typelinks_get(int64_t idx) {
     llgo2_ensure_rtti_materialized();
-    if (g_typelinks_dirty) llgo2_typelinks_materialize();
-    if (idx < 0 || idx >= g_typelinks_len || !g_typelinks) return NULL;
-    return g_typelinks[idx];
+#if LLGO2_HAS_OS
+    llgo2_fast_lock(&g_typelinks_mu);
+#endif
+    if (g_typelinks_dirty) llgo2_typelinks_materialize_locked();
+    void* p = (idx >= 0 && idx < g_typelinks_len && g_typelinks) ? g_typelinks[idx] : NULL;
+#if LLGO2_HAS_OS
+    llgo2_fast_unlock(&g_typelinks_mu);
+#endif
+    return p;
 }
 
 LLGO2_COLD_SIZE LLGO2_NOINLINE

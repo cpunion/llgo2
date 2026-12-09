@@ -303,12 +303,13 @@ var (
 
 //go:linkname reflectCompiledTypelinks reflect.compiledTypelinks
 func reflectCompiledTypelinks() ([]unsafe.Pointer, [][]unsafe.Pointer) {
-	n := rtTypelinksCount()
-	if n <= 0 {
-		return nil, nil
-	}
 	for !rtAtomicCASPtr(&rtTypelinksMu, nil, unsafe.Pointer(&rtTypelinksLockVal)) {
 		rtGosched()
+	}
+	n := rtTypelinksCount()
+	if n <= 0 {
+		rtAtomicStorePtr(&rtTypelinksMu, nil)
+		return nil, nil
 	}
 	if rtTypelinksCachedN == n && len(rtTypelinksCache) == int(n) {
 		out := rtTypelinksCache
