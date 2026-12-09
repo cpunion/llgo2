@@ -51,6 +51,11 @@ func compilerBinarySalt() string {
 	compilerSaltOnce.Do(func() {
 		h := sha256.New()
 		fmt.Fprintf(h, "schema=%s\n", actionIDSchemaVersion)
+		if envSalt := strings.TrimSpace(os.Getenv("LLGO2_CACHE_SALT")); envSalt != "" {
+			fmt.Fprintf(h, "env=%s\n", envSalt)
+			compilerSaltVal = hex.EncodeToString(h.Sum(nil))[:16]
+			return
+		}
 		if exe, err := os.Executable(); err == nil {
 			if realExe, err2 := filepath.EvalSymlinks(exe); err2 == nil {
 				exe = realExe

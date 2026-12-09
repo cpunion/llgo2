@@ -121,6 +121,13 @@ jobs:
           update: true
           cache: false
 
+      - name: Cache MSYS2 LLVM 22 packages (Windows ARM64)
+        if: matrix.goos == 'windows'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/msys2-llvm22-pkgs
+          key: msys2-clangarm64-llvm-22.1.8-v1
+
       - name: Install pinned LLVM 22.1.8 in MSYS2 CLANGARM64
         if: matrix.goos == 'windows'
         shell: msys2 {0}
@@ -128,18 +135,35 @@ jobs:
           set -euo pipefail
           repo="https://repo.msys2.org/mingw/clangarm64"
           prefix="mingw-w64-clang-aarch64"
-          urls=(
-            "${repo}/${prefix}-clang-22.1.8-2-any.pkg.tar.zst"
-            "${repo}/${prefix}-clang-libs-22.1.8-2-any.pkg.tar.zst"
-            "${repo}/${prefix}-compiler-rt-22.1.8-2-any.pkg.tar.zst"
-            "${repo}/${prefix}-llvm-22.1.8-2-any.pkg.tar.zst"
-            "${repo}/${prefix}-llvm-libs-22.1.8-2-any.pkg.tar.zst"
-            "${repo}/${prefix}-llvm-tools-22.1.8-2-any.pkg.tar.zst"
-            "${repo}/${prefix}-lld-22.1.8-2-any.pkg.tar.zst"
-            "${repo}/${prefix}-libc++-22.1.8-1-any.pkg.tar.zst"
-            "${repo}/${prefix}-libunwind-22.1.8-1-any.pkg.tar.zst"
+          pkg_dir="$(cygpath -u "$RUNNER_TEMP")/msys2-llvm22-pkgs"
+          mkdir -p "$pkg_dir"
+          pkgs=(
+            "${prefix}-clang-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-clang-libs-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-compiler-rt-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-llvm-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-llvm-libs-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-llvm-tools-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-lld-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-libc++-22.1.8-1-any.pkg.tar.zst"
+            "${prefix}-libunwind-22.1.8-1-any.pkg.tar.zst"
           )
-          pacman --noconfirm -U --assume-installed "${prefix}-cc-libs=22.1.8" "${urls[@]}"
+          files=()
+          for pkg in "${pkgs[@]}"; do
+            if [[ ! -s "${pkg_dir}/${pkg}" ]]; then
+              curl -fsSL --retry 3 "${repo}/${pkg}" -o "${pkg_dir}/${pkg}.tmp"
+              mv "${pkg_dir}/${pkg}.tmp" "${pkg_dir}/${pkg}"
+            fi
+            if [[ ! -s "${pkg_dir}/${pkg}.sig" ]]; then
+              if curl -fsSL --retry 3 "${repo}/${pkg}.sig" -o "${pkg_dir}/${pkg}.sig.tmp"; then
+                mv "${pkg_dir}/${pkg}.sig.tmp" "${pkg_dir}/${pkg}.sig"
+              else
+                rm -f "${pkg_dir}/${pkg}.sig.tmp"
+              fi
+            fi
+            files+=("${pkg_dir}/${pkg}")
+          done
+          pacman --noconfirm -U --assume-installed "${prefix}-cc-libs=22.1.8" "${files[@]}"
           pacman --noconfirm -S --needed "${prefix}-pkgconf"
 
       - name: Configure Windows ARM64 LLVM 22 environment
@@ -259,6 +283,12 @@ jobs:
           llvm-config --version
           ld.lld --version || true
 
+      - name: Restore LLGO2 build cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llgo2-cache
+          key: llgo2-cache-v1-${{ matrix.goos }}-${{ matrix.goarch }}-${{ hashFiles('backend/**', 'frontend/**', 'hir/**', 'mir/**', 'driver/**', 'cabi/**', 'directive/**', 'layout/**', 'meta/**', 'target/**', 'internal/**', 'runtime/c/**') }}
+
       - name: Build llgo2 CLI
         shell: bash
         run: |
@@ -272,6 +302,7 @@ jobs:
           fi
           echo "LLGO2_ROOT=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
           echo "LLGO2_CACHE=$RUNNER_TEMP/llgo2-cache" >> "$GITHUB_ENV"
+          echo "LLGO2_CACHE_SALT=${{ hashFiles('backend/**', 'frontend/**', 'hir/**', 'mir/**', 'driver/**', 'cabi/**', 'directive/**', 'layout/**', 'meta/**', 'target/**', 'internal/**', 'runtime/c/**') }}" >> "$GITHUB_ENV"
 
       - name: Run CLI and LLVM backend tests
         if: matrix.suite == 'all' || matrix.suite == 'backend'
@@ -349,7 +380,9 @@ jobs:
             PY_CMD=python
           fi
           DEMO_JOBS=4
-          if [[ "${{ matrix.goos }}" == "windows" || "${{ matrix.goos }}" == "darwin" ]]; then
+          if [[ "${{ matrix.goos }}" == "windows" ]]; then
+            DEMO_JOBS=1
+          elif [[ "${{ matrix.goos }}" == "darwin" ]]; then
             DEMO_JOBS=2
           fi
           "$PY_CMD" dev/run_demos.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$DEMO_JOBS"
@@ -396,6 +429,12 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Restore LLGO2 build cache (Wasm & Embedded)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llgo2-cache
+          key: llgo2-cache-v1-wasm-${{ hashFiles('backend/**', 'frontend/**', 'hir/**', 'mir/**', 'driver/**', 'cabi/**', 'directive/**', 'layout/**', 'meta/**', 'target/**', 'internal/**', 'runtime/c/**') }}
+
       - name: Build llgo2 CLI
         shell: bash
         run: |
@@ -404,6 +443,7 @@ jobs:
           echo "LLGO2_BIN=$GITHUB_WORKSPACE/llgo2" >> "$GITHUB_ENV"
           echo "LLGO2_ROOT=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
           echo "LLGO2_CACHE=$RUNNER_TEMP/llgo2-cache" >> "$GITHUB_ENV"
+          echo "LLGO2_CACHE_SALT=${{ hashFiles('backend/**', 'frontend/**', 'hir/**', 'mir/**', 'driver/**', 'cabi/**', 'directive/**', 'layout/**', 'meta/**', 'target/**', 'internal/**', 'runtime/c/**') }}" >> "$GITHUB_ENV"
 
       - name: Run Wasm & Embedded LLVM tests
         shell: bash
@@ -472,51 +512,31 @@ jobs:
           - name: linux-amd64
             runner: ubuntu-24.04
             goos: linux
+            goarch: amd64
             shard: 0
-            shards: 4
-          - name: linux-amd64
-            runner: ubuntu-24.04
-            goos: linux
-            shard: 1
-            shards: 4
-          - name: linux-amd64
-            runner: ubuntu-24.04
-            goos: linux
-            shard: 2
-            shards: 4
-          - name: linux-amd64
-            runner: ubuntu-24.04
-            goos: linux
-            shard: 3
-            shards: 4
+            shards: 1
           - name: linux-arm64
             runner: ubuntu-24.04-arm
             goos: linux
+            goarch: arm64
             shard: 0
-            shards: 2
-          - name: linux-arm64
-            runner: ubuntu-24.04-arm
-            goos: linux
-            shard: 1
-            shards: 2
+            shards: 1
           - name: macos-arm64
             runner: macos-15
             goos: darwin
+            goarch: arm64
             shard: 0
-            shards: 2
-          - name: macos-arm64
-            runner: macos-15
-            goos: darwin
-            shard: 1
-            shards: 2
+            shards: 1
           - name: windows-arm64
             runner: windows-11-arm
             goos: windows
+            goarch: arm64
             shard: 0
             shards: 2
           - name: windows-arm64
             runner: windows-11-arm
             goos: windows
+            goarch: arm64
             shard: 1
             shards: 2
     steps:
@@ -533,6 +553,13 @@ jobs:
           update: true
           cache: false
 
+      - name: Cache MSYS2 LLVM 22 packages (Windows ARM64)
+        if: matrix.goos == 'windows'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/msys2-llvm22-pkgs
+          key: msys2-clangarm64-llvm-22.1.8-v1
+
       - name: Install pinned LLVM 22.1.8 in MSYS2 CLANGARM64
         if: matrix.goos == 'windows'
         shell: msys2 {0}
@@ -540,18 +567,35 @@ jobs:
           set -euo pipefail
           repo="https://repo.msys2.org/mingw/clangarm64"
           prefix="mingw-w64-clang-aarch64"
-          urls=(
-            "${repo}/${prefix}-clang-22.1.8-2-any.pkg.tar.zst"
-            "${repo}/${prefix}-clang-libs-22.1.8-2-any.pkg.tar.zst"
-            "${repo}/${prefix}-compiler-rt-22.1.8-2-any.pkg.tar.zst"
-            "${repo}/${prefix}-llvm-22.1.8-2-any.pkg.tar.zst"
-            "${repo}/${prefix}-llvm-libs-22.1.8-2-any.pkg.tar.zst"
-            "${repo}/${prefix}-llvm-tools-22.1.8-2-any.pkg.tar.zst"
-            "${repo}/${prefix}-lld-22.1.8-2-any.pkg.tar.zst"
-            "${repo}/${prefix}-libc++-22.1.8-1-any.pkg.tar.zst"
-            "${repo}/${prefix}-libunwind-22.1.8-1-any.pkg.tar.zst"
+          pkg_dir="$(cygpath -u "$RUNNER_TEMP")/msys2-llvm22-pkgs"
+          mkdir -p "$pkg_dir"
+          pkgs=(
+            "${prefix}-clang-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-clang-libs-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-compiler-rt-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-llvm-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-llvm-libs-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-llvm-tools-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-lld-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-libc++-22.1.8-1-any.pkg.tar.zst"
+            "${prefix}-libunwind-22.1.8-1-any.pkg.tar.zst"
           )
-          pacman --noconfirm -U --assume-installed "${prefix}-cc-libs=22.1.8" "${urls[@]}"
+          files=()
+          for pkg in "${pkgs[@]}"; do
+            if [[ ! -s "${pkg_dir}/${pkg}" ]]; then
+              curl -fsSL --retry 3 "${repo}/${pkg}" -o "${pkg_dir}/${pkg}.tmp"
+              mv "${pkg_dir}/${pkg}.tmp" "${pkg_dir}/${pkg}"
+            fi
+            if [[ ! -s "${pkg_dir}/${pkg}.sig" ]]; then
+              if curl -fsSL --retry 3 "${repo}/${pkg}.sig" -o "${pkg_dir}/${pkg}.sig.tmp"; then
+                mv "${pkg_dir}/${pkg}.sig.tmp" "${pkg_dir}/${pkg}.sig"
+              else
+                rm -f "${pkg_dir}/${pkg}.sig.tmp"
+              fi
+            fi
+            files+=("${pkg_dir}/${pkg}")
+          done
+          pacman --noconfirm -U --assume-installed "${prefix}-cc-libs=22.1.8" "${files[@]}"
           pacman --noconfirm -S --needed "${prefix}-pkgconf"
 
       - name: Configure Windows ARM64 LLVM 22 environment
@@ -632,6 +676,12 @@ jobs:
         with:
           go-version: "1.27.4"
 
+      - name: Restore LLGO2 build cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llgo2-cache
+          key: llgo2-cache-v1-${{ matrix.goos }}-${{ matrix.goarch }}-${{ hashFiles('backend/**', 'frontend/**', 'hir/**', 'mir/**', 'driver/**', 'cabi/**', 'directive/**', 'layout/**', 'meta/**', 'target/**', 'internal/**', 'runtime/c/**') }}
+
       - name: Build llgo2 CLI
         shell: bash
         run: |
@@ -645,6 +695,7 @@ jobs:
           fi
           echo "LLGO2_ROOT=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
           echo "LLGO2_CACHE=$RUNNER_TEMP/llgo2-cache" >> "$GITHUB_ENV"
+          echo "LLGO2_CACHE_SALT=${{ hashFiles('backend/**', 'frontend/**', 'hir/**', 'mir/**', 'driver/**', 'cabi/**', 'directive/**', 'layout/**', 'meta/**', 'target/**', 'internal/**', 'runtime/c/**') }}" >> "$GITHUB_ENV"
 
       - name: Run GOROOT harness unit tests
         if: matrix.shard == 0

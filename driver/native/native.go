@@ -162,7 +162,16 @@ func CompileUnit(req CompileRequest) (objPath string, cacheHit bool, err error) 
 		return "", false, fmt.Errorf("native: compile %s failed: %v\n%s", filepath.Base(req.SourcePath), err, string(out))
 	}
 	if err := os.Rename(tmpObj, objPath); err != nil {
-		return "", false, err
+		// On Windows, os.Rename fails when objPath already exists; remove and retry.
+		_ = os.Remove(objPath)
+		if err2 := os.Rename(tmpObj, objPath); err2 != nil {
+			if _, stErr := os.Stat(objPath); stErr == nil {
+				_ = os.Remove(tmpObj)
+			} else {
+				_ = os.Remove(tmpObj)
+				return "", false, err2
+			}
+		}
 	}
 
 	if req.CacheDir != "" {

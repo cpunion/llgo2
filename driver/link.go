@@ -16,10 +16,18 @@ import (
 	"github.com/xgo-dev/llgo2/target"
 )
 
-func compileLLGoFiles(pkgDir string, spec *directive.FilesSpec, targetOS, targetFP, cacheDir, tmpDir string, enableLTO bool) ([]string, error) {
+func isCXXSourcePath(p string) bool {
+	switch strings.ToLower(filepath.Ext(p)) {
+	case ".cpp", ".cc", ".cxx", ".mm":
+		return true
+	}
+	return false
+}
+
+func compileLLGoFiles(pkgDir string, spec *directive.FilesSpec, targetOS, targetFP, cacheDir, tmpDir string, enableLTO bool) ([]string, bool, error) {
 	extraFlags, err := native.ExpandFlags(spec.CFlags)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if enableLTO {
 		extraFlags = append([]string{"-flto=thin", "-O2"}, extraFlags...)
@@ -29,8 +37,12 @@ func compileLLGoFiles(pkgDir string, spec *directive.FilesSpec, targetOS, target
 		nativeCache = filepath.Join(cacheDir, "native")
 	}
 	objs := make([]string, 0, len(spec.Files))
+	hasCXX := false
 	for _, rel := range spec.Files {
 		srcPath := filepath.Join(pkgDir, filepath.FromSlash(rel))
+		if isCXXSourcePath(srcPath) {
+			hasCXX = true
+		}
 		obj, _, err := native.CompileUnit(native.CompileRequest{
 			WorkDir:    pkgDir,
 			SourcePath: srcPath,
@@ -41,11 +53,11 @@ func compileLLGoFiles(pkgDir string, spec *directive.FilesSpec, targetOS, target
 			TempDir:    tmpDir,
 		})
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		objs = append(objs, obj)
 	}
-	return objs, nil
+	return objs, hasCXX, nil
 }
 
 func collectNativeFiles(dir string) map[string][]byte {
@@ -119,7 +131,20 @@ func linkObjectsForTarget(spec *target.Spec, cacheDir string, objs []string, run
 			}
 		}
 	} else if spec != nil && spec.GOOS == "windows" {
-		extraLibs = append(append([]string(nil), extraLibs...),
+		needsLibCXX := false
+		hasUnwind := false
+		for _, f := range extraLibs {
+			if f == "-lc++" {
+				needsLibCXX = true
+			} else if f == "-lunwind" {
+				hasUnwind = true
+			}
+		}
+		winLibs := append([]string(nil), extraLibs...)
+		if needsLibCXX && !hasUnwind {
+			winLibs = append(winLibs, "-lunwind")
+		}
+		extraLibs = append(winLibs,
 			"-Wl,--stack,33554432",
 			"-Wl,--icf=safe",
 			"-lws2_32", "-lsynchronization", "-ladvapi32", "-lkernel32", "-luserenv", "-lntdll",

@@ -904,7 +904,12 @@ bool emit_intrinsic_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         llvm::Value* mask = ul.coerceValue(builder, llvals[fctx.arg_of(wv, 1)], i32Ty, false);
         llvm::Triple triple(mod.getTargetTriple());
         llvm::CallInst* ci = nullptr;
-        if (triple.isOSWindows()) {
+        if (triple.isOSWindows() && triple.isAArch64()) {
+            auto* ft = llvm::FunctionType::get(i32Ty, {ptrTy}, false);
+            llvm::FunctionCallee fc = mod.getOrInsertFunction("__llgo2_setjmp", ft);
+            if (auto* fn = llvm::dyn_cast<llvm::Function>(fc.getCallee())) fn->addFnAttr(llvm::Attribute::ReturnsTwice);
+            ci = builder.CreateCall(fc, {jb});
+        } else if (triple.isOSWindows()) {
             auto* ft = llvm::FunctionType::get(i32Ty, {ptrTy}, false);
             llvm::FunctionCallee fc = mod.getOrInsertFunction("setjmp", ft);
             if (auto* fn = llvm::dyn_cast<llvm::Function>(fc.getCallee())) fn->addFnAttr(llvm::Attribute::ReturnsTwice);
@@ -922,7 +927,12 @@ bool emit_intrinsic_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         llvm::Value* jb = ul.coerceValue(builder, llvals[fctx.arg_of(wv, 0)], ptrTy, false);
         llvm::Triple triple(mod.getTargetTriple());
         llvm::CallInst* ci = nullptr;
-        if (triple.isOSWindows()) {
+        if (triple.isOSWindows() && triple.isAArch64()) {
+            auto* ft = llvm::FunctionType::get(i32Ty, {ptrTy}, false);
+            llvm::FunctionCallee fc = mod.getOrInsertFunction("__llgo2_setjmp", ft);
+            if (auto* fn = llvm::dyn_cast<llvm::Function>(fc.getCallee())) fn->addFnAttr(llvm::Attribute::ReturnsTwice);
+            ci = builder.CreateCall(fc, {jb});
+        } else if (triple.isOSWindows()) {
             auto* faFn = llvm::Intrinsic::getOrInsertDeclaration(&mod, llvm::Intrinsic::frameaddress, {ptrTy});
             llvm::Value* fp = builder.CreateCall(faFn, {builder.getInt32(0)});
             auto* ft = llvm::FunctionType::get(i32Ty, {ptrTy, ptrTy}, false);
@@ -943,9 +953,11 @@ bool emit_intrinsic_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         llvm::Value* jb = ul.coerceValue(builder, llvals[fctx.arg_of(wv, 0)], ptrTy, false);
         llvm::Value* rv = ul.coerceValue(builder, llvals[fctx.arg_of(wv, 1)], i32Ty, false);
         llvm::Triple triple(mod.getTargetTriple());
-        const char* fnName = (wv.aux_int == kBuiltinSiglongjmp && !triple.isOSWindows())
-            ? "siglongjmp"
-            : (triple.isOSWindows() ? "longjmp" : "_longjmp");
+        const char* fnName = (triple.isOSWindows() && triple.isAArch64())
+            ? "__llgo2_longjmp"
+            : ((wv.aux_int == kBuiltinSiglongjmp && !triple.isOSWindows())
+                ? "siglongjmp"
+                : (triple.isOSWindows() ? "longjmp" : "_longjmp"));
         auto* ft = llvm::FunctionType::get(voidTy, {ptrTy, i32Ty}, false);
         llvm::FunctionCallee fc = mod.getOrInsertFunction(fnName, ft);
         if (auto* fn = llvm::dyn_cast<llvm::Function>(fc.getCallee())) fn->addFnAttr(llvm::Attribute::NoReturn);
