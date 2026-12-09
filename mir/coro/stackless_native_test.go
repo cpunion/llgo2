@@ -51,6 +51,73 @@ func TestGuard2HIRMIRDriftCaughtAtCompileTime(t *testing.T) {
 	}
 }
 
+// TestRuntimeRtHelperCallingMaySuspendIsLowered verifies that pure-Go runtime.rt*
+// functions (such as runtime.rtSynctestBubbleNew calling lockSynctest -> Gosched)
+// are properly coroutine-lowered rather than blanket-skipped, and that non-leaf
+// skipped functions calling a suspending function are caught by Guard 2.
+func TestRuntimeRtHelperCallingMaySuspendIsLowered(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg := hir.NewPackage("runtime", "runtime", "go1.26", spec.Fingerprint())
+	voidTid := hir.TypeID(0)
+
+	lockFn := mir.NewFunc("runtime.lockSynctest", spec)
+	m1 := lockFn.Emit(0, mir.OpCall, voidTid, 0, "runtime.Gosched", 0, 1, mir.ValueID(0))
+	lockFn.SetReturn(0, mir.NoValue, m1)
+
+	rtFn := mir.NewFunc("runtime.rtSynctestBubbleNew", spec)
+	m2 := rtFn.Emit(0, mir.OpCall, voidTid, 0, "runtime.lockSynctest", 0, 1, mir.ValueID(0))
+	m3 := rtFn.Emit(0, mir.OpCall, voidTid, 0, "runtime.unlockSynctest", 0, 2, m2)
+	rtFn.SetReturn(0, mir.NoValue, m3)
+
+	ext := &ExternalMaySuspend{
+		WholeProgram: true,
+		Funcs: map[string]bool{
+			"runtime.lockSynctest":        true,
+			"runtime.rtSynctestBubbleNew": true,
+		},
+		IfaceMethods: map[string]bool{},
+		ClosureSigs:  map[string]bool{},
+	}
+	res, err := LowerNativeStacklessUnit(
+		[]*mir.Func{lockFn, rtFn}, pkg,
+		map[string][]hir.TypeID{"runtime.lockSynctest": nil, "runtime.rtSynctestBubbleNew": nil},
+		map[string]hir.TypeID{"runtime.lockSynctest": voidTid, "runtime.rtSynctestBubbleNew": voidTid},
+		map[string]bool{},
+		ext, 8, "",
+	)
+	if err != nil {
+		t.Fatalf("LowerNativeStacklessUnit failed: %v", err)
+	}
+	foundLowered := false
+	for _, c := range res.Coros {
+		if c.OrigName == "runtime.rtSynctestBubbleNew" {
+			foundLowered = true
+			break
+		}
+	}
+	if !foundLowered {
+		t.Fatalf("expected runtime.rtSynctestBubbleNew to be coro-lowered (not blanket-skipped)")
+	}
+
+	// Non-leaf skipped function calling a suspending callee must be rejected by Guard 2.
+	badAtomic := mir.NewFunc("internal/runtime/atomic.BadSusp", spec)
+	mBad := badAtomic.Emit(0, mir.OpCall, voidTid, 0, "runtime.Gosched", 0, 1, mir.ValueID(0))
+	badAtomic.SetReturn(0, mir.NoValue, mBad)
+	_, err = LowerNativeStacklessUnit(
+		[]*mir.Func{badAtomic}, pkg,
+		map[string][]hir.TypeID{"internal/runtime/atomic.BadSusp": nil},
+		map[string]hir.TypeID{"internal/runtime/atomic.BadSusp": voidTid},
+		map[string]bool{},
+		ext, 8, "",
+	)
+	if err == nil || !strings.Contains(err.Error(), "mir/coro guard2") {
+		t.Fatalf("expected Guard 2 error for skipped non-leaf func calling Gosched, got: %v", err)
+	}
+}
+
 // TestGuard3TailCallPassthroughElimination verifies that pure tail-call wrappers
 // (such as $iface / $prom$iface thunks and forwarding wrappers with matching
 // return ABI, no defers, and no escaping stack allocas) skip $coro/$resume

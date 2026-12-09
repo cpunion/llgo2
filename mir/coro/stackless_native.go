@@ -402,15 +402,10 @@ func isVoidType(pkg *hir.Package, tid hir.TypeID) bool {
 	return k == hir.TypeVoid || k == hir.TypeInvalid
 }
 
-// isSkipLowerSym reports symbols that must remain plain non-coro functions
-// because they are low-level runtime machinery or leaf C suspend wrappers.
-func isSkipLowerSym(sym string) bool {
-	if strings.HasPrefix(sym, "runtime.rt") ||
-		strings.HasPrefix(sym, "internal/runtime/atomic.") ||
-		strings.HasPrefix(sym, "internal/bytealg.") ||
-		strings.HasPrefix(sym, "internal/cpu.") {
-		return true
-	}
+// isLeafWrapperSkipSym reports runtime/stdlib leaf suspend wrappers that simply
+// call a C leaf primitive (which sets tls->susp_frame directly) and return
+// immediately so their caller observes tls->susp_frame != nil.
+func isLeafWrapperSkipSym(sym string) bool {
 	switch sym {
 	case "runtime.Gosched", "time.Sleep", "runtime.timeSleep",
 		"runtime.poll_runtime_pollWait", "internal/poll.runtime_pollWait",
@@ -421,11 +416,22 @@ func isSkipLowerSym(sym string) bool {
 		"sync.runtime_notifyListWait",
 		"internal/synctest.Wait", "testing/synctest.Wait",
 		"runtime.goexit", "runtime.Goexit":
-		// Leaf wrappers simply call the C leaf primitive which sets tls->susp_frame
-		// directly and returns; their caller sees tls->susp_frame != nil immediately!
 		return true
 	}
 	return false
+}
+
+// isSkipLowerSym reports symbols that must remain plain non-coro functions
+// because they are low-level non-suspending runtime intrinsics or leaf C
+// suspend wrappers. Pure-Go runtime helpers (e.g. runtime.rtSynctestBubbleNew)
+// are NOT blanket-skipped so any suspending call inside them is properly lowered.
+func isSkipLowerSym(sym string) bool {
+	if strings.HasPrefix(sym, "internal/runtime/atomic.") ||
+		strings.HasPrefix(sym, "internal/bytealg.") ||
+		strings.HasPrefix(sym, "internal/cpu.") {
+		return true
+	}
+	return isLeafWrapperSkipSym(sym)
 }
 
 // LowerNativeStacklessUnit lowers a compilation unit into llgo2's 1A production
@@ -790,7 +796,7 @@ func LowerNativeStacklessUnit(
 				}
 				continue
 			}
-			if isSkipLowerSym(fn.Name) || IsNeverSuspendSym(fn.Name) {
+			if isLeafWrapperSkipSym(fn.Name) {
 				continue
 			}
 			for bi := range fn.Blocks {
