@@ -48,6 +48,15 @@ func main() {
 	case "monitor":
 		runMonitorCmd(os.Args[2:])
 		return
+	case "gdb":
+		runGDBCmd(os.Args[2:])
+		return
+	case "lldb":
+		runLLDBCmd(os.Args[2:])
+		return
+	case "debug":
+		runDebugCmd(os.Args[2:])
+		return
 	case "fmt", "doc", "mod", "work":
 		runGoPassthrough(sub, os.Args[2:])
 		return
@@ -959,6 +968,9 @@ Commands:
   run        compile and run Go program (or flash embedded board unless -emulator)
   flash      compile and flash embedded firmware to target board (-target, -port)
   monitor    attach to serial port and symbolize device panic addresses (-port, -baudrate)
+  debug      build with DWARF and launch debugger session (-backend auto|lldb|gdb|wasmtime|browser, -remote, -server, -load)
+  gdb        launch GNU GDB 12+ with LLGo2 pretty-printer plugin (-gdb)
+  lldb       launch LLDB 18+ / Apple LLDB with LLGo2 pretty-printer plugin (-lldb)
   cmptest    compile & run with llgo2 and compare against llgo.expect or go (-gen)
   install    compile and install packages to GOBIN
   test       compile and run tests (-v, -json, -run, -skip, -list, -bench, -count, -failfast, -shuffle, -cpuprofile, -memprofile, -args)
