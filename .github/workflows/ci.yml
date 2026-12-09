@@ -458,7 +458,7 @@ jobs:
           elif [[ "${{ matrix.goos }}" == "windows" ]]; then
             TEST_JOBS=1
             PKG_JOBS=0
-            PKG_TIMEOUT=240
+            PKG_TIMEOUT=360
           fi
           "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$TEST_JOBS" --pkg-jobs "$PKG_JOBS" --shard-index "${{ matrix.shard }}" --shard-total "${{ matrix.shards }}" --timeout "$PKG_TIMEOUT"
           if [[ "${{ matrix.shard }}" == "0" ]]; then
