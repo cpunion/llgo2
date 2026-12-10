@@ -549,6 +549,29 @@ typedef struct llgo2_gc_frame_1 {
 // coroutine unwind chain (susp_frame), cur_coro, cur_m, gc_mcache, and eh_catch_top!
 // Because Stage 3B stackless frames NEVER migrate OS threads mid-activation,
 // `&__llgo2_tls` is invariant across every function call!
+// Per-G lightweight LIFO data side-stack frame header (32B, 16B-aligned payload).
+// Holds non-escaping stackless-coroutine allocas whose addresses enter or survive
+// MaySuspend calls without allocating on the GC heap. Scanned precisely by GC
+// via the 64-bit pointer bitmap (up to 512B payload per frame).
+typedef struct llgo2_dstack_frame {
+    struct llgo2_dstack_frame* prev;       // +0: previous active frame on this G
+    uint64_t                   bitmap;     // +8: bit w = 1 iff 8-byte payload word w is a GC pointer
+    uint32_t                   nwords;     // +16: payload size in 8-byte words (<= 64)
+    uint32_t                   chunk_mark; // +20: 0 = fast inline pop, 1 = crosses back to prev chunk
+    uint64_t                   _reserved;  // +24: pads header to 32B for 16B-aligned payload
+} llgo2_dstack_frame;
+
+typedef struct llgo2_dstack_chunk {
+    struct llgo2_dstack_chunk* prev;       // older chunk in LIFO chain
+    struct llgo2_dstack_chunk* next;       // 1-chunk reusable lookahead cache
+    uint8_t*                   base;       // 16B-aligned payload start
+    uint8_t*                   end;        // payload end
+    uint8_t*                   saved_sp;   // saved bump ptr when overflowed or parked
+    llgo2_dstack_frame*        saved_top;  // active frame chain while G is parked (NULL while running on M)
+    uint32_t                   is_std;     // 1 = standard 4KiB poolable chunk, 0 = oversized malloc
+    uint32_t                   _pad;
+} llgo2_dstack_chunk;
+
 typedef struct llgo2_tls_state {
     llgo2_gc_frame*        gc_frame;            // +0
     llgo2_coro_frame_hdr*  susp_frame;          // +8
@@ -558,17 +581,30 @@ typedef struct llgo2_tls_state {
     void*                  eh_catch_top;        // +40
     int32_t                no_suspend_depth;    // +48 Guard 1: >0 -> park on M (detach P) instead of stackless suspend
     int32_t                no_suspend_expected; // +52 Guard 1: >0 inside known boundaries (reflect/EH/export)
+    uint8_t*               dstack_sp;           // +56 Per-G LIFO data side-stack bump pointer
+    uint8_t*               dstack_end;          // +64 Per-G LIFO data side-stack chunk end
+    llgo2_dstack_frame*    dstack_top;          // +72 Per-G LIFO data side-stack active frame chain
+    llgo2_dstack_chunk*    dstack_cur;          // +80 Per-G LIFO data side-stack active chunk
 } llgo2_tls_state;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && UINTPTR_MAX > 0xFFFFFFFFu
 _Static_assert(sizeof(llgo2_gc_frame) == 16, "llgo2_gc_frame ABI size");
 _Static_assert(sizeof(llgo2_gc_range_root) == 24, "llgo2_gc_range_root ABI size");
 _Static_assert(offsetof(llgo2_gc_frame_1, slot0) == 16, "llgo2_gc_frame_1.slot0 ABI offset");
+_Static_assert(sizeof(llgo2_dstack_frame) == 32, "llgo2_dstack_frame ABI size");
+_Static_assert(offsetof(llgo2_dstack_frame, prev) == 0, "llgo2_dstack_frame.prev ABI offset");
+_Static_assert(offsetof(llgo2_dstack_frame, bitmap) == 8, "llgo2_dstack_frame.bitmap ABI offset");
+_Static_assert(offsetof(llgo2_dstack_frame, nwords) == 16, "llgo2_dstack_frame.nwords ABI offset");
+_Static_assert(offsetof(llgo2_dstack_frame, chunk_mark) == 20, "llgo2_dstack_frame.chunk_mark ABI offset");
 _Static_assert(offsetof(llgo2_tls_state, gc_frame) == 0, "tls.gc_frame ABI offset");
 _Static_assert(offsetof(llgo2_tls_state, susp_frame) == 8, "tls.susp_frame ABI offset");
 _Static_assert(offsetof(llgo2_tls_state, cur_coro) == 16, "tls.cur_coro ABI offset");
 _Static_assert(offsetof(llgo2_tls_state, no_suspend_depth) == 48, "tls.no_suspend_depth ABI offset");
 _Static_assert(offsetof(llgo2_tls_state, no_suspend_expected) == 52, "tls.no_suspend_expected ABI offset");
+_Static_assert(offsetof(llgo2_tls_state, dstack_sp) == 56, "tls.dstack_sp ABI offset");
+_Static_assert(offsetof(llgo2_tls_state, dstack_end) == 64, "tls.dstack_end ABI offset");
+_Static_assert(offsetof(llgo2_tls_state, dstack_top) == 72, "tls.dstack_top ABI offset");
+_Static_assert(offsetof(llgo2_tls_state, dstack_cur) == 80, "tls.dstack_cur ABI offset");
 _Static_assert(offsetof(llgo2_tls_state, cur_m) == 24, "tls.cur_m ABI offset");
 _Static_assert(offsetof(llgo2_tls_state, gc_mcache) == 32, "tls.gc_mcache ABI offset");
 #endif
@@ -752,6 +788,7 @@ typedef struct llgo2_coro {
     uint64_t              gid;
     uint64_t              creator_gid;
     uintptr_t             creator_pc;
+    llgo2_dstack_chunk*   dstack_cur;     // Lazily allocated Per-G LIFO data side-stack chunk (NULL if unused)
     llgo2_synctest_bubble* bubble;
     llgo2_select_node*    select_nodes;   // Lazily allocated ONLY if legacy select used!
     void*                 prof_label;
@@ -806,6 +843,7 @@ typedef struct llgo2_chan {
     bool               has_handoff;
     void*              select_recv_tag;
     llgo2_select_node* select_head;
+    llgo2_dstack_chunk*   dstack_cur;     // Lazily allocated Per-G LIFO data side-stack chunk (NULL if unused)
     llgo2_synctest_bubble* bubble;
 } llgo2_chan;
 
@@ -910,11 +948,13 @@ typedef struct llgo2_eh_catch_slot {
     void*                       defer_fp;
     int32_t                     saved_ns_depth;
     int32_t                     saved_ns_expected;
+    llgo2_dstack_frame*         saved_dstack_top;
 } llgo2_eh_catch_slot;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && UINTPTR_MAX > 0xFFFFFFFFu
-_Static_assert(sizeof(llgo2_eh_catch_slot) == 5u * sizeof(int64_t), "llgo2_eh_catch_slot ABI size");
+_Static_assert(sizeof(llgo2_eh_catch_slot) == 6u * sizeof(int64_t), "llgo2_eh_catch_slot ABI size");
 _Static_assert(offsetof(llgo2_eh_catch_slot, saved_ns_depth) == 32, "llgo2_eh_catch_slot.saved_ns_depth ABI offset");
+_Static_assert(offsetof(llgo2_eh_catch_slot, saved_dstack_top) == 40, "llgo2_eh_catch_slot.saved_dstack_top ABI offset");
 #endif
 
 LLGO2_RT_EXT LLGO2_TLS llgo2_eh_catch_slot* tls_eh_catch_top;
@@ -1230,6 +1270,10 @@ void  __llgo2_coro_save_frame(void* frame, const void* local_frame, int64_t nbyt
 void  __llgo2_coro_copy_payload(void* dst, const void* src, int64_t nbytes);
 void  __llgo2_coro_nosuspend_enter(void);
 void  __llgo2_coro_nosuspend_exit(void);
+void* __llgo2_dstack_push_slow(llgo2_tls_state* tls, uint64_t payload_bytes, uint64_t bitmap);
+void  __llgo2_dstack_pop_slow(llgo2_tls_state* tls, llgo2_dstack_frame* frame);
+void  __llgo2_dstack_unwind_to(llgo2_dstack_frame* target);
+LLGO2_RT_EXT void llgo2_dstack_release_all(llgo2_dstack_chunk* cur);
 LLGO2_RT_EXT void llgo2_coro_park_on_m_fallback(llgo2_coro* cur, void* ret_out);
 void* __llgo2_coro_get_susp(void);
 void* __llgo2_coro_take_susp(void);

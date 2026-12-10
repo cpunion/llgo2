@@ -790,9 +790,13 @@ func TestStacklessNoEscapePostSuspendStaysStack(t *testing.T) {
 		return res.Coros[0].BodyFunc
 	}
 
-	hasKeyHeapAlloc := func(f *mir.Func) bool {
+	hasKeyPromoted := func(f *mir.Func) bool {
 		for i := range f.Values {
-			if f.Values[i].Op == mir.OpHeapAlloc && f.Values[i].AuxSym == "key" {
+			v := &f.Values[i]
+			if v.AuxSym != "key" {
+				continue
+			}
+			if v.Op == mir.OpHeapAlloc || v.Op == mir.OpUnsafeAdd {
 				return true
 			}
 		}
@@ -800,13 +804,13 @@ func TestStacklessNoEscapePostSuspendStaysStack(t *testing.T) {
 	}
 
 	posBody := buildAndLower("demo.noescapePostSuspend", false)
-	if hasKeyHeapAlloc(posBody) {
-		t.Fatalf("expected abi.NoEscape(&key) after last suspend to keep key on stack:\n%s", posBody.Format())
+	if hasKeyPromoted(posBody) {
+		t.Fatalf("expected abi.NoEscape(&key) after last suspend to keep key on OS stack:\n%s", posBody.Format())
 	}
 
 	negBody := buildAndLower("demo.noescapeBeforeSuspend", true)
-	if !hasKeyHeapAlloc(negBody) {
-		t.Fatalf("expected abi.NoEscape(&key) with live pointer alloc before reachable suspend to promote to OpHeapAlloc:\n%s", negBody.Format())
+	if !hasKeyPromoted(negBody) {
+		t.Fatalf("expected abi.NoEscape(&key) with live pointer alloc before reachable suspend to promote off OS stack (dstack/heap):\n%s", negBody.Format())
 	}
 }
 
@@ -928,7 +932,7 @@ func TestNativeCoroSpillSlotColoring(t *testing.T) {
 
 	sites := []mir.ValueID{r1, r2, r3, r4}
 	liveAcross := computeLiveAcrossSuspends(fn, sites)
-	fl := buildNativeFrameLayout(fn, pkg, sites, liveAcross, false, 8)
+	fl := buildNativeFrameLayout(fn, pkg, sites, liveAcross, false, false, 8)
 
 	f1, ok1 := fl.SpillField[a1]
 	f2, ok2 := fl.SpillField[a2]
@@ -942,5 +946,61 @@ func TestNativeCoroSpillSlotColoring(t *testing.T) {
 	// Frame should have 4 header fields + 1 chan param + 1 coalesced int slot = 6 fields (40 bytes).
 	if len(fl.Fields) != 6 {
 		t.Fatalf("expected 6 packed frame fields (4 hdr + ch + 1 colored int), got %d (size=%d)", len(fl.Fields), fl.Size)
+	}
+}
+
+func TestPromoteUnsafeAllocasUsesDStackAndVerifies(t *testing.T) {
+	pkg := &hir.Package{
+		Types: []hir.TypeDesc{
+			{Kind: hir.TypeInvalid},
+			{Kind: hir.TypeInt64, Size: 8, Align: 8},
+			{Kind: hir.TypeUnsafePtr, Size: 8, Align: 8, PtrBytes: 8, HasPointers: true},
+			{
+				Kind: hir.TypeStruct, Size: 16, Align: 8, PtrBytes: 8, HasPointers: true,
+				Fields: []hir.FieldDesc{
+					{Type: 2, Offset: 0},
+					{Type: 1, Offset: 8},
+				},
+			},
+		},
+	}
+	spec := &target.Spec{GOOS: "linux", GOARCH: "amd64", PointerSize: 8, GoWordSize: 8}
+	fn := mir.NewFunc("test.dstackCaller", spec)
+	pPtr := fn.Emit(0, mir.OpParam, 2, 0, "p", 0, 1)
+	slot := fn.Emit(0, mir.OpAlloc, 3, 0, "guard", 0, 1, 0)
+	f0 := fn.Emit(0, mir.OpFieldAddr, 3, 0, "", 0, 1, slot)
+	m1 := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 1, f0, pPtr, slot)
+	call := fn.Emit(0, mir.OpCall, 0, 0, "test.maySuspend", 0, 2, slot, m1)
+	fn.SetReturn(0, mir.NoValue, call)
+
+	if err := mir.Verify(fn); err != nil {
+		t.Fatalf("initial mir.Verify failed: %v", err)
+	}
+
+	promoteUnsafeAllocasForStackless(fn, pkg, []mir.ValueID{call}, 8, nil, nil, true)
+
+	if err := mir.Verify(fn); err != nil {
+		t.Fatalf("post-dstack mir.Verify failed: %v", err)
+	}
+	hasPush, hasPop, hasHeap := false, false, false
+	for i := range fn.Values {
+		v := &fn.Values[i]
+		if v.Op == mir.OpForeignCall && v.AuxSym == "__llgo2_dstack_push" {
+			hasPush = true
+			// Verify bitmap arg (arg 1) marks word 0 (bit 0 = 1) and NOT word 1.
+			args := fn.ValueArgs(mir.ValueID(i))
+			if len(args) < 2 || fn.Values[args[1]].AuxInt != 1 {
+				t.Fatalf("expected exact dstack bitmap=1, got %d", fn.Values[args[1]].AuxInt)
+			}
+		}
+		if v.Op == mir.OpForeignCall && v.AuxSym == "__llgo2_dstack_pop" {
+			hasPop = true
+		}
+		if v.Op == mir.OpHeapAlloc {
+			hasHeap = true
+		}
+	}
+	if !hasPush || !hasPop || hasHeap {
+		t.Fatalf("expected dstack push=%v pop=%v heap=%v", hasPush, hasPop, hasHeap)
 	}
 }

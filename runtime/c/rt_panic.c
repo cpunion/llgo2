@@ -779,6 +779,7 @@ void __llgo2_eh_enter_lpad(void* raw_slot, void* raw_ue, void* defer_fp) {
     if (!s->active) {
         __llgo2_tls.no_suspend_depth = s->saved_ns_depth;
         __llgo2_tls.no_suspend_expected = s->saved_ns_expected;
+        __llgo2_dstack_unwind_to(s->saved_dstack_top);
         s->prev = tls_eh_catch_top;
         tls_eh_catch_top = s;
         s->active = 1;
@@ -789,6 +790,7 @@ void __llgo2_eh_enter_lpad(void* raw_slot, void* raw_ue, void* defer_fp) {
         }
         __llgo2_tls.no_suspend_depth = s->saved_ns_depth + 1;
         __llgo2_tls.no_suspend_expected = s->saved_ns_expected + 1;
+        __llgo2_dstack_unwind_to(s->saved_dstack_top);
     }
     if (ex) {
         ex->is_fault = 0;

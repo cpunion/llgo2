@@ -156,31 +156,35 @@ void emit_make_interface(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
     } else if (fctx.elidedCopyLoad[valId]) {
         llvm::Value* srcPtr = llvals[fctx.arg_of(wf.values[valId], 0)];
         uint32_t vtid = wf.values[valId].type;
-        llvm::Type* ldTy = ul.toLLVMType(vtid);
-        int64_t sz = (ldTy && ldTy->isSized())
-            ? static_cast<int64_t>(mod.getDataLayout().getTypeAllocSize(ldTy)) : 8;
-        if (sz <= 0) sz = 8;
-        int64_t pd = (vtid < ul.types.size()) ? ul.types[vtid].ptr_data : 0;
-        uint64_t bm = (vtid < ul.types.size()) ? ul.types[vtid].bitmap : 0;
-        auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
-        if (stackBox && ldTy && ldTy->isSized()) {
-            llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
-            dataPtr = eb.CreateAlloca(ldTy);
-            if (pd > 0) {
-                eb.CreateStore(llvm::Constant::getNullValue(ldTy), dataPtr);
-            }
-            if (srcPtr) {
-                builder.CreateMemMove(dataPtr, llvm::MaybeAlign(1), srcPtr, llvm::MaybeAlign(1),
-                    llvm::ConstantInt::get(i64Ty, sz));
-            }
+        if (vtid < ul.types.size() && ul.types[vtid].size == 0) {
+            dataPtr = mod.getOrInsertGlobal("__llgo2_zerobase", llvm::Type::getInt8Ty(sess->ctx));
         } else {
-            dataPtr = emit_gc_alloc_for_type(fctx, vtid, sz, pd, bm);
-            if (srcPtr) {
+            llvm::Type* ldTy = ul.toLLVMType(vtid);
+            int64_t sz = (ldTy && ldTy->isSized())
+                ? static_cast<int64_t>(mod.getDataLayout().getTypeAllocSize(ldTy)) : 8;
+            if (sz <= 0) sz = 8;
+            int64_t pd = (vtid < ul.types.size()) ? ul.types[vtid].ptr_data : 0;
+            uint64_t bm = (vtid < ul.types.size()) ? ul.types[vtid].bitmap : 0;
+            auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+            if (stackBox && ldTy && ldTy->isSized()) {
+                llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
+                dataPtr = eb.CreateAlloca(ldTy);
                 if (pd > 0) {
-                    emit_wb_memmove(fctx, dataPtr, srcPtr, llvm::ConstantInt::get(i64Ty, sz));
-                } else {
+                    eb.CreateStore(llvm::Constant::getNullValue(ldTy), dataPtr);
+                }
+                if (srcPtr) {
                     builder.CreateMemMove(dataPtr, llvm::MaybeAlign(1), srcPtr, llvm::MaybeAlign(1),
                         llvm::ConstantInt::get(i64Ty, sz));
+                }
+            } else {
+                dataPtr = emit_gc_alloc_for_type(fctx, vtid, sz, pd, bm);
+                if (srcPtr) {
+                    if (pd > 0) {
+                        emit_wb_memmove(fctx, dataPtr, srcPtr, llvm::ConstantInt::get(i64Ty, sz));
+                    } else {
+                        builder.CreateMemMove(dataPtr, llvm::MaybeAlign(1), srcPtr, llvm::MaybeAlign(1),
+                            llvm::ConstantInt::get(i64Ty, sz));
+                    }
                 }
             }
         }
@@ -188,6 +192,9 @@ void emit_make_interface(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
         dataPtr = val;
     } else if (val) {
         uint32_t vtid = wf.values[valId].type;
+        if (vtid < ul.types.size() && ul.types[vtid].size == 0) {
+            dataPtr = mod.getOrInsertGlobal("__llgo2_zerobase", llvm::Type::getInt8Ty(sess->ctx));
+        } else {
         uint8_t vkind = (vtid < ul.types.size()) ? ul.types[vtid].kind : 0;
         int64_t sz = (vtid < ul.types.size()) ? ul.types[vtid].size : 8;
         if (sz <= 0) sz = 8;
@@ -276,6 +283,7 @@ void emit_make_interface(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
             } else {
                 emit_wb_store(fctx, dataPtr, val, false);
             }
+        }
         }
     } else {
         dataPtr = llvm::ConstantPointerNull::get(ptrTy);

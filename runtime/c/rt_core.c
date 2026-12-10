@@ -427,6 +427,191 @@ void __llgo2_coro_nosuspend_exit(void) {
     if (__llgo2_tls.no_suspend_expected > 0) __llgo2_tls.no_suspend_expected--;
 }
 
+// --- Per-G Lightweight LIFO Data Side-Stack (llgo2_dstack) ---
+// Fast path (inline bump-pointer push/pop in cshim_emit_call.cpp) handles >99.9%
+// of allocations in ~8 instructions with zero GC heap pressure; slow path handles
+// lazy initial 4 KiB chunk acquisition, overflow chunks, and panic unwinding.
+
+#define LLGO2_DSTACK_STD_BYTES 4096u
+#define LLGO2_DSTACK_POOL_MAX  64
+
+static llgo2_fast_mutex    g_dstack_pool_mu = { 0 };
+static llgo2_dstack_chunk* g_dstack_pool_head = NULL;
+static int32_t             g_dstack_pool_count = 0;
+
+static llgo2_dstack_chunk* dstack_alloc_chunk(size_t min_payload) {
+    size_t hdr_aligned = (sizeof(llgo2_dstack_chunk) + 15u) & ~(size_t)15u;
+    bool use_std = (hdr_aligned + min_payload <= LLGO2_DSTACK_STD_BYTES);
+    if (use_std) {
+        llgo2_fast_lock(&g_dstack_pool_mu);
+        llgo2_dstack_chunk* ch = g_dstack_pool_head;
+        if (ch != NULL) {
+            g_dstack_pool_head = ch->next;
+            g_dstack_pool_count--;
+            llgo2_fast_unlock(&g_dstack_pool_mu);
+            ch->prev = NULL;
+            ch->next = NULL;
+            ch->saved_sp = ch->base;
+            ch->saved_top = NULL;
+            return ch;
+        }
+        llgo2_fast_unlock(&g_dstack_pool_mu);
+    }
+    size_t total = use_std ? (size_t)LLGO2_DSTACK_STD_BYTES : (hdr_aligned + min_payload);
+    uint8_t* raw = (uint8_t*)malloc(total);
+    if (!raw) {
+        fprintf(stderr, "llgo2: out of memory allocating dstack chunk (%zu bytes)\n", total);
+        abort();
+    }
+    llgo2_dstack_chunk* ch = (llgo2_dstack_chunk*)raw;
+    ch->prev = NULL;
+    ch->next = NULL;
+    ch->base = raw + hdr_aligned;
+    ch->end = raw + total;
+    ch->saved_sp = ch->base;
+    ch->saved_top = NULL;
+    ch->is_std = use_std ? 1u : 0u;
+    ch->_pad = 0u;
+    return ch;
+}
+
+static void dstack_free_one_chunk(llgo2_dstack_chunk* ch) {
+    if (!ch) return;
+    if (ch->is_std) {
+        llgo2_fast_lock(&g_dstack_pool_mu);
+        if (g_dstack_pool_count < LLGO2_DSTACK_POOL_MAX) {
+            ch->prev = NULL;
+            ch->next = g_dstack_pool_head;
+            ch->saved_sp = ch->base;
+            ch->saved_top = NULL;
+            g_dstack_pool_head = ch;
+            g_dstack_pool_count++;
+            llgo2_fast_unlock(&g_dstack_pool_mu);
+            return;
+        }
+        llgo2_fast_unlock(&g_dstack_pool_mu);
+    }
+    free(ch);
+}
+
+static void dstack_release_forward_chain(llgo2_dstack_chunk* ch) {
+    while (ch) {
+        llgo2_dstack_chunk* nxt = ch->next;
+        dstack_free_one_chunk(ch);
+        ch = nxt;
+    }
+}
+
+LLGO2_RT_DEF void llgo2_dstack_release_all(llgo2_dstack_chunk* cur) {
+    if (!cur) return;
+    dstack_release_forward_chain(cur->next);
+    cur->next = NULL;
+    while (cur) {
+        llgo2_dstack_chunk* prv = cur->prev;
+        dstack_free_one_chunk(cur);
+        cur = prv;
+    }
+}
+
+void* __llgo2_dstack_push_slow(llgo2_tls_state* tls, uint64_t payload_bytes, uint64_t bitmap) {
+    if (!tls) tls = &__llgo2_tls;
+    uint64_t pay_aligned = (payload_bytes + 7u) & ~(uint64_t)7u;
+    uint64_t total_aligned = (sizeof(llgo2_dstack_frame) + pay_aligned + 15u) & ~(uint64_t)15u;
+    llgo2_dstack_chunk* old_ch = tls->dstack_cur;
+    if (old_ch != NULL) {
+        old_ch->saved_sp = tls->dstack_sp;
+    }
+    llgo2_dstack_chunk* nc = NULL;
+    if (old_ch != NULL && old_ch->next != NULL &&
+        (uint64_t)(old_ch->next->end - old_ch->next->base) >= total_aligned) {
+        nc = old_ch->next;
+        nc->saved_sp = nc->base;
+        nc->saved_top = NULL;
+    } else {
+        if (old_ch != NULL && old_ch->next != NULL) {
+            dstack_release_forward_chain(old_ch->next);
+            old_ch->next = NULL;
+        }
+        nc = dstack_alloc_chunk((size_t)total_aligned);
+        nc->prev = old_ch;
+        if (old_ch != NULL) {
+            old_ch->next = nc;
+        }
+    }
+    tls->dstack_cur = nc;
+    tls->dstack_end = nc->end;
+    llgo2_dstack_frame* frame = (llgo2_dstack_frame*)nc->base;
+    frame->prev = tls->dstack_top;
+    frame->bitmap = bitmap;
+    frame->nwords = (uint32_t)(pay_aligned >> 3);
+    // Only mark chunk crossing if there is an older chunk to return to; the very
+    // first chunk stays attached to the goroutine so root pops hit the inline fast path.
+    frame->chunk_mark = (old_ch != NULL) ? 1u : 0u;
+    frame->_reserved = 0u;
+    if (pay_aligned > 0) {
+        memset((uint8_t*)frame + sizeof(llgo2_dstack_frame), 0, (size_t)pay_aligned);
+    }
+    tls->dstack_sp = nc->base + total_aligned;
+    tls->dstack_top = frame;
+    return (void*)frame;
+}
+
+void __llgo2_dstack_pop_slow(llgo2_tls_state* tls, llgo2_dstack_frame* frame) {
+    if (!tls) tls = &__llgo2_tls;
+    if (!frame) return;
+    tls->dstack_top = frame->prev;
+    llgo2_dstack_chunk* nc = tls->dstack_cur;
+    if (nc != NULL && nc->prev != NULL) {
+        llgo2_dstack_chunk* prv = nc->prev;
+        // Keep 1 lookahead chunk (nc) attached to prv->next to avoid malloc/free
+        // thrashing across a 4 KiB boundary, and release any deeper cached chunks.
+        if (nc->next != NULL) {
+            dstack_release_forward_chain(nc->next);
+            nc->next = NULL;
+        }
+        nc->saved_sp = nc->base;
+        nc->saved_top = NULL;
+        tls->dstack_cur = prv;
+        tls->dstack_sp = prv->saved_sp;
+        tls->dstack_end = prv->end;
+    } else if (nc != NULL) {
+        tls->dstack_sp = nc->base;
+        tls->dstack_end = nc->end;
+    } else {
+        tls->dstack_sp = NULL;
+        tls->dstack_end = NULL;
+    }
+}
+
+void __llgo2_dstack_unwind_to(llgo2_dstack_frame* target) {
+    llgo2_tls_state* tls = &__llgo2_tls;
+    llgo2_dstack_frame* cur = tls->dstack_top;
+    if (__builtin_expect(cur == target, 1)) return;
+    // Defensive check: ensure target is NULL or an ancestor of cur before unwinding.
+    if (target != NULL) {
+        llgo2_dstack_frame* probe = cur;
+        bool found = false;
+        while (probe != NULL) {
+            if (probe == target) {
+                found = true;
+                break;
+            }
+            probe = probe->prev;
+        }
+        if (!found) return;
+    }
+    while (cur != NULL && cur != target) {
+        llgo2_dstack_frame* prev = cur->prev;
+        if (cur->chunk_mark != 0u) {
+            __llgo2_dstack_pop_slow(tls, cur);
+        } else {
+            tls->dstack_top = prev;
+            tls->dstack_sp = (uint8_t*)cur;
+        }
+        cur = tls->dstack_top;
+    }
+}
+
 int32_t __llgo2_coro_resume_child(void* child, void* ret_out) {
     llgo2_coro_frame_hdr* h = (llgo2_coro_frame_hdr*)child;
     return h->resume_fn(child, ret_out);

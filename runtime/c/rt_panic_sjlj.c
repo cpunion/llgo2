@@ -130,6 +130,7 @@ typedef jmp_buf llgo2_jmp_buf;
 typedef struct llgo2_panic_frame {
     struct llgo2_panic_frame* prev;
     llgo2_gc_frame*           saved_gc_frame;
+    llgo2_dstack_frame*       saved_dstack_top;
     llgo2_iface               val;
     llgo2_defer_entry*        defers;
     int64_t                   defers_len;
@@ -158,6 +159,9 @@ typedef struct llgo2_panic_frame {
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(llgo2_panic_frame) <= 96u * sizeof(uint64_t), "llgo2_panic_frame exceeds 768B LLVM alloca");
+#if UINTPTR_MAX > 0xFFFFFFFFu
+_Static_assert(offsetof(llgo2_panic_frame, saved_dstack_top) == 16, "llgo2_panic_frame.saved_dstack_top ABI offset");
+#endif
 #endif
 
 static inline void sjlj_free_snap(llgo2_panic_frame* f) {
@@ -299,6 +303,7 @@ void* __llgo2_coro_panic_enter(void* raw_frame, void* coro_frame) {
     f->defer_fp = sjlj_caller_fp();
 #endif
     f->saved_gc_frame = __llgo2_tls.gc_frame;
+    f->saved_dstack_top = __llgo2_tls.dstack_top;
     f->saved_ns_depth = __llgo2_tls.no_suspend_depth;
     f->saved_ns_expected = __llgo2_tls.no_suspend_expected;
     f->prev = sjlj_panic_top_get();
@@ -356,6 +361,7 @@ void* __llgo2_panic_push(void* raw_frame) {
     f->defer_fp = sjlj_caller_fp();
 #endif
     f->saved_gc_frame = __llgo2_tls.gc_frame;
+    f->saved_dstack_top = __llgo2_tls.dstack_top;
     f->saved_ns_depth = __llgo2_tls.no_suspend_depth;
     f->saved_ns_expected = __llgo2_tls.no_suspend_expected;
     f->prev = sjlj_panic_top_get();
@@ -385,6 +391,7 @@ void* __llgo2_panic_push_resume(void* raw_frame) {
     f->snap_len = 0;
 #endif
     f->saved_gc_frame = __llgo2_tls.gc_frame;
+    f->saved_dstack_top = __llgo2_tls.dstack_top;
     f->saved_ns_depth = __llgo2_tls.no_suspend_depth;
     f->saved_ns_expected = __llgo2_tls.no_suspend_expected;
     f->prev = sjlj_panic_top_get();
@@ -564,6 +571,7 @@ static void sjlj_prepare_frame_throw(llgo2_panic_frame* f, void* vtable, void* d
     (void)inh_pcs; (void)inh_fps; (void)inh_len;
 #endif
     __llgo2_tls.gc_frame = f->saved_gc_frame;
+    __llgo2_dstack_unwind_to(f->saved_dstack_top);
     __llgo2_tls.no_suspend_depth = f->saved_ns_depth;
     __llgo2_tls.no_suspend_expected = f->saved_ns_expected;
 }

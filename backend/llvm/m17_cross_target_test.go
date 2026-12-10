@@ -166,13 +166,21 @@ func ExerciseMaps(xs []string) int {
 				Target:    spec,
 				Sources:   []frontend.SourceFile{{Name: "cross.go", Src: src}},
 				Backend:   be,
-				Opts:      backend.Options{OptLevel: backend.OptO2, EmitObject: true},
+				Opts:      backend.Options{OptLevel: backend.OptO2, EmitIR: tc.goos == "windows", EmitObject: true},
 			})
 			if err != nil {
 				t.Fatalf("CompilePackage(%s) failed: %v", tc.name, err)
 			}
 			if len(res.Object) < 64 || !bytes.HasPrefix(res.Object, tc.wantMagic) {
 				t.Fatalf("%s: unexpected object output (len=%d)", tc.name, len(res.Object))
+			}
+			if tc.goos == "windows" {
+				if !strings.Contains(res.IR, "comdat any") {
+					t.Fatalf("%s: expected COFF COMDAT groups on linkonce_odr definitions", tc.name)
+				}
+				if bytes.Contains(res.Object, []byte(".weak.__llgo2_rt.")) || bytes.Contains(res.Object, []byte(".weak.__llgo2_gcdata.")) {
+					t.Fatalf("%s: unexpected COFF non-COMDAT .weak.*.default.* fallback symbol in object", tc.name)
+				}
 			}
 		})
 	}
