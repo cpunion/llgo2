@@ -473,4 +473,140 @@ func main() {
 			t.Fatalf("unexpected output: %s", out)
 		}
 	})
+
+	t.Run("lazy_gc_sentinel_nosink_over32_safepoints", func(t *testing.T) {
+		// Regression: acyclic function with K=5 (<=6, >4 -> Wave 6 !anyMayPInCycle),
+		// >32 active safepoints (so sinkLazyStores == false while useLazyPush == true),
+		// a fast-path return, one-shot terminal scopedPushPopCB arms, and multi-call
+		// arms merging into a shared return. Previously lazyNeedsSentinel stayed false
+		// when !sinkLazyStores, causing scopedPushPopCB to skip restoring
+		// frameAI->prev = lazySentinel and crashing in emitLazyExitPop on a NULL
+		// gcSlotAI dereference (reproducing wasmvm integerAMD64Core).
+		const src = `package main
+
+import (
+	"fmt"
+	"runtime"
+)
+
+type box struct{ v int }
+
+type emitter struct {
+	buf                []byte
+	p1, p2, p3, p4, p5 *box
+}
+
+//go:noinline
+func (e *emitter) emit1(op byte) { e.buf = append(e.buf, op) }
+
+//go:noinline
+func (e *emitter) emit2(a, b byte) { e.buf = append(e.buf, a, b) }
+
+//go:noinline
+func (e *emitter) emit3(a, b, c byte) { e.buf = append(e.buf, a, b, c) }
+
+//go:noinline
+func (e *emitter) emitGC(op byte) {
+	e.buf = append(e.buf, op)
+	runtime.GC()
+}
+
+//go:noinline
+func dispatchOver32SP(e *emitter, op int, x byte) int {
+	if op == 0 {
+		return 0
+	}
+	// 5 freshly loaded heap pointers (not caller params -> K=5 GC slots, exercising
+	// Wave 6's K>4 !anyMayPInCycle path with activeSPSet.size()>32 so sinkLazyStores==false).
+	p1, p2, p3, p4, p5 := e.p1, e.p2, e.p3, e.p4, e.p5
+	switch op {
+	case 1:
+		// One-shot terminal safepoint -> scopedPushPopCB!
+		e.emit1(x)
+	case 2:
+		e.emitGC(x + 1)
+	case 3:
+		e.emit1(x)
+		e.emit2(x, 3)
+		e.emit3(x, 3, 1)
+	case 4:
+		e.emit2(x, 4)
+		e.emit1(4)
+		e.emit3(4, x, 2)
+	case 5:
+		e.emit3(x, 5, 1)
+		e.emit1(5)
+		e.emit2(5, x)
+	case 6:
+		e.emit1(6)
+		e.emit3(x, 6, 2)
+		e.emit2(6, x)
+	case 7:
+		e.emit2(7, x)
+		e.emit3(7, x, 3)
+		e.emit1(7)
+	case 8:
+		e.emit3(8, x, 4)
+		e.emit2(x, 8)
+		e.emit1(8)
+	case 9:
+		e.emit1(9)
+		e.emit2(9, x)
+		e.emit1(x + 9)
+		e.emit3(9, 1, x)
+	case 10:
+		e.emit2(10, x)
+		e.emit1(x + 10)
+		e.emit2(x, 10)
+		e.emit3(10, 2, x)
+	case 11:
+		e.emit3(11, x, 1)
+		e.emit2(11, x)
+		e.emit3(x, 11, 2)
+	case 12:
+		e.emit1(12)
+		e.emit1(x + 12)
+		e.emit2(12, x)
+		e.emit3(12, x, 3)
+	case 13:
+		e.emit2(x, 13)
+		e.emit2(13, x)
+		e.emit1(13)
+		e.emit3(x, 13, 4)
+	case 14:
+		e.emitGC(14)
+		e.emit2(14, x)
+		e.emit3(14, x, 5)
+	default:
+		return -1
+	}
+	return p1.v + p2.v + p3.v + p4.v + p5.v
+}
+
+func main() {
+	e := &emitter{
+		p1: &box{1}, p2: &box{2}, p3: &box{3}, p4: &box{4}, p5: &box{5},
+	}
+	if dispatchOver32SP(e, 0, 1) != 0 {
+		panic("op 0 should return 0")
+	}
+	for op := 1; op <= 14; op++ {
+		if got := dispatchOver32SP(e, op, byte(op)); got != 15 {
+			panic(fmt.Sprintf("op %d got %d", op, got))
+		}
+	}
+	if dispatchOver32SP(e, 99, 0) != -1 {
+		panic("op 99 should return -1")
+	}
+	if len(e.buf) != 82 {
+		panic(fmt.Sprintf("unexpected len(e.buf)=%d", len(e.buf)))
+	}
+	fmt.Println("LAZY_SENTINEL_NOSINK_OK")
+}
+`
+		out := buildAndRun(t, "lazy_sentinel_nosink", "m43lazysent", src, backend.OptO3)
+		if !strings.Contains(out, "LAZY_SENTINEL_NOSINK_OK") {
+			t.Fatalf("unexpected output: %s", out)
+		}
+	})
 }

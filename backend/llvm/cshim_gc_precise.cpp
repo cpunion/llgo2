@@ -2155,24 +2155,6 @@ void lowerFunctionGCFrame(llvm::Function& F,
         }
         if (allDom) {
             sinkLazyStores = true;
-            if (useLazyPush) {
-                if (!lpads.empty()) {
-                    lazyNeedsSentinel = true;
-                }
-                for (const auto& kv : lazyPushAtCB) {
-                    if (kv.second.first) { lazyNeedsSentinel = true; break; }
-                }
-                if (!lazyNeedsSentinel) {
-                    for (const auto& [RI, mayP, mustP] : lazyRetInfo) {
-                        if (mayP && !mustP) { lazyNeedsSentinel = true; break; }
-                    }
-                }
-                if (!lazyNeedsSentinel) {
-                    for (const auto& [RsI, mayP, mustP] : lazyResumeInfo) {
-                        if (mayP && !mustP) { lazyNeedsSentinel = true; break; }
-                    }
-                }
-            }
         }
     }
     if (useLazyPush && K > 6 && !sinkLazyStores) {
@@ -2180,6 +2162,28 @@ void lowerFunctionGCFrame(llvm::Function& F,
     }
     if (!useLazyPush) {
         scopedPushPopCB.clear();
+    } else {
+        // Compute lazyNeedsSentinel whenever useLazyPush is active (both when
+        // sinkLazyStores is true and when sinkLazyStores is false, e.g. acyclic
+        // functions with >32 active safepoints), so scopedPushPopCB always
+        // restores frameAI->prev = lazySentinel before merging into any exit
+        // or push site that dynamically tests the sentinel.
+        if (!lpads.empty()) {
+            lazyNeedsSentinel = true;
+        }
+        for (const auto& kv : lazyPushAtCB) {
+            if (kv.second.first) { lazyNeedsSentinel = true; break; }
+        }
+        if (!lazyNeedsSentinel) {
+            for (const auto& [RI, mayP, mustP] : lazyRetInfo) {
+                if (mayP && !mustP) { lazyNeedsSentinel = true; break; }
+            }
+        }
+        if (!lazyNeedsSentinel) {
+            for (const auto& [RsI, mayP, mustP] : lazyResumeInfo) {
+                if (mayP && !mustP) { lazyNeedsSentinel = true; break; }
+            }
+        }
     }
 
     llvm::Value* gcSlotPtr = nullptr;
