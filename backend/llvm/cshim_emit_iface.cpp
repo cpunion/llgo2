@@ -370,10 +370,10 @@ void emit_iface_invoke(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, con
     if (ifSRetTy != nullptr) {
         ci->addParamAttr(0, llvm::Attribute::getWithStructRetType(sess->ctx, ifSRetTy));
     }
-    // M28: Tag non-empty interface calls with canonical method-set+signature key
-    // when emitting ThinLTO bitcode so llgo2_run_thinlto can perform 100%-sound
-    // guarded whole-program devirtualization (monomorphic & bimorphic).
-    if (fctx.opts && fctx.opts->emit_bitcode && !ul.is_wasm && !ul.is_embedded &&
+    // M28/Wave7: Tag non-empty interface calls with canonical method-set+signature key
+    // for ThinLTO and -O2/-O3 guarded whole-program devirtualization (monomorphic & bimorphic).
+    if (fctx.opts && (fctx.opts->emit_bitcode || (fctx.opts->opt_level >= 2 && fctx.opts->wpd_blob != nullptr && fctx.opts->wpd_blob[0] != '\0')) &&
+        !ul.is_wasm && !ul.is_embedded &&
         ifaceTid < ul.types.size() && ul.types[ifaceTid].kind == TypeInterface &&
         !ul.types[ifaceTid].fields.empty() && wv.aux_int >= 0) {
         std::string wpdKey;

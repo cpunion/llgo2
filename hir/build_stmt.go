@@ -1245,6 +1245,70 @@ func (fb *funcBuilder) assignTo(lhs syntax.Expr, rhs Expr, line uint32) Stmt {
 }
 
 
+// formalNamedSigArgType returns the callee's formal parameter TypeID for
+// callExpr.Args[argIdx] when that formal parameter is a named function type
+// (e.g. context.CancelFunc) and the argument is an unnamed signature. Preserving
+// the named function type across synthetic `go` trampolines lets whole-program
+// MaySuspend analysis keep named function types isolated from unrelated closures.
+func (b *builder) formalNamedSigArgType(callExpr *Expr, argIdx int, argTid TypeID) TypeID {
+	if argTid == 0 || int(argTid) >= len(b.pkg.Types) || b.pkg.Types[argTid].Kind != TypeSignature {
+		return argTid
+	}
+	var formalTid TypeID
+	switch callExpr.Kind {
+	case ExprCall:
+		if int(callExpr.FuncRef) < len(b.pkg.Funcs) {
+			pts := b.pkg.Funcs[callExpr.FuncRef].ParamTypes
+			if argIdx < len(pts) {
+				formalTid = pts[argIdx]
+			}
+		}
+	case ExprCallClosure:
+		if argIdx >= 1 && len(callExpr.Args) >= 1 {
+			sigTid := callExpr.Args[0].Type
+			if int(sigTid) < len(b.pkg.Types) && b.pkg.Types[sigTid].Kind == TypeSignature {
+				pi := 0
+				for _, pf := range b.pkg.Types[sigTid].Fields {
+					if pf.Offset != 0 {
+						break
+					}
+					if pi == argIdx-1 {
+						formalTid = pf.Type
+						break
+					}
+					pi++
+				}
+			}
+		}
+	case ExprIfaceCall:
+		if argIdx >= 1 && len(callExpr.Args) >= 1 {
+			ifaceTid := callExpr.Args[0].Type
+			if int(ifaceTid) < len(b.pkg.Types) && b.pkg.Types[ifaceTid].Kind == TypeInterface &&
+				int(callExpr.FieldIdx) >= 0 && int(callExpr.FieldIdx) < len(b.pkg.Types[ifaceTid].Fields) {
+				sigTid := b.pkg.Types[ifaceTid].Fields[callExpr.FieldIdx].Type
+				if int(sigTid) < len(b.pkg.Types) && b.pkg.Types[sigTid].Kind == TypeSignature {
+					pi := 0
+					for _, pf := range b.pkg.Types[sigTid].Fields {
+						if pf.Offset != 0 {
+							break
+						}
+						if pi == argIdx-1 {
+							formalTid = pf.Type
+							break
+						}
+						pi++
+					}
+				}
+			}
+		}
+	}
+	if formalTid != 0 && int(formalTid) < len(b.pkg.Types) &&
+		b.pkg.Types[formalTid].Kind == TypeSignature && b.pkg.Types[formalTid].Name != 0 {
+		return formalTid
+	}
+	return argTid
+}
+
 // wrapGoCallTrampoline wraps a cross-package, interface, or indirect closure
 // `go` statement call in a synthetic local function so mir/coro lowers it
 // uniformly to $alloc/$resume/$spawn.
@@ -1259,10 +1323,11 @@ func (b *builder) wrapGoCallTrampoline(callExpr Expr, line uint32) Expr {
 	fwdArgs := make([]Expr, len(callExpr.Args))
 	for i, a := range callExpr.Args {
 		pn := b.pkg.Intern(fmt.Sprintf("a%d", i))
+		pt := b.formalNamedSigArgType(&callExpr, i, a.Type)
 		pNames[i] = pn
-		pTypes[i] = a.Type
-		locals[i] = LocalVar{Name: pn, Type: a.Type, IsParam: true}
-		fwdArgs[i] = Expr{Kind: ExprLocal, Type: a.Type, LocalIdx: int32(i), Line: line}
+		pTypes[i] = pt
+		locals[i] = LocalVar{Name: pn, Type: pt, IsParam: true}
+		fwdArgs[i] = Expr{Kind: ExprLocal, Type: pt, LocalIdx: int32(i), Line: line}
 	}
 	inner := callExpr
 	inner.Args = fwdArgs

@@ -1907,8 +1907,11 @@ int llgo2_compile_unit(llgo2_session* sess,
                         auto* ai = eb.CreateAlloca(lty, nullptr, wv.aux_sym);
                         if (wv.aux_sym.rfind(".coro.ret", 0) == 0) {
                             // Survive ThinLTO DiscardValueNames so late GC lowering always elides
-                            // rooting write-only-on-exit coroutine return slots.
+                            // rooting write-only-on-exit coroutine return slots, and skip Block-0
+                            // zero-init since `.coro.ret*` is strictly written before StatusDone
+                            // on the cold resume path and never read on synchronous entry.
                             ai->setMetadata("llgo2.no_gc_root", llvm::MDNode::get(sess->ctx, {}));
+                            skipZeroInitAlloca.insert(vid);
                         }
                         // Keep all static allocas grouped contiguously at the top of the entry
                         // block, emitting zero-initializations after the alloca cluster (and

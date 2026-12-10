@@ -126,8 +126,9 @@ type Options struct {
 	PGOProfile        string // -pgo=<file.profdata>: LLVM IR PGO profile for optimization
 	PGOGenDir         string // -pgo-gen=<dir>: LLVM IR PGO instrumentation output directory
 	Sanitizer         string // "", "address" (-asan), "thread" (-race)
-	ForceLineTables   bool   // emit DWARF LineTablesOnly even on bitcode/LTO builds (for -pclntab=external)
-	DisableLineTables bool   // omit DWARF LineTablesOnly when DebugInfo is false (for -pclntab=none)
+	ForceLineTables   bool                // emit DWARF LineTablesOnly even on bitcode/LTO builds (for -pclntab=external)
+	DisableLineTables bool                // omit DWARF LineTablesOnly when DebugInfo is false (for -pclntab=none)
+	WPDTargets        map[string][]string // optional closed-world guarded WPD table (ifaceKey#slot -> 1..2 target syms)
 }
 
 // Result holds the in-memory outputs of compiling one Unit.

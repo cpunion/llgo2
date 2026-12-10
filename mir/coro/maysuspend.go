@@ -7,6 +7,8 @@ import (
 	"io"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/xgo-dev/llgo2/directive"
 	"github.com/xgo-dev/llgo2/hir"
@@ -53,10 +55,12 @@ func BuildMaySuspendIndex(
 	type msNode struct {
 		pkgPath      string
 		sym          string
-		maySusp      bool
-		hasAnyLoop   bool
-		mutexLocks   uint8 // bit 0=Mutex.Lock, 1=RWMutex.Lock, 2=RWMutex.RLock
-		mutexUnlocks uint8 // bit 0=Mutex.Unlock, 1=RWMutex.Unlock, 2=RWMutex.RUnlock
+		maySusp          bool
+		hasAnyLoop       bool
+		hasKnownOnceDo   bool
+		hasUnknownOnceDo bool
+		mutexLocks       uint8 // bit 0=Mutex.Lock, 1=RWMutex.Lock, 2=RWMutex.RLock
+		mutexUnlocks     uint8 // bit 0=Mutex.Unlock, 1=RWMutex.Unlock, 2=RWMutex.RUnlock
 		reason       string
 		directCalls  []string
 		deferTargets []string
@@ -85,9 +89,15 @@ func BuildMaySuspendIndex(
 	}
 	sort.Strings(pkgPaths)
 
-	// Map every known function symbol to its canonical method & closure signature keys.
+	// Map every known function symbol to its canonical method, closure signature keys,
+	// and parameter types (for tracking flows into named function types like context.CancelFunc).
+	type pkgParamTypes struct {
+		pkg    *hir.Package
+		params []hir.TypeID
+	}
 	methodSigBySym := make(map[string]string, 4096)
 	closureSigBySym := make(map[string]string, 4096)
+	funcParamsBySym := make(map[string]pkgParamTypes, 4096)
 	for _, p := range pkgPaths {
 		pkg := readers[p].Pkg
 		for i := range pkg.Funcs {
@@ -104,6 +114,9 @@ func BuildMaySuspendIndex(
 				cParams = cParams[1:]
 			}
 			closureSigBySym[sym] = CanonicalFuncSigKey(pkg, cParams, fs.ResultTypes)
+			if len(fs.ParamTypes) > 0 {
+				funcParamsBySym[sym] = pkgParamTypes{pkg: pkg, params: fs.ParamTypes}
+			}
 		}
 	}
 
@@ -187,6 +200,39 @@ func BuildMaySuspendIndex(
 		}
 		return ifaceSpec{key: ikey, methods: reqs}, true
 	}
+	type closureSubEdge struct {
+		srcKey string
+		dstKey string
+		why    string
+	}
+	var closureSubEdges []closureSubEdge
+	seenClosureEdge := make(map[string]bool)
+	addClosureSubEdge := func(srcKey, dstKey, why string) {
+		if srcKey == "" || dstKey == "" || srcKey == dstKey {
+			return
+		}
+		ek := srcKey + "->" + dstKey
+		if !seenClosureEdge[ek] {
+			seenClosureEdge[ek] = true
+			closureSubEdges = append(closureSubEdges, closureSubEdge{srcKey: srcKey, dstKey: dstKey, why: why})
+		}
+	}
+	namedSigKey := func(pkg *hir.Package, tid hir.TypeID) (namedKey, baseKey string, ok bool) {
+		if pkg == nil || tid == 0 || int(tid) >= len(pkg.Types) {
+			return "", "", false
+		}
+		td := &pkg.Types[tid]
+		if td.Kind != hir.TypeSignature || td.Name == 0 {
+			return "", "", false
+		}
+		nm := pkg.Str(td.Name)
+		if nm == "" {
+			return "", "", false
+		}
+		base := CanonicalSigTypeKey(pkg, tid, nil, 0)
+		return "NF:" + nm + ":" + base, base, true
+	}
+
 	var recordDynIfaceType func(pkg *hir.Package, tid hir.TypeID)
 	recordDynIfaceType = func(pkg *hir.Package, tid hir.TypeID) {
 		if pkg == nil || tid == 0 || int(tid) >= len(pkg.Types) {
@@ -197,6 +243,10 @@ func BuildMaySuspendIndex(
 			for _, f := range itd.Fields {
 				recordDynIfaceType(pkg, f.Type)
 			}
+			return
+		}
+		if nk, bk, ok := namedSigKey(pkg, tid); ok {
+			addClosureSubEdge(bk, nk, "dynIface:"+pkg.Path)
 			return
 		}
 		spec, ok := buildIfaceSpec(pkg, tid)
@@ -219,6 +269,10 @@ func BuildMaySuspendIndex(
 			if len(td.Fields) > 0 {
 				recordDynIfaceType(pkg, tid)
 			}
+		case hir.TypeSignature:
+			if nk, bk, ok := namedSigKey(pkg, tid); ok {
+				addClosureSubEdge(bk, nk, "reflectBox:"+pkg.Path)
+			}
 		case hir.TypePointer, hir.TypeSlice, hir.TypeArray:
 			recordReflectBoxedIfaces(pkg, td.Elem, depth+1, seen)
 		case hir.TypeMap:
@@ -226,6 +280,29 @@ func BuildMaySuspendIndex(
 			recordReflectBoxedIfaces(pkg, td.Elem, depth+1, seen)
 		case hir.TypeStruct:
 			for _, f := range td.Fields {
+				fn := pkg.Str(f.Name)
+				isExp := false
+				if fn != "" && !strings.ContainsRune(fn, '\x1f') {
+					r, _ := utf8.DecodeRuneInString(fn)
+					isExp = unicode.IsUpper(r)
+				}
+				if !isExp {
+					if !f.Embedded {
+						continue
+					}
+					// An unexported embedded field itself has flagEmbedRO (not settable
+					// via reflect.Value.Set), EXCEPT promoted exported fields of an
+					// embedded struct (or pointer to struct).
+					ft := f.Type
+					if ft != 0 && int(ft) < len(pkg.Types) && pkg.Types[ft].Kind == hir.TypePointer {
+						ft = pkg.Types[ft].Elem
+					}
+					if ft == 0 || int(ft) >= len(pkg.Types) || pkg.Types[ft].Kind != hir.TypeStruct {
+						continue
+					}
+					recordReflectBoxedIfaces(pkg, ft, depth+1, seen)
+					continue
+				}
 				recordReflectBoxedIfaces(pkg, f.Type, depth+1, seen)
 			}
 		}
@@ -323,9 +400,8 @@ func BuildMaySuspendIndex(
 	// Track all truly escaping address-taken functions/closures grouped by canonical signature.
 	closureTargets := make(map[string][]string)
 	closureTargetSeen := make(map[string]map[string]struct{})
-	addClosureTarget := func(sym string) {
-		sig, ok := closureSigBySym[sym]
-		if !ok || sym == "" {
+	addClosureTargetKey := func(sig, sym string) {
+		if sig == "" || sym == "" {
 			return
 		}
 		s := closureTargetSeen[sig]
@@ -338,6 +414,13 @@ func BuildMaySuspendIndex(
 		}
 		s[sym] = struct{}{}
 		closureTargets[sig] = append(closureTargets[sig], sym)
+	}
+	addClosureTarget := func(sym string) {
+		sig, ok := closureSigBySym[sym]
+		if !ok || sym == "" {
+			return
+		}
+		addClosureTargetKey(sig, sym)
 	}
 
 	var nodes []msNode
@@ -491,6 +574,55 @@ func BuildMaySuspendIndex(
 
 			var visitExpr func(e *hir.Expr)
 			var visitStmts func(stmts []hir.Stmt)
+			loopDepth := 0
+			recordFlowIntoType := func(dstPkg *hir.Package, dstTid hir.TypeID, src *hir.Expr) {
+				if src == nil || src.Kind == hir.ExprInvalid || src.Kind == hir.ExprConstNil {
+					return
+				}
+				dstNK, _, isNamed := namedSigKey(dstPkg, dstTid)
+				if !isNamed {
+					return
+				}
+				if src.Kind == hir.ExprClosure && int(src.FuncRef) < len(pkg.Funcs) {
+					if csym := pkg.Str(pkg.Funcs[src.FuncRef].Sym); csym != "" {
+						addClosureTargetKey(dstNK, csym)
+						return
+					}
+				}
+				if src.Kind == hir.ExprLocal {
+					if csym, ok := constLocalSym[src.LocalIdx]; ok && csym != "" {
+						addClosureTargetKey(dstNK, csym)
+						return
+					}
+				}
+				if src.Type == 0 || int(src.Type) >= len(pkg.Types) || pkg.Types[src.Type].Kind != hir.TypeSignature {
+					return
+				}
+				srcKey := CanonicalNamedSigTypeKey(pkg, src.Type, nil, 0)
+				if srcKey != dstNK {
+					addClosureSubEdge(srcKey, dstNK, "flow:"+sym)
+				}
+			}
+			recordOnceDo := func(args []hir.Expr) {
+				if loopDepth == 0 && len(args) >= 2 {
+					onceFnSym := ""
+					if args[1].Kind == hir.ExprClosure && int(args[1].FuncRef) < len(pkg.Funcs) {
+						onceFnSym = pkg.Str(pkg.Funcs[args[1].FuncRef].Sym)
+					} else if args[1].Kind == hir.ExprLocal {
+						onceFnSym = constLocalSym[args[1].LocalIdx]
+					}
+					if onceFnSym != "" {
+						nd.hasKnownOnceDo = true
+						if IsLeafSuspendSym(onceFnSym) {
+							markReason(nd, "once-leaf:"+onceFnSym)
+						} else if !IsNeverSuspendSym(onceFnSym) && !IsNoSuspendLeafWrapper(onceFnSym) {
+							nd.directCalls = append(nd.directCalls, onceFnSym)
+						}
+						return
+					}
+				}
+				nd.hasUnknownOnceDo = true
+			}
 			visitExpr = func(e *hir.Expr) {
 				if e == nil || e.Kind == hir.ExprInvalid {
 					return
@@ -515,7 +647,13 @@ func BuildMaySuspendIndex(
 							if ub := shortMutexUnlockBit(csym); ub != 0 {
 								nd.mutexUnlocks |= ub
 							}
+							if csym == "sync.(*Once).Do" {
+								recordOnceDo(e.Args)
+							}
 							nd.directCalls = append(nd.directCalls, csym)
+						}
+						for ai := 0; ai < len(e.Args) && ai < len(cfs.ParamTypes); ai++ {
+							recordFlowIntoType(pkg, cfs.ParamTypes[ai], &e.Args[ai])
 						}
 					}
 				case hir.ExprExtCall:
@@ -533,7 +671,15 @@ func BuildMaySuspendIndex(
 							if ub := shortMutexUnlockBit(csym); ub != 0 {
 								nd.mutexUnlocks |= ub
 							}
+							if csym == "sync.(*Once).Do" {
+								recordOnceDo(e.Args)
+							}
 							nd.directCalls = append(nd.directCalls, csym)
+						}
+						if pp, ok := funcParamsBySym[csym]; ok {
+							for ai := 0; ai < len(e.Args) && ai < len(pp.params); ai++ {
+								recordFlowIntoType(pp.pkg, pp.params[ai], &e.Args[ai])
+							}
 						}
 					}
 				case hir.ExprForeignCall:
@@ -558,6 +704,34 @@ func BuildMaySuspendIndex(
 						csym := pkg.Str(pkg.Funcs[e.FuncRef].Sym)
 						if csym != "" {
 							addClosureTarget(csym)
+							if nk, _, ok := namedSigKey(pkg, e.Type); ok {
+								addClosureTargetKey(nk, csym)
+							}
+						}
+					}
+				case hir.ExprComposite:
+					if e.Type != 0 && int(e.Type) < len(pkg.Types) {
+						td := &pkg.Types[e.Type]
+						switch td.Kind {
+						case hir.TypeStruct:
+							for ai := range e.Args {
+								fi := ai
+								if ai < len(e.FieldInits) && e.FieldInits[ai] >= 0 {
+									fi = int(e.FieldInits[ai])
+								}
+								if fi >= 0 && fi < len(td.Fields) {
+									recordFlowIntoType(pkg, td.Fields[fi].Type, &e.Args[ai])
+								}
+							}
+						case hir.TypeArray, hir.TypeSlice:
+							for ai := range e.Args {
+								recordFlowIntoType(pkg, td.Elem, &e.Args[ai])
+							}
+						case hir.TypeMap:
+							for ai := 0; ai+1 < len(e.Args); ai += 2 {
+								recordFlowIntoType(pkg, td.Key, &e.Args[ai])
+								recordFlowIntoType(pkg, td.Elem, &e.Args[ai+1])
+							}
 						}
 					}
 				case hir.ExprIfaceCall:
@@ -565,6 +739,24 @@ func BuildMaySuspendIndex(
 					if mname != "" && len(e.Args) >= 1 {
 						key := CanonicalIfaceMethodKey(pkg, e.Args[0].Type, mname, int(e.FieldIdx), exprTypes(e.Args[1:]), e.Type)
 						nd.ifaceKeys = append(nd.ifaceKeys, key)
+						if int(e.Args[0].Type) < len(pkg.Types) {
+							itd := &pkg.Types[e.Args[0].Type]
+							if itd.Kind == hir.TypeInterface && int(e.FieldIdx) >= 0 && int(e.FieldIdx) < len(itd.Fields) {
+								sigTid := itd.Fields[e.FieldIdx].Type
+								if int(sigTid) < len(pkg.Types) && pkg.Types[sigTid].Kind == hir.TypeSignature {
+									pi := 0
+									for _, pf := range pkg.Types[sigTid].Fields {
+										if pf.Offset != 0 {
+											break
+										}
+										if 1+pi < len(e.Args) {
+											recordFlowIntoType(pkg, pf.Type, &e.Args[1+pi])
+										}
+										pi++
+									}
+								}
+							}
+						}
 					}
 				case hir.ExprTypeAssert:
 					recordDynIfaceType(pkg, e.Type)
@@ -587,6 +779,7 @@ func BuildMaySuspendIndex(
 					}
 				case hir.ExprConvert:
 					if len(e.Args) >= 1 && int(e.Args[0].Type) < len(pkg.Types) && int(e.Type) < len(pkg.Types) {
+						recordFlowIntoType(pkg, e.Type, &e.Args[0])
 						srcTd := &pkg.Types[e.Args[0].Type]
 						dstTd := &pkg.Types[e.Type]
 						if srcTd.Kind == hir.TypeInterface && dstTd.Kind == hir.TypeInterface && len(dstTd.Fields) > 0 {
@@ -648,7 +841,19 @@ func BuildMaySuspendIndex(
 								return
 							}
 						}
-						key := CanonicalSigTypeKey(pkg, e.Args[0].Type, exprTypes(e.Args[1:]), e.Type)
+						if len(e.Args) > 1 && int(e.Args[0].Type) < len(pkg.Types) && pkg.Types[e.Args[0].Type].Kind == hir.TypeSignature {
+							pi := 0
+							for _, pf := range pkg.Types[e.Args[0].Type].Fields {
+								if pf.Offset != 0 {
+									break
+								}
+								if 1+pi < len(e.Args) {
+									recordFlowIntoType(pkg, pf.Type, &e.Args[1+pi])
+								}
+								pi++
+							}
+						}
+						key := CanonicalNamedSigTypeKey(pkg, e.Args[0].Type, exprTypes(e.Args[1:]), e.Type)
 						nd.closureKeys = append(nd.closureKeys, key)
 					}
 				}
@@ -662,6 +867,9 @@ func BuildMaySuspendIndex(
 					switch st.Kind {
 					case hir.StmtChanSend, hir.StmtYield:
 						markReason(nd, "chan-send/yield")
+						if st.Kind == hir.StmtChanSend && int(st.Target.Type) < len(pkg.Types) && pkg.Types[st.Target.Type].Kind == hir.TypeChan {
+							recordFlowIntoType(pkg, pkg.Types[st.Target.Type].Elem, &st.Expr)
+						}
 						visitExpr(&st.Target)
 						visitExpr(&st.Expr)
 					case hir.StmtFor:
@@ -671,12 +879,66 @@ func BuildMaySuspendIndex(
 						if !fnSuppressPreempt && hir.NeedsLoopPreempt(pkg, st) {
 							markReason(nd, "loop-preempt")
 						}
+						loopDepth++
 						visitExpr(&st.Cond)
 						visitStmts(st.Body)
 						visitStmts(st.Post)
+						loopDepth--
 					case hir.StmtGo:
 						// Spawning a goroutine does NOT suspend the caller and does NOT escape
-						// the spawned closure into closureTargets; visit only arg/capture exprs.
+						// the spawned closure into closureTargets; visit only arg/capture exprs,
+						// while still recording named-signature argument flows into the spawned callee.
+						switch st.Expr.Kind {
+						case hir.ExprCall:
+							if int(st.Expr.FuncRef) < len(pkg.Funcs) {
+								cfs := &pkg.Funcs[st.Expr.FuncRef]
+								for ai := 0; ai < len(st.Expr.Args) && ai < len(cfs.ParamTypes); ai++ {
+									recordFlowIntoType(pkg, cfs.ParamTypes[ai], &st.Expr.Args[ai])
+								}
+							}
+						case hir.ExprExtCall:
+							csym := pkg.Str(st.Expr.ExtSym)
+							if mapped := hir.MidwayArchStringSym(csym); mapped != "" {
+								csym = mapped
+							}
+							if pp, ok := funcParamsBySym[csym]; ok {
+								for ai := 0; ai < len(st.Expr.Args) && ai < len(pp.params); ai++ {
+									recordFlowIntoType(pp.pkg, pp.params[ai], &st.Expr.Args[ai])
+								}
+							}
+						case hir.ExprCallClosure:
+							if len(st.Expr.Args) > 1 && int(st.Expr.Args[0].Type) < len(pkg.Types) && pkg.Types[st.Expr.Args[0].Type].Kind == hir.TypeSignature {
+								pi := 0
+								for _, pf := range pkg.Types[st.Expr.Args[0].Type].Fields {
+									if pf.Offset != 0 {
+										break
+									}
+									if 1+pi < len(st.Expr.Args) {
+										recordFlowIntoType(pkg, pf.Type, &st.Expr.Args[1+pi])
+									}
+									pi++
+								}
+							}
+						case hir.ExprIfaceCall:
+							if len(st.Expr.Args) > 1 && int(st.Expr.Args[0].Type) < len(pkg.Types) {
+								itd := &pkg.Types[st.Expr.Args[0].Type]
+								if itd.Kind == hir.TypeInterface && int(st.Expr.FieldIdx) >= 0 && int(st.Expr.FieldIdx) < len(itd.Fields) {
+									sigTid := itd.Fields[st.Expr.FieldIdx].Type
+									if int(sigTid) < len(pkg.Types) && pkg.Types[sigTid].Kind == hir.TypeSignature {
+										pi := 0
+										for _, pf := range pkg.Types[sigTid].Fields {
+											if pf.Offset != 0 {
+												break
+											}
+											if 1+pi < len(st.Expr.Args) {
+												recordFlowIntoType(pkg, pf.Type, &st.Expr.Args[1+pi])
+											}
+											pi++
+										}
+									}
+								}
+							}
+						}
 						if st.Expr.Kind == hir.ExprCallClosure && len(st.Expr.Args) > 0 && st.Expr.Args[0].Kind == hir.ExprClosure {
 							for k := range st.Expr.Args[0].Args {
 								visitExpr(&st.Expr.Args[0].Args[k])
@@ -722,13 +984,16 @@ func BuildMaySuspendIndex(
 								}
 							} else {
 								visitExpr(&st.Expr)
-								nd.closureKeys = append(nd.closureKeys, CanonicalSigTypeKey(pkg, st.Expr.Type, nil, 0))
+								nd.closureKeys = append(nd.closureKeys, CanonicalNamedSigTypeKey(pkg, st.Expr.Type, nil, 0))
 							}
 						} else {
 							visitExpr(&st.Expr)
-							nd.closureKeys = append(nd.closureKeys, CanonicalSigTypeKey(pkg, st.Expr.Type, nil, 0))
+							nd.closureKeys = append(nd.closureKeys, CanonicalNamedSigTypeKey(pkg, st.Expr.Type, nil, 0))
 						}
 					case hir.StmtAssign:
+						if int(st.LocalIdx) >= 0 && int(st.LocalIdx) < len(body.Locals) {
+							recordFlowIntoType(pkg, body.Locals[st.LocalIdx].Type, &st.Expr)
+						}
 						if _, ok := constLocalSym[st.LocalIdx]; ok && !localValEscapes[st.LocalIdx] && st.Expr.Kind == hir.ExprClosure {
 							for k := range st.Expr.Args {
 								visitExpr(&st.Expr.Args[k])
@@ -736,9 +1001,32 @@ func BuildMaySuspendIndex(
 						} else {
 							visitExpr(&st.Expr)
 						}
-					case hir.StmtReturn, hir.StmtExpr, hir.StmtReallocLocal:
+					case hir.StmtReturn:
+						if len(fs.ResultTypes) == 1 {
+							recordFlowIntoType(pkg, fs.ResultTypes[0], &st.Expr)
+						} else if st.Expr.Kind == hir.ExprTuple {
+							for ri := 0; ri < len(fs.ResultTypes) && ri < len(st.Expr.Args); ri++ {
+								recordFlowIntoType(pkg, fs.ResultTypes[ri], &st.Expr.Args[ri])
+							}
+						} else if len(fs.ResultTypes) > 1 && int(st.Expr.Type) < len(pkg.Types) && pkg.Types[st.Expr.Type].Kind == hir.TypeTuple {
+							tfs := pkg.Types[st.Expr.Type].Fields
+							for ri := 0; ri < len(fs.ResultTypes) && ri < len(tfs); ri++ {
+								if dstNK, _, isNamed := namedSigKey(pkg, fs.ResultTypes[ri]); isNamed {
+									srcKey := CanonicalNamedSigTypeKey(pkg, tfs[ri].Type, nil, 0)
+									if srcKey != dstNK {
+										addClosureSubEdge(srcKey, dstNK, "retTuple:"+sym)
+									}
+								}
+							}
+						}
+						visitExpr(&st.Expr)
+					case hir.StmtExpr, hir.StmtReallocLocal:
+						if st.Kind == hir.StmtReallocLocal && int(st.LocalIdx) >= 0 && int(st.LocalIdx) < len(body.Locals) {
+							recordFlowIntoType(pkg, body.Locals[st.LocalIdx].Type, &st.Expr)
+						}
 						visitExpr(&st.Expr)
 					case hir.StmtAssignAddr:
+						recordFlowIntoType(pkg, st.Target.Type, &st.Expr)
 						visitExpr(&st.Target)
 						visitExpr(&st.Expr)
 					case hir.StmtIf:
@@ -838,12 +1126,13 @@ func BuildMaySuspendIndex(
 		// Exclude closures used as StmtDefer targets so mir/builder.go's
 		// tryInlineOpenDefer can continue inlining them (0 .env heap alloc)
 		// without leaking unwrapped mutex locks into non-wrapper callers.
-		cand := !nd.maySusp && !nd.hasAnyLoop && nd.mutexLocks != 0 &&
-			(nd.mutexLocks&^nd.mutexUnlocks) == 0 &&
+		mutexOK := !nd.hasAnyLoop && nd.mutexLocks != 0 && (nd.mutexLocks&^nd.mutexUnlocks) == 0
+		onceOK := nd.hasKnownOnceDo && !nd.hasUnknownOnceDo && (nd.mutexLocks == 0 || mutexOK)
+		cand := !nd.maySusp && (mutexOK || onceOK) &&
 			!isAutoNoSuspendExcludedPkg(nd.pkgPath) &&
 			!deferTargetSet[nd.sym]
 		isMutexLeafCand[i] = cand
-		if nd.maySusp || (nd.mutexLocks != 0 && !cand) {
+		if nd.maySusp || ((nd.mutexLocks != 0 || nd.hasKnownOnceDo || nd.hasUnknownOnceDo) && !cand) {
 			realFuncs[nd.sym] = true
 		}
 	}
@@ -873,6 +1162,12 @@ func BuildMaySuspendIndex(
 				}
 			}
 		}
+		for _, ce := range closureSubEdges {
+			if realClosures[ce.srcKey] && !realClosures[ce.dstKey] {
+				realClosures[ce.dstKey] = true
+				rChanged = true
+			}
+		}
 		if realClosures["F(*S:iter.coro)->()"] && !realClosures["F(*S:runtime.coro)->()"] {
 			realClosures["F(*S:runtime.coro)->()"] = true
 			rChanged = true
@@ -884,7 +1179,7 @@ func BuildMaySuspendIndex(
 			}
 			hit := false
 			for _, csym := range nd.directCalls {
-				if isMutexLeafCand[i] && shortMutexLockBit(csym) != 0 {
+				if isMutexLeafCand[i] && (shortMutexLockBit(csym) != 0 || (nd.hasKnownOnceDo && csym == "sync.(*Once).Do")) {
 					continue
 				}
 				if realFuncs[csym] || IsLeafSuspendSym(csym) {
@@ -968,6 +1263,15 @@ func BuildMaySuspendIndex(
 					changed = true
 					break
 				}
+			}
+		}
+		for _, ce := range closureSubEdges {
+			if ext.ClosureSigs[ce.srcKey] && !ext.ClosureSigs[ce.dstKey] {
+				ext.ClosureSigs[ce.dstKey] = true
+				if debugMS {
+					closureReason[ce.dstKey] = "flow(" + ce.why + "):" + ce.srcKey + "<-" + closureReason[ce.srcKey]
+				}
+				changed = true
 			}
 		}
 		// Bridge //go:linkname opaque pointer callback signatures

@@ -40,6 +40,9 @@ type ExternalMaySuspend struct {
 func IsNoSuspendLeafWrapper(sym string) bool {
 	switch sym {
 	case "context.(*cancelCtx).Err", "context.(*cancelCtx).Done",
+		"context.(*cancelCtx).cancel", "context.(*timerCtx).cancel",
+		"context.(*afterFuncCtx).cancel", "context.removeChild",
+		"os/signal.(*signalCtx).stop", "os/signal.Stop",
 		"fmt.Errorf", "fmt.Sprintf", "fmt.Appendf",
 		"fmt.Sprint", "fmt.Sprintln", "fmt.Append", "fmt.Appendln",
 		"sync.(*Pool).pinSlow", "sync.(*Pool).Get",
@@ -351,6 +354,22 @@ func CanonicalSigTypeKey(pkg *hir.Package, sigTid hir.TypeID, fallbackParams []h
 		return canonicalSigFieldsKey(pkg, pkg.Types[sigTid].Fields, 0, seenBuf[:0])
 	}
 	return CanonicalFuncSigKey(pkg, fallbackParams, flattenRetTypes(pkg, fallbackRet))
+}
+
+// CanonicalNamedSigTypeKey isolates named Go function types (e.g. context.CancelFunc)
+// from unrelated anonymous closures sharing the same underlying signature (func()),
+// while falling back to CanonicalSigTypeKey for unnamed function types.
+func CanonicalNamedSigTypeKey(pkg *hir.Package, sigTid hir.TypeID, fallbackParams []hir.TypeID, fallbackRet hir.TypeID) string {
+	base := CanonicalSigTypeKey(pkg, sigTid, fallbackParams, fallbackRet)
+	if pkg != nil && sigTid != 0 && int(sigTid) < len(pkg.Types) {
+		td := &pkg.Types[sigTid]
+		if td.Kind == hir.TypeSignature && td.Name != 0 {
+			if nm := pkg.Str(td.Name); nm != "" {
+				return "NF:" + nm + ":" + base
+			}
+		}
+	}
+	return base
 }
 
 // CanonicalMethodKey combines a method name (stripping any unexported pkg\x1f prefix)
@@ -798,8 +817,14 @@ func LowerNativeStacklessUnit(
 							if IsLeafSuspendSym(resolved) || (!IsNeverSuspendSym(resolved) && !isNoSuspendWrapper(resolved) && maySuspend[resolved]) {
 								return true
 							}
-						} else if ext.ClosureSigs["F()->()"] {
-							return true
+						} else {
+							var clTid hir.TypeID
+							if int(clID) < len(fn.Values) {
+								clTid = fn.Values[clID].Type
+							}
+							if ext.ClosureSigs[CanonicalNamedSigTypeKey(pkg, clTid, nil, 0)] {
+								return true
+							}
 						}
 					}
 				}
@@ -856,7 +881,7 @@ func LowerNativeStacklessUnit(
 					}
 				}
 			}
-			key := CanonicalSigTypeKey(pkg, hir.TypeID(v.AuxInt), argTypes, v.Type)
+			key := CanonicalNamedSigTypeKey(pkg, hir.TypeID(v.AuxInt), argTypes, v.Type)
 			return ext.ClosureSigs[key]
 		default:
 			return false
@@ -1958,6 +1983,7 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 	type dstackSliceItem struct {
 		sid     mir.ValueID
 		lenID   mir.ValueID
+		capID   mir.ValueID
 		elemSz  int64
 		slotOff int64
 		offC    mir.ValueID
@@ -2157,7 +2183,8 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 					lenID, capID := sargs[0], sargs[1]
 					if int(lenID) < nVals && int(capID) < nVals &&
 						fn.Values[lenID].Op == mir.OpConstInt && fn.Values[capID].Op == mir.OpConstInt &&
-						fn.Values[lenID].AuxInt == fn.Values[capID].AuxInt && fn.Values[capID].AuxInt > 0 {
+						fn.Values[lenID].AuxInt >= 0 && fn.Values[lenID].AuxInt <= fn.Values[capID].AuxInt &&
+						fn.Values[capID].AuxInt > 0 {
 						capVal := fn.Values[capID].AuxInt
 						elemSz, elemAl, elemHasPtr := typeLayoutInfo(pkg, elemTid, ptrSize)
 						if elemSz > 0 && elemAl <= 16 && capVal <= 64 && capVal*elemSz <= 256 {
@@ -2183,13 +2210,14 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 									dstackSliceItems = append(dstackSliceItems, dstackSliceItem{
 										sid:     mir.ValueID(pid),
 										lenID:   lenID,
+										capID:   capID,
 										elemSz:  elemSz,
 										slotOff: slotOff,
 									})
 									dstackSlabSize = slotOff + totalSz
 									dstackBitmap = candBM
 									if dbgPromote {
-										fmt.Fprintf(debugOut, "[PROMOTE-DSTACK-SLICE] %s: v%d (cap=%d, elemSz=%d, off=%d)\n", fn.Name, pid, capVal, elemSz, slotOff)
+										fmt.Fprintf(debugOut, "[PROMOTE-DSTACK-SLICE] %s: v%d (len=%d, cap=%d, elemSz=%d, off=%d)\n", fn.Name, pid, fn.Values[lenID].AuxInt, capVal, elemSz, slotOff)
 									}
 									continue
 								}
@@ -2312,18 +2340,25 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 			newB0 = append(newB0, b0Vals[insertPos:]...)
 			fn.Blocks[0].Values = newB0
 
-			// Rewrite each packed suspend-crossing FlagStackSlice in-place to OpUnsafeSlice(ptrV, len, mem).
+			// Rewrite each packed suspend-crossing FlagStackSlice in-place to
+			// OpUnsafeSlice(ptrV, len, mem) (or 4-arg (ptrV, len, cap, mem) when len != cap).
 			for i := range dstackSliceItems {
 				it := dstackSliceItems[i]
 				sv := &fn.Values[it.sid]
 				oldMem := fn.Args[sv.ArgOff+uint32(sv.ArgLen)-1]
 				argOff := uint32(len(fn.Args))
-				fn.Args = append(fn.Args, it.ptrV, it.lenID, oldMem)
-				sv = &fn.Values[it.sid]
+				if it.capID != mir.NoValue && it.capID != it.lenID && fn.Values[it.lenID].AuxInt != fn.Values[it.capID].AuxInt {
+					fn.Args = append(fn.Args, it.ptrV, it.lenID, it.capID, oldMem)
+					sv = &fn.Values[it.sid]
+					sv.ArgLen = 4
+				} else {
+					fn.Args = append(fn.Args, it.ptrV, it.lenID, oldMem)
+					sv = &fn.Values[it.sid]
+					sv.ArgLen = 3
+				}
 				sv.Op = mir.OpUnsafeSlice
 				sv.AuxInt = it.elemSz
 				sv.ArgOff = argOff
-				sv.ArgLen = 3
 				sv.Flags = mir.FlagInBounds | mir.FlagNonNil | mir.FlagIsMem
 			}
 

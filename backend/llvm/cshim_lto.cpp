@@ -21,15 +21,29 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/TargetParser/Triple.h"
 
-namespace {
+namespace llgo2 {
 
-// M28: Guarded Whole-Program Devirtualization (WPD) for ThinLTO.
+static bool is_linkonce_odr_sym_name(llvm::StringRef sym) {
+    llvm::StringRef base = sym;
+    if (base.ends_with("$rescoro")) base = base.drop_back(8);
+    else if (base.ends_with("$coro")) base = base.drop_back(5);
+    else if (base.ends_with("$resume")) base = base.drop_back(7);
+    else if (base.ends_with("$alloc")) base = base.drop_back(6);
+    else if (base.ends_with("$spawn")) base = base.drop_back(6);
+    return base.ends_with("$iface") || base.ends_with("$thunk") ||
+           base.ends_with("$tfn") || base.ends_with("$cl") ||
+           base.ends_with("$gspawn") || base.ends_with("$gentry") ||
+           base.contains("$bound") || base.contains("[");
+}
+
+// M28/Wave7: Guarded Whole-Program Devirtualization (WPD) for ThinLTO and -O2/-O3.
 // Rewrites indirect interface calls tagged with `!llgo2.iface` whose closed-world
 // reachable implementations have 1 (monomorphic) or 2 (bimorphic) targets into
 // a 1-instruction guarded direct call (`if fnPtr == @target { call @target } else { indirect }`).
 // 100% sound even with reflection/dynamic itabs because the fallback preserves exact indirect dispatch.
 void run_guarded_wpd(llvm::Module& M,
-                     const std::unordered_map<std::string, std::vector<std::string>>& wpdMap) {
+                     const std::unordered_map<std::string, std::vector<std::string>>& wpdMap,
+                     bool allowExternalLinkOnce) {
     if (wpdMap.empty()) return;
     unsigned mdKind = M.getContext().getMDKindID("llgo2.iface");
     llvm::MDBuilder mdb(M.getContext());
@@ -71,7 +85,15 @@ void run_guarded_wpd(llvm::Module& M,
                         okTargets = false;
                         break;
                     }
+                    if (!allowExternalLinkOnce && fn->isDeclaration() && is_linkonce_odr_sym_name(sym)) {
+                        okTargets = false;
+                        break;
+                    }
                 } else {
+                    if (!allowExternalLinkOnce && is_linkonce_odr_sym_name(sym)) {
+                        okTargets = false;
+                        break;
+                    }
                     fn = llvm::Function::Create(fty, llvm::GlobalValue::ExternalLinkage, sym, &M);
                     fn->setCallingConv(CB->getCallingConv());
                 }
@@ -177,7 +199,7 @@ void run_guarded_wpd(llvm::Module& M,
     }
 }
 
-} // namespace
+} // namespace llgo2
 
 extern "C" {
 
@@ -355,7 +377,7 @@ int llgo2_run_thinlto(const char* triple,
                 }
             }
         }
-        run_guarded_wpd(M, wpdMap);
+        llgo2::run_guarded_wpd(M, wpdMap, /*allowExternalLinkOnce=*/true);
         llgo2::run_cold_branch_hinting(M);
         return true;
     };

@@ -30,6 +30,7 @@ typedef struct llgo2_compile_opts {
     const char* pgo_profile; // optional .profdata path for LLVM IR PGO use
     const char* pgo_gen_dir; // optional directory for LLVM IR PGO instrumentation
     const char* sanitizer;   // optional sanitizer mode: "address" or "thread"
+    const char* wpd_blob;    // optional guarded WPD table for -O2/-O3 ("key\tt1\x1ft2\n...")
 } llgo2_compile_opts;
 
 typedef struct llgo2_compile_result {

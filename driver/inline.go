@@ -1217,6 +1217,15 @@ func solveWholeProgramNoNormalSafepoint(cands []escCandidate, out map[string]boo
 			strings.HasPrefix(sym, "__llgo2_println_") {
 			return true
 		}
+		if strings.HasPrefix(sym, "sync/atomic.") {
+			rest := sym[len("sync/atomic."):]
+			if strings.HasPrefix(rest, "Load") || strings.HasPrefix(rest, "Store") ||
+				strings.HasPrefix(rest, "Add") || strings.HasPrefix(rest, "Swap") ||
+				strings.HasPrefix(rest, "CompareAndSwap") || strings.HasPrefix(rest, "And") ||
+				strings.HasPrefix(rest, "Or") {
+				return true
+			}
+		}
 		switch sym {
 		case "math.Float32bits", "math.Float32frombits",
 			"math.Float64bits", "math.Float64frombits",
@@ -1232,6 +1241,7 @@ func solveWholeProgramNoNormalSafepoint(cands []escCandidate, out map[string]boo
 			"runtime.memhash32", "runtime.memhash64", "runtime.strhash",
 			"runtime.fastrand", "runtime.fastrandn", "runtime.fastrand64",
 			"runtime.nanotime", "runtime.walltime", "runtime.KeepAlive",
+			"runtime.cgoCheckPointer", "runtime.cgoCheckResult",
 			"__llgo2_str_eq", "__llgo2_str_cmp", "__llgo2_rtype_eq",
 			"__llgo2_memclr", "__llgo2_memmove", "__llgo2_memequal",
 			"__llgo2_copy", "__llgo2_slice_clear", "__llgo2_utf8_next",
@@ -1338,7 +1348,9 @@ func solveWholeProgramNoNormalSafepoint(cands []escCandidate, out map[string]boo
 					return
 				}
 			case hir.ExprAddr:
-				if len(e.Args) > 0 && (e.Args[0].Kind == hir.ExprLocal || e.Args[0].Kind == hir.ExprComposite) {
+				// Taking &T{...} heap-allocates; taking &local of a non-escaping local
+				// (all locals were verified !Escapes above) is a pure stack OpAlloc.
+				if len(e.Args) > 0 && e.Args[0].Kind == hir.ExprComposite {
 					nd.maySP = true
 					return
 				}
@@ -1628,6 +1640,7 @@ func computeHIRNoEscapeMask(
 	localParamMask := make([]uint64, nLocals)
 	localRetSlotMask := make([][4]uint64, nLocals) // per-slot masks for tuple locals
 	localIndirectMask := make([]uint64, nLocals)   // params held 1+ pointer indirection deep (&local / &composite)
+	localDerefMask := make([]uint64, nLocals)      // params whose dereferenced content (*p / p.f / s[i]) is held by local
 	localAddrEscaped := make([]bool, nLocals)
 	localIsEnvPtr := make([]bool, nLocals)
 	var localEnvFieldMask []uint64
@@ -1672,12 +1685,44 @@ func computeHIRNoEscapeMask(
 		var csym string
 		switch e.Kind {
 		case hir.ExprCall, hir.ExprForeignCall:
+			if e.Kind == hir.ExprForeignCall && e.ExtSym != 0 {
+				extSym := pkg.Str(e.ExtSym)
+				// Direct cgo C calls (`_llgo2__cgo_<hash>_Cfunc_*` / `_C2func_*`): per Go's
+				// cgo pointer-passing rules, C code may not retain Go pointers past return.
+				// When the return type carries no pointers, all arguments are non-escaping.
+				if strings.HasPrefix(extSym, "_llgo2__cgo_") &&
+					(strings.Contains(extSym, "_Cfunc_") || strings.Contains(extSym, "_C2func_")) {
+					retHasPtr := e.Type != 0 && int(e.Type) < len(pkg.Types) &&
+						pkg.Types[e.Type].Kind != hir.TypeVoid && exprHasPointers(e.Type)
+					if !retHasPtr {
+						return ^uint64(0), ^uint64(0), ^uint64(0), 0, 0, [4]uint64{}
+					}
+				}
+				csym = extSym
+				break
+			}
 			if int(e.FuncRef) < len(pkg.Funcs) {
 				cfs := &pkg.Funcs[e.FuncRef]
 				if (cfs.Flags & hir.FlagNoEscape) != 0 {
 					return ^uint64(0), ^uint64(0), ^uint64(0), 0, 0, [4]uint64{}
 				}
 				csym = pkg.Str(cfs.Sym)
+				// Per Go's cgo pointer-passing rules, C code may not retain Go pointers
+				// after a C function call returns. When a direct cgo `_Cfunc_*` call returns
+				// no pointer (void or scalar), its pointer arguments cannot escape past the call.
+				if cfs.LinkNamespace == directive.LinkC && (cfs.Flags&hir.FlagHasBody) == 0 &&
+					(strings.Contains(csym, "._Cfunc_") || (strings.HasPrefix(csym, "_llgo2__cgo_") && strings.Contains(csym, "_Cfunc_"))) {
+					retHasPtr := false
+					for _, rt := range cfs.ResultTypes {
+						if rt != 0 && int(rt) < len(pkg.Types) && pkg.Types[rt].Kind != hir.TypeVoid && exprHasPointers(rt) {
+							retHasPtr = true
+							break
+						}
+					}
+					if !retHasPtr {
+						return ^uint64(0), ^uint64(0), ^uint64(0), 0, 0, [4]uint64{}
+					}
+				}
 			}
 		case hir.ExprExtCall:
 			csym = pkg.Str(e.ExtSym)
@@ -1718,6 +1763,7 @@ func computeHIRNoEscapeMask(
 	envFieldsEscaped := uint64(0)    // env.field_k itself escaped (address of captured var)
 	envFieldsValEscaped := uint64(0) // env.field_k OR *env.field_k escaped (value of captured var)
 	var exprMasks func(e *hir.Expr) (uint64, uint64, bool, uint64, uint64)
+	var exprDerefMask func(e *hir.Expr) uint64
 	var exprSlotMasks func(e *hir.Expr) ([4]uint64, bool)
 	var exprAddrMasks func(e *hir.Expr) (uint64, uint64, bool, uint64, uint64)
 	var markExprEscaped func(e *hir.Expr)
@@ -1942,6 +1988,80 @@ func computeHIRNoEscapeMask(
 		}
 	}
 
+	// exprDerefMask tracks params whose dereferenced pointer-bearing contents
+	// (`*p`, `p.f` through pointer, `s[i]`) flow into expression e (e.g.
+	// `strings.(*Builder).String()` returning `unsafe.String(unsafe.SliceData(b.buf), len(b.buf))`).
+	// Escaping these sets `escaped` (clearing NoEscapeMask) while preserving `PtrNoEscapeMask`.
+	exprDerefMask = func(e *hir.Expr) uint64 {
+		if e == nil || e.Kind == hir.ExprInvalid {
+			return 0
+		}
+		switch e.Kind {
+		case hir.ExprLocal:
+			li := int(e.LocalIdx)
+			if li >= 0 && li < nLocals {
+				return localDerefMask[li]
+			}
+			return 0
+		case hir.ExprField:
+			if len(e.Args) == 0 {
+				return 0
+			}
+			if isPtrType(e.Args[0].Type) {
+				if !exprHasPointers(e.Type) {
+					return 0
+				}
+				pm, ind, _, _, _ := exprMasks(&e.Args[0])
+				return pm | ind | exprDerefMask(&e.Args[0])
+			}
+			return exprDerefMask(&e.Args[0])
+		case hir.ExprDeref:
+			if len(e.Args) == 0 || !exprHasPointers(e.Type) {
+				return 0
+			}
+			pm, ind, _, _, _ := exprMasks(&e.Args[0])
+			return pm | ind | exprDerefMask(&e.Args[0])
+		case hir.ExprIndex:
+			if len(e.Args) == 0 || !exprHasPointers(e.Type) {
+				return 0
+			}
+			pm, ind, _, _, _ := exprMasks(&e.Args[0])
+			return pm | ind | exprDerefMask(&e.Args[0])
+		case hir.ExprConvert:
+			if len(e.Args) == 1 && int(e.Type) < len(pkg.Types) && int(e.Args[0].Type) < len(pkg.Types) {
+				dstK := pkg.Types[e.Type].Kind
+				srcK := pkg.Types[e.Args[0].Type].Kind
+				if (dstK == hir.TypeString && srcK == hir.TypeSlice) || (dstK == hir.TypeSlice && srcK == hir.TypeString) {
+					return 0
+				}
+				return exprDerefMask(&e.Args[0])
+			}
+			return 0
+		case hir.ExprCall, hir.ExprForeignCall, hir.ExprExtCall:
+			noEsc, nonHeap, _, _, _, _ := lookupCalleeInfo(e)
+			retOnly := (nonHeap &^ noEsc) &^ (uint64(1) << 63)
+			if retOnly == 0 {
+				return 0
+			}
+			var dm uint64
+			for i := range e.Args {
+				if i < 64 && (retOnly&(uint64(1)<<uint(i))) != 0 {
+					dm |= exprDerefMask(&e.Args[i])
+				}
+			}
+			return dm
+		case hir.ExprLen, hir.ExprCap, hir.ExprBinary, hir.ExprUnary, hir.ExprCallClosure,
+			hir.ExprConstInt, hir.ExprConstFloat, hir.ExprConstBool, hir.ExprConstString, hir.ExprConstNil:
+			return 0
+		default:
+			var dm uint64
+			for i := range e.Args {
+				dm |= exprDerefMask(&e.Args[i])
+			}
+			return dm
+		}
+	}
+
 	exprSlotMasks = func(e *hir.Expr) ([4]uint64, bool) {
 		var slots [4]uint64
 		if e == nil || e.Kind == hir.ExprInvalid {
@@ -2000,7 +2120,7 @@ func computeHIRNoEscapeMask(
 			li := int(e.LocalIdx)
 			if li >= 0 && li < nLocals {
 				localAddrEscaped[li] = true
-				escaped |= localParamMask[li] | localIndirectMask[li]
+				escaped |= localParamMask[li] | localIndirectMask[li] | localDerefMask[li]
 				escapedPtr |= localParamMask[li] | localIndirectMask[li]
 				written |= localParamMask[li] | localIndirectMask[li]
 				if localIsEnvPtr[li] {
@@ -2044,7 +2164,7 @@ func computeHIRNoEscapeMask(
 			li := int(e.LocalIdx)
 			if li >= 0 && li < nLocals {
 				localAddrEscaped[li] = true
-				escaped |= localParamMask[li] | localIndirectMask[li]
+				escaped |= localParamMask[li] | localIndirectMask[li] | localDerefMask[li]
 				escapedPtr |= localParamMask[li] | localIndirectMask[li]
 				written |= localParamMask[li] | localIndirectMask[li]
 				if localIsEnvPtr[li] {
@@ -2078,7 +2198,7 @@ func computeHIRNoEscapeMask(
 				// pointer-valued reads leak `*p`'s content (`escaped`), NOT `p` itself (derefs >= 1).
 				if exprHasPointers(e.Type) {
 					pm, ind, _, _, _ := exprMasks(&e.Args[0])
-					escaped |= pm | ind
+					escaped |= pm | ind | exprDerefMask(&e.Args[0])
 				}
 				scanExpr(&e.Args[0])
 				return
@@ -2099,7 +2219,7 @@ func computeHIRNoEscapeMask(
 			// pointer-valued derefs leak `*p`'s content (`escaped`), NOT `p` itself (derefs >= 1).
 			if len(e.Args) > 0 && exprHasPointers(e.Type) {
 				pm, ind, _, _, _ := exprMasks(&e.Args[0])
-				escaped |= pm | ind
+				escaped |= pm | ind | exprDerefMask(&e.Args[0])
 			}
 			for i := range e.Args {
 				scanExpr(&e.Args[i])
@@ -2110,7 +2230,7 @@ func computeHIRNoEscapeMask(
 				pkg.Types[e.Args[0].Type].Kind == hir.TypeSlice && exprHasPointers(e.Type) {
 				// Reading pointer element `s[i]` into an escaping sink leaks the element, not `s` itself.
 				pm, ind, _, _, _ := exprMasks(&e.Args[0])
-				escaped |= pm | ind
+				escaped |= pm | ind | exprDerefMask(&e.Args[0])
 			}
 			for i := range e.Args {
 				scanExpr(&e.Args[i])
@@ -2156,9 +2276,10 @@ func computeHIRNoEscapeMask(
 					scanExpr(&e.Args[i])
 				} else if i < 64 && (ptrNoEsc&(uint64(1)<<uint(i))) != 0 {
 					pm, ind, _, _, _ := exprMasks(&e.Args[i])
-					escaped |= pm | ind
+					escaped |= pm | ind | exprDerefMask(&e.Args[i])
 					scanExpr(&e.Args[i])
 				} else {
+					escaped |= exprDerefMask(&e.Args[i])
 					markExprEscaped(&e.Args[i])
 				}
 			}
@@ -2212,9 +2333,10 @@ func computeHIRNoEscapeMask(
 					scanExpr(&e.Args[i])
 				} else if i < 64 && (ptrNoEsc&(uint64(1)<<uint(i))) != 0 {
 					pm, ind, _, _, _ := exprMasks(&e.Args[i])
-					escaped |= pm | ind
+					escaped |= pm | ind | exprDerefMask(&e.Args[i])
 					scanExpr(&e.Args[i])
 				} else {
+					escaped |= exprDerefMask(&e.Args[i])
 					markExprEscaped(&e.Args[i])
 				}
 			}
@@ -2249,9 +2371,10 @@ func computeHIRNoEscapeMask(
 					scanExpr(&e.Args[i])
 				} else if i < 64 && (ptrNoEsc&(uint64(1)<<uint(i))) != 0 {
 					pm, ind, _, _, _ := exprMasks(&e.Args[i])
-					escaped |= pm | ind
+					escaped |= pm | ind | exprDerefMask(&e.Args[i])
 					scanExpr(&e.Args[i])
 				} else {
+					escaped |= exprDerefMask(&e.Args[i])
 					markExprEscaped(&e.Args[i])
 				}
 			}
@@ -2352,9 +2475,18 @@ func computeHIRNoEscapeMask(
 				markExprEscaped(&e.Args[i])
 			}
 			return
-		case hir.ExprMakeIface, hir.ExprIfaceCall, hir.ExprPanic:
+		case hir.ExprIfaceCall, hir.ExprPanic:
 			for i := range e.Args {
 				markExprEscaped(&e.Args[i])
+			}
+			return
+		case hir.ExprMakeIface:
+			// Interface boxing propagates its wrapped value's param mask via exprMasks
+			// and escapes if the resulting interface value reaches an escaping sink
+			// (markExprEscaped); passing an interface box only to a NoEscape callee
+			// (e.g. runtime.cgoCheckPointer) does not escape the boxed pointer.
+			for i := range e.Args {
+				scanExpr(&e.Args[i])
 			}
 			return
 		case hir.ExprCopy:
@@ -2404,6 +2536,7 @@ func computeHIRNoEscapeMask(
 				// Track direct param->return flow per result slot (0..3) so callers
 				// returning only slot 1 (e.g. error) never falsely escape slot 0's argument.
 				scanExpr(&st.Expr)
+				escaped |= exprDerefMask(&st.Expr)
 				if st.Expr.Kind == hir.ExprTuple {
 					for r := range st.Expr.Args {
 						pm, ind, ie, efm, evm := exprMasks(&st.Expr.Args[r])
@@ -2465,6 +2598,10 @@ func computeHIRNoEscapeMask(
 						localIndirectMask[li] |= ind
 						aliasChanged = true
 					}
+					if dm := exprDerefMask(&st.Expr); (localDerefMask[li] | dm) != localDerefMask[li] {
+						localDerefMask[li] |= dm
+						aliasChanged = true
+					}
 					if ie && !localIsEnvPtr[li] {
 						localIsEnvPtr[li] = true
 						aliasChanged = true
@@ -2497,6 +2634,10 @@ func computeHIRNoEscapeMask(
 					}
 					if (localIndirectMask[li] | ind) != localIndirectMask[li] {
 						localIndirectMask[li] |= ind
+						aliasChanged = true
+					}
+					if dm := exprDerefMask(&st.Expr); (localDerefMask[li] | dm) != localDerefMask[li] {
+						localDerefMask[li] |= dm
 						aliasChanged = true
 					}
 					if ie && !localIsEnvPtr[li] {
@@ -2630,7 +2771,7 @@ func isSafeCrossPkgInlineBody(pkg *hir.Package, body *hir.FuncBody, allowIfaceCa
 			hir.ExprPanic, hir.ExprRecover,
 			hir.ExprChanRecv, hir.ExprChanRecvOk, hir.ExprClose,
 			hir.ExprChanTrySend, hir.ExprChanTryRecv,
-			hir.ExprForeignCall, hir.ExprCallClosure,
+			hir.ExprForeignCall,
 			hir.ExprPrintln, hir.ExprMapIterInit, hir.ExprMapIterNext:
 			return false
 		case hir.ExprMake:
@@ -3057,7 +3198,7 @@ func importCrossPkgInlines(
 			isSyncFastPathCand := !coroBridge && ((maySuspendExt != nil && maySuspendExt.Funcs[sym]) || cand.hirDirectSuspend)
 			if coroBridge || isSyncFastPathCand {
 				if maySuspendExt == nil || !maySuspendExt.WholeProgram ||
-					cand.fs.InlineCost > 48 || strings.Contains(cand.sym, "[") {
+					cand.fs.InlineCost > 80 || strings.Contains(cand.sym, "[") {
 					continue
 				}
 			} else if cand.fs.InlineCost > maxCost {
@@ -3133,10 +3274,14 @@ func importCrossPkgInlines(
 			v := &mfn.Values[i]
 			switch v.Op {
 			case mir.OpCoroSuspend, mir.OpGoSpawn, mir.OpDeferPush, mir.OpDeferRun,
-				mir.OpMakeInterface, mir.OpTypeAssert, mir.OpMakeClosure, mir.OpCallClosure,
+				mir.OpMakeInterface, mir.OpTypeAssert, mir.OpMakeClosure,
 				mir.OpIfaceInvoke, mir.OpPanic, mir.OpRecover, mir.OpMapMake, mir.OpChanMake,
 				mir.OpChanSend, mir.OpChanRecv, mir.OpChanSelect:
 				safeMIR = false
+			case mir.OpCallClosure:
+				if item.coroBridge {
+					safeMIR = false
+				}
 			case mir.OpCall, mir.OpForeignCall:
 				if coro.IsLeafSuspendSym(v.AuxSym) {
 					safeMIR = false
@@ -3224,8 +3369,12 @@ func importCrossPkgInlines(
 		} else {
 			mfn.Line = shiftLine(mfn.Line)
 			for i := range mfn.Values {
-				mfn.Values[i].Type = shiftType(mfn.Values[i].Type, off.typeBase)
-				mfn.Values[i].Line = shiftLine(mfn.Values[i].Line)
+				v := &mfn.Values[i]
+				v.Type = shiftType(v.Type, off.typeBase)
+				if v.Op == mir.OpCallClosure && v.AuxInt > 0 {
+					v.AuxInt = int64(shiftType(hir.TypeID(v.AuxInt), off.typeBase))
+				}
+				v.Line = shiftLine(v.Line)
 			}
 
 			// Generic instantiations ("[") emit with LinkOnceODRLinkage (AvailableExternally=false)

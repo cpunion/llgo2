@@ -861,6 +861,46 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		}
 	}
 
+	var nonLTOWPDTargets map[string][]string
+	if !useLTO && !isFreestandingTarget && req.Opts.OptLevel >= backend.OptO2 && req.Opts.OptLevel <= backend.OptO3 &&
+		!req.Opts.DebugInfo && req.Opts.Sanitizer == "" && reachRep != nil && !reachRep.ReachablePkgs["plugin"] {
+		rawWPD := collectWholeProgramDevirtTargets(hirReaders, reachRep)
+		if len(rawWPD) > 0 {
+			// In non-LTO builds, only allow guarded WPD targets whose symbols are guaranteed
+			// emitted in some reachable package's object file (in ReachableFuncs with a body).
+			emittedSyms := make(map[string]bool, 4096)
+			for impPath, r := range hirReaders {
+				if r == nil || r.Pkg == nil || !reachRep.ReachablePkgs[impPath] {
+					continue
+				}
+				kf := reachRep.ReachableFuncs[impPath]
+				pkg := r.Pkg
+				for i := range pkg.Funcs {
+					fs := &pkg.Funcs[i]
+					if (fs.Flags&hir.FlagHasBody) == 0 || (kf != nil && !kf[fs.ID]) {
+						continue
+					}
+					if sym := pkg.Str(fs.Sym); sym != "" {
+						emittedSyms[sym] = true
+					}
+				}
+			}
+			nonLTOWPDTargets = make(map[string][]string, len(rawWPD))
+			for k, tgts := range rawWPD {
+				allOK := true
+				for _, sym := range tgts {
+					if !emittedSyms[sym] {
+						allOK = false
+						break
+					}
+				}
+				if allOK {
+					nonLTOWPDTargets[k] = tgts
+				}
+			}
+		}
+	}
+
 	// Resolve optional -ldflags (-X / -k fieldtrack).
 	var strOverrides map[string]string
 	if len(req.StringOverrides) > 0 || needFieldTrack {
@@ -1350,6 +1390,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 				opts.EmitBitcode = true
 			} else {
 				opts.EmitObject = true
+				if len(nonLTOWPDTargets) > 0 && !isSharedStdPkg(pf) {
+					opts.WPDTargets = nonLTOWPDTargets
+				}
 			}
 			if isFreestandingTarget {
 				opts.FunctionSections = true

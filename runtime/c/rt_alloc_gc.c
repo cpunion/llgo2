@@ -37,7 +37,7 @@
 #define LLGO2_BATCH_BYTES          (32u * 1024u)            // 32 KiB per-thread flush batch
 #define LLGO2_LARGE_CACHE_MAX_PGS  64u                      // Cache/pool large spans <= 512 KiB
 #define LLGO2_MCACHE_LARGE_MAX_PGS 16u                      // Lock-free per-M large-span cache <= 128 KiB
-#define LLGO2_LARGE_CACHE_MAX_BYTES (16u * 1024u * 1024u)   // 16 MiB exact-size fast cache (overflow coalesces in page pool)
+#define LLGO2_LARGE_CACHE_MAX_BYTES (8u * 1024u * 1024u)    // 8 MiB exact-size fast cache (overflow coalesces in page pool)
 #define LLGO2_PAGE_CHUNK_PGS       512u                     // 512 * 8 KiB = 4 MiB coalescing arena chunk
 #define LLGO2_PAGE_CHUNK_BYTES     (LLGO2_PAGE_CHUNK_PGS << LLGO2_SPAN_SHIFT)
 #define LLGO2_PAGE_CHUNK_WORDS     (LLGO2_PAGE_CHUNK_PGS / 64u) // 8 words
@@ -446,7 +446,7 @@ static llgo2_tls_mcache* g_gc_mcaches = NULL;
 static int64_t           g_gc_freed_objs = 0;
 static _Atomic int64_t   g_gc_cycles = 0;
 static _Atomic int64_t   g_gc_alloc_since_gc = 0;
-static _Atomic int64_t   g_gc_next_threshold = 8 * 1024 * 1024;
+static _Atomic int64_t   g_gc_next_threshold = 4 * 1024 * 1024;
 static _Atomic int32_t   g_gc_percent = 100;
 static _Atomic int64_t   g_gc_mem_limit = INT64_MAX;
 static _Atomic int32_t   g_gc_env_inited = 0;
@@ -676,6 +676,12 @@ static inline int64_t gc_compute_threshold(int64_t live_bytes, int32_t pct) {
             t = INT64_MAX / 2;
         } else {
             t = (base / 100) * (int64_t)pct;
+            // Start concurrent marking slightly early (87.5% of GOGC headroom) once the live
+            // heap exceeds 8 MiB so concurrent mark completes near live*(1+pct/100) without
+            // overshooting peak RSS after startup bursts.
+            if (live_bytes >= (8 * 1024 * 1024)) {
+                t -= (t >> 3);
+            }
             if (t < 4 * 1024 * 1024) t = 4 * 1024 * 1024;
         }
     }
@@ -1238,8 +1244,8 @@ static __attribute__((noinline)) void gc_flush_mcache_accounting(llgo2_tls_mcach
 
 static __attribute__((noinline)) llgo2_gc_span* gc_refill_bin_slow(llgo2_tls_mcache* mc, uint8_t sc, uint8_t is_scan) {
     uint8_t bin = (uint8_t)(sc * 2u + is_scan);
-    int partial_extra = (sc >= 24u) ? 4 : ((sc >= 12u) ? 3 : 2);
-    int fresh_extra = (sc >= 24u) ? 2 : 1;
+    int partial_extra = (sc >= 24u) ? 2 : 1;
+    int fresh_extra = 0;
 
     // 1. Lock-free per-M reserve span pop (protected by mc->in_alloc against async STW).
 #if LLGO2_HAS_OS
@@ -1446,16 +1452,17 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void* gc_alloc_large_slow(
                 void* volatile keep_raw = (void*)s->base;
                 gc_init_large_span_fields(s, (size_t)size, 0, 0, 0, 0, 0, LLGO2_SCAN_KIND_BM64);
                 gc_publish_large_span_locked(s, true);
-                // Batch-refill up to 3-4 spans into lock-free per-M large_cache under the same lock!
+                // Batch-refill up to 3 ALREADY-CACHED spans into lock-free per-M large_cache
+                // without speculatively carving fresh OS pages across threads (keeps peak RSS tight!).
                 if (npages <= LLGO2_MCACHE_LARGE_MAX_PGS) {
                     llgo2_tls_mcache* mc = tls_gc_mcache;
-                    int max_batch = (int)((256u * 1024u) / map_bytes);
-                    if (max_batch < 3) max_batch = 3;
-                    if (max_batch > 4) max_batch = 4;
-                    for (int k = 0; mc != NULL && k < max_batch; k++) {
-                        bool bs_zero = false;
-                        llgo2_gc_span* bs = gc_pop_or_alloc_large_span_locked(npages, map_bytes, &bs_zero);
-                        if (!bs) break;
+                    for (int k = 0; mc != NULL && k < 3 && g_gc_large_cache[npages] != NULL; k++) {
+                        llgo2_gc_span* bs = g_gc_large_cache[npages];
+                        g_gc_large_cache[npages] = bs->all_next;
+                        bs->all_next = NULL;
+                        g_gc_large_cache_bytes -= map_bytes;
+                        bool bs_zero = (bs->large_is_zeroed != 0);
+                        bs->large_is_zeroed = 0;
                         gc_init_large_span_fields(bs, map_bytes, 0, 1, bs_zero ? 1u : 0u, 0, 0, LLGO2_SCAN_KIND_BM64);
                         gc_publish_large_span_locked(bs, false);
                         bs->all_next = mc->large_cache[npages];
@@ -4055,18 +4062,20 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
         g_gc_free_spans = s;
         g_gc_free_span_count++;
     }
-    llgo2_gc_chunk* dead_chunks = (g_gc_free_span_count > 128u) ? gc_reap_empty_chunks_locked() : NULL;
+    llgo2_gc_chunk* dead_chunks = (g_gc_free_span_count > 64u) ? gc_reap_empty_chunks_locked() : NULL;
     // Scavenge completely empty 4 MiB coalescing page chunks beyond warm working-set headroom,
-    // and lazily madvise large contiguous free runs (>= 128 KiB) in partial chunks once per run.
+    // and lazily madvise large contiguous free runs in partial chunks once per run.
     llgo2_page_chunk* dead_pchunks = NULL;
     {
         int64_t mem_lim = atomic_load_explicit(&g_gc_mem_limit, memory_order_relaxed);
-        size_t keep_free_pgs = (live_bytes > 0) ? ((size_t)live_bytes >> LLGO2_SPAN_SHIFT) : 0u;
-        if (keep_free_pgs < 1024u) keep_free_pgs = 1024u; // >= 8 MiB warm headroom (compact RSS)
-        if (keep_free_pgs > 3072u) keep_free_pgs = 3072u; // <= 24 MiB cap
-        if (mem_lim > 0 && mem_lim < INT64_MAX) {
+        bool has_mem_lim = (mem_lim > 0 && mem_lim < INT64_MAX);
+        size_t keep_free_pgs = (live_bytes > 0) ? ((size_t)live_bytes >> (LLGO2_SPAN_SHIFT + 1u)) : 0u;
+        if (keep_free_pgs < 768u) keep_free_pgs = 768u;   // >= 6 MiB warm headroom (compact RSS, low page-fault churn)
+        if (keep_free_pgs > 1536u) keep_free_pgs = 1536u; // <= 12 MiB cap
+        if (has_mem_lim) {
             keep_free_pgs = 256u; // 2 MiB under explicit GOMEMLIMIT
         }
+        size_t min_scav_run = has_mem_lim ? 16u : 128u; // 128 KiB under GOMEMLIMIT, 1 MiB default (preserves warm 64K spans)
         size_t scav_budget_pgs = (g_page_free_pages > keep_free_pgs) ? (g_page_free_pages - keep_free_pgs) : 0u;
         llgo2_page_chunk** pp = &g_page_chunks;
         while (*pp != NULL) {
@@ -4086,7 +4095,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
                 }
             } else {
                 pch->idle_cycles = 0;
-                if (mem_lim > 0 && mem_lim < INT64_MAX && scav_budget_pgs >= 16u && pch->free_pages >= 16u) {
+                if (scav_budget_pgs >= min_scav_run && pch->free_pages >= min_scav_run) {
                     uint32_t run_start = 0, run_len = 0;
                     for (uint32_t p = 0; p <= pch->total_pages; p++) {
                         bool avail = false;
@@ -4099,7 +4108,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
                             if (run_len == 0) run_start = p;
                             run_len++;
                         } else {
-                            if (run_len >= 16u) {
+                            if (run_len >= min_scav_run) {
                                 size_t adv_bytes = (size_t)run_len << LLGO2_SPAN_SHIFT;
                                 void* adv_ptr = (void*)(pch->base + ((size_t)run_start << LLGO2_SPAN_SHIFT));
                                 gc_madvise_free_bytes(adv_ptr, adv_bytes);
@@ -4111,7 +4120,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
                                 }
                                 if (scav_budget_pgs >= run_len) scav_budget_pgs -= run_len;
                                 else scav_budget_pgs = 0u;
-                                if (scav_budget_pgs < 16u) break;
+                                if (scav_budget_pgs < min_scav_run) break;
                             }
                             run_len = 0;
                         }

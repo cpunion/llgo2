@@ -965,8 +965,12 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 				return true
 			case mir.OpSliceAppendSlice:
 				// append(dst, src..., mem) copies elements out of src (args[1]) without
-				// retaining src's backing array pointer. Only dst (args[0]) escapes if returned.
+				// retaining src's backing array pointer. Only dst (args[0]) flows to result u.
 				if len(args) >= 2 && args[0] != cur.id {
+					continue
+				}
+				if len(args) >= 1 && args[0] == cur.id && !cur.isSlot {
+					push(u, false, -1)
 					continue
 				}
 				return true
@@ -1199,8 +1203,13 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 				}
 				return true
 			case mir.OpSliceAppend:
-				// Allow self-looping `b = append(b, x)` when testing FlagStackAppend candidate.
-				if es.selfAppendID != mir.NoValue && u == es.selfAppendID && len(args) >= 1 && args[0] == cur.id {
+				// Append to a local non-escaping slice (e.g. `chunks := make([][]byte, 0, 4);
+				// chunks = append(chunks, b)` in io.ReadAll): if our tracked slice flows ONLY
+				// as args[0] (the destination slice, NOT an element being stored into another
+				// slice), trace whether the resulting slice `u` escapes! When append overflows
+				// the initial stack backing array, slice_grow_ex copies elements into a new heap
+				// buffer and never leaks the stack backing array.
+				if len(args) >= 1 && args[0] == cur.id {
 					usedAsElem := false
 					dataEnd := len(args)
 					if uv.Op.RequiresMem() && dataEnd > 0 {
@@ -1213,7 +1222,13 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 						}
 					}
 					if !usedAsElem {
-						continue
+						if es.selfAppendID != mir.NoValue && u == es.selfAppendID {
+							continue
+						}
+						if !cur.isSlot {
+							push(u, false, -1)
+							continue
+						}
 					}
 				}
 				if uv.Op.RequiresMem() && len(args) > 0 && args[len(args)-1] == cur.id {
@@ -2485,6 +2500,7 @@ var builtinNoEscapeTable = func() map[string]uint64 {
 		"__llgo2_cur_goroutine_info", "__llgo2_stack_all_capture",
 		"runtime.rtBacktrace", "runtime.rtDladdrName", "runtime.rtPCFileLine",
 		"runtime.rtCurGoroutineInfo", "runtime.rtStackAllCapture",
+		"runtime.cgoCheckPointer", "runtime.cgoCheckResult",
 		"runtime.isSchedTrampolineName", "runtime.isCBottomFrameName", "runtime.isSpawnWrapperName",
 		"syscall.syscalln", "syscall.rawsyscalln",
 		"syscall.rawSyscall", "syscall.rawSyscall6",
