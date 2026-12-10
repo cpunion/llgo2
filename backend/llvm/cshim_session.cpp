@@ -998,13 +998,13 @@ void run_fold_const_int_switches(llvm::Module& mod) {
             oldTerm->eraseFromParent();
             if (headCmp->use_empty()) headCmp->eraseFromParent();
 
-            llvm::SmallDenseSet<uint64_t, 64> seenVals;
+            llvm::SmallPtrSet<llvm::ConstantInt*, 32> seenVals;
             llvm::SmallVector<llvm::BasicBlock*, 32> deadStubs;
             for (const auto& ce : cases) {
                 if (ce.deadStub && !visitedChain.count(ce.deadStub)) {
                     deadStubs.push_back(ce.deadStub);
                 }
-                if (seenVals.insert(ce.ci->getZExtValue()).second) {
+                if (seenVals.insert(ce.ci).second) {
                     SW->addCase(ce.ci, ce.target);
                 }
             }

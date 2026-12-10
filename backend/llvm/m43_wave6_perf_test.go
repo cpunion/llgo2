@@ -72,6 +72,8 @@ import (
 func evalMultiSwitch(op int) int {
 	acc := 0
 	switch op {
+	case -2, -1:
+		acc = 500 + op
 	case 1, 2, 3:
 		acc = 10 + op
 	case 4, 5:
@@ -106,6 +108,7 @@ func neqErr(a, b error) bool { return a != b }
 func main() {
 	// 1. Multi-value constant-int switch (folded to single SwitchInst).
 	want := map[int]int{
+		-2: 498, -1: 499,
 		0: 0, 1: 11, 2: 12, 3: 13, 4: 24, 5: 25,
 		6: 36, 7: 37, 8: 38, 9: 39, 10: 100, 11: 211, 12: 212, 13: -13, -5: 5,
 	}
