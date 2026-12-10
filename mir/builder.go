@@ -53,21 +53,37 @@ func BuildFuncWithResolver(
 		useDynDefer:   needsDynDefer(body.Stmts),
 	}
 
+	var reallocLocals map[int32]bool
+	for _, lv := range body.Locals {
+		if lv.Escapes && lv.InLoop && !lv.IsParam {
+			reallocLocals = collectReallocLocals(body.Stmts)
+			break
+		}
+	}
+
 	paramIdx := 0
 	for i, lv := range body.Locals {
 		var slot ValueID
 		if lv.Escapes && lv.InLoop && !lv.IsParam {
 			ptrTid := mb.findPtrTypeID(lv.Type)
 			if ptrTid != 0 {
-				sz := mb.typeSize(lv.Type)
-				if sz <= 0 {
-					sz = 8
-				}
 				slotPtr := fn.Emit(0, OpAlloc, ptrTid, 0, pkg.Str(lv.Name)+".cellp", 0, 0, mb.curMem)
 				mb.curMem = slotPtr
-				initCell := fn.Emit(0, OpHeapAlloc, lv.Type, sz, pkg.Str(lv.Name), FlagEscapes, 0, mb.curMem)
-				mb.curMem = initCell
-				mb.curMem = fn.Emit(0, OpStore, 0, 0, "", 0, 0, slotPtr, initCell, mb.curMem)
+				if reallocLocals[int32(i)] {
+					// Variable is always initialized via StmtReallocLocal at its declaration
+					// site inside the loop; avoid an unconditional dead block-0 heap alloc
+					// on cold-branch loop locals (e.g. `if err != nil { var t *T; ... }`).
+					nilCell := fn.Emit(0, OpConstNil, ptrTid, 0, "", 0, 0)
+					mb.curMem = fn.Emit(0, OpStore, 0, 0, "", 0, 0, slotPtr, nilCell, mb.curMem)
+				} else {
+					sz := mb.typeSize(lv.Type)
+					if sz <= 0 {
+						sz = 8
+					}
+					initCell := fn.Emit(0, OpHeapAlloc, lv.Type, sz, pkg.Str(lv.Name), FlagEscapes, 0, mb.curMem)
+					mb.curMem = initCell
+					mb.curMem = fn.Emit(0, OpStore, 0, 0, "", 0, 0, slotPtr, initCell, mb.curMem)
+				}
 				slot = slotPtr
 				mb.indirectLocal[i] = true
 				mb.indirectPtrTy[i] = ptrTid
@@ -535,6 +551,33 @@ func (mb *mirBuilder) findPtrTypeID(elem hir.TypeID) hir.TypeID {
 	return anyPtr
 }
 
+func collectReallocLocals(stmts []hir.Stmt) map[int32]bool {
+	var m map[int32]bool
+	var walk func([]hir.Stmt)
+	walk = func(list []hir.Stmt) {
+		for i := range list {
+			st := &list[i]
+			if st.Kind == hir.StmtReallocLocal {
+				if m == nil {
+					m = make(map[int32]bool)
+				}
+				m[st.LocalIdx] = true
+			}
+			if len(st.Body) > 0 {
+				walk(st.Body)
+			}
+			if len(st.ElseBody) > 0 {
+				walk(st.ElseBody)
+			}
+			if len(st.Post) > 0 {
+				walk(st.Post)
+			}
+		}
+	}
+	walk(stmts)
+	return m
+}
+
 func (mb *mirBuilder) localAddr(idx int32, line uint32) ValueID {
 	if int(idx) >= 0 && int(idx) < len(mb.indirectLocal) && mb.indirectLocal[idx] {
 		return mb.fn.Emit(mb.curBlock, OpLoad, mb.indirectPtrTy[idx], 0, "", 0, line, mb.localSlot[idx], mb.curMem)
@@ -673,6 +716,16 @@ func (mb *mirBuilder) emitOpenDefers(callLine uint32, inUnwind bool) {
 			mb.localSlot = make([]ValueID, len(d.inlineBody.Locals))
 			mb.indirectLocal = make([]bool, len(d.inlineBody.Locals))
 			mb.indirectPtrTy = make([]hir.TypeID, len(d.inlineBody.Locals))
+			var dReallocLocals map[int32]bool
+			for li, lv := range d.inlineBody.Locals {
+				if d.hasEnv && li == 0 {
+					continue
+				}
+				if lv.Escapes && lv.InLoop && !lv.IsParam {
+					dReallocLocals = collectReallocLocals(d.inlineBody.Stmts)
+					break
+				}
+			}
 			for li, lv := range d.inlineBody.Locals {
 				if d.hasEnv && li == 0 {
 					continue
@@ -681,14 +734,19 @@ func (mb *mirBuilder) emitOpenDefers(callLine uint32, inUnwind bool) {
 				if lv.Escapes && lv.InLoop && !lv.IsParam {
 					ptrTid := mb.findPtrTypeID(lv.Type)
 					if ptrTid != 0 {
-						sz := mb.typeSize(lv.Type)
-						if sz <= 0 {
-							sz = 8
-						}
 						slotPtr := mb.fn.Emit(0, OpAlloc, ptrTid, 0, mb.pkg.Str(lv.Name)+".cellp", 0, ln, 0)
-						initCell := mb.fn.Emit(mb.curBlock, OpHeapAlloc, lv.Type, sz, mb.pkg.Str(lv.Name), FlagEscapes, ln, mb.curMem)
-						mb.curMem = initCell
-						mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, ln, slotPtr, initCell, mb.curMem)
+						if dReallocLocals[int32(li)] {
+							nilCell := mb.fn.Emit(mb.curBlock, OpConstNil, ptrTid, 0, "", 0, ln)
+							mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, ln, slotPtr, nilCell, mb.curMem)
+						} else {
+							sz := mb.typeSize(lv.Type)
+							if sz <= 0 {
+								sz = 8
+							}
+							initCell := mb.fn.Emit(mb.curBlock, OpHeapAlloc, lv.Type, sz, mb.pkg.Str(lv.Name), FlagEscapes, ln, mb.curMem)
+							mb.curMem = initCell
+							mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, ln, slotPtr, initCell, mb.curMem)
+						}
 						slot = slotPtr
 						mb.indirectLocal[li] = true
 						mb.indirectPtrTy[li] = ptrTid

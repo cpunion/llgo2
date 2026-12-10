@@ -63,10 +63,18 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 	nonNil := make([]bool, nv)
 	for i := range fn.Values {
 		v := &fn.Values[i]
+		if v.Flags&mir.FlagNonNil != 0 {
+			nonNil[i] = true
+		}
 		switch v.Op {
 		case mir.OpAlloc, mir.OpHeapAlloc, mir.OpGlobalAddr, mir.OpFieldAddr, mir.OpSliceElemAddr:
 			nonNil[i] = true
 			v.Flags |= mir.FlagNonNil
+		case mir.OpParam:
+			if v.AuxInt == 0 && v.AuxSym == ".env" {
+				nonNil[i] = true
+				v.Flags |= mir.FlagNonNil
+			}
 		}
 	}
 	// Propagate non-nil through non-address-taken OpAlloc slots whose non-init stores

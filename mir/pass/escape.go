@@ -1303,6 +1303,7 @@ func promoteNonEscapingLoopCellPtrs(
 		var loads []mir.ValueID
 		var stores []mir.ValueID
 		initCell := mir.NoValue
+		hasNilInit := false
 		valid := true
 		for _, u := range uses[slotPtr] {
 			uv := &fn.Values[u]
@@ -1327,7 +1328,16 @@ func promoteNonEscapingLoopCellPtrs(
 			}
 			if uv.Op == mir.OpStore && dataEnd >= 2 && args[0] == slotPtr && args[1] != slotPtr {
 				cell := args[1]
-				if int(cell) >= n || fn.Values[cell].Op != mir.OpHeapAlloc {
+				if int(cell) >= n {
+					valid = false
+					break
+				}
+				if fn.Values[cell].Op == mir.OpConstNil && valBlock[cell] == 0 && valBlock[u] == 0 {
+					hasNilInit = true
+					stores = append(stores, u)
+					continue
+				}
+				if fn.Values[cell].Op != mir.OpHeapAlloc {
 					valid = false
 					break
 				}
@@ -1345,12 +1355,16 @@ func promoteNonEscapingLoopCellPtrs(
 			valid = false
 			break
 		}
-		if !valid || initCell == mir.NoValue || len(cells) == 0 {
+		if !valid || (initCell == mir.NoValue && !hasNilInit) || len(cells) == 0 {
 			continue
 		}
 
-		// Verify size budget on initCell.
-		iv := &fn.Values[initCell]
+		// Verify size budget on the cell type.
+		sampleCell := initCell
+		if sampleCell == mir.NoValue {
+			sampleCell = cells[0]
+		}
+		iv := &fn.Values[sampleCell]
 		allocSz := iv.AuxInt
 		if allocSz <= 0 && int(iv.Type) < len(types) && iv.Type != 0 {
 			allocSz = types[iv.Type].Size
@@ -1416,11 +1430,26 @@ func promoteNonEscapingLoopCellPtrs(
 			continue
 		}
 
-		// Safe! Promote initCell to stack OpAlloc and collapse all loop cells to initCell.
-		iv.Op = mir.OpAlloc
-		iv.Flags &^= mir.FlagEscapes
-		iv.Flags |= mir.FlagNonNil
-		initialEscapes[initCell] = false
+		// Safe! Promote to a single block-0 stack OpAlloc and collapse all loop cells.
+		var targetSlot mir.ValueID
+		if initCell != mir.NoValue {
+			iv.Op = mir.OpAlloc
+			iv.Flags &^= mir.FlagEscapes
+			iv.Flags |= mir.FlagNonNil
+			initialEscapes[initCell] = false
+			targetSlot = initCell
+		} else {
+			// Block 0 initialized slotPtr with OpConstNil: repurpose slotPtr itself
+			// in-place as the single promoted stack OpAlloc for the loop variable.
+			sv.Type = iv.Type
+			sv.AuxInt = 0
+			sv.AuxSym = iv.AuxSym
+			sv.Flags = (iv.Flags &^ mir.FlagEscapes) | mir.FlagNonNil
+			if int(sv.Type) < len(types) && sv.Type != 0 && !types[sv.Type].HasPointers {
+				sv.Flags |= mir.FlagNoScan
+			}
+			targetSlot = slotPtr
+		}
 		*promotedBytes += allocSz
 		stats.StackPromoted++
 
@@ -1430,20 +1459,21 @@ func promoteNonEscapingLoopCellPtrs(
 			deadCells = make(map[mir.ValueID]bool)
 		}
 		for _, c := range cells {
-			if c == initCell {
+			if c == targetSlot {
 				continue
 			}
-			dataSub[c] = initCell
+			dataSub[c] = targetSlot
 			memSub[c] = fn.ValueArgs(c)[0]
 			deadCells[c] = true
 			initialEscapes[c] = false
 			stats.StackPromoted++
 		}
-		// Also eliminate the now-redundant .cellp slotPtr, stores into slotPtr, and
-		// OpLoad(slotPtr) indirections so initCell has zero Spilling/Storing via slotPtr
-		// and downstream stackless promotion sees direct stack reads instead of OpStore(slotPtr, initCell).
+		// Also eliminate the now-redundant .cellp slotPtr (when initCell was kept),
+		// stores into slotPtr, and OpLoad(slotPtr) indirections so targetSlot has zero
+		// spilling/storing via slotPtr and downstream stackless promotion sees direct
+		// stack reads instead of OpStore(slotPtr, targetSlot).
 		for _, ld := range loads {
-			dataSub[ld] = initCell
+			dataSub[ld] = targetSlot
 			deadCells[ld] = true
 		}
 		for _, st := range stores {
@@ -1453,8 +1483,10 @@ func promoteNonEscapingLoopCellPtrs(
 				deadCells[st] = true
 			}
 		}
-		memSub[slotPtr] = fn.ValueArgs(slotPtr)[0]
-		deadCells[slotPtr] = true
+		if targetSlot != slotPtr {
+			memSub[slotPtr] = fn.ValueArgs(slotPtr)[0]
+			deadCells[slotPtr] = true
+		}
 	}
 
 	if len(deadCells) == 0 {

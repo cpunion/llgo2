@@ -1967,6 +1967,11 @@ void emit_module_epilogue(llgo2_session* sess,
                     llvm::GlobalValue::ExternalLinkage, sym, &mod);
                 trampFn->setPersonalityFn(ul.getOrDeclareRuntime("__llgo2_eh_personality"));
                 trampFn->setUWTableKind(llvm::UWTableKind::Async);
+                if (ul.isDarwin()) {
+                    trampFn->setSection("__TEXT,__llgo2_tramp,regular,pure_instructions");
+                } else if (ul.isELF()) {
+                    trampFn->setSection("llgo2_tramp");
+                }
                 auto* tEntry = llvm::BasicBlock::Create(sess->ctx, "entry", trampFn);
                 auto* tOk = llvm::BasicBlock::Create(sess->ctx, "ok", trampFn);
                 auto* tLpad = llvm::BasicBlock::Create(sess->ctx, "lpad", trampFn);

@@ -81,8 +81,11 @@ func ShardUnit(unit *Unit) []*Unit {
 		return []*Unit{unit}
 	}
 
+	declBySym := make(map[string]*FuncDecl, len(unit.Decls))
 	availExtDecl := make(map[string]bool)
-	for _, d := range unit.Decls {
+	for i := range unit.Decls {
+		d := &unit.Decls[i]
+		declBySym[d.Sym] = d
 		if d.AvailableExternally {
 			availExtDecl[d.Sym] = true
 		}
@@ -90,7 +93,8 @@ func ShardUnit(unit *Unit) []*Unit {
 
 	var localFuncs []*mir.Func
 	seenLocal := make(map[string]bool, len(unit.Funcs))
-	sharedBySym := make(map[string]*mir.Func) // AvailableExternally or LinkOnceODR
+	sharedBySym := make(map[string]*mir.Func)      // AvailableExternally or LinkOnceODR
+	smallLocalBySym := make(map[string]*mir.Func)  // Small same-package helpers shareable as AvailableExternally across shards
 	for _, fn := range unit.Funcs {
 		if fn == nil {
 			continue
@@ -106,6 +110,9 @@ func ShardUnit(unit *Unit) []*Unit {
 		}
 		seenLocal[fn.Name] = true
 		localFuncs = append(localFuncs, fn)
+		if isShardInlineableLocal(fn, declBySym[fn.Name]) {
+			smallLocalBySym[fn.Name] = fn
+		}
 	}
 
 	if len(localFuncs) < 220 {
@@ -133,10 +140,62 @@ func ShardUnit(unit *Unit) []*Unit {
 		funcs  []*mir.Func
 		values int
 	}
+	localBaseSet := make(map[string]bool, len(localFuncs))
+	for _, fn := range localFuncs {
+		localBaseSet[stripCoroSuffix(fn.Name)] = true
+	}
+	shardGroupKey := func(name string) string {
+		base := stripCoroSuffix(name)
+		// Group nested anonymous closures and defer helpers (`F.func1`, `F.func1.2`,
+		// `F.defer$1`) into the same CGU shard as their parent function `F` so -O3
+		// can inline and optimize them together without ThinLTO.
+		cur := base
+		for {
+			dot := strings.LastIndexByte(cur, '.')
+			if dot <= 0 || dot+1 >= len(cur) {
+				break
+			}
+			tail := cur[dot+1:]
+			isChild := false
+			if strings.HasPrefix(tail, "func") && len(tail) > 4 {
+				isChild = true
+				for i := 4; i < len(tail); i++ {
+					if tail[i] < '0' || tail[i] > '9' {
+						isChild = false
+						break
+					}
+				}
+			} else if strings.HasPrefix(tail, "defer$") || strings.HasPrefix(tail, "defer_rec$") {
+				isChild = true
+			} else {
+				isChild = true
+				for i := 0; i < len(tail); i++ {
+					if tail[i] < '0' || tail[i] > '9' {
+						isChild = false
+						break
+					}
+				}
+			}
+			if !isChild {
+				break
+			}
+			parent := cur[:dot]
+			if localBaseSet[parent] {
+				cur = parent
+				continue
+			}
+			// Handle multi-level nesting (e.g. F.func1.1 where F.func1 exists or F exists).
+			cur = parent
+		}
+		if localBaseSet[cur] {
+			return cur
+		}
+		return base
+	}
 	groupByBase := make(map[string]*funcGroup, len(localFuncs))
 	var groups []*funcGroup
 	for _, fn := range localFuncs {
-		base := stripCoroSuffix(fn.Name)
+		base := shardGroupKey(fn.Name)
 		g := groupByBase[base]
 		if g == nil {
 			g = &funcGroup{base: base}
@@ -193,7 +252,9 @@ func ShardUnit(unit *Unit) []*Unit {
 		}
 
 		includedShared := make(map[string]bool)
+		includedAvailLocal := make(map[string]bool)
 		var sharedWork []*mir.Func
+		var availLocalWork []*mir.Func
 		usedVT := make(map[int]bool)
 
 		addShared := func(sym string) {
@@ -205,7 +266,16 @@ func ShardUnit(unit *Unit) []*Unit {
 				sharedWork = append(sharedWork, sf)
 			}
 		}
-		scanFunc := func(fn *mir.Func) {
+		addAvailLocal := func(sym string) {
+			if sym == "" || owned[sym] || includedShared[sym] || includedAvailLocal[sym] {
+				return
+			}
+			if lf := smallLocalBySym[sym]; lf != nil {
+				includedAvailLocal[sym] = true
+				availLocalWork = append(availLocalWork, lf)
+			}
+		}
+		scanFunc := func(fn *mir.Func, allowLocalClone bool) {
 			for i := range fn.Values {
 				v := &fn.Values[i]
 				if v.Op == mir.OpMakeInterface && v.AuxInt >= 0 {
@@ -213,6 +283,9 @@ func ShardUnit(unit *Unit) []*Unit {
 				}
 				if v.AuxSym != "" {
 					addShared(v.AuxSym)
+					if allowLocalClone && v.Op == mir.OpCall {
+						addAvailLocal(v.AuxSym)
+					}
 				}
 			}
 		}
@@ -229,7 +302,7 @@ func ShardUnit(unit *Unit) []*Unit {
 		}
 
 		for _, fn := range buckets[s] {
-			scanFunc(fn)
+			scanFunc(fn, true)
 		}
 
 		var shardGlobals []GlobalDecl
@@ -244,7 +317,8 @@ func ShardUnit(unit *Unit) []*Unit {
 			shardGlobals = extGlobals
 		}
 
-		// Transitive closure: scan newly added shared funcs and any VTables they touch.
+		// Transitive closure: scan newly added shared funcs, cloned small local
+		// helpers (up to 1 hop of local helpers so shard size stays bounded), and VTables.
 		scannedVTs := make(map[int]bool)
 		if s == 0 {
 			for vi := range unit.VTables {
@@ -252,6 +326,8 @@ func ShardUnit(unit *Unit) []*Unit {
 			}
 		}
 		head := 0
+		availHead := 0
+		availSeedEnd := len(availLocalWork)
 		for {
 			progressed := false
 			if s > 0 {
@@ -264,8 +340,15 @@ func ShardUnit(unit *Unit) []*Unit {
 				}
 			}
 			for head < len(sharedWork) {
-				scanFunc(sharedWork[head])
+				scanFunc(sharedWork[head], true)
 				head++
+				progressed = true
+			}
+			for availHead < len(availLocalWork) {
+				// Allow direct callees of primary shard functions to pull 1 more hop of
+				// tiny local helpers (e.g. heapObject -> heapSlot), then stop expanding.
+				scanFunc(availLocalWork[availHead], availHead < availSeedEnd)
+				availHead++
 				progressed = true
 			}
 			if !progressed {
@@ -281,9 +364,10 @@ func ShardUnit(unit *Unit) []*Unit {
 			}
 		}
 
-		shardFuncs := make([]*mir.Func, 0, len(buckets[s])+len(sharedWork))
+		shardFuncs := make([]*mir.Func, 0, len(buckets[s])+len(sharedWork)+len(availLocalWork))
 		shardFuncs = append(shardFuncs, buckets[s]...)
 		shardFuncs = append(shardFuncs, sharedWork...)
+		shardFuncs = append(shardFuncs, availLocalWork...)
 
 		shardDecls := make([]FuncDecl, len(unit.Decls))
 		for i, d := range unit.Decls {
@@ -297,7 +381,12 @@ func ShardUnit(unit *Unit) []*Unit {
 					d.IsExternal = true
 				}
 			} else if !d.IsExternal && !owned[d.Sym] {
-				d.IsExternal = true
+				if includedAvailLocal[d.Sym] {
+					d.AvailableExternally = true
+					d.IsExternal = false
+				} else {
+					d.IsExternal = true
+				}
 			}
 			shardDecls[i] = d
 		}
@@ -316,4 +405,32 @@ func ShardUnit(unit *Unit) []*Unit {
 		}
 	}
 	return shards
+}
+
+// isShardInlineableLocal reports whether a package-local MIR function is small
+// and self-contained enough to be cloned into sibling CGU shards with
+// AvailableExternallyLinkage so -O1/-O2/-O3 preserve intra-package inlining
+// (e.g. Store.heapSlot, heapLayout.payloadSize) without requiring ThinLTO.
+func isShardInlineableLocal(fn *mir.Func, decl *FuncDecl) bool {
+	if fn == nil || fn.NoInline || fn.IsCoro || len(fn.Values) == 0 || len(fn.Values) > 120 {
+		return false
+	}
+	if strings.HasSuffix(fn.Name, "$coro") || strings.HasSuffix(fn.Name, "$rescoro") ||
+		strings.HasSuffix(fn.Name, "$resume") || strings.HasSuffix(fn.Name, "$spawn") ||
+		strings.HasSuffix(fn.Name, "$gspawn") || strings.HasSuffix(fn.Name, "$gentry") ||
+		strings.HasSuffix(fn.Name, ".init") {
+		return false
+	}
+	if decl != nil && (decl.NoInline || decl.IsCoro || decl.IsCoroResume || decl.IsCoroCold || decl.VariadicC) {
+		return false
+	}
+	for i := range fn.Values {
+		switch fn.Values[i].Op {
+		case mir.OpDeferPush, mir.OpDeferRun, mir.OpRecover, mir.OpGoSpawn,
+			mir.OpChanSend, mir.OpChanRecv, mir.OpChanSelect, mir.OpCoroSuspend,
+			mir.OpForeignCall, mir.OpMakeClosure:
+			return false
+		}
+	}
+	return true
 }

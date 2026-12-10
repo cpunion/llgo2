@@ -954,6 +954,13 @@ LLGO2_RT_EXT _Atomic uint64_t g_llgo2_total_alloc_bytes;
 #else
 #define LLGO2_COLD_SIZE __attribute__((cold))
 #endif
+#if defined(__APPLE__)
+#define LLGO2_SCHED_TRAMP __attribute__((section("__TEXT,__llgo2_tramp,regular,pure_instructions"), noinline))
+#elif defined(__linux__)
+#define LLGO2_SCHED_TRAMP __attribute__((section("llgo2_tramp"), noinline))
+#else
+#define LLGO2_SCHED_TRAMP LLGO2_NOINLINE
+#endif
 
 extern LLGO2_TLS void*          __llgo2_tls_mc;
 LLGO2_RT_EXT int64_t*         g_mprof_rate_ptr;

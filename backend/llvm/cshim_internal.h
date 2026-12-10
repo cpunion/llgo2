@@ -803,7 +803,6 @@ struct FuncEmitCtx {
     uint32_t bi = 0;
     llvm::BasicBlock* eh_body_bb = nullptr;
     llvm::BasicBlock* eh_unwind_bb = nullptr;
-    llvm::AllocaInst* preempt_counter_alloca = nullptr;
     llvm::Value* cached_tls_entry = nullptr;
     llvm::Value* cached_tls_ptr = nullptr;
     llvm::BasicBlock* cached_tls_bb = nullptr;
