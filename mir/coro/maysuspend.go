@@ -810,9 +810,12 @@ func BuildMaySuspendIndex(
 
 	// Stage 1: Auto-detect pure-leaf short-mutex wrappers (loop-free functions
 	// outside low-level sync/runtime/poll/testing packages whose ONLY blocking
-	// operation is a paired sync.Mutex / sync.RWMutex Lock+Unlock critical section
-	// with zero transitive channels, select, netpoll, Cond, WaitGroup, Sleep,
+	// operation is a paired sync.Mutex Lock+Unlock critical section with zero
+	// transitive channels, select, netpoll, RWMutex, Cond, WaitGroup, Sleep,
 	// Gosched, synctest, reflect, loop-preempt, or unpaired mutex locks).
+	// sync.RWMutex is intentionally excluded so heavily contended reader/writer
+	// semaphore workloads (e.g. GOROOT fixedbugs/issue79186.go on Linux arm64)
+	// stay on user-space goroutine parking instead of M-park futexes.
 	// Executing their lock under Guard-1 nosuspend (which is deadlock-free even at
 	// GOMAXPROCS=1 via entersyscall / lazy-detach+sysmon) prevents short in-memory
 	// locks from virally infecting entire hot paths into stackless $coro state machines.
@@ -1184,10 +1187,6 @@ func shortMutexLockBit(sym string) uint8 {
 	switch sym {
 	case "sync.(*Mutex).Lock", "internal/sync.(*Mutex).Lock", "internal/sync.(*Mutex).lockSlow":
 		return 1
-	case "sync.(*RWMutex).Lock":
-		return 2
-	case "sync.(*RWMutex).RLock":
-		return 4
 	}
 	return 0
 }
@@ -1196,10 +1195,6 @@ func shortMutexUnlockBit(sym string) uint8 {
 	switch sym {
 	case "sync.(*Mutex).Unlock", "internal/sync.(*Mutex).Unlock", "internal/sync.(*Mutex).unlockSlow":
 		return 1
-	case "sync.(*RWMutex).Unlock":
-		return 2
-	case "sync.(*RWMutex).RUnlock":
-		return 4
 	}
 	return 0
 }
