@@ -140,6 +140,8 @@ typedef struct llgo2_panic_frame {
     uint8_t                   is_goexit;
     uint8_t                   in_inline_defer;
     uint8_t                   _pad[3];
+    int32_t                   saved_ns_depth;
+    int32_t                   saved_ns_expected;
     llgo2_defer_entry         inline_defers[4];
 #if LLGO2_HAS_WINDOWS
     void*                     defer_fp;
@@ -297,6 +299,8 @@ void* __llgo2_coro_panic_enter(void* raw_frame, void* coro_frame) {
     f->defer_fp = sjlj_caller_fp();
 #endif
     f->saved_gc_frame = __llgo2_tls.gc_frame;
+    f->saved_ns_depth = __llgo2_tls.no_suspend_depth;
+    f->saved_ns_expected = __llgo2_tls.no_suspend_expected;
     f->prev = sjlj_panic_top_get();
     sjlj_panic_top_set(f);
 #if LLGO2_HAS_OS
@@ -352,6 +356,8 @@ void* __llgo2_panic_push(void* raw_frame) {
     f->defer_fp = sjlj_caller_fp();
 #endif
     f->saved_gc_frame = __llgo2_tls.gc_frame;
+    f->saved_ns_depth = __llgo2_tls.no_suspend_depth;
+    f->saved_ns_expected = __llgo2_tls.no_suspend_expected;
     f->prev = sjlj_panic_top_get();
     sjlj_panic_top_set(f);
 #if LLGO2_HAS_OS
@@ -379,6 +385,8 @@ void* __llgo2_panic_push_resume(void* raw_frame) {
     f->snap_len = 0;
 #endif
     f->saved_gc_frame = __llgo2_tls.gc_frame;
+    f->saved_ns_depth = __llgo2_tls.no_suspend_depth;
+    f->saved_ns_expected = __llgo2_tls.no_suspend_expected;
     f->prev = sjlj_panic_top_get();
     sjlj_panic_top_set(f);
 #if LLGO2_HAS_OS
@@ -556,6 +564,8 @@ static void sjlj_prepare_frame_throw(llgo2_panic_frame* f, void* vtable, void* d
     (void)inh_pcs; (void)inh_fps; (void)inh_len;
 #endif
     __llgo2_tls.gc_frame = f->saved_gc_frame;
+    __llgo2_tls.no_suspend_depth = f->saved_ns_depth;
+    __llgo2_tls.no_suspend_expected = f->saved_ns_expected;
 }
 
 static void sjlj_throw_with_snap(void* vtable, void* data, uint8_t is_goexit,

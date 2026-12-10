@@ -503,7 +503,7 @@ func BuildMaySuspendIndex(
 						lsym := pkg.Str(cfs.LinkSymbol)
 						if IsLeafSuspendSym(csym) || IsLeafSuspendSym(lsym) {
 							markReason(nd, "leaf:"+csym)
-						} else if csym != "" && !IsNeverSuspendSym(csym) && !IsNoSuspendLeafWrapper(csym) {
+						} else if csym != "" && !IsNeverSuspendSym(csym) && !IsNoSuspendLeafWrapper(csym) && !isInMemoryFmtPrintHIRCall(pkg, csym, e.Args) {
 							nd.directCalls = append(nd.directCalls, csym)
 						}
 					}
@@ -515,7 +515,7 @@ func BuildMaySuspendIndex(
 					if csym != "" {
 						if IsLeafSuspendSym(csym) {
 							markReason(nd, "leaf:"+csym)
-						} else if !IsNeverSuspendSym(csym) && !IsNoSuspendLeafWrapper(csym) {
+						} else if !IsNeverSuspendSym(csym) && !IsNoSuspendLeafWrapper(csym) && !isInMemoryFmtPrintHIRCall(pkg, csym, e.Args) {
 							nd.directCalls = append(nd.directCalls, csym)
 						}
 					}
@@ -595,7 +595,7 @@ func BuildMaySuspendIndex(
 							lsym := pkg.Str(cfs.LinkSymbol)
 							if IsLeafSuspendSym(csym) || IsLeafSuspendSym(lsym) {
 								markReason(nd, "leaf:"+csym)
-							} else if csym != "" && !IsNeverSuspendSym(csym) {
+							} else if csym != "" && !IsNeverSuspendSym(csym) && !IsNoSuspendLeafWrapper(csym) {
 								nd.directCalls = append(nd.directCalls, csym)
 							}
 							for j := range e.Args[0].Args {
@@ -610,7 +610,7 @@ func BuildMaySuspendIndex(
 							if csym, ok := constLocalSym[e.Args[0].LocalIdx]; ok {
 								if IsLeafSuspendSym(csym) {
 									markReason(nd, "leaf:"+csym)
-								} else if !IsNeverSuspendSym(csym) {
+								} else if !IsNeverSuspendSym(csym) && !IsNoSuspendLeafWrapper(csym) {
 									nd.directCalls = append(nd.directCalls, csym)
 								}
 								for j := 1; j < len(e.Args); j++ {
@@ -669,7 +669,7 @@ func BuildMaySuspendIndex(
 							lsym := pkg.Str(cfs.LinkSymbol)
 							if IsLeafSuspendSym(csym) || IsLeafSuspendSym(lsym) {
 								markReason(nd, "defer-leaf:"+csym)
-							} else if csym != "" && !IsNeverSuspendSym(csym) {
+							} else if csym != "" && !IsNeverSuspendSym(csym) && !IsNoSuspendLeafWrapper(csym) {
 								nd.directCalls = append(nd.directCalls, csym)
 							}
 							for k := range st.Expr.Args {
@@ -679,7 +679,7 @@ func BuildMaySuspendIndex(
 							if csym, ok := constLocalSym[st.Expr.LocalIdx]; ok {
 								if IsLeafSuspendSym(csym) {
 									markReason(nd, "defer-leaf:"+csym)
-								} else if !IsNeverSuspendSym(csym) {
+								} else if !IsNeverSuspendSym(csym) && !IsNoSuspendLeafWrapper(csym) {
 									nd.directCalls = append(nd.directCalls, csym)
 								}
 							} else {

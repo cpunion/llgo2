@@ -566,6 +566,8 @@ _Static_assert(offsetof(llgo2_gc_frame_1, slot0) == 16, "llgo2_gc_frame_1.slot0 
 _Static_assert(offsetof(llgo2_tls_state, gc_frame) == 0, "tls.gc_frame ABI offset");
 _Static_assert(offsetof(llgo2_tls_state, susp_frame) == 8, "tls.susp_frame ABI offset");
 _Static_assert(offsetof(llgo2_tls_state, cur_coro) == 16, "tls.cur_coro ABI offset");
+_Static_assert(offsetof(llgo2_tls_state, no_suspend_depth) == 48, "tls.no_suspend_depth ABI offset");
+_Static_assert(offsetof(llgo2_tls_state, no_suspend_expected) == 52, "tls.no_suspend_expected ABI offset");
 _Static_assert(offsetof(llgo2_tls_state, cur_m) == 24, "tls.cur_m ABI offset");
 _Static_assert(offsetof(llgo2_tls_state, gc_mcache) == 32, "tls.gc_mcache ABI offset");
 #endif
@@ -905,7 +907,14 @@ typedef struct llgo2_eh_catch_slot {
     llgo2_eh_exception*         ex;
     int64_t                     active;
     void*                       defer_fp;
+    int32_t                     saved_ns_depth;
+    int32_t                     saved_ns_expected;
 } llgo2_eh_catch_slot;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && UINTPTR_MAX > 0xFFFFFFFFu
+_Static_assert(sizeof(llgo2_eh_catch_slot) == 5u * sizeof(int64_t), "llgo2_eh_catch_slot ABI size");
+_Static_assert(offsetof(llgo2_eh_catch_slot, saved_ns_depth) == 32, "llgo2_eh_catch_slot.saved_ns_depth ABI offset");
+#endif
 
 LLGO2_RT_EXT LLGO2_TLS llgo2_eh_catch_slot* tls_eh_catch_top;
 #endif

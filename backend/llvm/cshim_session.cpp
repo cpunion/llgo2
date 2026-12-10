@@ -109,6 +109,11 @@ void run_cold_branch_hinting(llvm::Module& mod) {
 
     auto isColdBlock = [](const llvm::BasicBlock* BB) -> bool {
         if (!BB) return false;
+        llvm::StringRef bbName = BB->getName();
+        if (bbName.starts_with("coro.susp") || bbName.starts_with("coro.save") ||
+            bbName.starts_with("coro.alloc") || bbName.starts_with("coro.preempt")) {
+            return true;
+        }
         const llvm::Instruction* term = BB->getTerminator();
         if (llvm::isa_and_nonnull<llvm::UnreachableInst>(term)) return true;
         unsigned count = 0;
@@ -117,6 +122,13 @@ void run_cold_branch_hinting(llvm::Module& mod) {
             if (auto* CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
                 if (auto* Callee = CB->getCalledFunction()) {
                     if (Callee->hasFnAttribute(llvm::Attribute::Cold)) {
+                        return true;
+                    }
+                    llvm::StringRef cname = Callee->getName();
+                    if (cname == "fmt.Errorf" || cname == "errors.New" ||
+                        cname == "__llgo2_coro_init_hdr" ||
+                        cname == "__llgo2_coro_set_susp_wb" ||
+                        cname == "__llgo2_coro_save_frame") {
                         return true;
                     }
                 }
@@ -552,7 +564,7 @@ void run_interpreter_switch_threading(llvm::Module& mod) {
                 for (llvm::Instruction& I : *Latch) {
                     if (!llvm::isa<llvm::PHINode>(I)) {
                         nonPhiCount++;
-                        if (nonPhiCount > 16) { safeLatch = false; break; }
+                        if (nonPhiCount > 24) { safeLatch = false; break; }
                         if (llvm::isa<llvm::AllocaInst>(I) || llvm::isa<llvm::CallBase>(I) ||
                             llvm::isa<llvm::FenceInst>(I) || llvm::isa<llvm::AtomicRMWInst>(I) ||
                             llvm::isa<llvm::AtomicCmpXchgInst>(I) || I.isEHPad()) {
@@ -579,7 +591,7 @@ void run_interpreter_switch_threading(llvm::Module& mod) {
                 // Collect eligible simple switch-arm predecessors of Latch.
                 llvm::SmallVector<llvm::BasicBlock*, 64> predsToClone;
                 for (llvm::BasicBlock* P : llvm::predecessors(Latch)) {
-                    if (predsToClone.size() >= 64) break;
+                    if (predsToClone.size() >= 256) break;
                     if (P == Latch || P == Header || !L->contains(P)) continue;
                     auto* PBr = llvm::dyn_cast<llvm::BranchInst>(P->getTerminator());
                     if (!PBr || !PBr->isUnconditional() || PBr->getSuccessor(0) != Latch) continue;
@@ -1105,7 +1117,7 @@ int optimize_and_emit(llgo2_session* sess,
                 case 4: level = llvm::OptimizationLevel::Os; break;
                 case 5: level = llvm::OptimizationLevel::Oz; break;
             }
-            if (opts->opt_level == 3 && !hasPGOUse) {
+            if (opts->opt_level >= 2 && opts->opt_level <= 3 && !hasPGOUse) {
                 run_cold_branch_hinting(mod);
             }
             if (opts->emit_bitcode && !opts->emit_object) {

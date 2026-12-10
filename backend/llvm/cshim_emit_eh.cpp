@@ -58,10 +58,30 @@ void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vecto
             llvm::IRBuilder<> eb(entryBBs[0]);
             if (fnLoc) eb.SetCurrentDebugLocation(fnLoc);
             auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
-            auto* catchArrTy = llvm::ArrayType::get(i64Ty, 4);
+            auto* catchArrTy = llvm::ArrayType::get(i64Ty, 5);
             eh_catch_slot = eb.CreateAlloca(catchArrTy, nullptr, ".eh.catch");
             eh_catch_slot->setMetadata("llgo2.no_gc_root", llvm::MDNode::get(sess->ctx, {}));
             eb.CreateStore(llvm::ConstantAggregateZero::get(catchArrTy), eh_catch_slot);
+            // Save Guard-1 (no_suspend_depth, no_suspend_expected) at offset +48 of __llgo2_tls
+            // into eh_catch_slot[4] so panics unwinding out of Guard-1 nosuspend wrappers never leak depth.
+            if (ul.ptr_size == 8 && !ul.is_wasm && !ul.is_embedded) {
+                llvm::Value* tlsP = findCoroTlsArg(*llfn, /*requireLiveUse=*/false);
+                if (!tlsP) {
+                    tlsP = fctx.cached_tls_entry;
+                }
+                if (!tlsP) {
+                    llvm::Function* tlsFn = ul.getOrDeclareRuntime("__llgo2_tls_ptr");
+                    llvm::CallInst* ci = eb.CreateCall(tlsFn, {}, "llgo2.tls");
+                    ci->setCallingConv(tlsFn->getCallingConv());
+                    tlsP = ci;
+                    fctx.cached_tls_entry = tlsP;
+                }
+                auto* i8Ty = llvm::Type::getInt8Ty(sess->ctx);
+                llvm::Value* nsSrc = eb.CreateInBoundsGEP(i8Ty, tlsP, eb.getInt64(48));
+                llvm::Value* nsPacked = eb.CreateLoad(i64Ty, nsSrc, "eh.saved.ns");
+                llvm::Value* nsDst = eb.CreateInBoundsGEP(i64Ty, eh_catch_slot, eb.getInt64(4));
+                eb.CreateStore(nsPacked, nsDst);
+            }
             if (has_dyn_defer && !coro_has_defer) {
                 // Exact typed layout of llgo2_dyn_defer_list: { ptr defers, i64 len, i64 cap, [4 x ptr] inline_defers }
                 // so 2B precise GC scans all deferred closure pointers without metadata loss under SROA.
@@ -92,7 +112,7 @@ void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vecto
             eb.CreateMemSet(
                 panic_frame_alloca,
                 llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0),
-                llvm::ConstantInt::get(llvm::Type::getInt64Ty(sess->ctx), 144),
+                llvm::ConstantInt::get(llvm::Type::getInt64Ty(sess->ctx), 152),
                 llvm::MaybeAlign(8));
         }
     }
