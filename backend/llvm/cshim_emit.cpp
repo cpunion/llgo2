@@ -1049,8 +1049,11 @@ int llgo2_compile_unit(llgo2_session* sess,
 
         // ADR-02: Native Itanium DWARF EH (zero-cost invoke/landingpad on darwin/linux
         // arm64/x86_64; fallback to setjmp/longjmp on Wasm / Windows).
+        // On 64-bit Windows, Win64 SEH ABI requires .pdata/.xdata unwind tables for
+        // every non-leaf function so RtlVirtualUnwind in runtime.Callers / mprof /
+        // panic tracebacks unwinds Go frames cleanly without corrupting RBP/RSP.
         bool use_dwarf_eh = ul.useDwarfEH();
-        if (use_dwarf_eh) {
+        if (use_dwarf_eh || (ul.isWindows() && ul.ptr_size == 8)) {
             llfn->setUWTableKind(llvm::UWTableKind::Sync);
         }
 

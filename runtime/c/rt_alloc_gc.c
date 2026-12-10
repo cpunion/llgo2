@@ -381,7 +381,7 @@ static inline llgo2_gc_span* gc_span_of_mark(uintptr_t addr) {
 typedef struct llgo2_tlab_bin {
     uint8_t*       ptr;      // +0:  next pre-zeroed slot (ptr < end => fast-path hit)
     uint8_t*       end;      // +8:  end of contiguous pre-allocated run in span
-    uint8_t*       meta_ptr; // +16: &span->scan_bm8[slot] for scan sc 1..4 (NULL otherwise)
+    uint8_t*       meta_ptr; // +16: &span->scan_bm8[slot] (sc 1..4) or &span->scan_slots[slot] (sc 5..8)
     llgo2_gc_span* span;     // +24: owning span (for STW tail flush)
 } llgo2_tlab_bin;
 
@@ -405,6 +405,10 @@ typedef struct __attribute__((aligned(64))) llgo2_tls_mcache {
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && UINTPTR_MAX > 0xFFFFFFFFu
 _Static_assert(offsetof(llgo2_tls_mcache, in_alloc) == 8, "llgo2_tls_mcache.in_alloc ABI offset");
 _Static_assert(offsetof(llgo2_tls_mcache, tlab) == 16, "llgo2_tls_mcache.tlab ABI offset");
+_Static_assert(sizeof(llgo2_scan_slot) == 16, "llgo2_scan_slot ABI size");
+_Static_assert(offsetof(llgo2_scan_slot, bitmap) == 0, "llgo2_scan_slot.bitmap ABI offset");
+_Static_assert(offsetof(llgo2_scan_slot, ptrdata) == 8, "llgo2_scan_slot.ptrdata ABI offset");
+_Static_assert(offsetof(llgo2_scan_slot, kind) == 12, "llgo2_scan_slot.kind ABI offset");
 _Static_assert(sizeof(llgo2_tlab_bin) == 32, "llgo2_tlab_bin ABI size");
 #endif
 
@@ -1599,12 +1603,53 @@ static __attribute__((always_inline)) inline void* gc_alloc_small_fast(
     }
 }
 
+static __attribute__((noinline)) void* gc_alloc_tlab_slow_impl(int64_t size, int64_t ptrdata, uint64_t bitmap, uint8_t is_scan);
+
+// Marked noinline so ThinLTO does not prematurely inline the TLAB body into
+// Go callers before `run_post_inline_heap_to_stack` (PreCodeGenModuleHook) can
+// promote non-escaping allocations to stack; escaping <=128 B sites are then
+// specialized by `run_inline_tlab_alloc` right after H2S.
+__attribute__((noinline))
 void* __llgo2_alloc_gc(int64_t size, int64_t ptrdata, uint64_t bitmap) {
     if (__builtin_expect(size == 0, 0)) return &__llgo2_zerobase;
     if (__builtin_expect(size < 0, 0)) size = 1;
     if (ptrdata > size) ptrdata = size;
 
     uint8_t is_scan = (ptrdata > 0 && (ptrdata > 64 * (int64_t)sizeof(void*) || bitmap != 0ULL)) ? 1u : 0u;
+    if (__builtin_expect((size_t)size <= 128u, 1)) {
+        llgo2_tls_mcache* mc = tls_gc_mcache;
+        if (__builtin_expect(mc != NULL, 1)) {
+            uint8_t sc = gc_size_to_class((size_t)size);
+            uint8_t bin = (uint8_t)(sc * 2u + is_scan);
+            atomic_store_explicit(&mc->in_alloc, 1u, memory_order_relaxed);
+            atomic_signal_fence(memory_order_acq_rel);
+            uint8_t* p = mc->tlab[bin].ptr;
+            if (__builtin_expect(p < mc->tlab[bin].end, 1)) {
+                mc->tlab[bin].ptr = p + k_class_sizes[sc];
+                if (is_scan && sc >= 1u) {
+                    uint8_t* mp = mc->tlab[bin].meta_ptr;
+                    if (sc <= 4u) {
+                        uint32_t nw = (uint32_t)((ptrdata + (int64_t)sizeof(void*) - 1) / (int64_t)sizeof(void*));
+                        uint8_t mask = (nw >= 8u) ? 0xFFu : (uint8_t)((1u << nw) - 1u);
+                        *mp = (uint8_t)(bitmap & (uint64_t)mask);
+                        mc->tlab[bin].meta_ptr = mp + 1;
+                    } else {
+                        llgo2_scan_slot* ss = (llgo2_scan_slot*)mp;
+                        ss->bitmap = bitmap;
+                        ss->ptrdata = (uint32_t)ptrdata;
+                        ss->kind = LLGO2_SCAN_KIND_BM64;
+                        mc->tlab[bin].meta_ptr = mp + sizeof(llgo2_scan_slot);
+                    }
+                }
+                atomic_signal_fence(memory_order_release);
+                atomic_store_explicit(&mc->in_alloc, 0u, memory_order_relaxed);
+                return (void*)p;
+            }
+            atomic_signal_fence(memory_order_release);
+            atomic_store_explicit(&mc->in_alloc, 0u, memory_order_relaxed);
+        }
+        return gc_alloc_tlab_slow_impl(size, ptrdata, bitmap, is_scan);
+    }
     if (__builtin_expect((size_t)size > LLGO2_MAX_SMALL, 0)) {
         return gc_alloc_large_slow(size, ptrdata, bitmap, LLGO2_SCAN_KIND_BM64, is_scan, true, NULL);
     }
@@ -1612,6 +1657,7 @@ void* __llgo2_alloc_gc(int64_t size, int64_t ptrdata, uint64_t bitmap) {
 }
 
 // Exact allocation with arbitrary-length byte-packed Go GCData bitmap (ptrdata > 512 B).
+__attribute__((noinline))
 void* __llgo2_alloc_gc_ext(int64_t size, int64_t ptrdata, const uint8_t* gcdata) {
     if (__builtin_expect(size == 0, 0)) return &__llgo2_zerobase;
     if (__builtin_expect(size < 0, 0)) size = 1;
@@ -1642,6 +1688,7 @@ void* __llgo2_alloc_gc_ext(int64_t size, int64_t ptrdata, const uint8_t* gcdata)
 }
 
 // Exact typed slice/array backing allocation using repeated element abi.Type metadata.
+__attribute__((noinline))
 void* __llgo2_alloc_gc_typed(const void* elem_rt_raw, int64_t count) {
     if (__builtin_expect(count <= 0 || !elem_rt_raw, 0)) return &__llgo2_zerobase;
     const llgo2_rtype* rt = (const llgo2_rtype*)elem_rt_raw;
@@ -1688,6 +1735,7 @@ void* __llgo2_alloc_gc_typed(const void* elem_rt_raw, int64_t count) {
 
 // Unzeroed noscan allocator for growslice/append (caller copies prefix and zeroes only tail,
 // skipping tail memset completely when *out_zeroed is true for fresh OS-zeroed pages!).
+__attribute__((noinline))
 void* __llgo2_alloc_gc_noscan_raw_ex(int64_t size, bool* out_zeroed) {
     if (out_zeroed) *out_zeroed = false;
     if (__builtin_expect(size == 0, 0)) {
@@ -1701,24 +1749,20 @@ void* __llgo2_alloc_gc_noscan_raw_ex(int64_t size, bool* out_zeroed) {
     return gc_alloc_small_fast(size, 0, 0, LLGO2_SCAN_KIND_BM64, 0, false, out_zeroed);
 }
 
+__attribute__((noinline))
 void* __llgo2_alloc_gc_noscan_raw(int64_t size) {
     return __llgo2_alloc_gc_noscan_raw_ex(size, NULL);
 }
 
-// Slow-path refill for inline LLVM IR TLAB bump-pointer allocator (`run_inline_tlab_alloc`).
-// Pre-commits a contiguous zeroed run of slots from mc->active[bin] into mc->tlab[bin]
-// when concurrent mark and heap profiling are inactive, returning the first slot directly.
-void* __llgo2_alloc_tlab_slow(int64_t size, int64_t ptrdata, uint64_t bitmap) {
-    if (__builtin_expect(size <= 0, 0)) {
-        return size == 0 ? &__llgo2_zerobase : __llgo2_alloc_gc(size, ptrdata, bitmap);
-    }
-    if (ptrdata > size) ptrdata = size;
-    uint8_t is_scan = (ptrdata > 0 && (ptrdata > 64 * (int64_t)sizeof(void*) || bitmap != 0ULL)) ? 1u : 0u;
-
-    // During concurrent mark (alloc-black) or when the next Poisson heap profile
-    // sample falls within this <= 2048 B TLAB refill batch, delegate to
-    // __llgo2_alloc_gc for exact black-allocation / mprof sampling.
-    // For default MemProfileRate=512 KiB, >99.5% of refills stay on inline TLAB!
+// Slow-path refill for inline LLVM IR TLAB bump-pointer allocator (`run_inline_tlab_alloc`)
+// and `__llgo2_alloc_gc` small-object TLAB hits (`size <= 128`, both noscan and scan).
+// Pre-commits a contiguous zeroed run of slots from mc->active[bin] into mc->tlab[bin],
+// batch-marking black during concurrent mark (`g_gc_alloc_black`) and batching accounting/mprof!
+static __attribute__((noinline)) void* gc_alloc_tlab_slow_impl(
+    int64_t size, int64_t ptrdata, uint64_t bitmap, uint8_t is_scan) {
+    // When the next Poisson heap profile sample falls within this <= 2048 B TLAB refill batch,
+    // delegate directly to gc_alloc_small_fast for exact per-object mprof sampling.
+    // For default MemProfileRate=512 KiB, >99.5% of refills stay on batched TLAB!
     llgo2_tls_mcache* mc = gc_get_mcache();
     int64_t* rate_ptr = g_mprof_rate_ptr;
     int64_t mprof_rate = (rate_ptr != NULL) ? __atomic_load_n(rate_ptr, __ATOMIC_RELAXED) : 0;
@@ -1728,18 +1772,13 @@ void* __llgo2_alloc_tlab_slow(int64_t size, int64_t ptrdata, uint64_t bitmap) {
             mc->mprof_next_sample = g_mprof_next_sample_fn(mprof_rate);
         }
     }
-    if (__builtin_expect(atomic_load_explicit(&g_gc_alloc_black, memory_order_relaxed) != 0u ||
-                         (mprof_rate > 0 && (mprof_rate <= 2048 || mc->mprof_next_sample <= 2048)) ||
-                         (size_t)size > 128u ||
-                         (is_scan && (size_t)size > 64u), 0)) {
-        return __llgo2_alloc_gc(size, ptrdata, bitmap);
+    if (__builtin_expect((mprof_rate > 0 && (mprof_rate <= 2048 || mc->mprof_next_sample <= 2048)) ||
+                         (size_t)size > 128u, 0)) {
+        return gc_alloc_small_fast(size, ptrdata, bitmap, LLGO2_SCAN_KIND_BM64, is_scan, true, NULL);
     }
 
     if (__builtin_expect(mc->since_flush_bytes >= (int64_t)LLGO2_BATCH_BYTES, 0)) {
         gc_flush_mcache_accounting(mc, true);
-        if (__builtin_expect(atomic_load_explicit(&g_gc_alloc_black, memory_order_relaxed) != 0u, 0)) {
-            return __llgo2_alloc_gc(size, ptrdata, bitmap);
-        }
     }
 
     uint8_t sc = gc_size_to_class((size_t)size);
@@ -1749,18 +1788,10 @@ void* __llgo2_alloc_tlab_slow(int64_t size, int64_t ptrdata, uint64_t bitmap) {
 #if LLGO2_HAS_OS
         if (__builtin_expect(atomic_load_explicit(&g_gc_stw_active, memory_order_relaxed) != 0u, 0)) {
             llgo2_gc_wait_stw_done();
-            if (atomic_load_explicit(&g_gc_alloc_black, memory_order_relaxed) != 0u) {
-                return __llgo2_alloc_gc(size, ptrdata, bitmap);
-            }
         }
 #endif
         atomic_store_explicit(&mc->in_alloc, 1u, memory_order_relaxed);
         atomic_signal_fence(memory_order_acq_rel);
-        if (__builtin_expect(atomic_load_explicit(&g_gc_alloc_black, memory_order_relaxed) != 0u, 0)) {
-            atomic_signal_fence(memory_order_release);
-            atomic_store_explicit(&mc->in_alloc, 0u, memory_order_relaxed);
-            return __llgo2_alloc_gc(size, ptrdata, bitmap);
-        }
         llgo2_gc_span* s = mc->active[bin];
         if (__builtin_expect(s != NULL, 1)) {
             uint64_t fm = s->cur_free_mask;
@@ -1798,17 +1829,32 @@ void* __llgo2_alloc_tlab_slow(int64_t size, int64_t ptrdata, uint64_t bitmap) {
                 if (s->was_swept != 0) {
                     memset(base_p, 0, run_bytes);
                 }
-                if (is_scan && sc >= 1u && sc <= 4u && s->scan_bm8) {
-                    memset(&s->scan_bm8[slot0], 0, (size_t)run);
-                    gc_record_scan_meta(s, slot0, ptrdata, bitmap, LLGO2_SCAN_KIND_BM64);
+                uint8_t* next_meta = NULL;
+                if (is_scan && sc >= 1u) {
+                    if (sc <= 4u && s->scan_bm8) {
+                        memset(&s->scan_bm8[slot0], 0, (size_t)run);
+                        gc_record_scan_meta(s, slot0, ptrdata, bitmap, LLGO2_SCAN_KIND_BM64);
+                        next_meta = &s->scan_bm8[slot0 + 1u];
+                    } else if (sc >= 5u && s->scan_slots) {
+                        memset(&s->scan_slots[slot0], 0, (size_t)run * sizeof(llgo2_scan_slot));
+                        gc_record_scan_meta(s, slot0, ptrdata, bitmap, LLGO2_SCAN_KIND_BM64);
+                        next_meta = (uint8_t*)&s->scan_slots[slot0 + 1u];
+                    }
                 }
-                // Publish alloc_bits AFTER zeroing memory & clearing scan_bm8!
-                s->alloc_bits[w] |= run_mask;
+                // Publish mark_bits (if concurrent mark active) BEFORE alloc_bits,
+                // AFTER zeroing memory & clearing scan metadata! STW1/STW2 flush
+                // clears both alloc_bits & mark_bits for any unused TLAB tail slots.
+                if (__builtin_expect(atomic_load_explicit(&g_gc_alloc_black, memory_order_relaxed) != 0u, 0)) {
+                    __atomic_fetch_or(&s->mark_bits[w], run_mask, __ATOMIC_RELEASE);
+                    __atomic_store_n(&s->alloc_bits[w], s->alloc_bits[w] | run_mask, __ATOMIC_RELEASE);
+                } else {
+                    s->alloc_bits[w] |= run_mask;
+                }
 
                 if (run > 1) {
                     mc->tlab[bin].ptr = base_p + es;
                     mc->tlab[bin].end = base_p + run_bytes;
-                    mc->tlab[bin].meta_ptr = (is_scan && sc >= 1u && sc <= 4u && s->scan_bm8) ? (&s->scan_bm8[slot0 + 1u]) : NULL;
+                    mc->tlab[bin].meta_ptr = next_meta;
                     mc->tlab[bin].span = s;
                 } else {
                     mc->tlab[bin].ptr = NULL;
@@ -1838,6 +1884,15 @@ void* __llgo2_alloc_tlab_slow(int64_t size, int64_t ptrdata, uint64_t bitmap) {
         atomic_store_explicit(&mc->in_alloc, 0u, memory_order_relaxed);
         (void)gc_refill_bin_slow(mc, sc, is_scan);
     }
+}
+
+void* __llgo2_alloc_tlab_slow(int64_t size, int64_t ptrdata, uint64_t bitmap) {
+    if (__builtin_expect(size <= 0, 0)) {
+        return size == 0 ? &__llgo2_zerobase : __llgo2_alloc_gc(size, ptrdata, bitmap);
+    }
+    if (ptrdata > size) ptrdata = size;
+    uint8_t is_scan = (ptrdata > 0 && (ptrdata > 64 * (int64_t)sizeof(void*) || bitmap != 0ULL)) ? 1u : 0u;
+    return gc_alloc_tlab_slow_impl(size, ptrdata, bitmap, is_scan);
 }
 
 // --- Global Pointer Roots (O(1) lazy batch recording at startup, materialized on first GC) ---
