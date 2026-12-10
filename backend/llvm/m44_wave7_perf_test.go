@@ -595,4 +595,98 @@ func main() {
 			t.Fatalf("unexpected output: %s", out)
 		}
 	})
+
+	// 6. HIR NoEscape soundness: dereferenced pointer fields (`strings.Builder.String()`,
+	//    `strings.Join`, chained derefs) must escape the backing buffer even when the
+	//    receiver pointer itself does not escape; `*T <-> unsafe.Pointer` conversions
+	//    (used by `runtime.AddCleanup` and `reflect.MakeFunc`) must escape.
+	t.Run("hir_escape_deref_and_unsafe_ptr", func(t *testing.T) {
+		const mainSrc = `package main
+
+import (
+	"fmt"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"time"
+	"unsafe"
+)
+
+//go:noinline
+func joinParts(parts []string) string {
+	return strings.Join(parts, "/")
+}
+
+type innerBox struct {
+	buf []byte
+}
+
+type outerBox struct {
+	inner *innerBox
+}
+
+//go:noinline
+func extractInnerString(o *outerBox) string {
+	b := o.inner.buf
+	return unsafe.String(unsafe.SliceData(b), len(b))
+}
+
+//go:noinline
+func makeChainedString(tag string) string {
+	in := innerBox{buf: append(make([]byte, 0, 16), tag...)}
+	out := outerBox{inner: &in}
+	return extractInnerString(&out)
+}
+
+//go:noinline
+func clobberStack(n int) int {
+	var junk [64]byte
+	for i := range junk {
+		junk[i] = byte(0xAA ^ i ^ n)
+	}
+	if n <= 0 {
+		return int(junk[0])
+	}
+	return int(junk[n&63]) + clobberStack(n-1)
+}
+
+func main() {
+	s1 := joinParts([]string{"alpha", "beta", "gamma"})
+	s2 := makeChainedString("chained-ok")
+	if clobberStack(32) == -1 {
+		panic("unreachable")
+	}
+	if s1 != "alpha/beta/gamma" {
+		panic("corrupted strings.Join: " + s1)
+	}
+	if s2 != "chained-ok" {
+		panic("corrupted chained deref: " + s2)
+	}
+
+	var cleaned atomic.Int32
+	func() {
+		obj := new(int64)
+		*obj = 99
+		runtime.AddCleanup(obj, func(v int64) {
+			if v == 99 {
+				cleaned.Add(1)
+			}
+		}, *obj)
+	}()
+	for i := 0; i < 20 && cleaned.Load() == 0; i++ {
+		runtime.GC()
+		time.Sleep(2 * time.Millisecond)
+	}
+	if cleaned.Load() != 1 {
+		panic(fmt.Sprintf("cleanup count=%d want 1", cleaned.Load()))
+	}
+
+	fmt.Println("HIR_ESCAPE_SOUND_OK")
+}
+`
+		out, _ := buildAndRun(t, "hir_escape_sound", "m44esc", map[string]string{"main.go": mainSrc}, backend.OptO2, false)
+		if !strings.Contains(out, "HIR_ESCAPE_SOUND_OK") {
+			t.Fatalf("unexpected output: %s", out)
+		}
+	})
 }
