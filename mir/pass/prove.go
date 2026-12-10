@@ -10,12 +10,14 @@ import (
 //  1. Values produced by OpAlloc, OpHeapAlloc, OpGlobalAddr, or OpFieldAddr
 //     are proven non-nil (FlagNonNil).
 //  2. Inside any block dominated by `idx < len(base)`, `idx + K <= len(base)`,
-//     `idx <= len(base) - K`, or `idx < N` where `base = make([]T, N)` (and
-//     `base` is immutable / single-store) with non-negative `idx`,
-//     OpSliceIndex / OpSliceElemAddr / OpSliceSub / OpSIMD(LoadSlice/StoreSlice)
-//     are tagged FlagInBounds (including across proven `len(b) >= len(a)` guards).
+//     `idx <= len(base) - K`, `len(base) >= C`, `idx >= K`, unsigned comparisons,
+//     countdown loops (`for i := len(s)-1; i >= 0; i--`), SSA phi induction vars,
+//     or dominating slice accesses (`_ = b[7]` BCE hints), OpSliceIndex /
+//     OpSliceElemAddr / OpSliceSub (`s[lo:]`, `s[:hi]`, `s[i+a:i+b]`) /
+//     OpSIMD(LoadSlice/StoreSlice) are tagged FlagInBounds (including across
+//     transitive `len(b) >= len(a)` guards).
 //  3. Bitmask indices `idx = x & maskConst` (maskConst >= 0) indexing a slice
-//     whose known constant length exceeds maskConst are proven FlagInBounds.
+//     whose known length exceeds maskConst are proven FlagInBounds.
 func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 	nb := len(fn.Blocks)
 	nv := len(fn.Values)
@@ -271,8 +273,9 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 		return mir.NoValue, false
 	}
 
-	// decomposeIdxOffset splits `id` into `(idxKey, constOff)` where `constOff >= 0`
-	// (handling both `idx` and `idx + C` / `C + idx`).
+	// decomposeIdxOffset splits `id` into `(idxKey, constOff)` where:
+	//   - `idx + C` / `C + idx` (0 <= C <= 4096) -> `(idxKey, +C)`
+	//   - `idx - C` (0 < C <= 4096)             -> `(idxKey, -C)`
 	decomposeIdxOffset := func(id mir.ValueID) (mir.ValueID, int64) {
 		if int(id) >= nv {
 			return id, 0
@@ -281,12 +284,18 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 		if v.Op == mir.OpAdd {
 			a := fn.ValueArgs(id)
 			if len(a) == 2 {
-				if int(a[1]) < nv && fn.Values[a[1]].Op == mir.OpConstInt && fn.Values[a[1]].AuxInt >= 0 {
+				if int(a[1]) < nv && fn.Values[a[1]].Op == mir.OpConstInt && fn.Values[a[1]].AuxInt >= 0 && fn.Values[a[1]].AuxInt <= 4096 {
 					return canonicalSource(fn, a[0]), fn.Values[a[1]].AuxInt
 				}
-				if int(a[0]) < nv && fn.Values[a[0]].Op == mir.OpConstInt && fn.Values[a[0]].AuxInt >= 0 {
+				if int(a[0]) < nv && fn.Values[a[0]].Op == mir.OpConstInt && fn.Values[a[0]].AuxInt >= 0 && fn.Values[a[0]].AuxInt <= 4096 {
 					return canonicalSource(fn, a[1]), fn.Values[a[0]].AuxInt
 				}
+			}
+		}
+		if v.Op == mir.OpSub {
+			a := fn.ValueArgs(id)
+			if len(a) == 2 && int(a[1]) < nv && fn.Values[a[1]].Op == mir.OpConstInt && fn.Values[a[1]].AuxInt > 0 && fn.Values[a[1]].AuxInt <= 4096 {
+				return canonicalSource(fn, a[0]), -fn.Values[a[1]].AuxInt
 			}
 		}
 		return canonicalSource(fn, id), 0
@@ -295,26 +304,222 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 	// 2. Compute immediate dominators over fn.Blocks (Cooper-Harvey-Kennedy).
 	idom := mir.ComputeDomTree(fn).IDom
 
-	nonNegSlots := findNonNegativeSlots(fn)
+	// Track which OpAlloc slots are written in each block so mutable-slot facts
+	// are never relied upon after an in-block reassignment (e.g. `i--; s[i]`).
+	slotWrittenInBlock := make([]map[mir.ValueID]bool, nb)
+	for bi := range fn.Blocks {
+		for _, vid := range fn.Blocks[bi].Values {
+			v := &fn.Values[vid]
+			if v.Op == mir.OpStore {
+				a := fn.ValueArgs(vid)
+				if len(a) >= 1 && int(a[0]) < nv && fn.Values[a[0]].Op == mir.OpAlloc {
+					if slotWrittenInBlock[bi] == nil {
+						slotWrittenInBlock[bi] = make(map[mir.ValueID]bool)
+					}
+					slotWrittenInBlock[bi][a[0]] = true
+				}
+			}
+		}
+	}
+
+	isUnsignedKind := func(tid hir.TypeID) bool {
+		if int(tid) >= len(types) || tid == 0 {
+			return false
+		}
+		switch types[tid].Kind {
+		case hir.TypeUint, hir.TypeUint8, hir.TypeUint16, hir.TypeUint32, hir.TypeUint64, hir.TypeUintptr:
+			return true
+		}
+		return false
+	}
+	isNarrowUnsignedKind := func(tid hir.TypeID) bool {
+		if int(tid) >= len(types) || tid == 0 {
+			return false
+		}
+		switch types[tid].Kind {
+		case hir.TypeUint8, hir.TypeUint16, hir.TypeUint32:
+			return true
+		}
+		return false
+	}
+	isWideUnsignedKind := func(tid hir.TypeID) bool {
+		if int(tid) >= len(types) || tid == 0 {
+			return false
+		}
+		switch types[tid].Kind {
+		case hir.TypeUint, hir.TypeUint64, hir.TypeUintptr:
+			return true
+		}
+		return false
+	}
+
+	nonNegSlots := findNonNegativeSlots(fn, slotEscapesAddr)
+	nonNegPhis := findNonNegativePhis(fn, types, nonNegSlots)
+
+	isAlwaysNonNegVal := func(id mir.ValueID) bool {
+		if int(id) >= nv {
+			return false
+		}
+		v := &fn.Values[id]
+		if v.Op == mir.OpConstInt {
+			return v.AuxInt >= 0
+		}
+		if v.Op == mir.OpStringLen || v.Op == mir.OpSliceCap {
+			return true
+		}
+		if isUnsignedKind(v.Type) {
+			return true
+		}
+		if v.Op == mir.OpConvert {
+			a := fn.ValueArgs(id)
+			if len(a) >= 1 && int(a[0]) < nv && isNarrowUnsignedKind(fn.Values[a[0]].Type) {
+				return true
+			}
+		}
+		if _, ok := bitmaskUpperBound(fn, id); ok {
+			return true
+		}
+		k := canonicalSource(fn, id)
+		if nonNegSlots[k] || nonNegPhis[k] {
+			return true
+		}
+		if int(k) < nv && k != id && isUnsignedKind(fn.Values[k].Type) {
+			return true
+		}
+		return false
+	}
+
+	// Identify countdown loop slots (`for i := len(s)-1; i >= 0; i--`):
+	// initialized to `len(s) - K` (K >= 1, s immutable) and only ever decremented by C >= 1.
+	type countdownInfo struct {
+		baseKey mir.ValueID
+		minDrop int64 // >= 1
+	}
+	countdownSlots := make(map[mir.ValueID]countdownInfo)
+	{
+		badCD := make(map[mir.ValueID]bool)
+		for i := range fn.Values {
+			v := &fn.Values[i]
+			if v.Op != mir.OpStore {
+				continue
+			}
+			a := fn.ValueArgs(mir.ValueID(i))
+			if len(a) < 2 {
+				continue
+			}
+			slot, val := a[0], a[1]
+			if int(slot) >= nv || fn.Values[slot].Op != mir.OpAlloc || slotEscapesAddr[slot] {
+				continue
+			}
+			if badCD[slot] {
+				continue
+			}
+			vv := &fn.Values[val]
+			if vv.Op == mir.OpSub {
+				sa := fn.ValueArgs(val)
+				if len(sa) == 2 && int(sa[1]) < nv && fn.Values[sa[1]].Op == mir.OpConstInt && fn.Values[sa[1]].AuxInt >= 1 {
+					c := fn.Values[sa[1]].AuxInt
+					if canonicalSource(fn, sa[0]) == slot {
+						continue // monotonic decrement `slot = load(slot) - c`
+					}
+					if bk, ok := resolveLenSlice(sa[0]); ok {
+						if prev, exists := countdownSlots[slot]; !exists {
+							countdownSlots[slot] = countdownInfo{baseKey: bk, minDrop: c}
+						} else if prev.baseKey == bk {
+							if c < prev.minDrop {
+								prev.minDrop = c
+								countdownSlots[slot] = prev
+							}
+						} else {
+							badCD[slot] = true
+						}
+						continue
+					}
+				}
+			}
+			badCD[slot] = true
+		}
+		for s := range badCD {
+			delete(countdownSlots, s)
+		}
+	}
 
 	type boundFact struct {
-		idxKey   mir.ValueID // canonical value or local slot (>= 0)
+		factBlk  int
+		idxKey   mir.ValueID // canonical value or local slot
 		baseKey  mir.ValueID // canonical slice value or local slot
-		headroom int64       // proven: idxKey + headroom <= len(baseKey) (headroom >= 1)
+		headroom int64       // proven: idxKey + headroom <= len(baseKey) (headroom >= 0)
 	}
 	type lenGEFact struct {
 		longerKey  mir.ValueID // proven: len(longerKey) >= len(shorterKey)
 		shorterKey mir.ValueID
 	}
+	type minValFact struct {
+		factBlk int
+		idxKey  mir.ValueID // proven: idxKey >= minVal (minVal >= 0)
+		minVal  int64
+	}
+	type minLenFact struct {
+		baseKey mir.ValueID // proven: len(baseKey) >= minLen
+		minLen  int64
+	}
 	blockFacts := make([][]boundFact, nb)
 	blockLenGE := make([][]lenGEFact, nb)
+	blockMinVal := make([][]minValFact, nb)
+	blockMinLen := make([][]minLenFact, nb)
 
+	// isSlotUnmodifiedFrom verifies that a mutable OpAlloc slot `slot` cannot be
+	// overwritten on ANY control-flow path from `factBlk` to entry of `useBlk`.
+	// Immutable SSA values and single-store slots return true in O(1).
+	isSlotUnmodifiedFrom := func(factBlk, useBlk int, slot mir.ValueID) bool {
+		if int(slot) >= nv || fn.Values[slot].Op != mir.OpAlloc || slotStoreCount[slot] <= 1 {
+			return true
+		}
+		if useBlk == factBlk {
+			return true
+		}
+		if slotWrittenInBlock[factBlk][slot] {
+			return false
+		}
+		visited := make([]bool, nb)
+		visited[factBlk] = true
+		visited[useBlk] = true
+		work := make([]int, 0, 8)
+		for _, p := range fn.Blocks[useBlk].Preds {
+			pi := int(p)
+			if pi >= 0 && pi < nb && !visited[pi] {
+				if slotWrittenInBlock[pi][slot] {
+					return false
+				}
+				visited[pi] = true
+				work = append(work, pi)
+			}
+		}
+		for len(work) > 0 {
+			cur := work[len(work)-1]
+			work = work[:len(work)-1]
+			for _, p := range fn.Blocks[cur].Preds {
+				pi := int(p)
+				if pi >= 0 && pi < nb && !visited[pi] {
+					if slotWrittenInBlock[pi][slot] {
+						return false
+					}
+					visited[pi] = true
+					work = append(work, pi)
+				}
+			}
+		}
+		return true
+	}
+
+	// Allow headroom >= 0 so `idx <= len(s)` is tracked for OpSliceSub (`s[:idx]`),
+	// while OpSliceIndex / OpSliceElemAddr still require headroom >= 1.
 	addBoundFactsForLimit := func(targetBlk mir.BlockID, idxKey mir.ValueID, lim mir.ValueID, headroom int64) {
-		if headroom <= 0 || int(lim) >= nv {
+		if headroom < 0 || int(lim) >= nv {
 			return
 		}
 		if bk, ok := resolveLenSlice(lim); ok {
-			blockFacts[targetBlk] = append(blockFacts[targetBlk], boundFact{idxKey: idxKey, baseKey: bk, headroom: headroom})
+			blockFacts[targetBlk] = append(blockFacts[targetBlk], boundFact{factBlk: int(targetBlk), idxKey: idxKey, baseKey: bk, headroom: headroom})
 			return
 		}
 		// Handle `len(s) - K` (overflow-safe because len(s) >= 0 and idx >= 0).
@@ -323,7 +528,7 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 			if len(sa) == 2 && int(sa[1]) < nv && fn.Values[sa[1]].Op == mir.OpConstInt && fn.Values[sa[1]].AuxInt >= 0 {
 				k := fn.Values[sa[1]].AuxInt
 				if bk, ok := resolveLenSlice(sa[0]); ok {
-					blockFacts[targetBlk] = append(blockFacts[targetBlk], boundFact{idxKey: idxKey, baseKey: bk, headroom: headroom + k})
+					blockFacts[targetBlk] = append(blockFacts[targetBlk], boundFact{factBlk: int(targetBlk), idxKey: idxKey, baseKey: bk, headroom: headroom + k})
 					return
 				}
 			}
@@ -332,14 +537,14 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 		limKey := canonicalSource(fn, lim)
 		for _, sk := range slicesByLenKey[limKey] {
 			if isImmutableKey(sk) {
-				blockFacts[targetBlk] = append(blockFacts[targetBlk], boundFact{idxKey: idxKey, baseKey: sk, headroom: headroom})
+				blockFacts[targetBlk] = append(blockFacts[targetBlk], boundFact{factBlk: int(targetBlk), idxKey: idxKey, baseKey: sk, headroom: headroom})
 			}
 		}
 		rv := &fn.Values[lim]
 		if rv.Op == mir.OpConstInt && rv.AuxInt >= 0 {
 			for _, sk := range slicesByConstLen[rv.AuxInt] {
 				if isImmutableKey(sk) {
-					blockFacts[targetBlk] = append(blockFacts[targetBlk], boundFact{idxKey: idxKey, baseKey: sk, headroom: headroom})
+					blockFacts[targetBlk] = append(blockFacts[targetBlk], boundFact{factBlk: int(targetBlk), idxKey: idxKey, baseKey: sk, headroom: headroom})
 				}
 			}
 		}
@@ -349,6 +554,114 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 		return int(dst) < nb && len(fn.Blocks[dst].Preds) == 1 && fn.Blocks[dst].Preds[0] == src
 	}
 
+	// Pass 2a: Collect lower-bound (`idx >= C`) and constant-length (`len(s) >= C`) facts
+	// FIRST so Pass 2b can recognize `if i >= 0 && i < len(s)` across two sequential branches!
+	for bi := range fn.Blocks {
+		b := &fn.Blocks[bi]
+		if b.Term != mir.TermBranch || b.Cond == mir.NoValue || len(b.Succs) < 2 {
+			continue
+		}
+		cv := &fn.Values[b.Cond]
+		cargs := fn.ValueArgs(b.Cond)
+		if len(cargs) != 2 {
+			continue
+		}
+		trueSucc := b.Succs[0]
+		falseSucc := b.Succs[1]
+
+		attachMinVal := func(dst mir.BlockID, valID mir.ValueID, minC int64) {
+			if minC < 0 || !canAttachEdgeFact(b.ID, dst) {
+				return
+			}
+			ik := canonicalSource(fn, valID)
+			blockMinVal[dst] = append(blockMinVal[dst], minValFact{factBlk: int(dst), idxKey: ik, minVal: minC})
+		}
+		attachMinLen := func(dst mir.BlockID, lenID mir.ValueID, minC int64) {
+			if minC <= 0 || !canAttachEdgeFact(b.ID, dst) {
+				return
+			}
+			if bk, ok := resolveLenSlice(lenID); ok {
+				blockMinLen[dst] = append(blockMinLen[dst], minLenFact{baseKey: bk, minLen: minC})
+			}
+		}
+
+		// Record `val >= C`, `val > C`, `!(val < C)`, `!(val <= C)` lower bounds and `len(s) >= C`.
+		if int(cargs[1]) < nv && fn.Values[cargs[1]].Op == mir.OpConstInt {
+			c := fn.Values[cargs[1]].AuxInt
+			switch cv.Op {
+			case mir.OpCmpGeq:
+				attachMinVal(trueSucc, cargs[0], c)
+				attachMinLen(trueSucc, cargs[0], c)
+			case mir.OpCmpGt:
+				if c < (1<<62) {
+					attachMinVal(trueSucc, cargs[0], c+1)
+					attachMinLen(trueSucc, cargs[0], c+1)
+				}
+			case mir.OpCmpLt:
+				attachMinVal(falseSucc, cargs[0], c)
+				attachMinLen(falseSucc, cargs[0], c)
+			case mir.OpCmpLeq:
+				if c < (1<<62) {
+					attachMinVal(falseSucc, cargs[0], c+1)
+					attachMinLen(falseSucc, cargs[0], c+1)
+				}
+			case mir.OpCmpEq:
+				attachMinVal(trueSucc, cargs[0], c)
+				attachMinLen(trueSucc, cargs[0], c)
+			}
+		}
+		if int(cargs[0]) < nv && fn.Values[cargs[0]].Op == mir.OpConstInt {
+			c := fn.Values[cargs[0]].AuxInt
+			switch cv.Op {
+			case mir.OpCmpLeq:
+				attachMinVal(trueSucc, cargs[1], c)
+				attachMinLen(trueSucc, cargs[1], c)
+			case mir.OpCmpLt:
+				if c < (1<<62) {
+					attachMinVal(trueSucc, cargs[1], c+1)
+					attachMinLen(trueSucc, cargs[1], c+1)
+				}
+			case mir.OpCmpGt:
+				attachMinVal(falseSucc, cargs[1], c)
+				attachMinLen(falseSucc, cargs[1], c)
+			case mir.OpCmpGeq:
+				if c < (1<<62) {
+					attachMinVal(falseSucc, cargs[1], c+1)
+					attachMinLen(falseSucc, cargs[1], c+1)
+				}
+			case mir.OpCmpEq:
+				attachMinVal(trueSucc, cargs[1], c)
+				attachMinLen(trueSucc, cargs[1], c)
+			}
+		}
+	}
+
+	// Helper: check whether `idxKey >= minNeed` is proven at entry of block `bi`.
+	isProvenMinVal := func(bi int, idxKey mir.ValueID, minNeed int64) bool {
+		if minNeed <= 0 && isAlwaysNonNegVal(idxKey) {
+			return true
+		}
+		cur := bi
+		for steps := 0; steps < nb && cur >= 0; steps++ {
+			for _, mv := range blockMinVal[cur] {
+				if mv.idxKey == idxKey && mv.minVal >= minNeed &&
+					(nonNegSlots[idxKey] || isSlotUnmodifiedFrom(mv.factBlk, bi, idxKey)) {
+					return true
+				}
+			}
+			if cur == 0 {
+				break
+			}
+			next := idom[cur]
+			if next == mir.NoBlock || int(next) == cur {
+				break
+			}
+			cur = int(next)
+		}
+		return false
+	}
+
+	// Pass 2b: Cross-slice length relations and index-vs-length upper bounds.
 	for bi := range fn.Blocks {
 		b := &fn.Blocks[bi]
 		if b.Term != mir.TermBranch || b.Cond == mir.NoValue || len(b.Succs) < 2 {
@@ -405,51 +718,87 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 			}
 		}
 
-		// Index-vs-length bound facts (strict `<` / `>` and non-strict `<=` / `>=`).
-		var lhs, rhs mir.ValueID
-		var isStrict bool
+		// Index-vs-length bound facts (strict `<` / `>` and non-strict `<=` / `>=`,
+		// plus negated false-edge guards like `if i >= len(s) { return }` -> falseSucc knows `i < len(s)`!).
+		type cmpCheck struct {
+			dst      mir.BlockID
+			lhs, rhs mir.ValueID
+			isStrict bool
+		}
+		var checks [2]cmpCheck
+		nChecks := 0
 		switch cv.Op {
 		case mir.OpCmpLt:
-			lhs, rhs, isStrict = cargs[0], cargs[1], true
+			checks[0] = cmpCheck{trueSucc, cargs[0], cargs[1], true}
+			nChecks = 1
 		case mir.OpCmpGt:
-			lhs, rhs, isStrict = cargs[1], cargs[0], true
+			checks[0] = cmpCheck{trueSucc, cargs[1], cargs[0], true}
+			nChecks = 1
 		case mir.OpCmpLeq:
-			lhs, rhs, isStrict = cargs[0], cargs[1], false
+			checks[0] = cmpCheck{trueSucc, cargs[0], cargs[1], false}
+			nChecks = 1
 		case mir.OpCmpGeq:
-			lhs, rhs, isStrict = cargs[1], cargs[0], false
-		default:
-			continue
+			checks[0] = cmpCheck{trueSucc, cargs[1], cargs[0], false}
+			nChecks = 1
 		}
-		if !canAttachEdgeFact(b.ID, trueSucc) {
-			continue
+		// Negated false-edge guards (`if i >= len(s) { return }` -> falseSucc has `i < len(s)`!).
+		switch cv.Op {
+		case mir.OpCmpGeq:
+			checks[nChecks] = cmpCheck{falseSucc, cargs[0], cargs[1], true}
+			nChecks++
+		case mir.OpCmpLeq:
+			checks[nChecks] = cmpCheck{falseSucc, cargs[1], cargs[0], true}
+			nChecks++
+		case mir.OpCmpGt:
+			checks[nChecks] = cmpCheck{falseSucc, cargs[0], cargs[1], false}
+			nChecks++
+		case mir.OpCmpLt:
+			checks[nChecks] = cmpCheck{falseSucc, cargs[1], cargs[0], false}
+			nChecks++
 		}
-		idxKey, addOff := decomposeIdxOffset(lhs)
-		if !nonNegSlots[idxKey] && !isNonNegativeConst(fn, lhs) {
-			continue
-		}
-		// Reject huge constant offsets to guarantee `idx + addOff` cannot wrap signed int64.
-		if addOff > 4096 {
-			continue
-		}
-		headroom := addOff
-		if isStrict {
-			headroom++
-		}
-		if headroom <= 0 {
-			// `idx <= len(s)` only proves `idx <= len(s)` (valid for s[idx:] with 0 headroom),
-			// NOT `idx < len(s)`. Skip unless `rhs` is `len(s) - K` with K >= 1!
-			if int(rhs) < nv && fn.Values[rhs].Op == mir.OpSub {
-				sa := fn.ValueArgs(rhs)
-				if len(sa) == 2 && int(sa[1]) < nv && fn.Values[sa[1]].Op == mir.OpConstInt && fn.Values[sa[1]].AuxInt > 0 {
-					if bk, ok := resolveLenSlice(sa[0]); ok {
-						blockFacts[trueSucc] = append(blockFacts[trueSucc], boundFact{idxKey: idxKey, baseKey: bk, headroom: fn.Values[sa[1]].AuxInt})
-					}
-				}
+
+		for ci := 0; ci < nChecks; ci++ {
+			ck := checks[ci]
+			if !canAttachEdgeFact(b.ID, ck.dst) {
+				continue
 			}
-			continue
+			idxKey, addOff := decomposeIdxOffset(ck.lhs)
+			if addOff < 0 || addOff > 4096 {
+				continue
+			}
+			// Guard against 64-bit unsigned wraparound on `u + addOff < len(s)`.
+			if addOff > 0 && int(ck.lhs) < nv && isWideUnsignedKind(fn.Values[ck.lhs].Type) {
+				continue
+			}
+			if !isProvenMinVal(bi, idxKey, 0) && !isAlwaysNonNegVal(ck.lhs) {
+				continue
+			}
+			headroom := addOff
+			if ck.isStrict {
+				headroom++
+			}
+			addBoundFactsForLimit(ck.dst, idxKey, ck.rhs, headroom)
 		}
-		addBoundFactsForLimit(trueSucc, idxKey, rhs, headroom)
 	}
+
+	// Build dominator tree children for pre-order walk so dominating slice
+	// accesses (`_ = b[7]`, `s[i+k]`) propagate proven length/headroom facts
+	// to all subsequent ops in the same block and all strictly dominated blocks!
+	domChildren := make([][]int, nb)
+	for bi := 1; bi < nb; bi++ {
+		if p := idom[bi]; p != mir.NoBlock && int(p) < nb && int(p) != bi {
+			domChildren[p] = append(domChildren[p], bi)
+		}
+	}
+
+	// Active dominating facts during pre-order DFS.
+	activeMinLen := make(map[mir.ValueID]int64, len(knownConstLen)+8)
+	for bk, cl := range knownConstLen {
+		if isImmutableKey(bk) {
+			activeMinLen[bk] = cl
+		}
+	}
+	var activeBounds []boundFact
 
 	// Helper: check if block `bi` is dominated by `idxKey + need <= len(baseKey)`
 	// (either directly or transitively via `len(baseKey) >= len(other)`).
@@ -457,13 +806,24 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 		if need < 0 {
 			return false
 		}
-		// Collect all shorter slice keys proven <= len(baseKey) along dominator chain.
-		equivBases := [4]mir.ValueID{baseKey}
+		// Transitive closure of shorter slices proven <= len(baseKey) along dominator chain.
+		equivBases := [8]mir.ValueID{baseKey}
 		nEquiv := 1
-		cur := bi
-		for steps := 0; steps < nb && cur >= 0; steps++ {
-			for _, lg := range blockLenGE[cur] {
-				if lg.longerKey == baseKey && nEquiv < len(equivBases) {
+		for changed := true; changed && nEquiv < len(equivBases); {
+			changed = false
+			cur := bi
+			for steps := 0; steps < nb && cur >= 0; steps++ {
+				for _, lg := range blockLenGE[cur] {
+					matchLonger := false
+					for j := 0; j < nEquiv; j++ {
+						if equivBases[j] == lg.longerKey {
+							matchLonger = true
+							break
+						}
+					}
+					if !matchLonger {
+						continue
+					}
 					dup := false
 					for j := 0; j < nEquiv; j++ {
 						if equivBases[j] == lg.shorterKey {
@@ -471,52 +831,84 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 							break
 						}
 					}
-					if !dup {
+					if !dup && nEquiv < len(equivBases) {
 						equivBases[nEquiv] = lg.shorterKey
 						nEquiv++
+						changed = true
 					}
 				}
+				if cur == 0 {
+					break
+				}
+				next := idom[cur]
+				if next == mir.NoBlock || int(next) == cur {
+					break
+				}
+				cur = int(next)
 			}
-			if cur == 0 {
-				break
-			}
-			next := idom[cur]
-			if next == mir.NoBlock || int(next) == cur {
-				break
-			}
-			cur = int(next)
 		}
 
-		cur = bi
-		for steps := 0; steps < nb && cur >= 0; steps++ {
-			for _, f := range blockFacts[cur] {
-				if f.idxKey != idxKey || f.headroom < need {
-					continue
+		for _, f := range activeBounds {
+			if f.idxKey != idxKey || f.headroom < need {
+				continue
+			}
+			if !isSlotUnmodifiedFrom(f.factBlk, bi, idxKey) {
+				continue
+			}
+			for j := 0; j < nEquiv; j++ {
+				if f.baseKey == equivBases[j] {
+					return true
 				}
-				for j := 0; j < nEquiv; j++ {
-					if f.baseKey == equivBases[j] {
-						return true
-					}
-				}
 			}
-			if cur == 0 {
-				break
-			}
-			next := idom[cur]
-			if next == mir.NoBlock || int(next) == cur {
-				break
-			}
-			cur = int(next)
 		}
 		return false
 	}
 
-	// 3. Apply dominating bounds facts & bitmask bounds across all blocks.
-	for bi := range fn.Blocks {
+	// 3. Dominator pre-order pass: apply & propagate bounds facts, countdown loops,
+	//    dominating `_ = b[7]` hints, subslice bounds, and bitmask bounds.
+	var visitDom func(bi int)
+	visitDom = func(bi int) {
+		savedBoundsLen := len(activeBounds)
+		type minLenUndo struct {
+			key  mir.ValueID
+			prev int64
+			had  bool
+		}
+		var mlUndos []minLenUndo
+		pushMinLen := func(bk mir.ValueID, ml int64) {
+			if !isImmutableKey(bk) || ml <= 0 {
+				return
+			}
+			prev, had := activeMinLen[bk]
+			if had && prev >= ml {
+				return
+			}
+			mlUndos = append(mlUndos, minLenUndo{key: bk, prev: prev, had: had})
+			activeMinLen[bk] = ml
+		}
+
+		// Activate block-entry branch facts.
+		for _, bf := range blockFacts[bi] {
+			activeBounds = append(activeBounds, bf)
+		}
+		for _, ml := range blockMinLen[bi] {
+			pushMinLen(ml.baseKey, ml.minLen)
+		}
+
+		// Track mutable OpAlloc slots modified so far within block `bi`.
+		var mutatedInBlock map[mir.ValueID]bool
+
 		b := &fn.Blocks[bi]
 		for _, vid := range b.Values {
 			v := &fn.Values[vid]
-			if (v.Flags & mir.FlagInBounds) != 0 {
+			if v.Op == mir.OpStore {
+				a := fn.ValueArgs(vid)
+				if len(a) >= 1 && int(a[0]) < nv && fn.Values[a[0]].Op == mir.OpAlloc {
+					if mutatedInBlock == nil {
+						mutatedInBlock = make(map[mir.ValueID]bool)
+					}
+					mutatedInBlock[a[0]] = true
+				}
 				continue
 			}
 
@@ -529,45 +921,122 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 				bKey := canonicalSource(fn, args[0])
 				iKey, off := decomposeIdxOffset(args[1])
 
-				// Fast check A: constant index or bitmask index against known constant length.
-				if cl, ok := knownConstLen[bKey]; ok && isImmutableKey(bKey) {
-					if idxVal := &fn.Values[args[1]]; idxVal.Op == mir.OpConstInt && idxVal.AuxInt >= 0 && idxVal.AuxInt < cl {
+				elided := (v.Flags & mir.FlagInBounds) != 0
+				if !elided {
+					// Fast check A: constant index or bitmask index against proven min length.
+					if ml, ok := activeMinLen[bKey]; ok && isImmutableKey(bKey) {
+						if idxVal := &fn.Values[args[1]]; idxVal.Op == mir.OpConstInt && idxVal.AuxInt >= 0 && idxVal.AuxInt < ml {
+							elided = true
+						} else if maskMax, ok := bitmaskUpperBound(fn, args[1]); ok && maskMax < ml {
+							elided = true
+						}
+					}
+					// Fast check B: countdown loop (`for i := len(s)-1; i >= 0; i--`).
+					if !elided && off <= 0 && !mutatedInBlock[iKey] {
+						if cd, ok := countdownSlots[iKey]; ok && cd.baseKey == bKey {
+							minNeed := int64(0)
+							if off < 0 {
+								minNeed = -off
+							}
+							if isProvenMinVal(bi, iKey, minNeed) {
+								elided = true
+							}
+						}
+					}
+					// Fast check C: dominating symbolic headroom (`i + off < len(s)` or `i - K < len(s)`).
+					if !elided && !mutatedInBlock[iKey] {
+						if off >= 0 {
+							if isProvenHeadroom(bi, bKey, iKey, off+1) {
+								elided = true
+							}
+						} else {
+							// `s[i - K]` (K = -off > 0): safe when `i >= K` and `i < len(s)`.
+							if isProvenMinVal(bi, iKey, -off) && isProvenHeadroom(bi, bKey, iKey, 1) {
+								elided = true
+							}
+						}
+					}
+					if elided {
 						v.Flags |= mir.FlagInBounds
 						stats.BoundsElided++
-						continue
-					} else if maskMax, ok := bitmaskUpperBound(fn, args[1]); ok && maskMax < cl {
-						v.Flags |= mir.FlagInBounds
-						stats.BoundsElided++
-						continue
 					}
 				}
 
-				if isProvenHeadroom(bi, bKey, iKey, off+1) {
-					v.Flags |= mir.FlagInBounds
-					stats.BoundsElided++
+				// Propagate proven length/headroom from this executed bounds-checked access
+				// (classic Go `_ = b[7]` BCE hint and repeated `s[i+k]` -> `s[i]`!).
+				if isImmutableKey(bKey) {
+					if idxVal := &fn.Values[args[1]]; idxVal.Op == mir.OpConstInt && idxVal.AuxInt >= 0 && idxVal.AuxInt < (1<<60) {
+						pushMinLen(bKey, idxVal.AuxInt+1)
+					} else if off >= 0 && isImmutableKey(iKey) && isProvenMinVal(bi, iKey, 0) {
+						activeBounds = append(activeBounds, boundFact{factBlk: bi, idxKey: iKey, baseKey: bKey, headroom: off + 1})
+					}
 				}
 
 			case mir.OpSliceSub:
-				// 2-index subslice `base[lo:]` (args: base, lo, len(base)).
+				if (v.Flags & mir.FlagInBounds) != 0 {
+					continue
+				}
 				args := fn.ValueArgs(vid)
 				if len(args) != 3 {
 					continue
 				}
 				bKey := canonicalSource(fn, args[0])
-				hiSlice, okHi := resolveLenSlice(args[2])
-				if !okHi || hiSlice != bKey {
+				if !isImmutableKey(bKey) {
 					continue
 				}
-				iKey, off := decomposeIdxOffset(args[1])
-				if off == 0 && nonNegSlots[iKey] && isProvenHeadroom(bi, bKey, iKey, 1) {
-					v.Flags |= mir.FlagInBounds
-					stats.BoundsElided++
-				} else if off > 0 && isProvenHeadroom(bi, bKey, iKey, off) {
+				elided := false
+				// Case 1: `base[lo:]` (args: base, lo, len(base)).
+				if hiSlice, okHi := resolveLenSlice(args[2]); okHi && hiSlice == bKey {
+					iKey, off := decomposeIdxOffset(args[1])
+					if !mutatedInBlock[iKey] {
+						if off == 0 && isProvenMinVal(bi, iKey, 0) && isProvenHeadroom(bi, bKey, iKey, 0) {
+							elided = true
+						} else if off > 0 && isProvenMinVal(bi, iKey, 0) && isProvenHeadroom(bi, bKey, iKey, off) {
+							elided = true
+						}
+					}
+				}
+				// Case 2: `base[:hi]` (args: base, 0, hi).
+				if !elided && int(args[1]) < nv && fn.Values[args[1]].Op == mir.OpConstInt && fn.Values[args[1]].AuxInt == 0 {
+					if int(args[2]) < nv && fn.Values[args[2]].Op == mir.OpConstInt {
+						hc := fn.Values[args[2]].AuxInt
+						if hc >= 0 && activeMinLen[bKey] >= hc {
+							elided = true
+						}
+					} else {
+						hKey, hOff := decomposeIdxOffset(args[2])
+						if !mutatedInBlock[hKey] && hOff >= 0 && isProvenMinVal(bi, hKey, 0) && isProvenHeadroom(bi, bKey, hKey, hOff) {
+							elided = true
+						}
+					}
+				}
+				// Case 3: `base[loC:hiC]` with constant bounds 0 <= loC <= hiC <= activeMinLen[bKey].
+				if !elided && int(args[1]) < nv && int(args[2]) < nv &&
+					fn.Values[args[1]].Op == mir.OpConstInt && fn.Values[args[2]].Op == mir.OpConstInt {
+					loC := fn.Values[args[1]].AuxInt
+					hiC := fn.Values[args[2]].AuxInt
+					if loC >= 0 && loC <= hiC && activeMinLen[bKey] >= hiC {
+						elided = true
+					}
+				}
+				// Case 4: `base[i+off1 : i+off2]` where 0 <= off1 <= off2 and `i + off2 <= len(base)`.
+				if !elided {
+					lKey, lOff := decomposeIdxOffset(args[1])
+					hKey, hOff := decomposeIdxOffset(args[2])
+					if lKey == hKey && !mutatedInBlock[lKey] && lOff >= 0 && lOff <= hOff &&
+						isProvenMinVal(bi, lKey, 0) && isProvenHeadroom(bi, bKey, lKey, hOff) {
+						elided = true
+					}
+				}
+				if elided {
 					v.Flags |= mir.FlagInBounds
 					stats.BoundsElided++
 				}
 
 			case mir.OpSIMD:
+				if (v.Flags & mir.FlagInBounds) != 0 {
+					continue
+				}
 				sop := mir.SIMDOp(v.AuxInt & 0xFFFF)
 				if sop != mir.SIMDLoadSlice && sop != mir.SIMDStoreSlice {
 					continue
@@ -604,7 +1073,7 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 						hiSlice, okHi := resolveLenSlice(sargs[2])
 						if okHi && hiSlice == bKey {
 							iKey, off := decomposeIdxOffset(sargs[1])
-							if isProvenHeadroom(bi, bKey, iKey, off+lanes) {
+							if !mutatedInBlock[iKey] && off >= 0 && isProvenHeadroom(bi, bKey, iKey, off+lanes) {
 								v.Flags |= mir.FlagInBounds
 								stats.BoundsElided++
 								if (sv.Flags & mir.FlagInBounds) == 0 {
@@ -615,15 +1084,32 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 						}
 					}
 				} else {
-					// Case 2: SIMDLoadSlice(base) where base has constant length >= lanes.
+					// Case 2: SIMDLoadSlice(base) where base has proven length >= lanes.
 					bKey := canonicalSource(fn, sliceArg)
-					if cl, ok := knownConstLen[bKey]; ok && isImmutableKey(bKey) && cl >= lanes {
+					if ml, ok := activeMinLen[bKey]; ok && isImmutableKey(bKey) && ml >= lanes {
 						v.Flags |= mir.FlagInBounds
 						stats.BoundsElided++
 					}
 				}
 			}
 		}
+
+		for _, child := range domChildren[bi] {
+			visitDom(child)
+		}
+
+		activeBounds = activeBounds[:savedBoundsLen]
+		for i := len(mlUndos) - 1; i >= 0; i-- {
+			u := mlUndos[i]
+			if u.had {
+				activeMinLen[u.key] = u.prev
+			} else {
+				delete(activeMinLen, u.key)
+			}
+		}
+	}
+	if nb > 0 {
+		visitDom(0)
 	}
 }
 
@@ -669,9 +1155,10 @@ func isNonNegativeConst(fn *mir.Func, id mir.ValueID) bool {
 	return v.Op == mir.OpConstInt && v.AuxInt >= 0
 }
 
-// findNonNegativeSlots identifies local stack slots initialized to >= 0 and only
-// ever incremented by a positive constant (standard `for i := 0; i < len(s); i += stride`).
-func findNonNegativeSlots(fn *mir.Func) map[mir.ValueID]bool {
+// findNonNegativeSlots identifies non-address-taken local stack slots
+// initialized to >= 0 and only ever incremented by a positive constant
+// (standard `for i := 0; i < len(s); i += stride`).
+func findNonNegativeSlots(fn *mir.Func, slotEscapesAddr map[mir.ValueID]bool) map[mir.ValueID]bool {
 	okSlots := make(map[mir.ValueID]bool)
 	badSlots := make(map[mir.ValueID]bool)
 
@@ -685,7 +1172,7 @@ func findNonNegativeSlots(fn *mir.Func) map[mir.ValueID]bool {
 			continue
 		}
 		slot, val := args[0], args[1]
-		if int(slot) >= len(fn.Values) || fn.Values[slot].Op != mir.OpAlloc {
+		if int(slot) >= len(fn.Values) || fn.Values[slot].Op != mir.OpAlloc || slotEscapesAddr[slot] {
 			continue
 		}
 		if isNonNegativeConst(fn, val) {
@@ -707,4 +1194,69 @@ func findNonNegativeSlots(fn *mir.Func) map[mir.ValueID]bool {
 		delete(okSlots, s)
 	}
 	return okSlots
+}
+
+// findNonNegativePhis identifies non-memory SSA OpPhi induction variables whose
+// incoming edges are all proven non-negative or monotonic increments of themselves.
+func findNonNegativePhis(fn *mir.Func, types []hir.TypeDesc, nonNegSlots map[mir.ValueID]bool) map[mir.ValueID]bool {
+	nv := len(fn.Values)
+	ok := make(map[mir.ValueID]bool)
+	isBaseNonNeg := func(id mir.ValueID) bool {
+		if int(id) >= nv {
+			return false
+		}
+		v := &fn.Values[id]
+		if v.Op == mir.OpConstInt && v.AuxInt >= 0 {
+			return true
+		}
+		if v.Op == mir.OpStringLen || v.Op == mir.OpSliceCap {
+			return true
+		}
+		if int(v.Type) < len(types) && v.Type != 0 {
+			switch types[v.Type].Kind {
+			case hir.TypeUint, hir.TypeUint8, hir.TypeUint16, hir.TypeUint32, hir.TypeUint64, hir.TypeUintptr:
+				return true
+			}
+		}
+		if _, isMask := bitmaskUpperBound(fn, id); isMask {
+			return true
+		}
+		return nonNegSlots[canonicalSource(fn, id)]
+	}
+	for iter := 0; iter < 4; iter++ {
+		changed := false
+		for i := range fn.Values {
+			pid := mir.ValueID(i)
+			v := &fn.Values[i]
+			if v.Op != mir.OpPhi || (v.Flags&mir.FlagIsMem) != 0 || ok[pid] {
+				continue
+			}
+			args := fn.ValueArgs(pid)
+			if len(args) == 0 {
+				continue
+			}
+			allOK := true
+			for _, a := range args {
+				if isBaseNonNeg(a) || ok[a] {
+					continue
+				}
+				if int(a) < nv && fn.Values[a].Op == mir.OpAdd {
+					aa := fn.ValueArgs(a)
+					if len(aa) == 2 && ((aa[0] == pid && isNonNegativeConst(fn, aa[1])) || (aa[1] == pid && isNonNegativeConst(fn, aa[0]))) {
+						continue
+					}
+				}
+				allOK = false
+				break
+			}
+			if allOK {
+				ok[pid] = true
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	return ok
 }

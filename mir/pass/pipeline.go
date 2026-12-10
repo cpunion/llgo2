@@ -37,6 +37,7 @@ type Options struct {
 	EnvFieldNoEscapeMask func(sym string) uint64         // Optional closure .env per-field no-escape bitmask (bit f = env field f does not escape)
 	EscapeSummary        func(sym string) FuncEscapeSummary                // Optional rich Go/LLGo-style interprocedural summary
 	IfaceEscapeSummary   func(methodName string, numParams int) FuncEscapeSummary // Optional closed-world interface method escape summary
+	UniqueIfaceImpl      func(ifaceSlotKey string) string                  // Optional closed-world RTA unique concrete method symbol for CanonicalIfaceSlotKey
 }
 
 // DefaultOptions returns the standard pass configuration for optLevel.
@@ -86,7 +87,7 @@ func RunFunc(fn *mir.Func, types []hir.TypeDesc, opts Options, stats *Stats) err
 		}
 	}
 	if opts.EnableDevirt {
-		runDevirt(fn, opts.Pkg, stats)
+		runDevirt(fn, opts.Pkg, opts.UniqueIfaceImpl, stats)
 		if opts.VerifyAfter {
 			if err := mir.Verify(fn); err != nil {
 				return err
