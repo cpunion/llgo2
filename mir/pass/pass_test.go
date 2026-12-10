@@ -1112,3 +1112,280 @@ func TestPromoteNonEscapingLoopCellPtrWithConstNilInit(t *testing.T) {
 		t.Fatalf("expected non-escaping loop OpHeapAlloc to be promoted off the heap")
 	}
 }
+
+func TestWave3ClosedWorldRTADevirt(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	pkg := hir.NewPackage("main", "main", "go1.26", "darwin/arm64")
+	// Type 0: invalid, Type 1: int, Type 2: *int, Type 3: func(int) int, Type 4: interface{ Add(int) int }
+	pkg.Types = []hir.TypeDesc{
+		{},
+		{Kind: hir.TypeInt, Size: 8, Align: 8},
+		{Kind: hir.TypePointer, Size: 8, Align: 8, Elem: 1, HasPointers: true},
+		{
+			Kind: hir.TypeSignature,
+			Size: 8,
+			Align: 8,
+			Fields: []hir.FieldDesc{
+				{Name: pkg.Intern("x"), Type: 1, Offset: 0},
+				{Name: pkg.Intern("r"), Type: 1, Offset: 1},
+			},
+		},
+		{
+			Kind:        hir.TypeInterface,
+			Size:        16,
+			Align:       8,
+			HasPointers: true,
+			Fields: []hir.FieldDesc{
+				{Name: pkg.Intern("Add"), Type: 3},
+			},
+		},
+	}
+	origTypesLen := len(pkg.Types)
+
+	fn := mir.NewFunc("main.callIface", spec)
+	recv := fn.Emit(0, mir.OpParam, 4, 0, "a", 0, 1)
+	x := fn.Emit(0, mir.OpParam, 1, 1, "x", 0, 1)
+	inv := fn.Emit(0, mir.OpIfaceInvoke, 1, 0, "Add", 0, 2, recv, x, 0)
+	fn.SetReturn(0, inv, inv)
+
+	wantKey := CanonicalIfaceSlotKey(pkg, 4, 0)
+	opts := DefaultOptions(2)
+	opts.Pkg = pkg
+	opts.UniqueIfaceImpl = func(k string) string {
+		if k == wantKey {
+			return "otherpkg.(*Counter).Add"
+		}
+		return ""
+	}
+	var stats Stats
+	if err := RunFunc(fn, pkg.Types, opts, &stats); err != nil {
+		t.Fatalf("RunFunc failed: %v", err)
+	}
+	if len(pkg.Types) != origTypesLen {
+		t.Fatalf("runDevirt must not mutate pkg.Types (data race hazard): was %d, now %d", origTypesLen, len(pkg.Types))
+	}
+	if stats.Devirtualized != 1 {
+		t.Fatalf("expected Devirtualized=1, got %d", stats.Devirtualized)
+	}
+	vInv := fn.Values[inv]
+	if vInv.Op != mir.OpCall || vInv.AuxSym != "otherpkg.(*Counter).Add" {
+		t.Fatalf("expected direct OpCall to otherpkg.(*Counter).Add, got op=%v sym=%q", vInv.Op, vInv.AuxSym)
+	}
+	args := fn.ValueArgs(inv)
+	if len(args) != 3 {
+		t.Fatalf("expected 3 args (dataPtr, x, mem), got %d", len(args))
+	}
+	dataPtr := args[0]
+	if fn.Values[dataPtr].Op != mir.OpFieldExtract || fn.Values[dataPtr].AuxInt != 1 {
+		t.Fatalf("expected first call arg to be OpFieldExtract(recv, 1), got op=%v aux=%d", fn.Values[dataPtr].Op, fn.Values[dataPtr].AuxInt)
+	}
+	if fn.Values[dataPtr].Flags&mir.FlagNonNil != 0 {
+		t.Fatalf("dataPtr must NOT be marked FlagNonNil (typed-nil receiver preservation)")
+	}
+	// Verify nil check on interface receiver precedes inv in block 0.
+	sawNilChk := false
+	sawExtract := false
+	for _, vid := range fn.Blocks[0].Values {
+		if vid == inv {
+			break
+		}
+		if fn.Values[vid].Op == mir.OpNilCheck && len(fn.ValueArgs(vid)) == 1 && fn.ValueArgs(vid)[0] == recv {
+			sawNilChk = true
+		}
+		if vid == dataPtr {
+			sawExtract = true
+		}
+	}
+	if !sawNilChk || !sawExtract {
+		t.Fatalf("expected OpNilCheck(recv) and OpFieldExtract(recv,1) before devirted call (nilChk=%v extract=%v)", sawNilChk, sawExtract)
+	}
+}
+
+func TestWave3ProveBCEExpandedPatterns(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	// Types: 0=invalid, 1=bool, 2=int, 3=byte, 4=[]byte, 5=uint64, 6=uint32
+	types := []hir.TypeDesc{
+		{},
+		{Kind: hir.TypeBool, Size: 1, Align: 1},
+		{Kind: hir.TypeInt, Size: 8, Align: 8},
+		{Kind: hir.TypeUint8, Size: 1, Align: 1},
+		{Kind: hir.TypeSlice, Elem: 3, Size: 24, Align: 8},
+		{Kind: hir.TypeUint64, Size: 8, Align: 8},
+		{Kind: hir.TypeUint32, Size: 4, Align: 4},
+	}
+
+	t.Run("countdown_loop", func(t *testing.T) {
+		fn := mir.NewFunc("bce.countdown", spec)
+		s := fn.Emit(0, mir.OpParam, 4, 0, "s", 0, 1)
+		sLen := fn.Emit(0, mir.OpStringLen, 2, 0, "", 0, 1, s)
+		c1 := fn.Emit(0, mir.OpConstInt, 2, 1, "", 0, 1)
+		initI := fn.Emit(0, mir.OpSub, 2, 0, "", 0, 1, sLen, c1)
+		iSlot := fn.Emit(0, mir.OpAlloc, 2, 8, "i", 0, 1, 0)
+		st0 := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 1, iSlot, initI, iSlot)
+		hdr := fn.NewBlock("hdr")
+		body := fn.NewBlock("body")
+		exit := fn.NewBlock("exit")
+		fn.SetJump(0, hdr)
+
+		memPhi := fn.Emit(hdr, mir.OpPhi, 0, 0, "mem", mir.FlagIsMem, 2, st0, st0)
+		iHdr := fn.Emit(hdr, mir.OpLoad, 2, 0, "", 0, 2, iSlot, memPhi)
+		c0 := fn.Emit(hdr, mir.OpConstInt, 2, 0, "", 0, 2)
+		cond := fn.Emit(hdr, mir.OpCmpGeq, 1, 0, "", 0, 2, iHdr, c0)
+		fn.SetBranch(hdr, cond, body, exit)
+
+		iBody := fn.Emit(body, mir.OpLoad, 2, 0, "", 0, 3, iSlot, memPhi)
+		elem := fn.Emit(body, mir.OpSliceIndex, 3, 0, "", 0, 3, s, iBody)
+		iNext := fn.Emit(body, mir.OpSub, 2, 0, "", 0, 4, iBody, c1)
+		stBack := fn.Emit(body, mir.OpStore, 0, 0, "", 0, 4, iSlot, iNext, memPhi)
+		fn.Args[fn.Values[memPhi].ArgOff+1] = stBack
+		fn.SetJump(body, hdr)
+		fn.SetReturn(exit, c0, memPhi)
+		_ = elem
+
+		var stats Stats
+		if err := RunFunc(fn, types, DefaultOptions(2), &stats); err != nil {
+			t.Fatal(err)
+		}
+		if fn.Values[elem].Flags&mir.FlagInBounds == 0 {
+			t.Fatalf("expected countdown loop s[i] to be FlagInBounds")
+		}
+	})
+
+	t.Run("negated_early_return_and_offset_and_subslice", func(t *testing.T) {
+		fn := mir.NewFunc("bce.negated", spec)
+		s := fn.Emit(0, mir.OpParam, 4, 0, "s", 0, 1)
+		i := fn.Emit(0, mir.OpParam, 2, 1, "i", 0, 1)
+		c1 := fn.Emit(0, mir.OpConstInt, 2, 1, "", 0, 1)
+		lt1 := fn.Emit(0, mir.OpCmpLt, 1, 0, "", 0, 1, i, c1)
+		ret1 := fn.NewBlock("ret1")
+		chk2 := fn.NewBlock("chk2")
+		ret2 := fn.NewBlock("ret2")
+		ok := fn.NewBlock("ok")
+		fn.SetBranch(0, lt1, ret1, chk2)
+		fn.SetReturn(ret1, c1, 0)
+
+		sLen := fn.Emit(chk2, mir.OpStringLen, 2, 0, "", 0, 2, s)
+		geqLen := fn.Emit(chk2, mir.OpCmpGeq, 1, 0, "", 0, 2, i, sLen)
+		fn.SetBranch(chk2, geqLen, ret2, ok)
+		fn.SetReturn(ret2, c1, 0)
+
+		iMinus1 := fn.Emit(ok, mir.OpSub, 2, 0, "", 0, 3, i, c1)
+		idxPrev := fn.Emit(ok, mir.OpSliceIndex, 3, 0, "", 0, 3, s, iMinus1)
+		c0 := fn.Emit(ok, mir.OpConstInt, 2, 0, "", 0, 3)
+		sub := fn.Emit(ok, mir.OpSliceSub, 4, 0, "", 0, 3, s, c0, i)
+		fn.SetReturn(ok, idxPrev, 0)
+		_ = sub
+
+		var stats Stats
+		if err := RunFunc(fn, types, DefaultOptions(2), &stats); err != nil {
+			t.Fatal(err)
+		}
+		if fn.Values[idxPrev].Flags&mir.FlagInBounds == 0 {
+			t.Fatalf("expected s[i-1] under i>=1 && i<len(s) to be FlagInBounds")
+		}
+		if fn.Values[sub].Flags&mir.FlagInBounds == 0 {
+			t.Fatalf("expected s[0:i] under i>=1 && i<len(s) to be FlagInBounds")
+		}
+	})
+
+	t.Run("dominating_access_hint", func(t *testing.T) {
+		fn := mir.NewFunc("bce.hint", spec)
+		b := fn.Emit(0, mir.OpParam, 4, 0, "b", 0, 1)
+		c7 := fn.Emit(0, mir.OpConstInt, 2, 7, "", 0, 1)
+		c0 := fn.Emit(0, mir.OpConstInt, 2, 0, "", 0, 1)
+		c6 := fn.Emit(0, mir.OpConstInt, 2, 6, "", 0, 1)
+		c8 := fn.Emit(0, mir.OpConstInt, 2, 8, "", 0, 1)
+		hint := fn.Emit(0, mir.OpSliceIndex, 3, 0, "", 0, 1, b, c7)
+		i0 := fn.Emit(0, mir.OpSliceIndex, 3, 0, "", 0, 2, b, c0)
+		i6 := fn.Emit(0, mir.OpSliceIndex, 3, 0, "", 0, 2, b, c6)
+		i8 := fn.Emit(0, mir.OpSliceIndex, 3, 0, "", 0, 2, b, c8)
+		fn.SetReturn(0, i0, 0)
+		_, _, _ = hint, i6, i8
+
+		var stats Stats
+		if err := RunFunc(fn, types, DefaultOptions(2), &stats); err != nil {
+			t.Fatal(err)
+		}
+		if fn.Values[hint].Flags&mir.FlagInBounds != 0 {
+			t.Fatalf("initial hint b[7] must remain bounds-checked")
+		}
+		if fn.Values[i0].Flags&mir.FlagInBounds == 0 || fn.Values[i6].Flags&mir.FlagInBounds == 0 {
+			t.Fatalf("expected b[0] and b[6] after _ = b[7] to be FlagInBounds")
+		}
+		if fn.Values[i8].Flags&mir.FlagInBounds != 0 {
+			t.Fatalf("b[8] must NOT be marked FlagInBounds after _ = b[7]")
+		}
+	})
+
+	t.Run("unsigned_and_wide_wraparound_guard", func(t *testing.T) {
+		fn := mir.NewFunc("bce.unsigned", spec)
+		s := fn.Emit(0, mir.OpParam, 4, 0, "s", 0, 1)
+		u := fn.Emit(0, mir.OpParam, 5, 1, "u", 0, 1) // uint64
+		sLen := fn.Emit(0, mir.OpStringLen, 2, 0, "", 0, 1, s)
+		c1 := fn.Emit(0, mir.OpConstInt, 5, 1, "", 0, 1)
+		uPlus1 := fn.Emit(0, mir.OpAdd, 5, 0, "", 0, 1, u, c1)
+		cond1 := fn.Emit(0, mir.OpCmpLt, 1, 0, "", 0, 1, u, sLen)
+		bOk := fn.NewBlock("ok")
+		bWrap := fn.NewBlock("wrap")
+		bWrapOk := fn.NewBlock("wrapok")
+		bExit := fn.NewBlock("exit")
+		fn.SetBranch(0, cond1, bOk, bWrap)
+
+		elOk := fn.Emit(bOk, mir.OpSliceIndex, 3, 0, "", 0, 2, s, u)
+		fn.SetReturn(bOk, elOk, 0)
+
+		cond2 := fn.Emit(bWrap, mir.OpCmpLt, 1, 0, "", 0, 3, uPlus1, sLen)
+		fn.SetBranch(bWrap, cond2, bWrapOk, bExit)
+		elWrap := fn.Emit(bWrapOk, mir.OpSliceIndex, 3, 0, "", 0, 4, s, u)
+		fn.SetReturn(bWrapOk, elWrap, 0)
+		fn.SetReturn(bExit, c1, 0)
+
+		var stats Stats
+		if err := RunFunc(fn, types, DefaultOptions(2), &stats); err != nil {
+			t.Fatal(err)
+		}
+		if fn.Values[elOk].Flags&mir.FlagInBounds == 0 {
+			t.Fatalf("expected s[u] under u < len(s) to be FlagInBounds")
+		}
+		if fn.Values[elWrap].Flags&mir.FlagInBounds != 0 {
+			t.Fatalf("wide uint64 wraparound: s[u] under (u+1) < len(s) must NOT be elided!")
+		}
+	})
+
+	t.Run("mutable_slot_sibling_branch_soundness", func(t *testing.T) {
+		fn := mir.NewFunc("bce.mutslot", spec)
+		s := fn.Emit(0, mir.OpParam, 4, 0, "s", 0, 1)
+		condP := fn.Emit(0, mir.OpParam, 1, 1, "cond", 0, 1)
+		iSlot := fn.Emit(0, mir.OpAlloc, 2, 8, "i", 0, 1, 0)
+		c0 := fn.Emit(0, mir.OpConstInt, 2, 0, "", 0, 1)
+		st0 := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 1, iSlot, c0, iSlot)
+		i0 := fn.Emit(0, mir.OpLoad, 2, 0, "", 0, 1, iSlot, st0)
+		sLen := fn.Emit(0, mir.OpStringLen, 2, 0, "", 0, 1, s)
+		inRng := fn.Emit(0, mir.OpCmpLt, 1, 0, "", 0, 1, i0, sLen)
+
+		bIn := fn.NewBlock("in")
+		bMut := fn.NewBlock("mut")
+		bUse := fn.NewBlock("use")
+		bExit := fn.NewBlock("exit")
+		fn.SetBranch(0, inRng, bIn, bExit)
+		fn.SetBranch(bIn, condP, bMut, bUse)
+
+		c10 := fn.Emit(bMut, mir.OpConstInt, 2, 10, "", 0, 2)
+		stMut := fn.Emit(bMut, mir.OpStore, 0, 0, "", 0, 2, iSlot, c10, st0)
+		fn.SetJump(bMut, bUse)
+
+		memPhi := fn.Emit(bUse, mir.OpPhi, 0, 0, "mem", mir.FlagIsMem, 3, st0, stMut)
+		iUse := fn.Emit(bUse, mir.OpLoad, 2, 0, "", 0, 3, iSlot, memPhi)
+		el := fn.Emit(bUse, mir.OpSliceIndex, 3, 0, "", 0, 3, s, iUse)
+		fn.SetReturn(bUse, el, memPhi)
+		fn.SetReturn(bExit, c0, st0)
+
+		var stats Stats
+		if err := RunFunc(fn, types, DefaultOptions(2), &stats); err != nil {
+			t.Fatal(err)
+		}
+		if fn.Values[el].Flags&mir.FlagInBounds != 0 {
+			t.Fatalf("SOUNDNESS BUG: s[i] must NOT be FlagInBounds when i was modified on sibling branch!")
+		}
+	})
+}

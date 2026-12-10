@@ -18,10 +18,22 @@ import (
 )
 
 const (
-	maxCrossPkgInlineCost  = 120
-	maxCrossPkgInlinesUnit = 544
-	maxCrossPkgInlineDepth = 3
+	maxCrossPkgInlineCost    = 180
+	maxCrossPkgInlineCostO2  = 120
+	maxCrossPkgInlinesUnit   = 544
+	maxCrossPkgInlinesUnitO3 = 768
+	maxCrossPkgInlineDepth   = 3
+	maxCrossPkgInlineDepthO3 = 4
 )
+
+type uniqueIfaceTarget struct {
+	sym        string
+	pkgPath    string
+	actionID   string
+	pkg        *hir.Package
+	fs         *hir.FuncSummary
+	unexported bool
+}
 
 type inlineCandidate struct {
 	pkgPath          string
@@ -49,6 +61,8 @@ type crossPkgInlineIndex struct {
 	noNormalSafepoint    map[string]bool
 	summaries            map[string]pass.FuncEscapeSummary
 	ifaceSummaries       map[string]pass.FuncEscapeSummary // key: "<MethodName>/<numParams>" (receiver + args)
+	uniqueIfaceImpls     map[string]*uniqueIfaceTarget     // key: pass.CanonicalIfaceSlotKey -> sole reachable concrete method
+	uniqueIfaceDecls     map[string]*uniqueIfaceTarget     // key: concrete method sym -> declaring package/summary
 	inlineables          map[string]*inlineCandidate
 	fingerprint          string
 }
@@ -66,6 +80,8 @@ func buildCrossPkgInlineIndex(
 		noNormalSafepoint:    make(map[string]bool),
 		summaries:            make(map[string]pass.FuncEscapeSummary),
 		ifaceSummaries:       make(map[string]pass.FuncEscapeSummary),
+		uniqueIfaceImpls:     make(map[string]*uniqueIfaceTarget),
+		uniqueIfaceDecls:     make(map[string]*uniqueIfaceTarget),
 		inlineables:          make(map[string]*inlineCandidate),
 	}
 	pkgPaths := make([]string, 0, len(readers))
@@ -142,7 +158,7 @@ func buildCrossPkgInlineIndex(
 			if !isEnvClosure && fs.InlineCost > 0 &&
 				(isPlainInline || isCoroBridgeCand) &&
 				!strings.Contains(sym, "$") &&
-				isSafeCrossPkgInlineBody(r.Pkg, body) {
+				isSafeCrossPkgInlineBody(r.Pkg, body, fs.InlineCost <= 80) {
 				if _, exists := idx.inlineables[sym]; !exists {
 					idx.inlineables[sym] = &inlineCandidate{
 						pkgPath:          pkgPath,
@@ -188,6 +204,7 @@ func buildCrossPkgInlineIndex(
 	}
 	if reachRep != nil && !reachRep.ReachablePkgs["plugin"] {
 		buildClosedWorldIfaceSummaries(readers, reachRep, idx.summaries, idx.ifaceSummaries)
+		buildClosedWorldUniqueIfaceImpls(readers, actionIDs, reachRep, idx.uniqueIfaceImpls, idx.uniqueIfaceDecls)
 	}
 	idx.fingerprint = hex.EncodeToString(h.Sum(nil))[:10]
 	return idx
@@ -348,6 +365,267 @@ func buildClosedWorldIfaceSummaries(
 	}
 }
 
+// buildClosedWorldUniqueIfaceImpls computes 100%-sound closed-world monomorphic
+// interface method targets across all reachable vtables (direct static vtables,
+// narrower interface conversions via superset vtables, AND dynamic any->Iface
+// assertions via AllMethodNames/AllMethodSyms). Disabled if package "plugin" or
+// reflect.StructOf is reachable.
+func buildClosedWorldUniqueIfaceImpls(
+	readers map[string]*hir.Reader,
+	actionIDs map[string]string,
+	reachRep *reach.Report,
+	outImpls map[string]*uniqueIfaceTarget,
+	outDecls map[string]*uniqueIfaceTarget,
+) {
+	if reachRep == nil || reachRep.ReachablePkgs["plugin"] || len(readers) == 0 {
+		return
+	}
+	// If reflect.StructOf is reachable, dynamic struct composition can synthesize
+	// new promoted method trampolines at runtime; disable unconditional devirt.
+	if reflR := readers["reflect"]; reflR != nil && reflR.Pkg != nil {
+		keepRefl := reachRep.ReachableFuncs["reflect"]
+		for i := range reflR.Pkg.Funcs {
+			fs := &reflR.Pkg.Funcs[i]
+			if keepRefl != nil && !keepRefl[fs.ID] {
+				continue
+			}
+			if reflR.Pkg.Str(fs.Sym) == "reflect.StructOf" {
+				return
+			}
+		}
+	}
+
+	type symInfo struct {
+		pkgPath  string
+		actionID string
+		pkg      *hir.Package
+		fs       *hir.FuncSummary
+	}
+	fsBySym := make(map[string]symInfo, 4096)
+	for impPath, r := range readers {
+		if r == nil || r.Pkg == nil || !reachRep.ReachablePkgs[impPath] {
+			continue
+		}
+		aid := actionIDs[impPath]
+		pkg := r.Pkg
+		for i := range pkg.Funcs {
+			fs := &pkg.Funcs[i]
+			if (fs.Flags & hir.FlagHasBody) == 0 {
+				continue
+			}
+			if (fs.Flags&(hir.FlagVariadicC|hir.FlagGeneric|hir.FlagIsInit)) != 0 ||
+				fs.LinkNamespace != directive.LinkGo || fs.BuiltinOp != directive.BuiltinNone {
+				continue
+			}
+			if len(fs.ParamTypes) == 0 {
+				continue
+			}
+			if len(fs.ParamNames) > 0 && pkg.Str(fs.ParamNames[0]) == ".env" {
+				continue
+			}
+			// Receiver must match iface.data (pointer / 1-word direct-iface ptrTy).
+			recvTid := fs.ParamTypes[0]
+			if recvTid == 0 || int(recvTid) >= len(pkg.Types) {
+				continue
+			}
+			switch pkg.Types[recvTid].Kind {
+			case hir.TypePointer, hir.TypeUnsafePtr, hir.TypeMap, hir.TypeChan, hir.TypeSignature:
+			default:
+				continue
+			}
+			if sym := pkg.Str(fs.Sym); sym != "" {
+				fsBySym[sym] = symInfo{pkgPath: impPath, actionID: aid, pkg: pkg, fs: fs}
+			}
+		}
+	}
+
+	type ifaceDef struct {
+		methodNames  []string
+		slotInParams []int
+		slotKeys     []string
+		unexported   []bool
+	}
+	ifacesByKey := make(map[string]*ifaceDef, 256)
+	type vtRecord struct {
+		methodsByName map[string][]string // normalized method name -> concrete method syms
+	}
+	var allVTs []vtRecord
+	slotTargets := make(map[string]map[string]struct{}, 512)
+	addSlotTarget := func(slotKey, msym string) {
+		if slotKey == "" || msym == "" {
+			return
+		}
+		s := slotTargets[slotKey]
+		if s == nil {
+			s = make(map[string]struct{}, 2)
+			slotTargets[slotKey] = s
+		}
+		s[msym] = struct{}{}
+	}
+
+	normalizeAllMethodName := func(raw string) string {
+		if idx := strings.IndexByte(raw, '('); idx >= 0 {
+			raw = raw[:idx]
+		}
+		if dot := strings.LastIndexByte(raw, '.'); dot >= 0 {
+			raw = raw[:dot] + "\x1f" + raw[dot+1:]
+		}
+		return raw
+	}
+
+	// Pass 1: Collect all reachable non-empty interface definitions (from both
+	// VTables and package Types) and all reachable concrete vtable method sets.
+	for impPath, r := range readers {
+		if r == nil || r.Pkg == nil || !reachRep.ReachablePkgs[impPath] {
+			continue
+		}
+		pkg := r.Pkg
+		for tid := 1; tid < len(pkg.Types); tid++ {
+			td := &pkg.Types[tid]
+			if td.Kind != hir.TypeInterface || len(td.Fields) == 0 {
+				continue
+			}
+			key0 := pass.CanonicalIfaceSlotKey(pkg, hir.TypeID(tid), 0)
+			if key0 == "" {
+				continue
+			}
+			baseKey := strings.TrimSuffix(key0, "#0")
+			if _, exists := ifacesByKey[baseKey]; exists {
+				continue
+			}
+			def := &ifaceDef{
+				methodNames:  make([]string, len(td.Fields)),
+				slotInParams: make([]int, len(td.Fields)),
+				slotKeys:     make([]string, len(td.Fields)),
+				unexported:   make([]bool, len(td.Fields)),
+			}
+			for si, f := range td.Fields {
+				mn := pkg.Str(f.Name)
+				def.methodNames[si] = mn
+				def.unexported[si] = strings.Contains(mn, "\x1f")
+				def.slotKeys[si] = fmt.Sprintf("%s#%d", baseKey, si)
+				inCnt := 0
+				if f.Type > 0 && int(f.Type) < len(pkg.Types) {
+					for _, pf := range pkg.Types[f.Type].Fields {
+						if pf.Offset == 0 {
+							inCnt++
+						}
+					}
+				}
+				def.slotInParams[si] = inCnt
+			}
+			ifacesByKey[baseKey] = def
+		}
+
+		keepVTs := reachRep.ReachableVTables[impPath]
+		for vi := range pkg.VTables {
+			if keepVTs != nil && !keepVTs[vi] {
+				continue
+			}
+			vt := &pkg.VTables[vi]
+			rec := vtRecord{methodsByName: make(map[string][]string, len(vt.Methods)+len(vt.AllMethodNames))}
+			addRec := func(mn, sym string) {
+				if mn == "" || sym == "" {
+					return
+				}
+				for _, prev := range rec.methodsByName[mn] {
+					if prev == sym {
+						return
+					}
+				}
+				rec.methodsByName[mn] = append(rec.methodsByName[mn], sym)
+			}
+			if vt.IfaceType != 0 && int(vt.IfaceType) < len(pkg.Types) {
+				itd := &pkg.Types[vt.IfaceType]
+				for si, msymID := range vt.Methods {
+					if si >= len(itd.Fields) {
+						break
+					}
+					mn := pkg.Str(itd.Fields[si].Name)
+					msym := pkg.Str(msymID)
+					addRec(mn, msym)
+					if sk := pass.CanonicalIfaceSlotKey(pkg, vt.IfaceType, si); sk != "" {
+						addSlotTarget(sk, msym)
+					}
+				}
+			}
+			for ai := 0; ai < len(vt.AllMethodNames) && ai < len(vt.AllMethodSyms); ai++ {
+				mn := normalizeAllMethodName(pkg.Str(vt.AllMethodNames[ai]))
+				addRec(mn, pkg.Str(vt.AllMethodSyms[ai]))
+				if ai < len(vt.AllMethodDirectSyms) && vt.AllMethodDirectSyms[ai] != 0 {
+					addRec(mn, pkg.Str(vt.AllMethodDirectSyms[ai]))
+				}
+			}
+			if len(rec.methodsByName) > 0 {
+				allVTs = append(allVTs, rec)
+			}
+		}
+	}
+
+	// Pass 2: For every concrete type boxed into any interface (including `any`
+	// or a wider interface), if its reachable method names cover all methods of
+	// an interface `def`, add its concrete method symbols to `def`'s slots!
+	for _, def := range ifacesByKey {
+		if len(def.methodNames) == 0 {
+			continue
+		}
+		for i := range allVTs {
+			m := allVTs[i].methodsByName
+			if len(m) < len(def.methodNames) {
+				continue
+			}
+			covers := true
+			for _, reqM := range def.methodNames {
+				if len(m[reqM]) == 0 {
+					covers = false
+					break
+				}
+			}
+			if !covers {
+				continue
+			}
+			for si, reqM := range def.methodNames {
+				for _, sym := range m[reqM] {
+					addSlotTarget(def.slotKeys[si], sym)
+				}
+			}
+		}
+	}
+
+	// Pass 3: Record strictly monomorphic (len == 1) ABI-compatible targets.
+	for _, def := range ifacesByKey {
+		for si, sk := range def.slotKeys {
+			syms := slotTargets[sk]
+			if len(syms) != 1 {
+				continue
+			}
+			var sym0 string
+			for s := range syms {
+				sym0 = s
+			}
+			info, ok := fsBySym[sym0]
+			if !ok {
+				continue
+			}
+			if len(info.fs.ParamTypes) != 1+def.slotInParams[si] {
+				continue
+			}
+			t := &uniqueIfaceTarget{
+				sym:        sym0,
+				pkgPath:    info.pkgPath,
+				actionID:   info.actionID,
+				pkg:        info.pkg,
+				fs:         info.fs,
+				unexported: def.unexported[si],
+			}
+			outImpls[sk] = t
+			if _, exists := outDecls[sym0]; !exists {
+				outDecls[sym0] = t
+			}
+		}
+	}
+}
+
 // computeExportedIfaceFP computes a per-package cache fingerprint for closed-world
 // exported interface method escape summaries. For each reachable package P, it
 // hashes the sorted reachable concrete implementers (method symbol + owning
@@ -381,7 +659,7 @@ func computeExportedIfaceFP(
 	}
 	implsByMethod := make(map[string]map[string]struct{})
 	addImpl := func(mname, msym string) {
-		if mname == "" || msym == "" || strings.Contains(mname, "\x1f") {
+		if mname == "" || msym == "" {
 			return
 		}
 		s := implsByMethod[mname]
@@ -420,8 +698,8 @@ func computeExportedIfaceFP(
 				if idx := strings.IndexByte(mname, '('); idx >= 0 {
 					mname = mname[:idx]
 				}
-				if strings.Contains(mname, ".") {
-					continue // unexported package-qualified method
+				if dot := strings.LastIndexByte(mname, '.'); dot >= 0 {
+					mname = mname[:dot] + "\x1f" + mname[dot+1:]
 				}
 				addImpl(mname, pkg.Str(vt.AllMethodSyms[ai]))
 			}
@@ -465,7 +743,7 @@ func computeExportedIfaceFP(
 				return
 			}
 			if e.Kind == hir.ExprIfaceCall {
-				if mname := pkg.Str(e.StrVal); mname != "" && !strings.Contains(mname, "\x1f") {
+				if mname := pkg.Str(e.StrVal); mname != "" {
 					if _, hasImpl := methodDigest[mname]; hasImpl {
 						called[mname] = struct{}{}
 					}
@@ -1185,6 +1463,32 @@ func (idx *crossPkgInlineIndex) IfaceEscapeSummaryUnexportedOnly(methodName stri
 		return pass.FuncEscapeSummary{}
 	}
 	return idx.IfaceEscapeSummary(methodName, numParams)
+}
+
+func (idx *crossPkgInlineIndex) UniqueIfaceImpl(slotKey string) string {
+	if idx == nil || len(idx.uniqueIfaceImpls) == 0 || slotKey == "" {
+		return ""
+	}
+	if t := idx.uniqueIfaceImpls[slotKey]; t != nil {
+		return t.sym
+	}
+	return ""
+}
+
+// UniqueIfaceImplSamePkgUnexported restricts closed-world RTA devirtualization
+// for shared stdlib packages to package-private methods implemented inside the
+// same package, keeping shared stdlib .o caches 100% independent of user code.
+func (idx *crossPkgInlineIndex) UniqueIfaceImplSamePkgUnexported(pkgPath string) func(string) string {
+	if idx == nil || len(idx.uniqueIfaceImpls) == 0 {
+		return nil
+	}
+	return func(slotKey string) string {
+		t := idx.uniqueIfaceImpls[slotKey]
+		if t == nil || !t.unexported || t.pkgPath != pkgPath {
+			return ""
+		}
+		return t.sym
+	}
 }
 
 type hirEscResult struct {
@@ -2205,7 +2509,7 @@ func computeHIRNoEscapeMask(
 	}
 }
 
-func isSafeCrossPkgInlineBody(pkg *hir.Package, body *hir.FuncBody) bool {
+func isSafeCrossPkgInlineBody(pkg *hir.Package, body *hir.FuncBody, allowIfaceCall bool) bool {
 	if body == nil || len(body.Stmts) == 0 {
 		return false
 	}
@@ -2215,11 +2519,15 @@ func isSafeCrossPkgInlineBody(pkg *hir.Package, body *hir.FuncBody) bool {
 			return true
 		}
 		switch e.Kind {
+		case hir.ExprIfaceCall:
+			if !allowIfaceCall {
+				return false
+			}
 		case hir.ExprMakeIface, hir.ExprTypeAssert, hir.ExprClosure,
 			hir.ExprPanic, hir.ExprRecover,
 			hir.ExprChanRecv, hir.ExprChanRecvOk, hir.ExprClose,
 			hir.ExprChanTrySend, hir.ExprChanTryRecv,
-			hir.ExprForeignCall, hir.ExprCallClosure, hir.ExprIfaceCall,
+			hir.ExprForeignCall, hir.ExprCallClosure,
 			hir.ExprPrintln, hir.ExprMapIterInit, hir.ExprMapIterNext:
 			return false
 		case hir.ExprMake:
@@ -2283,6 +2591,144 @@ func isSafeCrossPkgInlineBody(pkg *hir.Package, body *hir.FuncBody) bool {
 		return true
 	}
 	return okStmts(body.Stmts)
+}
+
+// ensureDevirtExternalDecls appends external FuncDecls (with shifted source
+// package types) for any cross-package concrete method introduced into unit by
+// closed-world RTA devirtualization that is not already declared in unit.Decls.
+func ensureDevirtExternalDecls(
+	unit *backend.Unit,
+	dstPkgPath string,
+	idx *crossPkgInlineIndex,
+	spec *target.Spec,
+) {
+	if idx == nil || len(idx.uniqueIfaceDecls) == 0 || unit == nil {
+		return
+	}
+	declExists := make(map[string]bool, len(unit.Decls))
+	for i := range unit.Decls {
+		declExists[unit.Decls[i].Sym] = true
+	}
+	var needed []string
+	seenNeed := make(map[string]bool)
+	for _, fn := range unit.Funcs {
+		for i := range fn.Values {
+			v := &fn.Values[i]
+			if v.Op != mir.OpCall || v.AuxSym == "" {
+				continue
+			}
+			baseSym := strings.TrimSuffix(v.AuxSym, "$coro")
+			if declExists[baseSym] || seenNeed[baseSym] {
+				continue
+			}
+			if _, ok := idx.uniqueIfaceDecls[baseSym]; ok {
+				seenNeed[baseSym] = true
+				needed = append(needed, baseSym)
+			}
+		}
+	}
+	if len(needed) == 0 {
+		return
+	}
+	sort.Strings(needed)
+
+	// Clone unit.Types & unit.Strings before appending so we never mutate reader.Pkg!
+	tCopy := make([]hir.TypeDesc, len(unit.Types))
+	copy(tCopy, unit.Types)
+	unit.Types = tCopy
+	sCopy := make([]string, len(unit.Strings))
+	copy(sCopy, unit.Strings)
+	unit.Strings = sCopy
+
+	importedBase := make(map[string]hir.TypeID)
+	ensurePkgTypes := func(t *uniqueIfaceTarget) hir.TypeID {
+		if t.pkgPath == dstPkgPath {
+			return 0
+		}
+		if base, ok := importedBase[t.pkgPath]; ok {
+			return base
+		}
+		typeBase := hir.TypeID(len(unit.Types))
+		strBase := hir.StrID(len(unit.Strings))
+		unit.Strings = append(unit.Strings, t.pkg.Strings...)
+		for _, td := range t.pkg.Types {
+			ntd := td
+			if ntd.Name != 0 {
+				ntd.Name += strBase
+			}
+			if ntd.Key != 0 {
+				ntd.Key += typeBase
+			}
+			if ntd.Elem != 0 {
+				ntd.Elem += typeBase
+			}
+			if len(td.Fields) > 0 {
+				nf := make([]hir.FieldDesc, len(td.Fields))
+				for fi, f := range td.Fields {
+					nf[fi] = f
+					if nf[fi].Name != 0 {
+						nf[fi].Name += strBase
+					}
+					if nf[fi].Tag != 0 {
+						nf[fi].Tag += strBase
+					}
+					if nf[fi].Type != 0 {
+						nf[fi].Type += typeBase
+					}
+				}
+				ntd.Fields = nf
+			}
+			if len(td.Methods) > 0 {
+				nm := make([]hir.StrID, len(td.Methods))
+				for mi, m := range td.Methods {
+					if m != 0 {
+						nm[mi] = m + strBase
+					}
+				}
+				ntd.Methods = nm
+			}
+			if len(td.MethodTypes) > 0 {
+				nmt := make([]hir.TypeID, len(td.MethodTypes))
+				for mi, mt := range td.MethodTypes {
+					if mt != 0 {
+						nmt[mi] = mt + typeBase
+					}
+				}
+				ntd.MethodTypes = nmt
+			}
+			unit.Types = append(unit.Types, ntd)
+		}
+		importedBase[t.pkgPath] = typeBase
+		return typeBase
+	}
+	shiftT := func(id, base hir.TypeID) hir.TypeID {
+		if id == 0 {
+			return 0
+		}
+		return id + base
+	}
+	for _, sym := range needed {
+		t := idx.uniqueIfaceDecls[sym]
+		base := ensurePkgTypes(t)
+		pTypes := make([]hir.TypeID, len(t.fs.ParamTypes))
+		for i, pt := range t.fs.ParamTypes {
+			pTypes[i] = shiftT(pt, base)
+		}
+		rTypes := make([]hir.TypeID, len(t.fs.ResultTypes))
+		for i, rt := range t.fs.ResultTypes {
+			rTypes[i] = shiftT(rt, base)
+		}
+		fd := backend.FuncDecl{
+			Sym:         sym,
+			GoName:      t.pkg.Str(t.fs.Name),
+			ParamTypes:  pTypes,
+			ResultTypes: rTypes,
+			NoInline:    (t.fs.Flags & hir.FlagNoInline) != 0,
+			IsExternal:  true,
+		}
+		backend.ClassifyFuncDecl(spec, unit.Types, &fd)
+		unit.Decls = append(unit.Decls, fd)
+	}
 }
 
 // importCrossPkgInlines imports small hot cross-package callees into unit with
@@ -2454,10 +2900,18 @@ func importCrossPkgInlines(
 			}
 		}
 	}
+	maxCost := uint16(maxCrossPkgInlineCostO2)
+	maxUnit := maxCrossPkgInlinesUnit
+	maxDepth := maxCrossPkgInlineDepth
+	if optLevel >= 3 {
+		maxCost = maxCrossPkgInlineCost
+		maxUnit = maxCrossPkgInlinesUnitO3
+		maxDepth = maxCrossPkgInlineDepthO3
+	}
 	var queue []workItem
 	queued := make(map[string]bool)
 	enqueueFromFunc := func(fn *mir.Func, depth int) {
-		if depth > maxCrossPkgInlineDepth {
+		if depth > maxDepth {
 			return
 		}
 		for i := range fn.Values {
@@ -2491,7 +2945,7 @@ func importCrossPkgInlines(
 			if coroBridge && (cand.fs.InlineCost > 24 || strings.Contains(cand.sym, "[")) {
 				continue
 			}
-			if !coroBridge && cand.hirDirectSuspend {
+			if !coroBridge && (cand.hirDirectSuspend || cand.fs.InlineCost > maxCost) {
 				continue
 			}
 			queued[sym] = true
@@ -2519,7 +2973,7 @@ func importCrossPkgInlines(
 	})
 
 	importedCount := 0
-	for len(queue) > 0 && importedCount < maxCrossPkgInlinesUnit {
+	for len(queue) > 0 && importedCount < maxUnit {
 		item := queue[0]
 		queue = queue[1:]
 		cand := idx.inlineables[item.candKey]
@@ -2553,6 +3007,7 @@ func importCrossPkgInlines(
 		pOpts.EnvFieldNoEscapeMask = idx.EnvFieldNoEscapeMask
 		pOpts.EscapeSummary = idx.EscapeSummary
 		pOpts.IfaceEscapeSummary = idx.IfaceEscapeSummary
+		pOpts.UniqueIfaceImpl = idx.UniqueIfaceImpl
 		if err := pass.RunFunc(mfn, cand.pkg.Types, pOpts, nil); err != nil {
 			continue
 		}

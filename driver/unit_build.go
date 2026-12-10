@@ -340,8 +340,14 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				pOpts.EscapeSummary = inlineIdx.EscapeSummary
 				if extra.disableExportedIfaceEscape {
 					pOpts.IfaceEscapeSummary = inlineIdx.IfaceEscapeSummaryUnexportedOnly
+					if optLevel >= 2 {
+						pOpts.UniqueIfaceImpl = inlineIdx.UniqueIfaceImplSamePkgUnexported(reader.Pkg.Path)
+					}
 				} else {
 					pOpts.IfaceEscapeSummary = inlineIdx.IfaceEscapeSummary
+					if optLevel >= 2 {
+						pOpts.UniqueIfaceImpl = inlineIdx.UniqueIfaceImpl
+					}
 				}
 			} else if len(localNoEscape) > 0 || len(localRetAlias) > 0 || len(localSummaries) > 0 {
 				if len(localNoEscape) > 0 {
@@ -556,6 +562,9 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		stackfulTramps = nres.Spawns
 		unit.Funcs = nres.Funcs
 		unit.Types = reader.Pkg.Types
+		if optLevel >= 2 && inlineIdx != nil {
+			ensureDevirtExternalDecls(unit, reader.Pkg.Path, inlineIdx, spec)
+		}
 		localCoroDefs := make(map[string]bool, len(nres.Coros))
 		flattenResultTypes := func(rtid hir.TypeID) []hir.TypeID {
 			if rtid == 0 || int(rtid) >= len(unit.Types) {
@@ -747,8 +756,14 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		unit.Funcs = pass.PruneDeadFuncs(unit.Funcs, roots, nil)
 	}
 
+	if optLevel >= 2 && inlineIdx != nil {
+		ensureDevirtExternalDecls(unit, reader.Pkg.Path, inlineIdx, spec)
+	}
 	if optLevel >= 2 && optLevel <= 3 && inlineIdx != nil && !hir.SkipCrossPkgInline(reader.Pkg.Path) {
 		importCrossPkgInlines(unit, reader.Pkg.Path, inlineIdx, spec, optLevel, extra.maySuspendExt)
+	}
+	if optLevel >= 2 && inlineIdx != nil {
+		ensureDevirtExternalDecls(unit, reader.Pkg.Path, inlineIdx, spec)
 	}
 
 	// Stage 3A (2B Precise GC): Propagate whole-program NoNormalSafepoint facts

@@ -1,6 +1,8 @@
 package driver
 
 import (
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -273,4 +275,35 @@ func TestBuildSessionSingleflightAndHIRIsolation(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestStoreLookupAsmAtomicManifest(t *testing.T) {
+	dir := t.TempDir()
+	c, err := NewCache(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate another process mid-write: asm0.o exists, but asm1.o and manifest do not.
+	if err := os.WriteFile(filepath.Join(dir, "partial_aid.asm0.o"), []byte("obj0"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.LookupAsm("partial_aid"); len(got) != 0 {
+		t.Fatalf("LookupAsm returned partial object list without commit manifest: %v", got)
+	}
+	// Full StoreAsm commits all objects + manifest atomically.
+	stored, err := c.StoreAsm("full_aid", [][]byte{[]byte("a0"), []byte("a1"), []byte("a2")})
+	if err != nil || len(stored) != 3 {
+		t.Fatalf("StoreAsm failed: len=%d err=%v", len(stored), err)
+	}
+	got := c.LookupAsm("full_aid")
+	if len(got) != 3 {
+		t.Fatalf("LookupAsm = %v, want 3 objects", got)
+	}
+	// Missing member invalidates cache hit cleanly.
+	if err := os.Remove(stored[2]); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.LookupAsm("full_aid"); len(got) != 0 {
+		t.Fatalf("LookupAsm returned incomplete objects after member removal: %v", got)
+	}
 }

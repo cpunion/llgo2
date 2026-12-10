@@ -1,21 +1,90 @@
 package pass
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/mir"
 )
 
-// runDevirt rewrites dynamic OpIfaceInvoke calls into direct OpCall when the
-// interface receiver is proven to originate from an OpMakeInterface of a known
-// concrete type (local devirtualization).
+// CanonicalIfaceSlotKey builds a canonical structural key for slot `slot` of
+// non-empty interface type `ifaceTid` in `pkg`:
+//
+//	"M0(k0,k1,->r0,);M1(...)#<slot>"
+//
+// Returns "" for empty or invalid interfaces. Used by closed-world RTA
+// devirtualization to match OpIfaceInvoke sites with their sole reachable
+// concrete method symbol without mutating pkg.
+func CanonicalIfaceSlotKey(pkg *hir.Package, ifaceTid hir.TypeID, slot int) string {
+	if pkg == nil || ifaceTid == 0 || int(ifaceTid) >= len(pkg.Types) || slot < 0 {
+		return ""
+	}
+	td := &pkg.Types[ifaceTid]
+	if td.Kind != hir.TypeInterface || len(td.Fields) == 0 || slot >= len(td.Fields) {
+		return ""
+	}
+	var b strings.Builder
+	for mi, f := range td.Fields {
+		if mi > 0 {
+			b.WriteByte(';')
+		}
+		b.WriteString(pkg.Str(f.Name))
+		b.WriteByte('(')
+		if f.Type > 0 && int(f.Type) < len(pkg.Types) {
+			firstOut := true
+			for _, pfd := range pkg.Types[f.Type].Fields {
+				var pk uint8
+				if pfd.Type > 0 && int(pfd.Type) < len(pkg.Types) {
+					pk = uint8(pkg.Types[pfd.Type].Kind)
+				}
+				if pfd.Offset == 0 {
+					fmt.Fprintf(&b, "%d,", pk)
+				} else {
+					if firstOut {
+						b.WriteString("->")
+						firstOut = false
+					}
+					fmt.Fprintf(&b, "%d,", pk)
+				}
+			}
+		}
+		b.WriteByte(')')
+	}
+	fmt.Fprintf(&b, "#%d", slot)
+	return b.String()
+}
+
+// findReadOnlyPtrType locates an existing pointer-like TypeID (preferring
+// TypeUnsafePtr, fallback TypePointer) in pkg.Types without mutating pkg.
+func findReadOnlyPtrType(pkg *hir.Package) hir.TypeID {
+	if pkg == nil {
+		return 0
+	}
+	var fallback hir.TypeID
+	for i := 1; i < len(pkg.Types); i++ {
+		k := pkg.Types[i].Kind
+		if k == hir.TypeUnsafePtr {
+			return hir.TypeID(i)
+		}
+		if fallback == 0 && k == hir.TypePointer {
+			fallback = hir.TypeID(i)
+		}
+	}
+	return fallback
+}
+
+// runDevirt rewrites dynamic OpIfaceInvoke calls into direct OpCall when either:
+//  1. Local devirt: the interface receiver originates from a known OpMakeInterface, OR
+//  2. Closed-world RTA devirt: uniqueIfaceImpl proves there is a single reachable
+//     concrete method implementation across the entire program (preserving the
+//     exact Go nil-interface check via OpNilCheck + data extraction via OpFieldExtract).
 //
 // Convention:
 //
 //	OpMakeInterface: AuxSym = "<pkg>.<ConcreteType>" (or "<pkg>.(*ConcreteType)"), AuxInt = vtableIdx, arg0 = concreteVal
 //	OpIfaceInvoke:   AuxSym = "<MethodName>", AuxInt = slotIdx, arg0 = ifaceVal, arg1.. = call args, last = mem
-func runDevirt(fn *mir.Func, pkg *hir.Package, stats *Stats) {
+func runDevirt(fn *mir.Func, pkg *hir.Package, uniqueIfaceImpl func(string) string, stats *Stats) {
 	// Map local stack slots storing a single known OpMakeInterface or OpMakeClosure value.
 	slotConcrete := make(map[mir.ValueID]mir.ValueID)
 	slotMulti := make(map[mir.ValueID]bool)
@@ -51,7 +120,33 @@ func runDevirt(fn *mir.Func, pkg *hir.Package, stats *Stats) {
 		}
 	}
 
-	for i := range fn.Values {
+	type devirtPrefix struct {
+		nilChk  mir.ValueID // mir.NoValue if skipped
+		dataPtr mir.ValueID
+	}
+	var spliceBefore map[mir.ValueID]devirtPrefix
+	var rawPtrTid hir.TypeID
+	checkedRawPtr := false
+	emitDetached := func(blk mir.BlockID, op mir.Op, typ hir.TypeID, auxInt int64, flags mir.ValueFlags, line uint32, arg mir.ValueID) mir.ValueID {
+		id := mir.ValueID(len(fn.Values))
+		argOff := uint32(len(fn.Args))
+		fn.Args = append(fn.Args, arg)
+		fn.Values = append(fn.Values, mir.Value{
+			ID:     id,
+			Block:  blk,
+			Op:     op,
+			Type:   typ,
+			AuxInt: auxInt,
+			ArgOff: argOff,
+			ArgLen: 1,
+			Flags:  flags,
+			Line:   line,
+		})
+		return id
+	}
+
+	origNVals := len(fn.Values)
+	for i := 0; i < origNVals; i++ {
 		v := &fn.Values[i]
 		if v.Op == mir.OpCallClosure && v.AuxSym == "" {
 			args := fn.ValueArgs(mir.ValueID(i))
@@ -80,13 +175,48 @@ func runDevirt(fn *mir.Func, pkg *hir.Package, stats *Stats) {
 		if v.Op != mir.OpIfaceInvoke {
 			continue
 		}
-		args := fn.ValueArgs(mir.ValueID(i))
+		vid := mir.ValueID(i)
+		args := fn.ValueArgs(vid)
 		if len(args) < 2 {
 			continue
 		}
 		recv := args[0]
 		mkID := resolveMakeInterface(fn, recv, slotConcrete, slotMulti)
 		if mkID == mir.NoValue {
+			// Closed-world RTA monomorphic devirtualization: rewrite to direct OpCall
+			// while preserving the Go nil-interface check (tab != nil) and extracting
+			// iface.data (field 1) as the receiver pointer.
+			if uniqueIfaceImpl != nil && pkg != nil && int(recv) < origNVals && v.AuxInt >= 0 {
+				if key := CanonicalIfaceSlotKey(pkg, fn.Values[recv].Type, int(v.AuxInt)); key != "" {
+					if targetSym := uniqueIfaceImpl(key); targetSym != "" {
+						if !checkedRawPtr {
+							rawPtrTid = findReadOnlyPtrType(pkg)
+							checkedRawPtr = true
+						}
+						if rawPtrTid != 0 {
+							blk := v.Block
+							line := v.Line
+							flags := v.Flags
+							nilChk := mir.NoValue
+							if (flags & mir.FlagNonNil) == 0 {
+								nilChk = emitDetached(blk, mir.OpNilCheck, 0, 0, 0, line, recv)
+							}
+							dataPtr := emitDetached(blk, mir.OpFieldExtract, rawPtrTid, 1, 0, line, recv)
+							// Re-fetch v because emitDetached may reallocate fn.Values.
+							v = &fn.Values[i]
+							fn.Args[v.ArgOff] = dataPtr
+							v.Op = mir.OpCall
+							v.AuxSym = targetSym
+							v.AuxInt = 0
+							if spliceBefore == nil {
+								spliceBefore = make(map[mir.ValueID]devirtPrefix)
+							}
+							spliceBefore[vid] = devirtPrefix{nilChk: nilChk, dataPtr: dataPtr}
+							stats.Devirtualized++
+						}
+					}
+				}
+			}
 			continue
 		}
 		mk := &fn.Values[mkID]
@@ -143,6 +273,32 @@ func runDevirt(fn *mir.Func, pkg *hir.Package, stats *Stats) {
 		v.AuxSym = directSym
 		v.AuxInt = 0
 		stats.Devirtualized++
+	}
+	if len(spliceBefore) > 0 {
+		for bi := range fn.Blocks {
+			bv := fn.Blocks[bi].Values
+			need := false
+			for _, vid := range bv {
+				if _, ok := spliceBefore[vid]; ok {
+					need = true
+					break
+				}
+			}
+			if !need {
+				continue
+			}
+			nbv := make([]mir.ValueID, 0, len(bv)+len(spliceBefore)*2)
+			for _, vid := range bv {
+				if sp, ok := spliceBefore[vid]; ok {
+					if sp.nilChk != mir.NoValue {
+						nbv = append(nbv, sp.nilChk)
+					}
+					nbv = append(nbv, sp.dataPtr)
+				}
+				nbv = append(nbv, vid)
+			}
+			fn.Blocks[bi].Values = nbv
+		}
 	}
 }
 

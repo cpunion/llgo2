@@ -303,9 +303,11 @@ func (c *Cache) Store(actionID string, hirBlob, objBytes []byte) (objPath string
 	return objPath, nil
 }
 
-// StoreAsm persists compiled Plan 9 assembly object files alongside actionID.
+// StoreAsm atomically persists compiled Plan 9 assembly object files alongside
+// actionID, committing them with a trailing .asm.manifest count file so
+// concurrent processes sharing LLGO2_CACHE never observe a partial object list.
 func (c *Cache) StoreAsm(actionID string, asmObjs [][]byte) ([]string, error) {
-	if c == nil || c.Dir == "" {
+	if c == nil || c.Dir == "" || len(asmObjs) == 0 {
 		return nil, nil
 	}
 	paths := make([]string, 0, len(asmObjs))
@@ -316,21 +318,34 @@ func (c *Cache) StoreAsm(actionID string, asmObjs [][]byte) ([]string, error) {
 		}
 		paths = append(paths, p)
 	}
+	manifest := filepath.Join(c.Dir, actionID+".asm.manifest")
+	if err := writeAtomic(manifest, []byte(strconv.Itoa(len(asmObjs)))); err != nil {
+		return nil, err
+	}
 	return paths, nil
 }
 
-// LookupAsm returns any cached Plan 9 assembly object files for actionID.
+// LookupAsm returns the complete cached Plan 9 assembly object list for actionID,
+// or nil if the atomic .asm.manifest commit file or any member object is absent.
 func (c *Cache) LookupAsm(actionID string) []string {
 	if c == nil || c.Dir == "" {
 		return nil
 	}
-	var paths []string
-	for i := 0; ; i++ {
+	raw, err := os.ReadFile(filepath.Join(c.Dir, actionID+".asm.manifest"))
+	if err != nil {
+		return nil
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || n <= 0 || n > 1024 {
+		return nil
+	}
+	paths := make([]string, n)
+	for i := 0; i < n; i++ {
 		p := filepath.Join(c.Dir, fmt.Sprintf("%s.asm%d.o", actionID, i))
 		if _, err := os.Stat(p); err != nil {
-			break
+			return nil
 		}
-		paths = append(paths, p)
+		paths[i] = p
 	}
 	return paths
 }
