@@ -624,6 +624,9 @@ int32_t __llgo2_coro_select_resume(void* child, int64_t* out_chosen, void** case
         }
     }
 
+    if (winner >= 0 && winner < ncases && st->chs[winner]) {
+        LLGO2_TSAN_ACQUIRE(st->chs[winner]);
+    }
     bool closed_wake = (winner >= 0 && winner < ncases && st->sgs[winner].is_closed_wake);
     if (!closed_wake && winner >= 0 && winner < ncases && !st->sgs[winner].is_send && case_ptrs != NULL) {
         llgo2_chan* wch = st->chs[winner];
@@ -820,6 +823,7 @@ retry_lock_pass: ;
         if (!ch) continue;
         if (case_shard[idx] != NULL) {
             if (__atomic_load_n(&ch->closed, __ATOMIC_SEQ_CST)) {
+                LLGO2_TSAN_ACQUIRE(ch);
                 select_unlock_mus(lock_mus, nmus, use_locks);
                 if (cases[idx].recv_ok) *cases[idx].recv_ok = false;
                 return idx;
@@ -840,6 +844,10 @@ retry_lock_pass: ;
             goto retry_lock_pass;
         }
         if (rc != 0) {
+            if (rc == 1) {
+                LLGO2_TSAN_ACQUIRE(ch);
+                LLGO2_TSAN_RELEASE(ch);
+            }
             select_unlock_mus(lock_mus, nmus, use_locks);
             if (rc == -1) {
                 panic_throw_cstr("send on closed channel");
@@ -858,6 +866,7 @@ retry_lock_pass: ;
         llgo2_chan* ch = (llgo2_chan*)cases[idx].ch;
         if (ch && ch->cap == 0 && ch->elem_size == 0 &&
             __atomic_load_n(&ch->recvq_shards, __ATOMIC_ACQUIRE) != NULL) {
+            LLGO2_TSAN_RELEASE(ch);
             select_unlock_mus(lock_mus, nmus, use_locks);
             llgo2_coro* rg = chan_pop_sharded_recv(ch);
             if (rg != NULL) {

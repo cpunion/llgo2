@@ -610,11 +610,13 @@ static LLGO2_COLD_SIZE bool gc_mprof_free_stw(void* obj) {
 static inline void gc_hard_lock(void) {
 #if LLGO2_HAS_OS
     llgo2_fast_lock(&g_gc_mu);
+    LLGO2_TSAN_ACQUIRE(&g_gc_mu);
 #endif
 }
 
 static inline void gc_hard_unlock(void) {
 #if LLGO2_HAS_OS
+    LLGO2_TSAN_RELEASE(&g_gc_mu);
     llgo2_fast_unlock(&g_gc_mu);
 #endif
 }
@@ -1203,8 +1205,10 @@ static inline void gc_maybe_trigger_or_pace(int64_t since, int64_t thresh) {
                 memory_order_acq_rel, memory_order_relaxed)) {
             gc_trigger_auto_gc();
         }
-    } else if (since >= thresh * 4) {
-        // Light pacing only when mutators outrun background mark by > 4x threshold.
+    } else if (since >= thresh * 8) {
+        // Light pacing only when mutators significantly outrun concurrent mark
+        // (> 8x threshold), avoiding premature yields during normal multi-worker bursts
+        // and avoiding long futex sleeps that inflate single-request max latency.
 #if LLGO2_HAS_OS
         llgo2_os_yield();
 #endif
@@ -2540,7 +2544,7 @@ static void gc_worker_drain_loop(uintptr_t min_a, uintptr_t max_a, bool parallel
 #if LLGO2_HAS_OS
                                 llgo2_cpu_pause();
 #endif
-                            } else if (spins < 640u) {
+                            } else if (spins < 520u) {
 #if LLGO2_HAS_OS
                                 llgo2_os_yield();
 #endif
@@ -2812,6 +2816,7 @@ static bool      g_gc_workers_inited = false;
 static uint64_t  g_gc_job_gen = 0;
 static int       g_gc_job_kind = 0; // 1 = MARK, 2 = SWEEP
 static int       g_gc_job_target_workers = 0;
+static int       g_gc_job_claimed_workers = 0;
 static int       g_gc_job_done_workers = 0;
 static uintptr_t g_gc_job_min_addr = 0;
 static uintptr_t g_gc_job_max_addr = 0;
@@ -2820,7 +2825,7 @@ static bool      g_gc_job_concurrent = false;
 
 static void* gc_worker_thread_main(void* arg) {
     __llgo2_tls_m_state = NULL;
-    int wid = (int)(intptr_t)arg;
+    (void)arg;
     uint64_t seen_gen = 0;
     for (;;) {
         llgo2_os_mutex_lock(&g_gc_pool_mu);
@@ -2829,14 +2834,28 @@ static void* gc_worker_thread_main(void* arg) {
         }
         seen_gen = g_gc_job_gen;
         int kind = g_gc_job_kind;
-        int target = g_gc_job_target_workers;
         uintptr_t min_a = g_gc_job_min_addr;
         uintptr_t max_a = g_gc_job_max_addr;
         size_t nspans = g_gc_job_span_count;
         bool job_conc = g_gc_job_concurrent;
+        bool do_work = false;
+        if (g_gc_job_claimed_workers < g_gc_job_target_workers) {
+            if (kind == 1) {
+                llgo2_fast_lock(&g_gc_work_mu);
+                if (atomic_load_explicit(&g_gc_mark_done, memory_order_acquire) == 0u) {
+                    atomic_fetch_add_explicit(&g_gc_mark_active, 1, memory_order_relaxed);
+                    g_gc_job_claimed_workers++;
+                    do_work = true;
+                }
+                llgo2_fast_unlock(&g_gc_work_mu);
+            } else {
+                g_gc_job_claimed_workers++;
+                do_work = true;
+            }
+        }
         llgo2_os_mutex_unlock(&g_gc_pool_mu);
 
-        if (wid < target) {
+        if (do_work) {
             if (kind == 1) {
                 gc_worker_drain_loop(min_a, max_a, true, job_conc);
             } else if (kind == 2) {
@@ -2844,7 +2863,7 @@ static void* gc_worker_thread_main(void* arg) {
             }
             llgo2_os_mutex_lock(&g_gc_pool_mu);
             g_gc_job_done_workers++;
-            if (g_gc_job_done_workers >= target) {
+            if (g_gc_job_done_workers >= g_gc_job_target_workers) {
                 llgo2_os_cond_signal(&g_gc_done_cv);
             }
             llgo2_os_mutex_unlock(&g_gc_pool_mu);
@@ -2873,45 +2892,63 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_ensure_workers_started(
     llgo2_os_mutex_unlock(&g_gc_pool_mu);
 }
 
-static void gc_pool_wait_helpers(int helpers) {
+static inline int gc_max_helpers_for_gomaxprocs(void) {
+    int64_t gp = g_gomaxprocs;
+    int eff = (gp > 1) ? (int)(gp - 1) : 0;
+    if (eff > g_gc_num_workers) eff = g_gc_num_workers;
+    return eff;
+}
+
+static void gc_pool_wait_helpers(void) {
     llgo2_os_mutex_lock(&g_gc_pool_mu);
-    while (g_gc_job_done_workers < helpers) {
+    // Cancel any unawakened helper slots so the coordinator never stalls
+    // waiting on sleeping OS threads under CPU contention.
+    g_gc_job_target_workers = g_gc_job_claimed_workers;
+    while (g_gc_job_done_workers < g_gc_job_claimed_workers) {
         llgo2_os_cond_wait(&g_gc_done_cv, &g_gc_pool_mu);
     }
     llgo2_os_mutex_unlock(&g_gc_pool_mu);
 }
 
 static void gc_run_parallel_mark(uintptr_t min_a, uintptr_t max_a, int max_helpers, bool concurrent) {
-    if (atomic_load_explicit(&g_gc_full_wbuf_count, memory_order_acquire) == 0u) return;
-    int helpers = g_gc_num_workers;
+    uint32_t nw = atomic_load_explicit(&g_gc_full_wbuf_count, memory_order_acquire);
+    if (nw == 0u) return;
+    int helpers = gc_max_helpers_for_gomaxprocs();
     if (max_helpers < helpers) helpers = max_helpers;
+    if (nw < 8u) helpers = 0;
     if (helpers <= 0) {
         gc_worker_drain_loop(min_a, max_a, false, concurrent);
         return;
     }
     atomic_store_explicit(&g_gc_mark_done, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_gc_mark_waiting, 0u, memory_order_relaxed);
-    atomic_store_explicit(&g_gc_mark_active, helpers + 1, memory_order_release);
+    // Only count the coordinator as active initially; each helper increments
+    // g_gc_mark_active atomically when it wakes up and claims the job.
+    atomic_store_explicit(&g_gc_mark_active, 1, memory_order_release);
 
     llgo2_os_mutex_lock(&g_gc_pool_mu);
     g_gc_job_kind = 1;
     g_gc_job_target_workers = helpers;
+    g_gc_job_claimed_workers = 0;
     g_gc_job_done_workers = 0;
     g_gc_job_min_addr = min_a;
     g_gc_job_max_addr = max_a;
     g_gc_job_concurrent = concurrent;
     g_gc_job_gen++;
-    llgo2_os_cond_broadcast(&g_gc_pool_cv);
+    for (int i = 0; i < helpers; i++) {
+        llgo2_os_cond_signal(&g_gc_pool_cv);
+    }
     llgo2_os_mutex_unlock(&g_gc_pool_mu);
 
     // Coordinator joins parallel mark directly!
     gc_worker_drain_loop(min_a, max_a, true, concurrent);
-    gc_pool_wait_helpers(helpers);
+    gc_pool_wait_helpers();
 }
 
 static void gc_run_parallel_sweep(size_t total_spans) {
     if (total_spans == 0) return;
-    int helpers = (total_spans >= 512u) ? g_gc_num_workers : 0;
+    int helpers = (total_spans >= 4096u) ? gc_max_helpers_for_gomaxprocs() : 0;
+    if (helpers > (int)(total_spans / 2048u)) helpers = (int)(total_spans / 2048u);
     atomic_store_explicit(&g_gc_sweep_cursor, 0u, memory_order_release);
     if (helpers <= 0) {
         gc_worker_sweep_loop(total_spans);
@@ -2920,14 +2957,17 @@ static void gc_run_parallel_sweep(size_t total_spans) {
     llgo2_os_mutex_lock(&g_gc_pool_mu);
     g_gc_job_kind = 2;
     g_gc_job_target_workers = helpers;
+    g_gc_job_claimed_workers = 0;
     g_gc_job_done_workers = 0;
     g_gc_job_span_count = total_spans;
     g_gc_job_gen++;
-    llgo2_os_cond_broadcast(&g_gc_pool_cv);
+    for (int i = 0; i < helpers; i++) {
+        llgo2_os_cond_signal(&g_gc_pool_cv);
+    }
     llgo2_os_mutex_unlock(&g_gc_pool_mu);
 
     gc_worker_sweep_loop(total_spans);
-    gc_pool_wait_helpers(helpers);
+    gc_pool_wait_helpers();
 }
 
 static llgo2_os_mutex_t g_gc_bg_mu = LLGO2_OS_MUTEX_INIT;
@@ -3414,6 +3454,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_stw_enter(gc_stw_state*
         int32_t m_hi = atomic_load_explicit(&g_m_states_hi, memory_order_acquire);
         if (m_hi > LLGO2_MAX_M_STATES) m_hi = LLGO2_MAX_M_STATES;
         bool all_safe = true;
+        bool any_c_draining = false;
         uint64_t now_ns = 0;
 
         for (int32_t i = 0; i < m_hi; i++) {
@@ -3433,11 +3474,14 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_stw_enter(gc_stw_state*
                     c_is_marked[i] = 1;
                     c_mark_time[i] = now_ns ? now_ns : 1u;
                     all_safe = false;
+                    any_c_draining = true;
                 } else if (c_mark_time[i] == 0u) {
                     c_mark_time[i] = now_ns ? now_ns : 1u;
                     all_safe = false;
+                    any_c_draining = true;
                 } else if (now_ns - c_mark_time[i] < 2000u) {
                     all_safe = false;
+                    any_c_draining = true;
                 }
                 continue;
             }
@@ -3490,8 +3534,11 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_stw_enter(gc_stw_state*
                 gc_hard_unlock();
             }
         }
-        if (attempt < 64) llgo2_cpu_pause();
-        else llgo2_os_yield();
+        if (attempt < 64 || (any_c_draining && attempt < 128)) {
+            llgo2_cpu_pause();
+        } else {
+            llgo2_os_yield();
+        }
     }
 #else
     (void)caller_is_mutator;
@@ -3511,6 +3558,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) uint64_t gc_stw_leave_keep_hard
     // Leave __llgo2_preempt_flag set so cooperative coro loops returning from
     // runtime.GC() still observe pending sysmon preemption ticks (__llgo2_yield
     // clears __llgo2_preempt_flag on the next poll).
+    LLGO2_TSAN_RELEASE(&g_gc_stw_active);
     atomic_store_explicit(&g_gc_stw_active, 0u, memory_order_release);
 #if LLGO2_HAS_PTHREAD
     atomic_fetch_and_explicit(&g_gc_fork_state, ~LLGO2_FORK_STW_WANT, memory_order_release);
@@ -3748,7 +3796,8 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
 
         if (has_heap) {
             // ================= Concurrent Parallel Mark (0 ms STW!) ==================
-            int conc_helpers = g_gc_num_workers > 1 ? (g_gc_num_workers + 1) / 2 : g_gc_num_workers;
+            int max_h = gc_max_helpers_for_gomaxprocs();
+            int conc_helpers = max_h > 1 ? (max_h / 2) : max_h;
             gc_run_parallel_mark(min_a, max_a, conc_helpers, true);
         }
     }
@@ -3803,10 +3852,11 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
         gc_scan_all_roots_stw(&root_mc, caller_is_mutator);
         gc_mctx_flush(&root_mc);
 
-        // Drain worklist (parallel across all P-cores for sync GC or large residual STW2).
+        // Drain worklist (parallel only for sync GC or large residual STW2 to avoid
+        // waking sleeping helper threads for tiny residual work under contention).
 #if LLGO2_HAS_OS
-        if (!concurrent || atomic_load_explicit(&g_gc_full_wbuf_count, memory_order_acquire) >= 4u) {
-            gc_run_parallel_mark(min_a, max_a, g_gc_num_workers, false);
+        if (!concurrent || atomic_load_explicit(&g_gc_full_wbuf_count, memory_order_acquire) >= 32u) {
+            gc_run_parallel_mark(min_a, max_a, gc_max_helpers_for_gomaxprocs(), false);
         } else {
             gc_worker_drain_loop(min_a, max_a, false, false);
         }

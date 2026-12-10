@@ -37,7 +37,43 @@ func findHeaderOrBodyPreempt(fn *mir.Func, b *mir.Block) mir.ValueID {
 	return mir.NoValue
 }
 
-func runStripMining(fn *mir.Func, stats *Stats) {
+// resolveGuardSplitCondBlk follows up to 2 single-predecessor guard-check
+// blocks (e.g. a div-by-zero check in `for i := 0; i < 128/width; i++`) from
+// loop header `hdr` to the block that branches on the loop condition into the
+// loop body. Every traversed guard block is checked by blockValuesSafeForStripMine.
+func resolveGuardSplitCondBlk(fn *mir.Func, hdr *mir.Block, isPureLeaf func(string) bool) (*mir.Block, mir.ValueID) {
+	if pid := findHeaderOrBodyPreempt(fn, hdr); pid != mir.NoValue {
+		return hdr, pid
+	}
+	cur := hdr
+	for hop := 0; hop < 2; hop++ {
+		if cur.Term != mir.TermBranch || len(cur.Succs) != 2 {
+			return nil, mir.NoValue
+		}
+		s0, s1 := int(cur.Succs[0]), int(cur.Succs[1])
+		if s0 < 0 || s0 >= len(fn.Blocks) || s1 < 0 || s1 >= len(fn.Blocks) {
+			return nil, mir.NoValue
+		}
+		var next *mir.Block
+		if fn.Blocks[s0].Term == mir.TermUnreachable && len(fn.Blocks[s1].Preds) == 1 {
+			next = &fn.Blocks[s1]
+		} else if fn.Blocks[s1].Term == mir.TermUnreachable && len(fn.Blocks[s0].Preds) == 1 {
+			next = &fn.Blocks[s0]
+		} else {
+			return nil, mir.NoValue
+		}
+		if !blockValuesSafeForStripMine(fn, next, true, mir.NoValue, isPureLeaf) {
+			return nil, mir.NoValue
+		}
+		if pid := findHeaderOrBodyPreempt(fn, next); pid != mir.NoValue {
+			return next, pid
+		}
+		cur = next
+	}
+	return nil, mir.NoValue
+}
+
+func runStripMining(fn *mir.Func, isPureLeaf func(string) bool, stats *Stats) {
 	// Run a bounded bottom-up fixpoint so nested countable loops (e.g. nbody's
 	// step -> i -> j loops) strip-mine from innermost outward once their inner
 	// loops are proven bounded and call-free.
@@ -45,33 +81,37 @@ func runStripMining(fn *mir.Func, stats *Stats) {
 		changed := false
 		for bi := range fn.Blocks {
 			b := &fn.Blocks[bi]
-			if b.Term != mir.TermBranch || len(b.Succs) != 2 || len(b.Preds) != 2 {
+			if b.Term != mir.TermBranch || len(b.Succs) != 2 || len(b.Preds) < 2 {
 				continue
 			}
-			// Locate OpPreemptCheck in loop header or its immediate body entry.
-			preemptID := findHeaderOrBodyPreempt(fn, b)
-			if preemptID == mir.NoValue || fn.Values[preemptID].AuxInt > 0 {
+			// Locate OpPreemptCheck in loop header, a guard-split cond block (e.g. div0 check),
+			// or its immediate body entry.
+			condBlk, preemptID := resolveGuardSplitCondBlk(fn, b, isPureLeaf)
+			if condBlk == nil || preemptID == mir.NoValue || fn.Values[preemptID].AuxInt > 0 {
 				continue
 			}
-			// Verify header itself contains no calls, channels, or non-pure builtins
+			if condBlk.Term != mir.TermBranch || len(condBlk.Succs) != 2 {
+				continue
+			}
+			// Verify header itself contains no non-leaf calls, channels, or non-pure builtins
 			// (e.g. sync/atomic loads in spin-wait loops `for ready.Load() < n`).
-			if !blockValuesSafeForStripMine(fn, b, true, preemptID) {
+			if !blockValuesSafeForStripMine(fn, b, true, preemptID, isPureLeaf) {
 				continue
 			}
 			// Verify header condition is a simple integer comparison (<, <=, >, >=).
-			if b.Cond == mir.NoValue {
+			if condBlk.Cond == mir.NoValue {
 				continue
 			}
-			condV := &fn.Values[b.Cond]
+			condV := &fn.Values[condBlk.Cond]
 			condOp := condV.Op
 			if condOp != mir.OpCmpLt && condOp != mir.OpCmpLeq &&
 				condOp != mir.OpCmpGt && condOp != mir.OpCmpGeq {
 				continue
 			}
-			// Verify call-free loop body (allowing already-stripped inner countable loops)
-			// and collect local OpAlloc slots written inside the loop body.
-			bodyBlk := b.Succs[0]
-			ok, storedAlloc := isSimpleCallFreeLoopBody(fn, b.ID, bodyBlk, preemptID)
+			// Verify call-free (or pure-leaf-only) loop body (allowing already-stripped
+			// inner countable loops) and collect local OpAlloc slots written inside the body.
+			bodyBlk := condBlk.Succs[0]
+			ok, storedAlloc := isSimpleCallFreeLoopBody(fn, b.ID, bodyBlk, preemptID, isPureLeaf)
 			if !ok {
 				continue
 			}
@@ -89,7 +129,7 @@ func runStripMining(fn *mir.Func, stats *Stats) {
 			break
 		}
 	}
-	coarsenNonBlockingLoops(fn, stats)
+	coarsenNonBlockingLoops(fn, isPureLeaf, stats)
 }
 
 // DefaultCoarsenedPreemptStride polls __llgo2_preempt_flag every 256 iterations
@@ -97,7 +137,7 @@ func runStripMining(fn *mir.Func, stats *Stats) {
 // large multi-block switch/interpreter loops without channel/foreign ops.
 const DefaultCoarsenedPreemptStride int64 = -256
 
-func coarsenNonBlockingLoops(fn *mir.Func, stats *Stats) {
+func coarsenNonBlockingLoops(fn *mir.Func, isPureLeaf func(string) bool, stats *Stats) {
 	nb := len(fn.Blocks)
 	if nb == 0 {
 		return
@@ -226,7 +266,11 @@ func coarsenNonBlockingLoops(fn *mir.Func, stats *Stats) {
 					if isHeaderOrCond {
 						hasHeaderBlockingOrAtomic = true
 					}
-				case mir.OpCall, mir.OpIfaceInvoke, mir.OpCallClosure, mir.OpGoSpawn:
+				case mir.OpCall:
+					if isPureLeaf == nil || v.AuxSym == "" || v.AuxSym == fn.Name || !isPureLeaf(v.AuxSym) {
+						hasCall = true
+					}
+				case mir.OpIfaceInvoke, mir.OpCallClosure, mir.OpGoSpawn:
 					hasCall = true
 				case mir.OpIntrinsic:
 					if v.AuxInt >= 0 {
@@ -277,11 +321,15 @@ func coarsenNonBlockingLoops(fn *mir.Func, stats *Stats) {
 	}
 }
 
-func blockValuesSafeForStripMine(fn *mir.Func, blk *mir.Block, isHeader bool, ownPreemptID mir.ValueID) bool {
+func blockValuesSafeForStripMine(fn *mir.Func, blk *mir.Block, isHeader bool, ownPreemptID mir.ValueID, isPureLeaf func(string) bool) bool {
 	for _, vid := range blk.Values {
 		v := &fn.Values[vid]
 		switch v.Op {
-		case mir.OpCall, mir.OpForeignCall, mir.OpIfaceInvoke, mir.OpCallClosure,
+		case mir.OpCall:
+			if isPureLeaf == nil || v.AuxSym == "" || v.AuxSym == fn.Name || !isPureLeaf(v.AuxSym) {
+				return false
+			}
+		case mir.OpForeignCall, mir.OpIfaceInvoke, mir.OpCallClosure,
 			mir.OpGoSpawn, mir.OpCoroSuspend,
 			mir.OpChanSend, mir.OpChanRecv, mir.OpChanTrySend, mir.OpChanTryRecv, mir.OpChanSelect:
 			return false
@@ -335,7 +383,7 @@ func hasLocalInductionOperand(fn *mir.Func, hdr mir.BlockID, condV *mir.Value, s
 	return false
 }
 
-func isSimpleCallFreeLoopBody(fn *mir.Func, hdr, start mir.BlockID, ownPreemptID mir.ValueID) (bool, map[mir.ValueID]bool) {
+func isSimpleCallFreeLoopBody(fn *mir.Func, hdr, start mir.BlockID, ownPreemptID mir.ValueID, isPureLeaf func(string) bool) (bool, map[mir.ValueID]bool) {
 	if start == hdr {
 		return false, nil
 	}
@@ -349,11 +397,11 @@ func isSimpleCallFreeLoopBody(fn *mir.Func, hdr, start mir.BlockID, ownPreemptID
 		cur := queue[0]
 		queue = queue[1:]
 		steps++
-		if steps > 32 || int(cur) >= len(fn.Blocks) {
+		if steps > 80 || int(cur) >= len(fn.Blocks) {
 			return false, nil
 		}
 		blk := &fn.Blocks[cur]
-		if !blockValuesSafeForStripMine(fn, blk, false, ownPreemptID) {
+		if !blockValuesSafeForStripMine(fn, blk, false, ownPreemptID, isPureLeaf) {
 			return false, nil
 		}
 		for _, vid := range blk.Values {
@@ -391,8 +439,8 @@ func isSimpleCallFreeLoopBody(fn *mir.Func, hdr, start mir.BlockID, ownPreemptID
 				visited[succ] = true
 				queue = append(queue, succ)
 			}
-		case mir.TermReturn:
-			// Early return from a call-free loop body is still bounded.
+		case mir.TermReturn, mir.TermUnreachable:
+			// Early return or panic exit from a call-free loop body is still bounded.
 		default:
 			return false, nil
 		}

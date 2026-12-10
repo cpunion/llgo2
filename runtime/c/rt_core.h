@@ -1118,6 +1118,7 @@ static inline void llgo2_m_enter_gc_idle(llgo2_m_state* m) {
     if (!m) return;
     if (atomic_load_explicit(&m->gc_idle, memory_order_relaxed) == 0u) {
         m->idle_gc_frame = __llgo2_tls.gc_frame;
+        LLGO2_TSAN_RELEASE(&g_gc_stw_active);
     }
     atomic_fetch_add_explicit(&m->gc_idle, 1u, memory_order_seq_cst);
 }
@@ -1129,6 +1130,7 @@ static inline void llgo2_m_exit_gc_idle(llgo2_m_state* m) {
         if (__builtin_expect(atomic_load_explicit(&g_gc_stw_active, memory_order_seq_cst) != 0u, 0)) {
             llgo2_gc_wait_stw_done();
         }
+        LLGO2_TSAN_ACQUIRE(&g_gc_stw_active);
     }
 }
 

@@ -92,7 +92,9 @@ void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vecto
                 // so 2B precise GC scans all deferred closure pointers without metadata loss under SROA.
                 auto* dynListTy = llvm::StructType::get(
                     sess->ctx, {ptrTy, i64Ty, i64Ty, llvm::ArrayType::get(ptrTy, 4)});
-                eh_dyn_list = eb.CreateAlloca(dynListTy, nullptr, ".eh.defers");
+                llvm::IRBuilder<> ab(entryBBs[0], entryBBs[0]->begin());
+                if (fnLoc) ab.SetCurrentDebugLocation(fnLoc);
+                eh_dyn_list = ab.CreateAlloca(dynListTy, nullptr, ".eh.defers");
                 eb.CreateStore(llvm::ConstantAggregateZero::get(dynListTy), eh_dyn_list);
             }
             eh_lpad_bb = llvm::BasicBlock::Create(sess->ctx, "eh.lpad", llfn);
@@ -102,10 +104,14 @@ void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vecto
             auto* lp = lpb.CreateLandingPad(lpTy, 1, "eh.lp");
             lp->addClause(llvm::ConstantPointerNull::get(ptrTy));
             llvm::Value* exPtr = lpb.CreateExtractValue(lp, {0}, "eh.ex");
+            // Always consume the landingpad selector (index 1) so LLVM's -O0 RegAllocFast
+            // on AArch64 does not leave live-in $x1 dead and silently drop a PHI reload when
+            // >=10 PHIs arrive at eh.lpad.
+            llvm::Value* selVal = lpb.CreateExtractValue(lp, {1}, "eh.sel");
             llvm::Function* faFn = llvm::Intrinsic::getOrInsertDeclaration(
                 &mod, llvm::Intrinsic::frameaddress, {ptrTy});
             llvm::Value* fpVal = lpb.CreateCall(faFn, {lpb.getInt32(0)});
-            lpb.CreateCall(ul.getOrDeclareRuntime("__llgo2_eh_enter_lpad"), {eh_catch_slot, exPtr, fpVal});
+            lpb.CreateCall(ul.getOrDeclareRuntime("__llgo2_eh_enter_lpad"), {eh_catch_slot, exPtr, fpVal, selVal});
             lpb.CreateBr(entryBBs[eh_unwind_blk]);
         } else if (coro_has_defer) {
             llvm::IRBuilder<> eb(entryBBs[0]);

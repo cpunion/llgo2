@@ -11,6 +11,7 @@
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Verifier.h"
@@ -1258,6 +1259,87 @@ int optimize_and_emit(llgo2_session* sess,
                 promoteO0ScalarPtrAllocas();
                 run_late_lower_gc_frame(mod);
             }
+            // LLVM's AddressSanitizerPass (`FunctionStackPoisoner`) hoists entry-block
+            // static allocas and `store <Argument>, ptr <Alloca>` above `%MyAlloca`.
+            // Ensure all static allocas sit at entry.begin(), and prevent any entry-block
+            // argument store from leaping past an earlier store/access to the same alloca.
+            for (llvm::Function& F : mod) {
+                if (F.isDeclaration() || F.empty() || !F.hasFnAttribute(llvm::Attribute::SanitizeAddress)) {
+                    continue;
+                }
+                llvm::BasicBlock& entry = F.getEntryBlock();
+                llvm::SmallVector<llvm::AllocaInst*, 16> misplacedAllocas;
+                bool seenNonAlloca = false;
+                for (llvm::Instruction& I : entry) {
+                    if (auto* AI = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
+                        if (seenNonAlloca && AI->isStaticAlloca()) {
+                            misplacedAllocas.push_back(AI);
+                        }
+                    } else if (!llvm::isa<llvm::DbgInfoIntrinsic>(&I)) {
+                        seenNonAlloca = true;
+                    }
+                }
+                if (!misplacedAllocas.empty()) {
+                    auto insertPt = entry.begin();
+                    while (insertPt != entry.end() && llvm::isa<llvm::AllocaInst>(&*insertPt)) {
+                        ++insertPt;
+                    }
+                    for (llvm::AllocaInst* AI : misplacedAllocas) {
+                        AI->moveBefore(entry, insertPt);
+                    }
+                }
+                llvm::SmallDenseMap<llvm::AllocaInst*, llvm::StoreInst*, 16> deadInitStore;
+                llvm::SmallPtrSet<llvm::AllocaInst*, 16> touchedAlloca;
+                llvm::SmallVector<llvm::StoreInst*, 8> toErase;
+                bool seenCallOrBarrier = false;
+                for (llvm::Instruction& I : entry) {
+                    if (llvm::isa<llvm::AllocaInst>(&I) || llvm::isa<llvm::DbgInfoIntrinsic>(&I)) {
+                        continue;
+                    }
+                    if (auto* SI = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+                        if (auto* valAI = llvm::dyn_cast<llvm::AllocaInst>(SI->getValueOperand())) {
+                            touchedAlloca.insert(valAI);
+                        }
+                        if (auto* AI = llvm::dyn_cast<llvm::AllocaInst>(SI->getPointerOperand())) {
+                            if (AI->isStaticAlloca() && AI->getParent() == &entry) {
+                                if (llvm::isa<llvm::Argument>(SI->getValueOperand())) {
+                                    auto it = deadInitStore.find(AI);
+                                    if (!seenCallOrBarrier && it != deadInitStore.end() && !touchedAlloca.count(AI)) {
+                                        toErase.push_back(it->second);
+                                        deadInitStore.erase(it);
+                                    } else if (seenCallOrBarrier || touchedAlloca.count(AI) || it != deadInitStore.end()) {
+                                        // Wrap Argument in zero-cost `freeze` so ASan does not
+                                        // mis-hoist this non-prologue store above prior accesses.
+                                        auto* fr = new llvm::FreezeInst(SI->getValueOperand(), "", SI->getIterator());
+                                        if (auto dl = SI->getDebugLoc()) fr->setDebugLoc(dl);
+                                        SI->setOperand(0, fr);
+                                    }
+                                    touchedAlloca.insert(AI);
+                                    continue;
+                                }
+                                if (!seenCallOrBarrier && !touchedAlloca.count(AI) &&
+                                    !deadInitStore.count(AI) && !SI->isVolatile() && !SI->isAtomic() &&
+                                    llvm::isa<llvm::Constant>(SI->getValueOperand())) {
+                                    deadInitStore[AI] = SI;
+                                    continue;
+                                }
+                                touchedAlloca.insert(AI);
+                            }
+                        }
+                    } else if (llvm::isa<llvm::CallBase>(&I)) {
+                        seenCallOrBarrier = true;
+                    } else {
+                        for (llvm::Value* Op : I.operands()) {
+                            if (auto* AI = llvm::dyn_cast<llvm::AllocaInst>(Op)) {
+                                touchedAlloca.insert(AI);
+                            }
+                        }
+                    }
+                }
+                for (llvm::StoreInst* SI : toErase) {
+                    SI->eraseFromParent();
+                }
+            }
             llvm::ModulePassManager sanPM;
             llvm::AddressSanitizerOptions asanOpts;
             // Keep Go stack frames on the real OS stack (required by frame-pointer
@@ -1340,7 +1422,9 @@ int optimize_and_emit(llgo2_session* sess,
             promoteO0ScalarPtrAllocas();
         }
         // 2B Optimized Late-Lower Precise Shadow Stack GC (post-inline, post-SROA, post-TLAB).
-        run_late_lower_gc_frame(mod);
+        if (!wantASan || sanInstrumentedFns == 0) {
+            run_late_lower_gc_frame(mod);
+        }
         ensureWin64UWTable();
         ensureCOFFComdats();
         llvm::SmallVector<char, 0> objBuf;

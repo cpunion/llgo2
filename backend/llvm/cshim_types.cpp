@@ -668,7 +668,7 @@ constexpr RuntimeFnSpec kRuntimeFns[] = {
     {"__llgo2_defer_push",                 "vpp",      RF_None,                                        0},
     {"__llgo2_defer_pop",                  "pp",       RF_None,                                        0},
     {"__llgo2_eh_personality",             "i*",       RF_None,                                        0},
-    {"__llgo2_eh_enter_lpad",              "vppp",     RF_None,                                        0},
+    {"__llgo2_eh_enter_lpad",              "vpppi",    RF_None,                                        0},
     {"__llgo2_eh_defer_push",              "vpp",      RF_None,                                        0},
     {"__llgo2_eh_coro_defer_push",         "vpp",      RF_None,                                        0},
     {"__llgo2_eh_foreign_defer_push",      "vpp",      RF_None,                                        0},

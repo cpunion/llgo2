@@ -1305,10 +1305,29 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
         }
         return true;
     }
+    const bool wantTSan = (fctx.opts && fctx.opts->sanitizer && std::strcmp(fctx.opts->sanitizer, "thread") == 0);
+    const bool isRuntimeTSan = wantTSan && fctx.llfn &&
+        (fctx.llfn->getName().starts_with("runtime.") || fctx.llfn->getName().starts_with("internal/runtime/sys."));
+    if ((wv.aux_sym == "__llgo2_tsan_acquire" || wv.aux_sym == "__llgo2_tsan_release") && n_call_args_pre == 1) {
+        if (wantTSan) {
+            const char* tsanSym = (wv.aux_sym == "__llgo2_tsan_acquire") ? "__tsan_acquire" : "__tsan_release";
+            auto* ft = llvm::FunctionType::get(llvm::Type::getVoidTy(sess->ctx), {ptrTy}, false);
+            auto fn = mod.getOrInsertFunction(tsanSym, ft);
+            llvm::Value* addr = llvals[fctx.arg_of(wv, 0)];
+            addr = addr ? ul.coerceValue(builder, addr, ptrTy, false) : llvm::ConstantPointerNull::get(ptrTy);
+            builder.CreateCall(fn, {addr});
+        }
+        return true;
+    }
     if (wv.aux_sym == "__llgo2_atomic_cas_ptr" && n_call_args_pre == 3) {
         llvm::Value* addr = llvals[fctx.arg_of(wv, 0)];
         llvm::Value* oldV = ul.coerceValue(builder, llvals[fctx.arg_of(wv, 1)], ptrTy, false);
         llvm::Value* newV = ul.coerceValue(builder, llvals[fctx.arg_of(wv, 2)], ptrTy, false);
+        if (isRuntimeTSan) {
+            auto* ft = llvm::FunctionType::get(llvm::Type::getInt1Ty(sess->ctx), {ptrTy, ptrTy, ptrTy}, false);
+            llvals[vid] = builder.CreateCall(mod.getOrInsertFunction("__llgo2_atomic_cas_ptr", ft), {addr, oldV, newV});
+            return true;
+        }
         auto* cx = builder.CreateAtomicCmpXchg(
             addr, oldV, newV, llvm::MaybeAlign(ul.ptr_size),
             llvm::AtomicOrdering::SequentiallyConsistent,
@@ -1319,6 +1338,11 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
     if (wv.aux_sym == "__llgo2_atomic_store_ptr" && n_call_args_pre == 2) {
         llvm::Value* addr = llvals[fctx.arg_of(wv, 0)];
         llvm::Value* valV = ul.coerceValue(builder, llvals[fctx.arg_of(wv, 1)], ptrTy, false);
+        if (isRuntimeTSan) {
+            auto* ft = llvm::FunctionType::get(llvm::Type::getVoidTy(sess->ctx), {ptrTy, ptrTy}, false);
+            builder.CreateCall(mod.getOrInsertFunction("__llgo2_atomic_store_ptr", ft), {addr, valV});
+            return true;
+        }
         auto* st = builder.CreateStore(valV, addr);
         st->setAlignment(llvm::Align(ul.ptr_size));
         st->setAtomic(llvm::AtomicOrdering::SequentiallyConsistent);
@@ -1327,6 +1351,11 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
     if (wv.aux_sym == "__llgo2_atomic_swap_ptr" && n_call_args_pre == 2) {
         llvm::Value* addr = llvals[fctx.arg_of(wv, 0)];
         llvm::Value* newV = ul.coerceValue(builder, llvals[fctx.arg_of(wv, 1)], ptrTy, false);
+        if (isRuntimeTSan) {
+            auto* ft = llvm::FunctionType::get(ptrTy, {ptrTy, ptrTy}, false);
+            llvals[vid] = builder.CreateCall(mod.getOrInsertFunction("__llgo2_atomic_swap_ptr", ft), {addr, newV});
+            return true;
+        }
         auto* rmw = builder.CreateAtomicRMW(
             llvm::AtomicRMWInst::Xchg, addr, newV, llvm::MaybeAlign(ul.ptr_size),
             llvm::AtomicOrdering::SequentiallyConsistent);
@@ -1337,6 +1366,12 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
         auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
         llvm::Value* addr = llvals[fctx.arg_of(wv, 0)];
         llvm::Value* delta = ul.coerceValue(builder, llvals[fctx.arg_of(wv, 1)], i64Ty, false);
+        if (isRuntimeTSan) {
+            auto* ft = llvm::FunctionType::get(i64Ty, {ptrTy, i64Ty}, false);
+            auto* res = builder.CreateCall(mod.getOrInsertFunction("__llgo2_atomic_add64", ft), {addr, delta});
+            llvals[vid] = ul.coerceValue(builder, res, lty, false);
+            return true;
+        }
         auto* old = builder.CreateAtomicRMW(
             llvm::AtomicRMWInst::Add, addr, delta, llvm::MaybeAlign(8),
             llvm::AtomicOrdering::SequentiallyConsistent);
@@ -1346,6 +1381,12 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
     if (wv.aux_sym == "__llgo2_atomic_load64" && n_call_args_pre == 1) {
         auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
         llvm::Value* addr = llvals[fctx.arg_of(wv, 0)];
+        if (isRuntimeTSan) {
+            auto* ft = llvm::FunctionType::get(i64Ty, {ptrTy}, false);
+            auto* res = builder.CreateCall(mod.getOrInsertFunction("__llgo2_atomic_load64", ft), {addr});
+            llvals[vid] = ul.coerceValue(builder, res, lty, false);
+            return true;
+        }
         auto* ld = builder.CreateLoad(i64Ty, addr);
         ld->setAlignment(llvm::Align(8));
         ld->setAtomic(llvm::AtomicOrdering::SequentiallyConsistent);
@@ -1355,6 +1396,11 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
     if (wv.aux_sym == "__llgo2_mutex_trylock" && n_call_args_pre == 1) {
         auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
         llvm::Value* addr = llvals[fctx.arg_of(wv, 0)];
+        if (isRuntimeTSan) {
+            auto* ft = llvm::FunctionType::get(llvm::Type::getInt1Ty(sess->ctx), {ptrTy}, false);
+            llvals[vid] = builder.CreateCall(mod.getOrInsertFunction("__llgo2_mutex_trylock", ft), {addr});
+            return true;
+        }
         auto* cx = builder.CreateAtomicCmpXchg(
             addr, llvm::ConstantInt::get(i64Ty, 0), llvm::ConstantInt::get(i64Ty, 1),
             llvm::MaybeAlign(8), llvm::AtomicOrdering::SequentiallyConsistent,
@@ -1365,6 +1411,11 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
     if (wv.aux_sym == "__llgo2_mutex_unlock" && n_call_args_pre == 1) {
         auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
         llvm::Value* addr = llvals[fctx.arg_of(wv, 0)];
+        if (isRuntimeTSan) {
+            auto* ft = llvm::FunctionType::get(llvm::Type::getVoidTy(sess->ctx), {ptrTy}, false);
+            builder.CreateCall(mod.getOrInsertFunction("__llgo2_mutex_unlock", ft), {addr});
+            return true;
+        }
         auto* st = builder.CreateStore(llvm::ConstantInt::get(i64Ty, 0), addr);
         st->setAlignment(llvm::Align(8));
         st->setAtomic(llvm::AtomicOrdering::SequentiallyConsistent);
@@ -1374,6 +1425,11 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
         auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
         llvm::Value* addr = llvals[fctx.arg_of(wv, 0)];
         llvm::Value* delta = ul.coerceValue(builder, llvals[fctx.arg_of(wv, 1)], i64Ty, false);
+        if (isRuntimeTSan) {
+            auto* ft = llvm::FunctionType::get(llvm::Type::getVoidTy(sess->ctx), {ptrTy, i64Ty}, false);
+            builder.CreateCall(mod.getOrInsertFunction("__llgo2_wg_add", ft), {addr, delta});
+            return true;
+        }
         builder.CreateAtomicRMW(
             llvm::AtomicRMWInst::Add, addr, delta, llvm::MaybeAlign(8),
             llvm::AtomicOrdering::SequentiallyConsistent);
@@ -1382,6 +1438,11 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
     if (wv.aux_sym == "__llgo2_wg_is_zero" && n_call_args_pre == 1) {
         auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
         llvm::Value* addr = llvals[fctx.arg_of(wv, 0)];
+        if (isRuntimeTSan) {
+            auto* ft = llvm::FunctionType::get(llvm::Type::getInt1Ty(sess->ctx), {ptrTy}, false);
+            llvals[vid] = builder.CreateCall(mod.getOrInsertFunction("__llgo2_wg_is_zero", ft), {addr});
+            return true;
+        }
         auto* ld = builder.CreateLoad(i64Ty, addr);
         ld->setAlignment(llvm::Align(8));
         ld->setAtomic(llvm::AtomicOrdering::SequentiallyConsistent);

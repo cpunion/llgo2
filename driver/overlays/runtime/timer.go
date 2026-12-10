@@ -70,9 +70,11 @@ func (sh *timerShard) lock() {
 	for !rtAtomicCAS64(&sh.mu, 0, 1) {
 		rtProcyield(20)
 	}
+	rtTSanAcquire(unsafe.Pointer(sh))
 }
 
 func (sh *timerShard) unlock() {
+	rtTSanRelease(unsafe.Pointer(sh))
 	rtAtomicStoreRel64(&sh.mu, 0)
 }
 
@@ -276,6 +278,7 @@ func runTimerManager() {
 					break
 				}
 				if top.period > 0 {
+					rtTSanAcquire(unsafe.Pointer(top))
 					f := top.f
 					arg := top.arg
 					delta := now - top.when
@@ -291,6 +294,7 @@ func runTimerManager() {
 				} else {
 					sh.popRootLocked()
 					if rtAtomicCAS64(&top.state, timerActive, timerInactive) {
+						rtTSanAcquire(unsafe.Pointer(top))
 						if top.sleepCoro != nil {
 							toFire = append(toFire, fireItem{sleepCoro: top.sleepCoro})
 						} else if top.pollCtx != nil {
@@ -375,6 +379,7 @@ func armSleepTimer(ns int64, coro unsafe.Pointer) {
 		sleepCoro: coro,
 	}
 	sh := &timerBuckets[si]
+	rtTSanRelease(unsafe.Pointer(rt))
 	sh.lock()
 	sh.pushLocked(rt)
 	sh.unlock()
@@ -398,6 +403,7 @@ func armNetpollDeadlineTimer(ctx unsafe.Pointer, d int64, mode int32) {
 		pollMode:  mode,
 	}
 	sh := &timerBuckets[si]
+	rtTSanRelease(unsafe.Pointer(rt))
 	sh.lock()
 	sh.pushLocked(rt)
 	sh.unlock()
@@ -419,6 +425,7 @@ func timeNewTimer(when, period int64, f func(any, uintptr, int64), arg any, cp u
 	}
 	if b != nil {
 		if when > 0 {
+			rtTSanRelease(unsafe.Pointer(rt))
 			synctestAddTimer(rt)
 		}
 		return unsafe.Pointer(rt)
@@ -427,6 +434,7 @@ func timeNewTimer(when, period int64, f func(any, uintptr, int64), arg any, cp u
 		ensureTimerManager()
 		si := currentTimerShard()
 		rt.shard = si
+		rtTSanRelease(unsafe.Pointer(rt))
 		rtAtomicStore64(&rt.state, timerActive)
 		sh := &timerBuckets[si]
 		sh.lock()
@@ -478,6 +486,7 @@ func timeResetTimer(p unsafe.Pointer, when, period int64) bool {
 	wasDeleted := st == timerDeleted
 	rt.period = period
 	if when > 0 {
+		rtTSanRelease(unsafe.Pointer(rt))
 		if rt.heapIdx >= 0 {
 			oldWhen := rt.when
 			rt.when = when

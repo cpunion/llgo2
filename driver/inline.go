@@ -1213,11 +1213,20 @@ func solveWholeProgramNoNormalSafepoint(cands []escCandidate, out map[string]boo
 	isKnownLeafSym := func(sym string) bool {
 		if strings.HasPrefix(sym, "internal/runtime/atomic.") ||
 			strings.HasPrefix(sym, "internal/bytealg.") ||
+			strings.HasPrefix(sym, "math/bits.") ||
 			strings.HasPrefix(sym, "__llgo2_println_") {
 			return true
 		}
 		switch sym {
-		case "runtime.memequal", "runtime.memequal0", "runtime.memequal8",
+		case "math.Float32bits", "math.Float32frombits",
+			"math.Float64bits", "math.Float64frombits",
+			"math.IsNaN", "math.IsInf", "math.Signbit", "math.Copysign",
+			"math.Abs", "math.Sqrt", "math.Floor", "math.Ceil",
+			"math.Trunc", "math.Round", "math.RoundToEven",
+			"math.Min", "math.Max", "math.NaN", "math.Inf",
+			"math.Ldexp", "math.Frexp", "math.Modf", "math.Logb", "math.Ilogb",
+			"math.Dim", "math.FMA", "math.Nextafter", "math.Nextafter32",
+			"runtime.memequal", "runtime.memequal0", "runtime.memequal8",
 			"runtime.memequal16", "runtime.memequal32", "runtime.memequal64",
 			"runtime.memequal128", "runtime.strequal", "runtime.memhash",
 			"runtime.memhash32", "runtime.memhash64", "runtime.strhash",
@@ -1277,10 +1286,25 @@ func solveWholeProgramNoNormalSafepoint(cands []escCandidate, out map[string]boo
 				hir.ExprTuple, hir.ExprExtract, hir.ExprStrNextRune,
 				hir.ExprCopy, hir.ExprUnsafeAdd, hir.ExprUnsafeSlice,
 				hir.ExprUnsafeSliceData, hir.ExprUnsafeString,
-				hir.ExprUnsafeStringData, hir.ExprPanic, hir.ExprRecover,
+				hir.ExprUnsafeStringData, hir.ExprRecover,
 				hir.ExprMin, hir.ExprMax, hir.ExprComplex, hir.ExprReal,
 				hir.ExprImag, hir.ExprPrintln:
 				// Safe; recurse into sub-expressions.
+			case hir.ExprPanic:
+				// Panic diverges (never returns normally); unwrap interface boxing of the
+				// panic payload while still checking any sub-expressions evaluated before panic.
+				for j := range e.Args {
+					arg := &e.Args[j]
+					if arg.Kind == hir.ExprMakeIface && len(arg.Args) == 1 {
+						checkExpr(&arg.Args[0])
+					} else {
+						checkExpr(arg)
+					}
+					if nd.maySP {
+						return
+					}
+				}
+				return
 			case hir.ExprBinary:
 				if e.Op == hir.BinAdd && typeKind(c.pkg, e.Type) == hir.TypeString {
 					nd.maySP = true
@@ -1323,6 +1347,14 @@ func solveWholeProgramNoNormalSafepoint(cands []escCandidate, out map[string]boo
 					nd.maySP = true
 					return
 				}
+			case hir.ExprComposite:
+				// Stack/register struct and array value composites do not allocate on the heap
+				// (&T{...} is already rejected by ExprAddr above).
+				ck := typeKind(c.pkg, e.Type)
+				if ck != hir.TypeStruct && ck != hir.TypeArray {
+					nd.maySP = true
+					return
+				}
 			case hir.ExprCall:
 				if int(e.FuncRef) < len(c.pkg.Funcs) {
 					csym := c.pkg.Str(c.pkg.Funcs[e.FuncRef].Sym)
@@ -1361,6 +1393,7 @@ func solveWholeProgramNoNormalSafepoint(cands []escCandidate, out map[string]boo
 				}
 			}
 		}
+		var seenLabels map[hir.StrID]bool
 		checkStmts = func(stmts []hir.Stmt) {
 			for j := range stmts {
 				if nd.maySP {
@@ -1384,9 +1417,20 @@ func solveWholeProgramNoNormalSafepoint(cands []escCandidate, out map[string]boo
 					checkStmts(st.Body)
 					checkStmts(st.ElseBody)
 				case hir.StmtLabel:
+					if seenLabels == nil {
+						seenLabels = make(map[hir.StrID]bool, 4)
+					}
+					seenLabels[st.Label] = true
 					checkStmts(st.Body)
+				case hir.StmtGoto:
+					// Forward-only gotos (e.g. switch lowering to sw.end/sw.case) form a DAG;
+					// any jump to an already-seen label may form a goto-loop and needs a safepoint.
+					if seenLabels[st.Label] {
+						nd.maySP = true
+						return
+					}
 				default:
-					// StmtFor, StmtDefer, StmtGo, StmtChanSend, StmtYield, StmtGoto, StmtReallocLocal
+					// StmtFor, StmtDefer, StmtGo, StmtChanSend, StmtYield, StmtReallocLocal
 					nd.maySP = true
 					return
 				}
@@ -1413,11 +1457,70 @@ func solveWholeProgramNoNormalSafepoint(cands []escCandidate, out map[string]boo
 			}
 		}
 	}
+	// Reject recursive cycles (direct or mutual) so every NoNormalSafepoint function
+	// is guaranteed to execute a finite, loop-free, allocation-free DAG of operations.
+	// color: 0 = unvisited, 1 = visiting (on stack), 2 = acyclic clean, 3 = reaches cycle.
+	color := make([]uint8, len(nodes))
+	var checkAcyclic func(i int) bool
+	checkAcyclic = func(i int) bool {
+		if nodes[i].maySP {
+			color[i] = 3
+			return false
+		}
+		switch color[i] {
+		case 2:
+			return true
+		case 1, 3:
+			return false
+		}
+		color[i] = 1
+		for _, callee := range nodes[i].directCalls {
+			ci, ok := bySym[callee]
+			if !ok || !checkAcyclic(ci) {
+				color[i] = 3
+				nodes[i].maySP = true
+				return false
+			}
+		}
+		color[i] = 2
+		return true
+	}
 	for i := range nodes {
-		if !nodes[i].maySP {
+		if !nodes[i].maySP && checkAcyclic(i) {
 			out[nodes[i].sym] = true
 		}
 	}
+}
+
+func computePackageNoNormalSafepoint(reader *hir.Reader, keepFuncs map[hir.FuncID]bool) map[string]bool {
+	if reader == nil || reader.Pkg == nil {
+		return nil
+	}
+	var cands []escCandidate
+	for i := range reader.Pkg.Funcs {
+		fs := &reader.Pkg.Funcs[i]
+		if keepFuncs != nil && !keepFuncs[fs.ID] {
+			continue
+		}
+		if (fs.Flags&hir.FlagHasBody) == 0 || fs.BuiltinOp != directive.BuiltinNone {
+			continue
+		}
+		sym := reader.Pkg.Str(fs.Sym)
+		if sym == "" {
+			continue
+		}
+		body, err := reader.DecodeBody(fs.ID)
+		if err != nil || body == nil {
+			continue
+		}
+		cands = append(cands, escCandidate{sym: sym, pkg: reader.Pkg, fs: fs, body: body})
+	}
+	if len(cands) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(cands))
+	solveWholeProgramNoNormalSafepoint(cands, out)
+	return out
 }
 
 func (idx *crossPkgInlineIndex) NoEscapeMask(sym string) uint64 {

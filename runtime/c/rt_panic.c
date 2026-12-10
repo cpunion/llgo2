@@ -772,7 +772,8 @@ _Unwind_Reason_Code __llgo2_eh_personality(
     return _URC_CONTINUE_UNWIND;
 }
 
-void __llgo2_eh_enter_lpad(void* raw_slot, void* raw_ue, void* defer_fp) {
+void __llgo2_eh_enter_lpad(void* raw_slot, void* raw_ue, void* defer_fp, int32_t selector) {
+    (void)selector;
     llgo2_eh_catch_slot* s = (llgo2_eh_catch_slot*)raw_slot;
     llgo2_eh_exception* ex = (llgo2_eh_exception*)raw_ue;
     if (!s) return;
@@ -840,15 +841,23 @@ void __llgo2_eh_defer_push(void* raw_list, void* fv) {
     } else if (dl->len >= dl->cap) {
         int64_t new_cap = dl->cap * 2;
         int64_t byte_sz = new_cap * (int64_t)sizeof(llgo2_defer_entry);
+        LLGO2_GC_ROOT1(fv);
         llgo2_defer_entry* nd = (llgo2_defer_entry*)__llgo2_alloc_gc(byte_sz, byte_sz, ~0ULL);
+        LLGO2_GC_UNROOT1();
         if (!nd) {
             fprintf(stderr, "fatal error: out of memory growing defer list\n");
             abort();
         }
-        memcpy(nd, dl->defers, (size_t)dl->len * sizeof(llgo2_defer_entry));
+        int64_t copy_sz = dl->len * (int64_t)sizeof(llgo2_defer_entry);
+        if (copy_sz > 0) {
+            memcpy(nd, dl->defers, (size_t)copy_sz);
+            llgo2_wb_range(nd, copy_sz);
+        }
+        llgo2_wb_ptr((void**)&dl->defers, nd);
         dl->defers = nd;
         dl->cap = new_cap;
     }
+    llgo2_wb_ptr((void**)&dl->defers[dl->len].fv, fv);
     dl->defers[dl->len++].fv = fv;
 }
 
@@ -856,13 +865,18 @@ void* __llgo2_eh_defer_pop(void* raw_list) {
     llgo2_dyn_defer_list* dl = (llgo2_dyn_defer_list*)raw_list;
     if (!dl || dl->len <= 0) {
         if (dl && dl->defers && dl->defers != dl->inline_defers) {
+            llgo2_wb_ptr((void**)&dl->defers, NULL);
             dl->defers = NULL;
             dl->cap = 0;
         }
         return NULL;
     }
-    void* fv = dl->defers[--dl->len].fv;
+    int64_t idx = --dl->len;
+    void* fv = dl->defers[idx].fv;
+    llgo2_wb_ptr((void**)&dl->defers[idx].fv, NULL);
+    dl->defers[idx].fv = NULL;
     if (dl->len == 0 && dl->defers != dl->inline_defers) {
+        llgo2_wb_ptr((void**)&dl->defers, NULL);
         dl->defers = NULL;
         dl->cap = 0;
     }
@@ -885,15 +899,18 @@ void* __llgo2_eh_dyn_defer_save(void* raw_list) {
         int64_t byte_sz = len * (int64_t)sizeof(llgo2_defer_entry);
         arr = (llgo2_defer_entry*)__llgo2_alloc_gc(byte_sz, byte_sz, ~0ULL);
         memcpy(arr, dl->inline_defers, (size_t)byte_sz);
+        llgo2_wb_range(arr, byte_sz);
         cap = len;
     }
     LLGO2_GC_ROOT1(arr);
     llgo2_saved_dyn_defers* sv = (llgo2_saved_dyn_defers*)__llgo2_alloc_gc(
         (int64_t)sizeof(llgo2_saved_dyn_defers), (int64_t)sizeof(void*), 1ULL);
+    llgo2_wb_ptr((void**)&sv->defers, arr);
     sv->defers = arr;
     sv->len = len;
     sv->cap = cap;
     LLGO2_GC_UNROOT1();
+    llgo2_wb_ptr((void**)&dl->defers, NULL);
     dl->defers = NULL;
     dl->len = 0;
     dl->cap = 0;
@@ -904,6 +921,7 @@ void __llgo2_eh_dyn_defer_restore(void* raw_list, void* saved) {
     llgo2_dyn_defer_list* dl = (llgo2_dyn_defer_list*)raw_list;
     llgo2_saved_dyn_defers* sv = (llgo2_saved_dyn_defers*)saved;
     if (!dl || !sv || sv->len <= 0 || !sv->defers) return;
+    llgo2_wb_ptr((void**)&dl->defers, sv->defers);
     dl->defers = sv->defers;
     dl->len = sv->len;
     dl->cap = sv->cap;
