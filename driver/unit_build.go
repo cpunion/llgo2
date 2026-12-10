@@ -315,6 +315,17 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			if err != nil {
 				return nil, err
 			}
+			// LLGo2 compiles Go 1.27 Midway portable `simd.*s` types at the 128-bit
+			// baseline (layout.SIMDVectorSpec). Clamp amd64 archMaxVectorSize's
+			// reported hardware width to 128 so simd.VectorBitSize() agrees with
+			// (simd.*s{}).Len() and ToArch() while still honoring AVX/GODEBUG checks.
+			if sym == "simd.archMaxVectorSize" && spec != nil && spec.GOARCH == "amd64" {
+				for vi := range mfn.Values {
+					if mfn.Values[vi].Op == mir.OpConstInt && (mfn.Values[vi].AuxInt == 256 || mfn.Values[vi].AuxInt == 512) {
+						mfn.Values[vi].AuxInt = 128
+					}
+				}
+			}
 			mfn.Name = sym
 			mfn.NoInline = (fs.Flags & hir.FlagNoInline) != 0
 			if err := mir.Verify(mfn); err != nil {

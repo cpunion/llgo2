@@ -2,6 +2,7 @@ package llvm_test
 
 import (
 	"context"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -530,5 +531,156 @@ func main() {
 		if strings.Contains(fnDis, "panic_bounds") {
 			t.Errorf("expected ZERO panic_bounds checks in BCE-eliminated dotSIMDSafe:\n%s", fnDis)
 		}
+	}
+}
+
+// TestM22AMD64WideOpsAndEmulatedToArch guards against three SIMD regressions:
+//  1. 256/512-bit CarrylessMultiplyEven/Odd invalid bitcast to <2 x i64> on amd64.
+//  2. Dynamic ConcatShiftBytesRight unaligned movaps load & x86 PALIGNR zero-fill semantics.
+//  3. GetLo/GetHi/SetLo/SetHi/ConcatAddPairsGrouped lowering and GODEBUG=simd=0 ToArch() boxing.
+func TestM22AMD64WideOpsAndEmulatedToArch(t *testing.T) {
+	// 1. Cross-compile linux/amd64 wide SIMD ops with EmitIR (enables full LLVM verifyModule).
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "go.mod"), "module amd64wide\ngo 1.27\n")
+	writeFile(t, filepath.Join(dir, "main.go"), `package main
+
+import "simd/archsimd"
+
+//go:noinline
+func clmul256(a, b archsimd.Uint64x4) archsimd.Uint64x4 {
+	return a.CarrylessMultiplyEven(b)
+}
+
+//go:noinline
+func clmul512(a, b archsimd.Uint64x8) archsimd.Uint64x8 {
+	return a.CarrylessMultiplyOdd(b)
+}
+
+//go:noinline
+func concatDyn(hi, lo archsimd.Uint8x16, sh uint64) archsimd.Uint8x16 {
+	return hi.ConcatShiftBytesRight(lo, sh)
+}
+
+//go:noinline
+func pairAndHalves(a archsimd.Float32x8) archsimd.Float32x8 {
+	b := a.ConcatAddPairsGrouped(a)
+	lo := b.GetLo()
+	hi := b.GetHi()
+	return b.SetLo(hi).SetHi(lo)
+}
+
+func main() {
+	var u4 archsimd.Uint64x4
+	var u8 archsimd.Uint64x8
+	var b16 archsimd.Uint8x16
+	var f8 archsimd.Float32x8
+	_ = clmul256(u4, u4)
+	_ = clmul512(u8, u8)
+	_ = concatDyn(b16, b16, 15)
+	_ = pairAndHalves(f8)
+}
+`)
+	amdSpec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve(linux/amd64): %v", err)
+	}
+	amdSpec.BuildTags = append(amdSpec.BuildTags, "goexperiment.simd")
+	amdBe, err := llvm.New(amdSpec, backend.OptO2, false)
+	if err != nil {
+		t.Fatalf("llvm.New(amd64): %v", err)
+	}
+	defer amdBe.Close()
+	capBe := &irCaptureBackend{Backend: amdBe, targetPkg: "amd64wide"}
+	if _, err := driver.BuildModule(driver.BuildModuleRequest{
+		ModuleDir:   dir,
+		EntryPkg:    ".",
+		OutputPath:  filepath.Join(dir, "amd64wide"),
+		CompileOnly: true,
+		CacheDir:    sharedTestCacheDir(t),
+		Target:      amdSpec,
+		Backend:     capBe,
+		GOROOT:      runtime.GOROOT(),
+		RuntimeC:    runtimeCPath(t),
+		Opts:        backend.Options{OptLevel: backend.OptO2, EmitIR: true},
+	}); err != nil {
+		t.Fatalf("BuildModule(linux/amd64 wide SIMD) failed: %v", err)
+	}
+	ir := capBe.captured["amd64wide"]
+	if ir == "" {
+		t.Fatal("did not capture linux/amd64 LLVM IR for amd64wide")
+	}
+	if !strings.Contains(ir, "align 1") {
+		t.Errorf("expected unaligned (align 1) load in concatDyn x86 dynamic shift;\nIR:\n%s", ir)
+	}
+	if strings.Contains(ir, "__llgo2_panic_simd_imm") {
+		t.Errorf("x86 ConcatShiftBytesRight must not call __llgo2_panic_simd_imm;\nIR:\n%s", ir)
+	}
+
+	// 2. Host live execution: GODEBUG=simd=0 preserves portable simd.Uint32s in ToArch().
+	if runtime.GOARCH != "arm64" && runtime.GOARCH != "amd64" {
+		return
+	}
+	emDir := t.TempDir()
+	writeFile(t, filepath.Join(emDir, "go.mod"), "module simdtoarch\ngo 1.27\n")
+	writeFile(t, filepath.Join(emDir, "main.go"), `package main
+
+import (
+	"simd"
+	"simd/archsimd"
+)
+
+func main() {
+	x := simd.BroadcastUint32s(42)
+	arch := x.ToArch()
+	if simd.Emulated() {
+		if _, ok := arch.(simd.Uint32s); !ok {
+			panic("emulated ToArch lost portable type")
+		}
+		println("EMUL_OK")
+		return
+	}
+	if simd.VectorBitSize() != 128 {
+		panic("unexpected vector bit size")
+	}
+	if _, ok := arch.(archsimd.Uint32x4); !ok {
+		panic("hardware ToArch lost archsimd.Uint32x4")
+	}
+	println("HW_OK")
+}
+`)
+	hostSpec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
+	if err != nil {
+		t.Fatalf("target.Resolve(host): %v", err)
+	}
+	hostSpec.BuildTags = append(hostSpec.BuildTags, "goexperiment.simd")
+	hostBe, err := llvm.New(hostSpec, backend.OptO2, false)
+	if err != nil {
+		t.Fatalf("llvm.New(host): %v", err)
+	}
+	defer hostBe.Close()
+	bin := filepath.Join(emDir, "simdtoarch")
+	if _, err := driver.BuildModule(driver.BuildModuleRequest{
+		ModuleDir:  emDir,
+		EntryPkg:   ".",
+		OutputPath: bin,
+		CacheDir:   sharedTestCacheDir(t),
+		Target:     hostSpec,
+		Backend:    hostBe,
+		GOROOT:     runtime.GOROOT(),
+		RuntimeC:   runtimeCPath(t),
+		Opts:       backend.Options{OptLevel: backend.OptO2},
+	}); err != nil {
+		t.Fatalf("BuildModule(simdtoarch): %v", err)
+	}
+
+	outHW, err := exec.Command(bin).CombinedOutput()
+	if err != nil || !strings.Contains(string(outHW), "HW_OK") {
+		t.Fatalf("hardware ToArch run failed: err=%v out=%s", err, outHW)
+	}
+	cmdEmul := exec.Command(bin)
+	cmdEmul.Env = append(os.Environ(), "GODEBUG=simd=0")
+	outEmul, err := cmdEmul.CombinedOutput()
+	if err != nil || !strings.Contains(string(outEmul), "EMUL_OK") {
+		t.Fatalf("emulated (GODEBUG=simd=0) ToArch run failed: err=%v out=%s", err, outEmul)
 	}
 }

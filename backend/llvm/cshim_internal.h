@@ -244,6 +244,10 @@ enum SimdOp : uint16_t {
     SIMDShiftSaturated = 73,
     SIMDMulWidenHi = 74,
     SIMDAESEnc = 75,
+    SIMDGetLo = 76,
+    SIMDGetHi = 77,
+    SIMDSetLo = 78,
+    SIMDSetHi = 79,
 };
 
 enum MirFlags : uint32_t {
@@ -631,6 +635,7 @@ llvm::Constant* emit_or_get_rtype(llgo2_session* sess,
                                   uint32_t tid);
 
 llvm::Value* emit_simd_op(
+    llgo2_session* sess,
     llvm::Module& mod,
     llvm::IRBuilder<>& builder,
     UnitLowering& ul,

@@ -2614,6 +2614,13 @@ __attribute__((weak)) int32_t __llgo2_sysctl_bytes(const void* name, int64_t nle
     (void)name; (void)nlen; (void)out; (void)olen;
     return -1;
 }
+__attribute__((weak)) uint64_t __llgo2_linux_hwcap(void) {
+    return 0;
+}
+__attribute__((weak)) void __llgo2_godebug_env(const char** out_ptr, int64_t* out_len) {
+    if (out_ptr) *out_ptr = NULL;
+    if (out_len) *out_len = 0;
+}
 
 typedef struct {
     llgo2_word_t size;

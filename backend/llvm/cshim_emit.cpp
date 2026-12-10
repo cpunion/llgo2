@@ -2536,7 +2536,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                         std::string simdErr;
                         llvm::BasicBlock* exitBB = exitBBs[bi];
                         llvm::Value* res = llgo2::emit_simd_op(
-                            mod, builder, ul, llfn, exitBB, sop, imm, wv.flags, wv.aux_sym,
+                            sess, mod, builder, ul, llfn, exitBB, sop, imm, wv.flags, wv.aux_sym,
                             sArgs, sArgTids, lty, wv.type, &simdErr);
                         exitBBs[bi] = exitBB;
                         if (!simdErr.empty()) {

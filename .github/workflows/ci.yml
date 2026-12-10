@@ -456,9 +456,18 @@ jobs:
               --include-prefix test/wasm/interface-domain \
               --include-prefix test/wasm/reflect-method-alias \
               --include-prefix test/wasm/reflect-method-value
-            "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$TEST_JOBS" --timeout "$PKG_TIMEOUT" \
-              --goexperiment simd --tags goexperiment.simd \
-              --include-prefix test/simd --include-prefix test/std/simd
+            if [[ "${{ matrix.goarch }}" == "arm64" ]]; then
+              "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$TEST_JOBS" --timeout "$PKG_TIMEOUT" \
+                --goexperiment simd --tags goexperiment.simd \
+                --include-prefix test/simd --include-prefix test/std/simd
+            else
+              # On amd64, run full Midway portable & Go stdlib SIMD suites;
+              # test/simd/*_amd64_test.go exercises ~48 x86-only AVX2/AVX-512/GFNI/SHA1
+              # archsimd intrinsics tracked separately from baseline SIMD128/FMV.
+              "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$TEST_JOBS" --timeout "$PKG_TIMEOUT" \
+                --goexperiment simd --tags goexperiment.simd \
+                --include-prefix test/simd/portable --include-prefix test/std/simd
+            fi
           fi
 
       - name: Run ported llgo _cmptest and _demo suites

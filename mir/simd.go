@@ -99,6 +99,10 @@ const (
 	SIMDShiftSaturated        SIMDOp = 73 // VSQSHL/VUQSHL: saturating variable shift
 	SIMDMulWidenHi            SIMDOp = 74 // widening multiply of high half
 	SIMDAESEnc                SIMDOp = 75 // AES single encrypt round (AESENC)
+	SIMDGetLo                 SIMDOp = 76 // lower half of 256/512-bit vector
+	SIMDGetHi                 SIMDOp = 77 // upper half of 256/512-bit vector
+	SIMDSetLo                 SIMDOp = 78 // replace lower half of 256/512-bit vector
+	SIMDSetHi                 SIMDOp = 79 // replace upper half of 256/512-bit vector
 )
 
 // MidwayArchStringSym maps Go 1.27 simd Midway bodyless String() methods onto
@@ -232,6 +236,16 @@ func MatchSIMDCall(sym string, pkg *hir.Package, retTid hir.TypeID) (SIMDOp, int
 		return SIMDMulAdd, 0, true
 	case "ConcatAddPairs", "AddPairs":
 		return SIMDAddPairs, 0, true
+	case "ConcatAddPairsGrouped":
+		return SIMDAddPairs, 1, true
+	case "GetLo":
+		return SIMDGetLo, 0, true
+	case "GetHi":
+		return SIMDGetHi, 0, true
+	case "SetLo":
+		return SIMDSetLo, 0, true
+	case "SetHi":
+		return SIMDSetHi, 0, true
 	case "MulWidenLo":
 		return SIMDMulWidenLo, 0, true
 	case "MulWidenHi":
