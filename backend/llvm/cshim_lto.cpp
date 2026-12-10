@@ -367,6 +367,7 @@ int llgo2_run_thinlto(const char* triple,
     bool optSize = (opt_level == 4 || opt_level == 5);
     conf.PreCodeGenModuleHook = [aggTlab, optSize](unsigned, const llvm::Module& CM) -> bool {
         auto& M = const_cast<llvm::Module&>(CM);
+        llgo2::run_lower_nosuspend_guards(M, /*inlineRemaining=*/true);
         llgo2::run_post_inline_heap_to_stack(M);
         if (!optSize) {
             llgo2::run_inline_tlab_alloc(M, aggTlab);

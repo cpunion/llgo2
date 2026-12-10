@@ -18,10 +18,10 @@ import (
 )
 
 const (
-	maxCrossPkgInlineCost    = 180
+	maxCrossPkgInlineCost    = 240
 	maxCrossPkgInlineCostO2  = 120
 	maxCrossPkgInlinesUnit   = 544
-	maxCrossPkgInlinesUnitO3 = 768
+	maxCrossPkgInlinesUnitO3 = 1280
 	maxCrossPkgInlineDepth   = 3
 	maxCrossPkgInlineDepthO3 = 4
 )
@@ -154,7 +154,7 @@ func buildCrossPkgInlineIndex(
 			noInlineFlags := hir.FlagNoInline | hir.FlagUintptrEscapes
 			isPlainInline := (fs.Flags&noInlineFlags) == 0 && !hirDirectSuspend && fs.InlineCost <= maxCrossPkgInlineCost
 			isCoroBridgeCand := (fs.Flags&noInlineFlags) == 0 && hirDirectSuspend &&
-				fs.InlineCost <= 24 && !strings.Contains(sym, "[")
+				fs.InlineCost <= 48 && !strings.Contains(sym, "[")
 			if !isEnvClosure && fs.InlineCost > 0 &&
 				(isPlainInline || isCoroBridgeCand) &&
 				!strings.Contains(sym, "$") &&
@@ -3029,7 +3029,7 @@ func importCrossPkgInlines(
 			if coro.IsLeafSuspendSym(sym) || coro.IsNoSuspendLeafWrapper(sym) {
 				continue
 			}
-			if maySuspendExt != nil && (maySuspendExt.Funcs[sym] || maySuspendExt.NoSuspendWrappers[sym]) {
+			if maySuspendExt != nil && maySuspendExt.NoSuspendWrappers[sym] {
 				continue
 			}
 			candKey := sym
@@ -3045,10 +3045,22 @@ func importCrossPkgInlines(
 			if !ok || cand.pkgPath == dstPkgPath {
 				continue
 			}
-			if coroBridge && (cand.fs.InlineCost > 24 || strings.Contains(cand.sym, "[")) {
+			// Package runtime is never exported into other packages, and only imports
+			// pure leaf helpers from internal/abi (e.g. (*Type).Kind in runtime.typehash)
+			// to avoid linkname cycles with internal/runtime/*.
+			if dstPkgPath == "runtime" && cand.pkgPath != "internal/abi" {
 				continue
 			}
-			if !coroBridge && (cand.hirDirectSuspend || cand.fs.InlineCost > maxCost) {
+			// Allow both `$coro` bridges and plain sync-ABI fast-path wrappers (e.g.
+			// `sync.(*Mutex).Lock` -> `internal/sync.(*Mutex).Lock` inside Guard-1
+			// nosuspend callers) when small, non-generic, and whole-program verified.
+			isSyncFastPathCand := !coroBridge && ((maySuspendExt != nil && maySuspendExt.Funcs[sym]) || cand.hirDirectSuspend)
+			if coroBridge || isSyncFastPathCand {
+				if maySuspendExt == nil || !maySuspendExt.WholeProgram ||
+					cand.fs.InlineCost > 48 || strings.Contains(cand.sym, "[") {
+					continue
+				}
+			} else if cand.fs.InlineCost > maxCost {
 				continue
 			}
 			queued[sym] = true
@@ -3118,11 +3130,17 @@ func importCrossPkgInlines(
 		// Double-check MIR contains no coroutine/vtable/unsupported ops.
 		safeMIR := true
 		for i := range mfn.Values {
-			switch mfn.Values[i].Op {
+			v := &mfn.Values[i]
+			switch v.Op {
 			case mir.OpCoroSuspend, mir.OpGoSpawn, mir.OpDeferPush, mir.OpDeferRun,
 				mir.OpMakeInterface, mir.OpTypeAssert, mir.OpMakeClosure, mir.OpCallClosure,
-				mir.OpIfaceInvoke, mir.OpPanic, mir.OpRecover, mir.OpMapMake, mir.OpChanMake:
+				mir.OpIfaceInvoke, mir.OpPanic, mir.OpRecover, mir.OpMapMake, mir.OpChanMake,
+				mir.OpChanSend, mir.OpChanRecv, mir.OpChanSelect:
 				safeMIR = false
+			case mir.OpCall, mir.OpForeignCall:
+				if coro.IsLeafSuspendSym(v.AuxSym) {
+					safeMIR = false
+				}
 			}
 			if !safeMIR {
 				break
@@ -3252,7 +3270,7 @@ func importCrossPkgInlines(
 		unit.Funcs = append(unit.Funcs, mfn)
 		importedCount++
 
-		if item.depth < maxCrossPkgInlineDepth {
+		if item.depth < maxDepth {
 			enqueueFromFunc(mfn, item.depth+1)
 		}
 	}

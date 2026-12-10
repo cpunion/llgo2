@@ -25,12 +25,15 @@ func rtGCAfterForkChild()
 //go:linkname rtYield C.__llgo2_yield
 func rtYield()
 
+//llgo:nonblocking
 //go:linkname rtNumCPU C.__llgo2_num_cpu
 func rtNumCPU() int64
 
+//llgo:nonblocking
 //go:linkname rtAlloc C.__llgo2_alloc_gc
 func rtAlloc(size, ptrdata int64, bitmap uint64) unsafe.Pointer
 
+//llgo:nonblocking
 //go:linkname rtAllocGCTyped C.__llgo2_alloc_gc_typed
 func rtAllocGCTyped(elemT unsafe.Pointer, n int64) unsafe.Pointer
 
@@ -40,6 +43,7 @@ func rtMemmove(dst, src unsafe.Pointer, size int64, isVolatile bool)
 //go:linkname rtWBEnabled runtime.llgo2WBEnabled
 func rtWBEnabled() bool
 
+//llgo:nonblocking
 //go:linkname rtWBRange C.__llgo2_gc_wb_range
 func rtWBRange(base unsafe.Pointer, bytes int64)
 
@@ -83,12 +87,15 @@ func rtMemclr(ptr unsafe.Pointer, size int64) {
 //go:linkname rtAtomicLoadPtr internal/runtime/atomic.Loadp
 func rtAtomicLoadPtr(addr *unsafe.Pointer) unsafe.Pointer
 
+//llgo:nonblocking
 //go:linkname rtAtomicCASPtr C.__llgo2_atomic_cas_ptr
 func rtAtomicCASPtr(addr *unsafe.Pointer, old, new unsafe.Pointer) bool
 
+//llgo:nonblocking
 //go:linkname rtAtomicStorePtr C.__llgo2_atomic_store_ptr
 func rtAtomicStorePtr(addr *unsafe.Pointer, val unsafe.Pointer)
 
+//llgo:nonblocking
 //go:linkname rtAtomicSwapPtr C.__llgo2_atomic_swap_ptr
 func rtAtomicSwapPtr(addr *unsafe.Pointer, new unsafe.Pointer) unsafe.Pointer
 
@@ -162,15 +169,19 @@ func rtSemaAcquire(addr *uint32)
 //go:linkname rtSemaAcquireEx C.__llgo2_sema_acquire_ex
 func rtSemaAcquireEx(addr *uint32, lifo bool)
 
+//llgo:nonblocking
 //go:linkname rtProcPin C.__llgo2_proc_pin
 func rtProcPin() int
 
+//llgo:nonblocking
 //go:linkname rtProcUnpin C.__llgo2_proc_unpin
 func rtProcUnpin()
 
+//llgo:nonblocking
 //go:linkname rtSemaRelease C.__llgo2_sema_release
 func rtSemaRelease(addr *uint32)
 
+//llgo:nonblocking
 //go:linkname rtSemaReleaseEx C.__llgo2_sema_release_ex
 func rtSemaReleaseEx(addr *uint32, handoff bool)
 
@@ -211,9 +222,11 @@ func rtSchedEnsureBG()
 //go:linkname rtSetGomaxprocs C.__llgo2_set_gomaxprocs
 func rtSetGomaxprocs(n int64) int64
 
+//llgo:nonblocking
 //go:linkname rtNanotime C.__llgo2_nanotime
 func rtNanotime() int64
 
+//llgo:nonblocking
 //go:linkname rtTLSRandState C.__llgo2_tls_rand_state
 func rtTLSRandState() *uint64
 
@@ -224,6 +237,7 @@ func rtDarwinSyscallN(fn uintptr, args *uintptr, n int64, outR1, outR2 *uintptr)
 //go:linkname rtDarwinRawSyscallN C.__llgo2_darwin_rawsyscalln
 func rtDarwinRawSyscallN(fn uintptr, args *uintptr, n int64, outR1, outR2 *uintptr) uintptr
 
+//llgo:nonblocking
 //go:linkname rtRealtimeNow C.__llgo2_realtime_now
 func rtRealtimeNow(sec *int64, nsec *int32, mono *int64)
 
@@ -263,6 +277,7 @@ func rtUnsetenv(k *byte, klen int64)
 //go:linkname rtExit C.__llgo2_exit
 func rtExit(code int32)
 
+//llgo:nonblocking
 //go:linkname rtGetpagesize C.__llgo2_getpagesize
 func rtGetpagesize() int64
 
@@ -272,6 +287,7 @@ func rtExecutablePath(buf *byte, cap int64) int64
 //go:linkname rtFcntl C.__llgo2_fcntl
 func rtFcntl(fd, cmd, arg int32, outErr *int32) int32
 
+//llgo:nonblocking
 //go:linkname rtCStrLen C.__llgo2_cstr_len
 func rtCStrLen(p *byte) int64
 
@@ -292,9 +308,11 @@ func rtCoroNoSuspendEnter()
 //llgo:nonblocking
 func rtCoroNoSuspendExit()
 
+//llgo:nonblocking
 //go:linkname rtSchedDone C.__llgo2_sched_done
 func rtSchedDone() int32
 
+//llgo:nonblocking
 //go:linkname rtNumGoroutine C.__llgo2_num_goroutine
 func rtNumGoroutine() int64
 
@@ -326,15 +344,18 @@ func rtNetpollUnblock(ctx unsafe.Pointer)
 //go:linkname rtNetpollWait C.__llgo2_netpoll_wait
 func rtNetpollWait(ctx unsafe.Pointer, mode int32) int
 
+//llgo:nonblocking
 //go:linkname rtNotifyAdd C.__llgo2_notify_add
 func rtNotifyAdd(l unsafe.Pointer) uint32
 
 //go:linkname rtNotifyWait C.__llgo2_notify_wait
 func rtNotifyWait(l unsafe.Pointer, t uint32)
 
+//llgo:nonblocking
 //go:linkname rtNotifyAll C.__llgo2_notify_all
 func rtNotifyAll(l unsafe.Pointer)
 
+//llgo:nonblocking
 //go:linkname rtNotifyOne C.__llgo2_notify_one
 func rtNotifyOne(l unsafe.Pointer)
 
@@ -350,6 +371,7 @@ func rtStopCleanup(id uint64)
 //go:linkname rtWeakRegister C.__llgo2_weak_register
 func rtWeakRegister(p unsafe.Pointer) unsafe.Pointer
 
+//llgo:nonblocking
 //go:linkname rtWeakLoad C.__llgo2_weak_load
 func rtWeakLoad(u unsafe.Pointer) unsafe.Pointer
 
@@ -392,24 +414,31 @@ func rtSigIdlePush() int64
 //go:linkname rtSigIdleReached C.__llgo2_sig_idle_reached
 func rtSigIdleReached(gen int64) int32
 
+//llgo:nonblocking
 //go:linkname rtChanMake C.__llgo2_chan_make
 func rtChanMake(elemSize, cap, elemHasPtr int64) unsafe.Pointer
 
+//llgo:nonblocking
 //go:linkname rtChanLen C.__llgo2_chan_len
 func rtChanLen(ch unsafe.Pointer) int64
 
+//llgo:nonblocking
 //go:linkname rtChanCap C.__llgo2_chan_cap
 func rtChanCap(ch unsafe.Pointer) int64
 
+//llgo:nonblocking
 //go:linkname rtChanClose C.__llgo2_chan_close
 func rtChanClose(ch unsafe.Pointer)
 
+//llgo:nonblocking
 //go:linkname rtChanTrySendNB C.__llgo2_chan_try_send_nb
 func rtChanTrySendNB(ch, val unsafe.Pointer) bool
 
+//llgo:nonblocking
 //go:linkname rtChanTryRecvNB C.__llgo2_chan_try_recv_nb
 func rtChanTryRecvNB(ch, val unsafe.Pointer, ok *bool) bool
 
+//llgo:nonblocking
 //go:linkname rtChanTryRecvPoll C.__llgo2_chan_try_recv_poll
 func rtChanTryRecvPoll(ch, val unsafe.Pointer, ok *bool) bool
 
@@ -419,9 +448,11 @@ func rtPprofSetCPURate(hz int64)
 //go:linkname rtPprofReadCPU C.__llgo2_pprof_read_cpu
 func rtPprofReadCPU(outData *uint64, cap int64, outNRecs *int64, outEOF *int32) int64
 
+//llgo:nonblocking
 //go:linkname rtPprofSetLabel C.__llgo2_pprof_set_label
 func rtPprofSetLabel(p unsafe.Pointer)
 
+//llgo:nonblocking
 //go:linkname rtPprofGetLabel C.__llgo2_pprof_get_label
 func rtPprofGetLabel() unsafe.Pointer
 
@@ -452,6 +483,7 @@ func rtDlopen(path *byte, pathLen int64, errBuf *byte, errCap int64, outErrLen *
 //go:linkname rtDlsym C.__llgo2_dlsym
 func rtDlsym(h unsafe.Pointer, name *byte, nameLen int64, errBuf *byte, errCap int64, outErrLen *int64) unsafe.Pointer
 
+//llgo:nonblocking
 //go:linkname rtSetPanicOnFault C.__llgo2_set_panic_on_fault
 func rtSetPanicOnFault(v int32) int32
 
@@ -467,6 +499,7 @@ func rtCleanupWaitEmpty()
 //go:linkname rtCallFV0 C.__llgo2_call_fv0
 func rtCallFV0(fv unsafe.Pointer)
 
+//llgo:nonblocking
 //go:linkname rtGCCycles C.__llgo2_gc_cycles
 func rtGCCycles() int64
 
@@ -485,9 +518,11 @@ func rtRttiMaterialize()
 //go:linkname rtSetGCPercent C.__llgo2_set_gc_percent
 func rtSetGCPercent(in int32) int32
 
+//llgo:nonblocking
 //go:linkname rtMemStatsLiveBytes C.__llgo2_memstats_live_bytes
 func rtMemStatsLiveBytes() uint64
 
+//llgo:nonblocking
 //go:linkname rtMemStatsHeapSys C.__llgo2_memstats_heap_sys
 func rtMemStatsHeapSys() uint64
 
@@ -500,30 +535,36 @@ func rtMprofSetRatePtr(ptr unsafe.Pointer)
 //go:linkname rtMprofRead C.__llgo2_mprof_read
 func rtMprofRead(out unsafe.Pointer, cap int64, inuseZero bool) int64
 
+//llgo:nonblocking
 //go:linkname rtGCIsHeapPtr C.__llgo2_gc_is_heap_ptr
 func rtGCIsHeapPtr(p unsafe.Pointer) bool
 
 //go:linkname rtSemaAcquireDurable C.__llgo2_sema_acquire_durable
 func rtSemaAcquireDurable(addr *uint32)
 
+//llgo:nonblocking
 //go:linkname rtSynctestCurBubble C.__llgo2_synctest_cur_bubble
 func rtSynctestCurBubble() unsafe.Pointer
 
+//llgo:nonblocking
 //go:linkname rtSynctestSetBubble C.__llgo2_synctest_set_bubble
 func rtSynctestSetBubble(b unsafe.Pointer) unsafe.Pointer
 
+//llgo:nonblocking
 //go:linkname rtSynctestActiveAdd C.__llgo2_synctest_active_add
 func rtSynctestActiveAdd(delta int32)
 
 //go:linkname rtFastLockU32 C.__llgo2_fast_lock_u32
 func rtFastLockU32(mu *uint32)
 
+//llgo:nonblocking
 //go:linkname rtFastUnlockU32 C.__llgo2_fast_unlock_u32
 func rtFastUnlockU32(mu *uint32)
 
 //go:linkname rtFutexWaitSys C.__llgo2_futex_wait_sys
 func rtFutexWaitSys(addr *uint32, expected uint32)
 
+//llgo:nonblocking
 //go:linkname rtFutexWakeN C.__llgo2_futex_wake_n
 func rtFutexWakeN(addr *uint32, n int32)
 

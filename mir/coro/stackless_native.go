@@ -1932,15 +1932,17 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 
 	var returnedRoot map[mir.ValueID]bool
 	var inCycle []bool
-	if useDStack && len(promotedIDs) > 0 {
+	if useDStack {
 		inCycle = computeCycleBlocks(fn)
-		for bi := range fn.Blocks {
-			rv := fn.Blocks[bi].RetVal
-			if rv != mir.NoValue && int(rv) < nVals && rootAlloc[rv] != mir.NoValue {
-				if returnedRoot == nil {
-					returnedRoot = make(map[mir.ValueID]bool)
+		if len(promotedIDs) > 0 {
+			for bi := range fn.Blocks {
+				rv := fn.Blocks[bi].RetVal
+				if rv != mir.NoValue && int(rv) < nVals && rootAlloc[rv] != mir.NoValue {
+					if returnedRoot == nil {
+						returnedRoot = make(map[mir.ValueID]bool)
+					}
+					returnedRoot[rootAlloc[rv]] = true
 				}
-				returnedRoot[rootAlloc[rv]] = true
 			}
 		}
 	}
@@ -1953,7 +1955,16 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 		offC    mir.ValueID
 		inCycle bool
 	}
+	type dstackSliceItem struct {
+		sid     mir.ValueID
+		lenID   mir.ValueID
+		elemSz  int64
+		slotOff int64
+		offC    mir.ValueID
+		ptrV    mir.ValueID
+	}
 	var dstackItems []dstackItem
+	var dstackSliceItems []dstackSliceItem
 	var dstackSlabSize int64
 	var dstackBitmap uint64
 	inPlacePromoted := false
@@ -2018,9 +2029,185 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 		inPlacePromoted = true
 	}
 
-	// Emit Per-G data side-stack push/pop and rewrite packed OpAllocs in-place.
+	// Exact per-instruction stack-buffer safety for $coro functions:
+	// Short-lived stack-boxed interfaces (FlagStackBox), stack slices (FlagStackSlice),
+	// stack appends (FlagStackAppend), stack maps (FlagStackMap), and stack map
+	// iterators (OpMapIterInit) stay 0-alloc on M's OS stack UNLESS their value
+	// (or any value derived from or stored into an alloca from them) can survive
+	// across a suspend site!
+	// When a non-loop constant-cap FlagStackSlice crosses a suspend site, pack its
+	// backing array into the Per-G LIFO dstack slab (0 GC heap allocs!) instead of
+	// falling back to GC heap allocation.
+	nVals = len(fn.Values)
+	hasStackProd := false
+	for i := range fn.Values {
+		v := &fn.Values[i]
+		if v.Op == mir.OpMapIterInit ||
+			(v.Flags&(mir.FlagStackBox|mir.FlagStackSlice|mir.FlagStackAppend|mir.FlagStackMap)) != 0 {
+			hasStackProd = true
+			break
+		}
+	}
+	if hasStackProd {
+		for pid := range fn.Values {
+			pv := &fn.Values[pid]
+			isStackBuf := pv.Op == mir.OpMapIterInit ||
+				(pv.Flags&(mir.FlagStackBox|mir.FlagStackSlice|mir.FlagStackAppend|mir.FlagStackMap)) != 0
+			if !isStackBuf {
+				continue
+			}
+			tainted := make([]bool, nVals)
+			tainted[pid] = true
+			crosses := liveSet[mir.ValueID(pid)]
+			for changed := true; changed && !crosses; {
+				changed = false
+				for i := range fn.Values {
+					v := &fn.Values[i]
+					if v.Op == mir.OpPhi && (v.Flags&mir.FlagIsMem) != 0 {
+						continue
+					}
+					vid := mir.ValueID(i)
+					args := fn.ValueArgs(vid)
+					nData := len(args)
+					if v.Op.RequiresMem() && nData > 0 {
+						nData--
+					}
+					usesTainted := false
+					for k := 0; k < nData; k++ {
+						if int(args[k]) < nVals && tainted[args[k]] {
+							usesTainted = true
+							break
+						}
+					}
+					if !usesTainted {
+						continue
+					}
+					if siteSet[vid] {
+						crosses = true
+						break
+					}
+					switch v.Op {
+					case mir.OpStore, mir.OpWriteBarrier:
+						if len(args) >= 2 && int(args[1]) < nVals && tainted[args[1]] {
+							dst := args[0]
+							if int(dst) < nVals && fn.Values[dst].Op == mir.OpAlloc && !unsafeAlloc[dst] {
+								if !tainted[dst] {
+									tainted[dst] = true
+									changed = true
+									if liveAllocSet[dst] {
+										crosses = true
+									}
+								}
+							} else {
+								crosses = true
+							}
+						}
+					case mir.OpLoad:
+						if len(args) >= 1 && int(args[0]) < nVals && tainted[args[0]] {
+							if !tainted[vid] {
+								tainted[vid] = true
+								changed = true
+								if liveSet[vid] {
+									crosses = true
+								}
+							}
+						}
+					case mir.OpFieldAddr, mir.OpSliceElemAddr, mir.OpSliceSub, mir.OpSliceIndex,
+						mir.OpUnsafeAdd, mir.OpUnsafeData, mir.OpUnsafeSlice, mir.OpUnsafeString,
+						mir.OpConvert, mir.OpPackTuple, mir.OpExtractTuple, mir.OpFieldExtract,
+						mir.OpMakeInterface, mir.OpTypeAssert, mir.OpSliceAppend, mir.OpSliceAppendSlice,
+						mir.OpMapIterInit, mir.OpPhi:
+						if !tainted[vid] {
+							tainted[vid] = true
+							changed = true
+							if liveSet[vid] {
+								crosses = true
+							}
+						}
+					case mir.OpCall, mir.OpIfaceInvoke, mir.OpCallClosure, mir.OpForeignCall:
+						if liveSet[vid] {
+							_, _, retHasPtr := typeLayoutInfo(pkg, v.Type, ptrSize)
+							if retHasPtr {
+								crosses = true
+							}
+						}
+					}
+				}
+			}
+			if !crosses {
+				for aid := range fn.Values {
+					if tainted[aid] && fn.Values[aid].Op == mir.OpAlloc {
+						if liveAllocSet[mir.ValueID(aid)] || unsafeAlloc[mir.ValueID(aid)] {
+							crosses = true
+							break
+						}
+					}
+				}
+			}
+			if !crosses {
+				continue
+			}
+			// Try packing a non-loop constant-cap FlagStackSlice into the Per-G dstack slab!
+			if useDStack && pkg != nil && pv.Op == mir.OpSliceMake && (pv.Flags&mir.FlagStackSlice) != 0 &&
+				(int(pv.Block) >= len(inCycle) || !inCycle[pv.Block]) &&
+				pv.Type != 0 && int(pv.Type) < len(pkg.Types) {
+				sargs := fn.ValueArgs(mir.ValueID(pid))
+				elemTid := pkg.Types[pv.Type].Elem
+				if len(sargs) >= 3 && elemTid != 0 && int(elemTid) < len(pkg.Types) {
+					lenID, capID := sargs[0], sargs[1]
+					if int(lenID) < nVals && int(capID) < nVals &&
+						fn.Values[lenID].Op == mir.OpConstInt && fn.Values[capID].Op == mir.OpConstInt &&
+						fn.Values[lenID].AuxInt == fn.Values[capID].AuxInt && fn.Values[capID].AuxInt > 0 {
+						capVal := fn.Values[capID].AuxInt
+						elemSz, elemAl, elemHasPtr := typeLayoutInfo(pkg, elemTid, ptrSize)
+						if elemSz > 0 && elemAl <= 16 && capVal <= 64 && capVal*elemSz <= 256 {
+							totalSz := capVal * elemSz
+							slotAlign := elemAl
+							if elemHasPtr && slotAlign < ptrSize {
+								slotAlign = ptrSize
+							}
+							if slotAlign < 1 {
+								slotAlign = 1
+							}
+							slotOff := alignUp(dstackSlabSize, slotAlign)
+							if slotOff+totalSz <= 512 {
+								candBM := dstackBitmap
+								bmOK := true
+								for k := int64(0); k < capVal; k++ {
+									if !fillDStackPtrBitmap(pkg, elemTid, slotOff+k*elemSz, ptrSize, uintptrEscapes, &candBM, 0) {
+										bmOK = false
+										break
+									}
+								}
+								if bmOK {
+									dstackSliceItems = append(dstackSliceItems, dstackSliceItem{
+										sid:     mir.ValueID(pid),
+										lenID:   lenID,
+										elemSz:  elemSz,
+										slotOff: slotOff,
+									})
+									dstackSlabSize = slotOff + totalSz
+									dstackBitmap = candBM
+									if dbgPromote {
+										fmt.Fprintf(debugOut, "[PROMOTE-DSTACK-SLICE] %s: v%d (cap=%d, elemSz=%d, off=%d)\n", fn.Name, pid, capVal, elemSz, slotOff)
+									}
+									continue
+								}
+							}
+						}
+					}
+				}
+			}
+			pv.Flags &^= mir.FlagStackBox | mir.FlagStackSlice | mir.FlagStackAppend | mir.FlagStackMap
+			if pv.Op == mir.OpMapIterInit {
+				pv.Flags |= mir.FlagEscapes
+			}
+		}
+	}
+
+	// Emit Per-G data side-stack push/pop and rewrite packed OpAllocs + FlagStackSlices in-place.
 	dstackEHAnchor := mir.NoValue
-	if useDStack && (len(dstackItems) > 0 || len(unwindBlks) > 0) && len(fn.Blocks) > 0 {
+	if useDStack && (len(dstackItems) > 0 || len(dstackSliceItems) > 0 || len(unwindBlks) > 0) && len(fn.Blocks) > 0 {
 		rawPtrTid := ensureBasicType(pkg, hir.TypeUnsafePtr, ptrSize, ptrSize)
 		int64Tid := ensureBasicType(pkg, hir.TypeInt64, 8, 8)
 		uint64Tid := ensureBasicType(pkg, hir.TypeUint64, 8, 8)
@@ -2091,14 +2278,14 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 			break
 		}
 
-		if len(dstackItems) > 0 {
+		if len(dstackItems) > 0 || len(dstackSliceItems) > 0 {
 			const hdrSize = int64(32)
 			payAligned := (dstackSlabSize + 7) &^ 7
 			payC := emitDetached(0, mir.OpConstInt, int64Tid, payAligned, "", 0, 0)
 			bmC := emitDetached(0, mir.OpConstInt, uint64Tid, int64(dstackBitmap), "", 0, 0)
 			dsFrame := emitDetached(0, mir.OpForeignCall, rawPtrTid, 0, "__llgo2_dstack_push", mir.FlagNonBlocking|mir.FlagNonNil, 0, payC, bmC, 0)
 			curPrefixMem := dsFrame
-			prefix := make([]mir.ValueID, 0, 4+len(dstackItems))
+			prefix := make([]mir.ValueID, 0, 4+len(dstackItems)+2*len(dstackSliceItems))
 			prefix = append(prefix, payC, bmC, dsFrame)
 			if len(unwindBlks) > 0 {
 				dstackEHAnchor = dsFrame
@@ -2111,12 +2298,34 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 				dstackItems[i].offC = offC
 				prefix = append(prefix, offC)
 			}
+			for i := range dstackSliceItems {
+				offC := emitDetached(0, mir.OpConstInt, int64Tid, hdrSize+dstackSliceItems[i].slotOff, "", 0, 0)
+				ptrV := emitDetached(0, mir.OpUnsafeAdd, rawPtrTid, 0, "", mir.FlagNonNil, 0, dsFrame, offC)
+				dstackSliceItems[i].offC = offC
+				dstackSliceItems[i].ptrV = ptrV
+				prefix = append(prefix, offC, ptrV)
+			}
 			rewireMemUses(0, curPrefixMem, dsFrame)
 			newB0 := make([]mir.ValueID, 0, len(b0Vals)+len(prefix))
 			newB0 = append(newB0, b0Vals[:insertPos]...)
 			newB0 = append(newB0, prefix...)
 			newB0 = append(newB0, b0Vals[insertPos:]...)
 			fn.Blocks[0].Values = newB0
+
+			// Rewrite each packed suspend-crossing FlagStackSlice in-place to OpUnsafeSlice(ptrV, len, mem).
+			for i := range dstackSliceItems {
+				it := dstackSliceItems[i]
+				sv := &fn.Values[it.sid]
+				oldMem := fn.Args[sv.ArgOff+uint32(sv.ArgLen)-1]
+				argOff := uint32(len(fn.Args))
+				fn.Args = append(fn.Args, it.ptrV, it.lenID, oldMem)
+				sv = &fn.Values[it.sid]
+				sv.Op = mir.OpUnsafeSlice
+				sv.AuxInt = it.elemSz
+				sv.ArgOff = argOff
+				sv.ArgLen = 3
+				sv.Flags = mir.FlagInBounds | mir.FlagNonNil | mir.FlagIsMem
+			}
 
 			// Rewrite each packed OpAlloc in-place to OpUnsafeAdd(dsFrame, 32+slotOff).
 			// For loop-body allocas, zero-clear the slot on each loop iteration via
@@ -2209,133 +2418,6 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 	// so the hot fast path never allocates it!
 	if inPlacePromoted {
 		pass.SinkColdHeapAllocs(fn)
-	}
-	nVals = len(fn.Values)
-
-	// Exact per-instruction stack-buffer safety for $coro functions:
-	// Short-lived stack-boxed interfaces (FlagStackBox), stack slices (FlagStackSlice),
-	// stack appends (FlagStackAppend), and stack map iterators (OpMapIterInit) stay
-	// 0-alloc on M's OS stack UNLESS their value (or any value derived from or stored
-	// into an alloca from them) can survive across a suspend site!
-	hasStackProd := false
-	for i := range fn.Values {
-		v := &fn.Values[i]
-		if v.Op == mir.OpMapIterInit ||
-			(v.Flags&(mir.FlagStackBox|mir.FlagStackSlice|mir.FlagStackAppend)) != 0 {
-			hasStackProd = true
-			break
-		}
-	}
-	if hasStackProd {
-		// Map each value/alloc to the set of stack-buffer producers that may flow into it.
-		// Track at producer-level bitset (or simple BFS per producer — usually 1..8 producers).
-		for pid := range fn.Values {
-			pv := &fn.Values[pid]
-			isStackBuf := pv.Op == mir.OpMapIterInit ||
-				(pv.Flags&(mir.FlagStackBox|mir.FlagStackSlice|mir.FlagStackAppend)) != 0
-			if !isStackBuf {
-				continue
-			}
-			// Find all SSA values & OpAllocs reachable from pid; if any is live across a
-			// suspend site, enters a suspend site, or flows into a promoted/heap store,
-			// force this producer onto the GC heap!
-			tainted := make([]bool, nVals)
-			tainted[pid] = true
-			crosses := liveSet[mir.ValueID(pid)]
-			for changed := true; changed && !crosses; {
-				changed = false
-				for i := range fn.Values {
-					v := &fn.Values[i]
-					if v.Op == mir.OpPhi && (v.Flags&mir.FlagIsMem) != 0 {
-						continue
-					}
-					vid := mir.ValueID(i)
-					args := fn.ValueArgs(vid)
-					nData := len(args)
-					if v.Op.RequiresMem() && nData > 0 {
-						nData--
-					}
-					usesTainted := false
-					for k := 0; k < nData; k++ {
-						if int(args[k]) < nVals && tainted[args[k]] {
-							usesTainted = true
-							break
-						}
-					}
-					if !usesTainted {
-						continue
-					}
-					if siteSet[vid] {
-						crosses = true
-						break
-					}
-					switch v.Op {
-					case mir.OpStore, mir.OpWriteBarrier:
-						if len(args) >= 2 && int(args[1]) < nVals && tainted[args[1]] {
-							dst := args[0]
-							if int(dst) < nVals && fn.Values[dst].Op == mir.OpAlloc {
-								if !tainted[dst] {
-									tainted[dst] = true
-									changed = true
-									if liveAllocSet[dst] {
-										crosses = true
-									}
-								}
-							} else {
-								// Stored to heap/global/derived ptr: conservatively assume it can survive a suspend.
-								crosses = true
-							}
-						}
-					case mir.OpLoad:
-						if len(args) >= 1 && int(args[0]) < nVals && tainted[args[0]] {
-							if !tainted[vid] {
-								tainted[vid] = true
-								changed = true
-								if liveSet[vid] {
-									crosses = true
-								}
-							}
-						}
-					case mir.OpFieldAddr, mir.OpSliceElemAddr, mir.OpSliceSub, mir.OpSliceIndex,
-						mir.OpUnsafeAdd, mir.OpUnsafeData, mir.OpUnsafeSlice, mir.OpUnsafeString,
-						mir.OpConvert, mir.OpPackTuple, mir.OpExtractTuple, mir.OpFieldExtract,
-						mir.OpMakeInterface, mir.OpTypeAssert, mir.OpSliceAppend, mir.OpSliceAppendSlice,
-						mir.OpPhi:
-						if !tainted[vid] {
-							tainted[vid] = true
-							changed = true
-							if liveSet[vid] {
-								crosses = true
-							}
-						}
-					case mir.OpCall, mir.OpIfaceInvoke, mir.OpCallClosure, mir.OpForeignCall:
-						if liveSet[vid] {
-							_, _, retHasPtr := typeLayoutInfo(pkg, v.Type, ptrSize)
-							if retHasPtr {
-								crosses = true
-							}
-						}
-					}
-				}
-			}
-			// Also check if any tainted OpAlloc has a Load across a suspend via unwind/CFG:
-			if !crosses {
-				for aid := range fn.Values {
-					if tainted[aid] && fn.Values[aid].Op == mir.OpAlloc {
-						if liveAllocSet[mir.ValueID(aid)] {
-							crosses = true
-							break
-						}
-					}
-				}
-			}
-			if crosses {
-				pv.Flags &^= mir.FlagStackBox | mir.FlagStackSlice | mir.FlagStackAppend
-				if pv.Op == mir.OpMapIterInit {
-					pv.Flags |= mir.FlagEscapes
-				}
-			}
-		}
 	}
 	return dstackEHAnchor
 }
@@ -3355,9 +3437,15 @@ func lowerSingleBodyNativeCoro(
 
 	int32Tid := ensureBasicType(pkg, hir.TypeInt32, 4, 4)
 	int64Tid := ensureBasicType(pkg, hir.TypeInt64, 8, 8)
+	uint64Tid := ensureBasicType(pkg, hir.TypeUint64, 8, 8)
 	boolTid := ensureBasicType(pkg, hir.TypeBool, 1, 1)
 	rawPtrTid := ensureBasicType(pkg, hir.TypeUnsafePtr, ptrSize, ptrSize)
 	hasRet := !isVoidType(pkg, resultType)
+	useCFrame := canUseDStack(orig, ptrSize) && fl.Size > 0 && fl.Size <= 512 && fl.PtrData <= 512 && fl.Align <= 16
+	var frameBM uint64
+	if len(fl.PtrBitmap) > 0 {
+		frameBM = fl.PtrBitmap[0]
+	}
 
 	// Visit original CFG blocks in Reverse Post-Order (RPO) from entry block 0 so
 	// every dominating SSA definition (including promoted OpHeapAllocs) is lowered
@@ -3924,11 +4012,20 @@ func lowerSingleBodyNativeCoro(
 						// Direct cold per-site frame save directly from dominating SSA values:
 						// zero .spill_* allocas and zero hot-loop spill stores!
 						svMem := curMem
-						fPtr := bf.Emit(suspBlk, mir.OpHeapAlloc, fl.StructTypeID, fl.Size, ".coro.frame", mir.FlagEscapes, 0, svMem)
-						svMem = fPtr
+						var fPtr mir.ValueID
 						nilEnv := bf.Emit(suspBlk, mir.OpConstNil, rawPtrTid, 0, "", 0, 0)
 						resumeRef := bf.Emit(suspBlk, mir.OpMakeClosure, rawPtrTid, 0, resumeName, 0, 0, nilEnv)
-						svMem = bf.Emit(suspBlk, mir.OpForeignCall, 0, 0, "__llgo2_coro_init_hdr", mir.FlagNonBlocking, 0, fPtr, resumeRef, svMem)
+						if useCFrame {
+							szC := bf.Emit(suspBlk, mir.OpConstInt, int64Tid, fl.Size, "", 0, 0)
+							pdC := bf.Emit(suspBlk, mir.OpConstInt, int64Tid, fl.PtrData, "", 0, 0)
+							bmC := bf.Emit(suspBlk, mir.OpConstInt, uint64Tid, int64(frameBM), "", 0, 0)
+							fPtr = bf.Emit(suspBlk, mir.OpForeignCall, fl.PtrTypeID, 0, "__llgo2_coro_alloc_frame", mir.FlagNonBlocking|mir.FlagNonNil, 0, szC, pdC, bmC, resumeRef, svMem)
+							svMem = fPtr
+						} else {
+							fPtr = bf.Emit(suspBlk, mir.OpHeapAlloc, fl.StructTypeID, fl.Size, ".coro.frame", mir.FlagEscapes, 0, svMem)
+							svMem = fPtr
+							svMem = bf.Emit(suspBlk, mir.OpForeignCall, 0, 0, "__llgo2_coro_init_hdr", mir.FlagNonBlocking, 0, fPtr, resumeRef, svMem)
+						}
 						stC := bf.Emit(suspBlk, mir.OpConstInt, int32Tid, stateIdx, "", 0, 0)
 						svMem = emitStoreFrameField(suspBlk, svMem, fPtr, fl.ChildFieldIdx, suspPtrFast, 0)
 						svMem = emitStoreFrameField(suspBlk, svMem, fPtr, fl.StateFieldIdx, stC, 0)
@@ -4130,22 +4227,39 @@ func lowerSingleBodyNativeCoro(
 				// Fast body always enters with frame == nil, so unconditionally allocate a fresh frame.
 				targetSaveBlk = saveCommonBlk
 				svMem = entryMem
-				fPtr = bf.Emit(saveCommonBlk, mir.OpHeapAlloc, fl.StructTypeID, fl.Size, ".coro.frame", mir.FlagEscapes, 0, svMem)
-				svMem = fPtr
 				nilEnv := bf.Emit(saveCommonBlk, mir.OpConstNil, rawPtrTid, 0, "", 0, 0)
 				resumeRef := bf.Emit(saveCommonBlk, mir.OpMakeClosure, rawPtrTid, 0, resumeName, 0, 0, nilEnv)
-				svMem = bf.Emit(saveCommonBlk, mir.OpForeignCall, 0, 0, "__llgo2_coro_init_hdr", mir.FlagNonBlocking, 0, fPtr, resumeRef, svMem)
+				if useCFrame {
+					szC := bf.Emit(saveCommonBlk, mir.OpConstInt, int64Tid, fl.Size, "", 0, 0)
+					pdC := bf.Emit(saveCommonBlk, mir.OpConstInt, int64Tid, fl.PtrData, "", 0, 0)
+					bmC := bf.Emit(saveCommonBlk, mir.OpConstInt, uint64Tid, int64(frameBM), "", 0, 0)
+					fPtr = bf.Emit(saveCommonBlk, mir.OpForeignCall, fl.PtrTypeID, 0, "__llgo2_coro_alloc_frame", mir.FlagNonBlocking|mir.FlagNonNil, 0, szC, pdC, bmC, resumeRef, svMem)
+					svMem = fPtr
+				} else {
+					fPtr = bf.Emit(saveCommonBlk, mir.OpHeapAlloc, fl.StructTypeID, fl.Size, ".coro.frame", mir.FlagEscapes, 0, svMem)
+					svMem = fPtr
+					svMem = bf.Emit(saveCommonBlk, mir.OpForeignCall, 0, 0, "__llgo2_coro_init_hdr", mir.FlagNonBlocking, 0, fPtr, resumeRef, svMem)
+				}
 			} else {
 				nilF := bf.Emit(saveCommonBlk, mir.OpConstNil, fl.PtrTypeID, 0, "", 0, 0)
 				needAlloc := bf.Emit(saveCommonBlk, mir.OpCmpEq, boolTid, 0, "", 0, 0, frameParam, nilF)
 				bf.SetBranch(saveCommonBlk, needAlloc, allocCommonBlk, saveBodyBlk)
 
 				aMem := entryMem
-				newF := bf.Emit(allocCommonBlk, mir.OpHeapAlloc, fl.StructTypeID, fl.Size, ".coro.frame", mir.FlagEscapes, 0, aMem)
-				aMem = newF
+				var newF mir.ValueID
 				nilEnv := bf.Emit(allocCommonBlk, mir.OpConstNil, rawPtrTid, 0, "", 0, 0)
 				resumeRef := bf.Emit(allocCommonBlk, mir.OpMakeClosure, rawPtrTid, 0, resumeName, 0, 0, nilEnv)
-				aMem = bf.Emit(allocCommonBlk, mir.OpForeignCall, 0, 0, "__llgo2_coro_init_hdr", mir.FlagNonBlocking, 0, newF, resumeRef, aMem)
+				if useCFrame {
+					szC := bf.Emit(allocCommonBlk, mir.OpConstInt, int64Tid, fl.Size, "", 0, 0)
+					pdC := bf.Emit(allocCommonBlk, mir.OpConstInt, int64Tid, fl.PtrData, "", 0, 0)
+					bmC := bf.Emit(allocCommonBlk, mir.OpConstInt, uint64Tid, int64(frameBM), "", 0, 0)
+					newF = bf.Emit(allocCommonBlk, mir.OpForeignCall, fl.PtrTypeID, 0, "__llgo2_coro_alloc_frame", mir.FlagNonBlocking|mir.FlagNonNil, 0, szC, pdC, bmC, resumeRef, aMem)
+					aMem = newF
+				} else {
+					newF = bf.Emit(allocCommonBlk, mir.OpHeapAlloc, fl.StructTypeID, fl.Size, ".coro.frame", mir.FlagEscapes, 0, aMem)
+					aMem = newF
+					aMem = bf.Emit(allocCommonBlk, mir.OpForeignCall, 0, 0, "__llgo2_coro_init_hdr", mir.FlagNonBlocking, 0, newF, resumeRef, aMem)
+				}
 				bf.SetJump(allocCommonBlk, saveBodyBlk)
 
 				// Predecessors of saveBodyBlk are [saveCommonBlk, allocCommonBlk] in exact order.

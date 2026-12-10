@@ -515,6 +515,7 @@ constexpr RuntimeFnSpec kRuntimeFns[] = {
     // Coroutines, sleep & netpoll
     {"__llgo2_coro_get_susp",              "p",        RF_NoUnwind,                                    0},
     {"__llgo2_coro_set_susp",              "vp",       RF_NoUnwind,                                    0},
+    {"__llgo2_coro_alloc_frame",           "pqqqp",    RF_Cold | RF_NoUnwind,                          0},
     {"__llgo2_coro_init_hdr",              "vpp",      RF_Cold | RF_NoUnwind,                          0},
     {"__llgo2_coro_save_frame",            "vppqq",    RF_Cold | RF_NoUnwind,                          0},
     {"__llgo2_coro_copy_payload",          "vppq",     RF_Cold | RF_NoUnwind,                          0},
@@ -619,6 +620,7 @@ constexpr RuntimeFnSpec kRuntimeFns[] = {
     // Go runtime swiss-map entrypoints
     {"runtime.makemap_small",              "p",        RF_None,                                        0},
     {"runtime.makemap64",                  "ppqp",     RF_None,                                        0},
+    {"runtime.makemap_stack",              "ppqpp",    RF_None,                                        0},
     {"runtime.mapaccess1",                 "pppp",     RF_None,                                        0},
     {"runtime.mapassign",                  "pppp",     RF_None,                                        0},
     {"runtime.mapaccess2",                 "Rppp",     RF_None,                                        0},
@@ -853,9 +855,17 @@ static void emitWBPtrCall(FuncEmitCtx& fctx, llvm::Value* slotPtr, llvm::Value* 
     }
 }
 
+static bool isStackOrDStackBase(const FuncEmitCtx& fctx, llvm::Value* ptr) {
+    if (!ptr) return false;
+    llvm::Value* base = ptr->stripInBoundsOffsets();
+    if (llvm::isa<llvm::AllocaInst>(base)) return true;
+    if (fctx.dstack_frame_val && base == fctx.dstack_frame_val) return true;
+    return false;
+}
+
 void emit_wb_ptr_before(FuncEmitCtx& fctx, llvm::Value* slotPtr, llvm::Value* newVal) {
     if (!fctx.ul.isNativeGoGC() || !slotPtr) return;
-    if (llvm::isa<llvm::AllocaInst>(slotPtr->stripInBoundsOffsets())) return;
+    if (isStackOrDStackBase(fctx, slotPtr)) return;
     emitWBBefore(fctx, "wb", [&]() {
         llvm::Value* nv = newVal ? fctx.ul.coerceValue(fctx.builder, newVal, fctx.ptrTy, true)
                                  : llvm::ConstantPointerNull::get(fctx.ptrTy);
@@ -917,7 +927,7 @@ void emit_wb_store(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* val, boo
         if (isVolatile) st->setVolatile(true);
     };
     if (!dstPtr || !val) return;
-    if (!fctx.ul.isNativeGoGC() || llvm::isa<llvm::AllocaInst>(dstPtr->stripInBoundsOffsets())) {
+    if (!fctx.ul.isNativeGoGC() || isStackOrDStackBase(fctx, dstPtr)) {
         emitRawStore();
         return;
     }

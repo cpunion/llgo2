@@ -1541,11 +1541,14 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
                 auto* phi = builder.CreatePHI(ptrTy, 2, "ds.frame");
                 phi->addIncoming(sp, fastBB);
                 phi->addIncoming(slowFrame, slowBB);
+                fctx.dstack_frame_val = phi;
                 llvals[vid] = phi;
                 return true;
             }
             llvm::Function* slowFn = ul.getOrDeclareRuntime("__llgo2_dstack_push_slow");
-            llvals[vid] = builder.CreateCall(slowFn, {tlsP, payV, bmV}, "ds.frame");
+            llvm::Value* dsVal = builder.CreateCall(slowFn, {tlsP, payV, bmV}, "ds.frame");
+            fctx.dstack_frame_val = dsVal;
+            llvals[vid] = dsVal;
             return true;
         }
         if (wv.aux_sym == "__llgo2_dstack_pop" && n_call_args_pre >= 1) {
@@ -1658,6 +1661,18 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
                         {dstP, srcP, ul.coerceValue(builder, lenV, i64Ty, false)});
                 }
             }
+            return true;
+        }
+        if (wv.aux_sym == "__llgo2_coro_alloc_frame" && n_call_args >= 4) {
+            auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+            llvm::Value* szV = ul.coerceValue(builder, llvals[fctx.arg_of(wv, 0)], i64Ty, false);
+            llvm::Value* pdV = ul.coerceValue(builder, llvals[fctx.arg_of(wv, 1)], i64Ty, false);
+            llvm::Value* bmV = ul.coerceValue(builder, llvals[fctx.arg_of(wv, 2)], i64Ty, true);
+            llvm::Value* fv = llvals[fctx.arg_of(wv, 3)];
+            llvm::Value* fnPtr = (fv && fv->getType()->isPointerTy())
+                ? builder.CreateLoad(ptrTy, fv) : fv;
+            llvm::Function* allocFn = ul.getOrDeclareRuntime("__llgo2_coro_alloc_frame");
+            llvals[vid] = builder.CreateCall(allocFn, {szV, pdV, bmV, fnPtr});
             return true;
         }
         if (wv.aux_sym == "__llgo2_coro_init_hdr" && n_call_args >= 2) {

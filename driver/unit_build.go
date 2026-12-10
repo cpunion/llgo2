@@ -765,7 +765,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 	if optLevel >= 2 && inlineIdx != nil {
 		ensureDevirtExternalDecls(unit, reader.Pkg.Path, inlineIdx, spec)
 	}
-	if optLevel >= 2 && optLevel <= 3 && inlineIdx != nil && !hir.SkipCrossPkgInline(reader.Pkg.Path) {
+	if optLevel >= 2 && optLevel <= 3 && inlineIdx != nil {
 		importCrossPkgInlines(unit, reader.Pkg.Path, inlineIdx, spec, optLevel, extra.maySuspendExt)
 	}
 	if optLevel >= 2 && inlineIdx != nil {

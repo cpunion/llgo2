@@ -584,6 +584,31 @@ typedef struct llgo2_dstack_chunk {
     uint32_t                   _pad;
 } llgo2_dstack_chunk;
 
+#define LLGO2_CORO_FLAG_CFRAME 1u
+
+// Per-G LIFO-rewind coroutine suspension frame arena header (32B, 16B-aligned payload).
+// Holds <=512B stackless coroutine suspension frames off the GC heap with exact 64-bit
+// GC bitmap scanning (zero GC heap allocs and zero write barriers on suspend/resume).
+typedef struct llgo2_cframe_hdr {
+    struct llgo2_cframe_hdr* prev;      // +0: previous frame on this G's cframe chain
+    uint64_t                 bitmap;    // +8: active GC pointer bitmap (0 when scrubbed/freed)
+    uint64_t                 saved_bm;  // +16: original GC pointer bitmap (restored on re-suspend)
+    uint32_t                 nwords;    // +24: payload size in 8-byte words (<= 64)
+    uint16_t                 flags;     // +28: bit 0 = freed, bit 1 = chunk_mark
+    uint16_t                 _pad;      // +30
+} llgo2_cframe_hdr;
+
+typedef struct llgo2_cframe_chunk {
+    struct llgo2_cframe_chunk* prev;       // older chunk in chain
+    struct llgo2_cframe_chunk* next;       // 1-chunk reusable lookahead cache
+    uint8_t*                   base;       // 16B-aligned payload start
+    uint8_t*                   end;        // payload end
+    uint8_t*                   saved_sp;   // saved bump ptr when overflowed or parked
+    llgo2_cframe_hdr*          saved_top;  // active frame chain while G is parked (NULL while running)
+    uint32_t                   pool_kind;  // 1 = 512B initial pool, 2 = 2048B overflow pool, 0 = oversized
+    uint32_t                   _pad;
+} llgo2_cframe_chunk;
+
 typedef struct llgo2_tls_state {
     llgo2_gc_frame*        gc_frame;            // +0
     llgo2_coro_frame_hdr*  susp_frame;          // +8
@@ -597,6 +622,11 @@ typedef struct llgo2_tls_state {
     uint8_t*               dstack_end;          // +64 Per-G LIFO data side-stack chunk end
     llgo2_dstack_frame*    dstack_top;          // +72 Per-G LIFO data side-stack active frame chain
     llgo2_dstack_chunk*    dstack_cur;          // +80 Per-G LIFO data side-stack active chunk
+    uint8_t*               cframe_sp;           // +88 Per-G coro suspension frame arena bump pointer
+    uint8_t*               cframe_end;          // +96 Per-G coro suspension frame arena chunk end
+    llgo2_cframe_hdr*      cframe_top;          // +104 Per-G coro suspension frame arena active chain
+    llgo2_cframe_chunk*    cframe_cur;          // +112 Per-G coro suspension frame arena active chunk
+    uint64_t               rand_state;          // +120 Per-M fast xorshift64 PRNG state (selectgo / runtime.rand)
 } llgo2_tls_state;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && UINTPTR_MAX > 0xFFFFFFFFu
@@ -604,6 +634,7 @@ _Static_assert(sizeof(llgo2_gc_frame) == 16, "llgo2_gc_frame ABI size");
 _Static_assert(sizeof(llgo2_gc_range_root) == 24, "llgo2_gc_range_root ABI size");
 _Static_assert(offsetof(llgo2_gc_frame_1, slot0) == 16, "llgo2_gc_frame_1.slot0 ABI offset");
 _Static_assert(sizeof(llgo2_dstack_frame) == 32, "llgo2_dstack_frame ABI size");
+_Static_assert(sizeof(llgo2_cframe_hdr) == 32, "llgo2_cframe_hdr ABI size");
 _Static_assert(offsetof(llgo2_dstack_frame, prev) == 0, "llgo2_dstack_frame.prev ABI offset");
 _Static_assert(offsetof(llgo2_dstack_frame, bitmap) == 8, "llgo2_dstack_frame.bitmap ABI offset");
 _Static_assert(offsetof(llgo2_dstack_frame, nwords) == 16, "llgo2_dstack_frame.nwords ABI offset");
@@ -801,6 +832,7 @@ typedef struct llgo2_coro {
     uint64_t              creator_gid;
     uintptr_t             creator_pc;
     llgo2_dstack_chunk*   dstack_cur;     // Lazily allocated Per-G LIFO data side-stack chunk (NULL if unused)
+    llgo2_cframe_chunk*   cframe_cur;     // Lazily allocated Per-G coro suspension frame arena chunk (NULL if unused)
     llgo2_synctest_bubble* bubble;
     llgo2_select_node*    select_nodes;   // Lazily allocated ONLY if legacy select used!
     void*                 prof_label;
@@ -825,7 +857,7 @@ typedef struct llgo2_coro {
 } llgo2_coro;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && UINTPTR_MAX > 0xFFFFFFFFu
-_Static_assert(sizeof(llgo2_coro) <= 320, "llgo2_coro slim footprint regression (>320B)");
+_Static_assert(sizeof(llgo2_coro) <= 328, "llgo2_coro slim footprint regression (>328B)");
 #endif
 
 // ptrdata-prefix layout: buf, handoff_buf, sel_shards & recvq_shards are the ONLY
@@ -1003,8 +1035,14 @@ LLGO2_RT_EXT _Atomic uint64_t g_llgo2_total_alloc_bytes;
 #endif
 #ifdef __clang__
 #define LLGO2_COLD_SIZE __attribute__((cold, minsize))
+#if __has_attribute(nomerge)
+#define LLGO2_PANIC_FN __attribute__((noinline, cold, minsize, nomerge))
+#else
+#define LLGO2_PANIC_FN __attribute__((noinline, cold, minsize))
+#endif
 #else
 #define LLGO2_COLD_SIZE __attribute__((cold))
+#define LLGO2_PANIC_FN LLGO2_NOINLINE LLGO2_COLD_SIZE
 #endif
 #if defined(__APPLE__)
 #define LLGO2_SCHED_TRAMP __attribute__((section("__TEXT,__llgo2_tramp,regular,pure_instructions"), noinline))
@@ -1277,6 +1315,9 @@ LLGO2_GC_CC void  __llgo2_gc_set_top(llgo2_gc_frame* f);
 void  __llgo2_yield(void);
 void  __llgo2_g_spawn(void* entry_fn, void* arg_ptr);
 void  __llgo2_run_init_susp(void);
+void* __llgo2_coro_alloc_frame(int64_t size, int64_t ptrdata, uint64_t bitmap, void* resume_fn);
+LLGO2_RT_EXT void llgo2_cframe_free(void* frame);
+LLGO2_RT_EXT void llgo2_cframe_release_all(llgo2_cframe_chunk* cur);
 void  __llgo2_coro_init_hdr(void* frame, void* resume_fn);
 void  __llgo2_coro_scrub(void* frame, int64_t ptrdata);
 void  __llgo2_coro_set_susp_wb(void* frame, int64_t ptrdata);

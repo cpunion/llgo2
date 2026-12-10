@@ -387,6 +387,81 @@ func (fb *funcBuilder) lowerSwitchLabeled(s *syntax.SwitchStmt, userLbl StrID) [
 		}
 	}
 
+	// Constant-integer multi-case switch fast path: emit flat `if tag == C { goto caseLbl }`
+	// dispatch without BinLogOr boolean temps so LLVM SimplifyCFG folds the entire
+	// switch (including multi-value clauses like `case 0x69, 0x7b:`) into a single
+	// dense SwitchInst jump table instead of splitting at the first multi-value case.
+	if hasTag && len(cases) >= 4 && tagType != nil {
+		if basic, ok := tagType.Underlying().(*types2.Basic); ok && (basic.Info()&types2.IsInteger) != 0 {
+			allConstInt := true
+			for _, cc := range cases {
+				var exprs []syntax.Expr
+				if lst, ok := cc.Cases.(*syntax.ListExpr); ok {
+					exprs = lst.ElemList
+				} else {
+					exprs = []syntax.Expr{cc.Cases}
+				}
+				for _, ce := range exprs {
+					ctv, ok := fb.b.cp.Info.Types[ce]
+					if !ok || ctv.Value == nil || ctv.Value.Kind() != constant.Int {
+						allConstInt = false
+						break
+					}
+				}
+				if !allConstInt {
+					break
+				}
+			}
+			if allConstInt {
+				caseLbls := make([]StrID, len(cases))
+				for i := range cases {
+					caseLbls[i] = fb.nextSynthLabel("sw.case")
+				}
+				defaultLbl := endLbl
+				if defaultClause != nil {
+					defaultLbl = fb.nextSynthLabel("sw.def")
+				}
+				dispatch := []Stmt{{Kind: StmtGoto, Label: defaultLbl, Line: line}}
+				for i := len(cases) - 1; i >= 0; i-- {
+					cc := cases[i]
+					cLine := fb.b.encodePos(cc.Pos())
+					var exprs []syntax.Expr
+					if lst, ok := cc.Cases.(*syntax.ListExpr); ok {
+						exprs = lst.ElemList
+					} else {
+						exprs = []syntax.Expr{cc.Cases}
+					}
+					for j := len(exprs) - 1; j >= 0; j-- {
+						cVal := fb.lowerExpr(exprs[j])
+						oneCond := Expr{Kind: ExprBinary, Type: boolTid, Op: BinEq, Args: []Expr{tagVar, cVal}, Line: cLine}
+						dispatch = []Stmt{{
+							Kind:     StmtIf,
+							Cond:     oneCond,
+							Body:     []Stmt{{Kind: StmtGoto, Label: caseLbls[i], Line: cLine}},
+							ElseBody: dispatch,
+							Line:     cLine,
+						}}
+					}
+				}
+				out = append(out, dispatch...)
+				for i, cc := range cases {
+					cLine := fb.b.encodePos(cc.Pos())
+					body := fb.lowerStmts(cc.Body)
+					body = append(body, Stmt{Kind: StmtGoto, Label: endLbl, Line: cLine})
+					out = append(out, Stmt{Kind: StmtLabel, Label: caseLbls[i], Body: body, Line: cLine})
+				}
+				if defaultClause != nil {
+					dLine := fb.b.encodePos(defaultClause.Pos())
+					body := fb.lowerStmts(defaultClause.Body)
+					body = append(body, Stmt{Kind: StmtGoto, Label: endLbl, Line: dLine})
+					out = append(out, Stmt{Kind: StmtLabel, Label: defaultLbl, Body: body, Line: dLine})
+				}
+				out = append(out, Stmt{Kind: StmtLabel, Label: endLbl, Line: line})
+				return out
+			}
+		}
+	}
+
 	var defaultBody []Stmt
 	if defaultClause != nil {
 		defaultBody = fb.lowerStmts(defaultClause.Body)

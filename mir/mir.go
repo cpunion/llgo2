@@ -309,6 +309,7 @@ const (
 	FlagZeroCopyBytes                       // Non-escaping read-only []byte(s) aliases string backing bytes directly (0 alloc, 0 copy)
 	FlagStackAppend                         // Non-escaping append(nil, ...) uses a 32-byte stack buffer fast path before heap growth
 	FlagBoundedLoop                         // OpPreemptCheck belongs to a bounded counted loop (GC safepoint only, not coroutine suspend site)
+	FlagStackMap                            // Non-escaping small OpMapMake promoted to stack Map + 1 inline 8-slot Swiss group
 )
 
 // TermKind identifies how a basic block transfers control.

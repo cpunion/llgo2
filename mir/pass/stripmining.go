@@ -300,11 +300,13 @@ func coarsenNonBlockingLoops(fn *mir.Func, isPureLeaf func(string) bool, stats *
 			stats.LoopsStripped++
 			continue
 		}
-		// Large multi-block dispatch / interpreter loops (>= 12 blocks whose header
-		// has no blocking/atomic op) safely coarsen to a 256-iter register countdown
-		// (~100 ns latency) even when cold opcode cases invoke foreign/channel helpers
-		// (which are themselves safepoints).
-		if loopBlocks >= 12 && !hasHeaderBlockingOrAtomic {
+		// Multi-block dispatch loops (12..47 blocks whose header has no blocking/atomic
+		// op) safely coarsen to a 256-iter register countdown (~100 ns latency).
+		// Giant switch/bytecode interpreter loops (>= 48 blocks) have extreme register
+		// pressure where an extra live countdown register spills and reloads on every
+		// single iteration (2 stack ops/iter), so keep them on a zero-register direct
+		// L1-cached flag poll (AuxInt == 0) instead!
+		if loopBlocks >= 12 && loopBlocks < 48 && !hasHeaderBlockingOrAtomic {
 			fn.Values[preemptID].AuxInt = DefaultCoarsenedPreemptStride
 			stats.LoopsStripped++
 			continue

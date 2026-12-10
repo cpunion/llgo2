@@ -240,6 +240,11 @@ func makemap64(t *abi.MapType, hint int64, m *legacyMap) *legacyMap {
 	return makemap(t, int(hint), m)
 }
 
+//go:linkname makemap_stack
+func makemap_stack(t *abi.MapType, hint int64, m *legacyMap, grp unsafe.Pointer) *legacyMap {
+	return makemap64(t, hint, nil)
+}
+
 func mapaccess2(t *abi.MapType, m *legacyMap, key unsafe.Pointer) (unsafe.Pointer, bool) {
 	if m == nil || m.used == 0 || m.cap == 0 {
 		return unsafe.Pointer(&zeroVal[0]), false

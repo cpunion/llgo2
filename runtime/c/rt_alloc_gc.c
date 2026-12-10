@@ -3590,6 +3590,20 @@ static inline void gc_scan_dstack_frames(gc_mark_ctx* mc, llgo2_dstack_frame* to
     }
 }
 
+static inline void gc_scan_cframe_frames(gc_mark_ctx* mc, llgo2_cframe_hdr* top) {
+    for (llgo2_cframe_hdr* f = top; f != NULL; f = f->prev) {
+        uint64_t bm = f->bitmap;
+        if (bm == 0u) continue;
+        void** words = (void**)((uint8_t*)f + sizeof(llgo2_cframe_hdr));
+        while (bm != 0u) {
+            unsigned bit = (unsigned)__builtin_ctzll(bm);
+            bm &= bm - 1u;
+            void* p = words[bit];
+            if (p) gc_mark_ptr_fast(mc, p, NULL);
+        }
+    }
+}
+
 static __attribute__((noinline)) void gc_scan_all_roots_stw(gc_mark_ctx* mc, bool caller_is_mutator) {
     // 1. Exact global pointer roots (materialize lazy pkg_ctor batches on first GC).
     if (__builtin_expect(g_gc_global_batches_len != 0, 0)) {
@@ -3620,6 +3634,9 @@ static __attribute__((noinline)) void gc_scan_all_roots_stw(gc_mark_ctx* mc, boo
             if (m->tls_state->dstack_top != NULL) {
                 gc_scan_dstack_frames(mc, m->tls_state->dstack_top);
             }
+            if (m->tls_state->cframe_top != NULL) {
+                gc_scan_cframe_frames(mc, m->tls_state->cframe_top);
+            }
         }
         if (m->eh_catch_slot != NULL) {
             void* eh_top = *m->eh_catch_slot;
@@ -3631,6 +3648,7 @@ static __attribute__((noinline)) void gc_scan_all_roots_stw(gc_mark_ctx* mc, boo
         if (__llgo2_tls.gc_frame != NULL) gc_scan_shadow_frames(mc, __llgo2_tls.gc_frame);
         if (__llgo2_tls.susp_frame != NULL) gc_mark_ptr(mc, (void*)__llgo2_tls.susp_frame);
         if (__llgo2_tls.dstack_top != NULL) gc_scan_dstack_frames(mc, __llgo2_tls.dstack_top);
+        if (__llgo2_tls.cframe_top != NULL) gc_scan_cframe_frames(mc, __llgo2_tls.cframe_top);
 #if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
         if (tls_eh_catch_top != NULL) gc_scan_eh_catch_chain(mc, (void*)tls_eh_catch_top);
 #else
@@ -3642,6 +3660,7 @@ static __attribute__((noinline)) void gc_scan_all_roots_stw(gc_mark_ctx* mc, boo
     if (__llgo2_tls.gc_frame != NULL) gc_scan_shadow_frames(mc, __llgo2_tls.gc_frame);
     if (__llgo2_tls.susp_frame != NULL) gc_mark_ptr(mc, (void*)__llgo2_tls.susp_frame);
     if (__llgo2_tls.dstack_top != NULL) gc_scan_dstack_frames(mc, __llgo2_tls.dstack_top);
+    if (__llgo2_tls.cframe_top != NULL) gc_scan_cframe_frames(mc, __llgo2_tls.cframe_top);
     if (__llgo2_tls.eh_catch_top != NULL) gc_scan_eh_catch_chain(mc, __llgo2_tls.eh_catch_top);
 #endif
 

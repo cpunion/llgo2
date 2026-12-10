@@ -365,6 +365,34 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 			continue
 		}
 
+		// Non-escaping small OpMapMake: stack-allocate maps.Map + 1 inline 8-slot Swiss group
+		// (matching Go 1.24+ compiler stack-allocated maps, zero heap allocations when <= 8 entries).
+		if v.Op == mir.OpMapMake && !returned[i] {
+			if v.Flags&(mir.FlagInLoop|mir.FlagEscapes) == 0 {
+				inLoop := valBlock[i] < len(inLoopBlock) && inLoopBlock[valBlock[i]]
+				if !inLoop && promotedBytes+256 <= maxFuncStackBudget {
+					margs := fn.ValueArgs(mir.ValueID(i))
+					// Only stack-allocate 0-hint maps or small constant/dynamic hints:
+					// if hint > 8 at runtime, makemap_stack still reuses stack maps.Map and allocates
+					// the heap directory directly (saving 1 alloc), while hint <= 8 does 0 allocs!
+					hintOK := len(margs) < 2 // 0-hint: args = [mem]
+					if !hintOK {
+						hid := margs[0]
+						if int(hid) < n && fn.Values[hid].Op == mir.OpConstInt {
+							hv := fn.Values[hid].AuxInt
+							hintOK = hv >= 0 && hv <= 8
+						}
+					}
+					if hintOK && !es.valueEscapes(fn, types, mir.ValueID(i), uses, returned, false, noEscapeMask, retAliasMask, envFieldNoEscapeMask, escSummary) {
+						v.Flags |= mir.FlagStackMap
+						promotedBytes += 256
+						stats.StackPromoted++
+					}
+				}
+			}
+			continue
+		}
+
 		// Stack-boxed non-escaping concrete-to-interface conversion (0 heap alloc!):
 		if v.Op == mir.OpMakeInterface && v.AuxInt >= 0 {
 			args := fn.ValueArgs(mir.ValueID(i))
@@ -843,8 +871,10 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 
 			switch uv.Op {
 			case mir.OpLoad, mir.OpNilCheck, mir.OpSliceIndex, mir.OpStringLen, mir.OpSliceCap, mir.OpCopy,
-				mir.OpClear, mir.OpCmpEq, mir.OpCmpNeq:
-				// Reading contents, length/cap, nil-checking, clearing, comparing, or copying never escapes the pointer.
+				mir.OpClear, mir.OpCmpEq, mir.OpCmpNeq,
+				mir.OpMapGet, mir.OpMapDelete, mir.OpMapLen, mir.OpMapIterInit:
+				// Reading contents, length/cap, nil-checking, clearing, comparing, copying,
+				// or querying/deleting/iterating a map never escapes the handle or key.
 				continue
 			case mir.OpStore:
 				// Store(dst, val, mem): using cur as dst does NOT escape cur;
@@ -1231,7 +1261,27 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 					}
 				}
 				return true
-			case mir.OpGoSpawn, mir.OpDeferPush, mir.OpMapSet:
+			case mir.OpMapSet:
+				// OpMapSet(map, key, val, mem): writing into `map` does not escape the map
+				// handle itself (args[0]); keys/values (args[1], args[2]) conservatively escape
+				// in case the map grows to heap or is retained elsewhere.
+				if len(args) >= 3 && args[0] == cur.id && args[1] != cur.id && args[2] != cur.id {
+					continue
+				}
+				if uv.Op.RequiresMem() && len(args) > 0 && args[len(args)-1] == cur.id {
+					passedAsData := false
+					for k := 0; k < len(args)-1; k++ {
+						if args[k] == cur.id {
+							passedAsData = true
+							break
+						}
+					}
+					if !passedAsData {
+						continue
+					}
+				}
+				return true
+			case mir.OpGoSpawn, mir.OpDeferPush:
 				// If cur is ONLY passed as the trailing Mem token, it does not escape!
 				if uv.Op.RequiresMem() && len(args) > 0 && args[len(args)-1] == cur.id {
 					passedAsData := false

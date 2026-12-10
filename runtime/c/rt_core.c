@@ -70,19 +70,22 @@ __attribute__((weak)) double roundeven(double x) {
 }
 #endif
 
-// Cooperative preemption flag polled at loop headers / strip-mined chunk boundaries.
-_Atomic int32_t __llgo2_preempt_flag = 0;
+// Cooperative preemption, write-barrier, and GC STW flags.
+// Keep all three read-mostly flags together on their own 128-byte cache line (matching
+// Apple Silicon L1/L2 line size and covering 64-byte x86_64/ARM64 lines), isolated
+// from frequently-mutated counters like g_detached_m_count / __llgo2_sysmon_tick_count
+// / g_idle_p_count so cross-core atomic updates never bounce hot loop or WB checks.
+_Alignas(128) _Atomic int32_t __llgo2_preempt_flag = 0;
+_Atomic uint32_t __llgo2_wb_enabled = 0;
+_Atomic uint32_t __llgo2_gc_stw_active = 0;
 
 // Static read-only tables for zero-allocation interface boxing (bool, uint8,
 // small integers 0..255, and compile-time zero values <= 64 bytes).
 const uint64_t __llgo2_staticuint64s[256] = LLGO2_STATIC_UINT64S_INIT;
 const uint64_t __llgo2_zero_val64[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
 
-// Concurrent tri-color hybrid write-barrier enable flag (0 = idle, 1 = concurrent mark active).
-_Atomic uint32_t __llgo2_wb_enabled = 0;
-
 // Diagnostic counter tracking default-safe enterC/exitC transitions.
-_Atomic int64_t __llgo2_cwrap_count = 0;
+_Alignas(128) _Atomic int64_t __llgo2_cwrap_count = 0;
 _Atomic int64_t __llgo2_in_c_count = 0;
 _Atomic int64_t __llgo2_sysmon_tick_count = 0;
 
@@ -134,7 +137,6 @@ LLGO2_RT_DEF void* __llgo2_cgo_traceback_fn = NULL;
 LLGO2_RT_DEF void* __llgo2_cgo_context_fn = NULL;
 LLGO2_RT_DEF void* __llgo2_cgo_symbolizer_fn = NULL;
 LLGO2_RT_DEF uintptr_t __llgo2_sigpanic_trampoline_pc = 0;
-_Atomic uint32_t __llgo2_gc_stw_active = 0;
 
 LLGO2_GC_MOST_CC void __llgo2_gc_safepoint(void) {
 #if LLGO2_HAS_PTHREAD
@@ -245,12 +247,14 @@ llgo2_gc_frame** __llgo2_gc_push_r1(llgo2_gc_frame* f, uint64_t k_pd, void* base
     if (k == 1u) {
         s[0] = NULL;
     } else if (k == 2u) {
-        s[0] = NULL;
-        s[1] = NULL;
-    } else if (k > 2u) {
-        void* volatile* vs = (void* volatile*)s;
+        s[0] = NULL; s[1] = NULL;
+    } else if (k == 3u) {
+        s[0] = NULL; s[1] = NULL; s[2] = NULL;
+    } else if (k == 4u) {
+        s[0] = NULL; s[1] = NULL; s[2] = NULL; s[3] = NULL;
+    } else if (k > 4u) {
         for (uint32_t i = 0; i < k; i++) {
-            vs[i] = NULL;
+            s[i] = NULL;
         }
     }
     llgo2_gc_range_root* rg = (llgo2_gc_range_root*)(s + k);
@@ -272,9 +276,16 @@ llgo2_gc_frame** __llgo2_gc_push_kr(llgo2_gc_frame* f, uint64_t kr) {
     f->prev = *slot;
     f->nslots = k;
     f->nranges = r;
-    void* volatile* vs = (void* volatile*)((uint8_t*)f + sizeof(llgo2_gc_frame));
-    for (uint32_t i = 0; i < k; i++) {
-        vs[i] = NULL;
+    void** s = (void**)((uint8_t*)f + sizeof(llgo2_gc_frame));
+    if (k <= 4u) {
+        if (k >= 1u) s[0] = NULL;
+        if (k >= 2u) s[1] = NULL;
+        if (k >= 3u) s[2] = NULL;
+        if (k >= 4u) s[3] = NULL;
+    } else {
+        for (uint32_t i = 0; i < k; i++) {
+            s[i] = NULL;
+        }
     }
     *slot = f;
     return slot;
@@ -337,7 +348,22 @@ void __llgo2_coro_init_hdr(void* frame, void* resume_fn) {
 void __llgo2_coro_scrub(void* frame, int64_t ptrdata) {
     if (!frame) return;
     llgo2_coro_frame_hdr* h = (llgo2_coro_frame_hdr*)frame;
-    if (h->child != NULL) {
+    llgo2_coro_frame_hdr* completed_child = h->child;
+    if ((h->flags & LLGO2_CORO_FLAG_CFRAME) != 0u) {
+        llgo2_cframe_hdr* ch = (llgo2_cframe_hdr*)((uint8_t*)frame - sizeof(llgo2_cframe_hdr));
+        ch->bitmap = 0u;
+        h->child = NULL;
+        if (ptrdata > (int64_t)sizeof(llgo2_coro_frame_hdr)) {
+            void* p = (uint8_t*)frame + sizeof(llgo2_coro_frame_hdr);
+            int64_t n = ptrdata - (int64_t)sizeof(llgo2_coro_frame_hdr);
+            memset(p, 0, (size_t)n);
+        }
+        if (completed_child != NULL && (completed_child->flags & LLGO2_CORO_FLAG_CFRAME) != 0u) {
+            llgo2_cframe_free(completed_child);
+        }
+        return;
+    }
+    if (completed_child != NULL) {
         llgo2_wb_ptr((void**)&h->child, NULL);
         h->child = NULL;
     }
@@ -346,6 +372,9 @@ void __llgo2_coro_scrub(void* frame, int64_t ptrdata) {
         int64_t n = ptrdata - (int64_t)sizeof(llgo2_coro_frame_hdr);
         llgo2_wb_range(p, n);
         memset(p, 0, (size_t)n);
+    }
+    if (completed_child != NULL && (completed_child->flags & LLGO2_CORO_FLAG_CFRAME) != 0u) {
+        llgo2_cframe_free(completed_child);
     }
 }
 
@@ -401,8 +430,14 @@ void __llgo2_coro_await_child(void* child, void* ret_buf) {
 }
 
 void __llgo2_coro_set_susp_wb(void* frame, int64_t ptrdata) {
-    if (frame && ptrdata > 0) {
-        llgo2_wb_range(frame, ptrdata);
+    if (frame) {
+        llgo2_coro_frame_hdr* h = (llgo2_coro_frame_hdr*)frame;
+        if ((h->flags & LLGO2_CORO_FLAG_CFRAME) != 0u) {
+            llgo2_cframe_hdr* ch = (llgo2_cframe_hdr*)((uint8_t*)frame - sizeof(llgo2_cframe_hdr));
+            ch->bitmap = ch->saved_bm;
+        } else if (ptrdata > 0) {
+            llgo2_wb_range(frame, ptrdata);
+        }
     }
     __llgo2_tls.susp_frame = (llgo2_coro_frame_hdr*)frame;
 }
@@ -413,8 +448,14 @@ void __llgo2_coro_save_frame(void* frame, const void* local_frame, int64_t nbyte
                (const uint8_t*)local_frame + sizeof(llgo2_coro_frame_hdr),
                (size_t)nbytes);
     }
-    if (frame && ptrdata > 0) {
-        llgo2_wb_range(frame, ptrdata);
+    if (frame) {
+        llgo2_coro_frame_hdr* h = (llgo2_coro_frame_hdr*)frame;
+        if ((h->flags & LLGO2_CORO_FLAG_CFRAME) != 0u) {
+            llgo2_cframe_hdr* ch = (llgo2_cframe_hdr*)((uint8_t*)frame - sizeof(llgo2_cframe_hdr));
+            ch->bitmap = ch->saved_bm;
+        } else if (ptrdata > 0) {
+            llgo2_wb_range(frame, ptrdata);
+        }
     }
     __llgo2_tls.susp_frame = (llgo2_coro_frame_hdr*)frame;
 }
@@ -624,9 +665,224 @@ void __llgo2_dstack_unwind_to(llgo2_dstack_frame* target) {
     }
 }
 
+// --- Per-G LIFO-Rewind Coroutine Suspension Frame Arena (llgo2_cframe) ---
+// Allocates <=512B stackless coroutine suspension frames from a tiny per-G bump
+// chunk (512B initial, 2048B overflow), globally pooled like dstack_chunk.
+// Eliminates GC heap allocations and write barriers on every goroutine suspend/resume.
+
+#define LLGO2_CFRAME_INIT_BYTES 512u
+#define LLGO2_CFRAME_OVF_BYTES  2048u
+#define LLGO2_CFRAME_POOL_MAX   256
+
+static llgo2_fast_mutex    g_cframe_pool_mu = { 0 };
+static llgo2_cframe_chunk* g_cframe_init_pool = NULL;
+static int32_t             g_cframe_init_count = 0;
+static llgo2_cframe_chunk* g_cframe_ovf_pool = NULL;
+static int32_t             g_cframe_ovf_count = 0;
+
+static llgo2_cframe_chunk* cframe_alloc_chunk(size_t min_payload, bool prefer_init) {
+    size_t hdr_aligned = (sizeof(llgo2_cframe_chunk) + 15u) & ~(size_t)15u;
+    uint32_t kind = 0u;
+    size_t total = hdr_aligned + min_payload;
+    if (prefer_init && total <= LLGO2_CFRAME_INIT_BYTES) {
+        kind = 1u;
+        total = LLGO2_CFRAME_INIT_BYTES;
+    } else if (total <= LLGO2_CFRAME_OVF_BYTES) {
+        kind = 2u;
+        total = LLGO2_CFRAME_OVF_BYTES;
+    }
+    if (kind != 0u) {
+        llgo2_fast_lock(&g_cframe_pool_mu);
+        llgo2_cframe_chunk** head = (kind == 1u) ? &g_cframe_init_pool : &g_cframe_ovf_pool;
+        int32_t* cnt = (kind == 1u) ? &g_cframe_init_count : &g_cframe_ovf_count;
+        llgo2_cframe_chunk* ch = *head;
+        if (ch != NULL) {
+            *head = ch->next;
+            (*cnt)--;
+            llgo2_fast_unlock(&g_cframe_pool_mu);
+            ch->prev = NULL;
+            ch->next = NULL;
+            ch->saved_sp = ch->base;
+            ch->saved_top = NULL;
+            LLGO2_TSAN_ACQUIRE(ch);
+            return ch;
+        }
+        llgo2_fast_unlock(&g_cframe_pool_mu);
+    }
+    uint8_t* raw = (uint8_t*)malloc(total);
+    if (!raw) {
+        fprintf(stderr, "llgo2: out of memory allocating cframe chunk (%zu bytes)\n", total);
+        abort();
+    }
+    llgo2_cframe_chunk* ch = (llgo2_cframe_chunk*)raw;
+    ch->prev = NULL;
+    ch->next = NULL;
+    ch->base = raw + hdr_aligned;
+    ch->end = raw + total;
+    ch->saved_sp = ch->base;
+    ch->saved_top = NULL;
+    ch->pool_kind = kind;
+    ch->_pad = 0u;
+    return ch;
+}
+
+static void cframe_free_one_chunk(llgo2_cframe_chunk* ch) {
+    if (!ch) return;
+    if (ch->pool_kind == 1u || ch->pool_kind == 2u) {
+        llgo2_fast_lock(&g_cframe_pool_mu);
+        llgo2_cframe_chunk** head = (ch->pool_kind == 1u) ? &g_cframe_init_pool : &g_cframe_ovf_pool;
+        int32_t* cnt = (ch->pool_kind == 1u) ? &g_cframe_init_count : &g_cframe_ovf_count;
+        if (*cnt < LLGO2_CFRAME_POOL_MAX) {
+            ch->prev = NULL;
+            ch->next = *head;
+            ch->saved_sp = ch->base;
+            ch->saved_top = NULL;
+            LLGO2_TSAN_RELEASE(ch);
+            *head = ch;
+            (*cnt)++;
+            llgo2_fast_unlock(&g_cframe_pool_mu);
+            return;
+        }
+        llgo2_fast_unlock(&g_cframe_pool_mu);
+    }
+    free(ch);
+}
+
+static void cframe_release_forward_chain(llgo2_cframe_chunk* ch) {
+    while (ch) {
+        llgo2_cframe_chunk* nxt = ch->next;
+        cframe_free_one_chunk(ch);
+        ch = nxt;
+    }
+}
+
+LLGO2_RT_DEF void llgo2_cframe_release_all(llgo2_cframe_chunk* cur) {
+    if (!cur) return;
+    cframe_release_forward_chain(cur->next);
+    cur->next = NULL;
+    while (cur) {
+        llgo2_cframe_chunk* prv = cur->prev;
+        cframe_free_one_chunk(cur);
+        cur = prv;
+    }
+}
+
+static void cframe_pop_chunk_slow(llgo2_tls_state* tls, llgo2_cframe_hdr* top) {
+    tls->cframe_top = top->prev;
+    llgo2_cframe_chunk* nc = tls->cframe_cur;
+    if (nc != NULL && nc->prev != NULL) {
+        llgo2_cframe_chunk* prv = nc->prev;
+        if (nc->next != NULL) {
+            cframe_release_forward_chain(nc->next);
+            nc->next = NULL;
+        }
+        nc->saved_sp = nc->base;
+        nc->saved_top = NULL;
+        tls->cframe_cur = prv;
+        tls->cframe_sp = prv->saved_sp;
+        tls->cframe_end = prv->end;
+    } else if (nc != NULL) {
+        tls->cframe_sp = nc->base;
+        tls->cframe_end = nc->end;
+    } else {
+        tls->cframe_sp = NULL;
+        tls->cframe_end = NULL;
+    }
+}
+
+void* __llgo2_coro_alloc_frame(int64_t size, int64_t ptrdata, uint64_t bitmap, void* resume_fn) {
+    llgo2_tls_state* tls = &__llgo2_tls;
+    if (__builtin_expect(size > 0 && size <= 512 && ptrdata <= 512 && tls->cur_coro != NULL, 1)) {
+        uint64_t pay_aligned = ((uint64_t)size + 7u) & ~(uint64_t)7u;
+        uint64_t total_aligned = (sizeof(llgo2_cframe_hdr) + pay_aligned + 15u) & ~(uint64_t)15u;
+        llgo2_cframe_hdr* ch = NULL;
+        uint16_t chunk_flag = 0u;
+        if (__builtin_expect(tls->cframe_sp != NULL &&
+                             (uint64_t)(tls->cframe_end - tls->cframe_sp) >= total_aligned, 1)) {
+            ch = (llgo2_cframe_hdr*)tls->cframe_sp;
+            tls->cframe_sp += total_aligned;
+        } else {
+            llgo2_cframe_chunk* old_ch = tls->cframe_cur;
+            if (old_ch != NULL) {
+                old_ch->saved_sp = tls->cframe_sp;
+            }
+            llgo2_cframe_chunk* nc = NULL;
+            if (old_ch != NULL && old_ch->next != NULL &&
+                (uint64_t)(old_ch->next->end - old_ch->next->base) >= total_aligned) {
+                nc = old_ch->next;
+                nc->saved_sp = nc->base;
+                nc->saved_top = NULL;
+            } else {
+                if (old_ch != NULL && old_ch->next != NULL) {
+                    cframe_release_forward_chain(old_ch->next);
+                    old_ch->next = NULL;
+                }
+                nc = cframe_alloc_chunk((size_t)total_aligned, old_ch == NULL);
+                nc->prev = old_ch;
+                if (old_ch != NULL) {
+                    old_ch->next = nc;
+                }
+            }
+            tls->cframe_cur = nc;
+            tls->cframe_end = nc->end;
+            ch = (llgo2_cframe_hdr*)nc->base;
+            tls->cframe_sp = nc->base + total_aligned;
+            chunk_flag = (old_ch != NULL) ? 2u : 0u;
+        }
+        ch->prev = tls->cframe_top;
+        ch->bitmap = bitmap;
+        ch->saved_bm = bitmap;
+        ch->nwords = (uint32_t)(pay_aligned >> 3);
+        ch->flags = chunk_flag;
+        ch->_pad = 0u;
+        tls->cframe_top = ch;
+        uint8_t* payload = (uint8_t*)ch + sizeof(llgo2_cframe_hdr);
+        memset(payload, 0, (size_t)size);
+        llgo2_coro_frame_hdr* h = (llgo2_coro_frame_hdr*)payload;
+        h->child = NULL;
+        h->resume_fn = (llgo2_coro_resume_fn)resume_fn;
+        h->state = 0;
+        h->flags = LLGO2_CORO_FLAG_CFRAME;
+        return (void*)payload;
+    }
+    void* frame = __llgo2_alloc_gc(size, ptrdata, bitmap);
+    llgo2_coro_frame_hdr* h = (llgo2_coro_frame_hdr*)frame;
+    h->child = NULL;
+    h->resume_fn = (llgo2_coro_resume_fn)resume_fn;
+    h->state = 0;
+    h->flags = 0u;
+    return frame;
+}
+
+LLGO2_RT_DEF void llgo2_cframe_free(void* frame) {
+    llgo2_coro_frame_hdr* h = (llgo2_coro_frame_hdr*)frame;
+    while (h != NULL && (h->flags & LLGO2_CORO_FLAG_CFRAME) != 0u) {
+        llgo2_coro_frame_hdr* child = h->child;
+        h->child = NULL;
+        llgo2_cframe_hdr* ch = (llgo2_cframe_hdr*)((uint8_t*)h - sizeof(llgo2_cframe_hdr));
+        ch->bitmap = 0u;
+        ch->flags |= 1u;
+        h = child;
+    }
+    llgo2_tls_state* tls = &__llgo2_tls;
+    while (tls->cframe_top != NULL && (tls->cframe_top->flags & 1u) != 0u) {
+        llgo2_cframe_hdr* top = tls->cframe_top;
+        if ((top->flags & 2u) != 0u) {
+            cframe_pop_chunk_slow(tls, top);
+        } else {
+            tls->cframe_top = top->prev;
+            tls->cframe_sp = (uint8_t*)top;
+        }
+    }
+}
+
 int32_t __llgo2_coro_resume_child(void* child, void* ret_out) {
     llgo2_coro_frame_hdr* h = (llgo2_coro_frame_hdr*)child;
-    return h->resume_fn(child, ret_out);
+    int32_t st = h->resume_fn(child, ret_out);
+    if (st == 0 && (h->flags & LLGO2_CORO_FLAG_CFRAME) != 0u) {
+        llgo2_cframe_free(child);
+    }
+    return st;
 }
 LLGO2_RT_DEF _Atomic int32_t  g_idle_p_count = 0;
 LLGO2_RT_DEF _Atomic int32_t  g_spinning_m_count = 0;
@@ -881,10 +1137,8 @@ void* __llgo2_alloc(int64_t size) {
     return __llgo2_alloc_gc(size, 0, 0);
 }
 
-static LLGO2_TLS uint64_t tls_llgo2_rand_state = 0;
-
 uint64_t* __llgo2_tls_rand_state(void) {
-    return &tls_llgo2_rand_state;
+    return &__llgo2_tls.rand_state;
 }
 
 // Minimal C primitives backing Go-implemented runtime/synctest (rt_synctest.c migrated to Go).
