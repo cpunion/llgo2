@@ -281,6 +281,7 @@ static int32_t yield_leaf_resume(void* leaf_frame, void* ret_out) {
 
 static _Atomic int32_t g_gmp_rq_len;
 static _Atomic int32_t g_p_waiters = 0;
+static _Atomic uint32_t g_p_idle_seq = 0;
 static inline bool p_has_work(llgo2_p* p);
 
 void __llgo2_yield(void) {
@@ -762,6 +763,7 @@ static inline llgo2_p* p_try_acquire_slot(int32_t idx) {
         }
         atomic_fetch_sub_explicit(&g_idle_p_count, 1, memory_order_relaxed);
         atomic_fetch_or_explicit(&g_active_p_mask, 1ULL << (uint32_t)idx, memory_order_release);
+        LLGO2_TSAN_ACQUIRE(p);
         return p;
     }
     return NULL;
@@ -818,9 +820,14 @@ static void p_release_common(llgo2_m_state* m, llgo2_p* p, bool clear_handoffs, 
     } else {
         atomic_fetch_and_explicit(&g_active_p_mask, ~(1ULL << (uint32_t)p->id), memory_order_release);
     }
+    LLGO2_TSAN_RELEASE(p);
     atomic_store_explicit(&p->status, LLGO2_P_IDLE, memory_order_release);
     if (p->id < np) {
         atomic_fetch_add_explicit(&g_idle_p_count, 1, memory_order_seq_cst);
+        if (__builtin_expect(atomic_load_explicit(&g_p_waiters, memory_order_relaxed) > 0, 0)) {
+            atomic_fetch_add_explicit(&g_p_idle_seq, 1u, memory_order_release);
+            llgo2_futex_wake(&g_p_idle_seq, 1);
+        }
     }
     if (drained || (wake_on_any_work && (p_work || atomic_load_explicit(&g_gmp_rq_len, memory_order_acquire) > 0))) {
         gmp_wakep();
@@ -1695,6 +1702,7 @@ void llgo2_coro_park_on_m_fallback(llgo2_coro* cur, void* ret_out) {
     }
 #endif
     __atomic_store_n(&cur->park_on_m, 0u, __ATOMIC_RELEASE);
+    LLGO2_TSAN_ACQUIRE(cur);
     atomic_store_explicit(&cur->g_state, LLGO2_G_RUNNING, memory_order_release);
     atomic_store_explicit(&cur->wait_reason, LLGO2_WAIT_RUNNING, memory_order_relaxed);
     if (cur->leaf_frame.resume_fn) {
@@ -1933,7 +1941,8 @@ LLGO2_RT_DEF void llgo2_p_reacquire_from_syscall(llgo2_m_state* m) {
         return;
     }
     atomic_fetch_add_explicit(&g_p_waiters, 1, memory_order_seq_cst);
-    for (;;) {
+    for (int spins = 0; ; spins++) {
+        uint32_t seq = atomic_load_explicit(&g_p_idle_seq, memory_order_acquire);
         if (__builtin_expect(atomic_load_explicit(&g_gc_stw_active, memory_order_relaxed) != 0u, 0)) {
             llgo2_gc_wait_stw_done();
         }
@@ -1947,7 +1956,13 @@ LLGO2_RT_DEF void llgo2_p_reacquire_from_syscall(llgo2_m_state* m) {
             atomic_store_explicit(&m->cur_p, p, memory_order_release);
             return;
         }
-        llgo2_os_yield();
+        if (spins < 16) {
+            llgo2_cpu_pause();
+        } else {
+            llgo2_m_enter_gc_idle(m);
+            llgo2_futex_wait_timeout(&g_p_idle_seq, seq, 250000LL);
+            llgo2_m_exit_gc_idle(m);
+        }
     }
 }
 

@@ -86,17 +86,26 @@ void __llgo2_godebug_env(const char** out_ptr, int64_t* out_len) {
 
 bool __llgo2_atomic_cas_ptr(void** addr, void* old_val, void* new_val) {
     llgo2_wb_ptr(addr, new_val);
-    return __atomic_compare_exchange_n(addr, &old_val, new_val, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    LLGO2_TSAN_RELEASE(addr);
+    if (__atomic_compare_exchange_n(addr, &old_val, new_val, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        LLGO2_TSAN_ACQUIRE(addr);
+        return true;
+    }
+    return false;
 }
 
 void __llgo2_atomic_store_ptr(void** addr, void* val) {
     llgo2_wb_ptr(addr, val);
+    LLGO2_TSAN_RELEASE(addr);
     __atomic_store_n(addr, val, __ATOMIC_SEQ_CST);
 }
 
 void* __llgo2_atomic_swap_ptr(void** addr, void* new_val) {
     llgo2_wb_ptr(addr, new_val);
-    return __atomic_exchange_n(addr, new_val, __ATOMIC_SEQ_CST);
+    LLGO2_TSAN_RELEASE(addr);
+    void* prev = __atomic_exchange_n(addr, new_val, __ATOMIC_SEQ_CST);
+    LLGO2_TSAN_ACQUIRE(addr);
+    return prev;
 }
 
 int64_t __llgo2_nanotime(void) {
@@ -583,6 +592,7 @@ int64_t __llgo2_proc_pin(void) {
     if (np > 64) np = 64;
     int32_t pid = (int32_t)(tls_pin_tid % np);
     llgo2_fast_lock(&g_pin_mu[pid]);
+    LLGO2_TSAN_ACQUIRE(&g_pin_mu[pid]);
     if (m) {
         m->pin_pid = pid;
         m->pin_depth = 1;
@@ -601,6 +611,7 @@ void __llgo2_proc_unpin(void) {
     m->pin_depth--;
     if (m->pin_depth == 0 && __builtin_expect(m->pin_locked != 0, 0)) {
         m->pin_locked = 0;
+        LLGO2_TSAN_RELEASE(&g_pin_mu[m->pin_pid]);
         llgo2_fast_unlock(&g_pin_mu[m->pin_pid]);
     }
 #endif

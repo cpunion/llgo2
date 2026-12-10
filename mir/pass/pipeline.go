@@ -38,6 +38,7 @@ type Options struct {
 	EscapeSummary        func(sym string) FuncEscapeSummary                // Optional rich Go/LLGo-style interprocedural summary
 	IfaceEscapeSummary   func(methodName string, numParams int) FuncEscapeSummary // Optional closed-world interface method escape summary
 	UniqueIfaceImpl      func(ifaceSlotKey string) string                  // Optional closed-world RTA unique concrete method symbol for CanonicalIfaceSlotKey
+	NoNormalSafepoint    func(sym string) bool                             // Optional whole-program acyclic pure leaf predicate (no loops, allocs, blocking, or recursion)
 }
 
 // DefaultOptions returns the standard pass configuration for optLevel.
@@ -111,7 +112,7 @@ func RunFunc(fn *mir.Func, types []hir.TypeDesc, opts Options, stats *Stats) err
 		}
 	}
 	if opts.EnableStripMin {
-		runStripMining(fn, stats)
+		runStripMining(fn, opts.NoNormalSafepoint, stats)
 		if opts.VerifyAfter {
 			if err := mir.Verify(fn); err != nil {
 				return err

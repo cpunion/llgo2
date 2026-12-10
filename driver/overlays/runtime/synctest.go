@@ -405,6 +405,7 @@ func synctestFireTimersDue(b unsafe.Pointer, now int64) bool {
 			continue
 		}
 		if rt.bubble == b && rt.when <= now {
+			rtTSanAcquire(unsafe.Pointer(rt))
 			f := rt.f
 			arg := rt.arg
 			delta := now - rt.when

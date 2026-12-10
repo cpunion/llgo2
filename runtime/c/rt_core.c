@@ -163,6 +163,7 @@ LLGO2_RT_DEF LLGO2_COLD_SIZE LLGO2_GC_MOST_CC void llgo2_gc_wait_stw_done(void) 
             }
         }
     }
+    LLGO2_TSAN_ACQUIRE(&g_gc_stw_active);
 }
 
 // Unified TLS accessor + precise shadow-stack push/pop/top/restore helpers.
@@ -838,27 +839,42 @@ int64_t __llgo2_time_ns(void) {
 
 bool __llgo2_mutex_trylock(int64_t* state) {
     int64_t expected = 0;
-    return atomic_compare_exchange_strong((_Atomic int64_t*)state, &expected, 1);
+    if (atomic_compare_exchange_strong((_Atomic int64_t*)state, &expected, 1)) {
+        LLGO2_TSAN_ACQUIRE(state);
+        return true;
+    }
+    return false;
 }
 
 void __llgo2_mutex_unlock(int64_t* state) {
+    LLGO2_TSAN_RELEASE(state);
     atomic_store((_Atomic int64_t*)state, 0);
 }
 
 void __llgo2_wg_add(int64_t* state, int64_t delta) {
+    LLGO2_TSAN_RELEASE(state);
     atomic_fetch_add((_Atomic int64_t*)state, delta);
 }
 
 bool __llgo2_wg_is_zero(int64_t* state) {
-    return atomic_load((_Atomic int64_t*)state) <= 0;
+    if (atomic_load((_Atomic int64_t*)state) <= 0) {
+        LLGO2_TSAN_ACQUIRE(state);
+        return true;
+    }
+    return false;
 }
 
 int64_t __llgo2_atomic_add64(int64_t* p, int64_t delta) {
-    return atomic_fetch_add((_Atomic int64_t*)p, delta) + delta;
+    LLGO2_TSAN_RELEASE(p);
+    int64_t r = atomic_fetch_add((_Atomic int64_t*)p, delta) + delta;
+    LLGO2_TSAN_ACQUIRE(p);
+    return r;
 }
 
 int64_t __llgo2_atomic_load64(int64_t* p) {
-    return atomic_load((_Atomic int64_t*)p);
+    int64_t r = atomic_load((_Atomic int64_t*)p);
+    LLGO2_TSAN_ACQUIRE(p);
+    return r;
 }
 
 void* __llgo2_alloc(int64_t size) {

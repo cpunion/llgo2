@@ -60,6 +60,7 @@ bool isKnownNonSafepointCallee(const llvm::Function* Callee) {
         "__llgo2_atomic_add64", "__llgo2_atomic_load64", "__llgo2_atomic_cas_ptr",
         "__llgo2_atomic_store_ptr", "__llgo2_atomic_swap_ptr",
         "__llgo2_mutex_trylock", "__llgo2_mutex_unlock", "__llgo2_wg_add", "__llgo2_wg_is_zero",
+        "__tsan_acquire", "__tsan_release",
         "__llgo2_enter_c",
         "internal/bytealg.IndexByte", "internal/bytealg.IndexByteString",
         "internal/bytealg.Compare", "internal/bytealg.Equal",
@@ -2146,7 +2147,7 @@ void lowerFunctionGCFrame(llvm::Function& F,
     bool hasNonScopedLazy = useLazyPush && (lazyPushAtCB.size() > scopedPushPopCB.size());
     if (useLazyPush) {
         if (!coroTlsArg && hasNonScopedLazy) {
-            gcSlotAI = eb.CreateAlloca(ptrTy, nullptr, "gc.slot.ptr");
+            gcSlotAI = allocaB.CreateAlloca(ptrTy, nullptr, "gc.slot.ptr");
             if (!lpads.empty()) {
                 eb.CreateStore(nullPtr, gcSlotAI)->setVolatile(true);
             }

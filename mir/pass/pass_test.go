@@ -1389,3 +1389,82 @@ func TestWave3ProveBCEExpandedPatterns(t *testing.T) {
 		}
 	})
 }
+
+func TestStripMiningPureLeafAndGuardSplit(t *testing.T) {
+	spec := &target.Spec{PointerSize: 8}
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},
+		{Kind: hir.TypeBool, Size: 1, Align: 1},
+		{Kind: hir.TypeInt, Size: 8, Align: 8},
+	}
+
+	buildLoop := func(callee string, guardSplit bool) (*mir.Func, mir.ValueID) {
+		fn := mir.NewFunc("pkg.eval", spec)
+		m0 := fn.Emit(0, mir.OpInitMem, 0, 0, "mem0", mir.FlagIsMem, 1)
+		n := fn.Emit(0, mir.OpParam, 2, 0, "n", 0, 1)
+		c0 := fn.Emit(0, mir.OpConstInt, 2, 0, "", 0, 1)
+		c1 := fn.Emit(0, mir.OpConstInt, 2, 1, "", 0, 1)
+
+		hdr := fn.NewBlock("for.hdr")
+		var trap, condBlk mir.BlockID
+		if guardSplit {
+			trap = fn.NewBlock("div.trap")
+			condBlk = fn.NewBlock("div.ok")
+		} else {
+			condBlk = hdr
+		}
+		body := fn.NewBlock("for.body")
+		exit := fn.NewBlock("for.exit")
+		fn.SetJump(0, hdr)
+
+		iPhi := fn.Emit(hdr, mir.OpPhi, 2, 0, "i", 0, 2, c0, c0)
+		memPhi := fn.Emit(hdr, mir.OpPhi, 0, 0, "mem", mir.FlagIsMem, 2, m0, m0)
+		if guardSplit {
+			isZero := fn.Emit(hdr, mir.OpCmpEq, 1, 0, "", 0, 2, n, c0)
+			fn.SetBranch(hdr, isZero, trap, condBlk)
+			fn.Blocks[trap].Term = mir.TermUnreachable
+		}
+		cond := fn.Emit(condBlk, mir.OpCmpLt, 1, 0, "", 0, 2, iPhi, n)
+		fn.SetBranch(condBlk, cond, body, exit)
+
+		preempt := fn.Emit(body, mir.OpPreemptCheck, 0, 0, "", mir.FlagInLoop, 3, memPhi)
+		curMem := preempt
+		if callee != "" {
+			curMem = fn.Emit(body, mir.OpCall, 2, 0, callee, 0, 3, iPhi, curMem)
+		}
+		iNext := fn.Emit(body, mir.OpAdd, 2, 0, "", 0, 4, iPhi, c1)
+		fn.SetJump(body, hdr)
+		fn.Args[fn.Values[iPhi].ArgOff+1] = iNext
+		fn.Args[fn.Values[memPhi].ArgOff+1] = curMem
+		fn.SetReturn(exit, iPhi, memPhi)
+		return fn, preempt
+	}
+
+	t.Run("pure_leaf_and_guard_split_stripped", func(t *testing.T) {
+		fn, preempt := buildLoop("pkg.leafHelper", true)
+		opts := DefaultOptions(2)
+		opts.NoNormalSafepoint = func(sym string) bool { return sym == "pkg.leafHelper" }
+		var stats Stats
+		if err := RunFunc(fn, types, opts, &stats); err != nil {
+			t.Fatal(err)
+		}
+		if fn.Values[preempt].AuxInt <= 0 {
+			t.Fatalf("expected guard-split pure-leaf loop to strip-mine, got AuxInt=%d", fn.Values[preempt].AuxInt)
+		}
+	})
+
+	t.Run("non_leaf_and_self_recursive_not_stripped", func(t *testing.T) {
+		for _, callee := range []string{"pkg.unknownCall", "pkg.eval"} {
+			fn, preempt := buildLoop(callee, true)
+			opts := DefaultOptions(2)
+			opts.NoNormalSafepoint = func(sym string) bool { return sym == "pkg.eval" }
+			var stats Stats
+			if err := RunFunc(fn, types, opts, &stats); err != nil {
+				t.Fatal(err)
+			}
+			if fn.Values[preempt].AuxInt > 0 {
+				t.Fatalf("callee %q must NOT be strip-mined, got AuxInt=%d", callee, fn.Values[preempt].AuxInt)
+			}
+		}
+	})
+}

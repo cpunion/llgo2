@@ -100,6 +100,14 @@ func rtMutexTryLock(state *int64) bool
 //go:linkname rtMutexUnlock C.__llgo2_mutex_unlock
 func rtMutexUnlock(state *int64)
 
+//llgo:nonblocking
+//go:linkname rtTSanAcquire C.__llgo2_tsan_acquire
+func rtTSanAcquire(addr unsafe.Pointer)
+
+//llgo:nonblocking
+//go:linkname rtTSanRelease C.__llgo2_tsan_release
+func rtTSanRelease(addr unsafe.Pointer)
+
 //go:linkname rtAtomicLoadAcq32 internal/runtime/atomic.LoadAcq
 func rtAtomicLoadAcq32(ptr *uint32) uint32
 

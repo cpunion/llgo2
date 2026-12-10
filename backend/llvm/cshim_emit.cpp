@@ -1,4 +1,6 @@
 #include "cshim_internal.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include <unordered_set>
 
 #include <functional>
 
@@ -1262,7 +1264,42 @@ int llgo2_compile_unit(llgo2_session* sess,
         }
 
         std::unordered_map<uint32_t, unsigned> slotParamIdx;
-        if (fullDebug && sp) {
+        std::unordered_set<uint32_t> skipZeroInitAlloca;
+        if (!wf.blocks.empty()) {
+            std::unordered_set<uint32_t> seenAlloc;
+            std::unordered_set<uint32_t> dirtyAlloc;
+            for (uint32_t vid : wf.blocks[0].values) {
+                const auto& v = wf.values[vid];
+                if (v.op == OpAlloc) {
+                    seenAlloc.insert(vid);
+                    continue;
+                }
+                if (v.op == OpStore && v.arg_len >= 2) {
+                    uint32_t dstId = wf.args[v.arg_off];
+                    uint32_t valId = wf.args[v.arg_off + 1];
+                    if (dstId < wf.values.size() && valId < wf.values.size() &&
+                        wf.values[dstId].op == OpAlloc && wf.values[valId].op == OpParam) {
+                        if (fullDebug && sp) {
+                            slotParamIdx[dstId] = static_cast<unsigned>(wf.values[valId].aux_int) + 1;
+                        }
+                        if (seenAlloc.count(dstId) && !dirtyAlloc.count(dstId)) {
+                            skipZeroInitAlloca.insert(dstId);
+                        }
+                        dirtyAlloc.insert(dstId);
+                        continue;
+                    }
+                }
+                if (v.op == OpInitMem || v.op == OpParam ||
+                    v.op == OpConstInt || v.op == OpConstBool || v.op == OpConstFloat ||
+                    v.op == OpConstComplex || v.op == OpConstString || v.op == OpConstNil) {
+                    continue;
+                }
+                // Stop prologue scan at the first non-prologue operation (call/load/branch/etc.)
+                // so any subsequent store cannot leave an uninitialized slot visible at a safepoint.
+                break;
+            }
+        }
+        if (fullDebug && sp && slotParamIdx.empty()) {
             for (const auto& v : wf.values) {
                 if (v.op == OpStore && v.arg_len >= 2) {
                     uint32_t dstId = wf.args[v.arg_off];
@@ -1839,34 +1876,47 @@ int llgo2_compile_unit(llgo2_session* sess,
                         break;
                     case OpAlloc: {
                         if (lty->isVoidTy()) lty = ul.wordIntTy();
-                        llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
+                        llvm::BasicBlock& entryBB = llfn->getEntryBlock();
+                        llvm::IRBuilder<> eb(&entryBB, entryBB.begin());
                         auto* ai = eb.CreateAlloca(lty, nullptr, wv.aux_sym);
                         if (wv.aux_sym.rfind(".coro.ret", 0) == 0) {
                             // Survive ThinLTO DiscardValueNames so late GC lowering always elides
                             // rooting write-only-on-exit coroutine return slots.
                             ai->setMetadata("llgo2.no_gc_root", llvm::MDNode::get(sess->ctx, {}));
                         }
+                        // Keep all static allocas grouped contiguously at the top of the entry
+                        // block, emitting zero-initializations after the alloca cluster (and
+                        // skipping redundant zero-init on entry-prologue parameter slots).
+                        auto initIt = entryBB.begin();
+                        while (initIt != entryBB.end() &&
+                               (llvm::isa<llvm::AllocaInst>(&*initIt) ||
+                                llvm::isa<llvm::DbgInfoIntrinsic>(&*initIt))) {
+                            ++initIt;
+                        }
                         llvm::Instruction* initSt = nullptr;
-                        if (lty->isAggregateType() && lty->isSized() &&
-                            mod.getDataLayout().getTypeAllocSize(lty) > 64) {
-                            uint64_t sz = mod.getDataLayout().getTypeAllocSize(lty);
-                            if (sz > 128 && !ul.is_wasm && !ul.is_embedded) {
-                                auto* i32Ty = llvm::Type::getInt32Ty(sess->ctx);
-                                auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
-                                auto* memsetFT = llvm::FunctionType::get(ptrTy, {ptrTy, i32Ty, i64Ty}, false);
-                                auto memsetFn = mod.getOrInsertFunction("memset", memsetFT);
-                                initSt = eb.CreateCall(
-                                    memsetFn,
-                                    {ai, llvm::ConstantInt::get(i32Ty, 0), llvm::ConstantInt::get(i64Ty, sz)});
+                        if (!skipZeroInitAlloca.count(vid)) {
+                            llvm::IRBuilder<> ib(&entryBB, initIt);
+                            if (lty->isAggregateType() && lty->isSized() &&
+                                mod.getDataLayout().getTypeAllocSize(lty) > 64) {
+                                uint64_t sz = mod.getDataLayout().getTypeAllocSize(lty);
+                                if (sz > 128 && !ul.is_wasm && !ul.is_embedded) {
+                                    auto* i32Ty = llvm::Type::getInt32Ty(sess->ctx);
+                                    auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+                                    auto* memsetFT = llvm::FunctionType::get(ptrTy, {ptrTy, i32Ty, i64Ty}, false);
+                                    auto memsetFn = mod.getOrInsertFunction("memset", memsetFT);
+                                    initSt = ib.CreateCall(
+                                        memsetFn,
+                                        {ai, llvm::ConstantInt::get(i32Ty, 0), llvm::ConstantInt::get(i64Ty, sz)});
+                                } else {
+                                    initSt = ib.CreateMemSet(
+                                        ai,
+                                        llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0),
+                                        llvm::ConstantInt::get(llvm::Type::getInt64Ty(sess->ctx), sz),
+                                        llvm::MaybeAlign(8));
+                                }
                             } else {
-                                initSt = eb.CreateMemSet(
-                                    ai,
-                                    llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0),
-                                    llvm::ConstantInt::get(llvm::Type::getInt64Ty(sess->ctx), sz),
-                                    llvm::MaybeAlign(8));
+                                initSt = ib.CreateStore(llvm::Constant::getNullValue(lty), ai);
                             }
-                        } else {
-                            initSt = eb.CreateStore(llvm::Constant::getNullValue(lty), ai);
                         }
                         if (fullDebug && dib && sp && fnDIFile && !wv.aux_sym.empty() && wv.aux_sym[0] != '.' && wv.aux_sym != "_") {
                             uint32_t vLine = (wv.line & 0xFFFFFu) > 0 ? (wv.line & 0xFFFFFu) : fnLine;
@@ -1878,7 +1928,8 @@ int llgo2_compile_unit(llgo2_session* sess,
                                 diVar = dib->createAutoVariable(sp, wv.aux_sym, fnDIFile, vLine, diTy, true);
                             }
                             auto* loc = locFor(wv.line);
-                            dib->insertDeclare(ai, diVar, dib->createExpression(), loc, initSt->getIterator());
+                            auto declIt = initSt ? initSt->getIterator() : initIt;
+                            dib->insertDeclare(ai, diVar, dib->createExpression(), loc, declIt);
                         }
                         llvals[vid] = ai;
                         break;

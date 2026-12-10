@@ -150,8 +150,10 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 	var localRetAlias map[string]uint64
 	var localEnvNoEscape map[string]uint64
 	var localSummaries map[string]pass.FuncEscapeSummary
+	var localNoNormalSafepoint map[string]bool
 	if inlineIdx == nil {
 		localNoEscape, localRetAlias, localEnvNoEscape, localSummaries = computePackageNoEscapeMasks(reader, keepFuncs)
+		localNoNormalSafepoint = computePackageNoNormalSafepoint(reader, keepFuncs)
 	}
 	for i := range reader.Pkg.Funcs {
 		fs := &reader.Pkg.Funcs[i]
@@ -338,6 +340,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				pOpts.RetAliasParamMask = inlineIdx.RetAliasMask
 				pOpts.EnvFieldNoEscapeMask = inlineIdx.EnvFieldNoEscapeMask
 				pOpts.EscapeSummary = inlineIdx.EscapeSummary
+				pOpts.NoNormalSafepoint = inlineIdx.IsNoNormalSafepoint
 				if extra.disableExportedIfaceEscape {
 					pOpts.IfaceEscapeSummary = inlineIdx.IfaceEscapeSummaryUnexportedOnly
 					if optLevel >= 2 {
@@ -349,7 +352,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 						pOpts.UniqueIfaceImpl = inlineIdx.UniqueIfaceImpl
 					}
 				}
-			} else if len(localNoEscape) > 0 || len(localRetAlias) > 0 || len(localSummaries) > 0 {
+			} else if len(localNoEscape) > 0 || len(localRetAlias) > 0 || len(localSummaries) > 0 || len(localNoNormalSafepoint) > 0 {
 				if len(localNoEscape) > 0 {
 					pOpts.NoEscapeParamMask = func(sym string) uint64 { return localNoEscape[sym] }
 				}
@@ -361,6 +364,9 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				}
 				if len(localSummaries) > 0 {
 					pOpts.EscapeSummary = func(sym string) pass.FuncEscapeSummary { return localSummaries[sym] }
+				}
+				if len(localNoNormalSafepoint) > 0 {
+					pOpts.NoNormalSafepoint = func(sym string) bool { return localNoNormalSafepoint[sym] }
 				}
 			}
 			if err := pass.RunFunc(mfn, reader.Pkg.Types, pOpts, nil); err != nil {
