@@ -86,18 +86,11 @@ jobs:
             suite: integration
             shard: 0
             shards: 1
-          - name: linux-arm64-backend
+          - name: linux-arm64
             runner: ubuntu-24.04-arm
             goos: linux
             goarch: arm64
-            suite: backend
-            shard: 0
-            shards: 1
-          - name: linux-arm64-integration
-            runner: ubuntu-24.04-arm
-            goos: linux
-            goarch: arm64
-            suite: integration
+            suite: all
             shard: 0
             shards: 1
           - name: windows-amd64-backend-1
@@ -106,28 +99,14 @@ jobs:
             goarch: amd64
             suite: backend
             shard: 0
-            shards: 4
+            shards: 2
           - name: windows-amd64-backend-2
             runner: windows-latest
             goos: windows
             goarch: amd64
             suite: backend
             shard: 1
-            shards: 4
-          - name: windows-amd64-backend-3
-            runner: windows-latest
-            goos: windows
-            goarch: amd64
-            suite: backend
-            shard: 2
-            shards: 4
-          - name: windows-amd64-backend-4
-            runner: windows-latest
-            goos: windows
-            goarch: amd64
-            suite: backend
-            shard: 3
-            shards: 4
+            shards: 2
           - name: windows-amd64-integration-1
             runner: windows-latest
             goos: windows
@@ -148,35 +127,21 @@ jobs:
             goarch: arm64
             suite: backend
             shard: 0
-            shards: 3
+            shards: 2
           - name: windows-arm64-backend-2
             runner: windows-11-arm
             goos: windows
             goarch: arm64
             suite: backend
             shard: 1
-            shards: 3
-          - name: windows-arm64-backend-3
-            runner: windows-11-arm
-            goos: windows
-            goarch: arm64
-            suite: backend
-            shard: 2
-            shards: 3
-          - name: windows-arm64-integration-1
+            shards: 2
+          - name: windows-arm64-integration
             runner: windows-11-arm
             goos: windows
             goarch: arm64
             suite: integration
             shard: 0
-            shards: 2
-          - name: windows-arm64-integration-2
-            runner: windows-11-arm
-            goos: windows
-            goarch: arm64
-            suite: integration
-            shard: 1
-            shards: 2
+            shards: 1
     steps:
       - uses: actions/checkout@v4
 
@@ -447,7 +412,7 @@ jobs:
           if [[ "${{ matrix.goos }}" == "linux" ]]; then
             TEST_JOBS=4
           elif [[ "${{ matrix.goos }}" == "windows" ]]; then
-            TEST_JOBS=2
+            TEST_JOBS=3
             PKG_TIMEOUT=360
           fi
           "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$TEST_JOBS" --shard-index "${{ matrix.shard }}" --shard-total "${{ matrix.shards }}" --timeout "$PKG_TIMEOUT"
@@ -471,7 +436,7 @@ jobs:
           fi
 
       - name: Run ported llgo _cmptest and _demo suites
-        if: (matrix.suite == 'all' || matrix.suite == 'backend') && (matrix.shards == 1 || (matrix.shards == 2 && matrix.shard == 1) || (matrix.shards == 3 && matrix.shard == 2) || (matrix.shards == 4 && matrix.shard == 1))
+        if: (matrix.suite == 'all' || matrix.suite == 'backend') && (matrix.shards == 1 || (matrix.shards == 2 && matrix.shard == 1))
         shell: bash
         run: |
           set -euo pipefail
@@ -487,9 +452,9 @@ jobs:
           fi
           DEMO_JOBS=4
           if [[ "${{ matrix.goos }}" == "windows" ]]; then
-            DEMO_JOBS=1
-          elif [[ "${{ matrix.goos }}" == "darwin" ]]; then
             DEMO_JOBS=2
+          elif [[ "${{ matrix.goos }}" == "darwin" ]]; then
+            DEMO_JOBS=3
           fi
           "$PY_CMD" dev/run_demos.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$DEMO_JOBS"
 
