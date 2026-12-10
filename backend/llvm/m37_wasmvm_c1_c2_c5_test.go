@@ -504,6 +504,16 @@ func main() {
 		panic(fmt.Sprintf("dynPtrSlice GC check failed: acc=%d dead=%d", ptrAcc, dead.Load()))
 	}
 
+	// 6. Dynamic-cap stack slice feeding a short-circuit PHI (bug491 regression: exitBBs[bi] = joinBB).
+	{
+		x := 1
+		f := func() int { x = 3; return 2 }
+		a, b, c := make([]int, x), f(), make([]int, x)
+		if len(a) != 1 || b != 2 || len(c) != 3 {
+			panic(fmt.Sprintf("dynMake short-circuit PHI failed: %d %d %d", len(a), b, len(c)))
+		}
+	}
+
 	fmt.Printf("m37-escape-ok u=%d b=%d a=%d c=%d p=%d\n", uSum, bSum, aSum, cSum, pSum)
 }
 `
@@ -517,6 +527,25 @@ func main() {
 	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Also verify -O0 IR emission + LLVM verifier on dynamic-cap FlagStackSlice + short-circuit PHI.
+	if be0, err := llvm.New(spec, backend.OptO0, false); err != nil {
+		t.Fatal(err)
+	} else {
+		defer be0.Close()
+		if _, err := driver.CompilePackage(driver.CompileRequest{
+			PkgPath:   "m37phi",
+			GoVersion: "go1.26",
+			Target:    spec,
+			Sources: []frontend.SourceFile{{
+				Name: "p.go",
+				Src:  "package m37phi\n\nfunc F(n int) bool {\n\ta := make([]int, n)\n\tb := make([]int, n+1)\n\treturn len(a) != 1 || len(b) != 2\n}\n",
+			}},
+			Backend: be0,
+			Opts:    backend.Options{OptLevel: backend.OptO0, EmitIR: true, EmitObject: false},
+		}); err != nil {
+			t.Fatalf("CompilePackage(-O0 dynamic stack slice PHI) failed: %v", err)
+		}
 	}
 	be, err := llvm.New(spec, backend.OptO2, false)
 	if err != nil {

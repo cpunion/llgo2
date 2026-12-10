@@ -358,6 +358,7 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
                     builder.CreateBr(joinBB);
 
                     builder.SetInsertPoint(joinBB);
+                    exitBBs[bi] = joinBB;
                     auto* pphi = builder.CreatePHI(ptrTy, 2, "smake.ptr");
                     pphi->addIncoming(sbuf, stkBB);
                     pphi->addIncoming(heapPtr, heapBB);
