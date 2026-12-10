@@ -4,13 +4,17 @@ package driver
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"os/exec"
 	"os/signal"
 	"syscall"
 )
 
-func runTestBinary(binPath, dir string, args []string, stripGOFLAGS bool) ([]byte, error) {
+func runTestBinary(ctx context.Context, binPath, dir string, args []string, stripGOFLAGS bool) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cmd := exec.Command(binPath, args...)
 	cmd.Dir = dir
 	if stripGOFLAGS {
@@ -29,6 +33,8 @@ func runTestBinary(binPath, dir string, args []string, stripGOFLAGS bool) ([]byt
 	done := make(chan struct{})
 	go func() {
 		select {
+		case <-ctx.Done():
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		case <-sigCh:
 			_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		case <-done:
@@ -38,5 +44,8 @@ func runTestBinary(binPath, dir string, args []string, stripGOFLAGS bool) ([]byt
 	close(done)
 	signal.Stop(sigCh)
 	_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	if ctx.Err() != nil && err != nil {
+		return buf.Bytes(), ctx.Err()
+	}
 	return buf.Bytes(), err
 }

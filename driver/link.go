@@ -850,57 +850,84 @@ func buildStdlibRuntimeHooksObj(llComp backend.LLCompiler, spec *target.Spec, op
 	if spec == nil || spec.GoWordSize != 8 {
 		return "", nil
 	}
-	const hooksIR = `
-%llgo2.slice = type { ptr, i64, i64 }
+	ptrAlign := spec.PointerSize
+	if ptrAlign <= 0 {
+		ptrAlign = 8
+	}
+	hwcapDecl := ""
+	hwcapBody := ""
+	if spec.GOOS == "linux" && spec.GOARCH == "arm64" {
+		hwcapDecl = "declare i64 @__llgo2_linux_hwcap()\n@\"internal/cpu.HWCap\" = extern_weak global i64\n"
+		hwcapBody = `  %has_hwcap = icmp ne ptr @"internal/cpu.HWCap", null
+  br i1 %has_hwcap, label %set_hwcap, label %do_init
+set_hwcap:
+  %hw = call i64 @__llgo2_linux_hwcap()
+  store i64 %hw, ptr @"internal/cpu.HWCap", align 8
+  br label %do_init
+do_init:
+`
+	}
+	hooksIR := fmt.Sprintf(`
+%%llgo2.slice = type { ptr, i64, i64 }
 
 declare i32 @__llgo2_sysctl_i32(ptr, i64, ptr)
 declare i32 @__llgo2_sysctl_bytes(ptr, i64, ptr, i64)
+declare void @__llgo2_godebug_env(ptr, ptr)
 declare void @__llgo2_make_nozero(ptr, i64)
 declare void @"internal/cpu.Initialize"({ ptr, i64 })
-
+%s
 define weak void @"internal/cpu.__llgo2_init"() {
 entry:
-  call void @"internal/cpu.Initialize"({ ptr, i64 } zeroinitializer)
+%s  %%dp = alloca ptr, align %d
+  %%dl = alloca i64, align 8
+  store ptr null, ptr %%dp, align %d
+  store i64 0, ptr %%dl, align 8
+  call void @__llgo2_godebug_env(ptr %%dp, ptr %%dl)
+  %%p = load ptr, ptr %%dp, align %d
+  %%l = load i64, ptr %%dl, align 8
+  %%s0 = insertvalue { ptr, i64 } undef, ptr %%p, 0
+  %%s1 = insertvalue { ptr, i64 } %%s0, i64 %%l, 1
+  call void @"internal/cpu.Initialize"({ ptr, i64 } %%s1)
   ret void
 }
 
-define weak { i32, i32 } @"internal/cpu.sysctlbynameInt32"(%llgo2.slice %name) {
+define weak { i32, i32 } @"internal/cpu.sysctlbynameInt32"(%%llgo2.slice %%name) {
 entry:
-  %val = alloca i32, align 4
-  store i32 0, ptr %val, align 4
-  %np = extractvalue %llgo2.slice %name, 0
-  %nl = extractvalue %llgo2.slice %name, 1
-  %rc = call i32 @__llgo2_sysctl_i32(ptr %np, i64 %nl, ptr %val)
-  %v = load i32, ptr %val, align 4
-  %r0 = insertvalue { i32, i32 } undef, i32 %rc, 0
-  %r1 = insertvalue { i32, i32 } %r0, i32 %v, 1
-  ret { i32, i32 } %r1
+  %%val = alloca i32, align 4
+  store i32 0, ptr %%val, align 4
+  %%np = extractvalue %%llgo2.slice %%name, 0
+  %%nl = extractvalue %%llgo2.slice %%name, 1
+  %%rc = call i32 @__llgo2_sysctl_i32(ptr %%np, i64 %%nl, ptr %%val)
+  %%v = load i32, ptr %%val, align 4
+  %%r0 = insertvalue { i32, i32 } undef, i32 %%rc, 0
+  %%r1 = insertvalue { i32, i32 } %%r0, i32 %%v, 1
+  ret { i32, i32 } %%r1
 }
 
-define weak { i32, i32 } @"internal/cpu.getsysctlbyname"(%llgo2.slice %name) {
+define weak { i32, i32 } @"internal/cpu.getsysctlbyname"(%%llgo2.slice %%name) {
 entry:
-  %res = call { i32, i32 } @"internal/cpu.sysctlbynameInt32"(%llgo2.slice %name)
-  ret { i32, i32 } %res
+  %%res = call { i32, i32 } @"internal/cpu.sysctlbynameInt32"(%%llgo2.slice %%name)
+  ret { i32, i32 } %%res
 }
 
-define weak i32 @"internal/cpu.sysctlbynameBytes"(%llgo2.slice %name, %llgo2.slice %out) {
+define weak i32 @"internal/cpu.sysctlbynameBytes"(%%llgo2.slice %%name, %%llgo2.slice %%out) {
 entry:
-  %np = extractvalue %llgo2.slice %name, 0
-  %nl = extractvalue %llgo2.slice %name, 1
-  %op = extractvalue %llgo2.slice %out, 0
-  %ol = extractvalue %llgo2.slice %out, 1
-  %rc = call i32 @__llgo2_sysctl_bytes(ptr %np, i64 %nl, ptr %op, i64 %ol)
-  ret i32 %rc
+  %%np = extractvalue %%llgo2.slice %%name, 0
+  %%nl = extractvalue %%llgo2.slice %%name, 1
+  %%op = extractvalue %%llgo2.slice %%out, 0
+  %%ol = extractvalue %%llgo2.slice %%out, 1
+  %%rc = call i32 @__llgo2_sysctl_bytes(ptr %%np, i64 %%nl, ptr %%op, i64 %%ol)
+  ret i32 %%rc
 }
 
-define weak %llgo2.slice @"internal/bytealg.MakeNoZero"(i64 %n) {
+define weak %%llgo2.slice @"internal/bytealg.MakeNoZero"(i64 %%n) {
 entry:
-  %tmp = alloca %llgo2.slice, align 8
-  call void @__llgo2_make_nozero(ptr %tmp, i64 %n)
-  %res = load %llgo2.slice, ptr %tmp, align 8
-  ret %llgo2.slice %res
+  %%tmp = alloca %%llgo2.slice, align 8
+  call void @__llgo2_make_nozero(ptr %%tmp, i64 %%n)
+  %%res = load %%llgo2.slice, ptr %%tmp, align 8
+  ret %%llgo2.slice %%res
 }
-`
+`, hwcapDecl, hwcapBody, ptrAlign, ptrAlign, ptrAlign)
 	o := opts
 	o.EmitObject = true
 	res, err := llComp.CompileLL(hooksIR, o)

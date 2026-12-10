@@ -1260,7 +1260,53 @@ func TestLookupPort(t *testing.T) {
 	}
 }
 
+// withFastLocalDNSResolver temporarily replaces net.DefaultResolver with a
+// loopback UDP mock DNS responder that immediately returns an RFC-1035 NXDOMAIN
+// reply (avoiding 5-second per-query upstream DNS timeouts on "localhost").
+func withFastLocalDNSResolver(t *testing.T) func() {
+	t.Helper()
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		return func() {}
+	}
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, addr, rerr := pc.ReadFrom(buf)
+			if rerr != nil {
+				return
+			}
+			if n < 12 {
+				continue
+			}
+			resp := make([]byte, n)
+			copy(resp, buf[:n])
+			// QR=1 (response), RD=1, RA=1, RCODE=3 (NXDOMAIN), AN/NS/AR counts = 0.
+			resp[2] = 0x81
+			resp[3] = 0x83
+			resp[6], resp[7] = 0, 0
+			resp[8], resp[9] = 0, 0
+			resp[10], resp[11] = 0, 0
+			_, _ = pc.WriteTo(resp, addr)
+		}
+	}()
+	srvAddr := pc.LocalAddr().String()
+	orig := net.DefaultResolver
+	net.DefaultResolver = &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "udp4", srvAddr)
+		},
+	}
+	return func() {
+		net.DefaultResolver = orig
+		_ = pc.Close()
+	}
+}
+
 func TestLookupTXT(t *testing.T) {
+	defer withFastLocalDNSResolver(t)()
 	records, err := net.LookupTXT("localhost")
 	if err != nil {
 		if acceptWasmDNSFailure(t, "LookupTXT", err) {
@@ -1272,6 +1318,7 @@ func TestLookupTXT(t *testing.T) {
 }
 
 func TestLookupMX(t *testing.T) {
+	defer withFastLocalDNSResolver(t)()
 	records, err := net.LookupMX("localhost")
 	if err != nil {
 		if acceptWasmDNSFailure(t, "LookupMX", err) {
@@ -1283,6 +1330,7 @@ func TestLookupMX(t *testing.T) {
 }
 
 func TestLookupNS(t *testing.T) {
+	defer withFastLocalDNSResolver(t)()
 	records, err := net.LookupNS("localhost")
 	if err != nil {
 		if acceptWasmDNSFailure(t, "LookupNS", err) {
@@ -1294,6 +1342,7 @@ func TestLookupNS(t *testing.T) {
 }
 
 func TestLookupSRV(t *testing.T) {
+	defer withFastLocalDNSResolver(t)()
 	cname, records, err := net.LookupSRV("xmpp-server", "tcp", "localhost")
 	if err != nil {
 		if acceptWasmDNSFailure(t, "LookupSRV", err) {
@@ -1521,6 +1570,14 @@ func TestResolverLookupMethods(t *testing.T) {
 		t.Errorf("LookupPort error: %v", err)
 	}
 
+	_, err = r.LookupIP(ctx, "ip4", "localhost")
+	if err != nil && !acceptWasmDNSFailure(t, "Resolver.LookupIP", err) {
+		t.Errorf("LookupIP error: %v", err)
+	}
+
+	defer withFastLocalDNSResolver(t)()
+	r = net.DefaultResolver
+
 	_, err = r.LookupMX(ctx, "localhost")
 	if err != nil && !acceptWasmDNSFailure(t, "Resolver.LookupMX", err) {
 		t.Skip("LookupMX failed")
@@ -1539,11 +1596,6 @@ func TestResolverLookupMethods(t *testing.T) {
 	_, _, err = r.LookupSRV(ctx, "xmpp-server", "tcp", "localhost")
 	if err != nil && !acceptWasmDNSFailure(t, "Resolver.LookupSRV", err) {
 		t.Skip("LookupSRV failed")
-	}
-
-	_, err = r.LookupIP(ctx, "ip4", "localhost")
-	if err != nil && !acceptWasmDNSFailure(t, "Resolver.LookupIP", err) {
-		t.Errorf("LookupIP error: %v", err)
 	}
 }
 

@@ -107,20 +107,36 @@ func ComputeActionID(pf *PackageFiles, targetFP string, opt backend.OptLevel, de
 	for _, imp := range pf.Imports {
 		fmt.Fprintf(h, "dep:%s=%s\n", imp, depIDs[imp])
 	}
-	for name, data := range nativeBytes {
-		nh := sha256.Sum256(data)
-		fmt.Fprintf(h, "native:%s=%x\n", name, nh[:8])
+	if len(nativeBytes) > 0 {
+		names := make([]string, 0, len(nativeBytes))
+		for name := range nativeBytes {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			nh := sha256.Sum256(nativeBytes[name])
+			fmt.Fprintf(h, "native:%s=%x\n", name, nh[:8])
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil))[:24]
 }
 
-// LookupHIR retrieves only the cached Unified HIR Reader for actionID.
-func (c *Cache) LookupHIR(actionID string) (*hir.Reader, bool) {
+// LookupHIRBlob reads the raw cached .llgounified bytes for actionID.
+func (c *Cache) LookupHIRBlob(actionID string) ([]byte, bool) {
 	if c == nil || c.Dir == "" {
 		return nil, false
 	}
 	blob, err := os.ReadFile(filepath.Join(c.Dir, actionID+".llgounified"))
 	if err != nil {
+		return nil, false
+	}
+	return blob, true
+}
+
+// LookupHIR retrieves only the cached Unified HIR Reader for actionID.
+func (c *Cache) LookupHIR(actionID string) (*hir.Reader, bool) {
+	blob, ok := c.LookupHIRBlob(actionID)
+	if !ok {
 		return nil, false
 	}
 	r, err := hir.Open(blob)

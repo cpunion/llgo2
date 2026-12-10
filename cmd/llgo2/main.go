@@ -568,18 +568,28 @@ func runTestSubcmd(
 	}
 
 	keepBin := cf.testC || cf.outPath != "" || cf.testCPUProfile != "" || cf.testMemProfile != "" || cf.testArtifacts
-	overallExit := 0
-	for _, pkgDir := range expanded {
+	goroot := resolveGOROOT()
+	opts := backend.Options{
+		OptLevel:         opt,
+		EmitObject:       true,
+		EnableLTO:        cf.lto.Enabled(),
+		DebugInfo:        debugInfo,
+		FloatToUint32Sat: cf.gcSpec.FloatToUint32Sat,
+		PGOProfile:       pgoProfile,
+		PGOGenDir:        cf.pgoGenFlag,
+	}
+	if len(expanded) == 1 {
+		pkgDir := expanded[0]
 		if cf.xTraceFlag {
 			fmt.Fprintf(os.Stderr, "llgo2 test %s\n", pkgDir)
 		}
 		endSpan := trace.span("test:"+filepath.Base(pkgDir), "test", map[string]string{"dir": pkgDir})
 		res, err := driver.TestModule(driver.TestModuleRequest{
 			PkgDir:          pkgDir,
-			GOROOT:          resolveGOROOT(),
+			GOROOT:          goroot,
 			Target:          spec,
 			Backend:         be,
-			Opts:            backend.Options{OptLevel: opt, EmitObject: true, EnableLTO: cf.lto.Enabled(), DebugInfo: debugInfo, FloatToUint32Sat: cf.gcSpec.FloatToUint32Sat, PGOProfile: pgoProfile, PGOGenDir: cf.pgoGenFlag},
+			Opts:            opts,
 			CacheDir:        cacheDir,
 			Overlay:         overlayMap,
 			ModFile:         cf.modFileFlag,
@@ -610,8 +620,107 @@ func runTestSubcmd(
 			fmt.Print(res.Output)
 		}
 		if res.ExitCode != 0 {
-			overallExit = res.ExitCode
+			os.Exit(res.ExitCode)
 		}
+		return
+	}
+
+	// Multi-package `llgo2 test`: unified Go-style compile+run DAG with a shared
+	// BuildSession (export/HIR/reach caches, singleflight object dedup, shared
+	// stdlib cache, and bounded -p concurrency across compile, link, and runs).
+	perPkgTimeout := 10*time.Minute + 30*time.Second
+	if cf.timeoutFlag != "" {
+		if d, perr := time.ParseDuration(cf.timeoutFlag); perr == nil && d > 0 {
+			perPkgTimeout = d + 30*time.Second
+		}
+	}
+	reqs := make([]driver.TestModuleRequest, len(expanded))
+	labels := make([]string, len(expanded))
+	for i, pkgDir := range expanded {
+		rel := pkgDir
+		if r, rerr := filepath.Rel(wd, pkgDir); rerr == nil && !strings.HasPrefix(r, "..") {
+			if r == "." {
+				rel = "."
+			} else {
+				rel = "./" + filepath.ToSlash(r)
+			}
+		}
+		labels[i] = rel
+		if cf.xTraceFlag {
+			fmt.Fprintf(os.Stderr, "llgo2 test %s\n", rel)
+		}
+		reqs[i] = driver.TestModuleRequest{
+			PkgDir:          pkgDir,
+			GOROOT:          goroot,
+			Target:          spec,
+			Backend:         be,
+			Opts:            opts,
+			CacheDir:        cacheDir,
+			Overlay:         overlayMap,
+			ModFile:         cf.modFileFlag,
+			ModMode:         cf.modFlag,
+			BuildMode:       cf.buildModeFlag,
+			ForceRebuild:    cf.forceRebuild,
+			VerbosePkgs:     cf.vPkgFlag,
+			RuntimeC:        rtPath,
+			ExtraLibs:       extraLibs,
+			Args:            testArgs,
+			ExecCmd:         execWrapper,
+			CompileOnly:     cf.testC,
+			KeepBinary:      keepBin,
+			OutputPath:      cf.outPath,
+			StringOverrides: cf.ldSpec.StringOverrides,
+			FieldTrackSym:   cf.ldSpec.FieldTrackSym,
+			StripEnvGOFLAGS: cf.hasGOFLAGS,
+		}
+	}
+	sharedStd := !cf.lto.Enabled() && !debugInfo && (spec == nil || (!spec.Embedded && (!spec.IsWasm() || spec.WasmProvider == "wasi")))
+	overallExit := 0
+	endSpan := trace.span("test:batch", "test", map[string]string{"pkgs": fmt.Sprintf("%d", len(reqs))})
+	_, batchErr := driver.RunTestBatch(context.Background(), reqs, driver.TestBatchOptions{
+		Workers:           cf.pJobsFlag,
+		FailFast:          cf.testFailFast,
+		SharedStdlibCache: sharedStd,
+		PerPkgTimeout:     perPkgTimeout,
+		OnResult: func(i int, res *driver.TestResult) {
+			label := labels[i]
+			if res.BuildErr != nil {
+				fmt.Fprintf(os.Stdout, "# %s\n%v\nFAIL\t%s [build failed]\n", label, res.BuildErr, label)
+				if overallExit == 0 {
+					overallExit = 1
+				}
+				return
+			}
+			if cf.testC {
+				return
+			}
+			if cf.testJSON {
+				if err := emitTest2JSON(label, res.Output); err != nil {
+					fmt.Print(res.Output)
+				}
+			} else if res.ExitCode != 0 {
+				fmt.Print(res.Output)
+				if res.Output != "" && !strings.HasSuffix(res.Output, "\n") {
+					fmt.Println()
+				}
+				fmt.Fprintf(os.Stdout, "FAIL\t%s\t%.3fs\n", label, res.Duration.Seconds())
+			} else if cf.vPkgFlag {
+				fmt.Print(res.Output)
+				if res.Output != "" && !strings.HasSuffix(res.Output, "\n") {
+					fmt.Println()
+				}
+				fmt.Fprintf(os.Stdout, "ok  \t%s\t%.3fs\n", label, res.Duration.Seconds())
+			} else {
+				fmt.Fprintf(os.Stdout, "ok  \t%s\t%.3fs\n", label, res.Duration.Seconds())
+			}
+			if res.ExitCode != 0 && overallExit == 0 {
+				overallExit = res.ExitCode
+			}
+		},
+	})
+	endSpan()
+	if batchErr != nil {
+		fatal(batchErr)
 	}
 	if overallExit != 0 {
 		os.Exit(overallExit)

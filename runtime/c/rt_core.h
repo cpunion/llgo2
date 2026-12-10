@@ -48,6 +48,7 @@
 #ifdef __APPLE__
 #include <sys/ucontext.h>
 #else
+#include <sys/auxv.h>
 #include <ucontext.h>
 #endif
 #if defined(__x86_64__) || defined(__aarch64__)

@@ -26,8 +26,9 @@ type pkgStringOverride struct {
 // unitBuildExtra carries optional per-package build instrumentation flags
 // (zero-valued on normal builds with zero overhead).
 type unitBuildExtra struct {
-	stringOverrides []pkgStringOverride
-	maySuspendExt   *coro.ExternalMaySuspend
+	stringOverrides            []pkgStringOverride
+	maySuspendExt              *coro.ExternalMaySuspend
+	disableExportedIfaceEscape bool
 }
 
 // LDFlagsSpec holds parsed Go -ldflags options supported by llgo2.

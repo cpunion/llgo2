@@ -63,6 +63,25 @@ int32_t __llgo2_sysctl_bytes(const char* name, int64_t nlen, void* out, int64_t 
 #endif
 }
 
+uint64_t __llgo2_linux_hwcap(void) {
+#if defined(__linux__) && (defined(__aarch64__) || defined(__arm64__))
+    return (uint64_t)getauxval(AT_HWCAP);
+#else
+    return 0;
+#endif
+}
+
+void __llgo2_godebug_env(const char** out_ptr, int64_t* out_len) {
+    const char* s = getenv("GODEBUG");
+    if (s && s[0]) {
+        if (out_ptr) *out_ptr = s;
+        if (out_len) *out_len = (int64_t)strlen(s);
+    } else {
+        if (out_ptr) *out_ptr = NULL;
+        if (out_len) *out_len = 0;
+    }
+}
+
 // --- Real C11 atomic & multi-core pthread semaphore hooks for GOROOT sync/atomic & sync ---
 
 bool __llgo2_atomic_cas_ptr(void** addr, void* old_val, void* new_val) {

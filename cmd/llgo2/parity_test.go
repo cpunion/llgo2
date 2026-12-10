@@ -13,7 +13,7 @@ import (
 
 func TestLLGoParitySubcommandsAndFlags(t *testing.T) {
 	bin, rootDir := buildTestLLGo2Binary(t)
-	cacheDir := filepath.Join(t.TempDir(), "parity-cache")
+	cacheDir := sharedCLICacheDir(t)
 
 	// 1. `llgo2 bug -n` prints structured Markdown report without browser.
 	out, err := runCLI(t, bin, rootDir, rootDir, nil, "bug", "-n")
@@ -276,5 +276,47 @@ func TestBeta(t *testing.T)  {}
 				t.Fatalf("DFU zip missing %q (got %v)", want, found)
 			}
 		}
+	}
+
+	// 12. Multi-package `llgo2 test -p 2 ./...` unified DAG execution & -failfast.
+	multiDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(multiDir, "go.mod"), []byte("module example.com/multidag\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range []string{"p1", "p2", "p3"} {
+		d := filepath.Join(multiDir, sub)
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		src := "package " + sub + "\nimport \"testing\"\nfunc TestOK(t *testing.T) {}\n"
+		if err := os.WriteFile(filepath.Join(d, sub+"_test.go"), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err = runCLI(t, bin, rootDir, multiDir, []string{"LLGO2_CACHE=" + cacheDir},
+		"test", "-O", "2", "-p", "2", "./...")
+	if err != nil {
+		t.Fatalf("multi-package DAG llgo2 test ./... failed: %v\n%s", err, out)
+	}
+	for _, want := range []string{"ok  \t./p1\t", "ok  \t./p2\t", "ok  \t./p3\t"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in multi-package output, got:\n%s", want, out)
+		}
+	}
+	// Add a failing package and verify non-zero exit + FAIL summary line.
+	badDir := filepath.Join(multiDir, "pbad")
+	if err := os.MkdirAll(badDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badDir, "pbad_test.go"), []byte("package pbad\nimport \"testing\"\nfunc TestBoom(t *testing.T) { t.Fatal(\"boom\") }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err = runCLI(t, bin, rootDir, multiDir, []string{"LLGO2_CACHE=" + cacheDir},
+		"test", "-O", "2", "-p", "2", "-failfast", "./pbad", "./p1", "./p2")
+	if err == nil {
+		t.Fatalf("expected multi-package -failfast to fail, got:\n%s", out)
+	}
+	if !strings.Contains(out, "FAIL\t./pbad\t") {
+		t.Fatalf("expected FAIL line for ./pbad, got:\n%s", out)
 	}
 }

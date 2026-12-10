@@ -1,7 +1,10 @@
 package driver
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/xgo-dev/llgo2/backend"
 	"github.com/xgo-dev/llgo2/driver/exportcache"
@@ -148,4 +151,126 @@ func TestMatchFilenameOSArchWindowsUnix(t *testing.T) {
 	if !l.matchFilenameOSArch("fd_windows.go") {
 		t.Fatal("expected fd_windows.go to match windows/arm64")
 	}
+}
+
+func TestComputeActionIDDeterministicNativeBytes(t *testing.T) {
+	pf := &PackageFiles{
+		ImportPath: "example.com/nat",
+		Sources:    []frontend.SourceFile{{Name: "nat.go", Src: "package nat\n"}},
+	}
+	nativeFiles := map[string][]byte{
+		"a.c": []byte("int a(void){return 1;}"),
+		"b.c": []byte("int b(void){return 2;}"),
+		"c.h": []byte("#define X 3"),
+		"d.c": []byte("int d(void){return 4;}"),
+	}
+	first := ComputeActionID(pf, "linux/amd64", backend.OptO2, nil, nativeFiles)
+	for i := 0; i < 64; i++ {
+		got := ComputeActionID(pf, "linux/amd64", backend.OptO2, nil, nativeFiles)
+		if got != first {
+			t.Fatalf("ComputeActionID non-deterministic with nativeBytes at iter %d: %s != %s", i, got, first)
+		}
+	}
+}
+
+func TestHashReachKeyIncludesVTablesAndPrunedInit(t *testing.T) {
+	kf := map[hir.FuncID]bool{1: true, 2: true}
+	k1 := hashReachKey(kf, map[int]bool{0: true}, nil, false)
+	k2 := hashReachKey(kf, map[int]bool{0: true, 1: true}, nil, false)
+	if k1 == k2 {
+		t.Fatalf("hashReachKey must change when keepVTs changes: %s", k1)
+	}
+	k3 := hashReachKey(kf, map[int]bool{0: true}, map[int]bool{3: true}, false)
+	if k1 == k3 {
+		t.Fatalf("hashReachKey must change when prunedInitStmts changes: %s", k1)
+	}
+	k4 := hashReachKey(kf, map[int]bool{0: true}, nil, true)
+	if k1 == k4 {
+		t.Fatalf("hashReachKey must change when pruneReflect changes: %s", k1)
+	}
+}
+
+func TestCacheLookupObjsMultiShard(t *testing.T) {
+	c, err := NewCache(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewCache: %v", err)
+	}
+	paths, err := c.StoreObjs("multi_shard_key", [][]byte{[]byte("obj0"), []byte("obj1")})
+	if err != nil {
+		t.Fatalf("StoreObjs: %v", err)
+	}
+	if len(paths) != 2 {
+		t.Fatalf("expected 2 stored shard paths, got %d", len(paths))
+	}
+	if _, singleHit := c.LookupObj("multi_shard_key"); singleHit {
+		t.Fatal("expected single-file LookupObj to miss on multi-shard entry")
+	}
+	got, hit := c.LookupObjs("multi_shard_key")
+	if !hit || len(got) != 2 {
+		t.Fatalf("expected LookupObjs to hit 2 shards, got hit=%v len=%d", hit, len(got))
+	}
+}
+
+func TestBuildSessionSingleflightAndHIRIsolation(t *testing.T) {
+	sess := NewBuildSession(t.TempDir(), 4, true)
+	var calls int32
+	var wg sync.WaitGroup
+	results := make([][]string, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			p, err := sess.DoObj("same_obj_key", func() ([]string, error) {
+				atomic.AddInt32(&calls, 1)
+				time.Sleep(15 * time.Millisecond)
+				return []string{"/tmp/foo.o"}, nil
+			})
+			if err != nil {
+				t.Errorf("DoObj error: %v", err)
+				return
+			}
+			results[idx] = p
+		}(i)
+	}
+	wg.Wait()
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("DoObj ran %d times concurrently, want 1", got)
+	}
+	for i, r := range results {
+		if len(r) != 1 || r[0] != "/tmp/foo.o" {
+			t.Fatalf("results[%d] = %v, want [/tmp/foo.o]", i, r)
+		}
+	}
+
+	// Verify concurrent LookupHIR returns independent *hir.Reader instances
+	// (no shared Pkg.Bodies map race under -race).
+	pkg := hir.NewPackage("example.com/iso", "iso", "go1.26", "darwin/arm64")
+	fid := hir.FuncID(0)
+	pkg.Funcs = append(pkg.Funcs, hir.FuncSummary{
+		ID:    fid,
+		Name:  pkg.Intern("F"),
+		Sym:   pkg.Intern("example.com/iso.F"),
+		Flags: hir.FlagHasBody,
+	})
+	pkg.Bodies[fid] = &hir.FuncBody{}
+	blob, err := hir.Encode(pkg)
+	if err != nil {
+		t.Fatalf("hir.Encode: %v", err)
+	}
+	sess.StoreHIR("aid_iso", blob)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r, ok := sess.LookupHIR("aid_iso")
+			if !ok || r == nil {
+				t.Errorf("LookupHIR missed")
+				return
+			}
+			if _, derr := r.DecodeBody(fid); derr != nil {
+				t.Errorf("DecodeBody: %v", derr)
+			}
+		}()
+	}
+	wg.Wait()
 }

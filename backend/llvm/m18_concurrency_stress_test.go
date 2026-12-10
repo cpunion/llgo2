@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/xgo-dev/llgo2/backend"
@@ -13,6 +14,39 @@ import (
 	"github.com/xgo-dev/llgo2/driver"
 	"github.com/xgo-dev/llgo2/target"
 )
+
+var (
+	sharedHostBEOnce   sync.Once
+	sharedHostBE       *llvm.Backend
+	sharedHostSpec     *target.Spec
+	sharedHostBEErr    error
+	sharedTestSessOnce sync.Once
+	sharedTestSess     *driver.BuildSession
+)
+
+func sharedTestBackendO2(t *testing.T) (*target.Spec, *llvm.Backend) {
+	t.Helper()
+	sharedHostBEOnce.Do(func() {
+		sharedHostSpec, sharedHostBEErr = target.Resolve(runtime.GOOS, runtime.GOARCH, "")
+		if sharedHostBEErr != nil {
+			return
+		}
+		sharedHostBE, sharedHostBEErr = llvm.New(sharedHostSpec, backend.OptO2, true)
+	})
+	if sharedHostBEErr != nil {
+		t.Fatalf("sharedTestBackendO2: %v", sharedHostBEErr)
+	}
+	return sharedHostSpec, sharedHostBE
+}
+
+func sharedTestSession(t *testing.T) *driver.BuildSession {
+	t.Helper()
+	cacheDir := sharedTestCacheDir(t)
+	sharedTestSessOnce.Do(func() {
+		sharedTestSess = driver.NewBuildSession(cacheDir, 0, false)
+	})
+	return sharedTestSess
+}
 
 func buildAndRunModuleWithEnv(t *testing.T, name, mainSrc string, extraEnv ...string) string {
 	t.Helper()
@@ -23,21 +57,13 @@ func buildAndRunModuleWithEnv(t *testing.T, name, mainSrc string, extraEnv ...st
 	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	be, err := llvm.New(spec, backend.OptO2, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer be.Close()
+	spec, be := sharedTestBackendO2(t)
 
 	bin := filepath.Join(dir, name)
 	if runtime.GOOS == "windows" {
 		bin += ".exe"
 	}
-	_, err = driver.BuildModule(driver.BuildModuleRequest{
+	_, err := driver.BuildModule(driver.BuildModuleRequest{
 		ModuleDir:  dir,
 		EntryPkg:   ".",
 		GOROOT:     runtime.GOROOT(),
@@ -45,6 +71,7 @@ func buildAndRunModuleWithEnv(t *testing.T, name, mainSrc string, extraEnv ...st
 		Backend:    be,
 		Opts:       backend.Options{OptLevel: backend.OptO2, EmitObject: true},
 		CacheDir:   sharedTestCacheDir(t),
+		Session:    sharedTestSession(t),
 		RuntimeC:   runtimeCPath(t),
 		OutputPath: bin,
 	})

@@ -13,7 +13,7 @@ import (
 	"github.com/xgo-dev/llgo2/mir/coro"
 )
 
-const reachCacheMagic = "LREACH01"
+const reachCacheMagic = "LREACH02"
 
 type cachedPkgReachMeta struct {
 	impPath       string
@@ -46,7 +46,7 @@ type cachedReachPlan struct {
 // and init statements). Editing constants/literals/expressions inside main
 // without changing its external/vtable/call graph hits this cache in ~0.1 ms,
 // skipping HIR decoding and reach.Analyze for all ~95 cached stdlib packages.
-func computeReachCacheKey(targetFP string, pkgs []*PackageFiles, actionIDs map[string]string, entryPath string, entryReader *hir.Reader, asmRefs map[string][]string) string {
+func computeReachCacheKey(targetFP string, optLevel uint8, sharedStd bool, pkgs []*PackageFiles, actionIDs map[string]string, entryPath string, entryReader *hir.Reader, asmRefs map[string][]string) string {
 	h := sha256.New()
 	writeStr := func(s string) {
 		var b [4]byte
@@ -63,6 +63,12 @@ func computeReachCacheKey(targetFP string, pkgs []*PackageFiles, actionIDs map[s
 	writeStr(reachCacheMagic)
 	writeStr(compilerBinarySalt())
 	writeStr(targetFP)
+	writeU32(uint32(optLevel))
+	if sharedStd {
+		writeU32(1)
+	} else {
+		writeU32(0)
+	}
 	writeStr(entryPath)
 
 	// 1. All dependency ActionIDs (exact content hashes of every non-entry package).
@@ -240,7 +246,7 @@ func computeReachCacheKey(targetFP string, pkgs []*PackageFiles, actionIDs map[s
 	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
-func buildReachPlanFromReport(pkgs []*PackageFiles, hirReaders map[string]*hir.Reader, reachRep *reach.Report, pruneReflect bool, maySuspendIdx *coro.MaySuspendIndex, allInitSyms []string, entryPath string) *cachedReachPlan {
+func buildReachPlanFromReport(pkgs []*PackageFiles, hirReaders map[string]*hir.Reader, reachRep *reach.Report, pruneReflect bool, maySuspendIdx *coro.MaySuspendIndex, ifaceEscFP map[string]string, allInitSyms []string, entryPath string) *cachedReachPlan {
 	plan := &cachedReachPlan{
 		pruneReflect:     pruneReflect,
 		runtimeInitFlags: reachRep.RuntimeInitFlags(),
@@ -266,15 +272,23 @@ func buildReachPlanFromReport(pkgs []*PackageFiles, hirReaders map[string]*hir.R
 		}
 		if m.reachable {
 			keepFuncs := reachRep.ReachableFuncs[impPath]
+			keepVTs := reachRep.ReachableVTables[impPath]
 			prunedInit := reachRep.PrunedInitStmts[impPath]
-			m.objKeySuffix = "_f" + hashReachKey(keepFuncs, prunedInit, pruneReflect)
+			m.objKeySuffix = "_f" + hashReachKey(keepFuncs, keepVTs, prunedInit, pruneReflect)
 			if msFP := maySuspendIdx.PkgFingerprint(impPath); msFP != "" {
 				m.objKeySuffix += "_ms_" + msFP
 			}
-			m.pkgWeight = len(keepFuncs)
+			if ieFP := ifaceEscFP[impPath]; ieFP != "" {
+				m.objKeySuffix += "_ie_" + ieFP
+			}
+			if keepFuncs != nil {
+				m.pkgWeight = len(keepFuncs)
+			} else if r != nil && r.Pkg != nil {
+				m.pkgWeight = len(r.Pkg.Funcs)
+			}
 			if impPath == entryPath {
 				plan.entryKeepFuncs = keepFuncs
-				plan.entryKeepVTs = reachRep.ReachableVTables[impPath]
+				plan.entryKeepVTs = keepVTs
 				plan.entryPrunedInit = prunedInit
 			}
 		}
