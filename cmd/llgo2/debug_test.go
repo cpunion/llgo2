@@ -240,7 +240,7 @@ func TestDebugCLISubcommandsHelpAndValidation(t *testing.T) {
 
 func TestWasmExternalDWARFSourceMapV3AndPclntabEndToEnd(t *testing.T) {
 	bin, rootDir := buildTestLLGo2Binary(t)
-	cacheDir := filepath.Join(t.TempDir(), "wasm-dbg-cache")
+	cacheDir := sharedCLICacheDir(t)
 	modDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/wasmdbg\n\ngo 1.24\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -404,7 +404,7 @@ func TestGDBRealBatchPluginAndGoroutines(t *testing.T) {
 		t.Skipf("GNU GDB 12+ with Python not available: %v", err)
 	}
 	bin, rootDir := buildTestLLGo2Binary(t)
-	cacheDir := filepath.Join(t.TempDir(), "gdb-e2e-cache")
+	cacheDir := sharedCLICacheDir(t)
 	modDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/gdbe2e\n\ngo 1.24\n"), 0o644); err != nil {
 		t.Fatal(err)

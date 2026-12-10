@@ -10,9 +10,7 @@ import (
 	"testing"
 
 	"github.com/xgo-dev/llgo2/backend"
-	"github.com/xgo-dev/llgo2/backend/llvm"
 	"github.com/xgo-dev/llgo2/driver"
-	"github.com/xgo-dev/llgo2/target"
 )
 
 // discoverLocalGOROOTs returns one representative GOROOT per Go minor version
@@ -150,21 +148,19 @@ func main() {
 		t.Fatal(err)
 	}
 
-	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	be, err := llvm.New(spec, backend.OptO2, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer be.Close()
+	spec, be := sharedTestBackendO2(t)
+	cacheDir := sharedTestCacheDir(t)
+	sess := sharedTestSession(t)
+	rtC := runtimeCPath(t)
 
 	const want = `{"name":"a","n":4} 63094f2f /ok`
 	for _, k := range keys {
 		goroot := goroots[k]
 		t.Run(k, func(t *testing.T) {
 			bin := filepath.Join(t.TempDir(), "prog")
+			if runtime.GOOS == "windows" {
+				bin += ".exe"
+			}
 			_, err := driver.BuildModule(driver.BuildModuleRequest{
 				ModuleDir:  modDir,
 				EntryPkg:   ".",
@@ -172,8 +168,9 @@ func main() {
 				Target:     spec,
 				Backend:    be,
 				Opts:       backend.Options{OptLevel: backend.OptO2, EmitObject: true},
-				CacheDir:   t.TempDir(),
-				RuntimeC:   runtimeCPath(t),
+				CacheDir:   cacheDir,
+				Session:    sess,
+				RuntimeC:   rtC,
 				OutputPath: bin,
 			})
 			if err != nil {

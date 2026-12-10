@@ -9,8 +9,20 @@ package reach
 import (
 	"strings"
 
+	"github.com/xgo-dev/llgo2/directive"
 	"github.com/xgo-dev/llgo2/hir"
 )
+
+// Options configures optional reachability behavior.
+type Options struct {
+	// KeepAllSafeStd lists standard-library package paths eligible to keep all
+	// functions intact (instead of per-caller function pruning) when reachable,
+	// provided every bodyless Go function and external symbol in the package
+	// resolves to a defined symbol in the build graph. This stabilizes object
+	// cache keys across multi-package `llgo2 test` / GOROOT runs while relying
+	// on native linker dead-stripping (--gc-sections / -dead_strip / /OPT:REF).
+	KeepAllSafeStd map[string]bool
+}
 
 // Report summarizes closed-world reachability across all packages in a build.
 type Report struct {
@@ -812,8 +824,15 @@ func stmtUsesLocal(st *hir.Stmt) bool {
 // all impure package initializers across readers, with demand-driven pruning of
 // unused pure global variable initializers and pure single-target registrars.
 // asmRefs maps any package containing Plan 9 .s files to the packages referenced
-// by its assembly code.
+// Analyze performs whole-program reachability analysis starting from entryPkg.
+// asmRefs optionally maps package import paths with Plan 9 assembly (.s) files
+// to the slice of package paths whose symbols are referenced by assembly code.
 func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string][]string) *Report {
+	return AnalyzeWithOptions(entryPkg, readers, asmRefs, Options{})
+}
+
+// AnalyzeWithOptions performs whole-program reachability analysis with extra options.
+func AnalyzeWithOptions(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string][]string, opts Options) *Report {
 	rep := &Report{
 		InitPure:         make(map[string]bool, len(readers)),
 		ReachablePkgs:    make(map[string]bool, len(readers)),
@@ -880,6 +899,86 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 		}
 	}
 
+	// For multi-package shared stdlib caching, mark self-contained stdlib packages
+	// (no LLGoFiles, no unimplemented bodyless Go funcs/externals) as keep-all so
+	// their object cache keys remain identical across distinct test packages.
+	safeStdKeepAll := make(map[string]bool)
+	if len(opts.KeepAllSafeStd) > 0 {
+		for pkgPath := range opts.KeepAllSafeStd {
+			if asmKeepAll[pkgPath] {
+				continue
+			}
+			r := readers[pkgPath]
+			if r == nil || r.Pkg == nil || r.Pkg.LLGoFiles != nil || r.Pkg.PkgKind != directive.PkgNormal {
+				continue
+			}
+			safe := true
+			for i := range r.Pkg.Funcs {
+				fs := &r.Pkg.Funcs[i]
+				if (fs.Flags&hir.FlagHasBody) != 0 || fs.BuiltinOp != directive.BuiltinNone {
+					continue
+				}
+				if fs.LinkNamespace != directive.LinkGo {
+					safe = false
+					break
+				}
+				sym := r.Pkg.Str(fs.Sym)
+				if fs.LinkSymbol != 0 {
+					sym = r.Pkg.Str(fs.LinkSymbol)
+				}
+				if sym == "" {
+					safe = false
+					break
+				}
+				if _, ok := funcBySym[sym]; !ok {
+					if mapped := hir.MidwayArchStringSym(sym); mapped == "" {
+						safe = false
+						break
+					} else if _, mok := funcBySym[mapped]; !mok {
+						safe = false
+						break
+					}
+				}
+			}
+			if !safe {
+				continue
+			}
+			for i := range r.Pkg.Externals {
+				ext := &r.Pkg.Externals[i]
+				if ext.BuiltinOp != directive.BuiltinNone {
+					continue
+				}
+				if ext.LinkNamespace != directive.LinkGo {
+					safe = false
+					break
+				}
+				sym := r.Pkg.Str(ext.Sym)
+				if sym == "" || strings.HasPrefix(sym, "__llgo2_") {
+					continue
+				}
+				if ext.IsGlobal {
+					if _, ok := globalOwner[sym]; !ok {
+						safe = false
+						break
+					}
+				} else {
+					if _, ok := funcBySym[sym]; !ok {
+						if mapped := hir.MidwayArchStringSym(sym); mapped == "" {
+							safe = false
+							break
+						} else if _, mok := funcBySym[mapped]; !mok {
+							safe = false
+							break
+						}
+					}
+				}
+			}
+			if safe {
+				safeStdKeepAll[pkgPath] = true
+			}
+		}
+	}
+
 	// Cross-package purity & per-statement pkg.init classification.
 	pa := newPureAnalyzer(readers, funcBySym)
 	initClasses := make(map[string][]initStmtClass, len(initBodyByPkg))
@@ -896,7 +995,7 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 			rep.InitPure[pkgPath] = true
 			continue
 		}
-		allowDefer := pkgPath != "runtime" && pkgPath != "internal/cpu" && !asmKeepAll[pkgPath]
+		allowDefer := pkgPath != "runtime" && pkgPath != "internal/cpu" && !asmKeepAll[pkgPath] && !safeStdKeepAll[pkgPath]
 		allowRegDefer := pkgPath != "runtime" && pkgPath != "internal/cpu"
 		classes := make([]initStmtClass, len(body.Stmts))
 		initStmtLive[pkgPath] = make([]bool, len(body.Stmts))
@@ -1493,7 +1592,7 @@ func Analyze(entryPkg string, readers map[string]*hir.Reader, asmRefs map[string
 	for {
 		added := false
 		for pkgPath := range rep.ReachablePkgs {
-			if asmKeepAll[pkgPath] && !asmEnqueued[pkgPath] {
+			if (asmKeepAll[pkgPath] || safeStdKeepAll[pkgPath]) && !asmEnqueued[pkgPath] {
 				asmEnqueued[pkgPath] = true
 				enqueueAllInPkg(pkgPath)
 				added = true

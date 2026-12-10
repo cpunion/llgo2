@@ -389,6 +389,11 @@ llvm::Value* emit_simd_op(
             llvm::Value *x = argVal(0), *y = argVal(1), *z = argVal(2);
             if (!x || !y || !z) break;
             if (x->getType()->isFPOrFPVectorTy()) {
+                if (ul.is_wasm) {
+                    // Official Go/Wasm archsimd MulAdd uses separate multiply and add
+                    // (standard Wasm SIMD128 has no guaranteed FMA instruction).
+                    return builder.CreateFAdd(builder.CreateFMul(x, y), z);
+                }
                 return callVecIntrinsic(mod, builder, llvm::Intrinsic::fma, {x->getType()}, {x, y, z});
             }
             return builder.CreateAdd(builder.CreateMul(x, y), z);

@@ -13,8 +13,9 @@ import (
 
 // Node describes a single unit of work in a DAG.
 type Node struct {
-	ID   string
-	Deps []string
+	ID       string
+	Deps     []string
+	Priority int // Higher priority ready nodes are dispatched first (FIFO on ties).
 }
 
 // Run executes fn on every node once all of its dependencies (that exist in
@@ -38,8 +39,10 @@ func Run(ctx context.Context, nodes []Node, workers int, fn func(ctx context.Con
 	}
 
 	present := make(map[string]bool, len(nodes))
+	prio := make(map[string]int, len(nodes))
 	for _, n := range nodes {
 		present[n.ID] = true
+		prio[n.ID] = n.Priority
 	}
 
 	inDeg := make(map[string]int, len(nodes))
@@ -89,8 +92,17 @@ func Run(ctx context.Context, nodes []Node, workers int, fn func(ctx context.Con
 					mu.Unlock()
 					return
 				}
-				id := ready[0]
-				ready = ready[1:]
+				bestIdx := 0
+				bestPrio := prio[ready[0]]
+				for ri := 1; ri < len(ready); ri++ {
+					if p := prio[ready[ri]]; p > bestPrio {
+						bestPrio = p
+						bestIdx = ri
+					}
+				}
+				id := ready[bestIdx]
+				copy(ready[bestIdx:], ready[bestIdx+1:])
+				ready = ready[:len(ready)-1]
 				mu.Unlock()
 
 				err := fn(runCtx, id)

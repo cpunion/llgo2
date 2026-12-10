@@ -53,6 +53,91 @@ def discover_packages(
     return selected
 
 
+def run_batch_dag(
+    llgo2_bin: str,
+    root: Path,
+    packages: list[str],
+    args: argparse.Namespace,
+    env: dict[str, str],
+) -> int:
+    test_go_mod = (root / "test" / "go.mod").is_file()
+    all_under_test = test_go_mod and all(
+        pkg == "test" or pkg.startswith("test/") for pkg in packages
+    )
+    if all_under_test:
+        run_cwd = root / "test"
+        pkg_args = [
+            ("./" + pkg.removeprefix("test/")) if pkg.startswith("test/") else "."
+            for pkg in packages
+        ]
+    else:
+        run_cwd = root
+        pkg_args = ["./" + pkg for pkg in packages]
+
+    jobs = max(1, args.jobs)
+    cmd = [llgo2_bin, "test", "-O", args.opt, "-p", str(jobs), f"-timeout={args.timeout}s"]
+    if args.target:
+        cmd.extend(["-target", args.target])
+    if args.tags:
+        cmd.extend(["-tags", args.tags])
+    cmd.extend(pkg_args)
+
+    t0 = time.monotonic()
+    print(
+        f"Running {len(packages)} test packages in unified DAG mode with {llgo2_bin} "
+        f"(-O {args.opt}, -p {jobs}, timeout={args.timeout}s"
+        + (f", target={args.target}" if args.target else "")
+        + (f", tags={args.tags}" if args.tags else "")
+        + ")",
+        flush=True,
+    )
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(run_cwd),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert proc.stdout is not None
+    passed = 0
+    failed = 0
+    failed_pkgs: list[str] = []
+    for line in proc.stdout:
+        s = line.rstrip("\r\n")
+        if s.startswith("ok  \t") or s.startswith("ok\t"):
+            passed += 1
+            if passed % 25 == 0 or passed == len(packages):
+                dt = time.monotonic() - t0
+                print(
+                    f"Progress {passed + failed}/{len(packages)}: {passed} passed, {failed} failed ({dt:.1f}s) [last: {s}]",
+                    flush=True,
+                )
+        elif s.startswith("FAIL\t"):
+            failed += 1
+            failed_pkgs.append(s)
+            print(s, flush=True)
+        else:
+            # Print non-summary lines (build errors, failure logs, single-package output)
+            print(s, flush=True)
+    rc = proc.wait()
+    dt = time.monotonic() - t0
+    if len(packages) == 1:
+        if rc == 0:
+            passed = 1
+        else:
+            failed = 1
+    print(
+        f"Summary: {passed}/{len(packages)} passed, {failed} failed in {dt:.1f}s (exit={rc})",
+        flush=True,
+    )
+    if failed_pkgs:
+        print("Failed packages:\n" + "\n".join(failed_pkgs), flush=True)
+    return rc
+
+
 def main() -> int:
     default_root = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(description="Run llgo2 test across test/ packages")
@@ -72,10 +157,14 @@ def main() -> int:
     )
     parser.add_argument("--timeout", type=int, default=180, help="Per-package timeout in seconds")
     parser.add_argument("--opt", type=str, default="2", help="Optimization level passed to -O")
-    parser.add_argument("--jobs", type=int, default=1, help="Parallel worker processes (default 1)")
-    parser.add_argument("--pkg-jobs", type=int, default=0, help="Per-process -p package parallelism (0 = default)")
+    parser.add_argument("--jobs", type=int, default=1, help="Unified concurrency -p (or worker count in --per-pkg mode)")
+    parser.add_argument("--pkg-jobs", type=int, default=0, help="Per-process -p in --per-pkg mode (0 = default)")
     parser.add_argument("--shard-index", type=int, default=0, help="Zero-based shard index (default 0)")
     parser.add_argument("--shard-total", type=int, default=1, help="Total shard count (default 1)")
+    parser.add_argument("--target", type=str, default="", help="Optional -target passed to llgo2 test (e.g. wasi)")
+    parser.add_argument("--tags", type=str, default="", help="Optional -tags passed to llgo2 test")
+    parser.add_argument("--goexperiment", type=str, default="", help="Optional GOEXPERIMENT value")
+    parser.add_argument("--per-pkg", action="store_true", help="Fallback to one llgo2 subprocess per package")
     args = parser.parse_args()
 
     root = args.root.resolve()
@@ -98,6 +187,12 @@ def main() -> int:
     env = os.environ.copy()
     env["GOWORK"] = "off"
     env["LLGO2_ROOT"] = str(root)
+    env["LLGO2_SHARED_STD_CACHE"] = "1"
+    if args.goexperiment:
+        env["GOEXPERIMENT"] = args.goexperiment
+
+    if not args.per_pkg:
+        return run_batch_dag(llgo2_bin, root, packages, args, env)
 
     passed: list[str] = []
     failed: list[tuple[str, int, str]] = []
@@ -119,6 +214,10 @@ def main() -> int:
             run_cwd = root
             pkg_arg = "./" + pkg
         cmd = [llgo2_bin, "test", "-O", args.opt]
+        if args.target:
+            cmd.extend(["-target", args.target])
+        if args.tags:
+            cmd.extend(["-tags", args.tags])
         if pkg_jobs > 0:
             cmd.extend(["-p", str(pkg_jobs)])
         cmd.append(pkg_arg)
@@ -171,9 +270,6 @@ def main() -> int:
         for pkg in packages:
             record(*run_one(pkg))
     else:
-        # Warm up shared stdlib/runtime build cache serially (preferring test/go so
-        # runtime/testing/fmt/os/reflect/sync/time are compiled once at full width
-        # and test/go runs without CPU/memory contention) before fanning out.
         warm_idx = packages.index("test/go") if "test/go" in packages else 0
         warm_pkg = packages[warm_idx]
         rest = [p for i, p in enumerate(packages) if i != warm_idx]

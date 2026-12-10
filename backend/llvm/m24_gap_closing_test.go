@@ -225,7 +225,10 @@ func main() {
 		beforeGC, afterGC, maxPauseMs, float64(totalPauseNs)/1e6, mutOps)
 	maxAllowedMs := 10.0
 	if os.Getenv("CI") != "" {
-		maxAllowedMs = 100.0
+		// Shared CI VMs (especially 3-vCPU macOS runners under parallel backend tests)
+		// can experience single-cycle hypervisor preemption spikes of ~120-200 ms even
+		// when typical STW pauses are <1 ms locally.
+		maxAllowedMs = 250.0
 	}
 	if maxPauseMs > maxAllowedMs {
 		t.Fatalf("STW pause too high for concurrent GC: %.3f ms (want <= %.1f ms)", maxPauseMs, maxAllowedMs)

@@ -213,6 +213,130 @@ __attribute__((weak)) int64_t __ashrdi3(int64_t v, int b) {
     return (int64_t)r.u64;
 }
 
+#if defined(__SIZEOF_INT128__)
+typedef unsigned __int128 llgo2_u128;
+typedef __int128 llgo2_i128;
+
+static inline llgo2_u128 llgo2_mul64_to_128(uint64_t x, uint64_t y) {
+    uint64_t x0 = (uint32_t)x, x1 = x >> 32;
+    uint64_t y0 = (uint32_t)y, y1 = y >> 32;
+    uint64_t p00 = x0 * y0;
+    uint64_t p01 = x0 * y1;
+    uint64_t p10 = x1 * y0;
+    uint64_t p11 = x1 * y1;
+    uint64_t mid = (p00 >> 32) + (uint32_t)p01 + (uint32_t)p10;
+    uint64_t lo = (p00 & 0xFFFFFFFFULL) | (mid << 32);
+    uint64_t hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+    return ((llgo2_u128)hi << 64) | (llgo2_u128)lo;
+}
+
+__attribute__((weak)) llgo2_i128 __multi3(llgo2_i128 a, llgo2_i128 b) {
+    llgo2_u128 ua = (llgo2_u128)a;
+    llgo2_u128 ub = (llgo2_u128)b;
+    uint64_t alo = (uint64_t)ua, ahi = (uint64_t)(ua >> 64);
+    uint64_t blo = (uint64_t)ub, bhi = (uint64_t)(ub >> 64);
+    llgo2_u128 r = llgo2_mul64_to_128(alo, blo);
+    uint64_t hi = (uint64_t)(r >> 64) + alo * bhi + ahi * blo;
+    return (llgo2_i128)(((llgo2_u128)hi << 64) | (llgo2_u128)(uint64_t)r);
+}
+
+static llgo2_u128 llgo2_udivmod128(llgo2_u128 n, llgo2_u128 d, llgo2_u128* rem_out) {
+    if (d == 0) {
+        if (rem_out) *rem_out = 0;
+        return 0;
+    }
+    if (n < d) {
+        if (rem_out) *rem_out = n;
+        return 0;
+    }
+    llgo2_u128 q = 0, r = 0;
+    for (int i = 127; i >= 0; i--) {
+        r = (r << 1) | ((n >> i) & 1u);
+        if (r >= d) {
+            r -= d;
+            q |= ((llgo2_u128)1u << i);
+        }
+    }
+    if (rem_out) *rem_out = r;
+    return q;
+}
+
+__attribute__((weak)) llgo2_u128 __udivti3(llgo2_u128 n, llgo2_u128 d) {
+    return llgo2_udivmod128(n, d, (llgo2_u128*)0);
+}
+
+__attribute__((weak)) llgo2_u128 __umodti3(llgo2_u128 n, llgo2_u128 d) {
+    llgo2_u128 r = 0;
+    (void)llgo2_udivmod128(n, d, &r);
+    return r;
+}
+
+__attribute__((weak)) llgo2_i128 __divti3(llgo2_i128 n, llgo2_i128 d) {
+    llgo2_u128 un = n < 0 ? (llgo2_u128)(-(n + 1)) + 1u : (llgo2_u128)n;
+    llgo2_u128 ud = d < 0 ? (llgo2_u128)(-(d + 1)) + 1u : (llgo2_u128)d;
+    llgo2_u128 uq = llgo2_udivmod128(un, ud, (llgo2_u128*)0);
+    return ((n < 0) ^ (d < 0)) ? -(llgo2_i128)uq : (llgo2_i128)uq;
+}
+
+__attribute__((weak)) llgo2_i128 __modti3(llgo2_i128 n, llgo2_i128 d) {
+    llgo2_u128 un = n < 0 ? (llgo2_u128)(-(n + 1)) + 1u : (llgo2_u128)n;
+    llgo2_u128 ud = d < 0 ? (llgo2_u128)(-(d + 1)) + 1u : (llgo2_u128)d;
+    llgo2_u128 ur = 0;
+    (void)llgo2_udivmod128(un, ud, &ur);
+    return n < 0 ? -(llgo2_i128)ur : (llgo2_i128)ur;
+}
+
+__attribute__((weak)) llgo2_u128 __ashlti3(llgo2_u128 v, int b) {
+    uint32_t sh = (uint32_t)b & 127u;
+    if (sh == 0) return v;
+    uint64_t lo = (uint64_t)v;
+    uint64_t hi = (uint64_t)(v >> 64);
+    if (sh >= 64u) {
+        return ((llgo2_u128)(lo << (sh - 64u))) << 64;
+    }
+    uint64_t nhi = (hi << sh) | (lo >> (64u - sh));
+    uint64_t nlo = lo << sh;
+    return (((llgo2_u128)nhi) << 64) | (llgo2_u128)nlo;
+}
+
+__attribute__((weak)) llgo2_u128 __lshrti3(llgo2_u128 v, int b) {
+    uint32_t sh = (uint32_t)b & 127u;
+    if (sh == 0) return v;
+    uint64_t lo = (uint64_t)v;
+    uint64_t hi = (uint64_t)(v >> 64);
+    if (sh >= 64u) {
+        return (llgo2_u128)(hi >> (sh - 64u));
+    }
+    uint64_t nlo = (lo >> sh) | (hi << (64u - sh));
+    uint64_t nhi = hi >> sh;
+    return (((llgo2_u128)nhi) << 64) | (llgo2_u128)nlo;
+}
+
+__attribute__((weak)) llgo2_i128 __ashrti3(llgo2_i128 v, int b) {
+    uint32_t sh = (uint32_t)b & 127u;
+    if (sh == 0) return v;
+    llgo2_u128 uv = (llgo2_u128)v;
+    uint64_t lo = (uint64_t)uv;
+    int64_t hi = (int64_t)(uv >> 64);
+    if (sh >= 64u) {
+        uint64_t nlo = (uint64_t)(hi >> (sh - 64u));
+        uint64_t nhi = (uint64_t)(hi >> 63);
+        return (llgo2_i128)((((llgo2_u128)nhi) << 64) | (llgo2_u128)nlo);
+    }
+    uint64_t nlo = (lo >> sh) | (((uint64_t)hi) << (64u - sh));
+    uint64_t nhi = (uint64_t)(hi >> sh);
+    return (llgo2_i128)((((llgo2_u128)nhi) << 64) | (llgo2_u128)nlo);
+}
+#endif
+
+__attribute__((weak)) float fmaf(float a, float b, float c) {
+    return (float)((double)a * (double)b + (double)c);
+}
+
+__attribute__((weak)) double fma(double a, double b, double c) {
+    return a * b + c;
+}
+
 #if defined(__arm__) && defined(__thumb__)
 __attribute__((weak)) uint64_t __aeabi_llsl(uint64_t v, int b) { return __ashldi3(v, b); }
 __attribute__((weak)) uint64_t __aeabi_llsr(uint64_t v, int b) { return __lshrdi3(v, b); }
@@ -288,7 +412,7 @@ typedef struct {
 #if defined(LLGO2_BAREMETAL) && LLGO2_BAREMETAL
 #define LLGO2_RT_MAX_GLOBALS 64u
 #else
-#define LLGO2_RT_MAX_GLOBALS 1024u
+#define LLGO2_RT_MAX_GLOBALS 16384u
 #endif
 #endif
 static llgo2_rt_global g_rt_globals[LLGO2_RT_MAX_GLOBALS];
@@ -1297,16 +1421,21 @@ void __llgo2_yield(void) { __llgo2_preempt_flag = 0; }
 void __llgo2_enter_c(void) {}
 void __llgo2_exit_c(void) {}
 void __llgo2_keepalive(void* p) { (void)p; }
-void __llgo2_panic_nil(void) { __builtin_trap(); }
-void __llgo2_panic_simd_imm(void) { __builtin_trap(); }
-void __llgo2_panic_div0(void) { __builtin_trap(); }
-void __llgo2_panic_bounds(int64_t idx, int64_t len) { (void)idx; (void)len; __builtin_trap(); }
-void __llgo2_panic_bounds_u(uint64_t idx, uint64_t len) { (void)idx; (void)len; __builtin_trap(); }
-void __llgo2_panic_slice_bounds(int64_t lo, int64_t hi, int64_t maxc, int64_t lim, int64_t flags) {
-    (void)lo; (void)hi; (void)maxc; (void)lim; (void)flags; __builtin_trap();
+__attribute__((weak)) void __llgo2_go_panic_runtime_error(const char* ptr, int64_t len) {
+    (void)ptr; (void)len;
 }
-void __llgo2_panic_makeslice(int64_t len, int64_t cap) { (void)len; (void)cap; __builtin_trap(); }
-void __llgo2_panic_slice_to_array(int64_t slen, int64_t alen) { (void)slen; (void)alen; __builtin_trap(); }
+static void wasm_panic_cstr(const char* msg);
+void __llgo2_panic_nil(void) { wasm_panic_cstr("runtime error: invalid memory address or nil pointer dereference"); }
+void __llgo2_panic_simd_imm(void) { wasm_panic_cstr("runtime error: out-of-range immediate for simd intrinsic"); }
+void __llgo2_panic_div0(void) { wasm_panic_cstr("runtime error: integer divide by zero"); }
+void __llgo2_panic_bounds(int64_t idx, int64_t len) { (void)idx; (void)len; wasm_panic_cstr("runtime error: index out of range"); }
+void __llgo2_panic_bounds_u(uint64_t idx, uint64_t len) { (void)idx; (void)len; wasm_panic_cstr("runtime error: index out of range"); }
+void __llgo2_panic_slice_bounds(int64_t lo, int64_t hi, int64_t maxc, int64_t lim, int64_t flags) {
+    (void)lo; (void)hi; (void)maxc; (void)lim; (void)flags;
+    wasm_panic_cstr("runtime error: slice bounds out of range");
+}
+void __llgo2_panic_makeslice(int64_t len, int64_t cap) { (void)len; (void)cap; wasm_panic_cstr("runtime error: makeslice: len/cap out of range"); }
+void __llgo2_panic_slice_to_array(int64_t slen, int64_t alen) { (void)slen; (void)alen; wasm_panic_cstr("runtime error: cannot convert slice to array"); }
 typedef struct {
     const void* rt;
     const void* methods;
@@ -1354,14 +1483,35 @@ uint64_t* __llgo2_tls_rand_state(void) { return &g_wasm_rand_state; }
 __attribute__((weak)) void __llgo2_rtype_set_methods(const void* rt, const void* methods, int64_t n) {
     wasm_mr_add(rt, methods, n);
 }
+int32_t __llgo2_reflect_add_off(void* ptr);
+
 __attribute__((weak)) void __llgo2_rtype_set_ptr_batch(const void* const* pairs, int64_t n) {
-    (void)pairs; (void)n;
+    if (!pairs || n <= 0) return;
+    for (int64_t i = 0; i < n; i++) {
+        uint8_t* elem_rt = (uint8_t*)pairs[i * 2];
+        void* ptr_rt = (void*)pairs[i * 2 + 1];
+        if (!elem_rt || !ptr_rt) continue;
+        // abi.Type.PtrToThis sits after {Size_(word), PtrBytes(word), Hash(4), Flags(4), Equal(ptr), GCData(ptr), Str(4)}.
+        int32_t* ptt = (int32_t*)(elem_rt + 2u * sizeof(llgo2_word_t) + 2u * sizeof(void*) + 12u);
+        if (*ptt == 0) {
+            *ptt = __llgo2_reflect_add_off(ptr_rt);
+        }
+    }
 }
 __attribute__((weak)) void __llgo2_typelinks_add_batch(const void* const* rts, int64_t n) {
     (void)rts; (void)n;
 }
 __attribute__((weak)) void __llgo2_rtype_set_type_off_batch(const void* const* pairs, int64_t n) {
-    (void)pairs; (void)n;
+    if (!pairs || n <= 0) return;
+    for (int64_t i = 0; i < n; i++) {
+        int32_t* slot = (int32_t*)pairs[i * 2];
+        void* target_rt = (void*)pairs[i * 2 + 1];
+        if (!slot || !target_rt) continue;
+        int32_t cur = *slot;
+        if (cur == 0 || cur == 0x7FFFFFFF) {
+            *slot = __llgo2_reflect_add_off(target_rt);
+        }
+    }
 }
 __attribute__((weak)) void __llgo2_sched_begin_main(void) {}
 void __llgo2_cur_goroutine_info(uint64_t* out_gid, uint64_t* out_creator_gid, uintptr_t* out_creator_pcs3) {
@@ -1785,6 +1935,7 @@ static llgo2_coro* g_rq_tail = (llgo2_coro*)0;
 static llgo2_coro* g_cur_coro = (llgo2_coro*)0;
 
 static void rt_trace_coro_chan_roots(void (*mark_fn)(void*)) {
+    if (g_wasm_mr) mark_fn(g_wasm_mr);
     for (llgo2_coro* c = g_all_coros; c != (llgo2_coro*)0; c = c->all_next) {
         if (c->done) continue;
         mark_fn(c);
@@ -1869,7 +2020,11 @@ void __llgo2_sched_run(void) {
 
 void __llgo2_coro_run_sync(void* resume_fn, void* frame) {
     if (!resume_fn) return;
+    llgo2_rt_root_frame8 rf;
+    rt_root_push(&rf, 2u);
+    rf.slots[0] = frame;
     llgo2_coro* prev = g_cur_coro;
+    rf.slots[1] = prev ? prev->frame : (void*)0;
     llgo2_coro self;
     mem_zero(&self, sizeof(self));
     self.resume = (llgo2_resume_fn)resume_fn;
@@ -1885,6 +2040,7 @@ void __llgo2_coro_run_sync(void* resume_fn, void* frame) {
         if (c == &self && st == 0) done = 1;
     }
     g_cur_coro = prev;
+    rt_root_pop(&rf);
 }
 
 int64_t __llgo2_chan_len(void* chp) { llgo2_chan* ch = (llgo2_chan*)chp; return ch ? ch->count : 0; }
@@ -2084,14 +2240,63 @@ static void wasm_sjlj_throw(void* rt, void* data, uint8_t is_goexit) {
         __wasm_longjmp(&f->jbuf, 1);
     }
 #endif
-    (void)rt; (void)data; (void)is_goexit;
-    rt_console_write("panic\n", 6);
+    (void)is_goexit;
+    rt_console_write("panic", 5);
+    if (rt && data) {
+        const llgo2_abi_type* t = (const llgo2_abi_type*)rt;
+        uint8_t k = t->kind & 0x1Fu;
+        if (k == 24u || k == 22u || k == 25u) {
+            const llgo2_wasm_str* s = (const llgo2_wasm_str*)data;
+            if (s->data && s->len > 0 && s->len < 4096) {
+                rt_console_write(": ", 2);
+                rt_console_write(s->data, (uint32_t)s->len);
+            }
+        }
+    }
+    rt_console_write("\n", 1);
 #if defined(__arm__) && defined(__thumb__) && defined(LLGO2_BAREMETAL) && LLGO2_BAREMETAL
     arm_semihost(0x18u, (void*)0x20024u);
 #elif defined(__riscv) && (__riscv_xlen == 32) && defined(LLGO2_BAREMETAL) && LLGO2_BAREMETAL
     *(volatile uint32_t*)0x100000u = 0x3333u;
 #endif
     __builtin_trap();
+}
+
+typedef struct {
+    llgo2_word_t size;
+    llgo2_word_t ptrdata;
+    uint32_t     hash;
+    uint8_t      tflag;
+    uint8_t      align;
+    uint8_t      field_align;
+    uint8_t      kind;
+    void*        equal;
+    uint8_t*     gcdata;
+    int32_t      str;
+    int32_t      ptr_to_this;
+    uint8_t      name_bytes[16];
+} llgo2_wasm_string_rtype;
+
+static llgo2_wasm_string_rtype g_wasm_string_rtype = {
+    (llgo2_word_t)sizeof(llgo2_wasm_str), (llgo2_word_t)sizeof(void*), 0xE0FF5CB4u, (1u << 5),
+    (uint8_t)sizeof(llgo2_word_t), (uint8_t)sizeof(llgo2_word_t), 24,
+    NULL, NULL,
+    (int32_t)__builtin_offsetof(llgo2_wasm_string_rtype, name_bytes), 0,
+    { 0, 6, 's', 't', 'r', 'i', 'n', 'g', 0 }
+};
+
+static void wasm_panic_cstr(const char* msg) {
+    if (!msg) msg = "runtime error";
+    size_t n = 0;
+    while (msg[n] != '\0') n++;
+    __llgo2_go_panic_runtime_error(msg, (int64_t)n);
+    llgo2_wasm_str* s = (llgo2_wasm_str*)__llgo2_alloc_gc(
+        (int64_t)sizeof(llgo2_wasm_str), (int64_t)sizeof(void*), 1ULL);
+    if (s) {
+        s->data = msg;
+        s->len = (llgo2_word_t)n;
+    }
+    wasm_sjlj_throw(&g_wasm_string_rtype, s, 0u);
 }
 
 void __llgo2_panic_throw(void* rt, void* data) {
@@ -2103,7 +2308,7 @@ void __llgo2_panic_type_assert(const char* iface_name, const void* actual_rt_raw
                                const void* target_rt_raw) {
     (void)iface_name; (void)actual_rt_raw; (void)target_name;
     (void)req_names; (void)req_lens; (void)num_req; (void)target_rt_raw;
-    __builtin_trap();
+    wasm_panic_cstr("interface conversion: invalid type assertion");
 }
 
 __attribute__((weak)) void __llgo2_goexit(void) {
@@ -2410,8 +2615,65 @@ __attribute__((weak)) int32_t __llgo2_sysctl_bytes(const void* name, int64_t nle
     return -1;
 }
 
+typedef struct {
+    llgo2_word_t size;
+    llgo2_word_t ptrdata;
+    uint32_t     hash;
+    uint8_t      tflag;
+    uint8_t      align;
+    uint8_t      field_align;
+    uint8_t      kind;
+    void*        equal;
+    uint8_t*     gcdata;
+    int32_t      str;
+    int32_t      ptr_to_this;
+    uint16_t     in_count;
+    uint16_t     out_count;
+    uint32_t     pad;
+    uint8_t      name_bytes[16];
+} llgo2_wasm_stub_func_rtype;
+
+static llgo2_wasm_stub_func_rtype g_wasm_stub_func_rtype = {
+    (llgo2_word_t)sizeof(llgo2_word_t), (llgo2_word_t)sizeof(llgo2_word_t), 0x12345678u, (1u << 5),
+    (uint8_t)sizeof(llgo2_word_t), (uint8_t)sizeof(llgo2_word_t), 19,
+    NULL, NULL,
+    (int32_t)__builtin_offsetof(llgo2_wasm_stub_func_rtype, name_bytes), 0,
+    0, 0, 0,
+    { 0, 6, 'f', 'u', 'n', 'c', '(', ')', 0 }
+};
+
+#if defined(LLGO2_BAREMETAL) && LLGO2_BAREMETAL
+#define LLGO2_WASM_REFLECT_OFF_CAP 64
+#else
+#define LLGO2_WASM_REFLECT_OFF_CAP 8192
+#endif
+static void* g_wasm_reflect_offs[LLGO2_WASM_REFLECT_OFF_CAP];
+static int32_t g_wasm_reflect_off_len = 0;
+
+__attribute__((weak)) int32_t __llgo2_reflect_add_off(void* ptr) {
+    if (!ptr) return 0;
+    for (int32_t i = 0; i < g_wasm_reflect_off_len; i++) {
+        if (g_wasm_reflect_offs[i] == ptr) {
+            return (int32_t)(0x40000000u | (uint32_t)i);
+        }
+    }
+    if (g_wasm_reflect_off_len >= LLGO2_WASM_REFLECT_OFF_CAP) return 0;
+    int32_t idx = g_wasm_reflect_off_len++;
+    g_wasm_reflect_offs[idx] = ptr;
+    return (int32_t)(0x40000000u | (uint32_t)idx);
+}
+
 __attribute__((weak)) void* __llgo2_reflect_resolve_off(void* base, int32_t off) {
-    if (!base || off == 0 || off == -1) return NULL;
+    if (off == 0 || off == -1) return NULL;
+    if (off == 0x7FFFFFFF) return (void*)&g_wasm_stub_func_rtype;
+    if (off > 0 && ((uint32_t)off & 0x40000000u) != 0) {
+        int32_t idx = (int32_t)((uint32_t)off & 0x3FFFFFFFu);
+        if (idx >= 0 && idx < g_wasm_reflect_off_len) {
+            return g_wasm_reflect_offs[idx];
+        }
+        return NULL;
+    }
+    if (!base) return NULL;
     return (void*)((const uint8_t*)base + (intptr_t)off);
 }
 void __llgo2_mprof_set_rate_ptr(void* ptr) { (void)ptr; }
@@ -3180,6 +3442,170 @@ __attribute__((weak)) llgo2_map_iter_res wasm_mapiternext(llgo2_wasm_map_iter* i
         }
     }
     return r;
+}
+
+__attribute__((weak)) uint8_t wasm_runtime_zero_val[1024] __asm__("runtime.zeroVal");
+
+typedef struct {
+    void*           key;
+    void*           elem;
+    const void*     typ;
+    llgo2_wasm_map* m;
+    uint32_t        idx;
+} llgo2_wasm_reflect_map_iter;
+
+__attribute__((weak)) llgo2_word_t wasm_reflect_maplen(llgo2_wasm_map* m) __asm__("reflect.maplen");
+__attribute__((weak)) llgo2_word_t wasm_reflect_maplen(llgo2_wasm_map* m) {
+    return m ? (llgo2_word_t)m->used : 0;
+}
+
+__attribute__((weak)) llgo2_word_t wasm_reflectlite_maplen(llgo2_wasm_map* m) __asm__("internal/reflectlite.maplen");
+__attribute__((weak)) llgo2_word_t wasm_reflectlite_maplen(llgo2_wasm_map* m) {
+    return m ? (llgo2_word_t)m->used : 0;
+}
+
+__attribute__((weak)) void* wasm_reflect_makemap(const llgo2_abi_maptype* mt, llgo2_word_t cap) __asm__("reflect.makemap");
+__attribute__((weak)) void* wasm_reflect_makemap(const llgo2_abi_maptype* mt, llgo2_word_t cap) {
+    return wasm_makemap64(mt, (int64_t)cap, NULL);
+}
+
+__attribute__((weak)) void* wasm_reflect_mapaccess(const llgo2_abi_maptype* mt, llgo2_wasm_map* m, const void* key) __asm__("reflect.mapaccess");
+__attribute__((weak)) void* wasm_reflect_mapaccess(const llgo2_abi_maptype* mt, llgo2_wasm_map* m, const void* key) {
+    bool ok = false;
+    void* p = wasm_map_lookup_slot(m, mt, key, &ok);
+    return ok ? p : NULL;
+}
+
+__attribute__((weak)) void* wasm_reflect_mapaccess_faststr(const llgo2_abi_maptype* mt, llgo2_wasm_map* m, const char* data, llgo2_word_t len) __asm__("reflect.mapaccess_faststr");
+__attribute__((weak)) void* wasm_reflect_mapaccess_faststr(const llgo2_abi_maptype* mt, llgo2_wasm_map* m, const char* data, llgo2_word_t len) {
+    llgo2_wasm_str s = { data, len };
+    bool ok = false;
+    void* p = wasm_map_lookup_slot(m, mt, &s, &ok);
+    return ok ? p : NULL;
+}
+
+__attribute__((weak)) void wasm_reflect_mapassign0(const llgo2_abi_maptype* mt, llgo2_wasm_map* m, const void* key, const void* elem) __asm__("reflect.mapassign0");
+__attribute__((weak)) void wasm_reflect_mapassign0(const llgo2_abi_maptype* mt, llgo2_wasm_map* m, const void* key, const void* elem) {
+    void* p = wasm_map_assign_slot(m, mt, key);
+    if (p && elem && mt && mt->elem && mt->elem->size > 0) {
+        mem_copy(p, elem, (uint32_t)mt->elem->size);
+    }
+}
+
+__attribute__((weak)) void wasm_reflect_mapassign_faststr0(const llgo2_abi_maptype* mt, llgo2_wasm_map* m, const char* data, llgo2_word_t len, const void* elem) __asm__("reflect.mapassign_faststr0");
+__attribute__((weak)) void wasm_reflect_mapassign_faststr0(const llgo2_abi_maptype* mt, llgo2_wasm_map* m, const char* data, llgo2_word_t len, const void* elem) {
+    llgo2_wasm_str s = { data, len };
+    void* p = wasm_map_assign_slot(m, mt, &s);
+    if (p && elem && mt && mt->elem && mt->elem->size > 0) {
+        mem_copy(p, elem, (uint32_t)mt->elem->size);
+    }
+}
+
+__attribute__((weak)) void wasm_reflect_mapdelete(const llgo2_abi_maptype* mt, llgo2_wasm_map* m, const void* key) __asm__("reflect.mapdelete");
+__attribute__((weak)) void wasm_reflect_mapdelete(const llgo2_abi_maptype* mt, llgo2_wasm_map* m, const void* key) {
+    wasm_map_delete_slot(m, mt, key);
+}
+
+__attribute__((weak)) void wasm_reflect_mapdelete_faststr(const llgo2_abi_maptype* mt, llgo2_wasm_map* m, const char* data, llgo2_word_t len) __asm__("reflect.mapdelete_faststr");
+__attribute__((weak)) void wasm_reflect_mapdelete_faststr(const llgo2_abi_maptype* mt, llgo2_wasm_map* m, const char* data, llgo2_word_t len) {
+    llgo2_wasm_str s = { data, len };
+    wasm_map_delete_slot(m, mt, &s);
+}
+
+__attribute__((weak)) void wasm_reflect_mapclear(const llgo2_abi_maptype* mt, llgo2_wasm_map* m) __asm__("reflect.mapclear");
+__attribute__((weak)) void wasm_reflect_mapclear(const llgo2_abi_maptype* mt, llgo2_wasm_map* m) {
+    wasm_mapclear(mt, m);
+}
+
+__attribute__((weak)) llgo2_wasm_iface wasm_maps_clone(llgo2_wasm_iface in) __asm__("maps.clone");
+__attribute__((weak)) llgo2_wasm_iface wasm_maps_clone(llgo2_wasm_iface in) {
+    if (!in.data) return in;
+    const llgo2_wasm_map* src = (const llgo2_wasm_map*)in.data;
+    llgo2_wasm_map* dst = wasm_map_alloc();
+    dst->key_size = src->key_size;
+    dst->val_size = src->val_size;
+    dst->key_is_str = src->key_is_str;
+    dst->key_has_ptr = src->key_has_ptr;
+    dst->val_has_ptr = src->val_has_ptr;
+    if (src->cap > 0 && src->used > 0) {
+        wasm_map_rehash(dst, src->cap);
+        uint32_t ks = src->key_size > 0 ? src->key_size : 1u;
+        uint32_t vs = src->val_size > 0 ? src->val_size : 1u;
+        for (uint32_t i = 0; i < src->cap; i++) {
+            if (src->states[i] == 1u) {
+                void* vp = wasm_map_assign_slot(dst, NULL, src->keys + i * ks);
+                if (vp && src->val_size > 0) {
+                    mem_copy(vp, src->vals + i * vs, src->val_size);
+                }
+            }
+        }
+    }
+    llgo2_wasm_iface out = { in.vtable, dst };
+    return out;
+}
+
+__attribute__((weak)) void wasm_reflect_mapiternext(llgo2_wasm_reflect_map_iter* it) __asm__("reflect.mapiternext");
+__attribute__((weak)) void wasm_reflect_mapiternext(llgo2_wasm_reflect_map_iter* it) {
+    if (!it) return;
+    it->key = NULL;
+    it->elem = NULL;
+    if (!it->m || it->m->cap == 0) return;
+    llgo2_wasm_map* m = it->m;
+    uint32_t ks = m->key_size > 0 ? m->key_size : 1u;
+    uint32_t vs = m->val_size > 0 ? m->val_size : 1u;
+    while (it->idx < m->cap) {
+        uint32_t i = it->idx++;
+        if (m->states[i] == 1u) {
+            it->key = m->key_size > 0 ? (void*)(m->keys + i * ks) : (void*)&__llgo2_zerobase;
+            it->elem = m->val_size > 0 ? (void*)(m->vals + i * vs) : (void*)&__llgo2_zerobase;
+            return;
+        }
+    }
+}
+
+__attribute__((weak)) void wasm_reflect_mapiterinit(const llgo2_abi_maptype* mt, llgo2_wasm_map* m, llgo2_wasm_reflect_map_iter* it) __asm__("reflect.mapiterinit");
+__attribute__((weak)) void wasm_reflect_mapiterinit(const llgo2_abi_maptype* mt, llgo2_wasm_map* m, llgo2_wasm_reflect_map_iter* it) {
+    if (!it) return;
+    if (m) wasm_map_init_types(m, mt);
+    it->key = NULL;
+    it->elem = NULL;
+    it->typ = mt;
+    it->m = m;
+    it->idx = 0;
+    wasm_reflect_mapiternext(it);
+}
+
+__attribute__((weak)) bool __llgo2_chan_try_send_nb(void* chp, void* val_ptr) {
+    return __llgo2_chan_try_send(chp, val_ptr);
+}
+
+__attribute__((weak)) bool __llgo2_chan_try_recv_nb(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
+    return __llgo2_chan_try_recv(chp, out_val_ptr, out_ok_ptr);
+}
+
+__attribute__((weak)) void __llgo2_register_reflect_hooks(void* a, void* b) {
+    (void)a; (void)b;
+}
+
+__attribute__((weak)) llgo2_uword_t wasm_reflect_typehash(const llgo2_abi_type* t, const void* p, llgo2_uword_t h) __asm__("reflect.typehash");
+__attribute__((weak)) llgo2_uword_t wasm_reflect_typehash(const llgo2_abi_type* t, const void* p, llgo2_uword_t h) {
+    if (!t || !p || t->size == 0) return h;
+    if ((t->kind & 0x1Fu) == 24u) {
+        const llgo2_wasm_str* s = (const llgo2_wasm_str*)p;
+        return (llgo2_uword_t)wasm_fnv1a((const uint8_t*)s->data, (uint32_t)s->len, (uint32_t)h);
+    }
+    return (llgo2_uword_t)wasm_fnv1a((const uint8_t*)p, (uint32_t)t->size, (uint32_t)h);
+}
+
+__attribute__((weak)) void wasm_reflect_makeFuncStub(void) __asm__("reflect.makeFuncStub");
+__attribute__((weak)) void wasm_reflect_makeFuncStub(void) {}
+
+__attribute__((weak)) void wasm_reflect_methodValueCall(void) __asm__("reflect.methodValueCall");
+__attribute__((weak)) void wasm_reflect_methodValueCall(void) {}
+
+__attribute__((weak)) void wasm_runtime_reflectcall(void* t, void* fn, void* args, uint32_t framesize, uint32_t retoffset, uint32_t regsize, void* regargs) __asm__("runtime.reflectcall");
+__attribute__((weak)) void wasm_runtime_reflectcall(void* t, void* fn, void* args, uint32_t framesize, uint32_t retoffset, uint32_t regsize, void* regargs) {
+    (void)t; (void)fn; (void)args; (void)framesize; (void)retoffset; (void)regsize; (void)regargs;
 }
 
 // ============================================================================

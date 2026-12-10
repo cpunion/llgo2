@@ -364,6 +364,59 @@ int llgo2_compile_unit(llgo2_session* sess,
         }
     }
 
+    // On wasm32-wide-go (PointerSize=4, GoWordSize=8), Go's logical layout gives
+    // pointers/interfaces 8-byte word slots, whereas LLVM IR lays out structs with
+    // physical 4-byte `ptr` fields. Recompute exact physical GC (ptr_data, bitmap)
+    // from LLVM's DataLayout so GCLinear traces every pointer at its real byte offset.
+    if (ul.ptr_size > 0 && ul.word_size > 0 && ul.ptr_size != ul.word_size) {
+        const llvm::DataLayout& dl = mod.getDataLayout();
+        const uint64_t psz = static_cast<uint64_t>(ul.ptr_size);
+        std::function<void(llvm::Type*, uint64_t, uint64_t&, uint64_t&, int)> scanTy;
+        scanTy = [&](llvm::Type* ty, uint64_t baseOff, uint64_t& maxEnd, uint64_t& bm, int depth) {
+            if (!ty || !ty->isSized() || depth > 64) return;
+            if (ty->isPointerTy()) {
+                uint64_t w = baseOff / psz;
+                if (w < 64) bm |= (1ULL << w);
+                if (baseOff + psz > maxEnd) maxEnd = baseOff + psz;
+                return;
+            }
+            if (auto* st = llvm::dyn_cast<llvm::StructType>(ty)) {
+                const llvm::StructLayout* sl = dl.getStructLayout(st);
+                for (unsigned fi = 0; fi < st->getNumElements(); fi++) {
+                    scanTy(st->getElementType(fi), baseOff + sl->getElementOffset(fi), maxEnd, bm, depth + 1);
+                }
+                return;
+            }
+            if (auto* at = llvm::dyn_cast<llvm::ArrayType>(ty)) {
+                uint64_t n = at->getNumElements();
+                if (n == 0) return;
+                llvm::Type* et = at->getElementType();
+                uint64_t elemEnd = 0, elemBM = 0;
+                scanTy(et, 0, elemEnd, elemBM, depth + 1);
+                if (elemEnd == 0) return;
+                uint64_t esz = dl.getTypeAllocSize(et);
+                uint64_t lastEnd = baseOff + (n - 1) * esz + elemEnd;
+                if (lastEnd > maxEnd) maxEnd = lastEnd;
+                for (uint64_t ei = 0; ei < n; ei++) {
+                    uint64_t off = baseOff + ei * esz;
+                    if (off >= 64 * psz) break;
+                    uint64_t dummyEnd = 0;
+                    scanTy(et, off, dummyEnd, bm, depth + 1);
+                }
+            }
+        };
+        for (uint32_t i = 1; i < n_types; i++) {
+            uint8_t k = ul.types[i].kind;
+            if (k == TypeVoid || k == TypeInvalid || k == TypeSignature) continue;
+            llvm::Type* llTy = ul.toLLVMType(i);
+            if (!llTy || !llTy->isSized()) continue;
+            uint64_t maxEnd = 0, bm = 0;
+            scanTy(llTy, 0, maxEnd, bm, 0);
+            ul.types[i].ptr_data = static_cast<int64_t>(maxEnd);
+            ul.types[i].bitmap = bm;
+        }
+    }
+
     // 2. Decode & declare globals (recording pointer-containing globals for exact GC root registration).
     struct DecodedGlobalReloc {
         uint32_t offset = 0;

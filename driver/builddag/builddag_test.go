@@ -85,3 +85,31 @@ func TestRunFailFastAndCycle(t *testing.T) {
 		t.Fatalf("expected cycle error")
 	}
 }
+
+func TestRunPriorityOrder(t *testing.T) {
+	// With workers=1, once build:0 finishes, run:0 (Priority 10) must execute
+	// immediately BEFORE build:1 (Priority 0).
+	nodes := []Node{
+		{ID: "build:0", Priority: 0},
+		{ID: "run:0", Deps: []string{"build:0"}, Priority: 10},
+		{ID: "build:1", Priority: 0},
+		{ID: "run:1", Deps: []string{"build:1"}, Priority: 10},
+	}
+	var order []string
+	err := Run(context.Background(), nodes, 1, func(ctx context.Context, id string) error {
+		order = append(order, id)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	want := []string{"build:0", "run:0", "build:1", "run:1"}
+	if len(order) != len(want) {
+		t.Fatalf("order len = %d, want %d (%v)", len(order), len(want), order)
+	}
+	for i := range want {
+		if order[i] != want[i] {
+			t.Fatalf("order[%d] = %q, want %q (full=%v)", i, order[i], want[i], order)
+		}
+	}
+}

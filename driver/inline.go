@@ -348,6 +348,183 @@ func buildClosedWorldIfaceSummaries(
 	}
 }
 
+// computeExportedIfaceFP computes a per-package cache fingerprint for closed-world
+// exported interface method escape summaries. For each reachable package P, it
+// hashes the sorted reachable concrete implementers (method symbol + owning
+// package ActionID) of every exported interface method invoked inside P. If any
+// downstream package adds or modifies an implementer of that method, P's cache
+// key changes immediately so stale stack-promotion assumptions are never reused.
+func computeExportedIfaceFP(
+	pkgs []*PackageFiles,
+	readers map[string]*hir.Reader,
+	reachRep *reach.Report,
+	actionIDs map[string]string,
+) map[string]string {
+	if reachRep == nil || reachRep.ReachablePkgs["plugin"] {
+		return nil
+	}
+	symOwner := make(map[string]string, 2048)
+	for _, pf := range pkgs {
+		if !reachRep.ReachablePkgs[pf.ImportPath] {
+			continue
+		}
+		r := readers[pf.ImportPath]
+		if r == nil || r.Pkg == nil {
+			continue
+		}
+		aid := actionIDs[pf.ImportPath]
+		for i := range r.Pkg.Funcs {
+			if sym := r.Pkg.Str(r.Pkg.Funcs[i].Sym); sym != "" {
+				symOwner[sym] = aid
+			}
+		}
+	}
+	implsByMethod := make(map[string]map[string]struct{})
+	addImpl := func(mname, msym string) {
+		if mname == "" || msym == "" || strings.Contains(mname, "\x1f") {
+			return
+		}
+		s := implsByMethod[mname]
+		if s == nil {
+			s = make(map[string]struct{}, 4)
+			implsByMethod[mname] = s
+		}
+		s[msym+"="+symOwner[msym]] = struct{}{}
+	}
+	for _, pf := range pkgs {
+		if !reachRep.ReachablePkgs[pf.ImportPath] {
+			continue
+		}
+		r := readers[pf.ImportPath]
+		if r == nil || r.Pkg == nil {
+			continue
+		}
+		pkg := r.Pkg
+		keepVTs := reachRep.ReachableVTables[pf.ImportPath]
+		for vi := range pkg.VTables {
+			if keepVTs != nil && !keepVTs[vi] {
+				continue
+			}
+			vt := &pkg.VTables[vi]
+			if vt.IfaceType != 0 && int(vt.IfaceType) < len(pkg.Types) {
+				itd := pkg.Types[vt.IfaceType]
+				for si, msymID := range vt.Methods {
+					if si >= len(itd.Fields) {
+						break
+					}
+					addImpl(pkg.Str(itd.Fields[si].Name), pkg.Str(msymID))
+				}
+			}
+			for ai := 0; ai < len(vt.AllMethodNames) && ai < len(vt.AllMethodSyms); ai++ {
+				mname := pkg.Str(vt.AllMethodNames[ai])
+				if idx := strings.IndexByte(mname, '('); idx >= 0 {
+					mname = mname[:idx]
+				}
+				if strings.Contains(mname, ".") {
+					continue // unexported package-qualified method
+				}
+				addImpl(mname, pkg.Str(vt.AllMethodSyms[ai]))
+			}
+		}
+	}
+	if len(implsByMethod) == 0 {
+		return nil
+	}
+	methodDigest := make(map[string]string, len(implsByMethod))
+	for mname, set := range implsByMethod {
+		items := make([]string, 0, len(set))
+		for it := range set {
+			items = append(items, it)
+		}
+		sort.Strings(items)
+		mh := sha256.New()
+		mh.Write([]byte(mname))
+		mh.Write([]byte{0})
+		for _, it := range items {
+			mh.Write([]byte(it))
+			mh.Write([]byte{0})
+		}
+		methodDigest[mname] = hex.EncodeToString(mh.Sum(nil))[:8]
+	}
+
+	out := make(map[string]string, len(pkgs))
+	for _, pf := range pkgs {
+		if !reachRep.ReachablePkgs[pf.ImportPath] {
+			continue
+		}
+		r := readers[pf.ImportPath]
+		if r == nil || r.Pkg == nil {
+			continue
+		}
+		pkg := r.Pkg
+		keepFuncs := reachRep.ReachableFuncs[pf.ImportPath]
+		called := make(map[string]struct{})
+		var walkExpr func(e *hir.Expr)
+		walkExpr = func(e *hir.Expr) {
+			if e == nil || e.Kind == hir.ExprInvalid {
+				return
+			}
+			if e.Kind == hir.ExprIfaceCall {
+				if mname := pkg.Str(e.StrVal); mname != "" && !strings.Contains(mname, "\x1f") {
+					if _, hasImpl := methodDigest[mname]; hasImpl {
+						called[mname] = struct{}{}
+					}
+				}
+			}
+			for i := range e.Args {
+				walkExpr(&e.Args[i])
+			}
+		}
+		var walkStmts func(stmts []hir.Stmt)
+		walkStmts = func(stmts []hir.Stmt) {
+			for i := range stmts {
+				s := &stmts[i]
+				walkExpr(&s.Target)
+				walkExpr(&s.Expr)
+				walkExpr(&s.Cond)
+				if len(s.Body) > 0 {
+					walkStmts(s.Body)
+				}
+				if len(s.ElseBody) > 0 {
+					walkStmts(s.ElseBody)
+				}
+				if len(s.Post) > 0 {
+					walkStmts(s.Post)
+				}
+			}
+		}
+		for i := range pkg.Funcs {
+			fs := &pkg.Funcs[i]
+			if keepFuncs != nil && !keepFuncs[fs.ID] {
+				continue
+			}
+			if (fs.Flags & hir.FlagHasBody) == 0 {
+				continue
+			}
+			if body, err := r.DecodeBody(fs.ID); err == nil && body != nil {
+				walkStmts(body.Stmts)
+			}
+		}
+		if len(called) == 0 {
+			continue
+		}
+		mnames := make([]string, 0, len(called))
+		for m := range called {
+			mnames = append(mnames, m)
+		}
+		sort.Strings(mnames)
+		ph := sha256.New()
+		for _, m := range mnames {
+			ph.Write([]byte(m))
+			ph.Write([]byte{'='})
+			ph.Write([]byte(methodDigest[m]))
+			ph.Write([]byte{';'})
+		}
+		out[pf.ImportPath] = hex.EncodeToString(ph.Sum(nil))[:8]
+	}
+	return out
+}
+
 func collectHIRDirectCallees(pkg *hir.Package, body *hir.FuncBody) []string {
 	if pkg == nil || body == nil {
 		return nil
@@ -998,6 +1175,16 @@ func (idx *crossPkgInlineIndex) IfaceEscapeSummary(methodName string, numParams 
 		return pass.FuncEscapeSummary{}
 	}
 	return idx.ifaceSummaries[fmt.Sprintf("%s/%d", methodName, numParams)]
+}
+
+// IfaceEscapeSummaryUnexportedOnly returns closed-world interface escape
+// summaries only for package-private (unexported) methods, whose concrete
+// implementers are closed within the package's own ActionID.
+func (idx *crossPkgInlineIndex) IfaceEscapeSummaryUnexportedOnly(methodName string, numParams int) pass.FuncEscapeSummary {
+	if !strings.Contains(methodName, "\x1f") {
+		return pass.FuncEscapeSummary{}
+	}
+	return idx.IfaceEscapeSummary(methodName, numParams)
 }
 
 type hirEscResult struct {

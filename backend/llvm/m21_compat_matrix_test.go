@@ -230,42 +230,48 @@ func TestM21UnmodifiedGOROOTStdlibSmoke(t *testing.T) {
 	if goroot == "" {
 		t.Skip("GOROOT not set")
 	}
-	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
-	if err != nil {
-		t.Fatalf("target.Resolve: %v", err)
-	}
-	be, err := llvm.New(spec, backend.OptO2, false)
-	if err != nil {
-		t.Fatalf("llvm.New: %v", err)
-	}
-	defer be.Close()
+	spec, be := sharedTestBackendO2(t)
 
 	cacheDir := sharedTestCacheDir(t)
 	rtC := runtimeCPath(t)
 	pkgs := []string{"errors", "math/bits", "hash/crc32", "encoding/base32"}
+	var reqs []driver.TestModuleRequest
+	var names []string
 	for _, pkg := range pkgs {
-		pkg := pkg
-		t.Run(pkg, func(t *testing.T) {
-			pkgDir := filepath.Join(goroot, "src", filepath.FromSlash(pkg))
-			if _, err := os.Stat(pkgDir); err != nil {
-				t.Skipf("GOROOT pkg missing: %s", pkgDir)
-			}
-			res, err := driver.TestModule(driver.TestModuleRequest{
-				PkgDir:   pkgDir,
-				GOROOT:   goroot,
-				Target:   spec,
-				Backend:  be,
-				Opts:     backend.Options{OptLevel: backend.OptO2},
-				CacheDir: cacheDir,
-				RuntimeC: rtC,
-				Args:     []string{"-test.short", "-test.v"},
-			})
-			if err != nil {
-				t.Fatalf("TestModule(%s) error: %v", pkg, err)
-			}
-			if res.ExitCode != 0 {
-				t.Fatalf("GOROOT %s failed (exit=%d):\n%s", pkg, res.ExitCode, res.Output)
-			}
+		pkgDir := filepath.Join(goroot, "src", filepath.FromSlash(pkg))
+		if _, err := os.Stat(pkgDir); err != nil {
+			continue
+		}
+		names = append(names, pkg)
+		reqs = append(reqs, driver.TestModuleRequest{
+			PkgDir:   pkgDir,
+			GOROOT:   goroot,
+			Target:   spec,
+			Backend:  be,
+			Opts:     backend.Options{OptLevel: backend.OptO2},
+			CacheDir: cacheDir,
+			RuntimeC: rtC,
+			Args:     []string{"-test.short", "-test.v"},
 		})
+	}
+	if len(reqs) == 0 {
+		t.Skip("no GOROOT stdlib packages found")
+	}
+	results, err := driver.RunTestBatch(context.Background(), reqs, driver.TestBatchOptions{
+		SharedStdlibCache: true,
+	})
+	if err != nil {
+		t.Fatalf("RunTestBatch error: %v", err)
+	}
+	for i, res := range results {
+		if res == nil {
+			t.Fatalf("GOROOT %s returned nil result", names[i])
+		}
+		if res.BuildErr != nil {
+			t.Fatalf("GOROOT %s build error: %v", names[i], res.BuildErr)
+		}
+		if res.ExitCode != 0 {
+			t.Fatalf("GOROOT %s failed (exit=%d):\n%s", names[i], res.ExitCode, res.Output)
+		}
 	}
 }

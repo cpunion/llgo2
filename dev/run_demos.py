@@ -184,6 +184,7 @@ def build_binary(llgo2: str, root: Path, case_dir: Path, out_bin: Path, opt: str
     env["GOWORK"] = "off"
     env["GOTOOLCHAIN"] = "local"
     env["LLGO2_ROOT"] = str(root)
+    env["LLGO2_SHARED_STD_CACHE"] = "1"
     cmd = [llgo2, "build", "-O", opt]
     if target:
         cmd.extend(["-target", target])

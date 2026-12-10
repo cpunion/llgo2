@@ -82,6 +82,7 @@ type BuildModuleRequest struct {
 	DebugArtifactMode string            // "", "inline", "external", "none" (Wasm DWARF packaging)
 	PclntabMode       string            // "", "inline", "external" (Wasm .pclntab sidecar)
 	PclntabLoad       string            // "", "lazy", "eager" (Wasm external .pclntab loader mode)
+	Session           *BuildSession     // Optional shared session for multi-package DAG builds & tests
 }
 
 // BuildStats reports incremental cache effectiveness for a BuildModule run.
@@ -278,7 +279,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		return nil, err
 	}
 	var expStore *exportcache.Store
-	if cacheDirForStore != "" {
+	if req.Session != nil && req.Session.ExpStore != nil && !req.ForceRebuild {
+		expStore = req.Session.ExpStore
+	} else if cacheDirForStore != "" {
 		expStore = exportcache.New(filepath.Join(cacheDirForStore, "exp"))
 	}
 	prof := os.Getenv("LLGO2_PROFILE") != ""
@@ -390,13 +393,16 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	rtCh := make(chan rtRes, 1)
 	if req.RuntimeC != "" && !req.CompileOnly {
 		go func() {
-			if wantRuntimeLTO {
-				bcs, coldArc, rerr := cache.GetOrCompileRuntimeThinLTO(req.RuntimeC, req.Target, targetFP, req.Opts.OptLevel, tmpDir)
-				rtCh <- rtRes{obj: coldArc, bcPaths: bcs, err: rerr}
-				return
-			}
-			obj, rerr := cache.GetOrCompileRuntimeForTarget(req.RuntimeC, req.Target, targetFP, req.Opts.OptLevel, tmpDir)
-			rtCh <- rtRes{obj: obj, err: rerr}
+			rtKey := fmt.Sprintf("%s|%s|%d|%v", req.RuntimeC, targetFP, req.Opts.OptLevel, wantRuntimeLTO)
+			obj, bcs, rerr := req.Session.DoRuntime(rtKey, func() (string, []string, error) {
+				if wantRuntimeLTO {
+					bcs, coldArc, err := cache.GetOrCompileRuntimeThinLTO(req.RuntimeC, req.Target, targetFP, req.Opts.OptLevel, tmpDir)
+					return coldArc, bcs, err
+				}
+				obj, err := cache.GetOrCompileRuntimeForTarget(req.RuntimeC, req.Target, targetFP, req.Opts.OptLevel, tmpDir)
+				return obj, nil, err
+			})
+			rtCh <- rtRes{obj: obj, bcPaths: bcs, err: rerr}
 		}()
 	} else {
 		rtCh <- rtRes{}
@@ -448,13 +454,26 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			return nil, false
 		}
 		once.Do(func() {
-			if lr, hit := cache.LookupHIR(actionIDs[impPath]); hit {
+			aid := actionIDs[impPath]
+			if lr, hit := req.Session.LookupHIR(aid); hit {
 				stateMu.Lock()
 				if hirReaders[impPath] == nil {
 					depHIRs[impPath] = lr.Pkg
 					hirReaders[impPath] = lr
 				}
 				stateMu.Unlock()
+				return
+			}
+			if blob, hit := cache.LookupHIRBlob(aid); hit {
+				if lr, err := hir.Open(blob); err == nil {
+					req.Session.StoreHIR(aid, blob)
+					stateMu.Lock()
+					if hirReaders[impPath] == nil {
+						depHIRs[impPath] = lr.Pkg
+						hirReaders[impPath] = lr
+					}
+					stateMu.Unlock()
+				}
 			}
 		})
 		stateMu.RLock()
@@ -616,6 +635,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		if err != nil {
 			return err
 		}
+		if req.Session != nil {
+			req.Session.StoreHIR(aid, hirBlob)
+		}
 		if cache != nil {
 			aidCopy := aid
 			blobCopy := hirBlob
@@ -677,6 +699,11 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	wantOptReach := req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo && len(pkgs) > 0
 	var reachCacheKey string
 
+	isWasiSharedOK := req.Target != nil && req.Target.IsWasm() && req.Target.WasmProvider == "wasi"
+	sharedStd := ((req.Session != nil && req.Session.SharedStdlibCache) || os.Getenv("LLGO2_SHARED_STD_CACHE") == "1") &&
+		(!isFreestandingTarget || isWasiSharedOK) && !useLTO && !req.Opts.DebugInfo &&
+		req.Target != nil && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux" || req.Target.GOOS == "windows" || isWasiSharedOK)
+
 	if (wantOptReach || needFieldTrack) && len(pkgs) > 0 {
 		knownPkgs := make(map[string]bool, len(pkgs))
 		for _, pf := range pkgs {
@@ -712,10 +739,17 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		// keyed by dependency ActionIDs + entry package's interprocedural ref graph.
 		if wantOptReach && !needFieldTrack && len(req.StringOverrides) == 0 && pgoKeySuffix == "" && cache != nil {
 			if entryR, ok := ensureHIR(entryPath); ok {
-				reachCacheKey = computeReachCacheKey(targetFP, pkgs, actionIDs, entryPath, entryR, asmRefs)
-				if raw, hit := cache.LookupReach(reachCacheKey); hit {
+				reachCacheKey = computeReachCacheKey(targetFP, uint8(req.Opts.OptLevel), sharedStd, pkgs, actionIDs, entryPath, entryR, asmRefs)
+				raw, hit := req.Session.LookupReach(reachCacheKey)
+				if !hit {
+					raw, hit = cache.LookupReach(reachCacheKey)
+					if hit {
+						req.Session.StoreReach(reachCacheKey, raw)
+					}
+				}
+				if hit {
 					if plan, decOK := decodeReachPlan(raw); decOK && len(plan.pkgs) == len(pkgs) {
-						// Verify every reachable non-entry package has a cached .o on disk;
+						// Verify every reachable non-entry package has cached .o shard(s) on disk;
 						// otherwise fall back to full reach.Analyze so keepFuncs is exact.
 						allNonEntryCached := true
 						for _, pf := range pkgs {
@@ -743,7 +777,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 							if useLTO {
 								okKey += "_lto"
 							}
-							if _, ohit := cache.LookupObj(okKey); !ohit {
+							if _, ohit := cache.LookupObjs(okKey); !ohit {
 								allNonEntryCached = false
 								break
 							}
@@ -759,7 +793,17 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 
 		if cachedPlan == nil {
 			ensureAllHIR()
-			rep := reach.Analyze(entryPath, hirReaders, asmRefs)
+			var reachOpts reach.Options
+			if sharedStd {
+				keepStd := make(map[string]bool, len(pkgs))
+				for _, pf := range pkgs {
+					if pf.IsStd && req.ExtraPkgs[pf.ImportPath] == nil && pf.ImportPath != "runtime" && !strings.HasPrefix(pf.ImportPath, "internal/runtime/") {
+						keepStd[pf.ImportPath] = true
+					}
+				}
+				reachOpts.KeepAllSafeStd = keepStd
+			}
+			rep := reach.AnalyzeWithOptions(entryPath, hirReaders, asmRefs, reachOpts)
 			if wantOptReach {
 				reachRep = rep
 				pruneReflect = !reachRep.NeedsAllMethodTables()
@@ -780,6 +824,21 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		} else {
 			maySuspendIdx = coro.BuildMaySuspendIndex(hirReaders, reachRep, compilerBinarySalt(), coroDebugWriter("LLGO2_DEBUG_MAYSUSPEND"))
 			maySuspendFP = maySuspendIdx.Fingerprint
+		}
+	}
+	isSharedStdPkg := func(pf *PackageFiles) bool {
+		return sharedStd && pf != nil && pf.IsStd && req.ExtraPkgs[pf.ImportPath] == nil &&
+			pf.ImportPath != "runtime" && !strings.HasPrefix(pf.ImportPath, "internal/runtime/")
+	}
+	var ifaceEscFP map[string]string
+	if req.Opts.OptLevel >= backend.OptO2 && !req.Opts.DebugInfo && cachedPlan == nil && reachRep != nil {
+		ifaceEscFP = computeExportedIfaceFP(pkgs, hirReaders, reachRep, actionIDs)
+		if sharedStd && len(ifaceEscFP) > 0 {
+			for _, pf := range pkgs {
+				if isSharedStdPkg(pf) {
+					delete(ifaceEscFP, pf.ImportPath)
+				}
+			}
 		}
 	}
 
@@ -833,8 +892,10 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			}
 		}
 		if reachCacheKey != "" && reachRep != nil && cache != nil {
-			plan := buildReachPlanFromReport(pkgs, hirReaders, reachRep, pruneReflect, maySuspendIdx, allInitSyms, entryPath)
-			_ = cache.StoreReach(reachCacheKey, encodeReachPlan(plan))
+			plan := buildReachPlanFromReport(pkgs, hirReaders, reachRep, pruneReflect, maySuspendIdx, ifaceEscFP, allInitSyms, entryPath)
+			enc := encodeReachPlan(plan)
+			req.Session.StoreReach(reachCacheKey, enc)
+			_ = cache.StoreReach(reachCacheKey, enc)
 		}
 	}
 
@@ -911,13 +972,17 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		var keepFuncs map[hir.FuncID]bool
 		if reachRep != nil {
 			keepFuncs = reachRep.ReachableFuncs[pf.ImportPath]
+			keepVTs := reachRep.ReachableVTables[pf.ImportPath]
 			prunedInitStmts := reachRep.PrunedInitStmts[pf.ImportPath]
-			objKey = aid + "_f" + hashReachKey(keepFuncs, prunedInitStmts, pruneReflect)
+			objKey = aid + "_f" + hashReachKey(keepFuncs, keepVTs, prunedInitStmts, pruneReflect)
 		} else if pruneReflect {
 			objKey = aid + "_nr"
 		}
 		if msFP := maySuspendIdx.PkgFingerprint(pf.ImportPath); msFP != "" {
 			objKey += "_ms_" + msFP
+		}
+		if ieFP := ifaceEscFP[pf.ImportPath]; ieFP != "" {
+			objKey += "_ie_" + ieFP
 		}
 		r := hirReaders[pf.ImportPath]
 		if r != nil && r.Pkg != nil && r.Pkg.Name == "main" {
@@ -1029,6 +1094,12 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		llvmSemCap = 1
 	}
 	llvmSem := make(chan struct{}, llvmSemCap)
+	if req.Session != nil && req.Session.Sem != nil {
+		llvmSem = req.Session.Sem
+		if req.Session.Workers > 0 && req.Session.Workers < cgWorkers {
+			cgWorkers = req.Session.Workers
+		}
+	}
 	cgErr := builddag.Run(context.Background(), codegenNodes, cgWorkers, func(ctx context.Context, impPath string) error {
 		idx := pkgIdxByPath[impPath]
 		pf := pkgByPath[impPath]
@@ -1209,117 +1280,117 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			return nil
 		}
 
-		tPkgStart := time.Now()
-		// Cache miss: MIR -> passes -> LLVM 22 object emission (ONLY reachable functions)!
-		extra := unitBuildExtra{
-			stringOverrides: pkgStrOverrides[impPath],
-		}
-		if maySuspendIdx != nil {
-			extra.maySuspendExt = maySuspendIdx.Ext
-		}
-		unit, err := buildBackendUnit(reader, req.Target, false, int(req.Opts.OptLevel), pruneReflect, keepFuncs, keepVTs, prunedInitStmts, inlineIdx, extra)
-		if err != nil {
-			return err
-		}
-		tPkgMIR := time.Now()
-		if isMainPkg {
-			unit.InitSyms = allInitSyms
-			unit.RuntimeInitFlags = runtimeInitFlags
-			if unit.EntryMain == "" {
-				unit.EntryMain = reader.Pkg.Path + ".main"
-			}
-			if unit.EntryMainIsCoro && !strings.HasSuffix(unit.EntryMain, "$gspawn") && !strings.HasSuffix(unit.EntryMain, "$spawn") {
-				unit.EntryMain = reader.Pkg.Path + ".main$spawn"
-			}
-			out.hasEmbeddedEntry = true
-		}
-		opts := req.Opts
-		if useLTO {
-			opts.EmitObject = false
-			opts.EmitBitcode = true
-		} else {
-			opts.EmitObject = true
-		}
-		if isFreestandingTarget {
-			opts.FunctionSections = true
-		}
-		var shards []*backend.Unit
-		if !useLTO && !isMainPkg && !isFreestandingTarget && req.Opts.OptLevel >= backend.OptO1 && req.Opts.OptLevel <= backend.OptO3 {
-			shards = backend.ShardUnit(unit)
-		} else {
-			shards = []*backend.Unit{unit}
-		}
-
-		objBlobs := make([][]byte, len(shards))
-		if len(shards) == 1 {
-			llvmSem <- struct{}{}
-			res, err := req.Backend.CompileUnit(shards[0], opts)
-			<-llvmSem
-			if err != nil {
-				return fmt.Errorf("codegen %s: %w", pf.ImportPath, err)
-			}
-			if useLTO {
-				objBlobs[0] = res.Bitcode
-			} else {
-				objBlobs[0] = res.Object
-			}
-		} else {
-			shardErrs := make([]error, len(shards))
-			var swg sync.WaitGroup
-			for si := 1; si < len(shards); si++ {
-				swg.Add(1)
-				go func(sIdx int) {
-					defer swg.Done()
-					llvmSem <- struct{}{}
-					sres, serr := req.Backend.CompileUnit(shards[sIdx], opts)
-					<-llvmSem
-					if serr != nil {
-						shardErrs[sIdx] = serr
-						return
-					}
-					objBlobs[sIdx] = sres.Object
-				}(si)
-			}
-			llvmSem <- struct{}{}
-			s0res, s0err := req.Backend.CompileUnit(shards[0], opts)
-			<-llvmSem
-			if s0err != nil {
-				shardErrs[0] = s0err
-			} else {
-				objBlobs[0] = s0res.Object
-			}
-			swg.Wait()
-			for si, serr := range shardErrs {
-				if serr != nil {
-					return fmt.Errorf("codegen %s (shard %d): %w", pf.ImportPath, si, serr)
+		var objPaths []string
+		var mainEntrySym string
+		var mainEntryIsCoro bool
+		compileAndStoreGoObj := func() ([]string, error) {
+			if cache != nil && !(req.Opts.EmitIR && !pf.IsStd) {
+				if cached, hit := cache.LookupObjs(objKey); hit {
+					return cached, nil
 				}
 			}
-		}
-		if profDetail && time.Since(tPkgStart) >= 30*time.Millisecond {
-			fmt.Fprintf(os.Stderr, "  [cg] %-32s total=%4dms mir=%3dms llvm=%4dms funcs=%d shards=%d\n",
-				pf.ImportPath, time.Since(tPkgStart).Milliseconds(), tPkgMIR.Sub(tPkgStart).Milliseconds(),
-				time.Since(tPkgMIR).Milliseconds(), len(unit.Funcs), len(shards))
-		}
-
-		// Compile real Plan 9 assembly (.s) files BEFORE caching the Go object so
-		// failed asm translation never leaves a partial object-only cache entry.
-		asmObjs, err := compilePkgAsm()
-		if err != nil {
-			return err
-		}
-
-		var objPaths []string
-		if cache != nil {
-			objPaths, err = cache.StoreObjs(objKey, objBlobs)
-			if err != nil {
-				return err
+			tPkgStart := time.Now()
+			// Cache miss: MIR -> passes -> LLVM 22 object emission (ONLY reachable functions)!
+			extra := unitBuildExtra{
+				stringOverrides:            pkgStrOverrides[impPath],
+				disableExportedIfaceEscape: isSharedStdPkg(pf),
 			}
-		} else {
+			if maySuspendIdx != nil {
+				extra.maySuspendExt = maySuspendIdx.Ext
+			}
+			unit, uerr := buildBackendUnit(reader, req.Target, false, int(req.Opts.OptLevel), pruneReflect, keepFuncs, keepVTs, prunedInitStmts, inlineIdx, extra)
+			if uerr != nil {
+				return nil, uerr
+			}
+			tPkgMIR := time.Now()
+			if isMainPkg {
+				unit.InitSyms = allInitSyms
+				unit.RuntimeInitFlags = runtimeInitFlags
+				if unit.EntryMain == "" {
+					unit.EntryMain = reader.Pkg.Path + ".main"
+				}
+				if unit.EntryMainIsCoro && !strings.HasSuffix(unit.EntryMain, "$gspawn") && !strings.HasSuffix(unit.EntryMain, "$spawn") {
+					unit.EntryMain = reader.Pkg.Path + ".main$spawn"
+				}
+				mainEntrySym = unit.EntryMain
+				mainEntryIsCoro = unit.EntryMainIsCoro
+			}
+			opts := req.Opts
+			if useLTO {
+				opts.EmitObject = false
+				opts.EmitBitcode = true
+			} else {
+				opts.EmitObject = true
+			}
+			if isFreestandingTarget {
+				opts.FunctionSections = true
+			}
+			var shards []*backend.Unit
+			if !useLTO && !isMainPkg && !isFreestandingTarget && req.Opts.OptLevel >= backend.OptO1 && req.Opts.OptLevel <= backend.OptO3 {
+				shards = backend.ShardUnit(unit)
+			} else {
+				shards = []*backend.Unit{unit}
+			}
+
+			objBlobs := make([][]byte, len(shards))
+			if len(shards) == 1 {
+				llvmSem <- struct{}{}
+				res, cerr := req.Backend.CompileUnit(shards[0], opts)
+				<-llvmSem
+				if cerr != nil {
+					return nil, fmt.Errorf("codegen %s: %w", pf.ImportPath, cerr)
+				}
+				if useLTO {
+					objBlobs[0] = res.Bitcode
+				} else {
+					objBlobs[0] = res.Object
+				}
+			} else {
+				shardErrs := make([]error, len(shards))
+				var swg sync.WaitGroup
+				for si := 1; si < len(shards); si++ {
+					swg.Add(1)
+					go func(sIdx int) {
+						defer swg.Done()
+						llvmSem <- struct{}{}
+						sres, serr := req.Backend.CompileUnit(shards[sIdx], opts)
+						<-llvmSem
+						if serr != nil {
+							shardErrs[sIdx] = serr
+							return
+						}
+						objBlobs[sIdx] = sres.Object
+					}(si)
+				}
+				llvmSem <- struct{}{}
+				s0res, s0err := req.Backend.CompileUnit(shards[0], opts)
+				<-llvmSem
+				if s0err != nil {
+					shardErrs[0] = s0err
+				} else {
+					objBlobs[0] = s0res.Object
+				}
+				swg.Wait()
+				for si, serr := range shardErrs {
+					if serr != nil {
+						return nil, fmt.Errorf("codegen %s (shard %d): %w", pf.ImportPath, si, serr)
+					}
+				}
+			}
+			if profDetail && time.Since(tPkgStart) >= 30*time.Millisecond {
+				fmt.Fprintf(os.Stderr, "  [cg] %-32s total=%4dms mir=%3dms llvm=%4dms funcs=%d shards=%d\n",
+					pf.ImportPath, time.Since(tPkgStart).Milliseconds(), tPkgMIR.Sub(tPkgStart).Milliseconds(),
+					time.Since(tPkgMIR).Milliseconds(), len(unit.Funcs), len(shards))
+			}
+
+			if cache != nil {
+				return cache.StoreObjs(objKey, objBlobs)
+			}
 			ext := ".o"
 			if useLTO {
 				ext = ".bc"
 			}
-			objPaths = make([]string, len(objBlobs))
+			paths := make([]string, len(objBlobs))
 			for si, blob := range objBlobs {
 				var op string
 				if len(objBlobs) == 1 {
@@ -1327,11 +1398,30 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 				} else {
 					op = filepath.Join(tmpDir, fmt.Sprintf("pkg_%d_s%d%s", idx, si, ext))
 				}
-				if err := os.WriteFile(op, blob, 0o644); err != nil {
-					return err
+				if werr := os.WriteFile(op, blob, 0o644); werr != nil {
+					return nil, werr
 				}
-				objPaths[si] = op
+				paths[si] = op
 			}
+			return paths, nil
+		}
+
+		if isMainPkg {
+			out.hasEmbeddedEntry = true
+		}
+		if req.Session != nil && cache != nil && !isMainPkg && !(req.Opts.EmitIR && !pf.IsStd) {
+			objPaths, err = req.Session.DoObj(objKey, compileAndStoreGoObj)
+		} else {
+			objPaths, err = compileAndStoreGoObj()
+		}
+		if err != nil {
+			return err
+		}
+
+		// Compile real Plan 9 assembly (.s) files after Go objects are produced.
+		asmObjs, err := compilePkgAsm()
+		if err != nil {
+			return err
 		}
 		if !useLTO && req.Target != nil && !req.Target.Embedded && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux" || req.Target.GOOS == "windows") {
 			for _, op := range objPaths {
@@ -1351,11 +1441,11 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		out.objs = append(out.objs, asmObjs...)
 
 		if reader.Pkg.Name == "main" {
-			out.mainSym = unit.EntryMain
+			out.mainSym = mainEntrySym
 			if out.mainSym == "" {
 				out.mainSym = reader.Pkg.Path + ".main"
 			}
-			out.mainIsCoro = unit.EntryMainIsCoro
+			out.mainIsCoro = mainEntryIsCoro
 		}
 		if reader.Pkg.LLGoFiles != nil {
 			nfObjs, hasCXX, err := compileLLGoFiles(pf.Dir, reader.Pkg.LLGoFiles, req.Target.GOOS, targetFP, req.CacheDir, tmpDir, useLTO)
@@ -1584,6 +1674,10 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	if req.Target != nil && req.Target.IsWasm() && (req.Opts.DebugInfo || req.DebugArtifactMode == "inline" || req.DebugArtifactMode == "external") {
 		allLibs = append(allLibs, "--llgo2-preserve-debug")
 	}
+	if req.Session != nil && req.Session.Sem != nil {
+		req.Session.Sem <- struct{}{}
+	}
+	var linkErr error
 	switch req.BuildMode {
 	case "c-archive":
 		var exports []string
@@ -1597,20 +1691,18 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 				}
 			}
 		}
-		if err := linkCArchive(objFiles, rt.obj, linkOut, exports); err != nil {
-			apiWg.Wait()
-			return stats, err
-		}
+		linkErr = linkCArchive(objFiles, rt.obj, linkOut, exports)
 	case "c-shared":
-		if err := linkCShared(req.Target, objFiles, rt.obj, allLibs, linkOut); err != nil {
-			apiWg.Wait()
-			return stats, err
-		}
+		linkErr = linkCShared(req.Target, objFiles, rt.obj, allLibs, linkOut)
 	default:
-		if err := linkObjectsForTarget(req.Target, req.CacheDir, objFiles, rt.obj, allLibs, linkOut); err != nil {
-			apiWg.Wait()
-			return stats, err
-		}
+		linkErr = linkObjectsForTarget(req.Target, req.CacheDir, objFiles, rt.obj, allLibs, linkOut)
+	}
+	if req.Session != nil && req.Session.Sem != nil {
+		<-req.Session.Sem
+	}
+	if linkErr != nil {
+		apiWg.Wait()
+		return stats, linkErr
 	}
 	if fwFmt != "" {
 		if err := firmware.ConvertELF(linkOut, req.OutputPath, fwFmt, req.Target.UF2FamilyID); err != nil {
@@ -1911,7 +2003,7 @@ func pkgHasGenericDecls(cp *frontend.CheckedPackage) bool {
 	return false
 }
 
-func hashReachKey(keepFuncs map[hir.FuncID]bool, prunedInitStmts map[int]bool, pruneReflect bool) string {
+func hashReachKey(keepFuncs map[hir.FuncID]bool, keepVTs map[int]bool, prunedInitStmts map[int]bool, pruneReflect bool) string {
 	ids := make([]int, 0, len(keepFuncs))
 	for fid := range keepFuncs {
 		ids = append(ids, int(fid))
@@ -1925,6 +2017,17 @@ func hashReachKey(keepFuncs map[hir.FuncID]bool, prunedInitStmts map[int]bool, p
 	}
 	for _, id := range ids {
 		fmt.Fprintf(h, "%d,", id)
+	}
+	if len(keepVTs) > 0 {
+		vids := make([]int, 0, len(keepVTs))
+		for vi := range keepVTs {
+			vids = append(vids, vi)
+		}
+		sort.Ints(vids)
+		h.Write([]byte(";vt:"))
+		for _, vi := range vids {
+			fmt.Fprintf(h, "%d,", vi)
+		}
 	}
 	if len(prunedInitStmts) > 0 {
 		pids := make([]int, 0, len(prunedInitStmts))

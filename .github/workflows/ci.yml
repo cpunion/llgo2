@@ -65,20 +65,13 @@ jobs:
             suite: backend
             shard: 0
             shards: 1
-          - name: macos-arm64-integration-1
+          - name: macos-arm64-integration
             runner: macos-15
             goos: darwin
             goarch: arm64
             suite: integration
             shard: 0
-            shards: 2
-          - name: macos-arm64-integration-2
-            runner: macos-15
-            goos: darwin
-            goarch: arm64
-            suite: integration
-            shard: 1
-            shards: 2
+            shards: 1
           - name: linux-amd64-backend
             runner: ubuntu-24.04
             goos: linux
@@ -449,23 +442,23 @@ jobs:
           else
             PY_CMD=python
           fi
-          TEST_JOBS=2
-          PKG_JOBS=1
+          TEST_JOBS=3
           PKG_TIMEOUT=180
           if [[ "${{ matrix.goos }}" == "linux" ]]; then
-            TEST_JOBS=3
-            PKG_JOBS=2
+            TEST_JOBS=4
           elif [[ "${{ matrix.goos }}" == "windows" ]]; then
-            TEST_JOBS=1
-            PKG_JOBS=0
+            TEST_JOBS=2
             PKG_TIMEOUT=360
           fi
-          "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$TEST_JOBS" --pkg-jobs "$PKG_JOBS" --shard-index "${{ matrix.shard }}" --shard-total "${{ matrix.shards }}" --timeout "$PKG_TIMEOUT"
+          "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$TEST_JOBS" --shard-index "${{ matrix.shard }}" --shard-total "${{ matrix.shards }}" --timeout "$PKG_TIMEOUT"
           if [[ "${{ matrix.shard }}" == "0" ]]; then
-            "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$TEST_JOBS" --pkg-jobs "$PKG_JOBS" --timeout "$PKG_TIMEOUT" \
+            "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$TEST_JOBS" --timeout "$PKG_TIMEOUT" \
               --include-prefix test/wasm/interface-domain \
               --include-prefix test/wasm/reflect-method-alias \
               --include-prefix test/wasm/reflect-method-value
+            "$PY_CMD" dev/run_test_packages.py --llgo2 "$LLGO2_BIN" --root "$GITHUB_WORKSPACE" --opt 2 --jobs "$TEST_JOBS" --timeout "$PKG_TIMEOUT" \
+              --goexperiment simd --tags goexperiment.simd \
+              --include-prefix test/simd --include-prefix test/std/simd
           fi
 
       - name: Run ported llgo _cmptest and _demo suites
@@ -634,6 +627,22 @@ jobs:
           test -s /tmp/cortex_m4.o
           test -s /tmp/esp32c3.o
           rm -f /tmp/cortex_m4.o /tmp/esp32c3.o
+
+      - name: Run WASI stdlib (23 packages) & full WASI SIMD suites in unified DAG mode
+        shell: bash
+        env:
+          GOWORK: off
+        run: |
+          set -euo pipefail
+          (cd test && GOWORK=off go mod download)
+          (cd test && GOEXPERIMENT=simd "$LLGO2_BIN" test -O 2 -target wasi -tags goexperiment.simd -p 4 \
+            ./simd ./simd/portable ./std/simd \
+            ./std/cmp ./std/math ./std/slices ./std/strings ./std/bytes \
+            ./std/bufio ./std/regexp ./std/sort \
+            ./std/unicode ./std/unicode/utf8 ./std/unicode/utf16 \
+            ./std/encoding/hex ./std/encoding/base64 ./std/encoding/base32 ./std/encoding/binary \
+            ./std/container/heap ./std/container/list ./std/container/ring \
+            ./std/hash/crc32 ./std/hash/fnv ./std/crypto/sha256 ./std/crypto/md5 ./std/path)
 
   goroot:
     name: GOROOT CI (${{ matrix.name }} shard ${{ matrix.shard }}/${{ matrix.shards }})

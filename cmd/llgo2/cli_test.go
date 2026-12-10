@@ -7,26 +7,89 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 )
 
+var (
+	sharedCLIBinOnce   sync.Once
+	sharedCLIBinPath   string
+	sharedCLIRootDir   string
+	sharedCLITmpDir    string
+	sharedCLIBinErr    error
+	sharedCLICacheOnce sync.Once
+	sharedCLICachePath string
+	sharedCLICacheTmp  string
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if sharedCLITmpDir != "" {
+		_ = os.RemoveAll(sharedCLITmpDir)
+	}
+	if sharedCLICacheTmp != "" {
+		_ = os.RemoveAll(sharedCLICacheTmp)
+	}
+	os.Exit(code)
+}
+
 func buildTestLLGo2Binary(t *testing.T) (binPath, rootDir string) {
 	t.Helper()
-	wd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
+	sharedCLIBinOnce.Do(func() {
+		wd, err := os.Getwd()
+		if err != nil {
+			sharedCLIBinErr = err
+			return
+		}
+		sharedCLIRootDir = filepath.Clean(filepath.Join(wd, "..", ".."))
+		if envBin := strings.TrimSpace(os.Getenv("LLGO2_BIN")); envBin != "" {
+			if st, serr := os.Stat(envBin); serr == nil && !st.IsDir() {
+				sharedCLIBinPath = envBin
+				return
+			}
+		}
+		tmp, err := os.MkdirTemp("", "llgo2-cli-bin-*")
+		if err != nil {
+			sharedCLIBinErr = err
+			return
+		}
+		sharedCLITmpDir = tmp
+		bp := filepath.Join(tmp, "llgo2-cli-test")
+		if runtime.GOOS == "windows" {
+			bp += ".exe"
+		}
+		cmd := exec.Command("go", "build", "-o", bp, "./cmd/llgo2")
+		cmd.Dir = sharedCLIRootDir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			sharedCLIBinErr = &exec.Error{Name: "go build ./cmd/llgo2: " + string(out), Err: err}
+			return
+		}
+		sharedCLIBinPath = bp
+	})
+	if sharedCLIBinErr != nil {
+		t.Fatalf("build llgo2 failed: %v", sharedCLIBinErr)
 	}
-	rootDir = filepath.Clean(filepath.Join(wd, "..", ".."))
-	binPath = filepath.Join(t.TempDir(), "llgo2-cli-test")
-	if runtime.GOOS == "windows" {
-		binPath += ".exe"
+	return sharedCLIBinPath, sharedCLIRootDir
+}
+
+func sharedCLICacheDir(t *testing.T) string {
+	t.Helper()
+	sharedCLICacheOnce.Do(func() {
+		if envCache := strings.TrimSpace(os.Getenv("LLGO2_CACHE")); envCache != "" {
+			_ = os.MkdirAll(envCache, 0o755)
+			sharedCLICachePath = envCache
+			return
+		}
+		tmp, err := os.MkdirTemp("", "llgo2-cli-cache-*")
+		if err == nil {
+			sharedCLICacheTmp = tmp
+			sharedCLICachePath = tmp
+		}
+	})
+	if sharedCLICachePath == "" {
+		return filepath.Join(t.TempDir(), "cli-cache")
 	}
-	cmd := exec.Command("go", "build", "-o", binPath, "./cmd/llgo2")
-	cmd.Dir = rootDir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build llgo2 failed: %v\n%s", err, out)
-	}
-	return binPath, rootDir
+	return sharedCLICachePath
 }
 
 func runCLI(t *testing.T, bin, rootDir, dir string, extraEnv []string, args ...string) (string, error) {
@@ -35,7 +98,7 @@ func runCLI(t *testing.T, bin, rootDir, dir string, extraEnv []string, args ...s
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	env := append(os.Environ(), "LLGO2_ROOT="+rootDir, "GOWORK=off")
+	env := append(os.Environ(), "LLGO2_ROOT="+rootDir, "GOWORK=off", "LLGO2_SHARED_STD_CACHE=1")
 	env = append(env, extraEnv...)
 	cmd.Env = env
 	out, err := cmd.CombinedOutput()
@@ -83,7 +146,7 @@ func TestGoCLIVersionEnvClean(t *testing.T) {
 
 func TestGoCLICDirGOFLAGSOverlayInstallVendorBuildmode(t *testing.T) {
 	bin, rootDir := buildTestLLGo2Binary(t)
-	cacheDir := filepath.Join(t.TempDir(), "cache")
+	cacheDir := sharedCLICacheDir(t)
 
 	// 1. Test -C <dir>, -overlay, GOFLAGS, and install.
 	modDir := t.TempDir()

@@ -327,7 +327,11 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				pOpts.RetAliasParamMask = inlineIdx.RetAliasMask
 				pOpts.EnvFieldNoEscapeMask = inlineIdx.EnvFieldNoEscapeMask
 				pOpts.EscapeSummary = inlineIdx.EscapeSummary
-				pOpts.IfaceEscapeSummary = inlineIdx.IfaceEscapeSummary
+				if extra.disableExportedIfaceEscape {
+					pOpts.IfaceEscapeSummary = inlineIdx.IfaceEscapeSummaryUnexportedOnly
+				} else {
+					pOpts.IfaceEscapeSummary = inlineIdx.IfaceEscapeSummary
+				}
 			} else if len(localNoEscape) > 0 || len(localRetAlias) > 0 || len(localSummaries) > 0 {
 				if len(localNoEscape) > 0 {
 					pOpts.NoEscapeParamMask = func(sym string) uint64 { return localNoEscape[sym] }
@@ -496,6 +500,9 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				return inlineIdx.EscapeSummary(sym).NoSelfPtrMask | pass.BuiltinNoEscapeParamMask(sym)
 			}
 			ifaceNoSelfPtrFn = func(methodName string, numParams int) uint64 {
+				if extra.disableExportedIfaceEscape {
+					return inlineIdx.IfaceEscapeSummaryUnexportedOnly(methodName, numParams).NoSelfPtrMask
+				}
 				return inlineIdx.IfaceEscapeSummary(methodName, numParams).NoSelfPtrMask
 			}
 		} else if len(localSummaries) > 0 {

@@ -1,14 +1,20 @@
 package driver
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/xgo-dev/llgo2/backend"
+	"github.com/xgo-dev/llgo2/driver/builddag"
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/internal/gofront/syntax"
 	"github.com/xgo-dev/llgo2/target"
@@ -37,14 +43,54 @@ type TestModuleRequest struct {
 	VerbosePkgs     bool
 	StringOverrides map[string]string
 	FieldTrackSym   string
-	StripEnvGOFLAGS bool // Strip GOFLAGS from test binary child environment
+	StripEnvGOFLAGS bool          // Strip GOFLAGS from test binary child environment
+	Session         *BuildSession // Optional shared session across multi-package test runs
 }
 
-// TestResult holds the combined output and exit code of a `llgo2 test` run.
+// TestResult holds the combined output, timing, and exit code of a `llgo2 test` run.
 type TestResult struct {
+	PkgDir   string
 	Tests    []string
 	Output   string
 	ExitCode int
+	Duration time.Duration
+	BuildErr error
+}
+
+// BuiltTestBinary represents a compiled test binary ready for execution.
+type BuiltTestBinary struct {
+	PkgDir     string
+	AbsPkgDir  string
+	BinPath    string
+	TmpDir     string
+	KeepBinary bool
+	AllTests   []string
+	Target     *target.Spec
+
+	cleanOnce sync.Once
+}
+
+// Cleanup removes the temporary build directory associated with this test binary.
+// Safe to call multiple times.
+func (b *BuiltTestBinary) Cleanup() {
+	if b == nil {
+		return
+	}
+	b.cleanOnce.Do(func() {
+		if b.TmpDir != "" {
+			_ = os.RemoveAll(b.TmpDir)
+		}
+	})
+}
+
+// TestBatchOptions controls Go-style unified compile+run DAG execution across
+// multiple packages in RunTestBatch.
+type TestBatchOptions struct {
+	Workers           int           // Unified concurrency limit across compile, link, and test runs (<=0 defaults to LLGO2_JOBS/GOMAXPROCS)
+	FailFast          bool          // Stop starting new builds/runs after the first failure
+	SharedStdlibCache bool          // Keep safe stdlib packages intact so .o caches reuse across all test binaries
+	PerPkgTimeout     time.Duration // Optional hard wall-clock timeout per test binary execution
+	OnResult          func(idx int, res *TestResult)
 }
 
 type discoveredTests struct {
@@ -61,6 +107,20 @@ type discoveredTests struct {
 // with BuildModule (preserving Plan 9 .s files and export_test.go hooks), runs
 // it with working directory req.PkgDir, and returns the combined results.
 func TestModule(req TestModuleRequest) (*TestResult, error) {
+	built, err := BuildTestBinary(req)
+	if err != nil {
+		return nil, err
+	}
+	defer built.Cleanup()
+	if req.CompileOnly {
+		return &TestResult{PkgDir: req.PkgDir, Tests: built.AllTests}, nil
+	}
+	return RunBuiltTestBinary(context.Background(), built, req)
+}
+
+// BuildTestBinary compiles the test binary for req.PkgDir without executing it.
+// Callers must invoke built.Cleanup() once execution finishes.
+func BuildTestBinary(req TestModuleRequest) (*BuiltTestBinary, error) {
 	if req.Backend == nil {
 		return nil, fmt.Errorf("driver: Backend is required")
 	}
@@ -77,7 +137,12 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(tmpDir)
+	keepTmp := false
+	defer func() {
+		if !keepTmp {
+			_ = os.RemoveAll(tmpDir)
+		}
+	}()
 
 	// Determine canonical import path, module root, and Go version for absPkgDir.
 	impPath, isStd, modInfo := resolveTestPackageIdentity(absPkgDir, req.GOROOT)
@@ -326,6 +391,12 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 	exeSuffix := ""
 	if req.Target != nil && req.Target.GOOS == "windows" {
 		exeSuffix = ".exe"
+	} else if req.Target != nil && req.Target.IsWasm() {
+		if req.Target.WasmProvider == "emscripten" || req.Target.WasmProfile == target.WasmJ32 || req.Target.WasmProfile == target.WasmJ64 {
+			exeSuffix = ".js"
+		} else {
+			exeSuffix = ".wasm"
+		}
 	}
 	binPath := filepath.Join(tmpDir, "test.bin"+exeSuffix)
 	if req.CompileOnly || req.KeepBinary {
@@ -361,14 +432,28 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 		OutputPath:      binPath,
 		StringOverrides: req.StringOverrides,
 		FieldTrackSym:   req.FieldTrackSym,
+		Session:         req.Session,
 	})
 	if err != nil {
 		return nil, err
 	}
-	if req.CompileOnly {
-		return &TestResult{Tests: allTestNames}, nil
-	}
+	keepTmp = true
+	return &BuiltTestBinary{
+		PkgDir:     req.PkgDir,
+		AbsPkgDir:  absPkgDir,
+		BinPath:    binPath,
+		TmpDir:     tmpDir,
+		KeepBinary: req.CompileOnly || req.KeepBinary,
+		AllTests:   allTestNames,
+		Target:     req.Target,
+	}, nil
+}
 
+// RunBuiltTestBinary executes a previously compiled BuiltTestBinary under ctx.
+func RunBuiltTestBinary(ctx context.Context, built *BuiltTestBinary, req TestModuleRequest) (*TestResult, error) {
+	if built == nil {
+		return nil, fmt.Errorf("driver: nil BuiltTestBinary")
+	}
 	runArgs := append([]string(nil), req.Args...)
 	if len(runArgs) == 0 {
 		runArgs = []string{"-test.v"}
@@ -383,21 +468,55 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 	if !hasTimeout {
 		runArgs = append(runArgs, "-test.timeout=10m0s")
 	}
-	execBin := binPath
+	execBin := built.BinPath
 	execArgs := runArgs
 	if len(req.ExecCmd) > 0 {
 		execBin = req.ExecCmd[0]
 		execArgs = make([]string, 0, len(req.ExecCmd)+len(runArgs))
 		execArgs = append(execArgs, req.ExecCmd[1:]...)
-		execArgs = append(execArgs, binPath)
+		execArgs = append(execArgs, built.BinPath)
 		execArgs = append(execArgs, runArgs...)
+	} else if built.Target != nil && built.Target.IsWasm() {
+		if built.Target.WasmProvider == "gojs" {
+			runnerPath := filepath.Join(built.TmpDir, "gojs_runner.cjs")
+			_ = os.WriteFile(runnerPath, []byte(GoJSRunnerScript), 0o644)
+			execBin = "node"
+			execArgs = make([]string, 0, len(runArgs)+3)
+			if nodeSupportsExnref() {
+				execArgs = append(execArgs, "--experimental-wasm-exnref")
+			}
+			execArgs = append(execArgs, runnerPath, built.BinPath)
+			execArgs = append(execArgs, runArgs...)
+		} else if built.Target.WasmProvider == "emscripten" || built.Target.WasmProfile == target.WasmJ32 || built.Target.WasmProfile == target.WasmJ64 {
+			execBin = "node"
+			execArgs = make([]string, 0, len(runArgs)+1)
+			execArgs = append(execArgs, built.BinPath)
+			execArgs = append(execArgs, runArgs...)
+		} else {
+			execBin = "wasmtime"
+			execArgs = make([]string, 0, len(runArgs)+4)
+			execArgs = append(execArgs, "run", "--dir=.", built.BinPath)
+			execArgs = append(execArgs, runArgs...)
+		}
 	}
-	out, runErr := runTestBinary(execBin, absPkgDir, execArgs, req.StripEnvGOFLAGS)
+	t0 := time.Now()
+	out, runErr := runTestBinary(ctx, execBin, built.AbsPkgDir, execArgs, req.StripEnvGOFLAGS)
+	dur := time.Since(t0)
 	res := &TestResult{
-		Tests:  allTestNames,
-		Output: string(out),
+		PkgDir:   built.PkgDir,
+		Tests:    built.AllTests,
+		Output:   string(out),
+		Duration: dur,
 	}
 	if runErr != nil {
+		if errors.Is(runErr, context.DeadlineExceeded) {
+			res.ExitCode = 124
+			if res.Output != "" && !strings.HasSuffix(res.Output, "\n") {
+				res.Output += "\n"
+			}
+			res.Output += fmt.Sprintf("*** Test killed: timed out after %v ***\n", dur.Round(time.Millisecond))
+			return res, nil
+		}
 		if ee, ok := runErr.(*exec.ExitError); ok {
 			res.ExitCode = ee.ExitCode()
 		} else {
@@ -405,6 +524,161 @@ func TestModule(req TestModuleRequest) (*TestResult, error) {
 		}
 	}
 	return res, nil
+}
+
+var errBatchFailFast = errors.New("driver: test batch failfast")
+
+// RunTestBatch compiles and executes multiple test packages inside one unified
+// Go-style build+run DAG sharing a single BuildSession (export cache, in-memory
+// HIR/reach cache, singleflight object/runtime deduplication, and unified -p
+// concurrency semaphore across LLVM compiles, linkers, and test executions).
+//
+// Like `go test`, ready `run:i` actions take priority over starting new
+// `build:j` actions so results stream immediately and temporary binaries are
+// cleaned up as soon as each package completes.
+func RunTestBatch(ctx context.Context, reqs []TestModuleRequest, opts TestBatchOptions) ([]*TestResult, error) {
+	if len(reqs) == 0 {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sess := reqs[0].Session
+	if sess == nil {
+		sess = NewBuildSession(reqs[0].CacheDir, opts.Workers, opts.SharedStdlibCache)
+	}
+	workers := sess.Workers
+	if workers < 1 {
+		workers = 1
+	}
+
+	results := make([]*TestResult, len(reqs))
+	built := make([]*BuiltTestBinary, len(reqs))
+	var outMu sync.Mutex
+	report := func(idx int, res *TestResult) {
+		results[idx] = res
+		if opts.OnResult != nil {
+			outMu.Lock()
+			opts.OnResult(idx, res)
+			outMu.Unlock()
+		}
+	}
+	defer func() {
+		for _, b := range built {
+			if b != nil {
+				b.Cleanup()
+			}
+		}
+	}()
+
+	// Warmup: build package 0 first at full worker parallelism so shared core
+	// stdlib packages (runtime, testing, fmt, os, reflect, llgo2_rt.a) compile
+	// once into the shared BuildSession + disk cache before fanning out builds.
+	startIdx := 0
+	var nodes []builddag.Node
+	if len(reqs) > 1 {
+		warmReq := reqs[0]
+		warmReq.Session = sess
+		b0, err0 := BuildTestBinary(warmReq)
+		if err0 != nil {
+			res0 := &TestResult{PkgDir: warmReq.PkgDir, ExitCode: 1, BuildErr: err0}
+			report(0, res0)
+			if opts.FailFast {
+				return results, nil
+			}
+		} else if warmReq.CompileOnly {
+			b0.Cleanup()
+			report(0, &TestResult{PkgDir: warmReq.PkgDir, Tests: b0.AllTests})
+		} else {
+			built[0] = b0
+			nodes = append(nodes, builddag.Node{ID: "run:0", Priority: 10})
+		}
+		startIdx = 1
+	}
+
+	for i := startIdx; i < len(reqs); i++ {
+		bID := "build:" + strconv.Itoa(i)
+		nodes = append(nodes, builddag.Node{ID: bID, Priority: 0})
+		if !reqs[i].CompileOnly {
+			rID := "run:" + strconv.Itoa(i)
+			nodes = append(nodes, builddag.Node{ID: rID, Deps: []string{bID}, Priority: 10})
+		}
+	}
+
+	dagErr := builddag.Run(ctx, nodes, workers, func(runCtx context.Context, id string) error {
+		if strings.HasPrefix(id, "build:") {
+			idx, _ := strconv.Atoi(strings.TrimPrefix(id, "build:"))
+			r := reqs[idx]
+			r.Session = sess
+			b, err := BuildTestBinary(r)
+			if err != nil {
+				report(idx, &TestResult{PkgDir: r.PkgDir, ExitCode: 1, BuildErr: err})
+				if opts.FailFast {
+					return errBatchFailFast
+				}
+				return nil
+			}
+			if r.CompileOnly {
+				b.Cleanup()
+				report(idx, &TestResult{PkgDir: r.PkgDir, Tests: b.AllTests})
+				return nil
+			}
+			built[idx] = b
+			return nil
+		}
+		if strings.HasPrefix(id, "run:") {
+			idx, _ := strconv.Atoi(strings.TrimPrefix(id, "run:"))
+			b := built[idx]
+			if b == nil {
+				return nil // build failed earlier
+			}
+			defer b.Cleanup()
+			r := reqs[idx]
+			execCtx := runCtx
+			var cancel context.CancelFunc
+			if opts.PerPkgTimeout > 0 {
+				execCtx, cancel = context.WithTimeout(runCtx, opts.PerPkgTimeout)
+				defer cancel()
+			}
+			// Acquire unified concurrency slot so active compiles + linkers +
+			// running test binaries strictly obey -p.
+			select {
+			case sess.Sem <- struct{}{}:
+			case <-runCtx.Done():
+				return runCtx.Err()
+			}
+			res, err := RunBuiltTestBinary(execCtx, b, r)
+			<-sess.Sem
+			if err != nil {
+				if runCtx.Err() != nil {
+					return runCtx.Err()
+				}
+				res = &TestResult{PkgDir: r.PkgDir, Tests: b.AllTests, ExitCode: 1, BuildErr: err}
+			}
+			report(idx, res)
+			if opts.FailFast && (res.ExitCode != 0 || res.BuildErr != nil) {
+				return errBatchFailFast
+			}
+			return nil
+		}
+		return nil
+	})
+	if dagErr != nil && !errors.Is(dagErr, errBatchFailFast) && !errors.Is(dagErr, context.Canceled) {
+		return results, dagErr
+	}
+	return results, nil
+}
+
+var (
+	nodeExnrefOnce sync.Once
+	nodeExnrefOK   bool
+)
+
+func nodeSupportsExnref() bool {
+	nodeExnrefOnce.Do(func() {
+		nodeExnrefOK = exec.Command("node", "--experimental-wasm-exnref", "-e", "").Run() == nil
+	})
+	return nodeExnrefOK
 }
 
 func resolveTestPackageIdentity(absPkgDir, goroot string) (impPath string, isStd bool, modInfo *ModuleInfo) {
