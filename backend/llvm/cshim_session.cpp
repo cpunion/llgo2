@@ -7,6 +7,7 @@
 #include "llvm/Analysis/CaptureTracking.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Bitcode/BitcodeWriterPass.h"
+#include "llvm/IR/Comdat.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
@@ -1033,6 +1034,27 @@ int optimize_and_emit(llgo2_session* sess,
                       llgo2_compile_result* out,
                       bool dump_ir_on_verify_err,
                       char** err_out) {
+    auto ensureCOFFComdats = [&]() {
+        const llvm::Triple& modTriple = mod.getTargetTriple();
+        if (!modTriple.isOSBinFormatCOFF()) return;
+        // COFF has no native ELF weak definitions: non-COMDAT linkonce_odr/weak_odr
+        // globals lower to weak externals backed by `.weak.<sym>.default.<firstSym>`,
+        // which collide across .o files / CGU shards whenever two objects share the
+        // same first non-weak symbol (e.g. an x86_64 `__xmm@...` constant). Put every
+        // ODR definition in a matching Comdat::Any group (matching Clang on Windows).
+        auto attachComdat = [&](llvm::GlobalObject& go) {
+            if (go.isDeclaration() || go.hasComdat() || go.getName().empty()) return;
+            if (go.hasLinkOnceLinkage() || go.hasWeakODRLinkage()) {
+                llvm::Comdat* C = mod.getOrInsertComdat(go.getName());
+                C->setSelectionKind(llvm::Comdat::Any);
+                go.setComdat(C);
+            }
+        };
+        for (llvm::GlobalVariable& gv : mod.globals()) attachComdat(gv);
+        for (llvm::Function& fn : mod.functions()) attachComdat(fn);
+    };
+    ensureCOFFComdats();
+
     if (opts->emit_ir || opts->emit_bitcode || std::getenv("LLGO2_VERIFY_IR") != nullptr) {
         std::string verifyErr;
         llvm::raw_string_ostream verifyOS(verifyErr);
@@ -1225,6 +1247,7 @@ int optimize_and_emit(llgo2_session* sess,
         // 2B Optimized Late-Lower Precise Shadow Stack GC (post-inline, post-SROA, post-TLAB).
         run_late_lower_gc_frame(mod);
         ensureWin64UWTable();
+        ensureCOFFComdats();
         llvm::SmallVector<char, 0> objBuf;
         llvm::raw_svector_ostream objOS(objBuf);
         llvm::legacy::PassManager codegenPM;
