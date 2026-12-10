@@ -1764,17 +1764,24 @@ int optimize_and_emit(llgo2_session* sess,
                 bool isAtomicAsm = nm.starts_with("internal/runtime/atomic.");
                 bool isExcluded = nm.starts_with("runtime.") ||
                                   nm.starts_with("internal/runtime/sys.");
+                bool isInternalSync = nm.starts_with("internal/sync.");
+                bool isSyncPoolPin = nm.starts_with("sync.(*Pool).pin") ||
+                                     nm.starts_with("sync.(*Pool).getSlow");
                 if ((F.hasFnAttribute("llgo2-go-fn") || isAtomicAsm) && !isExcluded) {
-                    if (nm.starts_with("internal/sync.")) {
+                    if (isInternalSync || isSyncPoolPin) {
+                        const llvm::DataLayout& DL = mod.getDataLayout();
                         for (llvm::BasicBlock& BB : F) {
                             for (llvm::Instruction& I : BB) {
                                 if (auto* LI = llvm::dyn_cast<llvm::LoadInst>(&I)) {
                                     if (!LI->isAtomic() && !LI->isVolatile()) {
                                         llvm::Type* lty = LI->getType();
-                                        if (lty->isIntegerTy(32) || lty->isIntegerTy(64)) {
-                                            uint64_t sz = lty->getIntegerBitWidth() / 8;
+                                        if (lty->isIntegerTy(32) || lty->isIntegerTy(64) ||
+                                            (isSyncPoolPin && lty->isPointerTy())) {
+                                            uint64_t sz = DL.getTypeStoreSize(lty);
                                             if (LI->getAlign().value() >= sz) {
-                                                LI->setOrdering(llvm::AtomicOrdering::Monotonic);
+                                                LI->setOrdering(isSyncPoolPin
+                                                                    ? llvm::AtomicOrdering::Acquire
+                                                                    : llvm::AtomicOrdering::Monotonic);
                                             }
                                         }
                                     }

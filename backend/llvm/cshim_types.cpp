@@ -503,7 +503,11 @@ constexpr RuntimeFnSpec kRuntimeFns[] = {
     {"__llgo2_enter_c",                    "v",        RF_None,                                        0},
     {"__llgo2_exit_c",                     "v",        RF_None,                                        0},
     {"__llgo2_exitsyscall_slow",           "vp",       RF_Cold | RF_NoUnwind,                          0},
-    {"__llgo2_yield",                      "v",        RF_Cold | RF_NoUnwind | RF_InaccMem,            0},
+    // NOTE: __llgo2_yield writes __llgo2_tls.susp_frame, which $coro bodies read
+    // directly via their visible %tls argument (inlined __llgo2_coro_get_susp).
+    // Never mark __llgo2_yield RF_InaccMem or LLVM GVN will fold the post-yield
+    // susp_frame load to NULL and delete the suspension save branch!
+    {"__llgo2_yield",                      "v",        RF_Cold | RF_NoUnwind,                          0},
     {"__llgo2_gc_safepoint",               "v",        RF_Cold | RF_NoUnwind | RF_InaccMem | RF_PreserveMost, 0},
     {"__llgo2_gc_collect",                 "v",        RF_None,                                        0},
     {"__llgo2_tls_ptr",                    "p",        RF_NoUnwind | RF_WillReturn | RF_MemNone | RF_RetNonNull | RF_PreserveAll, 0},
