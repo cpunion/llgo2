@@ -1728,6 +1728,7 @@ void lowerFunctionGCFrame(llvm::Function& F,
     //     handling LandingPadInst restore and ResumeInst pop with volatile gc.slot.ptr.
     bool useLazyPush = false;
     llvm::SmallPtrSet<const llvm::CallBase*, 16> activeSPSet;
+    llvm::SmallPtrSet<const llvm::CallBase*, 16> scopedPushPopCB;
     llvm::DenseMap<const llvm::CallBase*, std::pair<bool, bool>> lazyPushAtCB; // (mayPushed, mustPushed)
     llvm::SmallPtrSet<const llvm::CallBase*, 16> lazyMayPushedCB;
     llvm::SmallVector<std::tuple<llvm::ReturnInst*, bool, bool>, 8> lazyRetInfo;
@@ -1812,7 +1813,7 @@ void lowerFunctionGCFrame(llvm::Function& F,
                     for (uint32_t bi = 0; bi < nPB; bi++) {
                         for (llvm::Instruction& I : *pblocks[bi]) {
                             if (auto* CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
-                                if (activeSPSet.count(CB)) { bbHasSP[bi] = 1; break; }
+                                if (activeSPSet.count(CB) && !scopedPushPopCB.count(CB)) { bbHasSP[bi] = 1; break; }
                             }
                         }
                     }
@@ -1846,6 +1847,58 @@ void lowerFunctionGCFrame(llvm::Function& F,
                     }
                 };
                 runPushDataflow();
+
+                // Detect one-shot terminal cold safepoints (lpads.empty(), CallInst,
+                // not in a loop, curMay == 0 before CB, and zero active safepoints
+                // reachable after CB on any path). Scoping push+pop right around CB
+                // keeps curMay == 0 everywhere else, eliminating the entry sentinel
+                // store and exit sentinel branch on the hot fast path (e.g. cold
+                // slice append inside a hot closure like CollectReferences.func3).
+                if (lpads.empty()) {
+                    const uint32_t nPB0 = static_cast<uint32_t>(pblocks.size());
+                    std::vector<uint8_t> futIn(nPB0, 0), futOut(nPB0, 0);
+                    bool fchanged = true;
+                    while (fchanged) {
+                        fchanged = false;
+                        for (uint32_t bi = nPB0; bi-- > 0; ) {
+                            uint8_t fo = 0;
+                            for (llvm::BasicBlock* Succ : llvm::successors(pblocks[bi])) {
+                                auto sit = pbbIdx.find(Succ);
+                                if (sit != pbbIdx.end()) fo |= futIn[sit->second];
+                            }
+                            uint8_t fi = fo | bbHasSP[bi];
+                            if (fo != futOut[bi] || fi != futIn[bi]) {
+                                futOut[bi] = fo;
+                                futIn[bi] = fi;
+                                fchanged = true;
+                            }
+                        }
+                    }
+                    for (uint32_t bi = 0; bi < nPB0; bi++) {
+                        if (mayIn[bi] != 0 || bbHasSP[bi] == 0 || futOut[bi] != 0) continue;
+                        llvm::CallBase* onlyCB = nullptr;
+                        uint32_t actCount = 0;
+                        for (llvm::Instruction& I : *pblocks[bi]) {
+                            if (auto* CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+                                if (activeSPSet.count(CB)) {
+                                    onlyCB = CB;
+                                    actCount++;
+                                }
+                            }
+                        }
+                        if (actCount == 1 && onlyCB) {
+                            if (auto* CI = llvm::dyn_cast<llvm::CallInst>(onlyCB)) {
+                                const llvm::Function* Callee = CI->getCalledFunction();
+                                if (!CI->isMustTailCall() && !(Callee && Callee->doesNotReturn())) {
+                                    scopedPushPopCB.insert(onlyCB);
+                                }
+                            }
+                        }
+                    }
+                    if (!scopedPushPopCB.empty()) {
+                        runPushDataflow();
+                    }
+                }
 
                 // Split pure fast-path predecessors away from merged return blocks
                 // (e.g. Execution.poll fast-return vs slow context.Err()) so fast
@@ -1919,7 +1972,10 @@ void lowerFunctionGCFrame(llvm::Function& F,
                     bool curMust = mustIn[bi] != 0;
                     for (llvm::Instruction& I : *pblocks[bi]) {
                         if (auto* CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
-                            if (activeSPSet.count(CB)) {
+                            if (scopedPushPopCB.count(CB)) {
+                                lazyPushAtCB[CB] = {false, false};
+                                lazySites++;
+                            } else if (activeSPSet.count(CB)) {
                                 if (!curMust) {
                                     lazyPushAtCB[CB] = {curMay, curMust};
                                     lazySites++;
@@ -2080,11 +2136,15 @@ void lowerFunctionGCFrame(llvm::Function& F,
     if (useLazyPush && K > 6 && !sinkLazyStores) {
         useLazyPush = false;
     }
+    if (!useLazyPush) {
+        scopedPushPopCB.clear();
+    }
 
     llvm::Value* gcSlotPtr = nullptr;
     llvm::AllocaInst* gcSlotAI = nullptr;
+    bool hasNonScopedLazy = useLazyPush && (lazyPushAtCB.size() > scopedPushPopCB.size());
     if (useLazyPush) {
-        if (!coroTlsArg) {
+        if (!coroTlsArg && hasNonScopedLazy) {
             gcSlotAI = eb.CreateAlloca(ptrTy, nullptr, "gc.slot.ptr");
             if (!lpads.empty()) {
                 eb.CreateStore(nullPtr, gcSlotAI)->setVolatile(true);
@@ -2225,6 +2285,8 @@ void lowerFunctionGCFrame(llvm::Function& F,
                         const llvm::Function* Callee = CB->getCalledFunction();
                         if (Callee && Callee->doesNotReturn()) {
                             cur = 0;
+                        } else if (useLazyPush && scopedPushPopCB.count(CB)) {
+                            cur = 0;
                         } else if (activeSPSet.count(CB)) {
                             uint16_t lm = lazyLiveMask.lookup(CB);
                             cur = (usePostCleanup && llvm::isa<llvm::CallInst>(CB)) ? (lm & alwaysLiveMask) : lm;
@@ -2246,7 +2308,10 @@ void lowerFunctionGCFrame(llvm::Function& F,
                     if (!CB || !safepointSet.count(CB)) continue;
                     const llvm::Function* Callee = CB->getCalledFunction();
                     bool noRet = (Callee && Callee->doesNotReturn());
-                    if (activeSPSet.count(CB)) {
+                    if (useLazyPush && scopedPushPopCB.count(CB)) {
+                        lazyDirtyBeforeCB[CB] = 0;
+                        cur = 0;
+                    } else if (activeSPSet.count(CB)) {
                         lazyDirtyBeforeCB[CB] = cur;
                         if (noRet) {
                             cur = 0;
@@ -2283,12 +2348,13 @@ void lowerFunctionGCFrame(llvm::Function& F,
     };
 
     auto emitLazyPushes = [&]() {
-        auto emitLazyPushCall = [&](llvm::IRBuilder<>& pb, bool zeroOnPush) {
+        auto emitLazyPushCall = [&](llvm::IRBuilder<>& pb, bool zeroOnPush, bool storeSlot) -> llvm::Value* {
             llvm::Value* sp = emitRuntimePush(pb, zeroOnPush);
-            if (!coroTlsArg) {
+            if (!coroTlsArg && storeSlot && gcSlotAI) {
                 auto* st = pb.CreateStore(sp, gcSlotAI);
                 if (!lpads.empty()) st->setVolatile(true);
             }
+            return sp;
         };
         for (llvm::CallBase* CB : safepoints) {
             auto it = lazyPushAtCB.find(CB);
@@ -2297,14 +2363,27 @@ void lowerFunctionGCFrame(llvm::Function& F,
             uint16_t cbWriteMask = lazyLiveMask.lookup(CB) | lazyDirtyBeforeCB.lookup(CB);
             bool zeroOnPush = sinkLazyStores && (cbWriteMask != fullKMask);
             auto dl = locFor(CB);
-            if (!mayP) {
+            if (scopedPushPopCB.count(CB)) {
                 llvm::IRBuilder<> pb(CB);
                 if (dl) pb.SetCurrentDebugLocation(dl);
-                emitLazyPushCall(pb, zeroOnPush);
+                llvm::Value* sp = emitLazyPushCall(pb, zeroOnPush, /*storeSlot=*/false);
+                if (auto* CI = llvm::dyn_cast<llvm::CallInst>(CB); CI && CI->isTailCall()) {
+                    CI->setTailCall(false);
+                }
+                llvm::IRBuilder<> popB(CB->getNextNode());
+                if (dl) popB.SetCurrentDebugLocation(dl);
+                popB.CreateStore(popB.CreateLoad(ptrTy, frameAI), sp);
+                if (lazyNeedsSentinel) {
+                    popB.CreateStore(lazySentinel, frameAI);
+                }
+            } else if (!mayP) {
+                llvm::IRBuilder<> pb(CB);
+                if (dl) pb.SetCurrentDebugLocation(dl);
+                emitLazyPushCall(pb, zeroOnPush, /*storeSlot=*/true);
             } else {
                 emitLazySentinelBranch(CB, /*branchOnEq=*/true, "gc.lpush.cont", "gc.lpush.do", dl,
                                        [&](llvm::IRBuilder<>& dp, llvm::Value*) {
-                                           emitLazyPushCall(dp, zeroOnPush);
+                                           emitLazyPushCall(dp, zeroOnPush, /*storeSlot=*/true);
                                        });
             }
         }
@@ -2344,7 +2423,7 @@ void lowerFunctionGCFrame(llvm::Function& F,
                         sb.CreateStore(slotVals[c], getSlotPtr(sb, c));
                     }
                 }
-                if (usePostCleanup) {
+                if (usePostCleanup && !(useLazyPush && scopedPushPopCB.count(CB))) {
                     if (auto* CI = llvm::dyn_cast<llvm::CallInst>(CB)) {
                         const llvm::Function* Callee = CI->getCalledFunction();
                         if (!(Callee && Callee->doesNotReturn())) {

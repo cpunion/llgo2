@@ -247,7 +247,7 @@ LLGO2_RT_DEF void __llgo2_sjlj_panic_gc_mark(void* top, void* wl_ptr, void (*mar
 static LLGO2_TLS void*              tls_goexit_jbuf = NULL;
 static LLGO2_TLS llgo2_gc_frame*    tls_goexit_gc_frame = NULL;
 
-LLGO2_RT_DEF int32_t llgo2_sjlj_run_coro_step(llgo2_coro* c, bool is_entry) {
+LLGO2_RT_DEF LLGO2_SCHED_TRAMP int32_t llgo2_sjlj_run_coro_step(llgo2_coro* c, bool is_entry) {
 #if LLGO2_HAS_OS
     llgo2_jmp_buf jb;
     void* prev_jb = tls_goexit_jbuf;

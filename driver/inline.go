@@ -2448,10 +2448,10 @@ func importCrossPkgInlines(
 			if defined[sym] || queued[sym] {
 				continue
 			}
-			if coro.IsLeafSuspendSym(sym) {
+			if coro.IsLeafSuspendSym(sym) || coro.IsNoSuspendLeafWrapper(sym) {
 				continue
 			}
-			if maySuspendExt != nil && maySuspendExt.Funcs[sym] {
+			if maySuspendExt != nil && (maySuspendExt.Funcs[sym] || maySuspendExt.NoSuspendWrappers[sym]) {
 				continue
 			}
 			candKey := sym

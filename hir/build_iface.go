@@ -1402,7 +1402,7 @@ func (fb *funcBuilder) lowerFuncLit(fl *syntax.FuncLit, sigTid TypeID, line uint
 					Name: fb.b.pkg.Intern(cv.Name()),
 					Type: pTid,
 				}
-				capPtrExprs[i] = Expr{Kind: ExprField, Type: pTid, FieldIdx: outerFieldIdx, Args: []Expr{envLoad}, Line: line}
+				capPtrExprs[i] = Expr{Kind: ExprField, Type: pTid, BoolVal: true, FieldIdx: outerFieldIdx, Args: []Expr{envLoad}, Line: line}
 			}
 		}
 	}

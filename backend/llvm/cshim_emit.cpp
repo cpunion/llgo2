@@ -755,10 +755,15 @@ int llgo2_compile_unit(llgo2_session* sess,
         for (const auto& gp : goIndirectParams) {
             fn->addParamAttr(gp.first, llvm::Attribute::get(sess->ctx, "llgo2-indirect-param"));
         }
-        if (d.has_closure_env && ul.useSwiftSelf() && !ll_params.empty()) {
+        if (d.has_closure_env && !ll_params.empty()) {
             unsigned envIdx = sretElemTy ? 1u : 0u;
             if (envIdx < ll_params.size()) {
-                fn->addParamAttr(envIdx, llvm::Attribute::SwiftSelf);
+                if (ul.useSwiftSelf()) {
+                    fn->addParamAttr(envIdx, llvm::Attribute::SwiftSelf);
+                }
+                if (ll_params[envIdx]->isPointerTy()) {
+                    fn->addParamAttr(envIdx, llvm::Attribute::NonNull);
+                }
             }
         }
         if (d.no_inline) {
@@ -1974,6 +1979,9 @@ int llgo2_compile_unit(llgo2_session* sess,
                         if (wv.type == 0) lty = ul.wordIntTy();
                         if (ptr && !lty->isVoidTy()) {
                             auto* ld = builder.CreateLoad(lty, ptr);
+                            if ((wv.flags & FlagNonNil) != 0 && lty->isPointerTy()) {
+                                ld->setMetadata(llvm::LLVMContext::MD_nonnull, llvm::MDNode::get(builder.getContext(), {}));
+                            }
                             // Under DWARF EH (eh_lpad_bb != nullptr), explicit calls have LLVM invoke
                             // unwind edges so internal `.defer_*` active/fn slots do NOT need volatile
                             // (letting SROA/GVN fold active checks and inline defer closures).
@@ -2495,20 +2503,20 @@ int llgo2_compile_unit(llgo2_session* sess,
                         if (wv.aux_int < 0 && opts && opts->opt_level >= 2 && ul.isNativeGoGC() && !is_resume_fn) {
                             uint32_t stride = static_cast<uint32_t>(-wv.aux_int);
                             if (stride < 16) stride = 16;
-                            if (!fctx.preempt_counter_alloca) {
-                                llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
-                                fctx.preempt_counter_alloca = eb.CreateAlloca(i32Ty, nullptr, "preempt.cnt");
-                                fctx.preempt_counter_alloca->setAlignment(llvm::Align(4));
-                                eb.CreateStore(llvm::ConstantInt::get(i32Ty, stride), fctx.preempt_counter_alloca);
-                            }
-                            auto* cur = builder.CreateLoad(i32Ty, fctx.preempt_counter_alloca);
+                            // Allocate a dedicated per-site counter so outer and inner loops
+                            // never interfere with each other's register allocation.
+                            llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
+                            llvm::AllocaInst* cntAlloca = eb.CreateAlloca(i32Ty, nullptr, "preempt.cnt");
+                            cntAlloca->setAlignment(llvm::Align(4));
+                            eb.CreateStore(llvm::ConstantInt::get(i32Ty, stride), cntAlloca);
+                            auto* cur = builder.CreateLoad(i32Ty, cntAlloca);
                             auto* next = builder.CreateSub(cur, llvm::ConstantInt::get(i32Ty, 1));
-                            builder.CreateStore(next, fctx.preempt_counter_alloca);
+                            builder.CreateStore(next, cntAlloca);
                             auto* pollBB = llvm::BasicBlock::Create(sess->ctx, "preempt.poll", llfn);
                             builder.CreateCondBr(builder.CreateICmpEQ(next, llvm::ConstantInt::get(i32Ty, 0)),
                                                  pollBB, contBB, coldWeights);
                             builder.SetInsertPoint(pollBB);
-                            builder.CreateStore(llvm::ConstantInt::get(i32Ty, stride), fctx.preempt_counter_alloca);
+                            builder.CreateStore(llvm::ConstantInt::get(i32Ty, stride), cntAlloca);
                             emitFlagPoll(ul.getGcStwFlag(), "__llgo2_gc_safepoint", contBB);
                         } else {
                             bool useGcSafepointOnly = ul.isNativeGoGC();

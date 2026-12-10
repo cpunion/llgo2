@@ -298,12 +298,12 @@ void __llgo2_yield(void) {
 }
 
 // Weak fallbacks overridden by LLVM DWARF-EH landingpad wrappers on native.
-__attribute__((weak, visibility("default")))
+__attribute__((weak, visibility("default"))) LLGO2_SCHED_TRAMP
 int32_t __llgo2_coro_call_resume(int32_t (*resume_fn)(void*), void* frame) {
     return resume_fn(frame);
 }
 
-__attribute__((weak)) LLGO2_VIS_DEFAULT
+__attribute__((weak)) LLGO2_VIS_DEFAULT LLGO2_SCHED_TRAMP
 int32_t __llgo2_coro_call_resume2(llgo2_coro_resume_fn resume_fn, void* frame, void* ret_out) {
     return resume_fn(frame, ret_out);
 }
@@ -393,10 +393,11 @@ void __llgo2_sched_ensure_bg(void) {}
 #endif
 
 static void llgo2_gmp_init_once(void);
-static void llgo2_m_schedule_loop(bool stop_on_init);
+static LLGO2_SCHED_TRAMP void llgo2_m_schedule_loop(bool stop_on_init);
 
 static _Atomic bool g_main_sched_started = false;
 
+LLGO2_SCHED_TRAMP
 void __llgo2_sched_run(void) {
     llgo2_gmp_init_once();
     atomic_store_explicit(&g_sched_done, false, memory_order_release);
@@ -814,7 +815,7 @@ static void p_release_idle(llgo2_m_state* m) {
     if (p) p_release_common(m, p, false, false);
 }
 
-static void* gmp_worker_entry(void* arg);
+static LLGO2_SCHED_TRAMP void* gmp_worker_entry(void* arg);
 
 static _Atomic int32_t g_gmp_spawning_ms = 0;
 static _Atomic int32_t g_syscall_p_count = 0;
@@ -949,7 +950,7 @@ static void llgo2_gmp_wake_all(void) {
 }
 
 // --- Pure Stackless Coroutine Execution Loop (Direct on M's Native OS Stack!) ---
-static void llgo2_run_coro_chain(llgo2_m_state* my_m, llgo2_p* cur_p, llgo2_coro* g, bool stop_on_init) {
+static LLGO2_SCHED_TRAMP void llgo2_run_coro_chain(llgo2_m_state* my_m, llgo2_p* cur_p, llgo2_coro* g, bool stop_on_init) {
     int32_t handoff_budget = 64;
     int32_t runnext_streak = 0;
     while (g != NULL) {
@@ -1259,7 +1260,7 @@ static llgo2_coro* gmp_find_runnable(llgo2_m_state* my_m, llgo2_p* cur_p, bool* 
     return NULL;
 }
 
-static void llgo2_m_schedule_loop(bool stop_on_init) {
+static LLGO2_SCHED_TRAMP void llgo2_m_schedule_loop(bool stop_on_init) {
     bool rechecked = false;
     bool woken_from_park = false;
     for (;;) {
@@ -1362,7 +1363,7 @@ static void llgo2_m_schedule_loop(bool stop_on_init) {
     }
 }
 
-static void* gmp_worker_entry(void* arg) {
+static LLGO2_SCHED_TRAMP void* gmp_worker_entry(void* arg) {
     (void)arg;
     llgo2_m_state* my_m = llgo2_m_state_claim();
     tls_cur_coro = NULL;

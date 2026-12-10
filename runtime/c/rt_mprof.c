@@ -2,7 +2,7 @@
 // Linked on demand only when runtime calls __llgo2_mprof_set_rate_ptr.
 
 extern int64_t __llgo2_nanotime(void);
-extern int64_t __llgo2_backtrace(uintptr_t* buf, int64_t cap);
+extern int64_t __llgo2_backtrace_raw(uintptr_t* buf, int64_t cap);
 
 #define LLGO2_MPROF_MAX_STK    32
 #define LLGO2_MPROF_HASH_SIZE  4096
@@ -77,14 +77,20 @@ static int64_t llgo2_mprof_next_sample(int64_t rate) {
 static __attribute__((noinline)) uint32_t llgo2_mprof_record_alloc(int64_t prof_sz) {
     tls_in_mprof = 1;
     uintptr_t raw[LLGO2_MPROF_MAX_STK + 8];
-    int64_t nraw = __llgo2_backtrace(raw, LLGO2_MPROF_MAX_STK + 8);
+    int64_t nraw = __llgo2_backtrace_raw(raw, LLGO2_MPROF_MAX_STK + 8);
     int64_t start = 0;
     bool (*pcln_has)(uintptr_t) = __llgo2_pcln_contains_pc;
-    while (start < nraw && start < 6 && (!pcln_has || !pcln_has(raw[start]))) {
-        start++;
-    }
-    if (start >= nraw && nraw > 2) {
-        start = 2; // Fallback when binary has no pclntab
+    if (pcln_has != NULL) {
+        while (start < nraw && start < 6 && !pcln_has(raw[start])) {
+            start++;
+        }
+        // When binary has no embedded pclntab (release builds), pcln_has returns
+        // false for every frame; fall back to skipping the 2 C allocator frames.
+        if (start >= nraw || (start == 6 && !pcln_has(raw[start]))) {
+            start = (nraw > 2) ? 2 : 0;
+        }
+    } else if (nraw > 2) {
+        start = 2;
     }
     int32_t nstk = (int32_t)(nraw - start);
     if (nstk < 0) nstk = 0;

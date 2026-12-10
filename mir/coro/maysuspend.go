@@ -42,19 +42,24 @@ func BuildMaySuspendIndex(
 	debugOut io.Writer,
 ) *MaySuspendIndex {
 	ext := &ExternalMaySuspend{
-		WholeProgram:   true,
-		Funcs:          make(map[string]bool),
-		IfaceMethods:   make(map[string]bool),
-		ClosureSigs:    make(map[string]bool),
-		DirectCoroSyms: make(map[string]bool),
+		WholeProgram:      true,
+		Funcs:             make(map[string]bool),
+		NoSuspendWrappers: make(map[string]bool),
+		IfaceMethods:      make(map[string]bool),
+		ClosureSigs:       make(map[string]bool),
+		DirectCoroSyms:    make(map[string]bool),
 	}
 
 	type msNode struct {
 		pkgPath      string
 		sym          string
 		maySusp      bool
+		hasAnyLoop   bool
+		mutexLocks   uint8 // bit 0=Mutex.Lock, 1=RWMutex.Lock, 2=RWMutex.RLock
+		mutexUnlocks uint8 // bit 0=Mutex.Unlock, 1=RWMutex.Unlock, 2=RWMutex.RUnlock
 		reason       string
 		directCalls  []string
+		deferTargets []string
 		ifaceKeys    []string // CanonicalMethodSigKey
 		closureKeys  []string // CanonicalFuncSigKey
 		isClosureKey string   // non-empty if address-taken via ExprClosure
@@ -504,6 +509,12 @@ func BuildMaySuspendIndex(
 						if IsLeafSuspendSym(csym) || IsLeafSuspendSym(lsym) {
 							markReason(nd, "leaf:"+csym)
 						} else if csym != "" && !IsNeverSuspendSym(csym) && !IsNoSuspendLeafWrapper(csym) && !isInMemoryFmtPrintHIRCall(pkg, csym, e.Args) {
+							if lb := shortMutexLockBit(csym); lb != 0 {
+								nd.mutexLocks |= lb
+							}
+							if ub := shortMutexUnlockBit(csym); ub != 0 {
+								nd.mutexUnlocks |= ub
+							}
 							nd.directCalls = append(nd.directCalls, csym)
 						}
 					}
@@ -516,6 +527,12 @@ func BuildMaySuspendIndex(
 						if IsLeafSuspendSym(csym) {
 							markReason(nd, "leaf:"+csym)
 						} else if !IsNeverSuspendSym(csym) && !IsNoSuspendLeafWrapper(csym) && !isInMemoryFmtPrintHIRCall(pkg, csym, e.Args) {
+							if lb := shortMutexLockBit(csym); lb != 0 {
+								nd.mutexLocks |= lb
+							}
+							if ub := shortMutexUnlockBit(csym); ub != 0 {
+								nd.mutexUnlocks |= ub
+							}
 							nd.directCalls = append(nd.directCalls, csym)
 						}
 					}
@@ -596,6 +613,12 @@ func BuildMaySuspendIndex(
 							if IsLeafSuspendSym(csym) || IsLeafSuspendSym(lsym) {
 								markReason(nd, "leaf:"+csym)
 							} else if csym != "" && !IsNeverSuspendSym(csym) && !IsNoSuspendLeafWrapper(csym) {
+								if lb := shortMutexLockBit(csym); lb != 0 {
+									nd.mutexLocks |= lb
+								}
+								if ub := shortMutexUnlockBit(csym); ub != 0 {
+									nd.mutexUnlocks |= ub
+								}
 								nd.directCalls = append(nd.directCalls, csym)
 							}
 							for j := range e.Args[0].Args {
@@ -611,6 +634,12 @@ func BuildMaySuspendIndex(
 								if IsLeafSuspendSym(csym) {
 									markReason(nd, "leaf:"+csym)
 								} else if !IsNeverSuspendSym(csym) && !IsNoSuspendLeafWrapper(csym) {
+									if lb := shortMutexLockBit(csym); lb != 0 {
+										nd.mutexLocks |= lb
+									}
+									if ub := shortMutexUnlockBit(csym); ub != 0 {
+										nd.mutexUnlocks |= ub
+									}
 									nd.directCalls = append(nd.directCalls, csym)
 								}
 								for j := 1; j < len(e.Args); j++ {
@@ -636,6 +665,7 @@ func BuildMaySuspendIndex(
 						visitExpr(&st.Target)
 						visitExpr(&st.Expr)
 					case hir.StmtFor:
+						nd.hasAnyLoop = true
 						// Only syntactically infinite loops or atomic spin-wait loops force
 						// a function to become MaySuspend on their own (matching mir/builder.go).
 						if !fnSuppressPreempt && hir.NeedsLoopPreempt(pkg, st) {
@@ -670,6 +700,10 @@ func BuildMaySuspendIndex(
 							if IsLeafSuspendSym(csym) || IsLeafSuspendSym(lsym) {
 								markReason(nd, "defer-leaf:"+csym)
 							} else if csym != "" && !IsNeverSuspendSym(csym) && !IsNoSuspendLeafWrapper(csym) {
+								if ub := shortMutexUnlockBit(csym); ub != 0 {
+									nd.mutexUnlocks |= ub
+								}
+								nd.deferTargets = append(nd.deferTargets, csym)
 								nd.directCalls = append(nd.directCalls, csym)
 							}
 							for k := range st.Expr.Args {
@@ -680,6 +714,10 @@ func BuildMaySuspendIndex(
 								if IsLeafSuspendSym(csym) {
 									markReason(nd, "defer-leaf:"+csym)
 								} else if !IsNeverSuspendSym(csym) && !IsNoSuspendLeafWrapper(csym) {
+									if ub := shortMutexUnlockBit(csym); ub != 0 {
+										nd.mutexUnlocks |= ub
+									}
+									nd.deferTargets = append(nd.deferTargets, csym)
 									nd.directCalls = append(nd.directCalls, csym)
 								}
 							} else {
@@ -770,9 +808,121 @@ func BuildMaySuspendIndex(
 		}
 	}
 
+	// Stage 1: Auto-detect pure-leaf short-mutex wrappers (loop-free functions
+	// outside low-level sync/runtime/poll/testing packages whose ONLY blocking
+	// operation is a paired sync.Mutex Lock+Unlock critical section with zero
+	// transitive channels, select, netpoll, RWMutex, Cond, WaitGroup, Sleep,
+	// Gosched, synctest, reflect, loop-preempt, or unpaired mutex locks).
+	// sync.RWMutex is intentionally excluded so heavily contended reader/writer
+	// semaphore workloads (e.g. GOROOT fixedbugs/issue79186.go on Linux arm64)
+	// stay on user-space goroutine parking instead of M-park futexes.
+	// Executing their lock under Guard-1 nosuspend (which is deadlock-free even at
+	// GOMAXPROCS=1 via entersyscall / lazy-detach+sysmon) prevents short in-memory
+	// locks from virally infecting entire hot paths into stackless $coro state machines.
+	deferTargetSet := make(map[string]bool)
+	for i := range nodes {
+		nd := &nodes[i]
+		for _, dt := range nd.deferTargets {
+			deferTargetSet[dt] = true
+			if di, ok := bySym[dt]; ok {
+				nd.mutexUnlocks |= nodes[di].mutexUnlocks
+			}
+		}
+	}
+	isMutexLeafCand := make([]bool, len(nodes))
+	realFuncs := make(map[string]bool, len(nodes)/4)
+	realIfaces := make(map[string]bool)
+	realClosures := make(map[string]bool)
+	for i := range nodes {
+		nd := &nodes[i]
+		// Exclude closures used as StmtDefer targets so mir/builder.go's
+		// tryInlineOpenDefer can continue inlining them (0 .env heap alloc)
+		// without leaking unwrapped mutex locks into non-wrapper callers.
+		cand := !nd.maySusp && !nd.hasAnyLoop && nd.mutexLocks != 0 &&
+			(nd.mutexLocks&^nd.mutexUnlocks) == 0 &&
+			!isAutoNoSuspendExcludedPkg(nd.pkgPath) &&
+			!deferTargetSet[nd.sym]
+		isMutexLeafCand[i] = cand
+		if nd.maySusp || (nd.mutexLocks != 0 && !cand) {
+			realFuncs[nd.sym] = true
+		}
+	}
+	for rChanged := true; rChanged; {
+		rChanged = false
+		for key, syms := range ifaceTargets {
+			if realIfaces[key] {
+				continue
+			}
+			for _, msym := range syms {
+				if realFuncs[msym] || IsLeafSuspendSym(msym) {
+					realIfaces[key] = true
+					rChanged = true
+					break
+				}
+			}
+		}
+		for sig, syms := range closureTargets {
+			if realClosures[sig] {
+				continue
+			}
+			for _, csym := range syms {
+				if realFuncs[csym] || IsLeafSuspendSym(csym) {
+					realClosures[sig] = true
+					rChanged = true
+					break
+				}
+			}
+		}
+		if realClosures["F(*S:iter.coro)->()"] && !realClosures["F(*S:runtime.coro)->()"] {
+			realClosures["F(*S:runtime.coro)->()"] = true
+			rChanged = true
+		}
+		for i := range nodes {
+			nd := &nodes[i]
+			if realFuncs[nd.sym] {
+				continue
+			}
+			hit := false
+			for _, csym := range nd.directCalls {
+				if isMutexLeafCand[i] && shortMutexLockBit(csym) != 0 {
+					continue
+				}
+				if realFuncs[csym] || IsLeafSuspendSym(csym) {
+					hit = true
+					break
+				}
+			}
+			if !hit {
+				for _, ik := range nd.ifaceKeys {
+					if realIfaces[ik] {
+						hit = true
+						break
+					}
+				}
+			}
+			if !hit {
+				for _, ck := range nd.closureKeys {
+					if realClosures[ck] {
+						hit = true
+						break
+					}
+				}
+			}
+			if hit {
+				realFuncs[nd.sym] = true
+				rChanged = true
+			}
+		}
+	}
+	for i := range nodes {
+		if isMutexLeafCand[i] && !realFuncs[nodes[i].sym] {
+			ext.NoSuspendWrappers[nodes[i].sym] = true
+		}
+	}
+
 	// Seed ext.Funcs with known leaf symbols & directly suspending nodes.
 	for i := range nodes {
-		if nodes[i].maySusp {
+		if nodes[i].maySusp && !ext.NoSuspendWrappers[nodes[i].sym] {
 			ext.Funcs[nodes[i].sym] = true
 		}
 	}
@@ -788,6 +938,9 @@ func BuildMaySuspendIndex(
 				continue
 			}
 			for _, msym := range syms {
+				if ext.NoSuspendWrappers[msym] {
+					continue
+				}
 				if ext.Funcs[msym] || IsLeafSuspendSym(msym) {
 					ext.IfaceMethods[key] = true
 					if debugMS {
@@ -804,6 +957,9 @@ func BuildMaySuspendIndex(
 				continue
 			}
 			for _, csym := range syms {
+				if ext.NoSuspendWrappers[csym] {
+					continue
+				}
 				if ext.Funcs[csym] || IsLeafSuspendSym(csym) {
 					ext.ClosureSigs[sig] = true
 					if debugMS {
@@ -826,12 +982,15 @@ func BuildMaySuspendIndex(
 		// 3. Propagate into callers.
 		for i := range nodes {
 			nd := &nodes[i]
-			if nd.maySusp {
+			if nd.maySusp || ext.NoSuspendWrappers[nd.sym] {
 				continue
 			}
 			hit := false
 			why := ""
 			for _, csym := range nd.directCalls {
+				if ext.NoSuspendWrappers[csym] {
+					continue
+				}
 				if ext.Funcs[csym] || IsLeafSuspendSym(csym) {
 					hit = true
 					why = "call:" + csym
@@ -942,6 +1101,7 @@ func BuildMaySuspendIndex(
 	pkgFP := make(map[string]string, len(pkgPaths))
 	for _, p := range pkgPaths {
 		fSet := make(map[string]struct{})
+		wSet := make(map[string]struct{})
 		dSet := make(map[string]struct{})
 		iSet := make(map[string]struct{})
 		cSet := make(map[string]struct{})
@@ -951,6 +1111,9 @@ func BuildMaySuspendIndex(
 			}
 			if ext.Funcs[s] {
 				fSet[s] = struct{}{}
+			}
+			if ext.NoSuspendWrappers[s] {
+				wSet[s] = struct{}{}
 			}
 			if ext.DirectCoroSyms[s] {
 				dSet[s] = struct{}{}
@@ -986,6 +1149,7 @@ func BuildMaySuspendIndex(
 		ph := sha256.New()
 		fmt.Fprintf(ph, "ms_pkg:%s:", salt)
 		hashSortedKeys(ph, "f", fSet)
+		hashSortedKeys(ph, "w", wSet)
 		hashSortedKeys(ph, "d", dSet)
 		hashSortedKeys(ph, "i", iSet)
 		hashSortedKeys(ph, "c", cSet)
@@ -1008,6 +1172,7 @@ func BuildMaySuspendIndex(
 		}
 	}
 	writeSorted("f", ext.Funcs)
+	writeSorted("w", ext.NoSuspendWrappers)
 	writeSorted("i", ext.IfaceMethods)
 	writeSorted("c", ext.ClosureSigs)
 
@@ -1016,4 +1181,28 @@ func BuildMaySuspendIndex(
 		Fingerprint: hex.EncodeToString(h.Sum(nil))[:10],
 		pkgFP:       pkgFP,
 	}
+}
+
+func shortMutexLockBit(sym string) uint8 {
+	switch sym {
+	case "sync.(*Mutex).Lock", "internal/sync.(*Mutex).Lock", "internal/sync.(*Mutex).lockSlow":
+		return 1
+	}
+	return 0
+}
+
+func shortMutexUnlockBit(sym string) uint8 {
+	switch sym {
+	case "sync.(*Mutex).Unlock", "internal/sync.(*Mutex).Unlock", "internal/sync.(*Mutex).unlockSlow":
+		return 1
+	}
+	return 0
+}
+
+func isAutoNoSuspendExcludedPkg(pkgPath string) bool {
+	switch pkgPath {
+	case "sync", "internal/sync", "runtime", "internal/poll", "testing", "testing/synctest":
+		return true
+	}
+	return strings.HasPrefix(pkgPath, "internal/runtime/") || strings.HasPrefix(pkgPath, "runtime/")
 }

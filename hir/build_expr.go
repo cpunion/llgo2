@@ -76,7 +76,7 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 					return Expr{Kind: ExprField, Type: tid, FieldIdx: fieldIdx, Args: []Expr{envLoad}, Line: line}
 				}
 				ptrTid := fb.b.internPointerTo(tid)
-				cellPtr := Expr{Kind: ExprField, Type: ptrTid, FieldIdx: fieldIdx, Args: []Expr{envLoad}, Line: line}
+				cellPtr := Expr{Kind: ExprField, Type: ptrTid, BoolVal: true, FieldIdx: fieldIdx, Args: []Expr{envLoad}, Line: line}
 				return Expr{Kind: ExprDeref, Type: tid, Args: []Expr{cellPtr}, Line: line}
 			}
 			if idx, ok := fb.locals[v]; ok {

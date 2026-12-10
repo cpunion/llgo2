@@ -18,10 +18,11 @@ type ExternalMaySuspend struct {
 	// executable. When false (e.g. separate compilation via `go tool compile`),
 	// unknown cross-package Go calls, interface invokes, and closure calls
 	// conservatively assume they may suspend (still zero-alloc try_sync fast path).
-	WholeProgram   bool
-	OptSize        bool            // Optimize for binary size (-Os/-Oz): skip speed-oriented code-duplicating coro splits
-	Funcs          map[string]bool // symbol -> maySuspend
-	IfaceMethods   map[string]bool // CanonicalMethodSigKey -> maySuspend
+	WholeProgram      bool
+	OptSize           bool            // Optimize for binary size (-Os/-Oz): skip speed-oriented code-duplicating coro splits
+	Funcs             map[string]bool // symbol -> maySuspend
+	NoSuspendWrappers map[string]bool // closed-world auto-detected pure-leaf short-mutex Guard-1 wrappers
+	IfaceMethods      map[string]bool // CanonicalMethodSigKey -> maySuspend
 	ClosureSigs    map[string]bool // CanonicalFuncSigKey -> maySuspend
 	DirectCoroSyms     map[string]bool                         // closed-world regular Go funcs guaranteed to export sym+"$coro"
 	DebugPromote       io.Writer                               // optional writer for promotion diagnostics (e.g. LLGO2_DEBUG_PROMOTE=1)
@@ -573,6 +574,13 @@ func LowerNativeStacklessUnit(
 		ptrSize = 8
 	}
 
+	isNoSuspendWrapper := func(sym string) bool {
+		return IsNoSuspendLeafWrapper(sym) || (ext != nil && ext.NoSuspendWrappers[sym])
+	}
+	isSkipLower := func(sym string) bool {
+		return isSkipLowerSym(sym) || (ext != nil && ext.NoSuspendWrappers[sym])
+	}
+
 	// Map unit-local functions for intra-unit MaySuspend fixpoint.
 	unitFuncs := make(map[string]*mir.Func, len(funcs))
 	for _, fn := range funcs {
@@ -706,7 +714,7 @@ func LowerNativeStacklessUnit(
 			if IsLeafSuspendSym(sym) {
 				return true
 			}
-			if IsNeverSuspendSym(sym) || IsNoSuspendLeafWrapper(sym) || isInMemoryFmtPrintMIRSite(fn, pkg, vid) {
+			if IsNeverSuspendSym(sym) || isNoSuspendWrapper(sym) || isInMemoryFmtPrintMIRSite(fn, pkg, vid) {
 				return false
 			}
 			if maySuspend[sym] {
@@ -785,7 +793,7 @@ func LowerNativeStacklessUnit(
 							}
 						}
 						if resolved != "" {
-							if IsLeafSuspendSym(resolved) || (!IsNeverSuspendSym(resolved) && !IsNoSuspendLeafWrapper(resolved) && maySuspend[resolved]) {
+							if IsLeafSuspendSym(resolved) || (!IsNeverSuspendSym(resolved) && !isNoSuspendWrapper(resolved) && maySuspend[resolved]) {
 								return true
 							}
 						} else if ext.ClosureSigs["F()->()"] {
@@ -803,7 +811,7 @@ func LowerNativeStacklessUnit(
 					if IsLeafSuspendSym(fv.AuxSym) {
 						return true
 					}
-					if IsNeverSuspendSym(fv.AuxSym) || IsNoSuspendLeafWrapper(fv.AuxSym) {
+					if IsNeverSuspendSym(fv.AuxSym) || isNoSuspendWrapper(fv.AuxSym) {
 						return false
 					}
 					if maySuspend[fv.AuxSym] {
@@ -820,7 +828,7 @@ func LowerNativeStacklessUnit(
 								if IsLeafSuspendSym(csym) {
 									return true
 								}
-								if IsNeverSuspendSym(csym) || IsNoSuspendLeafWrapper(csym) {
+								if IsNeverSuspendSym(csym) || isNoSuspendWrapper(csym) {
 									return false
 								}
 								if maySuspend[csym] {
@@ -858,7 +866,7 @@ func LowerNativeStacklessUnit(
 	for changed {
 		changed = false
 		for _, fn := range funcs {
-			if maySuspend[fn.Name] || isSkipLowerSym(fn.Name) {
+			if maySuspend[fn.Name] || isSkipLower(fn.Name) {
 				continue
 			}
 			for bi := range fn.Blocks {
@@ -881,7 +889,7 @@ func LowerNativeStacklessUnit(
 	// strip-mined loop), we don't need to lower it!
 	sitesByFunc := make(map[string][]mir.ValueID)
 	for _, fn := range funcs {
-		if !maySuspend[fn.Name] || isSkipLowerSym(fn.Name) {
+		if !maySuspend[fn.Name] || isSkipLower(fn.Name) {
 			continue
 		}
 		var sites []mir.ValueID
@@ -897,16 +905,16 @@ func LowerNativeStacklessUnit(
 		}
 	}
 
-	// Wrap cold blocking ops inside IsNoSuspendLeafWrapper functions
-	// (e.g. context.(*cancelCtx).Err/Done, fmt.Errorf/Sprintf, sync.(*Pool).pinSlow/Get)
-	// and in-memory fmt.Fprintf(&buf, ...) sites with Guard 1 __llgo2_coro_nosuspend_enter/exit
-	// so their lock-free/formatting fast paths stay zero-overhead non-coro while rare cold
-	// blocking parks safely on M without ever setting tls->susp_frame.
+	// Wrap cold blocking ops inside Guard-1 nosuspend wrappers (hardcoded stdlib
+	// wrappers and closed-world auto-detected pure-leaf short-mutex wrappers)
+	// and in-memory fmt.Fprintf(&buf, ...) sites with __llgo2_coro_nosuspend_enter/exit
+	// so their fast paths stay zero-overhead non-coro while rare contended blocking
+	// parks safely on M without ever setting tls->susp_frame.
 	isInMemFmtSite := func(f *mir.Func, vid mir.ValueID) bool {
 		return isInMemoryFmtPrintMIRSite(f, pkg, vid)
 	}
 	for _, fn := range funcs {
-		if IsNoSuspendLeafWrapper(fn.Name) {
+		if isNoSuspendWrapper(fn.Name) {
 			wrapBlockingOpsWithNoSuspend(fn, isSuspendSite)
 		} else {
 			wrapBlockingOpsWithNoSuspend(fn, isInMemFmtSite)
@@ -922,13 +930,13 @@ func LowerNativeStacklessUnit(
 	if ext != nil && ext.WholeProgram {
 		for _, fn := range funcs {
 			if sites, lowered := sitesByFunc[fn.Name]; lowered && len(sites) > 0 {
-				if !ext.Funcs[fn.Name] && !isSkipLowerSym(fn.Name) && !IsNeverSuspendSym(fn.Name) {
+				if !ext.Funcs[fn.Name] && !isSkipLower(fn.Name) && !IsNeverSuspendSym(fn.Name) {
 					sv := &fn.Values[sites[0]]
 					return nil, fmt.Errorf("mir/coro guard2: HIR/MIR drift — func %s has MIR suspend site (%v %s) but was NOT in HIR ext.Funcs", fn.Name, sv.Op, sv.AuxSym)
 				}
 				continue
 			}
-			if isLeafWrapperSkipSym(fn.Name) || IsNoSuspendLeafWrapper(fn.Name) {
+			if isLeafWrapperSkipSym(fn.Name) || isNoSuspendWrapper(fn.Name) {
 				continue
 			}
 			for bi := range fn.Blocks {
@@ -970,7 +978,7 @@ func LowerNativeStacklessUnit(
 		if !ok {
 			continue
 		}
-		if isTailSuspendPassthrough(fn, pkg, sites, resultTypeBySym[fn.Name], isSkipLowerSym) {
+		if isTailSuspendPassthrough(fn, pkg, sites, resultTypeBySym[fn.Name], isSkipLower) {
 			promoteUnsafeAllocasForStackless(fn, pkg, sites, ptrSize, ext, dbgPromoteOut)
 			delete(sitesByFunc, fn.Name)
 		}
@@ -4042,7 +4050,10 @@ func LowerCrossPkgCoroBridge(
 			}
 		}
 	}
-	if len(sites) > 0 && !isTailSuspendPassthrough(orig, pkg, sites, resultType, isSkipLowerSym) {
+	isSkipLower := func(sym string) bool {
+		return isSkipLowerSym(sym) || (ext != nil && ext.NoSuspendWrappers[sym])
+	}
+	if len(sites) > 0 && !isTailSuspendPassthrough(orig, pkg, sites, resultType, isSkipLower) {
 		return nil, false
 	}
 	return cloneAsCoroBridge(orig, paramTypes, rawPtrTid, ext.DirectCoroSyms, nil)

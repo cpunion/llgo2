@@ -1048,3 +1048,67 @@ func TestDevirtKeepsIfaceWrapperForOpAllocPointerReceiver(t *testing.T) {
 		t.Fatalf("expected devirt to preserve $iface wrapper for OpAlloc, got op=%v sym=%q", fn.Values[inv].Op, fn.Values[inv].AuxSym)
 	}
 }
+
+func TestProvePreservesFlagNonNilOnCaptureCellLoad(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	pkg := hir.NewPackage("main", "main", "go1.26", "darwin/arm64")
+	// Type 0: int, Type 1: *int, Type 2: struct{fn, cell *int}, Type 3: *env
+	pkg.Types = []hir.TypeDesc{
+		{Kind: hir.TypeInt, Size: 8, Align: 8},
+		{Kind: hir.TypePointer, Size: 8, Align: 8, Elem: 0, HasPointers: true},
+		{Kind: hir.TypeStruct, Size: 16, Align: 8, HasPointers: true, Fields: []hir.FieldDesc{
+			{Name: pkg.Intern("fn"), Type: 1, Offset: 0},
+			{Name: pkg.Intern("cell"), Type: 1, Offset: 8},
+		}},
+		{Kind: hir.TypePointer, Size: 8, Align: 8, Elem: 2, HasPointers: true},
+	}
+
+	fn := mir.NewFunc("main.closure.func1", spec)
+	env := fn.Emit(0, mir.OpParam, 3, 0, ".env", 0, 1)
+	fp := fn.Emit(0, mir.OpFieldAddr, 2, 1, "", 0, 1, env)
+	cell := fn.Emit(0, mir.OpLoad, 1, 0, "", mir.FlagNonNil, 1, fp, 0)
+	chk := fn.Emit(0, mir.OpNilCheck, 0, 0, "", 0, 1, cell)
+	val := fn.Emit(0, mir.OpLoad, 0, 0, "", 0, 1, cell, 0)
+	fn.SetReturn(0, val, 0)
+
+	var stats Stats
+	if err := RunFunc(fn, pkg.Types, DefaultOptions(2), &stats); err != nil {
+		t.Fatalf("RunFunc failed: %v", err)
+	}
+	if fn.Values[chk].Flags&mir.FlagNonNil == 0 {
+		t.Fatalf("expected OpNilCheck on FlagNonNil capture cell load to be elided")
+	}
+}
+
+func TestPromoteNonEscapingLoopCellPtrWithConstNilInit(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	pkg := hir.NewPackage("main", "main", "go1.26", "darwin/arm64")
+	// Type 0: int, Type 1: *int
+	pkg.Types = []hir.TypeDesc{
+		{Kind: hir.TypeInt, Size: 8, Align: 8},
+		{Kind: hir.TypePointer, Size: 8, Align: 8, Elem: 0, HasPointers: true},
+	}
+
+	fn := mir.NewFunc("main.loopCellNilInit", spec)
+	slotPtr := fn.Emit(0, mir.OpAlloc, 1, 0, "x.cellp", 0, 1, 0)
+	nilCell := fn.Emit(0, mir.OpConstNil, 1, 0, "", 0, 1)
+	mem := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 1, slotPtr, nilCell, slotPtr)
+	bLoop := fn.NewBlock("loop")
+	fn.SetJump(0, bLoop)
+	reallocCell := fn.Emit(bLoop, mir.OpHeapAlloc, 0, 8, "x", mir.FlagEscapes, 2, mem)
+	mem = fn.Emit(bLoop, mir.OpStore, 0, 0, "", 0, 2, slotPtr, reallocCell, reallocCell)
+	loadedCell := fn.Emit(bLoop, mir.OpLoad, 1, 0, "", 0, 3, slotPtr, mem)
+	v := fn.Emit(bLoop, mir.OpLoad, 0, 0, "", 0, 3, loadedCell, mem)
+	fn.SetReturn(bLoop, v, mem)
+
+	var stats Stats
+	if err := RunFunc(fn, pkg.Types, DefaultOptions(2), &stats); err != nil {
+		t.Fatalf("RunFunc failed: %v", err)
+	}
+	if fn.Values[slotPtr].Op != mir.OpAlloc || fn.Values[slotPtr].Type != 0 {
+		t.Fatalf("expected slotPtr to be repurposed to direct stack OpAlloc of Type 0, got op=%v type=%d", fn.Values[slotPtr].Op, fn.Values[slotPtr].Type)
+	}
+	if fn.Values[reallocCell].Op == mir.OpHeapAlloc {
+		t.Fatalf("expected non-escaping loop OpHeapAlloc to be promoted off the heap")
+	}
+}

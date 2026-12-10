@@ -66,7 +66,11 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 			mb.fn.Emit(mb.curBlock, OpNilCheck, 0, 0, "", 0, e.Line, ptr)
 			structTid := mb.pkg.Types[base.Type].Elem
 			fptr := mb.fn.Emit(mb.curBlock, OpFieldAddr, structTid, int64(e.FieldIdx), "", 0, e.Line, ptr)
-			return mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", 0, e.Line, fptr, mb.curMem)
+			var ldFlags ValueFlags
+			if e.BoolVal {
+				ldFlags |= FlagNonNil
+			}
+			return mb.fn.Emit(mb.curBlock, OpLoad, e.Type, 0, "", ldFlags, e.Line, fptr, mb.curMem)
 		}
 		if mb.isAddressableLValue(base) {
 			basePtr := mb.lowerAddr(base)

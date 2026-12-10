@@ -306,7 +306,7 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 					vTid := fb.b.internType(fb.resolveType(rv.Type()))
 					if fIdx, isCap := fb.captured[rv]; isCap {
 						pTid := fb.b.internPointerTo(vTid)
-						cellPtr := Expr{Kind: ExprField, Type: pTid, FieldIdx: fIdx, Args: []Expr{envLoad}, Line: line}
+						cellPtr := Expr{Kind: ExprField, Type: pTid, BoolVal: true, FieldIdx: fIdx, Args: []Expr{envLoad}, Line: line}
 						args[i] = Expr{Kind: ExprDeref, Type: vTid, Args: []Expr{cellPtr}, Line: line}
 					} else {
 						args[i] = Expr{Kind: ExprConstInt, Type: vTid, IntVal: 0, Line: line}
@@ -324,7 +324,7 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 				envLoad := Expr{Kind: ExprLocal, Type: fb.envPtrType, LocalIdx: fb.envLocalIdx, Line: line}
 				if fb.rfRetValField >= 0 && ret.Kind != ExprInvalid {
 					rPtrTid := fb.b.internPointerTo(fb.rfRetTid)
-					rCell := Expr{Kind: ExprField, Type: rPtrTid, FieldIdx: fb.rfRetValField, Args: []Expr{envLoad}, Line: line}
+					rCell := Expr{Kind: ExprField, Type: rPtrTid, BoolVal: true, FieldIdx: fb.rfRetValField, Args: []Expr{envLoad}, Line: line}
 					out = append(out, Stmt{
 						Kind:   StmtAssignAddr,
 						Target: Expr{Kind: ExprDeref, Type: fb.rfRetTid, Args: []Expr{rCell}, Line: line},
@@ -333,7 +333,7 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 					})
 				}
 				bPtrTid := fb.b.internPointerTo(boolTid)
-				bCell := Expr{Kind: ExprField, Type: bPtrTid, FieldIdx: fb.rfDidRetField, Args: []Expr{envLoad}, Line: line}
+				bCell := Expr{Kind: ExprField, Type: bPtrTid, BoolVal: true, FieldIdx: fb.rfDidRetField, Args: []Expr{envLoad}, Line: line}
 				out = append(out,
 					Stmt{
 						Kind:   StmtAssignAddr,
@@ -345,7 +345,7 @@ func (fb *funcBuilder) lowerStmts(list []syntax.Stmt) []Stmt {
 				if fb.rfStateField >= 0 {
 					i32Tid := fb.b.internType(types2.Typ[types2.Int32])
 					sPtrTid := fb.b.internPointerTo(i32Tid)
-					sCell := Expr{Kind: ExprField, Type: sPtrTid, FieldIdx: fb.rfStateField, Args: []Expr{envLoad}, Line: line}
+					sCell := Expr{Kind: ExprField, Type: sPtrTid, BoolVal: true, FieldIdx: fb.rfStateField, Args: []Expr{envLoad}, Line: line}
 					out = append(out, Stmt{
 						Kind:   StmtAssignAddr,
 						Target: Expr{Kind: ExprDeref, Type: i32Tid, Args: []Expr{sCell}, Line: line},
@@ -1204,7 +1204,7 @@ func (fb *funcBuilder) assignTo(lhs syntax.Expr, rhs Expr, line uint32) Stmt {
 				vTid := fb.b.internType(fb.resolveType(v.Type()))
 				ptrTid := fb.b.internPointerTo(vTid)
 				envLoad := Expr{Kind: ExprLocal, Type: fb.envPtrType, LocalIdx: fb.envLocalIdx, Line: line}
-				cellPtr := Expr{Kind: ExprField, Type: ptrTid, FieldIdx: fieldIdx, Args: []Expr{envLoad}, Line: line}
+				cellPtr := Expr{Kind: ExprField, Type: ptrTid, BoolVal: true, FieldIdx: fieldIdx, Args: []Expr{envLoad}, Line: line}
 				return Stmt{
 					Kind:   StmtAssignAddr,
 					Target: Expr{Kind: ExprDeref, Type: vTid, Args: []Expr{cellPtr}, Line: line},

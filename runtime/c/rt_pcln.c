@@ -59,6 +59,35 @@ static int  llgo2_pcln_classify_pc(uintptr_t raw_pc);
 static void pcln_ensure_init(void);
 extern int64_t __llgo2_dladdr_name(uintptr_t pc, char* out, int64_t cap, uintptr_t* entry_out);
 
+#if defined(__APPLE__)
+// Dedicated executable section containing all scheduler trampoline functions
+// (both C runtime trampolines and LLVM-emitted DWARF-EH resume wrappers).
+// Checking [start, end) is O(1), lock-free, and never touches dyld::dladdr even
+// in release builds that omit embedded pclntab.
+static LLGO2_SCHED_TRAMP __attribute__((used)) void llgo2_tramp_sect_anchor(void) {}
+extern const char llgo2_tramp_sect_start[] __asm("section$start$__TEXT$__llgo2_tramp");
+extern const char llgo2_tramp_sect_end[]   __asm("section$end$__TEXT$__llgo2_tramp");
+
+static inline bool llgo2_is_sched_tramp_pc(uintptr_t raw_pc) {
+    if (!raw_pc) return false;
+    uintptr_t pc = raw_pc - 1u;
+    uintptr_t lo = (uintptr_t)llgo2_tramp_sect_start;
+    uintptr_t hi = (uintptr_t)llgo2_tramp_sect_end;
+    return lo < hi && pc >= lo && pc < hi;
+}
+#elif defined(__linux__)
+static LLGO2_SCHED_TRAMP __attribute__((used)) void llgo2_tramp_sect_anchor(void) {}
+extern const char __start_llgo2_tramp[] __attribute__((weak));
+extern const char __stop_llgo2_tramp[]  __attribute__((weak));
+
+static inline bool llgo2_is_sched_tramp_pc(uintptr_t raw_pc) {
+    if (!raw_pc) return false;
+    uintptr_t pc = raw_pc - 1u;
+    uintptr_t lo = (uintptr_t)__start_llgo2_tramp;
+    uintptr_t hi = (uintptr_t)__stop_llgo2_tramp;
+    return lo != 0 && lo < hi && pc >= lo && pc < hi;
+}
+#else
 static bool llgo2_is_sched_tramp_name(const char* s) {
     if (!s || !s[0]) return false;
     if (strcmp(s, "__llgo2_coro_call_resume") == 0 || strcmp(s, "___llgo2_coro_call_resume") == 0 ||
@@ -106,6 +135,7 @@ static bool llgo2_is_sched_tramp_pc(uintptr_t raw_pc) {
     }
     return res;
 }
+#endif
 
 LLGO2_RT_DEF int64_t llgo2_walk_fp_pairs(uintptr_t fp, uintptr_t stack_lo, uintptr_t stack_hi,
                                    uintptr_t* pcs, uintptr_t* fps, int64_t cap) {
@@ -161,6 +191,11 @@ static bool llgo2_win_is_skippable_sym(uintptr_t raw_pc) {
 
 static inline bool llgo2_is_skippable_rt_pc(uintptr_t raw_pc) {
     if (!raw_pc) return false;
+#if defined(__APPLE__) || defined(__linux__)
+    // O(1) lock-free section-range check catches all scheduler trampolines first,
+    // before pclntab lookup and with zero dladdr() overhead in release builds.
+    if (llgo2_is_sched_tramp_pc(raw_pc)) return true;
+#endif
     int cls = llgo2_pcln_classify_pc(raw_pc);
     if (cls > 0) return true;
 #if defined(_WIN32) && UINTPTR_MAX > 0xFFFFFFFFu
@@ -169,7 +204,11 @@ static inline bool llgo2_is_skippable_rt_pc(uintptr_t raw_pc) {
     // Fast path: PCs inside pclntab are Go functions (never C scheduler trampolines),
     // completely bypassing dladdr() during runtime.Callers / testing.T.Helper()!
     if (cls == 0) return false;
+#if !defined(__APPLE__) && !defined(__linux__)
     return llgo2_is_sched_tramp_pc(raw_pc);
+#else
+    return false;
+#endif
 }
 
 static int64_t pcln_splice_panic_snap(uintptr_t* buf, int64_t n, int64_t cap,
@@ -388,6 +427,38 @@ static int64_t llgo2_win64_walk_spliced(uintptr_t* buf, int64_t cap, int64_t ski
     return n;
 }
 #endif
+
+// Raw zero-filtering backtrace for allocation profiling (mprof): walks the
+// native frame-pointer / Win64 SEH chain directly with zero pclntab/dladdr/
+// trampoline-filtering overhead, eliminating dyld::dladdr storms in release builds.
+__attribute__((noinline))
+int64_t __llgo2_backtrace_raw(uintptr_t* buf, int64_t cap) {
+    if (!buf || cap <= 0) return 0;
+#if defined(_WIN32) && defined(__x86_64__)
+    uintptr_t tmp[64];
+    int64_t want = cap + 1;
+    if (want > 64) want = 64;
+    int64_t n = llgo2_win64_walk_frames(tmp, NULL, want);
+    if (n <= 1) return 0;
+    int64_t kept = n - 1;
+    if (kept > cap) kept = cap;
+    memcpy(buf, tmp + 1, (size_t)kept * sizeof(uintptr_t));
+    return kept;
+#elif (defined(__APPLE__) || defined(__linux__) || defined(_WIN32)) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
+    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
+    uintptr_t stack_hi = llgo2_current_stack_top();
+    uintptr_t stack_lo = fp;
+    if (stack_hi <= stack_lo || (stack_hi - stack_lo) > (64u * 1024u * 1024u)) {
+        stack_hi = 0;
+    }
+    return llgo2_walk_fp_pairs(fp, stack_lo, stack_hi, buf, NULL, cap);
+#elif defined(__APPLE__) || defined(__linux__)
+    int bn = backtrace((void**)buf, (int)(cap > 128 ? 128 : cap));
+    return bn > 0 ? (int64_t)bn : 0;
+#else
+    return 0;
+#endif
+}
 
 __attribute__((noinline))
 int64_t __llgo2_backtrace(uintptr_t* buf, int64_t cap) {
