@@ -58,12 +58,13 @@ void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vecto
             llvm::IRBuilder<> eb(entryBBs[0]);
             if (fnLoc) eb.SetCurrentDebugLocation(fnLoc);
             auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
-            auto* catchArrTy = llvm::ArrayType::get(i64Ty, 5);
+            auto* catchArrTy = llvm::ArrayType::get(i64Ty, 6);
             eh_catch_slot = eb.CreateAlloca(catchArrTy, nullptr, ".eh.catch");
             eh_catch_slot->setMetadata("llgo2.no_gc_root", llvm::MDNode::get(sess->ctx, {}));
             eb.CreateStore(llvm::ConstantAggregateZero::get(catchArrTy), eh_catch_slot);
-            // Save Guard-1 (no_suspend_depth, no_suspend_expected) at offset +48 of __llgo2_tls
-            // into eh_catch_slot[4] so panics unwinding out of Guard-1 nosuspend wrappers never leak depth.
+            // Save Guard-1 (no_suspend_depth, no_suspend_expected) at offset +48 and
+            // Per-G data side-stack dstack_top at offset +72 of __llgo2_tls into
+            // eh_catch_slot[4..5] so panics unwinding out of callees restore both.
             if (ul.ptr_size == 8 && !ul.is_wasm && !ul.is_embedded) {
                 llvm::Value* tlsP = findCoroTlsArg(*llfn, /*requireLiveUse=*/false);
                 if (!tlsP) {
@@ -81,6 +82,10 @@ void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vecto
                 llvm::Value* nsPacked = eb.CreateLoad(i64Ty, nsSrc, "eh.saved.ns");
                 llvm::Value* nsDst = eb.CreateInBoundsGEP(i64Ty, eh_catch_slot, eb.getInt64(4));
                 eb.CreateStore(nsPacked, nsDst);
+                llvm::Value* dsSrc = eb.CreateInBoundsGEP(i8Ty, tlsP, eb.getInt64(72));
+                llvm::Value* dsTop = eb.CreateLoad(ptrTy, dsSrc, "eh.saved.dstack");
+                llvm::Value* dsDst = eb.CreateInBoundsGEP(i64Ty, eh_catch_slot, eb.getInt64(5));
+                eb.CreateStore(dsTop, dsDst);
             }
             if (has_dyn_defer && !coro_has_defer) {
                 // Exact typed layout of llgo2_dyn_defer_list: { ptr defers, i64 len, i64 cap, [4 x ptr] inline_defers }
@@ -112,7 +117,7 @@ void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vecto
             eb.CreateMemSet(
                 panic_frame_alloca,
                 llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0),
-                llvm::ConstantInt::get(llvm::Type::getInt64Ty(sess->ctx), 152),
+                llvm::ConstantInt::get(llvm::Type::getInt64Ty(sess->ctx), 160),
                 llvm::MaybeAlign(8));
         }
     }
@@ -415,6 +420,9 @@ void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_b
                    name == "__llgo2_coro_copy_payload" ||
                    name == "__llgo2_coro_nosuspend_enter" ||
                    name == "__llgo2_coro_nosuspend_exit" ||
+                   name == "__llgo2_dstack_push_slow" ||
+                   name == "__llgo2_dstack_pop_slow" ||
+                   name == "__llgo2_dstack_unwind_to" ||
                    name == "__llgo2_eh_dyn_defer_save" ||
                    name == "__llgo2_eh_dyn_defer_restore" ||
                    name == "__llgo2_sleep_park_begin" ||

@@ -30,6 +30,19 @@ static inline void coro_mark_one(llgo2_coro* c, void* wl_ptr, void (*mark_fn)(vo
             if (p) mark_fn(wl_ptr, p);
         }
     }
+    if (c->dstack_cur && c->dstack_cur->saved_top) {
+        for (llgo2_dstack_frame* f = c->dstack_cur->saved_top; f != NULL; f = f->prev) {
+            uint64_t bm = f->bitmap;
+            if (bm == 0u) continue;
+            void** words = (void**)((uint8_t*)f + sizeof(llgo2_dstack_frame));
+            while (bm != 0u) {
+                unsigned bit = (unsigned)__builtin_ctzll(bm);
+                bm &= bm - 1u;
+                void* p = words[bit];
+                if (p) mark_fn(wl_ptr, p);
+            }
+        }
+    }
 }
 
 void __llgo2_coro_gc_mark_tls(void* wl_ptr,
@@ -86,6 +99,10 @@ static inline void coro_recycle_one(llgo2_coro* target) {
     target->leaf_arg0 = NULL;
     target->leaf_heap_buf = NULL;
     target->cached_sel_state = NULL;
+    if (target->dstack_cur) {
+        llgo2_dstack_release_all(target->dstack_cur);
+        target->dstack_cur = NULL;
+    }
     target->leaf_has_ptr = 0;
     atomic_store_explicit(&target->wait_reason, LLGO2_WAIT_RUNNING, memory_order_relaxed);
     target->done = 1;
@@ -980,6 +997,24 @@ static LLGO2_SCHED_TRAMP void llgo2_run_coro_chain(llgo2_m_state* my_m, llgo2_p*
         llgo2_gc_frame* saved_gc = __llgo2_tls.gc_frame;
         __llgo2_tls.gc_frame = NULL;
 
+        uint8_t*            saved_ds_sp  = __llgo2_tls.dstack_sp;
+        uint8_t*            saved_ds_end = __llgo2_tls.dstack_end;
+        llgo2_dstack_frame* saved_ds_top = __llgo2_tls.dstack_top;
+        llgo2_dstack_chunk* saved_ds_cur = __llgo2_tls.dstack_cur;
+        llgo2_dstack_chunk* g_dc = g->dstack_cur;
+        if (__builtin_expect(g_dc != NULL, 0)) {
+            __llgo2_tls.dstack_cur = g_dc;
+            __llgo2_tls.dstack_sp  = g_dc->saved_sp;
+            __llgo2_tls.dstack_end = g_dc->end;
+            __llgo2_tls.dstack_top = g_dc->saved_top;
+            g_dc->saved_top = NULL;
+        } else {
+            __llgo2_tls.dstack_cur = NULL;
+            __llgo2_tls.dstack_sp  = NULL;
+            __llgo2_tls.dstack_end = NULL;
+            __llgo2_tls.dstack_top = NULL;
+        }
+
         int32_t st;
         if (g->frame == NULL) {
 #if (!defined(LLGO2_USE_DWARF_EH) || !LLGO2_USE_DWARF_EH) && LLGO2_HAS_OS
@@ -1019,6 +1054,17 @@ static LLGO2_SCHED_TRAMP void llgo2_run_coro_chain(llgo2_m_state* my_m, llgo2_p*
             __llgo2_tls.susp_frame = NULL;
         }
 
+        llgo2_dstack_chunk* out_dc = __llgo2_tls.dstack_cur;
+        g->dstack_cur = out_dc;
+        if (__builtin_expect(out_dc != NULL, 0)) {
+            out_dc->saved_sp  = __llgo2_tls.dstack_sp;
+            out_dc->saved_top = __llgo2_tls.dstack_top;
+        }
+        __llgo2_tls.dstack_sp  = saved_ds_sp;
+        __llgo2_tls.dstack_end = saved_ds_end;
+        __llgo2_tls.dstack_top = saved_ds_top;
+        __llgo2_tls.dstack_cur = saved_ds_cur;
+
         __llgo2_tls.gc_frame = saved_gc;
         tls_cur_bubble = prev_b;
         tls_cur_coro = NULL;
@@ -1034,6 +1080,10 @@ static LLGO2_SCHED_TRAMP void llgo2_run_coro_chain(llgo2_m_state* my_m, llgo2_p*
             g->leaf_arg0 = NULL;
             g->leaf_heap_buf = NULL;
             g->cached_sel_state = NULL;
+            if (g->dstack_cur) {
+                llgo2_dstack_release_all(g->dstack_cur);
+                g->dstack_cur = NULL;
+            }
             g->leaf_has_ptr = 0;
             if (main_kind == 2) {
                 atomic_store_explicit(&g->g_state, LLGO2_G_IDLE, memory_order_release);
@@ -1482,6 +1532,7 @@ void __llgo2_g_spawn(void* entry_fn, void* arg_ptr) {
     c->leaf_arg0 = NULL;
     c->leaf_heap_buf = NULL;
     c->cached_sel_state = NULL;
+    c->dstack_cur = NULL;
     c->leaf_arg1 = 0;
     c->leaf_arg2 = 0;
     c->leaf_has_ptr = 0;
@@ -1551,6 +1602,18 @@ void __llgo2_run_init_susp(void) {
     llgo2_coro* c = &g_main_coro;
     c->frame = (void*)__llgo2_tls.susp_frame;
     __llgo2_tls.susp_frame = NULL;
+    {
+        llgo2_dstack_chunk* init_dc = __llgo2_tls.dstack_cur;
+        c->dstack_cur = init_dc;
+        if (init_dc != NULL) {
+            init_dc->saved_sp  = __llgo2_tls.dstack_sp;
+            init_dc->saved_top = __llgo2_tls.dstack_top;
+        }
+        __llgo2_tls.dstack_cur = NULL;
+        __llgo2_tls.dstack_sp  = NULL;
+        __llgo2_tls.dstack_end = NULL;
+        __llgo2_tls.dstack_top = NULL;
+    }
     c->entry_fn = NULL;
     c->arg_ptr = NULL;
     c->done = 0;

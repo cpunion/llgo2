@@ -2114,13 +2114,34 @@ func computeHIRNoEscapeMask(
 			case hir.StmtDefer:
 				// Non-loop function-local defer executes BEFORE this function returns!
 				// Only mark captured params escaped if the deferred closure body itself escapes them.
+				// Inside loops (dynamic defer stack), the deferred closure/callee and all arguments
+				// outlive the iteration and must escape.
 				if loopDepth == 0 && st.Cond.Kind == hir.ExprInvalid {
 					scanExpr(&st.Expr)
 				} else {
 					markExprEscaped(&st.Target)
+					switch st.Expr.Kind {
+					case hir.ExprCall, hir.ExprExtCall, hir.ExprForeignCall, hir.ExprCallClosure, hir.ExprIfaceCall:
+						for i := range st.Expr.Args {
+							markExprEscaped(&st.Expr.Args[i])
+						}
+					default:
+						markExprEscaped(&st.Expr)
+					}
+				}
+			case hir.StmtGo:
+				// Spawned goroutine outlives the current function frame: the callee/closure
+				// and EVERY argument escape unconditionally!
+				markExprEscaped(&st.Target)
+				switch st.Expr.Kind {
+				case hir.ExprCall, hir.ExprExtCall, hir.ExprForeignCall, hir.ExprCallClosure, hir.ExprIfaceCall:
+					for i := range st.Expr.Args {
+						markExprEscaped(&st.Expr.Args[i])
+					}
+				default:
 					markExprEscaped(&st.Expr)
 				}
-			case hir.StmtGo, hir.StmtChanSend:
+			case hir.StmtChanSend:
 				markExprEscaped(&st.Target)
 				markExprEscaped(&st.Expr)
 			default:

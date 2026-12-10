@@ -1656,10 +1656,11 @@ int llgo2_compile_unit(llgo2_session* sess,
             fctx.active_c_m_state = nullptr;
 
             auto isLocalAddr = [&](uint32_t ptrId) -> bool {
-                for (int depth = 0; depth < 4 && ptrId < n_vals; depth++) {
+                for (int depth = 0; depth < 6 && ptrId < n_vals; depth++) {
                     uint16_t pop = wf.values[ptrId].op;
                     if (pop == OpAlloc) return true;
-                    if (pop == OpFieldAddr && wf.values[ptrId].arg_len >= 1) {
+                    if (pop == OpForeignCall && wf.values[ptrId].aux_sym == "__llgo2_dstack_push") return true;
+                    if ((pop == OpFieldAddr || pop == OpUnsafeAdd || pop == OpSliceElemAddr) && wf.values[ptrId].arg_len >= 1) {
                         ptrId = wf.args[wf.values[ptrId].arg_off];
                         continue;
                     }
@@ -2004,7 +2005,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                         }
                         bool isWB = (wv.op == OpWriteBarrier) && !ul.is_wasm && !ul.is_embedded;
                         llvm::Value* ptr = llvals[arg_of(wv, 0)];
-                        if (isWB && ptr && llvm::isa<llvm::AllocaInst>(ptr->stripInBoundsOffsets())) {
+                        if (isWB && (isLocalAddr(arg_of(wv, 0)) || (ptr && llvm::isa<llvm::AllocaInst>(ptr->stripInBoundsOffsets())))) {
                             isWB = false;
                         }
                         if (storeCopySrc[vid] != kNoValue) {

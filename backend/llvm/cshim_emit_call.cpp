@@ -1420,6 +1420,122 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
         return true;
     }
     llvm::Function* callee = nullptr;
+    if (wv.op == OpForeignCall && ul.ptr_size == 8 && !ul.is_wasm && !ul.is_embedded) {
+        if (wv.aux_sym == "__llgo2_dstack_push" && n_call_args_pre >= 2) {
+            auto* i8Ty = llvm::Type::getInt8Ty(sess->ctx);
+            auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+            llvm::Value* tlsP = fctx.getTlsPtr();
+            llvm::Value* payV = ul.coerceValue(builder, llvals[fctx.arg_of(wv, 0)], i64Ty, true);
+            llvm::Value* bmV = ul.coerceValue(builder, llvals[fctx.arg_of(wv, 1)], i64Ty, true);
+            uint64_t payConst = 0;
+            bool isConstPay = false;
+            if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(payV)) {
+                payConst = (ci->getZExtValue() + 7u) & ~7ULL;
+                isConstPay = true;
+            }
+            if (isConstPay) {
+                uint64_t totalAligned = (32u + payConst + 15u) & ~15ULL;
+                llvm::Value* spSlot = builder.CreateConstInBoundsGEP1_64(i8Ty, tlsP, 56);
+                llvm::Value* endSlot = builder.CreateConstInBoundsGEP1_64(i8Ty, tlsP, 64);
+                llvm::Value* topSlot = builder.CreateConstInBoundsGEP1_64(i8Ty, tlsP, 72);
+                llvm::Value* sp = builder.CreateLoad(ptrTy, spSlot, "ds.sp");
+                llvm::Value* end = builder.CreateLoad(ptrTy, endSlot, "ds.end");
+                llvm::Value* avail = builder.CreateSub(
+                    builder.CreatePtrToInt(end, i64Ty),
+                    builder.CreatePtrToInt(sp, i64Ty), "ds.avail");
+                llvm::Value* fits = builder.CreateICmpUGE(
+                    avail, llvm::ConstantInt::get(i64Ty, totalAligned), "ds.fits");
+                auto* fastBB = llvm::BasicBlock::Create(sess->ctx, "ds.push.fast", fctx.llfn);
+                auto* slowBB = llvm::BasicBlock::Create(sess->ctx, "ds.push.slow", fctx.llfn);
+                auto* joinBB = llvm::BasicBlock::Create(sess->ctx, "ds.push.join", fctx.llfn);
+                auto* br = builder.CreateCondBr(fits, fastBB, slowBB);
+                llvm::MDBuilder mdb(sess->ctx);
+                br->setMetadata(llvm::LLVMContext::MD_prof, mdb.createBranchWeights(2000, 1));
+
+                builder.SetInsertPoint(fastBB);
+                llvm::Value* oldTop = builder.CreateLoad(ptrTy, topSlot, "ds.prev");
+                builder.CreateStore(oldTop, sp);
+                builder.CreateStore(bmV, builder.CreateConstInBoundsGEP1_64(i8Ty, sp, 8));
+                // Pack nwords (low 32) | chunk_mark=0 (high 32) in a single 64-bit store.
+                builder.CreateStore(
+                    llvm::ConstantInt::get(i64Ty, payConst >> 3),
+                    builder.CreateConstInBoundsGEP1_64(i8Ty, sp, 16));
+                if (payConst > 0) {
+                    llvm::Value* payloadP = builder.CreateConstInBoundsGEP1_64(i8Ty, sp, 32);
+                    builder.CreateMemSet(payloadP, builder.getInt8(0), builder.getInt64(payConst), llvm::Align(16));
+                }
+                llvm::Value* nextSp = builder.CreateConstInBoundsGEP1_64(i8Ty, sp, totalAligned);
+                builder.CreateStore(nextSp, spSlot);
+                builder.CreateStore(sp, topSlot);
+                builder.CreateBr(joinBB);
+
+                builder.SetInsertPoint(slowBB);
+                llvm::Function* slowFn = ul.getOrDeclareRuntime("__llgo2_dstack_push_slow");
+                llvm::Value* slowFrame = builder.CreateCall(
+                    slowFn, {tlsP, llvm::ConstantInt::get(i64Ty, payConst), bmV}, "ds.slow");
+                builder.CreateBr(joinBB);
+
+                builder.SetInsertPoint(joinBB);
+                fctx.exitBBs[fctx.bi] = joinBB;
+                auto* phi = builder.CreatePHI(ptrTy, 2, "ds.frame");
+                phi->addIncoming(sp, fastBB);
+                phi->addIncoming(slowFrame, slowBB);
+                llvals[vid] = phi;
+                return true;
+            }
+            llvm::Function* slowFn = ul.getOrDeclareRuntime("__llgo2_dstack_push_slow");
+            llvals[vid] = builder.CreateCall(slowFn, {tlsP, payV, bmV}, "ds.frame");
+            return true;
+        }
+        if (wv.aux_sym == "__llgo2_dstack_pop" && n_call_args_pre >= 1) {
+            auto* i8Ty = llvm::Type::getInt8Ty(sess->ctx);
+            auto* i32Ty = llvm::Type::getInt32Ty(sess->ctx);
+            llvm::Value* tlsP = fctx.getTlsPtr();
+            llvm::Value* frameP = llvals[fctx.arg_of(wv, 0)];
+            if (!frameP) return true;
+            llvm::Value* cmPtr = builder.CreateConstInBoundsGEP1_64(i8Ty, frameP, 20);
+            llvm::Value* cm = builder.CreateLoad(i32Ty, cmPtr, "ds.cm");
+            llvm::Value* isFast = builder.CreateICmpEQ(cm, llvm::ConstantInt::get(i32Ty, 0));
+            auto* fastBB = llvm::BasicBlock::Create(sess->ctx, "ds.pop.fast", fctx.llfn);
+            auto* slowBB = llvm::BasicBlock::Create(sess->ctx, "ds.pop.slow", fctx.llfn);
+            auto* joinBB = llvm::BasicBlock::Create(sess->ctx, "ds.pop.join", fctx.llfn);
+            auto* br = builder.CreateCondBr(isFast, fastBB, slowBB);
+            llvm::MDBuilder mdb(sess->ctx);
+            br->setMetadata(llvm::LLVMContext::MD_prof, mdb.createBranchWeights(2000, 1));
+
+            builder.SetInsertPoint(fastBB);
+            llvm::Value* prevF = builder.CreateLoad(ptrTy, frameP, "ds.prev");
+            builder.CreateStore(prevF, builder.CreateConstInBoundsGEP1_64(i8Ty, tlsP, 72));
+            builder.CreateStore(frameP, builder.CreateConstInBoundsGEP1_64(i8Ty, tlsP, 56));
+            builder.CreateBr(joinBB);
+
+            builder.SetInsertPoint(slowBB);
+            llvm::Function* slowFn = ul.getOrDeclareRuntime("__llgo2_dstack_pop_slow");
+            builder.CreateCall(slowFn, {tlsP, frameP});
+            builder.CreateBr(joinBB);
+
+            builder.SetInsertPoint(joinBB);
+            fctx.exitBBs[fctx.bi] = joinBB;
+            return true;
+        }
+        if (wv.aux_sym == "__llgo2_dstack_get_top") {
+            auto* i8Ty = llvm::Type::getInt8Ty(sess->ctx);
+            llvm::Value* tlsP = fctx.getTlsPtr();
+            llvals[vid] = builder.CreateLoad(ptrTy, builder.CreateConstInBoundsGEP1_64(i8Ty, tlsP, 72), "ds.top");
+            return true;
+        }
+        if (wv.aux_sym == "__llgo2_dstack_eh_anchor" && n_call_args_pre >= 1) {
+            auto* i8Ty = llvm::Type::getInt8Ty(sess->ctx);
+            llvm::Value* anchor = llvals[fctx.arg_of(wv, 0)];
+            if (!anchor) anchor = llvm::ConstantPointerNull::get(ptrTy);
+            if (fctx.eh_catch_slot) {
+                builder.CreateStore(anchor, builder.CreateConstInBoundsGEP1_64(i8Ty, fctx.eh_catch_slot, 40));
+            } else if (fctx.panic_frame_alloca) {
+                builder.CreateStore(anchor, builder.CreateConstInBoundsGEP1_64(i8Ty, fctx.panic_frame_alloca, 16));
+            }
+            return true;
+        }
+    }
     if (auto it = ul.funcs_by_sym.find(wv.aux_sym); it != ul.funcs_by_sym.end()) {
         callee = it->second;
     } else if (auto it2 = ul.funcs_by_goname.find(wv.aux_sym); it2 != ul.funcs_by_goname.end()) {

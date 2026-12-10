@@ -3,6 +3,7 @@ package coro
 import (
 	"fmt"
 	"io"
+	"os"
 	"sort"
 	"strings"
 
@@ -491,6 +492,7 @@ type nativeFrameLayout struct {
 	StateFieldIdx  int32 // always 2 (+16, int32, non-GC)
 	FlagsFieldIdx  int32 // always 3 (+20, uint32, non-GC)
 	DynDeferField  int32 // -1 if fn has no dynamic defers
+	DStackEHField  int32 // -1 if fn has no dstack EH anchor to restore on resume
 	AllocField     map[mir.ValueID]int32
 	SpillField     map[mir.ValueID]int32
 	DeferAllocSet  map[mir.ValueID]bool // allocs read by defer/unwind -> restored before child resume
@@ -979,7 +981,7 @@ func LowerNativeStacklessUnit(
 			continue
 		}
 		if isTailSuspendPassthrough(fn, pkg, sites, resultTypeBySym[fn.Name], isSkipLower) {
-			promoteUnsafeAllocasForStackless(fn, pkg, sites, ptrSize, ext, dbgPromoteOut)
+			promoteUnsafeAllocasForStackless(fn, pkg, sites, ptrSize, ext, dbgPromoteOut, false)
 			delete(sitesByFunc, fn.Name)
 		}
 	}
@@ -1037,15 +1039,15 @@ func LowerNativeStacklessUnit(
 		}
 
 		// Promote any address-taken OpAlloc whose pointer can enter or survive a
-		// suspend site to OpHeapAlloc so no pointer to M's OS stack ever dangles!
-		promoteUnsafeAllocasForStackless(fn, pkg, sites, ptrSize, ext, dbgPromoteOut)
+		// suspend site (preferring Per-G LIFO data side-stack over GC heap alloc).
+		dstackEHAnchor := promoteUnsafeAllocasForStackless(fn, pkg, sites, ptrSize, ext, dbgPromoteOut, true)
 
 		pTypes := paramTypesBySym[fn.Name]
 		rType := resultTypeBySym[fn.Name]
 		hasEnv := hasClosureEnv[fn.Name]
 
 		optSize := ext != nil && ext.OptSize
-		nc, err := lowerSingleBodyNativeCoro(fn, pkg, sites, pTypes, rType, hasEnv, ptrSize, optSize, directCoroSet, sitesByFunc, res.CalledExtCoros)
+		nc, err := lowerSingleBodyNativeCoro(fn, pkg, sites, pTypes, rType, hasEnv, ptrSize, optSize, dstackEHAnchor, directCoroSet, sitesByFunc, res.CalledExtCoros)
 		if err != nil {
 			return nil, err
 		}
@@ -1303,10 +1305,141 @@ func wrapBlockingOpsWithNoSuspend(fn *mir.Func, isSite func(*mir.Func, mir.Value
 	}
 }
 
-func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mir.ValueID, ptrSize int64, ext *ExternalMaySuspend, debugOut io.Writer) {
+func canUseDStack(fn *mir.Func, ptrSize int64) bool {
+	if fn == nil || fn.Target == nil || ptrSize != 8 || fn.Target.PointerSize != 8 {
+		return false
+	}
+	if fn.Target.Embedded || fn.Target.WasmProfile != 0 ||
+		fn.Target.GOOS == "wasip1" || fn.Target.GOOS == "js" || fn.Target.GOARCH == "wasm" {
+		return false
+	}
+	return os.Getenv("LLGO2_NO_DSTACK") == ""
+}
+
+func fillDStackPtrBitmap(pkg *hir.Package, tid hir.TypeID, baseOff int64, ptrSize int64, uintptrEscapes bool, bm *uint64, depth int) bool {
+	if depth > 16 || pkg == nil || tid == 0 || int(tid) >= len(pkg.Types) {
+		return false
+	}
+	td := &pkg.Types[tid]
+	setBit := func(off int64) bool {
+		if off < 0 || off%ptrSize != 0 {
+			return false
+		}
+		w := off / ptrSize
+		if w < 0 || w >= 64 {
+			return false
+		}
+		*bm |= uint64(1) << uint(w)
+		return true
+	}
+	switch td.Kind {
+	case hir.TypePointer, hir.TypeUnsafePtr, hir.TypeMap, hir.TypeChan, hir.TypeSignature, hir.TypeString, hir.TypeSlice:
+		return setBit(baseOff)
+	case hir.TypeInterface:
+		return setBit(baseOff) && setBit(baseOff+ptrSize)
+	case hir.TypeStruct, hir.TypeTuple:
+		for _, f := range td.Fields {
+			if !fillDStackPtrBitmap(pkg, f.Type, baseOff+f.Offset, ptrSize, uintptrEscapes, bm, depth+1) {
+				return false
+			}
+		}
+		return true
+	case hir.TypeArray:
+		if td.Len <= 0 || !td.HasPointers {
+			return true
+		}
+		if td.Elem == 0 || int(td.Elem) >= len(pkg.Types) {
+			return false
+		}
+		esz := pkg.Types[td.Elem].Size
+		if esz <= 0 {
+			return false
+		}
+		for i := int64(0); i < td.Len; i++ {
+			if !fillDStackPtrBitmap(pkg, td.Elem, baseOff+i*esz, ptrSize, uintptrEscapes, bm, depth+1) {
+				return false
+			}
+		}
+		return true
+	case hir.TypeUintptr:
+		if uintptrEscapes {
+			return setBit(baseOff)
+		}
+		return true
+	case hir.TypeBool, hir.TypeInt, hir.TypeInt8, hir.TypeInt16, hir.TypeInt32, hir.TypeInt64,
+		hir.TypeUint, hir.TypeUint8, hir.TypeUint16, hir.TypeUint32, hir.TypeUint64,
+		hir.TypeFloat32, hir.TypeFloat64, hir.TypeComplex64, hir.TypeComplex128:
+		return true
+	default:
+		return !td.HasPointers
+	}
+}
+
+func computeCycleBlocks(fn *mir.Func) []bool {
+	nb := len(fn.Blocks)
+	inCycle := make([]bool, nb)
+	if nb == 0 {
+		return inCycle
+	}
+	visited := make([]uint32, nb)
+	var epoch uint32
+	work := make([]int, 0, 16)
+	for start := 0; start < nb; start++ {
+		epoch++
+		work = work[:0]
+		for _, s := range fn.Blocks[start].Succs {
+			si := int(s)
+			if si == start {
+				inCycle[start] = true
+				break
+			}
+			if si >= 0 && si < nb && visited[si] != epoch {
+				visited[si] = epoch
+				work = append(work, si)
+			}
+		}
+		if inCycle[start] {
+			continue
+		}
+		for len(work) > 0 {
+			cur := work[len(work)-1]
+			work = work[:len(work)-1]
+			for _, s := range fn.Blocks[cur].Succs {
+				si := int(s)
+				if si == start {
+					inCycle[start] = true
+					work = work[:0]
+					break
+				}
+				if si >= 0 && si < nb && visited[si] != epoch {
+					visited[si] = epoch
+					work = append(work, si)
+				}
+			}
+		}
+	}
+	return inCycle
+}
+
+func isRematConstAddr(fn *mir.Func, vid mir.ValueID) bool {
+	if int(vid) >= len(fn.Values) {
+		return false
+	}
+	v := &fn.Values[vid]
+	if v.Op == mir.OpFieldAddr {
+		return true
+	}
+	if v.Op == mir.OpUnsafeAdd {
+		args := fn.ValueArgs(vid)
+		return len(args) >= 2 && int(args[1]) < len(fn.Values) && fn.Values[args[1]].Op == mir.OpConstInt
+	}
+	return false
+}
+
+func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mir.ValueID, ptrSize int64, ext *ExternalMaySuspend, debugOut io.Writer, allowDStack bool) mir.ValueID {
 	nVals := len(fn.Values)
 	if nVals == 0 || len(sites) == 0 {
-		return
+		return mir.NoValue
 	}
 
 	isSelScratch := func(v *mir.Value) bool {
@@ -1772,25 +1905,109 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 		}
 	}
 
-	// Promote unsafe OpAllocs: when all unsafe uses live in a closed cold exit
-	// region (e.g. slow path of reflect.Value.SetMapIndex), split the allocation
-	// into that cold branch so the fast path stays 0-alloc on the stack; otherwise
-	// promote in-place to OpHeapAlloc and sink if possible.
+	// Promote unsafe OpAllocs:
+	// 1. Cold-exit-only allocas stay on stack via TrySplitColdPromotedAlloc.
+	// 2. Remaining non-escaping <=512B allocas on native 64-bit targets pack into
+	//    ONE Per-G LIFO data side-stack frame (`__llgo2_dstack_push` / `pop`) —
+	//    0 GC heap allocations, 0 write barriers, exact 64-bit GC bitmap scanning,
+	//    100% suspend/resume + thread-migration + panic/recover safe!
+	// 3. Any remaining ineligible allocas (>512B, unaligned ptrs, wasm/embedded,
+	//    or tail-suspend passthroughs) promote to OpHeapAlloc + SinkColdHeapAllocs.
 	promotedIDs := make([]mir.ValueID, 0, len(unsafeAlloc))
 	for aid := range unsafeAlloc {
 		promotedIDs = append(promotedIDs, aid)
 	}
 	sort.Slice(promotedIDs, func(i, j int) bool { return promotedIDs[i] < promotedIDs[j] })
+
+	useDStack := allowDStack && canUseDStack(fn, ptrSize)
+	uintptrEscapes := false
+	if useDStack && pkg != nil {
+		for i := range pkg.Funcs {
+			if pkg.Str(pkg.Funcs[i].Sym) == fn.Name && (pkg.Funcs[i].Flags&hir.FlagUintptrEscapes) != 0 {
+				uintptrEscapes = true
+				break
+			}
+		}
+	}
+
+	var returnedRoot map[mir.ValueID]bool
+	var inCycle []bool
+	if useDStack && len(promotedIDs) > 0 {
+		inCycle = computeCycleBlocks(fn)
+		for bi := range fn.Blocks {
+			rv := fn.Blocks[bi].RetVal
+			if rv != mir.NoValue && int(rv) < nVals && rootAlloc[rv] != mir.NoValue {
+				if returnedRoot == nil {
+					returnedRoot = make(map[mir.ValueID]bool)
+				}
+				returnedRoot[rootAlloc[rv]] = true
+			}
+		}
+	}
+
+	type dstackItem struct {
+		aid     mir.ValueID
+		blk     mir.BlockID
+		sz      int64
+		slotOff int64
+		offC    mir.ValueID
+		inCycle bool
+	}
+	var dstackItems []dstackItem
+	var dstackSlabSize int64
+	var dstackBitmap uint64
 	inPlacePromoted := false
+
 	for _, aid := range promotedIDs {
 		v := &fn.Values[aid]
-		sz, _, _ := typeLayoutInfo(pkg, v.Type, ptrSize)
+		sz, al, hasPtr := typeLayoutInfo(pkg, v.Type, ptrSize)
+
+		// 1. Prefer Per-G LIFO data side-stack over GC heap promotion (including
+		//    TrySplitColdPromotedAlloc, which still heap-allocates inside hot
+		//    non-entry blocks such as post-guard function bodies!).
+		if useDStack && !returnedRoot[aid] && v.Type != 0 && int(v.Type) < len(pkg.Types) {
+			tdSz := pkg.Types[v.Type].Size
+			if tdSz > 0 && tdSz <= 512 && al <= 16 {
+				slotAlign := al
+				if hasPtr && slotAlign < ptrSize {
+					slotAlign = ptrSize
+				}
+				if slotAlign < 1 {
+					slotAlign = 1
+				}
+				slotOff := alignUp(dstackSlabSize, slotAlign)
+				if slotOff+tdSz <= 512 {
+					candBM := dstackBitmap
+					if fillDStackPtrBitmap(pkg, v.Type, slotOff, ptrSize, uintptrEscapes, &candBM, 0) {
+						origBlk := v.Block
+						cy := int(origBlk) < len(inCycle) && inCycle[origBlk]
+						dstackItems = append(dstackItems, dstackItem{
+							aid:     aid,
+							blk:     origBlk,
+							sz:      tdSz,
+							slotOff: slotOff,
+							inCycle: cy,
+						})
+						dstackSlabSize = slotOff + tdSz
+						dstackBitmap = candBM
+						if dbgPromote {
+							fmt.Fprintf(debugOut, "[PROMOTE-DSTACK] %s: v%d (%s, sz=%d, off=%d, cy=%v) <= %s\n", fn.Name, aid, v.AuxSym, tdSz, slotOff, cy, unsafeWhy[aid])
+						}
+						continue
+					}
+				}
+			}
+		}
+
+		// 2. Fallback for ineligible allocas (>512B, unaligned ptrs, wasm/embedded,
+		//    or tail-suspend passthroughs): split cold-only exits first, else heap.
 		if pass.TrySplitColdPromotedAlloc(fn, aid, sz, unsafeUseBlks[aid], rootAlloc) {
 			if dbgPromote {
 				fmt.Fprintf(debugOut, "[PROMOTE-SPLIT] %s: v%d (%s, sz=%d) <= %s\n", fn.Name, aid, v.AuxSym, sz, unsafeWhy[aid])
 			}
 			continue
 		}
+
 		if dbgPromote {
 			fmt.Fprintf(debugOut, "[PROMOTE] %s: v%d (%s, sz=%d) <= %s\n", fn.Name, aid, v.AuxSym, sz, unsafeWhy[aid])
 		}
@@ -1800,6 +2017,193 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 		v.Flags |= mir.FlagEscapes
 		inPlacePromoted = true
 	}
+
+	// Emit Per-G data side-stack push/pop and rewrite packed OpAllocs in-place.
+	dstackEHAnchor := mir.NoValue
+	if useDStack && (len(dstackItems) > 0 || len(unwindBlks) > 0) && len(fn.Blocks) > 0 {
+		rawPtrTid := ensureBasicType(pkg, hir.TypeUnsafePtr, ptrSize, ptrSize)
+		int64Tid := ensureBasicType(pkg, hir.TypeInt64, 8, 8)
+		uint64Tid := ensureBasicType(pkg, hir.TypeUint64, 8, 8)
+
+		emitDetached := func(blk mir.BlockID, op mir.Op, typ hir.TypeID, auxInt int64, auxSym string, flags mir.ValueFlags, line uint32, args ...mir.ValueID) mir.ValueID {
+			if op.ProducesMem() {
+				flags |= mir.FlagIsMem
+			}
+			id := mir.ValueID(len(fn.Values))
+			argOff := uint32(len(fn.Args))
+			if len(args) > 0 {
+				fn.Args = append(fn.Args, args...)
+			}
+			fn.Values = append(fn.Values, mir.Value{
+				ID:     id,
+				Block:  blk,
+				Op:     op,
+				Type:   typ,
+				AuxInt: auxInt,
+				AuxSym: auxSym,
+				ArgOff: argOff,
+				ArgLen: uint16(len(args)),
+				Flags:  flags,
+				Line:   line,
+			})
+			return id
+		}
+
+		rewireMemUses := func(oldMem, newMem, skipID mir.ValueID) {
+			for u := range fn.Values {
+				uid := mir.ValueID(u)
+				if uid == skipID || uid == newMem {
+					continue
+				}
+				uv := &fn.Values[u]
+				if uv.ArgLen == 0 {
+					continue
+				}
+				if uv.Op == mir.OpPhi && (uv.Flags&mir.FlagIsMem) != 0 {
+					for k := uint32(0); k < uint32(uv.ArgLen); k++ {
+						if fn.Args[uv.ArgOff+k] == oldMem {
+							fn.Args[uv.ArgOff+k] = newMem
+						}
+					}
+				} else if uv.Op.RequiresMem() {
+					last := uv.ArgOff + uint32(uv.ArgLen) - 1
+					if fn.Args[last] == oldMem {
+						fn.Args[last] = newMem
+					}
+				}
+			}
+			for b2 := range fn.Blocks {
+				if fn.Blocks[b2].TermMem == oldMem {
+					fn.Blocks[b2].TermMem = newMem
+				}
+			}
+		}
+
+		// Find splice point in Block 0 immediately after OpInitMem and leading OpParams.
+		b0Vals := fn.Blocks[0].Values
+		insertPos := 0
+		for insertPos < len(b0Vals) {
+			op := fn.Values[b0Vals[insertPos]].Op
+			if op == mir.OpInitMem || op == mir.OpParam {
+				insertPos++
+				continue
+			}
+			break
+		}
+
+		if len(dstackItems) > 0 {
+			const hdrSize = int64(32)
+			payAligned := (dstackSlabSize + 7) &^ 7
+			payC := emitDetached(0, mir.OpConstInt, int64Tid, payAligned, "", 0, 0)
+			bmC := emitDetached(0, mir.OpConstInt, uint64Tid, int64(dstackBitmap), "", 0, 0)
+			dsFrame := emitDetached(0, mir.OpForeignCall, rawPtrTid, 0, "__llgo2_dstack_push", mir.FlagNonBlocking|mir.FlagNonNil, 0, payC, bmC, 0)
+			curPrefixMem := dsFrame
+			prefix := make([]mir.ValueID, 0, 4+len(dstackItems))
+			prefix = append(prefix, payC, bmC, dsFrame)
+			if len(unwindBlks) > 0 {
+				dstackEHAnchor = dsFrame
+				ehAncCall := emitDetached(0, mir.OpForeignCall, 0, 0, "__llgo2_dstack_eh_anchor", mir.FlagNonBlocking, 0, dsFrame, curPrefixMem)
+				curPrefixMem = ehAncCall
+				prefix = append(prefix, ehAncCall)
+			}
+			for i := range dstackItems {
+				offC := emitDetached(0, mir.OpConstInt, int64Tid, hdrSize+dstackItems[i].slotOff, "", 0, 0)
+				dstackItems[i].offC = offC
+				prefix = append(prefix, offC)
+			}
+			rewireMemUses(0, curPrefixMem, dsFrame)
+			newB0 := make([]mir.ValueID, 0, len(b0Vals)+len(prefix))
+			newB0 = append(newB0, b0Vals[:insertPos]...)
+			newB0 = append(newB0, prefix...)
+			newB0 = append(newB0, b0Vals[insertPos:]...)
+			fn.Blocks[0].Values = newB0
+
+			// Rewrite each packed OpAlloc in-place to OpUnsafeAdd(dsFrame, 32+slotOff).
+			// For loop-body allocas, zero-clear the slot on each loop iteration via
+			// inline __llgo2_memclr (LLVM DSE eliminates dead zero stores).
+			type afterSplice struct {
+				szC mir.ValueID
+				clr mir.ValueID
+			}
+			var spliceAfter map[mir.ValueID]afterSplice
+			for i := range dstackItems {
+				it := dstackItems[i]
+				av := &fn.Values[it.aid]
+				oldMem := fn.Args[av.ArgOff+uint32(av.ArgLen)-1]
+				origLine := av.Line
+				argOff := uint32(len(fn.Args))
+				fn.Args = append(fn.Args, dsFrame, it.offC)
+				av = &fn.Values[it.aid]
+				av.Op = mir.OpUnsafeAdd
+				av.Type = rawPtrTid
+				av.AuxInt = 0
+				av.ArgOff = argOff
+				av.ArgLen = 2
+				av.Flags = mir.FlagNonNil
+				if it.inCycle {
+					szC := emitDetached(it.blk, mir.OpConstInt, int64Tid, it.sz, "", 0, origLine)
+					clr := emitDetached(it.blk, mir.OpForeignCall, 0, 0, "__llgo2_memclr", mir.FlagNonBlocking, origLine, it.aid, szC, oldMem)
+					rewireMemUses(it.aid, clr, mir.NoValue)
+					if spliceAfter == nil {
+						spliceAfter = make(map[mir.ValueID]afterSplice)
+					}
+					spliceAfter[it.aid] = afterSplice{szC: szC, clr: clr}
+				} else {
+					rewireMemUses(it.aid, oldMem, mir.NoValue)
+				}
+			}
+			if len(spliceAfter) > 0 {
+				for bi := range fn.Blocks {
+					bv := fn.Blocks[bi].Values
+					need := false
+					for _, vid := range bv {
+						if _, ok := spliceAfter[vid]; ok {
+							need = true
+							break
+						}
+					}
+					if !need {
+						continue
+					}
+					nbv := make([]mir.ValueID, 0, len(bv)+4)
+					for _, vid := range bv {
+						nbv = append(nbv, vid)
+						if sp, ok := spliceAfter[vid]; ok {
+							nbv = append(nbv, sp.szC, sp.clr)
+						}
+					}
+					fn.Blocks[bi].Values = nbv
+				}
+			}
+
+			// Emit __llgo2_dstack_pop(dsFrame) before TermReturn in every reachable return block.
+			dt := mir.ComputeDomTree(fn)
+			for bi := range fn.Blocks {
+				if bi != 0 && dt.IDom[bi] == mir.NoBlock {
+					continue
+				}
+				b := &fn.Blocks[bi]
+				if b.Term == mir.TermReturn {
+					popID := emitDetached(b.ID, mir.OpForeignCall, 0, 0, "__llgo2_dstack_pop", mir.FlagNonBlocking, 0, dsFrame, b.TermMem)
+					b.Values = append(b.Values, popID)
+					b.TermMem = popID
+				}
+			}
+		} else if len(unwindBlks) > 0 {
+			// No dstack slab in this function, but it has defer/unwind and may suspend
+			// with a child's dstack frame on top: capture entry dstack_top so coro.dispatch
+			// restores the exact EH unwind anchor before resuming any child!
+			ehAnchor := emitDetached(0, mir.OpForeignCall, rawPtrTid, 0, "__llgo2_dstack_get_top", mir.FlagNonBlocking, 0, 0)
+			dstackEHAnchor = ehAnchor
+			rewireMemUses(0, ehAnchor, ehAnchor)
+			newB0 := make([]mir.ValueID, 0, len(b0Vals)+1)
+			newB0 = append(newB0, b0Vals[:insertPos]...)
+			newB0 = append(newB0, ehAnchor)
+			newB0 = append(newB0, b0Vals[insertPos:]...)
+			fn.Blocks[0].Values = newB0
+		}
+	}
+
 	// Sink any promoted Block-0 OpHeapAlloc that is only used inside a cold/non-loop
 	// branch (e.g. error cleanup or guest-event path) down to its LCA dominator block
 	// so the hot fast path never allocates it!
@@ -1933,6 +2337,7 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 			}
 		}
 	}
+	return dstackEHAnchor
 }
 
 // computeLiveAllocsAcrossSuspends determines the exact set of OpAlloc slots whose
@@ -2179,6 +2584,7 @@ func buildNativeFrameLayout(
 	sites []mir.ValueID,
 	liveAcross []mir.ValueID,
 	hasDynDefer bool,
+	hasDStackEH bool,
 	ptrSize int64,
 ) *nativeFrameLayout {
 	fl := &nativeFrameLayout{
@@ -2187,6 +2593,7 @@ func buildNativeFrameLayout(
 		StateFieldIdx:  2,
 		FlagsFieldIdx:  3,
 		DynDeferField:  -1,
+		DStackEHField:  -1,
 		AllocField:     make(map[mir.ValueID]int32),
 		SpillField:     make(map[mir.ValueID]int32),
 		DeferAllocSet:  make(map[mir.ValueID]bool),
@@ -2244,6 +2651,12 @@ func buildNativeFrameLayout(
 			fl.DynDeferField = fidx
 		})
 	}
+	// Optional Per-G data side-stack EH unwind anchor (non-GC malloc pointer stored as uint64/ptr).
+	if hasDStackEH {
+		addField(".dstack_eh", rawPtrTid, func(fidx int32) {
+			fl.DStackEHField = fidx
+		})
+	}
 
 	// Build exact value-liveness for OpAllocs so local allocas whose stored value
 	// never crosses a suspend site (e.g. loop/block temporaries stored and loaded
@@ -2286,7 +2699,7 @@ func buildNativeFrameLayout(
 	var extraBases []mir.ValueID
 	for _, vid := range liveAcross {
 		cur := vid
-		for depth := 0; depth < 16 && int(cur) < len(fn.Values) && fn.Values[cur].Op == mir.OpFieldAddr; depth++ {
+		for depth := 0; depth < 16 && isRematConstAddr(fn, cur); depth++ {
 			fargs := fn.ValueArgs(cur)
 			if len(fargs) < 1 {
 				break
@@ -2317,7 +2730,7 @@ func buildNativeFrameLayout(
 		if v.Op == mir.OpAlloc || v.Op == mir.OpInitMem || ((v.Flags&mir.FlagIsMem) != 0 && v.Type == 0) {
 			continue
 		}
-		if v.Op == mir.OpFieldAddr {
+		if isRematConstAddr(fn, vid) {
 			continue
 		}
 		if v.Op == mir.OpConstInt || v.Op == mir.OpConstBool || v.Op == mir.OpConstFloat ||
@@ -2425,7 +2838,6 @@ func computeSpillInterference(fn *mir.Func, cands []mir.ValueID) [][2]uint64 {
 	m := len(cands)
 	interf := make([][2]uint64, m)
 	nBlks := len(fn.Blocks)
-	nVals := len(fn.Values)
 	if m < 2 || nBlks == 0 {
 		return interf
 	}
@@ -2435,7 +2847,7 @@ func computeSpillInterference(fn *mir.Func, cands []mir.ValueID) [][2]uint64 {
 	}
 	resolveBase := func(u mir.ValueID) mir.ValueID {
 		cur := u
-		for depth := 0; depth < 16 && int(cur) < nVals && fn.Values[cur].Op == mir.OpFieldAddr; depth++ {
+		for depth := 0; depth < 16 && isRematConstAddr(fn, cur); depth++ {
 			fargs := fn.ValueArgs(cur)
 			if len(fargs) < 1 {
 				break
@@ -2635,7 +3047,7 @@ func computeLiveSpillsAtSites(orig *mir.Func, fl *nativeFrameLayout, sites []mir
 	}
 	resolveBase := func(u mir.ValueID) mir.ValueID {
 		cur := u
-		for depth := 0; depth < 16 && int(cur) < nVals && orig.Values[cur].Op == mir.OpFieldAddr; depth++ {
+		for depth := 0; depth < 16 && isRematConstAddr(orig, cur); depth++ {
 			fargs := orig.ValueArgs(cur)
 			if len(fargs) < 1 {
 				break
@@ -2892,6 +3304,7 @@ func lowerSingleBodyNativeCoro(
 	hasEnv bool,
 	ptrSize int64,
 	optSize bool,
+	dstackEHAnchor mir.ValueID,
 	directCoroSet map[string]bool,
 	unitCoroSites map[string][]mir.ValueID,
 	calledExtCoros map[string]bool,
@@ -2906,7 +3319,7 @@ func lowerSingleBodyNativeCoro(
 	}
 
 	liveAcross := computeLiveAcrossSuspends(orig, sites)
-	fl := buildNativeFrameLayout(orig, pkg, sites, liveAcross, hasDynDefer, ptrSize)
+	fl := buildNativeFrameLayout(orig, pkg, sites, liveAcross, hasDynDefer, dstackEHAnchor != mir.NoValue, ptrSize)
 
 	// Build deterministic sorted lists of AllocField / SpillField entries so IR is reproducible.
 	type slotEntry struct {
@@ -3039,6 +3452,12 @@ func lowerSingleBodyNativeCoro(
 			la := bf.Emit(0, mir.OpAlloc, tid, ov.AuxInt, ov.AuxSym, ov.Flags, ov.Line, entryMem)
 			localAlloc[vid] = la
 			entryMem = la
+		}
+
+		var localDStackEH mir.ValueID = mir.NoValue
+		if fl.DStackEHField >= 0 {
+			localDStackEH = bf.Emit(0, mir.OpAlloc, rawPtrTid, 0, ".dstack_eh", 0, orig.Line, entryMem)
+			entryMem = localDStackEH
 		}
 
 		unwindBlks := computeUnwindBlocks(orig)
@@ -3187,6 +3606,24 @@ func lowerSingleBodyNativeCoro(
 						return fa, curMem
 					}
 				}
+			case mir.OpUnsafeAdd:
+				uargs := orig.ValueArgs(origVid)
+				if len(uargs) >= 2 && int(uargs[1]) < len(orig.Values) && orig.Values[uargs[1]].Op == mir.OpConstInt {
+					if omitResume && valMap[origVid] != mir.NoValue {
+						return valMap[origVid], curMem
+					}
+					if valSeg[origVid] == segID && valMap[origVid] != mir.NoValue {
+						return valMap[origVid], curMem
+					}
+					baseV, cm := resolveVal(curBlk, curMem, uargs[0])
+					curMem = cm
+					if baseV != mir.NoValue {
+						offOv := &orig.Values[uargs[1]]
+						offC := bf.Emit(curBlk, mir.OpConstInt, offOv.Type, offOv.AuxInt, offOv.AuxSym, offOv.Flags, offOv.Line)
+						ua := bf.Emit(curBlk, mir.OpUnsafeAdd, ov.Type, ov.AuxInt, ov.AuxSym, ov.Flags, ov.Line, baseV, offC)
+						return ua, curMem
+					}
+				}
 			}
 			// In full-resume bodies, values crossing a suspend site must reload from
 			// localSpill because afterBlk (and coro.defer.unwind on SJLJ resume) can
@@ -3252,6 +3689,10 @@ func lowerSingleBodyNativeCoro(
 				mem = saved
 				mem = emitStoreFrameField(blk, mem, fPtr, fl.DynDeferField, saved, line)
 			}
+			if fl.DStackEHField >= 0 && localDStackEH != mir.NoValue {
+				lv := bf.Emit(blk, mir.OpLoad, rawPtrTid, 0, "", 0, line, localDStackEH, mem)
+				mem = emitStoreFrameField(blk, mem, fPtr, fl.DStackEHField, lv, line)
+			}
 			return mem
 		}
 
@@ -3281,6 +3722,14 @@ func lowerSingleBodyNativeCoro(
 				defPtr := bf.Emit(blk, mir.OpDeferRun, rawPtrTid, 4, "", 0, line, mem)
 				mem = defPtr
 				mem = bf.Emit(blk, mir.OpForeignCall, 0, 0, "__llgo2_eh_dyn_defer_restore", mir.FlagNonBlocking, line, defPtr, saved, mem)
+			}
+			if fl.DStackEHField >= 0 {
+				fptr := bf.Emit(blk, mir.OpFieldAddr, fl.StructTypeID, int64(fl.DStackEHField), "", 0, line, fPtr)
+				savedAnchor := bf.Emit(blk, mir.OpLoad, rawPtrTid, 0, "", 0, line, fptr, mem)
+				if localDStackEH != mir.NoValue {
+					mem = bf.Emit(blk, mir.OpStore, 0, 0, "", 0, line, localDStackEH, savedAnchor, mem)
+				}
+				mem = bf.Emit(blk, mir.OpForeignCall, 0, 0, "__llgo2_dstack_eh_anchor", mir.FlagNonBlocking, line, savedAnchor, mem)
 			}
 			return mem
 		}
@@ -3630,6 +4079,9 @@ func lowerSingleBodyNativeCoro(
 				if ls, hasSpill := localSpill[vid]; hasSpill {
 					curMem = bf.Emit(curBlk, mir.OpStore, 0, 0, "", 0, ov.Line, ls, nvid, curMem)
 				}
+				if dstackEHAnchor != mir.NoValue && vid == dstackEHAnchor && localDStackEH != mir.NoValue {
+					curMem = bf.Emit(curBlk, mir.OpStore, 0, 0, "", 0, ov.Line, localDStackEH, nvid, curMem)
+				}
 			}
 			flushPhiSpills()
 
@@ -3704,7 +4156,7 @@ func lowerSingleBodyNativeCoro(
 
 			svMem = emitStoreFrameField(targetSaveBlk, svMem, fPtr, fl.ChildFieldIdx, suspPtrPhi, 0)
 			svMem = emitStoreFrameField(targetSaveBlk, svMem, fPtr, fl.StateFieldIdx, stateIdxPhi, 0)
-			if localFrame != mir.NoValue && fl.Size > 24 && fl.DynDeferField < 0 {
+			if localFrame != mir.NoValue && fl.Size > 24 && fl.DynDeferField < 0 && fl.DStackEHField < 0 {
 				// Single combined save_frame call: memcpy payload + bulk WB + set tls.susp_frame!
 				nbytesC := bf.Emit(targetSaveBlk, mir.OpConstInt, int64Tid, fl.Size-24, "", 0, 0)
 				ptrDataC := bf.Emit(targetSaveBlk, mir.OpConstInt, int64Tid, fl.PtrData, "", 0, 0)
@@ -3860,6 +4312,27 @@ func lowerSingleBodyNativeCoro(
 						} else {
 							segID++
 							matched, _ = resolveVal(newPred, entryMem, origArg)
+						}
+					case mir.OpUnsafeAdd:
+						if isRematConstAddr(orig, origArg) {
+							if omitResume && valMap[origArg] != mir.NoValue {
+								matched = valMap[origArg]
+							} else {
+								segID++
+								matched, _ = resolveVal(newPred, entryMem, origArg)
+							}
+						} else if !omitResume {
+							if ls, hasSpill := localSpill[origArg]; hasSpill {
+								ff := fl.Fields[fl.SpillField[origArg]]
+								matched = bf.Emit(newPred, mir.OpLoad, ff.Type, 0, "", 0, ov.Line, ls, entryMem)
+							} else if valMap[origArg] != mir.NoValue {
+								matched = valMap[origArg]
+							}
+						} else if valMap[origArg] != mir.NoValue {
+							matched = valMap[origArg]
+						} else if ls, hasSpill := localSpill[origArg]; hasSpill {
+							ff := fl.Fields[fl.SpillField[origArg]]
+							matched = bf.Emit(newPred, mir.OpLoad, ff.Type, 0, "", 0, ov.Line, ls, entryMem)
 						}
 					default:
 						if !omitResume {
