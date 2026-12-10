@@ -168,7 +168,8 @@ func computeFuncFlags(wfName string, decl *backend.FuncDecl, declSyms map[string
 	case strings.HasSuffix(baseName, "$spawn"):
 		baseName = baseName[:len(baseName)-6]
 	}
-	if strings.HasSuffix(baseName, "$iface") || strings.HasSuffix(baseName, "$tfn") ||
+	if strings.HasSuffix(baseName, "$iface") || strings.HasSuffix(baseName, "$thunk") ||
+		strings.HasSuffix(baseName, "$tfn") ||
 		strings.HasSuffix(baseName, "$cl") || strings.HasSuffix(baseName, "$gspawn") ||
 		strings.HasSuffix(baseName, "$gentry") || strings.Contains(baseName, "$bound") ||
 		strings.Contains(baseName, "[") {

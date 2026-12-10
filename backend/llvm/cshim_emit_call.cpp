@@ -1138,6 +1138,10 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
         llvals[vid] = builder.CreateICmpNE(ld, llvm::ConstantInt::get(i32Ty, 0));
         return true;
     }
+    // Elide empty no-op cgo pointer check hooks (driver/overlays/runtime/cgo.go).
+    if (wv.aux_sym == "runtime.cgoCheckPointer" || wv.aux_sym == "runtime.cgoCheckResult") {
+        return true;
+    }
 
     // Lower cross-package `//go:linkname ... llvm.*` calls via dynamic LLVM 22 intrinsic resolver.
     uint16_t n_call_args_pre = wv.arg_len > 0 ? wv.arg_len - 1 : 0;

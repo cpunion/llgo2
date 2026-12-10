@@ -51,6 +51,7 @@ func isLinkOnceODRSym(name string) bool {
 		base = base[:len(base)-6]
 	}
 	return strings.HasSuffix(base, "$iface") ||
+		strings.HasSuffix(base, "$thunk") ||
 		strings.HasSuffix(base, "$tfn") ||
 		strings.HasSuffix(base, "$cl") ||
 		strings.HasSuffix(base, "$gspawn") ||
@@ -218,6 +219,60 @@ func ShardUnit(unit *Unit) []*Unit {
 			rest = append(rest, g)
 		}
 	}
+	// Extract receiver type prefix (`pkg.(*Type)` or `pkg.Type`) and direct same-package
+	// call affinity between groups so tightly-coupled methods (including $coro methods)
+	// land in the same CGU shard and inline at -O2/-O3 without ThinLTO.
+	recvKeyOf := func(base string) string {
+		if lp := strings.Index(base, ".("); lp >= 0 {
+			if rp := strings.IndexByte(base[lp+2:], ')'); rp > 0 {
+				return base[:lp+2+rp+1]
+			}
+		}
+		return ""
+	}
+	symToGroup := make(map[string]*funcGroup, len(localFuncs))
+	for _, g := range groups {
+		for _, fn := range g.funcs {
+			symToGroup[fn.Name] = g
+		}
+	}
+	callAdj := make(map[*funcGroup]map[*funcGroup]int, len(groups))
+	addEdge := func(a, b *funcGroup) {
+		if a == nil || b == nil || a == b {
+			return
+		}
+		m := callAdj[a]
+		if m == nil {
+			m = make(map[*funcGroup]int, 4)
+			callAdj[a] = m
+		}
+		m[b]++
+		mb := callAdj[b]
+		if mb == nil {
+			mb = make(map[*funcGroup]int, 4)
+			callAdj[b] = mb
+		}
+		mb[a]++
+	}
+	for _, g := range groups {
+		for _, fn := range g.funcs {
+			for i := range fn.Values {
+				v := &fn.Values[i]
+				if v.Op == mir.OpCall && v.AuxSym != "" {
+					if tgt := symToGroup[v.AuxSym]; tgt != nil {
+						addEdge(g, tgt)
+					}
+				}
+			}
+		}
+	}
+	groupBucket := make(map[*funcGroup]int, len(groups))
+	recvBucket := make(map[string]int, 32)
+	for _, g := range groups {
+		if g.base == initSym {
+			groupBucket[g] = 0
+		}
+	}
 	sort.SliceStable(rest, func(i, j int) bool {
 		if rest[i].values != rest[j].values {
 			return rest[i].values > rest[j].values
@@ -225,14 +280,48 @@ func ShardUnit(unit *Unit) []*Unit {
 		return rest[i].base < rest[j].base
 	})
 	for _, g := range rest {
-		best := 0
+		minVal := bucketVals[0]
+		minIdx := 0
 		for b := 1; b < numShards; b++ {
-			if bucketVals[b] < bucketVals[best] {
+			if bucketVals[b] < minVal {
+				minVal = bucketVals[b]
+				minIdx = b
+			}
+		}
+		// Allow modest balance slack (~33% + 800 values) to keep strongly connected
+		// same-package callers/callees and same-receiver methods together in one shard.
+		capVal := minVal + minVal/3 + 800
+		rk := recvKeyOf(g.base)
+		best := minIdx
+		bestScore := -1
+		for b := 0; b < numShards; b++ {
+			if bucketVals[b] > capVal {
+				continue
+			}
+			score := 0
+			for nb, w := range callAdj[g] {
+				if nbB, placed := groupBucket[nb]; placed && nbB == b {
+					score += w * 4
+				}
+			}
+			if rk != "" {
+				if rb, ok := recvBucket[rk]; ok && rb == b {
+					score += 3
+				}
+			}
+			if score > bestScore || (score == bestScore && bucketVals[b] < bucketVals[best]) {
+				bestScore = score
 				best = b
 			}
 		}
 		buckets[best] = append(buckets[best], g.funcs...)
 		bucketVals[best] += g.values
+		groupBucket[g] = best
+		if rk != "" {
+			if _, exists := recvBucket[rk]; !exists {
+				recvBucket[rk] = best
+			}
+		}
 	}
 
 	// Prebuild external-only global declarations for shards 1..K-1.
@@ -412,7 +501,7 @@ func ShardUnit(unit *Unit) []*Unit {
 // AvailableExternallyLinkage so -O1/-O2/-O3 preserve intra-package inlining
 // (e.g. Store.heapSlot, heapLayout.payloadSize) without requiring ThinLTO.
 func isShardInlineableLocal(fn *mir.Func, decl *FuncDecl) bool {
-	if fn == nil || fn.NoInline || fn.IsCoro || len(fn.Values) == 0 || len(fn.Values) > 240 {
+	if fn == nil || fn.NoInline || fn.IsCoro || len(fn.Values) == 0 || len(fn.Values) > 360 {
 		return false
 	}
 	if strings.HasSuffix(fn.Name, "$coro") || strings.HasSuffix(fn.Name, "$rescoro") ||

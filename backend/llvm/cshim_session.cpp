@@ -505,36 +505,98 @@ void run_post_inline_heap_to_stack(llvm::Module& mod) {
                 }
                 return true;
             }
-            if (CName == "__llgo2_slice_make_data_typed" && CB->arg_size() >= 4) {
-                auto* eszCI = llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(1));
-                auto* lenCI = llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(2));
-                auto* capCI = llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(3));
-                if (!eszCI || !lenCI || !capCI) return false;
-                int64_t eszS = eszCI->getSExtValue();
-                int64_t lenV = lenCI->getSExtValue();
-                int64_t capV = capCI->getSExtValue();
-                if (eszS <= 0 || lenV < 0 || capV <= 0 || lenV > capV) return false;
-                uint64_t esz = static_cast<uint64_t>(eszS);
-                uint64_t ucap = static_cast<uint64_t>(capV);
-                if (esz > 1024 || ucap > 1024 || esz * ucap > 1024) return false;
+            auto parseHexU64 = [](llvm::StringRef s, uint64_t& out) -> bool {
+                if (s.empty() || s.size() > 16) return false;
+                uint64_t v = 0;
+                for (char c : s) {
+                    uint64_t d = 0;
+                    if (c >= '0' && c <= '9') d = static_cast<uint64_t>(c - '0');
+                    else if (c >= 'a' && c <= 'f') d = static_cast<uint64_t>(10 + (c - 'a'));
+                    else if (c >= 'A' && c <= 'F') d = static_cast<uint64_t>(10 + (c - 'A'));
+                    else return false;
+                    v = (v << 4) | d;
+                }
+                out = v;
+                return true;
+            };
+            auto parseDecU64 = [](llvm::StringRef s, uint64_t& out) -> bool {
+                if (s.empty() || s.size() > 12) return false;
+                uint64_t v = 0;
+                for (char c : s) {
+                    if (c < '0' || c > '9') return false;
+                    v = v * 10 + static_cast<uint64_t>(c - '0');
+                }
+                out = v;
+                return true;
+            };
+            auto extractTypedElemLayout = [&](llvm::Value* descVal, uint64_t expectedEsz,
+                                              uint64_t& eszOut, uint64_t& elemPdOut,
+                                              llvm::SmallVectorImpl<uint8_t>& gcBytesOut) -> bool {
+                auto* descGV = llvm::dyn_cast<llvm::GlobalVariable>(descVal->stripPointerCasts());
+                if (!descGV) return false;
+                gcBytesOut.clear();
+                if (descGV->hasDefinitiveInitializer()) {
+                    auto* descCS = llvm::dyn_cast<llvm::ConstantStruct>(descGV->getInitializer());
+                    if (!descCS || descCS->getNumOperands() < 9) return false;
+                    auto* etSzCI = llvm::dyn_cast<llvm::ConstantInt>(descCS->getOperand(0));
+                    auto* etPdCI = llvm::dyn_cast<llvm::ConstantInt>(descCS->getOperand(1));
+                    if (!etSzCI || !etPdCI) return false;
+                    uint64_t esz = etSzCI->getZExtValue();
+                    uint64_t elemPd = etPdCI->getZExtValue();
+                    if (expectedEsz != 0 && esz != expectedEsz) return false;
+                    if (esz == 0 || esz > 1024 || elemPd > esz) return false;
+                    eszOut = esz;
+                    elemPdOut = elemPd;
+                    if (elemPd == 0) return true;
+                    auto* gcGV = llvm::dyn_cast<llvm::GlobalVariable>(descCS->getOperand(8)->stripPointerCasts());
+                    if (!gcGV) return false;
+                    if (gcGV->hasDefinitiveInitializer()) {
+                        auto* gcCDA = llvm::dyn_cast<llvm::ConstantDataArray>(gcGV->getInitializer());
+                        if (!gcCDA || !gcCDA->getElementType()->isIntegerTy(8)) return false;
+                        llvm::StringRef raw = gcCDA->getRawDataValues();
+                        gcBytesOut.assign(raw.begin(), raw.end());
+                        return true;
+                    }
+                    // ThinLTO may demote non-prevailing linkonce_odr `@__llgo2_gcdata.<hex>` to an external decl.
+                    llvm::StringRef gnm = gcGV->getName();
+                    if (gnm.starts_with("__llgo2_gcdata.")) {
+                        uint64_t bm = 0;
+                        if (parseHexU64(gnm.drop_front(15), bm)) {
+                            gcBytesOut.resize(8);
+                            for (int k = 0; k < 8; k++) gcBytesOut[k] = static_cast<uint8_t>((bm >> (k * 8)) & 0xFFu);
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                // ThinLTO may demote non-prevailing linkonce_odr `@__llgo2_gcelem.<sz>.<pd>.<hex>`
+                // to an external decl; its name deterministically encodes size, ptrdata, and 64-bit bitmap.
+                llvm::StringRef nm = descGV->getName();
+                if (!nm.starts_with("__llgo2_gcelem.")) return false;
+                llvm::StringRef rest = nm.drop_front(15);
+                size_t d1 = rest.find('.');
+                if (d1 == llvm::StringRef::npos) return false;
+                llvm::StringRef sSz = rest.slice(0, d1);
+                rest = rest.drop_front(d1 + 1);
+                size_t d2 = rest.find('.');
+                if (d2 == llvm::StringRef::npos) return false;
+                llvm::StringRef sPd = rest.slice(0, d2);
+                llvm::StringRef sHex = rest.drop_front(d2 + 1);
+                uint64_t esz = 0, elemPd = 0, bm = 0;
+                if (!parseDecU64(sSz, esz) || !parseDecU64(sPd, elemPd) || !parseHexU64(sHex, bm)) return false;
+                if (expectedEsz != 0 && esz != expectedEsz) return false;
+                if (esz == 0 || esz > 1024 || elemPd > esz || elemPd > 512) return false;
+                eszOut = esz;
+                elemPdOut = elemPd;
+                gcBytesOut.resize(8);
+                for (int k = 0; k < 8; k++) gcBytesOut[k] = static_cast<uint8_t>((bm >> (k * 8)) & 0xFFu);
+                return true;
+            };
+            auto fillRepeatedTypedPtrs = [&](uint64_t esz, uint64_t elemPd, uint64_t ucap,
+                                             const llvm::SmallVectorImpl<uint8_t>& gcBytes) -> bool {
                 uint64_t sz = esz * ucap;
-                // Read exact per-element gcdata bitmap from the constant elemDesc global.
-                auto* descGV = llvm::dyn_cast<llvm::GlobalVariable>(CB->getArgOperand(0)->stripPointerCasts());
-                if (!descGV || !descGV->hasDefinitiveInitializer()) return false;
-                auto* descCS = llvm::dyn_cast<llvm::ConstantStruct>(descGV->getInitializer());
-                if (!descCS || descCS->getNumOperands() < 9) return false;
-                auto* etSzCI = llvm::dyn_cast<llvm::ConstantInt>(descCS->getOperand(0));
-                auto* etPdCI = llvm::dyn_cast<llvm::ConstantInt>(descCS->getOperand(1));
-                if (!etSzCI || !etPdCI || etSzCI->getZExtValue() != esz) return false;
-                uint64_t elemPd = etPdCI->getZExtValue();
-                if (elemPd > esz) return false;
                 outSz = sz;
                 if (elemPd == 0) return true;
-                auto* gcGV = llvm::dyn_cast<llvm::GlobalVariable>(descCS->getOperand(8)->stripPointerCasts());
-                if (!gcGV || !gcGV->hasDefinitiveInitializer()) return false;
-                auto* gcCDA = llvm::dyn_cast<llvm::ConstantDataArray>(gcGV->getInitializer());
-                if (!gcCDA || !gcCDA->getElementType()->isIntegerTy(8)) return false;
-                llvm::StringRef gcBytes = gcCDA->getRawDataValues();
                 size_t nwords = static_cast<size_t>(sz / 8);
                 outWordIsPtr.assign(nwords, false);
                 bool anyPtr = false;
@@ -546,7 +608,7 @@ void run_post_inline_heap_to_stack(llvm::Module& mod) {
                         size_t bIdx = static_cast<size_t>(elemWord >> 3);
                         unsigned bit = static_cast<unsigned>(elemWord & 7u);
                         if (bIdx >= gcBytes.size()) return false;
-                        if ((static_cast<uint8_t>(gcBytes[bIdx]) >> bit) & 1u) {
+                        if ((gcBytes[bIdx] >> bit) & 1u) {
                             size_t wIdx = static_cast<size_t>(byteOff >> 3);
                             if (wIdx >= nwords) return false;
                             outWordIsPtr[wIdx] = true;
@@ -560,6 +622,36 @@ void run_post_inline_heap_to_stack(llvm::Module& mod) {
                     outWordIsPtr.clear();
                 }
                 return true;
+            };
+            if (CName == "__llgo2_slice_make_data_typed" && CB->arg_size() >= 4) {
+                auto* eszCI = llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(1));
+                auto* lenCI = llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(2));
+                auto* capCI = llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(3));
+                if (!eszCI || !lenCI || !capCI) return false;
+                int64_t eszS = eszCI->getSExtValue();
+                int64_t lenV = lenCI->getSExtValue();
+                int64_t capV = capCI->getSExtValue();
+                if (eszS <= 0 || lenV < 0 || capV <= 0 || lenV > capV) return false;
+                uint64_t esz = static_cast<uint64_t>(eszS);
+                uint64_t ucap = static_cast<uint64_t>(capV);
+                if (esz > 1024 || ucap > 1024 || esz * ucap > 1024) return false;
+                uint64_t parsedEsz = 0, elemPd = 0;
+                llvm::SmallVector<uint8_t, 16> gcBytes;
+                if (!extractTypedElemLayout(CB->getArgOperand(0), esz, parsedEsz, elemPd, gcBytes)) return false;
+                return fillRepeatedTypedPtrs(parsedEsz, elemPd, ucap, gcBytes);
+            }
+            if (CName == "__llgo2_alloc_gc_typed" && CB->arg_size() >= 2) {
+                // ThinLTO inlines __llgo2_slice_make_data_typed into __llgo2_alloc_gc_typed(elem_rt, count).
+                auto* cntCI = llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(1));
+                if (!cntCI) return false;
+                int64_t cntS = cntCI->getSExtValue();
+                if (cntS <= 0 || cntS > 1024) return false;
+                uint64_t ucap = static_cast<uint64_t>(cntS);
+                uint64_t esz = 0, elemPd = 0;
+                llvm::SmallVector<uint8_t, 16> gcBytes;
+                if (!extractTypedElemLayout(CB->getArgOperand(0), 0, esz, elemPd, gcBytes)) return false;
+                if (esz * ucap > 1024) return false;
+                return fillRepeatedTypedPtrs(esz, elemPd, ucap, gcBytes);
             }
             return false;
         };
@@ -1760,8 +1852,101 @@ int optimize_and_emit(llgo2_session* sess,
             if (opts->opt_level >= 1) {
                 run_fold_const_int_switches(mod);
             }
+            if (opts->opt_level >= 2 && opts->opt_level <= 3 && !opts->emit_bitcode &&
+                opts->wpd_blob != nullptr && opts->wpd_blob[0] != '\0' &&
+                !wantASan && !wantTSan) {
+                std::unordered_map<std::string, std::vector<std::string>> wpdMap;
+                llvm::StringRef blob(opts->wpd_blob);
+                while (!blob.empty()) {
+                    size_t nl = blob.find('\n');
+                    llvm::StringRef line = (nl == llvm::StringRef::npos) ? blob : blob.slice(0, nl);
+                    blob = (nl == llvm::StringRef::npos) ? llvm::StringRef() : blob.drop_front(nl + 1);
+                    size_t tab = line.find('\t');
+                    if (tab == llvm::StringRef::npos || tab == 0) continue;
+                    llvm::StringRef key = line.slice(0, tab);
+                    llvm::StringRef raw = line.drop_front(tab + 1);
+                    std::vector<std::string> tgts;
+                    while (!raw.empty()) {
+                        size_t sep = raw.find('\x1f');
+                        llvm::StringRef sym = (sep == llvm::StringRef::npos) ? raw : raw.slice(0, sep);
+                        if (!sym.empty()) tgts.push_back(sym.str());
+                        raw = (sep == llvm::StringRef::npos) ? llvm::StringRef() : raw.drop_front(sep + 1);
+                    }
+                    if (!tgts.empty() && tgts.size() <= 2) {
+                        wpdMap.emplace(key.str(), std::move(tgts));
+                    }
+                }
+                if (!wpdMap.empty()) {
+                    run_guarded_wpd(mod, wpdMap, /*allowExternalLinkOnce=*/false);
+                }
+            }
             if (opts->opt_level >= 2 && opts->opt_level <= 3 && !hasPGOUse) {
                 run_cold_branch_hinting(mod);
+                // Encourage LLVM to inline tiny non-recursive allocation-returning helpers
+                // (e.g. canonical.cases([]model.Field{{}, {Type: t.Element}})) into large
+                // callers so run_post_inline_heap_to_stack can eliminate their heap alloc!
+                for (llvm::Function& F : mod) {
+                    if (F.isDeclaration() || F.empty() || F.hasOptNone() ||
+                        F.hasFnAttribute(llvm::Attribute::NoInline) ||
+                        F.hasFnAttribute(llvm::Attribute::AlwaysInline) ||
+                        F.hasFnAttribute("llgo2-coro") ||
+                        F.hasFnAttribute("llgo2-coro-resume") ||
+                        F.hasFnAttribute("llgo2-coro-cold") ||
+                        F.getReturnType()->isVoidTy()) {
+                        continue;
+                    }
+                    llvm::StringRef FName = F.getName();
+                    if (FName.starts_with("__llgo2_") || FName.starts_with("runtime.")) {
+                        continue;
+                    }
+                    unsigned nInsn = 0;
+                    unsigned nNonAllocCalls = 0;
+                    bool hasSmallAlloc = false;
+                    bool selfRec = false;
+                    if (F.size() > 16) continue;
+                    for (const llvm::BasicBlock& BB : F) {
+                        for (const llvm::Instruction& I : BB) {
+                            if (llvm::isa<llvm::DbgInfoIntrinsic>(&I)) continue;
+                            if (++nInsn > 160) break;
+                            if (const auto* CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+                                const llvm::Function* CF = CB->getCalledFunction();
+                                if (CF == &F) {
+                                    selfRec = true;
+                                    break;
+                                }
+                                if (llvm::isa<llvm::IntrinsicInst>(CB)) continue;
+                                bool isIgnorableCall = false;
+                                if (CF) {
+                                    llvm::StringRef CN = CF->getName();
+                                    if (CN == "__llgo2_alloc_gc" || CN == "__llgo2_alloc" ||
+                                        CN == "__llgo2_slice_make_data" ||
+                                        CN == "__llgo2_slice_make_data_typed" ||
+                                        CN == "__llgo2_alloc_gc_typed") {
+                                        hasSmallAlloc = true;
+                                        isIgnorableCall = true;
+                                    } else if (CN.starts_with("__llgo2_panic_") ||
+                                               CN.starts_with("__llgo2_gc_wb_") ||
+                                               CN.starts_with("__llgo2_gc_push") ||
+                                               CN.starts_with("__llgo2_gc_pop") ||
+                                               CN == "__llgo2_tls_ptr") {
+                                        isIgnorableCall = true;
+                                    }
+                                }
+                                if (!isIgnorableCall) {
+                                    nNonAllocCalls++;
+                                }
+                            }
+                        }
+                        if (nInsn > 160 || selfRec) break;
+                    }
+                    if (hasSmallAlloc && !selfRec && nNonAllocCalls == 0 && nInsn <= 160) {
+                        if (nInsn <= 130 && F.size() <= 14) {
+                            F.addFnAttr(llvm::Attribute::AlwaysInline);
+                        } else {
+                            F.addFnAttr(llvm::Attribute::InlineHint);
+                        }
+                    }
+                }
             }
             if (opts->emit_bitcode && !opts->emit_object) {
                 auto MPM = PB.buildThinLTOPreLinkDefaultPipeline(level);

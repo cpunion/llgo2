@@ -1,6 +1,10 @@
 package pass
 
-import "github.com/xgo-dev/llgo2/mir"
+import (
+	"strings"
+
+	"github.com/xgo-dev/llgo2/mir"
+)
 
 // DefaultStripMineChunk is the inner-loop chunk stride used by ADR-06 Loop
 // Strip-Mining: inner chunks execute branch-free so LLVM auto-vectorizes at
@@ -267,7 +271,12 @@ func coarsenNonBlockingLoops(fn *mir.Func, isPureLeaf func(string) bool, stats *
 						hasHeaderBlockingOrAtomic = true
 					}
 				case mir.OpCall:
-					if isPureLeaf == nil || v.AuxSym == "" || v.AuxSym == fn.Name || !isPureLeaf(v.AuxSym) {
+					if strings.HasPrefix(v.AuxSym, "sync/atomic.") {
+						hasAtomicIntrinsic = true
+						if isHeaderOrCond {
+							hasHeaderBlockingOrAtomic = true
+						}
+					} else if isPureLeaf == nil || v.AuxSym == "" || v.AuxSym == fn.Name || !isPureLeaf(v.AuxSym) {
 						hasCall = true
 					}
 				case mir.OpIfaceInvoke, mir.OpCallClosure, mir.OpGoSpawn:
@@ -328,9 +337,14 @@ func blockValuesSafeForStripMine(fn *mir.Func, blk *mir.Block, isHeader bool, ow
 		v := &fn.Values[vid]
 		switch v.Op {
 		case mir.OpCall:
-			if isPureLeaf == nil || v.AuxSym == "" || v.AuxSym == fn.Name || !isPureLeaf(v.AuxSym) {
+			if strings.HasPrefix(v.AuxSym, "sync/atomic.") ||
+				isPureLeaf == nil || v.AuxSym == "" || v.AuxSym == fn.Name || !isPureLeaf(v.AuxSym) {
 				return false
 			}
+		case mir.OpWriteBarrier:
+			// Loops mutating heap pointers under concurrent GC must retain GC safepoint
+			// polls so STW pause latency stays bounded even on large pointer-swap loops.
+			return false
 		case mir.OpForeignCall, mir.OpIfaceInvoke, mir.OpCallClosure,
 			mir.OpGoSpawn, mir.OpCoroSuspend,
 			mir.OpChanSend, mir.OpChanRecv, mir.OpChanTrySend, mir.OpChanTryRecv, mir.OpChanSelect:

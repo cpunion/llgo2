@@ -1217,6 +1217,15 @@ func solveWholeProgramNoNormalSafepoint(cands []escCandidate, out map[string]boo
 			strings.HasPrefix(sym, "__llgo2_println_") {
 			return true
 		}
+		if strings.HasPrefix(sym, "sync/atomic.") {
+			rest := sym[len("sync/atomic."):]
+			if strings.HasPrefix(rest, "Load") || strings.HasPrefix(rest, "Store") ||
+				strings.HasPrefix(rest, "Add") || strings.HasPrefix(rest, "Swap") ||
+				strings.HasPrefix(rest, "CompareAndSwap") || strings.HasPrefix(rest, "And") ||
+				strings.HasPrefix(rest, "Or") {
+				return true
+			}
+		}
 		switch sym {
 		case "math.Float32bits", "math.Float32frombits",
 			"math.Float64bits", "math.Float64frombits",
@@ -1232,6 +1241,7 @@ func solveWholeProgramNoNormalSafepoint(cands []escCandidate, out map[string]boo
 			"runtime.memhash32", "runtime.memhash64", "runtime.strhash",
 			"runtime.fastrand", "runtime.fastrandn", "runtime.fastrand64",
 			"runtime.nanotime", "runtime.walltime", "runtime.KeepAlive",
+			"runtime.cgoCheckPointer", "runtime.cgoCheckResult",
 			"__llgo2_str_eq", "__llgo2_str_cmp", "__llgo2_rtype_eq",
 			"__llgo2_memclr", "__llgo2_memmove", "__llgo2_memequal",
 			"__llgo2_copy", "__llgo2_slice_clear", "__llgo2_utf8_next",
@@ -1338,7 +1348,9 @@ func solveWholeProgramNoNormalSafepoint(cands []escCandidate, out map[string]boo
 					return
 				}
 			case hir.ExprAddr:
-				if len(e.Args) > 0 && (e.Args[0].Kind == hir.ExprLocal || e.Args[0].Kind == hir.ExprComposite) {
+				// Taking &T{...} heap-allocates; taking &local of a non-escaping local
+				// (all locals were verified !Escapes above) is a pure stack OpAlloc.
+				if len(e.Args) > 0 && e.Args[0].Kind == hir.ExprComposite {
 					nd.maySP = true
 					return
 				}
@@ -1672,12 +1684,44 @@ func computeHIRNoEscapeMask(
 		var csym string
 		switch e.Kind {
 		case hir.ExprCall, hir.ExprForeignCall:
+			if e.Kind == hir.ExprForeignCall && e.ExtSym != 0 {
+				extSym := pkg.Str(e.ExtSym)
+				// Direct cgo C calls (`_llgo2__cgo_<hash>_Cfunc_*` / `_C2func_*`): per Go's
+				// cgo pointer-passing rules, C code may not retain Go pointers past return.
+				// When the return type carries no pointers, all arguments are non-escaping.
+				if strings.HasPrefix(extSym, "_llgo2__cgo_") &&
+					(strings.Contains(extSym, "_Cfunc_") || strings.Contains(extSym, "_C2func_")) {
+					retHasPtr := e.Type != 0 && int(e.Type) < len(pkg.Types) &&
+						pkg.Types[e.Type].Kind != hir.TypeVoid && exprHasPointers(e.Type)
+					if !retHasPtr {
+						return ^uint64(0), ^uint64(0), ^uint64(0), 0, 0, [4]uint64{}
+					}
+				}
+				csym = extSym
+				break
+			}
 			if int(e.FuncRef) < len(pkg.Funcs) {
 				cfs := &pkg.Funcs[e.FuncRef]
 				if (cfs.Flags & hir.FlagNoEscape) != 0 {
 					return ^uint64(0), ^uint64(0), ^uint64(0), 0, 0, [4]uint64{}
 				}
 				csym = pkg.Str(cfs.Sym)
+				// Per Go's cgo pointer-passing rules, C code may not retain Go pointers
+				// after a C function call returns. When a direct cgo `_Cfunc_*` call returns
+				// no pointer (void or scalar), its pointer arguments cannot escape past the call.
+				if cfs.LinkNamespace == directive.LinkC && (cfs.Flags&hir.FlagHasBody) == 0 &&
+					(strings.Contains(csym, "._Cfunc_") || (strings.HasPrefix(csym, "_llgo2__cgo_") && strings.Contains(csym, "_Cfunc_"))) {
+					retHasPtr := false
+					for _, rt := range cfs.ResultTypes {
+						if rt != 0 && int(rt) < len(pkg.Types) && pkg.Types[rt].Kind != hir.TypeVoid && exprHasPointers(rt) {
+							retHasPtr = true
+							break
+						}
+					}
+					if !retHasPtr {
+						return ^uint64(0), ^uint64(0), ^uint64(0), 0, 0, [4]uint64{}
+					}
+				}
 			}
 		case hir.ExprExtCall:
 			csym = pkg.Str(e.ExtSym)
@@ -2260,8 +2304,9 @@ func computeHIRNoEscapeMask(
 			if len(e.Args) == 1 && int(e.Type) < len(pkg.Types) && int(e.Args[0].Type) < len(pkg.Types) {
 				dstK := pkg.Types[e.Type].Kind
 				srcK := pkg.Types[e.Args[0].Type].Kind
-				if dstK == hir.TypeUnsafePtr || srcK == hir.TypeUnsafePtr ||
-					(dstK == hir.TypeUintptr && (srcK == hir.TypePointer || srcK == hir.TypeUnsafePtr)) {
+				// Pointer <-> unsafe.Pointer preserves tracked pointer identity via exprMasks;
+				// only converting a pointer to uintptr loses tracking and must escape.
+				if dstK == hir.TypeUintptr && (srcK == hir.TypePointer || srcK == hir.TypeUnsafePtr) {
 					markExprEscaped(&e.Args[0])
 					return
 				}
@@ -2352,9 +2397,18 @@ func computeHIRNoEscapeMask(
 				markExprEscaped(&e.Args[i])
 			}
 			return
-		case hir.ExprMakeIface, hir.ExprIfaceCall, hir.ExprPanic:
+		case hir.ExprIfaceCall, hir.ExprPanic:
 			for i := range e.Args {
 				markExprEscaped(&e.Args[i])
+			}
+			return
+		case hir.ExprMakeIface:
+			// Interface boxing propagates its wrapped value's param mask via exprMasks
+			// and escapes if the resulting interface value reaches an escaping sink
+			// (markExprEscaped); passing an interface box only to a NoEscape callee
+			// (e.g. runtime.cgoCheckPointer) does not escape the boxed pointer.
+			for i := range e.Args {
+				scanExpr(&e.Args[i])
 			}
 			return
 		case hir.ExprCopy:
@@ -2630,7 +2684,7 @@ func isSafeCrossPkgInlineBody(pkg *hir.Package, body *hir.FuncBody, allowIfaceCa
 			hir.ExprPanic, hir.ExprRecover,
 			hir.ExprChanRecv, hir.ExprChanRecvOk, hir.ExprClose,
 			hir.ExprChanTrySend, hir.ExprChanTryRecv,
-			hir.ExprForeignCall, hir.ExprCallClosure,
+			hir.ExprForeignCall,
 			hir.ExprPrintln, hir.ExprMapIterInit, hir.ExprMapIterNext:
 			return false
 		case hir.ExprMake:
@@ -3057,7 +3111,7 @@ func importCrossPkgInlines(
 			isSyncFastPathCand := !coroBridge && ((maySuspendExt != nil && maySuspendExt.Funcs[sym]) || cand.hirDirectSuspend)
 			if coroBridge || isSyncFastPathCand {
 				if maySuspendExt == nil || !maySuspendExt.WholeProgram ||
-					cand.fs.InlineCost > 48 || strings.Contains(cand.sym, "[") {
+					cand.fs.InlineCost > 80 || strings.Contains(cand.sym, "[") {
 					continue
 				}
 			} else if cand.fs.InlineCost > maxCost {
@@ -3133,10 +3187,14 @@ func importCrossPkgInlines(
 			v := &mfn.Values[i]
 			switch v.Op {
 			case mir.OpCoroSuspend, mir.OpGoSpawn, mir.OpDeferPush, mir.OpDeferRun,
-				mir.OpMakeInterface, mir.OpTypeAssert, mir.OpMakeClosure, mir.OpCallClosure,
+				mir.OpMakeInterface, mir.OpTypeAssert, mir.OpMakeClosure,
 				mir.OpIfaceInvoke, mir.OpPanic, mir.OpRecover, mir.OpMapMake, mir.OpChanMake,
 				mir.OpChanSend, mir.OpChanRecv, mir.OpChanSelect:
 				safeMIR = false
+			case mir.OpCallClosure:
+				if item.coroBridge {
+					safeMIR = false
+				}
 			case mir.OpCall, mir.OpForeignCall:
 				if coro.IsLeafSuspendSym(v.AuxSym) {
 					safeMIR = false
@@ -3224,8 +3282,12 @@ func importCrossPkgInlines(
 		} else {
 			mfn.Line = shiftLine(mfn.Line)
 			for i := range mfn.Values {
-				mfn.Values[i].Type = shiftType(mfn.Values[i].Type, off.typeBase)
-				mfn.Values[i].Line = shiftLine(mfn.Values[i].Line)
+				v := &mfn.Values[i]
+				v.Type = shiftType(v.Type, off.typeBase)
+				if v.Op == mir.OpCallClosure && v.AuxInt > 0 {
+					v.AuxInt = int64(shiftType(hir.TypeID(v.AuxInt), off.typeBase))
+				}
+				v.Line = shiftLine(v.Line)
 			}
 
 			// Generic instantiations ("[") emit with LinkOnceODRLinkage (AvailableExternally=false)

@@ -179,6 +179,34 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 	} else if opts.DisableLineTables {
 		emitLines = -1
 	}
+	var cWPDBlob *C.char
+	if len(opts.WPDTargets) > 0 && !opts.EmitBitcode {
+		keys := make([]string, 0, len(opts.WPDTargets))
+		for k := range opts.WPDTargets {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		var wb strings.Builder
+		for _, k := range keys {
+			tgts := opts.WPDTargets[k]
+			if len(tgts) == 0 || len(tgts) > 2 {
+				continue
+			}
+			wb.WriteString(k)
+			wb.WriteByte('\t')
+			for ti, s := range tgts {
+				if ti > 0 {
+					wb.WriteByte('\x1f')
+				}
+				wb.WriteString(s)
+			}
+			wb.WriteByte('\n')
+		}
+		if wb.Len() > 0 {
+			cWPDBlob = C.CString(wb.String())
+			defer C.free(unsafe.Pointer(cWPDBlob))
+		}
+	}
 	copts := C.llgo2_compile_opts{
 		opt_level:           C.uint8_t(opts.OptLevel),
 		emit_object:         boolU8(opts.EmitObject && !needExternalObj),
@@ -191,6 +219,7 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 		pgo_profile:         cPGOProf,
 		pgo_gen_dir:         cPGOGen,
 		sanitizer:           cSan,
+		wpd_blob:            cWPDBlob,
 	}
 	var cres C.llgo2_compile_result
 	var cErr *C.char
@@ -285,6 +314,34 @@ func (b *Backend) CompileLL(llText string, opts backend.Options) (*backend.Resul
 	} else if opts.DisableLineTables {
 		emitLines = -1
 	}
+	var cWPDBlob *C.char
+	if len(opts.WPDTargets) > 0 && !opts.EmitBitcode {
+		keys := make([]string, 0, len(opts.WPDTargets))
+		for k := range opts.WPDTargets {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		var wb strings.Builder
+		for _, k := range keys {
+			tgts := opts.WPDTargets[k]
+			if len(tgts) == 0 || len(tgts) > 2 {
+				continue
+			}
+			wb.WriteString(k)
+			wb.WriteByte('\t')
+			for ti, s := range tgts {
+				if ti > 0 {
+					wb.WriteByte('\x1f')
+				}
+				wb.WriteString(s)
+			}
+			wb.WriteByte('\n')
+		}
+		if wb.Len() > 0 {
+			cWPDBlob = C.CString(wb.String())
+			defer C.free(unsafe.Pointer(cWPDBlob))
+		}
+	}
 	copts := C.llgo2_compile_opts{
 		opt_level:           C.uint8_t(opts.OptLevel),
 		emit_object:         boolU8(opts.EmitObject && !needExternalObj),
@@ -297,6 +354,7 @@ func (b *Backend) CompileLL(llText string, opts backend.Options) (*backend.Resul
 		pgo_profile:         cPGOProf,
 		pgo_gen_dir:         cPGOGen,
 		sanitizer:           cSan,
+		wpd_blob:            cWPDBlob,
 	}
 	var cres C.llgo2_compile_result
 	var cErr *C.char

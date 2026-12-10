@@ -595,8 +595,13 @@ bool isNonGCOrBorrowed(llvm::Value* V,
     }
     if (auto* LI = llvm::dyn_cast<llvm::LoadInst>(V)) {
         const llvm::Value* base = LI->getPointerOperand()->stripInBoundsOffsets();
+        if (auto* CB = llvm::dyn_cast<llvm::CallBase>(base)) {
+            if (CB->getIntrinsicID() == llvm::Intrinsic::threadlocal_address && CB->arg_size() >= 1) {
+                base = CB->getArgOperand(0)->stripInBoundsOffsets();
+            }
+        }
         if (auto* GV = llvm::dyn_cast<llvm::GlobalVariable>(base)) {
-            if (GV->isConstant()) return true;
+            if (GV->isConstant() || GV->getName() == "__llgo2_tls_m_state") return true;
         }
         if (immutableRootedArgs) {
             if (auto* Arg = llvm::dyn_cast<llvm::Argument>(base)) {

@@ -616,6 +616,9 @@ struct GlobalRootInfo {
 };
 
 void session_set_module_layout(llgo2_session* sess, llvm::Module& mod, const std::string& triple_str);
+void run_guarded_wpd(llvm::Module& M,
+                     const std::unordered_map<std::string, std::vector<std::string>>& wpdMap,
+                     bool allowExternalLinkOnce = true);
 int optimize_and_emit(llgo2_session* sess,
                       llvm::Module& mod,
                       const std::string& triple_str,

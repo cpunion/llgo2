@@ -1062,9 +1062,6 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 				mb.fn.SetBranch(mb.curBlock, cond, bodyBlk, exitBlk)
 				exitEdges = append(exitEdges, edgeMem{blk: mb.curBlock, mem: mb.curMem})
 			} else {
-				if emitPreempt {
-					mb.curMem = mb.fn.Emit(hdrBlk, OpPreemptCheck, 0, 0, "", preemptFlags, s.Line, mb.curMem)
-				}
 				mb.fn.SetJump(mb.curBlock, bodyBlk)
 			}
 			hdrExitMem := mb.curMem
@@ -1101,6 +1098,9 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 				}
 				mb.lowerStmts(s.Post)
 				if mb.fn.Blocks[mb.curBlock].Term == TermInvalid {
+					if s.Cond.Kind == hir.ExprInvalid && emitPreempt {
+						mb.curMem = mb.fn.Emit(mb.curBlock, OpPreemptCheck, 0, 0, "", preemptFlags, s.Line, mb.curMem)
+					}
 					backMem := mb.curMem
 					mb.fn.SetJump(mb.curBlock, hdrBlk)
 					phiVal := &mb.fn.Values[memPhi]
