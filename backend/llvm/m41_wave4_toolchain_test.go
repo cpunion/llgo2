@@ -118,6 +118,7 @@ func main() {
 import (
 	"runtime"
 	"sync"
+	"sync/atomic"
 )
 
 type box struct {
@@ -134,16 +135,21 @@ func bump(b *box) {
 func main() {
 	runtime.GOMAXPROCS(4)
 	b := &box{}
+	var arrived atomic.Int32
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		bump(b)
-	}()
-	go func() {
-		defer wg.Done()
-		bump(b)
-	}()
+	for g := 0; g < 2; g++ {
+		go func() {
+			defer wg.Done()
+			// Spin-rendezvous without yielding so both goroutines are guaranteed
+			// to execute concurrently on two distinct OS threads under TSan
+			// (avoiding both completing sequentially on M0 before M1 wakes up).
+			arrived.Add(1)
+			for spins := 0; arrived.Load() < 2 && spins < 50000000; spins++ {
+			}
+			bump(b)
+		}()
+	}
 	wg.Wait()
 	println(b.v)
 }
