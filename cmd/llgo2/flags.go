@@ -126,6 +126,8 @@ type cliBuildFlags struct {
 	ltoPassPlugin    string
 	pgoFlag          string
 	pgoGenFlag       string
+	raceFlag         bool
+	asanFlag         bool
 	debugFlag        bool
 	namedTarget      string
 	backendFlag      string
@@ -188,9 +190,23 @@ type cliBuildFlags struct {
 	testCoverProfile   string
 	testCPUProfile     string
 	testMemProfile     string
-	testMemProfileRate int
-	testMemRateSet     bool
-	testOutputDir      string
+	testMemProfileRate       int
+	testMemRateSet           bool
+	testCPU                  string
+	testBlockProfile         string
+	testBlockProfileRate     int
+	testBlockRateSet         bool
+	testMutexProfile         string
+	testMutexProfileFraction int
+	testMutexFracSet         bool
+	testTrace                string
+	testFuzz                 string
+	testFuzzTime             string
+	testFuzzMinimizeTime     string
+	testFuzzWorker           bool
+	testFuzzCacheDir         string
+	testVet                  string
+	testOutputDir            string
 	testArtifacts      bool
 	testPanicOnExit0   bool
 	testLogFile        string
@@ -206,9 +222,7 @@ type cliBuildFlags struct {
 }
 
 var unsupportedBuildFlags = map[string]bool{
-	"-race":          true,
 	"-msan":          true,
-	"-asan":          true,
 	"-linkshared":    true,
 	"-compiler":      false,
 	"-gccgoflags":    false,
@@ -217,20 +231,7 @@ var unsupportedBuildFlags = map[string]bool{
 	"-toolexec":      false,
 }
 
-var unsupportedTestFlags = map[string]bool{
-	"-cpu":                  false,
-	"-fuzz":                 false,
-	"-fuzztime":             false,
-	"-fuzzminimizetime":     false,
-	"-fuzzworker":           true,
-	"-fuzzcachedir":         false,
-	"-blockprofile":         false,
-	"-blockprofilerate":     false,
-	"-mutexprofile":         false,
-	"-mutexprofilefraction": false,
-	"-trace":                false,
-	"-vet":                  false,
-}
+var unsupportedTestFlags = map[string]bool{}
 
 var testOnlyFlagNames = map[string]bool{
 	"c": true, "short": true, "run": true, "skip": true, "list": true,
@@ -240,6 +241,10 @@ var testOnlyFlagNames = map[string]bool{
 	"memprofile": true, "memprofilerate": true, "outputdir": true,
 	"artifacts": true, "paniconexit0": true, "testlogfile": true,
 	"gocoverdir": true, "timeout": true, "args": true,
+	"cpu": true, "blockprofile": true, "blockprofilerate": true,
+	"mutexprofile": true, "mutexprofilefraction": true, "trace": true,
+	"fuzz": true, "fuzztime": true, "fuzzminimizetime": true,
+	"fuzzworker": true, "fuzzcachedir": true, "vet": true,
 }
 
 func isTestOnlyFlag(tok string) (isTest bool, takesArg bool) {
@@ -258,7 +263,8 @@ func isTestOnlyFlag(tok string) (isTest bool, takesArg bool) {
 	}
 	isBool := base == "c" || base == "short" || base == "benchmem" ||
 		base == "failfast" || base == "json" || base == "fullpath" ||
-		base == "artifacts" || base == "paniconexit0" || base == "args"
+		base == "artifacts" || base == "paniconexit0" || base == "args" ||
+		base == "fuzzworker"
 	return true, !hasEq && !isBool
 }
 
@@ -325,7 +331,7 @@ func normalizeTestArgs(raw []string) (flagArgs []string, pkgArgs []string, after
 		"fullpath": true, "artifacts": true, "paniconexit0": true, "cover": true,
 		"trimpath": true, "modcacherw": true, "emulator": true, "size": true,
 		"compiler-verbose": true, "cv": true, "lto": true, "race": true,
-		"msan": true, "asan": true, "linkshared": true,
+		"msan": true, "asan": true, "linkshared": true, "fuzzworker": true,
 		"O0": true, "O1": true, "O2": true, "O3": true, "Os": true, "Oz": true,
 		"obin": true, "ohex": true, "ouf2": true, "oimg": true, "ozip": true,
 		"h": true, "help": true,
@@ -443,6 +449,8 @@ func parseCLIBuildFlags(sub string, cliArgs []string) (*cliBuildFlags, error) {
 	fs.StringVar(&c.ltoPassPlugin, "lto-pass-plugin", "", "LLVM LTO pass plugin path (requires -lto=full)")
 	fs.StringVar(&c.pgoFlag, "pgo", "auto", "LLVM .profdata PGO profile: auto (default.pgo), off, or path")
 	fs.StringVar(&c.pgoGenFlag, "pgo-gen", "", "directory for LLVM PGO instrumentation .profraw output")
+	fs.BoolVar(&c.raceFlag, "race", false, "enable LLVM ThreadSanitizer (TSan) data race detection")
+	fs.BoolVar(&c.asanFlag, "asan", false, "enable LLVM AddressSanitizer (ASan) memory safety checks")
 	fs.BoolVar(&c.debugFlag, "g", false, "emit DWARF debug information")
 	fs.StringVar(&c.namedTarget, "target", "", "named target profile or JSON file (e.g. wasi, esp32c3, cortex-m4)")
 	fs.StringVar(&c.backendFlag, "backend", "auto", "codegen backend: auto, llvm, tier0")
@@ -558,6 +566,38 @@ func parseCLIBuildFlags(sub string, cliArgs []string) (*cliBuildFlags, error) {
 		}
 		fs.Func("memprofilerate", "memory profiling sample rate (only 1 supported)", memRateFn)
 		fs.Func("test.memprofilerate", "memory profiling sample rate (only 1 supported)", memRateFn)
+		bindStr(&c.testCPU, "cpu", "comma-separated list of GOMAXPROCS values for test execution")
+		bindStr(&c.testBlockProfile, "blockprofile", "write goroutine blocking profile to file")
+		blockRateFn := func(s string) error {
+			n, err := strconv.Atoi(s)
+			if err != nil {
+				return err
+			}
+			c.testBlockProfileRate = n
+			c.testBlockRateSet = true
+			return nil
+		}
+		fs.Func("blockprofilerate", "control detail provided in goroutine blocking profiles", blockRateFn)
+		fs.Func("test.blockprofilerate", "control detail provided in goroutine blocking profiles", blockRateFn)
+		bindStr(&c.testMutexProfile, "mutexprofile", "write mutex contention profile to file")
+		mutexFracFn := func(s string) error {
+			n, err := strconv.Atoi(s)
+			if err != nil {
+				return err
+			}
+			c.testMutexProfileFraction = n
+			c.testMutexFracSet = true
+			return nil
+		}
+		fs.Func("mutexprofilefraction", "sample 1 in n stack traces of goroutines holding a contended mutex", mutexFracFn)
+		fs.Func("test.mutexprofilefraction", "sample 1 in n stack traces of goroutines holding a contended mutex", mutexFracFn)
+		bindStr(&c.testTrace, "trace", "write execution trace to file")
+		bindStr(&c.testFuzz, "fuzz", "run fuzz test matching regular expression")
+		bindStr(&c.testFuzzTime, "fuzztime", "time to spend fuzzing")
+		bindStr(&c.testFuzzMinimizeTime, "fuzzminimizetime", "time to spend minimizing a failing fuzz input")
+		bindBool(&c.testFuzzWorker, "fuzzworker", "internal fuzz worker mode")
+		bindStr(&c.testFuzzCacheDir, "fuzzcachedir", "directory where interesting fuzzing inputs are stored")
+		fs.StringVar(&c.testVet, "vet", "", "configure invocation of go vet during llgo2 test (or off)")
 
 		for name, isBool := range unsupportedTestFlags {
 			bare := strings.TrimPrefix(name, "-")
@@ -584,6 +624,9 @@ func parseCLIBuildFlags(sub string, cliArgs []string) (*cliBuildFlags, error) {
 }
 
 func validateCLIFlags(c *cliBuildFlags) error {
+	if c.raceFlag && c.asanFlag {
+		return fmt.Errorf("-race and -asan cannot be enabled at the same time")
+	}
 	if c.ltoPassPlugin != "" && c.lto.mode != "full" {
 		return fmt.Errorf("-lto-pass-plugin requires -lto=full")
 	}

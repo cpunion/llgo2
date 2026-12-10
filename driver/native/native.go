@@ -118,6 +118,9 @@ func CompileUnit(req CompileRequest) (objPath string, cacheHit bool, err error) 
 
 	isLinuxTarget := isLinuxCompileTarget(req)
 	effFlags := applyLinuxLibCXXFlag(req.Flags, isCpp, ext, isLinuxTarget, isLinuxTarget && hasLinuxLibCXXHeaders(cc))
+	if isLinuxTarget && !isAsm {
+		effFlags = append(append([]string(nil), effFlags...), "-fPIC")
+	}
 
 	baseKey := computeBaseKey(req.SourcePath, srcBytes, effFlags, req.TargetFP)
 

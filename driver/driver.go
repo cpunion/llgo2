@@ -290,6 +290,17 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	if req.Opts.GOROOTMinor == 0 && req.GOROOT != "" {
 		req.Opts.GOROOTMinor = detectGOROOTMinor(req.GOROOT)
 	}
+	embedNativePCLN := req.PclntabMode != "external" && req.PclntabMode != "none"
+	if req.Target != nil && !req.Target.IsWasm() && !req.Target.Embedded {
+		switch req.PclntabMode {
+		case "external":
+			req.Opts.ForceLineTables = true
+		case "none":
+			if !req.Opts.DebugInfo {
+				req.Opts.DisableLineTables = true
+			}
+		}
+	}
 	loader := NewLoader(mod, req.GOROOT, req.Target, req.Overlay)
 	loader.Exp = expStore
 	loader.ForceRuntime = req.forceRuntime
@@ -389,17 +400,17 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	}
 	isFreestandingEarly := req.Target != nil && (req.Target.IsWasm() || req.Target.Embedded)
 	_, hasLTOLinkerEarly := req.Backend.(backend.LTOLinker)
-	wantRuntimeLTO := req.Opts.EnableLTO && !isFreestandingEarly && hasLTOLinkerEarly && !req.CompileOnly && req.Opts.PGOGenDir == ""
+	wantRuntimeLTO := req.Opts.EnableLTO && !isFreestandingEarly && hasLTOLinkerEarly && !req.CompileOnly && req.Opts.PGOGenDir == "" && req.Opts.Sanitizer == ""
 	rtCh := make(chan rtRes, 1)
 	if req.RuntimeC != "" && !req.CompileOnly {
 		go func() {
-			rtKey := fmt.Sprintf("%s|%s|%d|%v", req.RuntimeC, targetFP, req.Opts.OptLevel, wantRuntimeLTO)
+			rtKey := fmt.Sprintf("%s|%s|%d|%v|%s", req.RuntimeC, targetFP, req.Opts.OptLevel, wantRuntimeLTO, req.Opts.Sanitizer)
 			obj, bcs, rerr := req.Session.DoRuntime(rtKey, func() (string, []string, error) {
 				if wantRuntimeLTO {
 					bcs, coldArc, err := cache.GetOrCompileRuntimeThinLTO(req.RuntimeC, req.Target, targetFP, req.Opts.OptLevel, tmpDir)
 					return coldArc, bcs, err
 				}
-				obj, err := cache.GetOrCompileRuntimeForTarget(req.RuntimeC, req.Target, targetFP, req.Opts.OptLevel, tmpDir)
+				obj, err := cache.GetOrCompileRuntimeForTargetWithSanitizer(req.RuntimeC, req.Target, targetFP, req.Opts.OptLevel, req.Opts.Sanitizer, tmpDir)
 				return obj, nil, err
 			})
 			rtCh <- rtRes{obj: obj, bcPaths: bcs, err: rerr}
@@ -663,7 +674,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	}
 	isFreestandingTarget := req.Target != nil && (req.Target.IsWasm() || req.Target.Embedded)
 	ltoLinker, hasLTOLinker := req.Backend.(backend.LTOLinker)
-	useLTO := req.Opts.EnableLTO && !isFreestandingTarget && hasLTOLinker && !req.CompileOnly
+	useLTO := req.Opts.EnableLTO && !isFreestandingTarget && hasLTOLinker && !req.CompileOnly && req.Opts.Sanitizer == ""
 	if req.GOROOT != "" && !req.forceRuntime && pkgByPath["runtime"] == nil && !isFreestandingTarget {
 		for _, pf := range pkgs {
 			if r, ok := ensureHIR(pf.ImportPath); ok && hirUsesRuntimeBuiltins(r) {
@@ -696,12 +707,20 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		}
 		pgoKeySuffix = "_pgouse_" + hex.EncodeToString(ph.Sum(nil)[:6])
 	}
+	if req.Opts.Sanitizer != "" {
+		pgoKeySuffix += "_san_" + req.Opts.Sanitizer
+	}
+	if req.Opts.ForceLineTables {
+		pgoKeySuffix += "_lt1"
+	} else if req.Opts.DisableLineTables {
+		pgoKeySuffix += "_lt0"
+	}
 	wantOptReach := req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo && len(pkgs) > 0
 	var reachCacheKey string
 
 	isWasiSharedOK := req.Target != nil && req.Target.IsWasm() && req.Target.WasmProvider == "wasi"
 	sharedStd := ((req.Session != nil && req.Session.SharedStdlibCache) || os.Getenv("LLGO2_SHARED_STD_CACHE") == "1") &&
-		(!isFreestandingTarget || isWasiSharedOK) && !useLTO && !req.Opts.DebugInfo &&
+		(!isFreestandingTarget || isWasiSharedOK) && !useLTO && !req.Opts.DebugInfo && req.Opts.Sanitizer == "" && !req.Opts.DisableLineTables && !req.Opts.ForceLineTables &&
 		req.Target != nil && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux" || req.Target.GOOS == "windows" || isWasiSharedOK)
 
 	if (wantOptReach || needFieldTrack) && len(pkgs) > 0 {
@@ -911,10 +930,14 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	} else if reachRep != nil {
 		runtimeInitFlags = reachRep.RuntimeInitFlags()
 	}
+	isLibraryBuild := req.BuildMode == "c-archive" || req.BuildMode == "c-shared"
 	var mainInitHash string
 	{
 		ih := sha256.New()
 		ih.Write([]byte{runtimeInitFlags})
+		if isLibraryBuild {
+			ih.Write([]byte("lib\x00"))
+		}
 		for _, sym := range allInitSyms {
 			ih.Write([]byte(sym))
 			ih.Write([]byte{0})
@@ -1167,7 +1190,8 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			if !pf.HasAsmFiles() {
 				return nil, nil
 			}
-			if cachedAsm := cache.LookupAsm(aid); len(cachedAsm) > 0 {
+			asmKey := aid + pgoKeySuffix
+			if cachedAsm := cache.LookupAsm(asmKey); len(cachedAsm) > 0 {
 				return cachedAsm, nil
 			}
 			if err := pf.EnsureSources(); err != nil {
@@ -1219,7 +1243,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 				}
 			}
 			if cache != nil && len(asmObjBytes) > 0 {
-				return cache.StoreAsm(aid, asmObjBytes)
+				return cache.StoreAsm(asmKey, asmObjBytes)
 			}
 			return uncachedPaths, nil
 		}
@@ -1230,7 +1254,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 				return err
 			}
 			out.cacheHit = true
-			if !useLTO && req.Target != nil && !req.Target.Embedded && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux" || req.Target.GOOS == "windows") {
+			if embedNativePCLN && !useLTO && req.Target != nil && !req.Target.Embedded && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux" || req.Target.GOOS == "windows") {
 				for _, co := range cachedObjs {
 					if pclnObj, replaces, perr := obj.EnsurePCLNObj(co, req.Target.GOOS, req.Target.GOARCH, req.Target.Triple, tmpDir); perr == nil && pclnObj != "" {
 						if replaces {
@@ -1306,11 +1330,16 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			if isMainPkg {
 				unit.InitSyms = allInitSyms
 				unit.RuntimeInitFlags = runtimeInitFlags
-				if unit.EntryMain == "" {
-					unit.EntryMain = reader.Pkg.Path + ".main"
-				}
-				if unit.EntryMainIsCoro && !strings.HasSuffix(unit.EntryMain, "$gspawn") && !strings.HasSuffix(unit.EntryMain, "$spawn") {
-					unit.EntryMain = reader.Pkg.Path + ".main$spawn"
+				if isLibraryBuild {
+					unit.EntryMain = "__llgo2_lib_init"
+					unit.EntryMainIsCoro = false
+				} else {
+					if unit.EntryMain == "" {
+						unit.EntryMain = reader.Pkg.Path + ".main"
+					}
+					if unit.EntryMainIsCoro && !strings.HasSuffix(unit.EntryMain, "$gspawn") && !strings.HasSuffix(unit.EntryMain, "$spawn") {
+						unit.EntryMain = reader.Pkg.Path + ".main$spawn"
+					}
 				}
 				mainEntrySym = unit.EntryMain
 				mainEntryIsCoro = unit.EntryMainIsCoro
@@ -1423,7 +1452,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		if err != nil {
 			return err
 		}
-		if !useLTO && req.Target != nil && !req.Target.Embedded && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux" || req.Target.GOOS == "windows") {
+		if embedNativePCLN && !useLTO && req.Target != nil && !req.Target.Embedded && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux" || req.Target.GOOS == "windows") {
 			for _, op := range objPaths {
 				if pclnObj, replaces, perr := obj.EnsurePCLNObj(op, req.Target.GOOS, req.Target.GOARCH, req.Target.Triple, tmpDir); perr == nil && pclnObj != "" {
 					if replaces {
@@ -1515,15 +1544,17 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		extraLinkFlags = append(extraLinkFlags, o.extraLinkFlags...)
 	}
 
-	isLibraryBuild := req.BuildMode == "c-archive" || req.BuildMode == "c-shared"
 	if mainSym == "" && !isLibraryBuild {
 		return stats, fmt.Errorf("driver: entry package is not package main")
 	}
 
 	// Only emit a separate entry.o if main.o did not already embed C main(argc, argv)
-	// and we are not building a non-main C library.
+	// (or library constructor for c-archive/c-shared).
 	if !hasEmbeddedEntry && (mainSym != "" || isLibraryBuild) {
-		if mainSym == "" {
+		if isLibraryBuild {
+			mainSym = "__llgo2_lib_init"
+			mainIsCoro = false
+		} else if mainSym == "" {
 			mainSym = "__llgo2_noop_main"
 		}
 		entryUnit := &backend.Unit{
@@ -1580,12 +1611,17 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	if req.Opts.PGOGenDir != "" {
 		allLibs = append(allLibs, "-fprofile-instr-generate")
 	}
+	if req.Opts.Sanitizer == "address" {
+		allLibs = append(allLibs, "-fsanitize=address")
+	} else if req.Opts.Sanitizer == "thread" {
+		allLibs = append(allLibs, "-fsanitize=thread")
+	}
 	if req.Target != nil && !req.Target.Embedded && !req.Target.IsWasm() && req.Target.GOOS == "darwin" {
 		allLibs = append(allLibs, "-lresolv", "-Wl,-stack_size,0x2000000")
-		if req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo {
+		if req.Opts.OptLevel > backend.OptO0 && !req.Opts.DebugInfo && req.Opts.Sanitizer == "" {
 			allLibs = append(allLibs, "-Wl,-dead_strip")
 		}
-	} else if req.Target != nil && !req.Target.Embedded && !req.Target.IsWasm() && (req.Target.GOOS == "linux" || req.Target.GOOS == "windows") && req.Opts.OptLevel > backend.OptO0 {
+	} else if req.Target != nil && !req.Target.Embedded && !req.Target.IsWasm() && (req.Target.GOOS == "linux" || req.Target.GOOS == "windows") && req.Opts.OptLevel > backend.OptO0 && req.Opts.Sanitizer == "" {
 		allLibs = append(allLibs, "-Wl,--gc-sections")
 	}
 	rt := <-rtCh
@@ -1650,7 +1686,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 				apiWg.Wait()
 				return stats, fmt.Errorf("driver: ThinLTO failed: %w", lerr)
 			}
-			if req.Target != nil && !req.Target.Embedded && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux" || req.Target.GOOS == "windows") {
+			if embedNativePCLN && req.Target != nil && !req.Target.Embedded && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux" || req.Target.GOOS == "windows") {
 				for i, lo := range ltoObjs {
 					if pclnObj, replaces, perr := obj.EnsurePCLNObj(lo, req.Target.GOOS, req.Target.GOARCH, req.Target.Triple, tmpDir); perr == nil && pclnObj != "" {
 						if replaces {
@@ -1714,6 +1750,13 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		if err := postProcessWasmArtifacts(req); err != nil {
 			apiWg.Wait()
 			return stats, err
+		}
+	}
+	if req.Target != nil && !req.Target.IsWasm() && !req.Target.Embedded && req.PclntabMode == "external" && req.OutputPath != "" &&
+		(req.BuildMode == "" || req.BuildMode == "default" || req.BuildMode == "exe") {
+		if _, perr := obj.WriteExternalPCLN(linkOut, req.Target.GOOS, req.Target.GOARCH, objFiles); perr != nil {
+			apiWg.Wait()
+			return stats, fmt.Errorf("driver: write external pclntab: %w", perr)
 		}
 	}
 	apiWg.Wait()

@@ -123,8 +123,11 @@ type Options struct {
 	FunctionSections bool
 	FloatToUint32Sat bool   // -gcflags=-d=converthash=qy: saturate float->uint32 (fcvtzu) instead of int64 trunc
 	GOROOTMinor      int    // Target GOROOT minor version (e.g. 22..27; 0 defaults to 27)
-	PGOProfile       string // -pgo=<file.profdata>: LLVM IR PGO profile for optimization
-	PGOGenDir        string // -pgo-gen=<dir>: LLVM IR PGO instrumentation output directory
+	PGOProfile        string // -pgo=<file.profdata>: LLVM IR PGO profile for optimization
+	PGOGenDir         string // -pgo-gen=<dir>: LLVM IR PGO instrumentation output directory
+	Sanitizer         string // "", "address" (-asan), "thread" (-race)
+	ForceLineTables   bool   // emit DWARF LineTablesOnly even on bitcode/LTO builds (for -pclntab=external)
+	DisableLineTables bool   // omit DWARF LineTablesOnly when DebugInfo is false (for -pclntab=none)
 }
 
 // Result holds the in-memory outputs of compiling one Unit.

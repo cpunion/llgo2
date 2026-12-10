@@ -44,6 +44,7 @@
 #if defined(__APPLE__) || defined(__linux__)
 #include <dlfcn.h>
 #include <execinfo.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #ifdef __APPLE__
 #include <sys/ucontext.h>
@@ -114,6 +115,17 @@ extern char** environ;
 #define LLGO2_RT_EXT extern __attribute__((visibility("hidden")))
 #define LLGO2_RT_WEAK_EXT extern __attribute__((weak, visibility("hidden")))
 #define LLGO2_VIS_DEFAULT __attribute__((visibility("default")))
+#endif
+
+// ThreadSanitizer happens-before annotations (zero-cost no-ops unless -race / LLGO2_TSAN=1).
+#if defined(LLGO2_TSAN) && LLGO2_TSAN
+extern void __tsan_acquire(void* addr);
+extern void __tsan_release(void* addr);
+#define LLGO2_TSAN_ACQUIRE(addr) __tsan_acquire((void*)(addr))
+#define LLGO2_TSAN_RELEASE(addr) __tsan_release((void*)(addr))
+#else
+#define LLGO2_TSAN_ACQUIRE(addr) ((void)0)
+#define LLGO2_TSAN_RELEASE(addr) ((void)0)
 #endif
 
 // ADR-08 Option 2: Uniform 1-word *funcval calling convention helpers.

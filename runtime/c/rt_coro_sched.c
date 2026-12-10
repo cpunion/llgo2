@@ -985,6 +985,7 @@ static LLGO2_SCHED_TRAMP void llgo2_run_coro_chain(llgo2_m_state* my_m, llgo2_p*
     resume_same:
         atomic_store_explicit(&g->g_state, LLGO2_G_RUNNING, memory_order_release);
         atomic_store_explicit(&g->wait_reason, LLGO2_WAIT_RUNNING, memory_order_relaxed);
+        LLGO2_TSAN_ACQUIRE(g);
         g->requeue_tail = 0;
 
         tls_cur_coro = g;
@@ -1064,6 +1065,7 @@ static LLGO2_SCHED_TRAMP void llgo2_run_coro_chain(llgo2_m_state* my_m, llgo2_p*
         __llgo2_tls.dstack_end = saved_ds_end;
         __llgo2_tls.dstack_top = saved_ds_top;
         __llgo2_tls.dstack_cur = saved_ds_cur;
+        LLGO2_TSAN_RELEASE(g);
 
         __llgo2_tls.gc_frame = saved_gc;
         tls_cur_bubble = prev_b;
@@ -1432,6 +1434,7 @@ static LLGO2_SCHED_TRAMP void* gmp_worker_entry(void* arg) {
 
 LLGO2_RT_DEF bool llgo2_goready_nowake(llgo2_coro* g) {
     if (!g) return false;
+    LLGO2_TSAN_RELEASE(g);
     llgo2_prof_coro_wake(g);
     synctest_coro_unmark_durable(g);
     if (__builtin_expect(__atomic_load_n(&g->park_on_m, __ATOMIC_ACQUIRE) != 0u, 0)) {
@@ -1578,6 +1581,7 @@ void __llgo2_g_spawn(void* entry_fn, void* arg_ptr) {
         llgo2_fast_unlock(&b->mu);
     }
 
+    LLGO2_TSAN_RELEASE(c);
     atomic_store_explicit(&c->g_state, LLGO2_G_RUNNABLE, memory_order_release);
     atomic_fetch_add_explicit(&g_total_coros, 1, memory_order_acq_rel);
 
@@ -1624,6 +1628,7 @@ void __llgo2_run_init_susp(void) {
     if (!atomic_compare_exchange_strong_explicit(
             &c->g_state, &exp, LLGO2_G_WAITING, memory_order_acq_rel, memory_order_acquire)) {
         if (exp == LLGO2_G_WOKEN) {
+            LLGO2_TSAN_RELEASE(c);
             atomic_store_explicit(&c->g_state, LLGO2_G_RUNNABLE, memory_order_release);
             llgo2_m_state* my_m = __llgo2_cur_m();
             llgo2_p* cur_p = my_m ? atomic_load_explicit(&my_m->cur_p, memory_order_acquire) : NULL;

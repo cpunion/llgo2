@@ -235,13 +235,25 @@ func main() { println("cli-res:", val()) }
 		t.Fatalf("delegated fmt failed: err=%v out=%q", err, out)
 	}
 
-	// 4. Test unsupported -race gives clear diagnostic.
+	// 4. Test -race builds cleanly on darwin/linux (and gives a clear diagnostic on windows)
+	//    while unsupported -msan gives a clear diagnostic on all platforms.
 	raceOut := filepath.Join(modDir, "r.out")
 	if runtime.GOOS == "windows" {
 		raceOut = filepath.Join(modDir, "r.exe")
 	}
 	out, err = runCLI(t, bin, rootDir, modDir, nil, "build", "-race", "-o", raceOut, ".")
-	if err == nil || !strings.Contains(out, "-race is not supported") {
-		t.Fatalf("expected -race unsupported error, got err=%v out=%q", err, out)
+	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+		if err != nil {
+			t.Fatalf("expected -race build to succeed on %s, got err=%v out=%q", runtime.GOOS, err, out)
+		}
+		if runOut, rerr := exec.Command(raceOut).CombinedOutput(); rerr != nil {
+			t.Fatalf("expected -race binary to run cleanly, err=%v out=%q", rerr, string(runOut))
+		}
+	} else if err == nil || !strings.Contains(out, "-race is only supported") {
+		t.Fatalf("expected -race platform diagnostic on %s, got err=%v out=%q", runtime.GOOS, err, out)
+	}
+	out, err = runCLI(t, bin, rootDir, modDir, nil, "build", "-msan", "-o", raceOut, ".")
+	if err == nil || !strings.Contains(out, "-msan is not supported") {
+		t.Fatalf("expected -msan unsupported error, got err=%v out=%q", err, out)
 	}
 }

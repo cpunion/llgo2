@@ -88,7 +88,7 @@ func linkObjectsForTarget(spec *target.Spec, cacheDir string, objs []string, run
 	if spec != nil && spec.GOOS == "darwin" && (spec.GOARCH == "arm64" || spec.GOARCH == "amd64") {
 		needsClangDriver := false
 		for _, fl := range extraLibs {
-			if strings.HasPrefix(fl, "-fprofile-") {
+			if strings.HasPrefix(fl, "-fprofile-") || strings.HasPrefix(fl, "-fsanitize=") {
 				needsClangDriver = true
 				break
 			}
@@ -102,14 +102,21 @@ func linkObjectsForTarget(spec *target.Spec, cacheDir string, objs []string, run
 	if spec != nil && spec.GOOS == "linux" {
 		if lldPath, err := findLLDTool("ld.lld"); err == nil {
 			hasFuseLD := false
+			hasSanitizer := false
 			for _, f := range extraLibs {
 				if strings.HasPrefix(f, "-fuse-ld=") {
 					hasFuseLD = true
-					break
+				}
+				if strings.HasPrefix(f, "-fsanitize=") {
+					hasSanitizer = true
 				}
 			}
 			if !hasFuseLD {
-				extraLibs = append([]string{"-fuse-ld=" + lldPath, "-Wl,-z,pack-relative-relocs", "-Wl,--icf=safe"}, extraLibs...)
+				if hasSanitizer {
+					extraLibs = append([]string{"-fuse-ld=" + lldPath}, extraLibs...)
+				} else {
+					extraLibs = append([]string{"-fuse-ld=" + lldPath, "-Wl,-z,pack-relative-relocs", "-Wl,--icf=safe"}, extraLibs...)
+				}
 			}
 		}
 		needsLibCXX := false
@@ -726,11 +733,50 @@ func linkCArchive(objs []string, runtimeObj, outputPath string, exports []string
 			return fmt.Errorf("driver: ar/llvm-ar not found for -buildmode=c-archive")
 		}
 	}
-	_ = os.Remove(outputPath)
-	args := append([]string{"rcs", outputPath}, objs...)
+	allInputs := append([]string(nil), objs...)
 	if runtimeObj != "" {
-		args = append(args, runtimeObj)
+		allInputs = append(allInputs, runtimeObj)
 	}
+	var flatObjs []string
+	var cleanupDirs []string
+	defer func() {
+		for _, d := range cleanupDirs {
+			_ = os.RemoveAll(d)
+		}
+	}()
+	for _, inp := range allInputs {
+		if strings.HasSuffix(inp, ".a") {
+			// Flatten static archive inputs (e.g. modular parallel C runtime .a)
+			// into their member .o files so the resulting c-archive is directly linkable.
+			absArc, aerr := filepath.Abs(inp)
+			if aerr != nil {
+				absArc = inp
+			}
+			extDir, merr := os.MkdirTemp("", "llgo2-ar-extract-*")
+			if merr != nil {
+				return fmt.Errorf("driver: create archive extract dir: %w", merr)
+			}
+			cleanupDirs = append(cleanupDirs, extDir)
+			xcmd := exec.Command(arBin, "x", absArc)
+			xcmd.Dir = extDir
+			if xout, xerr := xcmd.CombinedOutput(); xerr != nil {
+				return fmt.Errorf("driver: ar extract %s failed: %v\n%s", inp, xerr, string(xout))
+			}
+			entries, rerr := os.ReadDir(extDir)
+			if rerr != nil {
+				return fmt.Errorf("driver: read extracted archive dir: %w", rerr)
+			}
+			for _, de := range entries {
+				if !de.IsDir() && strings.HasSuffix(de.Name(), ".o") {
+					flatObjs = append(flatObjs, filepath.Join(extDir, de.Name()))
+				}
+			}
+			continue
+		}
+		flatObjs = append(flatObjs, inp)
+	}
+	_ = os.Remove(outputPath)
+	args := append([]string{"rcs", outputPath}, flatObjs...)
 	cmd := exec.Command(arBin, args...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("driver: ar failed: %v\n%s", err, string(out))

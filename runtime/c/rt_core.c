@@ -2,6 +2,14 @@
 // Kept minimal so small programs link without pulling in optional subsystems
 // (map, netpoll, reflectcall, synctest, pclntab) from libllgo2_rt.a.
 
+#if defined(LLGO2_ASAN) && LLGO2_ASAN
+// Disable LeakSanitizer by default under -asan: Go runtime arenas and pooled
+// dstack chunks are intentionally retained until process exit.
+LLGO2_VIS_DEFAULT const char* __asan_default_options(void) {
+    return "detect_leaks=0";
+}
+#endif
+
 #if defined(_WIN32)
 #include <fcntl.h>
 #include <math.h>
@@ -137,6 +145,7 @@ LLGO2_GC_MOST_CC void __llgo2_gc_safepoint(void) {
 }
 
 LLGO2_RT_DEF LLGO2_COLD_SIZE LLGO2_GC_MOST_CC void llgo2_gc_wait_stw_done(void) {
+    LLGO2_TSAN_RELEASE(&g_gc_stw_active);
     llgo2_m_state* m = __llgo2_cur_m();
     llgo2_m_enter_gc_idle(m);
     while (atomic_load_explicit(&g_gc_stw_active, memory_order_acquire) != 0u) {
@@ -453,6 +462,7 @@ static llgo2_dstack_chunk* dstack_alloc_chunk(size_t min_payload) {
             ch->next = NULL;
             ch->saved_sp = ch->base;
             ch->saved_top = NULL;
+            LLGO2_TSAN_ACQUIRE(ch);
             return ch;
         }
         llgo2_fast_unlock(&g_dstack_pool_mu);
@@ -484,6 +494,7 @@ static void dstack_free_one_chunk(llgo2_dstack_chunk* ch) {
             ch->next = g_dstack_pool_head;
             ch->saved_sp = ch->base;
             ch->saved_top = NULL;
+            LLGO2_TSAN_RELEASE(ch);
             g_dstack_pool_head = ch;
             g_dstack_pool_count++;
             llgo2_fast_unlock(&g_dstack_pool_mu);
