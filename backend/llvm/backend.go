@@ -160,7 +160,7 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 	defer b.releaseSession(sess)
 
 	needExternalObj := b.irOnly && opts.EmitObject
-	var cPGOProf, cPGOGen *C.char
+	var cPGOProf, cPGOGen, cSan *C.char
 	if opts.PGOProfile != "" {
 		cPGOProf = C.CString(opts.PGOProfile)
 		defer C.free(unsafe.Pointer(cPGOProf))
@@ -168,6 +168,16 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 	if opts.PGOGenDir != "" {
 		cPGOGen = C.CString(opts.PGOGenDir)
 		defer C.free(unsafe.Pointer(cPGOGen))
+	}
+	if opts.Sanitizer != "" {
+		cSan = C.CString(opts.Sanitizer)
+		defer C.free(unsafe.Pointer(cSan))
+	}
+	var emitLines C.int8_t
+	if opts.ForceLineTables {
+		emitLines = 1
+	} else if opts.DisableLineTables {
+		emitLines = -1
 	}
 	copts := C.llgo2_compile_opts{
 		opt_level:           C.uint8_t(opts.OptLevel),
@@ -177,8 +187,10 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 		debug_info:          boolU8(opts.DebugInfo),
 		float_to_uint32_sat: boolU8(opts.FloatToUint32Sat),
 		goroot_minor:        C.uint8_t(opts.GOROOTMinor),
+		emit_line_tables:    emitLines,
 		pgo_profile:         cPGOProf,
 		pgo_gen_dir:         cPGOGen,
+		sanitizer:           cSan,
 	}
 	var cres C.llgo2_compile_result
 	var cErr *C.char
@@ -254,7 +266,7 @@ func (b *Backend) CompileLL(llText string, opts backend.Options) (*backend.Resul
 	defer b.releaseSession(sess)
 
 	needExternalObj := b.irOnly && opts.EmitObject
-	var cPGOProf, cPGOGen *C.char
+	var cPGOProf, cPGOGen, cSan *C.char
 	if opts.PGOProfile != "" {
 		cPGOProf = C.CString(opts.PGOProfile)
 		defer C.free(unsafe.Pointer(cPGOProf))
@@ -262,6 +274,16 @@ func (b *Backend) CompileLL(llText string, opts backend.Options) (*backend.Resul
 	if opts.PGOGenDir != "" {
 		cPGOGen = C.CString(opts.PGOGenDir)
 		defer C.free(unsafe.Pointer(cPGOGen))
+	}
+	if opts.Sanitizer != "" {
+		cSan = C.CString(opts.Sanitizer)
+		defer C.free(unsafe.Pointer(cSan))
+	}
+	var emitLines C.int8_t
+	if opts.ForceLineTables {
+		emitLines = 1
+	} else if opts.DisableLineTables {
+		emitLines = -1
 	}
 	copts := C.llgo2_compile_opts{
 		opt_level:           C.uint8_t(opts.OptLevel),
@@ -271,8 +293,10 @@ func (b *Backend) CompileLL(llText string, opts backend.Options) (*backend.Resul
 		debug_info:          boolU8(opts.DebugInfo),
 		float_to_uint32_sat: boolU8(opts.FloatToUint32Sat),
 		goroot_minor:        C.uint8_t(opts.GOROOTMinor),
+		emit_line_tables:    emitLines,
 		pgo_profile:         cPGOProf,
 		pgo_gen_dir:         cPGOGen,
+		sanitizer:           cSan,
 	}
 	var cres C.llgo2_compile_result
 	var cErr *C.char

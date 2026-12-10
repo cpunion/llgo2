@@ -360,10 +360,16 @@ func (c *Cache) GetOrCompileRuntime(runtimeC, goos, targetFP string, opt backend
 // modular llgo2_rt.c or freestanding llgo2_wasm_rt.c for Wasm/Embedded targets)
 // and caches it by content hash + target + opt level.
 func (c *Cache) GetOrCompileRuntimeForTarget(runtimeC string, spec *target.Spec, targetFP string, opt backend.OptLevel, tmpDir string) (string, error) {
-	return getOrCompileRuntimeForTarget(c, runtimeC, spec, targetFP, opt, tmpDir)
+	return getOrCompileRuntimeForTarget(c, runtimeC, spec, targetFP, opt, "", tmpDir)
 }
 
-func getOrCompileRuntimeForTarget(c *Cache, runtimeC string, spec *target.Spec, targetFP string, opt backend.OptLevel, tmpDir string) (string, error) {
+// GetOrCompileRuntimeForTargetWithSanitizer compiles the C runtime with optional
+// sanitizer runtime annotations (e.g. -DLLGO2_TSAN=1 for -race).
+func (c *Cache) GetOrCompileRuntimeForTargetWithSanitizer(runtimeC string, spec *target.Spec, targetFP string, opt backend.OptLevel, sanitizer string, tmpDir string) (string, error) {
+	return getOrCompileRuntimeForTarget(c, runtimeC, spec, targetFP, opt, sanitizer, tmpDir)
+}
+
+func getOrCompileRuntimeForTarget(c *Cache, runtimeC string, spec *target.Spec, targetFP string, opt backend.OptLevel, sanitizer string, tmpDir string) (string, error) {
 	if runtimeC == "" {
 		return "", nil
 	}
@@ -513,6 +519,13 @@ func getOrCompileRuntimeForTarget(c *Cache, runtimeC string, spec *target.Spec, 
 		extraCCFlags = []string{"-c", optFlag, "-ffunction-sections", "-fdata-sections", "-fvisibility=hidden", "-funwind-tables", "-fexceptions", "-fno-omit-frame-pointer"}
 		if goos == "darwin" {
 			extraCCFlags = append(extraCCFlags, "-mmacosx-version-min=14.0")
+		} else if goos == "linux" {
+			extraCCFlags = append(extraCCFlags, "-fPIC")
+		}
+		if sanitizer == "thread" {
+			extraCCFlags = append(extraCCFlags, "-DLLGO2_TSAN=1")
+		} else if sanitizer == "address" {
+			extraCCFlags = append(extraCCFlags, "-DLLGO2_ASAN=1")
 		}
 	}
 	ccFlagsKey := strings.Join(extraCCFlags, " ")
@@ -872,5 +885,5 @@ func writeAtomic(path string, data []byte) error {
 
 // compileRuntimeForTarget compiles runtimeC into tmpDir without a persistent Cache.
 func compileRuntimeForTarget(runtimeC string, spec *target.Spec, targetFP string, opt backend.OptLevel, tmpDir string) (string, error) {
-	return getOrCompileRuntimeForTarget(nil, runtimeC, spec, targetFP, opt, tmpDir)
+	return getOrCompileRuntimeForTarget(nil, runtimeC, spec, targetFP, opt, "", tmpDir)
 }

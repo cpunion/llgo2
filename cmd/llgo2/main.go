@@ -116,9 +116,24 @@ func main() {
 		}
 	}
 
-	if sub == "test" && (cf.testCPUProfile != "" || cf.testMemProfile != "") {
+	if sub == "test" && (cf.testCPUProfile != "" || cf.testMemProfile != "" || cf.testBlockProfile != "" || cf.testMutexProfile != "" || cf.testTrace != "") {
 		if spec.IsWasm() || spec.Embedded {
-			fatal(fmt.Errorf("-cpuprofile/-memprofile are not supported on %s/%s targets", spec.GOOS, spec.GOARCH))
+			fatal(fmt.Errorf("-cpuprofile/-memprofile/-blockprofile/-mutexprofile/-trace are not supported on %s/%s targets", spec.GOOS, spec.GOARCH))
+		}
+	}
+	sanitizer := ""
+	if cf.raceFlag {
+		sanitizer = "thread"
+	} else if cf.asanFlag {
+		sanitizer = "address"
+	}
+	if sanitizer != "" {
+		if spec.IsWasm() || spec.Embedded || (spec.GOOS != "darwin" && spec.GOOS != "linux") {
+			flagName := "-asan"
+			if cf.raceFlag {
+				flagName = "-race"
+			}
+			fatal(fmt.Errorf("%s is only supported on native darwin/linux targets (got %s/%s)", flagName, spec.GOOS, spec.GOARCH))
 		}
 	}
 	if cf.pclntabLoad != "lazy" && (!spec.IsWasm() || cf.pclntabMode != "external") {
@@ -181,7 +196,7 @@ func main() {
 
 	rtPath := findRuntimeC()
 	if sub == "test" {
-		runTestSubcmd(cf, spec, be, opt, debugInfo, pgoProfile, overlayMap, rtPath, extraLibs, execWrapper, trace)
+		runTestSubcmd(cf, spec, be, opt, debugInfo, pgoProfile, sanitizer, overlayMap, rtPath, extraLibs, execWrapper, trace)
 		return
 	}
 
@@ -192,6 +207,7 @@ func main() {
 		enableLTO:        cf.lto.Enabled(),
 		pgoProfile:       pgoProfile,
 		pgoGenDir:        cf.pgoGenFlag,
+		sanitizer:        sanitizer,
 		debugInfo:        debugInfo,
 		floatToUint32Sat: cf.gcSpec.FloatToUint32Sat,
 		stringOverrides:  cf.ldSpec.StringOverrides,
@@ -385,6 +401,7 @@ func main() {
 			FloatToUint32Sat: cf.gcSpec.FloatToUint32Sat,
 			PGOProfile:       pgoProfile,
 			PGOGenDir:        cf.pgoGenFlag,
+			Sanitizer:        sanitizer,
 		},
 	}
 
@@ -466,6 +483,7 @@ func runTestSubcmd(
 	opt backend.OptLevel,
 	debugInfo bool,
 	pgoProfile string,
+	sanitizer string,
 	overlayMap map[string]string,
 	rtPath string,
 	extraLibs []string,
@@ -486,8 +504,28 @@ func runTestSubcmd(
 		}
 		expanded = append(expanded, dirs...)
 	}
-	if len(expanded) > 1 && (cf.testCPUProfile != "" || cf.testMemProfile != "") {
-		fatal(fmt.Errorf("cannot use -cpuprofile/-memprofile with multiple packages"))
+	if cf.testVet != "" && cf.testVet != "off" {
+		if realGo, gerr := findRealGoTool(); gerr == nil && realGo != "" {
+			vetArgs := []string{"vet"}
+			if cf.testVet != "all" {
+				for _, chk := range strings.Split(cf.testVet, ",") {
+					chk = strings.TrimSpace(chk)
+					if chk != "" {
+						vetArgs = append(vetArgs, "-"+chk)
+					}
+				}
+			}
+			vetArgs = append(vetArgs, patterns...)
+			vcmd := exec.Command(realGo, vetArgs...)
+			vcmd.Stdout = os.Stdout
+			vcmd.Stderr = os.Stderr
+			if verr := vcmd.Run(); verr != nil {
+				fatal(fmt.Errorf("go vet failed: %w", verr))
+			}
+		}
+	}
+	if len(expanded) > 1 && (cf.testCPUProfile != "" || cf.testMemProfile != "" || cf.testBlockProfile != "" || cf.testMutexProfile != "" || cf.testTrace != "") {
+		fatal(fmt.Errorf("cannot use profile/trace output flags with multiple packages"))
 	}
 
 	var testArgs []string
@@ -554,6 +592,44 @@ func runTestSubcmd(
 	if cf.testMemRateSet {
 		testArgs = append(testArgs, fmt.Sprintf("-test.memprofilerate=%d", cf.testMemProfileRate))
 	}
+	if cf.testCPU != "" {
+		testArgs = append(testArgs, "-test.cpu="+cf.testCPU)
+	}
+	if cf.testBlockProfile != "" {
+		testArgs = append(testArgs, "-test.blockprofile="+cf.testBlockProfile)
+	}
+	if cf.testBlockRateSet {
+		testArgs = append(testArgs, fmt.Sprintf("-test.blockprofilerate=%d", cf.testBlockProfileRate))
+	}
+	if cf.testMutexProfile != "" {
+		testArgs = append(testArgs, "-test.mutexprofile="+cf.testMutexProfile)
+	}
+	if cf.testMutexFracSet {
+		testArgs = append(testArgs, fmt.Sprintf("-test.mutexprofilefraction=%d", cf.testMutexProfileFraction))
+	}
+	if cf.testTrace != "" {
+		testArgs = append(testArgs, "-test.trace="+cf.testTrace)
+	}
+	if cf.testFuzz != "" {
+		testArgs = append(testArgs, "-test.fuzz="+cf.testFuzz)
+		if cf.testFuzzCacheDir == "" {
+			fuzzDir := filepath.Join(cacheDir, "fuzz")
+			_ = os.MkdirAll(fuzzDir, 0o755)
+			testArgs = append(testArgs, "-test.fuzzcachedir="+fuzzDir)
+		}
+	}
+	if cf.testFuzzTime != "" {
+		testArgs = append(testArgs, "-test.fuzztime="+cf.testFuzzTime)
+	}
+	if cf.testFuzzMinimizeTime != "" {
+		testArgs = append(testArgs, "-test.fuzzminimizetime="+cf.testFuzzMinimizeTime)
+	}
+	if cf.testFuzzWorker {
+		testArgs = append(testArgs, "-test.fuzzworker")
+	}
+	if cf.testFuzzCacheDir != "" {
+		testArgs = append(testArgs, "-test.fuzzcachedir="+cf.testFuzzCacheDir)
+	}
 	if cf.testPanicOnExit0 {
 		testArgs = append(testArgs, "-test.paniconexit0")
 	}
@@ -567,7 +643,7 @@ func runTestSubcmd(
 		testArgs = append(testArgs, cf.testExtraArgs...)
 	}
 
-	keepBin := cf.testC || cf.outPath != "" || cf.testCPUProfile != "" || cf.testMemProfile != "" || cf.testArtifacts
+	keepBin := cf.testC || cf.outPath != "" || cf.testCPUProfile != "" || cf.testMemProfile != "" || cf.testBlockProfile != "" || cf.testMutexProfile != "" || cf.testTrace != "" || cf.testArtifacts
 	goroot := resolveGOROOT()
 	opts := backend.Options{
 		OptLevel:         opt,
@@ -577,6 +653,7 @@ func runTestSubcmd(
 		FloatToUint32Sat: cf.gcSpec.FloatToUint32Sat,
 		PGOProfile:       pgoProfile,
 		PGOGenDir:        cf.pgoGenFlag,
+		Sanitizer:        sanitizer,
 	}
 	if len(expanded) == 1 {
 		pkgDir := expanded[0]
@@ -674,7 +751,7 @@ func runTestSubcmd(
 			StripEnvGOFLAGS: cf.hasGOFLAGS,
 		}
 	}
-	sharedStd := !cf.lto.Enabled() && !debugInfo && (spec == nil || (!spec.Embedded && (!spec.IsWasm() || spec.WasmProvider == "wasi")))
+	sharedStd := !cf.lto.Enabled() && !debugInfo && sanitizer == "" && (spec == nil || (!spec.Embedded && (!spec.IsWasm() || spec.WasmProvider == "wasi")))
 	overallExit := 0
 	endSpan := trace.span("test:batch", "test", map[string]string{"pkgs": fmt.Sprintf("%d", len(reqs))})
 	_, batchErr := driver.RunTestBatch(context.Background(), reqs, driver.TestBatchOptions{
@@ -845,6 +922,7 @@ type moduleCmdOpts struct {
 	enableLTO        bool
 	pgoProfile       string
 	pgoGenDir        string
+	sanitizer        string
 	debugInfo        bool
 	floatToUint32Sat bool
 	stringOverrides  map[string]string
@@ -930,6 +1008,7 @@ func runModuleCmd(o moduleCmdOpts) {
 			EnableLTO:        o.enableLTO,
 			PGOProfile:       o.pgoProfile,
 			PGOGenDir:        o.pgoGenDir,
+			Sanitizer:        o.sanitizer,
 			FunctionSections: o.opt == backend.OptOz || o.opt == backend.OptOs || o.spec.Embedded || o.spec.IsWasm(),
 			DebugInfo:        o.debugInfo || o.debugArtifactMode == "external",
 			FloatToUint32Sat: o.floatToUint32Sat,

@@ -179,6 +179,7 @@ static inline bool llgo2_can_semacquire(uint32_t* addr) {
         uint32_t cur = __atomic_load_n(addr, __ATOMIC_ACQUIRE);
         if (cur == 0) return false;
         if (__atomic_compare_exchange_n(addr, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            LLGO2_TSAN_ACQUIRE(addr);
             return true;
         }
     }
@@ -351,6 +352,9 @@ finish_wait:
             llgo2_cpu_pause();
         }
         if (w.handed_off || llgo2_can_semacquire(addr)) {
+            if (w.handed_off) {
+                LLGO2_TSAN_ACQUIRE(addr);
+            }
             if (prof_t0 != 0) {
                 int64_t dt = __llgo2_nanotime() - prof_t0;
                 if (dt < 1) dt = 1;
@@ -467,6 +471,7 @@ void __llgo2_sema_release_ex(uint32_t* addr, bool handoff) {
         }
         llgo2_fast_unlock(&g_synctest_sema_mu);
     }
+    LLGO2_TSAN_RELEASE(addr);
     __atomic_fetch_add(addr, 1, __ATOMIC_SEQ_CST);
 #if LLGO2_HAS_OS
     llgo2_sema_root* root = &g_sema_roots[(((uintptr_t)addr) >> 3) & 63u];

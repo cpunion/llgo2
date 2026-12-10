@@ -26,6 +26,8 @@
 #include "llvm/Target/TargetOptions.h"
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
+#include "llvm/Transforms/Instrumentation/AddressSanitizer.h"
+#include "llvm/Transforms/Instrumentation/ThreadSanitizer.h"
 #include "llvm/Transforms/Scalar/DeadStoreElimination.h"
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
 #include "llvm/Transforms/Scalar/SROA.h"
@@ -1107,7 +1109,98 @@ int optimize_and_emit(llgo2_session* sess,
         }
     }
 
-    if (opts->opt_level > 0 || opts->emit_bitcode) {
+    const bool wantASan = (opts->sanitizer != nullptr && std::strcmp(opts->sanitizer, "address") == 0);
+    const bool wantTSan = (opts->sanitizer != nullptr && std::strcmp(opts->sanitizer, "thread") == 0);
+    size_t sanInstrumentedFns = 0;
+    if (wantASan || wantTSan) {
+        if (wantASan) {
+            // Keep compiler-generated RTTI/vtable/GC metadata globals unpadded so
+            // internal/abi casts between *abi.Type and *abi.PtrType/StructType/UncommonType
+            // and LinkOnceODR linker deduplication stay exact.
+            llvm::GlobalValue::SanitizerMetadata noASanMeta;
+            noASanMeta.NoAddress = true;
+            for (llvm::GlobalVariable& GV : mod.globals()) {
+                if (GV.getName().starts_with("__llgo2_") || GV.hasLinkOnceLinkage() || GV.hasWeakLinkage()) {
+                    GV.setSanitizerMetadata(noASanMeta);
+                }
+            }
+        }
+        for (llvm::Function& F : mod) {
+            if (F.isDeclaration() || F.empty()) {
+                continue;
+            }
+            llvm::StringRef nm = F.getName();
+            if (wantASan) {
+                if (F.hasFnAttribute("llgo2-go-fn")) {
+                    F.addFnAttr(llvm::Attribute::SanitizeAddress);
+                    sanInstrumentedFns++;
+                } else {
+                    F.addFnAttr(llvm::Attribute::DisableSanitizerInstrumentation);
+                }
+            } else if (wantTSan) {
+                // Match Go's race detector: instrument user code, stdlib, sync, sync/atomic,
+                // internal/runtime/atomic (Plan 9 .s atomics), and internal/runtime/maps,
+                // while skipping low-level runtime internals. Inside internal/sync (e.g.
+                // Mutex.lockSlow's benign `old := m.state` read before CAS), promote aligned
+                // 32/64-bit plain loads to relaxed atomic loads so TSan keeps 100% of
+                // cmpxchg/atomicrmw happens-before edges without flagging benign spin reads.
+                bool isAtomicAsm = nm.starts_with("internal/runtime/atomic.");
+                bool isExcluded = nm.starts_with("runtime.") ||
+                                  nm.starts_with("internal/runtime/sys.");
+                if ((F.hasFnAttribute("llgo2-go-fn") || isAtomicAsm) && !isExcluded) {
+                    if (nm.starts_with("internal/sync.")) {
+                        for (llvm::BasicBlock& BB : F) {
+                            for (llvm::Instruction& I : BB) {
+                                if (auto* LI = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+                                    if (!LI->isAtomic() && !LI->isVolatile()) {
+                                        llvm::Type* lty = LI->getType();
+                                        if (lty->isIntegerTy(32) || lty->isIntegerTy(64)) {
+                                            uint64_t sz = lty->getIntegerBitWidth() / 8;
+                                            if (LI->getAlign().value() >= sz) {
+                                                LI->setOrdering(llvm::AtomicOrdering::Monotonic);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    F.addFnAttr(llvm::Attribute::SanitizeThread);
+                    sanInstrumentedFns++;
+                } else {
+                    F.addFnAttr(llvm::Attribute::DisableSanitizerInstrumentation);
+                }
+            }
+        }
+    }
+
+    auto promoteO0ScalarPtrAllocas = [&]() {
+        if (opts->opt_level != 0) return;
+        for (llvm::Function& F : mod) {
+            if (F.isDeclaration() || F.empty() || !F.hasFnAttribute("llgo2-go-fn")) {
+                continue;
+            }
+            llvm::SmallVector<llvm::AllocaInst*, 16> ptrAllocas;
+            llvm::BasicBlock& entry = F.getEntryBlock();
+            for (llvm::Instruction& I : entry) {
+                auto* AI = llvm::dyn_cast<llvm::AllocaInst>(&I);
+                if (!AI) continue;
+                if (AI->getMetadata("llgo2.no_gc_root") != nullptr ||
+                    AI->getName().starts_with(".coro.ret")) {
+                    continue;
+                }
+                if (AI->getAllocatedType()->isPointerTy() && llvm::isAllocaPromotable(AI)) {
+                    ptrAllocas.push_back(AI);
+                }
+            }
+            if (!ptrAllocas.empty()) {
+                llvm::DominatorTree DT(F);
+                llvm::PromoteMemToReg(ptrAllocas, DT);
+            }
+        }
+    };
+
+    if (opts->opt_level > 0 || opts->emit_bitcode || sanInstrumentedFns > 0) {
         llvm::LoopAnalysisManager LAM;
         llvm::FunctionAnalysisManager FAM;
         llvm::CGSCCAnalysisManager CGAM;
@@ -1148,7 +1241,7 @@ int optimize_and_emit(llgo2_session* sess,
             } else {
                 auto MPM = PB.buildPerModuleDefaultPipeline(level);
                 MPM.run(mod, MAM);
-                if (opts->opt_level >= 2) {
+                if (opts->opt_level >= 2 && !wantASan && !wantTSan) {
                     run_post_inline_heap_to_stack(mod);
                     if (opts->opt_level <= 3) {
                         run_inline_tlab_alloc(mod, opts->opt_level == 3);
@@ -1156,6 +1249,29 @@ int optimize_and_emit(llgo2_session* sess,
                     }
                 }
             }
+        }
+        if (wantASan && sanInstrumentedFns > 0) {
+            // Lower precise GC frames BEFORE AddressSanitizerPass replaces pointer-bearing
+            // stack allocas with opaque `[N x i8]` redzone buffers (`MyAlloca`), and run
+            // -O0 scalar pointer mem2reg beforehand so dead local pointers don't stay rooted.
+            if (opts->emit_object) {
+                promoteO0ScalarPtrAllocas();
+                run_late_lower_gc_frame(mod);
+            }
+            llvm::ModulePassManager sanPM;
+            llvm::AddressSanitizerOptions asanOpts;
+            // Keep Go stack frames on the real OS stack (required by frame-pointer
+            // unwinding & GC stack scanning) and avoid minor runtime version-tag
+            // mismatches across system clang vs Homebrew LLVM 22.
+            asanOpts.UseAfterReturn = llvm::AsanDetectStackUseAfterReturnMode::Never;
+            asanOpts.InsertVersionCheck = false;
+            sanPM.addPass(llvm::AddressSanitizerPass(asanOpts));
+            sanPM.run(mod, MAM);
+        } else if (wantTSan && sanInstrumentedFns > 0) {
+            llvm::ModulePassManager sanPM;
+            sanPM.addPass(llvm::ModuleThreadSanitizerPass());
+            sanPM.addPass(llvm::createModuleToFunctionPassAdaptor(llvm::ThreadSanitizerPass()));
+            sanPM.run(mod, MAM);
         }
 
         if (!opts->debug_info) {
@@ -1220,29 +1336,8 @@ int optimize_and_emit(llgo2_session* sess,
         // for the entire function activation. Avoid full SROA at -O0 because
         // exploding large struct/array allocas across huge EH graphs (recover.go)
         // causes multi-GB PHI blowups without downstream CFG/InstCombine cleanup.
-        if (opts->opt_level == 0) {
-            for (llvm::Function& F : mod) {
-                if (F.isDeclaration() || F.empty() || !F.hasFnAttribute("llgo2-go-fn")) {
-                    continue;
-                }
-                llvm::SmallVector<llvm::AllocaInst*, 16> ptrAllocas;
-                llvm::BasicBlock& entry = F.getEntryBlock();
-                for (llvm::Instruction& I : entry) {
-                    auto* AI = llvm::dyn_cast<llvm::AllocaInst>(&I);
-                    if (!AI) continue;
-                    if (AI->getMetadata("llgo2.no_gc_root") != nullptr ||
-                        AI->getName().starts_with(".coro.ret")) {
-                        continue;
-                    }
-                    if (AI->getAllocatedType()->isPointerTy() && llvm::isAllocaPromotable(AI)) {
-                        ptrAllocas.push_back(AI);
-                    }
-                }
-                if (!ptrAllocas.empty()) {
-                    llvm::DominatorTree DT(F);
-                    llvm::PromoteMemToReg(ptrAllocas, DT);
-                }
-            }
+        if (opts->opt_level == 0 && !wantASan) {
+            promoteO0ScalarPtrAllocas();
         }
         // 2B Optimized Late-Lower Precise Shadow Stack GC (post-inline, post-SROA, post-TLAB).
         run_late_lower_gc_frame(mod);

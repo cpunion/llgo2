@@ -821,7 +821,9 @@ int llgo2_compile_unit(llgo2_session* sess,
     llvm::DISubroutineType* diFuncTy = nullptr;
     std::unordered_map<uint32_t, llvm::DIType*> diTypeCache;
     bool fullDebug = (opts && opts->debug_info != 0);
-    bool emitLines = fullDebug || (!ul.is_wasm && opts && opts->emit_object != 0);
+    bool emitLines = fullDebug || (!ul.is_wasm && opts && (
+        opts->emit_line_tables > 0 ||
+        (opts->emit_line_tables == 0 && opts->emit_object != 0)));
     if (emitLines) {
         mod.addModuleFlag(llvm::Module::Warning, "Debug Info Version", llvm::DEBUG_METADATA_VERSION);
         mod.addModuleFlag(llvm::Module::Warning, "Dwarf Version", 4);

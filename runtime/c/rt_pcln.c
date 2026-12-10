@@ -1020,6 +1020,145 @@ static size_t            g_pcln_len = 0;
 static llgo2_pcln_pool*  g_pcln_pools = NULL;
 static uint32_t          g_pcln_npools = 0;
 static uint32_t          g_pcln_pools_cap = 0;
+
+// External native `.pcln` sidecar ("LLGO2EP1") loaded lazily when embedded pclntab
+// is absent (`-pclntab=external`), giving lean release binaries full O(log N)
+// symbol + file:line resolution for runtime.Caller / pprof without binary bloat.
+typedef struct {
+    uintptr_t   start;
+    uintptr_t   end;
+    const char* name;
+    uint32_t    rows_start;
+    uint32_t    nrows;
+    uint8_t     is_wrapper;
+} llgo2_ext_pcln_entry;
+
+typedef struct {
+    uint32_t rel_pc;
+    uint32_t file_idx;
+    uint32_t line;
+} llgo2_ext_pcln_row;
+
+static uint8_t*              g_ext_pcln_buf = NULL;
+static llgo2_ext_pcln_entry* g_ext_pcln_entries = NULL;
+static size_t                g_ext_pcln_len = 0;
+static const uint32_t*       g_ext_pcln_file_offs = NULL;
+static uint32_t              g_ext_pcln_nfiles = 0;
+static const llgo2_ext_pcln_row* g_ext_pcln_rows = NULL;
+static uint32_t              g_ext_pcln_nrows = 0;
+static const char*           g_ext_pcln_strtab = NULL;
+static uint32_t              g_ext_pcln_strtab_len = 0;
+
+#if defined(__linux__) && UINTPTR_MAX > 0xFFFFFFFFu
+extern const char __ehdr_start[] __attribute__((weak, visibility("hidden")));
+#endif
+
+static void pcln_try_load_external(void) {
+#if (defined(__APPLE__) || defined(__linux__)) && UINTPTR_MAX > 0xFFFFFFFFu
+    char path_buf[1024];
+    const char* sidecar = getenv("LLGO2_PCLN_PATH");
+    if (!sidecar || !sidecar[0]) {
+        extern int64_t __llgo2_executable_path(char* buf, int64_t cap);
+        int64_t elen = __llgo2_executable_path(path_buf, (int64_t)(sizeof(path_buf) - 6));
+        if (elen <= 0 || elen >= (int64_t)(sizeof(path_buf) - 6)) return;
+        memcpy(path_buf + elen, ".pcln", 6);
+        sidecar = path_buf;
+    }
+    int fd = open(sidecar, O_RDONLY);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 28 || st.st_size > (off_t)(256 * 1024 * 1024)) {
+        close(fd);
+        return;
+    }
+    size_t fsz = (size_t)st.st_size;
+    uint8_t* buf = (uint8_t*)malloc(fsz);
+    if (!buf) {
+        close(fd);
+        return;
+    }
+    size_t got = 0;
+    while (got < fsz) {
+        ssize_t n = read(fd, buf + got, fsz - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    if (got != fsz || memcmp(buf, "LLGO2EP1", 8) != 0) {
+        free(buf);
+        return;
+    }
+    uint32_t hdr_flags = 0, nentries = 0, nfiles = 0, nrows = 0, strtab_len = 0;
+    memcpy(&hdr_flags, buf + 8, 4);
+    memcpy(&nentries, buf + 12, 4);
+    memcpy(&nfiles, buf + 16, 4);
+    memcpy(&nrows, buf + 20, 4);
+    memcpy(&strtab_len, buf + 24, 4);
+    size_t need = 28u + (size_t)nentries * 24u + (size_t)nfiles * 4u + (size_t)nrows * 12u + (size_t)strtab_len;
+    if (need > fsz || strtab_len == 0 || buf[fsz - 1] != '\0' || nentries == 0) {
+        free(buf);
+        return;
+    }
+    uintptr_t base = 0;
+#if defined(__APPLE__)
+    (void)hdr_flags;
+    base = (uintptr_t)&_mh_execute_header;
+#elif defined(__linux__)
+    base = (hdr_flags & 1u) ? (uintptr_t)__ehdr_start : 0u;
+#endif
+    llgo2_ext_pcln_entry* arr = (llgo2_ext_pcln_entry*)malloc((size_t)nentries * sizeof(llgo2_ext_pcln_entry));
+    if (!arr) {
+        free(buf);
+        return;
+    }
+    const uint8_t* ent_p = buf + 28u;
+    const uint32_t* foffs = (const uint32_t*)(ent_p + (size_t)nentries * 24u);
+    const llgo2_ext_pcln_row* rows_p = (const llgo2_ext_pcln_row*)((const uint8_t*)foffs + (size_t)nfiles * 4u);
+    const char* strtab = (const char*)((const uint8_t*)rows_p + (size_t)nrows * 12u);
+    size_t out_n = 0;
+    for (uint32_t i = 0; i < nentries; i++) {
+        uint64_t rva = 0;
+        uint32_t sf = 0, name_off = 0, rstart = 0, nr = 0;
+        memcpy(&rva, ent_p + (size_t)i * 24u + 0u, 8);
+        memcpy(&sf, ent_p + (size_t)i * 24u + 8u, 4);
+        memcpy(&name_off, ent_p + (size_t)i * 24u + 12u, 4);
+        memcpy(&rstart, ent_p + (size_t)i * 24u + 16u, 4);
+        memcpy(&nr, ent_p + (size_t)i * 24u + 20u, 4);
+        uint32_t fsz_ent = sf & 0x3FFFFFFFu;
+        if (fsz_ent == 0 || name_off >= strtab_len) continue;
+        if (rstart > nrows || nr > nrows - rstart) { rstart = 0; nr = 0; }
+        arr[out_n].start = base + (uintptr_t)rva;
+        arr[out_n].end = arr[out_n].start + (uintptr_t)fsz_ent;
+        arr[out_n].name = strtab + name_off;
+        arr[out_n].rows_start = rstart;
+        arr[out_n].nrows = nr;
+        arr[out_n].is_wrapper = (sf & 0x40000000u) != 0 ? 1u : 0u;
+        out_n++;
+    }
+    g_ext_pcln_buf = buf;
+    g_ext_pcln_file_offs = foffs;
+    g_ext_pcln_nfiles = nfiles;
+    g_ext_pcln_rows = rows_p;
+    g_ext_pcln_nrows = nrows;
+    g_ext_pcln_strtab = strtab;
+    g_ext_pcln_strtab_len = strtab_len;
+    g_ext_pcln_entries = arr;
+    g_ext_pcln_len = out_n;
+#endif
+}
+
+static inline const llgo2_ext_pcln_entry* ext_pcln_find_entry(uintptr_t pc) {
+    if (!g_ext_pcln_entries || g_ext_pcln_len == 0) return NULL;
+    size_t lo = 0, hi = g_ext_pcln_len;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (g_ext_pcln_entries[mid].start <= pc) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo == 0) return NULL;
+    const llgo2_ext_pcln_entry* e = &g_ext_pcln_entries[lo - 1];
+    return (pc >= e->start && pc < e->end) ? e : NULL;
+}
 #if LLGO2_HAS_OS
 static llgo2_os_once_t   g_pcln_once = LLGO2_OS_ONCE_INIT;
 #else
@@ -1124,7 +1263,10 @@ static void pcln_init_once(void) {
         }
     }
 #endif
-    if (!disk || count == 0) return;
+    if (!disk || count == 0) {
+        pcln_try_load_external();
+        return;
+    }
 
     llgo2_pcln_entry* arr = (llgo2_pcln_entry*)malloc(count * sizeof(llgo2_pcln_entry));
     if (!arr) return;
@@ -1212,8 +1354,10 @@ static inline const llgo2_pcln_entry* pcln_find_entry(uintptr_t pc) {
 static int llgo2_pcln_classify_pc(uintptr_t raw_pc) {
     if (!raw_pc) return -1;
     const llgo2_pcln_entry* e = pcln_find_entry(raw_pc - 1u);
-    if (!e) return -1;
-    return e->is_wrapper != 0 ? 1 : 0;
+    if (e) return e->is_wrapper != 0 ? 1 : 0;
+    const llgo2_ext_pcln_entry* ee = ext_pcln_find_entry(raw_pc - 1u);
+    if (ee) return ee->is_wrapper != 0 ? 1 : 0;
+    return -1;
 }
 
 static inline void pcln_ensure_init(void) {
@@ -1226,13 +1370,14 @@ static inline void pcln_ensure_init(void) {
 
 bool __llgo2_pcln_has_entries(void) {
     pcln_ensure_init();
-    return g_pcln_entries != NULL && g_pcln_len > 0;
+    return (g_pcln_entries != NULL && g_pcln_len > 0) ||
+           (g_ext_pcln_entries != NULL && g_ext_pcln_len > 0);
 }
 
 bool __llgo2_pcln_contains_pc(uintptr_t raw_pc) {
     if (!raw_pc) return false;
     pcln_ensure_init();
-    return pcln_find_entry(raw_pc - 1u) != NULL;
+    return pcln_find_entry(raw_pc - 1u) != NULL || ext_pcln_find_entry(raw_pc - 1u) != NULL;
 }
 
 LLGO2_COLD_SIZE int64_t __llgo2_pc_file_line(uintptr_t pc, char* file_out, int64_t file_cap, int64_t* line_out, uintptr_t* entry_out) {
@@ -1241,7 +1386,34 @@ LLGO2_COLD_SIZE int64_t __llgo2_pc_file_line(uintptr_t pc, char* file_out, int64
     if (!pc) return 0;
     pcln_ensure_init();
     const llgo2_pcln_entry* e = pcln_find_entry(pc);
-    if (!e) return 0;
+    if (!e) {
+        const llgo2_ext_pcln_entry* ee = ext_pcln_find_entry(pc);
+        if (!ee) return 0;
+        if (entry_out) *entry_out = ee->start;
+        if (ee->nrows == 0) return 0;
+        uint32_t rel = (uint32_t)(pc - ee->start);
+        uint32_t lo = 0, hi = ee->nrows;
+        const llgo2_ext_pcln_row* rows = g_ext_pcln_rows + ee->rows_start;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2;
+            if (rows[mid].rel_pc <= rel) lo = mid + 1;
+            else hi = mid;
+        }
+        const llgo2_ext_pcln_row* r = &rows[lo > 0 ? lo - 1 : 0];
+        if (line_out) *line_out = (int64_t)r->line;
+        if (r->file_idx == 0 || r->file_idx >= g_ext_pcln_nfiles || !file_out || file_cap <= 0) {
+            return 0;
+        }
+        uint32_t foff = g_ext_pcln_file_offs[r->file_idx];
+        if (foff >= g_ext_pcln_strtab_len) return 0;
+        const char* fstr = g_ext_pcln_strtab + foff;
+        size_t flen = strlen(fstr);
+        int64_t n = (int64_t)flen;
+        if (n >= file_cap) n = file_cap - 1;
+        memcpy(file_out, fstr, (size_t)n);
+        file_out[n] = '\0';
+        return n;
+    }
 
     uint32_t cur_file_idx = 0;
     int64_t cur_line = 0;
@@ -1450,7 +1622,6 @@ static llgo2_elf_sym_ent* g_elf_syms = NULL;
 static size_t             g_elf_syms_len = 0;
 static char*              g_elf_strtab = NULL;
 static llgo2_os_once_t    g_elf_syms_once = LLGO2_OS_ONCE_INIT;
-extern const char         __ehdr_start[] __attribute__((weak, visibility("hidden")));
 
 static int elf_sym_cmp(const void* a, const void* b) {
     uintptr_t sa = ((const llgo2_elf_sym_ent*)a)->start;
@@ -1611,24 +1782,34 @@ int64_t __llgo2_dladdr_name(uintptr_t pc, char* out, int64_t cap, uintptr_t* ent
     }
     const char* s = NULL;
     uintptr_t resolved_entry = 0;
+    pcln_ensure_init();
+    if (g_ext_pcln_entries && g_ext_pcln_len > 0) {
+        const llgo2_ext_pcln_entry* ee = ext_pcln_find_entry(pc);
+        if (ee && ee->name && ee->name[0]) {
+            resolved_entry = ee->start;
+            s = ee->name;
+        }
+    }
 #if defined(_WIN32) && UINTPTR_MAX > 0xFFFFFFFFu
-    s = pe_symtab_lookup(pc, &resolved_entry);
+    if (!s) s = pe_symtab_lookup(pc, &resolved_entry);
 #else
-    Dl_info info;
-    memset(&info, 0, sizeof(info));
-    bool has_dl = (dladdr((const void*)pc, &info) != 0);
-    if (has_dl && info.dli_sname) {
-        resolved_entry = (uintptr_t)info.dli_saddr;
-        s = info.dli_sname;
-    }
-#if defined(__linux__) && UINTPTR_MAX > 0xFFFFFFFFu
     if (!s) {
-        s = elf_symtab_lookup(pc, &resolved_entry);
-    }
+        Dl_info info;
+        memset(&info, 0, sizeof(info));
+        bool has_dl = (dladdr((const void*)pc, &info) != 0);
+        if (has_dl && info.dli_sname) {
+            resolved_entry = (uintptr_t)info.dli_saddr;
+            s = info.dli_sname;
+        }
+#if defined(__linux__) && UINTPTR_MAX > 0xFFFFFFFFu
+        if (!s) {
+            s = elf_symtab_lookup(pc, &resolved_entry);
+        }
 #endif
-    if (!s && has_dl) {
-        resolved_entry = (uintptr_t)info.dli_saddr;
-        s = info.dli_fname;
+        if (!s && has_dl) {
+            resolved_entry = (uintptr_t)info.dli_saddr;
+            s = info.dli_fname;
+        }
     }
 #endif
     if (entry_out) *entry_out = resolved_entry;

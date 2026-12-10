@@ -1285,12 +1285,14 @@ static __attribute__((noinline)) llgo2_gc_span* gc_refill_bin_slow(llgo2_tls_mca
 #endif
             llgo2_gc_span* ps = g_gc_partial_spans[bin];
             if (ps != NULL) {
+                LLGO2_TSAN_ACQUIRE(ps);
                 g_gc_partial_spans[bin] = ps->bin_next;
                 ps->bin_next = NULL;
                 ps->in_mcache = 1;
                 mc->active[bin] = ps;
                 for (int k = 0; k < partial_extra && g_gc_partial_spans[bin] != NULL; k++) {
                     llgo2_gc_span* rs = g_gc_partial_spans[bin];
+                    LLGO2_TSAN_ACQUIRE(rs);
                     g_gc_partial_spans[bin] = rs->bin_next;
                     rs->in_mcache = 1;
                     rs->bin_next = mc->bin_reserve[bin];
@@ -2777,6 +2779,7 @@ static void gc_sweep_span_small(llgo2_gc_span* s) {
     s->sweep_freed = (uint16_t)freed;
     s->scan_word = first_free_word;
     s->cur_free_mask = first_free_mask;
+    LLGO2_TSAN_RELEASE(s);
 }
 
 static void gc_worker_sweep_loop(size_t total_spans) {
@@ -3475,7 +3478,10 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_stw_enter(gc_stw_state*
                     }
                     still_safe = false;
                 }
-                if (still_safe) break;
+                if (still_safe) {
+                    LLGO2_TSAN_ACQUIRE(&g_gc_stw_active);
+                    break;
+                }
 
                 llgo2_m_states_unlock();
                 __llgo2_coro_pool_unlock();

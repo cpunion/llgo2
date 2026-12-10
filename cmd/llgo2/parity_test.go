@@ -155,6 +155,14 @@ func main() {
 import "testing"
 func TestAlpha(t *testing.T) {}
 func TestBeta(t *testing.T)  {}
+func FuzzEcho(f *testing.F) {
+	f.Add(1, 2)
+	f.Fuzz(func(t *testing.T, a, b int) {
+		if a+b != b+a {
+			t.Fatalf("mismatch %d %d", a, b)
+		}
+	})
+}
 `
 	if err := os.WriteFile(filepath.Join(testDir, "p_test.go"), []byte(testSrc), 0o644); err != nil {
 		t.Fatal(err)
@@ -176,21 +184,40 @@ func TestBeta(t *testing.T)  {}
 		t.Fatalf("llgo2 test -list failed: err=%v out=%q", err, out)
 	}
 
+	// 8b. Wave 4 `llgo2 test` flags: -cpu, -vet=off, -blockprofile, -mutexprofile, -trace.
+	profDir := t.TempDir()
+	out, err = runCLI(t, bin, rootDir, testDir, []string{"LLGO2_CACHE=" + cacheDir},
+		"test", "-cpu=1,2", "-vet=off",
+		"-blockprofile="+filepath.Join(profDir, "blk.prof"),
+		"-mutexprofile="+filepath.Join(profDir, "mtx.prof"),
+		"-trace="+filepath.Join(profDir, "tr.out"),
+		"-run=TestAlpha", ".")
+	if err != nil {
+		t.Fatalf("llgo2 test Wave 4 flags (-cpu/-vet/-blockprofile/-mutexprofile/-trace) failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "PASS") {
+		t.Fatalf("expected PASS with Wave 4 test flags, got:\n%s", out)
+	}
+	if runtime.GOOS != "windows" {
+		out, err = runCLI(t, bin, rootDir, testDir, []string{"LLGO2_CACHE=" + cacheDir},
+			"test", "-fuzz=FuzzEcho", "-fuzztime=10x", "-parallel=2", ".")
+		if err != nil || !strings.Contains(out, "PASS") {
+			t.Fatalf("llgo2 test -fuzz failed: err=%v\n%s", err, out)
+		}
+	}
+
 	// 9. Early rejection contracts (CLI & GOFLAGS).
 	rejectCases := [][]string{
 		{"build", "-O1", "-O2", "."},
+		{"build", "-race", "-asan", "."},
 		{"build", "-lto-pass-plugin=/tmp/p.so", "."},
 		{"build", "-msan", "."},
 		{"build", "-gcflags=-live", "."},
 		{"run", "example.com/pkg@v1.0.0"},
 		{"run", "p_test.go"},
 		{"install", "example.com/pkg@v1.0.0"},
-		{"test", "-cpu=2", "."},
-		{"test", "-fuzz=FuzzX", "."},
 		{"test", "-memprofilerate=2", "."},
-		{"test", "-trace=t.out", "."},
 		{"test", "-buildmode=c-archive", "."},
-		{"test", ".", "-args", "-test.cpu=2"},
 		{"clean", "./does-not-exist"},
 	}
 	for _, args := range rejectCases {

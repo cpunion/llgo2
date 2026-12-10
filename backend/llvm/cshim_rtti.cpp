@@ -1940,7 +1940,7 @@ void emit_module_epilogue(llgo2_session* sess,
         cb.CreateRetVoid();
         auto* ctorElemTy = llvm::StructType::get(sess->ctx, {i32Ty, ptrTy, ptrTy});
         auto* ctorElem = llvm::ConstantStruct::get(ctorElemTy, {
-            llvm::ConstantInt::get(i32Ty, 65535), ctorFn, llvm::ConstantPointerNull::get(ptrTy),
+            llvm::ConstantInt::get(i32Ty, 65534), ctorFn, llvm::ConstantPointerNull::get(ptrTy),
         });
         auto* ctorArrTy = llvm::ArrayType::get(ctorElemTy, 1);
         new llvm::GlobalVariable(
@@ -2010,13 +2010,6 @@ void emit_module_epilogue(llgo2_session* sess,
                     mod, ptrTy, true, llvm::GlobalValue::ExternalLinkage, pfxStrGV, "__llgo2_main_pkg_prefix");
             }
         }
-        auto* cMain = llvm::Function::Create(
-            llvm::FunctionType::get(i32Ty, {i32Ty, ptrTy}, false),
-            llvm::Function::ExternalLinkage, "main", &mod);
-        llvm::IRBuilder<> mb(llvm::BasicBlock::Create(sess->ctx, "entry", cMain));
-        if (need_rt_init) mb.CreateCall(ul.getOrDeclareRuntime("__llgo2_rt_init"));
-        if (uses_args) mb.CreateCall(ul.getOrDeclareRuntime("__llgo2_rt_init_args"), {cMain->getArg(0), cMain->getArg(1)});
-
         auto resolveVoidFn = [&](const std::string& sym) -> llvm::Function* {
             if (auto it = ul.funcs_by_sym.find(sym); it != ul.funcs_by_sym.end()) return it->second;
             auto* f = llvm::Function::Create(llvm::FunctionType::get(voidTy, false),
@@ -2024,44 +2017,86 @@ void emit_module_epilogue(llgo2_session* sess,
             ul.funcs_by_sym[sym] = f;
             return f;
         };
-        llvm::Function* goMain = resolveVoidFn(entry_main);
-        if (!need_rt_init && !uses_args && !entry_main_is_coro && init_syms.empty()) {
-            mb.CreateCall(goMain);
-            mb.CreateRet(llvm::ConstantInt::get(i32Ty, 0));
-        } else {
-            auto* rtMainTy = llvm::FunctionType::get(voidTy, false);
-            auto* rtMainFn = llvm::Function::Create(rtMainTy, llvm::GlobalValue::ExternalLinkage, "runtime.main", &mod);
-            rtMainFn->addFnAttr(llvm::Attribute::NoInline);
-            rtMainFn->addFnAttr("frame-pointer", "all");
-            {
-                llvm::IRBuilder<> rb(llvm::BasicBlock::Create(sess->ctx, "entry", rtMainFn));
-                for (const auto& isym : init_syms) {
-                    rb.CreateCall(resolveVoidFn(isym));
-                    if (ul.isNativeGoGC() && uses_conc) {
-                        rb.CreateCall(ul.getOrDeclareRuntime("__llgo2_run_init_susp"));
+
+        if (entry_main == "__llgo2_lib_init") {
+            // Library build (-buildmode=c-archive / c-shared): initialize Go runtime &
+            // package init() functions via a native constructor without defining C main().
+            auto* libCtor = llvm::Function::Create(
+                llvm::FunctionType::get(voidTy, false),
+                llvm::GlobalValue::InternalLinkage, "__llgo2_lib_ctor", &mod);
+            llvm::IRBuilder<> lb(llvm::BasicBlock::Create(sess->ctx, "entry", libCtor));
+            if (need_rt_init) lb.CreateCall(ul.getOrDeclareRuntime("__llgo2_rt_init"));
+            for (const auto& isym : init_syms) {
+                lb.CreateCall(resolveVoidFn(isym));
+                if (ul.isNativeGoGC() && uses_conc) {
+                    lb.CreateCall(ul.getOrDeclareRuntime("__llgo2_run_init_susp"));
+                }
+            }
+            lb.CreateRetVoid();
+            auto* ctorElemTy = llvm::StructType::get(sess->ctx, {i32Ty, ptrTy, ptrTy});
+            llvm::SmallVector<llvm::Constant*, 4> elems;
+            if (auto* existing = mod.getGlobalVariable("llvm.global_ctors")) {
+                if (auto* arr = llvm::dyn_cast_or_null<llvm::ConstantArray>(existing->getInitializer())) {
+                    for (unsigned i = 0; i < arr->getNumOperands(); i++) {
+                        elems.push_back(arr->getOperand(i));
                     }
                 }
-                if (entry_main_is_coro) rb.CreateCall(ul.getOrDeclareRuntime("__llgo2_sched_begin_main"));
-                rb.CreateCall(goMain);
-                if (entry_main_is_coro) rb.CreateCall(ul.getOrDeclareRuntime("__llgo2_sched_run"));
-                rb.CreateRetVoid();
+                existing->eraseFromParent();
             }
-            auto* rtGoexitFn = llvm::Function::Create(rtMainTy, llvm::GlobalValue::ExternalLinkage, "runtime.goexit", &mod);
-            rtGoexitFn->addFnAttr(llvm::Attribute::NoInline);
-            rtGoexitFn->addFnAttr("frame-pointer", "all");
-            {
-                llvm::IRBuilder<> gb(llvm::BasicBlock::Create(sess->ctx, "entry", rtGoexitFn));
-                gb.CreateCall(rtMainFn);
-                gb.CreateRetVoid();
+            elems.push_back(llvm::ConstantStruct::get(ctorElemTy, {
+                llvm::ConstantInt::get(i32Ty, 65535), libCtor, llvm::ConstantPointerNull::get(ptrTy),
+            }));
+            auto* ctorArrTy = llvm::ArrayType::get(ctorElemTy, elems.size());
+            new llvm::GlobalVariable(
+                mod, ctorArrTy, false, llvm::GlobalValue::AppendingLinkage,
+                llvm::ConstantArray::get(ctorArrTy, elems), "llvm.global_ctors");
+        } else {
+            auto* cMain = llvm::Function::Create(
+                llvm::FunctionType::get(i32Ty, {i32Ty, ptrTy}, false),
+                llvm::Function::ExternalLinkage, "main", &mod);
+            llvm::IRBuilder<> mb(llvm::BasicBlock::Create(sess->ctx, "entry", cMain));
+            if (need_rt_init) mb.CreateCall(ul.getOrDeclareRuntime("__llgo2_rt_init"));
+            if (uses_args) mb.CreateCall(ul.getOrDeclareRuntime("__llgo2_rt_init_args"), {cMain->getArg(0), cMain->getArg(1)});
+
+            llvm::Function* goMain = resolveVoidFn(entry_main);
+            if (!need_rt_init && !uses_args && !entry_main_is_coro && init_syms.empty()) {
+                mb.CreateCall(goMain);
+                mb.CreateRet(llvm::ConstantInt::get(i32Ty, 0));
+            } else {
+                auto* rtMainTy = llvm::FunctionType::get(voidTy, false);
+                auto* rtMainFn = llvm::Function::Create(rtMainTy, llvm::GlobalValue::ExternalLinkage, "runtime.main", &mod);
+                rtMainFn->addFnAttr(llvm::Attribute::NoInline);
+                rtMainFn->addFnAttr("frame-pointer", "all");
+                {
+                    llvm::IRBuilder<> rb(llvm::BasicBlock::Create(sess->ctx, "entry", rtMainFn));
+                    for (const auto& isym : init_syms) {
+                        rb.CreateCall(resolveVoidFn(isym));
+                        if (ul.isNativeGoGC() && uses_conc) {
+                            rb.CreateCall(ul.getOrDeclareRuntime("__llgo2_run_init_susp"));
+                        }
+                    }
+                    if (entry_main_is_coro) rb.CreateCall(ul.getOrDeclareRuntime("__llgo2_sched_begin_main"));
+                    rb.CreateCall(goMain);
+                    if (entry_main_is_coro) rb.CreateCall(ul.getOrDeclareRuntime("__llgo2_sched_run"));
+                    rb.CreateRetVoid();
+                }
+                auto* rtGoexitFn = llvm::Function::Create(rtMainTy, llvm::GlobalValue::ExternalLinkage, "runtime.goexit", &mod);
+                rtGoexitFn->addFnAttr(llvm::Attribute::NoInline);
+                rtGoexitFn->addFnAttr("frame-pointer", "all");
+                {
+                    llvm::IRBuilder<> gb(llvm::BasicBlock::Create(sess->ctx, "entry", rtGoexitFn));
+                    gb.CreateCall(rtMainFn);
+                    gb.CreateRetVoid();
+                }
+                mb.CreateCall(rtGoexitFn);
+                if (!entry_main_is_coro && ul.isNativeGoGC() && uses_conc) {
+                    mb.CreateCall(ul.getOrDeclareRuntime("__llgo2_rt_exit_main"));
+                }
+                if (ul.isNativeGoGC() && !has_pgo_gen) {
+                    mb.CreateCall(ul.getOrDeclareRuntime("__llgo2_exit_fast"), {llvm::ConstantInt::get(i32Ty, 0)});
+                }
+                mb.CreateRet(llvm::ConstantInt::get(i32Ty, 0));
             }
-            mb.CreateCall(rtGoexitFn);
-            if (!entry_main_is_coro && ul.isNativeGoGC() && uses_conc) {
-                mb.CreateCall(ul.getOrDeclareRuntime("__llgo2_rt_exit_main"));
-            }
-            if (ul.isNativeGoGC() && !has_pgo_gen) {
-                mb.CreateCall(ul.getOrDeclareRuntime("__llgo2_exit_fast"), {llvm::ConstantInt::get(i32Ty, 0)});
-            }
-            mb.CreateRet(llvm::ConstantInt::get(i32Ty, 0));
         }
     }
 

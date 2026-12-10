@@ -72,9 +72,11 @@ static inline void chan_lock(llgo2_chan* ch) {
     if (__builtin_expect(g_multi_core || atomic_load_explicit(&g_gmp_active, memory_order_relaxed) != 0u, 1)) {
         llgo2_fast_lock(&ch->mu);
     }
+    LLGO2_TSAN_ACQUIRE(ch);
 }
 
 static inline void chan_unlock(llgo2_chan* ch) {
+    LLGO2_TSAN_RELEASE(ch);
     if (__builtin_expect(g_multi_core || atomic_load_explicit(&g_gmp_active, memory_order_relaxed) != 0u, 1)) {
         llgo2_fast_unlock(&ch->mu);
     }
