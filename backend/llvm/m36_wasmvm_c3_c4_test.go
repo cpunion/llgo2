@@ -373,5 +373,27 @@ func AllocMed96(p *int64) *Med96 {
 			t.Fatalf("expected inline TLAB (@__llgo2_alloc_tlab_slow) for 96B scan struct:\n%s", res.IR)
 		}
 	}
+
+	// Verify 64-bit Windows emits Win64 SEH uwtable (.pdata/.xdata) for Go functions so
+	// RtlVirtualUnwind in runtime.Callers / mprof / panic tracebacks unwinds cleanly.
+	if winSpec, err := target.Resolve("windows", "amd64", ""); err == nil {
+		if winBe, err := llvm.New(winSpec, backend.OptO2, false); err == nil {
+			defer winBe.Close()
+			winRes, err := driver.CompilePackage(driver.CompileRequest{
+				PkgPath:   "m36win64",
+				GoVersion: "go1.26",
+				Target:    winSpec,
+				Sources:   []frontend.SourceFile{{Name: "p.go", Src: "package m36win64\n\nfunc F(x int) int { return x + 1 }\n"}},
+				Backend:   winBe,
+				Opts:      backend.Options{OptLevel: backend.OptO2, EmitIR: true, EmitObject: false},
+			})
+			if err != nil {
+				t.Fatalf("CompilePackage(windows/amd64) failed: %v", err)
+			}
+			if !strings.Contains(winRes.IR, "uwtable") {
+				t.Fatalf("expected uwtable attribute in windows/amd64 IR for .pdata/.xdata unwind info:\n%s", winRes.IR)
+			}
+		}
+	}
 	t.Logf("C3 TLAB PASSED: %s", got)
 }

@@ -303,6 +303,7 @@ LLGO2_RT_DEF int64_t llgo2_win64_walk_frames(uintptr_t* pcs, uintptr_t* fps, int
         if (sp == 0 || (sp & 7u) != 0) break;
         if (stack_lo != 0 && sp < stack_lo) break;
         if (stack_hi != 0 && sp + 8u > stack_hi) break;
+        if (ctx.Rip < 0x10000u) break;
         DWORD64 lookup_rip = (step > 0 && ctx.Rip > 0) ? (ctx.Rip - 1u) : ctx.Rip;
         DWORD64 image_base = 0;
         PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(lookup_rip, &image_base, NULL);
@@ -322,8 +323,9 @@ LLGO2_RT_DEF int64_t llgo2_win64_walk_frames(uintptr_t* pcs, uintptr_t* fps, int
             if (fps) fps[n] = (uintptr_t)ctx.Rsp;
             n++;
         }
-        if (ctx.Rip == 0) break;
+        if (ctx.Rip < 0x10000u) break;
         if (prev_sp != 0 && (uintptr_t)ctx.Rsp < prev_sp) break;
+        if (prev_sp != 0 && (uintptr_t)ctx.Rsp == prev_sp && (uintptr_t)ctx.Rip == prev_pc) break;
         if (stack_hi != 0 && (uintptr_t)ctx.Rsp > stack_hi) break;
         prev_sp = (uintptr_t)ctx.Rsp;
         prev_pc = (uintptr_t)ctx.Rip;

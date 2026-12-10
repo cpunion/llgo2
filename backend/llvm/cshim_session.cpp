@@ -1038,6 +1038,18 @@ int optimize_and_emit(llgo2_session* sess,
         }
     }
 
+    auto ensureWin64UWTable = [&]() {
+        const llvm::Triple& modTriple = mod.getTargetTriple();
+        if (modTriple.isOSWindows() && modTriple.isArch64Bit()) {
+            for (llvm::Function& F : mod) {
+                if (!F.isDeclaration() && !F.hasUWTable()) {
+                    F.setUWTableKind(llvm::UWTableKind::Sync);
+                }
+            }
+        }
+    };
+    ensureWin64UWTable();
+
     if (sess->tm) {
         llvm::StringRef cpu = sess->tm->getTargetCPU();
         llvm::StringRef feats = sess->tm->getTargetFeatureString();
@@ -1200,6 +1212,7 @@ int optimize_and_emit(llgo2_session* sess,
         }
         // 2B Optimized Late-Lower Precise Shadow Stack GC (post-inline, post-SROA, post-TLAB).
         run_late_lower_gc_frame(mod);
+        ensureWin64UWTable();
         llvm::SmallVector<char, 0> objBuf;
         llvm::raw_svector_ostream objOS(objBuf);
         llvm::legacy::PassManager codegenPM;
