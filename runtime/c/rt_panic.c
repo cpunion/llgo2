@@ -1084,7 +1084,7 @@ LLGO2_RT_DEF void panic_throw_c_runtime_error(const char* msg) {
     __llgo2_panic_throw((void*)&err_rtype.rt, s);
 }
 
-void __llgo2_panic_wrap(void) {
+LLGO2_PANIC_FN void __llgo2_panic_wrap(void) {
 #if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
     void* ret = __builtin_return_address(0);
     if (ret) {
@@ -1198,7 +1198,7 @@ void __llgo2_panic_fault(uintptr_t fault_addr) {
 #endif
 }
 
-void __llgo2_panic_shift(void) {
+LLGO2_PANIC_FN void __llgo2_panic_shift(void) {
     panic_throw_c_runtime_error("runtime error: negative shift amount");
 }
 
@@ -1228,7 +1228,7 @@ static void panic_throw_type_assert_error(const char* msg) {
 }
 
 LLGO2_COLD_SIZE
-void __llgo2_panic_type_assert(const char* iface_name, const void* actual_rt_raw, const char* target_name,
+LLGO2_PANIC_FN void __llgo2_panic_type_assert(const char* iface_name, const void* actual_rt_raw, const char* target_name,
                                const char** req_names, const int64_t* req_lens, int64_t num_req,
                                const void* target_rt_raw) {
     const llgo2_rtype* rt = (const llgo2_rtype*)actual_rt_raw;

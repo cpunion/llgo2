@@ -98,9 +98,37 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 				if i < len(e.FieldInits) {
 					slIdx = int64(e.FieldInits[i])
 				}
+				elem := &e.Args[i]
+				// OpSliceMake returns zeroed backing memory: skip pure zero element
+				// initializers and initialize struct literal elements field-by-field
+				// directly into the slice element (eliminating temp allocs and zero WBs).
+				if elem.Kind == hir.ExprConstNil ||
+					(elem.Kind == hir.ExprConstInt && elem.IntVal == 0) ||
+					(elem.Kind == hir.ExprConstBool && !elem.BoolVal) ||
+					(elem.Kind == hir.ExprConstString && elem.StrVal == 0) {
+					continue
+				}
+				if elem.Kind == hir.ExprComposite && elem.Type == elemTid && mb.typeKind(elemTid) == hir.TypeStruct {
+					if len(elem.Args) == 0 {
+						continue
+					}
+					if len(elem.FieldInits) == len(elem.Args) {
+						idxVal := mb.fn.Emit(mb.curBlock, OpConstInt, 0, slIdx, "", 0, e.Line)
+						eptr := mb.fn.Emit(mb.curBlock, OpSliceElemAddr, elemTid, 0, "", FlagInBounds, e.Line, sVal, idxVal)
+						for j := range elem.Args {
+							fidx := int64(elem.FieldInits[j])
+							fval := mb.lowerExpr(&elem.Args[j])
+							if fidx >= 0 {
+								fptr := mb.fn.Emit(mb.curBlock, OpFieldAddr, elemTid, fidx, "", 0, elem.Line, eptr)
+								mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, elem.Line, fptr, fval, mb.curMem)
+							}
+						}
+						continue
+					}
+				}
 				idxVal := mb.fn.Emit(mb.curBlock, OpConstInt, 0, slIdx, "", 0, e.Line)
 				eptr := mb.fn.Emit(mb.curBlock, OpSliceElemAddr, elemTid, 0, "", FlagInBounds, e.Line, sVal, idxVal)
-				ev := mb.lowerExpr(&e.Args[i])
+				ev := mb.lowerExpr(elem)
 				mb.curMem = mb.fn.Emit(mb.curBlock, OpStore, 0, 0, "", 0, e.Line, eptr, ev, mb.curMem)
 			}
 			return sVal

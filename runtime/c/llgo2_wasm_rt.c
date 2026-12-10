@@ -1367,6 +1367,13 @@ uint32_t __llgo2_timer_seq(void) { return 0; }
 void __llgo2_timer_wake(void) {}
 void __llgo2_timer_wait(uint32_t expected_seq, int64_t wait_ns) { (void)expected_seq; (void)wait_ns; }
 void __llgo2_run_init_susp(void) {}
+void* __llgo2_coro_alloc_frame(int64_t size, int64_t ptrdata, uint64_t bitmap, void* resume_fn) {
+    void* frame = __llgo2_alloc_gc(size, ptrdata, bitmap);
+    uint8_t* b = (uint8_t*)frame;
+    __builtin_memset(b, 0, 24);
+    __builtin_memcpy(b + 8, &resume_fn, sizeof(void*));
+    return frame;
+}
 void __llgo2_coro_scrub(void* frame, int64_t ptrdata) { (void)frame; (void)ptrdata; }
 void __llgo2_coro_set_susp_wb(void* frame, int64_t ptrdata) { (void)frame; (void)ptrdata; }
 void __llgo2_coro_save_frame(void* frame, const void* local_frame, int64_t nbytes, int64_t ptrdata) {
@@ -3307,6 +3314,13 @@ __attribute__((weak)) void* wasm_makemap64(const llgo2_abi_maptype* mt, int64_t 
     }
     rt_root_pop(&rf);
     return m;
+}
+
+__attribute__((weak)) void* wasm_makemap_stack(const llgo2_abi_maptype* mt, int64_t hint, void* mraw, void* grp) __asm__("runtime.makemap_stack");
+__attribute__((weak)) void* wasm_makemap_stack(const llgo2_abi_maptype* mt, int64_t hint, void* mraw, void* grp) {
+    (void)mraw;
+    (void)grp;
+    return wasm_makemap64(mt, hint, NULL);
 }
 
 __attribute__((weak)) void* wasm_mapaccess1(const llgo2_abi_maptype* mt, llgo2_wasm_map* m, const void* key) __asm__("runtime.mapaccess1");

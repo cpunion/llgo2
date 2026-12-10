@@ -15,7 +15,8 @@ void* __llgo2_chan_make(int64_t elem_size, int64_t cap, int64_t elem_has_ptr) {
     ch->elem_size = elem_size;
     ch->cap = cap;
     ch->elem_has_ptr = elem_has_ptr != 0;
-    ch->bubble = tls_cur_bubble;
+    ch->bubble = __builtin_expect(atomic_load_explicit(&g_synctest_active, memory_order_relaxed) != 0, 0)
+        ? tls_cur_bubble : NULL;
     if (cap > 0 && elem_size > 0) {
         LLGO2_GC_ROOT1(ch);
         int64_t buf_sz = cap * elem_size;
@@ -665,31 +666,33 @@ int64_t __llgo2_selectgo(llgo2_select_case* cases, int64_t ncases, bool has_defa
         return -1;
     }
 
-    llgo2_coro* cur = tls_cur_coro;
+    llgo2_tls_state* tls = &__llgo2_tls;
+    llgo2_coro* cur = tls->cur_coro;
     void* self_tag = cur ? (void*)cur : (void*)(uintptr_t)1;
 
-    // Validate synctest bubbles upfront.
-    llgo2_synctest_bubble* my_bubble = tls_cur_bubble;
-    for (int64_t i = 0; i < ncases; i++) {
-        llgo2_chan* ch = (llgo2_chan*)cases[i].ch;
-        if (__builtin_expect(ch != NULL && ch->bubble != NULL && ch->bubble != my_bubble, 0)) {
-            if (cases[i].is_send) {
-                panic_throw_cstr("synctest: send on channel created in another bubble");
+    // Validate synctest bubbles upfront (skipped in 1 branch when no synctest bubble is active).
+    if (__builtin_expect(atomic_load_explicit(&g_synctest_active, memory_order_relaxed) != 0, 0)) {
+        llgo2_synctest_bubble* my_bubble = tls_cur_bubble;
+        for (int64_t i = 0; i < ncases; i++) {
+            llgo2_chan* ch = (llgo2_chan*)cases[i].ch;
+            if (__builtin_expect(ch != NULL && ch->bubble != NULL && ch->bubble != my_bubble, 0)) {
+                if (cases[i].is_send) {
+                    panic_throw_cstr("synctest: send on channel created in another bubble");
+                }
+                panic_throw_cstr("synctest: receive on channel created in another bubble");
             }
-            panic_throw_cstr("synctest: receive on channel created in another bubble");
         }
     }
 
     // Pseudo-random poll order (Go spec fairness when multiple cases are ready).
-    uint64_t* rs = __llgo2_tls_rand_state();
-    uint64_t rx = *rs;
+    uint64_t rx = tls->rand_state;
     if (__builtin_expect(rx == 0ULL, 0)) {
         rx = ((uint64_t)(uintptr_t)&cases ^ 0x9e3779b97f4a7c15ULL) | 1ULL;
     }
     rx ^= rx << 13;
     rx ^= rx >> 7;
     rx ^= rx << 17;
-    *rs = rx;
+    tls->rand_state = rx;
     int64_t start = (ncases == 1) ? 0 : ((ncases == 2) ? (int64_t)(rx & 1ULL) : (int64_t)(rx % (uint64_t)ncases));
 
     // Pass 1: Lock-free probe -> single-channel fast path (0 heap alloc!).
@@ -732,7 +735,7 @@ int64_t __llgo2_selectgo(llgo2_select_case* cases, int64_t ncases, bool has_defa
     }
 
     // Pass 2: Sharded broadcast recvq promotion + ascending-address lock dedup (deadlock-free sellock).
-    llgo2_m_state* my_m = __llgo2_tls_m_state;
+    llgo2_m_state* my_m = tls->cur_m;
     llgo2_p* my_p = my_m ? atomic_load_explicit(&my_m->cur_p, memory_order_relaxed) : NULL;
     uint32_t pid_shard = my_p ? ((uint32_t)my_p->id & (LLGO2_SELECT_SHARDS - 1u)) : 0u;
     bool allow_sharded = true;
@@ -743,12 +746,14 @@ retry_lock_pass: ;
     llgo2_fast_mutex* lock_mus[LLGO2_SELECT_MAX_CASES];
     uint8_t nmus = 0;
     bool any_ch = false;
+    bool any_send = false;
 
     for (int64_t i = 0; i < ncases; i++) {
         case_shard[i] = NULL;
         llgo2_chan* ch = (llgo2_chan*)cases[i].ch;
         if (!ch) continue;
         any_ch = true;
+        if (cases[i].is_send) any_send = true;
         llgo2_fast_mutex* mu = &ch->mu;
         if (allow_sharded && !cases[i].is_send && ch->cap == 0 && ch->elem_size == 0 &&
             __atomic_load_n(&ch->sendq_head, __ATOMIC_ACQUIRE) == NULL) {
@@ -782,24 +787,39 @@ retry_lock_pass: ;
                 }
             }
         }
-        bool dup = false;
-        uint8_t pos = nmus;
-        for (uint8_t j = 0; j < nmus; j++) {
-            if (lock_mus[j] == mu) {
-                dup = true;
-                break;
+        if (nmus == 0) {
+            lock_mus[0] = mu;
+            nmus = 1;
+        } else if (nmus == 1) {
+            if (lock_mus[0] != mu) {
+                if ((uintptr_t)mu < (uintptr_t)lock_mus[0]) {
+                    lock_mus[1] = lock_mus[0];
+                    lock_mus[0] = mu;
+                } else {
+                    lock_mus[1] = mu;
+                }
+                nmus = 2;
             }
-            if ((uintptr_t)mu < (uintptr_t)lock_mus[j]) {
-                pos = j;
-                break;
+        } else {
+            bool dup = false;
+            uint8_t pos = nmus;
+            for (uint8_t j = 0; j < nmus; j++) {
+                if (lock_mus[j] == mu) {
+                    dup = true;
+                    break;
+                }
+                if ((uintptr_t)mu < (uintptr_t)lock_mus[j]) {
+                    pos = j;
+                    break;
+                }
             }
-        }
-        if (!dup && nmus < LLGO2_SELECT_MAX_CASES) {
-            for (uint8_t j = nmus; j > pos; j--) {
-                lock_mus[j] = lock_mus[j - 1];
+            if (!dup && nmus < LLGO2_SELECT_MAX_CASES) {
+                for (uint8_t j = nmus; j > pos; j--) {
+                    lock_mus[j] = lock_mus[j - 1];
+                }
+                lock_mus[pos] = mu;
+                nmus++;
             }
-            lock_mus[pos] = mu;
-            nmus++;
         }
     }
 
@@ -859,22 +879,24 @@ retry_lock_pass: ;
     }
 
     // Handle rare send on a sharded zero-sized channel where a receiver is waiting on a shard.
-    for (int64_t k = 0; k < ncases; k++) {
-        int64_t idx = start + k;
-        if (idx >= ncases) idx -= ncases;
-        if (!cases[idx].is_send) continue;
-        llgo2_chan* ch = (llgo2_chan*)cases[idx].ch;
-        if (ch && ch->cap == 0 && ch->elem_size == 0 &&
-            __atomic_load_n(&ch->recvq_shards, __ATOMIC_ACQUIRE) != NULL) {
-            LLGO2_TSAN_RELEASE(ch);
-            select_unlock_mus(lock_mus, nmus, use_locks);
-            llgo2_coro* rg = chan_pop_sharded_recv(ch);
-            if (rg != NULL) {
-                coro_wake(rg);
-                return idx;
+    if (any_send) {
+        for (int64_t k = 0; k < ncases; k++) {
+            int64_t idx = start + k;
+            if (idx >= ncases) idx -= ncases;
+            if (!cases[idx].is_send) continue;
+            llgo2_chan* ch = (llgo2_chan*)cases[idx].ch;
+            if (ch && ch->cap == 0 && ch->elem_size == 0 &&
+                __atomic_load_n(&ch->recvq_shards, __ATOMIC_ACQUIRE) != NULL) {
+                LLGO2_TSAN_RELEASE(ch);
+                select_unlock_mus(lock_mus, nmus, use_locks);
+                llgo2_coro* rg = chan_pop_sharded_recv(ch);
+                if (rg != NULL) {
+                    coro_wake(rg);
+                    return idx;
+                }
+                allow_sharded = false;
+                goto retry_lock_pass;
             }
-            allow_sharded = false;
-            goto retry_lock_pass;
         }
     }
 
@@ -986,7 +1008,7 @@ retry_lock_pass: ;
     cur->leaf_arg0 = sel_state;
     coro_init_leaf_frame(cur, selectgo_leaf_resume);
     atomic_store_explicit(&cur->wait_reason, LLGO2_WAIT_SELECT, memory_order_release);
-    bool park_m = (__llgo2_tls.no_suspend_depth > 0);
+    bool park_m = (tls->no_suspend_depth > 0);
     if (__builtin_expect(park_m, 0)) {
         __atomic_store_n(&cur->park_on_m, 1u, __ATOMIC_RELEASE);
     }
@@ -1010,7 +1032,7 @@ retry_lock_pass: ;
         select_scrub_state(sel_state, ncases);
         return winner;
     }
-    __llgo2_tls.susp_frame = &cur->leaf_frame;
+    tls->susp_frame = &cur->leaf_frame;
     return -1;
 }
 

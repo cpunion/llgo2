@@ -641,6 +641,65 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
     }
     case OpMapMake: {
         auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+        if ((wv.flags & FlagStackMap) != 0 && !is_resume_fn &&
+            ul.word_size == 8 && ul.ptr_size == 8 && !ul.is_wasm && !ul.is_embedded &&
+            wv.type > 0 && wv.type < ul.types.size() && ul.types[wv.type].kind == TypeMap) {
+            uint32_t ktid = ul.types[wv.type].key;
+            uint32_t etid = ul.types[wv.type].elem;
+            llvm::Type* kLL = (ktid > 0 && ktid < ul.types.size()) ? ul.toLLVMType(ktid) : nullptr;
+            llvm::Type* eLL = (etid > 0 && etid < ul.types.size()) ? ul.toLLVMType(etid) : nullptr;
+            if (kLL && kLL->isSized() && eLL && eLL->isSized()) {
+                const auto& dl = mod.getDataLayout();
+                uint64_t kSz = dl.getTypeAllocSize(kLL);
+                uint64_t eSz = dl.getTypeAllocSize(eLL);
+                bool indirectKey = (kSz > 128);
+                bool indirectElem = (eSz > 128);
+                llvm::Type* kSlotLL = indirectKey ? static_cast<llvm::Type*>(ptrTy) : kLL;
+                llvm::Type* eSlotLL = indirectElem ? static_cast<llvm::Type*>(ptrTy) : eLL;
+                uint64_t ksSz = dl.getTypeAllocSize(kSlotLL);
+                uint64_t ksAl = std::max<uint64_t>(1, dl.getABITypeAlign(kSlotLL).value());
+                uint64_t esSz = dl.getTypeAllocSize(eSlotLL);
+                uint64_t esAl = std::max<uint64_t>(1, dl.getABITypeAlign(eSlotLL).value());
+                auto alignUp64 = [](uint64_t v, uint64_t a) -> uint64_t {
+                    return (a <= 1) ? v : ((v + a - 1) & ~(a - 1));
+                };
+                uint64_t elemOff = alignUp64(ksSz, esAl);
+                uint64_t slotAlign = std::max(ksAl, esAl);
+                uint64_t slotSize = alignUp64(elemOff + esSz, slotAlign);
+                uint64_t slotsOff = alignUp64(8, slotAlign);
+                uint64_t grpAlign = std::max<uint64_t>(8, slotAlign);
+                uint64_t grpSize = alignUp64(slotsOff + 8 * slotSize, grpAlign);
+
+                auto* slotTy = llvm::StructType::get(sess->ctx, {kSlotLL, eSlotLL});
+                auto* groupTy = llvm::StructType::get(sess->ctx, {i64Ty, llvm::ArrayType::get(slotTy, 8)});
+                if (grpSize <= 512 && grpAlign <= 16 &&
+                    dl.getTypeAllocSize(slotTy) == slotSize &&
+                    dl.getStructLayout(slotTy)->getElementOffset(1) == elemOff &&
+                    dl.getTypeAllocSize(groupTy) == grpSize &&
+                    dl.getStructLayout(groupTy)->getElementOffset(1) == slotsOff) {
+                    // Exact Go 1.24+ maps.Map layout on 64-bit:
+                    // { i64 used, i64 seed, ptr dirPtr, i64 dirLen, i64 flags_pad, i64 clearSeq } (48B).
+                    auto* mapStructTy = llvm::StructType::get(sess->ctx, {i64Ty, i64Ty, ptrTy, i64Ty, i64Ty, i64Ty});
+                    llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
+                    auto* mapAI = eb.CreateAlloca(mapStructTy, nullptr, "smap.hdr");
+                    mapAI->setAlignment(llvm::Align(8));
+                    auto* grpAI = eb.CreateAlloca(groupTy, nullptr, "smap.grp");
+                    grpAI->setAlignment(llvm::Align(grpAlign));
+                    auto* zero8 = llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0);
+                    eb.CreateMemSet(mapAI, zero8, llvm::ConstantInt::get(i64Ty, 48), llvm::MaybeAlign(8));
+                    eb.CreateMemSet(grpAI, zero8, llvm::ConstantInt::get(i64Ty, grpSize), llvm::MaybeAlign(grpAlign));
+
+                    llvm::Value* hintV = (wv.arg_len >= 2)
+                        ? ul.coerceValue(builder, llvals[arg_of(wv, 0)], i64Ty, false)
+                        : llvm::ConstantInt::get(i64Ty, 0);
+                    llvm::Constant* mapRT = emit_or_get_rtype(sess, mod, ul, wv.type);
+                    llvals[vid] = builder.CreateCall(ul.getOrDeclareRuntime("runtime.makemap_stack"), {
+                        mapRT, hintV, mapAI, grpAI,
+                    });
+                    break;
+                }
+            }
+        }
         if (wv.arg_len >= 2) {
             llvm::Value* hintV = ul.coerceValue(builder, llvals[arg_of(wv, 0)], i64Ty, false);
             llvm::Constant* mapRT = emit_or_get_rtype(sess, mod, ul, wv.type);
@@ -1140,11 +1199,13 @@ bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         uint32_t nId = arg_of(wv, 1);
         bool nUnsigned = ul.isUnsignedType(wf.values[nId].type);
         llvm::Value* n64 = ul.coerceValue(builder, llvals[nId], i64Ty, nUnsigned);
-        builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_unsafe_slice_check"), {
-            p, n64,
-            llvm::ConstantInt::get(i64Ty, wv.aux_int >= 0 ? wv.aux_int : 0),
-            llvm::ConstantInt::get(i64Ty, nUnsigned ? 1 : 0),
-        });
+        if ((wv.flags & FlagInBounds) == 0) {
+            builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_unsafe_slice_check"), {
+                p, n64,
+                llvm::ConstantInt::get(i64Ty, wv.aux_int >= 0 ? wv.aux_int : 0),
+                llvm::ConstantInt::get(i64Ty, nUnsigned ? 1 : 0),
+            });
+        }
         llvm::Value* n = ul.coerceValue(builder, n64, ul.wordIntTy(), false);
         llvm::Value* sl = llvm::UndefValue::get(ul.sliceStructTy());
         sl = builder.CreateInsertValue(sl, p, {0});

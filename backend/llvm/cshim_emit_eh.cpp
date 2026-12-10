@@ -419,6 +419,7 @@ void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_b
                    name == "__llgo2_tls_ptr" ||
                    name == "__llgo2_coro_get_susp" ||
                    name == "__llgo2_coro_set_susp" ||
+                   name == "__llgo2_coro_alloc_frame" ||
                    name == "__llgo2_coro_init_hdr" ||
                    name == "__llgo2_coro_scrub" ||
                    name == "__llgo2_coro_set_susp_wb" ||

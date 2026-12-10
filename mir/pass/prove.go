@@ -248,80 +248,6 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 		slicesByConstLen[cl] = append(slicesByConstLen[cl], sk)
 	}
 
-	// resolveLenSlice resolves `len(s)` or a single-store local `n := len(s)` to
-	// the immutable slice key `s`.
-	resolveLenSlice := func(id mir.ValueID) (mir.ValueID, bool) {
-		if int(id) >= nv {
-			return mir.NoValue, false
-		}
-		cur := id
-		if fn.Values[cur].Op == mir.OpLoad {
-			a := fn.ValueArgs(cur)
-			if len(a) >= 1 && slotStoreCount[a[0]] == 1 {
-				cur = slotSingleVal[a[0]]
-			}
-		}
-		if int(cur) < nv && fn.Values[cur].Op == mir.OpStringLen {
-			a := fn.ValueArgs(cur)
-			if len(a) == 1 {
-				bk := canonicalSource(fn, a[0])
-				if isImmutableKey(bk) {
-					return bk, true
-				}
-			}
-		}
-		return mir.NoValue, false
-	}
-
-	// decomposeIdxOffset splits `id` into `(idxKey, constOff)` where:
-	//   - `idx + C` / `C + idx` (0 <= C <= 4096) -> `(idxKey, +C)`
-	//   - `idx - C` (0 < C <= 4096)             -> `(idxKey, -C)`
-	decomposeIdxOffset := func(id mir.ValueID) (mir.ValueID, int64) {
-		if int(id) >= nv {
-			return id, 0
-		}
-		v := &fn.Values[id]
-		if v.Op == mir.OpAdd {
-			a := fn.ValueArgs(id)
-			if len(a) == 2 {
-				if int(a[1]) < nv && fn.Values[a[1]].Op == mir.OpConstInt && fn.Values[a[1]].AuxInt >= 0 && fn.Values[a[1]].AuxInt <= 4096 {
-					return canonicalSource(fn, a[0]), fn.Values[a[1]].AuxInt
-				}
-				if int(a[0]) < nv && fn.Values[a[0]].Op == mir.OpConstInt && fn.Values[a[0]].AuxInt >= 0 && fn.Values[a[0]].AuxInt <= 4096 {
-					return canonicalSource(fn, a[1]), fn.Values[a[0]].AuxInt
-				}
-			}
-		}
-		if v.Op == mir.OpSub {
-			a := fn.ValueArgs(id)
-			if len(a) == 2 && int(a[1]) < nv && fn.Values[a[1]].Op == mir.OpConstInt && fn.Values[a[1]].AuxInt > 0 && fn.Values[a[1]].AuxInt <= 4096 {
-				return canonicalSource(fn, a[0]), -fn.Values[a[1]].AuxInt
-			}
-		}
-		return canonicalSource(fn, id), 0
-	}
-
-	// 2. Compute immediate dominators over fn.Blocks (Cooper-Harvey-Kennedy).
-	idom := mir.ComputeDomTree(fn).IDom
-
-	// Track which OpAlloc slots are written in each block so mutable-slot facts
-	// are never relied upon after an in-block reassignment (e.g. `i--; s[i]`).
-	slotWrittenInBlock := make([]map[mir.ValueID]bool, nb)
-	for bi := range fn.Blocks {
-		for _, vid := range fn.Blocks[bi].Values {
-			v := &fn.Values[vid]
-			if v.Op == mir.OpStore {
-				a := fn.ValueArgs(vid)
-				if len(a) >= 1 && int(a[0]) < nv && fn.Values[a[0]].Op == mir.OpAlloc {
-					if slotWrittenInBlock[bi] == nil {
-						slotWrittenInBlock[bi] = make(map[mir.ValueID]bool)
-					}
-					slotWrittenInBlock[bi][a[0]] = true
-				}
-			}
-		}
-	}
-
 	isUnsignedKind := func(tid hir.TypeID) bool {
 		if int(tid) >= len(types) || tid == 0 {
 			return false
@@ -352,6 +278,176 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 		}
 		return false
 	}
+	// isWideningValuePreservingConv reports whether converting srcTid -> dstTid
+	// preserves every mathematical integer value across both 32-bit and 64-bit targets.
+	isWideningValuePreservingConv := func(srcTid, dstTid hir.TypeID) bool {
+		if srcTid == 0 || dstTid == 0 || int(srcTid) >= len(types) || int(dstTid) >= len(types) {
+			return false
+		}
+		sk, dk := types[srcTid].Kind, types[dstTid].Kind
+		if sk == dk {
+			return true
+		}
+		switch sk {
+		case hir.TypeUint8:
+			switch dk {
+			case hir.TypeUint16, hir.TypeUint32, hir.TypeUint64, hir.TypeUint, hir.TypeUintptr,
+				hir.TypeInt16, hir.TypeInt32, hir.TypeInt64, hir.TypeInt:
+				return true
+			}
+		case hir.TypeUint16:
+			switch dk {
+			case hir.TypeUint32, hir.TypeUint64, hir.TypeUint, hir.TypeUintptr,
+				hir.TypeInt32, hir.TypeInt64, hir.TypeInt:
+				return true
+			}
+		case hir.TypeUint32:
+			switch dk {
+			case hir.TypeUint64, hir.TypeUint, hir.TypeUintptr, hir.TypeInt64:
+				return true
+			}
+		case hir.TypeInt8:
+			switch dk {
+			case hir.TypeInt16, hir.TypeInt32, hir.TypeInt64, hir.TypeInt:
+				return true
+			}
+		case hir.TypeInt16:
+			switch dk {
+			case hir.TypeInt32, hir.TypeInt64, hir.TypeInt:
+				return true
+			}
+		case hir.TypeInt32:
+			switch dk {
+			case hir.TypeInt64, hir.TypeInt:
+				return true
+			}
+		case hir.TypeInt:
+			return dk == hir.TypeInt64
+		case hir.TypeUint:
+			return dk == hir.TypeUint64
+		}
+		return false
+	}
+	// canonicalIdxSource unwraps value-preserving widening conversions (e.g.
+	// uint64(index) where index is uint32) before canonicalSource so guards like
+	// `uint64(index) >= uint64(len(heap))` match `heap[index]`.
+	canonicalIdxSource := func(id mir.ValueID) mir.ValueID {
+		cur := id
+		for step := 0; step < 3 && int(cur) < nv; step++ {
+			v := &fn.Values[cur]
+			if v.Op != mir.OpConvert {
+				break
+			}
+			a := fn.ValueArgs(cur)
+			if len(a) < 1 || int(a[0]) >= nv {
+				break
+			}
+			if !isWideningValuePreservingConv(fn.Values[a[0]].Type, v.Type) {
+				break
+			}
+			cur = a[0]
+		}
+		return canonicalSource(fn, cur)
+	}
+
+	// resolveLenSlice resolves `len(s)`, value-preserving casts like `uint64(len(s))`,
+	// or a single-store local `n := len(s)` to the immutable slice key `s`.
+	resolveLenSlice := func(id mir.ValueID) (mir.ValueID, bool) {
+		if int(id) >= nv {
+			return mir.NoValue, false
+		}
+		cur := id
+		for step := 0; step < 4 && int(cur) < nv; step++ {
+			v := &fn.Values[cur]
+			if v.Op == mir.OpLoad {
+				a := fn.ValueArgs(cur)
+				if len(a) >= 1 && slotStoreCount[a[0]] == 1 && !slotEscapesAddr[a[0]] {
+					cur = slotSingleVal[a[0]]
+					continue
+				}
+				break
+			}
+			if v.Op == mir.OpConvert {
+				a := fn.ValueArgs(cur)
+				if len(a) < 1 || int(a[0]) >= nv {
+					break
+				}
+				// len(s) is always in [0, MaxInt], so widening/signedness conversions to
+				// int/int64/uint/uint64/uintptr are 100% value-preserving.
+				srcTid, dstTid := fn.Values[a[0]].Type, v.Type
+				if srcTid == 0 || dstTid == 0 || int(srcTid) >= len(types) || int(dstTid) >= len(types) {
+					break
+				}
+				sk, dk := types[srcTid].Kind, types[dstTid].Kind
+				if (sk == hir.TypeInt || sk == hir.TypeInt64) &&
+					(dk == hir.TypeInt || dk == hir.TypeInt64 || dk == hir.TypeUint || dk == hir.TypeUint64 || dk == hir.TypeUintptr) {
+					cur = a[0]
+					continue
+				}
+				break
+			}
+			break
+		}
+		if int(cur) < nv && fn.Values[cur].Op == mir.OpStringLen {
+			a := fn.ValueArgs(cur)
+			if len(a) == 1 {
+				bk := canonicalSource(fn, a[0])
+				if isImmutableKey(bk) {
+					return bk, true
+				}
+			}
+		}
+		return mir.NoValue, false
+	}
+
+	// decomposeIdxOffset splits `id` into `(idxKey, constOff)` where:
+	//   - `idx + C` / `C + idx` (0 <= C <= 4096) -> `(idxKey, +C)`
+	//   - `idx - C` (0 < C <= 4096)             -> `(idxKey, -C)`
+	decomposeIdxOffset := func(id mir.ValueID) (mir.ValueID, int64) {
+		if int(id) >= nv {
+			return id, 0
+		}
+		v := &fn.Values[id]
+		if v.Op == mir.OpAdd {
+			a := fn.ValueArgs(id)
+			if len(a) == 2 {
+				if int(a[1]) < nv && fn.Values[a[1]].Op == mir.OpConstInt && fn.Values[a[1]].AuxInt >= 0 && fn.Values[a[1]].AuxInt <= 4096 {
+					return canonicalIdxSource(a[0]), fn.Values[a[1]].AuxInt
+				}
+				if int(a[0]) < nv && fn.Values[a[0]].Op == mir.OpConstInt && fn.Values[a[0]].AuxInt >= 0 && fn.Values[a[0]].AuxInt <= 4096 {
+					return canonicalIdxSource(a[1]), fn.Values[a[0]].AuxInt
+				}
+			}
+		}
+		if v.Op == mir.OpSub {
+			a := fn.ValueArgs(id)
+			if len(a) == 2 && int(a[1]) < nv && fn.Values[a[1]].Op == mir.OpConstInt && fn.Values[a[1]].AuxInt > 0 && fn.Values[a[1]].AuxInt <= 4096 {
+				return canonicalIdxSource(a[0]), -fn.Values[a[1]].AuxInt
+			}
+		}
+		return canonicalIdxSource(id), 0
+	}
+
+	// 2. Compute immediate dominators over fn.Blocks (Cooper-Harvey-Kennedy).
+	idom := mir.ComputeDomTree(fn).IDom
+
+	// Track which OpAlloc slots are written in each block so mutable-slot facts
+	// are never relied upon after an in-block reassignment (e.g. `i--; s[i]`).
+	slotWrittenInBlock := make([]map[mir.ValueID]bool, nb)
+	for bi := range fn.Blocks {
+		for _, vid := range fn.Blocks[bi].Values {
+			v := &fn.Values[vid]
+			if v.Op == mir.OpStore {
+				a := fn.ValueArgs(vid)
+				if len(a) >= 1 && int(a[0]) < nv && fn.Values[a[0]].Op == mir.OpAlloc {
+					if slotWrittenInBlock[bi] == nil {
+						slotWrittenInBlock[bi] = make(map[mir.ValueID]bool)
+					}
+					slotWrittenInBlock[bi][a[0]] = true
+				}
+			}
+		}
+	}
 
 	nonNegSlots := findNonNegativeSlots(fn, slotEscapesAddr)
 	nonNegPhis := findNonNegativePhis(fn, types, nonNegSlots)
@@ -379,7 +475,7 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 		if _, ok := bitmaskUpperBound(fn, id); ok {
 			return true
 		}
-		k := canonicalSource(fn, id)
+		k := canonicalIdxSource(id)
 		if nonNegSlots[k] || nonNegPhis[k] {
 			return true
 		}
@@ -387,6 +483,170 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 			return true
 		}
 		return false
+	}
+
+	// maxUnsignedVal derives a sound upper bound for an integer expression to
+	// prove that `u + addOff` cannot wrap unsigned arithmetic (e.g.
+	// `at := uint64(uint32(ref)) * 4; at + 4 <= uint64(len(views))`).
+	var maxUnsignedVal func(id mir.ValueID, depth int) (uint64, bool)
+	maxUnsignedVal = func(id mir.ValueID, depth int) (uint64, bool) {
+		if depth > 4 || int(id) >= nv {
+			return 0, false
+		}
+		v := &fn.Values[id]
+		if v.Op == mir.OpConstInt {
+			if v.AuxInt >= 0 {
+				return uint64(v.AuxInt), true
+			}
+			return 0, false
+		}
+		if v.Op == mir.OpStringLen || v.Op == mir.OpSliceCap {
+			return (1 << 63) - 1, true
+		}
+		if v.Op == mir.OpLoad {
+			a := fn.ValueArgs(id)
+			if len(a) >= 1 && int(a[0]) < nv && fn.Values[a[0]].Op == mir.OpAlloc &&
+				slotStoreCount[a[0]] == 1 && !slotEscapesAddr[a[0]] {
+				if ub, ok := maxUnsignedVal(slotSingleVal[a[0]], depth+1); ok {
+					return ub, true
+				}
+			}
+		}
+		if v.Op == mir.OpConvert {
+			a := fn.ValueArgs(id)
+			if len(a) >= 1 && int(a[0]) < nv {
+				src := a[0]
+				if isWideningValuePreservingConv(fn.Values[src].Type, v.Type) {
+					if ub, ok := maxUnsignedVal(src, depth+1); ok {
+						return ub, true
+					}
+				}
+				if isAlwaysNonNegVal(src) && isUnsignedKind(v.Type) {
+					if ub, ok := maxUnsignedVal(src, depth+1); ok {
+						return ub, true
+					}
+					return (1 << 63) - 1, true
+				}
+			}
+		}
+		switch v.Op {
+		case mir.OpBitAnd:
+			if maskMax, ok := bitmaskUpperBound(fn, id); ok {
+				return uint64(maskMax), true
+			}
+		case mir.OpMul:
+			a := fn.ValueArgs(id)
+			if len(a) == 2 && isUnsignedKind(v.Type) {
+				var c int64 = -1
+				var other mir.ValueID
+				if int(a[1]) < nv && fn.Values[a[1]].Op == mir.OpConstInt && fn.Values[a[1]].AuxInt >= 0 && fn.Values[a[1]].AuxInt <= (1<<24) {
+					c, other = fn.Values[a[1]].AuxInt, a[0]
+				} else if int(a[0]) < nv && fn.Values[a[0]].Op == mir.OpConstInt && fn.Values[a[0]].AuxInt >= 0 && fn.Values[a[0]].AuxInt <= (1<<24) {
+					c, other = fn.Values[a[0]].AuxInt, a[1]
+				}
+				if c >= 0 {
+					if ub, ok := maxUnsignedVal(other, depth+1); ok && ub <= (1<<38) {
+						return ub * uint64(c), true
+					}
+				}
+			}
+		case mir.OpShl:
+			a := fn.ValueArgs(id)
+			if len(a) == 2 && isUnsignedKind(v.Type) && int(a[1]) < nv && fn.Values[a[1]].Op == mir.OpConstInt {
+				sh := fn.Values[a[1]].AuxInt
+				if sh >= 0 && sh <= 24 {
+					if ub, ok := maxUnsignedVal(a[0], depth+1); ok && ub <= (1<<38) {
+						return ub << uint(sh), true
+					}
+				}
+			}
+		case mir.OpShr:
+			a := fn.ValueArgs(id)
+			if len(a) == 2 && isUnsignedKind(v.Type) && int(a[1]) < nv && fn.Values[a[1]].Op == mir.OpConstInt {
+				sh := fn.Values[a[1]].AuxInt
+				if sh >= 1 && sh < 64 {
+					return (^uint64(0)) >> uint(sh), true
+				}
+			}
+		case mir.OpRem:
+			a := fn.ValueArgs(id)
+			if len(a) == 2 && isUnsignedKind(v.Type) && int(a[1]) < nv && fn.Values[a[1]].Op == mir.OpConstInt && fn.Values[a[1]].AuxInt >= 2 {
+				return uint64(fn.Values[a[1]].AuxInt - 1), true
+			}
+		case mir.OpDiv:
+			a := fn.ValueArgs(id)
+			if len(a) == 2 && isUnsignedKind(v.Type) && int(a[1]) < nv && fn.Values[a[1]].Op == mir.OpConstInt && fn.Values[a[1]].AuxInt >= 2 {
+				return (^uint64(0)) / uint64(fn.Values[a[1]].AuxInt), true
+			}
+		case mir.OpAdd:
+			a := fn.ValueArgs(id)
+			if len(a) == 2 && isUnsignedKind(v.Type) {
+				if ub0, ok0 := maxUnsignedVal(a[0], depth+1); ok0 {
+					if ub1, ok1 := maxUnsignedVal(a[1], depth+1); ok1 && ub0 <= (^uint64(0))-ub1 {
+						return ub0 + ub1, true
+					}
+				}
+			}
+		}
+		if int(v.Type) < len(types) && v.Type != 0 {
+			switch types[v.Type].Kind {
+			case hir.TypeUint8:
+				return 0xff, true
+			case hir.TypeUint16:
+				return 0xffff, true
+			case hir.TypeUint32:
+				return 0xffffffff, true
+			case hir.TypeInt8:
+				if isAlwaysNonNegVal(id) {
+					return 0x7f, true
+				}
+			case hir.TypeInt16:
+				if isAlwaysNonNegVal(id) {
+					return 0x7fff, true
+				}
+			case hir.TypeInt32:
+				if isAlwaysNonNegVal(id) {
+					return 0x7fffffff, true
+				}
+			}
+		}
+		return 0, false
+	}
+	// isWideUnsignedAddSafe verifies that an OpAdd `base + addOff` of wide unsigned
+	// type cannot wrap around its bit width (64 bits for uint64; conservative 32 bits
+	// for uint/uintptr so proof holds on both 32-bit and 64-bit targets).
+	isWideUnsignedAddSafe := func(addID mir.ValueID, addOff int64) bool {
+		if addOff <= 0 || int(addID) >= nv {
+			return true
+		}
+		v := &fn.Values[addID]
+		if v.Op != mir.OpAdd || int(v.Type) >= len(types) || v.Type == 0 {
+			return false
+		}
+		var maxLimit uint64
+		switch types[v.Type].Kind {
+		case hir.TypeUint64:
+			maxLimit = (^uint64(0)) - uint64(addOff)
+		case hir.TypeUint, hir.TypeUintptr:
+			maxLimit = 0xffffffff - uint64(addOff)
+		default:
+			return false
+		}
+		a := fn.ValueArgs(addID)
+		if len(a) != 2 {
+			return false
+		}
+		var base mir.ValueID = mir.NoValue
+		if int(a[1]) < nv && fn.Values[a[1]].Op == mir.OpConstInt && fn.Values[a[1]].AuxInt == addOff {
+			base = a[0]
+		} else if int(a[0]) < nv && fn.Values[a[0]].Op == mir.OpConstInt && fn.Values[a[0]].AuxInt == addOff {
+			base = a[1]
+		}
+		if base == mir.NoValue {
+			return false
+		}
+		ub, ok := maxUnsignedVal(base, 0)
+		return ok && ub <= maxLimit
 	}
 
 	// Identify countdown loop slots (`for i := len(s)-1; i >= 0; i--`):
@@ -522,8 +782,9 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 			blockFacts[targetBlk] = append(blockFacts[targetBlk], boundFact{factBlk: int(targetBlk), idxKey: idxKey, baseKey: bk, headroom: headroom})
 			return
 		}
-		// Handle `len(s) - K` (overflow-safe because len(s) >= 0 and idx >= 0).
-		if fn.Values[lim].Op == mir.OpSub {
+		// Handle signed `len(s) - K` (overflow-safe because len(s) >= 0 and idx >= 0;
+		// reject unsigned `uint64(len(s)) - K` which could underflow when len(s) < K).
+		if fn.Values[lim].Op == mir.OpSub && !isUnsignedKind(fn.Values[lim].Type) {
 			sa := fn.ValueArgs(lim)
 			if len(sa) == 2 && int(sa[1]) < nv && fn.Values[sa[1]].Op == mir.OpConstInt && fn.Values[sa[1]].AuxInt >= 0 {
 				k := fn.Values[sa[1]].AuxInt
@@ -573,7 +834,7 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 			if minC < 0 || !canAttachEdgeFact(b.ID, dst) {
 				return
 			}
-			ik := canonicalSource(fn, valID)
+			ik := canonicalIdxSource(valID)
 			blockMinVal[dst] = append(blockMinVal[dst], minValFact{factBlk: int(dst), idxKey: ik, minVal: minC})
 		}
 		attachMinLen := func(dst mir.BlockID, lenID mir.ValueID, minC int64) {
@@ -766,8 +1027,9 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 			if addOff < 0 || addOff > 4096 {
 				continue
 			}
-			// Guard against 64-bit unsigned wraparound on `u + addOff < len(s)`.
-			if addOff > 0 && int(ck.lhs) < nv && isWideUnsignedKind(fn.Values[ck.lhs].Type) {
+			// Guard against unsigned wraparound on `u + addOff < len(s)` unless proven overflow-safe.
+			if addOff > 0 && int(ck.lhs) < nv && isWideUnsignedKind(fn.Values[ck.lhs].Type) &&
+				!isWideUnsignedAddSafe(ck.lhs, addOff) {
 				continue
 			}
 			if !isProvenMinVal(bi, idxKey, 0) && !isAlwaysNonNegVal(ck.lhs) {
@@ -967,7 +1229,8 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 				if isImmutableKey(bKey) {
 					if idxVal := &fn.Values[args[1]]; idxVal.Op == mir.OpConstInt && idxVal.AuxInt >= 0 && idxVal.AuxInt < (1<<60) {
 						pushMinLen(bKey, idxVal.AuxInt+1)
-					} else if off >= 0 && isImmutableKey(iKey) && isProvenMinVal(bi, iKey, 0) {
+					} else if off >= 0 && isImmutableKey(iKey) && isProvenMinVal(bi, iKey, 0) &&
+						(off == 0 || !isWideUnsignedKind(fn.Values[args[1]].Type) || isWideUnsignedAddSafe(args[1], off)) {
 						activeBounds = append(activeBounds, boundFact{factBlk: bi, idxKey: iKey, baseKey: bKey, headroom: off + 1})
 					}
 				}

@@ -185,17 +185,48 @@ void emit_cmp_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
             uint32_t rtid = wf.values[rid].type;
             int64_t lEmpty = (ltid < ul.types.size() && ul.types[ltid].kind == TypeInterface && ul.types[ltid].fields.empty()) ? 1 : 0;
             int64_t rEmpty = (rtid < ul.types.size() && ul.types[rtid].kind == TypeInterface && ul.types[rtid].fields.empty()) ? 1 : 0;
-            if (lEmpty == 0 && rEmpty == 0 && fctx.opts && fctx.opts->opt_level == 3) {
-                // Inline nil fast-path for non-empty interfaces (e.g. `err == io.EOF`
-                // when `err == nil`): resolves in 2 insns with zero runtime call.
+            if (lEmpty == rEmpty && ul.ptr_size == 8 && fctx.opts && fctx.opts->opt_level >= 2) {
+                // Inline nil + same-type direct pointer/chan/unsafe.Pointer fast-path for
+                // both `any == any` and `error == error` (zero runtime call on hot comparisons!).
+                // On 64-bit abi.Type, `kind` lives at offset 23 (for abi.ITab offset 23 is 0
+                // padding, so kind&0x1f == 22/18/26 strictly matches valid Pointer/Chan/UnsafePointer
+                // rtypes, which are unconditionally comparable and always TFlagDirectIface).
+                auto* i8Ty = llvm::Type::getInt8Ty(sess->ctx);
                 llvm::Value* lvNull = builder.CreateICmpEQ(lv, nullP);
                 llvm::Value* rvNull = builder.CreateICmpEQ(rv, nullP);
                 llvm::Value* anyNull = builder.CreateOr(lvNull, rvNull);
                 llvm::BasicBlock* curBB = builder.GetInsertBlock();
+                auto* nonNullBB = llvm::BasicBlock::Create(sess->ctx, "ife.nn", llfn);
+                auto* checkPtrBB = llvm::BasicBlock::Create(sess->ctx, "ife.ptr", llfn);
                 auto* slowBB = llvm::BasicBlock::Create(sess->ctx, "ife.slow", llfn);
                 auto* joinBB = llvm::BasicBlock::Create(sess->ctx, "ife.join", llfn);
-                llvm::Value* fastEq = builder.CreateAnd(lvNull, rvNull);
-                builder.CreateCondBr(anyNull, joinBB, slowBB);
+                llvm::Value* nullEq = builder.CreateAnd(lvNull, rvNull);
+                builder.CreateCondBr(anyNull, joinBB, nonNullBB);
+
+                builder.SetInsertPoint(nonNullBB);
+                llvm::Value* sameV = builder.CreateICmpEQ(lv, rv);
+                builder.CreateCondBr(sameV, checkPtrBB, slowBB);
+
+                builder.SetInsertPoint(checkPtrBB);
+                llvm::Value* rtPtr = lv;
+                if (lEmpty == 0) {
+                    llvm::Value* rtSlot = builder.CreateConstInBoundsGEP1_64(i8Ty, lv, 8);
+                    rtPtr = builder.CreateLoad(ptrTy, rtSlot);
+                }
+                llvm::Value* rtNonNull = builder.CreateICmpNE(rtPtr, nullP);
+                auto* checkKindBB = llvm::BasicBlock::Create(sess->ctx, "ife.kind", llfn);
+                builder.CreateCondBr(rtNonNull, checkKindBB, slowBB);
+
+                builder.SetInsertPoint(checkKindBB);
+                llvm::Value* kindSlot = builder.CreateConstInBoundsGEP1_64(i8Ty, rtPtr, 23);
+                llvm::Value* rawKind = builder.CreateLoad(i8Ty, kindSlot);
+                llvm::Value* kind5 = builder.CreateAnd(rawKind, llvm::ConstantInt::get(i8Ty, 0x1F));
+                llvm::Value* isPtrKind = builder.CreateICmpEQ(kind5, llvm::ConstantInt::get(i8Ty, 22));
+                llvm::Value* isChanKind = builder.CreateICmpEQ(kind5, llvm::ConstantInt::get(i8Ty, 18));
+                llvm::Value* isUPtrKind = builder.CreateICmpEQ(kind5, llvm::ConstantInt::get(i8Ty, 26));
+                llvm::Value* isDirectCmp = builder.CreateOr(builder.CreateOr(isPtrKind, isChanKind), isUPtrKind);
+                llvm::Value* dataEq = builder.CreateICmpEQ(ld, rd);
+                builder.CreateCondBr(isDirectCmp, joinBB, slowBB);
 
                 builder.SetInsertPoint(slowBB);
                 llvm::Value* slowEq = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_iface_eq"), {
@@ -207,8 +238,9 @@ void emit_cmp_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
 
                 builder.SetInsertPoint(joinBB);
                 exitBBs[bi] = joinBB;
-                auto* eqPhi = builder.CreatePHI(i1Ty, 2);
-                eqPhi->addIncoming(fastEq, curBB);
+                auto* eqPhi = builder.CreatePHI(i1Ty, 3);
+                eqPhi->addIncoming(nullEq, curBB);
+                eqPhi->addIncoming(dataEq, checkKindBB);
                 eqPhi->addIncoming(slowEq, slowBB);
                 llvals[vid] = (wv.op == OpCmpNeq) ? builder.CreateNot(eqPhi) : eqPhi;
             } else {

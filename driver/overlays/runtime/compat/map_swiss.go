@@ -117,6 +117,24 @@ func makemap64(t *abiMapType, hint int64, m *maps.Map) *maps.Map {
 	return makemap(t, int(hint), m)
 }
 
+//go:linkname makemap_stack
+func makemap_stack(t *abiMapType, hint int64, m *maps.Map, grp unsafe.Pointer) *maps.Map {
+	ensureMapsAlgInit()
+	if hint < 0 || int64(int(hint)) != hint {
+		hint = 0
+	}
+	const stackMapGroupSlots = 8
+	if unsafe.Sizeof(maps.Map{}) == 48 && unsafe.Sizeof(uintptr(0)) == 8 && m != nil {
+		*m = maps.Map{}
+		if uintptr(hint) <= stackMapGroupSlots && grp != nil {
+			*(*uint64)(grp) = 0x8080808080808080 // ctrlEmpty × 8
+			*(*unsafe.Pointer)(unsafe.Add(unsafe.Pointer(m), 16)) = grp
+		}
+		return maps.NewMap(t, uintptr(hint), m, maxMapAlloc)
+	}
+	return maps.NewMap(t, uintptr(hint), nil, maxMapAlloc)
+}
+
 // Pushed from internal/runtime/maps via //go:linkname.
 //
 //go:linkname mapaccess1

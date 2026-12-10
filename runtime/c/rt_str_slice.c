@@ -90,7 +90,7 @@ LLGO2_RT_DEF void panic_throw_runtime_error(const char* msg) {
     panic_throw_c_runtime_error(msg);
 }
 
-void __llgo2_panic_bounds(int64_t idx, int64_t len) {
+LLGO2_PANIC_FN void __llgo2_panic_bounds(int64_t idx, int64_t len) {
     char buf[128];
     if (idx < 0) {
         snprintf(buf, sizeof(buf), "runtime error: index out of range [%lld]",
@@ -102,7 +102,7 @@ void __llgo2_panic_bounds(int64_t idx, int64_t len) {
     panic_throw_runtime_error(buf);
 }
 
-void __llgo2_panic_bounds_u(uint64_t idx, int64_t len) {
+LLGO2_PANIC_FN void __llgo2_panic_bounds_u(uint64_t idx, int64_t len) {
     char buf[128];
     snprintf(buf, sizeof(buf), "runtime error: index out of range [%llu] with length %lld",
              (unsigned long long)idx, (long long)len);
@@ -111,7 +111,7 @@ void __llgo2_panic_bounds_u(uint64_t idx, int64_t len) {
 
 // flags: bit0=isLenLimit (string/array -> "length", slice -> "capacity"),
 //        bit1=hasMax (3-index slice), bit2=loUnsigned, bit3=hiUnsigned, bit4=maxUnsigned.
-void __llgo2_panic_slice_bounds(int64_t lo, int64_t hi, int64_t maxc, int64_t lim, int64_t flags) {
+LLGO2_PANIC_FN void __llgo2_panic_slice_bounds(int64_t lo, int64_t hi, int64_t maxc, int64_t lim, int64_t flags) {
     char buf[160];
     const char* limWord = (flags & 1) ? "length" : "capacity";
     bool hasMax = (flags & 2) != 0;
@@ -156,7 +156,7 @@ void __llgo2_panic_slice_bounds(int64_t lo, int64_t hi, int64_t maxc, int64_t li
     panic_throw_runtime_error(buf);
 }
 
-void __llgo2_panic_slice_to_array(int64_t slen, int64_t alen) {
+LLGO2_PANIC_FN void __llgo2_panic_slice_to_array(int64_t slen, int64_t alen) {
     char buf[160];
     snprintf(buf, sizeof(buf),
              "runtime error: cannot convert slice with length %lld to array or pointer to array with length %lld",
@@ -164,17 +164,17 @@ void __llgo2_panic_slice_to_array(int64_t slen, int64_t alen) {
     panic_throw_runtime_error(buf);
 }
 
-void __llgo2_panic_nil(void) {
+LLGO2_PANIC_FN void __llgo2_panic_nil(void) {
     panic_throw_runtime_error("runtime error: invalid memory address or nil pointer dereference");
 }
 
-void __llgo2_panic_simd_imm(void) {
+LLGO2_PANIC_FN void __llgo2_panic_simd_imm(void) {
     panic_throw_runtime_error("runtime error: out-of-range immediate for simd intrinsic");
 }
 
 void __attribute__((weak)) LLGO2_VIS_DEFAULT __llgo2_go_panic_div0(void) {}
 
-void __llgo2_panic_div0(void) {
+LLGO2_PANIC_FN void __llgo2_panic_div0(void) {
     __llgo2_go_panic_div0();
     panic_throw_c_runtime_error("runtime error: integer divide by zero");
 }
@@ -183,7 +183,7 @@ void __llgo2_panic_div0(void) {
 
 uint8_t __llgo2_zerobase = 0;
 
-void __llgo2_panic_makeslice(int64_t len, int64_t cap) {
+LLGO2_PANIC_FN void __llgo2_panic_makeslice(int64_t len, int64_t cap) {
     (void)cap;
     if (len < 0) {
         panic_throw_runtime_error("runtime error: makeslice: len out of range");

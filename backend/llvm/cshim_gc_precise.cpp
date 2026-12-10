@@ -71,8 +71,16 @@ bool isKnownNonSafepointCallee(const llvm::Function* Callee) {
         "runtime.memequal", "runtime.memequal0", "runtime.memequal8", "runtime.memequal16",
         "runtime.memequal32", "runtime.memequal64", "runtime.memequal128",
         "runtime.strequal", "runtime.memhash", "runtime.memhash32", "runtime.memhash64",
+        "runtime.memhashFallback", "runtime.memhash32Fallback", "runtime.memhash64Fallback",
+        "runtime.aeshash", "runtime.aeshash32", "runtime.aeshash64", "runtime.aeshashstr",
         "runtime.strhash", "runtime.fastrand", "runtime.fastrandn", "runtime.fastrand64",
+        "runtime.rand", "runtime.rand32", "runtime.rand64",
         "runtime.nanotime", "runtime.walltime", "runtime.KeepAlive",
+        "internal/runtime/maps.memHashAES", "internal/runtime/maps.memHash32AES",
+        "internal/runtime/maps.memHash64AES", "internal/runtime/maps.memHashFallback",
+        "internal/runtime/maps.memHash32Fallback", "internal/runtime/maps.memHash64Fallback",
+        "internal/runtime/maps.rand", "internal/runtime/maps.typedmemmove",
+        "internal/runtime/maps.typedmemclr",
         "memcpy", "memmove", "memset", "memcmp", "memchr", "strlen", "strnlen",
         "strcmp", "strncmp", "bcmp", "bzero", "abs", "labs", "llabs",
         "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
@@ -188,7 +196,17 @@ bool isThrowOnlyRuntimeCallee(const llvm::Function* Callee) {
            N == "__llgo2_panic_shift" ||
            N == "__llgo2_panic_type_assert" ||
            N == "__llgo2_unsafe_string_check" ||
-           N == "__llgo2_unsafe_slice_check";
+           N == "__llgo2_unsafe_slice_check" ||
+           N == "internal/runtime/maps.fatal" ||
+           N == "runtime.mapaccess1_fast32" ||
+           N == "runtime.mapaccess2_fast32" ||
+           N == "runtime.mapaccess1_fast64" ||
+           N == "runtime.mapaccess2_fast64" ||
+           N == "runtime.mapaccess1_faststr" ||
+           N == "runtime.mapaccess2_faststr" ||
+           N == "runtime.mapdelete_fast32" ||
+           N == "runtime.mapdelete_fast64" ||
+           N == "runtime.mapdelete_faststr";
 }
 
 struct ModuleSafepointSummary {
@@ -2008,17 +2026,39 @@ void lowerFunctionGCFrame(llvm::Function& F,
                     }
                 }
                 if (lazySites >= 1 && lazySites <= 32) {
-                    bool anyMayP = false;
-                    for (const auto& kv : lazyPushAtCB) {
-                        if (kv.second.first) {
-                            anyMayP = true;
-                            break;
+                    bool anyMayPInCycle = false;
+                    if (K > 4 && activeSPSet.size() >= 6) {
+                        for (const auto& kv : lazyPushAtCB) {
+                            if (!kv.second.first) continue;
+                            const llvm::BasicBlock* startBB = kv.first->getParent();
+                            llvm::SmallPtrSet<const llvm::BasicBlock*, 32> cvis;
+                            llvm::SmallVector<const llvm::BasicBlock*, 32> cwl;
+                            for (const llvm::BasicBlock* Succ : llvm::successors(startBB)) {
+                                if (Succ == startBB) {
+                                    anyMayPInCycle = true;
+                                    break;
+                                }
+                                if (cvis.insert(Succ).second) cwl.push_back(Succ);
+                            }
+                            while (!cwl.empty() && !anyMayPInCycle) {
+                                const llvm::BasicBlock* Cur = cwl.pop_back_val();
+                                for (const llvm::BasicBlock* Succ : llvm::successors(Cur)) {
+                                    if (Succ == startBB) {
+                                        anyMayPInCycle = true;
+                                        break;
+                                    }
+                                    if (cvis.insert(Succ).second) cwl.push_back(Succ);
+                                }
+                            }
+                            if (anyMayPInCycle) break;
                         }
                     }
                     // Large-K multi-safepoint loops (e.g. VM interpreter loop runSlotsLoop)
                     // pay more for per-call sentinel checks inside the loop than one eager
                     // inline coro push at function entry (still using sunk safepoint stores).
-                    if (!(K > 4 && activeSPSet.size() >= 6 && anyMayP)) {
+                    // Acyclic / early-return DAGs (e.g. copyValue, configureCanonicalCodecMemory)
+                    // keep lazy push so fast returns pay zero shadow-frame overhead.
+                    if (!anyMayPInCycle) {
                         useLazyPush = true;
                     }
                 }

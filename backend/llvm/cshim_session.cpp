@@ -130,6 +130,7 @@ void run_cold_branch_hinting(llvm::Module& mod) {
                     }
                     llvm::StringRef cname = Callee->getName();
                     if (cname == "fmt.Errorf" || cname == "errors.New" ||
+                        cname == "__llgo2_coro_alloc_frame" ||
                         cname == "__llgo2_coro_init_hdr" ||
                         cname == "__llgo2_coro_set_susp_wb" ||
                         cname == "__llgo2_coro_save_frame") {
@@ -152,6 +153,227 @@ void run_cold_branch_hinting(llvm::Module& mod) {
             bool c1 = isColdBlock(BI->getSuccessor(1));
             if (c0 != c1) {
                 BI->setMetadata(llvm::LLVMContext::MD_prof, c0 ? falseLikely : trueLikely);
+            }
+        }
+    }
+}
+
+// Wave 6: Sink Guard-1 `__llgo2_coro_nosuspend_enter/exit` pairs past call-free
+// atomic fast paths (e.g. inlined `sync.(*Mutex).Lock` CAS fast path) into the
+// cold contended slow block, and lower remaining enter/exit calls inline onto
+// `tls + 48/+52` so -O2/-O3 never pay out-of-line C calls or redundant TLS lookups.
+void run_lower_nosuspend_guards(llvm::Module& mod, bool inlineRemaining) {
+    if (!is_native_64bit_opt_target(mod.getTargetTriple())) {
+        return;
+    }
+    llvm::Function* enterFn = mod.getFunction("__llgo2_coro_nosuspend_enter");
+    llvm::Function* exitFn = mod.getFunction("__llgo2_coro_nosuspend_exit");
+    if (!enterFn && !exitFn) return;
+
+    auto isCallFreeBetween = [](llvm::BasicBlock::iterator beg, llvm::BasicBlock::iterator end) -> bool {
+        for (auto it = beg; it != end; ++it) {
+            if (auto* CB = llvm::dyn_cast<llvm::CallBase>(&*it)) {
+                if (auto* II = llvm::dyn_cast<llvm::IntrinsicInst>(CB)) {
+                    if (II->isAssumeLikeIntrinsic() || llvm::isa<llvm::DbgInfoIntrinsic>(II)) {
+                        continue;
+                    }
+                }
+                return false;
+            }
+        }
+        return true;
+    };
+    auto firstExitCall = [&](llvm::BasicBlock* BB) -> llvm::CallInst* {
+        if (!exitFn || !BB) return nullptr;
+        for (auto it = BB->getFirstNonPHIIt(); it != BB->end(); ++it) {
+            if (auto* II = llvm::dyn_cast<llvm::IntrinsicInst>(&*it)) {
+                if (II->isAssumeLikeIntrinsic() || llvm::isa<llvm::DbgInfoIntrinsic>(II)) continue;
+            }
+            if (auto* CI = llvm::dyn_cast<llvm::CallInst>(&*it)) {
+                if (CI->getCalledFunction() == exitFn) return CI;
+            }
+            return nullptr;
+        }
+        return nullptr;
+    };
+    auto isNoReturnBlock = [](llvm::BasicBlock* BB) -> bool {
+        return BB && llvm::isa<llvm::UnreachableInst>(BB->getTerminator());
+    };
+
+    // Part 1: Diamond sinking past call-free fast paths (e.g. Mutex.Lock CAS).
+    if (enterFn && exitFn) {
+        for (llvm::Function& F : mod) {
+            if (F.isDeclaration() || F.empty() || F.hasOptNone()) continue;
+            llvm::SmallVector<llvm::CallInst*, 8> enters;
+            for (llvm::BasicBlock& BB : F) {
+                for (llvm::Instruction& I : BB) {
+                    if (auto* CI = llvm::dyn_cast<llvm::CallInst>(&I)) {
+                        if (CI->getCalledFunction() == enterFn) {
+                            enters.push_back(CI);
+                        }
+                    }
+                }
+            }
+            for (llvm::CallInst* enterCI : enters) {
+                llvm::BasicBlock* curBB = enterCI->getParent();
+                if (!isCallFreeBetween(std::next(enterCI->getIterator()), curBB->end())) {
+                    continue;
+                }
+                // Step past at most 2 call-free nil/bounds guard blocks whose
+                // off-path terminates in unreachable (e.g. `if m == nil { panic_nil() }`).
+                bool okChain = true;
+                for (int hop = 0; hop < 2; hop++) {
+                    auto* br = llvm::dyn_cast<llvm::BranchInst>(curBB->getTerminator());
+                    if (!br || !br->isConditional()) {
+                        okChain = false;
+                        break;
+                    }
+                    llvm::BasicBlock* s0 = br->getSuccessor(0);
+                    llvm::BasicBlock* s1 = br->getSuccessor(1);
+                    if (s0 == s1) { okChain = false; break; }
+                    if (isNoReturnBlock(s0) && s1->getUniquePredecessor() == curBB &&
+                        isCallFreeBetween(s1->getFirstNonPHIIt(), s1->end())) {
+                        curBB = s1;
+                        continue;
+                    }
+                    if (isNoReturnBlock(s1) && s0->getUniquePredecessor() == curBB &&
+                        isCallFreeBetween(s0->getFirstNonPHIIt(), s0->end())) {
+                        curBB = s0;
+                        continue;
+                    }
+                    break;
+                }
+                if (!okChain) continue;
+                auto* br = llvm::dyn_cast<llvm::BranchInst>(curBB->getTerminator());
+                if (!br || !br->isConditional()) continue;
+                llvm::BasicBlock* s0 = br->getSuccessor(0);
+                llvm::BasicBlock* s1 = br->getSuccessor(1);
+                if (s0 == s1) continue;
+
+                llvm::BasicBlock* exitBB = nullptr;
+                llvm::BasicBlock* slowBB = nullptr;
+                llvm::CallInst* exitCI = nullptr;
+                for (int side = 0; side < 2; side++) {
+                    llvm::BasicBlock* candExit = (side == 0) ? s0 : s1;
+                    llvm::BasicBlock* candSlow = (side == 0) ? s1 : s0;
+                    llvm::CallInst* eci = firstExitCall(candExit);
+                    if (!eci) continue;
+                    if (candSlow->getUniquePredecessor() != curBB) continue;
+                    auto* sbr = llvm::dyn_cast<llvm::BranchInst>(candSlow->getTerminator());
+                    if (!sbr || sbr->isConditional() || sbr->getSuccessor(0) != candExit) continue;
+                    // Verify exitBB has exact 2 predecessors: curBB and candSlow.
+                    unsigned np = 0;
+                    bool predsOk = true;
+                    for (llvm::BasicBlock* P : llvm::predecessors(candExit)) {
+                        np++;
+                        if (P != curBB && P != candSlow) { predsOk = false; break; }
+                    }
+                    if (!predsOk || np != 2) continue;
+                    // Verify slowBB does not contain nested enter/exit calls.
+                    bool nested = false;
+                    for (llvm::Instruction& SI : *candSlow) {
+                        if (auto* SCI = llvm::dyn_cast<llvm::CallInst>(&SI)) {
+                            if (SCI->getCalledFunction() == enterFn || SCI->getCalledFunction() == exitFn) {
+                                nested = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (nested) continue;
+                    exitBB = candExit;
+                    slowBB = candSlow;
+                    exitCI = eci;
+                    break;
+                }
+                if (!exitBB || !slowBB || !exitCI) continue;
+                enterCI->moveBefore(slowBB->getFirstNonPHIIt());
+                exitCI->moveBefore(slowBB->getTerminator()->getIterator());
+            }
+        }
+    }
+
+    if (!inlineRemaining) return;
+
+    // Part 2: Inline remaining enter/exit calls onto tlsPtr + 48 / + 52.
+    llvm::LLVMContext& ctx = mod.getContext();
+    auto* ptrTy = llvm::PointerType::getUnqual(ctx);
+    auto* i8Ty = llvm::Type::getInt8Ty(ctx);
+    auto* i32Ty = llvm::Type::getInt32Ty(ctx);
+    auto* zero32 = llvm::ConstantInt::get(i32Ty, 0);
+    auto* one32 = llvm::ConstantInt::get(i32Ty, 1);
+    llvm::Function* tlsPtrFn = mod.getFunction("__llgo2_tls_ptr");
+    const llvm::Triple& triple = mod.getTargetTriple();
+    const bool usePreserveAll = !triple.isWasm() && (triple.isAArch64() || triple.isX86_64());
+    auto ensureTlsPtrFn = [&]() -> llvm::Function* {
+        if (!tlsPtrFn) {
+            auto* ft = llvm::FunctionType::get(ptrTy, false);
+            tlsPtrFn = llvm::cast<llvm::Function>(mod.getOrInsertFunction("__llgo2_tls_ptr", ft).getCallee());
+            tlsPtrFn->addFnAttr(llvm::Attribute::NoUnwind);
+            tlsPtrFn->addFnAttr(llvm::Attribute::WillReturn);
+            tlsPtrFn->setMemoryEffects(llvm::MemoryEffects::none());
+            tlsPtrFn->addRetAttr(llvm::Attribute::NonNull);
+            if (usePreserveAll) {
+                tlsPtrFn->setCallingConv(llvm::CallingConv::PreserveAll);
+            }
+        }
+        return tlsPtrFn;
+    };
+
+    for (llvm::Function& F : mod) {
+        if (F.isDeclaration() || F.empty() || F.hasOptNone()) continue;
+        llvm::Value* fnTls = findCoroTlsArg(F, /*requireLiveUse=*/false);
+        if (!fnTls) {
+            for (llvm::Instruction& I : F.getEntryBlock()) {
+                if (auto* CI = llvm::dyn_cast<llvm::CallInst>(&I)) {
+                    if (auto* CF = CI->getCalledFunction(); CF && CF->getName() == "__llgo2_tls_ptr") {
+                        for (llvm::Instruction& FI : F.getEntryBlock()) {
+                            if (!llvm::isa<llvm::AllocaInst>(&FI)) {
+                                if (&FI != CI) CI->moveBefore(FI.getIterator());
+                                break;
+                            }
+                        }
+                        fnTls = CI;
+                        break;
+                    }
+                }
+            }
+        }
+        for (llvm::BasicBlock& BB : F) {
+            llvm::Value* bbTls = fnTls;
+            llvm::SmallVector<llvm::CallInst*, 4> calls;
+            for (llvm::Instruction& I : BB) {
+                if (auto* CI = llvm::dyn_cast<llvm::CallInst>(&I)) {
+                    llvm::Function* CF = CI->getCalledFunction();
+                    if ((enterFn && CF == enterFn) || (exitFn && CF == exitFn)) {
+                        calls.push_back(CI);
+                    }
+                }
+            }
+            if (calls.empty()) continue;
+            for (llvm::CallInst* CI : calls) {
+                llvm::IRBuilder<> b(CI);
+                if (auto dl = CI->getDebugLoc()) b.SetCurrentDebugLocation(dl);
+                if (!bbTls) {
+                    auto* tc = b.CreateCall(ensureTlsPtrFn());
+                    tc->setCallingConv(ensureTlsPtrFn()->getCallingConv());
+                    bbTls = tc;
+                }
+                llvm::Value* dSlot = b.CreateConstInBoundsGEP1_64(i8Ty, bbTls, 48);
+                llvm::Value* eSlot = b.CreateConstInBoundsGEP1_64(i8Ty, bbTls, 52);
+                if (enterFn && CI->getCalledFunction() == enterFn) {
+                    llvm::Value* dv = b.CreateLoad(i32Ty, dSlot);
+                    b.CreateStore(b.CreateAdd(dv, one32), dSlot);
+                    llvm::Value* ev = b.CreateLoad(i32Ty, eSlot);
+                    b.CreateStore(b.CreateAdd(ev, one32), eSlot);
+                } else {
+                    llvm::Value* dv = b.CreateLoad(i32Ty, dSlot);
+                    llvm::Value* dNext = b.CreateSelect(b.CreateICmpSGT(dv, zero32), b.CreateSub(dv, one32), dv);
+                    b.CreateStore(dNext, dSlot);
+                    llvm::Value* ev = b.CreateLoad(i32Ty, eSlot);
+                    llvm::Value* eNext = b.CreateSelect(b.CreateICmpSGT(ev, zero32), b.CreateSub(ev, one32), ev);
+                    b.CreateStore(eNext, eSlot);
+                }
+                CI->eraseFromParent();
             }
         }
     }
@@ -217,22 +439,144 @@ void run_post_inline_heap_to_stack(llvm::Module& mod) {
         }
         const bool isCoroFn = F.hasFnAttribute("llgo2-coro");
 
+        // Extract constant allocation size and exact per-word GC pointer layout for
+        // __llgo2_alloc, __llgo2_alloc_gc, __llgo2_slice_make_data, and
+        // __llgo2_slice_make_data_typed so post-inline non-capturing slices (e.g.
+        // canonical.cases([]model.Field{...})) promote to stack allocas too!
+        auto extractAllocLayout = [&](llvm::CallBase* CB, uint64_t& outSz, uint64_t& outPd,
+                                      llvm::SmallVectorImpl<bool>& outWordIsPtr) -> bool {
+            outSz = 0;
+            outPd = 0;
+            outWordIsPtr.clear();
+            auto* Callee = CB->getCalledFunction();
+            if (!Callee) return false;
+            llvm::StringRef CName = Callee->getName();
+            if (CName == "__llgo2_alloc" || CName == "__llgo2_alloc_gc") {
+                if (CB->arg_size() < 1) return false;
+                auto* SzCI = llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(0));
+                if (!SzCI) return false;
+                uint64_t sz = SzCI->getZExtValue();
+                if (sz == 0 || sz > 1024) return false;
+                outSz = sz;
+                if (CName == "__llgo2_alloc_gc" && CB->arg_size() >= 3) {
+                    uint64_t pd = sz;
+                    if (auto* pdCI = llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(1))) {
+                        int64_t v = pdCI->getSExtValue();
+                        pd = v > 0 ? static_cast<uint64_t>(v) : 0;
+                    }
+                    if (pd > sz) pd = sz;
+                    uint64_t bm = ~0ULL;
+                    if (auto* bmCI = llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(2))) {
+                        bm = bmCI->getZExtValue();
+                    }
+                    outPd = pd;
+                    if (pd > 0 && (pd > 512 || bm != 0ULL)) {
+                        size_t nwords = static_cast<size_t>(sz / 8);
+                        outWordIsPtr.assign(nwords, false);
+                        for (size_t w = 0; w < nwords; w++) {
+                            uint64_t off = static_cast<uint64_t>(w) * 8;
+                            if (off + 8 <= pd && (w >= 64 || ((bm >> w) & 1ULL) != 0)) {
+                                outWordIsPtr[w] = true;
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+            if (CName == "__llgo2_slice_make_data" && CB->arg_size() >= 3) {
+                auto* eszCI = llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(0));
+                auto* lenCI = llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(1));
+                auto* capCI = llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(2));
+                if (!eszCI || !lenCI || !capCI) return false;
+                int64_t encEsz = eszCI->getSExtValue();
+                int64_t lenV = lenCI->getSExtValue();
+                int64_t capV = capCI->getSExtValue();
+                if (encEsz == 0 || lenV < 0 || capV <= 0 || lenV > capV) return false;
+                bool hasPtr = encEsz > 0;
+                uint64_t esz = static_cast<uint64_t>(hasPtr ? encEsz : -encEsz);
+                uint64_t ucap = static_cast<uint64_t>(capV);
+                if (esz > 1024 || ucap > 1024 || esz * ucap > 1024) return false;
+                uint64_t sz = esz * ucap;
+                outSz = sz;
+                if (hasPtr) {
+                    if (sz % 8 != 0) return false;
+                    outPd = sz;
+                    outWordIsPtr.assign(static_cast<size_t>(sz / 8), true);
+                }
+                return true;
+            }
+            if (CName == "__llgo2_slice_make_data_typed" && CB->arg_size() >= 4) {
+                auto* eszCI = llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(1));
+                auto* lenCI = llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(2));
+                auto* capCI = llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(3));
+                if (!eszCI || !lenCI || !capCI) return false;
+                int64_t eszS = eszCI->getSExtValue();
+                int64_t lenV = lenCI->getSExtValue();
+                int64_t capV = capCI->getSExtValue();
+                if (eszS <= 0 || lenV < 0 || capV <= 0 || lenV > capV) return false;
+                uint64_t esz = static_cast<uint64_t>(eszS);
+                uint64_t ucap = static_cast<uint64_t>(capV);
+                if (esz > 1024 || ucap > 1024 || esz * ucap > 1024) return false;
+                uint64_t sz = esz * ucap;
+                // Read exact per-element gcdata bitmap from the constant elemDesc global.
+                auto* descGV = llvm::dyn_cast<llvm::GlobalVariable>(CB->getArgOperand(0)->stripPointerCasts());
+                if (!descGV || !descGV->hasDefinitiveInitializer()) return false;
+                auto* descCS = llvm::dyn_cast<llvm::ConstantStruct>(descGV->getInitializer());
+                if (!descCS || descCS->getNumOperands() < 9) return false;
+                auto* etSzCI = llvm::dyn_cast<llvm::ConstantInt>(descCS->getOperand(0));
+                auto* etPdCI = llvm::dyn_cast<llvm::ConstantInt>(descCS->getOperand(1));
+                if (!etSzCI || !etPdCI || etSzCI->getZExtValue() != esz) return false;
+                uint64_t elemPd = etPdCI->getZExtValue();
+                if (elemPd > esz) return false;
+                outSz = sz;
+                if (elemPd == 0) return true;
+                auto* gcGV = llvm::dyn_cast<llvm::GlobalVariable>(descCS->getOperand(8)->stripPointerCasts());
+                if (!gcGV || !gcGV->hasDefinitiveInitializer()) return false;
+                auto* gcCDA = llvm::dyn_cast<llvm::ConstantDataArray>(gcGV->getInitializer());
+                if (!gcCDA || !gcCDA->getElementType()->isIntegerTy(8)) return false;
+                llvm::StringRef gcBytes = gcCDA->getRawDataValues();
+                size_t nwords = static_cast<size_t>(sz / 8);
+                outWordIsPtr.assign(nwords, false);
+                bool anyPtr = false;
+                for (uint64_t e = 0; e < ucap; e++) {
+                    for (uint64_t wOff = 0; wOff + 8 <= elemPd; wOff += 8) {
+                        uint64_t byteOff = e * esz + wOff;
+                        if ((byteOff & 7u) != 0) return false;
+                        uint64_t elemWord = wOff >> 3;
+                        size_t bIdx = static_cast<size_t>(elemWord >> 3);
+                        unsigned bit = static_cast<unsigned>(elemWord & 7u);
+                        if (bIdx >= gcBytes.size()) return false;
+                        if ((static_cast<uint8_t>(gcBytes[bIdx]) >> bit) & 1u) {
+                            size_t wIdx = static_cast<size_t>(byteOff >> 3);
+                            if (wIdx >= nwords) return false;
+                            outWordIsPtr[wIdx] = true;
+                            anyPtr = true;
+                        }
+                    }
+                }
+                if (anyPtr) {
+                    outPd = (ucap - 1) * esz + elemPd;
+                } else {
+                    outWordIsPtr.clear();
+                }
+                return true;
+            }
+            return false;
+        };
+
         // Quick scan to avoid building DominatorTree/LoopInfo for functions with no alloc calls.
         llvm::SmallVector<llvm::CallBase*, 8> allocs;
-        for (llvm::BasicBlock& BB : F) {
-            for (llvm::Instruction& I : BB) {
-                auto* CB = llvm::dyn_cast<llvm::CallBase>(&I);
-                if (!CB) continue;
-                auto* Callee = CB->getCalledFunction();
-                if (!Callee) continue;
-                llvm::StringRef CName = Callee->getName();
-                if (CName != "__llgo2_alloc" && CName != "__llgo2_alloc_gc") continue;
-                if (CB->arg_size() < 1) continue;
-                auto* SzCI = llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(0));
-                if (!SzCI) continue;
-                uint64_t sz = SzCI->getZExtValue();
-                if (sz == 0 || sz > 1024) continue;
-                allocs.push_back(CB);
+        {
+            uint64_t tmpSz = 0, tmpPd = 0;
+            llvm::SmallVector<bool, 32> tmpPtrs;
+            for (llvm::BasicBlock& BB : F) {
+                for (llvm::Instruction& I : BB) {
+                    auto* CB = llvm::dyn_cast<llvm::CallBase>(&I);
+                    if (!CB) continue;
+                    if (extractAllocLayout(CB, tmpSz, tmpPd, tmpPtrs)) {
+                        allocs.push_back(CB);
+                    }
+                }
             }
         }
         if (allocs.empty()) {
@@ -252,7 +596,11 @@ void run_post_inline_heap_to_stack(llvm::Module& mod) {
             bool passChanged = false;
             llvm::SmallVector<llvm::CallBase*, 8> remaining;
             for (llvm::CallBase* CB : allocs) {
-                uint64_t sz = llvm::cast<llvm::ConstantInt>(CB->getArgOperand(0))->getZExtValue();
+                uint64_t sz = 0, pd = 0;
+                llvm::SmallVector<bool, 32> wordIsPtr;
+                if (!extractAllocLayout(CB, sz, pd, wordIsPtr)) {
+                    continue;
+                }
                 if (fnBudgetBytes + sz > 4096) {
                     remaining.push_back(CB);
                     continue;
@@ -384,32 +732,16 @@ void run_post_inline_heap_to_stack(llvm::Module& mod) {
                 // 2B precise GC across SROA!) + zero memset + strip dead WBs!
                 llvm::Align align(sz >= 16 ? 16 : 8);
                 llvm::IRBuilder<> entryB(&F.getEntryBlock(), F.getEntryBlock().begin());
-                uint64_t pd = 0;
-                uint64_t bm = 0;
-                if (auto* callee = CB->getCalledFunction();
-                    callee && callee->getName() == "__llgo2_alloc_gc" && CB->arg_size() >= 3) {
-                    if (auto* pdCI = llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(1))) {
-                        int64_t v = pdCI->getSExtValue();
-                        pd = v > 0 ? static_cast<uint64_t>(v) : 0;
-                    } else {
-                        pd = sz;
-                    }
-                    if (auto* bmCI = llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(2))) {
-                        bm = bmCI->getZExtValue();
-                    } else {
-                        bm = ~0ULL;
-                    }
-                    if (pd > sz) pd = sz;
-                }
                 llvm::Type* allocTy = llvm::ArrayType::get(i8Ty, sz);
-                if (pd > 0 && (pd > 512 || bm != 0ULL)) {
+                if (pd > 0 && !wordIsPtr.empty()) {
                     auto* ptrTy = llvm::PointerType::getUnqual(ctx);
                     llvm::SmallVector<llvm::Type*, 16> fields;
                     uint64_t off = 0;
+                    for (size_t w = 0; w < wordIsPtr.size() && off + 8 <= sz; w++, off += 8) {
+                        fields.push_back(wordIsPtr[w] ? static_cast<llvm::Type*>(ptrTy) : static_cast<llvm::Type*>(i64Ty));
+                    }
                     while (off + 8 <= sz) {
-                        uint64_t w = off >> 3;
-                        bool isPtr = (off + 8 <= pd) && (w >= 64 || ((bm >> w) & 1ULL) != 0);
-                        fields.push_back(isPtr ? static_cast<llvm::Type*>(ptrTy) : static_cast<llvm::Type*>(i64Ty));
+                        fields.push_back(i64Ty);
                         off += 8;
                     }
                     if (off < sz) {
@@ -507,6 +839,198 @@ void run_post_inline_heap_to_stack(llvm::Module& mod) {
 // threading independent indirect-branch predictors (`br xN`) per opcode.
 // Cloning the tiny latch block (<= 16 insns) into simple non-call switch arms removes
 // the extra unconditional branch AND exposes direct predecessors to the dispatch header!
+// Fold long constant-integer `if tag == C0 { goto L0 } else if tag == C1 { goto L1 } ...`
+// chains (emitted by hir/build_switch.go for multi-case integer switches) directly
+// into a single dense LLVM SwitchInst BEFORE the main optimization pipeline.
+// Without this, LLVM SimplifyCFG hits its branch-folding cap (~24-36 blocks) and
+// splits large bytecode interpreter switches (e.g. 128-opcode Wasm numeric dispatch)
+// into 2+ jump tables plus trailing if-chains, adding an extra branch on every opcode.
+void run_fold_const_int_switches(llvm::Module& mod) {
+    for (llvm::Function& F : mod) {
+        if (F.isDeclaration() || F.empty() || F.hasOptNone()) continue;
+
+        llvm::SmallPtrSet<llvm::BasicBlock*, 32> deadBBs;
+        llvm::SmallVector<llvm::BasicBlock*, 64> worklist;
+        worklist.reserve(F.size());
+        for (llvm::BasicBlock& BB : F) worklist.push_back(&BB);
+
+        auto matchEqBranch = [](llvm::BasicBlock* BB, bool allowExtraInsns,
+                                llvm::AllocaInst* expectedSlot, llvm::Value* expectedSSA,
+                                llvm::AllocaInst*& outSlot, llvm::Value*& outKey,
+                                llvm::ICmpInst*& outCmp, llvm::ConstantInt*& outCI,
+                                llvm::BasicBlock*& outTrueBB, llvm::BasicBlock*& outFalseBB) -> bool {
+            auto* BI = llvm::dyn_cast<llvm::BranchInst>(BB->getTerminator());
+            if (!BI || !BI->isConditional()) return false;
+            auto* IC = llvm::dyn_cast<llvm::ICmpInst>(BI->getCondition());
+            if (!IC || IC->getParent() != BB) return false;
+            llvm::CmpInst::Predicate pred = IC->getPredicate();
+            if (pred != llvm::ICmpInst::ICMP_EQ && pred != llvm::ICmpInst::ICMP_NE) return false;
+            llvm::Value* op0 = IC->getOperand(0);
+            llvm::Value* op1 = IC->getOperand(1);
+            llvm::ConstantInt* CI = llvm::dyn_cast<llvm::ConstantInt>(op1);
+            llvm::Value* lhs = op0;
+            if (!CI) {
+                CI = llvm::dyn_cast<llvm::ConstantInt>(op0);
+                lhs = op1;
+            }
+            if (!CI || CI->getBitWidth() > 64 || !lhs || !lhs->getType()->isIntegerTy()) return false;
+            llvm::AllocaInst* slot = nullptr;
+            llvm::LoadInst* keyLoad = nullptr;
+            if (auto* LI = llvm::dyn_cast<llvm::LoadInst>(lhs)) {
+                if (!LI->isVolatile() && !LI->isAtomic()) {
+                    if (auto* AI = llvm::dyn_cast<llvm::AllocaInst>(LI->getPointerOperand())) {
+                        slot = AI;
+                        keyLoad = LI;
+                    }
+                }
+            }
+            if (!allowExtraInsns) {
+                if (!BB->phis().empty()) return false;
+                if (expectedSlot) {
+                    if (slot != expectedSlot || !keyLoad || keyLoad->getParent() != BB) return false;
+                } else {
+                    if (lhs != expectedSSA) return false;
+                }
+                for (llvm::Instruction& I : *BB) {
+                    if (&I == BI || &I == IC || &I == keyLoad || llvm::isa<llvm::DbgInfoIntrinsic>(&I)) {
+                        continue;
+                    }
+                    return false;
+                }
+                if (!IC->hasOneUse()) return false;
+                if (keyLoad && !keyLoad->hasOneUse()) return false;
+            }
+            outSlot = slot;
+            outKey = lhs;
+            outCmp = IC;
+            outCI = CI;
+            if (pred == llvm::ICmpInst::ICMP_EQ) {
+                outTrueBB = BI->getSuccessor(0);
+                outFalseBB = BI->getSuccessor(1);
+            } else {
+                outTrueBB = BI->getSuccessor(1);
+                outFalseBB = BI->getSuccessor(0);
+            }
+            return true;
+        };
+
+        auto peelTrivialJump = [](llvm::BasicBlock* cand, llvm::BasicBlock* predBB,
+                                  llvm::BasicBlock*& outDeadStub) -> llvm::BasicBlock* {
+            outDeadStub = nullptr;
+            if (!cand || cand == predBB || cand->hasAddressTaken() || cand->getSinglePredecessor() != predBB) {
+                return cand;
+            }
+            if (!cand->phis().empty()) return cand;
+            auto* UB = llvm::dyn_cast<llvm::BranchInst>(cand->getTerminator());
+            if (!UB || UB->isConditional()) return cand;
+            for (llvm::Instruction& I : *cand) {
+                if (&I != UB && !llvm::isa<llvm::DbgInfoIntrinsic>(&I)) return cand;
+            }
+            llvm::BasicBlock* realTgt = UB->getSuccessor(0);
+            if (!realTgt || realTgt == cand || !realTgt->phis().empty()) return cand;
+            outDeadStub = cand;
+            return realTgt;
+        };
+
+        for (llvm::BasicBlock* headBB : worklist) {
+            if (deadBBs.count(headBB)) continue;
+            llvm::AllocaInst* slot = nullptr;
+            llvm::Value* headKey = nullptr;
+            llvm::ICmpInst* headCmp = nullptr;
+            llvm::ConstantInt* ci0 = nullptr;
+            llvm::BasicBlock* true0 = nullptr;
+            llvm::BasicBlock* nextBB = nullptr;
+            if (!matchEqBranch(headBB, /*allowExtraInsns=*/true, nullptr, nullptr,
+                               slot, headKey, headCmp, ci0, true0, nextBB)) {
+                continue;
+            }
+            if (!nextBB || nextBB == headBB || nextBB == true0) continue;
+            // Require headBB's branch target to have no conflicting PHIs if merged.
+            struct CaseEntry {
+                llvm::ConstantInt* ci;
+                llvm::BasicBlock* target;
+                llvm::BasicBlock* srcBB;
+                llvm::BasicBlock* deadStub;
+            };
+            llvm::SmallVector<CaseEntry, 32> cases;
+            llvm::SmallVector<llvm::BasicBlock*, 32> chainBBs;
+            llvm::SmallPtrSet<llvm::BasicBlock*, 32> visitedChain;
+            visitedChain.insert(headBB);
+
+            llvm::BasicBlock* stub0 = nullptr;
+            llvm::BasicBlock* tgt0 = peelTrivialJump(true0, headBB, stub0);
+            if (!tgt0 || !tgt0->phis().empty()) continue;
+            cases.push_back({ci0, tgt0, headBB, stub0});
+
+            llvm::BasicBlock* prevBB = headBB;
+            llvm::BasicBlock* curBB = nextBB;
+            while (curBB && !visitedChain.count(curBB) && !deadBBs.count(curBB) &&
+                   !curBB->hasAddressTaken() && curBB->getSinglePredecessor() == prevBB) {
+                llvm::AllocaInst* cSlot = nullptr;
+                llvm::Value* cKey = nullptr;
+                llvm::ICmpInst* cCmp = nullptr;
+                llvm::ConstantInt* cCI = nullptr;
+                llvm::BasicBlock* cTrue = nullptr;
+                llvm::BasicBlock* cFalse = nullptr;
+                if (!matchEqBranch(curBB, /*allowExtraInsns=*/false, slot, headKey,
+                                   cSlot, cKey, cCmp, cCI, cTrue, cFalse)) {
+                    break;
+                }
+                if (cKey->getType() != headKey->getType()) break;
+                if (!cTrue || cTrue == curBB || visitedChain.count(cTrue)) break;
+                llvm::BasicBlock* cStub = nullptr;
+                llvm::BasicBlock* cTgt = peelTrivialJump(cTrue, curBB, cStub);
+                if (!cTgt || !cTgt->phis().empty() || visitedChain.count(cTgt)) break;
+                visitedChain.insert(curBB);
+                chainBBs.push_back(curBB);
+                cases.push_back({cCI, cTgt, curBB, cStub});
+                prevBB = curBB;
+                curBB = cFalse;
+            }
+            if (cases.size() < 4) continue;
+            llvm::BasicBlock* defaultBB = curBB;
+            if (!defaultBB || visitedChain.count(defaultBB) || !defaultBB->phis().empty()) continue;
+
+            // Replace headBB's conditional branch with a single SwitchInst!
+            llvm::Instruction* oldTerm = headBB->getTerminator();
+            llvm::IRBuilder<> swB(oldTerm);
+            llvm::SwitchInst* SW = swB.CreateSwitch(headKey, defaultBB, static_cast<unsigned>(cases.size()));
+            oldTerm->eraseFromParent();
+            if (headCmp->use_empty()) headCmp->eraseFromParent();
+
+            llvm::SmallPtrSet<llvm::ConstantInt*, 32> seenVals;
+            llvm::SmallVector<llvm::BasicBlock*, 32> deadStubs;
+            for (const auto& ce : cases) {
+                if (ce.deadStub && !visitedChain.count(ce.deadStub)) {
+                    deadStubs.push_back(ce.deadStub);
+                }
+                if (seenVals.insert(ce.ci).second) {
+                    SW->addCase(ce.ci, ce.target);
+                }
+            }
+            // Drop all references in dead chain & stub blocks BEFORE erasing them so
+            // LLVM's use-def lists stay clean regardless of erasure order.
+            for (llvm::BasicBlock* cbb : chainBBs) {
+                deadBBs.insert(cbb);
+                cbb->dropAllReferences();
+            }
+            for (llvm::BasicBlock* stub : deadStubs) {
+                if (deadBBs.insert(stub).second) {
+                    stub->dropAllReferences();
+                }
+            }
+            for (llvm::BasicBlock* cbb : chainBBs) {
+                cbb->eraseFromParent();
+            }
+            for (llvm::BasicBlock* stub : deadStubs) {
+                if (stub->getParent() == &F) {
+                    stub->eraseFromParent();
+                }
+            }
+        }
+    }
+}
+
 void run_interpreter_switch_threading(llvm::Module& mod) {
     if (!is_native_64bit_opt_target(mod.getTargetTriple())) {
         return;
@@ -1233,16 +1757,23 @@ int optimize_and_emit(llgo2_session* sess,
                 case 4: level = llvm::OptimizationLevel::Os; break;
                 case 5: level = llvm::OptimizationLevel::Oz; break;
             }
+            if (opts->opt_level >= 1) {
+                run_fold_const_int_switches(mod);
+            }
             if (opts->opt_level >= 2 && opts->opt_level <= 3 && !hasPGOUse) {
                 run_cold_branch_hinting(mod);
             }
             if (opts->emit_bitcode && !opts->emit_object) {
                 auto MPM = PB.buildThinLTOPreLinkDefaultPipeline(level);
                 MPM.run(mod, MAM);
+                if (opts->opt_level >= 2 && !wantASan && !wantTSan) {
+                    run_lower_nosuspend_guards(mod, /*inlineRemaining=*/true);
+                }
             } else {
                 auto MPM = PB.buildPerModuleDefaultPipeline(level);
                 MPM.run(mod, MAM);
                 if (opts->opt_level >= 2 && !wantASan && !wantTSan) {
+                    run_lower_nosuspend_guards(mod, /*inlineRemaining=*/true);
                     run_post_inline_heap_to_stack(mod);
                     if (opts->opt_level <= 3) {
                         run_inline_tlab_alloc(mod, opts->opt_level == 3);

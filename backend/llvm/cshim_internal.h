@@ -268,6 +268,7 @@ enum MirFlags : uint32_t {
     FlagZeroCopyBytes = 1u << 16,
     FlagStackAppend   = 1u << 17,
     FlagBoundedLoop   = 1u << 18,
+    FlagStackMap      = 1u << 19,
 };
 
 enum MirTerm : uint8_t {
@@ -806,6 +807,7 @@ struct FuncEmitCtx {
     llvm::Value* cached_tls_entry = nullptr;
     llvm::Value* cached_tls_ptr = nullptr;
     llvm::BasicBlock* cached_tls_bb = nullptr;
+    llvm::Value* dstack_frame_val = nullptr;
 
     uint32_t arg_of(const WireValue& wv, uint16_t idx) const {
         return wf.args[wv.arg_off + idx];
@@ -859,6 +861,7 @@ bool slice_elem_needs_typed_gc(const UnitLowering& ul, uint32_t elemTid);
 llvm::Value* emit_gc_alloc_for_type(FuncEmitCtx& fctx, uint32_t tid, int64_t allocSize, int64_t ptrData, uint64_t bitmap);
 
 void run_cold_branch_hinting(llvm::Module& mod);
+void run_lower_nosuspend_guards(llvm::Module& mod, bool inlineRemaining = true);
 void run_post_inline_heap_to_stack(llvm::Module& mod);
 void run_inline_tlab_alloc(llvm::Module& mod, bool aggressive = false);
 void run_interpreter_switch_threading(llvm::Module& mod);

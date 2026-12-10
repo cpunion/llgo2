@@ -1468,3 +1468,201 @@ func TestStripMiningPureLeafAndGuardSplit(t *testing.T) {
 		}
 	})
 }
+
+func TestWave6WideUnsignedBCEAndUnderflowGuard(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},
+		{Kind: hir.TypeBool, Size: 1, Align: 1},
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},
+		{Kind: hir.TypeUint32, Size: 4, Align: 4},
+		{Kind: hir.TypeUint64, Size: 8, Align: 8},
+		{Kind: hir.TypeSlice, Size: 24, Align: 8, Elem: 4, HasPointers: true},
+		{Kind: hir.TypePointer, Size: 8, Align: 8, Elem: 4, HasPointers: true},
+	}
+
+	t.Run("uint64_widened_from_uint32_mul_add_safe", func(t *testing.T) {
+		fn := mir.NewFunc("wideUnsignedBCE", spec)
+		m0 := fn.Emit(0, mir.OpInitMem, 0, 0, "mem0", mir.FlagIsMem, 1)
+		sl := fn.Emit(0, mir.OpParam, 5, 0, "s", 0, 1)
+		rawIdx := fn.Emit(0, mir.OpParam, 3, 1, "i", 0, 1) // uint32
+		wide := fn.Emit(0, mir.OpConvert, 4, 0, "", 0, 1, rawIdx)
+		c4 := fn.Emit(0, mir.OpConstInt, 4, 4, "", 0, 1)
+		c2 := fn.Emit(0, mir.OpConstInt, 4, 2, "", 0, 1)
+		at := fn.Emit(0, mir.OpMul, 4, 0, "", 0, 1, wide, c4)
+		atPlus4 := fn.Emit(0, mir.OpAdd, 4, 0, "", 0, 1, at, c4)
+		slen := fn.Emit(0, mir.OpStringLen, 2, 0, "", 0, 1, sl)
+		ulen := fn.Emit(0, mir.OpConvert, 4, 0, "", 0, 1, slen)
+		// Guard: at+4 <= uint64(len(s)) -> proves both `at` and `at+2` are in bounds!
+		ok := fn.Emit(0, mir.OpCmpLeq, 1, 0, "", 0, 1, atPlus4, ulen)
+		bIn := fn.NewBlock("in")
+		bOut := fn.NewBlock("out")
+		fn.SetBranch(0, ok, bIn, bOut)
+
+		atPlus2 := fn.Emit(bIn, mir.OpAdd, 4, 0, "", 0, 2, at, c2)
+		elem0 := fn.Emit(bIn, mir.OpSliceElemAddr, 6, 0, "", 0, 2, sl, at, m0)
+		elem2 := fn.Emit(bIn, mir.OpSliceElemAddr, 6, 0, "", 0, 2, sl, atPlus2, m0)
+		v0 := fn.Emit(bIn, mir.OpLoad, 4, 0, "", 0, 2, elem0, m0)
+		v2 := fn.Emit(bIn, mir.OpLoad, 4, 0, "", 0, 2, elem2, m0)
+		sum := fn.Emit(bIn, mir.OpAdd, 4, 0, "", 0, 2, v0, v2)
+		fn.SetReturn(bIn, sum, m0)
+
+		z := fn.Emit(bOut, mir.OpConstInt, 4, 0, "", 0, 3)
+		fn.SetReturn(bOut, z, m0)
+
+		var st Stats
+		if err := RunFunc(fn, types, DefaultOptions(2), &st); err != nil {
+			t.Fatalf("RunFunc failed: %v", err)
+		}
+		if (fn.Values[elem0].Flags & mir.FlagInBounds) == 0 {
+			t.Fatalf("expected elem0 (at) to have FlagInBounds")
+		}
+		if (fn.Values[elem2].Flags & mir.FlagInBounds) == 0 {
+			t.Fatalf("expected elem2 (at+2) to have FlagInBounds")
+		}
+	})
+
+	t.Run("unsigned_len_minus_k_underflow_rejected", func(t *testing.T) {
+		fn := mir.NewFunc("unsignedUnderflow", spec)
+		m0 := fn.Emit(0, mir.OpInitMem, 0, 0, "mem0", mir.FlagIsMem, 1)
+		sl := fn.Emit(0, mir.OpParam, 5, 0, "s", 0, 1)
+		idx := fn.Emit(0, mir.OpParam, 4, 1, "i", 0, 1) // uint64
+		c2 := fn.Emit(0, mir.OpConstInt, 4, 2, "", 0, 1)
+		slen := fn.Emit(0, mir.OpStringLen, 2, 0, "", 0, 1, sl)
+		ulen := fn.Emit(0, mir.OpConvert, 4, 0, "", 0, 1, slen)
+		// Unsigned ulen - 2 wraps to 0xFFFFFFFFFFFFFFFE when len(s) == 0!
+		lim := fn.Emit(0, mir.OpSub, 4, 0, "", 0, 1, ulen, c2)
+		ok := fn.Emit(0, mir.OpCmpLt, 1, 0, "", 0, 1, idx, lim)
+		bIn := fn.NewBlock("in")
+		bOut := fn.NewBlock("out")
+		fn.SetBranch(0, ok, bIn, bOut)
+
+		elem := fn.Emit(bIn, mir.OpSliceElemAddr, 6, 0, "", 0, 2, sl, idx, m0)
+		v := fn.Emit(bIn, mir.OpLoad, 4, 0, "", 0, 2, elem, m0)
+		fn.SetReturn(bIn, v, m0)
+
+		z := fn.Emit(bOut, mir.OpConstInt, 4, 0, "", 0, 3)
+		fn.SetReturn(bOut, z, m0)
+
+		var st Stats
+		if err := RunFunc(fn, types, DefaultOptions(2), &st); err != nil {
+			t.Fatalf("RunFunc failed: %v", err)
+		}
+		if (fn.Values[elem].Flags & mir.FlagInBounds) != 0 {
+			t.Fatalf("unsigned len(s)-2 underflow MUST NOT set FlagInBounds")
+		}
+	})
+}
+
+func TestWave6GiantLoopZeroRegPreempt(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	types := []hir.TypeDesc{
+		{},
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},
+		{Kind: hir.TypeBool, Size: 1, Align: 1},
+	}
+	fn := mir.NewFunc("giantSwitchLoop", spec)
+	hdr := fn.NewBlock("hdr")
+	exit := fn.NewBlock("exit")
+	m0 := fn.Emit(0, mir.OpInitMem, 0, 0, "mem0", mir.FlagIsMem, 1)
+	op := fn.Emit(0, mir.OpParam, 1, 0, "op", 0, 1)
+	fn.SetJump(0, hdr)
+
+	// Build a 52-block dispatch loop (>= 48 blocks) that must keep AuxInt == 0 (zero-reg L1 flag poll).
+	poll := fn.Emit(hdr, mir.OpPreemptCheck, 0, 0, "", mir.FlagInLoop, 2, m0)
+	cur := hdr
+	for i := 0; i < 52; i++ {
+		c := fn.Emit(cur, mir.OpConstInt, 1, int64(i), "", 0, 2)
+		cmp := fn.Emit(cur, mir.OpCmpEq, 2, 0, "", 0, 2, op, c)
+		arm := fn.NewBlock("arm")
+		next := exit
+		if i < 51 {
+			next = fn.NewBlock("chk")
+		}
+		fn.SetBranch(cur, cmp, arm, next)
+		_ = fn.Emit(arm, mir.OpCall, 1, 0, "pkg.step", 0, 3, c, poll)
+		fn.SetJump(arm, hdr)
+		cur = next
+	}
+	zero := fn.Emit(exit, mir.OpConstInt, 1, 0, "", 0, 4)
+	fn.SetReturn(exit, zero, poll)
+
+	var st Stats
+	if err := RunFunc(fn, types, DefaultOptions(2), &st); err != nil {
+		t.Fatalf("RunFunc failed: %v", err)
+	}
+	if fn.Values[poll].AuxInt != 0 {
+		t.Fatalf("expected giant (>=48 blocks) loop to keep AuxInt=0, got %d", fn.Values[poll].AuxInt)
+	}
+}
+
+func TestWave6StackMapEscape(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},
+		{Kind: hir.TypeMap, Size: 8, Align: 8, Key: 1, Elem: 1, HasPointers: true, PtrBytes: 8},
+		{Kind: hir.TypeBool, Size: 1, Align: 1},
+	}
+
+	build := func(hint int64, escapeRet, inLoop bool) (*mir.Func, mir.ValueID) {
+		fn := mir.NewFunc("mapEsc", spec)
+		m0 := fn.Emit(0, mir.OpInitMem, 0, 0, "mem0", mir.FlagIsMem, 1)
+		h := fn.Emit(0, mir.OpConstInt, 1, hint, "", 0, 1)
+		k := fn.Emit(0, mir.OpConstInt, 1, 7, "", 0, 1)
+		v := fn.Emit(0, mir.OpConstInt, 1, 42, "", 0, 1)
+		if inLoop {
+			hdr := fn.NewBlock("hdr")
+			exit := fn.NewBlock("exit")
+			cond := fn.Emit(0, mir.OpParam, 3, 0, "c", 0, 1)
+			fn.SetJump(0, hdr)
+			mp := fn.Emit(hdr, mir.OpMapMake, 2, 0, "", 0, 2, h, m0)
+			st := fn.Emit(hdr, mir.OpMapSet, 0, 0, "", 0, 2, mp, k, v, mp)
+			fn.SetBranch(hdr, cond, hdr, exit)
+			fn.SetReturn(exit, k, st)
+			return fn, mp
+		}
+		mp := fn.Emit(0, mir.OpMapMake, 2, 0, "", 0, 1, h, m0)
+		st := fn.Emit(0, mir.OpMapSet, 0, 0, "", 0, 2, mp, k, v, mp)
+		if escapeRet {
+			fn.SetReturn(0, mp, st)
+		} else {
+			got := fn.Emit(0, mir.OpMapGet, 1, 0, "", 0, 3, mp, k, st)
+			fn.SetReturn(0, got, st)
+		}
+		return fn, mp
+	}
+
+	// Non-escaping hint <= 8 outside loop -> FlagStackMap set!
+	for _, hint := range []int64{0, 4, 8} {
+		fn, mp := build(hint, false, false)
+		var st Stats
+		if err := RunFunc(fn, types, DefaultOptions(2), &st); err != nil {
+			t.Fatalf("RunFunc(hint=%d) failed: %v", hint, err)
+		}
+		if (fn.Values[mp].Flags & mir.FlagStackMap) == 0 {
+			t.Fatalf("expected non-escaping map(hint=%d) to set FlagStackMap", hint)
+		}
+	}
+	// Escaping, hint > 8, or inside loop -> FlagStackMap MUST NOT be set!
+	cases := []struct {
+		name      string
+		hint      int64
+		escapeRet bool
+		inLoop    bool
+	}{
+		{"escaping", 4, true, false},
+		{"large_hint", 16, false, false},
+		{"in_loop", 4, false, true},
+	}
+	for _, tc := range cases {
+		fn, mp := build(tc.hint, tc.escapeRet, tc.inLoop)
+		var st Stats
+		if err := RunFunc(fn, types, DefaultOptions(2), &st); err != nil {
+			t.Fatalf("RunFunc(%s) failed: %v", tc.name, err)
+		}
+		if (fn.Values[mp].Flags & mir.FlagStackMap) != 0 {
+			t.Fatalf("case %s MUST NOT set FlagStackMap", tc.name)
+		}
+	}
+}

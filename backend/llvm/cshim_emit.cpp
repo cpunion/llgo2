@@ -1017,7 +1017,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                 bool addHint = false;
                 if (!isCompactCoro && wf.values.size() <= hintLimit) {
                     for (const auto& v : wf.values) {
-                        if (v.op == OpHeapAlloc) { addHint = true; break; }
+                        if (v.op == OpHeapAlloc || v.op == OpSliceMake) { addHint = true; break; }
                     }
                 }
                 // At -O2+, also mark compact loop-free fast-path $coro helpers/bridges
@@ -1053,12 +1053,38 @@ int llgo2_compile_unit(llgo2_session* sess,
                     ? ((opts->opt_level == 3) ? 24u : 14u)
                     : ((opts->opt_level == 3) ? 28u : 0u);
                 if (!addHint && maxHotVals > 0 && hotVals <= maxHotVals && hotBlks <= maxHotBlks) {
+                    // Exact O(V+E) 3-color DFS cycle detection instead of naive `succ <= bi`
+                    // (which falsely flags acyclic if/else-if merge blocks emitted before else arms).
                     bool hasBackedge = false;
-                    for (uint32_t bi = 0; bi < wf.blocks.size(); bi++) {
-                        for (uint32_t succ : wf.blocks[bi].succs) {
-                            if (succ <= bi) { hasBackedge = true; break; }
+                    {
+                        const size_t nb = wf.blocks.size();
+                        std::vector<uint8_t> color(nb, 0);
+                        std::vector<std::pair<uint32_t, size_t>> stk;
+                        stk.reserve(nb);
+                        for (uint32_t root = 0; root < nb && !hasBackedge; root++) {
+                            if (color[root] != 0) continue;
+                            color[root] = 1;
+                            stk.push_back({root, 0});
+                            while (!stk.empty() && !hasBackedge) {
+                                auto& top = stk.back();
+                                uint32_t u = top.first;
+                                if (top.second < wf.blocks[u].succs.size()) {
+                                    uint32_t s = wf.blocks[u].succs[top.second++];
+                                    if (s >= nb) continue;
+                                    if (color[s] == 1) {
+                                        hasBackedge = true;
+                                        break;
+                                    }
+                                    if (color[s] == 0) {
+                                        color[s] = 1;
+                                        stk.push_back({s, 0});
+                                    }
+                                } else {
+                                    color[u] = 2;
+                                    stk.pop_back();
+                                }
+                            }
                         }
-                        if (hasBackedge) break;
                     }
                     bool allowLoop = !isCompactCoro && opts->opt_level == 3 && wf.values.size() <= 128u && wf.blocks.size() <= 16u;
                     bool allowSingleIface = !hasBackedge &&

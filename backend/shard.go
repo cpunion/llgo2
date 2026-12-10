@@ -412,7 +412,7 @@ func ShardUnit(unit *Unit) []*Unit {
 // AvailableExternallyLinkage so -O1/-O2/-O3 preserve intra-package inlining
 // (e.g. Store.heapSlot, heapLayout.payloadSize) without requiring ThinLTO.
 func isShardInlineableLocal(fn *mir.Func, decl *FuncDecl) bool {
-	if fn == nil || fn.NoInline || fn.IsCoro || len(fn.Values) == 0 || len(fn.Values) > 120 {
+	if fn == nil || fn.NoInline || fn.IsCoro || len(fn.Values) == 0 || len(fn.Values) > 240 {
 		return false
 	}
 	if strings.HasSuffix(fn.Name, "$coro") || strings.HasSuffix(fn.Name, "$rescoro") ||
@@ -425,11 +425,16 @@ func isShardInlineableLocal(fn *mir.Func, decl *FuncDecl) bool {
 		return false
 	}
 	for i := range fn.Values {
-		switch fn.Values[i].Op {
+		v := &fn.Values[i]
+		switch v.Op {
 		case mir.OpDeferPush, mir.OpDeferRun, mir.OpRecover, mir.OpGoSpawn,
 			mir.OpChanSend, mir.OpChanRecv, mir.OpChanSelect, mir.OpCoroSuspend,
-			mir.OpForeignCall, mir.OpMakeClosure:
+			mir.OpMakeClosure:
 			return false
+		case mir.OpForeignCall:
+			if (v.Flags & mir.FlagNonBlocking) == 0 {
+				return false
+			}
 		}
 	}
 	return true
