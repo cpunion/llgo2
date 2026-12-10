@@ -1306,7 +1306,7 @@ LLGO2_RT_EXT llgo2_m_state* __llgo2_cur_m(void);
 #ifdef LLGO2_RT_SINGLE_TU
 LLGO2_RT_EXT void llgo2_goready(llgo2_coro* g);
 LLGO2_RT_EXT bool llgo2_goready_nowake(llgo2_coro* g);
-LLGO2_RT_EXT void llgo2_gmp_wakep_ext(void);
+LLGO2_RT_EXT void llgo2_gmp_wakep_n(int32_t count);
 LLGO2_RT_EXT void llgo2_gmp_init_ext(void);
 LLGO2_RT_EXT void llgo2_p_release_for_syscall(llgo2_m_state* m);
 LLGO2_RT_EXT void llgo2_p_reacquire_from_syscall(llgo2_m_state* m);
@@ -1314,7 +1314,7 @@ LLGO2_RT_EXT void llgo2_gmp_on_set_gomaxprocs(int64_t prev, int64_t n);
 #else
 LLGO2_RT_WEAK_EXT void llgo2_goready(llgo2_coro* g);
 LLGO2_RT_WEAK_EXT bool llgo2_goready_nowake(llgo2_coro* g);
-LLGO2_RT_WEAK_EXT void llgo2_gmp_wakep_ext(void);
+LLGO2_RT_WEAK_EXT void llgo2_gmp_wakep_n(int32_t count);
 LLGO2_RT_WEAK_EXT void llgo2_gmp_init_ext(void);
 LLGO2_RT_WEAK_EXT void llgo2_p_release_for_syscall(llgo2_m_state* m);
 LLGO2_RT_WEAK_EXT void llgo2_p_reacquire_from_syscall(llgo2_m_state* m);

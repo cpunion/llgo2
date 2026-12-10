@@ -1035,6 +1035,32 @@ static inline void chan_close_drain_recvq_batch(
     }
 }
 
+static inline void chan_wake_batch(llgo2_coro** to_wake, int nw) {
+    if (nw <= 0) return;
+    if (nw == 1) {
+        coro_wake(to_wake[0]);
+        return;
+    }
+    int32_t n_wake = 0;
+    for (int i = 0; i < nw; i++) {
+#ifndef LLGO2_RT_SINGLE_TU
+        if (llgo2_goready_nowake) {
+            if (llgo2_goready_nowake(to_wake[i])) n_wake++;
+        } else {
+            coro_wake(to_wake[i]);
+        }
+#else
+        if (llgo2_goready_nowake(to_wake[i])) n_wake++;
+#endif
+    }
+    if (n_wake > 0) {
+#ifndef LLGO2_RT_SINGLE_TU
+        if (llgo2_gmp_wakep_n)
+#endif
+            llgo2_gmp_wakep_n(n_wake);
+    }
+}
+
 void __llgo2_chan_close(void* chp) {
     llgo2_chan* ch = (llgo2_chan*)chp;
     if (!ch) {
@@ -1066,9 +1092,7 @@ void __llgo2_chan_close(void* chp) {
         }
         bool more = (ch->recvq_head != NULL || ch->sendq_head != NULL);
         chan_unlock(ch);
-        for (int i = 0; i < nw; i++) {
-            coro_wake(to_wake[i]);
-        }
+        chan_wake_batch(to_wake, nw);
         if (!more) break;
         chan_lock(ch);
     }
@@ -1082,9 +1106,7 @@ void __llgo2_chan_close(void* chp) {
                 chan_close_drain_recvq_batch(&rshards[si].head, &rshards[si].tail, 0, to_wake, &nw);
                 bool more = (rshards[si].head != NULL);
                 llgo2_fast_unlock(&rshards[si].mu);
-                for (int i = 0; i < nw; i++) {
-                    coro_wake(to_wake[i]);
-                }
+                chan_wake_batch(to_wake, nw);
                 if (!more) break;
             }
         }
