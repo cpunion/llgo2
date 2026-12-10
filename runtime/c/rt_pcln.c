@@ -55,7 +55,57 @@ int32_t __llgo2_cgocall(void* fn, uintptr_t arg) {
 
 /* ==================== Stack Introspection & POSIX Signals ==================== */
 
-static bool llgo2_pcln_is_wrapper_pc(uintptr_t raw_pc);
+static int  llgo2_pcln_classify_pc(uintptr_t raw_pc);
+static void pcln_ensure_init(void);
+extern int64_t __llgo2_dladdr_name(uintptr_t pc, char* out, int64_t cap, uintptr_t* entry_out);
+
+static bool llgo2_is_sched_tramp_name(const char* s) {
+    if (!s || !s[0]) return false;
+    if (strcmp(s, "__llgo2_coro_call_resume") == 0 || strcmp(s, "___llgo2_coro_call_resume") == 0 ||
+        strcmp(s, "__llgo2_coro_call_resume2") == 0 || strcmp(s, "___llgo2_coro_call_resume2") == 0 ||
+        strcmp(s, "__llgo2_sched_run") == 0 || strcmp(s, "___llgo2_sched_run") == 0) {
+        return true;
+    }
+    if (s[0] == '_') s++;
+    return strcmp(s, "llgo2_m_schedule_loop") == 0 ||
+           strcmp(s, "llgo2_run_coro_chain") == 0 ||
+           strcmp(s, "llgo2_sjlj_run_coro_step") == 0 ||
+           strcmp(s, "llgo2_win_thread_tramp") == 0 ||
+           strcmp(s, "worker_exec_coro") == 0 ||
+           strcmp(s, "gmp_worker_entry") == 0 ||
+           strcmp(s, "bg_worker_entry") == 0;
+}
+
+typedef struct {
+    uintptr_t pc;
+    uint8_t   is_tramp;
+} llgo2_tramp_cache_ent;
+
+static llgo2_tramp_cache_ent g_tramp_cache[256];
+static _Atomic uint32_t      g_tramp_cache_lock = 0;
+
+static bool llgo2_is_sched_tramp_pc(uintptr_t raw_pc) {
+    if (!raw_pc) return false;
+    uint32_t slot = (uint32_t)(((raw_pc >> 2) * 2654435761u) & 255u);
+    if (atomic_exchange_explicit(&g_tramp_cache_lock, 1u, memory_order_acquire) == 0u) {
+        if (g_tramp_cache[slot].pc == raw_pc) {
+            bool res = g_tramp_cache[slot].is_tramp != 0;
+            atomic_store_explicit(&g_tramp_cache_lock, 0u, memory_order_release);
+            return res;
+        }
+        atomic_store_explicit(&g_tramp_cache_lock, 0u, memory_order_release);
+    }
+    char nbuf[128];
+    uintptr_t ent = 0;
+    int64_t nl = __llgo2_dladdr_name(raw_pc - 1u, nbuf, (int64_t)sizeof(nbuf), &ent);
+    bool res = (nl > 0 && llgo2_is_sched_tramp_name(nbuf));
+    if (atomic_exchange_explicit(&g_tramp_cache_lock, 1u, memory_order_acquire) == 0u) {
+        g_tramp_cache[slot].pc = raw_pc;
+        g_tramp_cache[slot].is_tramp = res ? 1u : 0u;
+        atomic_store_explicit(&g_tramp_cache_lock, 0u, memory_order_release);
+    }
+    return res;
+}
 
 LLGO2_RT_DEF int64_t llgo2_walk_fp_pairs(uintptr_t fp, uintptr_t stack_lo, uintptr_t stack_hi,
                                    uintptr_t* pcs, uintptr_t* fps, int64_t cap) {
@@ -111,12 +161,15 @@ static bool llgo2_win_is_skippable_sym(uintptr_t raw_pc) {
 
 static inline bool llgo2_is_skippable_rt_pc(uintptr_t raw_pc) {
     if (!raw_pc) return false;
-    if (llgo2_pcln_is_wrapper_pc(raw_pc)) return true;
+    int cls = llgo2_pcln_classify_pc(raw_pc);
+    if (cls > 0) return true;
 #if defined(_WIN32) && UINTPTR_MAX > 0xFFFFFFFFu
-    return llgo2_win_is_skippable_sym(raw_pc);
-#else
-    return false;
+    if (llgo2_win_is_skippable_sym(raw_pc)) return true;
 #endif
+    // Fast path: PCs inside pclntab are Go functions (never C scheduler trampolines),
+    // completely bypassing dladdr() during runtime.Callers / testing.T.Helper()!
+    if (cls == 0) return false;
+    return llgo2_is_sched_tramp_pc(raw_pc);
 }
 
 static int64_t pcln_splice_panic_snap(uintptr_t* buf, int64_t n, int64_t cap,
@@ -279,7 +332,7 @@ __attribute__((noinline))
 static int64_t llgo2_win64_walk_spliced(uintptr_t* buf, int64_t cap, int64_t skip_top) {
     if (!buf || cap <= 0) return 0;
     int64_t raw_cap = cap + skip_top + 16;
-    if (raw_cap < 256) raw_cap = 256;
+    if (raw_cap < 32) raw_cap = 32;
     if (raw_cap > 16384) raw_cap = 16384;
     uintptr_t stack_pcs[256];
     uintptr_t stack_fps[256];
@@ -335,13 +388,8 @@ static int64_t llgo2_win64_walk_spliced(uintptr_t* buf, int64_t cap, int64_t ski
 __attribute__((noinline))
 int64_t __llgo2_backtrace(uintptr_t* buf, int64_t cap) {
     if (!buf || cap <= 0) return 0;
-    // Ensure pcln table is initialized once outside STW so wrapper-frame skipping is O(log N) lock-free.
-    {
-        uintptr_t dummy_ent = 0;
-        int64_t dummy_ln = 0;
-        char dummy_f[8];
-        (void)__llgo2_pc_file_line((uintptr_t)&__llgo2_backtrace, dummy_f, 8, &dummy_ln, &dummy_ent);
-    }
+    // Ensure pcln table is initialized once outside STW so wrapper/trampoline filtering is O(log N) lock-free.
+    pcln_ensure_init();
 #if defined(_WIN32) && defined(__x86_64__)
     return llgo2_win64_walk_spliced(buf, cap, 1);
 #elif (defined(__APPLE__) || defined(__linux__) || defined(_WIN32)) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
@@ -355,14 +403,24 @@ int64_t __llgo2_backtrace(uintptr_t* buf, int64_t cap) {
     if (n > 0) return n;
 #if defined(_WIN32)
     USHORT wn = RtlCaptureStackBackTrace(0, (ULONG)(cap > 128 ? 128 : cap), (PVOID*)buf, NULL);
-    return (int64_t)wn;
+    int64_t fn = (int64_t)wn;
 #else
     int bn = backtrace((void**)buf, (int)(cap > 128 ? 128 : cap));
-    return bn > 0 ? (int64_t)bn : 0;
+    int64_t fn = bn > 0 ? (int64_t)bn : 0;
 #endif
+    int64_t kept = 0;
+    for (int64_t i = 0; i < fn; i++) {
+        if (buf[i] != 0 && !llgo2_is_skippable_rt_pc(buf[i])) buf[kept++] = buf[i];
+    }
+    return kept;
 #elif defined(__APPLE__) || defined(__linux__)
-    int n = backtrace((void**)buf, (int)(cap > 128 ? 128 : cap));
-    return n > 0 ? (int64_t)n : 0;
+    int bn = backtrace((void**)buf, (int)(cap > 128 ? 128 : cap));
+    int64_t fn = bn > 0 ? (int64_t)bn : 0;
+    int64_t kept = 0;
+    for (int64_t i = 0; i < fn; i++) {
+        if (buf[i] != 0 && !llgo2_is_skippable_rt_pc(buf[i])) buf[kept++] = buf[i];
+    }
+    return kept;
 #else
     return 0;
 #endif
@@ -1076,10 +1134,11 @@ static inline const llgo2_pcln_entry* pcln_find_entry(uintptr_t pc) {
     return (pc >= e->start && pc < e->end) ? e : NULL;
 }
 
-static bool llgo2_pcln_is_wrapper_pc(uintptr_t raw_pc) {
-    if (!raw_pc) return false;
+static int llgo2_pcln_classify_pc(uintptr_t raw_pc) {
+    if (!raw_pc) return -1;
     const llgo2_pcln_entry* e = pcln_find_entry(raw_pc - 1u);
-    return e != NULL && e->is_wrapper != 0;
+    if (!e) return -1;
+    return e->is_wrapper != 0 ? 1 : 0;
 }
 
 static inline void pcln_ensure_init(void) {
@@ -1431,6 +1490,16 @@ static const char* elf_symtab_lookup(uintptr_t pc, uintptr_t* entry_out) {
 }
 #endif
 
+typedef struct {
+    uintptr_t pc;
+    uintptr_t entry;
+    int16_t   len; // -1 = cached miss, >= 0 = cached name length
+    char      name[256];
+} llgo2_dladdr_cache_ent;
+
+static llgo2_dladdr_cache_ent* g_dladdr_cache = NULL;
+static _Atomic uint32_t        g_dladdr_cache_lock = 0;
+
 int64_t __llgo2_dladdr_name(uintptr_t pc, char* out, int64_t cap, uintptr_t* entry_out) {
     if (entry_out) *entry_out = 0;
     if (!pc || !out || cap <= 0) return 0;
@@ -1447,51 +1516,109 @@ int64_t __llgo2_dladdr_name(uintptr_t pc, char* out, int64_t cap, uintptr_t* ent
         return (int64_t)n;
     }
 #if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    uint32_t cslot = (uint32_t)(((pc >> 2) * 2654435761u) & 511u);
+    if (atomic_exchange_explicit(&g_dladdr_cache_lock, 1u, memory_order_acquire) == 0u) {
+        if (g_dladdr_cache && g_dladdr_cache[cslot].pc == pc) {
+            llgo2_dladdr_cache_ent* ce = &g_dladdr_cache[cslot];
+            if (ce->len < 0) {
+                atomic_store_explicit(&g_dladdr_cache_lock, 0u, memory_order_release);
+                return 0;
+            }
+            if (entry_out) *entry_out = ce->entry;
+            int64_t n = (int64_t)ce->len;
+            if (n >= cap) n = cap - 1;
+            memcpy(out, ce->name, (size_t)n);
+            out[n] = '\0';
+            atomic_store_explicit(&g_dladdr_cache_lock, 0u, memory_order_release);
+            return n;
+        }
+        atomic_store_explicit(&g_dladdr_cache_lock, 0u, memory_order_release);
+    }
     const char* s = NULL;
+    uintptr_t resolved_entry = 0;
 #if defined(_WIN32) && UINTPTR_MAX > 0xFFFFFFFFu
-    s = pe_symtab_lookup(pc, entry_out);
+    s = pe_symtab_lookup(pc, &resolved_entry);
 #else
     Dl_info info;
     memset(&info, 0, sizeof(info));
     bool has_dl = (dladdr((const void*)pc, &info) != 0);
     if (has_dl && info.dli_sname) {
-        if (entry_out) *entry_out = (uintptr_t)info.dli_saddr;
+        resolved_entry = (uintptr_t)info.dli_saddr;
         s = info.dli_sname;
     }
 #if defined(__linux__) && UINTPTR_MAX > 0xFFFFFFFFu
     if (!s) {
-        s = elf_symtab_lookup(pc, entry_out);
+        s = elf_symtab_lookup(pc, &resolved_entry);
     }
 #endif
     if (!s && has_dl) {
-        if (entry_out) *entry_out = (uintptr_t)info.dli_saddr;
+        resolved_entry = (uintptr_t)info.dli_saddr;
         s = info.dli_fname;
     }
 #endif
+    if (entry_out) *entry_out = resolved_entry;
     if (s) {
+        char full_buf[256];
+        const char* src = s;
+        size_t full_len = 0;
         const char* mp = __llgo2_main_pkg_prefix;
         if (mp && mp[0]) {
             size_t mplen = strlen(mp);
             if (strncmp(s, mp, mplen) == 0) {
                 const char* rest = s + mplen;
                 size_t rlen = strlen(rest);
-                size_t n = 5 + rlen;
-                if ((int64_t)n >= cap) n = (size_t)(cap - 1);
-                if (n >= 5) {
-                    memcpy(out, "main.", 5);
-                    memcpy(out + 5, rest, n - 5);
+                full_len = 5u + rlen;
+                if (full_len < sizeof(full_buf)) {
+                    memcpy(full_buf, "main.", 5);
+                    memcpy(full_buf + 5, rest, rlen);
+                    full_buf[full_len] = '\0';
+                    src = full_buf;
                 } else {
-                    memcpy(out, "main.", n);
+                    int64_t n = (int64_t)full_len;
+                    if (n >= cap) n = cap - 1;
+                    if (n >= 5) {
+                        memcpy(out, "main.", 5);
+                        memcpy(out + 5, rest, (size_t)(n - 5));
+                    } else {
+                        memcpy(out, "main.", (size_t)n);
+                    }
+                    out[n] = '\0';
+                    return n;
                 }
-                out[n] = '\0';
-                return (int64_t)n;
             }
         }
-        size_t n = strlen(s);
-        if ((int64_t)n >= cap) n = (size_t)(cap - 1);
-        memcpy(out, s, n);
+        if (full_len == 0) full_len = strlen(src);
+        if (full_len < sizeof(full_buf) &&
+            atomic_exchange_explicit(&g_dladdr_cache_lock, 1u, memory_order_acquire) == 0u) {
+            if (!g_dladdr_cache) {
+                g_dladdr_cache = (llgo2_dladdr_cache_ent*)calloc(512, sizeof(llgo2_dladdr_cache_ent));
+            }
+            if (g_dladdr_cache) {
+                llgo2_dladdr_cache_ent* ce = &g_dladdr_cache[cslot];
+                ce->pc = pc;
+                ce->entry = resolved_entry;
+                ce->len = (int16_t)full_len;
+                memcpy(ce->name, src, full_len);
+                ce->name[full_len] = '\0';
+            }
+            atomic_store_explicit(&g_dladdr_cache_lock, 0u, memory_order_release);
+        }
+        int64_t n = (int64_t)full_len;
+        if (n >= cap) n = cap - 1;
+        memcpy(out, src, (size_t)n);
         out[n] = '\0';
-        return (int64_t)n;
+        return n;
+    }
+    if (atomic_exchange_explicit(&g_dladdr_cache_lock, 1u, memory_order_acquire) == 0u) {
+        if (!g_dladdr_cache) {
+            g_dladdr_cache = (llgo2_dladdr_cache_ent*)calloc(512, sizeof(llgo2_dladdr_cache_ent));
+        }
+        if (g_dladdr_cache) {
+            g_dladdr_cache[cslot].pc = pc;
+            g_dladdr_cache[cslot].entry = 0;
+            g_dladdr_cache[cslot].len = -1;
+        }
+        atomic_store_explicit(&g_dladdr_cache_lock, 0u, memory_order_release);
     }
 #endif
     return 0;

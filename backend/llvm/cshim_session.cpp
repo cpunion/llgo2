@@ -729,7 +729,7 @@ void run_inline_tlab_alloc(llvm::Module& mod, bool aggressive) {
         }
     };
 
-    const size_t maxSitesPerFn = aggressive ? 8u : 2u;
+    const size_t maxSitesPerFn = aggressive ? 12u : 4u;
 
     for (llvm::Function& F : mod) {
         if (F.isDeclaration() || F.hasOptNone() || F.hasMinSize() || F.hasOptSize()) continue;
@@ -773,9 +773,9 @@ void run_inline_tlab_alloc(llvm::Module& mod, bool aggressive) {
                 }
             }
         }
-        if (aggressive && totalInsns > (coroTlsArg ? 6000u : 1600u)) continue;
+        if (aggressive && totalInsns > (coroTlsArg ? 8000u : 4000u)) continue;
 
-        bool isSmallHelper = (!aggressive && totalInsns <= 24);
+        bool isSmallHelper = (!aggressive && totalInsns <= 80);
         std::unique_ptr<llvm::DominatorTree> DT;
         std::unique_ptr<llvm::LoopInfo> LI;
         if (!aggressive && !isSmallHelper) {
@@ -804,7 +804,7 @@ void run_inline_tlab_alloc(llvm::Module& mod, bool aggressive) {
                 if (isColdBB) continue;
             } else if (!isSmallHelper) {
                 llvm::Loop* L = LI->getLoopFor(&BB);
-                if (!L || L->getBlocks().size() > 6) continue;
+                if (!L || L->getBlocks().size() > 12) continue;
                 bool hasHeavyCall = false;
                 for (llvm::BasicBlock* LBB : L->getBlocks()) {
                     for (llvm::Instruction& LI_I : *LBB) {
@@ -864,14 +864,14 @@ void run_inline_tlab_alloc(llvm::Module& mod, bool aggressive) {
                     if (pd < 0) pd = 0;
                     bm = bmC->getZExtValue();
                     isScan = (pd > 0 && bm != 0ULL);
-                    if (isScan && sz > 64) { hasPrevInBlock = false; continue; }
+                    if (isScan && sz > 128) { hasPrevInBlock = false; continue; }
                 }
                 int64_t es = 0;
                 uint32_t sc = sizeToClass(sz, es);
                 if (sc >= 9u) { hasPrevInBlock = false; continue; }
                 uint32_t bin = sc * 2u + (isScan ? 1u : 0u);
                 uint8_t bm8 = 0;
-                if (isScan && sc >= 1u) {
+                if (isScan && sc >= 1u && sc <= 4u) {
                     uint32_t nw = static_cast<uint32_t>((pd + 7) / 8);
                     uint8_t mask = (nw >= 8u) ? 0xFFu : static_cast<uint8_t>((1u << nw) - 1u);
                     bm8 = static_cast<uint8_t>(bm & static_cast<uint64_t>(mask));
@@ -956,11 +956,25 @@ void run_inline_tlab_alloc(llvm::Module& mod, bool aggressive) {
                 llvm::Value* metaPP = b.CreateInBoundsGEP(i8Ty, mcLoad, b.getInt64(binOff + 16));
                 auto* mp = b.CreateLoad(ptrTy, metaPP, "tlab.mp");
                 mp->setAlignment(llvm::Align(8));
-                auto* stBm = b.CreateStore(b.getInt8(st.bm8), mp);
-                stBm->setAlignment(llvm::Align(1));
-                llvm::Value* nextMP = b.CreateInBoundsGEP(i8Ty, mp, b.getInt64(1));
-                auto* stMP = b.CreateStore(nextMP, metaPP);
-                stMP->setAlignment(llvm::Align(8));
+                if (st.sc <= 4u) {
+                    auto* stBm = b.CreateStore(b.getInt8(st.bm8), mp);
+                    stBm->setAlignment(llvm::Align(1));
+                    llvm::Value* nextMP = b.CreateInBoundsGEP(i8Ty, mp, b.getInt64(1));
+                    auto* stMP = b.CreateStore(nextMP, metaPP);
+                    stMP->setAlignment(llvm::Align(8));
+                } else {
+                    auto* stBm = b.CreateStore(b.getInt64(st.bitmap), mp);
+                    stBm->setAlignment(llvm::Align(8));
+                    llvm::Value* pdP = b.CreateInBoundsGEP(i8Ty, mp, b.getInt64(8));
+                    auto* stPd = b.CreateStore(b.getInt32(static_cast<uint32_t>(st.pd)), pdP);
+                    stPd->setAlignment(llvm::Align(4));
+                    llvm::Value* kindP = b.CreateInBoundsGEP(i8Ty, mp, b.getInt64(12));
+                    auto* stKind = b.CreateStore(b.getInt32(0), kindP);
+                    stKind->setAlignment(llvm::Align(4));
+                    llvm::Value* nextMP = b.CreateInBoundsGEP(i8Ty, mp, b.getInt64(16));
+                    auto* stMP = b.CreateStore(nextMP, metaPP);
+                    stMP->setAlignment(llvm::Align(8));
+                }
             }
             b.CreateFence(llvm::AtomicOrdering::Release, llvm::SyncScope::SingleThread);
             auto* st0 = b.CreateStore(b.getInt32(0), inAllocP);

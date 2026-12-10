@@ -80,23 +80,6 @@ func isCBottomFrameName(name string) bool {
 	return false
 }
 
-func isSchedTrampolineName(name string) bool {
-	switch name {
-	case "__llgo2_coro_call_resume", "___llgo2_coro_call_resume",
-		"__llgo2_coro_call_resume2", "___llgo2_coro_call_resume2",
-		"llgo2_m_schedule_loop", "_llgo2_m_schedule_loop",
-		"llgo2_run_coro_chain", "_llgo2_run_coro_chain",
-		"llgo2_sjlj_run_coro_step", "_llgo2_sjlj_run_coro_step",
-		"llgo2_win_thread_tramp", "_llgo2_win_thread_tramp",
-		"__llgo2_sched_run", "___llgo2_sched_run",
-		"worker_exec_coro", "_worker_exec_coro",
-		"gmp_worker_entry", "_gmp_worker_entry",
-		"bg_worker_entry", "_bg_worker_entry":
-		return true
-	}
-	return false
-}
-
 func isSpawnWrapperName(name string) bool {
 	if name == "" {
 		return true
@@ -222,7 +205,7 @@ func Callers(skip int, pc []uintptr) int {
 	if start < 0 {
 		start = 0
 	}
-	need := start + len(pc) + 16
+	need := start + len(pc)
 	var rawBuf [128]uintptr
 	var raw []uintptr
 	if need <= len(rawBuf) {
@@ -230,30 +213,15 @@ func Callers(skip int, pc []uintptr) int {
 	} else {
 		raw = make([]uintptr, need)
 	}
-	n := int(rtBacktrace(&raw[0], int64(len(raw))))
-	var nbuf [128]byte
-	var ent uintptr
-	kept := 0
-	for i := 0; i < n; i++ {
-		rawPC := raw[i]
-		if rawPC == 0 {
-			continue
-		}
-		nl := rtDladdrName(rawPC-1, &nbuf[0], int64(len(nbuf)), &ent)
-		if nl > 0 && isSchedTrampolineName(unsafe.String(&nbuf[0], int(nl))) {
-			continue
-		}
-		raw[kept] = rawPC
-		kept++
-	}
-	if start >= kept {
+	n := int(rtBacktrace(&raw[0], int64(need)))
+	if start >= n {
 		return 0
 	}
-	copied := 0
-	for i := start; i < kept && copied < len(pc); i++ {
-		pc[copied] = raw[i]
-		copied++
+	copied := n - start
+	if copied > len(pc) {
+		copied = len(pc)
 	}
+	copy(pc[:copied], raw[start:start+copied])
 	return copied
 }
 
