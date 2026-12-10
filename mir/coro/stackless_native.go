@@ -29,14 +29,105 @@ type ExternalMaySuspend struct {
 	IfaceNoSelfPtrMask func(methodName string, numParams int) uint64 // optional closed-world iface method intersection of NoSelfPtrMask
 }
 
-// IsNoSuspendLeafWrapper reports whether sym is a tiny bounded-duration stdlib
-// hot-path method (e.g. context.(*cancelCtx).Err/Done) whose fast path is lock-free
-// atomic load and whose rare cold path executes under Guard 1 nosuspend rather than
-// infecting every caller into a stackless coroutine.
+// IsNoSuspendLeafWrapper reports whether sym is a bounded-duration stdlib
+// hot-path / in-memory formatting wrapper (e.g. context.(*cancelCtx).Err/Done,
+// fmt.Errorf/Sprintf, sync.(*Pool).pinSlow/Get, time.(*Location).get) whose
+// fast path is lock-free or pure in-memory formatting and whose rare cold
+// blocking path executes under Guard 1 nosuspend rather than virally infecting
+// callers into stackless coroutines.
 func IsNoSuspendLeafWrapper(sym string) bool {
 	switch sym {
-	case "context.(*cancelCtx).Err", "context.(*cancelCtx).Done":
+	case "context.(*cancelCtx).Err", "context.(*cancelCtx).Done",
+		"fmt.Errorf", "fmt.Sprintf", "fmt.Appendf",
+		"fmt.Sprint", "fmt.Sprintln", "fmt.Append", "fmt.Appendln",
+		"sync.(*Pool).pinSlow", "sync.(*Pool).Get",
+		"time.(*Location).get", "time.initLocal",
+		"reflect.compiledTypelinks",
+		"internal/godebug.(*Setting).Value", "internal/godebug.(*Setting).IncNonDefault",
+		"math/big.divisors":
 		return true
+	}
+	// internal/sync.(*HashTrieMap) mutation/init methods only hold short internal
+	// bucket mutexes (never calling user callbacks, unlike All/Range).
+	if strings.HasPrefix(sym, "internal/sync.(*HashTrieMap).") {
+		rest := sym[len("internal/sync.(*HashTrieMap)."):]
+		if idx := strings.IndexByte(rest, '['); idx >= 0 {
+			rest = rest[:idx]
+		}
+		switch rest {
+		case "initSlow", "LoadOrStore", "Swap", "CompareAndSwap",
+			"CompareAndDelete", "LoadAndDelete", "Delete", "Store", "Clear":
+			return true
+		}
+	}
+	return false
+}
+
+// isInMemoryWriterPtrType reports whether tid is `*bytes.Buffer` or `*strings.Builder`,
+// whose Write/WriteString methods are pure in-memory appends that never block on I/O.
+func isInMemoryWriterPtrType(pkg *hir.Package, tid hir.TypeID) bool {
+	if pkg == nil || tid == 0 || int(tid) >= len(pkg.Types) {
+		return false
+	}
+	td := &pkg.Types[tid]
+	if td.Kind != hir.TypePointer || td.Elem == 0 || int(td.Elem) >= len(pkg.Types) {
+		return false
+	}
+	elem := &pkg.Types[td.Elem]
+	if elem.Kind != hir.TypeStruct {
+		return false
+	}
+	nm := pkg.Str(elem.Name)
+	return nm == "bytes.Buffer" || nm == "strings.Builder"
+}
+
+func isFmtFprintSym(sym string) bool {
+	return sym == "fmt.Fprintf" || sym == "fmt.Fprint" || sym == "fmt.Fprintln"
+}
+
+func isInMemoryFmtPrintHIRCall(pkg *hir.Package, sym string, args []hir.Expr) bool {
+	if !isFmtFprintSym(sym) || len(args) < 1 {
+		return false
+	}
+	w := &args[0]
+	if w.Kind != hir.ExprMakeIface {
+		return false
+	}
+	if w.IntVal >= 0 && int(w.IntVal) < len(pkg.VTables) {
+		return isInMemoryWriterPtrType(pkg, pkg.VTables[w.IntVal].ConcreteType)
+	}
+	if len(w.Args) >= 1 {
+		return isInMemoryWriterPtrType(pkg, w.Args[0].Type)
+	}
+	return false
+}
+
+func isInMemoryFmtPrintMIRSite(fn *mir.Func, pkg *hir.Package, vid mir.ValueID) bool {
+	if fn == nil || pkg == nil || int(vid) >= len(fn.Values) {
+		return false
+	}
+	v := &fn.Values[vid]
+	if v.Op != mir.OpCall || !isFmtFprintSym(v.AuxSym) {
+		return false
+	}
+	args := fn.ValueArgs(vid)
+	if len(args) < 2 {
+		return false
+	}
+	wID := args[0]
+	if int(wID) >= len(fn.Values) {
+		return false
+	}
+	wv := &fn.Values[wID]
+	if wv.Op != mir.OpMakeInterface {
+		return false
+	}
+	if wv.AuxInt >= 0 && int(wv.AuxInt) < len(pkg.VTables) {
+		return isInMemoryWriterPtrType(pkg, pkg.VTables[wv.AuxInt].ConcreteType)
+	}
+	wargs := fn.ValueArgs(wID)
+	if len(wargs) >= 1 && int(wargs[0]) < len(fn.Values) {
+		return isInMemoryWriterPtrType(pkg, fn.Values[wargs[0]].Type)
 	}
 	return false
 }
@@ -615,7 +706,7 @@ func LowerNativeStacklessUnit(
 			if IsLeafSuspendSym(sym) {
 				return true
 			}
-			if IsNeverSuspendSym(sym) || IsNoSuspendLeafWrapper(sym) {
+			if IsNeverSuspendSym(sym) || IsNoSuspendLeafWrapper(sym) || isInMemoryFmtPrintMIRSite(fn, pkg, vid) {
 				return false
 			}
 			if maySuspend[sym] {
@@ -694,7 +785,7 @@ func LowerNativeStacklessUnit(
 							}
 						}
 						if resolved != "" {
-							if IsLeafSuspendSym(resolved) || (!IsNeverSuspendSym(resolved) && maySuspend[resolved]) {
+							if IsLeafSuspendSym(resolved) || (!IsNeverSuspendSym(resolved) && !IsNoSuspendLeafWrapper(resolved) && maySuspend[resolved]) {
 								return true
 							}
 						} else if ext.ClosureSigs["F()->()"] {
@@ -712,7 +803,7 @@ func LowerNativeStacklessUnit(
 					if IsLeafSuspendSym(fv.AuxSym) {
 						return true
 					}
-					if IsNeverSuspendSym(fv.AuxSym) {
+					if IsNeverSuspendSym(fv.AuxSym) || IsNoSuspendLeafWrapper(fv.AuxSym) {
 						return false
 					}
 					if maySuspend[fv.AuxSym] {
@@ -729,7 +820,7 @@ func LowerNativeStacklessUnit(
 								if IsLeafSuspendSym(csym) {
 									return true
 								}
-								if IsNeverSuspendSym(csym) {
+								if IsNeverSuspendSym(csym) || IsNoSuspendLeafWrapper(csym) {
 									return false
 								}
 								if maySuspend[csym] {
@@ -807,12 +898,18 @@ func LowerNativeStacklessUnit(
 	}
 
 	// Wrap cold blocking ops inside IsNoSuspendLeafWrapper functions
-	// (e.g. context.(*cancelCtx).Err/Done) with Guard 1 __llgo2_coro_nosuspend_enter/exit
-	// so their lock-free fast paths stay zero-overhead non-coro while rare cold contention
-	// parks safely on M without ever setting tls->susp_frame.
+	// (e.g. context.(*cancelCtx).Err/Done, fmt.Errorf/Sprintf, sync.(*Pool).pinSlow/Get)
+	// and in-memory fmt.Fprintf(&buf, ...) sites with Guard 1 __llgo2_coro_nosuspend_enter/exit
+	// so their lock-free/formatting fast paths stay zero-overhead non-coro while rare cold
+	// blocking parks safely on M without ever setting tls->susp_frame.
+	isInMemFmtSite := func(f *mir.Func, vid mir.ValueID) bool {
+		return isInMemoryFmtPrintMIRSite(f, pkg, vid)
+	}
 	for _, fn := range funcs {
 		if IsNoSuspendLeafWrapper(fn.Name) {
 			wrapBlockingOpsWithNoSuspend(fn, isSuspendSite)
+		} else {
+			wrapBlockingOpsWithNoSuspend(fn, isInMemFmtSite)
 		}
 	}
 
@@ -845,7 +942,7 @@ func LowerNativeStacklessUnit(
 							return nil, fmt.Errorf("mir/coro guard2: non-coro func %s calls leaf suspend %s", fn.Name, v.AuxSym)
 						}
 					case mir.OpCall:
-						if v.AuxSym != "" && !IsNeverSuspendSym(v.AuxSym) {
+						if v.AuxSym != "" && !IsNeverSuspendSym(v.AuxSym) && !isInMemoryFmtPrintMIRSite(fn, pkg, vid) {
 							if _, calleeLowered := sitesByFunc[v.AuxSym]; calleeLowered || IsLeafSuspendSym(v.AuxSym) {
 								return nil, fmt.Errorf("mir/coro guard2: non-coro func %s calls suspending func %s", fn.Name, v.AuxSym)
 							}
@@ -2496,6 +2593,233 @@ func computeSpillInterference(fn *mir.Func, cands []mir.ValueID) [][2]uint64 {
 	return interf
 }
 
+// computeLiveSpillsAtSites computes the exact list of spillable SSA values in
+// fl.SpillField that are live-out strictly after each suspend site in sites, and
+// verifies that every live value strictly dominates its site and no two live
+// values at the same site collide on a colored frame field.
+// Used by splitLoop fast bodies (omitResume == true) to eliminate all .spill_*
+// stack allocas and hot-loop spill stores, saving live values directly from
+// dominating SSA registers inside each site's cold coro.susp block.
+func computeLiveSpillsAtSites(orig *mir.Func, fl *nativeFrameLayout, sites []mir.ValueID) (map[mir.ValueID][]mir.ValueID, bool) {
+	nBlks := len(orig.Blocks)
+	nVals := len(orig.Values)
+	if nBlks == 0 || nVals == 0 || len(sites) == 0 {
+		return nil, false
+	}
+	if len(fl.SpillField) == 0 {
+		out := make(map[mir.ValueID][]mir.ValueID, len(sites))
+		for _, s := range sites {
+			out[s] = nil
+		}
+		return out, true
+	}
+
+	cands := make([]mir.ValueID, 0, len(fl.SpillField))
+	for vid := range fl.SpillField {
+		cands = append(cands, vid)
+	}
+	sort.Slice(cands, func(i, j int) bool { return cands[i] < cands[j] })
+	m := len(cands)
+	nWords := (m + 63) / 64
+	candIdx := make(map[mir.ValueID]int, m)
+	for i, vid := range cands {
+		candIdx[vid] = i
+	}
+	resolveBase := func(u mir.ValueID) mir.ValueID {
+		cur := u
+		for depth := 0; depth < 16 && int(cur) < nVals && orig.Values[cur].Op == mir.OpFieldAddr; depth++ {
+			fargs := orig.ValueArgs(cur)
+			if len(fargs) < 1 {
+				break
+			}
+			cur = fargs[0]
+		}
+		return cur
+	}
+	setBit := func(bs []uint64, off, idx int) {
+		bs[off+(idx>>6)] |= uint64(1) << uint(idx&63)
+	}
+	clrBit := func(bs []uint64, off, idx int) {
+		bs[off+(idx>>6)] &^= uint64(1) << uint(idx&63)
+	}
+	hasBit := func(bs []uint64, off, idx int) bool {
+		return (bs[off+(idx>>6)] & (uint64(1) << uint(idx&63))) != 0
+	}
+
+	blkUse := make([]uint64, nBlks*nWords)
+	blkDef := make([]uint64, nBlks*nWords)
+	blkPhiDef := make([]uint64, nBlks*nWords)
+	defBlk := make([]mir.BlockID, nVals)
+	defPos := make([]int, nVals)
+	for i := range defBlk {
+		defBlk[i] = mir.NoBlock
+		defPos[i] = -1
+	}
+
+	type phiEdge struct {
+		pred int
+		cidx int
+	}
+	var phiEdges []phiEdge
+	siteSet := make(map[mir.ValueID]bool, len(sites))
+	for _, s := range sites {
+		siteSet[s] = true
+	}
+	siteBlks := make(map[int]bool, len(sites))
+
+	for bi := 0; bi < nBlks; bi++ {
+		b := &orig.Blocks[bi]
+		off := bi * nWords
+		for pos, vid := range b.Values {
+			defBlk[vid] = mir.BlockID(bi)
+			defPos[vid] = pos
+			if siteSet[vid] {
+				siteBlks[bi] = true
+			}
+			v := &orig.Values[vid]
+			if v.Op == mir.OpPhi {
+				if (v.Flags & mir.FlagIsMem) != 0 {
+					continue
+				}
+				if ci, ok := candIdx[vid]; ok {
+					setBit(blkPhiDef, off, ci)
+				}
+				args := orig.ValueArgs(vid)
+				for pi, pred := range b.Preds {
+					if pi < len(args) && int(pred) >= 0 && int(pred) < nBlks {
+						if ci, ok := candIdx[resolveBase(args[pi])]; ok {
+							phiEdges = append(phiEdges, phiEdge{pred: int(pred), cidx: ci})
+						}
+					}
+				}
+				continue
+			}
+			for _, u := range orig.ValueArgs(vid) {
+				if ci, ok := candIdx[resolveBase(u)]; ok && !hasBit(blkDef, off, ci) {
+					setBit(blkUse, off, ci)
+				}
+			}
+			if ci, ok := candIdx[vid]; ok {
+				setBit(blkDef, off, ci)
+			}
+		}
+		if b.Cond != mir.NoValue {
+			if ci, ok := candIdx[resolveBase(b.Cond)]; ok && !hasBit(blkDef, off, ci) {
+				setBit(blkUse, off, ci)
+			}
+		}
+		if b.RetVal != mir.NoValue {
+			if ci, ok := candIdx[resolveBase(b.RetVal)]; ok && !hasBit(blkDef, off, ci) {
+				setBit(blkUse, off, ci)
+			}
+		}
+	}
+
+	liveIn := make([]uint64, nBlks*nWords)
+	liveOut := make([]uint64, nBlks*nWords)
+	for _, pe := range phiEdges {
+		setBit(liveOut, pe.pred*nWords, pe.cidx)
+	}
+	for changed := true; changed; {
+		changed = false
+		for bi := nBlks - 1; bi >= 0; bi-- {
+			off := bi * nWords
+			for _, succ := range orig.Blocks[bi].Succs {
+				si := int(succ)
+				if si < 0 || si >= nBlks {
+					continue
+				}
+				soff := si * nWords
+				for w := 0; w < nWords; w++ {
+					nv := liveOut[off+w] | liveIn[soff+w]
+					if nv != liveOut[off+w] {
+						liveOut[off+w] = nv
+						changed = true
+					}
+				}
+			}
+			for w := 0; w < nWords; w++ {
+				inW := (blkUse[off+w] | (liveOut[off+w] &^ blkDef[off+w])) &^ blkPhiDef[off+w]
+				if inW != liveIn[off+w] {
+					liveIn[off+w] = inW
+					changed = true
+				}
+			}
+		}
+	}
+
+	dt := mir.ComputeDomTree(orig)
+	out := make(map[mir.ValueID][]mir.ValueID, len(sites))
+	live := make([]uint64, nWords)
+	for bi := range siteBlks {
+		b := &orig.Blocks[bi]
+		copy(live, liveOut[bi*nWords:(bi+1)*nWords])
+		if b.Cond != mir.NoValue {
+			if ci, ok := candIdx[resolveBase(b.Cond)]; ok {
+				setBit(live, 0, ci)
+			}
+		}
+		if b.RetVal != mir.NoValue {
+			if ci, ok := candIdx[resolveBase(b.RetVal)]; ok {
+				setBit(live, 0, ci)
+			}
+		}
+		for pos := len(b.Values) - 1; pos >= 0; pos-- {
+			vid := b.Values[pos]
+			v := &orig.Values[vid]
+			if v.Op == mir.OpPhi {
+				continue
+			}
+			if ci, ok := candIdx[vid]; ok {
+				clrBit(live, 0, ci)
+			}
+			if siteSet[vid] {
+				var list []mir.ValueID
+				usedField := make(map[int32]bool)
+				for w := 0; w < nWords; w++ {
+					bits := live[w]
+					for bits != 0 {
+						low := bits & -bits
+						bit := 0
+						for tmp := low >> 1; tmp != 0; tmp >>= 1 {
+							bit++
+						}
+						ci := w*64 + bit
+						bits &^= low
+						if ci >= m {
+							continue
+						}
+						cvid := cands[ci]
+						cv := &orig.Values[cvid]
+						if cv.Op != mir.OpParam {
+							db := defBlk[cvid]
+							if db == mir.NoBlock || !dt.Dominates(db, mir.BlockID(bi)) {
+								return nil, false
+							}
+							if db == mir.BlockID(bi) && defPos[cvid] >= pos {
+								return nil, false
+							}
+						}
+						fidx := fl.SpillField[cvid]
+						if usedField[fidx] {
+							return nil, false
+						}
+						usedField[fidx] = true
+						list = append(list, cvid)
+					}
+				}
+				out[vid] = list
+			}
+			for _, u := range orig.ValueArgs(vid) {
+				if ci, ok := candIdx[resolveBase(u)]; ok {
+					setBit(live, 0, ci)
+				}
+			}
+		}
+	}
+	return out, true
+}
+
 // hasSuspendInLoop reports whether any suspend site lies inside a CFG cycle.
 // When true, injecting resume dispatch edges into the hot loop body would create
 // an irreducible CFG that disables LLVM LICM/LoopRotate and degrades RAGreedy.
@@ -2600,7 +2924,7 @@ func lowerSingleBodyNativeCoro(
 	// reducible (enabling LLVM LICM, LoopRotate, switch threading, and clean RAGreedy
 	// allocation — critical for large bytecode interpreter & decoder loops!).
 	splitLoop := !optSize && hasSuspendInLoop(orig, sites) &&
-		((len(sites) <= 20 && len(orig.Values) <= 12000) || (len(sites) <= 8 && len(orig.Values) <= 24000))
+		((len(sites) <= 20 && len(orig.Values) <= 32000) || (len(sites) <= 8 && len(orig.Values) <= 48000))
 	resumeBodyName := ""
 	resumeTarget := bodyName
 	if splitLoop {
@@ -2709,27 +3033,44 @@ func lowerSingleBodyNativeCoro(
 			entryMem = la
 		}
 
+		unwindBlks := computeUnwindBlocks(orig)
+
+		// Direct per-site SSA save for fast-path splitLoop bodies (omitResume == true):
+		// eliminates ALL .spill_* stack allocas, ALL hot-loop spill stores, and the
+		// shared saveCommonBlk merge, leaving the hot loop with zero coroutine frame
+		// overhead on non-suspending iterations!
+		var directLiveAtSite map[mir.ValueID][]mir.ValueID
+		useDirectSiteSave := false
+		if omitResume && len(sites) <= 12 && len(unwindBlks) == 0 {
+			if m, ok := computeLiveSpillsAtSites(orig, fl, sites); ok {
+				directLiveAtSite = m
+				useDirectSiteSave = true
+			}
+		}
+
 		// Build deduplicated physical spill slots so colored disjoint-lifetime
 		// SSA values share a single OpAlloc/OpFieldAddr and copy once per suspend.
 		var uniqueSpillFields []int32
 		localSpillByField := make(map[int32]mir.ValueID, len(spillEntries))
 		localSpill := make(map[mir.ValueID]mir.ValueID, len(spillEntries))
-		for _, se := range spillEntries {
-			ls, ok := localSpillByField[se.fidx]
-			if !ok {
-				if localFrame != mir.NoValue {
-					ls = bf.Emit(0, mir.OpFieldAddr, fl.StructTypeID, int64(se.fidx), "", 0, orig.Line, localFrame)
-				} else {
-					ff := fl.Fields[se.fidx]
-					ls = bf.Emit(0, mir.OpAlloc, ff.Type, 0, fmt.Sprintf(".spill_%d", se.fidx), 0, orig.Line, entryMem)
-					entryMem = ls
+		if !useDirectSiteSave {
+			for _, se := range spillEntries {
+				ls, ok := localSpillByField[se.fidx]
+				if !ok {
+					if localFrame != mir.NoValue {
+						ls = bf.Emit(0, mir.OpFieldAddr, fl.StructTypeID, int64(se.fidx), "", 0, orig.Line, localFrame)
+					} else {
+						ff := fl.Fields[se.fidx]
+						ls = bf.Emit(0, mir.OpAlloc, ff.Type, 0, fmt.Sprintf(".spill_%d", se.fidx), 0, orig.Line, entryMem)
+						entryMem = ls
+					}
+					localSpillByField[se.fidx] = ls
+					uniqueSpillFields = append(uniqueSpillFields, se.fidx)
 				}
-				localSpillByField[se.fidx] = ls
-				uniqueSpillFields = append(uniqueSpillFields, se.fidx)
+				localSpill[se.origVid] = ls
 			}
-			localSpill[se.origVid] = ls
+			sort.Slice(uniqueSpillFields, func(i, j int) bool { return uniqueSpillFields[i] < uniqueSpillFields[j] })
 		}
-		sort.Slice(uniqueSpillFields, func(i, j int) bool { return uniqueSpillFields[i] < uniqueSpillFields[j] })
 
 		// Pre-allocate ONE reusable resume return-buffer stack slot per distinct return type
 		// (only needed in bodies that include resume dispatch).
@@ -2776,7 +3117,6 @@ func lowerSingleBodyNativeCoro(
 			bf.SetBranch(0, isResume, dispatchBlk, origEntry[0])
 		}
 
-		unwindBlks := computeUnwindBlocks(orig)
 		origDefBlk := make([]int, len(orig.Values))
 		for i := range origDefBlk {
 			origDefBlk[i] = -1
@@ -2938,7 +3278,10 @@ func lowerSingleBodyNativeCoro(
 		}
 
 		// Shared cold suspend (and optional re-suspend/done-return) blocks emitted ONCE per body.
-		saveCommonBlk := bf.NewBlock("coro.save.common")
+		var saveCommonBlk mir.BlockID = mir.NoBlock
+		if !useDirectSiteSave {
+			saveCommonBlk = bf.NewBlock("coro.save.common")
+		}
 		var allocCommonBlk, saveBodyBlk, reSuspCommonBlk, doneCommonBlk mir.BlockID
 		if !omitResume {
 			allocCommonBlk = bf.NewBlock("coro.alloc.common")
@@ -3120,10 +3463,49 @@ func lowerSingleBodyNativeCoro(
 						fastPredBlk = curBlk
 					}
 
-					// --- Tiny suspBlk: pass (suspPtrFast, stateIdx) to ONE shared coro.save.common! ---
-					stC := bf.Emit(suspBlk, mir.OpConstInt, int32Tid, stateIdx, "", 0, 0)
-					suspIncoming[suspBlk] = suspEdge{suspPtr: suspPtrFast, stateV: stC}
-					bf.SetJump(suspBlk, saveCommonBlk)
+					if useDirectSiteSave {
+						// Direct cold per-site frame save directly from dominating SSA values:
+						// zero .spill_* allocas and zero hot-loop spill stores!
+						svMem := curMem
+						fPtr := bf.Emit(suspBlk, mir.OpHeapAlloc, fl.StructTypeID, fl.Size, ".coro.frame", mir.FlagEscapes, 0, svMem)
+						svMem = fPtr
+						nilEnv := bf.Emit(suspBlk, mir.OpConstNil, rawPtrTid, 0, "", 0, 0)
+						resumeRef := bf.Emit(suspBlk, mir.OpMakeClosure, rawPtrTid, 0, resumeName, 0, 0, nilEnv)
+						svMem = bf.Emit(suspBlk, mir.OpForeignCall, 0, 0, "__llgo2_coro_init_hdr", mir.FlagNonBlocking, 0, fPtr, resumeRef, svMem)
+						stC := bf.Emit(suspBlk, mir.OpConstInt, int32Tid, stateIdx, "", 0, 0)
+						svMem = emitStoreFrameField(suspBlk, svMem, fPtr, fl.ChildFieldIdx, suspPtrFast, 0)
+						svMem = emitStoreFrameField(suspBlk, svMem, fPtr, fl.StateFieldIdx, stC, 0)
+						for _, ae := range allocEntries {
+							ff := fl.Fields[ae.fidx]
+							lv := bf.Emit(suspBlk, mir.OpLoad, ff.Type, 0, "", 0, 0, localAlloc[ae.origVid], svMem)
+							svMem = emitStoreFrameField(suspBlk, svMem, fPtr, ae.fidx, lv, 0)
+						}
+						for _, lvOrig := range directLiveAtSite[vid] {
+							sv, cm := resolveVal(suspBlk, svMem, lvOrig)
+							svMem = cm
+							svMem = emitStoreFrameField(suspBlk, svMem, fPtr, fl.SpillField[lvOrig], sv, 0)
+						}
+						if fl.DynDeferField >= 0 {
+							defPtr := bf.Emit(suspBlk, mir.OpDeferRun, rawPtrTid, 4, "", 0, 0, svMem)
+							svMem = defPtr
+							saved := bf.Emit(suspBlk, mir.OpForeignCall, rawPtrTid, 0, "__llgo2_eh_dyn_defer_save", mir.FlagNonBlocking, 0, defPtr, svMem)
+							svMem = saved
+							svMem = emitStoreFrameField(suspBlk, svMem, fPtr, fl.DynDeferField, saved, 0)
+						}
+						ptrDataC := bf.Emit(suspBlk, mir.OpConstInt, int64Tid, fl.PtrData, "", 0, 0)
+						svMem = bf.Emit(suspBlk, mir.OpForeignCall, 0, 0, "__llgo2_coro_set_susp_wb", mir.FlagNonBlocking, 0, fPtr, ptrDataC, svMem)
+						if hasRet {
+							sRet := bf.Emit(suspBlk, mir.OpConstNil, resultType, 0, "", 0, 0)
+							bf.SetReturn(suspBlk, sRet, svMem)
+						} else {
+							bf.SetReturn(suspBlk, mir.NoValue, svMem)
+						}
+					} else {
+						// --- Tiny suspBlk: pass (suspPtrFast, stateIdx) to ONE shared coro.save.common! ---
+						stC := bf.Emit(suspBlk, mir.OpConstInt, int32Tid, stateIdx, "", 0, 0)
+						suspIncoming[suspBlk] = suspEdge{suspPtr: suspPtrFast, stateV: stC}
+						bf.SetJump(suspBlk, saveCommonBlk)
+					}
 
 					var resFromResume mir.ValueID = mir.NoValue
 					if !omitResume {
@@ -3269,8 +3651,8 @@ func lowerSingleBodyNativeCoro(
 			}
 		}
 
-		// Build ONE shared cold save block per body!
-		{
+		// Build ONE shared cold save block per body (when not using direct per-site SSA saves)!
+		if !useDirectSiteSave {
 			preds := bf.Blocks[saveCommonBlk].Preds
 			suspArgs := make([]mir.ValueID, len(preds))
 			stateArgs := make([]mir.ValueID, len(preds))

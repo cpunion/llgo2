@@ -334,6 +334,19 @@ func isAtomicSym(sym string) (isAtomic bool, isCAS bool) {
 	if !isAtomic {
 		return false, false
 	}
+	// Pure atomic Store ops never read shared state and cannot form a spin-wait loop
+	// (e.g. internal/sync.(*HashTrieMap).expand initializing fresh child nodes).
+	lastSep := -1
+	for i := len(sym) - 1; i >= 0; i-- {
+		if sym[i] == '.' || sym[i] == '_' {
+			lastSep = i
+			break
+		}
+	}
+	base := sym[lastSep+1:]
+	if (len(base) >= 5 && (base[:5] == "Store" || base[:5] == "store")) {
+		return false, false
+	}
 	// Distinguish lock-free CAS retry loops from spin-wait loops.
 	for i := 0; i+3 <= len(sym); i++ {
 		if (sym[i] == 'C' || sym[i] == 'c') &&

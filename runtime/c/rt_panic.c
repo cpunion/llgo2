@@ -777,12 +777,18 @@ void __llgo2_eh_enter_lpad(void* raw_slot, void* raw_ue, void* defer_fp) {
     llgo2_eh_exception* ex = (llgo2_eh_exception*)raw_ue;
     if (!s) return;
     if (!s->active) {
+        __llgo2_tls.no_suspend_depth = s->saved_ns_depth;
+        __llgo2_tls.no_suspend_expected = s->saved_ns_expected;
         s->prev = tls_eh_catch_top;
         tls_eh_catch_top = s;
         s->active = 1;
         __llgo2_coro_nosuspend_enter();
-    } else if (s->ex && s->ex != ex) {
-        llgo2_eh_free_ex(s->ex);
+    } else {
+        if (s->ex && s->ex != ex) {
+            llgo2_eh_free_ex(s->ex);
+        }
+        __llgo2_tls.no_suspend_depth = s->saved_ns_depth + 1;
+        __llgo2_tls.no_suspend_expected = s->saved_ns_expected + 1;
     }
     if (ex) {
         ex->is_fault = 0;
