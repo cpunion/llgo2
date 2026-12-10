@@ -928,6 +928,7 @@ func LowerNativeStacklessUnit(
 			}
 		}
 		if len(sites) > 0 {
+			sites = promoteAsyncLoopPreemptSites(fn, sites)
 			sitesByFunc[fn.Name] = sites
 		}
 	}
@@ -5123,4 +5124,165 @@ func buildStacklessSpawnTrampolines(
 	}
 
 	return tramps, nil
+}
+
+// promoteAsyncLoopPreemptSites upgrades loop OpPreemptCheck sites inside an
+// already-MaySuspend function from GC-only safepoints (`FlagBoundedLoop`) to
+// cooperative preemption suspend sites (`__llgo2_yield`) whenever the enclosing
+// natural loop (< 48 blocks) already contains another suspend site. This adds
+// zero new `$coro` functions while ensuring busy-polling event loops (such as
+// `for !ready() { stepTasks(); if !progress { select {...} } }`) still preempt
+// fairly under `GOMAXPROCS=1` even when their inner suspend sites stay on their
+// non-blocking fast paths.
+func promoteAsyncLoopPreemptSites(fn *mir.Func, sites []mir.ValueID) []mir.ValueID {
+	if fn == nil || len(sites) == 0 || len(fn.Blocks) == 0 {
+		return sites
+	}
+	hasCandidate := false
+	for bi := range fn.Blocks {
+		for _, vid := range fn.Blocks[bi].Values {
+			v := &fn.Values[vid]
+			if v.Op == mir.OpPreemptCheck &&
+				(v.Flags&mir.FlagInLoop) != 0 &&
+				(v.Flags&mir.FlagBoundedLoop) != 0 &&
+				v.AuxInt <= 0 {
+				hasCandidate = true
+				break
+			}
+		}
+		if hasCandidate {
+			break
+		}
+	}
+	if !hasCandidate {
+		return sites
+	}
+	siteSet := make(map[mir.ValueID]bool, len(sites)+4)
+	for _, s := range sites {
+		siteSet[s] = true
+	}
+	dt := mir.ComputeDomTree(fn)
+	nb := len(fn.Blocks)
+	type natLoop struct {
+		hdr    int
+		blocks []int
+	}
+	var loops []natLoop
+	for bi := range fn.Blocks {
+		if !dt.Reachable(mir.BlockID(bi)) {
+			continue
+		}
+		hdr := &fn.Blocks[bi]
+		var work []int
+		inLoop := make([]bool, nb)
+		inLoop[bi] = true
+		for _, p := range hdr.Preds {
+			pi := int(p)
+			if pi >= 0 && pi < nb && dt.Dominates(mir.BlockID(bi), p) && !inLoop[pi] {
+				inLoop[pi] = true
+				work = append(work, pi)
+			}
+		}
+		if len(work) == 0 {
+			continue
+		}
+		for len(work) > 0 {
+			cur := work[len(work)-1]
+			work = work[:len(work)-1]
+			for _, p := range fn.Blocks[cur].Preds {
+				pi := int(p)
+				if pi >= 0 && pi < nb && pi != bi && !inLoop[pi] && dt.Dominates(mir.BlockID(bi), p) {
+					inLoop[pi] = true
+					work = append(work, pi)
+				}
+			}
+		}
+		blocks := make([]int, 0, 16)
+		for k := 0; k < nb; k++ {
+			if inLoop[k] {
+				blocks = append(blocks, k)
+			}
+		}
+		loops = append(loops, natLoop{hdr: bi, blocks: blocks})
+	}
+	if len(loops) == 0 {
+		return sites
+	}
+	innerLoop := make([]int, nb)
+	for i := range innerLoop {
+		innerLoop[i] = -1
+	}
+	for li := range loops {
+		for _, k := range loops[li].blocks {
+			prev := innerLoop[k]
+			if prev == -1 || len(loops[li].blocks) < len(loops[prev].blocks) {
+				innerLoop[k] = li
+			}
+		}
+	}
+	added := false
+	for li := range loops {
+		lp := &loops[li]
+		if len(lp.blocks) >= 48 {
+			continue
+		}
+		hasSuspend := false
+		for _, k := range lp.blocks {
+			for _, vid := range fn.Blocks[k].Values {
+				if siteSet[vid] {
+					hasSuspend = true
+					break
+				}
+			}
+			if hasSuspend {
+				break
+			}
+		}
+		if !hasSuspend {
+			continue
+		}
+		preemptID := mir.NoValue
+		for _, vid := range fn.Blocks[lp.hdr].Values {
+			if fn.Values[vid].Op == mir.OpPreemptCheck {
+				preemptID = vid
+				break
+			}
+		}
+		if preemptID == mir.NoValue {
+			for _, k := range lp.blocks {
+				if k == lp.hdr || innerLoop[k] != li {
+					continue
+				}
+				for _, vid := range fn.Blocks[k].Values {
+					if fn.Values[vid].Op == mir.OpPreemptCheck {
+						preemptID = vid
+						break
+					}
+				}
+				if preemptID != mir.NoValue {
+					break
+				}
+			}
+		}
+		if preemptID == mir.NoValue || siteSet[preemptID] {
+			continue
+		}
+		pv := &fn.Values[preemptID]
+		if (pv.Flags&mir.FlagInLoop) != 0 && pv.AuxInt <= 0 {
+			siteSet[preemptID] = true
+			added = true
+		}
+	}
+	if !added {
+		return sites
+	}
+	out := make([]mir.ValueID, 0, len(siteSet))
+	for bi := range fn.Blocks {
+		for _, vid := range fn.Blocks[bi].Values {
+			if siteSet[vid] {
+				out = append(out, vid)
+			}
+		}
+	}
+	return out
 }

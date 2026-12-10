@@ -925,70 +925,70 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) llgo2_page_chunk* gc_page_alloc
     return ch;
 }
 
-static LLGO2_COLD_SIZE __attribute__((noinline)) bool gc_page_alloc_locked(size_t npages, llgo2_page_chunk** out_chunk, uint16_t* out_pidx, bool* out_all_zero) {
+static LLGO2_COLD_SIZE __attribute__((noinline)) bool gc_page_alloc_existing_locked(
+    size_t npages, bool warm_only, llgo2_page_chunk** out_chunk, uint16_t* out_pidx, bool* out_all_zero) {
     llgo2_page_chunk* chosen = NULL;
     int32_t found = -1;
-    for (llgo2_page_chunk* ch = g_page_chunks; ch != NULL; ch = ch->next) {
-        if ((size_t)ch->free_pages < npages) continue;
-        if (npages == 1u) {
+    int max_pass = warm_only ? 1 : 2;
+    for (int pass = 0; pass < max_pass && !chosen; pass++) {
+        for (llgo2_page_chunk* ch = g_page_chunks; ch != NULL; ch = ch->next) {
+            if ((size_t)ch->free_pages < npages) continue;
+            if (npages == 1u) {
+                for (uint32_t w = 0; w < LLGO2_PAGE_CHUNK_WORDS; w++) {
+                    uint64_t fb = (pass == 0) ? (ch->free_bits[w] & ~ch->scavenged_bits[w]) : ch->free_bits[w];
+                    if (fb != 0ULL) {
+                        found = (int32_t)(w * 64u + (uint32_t)__builtin_ctzll(fb));
+                        chosen = ch;
+                        break;
+                    }
+                }
+                if (found >= 0) break;
+                continue;
+            }
+            uint32_t run_start = 0, run_len = 0;
             for (uint32_t w = 0; w < LLGO2_PAGE_CHUNK_WORDS; w++) {
-                uint64_t fb = ch->free_bits[w];
-                if (fb != 0ULL) {
-                    found = (int32_t)(w * 64u + (uint32_t)__builtin_ctzll(fb));
-                    chosen = ch;
-                    break;
+                uint64_t fb = (pass == 0) ? (ch->free_bits[w] & ~ch->scavenged_bits[w]) : ch->free_bits[w];
+                if (fb == ~0ULL) {
+                    if (run_len == 0) run_start = w * 64u;
+                    run_len += 64u;
+                    if (run_len >= npages) { found = (int32_t)run_start; break; }
+                    continue;
                 }
-            }
-            if (found >= 0) break;
-            continue;
-        }
-        uint32_t run_start = 0, run_len = 0;
-        for (uint32_t w = 0; w < LLGO2_PAGE_CHUNK_WORDS; w++) {
-            uint64_t fb = ch->free_bits[w];
-            if (fb == ~0ULL) {
-                if (run_len == 0) run_start = w * 64u;
-                run_len += 64u;
-                if (run_len >= npages) { found = (int32_t)run_start; break; }
-                continue;
-            }
-            if (fb == 0ULL) {
-                run_len = 0;
-                continue;
-            }
-            if (run_len > 0) {
-                uint32_t lead = (uint32_t)__builtin_ctzll(~fb);
-                if (run_len + lead >= npages) { found = (int32_t)run_start; break; }
-            }
-            uint64_t rem = fb;
-            while (rem != 0ULL) {
-                uint32_t b0 = (uint32_t)__builtin_ctzll(rem);
-                uint64_t shifted = rem >> b0;
-                uint32_t ones = (shifted == ~0ULL) ? (64u - b0) : (uint32_t)__builtin_ctzll(~shifted);
-                if (b0 + ones >= 64u) {
-                    ones = 64u - b0;
+                if (fb == 0ULL) {
+                    run_len = 0;
+                    continue;
+                }
+                if (run_len > 0) {
+                    uint32_t lead = (uint32_t)__builtin_ctzll(~fb);
+                    if (run_len + lead >= npages) { found = (int32_t)run_start; break; }
+                }
+                uint64_t rem = fb;
+                while (rem != 0ULL) {
+                    uint32_t b0 = (uint32_t)__builtin_ctzll(rem);
+                    uint64_t shifted = rem >> b0;
+                    uint32_t ones = (shifted == ~0ULL) ? (64u - b0) : (uint32_t)__builtin_ctzll(~shifted);
+                    if (b0 + ones >= 64u) {
+                        ones = 64u - b0;
+                        if (ones >= npages) { found = (int32_t)(w * 64u + b0); break; }
+                        run_start = w * 64u + b0;
+                        run_len = ones;
+                        break;
+                    }
                     if (ones >= npages) { found = (int32_t)(w * 64u + b0); break; }
-                    run_start = w * 64u + b0;
-                    run_len = ones;
-                    break;
+                    uint32_t next_pos = b0 + ones;
+                    rem &= (~0ULL << next_pos);
+                    run_len = 0;
                 }
-                if (ones >= npages) { found = (int32_t)(w * 64u + b0); break; }
-                uint32_t next_pos = b0 + ones;
-                rem &= (~0ULL << next_pos);
-                run_len = 0;
+                if (found >= 0) break;
+                if ((fb >> 63) == 0ULL) run_len = 0;
             }
-            if (found >= 0) break;
-            if ((fb >> 63) == 0ULL) run_len = 0;
-        }
-        if (found >= 0) {
-            chosen = ch;
-            break;
+            if (found >= 0) {
+                chosen = ch;
+                break;
+            }
         }
     }
-    if (!chosen) {
-        chosen = gc_page_alloc_chunk_new_locked();
-        if (!chosen) return false;
-        found = 0;
-    }
+    if (!chosen) return false;
     uint32_t w = (uint32_t)found >> 6;
     uint32_t b = (uint32_t)found & 63u;
     uint32_t rem = (uint32_t)npages;
@@ -1011,6 +1011,34 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) bool gc_page_alloc_locked(size_
     *out_chunk = chosen;
     *out_pidx = (uint16_t)found;
     if (out_all_zero) *out_all_zero = all_zero;
+    return true;
+}
+
+static LLGO2_COLD_SIZE __attribute__((noinline)) bool gc_page_alloc_locked(size_t npages, llgo2_page_chunk** out_chunk, uint16_t* out_pidx, bool* out_all_zero) {
+    if (gc_page_alloc_existing_locked(npages, false, out_chunk, out_pidx, out_all_zero)) {
+        return true;
+    }
+    llgo2_page_chunk* chosen = gc_page_alloc_chunk_new_locked();
+    if (!chosen) return false;
+    uint32_t w = 0, b = 0;
+    uint32_t rem = (uint32_t)npages;
+    while (rem > 0) {
+        uint32_t take = 64u - b;
+        if (take > rem) take = rem;
+        uint64_t mask = (take == 64u) ? ~0ULL : (((1ULL << take) - 1ULL) << b);
+        chosen->free_bits[w] &= ~mask;
+        chosen->zero_bits[w] &= ~mask;
+        chosen->scavenged_bits[w] &= ~mask;
+        rem -= take;
+        w++;
+        b = 0;
+    }
+    chosen->free_pages -= (uint16_t)npages;
+    chosen->idle_cycles = 0;
+    g_page_free_pages -= npages;
+    *out_chunk = chosen;
+    *out_pidx = 0;
+    if (out_all_zero) *out_all_zero = true;
     return true;
 }
 
@@ -1452,17 +1480,40 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void* gc_alloc_large_slow(
                 void* volatile keep_raw = (void*)s->base;
                 gc_init_large_span_fields(s, (size_t)size, 0, 0, 0, 0, 0, LLGO2_SCAN_KIND_BM64);
                 gc_publish_large_span_locked(s, true);
-                // Batch-refill up to 3 ALREADY-CACHED spans into lock-free per-M large_cache
-                // without speculatively carving fresh OS pages across threads (keeps peak RSS tight!).
+                // Batch-refill up to 3 spans into lock-free per-M large_cache from
+                // already-cached large spans or warm (non-scavenged) free runs in
+                // existing page chunks — never carving fresh OS chunks (keeps RSS tight!).
                 if (npages <= LLGO2_MCACHE_LARGE_MAX_PGS) {
                     llgo2_tls_mcache* mc = tls_gc_mcache;
-                    for (int k = 0; mc != NULL && k < 3 && g_gc_large_cache[npages] != NULL; k++) {
+                    for (int k = 0; mc != NULL && k < 3; k++) {
                         llgo2_gc_span* bs = g_gc_large_cache[npages];
-                        g_gc_large_cache[npages] = bs->all_next;
-                        bs->all_next = NULL;
-                        g_gc_large_cache_bytes -= map_bytes;
-                        bool bs_zero = (bs->large_is_zeroed != 0);
-                        bs->large_is_zeroed = 0;
+                        bool bs_zero = false;
+                        if (bs != NULL) {
+                            g_gc_large_cache[npages] = bs->all_next;
+                            bs->all_next = NULL;
+                            g_gc_large_cache_bytes -= map_bytes;
+                            bs_zero = (bs->large_is_zeroed != 0);
+                            bs->large_is_zeroed = 0;
+                        } else if (g_page_free_pages >= npages) {
+                            llgo2_page_chunk* bpch = NULL;
+                            uint16_t bpidx = 0;
+                            if (!gc_page_alloc_existing_locked(npages, true, &bpch, &bpidx, &bs_zero)) {
+                                break;
+                            }
+                            bs = gc_alloc_span_struct_locked();
+                            if (!bs) {
+                                gc_page_free_locked(bpch, bpidx, npages);
+                                break;
+                            }
+                            bs->base = bpch->base + (uintptr_t)bpidx * LLGO2_SPAN_SIZE;
+                            bs->page_chunk = bpch;
+                            bs->page_idx = bpidx;
+                            bs->npages = npages;
+                            bs->n_slots = 1;
+                            bs->is_large = 1;
+                        } else {
+                            break;
+                        }
                         gc_init_large_span_fields(bs, map_bytes, 0, 1, bs_zero ? 1u : 0u, 0, 0, LLGO2_SCAN_KIND_BM64);
                         gc_publish_large_span_locked(bs, false);
                         bs->all_next = mc->large_cache[npages];

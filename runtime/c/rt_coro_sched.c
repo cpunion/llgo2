@@ -299,6 +299,7 @@ static int32_t yield_leaf_resume(void* leaf_frame, void* ret_out) {
 static _Atomic int32_t g_gmp_rq_len;
 static _Atomic int32_t g_p_waiters = 0;
 static _Atomic uint32_t g_p_idle_seq = 0;
+static _Atomic uint32_t g_p_waiters_seq = 0;
 static inline bool p_has_work(llgo2_p* p);
 
 void __llgo2_yield(void) {
@@ -1388,8 +1389,20 @@ static LLGO2_SCHED_TRAMP void llgo2_m_schedule_loop(bool stop_on_init) {
             cur_p = NULL;
         }
         if (cur_p && __builtin_expect(atomic_load_explicit(&g_p_waiters, memory_order_acquire) > 0, 0)) {
+            uint32_t wseq = atomic_load_explicit(&g_p_waiters_seq, memory_order_acquire);
             p_release_idle(my_m);
-            llgo2_os_yield();
+            // Wait briefly for the waking syscall M to claim the released P instead of
+            // immediately re-acquiring it after a 200ns sched_yield() before ulock/futex wakes.
+            if (atomic_load_explicit(&g_p_waiters, memory_order_acquire) > 0 &&
+                atomic_load_explicit(&g_idle_p_count, memory_order_acquire) > 0 &&
+                !atomic_load_explicit(&g_sched_done, memory_order_acquire) &&
+                atomic_load_explicit(&g_gc_stw_active, memory_order_relaxed) == 0u) {
+                llgo2_m_enter_gc_idle(my_m);
+                llgo2_futex_wait_timeout(&g_p_waiters_seq, wseq, 250000LL);
+                llgo2_m_exit_gc_idle(my_m);
+            } else {
+                llgo2_os_yield();
+            }
             continue;
         }
         if (!cur_p) {
@@ -2009,11 +2022,15 @@ LLGO2_RT_DEF void llgo2_p_reacquire_from_syscall(llgo2_m_state* m) {
         }
         if (__builtin_expect(atomic_load_explicit(&g_sched_done, memory_order_acquire), 0)) {
             atomic_fetch_sub_explicit(&g_p_waiters, 1, memory_order_release);
+            atomic_fetch_add_explicit(&g_p_waiters_seq, 1u, memory_order_release);
+            llgo2_futex_wake(&g_p_waiters_seq, 2);
             return;
         }
         p = p_acquire_idle(m->old_p);
         if (p) {
             atomic_fetch_sub_explicit(&g_p_waiters, 1, memory_order_release);
+            atomic_fetch_add_explicit(&g_p_waiters_seq, 1u, memory_order_release);
+            llgo2_futex_wake(&g_p_waiters_seq, 2);
             atomic_store_explicit(&m->cur_p, p, memory_order_release);
             return;
         }
