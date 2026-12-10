@@ -299,18 +299,19 @@ LLGO2_RT_DEF int64_t llgo2_win64_walk_frames(uintptr_t* pcs, uintptr_t* fps, int
     int64_t max_steps = cap + 64;
     if (max_steps < 8192) max_steps = 8192;
     for (int64_t step = 0; step < max_steps && n < cap; step++) {
+        uintptr_t sp = (uintptr_t)ctx.Rsp;
+        if (sp == 0 || (sp & 7u) != 0) break;
+        if (stack_lo != 0 && sp < stack_lo) break;
+        if (stack_hi != 0 && sp + 8u > stack_hi) break;
+        DWORD64 lookup_rip = (step > 0 && ctx.Rip > 0) ? (ctx.Rip - 1u) : ctx.Rip;
         DWORD64 image_base = 0;
-        PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(ctx.Rip, &image_base, NULL);
+        PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(lookup_rip, &image_base, NULL);
         if (rf) {
             PVOID handler_data = NULL;
             DWORD64 establisher_frame = 0;
-            RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, ctx.Rip, rf, &ctx,
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, lookup_rip, rf, &ctx,
                              &handler_data, &establisher_frame, NULL);
         } else {
-            uintptr_t sp = (uintptr_t)ctx.Rsp;
-            if (sp == 0 || (sp & 7u) != 0) break;
-            if (stack_lo != 0 && sp < stack_lo) break;
-            if (stack_hi != 0 && sp + 8u > stack_hi) break;
             uintptr_t ret_pc = 0;
             memcpy(&ret_pc, (const void*)sp, sizeof(ret_pc));
             ctx.Rip = (DWORD64)ret_pc;
@@ -323,6 +324,7 @@ LLGO2_RT_DEF int64_t llgo2_win64_walk_frames(uintptr_t* pcs, uintptr_t* fps, int
         }
         if (ctx.Rip == 0) break;
         if (prev_sp != 0 && (uintptr_t)ctx.Rsp < prev_sp) break;
+        if (stack_hi != 0 && (uintptr_t)ctx.Rsp > stack_hi) break;
         prev_sp = (uintptr_t)ctx.Rsp;
         prev_pc = (uintptr_t)ctx.Rip;
     }

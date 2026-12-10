@@ -1603,7 +1603,7 @@ static __attribute__((always_inline)) inline void* gc_alloc_small_fast(
     }
 }
 
-static LLGO2_COLD_SIZE __attribute__((noinline)) void* gc_alloc_tlab_slow_impl(int64_t size, int64_t ptrdata, uint64_t bitmap, uint8_t is_scan);
+static __attribute__((noinline)) void* gc_alloc_tlab_slow_impl(int64_t size, int64_t ptrdata, uint64_t bitmap, uint8_t is_scan);
 
 // Marked noinline so ThinLTO does not prematurely inline the TLAB body into
 // Go callers before `run_post_inline_heap_to_stack` (PreCodeGenModuleHook) can
@@ -1758,7 +1758,7 @@ void* __llgo2_alloc_gc_noscan_raw(int64_t size) {
 // and `__llgo2_alloc_gc` small-object TLAB hits (`size <= 128`, both noscan and scan).
 // Pre-commits a contiguous zeroed run of slots from mc->active[bin] into mc->tlab[bin],
 // batch-marking black during concurrent mark (`g_gc_alloc_black`) and batching accounting/mprof!
-static LLGO2_COLD_SIZE __attribute__((noinline)) void* gc_alloc_tlab_slow_impl(
+static __attribute__((noinline)) void* gc_alloc_tlab_slow_impl(
     int64_t size, int64_t ptrdata, uint64_t bitmap, uint8_t is_scan) {
     // When the next Poisson heap profile sample falls within this <= 2048 B TLAB refill batch,
     // delegate directly to gc_alloc_small_fast for exact per-object mprof sampling.
