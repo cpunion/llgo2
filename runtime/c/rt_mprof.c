@@ -74,6 +74,24 @@ static int64_t llgo2_mprof_next_sample(int64_t rate) {
     return d;
 }
 
+// Avoid libc memcmp/memcpy on internal mprof chunk memory so TSan's libc
+// interceptors never falsely report a data race against another thread's
+// calloc of g_mprof_chunks[ci] (g_mprof_mu deliberately omits TSan sync edges
+// so sampling never injects false happens-before edges between user goroutines).
+static inline bool mprof_stk_eq(const uintptr_t* a, const uintptr_t* b, int32_t n) {
+    for (int32_t i = 0; i < n; i++) {
+        if (a[i] != b[i]) return false;
+    }
+    return true;
+}
+
+static inline void mprof_stk_copy(uintptr_t* dst, const uintptr_t* src, int32_t n) {
+    volatile uintptr_t* vdst = (volatile uintptr_t*)dst;
+    for (int32_t i = 0; i < n; i++) {
+        vdst[i] = src[i];
+    }
+}
+
 static __attribute__((noinline)) uint32_t llgo2_mprof_record_alloc(int64_t prof_sz) {
     tls_in_mprof = 1;
     uintptr_t raw[LLGO2_MPROF_MAX_STK + 8];
@@ -118,7 +136,7 @@ static __attribute__((noinline)) uint32_t llgo2_mprof_record_alloc(int64_t prof_
     llgo2_mprof_bucket* found = NULL;
     for (llgo2_mprof_bucket* b = g_mprof_hash[hidx]; b != NULL; b = b->hash_next) {
         if (b->hash == h && b->size == prof_sz && b->nstk == nstk &&
-            (nstk == 0 || memcmp(b->stk, stk, (size_t)nstk * sizeof(uintptr_t)) == 0)) {
+            (nstk == 0 || mprof_stk_eq(b->stk, stk, nstk))) {
             found = b;
             break;
         }
@@ -139,7 +157,7 @@ static __attribute__((noinline)) uint32_t llgo2_mprof_record_alloc(int64_t prof_
                 found->size = prof_sz;
                 atomic_store_explicit(&found->alloc_objs, 0, memory_order_relaxed);
                 atomic_store_explicit(&found->free_objs, 0, memory_order_relaxed);
-                if (nstk > 0) memcpy(found->stk, stk, (size_t)nstk * sizeof(uintptr_t));
+                if (nstk > 0) mprof_stk_copy(found->stk, stk, nstk);
                 found->hash_next = g_mprof_hash[hidx];
                 g_mprof_hash[hidx] = found;
                 atomic_store_explicit(&g_mprof_count, idx + 1, memory_order_release);
