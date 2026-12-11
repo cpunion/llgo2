@@ -6,7 +6,6 @@ package frontend
 
 import (
 	"fmt"
-	"go/constant"
 	"io"
 	"strings"
 
@@ -205,12 +204,6 @@ func precollectPragmas(files []*syntax.File, fm *meta.FrontMeta, bag *diag.Bag) 
 		if p, ok := f.Pragma.(*directive.Pragma); ok && p != nil {
 			fm.NodePragma[f] = p
 			reportPragmaDiagnostics(f.Pos(), p, bag)
-			if p.SkipAll {
-				fm.Pkg.SkipAll = true
-			}
-			for _, name := range p.SkipNames {
-				fm.Pkg.SkipNames[name] = true
-			}
 		}
 		for _, decl := range f.DeclList {
 			switch d := decl.(type) {
@@ -219,10 +212,12 @@ func precollectPragmas(files []*syntax.File, fm *meta.FrontMeta, bag *diag.Bag) 
 					fm.NodePragma[d] = p
 					reportPragmaDiagnostics(d.Pos(), p, bag)
 					if p.CallConv != directive.CallConvGo && d.Name != nil {
-						_, isStruct := d.Type.(*syntax.StructType)
-						fm.TypeByName[d.Name.Value] = &meta.TypeMeta{
-							CallConv:   p.CallConv,
-							LegacyDecl: isStruct,
+						if _, isFunc := d.Type.(*syntax.FuncType); !isFunc {
+							bag.Errorf("E0203", spanFromPos(d.Pos()), "%s is only valid on function types (for C struct layout use structs.HostLayout)", p.CallConvName)
+						} else {
+							fm.TypeByName[d.Name.Value] = &meta.TypeMeta{
+								CallConv: p.CallConv,
+							}
 						}
 					}
 				}
@@ -242,35 +237,7 @@ func precollectPragmas(files []*syntax.File, fm *meta.FrontMeta, bag *diag.Bag) 
 }
 
 func bindAndValidateMeta(pkg *types2.Package, files []*syntax.File, fileLinks []fileLinkEntry, info *types2.Info, fm *meta.FrontMeta, spec *target.Spec, bag *diag.Bag) {
-	// 1. Inspect package-level LLGoPackage and LLGoFiles constants.
-	if c, ok := pkg.Scope().Lookup("LLGoPackage").(*types2.Const); ok {
-		val := c.Val()
-		if val != nil && val.Kind() == constant.String {
-			kind, arg := directive.ParsePackageKind(constant.StringVal(val))
-			fm.Pkg.Kind = kind
-			fm.Pkg.KindArg = arg
-			if kind == directive.PkgPyModule {
-				fm.Pkg.PyModule = arg
-			}
-		} else {
-			fm.Pkg.Kind = directive.PkgLLGo
-		}
-	}
-	if c, ok := pkg.Scope().Lookup("LLGoFiles").(*types2.Const); ok {
-		val := c.Val()
-		if val == nil || val.Kind() != constant.String {
-			bag.Errorf("E0201", spanFromPos(c.Pos()), "LLGoFiles must be a string constant")
-		} else {
-			fs, err := directive.ParseLLGoFiles(constant.StringVal(val))
-			if err != nil {
-				bag.Errorf("E0202", spanFromPos(c.Pos()), "%v", err)
-			} else {
-				fm.Pkg.Files = &fs
-			}
-		}
-	}
-
-	// 2. Bind declaration pragmas onto types2 objects & validate semantic deltas.
+	// 1. Bind declaration pragmas onto types2 objects & validate semantic rules.
 	for _, f := range files {
 		for _, decl := range f.DeclList {
 			switch d := decl.(type) {
@@ -301,7 +268,6 @@ func bindAndValidateMeta(pkg *types2.Package, files []*syntax.File, fileLinks []
 					fmeta.UintptrEscape = p.UintptrEscape
 					fmeta.NoInterface = p.NoInterface
 					fmeta.NonBlocking = p.NonBlocking
-					fmeta.ClosureEnv = p.ClosureEnv
 					fmeta.WasmImport = p.WasmImport
 					fmeta.WasmExport = p.WasmExport
 					fmeta.Export = p.Export
@@ -313,7 +279,7 @@ func bindAndValidateMeta(pkg *types2.Package, files []*syntax.File, fileLinks []
 						if !matchFuncLinkLocal(ls.Local, fn) {
 							continue
 						}
-						validateFuncLink(ls, fn, hasBody, fm, spec, d.Pos(), fmeta, bag)
+						validateFuncLink(ls, fn, hasBody, spec, d.Pos(), fmeta, bag)
 					}
 				}
 				fm.FuncByObj[fn] = fmeta
@@ -337,7 +303,7 @@ func bindAndValidateMeta(pkg *types2.Package, files []*syntax.File, fileLinks []
 						if ls.Local != "" && ls.Local != v.Name() {
 							continue
 						}
-						validateVarLink(ls, d.Values != nil, fm.Pkg.Kind, pkg.Path(), spec, d.Pos(), vmeta, bag)
+						validateVarLink(ls, d.Values != nil, spec, d.Pos(), vmeta, bag)
 					}
 					fm.VarByObj[v] = vmeta
 				}
@@ -345,7 +311,7 @@ func bindAndValidateMeta(pkg *types2.Package, files []*syntax.File, fileLinks []
 		}
 	}
 
-	// 3. Bind standalone / file-level `//go:linkname localname target` directives
+	// 2. Bind standalone / file-level `//go:linkname localname target` directives
 	// (e.g. grouped at the bottom of syscall_darwin_libSystem.go with no following decl).
 	if len(fileLinks) > 0 {
 		varHasInit := make(map[*types2.Var]bool)
@@ -379,7 +345,7 @@ func bindAndValidateMeta(pkg *types2.Package, files []*syntax.File, fileLinks []
 					fm.FuncByObj[o] = fmeta
 				}
 				if fmeta.Link == nil {
-					validateFuncLink(ls, o, fmeta.HasBody, fm, spec, fl.pos, fmeta, bag)
+					validateFuncLink(ls, o, fmeta.HasBody, spec, fl.pos, fmeta, bag)
 				}
 			case *types2.Var:
 				vmeta := fm.VarByObj[o]
@@ -388,14 +354,14 @@ func bindAndValidateMeta(pkg *types2.Package, files []*syntax.File, fileLinks []
 					fm.VarByObj[o] = vmeta
 				}
 				if vmeta.Link == nil {
-					validateVarLink(ls, varHasInit[o], fm.Pkg.Kind, pkg.Path(), spec, fl.pos, vmeta, bag)
+					validateVarLink(ls, varHasInit[o], spec, fl.pos, vmeta, bag)
 				}
 			}
 		}
 	}
 }
 
-func validateFuncLink(ls directive.LinkSpec, fn *types2.Func, hasBody bool, fm *meta.FrontMeta, spec *target.Spec, pos syntax.Pos, fmeta *meta.FuncMeta, bag *diag.Bag) {
+func validateFuncLink(ls directive.LinkSpec, fn *types2.Func, hasBody bool, spec *target.Spec, pos syntax.Pos, fmeta *meta.FuncMeta, bag *diag.Bag) {
 	// For //llgo:link, Go requires a placeholder body (ignored by llgo2).
 	if ls.Directive == "llgo:link" && !hasBody {
 		bag.Errorf("E0210", spanFromPos(pos), "//llgo:link requires a Go placeholder body; use //go:linkname for bodyless prototypes")
@@ -407,19 +373,17 @@ func validateFuncLink(ls directive.LinkSpec, fn *types2.Func, hasBody bool, fm *
 			bag.Errorf("E0204", spanFromPos(pos), "stdcall.%s is only supported on Windows targets (current: %s/%s)", ls.Symbol, spec.GOOS, spec.GOARCH)
 			return
 		}
-	case directive.LinkPy:
-		if hasBody {
-			bag.Errorf("E0211", spanFromPos(pos), "py.%s linkname cannot have a Go function body", ls.Symbol)
-			return
-		}
-		if fm.Pkg.Kind != directive.PkgPyModule || fm.Pkg.PyModule == "" {
-			bag.Errorf("E0212", spanFromPos(pos), "py.%s requires package constant LLGoPackage = \"py.<module>\"", ls.Symbol)
-			return
-		}
 	case directive.LinkLLGo:
 		op, ok := directive.LookupLLGoBuiltin(ls.Symbol)
 		if !ok {
 			bag.Errorf("E0213", spanFromPos(pos), "unknown llgo compiler instruction %q", ls.Target)
+			return
+		}
+		fmeta.BuiltinOp = op
+	case directive.LinkLLGoInternal:
+		op, ok := directive.LookupLLGoInternalBuiltin(ls.Symbol)
+		if !ok {
+			bag.Errorf("E0213", spanFromPos(pos), "unknown llgointernal compiler instruction %q", ls.Target)
 			return
 		}
 		fmeta.BuiltinOp = op
@@ -507,16 +471,20 @@ func lookupMethodByLinkLocal(pkg *types2.Package, local string) *types2.Func {
 	return nil
 }
 
-func validateVarLink(ls directive.LinkSpec, hasInit bool, pkgKind directive.PackageKind, pkgPath string, spec *target.Spec, pos syntax.Pos, vmeta *meta.VarMeta, bag *diag.Bag) {
+func validateVarLink(ls directive.LinkSpec, hasInit bool, spec *target.Spec, pos syntax.Pos, vmeta *meta.VarMeta, bag *diag.Bag) {
 	switch ls.Namespace {
 	case directive.LinkGo:
-		if !hasInit && ls.Symbol != "" {
-			if pkgKind == directive.PkgDeclOnly || pkgKind == directive.PkgLinkExtern || pkgKind == directive.PkgLinkIR ||
-				strings.HasPrefix(ls.Symbol, "_cgo_") ||
+		if ls.Symbol != "" {
+			// Trusted cgo-generated runtime placeholder globals remain extern.
+			if !hasInit && (strings.HasPrefix(ls.Symbol, "_cgo_") ||
 				strings.HasPrefix(ls.Local, "__cgo_") ||
-				strings.HasPrefix(ls.Local, "_cgo_") ||
-				(strings.Contains(ls.Symbol, ".") && !strings.HasPrefix(ls.Symbol, pkgPath+".")) {
+				strings.HasPrefix(ls.Local, "_cgo_")) {
 				vmeta.Extern = true
+			} else {
+				// Ordinary 2-arg //go:linkname v sym defines a Go-owned variable:
+				// zero-initialized definitions coalesce across packages (weak/common),
+				// while static nonzero initializers emit a strong definition.
+				vmeta.CoalesceLink = true
 			}
 		}
 	case directive.LinkC:
@@ -535,13 +503,7 @@ func validateVarLink(ls directive.LinkSpec, hasInit bool, pkgKind directive.Pack
 			return
 		}
 		vmeta.Extern = true
-	case directive.LinkPy:
-		if hasInit {
-			bag.Errorf("E0220", spanFromPos(pos), "extern py.%s variable cannot have a Go initializer", ls.Symbol)
-			return
-		}
-		vmeta.Extern = true
-	case directive.LinkLLGo, directive.LinkLLVM:
+	case directive.LinkLLGo, directive.LinkLLGoInternal, directive.LinkLLVM:
 		bag.Errorf("E0221", spanFromPos(pos), "%s linkname is not allowed on variables", ls.Namespace)
 		return
 	}

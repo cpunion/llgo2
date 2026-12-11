@@ -158,6 +158,178 @@ void run_cold_branch_hinting(llvm::Module& mod) {
     }
 }
 
+// Fold post-inline calls to `@__llgo2_str_concat(outSlot, aPtr, aLen, bPtr, bLen)`
+// when both string operands are compile-time constants (e.g. `CStr("hello")`
+// implemented as `func CStr(s string) *byte { return unsafe.StringData(s + "\x00") }`).
+// Replaces the runtime call with a direct constant `{ ptr @.str.fold, word N }` store
+// and runs targeted SROA/InstCombine so `unsafe.StringData(s + "\x00")` collapses to
+// a direct `.rodata` global pointer with zero runtime calls and zero heap allocations.
+void run_post_inline_const_str_concat(llvm::Module& mod) {
+    llvm::Function* concatFn = mod.getFunction("__llgo2_str_concat");
+    if (!concatFn || concatFn->use_empty()) {
+        return;
+    }
+    auto& ctx = mod.getContext();
+    const llvm::DataLayout& DL = mod.getDataLayout();
+    auto* ptrTy = llvm::PointerType::getUnqual(ctx);
+
+    auto extractConstBytes = [&](llvm::Value* pVal, llvm::Value* lVal, std::string& out) -> bool {
+        auto* lCI = llvm::dyn_cast<llvm::ConstantInt>(lVal);
+        if (!lCI) return false;
+        uint64_t len = lCI->getZExtValue();
+        if (len == 0) {
+            out.clear();
+            return true;
+        }
+        if (len > (1ULL << 20)) return false; // Cap compile-time folded string size at 1 MiB.
+        llvm::APInt apOff(DL.getIndexSizeInBits(0), 0);
+        llvm::Value* base = pVal->stripAndAccumulateConstantOffsets(DL, apOff, /*AllowNonInbounds=*/true);
+        auto* gv = llvm::dyn_cast<llvm::GlobalVariable>(base);
+        if (!gv || !gv->isConstant() || !gv->hasDefinitiveInitializer()) return false;
+        if (apOff.isNegative()) return false;
+        uint64_t off = apOff.getZExtValue();
+        llvm::Constant* init = gv->getInitializer();
+        if (auto* cda = llvm::dyn_cast<llvm::ConstantDataSequential>(init)) {
+            llvm::StringRef raw = cda->getRawDataValues();
+            if (off > raw.size() || len > raw.size() - off) return false;
+            out.assign(raw.data() + off, static_cast<size_t>(len));
+            return true;
+        }
+        if (llvm::isa<llvm::ConstantAggregateZero>(init)) {
+            uint64_t totalSz = DL.getTypeAllocSize(gv->getValueType());
+            if (off > totalSz || len > totalSz - off) return false;
+            out.assign(static_cast<size_t>(len), '\0');
+            return true;
+        }
+        return false;
+    };
+
+    auto deduceOutStrTy = [&](llvm::Value* outSlot) -> llvm::StructType* {
+        auto checkTy = [](llvm::Type* t) -> llvm::StructType* {
+            auto* st = llvm::dyn_cast_or_null<llvm::StructType>(t);
+            if (st && st->getNumElements() == 2 &&
+                st->getElementType(0)->isPointerTy() &&
+                st->getElementType(1)->isIntegerTy()) {
+                return st;
+            }
+            return nullptr;
+        };
+        if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(outSlot->stripPointerCasts())) {
+            if (auto* st = checkTy(ai->getAllocatedType())) return st;
+        }
+        for (llvm::User* U : outSlot->users()) {
+            if (auto* li = llvm::dyn_cast<llvm::LoadInst>(U)) {
+                if (auto* st = checkTy(li->getType())) return st;
+            }
+        }
+        return nullptr;
+    };
+
+    std::unordered_map<std::string, llvm::GlobalVariable*> foldedStrs;
+    auto getOrCreateFoldedStr = [&](const std::string& bytes) -> llvm::Constant* {
+        if (bytes.empty()) {
+            return llvm::ConstantPointerNull::get(ptrTy);
+        }
+        auto it = foldedStrs.find(bytes);
+        if (it != foldedStrs.end()) {
+            return it->second;
+        }
+        // Add a trailing NUL terminator only if bytes does not already end in NUL,
+        // so `"abc\x00"` emits exact 4 bytes `abc\0` while non-NUL strings remain safe.
+        bool addNull = (bytes.back() != '\0');
+        auto* cda = llvm::ConstantDataArray::getString(ctx, bytes, addNull);
+        auto* gv = new llvm::GlobalVariable(
+            mod, cda->getType(), true, llvm::GlobalValue::PrivateLinkage, cda, ".str.fold");
+        gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+        foldedStrs[bytes] = gv;
+        return gv;
+    };
+
+    for (int round = 0; round < 4; round++) {
+        llvm::SmallPtrSet<llvm::Function*, 16> modifiedSet;
+        llvm::SmallVector<llvm::Function*, 16> modifiedFuncs;
+        llvm::SmallVector<llvm::CallBase*, 16> calls;
+        for (llvm::User* U : concatFn->users()) {
+            if (auto* CB = llvm::dyn_cast<llvm::CallBase>(U)) {
+                if (CB->getCalledFunction() == concatFn && CB->arg_size() == 5) {
+                    llvm::Function* F = CB->getFunction();
+                    if (F && !F->hasOptNone()) {
+                        calls.push_back(CB);
+                    }
+                }
+            }
+        }
+        if (calls.empty()) break;
+
+        for (llvm::CallBase* CB : calls) {
+            auto* II = llvm::dyn_cast<llvm::InvokeInst>(CB);
+            if (!II && !llvm::isa<llvm::CallInst>(CB)) continue;
+            std::string lhs, rhs;
+            if (!extractConstBytes(CB->getArgOperand(1), CB->getArgOperand(2), lhs)) continue;
+            if (!extractConstBytes(CB->getArgOperand(3), CB->getArgOperand(4), rhs)) continue;
+            llvm::Value* outSlot = CB->getArgOperand(0);
+            llvm::StructType* strTy = deduceOutStrTy(outSlot);
+            if (!strTy) continue;
+            std::string combined;
+            combined.reserve(lhs.size() + rhs.size());
+            combined.append(lhs);
+            combined.append(rhs);
+            llvm::Constant* dataPtr = getOrCreateFoldedStr(combined);
+            auto* lenTy = llvm::cast<llvm::IntegerType>(strTy->getElementType(1));
+            llvm::Constant* strConst = llvm::ConstantStruct::get(
+                strTy, {dataPtr, llvm::ConstantInt::get(lenTy, combined.size())});
+            llvm::IRBuilder<> b(CB);
+            if (auto dl = CB->getDebugLoc()) b.SetCurrentDebugLocation(dl);
+            b.CreateStore(strConst, outSlot);
+            llvm::Function* F = CB->getFunction();
+            if (II) {
+                llvm::BasicBlock* parentBB = II->getParent();
+                llvm::BasicBlock* normalDest = II->getNormalDest();
+                llvm::BasicBlock* unwindDest = II->getUnwindDest();
+                b.CreateBr(normalDest);
+                unwindDest->removePredecessor(parentBB);
+                II->eraseFromParent();
+            } else {
+                CB->eraseFromParent();
+            }
+            if (modifiedSet.insert(F).second) {
+                modifiedFuncs.push_back(F);
+            }
+        }
+        if (modifiedFuncs.empty()) break;
+
+        llvm::LoopAnalysisManager LAM;
+        llvm::FunctionAnalysisManager FAM;
+        llvm::CGSCCAnalysisManager CGAM;
+        llvm::ModuleAnalysisManager MAM;
+        llvm::PassBuilder PB;
+        PB.registerModuleAnalyses(MAM);
+        PB.registerCGSCCAnalyses(CGAM);
+        PB.registerFunctionAnalyses(FAM);
+        PB.registerLoopAnalyses(LAM);
+        PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+
+        llvm::FunctionPassManager FPM;
+        FPM.addPass(llvm::SROAPass(llvm::SROAOptions::ModifyCFG));
+        FPM.addPass(llvm::EarlyCSEPass());
+        FPM.addPass(llvm::InstCombinePass());
+        FPM.addPass(llvm::DSEPass());
+
+        llvm::FunctionPassManager lightFPM;
+        lightFPM.addPass(llvm::EarlyCSEPass());
+        lightFPM.addPass(llvm::InstCombinePass());
+        lightFPM.addPass(llvm::DSEPass());
+
+        for (llvm::Function* F : modifiedFuncs) {
+            if (F->size() <= 1000) {
+                FPM.run(*F, FAM);
+            } else {
+                lightFPM.run(*F, FAM);
+            }
+        }
+    }
+}
+
 // Wave 6: Sink Guard-1 `__llgo2_coro_nosuspend_enter/exit` pairs past call-free
 // atomic fast paths (e.g. inlined `sync.(*Mutex).Lock` CAS fast path) into the
 // cold contended slow block, and lower remaining enter/exit calls inline onto
@@ -1737,7 +1909,8 @@ int optimize_and_emit(llgo2_session* sess,
             llvm::GlobalValue::SanitizerMetadata noASanMeta;
             noASanMeta.NoAddress = true;
             for (llvm::GlobalVariable& GV : mod.globals()) {
-                if (GV.getName().starts_with("__llgo2_") || GV.hasLinkOnceLinkage() || GV.hasWeakLinkage()) {
+                if (GV.getName().starts_with("__llgo2_") || GV.hasLinkOnceLinkage() ||
+                    GV.hasWeakLinkage() || GV.hasCommonLinkage()) {
                     GV.setSanitizerMetadata(noASanMeta);
                 }
             }
@@ -1887,6 +2060,52 @@ int optimize_and_emit(llgo2_session* sess,
                     run_guarded_wpd(mod, wpdMap, /*allowExternalLinkOnce=*/false);
                 }
             }
+            // Always inline tiny single-concat wrappers (e.g. `func CStr(s string) *byte
+            // { return unsafe.StringData(s + "\x00") }`) across all non-O0 opt levels so
+            // `run_post_inline_const_str_concat` folds constant arguments into `.rodata`!
+            for (llvm::Function& F : mod) {
+                if (F.isDeclaration() || F.empty() || F.hasOptNone() ||
+                    F.hasFnAttribute(llvm::Attribute::NoInline) ||
+                    F.hasFnAttribute(llvm::Attribute::AlwaysInline) ||
+                    F.hasFnAttribute("llgo2-coro") ||
+                    F.hasFnAttribute("llgo2-coro-resume") ||
+                    F.hasFnAttribute("llgo2-coro-cold") ||
+                    F.getReturnType()->isVoidTy() ||
+                    F.size() > 4) {
+                    continue;
+                }
+                llvm::StringRef FName = F.getName();
+                if (FName.starts_with("__llgo2_") || FName.starts_with("runtime.")) {
+                    continue;
+                }
+                unsigned nInsn = 0;
+                bool hasStrConcat = false;
+                bool hasOtherCall = false;
+                for (const llvm::BasicBlock& BB : F) {
+                    for (const llvm::Instruction& I : BB) {
+                        if (llvm::isa<llvm::DbgInfoIntrinsic>(&I)) continue;
+                        if (++nInsn > 48) break;
+                        if (const auto* CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+                            if (llvm::isa<llvm::IntrinsicInst>(CB)) continue;
+                            const llvm::Function* CF = CB->getCalledFunction();
+                            if (CF && CF->getName() == "__llgo2_str_concat") {
+                                hasStrConcat = true;
+                            } else if (CF && (CF->getName().starts_with("__llgo2_gc_push") ||
+                                              CF->getName().starts_with("__llgo2_gc_pop") ||
+                                              CF->getName() == "__llgo2_tls_ptr")) {
+                                continue;
+                            } else {
+                                hasOtherCall = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (nInsn > 48 || hasOtherCall) break;
+                }
+                if (hasStrConcat && !hasOtherCall && nInsn <= 48) {
+                    F.addFnAttr(llvm::Attribute::AlwaysInline);
+                }
+            }
             if (opts->opt_level >= 2 && opts->opt_level <= 3 && !hasPGOUse) {
                 run_cold_branch_hinting(mod);
                 // Encourage LLVM to inline tiny non-recursive allocation-returning helpers
@@ -1958,12 +2177,14 @@ int optimize_and_emit(llgo2_session* sess,
             if (opts->emit_bitcode && !opts->emit_object) {
                 auto MPM = PB.buildThinLTOPreLinkDefaultPipeline(level);
                 MPM.run(mod, MAM);
+                run_post_inline_const_str_concat(mod);
                 if (opts->opt_level >= 2 && !wantASan && !wantTSan) {
                     run_lower_nosuspend_guards(mod, /*inlineRemaining=*/true);
                 }
             } else {
                 auto MPM = PB.buildPerModuleDefaultPipeline(level);
                 MPM.run(mod, MAM);
+                run_post_inline_const_str_concat(mod);
                 if (opts->opt_level >= 2 && !wantASan && !wantTSan) {
                     run_lower_nosuspend_guards(mod, /*inlineRemaining=*/true);
                     run_post_inline_heap_to_stack(mod);

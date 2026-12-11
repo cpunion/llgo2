@@ -275,14 +275,14 @@ func main() {
 	}
 }
 
-func TestM2LLGoFilesNativeCompanionC(t *testing.T) {
+func TestM2SiblingNativeCompanionC(t *testing.T) {
 	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	modDir := t.TempDir()
 	writeFile(t, filepath.Join(modDir, "go.mod"), "module example.com/cwrap\n\ngo 1.24\n")
-	writeFile(t, filepath.Join(modDir, "clib", "_wrap", "muladd.c"), `
+	writeFile(t, filepath.Join(modDir, "clib", "muladd.c"), `
 #include <stdint.h>
 int32_t native_mul_add(int32_t a, int32_t b, int32_t c) {
     return a * b + c;
@@ -290,8 +290,6 @@ int32_t native_mul_add(int32_t a, int32_t b, int32_t c) {
 `)
 	writeFile(t, filepath.Join(modDir, "clib", "clib.go"), `package clib
 import _ "unsafe"
-
-const LLGoFiles = "_wrap/muladd.c"
 
 //llgo:nonblocking
 //go:linkname MulAdd C.native_mul_add
@@ -325,11 +323,11 @@ func main() {
 		OutputPath: bin,
 	})
 	if err != nil {
-		t.Fatalf("BuildModule with LLGoFiles failed: %v", err)
+		t.Fatalf("BuildModule with sibling C file failed: %v", err)
 	}
 	_, gotErr := execBinary(t, bin)
 	if strings.TrimSpace(gotErr) != "muladd: 43" {
-		t.Fatalf("unexpected LLGoFiles output: %q", gotErr)
+		t.Fatalf("unexpected sibling C output: %q", gotErr)
 	}
 }
 

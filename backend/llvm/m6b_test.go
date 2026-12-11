@@ -17,13 +17,9 @@ import (
 )
 
 // TestM6BBidirectionalExportAndCInterop verifies `//export` Go callbacks called
-// directly from companion C (`LLGoFiles`) as well as Go calling C (`//llgo:link`).
+// directly from a sibling companion C file as well as Go calling C (`//go:linkname`).
 func TestM6BBidirectionalExportAndCInterop(t *testing.T) {
 	modDir := t.TempDir()
-	wrapDir := filepath.Join(modDir, "_wrap")
-	if err := os.MkdirAll(wrapDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
 
 	cSrc := `#include <stdint.h>
 extern int64_t go_transform(int64_t x);
@@ -32,14 +28,12 @@ int64_t c_apply_twice(int64_t v) {
     return go_transform(go_transform(v));
 }
 `
-	if err := os.WriteFile(filepath.Join(wrapDir, "bridge.c"), []byte(cSrc), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(modDir, "bridge.c"), []byte(cSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
 	goMod := "module example.com/bidi\n\ngo 1.26\n"
 	mainSrc := `package main
-
-const LLGoFiles = "_wrap/bridge.c"
 
 //go:linkname cApplyTwice C.c_apply_twice
 func cApplyTwice(v int64) int64
@@ -121,8 +115,7 @@ func TestM6BPythonEmbeddingInterop(t *testing.T) {
 
 import "unsafe"
 
-//llgo:link cstr llgo.cstr
-func cstr(s string) *byte { return nil }
+func cstr(s string) *byte { return unsafe.StringData(s + "\x00") }
 
 //go:linkname pyInit C.Py_Initialize
 func pyInit()

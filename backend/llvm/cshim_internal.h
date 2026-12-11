@@ -279,49 +279,12 @@ enum MirTerm : uint8_t {
     TermUnreachable = 4,
 };
 
-// Synchronized with directive/intrinsics.go BuiltinOp (ADR-05 minimal set).
-constexpr int64_t kBuiltinCStr        = 1;
-constexpr int64_t kBuiltinAlloca      = 2;
-constexpr int64_t kBuiltinAllocaCStr  = 3;
-constexpr int64_t kBuiltinAllocaCStrs = 4;
-constexpr int64_t kBuiltinFuncAddr    = 5;
-constexpr int64_t kBuiltinFuncPCABI0  = 6;
-constexpr int64_t kBuiltinAsm         = 7;
-constexpr int64_t kBuiltinSyscall     = 8;
-constexpr int64_t kBuiltinKeepAlive   = 9;
-constexpr int64_t kBuiltinNoEscape    = 10;
-constexpr int64_t kBuiltinUnreachable = 11;
-constexpr int64_t kBuiltinSkip        = 12;
-constexpr int64_t kBuiltinPyStr       = 13;
-constexpr int64_t kBuiltinPyList      = 14;
-constexpr int64_t kBuiltinPyTuple     = 15;
-constexpr int64_t kBuiltinAdvance     = 16;
-constexpr int64_t kBuiltinIndex       = 17;
-constexpr int64_t kBuiltinAllocCStr     = 18;
-constexpr int64_t kBuiltinString        = 19;
-constexpr int64_t kBuiltinStringData    = 20;
-constexpr int64_t kBuiltinAllocaNew     = 21;
-constexpr int64_t kBuiltinStackSave     = 22;
-constexpr int64_t kBuiltinDeferData     = 23;
-constexpr int64_t kBuiltinSigjmpbuf     = 24;
-constexpr int64_t kBuiltinSigsetjmp     = 25;
-constexpr int64_t kBuiltinSiglongjmp    = 26;
-constexpr int64_t kBuiltinSetjmp        = 27;
-constexpr int64_t kBuiltinLongjmp       = 28;
-constexpr int64_t kBuiltinAtomicLoad    = 29;
-constexpr int64_t kBuiltinAtomicStore   = 30;
-constexpr int64_t kBuiltinAtomicAdd     = 31;
-constexpr int64_t kBuiltinAtomicSub     = 32;
-constexpr int64_t kBuiltinAtomicAnd     = 33;
-constexpr int64_t kBuiltinAtomicNand    = 34;
-constexpr int64_t kBuiltinAtomicOr      = 35;
-constexpr int64_t kBuiltinAtomicXor     = 36;
-constexpr int64_t kBuiltinAtomicMax     = 37;
-constexpr int64_t kBuiltinAtomicMin     = 38;
-constexpr int64_t kBuiltinAtomicUMax    = 39;
-constexpr int64_t kBuiltinAtomicUMin    = 40;
-constexpr int64_t kBuiltinAtomicXchg    = 41;
-constexpr int64_t kBuiltinAtomicCmpXchg = 42;
+// Synchronized with directive/intrinsics.go BuiltinOp.
+constexpr int64_t kBuiltinAsm               = 1;
+constexpr int64_t kBuiltinSyscall           = 2;
+constexpr int64_t kBuiltinFuncAddr          = 3;
+constexpr int64_t kBuiltinFuncPCABI0        = 4;
+constexpr int64_t kBuiltinInternalKeepAlive = 5;
 constexpr uint32_t kNoValue = ~uint32_t(0);
 
 struct WireReader {
@@ -833,8 +796,6 @@ void emit_cmp_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv);
 void emit_convert_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty);
 bool emit_intrinsic_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty, char** err_out);
 bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty, char** err_out);
-void emit_ensure_py_init(FuncEmitCtx& fctx);
-llvm::Value* emit_py_lazy_lookup(FuncEmitCtx& fctx, const std::string& sym, bool returnVarGV);
 void emit_trap_if(FuncEmitCtx& fctx, llvm::Value* cond, const char* trapSym,
                   llvm::ArrayRef<llvm::Value*> args, const char* bbPrefix);
 bool is_direct_iface_type(const UnitLowering& ul, uint32_t tid, int depth = 0);
@@ -865,6 +826,7 @@ bool slice_elem_needs_typed_gc(const UnitLowering& ul, uint32_t elemTid);
 llvm::Value* emit_gc_alloc_for_type(FuncEmitCtx& fctx, uint32_t tid, int64_t allocSize, int64_t ptrData, uint64_t bitmap);
 
 void run_cold_branch_hinting(llvm::Module& mod);
+void run_post_inline_const_str_concat(llvm::Module& mod);
 void run_lower_nosuspend_guards(llvm::Module& mod, bool inlineRemaining = true);
 void run_post_inline_heap_to_stack(llvm::Module& mod);
 void run_inline_tlab_alloc(llvm::Module& mod, bool aggressive = false);

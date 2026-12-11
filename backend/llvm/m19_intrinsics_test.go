@@ -59,26 +59,18 @@ func sqrt64(x float64) float64
 //go:linkname fma64 llvm.fma
 func fma64(a, b, c float64) float64
 
-//go:linkname cstr llgo.cstr
-func cstr(s string) *byte
-
-//go:linkname allocaBytes llgo.alloca
-func allocaBytes(n uintptr) unsafe.Pointer
-
-//go:linkname allocaCStr llgo.allocaCStr
-func allocaCStr(s string) *byte
-
-//go:linkname funcAddr llgo.funcAddr
+//go:linkname funcAddr llgointernal.funcAddr
 func funcAddr(fn func()) uintptr
-
-//go:linkname keepAlive llgo.keepAlive
-func keepAlive(p unsafe.Pointer)
-
-//go:linkname noescape llgo.noescape
-func noescape(p unsafe.Pointer) unsafe.Pointer
 
 //go:linkname cStrlen C.strlen
 func cStrlen(p *byte) uintptr
+
+func cstr(s string) *byte { return unsafe.StringData(s + "\x00") }
+
+func noescape(p unsafe.Pointer) unsafe.Pointer {
+	x := uintptr(p)
+	return unsafe.Pointer(x ^ 0)
+}
 ` + archIntrinsicDecl + `
 func dummyTarget() {}
 
@@ -107,23 +99,23 @@ func main() {
 		panic("fma64 failed")
 	}
 
-	// Minimal llgo.* builtins
+	// Converged pure-Go CStr + standard unsafe + llgointernal.funcAddr
 	if cStrlen(cstr("hello")) != 5 {
-		panic("llgo.cstr failed")
+		panic("CStr failed")
 	}
-	buf := allocaBytes(16)
-	*(*uint64)(noescape(buf)) = 0xCAFEBABE
-	keepAlive(buf)
-	if *(*uint64)(buf) != 0xCAFEBABE {
-		panic("llgo.alloca/noescape/keepAlive failed")
+	var buf [16]byte
+	p := unsafe.Pointer(&buf[0])
+	*(*uint64)(noescape(p)) = 0xCAFEBABE
+	if *(*uint64)(p) != 0xCAFEBABE {
+		panic("noescape failed")
 	}
 	dyn := "world" + "!"
-	cs := allocaCStr(dyn)
+	cs := cstr(dyn)
 	if cStrlen(cs) != 6 {
-		panic("llgo.allocaCStr failed")
+		panic("dynamic CStr failed")
 	}
 	if funcAddr(dummyTarget) == 0 {
-		panic("llgo.funcAddr failed")
+		panic("llgointernal.funcAddr failed")
 	}
 ` + archIntrinsicCall + `
 	println("intrinsics=PASS")

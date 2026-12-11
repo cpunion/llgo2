@@ -2,108 +2,47 @@ package directive
 
 import "strings"
 
-// BuiltinOp identifies a minimal, compiler-recognized llgo.<name> instruction
-// (ADR-05: 12 essential primitives only; hardware/math/arch operations use
-// dynamic llvm.<any> intrinsics and Go stdlib atomics use MIR OpAtomic*).
+// BuiltinOp identifies a minimal, compiler-recognized builtin instruction:
+//   - user-facing llgo.*: asm, syscall
+//   - compiler/runtime internal llgointernal.*: funcAddr, funcPCABI0
+//   - compiler-emitted internal MIR op: BuiltinInternalKeepAlive (not user-linkable)
+//
+// All hardware/math/arch operations use dynamic llvm.<any> intrinsics; C/Go
+// string/pointer/atomic/layout operations use Go 1.20-1.28 stdlib primitives.
 //
 // Numeric values MUST stay synchronized with backend/llvm/cshim_internal.h.
 type BuiltinOp uint16
 
 const (
-	BuiltinNone        BuiltinOp = 0
-	BuiltinCStr        BuiltinOp = 1
-	BuiltinAlloca      BuiltinOp = 2
-	BuiltinAllocaCStr  BuiltinOp = 3
-	BuiltinAllocaCStrs BuiltinOp = 4
-	BuiltinFuncAddr    BuiltinOp = 5
-	BuiltinFuncPCABI0  BuiltinOp = 6
-	BuiltinAsm         BuiltinOp = 7
-	BuiltinSyscall     BuiltinOp = 8
-	BuiltinKeepAlive   BuiltinOp = 9
-	BuiltinNoEscape    BuiltinOp = 10
-	BuiltinUnreachable BuiltinOp = 11
-	BuiltinSkip        BuiltinOp = 12
-	BuiltinPyStr       BuiltinOp = 13
-	BuiltinPyList      BuiltinOp = 14
-	BuiltinPyTuple     BuiltinOp = 15
-	BuiltinAdvance     BuiltinOp = 16
-	BuiltinIndex       BuiltinOp = 17
-	BuiltinAllocCStr   BuiltinOp = 18
-	BuiltinString      BuiltinOp = 19
-	BuiltinStringData  BuiltinOp = 20
-	BuiltinAllocaNew     BuiltinOp = 21
-	BuiltinStackSave     BuiltinOp = 22
-	BuiltinDeferData     BuiltinOp = 23
-	BuiltinSigjmpbuf     BuiltinOp = 24
-	BuiltinSigsetjmp     BuiltinOp = 25
-	BuiltinSiglongjmp    BuiltinOp = 26
-	BuiltinSetjmp        BuiltinOp = 27
-	BuiltinLongjmp       BuiltinOp = 28
-	BuiltinAtomicLoad    BuiltinOp = 29
-	BuiltinAtomicStore   BuiltinOp = 30
-	BuiltinAtomicAdd     BuiltinOp = 31
-	BuiltinAtomicSub     BuiltinOp = 32
-	BuiltinAtomicAnd     BuiltinOp = 33
-	BuiltinAtomicNand    BuiltinOp = 34
-	BuiltinAtomicOr      BuiltinOp = 35
-	BuiltinAtomicXor     BuiltinOp = 36
-	BuiltinAtomicMax     BuiltinOp = 37
-	BuiltinAtomicMin     BuiltinOp = 38
-	BuiltinAtomicUMax    BuiltinOp = 39
-	BuiltinAtomicUMin    BuiltinOp = 40
-	BuiltinAtomicXchg    BuiltinOp = 41
-	BuiltinAtomicCmpXchg BuiltinOp = 42
+	BuiltinNone              BuiltinOp = 0
+	BuiltinAsm               BuiltinOp = 1
+	BuiltinSyscall           BuiltinOp = 2
+	BuiltinFuncAddr          BuiltinOp = 3
+	BuiltinFuncPCABI0        BuiltinOp = 4
+	BuiltinInternalKeepAlive BuiltinOp = 5 // Internal MIR op for //go:uintptrescapes (not user-linkable)
 )
 
 var llgoBuiltins = map[string]BuiltinOp{
-	"cstr":        BuiltinCStr,
-	"alloca":      BuiltinAlloca,
-	"allocaCStr":  BuiltinAllocaCStr,
-	"allocaCStrs": BuiltinAllocaCStrs,
-	"funcAddr":    BuiltinFuncAddr,
-	"funcPCABI0":  BuiltinFuncPCABI0,
-	"asm":         BuiltinAsm,
-	"syscall":     BuiltinSyscall,
-	"keepAlive":   BuiltinKeepAlive,
-	"noescape":    BuiltinNoEscape,
-	"unreachable": BuiltinUnreachable,
-	"skip":        BuiltinSkip,
-	"pystr":       BuiltinPyStr,
-	"pyList":      BuiltinPyList,
-	"pyTuple":     BuiltinPyTuple,
-	"advance":     BuiltinAdvance,
-	"index":       BuiltinIndex,
-	"allocCStr":     BuiltinAllocCStr,
-	"string":        BuiltinString,
-	"stringData":    BuiltinStringData,
-	"allocaNew":     BuiltinAllocaNew,
-	"stackSave":     BuiltinStackSave,
-	"deferData":     BuiltinDeferData,
-	"sigjmpbuf":     BuiltinSigjmpbuf,
-	"sigsetjmp":     BuiltinSigsetjmp,
-	"siglongjmp":    BuiltinSiglongjmp,
-	"setjmp":        BuiltinSetjmp,
-	"longjmp":       BuiltinLongjmp,
-	"atomicLoad":    BuiltinAtomicLoad,
-	"atomicStore":   BuiltinAtomicStore,
-	"atomicAdd":     BuiltinAtomicAdd,
-	"atomicSub":     BuiltinAtomicSub,
-	"atomicAnd":     BuiltinAtomicAnd,
-	"atomicNand":    BuiltinAtomicNand,
-	"atomicOr":      BuiltinAtomicOr,
-	"atomicXor":     BuiltinAtomicXor,
-	"atomicMax":     BuiltinAtomicMax,
-	"atomicMin":     BuiltinAtomicMin,
-	"atomicUMax":    BuiltinAtomicUMax,
-	"atomicUMin":    BuiltinAtomicUMin,
-	"atomicXchg":    BuiltinAtomicXchg,
-	"atomicCmpXchg": BuiltinAtomicCmpXchg,
+	"asm":     BuiltinAsm,
+	"syscall": BuiltinSyscall,
 }
 
-// LookupLLGoBuiltin looks up an llgo.<name> compiler instruction by the suffix
-// after "llgo.".
+var llgoInternalBuiltins = map[string]BuiltinOp{
+	"funcAddr":   BuiltinFuncAddr,
+	"funcPCABI0": BuiltinFuncPCABI0,
+}
+
+// LookupLLGoBuiltin looks up a user-facing llgo.<name> compiler instruction
+// (only llgo.asm and llgo.syscall).
 func LookupLLGoBuiltin(name string) (BuiltinOp, bool) {
 	op, ok := llgoBuiltins[name]
+	return op, ok
+}
+
+// LookupLLGoInternalBuiltin looks up a compiler/runtime internal
+// llgointernal.<name> instruction (funcAddr, funcPCABI0).
+func LookupLLGoInternalBuiltin(name string) (BuiltinOp, bool) {
+	op, ok := llgoInternalBuiltins[name]
 	return op, ok
 }
 

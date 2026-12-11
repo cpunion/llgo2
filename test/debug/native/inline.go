@@ -2,8 +2,6 @@ package main
 
 import _ "unsafe"
 
-const LLGoFiles = "_wrap/opaque.c"
-
 // A volatile host side effect keeps the leaf's call alive even under full
 // LTO. A write-only Go global can legally disappear with its entire call.
 //

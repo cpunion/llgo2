@@ -83,6 +83,9 @@ import "unsafe"
 //llgo:cdecl
 type NativeCb func(int32) int32
 
+//llgo:type C
+type NativeCbAlias func(int32) int32
+
 type GoCb func(int32) int32
 
 type TrailingZero struct {
@@ -90,17 +93,11 @@ type TrailingZero struct {
 	_ [0]byte
 }
 
-//llgo:cdecl
-type LegacyCRecord struct {
-	P *byte
-	N int32
-}
-
 const (
-	SizeNativeCb = unsafe.Sizeof(NativeCb(nil))
-	SizeGoCb     = unsafe.Sizeof(GoCb(nil))
-	SizeTrailing = unsafe.Sizeof(TrailingZero{})
-	SizeLegacyC  = unsafe.Sizeof(LegacyCRecord{})
+	SizeNativeCb      = unsafe.Sizeof(NativeCb(nil))
+	SizeNativeCbAlias = unsafe.Sizeof(NativeCbAlias(nil))
+	SizeGoCb          = unsafe.Sizeof(GoCb(nil))
+	SizeTrailing      = unsafe.Sizeof(TrailingZero{})
 )
 `
 	// 1. Native darwin/arm64 (64-bit).
@@ -110,9 +107,9 @@ const (
 		t.Fatalf("darwin/arm64 check failed: %v", err)
 	}
 	assertConstInt(t, cp, "SizeNativeCb", 8)
+	assertConstInt(t, cp, "SizeNativeCbAlias", 8)
 	assertConstInt(t, cp, "SizeGoCb", 8)
 	assertConstInt(t, cp, "SizeTrailing", 16) // 8 + 1 protective byte rounded to align 8
-	assertConstInt(t, cp, "SizeLegacyC", 16)  // 8B ptr + 4B int32 padded to 16
 
 	// 2. WebAssembly J32 (4B physical pointer, 8B Go word).
 	wasmSpec, _ := target.Resolve("js", "wasm", "")
@@ -121,9 +118,20 @@ const (
 		t.Fatalf("js/wasm check failed: %v", err)
 	}
 	assertConstInt(t, cpWasm, "SizeNativeCb", 4)
+	assertConstInt(t, cpWasm, "SizeNativeCbAlias", 4)
 	assertConstInt(t, cpWasm, "SizeGoCb", 8)
 	assertConstInt(t, cpWasm, "SizeTrailing", 16)
-	assertConstInt(t, cpWasm, "SizeLegacyC", 8) // 4B narrowed C ptr + 4B int32
+
+	// 3. //llgo:type C and //llgo:cdecl on non-function (struct) types must be rejected.
+	badStructSrc := `package p
+//llgo:type C
+type BadStruct struct {
+	X int32
+}
+`
+	if _, err := ParseAndCheck(Config{PkgPath: "p", GoVersion: "go1.24", Target: arm64Spec}, []SourceFile{{Name: "bad.go", Src: badStructSrc}}); err == nil || !strings.Contains(err.Error(), "function types") {
+		t.Fatalf("expected function-type-only error for //llgo:type C on struct, got: %v", err)
+	}
 }
 
 func TestLLGoSemanticDeltaValidation(t *testing.T) {
@@ -155,12 +163,9 @@ var Counter int32 = 1
 		t.Fatalf("expected initializer rejection on extern C var, got: %v", err)
 	}
 
-	// Valid C allowlist + //llgo:nonblocking + llgo.cstr + llvm.sqrt + LLGoFiles.
+	// Valid C allowlist + //llgo:nonblocking + llgo.asm + llgointernal.funcAddr + llvm.sqrt + Go vs C linkname vars.
 	validSrc := `package p
-import _ "unsafe"
-
-const LLGoPackage = "link: -lm"
-const LLGoFiles = "_wrap/helper.c"
+import "unsafe"
 
 //go:linkname Sqrt C.sqrt
 func Sqrt(x float64) float64
@@ -172,18 +177,24 @@ func FastOp(x int32) int32
 //go:linkname SlowStep C.sqlite3_step
 func SlowStep(stmt uintptr) int32
 
-//go:linkname CStr llgo.cstr
-func CStr(s string) *byte
+//go:linkname Asm llgo.asm
+func Asm(s string)
+
+//go:linkname FuncAddr llgointernal.funcAddr
+func FuncAddr(fn any) unsafe.Pointer
 
 //go:linkname LLVMSqrt llvm.sqrt
 func LLVMSqrt(x float64) float64
+
+//go:linkname SharedGoVar other.shared_go_var
+var SharedGoVar int64
+
+//go:linkname ExternCVar C.my_c_var
+var ExternCVar int64
 `
 	cp, err := ParseAndCheck(Config{PkgPath: "p", GoVersion: "go1.24", Target: darwinSpec}, []SourceFile{{Name: "ok.go", Src: validSrc}})
 	if err != nil {
 		t.Fatalf("expected valid LLGo declarations to pass, got: %v", err)
-	}
-	if cp.Meta.Pkg.Kind != directive.PkgLinkExtern || cp.Meta.Pkg.Files == nil || len(cp.Meta.Pkg.Files.Files) != 1 {
-		t.Fatalf("unexpected pkg meta: %+v", cp.Meta.Pkg)
 	}
 	for fn, fm := range cp.Meta.FuncByObj {
 		switch fn.Name() {
@@ -195,14 +206,41 @@ func LLVMSqrt(x float64) float64
 			if fm.NonBlocking {
 				t.Fatalf("SlowStep must default to safe wrapped (NonBlocking=false)")
 			}
-		case "CStr":
-			if fm.BuiltinOp != directive.BuiltinCStr {
-				t.Fatalf("CStr expected BuiltinCStr, got %v", fm.BuiltinOp)
+		case "Asm":
+			if fm.BuiltinOp != directive.BuiltinAsm {
+				t.Fatalf("Asm expected BuiltinAsm, got %v", fm.BuiltinOp)
+			}
+		case "FuncAddr":
+			if fm.BuiltinOp != directive.BuiltinFuncAddr {
+				t.Fatalf("FuncAddr expected BuiltinFuncAddr, got %v", fm.BuiltinOp)
 			}
 		case "LLVMSqrt":
 			if fm.LLVMIntrinsic == nil || fm.LLVMIntrinsic.BaseName != "llvm.sqrt" {
 				t.Fatalf("LLVMSqrt expected llvm.sqrt intrinsic, got %+v", fm.LLVMIntrinsic)
 			}
+		}
+	}
+	for v, vm := range cp.Meta.VarByObj {
+		switch v.Name() {
+		case "SharedGoVar":
+			if vm.Extern || !vm.CoalesceLink {
+				t.Fatalf("SharedGoVar expected Extern=false CoalesceLink=true, got %+v", vm)
+			}
+		case "ExternCVar":
+			if !vm.Extern || vm.CoalesceLink {
+				t.Fatalf("ExternCVar expected Extern=true CoalesceLink=false, got %+v", vm)
+			}
+		}
+	}
+
+	// Removed llgo.cstr / llgo.funcAddr / llgo.alloca must be rejected.
+	for _, bad := range []string{
+		`package p; import _ "unsafe"; //go:linkname f llgo.cstr` + "\n" + `func f(s string) *byte`,
+		`package p; import "unsafe"; //go:linkname f llgo.funcAddr` + "\n" + `func f(fn any) unsafe.Pointer`,
+		`package p; import "unsafe"; //go:linkname f llgo.alloca` + "\n" + `func f(n uintptr) unsafe.Pointer`,
+	} {
+		if _, err := ParseAndCheck(Config{PkgPath: "p", GoVersion: "go1.24", Target: darwinSpec}, []SourceFile{{Name: "rm.go", Src: bad}}); err == nil {
+			t.Fatalf("expected error for removed builtin: %s", bad)
 		}
 	}
 }

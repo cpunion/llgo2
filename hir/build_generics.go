@@ -546,22 +546,13 @@ func (b *builder) instantiateGenericFunc(origFn *types2.Func, fd *syntax.FuncDec
 			if fm.Link != nil {
 				genLinkNS = fm.Link.Namespace
 				ts := fm.Link.Symbol
-				if genLinkNS == directive.LinkPy && ts != "" && !strings.HasPrefix(ts, "__llgo_py.") {
-					if metaCP.Meta.Pkg.Kind == directive.PkgPyModule && metaCP.Meta.Pkg.KindArg != "" && !strings.Contains(ts, ".") {
-						ts = "__llgo_py." + metaCP.Meta.Pkg.KindArg + "." + ts
-					} else {
-						ts = "__llgo_py." + ts
-					}
-				}
 				genLinkSym = b.pkg.Intern(ts)
 				if ts != "" {
 					genSym = ts
 				}
 			}
 			genBuiltinOp = fm.BuiltinOp
-			if concSig != nil && concSig.Variadic() &&
-				(genLinkNS == directive.LinkC || genLinkNS == directive.LinkPy ||
-					genBuiltinOp == directive.BuiltinPyList || genBuiltinOp == directive.BuiltinPyTuple || genBuiltinOp == directive.BuiltinString) {
+			if concSig != nil && concSig.Variadic() && genLinkNS == directive.LinkC {
 				genFlags |= FlagVariadicC
 			}
 		}

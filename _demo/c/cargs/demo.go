@@ -1,12 +1,15 @@
 package main
 
+/*
+#cgo pkg-config: cargs
+*/
+import "C"
+
 import (
 	_ "unsafe"
 
 	"github.com/goplus/lib/c"
 )
-
-const LLGoPackage string = "link: $(pkg-config --libs cargs);"
 
 type Option struct {
 	Identifier    c.Char

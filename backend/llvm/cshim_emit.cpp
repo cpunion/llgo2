@@ -44,74 +44,6 @@ bool str_ends_with(const std::string& s, const char* suf) {
     return s.size() >= sl && s.compare(s.size() - sl, sl, suf) == 0;
 }
 
-llvm::Value* emit_py_lazy_lookup(FuncEmitCtx& fctx, const std::string& sym, bool returnVarGV) {
-    auto* sess = fctx.sess;
-    auto& mod = fctx.mod;
-    auto* llfn = fctx.llfn;
-    auto& builder = fctx.builder;
-    auto* ptrTy = fctx.ptrTy;
-
-    std::string rest = sym.substr(10); // strip "__llgo_py."
-    size_t dot = rest.rfind('.');
-    std::string modName = (dot != std::string::npos) ? rest.substr(0, dot) : "builtins";
-    std::string attrName = (dot != std::string::npos) ? rest.substr(dot + 1) : rest;
-    auto getOrCreatePyGV = [&](const std::string& gname) -> llvm::GlobalVariable* {
-        if (auto* existing = mod.getGlobalVariable(gname, true)) return existing;
-        return new llvm::GlobalVariable(
-            mod, ptrTy, false, llvm::GlobalValue::LinkOnceODRLinkage,
-            llvm::ConstantPointerNull::get(ptrTy), gname);
-    };
-    llvm::GlobalVariable* modGV = getOrCreatePyGV("__llgo_py_mod." + modName);
-    llvm::GlobalVariable* symGV = getOrCreatePyGV(
-        (returnVarGV ? "__llgo_py_var." : "__llgo_py_fn.") + modName + "." + attrName);
-    llvm::MDBuilder mdb(sess->ctx);
-    llvm::MDNode* coldW = mdb.createBranchWeights(1, 2000);
-    llvm::BasicBlock* preBB = builder.GetInsertBlock();
-    llvm::Value* cachedSym = builder.CreateLoad(ptrTy, symGV, "py.sym.cached");
-    llvm::Value* symNull = builder.CreateICmpEQ(cachedSym, llvm::ConstantPointerNull::get(ptrTy));
-    auto* initBB = llvm::BasicBlock::Create(sess->ctx, "py.init", llfn);
-    auto* doneBB = llvm::BasicBlock::Create(sess->ctx, "py.done", llfn);
-    builder.CreateCondBr(symNull, initBB, doneBB, coldW);
-
-    builder.SetInsertPoint(initBB);
-    llvm::Value* cachedMod = builder.CreateLoad(ptrTy, modGV, "py.mod.cached");
-    llvm::Value* modNull = builder.CreateICmpEQ(cachedMod, llvm::ConstantPointerNull::get(ptrTy));
-    auto* impBB = llvm::BasicBlock::Create(sess->ctx, "py.imp", llfn);
-    auto* attrBB = llvm::BasicBlock::Create(sess->ctx, "py.attr", llfn);
-    builder.CreateCondBr(modNull, impBB, attrBB, coldW);
-
-    builder.SetInsertPoint(impBB);
-    emit_ensure_py_init(fctx);
-    llvm::BasicBlock* impEndBB = builder.GetInsertBlock();
-    auto* impFT = llvm::FunctionType::get(ptrTy, {ptrTy}, false);
-    llvm::Value* loadedMod = builder.CreateCall(
-        mod.getOrInsertFunction("PyImport_ImportModule", impFT),
-        {fctx.getOrMakeCStrGV(modName, ".py.mod")});
-    builder.CreateStore(loadedMod, modGV);
-    builder.CreateBr(attrBB);
-
-    builder.SetInsertPoint(attrBB);
-    auto* modPhi = builder.CreatePHI(ptrTy, 2, "py.mod");
-    modPhi->addIncoming(cachedMod, initBB);
-    modPhi->addIncoming(loadedMod, impEndBB);
-    auto* getAttrFT = llvm::FunctionType::get(ptrTy, {ptrTy, ptrTy}, false);
-    llvm::Value* resolved = builder.CreateCall(
-        mod.getOrInsertFunction("PyObject_GetAttrString", getAttrFT),
-        {modPhi, fctx.getOrMakeCStrGV(attrName, ".py.attr")});
-    builder.CreateStore(resolved, symGV);
-    builder.CreateBr(doneBB);
-
-    builder.SetInsertPoint(doneBB);
-    fctx.exitBBs[fctx.bi] = doneBB;
-    if (returnVarGV) {
-        return symGV;
-    }
-    auto* symPhi = builder.CreatePHI(ptrTy, 2, "py.fn");
-    symPhi->addIncoming(cachedSym, preBB);
-    symPhi->addIncoming(resolved, attrBB);
-    return symPhi;
-}
-
 llvm::Value* FuncEmitCtx::tryGetExistingTlsPtr() {
     if (llfn) {
         if (llvm::Argument* tlsArg = findCoroTlsArg(*llfn, /*requireLiveUse=*/false)) {
@@ -429,6 +361,7 @@ int llgo2_compile_unit(llgo2_session* sess,
         std::string sym;
         uint32_t tid = 0;
         bool is_ext = false;
+        bool coalesce_link = false;
         const uint8_t* init_ptr = nullptr;
         uint32_t init_len = 0;
         std::vector<DecodedGlobalReloc> relocs;
@@ -538,7 +471,9 @@ int llgo2_compile_unit(llgo2_session* sess,
         DecodedGlobal dg;
         dg.sym = r.str();
         dg.tid = r.u32();
-        dg.is_ext = r.u8() != 0;
+        uint8_t gflags = r.u8();
+        dg.is_ext = (gflags & 1u) != 0;
+        dg.coalesce_link = (gflags & 2u) != 0;
         dg.init_len = r.u32();
         if (dg.init_len > 0) {
             if (r.pos + dg.init_len <= r.len) {
@@ -568,6 +503,7 @@ int llgo2_compile_unit(llgo2_session* sess,
     for (const DecodedGlobal& dg : decoded_globals) {
         if (dg.is_ext) continue;
         llvm::Constant* init = nullptr;
+        bool hasNonZeroStaticInit = false;
         if (dg.init_ptr && dg.init_len > 0) {
             std::unordered_map<size_t, const DecodedGlobalReloc*> relocMap;
             relocMap.reserve(dg.relocs.size());
@@ -575,8 +511,21 @@ int llgo2_compile_unit(llgo2_session* sess,
                 relocMap[static_cast<size_t>(rel.offset)] = &rel;
             }
             init = buildConstFromBytes(dg.ty, dg.init_ptr, dg.init_len, 0, relocMap);
+            hasNonZeroStaticInit = !init->isNullValue();
         } else {
             init = llvm::Constant::getNullValue(dg.ty);
+        }
+        if (dg.coalesce_link && !hasNonZeroStaticInit) {
+            if (mod.getTargetTriple().isOSBinFormatCOFF()) {
+                uint64_t gsz = mod.getDataLayout().getTypeAllocSize(dg.ty);
+                if (gsz > 0) {
+                    dg.gv->setLinkage(llvm::GlobalValue::CommonLinkage);
+                } else {
+                    dg.gv->setLinkage(llvm::GlobalValue::WeakODRLinkage);
+                }
+            } else {
+                dg.gv->setLinkage(llvm::GlobalValue::WeakAnyLinkage);
+            }
         }
         dg.gv->setInitializer(init);
     }
@@ -720,6 +669,11 @@ int llgo2_compile_unit(llgo2_session* sess,
         }
         auto* fty = llvm::FunctionType::get(ll_ret, ll_params, d.variadic_c);
         auto* fn = llvm::Function::Create(fty, llvm::Function::ExternalLinkage, d.sym, &mod);
+        if (d.is_external && d.link_ns == 1 &&
+            (d.sym == "setjmp" || d.sym == "_setjmp" || d.sym == "sigsetjmp" ||
+             d.sym == "__sigsetjmp" || d.sym == "_setjmpex" || d.sym == "__llgo2_setjmp")) {
+            fn->addFnAttr(llvm::Attribute::ReturnsTwice);
+        }
         if (!d.wasm_import_module.empty() && !d.wasm_import_name.empty()) {
             fn->addFnAttr("wasm-import-module", d.wasm_import_module);
             fn->addFnAttr("wasm-import-name", d.wasm_import_name);
@@ -1986,10 +1940,6 @@ int llgo2_compile_unit(llgo2_session* sess,
                     }
                     case OpGlobalAddr: {
                         if (lty->isVoidTy()) lty = ul.wordIntTy();
-                        if (wv.aux_sym.rfind("__llgo_py.", 0) == 0) {
-                            llvals[vid] = emit_py_lazy_lookup(fctx, wv.aux_sym, /*returnVarGV=*/true);
-                            break;
-                        }
                         if (wv.type > 0 && wv.type < ul.types.size() && ul.types[wv.type].size == 0) {
                             auto itg = ul.globals_by_sym.find(wv.aux_sym);
                             if (itg != ul.globals_by_sym.end() &&

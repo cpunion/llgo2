@@ -72,6 +72,7 @@ func buildCrossPkgInlineIndex(
 	actionIDs map[string]string,
 	reachRep *reach.Report,
 	scopePkgs map[string]bool,
+	optLevel int,
 ) *crossPkgInlineIndex {
 	idx := &crossPkgInlineIndex{
 		noEscapeMask:         make(map[string]uint64),
@@ -152,8 +153,12 @@ func buildCrossPkgInlineIndex(
 			// Skip closures and synthetic wrappers ("$").
 			hirDirectSuspend := (fs.Flags & hir.FlagMaySuspend) != 0
 			noInlineFlags := hir.FlagNoInline | hir.FlagUintptrEscapes
-			isPlainInline := (fs.Flags&noInlineFlags) == 0 && !hirDirectSuspend && fs.InlineCost <= maxCrossPkgInlineCost
-			isCoroBridgeCand := (fs.Flags&noInlineFlags) == 0 && hirDirectSuspend &&
+			maxCost := uint16(maxCrossPkgInlineCost)
+			if optLevel < 2 {
+				maxCost = 24
+			}
+			isPlainInline := (fs.Flags&noInlineFlags) == 0 && !hirDirectSuspend && fs.InlineCost <= maxCost
+			isCoroBridgeCand := optLevel >= 2 && (fs.Flags&noInlineFlags) == 0 && hirDirectSuspend &&
 				fs.InlineCost <= 48 && !strings.Contains(sym, "[")
 			if !isEnvClosure && fs.InlineCost > 0 &&
 				(isPlainInline || isCoroBridgeCand) &&
@@ -189,22 +194,24 @@ func buildCrossPkgInlineIndex(
 		c := idx.inlineables[sym]
 		fmt.Fprintf(h, "%s=%s;", sym, c.actionID)
 	}
-	solveEscCandsNoEscape(escCands, idx.noEscapeMask, idx.retAliasMask, idx.envFieldNoEscapeMask, idx.summaries)
-	solveWholeProgramNoNormalSafepoint(spCands, idx.noNormalSafepoint)
-	if len(idx.noNormalSafepoint) > 0 {
-		spSyms := make([]string, 0, len(idx.noNormalSafepoint))
-		for s := range idx.noNormalSafepoint {
-			spSyms = append(spSyms, s)
+	if optLevel >= 2 {
+		solveEscCandsNoEscape(escCands, idx.noEscapeMask, idx.retAliasMask, idx.envFieldNoEscapeMask, idx.summaries)
+		solveWholeProgramNoNormalSafepoint(spCands, idx.noNormalSafepoint)
+		if len(idx.noNormalSafepoint) > 0 {
+			spSyms := make([]string, 0, len(idx.noNormalSafepoint))
+			for s := range idx.noNormalSafepoint {
+				spSyms = append(spSyms, s)
+			}
+			sort.Strings(spSyms)
+			fmt.Fprintf(h, "|nsp=%d:", len(spSyms))
+			for _, s := range spSyms {
+				fmt.Fprintf(h, "%s,", s)
+			}
 		}
-		sort.Strings(spSyms)
-		fmt.Fprintf(h, "|nsp=%d:", len(spSyms))
-		for _, s := range spSyms {
-			fmt.Fprintf(h, "%s,", s)
+		if reachRep != nil && !reachRep.ReachablePkgs["plugin"] {
+			buildClosedWorldIfaceSummaries(readers, reachRep, idx.summaries, idx.ifaceSummaries)
+			buildClosedWorldUniqueIfaceImpls(readers, actionIDs, reachRep, idx.uniqueIfaceImpls, idx.uniqueIfaceDecls)
 		}
-	}
-	if reachRep != nil && !reachRep.ReachablePkgs["plugin"] {
-		buildClosedWorldIfaceSummaries(readers, reachRep, idx.summaries, idx.ifaceSummaries)
-		buildClosedWorldUniqueIfaceImpls(readers, actionIDs, reachRep, idx.uniqueIfaceImpls, idx.uniqueIfaceDecls)
 	}
 	idx.fingerprint = hex.EncodeToString(h.Sum(nil))[:10]
 	return idx
@@ -2986,7 +2993,7 @@ func importCrossPkgInlines(
 	optLevel int,
 	maySuspendExt *coro.ExternalMaySuspend,
 ) {
-	if idx == nil || len(idx.inlineables) == 0 || optLevel < 2 {
+	if idx == nil || len(idx.inlineables) == 0 || optLevel < 1 {
 		return
 	}
 

@@ -14,7 +14,7 @@ export LLGO2_ROOT="$PWD"
 | [`http-json-server`](./http-json-server/) | Unmodified GOROOT `net/http` + `encoding/json` loopback self-test (~1.4 MB stripped) | `/tmp/llgo2 run -O 2 ./examples/http-json-server` |
 | [`wasm-coro-maps`](./wasm-coro-maps/) | Stackless goroutines + channels + Go maps on Wasm32 (`wasmtime`, zero Asyncify) | See commands below |
 | [`embedded-mcu-coro`](./embedded-mcu-coro/) | Cortex-M4 (`thumbv7em-none-eabi`) & ESP32-C3 (`riscv32-unknown-elf`) stackless coroutines (`-Oz`) | See commands below |
-| [`python-embed`](./python-embed/) | Direct `//go:linkname` + `llgo.cstr` calls into host Python 3 C-API | See commands below |
+| [`python-embed`](./python-embed/) | Direct `//go:linkname` + pure-Go `unsafe.StringData(s + "\x00")` calls into host Python 3 C-API | See commands below |
 
 ## Cross-Target & Embedded / Python Commands
 

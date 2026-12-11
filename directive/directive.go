@@ -1,6 +1,6 @@
 // Package directive implements strict single-pass parsing and semantic
-// validation for all Go and LLGo source directives, linkname namespaces,
-// LLGoPackage/LLGoFiles metadata, and built-in compiler/LLVM intrinsic tables.
+// validation for all Go and converged LLGo source directives, linkname
+// namespaces, and built-in compiler/LLVM intrinsic tables.
 //
 // It has zero dependency on go/ast, syntax, or types2 so that syntax.Parse's
 // PragmaHandler can invoke it inline during the single lexical/parse pass.
@@ -77,12 +77,8 @@ const (
 	KindLLGoLink
 	KindLLGoCdecl
 	KindLLGoStdcall
-	KindLLGoTypeLegacy // //llgo:type C or //llgo:type stdcall (deprecated)
+	KindLLGoType // //llgo:type C or //llgo:type stdcall (valid on function types)
 	KindLLGoNonBlocking
-	KindLLGoExport
-	KindLLGoEnv
-	KindLLGoSkip
-	KindLLGoSkipAll
 
 	// LLGo runtime internal directives.
 	KindLLGoInternalTLS
@@ -93,7 +89,7 @@ const (
 )
 
 // CallConv identifies a native calling convention declared via //llgo:cdecl,
-// //llgo:stdcall, or legacy //llgo:type C / //llgo:type stdcall.
+// //llgo:stdcall, //llgo:type C, or //llgo:type stdcall on a function type.
 type CallConv uint8
 
 const (
@@ -140,8 +136,8 @@ const (
 	LinkGo LinkNamespace = iota
 	LinkC
 	LinkStdcall
-	LinkPy
 	LinkLLGo
+	LinkLLGoInternal
 	LinkLLVM
 	LinkWasmImport
 )
@@ -152,10 +148,10 @@ func (n LinkNamespace) String() string {
 		return "C"
 	case LinkStdcall:
 		return "stdcall"
-	case LinkPy:
-		return "py"
 	case LinkLLGo:
 		return "llgo"
+	case LinkLLGoInternal:
+		return "llgointernal"
 	case LinkLLVM:
 		return "llvm"
 	case LinkWasmImport:
@@ -173,8 +169,8 @@ func ParseLinkTarget(target string) (LinkNamespace, string) {
 		return LinkC, target[len("C."):]
 	case strings.HasPrefix(target, "stdcall."):
 		return LinkStdcall, target[len("stdcall."):]
-	case strings.HasPrefix(target, "py."):
-		return LinkPy, target[len("py."):]
+	case strings.HasPrefix(target, "llgointernal."):
+		return LinkLLGoInternal, target[len("llgointernal."):]
 	case strings.HasPrefix(target, "llgo."):
 		return LinkLLGo, target[len("llgo."):]
 	case strings.HasPrefix(target, "llvm."):
@@ -304,14 +300,10 @@ func ParseLine(raw string, line, col uint32) (RawDirective, bool, error) {
 		d.Kind = KindLLGoStdcall
 	case "llgo:type":
 		switch args {
-		case "C":
-			d.Kind = KindLLGoTypeLegacy
-			d.Warning = "//llgo:type C is deprecated; use //llgo:cdecl"
-		case "stdcall":
-			d.Kind = KindLLGoTypeLegacy
-			d.Warning = "//llgo:type stdcall is deprecated; use //llgo:stdcall"
+		case "C", "stdcall":
+			d.Kind = KindLLGoType
 		default:
-			d.Kind = KindUnknown
+			return d, true, fmt.Errorf("unsupported //llgo:type %q; only C and stdcall are supported on function types", args)
 		}
 	case "llgo:nonblocking":
 		if args != "" {
@@ -319,13 +311,13 @@ func ParseLine(raw string, line, col uint32) (RawDirective, bool, error) {
 		}
 		d.Kind = KindLLGoNonBlocking
 	case "llgo:export":
-		d.Kind = KindLLGoExport
+		return d, true, fmt.Errorf("//llgo:export has been removed; use //go:wasmexport or //export")
 	case "llgo:env":
-		d.Kind = KindLLGoEnv
+		return d, true, fmt.Errorf("//llgo:env has been removed")
 	case "llgo:skip":
-		d.Kind = KindLLGoSkip
+		return d, true, fmt.Errorf("//llgo:skip has been removed")
 	case "llgo:skipall":
-		d.Kind = KindLLGoSkipAll
+		return d, true, fmt.Errorf("//llgo:skipall has been removed")
 	case "llgointernal:tls":
 		if args != "" {
 			return d, true, fmt.Errorf("//llgointernal:tls does not accept arguments")
@@ -391,15 +383,12 @@ type Pragma struct {
 	WasmExport    string
 	Export        string
 	EmbedPatterns []string
-	SkipAll       bool
-	SkipNames     []string
 	NoInline      bool
 	NoSplit       bool
 	NoEscape      bool
 	UintptrEscape bool
 	NoInterface   bool
 	NonBlocking   bool
-	ClosureEnv    bool
 	Warnings      []string
 	Errors        []error
 }
@@ -426,17 +415,11 @@ func (p *Pragma) Apply(d RawDirective, parseErr error) {
 		p.NoInterface = true
 	case KindLLGoNonBlocking:
 		p.NonBlocking = true
-	case KindLLGoEnv:
-		p.ClosureEnv = true
-	case KindLLGoSkipAll:
-		p.SkipAll = true
-	case KindLLGoSkip:
-		p.SkipNames = append(p.SkipNames, strings.Fields(d.Args)...)
 	case KindGoEmbed:
 		p.EmbedPatterns = append(p.EmbedPatterns, parseEmbedPatterns(d.Args)...)
 	case KindExport:
 		p.Export = d.Args
-	case KindGoWasmExport, KindLLGoExport:
+	case KindGoWasmExport:
 		if fields := strings.Fields(d.Args); len(fields) > 0 {
 			p.WasmExport = fields[0]
 		}
@@ -465,7 +448,7 @@ func (p *Pragma) Apply(d RawDirective, parseErr error) {
 		p.setCallConv(CallConvC, "//llgo:cdecl")
 	case KindLLGoStdcall:
 		p.setCallConv(CallConvStdcall, "//llgo:stdcall")
-	case KindLLGoTypeLegacy:
+	case KindLLGoType:
 		if d.Args == "C" {
 			p.setCallConv(CallConvC, "//llgo:type C")
 		} else if d.Args == "stdcall" {
@@ -493,102 +476,6 @@ func (p *Pragma) setLocality(loc Locality) {
 		return
 	}
 	p.Locality = loc
-}
-
-// PackageKind classifies a package's LLGoPackage declaration.
-type PackageKind uint8
-
-const (
-	PkgNormal PackageKind = iota
-	PkgLLGo
-	PkgPyModule
-	PkgNoInit
-	PkgDeclOnly
-	PkgLinkIR
-	PkgLinkExtern
-)
-
-// ParsePackageKind classifies the string value of a package's LLGoPackage constant.
-func ParsePackageKind(v string) (PackageKind, string) {
-	switch v {
-	case "link":
-		return PkgLinkIR, ""
-	case "decl":
-		return PkgDeclOnly, ""
-	case "noinit":
-		return PkgNoInit, ""
-	default:
-		if strings.HasPrefix(v, "link:") {
-			return PkgLinkExtern, strings.TrimSpace(v[5:])
-		}
-		if strings.HasPrefix(v, "py.") {
-			return PkgPyModule, v[3:]
-		}
-		if strings.HasPrefix(v, "decl:") {
-			return PkgDeclOnly, strings.TrimSpace(v[5:])
-		}
-	}
-	return PkgLLGo, ""
-}
-
-// FilesSpec represents a parsed package-level LLGoFiles constant:
-// "[<cflags>:]file1[;file2;...]".
-type FilesSpec struct {
-	CFlags string
-	Files  []string
-}
-
-// ParseLLGoFiles parses an LLGoFiles constant value and validates that any
-// $(...) command substitution uses only whitelisted build tools (pkg-config,
-// llvm-config).
-func ParseLLGoFiles(raw string) (FilesSpec, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return FilesSpec{}, fmt.Errorf("LLGoFiles must not be empty")
-	}
-	var cflags, filePart string
-	if idx := findCFlagsColon(raw); idx >= 0 {
-		cflags = strings.TrimSpace(raw[:idx])
-		filePart = strings.TrimSpace(raw[idx+1:])
-	} else {
-		filePart = raw
-	}
-	if err := ValidateCommandSubst(cflags); err != nil {
-		return FilesSpec{}, err
-	}
-	parts := strings.Split(filePart, ";")
-	files := make([]string, 0, len(parts))
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p != "" {
-			files = append(files, p)
-		}
-	}
-	if len(files) == 0 {
-		return FilesSpec{}, fmt.Errorf("LLGoFiles specifies no native source files")
-	}
-	return FilesSpec{CFlags: cflags, Files: files}, nil
-}
-
-// findCFlagsColon finds the top-level ':' separating cflags from the file list,
-// ignoring colons nested inside $(...).
-func findCFlagsColon(s string) int {
-	depth := 0
-	for i := 0; i < len(s); i++ {
-		if i+1 < len(s) && s[i] == '$' && s[i+1] == '(' {
-			depth++
-			i++
-			continue
-		}
-		if s[i] == ')' && depth > 0 {
-			depth--
-			continue
-		}
-		if s[i] == ':' && depth == 0 {
-			return i
-		}
-	}
-	return -1
 }
 
 // ValidateCommandSubst ensures every $(...) invocation in flags uses only

@@ -348,7 +348,7 @@ func (mb *mirBuilder) ensureUnsafePtrTypeID() hir.TypeID {
 
 func (mb *mirBuilder) emitUintptrEscKeepAlive(line uint32) {
 	for _, kp := range mb.uintptrEscKeep {
-		mb.curMem = mb.fn.Emit(mb.curBlock, OpIntrinsic, 0, int64(directive.BuiltinKeepAlive), "", 0, line, kp, mb.curMem)
+		mb.curMem = mb.fn.Emit(mb.curBlock, OpIntrinsic, 0, int64(directive.BuiltinInternalKeepAlive), "", 0, line, kp, mb.curMem)
 	}
 }
 

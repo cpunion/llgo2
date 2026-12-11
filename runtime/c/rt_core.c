@@ -93,6 +93,7 @@ LLGO2_RT_DEF _Atomic int64_t  g_detached_m_count = 0;
 LLGO2_RT_DEF _Atomic int64_t  g_gc_parked_threads = 0;
 LLGO2_RT_DEF _Atomic uint32_t g_gc_active_atomic = 0;
 LLGO2_RT_DEF int64_t          g_gomaxprocs = 1;
+LLGO2_RT_DEF _Atomic uint32_t g_pin_use_locks = 0;
 
 llgo2_m_state __llgo2_m0_state;
 llgo2_m_state* __llgo2_m_states_extra = NULL;
@@ -1242,9 +1243,22 @@ void __llgo2_exit_c(void) {
 }
 
 int64_t __llgo2_set_gomaxprocs(int64_t n) {
-    int64_t prev = g_gomaxprocs;
+    int64_t prev = __atomic_load_n(&g_gomaxprocs, __ATOMIC_ACQUIRE);
+    if (n <= 0) {
+        // Preserve Go's invariant that GOMAXPROCS(0) >= pid+1 while an M is
+        // pinned (e.g. inside sync.(*Pool).pinSlow) even if another goroutine
+        // concurrently shrinks GOMAXPROCS (e.g. `go test -cpu 1,2`).
+        llgo2_m_state* m = __llgo2_tls_m_state;
+        if (m != NULL && m->pin_depth > 0 && prev <= (int64_t)m->pin_pid) {
+            return (int64_t)m->pin_pid + 1;
+        }
+        return prev;
+    }
     if (n >= 1 && n <= LLGO2_MAX_P) {
-        g_gomaxprocs = n;
+        if (n < prev) {
+            atomic_store_explicit(&g_pin_use_locks, 1u, memory_order_release);
+        }
+        __atomic_store_n(&g_gomaxprocs, n, __ATOMIC_RELEASE);
 #if LLGO2_HAS_GMP
 #ifndef LLGO2_RT_SINGLE_TU
         if (llgo2_gmp_on_set_gomaxprocs)

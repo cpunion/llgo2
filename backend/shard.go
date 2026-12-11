@@ -328,6 +328,7 @@ func ShardUnit(unit *Unit) []*Unit {
 	extGlobals := make([]GlobalDecl, len(unit.Globals))
 	for i, g := range unit.Globals {
 		g.IsExternal = true
+		g.CoalesceLink = false
 		g.InitBytes = nil
 		g.InitRelocs = nil
 		extGlobals[i] = g

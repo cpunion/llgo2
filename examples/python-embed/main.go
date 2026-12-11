@@ -2,8 +2,7 @@ package main
 
 import "unsafe"
 
-//llgo:link cstr llgo.cstr
-func cstr(s string) *byte { return nil }
+func cstr(s string) *byte { return unsafe.StringData(s + "\x00") }
 
 //go:linkname pyInit C.Py_Initialize
 func pyInit()

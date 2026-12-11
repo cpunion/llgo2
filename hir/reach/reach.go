@@ -845,7 +845,7 @@ func AnalyzeWithOptions(entryPkg string, readers map[string]*hir.Reader, asmRefs
 	funcBySym := make(map[string]funcKey)
 	stubOwner := make(map[string]string)
 	localFuncBySym := make(map[string]map[string]hir.FuncID, len(readers))
-	globalOwner := make(map[string]string)
+	globalOwners := make(map[string][]string)
 	initFuncByPkg := make(map[string]hir.FuncID)
 	initBodyByPkg := make(map[string]*hir.FuncBody)
 
@@ -882,7 +882,7 @@ func AnalyzeWithOptions(entryPkg string, readers map[string]*hir.Reader, asmRefs
 			if !g.Extern {
 				sym := r.Pkg.Str(g.Sym)
 				if sym != "" {
-					globalOwner[sym] = pkgPath
+					globalOwners[sym] = append(globalOwners[sym], pkgPath)
 				}
 			}
 		}
@@ -900,7 +900,7 @@ func AnalyzeWithOptions(entryPkg string, readers map[string]*hir.Reader, asmRefs
 	}
 
 	// For multi-package shared stdlib caching, mark self-contained stdlib packages
-	// (no LLGoFiles, no unimplemented bodyless Go funcs/externals) as keep-all so
+	// (no unimplemented bodyless Go funcs/externals) as keep-all so
 	// their object cache keys remain identical across distinct test packages.
 	safeStdKeepAll := make(map[string]bool)
 	if len(opts.KeepAllSafeStd) > 0 {
@@ -909,7 +909,7 @@ func AnalyzeWithOptions(entryPkg string, readers map[string]*hir.Reader, asmRefs
 				continue
 			}
 			r := readers[pkgPath]
-			if r == nil || r.Pkg == nil || r.Pkg.LLGoFiles != nil || r.Pkg.PkgKind != directive.PkgNormal {
+			if r == nil || r.Pkg == nil {
 				continue
 			}
 			safe := true
@@ -957,7 +957,7 @@ func AnalyzeWithOptions(entryPkg string, readers map[string]*hir.Reader, asmRefs
 					continue
 				}
 				if ext.IsGlobal {
-					if _, ok := globalOwner[sym]; !ok {
+					if len(globalOwners[sym]) == 0 {
 						safe = false
 						break
 					}
@@ -1088,8 +1088,10 @@ func AnalyzeWithOptions(entryPkg string, readers map[string]*hir.Reader, asmRefs
 			return
 		}
 		reachableGlobals[sym] = true
-		if owner, ok := globalOwner[sym]; ok {
-			markPkgReachable(owner)
+		if owners := globalOwners[sym]; len(owners) > 0 {
+			for _, owner := range owners {
+				markPkgReachable(owner)
+			}
 		} else if owner := inferPkgOwner(sym, readers); owner != "" {
 			markPkgReachable(owner)
 		}
@@ -1159,17 +1161,24 @@ func AnalyzeWithOptions(entryPkg string, readers map[string]*hir.Reader, asmRefs
 		}
 	}
 
-	// Seed 1: entry package main() and any //go:wasmexport / //export functions.
+	// Seed 1: entry package main() and any //go:wasmexport / //export / C-exported functions
+	// (including in imported library packages so companion C files can call them).
 	markPkgReachable(entryPkg)
 	mainSym := entryPkg + ".main"
 	if er := readers[entryPkg]; er != nil && er.Pkg != nil {
 		if er.Pkg.Path != "" {
 			mainSym = er.Pkg.Path + ".main"
 		}
-		for i := range er.Pkg.Funcs {
-			fs := &er.Pkg.Funcs[i]
+	}
+	for pkgPath, r := range readers {
+		if r == nil || r.Pkg == nil {
+			continue
+		}
+		for i := range r.Pkg.Funcs {
+			fs := &r.Pkg.Funcs[i]
 			if (fs.Flags & (hir.FlagWasmExport | hir.FlagExport)) != 0 {
-				enqueueFunc(funcKey{pkg: entryPkg, fid: fs.ID})
+				markPkgReachable(pkgPath)
+				enqueueFunc(funcKey{pkg: pkgPath, fid: fs.ID})
 			}
 		}
 	}

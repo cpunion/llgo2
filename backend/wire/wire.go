@@ -297,11 +297,14 @@ func Encode(unit *backend.Unit) []byte {
 	for _, g := range unit.Globals {
 		writeStr(&w, g.Sym)
 		writeU32(&w, uint32(g.Type))
+		var gFlags byte
 		if g.IsExternal {
-			w.WriteByte(1)
-		} else {
-			w.WriteByte(0)
+			gFlags |= 1 << 0
 		}
+		if g.CoalesceLink {
+			gFlags |= 1 << 1
+		}
+		w.WriteByte(gFlags)
 		writeU32(&w, uint32(len(g.InitBytes)))
 		if len(g.InitBytes) > 0 {
 			w.Write(g.InitBytes)

@@ -406,7 +406,7 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		res := mb.fn.Emit(mb.curBlock, OpCallClosure, e.Type, sigTid, "", 0, e.Line, args...)
 		mb.curMem = res
 		for _, kp := range keepAlivePtrs {
-			mb.curMem = mb.fn.Emit(mb.curBlock, OpIntrinsic, 0, int64(directive.BuiltinKeepAlive), "", 0, e.Line, kp, mb.curMem)
+			mb.curMem = mb.fn.Emit(mb.curBlock, OpIntrinsic, 0, int64(directive.BuiltinInternalKeepAlive), "", 0, e.Line, kp, mb.curMem)
 		}
 		return res
 	case hir.ExprMakeIface:
@@ -600,6 +600,10 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		// String concatenation, equality, and lexicographical comparison.
 		if mb.typeKind(e.Args[0].Type) == hir.TypeString {
 			if e.Op == hir.BinAdd {
+				if int(lhs) < len(mb.fn.Values) && int(rhs) < len(mb.fn.Values) &&
+					mb.fn.Values[lhs].Op == OpConstString && mb.fn.Values[rhs].Op == OpConstString {
+					return mb.fn.Emit(mb.curBlock, OpConstString, e.Type, 0, mb.fn.Values[lhs].AuxSym+mb.fn.Values[rhs].AuxSym, 0, e.Line)
+				}
 				res := mb.fn.Emit(mb.curBlock, OpStringConcat, e.Type, 0, "", 0, e.Line, lhs, rhs, mb.curMem)
 				mb.curMem = res
 				return res
@@ -708,7 +712,12 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 						builtinOp = ex.BuiltinOp
 						break
 					}
-					if ex.LinkNamespace != 0 {
+					if ex.LinkNamespace != 0 && (ex.Flags&(hir.FlagHasBody|hir.FlagExport)) == 0 {
+						if ex.LinkNamespace == directive.LinkLLVM {
+							callKind = hir.ExprBuiltin
+							builtinOp = directive.BuiltinNone
+							break
+						}
 						callKind = hir.ExprForeignCall
 						if (ex.Flags&hir.FlagNonBlocking) != 0 || (mb.spec != nil && mb.spec.DefaultCWrap == target.CWrapUnwrapped) {
 							flags |= FlagNonBlocking
@@ -765,7 +774,7 @@ func (mb *mirBuilder) lowerExpr(e *hir.Expr) ValueID {
 		res := mb.fn.Emit(mb.curBlock, op, e.Type, auxInt, sym, flags, e.Line, args...)
 		mb.curMem = res
 		for _, kp := range keepAlivePtrs {
-			mb.curMem = mb.fn.Emit(mb.curBlock, OpIntrinsic, 0, int64(directive.BuiltinKeepAlive), "", 0, e.Line, kp, mb.curMem)
+			mb.curMem = mb.fn.Emit(mb.curBlock, OpIntrinsic, 0, int64(directive.BuiltinInternalKeepAlive), "", 0, e.Line, kp, mb.curMem)
 		}
 		return res
 	case hir.ExprIndex:

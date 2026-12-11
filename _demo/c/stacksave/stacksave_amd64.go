@@ -7,7 +7,7 @@ import (
 	_ "unsafe"
 )
 
-//go:linkname getsp llgo.stackSave
+//go:linkname getsp llvm.stacksave
 func getsp() unsafe.Pointer
 
 //go:linkname asmFull llgo.asm

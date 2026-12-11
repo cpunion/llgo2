@@ -20,11 +20,9 @@ import (
 	"github.com/xgo-dev/llgo2/backend"
 	"github.com/xgo-dev/llgo2/backend/obj"
 	"github.com/xgo-dev/llgo2/backend/plan9asm"
-	"github.com/xgo-dev/llgo2/directive"
 	"github.com/xgo-dev/llgo2/driver/builddag"
 	"github.com/xgo-dev/llgo2/driver/exportcache"
 	"github.com/xgo-dev/llgo2/driver/firmware"
-	"github.com/xgo-dev/llgo2/driver/native"
 	"github.com/xgo-dev/llgo2/driver/wasmpack"
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/hir"
@@ -54,7 +52,7 @@ type CompileRequest struct {
 }
 
 // BuildModuleRequest describes a full multi-package module build with optional
-// GOROOT standard library reuse, source overlays, LLGoFiles native compilation,
+// GOROOT standard library reuse, source overlays, sibling native compilation,
 // and persistent ActionID incremental caching.
 type BuildModuleRequest struct {
 	ModuleDir       string
@@ -222,7 +220,7 @@ func BuildExecutable(req CompileRequest) (*backend.Result, error) {
 }
 
 // BuildModule discovers, incrementally compiles (using Unified HIR + ActionID
-// disk caching), compiles any LLGoFiles native companion sources, and links a
+// disk caching), compiles any sibling native companion sources, and links a
 // multi-package Go module into a native executable.
 func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	if req.Backend == nil {
@@ -1095,7 +1093,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	})
 
 	var inlineIdx *crossPkgInlineIndex
-	if req.Opts.OptLevel >= backend.OptO2 && !req.Opts.DebugInfo && len(missPaths) > 0 {
+	if req.Opts.OptLevel >= backend.OptO1 && !req.Opts.DebugInfo && len(missPaths) > 0 {
 		// Scope inline index to packages directly referenced by cache-miss packages
 		// (full reachable set on cold build, tiny subset on warm single-file edit).
 		var scopePkgs map[string]bool
@@ -1135,7 +1133,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			}
 			iwg.Wait()
 		}
-		inlineIdx = buildCrossPkgInlineIndex(hirReaders, actionIDs, reachRep, scopePkgs)
+		inlineIdx = buildCrossPkgInlineIndex(hirReaders, actionIDs, reachRep, scopePkgs, int(req.Opts.OptLevel))
 	}
 	if !isFreestandingTarget && len(missPaths) > 0 && maySuspendIdx == nil {
 		ensureAllHIR()
@@ -1173,22 +1171,14 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		var isMainPkg bool
 		var pkgPath string
 		var wantInit bool
-		var hasLLGoFiles bool
-		var pkgKind directive.PackageKind
-		var pkgArg string
 		var reader *hir.Reader
 		if cachedPlan != nil {
 			m := cachedPlan.pkgs[impPath]
 			isMainPkg = m.pkgName == "main"
 			pkgPath = m.pkgPath
 			wantInit = (m.hasInit && m.reachableInit) || len(pkgStrOverrides[impPath]) > 0
-			hasLLGoFiles = m.hasLLGoFiles
-			pkgKind = m.pkgKind
-			pkgArg = m.pkgArg
-			if impPath == entryPath || hasLLGoFiles {
-				reader, _ = ensureHIR(impPath)
-			}
 			if impPath == entryPath {
+				reader, _ = ensureHIR(impPath)
 				keepFuncs = cachedPlan.entryKeepFuncs
 				if keepFuncs == nil {
 					keepFuncs = map[hir.FuncID]bool{}
@@ -1215,9 +1205,6 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			isMainPkg = reader.Pkg.Name == "main"
 			pkgPath = reader.Pkg.Path
 			wantInit = (reader.Pkg.HasInit && (reachRep == nil || reachRep.ReachableInits[impPath])) || len(pkgStrOverrides[impPath]) > 0
-			hasLLGoFiles = reader.Pkg.LLGoFiles != nil
-			pkgKind = reader.Pkg.PkgKind
-			pkgArg = reader.Pkg.PkgArg
 		}
 		objKey := objKeysByPath[impPath]
 		var out pkgBuildOut
@@ -1314,25 +1301,8 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 				out.mainSym = pkgPath + ".main"
 				out.hasEmbeddedEntry = true
 			}
-			if hasLLGoFiles && reader != nil && reader.Pkg.LLGoFiles != nil {
-				nfObjs, hasCXX, err := compileLLGoFiles(pf.Dir, reader.Pkg.LLGoFiles, req.Target.GOOS, targetFP, req.CacheDir, tmpDir, useLTO)
-				if err != nil {
-					return err
-				}
-				out.objs = append(out.objs, nfObjs...)
-				if hasCXX && req.Target.GOOS == "windows" {
-					out.extraLinkFlags = append(out.extraLinkFlags, "-lc++")
-				}
-			}
 			out.objs = append(out.objs, cgoObjsByPath[pf.ImportPath]...)
 			out.extraLinkFlags = append(out.extraLinkFlags, cgoFlagsByPath[pf.ImportPath]...)
-			if pkgKind == directive.PkgLinkExtern && pkgArg != "" {
-				lf, err := native.ExpandFlags(pkgArg)
-				if err != nil {
-					return fmt.Errorf("expand link flags for %s: %w", impPath, err)
-				}
-				out.extraLinkFlags = append(out.extraLinkFlags, native.NormalizeLinkFlags(lf)...)
-			}
 			if req.Target.GOOS == "darwin" {
 				if len(pf.DarwinFrameworks) > 0 {
 					out.extraLinkFlags = append(out.extraLinkFlags, pf.DarwinFrameworks...)
@@ -1519,25 +1489,8 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			}
 			out.mainIsCoro = mainEntryIsCoro
 		}
-		if reader.Pkg.LLGoFiles != nil {
-			nfObjs, hasCXX, err := compileLLGoFiles(pf.Dir, reader.Pkg.LLGoFiles, req.Target.GOOS, targetFP, req.CacheDir, tmpDir, useLTO)
-			if err != nil {
-				return err
-			}
-			out.objs = append(out.objs, nfObjs...)
-			if hasCXX && req.Target.GOOS == "windows" {
-				out.extraLinkFlags = append(out.extraLinkFlags, "-lc++")
-			}
-		}
 		out.objs = append(out.objs, cgoObjsByPath[pf.ImportPath]...)
 		out.extraLinkFlags = append(out.extraLinkFlags, cgoFlagsByPath[pf.ImportPath]...)
-		if reader.Pkg.PkgKind == directive.PkgLinkExtern && reader.Pkg.PkgArg != "" {
-			lf, err := native.ExpandFlags(reader.Pkg.PkgArg)
-			if err != nil {
-				return fmt.Errorf("expand link flags for %s: %w", impPath, err)
-			}
-			out.extraLinkFlags = append(out.extraLinkFlags, native.NormalizeLinkFlags(lf)...)
-		}
 		if req.Target.GOOS == "darwin" {
 			if len(pf.DarwinFrameworks) > 0 {
 				out.extraLinkFlags = append(out.extraLinkFlags, pf.DarwinFrameworks...)

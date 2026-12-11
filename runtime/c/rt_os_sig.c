@@ -549,11 +549,15 @@ static LLGO2_TLS int64_t tls_pin_tid = -1;
 
 int64_t __llgo2_cur_pid(void) {
 #if LLGO2_HAS_OS
+    int64_t np = __atomic_load_n(&g_gomaxprocs, __ATOMIC_ACQUIRE);
+    if (np < 1) np = 1;
+    if (np > 64) np = 64;
     llgo2_m_state* m = __llgo2_tls_m_state;
     if (__builtin_expect(m != NULL, 1)) {
         llgo2_p* p = atomic_load_explicit(&m->cur_p, memory_order_relaxed);
         if (__builtin_expect(p != NULL, 1)) {
-            return (int64_t)p->id;
+            int32_t id = p->id;
+            return (id < np) ? (int64_t)id : (int64_t)(id % np);
         }
     }
     int64_t tid = tls_pin_tid;
@@ -561,7 +565,7 @@ int64_t __llgo2_cur_pid(void) {
         tid = atomic_fetch_add_explicit(&g_pin_tid_seq, 1, memory_order_relaxed);
         tls_pin_tid = tid;
     }
-    return tid & 63;
+    return tid % np;
 #else
     return 0;
 #endif
@@ -570,13 +574,17 @@ int64_t __llgo2_cur_pid(void) {
 int64_t __llgo2_proc_pin(void) {
 #if LLGO2_HAS_OS
     llgo2_m_state* m = __llgo2_tls_m_state;
+    int64_t np = __atomic_load_n(&g_gomaxprocs, __ATOMIC_ACQUIRE);
+    if (np < 1) np = 1;
+    if (np > 64) np = 64;
     if (__builtin_expect(m != NULL, 1)) {
         if (m->pin_depth > 0) {
             m->pin_depth++;
             return (int64_t)m->pin_pid;
         }
         llgo2_p* p = atomic_load_explicit(&m->cur_p, memory_order_relaxed);
-        if (__builtin_expect(p != NULL, 1)) {
+        if (__builtin_expect(p != NULL && p->id < np &&
+            atomic_load_explicit(&g_pin_use_locks, memory_order_acquire) == 0u, 1)) {
             int32_t pid = p->id;
             m->pin_pid = pid;
             m->pin_depth = 1;
@@ -587,9 +595,6 @@ int64_t __llgo2_proc_pin(void) {
     if (tls_pin_tid < 0) {
         tls_pin_tid = atomic_fetch_add_explicit(&g_pin_tid_seq, 1, memory_order_relaxed);
     }
-    int64_t np = g_gomaxprocs;
-    if (np < 1) np = 1;
-    if (np > 64) np = 64;
     int32_t pid = (int32_t)(tls_pin_tid % np);
     llgo2_fast_lock(&g_pin_mu[pid]);
     LLGO2_TSAN_ACQUIRE(&g_pin_mu[pid]);

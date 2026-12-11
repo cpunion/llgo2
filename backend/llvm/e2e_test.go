@@ -117,10 +117,9 @@ func TestNativeCInteropAndDefaultSafeWrapping(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := `package main
-import _ "unsafe"
+import "unsafe"
 
-//go:linkname CStr llgo.cstr
-func CStr(s string) *byte
+func CStr(s string) *byte { return unsafe.StringData(s + "\x00") }
 
 //go:linkname Puts C.puts
 func Puts(s *byte) int32

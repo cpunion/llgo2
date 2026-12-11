@@ -1044,6 +1044,7 @@ LLGO2_RT_EXT _Atomic int64_t  g_detached_m_count;
 LLGO2_RT_EXT _Atomic int64_t  g_gc_parked_threads;
 LLGO2_RT_EXT _Atomic uint32_t g_gc_active_atomic;
 LLGO2_RT_EXT int64_t          g_gomaxprocs;
+LLGO2_RT_EXT _Atomic uint32_t g_pin_use_locks;
 LLGO2_RT_EXT _Atomic int32_t  g_m_states_hi;
 LLGO2_RT_EXT _Atomic uint32_t g_m_states_spin;
 LLGO2_RT_EXT _Atomic uint64_t g_llgo2_total_mallocs;

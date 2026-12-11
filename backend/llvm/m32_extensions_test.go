@@ -246,50 +246,133 @@ const char* mock_py_repr(void* p) {
 `,
 		"pymath/pymath.go": `package pymath
 
-import "unsafe"
-
-const (
-	LLGoPackage = "py.math"
-	LLGoFiles   = "mockpy.c"
+import (
+	"sync/atomic"
+	"unsafe"
 )
 
 type PyObject struct{}
 
-//go:linkname Pi py.pi
-func Pi() *PyObject
+//go:linkname pyImportModule C.PyImport_ImportModule
+func pyImportModule(name *byte) *PyObject
 
-//go:linkname Sqrt py.sqrt
-func Sqrt(x *PyObject) *PyObject
+//go:linkname pyGetAttr C.PyObject_GetAttrString
+func pyGetAttr(mod *PyObject, name *byte) *PyObject
 
-//go:linkname Hypot py.hypot
-func Hypot(__llgo_va_list ...any) *PyObject
+//go:linkname pyUnicodeFromStringAndSize C.PyUnicode_FromStringAndSize
+func pyUnicodeFromStringAndSize(s *byte, n int) *PyObject
 
-//llgo:link PyStr llgo.pystr
-func PyStr(s string) *PyObject { return nil }
+//go:linkname pyListNew C.PyList_New
+func pyListNew(n int) *PyObject
 
-//llgo:link PyList llgo.pyList
-func PyList(__llgo_va_list ...any) *PyObject { return nil }
+//go:linkname pyListSetItem C.PyList_SetItem
+func pyListSetItem(list *PyObject, idx int, item *PyObject) int32
 
-//llgo:link PyTuple llgo.pyTuple
-func PyTuple(__llgo_va_list ...any) *PyObject { return nil }
+//go:linkname pyTupleNew C.PyTuple_New
+func pyTupleNew(n int) *PyObject
 
-//llgo:link Advance llgo.advance
-func Advance[PtrT any, I ~int | ~uintptr](ptr PtrT, offset I) PtrT { return ptr }
+//go:linkname pyTupleSetItem C.PyTuple_SetItem
+func pyTupleSetItem(tup *PyObject, idx int, item *PyObject) int32
 
-//llgo:link Index llgo.index
-func Index[T any, I ~int | ~uintptr](ptr *T, offset I) T { var z T; return z }
+//go:linkname pyCallNoArgs C.PyObject_CallNoArgs
+func pyCallNoArgs(fn *PyObject) *PyObject
 
-//llgo:link AllocCStr llgo.allocCStr
-func AllocCStr(s string) *byte { return nil }
+//go:linkname pyCallOneArg C.PyObject_CallOneArg
+func pyCallOneArg(fn, a0 *PyObject) *PyObject
 
-//llgo:link GoString llgo.string
-func GoString(cstr *byte, __llgo_va_list ...any) string { return "" }
+//go:linkname pyCallObjArgs C.PyObject_CallFunctionObjArgs
+func pyCallObjArgs(fn *PyObject, __llgo_va_list ...any) *PyObject
 
-//llgo:link GoStringData llgo.stringData
-func GoStringData(s string) *byte { return nil }
+//go:linkname cStrlen C.strlen
+func cStrlen(p *byte) uintptr
 
 //go:linkname MockRepr C.mock_py_repr
 func MockRepr(p unsafe.Pointer) *byte
+
+func CStr(s string) *byte { return unsafe.StringData(s + "\x00") }
+
+var (
+	modMath atomic.Pointer[PyObject]
+	fnPi    atomic.Pointer[PyObject]
+	fnSqrt  atomic.Pointer[PyObject]
+	fnHypot atomic.Pointer[PyObject]
+)
+
+func getMathMod() *PyObject {
+	if m := modMath.Load(); m != nil {
+		return m
+	}
+	m := pyImportModule(CStr("math"))
+	modMath.Store(m)
+	return m
+}
+
+func getAttr(cache *atomic.Pointer[PyObject], name string) *PyObject {
+	if fn := cache.Load(); fn != nil {
+		return fn
+	}
+	fn := pyGetAttr(getMathMod(), CStr(name))
+	cache.Store(fn)
+	return fn
+}
+
+func Pi() *PyObject { return pyCallNoArgs(getAttr(&fnPi, "pi")) }
+
+func Sqrt(x *PyObject) *PyObject { return pyCallOneArg(getAttr(&fnSqrt, "sqrt"), x) }
+
+func Hypot(a, b *PyObject) *PyObject {
+	return pyCallObjArgs(getAttr(&fnHypot, "hypot"), a, b, (*PyObject)(nil))
+}
+
+func PyStr(s string) *PyObject {
+	return pyUnicodeFromStringAndSize(unsafe.StringData(s), len(s))
+}
+
+func PyList(elems ...*PyObject) *PyObject {
+	lst := pyListNew(len(elems))
+	for i, e := range elems {
+		pyListSetItem(lst, i, e)
+	}
+	return lst
+}
+
+func PyTuple(elems ...*PyObject) *PyObject {
+	tup := pyTupleNew(len(elems))
+	for i, e := range elems {
+		pyTupleSetItem(tup, i, e)
+	}
+	return tup
+}
+
+func Advance[T any, I ~int | ~uintptr](ptr *T, offset I) *T {
+	return (*T)(unsafe.Add(unsafe.Pointer(ptr), uintptr(offset)*unsafe.Sizeof(*ptr)))
+}
+
+func Index[T any, I ~int | ~uintptr](ptr *T, offset I) T {
+	return *Advance(ptr, offset)
+}
+
+func AllocCStr(s string) *byte {
+	b := make([]byte, len(s)+1)
+	copy(b, s)
+	return &b[0]
+}
+
+func GoString(cstr *byte) string {
+	if cstr == nil {
+		return ""
+	}
+	return unsafe.String(cstr, cStrlen(cstr))
+}
+
+func GoStringN(cstr *byte, n int) string {
+	if cstr == nil || n <= 0 {
+		return ""
+	}
+	return unsafe.String(cstr, n)
+}
+
+func GoStringData(s string) *byte { return unsafe.StringData(s) }
 `,
 		"main.go": `package main
 
@@ -300,7 +383,7 @@ import (
 )
 
 func main() {
-	// 1. llgo.advance & llgo.index on typed pointer
+	// 1. Standard unsafe.Add pointer arithmetic
 	arr := [4]int32{10, 20, 30, 42}
 	p0 := &arr[0]
 	p2 := pymath.Advance(p0, 2)
@@ -314,25 +397,25 @@ func main() {
 		panic("negative index failed")
 	}
 
-	// 2. llgo.allocCStr, llgo.stringData, llgo.string (1-arg & 2-arg)
+	// 2. Pure-Go AllocCStr, unsafe.StringData, unsafe.String
 	dyn := "hello-" + "llgo2"
 	cs := pymath.AllocCStr(dyn)
 	s1 := pymath.GoString(cs)
 	if s1 != "hello-llgo2" {
-		panic("llgo.string 1-arg mismatch: " + s1)
+		panic("GoString mismatch: " + s1)
 	}
-	s2 := pymath.GoString(cs, 5)
+	s2 := pymath.GoStringN(cs, 5)
 	if s2 != "hello" {
-		panic("llgo.string 2-arg mismatch: " + s2)
+		panic("GoStringN mismatch: " + s2)
 	}
 	if pymath.GoStringData(s1) != cs {
-		panic("llgo.stringData pointer mismatch")
+		panic("GoStringData pointer mismatch")
 	}
 	if pymath.GoString(nil) != "" {
-		panic("llgo.string(nil) expected empty")
+		panic("GoString(nil) expected empty")
 	}
 
-	// 3. PyModule + LinkPy (0, 1, variadic args) + pystr / pyList / pyTuple
+	// 3. Pure-Go Python library pattern (sibling mockpy.c + atomic.Pointer cache + Go variadic List/Tuple)
 	r0 := pymath.Pi()
 	if got := pymath.GoString(pymath.MockRepr(unsafe.Pointer(r0))); got != "noarg:math.pi" {
 		panic("PyObject_CallNoArgs failed: " + got)
@@ -347,11 +430,11 @@ func main() {
 	}
 	lst := pymath.PyList(pymath.PyStr("a"), pymath.PyStr("b"))
 	if got := pymath.GoString(pymath.MockRepr(unsafe.Pointer(lst))); got != "[a,b]" {
-		panic("llgo.pyList failed: " + got)
+		panic("PyList failed: " + got)
 	}
 	tup := pymath.PyTuple(pymath.PyStr("x"), pymath.PyStr("y"), pymath.PyStr("z"))
 	if got := pymath.GoString(pymath.MockRepr(unsafe.Pointer(tup))); got != "(x,y,z)" {
-		panic("llgo.pyTuple failed: " + got)
+		panic("PyTuple failed: " + got)
 	}
 	println("py-and-intrinsics=PASS")
 }

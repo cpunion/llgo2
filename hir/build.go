@@ -70,9 +70,6 @@ func BuildWithDepsAndAST(cp *frontend.CheckedPackage, deps map[string]*Package, 
 			}
 		}
 	}
-	b.pkg.PkgKind = cp.Meta.Pkg.Kind
-	b.pkg.PkgArg = cp.Meta.Pkg.KindArg
-	b.pkg.LLGoFiles = cp.Meta.Pkg.Files
 	for _, imp := range cp.Pkg.Imports() {
 		if imp.Path() != "unsafe" {
 			b.pkg.Imports = append(b.pkg.Imports, imp.Path())
@@ -206,7 +203,7 @@ func BuildWithDepsAndAST(cp *frontend.CheckedPackage, deps map[string]*Package, 
 	}
 
 	// Pass 3: Synthesize canonical package initializer (<pkgPath>.init) if needed.
-	if cp.Meta.Pkg.Kind != directive.PkgNoInit && (len(varInitStmts) > 0 || len(initDecls) > 0) {
+	if len(varInitStmts) > 0 || len(initDecls) > 0 {
 		b.buildPackageInit(varInitStmts, initDecls)
 	}
 
@@ -283,28 +280,24 @@ func (b *builder) registerGlobal(v *types2.Var) GlobalID {
 	b.globalMap[v] = gid
 	sym := GlobalSymbol(v)
 	var extern bool
+	var coalesceLink bool
 	var loc directive.Locality
 	if vm := b.cp.Meta.VarByObj[v]; vm != nil {
 		extern = vm.Extern
+		coalesceLink = vm.CoalesceLink
 		loc = vm.Locality
 		if vm.Link != nil && vm.Link.Symbol != "" {
 			sym = vm.Link.Symbol
-			if vm.Link.Namespace == directive.LinkPy && !strings.HasPrefix(sym, "__llgo_py.") {
-				if b.pkg.PkgKind == directive.PkgPyModule && b.pkg.PkgArg != "" && !strings.Contains(sym, ".") {
-					sym = "__llgo_py." + b.pkg.PkgArg + "." + sym
-				} else {
-					sym = "__llgo_py." + sym
-				}
-			}
 		}
 	}
 	b.pkg.Globals = append(b.pkg.Globals, GlobalDesc{
-		ID:       gid,
-		Name:     b.pkg.Intern(v.Name()),
-		Sym:      b.pkg.Intern(sym),
-		Type:     b.internType(v.Type()),
-		Extern:   extern,
-		Locality: loc,
+		ID:           gid,
+		Name:         b.pkg.Intern(v.Name()),
+		Sym:          b.pkg.Intern(sym),
+		Type:         b.internType(v.Type()),
+		Extern:       extern,
+		CoalesceLink: coalesceLink,
+		Locality:     loc,
 	})
 	return gid
 }
@@ -1408,14 +1401,6 @@ func (b *builder) registerFunc(fn *types2.Func, fd *syntax.FuncDecl) FuncID {
 			targetSym := fm.Link.Symbol
 			if linkNS == directive.LinkGo && (b.pkg.Name == "main" || b.pkg.Name == "llgo2undertest") && b.pkg.Path != "main" && strings.HasPrefix(targetSym, "main.") {
 				targetSym = b.pkg.Path + targetSym[len("main"):]
-			} else if linkNS == directive.LinkPy && targetSym != "" {
-				if !strings.HasPrefix(targetSym, "__llgo_py.") {
-					if b.pkg.PkgKind == directive.PkgPyModule && b.pkg.PkgArg != "" && !strings.Contains(targetSym, ".") {
-						targetSym = "__llgo_py." + b.pkg.PkgArg + "." + targetSym
-					} else {
-						targetSym = "__llgo_py." + targetSym
-					}
-				}
 			}
 			linkSym = b.pkg.Intern(targetSym)
 			if targetSym != "" {
@@ -1423,13 +1408,16 @@ func (b *builder) registerFunc(fn *types2.Func, fd *syntax.FuncDecl) FuncID {
 			}
 		}
 		builtinOp = fm.BuiltinOp
-		if linkNS == directive.LinkC || linkNS == directive.LinkStdcall || linkNS == directive.LinkPy ||
+		isNativeExport := fm.Link != nil && fm.Link.Directive == "go:linkname" &&
+			(linkNS == directive.LinkC || linkNS == directive.LinkStdcall) &&
+			(flags&FlagHasBody) != 0
+		if isNativeExport {
+			flags |= FlagExport
+		} else if linkNS == directive.LinkC || linkNS == directive.LinkStdcall ||
 			linkNS == directive.LinkWasmImport || linkNS == directive.LinkLLVM || builtinOp != directive.BuiltinNone {
 			flags &^= FlagHasBody | FlagExportableBody
 		}
-		if sig != nil && sig.Variadic() &&
-			(linkNS == directive.LinkC || linkNS == directive.LinkPy ||
-				builtinOp == directive.BuiltinPyList || builtinOp == directive.BuiltinPyTuple || builtinOp == directive.BuiltinString) {
+		if sig != nil && sig.Variadic() && linkNS == directive.LinkC && !isNativeExport {
 			flags |= FlagVariadicC
 		}
 	}

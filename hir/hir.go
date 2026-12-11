@@ -18,7 +18,7 @@ import (
 // FormatMagic and FormatVersion identify the .llgounified binary container.
 const (
 	FormatMagic   = "LL2HIR\x00\x05"
-	FormatVersion = uint32(7)
+	FormatVersion = uint32(8)
 )
 
 // StrID indexes into Package.Strings (deduplicated UTF-8 table).
@@ -129,14 +129,15 @@ type GlobalReloc struct {
 
 // GlobalDesc describes a package-level variable in Section 1.
 type GlobalDesc struct {
-	ID         GlobalID
-	Name       StrID
-	Sym        StrID
-	Type       TypeID
-	Extern     bool
-	Locality   directive.Locality
-	InitBytes  []byte        // Optional static little-endian constant initializer bytes
-	InitRelocs []GlobalReloc // Optional pointer relocations inside InitBytes
+	ID           GlobalID
+	Name         StrID
+	Sym          StrID
+	Type         TypeID
+	Extern       bool
+	CoalesceLink bool // Go-owned 2-arg //go:linkname variable (zero-init coalesces across packages)
+	Locality     directive.Locality
+	InitBytes    []byte        // Optional static little-endian constant initializer bytes
+	InitRelocs   []GlobalReloc // Optional pointer relocations inside InitBytes
 }
 
 // FuncSummary is the fixed-stride Section 2 entry for one function or method.
@@ -543,11 +544,8 @@ type Package struct {
 	GoVersion string
 	TargetFP  string
 	ActionID  string
-	PkgKind   directive.PackageKind
-	PkgArg    string
 	Imports   []string
 	HasInit   bool
-	LLGoFiles *directive.FilesSpec
 
 	Strings []string
 	strIdx  map[string]StrID

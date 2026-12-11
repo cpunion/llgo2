@@ -17,6 +17,7 @@ import (
 	"github.com/xgo-dev/llgo2/backend/plan9asm"
 	"github.com/xgo-dev/llgo2/driver/cgo"
 	"github.com/xgo-dev/llgo2/driver/exportcache"
+	"github.com/xgo-dev/llgo2/driver/native"
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/internal/gofront/syntax"
 	"github.com/xgo-dev/llgo2/target"
@@ -1277,8 +1278,8 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 		if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
 			continue
 		}
-		switch strings.ToLower(filepath.Ext(name)) {
-		case ".c", ".cc", ".cpp", ".cxx", ".m", ".mm", ".h", ".hpp", ".S":
+		ext := filepath.Ext(name)
+		if native.IsNativeSourceExt(ext) || native.IsNativeHeaderExt(ext) {
 			hasNativeFiles = true
 		}
 		if strings.HasSuffix(name, ".go") {
