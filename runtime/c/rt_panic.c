@@ -726,14 +726,25 @@ _Unwind_Reason_Code __llgo2_eh_personality(
     const uint8_t* cs_end = p + cs_len_total;
 
     const uint8_t* cs_begin = p;
-    uintptr_t first_catch_lp = 0;
+    const uint8_t* action_table = cs_end;
+    uintptr_t primary_catch_lp = 0;
+    uintptr_t fallback_catch_lp = 0;
     while (p < cs_end) {
         uintptr_t cs_start = eh_read_encoded(&p, cs_enc);
         uintptr_t cs_len   = eh_read_encoded(&p, cs_enc);
         uintptr_t cs_lp    = eh_read_encoded(&p, cs_enc);
         uintptr_t cs_act   = (uintptr_t)llgo2_read_uleb128(&p);
-        if (first_catch_lp == 0 && cs_lp != 0 && cs_act != 0) {
-            first_catch_lp = cs_lp;
+        if (cs_lp != 0 && cs_act != 0) {
+            // Primary body eh.lpad uses `catch ptr null` (positive TypeInfo +1);
+            // secondary defer-unwind stage landingpads use `filter [0 x ptr]`
+            // (negative TypeInfo -1). Prefer primary eh.lpad for hardware faults.
+            const uint8_t* act_p = action_table + (cs_act - 1);
+            int64_t tfilter = llgo2_read_sleb128(&act_p);
+            if (tfilter > 0) {
+                if (primary_catch_lp == 0) primary_catch_lp = cs_lp;
+            } else if (fallback_catch_lp == 0) {
+                fallback_catch_lp = cs_lp;
+            }
         }
         if (ip >= func_start + cs_start && ip < func_start + cs_start + cs_len) {
             if (cs_lp == 0) {
@@ -752,6 +763,7 @@ _Unwind_Reason_Code __llgo2_eh_personality(
         }
     }
     (void)cs_begin;
+    uintptr_t first_catch_lp = primary_catch_lp ? primary_catch_lp : fallback_catch_lp;
     // Hardware fault recovery (debug.SetPanicOnFault): synchronous load/store
     // instructions are not LLVM `invoke` call-sites, so route them to this
     // function's catch-all defer landingpad if ip lies inside the function body.
