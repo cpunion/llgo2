@@ -846,7 +846,8 @@ void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv);
 void emit_coro_sjlj_entry(FuncEmitCtx& fctx, const std::vector<llvm::BasicBlock*>& entryBBs);
 void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_bb,
                                llvm::BasicBlock* eh_body_bb = nullptr,
-                               llvm::BasicBlock* eh_unwind_bb = nullptr);
+                               llvm::BasicBlock* eh_unwind_bb = nullptr,
+                               llvm::AllocaInst* eh_catch_slot = nullptr);
 void finalize_sjlj_volatile_allocas(llvm::Function* llfn,
                                     llvm::AllocaInst* panic_frame_alloca,
                                     llvm::BasicBlock* eh_unwind_bb = nullptr);

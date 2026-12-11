@@ -385,7 +385,8 @@ void emit_coro_sjlj_entry(FuncEmitCtx& fctx, const std::vector<llvm::BasicBlock*
 
 void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_bb,
                                llvm::BasicBlock* eh_body_bb,
-                               llvm::BasicBlock* eh_unwind_bb) {
+                               llvm::BasicBlock* eh_unwind_bb,
+                               llvm::AllocaInst* eh_catch_slot) {
     if (eh_lpad_bb) {
         auto isNoThrowHelper = [](llvm::StringRef name) -> bool {
             return name == "__llgo2_eh_enter_lpad" ||
@@ -469,28 +470,290 @@ void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_b
                 }
             }
         }
-        std::vector<llvm::CallInst*> toConvert;
+
+        // Recover __llgo2_eh_enter_lpad callee + debug location from primary eh.lpad so
+        // we can synthesize forward per-stage unwind landingpads for defer.unwind.run.
+        //
+        // Routing calls inside defer.unwind.run[k] to a forward landingpad targeting
+        // defer.next[k] (instead of looping back to primary eh.lpad) keeps open-coded
+        // defer unwind strictly acyclic (DAG). Without this, eh.lpad -> defer.unwind.run
+        // -> invoke -> eh.lpad forms a synthetic EH loop (and, in $coro functions with a
+        // suspend inside defer, an irreducible outer cycle via coro.after.k), which
+        // triggers an LLVM 22 SimpleLoopUnswitchPass (-O3 nontrivial unswitch) bug that
+        // synthesizes `poison` for live defer captures on the unswitched exit edge.
+        llvm::Function* enterLpadFn = nullptr;
+        llvm::DebugLoc lpadLoc;
+        for (llvm::Instruction& I : *eh_lpad_bb) {
+            if (!lpadLoc && I.getDebugLoc()) {
+                lpadLoc = I.getDebugLoc();
+            }
+            if (auto* CI = llvm::dyn_cast<llvm::CallInst>(&I)) {
+                if (auto* CF = CI->getCalledFunction()) {
+                    if (CF->getName() == "__llgo2_eh_enter_lpad") {
+                        enterLpadFn = CF;
+                    }
+                }
+            }
+        }
+
+        auto isSharedCoroInfra = [](llvm::StringRef n) -> bool {
+            return n == "coro.save.common" || n == "coro.alloc.common" ||
+                   n == "coro.save.body" || n == "coro.dispatch" ||
+                   n == "coro.resume.common" || n == "coro.scrub.common";
+        };
+        auto isUnwindRunName = [](llvm::StringRef n) -> bool {
+            return n.starts_with("defer.unwind.run") || n.starts_with("coro.defer.unwind.run");
+        };
+        auto isDeferNextName = [](llvm::StringRef n) -> bool {
+            return n.starts_with("defer.next") || n.starts_with("coro.defer.next");
+        };
+        auto isDrainLoopName = [](llvm::StringRef n) -> bool {
+            return n.starts_with("defer.drain.loop") || n.starts_with("coro.defer.drain.loop") ||
+                   n.starts_with("eh.drain.loop");
+        };
+        auto isDrainRunName = [](llvm::StringRef n) -> bool {
+            return n.starts_with("defer.unwind.run") || n.starts_with("coro.defer.unwind.run") ||
+                   n.starts_with("eh.drain.call");
+        };
+        auto isDrainDoneName = [](llvm::StringRef n) -> bool {
+            return n.starts_with("defer.drain.done") || n.starts_with("coro.defer.drain.done") ||
+                   n.starts_with("eh.drain.done");
+        };
+
+        struct UnwindStage {
+            llvm::BasicBlock* checkBB = nullptr;
+            llvm::BasicBlock* runBB = nullptr;
+            llvm::BasicBlock* targetBB = nullptr; // next_k (open-coded) or drainLoopBB (dynamic)
+            bool isDrainLoop = false;
+        };
+        std::vector<UnwindStage> stages;
+        std::unordered_map<llvm::BasicBlock*, int> bbToStage;
+
+        if (eh_unwind_bb && eh_catch_slot && enterLpadFn) {
+            // 1. Open-coded LIFO defer unwind chain: check_0 -> (run_0, next_0=check_1) -> ...
+            std::unordered_set<llvm::BasicBlock*> visitedChecks;
+            llvm::BasicBlock* curCheck = eh_unwind_bb;
+            while (curCheck && visitedChecks.insert(curCheck).second) {
+                auto* BI = llvm::dyn_cast_or_null<llvm::BranchInst>(curCheck->getTerminator());
+                if (!BI || !BI->isConditional()) break;
+                llvm::BasicBlock* runBB = BI->getSuccessor(0);
+                llvm::BasicBlock* nextBB = BI->getSuccessor(1);
+                if (!runBB || !nextBB || runBB == nextBB || runBB == curCheck || nextBB == curCheck ||
+                    !isUnwindRunName(runBB->getName()) || !isDeferNextName(nextBB->getName())) {
+                    break;
+                }
+                stages.push_back(UnwindStage{curCheck, runBB, nextBB, false});
+                curCheck = nextBB;
+            }
+
+            if (!stages.empty()) {
+                std::unordered_set<llvm::BasicBlock*> stageBoundaries;
+                stageBoundaries.insert(eh_lpad_bb);
+                if (eh_body_bb) stageBoundaries.insert(eh_body_bb);
+                stageBoundaries.insert(eh_unwind_bb);
+                for (const auto& st : stages) {
+                    stageBoundaries.insert(st.checkBB);
+                    stageBoundaries.insert(st.targetBB);
+                }
+                std::vector<std::unordered_set<llvm::BasicBlock*>> stageBBLists(stages.size());
+                for (size_t si = 0; si < stages.size(); si++) {
+                    std::vector<llvm::BasicBlock*> bfs;
+                    if (!stageBoundaries.count(stages[si].runBB) && !prologueBBs.count(stages[si].runBB) &&
+                        !isSharedCoroInfra(stages[si].runBB->getName())) {
+                        stageBBLists[si].insert(stages[si].runBB);
+                        bfs.push_back(stages[si].runBB);
+                    }
+                    while (!bfs.empty()) {
+                        llvm::BasicBlock* cur = bfs.back();
+                        bfs.pop_back();
+                        if (auto* term = cur->getTerminator()) {
+                            for (unsigned j = 0; j < term->getNumSuccessors(); j++) {
+                                llvm::BasicBlock* succ = term->getSuccessor(j);
+                                if (!succ || stageBoundaries.count(succ) || prologueBBs.count(succ) ||
+                                    isSharedCoroInfra(succ->getName())) {
+                                    continue;
+                                }
+                                if (stageBBLists[si].insert(succ).second) {
+                                    bfs.push_back(succ);
+                                }
+                            }
+                        }
+                    }
+                    // Verify SSA dominance safety for routing directly to targetBB (next_si):
+                    // targetBB must have no PHINodes and no value defined in check_0..check_si
+                    // may be used downstream of stage si.
+                    llvm::BasicBlock* nextBB = stages[si].targetBB;
+                    bool safe = !nextBB->empty() && !llvm::isa<llvm::PHINode>(nextBB->front());
+                    for (llvm::BasicBlock* sbb : stageBBLists[si]) {
+                        if (bbToStage.count(sbb)) {
+                            safe = false;
+                            break;
+                        }
+                    }
+                    if (safe) {
+                        for (size_t cj = 0; cj <= si && safe; cj++) {
+                            for (const llvm::Instruction& I : *stages[cj].checkBB) {
+                                if (I.isTerminator()) continue;
+                                for (const llvm::User* U : I.users()) {
+                                    const auto* UI = llvm::dyn_cast<llvm::Instruction>(U);
+                                    if (!UI) continue;
+                                    llvm::BasicBlock* UBB = const_cast<llvm::BasicBlock*>(UI->getParent());
+                                    bool inPrefix = false;
+                                    for (size_t pk = 0; pk <= si; pk++) {
+                                        if (UBB == stages[pk].checkBB || stageBBLists[pk].count(UBB)) {
+                                            inPrefix = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!inPrefix) {
+                                        safe = false;
+                                        break;
+                                    }
+                                }
+                                if (!safe) break;
+                            }
+                        }
+                    }
+                    if (safe) {
+                        for (llvm::BasicBlock* sbb : stageBBLists[si]) {
+                            bbToStage[sbb] = static_cast<int>(si);
+                        }
+                    }
+                }
+            } else {
+                // 2. Dynamic defer drain loop: eh_unwind_bb -> drainLoopBB -> (drainRunBB, drainDoneBB).
+                // Route throws inside drainRunBB to a dedicated eh.lpad.drain targeting drainLoopBB
+                // (keeping primary eh.lpad acyclic) and disable LLVM loop unswitching on drainLoopBB.
+                auto* ub = llvm::dyn_cast_or_null<llvm::BranchInst>(eh_unwind_bb->getTerminator());
+                llvm::BasicBlock* drainLoopBB = (ub && ub->isUnconditional()) ? ub->getSuccessor(0) : nullptr;
+                if (drainLoopBB && isDrainLoopName(drainLoopBB->getName()) &&
+                    !drainLoopBB->empty() && !llvm::isa<llvm::PHINode>(drainLoopBB->front())) {
+                    auto* lb = llvm::dyn_cast_or_null<llvm::BranchInst>(drainLoopBB->getTerminator());
+                    if (lb && lb->isConditional()) {
+                        llvm::BasicBlock* drainRunBB = lb->getSuccessor(0);
+                        llvm::BasicBlock* drainDoneBB = lb->getSuccessor(1);
+                        if (drainRunBB && drainDoneBB &&
+                            isDrainRunName(drainRunBB->getName()) && isDrainDoneName(drainDoneBB->getName())) {
+                            bool unwindSafe = true;
+                            for (const llvm::Instruction& I : *eh_unwind_bb) {
+                                if (I.isTerminator()) continue;
+                                for (const llvm::User* U : I.users()) {
+                                    const auto* UI = llvm::dyn_cast<llvm::Instruction>(U);
+                                    if (UI && UI->getParent() != eh_unwind_bb) {
+                                        unwindSafe = false;
+                                        break;
+                                    }
+                                }
+                                if (!unwindSafe) break;
+                            }
+                            if (unwindSafe) {
+                                std::unordered_set<llvm::BasicBlock*> drainBBs;
+                                std::vector<llvm::BasicBlock*> bfs;
+                                drainBBs.insert(drainRunBB);
+                                bfs.push_back(drainRunBB);
+                                while (!bfs.empty()) {
+                                    llvm::BasicBlock* cur = bfs.back();
+                                    bfs.pop_back();
+                                    if (auto* term = cur->getTerminator()) {
+                                        for (unsigned j = 0; j < term->getNumSuccessors(); j++) {
+                                            llvm::BasicBlock* succ = term->getSuccessor(j);
+                                            if (!succ || succ == drainLoopBB || succ == drainDoneBB ||
+                                                succ == eh_lpad_bb || succ == eh_unwind_bb || succ == eh_body_bb ||
+                                                prologueBBs.count(succ) || isSharedCoroInfra(succ->getName())) {
+                                                continue;
+                                            }
+                                            if (drainBBs.insert(succ).second) {
+                                                bfs.push_back(succ);
+                                            }
+                                        }
+                                    }
+                                }
+                                stages.push_back(UnwindStage{drainLoopBB, drainRunBB, drainLoopBB, true});
+                                for (llvm::BasicBlock* dbb : drainBBs) {
+                                    bbToStage[dbb] = 0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Snapshot (CallInst*, stageIdx) before splitBasicBlock mutates basic block membership.
+        std::vector<std::pair<llvm::CallInst*, int>> toConvert;
+        size_t nonUnwindInvokes = 0;
         for (auto& BB : *llfn) {
             if (&BB == eh_lpad_bb || prologueBBs.count(&BB)) continue;
+            int stageIdx = -1;
+            if (auto it = bbToStage.find(&BB); it != bbToStage.end()) {
+                stageIdx = it->second;
+            }
             for (auto& I : BB) {
                 auto* CI = llvm::dyn_cast<llvm::CallInst>(&I);
                 if (!CI || CI->isInlineAsm() || CI->doesNotThrow()) continue;
                 if (auto* CF = CI->getCalledFunction()) {
                     if (CF->isIntrinsic() || isNoThrowHelper(CF->getName())) continue;
                 }
-                toConvert.push_back(CI);
+                toConvert.push_back({CI, stageIdx});
+                if (stageIdx < 0) nonUnwindInvokes++;
             }
         }
-        for (llvm::CallInst* CI : toConvert) {
+        // If no call outside defer.unwind converts to an invoke (e.g. a pure-unsafe
+        // debug.SetPanicOnFault body), keep primary eh.lpad alive so hardware fault
+        // recovery still has a catch-all LSDA landingpad.
+        if (nonUnwindInvokes == 0) {
+            for (auto& item : toConvert) {
+                item.second = -1;
+            }
+        }
+
+        auto createStageLpad = [&](llvm::BasicBlock* targetBB, const llvm::Twine& name) -> llvm::BasicBlock* {
+            auto& ctx = llfn->getContext();
+            auto* ptrTy = llvm::PointerType::getUnqual(ctx);
+            auto* i32Ty = llvm::Type::getInt32Ty(ctx);
+            auto* lpadBB = llvm::BasicBlock::Create(ctx, name, llfn);
+            llvm::IRBuilder<> lpb(lpadBB);
+            if (lpadLoc) lpb.SetCurrentDebugLocation(lpadLoc);
+            auto* lpTy = llvm::StructType::get(ctx, {ptrTy, i32Ty});
+            auto* lp = lpb.CreateLandingPad(lpTy, 1, "eh.lp");
+            // Empty filter clause (`filter [0 x ptr] zeroinitializer`) emits a negative
+            // TypeInfo (-1) in the LSDA action table so `__llgo2_eh_personality` prefers
+            // primary `eh.lpad` (`catch ptr null`, +1) for hardware fault recovery while
+            // still catching throws inside defer unwind bodies.
+            auto* emptyArrTy = llvm::ArrayType::get(ptrTy, 0);
+            lp->addClause(llvm::ConstantArray::get(emptyArrTy, {}));
+            llvm::Value* exPtr = lpb.CreateExtractValue(lp, {0}, "eh.ex");
+            llvm::Value* selVal = lpb.CreateExtractValue(lp, {1}, "eh.sel");
+            llvm::Function* faFn = llvm::Intrinsic::getOrInsertDeclaration(
+                llfn->getParent(), llvm::Intrinsic::frameaddress, {ptrTy});
+            llvm::Value* fpVal = lpb.CreateCall(faFn, {lpb.getInt32(0)});
+            lpb.CreateCall(enterLpadFn, {eh_catch_slot, exPtr, fpVal, selVal});
+            lpb.CreateBr(targetBB);
+            return lpadBB;
+        };
+
+        std::vector<llvm::BasicBlock*> stageLpads(stages.size(), nullptr);
+        for (const auto& [CI, stageIdx] : toConvert) {
             llvm::BasicBlock* BB = CI->getParent();
             llvm::BasicBlock* contBB = BB->splitBasicBlock(std::next(CI->getIterator()), "eh.cont");
             BB->getTerminator()->eraseFromParent();
+            llvm::BasicBlock* unwindDest = eh_lpad_bb;
+            if (stageIdx >= 0) {
+                if (!stageLpads[static_cast<size_t>(stageIdx)]) {
+                    const auto& st = stages[static_cast<size_t>(stageIdx)];
+                    std::string lname = st.isDrainLoop
+                        ? "eh.lpad.drain"
+                        : ("eh.lpad.unwind." + std::to_string(stageIdx));
+                    stageLpads[static_cast<size_t>(stageIdx)] = createStageLpad(st.targetBB, lname);
+                }
+                unwindDest = stageLpads[static_cast<size_t>(stageIdx)];
+            }
             std::vector<llvm::Value*> callArgs(CI->arg_begin(), CI->arg_end());
             auto* II = llvm::InvokeInst::Create(
                 CI->getFunctionType(),
                 CI->getCalledOperand(),
                 contBB,
-                eh_lpad_bb,
+                unwindDest,
                 callArgs,
                 CI->getName(),
                 BB);
@@ -501,6 +764,24 @@ void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_b
                 CI->replaceAllUsesWith(II);
             }
             CI->eraseFromParent();
+        }
+
+        // For dynamic defer drain loops, attach !llvm.loop.unswitch.disable to all
+        // backedge latches targeting drainLoopBB so SimpleLoopUnswitchPass never
+        // unswitches a genuine EH drain loop.
+        if (stages.size() == 1 && stages[0].isDrainLoop && stageLpads[0] != nullptr) {
+            llvm::BasicBlock* drainLoopBB = stages[0].targetBB;
+            auto& ctx = llfn->getContext();
+            llvm::MDNode* disableUnswitch = llvm::MDNode::get(
+                ctx, {llvm::MDString::get(ctx, "llvm.loop.unswitch.disable")});
+            llvm::MDNode* loopID = llvm::MDNode::getDistinct(ctx, {nullptr, disableUnswitch});
+            loopID->replaceOperandWith(0, loopID);
+            for (llvm::BasicBlock* pred : llvm::predecessors(drainLoopBB)) {
+                if (pred == eh_unwind_bb || prologueBBs.count(pred)) continue;
+                if (auto* term = pred->getTerminator()) {
+                    term->setMetadata(llvm::LLVMContext::MD_loop, loopID);
+                }
+            }
         }
     }
 }
