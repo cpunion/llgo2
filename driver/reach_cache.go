@@ -7,13 +7,12 @@ import (
 	"encoding/hex"
 	"sort"
 
-	"github.com/xgo-dev/llgo2/directive"
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/hir/reach"
 	"github.com/xgo-dev/llgo2/mir/coro"
 )
 
-const reachCacheMagic = "LREACH02"
+const reachCacheMagic = "LREACH03"
 
 type cachedPkgReachMeta struct {
 	impPath       string
@@ -24,9 +23,6 @@ type cachedPkgReachMeta struct {
 	hasInit       bool
 	objKeySuffix  string
 	pkgWeight     int
-	hasLLGoFiles  bool
-	pkgKind       directive.PackageKind
-	pkgArg        string
 }
 
 type cachedReachPlan struct {
@@ -111,13 +107,6 @@ func computeReachCacheKey(targetFP string, optLevel uint8, sharedStd bool, pkgs 
 	writeStr(pkg.Path)
 	writeStr(pkg.Name)
 	if pkg.HasInit {
-		writeU32(1)
-	} else {
-		writeU32(0)
-	}
-	writeU32(uint32(pkg.PkgKind))
-	writeStr(pkg.PkgArg)
-	if pkg.LLGoFiles != nil {
 		writeU32(1)
 	} else {
 		writeU32(0)
@@ -266,9 +255,6 @@ func buildReachPlanFromReport(pkgs []*PackageFiles, hirReaders map[string]*hir.R
 			m.pkgPath = r.Pkg.Path
 			m.pkgName = r.Pkg.Name
 			m.hasInit = r.Pkg.HasInit
-			m.hasLLGoFiles = r.Pkg.LLGoFiles != nil
-			m.pkgKind = r.Pkg.PkgKind
-			m.pkgArg = r.Pkg.PkgArg
 		}
 		if m.reachable {
 			keepFuncs := reachRep.ReachableFuncs[impPath]
@@ -342,14 +328,9 @@ func encodeReachPlan(p *cachedReachPlan) []byte {
 		if m.hasInit {
 			flags |= 4
 		}
-		if m.hasLLGoFiles {
-			flags |= 8
-		}
 		buf.WriteByte(flags)
 		writeStr(m.objKeySuffix)
 		writeU32(uint32(m.pkgWeight))
-		writeU32(uint32(m.pkgKind))
-		writeStr(m.pkgArg)
 	}
 
 	writeU32(uint32(len(p.entryKeepFuncs)))
@@ -435,9 +416,7 @@ func decodeReachPlan(data []byte) (*cachedReachPlan, bool) {
 		flags, ok4 := readByte()
 		suffix, ok5 := readStr()
 		wt, ok6 := readU32()
-		pk, ok8 := readU32()
-		pa, ok9 := readStr()
-		if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok8 || !ok9 {
+		if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 {
 			return nil, false
 		}
 		pkgs[impPath] = cachedPkgReachMeta{
@@ -447,11 +426,8 @@ func decodeReachPlan(data []byte) (*cachedReachPlan, bool) {
 			reachable:     (flags & 1) != 0,
 			reachableInit: (flags & 2) != 0,
 			hasInit:       (flags & 4) != 0,
-			hasLLGoFiles:  (flags & 8) != 0,
 			objKeySuffix:  suffix,
 			pkgWeight:     int(wt),
-			pkgKind:       directive.PackageKind(pk),
-			pkgArg:        pa,
 		}
 	}
 

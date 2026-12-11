@@ -95,11 +95,12 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			}
 		}
 		unit.Globals = append(unit.Globals, backend.GlobalDecl{
-			Sym:        reader.Pkg.Str(g.Sym),
-			Type:       g.Type,
-			IsExternal: g.Extern,
-			InitBytes:  g.InitBytes,
-			InitRelocs: relocs,
+			Sym:          reader.Pkg.Str(g.Sym),
+			Type:         g.Type,
+			IsExternal:   g.Extern,
+			CoalesceLink: g.CoalesceLink,
+			InitBytes:    g.InitBytes,
+			InitRelocs:   relocs,
 		})
 	}
 	for _, ex := range reader.Pkg.Externals {
@@ -109,7 +110,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				Type:       ex.GlobalType,
 				IsExternal: true,
 			})
-		} else if ex.BuiltinOp == directive.BuiltinNone && ex.LinkNamespace != directive.LinkPy {
+		} else if ex.BuiltinOp == directive.BuiltinNone {
 			fd := backend.FuncDecl{
 				Sym:           reader.Pkg.Str(ex.Sym),
 				ParamTypes:    ex.ParamTypes,
@@ -158,7 +159,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 	for i := range reader.Pkg.Funcs {
 		fs := &reader.Pkg.Funcs[i]
 		goName := reader.Pkg.Str(fs.Name)
-		if fs.BuiltinOp != directive.BuiltinNone || fs.LinkNamespace == directive.LinkLLVM || fs.LinkNamespace == directive.LinkPy {
+		if fs.BuiltinOp != directive.BuiltinNone || fs.LinkNamespace == directive.LinkLLVM {
 			continue
 		}
 		isExternal := (fs.Flags & hir.FlagHasBody) == 0
@@ -765,7 +766,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 	if optLevel >= 2 && inlineIdx != nil {
 		ensureDevirtExternalDecls(unit, reader.Pkg.Path, inlineIdx, spec)
 	}
-	if optLevel >= 2 && optLevel <= 3 && inlineIdx != nil {
+	if optLevel >= 1 && optLevel <= 3 && inlineIdx != nil {
 		importCrossPkgInlines(unit, reader.Pkg.Path, inlineIdx, spec, optLevel, extra.maySuspendExt)
 	}
 	if optLevel >= 2 && inlineIdx != nil {

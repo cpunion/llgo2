@@ -242,7 +242,7 @@ TEST_CASES = [
         ],
     ),
     TestCase(
-        source_file="mixed/_wrap/mixed.c",
+        source_file="mixed/mixed.c",
         marker="LLDB_BREAK: mixed_go_c_callback_fault",
         tests=[Test(
             "stack frames",

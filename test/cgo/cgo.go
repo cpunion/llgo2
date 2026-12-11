@@ -2,7 +2,7 @@
 // +build cgo,!wasm
 
 // Go's cgo frontend does not define a wasm target ABI. The LLGo Emscripten
-// and WASI C boundaries are exercised by target-specific LLGoFiles fixtures.
+// and WASI C boundaries are exercised by target-specific sibling native fixtures.
 
 package cgo
 

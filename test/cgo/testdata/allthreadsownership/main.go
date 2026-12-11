@@ -5,8 +5,6 @@ import (
 	_ "unsafe"
 )
 
-const LLGoFiles = "_wrap/probe.c"
-
 //go:linkname raw syscall.runtime_doAllThreadsSyscall
 func raw(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2, errno uintptr)
 

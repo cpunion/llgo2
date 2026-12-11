@@ -418,12 +418,17 @@ func generateBindingsGotypes(pkgName string, spec *target.Spec, protos map[strin
 			b.WriteString("\treturn (*_Ctype_char)(unsafe.Pointer(p))\n}\n\n")
 			continue
 		case "GoString":
-			b.WriteString("//llgo:link _cgo_b_gostr llgo.string\nfunc _cgo_b_gostr(p *byte) string { return \"\" }\n")
-			b.WriteString("func _Cfunc_GoString(p *_Ctype_char) string { return _cgo_b_gostr((*byte)(unsafe.Pointer(p))) }\n\n")
+			b.WriteString("//go:linkname _cgo_b_strlen C.strlen\nfunc _cgo_b_strlen(p *byte) _Ctype_size_t\n")
+			b.WriteString("func _Cfunc_GoString(p *_Ctype_char) string {\n")
+			b.WriteString("\tif p == nil { return \"\" }\n")
+			b.WriteString("\tn := int(_cgo_b_strlen((*byte)(unsafe.Pointer(p))))\n")
+			b.WriteString("\tif n <= 0 { return \"\" }\n")
+			b.WriteString("\treturn string(unsafe.Slice((*byte)(unsafe.Pointer(p)), n))\n}\n\n")
 			continue
 		case "GoStringN":
-			b.WriteString("//llgo:link _cgo_b_gostrN llgo.string\nfunc _cgo_b_gostrN(p *byte, n int) string { return \"\" }\n")
-			b.WriteString("func _Cfunc_GoStringN(p *_Ctype_char, n _Ctype_int) string { return _cgo_b_gostrN((*byte)(unsafe.Pointer(p)), int(n)) }\n\n")
+			b.WriteString("func _Cfunc_GoStringN(p *_Ctype_char, n _Ctype_int) string {\n")
+			b.WriteString("\tif p == nil || n <= 0 { return \"\" }\n")
+			b.WriteString("\treturn string(unsafe.Slice((*byte)(unsafe.Pointer(p)), int(n)))\n}\n\n")
 			continue
 		}
 		p, ok := protos[fn]

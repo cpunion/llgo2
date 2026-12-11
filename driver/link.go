@@ -10,69 +10,37 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo2/backend"
-	"github.com/xgo-dev/llgo2/directive"
 	"github.com/xgo-dev/llgo2/driver/native"
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/target"
 )
 
-func isCXXSourcePath(p string) bool {
-	switch strings.ToLower(filepath.Ext(p)) {
-	case ".cpp", ".cc", ".cxx", ".mm":
-		return true
-	}
-	return false
-}
-
-func compileLLGoFiles(pkgDir string, spec *directive.FilesSpec, targetOS, targetFP, cacheDir, tmpDir string, enableLTO bool) ([]string, bool, error) {
-	extraFlags, err := native.ExpandFlags(spec.CFlags)
-	if err != nil {
-		return nil, false, err
-	}
-	if enableLTO {
-		extraFlags = append([]string{"-flto=thin", "-O2"}, extraFlags...)
-	}
-	var nativeCache string
-	if cacheDir != "" {
-		nativeCache = filepath.Join(cacheDir, "native")
-	}
-	objs := make([]string, 0, len(spec.Files))
-	hasCXX := false
-	for _, rel := range spec.Files {
-		srcPath := filepath.Join(pkgDir, filepath.FromSlash(rel))
-		if isCXXSourcePath(srcPath) {
-			hasCXX = true
-		}
-		obj, _, err := native.CompileUnit(native.CompileRequest{
-			WorkDir:    pkgDir,
-			SourcePath: srcPath,
-			Flags:      extraFlags,
-			TargetOS:   targetOS,
-			TargetFP:   targetFP,
-			CacheDir:   nativeCache,
-			TempDir:    tmpDir,
-		})
-		if err != nil {
-			return nil, false, err
-		}
-		objs = append(objs, obj)
-	}
-	return objs, hasCXX, nil
-}
-
 func collectNativeFiles(dir string) map[string][]byte {
-	wrapDir := filepath.Join(dir, "_wrap")
-	entries, err := os.ReadDir(wrapDir)
+	if dir == "" || strings.HasPrefix(dir, "<") {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
 	}
-	out := make(map[string][]byte)
+	var out map[string][]byte
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
 		}
-		if data, err := os.ReadFile(filepath.Join(wrapDir, e.Name())); err == nil {
-			out[e.Name()] = data
+		name := e.Name()
+		if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+			continue
+		}
+		ext := filepath.Ext(name)
+		if !native.IsNativeSourceExt(ext) && !native.IsNativeHeaderExt(ext) {
+			continue
+		}
+		if data, err := os.ReadFile(filepath.Join(dir, name)); err == nil {
+			if out == nil {
+				out = make(map[string][]byte)
+			}
+			out[name] = data
 		}
 	}
 	return out

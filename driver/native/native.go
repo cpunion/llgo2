@@ -1,5 +1,5 @@
 // Package native compiles per-TU C/C++/ObjC/Assembly companion sources
-// (LLGoFiles and cgo-generated C files) with Clang -MMD -MF header depfile
+// (same-directory sibling native files and cgo-generated C files) with Clang -MMD -MF header depfile
 // tracking and content-addressed .o caching.
 package native
 
@@ -105,7 +105,7 @@ func CompileUnit(req CompileRequest) (objPath string, cacheHit bool, err error) 
 	}
 	ext := strings.ToLower(filepath.Ext(req.SourcePath))
 	isCpp := ext == ".cpp" || ext == ".cc" || ext == ".cxx" || ext == ".mm"
-	isAsm := ext == ".s"
+	isAsm := ext == ".s" || ext == ".asm"
 
 	wantLTO := false
 	for _, f := range req.Flags {
@@ -219,7 +219,7 @@ func ExpandFlags(raw string) ([]string, error) {
 }
 
 // NormalizeLinkFlags converts bare library tokens (e.g. "c++" or "/opt/foo/bar"
-// from `LLGoPackage = "link: c++"`) into "-l..." / "-L..." linker flags while
+// ExpandLinkTokens expands shorthand linker tokens (e.g. `c++`) into "-l..." / "-L..." linker flags while
 // preserving flags ("-..."), archives, objects, and existing library file paths.
 func NormalizeLinkFlags(args []string) []string {
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {

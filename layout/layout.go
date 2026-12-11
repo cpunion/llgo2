@@ -25,7 +25,6 @@ type TypeLayout struct {
 	PtrBitmap   []byte  // 1 bit per GoWordSize slot in [0, PtrBytes)
 	HasPointers bool
 	HostLayout  bool // True when struct contains structs.HostLayout
-	LegacyC     bool // True when struct has legacy //llgo:cdecl / //llgo:type C
 }
 
 // Context is the single canonical layout calculator for a target.Spec.
@@ -60,7 +59,7 @@ func (c *Context) Sizeof(T types2.Type) int64 {
 
 // Offsetsof implements types2.Sizes.
 func (c *Context) Offsetsof(fields []*types2.Var) []int64 {
-	offsets, _, _, _ := c.layoutFields(fields, false, false)
+	offsets, _, _, _ := c.layoutFields(fields, false)
 	return offsets
 }
 
@@ -89,9 +88,8 @@ func (c *Context) compute(T types2.Type) *TypeLayout {
 	ptr := c.Spec.PointerSize
 	maxAlign := c.Spec.MaxAlign
 
-	// Check named-type LLGo attributes before stripping to Underlying().
+	// Check named-type LLGo calling-convention attributes before stripping to Underlying().
 	cc := c.Meta.TypeCallConv(T)
-	legacyC := c.Meta.IsLegacyCStruct(T)
 
 	// Check sync/atomic.align64 marker (8-byte alignment on 32-bit targets).
 	if isAtomicAlign64(T) {
@@ -190,11 +188,11 @@ func (c *Context) compute(T types2.Type) *TypeLayout {
 		for i := 0; i < t.NumFields(); i++ {
 			fields[i] = t.Field(i)
 		}
-		offsets, size, align, hasPtrs := c.layoutFields(fields, hostLayout, legacyC)
+		offsets, size, align, hasPtrs := c.layoutFields(fields, hostLayout)
 		var ptrBytes int64
 		var bm []byte
 		if hasPtrs {
-			ptrBytes, bm = c.buildStructBitmap(fields, offsets, legacyC)
+			ptrBytes, bm = c.buildStructBitmap(fields, offsets)
 		}
 		return &TypeLayout{
 			Size:        size,
@@ -204,7 +202,6 @@ func (c *Context) compute(T types2.Type) *TypeLayout {
 			PtrBitmap:   bm,
 			HasPointers: hasPtrs,
 			HostLayout:  hostLayout,
-			LegacyC:     legacyC,
 		}
 
 	default:
@@ -261,7 +258,8 @@ func (c *Context) pointerLayout(width int64) *TypeLayout {
 	}
 }
 
-func (c *Context) layoutFields(fields []*types2.Var, hostLayout, legacyC bool) (offsets []int64, size, align int64, hasPtrs bool) {
+func (c *Context) layoutFields(fields []*types2.Var, hostLayout bool) (offsets []int64, size, align int64, hasPtrs bool) {
+	_ = hostLayout
 	n := len(fields)
 	if n == 0 {
 		return nil, 0, 1, false
@@ -272,7 +270,7 @@ func (c *Context) layoutFields(fields []*types2.Var, hostLayout, legacyC bool) (
 	overflow := false
 	for i, f := range fields {
 		ft := f.Type()
-		fSize, fAlign, fHasPtr := c.fieldMetrics(ft, legacyC)
+		fSize, fAlign, fHasPtr := c.fieldMetrics(ft)
 		if fAlign > align {
 			align = fAlign
 		}
@@ -304,7 +302,7 @@ func (c *Context) layoutFields(fields []*types2.Var, hostLayout, legacyC bool) (
 	// gets 1 byte of protective trailing padding before final struct alignment
 	// so taking the address of the trailing field does not point past the object.
 	if off > 0 {
-		lastSize, _, _ := c.fieldMetrics(fields[n-1].Type(), legacyC)
+		lastSize, _, _ := c.fieldMetrics(fields[n-1].Type())
 		if lastSize == 0 {
 			if off == math.MaxInt64 {
 				return offsets, -1, align, hasPtrs
@@ -319,21 +317,7 @@ func (c *Context) layoutFields(fields []*types2.Var, hostLayout, legacyC bool) (
 	return offsets, size, align, hasPtrs
 }
 
-func (c *Context) fieldMetrics(ft types2.Type, legacyC bool) (size, align int64, hasPtr bool) {
-	// Legacy struct-level //llgo:cdecl on Wasm32 narrows pointer and uintptr fields to 4 bytes.
-	if legacyC && c.Spec.IsWasm32WideGo() {
-		switch u := ft.Underlying().(type) {
-		case *types2.Pointer:
-			return 4, 4, true
-		case *types2.Basic:
-			if u.Kind() == types2.Uintptr {
-				return 4, 4, false
-			}
-			if u.Kind() == types2.UnsafePointer {
-				return 4, 4, true
-			}
-		}
-	}
+func (c *Context) fieldMetrics(ft types2.Type) (size, align int64, hasPtr bool) {
 	fl := c.Layout(ft)
 	return fl.Size, fl.Align, fl.HasPointers
 }
@@ -352,7 +336,7 @@ func (c *Context) buildArrayBitmap(n int64, elem *TypeLayout, ptrBytes int64) []
 	return bm
 }
 
-func (c *Context) buildStructBitmap(fields []*types2.Var, offsets []int64, legacyC bool) (int64, []byte) {
+func (c *Context) buildStructBitmap(fields []*types2.Var, offsets []int64) (int64, []byte) {
 	word := c.Spec.GoWordSize
 	var maxPtrEnd int64
 	for i, f := range fields {
@@ -361,11 +345,6 @@ func (c *Context) buildStructBitmap(fields []*types2.Var, offsets []int64, legac
 			continue
 		}
 		pb := fl.PtrBytes
-		if legacyC && c.Spec.IsWasm32WideGo() {
-			if _, ok := f.Type().Underlying().(*types2.Pointer); ok {
-				pb = 4
-			}
-		}
 		if end := offsets[i] + pb; end > maxPtrEnd {
 			maxPtrEnd = end
 		}

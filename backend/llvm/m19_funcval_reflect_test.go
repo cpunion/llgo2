@@ -21,8 +21,7 @@ func cAbs(x int32) int32
 //go:linkname cStrlen C.strlen
 func cStrlen(p *byte) uintptr
 
-//go:linkname llgoCStr llgo.cstr
-func llgoCStr(s string) *byte
+func llgoCStr(s string) *byte { return unsafe.StringData(s + "\x00") }
 
 func topAdd(a, b int) int {
 	return a + b

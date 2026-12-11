@@ -19,8 +19,7 @@ import (
 func TestM10CABIStructByValueInterop(t *testing.T) {
 	tmp := t.TempDir()
 	pkgDir := filepath.Join(tmp, "app")
-	wrapDir := filepath.Join(pkgDir, "_wrap")
-	if err := os.MkdirAll(wrapDir, 0o755); err != nil {
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -48,8 +47,6 @@ Big cabi_scale_big(Big x, int64_t k) {
 	goSrc := `package main
 
 import "fmt"
-
-const LLGoFiles = "-O2: _wrap/cabi_demo.c"
 
 type Point struct {
 	X float64
@@ -86,7 +83,7 @@ func main() {
 	if err := os.WriteFile(filepath.Join(pkgDir, "go.mod"), []byte("module cabidemo\n\ngo 1.24\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(wrapDir, "cabi_demo.c"), []byte(cSrc), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(pkgDir, "cabi_demo.c"), []byte(cSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(pkgDir, "main.go"), []byte(goSrc), 0o644); err != nil {

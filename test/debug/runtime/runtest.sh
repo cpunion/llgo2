@@ -89,7 +89,7 @@ run_test_suite() {
 # Keep the mixed Go/C stack fixture separate: adding foreign calls to the large
 # variable-formatting fixture can change otherwise unrelated DWARF locations.
 run_test_suite './debug.out' "['main.go']"
-run_test_suite './debug-mixed.out' "['mixed/mixed.go', 'mixed/_wrap/mixed.c']" fault
+run_test_suite './debug-mixed.out' "['mixed/mixed.go', 'mixed/mixed.c']" fault
 
 llgo lldb -lldb "$LLDB_PATH" -- --batch "./debug.out" \
     -o 'script import os; info = llgo_plugin.inspect_target(lldb.target); (info.schema_version == 1 and info.runtime_layout_version == 2 and info.record_version == 1 and info.pointer_size == lldb.target.GetAddressByteSize() and info.byte_order != "unknown") or os._exit(1)' \

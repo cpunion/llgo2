@@ -2104,7 +2104,7 @@ void emit_module_epilogue(llgo2_session* sess,
     // on Mach-O/ELF without bloating LC_DYLD_EXPORTS_TRIE.
     if (!ul.isWasm() && (ul.isMachO() || ul.isELF())) {
         auto shouldKeepDefaultVis = [](const llvm::GlobalValue& gv, llvm::StringRef nm) -> bool {
-            if (gv.hasWeakAnyLinkage() || gv.hasWeakLinkage()) return true;
+            if (gv.hasWeakAnyLinkage() || gv.hasWeakLinkage() || gv.hasCommonLinkage()) return true;
             if (nm == "main" || nm == "_start" || nm == "WinMain" || nm == "DllMain" ||
                 nm == "__llgo2_go_type_hash" || nm == "runtime.llgo2GoTypeHash" ||
                 nm == "os.executablePath" || nm == "internal/cpu.__llgo2_init") {

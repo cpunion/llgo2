@@ -9,8 +9,6 @@ import (
 	_ "unsafe"
 )
 
-const LLGoFiles = "_wrap/probe.c"
-
 const (
 	// Let timer, TLS and allocator setup settle before measuring growth.
 	warmupIterations   = 32

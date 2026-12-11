@@ -5,8 +5,6 @@ import (
 	_ "unsafe"
 )
 
-const LLGoFiles = "_wrap/mixed.c"
-
 //go:linkname lldbMixedCall C.llgo_lldb_mixed_call
 func lldbMixedCall(value int32) int32
 

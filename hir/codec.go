@@ -32,29 +32,17 @@ func Encode(p *Package) ([]byte, error) {
 		lengths[i] = uint32(sec3.Len()) - start
 	}
 
-	// Sec 0: Package metadata + imports + LLGoFiles + string table.
+	// Sec 0: Package metadata + imports + string table.
 	var sec0 bytes.Buffer
 	writeStr(&sec0, p.Path)
 	writeStr(&sec0, p.Name)
 	writeStr(&sec0, p.GoVersion)
 	writeStr(&sec0, p.TargetFP)
 	writeStr(&sec0, p.ActionID)
-	sec0.WriteByte(byte(p.PkgKind))
-	writeStr(&sec0, p.PkgArg)
 	writeBool(&sec0, p.HasInit)
 	writeUvarint(&sec0, uint64(len(p.Imports)))
 	for _, imp := range p.Imports {
 		writeStr(&sec0, imp)
-	}
-	if p.LLGoFiles != nil {
-		writeBool(&sec0, true)
-		writeStr(&sec0, p.LLGoFiles.CFlags)
-		writeUvarint(&sec0, uint64(len(p.LLGoFiles.Files)))
-		for _, f := range p.LLGoFiles.Files {
-			writeStr(&sec0, f)
-		}
-	} else {
-		writeBool(&sec0, false)
 	}
 	writeUvarint(&sec0, uint64(len(p.Strings)))
 	for _, s := range p.Strings {
@@ -104,7 +92,14 @@ func Encode(p *Package) ([]byte, error) {
 		writeUvarint(&sec1, uint64(g.Name))
 		writeUvarint(&sec1, uint64(g.Sym))
 		writeUvarint(&sec1, uint64(g.Type))
-		writeBool(&sec1, g.Extern)
+		var gflags byte
+		if g.Extern {
+			gflags |= 1 << 0
+		}
+		if g.CoalesceLink {
+			gflags |= 1 << 1
+		}
+		sec1.WriteByte(gflags)
 		sec1.WriteByte(byte(g.Locality))
 		writeUvarint(&sec1, uint64(len(g.InitBytes)))
 		if len(g.InitBytes) > 0 {
@@ -249,8 +244,6 @@ func Open(data []byte) (*Reader, error) {
 	pkg.GoVersion = r0.readStr()
 	pkg.TargetFP = r0.readStr()
 	pkg.ActionID = r0.readStr()
-	pkg.PkgKind = directive.PackageKind(r0.readByte())
-	pkg.PkgArg = r0.readStr()
 	pkg.HasInit = r0.readBool()
 	nImp := int(r0.readUvarint())
 	if nImp > 0 {
@@ -258,15 +251,6 @@ func Open(data []byte) (*Reader, error) {
 		for i := 0; i < nImp; i++ {
 			pkg.Imports[i] = r0.readStr()
 		}
-	}
-	if r0.readBool() {
-		fs := &directive.FilesSpec{CFlags: r0.readStr()}
-		nf := int(r0.readUvarint())
-		fs.Files = make([]string, nf)
-		for i := 0; i < nf; i++ {
-			fs.Files[i] = r0.readStr()
-		}
-		pkg.LLGoFiles = fs
 	}
 	nStr := int(r0.readUvarint())
 	pkg.Strings = make([]string, nStr)
@@ -330,13 +314,19 @@ func Open(data []byte) (*Reader, error) {
 	if nGlobals > 0 {
 		pkg.Globals = make([]GlobalDesc, nGlobals)
 		for i := 0; i < nGlobals; i++ {
+			gid := GlobalID(r1.readUvarint())
+			gname := StrID(r1.readUvarint())
+			gsym := StrID(r1.readUvarint())
+			gtype := TypeID(r1.readUvarint())
+			gflags := r1.readByte()
 			g := GlobalDesc{
-				ID:       GlobalID(r1.readUvarint()),
-				Name:     StrID(r1.readUvarint()),
-				Sym:      StrID(r1.readUvarint()),
-				Type:     TypeID(r1.readUvarint()),
-				Extern:   r1.readBool(),
-				Locality: directive.Locality(r1.readByte()),
+				ID:           gid,
+				Name:         gname,
+				Sym:          gsym,
+				Type:         gtype,
+				Extern:       (gflags & (1 << 0)) != 0,
+				CoalesceLink: (gflags & (1 << 1)) != 0,
+				Locality:     directive.Locality(r1.readByte()),
 			}
 			initLen := int(r1.readUvarint())
 			if initLen > 0 {

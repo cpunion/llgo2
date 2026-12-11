@@ -58,11 +58,12 @@ type GlobalReloc struct {
 
 // GlobalDecl describes a package-level or imported global variable.
 type GlobalDecl struct {
-	Sym        string
-	Type       hir.TypeID
-	IsExternal bool
-	InitBytes  []byte        // Optional static little-endian constant initializer
-	InitRelocs []GlobalReloc // Optional pointer relocations inside InitBytes
+	Sym          string
+	Type         hir.TypeID
+	IsExternal   bool
+	CoalesceLink bool          // Go-owned 2-arg //go:linkname variable (zero-init coalesces across packages)
+	InitBytes    []byte        // Optional static little-endian constant initializer
+	InitRelocs   []GlobalReloc // Optional pointer relocations inside InitBytes
 }
 
 // VTableDecl describes a concrete-to-interface method dispatch table.

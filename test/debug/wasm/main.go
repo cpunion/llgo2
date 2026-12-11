@@ -5,8 +5,6 @@ import (
 	_ "unsafe"
 )
 
-const LLGoFiles = "_wrap/probe.cpp"
-
 //go:linkname cppProbe C.llgo_debug_cpp_probe
 func cppProbe(int32) int32
 
