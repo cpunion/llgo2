@@ -733,8 +733,11 @@ _Static_assert(offsetof(llgo2_synctest_bubble, total) == 8, "synctest_bubble.tot
 _Static_assert(offsetof(llgo2_synctest_bubble, running) == 16, "synctest_bubble.running ABI");
 #endif
 
-#define LLGO2_SELECT_MAX_WATCH 32
-#define LLGO2_SELECT_SHARDS    16
+#define LLGO2_SELECT_MAX_WATCH      32
+#define LLGO2_SELECT_SHARDS         16
+#define LLGO2_SELECT_SMALL_CASES    4
+#define LLGO2_SELECT_MAX_CASES      16
+#define LLGO2_RECVQ_SHARD_THRESHOLD 16u
 #define LLGO2_SELECT_RECV_MULTI ((void*)(uintptr_t)2)
 
 typedef struct __attribute__((aligned(64))) llgo2_select_shard {
@@ -873,6 +876,7 @@ typedef struct llgo2_chan {
     _Atomic uint8_t    has_select_waiters;
     _Atomic uint8_t    has_select_send_waiters;
     uint32_t           select_send_count;
+    _Atomic uint32_t   recvq_len;
     int64_t            elem_size;
     int64_t            cap;
     int64_t            count;
@@ -890,6 +894,22 @@ typedef struct llgo2_chan {
     llgo2_dstack_chunk*   dstack_cur;     // Lazily allocated Per-G LIFO data side-stack chunk (NULL if unused)
     llgo2_synctest_bubble* bubble;
 } llgo2_chan;
+
+// Pooled select state for parked multi-channel `select` (compact 4-case small
+// vs 16-case large; non-GC pooled per-M/global, explicitly GC-traced by
+// coro_mark_one while active so short-lived select goroutines allocate 0 GC bytes!).
+typedef struct llgo2_select_state {
+    struct llgo2_select_state* next;
+    llgo2_chan**               chs;
+    void**                     elem_bufs;
+    void*                    (*inline_elems)[3];
+    bool*                      oks;
+    llgo2_sudog*               sgs;
+    int64_t                    ncases;
+    int64_t                    winner;
+    uint8_t                    cap_cases;
+    uint8_t                    use_locks;
+} llgo2_select_state;
 
 #define LLGO2_CORO_CHUNK_CAP 256
 typedef struct llgo2_coro_chunk {
@@ -1318,6 +1338,9 @@ void  __llgo2_run_init_susp(void);
 void* __llgo2_coro_alloc_frame(int64_t size, int64_t ptrdata, uint64_t bitmap, void* resume_fn);
 LLGO2_RT_EXT void llgo2_cframe_free(void* frame);
 LLGO2_RT_EXT void llgo2_cframe_release_all(llgo2_cframe_chunk* cur);
+LLGO2_RT_EXT llgo2_select_state* llgo2_select_state_try_pop_small(void);
+LLGO2_RT_EXT llgo2_select_state* llgo2_select_state_alloc(int64_t ncases);
+LLGO2_RT_EXT void llgo2_select_state_release(llgo2_select_state* st);
 void  __llgo2_coro_init_hdr(void* frame, void* resume_fn);
 void  __llgo2_coro_scrub(void* frame, int64_t ptrdata);
 void  __llgo2_coro_set_susp_wb(void* frame, int64_t ptrdata);

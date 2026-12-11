@@ -767,6 +767,197 @@ LLGO2_RT_DEF void llgo2_cframe_release_all(llgo2_cframe_chunk* cur) {
     }
 }
 
+// --- Pooled Compact Select State (4-case small vs 16-case large, per-M TLS + capped global) ---
+
+typedef struct llgo2_select_state_small {
+    llgo2_select_state hdr;
+    llgo2_chan*        chs[LLGO2_SELECT_SMALL_CASES];
+    void*              elem_bufs[LLGO2_SELECT_SMALL_CASES];
+    void*              inline_elems[LLGO2_SELECT_SMALL_CASES][3];
+    bool               oks[LLGO2_SELECT_SMALL_CASES];
+    llgo2_sudog        sgs[LLGO2_SELECT_SMALL_CASES];
+} llgo2_select_state_small;
+
+typedef struct llgo2_select_state_large {
+    llgo2_select_state hdr;
+    llgo2_chan*        chs[LLGO2_SELECT_MAX_CASES];
+    void*              elem_bufs[LLGO2_SELECT_MAX_CASES];
+    void*              inline_elems[4][3];
+    bool               oks[LLGO2_SELECT_MAX_CASES];
+    llgo2_sudog        sgs[LLGO2_SELECT_MAX_CASES];
+} llgo2_select_state_large;
+
+#define LLGO2_SEL_TLS_SMALL_CAP    16
+#define LLGO2_SEL_GLOBAL_SMALL_MAX 64
+#define LLGO2_SEL_GLOBAL_LARGE_MAX 16
+
+static llgo2_fast_mutex    g_sel_pool_mu = { 0 };
+static llgo2_select_state* g_sel_small_pool = NULL;
+static int32_t             g_sel_small_count = 0;
+static llgo2_select_state* g_sel_large_pool = NULL;
+static int32_t             g_sel_large_count = 0;
+
+static LLGO2_TLS llgo2_select_state* tls_sel_small_free = NULL;
+static LLGO2_TLS int32_t             tls_sel_small_free_n = 0;
+
+static inline llgo2_select_state* sel_init_small(llgo2_select_state_small* s) {
+    s->hdr.next = NULL;
+    s->hdr.chs = s->chs;
+    s->hdr.elem_bufs = s->elem_bufs;
+    s->hdr.inline_elems = s->inline_elems;
+    s->hdr.oks = s->oks;
+    s->hdr.sgs = s->sgs;
+    s->hdr.ncases = 0;
+    s->hdr.winner = -1;
+    s->hdr.cap_cases = LLGO2_SELECT_SMALL_CASES;
+    s->hdr.use_locks = 0;
+    return &s->hdr;
+}
+
+static inline llgo2_select_state* sel_init_large(llgo2_select_state_large* l) {
+    l->hdr.next = NULL;
+    l->hdr.chs = l->chs;
+    l->hdr.elem_bufs = l->elem_bufs;
+    l->hdr.inline_elems = l->inline_elems;
+    l->hdr.oks = l->oks;
+    l->hdr.sgs = l->sgs;
+    l->hdr.ncases = 0;
+    l->hdr.winner = -1;
+    l->hdr.cap_cases = LLGO2_SELECT_MAX_CASES;
+    l->hdr.use_locks = 0;
+    return &l->hdr;
+}
+
+LLGO2_RT_DEF llgo2_select_state* llgo2_select_state_try_pop_small(void) {
+    llgo2_select_state* st = tls_sel_small_free;
+    if (__builtin_expect(st != NULL, 1)) {
+        tls_sel_small_free = st->next;
+        tls_sel_small_free_n--;
+        st->next = NULL;
+        return st;
+    }
+    return NULL;
+}
+
+LLGO2_RT_DEF llgo2_select_state* llgo2_select_state_alloc(int64_t ncases) {
+    if (ncases <= LLGO2_SELECT_SMALL_CASES) {
+        llgo2_select_state* st = llgo2_select_state_try_pop_small();
+        if (st != NULL) return st;
+
+        llgo2_fast_lock(&g_sel_pool_mu);
+        if (g_sel_small_pool != NULL) {
+            st = g_sel_small_pool;
+            g_sel_small_pool = st->next;
+            g_sel_small_count--;
+            st->next = NULL;
+            // Batch-refill up to 7 more small states into per-M TLS freelist.
+            for (int i = 0; i < 7 && g_sel_small_pool != NULL && tls_sel_small_free_n < LLGO2_SEL_TLS_SMALL_CAP; i++) {
+                llgo2_select_state* x = g_sel_small_pool;
+                g_sel_small_pool = x->next;
+                g_sel_small_count--;
+                LLGO2_TSAN_ACQUIRE(x);
+                x->next = tls_sel_small_free;
+                tls_sel_small_free = x;
+                tls_sel_small_free_n++;
+            }
+            llgo2_fast_unlock(&g_sel_pool_mu);
+            LLGO2_TSAN_ACQUIRE(st);
+            return st;
+        }
+        llgo2_fast_unlock(&g_sel_pool_mu);
+
+        llgo2_select_state_small* s = (llgo2_select_state_small*)calloc(1, sizeof(llgo2_select_state_small));
+        if (!s) {
+            fprintf(stderr, "fatal error: out of memory allocating small select state\n");
+            abort();
+        }
+        return sel_init_small(s);
+    }
+
+    llgo2_fast_lock(&g_sel_pool_mu);
+    if (g_sel_large_pool != NULL) {
+        llgo2_select_state* st = g_sel_large_pool;
+        g_sel_large_pool = st->next;
+        g_sel_large_count--;
+        st->next = NULL;
+        llgo2_fast_unlock(&g_sel_pool_mu);
+        LLGO2_TSAN_ACQUIRE(st);
+        return st;
+    }
+    llgo2_fast_unlock(&g_sel_pool_mu);
+
+    llgo2_select_state_large* l = (llgo2_select_state_large*)calloc(1, sizeof(llgo2_select_state_large));
+    if (!l) {
+        fprintf(stderr, "fatal error: out of memory allocating large select state\n");
+        abort();
+    }
+    return sel_init_large(l);
+}
+
+LLGO2_RT_DEF void llgo2_select_state_release(llgo2_select_state* st) {
+    if (!st) return;
+    int64_t nc = st->ncases;
+    if (__builtin_expect(nc > 0, 0)) {
+        if (nc > (int64_t)st->cap_cases) nc = (int64_t)st->cap_cases;
+        for (int64_t i = 0; i < nc; i++) {
+            st->chs[i] = NULL;
+            st->elem_bufs[i] = NULL;
+        }
+        int64_t ninl = nc < 4 ? nc : 4;
+        memset(st->inline_elems, 0, (size_t)ninl * sizeof(st->inline_elems[0]));
+        st->ncases = 0;
+    }
+    st->winner = -1;
+
+    if (st->cap_cases == LLGO2_SELECT_SMALL_CASES) {
+        st->next = tls_sel_small_free;
+        tls_sel_small_free = st;
+        tls_sel_small_free_n++;
+        if (__builtin_expect(tls_sel_small_free_n > LLGO2_SEL_TLS_SMALL_CAP, 0)) {
+            // Spill half (8 entries) to capped global pool so other Ms reuse them.
+            llgo2_select_state* spill[8];
+            int nspill = 0;
+            while (nspill < 8 && tls_sel_small_free != NULL) {
+                llgo2_select_state* x = tls_sel_small_free;
+                tls_sel_small_free = x->next;
+                tls_sel_small_free_n--;
+                x->next = NULL;
+                spill[nspill++] = x;
+            }
+            llgo2_select_state* to_free[8];
+            int nfree = 0;
+            llgo2_fast_lock(&g_sel_pool_mu);
+            for (int i = 0; i < nspill; i++) {
+                if (g_sel_small_count < LLGO2_SEL_GLOBAL_SMALL_MAX) {
+                    LLGO2_TSAN_RELEASE(spill[i]);
+                    spill[i]->next = g_sel_small_pool;
+                    g_sel_small_pool = spill[i];
+                    g_sel_small_count++;
+                } else {
+                    to_free[nfree++] = spill[i];
+                }
+            }
+            llgo2_fast_unlock(&g_sel_pool_mu);
+            for (int i = 0; i < nfree; i++) {
+                free(to_free[i]);
+            }
+        }
+        return;
+    }
+
+    llgo2_fast_lock(&g_sel_pool_mu);
+    if (g_sel_large_count < LLGO2_SEL_GLOBAL_LARGE_MAX) {
+        LLGO2_TSAN_RELEASE(st);
+        st->next = g_sel_large_pool;
+        g_sel_large_pool = st;
+        g_sel_large_count++;
+        llgo2_fast_unlock(&g_sel_pool_mu);
+        return;
+    }
+    llgo2_fast_unlock(&g_sel_pool_mu);
+    free(st);
+}
+
 static void cframe_pop_chunk_slow(llgo2_tls_state* tls, llgo2_cframe_hdr* top) {
     tls->cframe_top = top->prev;
     llgo2_cframe_chunk* nc = tls->cframe_cur;

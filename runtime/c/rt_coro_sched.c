@@ -23,7 +23,26 @@ static inline void coro_mark_one(llgo2_coro* c, void* wl_ptr, void (*mark_fn)(vo
     if (c->arg_ptr) mark_fn(wl_ptr, c->arg_ptr);
     if (c->leaf_arg0) mark_fn(wl_ptr, c->leaf_arg0);
     if (c->leaf_heap_buf) mark_fn(wl_ptr, c->leaf_heap_buf);
-    if (c->cached_sel_state) mark_fn(wl_ptr, c->cached_sel_state);
+    if (c->cached_sel_state) {
+        llgo2_select_state* st = (llgo2_select_state*)c->cached_sel_state;
+        int64_t nc = st->ncases;
+        if (nc > 0) {
+            if (nc > (int64_t)st->cap_cases) nc = (int64_t)st->cap_cases;
+            for (int64_t k = 0; k < nc; k++) {
+                if (st->chs[k]) mark_fn(wl_ptr, st->chs[k]);
+                void* eb = st->elem_bufs[k];
+                if (eb && !(k < 4 && eb == (void*)&st->inline_elems[k][0])) {
+                    mark_fn(wl_ptr, eb);
+                }
+            }
+            int64_t ninl = nc < 4 ? nc : 4;
+            for (int64_t k = 0; k < ninl; k++) {
+                for (int w = 0; w < 3; w++) {
+                    if (st->inline_elems[k][w]) mark_fn(wl_ptr, st->inline_elems[k][w]);
+                }
+            }
+        }
+    }
     if (c->leaf_has_ptr) {
         for (int k = 0; k < 4; k++) {
             void* p = (void*)(uintptr_t)c->leaf_buf[k];
@@ -111,7 +130,10 @@ static inline void coro_recycle_one(llgo2_coro* target) {
     target->frame = NULL;
     target->leaf_arg0 = NULL;
     target->leaf_heap_buf = NULL;
-    target->cached_sel_state = NULL;
+    if (target->cached_sel_state) {
+        llgo2_select_state_release((llgo2_select_state*)target->cached_sel_state);
+        target->cached_sel_state = NULL;
+    }
     if (target->dstack_cur) {
         llgo2_dstack_release_all(target->dstack_cur);
         target->dstack_cur = NULL;
@@ -1134,7 +1156,10 @@ static LLGO2_SCHED_TRAMP void llgo2_run_coro_chain(llgo2_m_state* my_m, llgo2_p*
             g->arg_ptr = NULL;
             g->leaf_arg0 = NULL;
             g->leaf_heap_buf = NULL;
-            g->cached_sel_state = NULL;
+            if (g->cached_sel_state) {
+                llgo2_select_state_release((llgo2_select_state*)g->cached_sel_state);
+                g->cached_sel_state = NULL;
+            }
             if (g->dstack_cur) {
                 llgo2_dstack_release_all(g->dstack_cur);
                 g->dstack_cur = NULL;

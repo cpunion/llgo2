@@ -173,6 +173,54 @@ static inline void chan_sudog_init(llgo2_sudog* sg, llgo2_coro* cur, llgo2_chan*
     sg->is_closed_wake = 0;
 }
 
+static inline void chan_recvq_push(llgo2_chan* ch, llgo2_sudog* sg) {
+    sudog_push(&ch->recvq_head, &ch->recvq_tail, sg);
+    uint32_t n = atomic_load_explicit(&ch->recvq_len, memory_order_relaxed);
+    atomic_store_explicit(&ch->recvq_len, n + 1u, memory_order_relaxed);
+}
+
+static inline void chan_recvq_unlink(llgo2_chan* ch, llgo2_sudog* sg) {
+    bool was_in = (sg->in_queue != 0);
+    sudog_unlink(&ch->recvq_head, &ch->recvq_tail, sg);
+    if (was_in) {
+        uint32_t n = atomic_load_explicit(&ch->recvq_len, memory_order_relaxed);
+        atomic_store_explicit(&ch->recvq_len, (ch->recvq_head == NULL || n == 0u) ? 0u : (n - 1u), memory_order_relaxed);
+    }
+}
+
+static inline llgo2_sudog* chan_recvq_pop_valid(llgo2_chan* ch) {
+    uint32_t popped = 0u;
+    while (ch->recvq_head != NULL) {
+        llgo2_sudog* sg = ch->recvq_head;
+        llgo2_sudog* nxt = sg->next;
+        __atomic_store_n(&ch->recvq_head, nxt, __ATOMIC_RELEASE);
+        if (nxt) {
+            nxt->prev = NULL;
+        } else {
+            ch->recvq_tail = NULL;
+        }
+        sg->prev = NULL;
+        sg->next = NULL;
+        sg->in_queue = 0;
+        popped++;
+        if (sg->select_done != NULL) {
+            uint32_t expected = 0u;
+            if (!atomic_compare_exchange_strong_explicit(
+                    sg->select_done, &expected, 1u,
+                    memory_order_acq_rel, memory_order_acquire)) {
+                continue;
+            }
+        }
+        uint32_t n = atomic_load_explicit(&ch->recvq_len, memory_order_relaxed);
+        atomic_store_explicit(&ch->recvq_len, (ch->recvq_head == NULL || n <= popped) ? 0u : (n - popped), memory_order_relaxed);
+        return sg;
+    }
+    if (popped > 0u) {
+        atomic_store_explicit(&ch->recvq_len, 0u, memory_order_relaxed);
+    }
+    return NULL;
+}
+
 // Locked non-blocking send attempt under ch->mu.
 // Returns: 1 = completed, 0 = not ready, -1 = closed, -2 = needs unlocked handoff_buf alloc.
 static inline int chan_try_send_locked(
@@ -181,7 +229,7 @@ static inline int chan_try_send_locked(
     *peer_to_wake = NULL;
     *notify_sel = false;
     if (ch->closed) return -1;
-    llgo2_sudog* r = sudog_pop_valid(&ch->recvq_head, &ch->recvq_tail);
+    llgo2_sudog* r = chan_recvq_pop_valid(ch);
     if (r != NULL) {
         *peer_to_wake = chan_deliver_to_recv_sudog(ch, r, val_ptr);
         return 1;
@@ -503,7 +551,7 @@ void __llgo2_chan_recv_blocking(void* chp, void* out_val_ptr, bool* out_ok_ptr) 
             llgo2_prof_coro_park(cur, 1u);
         }
         atomic_store_explicit(&cur->g_state, LLGO2_G_PARKING, memory_order_release);
-        sudog_push(&ch->recvq_head, &ch->recvq_tail, sg);
+        chan_recvq_push(ch, sg);
         chan_unlock(ch);
         select_wake_ch_if_needed(ch);
         if (__builtin_expect(park_m, 0)) {
@@ -539,22 +587,6 @@ static __attribute__((noinline)) int select_try_case_locked(
     return chan_try_recv_locked(ch, sc->elem, sc->recv_ok, false, peer_to_wake, notify_legacy_sel);
 }
 
-// GC-traced heap state for a parked multi-channel `select` (allocated at most once per G and reused!).
-// Pointer prefix [0 .. (2*16 + 12)*8): chs[0..15] + elem_bufs[0..15] + inline_elems[0..3][0..2] (44 ptr words).
-#ifndef LLGO2_SELECT_MAX_CASES
-#define LLGO2_SELECT_MAX_CASES 16
-#endif
-typedef struct llgo2_select_state {
-    llgo2_chan* chs[LLGO2_SELECT_MAX_CASES];       // GC-traced (bits 0..15)
-    void*       elem_bufs[LLGO2_SELECT_MAX_CASES]; // GC-traced (bits 16..31)
-    void*       inline_elems[4][3];                // GC-traced 24B inline elem buffers for first 4 cases (bits 32..43)
-    int64_t     ncases;
-    int64_t     winner;
-    bool        use_locks;
-    bool        oks[LLGO2_SELECT_MAX_CASES];
-    llgo2_sudog sgs[LLGO2_SELECT_MAX_CASES];
-} llgo2_select_state;
-
 static inline void select_scrub_state(llgo2_select_state* st, int64_t ncases) {
     for (int64_t i = 0; i < ncases; i++) {
         st->chs[i] = NULL;
@@ -564,6 +596,7 @@ static inline void select_scrub_state(llgo2_select_state* st, int64_t ncases) {
     if (n_inl > 0) {
         memset(st->inline_elems, 0, (size_t)n_inl * sizeof(st->inline_elems[0]));
     }
+    __atomic_store_n(&st->ncases, 0, __ATOMIC_RELEASE);
 }
 
 static inline void select_unlock_mus(llgo2_fast_mutex** lock_mus, uint8_t nmus, bool use_locks) {
@@ -618,7 +651,7 @@ int32_t __llgo2_coro_select_resume(void* child, int64_t* out_chosen, void** case
                 if (st->sgs[i].is_send) {
                     sudog_unlink(&ch->sendq_head, &ch->sendq_tail, &st->sgs[i]);
                 } else {
-                    sudog_unlink(&ch->recvq_head, &ch->recvq_tail, &st->sgs[i]);
+                    chan_recvq_unlink(ch, &st->sgs[i]);
                 }
             }
             chan_unlock(ch);
@@ -640,9 +673,9 @@ int32_t __llgo2_coro_select_resume(void* child, int64_t* out_chosen, void** case
             *dst_ok = st->oks[winner];
         }
     }
-    // Scrub pointers when result has already been copied (case_ptrs != NULL);
-    // park_m fallback (case_ptrs == NULL) scrubs right after copying cases[winner].elem!
-    if (case_ptrs != NULL) {
+    // Scrub pointers when result has already been copied (case_ptrs != NULL)
+    // or when unwinding via send-on-closed panic before park_m returns.
+    if (case_ptrs != NULL || closed_wake) {
         select_scrub_state(st, ncases);
     }
     cur->leaf_arg0 = NULL;
@@ -747,6 +780,7 @@ retry_lock_pass: ;
     uint8_t nmus = 0;
     bool any_ch = false;
     bool any_send = false;
+    bool any_sharded = false;
 
     for (int64_t i = 0; i < ncases; i++) {
         case_shard[i] = NULL;
@@ -767,14 +801,14 @@ retry_lock_pass: ;
             if (!has_send_same) {
                 llgo2_sudog_shard* shards = __atomic_load_n(&ch->recvq_shards, __ATOMIC_ACQUIRE);
                 if (!shards && !__atomic_load_n(&ch->closed, __ATOMIC_ACQUIRE) &&
-                    __atomic_load_n(&ch->recvq_head, __ATOMIC_ACQUIRE) != NULL) {
+                    atomic_load_explicit(&ch->recvq_len, memory_order_relaxed) >= LLGO2_RECVQ_SHARD_THRESHOLD) {
                     llgo2_sudog_shard* ns = (llgo2_sudog_shard*)__llgo2_alloc(
                         (int64_t)(LLGO2_SELECT_SHARDS * sizeof(llgo2_sudog_shard)));
                     if (ns) {
                         llgo2_wb_ptr((void**)&ch->recvq_shards, ns);
                         llgo2_sudog_shard* exp = NULL;
                         if (__atomic_compare_exchange_n(&ch->recvq_shards, &exp, ns, false,
-                                __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+                                __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
                             shards = ns;
                         } else {
                             shards = exp;
@@ -784,6 +818,7 @@ retry_lock_pass: ;
                 if (shards != NULL) {
                     case_shard[i] = &shards[pid_shard];
                     mu = &case_shard[i]->mu;
+                    any_sharded = true;
                 }
             }
         }
@@ -833,6 +868,11 @@ retry_lock_pass: ;
         for (uint8_t i = 0; i < nmus; i++) {
             llgo2_fast_lock(lock_mus[i]);
         }
+        // Full fence pairs with __llgo2_chan_close's seq_cst closed-store +
+        // mu.state==0 empty-shard skip (Dekker total order, zero lost wakeups).
+        if (any_sharded) {
+            atomic_thread_fence(memory_order_seq_cst);
+        }
     }
 
     // Re-poll all cases under locks in pseudo-random order.
@@ -845,6 +885,7 @@ retry_lock_pass: ;
             if (__atomic_load_n(&ch->closed, __ATOMIC_SEQ_CST)) {
                 LLGO2_TSAN_ACQUIRE(ch);
                 select_unlock_mus(lock_mus, nmus, use_locks);
+                if (sel_state != NULL) select_scrub_state(sel_state, ncases);
                 if (cases[idx].recv_ok) *cases[idx].recv_ok = false;
                 return idx;
             }
@@ -869,6 +910,7 @@ retry_lock_pass: ;
                 LLGO2_TSAN_RELEASE(ch);
             }
             select_unlock_mus(lock_mus, nmus, use_locks);
+            if (sel_state != NULL) select_scrub_state(sel_state, ncases);
             if (rc == -1) {
                 panic_throw_cstr("send on closed channel");
             }
@@ -891,6 +933,7 @@ retry_lock_pass: ;
                 select_unlock_mus(lock_mus, nmus, use_locks);
                 llgo2_coro* rg = chan_pop_sharded_recv(ch);
                 if (rg != NULL) {
+                    if (sel_state != NULL) select_scrub_state(sel_state, ncases);
                     coro_wake(rg);
                     return idx;
                 }
@@ -900,7 +943,7 @@ retry_lock_pass: ;
         }
     }
 
-    // Pass 3: Reuse per-G cached llgo2_select_state (or allocate once OUTSIDE locks!).
+    // Pass 3: Reuse per-G cached (or per-M TLS pooled small) llgo2_select_state!
     if (sel_state == NULL) {
         llgo2_select_state* cached = (llgo2_select_state*)cur->cached_sel_state;
         bool need_heap_elem = false;
@@ -911,11 +954,17 @@ retry_lock_pass: ;
                 break;
             }
         }
-        if (cached != NULL && !need_heap_elem) {
-            // Fast zero-alloc reuse right under held locks (zero alloc, zero lock re-entry!).
+        if (cached == NULL && ncases <= LLGO2_SELECT_SMALL_CASES && !need_heap_elem) {
+            cached = llgo2_select_state_try_pop_small();
+            if (cached != NULL) {
+                cur->cached_sel_state = cached;
+            }
+        }
+        if (cached != NULL && (int64_t)cached->cap_cases >= ncases && !need_heap_elem) {
+            // Fast zero-alloc reuse right under held locks (0 GC alloc, 0 lock re-entry!).
             sel_state = cached;
-            sel_state->ncases = ncases;
             sel_state->winner = -1;
+            __atomic_store_n(&sel_state->ncases, ncases, __ATOMIC_RELEASE);
             for (int64_t i = 0; i < ncases; i++) {
                 llgo2_chan* ch = (llgo2_chan*)cases[i].ch;
                 llgo2_wb_ptr((void**)&sel_state->chs[i], ch);
@@ -932,17 +981,18 @@ retry_lock_pass: ;
             }
         } else {
             select_unlock_mus(lock_mus, nmus, use_locks);
+            if (cached != NULL && (int64_t)cached->cap_cases < ncases) {
+                cur->cached_sel_state = NULL;
+                llgo2_select_state_release(cached);
+                cached = NULL;
+            }
             sel_state = cached;
             if (sel_state == NULL) {
-                sel_state = (llgo2_select_state*)__llgo2_alloc_gc(
-                    (int64_t)sizeof(llgo2_select_state),
-                    (int64_t)((2u * LLGO2_SELECT_MAX_CASES + 12u) * sizeof(void*)),
-                    0xFFFFFFFFFFFULL);
+                sel_state = llgo2_select_state_alloc(ncases);
                 cur->cached_sel_state = sel_state;
             }
-            LLGO2_GC_ROOT1(sel_state);
-            sel_state->ncases = ncases;
             sel_state->winner = -1;
+            __atomic_store_n(&sel_state->ncases, ncases, __ATOMIC_RELEASE);
             for (int64_t i = 0; i < ncases; i++) {
                 llgo2_chan* ch = (llgo2_chan*)cases[i].ch;
                 llgo2_wb_ptr((void**)&sel_state->chs[i], ch);
@@ -965,7 +1015,6 @@ retry_lock_pass: ;
                     sel_state->elem_bufs[i] = NULL;
                 }
             }
-            LLGO2_GC_UNROOT1();
             goto retry_lock_pass;
         }
     }
@@ -989,7 +1038,7 @@ retry_lock_pass: ;
         } else if (cases[i].is_send) {
             sudog_push(&ch->sendq_head, &ch->sendq_tail, sg);
         } else {
-            sudog_push(&ch->recvq_head, &ch->recvq_tail, sg);
+            chan_recvq_push(ch, sg);
         }
     }
 
@@ -1115,6 +1164,9 @@ void __llgo2_chan_close(void* chp) {
     for (;;) {
         int nw = 0;
         chan_close_drain_recvq_batch(&ch->recvq_head, &ch->recvq_tail, ch->elem_size, to_wake, &nw);
+        if (ch->recvq_head == NULL) {
+            atomic_store_explicit(&ch->recvq_len, 0u, memory_order_relaxed);
+        }
         while (nw < 64) {
             llgo2_sudog* s = sudog_pop_valid(&ch->sendq_head, &ch->sendq_tail);
             if (!s) break;
@@ -1130,9 +1182,13 @@ void __llgo2_chan_close(void* chp) {
         chan_lock(ch);
     }
     // Also drain any sharded recvq waiters on broadcast/cancel channels (zero nested locks!).
-    llgo2_sudog_shard* rshards = __atomic_load_n(&ch->recvq_shards, __ATOMIC_ACQUIRE);
+    llgo2_sudog_shard* rshards = __atomic_load_n(&ch->recvq_shards, __ATOMIC_SEQ_CST);
     if (rshards != NULL) {
         for (int si = 0; si < LLGO2_SELECT_SHARDS; si++) {
+            if (atomic_load_explicit(&rshards[si].mu.state, memory_order_seq_cst) == 0u &&
+                __atomic_load_n(&rshards[si].head, __ATOMIC_ACQUIRE) == NULL) {
+                continue;
+            }
             for (;;) {
                 int nw = 0;
                 llgo2_fast_lock(&rshards[si].mu);
