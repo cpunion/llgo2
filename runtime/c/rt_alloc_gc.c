@@ -3400,6 +3400,21 @@ void __llgo2_cleanup_wait_empty(void) {
 
 void __llgo2_call_fv0(void* fv) { llgo2_call_fv0(fv); }
 
+static _Atomic uintptr_t g_gc_pool_cleanup_fv = 0;
+
+void __llgo2_gc_register_pool_cleanup(void* fv) {
+    atomic_store_explicit(&g_gc_pool_cleanup_fv, (uintptr_t)fv, memory_order_release);
+}
+
+static inline void gc_run_pool_cleanup_stw(void) {
+#if !(defined(LLGO2_TSAN) && LLGO2_TSAN)
+    void* fv = (void*)atomic_load_explicit(&g_gc_pool_cleanup_fv, memory_order_acquire);
+    if (fv != NULL) {
+        llgo2_call_fv0(fv);
+    }
+#endif
+}
+
 void __llgo2_call_finalizer(void* fv, uintptr_t arg0, uintptr_t arg1, int64_t ret_size) {
     if (!fv) return;
     void* code = *(void**)fv;
@@ -3581,6 +3596,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_stw_enter(gc_stw_state*
                     still_safe = false;
                 }
                 if (still_safe) {
+                    atomic_store_explicit(&g_gc_stw_owner_tls, (uintptr_t)&__llgo2_tls, memory_order_relaxed);
                     LLGO2_TSAN_ACQUIRE(&g_gc_stw_active);
                     break;
                 }
@@ -3604,6 +3620,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_stw_enter(gc_stw_state*
     SCHED_LOCK();
     __llgo2_coro_pool_lock();
     llgo2_m_states_lock();
+    atomic_store_explicit(&g_gc_stw_owner_tls, (uintptr_t)&__llgo2_tls, memory_order_relaxed);
 #endif
 }
 
@@ -3616,6 +3633,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) uint64_t gc_stw_leave_keep_hard
     // Leave __llgo2_preempt_flag set so cooperative coro loops returning from
     // runtime.GC() still observe pending sysmon preemption ticks (__llgo2_yield
     // clears __llgo2_preempt_flag on the next poll).
+    atomic_store_explicit(&g_gc_stw_owner_tls, 0u, memory_order_relaxed);
     LLGO2_TSAN_RELEASE(&g_gc_stw_active);
     atomic_store_explicit(&g_gc_stw_active, 0u, memory_order_release);
 #if LLGO2_HAS_PTHREAD
@@ -3854,6 +3872,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
     if (concurrent) {
         // ======================= STW 1: Mark Setup & Root Scan =======================
         gc_stw_enter(&stw, false);
+        gc_run_pool_cleanup_stw();
         for (llgo2_tls_mcache* mc = g_gc_mcaches; mc != NULL; mc = mc->next) {
             gc_flush_mcache_stats_stw(mc);
             mc->wb_len = 0;
@@ -3882,6 +3901,9 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
 
     // =================== STW (Full Sync Mark OR STW2 Termination) ====================
     gc_stw_enter(&stw, caller_is_mutator);
+    if (!concurrent) {
+        gc_run_pool_cleanup_stw();
+    }
 
     // Flush per-thread accounting, drain per-thread WB buffers (STW2), and detach active spans.
     uintptr_t min_a = atomic_load_explicit(&g_gc_min_addr, memory_order_acquire);

@@ -693,6 +693,12 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	pruneReflect := false
 	needFieldTrack := req.FieldTrackSym != "" && HasGoExperiment("fieldtrack") && len(pkgs) > 0
 	var ftReachRep *reach.Report
+	bkKeySuffix := ""
+	if ck, ok := req.Backend.(backend.CacheKeyer); ok {
+		if bkKey := ck.BackendCacheKey(req.Target); bkKey != "" && bkKey != "llvm" {
+			bkKeySuffix = "_bk_" + bkKey
+		}
+	}
 	pgoKeySuffix := ""
 	if req.Opts.PGOGenDir != "" {
 		ph := sha256.Sum256([]byte("gen:" + req.Opts.PGOGenDir))
@@ -793,6 +799,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 							}
 							if useLTO {
 								okKey += "_lto"
+							}
+							if bkKeySuffix != "" {
+								okKey += bkKeySuffix
 							}
 							if _, ohit := cache.LookupObjs(okKey); !ohit {
 								allNonEntryCached = false
@@ -1010,6 +1019,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			if pgoKeySuffix != "" {
 				objKey += pgoKeySuffix
 			}
+			if bkKeySuffix != "" {
+				objKey += bkKeySuffix
+			}
 			objKeysByPath[pf.ImportPath] = objKey
 			if !(req.Opts.EmitIR && !pf.IsStd) {
 				if cached, hit := cache.LookupObjs(objKey); hit {
@@ -1063,6 +1075,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		}
 		if pgoKeySuffix != "" {
 			objKey += pgoKeySuffix
+		}
+		if bkKeySuffix != "" {
+			objKey += bkKeySuffix
 		}
 		objKeysByPath[pf.ImportPath] = objKey
 		if !(req.Opts.EmitIR && !pf.IsStd) {
@@ -1586,7 +1601,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		}
 	}
 	if needStdHooks {
-		hooksKey := "stdhooks_v2_" + hex.EncodeToString(func() []byte { s := sha256.Sum256([]byte(targetFP)); return s[:8] }())
+		hooksKey := "stdhooks_v2_" + hex.EncodeToString(func() []byte { s := sha256.Sum256([]byte(targetFP)); return s[:8] }()) + bkKeySuffix
 		if cachedHooks, hit := cache.LookupObj(hooksKey); hit {
 			objFiles = append(objFiles, cachedHooks)
 		} else if llComp, ok := req.Backend.(backend.LLCompiler); ok {

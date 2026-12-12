@@ -1072,7 +1072,7 @@ retry_lock_pass: ;
         if (winner >= 0 && winner < ncases && !cases[winner].is_send) {
             llgo2_chan* wch = sel_state->chs[winner];
             if (wch && wch->elem_size > 0 && cases[winner].elem && sel_state->elem_bufs[winner]) {
-                memcpy(cases[winner].elem, sel_state->elem_bufs[winner], (size_t)wch->elem_size);
+                llgo2_chan_copy(cases[winner].elem, sel_state->elem_bufs[winner], wch->elem_size, wch->elem_has_ptr);
             }
             if (cases[winner].recv_ok) {
                 *cases[winner].recv_ok = sel_state->oks[winner];

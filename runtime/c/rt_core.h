@@ -1097,6 +1097,7 @@ LLGO2_RT_EXT llgo2_coro       g_main_coro;
 LLGO2_RT_EXT _Atomic uint32_t g_gmp_active;
 extern _Atomic uint32_t __llgo2_gc_stw_active;
 #define g_gc_stw_active __llgo2_gc_stw_active
+LLGO2_RT_EXT _Atomic uintptr_t g_gc_stw_owner_tls;
 #ifndef LLGO2_GC_CC
 #if defined(__clang__) && !defined(__wasm__) && (defined(__aarch64__) || defined(__x86_64__))
 #define LLGO2_GC_CC __attribute__((noinline, preserve_all))
@@ -1367,7 +1368,10 @@ void  __llgo2_sleep_park_commit(void* coro_ptr);
 void  __llgo2_sleep_wake_coro(void* coro_ptr);
 void* __llgo2_netpoll_open_ex(uintptr_t fd, int32_t* out_errno);
 void  __llgo2_netpoll_wait_canceled(void* ctx, int32_t mode);
+void  __llgo2_netpoll_retain(void* ctx);
+void  __llgo2_netpoll_release(void* ctx);
 void  __llgo2_netpoll_wake_deadline(void* ctx, int32_t mode);
+void  __llgo2_gc_register_pool_cleanup(void* fv);
 intptr_t __llgo2_netpoll_wait(void* ctx, int32_t mode);
 void  __llgo2_rt_exit_main(void);
 void  __llgo2_exit_fast(int32_t code);

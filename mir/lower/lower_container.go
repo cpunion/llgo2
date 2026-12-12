@@ -26,15 +26,13 @@ func (rw *funcRewriter) lowerContainerOp(v *mir.Value, origArgs []mir.ValueID) m
 		if strTid == 0 {
 			strTid = l.tidString
 		}
-		outSlot := rw.emitEntryAlloca(strTid, 0, ".strc", true)
+		outSlot := rw.emitEntryAllocaFlags(strTid, 0, ".strc", mir.FlagNoZeroInit|mir.FlagNoGCRoot)
 		ap := rw.emitFieldExtract(a, 0, l.tidUnsafePtr)
 		al := rw.emitToI64(rw.emitFieldExtract(a, 1, l.tidInt))
 		bp := rw.emitFieldExtract(b, 0, l.tidUnsafePtr)
 		bl := rw.emitToI64(rw.emitFieldExtract(b, 1, l.tidInt))
 		rw.emitCall("__llgo2_str_concat", l.tidVoid, outSlot, ap, al, bp, bl)
-		res := rw.emitLoad(outSlot, strTid)
-		rw.clearScratch(outSlot, strTid)
-		return res
+		return rw.emitLoad(outSlot, strTid)
 
 	case mir.OpStringEq:
 		a := rw.dataArg(origArgs[0])
@@ -278,7 +276,7 @@ func (rw *funcRewriter) lowerSliceIndex(v *mir.Value, origArgs []mir.ValueID) mi
 		if !skipBounds {
 			rw.emitIndexBounds(idxWord, idxOrigTid, rw.emitConstInt(l.tidInt, arrLen))
 		}
-		tmp := rw.emitEntryAlloca(svTid, 0, ".arridx", true)
+		tmp := rw.emitEntryAllocaFlags(svTid, 0, ".arridx", mir.FlagNoZeroInit|mir.FlagNoGCRoot)
 		rw.emitStore(tmp, sv)
 		elemTid := svTd.Elem
 		if elemTid == 0 {
@@ -603,6 +601,7 @@ func (rw *funcRewriter) lowerSliceAppend(v *mir.Value, origArgs []mir.ValueID) m
 			rw.emitStore(tmp, sv)
 			emitSliceGrow(tmp)
 			heapSlice := rw.emitLoad(tmp, sliceTid)
+			rw.clearScratch(tmp, sliceTid)
 			heapMem := rw.curMem
 			rw.setJump(heapGrowBB, growMergeBB)
 
@@ -622,6 +621,7 @@ func (rw *funcRewriter) lowerSliceAppend(v *mir.Value, origArgs []mir.ValueID) m
 		rw.emitStore(tmp, sv)
 		emitSliceGrow(tmp)
 		grownSlice = rw.emitLoad(tmp, sliceTid)
+		rw.clearScratch(tmp, sliceTid)
 		growEndMem = rw.curMem
 		rw.setJump(growBB, joinBB)
 	}
@@ -854,7 +854,9 @@ func (rw *funcRewriter) lowerSliceAppendSlice(v *mir.Value, origArgs []mir.Value
 		tmp := rw.emitEntryAlloca(sliceTid, 0, ".apps.tmp", true)
 		rw.emitStore(tmp, dst)
 		rw.emitCall("__llgo2_slice_append_slice", l.tidVoid, tmp, srcPtr, srcLen, rw.emitConstInt(l.tidI64, 0))
-		return rw.emitLoad(tmp, sliceTid)
+		res := rw.emitLoad(tmp, sliceTid)
+		rw.clearScratch(tmp, sliceTid)
+		return res
 	}
 	oldPtr := rw.emitFieldExtract(dst, 0, l.tidUnsafePtr)
 	oldLen := rw.emitToI64(rw.emitFieldExtract(dst, 1, l.tidInt))
@@ -941,6 +943,7 @@ func (rw *funcRewriter) lowerSliceAppendSlice(v *mir.Value, origArgs []mir.Value
 			tmp, srcPtr, srcLen, rw.emitConstInt(l.tidI64, encEsz))
 	}
 	grownSlice := rw.emitLoad(tmp, sliceTid)
+	rw.clearScratch(tmp, sliceTid)
 	growEndMem := rw.curMem
 	rw.setJump(growBB, joinBB)
 
@@ -1351,9 +1354,17 @@ func (rw *funcRewriter) lowerChanSelect(v *mir.Value, origArgs []mir.ValueID) mi
 	}
 	ncases := nData / 3
 	casesPtr := rw.emitConstNil(l.tidUnsafePtr)
+	var casesArr mir.ValueID = mir.NoValue
+	var casesArrTid hir.TypeID
+	type selSendScratch struct {
+		slot mir.ValueID
+		tid  hir.TypeID
+	}
+	var sendScratches []selSendScratch
 	if ncases > 0 {
 		arrTid := l.internArray(l.tidSelectCase, int64(ncases))
-		casesArr := rw.emitEntryAlloca(arrTid, 0, "sel.cases", true)
+		casesArrTid = arrTid
+		casesArr = rw.emitEntryAlloca(arrTid, 0, "sel.cases", true)
 		for k := 0; k < ncases; k++ {
 			isSend := ((uint64(v.AuxInt) >> uint(k)) & 1) != 0
 			chV := rw.dataArg(origArgs[3*k+0])
@@ -1367,6 +1378,9 @@ func (rw *funcRewriter) lowerChanSelect(v *mir.Value, origArgs []mir.ValueID) mi
 						sendTmp := rw.emitEntryAlloca(vTid, 0, "sel.send", true)
 						rw.emitStore(sendTmp, rw.dataArg(vOld))
 						elemPtr = sendTmp
+						if pd, _ := l.typeGC(vTid); pd > 0 {
+							sendScratches = append(sendScratches, selSendScratch{slot: sendTmp, tid: vTid})
+						}
 					}
 				}
 			} else {
@@ -1393,6 +1407,12 @@ func (rw *funcRewriter) lowerChanSelect(v *mir.Value, origArgs []mir.ValueID) mi
 	}
 	chosen := rw.emitCall("__llgo2_selectgo", l.tidI64,
 		casesPtr, rw.emitConstInt(l.tidI64, int64(ncases)), rw.emitConstBool(false))
+	for _, ss := range sendScratches {
+		rw.clearScratch(ss.slot, ss.tid)
+	}
+	if casesArr != mir.NoValue {
+		rw.clearScratch(casesArr, casesArrTid)
+	}
 	resTid := v.Type
 	if resTid == 0 {
 		resTid = l.tidI64
@@ -1418,7 +1438,17 @@ func (rw *funcRewriter) lowerCopy(v *mir.Value, origArgs []mir.ValueID) mir.Valu
 		esz = 1
 	}
 	nBytes := rw.emit(mir.OpMul, l.tidI64, 0, "", 0, n, rw.emitConstInt(l.tidI64, esz))
-	rw.emitIntrinsic("llgo2.memmove", l.tidVoid, dstPtr, srcPtr, nBytes)
+	elemHasPtr := false
+	if dstTd := l.typeDesc(rw.orig.Values[origArgs[0]].Type); dstTd != nil && dstTd.Kind == hir.TypeSlice && dstTd.Elem > 0 {
+		if pd, _ := l.typeGC(dstTd.Elem); pd > 0 {
+			elemHasPtr = true
+		}
+	}
+	if elemHasPtr && !l.ti.isWasm && !l.ti.isEmbedded {
+		rw.emitIntrinsic("llgo2.wb_memmove", l.tidVoid, dstPtr, srcPtr, nBytes)
+	} else {
+		rw.emitIntrinsic("llgo2.memmove", l.tidVoid, dstPtr, srcPtr, nBytes)
+	}
 	resTid := v.Type
 	if resTid == 0 {
 		resTid = l.tidInt

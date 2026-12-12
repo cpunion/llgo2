@@ -143,6 +143,9 @@ func (b *Backend) releaseSession(s *C.llgo2_session) {
 	b.mu.Unlock()
 }
 
+// BackendCacheKey identifies the LLVM 22 backend in shared driver caches.
+func (b *Backend) BackendCacheKey(*target.Spec) string { return "llvm" }
+
 // CompileUnit encodes unit to Low-MIR wire bytes and invokes the LLVM 22 C++20
 // shim in a SINGLE CGo call. Safe for concurrent calls across goroutines.
 func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backend.Result, error) {

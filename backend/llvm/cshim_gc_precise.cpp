@@ -191,7 +191,7 @@ bool isThrowOnlyRuntimeCallee(const llvm::Function* Callee) {
            N == "__llgo2_panic_bounds" ||
            N == "__llgo2_panic_bounds_u" ||
            N == "__llgo2_panic_slice_bounds" ||
-           N == "__llgo2_panic_divide" ||
+           N == "__llgo2_panic_div0" ||
            N == "__llgo2_panic_wrap" ||
            N == "__llgo2_panic_shift" ||
            N == "__llgo2_panic_type_assert" ||

@@ -1566,8 +1566,10 @@ void emit_indirect_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv,
     if (isClosure) {
         llvm::Value* fv = llvals[fctx.arg_of(wv, 0)];
         if (!fv || !fv->getType()->isPointerTy()) return;
-        auto* isNull = builder.CreateICmpEQ(fv, llvm::ConstantPointerNull::get(ptrTy));
-        emit_trap_if(fctx, isNull, "__llgo2_panic_nil", {}, "cl.nil");
+        if ((wv.flags & FlagNonNil) == 0) {
+            auto* isNull = builder.CreateICmpEQ(fv, llvm::ConstantPointerNull::get(ptrTy));
+            emit_trap_if(fctx, isNull, "__llgo2_panic_nil", {}, "cl.nil");
+        }
         leadingPtr = fv;
         userArgStart = 1;
     } else {

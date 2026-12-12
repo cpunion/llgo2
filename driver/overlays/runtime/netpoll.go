@@ -20,7 +20,9 @@ func pollOpen(fd uintptr) (uintptr, int) {
 //go:linkname pollClose internal/poll.runtime_pollClose
 func pollClose(ctx uintptr) {
 	if ctx != 0 {
-		rtNetpollClose(unsafe.Pointer(ctx))
+		p := unsafe.Pointer(ctx)
+		cancelNetpollDeadlineTimers(p)
+		rtNetpollClose(p)
 	}
 }
 
@@ -34,9 +36,7 @@ func pollSetDeadline(ctx uintptr, d int64, mode int) {
 	if ctx != 0 {
 		p := unsafe.Pointer(ctx)
 		rtNetpollSetDeadline(p, d, int32(mode))
-		if d > 0 {
-			armNetpollDeadlineTimer(p, d, int32(mode))
-		}
+		updateNetpollDeadlineTimer(p, d, int32(mode))
 	}
 }
 

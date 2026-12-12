@@ -383,7 +383,7 @@ func rewriteFuncDefer(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, voi
 
 							rw.curBlk = callBB
 							rw.curMem = loopMem
-							rw.emit(mir.OpCallClosure, l.tidVoid, int64(voidSigTid), "", 0, fv, rw.curMem)
+							rw.emit(mir.OpCallClosure, l.tidVoid, int64(voidSigTid), "", mir.FlagNonNil, fv, rw.curMem)
 							callMem := rw.curMem
 							rw.setJump(callBB, loopBB)
 
@@ -483,7 +483,7 @@ func rewriteFuncDefer(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, voi
 				if recTid == 0 {
 					recTid = l.tidIface
 				}
-				tmp := rw.emitEntryAllocaFlags(recTid, 0, ".rec.tmp", mir.FlagNoZeroInit)
+				tmp := rw.emitEntryAllocaFlags(recTid, 0, ".rec.tmp", mir.FlagNoZeroInit|mir.FlagNoGCRoot)
 				if v.AuxInt == 1 && (ehCatchSlot != mir.NoValue || (!l.ti.isEmbedded && panicFrameAlloca != mir.NoValue)) {
 					recSlot := ehCatchSlot
 					if recSlot == mir.NoValue {
