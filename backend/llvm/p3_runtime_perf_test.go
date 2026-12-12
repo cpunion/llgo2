@@ -3,18 +3,33 @@
 package llvm_test
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xgo-dev/llgo2/backend"
 	"github.com/xgo-dev/llgo2/backend/llvm"
 	"github.com/xgo-dev/llgo2/driver"
 	"github.com/xgo-dev/llgo2/target"
 )
+
+func runBoundedTestBinary(t *testing.T, bin string, timeout time.Duration) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin)
+	cmd.Env = append(os.Environ(), "GOMEMLIMIT=512MiB")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s failed: err=%v\n%s", filepath.Base(bin), err, string(out))
+	}
+	return string(out)
+}
 
 func TestP3RuntimeOptimizations(t *testing.T) {
 	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
@@ -175,12 +190,70 @@ func testNoScanMapAndReflect() {
 	}
 }
 
+type deferGuardCtx struct {
+	mu1 sync.Mutex
+	mu2 sync.Mutex
+	rw  sync.RWMutex
+	val int64
+}
+
+//go:noinline
+func (c *deferGuardCtx) addPair(delta int64, doPanic bool) int64 {
+	c.mu1.Lock()
+	c.mu2.Lock()
+	defer c.mu2.Unlock()
+	defer c.mu1.Unlock()
+	c.val += delta
+	if doPanic {
+		panic("boom-under-lock")
+	}
+	return c.val
+}
+
+//go:noinline
+func (c *deferGuardCtx) readRW() int64 {
+	c.rw.RLock()
+	defer c.rw.RUnlock()
+	return c.val
+}
+
+func testDeferMutexNosuspendStress() {
+	var ctx deferGuardCtx
+	var wg sync.WaitGroup
+	const workers = 4
+	const iters = 200
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				ctx.addPair(1, false)
+				_ = ctx.readRW()
+			}
+			// Verify DWARF-EH unwind out of a defer-guarded Mutex restores nosuspend depth cleanly.
+			func() {
+				defer func() {
+					if r := recover(); r == nil {
+						panic("expected panic under lock")
+					}
+				}()
+				ctx.addPair(0, true)
+			}()
+		}(w)
+	}
+	wg.Wait()
+	if ctx.val != workers*iters {
+		panic(fmt.Sprintf("deferGuardCtx val=%d want=%d", ctx.val, workers*iters))
+	}
+}
+
 func main() {
 	testStringAndRuneFastPaths()
 	testEnvCacheConsistency()
 	testGoschedCoroBurstAndRingChan()
 	testBurstScavengeAndFreeOSMemory()
 	testNoScanMapAndReflect()
+	testDeferMutexNosuspendStress()
 	fmt.Println("P3_RUNTIME_OPT_OK")
 }
 `
@@ -209,8 +282,228 @@ func main() {
 	}); err != nil {
 		t.Fatalf("BuildModule: %v", err)
 	}
-	out, err := exec.Command(bin).CombinedOutput()
-	if err != nil || !strings.Contains(string(out), "P3_RUNTIME_OPT_OK") {
-		t.Fatalf("p3rt failed: err=%v\n%s", err, string(out))
+	out := runBoundedTestBinary(t, bin, 30*time.Second)
+	if !strings.Contains(out, "P3_RUNTIME_OPT_OK") {
+		t.Fatalf("p3rt unexpected output:\n%s", out)
+	}
+}
+
+func TestP3SignalZeroPollingAndDelivery(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("SIGUSR1 netpoll self-pipe test is Unix-specific")
+	}
+	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	modDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/p3sig\n\ngo 1.25\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const src = `package main
+
+import (
+	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+)
+
+func main() {
+	ch := make(chan os.Signal, 8)
+	signal.Notify(ch, syscall.SIGUSR1)
+
+	// Let os/signal.loop sit idle parked on kqueue/epoll (0 Hz) and verify
+	// negligible CPU usage (no 10 kHz busy polling), then verify rapid delivery.
+	time.Sleep(20 * time.Millisecond) // let loop goroutine reach netpoll park
+	var r1, r2 syscall.Rusage
+	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &r1)
+	time.Sleep(150 * time.Millisecond)
+	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &r2)
+	cpuUs := (r2.Utime.Sec-r1.Utime.Sec)*1e6 + (int64(r2.Utime.Usec)-int64(r1.Utime.Usec)) +
+		(r2.Stime.Sec-r1.Stime.Sec)*1e6 + (int64(r2.Stime.Usec)-int64(r1.Stime.Usec))
+	if cpuUs > 40000 { // 40ms ceiling over 150ms wall (0 Hz uses <1ms)
+		panic(fmt.Sprintf("os/signal idle burned too much CPU: %d us over 150ms", cpuUs))
+	}
+
+	pid := os.Getpid()
+	for i := 0; i < 5; i++ {
+		if err := syscall.Kill(pid, syscall.SIGUSR1); err != nil {
+			panic(err)
+		}
+		select {
+		case s := <-ch:
+			if s != syscall.SIGUSR1 {
+				panic(fmt.Sprintf("unexpected signal: %v", s))
+			}
+		case <-time.After(2 * time.Second):
+			panic(fmt.Sprintf("timeout waiting for SIGUSR1 #%d", i))
+		}
+	}
+	signal.Stop(ch)
+	fmt.Println("P3_SIGNAL_0HZ_OK")
+}
+`
+	if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	be, err := llvm.New(spec, backend.OptO2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer be.Close()
+	bin := filepath.Join(t.TempDir(), "p3sig")
+	if _, err := driver.BuildModule(driver.BuildModuleRequest{
+		ModuleDir:  modDir,
+		EntryPkg:   ".",
+		GOROOT:     runtime.GOROOT(),
+		Target:     spec,
+		Backend:    be,
+		Opts:       backend.Options{OptLevel: backend.OptO2, EmitObject: true},
+		CacheDir:   sharedTestCacheDir(t),
+		RuntimeC:   filepath.Join("..", "..", "runtime", "c", "llgo2_rt.c"),
+		OutputPath: bin,
+	}); err != nil {
+		t.Fatalf("BuildModule: %v", err)
+	}
+	out := runBoundedTestBinary(t, bin, 20*time.Second)
+	if !strings.Contains(out, "P3_SIGNAL_0HZ_OK") {
+		t.Fatalf("p3sig unexpected output:\n%s", out)
+	}
+}
+
+func TestP3CgoWrapperAndMutexCodegen(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("cgo nm symbol check uses POSIX toolchain")
+	}
+	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	modDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(modDir, "native"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/p3cgo\n\ngo 1.25\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const nativeSrc = `package native
+
+/*
+#include <stdint.h>
+typedef struct {
+    void *ctx;
+    int64_t code;
+} trap_t;
+__attribute__((noinline))
+int64_t p3_enter_trapped(uintptr_t fn, uintptr_t a0, trap_t *out) {
+    out->code = (int64_t)(fn + a0);
+    return out->code;
+}
+__attribute__((noinline))
+int64_t p3_touch_field(int64_t *p) { return *p + 1; }
+*/
+import "C"
+import "unsafe"
+
+type Trap struct {
+	Ctx  unsafe.Pointer
+	Code int64
+}
+
+type Holder struct {
+	X C.int64_t
+}
+
+func EnterTrapped(fn, a0 uintptr, out *Trap) int64 {
+	return int64(C.p3_enter_trapped(C.uintptr_t(fn), C.uintptr_t(a0), (*C.trap_t)(unsafe.Pointer(out))))
+}
+
+func TouchField(h *Holder) int64 {
+	return int64(C.p3_touch_field(&h.X))
+}
+`
+	const mainSrc = `package main
+
+import (
+	"example.com/p3cgo/native"
+	"fmt"
+	"os"
+	"sync"
+)
+
+type Ctx struct {
+	mu1 sync.Mutex
+	mu2 sync.Mutex
+	v   int64
+}
+
+//go:noinline
+func (c *Ctx) run(a, b uintptr) int64 {
+	c.mu1.Lock()
+	c.mu2.Lock()
+	defer c.mu2.Unlock()
+	defer c.mu1.Unlock()
+	var tr native.Trap
+	r := native.EnterTrapped(a, b, &tr)
+	var h native.Holder
+	h.X = 7
+	r += native.TouchField(&h)
+	c.v += r + tr.Code
+	return c.v
+}
+
+func main() {
+	var c Ctx
+	n := uintptr(len(os.Args))
+	fmt.Printf("P3_CGO_OK=%d\n", c.run(n, n+2))
+}
+`
+	if err := os.WriteFile(filepath.Join(modDir, "native", "adapter.go"), []byte(nativeSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte(mainSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		lto  bool
+	}{
+		{"O3", false},
+		{"O3-ThinLTO", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			be, err := llvm.New(spec, backend.OptO3, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer be.Close()
+			bin := filepath.Join(t.TempDir(), "p3cgo_"+tc.name)
+			if _, err := driver.BuildModule(driver.BuildModuleRequest{
+				ModuleDir:  modDir,
+				EntryPkg:   ".",
+				GOROOT:     runtime.GOROOT(),
+				Target:     spec,
+				Backend:    be,
+				Opts:       backend.Options{OptLevel: backend.OptO3, EmitObject: !tc.lto, EmitBitcode: tc.lto, EnableLTO: tc.lto},
+				CacheDir:   sharedTestCacheDir(t),
+				RuntimeC:   filepath.Join("..", "..", "runtime", "c", "llgo2_rt.c"),
+				OutputPath: bin,
+			}); err != nil {
+				t.Fatalf("BuildModule(%s): %v", tc.name, err)
+			}
+			out := runBoundedTestBinary(t, bin, 20*time.Second)
+			// len(os.Args)==1 -> a=1, b=3 -> tr.Code=4, r=4+8=12 -> c.v = 12+4 = 16
+			if !strings.Contains(out, "P3_CGO_OK=16") {
+				t.Fatalf("p3cgo(%s) unexpected output:\n%s", tc.name, out)
+			}
+			if nmOut, err := exec.Command("nm", bin).CombinedOutput(); err == nil {
+				syms := string(nmOut)
+				if strings.Contains(syms, "EnterTrapped.func1") || strings.Contains(syms, "TouchField.func1") {
+					t.Fatalf("p3cgo(%s) expected cgo wrapper closures to be eliminated/inlined, but found .func1 symbol", tc.name)
+				}
+			}
+		})
 	}
 }

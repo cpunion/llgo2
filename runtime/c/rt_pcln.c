@@ -27,6 +27,7 @@ void crosscall2(void (*fn)(void*), void* a, int n, size_t ctxt) {
         }
     } else {
         __llgo2_tls_m_state = &__llgo2_m0_state;
+        __llgo2_tls.cur_m = &__llgo2_m0_state;
     }
     __llgo2_coro_nosuspend_enter();
     fn(a);

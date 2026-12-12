@@ -112,8 +112,9 @@ void replaceTlsPtrCalls(llvm::Function& F, ReplFn&& makeRepl) {
 }
 
 // Upgrade `__llgo2_gc_wb_ptr(slot, newVal)` -> `__llgo2_gc_wb_ptr_tls(tlsPtr, slot, newVal)`
-// and rewrite non-volatile loads of `@__llgo2_tls_mc` to `tlsPtr + 32` (`gc_mcache`)
-// whenever `gcSlotPtr` (`&__llgo2_tls`, offset 0) already dominates the entire function.
+// and rewrite non-volatile loads of `@__llgo2_tls_mc` / `@__llgo2_tls_m_state` to
+// `tlsPtr + 32` (`gc_mcache`) / `tlsPtr + 24` (`cur_m`) whenever `gcSlotPtr`
+// (`&__llgo2_tls`, offset 0) already dominates the entire function.
 template <typename GetTlsFn>
 void upgradeWbAndTlsMcWithSlot(llvm::Function& F, GetTlsFn&& getTlsAt) {
     llvm::Module* M = F.getParent();
@@ -123,6 +124,7 @@ void upgradeWbAndTlsMcWithSlot(llvm::Function& F, GetTlsFn&& getTlsAt) {
     auto* i8Ty = llvm::Type::getInt8Ty(ctx);
     llvm::SmallVector<llvm::CallInst*, 8> wbCalls;
     llvm::SmallVector<llvm::LoadInst*, 8> mcLoads;
+    llvm::SmallVector<llvm::LoadInst*, 8> mStateLoads;
     for (llvm::BasicBlock& BB : F) {
         for (llvm::Instruction& I : BB) {
             if (auto* CI = llvm::dyn_cast<llvm::CallInst>(&I)) {
@@ -131,9 +133,13 @@ void upgradeWbAndTlsMcWithSlot(llvm::Function& F, GetTlsFn&& getTlsAt) {
                 }
             } else if (auto* LI = llvm::dyn_cast<llvm::LoadInst>(&I)) {
                 if (!LI->isVolatile() && LI->getType()->isPointerTy()) {
-                    if (auto* GV = llvm::dyn_cast<llvm::GlobalVariable>(LI->getPointerOperand());
-                        GV && GV->getName() == "__llgo2_tls_mc") {
-                        mcLoads.push_back(LI);
+                    if (auto* GV = llvm::dyn_cast<llvm::GlobalVariable>(LI->getPointerOperand())) {
+                        llvm::StringRef GN = GV->getName();
+                        if (GN == "__llgo2_tls_mc") {
+                            mcLoads.push_back(LI);
+                        } else if (GN == "__llgo2_tls_m_state") {
+                            mStateLoads.push_back(LI);
+                        }
                     }
                 }
             }
@@ -163,6 +169,13 @@ void upgradeWbAndTlsMcWithSlot(llvm::Function& F, GetTlsFn&& getTlsAt) {
         llvm::Value* tlsV = getTlsAt(LI);
         llvm::Value* mcSlot = mb.CreateConstInBoundsGEP1_64(i8Ty, tlsV, 32, "tls.mc.slot");
         LI->setOperand(0, mcSlot);
+    }
+    for (llvm::LoadInst* LI : mStateLoads) {
+        llvm::IRBuilder<> mb(LI);
+        if (auto dl = LI->getDebugLoc()) mb.SetCurrentDebugLocation(dl);
+        llvm::Value* tlsV = getTlsAt(LI);
+        llvm::Value* mSlot = mb.CreateConstInBoundsGEP1_64(i8Ty, tlsV, 24, "tls.m.slot");
+        LI->setOperand(0, mSlot);
     }
 }
 

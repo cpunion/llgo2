@@ -91,7 +91,14 @@ void FuncEmitCtx::emitEnterC(uint32_t cflags) {
         return;
     }
     auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
-    auto* mPtr = builder.CreateLoad(ptrTy, ul.getOrDeclareTlsMState(), "m.state");
+    llvm::Value* mSlot = ul.getOrDeclareTlsMState();
+    if (!ul.is_embedded && ul.ptr_size == 8) {
+        if (llvm::Value* tlsP = tryGetExistingTlsPtr()) {
+            auto* i8Ty = llvm::Type::getInt8Ty(sess->ctx);
+            mSlot = builder.CreateConstInBoundsGEP1_64(i8Ty, tlsP, 24, "tls.m.slot");
+        }
+    }
+    auto* mPtr = builder.CreateLoad(ptrTy, mSlot, "m.state");
     mPtr->setAlignment(llvm::Align(ul.ptr_size));
     auto* st = builder.CreateStore(llvm::ConstantInt::get(i64Ty, 1), mPtr);
     st->setAlignment(llvm::Align(8));

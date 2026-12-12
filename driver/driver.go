@@ -1154,6 +1154,22 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 					}
 				}
 			}
+			// Expand 1 additional import hop at -O2/-O3 so thin stdlib/user wrappers
+			// (e.g. sync.(*Mutex).Lock -> internal/sync.(*Mutex).Lock, strings ->
+			// internal/bytealg) inline cleanly on warm incremental builds too.
+			if req.Opts.OptLevel >= backend.OptO2 {
+				hop1 := make([]string, 0, len(scopePkgs))
+				for p := range scopePkgs {
+					hop1 = append(hop1, p)
+				}
+				for _, p := range hop1 {
+					if pf := pkgByPath[p]; pf != nil {
+						for _, dep := range pf.Imports {
+							scopePkgs[dep] = true
+						}
+					}
+				}
+			}
 			// Lazily ensure HIR readers for the tiny scoped inline set.
 			var iwg sync.WaitGroup
 			for p := range scopePkgs {

@@ -146,6 +146,7 @@ func IsLeafSuspendSym(sym string) bool {
 	case "runtime.Gosched", "__llgo2_gosched",
 		"time.Sleep", "runtime.timeSleep", "__llgo2_sleep_ns", "__llgo2_sleep_park", "__llgo2_sleep_park_commit",
 		"runtime.poll_runtime_pollWait", "internal/poll.runtime_pollWait", "runtime.pollWait", "__llgo2_netpoll_wait",
+		"__llgo2_sig_wait",
 		"internal/poll.runtime_Semacquire", "runtime.pollSemacquire",
 		"internal/sync.runtime_SemacquireMutex", "runtime.internalSyncSemacquireMutex",
 		"sync.runtime_Semacquire", "runtime.syncSemacquire", "sync.runtime_SemacquireMutex",
