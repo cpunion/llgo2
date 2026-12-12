@@ -399,3 +399,110 @@ func TestLowerGCShadow_SSASpillsRangeRootsAndEHRestore(t *testing.T) {
 		t.Fatal("expected LowerGCShadow to be idempotent")
 	}
 }
+
+func TestWaveA_CopyWBandGCShadowNoZeroInitAndCallerRootedArgs(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},                           // 0
+		{Kind: hir.TypeVoid},                              // 1
+		{Kind: hir.TypeInt, Size: 8, Align: 8},            // 2
+		{Kind: hir.TypeUint8, Size: 1, Align: 1},          // 3
+		{Kind: hir.TypePointer, Elem: 2, Size: 8, Align: 8}, // 4: *int
+		{Kind: hir.TypeSlice, Elem: 4, Size: 24, Align: 8},  // 5: []*int
+		{Kind: hir.TypeSlice, Elem: 3, Size: 24, Align: 8},  // 6: []byte
+	}
+	fn := mir.NewFunc("pkg.copyTest", spec)
+	b0 := mir.BlockID(0)
+	m := mir.ValueID(0)
+	pDst := fn.Emit(b0, mir.OpParam, 5, 0, "", 0, 1)
+	pSrc := fn.Emit(b0, mir.OpParam, 5, 1, "", 0, 2)
+	n1 := fn.Emit(b0, mir.OpCopy, 2, 8, "", 0, 3, pDst, pSrc, m)
+	m = n1
+	bDst := fn.Emit(b0, mir.OpParam, 6, 2, "", 0, 4)
+	bSrc := fn.Emit(b0, mir.OpParam, 6, 3, "", 0, 5)
+	n2 := fn.Emit(b0, mir.OpCopy, 2, 1, "", 0, 6, bDst, bSrc, m)
+	m = n2
+	sum := fn.Emit(b0, mir.OpAdd, 2, 0, "", 0, 7, n1, n2)
+	fn.SetReturn(b0, sum, m)
+
+	typeGC := make([]backend.TypeGCInfo, len(types))
+	typeGC[4] = backend.TypeGCInfo{PtrData: 8, Bitmap: 1}
+	typeGC[5] = backend.TypeGCInfo{PtrData: 8, Bitmap: 1}
+	typeGC[6] = backend.TypeGCInfo{PtrData: 8, Bitmap: 1}
+
+	unit := &backend.Unit{
+		PkgPath: "pkg",
+		Target:  spec,
+		Types:   types,
+		TypeGC:  typeGC,
+		Decls: []backend.FuncDecl{{
+			Sym:         "pkg.copyTest",
+			ParamTypes:  []hir.TypeID{5, 5, 6, 6},
+			ResultTypes: []hir.TypeID{2},
+		}},
+		Funcs: []*mir.Func{fn},
+	}
+	low := LowerOps(unit, OpsOptions{})
+	if !hasCallSym(low.Funcs[0], "llgo2.wb_memmove") {
+		t.Fatal("expected llgo2.wb_memmove for pointer-slice OpCopy")
+	}
+	if !hasCallSym(low.Funcs[0], "llgo2.memmove") {
+		t.Fatal("expected llgo2.memmove for scalar-slice OpCopy")
+	}
+	if err := mir.Verify(low.Funcs[0]); err != nil {
+		t.Fatalf("mir.Verify failed after LowerOps copyTest: %v", err)
+	}
+
+	// Verify LowerGCShadow clears FlagNoZeroInit on ranged allocas and roots dead-after-call pointer args.
+	fn2 := mir.NewFunc("pkg.gcShadowArgTest", spec)
+	b0 = mir.BlockID(0)
+	m = mir.ValueID(0)
+	pArg := fn2.Emit(b0, mir.OpParam, 4, 0, "", 0, 1)
+	// FlagNoZeroInit pointer alloca without FlagNoGCRoot -> must have FlagNoZeroInit cleared!
+	slot := fn2.Emit(b0, mir.OpAlloc, 4, 0, "ptrSlot", mir.FlagNoZeroInit, 2, m)
+	m = slot
+	// pArg is passed to safepoint call and dead afterward -> must still be rooted in .gc.frame slots!
+	m = fn2.Emit(b0, mir.OpCall, 1, 0, "pkg.sink", 0, 3, pArg, m)
+	fn2.SetReturn(b0, mir.NoValue, m)
+	unit2 := &backend.Unit{
+		PkgPath: "pkg",
+		Target:  spec,
+		Types:   types,
+		TypeGC:  typeGC,
+		Decls: []backend.FuncDecl{
+			{Sym: "pkg.gcShadowArgTest", ParamTypes: []hir.TypeID{4}},
+			{Sym: "pkg.sink", IsExternal: true, ParamTypes: []hir.TypeID{4}},
+		},
+		Funcs: []*mir.Func{fn2},
+	}
+	low2 := LowerGCShadow(unit2)
+	lfn2 := low2.Funcs[0]
+	foundSlot := false
+	foundFrame := false
+	for i := range lfn2.Values {
+		v := &lfn2.Values[i]
+		if v.Op == mir.OpAlloc && v.AuxSym == "ptrSlot" {
+			foundSlot = true
+			if (v.Flags & mir.FlagNoZeroInit) != 0 {
+				t.Fatal("expected FlagNoZeroInit cleared on ranged alloca ptrSlot")
+			}
+		}
+		if v.Op == mir.OpAlloc && v.AuxSym == ".gc.frame" {
+			foundFrame = true
+			ftd := low2.Types[v.Type]
+			if len(ftd.Fields) != 5 {
+				t.Fatalf("expected 5 fields (hdr + 1 arg slot + 1 range root), got %d", len(ftd.Fields))
+			}
+		}
+	}
+	if !foundSlot || !foundFrame {
+		t.Fatalf("missing ptrSlot (%v) or .gc.frame (%v)", foundSlot, foundFrame)
+	}
+	if err := mir.Verify(lfn2); err != nil {
+		t.Fatalf("mir.Verify failed after LowerGCShadow: %v", err)
+	}
+}
+

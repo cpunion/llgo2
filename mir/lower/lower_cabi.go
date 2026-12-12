@@ -320,9 +320,14 @@ func (rw *funcRewriter) lowerCABICall(v *mir.Value, origArgs []mir.ValueID, plan
 	retIsVoid := retTid == 0 || (l.typeDesc(retTid) != nil && l.typeDesc(retTid).Kind == hir.TypeVoid)
 
 	if plan.csretType != 0 && !retIsVoid {
-		sretSlot = rw.emitEntryAllocaFlags(plan.csretType, 0, ".cabi.sret", mir.FlagNoZeroInit)
+		sretSlot = rw.emitEntryAllocaFlags(plan.csretType, 0, ".cabi.sret", mir.FlagNoZeroInit|mir.FlagNoGCRoot)
 		callArgs = append(callArgs, sretSlot)
 	}
+	type cabiIndScratch struct {
+		slot mir.ValueID
+		tid  hir.TypeID
+	}
+	var indScratches []cabiIndScratch
 
 	for k := 0; k < nCallArgs; k++ {
 		aid := origArgs[k]
@@ -357,11 +362,17 @@ func (rw *funcRewriter) lowerCABICall(v *mir.Value, origArgs []mir.ValueID, plan
 				srcTid = plan.origParamTids[k]
 			}
 			var fl mir.ValueFlags = mir.FlagNoZeroInit
+			hasGC := false
 			if pd, _ := l.typeGC(srcTid); pd == 0 {
 				fl |= mir.FlagNoGCRoot
+			} else {
+				hasGC = true
 			}
 			tmp := rw.emitEntryAllocaFlags(srcTid, 0, ".cabi.ind", fl)
 			rw.emitStore(tmp, av)
+			if hasGC {
+				indScratches = append(indScratches, cabiIndScratch{slot: tmp, tid: srcTid})
+			}
 			callArgs = append(callArgs, tmp)
 		default:
 			callArgs = append(callArgs, av)
@@ -376,6 +387,9 @@ func (rw *funcRewriter) lowerCABICall(v *mir.Value, origArgs []mir.ValueID, plan
 		callRetTid = plan.retCoerceTid
 	}
 	rawCall := rw.emit(v.Op, callRetTid, v.AuxInt, v.AuxSym, v.Flags, callArgs...)
+	for _, sc := range indScratches {
+		rw.clearScratch(sc.slot, sc.tid)
+	}
 
 	if sretSlot != mir.NoValue {
 		return rw.emitLoad(sretSlot, retTid)

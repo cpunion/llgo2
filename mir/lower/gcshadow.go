@@ -121,7 +121,7 @@ func collectSSAPtrPaths(l *opsLowerer, tid hir.TypeID) [][]int64 {
 	var out [][]int64
 	var walk func(cur hir.TypeID, prefix []int64, depth int)
 	walk = func(cur hir.TypeID, prefix []int64, depth int) {
-		if depth > 8 || len(out) >= 32 {
+		if depth > 16 {
 			return
 		}
 		td := l.typeDesc(cur)
@@ -139,14 +139,14 @@ func collectSSAPtrPaths(l *opsLowerer, tid hir.TypeID) [][]int64 {
 			p := append(append([]int64(nil), prefix...), 1)
 			out = append(out, p)
 		case hir.TypeStruct, hir.TypeTuple:
-			if len(td.Fields) > 16 {
+			if len(td.Fields) > 256 {
 				return
 			}
 			for fi, f := range td.Fields {
 				walk(f.Type, append(prefix, int64(fi)), depth+1)
 			}
 		case hir.TypeArray:
-			if td.Len > 0 && td.Len <= 8 {
+			if td.Len > 0 && td.Len <= 64 {
 				for ai := int64(0); ai < td.Len; ai++ {
 					walk(td.Elem, append(prefix, ai), depth+1)
 				}
@@ -224,6 +224,11 @@ func rewriteFuncGCShadow(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, 
 	}
 	if !hasSafepoint && ehUnwindBlk == 0 {
 		return orig
+	}
+
+	rangeAllocSet := make(map[mir.ValueID]bool, len(ranges))
+	for _, rr := range ranges {
+		rangeAllocSet[rr.allocOrigVid] = true
 	}
 
 	// 2. Compute backward liveness over candidate pointer-bearing SSA values to
@@ -332,6 +337,21 @@ func rewriteFuncGCShadow(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, 
 					for lv := range cur {
 						if lv != vid {
 							liveAcrossSP[lv] = true
+						}
+					}
+					// Caller-rooted-args ABI (matching cshim_gc_precise.cpp): pointer
+					// arguments passed into a safepoint call must stay rooted even if
+					// dead in the caller after the call returns.
+					spv := &orig.Values[vid]
+					spArgs := orig.ValueArgs(vid)
+					nData := len(spArgs)
+					if spv.Op.RequiresMem() && nData > 0 {
+						nData--
+					}
+					for k := 0; k < nData; k++ {
+						a := spArgs[k]
+						if int(a) < nVals && isCand[a] && a != vid {
+							liveAcrossSP[a] = true
 						}
 					}
 				}
@@ -537,6 +557,14 @@ func rewriteFuncGCShadow(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, 
 					flushPhiSpills()
 				}
 				rw.copyOp(vid, v, origArgs)
+				if needFrame && rangeAllocSet[vid] {
+					// Ensure every alloca registered in llgo2_gc_frame.ranges is
+					// zero-initialized at entry so GC never scans uninitialized stack
+					// garbage if a safepoint occurs before its first store.
+					if newID := rw.valMap[vid]; newID != mir.NoValue && int(newID) < len(rw.fn.Values) {
+						rw.fn.Values[newID].Flags &^= mir.FlagNoZeroInit
+					}
+				}
 				if needFrame && pushed {
 					if ri, isLateRange := lateRangeIdx[vid]; isLateRange {
 						rr := ranges[ri]

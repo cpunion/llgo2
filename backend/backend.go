@@ -212,6 +212,13 @@ type Backend interface {
 	Close() error
 }
 
+// CacheKeyer is optionally implemented by Backends to return a stable cache
+// discriminator (e.g. "llvm", "tier0", "kova") so switching backends never
+// reuses object files built by a different backend in a shared build cache.
+type CacheKeyer interface {
+	BackendCacheKey(spec *target.Spec) string
+}
+
 // LLCompiler is optionally implemented by Backends that can compile portable
 // textual LLVM IR (.ll) directly to machine code (used for Plan 9 .s assembly).
 type LLCompiler interface {

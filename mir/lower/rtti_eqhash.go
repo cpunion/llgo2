@@ -155,7 +155,7 @@ func (b *rttiBuilder) emitSpecializedStructEqFV(stid hir.TypeID, stCanonSym stri
 				return base
 			}
 			offV := fn.Emit(blk, mir.OpConstInt, i64Tid, off, "", 0, 0)
-			return fn.Emit(blk, mir.OpUnsafeAdd, ptrTid, 0, "", 0, 0, base, offV)
+			return fn.Emit(blk, mir.OpPtrIndex, ptrTid, 2, "", 0, 0, base, offV)
 		}
 
 		emitFieldCmp := func(sf specField, strLenOnly bool) {
@@ -295,7 +295,7 @@ func (b *rttiBuilder) emitSpecializedStructHashFV(stid hir.TypeID, stCanonSym st
 				return base
 			}
 			offV := fn.Emit(entry, mir.OpConstInt, i64Tid, off, "", 0, 0)
-			return fn.Emit(entry, mir.OpUnsafeAdd, ptrTid, 0, "", 0, 0, base, offV)
+			return fn.Emit(entry, mir.OpPtrIndex, ptrTid, 2, "", 0, 0, base, offV)
 		}
 
 		h := fn.Emit(entry, mir.OpBitXor, u64Tid, 0, "", 0, 0, seed, k0)

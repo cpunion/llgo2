@@ -53,6 +53,9 @@ func NewWithOptions(opts Options) *Backend {
 	return &Backend{spec: opts.Target, clangBin: cc}
 }
 
+// BackendCacheKey identifies the Pure-Go Tier-0 backend in shared driver caches.
+func (b *Backend) BackendCacheKey(*target.Spec) string { return "tier0" }
+
 // Close releases resources (no-op for pure-Go Tier-0).
 func (b *Backend) Close() error { return nil }
 
@@ -313,8 +316,8 @@ var runtimeSigTable = map[string]runtimeSigSpec{
 	"__llgo2_gc_register_globals_ptr_batch_rel": {sig: "vpq"},
 	"__llgo2_gc_register_globals_batch_rel":     {sig: "vpq"},
 	"__llgo2_rtype_set_methods":               {sig: "vppq"},
-	"__llgo2_rtype_set_methods_batch":         {sig: "vpq"},
-	"__llgo2_rtype_set_methods_batch_rel":     {sig: "vpq"},
+	"__llgo2_rtype_set_methods_batch":         {sig: "vppq"},
+	"__llgo2_rtype_set_methods_batch_rel":     {sig: "vppq"},
 	"__llgo2_rtype_set_ptr":                   {sig: "vpp"},
 	"__llgo2_rtype_set_type_off":              {sig: "vpp"},
 	"__llgo2_rtype_set_ptr_batch":             {sig: "vpq"},

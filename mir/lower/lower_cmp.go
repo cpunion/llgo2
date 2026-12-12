@@ -71,6 +71,11 @@ func (rw *funcRewriter) lowerCmpOp(v *mir.Value, origArgs []mir.ValueID) (mir.Va
 		}
 		sz := l.physOf(cmpTid).size
 		byteEq := l.isByteComparable(cmpTid, 0) || l.ti.isWasm
+		type cmpScratch struct {
+			slot mir.ValueID
+			tid  hir.TypeID
+		}
+		var cmpScratches []cmpScratch
 		getCmpPtr := func(sideId mir.ValueID, elided bool, elidedSrc mir.ValueID) mir.ValueID {
 			if elided {
 				return rw.dataArg(elidedSrc)
@@ -82,8 +87,17 @@ func (rw *funcRewriter) lowerCmpOp(v *mir.Value, origArgs []mir.ValueID) (mir.Va
 			if sideTid == 0 {
 				sideTid = cmpTid
 			}
-			slot := rw.emitEntryAlloca(sideTid, 0, ".cmp.s", true)
+			var fl mir.ValueFlags = mir.FlagNoZeroInit
+			if byteEq {
+				fl |= mir.FlagNoGCRoot
+			}
+			slot := rw.emitEntryAllocaFlags(sideTid, 0, ".cmp.s", fl)
 			rw.emitStore(slot, rw.dataArg(sideId))
+			if !byteEq {
+				if pd, _ := l.typeGC(sideTid); pd > 0 {
+					cmpScratches = append(cmpScratches, cmpScratch{slot: slot, tid: sideTid})
+				}
+			}
 			return slot
 		}
 		la := getCmpPtr(lid, lElided, lSrc)
@@ -96,6 +110,9 @@ func (rw *funcRewriter) lowerCmpOp(v *mir.Value, origArgs []mir.ValueID) (mir.Va
 			rtRef, _ := l.rtypeRef(cmpTid)
 			rt := rw.emitGlobalSymRef(rtRef)
 			eq = rw.emitCall("__llgo2_type_equal", l.tidBool, rt, la, ra)
+			for _, cs := range cmpScratches {
+				rw.clearScratch(cs.slot, cs.tid)
+			}
 		}
 		if v.Op == mir.OpCmpNeq {
 			eq = rw.emit(mir.OpNot, l.tidBool, 0, "", 0, eq)
@@ -453,19 +470,22 @@ func (rw *funcRewriter) emitValueEq(lv, rv mir.ValueID, vtid hir.TypeID, depth i
 		rw.emitStore(fra, rv)
 		rtRef, _ := l.rtypeRef(vtid)
 		rt := rw.emitGlobalSymRef(rtRef)
-		return rw.emitCall("__llgo2_type_equal", l.tidBool, rt, fla, fra)
+		eq := rw.emitCall("__llgo2_type_equal", l.tidBool, rt, fla, fra)
+		rw.clearScratch(fla, vtid)
+		rw.clearScratch(fra, vtid)
+		return eq
 	}
 	var fla, fra mir.ValueID
 	if lIsZero && fsz > 64 {
 		fla = rw.emitConstNil(l.tidUnsafePtr)
 	} else {
-		fla = rw.emitEntryAlloca(vtid, 0, ".eq.l", true)
+		fla = rw.emitEntryAllocaFlags(vtid, 0, ".eq.l", mir.FlagNoZeroInit|mir.FlagNoGCRoot)
 		rw.emitStore(fla, lv)
 	}
 	if rIsZero && fsz > 64 {
 		fra = rw.emitConstNil(l.tidUnsafePtr)
 	} else {
-		fra = rw.emitEntryAlloca(vtid, 0, ".eq.r", true)
+		fra = rw.emitEntryAllocaFlags(vtid, 0, ".eq.r", mir.FlagNoZeroInit|mir.FlagNoGCRoot)
 		rw.emitStore(fra, rv)
 	}
 	me := rw.emitCall("__llgo2_memequal", l.tidU8, fla, fra, rw.emitConstInt(l.tidI64, fsz))
@@ -519,7 +539,7 @@ func (rw *funcRewriter) lowerConvertOp(v *mir.Value, origArgs []mir.ValueID) (mi
 		if !isRuneSlice && !rw.isRes && (v.Flags&mir.FlagStackSlice) != 0 {
 			arrTid := l.internArray(l.tidU8, 32)
 			sbuf := rw.emitEntryAlloca(arrTid, 8, ".s2b.stk", true)
-			tmp := rw.emitEntryAlloca(dstTid, 0, ".s2b.tmp", true)
+			tmp := rw.emitEntryAllocaFlags(dstTid, 0, ".s2b.tmp", mir.FlagNoZeroInit|mir.FlagNoGCRoot)
 			isSmall := rw.emit(mir.OpCmpLeq, l.tidBool, 0, "", 0, rw.emitToU64(slen), rw.emitConstInt(l.tidU64, 32))
 			entryMem := rw.curMem
 			fastBB := rw.newSubBlock("s2b.stk")
@@ -563,7 +583,7 @@ func (rw *funcRewriter) lowerConvertOp(v *mir.Value, origArgs []mir.ValueID) (mi
 				phiIncoming{fastS, fastDoneBB},
 				phiIncoming{slowS, slowBB}), true
 		}
-		tmp := rw.emitEntryAlloca(dstTid, 0, ".s2b.tmp", true)
+		tmp := rw.emitEntryAllocaFlags(dstTid, 0, ".s2b.tmp", mir.FlagNoZeroInit|mir.FlagNoGCRoot)
 		fnSym := "__llgo2_str_to_bytes"
 		if isRuneSlice {
 			fnSym = "__llgo2_str_to_runes"
@@ -584,7 +604,7 @@ func (rw *funcRewriter) lowerConvertOp(v *mir.Value, origArgs []mir.ValueID) (mi
 		if !isRuneSlice && (v.Flags&mir.FlagStackSlice) != 0 {
 			return rw.emitPack(dstTid, p, rw.emitToWord(slen)), true
 		}
-		tmp := rw.emitEntryAlloca(dstTid, 0, ".b2s.tmp", true)
+		tmp := rw.emitEntryAllocaFlags(dstTid, 0, ".b2s.tmp", mir.FlagNoZeroInit|mir.FlagNoGCRoot)
 		fnSym := "__llgo2_bytes_to_str"
 		if isRuneSlice {
 			fnSym = "__llgo2_runes_to_str"
@@ -659,7 +679,7 @@ func (rw *funcRewriter) lowerConvertOp(v *mir.Value, origArgs []mir.ValueID) (mi
 	// int -> string (rune conversion).
 	if l.isIntKind(srcTid) && dstTd.Kind == hir.TypeString {
 		r := rw.emitToI64(rw.dataArg(sid))
-		tmp := rw.emitEntryAlloca(dstTid, 0, ".r2s.tmp", true)
+		tmp := rw.emitEntryAllocaFlags(dstTid, 0, ".r2s.tmp", mir.FlagNoZeroInit|mir.FlagNoGCRoot)
 		rw.emitCall("__llgo2_rune_to_str", l.tidVoid, tmp, r)
 		return rw.emitLoad(tmp, dstTid), true
 	}

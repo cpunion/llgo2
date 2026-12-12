@@ -1392,7 +1392,10 @@ void __llgo2_coro_nosuspend_exit(void) {}
 void* __llgo2_sleep_park_begin(void) { return NULL; }
 void __llgo2_sleep_park_commit(void* coro_ptr) { (void)coro_ptr; }
 void __llgo2_sleep_wake_coro(void* coro_ptr) { (void)coro_ptr; }
+void __llgo2_netpoll_retain(void* ctx) { (void)ctx; }
+void __llgo2_netpoll_release(void* ctx) { (void)ctx; }
 void __llgo2_netpoll_wake_deadline(void* ctx, int32_t mode) { (void)ctx; (void)mode; }
+void __llgo2_gc_register_pool_cleanup(void* fv) { (void)fv; }
 int64_t __llgo2_gc_freed_count(void) { return (int64_t)g_rt_freed_objs; }
 int64_t __llgo2_gc_cycles(void) { return (int64_t)g_rt_gc_cycles; }
 uint64_t __llgo2_memstats_mallocs(void) { return g_rt_total_mallocs; }

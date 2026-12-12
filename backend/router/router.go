@@ -177,6 +177,32 @@ func (r *Router) LastRoute() RouteDecision {
 	return r.lastRoute
 }
 
+// BackendCacheKey returns a stable cache discriminator for the routed backend
+// so switching `-backend=llvm` / `-backend=tier0` / future backends never
+// cross-contaminates shared object caches.
+func (r *Router) BackendCacheKey(spec *target.Spec) string {
+	dec, err := r.Resolve(spec)
+	if err != nil {
+		return "unknown"
+	}
+	if ck, ok := dec.Backend.(backend.CacheKeyer); ok {
+		if k := ck.BackendCacheKey(spec); k != "" {
+			return k
+		}
+	}
+	switch dec.BackendName {
+	case "llvm-22", "llvm":
+		return "llvm"
+	case "tier0-portable-ll", "tier0-pure-go", "tier0":
+		return "tier0"
+	default:
+		if dec.BackendName != "" {
+			return dec.BackendName
+		}
+		return "unknown"
+	}
+}
+
 // CompileUnit resolves the optimal backend for unit.Target and delegates compilation.
 func (r *Router) CompileUnit(unit *backend.Unit, opts backend.Options) (*backend.Result, error) {
 	if unit == nil {

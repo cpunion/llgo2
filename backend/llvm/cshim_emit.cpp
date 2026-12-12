@@ -2445,10 +2445,13 @@ int llgo2_compile_unit(llgo2_session* sess,
                     if (tName.starts_with("coro.susp.") || tName.starts_with("coro.preempt.") ||
                         tName == "coro.alloc.common" || tName == "coro.save.common" ||
                         tName == "coro.save.body" || tName == "coro.done.common" ||
-                        tName == "coro.dispatch" || tName == "gentry.susp") {
+                        tName == "coro.dispatch" || tName == "gentry.susp" || tName == "eh.end") {
                         llvm::MDBuilder mdb(sess->ctx);
                         br->setMetadata(llvm::LLVMContext::MD_prof, mdb.createBranchWeights(1, 2000));
-                    } else if (fName == "coro.resusp" || fName == "clr.slow") {
+                    } else if (fName == "coro.resusp" || fName == "clr.slow" ||
+                               fName == "clr.gt16" || fName == "clr.gt32" || fName == "clr.gt64" ||
+                               fName == "app.grow" || fName == "apps.grow" ||
+                               tName == "ta.pic0" || tName == "ta.hit") {
                         llvm::MDBuilder mdb(sess->ctx);
                         br->setMetadata(llvm::LLVMContext::MD_prof, mdb.createBranchWeights(2000, 1));
                     }

@@ -138,6 +138,7 @@ LLGO2_RT_DEF void* __llgo2_cgo_traceback_fn = NULL;
 LLGO2_RT_DEF void* __llgo2_cgo_context_fn = NULL;
 LLGO2_RT_DEF void* __llgo2_cgo_symbolizer_fn = NULL;
 LLGO2_RT_DEF uintptr_t __llgo2_sigpanic_trampoline_pc = 0;
+LLGO2_RT_DEF _Atomic uintptr_t g_gc_stw_owner_tls = 0;
 
 LLGO2_GC_MOST_CC void __llgo2_gc_safepoint(void) {
 #if LLGO2_HAS_PTHREAD
@@ -148,6 +149,9 @@ LLGO2_GC_MOST_CC void __llgo2_gc_safepoint(void) {
 }
 
 LLGO2_RT_DEF LLGO2_COLD_SIZE LLGO2_GC_MOST_CC void llgo2_gc_wait_stw_done(void) {
+    if (__builtin_expect(atomic_load_explicit(&g_gc_stw_owner_tls, memory_order_relaxed) == (uintptr_t)&__llgo2_tls, 0)) {
+        return;
+    }
     LLGO2_TSAN_RELEASE(&g_gc_stw_active);
     llgo2_m_state* m = __llgo2_cur_m();
     llgo2_m_enter_gc_idle(m);

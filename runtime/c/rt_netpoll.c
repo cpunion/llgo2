@@ -666,6 +666,17 @@ int32_t __llgo2_netpoll_reset(void* ctx, int32_t mode) {
     return LLGO2_POLL_NO_ERROR;
 }
 
+void __llgo2_netpoll_retain(void* ctx) {
+    if (!ctx) return;
+    llgo2_poll_desc* pd = (llgo2_poll_desc*)ctx;
+    atomic_fetch_add_explicit(&pd->refcnt, 1, memory_order_acquire);
+}
+
+void __llgo2_netpoll_release(void* ctx) {
+    if (!ctx) return;
+    pd_release((llgo2_poll_desc*)ctx);
+}
+
 void __llgo2_netpoll_set_deadline(void* ctx, int64_t d, int32_t mode) {
     if (!ctx) return;
     llgo2_poll_desc* pd = (llgo2_poll_desc*)ctx;
@@ -673,7 +684,6 @@ void __llgo2_netpoll_set_deadline(void* ctx, int64_t d, int32_t mode) {
     if (d > 0) {
         deadline = __llgo2_time_ns() + d;
         if (deadline <= 0) deadline = INT64_MAX;
-        atomic_fetch_add_explicit(&pd->refcnt, 1, memory_order_acquire);
     } else if (d < 0) {
         deadline = -1;
     }
@@ -961,6 +971,8 @@ LLGO2_COLD_SIZE void* __llgo2_netpoll_open(int32_t fd) { (void)fd; return NULL; 
 void __llgo2_netpoll_unblock(void* ctx) { (void)ctx; }
 void __llgo2_netpoll_close(void* ctx) { (void)ctx; }
 int32_t __llgo2_netpoll_reset(void* ctx, int32_t mode) { (void)ctx; (void)mode; return LLGO2_POLL_ERR_CLOSING; }
+void __llgo2_netpoll_retain(void* ctx) { (void)ctx; }
+void __llgo2_netpoll_release(void* ctx) { (void)ctx; }
 void __llgo2_netpoll_set_deadline(void* ctx, int64_t d, int32_t mode) { (void)ctx; (void)d; (void)mode; }
 void __llgo2_netpoll_wake_deadline(void* ctx, int32_t mode) { (void)ctx; (void)mode; }
 intptr_t __llgo2_netpoll_wait(void* ctx, int32_t mode) { (void)ctx; (void)mode; return LLGO2_POLL_ERR_CLOSING; }

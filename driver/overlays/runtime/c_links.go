@@ -160,6 +160,10 @@ func rtTimerWait(expectedSeq uint32, waitNs int64)
 //go:linkname rtSetMemoryLimit C.__llgo2_set_memory_limit
 func rtSetMemoryLimit(in int64) int64
 
+//llgo:nonblocking
+//go:linkname rtGCRegisterPoolCleanup C.__llgo2_gc_register_pool_cleanup
+func rtGCRegisterPoolCleanup(fv unsafe.Pointer)
+
 //go:linkname rtFreeOSMemory C.__llgo2_free_os_memory
 func rtFreeOSMemory()
 
@@ -330,6 +334,14 @@ func rtNetpollClose(ctx unsafe.Pointer)
 
 //go:linkname rtNetpollReset C.__llgo2_netpoll_reset
 func rtNetpollReset(ctx unsafe.Pointer, mode int32) int32
+
+//llgo:nonblocking
+//go:linkname rtNetpollRetain C.__llgo2_netpoll_retain
+func rtNetpollRetain(ctx unsafe.Pointer)
+
+//llgo:nonblocking
+//go:linkname rtNetpollRelease C.__llgo2_netpoll_release
+func rtNetpollRelease(ctx unsafe.Pointer)
 
 //go:linkname rtNetpollSetDeadline C.__llgo2_netpoll_set_deadline
 func rtNetpollSetDeadline(ctx unsafe.Pointer, d int64, mode int32)

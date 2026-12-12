@@ -71,7 +71,7 @@ void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_b
                    name == "__llgo2_safepoint_poll" ||
                    name == "__llgo2_preempt_check" ||
                    name == "__llgo2_str_eq" ||
-                   name == "__llgo2_string_cmp" ||
+                   name == "__llgo2_str_cmp" ||
                    name == "__llgo2_tls_ptr" ||
                    name == "__llgo2_coro_get_susp" ||
                    name == "__llgo2_coro_set_susp" ||

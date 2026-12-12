@@ -92,4 +92,8 @@ func syncProcPin() int { return rtProcPin() }
 func syncProcUnpin() { rtProcUnpin() }
 
 //go:linkname syncRegisterPoolCleanup sync.runtime_registerPoolCleanup
-func syncRegisterPoolCleanup(f func()) {}
+func syncRegisterPoolCleanup(f func()) {
+	if f != nil {
+		rtGCRegisterPoolCleanup(*(*unsafe.Pointer)(unsafe.Pointer(&f)))
+	}
+}

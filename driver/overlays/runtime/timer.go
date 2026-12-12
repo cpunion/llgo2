@@ -386,28 +386,138 @@ func armSleepTimer(ns int64, coro unsafe.Pointer) {
 	notifyTimerWake(when)
 }
 
-func armNetpollDeadlineTimer(ctx unsafe.Pointer, d int64, mode int32) {
-	when := rtNanotime() + d
-	if when <= 0 {
-		when = 1<<63 - 1
+type pollDeadlinePair struct {
+	r *runtimeTimer
+	w *runtimeTimer
+}
+
+type pollTimerShard struct {
+	mu int64
+	m  map[uintptr]*pollDeadlinePair
+	_  [48]byte
+}
+
+func (s *pollTimerShard) lock() {
+	for !rtAtomicCAS64(&s.mu, 0, 1) {
+		rtProcyield(20)
 	}
-	ensureTimerManager()
-	si := currentTimerShard()
-	rt := &runtimeTimer{
-		initTimer: true,
-		state:     timerActive,
-		shard:     si,
-		heapIdx:   -1,
-		when:      when,
-		pollCtx:   ctx,
-		pollMode:  mode,
+	rtTSanAcquire(unsafe.Pointer(s))
+}
+
+func (s *pollTimerShard) unlock() {
+	rtTSanRelease(unsafe.Pointer(s))
+	rtAtomicStoreRel64(&s.mu, 0)
+}
+
+var netpollTimerShards [timerShards]pollTimerShard
+
+func pollShardFor(ctx uintptr) *pollTimerShard {
+	h := (ctx >> 4) ^ (ctx >> 11)
+	return &netpollTimerShards[h&(timerShards-1)]
+}
+
+func updateNetpollDeadlineTimer(ctx unsafe.Pointer, d int64, mode int32) {
+	key := uintptr(ctx)
+	ps := pollShardFor(key)
+	wantR := mode == 'r' || mode == ('r'+'w')
+	wantW := mode == 'w' || mode == ('r'+'w')
+
+	if d > 0 {
+		when := rtNanotime() + d
+		if when <= 0 {
+			when = 1<<63 - 1
+		}
+		var rTimer, wTimer *runtimeTimer
+		ps.lock()
+		pair := ps.m[key]
+		if pair == nil {
+			if ps.m == nil {
+				ps.m = make(map[uintptr]*pollDeadlinePair)
+			}
+			pair = &pollDeadlinePair{}
+			ps.m[key] = pair
+		}
+		if wantR {
+			if pair.r == nil {
+				pair.r = &runtimeTimer{
+					initTimer: true,
+					shard:     currentTimerShard(),
+					heapIdx:   -1,
+					pollCtx:   ctx,
+					pollMode:  'r',
+				}
+			}
+			rTimer = pair.r
+		}
+		if wantW {
+			if pair.w == nil {
+				pair.w = &runtimeTimer{
+					initTimer: true,
+					shard:     currentTimerShard(),
+					heapIdx:   -1,
+					pollCtx:   ctx,
+					pollMode:  'w',
+				}
+			}
+			wTimer = pair.w
+		}
+		ps.unlock()
+
+		// Retain BEFORE resetting/arming so a timer firing immediately on the
+		// timer manager goroutine can never drop refcnt below 1; if the timer
+		// was already active (rescheduled in-place), release the extra ref.
+		if rTimer != nil {
+			rtNetpollRetain(ctx)
+			if timeResetTimer(unsafe.Pointer(rTimer), when, 0) {
+				rtNetpollRelease(ctx)
+			}
+		}
+		if wTimer != nil {
+			rtNetpollRetain(ctx)
+			if timeResetTimer(unsafe.Pointer(wTimer), when, 0) {
+				rtNetpollRelease(ctx)
+			}
+		}
+		return
 	}
-	sh := &timerBuckets[si]
-	rtTSanRelease(unsafe.Pointer(rt))
-	sh.lock()
-	sh.pushLocked(rt)
-	sh.unlock()
-	notifyTimerWake(when)
+
+	// d <= 0: cancel any active read/write deadline timers immediately.
+	var rTimer, wTimer *runtimeTimer
+	ps.lock()
+	if pair := ps.m[key]; pair != nil {
+		if wantR {
+			rTimer = pair.r
+		}
+		if wantW {
+			wTimer = pair.w
+		}
+	}
+	ps.unlock()
+	if rTimer != nil && timeStopTimer(unsafe.Pointer(rTimer)) {
+		rtNetpollRelease(ctx)
+	}
+	if wTimer != nil && timeStopTimer(unsafe.Pointer(wTimer)) {
+		rtNetpollRelease(ctx)
+	}
+}
+
+func cancelNetpollDeadlineTimers(ctx unsafe.Pointer) {
+	key := uintptr(ctx)
+	ps := pollShardFor(key)
+	var rTimer, wTimer *runtimeTimer
+	ps.lock()
+	if pair := ps.m[key]; pair != nil {
+		rTimer = pair.r
+		wTimer = pair.w
+		delete(ps.m, key)
+	}
+	ps.unlock()
+	if rTimer != nil && timeStopTimer(unsafe.Pointer(rTimer)) {
+		rtNetpollRelease(ctx)
+	}
+	if wTimer != nil && timeStopTimer(unsafe.Pointer(wTimer)) {
+		rtNetpollRelease(ctx)
+	}
 }
 
 //go:linkname timeNewTimer time.newTimer

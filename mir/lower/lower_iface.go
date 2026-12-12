@@ -168,8 +168,8 @@ func (rw *funcRewriter) lowerMakeInterface(v *mir.Value, origArgs []mir.ValueID)
 			reqNamesGV = rw.emitGlobalAddr(l.addPtrArrayGlobal(".ic.names", nptrs), l.tidUnsafePtr, 0)
 			reqLensGV = rw.emitGlobalAddr(l.addI64ArrayGlobal(".ic.lens", nlens), l.tidUnsafePtr, 0)
 		}
-		outIface := rw.emitEntryAlloca(ifaceTid, 0, ".i2i", true)
-		rw.emitStore(outIface, rw.emitConstNil(ifaceTid))
+		outIface := rw.emitEntryAllocaFlags(ifaceTid, 0, ".i2i", mir.FlagNoZeroInit|mir.FlagNoGCRoot)
+		nullIface := rw.emitConstNil(ifaceTid)
 		nonNull := rw.emit(mir.OpCmpNeq, l.tidBool, 0, "", 0, vt, rw.emitConstNil(l.tidUnsafePtr))
 
 		entryBB := rw.curBlk
@@ -184,6 +184,7 @@ func (rw *funcRewriter) lowerMakeInterface(v *mir.Value, origArgs []mir.ValueID)
 		rtPtr := rw.emitLoad(rtSlot, l.tidUnsafePtr)
 		rw.emitCall("__llgo2_iface_assert", l.tidBool,
 			rtPtr, dp, reqNamesGV, reqLensGV, rw.emitConstInt(l.tidI64, int64(len(reqNames))), outIface)
+		cvtOut := rw.emitLoad(outIface, ifaceTid)
 		cvtMem := rw.curMem
 		rw.setJump(cvtBB, joinBB)
 
@@ -191,7 +192,9 @@ func (rw *funcRewriter) lowerMakeInterface(v *mir.Value, origArgs []mir.ValueID)
 		rw.emitPhiAt(joinBB, l.tidVoid, true,
 			phiIncoming{entryMem, entryBB},
 			phiIncoming{cvtMem, cvtBB})
-		return rw.emitLoad(outIface, ifaceTid)
+		return rw.emitPhiAt(joinBB, ifaceTid, false,
+			phiIncoming{nullIface, entryBB},
+			phiIncoming{cvtOut, cvtBB})
 	}
 
 	var dataPtr mir.ValueID
@@ -494,7 +497,7 @@ func (rw *funcRewriter) lowerTypeAssert(v *mir.Value, origArgs []mir.ValueID) mi
 
 			rw.curBlk = slowBB
 			rw.curMem = chk1Mem
-			outIface := rw.emitEntryAlloca(targetTid, 0, ".ta.out", true)
+			outIface := rw.emitEntryAllocaFlags(targetTid, 0, ".ta.out", mir.FlagNoZeroInit|mir.FlagNoGCRoot)
 			okRes := rw.emitCall("__llgo2_iface_assert_cached", l.tidBool,
 				rtypePtr, dataPtr, reqNamesGV, reqLensGV,
 				rw.emitConstInt(l.tidI64, int64(len(reqNames))), outIface, picGV)
@@ -520,8 +523,7 @@ func (rw *funcRewriter) lowerTypeAssert(v *mir.Value, origArgs []mir.ValueID) mi
 				phiIncoming{outHit, hitBB},
 				phiIncoming{slowOut, slowBB})
 		} else {
-			outIface := rw.emitEntryAlloca(targetTid, 0, ".ta.out", true)
-			rw.emitStore(outIface, nullIface)
+			outIface := rw.emitEntryAllocaFlags(targetTid, 0, ".ta.out", mir.FlagNoZeroInit|mir.FlagNoGCRoot)
 			nonNull := rw.emit(mir.OpCmpNeq, l.tidBool, 0, "", 0, vtPtr, nullP)
 
 			entryBB := rw.curBlk
@@ -540,6 +542,7 @@ func (rw *funcRewriter) lowerTypeAssert(v *mir.Value, origArgs []mir.ValueID) mi
 			okRes := rw.emitCall("__llgo2_iface_assert", l.tidBool,
 				rtypePtr, dataPtr, reqNamesGV, reqLensGV,
 				rw.emitConstInt(l.tidI64, int64(len(reqNames))), outIface)
+			chkOut := rw.emitLoad(outIface, targetTid)
 			chkMem := rw.curMem
 			rw.setJump(chkBB, joinBB)
 
@@ -553,7 +556,9 @@ func (rw *funcRewriter) lowerTypeAssert(v *mir.Value, origArgs []mir.ValueID) mi
 			rtVal = rw.emitPhiAt(joinBB, l.tidUnsafePtr, false,
 				phiIncoming{nullP, entryBB},
 				phiIncoming{rtypePtr, chkBB})
-			outVal = rw.emitLoad(outIface, targetTid)
+			outVal = rw.emitPhiAt(joinBB, targetTid, false,
+				phiIncoming{nullIface, entryBB},
+				phiIncoming{chkOut, chkBB})
 		}
 
 		if commaOk {
