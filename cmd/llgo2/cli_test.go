@@ -257,3 +257,74 @@ func main() { println("cli-res:", val()) }
 		t.Fatalf("expected -msan unsupported error, got err=%v out=%q", err, out)
 	}
 }
+
+func TestReleaseVersionAndPortableRootLayout(t *testing.T) {
+	origVer, origCommit := llgo2Version, llgo2Commit
+	defer func() {
+		llgo2Version, llgo2Commit = origVer, origCommit
+	}()
+	llgo2Version = "v0.1.0"
+	llgo2Commit = "1c61582"
+	got := formatLLGo2Version()
+	if !strings.Contains(got, "llgo2 version go1.27 ") || !strings.Contains(got, "(v0.1.0, llvm-22, 1c61582)") {
+		t.Fatalf("unexpected release version format: %q", got)
+	}
+
+	// Verify portable `<prefix>/bin/llgo2` layout resolves LLGO2_ROOT automatically
+	// without LLGO2_ROOT in env (and when invoked via a symlink on Unix).
+	bin, _ := buildTestLLGo2Binary(t)
+	prefix := t.TempDir()
+	binDir := filepath.Join(prefix, "bin")
+	rtDir := filepath.Join(prefix, "runtime", "c")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(rtDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rtDir, "llgo2_rt.c"), []byte("/* stub */\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exeName := "llgo2"
+	if runtime.GOOS == "windows" {
+		exeName = "llgo2.exe"
+	}
+	portableBin := filepath.Join(binDir, exeName)
+	if err := os.WriteFile(portableBin, data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	invokeBin := portableBin
+	if runtime.GOOS != "windows" {
+		linkDir := t.TempDir()
+		invokeBin = filepath.Join(linkDir, "llgo2")
+		if err := os.Symlink(portableBin, invokeBin); err != nil {
+			t.Fatal(err)
+		}
+	}
+	workDir := t.TempDir()
+	cmd := exec.Command(invokeBin, "env", "LLGO2_ROOT")
+	cmd.Dir = workDir
+	var cleanEnv []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "LLGO2_ROOT=") || strings.HasPrefix(kv, "LLGO_ROOT=") {
+			continue
+		}
+		cleanEnv = append(cleanEnv, kv)
+	}
+	cmd.Env = cleanEnv
+	outBytes, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("portable env LLGO2_ROOT failed: %v\n%s", err, string(outBytes))
+	}
+	gotRoot := strings.TrimSpace(string(outBytes))
+	wantRoot, _ := filepath.EvalSymlinks(prefix)
+	gotReal, _ := filepath.EvalSymlinks(gotRoot)
+	if gotReal != wantRoot {
+		t.Fatalf("portable LLGO2_ROOT = %q (real %q), want %q", gotRoot, gotReal, wantRoot)
+	}
+}

@@ -40,8 +40,9 @@ type CompileRequest struct {
 	Target     *target.Spec
 	Sources    []frontend.SourceFile
 	Importer   types2.Importer
-	Backend    backend.Backend
-	Opts       backend.Options
+	Backend         backend.Backend
+	Opts            backend.Options
+	GOROOT          string
 	RuntimeC        string
 	OutputPath      string
 	CompileOnly     bool // Compile all packages to object files without linking
@@ -131,7 +132,14 @@ func BuildExecutable(req CompileRequest) (*backend.Result, error) {
 	if isFreestanding {
 		req.Opts.FunctionSections = true
 	}
-	if !isFreestanding && sourcesNeedRuntimeForSinglePkg(req.Sources) && runtime.GOROOT() != "" {
+	goroot := req.GOROOT
+	if goroot == "" {
+		goroot = os.Getenv("GOROOT")
+	}
+	if goroot == "" {
+		goroot = runtime.GOROOT()
+	}
+	if !isFreestanding && sourcesNeedRuntimeForSinglePkg(req.Sources) && goroot != "" {
 		// Go maps, UTF-8 rune codecs, and complex128 division reuse unmodified GOROOT runtime.
 		tmpMod, err := os.MkdirTemp("", "llgo2-single-*")
 		if err != nil {
@@ -164,7 +172,7 @@ func BuildExecutable(req CompileRequest) (*backend.Result, error) {
 		if _, err := BuildModule(BuildModuleRequest{
 			ModuleDir:       tmpMod,
 			EntryPkg:        ".",
-			GOROOT:          runtime.GOROOT(),
+			GOROOT:          goroot,
 			Target:          req.Target,
 			Backend:         req.Backend,
 			Opts:            req.Opts,

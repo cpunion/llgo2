@@ -16,6 +16,44 @@ const (
 	compatInternalGoEnv   = "LLGO_INTERNAL_GO_TOOL"
 )
 
+// findRealGoOnPath walks PATH to locate a real `go` binary without recursing
+// back into the currently running `llgo2` executable.
+func findRealGoOnPath() (string, error) {
+	if os.Getenv(internalGoToolEnv) == "1" || os.Getenv(compatInternalGoEnv) == "1" {
+		return "", fmt.Errorf("Go toolchain not found (recursion guard active)")
+	}
+	var selfInfo os.FileInfo
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		selfInfo, _ = os.Stat(exe)
+	}
+	isSelf := func(cand string) bool {
+		if selfInfo == nil {
+			return false
+		}
+		if st, err := os.Stat(cand); err == nil {
+			return os.SameFile(selfInfo, st)
+		}
+		return false
+	}
+
+	exeSuffix := ""
+	if runtime.GOOS == "windows" {
+		exeSuffix = ".exe"
+	}
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if dir == "" {
+			continue
+		}
+		cand := filepath.Join(dir, "go"+exeSuffix)
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() && !isSelf(cand) {
+			if runtime.GOOS == "windows" || st.Mode()&0o111 != 0 {
+				return cand, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("Go toolchain not found in GOROOT or PATH")
+}
+
 // findRealGoTool locates a real `go` binary without recursing back into the
 // currently running `llgo2` executable (even when `llgo2` is symlinked or
 // hardlinked as `go` first on PATH).
@@ -49,18 +87,7 @@ func findRealGoTool() (string, error) {
 		}
 	}
 	// 2. Walk PATH entries, skipping any file identical to this binary.
-	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
-		if dir == "" {
-			continue
-		}
-		cand := filepath.Join(dir, "go"+exeSuffix)
-		if st, err := os.Stat(cand); err == nil && !st.IsDir() && !isSelf(cand) {
-			if runtime.GOOS == "windows" || st.Mode()&0o111 != 0 {
-				return cand, nil
-			}
-		}
-	}
-	return "", fmt.Errorf("Go toolchain not found in GOROOT or PATH")
+	return findRealGoOnPath()
 }
 
 func passthroughEnv(extra ...string) []string {
