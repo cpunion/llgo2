@@ -417,14 +417,26 @@ func rtSigIgnore(sig uint32)
 //go:linkname rtSigIgnored C.__llgo2_sig_ignored
 func rtSigIgnored(sig uint32) int32
 
+//llgo:nonblocking
 //go:linkname rtSigTryRecv C.__llgo2_sig_try_recv
 func rtSigTryRecv() uint32
+
+//llgo:nonblocking
+//go:linkname rtSigPollDesc C.__llgo2_sig_poll_desc
+func rtSigPollDesc() unsafe.Pointer
+
+//go:linkname rtSigWait C.__llgo2_sig_wait
+func rtSigWait()
 
 //go:linkname rtSigIdlePush C.__llgo2_sig_idle_push
 func rtSigIdlePush() int64
 
+//llgo:nonblocking
 //go:linkname rtSigIdleReached C.__llgo2_sig_idle_reached
 func rtSigIdleReached(gen int64) int32
+
+//go:linkname rtSigIdleWait C.__llgo2_sig_idle_wait
+func rtSigIdleWait(gen int64)
 
 //llgo:nonblocking
 //go:linkname rtChanMake C.__llgo2_chan_make

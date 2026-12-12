@@ -104,7 +104,7 @@ LLGO2_TLS llgo2_m_state* __llgo2_tls_m_state = &__llgo2_m0_state;
 LLGO2_RT_DEF _Atomic uint64_t g_llgo2_total_mallocs = 0;
 LLGO2_RT_DEF _Atomic uint64_t g_llgo2_total_alloc_bytes = 0;
 LLGO2_TLS void*                 __llgo2_tls_mc = NULL;
-LLGO2_TLS llgo2_tls_state       __llgo2_tls = { 0 };
+LLGO2_TLS llgo2_tls_state       __llgo2_tls = { .cur_m = &__llgo2_m0_state };
 LLGO2_RT_DEF int64_t*         g_mprof_rate_ptr = NULL;
 LLGO2_RT_DEF LLGO2_TLS uint8_t tls_in_mprof = 0;
 LLGO2_RT_DEF int64_t          (*g_mprof_next_sample_fn)(int64_t rate) = NULL;

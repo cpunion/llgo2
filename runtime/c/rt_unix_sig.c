@@ -8,7 +8,10 @@ static _Atomic uint8_t g_sig_enabled[65];
 static _Atomic int32_t g_sig_in_handler = 0;
 static _Atomic int64_t g_sig_idle_req = 0;
 static _Atomic int64_t g_sig_idle_done = 0;
+static _Atomic uint32_t g_sig_idle_futex = 0;
 static _Atomic int32_t g_sig_loop_started = 0;
+static _Atomic int32_t g_sig_pd_state = 0; // 0=uninit, 1=initing, 2=ready
+static void* g_sig_poll_desc = NULL;
 
 static void llgo2_sig_handler(int sig) {
     atomic_fetch_add_explicit(&g_sig_in_handler, 1, memory_order_acq_rel);
@@ -51,6 +54,71 @@ static _Atomic uint8_t g_win_sig_enabled[65];
 static _Atomic int32_t g_win_ctrl_installed = 0;
 static _Atomic int64_t g_win_sig_idle_req = 0;
 static _Atomic int64_t g_win_sig_idle_done = 0;
+static _Atomic uint32_t g_win_sig_idle_futex = 0;
+static _Atomic uintptr_t g_win_sig_waiter = 0; // 0=idle, 1=notified, 2=futex, >2=parked llgo2_coro*
+
+static inline void win_sig_wake_waiter(void) {
+    uintptr_t old = atomic_exchange_explicit(&g_win_sig_waiter, (uintptr_t)1u, memory_order_acq_rel);
+    if (old > (uintptr_t)2u) {
+#ifndef LLGO2_RT_SINGLE_TU
+        if (llgo2_goready)
+#endif
+            llgo2_goready((llgo2_coro*)old);
+    } else if (old == (uintptr_t)2u) {
+        llgo2_futex_wake((_Atomic uint32_t*)&g_win_sig_waiter, 2);
+    }
+}
+
+static inline bool win_sig_has_data(void) {
+    llgo2_fast_lock(&g_win_sig_mu);
+    bool has = (g_win_sig_head != g_win_sig_tail);
+    llgo2_fast_unlock(&g_win_sig_mu);
+    return has;
+}
+
+#if LLGO2_HAS_GMP
+static bool win_sig_wait_coro_step(void) {
+    llgo2_coro* cur = tls_cur_coro;
+    if (!cur) return false;
+    for (;;) {
+        if (atomic_load_explicit(&g_sched_done, memory_order_acquire) || win_sig_has_data()) {
+            return false;
+        }
+        uintptr_t cur_v = atomic_load_explicit(&g_win_sig_waiter, memory_order_acquire);
+        if (cur_v == (uintptr_t)1u) {
+            if (atomic_compare_exchange_strong_explicit(
+                    &g_win_sig_waiter, &cur_v, (uintptr_t)0u,
+                    memory_order_acq_rel, memory_order_relaxed)) {
+                return false;
+            }
+            continue;
+        }
+        atomic_store_explicit(&cur->wait_reason, LLGO2_WAIT_NETPOLL, memory_order_release);
+        atomic_store_explicit(&cur->g_state, LLGO2_G_PARKING, memory_order_release);
+        uintptr_t exp = (uintptr_t)0u;
+        if (atomic_compare_exchange_strong_explicit(
+                &g_win_sig_waiter, &exp, (uintptr_t)cur,
+                memory_order_seq_cst, memory_order_acquire)) {
+            if (atomic_load_explicit(&g_sched_done, memory_order_acquire) || win_sig_has_data()) {
+                uintptr_t me = (uintptr_t)cur;
+                if (atomic_compare_exchange_strong_explicit(
+                        &g_win_sig_waiter, &me, (uintptr_t)0u,
+                        memory_order_acq_rel, memory_order_acquire)) {
+                    atomic_store_explicit(&cur->g_state, LLGO2_G_RUNNING, memory_order_release);
+                    return false;
+                }
+            }
+            return true;
+        }
+        atomic_store_explicit(&cur->g_state, LLGO2_G_RUNNING, memory_order_release);
+    }
+}
+
+static int32_t win_sig_wait_leaf_resume(void* leaf_frame, void* ret_out) {
+    (void)leaf_frame; (void)ret_out;
+    return win_sig_wait_coro_step() ? 1 : 0;
+}
+#endif
 
 static void win_sig_push_locked(uint8_t b) {
     if ((g_win_sig_tail - g_win_sig_head) < LLGO2_WIN_SIG_RING_CAP) {
@@ -77,6 +145,7 @@ static BOOL WINAPI llgo2_win_ctrl_handler(DWORD ctrl_type) {
     llgo2_fast_lock(&g_win_sig_mu);
     win_sig_push_locked((uint8_t)sig);
     llgo2_fast_unlock(&g_win_sig_mu);
+    win_sig_wake_waiter();
     return TRUE;
 }
 
@@ -212,11 +281,16 @@ uint32_t __llgo2_sig_try_recv(void) {
     if (g_sig_pipe[0] < 0) return 0;
     for (;;) {
         uint8_t b = 0;
-        ssize_t n = read(g_sig_pipe[0], &b, 1);
+        ssize_t n;
+        do {
+            n = read(g_sig_pipe[0], &b, 1);
+        } while (n < 0 && errno == EINTR);
         if (n != 1) return 0;
         if (b == 0) {
             // FIFO idle barrier reached: every prior signal was fully processed by os/signal.loop!
             atomic_fetch_add_explicit(&g_sig_idle_done, 1, memory_order_release);
+            atomic_fetch_add_explicit(&g_sig_idle_futex, 1u, memory_order_release);
+            llgo2_futex_wake(&g_sig_idle_futex, 2);
             continue;
         }
         return (uint32_t)b;
@@ -228,6 +302,8 @@ uint32_t __llgo2_sig_try_recv(void) {
         g_win_sig_head++;
         if (b == 0) {
             atomic_fetch_add_explicit(&g_win_sig_idle_done, 1, memory_order_release);
+            atomic_fetch_add_explicit(&g_win_sig_idle_futex, 1u, memory_order_release);
+            llgo2_futex_wake(&g_win_sig_idle_futex, 2);
             continue;
         }
         llgo2_fast_unlock(&g_win_sig_mu);
@@ -237,6 +313,85 @@ uint32_t __llgo2_sig_try_recv(void) {
     return 0;
 #endif
     return 0;
+}
+
+void* __llgo2_sig_poll_desc(void) {
+#if LLGO2_HAS_PTHREAD
+    int32_t st = atomic_load_explicit(&g_sig_pd_state, memory_order_acquire);
+    if (__builtin_expect(st == 2, 1)) return g_sig_poll_desc;
+    int32_t exp = 0;
+    if (!atomic_compare_exchange_strong_explicit(
+            &g_sig_pd_state, &exp, 1, memory_order_acq_rel, memory_order_acquire)) {
+        while (atomic_load_explicit(&g_sig_pd_state, memory_order_acquire) == 1) {
+            llgo2_cpu_pause();
+        }
+        return g_sig_poll_desc;
+    }
+    llgo2_fast_lock(&g_sig_mu);
+    sig_ensure_pipe_locked();
+    int rfd = g_sig_pipe[0];
+    llgo2_fast_unlock(&g_sig_mu);
+    int32_t err = 0;
+    void* pd = (rfd >= 0) ? __llgo2_netpoll_open_ex((uintptr_t)(intptr_t)rfd, &err) : NULL;
+    g_sig_poll_desc = pd;
+    atomic_store_explicit(&g_sig_pd_state, 2, memory_order_release);
+    return pd;
+#else
+    return NULL;
+#endif
+}
+
+void __llgo2_sig_wait(void) {
+#if LLGO2_HAS_WINDOWS
+    if (atomic_load_explicit(&g_sched_done, memory_order_acquire) || win_sig_has_data()) {
+        return;
+    }
+#if LLGO2_HAS_GMP
+    llgo2_coro* cur_g = tls_cur_coro;
+    if (cur_g != NULL && __llgo2_tls.no_suspend_depth == 0 &&
+        atomic_load_explicit(&g_gmp_active, memory_order_relaxed) != 0u) {
+        if (win_sig_wait_coro_step()) {
+            coro_set_leaf_frame(cur_g, win_sig_wait_leaf_resume);
+            return;
+        }
+        return;
+    }
+#endif
+    __llgo2_entersyscall();
+    for (;;) {
+        if (atomic_load_explicit(&g_sched_done, memory_order_acquire) || win_sig_has_data()) {
+            break;
+        }
+        uintptr_t exp = (uintptr_t)0u;
+        if (atomic_compare_exchange_strong_explicit(
+                &g_win_sig_waiter, &exp, (uintptr_t)2u,
+                memory_order_seq_cst, memory_order_acquire)) {
+            if (atomic_load_explicit(&g_sched_done, memory_order_acquire) || win_sig_has_data()) {
+                atomic_store_explicit(&g_win_sig_waiter, (uintptr_t)0u, memory_order_release);
+                break;
+            }
+            llgo2_futex_wait_timeout((_Atomic uint32_t*)&g_win_sig_waiter, 2u, 10000000LL);
+            uintptr_t after = atomic_exchange_explicit(&g_win_sig_waiter, (uintptr_t)0u, memory_order_acq_rel);
+            if (after == (uintptr_t)1u) break;
+            continue;
+        }
+        if (exp == (uintptr_t)1u) {
+            if (atomic_compare_exchange_strong_explicit(
+                    &g_win_sig_waiter, &exp, (uintptr_t)0u,
+                    memory_order_acq_rel, memory_order_relaxed)) {
+                break;
+            }
+        } else {
+            llgo2_futex_wait_timeout((_Atomic uint32_t*)&g_win_sig_waiter, (uint32_t)exp, 1000000LL);
+        }
+    }
+    __llgo2_exitsyscall();
+#elif LLGO2_HAS_PTHREAD
+    struct timespec req = { 0, 10000000L }; // 10ms fallback only if netpoll init failed
+    __llgo2_entersyscall();
+    nanosleep(&req, NULL);
+    __llgo2_exitsyscall();
+#endif
 }
 
 int64_t __llgo2_sig_idle_push(void) {
@@ -253,18 +408,27 @@ int64_t __llgo2_sig_idle_push(void) {
     llgo2_fast_unlock(&g_sig_mu);
     if (r != 1) {
         atomic_fetch_add_explicit(&g_sig_idle_done, 1, memory_order_release);
+        atomic_fetch_add_explicit(&g_sig_idle_futex, 1u, memory_order_release);
+        llgo2_futex_wake(&g_sig_idle_futex, 2);
     }
     return gen;
 #elif LLGO2_HAS_WINDOWS
     if (!atomic_load_explicit(&g_win_ctrl_installed, memory_order_acquire)) return 0;
     llgo2_fast_lock(&g_win_sig_mu);
     int64_t gen = atomic_fetch_add_explicit(&g_win_sig_idle_req, 1, memory_order_acq_rel) + 1;
+    bool pushed = false;
     if ((g_win_sig_tail - g_win_sig_head) < LLGO2_WIN_SIG_RING_CAP) {
         win_sig_push_locked(0);
+        pushed = true;
     } else {
         atomic_fetch_add_explicit(&g_win_sig_idle_done, 1, memory_order_release);
+        atomic_fetch_add_explicit(&g_win_sig_idle_futex, 1u, memory_order_release);
+        llgo2_futex_wake(&g_win_sig_idle_futex, 2);
     }
     llgo2_fast_unlock(&g_win_sig_mu);
+    if (pushed) {
+        win_sig_wake_waiter();
+    }
     return gen;
 #else
     return 0;
@@ -281,6 +445,29 @@ int32_t __llgo2_sig_idle_reached(int64_t gen) {
 #else
     (void)gen;
     return 1;
+#endif
+}
+
+void __llgo2_sig_idle_wait(int64_t gen) {
+    if (gen <= 0) return;
+#if LLGO2_HAS_PTHREAD
+    for (int i = 0; i < 20; i++) {
+        if (atomic_load_explicit(&g_sig_idle_done, memory_order_acquire) >= gen) return;
+        uint32_t seq = atomic_load_explicit(&g_sig_idle_futex, memory_order_acquire);
+        if (atomic_load_explicit(&g_sig_idle_done, memory_order_acquire) >= gen) return;
+        __llgo2_entersyscall();
+        llgo2_futex_wait_timeout(&g_sig_idle_futex, seq, 10000000LL);
+        __llgo2_exitsyscall();
+    }
+#elif LLGO2_HAS_WINDOWS
+    for (int i = 0; i < 20; i++) {
+        if (atomic_load_explicit(&g_win_sig_idle_done, memory_order_acquire) >= gen) return;
+        uint32_t seq = atomic_load_explicit(&g_win_sig_idle_futex, memory_order_acquire);
+        if (atomic_load_explicit(&g_win_sig_idle_done, memory_order_acquire) >= gen) return;
+        __llgo2_entersyscall();
+        llgo2_futex_wait_timeout(&g_win_sig_idle_futex, seq, 10000000LL);
+        __llgo2_exitsyscall();
+    }
 #endif
 }
 

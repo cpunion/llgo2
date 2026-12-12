@@ -2,6 +2,11 @@ package cgo
 
 import (
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/xgo-dev/llgo2/directive"
@@ -614,4 +619,221 @@ func parseFieldList(s string) []paramField {
 		}
 	}
 	return out
+}
+
+// RewriteCgo1Go unwraps synthetic `cmd/cgo` `_cgoCheckPointer` IIFE closures in
+// generated `*.cgo1.go` files:
+//
+//	func() R { var _cgo0 T0 = e0; _cgo1 := e1; _cgoCheckPointer(_cgo1, nil); return _Cfunc_f(_cgo0, _cgo1) }()
+//
+// -> `_Cfunc_f(e0, e1)`.
+//
+// Because llgo2 lowers `runtime.cgoCheckPointer` to a no-op, stripping the
+// synthetic closure eliminates stack closure construction, `.funcN` symbols,
+// and cross-package inlining blockers (e.g. `native.enterTrapped.func1`) while
+// preserving exact left-to-right argument evaluation order and all `//line`
+// directives. Complex wrappers (e.g. `_cgoBase*` bindings or side-effecting
+// check arguments) are left untouched and handled by backend AlwaysInline.
+func RewriteCgo1Go(src string) string {
+	if !strings.Contains(src, "_cgoCheckPointer(") {
+		return src
+	}
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "", src, 0)
+	if err != nil || file == nil {
+		return src
+	}
+	tf := fset.File(file.Pos())
+	if tf == nil {
+		return src
+	}
+	type edit struct {
+		start int
+		end   int
+		repl  string
+	}
+	var edits []edit
+
+	isPureCheckArg := func(e ast.Expr, known map[string]bool) bool {
+		switch x := e.(type) {
+		case *ast.Ident:
+			return x.Name == "nil" || x.Name == "true" || x.Name == "false" || known[x.Name]
+		case *ast.BasicLit:
+			return true
+		default:
+			return false
+		}
+	}
+
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || len(call.Args) != 0 || call.Ellipsis.IsValid() {
+			return true
+		}
+		fl, ok := call.Fun.(*ast.FuncLit)
+		if !ok || fl.Type == nil || fl.Type.Params.NumFields() != 0 || fl.Body == nil || len(fl.Body.List) < 2 {
+			return true
+		}
+		stmts := fl.Body.List
+		var innerCall *ast.CallExpr
+		switch last := stmts[len(stmts)-1].(type) {
+		case *ast.ReturnStmt:
+			if len(last.Results) == 1 {
+				innerCall, _ = last.Results[0].(*ast.CallExpr)
+			}
+		case *ast.ExprStmt:
+			innerCall, _ = last.X.(*ast.CallExpr)
+		}
+		if innerCall == nil || innerCall.Ellipsis.IsValid() {
+			return true
+		}
+		calleeIdent, ok := innerCall.Fun.(*ast.Ident)
+		if !ok || (!strings.HasPrefix(calleeIdent.Name, "_Cfunc_") && !strings.HasPrefix(calleeIdent.Name, "_C2func_")) {
+			return true
+		}
+
+		// Collect `_cgoK` definitions and verify every other statement is a pure `_cgoCheckPointer(...)`.
+		argExprs := make(map[string]ast.Expr, len(innerCall.Args))
+		knownVars := make(map[string]bool, len(innerCall.Args))
+		var order []string
+		hasCheckPtr := false
+		valid := true
+
+		for _, st := range stmts[:len(stmts)-1] {
+			switch s := st.(type) {
+			case *ast.AssignStmt:
+				if s.Tok != token.DEFINE || len(s.Lhs) != 1 || len(s.Rhs) != 1 {
+					valid = false
+					break
+				}
+				id, ok := s.Lhs[0].(*ast.Ident)
+				if !ok || !strings.HasPrefix(id.Name, "_cgo") || strings.HasPrefix(id.Name, "_cgoBase") {
+					valid = false
+					break
+				}
+				if _, dup := argExprs[id.Name]; dup {
+					valid = false
+					break
+				}
+				argExprs[id.Name] = s.Rhs[0]
+				knownVars[id.Name] = true
+				order = append(order, id.Name)
+			case *ast.DeclStmt:
+				gd, ok := s.Decl.(*ast.GenDecl)
+				if !ok || gd.Tok != token.VAR || len(gd.Specs) != 1 {
+					valid = false
+					break
+				}
+				vs, ok := gd.Specs[0].(*ast.ValueSpec)
+				if !ok || len(vs.Names) != 1 || len(vs.Values) != 1 {
+					valid = false
+					break
+				}
+				name := vs.Names[0].Name
+				if !strings.HasPrefix(name, "_cgo") || strings.HasPrefix(name, "_cgoBase") {
+					valid = false
+					break
+				}
+				if _, dup := argExprs[name]; dup {
+					valid = false
+					break
+				}
+				argExprs[name] = vs.Values[0]
+				knownVars[name] = true
+				order = append(order, name)
+			case *ast.ExprStmt:
+				cc, ok := s.X.(*ast.CallExpr)
+				if !ok {
+					valid = false
+					break
+				}
+				cid, ok := cc.Fun.(*ast.Ident)
+				if !ok || cid.Name != "_cgoCheckPointer" {
+					valid = false
+					break
+				}
+				for _, ca := range cc.Args {
+					if !isPureCheckArg(ca, knownVars) {
+						valid = false
+						break
+					}
+				}
+				hasCheckPtr = true
+			default:
+				valid = false
+			}
+			if !valid {
+				break
+			}
+		}
+		if !valid || !hasCheckPtr || len(order) != len(innerCall.Args) {
+			return true
+		}
+
+		// Verify innerCall passes `_cgo0, _cgo1, ...` in exact declaration order
+		// and no RHS references an earlier `_cgoK` temporary.
+		for idx, arg := range innerCall.Args {
+			aid, ok := arg.(*ast.Ident)
+			want := "_cgo" + strconv.Itoa(idx)
+			if !ok || aid.Name != want || order[idx] != want {
+				return true
+			}
+		}
+		for _, name := range order {
+			refPrev := false
+			ast.Inspect(argExprs[name], func(sub ast.Node) bool {
+				if id, ok := sub.(*ast.Ident); ok && knownVars[id.Name] {
+					refPrev = true
+					return false
+				}
+				return true
+			})
+			if refPrev {
+				return true
+			}
+		}
+
+		start := tf.Offset(call.Pos())
+		end := tf.Offset(call.End())
+		if start < 0 || end <= start || end > len(src) {
+			return true
+		}
+		var sb strings.Builder
+		sb.WriteString(calleeIdent.Name)
+		sb.WriteByte('(')
+		for idx, name := range order {
+			if idx > 0 {
+				sb.WriteString(", ")
+			}
+			e := argExprs[name]
+			es := tf.Offset(e.Pos())
+			ee := tf.Offset(e.End())
+			if es < 0 || ee <= es || ee > len(src) {
+				return true
+			}
+			sb.WriteString(strings.TrimSpace(src[es:ee]))
+		}
+		sb.WriteByte(')')
+		edits = append(edits, edit{start: start, end: end, repl: sb.String()})
+		// Do not recurse inside a replaced IIFE.
+		return false
+	})
+
+	if len(edits) == 0 {
+		return src
+	}
+	sort.Slice(edits, func(i, j int) bool { return edits[i].start < edits[j].start })
+	var out strings.Builder
+	out.Grow(len(src))
+	pos := 0
+	for _, ed := range edits {
+		if ed.start < pos {
+			continue
+		}
+		out.WriteString(src[pos:ed.start])
+		out.WriteString(ed.repl)
+		pos = ed.end
+	}
+	out.WriteString(src[pos:])
+	return out.String()
 }

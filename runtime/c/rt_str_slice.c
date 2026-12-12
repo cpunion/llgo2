@@ -3,17 +3,27 @@
 void __llgo2_str_concat(llgo2_string* out,
                         const char* a_ptr, int64_t a_len,
                         const char* b_ptr, int64_t b_len) {
-    int64_t total = a_len + b_len;
-    if (total <= 0) {
-        out->data = "";
-        out->len = 0;
+    if (a_len <= 0) {
+        if (b_len <= 0 || !b_ptr) {
+            out->data = "";
+            out->len = 0;
+        } else {
+            out->data = b_ptr;
+            out->len = b_len;
+        }
         return;
     }
+    if (b_len <= 0) {
+        out->data = a_ptr ? a_ptr : "";
+        out->len = a_ptr ? a_len : 0;
+        return;
+    }
+    int64_t total = a_len + b_len;
     char* buf = (char*)__llgo2_alloc_gc_noscan_raw(total);
-    if (a_len > 0 && a_ptr) {
+    if (a_ptr) {
         memcpy(buf, a_ptr, (size_t)a_len);
     }
-    if (b_len > 0 && b_ptr) {
+    if (b_ptr) {
         memcpy(buf + a_len, b_ptr, (size_t)b_len);
     }
     out->data = buf;

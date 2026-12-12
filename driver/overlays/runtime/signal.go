@@ -2,7 +2,9 @@
 
 package runtime
 
-// Pure-Go runtime hooks for Go stdlib os/signal (unix self-pipe backend).
+import "unsafe"
+
+// Pure-Go runtime hooks for Go stdlib os/signal (event-driven self-pipe / netpoll backend).
 
 //go:linkname osSignalEnable os/signal.signal_enable
 func osSignalEnable(s uint32) {
@@ -31,17 +33,19 @@ func osSignalWaitUntilIdle() {
 	if gen <= 0 {
 		return
 	}
-	for i := 0; i < 2000; i++ {
-		if rtSigIdleReached(gen) != 0 {
-			return
-		}
-		Gosched()
-		rtSleepNs(100_000) // 100us
+	if rtSigIdleReached(gen) != 0 {
+		return
 	}
+	Gosched()
+	if rtSigIdleReached(gen) != 0 {
+		return
+	}
+	rtSigIdleWait(gen)
 }
 
 //go:linkname osSignalRecv os/signal.signal_recv
 func osSignalRecv() uint32 {
+	var pd unsafe.Pointer
 	for {
 		if sig := rtSigTryRecv(); sig != 0 {
 			return sig
@@ -49,7 +53,25 @@ func osSignalRecv() uint32 {
 		if rtSchedDone() != 0 {
 			rtExit(0)
 		}
-		Gosched()
-		rtSleepNs(100_000) // 100us cooperative poll; never blocks OS worker permanently
+		if pd == nil {
+			pd = rtSigPollDesc()
+			if pd != nil {
+				// Drain any signal written before netpoll registration completed.
+				if sig := rtSigTryRecv(); sig != 0 {
+					return sig
+				}
+			}
+		}
+		if pd != nil {
+			if rtNetpollWait(pd, 'r') != 0 {
+				if rtSchedDone() != 0 {
+					rtExit(0)
+				}
+				rtSigWait()
+			}
+			continue
+		}
+		// Windows / non-netpoll fallback: event-driven blocking wait (0 Hz).
+		rtSigWait()
 	}
 }

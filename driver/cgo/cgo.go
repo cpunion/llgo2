@@ -452,6 +452,7 @@ func Process(req Request) (*Result, error) {
 			if strings.HasPrefix(src, "//export ") {
 				src = "// cgo-exported " + strings.TrimPrefix(src, "//export ")
 			}
+			src = RewriteCgo1Go(src)
 		}
 		res.GoSources = append(res.GoSources, frontend.SourceFile{Name: p, Src: src})
 	}

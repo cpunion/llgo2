@@ -111,7 +111,9 @@ static inline llgo2_coro* chan_buf_push_from_send_sudog(llgo2_chan* ch, llgo2_su
     if (ch->elem_size > 0 && ch->buf && s->elem) {
         llgo2_chan_copy(ch->buf + (size_t)(ch->tail * ch->elem_size), s->elem, ch->elem_size, ch->elem_has_ptr);
     }
-    ch->tail = (ch->tail + 1) % ch->cap;
+    int64_t next_tail = ch->tail + 1;
+    if (next_tail == ch->cap) next_tail = 0;
+    ch->tail = next_tail;
     if (s->select_winner) __atomic_store_n(s->select_winner, s->case_idx, __ATOMIC_RELEASE);
     s->handoff_done = 1;
     llgo2_coro* sg = s->g;
@@ -151,8 +153,10 @@ static int32_t block_forever_leaf_resume(void* leaf_frame, void* ret_out) {
 static inline void chan_leaf_clear(llgo2_coro* cur) {
     cur->leaf_arg0 = NULL;
     cur->leaf_heap_buf = NULL;
-    cur->leaf_has_ptr = 0;
-    memset(cur->leaf_buf, 0, sizeof(cur->leaf_buf));
+    if (cur->leaf_has_ptr) {
+        cur->leaf_has_ptr = 0;
+        memset(cur->leaf_buf, 0, sizeof(cur->leaf_buf));
+    }
 }
 
 static inline void chan_sudog_init(llgo2_sudog* sg, llgo2_coro* cur, llgo2_chan* ch,
@@ -238,7 +242,9 @@ static inline int chan_try_send_locked(
         if (ch->elem_size > 0 && ch->buf && val_ptr) {
             llgo2_chan_copy(ch->buf + (size_t)(ch->tail * ch->elem_size), val_ptr, ch->elem_size, ch->elem_has_ptr);
         }
-        ch->tail = (ch->tail + 1) % ch->cap;
+        int64_t next_tail = ch->tail + 1;
+        if (next_tail == ch->cap) next_tail = 0;
+        ch->tail = next_tail;
         __atomic_store_n(&ch->count, ch->count + 1, __ATOMIC_RELEASE);
         *notify_sel = true;
         return 1;
@@ -287,7 +293,9 @@ static inline int chan_try_recv_locked(
             memset(slot, 0, (size_t)ch->elem_size);
         }
         if (out_ok) *out_ok = true;
-        ch->head = (ch->head + 1) % ch->cap;
+        int64_t next_head = ch->head + 1;
+        if (next_head == ch->cap) next_head = 0;
+        ch->head = next_head;
         int64_t new_cnt = ch->count - 1;
         llgo2_sudog* s = sudog_pop_valid(&ch->sendq_head, &ch->sendq_tail);
         if (s != NULL) {

@@ -298,7 +298,12 @@ func (l *opsLowerer) computePreLowerHints(fn *mir.Func, decl *backend.FuncDecl) 
 						hasHeavyOp = true
 					case mir.OpForeignCall:
 						if (v.Flags & mir.FlagNonBlocking) == 0 {
-							hasHeavyOp = true
+							// Allow tiny acyclic single-C-call anonymous closures (e.g.
+							// cgo pointer-check wrappers) to receive InlineHint so callers
+							// eliminate the stack closure and wrapper frame.
+							if hasBackedge || !strings.Contains(fnName, ".func") || len(fn.Values) > 48 {
+								hasHeavyOp = true
+							}
 						}
 					case mir.OpIfaceInvoke:
 						ifaceCount++

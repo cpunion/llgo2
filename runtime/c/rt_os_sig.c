@@ -118,9 +118,16 @@ static int32_t gosched_leaf_resume(void* leaf_frame, void* ret_out) {
 }
 
 int32_t __llgo2_gosched(void) {
+#if LLGO2_HAS_OS
+    if (__builtin_expect(atomic_load_explicit(&g_gc_stw_active, memory_order_acquire) != 0u, 0)) {
+        llgo2_gc_wait_stw_done();
+    }
+#endif
 #if LLGO2_HAS_GMP
     llgo2_coro* cur = tls_cur_coro;
-    if (cur != NULL && __llgo2_tls.no_suspend_depth == 0 &&
+    llgo2_m_state* my_m = __llgo2_tls_m_state;
+    if (cur != NULL && (!my_m || my_m->pin_depth == 0) &&
+        __llgo2_tls.no_suspend_depth == 0 &&
         atomic_load_explicit(&g_gmp_active, memory_order_relaxed) != 0u) {
         cur->requeue_tail = 1;
         coro_set_leaf_frame(cur, gosched_leaf_resume);
@@ -1101,54 +1108,56 @@ const char* __llgo2_arg_ptr(int64_t idx, int64_t* out_len) {
     return g_argv[idx];
 }
 
+static _Atomic(char**) g_env_cached_ptr = NULL;
+static _Atomic int64_t g_env_cached_count = 0;
+
+static inline void llgo2_env_cache_invalidate(void) {
+    atomic_store_explicit(&g_env_cached_ptr, (char**)NULL, memory_order_release);
+    atomic_store_explicit(&g_env_cached_count, 0, memory_order_release);
+}
+
 int64_t __llgo2_env_count(void) {
 #if LLGO2_HAS_WINDOWS
     char** ep = _environ;
+#elif LLGO2_HAS_PTHREAD
+    char** ep = environ;
+#else
+    char** ep = NULL;
+#endif
     if (!ep) return 0;
     int64_t n = 0;
     while (ep[n]) n++;
+    atomic_store_explicit(&g_env_cached_count, n, memory_order_relaxed);
+    atomic_store_explicit(&g_env_cached_ptr, ep, memory_order_release);
     return n;
-#elif LLGO2_HAS_PTHREAD
-    if (!environ) return 0;
-    int64_t n = 0;
-    while (environ[n]) n++;
-    return n;
-#else
-    return 0;
-#endif
 }
 
 const char* __llgo2_env_ptr(int64_t idx, int64_t* out_len) {
 #if LLGO2_HAS_WINDOWS
     char** ep = _environ;
+#elif LLGO2_HAS_PTHREAD
+    char** ep = environ;
+#else
+    char** ep = NULL;
+    (void)idx;
+#endif
     if (!ep || idx < 0) {
         if (out_len) *out_len = 0;
         return "";
     }
-    int64_t n = 0;
-    while (ep[n]) {
-        if (n == idx) {
-            if (out_len) *out_len = (int64_t)strlen(ep[n]);
-            return ep[n];
-        }
-        n++;
+    char** cep = atomic_load_explicit(&g_env_cached_ptr, memory_order_acquire);
+    int64_t cn = atomic_load_explicit(&g_env_cached_count, memory_order_relaxed);
+    if (ep != cep || idx >= cn) {
+        int64_t n = 0;
+        while (ep[n]) n++;
+        atomic_store_explicit(&g_env_cached_count, n, memory_order_relaxed);
+        atomic_store_explicit(&g_env_cached_ptr, ep, memory_order_release);
+        cn = n;
     }
-#elif LLGO2_HAS_PTHREAD
-    if (!environ || idx < 0) {
-        if (out_len) *out_len = 0;
-        return "";
+    if (idx < cn && ep[idx] != NULL) {
+        if (out_len) *out_len = (int64_t)strlen(ep[idx]);
+        return ep[idx];
     }
-    int64_t n = 0;
-    while (environ[n]) {
-        if (n == idx) {
-            if (out_len) *out_len = (int64_t)strlen(environ[n]);
-            return environ[n];
-        }
-        n++;
-    }
-#else
-    (void)idx;
-#endif
     if (out_len) *out_len = 0;
     return "";
 }
@@ -1175,6 +1184,7 @@ void __llgo2_setenv(const char* k, int64_t klen, const char* v, int64_t vlen) {
     if (v && vlen > 0) memcpy(vs, v, (size_t)vlen);
     vs[vlen] = '\0';
     setenv(ks, vs, 1);
+    llgo2_env_cache_invalidate();
     free(ks);
     free(vs);
 #else
@@ -1197,6 +1207,7 @@ void __llgo2_unsetenv(const char* k, int64_t klen) {
     memcpy(ks, k, (size_t)klen);
     ks[klen] = '\0';
     unsetenv(ks);
+    llgo2_env_cache_invalidate();
     free(ks);
 #else
     (void)k; (void)klen;

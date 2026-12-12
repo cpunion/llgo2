@@ -358,21 +358,34 @@ void run_lower_nosuspend_guards(llvm::Module& mod, bool inlineRemaining) {
     auto firstExitCall = [&](llvm::BasicBlock* BB) -> llvm::CallInst* {
         if (!exitFn || !BB) return nullptr;
         for (auto it = BB->getFirstNonPHIIt(); it != BB->end(); ++it) {
-            if (auto* II = llvm::dyn_cast<llvm::IntrinsicInst>(&*it)) {
-                if (II->isAssumeLikeIntrinsic() || llvm::isa<llvm::DbgInfoIntrinsic>(II)) continue;
+            if (auto* CB = llvm::dyn_cast<llvm::CallBase>(&*it)) {
+                if (auto* II = llvm::dyn_cast<llvm::IntrinsicInst>(CB)) {
+                    if (II->isAssumeLikeIntrinsic() || llvm::isa<llvm::DbgInfoIntrinsic>(II)) continue;
+                }
+                if (auto* CI = llvm::dyn_cast<llvm::CallInst>(CB)) {
+                    if (CI->getCalledFunction() == exitFn) return CI;
+                }
+                return nullptr;
             }
-            if (auto* CI = llvm::dyn_cast<llvm::CallInst>(&*it)) {
-                if (CI->getCalledFunction() == exitFn) return CI;
-            }
-            return nullptr;
         }
         return nullptr;
     };
     auto isNoReturnBlock = [](llvm::BasicBlock* BB) -> bool {
-        return BB && llvm::isa<llvm::UnreachableInst>(BB->getTerminator());
+        if (!BB) return false;
+        llvm::Instruction* term = BB->getTerminator();
+        if (llvm::isa<llvm::UnreachableInst>(term)) return true;
+        if (auto* II = llvm::dyn_cast<llvm::InvokeInst>(term)) {
+            llvm::BasicBlock* nd = II->getNormalDest();
+            if (nd && llvm::isa<llvm::UnreachableInst>(nd->getFirstNonPHIOrDbgOrLifetime())) {
+                return true;
+            }
+        }
+        return false;
     };
 
-    // Part 1: Diamond sinking past call-free fast paths (e.g. Mutex.Lock CAS).
+    // Part 1: Sink enter/exit past call-free fast paths (e.g. inlined Mutex.Lock /
+    // RWMutex.RLock / RWMutex.Lock CAS fast paths) into the cold contended slow
+    // region, supporting both plain BranchInst and DWARF-EH InvokeInst slow blocks.
     if (enterFn && exitFn) {
         for (llvm::Function& F : mod) {
             if (F.isDeclaration() || F.empty() || F.hasOptNone()) continue;
@@ -391,10 +404,10 @@ void run_lower_nosuspend_guards(llvm::Module& mod, bool inlineRemaining) {
                 if (!isCallFreeBetween(std::next(enterCI->getIterator()), curBB->end())) {
                     continue;
                 }
-                // Step past at most 2 call-free nil/bounds guard blocks whose
-                // off-path terminates in unreachable (e.g. `if m == nil { panic_nil() }`).
+                // Step past at most 3 call-free nil/bounds guard blocks whose
+                // off-path terminates in noreturn (direct unreachable or noreturn invoke).
                 bool okChain = true;
-                for (int hop = 0; hop < 2; hop++) {
+                for (int hop = 0; hop < 3; hop++) {
                     auto* br = llvm::dyn_cast<llvm::BranchInst>(curBB->getTerminator());
                     if (!br || !br->isConditional()) {
                         okChain = false;
@@ -425,41 +438,142 @@ void run_lower_nosuspend_guards(llvm::Module& mod, bool inlineRemaining) {
                 llvm::BasicBlock* exitBB = nullptr;
                 llvm::BasicBlock* slowBB = nullptr;
                 llvm::CallInst* exitCI = nullptr;
+                llvm::SmallVector<llvm::BasicBlock*, 8> exitSources;
                 for (int side = 0; side < 2; side++) {
                     llvm::BasicBlock* candExit = (side == 0) ? s0 : s1;
                     llvm::BasicBlock* candSlow = (side == 0) ? s1 : s0;
                     llvm::CallInst* eci = firstExitCall(candExit);
                     if (!eci) continue;
                     if (candSlow->getUniquePredecessor() != curBB) continue;
-                    auto* sbr = llvm::dyn_cast<llvm::BranchInst>(candSlow->getTerminator());
-                    if (!sbr || sbr->isConditional() || sbr->getSuccessor(0) != candExit) continue;
-                    // Verify exitBB has exact 2 predecessors: curBB and candSlow.
-                    unsigned np = 0;
-                    bool predsOk = true;
-                    for (llvm::BasicBlock* P : llvm::predecessors(candExit)) {
-                        np++;
-                        if (P != curBB && P != candSlow) { predsOk = false; break; }
+
+                    // BFS collect the closed single-entry slow region (up to 8 blocks).
+                    llvm::SmallPtrSet<llvm::BasicBlock*, 16> region;
+                    llvm::SmallVector<llvm::BasicBlock*, 8> wl;
+                    llvm::SmallVector<llvm::BasicBlock*, 8> srcs;
+                    region.insert(candSlow);
+                    wl.push_back(candSlow);
+                    bool regionOk = true;
+                    for (size_t wi = 0; wi < wl.size() && regionOk; wi++) {
+                        llvm::BasicBlock* B = wl[wi];
+                        for (llvm::Instruction& SI : *B) {
+                            if (auto* SCI = llvm::dyn_cast<llvm::CallInst>(&SI)) {
+                                if (SCI->getCalledFunction() == enterFn || SCI->getCalledFunction() == exitFn) {
+                                    regionOk = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!regionOk) break;
+                        llvm::Instruction* term = B->getTerminator();
+                        if (llvm::isa<llvm::UnreachableInst>(term)) {
+                            continue;
+                        } else if (auto* sbr = llvm::dyn_cast<llvm::BranchInst>(term)) {
+                            for (unsigned si = 0; si < sbr->getNumSuccessors(); si++) {
+                                llvm::BasicBlock* succ = sbr->getSuccessor(si);
+                                if (succ == candExit) {
+                                    srcs.push_back(B);
+                                } else if (succ == curBB || succ->isEHPad()) {
+                                    regionOk = false;
+                                    break;
+                                } else if (region.insert(succ).second) {
+                                    if (wl.size() >= 8) {
+                                        regionOk = false;
+                                        break;
+                                    }
+                                    wl.push_back(succ);
+                                }
+                            }
+                        } else if (auto* inv = llvm::dyn_cast<llvm::InvokeInst>(term)) {
+                            llvm::BasicBlock* uw = inv->getUnwindDest();
+                            if (!uw || !uw->isEHPad() || uw == candExit || region.count(uw)) {
+                                regionOk = false;
+                                break;
+                            }
+                            llvm::BasicBlock* nd = inv->getNormalDest();
+                            if (nd == candExit) {
+                                srcs.push_back(B);
+                            } else if (nd && llvm::isa<llvm::UnreachableInst>(nd->getFirstNonPHIOrDbgOrLifetime())) {
+                                // Noreturn invoke (e.g. panic/fatal); unwind pad restores saved_ns_depth.
+                            } else if (!nd || nd == curBB || nd->isEHPad()) {
+                                regionOk = false;
+                                break;
+                            } else if (region.insert(nd).second) {
+                                if (wl.size() >= 8) {
+                                    regionOk = false;
+                                    break;
+                                }
+                                wl.push_back(nd);
+                            }
+                        } else {
+                            regionOk = false;
+                        }
                     }
-                    if (!predsOk || np != 2) continue;
-                    // Verify slowBB does not contain nested enter/exit calls.
-                    bool nested = false;
-                    for (llvm::Instruction& SI : *candSlow) {
-                        if (auto* SCI = llvm::dyn_cast<llvm::CallInst>(&SI)) {
-                            if (SCI->getCalledFunction() == enterFn || SCI->getCalledFunction() == exitFn) {
-                                nested = true;
+                    if (!regionOk || srcs.empty()) continue;
+                    // Verify single-entry closure: every non-entry block in region has
+                    // all predecessors inside region, and every predecessor of candExit
+                    // is either curBB or inside region.
+                    for (llvm::BasicBlock* B : wl) {
+                        if (B == candSlow) continue;
+                        for (llvm::BasicBlock* P : llvm::predecessors(B)) {
+                            if (!region.count(P)) {
+                                regionOk = false;
                                 break;
                             }
                         }
+                        if (!regionOk) break;
                     }
-                    if (nested) continue;
+                    if (!regionOk) continue;
+                    for (llvm::BasicBlock* P : llvm::predecessors(candExit)) {
+                        if (P != curBB && !region.count(P)) {
+                            regionOk = false;
+                            break;
+                        }
+                    }
+                    if (!regionOk) continue;
                     exitBB = candExit;
                     slowBB = candSlow;
                     exitCI = eci;
+                    exitSources = std::move(srcs);
                     break;
                 }
                 if (!exitBB || !slowBB || !exitCI) continue;
                 enterCI->moveBefore(slowBB->getFirstNonPHIIt());
-                exitCI->moveBefore(slowBB->getTerminator()->getIterator());
+                // Deduplicate source blocks (a conditional br could theoretically name exitBB twice).
+                llvm::SmallPtrSet<llvm::BasicBlock*, 8> handledSrc;
+                for (llvm::BasicBlock* srcBB : exitSources) {
+                    if (!handledSrc.insert(srcBB).second) continue;
+                    llvm::Instruction* term = srcBB->getTerminator();
+                    if (auto* sbr = llvm::dyn_cast<llvm::BranchInst>(term); sbr && !sbr->isConditional()) {
+                        llvm::Instruction* clonedExit = exitCI->clone();
+                        clonedExit->insertBefore(term->getIterator());
+                    } else if (auto* inv = llvm::dyn_cast<llvm::InvokeInst>(term)) {
+                        // Split the normal edge `srcBB -> exitBB` so exit runs after invoke returns.
+                        auto* splitBB = llvm::BasicBlock::Create(F.getContext(), "ns.exit.slow", &F, exitBB);
+                        llvm::IRBuilder<> sb(splitBB);
+                        llvm::Instruction* clonedExit = exitCI->clone();
+                        sb.Insert(clonedExit);
+                        sb.CreateBr(exitBB);
+                        inv->setNormalDest(splitBB);
+                        for (llvm::PHINode& phi : exitBB->phis()) {
+                            phi.replaceIncomingBlockWith(srcBB, splitBB);
+                        }
+                    } else if (auto* cbr = llvm::dyn_cast<llvm::BranchInst>(term); cbr && cbr->isConditional()) {
+                        auto* splitBB = llvm::BasicBlock::Create(F.getContext(), "ns.exit.slow", &F, exitBB);
+                        llvm::IRBuilder<> sb(splitBB);
+                        llvm::Instruction* clonedExit = exitCI->clone();
+                        sb.Insert(clonedExit);
+                        sb.CreateBr(exitBB);
+                        for (unsigned si = 0; si < cbr->getNumSuccessors(); si++) {
+                            if (cbr->getSuccessor(si) == exitBB) {
+                                cbr->setSuccessor(si, splitBB);
+                            }
+                        }
+                        for (llvm::PHINode& phi : exitBB->phis()) {
+                            phi.replaceIncomingBlockWith(srcBB, splitBB);
+                        }
+                    }
+                }
+                exitCI->eraseFromParent();
             }
         }
     }
@@ -2106,6 +2220,79 @@ int optimize_and_emit(llgo2_session* sess,
                     F.addFnAttr(llvm::Attribute::AlwaysInline);
                 }
             }
+            // Always inline tiny acyclic anonymous closures wrapping a single C/cgo
+            // call (e.g. complex `_cgoCheckPointer` wrappers with `_cgoBase*` bindings)
+            // so callers eliminate stack closure construction and extra wrapper frames.
+            if (opts->opt_level >= 2 && opts->opt_level <= 3) {
+                for (llvm::Function& F : mod) {
+                    if (F.isDeclaration() || F.empty() || F.hasOptNone() ||
+                        F.hasFnAttribute(llvm::Attribute::NoInline) ||
+                        F.hasFnAttribute(llvm::Attribute::AlwaysInline) ||
+                        F.hasFnAttribute("llgo2-coro") ||
+                        F.hasFnAttribute("llgo2-coro-resume") ||
+                        F.hasFnAttribute("llgo2-coro-cold") ||
+                        F.size() > 6) {
+                        continue;
+                    }
+                    llvm::StringRef FName = F.getName();
+                    if (!FName.contains(".func") ||
+                        FName.starts_with("__llgo2_") || FName.starts_with("runtime.")) {
+                        continue;
+                    }
+                    unsigned nInsn = 0;
+                    unsigned nForeignCalls = 0;
+                    bool disqualified = false;
+                    llvm::SmallPtrSet<const llvm::BasicBlock*, 8> seenBB;
+                    for (const llvm::BasicBlock& BB : F) {
+                        seenBB.insert(&BB);
+                        for (const llvm::Instruction& I : BB) {
+                            if (llvm::isa<llvm::DbgInfoIntrinsic>(&I)) continue;
+                            if (++nInsn > 64) {
+                                disqualified = true;
+                                break;
+                            }
+                            if (const auto* CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+                                if (llvm::isa<llvm::IntrinsicInst>(CB)) continue;
+                                const llvm::Function* CF = CB->getCalledFunction();
+                                if (!CF || CF == &F) {
+                                    disqualified = true;
+                                    break;
+                                }
+                                llvm::StringRef CN = CF->getName();
+                                if (CN == "__llgo2_exitsyscall_slow" ||
+                                    CN == "__llgo2_tls_ptr" ||
+                                    CN.starts_with("__llgo2_gc_push") ||
+                                    CN.starts_with("__llgo2_gc_pop") ||
+                                    CN.starts_with("__llgo2_panic_")) {
+                                    continue;
+                                }
+                                if (CF->isDeclaration() && !CN.starts_with("__llgo2_") && !CN.starts_with("runtime.")) {
+                                    nForeignCalls++;
+                                    if (nForeignCalls > 1) {
+                                        disqualified = true;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                disqualified = true;
+                                break;
+                            }
+                        }
+                        if (!disqualified) {
+                            for (const llvm::BasicBlock* succ : llvm::successors(&BB)) {
+                                if (seenBB.count(succ)) {
+                                    disqualified = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (disqualified) break;
+                    }
+                    if (!disqualified && nForeignCalls == 1 && nInsn <= 64) {
+                        F.addFnAttr(llvm::Attribute::AlwaysInline);
+                    }
+                }
+            }
             if (opts->opt_level >= 2 && opts->opt_level <= 3 && !hasPGOUse) {
                 run_cold_branch_hinting(mod);
                 // Encourage LLVM to inline tiny non-recursive allocation-returning helpers
@@ -2179,7 +2366,10 @@ int optimize_and_emit(llgo2_session* sess,
                 MPM.run(mod, MAM);
                 run_post_inline_const_str_concat(mod);
                 if (opts->opt_level >= 2 && !wantASan && !wantTSan) {
-                    run_lower_nosuspend_guards(mod, /*inlineRemaining=*/true);
+                    // Defer inline expansion of remaining enter/exit calls to ThinLTO
+                    // PreCodeGenModuleHook so cross-module inlining (e.g. Mutex.Lock /
+                    // RWMutex.RLock) exposes call-free fast paths for sinking first!
+                    run_lower_nosuspend_guards(mod, /*inlineRemaining=*/false);
                 }
             } else {
                 auto MPM = PB.buildPerModuleDefaultPipeline(level);
