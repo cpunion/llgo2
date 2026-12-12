@@ -214,17 +214,22 @@ jobs:
           if ! command -v python3 >/dev/null 2>&1; then
             PY_CMD="python"
           fi
-          EXTRA_ARGS=()
           if [[ "${{ matrix.goos }}" == "windows" ]]; then
-            EXTRA_ARGS+=(--msys-bin "$MSYS_BIN_DIR")
+            "$PY_CMD" dev/package_release.py \
+              --version "$RELEASE_VERSION" \
+              --goos "${{ matrix.goos }}" \
+              --goarch "${{ matrix.goarch }}" \
+              --commit "$RELEASE_COMMIT" \
+              --out-dir dist \
+              --msys-bin "$MSYS_BIN_DIR"
+          else
+            "$PY_CMD" dev/package_release.py \
+              --version "$RELEASE_VERSION" \
+              --goos "${{ matrix.goos }}" \
+              --goarch "${{ matrix.goarch }}" \
+              --commit "$RELEASE_COMMIT" \
+              --out-dir dist
           fi
-          "$PY_CMD" dev/package_release.py \
-            --version "$RELEASE_VERSION" \
-            --goos "${{ matrix.goos }}" \
-            --goarch "${{ matrix.goarch }}" \
-            --commit "$RELEASE_COMMIT" \
-            --out-dir dist \
-            "${EXTRA_ARGS[@]}"
           ls -lh dist/
 
       - name: Upload release archive artifact
