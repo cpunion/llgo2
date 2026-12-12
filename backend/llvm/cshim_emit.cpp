@@ -235,12 +235,12 @@ int llgo2_compile_unit(llgo2_session* sess,
     std::memset(out, 0, sizeof(*out));
 
     WireReader r{mir_buf, mir_len, 0, true};
-    if (mir_len < 12 || std::memcmp(mir_buf, "LL2MIR\x00\x09", 8) != 0) {
+    if (mir_len < 12 || std::memcmp(mir_buf, "LL2MIR\x00\x0a", 8) != 0) {
         llgo2::set_err(err_out, "llgo2_compile_unit: invalid Low-MIR wire magic");
         return -1;
     }
     r.pos = 8;
-    if (r.u32() != 9) {
+    if (r.u32() != 10) {
         llgo2::set_err(err_out, "llgo2_compile_unit: unsupported wire version");
         return -1;
     }
@@ -351,24 +351,110 @@ int llgo2_compile_unit(llgo2_session* sess,
         }
     }
 
-    // 2. Decode & declare globals (recording pointer-containing globals for exact GC root registration).
+    // 2. Decode & declare globals (initializers are materialized right after Section 3
+    //    so raw RTTI/vtable blobs can relocate directly against declared functions).
     struct DecodedGlobalReloc {
         uint32_t offset = 0;
+        uint8_t kind = 0; // 0 = RelocAbsPtr, 1 = RelocRel32
+        bool target_is_func = false;
         std::string sym;
         std::string str;
+        int64_t addend = 0;
+        std::string rel_base_sym;
+        int64_t rel_base_addend = 0;
     };
     struct DecodedGlobal {
         std::string sym;
         uint32_t tid = 0;
         bool is_ext = false;
         bool coalesce_link = false;
+        uint8_t linkage = 0; // 0=Ext, 1=Int, 2=Priv, 3=LinkOnceODR
+        bool read_only = false;
+        bool unnamed_addr = false;
+        bool hidden = false;
+        uint32_t align = 0;
         const uint8_t* init_ptr = nullptr;
         uint32_t init_len = 0;
         std::vector<DecodedGlobalReloc> relocs;
         llvm::Type* ty = nullptr;
         llvm::GlobalVariable* gv = nullptr;
     };
+    auto* i8TyTop = llvm::Type::getInt8Ty(sess->ctx);
+    auto* i32TyTop = llvm::Type::getInt32Ty(sess->ctx);
+    auto* i64TyTop = llvm::Type::getInt64Ty(sess->ctx);
+    auto* ptrTyTop = llvm::PointerType::getUnqual(sess->ctx);
     std::unordered_map<std::string, llvm::Constant*> globalStrCache;
+
+    auto resolveSymPtr = [&](const std::string& sym, int64_t addend, bool isFunc) -> llvm::Constant* {
+        if (sym.empty()) return llvm::ConstantPointerNull::get(ptrTyTop);
+        llvm::Constant* base = nullptr;
+        if (isFunc) {
+            if (auto fit = ul.funcs_by_sym.find(sym); fit != ul.funcs_by_sym.end() && fit->second) {
+                base = fit->second;
+            } else if (auto* f = mod.getFunction(sym)) {
+                ul.funcs_by_sym[sym] = f;
+                base = f;
+            } else if (auto* rf = ul.getOrDeclareRuntime(sym)) {
+                base = rf;
+            } else {
+                auto* stub = llvm::Function::Create(
+                    llvm::FunctionType::get(llvm::Type::getVoidTy(sess->ctx), false),
+                    llvm::GlobalValue::ExternalLinkage, sym, &mod);
+                ul.funcs_by_sym[sym] = stub;
+                base = stub;
+            }
+        } else {
+            if (auto git = ul.globals_by_sym.find(sym); git != ul.globals_by_sym.end() && git->second) {
+                base = git->second;
+            } else if (auto* g = mod.getGlobalVariable(sym)) {
+                ul.globals_by_sym[sym] = g;
+                base = g;
+            } else if (auto fit = ul.funcs_by_sym.find(sym); fit != ul.funcs_by_sym.end() && fit->second) {
+                base = fit->second;
+            } else if (auto* f = mod.getFunction(sym)) {
+                ul.funcs_by_sym[sym] = f;
+                base = f;
+            } else {
+                auto* egv = new llvm::GlobalVariable(
+                    mod, i8TyTop, false, llvm::GlobalValue::ExternalLinkage, nullptr, sym);
+                ul.globals_by_sym[sym] = egv;
+                base = egv;
+            }
+        }
+        if (addend != 0) {
+            return llvm::ConstantExpr::getInBoundsGetElementPtr(
+                i8TyTop, base, llvm::ConstantInt::get(i64TyTop, addend));
+        }
+        return base;
+    };
+
+    auto resolveRelocTarget = [&](const DecodedGlobalReloc& rel) -> llvm::Constant* {
+        if (!rel.str.empty()) {
+            auto cit = globalStrCache.find(rel.str);
+            if (cit != globalStrCache.end()) {
+                return cit->second;
+            }
+            auto* sd = llvm::ConstantDataArray::getString(
+                sess->ctx, llvm::StringRef(rel.str.data(), rel.str.size()), true);
+            auto* sgv = new llvm::GlobalVariable(
+                mod, sd->getType(), true, llvm::GlobalValue::PrivateLinkage, sd, ".gstr");
+            sgv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+            globalStrCache[rel.str] = sgv;
+            return sgv;
+        }
+        return resolveSymPtr(rel.sym, rel.addend, rel.target_is_func);
+    };
+
+    auto makeRelOff32 = [&](llvm::Constant* target, llvm::Constant* base) -> llvm::Constant* {
+        if (!target || llvm::isa<llvm::ConstantPointerNull>(target)) {
+            return llvm::ConstantInt::get(i32TyTop, 0);
+        }
+        auto* diff = llvm::ConstantExpr::getSub(
+            llvm::ConstantExpr::getPtrToInt(target, i64TyTop),
+            llvm::ConstantExpr::getPtrToInt(base, i64TyTop));
+        return llvm::ConstantExpr::getTrunc(diff, i32TyTop);
+    };
+
     std::function<llvm::Constant*(
         llvm::Type*, const uint8_t*, size_t, size_t,
         const std::unordered_map<size_t, const DecodedGlobalReloc*>&)> buildConstFromBytes;
@@ -379,31 +465,7 @@ int llgo2_compile_unit(llgo2_session* sess,
         if (ty->isPointerTy()) {
             auto it = relocs.find(off);
             if (it != relocs.end()) {
-                const DecodedGlobalReloc* rel = it->second;
-                if (!rel->str.empty()) {
-                    auto cit = globalStrCache.find(rel->str);
-                    if (cit != globalStrCache.end()) {
-                        return cit->second;
-                    }
-                    auto* sd = llvm::ConstantDataArray::getString(
-                        sess->ctx, llvm::StringRef(rel->str.data(), rel->str.size()), true);
-                    auto* sgv = new llvm::GlobalVariable(
-                        mod, sd->getType(), true, llvm::GlobalValue::PrivateLinkage, sd, ".gstr");
-                    sgv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
-                    globalStrCache[rel->str] = sgv;
-                    return sgv;
-                }
-                if (!rel->sym.empty()) {
-                    auto git = ul.globals_by_sym.find(rel->sym);
-                    if (git != ul.globals_by_sym.end() && git->second) {
-                        return git->second;
-                    }
-                    auto* egv = new llvm::GlobalVariable(
-                        mod, llvm::Type::getInt8Ty(sess->ctx), false,
-                        llvm::GlobalValue::ExternalLinkage, nullptr, rel->sym);
-                    ul.globals_by_sym[rel->sym] = egv;
-                    return egv;
-                }
+                return resolveRelocTarget(*it->second);
             }
             return llvm::Constant::getNullValue(ty);
         }
@@ -463,7 +525,6 @@ int llgo2_compile_unit(llgo2_session* sess,
         return llvm::Constant::getNullValue(ty);
     };
 
-    std::vector<llgo2::GlobalRootInfo> gc_global_roots;
     uint32_t n_globals = r.u32();
     std::vector<DecodedGlobal> decoded_globals;
     decoded_globals.reserve(n_globals);
@@ -474,6 +535,13 @@ int llgo2_compile_unit(llgo2_session* sess,
         uint8_t gflags = r.u8();
         dg.is_ext = (gflags & 1u) != 0;
         dg.coalesce_link = (gflags & 2u) != 0;
+        dg.linkage = (gflags >> 2) & 3u;
+        dg.read_only = (gflags & 16u) != 0;
+        dg.unnamed_addr = (gflags & 32u) != 0;
+        dg.hidden = (gflags & 64u) != 0;
+        if ((gflags & 128u) != 0) {
+            dg.align = r.u32();
+        }
         dg.init_len = r.u32();
         if (dg.init_len > 0) {
             if (r.pos + dg.init_len <= r.len) {
@@ -486,48 +554,70 @@ int llgo2_compile_unit(llgo2_session* sess,
         uint32_t n_relocs = r.u32();
         dg.relocs.resize(n_relocs);
         for (uint32_t j = 0; j < n_relocs; j++) {
-            dg.relocs[j].offset = r.u32();
-            dg.relocs[j].sym = r.str();
-            dg.relocs[j].str = r.str();
+            auto& rel = dg.relocs[j];
+            rel.offset = r.u32();
+            uint8_t rflags = r.u8();
+            rel.kind = (rflags & 1u) != 0 ? 1u : 0u;
+            rel.target_is_func = (rflags & 2u) != 0;
+            rel.sym = r.str();
+            rel.str = r.str();
+            if ((rflags & 4u) != 0) rel.addend = r.i64();
+            if ((rflags & 8u) != 0) rel.rel_base_sym = r.str();
+            if ((rflags & 16u) != 0) rel.rel_base_addend = r.i64();
         }
-        dg.ty = ul.toLLVMType(dg.tid);
-        auto gLinkage = llvm::GlobalValue::ExternalLinkage;
-        dg.gv = new llvm::GlobalVariable(
-            mod, dg.ty, false, gLinkage, nullptr, dg.sym);
-        ul.globals_by_sym[dg.sym] = dg.gv;
-        if (!dg.is_ext && dg.tid < ul.types.size() && ul.types[dg.tid].ptr_data > 0) {
-            gc_global_roots.push_back({dg.gv, ul.types[dg.tid].ptr_data, ul.types[dg.tid].bitmap});
-        }
-        decoded_globals.push_back(std::move(dg));
-    }
-    for (const DecodedGlobal& dg : decoded_globals) {
-        if (dg.is_ext) continue;
-        llvm::Constant* init = nullptr;
-        bool hasNonZeroStaticInit = false;
-        if (dg.init_ptr && dg.init_len > 0) {
-            std::unordered_map<size_t, const DecodedGlobalReloc*> relocMap;
-            relocMap.reserve(dg.relocs.size());
-            for (const auto& rel : dg.relocs) {
-                relocMap[static_cast<size_t>(rel.offset)] = &rel;
-            }
-            init = buildConstFromBytes(dg.ty, dg.init_ptr, dg.init_len, 0, relocMap);
-            hasNonZeroStaticInit = !init->isNullValue();
-        } else {
-            init = llvm::Constant::getNullValue(dg.ty);
-        }
-        if (dg.coalesce_link && !hasNonZeroStaticInit) {
-            if (mod.getTargetTriple().isOSBinFormatCOFF()) {
-                uint64_t gsz = mod.getDataLayout().getTypeAllocSize(dg.ty);
-                if (gsz > 0) {
-                    dg.gv->setLinkage(llvm::GlobalValue::CommonLinkage);
-                } else {
-                    dg.gv->setLinkage(llvm::GlobalValue::WeakODRLinkage);
-                }
+        if (dg.tid == 0) {
+            if (dg.relocs.empty()) {
+                dg.ty = llvm::ArrayType::get(i8TyTop, dg.init_len);
             } else {
-                dg.gv->setLinkage(llvm::GlobalValue::WeakAnyLinkage);
+                std::sort(dg.relocs.begin(), dg.relocs.end(),
+                          [](const DecodedGlobalReloc& a, const DecodedGlobalReloc& b) {
+                              return a.offset < b.offset;
+                          });
+                std::vector<llvm::Type*> elemTys;
+                elemTys.reserve(dg.relocs.size() * 2 + 1);
+                size_t pos = 0;
+                for (const auto& rel : dg.relocs) {
+                    if (rel.offset > pos) {
+                        elemTys.push_back(llvm::ArrayType::get(i8TyTop, rel.offset - pos));
+                    }
+                    if (rel.kind == 1u) {
+                        elemTys.push_back(i32TyTop);
+                        pos = static_cast<size_t>(rel.offset) + 4u;
+                    } else {
+                        elemTys.push_back(ptrTyTop);
+                        pos = static_cast<size_t>(rel.offset) + ul.ptr_size;
+                    }
+                }
+                if (pos < dg.init_len) {
+                    elemTys.push_back(llvm::ArrayType::get(i8TyTop, dg.init_len - pos));
+                }
+                dg.ty = llvm::StructType::get(sess->ctx, elemTys, /*isPacked=*/true);
+            }
+        } else {
+            dg.ty = ul.toLLVMType(dg.tid);
+        }
+        auto gLinkage = llvm::GlobalValue::ExternalLinkage;
+        if (!dg.is_ext) {
+            switch (dg.linkage) {
+                case 1: gLinkage = llvm::GlobalValue::InternalLinkage; break;
+                case 2: gLinkage = llvm::GlobalValue::PrivateLinkage; break;
+                case 3: gLinkage = llvm::GlobalValue::LinkOnceODRLinkage; break;
+                default: gLinkage = llvm::GlobalValue::ExternalLinkage; break;
             }
         }
-        dg.gv->setInitializer(init);
+        dg.gv = new llvm::GlobalVariable(
+            mod, dg.ty, dg.read_only, gLinkage, nullptr, dg.sym);
+        if (dg.unnamed_addr) {
+            dg.gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+        }
+        if (dg.hidden) {
+            dg.gv->setVisibility(llvm::GlobalValue::HiddenVisibility);
+        }
+        if (dg.align != 0) {
+            dg.gv->setAlignment(llvm::Align(dg.align));
+        }
+        ul.globals_by_sym[dg.sym] = dg.gv;
+        decoded_globals.push_back(std::move(dg));
     }
 
     // 3. Decode & declare functions (with explicit CallConv + cabi.Signature lowering).
@@ -541,6 +631,7 @@ int llgo2_compile_unit(llgo2_session* sess,
         d.call_conv = r.u8();
         uint8_t flags = r.u8();
         uint8_t flags2 = r.u8();
+        uint8_t flags3 = r.u8();
         d.variadic_c = (flags & 1) != 0;
         d.is_external = (flags & 2) != 0;
         d.has_abi = (flags & 4) != 0;
@@ -551,6 +642,17 @@ int llgo2_compile_unit(llgo2_session* sess,
         d.is_coro = (flags2 & 2) != 0;
         d.is_coro_resume = (flags2 & 4) != 0;
         d.is_coro_cold = (flags2 & 8) != 0;
+        d.synthetic = (flags2 & 16) != 0;
+        d.linkonce_odr = (flags2 & 32) != 0;
+        d.internal = (flags2 & 64) != 0;
+        d.no_unwind = (flags2 & 128) != 0;
+        d.hidden = (flags3 & 1) != 0;
+        d.opt_for_size = (flags3 & 2) != 0;
+        d.frame_pointer_all = (flags3 & 4) != 0;
+        d.startup_section = (flags3 & 8) != 0;
+        if ((flags3 & 16) != 0) {
+            d.ctor_priority = r.u16();
+        }
         if ((flags & 64) != 0) {
             d.target_features = r.str();
         }
@@ -668,7 +770,34 @@ int llgo2_compile_unit(llgo2_session* sess,
             }
         }
         auto* fty = llvm::FunctionType::get(ll_ret, ll_params, d.variadic_c);
-        auto* fn = llvm::Function::Create(fty, llvm::Function::ExternalLinkage, d.sym, &mod);
+        auto fLinkage = llvm::Function::ExternalLinkage;
+        if (!d.is_external) {
+            if (d.internal) {
+                fLinkage = llvm::Function::InternalLinkage;
+            } else if (d.linkonce_odr) {
+                fLinkage = llvm::Function::LinkOnceODRLinkage;
+            }
+        }
+        auto* fn = llvm::Function::Create(fty, fLinkage, d.sym, &mod);
+        if (d.hidden && !d.is_external) {
+            fn->setVisibility(llvm::GlobalValue::HiddenVisibility);
+        }
+        if (d.no_unwind) {
+            fn->addFnAttr(llvm::Attribute::NoUnwind);
+        }
+        if (d.opt_for_size) {
+            fn->addFnAttr(llvm::Attribute::OptimizeForSize);
+        }
+        if (d.frame_pointer_all) {
+            fn->addFnAttr("frame-pointer", "all");
+            ul.frame_pointer_all_funcs.insert(fn);
+        }
+        if (d.synthetic) {
+            ul.synthetic_funcs.insert(fn);
+        }
+        if (d.ctor_priority != 0) {
+            ul.ctors.push_back({d.ctor_priority, fn});
+        }
         if (d.is_external && d.link_ns == 1 &&
             (d.sym == "setjmp" || d.sym == "_setjmp" || d.sym == "sigsetjmp" ||
              d.sym == "__sigsetjmp" || d.sym == "_setjmpex" || d.sym == "__llgo2_setjmp")) {
@@ -717,7 +846,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                 if (ul.useSwiftSelf()) {
                     fn->addParamAttr(envIdx, llvm::Attribute::SwiftSelf);
                 }
-                if (ll_params[envIdx]->isPointerTy()) {
+                if (ll_params[envIdx]->isPointerTy() && !d.synthetic) {
                     fn->addParamAttr(envIdx, llvm::Attribute::NonNull);
                 }
             }
@@ -764,9 +893,127 @@ int llgo2_compile_unit(llgo2_session* sess,
     }
 
 
-    std::vector<RTypeMethodsReg> vtable_method_regs;
-    decode_rtti_and_vtables(sess, mod, ul, r, vtable_method_regs);
-    auto* ptrTy = llvm::PointerType::getUnqual(sess->ctx);
+    // 3a. Materialize static initializers for all non-external globals now that all
+    //     globals and function declarations exist in the module.
+    for (const DecodedGlobal& dg : decoded_globals) {
+        if (dg.is_ext) continue;
+        llvm::Constant* init = nullptr;
+        bool hasNonZeroStaticInit = false;
+        if (dg.tid == 0) {
+            if (dg.relocs.empty()) {
+                if (dg.init_ptr && dg.init_len > 0) {
+                    init = llvm::ConstantDataArray::getRaw(
+                        llvm::StringRef(reinterpret_cast<const char*>(dg.init_ptr), dg.init_len),
+                        dg.init_len, i8TyTop);
+                    hasNonZeroStaticInit = !init->isNullValue();
+                } else {
+                    init = llvm::Constant::getNullValue(dg.ty);
+                }
+            } else {
+                auto* stTy = llvm::cast<llvm::StructType>(dg.ty);
+                std::vector<llvm::Constant*> elems;
+                elems.reserve(stTy->getNumElements());
+                size_t pos = 0;
+                for (const auto& rel : dg.relocs) {
+                    if (rel.offset > pos) {
+                        size_t span = static_cast<size_t>(rel.offset) - pos;
+                        if (dg.init_ptr && pos + span <= dg.init_len) {
+                            elems.push_back(llvm::ConstantDataArray::getRaw(
+                                llvm::StringRef(reinterpret_cast<const char*>(dg.init_ptr + pos), span),
+                                span, i8TyTop));
+                        } else {
+                            elems.push_back(llvm::Constant::getNullValue(llvm::ArrayType::get(i8TyTop, span)));
+                        }
+                    }
+                    llvm::Constant* targetC = resolveRelocTarget(rel);
+                    if (rel.kind == 1u) {
+                        llvm::Constant* baseC = rel.rel_base_sym.empty()
+                            ? (rel.rel_base_addend != 0
+                                   ? llvm::ConstantExpr::getInBoundsGetElementPtr(
+                                         i8TyTop, dg.gv, llvm::ConstantInt::get(i64TyTop, rel.rel_base_addend))
+                                   : static_cast<llvm::Constant*>(dg.gv))
+                            : resolveSymPtr(rel.rel_base_sym, rel.rel_base_addend, false);
+                        elems.push_back(makeRelOff32(targetC, baseC));
+                        pos = static_cast<size_t>(rel.offset) + 4u;
+                    } else {
+                        elems.push_back(targetC);
+                        pos = static_cast<size_t>(rel.offset) + ul.ptr_size;
+                    }
+                }
+                if (pos < dg.init_len) {
+                    size_t span = dg.init_len - pos;
+                    if (dg.init_ptr && pos + span <= dg.init_len) {
+                        elems.push_back(llvm::ConstantDataArray::getRaw(
+                            llvm::StringRef(reinterpret_cast<const char*>(dg.init_ptr + pos), span),
+                            span, i8TyTop));
+                    } else {
+                        elems.push_back(llvm::Constant::getNullValue(llvm::ArrayType::get(i8TyTop, span)));
+                    }
+                }
+                init = llvm::ConstantStruct::get(stTy, elems);
+                hasNonZeroStaticInit = !init->isNullValue();
+            }
+        } else if (dg.init_ptr && dg.init_len > 0) {
+            std::unordered_map<size_t, const DecodedGlobalReloc*> relocMap;
+            relocMap.reserve(dg.relocs.size());
+            for (const auto& rel : dg.relocs) {
+                relocMap[static_cast<size_t>(rel.offset)] = &rel;
+            }
+            init = buildConstFromBytes(dg.ty, dg.init_ptr, dg.init_len, 0, relocMap);
+            hasNonZeroStaticInit = !init->isNullValue();
+        } else {
+            init = llvm::Constant::getNullValue(dg.ty);
+        }
+        if (dg.coalesce_link && !hasNonZeroStaticInit) {
+            if (mod.getTargetTriple().isOSBinFormatCOFF()) {
+                uint64_t gsz = mod.getDataLayout().getTypeAllocSize(dg.ty);
+                if (gsz > 0) {
+                    dg.gv->setLinkage(llvm::GlobalValue::CommonLinkage);
+                } else {
+                    dg.gv->setLinkage(llvm::GlobalValue::WeakODRLinkage);
+                }
+            } else {
+                dg.gv->setLinkage(llvm::GlobalValue::WeakAnyLinkage);
+            }
+        }
+        dg.gv->setInitializer(init);
+    }
+
+    // 3b. Decode pre-lowered RTTI / vtable / GC descriptor symbol tables (from mir/lower).
+    uint8_t rtti_lowered = r.u8();
+    if (rtti_lowered != 0) {
+        uint32_t n_rt = r.u32();
+        for (uint32_t i = 0; i < n_rt; i++) {
+            uint32_t tid = r.u32();
+            std::string sym = r.str();
+            int64_t addend = r.i64();
+            ul.rtype_by_tid[tid] = resolveSymPtr(sym, addend, false);
+        }
+        uint32_t n_vt = r.u32();
+        ul.vtables.resize(n_vt, nullptr);
+        for (uint32_t vi = 0; vi < n_vt; vi++) {
+            std::string sym = r.str();
+            if (!sym.empty()) {
+                int64_t addend = r.i64();
+                ul.vtables[vi] = resolveSymPtr(sym, addend, false);
+            } else {
+                ul.vtables[vi] = llvm::ConstantPointerNull::get(ptrTyTop);
+            }
+        }
+        uint32_t n_gcd = r.u32();
+        for (uint32_t i = 0; i < n_gcd; i++) {
+            uint32_t tid = r.u32();
+            std::string sym = r.str();
+            ul.gcdata_by_tid[tid] = resolveSymPtr(sym, 0, false);
+        }
+        uint32_t n_gce = r.u32();
+        for (uint32_t i = 0; i < n_gce; i++) {
+            uint32_t tid = r.u32();
+            std::string sym = r.str();
+            ul.gcelem_by_tid[tid] = resolveSymPtr(sym, 0, false);
+        }
+    }
+    auto* ptrTy = ptrTyTop;
     std::unordered_map<std::string, llvm::Constant*> cstrDedupCache;
 
     // 4. Decode & emit defined functions (always emit LineTablesOnly DWARF on native
@@ -931,8 +1178,13 @@ int llgo2_compile_unit(llgo2_session* sess,
         // Guard against duplicate MIR function bodies mapping to the same physical symbol.
         if (!llfn->empty()) continue;
 
-        // Tag every Go function definition for 2B post-inline precise GC lowering.
-        llfn->addFnAttr("llgo2-go-fn");
+        const bool is_synthetic_fn = ul.synthetic_funcs.count(llfn) != 0;
+        const bool is_fp_all_fn = ul.frame_pointer_all_funcs.count(llfn) != 0;
+        // Tag every Go function definition for 2B post-inline precise GC lowering
+        // (synthetic runtime/ctor/entry/eq/hash helpers run without Go shadow frames).
+        if (!is_synthetic_fn) {
+            llfn->addFnAttr("llgo2-go-fn");
+        }
         const uint32_t dflags = wf.decl_flags;
         if (dflags & FuncFlagIfaceWrapper) {
             llfn->addFnAttr("llgo2-iface-wrapper");
@@ -963,7 +1215,7 @@ int llgo2_compile_unit(llgo2_session* sess,
             }
             bool isCoroBridge = (dflags & FuncFlagCoroBridge) != 0;
             bool isCompactCoro = (dflags & FuncFlagCompactCoro) != 0;
-            if (opts && opts->opt_level >= 2 && opts->opt_level <= 3 &&
+            if (!is_synthetic_fn && opts && opts->opt_level >= 2 && opts->opt_level <= 3 &&
                 !llfn->hasFnAttribute(llvm::Attribute::NoInline) &&
                 (!llfn->hasFnAttribute("llgo2-coro") || isCompactCoro) &&
                 !llfn->hasFnAttribute("llgo2-coro-resume") &&
@@ -1075,7 +1327,9 @@ int llgo2_compile_unit(llgo2_session* sess,
         }
         // Preserve frame pointers on non-leaf functions so backtrace(3) / runtime.Caller
         // / profilers walk the full Go call stack with zero leaf-function overhead.
-        llfn->addFnAttr("frame-pointer", "non-leaf");
+        if (!is_synthetic_fn && !is_fp_all_fn) {
+            llfn->addFnAttr("frame-pointer", "non-leaf");
+        }
         // Go semantics forbid sibling tail-call elimination on Go functions so
         // runtime.Caller / runtime.Callers / panic tracebacks preserve every Go frame.
         // Compiler-generated forwarding trampolines ($iface, $thunk, $bound, $tfn, $cl,
@@ -1087,7 +1341,7 @@ int llgo2_compile_unit(llgo2_session* sess,
         if (dflags & FuncFlagCoroWrapper) {
             llfn->addFnAttr("llgo2-coro-wrapper");
         }
-        bool isTailWrapper = (dflags & FuncFlagTailWrapper) != 0;
+        bool isTailWrapper = (dflags & FuncFlagTailWrapper) != 0 || (is_synthetic_fn && !is_fp_all_fn);
 
         // ADR-02: Native Itanium DWARF EH (zero-cost invoke/landingpad on darwin/linux
         // arm64/x86_64; fallback to setjmp/longjmp on Wasm / Windows).
@@ -1095,7 +1349,7 @@ int llgo2_compile_unit(llgo2_session* sess,
         // every non-leaf function so RtlVirtualUnwind in runtime.Callers / mprof /
         // panic tracebacks unwinds Go frames cleanly without corrupting RBP/RSP.
         bool use_dwarf_eh = ul.useDwarfEH();
-        if (use_dwarf_eh || (ul.isWindows() && ul.ptr_size == 8)) {
+        if (!is_synthetic_fn && (use_dwarf_eh || (ul.isWindows() && ul.ptr_size == 8))) {
             llfn->setUWTableKind(llvm::UWTableKind::Sync);
         }
 
@@ -1209,7 +1463,7 @@ int llgo2_compile_unit(llgo2_session* sess,
         if (fnLine == 0) fnLine = 1;
         llvm::DIFile* fnDIFile = getDIFile(fnFidx);
         std::unordered_map<uint32_t, llvm::DILexicalBlockFile*> lexFiles;
-        if (dib && fnDIFile && diFuncTy && !avail_ext_syms.count(wf.name) && !llfn->getSubprogram()) {
+        if (!is_synthetic_fn && dib && fnDIFile && diFuncTy && !avail_ext_syms.count(wf.name) && !llfn->getSubprogram()) {
             sp = dib->createFunction(
                 fnDIFile, llfn->getName(), llfn->getName(), fnDIFile, fnLine, diFuncTy, fnLine,
                 llvm::DINode::FlagPrototyped, llvm::DISubprogram::SPFlagDefinition);
@@ -1662,7 +1916,7 @@ int llgo2_compile_unit(llgo2_session* sess,
         FuncEmitCtx fctx{
             sess, mod, ul, opts, wf, llfn, builder, ptrTy,
             llvals, exitBBs, elidedCopyLoad, callSRetDst, callSRetSlot, sretNeedsVal, valDataUseCount,
-            vtable_method_regs, cstrDedupCache,
+            cstrDedupCache,
             eh_lpad_bb, coro_has_defer, is_coro_fn, is_resume_fn, is_defer_fwd_wrapper,
             isCoroEntryWrapper, isTailWrapper,
             use_dwarf_eh, panic_frame_alloca, eh_catch_slot, eh_dyn_list, coro_unwind_blk,
@@ -2945,8 +3199,7 @@ int llgo2_compile_unit(llgo2_session* sess,
     }
 
 
-    bool has_pgo_gen = (opts && opts->pgo_gen_dir != nullptr && opts->pgo_gen_dir[0] != '\0');
-    emit_module_epilogue(sess, mod, ul, gc_global_roots, entry_main, entry_main_is_coro, rt_init_flags, has_pgo_gen, init_syms);
+    emit_module_epilogue(sess, mod, ul, entry_main, entry_main_is_coro, rt_init_flags);
 
     if (dib) {
         dib->finalize();

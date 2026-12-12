@@ -34,6 +34,7 @@ import (
 
 	"github.com/xgo-dev/llgo2/backend"
 	"github.com/xgo-dev/llgo2/backend/wire"
+	"github.com/xgo-dev/llgo2/mir/lower"
 	"github.com/xgo-dev/llgo2/target"
 )
 
@@ -148,6 +149,11 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 	if unit == nil {
 		return nil, fmt.Errorf("backend/llvm: nil compilation unit")
 	}
+	unit = lower.LowerRTTI(unit, lower.Options{
+		OptLevel:    opts.OptLevel,
+		GOROOTMinor: opts.GOROOTMinor,
+		HasPGOGen:   opts.PGOGenDir != "",
+	})
 	buf := wire.Encode(unit)
 	if len(buf) == 0 {
 		return nil, fmt.Errorf("backend/llvm: empty wire buffer")

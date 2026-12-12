@@ -290,17 +290,7 @@ void emit_make_interface(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv) {
     }
     llvm::Value* vtPtr = llvm::ConstantPointerNull::get(ptrTy);
     if (wv.aux_int >= 0 && static_cast<size_t>(wv.aux_int) < ul.vtables.size() && ul.vtables[wv.aux_int]) {
-        size_t vi = static_cast<size_t>(wv.aux_int);
-        vtPtr = ul.vtables[vi];
-        if (vi < fctx.vtable_method_regs.size() && fctx.vtable_method_regs[vi].numMethods > 0) {
-            const auto& mr = fctx.vtable_method_regs[vi];
-            // Register live boxed type's methods & PtrToThis once at startup in
-            // __llgo2_pkg_ctor (avoids emitting redundant runtime calls at every boxing site).
-            ul.method_rtype_regs.push_back(mr);
-            if (auto pit = ul.ptr_elem_by_rtype.find(mr.rtypePtr); pit != ul.ptr_elem_by_rtype.end()) {
-                ul.ptr_rtype_regs.push_back({pit->second, mr.rtypePtr});
-            }
-        }
+        vtPtr = ul.vtables[static_cast<size_t>(wv.aux_int)];
     }
     llvm::Value* iv = llvm::UndefValue::get(ul.ifaceStructTy());
     iv = builder.CreateInsertValue(iv, vtPtr, {0});
