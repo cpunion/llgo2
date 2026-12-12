@@ -1,6 +1,7 @@
 package lower
 
 import (
+	"math/bits"
 	"strings"
 
 	"github.com/xgo-dev/llgo2/backend"
@@ -34,35 +35,44 @@ func LowerGCShadow(unit *backend.Unit) *backend.Unit {
 	}
 	ti := computeTargetInfo(unit.Target)
 	out := *unit
+	if !ti.isNativeGoGC {
+		out.GCShadowLowered = true
+		return &out
+	}
 	out.Types = append([]hir.TypeDesc(nil), unit.Types...)
 	out.TypeGC = append([]backend.TypeGCInfo(nil), unit.TypeGC...)
 	out.Decls = append([]backend.FuncDecl(nil), unit.Decls...)
 	out.Funcs = append([]*mir.Func(nil), unit.Funcs...)
 
-	if !ti.isNativeGoGC {
-		out.GCShadowLowered = true
-		return &out
-	}
-
 	l := newOpsLowerer(&out, OpsOptions{})
+	lowerGCShadowInPlace(l)
+	return &out
+}
+
+func lowerGCShadowInPlace(l *opsLowerer) {
+	if l == nil || l.unit == nil || l.unit.GCShadowLowered {
+		return
+	}
+	out := l.unit
+	if !l.ti.isNativeGoGC {
+		out.GCShadowLowered = true
+		return
+	}
 	rangeRootTid := l.internStruct([]hir.TypeID{l.tidUnsafePtr, l.tidUintptr, l.tidU64})
+	ptrPathsCache := make(map[hir.TypeID][][]int64, 64)
 
 	for i, fn := range out.Funcs {
 		if fn == nil || len(fn.Blocks) == 0 {
 			continue
 		}
-		decl := l.declBySym[fn.Name]
-		if decl == nil {
-			decl = l.declByGoName[fn.Name]
-		}
+		decl := l.findDecl(fn.Name)
 		if decl != nil && decl.Synthetic {
 			continue
 		}
-		out.Funcs[i] = rewriteFuncGCShadow(l, fn, decl, rangeRootTid)
+		out.Funcs[i] = rewriteFuncGCShadow(l, fn, decl, rangeRootTid, ptrPathsCache)
 	}
 
 	out.GCShadowLowered = true
-	return &out
 }
 
 func isGCShadowNonSafepointSym(sym string) bool {
@@ -116,8 +126,13 @@ type shadowRangeRoot struct {
 
 // collectSSAPtrPaths returns the field-extract paths (each path is a chain of
 // OpFieldExtract indices; nil/empty means the value itself is a pointer) for
-// all GC pointers inside an SSA value of type tid.
-func collectSSAPtrPaths(l *opsLowerer, tid hir.TypeID) [][]int64 {
+// all GC pointers inside an SSA value of type tid, memoized in cache.
+func collectSSAPtrPaths(l *opsLowerer, tid hir.TypeID, cache map[hir.TypeID][][]int64) [][]int64 {
+	if cache != nil {
+		if cached, ok := cache[tid]; ok {
+			return cached
+		}
+	}
 	var out [][]int64
 	var walk func(cur hir.TypeID, prefix []int64, depth int)
 	walk = func(cur hir.TypeID, prefix []int64, depth int) {
@@ -154,10 +169,13 @@ func collectSSAPtrPaths(l *opsLowerer, tid hir.TypeID) [][]int64 {
 		}
 	}
 	walk(tid, nil, 0)
+	if cache != nil {
+		cache[tid] = out
+	}
 	return out
 }
 
-func isDirectSSAPtrRootCandidate(l *opsLowerer, v *mir.Value) bool {
+func isDirectSSAPtrRootCandidate(l *opsLowerer, v *mir.Value, cache map[hir.TypeID][][]int64) bool {
 	if (v.Flags & mir.FlagIsMem) != 0 {
 		return false
 	}
@@ -168,10 +186,10 @@ func isDirectSSAPtrRootCandidate(l *opsLowerer, v *mir.Value) bool {
 		mir.OpConstNil, mir.OpConstComplex, mir.OpStore, mir.OpWriteBarrier:
 		return false
 	}
-	return len(collectSSAPtrPaths(l, v.Type)) > 0
+	return len(collectSSAPtrPaths(l, v.Type, cache)) > 0
 }
 
-func rewriteFuncGCShadow(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, rangeRootTid hir.TypeID) *mir.Func {
+func rewriteFuncGCShadow(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, rangeRootTid hir.TypeID, ptrPathsCache map[hir.TypeID][][]int64) *mir.Func {
 	var ehUnwindBlk uint32
 	if decl != nil {
 		ehUnwindBlk = decl.EHUnwindBlock
@@ -231,51 +249,81 @@ func rewriteFuncGCShadow(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, 
 		rangeAllocSet[rr.allocOrigVid] = true
 	}
 
-	// 2. Compute backward liveness over candidate pointer-bearing SSA values to
-	//    find those live across at least one safepoint.
+	// 2. Compute backward liveness over candidate pointer-bearing SSA values using
+	//    flat uint64 bitsets (zero per-block/per-iteration map allocations).
 	nVals := len(orig.Values)
 	nBlks := len(orig.Blocks)
-	isCand := make([]bool, nVals)
+	candIdx := make([]int32, nVals)
+	var candVids []mir.ValueID
 	for i := range orig.Values {
-		if isDirectSSAPtrRootCandidate(l, &orig.Values[i]) {
-			isCand[i] = true
+		candIdx[i] = -1
+		if isDirectSSAPtrRootCandidate(l, &orig.Values[i], ptrPathsCache) {
+			candIdx[i] = int32(len(candVids))
+			candVids = append(candVids, mir.ValueID(i))
 		}
 	}
 
 	liveAcrossSP := make([]bool, nVals)
-	if hasSafepoint {
-		liveIn := make([]map[mir.ValueID]bool, nBlks)
-		liveOut := make([]map[mir.ValueID]bool, nBlks)
-		for i := 0; i < nBlks; i++ {
-			liveIn[i] = make(map[mir.ValueID]bool)
-			liveOut[i] = make(map[mir.ValueID]bool)
+	numCands := len(candVids)
+	if hasSafepoint && numCands > 0 {
+		words := (numCands + 63) / 64
+		liveIn := make([]uint64, nBlks*words)
+		liveOut := make([]uint64, nBlks*words)
+		phiOut := make([]uint64, nBlks*words)
+		for bi := 0; bi < nBlks; bi++ {
+			b := &orig.Blocks[bi]
+			for _, vid := range b.Values {
+				v := &orig.Values[vid]
+				if v.Op != mir.OpPhi || (v.Flags&mir.FlagIsMem) != 0 {
+					continue
+				}
+				args := orig.ValueArgs(vid)
+				for pi, pred := range b.Preds {
+					if pi < len(args) && int(pred) < nBlks {
+						a := args[pi]
+						if int(a) < nVals && candIdx[a] >= 0 {
+							ci := uint(candIdx[a])
+							phiOut[int(pred)*words+int(ci>>6)] |= uint64(1) << (ci & 63)
+						}
+					}
+				}
+			}
 		}
+
+		cur := make([]uint64, words)
 		changed := true
 		for changed {
 			changed = false
 			for bi := nBlks - 1; bi >= 0; bi-- {
 				b := &orig.Blocks[bi]
-				outSet := make(map[mir.ValueID]bool)
-				for _, s := range b.Succs {
-					if int(s) < nBlks {
-						for v := range liveIn[s] {
-							outSet[v] = true
+				outBase := bi * words
+				outChanged := false
+				for w := 0; w < words; w++ {
+					nw := phiOut[outBase+w]
+					for _, s := range b.Succs {
+						if int(s) < nBlks {
+							nw |= liveIn[int(s)*words+w]
 						}
 					}
+					if nw != liveOut[outBase+w] {
+						liveOut[outBase+w] = nw
+						outChanged = true
+					}
+					cur[w] = nw
 				}
-				cur := make(map[mir.ValueID]bool, len(outSet))
-				for v := range outSet {
-					cur[v] = true
+				if b.Cond != mir.NoValue && int(b.Cond) < nVals && candIdx[b.Cond] >= 0 {
+					ci := uint(candIdx[b.Cond])
+					cur[ci>>6] |= uint64(1) << (ci & 63)
 				}
-				if b.Cond != mir.NoValue && int(b.Cond) < nVals && isCand[b.Cond] {
-					cur[b.Cond] = true
-				}
-				if b.RetVal != mir.NoValue && int(b.RetVal) < nVals && isCand[b.RetVal] {
-					cur[b.RetVal] = true
+				if b.RetVal != mir.NoValue && int(b.RetVal) < nVals && candIdx[b.RetVal] >= 0 {
+					ci := uint(candIdx[b.RetVal])
+					cur[ci>>6] |= uint64(1) << (ci & 63)
 				}
 				for j := len(b.Values) - 1; j >= 0; j-- {
 					vid := b.Values[j]
-					delete(cur, vid)
+					if ci := candIdx[vid]; ci >= 0 {
+						cur[uint(ci)>>6] &^= uint64(1) << (uint(ci) & 63)
+					}
 					v := &orig.Values[vid]
 					if v.Op == mir.OpPhi {
 						continue
@@ -287,33 +335,21 @@ func rewriteFuncGCShadow(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, 
 					}
 					for k := 0; k < nData; k++ {
 						a := args[k]
-						if int(a) < nVals && isCand[a] {
-							cur[a] = true
+						if int(a) < nVals && candIdx[a] >= 0 {
+							ci := uint(candIdx[a])
+							cur[ci>>6] |= uint64(1) << (ci & 63)
 						}
 					}
 				}
-				// Propagate Phi uses into corresponding predecessor liveOut/liveIn.
-				for _, vid := range b.Values {
-					v := &orig.Values[vid]
-					if v.Op != mir.OpPhi || (v.Flags&mir.FlagIsMem) != 0 {
-						continue
-					}
-					args := orig.ValueArgs(vid)
-					for pi, pred := range b.Preds {
-						if pi < len(args) && int(pred) < nBlks {
-							a := args[pi]
-							if int(a) < nVals && isCand[a] && !liveOut[pred][a] {
-								liveOut[pred][a] = true
-								changed = true
-							}
-						}
+				inBase := bi * words
+				inChanged := false
+				for w := 0; w < words; w++ {
+					if cur[w] != liveIn[inBase+w] {
+						liveIn[inBase+w] = cur[w]
+						inChanged = true
 					}
 				}
-				if len(cur) != len(liveIn[bi]) || len(outSet) > len(liveOut[bi]) {
-					liveIn[bi] = cur
-					for v := range outSet {
-						liveOut[bi][v] = true
-					}
+				if inChanged || outChanged {
 					changed = true
 				}
 			}
@@ -321,22 +357,27 @@ func rewriteFuncGCShadow(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, 
 
 		for bi := 0; bi < nBlks; bi++ {
 			b := &orig.Blocks[bi]
-			cur := make(map[mir.ValueID]bool, len(liveOut[bi]))
-			for v := range liveOut[bi] {
-				cur[v] = true
+			copy(cur, liveOut[bi*words:(bi+1)*words])
+			if b.Cond != mir.NoValue && int(b.Cond) < nVals && candIdx[b.Cond] >= 0 {
+				ci := uint(candIdx[b.Cond])
+				cur[ci>>6] |= uint64(1) << (ci & 63)
 			}
-			if b.Cond != mir.NoValue && int(b.Cond) < nVals && isCand[b.Cond] {
-				cur[b.Cond] = true
-			}
-			if b.RetVal != mir.NoValue && int(b.RetVal) < nVals && isCand[b.RetVal] {
-				cur[b.RetVal] = true
+			if b.RetVal != mir.NoValue && int(b.RetVal) < nVals && candIdx[b.RetVal] >= 0 {
+				ci := uint(candIdx[b.RetVal])
+				cur[ci>>6] |= uint64(1) << (ci & 63)
 			}
 			for j := len(b.Values) - 1; j >= 0; j-- {
 				vid := b.Values[j]
 				if isSafepoint[vid] {
-					for lv := range cur {
-						if lv != vid {
-							liveAcrossSP[lv] = true
+					for w := 0; w < words; w++ {
+						bitsW := cur[w]
+						for bitsW != 0 {
+							tz := bits.TrailingZeros64(bitsW)
+							bitsW &= bitsW - 1
+							lv := candVids[w*64+tz]
+							if lv != vid {
+								liveAcrossSP[lv] = true
+							}
 						}
 					}
 					// Caller-rooted-args ABI (matching cshim_gc_precise.cpp): pointer
@@ -350,12 +391,14 @@ func rewriteFuncGCShadow(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, 
 					}
 					for k := 0; k < nData; k++ {
 						a := spArgs[k]
-						if int(a) < nVals && isCand[a] && a != vid {
+						if int(a) < nVals && candIdx[a] >= 0 && a != vid {
 							liveAcrossSP[a] = true
 						}
 					}
 				}
-				delete(cur, vid)
+				if ci := candIdx[vid]; ci >= 0 {
+					cur[uint(ci)>>6] &^= uint64(1) << (uint(ci) & 63)
+				}
 				v := &orig.Values[vid]
 				if v.Op == mir.OpPhi {
 					continue
@@ -367,8 +410,9 @@ func rewriteFuncGCShadow(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, 
 				}
 				for k := 0; k < nData; k++ {
 					a := args[k]
-					if int(a) < nVals && isCand[a] {
-						cur[a] = true
+					if int(a) < nVals && candIdx[a] >= 0 {
+						ci := uint(candIdx[a])
+						cur[ci>>6] |= uint64(1) << (ci & 63)
 					}
 				}
 			}
@@ -382,7 +426,7 @@ func rewriteFuncGCShadow(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, 
 		if !liveAcrossSP[vid] {
 			continue
 		}
-		paths := collectSSAPtrPaths(l, orig.Values[vid].Type)
+		paths := collectSSAPtrPaths(l, orig.Values[vid].Type, ptrPathsCache)
 		for _, path := range paths {
 			ex := shadowPtrExtract{
 				origVid: vid,
@@ -416,7 +460,7 @@ func rewriteFuncGCShadow(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, 
 		frameTid = l.internStruct(fields)
 	}
 
-	rw := newFuncRewriter(l, orig, decl)
+	rw := newFuncRewriter(l, orig, decl, false)
 	var frameAlloca mir.ValueID = mir.NoValue
 	var gcSlotPtr mir.ValueID = mir.NoValue
 	var savedTopNoFrame mir.ValueID = mir.NoValue

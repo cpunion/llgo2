@@ -612,7 +612,7 @@ func (rw *funcRewriter) lowerTypeAssert(v *mir.Value, origArgs []mir.ValueID) mi
 		targetRT := rw.emitGlobalSymRef(rtRef)
 		isCanonTarget := false
 		if hasRT {
-			if g := l.globalBySym[rtRef.Sym]; g != nil && g.Linkage == backend.GlobalLinkOnceODR {
+			if g := l.findGlobal(rtRef.Sym); g != nil && g.Linkage == backend.GlobalLinkOnceODR {
 				isCanonTarget = true
 			}
 		}

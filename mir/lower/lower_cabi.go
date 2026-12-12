@@ -33,12 +33,33 @@ func LowerCABI(unit *backend.Unit) *backend.Unit {
 	if unit == nil || unit.CABILowered {
 		return unit
 	}
+	needsAny := false
+	for i := range unit.Decls {
+		if declNeedsCABIWrap(&unit.Decls[i]) {
+			needsAny = true
+			break
+		}
+	}
 	out := *unit
+	if !needsAny {
+		out.CABILowered = true
+		return &out
+	}
 	out.Types = append([]hir.TypeDesc(nil), unit.Types...)
 	out.TypeGC = append([]backend.TypeGCInfo(nil), unit.TypeGC...)
 	out.Decls = append([]backend.FuncDecl(nil), unit.Decls...)
 	out.Funcs = append([]*mir.Func(nil), unit.Funcs...)
 
+	l := newOpsLowerer(&out, OpsOptions{})
+	lowerCABIInPlace(l)
+	return &out
+}
+
+func lowerCABIInPlace(l *opsLowerer) {
+	if l == nil || l.unit == nil || l.unit.CABILowered {
+		return
+	}
+	out := l.unit
 	needsAny := false
 	for i := range out.Decls {
 		if declNeedsCABIWrap(&out.Decls[i]) {
@@ -48,10 +69,9 @@ func LowerCABI(unit *backend.Unit) *backend.Unit {
 	}
 	if !needsAny {
 		out.CABILowered = true
-		return &out
+		return
 	}
 
-	l := newOpsLowerer(&out, OpsOptions{})
 	plansBySym := make(map[string]*cabiCallPlan)
 	plansByName := make(map[string]*cabiCallPlan)
 
@@ -80,15 +100,11 @@ func LowerCABI(unit *backend.Unit) *backend.Unit {
 		if fn == nil || !funcCallsAnyPlan(fn, plansByName) {
 			continue
 		}
-		decl := l.declBySym[fn.Name]
-		if decl == nil {
-			decl = l.declByGoName[fn.Name]
-		}
+		decl := l.findDecl(fn.Name)
 		out.Funcs[i] = rewriteFuncCABI(l, fn, decl, plansByName)
 	}
 
 	out.CABILowered = true
-	return &out
 }
 
 func declNeedsCABIWrap(d *backend.FuncDecl) bool {
@@ -242,7 +258,7 @@ func funcCallsAnyPlan(fn *mir.Func, plans map[string]*cabiCallPlan) bool {
 }
 
 func rewriteFuncCABI(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, plans map[string]*cabiCallPlan) *mir.Func {
-	rw := newFuncRewriter(l, orig, decl)
+	rw := newFuncRewriter(l, orig, decl, false)
 	if len(orig.Blocks) == 0 || len(orig.Values) == 0 {
 		return rw.finalize()
 	}

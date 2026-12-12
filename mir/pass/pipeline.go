@@ -43,8 +43,9 @@ type Options struct {
 
 // DefaultOptions returns the standard pass configuration for optLevel.
 func DefaultOptions(optLevel int) Options {
+	verify := mir.VerifyEnabled()
 	if optLevel <= 0 {
-		return Options{OptLevel: 0, EnableEscape: true, VerifyAfter: true}
+		return Options{OptLevel: 0, EnableEscape: true, VerifyAfter: verify}
 	}
 	return Options{
 		OptLevel:       optLevel,
@@ -54,7 +55,7 @@ func DefaultOptions(optLevel int) Options {
 		EnableStripMin:  true,
 		EnableIntrins:   true,
 		EnableCWrapCoal: true,
-		VerifyAfter:     true,
+		VerifyAfter:     verify,
 	}
 }
 

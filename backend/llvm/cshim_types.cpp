@@ -421,12 +421,11 @@ constexpr RuntimeFnSpec kRuntimeFns[] = {
     {"__llgo2_setjmp",                     "ip",       RF_ReturnsTwice,                                0},
 };
 
-const RuntimeFnSpec* lookupRuntimeFnSpec(const std::string& sym) {
-    static const std::unordered_map<std::string, const RuntimeFnSpec*> kTable = []() {
-        std::unordered_map<std::string, const RuntimeFnSpec*> m;
-        m.reserve(sizeof(kRuntimeFns) / sizeof(kRuntimeFns[0]) * 2);
+const RuntimeFnSpec* lookupRuntimeFnSpec(llvm::StringRef sym) {
+    static const llvm::StringMap<const RuntimeFnSpec*> kTable = []() {
+        llvm::StringMap<const RuntimeFnSpec*> m(sizeof(kRuntimeFns) / sizeof(kRuntimeFns[0]) * 2);
         for (const auto& s : kRuntimeFns) {
-            m.emplace(s.name, &s);
+            m.try_emplace(s.name, &s);
         }
         return m;
     }();
@@ -436,7 +435,7 @@ const RuntimeFnSpec* lookupRuntimeFnSpec(const std::string& sym) {
 
 } // namespace
 
-llvm::Function* UnitLowering::getOrDeclareRuntime(const std::string& sym) {
+llvm::Function* UnitLowering::getOrDeclareRuntime(llvm::StringRef sym) {
     if (auto it = funcs_by_sym.find(sym); it != funcs_by_sym.end()) {
         return it->second;
     }

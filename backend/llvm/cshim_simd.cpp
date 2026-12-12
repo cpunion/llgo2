@@ -58,7 +58,7 @@ llvm::Value* emit_simd_op(
     uint16_t sop,
     int64_t imm,
     uint32_t flags,
-    const std::string& sym,
+    llvm::StringRef sym,
     llvm::ArrayRef<llvm::Value*> args,
     llvm::ArrayRef<uint32_t> argTids,
     llvm::Type* retTy,
@@ -1220,7 +1220,7 @@ llvm::Value* emit_simd_op(
             uint32_t stid = argTid(0);
             std::string archKey;
             if (stid > 0 && stid < ul.types.size()) {
-                const std::string& sn = ul.types[stid].name;
+                llvm::StringRef sn = ul.types[stid].name;
                 if (sn == "simd.Int8s") archKey = "simd/archsimd.Int8x16";
                 else if (sn == "simd.Int16s") archKey = "simd/archsimd.Int16x8";
                 else if (sn == "simd.Int32s") archKey = "simd/archsimd.Int32x4";
@@ -1278,7 +1278,7 @@ llvm::Value* emit_simd_op(
     }
     if (errOut) {
         *errOut = "unsupported OpSIMD opcode: " + std::to_string(sop) +
-            " sym=" + sym +
+            " sym=" + sym.str() +
             " nargs=" + std::to_string(args.size()) +
             " arg0=" + std::string(!args.empty() && args[0] ? "ok" : "null") +
             " retVec=" + std::string(retTy && retTy->isVectorTy() ? "yes" : "no");

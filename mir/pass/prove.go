@@ -24,6 +24,19 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 	if nb == 0 || nv == 0 {
 		return
 	}
+	hasCheckable := false
+	for i := range fn.Values {
+		switch fn.Values[i].Op {
+		case mir.OpNilCheck, mir.OpSliceIndex, mir.OpSliceElemAddr, mir.OpSliceSub, mir.OpSIMD, mir.OpLoad:
+			hasCheckable = true
+		}
+		if hasCheckable {
+			break
+		}
+	}
+	if !hasCheckable {
+		return
+	}
 
 	// 1. Track store counts per OpAlloc slot (and whether its address escapes)
 	// so we can propagate non-nil and slice-length facts across immutable slots.

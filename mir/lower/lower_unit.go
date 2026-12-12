@@ -1,0 +1,61 @@
+package lower
+
+import (
+	"github.com/xgo-dev/llgo2/backend"
+	"github.com/xgo-dev/llgo2/hir"
+	"github.com/xgo-dev/llgo2/mir"
+)
+
+// UnitOptions configures the unified pure-Go Core-IR lowering pipeline.
+type UnitOptions struct {
+	RTTI           Options
+	Ops            OpsOptions
+	EnableGCShadow bool
+}
+
+// LowerUnit runs the complete pure-Go Core-IR lowering pipeline (RTTI, Ops,
+// C-ABI, Defer/EH, and optional 2B GC shadow stack) in a single shallow Unit
+// clone, sharing one targetInfo, one incrementally updated physical layout
+// table, one symbol index, and one primitive TypeID scan across all passes.
+//
+// LowerUnit is pure (does not mutate input unit) and idempotent.
+func LowerUnit(unit *backend.Unit, opts UnitOptions) *backend.Unit {
+	if unit == nil {
+		return nil
+	}
+	if unit.RTTILowered && unit.OpsLowered && unit.CABILowered && unit.DeferLowered &&
+		(!opts.EnableGCShadow || unit.GCShadowLowered) {
+		return unit
+	}
+
+	out := *unit
+	out.Types = append([]hir.TypeDesc(nil), unit.Types...)
+	out.TypeGC = append([]backend.TypeGCInfo(nil), unit.TypeGC...)
+	out.Strings = append([]string(nil), unit.Strings...)
+	out.Globals = append([]backend.GlobalDecl(nil), unit.Globals...)
+	out.Decls = append([]backend.FuncDecl(nil), unit.Decls...)
+	out.Funcs = append([]*mir.Func(nil), unit.Funcs...)
+	out.VTables = append([]backend.VTableDecl(nil), unit.VTables...)
+
+	ti := computeTargetInfo(out.Target)
+	phys := computePhysTypeLayouts(out.Types, out.TypeGC, ti)
+
+	if !out.RTTILowered {
+		lowerRTTIInPlace(&out, ti, &phys, opts.RTTI)
+	}
+
+	l := newOpsLowererWithPhys(&out, opts.Ops, ti, phys)
+	if !out.OpsLowered {
+		lowerOpsInPlace(l)
+	}
+	if !out.CABILowered {
+		lowerCABIInPlace(l)
+	}
+	if !out.DeferLowered {
+		lowerDeferInPlace(l)
+	}
+	if opts.EnableGCShadow && !out.GCShadowLowered {
+		lowerGCShadowInPlace(l)
+	}
+	return &out
+}

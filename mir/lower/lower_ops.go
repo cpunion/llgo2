@@ -27,14 +27,23 @@ func LowerOps(unit *backend.Unit, opts OpsOptions) *backend.Unit {
 	out.TypeGC = append([]backend.TypeGCInfo(nil), unit.TypeGC...)
 	out.Globals = append([]backend.GlobalDecl(nil), unit.Globals...)
 	out.Decls = append([]backend.FuncDecl(nil), unit.Decls...)
-	out.Funcs = make([]*mir.Func, len(unit.Funcs))
+	out.Funcs = append([]*mir.Func(nil), unit.Funcs...)
 
 	l := newOpsLowerer(&out, opts)
+	lowerOpsInPlace(l)
+	return &out
+}
+
+func lowerOpsInPlace(l *opsLowerer) {
+	if l == nil || l.unit == nil || l.unit.OpsLowered {
+		return
+	}
+	out := l.unit
 
 	// 1. Compute pre-lowering optimization & TBAA hints on every defined function
 	//    before expanding high-level ops (so LLVM InlineHint / OptNone / Cold /
 	//    Go TBAA decisions stay 100% identical to pre-lowering MIR).
-	for _, fn := range unit.Funcs {
+	for _, fn := range out.Funcs {
 		if fn == nil {
 			continue
 		}
@@ -44,25 +53,70 @@ func LowerOps(unit *backend.Unit, opts OpsOptions) *backend.Unit {
 		}
 	}
 
-	// 2. Rewrite each function body into Core-IR.
-	for i, fn := range unit.Funcs {
-		if fn == nil {
+	// 2. Rewrite only functions that contain high-level Go ops into Core-IR.
+	for i, fn := range out.Funcs {
+		if fn == nil || !funcNeedsOpsLowering(l, fn) {
 			continue
 		}
 		decl := l.findDecl(fn.Name)
-		rw := newFuncRewriter(l, fn, decl)
+		rw := newFuncRewriter(l, fn, decl, true)
 		out.Funcs[i] = rw.rewrite()
 	}
 
 	out.OpsLowered = true
-	return &out
 }
 
-func (l *opsLowerer) findDecl(fnName string) *backend.FuncDecl {
-	if d := l.declBySym[fnName]; d != nil {
-		return d
+func funcNeedsOpsLowering(l *opsLowerer, fn *mir.Func) bool {
+	for i := range fn.Values {
+		v := &fn.Values[i]
+		switch v.Op {
+		case mir.OpHeapAlloc, mir.OpNilCheck, mir.OpMakeClosure,
+			mir.OpMakeInterface, mir.OpIfaceInvoke, mir.OpTypeAssert,
+			mir.OpStringLen, mir.OpStringConcat, mir.OpStringEq,
+			mir.OpSliceIndex, mir.OpSliceElemAddr, mir.OpSliceCap,
+			mir.OpSliceMake, mir.OpSliceAppend, mir.OpSliceSub, mir.OpSliceAppendSlice,
+			mir.OpMapMake, mir.OpMapSet, mir.OpMapGet, mir.OpMapDelete, mir.OpMapLen,
+			mir.OpMapIterInit, mir.OpMapIterNext,
+			mir.OpChanMake, mir.OpChanSend, mir.OpChanRecv,
+			mir.OpChanTrySend, mir.OpChanTryRecv, mir.OpChanSelect, mir.OpChanClose,
+			mir.OpCoroSuspend, mir.OpCopy, mir.OpClear,
+			mir.OpUnsafeAdd, mir.OpUnsafeSlice, mir.OpUnsafeData, mir.OpUnsafeString:
+			return true
+		case mir.OpCmpEq, mir.OpCmpNeq, mir.OpCmpLt, mir.OpCmpLeq, mir.OpCmpGt, mir.OpCmpGeq:
+			args := fn.ValueArgs(mir.ValueID(i))
+			if len(args) >= 2 {
+				for side := 0; side < 2; side++ {
+					if int(args[side]) < len(fn.Values) {
+						if td := l.typeDesc(fn.Values[args[side]].Type); td != nil {
+							switch td.Kind {
+							case hir.TypeString, hir.TypeSlice, hir.TypeInterface,
+								hir.TypeComplex64, hir.TypeComplex128,
+								hir.TypeStruct, hir.TypeArray:
+								return true
+							}
+						}
+					}
+				}
+			}
+		case mir.OpConvert:
+			if dstTd := l.typeDesc(v.Type); dstTd != nil {
+				switch dstTd.Kind {
+				case hir.TypeString, hir.TypeSlice, hir.TypeComplex64, hir.TypeComplex128, hir.TypeArray:
+					return true
+				}
+			}
+			args := fn.ValueArgs(mir.ValueID(i))
+			if len(args) >= 1 && int(args[0]) < len(fn.Values) {
+				if srcTd := l.typeDesc(fn.Values[args[0]].Type); srcTd != nil {
+					switch srcTd.Kind {
+					case hir.TypeString, hir.TypeSlice, hir.TypeComplex64, hir.TypeComplex128, hir.TypeArray:
+						return true
+					}
+				}
+			}
+		}
 	}
-	return l.declByGoName[fnName]
+	return false
 }
 
 // computePreLowerHints reproduces backend/llvm/cshim_emit.cpp's pre-lowering
@@ -134,7 +188,7 @@ func (l *opsLowerer) computePreLowerHints(fn *mir.Func, decl *backend.FuncDecl) 
 		fnName = fn.Name
 	}
 	isCompactCoro := decl.IsCoro && !decl.IsCoroCold && strings.HasSuffix(fnName, "$coro")
-	isCoroBridge := isCompactCoro && len(fn.Name) >= 5 && !l.declSyms[fn.Name[:len(fn.Name)-5]+"$resume"]
+	isCoroBridge := isCompactCoro && len(fn.Name) >= 5 && !l.hasDecl(fn.Name[:len(fn.Name)-5]+"$resume")
 	isCoroAux := strings.Contains(fnName, "$gentry") || strings.Contains(fnName, "$alloc") || strings.Contains(fnName, "$gspawn")
 	isInitLike := isInitLikeSym(fn.Name, decl)
 	if (decl.IsCoro && !isCompactCoro) || decl.IsCoroResume || isInitLike || isCoroAux {
@@ -476,7 +530,7 @@ func (rw *funcRewriter) lowerMakeClosure(v *mir.Value, origArgs []mir.ValueID) m
 	}
 	envPtr := rw.dataArg(envOld)
 	var fnPtr mir.ValueID
-	if rw.l.declSyms[v.AuxSym] {
+	if rw.l.hasDecl(v.AuxSym) {
 		fnPtr = rw.emitGlobalAddr(v.AuxSym, rw.l.tidUnsafePtr, 0)
 	} else {
 		fnPtr = rw.emitConstNil(rw.l.tidUnsafePtr)

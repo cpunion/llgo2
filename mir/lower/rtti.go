@@ -30,12 +30,9 @@ func LowerRTTI(unit *backend.Unit, opts Options) *backend.Unit {
 	if unit == nil || unit.RTTILowered {
 		return unit
 	}
-	gorootMinor := opts.GOROOTMinor
-	if gorootMinor <= 0 {
-		gorootMinor = 27
-	}
 	u := *unit
 	u.Types = append([]hir.TypeDesc(nil), unit.Types...)
+	u.TypeGC = append([]backend.TypeGCInfo(nil), unit.TypeGC...)
 	u.Strings = append([]string(nil), unit.Strings...)
 	u.Globals = append([]backend.GlobalDecl(nil), unit.Globals...)
 	u.Decls = append([]backend.FuncDecl(nil), unit.Decls...)
@@ -44,9 +41,22 @@ func LowerRTTI(unit *backend.Unit, opts Options) *backend.Unit {
 
 	ti := computeTargetInfo(u.Target)
 	phys := computePhysTypeLayouts(u.Types, u.TypeGC, ti)
+	lowerRTTIInPlace(&u, ti, &phys, opts)
+	return &u
+}
+
+func lowerRTTIInPlace(u *backend.Unit, ti targetInfo, physPtr *[]physTypeInfo, opts Options) {
+	if u == nil || u.RTTILowered {
+		return
+	}
+	gorootMinor := opts.GOROOTMinor
+	if gorootMinor <= 0 {
+		gorootMinor = 27
+	}
+	phys := *physPtr
 
 	b := &rttiBuilder{
-		unit:                 &u,
+		unit:                 u,
 		opts:                 opts,
 		gorootMinor:          gorootMinor,
 		ti:                   ti,
@@ -156,7 +166,7 @@ func LowerRTTI(unit *backend.Unit, opts Options) *backend.Unit {
 			u.GCElemRefs[tid] = sym
 		}
 	}
-	return &u
+	*physPtr = b.phys
 }
 
 type symHashPair struct {
@@ -322,6 +332,16 @@ func (b *rttiBuilder) internBasicType(kind hir.TypeKind) hir.TypeID {
 		PtrBytes:    ptrBytes,
 		HasPointers: hasPtr,
 	})
+	var bm uint64
+	if hasPtr {
+		bm = 1
+	}
+	if len(b.phys) == int(tid) {
+		b.phys = append(b.phys, physTypeInfo{size: sz, align: al, ptrData: ptrBytes, bitmap: bm})
+	}
+	if len(b.unit.TypeGC) == int(tid) {
+		b.unit.TypeGC = append(b.unit.TypeGC, backend.TypeGCInfo{PtrData: ptrBytes, Bitmap: bm})
+	}
 	b.basicTypeCache[kind] = tid
 	return tid
 }

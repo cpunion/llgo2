@@ -25,12 +25,33 @@ func LowerDefer(unit *backend.Unit) *backend.Unit {
 	if unit == nil || unit.DeferLowered {
 		return unit
 	}
+	needsAny := false
+	for _, fn := range unit.Funcs {
+		if fn != nil && funcHasDeferOrEHOp(fn) {
+			needsAny = true
+			break
+		}
+	}
 	out := *unit
+	if !needsAny {
+		out.DeferLowered = true
+		return &out
+	}
 	out.Types = append([]hir.TypeDesc(nil), unit.Types...)
 	out.TypeGC = append([]backend.TypeGCInfo(nil), unit.TypeGC...)
 	out.Decls = append([]backend.FuncDecl(nil), unit.Decls...)
 	out.Funcs = append([]*mir.Func(nil), unit.Funcs...)
 
+	l := newOpsLowerer(&out, OpsOptions{})
+	lowerDeferInPlace(l)
+	return &out
+}
+
+func lowerDeferInPlace(l *opsLowerer) {
+	if l == nil || l.unit == nil || l.unit.DeferLowered {
+		return
+	}
+	out := l.unit
 	needsAny := false
 	for _, fn := range out.Funcs {
 		if fn != nil && funcHasDeferOrEHOp(fn) {
@@ -40,25 +61,20 @@ func LowerDefer(unit *backend.Unit) *backend.Unit {
 	}
 	if !needsAny {
 		out.DeferLowered = true
-		return &out
+		return
 	}
 
-	l := newOpsLowerer(&out, OpsOptions{})
 	voidSigTid := l.addType(hir.TypeDesc{Kind: hir.TypeSignature})
 
 	for i, fn := range out.Funcs {
 		if fn == nil || !funcHasDeferOrEHOp(fn) {
 			continue
 		}
-		decl := l.declBySym[fn.Name]
-		if decl == nil {
-			decl = l.declByGoName[fn.Name]
-		}
+		decl := l.findDecl(fn.Name)
 		out.Funcs[i] = rewriteFuncDefer(l, fn, decl, voidSigTid)
 	}
 
 	out.DeferLowered = true
-	return &out
 }
 
 func funcHasDeferOrEHOp(fn *mir.Func) bool {
@@ -145,7 +161,7 @@ func rewriteFuncDefer(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, voi
 		}
 	}
 
-	rw := newFuncRewriter(l, orig, decl)
+	rw := newFuncRewriter(l, orig, decl, false)
 	if len(orig.Blocks) == 0 || len(orig.Values) == 0 {
 		return rw.finalize()
 	}

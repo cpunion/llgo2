@@ -59,17 +59,9 @@ void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_b
                    name == "__llgo2_alloc_gc" ||
                    name == "__llgo2_alloc_gc_ext" ||
                    name == "__llgo2_alloc_gc_typed" ||
-                   name == "__llgo2_alloc_noscan" ||
-                   name == "__llgo2_gc_add_root" ||
                    name == "__llgo2_gc_wb_ptr" ||
                    name == "__llgo2_gc_wb_ptr_tls" ||
                    name == "__llgo2_gc_wb_range" ||
-                   name == "__llgo2_gc_wb_memmove" ||
-                   name == "__llgo2_gc_wb_memset" ||
-                   name == "__llgo2_gc_wb_bulk" ||
-                   name == "__llgo2_gc_wb_flush" ||
-                   name == "__llgo2_safepoint_poll" ||
-                   name == "__llgo2_preempt_check" ||
                    name == "__llgo2_str_eq" ||
                    name == "__llgo2_str_cmp" ||
                    name == "__llgo2_tls_ptr" ||

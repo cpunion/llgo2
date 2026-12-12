@@ -56,11 +56,11 @@ type opsLowerer struct {
 	structTidCache map[string]hir.TypeID
 	tupleTidCache  map[string]hir.TypeID
 
-	// Lookup tables over unit symbols.
-	declSyms          map[string]bool
-	declBySym         map[string]*backend.FuncDecl
-	declByGoName      map[string]*backend.FuncDecl
-	globalBySym       map[string]*backend.GlobalDecl
+	// Lookup tables over unit symbols (indices into unit.Decls / unit.Globals
+	// so appends never invalidate pointers).
+	declIdxBySym      map[string]int
+	declIdxByGoName   map[string]int
+	globalIdxBySym    map[string]int
 	cstrSymByVal      map[string]string
 	boxConstSymByKey  map[string]string
 	privSeq           int
@@ -79,17 +79,22 @@ type arrTypeKey struct {
 
 func newOpsLowerer(unit *backend.Unit, opts OpsOptions) *opsLowerer {
 	ti := computeTargetInfo(unit.Target)
+	phys := computePhysTypeLayouts(unit.Types, unit.TypeGC, ti)
+	return newOpsLowererWithPhys(unit, opts, ti, phys)
+}
+
+func newOpsLowererWithPhys(unit *backend.Unit, opts OpsOptions, ti targetInfo, phys []physTypeInfo) *opsLowerer {
 	l := &opsLowerer{
 		unit:              unit,
 		opts:              opts,
 		ti:                ti,
+		phys:              phys,
 		arrayTidCache:     make(map[arrTypeKey]hir.TypeID),
 		structTidCache:    make(map[string]hir.TypeID),
 		tupleTidCache:     make(map[string]hir.TypeID),
-		declSyms:          make(map[string]bool, len(unit.Decls)),
-		declBySym:         make(map[string]*backend.FuncDecl, len(unit.Decls)),
-		declByGoName:      make(map[string]*backend.FuncDecl, len(unit.Decls)),
-		globalBySym:       make(map[string]*backend.GlobalDecl, len(unit.Globals)),
+		declIdxBySym:      make(map[string]int, len(unit.Decls)),
+		declIdxByGoName:   make(map[string]int, len(unit.Decls)),
+		globalIdxBySym:    make(map[string]int, len(unit.Globals)),
 		cstrSymByVal:      make(map[string]string),
 		boxConstSymByKey:  make(map[string]string),
 		fvDeclared:        make(map[string]bool),
@@ -97,58 +102,185 @@ func newOpsLowerer(unit *backend.Unit, opts OpsOptions) *opsLowerer {
 		origTypesLen:      len(unit.Types),
 		canDirectIfaceMap: make(map[hir.TypeID]bool),
 	}
-	l.phys = computePhysTypeLayouts(unit.Types, unit.TypeGC, ti)
+	if len(l.phys) < len(unit.Types) {
+		l.phys = computePhysTypeLayouts(unit.Types, unit.TypeGC, ti)
+	}
 	for i := range unit.Decls {
 		d := &unit.Decls[i]
-		l.declSyms[d.Sym] = true
-		if _, ok := l.declBySym[d.Sym]; !ok {
-			l.declBySym[d.Sym] = d
+		if _, ok := l.declIdxBySym[d.Sym]; !ok {
+			l.declIdxBySym[d.Sym] = i
 		}
 		if d.GoName != "" {
-			l.declByGoName[d.GoName] = d
+			l.declIdxByGoName[d.GoName] = i
 		}
 	}
 	for i := range unit.Globals {
 		g := &unit.Globals[i]
-		l.globalBySym[g.Sym] = g
+		l.globalIdxBySym[g.Sym] = i
 		l.externGlobAdded[g.Sym] = true
 	}
 	l.initBuiltinTypes()
 	return l
 }
 
+func (l *opsLowerer) hasDecl(sym string) bool {
+	_, ok := l.declIdxBySym[sym]
+	return ok
+}
+
+func (l *opsLowerer) findDecl(fnName string) *backend.FuncDecl {
+	if idx, ok := l.declIdxBySym[fnName]; ok && idx < len(l.unit.Decls) {
+		return &l.unit.Decls[idx]
+	}
+	if idx, ok := l.declIdxByGoName[fnName]; ok && idx < len(l.unit.Decls) {
+		return &l.unit.Decls[idx]
+	}
+	return nil
+}
+
+func (l *opsLowerer) findGlobal(sym string) *backend.GlobalDecl {
+	if idx, ok := l.globalIdxBySym[sym]; ok && idx < len(l.unit.Globals) {
+		return &l.unit.Globals[idx]
+	}
+	return nil
+}
+
 func (l *opsLowerer) initBuiltinTypes() {
-	findKind := func(k hir.TypeKind) hir.TypeID {
-		for i := 1; i < len(l.unit.Types); i++ {
-			td := &l.unit.Types[i]
-			if td.Kind == k && td.Name == 0 && len(td.Fields) == 0 && td.Elem == 0 && td.Key == 0 {
-				return hir.TypeID(i)
+	// Single-pass scan over unit.Types to locate all existing unnamed primitive TypeIDs.
+	for i := 1; i < len(l.unit.Types); i++ {
+		td := &l.unit.Types[i]
+		if td.Name != 0 || len(td.Fields) != 0 || td.Elem != 0 || td.Key != 0 {
+			continue
+		}
+		tid := hir.TypeID(i)
+		switch td.Kind {
+		case hir.TypeVoid:
+			if l.tidVoid == 0 {
+				l.tidVoid = tid
+			}
+		case hir.TypeBool:
+			if l.tidBool == 0 {
+				l.tidBool = tid
+			}
+		case hir.TypeInt8:
+			if l.tidI8 == 0 {
+				l.tidI8 = tid
+			}
+		case hir.TypeUint8:
+			if l.tidU8 == 0 {
+				l.tidU8 = tid
+			}
+		case hir.TypeInt16:
+			if l.tidI16 == 0 {
+				l.tidI16 = tid
+			}
+		case hir.TypeInt32:
+			if l.tidI32 == 0 {
+				l.tidI32 = tid
+			}
+		case hir.TypeUint32:
+			if l.tidU32 == 0 {
+				l.tidU32 = tid
+			}
+		case hir.TypeInt64:
+			if l.tidI64 == 0 {
+				l.tidI64 = tid
+			}
+		case hir.TypeUint64:
+			if l.tidU64 == 0 {
+				l.tidU64 = tid
+			}
+		case hir.TypeInt:
+			if l.tidInt == 0 {
+				l.tidInt = tid
+			}
+		case hir.TypeUint:
+			if l.tidUint == 0 {
+				l.tidUint = tid
+			}
+		case hir.TypeUintptr:
+			if l.tidUintptr == 0 {
+				l.tidUintptr = tid
+			}
+		case hir.TypeFloat32:
+			if l.tidF32 == 0 {
+				l.tidF32 = tid
+			}
+		case hir.TypeFloat64:
+			if l.tidF64 == 0 {
+				l.tidF64 = tid
+			}
+		case hir.TypeString:
+			if l.tidString == 0 {
+				l.tidString = tid
+			}
+		case hir.TypeUnsafePtr:
+			if l.tidUnsafePtr == 0 {
+				l.tidUnsafePtr = tid
+			}
+		case hir.TypeInterface:
+			if l.tidIface == 0 {
+				l.tidIface = tid
 			}
 		}
-		return l.addType(hir.TypeDesc{Kind: k})
 	}
-	l.tidVoid = findKind(hir.TypeVoid)
-	l.tidBool = findKind(hir.TypeBool)
-	l.tidI8 = findKind(hir.TypeInt8)
-	l.tidU8 = findKind(hir.TypeUint8)
-	l.tidI16 = findKind(hir.TypeInt16)
-	l.tidI32 = findKind(hir.TypeInt32)
-	l.tidU32 = findKind(hir.TypeUint32)
-	l.tidI64 = findKind(hir.TypeInt64)
-	l.tidU64 = findKind(hir.TypeUint64)
-	l.tidInt = findKind(hir.TypeInt)
-	l.tidUint = findKind(hir.TypeUint)
-	l.tidUintptr = findKind(hir.TypeUintptr)
-	l.tidF32 = findKind(hir.TypeFloat32)
-	l.tidF64 = findKind(hir.TypeFloat64)
-	l.tidString = findKind(hir.TypeString)
-	l.tidUnsafePtr = findKind(hir.TypeUnsafePtr)
-	l.tidIface = findKind(hir.TypeInterface)
-	l.tidSliceU8 = l.addType(hir.TypeDesc{Kind: hir.TypeSlice, Elem: l.tidU8})
-	l.tidTuplePtrB = l.internTuple([]hir.TypeID{l.tidUnsafePtr, l.tidBool})
-	l.tidTuplePtrP = l.internTuple([]hir.TypeID{l.tidUnsafePtr, l.tidUnsafePtr})
-	l.tidSelectCase = l.internStruct([]hir.TypeID{l.tidUnsafePtr, l.tidUnsafePtr, l.tidUnsafePtr, l.tidI64})
-	l.tidStackMapH = l.internStruct([]hir.TypeID{l.tidI64, l.tidI64, l.tidUnsafePtr, l.tidI64, l.tidI64, l.tidI64})
+	ensure := func(dst *hir.TypeID, k hir.TypeKind) {
+		if *dst == 0 {
+			*dst = l.addType(hir.TypeDesc{Kind: k})
+		}
+	}
+	ensure(&l.tidVoid, hir.TypeVoid)
+	ensure(&l.tidBool, hir.TypeBool)
+	ensure(&l.tidI8, hir.TypeInt8)
+	ensure(&l.tidU8, hir.TypeUint8)
+	ensure(&l.tidI16, hir.TypeInt16)
+	ensure(&l.tidI32, hir.TypeInt32)
+	ensure(&l.tidU32, hir.TypeUint32)
+	ensure(&l.tidI64, hir.TypeInt64)
+	ensure(&l.tidU64, hir.TypeUint64)
+	ensure(&l.tidInt, hir.TypeInt)
+	ensure(&l.tidUint, hir.TypeUint)
+	ensure(&l.tidUintptr, hir.TypeUintptr)
+	ensure(&l.tidF32, hir.TypeFloat32)
+	ensure(&l.tidF64, hir.TypeFloat64)
+	ensure(&l.tidString, hir.TypeString)
+	ensure(&l.tidUnsafePtr, hir.TypeUnsafePtr)
+	ensure(&l.tidIface, hir.TypeInterface)
+}
+
+func (l *opsLowerer) sliceU8Tid() hir.TypeID {
+	if l.tidSliceU8 == 0 {
+		l.tidSliceU8 = l.addType(hir.TypeDesc{Kind: hir.TypeSlice, Elem: l.tidU8})
+	}
+	return l.tidSliceU8
+}
+
+func (l *opsLowerer) tuplePtrBTid() hir.TypeID {
+	if l.tidTuplePtrB == 0 {
+		l.tidTuplePtrB = l.internTuple([]hir.TypeID{l.tidUnsafePtr, l.tidBool})
+	}
+	return l.tidTuplePtrB
+}
+
+func (l *opsLowerer) tuplePtrPTid() hir.TypeID {
+	if l.tidTuplePtrP == 0 {
+		l.tidTuplePtrP = l.internTuple([]hir.TypeID{l.tidUnsafePtr, l.tidUnsafePtr})
+	}
+	return l.tidTuplePtrP
+}
+
+func (l *opsLowerer) selectCaseTid() hir.TypeID {
+	if l.tidSelectCase == 0 {
+		l.tidSelectCase = l.internStruct([]hir.TypeID{l.tidUnsafePtr, l.tidUnsafePtr, l.tidUnsafePtr, l.tidI64})
+	}
+	return l.tidSelectCase
+}
+
+func (l *opsLowerer) stackMapHTid() hir.TypeID {
+	if l.tidStackMapH == 0 {
+		l.tidStackMapH = l.internStruct([]hir.TypeID{l.tidI64, l.tidI64, l.tidUnsafePtr, l.tidI64, l.tidI64, l.tidI64})
+	}
+	return l.tidStackMapH
 }
 
 func (l *opsLowerer) addType(td hir.TypeDesc) hir.TypeID {
@@ -449,17 +581,17 @@ func (l *opsLowerer) ensureExternGlobal(sym string, tid hir.TypeID) {
 		return
 	}
 	l.externGlobAdded[sym] = true
+	l.globalIdxBySym[sym] = len(l.unit.Globals)
 	l.unit.Globals = append(l.unit.Globals, backend.GlobalDecl{
 		Sym:        sym,
 		Type:       tid,
 		IsExternal: true,
 	})
-	l.globalBySym[sym] = &l.unit.Globals[len(l.unit.Globals)-1]
 }
 
 func (l *opsLowerer) addGlobal(g backend.GlobalDecl) string {
+	l.globalIdxBySym[g.Sym] = len(l.unit.Globals)
 	l.unit.Globals = append(l.unit.Globals, g)
-	l.globalBySym[g.Sym] = &l.unit.Globals[len(l.unit.Globals)-1]
 	l.externGlobAdded[g.Sym] = true
 	return g.Sym
 }
@@ -556,7 +688,7 @@ func (l *opsLowerer) ensureFuncValGlobal(fnSym string) string {
 	l.fvDeclared[fvSym] = true
 	ps := int(l.ti.ptrSize)
 	var relocs []backend.GlobalReloc
-	if l.declSyms[fnSym] {
+	if l.hasDecl(fnSym) {
 		relocs = []backend.GlobalReloc{{
 			Offset:       0,
 			Kind:         backend.RelocAbsPtr,
@@ -781,10 +913,11 @@ type funcRewriter struct {
 	extraPreds      map[mir.BlockID][]mir.BlockID
 	termMemOverride map[int]mir.ValueID
 
-	// Precomputed analyses over orig.
+	// Precomputed analyses over orig (populated only when elideLoads is requested).
 	elidedLoadSrc map[mir.ValueID]mir.ValueID // elided large-agg OpLoad -> original srcPtr oldVid
 	valUseCount   []uint32
 	origBlockOf   []int
+	origPosInBlk  []int
 
 	// Active cursor while rewriting origBlk.
 	origBlk int
@@ -794,7 +927,7 @@ type funcRewriter struct {
 	newV0   mir.ValueID // OpInitMem in rewritten fn (always ValueID(0))
 }
 
-func newFuncRewriter(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl) *funcRewriter {
+func newFuncRewriter(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, elideLoads bool) *funcRewriter {
 	nf := &mir.Func{
 		Name:           orig.Name,
 		Line:           orig.Line,
@@ -812,44 +945,63 @@ func newFuncRewriter(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl) *fun
 	nb := len(orig.Blocks)
 	nv := len(orig.Values)
 	rw := &funcRewriter{
-		l:             l,
-		orig:          orig,
-		decl:          decl,
-		fn:            nf,
-		isRes:         orig.IsCoroResume || (decl != nil && decl.IsCoroResume),
-		isInit:        isInitLikeSym(orig.Name, decl),
-		blockEntry:    make([]mir.BlockID, nb),
-		blockExit:     make([]mir.BlockID, nb),
-		valMap:        make([]mir.ValueID, nv),
-		memMap:        make([]mir.ValueID, nv),
-		elidedLoadSrc: make(map[mir.ValueID]mir.ValueID),
-		valUseCount:   make([]uint32, nv),
-		origBlockOf:   make([]int, nv),
+		l:          l,
+		orig:       orig,
+		decl:       decl,
+		fn:         nf,
+		isRes:      orig.IsCoroResume || (decl != nil && decl.IsCoroResume),
+		isInit:     isInitLikeSym(orig.Name, decl),
+		blockEntry: make([]mir.BlockID, nb),
+		blockExit:  make([]mir.BlockID, nb),
+		valMap:     make([]mir.ValueID, nv),
+		memMap:     make([]mir.ValueID, nv),
 	}
 	for i := range rw.valMap {
 		rw.valMap[i] = mir.NoValue
 		rw.memMap[i] = mir.NoValue
-		rw.origBlockOf[i] = -1
 	}
 	for bi := 0; bi < nb; bi++ {
 		id := nf.NewBlock(orig.Blocks[bi].Label)
 		rw.blockEntry[bi] = id
 		rw.blockExit[bi] = id
-		for _, vid := range orig.Blocks[bi].Values {
-			if int(vid) < nv {
-				rw.origBlockOf[vid] = bi
-			}
-		}
 	}
-	// Precompute value use counts and detect elidable large-aggregate loads for
-	// OpMakeInterface and OpCmpEq/OpCmpNeq.
-	rw.analyzeElidedLoads()
+	if elideLoads {
+		// Precompute value use counts and detect elidable large-aggregate loads for
+		// OpMakeInterface and OpCmpEq/OpCmpNeq.
+		rw.analyzeElidedLoads()
+	}
 	return rw
 }
 
 func (rw *funcRewriter) analyzeElidedLoads() {
 	orig := rw.orig
 	nv := len(orig.Values)
+	hasCandidate := false
+	for vid := 0; vid < nv; vid++ {
+		op := orig.Values[vid].Op
+		if op == mir.OpMakeInterface || op == mir.OpCmpEq || op == mir.OpCmpNeq {
+			hasCandidate = true
+			break
+		}
+	}
+	if !hasCandidate {
+		return
+	}
+	rw.origBlockOf = make([]int, nv)
+	rw.origPosInBlk = make([]int, nv)
+	for i := range rw.origBlockOf {
+		rw.origBlockOf[i] = -1
+		rw.origPosInBlk[i] = -1
+	}
+	for bi := range orig.Blocks {
+		for idx, vid := range orig.Blocks[bi].Values {
+			if int(vid) < nv {
+				rw.origBlockOf[vid] = bi
+				rw.origPosInBlk[vid] = idx
+			}
+		}
+	}
+	rw.valUseCount = make([]uint32, nv)
 	for vid := 0; vid < nv; vid++ {
 		args := orig.ValueArgs(mir.ValueID(vid))
 		for _, a := range args {
@@ -871,22 +1023,17 @@ func (rw *funcRewriter) analyzeElidedLoads() {
 		}
 	}
 	isCleanBetween := func(bi int, ldId, useId mir.ValueID) bool {
-		seenLd := false
-		for _, bvid := range orig.Blocks[bi].Values {
-			if bvid == ldId {
-				seenLd = true
-				continue
-			}
-			if bvid == useId {
-				break
-			}
-			if seenLd {
-				bop := orig.Values[bvid].Op
-				switch bop {
-				case mir.OpStore, mir.OpWriteBarrier, mir.OpCall, mir.OpForeignCall,
-					mir.OpIfaceInvoke, mir.OpCallClosure, mir.OpCallIndirect, mir.OpCopy, mir.OpClear:
-					return false
-				}
+		start := rw.origPosInBlk[ldId]
+		end := rw.origPosInBlk[useId]
+		if start < 0 || end <= start {
+			return true
+		}
+		vals := orig.Blocks[bi].Values
+		for idx := start + 1; idx < end; idx++ {
+			switch orig.Values[vals[idx]].Op {
+			case mir.OpStore, mir.OpWriteBarrier, mir.OpCall, mir.OpForeignCall,
+				mir.OpIfaceInvoke, mir.OpCallClosure, mir.OpCallIndirect, mir.OpCopy, mir.OpClear:
+				return false
 			}
 		}
 		return true
@@ -915,6 +1062,9 @@ func (rw *funcRewriter) analyzeElidedLoads() {
 		if st.Op == mir.OpMakeInterface && len(args) >= 1 && st.AuxInt >= 0 {
 			ldId := args[0]
 			if isLargeAggElideLoad(bi, ldId) && isCleanBetween(bi, ldId, mir.ValueID(vid)) {
+				if rw.elidedLoadSrc == nil {
+					rw.elidedLoadSrc = make(map[mir.ValueID]mir.ValueID, 4)
+				}
 				ldArgs := orig.ValueArgs(ldId)
 				rw.elidedLoadSrc[ldId] = ldArgs[0]
 			}
@@ -923,6 +1073,9 @@ func (rw *funcRewriter) analyzeElidedLoads() {
 				ldId := args[side]
 				if isLargeAggElideLoad(bi, ldId) && rw.l.isByteComparable(orig.Values[ldId].Type, 0) &&
 					isCleanBetween(bi, ldId, mir.ValueID(vid)) {
+					if rw.elidedLoadSrc == nil {
+						rw.elidedLoadSrc = make(map[mir.ValueID]mir.ValueID, 4)
+					}
 					ldArgs := orig.ValueArgs(ldId)
 					rw.elidedLoadSrc[ldId] = ldArgs[0]
 				}
@@ -1065,11 +1218,19 @@ func (rw *funcRewriter) emitCoerce(v mir.ValueID, dstTid hir.TypeID) mir.ValueID
 	if srcTid == dstTid {
 		return v
 	}
-	// Skip redundant convert between identical-width same-signedness ints.
+	// Skip redundant convert between identical-width same-signedness ints (e.g. int <-> int64 on 64-bit).
 	st := rw.l.typeDesc(srcTid)
 	dt := rw.l.typeDesc(dstTid)
-	if st != nil && dt != nil && st.Kind == dt.Kind {
-		return v
+	if st != nil && dt != nil {
+		if st.Kind == dt.Kind {
+			return v
+		}
+		if st.Kind != hir.TypeBool && dt.Kind != hir.TypeBool &&
+			rw.l.isIntKind(srcTid) && rw.l.isIntKind(dstTid) &&
+			rw.l.physOf(srcTid).size == rw.l.physOf(dstTid).size &&
+			rw.l.isUnsigned(srcTid) == rw.l.isUnsigned(dstTid) {
+			return v
+		}
 	}
 	return rw.emit(mir.OpConvert, dstTid, 0, "", 0, v)
 }

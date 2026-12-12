@@ -146,6 +146,16 @@ func coarsenNonBlockingLoops(fn *mir.Func, isPureLeaf func(string) bool, stats *
 	if nb == 0 {
 		return
 	}
+	hasPreempt := false
+	for i := range fn.Values {
+		if fn.Values[i].Op == mir.OpPreemptCheck {
+			hasPreempt = true
+			break
+		}
+	}
+	if !hasPreempt {
+		return
+	}
 	dt := mir.ComputeDomTree(fn)
 
 	// Collect all natural loops keyed by header block index.
@@ -164,6 +174,20 @@ func coarsenNonBlockingLoops(fn *mir.Func, isPureLeaf func(string) bool, stats *
 			continue
 		}
 		hdr := &fn.Blocks[bi]
+		if len(hdr.Preds) == 0 {
+			continue
+		}
+		hasBack := false
+		for _, p := range hdr.Preds {
+			pi := int(p)
+			if pi >= 0 && pi < nb && dt.Dominates(mir.BlockID(bi), p) {
+				hasBack = true
+				break
+			}
+		}
+		if !hasBack {
+			continue
+		}
 		var work []int
 		inLoop := make([]bool, nb)
 		inLoop[bi] = true
