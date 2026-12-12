@@ -20,8 +20,9 @@ const (
 )
 
 // targetInfo caches target ABI, binary format, and layout properties derived
-// once from target.Spec (aligned with backend/wire.computeTargetCaps).
+// once from target.ComputeInfo (single source of truth across all backends).
 type targetInfo struct {
+	info         target.Info
 	ptrSize      int64
 	wordSize     int64
 	i64Align     int64
@@ -39,64 +40,24 @@ type targetInfo struct {
 }
 
 func computeTargetInfo(spec *target.Spec) targetInfo {
-	ti := targetInfo{
-		ptrSize:  8,
-		wordSize: 8,
-		i64Align: 8,
+	info := target.ComputeInfo(spec)
+	return targetInfo{
+		info:         info,
+		ptrSize:      info.PtrSize,
+		wordSize:     info.WordSize,
+		i64Align:     info.I64Align,
+		isWasm:       info.IsWasm(),
+		isEmbedded:   info.IsEmbedded(),
+		isWindows:    info.IsWindows(),
+		isDarwin:     info.IsDarwin(),
+		isLinux:      info.IsLinux(),
+		isMachO:      info.IsMachO(),
+		isELF:        info.IsELF(),
+		isNativeGoGC: info.IsNativeGoGC(),
+		useRelMachO:  info.UseRelMachO(),
+		useSwiftSelf: info.UseSwiftSelf(),
+		useDwarfEH:   info.UseDwarfEH(),
 	}
-	if spec == nil {
-		ti.isNativeGoGC = true
-		ti.useSwiftSelf = true
-		return ti
-	}
-	if spec.PointerSize > 0 {
-		ti.ptrSize = spec.PointerSize
-	}
-	if spec.GoWordSize > 0 {
-		ti.wordSize = spec.GoWordSize
-	}
-	triple := spec.Triple
-	if strings.Contains(triple, "wasm") {
-		ti.isWasm = true
-	}
-	if strings.Contains(triple, "none") ||
-		strings.Contains(triple, "eabi") ||
-		strings.Contains(triple, "xtensa") ||
-		strings.Contains(triple, "riscv32") ||
-		strings.Contains(triple, "thumb") {
-		ti.isEmbedded = true
-	}
-	if strings.Contains(triple, "windows") {
-		ti.isWindows = true
-	}
-	if strings.Contains(triple, "apple") ||
-		strings.Contains(triple, "darwin") ||
-		strings.Contains(triple, "macos") {
-		ti.isDarwin = true
-		ti.isMachO = true
-	}
-	if strings.Contains(triple, "linux") {
-		ti.isLinux = true
-	}
-	if !ti.isWasm && !ti.isWindows && !ti.isMachO {
-		ti.isELF = true
-	}
-	if !ti.isWasm && !ti.isEmbedded {
-		ti.isNativeGoGC = true
-	}
-	ti.useRelMachO = !ti.isWasm && ti.isMachO
-	ti.useSwiftSelf = !ti.isWasm
-	isArm64 := strings.Contains(triple, "aarch64") || strings.Contains(triple, "arm64")
-	isX8664 := strings.Contains(triple, "x86_64") || strings.Contains(triple, "amd64")
-	ti.useDwarfEH = !ti.isWasm && (ti.isDarwin || ti.isLinux) && (isArm64 || isX8664)
-	// Linux/ELF i386 SysV ABI aligns i64 to 4 bytes; all other supported targets
-	// (64-bit, Windows MSVC i386, Wasm32, ARM32 EABI, RISC-V 32, Xtensa) align i64 to 8.
-	if ti.isLinux && ti.ptrSize == 4 &&
-		(strings.HasPrefix(triple, "i386") || strings.HasPrefix(triple, "i486") ||
-			strings.HasPrefix(triple, "i586") || strings.HasPrefix(triple, "i686")) {
-		ti.i64Align = 4
-	}
-	return ti
 }
 
 func alignUp64(v, a int64) int64 {
@@ -317,176 +278,16 @@ type physTypeInfo struct {
 }
 
 func computePhysTypeLayouts(types []hir.TypeDesc, typeGC []backend.TypeGCInfo, ti targetInfo) []physTypeInfo {
-	n := len(types)
-	out := make([]physTypeInfo, n)
-	computed := make([]bool, n)
-
-	var calcSizeAlign func(tid hir.TypeID, depth int) (int64, int64)
-	calcSizeAlign = func(tid hir.TypeID, depth int) (int64, int64) {
-		if tid == 0 || int(tid) >= n || depth > 64 {
-			return 0, 1
-		}
-		if computed[tid] {
-			return out[tid].size, out[tid].align
-		}
-		td := &types[tid]
-		var sz, al int64
-		wa := ti.wordAlign()
-		switch td.Kind {
-		case hir.TypeVoid, hir.TypeInvalid:
-			sz, al = 0, 1
-		case hir.TypeBool, hir.TypeInt8, hir.TypeUint8:
-			sz, al = 1, 1
-		case hir.TypeInt16, hir.TypeUint16:
-			sz, al = 2, 2
-		case hir.TypeInt32, hir.TypeUint32, hir.TypeFloat32:
-			sz, al = 4, 4
-		case hir.TypeInt64, hir.TypeUint64, hir.TypeFloat64:
-			sz, al = 8, ti.i64Align
-		case hir.TypeInt, hir.TypeUint, hir.TypeUintptr:
-			sz, al = ti.wordSize, wa
-		case hir.TypeComplex64:
-			sz, al = 8, 4
-		case hir.TypeComplex128:
-			sz, al = 16, ti.i64Align
-		case hir.TypeString:
-			al = maxInt64(ti.ptrSize, wa)
-			sz = alignUp64(alignUp64(ti.ptrSize, wa)+ti.wordSize, al)
-		case hir.TypeSlice:
-			sz, al = ti.sliceLayout()
-		case hir.TypeInterface:
-			sz, al = 2*ti.ptrSize, ti.ptrSize
-		case hir.TypeSignature, hir.TypeUnsafePtr, hir.TypePointer, hir.TypeMap, hir.TypeChan:
-			sz, al = ti.ptrSize, ti.ptrSize
-		case hir.TypeArray:
-			if td.Size == 0 && td.Len > 65536 {
-				sz, al = 0, 1
-			} else if td.Len <= 0 {
-				_, eal := calcSizeAlign(td.Elem, depth+1)
-				sz, al = 0, eal
-			} else {
-				esz, eal := calcSizeAlign(td.Elem, depth+1)
-				sz, al = td.Len*esz, eal
-			}
-		case hir.TypeVector:
-			esz, _ := calcSizeAlign(td.Elem, depth+1)
-			lanes := td.Len
-			if lanes <= 0 {
-				lanes = 1
-			}
-			sz = lanes * esz
-			al = sz
-			if al <= 0 {
-				al = 1
-			}
-		case hir.TypeStruct, hir.TypeTuple:
-			var off int64
-			al = 1
-			for _, f := range td.Fields {
-				fsz, fal := calcSizeAlign(f.Type, depth+1)
-				if fal > al {
-					al = fal
-				}
-				off = alignUp64(off, fal) + fsz
-			}
-			sz = alignUp64(off, al)
-		default:
-			sz, al = ti.wordSize, wa
-		}
-		if al <= 0 {
-			al = 1
-		}
-		out[tid].size = sz
-		out[tid].align = al
-		computed[tid] = true
-		return sz, al
-	}
-
-	for i := 1; i < n; i++ {
-		calcSizeAlign(hir.TypeID(i), 0)
-		if i < len(typeGC) {
-			out[i].ptrData = typeGC[i].PtrData
-			out[i].bitmap = typeGC[i].Bitmap
-		} else {
-			out[i].ptrData = types[i].PtrBytes
+	raw := backend.ComputePhysLayouts(types, typeGC, ti.info)
+	out := make([]physTypeInfo, len(raw))
+	for i, p := range raw {
+		out[i] = physTypeInfo{
+			size:    p.Size,
+			align:   p.Align,
+			ptrData: p.PtrData,
+			bitmap:  p.Bitmap,
 		}
 	}
-
-	// Mirror cshim_emit.cpp:305-352 for wasm32-wide-go (PointerSize != GoWordSize):
-	// recompute exact physical (ptrData, bitmap) using physical 4-byte ptr offsets.
-	if ti.ptrSize > 0 && ti.wordSize > 0 && ti.ptrSize != ti.wordSize {
-		psz := ti.ptrSize
-		var scanTy func(tid hir.TypeID, baseOff int64, maxEnd *int64, bm *uint64, depth int)
-		scanTy = func(tid hir.TypeID, baseOff int64, maxEnd *int64, bm *uint64, depth int) {
-			if tid == 0 || int(tid) >= n || depth > 64 {
-				return
-			}
-			td := &types[tid]
-			markPtr := func(off int64) {
-				w := off / psz
-				if w < 64 {
-					*bm |= uint64(1) << uint(w)
-				}
-				if off+psz > *maxEnd {
-					*maxEnd = off + psz
-				}
-			}
-			switch td.Kind {
-			case hir.TypePointer, hir.TypeUnsafePtr, hir.TypeMap, hir.TypeChan, hir.TypeSignature,
-				hir.TypeString, hir.TypeSlice:
-				markPtr(baseOff)
-			case hir.TypeInterface:
-				markPtr(baseOff)
-				markPtr(baseOff + psz)
-			case hir.TypeStruct, hir.TypeTuple:
-				var off int64
-				for _, f := range td.Fields {
-					fsz, fal := out[f.Type].size, out[f.Type].align
-					if fal <= 0 {
-						fal = 1
-					}
-					off = alignUp64(off, fal)
-					scanTy(f.Type, baseOff+off, maxEnd, bm, depth+1)
-					off += fsz
-				}
-			case hir.TypeArray:
-				if td.Len <= 0 || td.Elem == 0 || int(td.Elem) >= n {
-					return
-				}
-				var elemEnd int64
-				var elemBM uint64
-				scanTy(td.Elem, 0, &elemEnd, &elemBM, depth+1)
-				if elemEnd == 0 {
-					return
-				}
-				esz := out[td.Elem].size
-				lastEnd := baseOff + (td.Len-1)*esz + elemEnd
-				if lastEnd > *maxEnd {
-					*maxEnd = lastEnd
-				}
-				for ei := int64(0); ei < td.Len; ei++ {
-					off := baseOff + ei*esz
-					if off >= 64*psz {
-						break
-					}
-					var dummy int64
-					scanTy(td.Elem, off, &dummy, bm, depth+1)
-				}
-			}
-		}
-		for i := 1; i < n; i++ {
-			k := types[i].Kind
-			if k == hir.TypeVoid || k == hir.TypeInvalid || k == hir.TypeSignature {
-				continue
-			}
-			var maxEnd int64
-			var bm uint64
-			scanTy(hir.TypeID(i), 0, &maxEnd, &bm, 0)
-			out[i].ptrData = maxEnd
-			out[i].bitmap = bm
-		}
-	}
-
 	return out
 }
 

@@ -89,4 +89,20 @@ func TestMultiVersionLLVMTargetRouting(t *testing.T) {
 	if dec0.BackendName != "tier0-pure-go" {
 		t.Fatalf("expected ModeTier0 -> tier0-pure-go, got %q", dec0.BackendName)
 	}
+
+	// 5. Named pluggable backend registration (e.g., future Kova backend) + unknown mode error.
+	kova := &stubBackend{tag: "kova-bytecode"}
+	rKova := router.New(router.Mode("kova"), llvm22, "llvm-22")
+	rKova.RegisterNamed("kova", kova)
+	decK, err := rKova.Resolve(hostSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decK.BackendName != "kova" || rKova.BackendCacheKey(hostSpec) != "kova" {
+		t.Fatalf("expected named backend kova, got dec=%+v key=%q", decK, rKova.BackendCacheKey(hostSpec))
+	}
+	rBad := router.New(router.Mode("nonexistent"), llvm22, "llvm-22")
+	if _, err := rBad.Resolve(hostSpec); err == nil {
+		t.Fatalf("expected unknown backend mode to return error")
+	}
 }

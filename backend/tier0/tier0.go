@@ -22,6 +22,7 @@ import (
 	"github.com/xgo-dev/llgo2/backend"
 	"github.com/xgo-dev/llgo2/cabi"
 	"github.com/xgo-dev/llgo2/hir"
+	"github.com/xgo-dev/llgo2/internal/llvmtool"
 	"github.com/xgo-dev/llgo2/mir"
 	"github.com/xgo-dev/llgo2/mir/lower"
 	"github.com/xgo-dev/llgo2/target"
@@ -94,6 +95,43 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 	return res, nil
 }
 
+// CompileLL implements backend.LLCompiler for pure-Go Tier-0 so Plan 9 .s
+// assembly (.ll text) compiles cleanly under -backend=tier0 without LLVM CGo.
+func (b *Backend) CompileLL(llText string, opts backend.Options) (*backend.Result, error) {
+	res := &backend.Result{}
+	if opts.EmitIR || !opts.EmitObject {
+		res.IR = llText
+	}
+	if opts.EmitObject {
+		spec := b.spec
+		if spec == nil {
+			if tr := extractLLTriple(llText); tr != "" {
+				spec = &target.Spec{Triple: tr}
+			}
+		}
+		obj, err := b.compileLLToObject(llText, spec, opts.OptLevel)
+		if err != nil {
+			return nil, err
+		}
+		res.Object = obj
+	}
+	return res, nil
+}
+
+func extractLLTriple(llText string) string {
+	const pfx = `target triple = "`
+	idx := strings.Index(llText, pfx)
+	if idx < 0 {
+		return ""
+	}
+	rest := llText[idx+len(pfx):]
+	end := strings.IndexByte(rest, '"')
+	if end <= 0 {
+		return ""
+	}
+	return rest[:end]
+}
+
 func (b *Backend) compileLLToObject(irText string, spec *target.Spec, opt backend.OptLevel) ([]byte, error) {
 	tmpDir, err := os.MkdirTemp("", "llgo2-tier0-*")
 	if err != nil {
@@ -130,14 +168,7 @@ func (b *Backend) compileLLToObject(irText string, spec *target.Spec, opt backen
 	args = append(args, llPath, "-o", objPath)
 	clangBin := b.clangBin
 	if clangBin == "clang" {
-		if _, lookErr := exec.LookPath("clang"); lookErr != nil {
-			for _, cand := range []string{"clang-22", "/opt/homebrew/opt/llvm@22/bin/clang", "/usr/lib/llvm-22/bin/clang"} {
-				if p, err := exec.LookPath(cand); err == nil {
-					clangBin = p
-					break
-				}
-			}
-		}
+		clangBin = llvmtool.FindClang()
 	}
 	cmd := exec.Command(clangBin, args...)
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -146,8 +177,9 @@ func (b *Backend) compileLLToObject(irText string, spec *target.Spec, opt backen
 	return os.ReadFile(objPath)
 }
 
-// targetProps mirrors backend/wire TargetCaps and cshim_internal.h ABI predicates.
+// targetProps wraps canonical target.Info with Tier-0 LLVM type name caches.
 type targetProps struct {
+	info            target.Info
 	ptrSize         int64
 	wordSize        int64
 	i64Align        int64
@@ -170,52 +202,29 @@ type targetProps struct {
 }
 
 func computeTargetProps(spec *target.Spec) targetProps {
-	tp := targetProps{
-		ptrSize:  8,
-		wordSize: 8,
-		i64Align: 8,
+	info := target.ComputeInfo(spec)
+	return targetProps{
+		info:            info,
+		ptrSize:         info.PtrSize,
+		wordSize:        info.WordSize,
+		i64Align:        info.I64Align,
+		wordTy:          fmt.Sprintf("i%d", info.WordSize*8),
+		ptrIntTy:        fmt.Sprintf("i%d", info.PtrSize*8),
+		isWasm:          info.IsWasm(),
+		isEmbedded:      info.IsEmbedded(),
+		isWindows:       info.IsWindows(),
+		isDarwin:        info.IsDarwin(),
+		isMachO:         info.IsMachO(),
+		isCOFF:          info.IsWindows(),
+		isAArch64:       info.IsAArch64(),
+		isX86_64:        info.IsX86_64(),
+		isX86_32:        info.IsX86_32(),
+		useDwarfEH:      info.UseDwarfEH(),
+		isSysVAmd64:     info.IsSysVAmd64(),
+		useSwiftSelf:    info.UseSwiftSelf(),
+		usePreserveMost: info.UsePreserveMostCC(),
+		isNativeGoGC:    info.IsNativeGoGC(),
 	}
-	if spec != nil {
-		if spec.PointerSize > 0 {
-			tp.ptrSize = int64(spec.PointerSize)
-		}
-		if spec.GoWordSize > 0 {
-			tp.wordSize = int64(spec.GoWordSize)
-		}
-		triple := spec.Triple
-		tp.isWasm = strings.Contains(triple, "wasm")
-		tp.isEmbedded = strings.Contains(triple, "none") ||
-			strings.Contains(triple, "eabi") ||
-			strings.Contains(triple, "xtensa") ||
-			strings.Contains(triple, "riscv32") ||
-			strings.Contains(triple, "thumb")
-		tp.isWindows = strings.Contains(triple, "windows")
-		tp.isCOFF = tp.isWindows
-		tp.isDarwin = strings.Contains(triple, "apple") ||
-			strings.Contains(triple, "darwin") ||
-			strings.Contains(triple, "macos")
-		tp.isMachO = tp.isDarwin
-		isLinux := strings.Contains(triple, "linux")
-		tp.isAArch64 = strings.Contains(triple, "aarch64") || strings.Contains(triple, "arm64")
-		tp.isX86_64 = strings.Contains(triple, "x86_64") || strings.Contains(triple, "amd64")
-		tp.isX86_32 = strings.HasPrefix(triple, "i386") || strings.HasPrefix(triple, "i486") ||
-			strings.HasPrefix(triple, "i586") || strings.HasPrefix(triple, "i686") ||
-			strings.HasPrefix(triple, "x86-")
-		if tp.isX86_32 {
-			tp.i64Align = 4
-		}
-		tp.useDwarfEH = !tp.isWasm && (tp.isDarwin || isLinux) && (tp.isAArch64 || tp.isX86_64)
-		tp.isSysVAmd64 = tp.isX86_64 && !tp.isWindows
-		tp.useSwiftSelf = !tp.isWasm && !tp.isEmbedded
-		tp.isNativeGoGC = !tp.isWasm && !tp.isEmbedded
-		tp.usePreserveMost = tp.isNativeGoGC && (tp.isAArch64 || tp.isX86_64)
-	} else {
-		tp.useSwiftSelf = true
-		tp.isNativeGoGC = true
-	}
-	tp.wordTy = fmt.Sprintf("i%d", tp.wordSize*8)
-	tp.ptrIntTy = fmt.Sprintf("i%d", tp.ptrSize*8)
-	return tp
 }
 
 type typeLayout struct {
@@ -510,103 +519,10 @@ func alignUp(v, a int64) int64 {
 }
 
 func (e *llEmitter) computeAllLayouts() []typeLayout {
-	n := len(e.unit.Types)
-	out := make([]typeLayout, n)
-	done := make([]bool, n)
-	var calc func(tid hir.TypeID, depth int) typeLayout
-	calc = func(tid hir.TypeID, depth int) typeLayout {
-		if tid == 0 || int(tid) >= n || depth > 64 {
-			return typeLayout{0, 1}
-		}
-		if done[tid] {
-			return out[tid]
-		}
-		td := &e.unit.Types[tid]
-		wa := e.tp.wordSize
-		if wa == 8 && e.tp.i64Align < 8 {
-			wa = e.tp.i64Align
-		}
-		var l typeLayout
-		switch td.Kind {
-		case hir.TypeVoid, hir.TypeInvalid:
-			l = typeLayout{0, 1}
-		case hir.TypeBool, hir.TypeInt8, hir.TypeUint8:
-			l = typeLayout{1, 1}
-		case hir.TypeInt16, hir.TypeUint16:
-			l = typeLayout{2, 2}
-		case hir.TypeInt32, hir.TypeUint32, hir.TypeFloat32:
-			l = typeLayout{4, 4}
-		case hir.TypeInt64, hir.TypeUint64, hir.TypeFloat64:
-			l = typeLayout{8, e.tp.i64Align}
-		case hir.TypeInt, hir.TypeUint, hir.TypeUintptr:
-			l = typeLayout{e.tp.wordSize, wa}
-		case hir.TypeComplex64:
-			l = typeLayout{8, 4}
-		case hir.TypeComplex128:
-			l = typeLayout{16, e.tp.i64Align}
-		case hir.TypeString:
-			al := e.tp.ptrSize
-			if wa > al {
-				al = wa
-			}
-			l = typeLayout{alignUp(alignUp(e.tp.ptrSize, wa)+e.tp.wordSize, al), al}
-		case hir.TypeSlice:
-			al := e.tp.ptrSize
-			if wa > al {
-				al = wa
-			}
-			off1 := alignUp(e.tp.ptrSize, wa)
-			off2 := alignUp(off1+e.tp.wordSize, wa)
-			l = typeLayout{alignUp(off2+e.tp.wordSize, al), al}
-		case hir.TypeInterface:
-			l = typeLayout{2 * e.tp.ptrSize, e.tp.ptrSize}
-		case hir.TypeSignature, hir.TypeUnsafePtr, hir.TypePointer, hir.TypeMap, hir.TypeChan:
-			l = typeLayout{e.tp.ptrSize, e.tp.ptrSize}
-		case hir.TypeArray:
-			if td.Size == 0 && td.Len > 65536 {
-				l = typeLayout{0, 1}
-			} else if td.Len <= 0 {
-				el := calc(td.Elem, depth+1)
-				l = typeLayout{0, el.align}
-			} else {
-				el := calc(td.Elem, depth+1)
-				l = typeLayout{td.Len * el.size, el.align}
-			}
-		case hir.TypeVector:
-			el := calc(td.Elem, depth+1)
-			lanes := td.Len
-			if lanes <= 0 {
-				lanes = 1
-			}
-			sz := lanes * el.size
-			al := sz
-			if al <= 0 {
-				al = 1
-			}
-			l = typeLayout{sz, al}
-		case hir.TypeStruct, hir.TypeTuple:
-			var off int64
-			al := int64(1)
-			for _, f := range td.Fields {
-				fl := calc(f.Type, depth+1)
-				if fl.align > al {
-					al = fl.align
-				}
-				off = alignUp(off, fl.align) + fl.size
-			}
-			l = typeLayout{alignUp(off, al), al}
-		default:
-			l = typeLayout{e.tp.wordSize, wa}
-		}
-		if l.align <= 0 {
-			l.align = 1
-		}
-		out[tid] = l
-		done[tid] = true
-		return l
-	}
-	for i := 1; i < n; i++ {
-		calc(hir.TypeID(i), 0)
+	phys := backend.ComputePhysLayouts(e.unit.Types, e.unit.TypeGC, e.tp.info)
+	out := make([]typeLayout, len(phys))
+	for i, p := range phys {
+		out[i] = typeLayout{size: p.Size, align: p.Align}
 	}
 	return out
 }
@@ -1117,7 +1033,11 @@ func (e *llEmitter) emitGlobalDecl(g *backend.GlobalDecl) string {
 		if g.ReadOnly {
 			kw = "constant"
 		}
-		return fmt.Sprintf("@%s = external %s %s", symQ, kw, gty)
+		lk := "external"
+		if g.ExternWeak {
+			lk = "extern_weak"
+		}
+		return fmt.Sprintf("@%s = %s %s %s", symQ, lk, kw, gty)
 	}
 
 	var tyStr, initStr string
@@ -1457,6 +1377,54 @@ func EmitPortableLL(unit *backend.Unit) string {
 			d = e.declByGoName[fn.Name]
 		}
 		e.emitFunction(&funcBuf, fn, d)
+	}
+
+	// Emit DWARF-EH landingpad trampolines for stackless coroutine dispatch
+	// (matching backend/llvm/cshim_rtti.cpp:emit_module_epilogue).
+	if unit.EntryMain != "" && e.tp.useDwarfEH {
+		rtPruned := (unit.RuntimeInitFlags & backend.RuntimeInitPruned) != 0
+		usesConc := !rtPruned || (unit.RuntimeInitFlags&backend.RuntimeUsesConcurrency) != 0 || unit.EntryMainIsCoro
+		if usesConc {
+			e.getOrDeclareRuntime("__llgo2_eh_personality")
+			e.getOrDeclareRuntime("__llgo2_eh_coro_handle_exit")
+			secAttr := ""
+			if e.tp.isDarwin {
+				secAttr = ` section "__TEXT,__llgo2_tramp,regular,pure_instructions"`
+			} else if e.tp.info.IsELF() {
+				secAttr = ` section "llgo2_tramp"`
+			}
+			emitCoroTramp := func(sym string, nPayload int) {
+				if emittedFn[sym] {
+					return
+				}
+				emittedFn[sym] = true
+				params := "ptr %fn, ptr %a0"
+				args := "ptr %a0"
+				sig := "i32 (ptr)"
+				if nPayload == 2 {
+					params = "ptr %fn, ptr %a0, ptr %a1"
+					args = "ptr %a0, ptr %a1"
+					sig = "i32 (ptr, ptr)"
+				}
+				fmt.Fprintf(&funcBuf,
+					"define i32 @%s(%s) uwtable(async)%s personality ptr @__llgo2_eh_personality {\n"+
+						"entry:\n"+
+						"  %%res = invoke %s %%fn(%s)\n"+
+						"          to label %%ok unwind label %%lpad\n"+
+						"ok:\n"+
+						"  ret i32 %%res\n"+
+						"lpad:\n"+
+						"  %%lp = landingpad { ptr, i32 }\n"+
+						"          catch ptr null\n"+
+						"  %%ex = extractvalue { ptr, i32 } %%lp, 0\n"+
+						"  call void @__llgo2_eh_coro_handle_exit(ptr %%ex)\n"+
+						"  ret i32 0\n"+
+						"}\n\n",
+					sym, params, secAttr, sig, args)
+			}
+			emitCoroTramp("__llgo2_coro_call_resume", 1)
+			emitCoroTramp("__llgo2_coro_call_resume2", 2)
+		}
 	}
 
 	// Legacy EntryMain synthesis when unit was passed without LowerRTTI.

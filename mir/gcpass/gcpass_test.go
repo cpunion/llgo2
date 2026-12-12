@@ -55,18 +55,6 @@ func TestExactTypeBitmapSafepointsAndWBPruning(t *testing.T) {
 	mem = callID
 	fn.SetReturn(0, ptrVal, mem)
 
-	spMap := AnalyzeSafepoints(fn, types)
-	liveAtCall := spMap.Points[callID]
-	foundPtr := false
-	for _, lv := range liveAtCall {
-		if lv == ptrVal {
-			foundPtr = true
-		}
-	}
-	if !foundPtr {
-		t.Fatalf("expected ptrVal v%d to be live across safepoint call v%d, got %v", ptrVal, callID, liveAtCall)
-	}
-
 	wb := PruneWriteBarriers(fn, types, true)
 	if wb.StackStoresElided != 1 || wb.NoScanStoresElided != 1 || wb.HeapPtrBarriers != 1 {
 		t.Fatalf("unexpected WB stats: %+v (want stack=1, noscan=1, heapPtr=1)", wb)

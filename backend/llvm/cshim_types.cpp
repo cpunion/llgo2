@@ -4,20 +4,6 @@
 
 namespace llgo2 {
 
-void emit_trap_if(FuncEmitCtx& fctx, llvm::Value* cond, const char* trapSym,
-                  llvm::ArrayRef<llvm::Value*> args, const char* bbPrefix) {
-    auto& ctx = fctx.sess->ctx;
-    auto* trapBB = llvm::BasicBlock::Create(ctx, std::string(bbPrefix) + ".oob", fctx.llfn);
-    auto* okBB = llvm::BasicBlock::Create(ctx, std::string(bbPrefix) + ".ok", fctx.llfn);
-    llvm::MDBuilder mdb(ctx);
-    fctx.builder.CreateCondBr(cond, trapBB, okBB, mdb.createBranchWeights(1, 2000));
-    fctx.builder.SetInsertPoint(trapBB);
-    fctx.builder.CreateCall(fctx.ul.getOrDeclareRuntime(trapSym), args);
-    fctx.builder.CreateUnreachable();
-    fctx.builder.SetInsertPoint(okBB);
-    fctx.exitBBs[fctx.bi] = okBB;
-}
-
 llvm::StructType* UnitLowering::complex64StructTy() {
     if (!go_complex64_ty) {
         auto* f32 = llvm::Type::getFloatTy(ctx);

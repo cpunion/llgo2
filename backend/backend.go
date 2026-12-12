@@ -49,6 +49,7 @@ type FuncDecl struct {
 	NoEscapeParamMask   uint64 // Bitmask of pointer params proven not to escape provenance (bit 63 = .env self)
 	Synthetic           bool   // Compiler-synthesized runtime/metadata func (skip Go GC shadow stack/debug/inline hints)
 	LinkOnceODR         bool   // Explicit LinkOnceODR linkage (deduplicated across TUs/shards)
+	Weak                bool   // Explicit WeakAny linkage (overridable by strong definition at link time)
 	Internal            bool   // Explicit Internal linkage (TU-local helper/ctor)
 	Hidden              bool   // Explicit hidden visibility (Mach-O/ELF)
 	NoUnwind            bool   // Proven non-unwinding (C/leaf runtime helper)
@@ -104,6 +105,7 @@ type GlobalDecl struct {
 	Sym          string
 	Type         hir.TypeID    // HIR type (0 => raw byte blob sized by len(InitBytes))
 	IsExternal   bool
+	ExternWeak   bool          // When IsExternal is true, emit extern_weak linkage (nil if undefined at link time)
 	CoalesceLink bool          // Go-owned 2-arg //go:linkname variable (zero-init coalesces across packages)
 	Linkage      GlobalLinkage // External (default), Internal, Private, LinkOnceODR
 	ReadOnly     bool          // Constant .rodata global

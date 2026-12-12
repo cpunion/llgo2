@@ -16,27 +16,27 @@ import (
 
 // Magic and Version identify the Low-MIR wire format consumed by cshim_emit.cpp.
 const (
-	Magic   = "LL2MIR\x00\x0d"
-	Version = uint32(13)
+	Magic   = "LL2MIR\x00\x0e"
+	Version = uint32(14)
 )
 
 // Target capability bits precomputed once in Go from target.Spec and consumed
 // directly in C++ (synchronized with llgo2::TargetCaps in cshim_internal.h).
 const (
-	CapWasm           uint32 = 1 << 0
-	CapEmbedded       uint32 = 1 << 1
-	CapWindows        uint32 = 1 << 2
-	CapDarwin         uint32 = 1 << 3
-	CapLinux          uint32 = 1 << 4
-	CapMachO          uint32 = 1 << 5
-	CapELF            uint32 = 1 << 6
-	CapAArch64        uint32 = 1 << 7
-	CapX86_64         uint32 = 1 << 8
-	CapX86_32         uint32 = 1 << 9
-	CapDwarfEH        uint32 = 1 << 10
-	CapSysVAmd64      uint32 = 1 << 11
-	CapPreserveMostCC uint32 = 1 << 12
-	CapNativeGoGC     uint32 = 1 << 13
+	CapWasm           = target.CapWasm
+	CapEmbedded       = target.CapEmbedded
+	CapWindows        = target.CapWindows
+	CapDarwin         = target.CapDarwin
+	CapLinux          = target.CapLinux
+	CapMachO          = target.CapMachO
+	CapELF            = target.CapELF
+	CapAArch64        = target.CapAArch64
+	CapX86_64         = target.CapX86_64
+	CapX86_32         = target.CapX86_32
+	CapDwarfEH        = target.CapDwarfEH
+	CapSysVAmd64      = target.CapSysVAmd64
+	CapPreserveMostCC = target.CapPreserveMostCC
+	CapNativeGoGC     = target.CapNativeGoGC
 )
 
 // Defined-function classification bits precomputed once in Go and carried on
@@ -60,59 +60,7 @@ const (
 )
 
 func computeTargetCaps(spec *target.Spec) uint32 {
-	if spec == nil {
-		return 0
-	}
-	triple := spec.Triple
-	var caps uint32
-	if strings.Contains(triple, "wasm") {
-		caps |= CapWasm
-	}
-	if strings.Contains(triple, "none") ||
-		strings.Contains(triple, "eabi") ||
-		strings.Contains(triple, "xtensa") ||
-		strings.Contains(triple, "riscv32") ||
-		strings.Contains(triple, "thumb") {
-		caps |= CapEmbedded
-	}
-	if strings.Contains(triple, "windows") {
-		caps |= CapWindows
-	}
-	if strings.Contains(triple, "apple") ||
-		strings.Contains(triple, "darwin") ||
-		strings.Contains(triple, "macos") {
-		caps |= CapDarwin | CapMachO
-	}
-	if strings.Contains(triple, "linux") {
-		caps |= CapLinux
-	}
-	if (caps & (CapWasm | CapWindows | CapMachO)) == 0 {
-		caps |= CapELF
-	}
-	if strings.Contains(triple, "aarch64") || strings.Contains(triple, "arm64") {
-		caps |= CapAArch64
-	}
-	if strings.Contains(triple, "x86_64") || strings.Contains(triple, "amd64") {
-		caps |= CapX86_64
-	}
-	if strings.HasPrefix(triple, "i386") || strings.HasPrefix(triple, "i486") ||
-		strings.HasPrefix(triple, "i586") || strings.HasPrefix(triple, "i686") ||
-		strings.HasPrefix(triple, "x86-") {
-		caps |= CapX86_32
-	}
-	if (caps&CapWasm) == 0 && (caps&(CapDarwin|CapLinux)) != 0 && (caps&(CapAArch64|CapX86_64)) != 0 {
-		caps |= CapDwarfEH
-	}
-	if (caps&CapX86_64) != 0 && (caps&CapWindows) == 0 {
-		caps |= CapSysVAmd64
-	}
-	if (caps & (CapWasm | CapEmbedded)) == 0 {
-		caps |= CapNativeGoGC
-		if (caps & (CapAArch64 | CapX86_64)) != 0 {
-			caps |= CapPreserveMostCC
-		}
-	}
-	return caps
+	return spec.TargetCaps()
 }
 
 func computeFuncFlags(wfName string, decl *backend.FuncDecl, declSyms map[string]bool) uint32 {
@@ -131,25 +79,7 @@ func computeFuncFlags(wfName string, decl *backend.FuncDecl, declSyms map[string
 		(decl != nil && decl.StartupSection) {
 		flags |= FuncFlagStartupSec
 	}
-	baseName := fnName
-	switch {
-	case strings.HasSuffix(baseName, "$rescoro"):
-		baseName = baseName[:len(baseName)-8]
-	case strings.HasSuffix(baseName, "$coro"):
-		baseName = baseName[:len(baseName)-5]
-	case strings.HasSuffix(baseName, "$resume"):
-		baseName = baseName[:len(baseName)-7]
-	case strings.HasSuffix(baseName, "$alloc"):
-		baseName = baseName[:len(baseName)-6]
-	case strings.HasSuffix(baseName, "$spawn"):
-		baseName = baseName[:len(baseName)-6]
-	}
-	if (decl != nil && decl.LinkOnceODR) ||
-		strings.HasSuffix(baseName, "$iface") || strings.HasSuffix(baseName, "$thunk") ||
-		strings.HasSuffix(baseName, "$tfn") ||
-		strings.HasSuffix(baseName, "$cl") || strings.HasSuffix(baseName, "$gspawn") ||
-		strings.HasSuffix(baseName, "$gentry") || strings.Contains(baseName, "$bound") ||
-		strings.Contains(baseName, "[") {
+	if (decl != nil && decl.LinkOnceODR) || backend.IsLinkOnceSym(fnName) {
 		flags |= FuncFlagLinkOnceODR
 	}
 	isCoroEntry := !isCoro && !isCoroResume && declSyms[wfName+"$resume"]
@@ -264,8 +194,10 @@ func Encode(unit *backend.Unit) []byte {
 		var gFlags byte
 		if g.IsExternal {
 			gFlags |= 1 << 0
-		}
-		if g.CoalesceLink {
+			if g.ExternWeak {
+				gFlags |= 1 << 1
+			}
+		} else if g.CoalesceLink {
 			gFlags |= 1 << 1
 		}
 		gFlags |= (byte(g.Linkage) & 0x3) << 2
@@ -390,6 +322,9 @@ func Encode(unit *backend.Unit) []byte {
 		if d.FramePointerAll {
 			flags3 |= 1 << 2
 		}
+		if d.Weak {
+			flags3 |= 1 << 3
+		}
 		var nByVal uint32
 		for _, bv := range d.CByValTypes {
 			if bv != 0 {
@@ -442,28 +377,6 @@ func Encode(unit *backend.Unit) []byte {
 			writeU32(&w, uint32(rt))
 		}
 		writeU64(&w, d.NoEscapeParamMask)
-	}
-
-	// 3b. Pre-lowered RTTI symbol table (used only by SIMDToArch).
-	if unit.RTTILowered {
-		w.WriteByte(1)
-		// Sparse RTypeRefs: count of non-empty entries, then (tid u32, sym str, addend i64).
-		var nRT uint32
-		for _, ref := range unit.RTypeRefs {
-			if ref.Sym != "" {
-				nRT++
-			}
-		}
-		writeU32(&w, nRT)
-		for tid, ref := range unit.RTypeRefs {
-			if ref.Sym != "" {
-				writeU32(&w, uint32(tid))
-				writeStr(&w, ref.Sym)
-				writeI64(&w, ref.Addend)
-			}
-		}
-	} else {
-		w.WriteByte(0)
 	}
 
 	// 4. Defined MIR functions.

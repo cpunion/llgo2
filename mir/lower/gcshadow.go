@@ -2,7 +2,6 @@ package lower
 
 import (
 	"math/bits"
-	"strings"
 
 	"github.com/xgo-dev/llgo2/backend"
 	"github.com/xgo-dev/llgo2/hir"
@@ -76,25 +75,7 @@ func lowerGCShadowInPlace(l *opsLowerer) {
 }
 
 func isGCShadowNonSafepointSym(sym string) bool {
-	if strings.HasPrefix(sym, "internal/runtime/atomic.") || strings.HasPrefix(sym, "__llgo2_println_") {
-		return true
-	}
-	switch sym {
-	case "__llgo2_gc_wb_ptr", "__llgo2_gc_wb_ptr_tls", "__llgo2_gc_wb_range",
-		"__llgo2_gc_push", "__llgo2_gc_push1", "__llgo2_gc_push2", "__llgo2_gc_push3",
-		"__llgo2_gc_push4", "__llgo2_gc_push_r1", "__llgo2_gc_push_kr",
-		"__llgo2_gc_push_nz", "__llgo2_gc_push_nz_r1", "__llgo2_gc_pop",
-		"__llgo2_gc_top", "__llgo2_gc_set_top",
-		"__llgo2_memclr", "__llgo2_memmove", "__llgo2_memequal", "__llgo2_slice_clear",
-		"__llgo2_copy", "__llgo2_str_eq", "__llgo2_str_cmp", "__llgo2_utf8_next",
-		"__llgo2_rtype_eq", "__llgo2_chan_len", "__llgo2_chan_cap",
-		"__llgo2_tls_ptr", "__llgo2_eh_enter_lpad", "__llgo2_eh_end_catch",
-		"__llgo2_eh_defer_pop", "__llgo2_eh_coro_defer_pop",
-		"__llgo2_panic_finish", "__llgo2_panic_throw", "__llgo2_goexit",
-		"__llgo2_recover", "__llgo2_recover_deferred", "__llgo2_recover_inline":
-		return true
-	}
-	return false
+	return backend.IsNonSafepointRuntimeSym(sym)
 }
 
 func isGCShadowSafepointOp(v *mir.Value) bool {

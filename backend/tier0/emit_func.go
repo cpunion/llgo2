@@ -42,6 +42,7 @@ type funcEmitter struct {
 	ehBodyBlk      uint32
 	ehUnwindBlk    uint32
 	ehCatchRef     string
+	panicFrameRef  string
 	prologueBlocks map[int]bool
 }
 
@@ -139,6 +140,8 @@ func (e *llEmitter) emitFunction(out *strings.Builder, fn *mir.Func, decl *backe
 			fe.valTy[i] = "ptr"
 			if v.AuxSym == ".eh.catch" {
 				fe.ehCatchRef = fe.valRef[i]
+			} else if v.AuxSym == ".panic.frame" {
+				fe.panicFrameRef = fe.valRef[i]
 			}
 		case mir.OpGlobalAddr:
 			fe.valTy[i] = "ptr"
@@ -159,6 +162,12 @@ func (e *llEmitter) emitFunction(out *strings.Builder, fn *mir.Func, decl *backe
 		case mir.OpFieldAddr, mir.OpPtrIndex, mir.OpHeapAlloc:
 			fe.valRef[i] = fmt.Sprintf("%%v%d", i)
 			fe.valTy[i] = "ptr"
+		case mir.OpPackTuple:
+			if v.ArgLen == 0 {
+				fe.valRef[i] = llvmZeroLit(lty)
+			} else {
+				fe.valRef[i] = fmt.Sprintf("%%v%d", i)
+			}
 		default:
 			fe.valRef[i] = fmt.Sprintf("%%v%d", i)
 		}
@@ -184,6 +193,8 @@ func (e *llEmitter) emitFunction(out *strings.Builder, fn *mir.Func, decl *backe
 			hdr.WriteString("available_externally ")
 		case decl.Internal:
 			hdr.WriteString("internal ")
+		case decl.Weak:
+			hdr.WriteString("weak ")
 		case decl.LinkOnceODR || isLinkOnceSym(fn.Name):
 			hdr.WriteString("linkonce_odr ")
 		}
@@ -440,41 +451,6 @@ func (fe *funcEmitter) emitBlock(bi int) {
 			fmt.Fprintf(&buf, "  %s = insertvalue %s undef, %s %s, 0\n", t1, cty, ety, formatFloatHex(ety, re))
 			fmt.Fprintf(&buf, "  %s = insertvalue %s %s, %s %s, 1\n", dst, cty, t1, ety, formatFloatHex(ety, im))
 
-		case mir.OpComplexMake:
-			cty := "%llgo2.complex128"
-			ety := "double"
-			if lty == "%llgo2.complex64" {
-				cty = "%llgo2.complex64"
-				ety = "float"
-			}
-			re := fe.coerce(fe.valRef[args[0]], fe.valTy[args[0]], ety, false, false)
-			im := fe.coerce(fe.valRef[args[1]], fe.valTy[args[1]], ety, false, false)
-			t1 := fe.nextTmp()
-			fmt.Fprintf(&buf, "  %s = insertvalue %s undef, %s %s, 0\n", t1, cty, ety, re)
-			fmt.Fprintf(&buf, "  %s = insertvalue %s %s, %s %s, 1\n", dst, cty, t1, ety, im)
-
-		case mir.OpComplexReal:
-			c := fe.valRef[args[0]]
-			cty := fe.valTy[args[0]]
-			ety := "double"
-			if cty == "%llgo2.complex64" {
-				ety = "float"
-			}
-			t1 := fe.nextTmp()
-			fmt.Fprintf(&buf, "  %s = extractvalue %s %s, 0\n", t1, cty, c)
-			fe.valRef[vid] = fe.coerce(t1, ety, lty, false, false)
-
-		case mir.OpComplexImag:
-			c := fe.valRef[args[0]]
-			cty := fe.valTy[args[0]]
-			ety := "double"
-			if cty == "%llgo2.complex64" {
-				ety = "float"
-			}
-			t1 := fe.nextTmp()
-			fmt.Fprintf(&buf, "  %s = extractvalue %s %s, 1\n", t1, cty, c)
-			fe.valRef[vid] = fe.coerce(t1, ety, lty, false, false)
-
 		case mir.OpAlloc:
 			aty := lty
 			if aty == "void" {
@@ -694,21 +670,7 @@ func (fe *funcEmitter) emitBlock(bi int) {
 		case mir.OpNeg:
 			if len(args) >= 1 {
 				x := fe.valRef[args[0]]
-				xty := fe.valTy[args[0]]
-				if xty == "%llgo2.complex64" || xty == "%llgo2.complex128" {
-					ety := "double"
-					if xty == "%llgo2.complex64" {
-						ety = "float"
-					}
-					r0, i0 := fe.nextTmp(), fe.nextTmp()
-					nr, ni, t1 := fe.nextTmp(), fe.nextTmp(), fe.nextTmp()
-					fmt.Fprintf(&buf, "  %s = extractvalue %s %s, 0\n", r0, xty, x)
-					fmt.Fprintf(&buf, "  %s = extractvalue %s %s, 1\n", i0, xty, x)
-					fmt.Fprintf(&buf, "  %s = fneg %s %s\n", nr, ety, r0)
-					fmt.Fprintf(&buf, "  %s = fneg %s %s\n", ni, ety, i0)
-					fmt.Fprintf(&buf, "  %s = insertvalue %s undef, %s %s, 0\n", t1, xty, ety, nr)
-					fmt.Fprintf(&buf, "  %s = insertvalue %s %s, %s %s, 1\n", dst, xty, t1, ety, ni)
-				} else if lty == "float" || lty == "double" {
+				if lty == "float" || lty == "double" {
 					fmt.Fprintf(&buf, "  %s = fneg %s %s\n", dst, lty, x)
 				} else {
 					fmt.Fprintf(&buf, "  %s = sub %s 0, %s\n", dst, lty, x)
@@ -903,75 +865,11 @@ func (fe *funcEmitter) emitBinOp(vid mir.ValueID, v *mir.Value, args []mir.Value
 	if lty == "" || lty == "void" {
 		lty = fe.e.tp.wordTy
 	}
-	if lty == "%llgo2.complex64" || lty == "%llgo2.complex128" {
-		is64 := lty == "%llgo2.complex64"
-		ety := "double"
-		if is64 {
-			ety = "float"
-		}
-		a, b := fe.valRef[args[0]], fe.valRef[args[1]]
-		ar, ai, br, bi := fe.nextTmp(), fe.nextTmp(), fe.nextTmp(), fe.nextTmp()
-		fmt.Fprintf(fe.bodyBuf, "  %s = extractvalue %s %s, 0\n", ar, lty, a)
-		fmt.Fprintf(fe.bodyBuf, "  %s = extractvalue %s %s, 1\n", ai, lty, a)
-		fmt.Fprintf(fe.bodyBuf, "  %s = extractvalue %s %s, 0\n", br, lty, b)
-		fmt.Fprintf(fe.bodyBuf, "  %s = extractvalue %s %s, 1\n", bi, lty, b)
-		rr, ri := fe.nextTmp(), fe.nextTmp()
-		switch v.Op {
-		case mir.OpAdd:
-			fmt.Fprintf(fe.bodyBuf, "  %s = fadd %s %s, %s\n", rr, ety, ar, br)
-			fmt.Fprintf(fe.bodyBuf, "  %s = fadd %s %s, %s\n", ri, ety, ai, bi)
-		case mir.OpSub:
-			fmt.Fprintf(fe.bodyBuf, "  %s = fsub %s %s, %s\n", rr, ety, ar, br)
-			fmt.Fprintf(fe.bodyBuf, "  %s = fsub %s %s, %s\n", ri, ety, ai, bi)
-		case mir.OpMul:
-			t1, t2, t3, t4 := fe.nextTmp(), fe.nextTmp(), fe.nextTmp(), fe.nextTmp()
-			fmt.Fprintf(fe.bodyBuf, "  %s = fmul %s %s, %s\n", t1, ety, ar, br)
-			fmt.Fprintf(fe.bodyBuf, "  %s = fmul %s %s, %s\n", t2, ety, ai, bi)
-			fmt.Fprintf(fe.bodyBuf, "  %s = fsub %s %s, %s\n", rr, ety, t1, t2)
-			fmt.Fprintf(fe.bodyBuf, "  %s = fmul %s %s, %s\n", t3, ety, ar, bi)
-			fmt.Fprintf(fe.bodyBuf, "  %s = fmul %s %s, %s\n", t4, ety, ai, br)
-			fmt.Fprintf(fe.bodyBuf, "  %s = fadd %s %s, %s\n", ri, ety, t3, t4)
-		case mir.OpDiv:
-			ar64 := fe.coerce(ar, ety, "double", false, false)
-			ai64 := fe.coerce(ai, ety, "double", false, false)
-			br64 := fe.coerce(br, ety, "double", false, false)
-			bi64 := fe.coerce(bi, ety, "double", false, false)
-			outR := fe.entryAlloca("double", 8)
-			outI := fe.entryAlloca("double", 8)
-			fe.emitRawCall(fe.e.getOrDeclareRuntime("__llgo2_complex128_div"), []string{
-				"double " + ar64, "double " + ai64, "double " + br64, "double " + bi64,
-				"ptr " + outR, "ptr " + outI,
-			}, "")
-			lr, li := fe.nextTmp(), fe.nextTmp()
-			fmt.Fprintf(fe.bodyBuf, "  %s = load double, ptr %s\n", lr, outR)
-			fmt.Fprintf(fe.bodyBuf, "  %s = load double, ptr %s\n", li, outI)
-			rr = fe.coerce(lr, "double", ety, false, false)
-			ri = fe.coerce(li, "double", ety, false, false)
-		}
-		t0 := fe.nextTmp()
-		fmt.Fprintf(fe.bodyBuf, "  %s = insertvalue %s undef, %s %s, 0\n", t0, lty, ety, rr)
-		fmt.Fprintf(fe.bodyBuf, "  %s = insertvalue %s %s, %s %s, 1\n", dst, lty, t0, ety, ri)
-		return
-	}
-
 	lhs := fe.coerce(fe.valRef[args[0]], fe.valTy[args[0]], lty, fe.isUnsigned(fe.fn.Values[args[0]].Type), fe.isUnsigned(v.Type))
 	rhs := fe.coerce(fe.valRef[args[1]], fe.valTy[args[1]], lty, fe.isUnsigned(fe.fn.Values[args[1]].Type), fe.isUnsigned(v.Type))
 	isFP := lty == "float" || lty == "double"
 	isUns := fe.isUnsigned(v.Type)
 	opStr := mapLLVMBinOp(v.Op, isFP, isUns)
-
-	if !isFP && (v.Op == mir.OpDiv || v.Op == mir.OpRem) {
-		isZero := fe.nextTmp()
-		trapL := fe.nextLbl("div0.trap")
-		okL := fe.nextLbl("div0.ok")
-		fmt.Fprintf(fe.bodyBuf, "  %s = icmp eq %s %s, 0\n", isZero, lty, rhs)
-		fmt.Fprintf(fe.bodyBuf, "  br i1 %s, label %%%s, label %%%s\n", isZero, trapL, okL)
-		fmt.Fprintf(fe.bodyBuf, "%s:\n", trapL)
-		fe.emitCallOrInvoke(fe.e.getOrDeclareRuntime("__llgo2_panic_div0"), nil, "")
-		fe.bodyBuf.WriteString("  unreachable\n")
-		fmt.Fprintf(fe.bodyBuf, "%s:\n", okL)
-		fe.curLbl = okL
-	}
 	fmt.Fprintf(fe.bodyBuf, "  %s = %s %s %s, %s\n", dst, opStr, lty, lhs, rhs)
 }
 
@@ -1072,6 +970,10 @@ func (fe *funcEmitter) emitIntrinsic(vid mir.ValueID, v *mir.Value, args []mir.V
 			fmt.Fprintf(fe.bodyBuf, "  %s = call ptr @llvm.frameaddress.p0(i32 0)\n", dst)
 		case "llgo2.tls_ptr":
 			fe.emitRawCall(fe.e.getOrDeclareRuntime("__llgo2_tls_ptr"), nil, dst)
+		default:
+			if strings.HasPrefix(v.AuxSym, "llvm.") {
+				fe.emitPortableLLVMIntrinsic(vid, v.AuxSym, args[:nArgs], lty, dst)
+			}
 		}
 		return
 	}
@@ -1119,6 +1021,105 @@ func (fe *funcEmitter) emitIntrinsic(vid mir.ValueID, v *mir.Value, args []mir.V
 	}
 }
 
+func llvmIntrTypeSuffix(ty string) string {
+	switch ty {
+	case "float":
+		return "f32"
+	case "double":
+		return "f64"
+	case "ptr":
+		return "p0"
+	default:
+		return ty
+	}
+}
+
+func (fe *funcEmitter) emitPortableLLVMIntrinsic(vid mir.ValueID, sym string, args []mir.ValueID, lty, dst string) {
+	isMem := func(pfx string) bool {
+		return sym == pfx || (len(sym) > len(pfx) && strings.HasPrefix(sym, pfx) && sym[len(pfx)] == '.')
+	}
+	if len(args) >= 3 && (isMem("llvm.memset") || isMem("llvm.memmove") || isMem("llvm.memcpy")) {
+		d := fe.coerce(fe.valRef[args[0]], fe.valTy[args[0]], "ptr", true, true)
+		n := fe.coerce(fe.valRef[args[2]], fe.valTy[args[2]], "i64", false, false)
+		vol := "false"
+		if len(args) >= 4 && fe.fn.Values[args[3]].Op == mir.OpConstBool && fe.fn.Values[args[3]].AuxInt != 0 {
+			vol = "true"
+		}
+		switch {
+		case isMem("llvm.memset"):
+			fe.e.ensureIntrinsicDecl("llvm.memset.p0.i64", "declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)")
+			val := fe.coerce(fe.valRef[args[1]], fe.valTy[args[1]], "i8", true, true)
+			fmt.Fprintf(fe.bodyBuf, "  call void @llvm.memset.p0.i64(ptr %s, i8 %s, i64 %s, i1 %s)\n", d, val, n, vol)
+		case isMem("llvm.memmove"):
+			fe.e.ensureIntrinsicDecl("llvm.memmove.p0.p0.i64", "declare void @llvm.memmove.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)")
+			s := fe.coerce(fe.valRef[args[1]], fe.valTy[args[1]], "ptr", true, true)
+			fmt.Fprintf(fe.bodyBuf, "  call void @llvm.memmove.p0.p0.i64(ptr %s, ptr %s, i64 %s, i1 %s)\n", d, s, n, vol)
+		default:
+			fe.e.ensureIntrinsicDecl("llvm.memcpy.p0.p0.i64", "declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)")
+			s := fe.coerce(fe.valRef[args[1]], fe.valTy[args[1]], "ptr", true, true)
+			fmt.Fprintf(fe.bodyBuf, "  call void @llvm.memcpy.p0.p0.i64(ptr %s, ptr %s, i64 %s, i1 %s)\n", d, s, n, vol)
+		}
+		return
+	}
+
+	intrName := sym
+	var paramTys []string
+	var callArgs []string
+	switch sym {
+	case "llvm.sqrt", "llvm.fabs", "llvm.floor", "llvm.ceil", "llvm.trunc",
+		"llvm.rint", "llvm.ctpop", "llvm.bswap", "llvm.bitreverse":
+		intrName = sym + "." + llvmIntrTypeSuffix(lty)
+		if len(args) >= 1 {
+			av := fe.coerce(fe.valRef[args[0]], fe.valTy[args[0]], lty, fe.isUnsigned(fe.fn.Values[args[0]].Type), false)
+			paramTys = []string{lty}
+			callArgs = []string{lty + " " + av}
+		}
+	case "llvm.minimum", "llvm.maximum", "llvm.minnum", "llvm.maxnum", "llvm.copysign":
+		intrName = sym + "." + llvmIntrTypeSuffix(lty)
+		if len(args) >= 2 {
+			a0 := fe.coerce(fe.valRef[args[0]], fe.valTy[args[0]], lty, false, false)
+			a1 := fe.coerce(fe.valRef[args[1]], fe.valTy[args[1]], lty, false, false)
+			paramTys = []string{lty, lty}
+			callArgs = []string{lty + " " + a0, lty + " " + a1}
+		}
+	case "llvm.fma":
+		intrName = sym + "." + llvmIntrTypeSuffix(lty)
+		if len(args) >= 3 {
+			a0 := fe.coerce(fe.valRef[args[0]], fe.valTy[args[0]], lty, false, false)
+			a1 := fe.coerce(fe.valRef[args[1]], fe.valTy[args[1]], lty, false, false)
+			a2 := fe.coerce(fe.valRef[args[2]], fe.valTy[args[2]], lty, false, false)
+			paramTys = []string{lty, lty, lty}
+			callArgs = []string{lty + " " + a0, lty + " " + a1, lty + " " + a2}
+		}
+	case "llvm.ctlz", "llvm.cttz":
+		intrName = sym + "." + llvmIntrTypeSuffix(lty)
+		if len(args) >= 1 {
+			a0 := fe.coerce(fe.valRef[args[0]], fe.valTy[args[0]], lty, true, true)
+			paramTys = []string{lty, "i1"}
+			callArgs = []string{lty + " " + a0, "i1 false"}
+		}
+	default:
+		for _, aid := range args {
+			aty := fe.valTy[aid]
+			if aty == "" || aty == "void" {
+				aty = fe.e.tp.wordTy
+			}
+			paramTys = append(paramTys, aty)
+			callArgs = append(callArgs, aty+" "+fe.valRef[aid])
+		}
+	}
+	retTy := lty
+	if retTy == "" {
+		retTy = "void"
+	}
+	fe.e.ensureIntrinsicDecl(intrName, fmt.Sprintf("declare %s @%s(%s)", retTy, intrName, strings.Join(paramTys, ", ")))
+	if retTy != "void" {
+		fmt.Fprintf(fe.bodyBuf, "  %s = call %s @%s(%s)\n", dst, retTy, intrName, strings.Join(callArgs, ", "))
+	} else {
+		fmt.Fprintf(fe.bodyBuf, "  call void @%s(%s)\n", intrName, strings.Join(callArgs, ", "))
+	}
+}
+
 func (fe *funcEmitter) emitDirectCall(vid mir.ValueID, v *mir.Value, args []mir.ValueID, lty, dst string) {
 	nCallArgs := len(args)
 	if nCallArgs > 0 {
@@ -1130,7 +1131,22 @@ func (fe *funcEmitter) emitDirectCall(vid mir.ValueID, v *mir.Value, args []mir.
 		return
 	}
 
-	// Fast-path inline coroutine TLS/header helpers matching cshim_emit_call.cpp.
+	// Fast-path inline compiler hooks matching cshim_emit_call.cpp.
+	if sym == "runtime.llgo2WBEnabled" {
+		if !fe.e.tp.isNativeGoGC {
+			fe.valRef[vid] = "false"
+			return
+		}
+		fe.e.ensureExternGlobal("__llgo2_wb_enabled", "i32")
+		fl := fe.nextTmp()
+		fmt.Fprintf(fe.bodyBuf, "  %s = load atomic i32, ptr @__llgo2_wb_enabled monotonic, align 4\n", fl)
+		fmt.Fprintf(fe.bodyBuf, "  %s = icmp ne i32 %s, 0\n", dst, fl)
+		return
+	}
+	if sym == "__llgo2_tsan_acquire" || sym == "__llgo2_tsan_release" ||
+		sym == "runtime.cgoCheckPointer" || sym == "runtime.cgoCheckResult" {
+		return
+	}
 	if v.Op == mir.OpForeignCall {
 		switch sym {
 		case "__llgo2_coro_get_susp":
@@ -1148,6 +1164,44 @@ func (fe *funcEmitter) emitDirectCall(vid mir.ValueID, v *mir.Value, args []mir.
 				fmt.Fprintf(fe.bodyBuf, "  %s = getelementptr inbounds i8, ptr %s, i64 8\n", slot, tls)
 				p := fe.coerce(fe.valRef[args[0]], fe.valTy[args[0]], "ptr", true, true)
 				fmt.Fprintf(fe.bodyBuf, "  store ptr %s, ptr %s\n", p, slot)
+			}
+			return
+		case "__llgo2_dstack_push":
+			if nCallArgs >= 2 {
+				tls := fe.nextTmp()
+				fe.emitRawCall(fe.e.getOrDeclareRuntime("__llgo2_tls_ptr"), nil, tls)
+				pay := fe.coerce(fe.valRef[args[0]], fe.valTy[args[0]], "i64", true, true)
+				bm := fe.coerce(fe.valRef[args[1]], fe.valTy[args[1]], "i64", true, true)
+				fe.emitRawCall(fe.e.getOrDeclareRuntime("__llgo2_dstack_push_slow"), []string{"ptr " + tls, "i64 " + pay, "i64 " + bm}, dst)
+			}
+			return
+		case "__llgo2_dstack_pop":
+			if nCallArgs >= 1 {
+				tls := fe.nextTmp()
+				fe.emitRawCall(fe.e.getOrDeclareRuntime("__llgo2_tls_ptr"), nil, tls)
+				frameP := fe.coerce(fe.valRef[args[0]], fe.valTy[args[0]], "ptr", true, true)
+				fe.emitRawCall(fe.e.getOrDeclareRuntime("__llgo2_dstack_pop_slow"), []string{"ptr " + tls, "ptr " + frameP}, "")
+			}
+			return
+		case "__llgo2_dstack_get_top":
+			tls := fe.nextTmp()
+			fe.emitRawCall(fe.e.getOrDeclareRuntime("__llgo2_tls_ptr"), nil, tls)
+			slot := fe.nextTmp()
+			fmt.Fprintf(fe.bodyBuf, "  %s = getelementptr inbounds i8, ptr %s, i64 72\n", slot, tls)
+			fmt.Fprintf(fe.bodyBuf, "  %s = load ptr, ptr %s\n", dst, slot)
+			return
+		case "__llgo2_dstack_eh_anchor":
+			if nCallArgs >= 1 {
+				anchor := fe.coerce(fe.valRef[args[0]], fe.valTy[args[0]], "ptr", true, true)
+				if fe.ehCatchRef != "" {
+					slot := fe.nextTmp()
+					fmt.Fprintf(fe.bodyBuf, "  %s = getelementptr inbounds i8, ptr %s, i64 40\n", slot, fe.ehCatchRef)
+					fmt.Fprintf(fe.bodyBuf, "  store ptr %s, ptr %s\n", anchor, slot)
+				} else if fe.panicFrameRef != "" {
+					slot := fe.nextTmp()
+					fmt.Fprintf(fe.bodyBuf, "  %s = getelementptr inbounds i8, ptr %s, i64 16\n", slot, fe.panicFrameRef)
+					fmt.Fprintf(fe.bodyBuf, "  store ptr %s, ptr %s\n", anchor, slot)
+				}
 			}
 			return
 		}
@@ -1169,88 +1223,9 @@ func (fe *funcEmitter) emitDirectCall(vid mir.ValueID, v *mir.Value, args []mir.
 		}
 	}
 
-	// Special runtime unpackers mirroring cshim_emit_call.cpp:1400-1451.
 	var callArgs []string
-	switch sym {
-	case "__llgo2_println_str":
-		if nCallArgs == 1 {
-			p, l := fe.nextTmp(), fe.nextTmp()
-			fmt.Fprintf(fe.bodyBuf, "  %s = extractvalue %%llgo2.string %s, 0\n", p, fe.valRef[args[0]])
-			fmt.Fprintf(fe.bodyBuf, "  %s = extractvalue %%llgo2.string %s, 1\n", l, fe.valRef[args[0]])
-			l64 := fe.coerce(l, fe.e.tp.wordTy, "i64", false, false)
-			callArgs = []string{"ptr " + p, "i64 " + l64}
-		}
-	case "__llgo2_println_complex":
-		if nCallArgs == 1 {
-			cty := fe.valTy[args[0]]
-			ety := "double"
-			if cty == "%llgo2.complex64" {
-				ety = "float"
-			}
-			r, im := fe.nextTmp(), fe.nextTmp()
-			fmt.Fprintf(fe.bodyBuf, "  %s = extractvalue %s %s, 0\n", r, cty, fe.valRef[args[0]])
-			fmt.Fprintf(fe.bodyBuf, "  %s = extractvalue %s %s, 1\n", im, cty, fe.valRef[args[0]])
-			callArgs = []string{"double " + fe.coerce(r, ety, "double", false, false), "double " + fe.coerce(im, ety, "double", false, false)}
-		}
-	case "__llgo2_println_slice":
-		if nCallArgs == 1 {
-			p, l, c := fe.nextTmp(), fe.nextTmp(), fe.nextTmp()
-			fmt.Fprintf(fe.bodyBuf, "  %s = extractvalue %%llgo2.slice %s, 0\n", p, fe.valRef[args[0]])
-			fmt.Fprintf(fe.bodyBuf, "  %s = extractvalue %%llgo2.slice %s, 1\n", l, fe.valRef[args[0]])
-			fmt.Fprintf(fe.bodyBuf, "  %s = extractvalue %%llgo2.slice %s, 2\n", c, fe.valRef[args[0]])
-			callArgs = []string{"ptr " + p, "i64 " + fe.coerce(l, fe.e.tp.wordTy, "i64", false, false), "i64 " + fe.coerce(c, fe.e.tp.wordTy, "i64", false, false)}
-		}
-	case "__llgo2_println_iface":
-		if nCallArgs == 1 {
-			t, d := fe.nextTmp(), fe.nextTmp()
-			fmt.Fprintf(fe.bodyBuf, "  %s = extractvalue %%llgo2.iface %s, 0\n", t, fe.valRef[args[0]])
-			fmt.Fprintf(fe.bodyBuf, "  %s = extractvalue %%llgo2.iface %s, 1\n", d, fe.valRef[args[0]])
-			callArgs = []string{"ptr " + t, "ptr " + d}
-		}
-	case "__llgo2_str_cmp":
-		if nCallArgs == 2 {
-			ap, al, bp, bl := fe.nextTmp(), fe.nextTmp(), fe.nextTmp(), fe.nextTmp()
-			fmt.Fprintf(fe.bodyBuf, "  %s = extractvalue %%llgo2.string %s, 0\n", ap, fe.valRef[args[0]])
-			fmt.Fprintf(fe.bodyBuf, "  %s = extractvalue %%llgo2.string %s, 1\n", al, fe.valRef[args[0]])
-			fmt.Fprintf(fe.bodyBuf, "  %s = extractvalue %%llgo2.string %s, 0\n", bp, fe.valRef[args[1]])
-			fmt.Fprintf(fe.bodyBuf, "  %s = extractvalue %%llgo2.string %s, 1\n", bl, fe.valRef[args[1]])
-			callArgs = []string{
-				"ptr " + ap, "i64 " + fe.coerce(al, fe.e.tp.wordTy, "i64", false, false),
-				"ptr " + bp, "i64 " + fe.coerce(bl, fe.e.tp.wordTy, "i64", false, false),
-			}
-		}
-	case "__llgo2_utf8_next":
-		if nCallArgs == 2 {
-			sp, sl := fe.nextTmp(), fe.nextTmp()
-			fmt.Fprintf(fe.bodyBuf, "  %s = extractvalue %%llgo2.string %s, 0\n", sp, fe.valRef[args[0]])
-			fmt.Fprintf(fe.bodyBuf, "  %s = extractvalue %%llgo2.string %s, 1\n", sl, fe.valRef[args[0]])
-			pos := fe.coerce(fe.valRef[args[1]], fe.valTy[args[1]], "i64", false, false)
-			rTmp := fe.entryAlloca("i32", 4)
-			nextP := fe.nextTmp()
-			fe.emitRawCall(fp, []string{
-				"ptr " + sp, "i64 " + fe.coerce(sl, fe.e.tp.wordTy, "i64", false, false),
-				"i64 " + pos, "ptr " + rTmp,
-			}, nextP)
-			rv := fe.nextTmp()
-			fmt.Fprintf(fe.bodyBuf, "  %s = load i32, ptr %s\n", rv, rTmp)
-			t1 := fe.nextTmp()
-			npW := fe.coerce(nextP, "i64", fe.e.tp.wordTy, false, false)
-			fmt.Fprintf(fe.bodyBuf, "  %s = insertvalue %s undef, i32 %s, 0\n", t1, lty, rv)
-			fmt.Fprintf(fe.bodyBuf, "  %s = insertvalue %s %s, %s %s, 1\n", dst, lty, t1, fe.e.tp.wordTy, npW)
-			return
-		}
-	case "__llgo2_coro_spawn", "__llgo2_coro_run_sync", "__llgo2_g_spawn":
-		if nCallArgs == 2 {
-			fv := fe.coerce(fe.valRef[args[0]], fe.valTy[args[0]], "ptr", true, true)
-			fnPtr := fe.nextTmp()
-			fmt.Fprintf(fe.bodyBuf, "  %s = load ptr, ptr %s\n", fnPtr, fv)
-			arg1 := fe.coerce(fe.valRef[args[1]], fe.valTy[args[1]], "ptr", true, true)
-			callArgs = []string{"ptr " + fnPtr, "ptr " + arg1}
-		}
-	}
-
 	var goSRetSlot string
-	if callArgs == nil {
+	{
 		paramOff := 0
 		if fp.goSRet {
 			paramOff = 1
@@ -1325,6 +1300,8 @@ func (fe *funcEmitter) emitDirectCall(vid mir.ValueID, v *mir.Value, args []mir.
 			fmt.Fprintf(fe.bodyBuf, "  %s = load %s, ptr %s\n", dst, fp.origRetTy, goSRetSlot)
 			fe.valTy[vid] = fp.origRetTy
 		}
+	} else if callDst == "" && lty != "void" && lty != "" {
+		fe.valRef[vid] = llvmZeroLit(lty)
 	} else if callDst != "" && callDst != dst && lty != "void" && lty != "" {
 		fe.valRef[vid] = fe.coerce(callDst, fp.retTy, lty, false, fe.isUnsigned(v.Type))
 	}
@@ -1338,16 +1315,6 @@ func (fe *funcEmitter) emitIndirectCall(vid mir.ValueID, v *mir.Value, args []mi
 			return
 		}
 		fv := fe.coerce(fe.valRef[args[0]], fe.valTy[args[0]], "ptr", true, true)
-		isNull := fe.nextTmp()
-		trapL := fe.nextLbl("cl.nil")
-		okL := fe.nextLbl("cl.ok")
-		fmt.Fprintf(fe.bodyBuf, "  %s = icmp eq ptr %s, null\n", isNull, fv)
-		fmt.Fprintf(fe.bodyBuf, "  br i1 %s, label %%%s, label %%%s\n", isNull, trapL, okL)
-		fmt.Fprintf(fe.bodyBuf, "%s:\n", trapL)
-		fe.emitCallOrInvoke(fe.e.getOrDeclareRuntime("__llgo2_panic_nil"), nil, "")
-		fe.bodyBuf.WriteString("  unreachable\n")
-		fmt.Fprintf(fe.bodyBuf, "%s:\n", okL)
-		fe.curLbl = okL
 		fnPtr = fe.nextTmp()
 		fmt.Fprintf(fe.bodyBuf, "  %s = load ptr, ptr %s\n", fnPtr, fv)
 		leadPtr = fv
@@ -1453,6 +1420,8 @@ func (fe *funcEmitter) emitIndirectCall(vid mir.ValueID, v *mir.Value, args []mi
 	if useSRet && lty != "void" && lty != "" {
 		fmt.Fprintf(fe.bodyBuf, "  %s = load %s, ptr %s\n", dst, origRet, sretSlot)
 		fe.valTy[vid] = origRet
+	} else if !useSRet && callDst == "" && lty != "void" && lty != "" {
+		fe.valRef[vid] = llvmZeroLit(lty)
 	}
 }
 
@@ -1510,22 +1479,7 @@ func (fe *funcEmitter) emitCallOrInvoke(fp *funcProto, args []string, dst string
 }
 
 func isNoThrowRuntimeSym(sym string) bool {
-	switch sym {
-	case "__llgo2_eh_enter_lpad", "__llgo2_eh_end_catch",
-		"__llgo2_eh_defer_push", "__llgo2_eh_foreign_defer_push",
-		"__llgo2_eh_defer_pop", "__llgo2_eh_coro_defer_push", "__llgo2_eh_coro_defer_pop",
-		"__llgo2_defer_pop", "__llgo2_recover", "__llgo2_recover_deferred", "__llgo2_recover_inline",
-		"__llgo2_alloc", "__llgo2_alloc_gc", "__llgo2_alloc_gc_ext", "__llgo2_alloc_gc_typed",
-		"__llgo2_gc_wb_ptr", "__llgo2_gc_wb_ptr_tls", "__llgo2_gc_wb_range",
-		"__llgo2_gc_push", "__llgo2_gc_push1", "__llgo2_gc_push2", "__llgo2_gc_push3",
-		"__llgo2_gc_push4", "__llgo2_gc_push_r1", "__llgo2_gc_push_kr",
-		"__llgo2_gc_push_nz", "__llgo2_gc_push_nz_r1", "__llgo2_gc_pop",
-		"__llgo2_gc_top", "__llgo2_gc_set_top",
-		"__llgo2_gc_safepoint", "__llgo2_yield", "__llgo2_tls_ptr",
-		"__llgo2_str_eq", "__llgo2_str_cmp":
-		return true
-	}
-	return false
+	return backend.IsNoThrowRuntimeSym(sym)
 }
 
 func mirRPOOrder(fn *mir.Func) []int {
@@ -1569,17 +1523,7 @@ func mirRPOOrder(fn *mir.Func) []int {
 }
 
 func isLinkOnceSym(name string) bool {
-	base := name
-	for _, suf := range []string{"$rescoro", "$coro", "$resume", "$alloc", "$spawn"} {
-		if strings.HasSuffix(base, suf) {
-			base = base[:len(base)-len(suf)]
-			break
-		}
-	}
-	return strings.HasSuffix(base, "$iface") || strings.HasSuffix(base, "$thunk") ||
-		strings.HasSuffix(base, "$tfn") || strings.HasSuffix(base, "$cl") ||
-		strings.HasSuffix(base, "$gspawn") || strings.HasSuffix(base, "$gentry") ||
-		strings.Contains(base, "$bound") || strings.Contains(base, "[")
+	return backend.IsLinkOnceSym(name)
 }
 
 func isLLVMIntTy(ty string) bool {
