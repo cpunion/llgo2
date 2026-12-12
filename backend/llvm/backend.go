@@ -160,6 +160,8 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 		HasWPD:           len(opts.WPDTargets) > 0,
 		FloatToUint32Sat: opts.FloatToUint32Sat,
 	})
+	unit = lower.LowerCABI(unit)
+	unit = lower.LowerDefer(unit)
 	buf := wire.Encode(unit)
 	if len(buf) == 0 {
 		return nil, fmt.Errorf("backend/llvm: empty wire buffer")

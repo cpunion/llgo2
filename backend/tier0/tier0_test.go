@@ -185,3 +185,109 @@ func MapLenAndField(m map[string]int32, p *Pair, s string) int {
 		t.Fatalf("expected non-empty object compiled by external clang from Tier-0 .ll")
 	}
 }
+
+func TestTier0FullCoreIRPipelineAndExecution(t *testing.T) {
+	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	src := `package main
+
+type Adder interface {
+	Add(x int) int
+}
+
+type Bias struct {
+	Base int
+}
+
+func (b *Bias) Add(x int) int {
+	return b.Base + x
+}
+
+func safeOp(a, b int) (out int, msg string) {
+	defer func() {
+		if r := recover(); r != nil {
+			if s, ok := r.(string); ok {
+				msg = s
+			}
+			out = -1
+		}
+	}()
+	if b == 0 {
+		panic("zero")
+	}
+	return a / b, "ok"
+}
+
+var sink *Bias
+
+func main() {
+	b := &Bias{Base: 7}
+	sink = b
+	var ad Adder = sink
+	s := make([]int, 0, 4)
+	s = append(s, ad.Add(3), ad.Add(5))
+	mul := 2
+	fn := func(v int) int { return v * mul }
+	q1, m1 := safeOp(18, 3)
+	q2, m2 := safeOp(18, 0)
+	println(fn(s[0]+s[1]), q1, m1, q2, m2)
+}
+`
+
+	bk := tier0.New(spec)
+	defer bk.Close()
+
+	res, err := driver.CompilePackage(driver.CompileRequest{
+		PkgPath:   "main",
+		GoVersion: "go1.26",
+		Target:    spec,
+		Sources:   []frontend.SourceFile{{Name: "main.go", Src: src}},
+		Backend:   bk,
+		Opts:      backend.Options{OptLevel: backend.OptO0, EmitIR: true},
+	})
+	if err != nil {
+		t.Fatalf("tier0 full Core-IR CompilePackage failed: %v", err)
+	}
+	for _, want := range []string{
+		"@__llgo2_gc_push_kr",
+		"@__llgo2_alloc",
+		"@__llgo2_panic_throw",
+	} {
+		if !strings.Contains(res.IR, want) {
+			t.Fatalf("expected %q in Tier-0 Core-IR output", want)
+		}
+	}
+
+	if _, lookErr := exec.LookPath("clang"); lookErr == nil {
+		tmpDir := t.TempDir()
+		binPath := filepath.Join(tmpDir, "tier0_full")
+		if runtime.GOOS == "windows" {
+			binPath += ".exe"
+		}
+		rtPath := filepath.Join("..", "..", "runtime", "c", "llgo2_rt.c")
+		_, err = driver.BuildExecutable(driver.CompileRequest{
+			PkgPath:    "main",
+			GoVersion:  "go1.26",
+			Target:     spec,
+			Sources:    []frontend.SourceFile{{Name: "main.go", Src: src}},
+			Backend:    bk,
+			Opts:       backend.Options{OptLevel: backend.OptO0, EmitObject: true},
+			RuntimeC:   rtPath,
+			OutputPath: binPath,
+		})
+		if err != nil {
+			t.Fatalf("tier0 full Core-IR BuildExecutable failed: %v", err)
+		}
+		out, err := exec.Command(binPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("tier0 full Core-IR binary failed: %v\n%s", err, string(out))
+		}
+		if string(out) != "44 6 ok -1 zero\n" {
+			t.Fatalf("tier0 full Core-IR output mismatch: got %q, want %q", string(out), "44 6 ok -1 zero\n")
+		}
+	}
+}
+

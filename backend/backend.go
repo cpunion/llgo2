@@ -60,8 +60,13 @@ type FuncDecl struct {
 	InlineHint          bool   // Pre-lowering opt hint: emit InlineHint attribute
 	HugeInit            bool   // Pre-lowering opt hint: huge package init (>2500 pre-lower values)
 	MedInit             bool   // Pre-lowering opt hint: medium package init (>64 pre-lower values)
-	GiantSetjmp         bool   // Pre-lowering opt hint: large SJLJ function (>500 pre-lower values)
-	GiantSingleBB       bool   // Pre-lowering opt hint: single basic block >4000 pre-lower values
+	GiantSetjmp         bool         // Pre-lowering opt hint: large SJLJ function (>500 pre-lower values)
+	GiantSingleBB       bool         // Pre-lowering opt hint: single basic block >4000 pre-lower values
+	CSRetType           hir.TypeID   // Non-zero => param 0 is C ABI sret(CSRetType) (already prepended in ParamTypes & call args)
+	CByValTypes         []hir.TypeID // Optional parallel to ParamTypes: non-zero => param i has C ABI byval(CByValTypes[i])
+	EHBodyBlock         uint32       // Non-zero => MIR block ID of defer.body (DWARF EH prologue exclusion)
+	EHUnwindBlock       uint32       // Non-zero => MIR block ID of defer.unwind (DWARF landingpad / SJLJ volatile allocas)
+	CoroHasDefer        bool         // True when coroutine/resume body has an active defer unwind chain
 }
 
 // GlobalLinkage specifies symbol visibility and linker deduplication for a GlobalDecl.
@@ -164,9 +169,12 @@ type Unit struct {
 	// Pre-lowered RTTI / vtable / GC descriptor symbol tables populated by mir/lower.
 	// When RTTILowered is true, backends resolve rtypes, vtables, gcdata, and gcelem
 	// directly from these tables instead of synthesizing RTTI metadata internally.
-	RTTILowered bool
-	OpsLowered  bool           // High-level container/interface/cmp/convert ops lowered to Core-IR by mir/lower
-	RTypeRefs   []GlobalSymRef // Indexed by hir.TypeID: &wrapGV + metaSize
+	RTTILowered     bool
+	OpsLowered      bool           // High-level container/interface/cmp/convert ops lowered to Core-IR by mir/lower
+	CABILowered     bool           // Aggregate C-ABI pack/unpack lowered to Core-IR by mir/lower
+	DeferLowered    bool           // Defer/panic/recover/SJLJ ops lowered to Core-IR by mir/lower
+	GCShadowLowered bool           // Opt-in 2B GC shadow-stack lowered to Core-IR by mir/lower
+	RTypeRefs       []GlobalSymRef // Indexed by hir.TypeID: &wrapGV + metaSize
 	VTableRefs  []GlobalSymRef // Indexed by VTables index: &vtGV or &wrapGV + metaSize
 	GCDataRefs  []string       // Indexed by hir.TypeID: __llgo2_gcdata.* symbol
 	GCElemRefs  []string       // Indexed by hir.TypeID: __llgo2_gcelem.* symbol

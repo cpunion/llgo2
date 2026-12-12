@@ -273,6 +273,7 @@ enum MirFlags : uint32_t {
     FlagBoundedLoop   = 1u << 18,
     FlagStackMap      = 1u << 19,
     FlagNoZeroInit    = 1u << 20,
+    FlagNoGCRoot      = 1u << 21,
 };
 
 enum MirTerm : uint8_t {
@@ -357,36 +358,6 @@ enum CabiCallConv : uint8_t {
     CallConvIntrinsic = 3,
 };
 
-enum CabiPassKind : uint8_t {
-    PassIgnore = 0,
-    PassDirect = 1,
-    PassCoerce = 2,
-    PassIndirect = 3,
-    PassByVal = 4,
-};
-
-enum CabiRetKind : uint8_t {
-    RetVoid = 0,
-    RetDirect = 1,
-    RetCoerce = 2,
-    RetSRet = 3,
-};
-
-struct WireParamABI {
-    uint8_t kind = PassDirect;
-    std::vector<uint8_t> regs;
-};
-
-struct WireCABISig {
-    uint8_t call_conv = CallConvGo;
-    bool has_cabi_wrap = false;
-    uint8_t ret_kind = RetVoid;
-    std::vector<uint8_t> ret_regs;
-    uint32_t go_ret_tid = 0;
-    std::vector<uint32_t> go_param_tids;
-    std::vector<WireParamABI> params;
-};
-
 struct WireDecl {
     std::string sym;
     std::string go_name;
@@ -411,13 +382,14 @@ struct WireDecl {
     bool frame_pointer_all = false;
     bool startup_section = false;
     uint16_t ctor_priority = 0;
+    uint32_t csret_type = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> cbyval_types;
+    uint32_t eh_body_block = 0;
+    uint32_t eh_unwind_block = 0;
     std::string target_features;
     std::string wasm_import_module;
     std::string wasm_import_name;
     std::string wasm_export_name;
-    uint8_t ret_kind = RetVoid;
-    std::vector<uint8_t> ret_regs;
-    std::vector<WireParamABI> params_abi;
     std::vector<uint32_t> param_types;
     std::vector<uint32_t> result_types;
     uint64_t no_escape_mask = 0;
@@ -487,6 +459,8 @@ enum FuncFlags : uint32_t {
     FuncFlagGiantSetjmp   = 1u << 18,
     FuncFlagGiantSingleBB = 1u << 19,
     FuncFlagOpsLowered    = 1u << 20,
+    FuncFlagDeferLowered  = 1u << 21,
+    FuncFlagCoroHasDefer  = 1u << 22,
 };
 
 struct WireFunc {
@@ -536,7 +510,8 @@ struct UnitLowering {
     std::vector<llvm::Type*> llvm_types;
     std::unordered_map<std::string, llvm::Function*> funcs_by_sym;
     std::unordered_map<std::string, llvm::Function*> funcs_by_goname;
-    std::unordered_map<std::string, WireCABISig> cabi_by_sym;
+    std::unordered_set<llvm::Function*> c_sret_funcs;
+    std::unordered_map<llvm::Function*, std::pair<uint32_t, uint32_t>> eh_blocks_by_fn;
     std::unordered_map<std::string, llvm::GlobalVariable*> globals_by_sym;
     std::unordered_map<uint32_t, llvm::Constant*> rtype_by_tid;
     std::vector<std::pair<uint16_t, llvm::Function*>> ctors;
@@ -705,7 +680,6 @@ inline const char* default_cpu_for_triple(const llvm::Triple& triple) {
     return (triple.isOSDarwin() && triple.isAArch64()) ? "apple-m1" : "generic";
 }
 
-llvm::Type* cabi_coerce_type(llvm::LLVMContext& ctx, const std::vector<uint8_t>& regs);
 bool str_ends_with(const std::string& s, const char* suf);
 
 struct FuncEmitCtx {
@@ -724,18 +698,18 @@ struct FuncEmitCtx {
     std::vector<llvm::Value*>& callSRetSlot;
     std::vector<bool>& sretNeedsVal;
     std::vector<uint32_t>& valDataUseCount;
-    llvm::BasicBlock* eh_lpad_bb;
-    bool coro_has_defer;
-    bool is_coro_fn;
-    bool is_resume_fn;
-    bool is_defer_fwd_wrapper;
+    llvm::BasicBlock* eh_lpad_bb = nullptr;
+    bool coro_has_defer = false;
+    bool is_coro_fn = false;
+    bool is_resume_fn = false;
+    bool is_defer_fwd_wrapper = false;
     bool is_coro_entry_wrapper = false;
     bool is_tail_wrapper = false;
     bool use_dwarf_eh = false;
+    bool has_dwarf_eh = false;
+    bool has_sjlj_eh = false;
     llvm::AllocaInst* panic_frame_alloca = nullptr;
     llvm::AllocaInst* eh_catch_slot = nullptr;
-    llvm::AllocaInst* eh_dyn_list = nullptr;
-    uint32_t coro_unwind_blk = kNoValue;
     llvm::Value* active_c_m_state = nullptr;
     uint32_t bi = 0;
     llvm::BasicBlock* eh_body_bb = nullptr;
@@ -766,10 +740,7 @@ void emit_indirect_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv,
 void emit_trap_if(FuncEmitCtx& fctx, llvm::Value* cond, const char* trapSym,
                   llvm::ArrayRef<llvm::Value*> args, const char* bbPrefix);
 llvm::Value* marshal_go_call_arg(FuncEmitCtx& fctx, uint32_t aid, llvm::Type* expectedParamTy, llvm::Type* indirectOrigTy = nullptr);
-void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vector<llvm::BasicBlock*>& entryBBs,
-                    bool has_defer_push, bool has_dyn_defer);
-void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv);
-void emit_coro_sjlj_entry(FuncEmitCtx& fctx, const std::vector<llvm::BasicBlock*>& entryBBs);
+llvm::BasicBlock* create_dwarf_eh_lpad(FuncEmitCtx& fctx, llvm::DILocation* fnLoc);
 void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_bb,
                                llvm::BasicBlock* eh_body_bb = nullptr,
                                llvm::BasicBlock* eh_unwind_bb = nullptr,

@@ -319,6 +319,7 @@ const (
 	FlagBoundedLoop                         // OpPreemptCheck belongs to a bounded counted loop (GC safepoint only, not coroutine suspend site)
 	FlagStackMap                            // Non-escaping small OpMapMake promoted to stack Map + 1 inline 8-slot Swiss group
 	FlagNoZeroInit                          // OpAlloc: skip entry-block zero initialization (scratch / non-pointer stack buffers)
+	FlagNoGCRoot                            // OpAlloc: runtime metadata slot (e.g. .eh.catch, .panic.frame, .gc.frame), excluded from GC root scanning
 )
 
 // TermKind identifies how a basic block transfers control.

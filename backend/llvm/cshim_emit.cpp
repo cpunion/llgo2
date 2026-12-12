@@ -12,33 +12,6 @@
 
 namespace llgo2 {
 
-llvm::Type* cabi_coerce_type(llvm::LLVMContext& ctx, const std::vector<uint8_t>& regs) {
-    auto cabiRegToLLVM = [&](uint8_t rk) -> llvm::Type* {
-        switch (rk) {
-            case 0: return llvm::Type::getInt8Ty(ctx);
-            case 1: return llvm::Type::getInt16Ty(ctx);
-            case 2: return llvm::Type::getInt32Ty(ctx);
-            case 3: return llvm::Type::getInt64Ty(ctx);
-            case 4: return llvm::Type::getFloatTy(ctx);
-            case 5: return llvm::Type::getDoubleTy(ctx);
-            default: return llvm::Type::getInt64Ty(ctx);
-        }
-    };
-    if (regs.empty()) return llvm::Type::getVoidTy(ctx);
-    if (regs.size() == 1) return cabiRegToLLVM(regs[0]);
-    bool allSame = true;
-    for (size_t k = 1; k < regs.size(); k++) {
-        if (regs[k] != regs[0]) { allSame = false; break; }
-    }
-    if (allSame) {
-        return llvm::ArrayType::get(cabiRegToLLVM(regs[0]), regs.size());
-    }
-    std::vector<llvm::Type*> elts;
-    elts.reserve(regs.size());
-    for (uint8_t rk : regs) elts.push_back(cabiRegToLLVM(rk));
-    return llvm::StructType::get(ctx, elts);
-}
-
 bool str_ends_with(const std::string& s, const char* suf) {
     size_t sl = std::strlen(suf);
     return s.size() >= sl && s.compare(s.size() - sl, sl, suf) == 0;
@@ -69,7 +42,7 @@ llvm::Value* FuncEmitCtx::getTlsPtr() {
     // Promote TLS lookup to the function entry dominator block when no SJLJ
     // setjmp frame is present so branches and emitWBBefore block splits never
     // invalidate cached_tls_entry (eliminating redundant _tlv_get_addr calls).
-    if (llfn && !llfn->empty() && panic_frame_alloca == nullptr) {
+    if (llfn && !llfn->empty() && !has_sjlj_eh && panic_frame_alloca == nullptr) {
         llvm::BasicBlock* entryBB = &llfn->getEntryBlock();
         if (curBB == entryBB) {
             llvm::CallInst* tlsP = builder.CreateCall(tlsFn, {}, "llgo2.tls");
@@ -185,12 +158,12 @@ int llgo2_compile_unit(llgo2_session* sess,
     std::memset(out, 0, sizeof(*out));
 
     WireReader r{mir_buf, mir_len, 0, true};
-    if (mir_len < 12 || std::memcmp(mir_buf, "LL2MIR\x00\x0b", 8) != 0) {
+    if (mir_len < 12 || std::memcmp(mir_buf, "LL2MIR\x00\x0c", 8) != 0) {
         llgo2::set_err(err_out, "llgo2_compile_unit: invalid Low-MIR wire magic");
         return -1;
     }
     r.pos = 8;
-    if (r.u32() != 11) {
+    if (r.u32() != 12) {
         llgo2::set_err(err_out, "llgo2_compile_unit: unsupported wire version");
         return -1;
     }
@@ -603,6 +576,20 @@ int llgo2_compile_unit(llgo2_session* sess,
         if ((flags3 & 16) != 0) {
             d.ctor_priority = r.u16();
         }
+        if ((flags3 & 32) != 0) {
+            d.csret_type = r.u32();
+            uint32_t n_bv = r.u32();
+            d.cbyval_types.reserve(n_bv);
+            for (uint32_t bi = 0; bi < n_bv; bi++) {
+                uint32_t idx = r.u32();
+                uint32_t btid = r.u32();
+                d.cbyval_types.push_back({idx, btid});
+            }
+        }
+        if ((flags3 & 64) != 0) {
+            d.eh_body_block = r.u32();
+            d.eh_unwind_block = r.u32();
+        }
         if ((flags & 64) != 0) {
             d.target_features = r.str();
         }
@@ -622,101 +609,57 @@ int llgo2_compile_unit(llgo2_session* sess,
         for (uint32_t j = 0; j < n_rt; j++) d.result_types[j] = r.u32();
         d.no_escape_mask = r.u64();
         if (d.has_abi) {
-            d.ret_kind = r.u8();
+            // Skip legacy unlowered ABI payload if present (LowerCABI clears d.ABI).
+            (void)r.u8();
             uint8_t n_rregs = r.u8();
-            d.ret_regs.resize(n_rregs);
-            for (uint8_t k = 0; k < n_rregs; k++) d.ret_regs[k] = r.u8();
+            for (uint8_t k = 0; k < n_rregs; k++) (void)r.u8();
             uint32_t n_pabi = r.u32();
-            d.params_abi.resize(n_pabi);
             for (uint32_t j = 0; j < n_pabi; j++) {
-                d.params_abi[j].kind = r.u8();
+                (void)r.u8();
                 uint8_t n_pregs = r.u8();
-                d.params_abi[j].regs.resize(n_pregs);
-                for (uint8_t k = 0; k < n_pregs; k++) d.params_abi[j].regs[k] = r.u8();
+                for (uint8_t k = 0; k < n_pregs; k++) (void)r.u8();
             }
         }
 
         if (ul.funcs_by_sym.count(d.sym)) continue;
 
-        // Check whether a CallConvC/CallConvStdcall external declaration requires explicit CABI coercion/sret/indirect.
-        bool needsCABIWrap = false;
-        if ((d.call_conv == CallConvC || d.call_conv == CallConvStdcall) && d.is_external && d.has_abi) {
-            if (d.ret_kind == RetCoerce || d.ret_kind == RetSRet) needsCABIWrap = true;
-            for (const auto& pa : d.params_abi) {
-                if (pa.kind == PassCoerce || pa.kind == PassIndirect || pa.kind == PassByVal || pa.kind == PassIgnore) {
-                    needsCABIWrap = true;
-                    break;
-                }
-            }
-        }
-
         std::vector<llvm::Type*> ll_params;
         llvm::Type* ll_ret = llvm::Type::getVoidTy(sess->ctx);
         llvm::Type* sretElemTy = nullptr;
+        bool isCSRet = false;
         std::vector<std::pair<unsigned, llvm::Type*>> byvalAttrs;
         std::vector<std::pair<unsigned, llvm::Type*>> goIndirectParams;
 
-        if (needsCABIWrap) {
-            auto* ptrTyC = llvm::PointerType::getUnqual(sess->ctx);
-            WireCABISig csig;
-            csig.call_conv = d.call_conv;
-            csig.has_cabi_wrap = true;
-            csig.ret_kind = d.ret_kind;
-            csig.ret_regs = d.ret_regs;
-            csig.go_ret_tid = d.result_types.empty() ? 0 : d.result_types[0];
-            csig.go_param_tids = d.param_types;
-            csig.params = d.params_abi;
-
-            if (d.ret_kind == RetSRet && !d.result_types.empty()) {
-                sretElemTy = ul.toLLVMType(d.result_types[0]);
-                ll_params.push_back(ptrTyC);
-                ll_ret = llvm::Type::getVoidTy(sess->ctx);
-            } else if (d.ret_kind == RetCoerce) {
-                ll_ret = cabi_coerce_type(sess->ctx, d.ret_regs);
-            } else if (d.result_types.size() == 1) {
-                ll_ret = ul.toLLVMType(d.result_types[0]);
+        auto* ptrTyG = llvm::PointerType::getUnqual(sess->ctx);
+        for (uint32_t pt : d.param_types) {
+            llvm::Type* pty = ul.toLLVMType(pt);
+            if (d.call_conv != CallConvC && d.call_conv != CallConvStdcall && go_type_uses_indirect_param(mod, pty)) {
+                goIndirectParams.push_back({static_cast<unsigned>(ll_params.size()), pty});
+                ll_params.push_back(ptrTyG);
+            } else {
+                ll_params.push_back(pty);
             }
-
-            for (size_t j = 0; j < d.param_types.size(); j++) {
-                uint8_t pk = (j < d.params_abi.size()) ? d.params_abi[j].kind : PassDirect;
-                if (pk == PassIgnore) continue;
-                if (pk == PassCoerce) {
-                    ll_params.push_back(cabi_coerce_type(sess->ctx, d.params_abi[j].regs));
-                } else if (pk == PassIndirect) {
-                    ll_params.push_back(ptrTyC);
-                } else if (pk == PassByVal) {
-                    unsigned argIdx = static_cast<unsigned>(ll_params.size());
-                    ll_params.push_back(ptrTyC);
-                    byvalAttrs.push_back({argIdx, ul.toLLVMType(d.param_types[j])});
-                } else {
-                    ll_params.push_back(ul.toLLVMType(d.param_types[j]));
-                }
-            }
-            ul.cabi_by_sym[d.sym] = std::move(csig);
-        } else {
-            auto* ptrTyG = llvm::PointerType::getUnqual(sess->ctx);
-            for (uint32_t pt : d.param_types) {
-                llvm::Type* pty = ul.toLLVMType(pt);
-                if (d.call_conv != CallConvC && d.call_conv != CallConvStdcall && go_type_uses_indirect_param(mod, pty)) {
-                    goIndirectParams.push_back({static_cast<unsigned>(ll_params.size()), pty});
-                    ll_params.push_back(ptrTyG);
-                } else {
-                    ll_params.push_back(pty);
-                }
-            }
-            if (d.result_types.size() == 1) {
-                ll_ret = ul.toLLVMType(d.result_types[0]);
-            } else if (d.result_types.size() > 1) {
-                std::vector<llvm::Type*> rts;
-                rts.reserve(d.result_types.size());
-                for (uint32_t rt : d.result_types) rts.push_back(ul.toLLVMType(rt));
-                ll_ret = llvm::StructType::get(sess->ctx, rts);
-            }
-            if (d.call_conv != CallConvC && d.call_conv != CallConvStdcall && go_type_uses_sret(ul, ll_ret)) {
-                sretElemTy = ll_ret;
-                ll_params.insert(ll_params.begin(), llvm::PointerType::getUnqual(sess->ctx));
-                for (auto& gp : goIndirectParams) gp.first += 1u;
-                ll_ret = llvm::Type::getVoidTy(sess->ctx);
+        }
+        if (d.result_types.size() == 1) {
+            ll_ret = ul.toLLVMType(d.result_types[0]);
+        } else if (d.result_types.size() > 1) {
+            std::vector<llvm::Type*> rts;
+            rts.reserve(d.result_types.size());
+            for (uint32_t rt : d.result_types) rts.push_back(ul.toLLVMType(rt));
+            ll_ret = llvm::StructType::get(sess->ctx, rts);
+        }
+        if (d.csret_type != 0 && !ll_params.empty()) {
+            sretElemTy = ul.toLLVMType(d.csret_type);
+            isCSRet = true;
+        } else if (d.call_conv != CallConvC && d.call_conv != CallConvStdcall && go_type_uses_sret(ul, ll_ret)) {
+            sretElemTy = ll_ret;
+            ll_params.insert(ll_params.begin(), llvm::PointerType::getUnqual(sess->ctx));
+            for (auto& gp : goIndirectParams) gp.first += 1u;
+            ll_ret = llvm::Type::getVoidTy(sess->ctx);
+        }
+        for (const auto& bv : d.cbyval_types) {
+            if (bv.first < ll_params.size()) {
+                byvalAttrs.push_back({bv.first, ul.toLLVMType(bv.second)});
             }
         }
         auto* fty = llvm::FunctionType::get(ll_ret, ll_params, d.variadic_c);
@@ -762,6 +705,12 @@ int llgo2_compile_unit(llgo2_session* sess,
         }
         if (sretElemTy) {
             fn->addParamAttr(0, llvm::Attribute::getWithStructRetType(sess->ctx, sretElemTy));
+            if (isCSRet) {
+                ul.c_sret_funcs.insert(fn);
+            }
+        }
+        if (d.eh_body_block != 0 || d.eh_unwind_block != 0) {
+            ul.eh_blocks_by_fn[fn] = {d.eh_body_block, d.eh_unwind_block};
         }
         if (d.is_coro) {
             fn->addFnAttr("llgo2-coro");
@@ -811,7 +760,7 @@ int llgo2_compile_unit(llgo2_session* sess,
             fn->addFnAttr("target-features", d.target_features);
         }
         if (d.no_escape_mask != 0 && !d.is_coro && !d.is_coro_resume && !d.is_coro_cold &&
-            !needsCABIWrap && d.call_conv != CallConvC && d.call_conv != CallConvStdcall && !d.variadic_c) {
+            d.call_conv != CallConvC && d.call_conv != CallConvStdcall && !d.variadic_c) {
             unsigned argBase = sretElemTy ? 1u : 0u;
             auto addrOnlyCap = llvm::Attribute::getWithCaptureInfo(
                 sess->ctx,
@@ -1188,16 +1137,10 @@ int llgo2_compile_unit(llgo2_session* sess,
         // For non-init functions (such as bytecode interpreters like runSlotsLoop that
         // have many small switch blocks), ONLY guard against giant single basic blocks
         // (>4000 values in one block) which trigger quadratic SelectionDAG TokenFactor.
-        bool has_defer_push = false;
-        bool has_dyn_defer = false;
-        bool has_recover = false;
         bool has_caller_introspect = false;
         bool has_unsafe_op = (dflags & FuncFlagHasUnsafe) != 0;
         bool has_blocking_foreign = false;
         for (const auto& v : wf.values) {
-            if (v.op == OpDeferPush) has_defer_push = true;
-            if (v.op == OpDeferRun && (v.aux_int == 2 || v.aux_int == 3 || v.aux_int == 4 || v.aux_int == 8)) has_dyn_defer = true;
-            if (v.op == OpRecover) has_recover = true;
             if (v.op == OpForeignCall && (v.flags & FlagNonBlocking) == 0 && !ul.is_wasm && !ul.is_embedded) {
                 has_blocking_foreign = true;
             }
@@ -1215,12 +1158,9 @@ int llgo2_compile_unit(llgo2_session* sess,
             }
         }
         bool is_defer_fwd_wrapper = ul.isNativeGoGC() && (dflags & FuncFlagDeferFwdWrap) != 0;
-        if (has_recover) {
+        if (has_caller_introspect) {
             llfn->addFnAttr(llvm::Attribute::NoInline);
-            llfn->addFnAttr("frame-pointer", "all");
-        } else if (has_caller_introspect) {
-            llfn->addFnAttr(llvm::Attribute::NoInline);
-        } else if (is_defer_fwd_wrapper) {
+        } else if (is_defer_fwd_wrapper && !is_fp_all_fn) {
             llfn->addFnAttr("frame-pointer", "non-leaf");
         }
         if (has_blocking_foreign) {
@@ -1267,14 +1207,17 @@ int llgo2_compile_unit(llgo2_session* sess,
 
         std::vector<llvm::Value*> llvals(n_vals, nullptr);
         std::vector<std::pair<uint32_t, llvm::PHINode*>> pending_phis;
-        llvm::AllocaInst* panic_frame_alloca = nullptr;
-        llvm::AllocaInst* eh_catch_slot = nullptr;
-        llvm::AllocaInst* eh_dyn_list = nullptr;
-        llvm::BasicBlock* eh_lpad_bb = nullptr;
         bool is_coro_fn = llfn->hasFnAttribute("llgo2-coro");
         bool is_resume_fn = llfn->hasFnAttribute("llgo2-coro-resume");
-        bool coro_has_defer = false;
-        uint32_t coro_unwind_blk = kNoValue;
+        bool coro_has_defer = (dflags & FuncFlagCoroHasDefer) != 0;
+        uint32_t eh_body_blk = 0;
+        uint32_t eh_unwind_blk = 0;
+        if (auto itEH = ul.eh_blocks_by_fn.find(llfn); itEH != ul.eh_blocks_by_fn.end()) {
+            eh_body_blk = itEH->second.first;
+            eh_unwind_blk = itEH->second.second;
+        }
+        bool has_dwarf_eh = use_dwarf_eh && eh_unwind_blk != 0 && eh_unwind_blk < n_blks;
+        bool has_sjlj_eh = !use_dwarf_eh && eh_unwind_blk != 0 && eh_unwind_blk < n_blks;
         llvm::DISubprogram* sp = nullptr;
         uint32_t fnPacked = wf.line;
         if (fnPacked == 0) {
@@ -1676,11 +1619,16 @@ int llgo2_compile_unit(llgo2_session* sess,
         FuncEmitCtx fctx{
             sess, mod, ul, opts, wf, llfn, builder, ptrTy,
             llvals, exitBBs, elidedCopyLoad, callSRetDst, callSRetSlot, sretNeedsVal, valDataUseCount,
-            eh_lpad_bb, coro_has_defer, is_coro_fn, is_resume_fn, is_defer_fwd_wrapper,
+            nullptr, coro_has_defer, is_coro_fn, is_resume_fn, is_defer_fwd_wrapper,
             isCoroEntryWrapper, isTailWrapper,
-            use_dwarf_eh, panic_frame_alloca, eh_catch_slot, eh_dyn_list, coro_unwind_blk,
+            use_dwarf_eh, has_dwarf_eh, has_sjlj_eh,
         };
-        emit_eh_prolog(fctx, fnLoc, entryBBs, has_defer_push, has_dyn_defer);
+        if (eh_body_blk != 0 && eh_body_blk < n_blks) {
+            fctx.eh_body_bb = entryBBs[eh_body_blk];
+        }
+        if (eh_unwind_blk != 0 && eh_unwind_blk < n_blks) {
+            fctx.eh_unwind_bb = entryBBs[eh_unwind_blk];
+        }
         for (uint32_t bi : block_order) {
             const auto& wb = wf.blocks[bi];
             builder.SetInsertPoint(entryBBs[bi]);
@@ -1850,6 +1798,14 @@ int llgo2_compile_unit(llgo2_session* sess,
                         if ((wv.flags & FlagNoZeroInit) != 0) {
                             skipZeroInitAlloca.insert(vid);
                         }
+                        if ((wv.flags & FlagNoGCRoot) != 0) {
+                            ai->setMetadata("llgo2.no_gc_root", llvm::MDNode::get(sess->ctx, {}));
+                        }
+                        if (wv.aux_sym == ".eh.catch") {
+                            fctx.eh_catch_slot = ai;
+                        } else if (wv.aux_sym == ".panic.frame") {
+                            fctx.panic_frame_alloca = ai;
+                        }
                         if (wv.aux_sym.rfind(".coro.ret", 0) == 0) {
                             // Survive ThinLTO DiscardValueNames so late GC lowering always elides
                             // rooting write-only-on-exit coroutine return slots, and skip Block-0
@@ -2007,7 +1963,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                             uint32_t ptrId = arg_of(wv, 0);
                             bool isInternalDefer = ptrId < n_vals && wf.values[ptrId].op == OpAlloc &&
                                 wf.values[ptrId].aux_sym.rfind(".defer_", 0) == 0;
-                            if ((wv.flags & FlagVolatile) != 0 && (fctx.eh_lpad_bb == nullptr || !isInternalDefer)) {
+                            if ((wv.flags & FlagVolatile) != 0 && (!fctx.has_dwarf_eh || !isInternalDefer)) {
                                 ld->setVolatile(true);
                             }
                             llvals[vid] = ld;
@@ -2080,7 +2036,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                         bool isInternalDeferSt = stPtrId < n_vals && wf.values[stPtrId].op == OpAlloc &&
                             wf.values[stPtrId].aux_sym.rfind(".defer_", 0) == 0;
                         bool isVol = ((wv.flags & FlagVolatile) != 0) &&
-                            (fctx.eh_lpad_bb == nullptr || !isInternalDeferSt);
+                            (!fctx.has_dwarf_eh || !isInternalDeferSt);
                         if (isWB) {
                             emit_wb_store(fctx, ptr, val, isVol);
                         } else {
@@ -2211,12 +2167,6 @@ int llgo2_compile_unit(llgo2_session* sess,
                         break;
                     case OpCallIndirect:
                         emit_indirect_call_op(fctx, vid, wv, wb, false);
-                        break;
-                    case OpDeferPush:
-                    case OpDeferRun:
-                    case OpPanic:
-                    case OpRecover:
-                        emit_eh_op(fctx, vid, wv);
                         break;
                     case OpAdd: case OpSub: case OpMul: case OpDiv: case OpRem:
                     case OpBitAnd: case OpBitOr: case OpBitXor: case OpShl: case OpShr: {
@@ -2471,8 +2421,6 @@ int llgo2_compile_unit(llgo2_session* sess,
                 }
             }
 
-            emit_coro_sjlj_entry(fctx, entryBBs);
-
             switch (wb.term) {
                 case TermJump:
                     builder.CreateBr(entryBBs[wb.succs[0]]);
@@ -2507,12 +2455,6 @@ int llgo2_compile_unit(llgo2_session* sess,
                     break;
                 }
                 case TermReturn:
-                    if (!fctx.use_dwarf_eh && fctx.coro_has_defer && fctx.panic_frame_alloca &&
-                        fctx.is_coro_fn) {
-                        builder.CreateCall(
-                            ul.getOrDeclareRuntime("__llgo2_panic_pop"),
-                            {fctx.panic_frame_alloca});
-                    }
                     if (fnSRetTy != nullptr) {
                         llvm::Value* sretArg = llfn->getArg(0);
                         uint64_t sz = mod.getDataLayout().getTypeAllocSize(fnSRetTy);
@@ -2566,12 +2508,6 @@ int llgo2_compile_unit(llgo2_session* sess,
                         llvm::Value* rv = ul.coerceValue(
                             builder, llvals[wb.ret_val], llfn->getReturnType(),
                             ul.isUnsignedType(wf.values[wb.ret_val].type));
-                        if (fctx.coro_has_defer && fctx.panic_frame_alloca &&
-                            wf.values[wb.ret_val].op == OpConstInt && wf.values[wb.ret_val].aux_int != 0) {
-                            builder.CreateCall(
-                                ul.getOrDeclareRuntime("__llgo2_coro_panic_suspend"),
-                                {fctx.panic_frame_alloca, llfn->getArg(0)});
-                        }
                         builder.CreateRet(rv);
                     } else if (llfn->getReturnType()->isVoidTy()) {
                         builder.CreateRetVoid();
@@ -2711,6 +2647,9 @@ int llgo2_compile_unit(llgo2_session* sess,
             }
         }
 
+        if (fctx.has_dwarf_eh && fctx.eh_catch_slot && fctx.eh_unwind_bb) {
+            create_dwarf_eh_lpad(fctx, fnLoc);
+        }
         finalize_dwarf_eh_invokes(llfn, fctx.eh_lpad_bb, fctx.eh_body_bb, fctx.eh_unwind_bb, fctx.eh_catch_slot);
         if (fctx.panic_frame_alloca != nullptr) {
             finalize_sjlj_volatile_allocas(llfn, fctx.panic_frame_alloca, fctx.eh_unwind_bb);
