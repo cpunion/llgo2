@@ -25,7 +25,6 @@ typedef struct llgo2_compile_opts {
     uint8_t emit_bitcode;
     uint8_t debug_info;
     uint8_t float_to_uint32_sat;
-    uint8_t goroot_minor; // 0 = default (27); e.g. 22..27 for abi.MapType / KindDirectIface
     int8_t  emit_line_tables; // 0 = default (emit on native object), 1 = force on, -1 = force off
     const char* pgo_profile; // optional .profdata path for LLVM IR PGO use
     const char* pgo_gen_dir; // optional directory for LLVM IR PGO instrumentation

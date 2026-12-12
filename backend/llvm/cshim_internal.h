@@ -12,6 +12,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -256,24 +258,14 @@ enum SimdOp : uint16_t {
 enum MirFlags : uint32_t {
     FlagNonNil      = 1u << 0,
     FlagInBounds    = 1u << 1,
-    FlagNoScan      = 1u << 2,
-    FlagEscapes     = 1u << 3,
     FlagCWrapSafe   = 1u << 5,
     FlagNonBlocking = 1u << 6,
-    FlagVariadicC   = 1u << 7,
     FlagIsMem       = 1u << 9,
     FlagVolatile    = 1u << 10,
-    FlagStackSlice  = 1u << 11,
     FlagNoEnterC    = 1u << 12,
     FlagNoExitC     = 1u << 13,
-    FlagZeroAppend    = 1u << 14,
-    FlagStackBox      = 1u << 15,
-    FlagZeroCopyBytes = 1u << 16,
-    FlagStackAppend   = 1u << 17,
-    FlagBoundedLoop   = 1u << 18,
-    FlagStackMap      = 1u << 19,
-    FlagNoZeroInit    = 1u << 20,
-    FlagNoGCRoot      = 1u << 21,
+    FlagNoZeroInit  = 1u << 20,
+    FlagNoGCRoot    = 1u << 21,
 };
 
 enum MirTerm : uint8_t {
@@ -318,37 +310,29 @@ struct WireReader {
         if (!ok || pos + 8 > len) { ok = false; return 0; }
         uint64_t v; std::memcpy(&v, data + pos, 8); pos += 8; return v;
     }
-    std::string str() {
+    llvm::StringRef strRef() {
         uint32_t n = u32();
         if (!ok || pos + n > len) { ok = false; return {}; }
-        std::string s(reinterpret_cast<const char*>(data + pos), n);
+        llvm::StringRef s(reinterpret_cast<const char*>(data + pos), n);
         pos += n;
         return s;
     }
+    std::string str() { return strRef().str(); }
 };
 
 struct WireField {
     uint32_t type = 0;
     int64_t offset = 0;
-    std::string name;
-    std::string tag;
-    bool embedded = false;
 };
 
 struct WireType {
     uint8_t kind = 0;
     uint8_t call_conv = 0;
-    std::string name;
+    llvm::StringRef name;
     int64_t size = 0;
-    int64_t align = 1;
-    uint32_t key = 0;
     uint32_t elem = 0;
     int64_t length = 0;
-    int64_t ptr_data = 0;
-    uint64_t bitmap = 0;
     std::vector<WireField> fields;
-    std::vector<std::string> methods;
-    std::vector<uint32_t> method_types;
 };
 
 enum CabiCallConv : uint8_t {
@@ -359,13 +343,12 @@ enum CabiCallConv : uint8_t {
 };
 
 struct WireDecl {
-    std::string sym;
-    std::string go_name;
+    llvm::StringRef sym;
+    llvm::StringRef go_name;
     uint8_t link_ns = 0;
     uint8_t call_conv = CallConvGo;
     bool variadic_c = false;
     bool is_external = false;
-    bool has_abi = false;
     bool has_closure_env = false;
     bool available_externally = false;
     bool no_inline = false;
@@ -380,16 +363,15 @@ struct WireDecl {
     bool no_unwind = false;
     bool opt_for_size = false;
     bool frame_pointer_all = false;
-    bool startup_section = false;
     uint16_t ctor_priority = 0;
     uint32_t csret_type = 0;
     std::vector<std::pair<uint32_t, uint32_t>> cbyval_types;
     uint32_t eh_body_block = 0;
     uint32_t eh_unwind_block = 0;
-    std::string target_features;
-    std::string wasm_import_module;
-    std::string wasm_import_name;
-    std::string wasm_export_name;
+    llvm::StringRef target_features;
+    llvm::StringRef wasm_import_module;
+    llvm::StringRef wasm_import_name;
+    llvm::StringRef wasm_export_name;
     std::vector<uint32_t> param_types;
     std::vector<uint32_t> result_types;
     uint64_t no_escape_mask = 0;
@@ -400,7 +382,7 @@ struct WireValue {
     uint16_t op = 0;
     uint32_t type = 0;
     int64_t aux_int = 0;
-    std::string aux_sym;
+    llvm::StringRef aux_sym;
     uint32_t arg_off = 0;
     uint16_t arg_len = 0;
     uint32_t flags = 0;
@@ -408,7 +390,7 @@ struct WireValue {
 };
 
 struct WireBlock {
-    std::string label;
+    llvm::StringRef label;
     std::vector<uint32_t> preds;
     std::vector<uint32_t> succs;
     std::vector<uint32_t> values;
@@ -438,33 +420,25 @@ enum TargetCaps : uint32_t {
 
 // Synchronized with FuncFlags in backend/wire/wire.go.
 enum FuncFlags : uint32_t {
-    FuncFlagPkgInit       = 1u << 0,
-    FuncFlagStartupSec    = 1u << 1,
-    FuncFlagLinkOnceODR   = 1u << 2,
-    FuncFlagCoroEntryWrap = 1u << 3,
-    FuncFlagCoroWrapper   = 1u << 4,
-    FuncFlagTailWrapper   = 1u << 5,
-    FuncFlagDeferFwdWrap  = 1u << 6,
-    FuncFlagDeferRecover  = 1u << 7,
-    FuncFlagIfaceWrapper  = 1u << 8,
-    FuncFlagPromotedIface = 1u << 9,
-    FuncFlagCompactCoro   = 1u << 10,
-    FuncFlagCoroBridge    = 1u << 11,
-    FuncFlagCoroAux       = 1u << 12,
-    FuncFlagInitLike      = 1u << 13,
-    FuncFlagHasUnsafe     = 1u << 14,
-    FuncFlagInlineHint    = 1u << 15,
-    FuncFlagHugeInit      = 1u << 16,
-    FuncFlagMedInit       = 1u << 17,
-    FuncFlagGiantSetjmp   = 1u << 18,
-    FuncFlagGiantSingleBB = 1u << 19,
-    FuncFlagOpsLowered    = 1u << 20,
-    FuncFlagDeferLowered  = 1u << 21,
-    FuncFlagCoroHasDefer  = 1u << 22,
+    FuncFlagStartupSec    = 1u << 0,
+    FuncFlagLinkOnceODR   = 1u << 1,
+    FuncFlagCoroEntryWrap = 1u << 2,
+    FuncFlagCoroWrapper   = 1u << 3,
+    FuncFlagTailWrapper   = 1u << 4,
+    FuncFlagDeferFwdWrap  = 1u << 5,
+    FuncFlagIfaceWrapper  = 1u << 6,
+    FuncFlagPromotedIface = 1u << 7,
+    FuncFlagHasUnsafe     = 1u << 8,
+    FuncFlagInlineHint    = 1u << 9,
+    FuncFlagHugeInit      = 1u << 10,
+    FuncFlagMedInit       = 1u << 11,
+    FuncFlagGiantSetjmp   = 1u << 12,
+    FuncFlagGiantSingleBB = 1u << 13,
+    FuncFlagCoroHasDefer  = 1u << 14,
 };
 
 struct WireFunc {
-    std::string name;
+    llvm::StringRef name;
     uint32_t line = 0;
     uint32_t decl_flags = 0;
     std::vector<WireValue> values;
@@ -480,7 +454,6 @@ struct UnitLowering {
     uint32_t caps = 0;
     bool is_wasm = false;
     bool is_embedded = false;
-    uint8_t goroot_minor = 27;
     std::vector<WireType> types;
 
     UnitLowering(llvm::LLVMContext& c, llvm::Module& m, uint32_t ps, uint32_t ws, uint32_t tc);
@@ -498,21 +471,15 @@ struct UnitLowering {
     bool isX86_64() const { return hasCap(CapX86_64); }
     bool isX86_32() const { return hasCap(CapX86_32); }
     bool useDwarfEH() const { return hasCap(CapDwarfEH); }
-    bool isSysVAmd64() const { return hasCap(CapSysVAmd64); }
     bool usePreserveMostCC() const { return hasCap(CapPreserveMostCC); }
     bool isNativeGoGC() const { return hasCap(CapNativeGoGC); }
     bool useSwiftSelf() const { return !isWasm() && !isEmbedded(); }
-    const char* setjmpSym() const {
-        if (isWindows()) return "__llgo2_setjmp";
-        if (isWasm()) return "setjmp";
-        return "_setjmp";
-    }
     std::vector<llvm::Type*> llvm_types;
-    std::unordered_map<std::string, llvm::Function*> funcs_by_sym;
-    std::unordered_map<std::string, llvm::Function*> funcs_by_goname;
+    llvm::StringMap<llvm::Function*> funcs_by_sym;
+    llvm::StringMap<llvm::Function*> funcs_by_goname;
     std::unordered_set<llvm::Function*> c_sret_funcs;
     std::unordered_map<llvm::Function*, std::pair<uint32_t, uint32_t>> eh_blocks_by_fn;
-    std::unordered_map<std::string, llvm::GlobalVariable*> globals_by_sym;
+    llvm::StringMap<llvm::GlobalVariable*> globals_by_sym;
     std::unordered_map<uint32_t, llvm::Constant*> rtype_by_tid;
     std::vector<std::pair<uint16_t, llvm::Function*>> ctors;
     std::unordered_set<llvm::Function*> synthetic_funcs;
@@ -535,7 +502,7 @@ struct UnitLowering {
         std::vector<llvm::Type*>* outIndirectParamTys = nullptr);
     bool isUnsignedType(uint32_t tid) const;
     llvm::Type* toLLVMType(uint32_t tid);
-    llvm::Function* getOrDeclareRuntime(const std::string& sym);
+    llvm::Function* getOrDeclareRuntime(llvm::StringRef sym);
     llvm::GlobalVariable* getPreemptFlag();
     llvm::GlobalVariable* getGcStwFlag();
     llvm::GlobalVariable* getOrDeclareTlsMState();
@@ -570,7 +537,7 @@ llvm::Value* emit_simd_op(
     uint16_t sop,
     int64_t imm,
     uint32_t flags,
-    const std::string& sym,
+    llvm::StringRef sym,
     llvm::ArrayRef<llvm::Value*> args,
     llvm::ArrayRef<uint32_t> argTids,
     llvm::Type* retTy,
@@ -649,23 +616,9 @@ inline bool go_type_uses_sret(const UnitLowering& ul, llvm::Type* ty) {
     return go_type_uses_sret_impl(ul.mod.getDataLayout(), isAmd64, ty);
 }
 
-inline bool go_type_uses_sret(const llvm::Module& mod, llvm::Type* ty) {
-    bool isAmd64 = mod.getTargetTriple().getArch() == llvm::Triple::x86_64;
-    return go_type_uses_sret_impl(mod.getDataLayout(), isAmd64, ty);
-}
-
 inline bool go_type_uses_indirect_param(const llvm::Module& mod, llvm::Type* ty) {
     return ty != nullptr && ty->isAggregateType() && ty->isSized() &&
            mod.getDataLayout().getTypeAllocSize(ty) > kGoIndirectParamThresholdBytes;
-}
-
-inline uint64_t fnv1a64(llvm::StringRef s) {
-    uint64_t h = 14695981039346656037ULL;
-    for (unsigned char c : s) {
-        h ^= c;
-        h *= 1099511628211ULL;
-    }
-    return h;
 }
 
 inline bool is_native_64bit_opt_target(const llvm::Triple& triple) {
@@ -679,8 +632,6 @@ inline bool is_native_64bit_opt_target(const llvm::Triple& triple) {
 inline const char* default_cpu_for_triple(const llvm::Triple& triple) {
     return (triple.isOSDarwin() && triple.isAArch64()) ? "apple-m1" : "generic";
 }
-
-bool str_ends_with(const std::string& s, const char* suf);
 
 struct FuncEmitCtx {
     llgo2_session* sess;

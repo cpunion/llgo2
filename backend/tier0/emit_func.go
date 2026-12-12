@@ -55,8 +55,8 @@ func (e *llEmitter) emitFunction(out *strings.Builder, fn *mir.Func, decl *backe
 		// Fallback for standalone MIR tests without a FuncDecl.
 		fp = &funcProto{
 			sym:       fn.Name,
-			retTy:     declRetType(e.unit.Types, fn.ResultTypes, e.tp.wordTy),
-			origRetTy: declRetType(e.unit.Types, fn.ResultTypes, e.tp.wordTy),
+			retTy:     e.declRetType(fn.ResultTypes),
+			origRetTy: e.declRetType(fn.ResultTypes),
 		}
 		for _, pt := range fn.ParamTypes {
 			fp.paramTys = append(fp.paramTys, e.llType(pt))
@@ -1373,7 +1373,7 @@ func (fe *funcEmitter) emitIndirectCall(vid mir.ValueID, v *mir.Value, args []mi
 			}
 		}
 	}
-	origRet := declRetType(fe.e.unit.Types, resTids, fe.e.tp.wordTy)
+	origRet := fe.e.declRetType(resTids)
 	useSRet := fe.e.goResultsUseSRet(resTids)
 
 	var ftParams []string
@@ -1535,18 +1535,28 @@ func mirRPOOrder(fn *mir.Func) []int {
 	}
 	vis := make([]bool, n)
 	order := make([]int, 0, n)
-	var dfs func(bi int)
-	dfs = func(bi int) {
-		vis[bi] = true
-		for _, s := range fn.Blocks[bi].Succs {
-			si := int(s)
-			if si >= 0 && si < n && !vis[si] {
-				dfs(si)
-			}
-		}
-		order = append(order, bi)
+	type frame struct {
+		b   int
+		idx int
 	}
-	dfs(0)
+	stk := make([]frame, 0, n)
+	vis[0] = true
+	stk = append(stk, frame{b: 0, idx: 0})
+	for len(stk) > 0 {
+		top := &stk[len(stk)-1]
+		succs := fn.Blocks[top.b].Succs
+		if top.idx < len(succs) {
+			si := int(succs[top.idx])
+			top.idx++
+			if si >= 0 && si < n && !vis[si] {
+				vis[si] = true
+				stk = append(stk, frame{b: si, idx: 0})
+			}
+		} else {
+			order = append(order, top.b)
+			stk = stk[:len(stk)-1]
+		}
+	}
 	for i, j := 0, len(order)-1; i < j; i, j = i+1, j-1 {
 		order[i], order[j] = order[j], order[i]
 	}

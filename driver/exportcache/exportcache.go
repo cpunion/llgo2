@@ -50,13 +50,86 @@ type ScanEntry struct {
 	DarwinFrameworks []string
 }
 
+const (
+	maxExportAPIMemBytes  int64 = 64 << 20 // 64 MiB in-memory cap when backed by disk
+	maxExportBexpMemBytes int64 = 64 << 20 // 64 MiB in-memory cap when backed by disk
+)
+
 // Store is a concurrency-safe two-tier (memory + optional disk) cache.
 type Store struct {
-	dir     string
-	mu      sync.RWMutex
-	scanMem map[string]*ScanEntry
-	apiMem  map[string][]frontend.SourceFile
-	bexpMem map[string][]byte
+	dir       string
+	mu        sync.RWMutex
+	scanMem   map[string]*ScanEntry
+	apiMem    map[string][]frontend.SourceFile
+	apiOrder  []string
+	apiBytes  int64
+	bexpMem   map[string][]byte
+	bexpOrder []string
+	bexpBytes int64
+}
+
+func apiFilesBytes(files []frontend.SourceFile) int64 {
+	var n int64
+	for _, f := range files {
+		n += int64(len(f.Name) + len(f.Src))
+	}
+	return n
+}
+
+func (s *Store) putAPIMemLocked(key string, files []frontend.SourceFile) {
+	if s.dir != "" {
+		sz := apiFilesBytes(files)
+		if sz > maxExportAPIMemBytes {
+			return
+		}
+		if prev, ok := s.apiMem[key]; ok {
+			s.apiBytes -= apiFilesBytes(prev)
+			s.apiMem[key] = files
+			s.apiBytes += sz
+			return
+		}
+		for s.apiBytes+sz > maxExportAPIMemBytes && len(s.apiOrder) > 0 {
+			evict := s.apiOrder[0]
+			s.apiOrder = s.apiOrder[1:]
+			if old, ok := s.apiMem[evict]; ok {
+				s.apiBytes -= apiFilesBytes(old)
+				delete(s.apiMem, evict)
+			}
+		}
+		s.apiMem[key] = files
+		s.apiOrder = append(s.apiOrder, key)
+		s.apiBytes += sz
+		return
+	}
+	s.apiMem[key] = files
+}
+
+func (s *Store) putBexpMemLocked(key string, data []byte) {
+	if s.dir != "" {
+		sz := int64(len(data))
+		if sz > maxExportBexpMemBytes {
+			return
+		}
+		if prev, ok := s.bexpMem[key]; ok {
+			s.bexpBytes -= int64(len(prev))
+			s.bexpMem[key] = data
+			s.bexpBytes += sz
+			return
+		}
+		for s.bexpBytes+sz > maxExportBexpMemBytes && len(s.bexpOrder) > 0 {
+			evict := s.bexpOrder[0]
+			s.bexpOrder = s.bexpOrder[1:]
+			if old, ok := s.bexpMem[evict]; ok {
+				s.bexpBytes -= int64(len(old))
+				delete(s.bexpMem, evict)
+			}
+		}
+		s.bexpMem[key] = data
+		s.bexpOrder = append(s.bexpOrder, key)
+		s.bexpBytes += sz
+		return
+	}
+	s.bexpMem[key] = data
 }
 
 // New opens or creates an exportcache Store rooted at dir (if dir == "",
@@ -142,7 +215,7 @@ func (s *Store) GetAPI(cacheKey string) ([]frontend.SourceFile, bool) {
 		return nil, false
 	}
 	s.mu.Lock()
-	s.apiMem[cacheKey] = files
+	s.putAPIMemLocked(cacheKey, files)
 	s.mu.Unlock()
 	return files, true
 }
@@ -155,7 +228,7 @@ func (s *Store) PutAPI(cacheKey string, sources []frontend.SourceFile) []fronten
 		return stripped
 	}
 	s.mu.Lock()
-	s.apiMem[cacheKey] = stripped
+	s.putAPIMemLocked(cacheKey, stripped)
 	s.mu.Unlock()
 	if s.dir == "" {
 		return stripped

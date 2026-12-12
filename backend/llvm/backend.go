@@ -152,19 +152,19 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 	if unit == nil {
 		return nil, fmt.Errorf("backend/llvm: nil compilation unit")
 	}
-	unit = lower.LowerRTTI(unit, lower.Options{
-		OptLevel:    opts.OptLevel,
-		GOROOTMinor: opts.GOROOTMinor,
-		HasPGOGen:   opts.PGOGenDir != "",
+	unit = lower.LowerUnit(unit, lower.UnitOptions{
+		RTTI: lower.Options{
+			OptLevel:    opts.OptLevel,
+			GOROOTMinor: opts.GOROOTMinor,
+			HasPGOGen:   opts.PGOGenDir != "",
+		},
+		Ops: lower.OpsOptions{
+			OptLevel:         opts.OptLevel,
+			EmitBitcode:      opts.EmitBitcode,
+			HasWPD:           len(opts.WPDTargets) > 0,
+			FloatToUint32Sat: opts.FloatToUint32Sat,
+		},
 	})
-	unit = lower.LowerOps(unit, lower.OpsOptions{
-		OptLevel:         opts.OptLevel,
-		EmitBitcode:      opts.EmitBitcode,
-		HasWPD:           len(opts.WPDTargets) > 0,
-		FloatToUint32Sat: opts.FloatToUint32Sat,
-	})
-	unit = lower.LowerCABI(unit)
-	unit = lower.LowerDefer(unit)
 	buf := wire.Encode(unit)
 	if len(buf) == 0 {
 		return nil, fmt.Errorf("backend/llvm: empty wire buffer")
@@ -231,7 +231,6 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 		emit_bitcode:        boolU8(opts.EmitBitcode),
 		debug_info:          boolU8(opts.DebugInfo),
 		float_to_uint32_sat: boolU8(opts.FloatToUint32Sat),
-		goroot_minor:        C.uint8_t(opts.GOROOTMinor),
 		emit_line_tables:    emitLines,
 		pgo_profile:         cPGOProf,
 		pgo_gen_dir:         cPGOGen,
@@ -366,7 +365,6 @@ func (b *Backend) CompileLL(llText string, opts backend.Options) (*backend.Resul
 		emit_bitcode:        boolU8(opts.EmitBitcode),
 		debug_info:          boolU8(opts.DebugInfo),
 		float_to_uint32_sat: boolU8(opts.FloatToUint32Sat),
-		goroot_minor:        C.uint8_t(opts.GOROOTMinor),
 		emit_line_tables:    emitLines,
 		pgo_profile:         cPGOProf,
 		pgo_gen_dir:         cPGOGen,

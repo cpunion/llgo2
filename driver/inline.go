@@ -2844,14 +2844,172 @@ func isSafeCrossPkgInlineBody(pkg *hir.Package, body *hir.FuncBody, allowIfaceCa
 	return okStmts(body.Stmts)
 }
 
-// ensureDevirtExternalDecls appends external FuncDecls (with shifted source
-// package types) for any cross-package concrete method introduced into unit by
-// closed-world RTA devirtualization that is not already declared in unit.Decls.
+// foreignTypeImporter lazily imports ONLY the transitive closure of foreign
+// TypeIDs and StrIDs actually referenced by devirtualized declarations or
+// cross-package inlined functions into unit, avoiding full foreign package
+// type/string table duplication. One instance is shared across all
+// ensureDevirtExternalDecls and importCrossPkgInlines calls for a unit.
+type foreignTypeImporter struct {
+	unit        *backend.Unit
+	dstPkgPath  string
+	cloned      bool
+	filesCloned bool
+	byPkg       map[string]*foreignPkgRemap
+}
+
+type foreignPkgRemap struct {
+	typeMap    map[hir.TypeID]hir.TypeID
+	strMap     map[hir.StrID]hir.StrID
+	fileBase   uint32
+	filesAdded bool
+}
+
+func newForeignTypeImporter(unit *backend.Unit, dstPkgPath string) *foreignTypeImporter {
+	return &foreignTypeImporter{
+		unit:       unit,
+		dstPkgPath: dstPkgPath,
+	}
+}
+
+func (im *foreignTypeImporter) ensureCloned() {
+	if im.cloned {
+		return
+	}
+	tCopy := make([]hir.TypeDesc, len(im.unit.Types))
+	copy(tCopy, im.unit.Types)
+	im.unit.Types = tCopy
+	sCopy := make([]string, len(im.unit.Strings))
+	copy(sCopy, im.unit.Strings)
+	im.unit.Strings = sCopy
+	im.cloned = true
+}
+
+func (im *foreignTypeImporter) pkgRemap(pkgPath string) *foreignPkgRemap {
+	if im.byPkg == nil {
+		im.byPkg = make(map[string]*foreignPkgRemap, 8)
+	}
+	if pm, ok := im.byPkg[pkgPath]; ok {
+		return pm
+	}
+	pm := &foreignPkgRemap{
+		typeMap: make(map[hir.TypeID]hir.TypeID, 16),
+		strMap:  make(map[hir.StrID]hir.StrID, 16),
+	}
+	im.byPkg[pkgPath] = pm
+	return pm
+}
+
+func (im *foreignTypeImporter) ensurePkgFiles(srcPkg *hir.Package, pkgPath string) uint32 {
+	if srcPkg == nil || pkgPath == im.dstPkgPath {
+		return 0
+	}
+	pm := im.pkgRemap(pkgPath)
+	if pm.filesAdded {
+		return pm.fileBase
+	}
+	if !im.filesCloned {
+		fCopy := make([]string, len(im.unit.Files))
+		copy(fCopy, im.unit.Files)
+		im.unit.Files = fCopy
+		im.filesCloned = true
+	}
+	pm.fileBase = uint32(len(im.unit.Files))
+	for _, fsid := range srcPkg.Files {
+		im.unit.Files = append(im.unit.Files, srcPkg.Str(fsid))
+	}
+	pm.filesAdded = true
+	return pm.fileBase
+}
+
+func (im *foreignTypeImporter) remapStr(srcPkg *hir.Package, pm *foreignPkgRemap, sid hir.StrID) hir.StrID {
+	if sid == 0 || srcPkg == nil || int(sid) >= len(srcPkg.Strings) {
+		return 0
+	}
+	if dst, ok := pm.strMap[sid]; ok {
+		return dst
+	}
+	im.ensureCloned()
+	dst := hir.StrID(len(im.unit.Strings))
+	im.unit.Strings = append(im.unit.Strings, srcPkg.Strings[sid])
+	pm.strMap[sid] = dst
+	return dst
+}
+
+func (im *foreignTypeImporter) remapType(srcPkg *hir.Package, pkgPath string, srcID hir.TypeID) hir.TypeID {
+	if srcID == 0 || srcPkg == nil || int(srcID) >= len(srcPkg.Types) {
+		return 0
+	}
+	if pkgPath == im.dstPkgPath {
+		return srcID
+	}
+	pm := im.pkgRemap(pkgPath)
+	if dstID, ok := pm.typeMap[srcID]; ok {
+		return dstID
+	}
+	im.ensureCloned()
+	// Reserve slot first so cyclic Go types (e.g. struct Node { Next *Node }) terminate cleanly.
+	dstID := hir.TypeID(len(im.unit.Types))
+	pm.typeMap[srcID] = dstID
+	im.unit.Types = append(im.unit.Types, hir.TypeDesc{})
+
+	td := srcPkg.Types[srcID]
+	ntd := td
+	if ntd.Name != 0 {
+		ntd.Name = im.remapStr(srcPkg, pm, ntd.Name)
+	}
+	if ntd.Key != 0 {
+		ntd.Key = im.remapType(srcPkg, pkgPath, ntd.Key)
+	}
+	if ntd.Elem != 0 {
+		ntd.Elem = im.remapType(srcPkg, pkgPath, ntd.Elem)
+	}
+	if len(td.Fields) > 0 {
+		nf := make([]hir.FieldDesc, len(td.Fields))
+		for fi, f := range td.Fields {
+			nf[fi] = f
+			if nf[fi].Name != 0 {
+				nf[fi].Name = im.remapStr(srcPkg, pm, nf[fi].Name)
+			}
+			if nf[fi].Tag != 0 {
+				nf[fi].Tag = im.remapStr(srcPkg, pm, nf[fi].Tag)
+			}
+			if nf[fi].Type != 0 {
+				nf[fi].Type = im.remapType(srcPkg, pkgPath, nf[fi].Type)
+			}
+		}
+		ntd.Fields = nf
+	}
+	if len(td.Methods) > 0 {
+		nm := make([]hir.StrID, len(td.Methods))
+		for mi, m := range td.Methods {
+			if m != 0 {
+				nm[mi] = im.remapStr(srcPkg, pm, m)
+			}
+		}
+		ntd.Methods = nm
+	}
+	if len(td.MethodTypes) > 0 {
+		nmt := make([]hir.TypeID, len(td.MethodTypes))
+		for mi, mt := range td.MethodTypes {
+			if mt != 0 {
+				nmt[mi] = im.remapType(srcPkg, pkgPath, mt)
+			}
+		}
+		ntd.MethodTypes = nmt
+	}
+	im.unit.Types[dstID] = ntd
+	return dstID
+}
+
+// ensureDevirtExternalDecls appends external FuncDecls (with lazily remapped
+// source package types) for any cross-package concrete method introduced into
+// unit by closed-world RTA devirtualization that is not already declared.
 func ensureDevirtExternalDecls(
 	unit *backend.Unit,
 	dstPkgPath string,
 	idx *crossPkgInlineIndex,
 	spec *target.Spec,
+	fti *foreignTypeImporter,
 ) {
 	if idx == nil || len(idx.uniqueIfaceDecls) == 0 || unit == nil {
 		return
@@ -2883,91 +3041,18 @@ func ensureDevirtExternalDecls(
 	}
 	sort.Strings(needed)
 
-	// Clone unit.Types & unit.Strings before appending so we never mutate reader.Pkg!
-	tCopy := make([]hir.TypeDesc, len(unit.Types))
-	copy(tCopy, unit.Types)
-	unit.Types = tCopy
-	sCopy := make([]string, len(unit.Strings))
-	copy(sCopy, unit.Strings)
-	unit.Strings = sCopy
-
-	importedBase := make(map[string]hir.TypeID)
-	ensurePkgTypes := func(t *uniqueIfaceTarget) hir.TypeID {
-		if t.pkgPath == dstPkgPath {
-			return 0
-		}
-		if base, ok := importedBase[t.pkgPath]; ok {
-			return base
-		}
-		typeBase := hir.TypeID(len(unit.Types))
-		strBase := hir.StrID(len(unit.Strings))
-		unit.Strings = append(unit.Strings, t.pkg.Strings...)
-		for _, td := range t.pkg.Types {
-			ntd := td
-			if ntd.Name != 0 {
-				ntd.Name += strBase
-			}
-			if ntd.Key != 0 {
-				ntd.Key += typeBase
-			}
-			if ntd.Elem != 0 {
-				ntd.Elem += typeBase
-			}
-			if len(td.Fields) > 0 {
-				nf := make([]hir.FieldDesc, len(td.Fields))
-				for fi, f := range td.Fields {
-					nf[fi] = f
-					if nf[fi].Name != 0 {
-						nf[fi].Name += strBase
-					}
-					if nf[fi].Tag != 0 {
-						nf[fi].Tag += strBase
-					}
-					if nf[fi].Type != 0 {
-						nf[fi].Type += typeBase
-					}
-				}
-				ntd.Fields = nf
-			}
-			if len(td.Methods) > 0 {
-				nm := make([]hir.StrID, len(td.Methods))
-				for mi, m := range td.Methods {
-					if m != 0 {
-						nm[mi] = m + strBase
-					}
-				}
-				ntd.Methods = nm
-			}
-			if len(td.MethodTypes) > 0 {
-				nmt := make([]hir.TypeID, len(td.MethodTypes))
-				for mi, mt := range td.MethodTypes {
-					if mt != 0 {
-						nmt[mi] = mt + typeBase
-					}
-				}
-				ntd.MethodTypes = nmt
-			}
-			unit.Types = append(unit.Types, ntd)
-		}
-		importedBase[t.pkgPath] = typeBase
-		return typeBase
-	}
-	shiftT := func(id, base hir.TypeID) hir.TypeID {
-		if id == 0 {
-			return 0
-		}
-		return id + base
+	if fti == nil {
+		fti = newForeignTypeImporter(unit, dstPkgPath)
 	}
 	for _, sym := range needed {
 		t := idx.uniqueIfaceDecls[sym]
-		base := ensurePkgTypes(t)
 		pTypes := make([]hir.TypeID, len(t.fs.ParamTypes))
 		for i, pt := range t.fs.ParamTypes {
-			pTypes[i] = shiftT(pt, base)
+			pTypes[i] = fti.remapType(t.pkg, t.pkgPath, pt)
 		}
 		rTypes := make([]hir.TypeID, len(t.fs.ResultTypes))
 		for i, rt := range t.fs.ResultTypes {
-			rTypes[i] = shiftT(rt, base)
+			rTypes[i] = fti.remapType(t.pkg, t.pkgPath, rt)
 		}
 		fd := backend.FuncDecl{
 			Sym:         sym,
@@ -2992,6 +3077,7 @@ func importCrossPkgInlines(
 	spec *target.Spec,
 	optLevel int,
 	maySuspendExt *coro.ExternalMaySuspend,
+	fti *foreignTypeImporter,
 ) {
 	if idx == nil || len(idx.inlineables) == 0 || optLevel < 1 {
 		return
@@ -3013,98 +3099,8 @@ func importCrossPkgInlines(
 		globalDeclared[g.Sym] = true
 	}
 
-	// Clone unit.Types & unit.Strings before appending so we never mutate reader.Pkg!
-	typesCloned := false
-	ensureCloned := func() {
-		if typesCloned {
-			return
-		}
-		tCopy := make([]hir.TypeDesc, len(unit.Types))
-		copy(tCopy, unit.Types)
-		unit.Types = tCopy
-		sCopy := make([]string, len(unit.Strings))
-		copy(sCopy, unit.Strings)
-		unit.Strings = sCopy
-		typesCloned = true
-	}
-
-	// Cache per-source-package (typeBase, strBase, fileBase) offsets in unit.
-	type pkgOffsets struct {
-		typeBase hir.TypeID
-		strBase  hir.StrID
-		fileBase uint32
-	}
-	importedPkgs := make(map[string]pkgOffsets)
-	ensureSrcPkgTypes := func(cand *inlineCandidate) pkgOffsets {
-		if off, ok := importedPkgs[cand.pkgPath]; ok {
-			return off
-		}
-		ensureCloned()
-		off := pkgOffsets{
-			typeBase: hir.TypeID(len(unit.Types)),
-			strBase:  hir.StrID(len(unit.Strings)),
-			fileBase: uint32(len(unit.Files)),
-		}
-		for _, fsid := range cand.pkg.Files {
-			unit.Files = append(unit.Files, cand.pkg.Str(fsid))
-		}
-		unit.Strings = append(unit.Strings, cand.pkg.Strings...)
-		for _, td := range cand.pkg.Types {
-			ntd := td
-			if ntd.Name != 0 {
-				ntd.Name += off.strBase
-			}
-			if ntd.Key != 0 {
-				ntd.Key += off.typeBase
-			}
-			if ntd.Elem != 0 {
-				ntd.Elem += off.typeBase
-			}
-			if len(td.Fields) > 0 {
-				nf := make([]hir.FieldDesc, len(td.Fields))
-				for fi, f := range td.Fields {
-					nf[fi] = f
-					if nf[fi].Name != 0 {
-						nf[fi].Name += off.strBase
-					}
-					if nf[fi].Tag != 0 {
-						nf[fi].Tag += off.strBase
-					}
-					if nf[fi].Type != 0 {
-						nf[fi].Type += off.typeBase
-					}
-				}
-				ntd.Fields = nf
-			}
-			if len(td.Methods) > 0 {
-				nm := make([]hir.StrID, len(td.Methods))
-				for mi, m := range td.Methods {
-					if m != 0 {
-						nm[mi] = m + off.strBase
-					}
-				}
-				ntd.Methods = nm
-			}
-			if len(td.MethodTypes) > 0 {
-				nmt := make([]hir.TypeID, len(td.MethodTypes))
-				for mi, mt := range td.MethodTypes {
-					if mt != 0 {
-						nmt[mi] = mt + off.typeBase
-					}
-				}
-				ntd.MethodTypes = nmt
-			}
-			unit.Types = append(unit.Types, ntd)
-		}
-		importedPkgs[cand.pkgPath] = off
-		return off
-	}
-
-	shiftType := func(t hir.TypeID, base hir.TypeID) hir.TypeID {
-		if t == 0 {
-			return 0
-		}
-		return t + base
+	if fti == nil {
+		fti = newForeignTypeImporter(unit, dstPkgPath)
 	}
 
 	// Ensure unit.Types has an unsafe.Pointer TypeID available for synthesized $coro signatures.
@@ -3116,7 +3112,7 @@ func importCrossPkgInlines(
 		}
 	}
 	if unitRawPtrTid == 0 {
-		ensureCloned()
+		fti.ensureCloned()
 		ptrSz := int64(8)
 		if spec != nil && spec.PointerSize > 0 {
 			ptrSz = int64(spec.PointerSize)
@@ -3260,8 +3256,10 @@ func importCrossPkgInlines(
 			continue
 		}
 		mfn.Name = cand.sym
-		if err := mir.Verify(mfn); err != nil {
-			continue
+		if mir.VerifyEnabled() {
+			if err := mir.Verify(mfn); err != nil {
+				continue
+			}
 		}
 		pOpts := pass.DefaultOptions(optLevel)
 		pOpts.Pkg = cand.pkg
@@ -3302,13 +3300,13 @@ func importCrossPkgInlines(
 			continue
 		}
 
-		off := ensureSrcPkgTypes(cand)
+		fileBase := fti.ensurePkgFiles(cand.pkg, cand.pkgPath)
 		shiftLine := func(packed uint32) uint32 {
 			fi := packed >> 20
 			if fi == 0 {
 				return packed
 			}
-			nfi := fi + off.fileBase
+			nfi := fi + fileBase
 			if nfi > 0xFFF {
 				nfi = 0xFFF
 			}
@@ -3317,11 +3315,11 @@ func importCrossPkgInlines(
 
 		shiftedParams := make([]hir.TypeID, len(cand.fs.ParamTypes))
 		for i, pt := range cand.fs.ParamTypes {
-			shiftedParams[i] = shiftType(pt, off.typeBase)
+			shiftedParams[i] = fti.remapType(cand.pkg, cand.pkgPath, pt)
 		}
 		shiftedResults := make([]hir.TypeID, len(cand.fs.ResultTypes))
 		for i, rt := range cand.fs.ResultTypes {
-			shiftedResults[i] = shiftType(rt, off.typeBase)
+			shiftedResults[i] = fti.remapType(cand.pkg, cand.pkgPath, rt)
 		}
 
 		if item.coroBridge {
@@ -3338,14 +3336,14 @@ func importCrossPkgInlines(
 			mfn = bridgeFn
 			mfn.Line = shiftLine(mfn.Line)
 			for i := range mfn.Values {
-				// Preserve unitRawPtrTid emitted by LowerCrossPkgCoroBridge; shift source package types.
+				// Preserve unitRawPtrTid emitted by LowerCrossPkgCoroBridge; remap source package types.
 				v := &mfn.Values[i]
 				if v.Op == mir.OpParam && (v.AuxInt == 0 || v.AuxInt == 1) {
 					v.Type = unitRawPtrTid
 				} else if v.Op == mir.OpConstNil && v.Type == unitRawPtrTid {
 					// Already in unit.Types space.
 				} else {
-					v.Type = shiftType(v.Type, off.typeBase)
+					v.Type = fti.remapType(cand.pkg, cand.pkgPath, v.Type)
 				}
 				v.Line = shiftLine(v.Line)
 			}
@@ -3377,9 +3375,9 @@ func importCrossPkgInlines(
 			mfn.Line = shiftLine(mfn.Line)
 			for i := range mfn.Values {
 				v := &mfn.Values[i]
-				v.Type = shiftType(v.Type, off.typeBase)
+				v.Type = fti.remapType(cand.pkg, cand.pkgPath, v.Type)
 				if v.Op == mir.OpCallClosure && v.AuxInt > 0 {
-					v.AuxInt = int64(shiftType(hir.TypeID(v.AuxInt), off.typeBase))
+					v.AuxInt = int64(fti.remapType(cand.pkg, cand.pkgPath, hir.TypeID(v.AuxInt)))
 				}
 				v.Line = shiftLine(v.Line)
 			}
@@ -3413,11 +3411,11 @@ func importCrossPkgInlines(
 			v := &mfn.Values[i]
 			if v.Op == mir.OpCall && v.AuxSym != "" {
 				if _, exists := declIdx[v.AuxSym]; !exists && !strings.HasPrefix(v.AuxSym, "__llgo2_") {
-					declareExternalFromSrcPkg(unit, cand.pkg, v.AuxSym, off.typeBase, unitRawPtrTid, spec, declIdx)
+					declareExternalFromSrcPkg(unit, cand.pkg, cand.pkgPath, v.AuxSym, fti, unitRawPtrTid, spec, declIdx)
 				}
 			} else if v.Op == mir.OpGlobalAddr && v.AuxSym != "" {
 				if !globalDeclared[v.AuxSym] {
-					declareExternalGlobalFromSrcPkg(unit, cand.pkg, v.AuxSym, off.typeBase, globalDeclared)
+					declareExternalGlobalFromSrcPkg(unit, cand.pkg, cand.pkgPath, v.AuxSym, fti, globalDeclared)
 				}
 			}
 		}
@@ -3435,18 +3433,17 @@ func importCrossPkgInlines(
 func declareExternalFromSrcPkg(
 	unit *backend.Unit,
 	srcPkg *hir.Package,
+	srcPkgPath string,
 	sym string,
-	typeBase hir.TypeID,
+	fti *foreignTypeImporter,
 	unitRawPtrTid hir.TypeID,
 	spec *target.Spec,
 	declIdx map[string]int,
 ) {
-	shift := func(ts []hir.TypeID) []hir.TypeID {
+	remapSlice := func(ts []hir.TypeID) []hir.TypeID {
 		out := make([]hir.TypeID, len(ts))
 		for i, t := range ts {
-			if t != 0 {
-				out[i] = t + typeBase
-			}
+			out[i] = fti.remapType(srcPkg, srcPkgPath, t)
 		}
 		return out
 	}
@@ -3470,8 +3467,8 @@ func declareExternalFromSrcPkg(
 			fd := backend.FuncDecl{
 				Sym:           sym,
 				GoName:        srcPkg.Str(fs.Name),
-				ParamTypes:    prependCoroParams(shift(fs.ParamTypes)),
-				ResultTypes:   shift(fs.ResultTypes),
+				ParamTypes:    prependCoroParams(remapSlice(fs.ParamTypes)),
+				ResultTypes:   remapSlice(fs.ResultTypes),
 				LinkNamespace: fs.LinkNamespace,
 				VariadicC:     (fs.Flags & hir.FlagVariadicC) != 0,
 				IsExternal:    true,
@@ -3491,8 +3488,8 @@ func declareExternalFromSrcPkg(
 		if !ex.IsGlobal && srcPkg.Str(ex.Sym) == lookupSym {
 			fd := backend.FuncDecl{
 				Sym:           sym,
-				ParamTypes:    prependCoroParams(shift(ex.ParamTypes)),
-				ResultTypes:   shift(ex.ResultTypes),
+				ParamTypes:    prependCoroParams(remapSlice(ex.ParamTypes)),
+				ResultTypes:   remapSlice(ex.ResultTypes),
 				LinkNamespace: ex.LinkNamespace,
 				VariadicC:     (ex.Flags & hir.FlagVariadicC) != 0,
 				IsExternal:    true,
@@ -3512,7 +3509,7 @@ func declareExternalFromSrcPkg(
 		if isCoroSym {
 			aliasSym += "$coro"
 		}
-		declareExternalFromSrcPkg(unit, srcPkg, aliasSym, typeBase, unitRawPtrTid, spec, declIdx)
+		declareExternalFromSrcPkg(unit, srcPkg, srcPkgPath, aliasSym, fti, unitRawPtrTid, spec, declIdx)
 		if ai, ok := declIdx[aliasSym]; ok {
 			fd := unit.Decls[ai]
 			fd.Sym = sym
@@ -3531,16 +3528,14 @@ func declareExternalFromSrcPkg(
 func declareExternalGlobalFromSrcPkg(
 	unit *backend.Unit,
 	srcPkg *hir.Package,
+	srcPkgPath string,
 	sym string,
-	typeBase hir.TypeID,
+	fti *foreignTypeImporter,
 	globalDeclared map[string]bool,
 ) {
 	for _, g := range srcPkg.Globals {
 		if srcPkg.Str(g.Sym) == sym {
-			gt := g.Type
-			if gt != 0 {
-				gt += typeBase
-			}
+			gt := fti.remapType(srcPkg, srcPkgPath, g.Type)
 			unit.Globals = append(unit.Globals, backend.GlobalDecl{
 				Sym:        sym,
 				Type:       gt,
@@ -3552,10 +3547,7 @@ func declareExternalGlobalFromSrcPkg(
 	}
 	for _, ex := range srcPkg.Externals {
 		if ex.IsGlobal && srcPkg.Str(ex.Sym) == sym {
-			gt := ex.GlobalType
-			if gt != 0 {
-				gt += typeBase
-			}
+			gt := fti.remapType(srcPkg, srcPkgPath, ex.GlobalType)
 			unit.Globals = append(unit.Globals, backend.GlobalDecl{
 				Sym:        sym,
 				Type:       gt,

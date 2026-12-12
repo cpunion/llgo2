@@ -18,40 +18,7 @@ const (
 // computeLoopBlocks returns a boolean slice indicating which basic blocks belong
 // to at least one CFG cycle (i.e. can execute more than once in a single call).
 func computeLoopBlocks(fn *mir.Func) []bool {
-	nb := len(fn.Blocks)
-	inLoop := make([]bool, nb)
-	if nb == 0 {
-		return inLoop
-	}
-	visited := make([]bool, nb)
-	stack := make([]mir.BlockID, 0, nb)
-	for start := 0; start < nb; start++ {
-		for j := range visited {
-			visited[j] = false
-		}
-		stack = stack[:0]
-		for _, s := range fn.Blocks[start].Succs {
-			if int(s) < nb && !visited[s] {
-				visited[s] = true
-				stack = append(stack, s)
-			}
-		}
-		for len(stack) > 0 {
-			cur := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			if int(cur) == start {
-				inLoop[start] = true
-				break
-			}
-			for _, s := range fn.Blocks[cur].Succs {
-				if int(s) < nb && !visited[s] {
-					visited[s] = true
-					stack = append(stack, s)
-				}
-			}
-		}
-	}
-	return inLoop
+	return mir.ComputeCycleBlocks(fn)
 }
 
 // runEscape performs intra-function (with optional cross-package parameter
@@ -69,18 +36,35 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 		return
 	}
 
-	// Tag NoScan on all stack/heap allocations whose Go type has no GC pointers.
+	// Tag NoScan on all stack/heap allocations whose Go type has no GC pointers,
+	// and check whether the function contains any escapable candidate ops.
+	hasCandidate := false
 	for i := range fn.Values {
 		v := &fn.Values[i]
-		if v.Op != mir.OpAlloc && v.Op != mir.OpHeapAlloc {
-			continue
-		}
-		if int(v.Type) < len(types) && v.Type != 0 && !types[v.Type].HasPointers {
-			if v.Flags&mir.FlagNoScan == 0 {
-				v.Flags |= mir.FlagNoScan
-				stats.NoScanTagged++
+		switch v.Op {
+		case mir.OpAlloc:
+			if int(v.Type) < len(types) && v.Type != 0 && !types[v.Type].HasPointers {
+				if v.Flags&mir.FlagNoScan == 0 {
+					v.Flags |= mir.FlagNoScan
+					stats.NoScanTagged++
+				}
 			}
+			hasCandidate = true
+		case mir.OpHeapAlloc:
+			if int(v.Type) < len(types) && v.Type != 0 && !types[v.Type].HasPointers {
+				if v.Flags&mir.FlagNoScan == 0 {
+					v.Flags |= mir.FlagNoScan
+					stats.NoScanTagged++
+				}
+			}
+			hasCandidate = true
+		case mir.OpSliceMake, mir.OpSliceAppend, mir.OpMapMake, mir.OpMakeInterface,
+			mir.OpMakeClosure, mir.OpConvert:
+			hasCandidate = true
 		}
+	}
+	if !hasCandidate {
+		return
 	}
 
 	// Build use lists and block ownership over flat arena values.

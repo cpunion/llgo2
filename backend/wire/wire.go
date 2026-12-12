@@ -16,8 +16,8 @@ import (
 
 // Magic and Version identify the Low-MIR wire format consumed by cshim_emit.cpp.
 const (
-	Magic   = "LL2MIR\x00\x0c"
-	Version = uint32(12)
+	Magic   = "LL2MIR\x00\x0d"
+	Version = uint32(13)
 )
 
 // Target capability bits precomputed once in Go from target.Spec and consumed
@@ -42,29 +42,21 @@ const (
 // Defined-function classification bits precomputed once in Go and carried on
 // each WireFunc (synchronized with llgo2::FuncFlags in cshim_internal.h).
 const (
-	FuncFlagPkgInit       uint32 = 1 << 0
-	FuncFlagStartupSec    uint32 = 1 << 1
-	FuncFlagLinkOnceODR   uint32 = 1 << 2
-	FuncFlagCoroEntryWrap uint32 = 1 << 3
-	FuncFlagCoroWrapper   uint32 = 1 << 4
-	FuncFlagTailWrapper   uint32 = 1 << 5
-	FuncFlagDeferFwdWrap  uint32 = 1 << 6
-	FuncFlagDeferRecover  uint32 = 1 << 7
-	FuncFlagIfaceWrapper  uint32 = 1 << 8
-	FuncFlagPromotedIface uint32 = 1 << 9
-	FuncFlagCompactCoro   uint32 = 1 << 10
-	FuncFlagCoroBridge    uint32 = 1 << 11
-	FuncFlagCoroAux       uint32 = 1 << 12
-	FuncFlagInitLike      uint32 = 1 << 13
-	FuncFlagHasUnsafe     uint32 = 1 << 14
-	FuncFlagInlineHint    uint32 = 1 << 15
-	FuncFlagHugeInit      uint32 = 1 << 16
-	FuncFlagMedInit       uint32 = 1 << 17
-	FuncFlagGiantSetjmp   uint32 = 1 << 18
-	FuncFlagGiantSingleBB uint32 = 1 << 19
-	FuncFlagOpsLowered    uint32 = 1 << 20
-	FuncFlagDeferLowered  uint32 = 1 << 21
-	FuncFlagCoroHasDefer  uint32 = 1 << 22
+	FuncFlagStartupSec    uint32 = 1 << 0
+	FuncFlagLinkOnceODR   uint32 = 1 << 1
+	FuncFlagCoroEntryWrap uint32 = 1 << 2
+	FuncFlagCoroWrapper   uint32 = 1 << 3
+	FuncFlagTailWrapper   uint32 = 1 << 4
+	FuncFlagDeferFwdWrap  uint32 = 1 << 5
+	FuncFlagIfaceWrapper  uint32 = 1 << 6
+	FuncFlagPromotedIface uint32 = 1 << 7
+	FuncFlagHasUnsafe     uint32 = 1 << 8
+	FuncFlagInlineHint    uint32 = 1 << 9
+	FuncFlagHugeInit      uint32 = 1 << 10
+	FuncFlagMedInit       uint32 = 1 << 11
+	FuncFlagGiantSetjmp   uint32 = 1 << 12
+	FuncFlagGiantSingleBB uint32 = 1 << 13
+	FuncFlagCoroHasDefer  uint32 = 1 << 14
 )
 
 func computeTargetCaps(spec *target.Spec) uint32 {
@@ -123,47 +115,21 @@ func computeTargetCaps(spec *target.Spec) uint32 {
 	return caps
 }
 
-func isPkgInitSym(name string) bool {
-	end := len(name)
-	if hash := strings.LastIndexByte(name, '#'); hash >= 0 && hash+1 < end {
-		allDigits := true
-		for k := hash + 1; k < end; k++ {
-			if name[k] < '0' || name[k] > '9' {
-				allDigits = false
-				break
-			}
-		}
-		if allDigits {
-			end = hash
-		}
-	}
-	return end > 5 && name[end-5:end] == ".init"
-}
-
 func computeFuncFlags(wfName string, decl *backend.FuncDecl, declSyms map[string]bool) uint32 {
 	fnName := wfName
 	isCoro := false
 	isCoroResume := false
-	isCoroCold := false
 	if decl != nil {
 		if decl.Sym != "" {
 			fnName = decl.Sym
 		}
 		isCoro = decl.IsCoro
 		isCoroResume = decl.IsCoroResume
-		isCoroCold = decl.IsCoroCold
 	}
 	var flags uint32
-	if isPkgInitSym(wfName) {
-		flags |= FuncFlagPkgInit
-	}
 	if strings.HasSuffix(fnName, ".init") || strings.HasSuffix(fnName, ".init$coro") || strings.Contains(fnName, ".init.") ||
 		(decl != nil && decl.StartupSection) {
 		flags |= FuncFlagStartupSec
-	}
-	if strings.HasSuffix(fnName, ".init") || strings.Contains(fnName, ".init.") ||
-		strings.HasSuffix(wfName, ".init") || strings.Contains(wfName, ".init.") {
-		flags |= FuncFlagInitLike
 	}
 	baseName := fnName
 	switch {
@@ -205,23 +171,11 @@ func computeFuncFlags(wfName string, decl *backend.FuncDecl, declSyms map[string
 		strings.HasSuffix(wfName, "$iface") {
 		flags |= FuncFlagDeferFwdWrap
 	}
-	if strings.Contains(wfName, ".defer_rec$") {
-		flags |= FuncFlagDeferRecover
-	}
 	if strings.HasSuffix(wfName, "$iface") || strings.HasSuffix(fnName, "$iface") {
 		flags |= FuncFlagIfaceWrapper
 		if strings.Contains(wfName, "$prom$") {
 			flags |= FuncFlagPromotedIface
 		}
-	}
-	if isCoro && !isCoroCold && strings.HasSuffix(fnName, "$coro") {
-		flags |= FuncFlagCompactCoro
-		if len(wfName) >= 5 && !declSyms[wfName[:len(wfName)-5]+"$resume"] {
-			flags |= FuncFlagCoroBridge
-		}
-	}
-	if strings.Contains(fnName, "$gentry") || strings.Contains(fnName, "$alloc") || strings.Contains(fnName, "$gspawn") {
-		flags |= FuncFlagCoroAux
 	}
 	if decl != nil {
 		if decl.HasUnsafeOp {
@@ -252,7 +206,14 @@ func computeFuncFlags(wfName string, decl *backend.FuncDecl, declSyms map[string
 // Encode serializes unit into a flat, little-endian binary buffer optimized
 // for sequential, zero-copy decoding in C++20.
 func Encode(unit *backend.Unit) []byte {
+	est := 256 + len(unit.Types)*32 + len(unit.Globals)*48 + len(unit.Decls)*48
+	for _, fn := range unit.Funcs {
+		if fn != nil {
+			est += 64 + len(fn.Values)*40 + len(fn.Args)*4 + len(fn.Blocks)*32
+		}
+	}
 	var w bytes.Buffer
+	w.Grow(est)
 	w.WriteString(Magic)
 	writeU32(&w, Version)
 	writeStr(&w, unit.PkgPath)
@@ -267,10 +228,6 @@ func Encode(unit *backend.Unit) []byte {
 	}
 	entryFlags |= (unit.RuntimeInitFlags & 0x1F) << 1
 	w.WriteByte(entryFlags)
-	writeU32(&w, uint32(len(unit.InitSyms)))
-	for _, s := range unit.InitSyms {
-		writeStr(&w, s)
-	}
 	writeU32(&w, uint32(len(unit.Files)))
 	for _, f := range unit.Files {
 		writeStr(&w, f)
@@ -282,47 +239,20 @@ func Encode(unit *backend.Unit) []byte {
 		}
 		return ""
 	}
-	// 1. Type table (including struct field layouts + exact GC ptrdata/bitmap + RTTI names/tags).
+	// 1. Type table (structural layout + debug type names only; RTTI & GC metadata
+	//    are already lowered into globals by mir/lower).
 	writeU32(&w, uint32(len(unit.Types)))
-	for i, td := range unit.Types {
+	for _, td := range unit.Types {
 		w.WriteByte(byte(td.Kind))
 		w.WriteByte(byte(td.CallConv))
 		writeStr(&w, strOf(td.Name))
 		writeI64(&w, td.Size)
-		writeI64(&w, td.Align)
-		writeU32(&w, uint32(td.Key))
 		writeU32(&w, uint32(td.Elem))
 		writeI64(&w, td.Len)
-		var ptrData int64
-		var bitmap uint64
-		if i < len(unit.TypeGC) {
-			ptrData = unit.TypeGC[i].PtrData
-			bitmap = unit.TypeGC[i].Bitmap
-		} else {
-			ptrData = td.PtrBytes
-		}
-		writeI64(&w, ptrData)
-		writeI64(&w, int64(bitmap))
 		writeU32(&w, uint32(len(td.Fields)))
 		for _, f := range td.Fields {
 			writeU32(&w, uint32(f.Type))
 			writeI64(&w, f.Offset)
-			writeStr(&w, strOf(f.Name))
-			writeStr(&w, strOf(f.Tag))
-			if f.Embedded {
-				w.WriteByte(1)
-			} else {
-				w.WriteByte(0)
-			}
-		}
-		writeU32(&w, uint32(len(td.Methods)))
-		for mi, m := range td.Methods {
-			writeStr(&w, strOf(m))
-			var mt hir.TypeID
-			if mi < len(td.MethodTypes) {
-				mt = td.MethodTypes[mi]
-			}
-			writeU32(&w, uint32(mt))
 		}
 	}
 
@@ -407,9 +337,6 @@ func Encode(unit *backend.Unit) []byte {
 		if d.IsExternal {
 			flags |= 1 << 1
 		}
-		if d.ABI != nil {
-			flags |= 1 << 2
-		}
 		if d.HasClosureEnv {
 			flags |= 1 << 3
 		}
@@ -463,9 +390,6 @@ func Encode(unit *backend.Unit) []byte {
 		if d.FramePointerAll {
 			flags3 |= 1 << 2
 		}
-		if d.StartupSection {
-			flags3 |= 1 << 3
-		}
 		var nByVal uint32
 		for _, bv := range d.CByValTypes {
 			if bv != 0 {
@@ -518,24 +442,9 @@ func Encode(unit *backend.Unit) []byte {
 			writeU32(&w, uint32(rt))
 		}
 		writeU64(&w, d.NoEscapeParamMask)
-		if d.ABI != nil {
-			w.WriteByte(byte(d.ABI.Return.Kind))
-			w.WriteByte(byte(len(d.ABI.Return.CoerceRegs)))
-			for _, rk := range d.ABI.Return.CoerceRegs {
-				w.WriteByte(byte(rk))
-			}
-			writeU32(&w, uint32(len(d.ABI.Params)))
-			for _, p := range d.ABI.Params {
-				w.WriteByte(byte(p.Kind))
-				w.WriteByte(byte(len(p.CoerceRegs)))
-				for _, rk := range p.CoerceRegs {
-					w.WriteByte(byte(rk))
-				}
-			}
-		}
 	}
 
-	// 3b. Pre-lowered RTTI / vtable / GC descriptor symbol tables (from mir/lower).
+	// 3b. Pre-lowered RTTI symbol table (used only by SIMDToArch).
 	if unit.RTTILowered {
 		w.WriteByte(1)
 		// Sparse RTypeRefs: count of non-empty entries, then (tid u32, sym str, addend i64).
@@ -551,42 +460,6 @@ func Encode(unit *backend.Unit) []byte {
 				writeU32(&w, uint32(tid))
 				writeStr(&w, ref.Sym)
 				writeI64(&w, ref.Addend)
-			}
-		}
-		// Dense VTableRefs (matching VTables indices).
-		writeU32(&w, uint32(len(unit.VTableRefs)))
-		for _, ref := range unit.VTableRefs {
-			writeStr(&w, ref.Sym)
-			if ref.Sym != "" {
-				writeI64(&w, ref.Addend)
-			}
-		}
-		// Sparse GCDataRefs.
-		var nGCD uint32
-		for _, sym := range unit.GCDataRefs {
-			if sym != "" {
-				nGCD++
-			}
-		}
-		writeU32(&w, nGCD)
-		for tid, sym := range unit.GCDataRefs {
-			if sym != "" {
-				writeU32(&w, uint32(tid))
-				writeStr(&w, sym)
-			}
-		}
-		// Sparse GCElemRefs.
-		var nGCE uint32
-		for _, sym := range unit.GCElemRefs {
-			if sym != "" {
-				nGCE++
-			}
-		}
-		writeU32(&w, nGCE)
-		for tid, sym := range unit.GCElemRefs {
-			if sym != "" {
-				writeU32(&w, uint32(tid))
-				writeStr(&w, sym)
 			}
 		}
 	} else {
@@ -614,12 +487,6 @@ func Encode(unit *backend.Unit) []byte {
 			d = declByGoName[fn.Name]
 		}
 		ff := computeFuncFlags(fn.Name, d, declSyms)
-		if unit.OpsLowered {
-			ff |= FuncFlagOpsLowered
-		}
-		if unit.DeferLowered {
-			ff |= FuncFlagDeferLowered
-		}
 		encodeFunc(&w, fn, ff)
 	}
 

@@ -21,12 +21,12 @@ static bool tryEmitGoAtomicIntrinsic(
     auto& ul = fctx.ul;
     if (nArgs == 0) return false;
     const bool singleThreaded = (ul.is_wasm || ul.is_embedded || ul.word_size < 8);
-    const std::string& sym = wv.aux_sym;
-    const bool isSync = sym.rfind("sync/atomic.", 0) == 0;
-    const bool isRT = !isSync && (sym.rfind("internal/runtime/atomic.", 0) == 0 ||
-                                  sym.rfind("runtime/internal/atomic.", 0) == 0);
+    llvm::StringRef sym = wv.aux_sym;
+    const bool isSync = sym.starts_with("sync/atomic.");
+    const bool isRT = !isSync && (sym.starts_with("internal/runtime/atomic.") ||
+                                  sym.starts_with("runtime/internal/atomic."));
     if (!isSync && !isRT) return false;
-    std::string fn = isSync ? sym.substr(12) : sym.substr(24);
+    llvm::StringRef fn = isSync ? sym.substr(12) : sym.substr(24);
 
     auto* sess = fctx.sess;
     auto& builder = fctx.builder;
@@ -247,13 +247,13 @@ static bool tryEmitGoAtomicIntrinsic(
         {"Or8", AK_Or, AW_8, llvm::AtomicOrdering::SequentiallyConsistent, false},
     };
     static const auto kSyncMap = []() {
-        std::unordered_map<std::string, const AtomicSpec*> m;
-        for (const auto& s : kSyncAtomics) m.emplace(s.name, &s);
+        llvm::StringMap<const AtomicSpec*> m;
+        for (const auto& s : kSyncAtomics) m.try_emplace(s.name, &s);
         return m;
     }();
     static const auto kRTMap = []() {
-        std::unordered_map<std::string, const AtomicSpec*> m;
-        for (const auto& s : kRTAtomics) m.emplace(s.name, &s);
+        llvm::StringMap<const AtomicSpec*> m;
+        for (const auto& s : kRTAtomics) m.try_emplace(s.name, &s);
         return m;
     }();
     const auto& tbl = isSync ? kSyncMap : kRTMap;
@@ -287,7 +287,7 @@ static llvm::Value* emitDynamicLLVMIntrinsic(
     llvm::Module& mod,
     llvm::IRBuilder<>& builder,
     llgo2::UnitLowering& ul,
-    const std::string& sym,
+    llvm::StringRef sym,
     llvm::SmallVectorImpl<llvm::Value*>& rawArgs,
     llvm::Type* lty,
     uint32_t retTypeID,
@@ -299,9 +299,8 @@ static llvm::Value* emitDynamicLLVMIntrinsic(
 
     // Fast path for memory intrinsics (accept both 3-arg and 4-arg Go declarations).
     if (rawArgs.size() >= 3) {
-        auto isMemIntr = [&](const char* pfx) {
-            size_t n = std::strlen(pfx);
-            return sym == pfx || (sym.size() > n && sym.compare(0, n, pfx) == 0 && sym[n] == '.');
+        auto isMemIntr = [&](llvm::StringRef pfx) {
+            return sym == pfx || (sym.size() > pfx.size() && sym.starts_with(pfx) && sym[pfx.size()] == '.');
         };
         bool isSet = isMemIntr("llvm.memset");
         bool isMove = !isSet && isMemIntr("llvm.memmove");
@@ -326,16 +325,16 @@ static llvm::Value* emitDynamicLLVMIntrinsic(
     // Lookup intrinsic ID (try exact name first, then strip explicit overload suffixes).
     llvm::Intrinsic::ID intrID = llvm::Intrinsic::lookupIntrinsicID(sym);
     if (intrID == llvm::Intrinsic::not_intrinsic) {
-        std::string cand = sym;
+        llvm::StringRef cand = sym;
         while (intrID == llvm::Intrinsic::not_intrinsic) {
             auto dot = cand.rfind('.');
-            if (dot == std::string::npos || dot <= 4) break;
-            cand.resize(dot);
+            if (dot == llvm::StringRef::npos || dot <= 4) break;
+            cand = cand.slice(0, dot);
             intrID = llvm::Intrinsic::lookupIntrinsicID(cand);
         }
     }
     if (intrID == llvm::Intrinsic::not_intrinsic) {
-        if (errOut) *errOut = "unknown LLVM intrinsic: " + sym;
+        if (errOut) *errOut = "unknown LLVM intrinsic: " + sym.str();
         return nullptr;
     }
 
@@ -344,15 +343,15 @@ static llvm::Value* emitDynamicLLVMIntrinsic(
     if (auto* bb = builder.GetInsertBlock()) {
         if (auto* curFn = bb->getParent()) {
             const char* reqFeat = nullptr;
-            if (sym.rfind("llvm.aarch64.crc32", 0) == 0) reqFeat = "+crc";
-            else if (sym.rfind("llvm.aarch64.crypto.aes", 0) == 0) reqFeat = "+aes";
-            else if (sym.rfind("llvm.aarch64.crypto.sha3", 0) == 0) reqFeat = "+sha3";
-            else if (sym.rfind("llvm.aarch64.crypto.sha", 0) == 0) reqFeat = "+sha2";
-            else if (sym.rfind("llvm.x86.sse42.", 0) == 0) reqFeat = "+sse4.2,+crc32";
-            else if (sym.rfind("llvm.x86.avx2.", 0) == 0) reqFeat = "+avx2,+avx";
-            else if (sym.rfind("llvm.x86.avx.", 0) == 0) reqFeat = "+avx";
-            else if (sym.rfind("llvm.x86.aesni.", 0) == 0) reqFeat = "+aes,+sse2";
-            else if (sym.rfind("llvm.x86.sha", 0) == 0) reqFeat = "+sha,+sse2";
+            if (sym.starts_with("llvm.aarch64.crc32")) reqFeat = "+crc";
+            else if (sym.starts_with("llvm.aarch64.crypto.aes")) reqFeat = "+aes";
+            else if (sym.starts_with("llvm.aarch64.crypto.sha3")) reqFeat = "+sha3";
+            else if (sym.starts_with("llvm.aarch64.crypto.sha")) reqFeat = "+sha2";
+            else if (sym.starts_with("llvm.x86.sse42.")) reqFeat = "+sse4.2,+crc32";
+            else if (sym.starts_with("llvm.x86.avx2.")) reqFeat = "+avx2,+avx";
+            else if (sym.starts_with("llvm.x86.avx.")) reqFeat = "+avx";
+            else if (sym.starts_with("llvm.x86.aesni.")) reqFeat = "+aes,+sse2";
+            else if (sym.starts_with("llvm.x86.sha")) reqFeat = "+sha,+sse2";
             if (reqFeat) {
                 std::string cur = curFn->hasFnAttribute("target-features")
                                       ? curFn->getFnAttribute("target-features").getValueAsString().str()
@@ -442,7 +441,7 @@ static llvm::Value* emitDynamicLLVMIntrinsic(
     }
 
     if (!intrFn) {
-        if (errOut) *errOut = "LLVM intrinsic signature mismatch for: " + sym;
+        if (errOut) *errOut = "LLVM intrinsic signature mismatch for: " + sym.str();
         return nullptr;
     }
 
@@ -745,7 +744,7 @@ bool emit_intrinsic_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
         std::string asmText;
         uint32_t a0 = fctx.arg_of(wv, 0);
         if (a0 < wf.values.size() && wf.values[a0].op == OpConstString) {
-            asmText = wf.values[a0].aux_sym;
+            asmText = wf.values[a0].aux_sym.str();
         }
         bool hasExplicitConstraints = false;
         std::string explicitConstraints;
@@ -753,7 +752,7 @@ bool emit_intrinsic_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
             uint32_t a1 = fctx.arg_of(wv, 1);
             if (a1 < wf.values.size() && wf.values[a1].op == OpConstString) {
                 hasExplicitConstraints = true;
-                explicitConstraints = wf.values[a1].aux_sym;
+                explicitConstraints = wf.values[a1].aux_sym.str();
             }
         }
         bool nonEmptyRet = lty && !lty->isVoidTy() && !(lty->isStructTy() && lty->getStructNumElements() == 0);
@@ -844,7 +843,7 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
 
     // Lower cross-package `//go:linkname ... llvm.*` calls via dynamic LLVM 22 intrinsic resolver.
     uint16_t n_call_args_pre = wv.arg_len > 0 ? wv.arg_len - 1 : 0;
-    if (wv.aux_sym.rfind("llvm.", 0) == 0) {
+    if (wv.aux_sym.starts_with("llvm.")) {
         llvm::SmallVector<llvm::Value*, 8> rawArgs;
         rawArgs.reserve(n_call_args_pre);
         for (uint16_t ai = 0; ai < n_call_args_pre; ai++) {
@@ -1279,8 +1278,8 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
     } else {
         callee = ul.getOrDeclareRuntime(wv.aux_sym);
     }
-    if (!callee && wv.aux_sym.rfind("simd/archsimd.", 0) == 0 &&
-        wv.aux_sym.size() > 7 && wv.aux_sym.compare(wv.aux_sym.size() - 7, 7, ".String") == 0 &&
+    if (!callee && wv.aux_sym.starts_with("simd/archsimd.") &&
+        wv.aux_sym.ends_with(".String") &&
         wv.arg_len >= 2 && llvals[fctx.arg_of(wv, 0)]) {
         auto* ft = llvm::FunctionType::get(ul.stringStructTy(), {llvals[fctx.arg_of(wv, 0)]->getType()}, false);
         callee = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, wv.aux_sym, &mod);
@@ -1292,7 +1291,7 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
             builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_panic_nil"));
             return true;
         }
-        llgo2::set_err(err_out, "llgo2_compile_unit: unresolved callee " + wv.aux_sym);
+        llgo2::set_err(err_out, "llgo2_compile_unit: unresolved callee " + wv.aux_sym.str());
         return false;
     }
     uint16_t n_call_args = wv.arg_len > 0 ? wv.arg_len - 1 : 0;

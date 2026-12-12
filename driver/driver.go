@@ -467,7 +467,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			if lr, hit := req.Session.LookupHIR(aid); hit {
 				stateMu.Lock()
 				if hirReaders[impPath] == nil {
-					depHIRs[impPath] = lr.Pkg
+					if depHIRs != nil {
+						depHIRs[impPath] = lr.Pkg
+					}
 					hirReaders[impPath] = lr
 				}
 				stateMu.Unlock()
@@ -478,7 +480,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 					req.Session.StoreHIR(aid, blob)
 					stateMu.Lock()
 					if hirReaders[impPath] == nil {
-						depHIRs[impPath] = lr.Pkg
+						if depHIRs != nil {
+							depHIRs[impPath] = lr.Pkg
+						}
 						hirReaders[impPath] = lr
 					}
 					stateMu.Unlock()
@@ -514,11 +518,24 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		entryPath = pkgs[len(pkgs)-1].ImportPath
 	}
 
+	phase1Workers := runtime.GOMAXPROCS(0)
+	if v := strings.TrimSpace(os.Getenv("LLGO2_JOBS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n < phase1Workers {
+			phase1Workers = n
+		}
+	}
+	if req.Session != nil && req.Session.Workers > 0 && req.Session.Workers < phase1Workers {
+		phase1Workers = req.Session.Workers
+	}
+	if phase1Workers < 1 {
+		phase1Workers = 1
+	}
+
 	// Phase 1: Parallel Frontend + Unified HIR DAG.
 	// Cache-hit packages defer decoding .llgounified until actually needed
 	// (either as a direct/referenced dep of a cache-miss package, or on a
 	// reachability cache miss), eliminating ~90% of warm-build HIR I/O.
-	hirErr := builddag.Run(context.Background(), dagNodes, 0, func(ctx context.Context, impPath string) error {
+	hirErr := builddag.Run(context.Background(), dagNodes, phase1Workers, func(ctx context.Context, impPath string) error {
 		pf := pkgByPath[impPath]
 		aid := actionIDs[impPath]
 
@@ -670,6 +687,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	if hirErr != nil {
 		return stats, hirErr
 	}
+	stateMu.Lock()
+	depHIRs = nil // Only needed during Phase 1 HIR construction.
+	stateMu.Unlock()
 	isFreestandingTarget := req.Target != nil && (req.Target.IsWasm() || req.Target.Embedded)
 	ltoLinker, hasLTOLinker := req.Backend.(backend.LTOLinker)
 	useLTO := req.Opts.EnableLTO && !isFreestandingTarget && hasLTOLinker && !req.CompileOnly && req.Opts.Sanitizer == ""
@@ -1155,6 +1175,21 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		maySuspendIdx = coro.BuildMaySuspendIndex(hirReaders, reachRep, compilerBinarySalt(), coroDebugWriter("LLGO2_DEBUG_MAYSUSPEND"))
 	}
 
+	// Release Phase-1 ASTs / types2.Info for all packages that do not need Plan 9
+	// assembly translation in Phase 3, keeping peak memory bounded during codegen.
+	anyCodegenAsm := false
+	for _, n := range codegenNodes {
+		if pf := pkgByPath[n.ID]; pf != nil && pf.HasAsmFiles() {
+			anyCodegenAsm = true
+		} else {
+			delete(checkedByPath, n.ID)
+		}
+	}
+	if !anyCodegenAsm {
+		checkedByPath = nil
+		imp = nil
+	}
+
 	tReach := time.Now()
 	cgWorkers := runtime.GOMAXPROCS(0)
 	if v := strings.TrimSpace(os.Getenv("LLGO2_JOBS")); v != "" {
@@ -1170,8 +1205,12 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		llvmSemCap = 1
 	}
 	llvmSem := make(chan struct{}, llvmSemCap)
+	mirSem := make(chan struct{}, llvmSemCap)
 	if req.Session != nil && req.Session.Sem != nil {
 		llvmSem = req.Session.Sem
+		if req.Session.MIRSem != nil {
+			mirSem = req.Session.MIRSem
+		}
 		if req.Session.Workers > 0 && req.Session.Workers < cgWorkers {
 			cgWorkers = req.Session.Workers
 		}
@@ -1340,6 +1379,10 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			}
 			tPkgStart := time.Now()
 			// Cache miss: MIR -> passes -> LLVM 22 object emission (ONLY reachable functions)!
+			// Gate MIR construction + sharding with mirSem (released before acquiring llvmSem
+			// so concurrent BuildModule calls in a BuildSession stay within memory budgets
+			// without nesting semaphores).
+			mirSem <- struct{}{}
 			extra := unitBuildExtra{
 				stringOverrides:            pkgStrOverrides[impPath],
 				disableExportedIfaceEscape: isSharedStdPkg(pf),
@@ -1349,6 +1392,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			}
 			unit, uerr := buildBackendUnit(reader, req.Target, false, int(req.Opts.OptLevel), pruneReflect, keepFuncs, keepVTs, prunedInitStmts, inlineIdx, extra)
 			if uerr != nil {
+				<-mirSem
 				return nil, uerr
 			}
 			tPkgMIR := time.Now()
@@ -1388,6 +1432,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			} else {
 				shards = []*backend.Unit{unit}
 			}
+			numFuncs := len(unit.Funcs)
+			unit = nil
+			<-mirSem
 
 			objBlobs := make([][]byte, len(shards))
 			if len(shards) == 1 {
@@ -1437,7 +1484,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			if profDetail && time.Since(tPkgStart) >= 30*time.Millisecond {
 				fmt.Fprintf(os.Stderr, "  [cg] %-32s total=%4dms mir=%3dms llvm=%4dms funcs=%d shards=%d\n",
 					pf.ImportPath, time.Since(tPkgStart).Milliseconds(), tPkgMIR.Sub(tPkgStart).Milliseconds(),
-					time.Since(tPkgMIR).Milliseconds(), len(unit.Funcs), len(shards))
+					time.Since(tPkgMIR).Milliseconds(), numFuncs, len(shards))
 			}
 
 			if cache != nil {
@@ -1520,6 +1567,20 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		return stats, cgErr
 	}
 	tCodegen := time.Now()
+
+	// Precompute ThinLTO devirt targets if needed, then release all Phase 1-3
+	// compiler IR / HIR / analysis tables before ThinLTO and native linking.
+	var ltoWPDTargets map[string][]string
+	if useLTO && reachRep != nil && !req.Opts.DebugInfo {
+		ltoWPDTargets = collectWholeProgramDevirtTargets(hirReaders, reachRep)
+	}
+	checkedByPath = nil
+	imp = nil
+	inlineIdx = nil
+	maySuspendIdx = nil
+	reachRep = nil
+	hirReaders = nil
+	hirOnceByPath = nil
 
 	stats.TotalPackages = 0
 	var objFiles []string
@@ -1683,10 +1744,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			bcFiles = append(bcFiles, rt.bcPaths...)
 		}
 		if len(bcFiles) > 0 {
-			var wpdTargets map[string][]string
-			if reachRep != nil && !req.Opts.DebugInfo {
-				wpdTargets = collectWholeProgramDevirtTargets(hirReaders, reachRep)
-			}
+			wpdTargets := ltoWPDTargets
 			ltoOutDir := filepath.Join(tmpDir, "lto_objs")
 			ltoCacheDir := ""
 			if req.CacheDir != "" {

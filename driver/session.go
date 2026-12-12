@@ -21,14 +21,19 @@ import (
 type BuildSession struct {
 	ExpStore          *exportcache.Store
 	Sem               chan struct{}
+	MIRSem            chan struct{}
 	Workers           int
 	SharedStdlibCache bool
 
 	hirMu    sync.RWMutex
 	hirBlobs map[string][]byte
+	hirOrder []string
+	hirBytes int64
 
 	reachMu    sync.RWMutex
 	reachBlobs map[string][]byte
+	reachOrder []string
+	reachBytes int64
 
 	objMu     sync.Mutex
 	objFlight map[string]*objFlightCall
@@ -36,6 +41,11 @@ type BuildSession struct {
 	rtMu     sync.Mutex
 	rtFlight map[string]*rtFlightCall
 }
+
+const (
+	maxSessionHIRBytes   int64 = 256 << 20 // 256 MiB cap for in-memory HIR blobs
+	maxSessionReachBytes int64 = 64 << 20  // 64 MiB cap for in-memory reach plans
+)
 
 type objFlightCall struct {
 	done  chan struct{}
@@ -75,6 +85,7 @@ func NewBuildSession(cacheDir string, workers int, sharedStdlibCache bool) *Buil
 	return &BuildSession{
 		ExpStore:          exp,
 		Sem:               make(chan struct{}, workers),
+		MIRSem:            make(chan struct{}, workers),
 		Workers:           workers,
 		SharedStdlibCache: sharedStdlibCache,
 		hirBlobs:          make(map[string][]byte, 256),
@@ -103,13 +114,30 @@ func (s *BuildSession) LookupHIR(aid string) (*hir.Reader, bool) {
 	return r, true
 }
 
-// StoreHIR caches an immutable encoded HIR blob in memory.
+// StoreHIR caches an immutable encoded HIR blob in memory, enforcing a FIFO byte budget.
 func (s *BuildSession) StoreHIR(aid string, blob []byte) {
-	if s == nil || aid == "" || len(blob) == 0 {
+	if s == nil || aid == "" || len(blob) == 0 || int64(len(blob)) > maxSessionHIRBytes {
 		return
 	}
 	s.hirMu.Lock()
+	if prev, exists := s.hirBlobs[aid]; exists {
+		s.hirBytes -= int64(len(prev))
+		s.hirBlobs[aid] = blob
+		s.hirBytes += int64(len(blob))
+		s.hirMu.Unlock()
+		return
+	}
+	for s.hirBytes+int64(len(blob)) > maxSessionHIRBytes && len(s.hirOrder) > 0 {
+		evict := s.hirOrder[0]
+		s.hirOrder = s.hirOrder[1:]
+		if b, ok := s.hirBlobs[evict]; ok {
+			s.hirBytes -= int64(len(b))
+			delete(s.hirBlobs, evict)
+		}
+	}
 	s.hirBlobs[aid] = blob
+	s.hirOrder = append(s.hirOrder, aid)
+	s.hirBytes += int64(len(blob))
 	s.hirMu.Unlock()
 }
 
@@ -124,13 +152,30 @@ func (s *BuildSession) LookupReach(key string) ([]byte, bool) {
 	return b, ok
 }
 
-// StoreReach caches a serialized reachability plan in memory.
+// StoreReach caches a serialized reachability plan in memory, enforcing a FIFO byte budget.
 func (s *BuildSession) StoreReach(key string, data []byte) {
-	if s == nil || key == "" || len(data) == 0 {
+	if s == nil || key == "" || len(data) == 0 || int64(len(data)) > maxSessionReachBytes {
 		return
 	}
 	s.reachMu.Lock()
+	if prev, exists := s.reachBlobs[key]; exists {
+		s.reachBytes -= int64(len(prev))
+		s.reachBlobs[key] = data
+		s.reachBytes += int64(len(data))
+		s.reachMu.Unlock()
+		return
+	}
+	for s.reachBytes+int64(len(data)) > maxSessionReachBytes && len(s.reachOrder) > 0 {
+		evict := s.reachOrder[0]
+		s.reachOrder = s.reachOrder[1:]
+		if b, ok := s.reachBlobs[evict]; ok {
+			s.reachBytes -= int64(len(b))
+			delete(s.reachBlobs, evict)
+		}
+	}
 	s.reachBlobs[key] = data
+	s.reachOrder = append(s.reachOrder, key)
+	s.reachBytes += int64(len(data))
 	s.reachMu.Unlock()
 }
 

@@ -353,7 +353,7 @@ func (rw *funcRewriter) lowerSliceMake(v *mir.Value, origArgs []mir.ValueID) mir
 	}
 	sliceTid := v.Type
 	if sliceTid == 0 {
-		sliceTid = l.tidSliceU8
+		sliceTid = l.sliceU8Tid()
 	}
 
 	if (v.Flags & mir.FlagZeroAppend) != 0 {
@@ -768,7 +768,7 @@ func (rw *funcRewriter) lowerSliceSub(v *mir.Value, origArgs []mir.ValueID) mir.
 		newPtr := rw.emitSelect(isZeroCap, base, offPtr, l.tidUnsafePtr)
 		resTid := v.Type
 		if resTid == 0 {
-			resTid = l.tidSliceU8
+			resTid = l.sliceU8Tid()
 		}
 		return rw.emitPack(resTid, newPtr, newLen, newCap)
 	}
@@ -1041,7 +1041,7 @@ func (rw *funcRewriter) lowerMapMake(v *mir.Value, origArgs []mir.ValueID) mir.V
 			if grpSize <= 512 && grpAlign <= 16 &&
 				slotP.size == slotSize && len(slotOffs) >= 2 && slotOffs[1] == elemOff &&
 				grpP.size == grpSize && len(grpOffs) >= 2 && grpOffs[1] == slotsOff {
-				mapAI := rw.emitEntryAlloca(l.tidStackMapH, 8, "smap.hdr", false)
+				mapAI := rw.emitEntryAlloca(l.stackMapHTid(), 8, "smap.hdr", false)
 				grpAI := rw.emitEntryAlloca(groupTid, grpAlign, "smap.grp", false)
 				hintV := rw.emitConstInt(l.tidI64, 0)
 				if len(origArgs) >= 2 {
@@ -1109,7 +1109,7 @@ func (rw *funcRewriter) lowerMapGet(v *mir.Value, origArgs []mir.ValueID) mir.Va
 		elemPtr := rw.emitMapKeyCall(mapTid, mapRT, mp, kv, kvTid, valTid, "runtime.mapaccess1", false, l.tidUnsafePtr)
 		return rw.emitLoad(elemPtr, valTid)
 	}
-	resPair := rw.emitMapKeyCall(mapTid, mapRT, mp, kv, kvTid, valTid, "runtime.mapaccess2", false, l.tidTuplePtrB)
+	resPair := rw.emitMapKeyCall(mapTid, mapRT, mp, kv, kvTid, valTid, "runtime.mapaccess2", false, l.tuplePtrBTid())
 	slotPtr := rw.emit(mir.OpExtractTuple, l.tidUnsafePtr, 0, "", 0, resPair)
 	found := rw.emit(mir.OpExtractTuple, l.tidBool, 1, "", 0, resPair)
 	savedMem := rw.curMem
@@ -1201,7 +1201,7 @@ func (rw *funcRewriter) lowerMapIterNext(v *mir.Value, origArgs []mir.ValueID) m
 	kTid := td.Fields[0].Type
 	vTid := td.Fields[1].Type
 	it := rw.dataArg(origArgs[0])
-	pair := rw.emitCall("runtime.llgo2MapIterNext", l.tidTuplePtrP, it)
+	pair := rw.emitCall("runtime.llgo2MapIterNext", l.tuplePtrPTid(), it)
 	kPtr := rw.emit(mir.OpExtractTuple, l.tidUnsafePtr, 0, "", 0, pair)
 	vPtr := rw.emit(mir.OpExtractTuple, l.tidUnsafePtr, 1, "", 0, pair)
 	ok := rw.emit(mir.OpCmpNeq, l.tidBool, 0, "", 0, kPtr, rw.emitConstNil(l.tidUnsafePtr))
@@ -1361,8 +1361,9 @@ func (rw *funcRewriter) lowerChanSelect(v *mir.Value, origArgs []mir.ValueID) mi
 		tid  hir.TypeID
 	}
 	var sendScratches []selSendScratch
+	selectCaseTid := l.selectCaseTid()
 	if ncases > 0 {
-		arrTid := l.internArray(l.tidSelectCase, int64(ncases))
+		arrTid := l.internArray(selectCaseTid, int64(ncases))
 		casesArrTid = arrTid
 		casesArr = rw.emitEntryAlloca(arrTid, 0, "sel.cases", true)
 		for k := 0; k < ncases; k++ {
@@ -1393,15 +1394,15 @@ func (rw *funcRewriter) lowerChanSelect(v *mir.Value, origArgs []mir.ValueID) mi
 					okPtr = rw.dataArg(oOld)
 				}
 			}
-			cPtr := rw.emitPtrIndex(casesArr, rw.emitConstInt(l.tidInt, int64(k)), l.tidSelectCase)
-			rw.emitStore(rw.emitFieldAddr(cPtr, 0, l.tidSelectCase), chV)
-			rw.emitStore(rw.emitFieldAddr(cPtr, 1, l.tidSelectCase), elemPtr)
-			rw.emitStore(rw.emitFieldAddr(cPtr, 2, l.tidSelectCase), okPtr)
+			cPtr := rw.emitPtrIndex(casesArr, rw.emitConstInt(l.tidInt, int64(k)), selectCaseTid)
+			rw.emitStore(rw.emitFieldAddr(cPtr, 0, selectCaseTid), chV)
+			rw.emitStore(rw.emitFieldAddr(cPtr, 1, selectCaseTid), elemPtr)
+			rw.emitStore(rw.emitFieldAddr(cPtr, 2, selectCaseTid), okPtr)
 			var sendFlag int64
 			if isSend {
 				sendFlag = 1
 			}
-			rw.emitStore(rw.emitFieldAddr(cPtr, 3, l.tidSelectCase), rw.emitConstInt(l.tidI64, sendFlag))
+			rw.emitStore(rw.emitFieldAddr(cPtr, 3, selectCaseTid), rw.emitConstInt(l.tidI64, sendFlag))
 		}
 		casesPtr = casesArr
 	}
@@ -1642,7 +1643,7 @@ func (rw *funcRewriter) lowerUnsafeSlice(v *mir.Value, origArgs []mir.ValueID) m
 	}
 	resTid := v.Type
 	if resTid == 0 {
-		resTid = l.tidSliceU8
+		resTid = l.sliceU8Tid()
 	}
 	return rw.emitPack(resTid, p, nW, capW)
 }

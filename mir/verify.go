@@ -1,6 +1,100 @@
 package mir
 
-import "fmt"
+import (
+	"fmt"
+	"os"
+)
+
+var verifyMIREnabled = os.Getenv("LLGO2_VERIFY_MIR") == "1"
+
+// VerifyEnabled reports whether optional post-pass MIR verification is enabled
+// (controlled by LLGO2_VERIFY_MIR=1). Unit tests may call Verify directly.
+func VerifyEnabled() bool {
+	return verifyMIREnabled
+}
+
+// ComputeCycleBlocks returns a boolean slice indicating which basic blocks belong
+// to at least one CFG cycle (i.e. can execute more than once in a single call),
+// computed in linear O(B + E) time via iterative Tarjan SCC.
+func ComputeCycleBlocks(f *Func) []bool {
+	nb := len(f.Blocks)
+	inCycle := make([]bool, nb)
+	if nb == 0 {
+		return inCycle
+	}
+	disc := make([]int, nb)
+	low := make([]int, nb)
+	onStack := make([]bool, nb)
+	sccStack := make([]int, 0, nb)
+	type frame struct {
+		u    int
+		next int
+	}
+	dfs := make([]frame, 0, nb)
+	timer := 0
+
+	for root := 0; root < nb; root++ {
+		if disc[root] != 0 {
+			continue
+		}
+		timer++
+		disc[root] = timer
+		low[root] = timer
+		onStack[root] = true
+		sccStack = append(sccStack, root)
+		dfs = append(dfs, frame{u: root, next: 0})
+
+		for len(dfs) > 0 {
+			top := &dfs[len(dfs)-1]
+			u := top.u
+			succs := f.Blocks[u].Succs
+			if top.next < len(succs) {
+				v := int(succs[top.next])
+				top.next++
+				if v < 0 || v >= nb {
+					continue
+				}
+				if v == u {
+					inCycle[u] = true
+				}
+				if disc[v] == 0 {
+					timer++
+					disc[v] = timer
+					low[v] = timer
+					onStack[v] = true
+					sccStack = append(sccStack, v)
+					dfs = append(dfs, frame{u: v, next: 0})
+				} else if onStack[v] && disc[v] < low[u] {
+					low[u] = disc[v]
+				}
+			} else {
+				dfs = dfs[:len(dfs)-1]
+				if len(dfs) > 0 {
+					p := dfs[len(dfs)-1].u
+					if low[u] < low[p] {
+						low[p] = low[u]
+					}
+				}
+				if low[u] == disc[u] {
+					start := len(sccStack) - 1
+					for sccStack[start] != u {
+						start--
+					}
+					comp := sccStack[start:]
+					sccStack = sccStack[:start]
+					isMulti := len(comp) > 1
+					for _, w := range comp {
+						onStack[w] = false
+						if isMulti {
+							inCycle[w] = true
+						}
+					}
+				}
+			}
+		}
+	}
+	return inCycle
+}
 
 // Verify performs formal structural, CFG, SSA dominance, Phi arity, and
 // explicit memory-token verification over f. Every middle-end pass must

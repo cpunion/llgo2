@@ -12,11 +12,6 @@
 
 namespace llgo2 {
 
-bool str_ends_with(const std::string& s, const char* suf) {
-    size_t sl = std::strlen(suf);
-    return s.size() >= sl && s.compare(s.size() - sl, sl, suf) == 0;
-}
-
 llvm::Value* FuncEmitCtx::tryGetExistingTlsPtr() {
     if (llfn) {
         if (llvm::Argument* tlsArg = findCoroTlsArg(*llfn, /*requireLiveUse=*/false)) {
@@ -158,12 +153,12 @@ int llgo2_compile_unit(llgo2_session* sess,
     std::memset(out, 0, sizeof(*out));
 
     WireReader r{mir_buf, mir_len, 0, true};
-    if (mir_len < 12 || std::memcmp(mir_buf, "LL2MIR\x00\x0c", 8) != 0) {
+    if (mir_len < 12 || std::memcmp(mir_buf, "LL2MIR\x00\x0d", 8) != 0) {
         llgo2::set_err(err_out, "llgo2_compile_unit: invalid Low-MIR wire magic");
         return -1;
     }
     r.pos = 8;
-    if (r.u32() != 12) {
+    if (r.u32() != 13) {
         llgo2::set_err(err_out, "llgo2_compile_unit: unsupported wire version");
         return -1;
     }
@@ -176,101 +171,30 @@ int llgo2_compile_unit(llgo2_session* sess,
     uint8_t entry_flags = r.u8();
     bool entry_main_is_coro = (entry_flags & 1u) != 0;
     uint8_t rt_init_flags = (entry_flags >> 1) & 0x1Fu;
-    uint32_t n_inits = r.u32();
-    std::vector<std::string> init_syms(n_inits);
-    for (uint32_t i = 0; i < n_inits; i++) init_syms[i] = r.str();
     uint32_t n_files = r.u32();
-    std::vector<std::string> unit_files(n_files);
-    for (uint32_t i = 0; i < n_files; i++) unit_files[i] = r.str();
+    std::vector<llvm::StringRef> unit_files(n_files);
+    for (uint32_t i = 0; i < n_files; i++) unit_files[i] = r.strRef();
 
     llvm::Module mod(pkg_path, sess->ctx);
     llgo2::session_set_module_layout(sess, mod, triple_str);
 
     UnitLowering ul(sess->ctx, mod, ptr_size, word_size, target_caps);
-    ul.goroot_minor = (opts && opts->goroot_minor > 0) ? opts->goroot_minor : 27;
 
-    // 1. Decode types (including exact GC ptrdata + bitmap + RTTI names/tags).
+    // 1. Decode types (structural layout + debug names; RTTI & GC metadata are lowered in Go).
     uint32_t n_types = r.u32();
     ul.types.resize(n_types);
     for (uint32_t i = 0; i < n_types; i++) {
         ul.types[i].kind = r.u8();
         ul.types[i].call_conv = r.u8();
-        ul.types[i].name = r.str();
+        ul.types[i].name = r.strRef();
         ul.types[i].size = r.i64();
-        ul.types[i].align = r.i64();
-        ul.types[i].key = r.u32();
         ul.types[i].elem = r.u32();
         ul.types[i].length = r.i64();
-        ul.types[i].ptr_data = r.i64();
-        ul.types[i].bitmap = static_cast<uint64_t>(r.i64());
         uint32_t nf = r.u32();
         ul.types[i].fields.resize(nf);
         for (uint32_t j = 0; j < nf; j++) {
             ul.types[i].fields[j].type = r.u32();
             ul.types[i].fields[j].offset = r.i64();
-            ul.types[i].fields[j].name = r.str();
-            ul.types[i].fields[j].tag = r.str();
-            ul.types[i].fields[j].embedded = r.u8() != 0;
-        }
-        uint32_t nm = r.u32();
-        ul.types[i].methods.resize(nm);
-        ul.types[i].method_types.resize(nm);
-        for (uint32_t j = 0; j < nm; j++) {
-            ul.types[i].methods[j] = r.str();
-            ul.types[i].method_types[j] = r.u32();
-        }
-    }
-
-    // On wasm32-wide-go (PointerSize=4, GoWordSize=8), Go's logical layout gives
-    // pointers/interfaces 8-byte word slots, whereas LLVM IR lays out structs with
-    // physical 4-byte `ptr` fields. Recompute exact physical GC (ptr_data, bitmap)
-    // from LLVM's DataLayout so GCLinear traces every pointer at its real byte offset.
-    if (ul.ptr_size > 0 && ul.word_size > 0 && ul.ptr_size != ul.word_size) {
-        const llvm::DataLayout& dl = mod.getDataLayout();
-        const uint64_t psz = static_cast<uint64_t>(ul.ptr_size);
-        std::function<void(llvm::Type*, uint64_t, uint64_t&, uint64_t&, int)> scanTy;
-        scanTy = [&](llvm::Type* ty, uint64_t baseOff, uint64_t& maxEnd, uint64_t& bm, int depth) {
-            if (!ty || !ty->isSized() || depth > 64) return;
-            if (ty->isPointerTy()) {
-                uint64_t w = baseOff / psz;
-                if (w < 64) bm |= (1ULL << w);
-                if (baseOff + psz > maxEnd) maxEnd = baseOff + psz;
-                return;
-            }
-            if (auto* st = llvm::dyn_cast<llvm::StructType>(ty)) {
-                const llvm::StructLayout* sl = dl.getStructLayout(st);
-                for (unsigned fi = 0; fi < st->getNumElements(); fi++) {
-                    scanTy(st->getElementType(fi), baseOff + sl->getElementOffset(fi), maxEnd, bm, depth + 1);
-                }
-                return;
-            }
-            if (auto* at = llvm::dyn_cast<llvm::ArrayType>(ty)) {
-                uint64_t n = at->getNumElements();
-                if (n == 0) return;
-                llvm::Type* et = at->getElementType();
-                uint64_t elemEnd = 0, elemBM = 0;
-                scanTy(et, 0, elemEnd, elemBM, depth + 1);
-                if (elemEnd == 0) return;
-                uint64_t esz = dl.getTypeAllocSize(et);
-                uint64_t lastEnd = baseOff + (n - 1) * esz + elemEnd;
-                if (lastEnd > maxEnd) maxEnd = lastEnd;
-                for (uint64_t ei = 0; ei < n; ei++) {
-                    uint64_t off = baseOff + ei * esz;
-                    if (off >= 64 * psz) break;
-                    uint64_t dummyEnd = 0;
-                    scanTy(et, off, dummyEnd, bm, depth + 1);
-                }
-            }
-        };
-        for (uint32_t i = 1; i < n_types; i++) {
-            uint8_t k = ul.types[i].kind;
-            if (k == TypeVoid || k == TypeInvalid || k == TypeSignature) continue;
-            llvm::Type* llTy = ul.toLLVMType(i);
-            if (!llTy || !llTy->isSized()) continue;
-            uint64_t maxEnd = 0, bm = 0;
-            scanTy(llTy, 0, maxEnd, bm, 0);
-            ul.types[i].ptr_data = static_cast<int64_t>(maxEnd);
-            ul.types[i].bitmap = bm;
         }
     }
 
@@ -280,14 +204,14 @@ int llgo2_compile_unit(llgo2_session* sess,
         uint32_t offset = 0;
         uint8_t kind = 0; // 0 = RelocAbsPtr, 1 = RelocRel32
         bool target_is_func = false;
-        std::string sym;
-        std::string str;
+        llvm::StringRef sym;
+        llvm::StringRef str;
         int64_t addend = 0;
-        std::string rel_base_sym;
+        llvm::StringRef rel_base_sym;
         int64_t rel_base_addend = 0;
     };
     struct DecodedGlobal {
-        std::string sym;
+        llvm::StringRef sym;
         uint32_t tid = 0;
         bool is_ext = false;
         bool coalesce_link = false;
@@ -306,9 +230,9 @@ int llgo2_compile_unit(llgo2_session* sess,
     auto* i32TyTop = llvm::Type::getInt32Ty(sess->ctx);
     auto* i64TyTop = llvm::Type::getInt64Ty(sess->ctx);
     auto* ptrTyTop = llvm::PointerType::getUnqual(sess->ctx);
-    std::unordered_map<std::string, llvm::Constant*> globalStrCache;
+    llvm::StringMap<llvm::Constant*> globalStrCache;
 
-    auto resolveSymPtr = [&](const std::string& sym, int64_t addend, bool isFunc) -> llvm::Constant* {
+    auto resolveSymPtr = [&](llvm::StringRef sym, int64_t addend, bool isFunc) -> llvm::Constant* {
         if (sym.empty()) return llvm::ConstantPointerNull::get(ptrTyTop);
         llvm::Constant* base = nullptr;
         if (isFunc) {
@@ -453,7 +377,7 @@ int llgo2_compile_unit(llgo2_session* sess,
     decoded_globals.reserve(n_globals);
     for (uint32_t i = 0; i < n_globals; i++) {
         DecodedGlobal dg;
-        dg.sym = r.str();
+        dg.sym = r.strRef();
         dg.tid = r.u32();
         uint8_t gflags = r.u8();
         dg.is_ext = (gflags & 1u) != 0;
@@ -482,10 +406,10 @@ int llgo2_compile_unit(llgo2_session* sess,
             uint8_t rflags = r.u8();
             rel.kind = (rflags & 1u) != 0 ? 1u : 0u;
             rel.target_is_func = (rflags & 2u) != 0;
-            rel.sym = r.str();
-            rel.str = r.str();
+            rel.sym = r.strRef();
+            rel.str = r.strRef();
             if ((rflags & 4u) != 0) rel.addend = r.i64();
-            if ((rflags & 8u) != 0) rel.rel_base_sym = r.str();
+            if ((rflags & 8u) != 0) rel.rel_base_sym = r.strRef();
             if ((rflags & 16u) != 0) rel.rel_base_addend = r.i64();
         }
         if (dg.tid == 0) {
@@ -543,13 +467,13 @@ int llgo2_compile_unit(llgo2_session* sess,
         decoded_globals.push_back(std::move(dg));
     }
 
-    // 3. Decode & declare functions (with explicit CallConv + cabi.Signature lowering).
-    std::unordered_set<std::string> avail_ext_syms;
+    // 3. Decode & declare functions (with explicit CallConv + lowered C-ABI attrs).
+    llvm::StringSet<> avail_ext_syms;
     uint32_t n_decls = r.u32();
     for (uint32_t i = 0; i < n_decls; i++) {
         WireDecl d;
-        d.sym = r.str();
-        d.go_name = r.str();
+        d.sym = r.strRef();
+        d.go_name = r.strRef();
         d.link_ns = r.u8();
         d.call_conv = r.u8();
         uint8_t flags = r.u8();
@@ -557,7 +481,6 @@ int llgo2_compile_unit(llgo2_session* sess,
         uint8_t flags3 = r.u8();
         d.variadic_c = (flags & 1) != 0;
         d.is_external = (flags & 2) != 0;
-        d.has_abi = (flags & 4) != 0;
         d.has_closure_env = (flags & 8) != 0;
         d.available_externally = (flags & 16) != 0;
         d.no_inline = (flags & 32) != 0;
@@ -572,7 +495,6 @@ int llgo2_compile_unit(llgo2_session* sess,
         d.hidden = (flags3 & 1) != 0;
         d.opt_for_size = (flags3 & 2) != 0;
         d.frame_pointer_all = (flags3 & 4) != 0;
-        d.startup_section = (flags3 & 8) != 0;
         if ((flags3 & 16) != 0) {
             d.ctor_priority = r.u16();
         }
@@ -591,12 +513,12 @@ int llgo2_compile_unit(llgo2_session* sess,
             d.eh_unwind_block = r.u32();
         }
         if ((flags & 64) != 0) {
-            d.target_features = r.str();
+            d.target_features = r.strRef();
         }
         if ((flags & 128) != 0) {
-            d.wasm_import_module = r.str();
-            d.wasm_import_name = r.str();
-            d.wasm_export_name = r.str();
+            d.wasm_import_module = r.strRef();
+            d.wasm_import_name = r.strRef();
+            d.wasm_export_name = r.strRef();
         }
         if (d.available_externally) {
             avail_ext_syms.insert(d.sym);
@@ -608,18 +530,6 @@ int llgo2_compile_unit(llgo2_session* sess,
         d.result_types.resize(n_rt);
         for (uint32_t j = 0; j < n_rt; j++) d.result_types[j] = r.u32();
         d.no_escape_mask = r.u64();
-        if (d.has_abi) {
-            // Skip legacy unlowered ABI payload if present (LowerCABI clears d.ABI).
-            (void)r.u8();
-            uint8_t n_rregs = r.u8();
-            for (uint8_t k = 0; k < n_rregs; k++) (void)r.u8();
-            uint32_t n_pabi = r.u32();
-            for (uint32_t j = 0; j < n_pabi; j++) {
-                (void)r.u8();
-                uint8_t n_pregs = r.u8();
-                for (uint8_t k = 0; k < n_pregs; k++) (void)r.u8();
-            }
-        }
 
         if (ul.funcs_by_sym.count(d.sym)) continue;
 
@@ -879,30 +789,15 @@ int llgo2_compile_unit(llgo2_session* sess,
     }
 
     // 3b. Decode pre-lowered RTTI symbol table (used by SIMDToArch; all other
-    //     RTTI/vtable/GC refs are already lowered into OpGlobalAddr by mir/lower.LowerOps).
+    //     RTTI/vtable/GC refs are already lowered into OpGlobalAddr by mir/lower).
     uint8_t rtti_lowered = r.u8();
     if (rtti_lowered != 0) {
         uint32_t n_rt = r.u32();
         for (uint32_t i = 0; i < n_rt; i++) {
             uint32_t tid = r.u32();
-            std::string sym = r.str();
+            llvm::StringRef sym = r.strRef();
             int64_t addend = r.i64();
             ul.rtype_by_tid[tid] = resolveSymPtr(sym, addend, false);
-        }
-        uint32_t n_vt = r.u32();
-        for (uint32_t vi = 0; vi < n_vt; vi++) {
-            std::string sym = r.str();
-            if (!sym.empty()) (void)r.i64();
-        }
-        uint32_t n_gcd = r.u32();
-        for (uint32_t i = 0; i < n_gcd; i++) {
-            (void)r.u32();
-            (void)r.str();
-        }
-        uint32_t n_gce = r.u32();
-        for (uint32_t i = 0; i < n_gce; i++) {
-            (void)r.u32();
-            (void)r.str();
         }
     }
     auto* ptrTy = ptrTyTop;
@@ -924,7 +819,7 @@ int llgo2_compile_unit(llgo2_session* sess,
         dib = std::make_unique<llvm::DIBuilder>(mod);
         diFiles.reserve(unit_files.size());
         for (const auto& uf : unit_files) {
-            diFiles.push_back(dib->createFile(uf.empty() ? (pkg_path + ".go") : uf, ""));
+            diFiles.push_back(dib->createFile(uf.empty() ? llvm::StringRef(pkg_path + ".go") : uf, ""));
         }
         diFile = !diFiles.empty() ? diFiles[0] : dib->createFile(pkg_path + ".go", ".");
         dib->createCompileUnit(
@@ -947,7 +842,7 @@ int llgo2_compile_unit(llgo2_session* sess,
         uint64_t wordBits = static_cast<uint64_t>(ul.word_size) * 8;
         if (tid > 0 && tid < ul.types.size()) {
             const auto& td = ul.types[tid];
-            std::string tname = td.name;
+            llvm::StringRef tname = td.name;
             switch (td.kind) {
                 case TypeBool:
                     res = dib->createBasicType(tname.empty() ? "bool" : tname, 8, llvm::dwarf::DW_ATE_boolean);
@@ -1011,7 +906,7 @@ int llgo2_compile_unit(llgo2_session* sess,
     uint32_t n_funcs = r.u32();
     for (uint32_t fi = 0; fi < n_funcs; fi++) {
         WireFunc wf;
-        wf.name = r.str();
+        wf.name = r.strRef();
         wf.line = r.u32();
         wf.decl_flags = r.u32();
         uint32_t n_vals = r.u32();
@@ -1022,7 +917,7 @@ int llgo2_compile_unit(llgo2_session* sess,
             v.op = r.u16();
             v.type = r.u32();
             v.aux_int = r.i64();
-            v.aux_sym = r.str();
+            v.aux_sym = r.strRef();
             v.arg_off = r.u32();
             v.arg_len = r.u16();
             v.flags = r.u32();
@@ -1036,7 +931,7 @@ int llgo2_compile_unit(llgo2_session* sess,
         wf.blocks.resize(n_blks);
         for (uint32_t i = 0; i < n_blks; i++) {
             auto& b = wf.blocks[i];
-            b.label = r.str();
+            b.label = r.strRef();
             uint32_t np = r.u32();
             b.preds.resize(np);
             for (uint32_t j = 0; j < np; j++) b.preds[j] = r.u32();
@@ -1148,13 +1043,6 @@ int llgo2_compile_unit(llgo2_session* sess,
                 (v.aux_sym == "runtime.Caller" || v.aux_sym == "runtime.Callers" ||
                  v.aux_sym == "runtime.Stack" || v.aux_sym == "runtime/debug.Stack")) {
                 has_caller_introspect = true;
-            }
-            if (!has_unsafe_op && (dflags & FuncFlagOpsLowered) == 0 &&
-                (v.op == OpUnsafeAdd || v.op == OpUnsafeSlice || v.op == OpUnsafeData ||
-                 v.op == OpUnsafeString || v.op == OpForeignCall ||
-                 (v.type < ul.types.size() &&
-                  (ul.types[v.type].kind == TypeUnsafePtr || ul.types[v.type].kind == TypeUintptr)))) {
-                has_unsafe_op = true;
             }
         }
         bool is_defer_fwd_wrapper = ul.isNativeGoGC() && (dflags & FuncFlagDeferFwdWrap) != 0;
@@ -1326,18 +1214,9 @@ int llgo2_compile_unit(llgo2_session* sess,
         std::vector<uint32_t> valDataUseCount(n_vals, 0);
         auto opHasTrailingMem = [](uint16_t op) -> bool {
             switch (op) {
-                case OpAlloc: case OpHeapAlloc: case OpLoad: case OpStore: case OpWriteBarrier:
-                case OpCall: case OpForeignCall: case OpCallClosure: case OpCallIndirect: case OpIfaceInvoke:
-                case OpIntrinsic: case OpSIMD: case OpGoSpawn:
-                case OpSliceMake: case OpSliceAppend: case OpSliceAppendSlice:
-                case OpMapMake: case OpMapGet: case OpMapSet: case OpMapDelete: case OpMapLen:
-                case OpMapIterInit: case OpMapIterNext:
-                case OpChanMake: case OpChanSend: case OpChanRecv:
-                case OpChanTrySend: case OpChanTryRecv: case OpChanSelect: case OpChanClose:
-                case OpTypeAssert: case OpCopy: case OpClear:
-                case OpStringConcat: case OpStringEq: case OpUnsafeSlice: case OpUnsafeString:
-                case OpDeferPush: case OpDeferRun: case OpPanic: case OpRecover:
-                case OpCoroSuspend: case OpPreemptCheck:
+                case OpAlloc: case OpLoad: case OpStore: case OpWriteBarrier:
+                case OpCall: case OpForeignCall: case OpCallClosure: case OpCallIndirect:
+                case OpIntrinsic: case OpSIMD: case OpGoSpawn: case OpPreemptCheck:
                     return true;
                 default:
                     return false;
@@ -1366,14 +1245,14 @@ int llgo2_compile_unit(llgo2_session* sess,
         std::vector<uint32_t> storeCopySrc(n_vals, kNoValue);
         std::vector<llvm::Value*> callSRetSlot(n_vals, nullptr);
         // Helper: check if mem token stMem equals ldMem or only advanced via pure
-        // fresh allocations (OpAlloc / OpHeapAlloc), which cannot alias any existing ptr.
+        // fresh stack allocations (OpAlloc), which cannot alias any existing ptr.
         auto sameOrFreshAllocMem = [&](uint32_t stMem, uint32_t ldMem) -> bool {
             uint32_t cur = stMem;
             for (int depth = 0; depth < 16; depth++) {
                 if (cur == ldMem) return true;
                 if (cur >= n_vals) return false;
                 const auto& mv = wf.values[cur];
-                if ((mv.op == OpAlloc || mv.op == OpHeapAlloc) && mv.arg_len >= 1) {
+                if (mv.op == OpAlloc && mv.arg_len >= 1) {
                     cur = wf.args[mv.arg_off + mv.arg_len - 1];
                     continue;
                 }
@@ -1575,14 +1454,6 @@ int llgo2_compile_unit(llgo2_session* sess,
             }
         }
 
-        // Emit a fresh single-use entry-block scratch alloca per op so LLVM
-        // SROA/InstCombine::visitAllocSite stays O(1) per alloca (pooling one
-        // alloca across hundreds of ops triggers O(U^2) WeakTrackingVH scans).
-        auto getScratchAlloca = [&](llvm::Type* ty, int /*slot*/ = 0) -> llvm::AllocaInst* {
-            llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
-            return eb.CreateAlloca(ty);
-        };
-
         // Lower basic blocks in Reverse Post-Order (RPO) from entry block 0 so
         // every dominating block (including coroutine continuation blocks appended
         // after original CFG blocks) is lowered before every dominated block.
@@ -1657,12 +1528,9 @@ int llgo2_compile_unit(llgo2_session* sess,
                     case OpForeignCall:
                     case OpIntrinsic:
                     case OpGoSpawn:
-                    case OpDeferRun:
                     case OpDiv:
                     case OpRem:
                     case OpConvert:
-                    case OpPanic:
-                    case OpRecover:
                     case OpPreemptCheck:
                     case OpSIMD:
                         return true;
@@ -1719,7 +1587,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                         llvals[vid] = llvm::ConstantInt::get(llvm::Type::getInt1Ty(sess->ctx), wv.aux_int != 0 ? 1 : 0);
                         break;
                     case OpConstFloat: {
-                        double fv = std::strtod(wv.aux_sym.c_str(), nullptr);
+                        double fv = std::strtod(wv.aux_sym.str().c_str(), nullptr);
                         if (!lty->isFloatingPointTy()) {
                             lty = llvm::Type::getDoubleTy(sess->ctx);
                         }
@@ -1729,9 +1597,9 @@ int llgo2_compile_unit(llgo2_session* sess,
                     case OpConstComplex: {
                         double re = 0.0, im = 0.0;
                         auto comma = wv.aux_sym.find(',');
-                        if (comma != std::string::npos) {
-                            re = std::strtod(wv.aux_sym.substr(0, comma).c_str(), nullptr);
-                            im = std::strtod(wv.aux_sym.substr(comma + 1).c_str(), nullptr);
+                        if (comma != llvm::StringRef::npos) {
+                            re = std::strtod(wv.aux_sym.substr(0, comma).str().c_str(), nullptr);
+                            im = std::strtod(wv.aux_sym.substr(comma + 1).str().c_str(), nullptr);
                         }
                         auto* cty = (lty == ul.complex64StructTy()) ? ul.complex64StructTy() : ul.complex128StructTy();
                         auto* ety = cty->getElementType(0);
@@ -1806,7 +1674,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                         } else if (wv.aux_sym == ".panic.frame") {
                             fctx.panic_frame_alloca = ai;
                         }
-                        if (wv.aux_sym.rfind(".coro.ret", 0) == 0) {
+                        if (wv.aux_sym.starts_with(".coro.ret")) {
                             // Survive ThinLTO DiscardValueNames so late GC lowering always elides
                             // rooting write-only-on-exit coroutine return slots, and skip Block-0
                             // zero-init since `.coro.ret*` is strictly written before StatusDone
@@ -1905,7 +1773,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                         if (basePtr && lty->isStructTy()) {
                             auto* st = llvm::cast<llvm::StructType>(lty);
                             if (wv.aux_int < 0 || static_cast<unsigned>(wv.aux_int) >= st->getNumElements()) {
-                                llgo2::set_err(err_out, "OpFieldAddr index out of range in " + wf.name +
+                                llgo2::set_err(err_out, "OpFieldAddr index out of range in " + wf.name.str() +
                                     " idx=" + std::to_string(wv.aux_int) + " numElems=" + std::to_string(st->getNumElements()));
                                 return -1;
                             }
@@ -1921,7 +1789,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                         if (sv && sv->getType()->isStructTy()) {
                             auto* st = llvm::cast<llvm::StructType>(sv->getType());
                             if (wv.aux_int < 0 || static_cast<unsigned>(wv.aux_int) >= st->getNumElements()) {
-                                llgo2::set_err(err_out, "OpFieldExtract index out of range in " + wf.name +
+                                llgo2::set_err(err_out, "OpFieldExtract index out of range in " + wf.name.str() +
                                     " idx=" + std::to_string(wv.aux_int) + " numElems=" + std::to_string(st->getNumElements()));
                                 return -1;
                             }
@@ -1929,12 +1797,12 @@ int llgo2_compile_unit(llgo2_session* sess,
                         } else if (sv && sv->getType()->isArrayTy()) {
                             auto* at = llvm::cast<llvm::ArrayType>(sv->getType());
                             if (wv.aux_int < 0 || static_cast<uint64_t>(wv.aux_int) >= at->getNumElements()) {
-                                llgo2::set_err(err_out, "OpFieldExtract array index out of range in " + wf.name);
+                                llgo2::set_err(err_out, "OpFieldExtract array index out of range in " + wf.name.str());
                                 return -1;
                             }
                             llvals[vid] = builder.CreateExtractValue(sv, {static_cast<unsigned>(wv.aux_int)});
                         } else if (sv && sv->getType()->isVectorTy() && lty && !lty->isVoidTy()) {
-                            auto* tmp = getScratchAlloca(sv->getType());
+                            auto* tmp = fctx.getScratchAlloca(sv->getType());
                             builder.CreateStore(sv, tmp);
                             llvals[vid] = builder.CreateLoad(lty, tmp);
                         }
@@ -1962,7 +1830,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                             // under debug.SetPanicOnFault) preserve the last written result value!
                             uint32_t ptrId = arg_of(wv, 0);
                             bool isInternalDefer = ptrId < n_vals && wf.values[ptrId].op == OpAlloc &&
-                                wf.values[ptrId].aux_sym.rfind(".defer_", 0) == 0;
+                                wf.values[ptrId].aux_sym.starts_with(".defer_");
                             if ((wv.flags & FlagVolatile) != 0 && (!fctx.has_dwarf_eh || !isInternalDefer)) {
                                 ld->setVolatile(true);
                             }
@@ -2034,7 +1902,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                         }
                         uint32_t stPtrId = arg_of(wv, 0);
                         bool isInternalDeferSt = stPtrId < n_vals && wf.values[stPtrId].op == OpAlloc &&
-                            wf.values[stPtrId].aux_sym.rfind(".defer_", 0) == 0;
+                            wf.values[stPtrId].aux_sym.starts_with(".defer_");
                         bool isVol = ((wv.flags & FlagVolatile) != 0) &&
                             (!fctx.has_dwarf_eh || !isInternalDeferSt);
                         if (isWB) {
@@ -2131,7 +1999,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                             auto* st = llvm::dyn_cast<llvm::StructType>(ul.toLLVMType(wf.values[tupId].type));
                             if (st) {
                                 if (wv.aux_int < 0 || static_cast<unsigned>(wv.aux_int) >= st->getNumElements()) {
-                                    llgo2::set_err(err_out, "OpExtractTuple index out of range in " + wf.name +
+                                    llgo2::set_err(err_out, "OpExtractTuple index out of range in " + wf.name.str() +
                                         " idx=" + std::to_string(wv.aux_int) + " numElems=" + std::to_string(st->getNumElements()));
                                     return -1;
                                 }
@@ -2154,7 +2022,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                         if (tup && tup->getType()->isStructTy()) {
                             auto* st = llvm::cast<llvm::StructType>(tup->getType());
                             if (wv.aux_int < 0 || static_cast<unsigned>(wv.aux_int) >= st->getNumElements()) {
-                                llgo2::set_err(err_out, "OpExtractTuple index out of range in " + wf.name +
+                                llgo2::set_err(err_out, "OpExtractTuple index out of range in " + wf.name.str() +
                                     " idx=" + std::to_string(wv.aux_int) + " numElems=" + std::to_string(st->getNumElements()));
                                 return -1;
                             }
@@ -2199,8 +2067,8 @@ int llgo2_compile_unit(llgo2_session* sess,
                                 llvm::Value* ai64 = isC64 ? builder.CreateFPExt(ai, f64Ty) : ai;
                                 llvm::Value* br64 = isC64 ? builder.CreateFPExt(br, f64Ty) : br;
                                 llvm::Value* bi64 = isC64 ? builder.CreateFPExt(bi, f64Ty) : bi;
-                                llvm::Value* outR = getScratchAlloca(f64Ty, 0);
-                                llvm::Value* outI = getScratchAlloca(f64Ty, 1);
+                                llvm::Value* outR = fctx.getScratchAlloca(f64Ty, 0);
+                                llvm::Value* outI = fctx.getScratchAlloca(f64Ty, 1);
                                 builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_complex128_div"),
                                     {ar64, ai64, br64, bi64, outR, outI});
                                 llvm::Value* rr64 = builder.CreateLoad(f64Ty, outR);

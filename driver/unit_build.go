@@ -331,8 +331,10 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			}
 			mfn.Name = sym
 			mfn.NoInline = (fs.Flags & hir.FlagNoInline) != 0
-			if err := mir.Verify(mfn); err != nil {
-				return nil, fmt.Errorf("MIR verification failed for %s: %w", sym, err)
+			if mir.VerifyEnabled() {
+				if err := mir.Verify(mfn); err != nil {
+					return nil, fmt.Errorf("MIR verification failed for %s: %w", sym, err)
+				}
 			}
 			pOpts := pass.DefaultOptions(optLevel)
 			pOpts.Pkg = reader.Pkg
@@ -396,8 +398,10 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			return nil, err
 		}
 		mfn.Name = initSym
-		if err := mir.Verify(mfn); err != nil {
-			return nil, fmt.Errorf("MIR verification failed for %s: %w", initSym, err)
+		if mir.VerifyEnabled() {
+			if err := mir.Verify(mfn); err != nil {
+				return nil, fmt.Errorf("MIR verification failed for %s: %w", initSym, err)
+			}
 		}
 		pOpts := pass.DefaultOptions(optLevel)
 		pOpts.Pkg = reader.Pkg
@@ -503,6 +507,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 	var loweredMap map[string]*coro.LoweredFunc
 	var nativeCoros []*coro.NativeCoroFunc
 	var stackfulTramps []*coro.StackfulTrampoline
+	var fti *foreignTypeImporter
 	if useNativeStackless {
 		mainSym := ""
 		if reader.Pkg.Name == "main" {
@@ -570,7 +575,10 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		unit.Funcs = nres.Funcs
 		unit.Types = reader.Pkg.Types
 		if optLevel >= 2 && inlineIdx != nil {
-			ensureDevirtExternalDecls(unit, reader.Pkg.Path, inlineIdx, spec)
+			if fti == nil {
+				fti = newForeignTypeImporter(unit, reader.Pkg.Path)
+			}
+			ensureDevirtExternalDecls(unit, reader.Pkg.Path, inlineIdx, spec, fti)
 		}
 		localCoroDefs := make(map[string]bool, len(nres.Coros))
 		flattenResultTypes := func(rtid hir.TypeID) []hir.TypeID {
@@ -764,13 +772,22 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 	}
 
 	if optLevel >= 2 && inlineIdx != nil {
-		ensureDevirtExternalDecls(unit, reader.Pkg.Path, inlineIdx, spec)
+		if fti == nil {
+			fti = newForeignTypeImporter(unit, reader.Pkg.Path)
+		}
+		ensureDevirtExternalDecls(unit, reader.Pkg.Path, inlineIdx, spec, fti)
 	}
 	if optLevel >= 1 && optLevel <= 3 && inlineIdx != nil {
-		importCrossPkgInlines(unit, reader.Pkg.Path, inlineIdx, spec, optLevel, extra.maySuspendExt)
+		if fti == nil {
+			fti = newForeignTypeImporter(unit, reader.Pkg.Path)
+		}
+		importCrossPkgInlines(unit, reader.Pkg.Path, inlineIdx, spec, optLevel, extra.maySuspendExt, fti)
 	}
 	if optLevel >= 2 && inlineIdx != nil {
-		ensureDevirtExternalDecls(unit, reader.Pkg.Path, inlineIdx, spec)
+		if fti == nil {
+			fti = newForeignTypeImporter(unit, reader.Pkg.Path)
+		}
+		ensureDevirtExternalDecls(unit, reader.Pkg.Path, inlineIdx, spec, fti)
 	}
 
 	// Stage 3A (2B Precise GC): Propagate whole-program NoNormalSafepoint facts

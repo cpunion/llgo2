@@ -67,17 +67,17 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 	if unit == nil {
 		return nil, fmt.Errorf("tier0: nil unit")
 	}
-	unit = lower.LowerRTTI(unit, lower.Options{
-		OptLevel:    opts.OptLevel,
-		GOROOTMinor: opts.GOROOTMinor,
+	unit = lower.LowerUnit(unit, lower.UnitOptions{
+		RTTI: lower.Options{
+			OptLevel:    opts.OptLevel,
+			GOROOTMinor: opts.GOROOTMinor,
+		},
+		Ops: lower.OpsOptions{
+			OptLevel:         opts.OptLevel,
+			FloatToUint32Sat: opts.FloatToUint32Sat,
+		},
+		EnableGCShadow: true,
 	})
-	unit = lower.LowerOps(unit, lower.OpsOptions{
-		OptLevel:         opts.OptLevel,
-		FloatToUint32Sat: opts.FloatToUint32Sat,
-	})
-	unit = lower.LowerCABI(unit)
-	unit = lower.LowerDefer(unit)
-	unit = lower.LowerGCShadow(unit)
 
 	irText := EmitPortableLL(unit)
 	res := &backend.Result{}
@@ -448,6 +448,7 @@ type llEmitter struct {
 	unit         *backend.Unit
 	tp           targetProps
 	layouts      []typeLayout
+	llTypeCache  []string
 	declBySym    map[string]*backend.FuncDecl
 	declByGoName map[string]*backend.FuncDecl
 	protos       map[string]*funcProto
@@ -468,6 +469,7 @@ func newLLEmitter(unit *backend.Unit) *llEmitter {
 	e := &llEmitter{
 		unit:         unit,
 		tp:           tp,
+		llTypeCache:  make([]string, len(unit.Types)),
 		declBySym:    make(map[string]*backend.FuncDecl, len(unit.Decls)),
 		declByGoName: make(map[string]*backend.FuncDecl, len(unit.Decls)),
 		protos:       make(map[string]*funcProto, len(unit.Decls)+32),
@@ -724,7 +726,101 @@ func (e *llEmitter) goResultsUseSRet(rts []hir.TypeID) bool {
 }
 
 func (e *llEmitter) llType(tid hir.TypeID) string {
-	return formatLLVMType(e.unit.Types, tid, e.tp.wordTy)
+	if tid == 0 || int(tid) >= len(e.unit.Types) {
+		return "void"
+	}
+	if int(tid) < len(e.llTypeCache) {
+		if s := e.llTypeCache[tid]; s != "" {
+			return s
+		}
+	}
+	s := e.formatTypeUncached(tid)
+	if int(tid) < len(e.llTypeCache) {
+		e.llTypeCache[tid] = s
+	}
+	return s
+}
+
+func (e *llEmitter) formatTypeUncached(tid hir.TypeID) string {
+	td := &e.unit.Types[tid]
+	switch td.Kind {
+	case hir.TypeVoid:
+		return "void"
+	case hir.TypeBool:
+		return "i1"
+	case hir.TypeInt8, hir.TypeUint8:
+		return "i8"
+	case hir.TypeInt16, hir.TypeUint16:
+		return "i16"
+	case hir.TypeInt32, hir.TypeUint32:
+		return "i32"
+	case hir.TypeInt64, hir.TypeUint64:
+		return "i64"
+	case hir.TypeInt, hir.TypeUint, hir.TypeUintptr:
+		return e.tp.wordTy
+	case hir.TypeFloat32:
+		return "float"
+	case hir.TypeFloat64:
+		return "double"
+	case hir.TypeComplex64:
+		return "%llgo2.complex64"
+	case hir.TypeComplex128:
+		return "%llgo2.complex128"
+	case hir.TypeString:
+		return "%llgo2.string"
+	case hir.TypeSlice:
+		return "%llgo2.slice"
+	case hir.TypeInterface:
+		return "%llgo2.iface"
+	case hir.TypeSignature, hir.TypePointer, hir.TypeUnsafePtr, hir.TypeMap, hir.TypeChan:
+		return "ptr"
+	case hir.TypeArray:
+		if td.Size == 0 && td.Len > 65536 {
+			return "[0 x i8]"
+		}
+		return fmt.Sprintf("[%d x %s]", td.Len, e.llType(td.Elem))
+	case hir.TypeVector:
+		lanes := td.Len
+		if lanes <= 0 {
+			lanes = 1
+		}
+		return fmt.Sprintf("<%d x %s>", lanes, e.llType(td.Elem))
+	case hir.TypeStruct, hir.TypeTuple:
+		if len(td.Fields) == 0 {
+			return "{}"
+		}
+		var sb strings.Builder
+		sb.WriteString("{ ")
+		for i, f := range td.Fields {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteString(e.llType(f.Type))
+		}
+		sb.WriteString(" }")
+		return sb.String()
+	default:
+		return e.tp.wordTy
+	}
+}
+
+func (e *llEmitter) declRetType(rts []hir.TypeID) string {
+	if len(rts) == 0 {
+		return "void"
+	}
+	if len(rts) == 1 {
+		return e.llType(rts[0])
+	}
+	var sb strings.Builder
+	sb.WriteString("{ ")
+	for i, rt := range rts {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteString(e.llType(rt))
+	}
+	sb.WriteString(" }")
+	return sb.String()
 }
 
 func (e *llEmitter) internStr(s string) string {
@@ -779,7 +875,7 @@ func (e *llEmitter) buildDeclProto(d *backend.FuncDecl) *funcProto {
 		fp.returnsTwice = true
 	}
 
-	origRet := declRetType(e.unit.Types, d.ResultTypes, e.tp.wordTy)
+	origRet := e.declRetType(d.ResultTypes)
 	fp.origRetTy = origRet
 	if len(d.ResultTypes) == 1 {
 		fp.origRetTid = d.ResultTypes[0]
@@ -1439,80 +1535,7 @@ func EmitPortableLL(unit *backend.Unit) string {
 	return sb.String()
 }
 
-func formatLLVMType(types []hir.TypeDesc, tid hir.TypeID, wordTy string) string {
-	if tid == 0 || int(tid) >= len(types) {
-		return "void"
-	}
-	td := &types[tid]
-	switch td.Kind {
-	case hir.TypeVoid:
-		return "void"
-	case hir.TypeBool:
-		return "i1"
-	case hir.TypeInt8, hir.TypeUint8:
-		return "i8"
-	case hir.TypeInt16, hir.TypeUint16:
-		return "i16"
-	case hir.TypeInt32, hir.TypeUint32:
-		return "i32"
-	case hir.TypeInt64, hir.TypeUint64:
-		return "i64"
-	case hir.TypeInt, hir.TypeUint, hir.TypeUintptr:
-		return wordTy
-	case hir.TypeFloat32:
-		return "float"
-	case hir.TypeFloat64:
-		return "double"
-	case hir.TypeComplex64:
-		return "%llgo2.complex64"
-	case hir.TypeComplex128:
-		return "%llgo2.complex128"
-	case hir.TypeString:
-		return "%llgo2.string"
-	case hir.TypeSlice:
-		return "%llgo2.slice"
-	case hir.TypeInterface:
-		return "%llgo2.iface"
-	case hir.TypeSignature, hir.TypePointer, hir.TypeUnsafePtr, hir.TypeMap, hir.TypeChan:
-		return "ptr"
-	case hir.TypeArray:
-		if td.Size == 0 && td.Len > 65536 {
-			return "[0 x i8]"
-		}
-		return fmt.Sprintf("[%d x %s]", td.Len, formatLLVMType(types, td.Elem, wordTy))
-	case hir.TypeVector:
-		lanes := td.Len
-		if lanes <= 0 {
-			lanes = 1
-		}
-		return fmt.Sprintf("<%d x %s>", lanes, formatLLVMType(types, td.Elem, wordTy))
-	case hir.TypeStruct, hir.TypeTuple:
-		if len(td.Fields) == 0 {
-			return "{}"
-		}
-		parts := make([]string, len(td.Fields))
-		for i, f := range td.Fields {
-			parts[i] = formatLLVMType(types, f.Type, wordTy)
-		}
-		return "{ " + strings.Join(parts, ", ") + " }"
-	default:
-		return wordTy
-	}
-}
-
-func declRetType(types []hir.TypeDesc, rts []hir.TypeID, wordTy string) string {
-	if len(rts) == 0 {
-		return "void"
-	}
-	if len(rts) == 1 {
-		return formatLLVMType(types, rts[0], wordTy)
-	}
-	parts := make([]string, len(rts))
-	for i, rt := range rts {
-		parts[i] = formatLLVMType(types, rt, wordTy)
-	}
-	return "{ " + strings.Join(parts, ", ") + " }"
-}
+const hexDigits = "0123456789ABCDEF"
 
 func quoteSym(s string) string {
 	if s == "" {
@@ -1532,13 +1555,16 @@ func quoteSym(s string) string {
 
 func escapeLLVMString(s string) string {
 	var sb strings.Builder
+	sb.Grow(len(s) + 8)
 	sb.WriteByte('"')
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c >= 32 && c <= 126 && c != '"' && c != '\\' {
 			sb.WriteByte(c)
 		} else {
-			fmt.Fprintf(&sb, "\\%02X", c)
+			sb.WriteByte('\\')
+			sb.WriteByte(hexDigits[c>>4])
+			sb.WriteByte(hexDigits[c&0xF])
 		}
 	}
 	sb.WriteString("\\00\"")
@@ -1547,12 +1573,15 @@ func escapeLLVMString(s string) string {
 
 func escapeLLVMRawBytes(b []byte) string {
 	var sb strings.Builder
+	sb.Grow(len(b)*2 + 4)
 	sb.WriteByte('"')
 	for _, c := range b {
 		if c >= 32 && c <= 126 && c != '"' && c != '\\' {
 			sb.WriteByte(c)
 		} else {
-			fmt.Fprintf(&sb, "\\%02X", c)
+			sb.WriteByte('\\')
+			sb.WriteByte(hexDigits[c>>4])
+			sb.WriteByte(hexDigits[c&0xF])
 		}
 	}
 	sb.WriteByte('"')

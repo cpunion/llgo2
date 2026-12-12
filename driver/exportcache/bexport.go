@@ -74,7 +74,7 @@ func (s *Store) GetBinaryExport(typeKey string) ([]byte, bool) {
 		return nil, false
 	}
 	s.mu.Lock()
-	s.bexpMem[typeKey] = data
+	s.putBexpMemLocked(typeKey, data)
 	s.mu.Unlock()
 	return data, true
 }
@@ -90,7 +90,7 @@ func (s *Store) PutBinaryExport(typeKey string, pkg *types2.Package) bool {
 		return false
 	}
 	s.mu.Lock()
-	s.bexpMem[typeKey] = data
+	s.putBexpMemLocked(typeKey, data)
 	s.mu.Unlock()
 	if s.dir != "" {
 		_ = writeAtomic(filepath.Join(s.dir, "bexp_"+typeKey+".bin"), data)

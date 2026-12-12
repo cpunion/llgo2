@@ -3,6 +3,7 @@ package coro
 import (
 	"fmt"
 	"io"
+	"math/bits"
 	"os"
 	"sort"
 	"strings"
@@ -1402,49 +1403,7 @@ func fillDStackPtrBitmap(pkg *hir.Package, tid hir.TypeID, baseOff int64, ptrSiz
 }
 
 func computeCycleBlocks(fn *mir.Func) []bool {
-	nb := len(fn.Blocks)
-	inCycle := make([]bool, nb)
-	if nb == 0 {
-		return inCycle
-	}
-	visited := make([]uint32, nb)
-	var epoch uint32
-	work := make([]int, 0, 16)
-	for start := 0; start < nb; start++ {
-		epoch++
-		work = work[:0]
-		for _, s := range fn.Blocks[start].Succs {
-			si := int(s)
-			if si == start {
-				inCycle[start] = true
-				break
-			}
-			if si >= 0 && si < nb && visited[si] != epoch {
-				visited[si] = epoch
-				work = append(work, si)
-			}
-		}
-		if inCycle[start] {
-			continue
-		}
-		for len(work) > 0 {
-			cur := work[len(work)-1]
-			work = work[:len(work)-1]
-			for _, s := range fn.Blocks[cur].Succs {
-				si := int(s)
-				if si == start {
-					inCycle[start] = true
-					work = work[:0]
-					break
-				}
-				if si >= 0 && si < nb && visited[si] != epoch {
-					visited[si] = epoch
-					work = append(work, si)
-				}
-			}
-		}
-	}
-	return inCycle
+	return mir.ComputeCycleBlocks(fn)
 }
 
 func isRematConstAddr(fn *mir.Func, vid mir.ValueID) bool {
@@ -1874,7 +1833,11 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 					continue
 				}
 			}
-			markUnsafe(rootAlloc[vid], v.Block, fmt.Sprintf("rule1:live_v%d(%v)", vid, v.Op))
+			if dbgPromote {
+				markUnsafe(rootAlloc[vid], v.Block, fmt.Sprintf("rule1:live_v%d(%v)", vid, v.Op))
+			} else {
+				markUnsafe(rootAlloc[vid], v.Block, "")
+			}
 		}
 	}
 
@@ -1927,7 +1890,11 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 					continue
 				}
 			}
-			markUnsafe(ra, v.Block, fmt.Sprintf("rule2:use_v%d(%v,%s,k=%d,site=%v,live=%v)", vid, v.Op, v.AuxSym, k, siteSet[vid], liveSet[vid]))
+			if dbgPromote {
+				markUnsafe(ra, v.Block, fmt.Sprintf("rule2:use_v%d(%v,%s,k=%d,site=%v,live=%v)", vid, v.Op, v.AuxSym, k, siteSet[vid], liveSet[vid]))
+			} else {
+				markUnsafe(ra, v.Block, "")
+			}
 		}
 	}
 
@@ -2986,15 +2953,11 @@ func computeSpillInterference(fn *mir.Func, cands []mir.ValueID) [][2]uint64 {
 		interf[a][0] |= live[0]
 		interf[a][1] |= live[1]
 		for w := 0; w < 2; w++ {
-			bits := live[w]
-			for bits != 0 {
-				low := bits & -bits
-				b := w*64
-				for tmp := low >> 1; tmp != 0; tmp >>= 1 {
-					b++
-				}
+			word := live[w]
+			for word != 0 {
+				b := w*64 + bits.TrailingZeros64(word)
 				interf[b][aw] |= am
-				bits &^= low
+				word &= word - 1
 			}
 		}
 	}
@@ -3315,15 +3278,10 @@ func computeLiveSpillsAtSites(orig *mir.Func, fl *nativeFrameLayout, sites []mir
 				var list []mir.ValueID
 				usedField := make(map[int32]bool)
 				for w := 0; w < nWords; w++ {
-					bits := live[w]
-					for bits != 0 {
-						low := bits & -bits
-						bit := 0
-						for tmp := low >> 1; tmp != 0; tmp >>= 1 {
-							bit++
-						}
-						ci := w*64 + bit
-						bits &^= low
+					word := live[w]
+					for word != 0 {
+						ci := w*64 + bits.TrailingZeros64(word)
+						word &= word - 1
 						if ci >= m {
 							continue
 						}
@@ -4512,8 +4470,10 @@ func lowerSingleBodyNativeCoro(
 			bf.Values[pp.newVid].ArgLen = uint16(len(newBlk.Preds))
 		}
 
-		if err := mir.Verify(bf); err != nil {
-			return nil, fmt.Errorf("mir/coro: verify stackless body %s: %w\n%s", bf.Name, err, bf.Format())
+		if mir.VerifyEnabled() {
+			if err := mir.Verify(bf); err != nil {
+				return nil, fmt.Errorf("mir/coro: verify stackless body %s: %w\n%s", bf.Name, err, bf.Format())
+			}
 		}
 		return bf, nil
 	}
@@ -4577,8 +4537,10 @@ func lowerSingleBodyNativeCoro(
 		rDRet := rf.Emit(rDoneBlk, mir.OpConstInt, int32Tid, StatusDone, "", 0, 0)
 		rf.SetReturn(rDoneBlk, rDRet, rMem)
 	}
-	if err := mir.Verify(rf); err != nil {
-		return nil, fmt.Errorf("mir/coro: verify stackless resume %s: %w\n%s", rf.Name, err, rf.Format())
+	if mir.VerifyEnabled() {
+		if err := mir.Verify(rf); err != nil {
+			return nil, fmt.Errorf("mir/coro: verify stackless resume %s: %w\n%s", rf.Name, err, rf.Format())
+		}
 	}
 
 	// Build thin tail-call entry wrapper `F(p0..pN-1) -> R`:
@@ -4602,8 +4564,10 @@ func lowerSingleBodyNativeCoro(
 		wMem = wf.Emit(0, mir.OpCall, 0, 0, bodyName, 0, orig.Line, wcArgs...)
 		wf.SetReturn(0, mir.NoValue, wMem)
 	}
-	if err := mir.Verify(wf); err != nil {
-		return nil, fmt.Errorf("mir/coro: verify stackless wrapper %s: %w\n%s", wf.Name, err, wf.Format())
+	if mir.VerifyEnabled() {
+		if err := mir.Verify(wf); err != nil {
+			return nil, fmt.Errorf("mir/coro: verify stackless wrapper %s: %w\n%s", wf.Name, err, wf.Format())
+		}
 	}
 
 	return &NativeCoroFunc{
@@ -4865,8 +4829,10 @@ func buildCoroBridge(
 		mem = bf.Emit(0, mir.OpCall, 0, 0, orig.Name, 0, orig.Line, cArgs...)
 		bf.SetReturn(0, mir.NoValue, mem)
 	}
-	if err := mir.Verify(bf); err != nil {
-		return nil, fmt.Errorf("mir/coro: verify bridge %s: %w", bodyName, err)
+	if mir.VerifyEnabled() {
+		if err := mir.Verify(bf); err != nil {
+			return nil, fmt.Errorf("mir/coro: verify bridge %s: %w", bodyName, err)
+		}
 	}
 	return &NativeCoroFunc{
 		OrigName:    orig.Name,
@@ -5047,8 +5013,10 @@ func buildStacklessSpawnTrampolines(
 		entryRef := sf.Emit(0, mir.OpMakeClosure, 0, 0, entryName, 0, 0, nilEnv)
 		curMem = sf.Emit(0, mir.OpForeignCall, 0, 0, "__llgo2_g_spawn", mir.FlagNonBlocking, 0, entryRef, argPtr, curMem)
 		sf.SetReturn(0, mir.NoValue, curMem)
-		if err := mir.Verify(sf); err != nil {
-			return nil, fmt.Errorf("mir/coro: verify stackless spawn %s: %w\n%s", spawnName, err, sf.Format())
+		if mir.VerifyEnabled() {
+			if err := mir.Verify(sf); err != nil {
+				return nil, fmt.Errorf("mir/coro: verify stackless spawn %s: %w\n%s", spawnName, err, sf.Format())
+			}
 		}
 
 		// Build stackless F$gentry(argPtr) -> int32:
@@ -5088,8 +5056,10 @@ func buildStacklessSpawnTrampolines(
 		ef.SetReturn(doneBlk, zero32, eMem)
 		one32 := ef.Emit(suspBlk, mir.OpConstInt, int32Tid, StatusSuspended, "", 0, 0)
 		ef.SetReturn(suspBlk, one32, eMem)
-		if err := mir.Verify(ef); err != nil {
-			return nil, fmt.Errorf("mir/coro: verify stackless entry %s: %w\n%s", entryName, err, ef.Format())
+		if mir.VerifyEnabled() {
+			if err := mir.Verify(ef); err != nil {
+				return nil, fmt.Errorf("mir/coro: verify stackless entry %s: %w\n%s", entryName, err, ef.Format())
+			}
 		}
 
 		tramps = append(tramps, &StackfulTrampoline{
@@ -5116,7 +5086,7 @@ func buildStacklessSpawnTrampolines(
 				}
 			}
 		}
-		if changed {
+		if changed && mir.VerifyEnabled() {
 			if err := mir.Verify(fn); err != nil {
 				return nil, fmt.Errorf("mir/coro: verify rewritten spawn in %s: %w", fn.Name, err)
 			}
