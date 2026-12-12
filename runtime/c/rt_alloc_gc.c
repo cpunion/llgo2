@@ -230,6 +230,8 @@ typedef struct llgo2_gc_span {
     uint8_t                large_in_cache;
     uint8_t                large_is_zeroed; // 1 if all pages are OS-fresh zeroed (skip memset)
     uint8_t                large_scan_kind; // LLGO2_SCAN_KIND_*
+    uint8_t                scavenged;       // 1 if free small span was madvise-reclaimed
+    uint8_t                idle_cycles;     // GC cycles spent idle in free pool / large cache
     uint64_t               last_word_mask;
     uint64_t               cur_free_mask;
     // Large object exact pointer info (unused for small spans):
@@ -1067,7 +1069,14 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) llgo2_gc_span* gc_alloc_raw_sma
         g_gc_free_span_count--;
         s->bin_next = NULL;
         if (s->chunk) s->chunk->live_spans++;
+#if defined(__linux__) && LLGO2_HAS_PTHREAD
+        // Linux MADV_DONTNEED guarantees zero-filled demand pages on next touch.
+        s->was_swept = s->scavenged ? 0 : 1;
+#else
         s->was_swept = 1;
+#endif
+        s->scavenged = 0;
+        s->idle_cycles = 0;
         return s;
     }
     if (!g_gc_cur_chunk || g_gc_cur_chunk->bump_off + LLGO2_SPAN_SIZE > g_gc_cur_chunk->size) {
@@ -1214,10 +1223,10 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_mprof_maybe_sample_slow
 
 static inline void gc_mprof_maybe_sample(llgo2_tls_mcache* mc, void* obj, llgo2_gc_span* s, int64_t size, int64_t ptrdata) {
     int64_t* rate_ptr = g_mprof_rate_ptr;
-    if (__builtin_expect(rate_ptr == NULL, 1)) return;
+    if (__builtin_expect(rate_ptr == NULL, 0)) return;
     if (__builtin_expect(atomic_load_explicit(&g_gc_stw_active, memory_order_relaxed) != 0u, 0)) return;
     int64_t rate = __atomic_load_n(rate_ptr, __ATOMIC_RELAXED);
-    if (__builtin_expect(rate <= 0, 1)) return;
+    if (__builtin_expect(rate <= 0, 0)) return;
     int64_t prof_sz = (size <= 16 && ptrdata == 0) ? 16 : size;
     if (__builtin_expect(mc != NULL && rate == mc->mprof_last_rate && mc->mprof_next_sample >= prof_sz, 1)) {
         mc->mprof_next_sample -= prof_sz;
@@ -1373,6 +1382,7 @@ static llgo2_gc_span* gc_pop_or_alloc_large_span_locked(size_t npages, size_t ma
         g_gc_large_cache_bytes -= map_bytes;
         *out_zero = (s->large_is_zeroed != 0);
         s->large_is_zeroed = 0;
+        s->idle_cycles = 0;
         return s;
     }
     llgo2_page_chunk* pch = NULL;
@@ -1494,6 +1504,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void* gc_alloc_large_slow(
                             g_gc_large_cache_bytes -= map_bytes;
                             bs_zero = (bs->large_is_zeroed != 0);
                             bs->large_is_zeroed = 0;
+                            bs->idle_cycles = 0;
                         } else if (g_page_free_pages >= npages) {
                             llgo2_page_chunk* bpch = NULL;
                             uint16_t bpidx = 0;
@@ -2365,7 +2376,7 @@ static void gc_mark_ptr(gc_mark_ctx* mc, void* p) {
     gc_mark_ptr_fast(mc, p, NULL);
 }
 
-static inline void gc_scan_region_exact(gc_mark_ctx* mc, void* base, int64_t ptrdata, uint64_t bitmap) {
+static inline void gc_scan_region_exact(gc_mark_ctx* mc, void* base, int64_t ptrdata, uint64_t bitmap, llgo2_gc_span* hint_span) {
     if (!base || ptrdata <= 0) return;
     const int64_t ptr_sz = (int64_t)sizeof(void*);
     int64_t nwords = (ptrdata + ptr_sz - 1) / ptr_sz;
@@ -2379,21 +2390,21 @@ static inline void gc_scan_region_exact(gc_mark_ctx* mc, void* base, int64_t ptr
         bm &= bm - 1ULL;
         void* child = NULL;
         memcpy(&child, p + (size_t)w * sizeof(void*), sizeof(void*));
-        if (child) gc_mark_ptr_fast(mc, child, NULL);
+        if (child) gc_mark_ptr_fast(mc, child, hint_span);
     }
     if (__builtin_expect(nwords > 64, 0)) {
         for (int64_t off = 64 * ptr_sz; off < ptrdata; off += ptr_sz) {
             void* child = NULL;
             memcpy(&child, p + off, sizeof(void*));
-            if (child) gc_mark_ptr_fast(mc, child, NULL);
+            if (child) gc_mark_ptr_fast(mc, child, hint_span);
         }
     }
 }
 
-static inline void gc_scan_region_gcdata(gc_mark_ctx* mc, void* base, int64_t ptrdata, const uint8_t* gcdata) {
+static inline void gc_scan_region_gcdata(gc_mark_ctx* mc, void* base, int64_t ptrdata, const uint8_t* gcdata, llgo2_gc_span* hint_span) {
     if (!base || ptrdata <= 0) return;
     if (__builtin_expect(!gcdata, 0)) {
-        gc_scan_region_exact(mc, base, ptrdata, ~0ULL);
+        gc_scan_region_exact(mc, base, ptrdata, ~0ULL, hint_span);
         return;
     }
     const int64_t ptr_sz = (int64_t)sizeof(void*);
@@ -2413,12 +2424,12 @@ static inline void gc_scan_region_gcdata(gc_mark_ctx* mc, void* base, int64_t pt
             b &= b - 1u;
             void* child = NULL;
             memcpy(&child, p + (size_t)(word_base + bit) * sizeof(void*), sizeof(void*));
-            if (child) gc_mark_ptr_fast(mc, child, NULL);
+            if (child) gc_mark_ptr_fast(mc, child, hint_span);
         }
     }
 }
 
-static inline void gc_scan_region_repeat(gc_mark_ctx* mc, void* base, int64_t total_pd, const llgo2_rtype* elem_rt) {
+static inline void gc_scan_region_repeat(gc_mark_ctx* mc, void* base, int64_t total_pd, const llgo2_rtype* elem_rt, llgo2_gc_span* hint_span) {
     if (!base || total_pd <= 0 || !elem_rt) return;
     int64_t esz = (int64_t)elem_rt->size;
     int64_t epd = (int64_t)elem_rt->ptrdata;
@@ -2441,30 +2452,30 @@ static inline void gc_scan_region_repeat(gc_mark_ctx* mc, void* base, int64_t to
                 bm &= bm - 1ULL;
                 void* child = NULL;
                 memcpy(&child, cur + (size_t)w * sizeof(void*), sizeof(void*));
-                if (child) gc_mark_ptr_fast(mc, child, NULL);
+                if (child) gc_mark_ptr_fast(mc, child, hint_span);
             }
         }
         return;
     }
     for (; cur + epd <= end; cur += esz) {
-        gc_scan_region_gcdata(mc, cur, epd, gcdata);
+        gc_scan_region_gcdata(mc, cur, epd, gcdata, hint_span);
     }
 }
 
-static inline void gc_scan_region_kind(gc_mark_ctx* mc, void* base, int64_t ptrdata, uint64_t meta, uint32_t kind) {
+static inline void gc_scan_region_kind(gc_mark_ctx* mc, void* base, int64_t ptrdata, uint64_t meta, uint32_t kind, llgo2_gc_span* hint_span) {
     if (__builtin_expect(kind == LLGO2_SCAN_KIND_BM64, 1)) {
-        gc_scan_region_exact(mc, base, ptrdata, meta);
+        gc_scan_region_exact(mc, base, ptrdata, meta, hint_span);
     } else if (kind == LLGO2_SCAN_KIND_GCBYTE) {
-        gc_scan_region_gcdata(mc, base, ptrdata, (const uint8_t*)(uintptr_t)meta);
+        gc_scan_region_gcdata(mc, base, ptrdata, (const uint8_t*)(uintptr_t)meta, hint_span);
     } else {
-        gc_scan_region_repeat(mc, base, ptrdata, (const llgo2_rtype*)(uintptr_t)meta);
+        gc_scan_region_repeat(mc, base, ptrdata, (const llgo2_rtype*)(uintptr_t)meta, hint_span);
     }
 }
 
 static inline __attribute__((always_inline)) void gc_scan_span_obj_inline(gc_mark_ctx* mc, llgo2_gc_span* s, uint32_t slot) {
     if (!s->is_scan) return;
     if (__builtin_expect(s->is_large, 0)) {
-        gc_scan_region_kind(mc, (void*)s->base, s->large_ptrdata, s->large_bitmap, s->large_scan_kind);
+        gc_scan_region_kind(mc, (void*)s->base, s->large_ptrdata, s->large_bitmap, s->large_scan_kind, NULL);
         return;
     }
     uint8_t* obj = (uint8_t*)(s->base + (uintptr_t)slot * s->elem_size);
@@ -2487,7 +2498,7 @@ static inline __attribute__((always_inline)) void gc_scan_span_obj_inline(gc_mar
     }
     if (s->size_class >= 5u && s->scan_slots) {
         const llgo2_scan_slot* ss = &s->scan_slots[slot];
-        gc_scan_region_kind(mc, obj, (int64_t)ss->ptrdata, ss->bitmap, ss->kind);
+        gc_scan_region_kind(mc, obj, (int64_t)ss->ptrdata, ss->bitmap, ss->kind, s);
     }
 }
 
@@ -2512,7 +2523,7 @@ static void gc_scan_shadow_frames(gc_mark_ctx* mc, llgo2_gc_frame* top) {
         if (nranges > 0) {
             const llgo2_gc_range_root* ranges = (const llgo2_gc_range_root*)(slots + nslots);
             for (uint32_t i = 0; i < nranges; i++) {
-                gc_scan_region_exact(mc, ranges[i].base, (int64_t)ranges[i].ptrdata, ranges[i].bitmap);
+                gc_scan_region_exact(mc, ranges[i].base, (int64_t)ranges[i].ptrdata, ranges[i].bitmap, NULL);
             }
         }
     }
@@ -3686,7 +3697,7 @@ static __attribute__((noinline)) void gc_scan_all_roots_stw(gc_mark_ctx* mc, boo
         gc_materialize_global_batches();
     }
     for (int64_t i = 0; i < g_gc_num_globals; i++) {
-        gc_scan_region_exact(mc, g_gc_globals[i].addr, g_gc_globals[i].ptrdata, g_gc_globals[i].bitmap);
+        gc_scan_region_exact(mc, g_gc_globals[i].addr, g_gc_globals[i].ptrdata, g_gc_globals[i].bitmap, NULL);
     }
 
     // 1b. Exact 2B shadow-stack frames & EH catch chains across all live Ms (zero conservative scanning!).
@@ -3821,6 +3832,53 @@ static llgo2_gc_chunk* gc_reap_empty_chunks_locked(void) {
         }
     }
     return dead_chunks;
+}
+
+typedef struct {
+    llgo2_page_chunk* pch;
+    uint16_t          start;
+    uint16_t          len;
+} gc_scav_page_run;
+
+// Perform OS madvise reclamation on pre-reserved page runs and detached idle
+// small spans OUTSIDE gc_hard_lock(), then briefly re-acquire gc_hard_lock()
+// to publish free/scavenged bitmaps and return the small spans to g_gc_free_spans.
+static void gc_madvise_and_return_scavenged(const gc_scav_page_run* runs, size_t n_runs,
+                                            llgo2_gc_span* scav_small) {
+    if (n_runs == 0 && scav_small == NULL) return;
+    for (size_t i = 0; i < n_runs; i++) {
+        void* adv_ptr = (void*)(runs[i].pch->base + ((size_t)runs[i].start << LLGO2_SPAN_SHIFT));
+        size_t adv_bytes = (size_t)runs[i].len << LLGO2_SPAN_SHIFT;
+        gc_madvise_free_bytes(adv_ptr, adv_bytes);
+    }
+    for (llgo2_gc_span* s = scav_small; s != NULL; s = s->bin_next) {
+        gc_madvise_free_bytes((void*)s->base, LLGO2_SPAN_SIZE);
+    }
+    gc_hard_lock();
+    for (size_t i = 0; i < n_runs; i++) {
+        llgo2_page_chunk* pch = runs[i].pch;
+        uint32_t end = (uint32_t)runs[i].start + (uint32_t)runs[i].len;
+        for (uint32_t q = runs[i].start; q < end; q++) {
+            uint64_t bit = 1ULL << (q & 63u);
+            pch->free_bits[q >> 6] |= bit;
+            pch->scavenged_bits[q >> 6] |= bit;
+#if defined(__linux__) && LLGO2_HAS_PTHREAD
+            pch->zero_bits[q >> 6] |= bit;
+#endif
+        }
+        pch->free_pages += runs[i].len;
+        g_page_free_pages += runs[i].len;
+    }
+    while (scav_small != NULL) {
+        llgo2_gc_span* s = scav_small;
+        scav_small = s->bin_next;
+        s->scavenged = 1;
+        if (s->chunk && s->chunk->live_spans > 0) s->chunk->live_spans--;
+        s->bin_next = g_gc_free_spans;
+        g_gc_free_spans = s;
+        g_gc_free_span_count++;
+    }
+    gc_hard_unlock();
 }
 
 static void gc_release_dead_os_lists(llgo2_gc_span* dead_large, llgo2_page_chunk* dead_pchunks, llgo2_gc_chunk* dead_chunks) {
@@ -4072,6 +4130,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
                 size_t map_bytes = s->npages << LLGO2_SPAN_SHIFT;
                 if (s->npages <= LLGO2_LARGE_CACHE_MAX_PGS &&
                     g_gc_large_cache_bytes + map_bytes <= LLGO2_LARGE_CACHE_MAX_BYTES) {
+                    s->idle_cycles = 0;
                     s->all_next = g_gc_large_cache[s->npages];
                     g_gc_large_cache[s->npages] = s;
                     g_gc_large_cache_bytes += map_bytes;
@@ -4124,24 +4183,90 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
     uint64_t stw2_ns = gc_stw_leave_keep_hard_lock(&stw, fin_compacted_need_ht);
     gc_record_cycle_pause(cycle_num, stw1_ns, stw2_ns);
 
-    // Recycle empty small spans into free pool (keeping scan_bm8/scan_slots attached to avoid calloc/free churn!).
+    // Recycle empty small spans into free pool; release large scan_slots buffers
+    // once free pool headroom is filled so idle spans do not pin C heap metadata.
     while (empty_small_spans != NULL) {
         llgo2_gc_span* s = empty_small_spans;
         empty_small_spans = s->all_next;
         s->all_next = NULL;
         s->mprof_cnt = 0;
+        s->scavenged = 0;
+        s->idle_cycles = 0;
+        if (s->scan_slots && g_gc_free_span_count >= 64u) {
+            free(s->scan_slots);
+            s->scan_slots = NULL;
+            s->scan_slots_cap = 0;
+        }
         if (s->chunk && s->chunk->live_spans > 0) s->chunk->live_spans--;
         s->bin_next = g_gc_free_spans;
         g_gc_free_spans = s;
         g_gc_free_span_count++;
     }
     llgo2_gc_chunk* dead_chunks = (g_gc_free_span_count > 64u) ? gc_reap_empty_chunks_locked() : NULL;
-    // Scavenge completely empty 4 MiB coalescing page chunks beyond warm working-set headroom,
-    // and lazily madvise large contiguous free runs in partial chunks once per run.
+
+    // Decay idle cached large spans (unused for >= 3 consecutive GC cycles) back
+    // to the coalescing page pool so burst large buffers don't pin RSS forever.
+    if (g_gc_large_cache_bytes > 0) {
+        for (size_t np = 1; np <= LLGO2_LARGE_CACHE_MAX_PGS; np++) {
+            llgo2_gc_span** lp = &g_gc_large_cache[np];
+            while (*lp != NULL) {
+                llgo2_gc_span* ls = *lp;
+                if (ls->idle_cycles < 255u) ls->idle_cycles++;
+                if (ls->idle_cycles >= 3u) {
+                    *lp = ls->all_next;
+                    ls->all_next = NULL;
+                    size_t map_bytes = ls->npages << LLGO2_SPAN_SHIFT;
+                    if (g_gc_large_cache_bytes >= map_bytes) g_gc_large_cache_bytes -= map_bytes;
+                    else g_gc_large_cache_bytes = 0;
+                    if (ls->page_chunk != NULL) {
+                        gc_page_free_locked(ls->page_chunk, ls->page_idx, ls->npages);
+                        gc_free_span_struct_locked(ls);
+                    } else {
+                        ls->all_next = dead_large_spans;
+                        dead_large_spans = ls;
+                        atomic_fetch_sub_explicit(&g_gc_heap_sys_atomic, (int64_t)map_bytes, memory_order_relaxed);
+                    }
+                    continue;
+                }
+                lp = &ls->all_next;
+            }
+        }
+    }
+
+    // Reserve idle free small spans inside partially empty 2 MiB chunks for
+    // unlocked OS madvise scavenging (avoiding permanent RSS pinning on bursts).
     llgo2_page_chunk* dead_pchunks = NULL;
+    llgo2_gc_span* scav_small_spans = NULL;
+    gc_scav_page_run scav_page_runs[64];
+    size_t n_scav_page_runs = 0;
     {
         int64_t mem_lim = atomic_load_explicit(&g_gc_mem_limit, memory_order_relaxed);
         bool has_mem_lim = (mem_lim > 0 && mem_lim < INT64_MAX);
+        size_t keep_free_spans = has_mem_lim ? 16u : 64u;
+        size_t small_scav_budget = (g_gc_free_span_count > keep_free_spans) ? (g_gc_free_span_count - keep_free_spans) : 0u;
+        if (small_scav_budget > 128u) small_scav_budget = 128u;
+        llgo2_gc_span** fp = &g_gc_free_spans;
+        while (*fp != NULL) {
+            llgo2_gc_span* s = *fp;
+            if (!s->scavenged) {
+                if (s->idle_cycles < 255u) s->idle_cycles++;
+                if (small_scav_budget > 0 && s->idle_cycles >= 2u && s->chunk != NULL) {
+                    *fp = s->bin_next;
+                    g_gc_free_span_count--;
+                    // Pin parent chunk while madvise runs outside gc_hard_lock().
+                    s->chunk->live_spans++;
+                    if (s->scan_slots) { free(s->scan_slots); s->scan_slots = NULL; s->scan_slots_cap = 0; }
+                    s->bin_next = scav_small_spans;
+                    scav_small_spans = s;
+                    small_scav_budget--;
+                    continue;
+                }
+            }
+            fp = &s->bin_next;
+        }
+
+        // Scavenge completely empty 4 MiB coalescing page chunks beyond warm working-set headroom,
+        // and reserve large contiguous free runs in partial chunks for unlocked madvise.
         size_t keep_free_pgs = (live_bytes > 0) ? ((size_t)live_bytes >> (LLGO2_SPAN_SHIFT + 1u)) : 0u;
         if (keep_free_pgs < 768u) keep_free_pgs = 768u;   // >= 6 MiB warm headroom (compact RSS, low page-fault churn)
         if (keep_free_pgs > 1536u) keep_free_pgs = 1536u; // <= 12 MiB cap
@@ -4168,7 +4293,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
                 }
             } else {
                 pch->idle_cycles = 0;
-                if (scav_budget_pgs >= min_scav_run && pch->free_pages >= min_scav_run) {
+                if (scav_budget_pgs >= min_scav_run && pch->free_pages >= min_scav_run && n_scav_page_runs < 64u) {
                     uint32_t run_start = 0, run_len = 0;
                     for (uint32_t p = 0; p <= pch->total_pages; p++) {
                         bool avail = false;
@@ -4181,19 +4306,19 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
                             if (run_len == 0) run_start = p;
                             run_len++;
                         } else {
-                            if (run_len >= min_scav_run) {
-                                size_t adv_bytes = (size_t)run_len << LLGO2_SPAN_SHIFT;
-                                void* adv_ptr = (void*)(pch->base + ((size_t)run_start << LLGO2_SPAN_SHIFT));
-                                gc_madvise_free_bytes(adv_ptr, adv_bytes);
+                            if (run_len >= min_scav_run && n_scav_page_runs < 64u) {
+                                // Reserve run (clear free_bits) so unlocked madvise cannot race with allocation.
                                 for (uint32_t q = run_start; q < run_start + run_len; q++) {
-                                    pch->scavenged_bits[q >> 6] |= (1ULL << (q & 63u));
-#if defined(__linux__) && LLGO2_HAS_PTHREAD
-                                    pch->zero_bits[q >> 6] |= (1ULL << (q & 63u));
-#endif
+                                    pch->free_bits[q >> 6] &= ~(1ULL << (q & 63u));
                                 }
+                                pch->free_pages -= (uint16_t)run_len;
+                                g_page_free_pages -= run_len;
+                                scav_page_runs[n_scav_page_runs++] = (gc_scav_page_run){
+                                    pch, (uint16_t)run_start, (uint16_t)run_len
+                                };
                                 if (scav_budget_pgs >= run_len) scav_budget_pgs -= run_len;
                                 else scav_budget_pgs = 0u;
-                                if (scav_budget_pgs < min_scav_run) break;
+                                if (scav_budget_pgs < min_scav_run || n_scav_page_runs >= 64u) break;
                             }
                             run_len = 0;
                         }
@@ -4226,7 +4351,8 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
     llgo2_os_mutex_unlock(&g_gc_cycle_mu);
 #endif
 
-    // 5c. Return oversized dead large spans and empty chunks to OS outside all locks.
+    // 5c. Return oversized dead large spans, empty chunks, and scavenged runs to OS outside all locks.
+    gc_madvise_and_return_scavenged(scav_page_runs, n_scav_page_runs, scav_small_spans);
     gc_release_dead_os_lists(dead_large_spans, dead_pchunks, dead_chunks);
 
     // 6. Execute ready finalizers/cleanups outside GC/scheduler locks and outside synctest bubbles.
@@ -4331,6 +4457,9 @@ LLGO2_COLD_SIZE void __llgo2_free_os_memory(void) {
     llgo2_gc_span* dead_large = NULL;
     llgo2_page_chunk* dead_pchunks = NULL;
     llgo2_gc_chunk* dead_chunks = NULL;
+    llgo2_gc_span* scav_small = NULL;
+    gc_scav_page_run scav_runs[256];
+    size_t n_scav_runs = 0;
     gc_hard_lock();
     // 1. Evict all cached large spans back to page pool or direct unmap.
     for (size_t np = 1; np <= LLGO2_LARGE_CACHE_MAX_PGS; np++) {
@@ -4353,7 +4482,7 @@ LLGO2_COLD_SIZE void __llgo2_free_os_memory(void) {
             s = next;
         }
     }
-    // 2. Unmap all completely empty coalescing page chunks; madvise partial chunks' free runs.
+    // 2. Unmap all completely empty coalescing page chunks; reserve partial free runs for unlocked madvise.
     llgo2_page_chunk** pp = &g_page_chunks;
     while (*pp != NULL) {
         llgo2_page_chunk* pch = *pp;
@@ -4365,31 +4494,53 @@ LLGO2_COLD_SIZE void __llgo2_free_os_memory(void) {
             atomic_fetch_sub_explicit(&g_gc_heap_sys_atomic, (int64_t)pch->raw_size, memory_order_relaxed);
             continue;
         }
-        // Advise OS to reclaim contiguous free page runs >= 64 KiB in partial chunks.
         uint32_t run_start = 0, run_len = 0;
-        for (uint32_t p = 0; p < pch->total_pages; p++) {
-            uint32_t w = p >> 6, b = p & 63u;
-            bool is_free = ((pch->free_bits[w] >> b) & 1ULL) != 0ULL;
-            if (is_free) {
+        for (uint32_t p = 0; p <= pch->total_pages; p++) {
+            bool avail = false;
+            if (p < pch->total_pages) {
+                uint32_t w = p >> 6, b = p & 63u;
+                uint64_t bit = 1ULL << b;
+                avail = ((pch->free_bits[w] & bit) != 0ULL) && ((pch->scavenged_bits[w] & bit) == 0ULL);
+            }
+            if (avail) {
                 if (run_len == 0) run_start = p;
                 run_len++;
             } else {
-                if (run_len >= 8u) {
-                    gc_madvise_free_bytes((void*)(pch->base + ((size_t)run_start << LLGO2_SPAN_SHIFT)),
-                                         (size_t)run_len << LLGO2_SPAN_SHIFT);
+                if (run_len >= 8u && n_scav_runs < 256u) {
+                    for (uint32_t q = run_start; q < run_start + run_len; q++) {
+                        pch->free_bits[q >> 6] &= ~(1ULL << (q & 63u));
+                    }
+                    pch->free_pages -= (uint16_t)run_len;
+                    g_page_free_pages -= run_len;
+                    scav_runs[n_scav_runs++] = (gc_scav_page_run){
+                        pch, (uint16_t)run_start, (uint16_t)run_len
+                    };
                 }
                 run_len = 0;
             }
         }
-        if (run_len >= 8u) {
-            gc_madvise_free_bytes((void*)(pch->base + ((size_t)run_start << LLGO2_SPAN_SHIFT)),
-                                 (size_t)run_len << LLGO2_SPAN_SHIFT);
-        }
         pp = &pch->next;
     }
-    // 3. Unmap completely empty small-span chunks.
+    // 3. Unmap completely empty small-span chunks; reserve remaining free small spans for unlocked madvise.
     dead_chunks = gc_reap_empty_chunks_locked();
+    {
+        llgo2_gc_span** fp = &g_gc_free_spans;
+        while (*fp != NULL) {
+            llgo2_gc_span* s = *fp;
+            if (!s->scavenged && s->chunk != NULL) {
+                *fp = s->bin_next;
+                g_gc_free_span_count--;
+                s->chunk->live_spans++;
+                if (s->scan_slots) { free(s->scan_slots); s->scan_slots = NULL; s->scan_slots_cap = 0; }
+                s->bin_next = scav_small;
+                scav_small = s;
+                continue;
+            }
+            fp = &s->bin_next;
+        }
+    }
     gc_hard_unlock();
+    gc_madvise_and_return_scavenged(scav_runs, n_scav_runs, scav_small);
     gc_release_dead_os_lists(dead_large, dead_pchunks, dead_chunks);
 }
 

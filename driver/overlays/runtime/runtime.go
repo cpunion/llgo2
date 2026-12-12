@@ -12,7 +12,6 @@ const Compiler = "gc"
 func GC() { gcCollect() }
 
 func Gosched() {
-	rtYield()
 	rtGosched()
 }
 

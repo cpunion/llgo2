@@ -53,12 +53,26 @@ func mapsNewarray(t *abi.Type, n int) unsafe.Pointer {
 
 //go:linkname mapsTypedmemmove internal/runtime/maps.typedmemmove
 func mapsTypedmemmove(t *abi.Type, dst, src unsafe.Pointer) {
-	rtWBMemmove(dst, src, rtTypeSize(unsafe.Pointer(t)))
+	if t == nil || t.Size_ == 0 {
+		return
+	}
+	if t.PtrBytes == 0 {
+		rtMemmove(dst, src, int64(t.Size_), false)
+		return
+	}
+	rtWBMemmove(dst, src, int64(t.Size_))
 }
 
 //go:linkname mapsTypedmemclr internal/runtime/maps.typedmemclr
 func mapsTypedmemclr(t *abi.Type, ptr unsafe.Pointer) {
-	rtWBMemclr(ptr, rtTypeSize(unsafe.Pointer(t)))
+	if t == nil || t.Size_ == 0 {
+		return
+	}
+	if t.PtrBytes == 0 {
+		rtMemset(ptr, 0, int64(t.Size_), false)
+		return
+	}
+	rtWBMemclr(ptr, int64(t.Size_))
 }
 
 //go:linkname mapsTypeString internal/runtime/maps.typeString

@@ -77,6 +77,10 @@ static inline void coro_mark_one(llgo2_coro* c, void* wl_ptr, void (*mark_fn)(vo
     }
 }
 
+static inline llgo2_coro_chunk* coro_chunk_of(llgo2_coro* c) {
+    return (llgo2_coro_chunk*)((uint8_t*)(c - (size_t)c->chunk_slot) - offsetof(llgo2_coro_chunk, slots));
+}
+
 void __llgo2_coro_gc_mark_tls(void* wl_ptr,
                               void (*mark_fn)(void*, void*),
                               void (*scan_frames_fn)(void*, llgo2_gc_frame*),
@@ -87,10 +91,15 @@ void __llgo2_coro_gc_mark_tls(void* wl_ptr,
         coro_mark_one(&g_main_coro, wl_ptr, mark_fn);
     }
     for (llgo2_coro_chunk* ch = g_coro_chunks; ch != NULL; ch = ch->next) {
-        for (int i = 0; i < LLGO2_CORO_CHUNK_CAP; i++) {
-            llgo2_coro* c = &ch->slots[i];
-            if (!c->done) {
-                coro_mark_one(c, wl_ptr, mark_fn);
+        for (int w = 0; w < LLGO2_CORO_CHUNK_CAP / 64; w++) {
+            uint64_t m = atomic_load_explicit(&ch->live_mask[w], memory_order_acquire);
+            while (m != 0ULL) {
+                int bit = __builtin_ctzll(m);
+                m &= m - 1ULL;
+                llgo2_coro* c = &ch->slots[(w << 6) + bit];
+                if (!c->done) {
+                    coro_mark_one(c, wl_ptr, mark_fn);
+                }
             }
         }
     }
@@ -104,6 +113,7 @@ static llgo2_coro* coro_alloc_slow(void) {
         g_coro_chunks = ch;
         for (int i = 0; i < LLGO2_CORO_CHUNK_CAP; i++) {
             ch->slots[i].done = 1;
+            ch->slots[i].chunk_slot = (uint8_t)i;
             ch->slots[i].next = (i + 1 < LLGO2_CORO_CHUNK_CAP) ? &ch->slots[i + 1] : NULL;
         }
         g_coro_free = &ch->slots[0];
@@ -145,6 +155,13 @@ static inline void coro_recycle_one(llgo2_coro* target) {
     target->leaf_has_ptr = 0;
     atomic_store_explicit(&target->wait_reason, LLGO2_WAIT_RUNNING, memory_order_relaxed);
     target->done = 1;
+    if (!target->is_main) {
+        llgo2_coro_chunk* ch = coro_chunk_of(target);
+        atomic_fetch_and_explicit(
+            &ch->live_mask[target->chunk_slot >> 6],
+            ~(1ULL << (target->chunk_slot & 63u)),
+            memory_order_release);
+    }
     target->next = tls_coro_free;
     if (!tls_coro_free) tls_coro_free_tail = target;
     tls_coro_free = target;
@@ -394,23 +411,31 @@ static void* sysmon_pthread_entry(void* arg) {
     (void)arg;
     __llgo2_tls_m_state = NULL;
     llgo2_os_mutex_lock(&g_sysmon_mu);
-    uint64_t tick = 0;
+    uint64_t elapsed_ms = 0;
+    uint64_t last_preempt_ms = 0;
+    uint32_t wait_ms = 2u;
     while (!atomic_load_explicit(&g_sysmon_stop, memory_order_acquire) &&
            !atomic_load_explicit(&g_sched_done, memory_order_acquire)) {
-        llgo2_os_cond_timedwait_ms(&g_sysmon_cv, &g_sysmon_mu, 1u);
+        llgo2_os_cond_timedwait_ms(&g_sysmon_cv, &g_sysmon_mu, wait_ms);
         if (atomic_load_explicit(&g_sysmon_stop, memory_order_acquire) ||
             atomic_load_explicit(&g_sched_done, memory_order_acquire)) {
             break;
         }
-        tick++;
+        elapsed_ms += wait_ms;
         atomic_fetch_add_explicit(&__llgo2_sysmon_tick_count, 1, memory_order_relaxed);
-        atomic_store_explicit(&__llgo2_preempt_flag, 1, memory_order_relaxed);
+        // 10 ms cooperative preemption quantum (matching Go's sysmon forcePreemptNS).
+        if (elapsed_ms - last_preempt_ms >= 10u) {
+            last_preempt_ms = elapsed_ms;
+            atomic_store_explicit(&__llgo2_preempt_flag, 1, memory_order_relaxed);
+        }
 
         // ADR-09: Lazy Detach-M scan across live Per-M states.
+        bool any_active_c = false;
         int32_t hi = atomic_load_explicit(&g_m_states_hi, memory_order_acquire);
         if (hi > LLGO2_MAX_M_STATES) hi = LLGO2_MAX_M_STATES;
         if (atomic_load_explicit(&g_gmp_active, memory_order_acquire) != 0) {
             if (atomic_load_explicit(&g_gc_stw_active, memory_order_acquire) != 0u) {
+                wait_ms = 2u;
                 continue;
             }
             for (int32_t i = 0; i < hi; i++) {
@@ -426,19 +451,27 @@ static void* sysmon_pthread_entry(void* arg) {
                     }
                     continue;
                 }
+                any_active_c = true;
                 if (st == 1) {
-                    uint64_t stamp = tick + 2;
+                    uint64_t stamp = elapsed_ms + 2u;
                     atomic_compare_exchange_strong_explicit(
                         &m->in_c_since, &st, stamp, memory_order_relaxed, memory_order_relaxed);
                     continue;
                 }
                 if ((atomic_load_explicit(&m->detached, memory_order_relaxed) & LLGO2_DETACH_SYSMON) == 0u &&
                     atomic_load_explicit(&m->cur_p, memory_order_acquire) != NULL &&
-                    (tick + 2 >= st) && ((tick + 2 - st) >= 5)) {
+                    (elapsed_ms + 2u >= st) && ((elapsed_ms + 2u - st) >= 5u)) {
                     llgo2_gmp_sysmon_retake(m);
                 }
             }
             llgo2_gmp_sysmon_kick_idle();
+        }
+        bool has_runnable = atomic_load_explicit(&g_gmp_rq_len, memory_order_relaxed) > 0;
+        if (any_active_c || has_runnable) {
+            wait_ms = 2u;
+        } else if (wait_ms < 10u) {
+            wait_ms *= 2u;
+            if (wait_ms > 10u) wait_ms = 10u;
         }
     }
     llgo2_os_mutex_unlock(&g_sysmon_mu);
@@ -1639,6 +1672,13 @@ void __llgo2_g_spawn(void* entry_fn, void* arg_ptr) {
     c->inline_sg.handoff_done = 0;
     c->is_main = is_main ? 1 : 0;
     c->handoff_done = 0;
+    if (!is_main) {
+        llgo2_coro_chunk* ch = coro_chunk_of(c);
+        atomic_fetch_or_explicit(
+            &ch->live_mask[c->chunk_slot >> 6],
+            1ULL << (c->chunk_slot & 63u),
+            memory_order_release);
+    }
     c->done = 0;
     c->select_n = 0;
     c->select_overflow = 0;

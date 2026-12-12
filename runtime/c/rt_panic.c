@@ -990,7 +990,14 @@ void* __llgo2_eh_coro_defer_pop(void* coro_frame) {
 
 void __llgo2_panic_throw(void* vtable, void* data) {
 #ifdef __APPLE__
-    if (getenv("LLGO2_TRACE_PANIC")) {
+    static _Atomic int g_trace_panic = -1;
+    int tp = atomic_load_explicit(&g_trace_panic, memory_order_relaxed);
+    if (__builtin_expect(tp < 0, 0)) {
+        const char* ev = getenv("LLGO2_TRACE_PANIC");
+        tp = (ev != NULL && ev[0] != '\0') ? 1 : 0;
+        atomic_store_explicit(&g_trace_panic, tp, memory_order_relaxed);
+    }
+    if (__builtin_expect(tp != 0, 0)) {
         void* frames[32];
         int nf = backtrace(frames, 32);
         backtrace_symbols_fd(frames, nf, 2);

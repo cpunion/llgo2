@@ -857,6 +857,7 @@ typedef struct llgo2_coro {
     uint8_t               panic_on_fault;
     _Atomic uint8_t       wait_reason;
     _Atomic uint8_t       durably_blocked;
+    uint8_t               chunk_slot;     // Slot index (0..255) inside owning llgo2_coro_chunk
 } llgo2_coro;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && UINTPTR_MAX > 0xFFFFFFFFu
@@ -891,7 +892,6 @@ typedef struct llgo2_chan {
     bool               has_handoff;
     void*              select_recv_tag;
     llgo2_select_node* select_head;
-    llgo2_dstack_chunk*   dstack_cur;     // Lazily allocated Per-G LIFO data side-stack chunk (NULL if unused)
     llgo2_synctest_bubble* bubble;
 } llgo2_chan;
 
@@ -914,6 +914,7 @@ typedef struct llgo2_select_state {
 #define LLGO2_CORO_CHUNK_CAP 256
 typedef struct llgo2_coro_chunk {
     struct llgo2_coro_chunk* next;
+    _Atomic uint64_t         live_mask[LLGO2_CORO_CHUNK_CAP / 64];
     llgo2_coro               slots[LLGO2_CORO_CHUNK_CAP];
 } llgo2_coro_chunk;
 

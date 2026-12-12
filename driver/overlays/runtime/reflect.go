@@ -256,7 +256,15 @@ func reflectliteIfaceE2I(t unsafe.Pointer, src any, dst unsafe.Pointer) {
 
 //go:linkname reflectliteTypedmemmove internal/reflectlite.typedmemmove
 func reflectliteTypedmemmove(t unsafe.Pointer, dst, src unsafe.Pointer) {
-	rtWBMemmove(dst, src, rtTypeSize(t))
+	at := (*abi.Type)(t)
+	if at == nil || at.Size_ == 0 {
+		return
+	}
+	if at.PtrBytes == 0 {
+		rtMemmove(dst, src, int64(at.Size_), false)
+		return
+	}
+	rtWBMemmove(dst, src, int64(at.Size_))
 }
 
 //go:linkname reflectResolveNameOff reflect.resolveNameOff
@@ -397,22 +405,55 @@ func reflectMemmove(dst, src unsafe.Pointer, size uintptr) {
 
 //go:linkname reflectTypedmemmove reflect.typedmemmove
 func reflectTypedmemmove(t, dst, src unsafe.Pointer) {
-	rtWBMemmove(dst, src, rtTypeSize(t))
+	at := (*abi.Type)(t)
+	if at == nil || at.Size_ == 0 {
+		return
+	}
+	if at.PtrBytes == 0 {
+		rtMemmove(dst, src, int64(at.Size_), false)
+		return
+	}
+	rtWBMemmove(dst, src, int64(at.Size_))
 }
 
 //go:linkname reflectTypedmemclr reflect.typedmemclr
 func reflectTypedmemclr(t, ptr unsafe.Pointer) {
-	rtWBMemclr(ptr, rtTypeSize(t))
+	at := (*abi.Type)(t)
+	if at == nil || at.Size_ == 0 {
+		return
+	}
+	if at.PtrBytes == 0 {
+		rtMemset(ptr, 0, int64(at.Size_), false)
+		return
+	}
+	rtWBMemclr(ptr, int64(at.Size_))
 }
 
 //go:linkname reflectTypedmemclrpartial reflect.typedmemclrpartial
 func reflectTypedmemclrpartial(t, ptr unsafe.Pointer, off, size uintptr) {
+	if size == 0 {
+		return
+	}
+	at := (*abi.Type)(t)
+	if at != nil && at.PtrBytes == 0 {
+		rtMemset(unsafe.Add(ptr, off), 0, int64(size), false)
+		return
+	}
 	rtWBMemclr(unsafe.Add(ptr, off), int64(size))
 }
 
 //go:linkname reflectTypedarrayclear reflect.typedarrayclear
 func reflectTypedarrayclear(elemT, ptr unsafe.Pointer, n int) {
-	rtWBMemclr(ptr, rtTypeSize(elemT)*int64(n))
+	at := (*abi.Type)(elemT)
+	if at == nil || at.Size_ == 0 || n <= 0 {
+		return
+	}
+	total := int64(at.Size_) * int64(n)
+	if at.PtrBytes == 0 {
+		rtMemset(ptr, 0, total, false)
+		return
+	}
+	rtWBMemclr(ptr, total)
 }
 
 //go:linkname reflectTypedslicecopy reflect.typedslicecopy
@@ -422,7 +463,15 @@ func reflectTypedslicecopy(elemT unsafe.Pointer, dst, src rtSliceHdr) int {
 		n = src.Len
 	}
 	if n > 0 {
-		rtWBMemmove(dst.Data, src.Data, rtTypeSize(elemT)*int64(n))
+		at := (*abi.Type)(elemT)
+		if at != nil && at.Size_ > 0 {
+			total := int64(at.Size_) * int64(n)
+			if at.PtrBytes == 0 {
+				rtMemmove(dst.Data, src.Data, total, false)
+			} else {
+				rtWBMemmove(dst.Data, src.Data, total)
+			}
+		}
 	}
 	return n
 }
