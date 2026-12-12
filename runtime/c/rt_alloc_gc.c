@@ -1248,10 +1248,10 @@ static inline void gc_maybe_trigger_or_pace(int64_t since, int64_t thresh) {
                 memory_order_acq_rel, memory_order_relaxed)) {
             gc_trigger_auto_gc();
         }
-    } else if (since >= thresh * 8) {
-        // Light pacing only when mutators significantly outrun concurrent mark
-        // (> 8x threshold), avoiding premature yields during normal multi-worker bursts
-        // and avoiding long futex sleeps that inflate single-request max latency.
+    } else if (since >= thresh * 2) {
+        // Light pacing when mutators significantly outrun concurrent mark
+        // (> 2x threshold allocated while a mark cycle is already in flight),
+        // capping single-cycle peak RSS tail spikes without harming normal bursts.
 #if LLGO2_HAS_OS
         llgo2_os_yield();
 #endif

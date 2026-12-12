@@ -507,3 +507,172 @@ func main() {
 		})
 	}
 }
+
+func TestCrossPkgUncommonMtypODR_ErrorsAs(t *testing.T) {
+	// Regression for non-LTO LinkOnceODR coalescing bug:
+	// Package a discovers *c.Exception only inside c.Caller.Fail()'s method
+	// signature (inMethodSigDepth == 1), while package b calls errors.As(err, &ex).
+	// If package a's LinkOnceODR __llgo2_rt.*c.Exception wins coalescing, its
+	// abi.Method.Mtyp for Error() string must NOT be stub 0x7fffffff.
+	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	modDir := t.TempDir()
+	for _, sub := range []string{"c", "a", "b"} {
+		if err := os.MkdirAll(filepath.Join(modDir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/rttiodr\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const cSrc = `package c
+
+type Exception struct {
+	Msg string
+}
+
+func (e *Exception) Error() string { return e.Msg }
+func (e *Exception) Tag() int      { return 42 }
+func (e *Exception) Reset()        {}
+
+type OnlyNested struct {
+	Code int
+}
+
+func (o *OnlyNested) Error() string { return "nested" }
+func (o *OnlyNested) Ping()         {}
+
+type Node struct {
+	Val int
+}
+
+func (n *Node) Next() *Node { return n }
+
+type Caller struct{}
+
+func (c *Caller) Fail() *Exception  { return &Exception{Msg: "boom"} }
+func (c *Caller) Nest() *OnlyNested { return &OnlyNested{Code: 7} }
+func (c *Caller) Self() *Node       { return &Node{Val: 9} }
+`
+	const aSrc = `package a
+
+import (
+	"reflect"
+	"example.com/rttiodr/c"
+)
+
+func BoxCaller() any {
+	return &c.Caller{}
+}
+
+func CheckNestedReflect() {
+	errType := reflect.TypeOf((*error)(nil)).Elem()
+	ct := reflect.TypeOf(BoxCaller())
+	mt, ok := ct.MethodByName("Nest")
+	if !ok {
+		panic("Nest method not found")
+	}
+	if !mt.Type.Out(0).Implements(errType) {
+		panic("OnlyNested failed Implements(error)")
+	}
+	nt, ok := ct.MethodByName("Self")
+	if !ok {
+		panic("Self method not found")
+	}
+	nodePtrT := nt.Type.Out(0)
+	nextM, ok := nodePtrT.MethodByName("Next")
+	if !ok || nextM.Type.Out(0) != nodePtrT {
+		panic("recursive Node.Next signature mismatch")
+	}
+}
+`
+	const bSrc = `package b
+
+import (
+	"errors"
+	"fmt"
+	"reflect"
+	"example.com/rttiodr/c"
+)
+
+func CheckAs(err error) string {
+	var ex *c.Exception
+	if !errors.As(err, &ex) {
+		panic("errors.As returned false")
+	}
+	rm, ok := reflect.TypeOf(ex).MethodByName("Reset")
+	if !ok || rm.Type.NumIn() != 1 || rm.Type.NumOut() != 0 {
+		panic("empty-sig Reset() method type mismatch")
+	}
+	return ex.Error()
+}
+
+func MakeErr() error {
+	return fmt.Errorf("wrap: %w", (&c.Caller{}).Fail())
+}
+`
+	const mainSrc = `package main
+
+import (
+	"fmt"
+	"example.com/rttiodr/a"
+	"example.com/rttiodr/b"
+)
+
+func main() {
+	_ = a.BoxCaller()
+	a.CheckNestedReflect()
+	got := b.CheckAs(b.MakeErr())
+	if got != "boom" {
+		panic("unexpected msg: " + got)
+	}
+	fmt.Println("RTTI_ODR_OK=" + got)
+}
+`
+	files := map[string]string{
+		filepath.Join("c", "c.go"): cSrc,
+		filepath.Join("a", "a.go"): aSrc,
+		filepath.Join("b", "b.go"): bSrc,
+		"main.go":                  mainSrc,
+	}
+	for rel, content := range files {
+		if err := os.WriteFile(filepath.Join(modDir, rel), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		opt  backend.OptLevel
+	}{
+		{"O0", backend.OptO0},
+		{"O3", backend.OptO3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			be, err := llvm.New(spec, tc.opt, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer be.Close()
+			bin := filepath.Join(t.TempDir(), "rttiodr_"+tc.name)
+			if _, err := driver.BuildModule(driver.BuildModuleRequest{
+				ModuleDir:  modDir,
+				EntryPkg:   ".",
+				GOROOT:     runtime.GOROOT(),
+				Target:     spec,
+				Backend:    be,
+				Opts:       backend.Options{OptLevel: tc.opt, EmitObject: true},
+				CacheDir:   sharedTestCacheDir(t),
+				RuntimeC:   filepath.Join("..", "..", "runtime", "c", "llgo2_rt.c"),
+				OutputPath: bin,
+			}); err != nil {
+				t.Fatalf("BuildModule(%s): %v", tc.name, err)
+			}
+			out := runBoundedTestBinary(t, bin, 20*time.Second)
+			if !strings.Contains(out, "RTTI_ODR_OK=boom") {
+				t.Fatalf("rttiodr(%s) unexpected output:\n%s", tc.name, out)
+			}
+		})
+	}
+}
