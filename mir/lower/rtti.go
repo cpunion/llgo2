@@ -2223,6 +2223,20 @@ func (b *rttiBuilder) scanFuncRefs() {
 						b.ptrRTypeRegs = append(b.ptrRTypeRegs, symRefPair{elemRef, mr.rtypeRef})
 					}
 				}
+				if !b.ti.isWasm && !b.ti.isEmbedded && v.AuxInt >= 0 && len(args) > 0 && int(args[0]) < len(fn.Values) {
+					vtid := fn.Values[args[0]].Type
+					if vtid > 0 && int(vtid) < b.origTypesLen {
+						pd := b.phys[vtid].ptrData
+						if pd > 64*b.ti.ptrSize {
+							td := &b.unit.Types[vtid]
+							if td.Kind == hir.TypeArray && td.Len > 0 && td.Elem > 0 && int(td.Elem) < b.origTypesLen &&
+								b.phys[td.Elem].ptrData > 0 && b.phys[td.Elem].ptrData <= 262144 {
+								b.emitOrGetGCElemDesc(td.Elem)
+							}
+							b.emitOrGetGCData(vtid)
+						}
+					}
+				}
 			case mir.OpTypeAssert:
 				if !b.ti.isWasm && v.AuxInt != -1 {
 					commaOk := v.AuxSym == "ok" || strings.HasPrefix(v.AuxSym, "ok|")

@@ -35,6 +35,7 @@ type targetInfo struct {
 	isNativeGoGC bool
 	useRelMachO  bool
 	useSwiftSelf bool
+	useDwarfEH   bool
 }
 
 func computeTargetInfo(spec *target.Spec) targetInfo {
@@ -85,6 +86,9 @@ func computeTargetInfo(spec *target.Spec) targetInfo {
 	}
 	ti.useRelMachO = !ti.isWasm && ti.isMachO
 	ti.useSwiftSelf = !ti.isWasm
+	isArm64 := strings.Contains(triple, "aarch64") || strings.Contains(triple, "arm64")
+	isX8664 := strings.Contains(triple, "x86_64") || strings.Contains(triple, "amd64")
+	ti.useDwarfEH = !ti.isWasm && (ti.isDarwin || ti.isLinux) && (isArm64 || isX8664)
 	// Linux/ELF i386 SysV ABI aligns i64 to 4 bytes; all other supported targets
 	// (64-bit, Windows MSVC i386, Wasm32, ARM32 EABI, RISC-V 32, Xtensa) align i64 to 8.
 	if ti.isLinux && ti.ptrSize == 4 &&

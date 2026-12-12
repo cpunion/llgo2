@@ -56,6 +56,12 @@ type FuncDecl struct {
 	FramePointerAll     bool   // Preserve frame pointer unconditionally (runtime.main / runtime.goexit)
 	StartupSection      bool   // Place in .text.startup / __TEXT,__text_startup
 	CtorPriority        uint16 // Non-zero => emit into global ctors table with this priority (65534 pkg, 65535 lib)
+	HasUnsafeOp         bool   // Pre-lowering fact: function uses unsafe pointer/slice ops (gates Go TBAA)
+	InlineHint          bool   // Pre-lowering opt hint: emit InlineHint attribute
+	HugeInit            bool   // Pre-lowering opt hint: huge package init (>2500 pre-lower values)
+	MedInit             bool   // Pre-lowering opt hint: medium package init (>64 pre-lower values)
+	GiantSetjmp         bool   // Pre-lowering opt hint: large SJLJ function (>500 pre-lower values)
+	GiantSingleBB       bool   // Pre-lowering opt hint: single basic block >4000 pre-lower values
 }
 
 // GlobalLinkage specifies symbol visibility and linker deduplication for a GlobalDecl.
@@ -159,6 +165,7 @@ type Unit struct {
 	// When RTTILowered is true, backends resolve rtypes, vtables, gcdata, and gcelem
 	// directly from these tables instead of synthesizing RTTI metadata internally.
 	RTTILowered bool
+	OpsLowered  bool           // High-level container/interface/cmp/convert ops lowered to Core-IR by mir/lower
 	RTypeRefs   []GlobalSymRef // Indexed by hir.TypeID: &wrapGV + metaSize
 	VTableRefs  []GlobalSymRef // Indexed by VTables index: &vtGV or &wrapGV + metaSize
 	GCDataRefs  []string       // Indexed by hir.TypeID: __llgo2_gcdata.* symbol

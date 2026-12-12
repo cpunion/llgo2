@@ -154,6 +154,12 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 		GOROOTMinor: opts.GOROOTMinor,
 		HasPGOGen:   opts.PGOGenDir != "",
 	})
+	unit = lower.LowerOps(unit, lower.OpsOptions{
+		OptLevel:         opts.OptLevel,
+		EmitBitcode:      opts.EmitBitcode,
+		HasWPD:           len(opts.WPDTargets) > 0,
+		FloatToUint32Sat: opts.FloatToUint32Sat,
+	})
 	buf := wire.Encode(unit)
 	if len(buf) == 0 {
 		return nil, fmt.Errorf("backend/llvm: empty wire buffer")
