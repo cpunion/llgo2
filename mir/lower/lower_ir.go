@@ -289,11 +289,14 @@ func (l *opsLowerer) typeDesc(tid hir.TypeID) *hir.TypeDesc {
 }
 
 func (l *opsLowerer) typeGC(tid hir.TypeID) (ptrData int64, bitmap uint64) {
+	if int(tid) > 0 && int(tid) < len(l.phys) {
+		p := l.phys[tid]
+		return p.ptrData, p.bitmap
+	}
 	if int(tid) > 0 && int(tid) < len(l.unit.TypeGC) {
 		return l.unit.TypeGC[tid].PtrData, l.unit.TypeGC[tid].Bitmap
 	}
-	p := l.physOf(tid)
-	return p.ptrData, p.bitmap
+	return 0, 0
 }
 
 func (l *opsLowerer) strOf(id hir.StrID) string {

@@ -322,3 +322,92 @@ func TestLowerOps_InterfacesCmpsConvertsAndVerify(t *testing.T) {
 		t.Fatalf("expected cached PIC slow-path call for interface type assertion")
 	}
 }
+
+func TestLowerOpsWasm32WideGoPhysicalTypeGC(t *testing.T) {
+	spec, err := target.Resolve("wasip1", "wasm", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec.PointerSize != 4 || spec.GoWordSize != 8 {
+		t.Fatalf("unexpected wasi target layout: ptr=%d word=%d", spec.PointerSize, spec.GoWordSize)
+	}
+	// Struct { A any (8B phys: ptr@0, ptr@4), B any (8B phys: ptr@8, ptr@12), C int32 (4B@16), D *int32 (4B@20) }
+	// Logical 64-bit TypeGC would say PtrData=44, Bitmap=0x...; physical 4-byte ptr layout is PtrData=24, Bitmap=0x2F (bits 0,1,2,3,5).
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeVoid},                               // 0
+		{Kind: hir.TypeInterface, Size: 16, Align: 8},      // 1: any
+		{Kind: hir.TypeInt32, Size: 4, Align: 4},           // 2: int32
+		{Kind: hir.TypePointer, Elem: 2, Size: 8, Align: 8}, // 3: *int32
+		{
+			Kind: hir.TypeStruct, Size: 48, Align: 8,
+			Fields: []hir.FieldDesc{
+				{Type: 1, Offset: 0},
+				{Type: 1, Offset: 16},
+				{Type: 2, Offset: 32},
+				{Type: 3, Offset: 40},
+			},
+		}, // 4: struct
+		{Kind: hir.TypeUnsafePtr, Size: 8, Align: 8}, // 5: unsafe.Pointer
+	}
+	// Intentionally populate logical 64-bit TypeGC (as unit_build.go does before physical lowering).
+	typeGC := []backend.TypeGCInfo{
+		{},
+		{PtrData: 8, Bitmap: 2},
+		{},
+		{PtrData: 4, Bitmap: 1},
+		{PtrData: 44, Bitmap: 0x0422}, // stale logical offsets
+		{PtrData: 4, Bitmap: 1},
+	}
+
+	fn := mir.NewFunc("pkg.allocMatcher", spec)
+	b0 := mir.BlockID(0)
+	m := fn.Emit(b0, mir.OpInitMem, 0, 0, "", mir.FlagIsMem, 1)
+	p := fn.Emit(b0, mir.OpHeapAlloc, 4, 48, "", 0, 2, m)
+	fn.SetReturn(b0, p, p)
+
+	unit := &backend.Unit{
+		PkgPath: "pkg",
+		Target:  spec,
+		Types:   types,
+		TypeGC:  typeGC,
+		Decls: []backend.FuncDecl{{
+			Sym:         "pkg.allocMatcher",
+			ResultTypes: []hir.TypeID{5},
+		}},
+		Funcs: []*mir.Func{fn},
+	}
+
+	lowered := LowerOps(LowerRTTI(unit, Options{OptLevel: backend.OptO2}), OpsOptions{OptLevel: backend.OptO2})
+	var outFn *mir.Func
+	for _, f := range lowered.Funcs {
+		if f.Name == "pkg.allocMatcher" {
+			outFn = f
+		}
+		if err := mir.Verify(f); err != nil {
+			t.Fatalf("mir.Verify(%s) failed: %v", f.Name, err)
+		}
+	}
+	if outFn == nil {
+		t.Fatalf("missing pkg.allocMatcher")
+	}
+	found := false
+	for i := range outFn.Values {
+		v := &outFn.Values[i]
+		if (v.Op == mir.OpCall || v.Op == mir.OpForeignCall) && v.AuxSym == "__llgo2_alloc_gc" {
+			args := outFn.ValueArgs(mir.ValueID(i))
+			if len(args) < 3 {
+				t.Fatalf("short __llgo2_alloc_gc args: %d", len(args))
+			}
+			pd := outFn.Values[args[1]].AuxInt
+			bm := uint64(outFn.Values[args[2]].AuxInt)
+			if pd != 24 || bm != 0x2F {
+				t.Fatalf("wasm32 physical TypeGC mismatch: got ptrData=%d bitmap=%#x, want ptrData=24 bitmap=0x2f", pd, bm)
+			}
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected __llgo2_alloc_gc call in lowered function:\n%s", outFn.Format())
+	}
+}
