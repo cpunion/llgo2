@@ -1338,7 +1338,16 @@ func (rw *funcRewriter) emitPhiAt(blk mir.BlockID, typ hir.TypeID, isMem bool, i
 // emitTrapIf emits: if cond { call trapSym(args...); unreachable } else { continue in okBB }.
 func (rw *funcRewriter) emitTrapIf(cond mir.ValueID, trapSym string, args []mir.ValueID, bbPrefix string) {
 	trapBB := rw.newSubBlock(bbPrefix + ".oob")
-	okBB := rw.newSubBlock(bbPrefix + ".ok")
+	okLabel := bbPrefix + ".ok"
+	// Preserve defer call/unwind block labels across inline traps (e.g. closure
+	// nil-check inside defer.call / defer.unwind.run) so backend DWARF-EH stage
+	// tracking and defer noinline enforcement see the lowered call in the defer block.
+	if curLbl := rw.fn.Blocks[rw.curBlk].Label; curLbl == "defer.call" ||
+		curLbl == "defer.unwind" || curLbl == "defer.unwind.run" ||
+		curLbl == "coro.defer.unwind" || curLbl == "coro.defer.unwind.run" {
+		okLabel = curLbl
+	}
+	okBB := rw.newSubBlock(okLabel)
 	savedMem := rw.curMem
 	rw.setBranch(rw.curBlk, cond, trapBB, okBB)
 

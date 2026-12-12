@@ -140,6 +140,39 @@ func TestLowerArith_ComplexDivShiftClosureUnpack(t *testing.T) {
 	if !hasCallSym(fnV, "__llgo2_panic_div0") || !hasCallSym(fnV, "__llgo2_panic_shift") || !hasCallSym(fnV, "__llgo2_panic_nil") {
 		t.Fatalf("test.varOps missing expected panic traps:\n%s", fnV.Format())
 	}
+
+	// Verify emitTrapIf preserves defer.call / defer.unwind.run labels so DWARF EH
+	// stage tracking and defer noinline enforcement remain intact after closure nil-check.
+	fnDef := mir.NewFunc("test.deferClosureNil", spec)
+	fnDef.ParamTypes = []hir.TypeID{tidSig}
+	{
+		cl := fnDef.Emit(0, mir.OpParam, tidSig, 0, "cl", 0, 1)
+		dc := fnDef.NewBlock("defer.call")
+		fnDef.SetJump(0, dc)
+		m := fnDef.Emit(dc, mir.OpCallClosure, tidVoid, int64(tidSig), "", 0, 2, cl, mir.ValueID(0))
+		fnDef.SetReturn(dc, mir.NoValue, m)
+	}
+	defUnit := LowerUnit(&backend.Unit{
+		PkgPath: "test",
+		Target:  spec,
+		Types:   types,
+		Decls:   []backend.FuncDecl{{Sym: "test.deferClosureNil", ParamTypes: fnDef.ParamTypes}},
+		Funcs:   []*mir.Func{fnDef},
+	}, UnitOptions{})
+	foundDeferCallBlk := false
+	for i := range defUnit.Funcs[0].Values {
+		v := &defUnit.Funcs[0].Values[i]
+		if v.Op == mir.OpCallClosure {
+			lbl := defUnit.Funcs[0].Blocks[v.Block].Label
+			if lbl != "defer.call" {
+				t.Fatalf("lowered OpCallClosure landed in block %q, want %q", lbl, "defer.call")
+			}
+			foundDeferCallBlk = true
+		}
+	}
+	if !foundDeferCallBlk {
+		t.Fatalf("missing OpCallClosure in lowered test.deferClosureNil")
+	}
 	for i := range fnV.Values {
 		v := &fnV.Values[i]
 		switch v.Op {
