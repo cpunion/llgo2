@@ -383,8 +383,7 @@ func rewriteFuncDefer(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, voi
 
 							rw.curBlk = callBB
 							rw.curMem = loopMem
-							fnPtr := rw.emitLoad(fv, l.tidUnsafePtr)
-							rw.emit(mir.OpCallIndirect, l.tidVoid, int64(voidSigTid), "", 0, fnPtr, fv, rw.curMem)
+							rw.emit(mir.OpCallClosure, l.tidVoid, int64(voidSigTid), "", mir.FlagNonNil, fv, rw.curMem)
 							callMem := rw.curMem
 							rw.setJump(callBB, loopBB)
 
