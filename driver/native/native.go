@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 
 	"github.com/xgo-dev/llgo2/directive"
+	"github.com/xgo-dev/llgo2/internal/llvmtool"
 )
 
 // CompileRequest describes one native translation unit compilation.
@@ -43,15 +44,8 @@ func resolveCompiler(isCpp, isAsm, wantLTO bool) string {
 		if isCpp {
 			baseTool = "clang++"
 		}
-		for _, cand := range []string{
-			"/opt/homebrew/opt/llvm@22/bin/" + baseTool,
-			"/usr/local/opt/llvm@22/bin/" + baseTool,
-			"/usr/lib/llvm-22/bin/" + baseTool,
-		} {
-			if _, serr := os.Stat(cand); serr == nil {
-				cc = cand
-				break
-			}
+		if p, err := llvmtool.FindTool(baseTool); err == nil {
+			cc = p
 		}
 	}
 	return cc

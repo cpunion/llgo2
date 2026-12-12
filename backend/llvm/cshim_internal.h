@@ -161,9 +161,6 @@ enum MirOp : uint16_t {
     OpMapIterInit = 81,
     OpMapIterNext = 82,
     OpConstComplex = 83,
-    OpComplexMake = 84,
-    OpComplexReal = 85,
-    OpComplexImag = 86,
     OpSIMD = 87,
     OpChanSelect = 88,
     OpSelect = 89,
@@ -244,7 +241,6 @@ enum SimdOp : uint16_t {
     SIMDLookupOrZero = 68,
     SIMDCarrylessMul = 69,
     SIMDMulWidenLo = 70,
-    SIMDToArch = 71,
     SIMDLeadingSignBits = 72,
     SIMDShiftSaturated = 73,
     SIMDMulWidenHi = 74,
@@ -358,6 +354,7 @@ struct WireDecl {
     bool is_coro_cold = false;
     bool synthetic = false;
     bool linkonce_odr = false;
+    bool weak = false;
     bool internal = false;
     bool hidden = false;
     bool no_unwind = false;
@@ -480,7 +477,6 @@ struct UnitLowering {
     std::unordered_set<llvm::Function*> c_sret_funcs;
     std::unordered_map<llvm::Function*, std::pair<uint32_t, uint32_t>> eh_blocks_by_fn;
     llvm::StringMap<llvm::GlobalVariable*> globals_by_sym;
-    std::unordered_map<uint32_t, llvm::Constant*> rtype_by_tid;
     std::vector<std::pair<uint16_t, llvm::Function*>> ctors;
     std::unordered_set<llvm::Function*> synthetic_funcs;
     std::unordered_set<llvm::Function*> frame_pointer_all_funcs;
@@ -521,11 +517,6 @@ int optimize_and_emit(llgo2_session* sess,
                       llgo2_compile_result* out,
                       bool dump_ir_on_verify_err,
                       char** err_out);
-
-llvm::Constant* emit_or_get_rtype(llgo2_session* sess,
-                                  llvm::Module& mod,
-                                  UnitLowering& ul,
-                                  uint32_t tid);
 
 llvm::Value* emit_simd_op(
     llgo2_session* sess,
@@ -688,8 +679,6 @@ void emit_convert_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm:
 bool emit_intrinsic_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty, char** err_out);
 bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty, char** err_out);
 void emit_indirect_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, const WireBlock& wb, bool isClosure);
-void emit_trap_if(FuncEmitCtx& fctx, llvm::Value* cond, const char* trapSym,
-                  llvm::ArrayRef<llvm::Value*> args, const char* bbPrefix);
 llvm::Value* marshal_go_call_arg(FuncEmitCtx& fctx, uint32_t aid, llvm::Type* expectedParamTy, llvm::Type* indirectOrigTy = nullptr);
 llvm::BasicBlock* create_dwarf_eh_lpad(FuncEmitCtx& fctx, llvm::DILocation* fnLoc);
 void finalize_dwarf_eh_invokes(llvm::Function* llfn, llvm::BasicBlock* eh_lpad_bb,

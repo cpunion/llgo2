@@ -296,96 +296,11 @@ func (l *opsLowerer) addType(td hir.TypeDesc) hir.TypeID {
 }
 
 func (l *opsLowerer) computeOnePhys(td hir.TypeDesc) physTypeInfo {
-	wa := l.ti.wordAlign()
-	switch td.Kind {
-	case hir.TypeVoid:
-		return physTypeInfo{size: 0, align: 1}
-	case hir.TypeBool, hir.TypeInt8, hir.TypeUint8:
-		return physTypeInfo{size: 1, align: 1}
-	case hir.TypeInt16, hir.TypeUint16:
-		return physTypeInfo{size: 2, align: 2}
-	case hir.TypeInt32, hir.TypeUint32, hir.TypeFloat32:
-		return physTypeInfo{size: 4, align: 4}
-	case hir.TypeInt64, hir.TypeUint64, hir.TypeFloat64:
-		return physTypeInfo{size: 8, align: l.ti.i64Align}
-	case hir.TypeInt, hir.TypeUint, hir.TypeUintptr:
-		return physTypeInfo{size: l.ti.wordSize, align: wa}
-	case hir.TypeComplex64:
-		return physTypeInfo{size: 8, align: 4}
-	case hir.TypeComplex128:
-		return physTypeInfo{size: 16, align: l.ti.i64Align}
-	case hir.TypeUnsafePtr, hir.TypePointer, hir.TypeMap, hir.TypeChan, hir.TypeSignature:
-		return physTypeInfo{size: l.ti.ptrSize, align: l.ti.ptrSize, ptrData: l.ti.ptrSize, bitmap: 1}
-	case hir.TypeString:
-		a := maxInt64(l.ti.ptrSize, wa)
-		off1 := alignUp64(l.ti.ptrSize, wa)
-		sz := alignUp64(off1+l.ti.wordSize, a)
-		return physTypeInfo{size: sz, align: a, ptrData: l.ti.ptrSize, bitmap: 1}
-	case hir.TypeSlice:
-		a := maxInt64(l.ti.ptrSize, wa)
-		off1 := alignUp64(l.ti.ptrSize, wa)
-		off2 := alignUp64(off1+l.ti.wordSize, wa)
-		sz := alignUp64(off2+l.ti.wordSize, a)
-		return physTypeInfo{size: sz, align: a, ptrData: l.ti.ptrSize, bitmap: 1}
-	case hir.TypeInterface:
-		return physTypeInfo{size: 2 * l.ti.ptrSize, align: l.ti.ptrSize, ptrData: 2 * l.ti.ptrSize, bitmap: 3}
-	case hir.TypeArray:
-		ep := l.physOf(td.Elem)
-		n := td.Len
-		if n < 0 {
-			n = 0
-		}
-		if n == 0 || ep.size == 0 {
-			al := ep.align
-			if al <= 0 {
-				al = 1
-			}
-			return physTypeInfo{size: 0, align: al}
-		}
-		var pd int64
-		var bm uint64
-		if ep.ptrData > 0 {
-			pd = (n-1)*ep.size + ep.ptrData
-			for i := int64(0); i < n; i++ {
-				baseWord := (i * ep.size) / l.ti.ptrSize
-				if baseWord >= 64 {
-					break
-				}
-				bm |= ep.bitmap << uint(baseWord)
-			}
-		}
-		return physTypeInfo{size: n * ep.size, align: ep.align, ptrData: pd, bitmap: bm}
-	case hir.TypeStruct, hir.TypeTuple:
-		var off int64
-		maxA := int64(1)
-		var pd int64
-		var bm uint64
-		for _, f := range td.Fields {
-			fp := l.physOf(f.Type)
-			fa := fp.align
-			if fa <= 0 {
-				fa = 1
-			}
-			if fa > maxA {
-				maxA = fa
-			}
-			off = alignUp64(off, fa)
-			if fp.ptrData > 0 {
-				if end := off + fp.ptrData; end > pd {
-					pd = end
-				}
-				baseWord := off / l.ti.ptrSize
-				if baseWord < 64 {
-					bm |= fp.bitmap << uint(baseWord)
-				}
-			}
-			off += fp.size
-		}
-		sz := alignUp64(off, maxA)
-		return physTypeInfo{size: sz, align: maxA, ptrData: pd, bitmap: bm}
-	default:
-		return physTypeInfo{size: l.ti.wordSize, align: wa}
-	}
+	p := backend.ComputeOnePhysLayout(td, l.ti.info, func(tid hir.TypeID) backend.PhysTypeInfo {
+		cp := l.physOf(tid)
+		return backend.PhysTypeInfo{Size: cp.size, Align: cp.align, PtrData: cp.ptrData, Bitmap: cp.bitmap}
+	})
+	return physTypeInfo{size: p.Size, align: p.Align, ptrData: p.PtrData, bitmap: p.Bitmap}
 }
 
 func (l *opsLowerer) structFieldOffsets(tid hir.TypeID) []int64 {
@@ -1423,7 +1338,16 @@ func (rw *funcRewriter) emitPhiAt(blk mir.BlockID, typ hir.TypeID, isMem bool, i
 // emitTrapIf emits: if cond { call trapSym(args...); unreachable } else { continue in okBB }.
 func (rw *funcRewriter) emitTrapIf(cond mir.ValueID, trapSym string, args []mir.ValueID, bbPrefix string) {
 	trapBB := rw.newSubBlock(bbPrefix + ".oob")
-	okBB := rw.newSubBlock(bbPrefix + ".ok")
+	okLabel := bbPrefix + ".ok"
+	// Preserve defer call/unwind block labels across inline traps (e.g. closure
+	// nil-check inside defer.call / defer.unwind.run) so backend DWARF-EH stage
+	// tracking and defer noinline enforcement see the lowered call in the defer block.
+	if curLbl := rw.fn.Blocks[rw.curBlk].Label; curLbl == "defer.call" ||
+		curLbl == "defer.unwind" || curLbl == "defer.unwind.run" ||
+		curLbl == "coro.defer.unwind" || curLbl == "coro.defer.unwind.run" {
+		okLabel = curLbl
+	}
+	okBB := rw.newSubBlock(okLabel)
 	savedMem := rw.curMem
 	rw.setBranch(rw.curBlk, cond, trapBB, okBB)
 
@@ -1733,27 +1657,9 @@ func parseComplexSym(s string) (float64, float64, bool) {
 }
 
 func isInitLikeSym(wfName string, decl *backend.FuncDecl) bool {
-	fnName := wfName
-	if decl != nil && decl.Sym != "" {
-		fnName = decl.Sym
-	}
-	return strings.HasSuffix(fnName, ".init") || strings.Contains(fnName, ".init.") ||
-		strings.HasSuffix(wfName, ".init") || strings.Contains(wfName, ".init.")
+	return backend.IsInitLikeSym(wfName, decl)
 }
 
 func isPkgInitSymLocal(name string) bool {
-	end := len(name)
-	if hash := strings.LastIndexByte(name, '#'); hash >= 0 && hash+1 < end {
-		allDigits := true
-		for k := hash + 1; k < end; k++ {
-			if name[k] < '0' || name[k] > '9' {
-				allDigits = false
-				break
-			}
-		}
-		if allDigits {
-			end = hash
-		}
-	}
-	return end > 5 && name[end-5:end] == ".init"
+	return backend.IsPkgInitSym(name)
 }

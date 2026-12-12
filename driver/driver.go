@@ -1662,11 +1662,11 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		}
 	}
 	if needStdHooks {
-		hooksKey := "stdhooks_v2_" + hex.EncodeToString(func() []byte { s := sha256.Sum256([]byte(targetFP)); return s[:8] }()) + bkKeySuffix
+		hooksKey := "stdhooks_v3_" + hex.EncodeToString(func() []byte { s := sha256.Sum256([]byte(targetFP)); return s[:8] }()) + bkKeySuffix
 		if cachedHooks, hit := cache.LookupObj(hooksKey); hit {
 			objFiles = append(objFiles, cachedHooks)
-		} else if llComp, ok := req.Backend.(backend.LLCompiler); ok {
-			if hooksObj, err := buildStdlibRuntimeHooksObj(llComp, req.Target, req.Opts, tmpDir); err == nil && hooksObj != "" {
+		} else if req.Backend != nil {
+			if hooksObj, err := buildStdlibRuntimeHooksObj(req.Backend, req.Target, req.Opts, tmpDir); err == nil && hooksObj != "" {
 				if cache != nil {
 					if data, rerr := os.ReadFile(hooksObj); rerr == nil {
 						if stored, serr := cache.StoreObj(hooksKey, data); serr == nil && stored != "" {

@@ -177,66 +177,8 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 	defer b.releaseSession(sess)
 
 	needExternalObj := b.irOnly && opts.EmitObject
-	var cPGOProf, cPGOGen, cSan *C.char
-	if opts.PGOProfile != "" {
-		cPGOProf = C.CString(opts.PGOProfile)
-		defer C.free(unsafe.Pointer(cPGOProf))
-	}
-	if opts.PGOGenDir != "" {
-		cPGOGen = C.CString(opts.PGOGenDir)
-		defer C.free(unsafe.Pointer(cPGOGen))
-	}
-	if opts.Sanitizer != "" {
-		cSan = C.CString(opts.Sanitizer)
-		defer C.free(unsafe.Pointer(cSan))
-	}
-	var emitLines C.int8_t
-	if opts.ForceLineTables {
-		emitLines = 1
-	} else if opts.DisableLineTables {
-		emitLines = -1
-	}
-	var cWPDBlob *C.char
-	if len(opts.WPDTargets) > 0 && !opts.EmitBitcode {
-		keys := make([]string, 0, len(opts.WPDTargets))
-		for k := range opts.WPDTargets {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		var wb strings.Builder
-		for _, k := range keys {
-			tgts := opts.WPDTargets[k]
-			if len(tgts) == 0 || len(tgts) > 2 {
-				continue
-			}
-			wb.WriteString(k)
-			wb.WriteByte('\t')
-			for ti, s := range tgts {
-				if ti > 0 {
-					wb.WriteByte('\x1f')
-				}
-				wb.WriteString(s)
-			}
-			wb.WriteByte('\n')
-		}
-		if wb.Len() > 0 {
-			cWPDBlob = C.CString(wb.String())
-			defer C.free(unsafe.Pointer(cWPDBlob))
-		}
-	}
-	copts := C.llgo2_compile_opts{
-		opt_level:           C.uint8_t(opts.OptLevel),
-		emit_object:         boolU8(opts.EmitObject && !needExternalObj),
-		emit_ir:             boolU8(opts.EmitIR || needExternalObj),
-		emit_bitcode:        boolU8(opts.EmitBitcode),
-		debug_info:          boolU8(opts.DebugInfo),
-		float_to_uint32_sat: boolU8(opts.FloatToUint32Sat),
-		emit_line_tables:    emitLines,
-		pgo_profile:         cPGOProf,
-		pgo_gen_dir:         cPGOGen,
-		sanitizer:           cSan,
-		wpd_blob:            cWPDBlob,
-	}
+	copts, freeOpts := buildCCompileOpts(opts, needExternalObj)
+	defer freeOpts()
 	var cres C.llgo2_compile_result
 	var cErr *C.char
 	var traceStart time.Time
@@ -265,37 +207,7 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 			fmt.Fprintf(os.Stderr, "[llgo2-compile-done] pkg=%s dur=%v funcs=%d\n", unit.PkgPath, dt, len(unit.Funcs))
 		}
 	}
-	if rc != 0 {
-		msg := "LLVM compilation failed"
-		if cErr != nil {
-			msg = C.GoString(cErr)
-			C.llgo2_string_free(cErr)
-		}
-		return nil, fmt.Errorf("backend/llvm: %s", msg)
-	}
-	defer C.llgo2_result_free(&cres)
-
-	res := &backend.Result{}
-	if cres.obj_len > 0 && cres.obj_data != nil {
-		res.Object = C.GoBytes(unsafe.Pointer(cres.obj_data), C.int(cres.obj_len))
-	}
-	if cres.bc_len > 0 && cres.bc_data != nil {
-		res.Bitcode = C.GoBytes(unsafe.Pointer(cres.bc_data), C.int(cres.bc_len))
-	}
-	if cres.ir_len > 0 && cres.ir_text != nil {
-		res.IR = C.GoStringN(cres.ir_text, C.int(cres.ir_len))
-	}
-	if needExternalObj {
-		obj, herr := compileIRViaExternalClang(b.spec, res.IR, opts.OptLevel, b.functionSections || opts.FunctionSections)
-		if herr != nil {
-			return nil, fmt.Errorf("backend/llvm: %w", herr)
-		}
-		res.Object = obj
-		if !opts.EmitIR {
-			res.IR = ""
-		}
-	}
-	return res, nil
+	return b.extractCCompileResult(rc, &cres, cErr, "LLVM compilation failed", opts, needExternalObj)
 }
 
 // CompileLL compiles textual LLVM IR (.ll) directly in-memory through a pooled
@@ -311,18 +223,33 @@ func (b *Backend) CompileLL(llText string, opts backend.Options) (*backend.Resul
 	defer b.releaseSession(sess)
 
 	needExternalObj := b.irOnly && opts.EmitObject
-	var cPGOProf, cPGOGen, cSan *C.char
+	copts, freeOpts := buildCCompileOpts(opts, needExternalObj)
+	defer freeOpts()
+	var cres C.llgo2_compile_result
+	var cErr *C.char
+	cstr := C.CString(llText)
+	defer C.free(unsafe.Pointer(cstr))
+	rc := C.llgo2_compile_ll(
+		sess,
+		cstr,
+		C.size_t(len(llText)),
+		&copts,
+		&cres,
+		&cErr,
+	)
+	return b.extractCCompileResult(rc, &cres, cErr, "LLVM LL compilation failed", opts, needExternalObj)
+}
+
+func buildCCompileOpts(opts backend.Options, needExternalObj bool) (C.llgo2_compile_opts, func()) {
+	var cPGOProf, cPGOGen, cSan, cWPDBlob *C.char
 	if opts.PGOProfile != "" {
 		cPGOProf = C.CString(opts.PGOProfile)
-		defer C.free(unsafe.Pointer(cPGOProf))
 	}
 	if opts.PGOGenDir != "" {
 		cPGOGen = C.CString(opts.PGOGenDir)
-		defer C.free(unsafe.Pointer(cPGOGen))
 	}
 	if opts.Sanitizer != "" {
 		cSan = C.CString(opts.Sanitizer)
-		defer C.free(unsafe.Pointer(cSan))
 	}
 	var emitLines C.int8_t
 	if opts.ForceLineTables {
@@ -330,7 +257,6 @@ func (b *Backend) CompileLL(llText string, opts backend.Options) (*backend.Resul
 	} else if opts.DisableLineTables {
 		emitLines = -1
 	}
-	var cWPDBlob *C.char
 	if len(opts.WPDTargets) > 0 && !opts.EmitBitcode {
 		keys := make([]string, 0, len(opts.WPDTargets))
 		for k := range opts.WPDTargets {
@@ -355,7 +281,6 @@ func (b *Backend) CompileLL(llText string, opts backend.Options) (*backend.Resul
 		}
 		if wb.Len() > 0 {
 			cWPDBlob = C.CString(wb.String())
-			defer C.free(unsafe.Pointer(cWPDBlob))
 		}
 	}
 	copts := C.llgo2_compile_opts{
@@ -371,27 +296,33 @@ func (b *Backend) CompileLL(llText string, opts backend.Options) (*backend.Resul
 		sanitizer:           cSan,
 		wpd_blob:            cWPDBlob,
 	}
-	var cres C.llgo2_compile_result
-	var cErr *C.char
-	cstr := C.CString(llText)
-	defer C.free(unsafe.Pointer(cstr))
-	rc := C.llgo2_compile_ll(
-		sess,
-		cstr,
-		C.size_t(len(llText)),
-		&copts,
-		&cres,
-		&cErr,
-	)
+	cleanup := func() {
+		if cPGOProf != nil {
+			C.free(unsafe.Pointer(cPGOProf))
+		}
+		if cPGOGen != nil {
+			C.free(unsafe.Pointer(cPGOGen))
+		}
+		if cSan != nil {
+			C.free(unsafe.Pointer(cSan))
+		}
+		if cWPDBlob != nil {
+			C.free(unsafe.Pointer(cWPDBlob))
+		}
+	}
+	return copts, cleanup
+}
+
+func (b *Backend) extractCCompileResult(rc C.int, cres *C.llgo2_compile_result, cErr *C.char, defaultMsg string, opts backend.Options, needExternalObj bool) (*backend.Result, error) {
 	if rc != 0 {
-		msg := "LLVM LL compilation failed"
+		msg := defaultMsg
 		if cErr != nil {
 			msg = C.GoString(cErr)
 			C.llgo2_string_free(cErr)
 		}
 		return nil, fmt.Errorf("backend/llvm: %s", msg)
 	}
-	defer C.llgo2_result_free(&cres)
+	defer C.llgo2_result_free(cres)
 
 	res := &backend.Result{}
 	if cres.obj_len > 0 && cres.obj_data != nil {

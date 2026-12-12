@@ -72,6 +72,7 @@ func funcNeedsOpsLowering(l *opsLowerer, fn *mir.Func) bool {
 		switch v.Op {
 		case mir.OpHeapAlloc, mir.OpNilCheck, mir.OpMakeClosure,
 			mir.OpMakeInterface, mir.OpIfaceInvoke, mir.OpTypeAssert,
+			mir.OpComplexMake, mir.OpComplexReal, mir.OpComplexImag,
 			mir.OpStringLen, mir.OpStringConcat, mir.OpStringEq,
 			mir.OpSliceIndex, mir.OpSliceElemAddr, mir.OpSliceCap,
 			mir.OpSliceMake, mir.OpSliceAppend, mir.OpSliceSub, mir.OpSliceAppendSlice,
@@ -82,6 +83,47 @@ func funcNeedsOpsLowering(l *opsLowerer, fn *mir.Func) bool {
 			mir.OpCoroSuspend, mir.OpCopy, mir.OpClear,
 			mir.OpUnsafeAdd, mir.OpUnsafeSlice, mir.OpUnsafeData, mir.OpUnsafeString:
 			return true
+		case mir.OpAdd, mir.OpSub, mir.OpMul:
+			if _, isC := l.complexElemTid(v.Type); isC {
+				return true
+			}
+		case mir.OpNeg:
+			if _, isC := l.complexElemTid(v.Type); isC {
+				return true
+			}
+			args := fn.ValueArgs(mir.ValueID(i))
+			if len(args) >= 1 && int(args[0]) < len(fn.Values) {
+				if _, isC := l.complexElemTid(fn.Values[args[0]].Type); isC {
+					return true
+				}
+			}
+		case mir.OpDiv, mir.OpRem:
+			if _, isC := l.complexElemTid(v.Type); isC {
+				return true
+			}
+			if (v.Flags&mir.FlagInBounds) == 0 && l.isArithIntKind(v.Type) {
+				return true
+			}
+		case mir.OpShl, mir.OpShr:
+			if (v.Flags&mir.FlagInBounds) == 0 && l.isArithIntKind(v.Type) {
+				return true
+			}
+		case mir.OpCall, mir.OpForeignCall:
+			nCallArgs := int(v.ArgLen)
+			if v.Op.RequiresMem() && nCallArgs > 0 {
+				nCallArgs--
+			}
+			if isRuntimeUnpackCall(v.AuxSym, nCallArgs) {
+				return true
+			}
+		case mir.OpCallClosure:
+			if (v.Flags & mir.FlagNonNil) == 0 {
+				return true
+			}
+		case mir.OpSIMD:
+			if (v.AuxInt & 0xFFFF) == int64(mir.SIMDToArch) {
+				return true
+			}
 		case mir.OpCmpEq, mir.OpCmpNeq, mir.OpCmpLt, mir.OpCmpLeq, mir.OpCmpGt, mir.OpCmpGeq:
 			args := fn.ValueArgs(mir.ValueID(i))
 			if len(args) >= 2 {
@@ -402,6 +444,73 @@ func (rw *funcRewriter) rewrite() *mir.Func {
 				res := rw.lowerTypeAssert(v, origArgs)
 				rw.valMap[vid] = res
 				rw.memMap[vid] = rw.curMem
+
+			case mir.OpComplexMake:
+				rw.valMap[vid] = rw.lowerComplexMake(v, origArgs)
+
+			case mir.OpComplexReal:
+				rw.valMap[vid] = rw.lowerComplexPart(v, origArgs, 0)
+
+			case mir.OpComplexImag:
+				rw.valMap[vid] = rw.lowerComplexPart(v, origArgs, 1)
+
+			case mir.OpNeg:
+				if res, handled := rw.lowerComplexNeg(v, origArgs); handled {
+					rw.valMap[vid] = res
+				} else {
+					rw.copyOp(vid, v, origArgs)
+				}
+
+			case mir.OpAdd, mir.OpSub, mir.OpMul:
+				if res, handled := rw.lowerComplexBinOp(v, origArgs); handled {
+					rw.valMap[vid] = res
+				} else {
+					rw.copyOp(vid, v, origArgs)
+				}
+
+			case mir.OpDiv, mir.OpRem:
+				if res, handled := rw.lowerComplexBinOp(v, origArgs); handled {
+					rw.valMap[vid] = res
+				} else if res, handled := rw.lowerIntDivRem(v, origArgs); handled {
+					rw.valMap[vid] = res
+				} else {
+					rw.copyOp(vid, v, origArgs)
+				}
+
+			case mir.OpShl, mir.OpShr:
+				if res, handled := rw.lowerIntShift(v, origArgs); handled {
+					rw.valMap[vid] = res
+				} else {
+					rw.copyOp(vid, v, origArgs)
+				}
+
+			case mir.OpCall, mir.OpForeignCall:
+				if res, handled := rw.lowerRuntimeUnpackCall(v, origArgs); handled {
+					if res != mir.NoValue {
+						rw.valMap[vid] = res
+					}
+					rw.memMap[vid] = rw.curMem
+				} else {
+					rw.copyOp(vid, v, origArgs)
+				}
+
+			case mir.OpCallClosure:
+				if res, handled := rw.lowerCallClosure(v, origArgs); handled {
+					if res != mir.NoValue {
+						rw.valMap[vid] = res
+					}
+					rw.memMap[vid] = rw.curMem
+				} else {
+					rw.copyOp(vid, v, origArgs)
+				}
+
+			case mir.OpSIMD:
+				if res, handled := rw.lowerSIMDToArch(v, origArgs); handled {
+					rw.valMap[vid] = res
+					rw.memMap[vid] = rw.curMem
+				} else {
+					rw.copyOp(vid, v, origArgs)
+				}
 
 			case mir.OpCmpEq, mir.OpCmpNeq, mir.OpCmpLt, mir.OpCmpLeq, mir.OpCmpGt, mir.OpCmpGeq:
 				if res, handled := rw.lowerCmpOp(v, origArgs); handled {

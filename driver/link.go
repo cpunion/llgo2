@@ -10,8 +10,12 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo2/backend"
+	"github.com/xgo-dev/llgo2/cabi"
 	"github.com/xgo-dev/llgo2/driver/native"
 	"github.com/xgo-dev/llgo2/frontend"
+	"github.com/xgo-dev/llgo2/hir"
+	"github.com/xgo-dev/llgo2/internal/llvmtool"
+	"github.com/xgo-dev/llgo2/mir"
 	"github.com/xgo-dev/llgo2/target"
 )
 
@@ -144,21 +148,11 @@ func hasLinuxLibCXXABI() bool {
 }
 
 func findLLDTool(name string) (string, error) {
-	candidates := []string{
-		"/opt/homebrew/opt/lld@22/bin/" + name,
-		"/opt/homebrew/bin/" + name,
-		"/usr/local/opt/lld@22/bin/" + name,
-		"/usr/lib/llvm-22/bin/" + name,
+	p, err := llvmtool.FindTool(name)
+	if err != nil {
+		return "", fmt.Errorf("driver: %w", err)
 	}
-	for _, c := range candidates {
-		if _, err := os.Stat(c); err == nil {
-			return c, nil
-		}
-	}
-	if p, err := exec.LookPath(name); err == nil {
-		return p, nil
-	}
-	return "", fmt.Errorf("driver: %s not found in PATH or Homebrew lld@22", name)
+	return p, nil
 }
 
 func linkWasmTarget(spec *target.Spec, objs []string, runtimeObj string, extraLibs []string, outputPath string) error {
@@ -468,19 +462,7 @@ func compileTargetExtraFiles(spec *target.Spec) ([]string, func()) {
 }
 
 func findClangTool() string {
-	for _, c := range []string{
-		"/opt/homebrew/opt/llvm@22/bin/clang",
-		"/usr/local/opt/llvm@22/bin/clang",
-		"/usr/lib/llvm-22/bin/clang",
-	} {
-		if _, err := os.Stat(c); err == nil {
-			return c
-		}
-	}
-	if p, err := exec.LookPath("clang"); err == nil {
-		return p
-	}
-	return ""
+	return llvmtool.FindClang()
 }
 
 func linkEmbeddedTarget(spec *target.Spec, objs []string, runtimeObj string, extraLibs []string, outputPath string) error {
@@ -860,91 +842,165 @@ func execClangLink(args []string) ([]byte, error) {
 }
 
 
-func buildStdlibRuntimeHooksObj(llComp backend.LLCompiler, spec *target.Spec, opts backend.Options, tmpDir string) (string, error) {
-	if spec == nil || spec.GoWordSize != 8 {
+// buildStdlibRuntimeHooksObj synthesizes the tiny weak-linkage GOROOT hooks
+// (internal/cpu.__llgo2_init, sysctl wrappers, internal/bytealg.MakeNoZero) as
+// a backend-agnostic Core-IR MIR Unit so LLVM, Tier-0, and future backends
+// (e.g. Kova) compile them through the same Backend.CompileUnit path without
+// emitting raw LLVM IR text.
+func buildStdlibRuntimeHooksObj(be backend.Backend, spec *target.Spec, opts backend.Options, tmpDir string) (string, error) {
+	if be == nil || spec == nil || spec.GoWordSize != 8 {
 		return "", nil
 	}
-	ptrAlign := spec.PointerSize
-	if ptrAlign <= 0 {
-		ptrAlign = 8
+	const (
+		tidVoid        hir.TypeID = 1
+		tidBool        hir.TypeID = 2
+		tidU8          hir.TypeID = 3
+		tidI32         hir.TypeID = 4
+		tidI64         hir.TypeID = 5
+		tidUnsafePtr   hir.TypeID = 6
+		tidString      hir.TypeID = 7
+		tidSliceU8     hir.TypeID = 8
+		tidTupleI32I32 hir.TypeID = 9
+	)
+	types := []hir.TypeDesc{
+		{}, // 0: invalid
+		{Kind: hir.TypeVoid},
+		{Kind: hir.TypeBool, Size: 1, Align: 1},
+		{Kind: hir.TypeUint8, Size: 1, Align: 1},
+		{Kind: hir.TypeInt32, Size: 4, Align: 4},
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},
+		{Kind: hir.TypeUnsafePtr, Size: int64(spec.PointerSize), Align: int64(spec.PointerSize)},
+		{Kind: hir.TypeString, Size: 16, Align: 8},
+		{Kind: hir.TypeSlice, Elem: tidU8, Size: 24, Align: 8},
+		{Kind: hir.TypeTuple, Fields: []hir.FieldDesc{{Type: tidI32, Offset: 0}, {Type: tidI32, Offset: 4}}, Size: 8, Align: 4},
 	}
-	hwcapDecl := ""
-	hwcapBody := ""
+
+	var globals []backend.GlobalDecl
+	decls := []backend.FuncDecl{
+		{Sym: "__llgo2_sysctl_i32", CallConv: cabi.CallConvC, IsExternal: true, ParamTypes: []hir.TypeID{tidUnsafePtr, tidI64, tidUnsafePtr}, ResultTypes: []hir.TypeID{tidI32}},
+		{Sym: "__llgo2_sysctl_bytes", CallConv: cabi.CallConvC, IsExternal: true, ParamTypes: []hir.TypeID{tidUnsafePtr, tidI64, tidUnsafePtr, tidI64}, ResultTypes: []hir.TypeID{tidI32}},
+		{Sym: "__llgo2_godebug_env", CallConv: cabi.CallConvC, IsExternal: true, ParamTypes: []hir.TypeID{tidUnsafePtr, tidUnsafePtr}},
+		{Sym: "__llgo2_make_nozero", CallConv: cabi.CallConvC, IsExternal: true, ParamTypes: []hir.TypeID{tidUnsafePtr, tidI64}},
+		{Sym: "internal/cpu.Initialize", CallConv: cabi.CallConvGo, IsExternal: true, ParamTypes: []hir.TypeID{tidString}},
+		{Sym: "internal/cpu.__llgo2_init", CallConv: cabi.CallConvGo, Weak: true, Synthetic: true},
+		{Sym: "internal/cpu.sysctlbynameInt32", CallConv: cabi.CallConvGo, Weak: true, Synthetic: true, ParamTypes: []hir.TypeID{tidSliceU8}, ResultTypes: []hir.TypeID{tidI32, tidI32}},
+		{Sym: "internal/cpu.getsysctlbyname", CallConv: cabi.CallConvGo, Weak: true, Synthetic: true, ParamTypes: []hir.TypeID{tidSliceU8}, ResultTypes: []hir.TypeID{tidI32, tidI32}},
+		{Sym: "internal/cpu.sysctlbynameBytes", CallConv: cabi.CallConvGo, Weak: true, Synthetic: true, ParamTypes: []hir.TypeID{tidSliceU8, tidSliceU8}, ResultTypes: []hir.TypeID{tidI32}},
+		{Sym: "internal/bytealg.MakeNoZero", CallConv: cabi.CallConvGo, Weak: true, Synthetic: true, ParamTypes: []hir.TypeID{tidI64}, ResultTypes: []hir.TypeID{tidSliceU8}},
+	}
+
+	// 1. define weak void @"internal/cpu.__llgo2_init"()
+	fnInit := mir.NewFunc("internal/cpu.__llgo2_init", spec)
+	curBlk := mir.BlockID(0)
+	curMem := mir.ValueID(0)
 	if spec.GOOS == "linux" && spec.GOARCH == "arm64" {
-		hwcapDecl = "declare i64 @__llgo2_linux_hwcap()\n@\"internal/cpu.HWCap\" = extern_weak global i64\n"
-		hwcapBody = `  %has_hwcap = icmp ne ptr @"internal/cpu.HWCap", null
-  br i1 %has_hwcap, label %set_hwcap, label %do_init
-set_hwcap:
-  %hw = call i64 @__llgo2_linux_hwcap()
-  store i64 %hw, ptr @"internal/cpu.HWCap", align 8
-  br label %do_init
-do_init:
-`
+		globals = append(globals, backend.GlobalDecl{
+			Sym:        "internal/cpu.HWCap",
+			Type:       tidI64,
+			IsExternal: true,
+			ExternWeak: true,
+		})
+		decls = append(decls, backend.FuncDecl{
+			Sym:         "__llgo2_linux_hwcap",
+			CallConv:    cabi.CallConvC,
+			IsExternal:  true,
+			ResultTypes: []hir.TypeID{tidI64},
+		})
+		setBlk := fnInit.NewBlock("set_hwcap")
+		doBlk := fnInit.NewBlock("do_init")
+		hwAddr := fnInit.Emit(0, mir.OpGlobalAddr, tidUnsafePtr, 0, "internal/cpu.HWCap", 0, 0)
+		nilPtr := fnInit.Emit(0, mir.OpConstNil, tidUnsafePtr, 0, "", 0, 0)
+		hasHW := fnInit.Emit(0, mir.OpCmpNeq, tidBool, 0, "", 0, 0, hwAddr, nilPtr)
+		fnInit.SetBranch(0, hasHW, setBlk, doBlk)
+
+		hwVal := fnInit.Emit(setBlk, mir.OpForeignCall, tidI64, 0, "__llgo2_linux_hwcap", mir.FlagNonBlocking, 0, curMem)
+		setMem := fnInit.Emit(setBlk, mir.OpStore, tidVoid, 0, "", 0, 0, hwAddr, hwVal, hwVal)
+		fnInit.SetJump(setBlk, doBlk)
+
+		curBlk = doBlk
+		curMem = fnInit.Emit(doBlk, mir.OpPhi, tidVoid, 0, "", mir.FlagIsMem, 0, curMem, setMem)
 	}
-	hooksIR := fmt.Sprintf(`
-%%llgo2.slice = type { ptr, i64, i64 }
+	dp := fnInit.Emit(curBlk, mir.OpAlloc, tidUnsafePtr, 0, "dp", mir.FlagIsMem, 0, mir.ValueID(0))
+	dl := fnInit.Emit(curBlk, mir.OpAlloc, tidI64, 0, "dl", mir.FlagIsMem, 0, mir.ValueID(0))
+	curMem = fnInit.Emit(curBlk, mir.OpForeignCall, tidVoid, 0, "__llgo2_godebug_env", mir.FlagNonBlocking, 0, dp, dl, curMem)
+	pVal := fnInit.Emit(curBlk, mir.OpLoad, tidUnsafePtr, 0, "", 0, 0, dp, curMem)
+	lVal := fnInit.Emit(curBlk, mir.OpLoad, tidI64, 0, "", 0, 0, dl, curMem)
+	sVal := fnInit.Emit(curBlk, mir.OpPackTuple, tidString, 0, "", 0, 0, pVal, lVal)
+	curMem = fnInit.Emit(curBlk, mir.OpCall, tidVoid, 0, "internal/cpu.Initialize", 0, 0, sVal, curMem)
+	fnInit.SetReturn(curBlk, mir.NoValue, curMem)
 
-declare i32 @__llgo2_sysctl_i32(ptr, i64, ptr)
-declare i32 @__llgo2_sysctl_bytes(ptr, i64, ptr, i64)
-declare void @__llgo2_godebug_env(ptr, ptr)
-declare void @__llgo2_make_nozero(ptr, i64)
-declare void @"internal/cpu.Initialize"({ ptr, i64 })
-%s
-define weak void @"internal/cpu.__llgo2_init"() {
-entry:
-%s  %%dp = alloca ptr, align %d
-  %%dl = alloca i64, align 8
-  store ptr null, ptr %%dp, align %d
-  store i64 0, ptr %%dl, align 8
-  call void @__llgo2_godebug_env(ptr %%dp, ptr %%dl)
-  %%p = load ptr, ptr %%dp, align %d
-  %%l = load i64, ptr %%dl, align 8
-  %%s0 = insertvalue { ptr, i64 } undef, ptr %%p, 0
-  %%s1 = insertvalue { ptr, i64 } %%s0, i64 %%l, 1
-  call void @"internal/cpu.Initialize"({ ptr, i64 } %%s1)
-  ret void
-}
+	// 2. define weak { i32, i32 } @"internal/cpu.sysctlbynameInt32"(%llgo2.slice %name)
+	fnSysI32 := mir.NewFunc("internal/cpu.sysctlbynameInt32", spec)
+	fnSysI32.ParamTypes = []hir.TypeID{tidSliceU8}
+	fnSysI32.ResultTypes = []hir.TypeID{tidI32, tidI32}
+	{
+		m := mir.ValueID(0)
+		name := fnSysI32.Emit(0, mir.OpParam, tidSliceU8, 0, "name", 0, 0)
+		valSlot := fnSysI32.Emit(0, mir.OpAlloc, tidI32, 0, "val", mir.FlagIsMem, 0, m)
+		np := fnSysI32.Emit(0, mir.OpFieldExtract, tidUnsafePtr, 0, "", 0, 0, name)
+		nl := fnSysI32.Emit(0, mir.OpFieldExtract, tidI64, 1, "", 0, 0, name)
+		rc := fnSysI32.Emit(0, mir.OpForeignCall, tidI32, 0, "__llgo2_sysctl_i32", mir.FlagNonBlocking, 0, np, nl, valSlot, m)
+		v := fnSysI32.Emit(0, mir.OpLoad, tidI32, 0, "", 0, 0, valSlot, rc)
+		ret := fnSysI32.Emit(0, mir.OpPackTuple, tidTupleI32I32, 0, "", 0, 0, rc, v)
+		fnSysI32.SetReturn(0, ret, rc)
+	}
 
-define weak { i32, i32 } @"internal/cpu.sysctlbynameInt32"(%%llgo2.slice %%name) {
-entry:
-  %%val = alloca i32, align 4
-  store i32 0, ptr %%val, align 4
-  %%np = extractvalue %%llgo2.slice %%name, 0
-  %%nl = extractvalue %%llgo2.slice %%name, 1
-  %%rc = call i32 @__llgo2_sysctl_i32(ptr %%np, i64 %%nl, ptr %%val)
-  %%v = load i32, ptr %%val, align 4
-  %%r0 = insertvalue { i32, i32 } undef, i32 %%rc, 0
-  %%r1 = insertvalue { i32, i32 } %%r0, i32 %%v, 1
-  ret { i32, i32 } %%r1
-}
+	// 3. define weak { i32, i32 } @"internal/cpu.getsysctlbyname"(%llgo2.slice %name)
+	fnGetSys := mir.NewFunc("internal/cpu.getsysctlbyname", spec)
+	fnGetSys.ParamTypes = []hir.TypeID{tidSliceU8}
+	fnGetSys.ResultTypes = []hir.TypeID{tidI32, tidI32}
+	{
+		name := fnGetSys.Emit(0, mir.OpParam, tidSliceU8, 0, "name", 0, 0)
+		res := fnGetSys.Emit(0, mir.OpCall, tidTupleI32I32, 0, "internal/cpu.sysctlbynameInt32", 0, 0, name, mir.ValueID(0))
+		fnGetSys.SetReturn(0, res, res)
+	}
 
-define weak { i32, i32 } @"internal/cpu.getsysctlbyname"(%%llgo2.slice %%name) {
-entry:
-  %%res = call { i32, i32 } @"internal/cpu.sysctlbynameInt32"(%%llgo2.slice %%name)
-  ret { i32, i32 } %%res
-}
+	// 4. define weak i32 @"internal/cpu.sysctlbynameBytes"(%llgo2.slice %name, %llgo2.slice %out)
+	fnSysBytes := mir.NewFunc("internal/cpu.sysctlbynameBytes", spec)
+	fnSysBytes.ParamTypes = []hir.TypeID{tidSliceU8, tidSliceU8}
+	fnSysBytes.ResultTypes = []hir.TypeID{tidI32}
+	{
+		name := fnSysBytes.Emit(0, mir.OpParam, tidSliceU8, 0, "name", 0, 0)
+		out := fnSysBytes.Emit(0, mir.OpParam, tidSliceU8, 1, "out", 0, 0)
+		np := fnSysBytes.Emit(0, mir.OpFieldExtract, tidUnsafePtr, 0, "", 0, 0, name)
+		nl := fnSysBytes.Emit(0, mir.OpFieldExtract, tidI64, 1, "", 0, 0, name)
+		op := fnSysBytes.Emit(0, mir.OpFieldExtract, tidUnsafePtr, 0, "", 0, 0, out)
+		ol := fnSysBytes.Emit(0, mir.OpFieldExtract, tidI64, 1, "", 0, 0, out)
+		rc := fnSysBytes.Emit(0, mir.OpForeignCall, tidI32, 0, "__llgo2_sysctl_bytes", mir.FlagNonBlocking, 0, np, nl, op, ol, mir.ValueID(0))
+		fnSysBytes.SetReturn(0, rc, rc)
+	}
 
-define weak i32 @"internal/cpu.sysctlbynameBytes"(%%llgo2.slice %%name, %%llgo2.slice %%out) {
-entry:
-  %%np = extractvalue %%llgo2.slice %%name, 0
-  %%nl = extractvalue %%llgo2.slice %%name, 1
-  %%op = extractvalue %%llgo2.slice %%out, 0
-  %%ol = extractvalue %%llgo2.slice %%out, 1
-  %%rc = call i32 @__llgo2_sysctl_bytes(ptr %%np, i64 %%nl, ptr %%op, i64 %%ol)
-  ret i32 %%rc
-}
+	// 5. define weak %llgo2.slice @"internal/bytealg.MakeNoZero"(i64 %n)
+	fnMakeNZ := mir.NewFunc("internal/bytealg.MakeNoZero", spec)
+	fnMakeNZ.ParamTypes = []hir.TypeID{tidI64}
+	fnMakeNZ.ResultTypes = []hir.TypeID{tidSliceU8}
+	{
+		m := mir.ValueID(0)
+		n := fnMakeNZ.Emit(0, mir.OpParam, tidI64, 0, "n", 0, 0)
+		tmp := fnMakeNZ.Emit(0, mir.OpAlloc, tidSliceU8, 0, "tmp", mir.FlagIsMem|mir.FlagNoZeroInit, 0, m)
+		m = fnMakeNZ.Emit(0, mir.OpForeignCall, tidVoid, 0, "__llgo2_make_nozero", mir.FlagNonBlocking, 0, tmp, n, m)
+		res := fnMakeNZ.Emit(0, mir.OpLoad, tidSliceU8, 0, "", 0, 0, tmp, m)
+		fnMakeNZ.SetReturn(0, res, m)
+	}
 
-define weak %%llgo2.slice @"internal/bytealg.MakeNoZero"(i64 %%n) {
-entry:
-  %%tmp = alloca %%llgo2.slice, align 8
-  call void @__llgo2_make_nozero(ptr %%tmp, i64 %%n)
-  %%res = load %%llgo2.slice, ptr %%tmp, align 8
-  ret %%llgo2.slice %%res
-}
-`, hwcapDecl, hwcapBody, ptrAlign, ptrAlign, ptrAlign)
+	unit := &backend.Unit{
+		PkgPath:         "llgo2_stdlib_hooks",
+		Target:          spec,
+		Types:           types,
+		Globals:         globals,
+		Decls:           decls,
+		Funcs:           []*mir.Func{fnInit, fnSysI32, fnGetSys, fnSysBytes, fnMakeNZ},
+		RTTILowered:     true,
+		OpsLowered:      true,
+		CABILowered:     true,
+		DeferLowered:    true,
+		GCShadowLowered: true,
+	}
 	o := opts
 	o.EmitObject = true
-	res, err := llComp.CompileLL(hooksIR, o)
+	o.EmitBitcode = false
+	o.EmitIR = false
+	res, err := be.CompileUnit(unit, o)
 	if err != nil {
 		return "", err
 	}

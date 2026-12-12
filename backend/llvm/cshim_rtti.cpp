@@ -13,16 +13,6 @@ UnitLowering::UnitLowering(llvm::LLVMContext& c, llvm::Module& m, uint32_t ps, u
 
 UnitLowering::~UnitLowering() = default;
 
-llvm::Constant* emit_or_get_rtype(llgo2_session* sess,
-                                  llvm::Module& /*mod*/,
-                                  UnitLowering& ul,
-                                  uint32_t tid) {
-    if (auto it = ul.rtype_by_tid.find(tid); it != ul.rtype_by_tid.end() && it->second) {
-        return it->second;
-    }
-    return llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(sess->ctx));
-}
-
 void emit_module_epilogue(llgo2_session* sess,
                           llvm::Module& mod,
                           UnitLowering& ul,

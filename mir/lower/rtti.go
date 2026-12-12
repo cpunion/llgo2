@@ -2340,37 +2340,8 @@ func (b *rttiBuilder) ensureSIMDToArchRTypes(stid hir.TypeID) {
 	}
 	b.buildRType(stid, "", 0, "", 0, true)
 	sn := b.strOf(b.unit.Types[stid].Name)
-	var archKey string
-	switch sn {
-	case "simd.Int8s":
-		archKey = "simd/archsimd.Int8x16"
-	case "simd.Int16s":
-		archKey = "simd/archsimd.Int16x8"
-	case "simd.Int32s":
-		archKey = "simd/archsimd.Int32x4"
-	case "simd.Int64s":
-		archKey = "simd/archsimd.Int64x2"
-	case "simd.Uint8s":
-		archKey = "simd/archsimd.Uint8x16"
-	case "simd.Uint16s":
-		archKey = "simd/archsimd.Uint16x8"
-	case "simd.Uint32s":
-		archKey = "simd/archsimd.Uint32x4"
-	case "simd.Uint64s":
-		archKey = "simd/archsimd.Uint64x2"
-	case "simd.Float32s":
-		archKey = "simd/archsimd.Float32x4"
-	case "simd.Float64s":
-		archKey = "simd/archsimd.Float64x2"
-	case "simd.Mask8s":
-		archKey = "simd/archsimd.Mask8x16"
-	case "simd.Mask16s":
-		archKey = "simd/archsimd.Mask16x8"
-	case "simd.Mask32s":
-		archKey = "simd/archsimd.Mask32x4"
-	case "simd.Mask64s":
-		archKey = "simd/archsimd.Mask64x2"
-	default:
+	archKey := simdPortableToArchName(sn)
+	if archKey == "" {
 		return
 	}
 	gvName := "__llgo2_rt." + archKey

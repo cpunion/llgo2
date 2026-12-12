@@ -627,7 +627,7 @@ func (rw *funcRewriter) lowerConvertOp(v *mir.Value, origArgs []mir.ValueID) (mi
 		}
 		re := rw.emitCoerce(rw.emitFieldExtract(sv, 0, srcFTid), dstFTid)
 		im := rw.emitCoerce(rw.emitFieldExtract(sv, 1, srcFTid), dstFTid)
-		return rw.emit(mir.OpComplexMake, dstTid, 0, "", 0, re, im), true
+		return rw.emitPack(dstTid, re, im), true
 	}
 
 	// scalar (int / float) -> complex.
@@ -640,7 +640,7 @@ func (rw *funcRewriter) lowerConvertOp(v *mir.Value, origArgs []mir.ValueID) (mi
 		}
 		re := rw.emitCoerce(sv, dstFTid)
 		im := rw.emit(mir.OpConstFloat, dstFTid, 0, "0.0", 0)
-		return rw.emit(mir.OpComplexMake, dstTid, 0, "", 0, re, im), true
+		return rw.emitPack(dstTid, re, im), true
 	}
 
 	// slice -> [N]T.

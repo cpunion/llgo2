@@ -33,32 +33,8 @@ func stripCoroSuffix(name string) string {
 	}
 }
 
-// isLinkOnceODRSym matches the synthesized wrapper/generic symbols that
-// backend/llvm emits with LinkOnceODRLinkage (eligible for LLVM GlobalDCE if
-// unreferenced inside their own compilation unit).
-func isLinkOnceODRSym(name string) bool {
-	base := name
-	switch {
-	case strings.HasSuffix(base, "$rescoro"):
-		base = base[:len(base)-8]
-	case strings.HasSuffix(base, "$coro"):
-		base = base[:len(base)-5]
-	case strings.HasSuffix(base, "$resume"):
-		base = base[:len(base)-7]
-	case strings.HasSuffix(base, "$alloc"):
-		base = base[:len(base)-6]
-	case strings.HasSuffix(base, "$spawn"):
-		base = base[:len(base)-6]
-	}
-	return strings.HasSuffix(base, "$iface") ||
-		strings.HasSuffix(base, "$thunk") ||
-		strings.HasSuffix(base, "$tfn") ||
-		strings.HasSuffix(base, "$cl") ||
-		strings.HasSuffix(base, "$gspawn") ||
-		strings.HasSuffix(base, "$gentry") ||
-		strings.Contains(base, "$bound") ||
-		strings.Contains(base, "[")
-}
+// isLinkOnceODRSym delegates to the canonical IsLinkOnceSym predicate.
+func isLinkOnceODRSym(name string) bool { return IsLinkOnceSym(name) }
 
 // ShardUnit partitions a large Low-MIR compilation unit (e.g. reflect,
 // math/big, syscall, runtime) into 2-4 balanced codegen units (CGUs) so LLVM

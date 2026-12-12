@@ -43,6 +43,7 @@ type Router struct {
 	primary     backend.Backend
 	primaryName string
 	tier0       backend.Backend
+	byName      map[string]namedBackend
 	byArch      map[string]namedBackend
 	byTriplePfx []prefixBackend
 	lastRoute   RouteDecision
@@ -73,8 +74,19 @@ func New(mode Mode, primary backend.Backend, primaryName string) *Router {
 		primary:     primary,
 		primaryName: primaryName,
 		tier0:       tier0.New(nil),
+		byName:      make(map[string]namedBackend),
 		byArch:      make(map[string]namedBackend),
 	}
+}
+
+// RegisterNamed registers an explicit pluggable backend selectable via
+// Mode(name) (for example, "-backend=kova") without hardcoding new Mode
+// constants in router.Resolve.
+func (r *Router) RegisterNamed(name string, bk backend.Backend) {
+	if name == "" || bk == nil {
+		return
+	}
+	r.byName[strings.ToLower(name)] = namedBackend{name: name, bk: bk}
 }
 
 // RegisterArch registers a dedicated backend or external legacy-LLVM worker for
@@ -121,6 +133,18 @@ func (r *Router) Resolve(spec *target.Spec) (RouteDecision, error) {
 			Reason:       "explicit llvm mode",
 			Backend:      r.primary,
 		}, nil
+	}
+
+	if r.mode != ModeAuto {
+		if nb, ok := r.byName[strings.ToLower(string(r.mode))]; ok {
+			return RouteDecision{
+				TargetTriple: triple,
+				BackendName:  nb.name,
+				Reason:       "explicit named backend (" + nb.name + ")",
+				Backend:      nb.bk,
+			}, nil
+		}
+		return RouteDecision{}, fmt.Errorf("router: unknown backend mode %q (supported: auto, llvm, tier0)", r.mode)
 	}
 
 	// ModeAuto:
@@ -217,12 +241,21 @@ func (r *Router) CompileUnit(unit *backend.Unit, opts backend.Options) (*backend
 }
 
 // CompileLL delegates LLVM IR text compilation (e.g. Plan 9 assembly) to the
-// primary LLVM backend when it implements backend.LLCompiler.
+// active backend when it implements backend.LLCompiler, falling back to Tier-0
+// when running in pure-Go ModeTier0 or without a primary LLVM backend.
 func (r *Router) CompileLL(llText string, opts backend.Options) (*backend.Result, error) {
+	if r.mode == ModeTier0 {
+		if ic, ok := r.tier0.(backend.LLCompiler); ok {
+			return ic.CompileLL(llText, opts)
+		}
+	}
 	if ic, ok := r.primary.(backend.LLCompiler); ok {
 		return ic.CompileLL(llText, opts)
 	}
-	return nil, fmt.Errorf("router: primary backend does not implement LLCompiler")
+	if ic, ok := r.tier0.(backend.LLCompiler); ok {
+		return ic.CompileLL(llText, opts)
+	}
+	return nil, fmt.Errorf("router: no backend implements LLCompiler")
 }
 
 // LinkThinLTO delegates joint C + Go ThinLTO linking to the primary LLVM backend
@@ -240,6 +273,13 @@ func (r *Router) Close() error {
 	if r.primary != nil {
 		if err := r.primary.Close(); err != nil && firstErr == nil {
 			firstErr = err
+		}
+	}
+	for _, nb := range r.byName {
+		if nb.bk != nil {
+			if err := nb.bk.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
 	for _, nb := range r.byArch {

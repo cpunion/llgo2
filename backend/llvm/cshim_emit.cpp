@@ -153,12 +153,12 @@ int llgo2_compile_unit(llgo2_session* sess,
     std::memset(out, 0, sizeof(*out));
 
     WireReader r{mir_buf, mir_len, 0, true};
-    if (mir_len < 12 || std::memcmp(mir_buf, "LL2MIR\x00\x0d", 8) != 0) {
+    if (mir_len < 12 || std::memcmp(mir_buf, "LL2MIR\x00\x0e", 8) != 0) {
         llgo2::set_err(err_out, "llgo2_compile_unit: invalid Low-MIR wire magic");
         return -1;
     }
     r.pos = 8;
-    if (r.u32() != 13) {
+    if (r.u32() != 14) {
         llgo2::set_err(err_out, "llgo2_compile_unit: unsupported wire version");
         return -1;
     }
@@ -444,7 +444,11 @@ int llgo2_compile_unit(llgo2_session* sess,
             dg.ty = ul.toLLVMType(dg.tid);
         }
         auto gLinkage = llvm::GlobalValue::ExternalLinkage;
-        if (!dg.is_ext) {
+        if (dg.is_ext) {
+            if (dg.coalesce_link) {
+                gLinkage = llvm::GlobalValue::ExternalWeakLinkage;
+            }
+        } else {
             switch (dg.linkage) {
                 case 1: gLinkage = llvm::GlobalValue::InternalLinkage; break;
                 case 2: gLinkage = llvm::GlobalValue::PrivateLinkage; break;
@@ -495,6 +499,7 @@ int llgo2_compile_unit(llgo2_session* sess,
         d.hidden = (flags3 & 1) != 0;
         d.opt_for_size = (flags3 & 2) != 0;
         d.frame_pointer_all = (flags3 & 4) != 0;
+        d.weak = (flags3 & 8) != 0;
         if ((flags3 & 16) != 0) {
             d.ctor_priority = r.u16();
         }
@@ -577,6 +582,8 @@ int llgo2_compile_unit(llgo2_session* sess,
         if (!d.is_external) {
             if (d.internal) {
                 fLinkage = llvm::Function::InternalLinkage;
+            } else if (d.weak) {
+                fLinkage = llvm::Function::WeakAnyLinkage;
             } else if (d.linkonce_odr) {
                 fLinkage = llvm::Function::LinkOnceODRLinkage;
             }
@@ -788,18 +795,6 @@ int llgo2_compile_unit(llgo2_session* sess,
         dg.gv->setInitializer(init);
     }
 
-    // 3b. Decode pre-lowered RTTI symbol table (used by SIMDToArch; all other
-    //     RTTI/vtable/GC refs are already lowered into OpGlobalAddr by mir/lower).
-    uint8_t rtti_lowered = r.u8();
-    if (rtti_lowered != 0) {
-        uint32_t n_rt = r.u32();
-        for (uint32_t i = 0; i < n_rt; i++) {
-            uint32_t tid = r.u32();
-            llvm::StringRef sym = r.strRef();
-            int64_t addend = r.i64();
-            ul.rtype_by_tid[tid] = resolveSymPtr(sym, addend, false);
-        }
-    }
     auto* ptrTy = ptrTyTop;
 
     // 4. Decode & emit defined functions (always emit LineTablesOnly DWARF on native
@@ -1609,31 +1604,6 @@ int llgo2_compile_unit(llgo2_session* sess,
                         llvals[vid] = cv;
                         break;
                     }
-                    case OpComplexMake: {
-                        auto* cty = (lty == ul.complex64StructTy()) ? ul.complex64StructTy() : ul.complex128StructTy();
-                        auto* ety = cty->getElementType(0);
-                        llvm::Value* re = ul.coerceValue(builder, llvals[arg_of(wv, 0)], ety, false);
-                        llvm::Value* im = ul.coerceValue(builder, llvals[arg_of(wv, 1)], ety, false);
-                        llvm::Value* cv = llvm::UndefValue::get(cty);
-                        cv = builder.CreateInsertValue(cv, re, {0});
-                        cv = builder.CreateInsertValue(cv, im, {1});
-                        llvals[vid] = cv;
-                        break;
-                    }
-                    case OpComplexReal: {
-                        llvm::Value* cv = llvals[arg_of(wv, 0)];
-                        llvals[vid] = (cv && cv->getType()->isStructTy())
-                            ? ul.coerceValue(builder, builder.CreateExtractValue(cv, {0}), lty, false)
-                            : llvm::Constant::getNullValue(lty);
-                        break;
-                    }
-                    case OpComplexImag: {
-                        llvm::Value* cv = llvals[arg_of(wv, 0)];
-                        llvals[vid] = (cv && cv->getType()->isStructTy())
-                            ? ul.coerceValue(builder, builder.CreateExtractValue(cv, {1}), lty, false)
-                            : llvm::Constant::getNullValue(lty);
-                        break;
-                    }
                     case OpConstString: {
                         auto* sty = ul.stringStructTy();
                         if (wv.aux_sym.empty()) {
@@ -2043,45 +2013,6 @@ int llgo2_compile_unit(llgo2_session* sess,
                             if (!lty->isVoidTy()) llvals[vid] = llvm::Constant::getNullValue(lty);
                             break;
                         }
-                        if (lty == ul.complex64StructTy() || lty == ul.complex128StructTy()) {
-                            llvm::Value* a = llvals[lid];
-                            llvm::Value* b = llvals[rid];
-                            llvm::Value* ar = builder.CreateExtractValue(a, {0});
-                            llvm::Value* ai = builder.CreateExtractValue(a, {1});
-                            llvm::Value* br = builder.CreateExtractValue(b, {0});
-                            llvm::Value* bi = builder.CreateExtractValue(b, {1});
-                            llvm::Value *rr = ar, *ri = ai;
-                            if (wv.op == OpAdd) {
-                                rr = builder.CreateFAdd(ar, br);
-                                ri = builder.CreateFAdd(ai, bi);
-                            } else if (wv.op == OpSub) {
-                                rr = builder.CreateFSub(ar, br);
-                                ri = builder.CreateFSub(ai, bi);
-                            } else if (wv.op == OpMul) {
-                                rr = builder.CreateFSub(builder.CreateFMul(ar, br), builder.CreateFMul(ai, bi));
-                                ri = builder.CreateFAdd(builder.CreateFMul(ar, bi), builder.CreateFMul(ai, br));
-                            } else if (wv.op == OpDiv) {
-                                bool isC64 = (lty == ul.complex64StructTy());
-                                auto* f64Ty = llvm::Type::getDoubleTy(sess->ctx);
-                                llvm::Value* ar64 = isC64 ? builder.CreateFPExt(ar, f64Ty) : ar;
-                                llvm::Value* ai64 = isC64 ? builder.CreateFPExt(ai, f64Ty) : ai;
-                                llvm::Value* br64 = isC64 ? builder.CreateFPExt(br, f64Ty) : br;
-                                llvm::Value* bi64 = isC64 ? builder.CreateFPExt(bi, f64Ty) : bi;
-                                llvm::Value* outR = fctx.getScratchAlloca(f64Ty, 0);
-                                llvm::Value* outI = fctx.getScratchAlloca(f64Ty, 1);
-                                builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_complex128_div"),
-                                    {ar64, ai64, br64, bi64, outR, outI});
-                                llvm::Value* rr64 = builder.CreateLoad(f64Ty, outR);
-                                llvm::Value* ri64 = builder.CreateLoad(f64Ty, outI);
-                                rr = isC64 ? builder.CreateFPTrunc(rr64, llvm::Type::getFloatTy(sess->ctx)) : rr64;
-                                ri = isC64 ? builder.CreateFPTrunc(ri64, llvm::Type::getFloatTy(sess->ctx)) : ri64;
-                            }
-                            llvm::Value* res = llvm::UndefValue::get(lty);
-                            res = builder.CreateInsertValue(res, rr, {0});
-                            res = builder.CreateInsertValue(res, ri, {1});
-                            llvals[vid] = res;
-                            break;
-                        }
                         if (!lty->isIntegerTy() && !lty->isFloatingPointTy()) {
                             if (!lty->isVoidTy()) llvals[vid] = llvm::Constant::getNullValue(lty);
                             break;
@@ -2104,64 +2035,18 @@ int llgo2_compile_unit(llgo2_session* sess,
                             case OpSub: llvals[vid] = isFP ? markContract(builder.CreateFSub(lhs, rhs)) : builder.CreateSub(lhs, rhs); break;
                             case OpMul: llvals[vid] = isFP ? markContract(builder.CreateFMul(lhs, rhs)) : builder.CreateMul(lhs, rhs); break;
                             case OpDiv:
-                            case OpRem: {
-                                if (isFP) {
-                                    llvals[vid] = (wv.op == OpDiv) ? builder.CreateFDiv(lhs, rhs) : builder.CreateFRem(lhs, rhs);
-                                    break;
-                                }
-                                auto* ciRhs = llvm::dyn_cast<llvm::ConstantInt>(rhs);
-                                if (!ciRhs || ciRhs->isZero()) {
-                                    emit_trap_if(fctx, builder.CreateICmpEQ(rhs, llvm::ConstantInt::get(lty, 0)),
-                                                 "__llgo2_panic_div0", {}, "div");
-                                }
-                                if (isUns) {
-                                    llvals[vid] = (wv.op == OpDiv) ? builder.CreateUDiv(lhs, rhs) : builder.CreateURem(lhs, rhs);
-                                } else {
-                                    // Go spec: MIN_INT / -1 == MIN_INT, MIN_INT % -1 == 0 (never SIGFPE).
-                                    auto* neg1 = llvm::ConstantInt::getSigned(lty, -1);
-                                    auto* isNeg1 = builder.CreateICmpEQ(rhs, neg1);
-                                    auto* safeRhs = builder.CreateSelect(isNeg1, llvm::ConstantInt::get(lty, 1), rhs);
-                                    if (wv.op == OpDiv) {
-                                        auto* q = builder.CreateSDiv(lhs, safeRhs);
-                                        llvals[vid] = builder.CreateSelect(isNeg1, builder.CreateNeg(lhs), q);
-                                    } else {
-                                        auto* r = builder.CreateSRem(lhs, safeRhs);
-                                        llvals[vid] = builder.CreateSelect(isNeg1, llvm::ConstantInt::get(lty, 0), r);
-                                    }
-                                }
+                                llvals[vid] = isFP ? builder.CreateFDiv(lhs, rhs)
+                                                   : (isUns ? builder.CreateUDiv(lhs, rhs) : builder.CreateSDiv(lhs, rhs));
                                 break;
-                            }
+                            case OpRem:
+                                llvals[vid] = isFP ? builder.CreateFRem(lhs, rhs)
+                                                   : (isUns ? builder.CreateURem(lhs, rhs) : builder.CreateSRem(lhs, rhs));
+                                break;
                             case OpBitAnd: llvals[vid] = builder.CreateAnd(lhs, rhs); break;
                             case OpBitOr:  llvals[vid] = builder.CreateOr(lhs, rhs); break;
                             case OpBitXor: llvals[vid] = builder.CreateXor(lhs, rhs); break;
-                            case OpShl:
-                            case OpShr: {
-                                unsigned bw = lty->getIntegerBitWidth();
-                                auto* i64TyS = llvm::Type::getInt64Ty(sess->ctx);
-                                bool rhsUns = ul.isUnsignedType(wf.values[rid].type);
-                                llvm::Value* rawRhs64 = ul.coerceValue(builder, llvals[rid], i64TyS, rhsUns);
-                                if (!rhsUns) {
-                                    auto* ci = llvm::dyn_cast<llvm::ConstantInt>(rawRhs64);
-                                    if (!ci || ci->getSExtValue() < 0) {
-                                        emit_trap_if(fctx, builder.CreateICmpSLT(rawRhs64, llvm::ConstantInt::get(i64TyS, 0)),
-                                                     "__llgo2_panic_shift", {}, wv.op == OpShl ? "shl" : "shr");
-                                    }
-                                }
-                                llvm::Value* bw64 = llvm::ConstantInt::get(i64TyS, bw);
-                                llvm::Value* zeroV = llvm::ConstantInt::get(lty, 0);
-                                llvm::Value* oob = builder.CreateICmpUGE(rawRhs64, bw64);
-                                if (wv.op == OpShl || isUns) {
-                                    llvm::Value* safeRhs = builder.CreateSelect(oob, zeroV, rhs);
-                                    llvm::Value* shifted = (wv.op == OpShl) ? builder.CreateShl(lhs, safeRhs)
-                                                                            : builder.CreateLShr(lhs, safeRhs);
-                                    llvals[vid] = builder.CreateSelect(oob, zeroV, shifted);
-                                } else {
-                                    llvm::Value* maxS = llvm::ConstantInt::get(lty, bw > 0 ? bw - 1 : 0);
-                                    llvm::Value* safeRhs = builder.CreateSelect(oob, maxS, rhs);
-                                    llvals[vid] = builder.CreateAShr(lhs, safeRhs);
-                                }
-                                break;
-                            }
+                            case OpShl:    llvals[vid] = builder.CreateShl(lhs, rhs); break;
+                            case OpShr:    llvals[vid] = isUns ? builder.CreateLShr(lhs, rhs) : builder.CreateAShr(lhs, rhs); break;
                         }
                         break;
                     }
@@ -2171,16 +2056,7 @@ int llgo2_compile_unit(llgo2_session* sess,
                     case OpNeg: {
                         llvm::Value* x = llvals[arg_of(wv, 0)];
                         if (!x) break;
-                        if (x->getType() == ul.complex64StructTy() || x->getType() == ul.complex128StructTy()) {
-                            llvm::Value* r = builder.CreateFNeg(builder.CreateExtractValue(x, {0}));
-                            llvm::Value* im = builder.CreateFNeg(builder.CreateExtractValue(x, {1}));
-                            llvm::Value* res = llvm::UndefValue::get(x->getType());
-                            res = builder.CreateInsertValue(res, r, {0});
-                            res = builder.CreateInsertValue(res, im, {1});
-                            llvals[vid] = res;
-                        } else {
-                            llvals[vid] = x->getType()->isFloatingPointTy() ? builder.CreateFNeg(x) : builder.CreateNeg(x);
-                        }
+                        llvals[vid] = x->getType()->isFloatingPointTy() ? builder.CreateFNeg(x) : builder.CreateNeg(x);
                         break;
                     }
                     case OpNot: {
@@ -2310,7 +2186,8 @@ int llgo2_compile_unit(llgo2_session* sess,
                     auto* br = builder.CreateCondBr(cv, tBB, fBB);
                     llvm::StringRef tName = tBB->getName();
                     llvm::StringRef fName = fBB->getName();
-                    if (tName.starts_with("coro.susp.") || tName.starts_with("coro.preempt.") ||
+                    if (tName.ends_with(".oob") ||
+                        tName.starts_with("coro.susp.") || tName.starts_with("coro.preempt.") ||
                         tName == "coro.alloc.common" || tName == "coro.save.common" ||
                         tName == "coro.save.body" || tName == "coro.done.common" ||
                         tName == "coro.dispatch" || tName == "gentry.susp" || tName == "eh.end") {
