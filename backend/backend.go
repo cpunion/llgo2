@@ -47,23 +47,66 @@ type FuncDecl struct {
 	WasmImportName      string // //go:wasmimport <module> <name>
 	WasmExportName      string // //go:wasmexport <name>
 	NoEscapeParamMask   uint64 // Bitmask of pointer params proven not to escape provenance (bit 63 = .env self)
+	Synthetic           bool   // Compiler-synthesized runtime/metadata func (skip Go GC shadow stack/debug/inline hints)
+	LinkOnceODR         bool   // Explicit LinkOnceODR linkage (deduplicated across TUs/shards)
+	Internal            bool   // Explicit Internal linkage (TU-local helper/ctor)
+	Hidden              bool   // Explicit hidden visibility (Mach-O/ELF)
+	NoUnwind            bool   // Proven non-unwinding (C/leaf runtime helper)
+	OptForSize          bool   // Optimize for size (-Os)
+	FramePointerAll     bool   // Preserve frame pointer unconditionally (runtime.main / runtime.goexit)
+	StartupSection      bool   // Place in .text.startup / __TEXT,__text_startup
+	CtorPriority        uint16 // Non-zero => emit into global ctors table with this priority (65534 pkg, 65535 lib)
 }
 
-// GlobalReloc records a static pointer relocation inside GlobalDecl.InitBytes.
+// GlobalLinkage specifies symbol visibility and linker deduplication for a GlobalDecl.
+type GlobalLinkage uint8
+
+const (
+	GlobalExternal    GlobalLinkage = iota // ExternalLinkage (or WeakAny/Common if CoalesceLink && zero-init)
+	GlobalInternal                         // InternalLinkage (TU-local symbol, valid base for RelocRel32)
+	GlobalPrivate                          // PrivateLinkage (assembler-local anonymous data)
+	GlobalLinkOnceODR                      // LinkOnceODRLinkage (linker deduplicated across TUs/shards)
+)
+
+// GlobalRelocKind identifies how a static relocation inside GlobalDecl.InitBytes is encoded.
+type GlobalRelocKind uint8
+
+const (
+	RelocAbsPtr GlobalRelocKind = iota // Pointer-sized address: (&TargetSym + Addend) or (&TargetStr)
+	RelocRel32                         // 32-bit relative offset: int32((&TargetSym + Addend) - (&RelBaseSym + RelBaseAddend))
+)
+
+// GlobalReloc records a static pointer or relative-offset relocation inside GlobalDecl.InitBytes.
 type GlobalReloc struct {
-	Offset    uint32
-	TargetSym string // Non-empty: address of another global variable
-	TargetStr string // Non-empty: address of constant string literal bytes
+	Offset        uint32
+	Kind          GlobalRelocKind // RelocAbsPtr (default) or RelocRel32
+	TargetSym     string          // Non-empty: address of a global variable or function symbol
+	TargetStr     string          // Non-empty: address of constant C string literal bytes (null-terminated)
+	Addend        int64           // Optional byte offset added to TargetSym
+	RelBaseSym    string          // For RelocRel32: base symbol (empty => self global)
+	RelBaseAddend int64           // For RelocRel32: byte offset added to RelBaseSym
+	TargetIsFunc  bool            // True when TargetSym refers to a function (important on Wasm/ELF/Kova)
 }
 
-// GlobalDecl describes a package-level or imported global variable.
+// GlobalDecl describes a package-level, imported, or compiler-synthesized global variable.
 type GlobalDecl struct {
 	Sym          string
-	Type         hir.TypeID
+	Type         hir.TypeID    // HIR type (0 => raw byte blob sized by len(InitBytes))
 	IsExternal   bool
 	CoalesceLink bool          // Go-owned 2-arg //go:linkname variable (zero-init coalesces across packages)
+	Linkage      GlobalLinkage // External (default), Internal, Private, LinkOnceODR
+	ReadOnly     bool          // Constant .rodata global
+	UnnamedAddr  bool          // Address-insignificant constant (linker mergeable)
+	Hidden       bool          // Hidden visibility on Mach-O/ELF
+	Align        uint32        // Explicit byte alignment (0 = natural alignment of Type)
 	InitBytes    []byte        // Optional static little-endian constant initializer
-	InitRelocs   []GlobalReloc // Optional pointer relocations inside InitBytes
+	InitRelocs   []GlobalReloc // Optional pointer/rel32 relocations inside InitBytes
+}
+
+// GlobalSymRef identifies a constant pointer to a GlobalDecl plus optional byte offset.
+type GlobalSymRef struct {
+	Sym    string
+	Addend int64
 }
 
 // VTableDecl describes a concrete-to-interface method dispatch table.
@@ -111,6 +154,15 @@ type Unit struct {
 	EntryMainIsCoro  bool     // True when EntryMain is a $spawn symbol driven by __llgo2_sched_run()
 	RuntimeInitFlags uint8    // Tiered runtime init bitmask (RuntimeInitPruned | RuntimeUses*)
 	InitSyms         []string // Ordered package init() symbols invoked before EntryMain
+
+	// Pre-lowered RTTI / vtable / GC descriptor symbol tables populated by mir/lower.
+	// When RTTILowered is true, backends resolve rtypes, vtables, gcdata, and gcelem
+	// directly from these tables instead of synthesizing RTTI metadata internally.
+	RTTILowered bool
+	RTypeRefs   []GlobalSymRef // Indexed by hir.TypeID: &wrapGV + metaSize
+	VTableRefs  []GlobalSymRef // Indexed by VTables index: &vtGV or &wrapGV + metaSize
+	GCDataRefs  []string       // Indexed by hir.TypeID: __llgo2_gcdata.* symbol
+	GCElemRefs  []string       // Indexed by hir.TypeID: __llgo2_gcelem.* symbol
 }
 
 // Options controls code generation and output formats.

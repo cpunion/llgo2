@@ -557,6 +557,17 @@ bool emit_intrinsic_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
 
     uint16_t n_intr_args = wv.arg_len > 0 ? wv.arg_len - 1 : 0;
     if (wv.aux_int == -1) {
+        if (wv.aux_sym == "llgo2.wymix" && n_intr_args >= 2) {
+            auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
+            auto* i128Ty = llvm::Type::getInt128Ty(sess->ctx);
+            llvm::Value* x = ul.coerceValue(builder, llvals[fctx.arg_of(wv, 0)], i64Ty, true);
+            llvm::Value* y = ul.coerceValue(builder, llvals[fctx.arg_of(wv, 1)], i64Ty, true);
+            llvm::Value* prod = builder.CreateMul(builder.CreateZExt(x, i128Ty), builder.CreateZExt(y, i128Ty));
+            llvm::Value* lo = builder.CreateTrunc(prod, i64Ty);
+            llvm::Value* hi = builder.CreateTrunc(builder.CreateLShr(prod, llvm::ConstantInt::get(i128Ty, 64)), i64Ty);
+            llvals[vid] = builder.CreateXor(lo, hi);
+            return true;
+        }
         // ADR-05: Dynamic resolution of ALL LLVM 22 intrinsics (portable & arch-specific).
         llvm::SmallVector<llvm::Value*, 8> rawArgs;
         rawArgs.reserve(n_intr_args);

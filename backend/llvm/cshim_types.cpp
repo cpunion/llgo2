@@ -209,42 +209,6 @@ llvm::StructType* UnitLowering::complex128StructTy() {
     return go_complex128_ty;
 }
 
-llvm::StructType* UnitLowering::rmethodStructTy() {
-    if (!go_rmethod_ty) {
-        auto* i64Ty = llvm::Type::getInt64Ty(ctx);
-        auto* ptrTy = llvm::PointerType::getUnqual(ctx);
-        go_rmethod_ty = llvm::StructType::create(ctx, {ptrTy, i64Ty, ptrTy, ptrTy}, "llgo2.rmethod");
-    }
-    return go_rmethod_ty;
-}
-
-llvm::StructType* UnitLowering::rtypeMetaStructTy() {
-    if (!go_rtype_meta_ty) {
-        auto* i64Ty = llvm::Type::getInt64Ty(ctx);
-        auto* ptrTy = llvm::PointerType::getUnqual(ctx);
-        // 48-byte llgo2 prefix immediately preceding abi.Type in static .rodata descriptors.
-        go_rtype_meta_ty = llvm::StructType::create(ctx, {
-            i64Ty, // 0: magic (0x4C4C474F32525459ULL)
-            i64Ty, // 1: full_hash64
-            ptrTy, // 2: raw C name
-            i64Ty, // 3: raw C name_len
-            ptrTy, // 4: methods_ptr (*llgo2_rmethod)
-            i64Ty, // 5: num_methods
-        }, "llgo2.rtype_meta");
-    }
-    return go_rtype_meta_ty;
-}
-
-llvm::StructType* UnitLowering::abiStructFieldTy() {
-    if (!go_sfield_ty) {
-        auto* ptrTy = llvm::PointerType::getUnqual(ctx);
-        // Exact Go 1.27 internal/abi.StructField: { Name {*byte}, Typ *abi.Type, Offset uintptr }.
-        // 24 bytes on 64-bit, 12 bytes on 32-bit, 16 bytes on wasm32-wide-go.
-        go_sfield_ty = llvm::StructType::create(ctx, {ptrTy, ptrTy, wordIntTy()}, "llgo2.abi.sfield");
-    }
-    return go_sfield_ty;
-}
-
 llvm::StructType* UnitLowering::rtypeStructTy() {
     if (!go_rtype_ty) {
         auto* wordTy = wordIntTy();

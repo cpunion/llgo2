@@ -1238,83 +1238,15 @@ llvm::Value* emit_simd_op(
             }
             if (!archKey.empty()) {
                 std::string gvName = "__llgo2_rt." + archKey;
-                if (auto it = ul.rtype_by_canon_sym.find(gvName); it != ul.rtype_by_canon_sym.end()) {
-                    rtypePtr = it->second;
-                } else if (auto it2 = ul.rtypes_by_canon.find(archKey); it2 != ul.rtypes_by_canon.end()) {
-                    rtypePtr = it2->second;
-                } else if (auto* gv = mod.getGlobalVariable(gvName)) {
-                    rtypePtr = llvm::ConstantExpr::getGetElementPtr(
+                if (auto* gv = mod.getGlobalVariable(gvName)) {
+                    rtypePtr = llvm::ConstantExpr::getInBoundsGetElementPtr(
                         i8Ty, gv, llvm::ConstantInt::get(i64Ty, 48));
-                    ul.rtype_by_canon_sym[gvName] = rtypePtr;
-                    ul.rtypes_by_canon[archKey] = rtypePtr;
-                } else {
-                    // Prefer the unit's real TypeID for archKey if present so emit_or_get_rtype
-                    // emits the full canonical abi.StructType (fields + methods) with exact pointer identity.
-                    uint32_t archTid = 0;
-                    if (sess) {
-                        for (uint32_t ti = 1; ti < ul.types.size(); ti++) {
-                            if (ul.types[ti].name == archKey) {
-                                archTid = ti;
-                                break;
-                            }
+                } else if (sess) {
+                    for (uint32_t ti = 1; ti < ul.types.size(); ti++) {
+                        if (ul.types[ti].name == archKey) {
+                            rtypePtr = emit_or_get_rtype(sess, mod, ul, ti);
+                            break;
                         }
-                    }
-                    if (archTid != 0) {
-                        rtypePtr = emit_or_get_rtype(sess, mod, ul, archTid);
-                    } else {
-                        // Synthesize a canonical LinkOnceODR StructType wrapper so cross-package
-                        // type assertions `v.ToArch().(archsimd.T)` match by exact pointer identity.
-                        auto* i8TyTop = llvm::Type::getInt8Ty(ctx);
-                        std::string shortDisp = "archsimd." + archKey.substr(strlen("simd/archsimd."));
-                        std::vector<uint8_t> nameBytes = {1u, static_cast<uint8_t>(shortDisp.size())};
-                        nameBytes.insert(nameBytes.end(), shortDisp.begin(), shortDisp.end());
-                        auto* nameCda = llvm::ConstantDataArray::get(ctx, nameBytes);
-                        std::vector<uint8_t> pkgBytes = {0u, static_cast<uint8_t>(strlen("simd/archsimd"))};
-                        const char* pkgStr = "simd/archsimd";
-                        pkgBytes.insert(pkgBytes.end(), pkgStr, pkgStr + strlen(pkgStr));
-                        auto* pkgCda = llvm::ConstantDataArray::get(ctx, pkgBytes);
-                        auto* pkgGV = new llvm::GlobalVariable(
-                            mod, pkgCda->getType(), true, llvm::GlobalValue::PrivateLinkage,
-                            pkgCda, ".abiname.toarch." + shortDisp);
-                        auto* bodyTy = llvm::StructType::get(ctx, {ul.rtypeStructTy(), ptrTy, ul.sliceStructTy()});
-                        auto* wrapTy = llvm::StructType::get(ctx, {ul.rtypeMetaStructTy(), bodyTy, nameCda->getType()});
-                        uint64_t h = fnv1a64(archKey);
-                        auto* abiVal = llvm::ConstantStruct::get(ul.rtypeStructTy(), {
-                            llvm::ConstantInt::get(i64Ty, sz),
-                            llvm::ConstantInt::get(i64Ty, 0),
-                            llvm::ConstantInt::get(i32Ty, static_cast<uint32_t>(h)),
-                            llvm::ConstantInt::get(i8TyTop, 4), // TFlagNamed
-                            llvm::ConstantInt::get(i8TyTop, static_cast<uint8_t>(sz > 16 ? 16 : sz)),
-                            llvm::ConstantInt::get(i8TyTop, static_cast<uint8_t>(sz > 16 ? 16 : sz)),
-                            llvm::ConstantInt::get(i8TyTop, 25), // abi.Struct
-                            llvm::ConstantPointerNull::get(ptrTy),
-                            llvm::ConstantPointerNull::get(ptrTy),
-                            llvm::ConstantInt::get(i32Ty, 80),
-                            llvm::ConstantInt::get(i32Ty, 0),
-                        });
-                        auto* bodyVal = llvm::ConstantStruct::get(bodyTy, {
-                            abiVal, pkgGV, llvm::Constant::getNullValue(ul.sliceStructTy()),
-                        });
-                        auto* symCda = llvm::ConstantDataArray::getString(ctx, archKey, true);
-                        auto* symGV = new llvm::GlobalVariable(
-                            mod, symCda->getType(), true, llvm::GlobalValue::PrivateLinkage,
-                            symCda, ".sym.toarch." + shortDisp);
-                        auto* metaVal = llvm::ConstantStruct::get(ul.rtypeMetaStructTy(), {
-                            llvm::ConstantInt::get(i64Ty, 0x4C4C474F32525459ULL),
-                            llvm::ConstantInt::get(i64Ty, h),
-                            symGV,
-                            llvm::ConstantInt::get(i64Ty, archKey.size()),
-                            llvm::ConstantPointerNull::get(ptrTy),
-                            llvm::ConstantInt::get(i64Ty, 0),
-                        });
-                        auto* wrapGV = new llvm::GlobalVariable(
-                            mod, wrapTy, false, llvm::GlobalValue::LinkOnceODRLinkage,
-                            llvm::ConstantStruct::get(wrapTy, {metaVal, bodyVal, nameCda}),
-                            gvName);
-                        llvm::Constant* gepIdx[2] = {llvm::ConstantInt::get(i32Ty, 0), llvm::ConstantInt::get(i32Ty, 1)};
-                        rtypePtr = llvm::ConstantExpr::getInBoundsGetElementPtr(wrapTy, wrapGV, gepIdx);
-                        ul.rtype_by_canon_sym[gvName] = rtypePtr;
-                        ul.rtypes_by_canon[archKey] = rtypePtr;
                     }
                 }
             }

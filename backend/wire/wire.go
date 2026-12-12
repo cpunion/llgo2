@@ -16,8 +16,8 @@ import (
 
 // Magic and Version identify the Low-MIR wire format consumed by cshim_emit.cpp.
 const (
-	Magic   = "LL2MIR\x00\x09"
-	Version = uint32(9)
+	Magic   = "LL2MIR\x00\x0a"
+	Version = uint32(10)
 )
 
 // Target capability bits precomputed once in Go from target.Spec and consumed
@@ -148,7 +148,8 @@ func computeFuncFlags(wfName string, decl *backend.FuncDecl, declSyms map[string
 	if isPkgInitSym(wfName) {
 		flags |= FuncFlagPkgInit
 	}
-	if strings.HasSuffix(fnName, ".init") || strings.HasSuffix(fnName, ".init$coro") || strings.Contains(fnName, ".init.") {
+	if strings.HasSuffix(fnName, ".init") || strings.HasSuffix(fnName, ".init$coro") || strings.Contains(fnName, ".init.") ||
+		(decl != nil && decl.StartupSection) {
 		flags |= FuncFlagStartupSec
 	}
 	if strings.HasSuffix(fnName, ".init") || strings.Contains(fnName, ".init.") ||
@@ -168,7 +169,8 @@ func computeFuncFlags(wfName string, decl *backend.FuncDecl, declSyms map[string
 	case strings.HasSuffix(baseName, "$spawn"):
 		baseName = baseName[:len(baseName)-6]
 	}
-	if strings.HasSuffix(baseName, "$iface") || strings.HasSuffix(baseName, "$thunk") ||
+	if (decl != nil && decl.LinkOnceODR) ||
+		strings.HasSuffix(baseName, "$iface") || strings.HasSuffix(baseName, "$thunk") ||
 		strings.HasSuffix(baseName, "$tfn") ||
 		strings.HasSuffix(baseName, "$cl") || strings.HasSuffix(baseName, "$gspawn") ||
 		strings.HasSuffix(baseName, "$gentry") || strings.Contains(baseName, "$bound") ||
@@ -304,7 +306,23 @@ func Encode(unit *backend.Unit) []byte {
 		if g.CoalesceLink {
 			gFlags |= 1 << 1
 		}
+		gFlags |= (byte(g.Linkage) & 0x3) << 2
+		if g.ReadOnly {
+			gFlags |= 1 << 4
+		}
+		if g.UnnamedAddr {
+			gFlags |= 1 << 5
+		}
+		if g.Hidden {
+			gFlags |= 1 << 6
+		}
+		if g.Align != 0 {
+			gFlags |= 1 << 7
+		}
 		w.WriteByte(gFlags)
+		if g.Align != 0 {
+			writeU32(&w, g.Align)
+		}
 		writeU32(&w, uint32(len(g.InitBytes)))
 		if len(g.InitBytes) > 0 {
 			w.Write(g.InitBytes)
@@ -312,8 +330,34 @@ func Encode(unit *backend.Unit) []byte {
 		writeU32(&w, uint32(len(g.InitRelocs)))
 		for _, rel := range g.InitRelocs {
 			writeU32(&w, rel.Offset)
+			var rFlags byte
+			if rel.Kind == backend.RelocRel32 {
+				rFlags |= 1 << 0
+			}
+			if rel.TargetIsFunc {
+				rFlags |= 1 << 1
+			}
+			if rel.Addend != 0 {
+				rFlags |= 1 << 2
+			}
+			if rel.RelBaseSym != "" {
+				rFlags |= 1 << 3
+			}
+			if rel.RelBaseAddend != 0 {
+				rFlags |= 1 << 4
+			}
+			w.WriteByte(rFlags)
 			writeStr(&w, rel.TargetSym)
 			writeStr(&w, rel.TargetStr)
+			if rel.Addend != 0 {
+				writeI64(&w, rel.Addend)
+			}
+			if rel.RelBaseSym != "" {
+				writeStr(&w, rel.RelBaseSym)
+			}
+			if rel.RelBaseAddend != 0 {
+				writeI64(&w, rel.RelBaseAddend)
+			}
 		}
 	}
 
@@ -364,7 +408,39 @@ func Encode(unit *backend.Unit) []byte {
 		if d.IsCoroCold {
 			flags2 |= 1 << 3
 		}
+		if d.Synthetic {
+			flags2 |= 1 << 4
+		}
+		if d.LinkOnceODR {
+			flags2 |= 1 << 5
+		}
+		if d.Internal {
+			flags2 |= 1 << 6
+		}
+		if d.NoUnwind {
+			flags2 |= 1 << 7
+		}
 		w.WriteByte(flags2)
+		var flags3 byte
+		if d.Hidden {
+			flags3 |= 1 << 0
+		}
+		if d.OptForSize {
+			flags3 |= 1 << 1
+		}
+		if d.FramePointerAll {
+			flags3 |= 1 << 2
+		}
+		if d.StartupSection {
+			flags3 |= 1 << 3
+		}
+		if d.CtorPriority != 0 {
+			flags3 |= 1 << 4
+		}
+		w.WriteByte(flags3)
+		if d.CtorPriority != 0 {
+			writeU16(&w, d.CtorPriority)
+		}
 		if d.TargetFeatures != "" {
 			writeStr(&w, d.TargetFeatures)
 		}
@@ -399,27 +475,62 @@ func Encode(unit *backend.Unit) []byte {
 		}
 	}
 
-	// 3b. Interface vtables (+ unified RTTI concrete type metadata).
-	writeU32(&w, uint32(len(unit.VTables)))
-	for _, vt := range unit.VTables {
-		writeStr(&w, vt.Sym)
-		writeStr(&w, vt.ConcreteSym)
-		writeU32(&w, uint32(vt.ConcreteType))
-		writeI64(&w, int64(vt.TypeHash))
-		writeU32(&w, uint32(len(vt.Methods)))
-		for _, m := range vt.Methods {
-			writeStr(&w, m)
-		}
-		writeU32(&w, uint32(len(vt.AllMethodNames)))
-		for i := range vt.AllMethodNames {
-			writeStr(&w, vt.AllMethodNames[i])
-			writeStr(&w, vt.AllMethodSyms[i])
-			var ds string
-			if i < len(vt.AllMethodDirectSyms) {
-				ds = vt.AllMethodDirectSyms[i]
+	// 3b. Pre-lowered RTTI / vtable / GC descriptor symbol tables (from mir/lower).
+	if unit.RTTILowered {
+		w.WriteByte(1)
+		// Sparse RTypeRefs: count of non-empty entries, then (tid u32, sym str, addend i64).
+		var nRT uint32
+		for _, ref := range unit.RTypeRefs {
+			if ref.Sym != "" {
+				nRT++
 			}
-			writeStr(&w, ds)
 		}
+		writeU32(&w, nRT)
+		for tid, ref := range unit.RTypeRefs {
+			if ref.Sym != "" {
+				writeU32(&w, uint32(tid))
+				writeStr(&w, ref.Sym)
+				writeI64(&w, ref.Addend)
+			}
+		}
+		// Dense VTableRefs (matching VTables indices).
+		writeU32(&w, uint32(len(unit.VTableRefs)))
+		for _, ref := range unit.VTableRefs {
+			writeStr(&w, ref.Sym)
+			if ref.Sym != "" {
+				writeI64(&w, ref.Addend)
+			}
+		}
+		// Sparse GCDataRefs.
+		var nGCD uint32
+		for _, sym := range unit.GCDataRefs {
+			if sym != "" {
+				nGCD++
+			}
+		}
+		writeU32(&w, nGCD)
+		for tid, sym := range unit.GCDataRefs {
+			if sym != "" {
+				writeU32(&w, uint32(tid))
+				writeStr(&w, sym)
+			}
+		}
+		// Sparse GCElemRefs.
+		var nGCE uint32
+		for _, sym := range unit.GCElemRefs {
+			if sym != "" {
+				nGCE++
+			}
+		}
+		writeU32(&w, nGCE)
+		for tid, sym := range unit.GCElemRefs {
+			if sym != "" {
+				writeU32(&w, uint32(tid))
+				writeStr(&w, sym)
+			}
+		}
+	} else {
+		w.WriteByte(0)
 	}
 
 	// 4. Defined MIR functions.

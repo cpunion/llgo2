@@ -398,6 +398,15 @@ struct WireDecl {
     bool is_coro = false;
     bool is_coro_resume = false;
     bool is_coro_cold = false;
+    bool synthetic = false;
+    bool linkonce_odr = false;
+    bool internal = false;
+    bool hidden = false;
+    bool no_unwind = false;
+    bool opt_for_size = false;
+    bool frame_pointer_all = false;
+    bool startup_section = false;
+    uint16_t ctor_priority = 0;
     std::string target_features;
     std::string wasm_import_module;
     std::string wasm_import_name;
@@ -478,14 +487,6 @@ struct WireFunc {
     std::vector<WireBlock> blocks;
 };
 
-struct RTypeMethodsReg {
-    llvm::Constant* rtypePtr = nullptr;
-    llvm::Constant* methodsPtr = nullptr;
-    int64_t numMethods = 0;
-};
-
-struct RttiBuilder;
-
 struct UnitLowering {
     llvm::LLVMContext& ctx;
     llvm::Module& mod;
@@ -495,7 +496,6 @@ struct UnitLowering {
     bool is_wasm = false;
     bool is_embedded = false;
     uint8_t goroot_minor = 27;
-    std::unique_ptr<RttiBuilder> rtti;
     std::vector<WireType> types;
 
     UnitLowering(llvm::LLVMContext& c, llvm::Module& m, uint32_t ps, uint32_t ws, uint32_t tc);
@@ -527,32 +527,23 @@ struct UnitLowering {
     std::unordered_map<std::string, llvm::Function*> funcs_by_goname;
     std::unordered_map<std::string, WireCABISig> cabi_by_sym;
     std::unordered_map<std::string, llvm::GlobalVariable*> globals_by_sym;
-    std::unordered_map<std::string, llvm::Constant*> rtypes_by_canon;
     std::unordered_map<uint32_t, llvm::Constant*> rtype_by_tid;
-    std::unordered_map<std::string, llvm::Constant*> rtype_by_canon_sym;
-    uint32_t rtype_seq = 0;
-    std::unordered_map<llvm::Constant*, llvm::Constant*> ptr_elem_by_rtype;
-    std::vector<std::pair<llvm::Constant*, llvm::Constant*>> ptr_rtype_regs;
-    std::vector<llvm::Constant*> typelink_regs;
-    std::vector<std::pair<llvm::Constant*, llvm::Constant*>> typeoff_regs;
-    std::vector<RTypeMethodsReg> method_rtype_regs;
+    std::unordered_map<uint32_t, llvm::Constant*> gcdata_by_tid;
+    std::unordered_map<uint32_t, llvm::Constant*> gcelem_by_tid;
     std::vector<llvm::Constant*> vtables;
+    std::vector<std::pair<uint16_t, llvm::Function*>> ctors;
+    std::unordered_set<llvm::Function*> synthetic_funcs;
+    std::unordered_set<llvm::Function*> frame_pointer_all_funcs;
     llvm::StructType* go_string_ty = nullptr;
     llvm::StructType* go_slice_ty = nullptr;
     llvm::StructType* go_iface_ty = nullptr;
     llvm::StructType* go_rtype_ty = nullptr;
-    llvm::StructType* go_rtype_meta_ty = nullptr;
-    llvm::StructType* go_sfield_ty = nullptr;
-    llvm::StructType* go_rmethod_ty = nullptr;
     llvm::StructType* go_complex64_ty = nullptr;
     llvm::StructType* go_complex128_ty = nullptr;
 
 
     llvm::StructType* complex64StructTy();
     llvm::StructType* complex128StructTy();
-    llvm::StructType* rmethodStructTy();
-    llvm::StructType* rtypeMetaStructTy();
-    llvm::StructType* abiStructFieldTy();
     llvm::StructType* rtypeStructTy();
     static uint8_t toGoABIKind(uint8_t hirKind);
     llvm::Type* wordIntTy();
@@ -572,12 +563,6 @@ struct UnitLowering {
     llvm::Value* coerceValue(llvm::IRBuilder<>& builder, llvm::Value* v, llvm::Type* dstTy, bool isUnsigned);
 };
 
-struct GlobalRootInfo {
-    llvm::GlobalVariable* gv = nullptr;
-    int64_t ptr_data = 0;
-    uint64_t bitmap = 0;
-};
-
 void session_set_module_layout(llgo2_session* sess, llvm::Module& mod, const std::string& triple_str);
 void run_guarded_wpd(llvm::Module& M,
                      const std::unordered_map<std::string, std::vector<std::string>>& wpdMap,
@@ -589,12 +574,6 @@ int optimize_and_emit(llgo2_session* sess,
                       llgo2_compile_result* out,
                       bool dump_ir_on_verify_err,
                       char** err_out);
-
-void decode_rtti_and_vtables(llgo2_session* sess,
-                             llvm::Module& mod,
-                             UnitLowering& ul,
-                             WireReader& r,
-                             std::vector<RTypeMethodsReg>& vtable_method_regs);
 
 llvm::Constant* emit_or_get_rtype(llgo2_session* sess,
                                   llvm::Module& mod,
@@ -621,12 +600,9 @@ llvm::Value* emit_simd_op(
 void emit_module_epilogue(llgo2_session* sess,
                           llvm::Module& mod,
                           UnitLowering& ul,
-                          const std::vector<GlobalRootInfo>& gc_global_roots,
                           const std::string& entry_main,
                           bool entry_main_is_coro,
-                          uint8_t rt_init_flags,
-                          bool has_pgo_gen,
-                          const std::vector<std::string>& init_syms);
+                          uint8_t rt_init_flags);
 
 // Shared utility helpers for MIR-to-LLVM emission modules.
 static constexpr uint64_t kGoSRetThresholdBytes = 128;
@@ -752,7 +728,6 @@ struct FuncEmitCtx {
     std::vector<llvm::Value*>& callSRetSlot;
     std::vector<bool>& sretNeedsVal;
     std::vector<uint32_t>& valDataUseCount;
-    std::vector<RTypeMethodsReg>& vtable_method_regs;
     std::unordered_map<std::string, llvm::Constant*>& cstrDedupCache;
     llvm::BasicBlock* eh_lpad_bb;
     bool coro_has_defer;
