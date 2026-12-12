@@ -16,8 +16,8 @@ import (
 
 // Magic and Version identify the Low-MIR wire format consumed by cshim_emit.cpp.
 const (
-	Magic   = "LL2MIR\x00\x0b"
-	Version = uint32(11)
+	Magic   = "LL2MIR\x00\x0c"
+	Version = uint32(12)
 )
 
 // Target capability bits precomputed once in Go from target.Spec and consumed
@@ -63,6 +63,8 @@ const (
 	FuncFlagGiantSetjmp   uint32 = 1 << 18
 	FuncFlagGiantSingleBB uint32 = 1 << 19
 	FuncFlagOpsLowered    uint32 = 1 << 20
+	FuncFlagDeferLowered  uint32 = 1 << 21
+	FuncFlagCoroHasDefer  uint32 = 1 << 22
 )
 
 func computeTargetCaps(spec *target.Spec) uint32 {
@@ -239,6 +241,9 @@ func computeFuncFlags(wfName string, decl *backend.FuncDecl, declSyms map[string
 		}
 		if decl.GiantSingleBB {
 			flags |= FuncFlagGiantSingleBB
+		}
+		if decl.CoroHasDefer {
+			flags |= FuncFlagCoroHasDefer
 		}
 	}
 	return flags
@@ -461,12 +466,40 @@ func Encode(unit *backend.Unit) []byte {
 		if d.StartupSection {
 			flags3 |= 1 << 3
 		}
+		var nByVal uint32
+		for _, bv := range d.CByValTypes {
+			if bv != 0 {
+				nByVal++
+			}
+		}
+		hasCAttrs := d.CSRetType != 0 || nByVal > 0
+		hasEHBlocks := d.EHBodyBlock != 0 || d.EHUnwindBlock != 0
 		if d.CtorPriority != 0 {
 			flags3 |= 1 << 4
+		}
+		if hasCAttrs {
+			flags3 |= 1 << 5
+		}
+		if hasEHBlocks {
+			flags3 |= 1 << 6
 		}
 		w.WriteByte(flags3)
 		if d.CtorPriority != 0 {
 			writeU16(&w, d.CtorPriority)
+		}
+		if hasCAttrs {
+			writeU32(&w, uint32(d.CSRetType))
+			writeU32(&w, nByVal)
+			for idx, bv := range d.CByValTypes {
+				if bv != 0 {
+					writeU32(&w, uint32(idx))
+					writeU32(&w, uint32(bv))
+				}
+			}
+		}
+		if hasEHBlocks {
+			writeU32(&w, d.EHBodyBlock)
+			writeU32(&w, d.EHUnwindBlock)
 		}
 		if d.TargetFeatures != "" {
 			writeStr(&w, d.TargetFeatures)
@@ -583,6 +616,9 @@ func Encode(unit *backend.Unit) []byte {
 		ff := computeFuncFlags(fn.Name, d, declSyms)
 		if unit.OpsLowered {
 			ff |= FuncFlagOpsLowered
+		}
+		if unit.DeferLowered {
+			ff |= FuncFlagDeferLowered
 		}
 		encodeFunc(&w, fn, ff)
 	}

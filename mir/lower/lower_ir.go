@@ -32,6 +32,7 @@ type opsLowerer struct {
 	tidBool       hir.TypeID
 	tidI8         hir.TypeID
 	tidU8         hir.TypeID
+	tidI16        hir.TypeID
 	tidI32        hir.TypeID
 	tidU32        hir.TypeID
 	tidI64        hir.TypeID
@@ -130,6 +131,7 @@ func (l *opsLowerer) initBuiltinTypes() {
 	l.tidBool = findKind(hir.TypeBool)
 	l.tidI8 = findKind(hir.TypeInt8)
 	l.tidU8 = findKind(hir.TypeUint8)
+	l.tidI16 = findKind(hir.TypeInt16)
 	l.tidI32 = findKind(hir.TypeInt32)
 	l.tidU32 = findKind(hir.TypeUint32)
 	l.tidI64 = findKind(hir.TypeInt64)
@@ -774,8 +776,10 @@ type funcRewriter struct {
 	memMap     []mir.ValueID // oldVid -> new Mem token ValueID (FlagIsMem)
 
 	// Entry-block allocas emitted on demand from any block; spliced into block 0 in finalize.
-	entryAllocas []mir.ValueID
-	pendingPhis  []pendingPhi
+	entryAllocas    []mir.ValueID
+	pendingPhis     []pendingPhi
+	extraPreds      map[mir.BlockID][]mir.BlockID
+	termMemOverride map[int]mir.ValueID
 
 	// Precomputed analyses over orig.
 	elidedLoadSrc map[mir.ValueID]mir.ValueID // elided large-agg OpLoad -> original srcPtr oldVid
@@ -1142,10 +1146,15 @@ func (rw *funcRewriter) emitIntrinsic(sym string, retTid hir.TypeID, args ...mir
 
 // emitEntryAlloca allocates a stack slot in block 0 (spliced right after OpInitMem/prologue allocas).
 func (rw *funcRewriter) emitEntryAlloca(typ hir.TypeID, align int64, sym string, noZeroInit bool) mir.ValueID {
-	var flags mir.ValueFlags = mir.FlagIsMem
+	var flags mir.ValueFlags
 	if noZeroInit {
-		flags |= mir.FlagNoZeroInit
+		flags = mir.FlagNoZeroInit
 	}
+	return rw.emitEntryAllocaFlags(typ, align, sym, flags)
+}
+
+func (rw *funcRewriter) emitEntryAllocaFlags(typ hir.TypeID, align int64, sym string, extraFlags mir.ValueFlags) mir.ValueID {
+	flags := mir.FlagIsMem | extraFlags
 	id := mir.ValueID(len(rw.fn.Values))
 	argOff := uint32(len(rw.fn.Args))
 	rw.fn.Args = append(rw.fn.Args, rw.newV0)
@@ -1336,6 +1345,11 @@ func (rw *funcRewriter) finalize() *mir.Func {
 			}
 			eb.Preds = preds
 		}
+		if len(rw.extraPreds) > 0 {
+			if ep := rw.extraPreds[rw.blockEntry[bi]]; len(ep) > 0 {
+				eb.Preds = append(eb.Preds, ep...)
+			}
+		}
 		xb := &nf.Blocks[rw.blockExit[bi]]
 		xb.Term = ob.Term
 		switch ob.Term {
@@ -1354,7 +1368,9 @@ func (rw *funcRewriter) finalize() *mir.Func {
 			} else {
 				xb.RetVal = mir.NoValue
 			}
-			if ob.TermMem != mir.NoValue {
+			if tm, ok := rw.termMemOverride[bi]; ok && tm != mir.NoValue {
+				xb.TermMem = tm
+			} else if ob.TermMem != mir.NoValue {
 				xb.TermMem = rw.memArg(ob.TermMem)
 			} else {
 				xb.TermMem = rw.newV0
@@ -1383,6 +1399,15 @@ func (rw *funcRewriter) finalize() *mir.Func {
 					predBlk := nf.Blocks[rw.blockEntry[pp.oldBlk]].Preds[i]
 					newArgs[i] = nf.Emit(predBlk, mir.OpConstNil, nf.Values[pp.newVid].Type, 0, "", 0, nf.Values[pp.newVid].Line)
 				}
+			}
+		}
+		ebPreds := nf.Blocks[rw.blockEntry[pp.oldBlk]].Preds
+		for len(newArgs) < len(ebPreds) {
+			predBlk := ebPreds[len(newArgs)]
+			if pp.isMem {
+				newArgs = append(newArgs, rw.newV0)
+			} else {
+				newArgs = append(newArgs, nf.Emit(predBlk, mir.OpConstNil, nf.Values[pp.newVid].Type, 0, "", 0, nf.Values[pp.newVid].Line))
 			}
 		}
 		v := &nf.Values[pp.newVid]

@@ -675,6 +675,16 @@ bool emit_intrinsic_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
             llvals[vid] = builder.CreateCall(memcmpFn, {ap, bp, len});
             return true;
         }
+        if (wv.aux_sym == "llgo2.frameaddress") {
+            llvm::Function* faFn = llvm::Intrinsic::getOrInsertDeclaration(
+                &mod, llvm::Intrinsic::frameaddress, {ptrTy});
+            llvals[vid] = builder.CreateCall(faFn, {builder.getInt32(0)});
+            return true;
+        }
+        if (wv.aux_sym == "llgo2.tls_ptr") {
+            llvals[vid] = fctx.getTlsPtr();
+            return true;
+        }
         // ADR-05: Dynamic resolution of ALL LLVM 22 intrinsics (portable & arch-specific).
         llvm::SmallVector<llvm::Value*, 8> rawArgs;
         rawArgs.reserve(n_intr_args);
@@ -1449,86 +1459,10 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
             ? builder.CreateLoad(ptrTy, fv) : fv;
         cargs.push_back(fnPtr);
         cargs.push_back(llvals[fctx.arg_of(wv, 1)]);
-    } else if (auto itC = ul.cabi_by_sym.find(callee->getName().str()); itC != ul.cabi_by_sym.end() && itC->second.has_cabi_wrap) {
-        // Full multi-arch C ABI lowering driven by pure-Go cabi.Signature!
-        const WireCABISig& csig = itC->second;
-        llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
-        const auto& dl = mod.getDataLayout();
-        llvm::AllocaInst* sretSlot = nullptr;
-        llvm::Type* sretElemTy = nullptr;
-        std::vector<std::pair<unsigned, llvm::Type*>> callByvals;
-        if (csig.ret_kind == RetSRet && !lty->isVoidTy()) {
-            sretElemTy = lty;
-            sretSlot = eb.CreateAlloca(sretElemTy);
-            cargs.push_back(sretSlot);
-        }
-        auto* fty = callee->getFunctionType();
-        for (uint16_t k = 0; k < n_call_args; k++) {
-            uint32_t aid = fctx.arg_of(wv, k);
-            llvm::Value* av = unwrapCFuncArg(fctx, callee, aid, llvals[aid], wv.op);
-            if (k >= csig.params.size()) {
-                if (fty->isVarArg()) {
-                    cargs.push_back(promoteCVarArg(fctx, aid, av));
-                }
-                continue;
-            }
-            uint8_t pk = csig.params[k].kind;
-            if (pk == PassIgnore) continue;
-            unsigned llArgIdx = static_cast<unsigned>(cargs.size());
-            if (pk == PassCoerce) {
-                llvm::Type* targetTy = (llArgIdx < fty->getNumParams())
-                    ? fty->getParamType(llArgIdx)
-                    : cabi_coerce_type(sess->ctx, csig.params[k].regs);
-                llvm::Type* srcTy = av ? av->getType() : ul.toLLVMType(csig.go_param_tids[k]);
-                uint64_t allocSz = std::max(dl.getTypeAllocSize(srcTy).getFixedValue(),
-                                            dl.getTypeAllocSize(targetTy).getFixedValue());
-                auto* tmp = eb.CreateAlloca(llvm::ArrayType::get(llvm::Type::getInt8Ty(sess->ctx), allocSz));
-                tmp->setAlignment(llvm::Align(8));
-                if (av) builder.CreateStore(av, tmp);
-                cargs.push_back(builder.CreateLoad(targetTy, tmp));
-            } else if (pk == PassIndirect || pk == PassByVal) {
-                llvm::Type* srcTy = av ? av->getType() : ul.toLLVMType(csig.go_param_tids[k]);
-                auto* tmp = eb.CreateAlloca(srcTy);
-                if (av) builder.CreateStore(av, tmp);
-                if (pk == PassByVal) callByvals.push_back({llArgIdx, srcTy});
-                cargs.push_back(tmp);
-            } else {
-                if (llArgIdx < fty->getNumParams()) {
-                    if (!av) av = llvm::Constant::getNullValue(fty->getParamType(llArgIdx));
-                    else av = ul.coerceValue(builder, av, fty->getParamType(llArgIdx), ul.isUnsignedType(wf.values[aid].type));
-                }
-                cargs.push_back(av);
-            }
-        }
-        bool wrapC = (wv.op == OpForeignCall) && ((wv.flags & FlagCWrapSafe) != 0);
-        if (wrapC) fctx.emitEnterC(wv.flags);
-        llvm::CallInst* ci = builder.CreateCall(callee, cargs);
-        if (callee->getCallingConv() != llvm::CallingConv::C) {
-            ci->setCallingConv(callee->getCallingConv());
-        }
-        if (sretSlot && sretElemTy) {
-            ci->addParamAttr(0, llvm::Attribute::getWithStructRetType(sess->ctx, sretElemTy));
-        }
-        for (const auto& bv : callByvals) {
-            ci->addParamAttr(bv.first, llvm::Attribute::getWithByValType(sess->ctx, bv.second));
-        }
-        if (wrapC) fctx.emitExitC(wv.flags);
-        if (sretSlot && sretElemTy) {
-            llvals[vid] = builder.CreateLoad(sretElemTy, sretSlot);
-        } else if (csig.ret_kind == RetCoerce && !lty->isVoidTy()) {
-            uint64_t allocSz = std::max(dl.getTypeAllocSize(lty).getFixedValue(),
-                                        dl.getTypeAllocSize(ci->getType()).getFixedValue());
-            auto* tmp = eb.CreateAlloca(llvm::ArrayType::get(llvm::Type::getInt8Ty(sess->ctx), allocSz));
-            tmp->setAlignment(llvm::Align(8));
-            builder.CreateStore(ci, tmp);
-            llvals[vid] = builder.CreateLoad(lty, tmp);
-        } else if (!callee->getReturnType()->isVoidTy()) {
-            llvals[vid] = ci;
-        }
-        return true;
     } else {
         auto* fty = callee->getFunctionType();
-        goSRetTy = (callee->arg_size() > 0) ? callee->getParamStructRetType(0) : nullptr;
+        bool isCSRet = ul.c_sret_funcs.count(callee) != 0;
+        goSRetTy = (!isCSRet && callee->arg_size() > 0) ? callee->getParamStructRetType(0) : nullptr;
         coerceRet = false;
         unsigned paramOff = 0;
         if (goSRetTy != nullptr) {
@@ -1578,6 +1512,15 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
     }
     if (goSRetTy != nullptr) {
         ci->addParamAttr(0, llvm::Attribute::getWithStructRetType(sess->ctx, goSRetTy));
+    } else if (ul.c_sret_funcs.count(callee) != 0 && callee->arg_size() > 0 && !cargs.empty()) {
+        if (llvm::Type* csretTy = callee->getParamStructRetType(0)) {
+            ci->addParamAttr(0, llvm::Attribute::getWithStructRetType(sess->ctx, csretTy));
+        }
+    }
+    for (unsigned pi = 0; pi < callee->arg_size() && pi < cargs.size(); ++pi) {
+        if (llvm::Type* bvTy = callee->getParamByValType(pi)) {
+            ci->addParamAttr(pi, llvm::Attribute::getWithByValType(sess->ctx, bvTy));
+        }
     }
     unsigned envIdx = goSRetTy ? 1u : 0u;
     if (!ul.isWasm() && callee->arg_size() > envIdx &&
@@ -1693,7 +1636,7 @@ void emit_indirect_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv,
         if (!wv.aux_sym.empty()) {
             ci->setMetadata("llgo2.iface", llvm::MDNode::get(sess->ctx, {llvm::MDString::get(sess->ctx, wv.aux_sym)}));
         }
-        if (!ul.isWasm() && !fctx.eh_lpad_bb && !fctx.coro_has_defer && sretTy == nullptr &&
+        if (!ul.isWasm() && !fctx.has_dwarf_eh && !fctx.coro_has_defer && sretTy == nullptr &&
             (wf.decl_flags & FuncFlagPromotedIface) != 0 &&
             fty == llfn->getFunctionType() &&
             wb.term == TermReturn && !wb.values.empty() && vid == wb.values.back() &&
