@@ -305,9 +305,19 @@ def bundle_linux_libs(bin_path: Path, lib_dir: Path) -> None:
     ldd_after = run(["ldd", str(bin_path)], env=clean_env, capture=True).stdout
     if "not found" in ldd_after:
         raise RuntimeError(f"Linux ldd has unresolved libraries after bundling:\n{ldd_after}")
-    if str(lib_dir) not in ldd_after:
-        raise RuntimeError(f"Linux ldd did not resolve bundled libraries from {lib_dir}:\n{ldd_after}")
-    print(f"Bundled {len(bundled_files)} Linux shared lib(s): {[p.name for p in bundled_files]}", flush=True)
+    lib_dir_real = lib_dir.resolve()
+    resolved_in_lib = 0
+    for line in ldd_after.splitlines():
+        if "=>" not in line:
+            continue
+        right = line.split("=>", 1)[1].strip().split(" ", 1)[0].strip()
+        if right.startswith("/"):
+            p = Path(right).resolve()
+            if p.parent == lib_dir_real:
+                resolved_in_lib += 1
+    if resolved_in_lib == 0:
+        raise RuntimeError(f"Linux ldd did not resolve bundled libraries from {lib_dir_real}:\n{ldd_after}")
+    print(f"Bundled {len(bundled_files)} Linux shared lib(s) ({resolved_in_lib} resolved from lib/): {[p.name for p in bundled_files]}", flush=True)
 
 
 # ---------------------------------------------------------------------------
