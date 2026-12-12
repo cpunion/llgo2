@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -115,8 +116,29 @@ func currentGOARCH() string {
 	return runtime.GOARCH
 }
 
+// Build-time version metadata injected via -ldflags:
+//
+//	-X main.llgo2Version=v0.1.0 -X main.llgo2Commit=<short-sha>
+var (
+	llgo2Version = "dev"
+	llgo2Commit  = ""
+)
+
 func formatLLGo2Version() string {
-	return fmt.Sprintf("llgo2 version go1.27 %s/%s (llvm-22)", currentGOOS(), currentGOARCH())
+	ver := strings.TrimSpace(llgo2Version)
+	if ver == "" || ver == "dev" {
+		if info, ok := debug.ReadBuildInfo(); ok && info != nil && info.Main.Version != "" && info.Main.Version != "(devel)" {
+			ver = info.Main.Version
+		}
+	}
+	extra := "llvm-22"
+	if ver != "" && ver != "dev" {
+		extra = ver + ", llvm-22"
+	}
+	if c := strings.TrimSpace(llgo2Commit); c != "" {
+		extra += ", " + c
+	}
+	return fmt.Sprintf("llgo2 version go1.27 %s/%s (%s)", currentGOOS(), currentGOARCH(), extra)
 }
 
 // runVersionCmd implements `llgo2 version [-C dir] [-m] [-v] [-json] [file...]`.

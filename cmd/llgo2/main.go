@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/xgo-dev/llgo2/backend"
@@ -390,6 +391,7 @@ func main() {
 		Target:    spec,
 		Sources:   []frontend.SourceFile{{Name: srcArg, Src: string(srcBytes)}},
 		Backend:   be,
+		GOROOT:    resolveGOROOT(),
 		RuntimeC:  rtPath,
 		ExtraLibs: extraLibs,
 		Opts: backend.Options{
@@ -871,15 +873,26 @@ func parseOpt(s string) backend.OptLevel {
 }
 
 func findRuntimeC() string {
-	candidates := []string{
+	var candidates []string
+	if root := resolveLLGO2RootDir(); root != "" {
+		candidates = append(candidates, filepath.Join(root, "runtime", "c", "llgo2_rt.c"))
+	}
+	candidates = append(candidates,
 		"runtime/c/llgo2_rt.c",
 		"../runtime/c/llgo2_rt.c",
-	}
-	if root := os.Getenv("LLGO2_ROOT"); root != "" {
-		candidates = append([]string{filepath.Join(root, "runtime/c/llgo2_rt.c")}, candidates...)
-	}
+	)
 	if exe, err := os.Executable(); err == nil && exe != "" {
-		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "runtime", "c", "llgo2_rt.c"))
+		exePaths := []string{exe}
+		if realExe, rerr := filepath.EvalSymlinks(exe); rerr == nil && realExe != "" && realExe != exe {
+			exePaths = append(exePaths, realExe)
+		}
+		for _, ep := range exePaths {
+			dir := filepath.Dir(ep)
+			candidates = append(candidates,
+				filepath.Join(dir, "runtime", "c", "llgo2_rt.c"),
+				filepath.Join(filepath.Dir(dir), "runtime", "c", "llgo2_rt.c"),
+			)
+		}
 	}
 	for _, c := range candidates {
 		if _, err := os.Stat(c); err == nil {
@@ -889,9 +902,41 @@ func findRuntimeC() string {
 	return ""
 }
 
+var (
+	detectedGOROOTOnce sync.Once
+	detectedGOROOT     string
+)
+
+func isValidGOROOT(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	st, err := os.Stat(filepath.Join(dir, "src", "runtime"))
+	return err == nil && st.IsDir()
+}
+
 func resolveGOROOT() string {
-	if g := os.Getenv("GOROOT"); g != "" {
+	if g := strings.TrimSpace(os.Getenv("GOROOT")); g != "" {
 		return g
+	}
+	if g := runtime.GOROOT(); isValidGOROOT(g) {
+		return g
+	}
+	// Prebuilt release binaries carry the build runner's runtime.GOROOT();
+	// discover the host Go toolchain's GOROOT from PATH when that path is absent.
+	detectedGOROOTOnce.Do(func() {
+		if goBin, err := findRealGoOnPath(); err == nil && goBin != "" {
+			cmd := exec.Command(goBin, "env", "GOROOT")
+			cmd.Env = passthroughEnv()
+			if out, err := cmd.Output(); err == nil {
+				if cand := strings.TrimSpace(string(out)); isValidGOROOT(cand) {
+					detectedGOROOT = cand
+				}
+			}
+		}
+	})
+	if detectedGOROOT != "" {
+		return detectedGOROOT
 	}
 	return runtime.GOROOT()
 }

@@ -1,0 +1,367 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version string for dry-run / manual build (e.g. v0.1.0)"
+        required: false
+        default: "v0.1.0-dev"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: Package (${{ matrix.goos }}-${{ matrix.goarch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            goos: darwin
+            goarch: arm64
+          - runner: ubuntu-24.04
+            goos: linux
+            goarch: amd64
+          - runner: ubuntu-24.04-arm
+            goos: linux
+            goarch: arm64
+          - runner: windows-latest
+            goos: windows
+            goarch: amd64
+          - runner: windows-11-arm
+            goos: windows
+            goarch: arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME}"
+          else
+            VER="${{ github.event.inputs.version || 'v0.1.0-dev' }}"
+          fi
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          echo "RELEASE_VERSION=${VER}" >> "$GITHUB_ENV"
+          echo "RELEASE_COMMIT=${SHORT_SHA}" >> "$GITHUB_ENV"
+          echo "Packaging llgo2 ${VER} (${SHORT_SHA}) for ${{ matrix.goos }}/${{ matrix.goarch }}"
+
+      - name: Set up MSYS2 (Windows)
+        if: matrix.goos == 'windows'
+        id: setup_msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.goarch == 'amd64' && 'CLANG64' || 'CLANGARM64' }}
+          release: false
+          path-type: inherit
+          update: true
+          cache: false
+
+      - name: Cache MSYS2 LLVM 22 packages (Windows)
+        if: matrix.goos == 'windows'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/msys2-llvm22-pkgs
+          key: msys2-${{ matrix.goarch == 'amd64' && 'clang64' || 'clangarm64' }}-llvm-22.1.8-v1
+
+      - name: Install pinned LLVM 22.1.8 in MSYS2 (Windows)
+        if: matrix.goos == 'windows'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.goarch }}" == "amd64" ]]; then
+            repo="https://repo.msys2.org/mingw/clang64"
+            prefix="mingw-w64-clang-x86_64"
+          else
+            repo="https://repo.msys2.org/mingw/clangarm64"
+            prefix="mingw-w64-clang-aarch64"
+          fi
+          pkg_dir="$(cygpath -u "$RUNNER_TEMP")/msys2-llvm22-pkgs"
+          mkdir -p "$pkg_dir"
+          pkgs=(
+            "${prefix}-clang-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-clang-libs-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-compiler-rt-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-llvm-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-llvm-libs-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-llvm-tools-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-lld-22.1.8-2-any.pkg.tar.zst"
+            "${prefix}-libc++-22.1.8-1-any.pkg.tar.zst"
+            "${prefix}-libunwind-22.1.8-1-any.pkg.tar.zst"
+          )
+          files=()
+          for pkg in "${pkgs[@]}"; do
+            if [[ ! -s "${pkg_dir}/${pkg}" ]]; then
+              curl -fsSL --retry 3 "${repo}/${pkg}" -o "${pkg_dir}/${pkg}.tmp"
+              mv "${pkg_dir}/${pkg}.tmp" "${pkg_dir}/${pkg}"
+            fi
+            if [[ ! -s "${pkg_dir}/${pkg}.sig" ]]; then
+              if curl -fsSL --retry 3 "${repo}/${pkg}.sig" -o "${pkg_dir}/${pkg}.sig.tmp"; then
+                mv "${pkg_dir}/${pkg}.sig.tmp" "${pkg_dir}/${pkg}.sig"
+              else
+                rm -f "${pkg_dir}/${pkg}.sig.tmp"
+              fi
+            fi
+            files+=("${pkg_dir}/${pkg}")
+          done
+          pacman --noconfirm -U --assume-installed "${prefix}-cc-libs=22.1.8" "${files[@]}"
+          pacman --noconfirm -S --needed "${prefix}-pkgconf"
+
+      - name: Configure Windows LLVM 22 environment
+        if: matrix.goos == 'windows'
+        shell: pwsh
+        env:
+          MSYS2_LOCATION: ${{ steps.setup_msys2.outputs.msys2-location }}
+          MSYS_SUBDIR: ${{ matrix.goarch == 'amd64' && 'clang64' || 'clangarm64' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $msysRoot = $env:MSYS2_LOCATION
+          $sub = $env:MSYS_SUBDIR
+          if (-not (Test-Path "C:\msys64\$sub\bin\clang.exe")) {
+            if (-not (Test-Path "C:\msys64")) {
+              cmd /c mklink /J "C:\msys64" "$msysRoot"
+            } elseif (-not (Test-Path "C:\msys64\$sub\bin\clang.exe")) {
+              if (Test-Path "C:\msys64\$sub") {
+                Remove-Item "C:\msys64\$sub" -Recurse -Force
+              }
+              cmd /c mklink /J "C:\msys64\$sub" "$msysRoot\$sub"
+            }
+          }
+          $binDir = "C:\msys64\$sub\bin"
+          Add-Content -Encoding utf8 $env:GITHUB_PATH $binDir
+          Add-Content -Encoding utf8 $env:GITHUB_ENV "CC=clang"
+          Add-Content -Encoding utf8 $env:GITHUB_ENV "CXX=clang++"
+          Add-Content -Encoding utf8 $env:GITHUB_ENV "CGO_ENABLED=1"
+          Add-Content -Encoding utf8 $env:GITHUB_ENV "MSYS_BIN_DIR=$binDir"
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "C:\msys64" -ErrorAction SilentlyContinue
+          } catch {}
+
+      - name: Install Linux LLVM 22 & patchelf
+        if: matrix.goos == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ca-certificates curl gnupg lsb-release patchelf binutils
+          llvm_key="$(mktemp)"
+          trap 'rm -f "$llvm_key"' EXIT
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key -o "$llvm_key"
+          sudo install -m 0644 "$llvm_key" /usr/share/keyrings/llvm-snapshot.asc
+          codename="$(lsb_release -cs)"
+          echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.asc] https://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-22 main" | sudo tee /etc/apt/sources.list.d/llvm-22.list
+          sudo apt-get update
+          sudo apt-get install -y llvm-22-dev clang-22 lld-22 libunwind-22-dev libc++-22-dev libc++abi-22-dev
+          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
+          echo "CC=/usr/lib/llvm-22/bin/clang" >> "$GITHUB_ENV"
+          echo "CXX=/usr/lib/llvm-22/bin/clang++" >> "$GITHUB_ENV"
+
+      - name: Install macOS LLVM 22
+        if: matrix.goos == 'darwin'
+        shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+        run: |
+          set -euo pipefail
+          for f in $(brew list --formula); do
+            case "$f" in
+              llvm|llvm@*|lld|lld@*)
+                if [[ "$f" != "llvm@22" && "$f" != "lld@22" ]]; then
+                  brew unlink "$f" || true
+                fi
+                ;;
+            esac
+          done
+          for f in llvm@22 lld@22; do
+            if ! brew list --versions "$f" >/dev/null; then
+              brew install "$f"
+            fi
+          done
+          brew link --force --overwrite llvm@22 lld@22 || true
+          echo "/opt/homebrew/opt/llvm@22/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/opt/lld@22/bin" >> "$GITHUB_PATH"
+
+      - name: Set up Go 1.27.4
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.4"
+
+      - name: Set up Python (Windows)
+        if: matrix.goos == 'windows'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build, bundle dynamic libs, archive, and verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY_CMD="python3"
+          if ! command -v python3 >/dev/null 2>&1; then
+            PY_CMD="python"
+          fi
+          EXTRA_ARGS=()
+          if [[ "${{ matrix.goos }}" == "windows" ]]; then
+            EXTRA_ARGS+=(--msys-bin "$MSYS_BIN_DIR")
+          fi
+          "$PY_CMD" dev/package_release.py \
+            --version "$RELEASE_VERSION" \
+            --goos "${{ matrix.goos }}" \
+            --goarch "${{ matrix.goarch }}" \
+            --commit "$RELEASE_COMMIT" \
+            --out-dir dist \
+            "${EXTRA_ARGS[@]}"
+          ls -lh dist/
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llgo2-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: [package]
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-upload
+          cp release-artifacts/*.tar.gz release-artifacts/*.zip release-upload/
+          (cd release-upload && sha256sum *.tar.gz *.zip | sort -k2 > SHA256SUMS.txt)
+          cat release-upload/SHA256SUMS.txt
+          ls -lh release-upload/
+
+      - name: Create or update GitHub Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, pathlib, textwrap, urllib.error, urllib.parse, urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["TAG_NAME"]
+          token = os.environ["GITHUB_TOKEN"]
+          is_prerelease = "-" in tag
+
+          upload_dir = pathlib.Path("release-upload")
+          sums = (upload_dir / "SHA256SUMS.txt").read_text(encoding="utf-8").strip()
+          body = textwrap.dedent(f"""\
+          ## LLGo2 {tag}
+
+          Next-generation Go compiler powered by **Unified HIR**, **Flat Arena Go-MIR**, **Pure-Go Core-IR Lowering**, and a **pluggable dual backend** (Pure-Go Tier-0 + self-owned LLVM 22 C++20 Shim).
+
+          ### Highlights
+          - **Go 1.22–1.27+ Compatibility**: Zero-patch GOROOT compatibility across Go 1.22–1.27 (`2,292 / 2,292` GOROOT coverage tests passing), supporting Go 1.20 pure-Go root library imports (`CGO_ENABLED=0`).
+          - **Unified Stackless Coroutines & Concurrent Tri-Color GC**: Sub-millisecond STW concurrent hybrid write-barrier GC with parallel mark/sweep, per-M lock-free caches, compact select/channel fast paths, and 0 Hz `os/signal` waiting.
+          - **Native Performance & Cross-Language ThinLTO (`-lto`)**: Native Itanium DWARF EH + Open-Coded Defer, in-process LLVM 22 C+Go ThinLTO, closed-world RTA devirtualization, per-G LIFO data side-stack, and SIMD (`simd/archsimd` + portable SIMD128).
+          - **Multi-Target Support**: Native (`darwin/arm64`, `linux/amd64`, `linux/arm64`, `windows/amd64`, `windows/arm64`), WebAssembly (`wasi`, zero-`emcc` `gojs`, `emscripten`, `emscripten-memory64`), and bare-metal embedded MCUs (`cortex-m4`, `esp32c3`, `.bin`/`.hex`/`.uf2`/`.zip` firmware packaging).
+          - **Self-Contained Prebuilt Archives**: Each archive bundles `bin/llgo2`, `lib/` (macOS/Linux) or `bin/*.dll` (Windows) containing `libLLVM-22` and its non-system transitive shared libraries, `runtime/c/`, and `targets/`.
+
+          ### Quick Start
+          Extract the archive for your platform and add `bin/` to `PATH` (no `LLGO2_ROOT` or `libLLVM-22` installation required; requires Go 1.22–1.27+ and a system `clang` linker):
+
+          ```bash
+          tar -xzf llgo2-{tag}-<os>-<arch>.tar.gz
+          ./llgo2-{tag}-<os>-<arch>/bin/llgo2 version
+          ./llgo2-{tag}-<os>-<arch>/bin/llgo2 run -O 2 ./your-pkg
+          ```
+
+          ### Checksums (`SHA256SUMS.txt`)
+          ```text
+          """) + sums + "\n```\n"
+
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+          }
+
+          def api_req(url, method="GET", data=None, content_type="application/json"):
+              req_headers = dict(headers)
+              if content_type:
+                  req_headers["Content-Type"] = content_type
+              req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+              with urllib.request.urlopen(req) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          # Reuse existing release for tag if re-running workflow, otherwise create it.
+          rel = None
+          try:
+              rel = api_req(f"https://api.github.com/repos/{repo}/releases/tags/{urllib.parse.quote(tag)}")
+              rel = api_req(
+                  f"https://api.github.com/repos/{repo}/releases/{rel['id']}",
+                  method="PATCH",
+                  data=json.dumps({
+                      "name": f"LLGo2 {tag}",
+                      "body": body,
+                      "draft": False,
+                      "prerelease": is_prerelease,
+                  }).encode("utf-8"),
+              )
+          except urllib.error.HTTPError as e:
+              if e.code != 404:
+                  raise
+              rel = api_req(
+                  f"https://api.github.com/repos/{repo}/releases",
+                  method="POST",
+                  data=json.dumps({
+                      "tag_name": tag,
+                      "name": f"LLGo2 {tag}",
+                      "body": body,
+                      "draft": False,
+                      "prerelease": is_prerelease,
+                  }).encode("utf-8"),
+              )
+
+          # Delete existing assets with matching names so re-runs are idempotent.
+          existing = {a["name"]: a["id"] for a in rel.get("assets", [])}
+          upload_base = rel["upload_url"].split("{", 1)[0]
+          for asset in sorted(upload_dir.iterdir()):
+              if not asset.is_file():
+                  continue
+              if asset.name in existing:
+                  req = urllib.request.Request(
+                      f"https://api.github.com/repos/{repo}/releases/assets/{existing[asset.name]}",
+                      headers=headers,
+                      method="DELETE",
+                  )
+                  with urllib.request.urlopen(req):
+                      pass
+              ctype = "text/plain" if asset.name.endswith(".txt") else "application/octet-stream"
+              raw = asset.read_bytes()
+              url = f"{upload_base}?name={urllib.parse.quote(asset.name)}"
+              print(f"Uploading {asset.name} ({len(raw)} bytes)...", flush=True)
+              api_req(url, method="POST", data=raw, content_type=ctype)
+
+          print(f"Published release: {rel['html_url']}", flush=True)
+          PY

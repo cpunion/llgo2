@@ -125,10 +125,7 @@ func runToolCompile(args []string) {
 	if err != nil {
 		fatal(err)
 	}
-	goroot := os.Getenv("GOROOT")
-	if goroot == "" {
-		goroot = runtime.GOROOT()
-	}
+	goroot := resolveGOROOT()
 	if goVer == "" {
 		goVer = "go1.27"
 	}

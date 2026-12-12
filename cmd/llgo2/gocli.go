@@ -275,19 +275,35 @@ func lookupEnvVar(m map[string]string, k string) string {
 	return ""
 }
 
+func hasLLGo2RuntimeLayout(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(dir, "runtime", "c", "llgo2_rt.c"))
+	return err == nil
+}
+
 func resolveLLGO2RootDir() string {
 	if r := os.Getenv("LLGO2_ROOT"); r != "" {
 		return r
 	}
-	if wd, err := os.Getwd(); err == nil {
-		if _, serr := os.Stat(filepath.Join(wd, "runtime", "c", "llgo2_rt.c")); serr == nil {
-			return wd
-		}
+	if wd, err := os.Getwd(); err == nil && hasLLGo2RuntimeLayout(wd) {
+		return wd
 	}
 	if exe, err := os.Executable(); err == nil && exe != "" {
-		dir := filepath.Dir(exe)
-		if _, serr := os.Stat(filepath.Join(dir, "runtime", "c", "llgo2_rt.c")); serr == nil {
-			return dir
+		exePaths := []string{exe}
+		if realExe, rerr := filepath.EvalSymlinks(exe); rerr == nil && realExe != "" && realExe != exe {
+			exePaths = append(exePaths, realExe)
+		}
+		for _, ep := range exePaths {
+			dir := filepath.Dir(ep)
+			if hasLLGo2RuntimeLayout(dir) {
+				return dir
+			}
+			parent := filepath.Dir(dir)
+			if parent != dir && hasLLGo2RuntimeLayout(parent) {
+				return parent
+			}
 		}
 	}
 	return ""
