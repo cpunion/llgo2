@@ -152,6 +152,11 @@ const (
 	// AuxInt: bitmask of isSend (bit i == 1 => case i is send; bit i == 0 => case i is recv).
 	// Returns chosen case index (int64, 0..N-1).
 	OpChanSelect
+
+	// Core-IR primitives for pure-Go mir/lower (ordinals 89..91).
+	OpSelect       // Pure SSA branchless select(cond, trueVal, falseVal) -> T
+	OpCallIndirect // Indirect call(fnPtr, arg0..., mem) (AuxInt = sigTypeID, AuxSym = optional WPD key)
+	OpPtrIndex     // Pointer GEP(basePtr, idx) -> ptr (AuxInt=0: inbounds elem[Type]; AuxInt=1: raw byte; AuxInt=2: inbounds byte)
 )
 
 func (o Op) String() string {
@@ -245,6 +250,9 @@ func (o Op) String() string {
 		OpComplexImag:      "complex.imag",
 		OpSIMD:             "simd",
 		OpChanSelect:       "go.chan_select",
+		OpSelect:           "select",
+		OpCallIndirect:     "call.indirect",
+		OpPtrIndex:         "ptr.index",
 	}
 	if int(o) < len(names) && names[o] != "" {
 		return names[o]
@@ -258,7 +266,7 @@ func (o Op) RequiresMem() bool {
 	case OpAlloc, OpHeapAlloc, OpLoad, OpStore, OpWriteBarrier,
 		OpStringConcat, OpStringEq,
 		OpIfaceInvoke, OpDeferPush, OpDeferRun, OpGoSpawn,
-		OpCall, OpForeignCall, OpIntrinsic, OpSIMD, OpPreemptCheck, OpCoroSuspend,
+		OpCall, OpForeignCall, OpCallIndirect, OpIntrinsic, OpSIMD, OpPreemptCheck, OpCoroSuspend,
 		OpSliceMake, OpSliceAppend, OpCallClosure,
 		OpMapMake, OpMapGet, OpMapSet, OpMapDelete, OpMapLen,
 		OpChanMake, OpChanSend, OpChanRecv, OpChanClose, OpChanTrySend, OpChanTryRecv, OpChanSelect, OpTypeAssert,
@@ -275,7 +283,7 @@ func (o Op) ProducesMem() bool {
 	case OpInitMem, OpAlloc, OpHeapAlloc, OpStore, OpWriteBarrier,
 		OpStringConcat, OpStringEq,
 		OpIfaceInvoke, OpDeferPush, OpDeferRun, OpGoSpawn,
-		OpCall, OpForeignCall, OpIntrinsic, OpSIMD, OpPreemptCheck, OpCoroSuspend,
+		OpCall, OpForeignCall, OpCallIndirect, OpIntrinsic, OpSIMD, OpPreemptCheck, OpCoroSuspend,
 		OpSliceMake, OpSliceAppend, OpCallClosure,
 		OpMapMake, OpMapGet, OpMapSet, OpMapDelete, OpMapLen,
 		OpChanMake, OpChanSend, OpChanRecv, OpChanClose, OpChanTrySend, OpChanTryRecv, OpChanSelect, OpTypeAssert,
@@ -310,6 +318,7 @@ const (
 	FlagStackAppend                         // Non-escaping append(nil, ...) uses a 32-byte stack buffer fast path before heap growth
 	FlagBoundedLoop                         // OpPreemptCheck belongs to a bounded counted loop (GC safepoint only, not coroutine suspend site)
 	FlagStackMap                            // Non-escaping small OpMapMake promoted to stack Map + 1 inline 8-slot Swiss group
+	FlagNoZeroInit                          // OpAlloc: skip entry-block zero initialization (scratch / non-pointer stack buffers)
 )
 
 // TermKind identifies how a basic block transfers control.

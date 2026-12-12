@@ -16,8 +16,8 @@ import (
 
 // Magic and Version identify the Low-MIR wire format consumed by cshim_emit.cpp.
 const (
-	Magic   = "LL2MIR\x00\x0a"
-	Version = uint32(10)
+	Magic   = "LL2MIR\x00\x0b"
+	Version = uint32(11)
 )
 
 // Target capability bits precomputed once in Go from target.Spec and consumed
@@ -56,6 +56,13 @@ const (
 	FuncFlagCoroBridge    uint32 = 1 << 11
 	FuncFlagCoroAux       uint32 = 1 << 12
 	FuncFlagInitLike      uint32 = 1 << 13
+	FuncFlagHasUnsafe     uint32 = 1 << 14
+	FuncFlagInlineHint    uint32 = 1 << 15
+	FuncFlagHugeInit      uint32 = 1 << 16
+	FuncFlagMedInit       uint32 = 1 << 17
+	FuncFlagGiantSetjmp   uint32 = 1 << 18
+	FuncFlagGiantSingleBB uint32 = 1 << 19
+	FuncFlagOpsLowered    uint32 = 1 << 20
 )
 
 func computeTargetCaps(spec *target.Spec) uint32 {
@@ -213,6 +220,26 @@ func computeFuncFlags(wfName string, decl *backend.FuncDecl, declSyms map[string
 	}
 	if strings.Contains(fnName, "$gentry") || strings.Contains(fnName, "$alloc") || strings.Contains(fnName, "$gspawn") {
 		flags |= FuncFlagCoroAux
+	}
+	if decl != nil {
+		if decl.HasUnsafeOp {
+			flags |= FuncFlagHasUnsafe
+		}
+		if decl.InlineHint {
+			flags |= FuncFlagInlineHint
+		}
+		if decl.HugeInit {
+			flags |= FuncFlagHugeInit
+		}
+		if decl.MedInit {
+			flags |= FuncFlagMedInit
+		}
+		if decl.GiantSetjmp {
+			flags |= FuncFlagGiantSetjmp
+		}
+		if decl.GiantSingleBB {
+			flags |= FuncFlagGiantSingleBB
+		}
 	}
 	return flags
 }
@@ -553,7 +580,11 @@ func Encode(unit *backend.Unit) []byte {
 		if d == nil {
 			d = declByGoName[fn.Name]
 		}
-		encodeFunc(&w, fn, computeFuncFlags(fn.Name, d, declSyms))
+		ff := computeFuncFlags(fn.Name, d, declSyms)
+		if unit.OpsLowered {
+			ff |= FuncFlagOpsLowered
+		}
+		encodeFunc(&w, fn, ff)
 	}
 
 	return w.Bytes()

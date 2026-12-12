@@ -164,6 +164,9 @@ enum MirOp : uint16_t {
     OpComplexImag = 86,
     OpSIMD = 87,
     OpChanSelect = 88,
+    OpSelect = 89,
+    OpCallIndirect = 90,
+    OpPtrIndex = 91,
 };
 
 // Synchronized 1-to-1 with mir.SIMDOp in mir/simd.go (ADR-07).
@@ -269,6 +272,7 @@ enum MirFlags : uint32_t {
     FlagStackAppend   = 1u << 17,
     FlagBoundedLoop   = 1u << 18,
     FlagStackMap      = 1u << 19,
+    FlagNoZeroInit    = 1u << 20,
 };
 
 enum MirTerm : uint8_t {
@@ -476,6 +480,13 @@ enum FuncFlags : uint32_t {
     FuncFlagCoroBridge    = 1u << 11,
     FuncFlagCoroAux       = 1u << 12,
     FuncFlagInitLike      = 1u << 13,
+    FuncFlagHasUnsafe     = 1u << 14,
+    FuncFlagInlineHint    = 1u << 15,
+    FuncFlagHugeInit      = 1u << 16,
+    FuncFlagMedInit       = 1u << 17,
+    FuncFlagGiantSetjmp   = 1u << 18,
+    FuncFlagGiantSingleBB = 1u << 19,
+    FuncFlagOpsLowered    = 1u << 20,
 };
 
 struct WireFunc {
@@ -528,24 +539,18 @@ struct UnitLowering {
     std::unordered_map<std::string, WireCABISig> cabi_by_sym;
     std::unordered_map<std::string, llvm::GlobalVariable*> globals_by_sym;
     std::unordered_map<uint32_t, llvm::Constant*> rtype_by_tid;
-    std::unordered_map<uint32_t, llvm::Constant*> gcdata_by_tid;
-    std::unordered_map<uint32_t, llvm::Constant*> gcelem_by_tid;
-    std::vector<llvm::Constant*> vtables;
     std::vector<std::pair<uint16_t, llvm::Function*>> ctors;
     std::unordered_set<llvm::Function*> synthetic_funcs;
     std::unordered_set<llvm::Function*> frame_pointer_all_funcs;
     llvm::StructType* go_string_ty = nullptr;
     llvm::StructType* go_slice_ty = nullptr;
     llvm::StructType* go_iface_ty = nullptr;
-    llvm::StructType* go_rtype_ty = nullptr;
     llvm::StructType* go_complex64_ty = nullptr;
     llvm::StructType* go_complex128_ty = nullptr;
 
 
     llvm::StructType* complex64StructTy();
     llvm::StructType* complex128StructTy();
-    llvm::StructType* rtypeStructTy();
-    static uint8_t toGoABIKind(uint8_t hirKind);
     llvm::Type* wordIntTy();
     llvm::StructType* stringStructTy();
     llvm::StructType* sliceStructTy();
@@ -701,15 +706,6 @@ inline const char* default_cpu_for_triple(const llvm::Triple& triple) {
 }
 
 llvm::Type* cabi_coerce_type(llvm::LLVMContext& ctx, const std::vector<uint8_t>& regs);
-std::string split_qual_name(const std::string& raw, std::string& pkgOut);
-std::string bare_field_name(const std::string& raw);
-bool is_blank_field_name(const std::string& raw);
-std::string strip_local_tags(const std::string& s);
-std::string short_pkg_display_name(const std::string& full);
-const char* primitive_type_name(uint8_t hirKind);
-std::string type_display_name(const UnitLowering& ul, uint32_t tid, int depth = 0,
-                              int maxDepth = 256, const char* fallback = "");
-bool is_named_type(const UnitLowering& ul, uint32_t tid);
 bool str_ends_with(const std::string& s, const char* suf);
 
 struct FuncEmitCtx {
@@ -728,7 +724,6 @@ struct FuncEmitCtx {
     std::vector<llvm::Value*>& callSRetSlot;
     std::vector<bool>& sretNeedsVal;
     std::vector<uint32_t>& valDataUseCount;
-    std::unordered_map<std::string, llvm::Constant*>& cstrDedupCache;
     llvm::BasicBlock* eh_lpad_bb;
     bool coro_has_defer;
     bool is_coro_fn;
@@ -759,23 +754,18 @@ struct FuncEmitCtx {
     }
     llvm::Value* tryGetExistingTlsPtr();
     llvm::Value* getTlsPtr();
-    llvm::Constant* getOrMakeCStrGV(const std::string& s, const char* pfx);
     void emitEnterC(uint32_t cflags);
     void emitExitC(uint32_t cflags);
 };
 
-void emit_make_interface(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv);
-void emit_iface_invoke(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, const WireBlock& wb);
-void emit_type_assert(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty);
 void emit_cmp_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv);
 void emit_convert_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty);
 bool emit_intrinsic_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty, char** err_out);
 bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty, char** err_out);
+void emit_indirect_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, const WireBlock& wb, bool isClosure);
 void emit_trap_if(FuncEmitCtx& fctx, llvm::Value* cond, const char* trapSym,
                   llvm::ArrayRef<llvm::Value*> args, const char* bbPrefix);
-bool is_direct_iface_type(const UnitLowering& ul, uint32_t tid, int depth = 0);
 llvm::Value* marshal_go_call_arg(FuncEmitCtx& fctx, uint32_t aid, llvm::Type* expectedParamTy, llvm::Type* indirectOrigTy = nullptr);
-bool emit_container_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Type* lty);
 void emit_eh_prolog(FuncEmitCtx& fctx, llvm::DILocation* fnLoc, const std::vector<llvm::BasicBlock*>& entryBBs,
                     bool has_defer_push, bool has_dyn_defer);
 void emit_eh_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv);
@@ -793,12 +783,6 @@ void emit_wb_ptr_before(FuncEmitCtx& fctx, llvm::Value* slotPtr, llvm::Value* ne
 void emit_wb_store(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* val, bool isVolatile);
 void emit_wb_memmove(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* srcPtr, llvm::Value* byteLen);
 void emit_wb_memset_zero(FuncEmitCtx& fctx, llvm::Value* dstPtr, llvm::Value* byteLen);
-
-// Exact GC pointer bitmap & element descriptor helpers (>512 B structs & typed slices).
-llvm::Constant* emit_or_get_gcdata(llgo2_session* sess, llvm::Module& mod, UnitLowering& ul, uint32_t tid);
-llvm::Constant* emit_or_get_gc_elem_desc(llgo2_session* sess, llvm::Module& mod, UnitLowering& ul, uint32_t elemTid);
-bool slice_elem_needs_typed_gc(const UnitLowering& ul, uint32_t elemTid);
-llvm::Value* emit_gc_alloc_for_type(FuncEmitCtx& fctx, uint32_t tid, int64_t allocSize, int64_t ptrData, uint64_t bitmap);
 
 void run_cold_branch_hinting(llvm::Module& mod);
 void run_post_inline_const_str_concat(llvm::Module& mod);

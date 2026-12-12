@@ -2,25 +2,6 @@
 
 namespace llgo2 {
 
-bool is_direct_iface_type(const UnitLowering& ul, uint32_t tid, int depth) {
-    if (tid == 0 || tid >= ul.types.size() || depth > 16) return false;
-    const auto& td = ul.types[tid];
-    switch (td.kind) {
-        case TypePointer:
-        case TypeMap:
-        case TypeChan:
-        case TypeUnsafePtr:
-        case TypeSignature:
-            return true;
-        case TypeArray:
-            return td.length == 1 && is_direct_iface_type(ul, td.elem, depth + 1);
-        case TypeStruct:
-            return td.fields.size() == 1 && is_direct_iface_type(ul, td.fields[0].type, depth + 1);
-        default:
-            return false;
-    }
-}
-
 UnitLowering::UnitLowering(llvm::LLVMContext& c, llvm::Module& m, uint32_t ps, uint32_t ws, uint32_t tc)
     : ctx(c),
       mod(m),
@@ -37,31 +18,6 @@ llvm::Constant* emit_or_get_rtype(llgo2_session* sess,
                                   UnitLowering& ul,
                                   uint32_t tid) {
     if (auto it = ul.rtype_by_tid.find(tid); it != ul.rtype_by_tid.end() && it->second) {
-        return it->second;
-    }
-    return llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(sess->ctx));
-}
-
-llvm::Constant* emit_or_get_gcdata(llgo2_session* sess,
-                                   llvm::Module& /*mod*/,
-                                   UnitLowering& ul,
-                                   uint32_t tid) {
-    if (auto it = ul.gcdata_by_tid.find(tid); it != ul.gcdata_by_tid.end() && it->second) {
-        return it->second;
-    }
-    return llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(sess->ctx));
-}
-
-bool slice_elem_needs_typed_gc(const UnitLowering& ul, uint32_t elemTid) {
-    auto it = ul.gcelem_by_tid.find(elemTid);
-    return it != ul.gcelem_by_tid.end() && it->second != nullptr;
-}
-
-llvm::Constant* emit_or_get_gc_elem_desc(llgo2_session* sess,
-                                         llvm::Module& /*mod*/,
-                                         UnitLowering& ul,
-                                         uint32_t elemTid) {
-    if (auto it = ul.gcelem_by_tid.find(elemTid); it != ul.gcelem_by_tid.end() && it->second) {
         return it->second;
     }
     return llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(sess->ctx));
