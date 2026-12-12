@@ -321,3 +321,115 @@ func TestLowerRTTI_InterfaceMethodODRAndRecursion(t *testing.T) {
 		}
 	}
 }
+
+func TestLowerRTTI_UncommonMethodODRAndRecursion(t *testing.T) {
+	// Ensure canonical LinkOnceODR concrete types discovered inside another
+	// type's method signature (inMethodSigDepth > 0) still emit complete
+	// abi.Method.Mtyp offsets (not stub 0x7fffffff), preventing cross-package
+	// non-LTO LinkOnceODR coalescing from breaking reflect.Type.Implements / errors.As.
+	for _, spec := range []*target.Spec{
+		{Triple: "arm64-apple-macosx14.0.0", PointerSize: 8, GoWordSize: 8, MaxAlign: 8},
+		{Triple: "x86_64-unknown-linux-gnu", PointerSize: 8, GoWordSize: 8, MaxAlign: 8},
+	} {
+		strs := []string{"", "main.Exception", "Error", "Reset", "main.Caller", "Fail", "main.Node", "Next"}
+		types := []hir.TypeDesc{
+			{Kind: hir.TypeInvalid},
+			// 1: string
+			{Kind: hir.TypeString, Size: 16, Align: 8, HasPointers: true, PtrBytes: 8},
+			// 2: func() string
+			{Kind: hir.TypeSignature, Size: 8, Align: 8, Fields: []hir.FieldDesc{{Type: 1, Offset: 1}}},
+			// 3: func() (empty signature; canonically uses 0x7fffffff sentinel)
+			{Kind: hir.TypeSignature, Size: 8, Align: 8},
+			// 4: main.Exception struct
+			{Kind: hir.TypeStruct, Name: 1, Size: 16, Align: 8, HasPointers: true, PtrBytes: 8,
+				Fields: []hir.FieldDesc{{Type: 1, Offset: 0}}},
+			// 5: *main.Exception with methods Error() string and Reset()
+			{Kind: hir.TypePointer, Elem: 4, Size: 8, Align: 8, HasPointers: true, PtrBytes: 8,
+				Methods: []hir.StrID{2, 3}, MethodTypes: []hir.TypeID{2, 3}},
+			// 6: func() *main.Exception
+			{Kind: hir.TypeSignature, Size: 8, Align: 8, Fields: []hir.FieldDesc{{Type: 5, Offset: 1}}},
+			// 7: main.Caller struct with method Fail() *main.Exception (discovers *main.Exception at inMethodSigDepth==1!)
+			{Kind: hir.TypeStruct, Name: 4, Size: 8, Align: 8,
+				Methods: []hir.StrID{5}, MethodTypes: []hir.TypeID{6}},
+			// 8: main.Node struct
+			{Kind: hir.TypeStruct, Name: 6, Size: 8, Align: 8},
+			// 9: *main.Node with self-recursive method Next() *main.Node
+			{Kind: hir.TypePointer, Elem: 8, Size: 8, Align: 8, HasPointers: true, PtrBytes: 8,
+				Methods: []hir.StrID{7}, MethodTypes: []hir.TypeID{10}},
+			// 10: func() *main.Node
+			{Kind: hir.TypeSignature, Size: 8, Align: 8, Fields: []hir.FieldDesc{{Type: 9, Offset: 1}}},
+		}
+		unit := &backend.Unit{
+			PkgPath: "main",
+			Target:  spec,
+			Types:   types,
+			Strings: strs,
+			VTables: []backend.VTableDecl{
+				{Sym: "__llgo2_vt.0", ConcreteSym: "main.Caller", ConcreteType: 7, TypeHash: 0x3333},
+				{Sym: "__llgo2_vt.1", ConcreteSym: "*main.Node", ConcreteType: 9, TypeHash: 0x4444},
+			},
+		}
+		lowered := LowerRTTI(unit, Options{OptLevel: backend.OptO2, GOROOTMinor: 27})
+
+		exGV := findGlobal(lowered, "__llgo2_rt.*main.Exception")
+		if exGV == nil {
+			t.Fatalf("%s: missing __llgo2_rt.*main.Exception", spec.Triple)
+		}
+		if exGV.Linkage != backend.GlobalLinkOnceODR {
+			t.Fatalf("%s: expected LinkOnceODR for __llgo2_rt.*main.Exception, got %v", spec.Triple, exGV.Linkage)
+		}
+		// Layout on 64-bit: meta(48) + abi.Type(48) + Elem*(8) = 104 -> abi.UncommonType(16) -> methods at 104 + moff.
+		const uncommonOff = 48 + 48 + 8
+		mcount := binary.LittleEndian.Uint16(exGV.InitBytes[uncommonOff+4 : uncommonOff+6])
+		moff := binary.LittleEndian.Uint32(exGV.InitBytes[uncommonOff+8 : uncommonOff+12])
+		if mcount != 2 || moff == 0 {
+			t.Fatalf("%s: unexpected uncommon header mcount=%d moff=%d", spec.Triple, mcount, moff)
+		}
+		errMtypOff := int64(uncommonOff) + int64(moff) + 4
+		resetMtypOff := int64(uncommonOff) + int64(moff) + 16 + 4
+		resetVal := binary.LittleEndian.Uint32(exGV.InitBytes[resetMtypOff : resetMtypOff+4])
+		if resetVal != 0x7fffffff {
+			t.Fatalf("%s: expected 0x7fffffff sentinel for empty-sig Reset(), got 0x%x", spec.Triple, resetVal)
+		}
+
+		if strings.Contains(spec.Triple, "apple") {
+			foundErrRel := false
+			for _, rel := range exGV.InitRelocs {
+				if rel.Offset == uint32(errMtypOff) && rel.Kind == backend.RelocRel32 && rel.TargetSym == "__llgo2_rt.func()(string)" {
+					foundErrRel = true
+				}
+				if rel.Offset == uint32(resetMtypOff) {
+					t.Fatalf("%s: unexpected reloc on empty-sig Reset() slot: %+v", spec.Triple, rel)
+				}
+			}
+			if !foundErrRel {
+				t.Fatalf("%s: expected baked RelocRel32 for Error() at offset %d, got relocs=%+v", spec.Triple, errMtypOff, exGV.InitRelocs)
+			}
+		} else {
+			toGV := findGlobal(lowered, "__llgo2_typeoff_regs")
+			if toGV == nil {
+				t.Fatalf("%s: expected __llgo2_typeoff_regs to patch __llgo2_rt.*main.Exception", spec.Triple)
+			}
+			foundSlot := false
+			for _, rel := range toGV.InitRelocs {
+				if rel.TargetSym == "__llgo2_rt.*main.Exception" && rel.Addend == errMtypOff {
+					foundSlot = true
+				}
+				if rel.TargetSym == "__llgo2_rt.*main.Exception" && rel.Addend == resetMtypOff {
+					t.Fatalf("%s: unexpected typeoff registration for empty-sig Reset()", spec.Triple)
+				}
+			}
+			if !foundSlot {
+				t.Fatalf("%s: __llgo2_typeoff_regs missing slot __llgo2_rt.*main.Exception+%d: %+v", spec.Triple, errMtypOff, toGV.InitRelocs)
+			}
+		}
+
+		nodeGV := findGlobal(lowered, "__llgo2_rt.*main.Node")
+		if nodeGV == nil {
+			t.Fatalf("%s: missing recursive concrete type __llgo2_rt.*main.Node", spec.Triple)
+		}
+		if findGlobal(lowered, "__llgo2_rt.func()(*main.Node)") == nil {
+			t.Fatalf("%s: missing recursive method signature __llgo2_rt.func()(*main.Node)", spec.Triple)
+		}
+	}
+}

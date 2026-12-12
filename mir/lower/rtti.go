@@ -82,7 +82,6 @@ func lowerRTTIInPlace(u *backend.Unit, ti targetInfo, physPtr *[]physTypeInfo, o
 		vtableMethodsByCanon: make(map[string]*vtableMethodBundle),
 		vtableHashByTid:      make(map[hir.TypeID]symHashPair),
 		vtableHashByCanon:    make(map[string]symHashPair),
-		deferredMtypByRef:    make(map[backend.GlobalSymRef]deferredMtypInfo),
 		basicTypeCache:       make(map[hir.TypeKind]hir.TypeID),
 	}
 
@@ -203,12 +202,6 @@ type gcGlobalRoot struct {
 	bitmap  uint64
 }
 
-type deferredMtypInfo struct {
-	wrapSym        string
-	methodsWrapOff int64
-	methodTids     []hir.TypeID
-}
-
 type rttiBuilder struct {
 	unit           *backend.Unit
 	opts           Options
@@ -247,8 +240,6 @@ type rttiBuilder struct {
 	typelinkRegs    []backend.GlobalSymRef
 	typeoffRegs     []symRefPair
 	methodRTypeRegs []rtypeMethodsReg
-
-	deferredMtypByRef map[backend.GlobalSymRef]deferredMtypInfo
 
 	inMethodSigDepth int
 	rtypeSeq         uint32
@@ -1122,28 +1113,9 @@ func (b *rttiBuilder) registerMethodTypeOffSlot(slotRef backend.GlobalSymRef, mt
 	b.typeoffRegs = append(b.typeoffRegs, symRefPair{slotRef, mtypeRT})
 }
 
-func (b *rttiBuilder) flushDeferredMtyp(rtRef backend.GlobalSymRef) {
-	if rtRef.Sym == "" {
-		return
-	}
-	if info, ok := b.deferredMtypByRef[rtRef]; ok {
-		delete(b.deferredMtypByRef, rtRef)
-		for mi, mtid := range info.methodTids {
-			slotRef := backend.GlobalSymRef{
-				Sym:    info.wrapSym,
-				Addend: info.methodsWrapOff + int64(mi)*16 + 4,
-			}
-			b.registerMethodTypeOffSlot(slotRef, mtid)
-		}
-	}
-}
-
 func (b *rttiBuilder) buildRType(tid hir.TypeID, overrideSym string, overrideHash uint64, methodsSym string, numMethods int64, useCache bool) backend.GlobalSymRef {
 	if useCache && int(tid) < b.origTypesLen {
 		if existing, ok := b.rtypeByTid[tid]; ok {
-			if b.inMethodSigDepth == 0 {
-				b.flushDeferredMtyp(existing)
-			}
 			return existing
 		}
 	}
@@ -1212,18 +1184,12 @@ func (b *rttiBuilder) buildRType(tid hir.TypeID, overrideSym string, overrideHas
 			if int(tid) < b.origTypesLen {
 				b.rtypeByTid[tid] = existing
 			}
-			if b.inMethodSigDepth == 0 {
-				b.flushDeferredMtyp(existing)
-			}
 			return existing
 		}
 	} else if canonKey != "" {
 		if existing, ok := b.rtypeByCanon[canonKey]; ok {
 			if int(tid) < b.origTypesLen {
 				b.rtypeByTid[tid] = existing
-			}
-			if b.inMethodSigDepth == 0 {
-				b.flushDeferredMtyp(existing)
 			}
 			return existing
 		}
@@ -1916,10 +1882,17 @@ func (b *rttiBuilder) buildRType(tid hir.TypeID, overrideSym string, overrideHas
 		if buf.pos() != actualMethodsWrapOff {
 			panic(fmt.Sprintf("lower: uncommon methods offset mismatch: got %d want %d", buf.pos(), actualMethodsWrapOff))
 		}
+		// Always materialize concrete uncommon method signature offsets even when
+		// discovered inside another type's method signature (inMethodSigDepth > 0):
+		// canonical LinkOnceODR concrete rtypes (e.g. `*pkg.Exception`) must be
+		// ODR-complete in every TU that emits them so reflect/errors.As never
+		// observe a stub 0x7fffffff mtyp if an earlier TU/CGU wins coalescing.
+		// Cycles (e.g. `func (*Node) Next() *Node`) terminate immediately via the
+		// pre-populated rtypeByTid / rtypeByCanonSym cache.
 		for mi, mnoff := range uncommonMethodNameOffs {
 			buf.i32(mnoff)
 			bakedMtyp := false
-			if b.inMethodSigDepth == 0 && mi < len(typeMethodTids) && !isEmptyFuncSig(b.unit.Types, typeMethodTids[mi]) {
+			if mi < len(typeMethodTids) && !isEmptyFuncSig(b.unit.Types, typeMethodTids[mi]) {
 				if b.ti.useRelMachO {
 					b.inMethodSigDepth++
 					mtypeRT := b.buildRType(typeMethodTids[mi], "", 0, "", 0, true)
@@ -1972,13 +1945,6 @@ func (b *rttiBuilder) buildRType(tid hir.TypeID, overrideSym string, overrideHas
 				buf.rel32(tfnSym, 0, true, rtRef.Sym, rtRef.Addend)
 			} else {
 				buf.i32(0)
-			}
-		}
-		if b.inMethodSigDepth > 0 && len(typeMethodTids) > 0 && tid > 0 && int(tid) < b.origTypesLen {
-			b.deferredMtypByRef[rtRef] = deferredMtypInfo{
-				wrapSym:        gvName,
-				methodsWrapOff: actualMethodsWrapOff,
-				methodTids:     append([]hir.TypeID(nil), typeMethodTids...),
 			}
 		}
 	}
