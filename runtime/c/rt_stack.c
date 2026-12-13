@@ -368,7 +368,11 @@ LLGO2_RT_DEF int64_t llgo2_win64_walk_frames(uintptr_t* pcs, uintptr_t* fps, int
     }
     return n;
 }
+#if defined(__clang__)
+__attribute__((noinline, not_tail_called))
+#else
 __attribute__((noinline))
+#endif
 LLGO2_RT_DEF int64_t llgo2_win64_walk_spliced(uintptr_t* buf, int64_t cap, int64_t skip_top) {
     if (!buf || cap <= 0) return 0;
     int64_t raw_cap = cap + skip_top + 16;
@@ -463,7 +467,11 @@ int64_t __llgo2_backtrace(uintptr_t* buf, int64_t cap) {
     // Ensure pcln table is initialized once outside STW so wrapper/trampoline filtering is O(log N) lock-free.
     llgo2_pcln_ensure_init();
 #if defined(_WIN32) && defined(__x86_64__)
-    return llgo2_win64_walk_spliced(buf, cap, 1);
+    // Prevent sibling tail-call optimization so __llgo2_backtrace stays on the
+    // Win64 SEH stack for skip_top=1.
+    int64_t n = llgo2_win64_walk_spliced(buf, cap, 1);
+    __asm__ volatile("" : "+r"(n) :: "memory");
+    return n;
 #elif (defined(__APPLE__) || defined(__linux__) || defined(_WIN32)) && (defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__))
     uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
     uintptr_t stack_hi = llgo2_current_stack_top();

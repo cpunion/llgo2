@@ -1600,7 +1600,11 @@ LLGO2_RT_EXT void llgo2_eh_throw_fault(void* vtable, void* data);
 #endif
 #if defined(_WIN32) && defined(__x86_64__)
 LLGO2_RT_EXT int64_t llgo2_win64_walk_frames(uintptr_t* pcs, uintptr_t* fps, int64_t cap);
+#if defined(__clang__)
+LLGO2_RT_EXT __attribute__((not_tail_called)) int64_t llgo2_win64_walk_spliced(uintptr_t* buf, int64_t cap, int64_t skip_top);
+#else
 LLGO2_RT_EXT int64_t llgo2_win64_walk_spliced(uintptr_t* buf, int64_t cap, int64_t skip_top);
+#endif
 #endif
 #if defined(_WIN32) && UINTPTR_MAX > 0xFFFFFFFFu
 LLGO2_RT_EXT const char* llgo2_pe_symtab_lookup(uintptr_t pc, uintptr_t* entry_out);
