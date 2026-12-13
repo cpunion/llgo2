@@ -504,6 +504,20 @@ func (l *opsLowerer) ensureExternGlobal(sym string, tid hir.TypeID) {
 	})
 }
 
+func (l *opsLowerer) ensureExternDecl(sym string, params, results []hir.TypeID) {
+	if _, ok := l.declIdxBySym[sym]; ok {
+		return
+	}
+	l.declIdxBySym[sym] = len(l.unit.Decls)
+	l.unit.Decls = append(l.unit.Decls, backend.FuncDecl{
+		Sym:         sym,
+		IsExternal:  true,
+		NoUnwind:    backend.IsNoThrowRuntimeSym(sym),
+		ParamTypes:  params,
+		ResultTypes: results,
+	})
+}
+
 func (l *opsLowerer) addGlobal(g backend.GlobalDecl) string {
 	l.globalIdxBySym[g.Sym] = len(l.unit.Globals)
 	l.unit.Globals = append(l.unit.Globals, g)

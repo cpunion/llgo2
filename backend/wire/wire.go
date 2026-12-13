@@ -16,8 +16,8 @@ import (
 
 // Magic and Version identify the Low-MIR wire format consumed by cshim_emit.cpp.
 const (
-	Magic   = "LL2MIR\x00\x0e"
-	Version = uint32(14)
+	Magic   = "LL2MIR\x00\x0f"
+	Version = uint32(15)
 )
 
 // Target capability bits precomputed once in Go from target.Spec and consumed
@@ -39,24 +39,40 @@ const (
 	CapNativeGoGC     = target.CapNativeGoGC
 )
 
+// Function declaration semantic classification bits precomputed once in Go
+// from backend/symclass.go (synchronized with llgo2::DeclSemFlags in cshim_internal.h).
+const (
+	DeclSemNoSafepoint uint8 = 1 << 0
+	DeclSemThrowOnly   uint8 = 1 << 1
+	DeclSemColdCallee  uint8 = 1 << 2
+	DeclSemDefaultVis  uint8 = 1 << 3
+)
+
 // Defined-function classification bits precomputed once in Go and carried on
 // each WireFunc (synchronized with llgo2::FuncFlags in cshim_internal.h).
 const (
-	FuncFlagStartupSec    uint32 = 1 << 0
-	FuncFlagLinkOnceODR   uint32 = 1 << 1
-	FuncFlagCoroEntryWrap uint32 = 1 << 2
-	FuncFlagCoroWrapper   uint32 = 1 << 3
-	FuncFlagTailWrapper   uint32 = 1 << 4
-	FuncFlagDeferFwdWrap  uint32 = 1 << 5
-	FuncFlagIfaceWrapper  uint32 = 1 << 6
-	FuncFlagPromotedIface uint32 = 1 << 7
-	FuncFlagHasUnsafe     uint32 = 1 << 8
-	FuncFlagInlineHint    uint32 = 1 << 9
-	FuncFlagHugeInit      uint32 = 1 << 10
-	FuncFlagMedInit       uint32 = 1 << 11
-	FuncFlagGiantSetjmp   uint32 = 1 << 12
-	FuncFlagGiantSingleBB uint32 = 1 << 13
-	FuncFlagCoroHasDefer  uint32 = 1 << 14
+	FuncFlagStartupSec       uint32 = 1 << 0
+	FuncFlagLinkOnceODR      uint32 = 1 << 1
+	FuncFlagCoroEntryWrap    uint32 = 1 << 2
+	FuncFlagCoroWrapper      uint32 = 1 << 3
+	FuncFlagTailWrapper      uint32 = 1 << 4
+	FuncFlagDeferFwdWrap     uint32 = 1 << 5
+	FuncFlagIfaceWrapper     uint32 = 1 << 6
+	FuncFlagPromotedIface    uint32 = 1 << 7
+	FuncFlagHasUnsafe        uint32 = 1 << 8
+	FuncFlagInlineHint       uint32 = 1 << 9
+	FuncFlagHugeInit         uint32 = 1 << 10
+	FuncFlagMedInit          uint32 = 1 << 11
+	FuncFlagGiantSetjmp      uint32 = 1 << 12
+	FuncFlagGiantSingleBB    uint32 = 1 << 13
+	FuncFlagCoroHasDefer     uint32 = 1 << 14
+	FuncFlagSkipTBAA         uint32 = 1 << 15
+	FuncFlagTSanSkip         uint32 = 1 << 16
+	FuncFlagTSanAtomicAsm    uint32 = 1 << 17
+	FuncFlagTSanRelaxedLoads uint32 = 1 << 18
+	FuncFlagTSanAcquireLoads uint32 = 1 << 19
+	FuncFlagCallerIntrospect uint32 = 1 << 20
+	FuncFlagDefaultVis       uint32 = 1 << 21
 )
 
 func computeTargetCaps(spec *target.Spec) uint32 {
@@ -129,8 +145,46 @@ func computeFuncFlags(wfName string, decl *backend.FuncDecl, declSyms map[string
 		if decl.CoroHasDefer {
 			flags |= FuncFlagCoroHasDefer
 		}
+		if decl.HasCallerIntrospect {
+			flags |= FuncFlagCallerIntrospect
+		}
+	}
+	if backend.IsSkipTBAASym(fnName) {
+		flags |= FuncFlagSkipTBAA
+	}
+	if backend.IsTSanSkipSym(fnName) {
+		flags |= FuncFlagTSanSkip
+	}
+	if backend.IsTSanAtomicAsmSym(fnName) {
+		flags |= FuncFlagTSanAtomicAsm
+	}
+	if backend.IsTSanRelaxedLoadsSym(fnName) {
+		flags |= FuncFlagTSanRelaxedLoads
+	}
+	if backend.IsTSanAcquireLoadsSym(fnName) {
+		flags |= FuncFlagTSanAcquireLoads
+	}
+	if backend.IsDefaultVisSym(fnName) {
+		flags |= FuncFlagDefaultVis
 	}
 	return flags
+}
+
+func computeDeclSemFlags(sym string) uint8 {
+	var sf uint8
+	if backend.IsNonSafepointRuntimeSym(sym) {
+		sf |= DeclSemNoSafepoint
+	}
+	if backend.IsThrowOnlyRuntimeSym(sym) {
+		sf |= DeclSemThrowOnly
+	}
+	if backend.IsColdCalleeSym(sym) {
+		sf |= DeclSemColdCallee
+	}
+	if backend.IsDefaultVisSym(sym) {
+		sf |= DeclSemDefaultVis
+	}
+	return sf
 }
 
 // Encode serializes unit into a flat, little-endian binary buffer optimized
@@ -343,6 +397,7 @@ func Encode(unit *backend.Unit) []byte {
 			flags3 |= 1 << 6
 		}
 		w.WriteByte(flags3)
+		w.WriteByte(computeDeclSemFlags(d.Sym))
 		if d.CtorPriority != 0 {
 			writeU16(&w, d.CtorPriority)
 		}

@@ -160,12 +160,12 @@ int llgo2_compile_unit(llgo2_session* sess,
     std::memset(out, 0, sizeof(*out));
 
     WireReader r{mir_buf, mir_len, 0, true};
-    if (mir_len < 12 || std::memcmp(mir_buf, "LL2MIR\x00\x0e", 8) != 0) {
+    if (mir_len < 12 || std::memcmp(mir_buf, "LL2MIR\x00\x0f", 8) != 0) {
         llgo2::set_err(err_out, "llgo2_compile_unit: invalid Low-MIR wire magic");
         return -1;
     }
     r.pos = 8;
-    if (r.u32() != 14) {
+    if (r.u32() != 15) {
         llgo2::set_err(err_out, "llgo2_compile_unit: unsupported wire version");
         return -1;
     }
@@ -490,6 +490,7 @@ int llgo2_compile_unit(llgo2_session* sess,
         uint8_t flags = r.u8();
         uint8_t flags2 = r.u8();
         uint8_t flags3 = r.u8();
+        d.sem_flags = r.u8();
         d.variadic_c = (flags & 1) != 0;
         d.is_external = (flags & 2) != 0;
         d.has_closure_env = (flags & 8) != 0;
@@ -679,6 +680,18 @@ int llgo2_compile_unit(llgo2_session* sess,
         }
         if (d.no_normal_safepoint) {
             fn->addFnAttr("llgo2-no-normal-safepoint");
+        }
+        if (d.sem_flags & DeclSemNoSafepoint) {
+            fn->addFnAttr("llgo2.nosafepoint");
+        }
+        if (d.sem_flags & DeclSemThrowOnly) {
+            fn->addFnAttr("llgo2.throwonly");
+        }
+        if (d.sem_flags & DeclSemColdCallee) {
+            fn->addFnAttr("llgo2.cold_callee");
+        }
+        if (d.sem_flags & DeclSemDefaultVis) {
+            fn->addFnAttr("llgo2.default_vis");
         }
         if (!d.target_features.empty()) {
             fn->addFnAttr("target-features", d.target_features);
@@ -977,6 +990,21 @@ int llgo2_compile_unit(llgo2_session* sess,
         if (dflags & FuncFlagIfaceWrapper) {
             llfn->addFnAttr("llgo2-iface-wrapper");
         }
+        if (dflags & FuncFlagTSanSkip) {
+            llfn->addFnAttr("llgo2.tsan_skip");
+        }
+        if (dflags & FuncFlagTSanAtomicAsm) {
+            llfn->addFnAttr("llgo2.tsan_atomic_asm");
+        }
+        if (dflags & FuncFlagTSanRelaxedLoads) {
+            llfn->addFnAttr("llgo2.tsan_relaxed_loads");
+        }
+        if (dflags & FuncFlagTSanAcquireLoads) {
+            llfn->addFnAttr("llgo2.tsan_acquire_loads");
+        }
+        if (dflags & FuncFlagDefaultVis) {
+            llfn->addFnAttr("llgo2.default_vis");
+        }
 
         // Deduplicate cross-package synthesized wrappers ($iface, $cl, $bound) and
         // monomorphized generic instantiations ([...]) via linkonce_odr linkage,
@@ -1034,17 +1062,13 @@ int llgo2_compile_unit(llgo2_session* sess,
         // For non-init functions (such as bytecode interpreters like runSlotsLoop that
         // have many small switch blocks), ONLY guard against giant single basic blocks
         // (>4000 values in one block) which trigger quadratic SelectionDAG TokenFactor.
-        bool has_caller_introspect = false;
+        bool has_caller_introspect = (dflags & FuncFlagCallerIntrospect) != 0;
         bool has_unsafe_op = (dflags & FuncFlagHasUnsafe) != 0;
         bool has_blocking_foreign = false;
         for (const auto& v : wf.values) {
             if (v.op == OpForeignCall && (v.flags & FlagNonBlocking) == 0 && !ul.is_wasm && !ul.is_embedded) {
                 has_blocking_foreign = true;
-            }
-            if (v.op == OpCall &&
-                (v.aux_sym == "runtime.Caller" || v.aux_sym == "runtime.Callers" ||
-                 v.aux_sym == "runtime.Stack" || v.aux_sym == "runtime/debug.Stack")) {
-                has_caller_introspect = true;
+                break;
             }
         }
         bool is_defer_fwd_wrapper = ul.isNativeGoGC() && (dflags & FuncFlagDeferFwdWrap) != 0;
@@ -2416,13 +2440,7 @@ int llgo2_compile_unit(llgo2_session* sess,
         // i8/i1 (byte/bool) remain omnipotent (no metadata -> MayAlias everything) so
         // []byte/string/linear-memory punning is 100% preserved.
         if (opts && opts->opt_level >= 1 && !has_unsafe_op && !llfn->hasFnAttribute(llvm::Attribute::OptimizeNone)) {
-            llvm::StringRef fnName = llfn->getName();
-            bool skipTBAA =
-                fnName.starts_with("runtime.") || fnName.starts_with("reflect.") ||
-                fnName.starts_with("syscall.") || fnName.starts_with("unsafe.") ||
-                fnName.starts_with("internal/") || fnName.starts_with("golang.org/x/sys/") ||
-                fnName.starts_with("encoding/binary.") || fnName.starts_with("math.") ||
-                fnName.starts_with("crypto/") || fnName.starts_with("hash/");
+            bool skipTBAA = (dflags & FuncFlagSkipTBAA) != 0;
             if (!skipTBAA) {
                 for (auto& BB : *llfn) {
                     for (auto& I : BB) {

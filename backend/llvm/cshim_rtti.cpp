@@ -86,9 +86,10 @@ void emit_module_epilogue(llgo2_session* sess,
     if (!ul.isWasm() && (ul.isMachO() || ul.isELF())) {
         auto shouldKeepDefaultVis = [](const llvm::GlobalValue& gv, llvm::StringRef nm) -> bool {
             if (gv.hasWeakAnyLinkage() || gv.hasWeakLinkage() || gv.hasCommonLinkage()) return true;
-            if (nm == "main" || nm == "_start" || nm == "WinMain" || nm == "DllMain" ||
-                nm == "__llgo2_go_type_hash" || nm == "runtime.llgo2GoTypeHash" ||
-                nm == "os.executablePath" || nm == "internal/cpu.__llgo2_init") {
+            if (auto* fn = llvm::dyn_cast<llvm::Function>(&gv); fn && fn->hasFnAttribute("llgo2.default_vis")) {
+                return true;
+            }
+            if (nm == "main" || nm == "_start" || nm == "WinMain" || nm == "DllMain") {
                 return true;
             }
             return nm.starts_with("_cgo") || nm.starts_with("__cgo") || nm.starts_with("crosscall");
