@@ -195,11 +195,8 @@ static __attribute__((always_inline)) inline void* sjlj_caller_fp(void) {
 }
 
 static inline void sjlj_clear_defers(llgo2_panic_frame* f) {
-    if (f && f->defers) {
-        if (f->defers != f->inline_defers) free(f->defers);
-        f->defers = NULL;
-        f->defers_len = 0;
-        f->defers_cap = 0;
+    if (f) {
+        llgo2_dyn_defer_clear_impl(&f->defers, &f->defers_len, &f->defers_cap);
     }
 }
 
@@ -241,6 +238,7 @@ LLGO2_RT_DEF void __llgo2_sjlj_panic_gc_mark(void* top, void* wl_ptr, void (*mar
             if (f->val.data) mark_fn(wl_ptr, f->val.data);
         }
         if (f->defers != NULL) {
+            if (f->defers != f->inline_defers) mark_fn(wl_ptr, f->defers);
             for (int64_t i = 0; i < f->defers_len; i++) {
                 if (f->defers[i].fv) mark_fn(wl_ptr, f->defers[i].fv);
             }
@@ -406,91 +404,25 @@ void* __llgo2_panic_push_resume(void* raw_frame) {
 void __llgo2_defer_push(void* raw_frame, void* fv) {
     llgo2_panic_frame* f = (llgo2_panic_frame*)raw_frame;
     if (!f || !fv) return;
-    if (!f->defers) {
-        f->defers = f->inline_defers;
-        f->defers_cap = 4;
-    } else if (f->defers_len >= f->defers_cap) {
-        int64_t new_cap = f->defers_cap * 2;
-        llgo2_defer_entry* nd = NULL;
-        if (f->defers == f->inline_defers) {
-            nd = (llgo2_defer_entry*)malloc((size_t)new_cap * sizeof(llgo2_defer_entry));
-            if (nd) memcpy(nd, f->inline_defers, (size_t)f->defers_len * sizeof(llgo2_defer_entry));
-        } else {
-            nd = (llgo2_defer_entry*)realloc(f->defers, (size_t)new_cap * sizeof(llgo2_defer_entry));
-        }
-        if (!nd) {
-            fprintf(stderr, "fatal error: out of memory growing defer stack\n");
-            abort();
-        }
-        f->defers = nd;
-        f->defers_cap = new_cap;
-    }
-    llgo2_wb_ptr((void**)&f->defers[f->defers_len].fv, fv);
-    f->defers[f->defers_len].fv = fv;
-    f->defers_len++;
+    llgo2_dyn_defer_push_impl(&f->defers, &f->defers_len, &f->defers_cap, f->inline_defers, fv);
 }
-
-typedef struct {
-    llgo2_defer_entry* defers; // offset 0 -> GC-traced (ptrdata=8, bitmap=1)
-    int64_t            len;
-    int64_t            cap;
-} llgo2_sjlj_saved_defers;
 
 void* __llgo2_eh_dyn_defer_save(void* raw_frame) {
     llgo2_panic_frame* f = (llgo2_panic_frame*)raw_frame;
-    if (!f || f->defers_len <= 0 || !f->defers) return NULL;
-    int64_t len = f->defers_len;
-    int64_t byte_sz = len * (int64_t)sizeof(llgo2_defer_entry);
-    llgo2_defer_entry* arr = (llgo2_defer_entry*)__llgo2_alloc_gc(byte_sz, byte_sz, ~0ULL);
-    memcpy(arr, f->defers, (size_t)byte_sz);
-    if (f->defers != f->inline_defers) {
-        free(f->defers);
-    }
-    f->defers = NULL;
-    f->defers_len = 0;
-    f->defers_cap = 0;
-    LLGO2_GC_ROOT1(arr);
-    llgo2_sjlj_saved_defers* sv = (llgo2_sjlj_saved_defers*)__llgo2_alloc_gc(
-        (int64_t)sizeof(llgo2_sjlj_saved_defers), (int64_t)sizeof(void*), 1ULL);
-    sv->defers = arr;
-    sv->len = len;
-    sv->cap = len;
-    LLGO2_GC_UNROOT1();
-    return sv;
+    if (!f) return NULL;
+    return llgo2_dyn_defer_save_impl(&f->defers, &f->defers_len, &f->defers_cap, f->inline_defers);
 }
 
 void __llgo2_eh_dyn_defer_restore(void* raw_frame, void* saved) {
     llgo2_panic_frame* f = (llgo2_panic_frame*)raw_frame;
-    llgo2_sjlj_saved_defers* sv = (llgo2_sjlj_saved_defers*)saved;
-    if (!f || !sv || sv->len <= 0 || !sv->defers) return;
-    int64_t len = sv->len;
-    if (len <= 4) {
-        memcpy(f->inline_defers, sv->defers, (size_t)len * sizeof(llgo2_defer_entry));
-        f->defers = f->inline_defers;
-        f->defers_len = len;
-        f->defers_cap = 4;
-    } else {
-        llgo2_defer_entry* copy = (llgo2_defer_entry*)malloc((size_t)len * sizeof(llgo2_defer_entry));
-        if (!copy) {
-            fprintf(stderr, "fatal error: out of memory restoring coro defer stack\n");
-            abort();
-        }
-        memcpy(copy, sv->defers, (size_t)len * sizeof(llgo2_defer_entry));
-        f->defers = copy;
-        f->defers_len = len;
-        f->defers_cap = len;
-    }
+    if (!f) return;
+    llgo2_dyn_defer_restore_impl(&f->defers, &f->defers_len, &f->defers_cap, saved);
 }
 
 void* __llgo2_defer_pop(void* raw_frame) {
     llgo2_panic_frame* f = (llgo2_panic_frame*)raw_frame;
     if (!f) return NULL;
-    while (f->defers_len > 0) {
-        llgo2_defer_entry d = f->defers[--f->defers_len];
-        if (d.fv) return d.fv;
-    }
-    sjlj_clear_defers(f);
-    return NULL;
+    return llgo2_dyn_defer_pop_impl(&f->defers, &f->defers_len, &f->defers_cap, f->inline_defers);
 }
 
 __attribute__((noinline))

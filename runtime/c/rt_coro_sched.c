@@ -1137,6 +1137,7 @@ static LLGO2_SCHED_TRAMP void llgo2_run_coro_chain(llgo2_m_state* my_m, llgo2_p*
             }
         } else {
             llgo2_coro_frame_hdr* hdr = (llgo2_coro_frame_hdr*)g->frame;
+            (void)hdr;
 #if (!defined(LLGO2_USE_DWARF_EH) || !LLGO2_USE_DWARF_EH) && LLGO2_HAS_OS
 #ifndef LLGO2_RT_SINGLE_TU
             if (llgo2_sjlj_run_coro_step)
