@@ -171,10 +171,10 @@ func TestGuard3TailCallPassthroughElimination(t *testing.T) {
 	ext := &ExternalMaySuspend{
 		WholeProgram: true,
 		Funcs: map[string]bool{
-			"demo.recv":            true,
-			"demo.recv$iface":      true,
-			"demo.recvDiscard":     true,
-			"demo.recvInto":        true,
+			"demo.recv":             true,
+			"demo.recv$iface":       true,
+			"demo.recvDiscard":      true,
+			"demo.recvInto":         true,
 			"demo.escapeAllocaTail": true,
 		},
 		IfaceMethods: map[string]bool{},
@@ -185,10 +185,10 @@ func TestGuard3TailCallPassthroughElimination(t *testing.T) {
 		[]*mir.Func{recvFn, tailFn, voidTailFn, takePtrFn, escFn},
 		pkg,
 		map[string][]hir.TypeID{
-			"demo.recv":            {chanTid},
-			"demo.recv$iface":      {chanTid},
-			"demo.recvDiscard":     {chanTid},
-			"demo.recvInto":        {chanTid, ptrIntTid},
+			"demo.recv":             {chanTid},
+			"demo.recv$iface":       {chanTid},
+			"demo.recvDiscard":      {chanTid},
+			"demo.recvInto":         {chanTid, ptrIntTid},
 			"demo.escapeAllocaTail": {chanTid},
 		},
 		map[string]hir.TypeID{
