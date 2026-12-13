@@ -215,40 +215,6 @@ func readGoroutineProfileData(capN int, wantLabels bool) (int, []uintptr, []int6
 	return got, pcs, depths, labels
 }
 
-func readThreadCreateProfileData(capN int) (int, []uintptr, []int64) {
-	total := int(rtPprofReadThreadCreate(nil, nil, 0, rtProfFrames))
-	if total <= 0 {
-		return 0, nil, nil
-	}
-	if capN < total {
-		return total, nil, nil
-	}
-	pcs := make([]uintptr, capN*rtProfFrames)
-	depths := make([]int64, capN)
-	got := int(rtPprofReadThreadCreate(&pcs[0], &depths[0], int64(capN), rtProfFrames))
-	return got, pcs, depths
-}
-
-func readBlockOrMutexData(isMutex bool, capN int) (int, []int64, []int64, []uintptr, []int64) {
-	readFn := rtPprofReadBlock
-	if isMutex {
-		readFn = rtPprofReadMutex
-	}
-	total := int(readFn(nil, nil, nil, nil, 0, rtProfFrames))
-	if total <= 0 {
-		return 0, nil, nil, nil, nil
-	}
-	if capN < total {
-		return total, nil, nil, nil, nil
-	}
-	counts := make([]int64, capN)
-	cycles := make([]int64, capN)
-	pcs := make([]uintptr, capN*rtProfFrames)
-	depths := make([]int64, capN)
-	got := int(readFn(&counts[0], &cycles[0], &pcs[0], &depths[0], int64(capN), rtProfFrames))
-	return got, counts, cycles, pcs, depths
-}
-
 func GoroutineProfile(p []StackRecord) (n int, ok bool) {
 	cnt, pcs, depths, _ := readGoroutineProfileData(len(p), false)
 	if cnt == 0 {
@@ -313,13 +279,6 @@ func MutexProfile(p []BlockProfileRecord) (n int, ok bool) {
 	return cnt, true
 }
 
-func SetBlockProfileRate(rate int) {
-	rtPprofSetBlockRate(int64(rate))
-}
-
-func SetMutexProfileFraction(rate int) int {
-	return int(rtPprofSetMutexFraction(int32(rate)))
-}
 func SetCPUProfileRate(hz int) {
 	rtPprofSetCPURate(int64(hz))
 }

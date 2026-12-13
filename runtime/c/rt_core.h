@@ -923,6 +923,19 @@ typedef struct {
 } llgo2_defer_entry;
 
 typedef struct {
+    llgo2_defer_entry* defers;
+    int64_t            len;
+    int64_t            cap;
+    llgo2_defer_entry  inline_defers[4];
+} llgo2_dyn_defer_list;
+
+typedef struct {
+    llgo2_defer_entry* defers; // offset 0 -> GC-traced (ptrdata=8, bitmap=1)
+    int64_t            len;
+    int64_t            cap;
+} llgo2_saved_dyn_defers;
+
+typedef struct {
     void*              coro_frame;
     llgo2_defer_entry* defers;
     int64_t            len;
@@ -1563,6 +1576,11 @@ LLGO2_RT_EXT void coro_defers_grow_locked(void);
 LLGO2_RT_EXT llgo2_coro_defer_slot* llgo2_coro_defer_find_locked(void* coro_frame);
 LLGO2_RT_EXT llgo2_coro_defer_slot* llgo2_coro_defer_get_or_insert_locked(void* coro_frame);
 LLGO2_RT_EXT void llgo2_coro_defer_tombstone_locked(llgo2_coro_defer_slot* slot);
+LLGO2_RT_EXT void  llgo2_dyn_defer_push_impl(llgo2_defer_entry** p_defers, int64_t* p_len, int64_t* p_cap, llgo2_defer_entry* inline_buf, void* fv);
+LLGO2_RT_EXT void* llgo2_dyn_defer_pop_impl(llgo2_defer_entry** p_defers, int64_t* p_len, int64_t* p_cap, llgo2_defer_entry* inline_buf);
+LLGO2_RT_EXT void* llgo2_dyn_defer_save_impl(llgo2_defer_entry** p_defers, int64_t* p_len, int64_t* p_cap, llgo2_defer_entry* inline_buf);
+LLGO2_RT_EXT void  llgo2_dyn_defer_restore_impl(llgo2_defer_entry** p_defers, int64_t* p_len, int64_t* p_cap, void* saved);
+LLGO2_RT_EXT void  llgo2_dyn_defer_clear_impl(llgo2_defer_entry** p_defers, int64_t* p_len, int64_t* p_cap);
 LLGO2_RT_EXT void llgo2_capture_panic_snap_raw(bool check_fault_tramp, uintptr_t** out_pcs, uintptr_t** out_fps, int64_t* out_len);
 LLGO2_RT_EXT bool llgo2_clone_panic_snap(const uintptr_t* src_pcs, const uintptr_t* src_fps, int64_t len, uintptr_t** out_pcs, uintptr_t** out_fps, int64_t* out_len);
 LLGO2_RT_EXT bool llgo2_fp_is_direct_defer(void* caller_fp, void* self_pc, void* defer_fp, void* drain_fp);
@@ -1573,8 +1591,22 @@ LLGO2_RT_EXT void panic_throw_runtime_error(const char* msg);
 LLGO2_RT_EXT void llgo2_format_go_float(double v, char* out, size_t out_sz, bool force_sign);
 LLGO2_RT_EXT void coro_wake(llgo2_coro* c);
 LLGO2_RT_EXT int64_t llgo2_walk_fp_pairs(uintptr_t fp, uintptr_t stack_lo, uintptr_t stack_hi, uintptr_t* pcs, uintptr_t* fps, int64_t cap);
+LLGO2_RT_EXT int64_t llgo2_walk_fp_spliced(uintptr_t fp, uintptr_t stack_lo, uintptr_t stack_hi, uintptr_t* buf, int64_t cap);
+LLGO2_RT_EXT void llgo2_pcln_ensure_init(void);
+LLGO2_RT_EXT int  llgo2_pcln_classify_pc(uintptr_t raw_pc);
+LLGO2_RT_EXT const char* llgo2_ext_pcln_lookup_name(uintptr_t pc, uintptr_t* entry_out);
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+LLGO2_RT_EXT void llgo2_eh_throw_fault(void* vtable, void* data);
+#endif
 #if defined(_WIN32) && defined(__x86_64__)
 LLGO2_RT_EXT int64_t llgo2_win64_walk_frames(uintptr_t* pcs, uintptr_t* fps, int64_t cap);
+LLGO2_RT_EXT int64_t llgo2_win64_walk_spliced(uintptr_t* buf, int64_t cap, int64_t skip_top);
+#endif
+#if defined(_WIN32) && UINTPTR_MAX > 0xFFFFFFFFu
+LLGO2_RT_EXT const char* llgo2_pe_symtab_lookup(uintptr_t pc, uintptr_t* entry_out);
+#endif
+#if defined(__linux__) && UINTPTR_MAX > 0xFFFFFFFFu
+extern const char __ehdr_start[] __attribute__((weak, visibility("hidden")));
 #endif
 
 // --- Shared Inline Queue / Synctest / Select Helpers ---
