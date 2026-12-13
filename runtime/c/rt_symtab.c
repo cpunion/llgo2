@@ -133,7 +133,7 @@ static void pe_syms_init_once(void) {
     free(secs);
 }
 
-LLGO2_RT_DEF const char* llgo2_llgo2_pe_symtab_lookup(uintptr_t pc, uintptr_t* entry_out) {
+LLGO2_RT_DEF const char* llgo2_pe_symtab_lookup(uintptr_t pc, uintptr_t* entry_out) {
     llgo2_os_once(&g_pe_syms_once, pe_syms_init_once);
     if (!g_pe_syms || g_pe_syms_len == 0) return NULL;
     size_t lo = 0, hi = g_pe_syms_len;
