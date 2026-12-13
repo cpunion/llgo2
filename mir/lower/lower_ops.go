@@ -113,7 +113,7 @@ func funcNeedsOpsLowering(l *opsLowerer, fn *mir.Func) bool {
 			if v.Op.RequiresMem() && nCallArgs > 0 {
 				nCallArgs--
 			}
-			if isRuntimeUnpackCall(v.AuxSym, nCallArgs) {
+			if isRuntimeUnpackCall(v.AuxSym, nCallArgs) || l.isLoweredAtomicOrRuntimeCall(v.Op, v.AuxSym, nCallArgs) {
 				return true
 			}
 		case mir.OpCallClosure:
@@ -169,18 +169,20 @@ func (l *opsLowerer) computePreLowerHints(fn *mir.Func, decl *backend.FuncDecl) 
 	if decl.Synthetic {
 		return
 	}
-	// Check unsafe ops for Go TBAA gating.
+	// Check unsafe ops for Go TBAA gating and caller-introspection calls.
 	for i := range fn.Values {
 		v := &fn.Values[i]
-		if v.Op == mir.OpUnsafeAdd || v.Op == mir.OpUnsafeSlice ||
-			v.Op == mir.OpUnsafeData || v.Op == mir.OpUnsafeString ||
-			v.Op == mir.OpForeignCall {
-			decl.HasUnsafeOp = true
-			break
+		if v.Op == mir.OpCall && backend.IsCallerIntrospectSym(v.AuxSym) {
+			decl.HasCallerIntrospect = true
 		}
-		if td := l.typeDesc(v.Type); td != nil && (td.Kind == hir.TypeUnsafePtr || td.Kind == hir.TypeUintptr) {
-			decl.HasUnsafeOp = true
-			break
+		if !decl.HasUnsafeOp {
+			if v.Op == mir.OpUnsafeAdd || v.Op == mir.OpUnsafeSlice ||
+				v.Op == mir.OpUnsafeData || v.Op == mir.OpUnsafeString ||
+				v.Op == mir.OpForeignCall {
+				decl.HasUnsafeOp = true
+			} else if td := l.typeDesc(v.Type); td != nil && (td.Kind == hir.TypeUnsafePtr || td.Kind == hir.TypeUintptr) {
+				decl.HasUnsafeOp = true
+			}
 		}
 	}
 
@@ -491,6 +493,11 @@ func (rw *funcRewriter) rewrite() *mir.Func {
 
 			case mir.OpCall, mir.OpForeignCall:
 				if res, handled := rw.lowerRuntimeUnpackCall(v, origArgs); handled {
+					if res != mir.NoValue {
+						rw.valMap[vid] = res
+					}
+					rw.memMap[vid] = rw.curMem
+				} else if res, handled := rw.lowerAtomicOrRuntimeCall(v, origArgs); handled {
 					if res != mir.NoValue {
 						rw.valMap[vid] = res
 					}

@@ -903,6 +903,12 @@ func (fe *funcEmitter) emitIntrinsic(vid mir.ValueID, v *mir.Value, args []mir.V
 				n := fe.coerce(fe.valRef[args[1]], fe.valTy[args[1]], "i64", false, false)
 				fmt.Fprintf(fe.bodyBuf, "  call void @llvm.memset.p0.i64(ptr %s, i8 0, i64 %s, i1 false)\n", d, n)
 			}
+		case "llgo2.wb_ptr":
+			if nArgs >= 2 && fe.e.tp.isNativeGoGC {
+				addr := fe.coerce(fe.valRef[args[0]], fe.valTy[args[0]], "ptr", true, true)
+				nv := fe.coerce(fe.valRef[args[1]], fe.valTy[args[1]], "ptr", true, true)
+				fe.emitWBBeforeStore(addr, nv, "ptr", 0)
+			}
 		case "llgo2.wb_memmove":
 			if nArgs >= 3 {
 				fe.e.ensureIntrinsicDecl("llvm.memmove.p0.p0.i64", "declare void @llvm.memmove.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)")
@@ -971,7 +977,9 @@ func (fe *funcEmitter) emitIntrinsic(vid mir.ValueID, v *mir.Value, args []mir.V
 		case "llgo2.tls_ptr":
 			fe.emitRawCall(fe.e.getOrDeclareRuntime("__llgo2_tls_ptr"), nil, dst)
 		default:
-			if strings.HasPrefix(v.AuxSym, "llvm.") {
+			if strings.HasPrefix(v.AuxSym, "llgo2.atomic.") {
+				fe.emitCoreAtomicIntrinsic(vid, v.AuxSym, args[:nArgs], lty, dst)
+			} else if strings.HasPrefix(v.AuxSym, "llvm.") {
 				fe.emitPortableLLVMIntrinsic(vid, v.AuxSym, args[:nArgs], lty, dst)
 			}
 		}
@@ -1131,20 +1139,7 @@ func (fe *funcEmitter) emitDirectCall(vid mir.ValueID, v *mir.Value, args []mir.
 		return
 	}
 
-	// Fast-path inline compiler hooks matching cshim_emit_call.cpp.
-	if sym == "runtime.llgo2WBEnabled" {
-		if !fe.e.tp.isNativeGoGC {
-			fe.valRef[vid] = "false"
-			return
-		}
-		fe.e.ensureExternGlobal("__llgo2_wb_enabled", "i32")
-		fl := fe.nextTmp()
-		fmt.Fprintf(fe.bodyBuf, "  %s = load atomic i32, ptr @__llgo2_wb_enabled monotonic, align 4\n", fl)
-		fmt.Fprintf(fe.bodyBuf, "  %s = icmp ne i32 %s, 0\n", dst, fl)
-		return
-	}
-	if sym == "__llgo2_tsan_acquire" || sym == "__llgo2_tsan_release" ||
-		sym == "runtime.cgoCheckPointer" || sym == "runtime.cgoCheckResult" {
+	if sym == "__llgo2_tsan_acquire" || sym == "__llgo2_tsan_release" {
 		return
 	}
 	if v.Op == mir.OpForeignCall {
@@ -1711,4 +1706,145 @@ func mapLLVMCmpPred(op mir.Op, isFP, isUns bool) string {
 		return "sge"
 	}
 	return "eq"
+}
+
+// emitCoreAtomicIntrinsic emits LLVM IR for uniform Core-IR atomic intrinsics
+// ("llgo2.atomic.<op>.<width>.<ord>") produced by mir/lower/lower_atomic.go.
+func (fe *funcEmitter) emitCoreAtomicIntrinsic(vid mir.ValueID, sym string, args []mir.ValueID, lty, dst string) {
+	parts := strings.Split(sym[len("llgo2.atomic."):], ".")
+	if len(parts) != 3 || len(args) < 1 {
+		return
+	}
+	kind, width, ord := parts[0], parts[1], parts[2]
+	var valTy string
+	var align int64
+	switch width {
+	case "8":
+		valTy, align = "i8", 1
+	case "32":
+		valTy, align = "i32", 4
+	case "64":
+		valTy, align = "i64", 8
+	case "word":
+		valTy, align = fe.e.tp.wordTy, fe.e.tp.ptrSize
+	case "ptr":
+		valTy, align = "ptr", fe.e.tp.ptrSize
+	default:
+		return
+	}
+	var ordStr string
+	switch ord {
+	case "seqcst":
+		ordStr = "seq_cst"
+	case "acq":
+		ordStr = "acquire"
+	case "rel":
+		ordStr = "release"
+	case "mono":
+		ordStr = "monotonic"
+	default:
+		ordStr = "seq_cst"
+	}
+	singleThreaded := fe.e.tp.isWasm || fe.e.tp.isEmbedded || fe.e.tp.wordSize < 8
+	if singleThreaded && align > fe.e.tp.ptrSize {
+		align = fe.e.tp.ptrSize
+	}
+	addr := fe.coerce(fe.valRef[args[0]], fe.valTy[args[0]], "ptr", true, true)
+	dstUns := fe.isUnsigned(fe.fn.Values[vid].Type)
+
+	assignRes := func(raw string) {
+		if lty == "" || lty == "void" {
+			return
+		}
+		if lty == "{}" {
+			fe.valRef[vid] = "zeroinitializer"
+			return
+		}
+		if rawTy := valTy; rawTy == lty {
+			fe.valRef[vid] = raw
+		} else {
+			fe.valRef[vid] = fe.coerce(raw, rawTy, lty, dstUns, dstUns)
+		}
+	}
+
+	switch kind {
+	case "load":
+		t := fe.nextTmp()
+		if singleThreaded {
+			fmt.Fprintf(fe.bodyBuf, "  %s = load %s, ptr %s, align %d\n", t, valTy, addr, align)
+		} else {
+			fmt.Fprintf(fe.bodyBuf, "  %s = load atomic %s, ptr %s %s, align %d\n", t, valTy, addr, ordStr, align)
+		}
+		assignRes(t)
+	case "store":
+		if len(args) < 2 {
+			return
+		}
+		v := fe.coerce(fe.valRef[args[1]], fe.valTy[args[1]], valTy, false, false)
+		if singleThreaded {
+			fmt.Fprintf(fe.bodyBuf, "  store %s %s, ptr %s, align %d\n", valTy, v, addr, align)
+		} else {
+			fmt.Fprintf(fe.bodyBuf, "  store atomic %s %s, ptr %s %s, align %d\n", valTy, v, addr, ordStr, align)
+		}
+	case "add":
+		if len(args) < 2 {
+			return
+		}
+		d := fe.coerce(fe.valRef[args[1]], fe.valTy[args[1]], valTy, false, false)
+		oldT, nv := fe.nextTmp(), fe.nextTmp()
+		if singleThreaded {
+			fmt.Fprintf(fe.bodyBuf, "  %s = load %s, ptr %s, align %d\n", oldT, valTy, addr, align)
+			fmt.Fprintf(fe.bodyBuf, "  %s = add %s %s, %s\n", nv, valTy, oldT, d)
+			fmt.Fprintf(fe.bodyBuf, "  store %s %s, ptr %s, align %d\n", valTy, nv, addr, align)
+		} else {
+			fmt.Fprintf(fe.bodyBuf, "  %s = atomicrmw add ptr %s, %s %s %s, align %d\n", oldT, addr, valTy, d, ordStr, align)
+			fmt.Fprintf(fe.bodyBuf, "  %s = add %s %s, %s\n", nv, valTy, oldT, d)
+		}
+		assignRes(nv)
+	case "xchg", "and", "or":
+		if len(args) < 2 {
+			return
+		}
+		v := fe.coerce(fe.valRef[args[1]], fe.valTy[args[1]], valTy, false, false)
+		oldT := fe.nextTmp()
+		if singleThreaded {
+			fmt.Fprintf(fe.bodyBuf, "  %s = load %s, ptr %s, align %d\n", oldT, valTy, addr, align)
+			nv := v
+			if kind == "and" || kind == "or" {
+				nv = fe.nextTmp()
+				fmt.Fprintf(fe.bodyBuf, "  %s = %s %s %s, %s\n", nv, kind, valTy, oldT, v)
+			}
+			fmt.Fprintf(fe.bodyBuf, "  store %s %s, ptr %s, align %d\n", valTy, nv, addr, align)
+		} else {
+			fmt.Fprintf(fe.bodyBuf, "  %s = atomicrmw %s ptr %s, %s %s %s, align %d\n", oldT, kind, addr, valTy, v, ordStr, align)
+		}
+		assignRes(oldT)
+	case "cas":
+		if len(args) < 3 {
+			return
+		}
+		oldV := fe.coerce(fe.valRef[args[1]], fe.valTy[args[1]], valTy, false, false)
+		newV := fe.coerce(fe.valRef[args[2]], fe.valTy[args[2]], valTy, false, false)
+		if singleThreaded {
+			curT, eqT, selT := fe.nextTmp(), fe.nextTmp(), fe.nextTmp()
+			fmt.Fprintf(fe.bodyBuf, "  %s = load %s, ptr %s, align %d\n", curT, valTy, addr, align)
+			fmt.Fprintf(fe.bodyBuf, "  %s = icmp eq %s %s, %s\n", eqT, valTy, curT, oldV)
+			fmt.Fprintf(fe.bodyBuf, "  %s = select i1 %s, %s %s, %s %s\n", selT, eqT, valTy, newV, valTy, curT)
+			fmt.Fprintf(fe.bodyBuf, "  store %s %s, ptr %s, align %d\n", valTy, selT, addr, align)
+			if lty == "{}" {
+				fe.valRef[vid] = "zeroinitializer"
+			} else if lty != "" && lty != "void" {
+				fe.valRef[vid] = fe.coerce(eqT, "i1", lty, true, true)
+			}
+		} else {
+			cxT, eqT := fe.nextTmp(), fe.nextTmp()
+			fmt.Fprintf(fe.bodyBuf, "  %s = cmpxchg ptr %s, %s %s, %s %s %s %s, align %d\n", cxT, addr, valTy, oldV, valTy, newV, ordStr, ordStr, align)
+			fmt.Fprintf(fe.bodyBuf, "  %s = extractvalue { %s, i1 } %s, 1\n", eqT, valTy, cxT)
+			if lty == "{}" {
+				fe.valRef[vid] = "zeroinitializer"
+			} else if lty != "" && lty != "void" {
+				fe.valRef[vid] = fe.coerce(eqT, "i1", lty, true, true)
+			}
+		}
+	}
 }

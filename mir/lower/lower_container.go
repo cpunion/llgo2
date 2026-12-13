@@ -984,25 +984,49 @@ func (rw *funcRewriter) emitMapKeyCall(mapTid hir.TypeID, mapRT, mp, kv mir.Valu
 		(l.ti.wordSize == 4 && (kKind == hir.TypeInt || kKind == hir.TypeUint || kKind == hir.TypeUintptr))
 
 	if directElem && kKind == hir.TypeString && ePhys.align <= 2*l.ti.ptrSize {
-		return rw.emitCall(baseSym+"_faststr", retTid, mapRT, mp, kv)
+		sym := baseSym + "_faststr"
+		l.ensureMapKeyDecl(sym, l.tidString, retTid)
+		return rw.emitCall(sym, retTid, mapRT, mp, kv)
 	}
 	if directElem && ePhys.align <= 8 && l.ti.wordSize == 8 && kPhys.size == 8 && (is64IntKey || isPtrKey) {
 		if splitPtrFast && isPtrKey {
-			return rw.emitCall(baseSym+"_fast64ptr", retTid, mapRT, mp, rw.emitCoerce(kv, l.tidUnsafePtr))
+			sym := baseSym + "_fast64ptr"
+			l.ensureMapKeyDecl(sym, l.tidUnsafePtr, retTid)
+			return rw.emitCall(sym, retTid, mapRT, mp, rw.emitCoerce(kv, l.tidUnsafePtr))
 		}
-		return rw.emitCall(baseSym+"_fast64", retTid, mapRT, mp, rw.emitCoerce(kv, l.tidI64))
+		sym := baseSym + "_fast64"
+		l.ensureMapKeyDecl(sym, l.tidI64, retTid)
+		return rw.emitCall(sym, retTid, mapRT, mp, rw.emitCoerce(kv, l.tidI64))
 	}
 	if directElem && kPhys.size == 4 && (is32IntKey || (l.ti.wordSize == 4 && isPtrKey)) {
 		if splitPtrFast && isPtrKey {
-			return rw.emitCall(baseSym+"_fast32ptr", retTid, mapRT, mp, rw.emitCoerce(kv, l.tidUnsafePtr))
+			sym := baseSym + "_fast32ptr"
+			l.ensureMapKeyDecl(sym, l.tidUnsafePtr, retTid)
+			return rw.emitCall(sym, retTid, mapRT, mp, rw.emitCoerce(kv, l.tidUnsafePtr))
 		}
-		return rw.emitCall(baseSym+"_fast32", retTid, mapRT, mp, rw.emitCoerce(kv, l.tidI32))
+		sym := baseSym + "_fast32"
+		l.ensureMapKeyDecl(sym, l.tidI32, retTid)
+		return rw.emitCall(sym, retTid, mapRT, mp, rw.emitCoerce(kv, l.tidI32))
 	}
 	ktmp := rw.emitEntryAlloca(kvTid, 0, ".mapk", true)
 	rw.emitStore(ktmp, kv)
+	l.ensureMapKeyDecl(baseSym, l.tidUnsafePtr, retTid)
 	res := rw.emitCall(baseSym, retTid, mapRT, mp, ktmp)
 	rw.clearScratch(ktmp, kvTid)
 	return res
+}
+
+func (l *opsLowerer) ensureMapKeyDecl(sym string, keyTid, retTid hir.TypeID) {
+	var results []hir.TypeID
+	switch retTid {
+	case 0, l.tidVoid:
+		results = nil
+	case l.tidTuplePtrB:
+		results = []hir.TypeID{l.tidUnsafePtr, l.tidBool}
+	default:
+		results = []hir.TypeID{l.tidUnsafePtr}
+	}
+	l.ensureExternDecl(sym, []hir.TypeID{l.tidUnsafePtr, l.tidUnsafePtr, keyTid}, results)
 }
 
 func (rw *funcRewriter) lowerMapMake(v *mir.Value, origArgs []mir.ValueID) mir.ValueID {
@@ -1049,6 +1073,7 @@ func (rw *funcRewriter) lowerMapMake(v *mir.Value, origArgs []mir.ValueID) mir.V
 				}
 				rtRef, _ := l.rtypeRef(v.Type)
 				mapRT := rw.emitGlobalSymRef(rtRef)
+				l.ensureExternDecl("runtime.makemap_stack", []hir.TypeID{l.tidUnsafePtr, l.tidI64, l.tidUnsafePtr, l.tidUnsafePtr}, []hir.TypeID{l.tidUnsafePtr})
 				return rw.emitCall("runtime.makemap_stack", v.Type, mapRT, hintV, mapAI, grpAI)
 			}
 		}
@@ -1057,8 +1082,10 @@ func (rw *funcRewriter) lowerMapMake(v *mir.Value, origArgs []mir.ValueID) mir.V
 		hintV := rw.emitToI64(rw.dataArg(origArgs[0]))
 		rtRef, _ := l.rtypeRef(v.Type)
 		mapRT := rw.emitGlobalSymRef(rtRef)
+		l.ensureExternDecl("runtime.makemap64", []hir.TypeID{l.tidUnsafePtr, l.tidI64, l.tidUnsafePtr}, []hir.TypeID{l.tidUnsafePtr})
 		return rw.emitCall("runtime.makemap64", v.Type, mapRT, hintV, rw.emitConstNil(l.tidUnsafePtr))
 	}
+	l.ensureExternDecl("runtime.makemap_small", nil, []hir.TypeID{l.tidUnsafePtr})
 	return rw.emitCall("runtime.makemap_small", v.Type)
 }
 
@@ -1190,8 +1217,10 @@ func (rw *funcRewriter) lowerMapIterInit(v *mir.Value, origArgs []mir.ValueID) m
 	if !l.ti.isWasm && !l.ti.isEmbedded && !rw.isRes && (v.Flags&mir.FlagEscapes) == 0 {
 		iterBufTid := l.internArray(l.tidI64, 24)
 		iterBuf := rw.emitEntryAlloca(iterBufTid, 8, ".mapiter", true)
+		l.ensureExternDecl("runtime.llgo2MapIterInitInPlace", []hir.TypeID{l.tidUnsafePtr, l.tidUnsafePtr, l.tidUnsafePtr}, []hir.TypeID{l.tidUnsafePtr})
 		return rw.emitCall("runtime.llgo2MapIterInitInPlace", v.Type, mapRT, mp, iterBuf)
 	}
+	l.ensureExternDecl("runtime.llgo2MapIterInit", []hir.TypeID{l.tidUnsafePtr, l.tidUnsafePtr}, []hir.TypeID{l.tidUnsafePtr})
 	return rw.emitCall("runtime.llgo2MapIterInit", v.Type, mapRT, mp)
 }
 
@@ -1201,6 +1230,7 @@ func (rw *funcRewriter) lowerMapIterNext(v *mir.Value, origArgs []mir.ValueID) m
 	kTid := td.Fields[0].Type
 	vTid := td.Fields[1].Type
 	it := rw.dataArg(origArgs[0])
+	l.ensureExternDecl("runtime.llgo2MapIterNext", []hir.TypeID{l.tidUnsafePtr}, []hir.TypeID{l.tidUnsafePtr, l.tidUnsafePtr})
 	pair := rw.emitCall("runtime.llgo2MapIterNext", l.tuplePtrPTid(), it)
 	kPtr := rw.emit(mir.OpExtractTuple, l.tidUnsafePtr, 0, "", 0, pair)
 	vPtr := rw.emit(mir.OpExtractTuple, l.tidUnsafePtr, 1, "", 0, pair)
@@ -1464,6 +1494,7 @@ func (rw *funcRewriter) lowerClear(v *mir.Value, origArgs []mir.ValueID) mir.Val
 	if v.AuxSym == "map" {
 		rtRef, _ := l.rtypeRef(rw.orig.Values[aid0].Type)
 		mapRT := rw.emitGlobalSymRef(rtRef)
+		l.ensureExternDecl("runtime.mapclear", []hir.TypeID{l.tidUnsafePtr, l.tidUnsafePtr}, nil)
 		rw.emitCall("runtime.mapclear", l.tidVoid, mapRT, x)
 		return mir.NoValue
 	}

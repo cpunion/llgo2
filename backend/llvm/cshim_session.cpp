@@ -125,15 +125,8 @@ void run_cold_branch_hinting(llvm::Module& mod) {
             if (++count > 16) break;
             if (auto* CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
                 if (auto* Callee = CB->getCalledFunction()) {
-                    if (Callee->hasFnAttribute(llvm::Attribute::Cold)) {
-                        return true;
-                    }
-                    llvm::StringRef cname = Callee->getName();
-                    if (cname == "fmt.Errorf" || cname == "errors.New" ||
-                        cname == "__llgo2_coro_alloc_frame" ||
-                        cname == "__llgo2_coro_init_hdr" ||
-                        cname == "__llgo2_coro_set_susp_wb" ||
-                        cname == "__llgo2_coro_save_frame") {
+                    if (Callee->hasFnAttribute(llvm::Attribute::Cold) ||
+                        Callee->hasFnAttribute("llgo2.cold_callee")) {
                         return true;
                     }
                 }
@@ -2048,12 +2041,11 @@ int optimize_and_emit(llgo2_session* sess,
                 // Mutex.lockSlow's benign `old := m.state` read before CAS), promote aligned
                 // 32/64-bit plain loads to relaxed atomic loads so TSan keeps 100% of
                 // cmpxchg/atomicrmw happens-before edges without flagging benign spin reads.
-                bool isAtomicAsm = nm.starts_with("internal/runtime/atomic.");
-                bool isExcluded = nm.starts_with("runtime.") ||
-                                  nm.starts_with("internal/runtime/sys.");
-                bool isInternalSync = nm.starts_with("internal/sync.");
-                bool isSyncPoolPin = nm.starts_with("sync.(*Pool).pin") ||
-                                     nm.starts_with("sync.(*Pool).getSlow");
+                bool isAtomicAsm = F.hasFnAttribute("llgo2.tsan_atomic_asm") ||
+                                   nm.starts_with("internal/runtime/atomic.");
+                bool isExcluded = F.hasFnAttribute("llgo2.tsan_skip");
+                bool isInternalSync = F.hasFnAttribute("llgo2.tsan_relaxed_loads");
+                bool isSyncPoolPin = F.hasFnAttribute("llgo2.tsan_acquire_loads");
                 if ((F.hasFnAttribute("llgo2-go-fn") || isAtomicAsm) && !isExcluded) {
                     if (isInternalSync || isSyncPoolPin) {
                         const llvm::DataLayout& DL = mod.getDataLayout();

@@ -102,3 +102,35 @@ func TestComputeFuncFlagsAndWireHeader(t *testing.T) {
 		t.Fatalf("wire version=%d, want %d", ver, Version)
 	}
 }
+
+func TestComputeDeclSemFlagsAndNewFuncFlags(t *testing.T) {
+	if f := computeDeclSemFlags("__llgo2_proc_pin"); f&(DeclSemNoSafepoint|DeclSemColdCallee) != (DeclSemNoSafepoint | DeclSemColdCallee) {
+		t.Fatalf("__llgo2_proc_pin sem flags=%#x, want NoSafepoint|ColdCallee", f)
+	}
+	if f := computeDeclSemFlags("runtime.mapaccess1_fast64"); f&DeclSemThrowOnly == 0 {
+		t.Fatalf("runtime.mapaccess1_fast64 sem flags=%#x, want ThrowOnly", f)
+	}
+	if f := computeDeclSemFlags("fmt.Errorf"); f&DeclSemColdCallee == 0 {
+		t.Fatalf("fmt.Errorf sem flags=%#x, want ColdCallee", f)
+	}
+	if f := computeDeclSemFlags("os.executablePath"); f&DeclSemDefaultVis == 0 {
+		t.Fatalf("os.executablePath sem flags=%#x, want DefaultVis", f)
+	}
+
+	declSyms := map[string]bool{}
+	if fl := computeFuncFlags("runtime.mallocgc", &backend.FuncDecl{Sym: "runtime.mallocgc"}, declSyms); fl&(FuncFlagSkipTBAA|FuncFlagTSanSkip) != (FuncFlagSkipTBAA | FuncFlagTSanSkip) {
+		t.Fatalf("runtime.mallocgc flags=%#x, want SkipTBAA|TSanSkip", fl)
+	}
+	if fl := computeFuncFlags("internal/sync.Mutex.Lock", nil, declSyms); fl&(FuncFlagSkipTBAA|FuncFlagTSanRelaxedLoads) != (FuncFlagSkipTBAA | FuncFlagTSanRelaxedLoads) {
+		t.Fatalf("internal/sync.Mutex.Lock flags=%#x, want SkipTBAA|TSanRelaxedLoads", fl)
+	}
+	if fl := computeFuncFlags("sync.(*Pool).pin", nil, declSyms); fl&FuncFlagTSanAcquireLoads == 0 {
+		t.Fatalf("sync.(*Pool).pin flags=%#x, want TSanAcquireLoads", fl)
+	}
+	if fl := computeFuncFlags("pkg.helper", &backend.FuncDecl{Sym: "pkg.helper", HasCallerIntrospect: true}, declSyms); fl&FuncFlagCallerIntrospect == 0 {
+		t.Fatalf("pkg.helper flags=%#x, want CallerIntrospect", fl)
+	}
+	if fl := computeFuncFlags("main", &backend.FuncDecl{Sym: "main"}, declSyms); fl&FuncFlagDefaultVis == 0 {
+		t.Fatalf("main flags=%#x, want DefaultVis", fl)
+	}
+}

@@ -57,8 +57,9 @@ type FuncDecl struct {
 	FramePointerAll     bool   // Preserve frame pointer unconditionally (runtime.main / runtime.goexit)
 	StartupSection      bool   // Place in .text.startup / __TEXT,__text_startup
 	CtorPriority        uint16 // Non-zero => emit into global ctors table with this priority (65534 pkg, 65535 lib)
-	HasUnsafeOp         bool   // Pre-lowering fact: function uses unsafe pointer/slice ops (gates Go TBAA)
-	InlineHint          bool   // Pre-lowering opt hint: emit InlineHint attribute
+	HasUnsafeOp         bool         // Pre-lowering fact: function uses unsafe pointer/slice ops (gates Go TBAA)
+	HasCallerIntrospect bool         // Pre-lowering fact: function calls runtime.Caller*/Stack (must not inline)
+	InlineHint          bool         // Pre-lowering opt hint: emit InlineHint attribute
 	HugeInit            bool   // Pre-lowering opt hint: huge package init (>2500 pre-lower values)
 	MedInit             bool   // Pre-lowering opt hint: medium package init (>64 pre-lower values)
 	GiantSetjmp         bool         // Pre-lowering opt hint: large SJLJ function (>500 pre-lower values)

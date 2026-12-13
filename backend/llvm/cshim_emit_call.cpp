@@ -8,275 +8,135 @@
 
 namespace {
 
-// Lower Go's standard sync/atomic and internal/runtime/atomic calls directly to
-// native LLVM atomic IR instructions (LDADDAL / CASAL / SWPAL / LDAR / STLR on
-// ARM64 LSE; LOCK XADD / LOCK CMPXCHG / MOV on x86-64), eliminating out-of-line
-// Plan 9 asm call overhead on hot Mutex / RWMutex / atomic paths.
-static bool tryEmitGoAtomicIntrinsic(
+// Lower uniform backend-agnostic Core-IR atomic intrinsics
+// ("llgo2.atomic.<op>.<width>.<ord>") produced by mir/lower/lower_atomic.go
+// directly to native LLVM atomic IR instructions (or non-atomic load/store on
+// single-threaded targets).
+static bool emitCoreAtomicIntrinsic(
     llgo2::FuncEmitCtx& fctx,
     uint32_t vid,
     const llgo2::WireValue& wv,
     llvm::Type* lty,
     uint16_t nArgs) {
     auto& ul = fctx.ul;
-    if (nArgs == 0) return false;
-    const bool singleThreaded = (ul.is_wasm || ul.is_embedded || ul.word_size < 8);
-    llvm::StringRef sym = wv.aux_sym;
-    const bool isSync = sym.starts_with("sync/atomic.");
-    const bool isRT = !isSync && (sym.starts_with("internal/runtime/atomic.") ||
-                                  sym.starts_with("runtime/internal/atomic."));
-    if (!isSync && !isRT) return false;
-    llvm::StringRef fn = isSync ? sym.substr(12) : sym.substr(24);
+    if (nArgs < 1 || !wv.aux_sym.starts_with("llgo2.atomic.")) return false;
+    llvm::StringRef rest = wv.aux_sym.substr(13);
+    auto dot1 = rest.find('.');
+    if (dot1 == llvm::StringRef::npos) return false;
+    llvm::StringRef kind = rest.slice(0, dot1);
+    llvm::StringRef tail = rest.substr(dot1 + 1);
+    auto dot2 = tail.find('.');
+    if (dot2 == llvm::StringRef::npos) return false;
+    llvm::StringRef width = tail.slice(0, dot2);
+    llvm::StringRef ordStr = tail.substr(dot2 + 1);
 
     auto* sess = fctx.sess;
     auto& builder = fctx.builder;
     auto& llvals = fctx.llvals;
     auto* ptrTy = fctx.ptrTy;
-    auto* i8Ty = llvm::Type::getInt8Ty(sess->ctx);
-    auto* i32Ty = llvm::Type::getInt32Ty(sess->ctx);
-    auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
-    auto* wordTy = ul.wordIntTy();
-
     llvm::Value* addr = llvals[fctx.arg_of(wv, 0)];
     if (!addr || !addr->getType()->isPointerTy()) return false;
 
-    auto effAlign = [&](uint64_t align) -> uint64_t {
-        return singleThreaded ? std::min<uint64_t>(align, ul.ptr_size) : align;
-    };
-    auto emitLoad = [&](llvm::Type* valTy, uint64_t align, llvm::AtomicOrdering ord) -> bool {
-        if (nArgs != 1) return false;
+    llvm::Type* valTy = nullptr;
+    uint64_t align = 4;
+    if (width == "8")         { valTy = llvm::Type::getInt8Ty(sess->ctx);  align = 1; }
+    else if (width == "32")   { valTy = llvm::Type::getInt32Ty(sess->ctx); align = 4; }
+    else if (width == "64")   { valTy = llvm::Type::getInt64Ty(sess->ctx); align = 8; }
+    else if (width == "word") { valTy = ul.wordIntTy();                    align = ul.ptr_size; }
+    else if (width == "ptr")  { valTy = ptrTy;                             align = ul.ptr_size; }
+    else return false;
+
+    llvm::AtomicOrdering ord = llvm::AtomicOrdering::SequentiallyConsistent;
+    if (ordStr == "acq")       ord = llvm::AtomicOrdering::Acquire;
+    else if (ordStr == "rel")  ord = llvm::AtomicOrdering::Release;
+    else if (ordStr == "mono") ord = llvm::AtomicOrdering::Monotonic;
+
+    const bool singleThreaded = (ul.is_wasm || ul.is_embedded || ul.word_size < 8);
+    const uint64_t effAlign = singleThreaded ? std::min<uint64_t>(align, ul.ptr_size) : align;
+
+    if (kind == "load") {
         auto* ld = builder.CreateLoad(valTy, addr);
-        ld->setAlignment(llvm::Align(effAlign(align)));
+        ld->setAlignment(llvm::Align(effAlign));
         if (!singleThreaded) ld->setAtomic(ord);
         if (lty && !lty->isVoidTy()) {
             llvals[vid] = ul.coerceValue(builder, ld, lty, ul.isUnsignedType(wv.type));
         }
         return true;
-    };
-    auto emitStore = [&](llvm::Type* valTy, uint64_t align, llvm::AtomicOrdering ord, bool wb = false) -> bool {
-        if (nArgs != 2) return false;
+    }
+    if (kind == "store" && nArgs >= 2) {
         llvm::Value* v = llvals[fctx.arg_of(wv, 1)];
         if (!v) return false;
         v = ul.coerceValue(builder, v, valTy, false);
-        if (wb && valTy == ptrTy) {
-            emit_wb_ptr_before(fctx, addr, v);
-        }
         auto* st = builder.CreateStore(v, addr);
-        st->setAlignment(llvm::Align(effAlign(align)));
+        st->setAlignment(llvm::Align(effAlign));
         if (!singleThreaded) st->setAtomic(ord);
         return true;
-    };
-    auto emitAdd = [&](llvm::Type* valTy, uint64_t align) -> bool {
-        if (nArgs != 2) return false;
+    }
+    if (kind == "add" && nArgs >= 2) {
         llvm::Value* d = llvals[fctx.arg_of(wv, 1)];
         if (!d) return false;
         d = ul.coerceValue(builder, d, valTy, false);
         llvm::Value* nv = nullptr;
         if (singleThreaded) {
             auto* old = builder.CreateLoad(valTy, addr);
-            old->setAlignment(llvm::Align(effAlign(align)));
+            old->setAlignment(llvm::Align(effAlign));
             nv = builder.CreateAdd(old, d);
             auto* st = builder.CreateStore(nv, addr);
-            st->setAlignment(llvm::Align(effAlign(align)));
+            st->setAlignment(llvm::Align(effAlign));
         } else {
             auto* old = builder.CreateAtomicRMW(
-                llvm::AtomicRMWInst::Add, addr, d, llvm::MaybeAlign(align),
-                llvm::AtomicOrdering::SequentiallyConsistent);
+                llvm::AtomicRMWInst::Add, addr, d, llvm::MaybeAlign(align), ord);
             nv = builder.CreateAdd(old, d);
         }
         if (lty && !lty->isVoidTy()) {
             llvals[vid] = ul.coerceValue(builder, nv, lty, ul.isUnsignedType(wv.type));
         }
         return true;
-    };
-    auto emitRMW = [&](llvm::AtomicRMWInst::BinOp op, llvm::Type* valTy, uint64_t align, bool wb = false) -> bool {
-        if (nArgs != 2) return false;
+    }
+    if ((kind == "xchg" || kind == "and" || kind == "or") && nArgs >= 2) {
         llvm::Value* v = llvals[fctx.arg_of(wv, 1)];
         if (!v) return false;
         v = ul.coerceValue(builder, v, valTy, false);
-        if (wb && valTy == ptrTy) {
-            emit_wb_ptr_before(fctx, addr, v);
-        }
+        llvm::AtomicRMWInst::BinOp bop = llvm::AtomicRMWInst::Xchg;
+        if (kind == "and") bop = llvm::AtomicRMWInst::And;
+        else if (kind == "or") bop = llvm::AtomicRMWInst::Or;
         llvm::Value* old = nullptr;
         if (singleThreaded) {
             auto* cur = builder.CreateLoad(valTy, addr);
-            cur->setAlignment(llvm::Align(effAlign(align)));
+            cur->setAlignment(llvm::Align(effAlign));
             old = cur;
             llvm::Value* nv = v;
-            if (op == llvm::AtomicRMWInst::And) nv = builder.CreateAnd(cur, v);
-            else if (op == llvm::AtomicRMWInst::Or) nv = builder.CreateOr(cur, v);
+            if (bop == llvm::AtomicRMWInst::And) nv = builder.CreateAnd(cur, v);
+            else if (bop == llvm::AtomicRMWInst::Or) nv = builder.CreateOr(cur, v);
             auto* st = builder.CreateStore(nv, addr);
-            st->setAlignment(llvm::Align(effAlign(align)));
+            st->setAlignment(llvm::Align(effAlign));
         } else {
-            old = builder.CreateAtomicRMW(
-                op, addr, v, llvm::MaybeAlign(align),
-                llvm::AtomicOrdering::SequentiallyConsistent);
+            old = builder.CreateAtomicRMW(bop, addr, v, llvm::MaybeAlign(align), ord);
         }
         if (lty && !lty->isVoidTy()) {
             llvals[vid] = ul.coerceValue(builder, old, lty, ul.isUnsignedType(wv.type));
         }
         return true;
-    };
-    auto emitCAS = [&](llvm::Type* valTy, uint64_t align, bool wb = false) -> bool {
-        if (nArgs != 3) return false;
+    }
+    if (kind == "cas" && nArgs >= 3) {
         llvm::Value* oldV = llvals[fctx.arg_of(wv, 1)];
         llvm::Value* newV = llvals[fctx.arg_of(wv, 2)];
         if (!oldV || !newV) return false;
         oldV = ul.coerceValue(builder, oldV, valTy, false);
         newV = ul.coerceValue(builder, newV, valTy, false);
-        if (wb && valTy == ptrTy) {
-            emit_wb_ptr_before(fctx, addr, newV);
-        }
         if (singleThreaded) {
             auto* cur = builder.CreateLoad(valTy, addr);
-            cur->setAlignment(llvm::Align(effAlign(align)));
+            cur->setAlignment(llvm::Align(effAlign));
             llvm::Value* eq = builder.CreateICmpEQ(cur, oldV);
-            llvm::Value* nextV = builder.CreateSelect(eq, newV, cur);
-            auto* st = builder.CreateStore(nextV, addr);
-            st->setAlignment(llvm::Align(effAlign(align)));
+            auto* st = builder.CreateStore(builder.CreateSelect(eq, newV, cur), addr);
+            st->setAlignment(llvm::Align(effAlign));
             llvals[vid] = eq;
             return true;
         }
         auto* cx = builder.CreateAtomicCmpXchg(
-            addr, oldV, newV, llvm::MaybeAlign(align),
-            llvm::AtomicOrdering::SequentiallyConsistent,
-            llvm::AtomicOrdering::SequentiallyConsistent);
+            addr, oldV, newV, llvm::MaybeAlign(align), ord, ord);
         llvals[vid] = builder.CreateExtractValue(cx, {1});
         return true;
-    };
-
-    enum AtomicKind : uint8_t { AK_Load, AK_Store, AK_Add, AK_Xchg, AK_And, AK_Or, AK_CAS };
-    enum AtomicWidth : uint8_t { AW_8, AW_32, AW_64, AW_Word, AW_Ptr };
-    struct AtomicSpec {
-        const char* name;
-        AtomicKind kind;
-        AtomicWidth width;
-        llvm::AtomicOrdering ord;
-        bool wb;
-    };
-    static constexpr AtomicSpec kSyncAtomics[] = {
-        {"LoadInt32", AK_Load, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"LoadUint32", AK_Load, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"LoadInt64", AK_Load, AW_64, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"LoadUint64", AK_Load, AW_64, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"LoadUintptr", AK_Load, AW_Word, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"LoadPointer", AK_Load, AW_Ptr, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"StoreInt32", AK_Store, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"StoreUint32", AK_Store, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"StoreInt64", AK_Store, AW_64, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"StoreUint64", AK_Store, AW_64, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"StoreUintptr", AK_Store, AW_Word, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"StorePointer", AK_Store, AW_Ptr, llvm::AtomicOrdering::SequentiallyConsistent, true},
-        {"AddInt32", AK_Add, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"AddUint32", AK_Add, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"AddInt64", AK_Add, AW_64, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"AddUint64", AK_Add, AW_64, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"AddUintptr", AK_Add, AW_Word, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"SwapInt32", AK_Xchg, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"SwapUint32", AK_Xchg, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"SwapInt64", AK_Xchg, AW_64, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"SwapUint64", AK_Xchg, AW_64, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"SwapUintptr", AK_Xchg, AW_Word, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"SwapPointer", AK_Xchg, AW_Ptr, llvm::AtomicOrdering::SequentiallyConsistent, true},
-        {"CompareAndSwapInt32", AK_CAS, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"CompareAndSwapUint32", AK_CAS, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"CompareAndSwapInt64", AK_CAS, AW_64, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"CompareAndSwapUint64", AK_CAS, AW_64, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"CompareAndSwapUintptr", AK_CAS, AW_Word, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"CompareAndSwapPointer", AK_CAS, AW_Ptr, llvm::AtomicOrdering::SequentiallyConsistent, true},
-        {"AndInt32", AK_And, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"AndUint32", AK_And, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"AndInt64", AK_And, AW_64, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"AndUint64", AK_And, AW_64, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"AndUintptr", AK_And, AW_Word, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"OrInt32", AK_Or, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"OrUint32", AK_Or, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"OrInt64", AK_Or, AW_64, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"OrUint64", AK_Or, AW_64, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"OrUintptr", AK_Or, AW_Word, llvm::AtomicOrdering::SequentiallyConsistent, false},
-    };
-    static constexpr AtomicSpec kRTAtomics[] = {
-        {"Load", AK_Load, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Loadint32", AK_Load, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"LoadAcq", AK_Load, AW_32, llvm::AtomicOrdering::Acquire, false},
-        {"Load64", AK_Load, AW_64, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Loadint64", AK_Load, AW_64, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"LoadAcq64", AK_Load, AW_64, llvm::AtomicOrdering::Acquire, false},
-        {"Loaduintptr", AK_Load, AW_Word, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Loaduint", AK_Load, AW_Word, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"LoadAcquintptr", AK_Load, AW_Word, llvm::AtomicOrdering::Acquire, false},
-        {"Loadp", AK_Load, AW_Ptr, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Load8", AK_Load, AW_8, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Store", AK_Store, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Storeint32", AK_Store, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"StoreRel", AK_Store, AW_32, llvm::AtomicOrdering::Release, false},
-        {"Store64", AK_Store, AW_64, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Storeint64", AK_Store, AW_64, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"StoreRel64", AK_Store, AW_64, llvm::AtomicOrdering::Release, false},
-        {"Storeuintptr", AK_Store, AW_Word, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"StoreReluintptr", AK_Store, AW_Word, llvm::AtomicOrdering::Release, false},
-        {"StorepNoWB", AK_Store, AW_Ptr, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Store8", AK_Store, AW_8, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Xadd", AK_Add, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Xaddint32", AK_Add, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Xadd64", AK_Add, AW_64, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Xaddint64", AK_Add, AW_64, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Xadduintptr", AK_Add, AW_Word, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Xchg", AK_Xchg, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Xchgint32", AK_Xchg, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Xchg64", AK_Xchg, AW_64, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Xchgint64", AK_Xchg, AW_64, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Xchguintptr", AK_Xchg, AW_Word, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Xchg8", AK_Xchg, AW_8, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Cas", AK_CAS, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Casint32", AK_CAS, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"CasRel", AK_CAS, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Cas64", AK_CAS, AW_64, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Casint64", AK_CAS, AW_64, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Casuintptr", AK_CAS, AW_Word, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Casp1", AK_CAS, AW_Ptr, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"And", AK_And, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"And32", AK_And, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"And64", AK_And, AW_64, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Anduintptr", AK_And, AW_Word, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"And8", AK_And, AW_8, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Or", AK_Or, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Or32", AK_Or, AW_32, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Or64", AK_Or, AW_64, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Oruintptr", AK_Or, AW_Word, llvm::AtomicOrdering::SequentiallyConsistent, false},
-        {"Or8", AK_Or, AW_8, llvm::AtomicOrdering::SequentiallyConsistent, false},
-    };
-    static const auto kSyncMap = []() {
-        llvm::StringMap<const AtomicSpec*> m;
-        for (const auto& s : kSyncAtomics) m.try_emplace(s.name, &s);
-        return m;
-    }();
-    static const auto kRTMap = []() {
-        llvm::StringMap<const AtomicSpec*> m;
-        for (const auto& s : kRTAtomics) m.try_emplace(s.name, &s);
-        return m;
-    }();
-    const auto& tbl = isSync ? kSyncMap : kRTMap;
-    auto it = tbl.find(fn);
-    if (it == tbl.end()) return false;
-    const AtomicSpec& sp = *it->second;
-    llvm::Type* valTy = nullptr;
-    uint64_t align = 4;
-    switch (sp.width) {
-        case AW_8:    valTy = i8Ty;   align = 1; break;
-        case AW_32:   valTy = i32Ty;  align = 4; break;
-        case AW_64:   valTy = i64Ty;  align = 8; break;
-        case AW_Word: valTy = wordTy; align = ul.ptr_size; break;
-        case AW_Ptr:  valTy = ptrTy;  align = ul.ptr_size; break;
-    }
-    switch (sp.kind) {
-        case AK_Load:  return emitLoad(valTy, align, sp.ord);
-        case AK_Store: return emitStore(valTy, align, sp.ord, sp.wb);
-        case AK_Add:   return emitAdd(valTy, align);
-        case AK_Xchg:  return emitRMW(llvm::AtomicRMWInst::Xchg, valTy, align, sp.wb);
-        case AK_And:   return emitRMW(llvm::AtomicRMWInst::And, valTy, align);
-        case AK_Or:    return emitRMW(llvm::AtomicRMWInst::Or, valTy, align);
-        case AK_CAS:   return emitCAS(valTy, align, sp.wb);
     }
     return false;
 }
@@ -609,6 +469,19 @@ bool emit_intrinsic_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llv
             }
             return true;
         }
+        if (wv.aux_sym == "llgo2.wb_ptr" && n_intr_args >= 2) {
+            llvm::Value* slot = llvals[fctx.arg_of(wv, 0)];
+            llvm::Value* newV = ul.coerceValue(builder, llvals[fctx.arg_of(wv, 1)], ptrTy, false);
+            if (slot && newV) {
+                emit_wb_ptr_before(fctx, slot, newV);
+            }
+            return true;
+        }
+        if (wv.aux_sym.starts_with("llgo2.atomic.")) {
+            if (emitCoreAtomicIntrinsic(fctx, vid, wv, lty, n_intr_args)) {
+                return true;
+            }
+        }
         if (wv.aux_sym == "llgo2.wb_memmove" && n_intr_args >= 3) {
             auto* i64Ty = llvm::Type::getInt64Ty(sess->ctx);
             llvm::Value* dst = llvals[fctx.arg_of(wv, 0)];
@@ -822,25 +695,6 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
     auto& llvals = fctx.llvals;
     uint32_t bi = fctx.bi;
 
-    // Fast inline load of @__llgo2_wb_enabled for runtime typedmemmove/typedmemclr on llvm.memmove/memset.
-    if (wv.aux_sym == "runtime.llgo2WBEnabled") {
-        auto* i1Ty = llvm::Type::getInt1Ty(sess->ctx);
-        if (ul.is_wasm || ul.is_embedded) {
-            llvals[vid] = llvm::ConstantInt::get(i1Ty, 0);
-            return true;
-        }
-        auto* i32Ty = llvm::Type::getInt32Ty(sess->ctx);
-        auto* ld = builder.CreateLoad(i32Ty, ul.getOrDeclareWBEnabled());
-        ld->setAlignment(llvm::Align(4));
-        ld->setAtomic(llvm::AtomicOrdering::Monotonic);
-        llvals[vid] = builder.CreateICmpNE(ld, llvm::ConstantInt::get(i32Ty, 0));
-        return true;
-    }
-    // Elide empty no-op cgo pointer check hooks (driver/overlays/runtime/cgo.go).
-    if (wv.aux_sym == "runtime.cgoCheckPointer" || wv.aux_sym == "runtime.cgoCheckResult") {
-        return true;
-    }
-
     // Lower cross-package `//go:linkname ... llvm.*` calls via dynamic LLVM 22 intrinsic resolver.
     uint16_t n_call_args_pre = wv.arg_len > 0 ? wv.arg_len - 1 : 0;
     if (wv.aux_sym.starts_with("llvm.")) {
@@ -860,156 +714,8 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
         if (res) llvals[vid] = res;
         return true;
     }
-    if (tryEmitGoAtomicIntrinsic(fctx, vid, wv, lty, n_call_args_pre)) {
-        return true;
-    }
-    // Inline sync.runtime_procPin / runtime_procUnpin fast paths directly from
-    // tls->cur_m (ABI offsets verified by _Static_assert in runtime/c/rt_core.h)
-    // so sync.Pool.Get/Put execute zero-call, zero-TLS-lookup P pinning.
-    if (!ul.is_wasm && !ul.is_embedded && ul.ptr_size == 8 && n_call_args_pre == 0 &&
-        (wv.aux_sym == "sync.runtime_procPin" || wv.aux_sym == "sync/atomic.runtime_procPin")) {
-        auto* i8Ty = llvm::Type::getInt8Ty(sess->ctx);
-        auto* i32Ty = llvm::Type::getInt32Ty(sess->ctx);
-        auto* wordTy = ul.wordIntTy();
-        auto* llfn = fctx.llfn;
-        llvm::MDBuilder mdb(sess->ctx);
-        auto* likelyW = mdb.createBranchWeights(2000, 1);
-        llvm::Value* tlsP = fctx.getTlsPtr();
-        llvm::Value* mPtr = builder.CreateLoad(
-            ptrTy, builder.CreateConstInBoundsGEP1_64(i8Ty, tlsP, 24), "pin.m");
-        auto* checkDepthBB = llvm::BasicBlock::Create(sess->ctx, "pin.chk", llfn);
-        auto* fastZeroBB = llvm::BasicBlock::Create(sess->ctx, "pin.z", llfn);
-        auto* fastPinBB = llvm::BasicBlock::Create(sess->ctx, "pin.fast", llfn);
-        auto* repinOrSlowBB = llvm::BasicBlock::Create(sess->ctx, "pin.nz", llfn);
-        auto* repinBB = llvm::BasicBlock::Create(sess->ctx, "pin.re", llfn);
-        auto* slowBB = llvm::BasicBlock::Create(sess->ctx, "pin.slow", llfn);
-        auto* doneBB = llvm::BasicBlock::Create(sess->ctx, "pin.done", llfn);
-
-        auto* brM = builder.CreateCondBr(
-            builder.CreateICmpNE(mPtr, llvm::ConstantPointerNull::get(ptrTy)),
-            checkDepthBB, slowBB);
-        brM->setMetadata(llvm::LLVMContext::MD_prof, likelyW);
-
-        builder.SetInsertPoint(checkDepthBB);
-        llvm::Value* depthP = builder.CreateConstInBoundsGEP1_64(i8Ty, mPtr, 32);
-        llvm::Value* d = builder.CreateLoad(i32Ty, depthP, "pin.d");
-        auto* brZ = builder.CreateCondBr(
-            builder.CreateICmpEQ(d, llvm::ConstantInt::get(i32Ty, 0)),
-            fastZeroBB, repinOrSlowBB);
-        brZ->setMetadata(llvm::LLVMContext::MD_prof, likelyW);
-
-        builder.SetInsertPoint(fastZeroBB);
-        auto* curPLd = builder.CreateLoad(
-            ptrTy, builder.CreateConstInBoundsGEP1_64(i8Ty, mPtr, 24), "pin.p");
-        curPLd->setAlignment(llvm::Align(8));
-        curPLd->setAtomic(llvm::AtomicOrdering::Monotonic);
-        auto* brP = builder.CreateCondBr(
-            builder.CreateICmpNE(curPLd, llvm::ConstantPointerNull::get(ptrTy)),
-            fastPinBB, slowBB);
-        brP->setMetadata(llvm::LLVMContext::MD_prof, likelyW);
-
-        builder.SetInsertPoint(fastPinBB);
-        llvm::Value* pid32 = builder.CreateLoad(i32Ty, curPLd, "pin.pid");
-        builder.CreateStore(llvm::ConstantInt::get(i32Ty, 1), depthP);
-        builder.CreateStore(pid32, builder.CreateConstInBoundsGEP1_64(i8Ty, mPtr, 36));
-        builder.CreateStore(llvm::ConstantInt::get(i8Ty, 0), builder.CreateConstInBoundsGEP1_64(i8Ty, mPtr, 40));
-        llvm::Value* pidFast = builder.CreateSExt(pid32, wordTy);
-        builder.CreateBr(doneBB);
-
-        builder.SetInsertPoint(repinOrSlowBB);
-        auto* brPos = builder.CreateCondBr(
-            builder.CreateICmpSGT(d, llvm::ConstantInt::get(i32Ty, 0)),
-            repinBB, slowBB);
-        brPos->setMetadata(llvm::LLVMContext::MD_prof, likelyW);
-
-        builder.SetInsertPoint(repinBB);
-        llvm::Value* pidRepin32 = builder.CreateLoad(
-            i32Ty, builder.CreateConstInBoundsGEP1_64(i8Ty, mPtr, 36));
-        builder.CreateStore(builder.CreateAdd(d, llvm::ConstantInt::get(i32Ty, 1)), depthP);
-        llvm::Value* pidRepin = builder.CreateSExt(pidRepin32, wordTy);
-        builder.CreateBr(doneBB);
-
-        builder.SetInsertPoint(slowBB);
-        auto* slowCI = builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_proc_pin"), {});
-        llvm::Value* slowVal = ul.coerceValue(builder, slowCI, wordTy, true);
-        builder.CreateBr(doneBB);
-
-        builder.SetInsertPoint(doneBB);
-        fctx.exitBBs[fctx.bi] = doneBB;
-        auto* phi = builder.CreatePHI(wordTy, 3, "pin.res");
-        phi->addIncoming(pidFast, fastPinBB);
-        phi->addIncoming(pidRepin, repinBB);
-        phi->addIncoming(slowVal, slowBB);
-        if (lty && !lty->isVoidTy()) {
-            llvals[vid] = ul.coerceValue(builder, phi, lty, !ul.isUnsignedType(wv.type));
-        }
-        return true;
-    }
-    if (!ul.is_wasm && !ul.is_embedded && ul.ptr_size == 8 && n_call_args_pre == 0 &&
-        (wv.aux_sym == "sync.runtime_procUnpin" || wv.aux_sym == "sync/atomic.runtime_procUnpin")) {
-        auto* i8Ty = llvm::Type::getInt8Ty(sess->ctx);
-        auto* i32Ty = llvm::Type::getInt32Ty(sess->ctx);
-        auto* llfn = fctx.llfn;
-        llvm::MDBuilder mdb(sess->ctx);
-        auto* likelyW = mdb.createBranchWeights(2000, 1);
-        llvm::Value* tlsP = fctx.getTlsPtr();
-        llvm::Value* mPtr = builder.CreateLoad(
-            ptrTy, builder.CreateConstInBoundsGEP1_64(i8Ty, tlsP, 24), "unpin.m");
-        auto* chkBB = llvm::BasicBlock::Create(sess->ctx, "unpin.chk", llfn);
-        auto* fastBB = llvm::BasicBlock::Create(sess->ctx, "unpin.fast", llfn);
-        auto* slowBB = llvm::BasicBlock::Create(sess->ctx, "unpin.slow", llfn);
-        auto* doneBB = llvm::BasicBlock::Create(sess->ctx, "unpin.done", llfn);
-
-        auto* brM = builder.CreateCondBr(
-            builder.CreateICmpNE(mPtr, llvm::ConstantPointerNull::get(ptrTy)),
-            chkBB, doneBB);
-        brM->setMetadata(llvm::LLVMContext::MD_prof, likelyW);
-
-        builder.SetInsertPoint(chkBB);
-        llvm::Value* depthP = builder.CreateConstInBoundsGEP1_64(i8Ty, mPtr, 32);
-        llvm::Value* d = builder.CreateLoad(i32Ty, depthP, "unpin.d");
-        llvm::Value* lck = builder.CreateLoad(
-            i8Ty, builder.CreateConstInBoundsGEP1_64(i8Ty, mPtr, 40), "unpin.l");
-        llvm::Value* fastOK = builder.CreateAnd(
-            builder.CreateICmpSGT(d, llvm::ConstantInt::get(i32Ty, 0)),
-            builder.CreateICmpEQ(lck, llvm::ConstantInt::get(i8Ty, 0)));
-        auto* brFast = builder.CreateCondBr(fastOK, fastBB, slowBB);
-        brFast->setMetadata(llvm::LLVMContext::MD_prof, likelyW);
-
-        builder.SetInsertPoint(fastBB);
-        builder.CreateStore(builder.CreateSub(d, llvm::ConstantInt::get(i32Ty, 1)), depthP);
-        builder.CreateBr(doneBB);
-
-        builder.SetInsertPoint(slowBB);
-        builder.CreateCall(ul.getOrDeclareRuntime("__llgo2_proc_unpin"), {});
-        builder.CreateBr(doneBB);
-
-        builder.SetInsertPoint(doneBB);
-        fctx.exitBBs[fctx.bi] = doneBB;
-        return true;
-    }
-    // Lower runtime memory/atomic helpers directly to native LLVM IR instructions.
-    if (wv.aux_sym == "__llgo2_memclr" && n_call_args_pre == 2) {
-        llvm::Value* dst = llvals[fctx.arg_of(wv, 0)];
-        llvm::Value* val = llvm::ConstantInt::get(llvm::Type::getInt8Ty(sess->ctx), 0);
-        llvm::Value* sz = ul.coerceValue(builder, llvals[fctx.arg_of(wv, 1)], llvm::Type::getInt64Ty(sess->ctx), false);
-        if (dst && sz) {
-            builder.CreateMemSet(dst, val, sz, llvm::MaybeAlign(1), false);
-        }
-        return true;
-    }
-    if (wv.aux_sym == "__llgo2_memmove" && n_call_args_pre >= 3) {
-        llvm::Value* dst = llvals[fctx.arg_of(wv, 0)];
-        llvm::Value* src = llvals[fctx.arg_of(wv, 1)];
-        llvm::Value* sz = ul.coerceValue(builder, llvals[fctx.arg_of(wv, 2)], llvm::Type::getInt64Ty(sess->ctx), false);
-        if (dst && src && sz) {
-            builder.CreateMemMove(dst, llvm::MaybeAlign(1), src, llvm::MaybeAlign(1), sz);
-        }
-        return true;
-    }
     const bool wantTSan = (fctx.opts && fctx.opts->sanitizer && std::strcmp(fctx.opts->sanitizer, "thread") == 0);
-    const bool isRuntimeTSan = wantTSan && fctx.llfn &&
-        (fctx.llfn->getName().starts_with("runtime.") || fctx.llfn->getName().starts_with("internal/runtime/sys."));
+    const bool isRuntimeTSan = wantTSan && fctx.llfn && fctx.llfn->hasFnAttribute("llgo2.tsan_skip");
     if ((wv.aux_sym == "__llgo2_tsan_acquire" || wv.aux_sym == "__llgo2_tsan_release") && n_call_args_pre == 1) {
         if (wantTSan) {
             const char* tsanSym = (wv.aux_sym == "__llgo2_tsan_acquire") ? "__tsan_acquire" : "__tsan_release";

@@ -26,71 +26,20 @@ namespace {
 
 bool isKnownNonSafepointCallee(const llvm::Function* Callee) {
     if (!Callee) return false;
-    if (Callee->isIntrinsic()) return true;
-    if (Callee->doesNotAccessMemory() || Callee->onlyReadsMemory()) return true;
-
-    llvm::StringRef N = Callee->getName();
-    if (N.starts_with("internal/runtime/atomic.") || N.starts_with("__llgo2_println_")) {
+    if (Callee->isIntrinsic() || Callee->doesNotAccessMemory() || Callee->onlyReadsMemory()) {
         return true;
     }
-    static const llvm::StringSet<> kNonSafepointSyms = {
-        "__llgo2_gc_wb_ptr", "__llgo2_gc_wb_ptr_tls", "__llgo2_gc_wb_range",
-        "__llgo2_gc_push", "__llgo2_gc_push1", "__llgo2_gc_push2", "__llgo2_gc_push3",
-        "__llgo2_gc_push4", "__llgo2_gc_push_r1", "__llgo2_gc_push_kr",
-        "__llgo2_gc_push_nz", "__llgo2_gc_push_nz_r1", "__llgo2_gc_pop",
-        "__llgo2_gc_top", "__llgo2_gc_set_top",
-        "__llgo2_memclr", "__llgo2_memmove", "__llgo2_memequal", "__llgo2_slice_clear",
-        "__llgo2_copy", "__llgo2_str_eq", "__llgo2_str_cmp", "__llgo2_utf8_next",
-        "__llgo2_rtype_eq", "__llgo2_chan_len", "__llgo2_chan_cap",
-        "__llgo2_time_ns", "__llgo2_nanotime", "__llgo2_realtime_now",
-        "__llgo2_cur_pid", "__llgo2_proc_pin", "__llgo2_proc_unpin",
-        "__llgo2_procyield", "__llgo2_can_spin", "__llgo2_timer_seq", "__llgo2_timer_wake",
-        "__llgo2_weak_load", "__llgo2_tls_rand_state", "__llgo2_cstr_len",
-        "__llgo2_complex128_div", "__llgo2_eh_enter_lpad", "__llgo2_eh_end_catch",
-        "__llgo2_eh_defer_pop", "__llgo2_eh_coro_defer_pop",
-        "__llgo2_panic_finish", "__llgo2_panic_throw", "__llgo2_goexit",
-        "__llgo2_recover", "__llgo2_recover_deferred", "__llgo2_recover_inline",
-        "__llgo2_sjlj_set_inline_defer", "__llgo2_coro_unwind_sync_below",
-        "__llgo2_tls_ptr", "__llgo2_coro_get_susp", "__llgo2_coro_set_susp",
-        "__llgo2_coro_init_hdr", "__llgo2_coro_scrub", "__llgo2_eh_dyn_defer_restore",
-        "__llgo2_coro_nosuspend_enter", "__llgo2_coro_nosuspend_exit",
-        "__llgo2_dstack_push_slow", "__llgo2_dstack_pop_slow", "__llgo2_dstack_unwind_to",
-        "__llgo2_sleep_park_begin", "__llgo2_sleep_park_commit", "__llgo2_sleep_wake_coro",
-        "__llgo2_netpoll_wake_deadline",
-        "__llgo2_atomic_add64", "__llgo2_atomic_load64", "__llgo2_atomic_cas_ptr",
-        "__llgo2_atomic_store_ptr", "__llgo2_atomic_swap_ptr",
-        "__llgo2_mutex_trylock", "__llgo2_mutex_unlock", "__llgo2_wg_add", "__llgo2_wg_is_zero",
-        "__tsan_acquire", "__tsan_release",
-        "__llgo2_enter_c",
-        "internal/bytealg.IndexByte", "internal/bytealg.IndexByteString",
-        "internal/bytealg.Compare", "internal/bytealg.Equal",
-        "internal/bytealg.Count", "internal/bytealg.CountString",
-        "internal/bytealg.Index", "internal/bytealg.IndexString",
-        "internal/bytealg.IndexRabinKarp", "internal/bytealg.LastIndexByte",
-        "internal/bytealg.LastIndexByteString", "internal/bytealg.Cutover",
-        "runtime.memequal", "runtime.memequal0", "runtime.memequal8", "runtime.memequal16",
-        "runtime.memequal32", "runtime.memequal64", "runtime.memequal128",
-        "runtime.strequal", "runtime.memhash", "runtime.memhash32", "runtime.memhash64",
-        "runtime.memhashFallback", "runtime.memhash32Fallback", "runtime.memhash64Fallback",
-        "runtime.aeshash", "runtime.aeshash32", "runtime.aeshash64", "runtime.aeshashstr",
-        "runtime.strhash", "runtime.fastrand", "runtime.fastrandn", "runtime.fastrand64",
-        "runtime.rand", "runtime.rand32", "runtime.rand64",
-        "runtime.nanotime", "runtime.walltime", "runtime.KeepAlive",
-        "internal/runtime/maps.memHashAES", "internal/runtime/maps.memHash32AES",
-        "internal/runtime/maps.memHash64AES", "internal/runtime/maps.memHashFallback",
-        "internal/runtime/maps.memHash32Fallback", "internal/runtime/maps.memHash64Fallback",
-        "internal/runtime/maps.rand", "internal/runtime/maps.typedmemmove",
-        "internal/runtime/maps.typedmemclr",
-        "memcpy", "memmove", "memset", "memcmp", "memchr", "strlen", "strnlen",
-        "strcmp", "strncmp", "bcmp", "bzero", "abs", "labs", "llabs",
-        "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
-        "exp", "exp2", "log", "log2", "log10", "pow", "sqrt", "cbrt", "hypot",
-        "floor", "ceil", "trunc", "round", "rint", "fma", "fmod", "remainder",
-        "sinf", "cosf", "sqrtf", "floorf", "ceilf", "truncf", "roundf",
-        "clock_gettime", "clock_gettime_nsec_np", "mach_absolute_time",
-        "__error", "__errno_location",
-    };
-    return kNonSafepointSyms.count(N) != 0;
+    if (Callee->hasFnAttribute("llgo2.nosafepoint")) {
+        return true;
+    }
+    // Fallback for C/TSan calls synthesized by LLVM passes after wire decoding.
+    llvm::StringRef N = Callee->getName();
+    return N == "memcpy" || N == "memmove" || N == "memset" || N == "memcmp" ||
+           N == "bzero" || N == "bcmp" || N == "__tsan_acquire" || N == "__tsan_release" ||
+           N == "__llgo2_gc_push" || N == "__llgo2_gc_push1" || N == "__llgo2_gc_push2" ||
+           N == "__llgo2_gc_push3" || N == "__llgo2_gc_push4" || N == "__llgo2_gc_push_r1" ||
+           N == "__llgo2_gc_push_kr" || N == "__llgo2_gc_push_nz" || N == "__llgo2_gc_push_nz_r1" ||
+           N == "__llgo2_gc_pop" || N == "__llgo2_gc_top" || N == "__llgo2_gc_set_top";
 }
 
 template <typename ReplFn>
@@ -198,28 +147,7 @@ bool typeContainsPointer(llvm::Type* Ty) {
 }
 
 bool isThrowOnlyRuntimeCallee(const llvm::Function* Callee) {
-    if (!Callee) return false;
-    llvm::StringRef N = Callee->getName();
-    return N == "__llgo2_panic_nil" ||
-           N == "__llgo2_panic_bounds" ||
-           N == "__llgo2_panic_bounds_u" ||
-           N == "__llgo2_panic_slice_bounds" ||
-           N == "__llgo2_panic_div0" ||
-           N == "__llgo2_panic_wrap" ||
-           N == "__llgo2_panic_shift" ||
-           N == "__llgo2_panic_type_assert" ||
-           N == "__llgo2_unsafe_string_check" ||
-           N == "__llgo2_unsafe_slice_check" ||
-           N == "internal/runtime/maps.fatal" ||
-           N == "runtime.mapaccess1_fast32" ||
-           N == "runtime.mapaccess2_fast32" ||
-           N == "runtime.mapaccess1_fast64" ||
-           N == "runtime.mapaccess2_fast64" ||
-           N == "runtime.mapaccess1_faststr" ||
-           N == "runtime.mapaccess2_faststr" ||
-           N == "runtime.mapdelete_fast32" ||
-           N == "runtime.mapdelete_fast64" ||
-           N == "runtime.mapdelete_faststr";
+    return Callee && Callee->hasFnAttribute("llgo2.throwonly");
 }
 
 struct ModuleSafepointSummary {

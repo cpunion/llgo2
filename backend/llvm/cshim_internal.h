@@ -360,6 +360,7 @@ struct WireDecl {
     bool no_unwind = false;
     bool opt_for_size = false;
     bool frame_pointer_all = false;
+    uint8_t sem_flags = 0;
     uint16_t ctor_priority = 0;
     uint32_t csret_type = 0;
     std::vector<std::pair<uint32_t, uint32_t>> cbyval_types;
@@ -415,23 +416,38 @@ enum TargetCaps : uint32_t {
     CapNativeGoGC     = 1u << 13,
 };
 
+// Synchronized with DeclSem* in backend/wire/wire.go.
+enum DeclSemFlags : uint8_t {
+    DeclSemNoSafepoint = 1u << 0,
+    DeclSemThrowOnly   = 1u << 1,
+    DeclSemColdCallee  = 1u << 2,
+    DeclSemDefaultVis  = 1u << 3,
+};
+
 // Synchronized with FuncFlags in backend/wire/wire.go.
 enum FuncFlags : uint32_t {
-    FuncFlagStartupSec    = 1u << 0,
-    FuncFlagLinkOnceODR   = 1u << 1,
-    FuncFlagCoroEntryWrap = 1u << 2,
-    FuncFlagCoroWrapper   = 1u << 3,
-    FuncFlagTailWrapper   = 1u << 4,
-    FuncFlagDeferFwdWrap  = 1u << 5,
-    FuncFlagIfaceWrapper  = 1u << 6,
-    FuncFlagPromotedIface = 1u << 7,
-    FuncFlagHasUnsafe     = 1u << 8,
-    FuncFlagInlineHint    = 1u << 9,
-    FuncFlagHugeInit      = 1u << 10,
-    FuncFlagMedInit       = 1u << 11,
-    FuncFlagGiantSetjmp   = 1u << 12,
-    FuncFlagGiantSingleBB = 1u << 13,
-    FuncFlagCoroHasDefer  = 1u << 14,
+    FuncFlagStartupSec       = 1u << 0,
+    FuncFlagLinkOnceODR      = 1u << 1,
+    FuncFlagCoroEntryWrap    = 1u << 2,
+    FuncFlagCoroWrapper      = 1u << 3,
+    FuncFlagTailWrapper      = 1u << 4,
+    FuncFlagDeferFwdWrap     = 1u << 5,
+    FuncFlagIfaceWrapper     = 1u << 6,
+    FuncFlagPromotedIface    = 1u << 7,
+    FuncFlagHasUnsafe        = 1u << 8,
+    FuncFlagInlineHint       = 1u << 9,
+    FuncFlagHugeInit         = 1u << 10,
+    FuncFlagMedInit          = 1u << 11,
+    FuncFlagGiantSetjmp      = 1u << 12,
+    FuncFlagGiantSingleBB    = 1u << 13,
+    FuncFlagCoroHasDefer     = 1u << 14,
+    FuncFlagSkipTBAA         = 1u << 15,
+    FuncFlagTSanSkip         = 1u << 16,
+    FuncFlagTSanAtomicAsm    = 1u << 17,
+    FuncFlagTSanRelaxedLoads = 1u << 18,
+    FuncFlagTSanAcquireLoads = 1u << 19,
+    FuncFlagCallerIntrospect = 1u << 20,
+    FuncFlagDefaultVis       = 1u << 21,
 };
 
 struct WireFunc {
