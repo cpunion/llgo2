@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/xgo-dev/llgo2/backend"
+	"github.com/xgo-dev/llgo2/backend/kova"
 	"github.com/xgo-dev/llgo2/backend/llvm"
 	"github.com/xgo-dev/llgo2/backend/router"
 	"github.com/xgo-dev/llgo2/driver"
@@ -161,13 +162,14 @@ func main() {
 	debugInfo := cf.debugFlag && !cf.ldSpec.StripDebug && cf.wasmStrip != "debug" && cf.wasmStrip != "all"
 	mode := router.Mode(cf.backendFlag)
 	var primary backend.Backend
-	if mode != router.ModeTier0 {
+	if mode != router.ModeTier0 && !strings.EqualFold(string(mode), "kova") {
 		primary, err = llvm.New(spec, opt, opt > backend.OptO0 && !debugInfo)
 		if err != nil {
 			fatal(err)
 		}
 	}
 	be := router.New(mode, primary, "llvm-22")
+	be.RegisterNamed("kova", kova.New(spec))
 	if primary != nil && llvm.FindExternalXtensaClang() != "" {
 		be.RegisterArch("xtensa", "llvm-22-xtensa-handoff", primary)
 	}

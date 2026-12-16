@@ -1,0 +1,198 @@
+package kova
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+
+	"github.com/xgo-dev/llgo2/backend"
+	"github.com/xgo-dev/llgo2/backend/tier0"
+	"github.com/xgo-dev/llgo2/mir/lower"
+	"github.com/xgo-dev/llgo2/target"
+)
+
+var kovaDumpSeq uint64
+
+// Options configures the Kova backend.
+type Options struct {
+	Target  *target.Spec
+	KovaBin string // Optional path to `kova` CLI binary (fallback when libkova is unavailable)
+	LibPath string // Optional path to `libkova.dylib` / `libkova.so` for in-process compilation
+}
+
+// Backend implements backend.Backend, backend.CacheKeyer, and backend.LLCompiler.
+type Backend struct {
+	spec    *target.Spec
+	kovaBin string
+	libPath string
+	llFallb *tier0.Backend
+}
+
+// New creates a Kova backend targeting spec.
+func New(spec *target.Spec) *Backend {
+	return NewWithOptions(Options{Target: spec})
+}
+
+// NewWithOptions creates a Kova backend with custom binary/library paths.
+func NewWithOptions(opts Options) *Backend {
+	return &Backend{
+		spec:    opts.Target,
+		kovaBin: opts.KovaBin,
+		libPath: opts.LibPath,
+		llFallb: tier0.New(opts.Target),
+	}
+}
+
+// BackendCacheKey returns a distinct build-cache discriminator for Kova objects.
+func (b *Backend) BackendCacheKey(*target.Spec) string { return "kova" }
+
+// Close releases resources.
+func (b *Backend) Close() error { return nil }
+
+// CompileUnit runs llgo2's pure-Go Core-IR lowering pipeline, translates the
+// resulting unit into Kova's compact .kbc v1 bytecode, and invokes Kova
+// (in-process libkova when available, otherwise `kova compile`) to emit a
+// native object file.
+func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backend.Result, error) {
+	if unit == nil {
+		return nil, fmt.Errorf("kova: nil unit")
+	}
+	spec := unit.Target
+	if spec == nil {
+		spec = b.spec
+	}
+	kovaTarget, err := kovaTargetString(spec)
+	if err != nil {
+		return nil, err
+	}
+
+	info := target.ComputeInfo(spec)
+	lowered := lower.LowerUnit(unit, lower.UnitOptions{
+		RTTI: lower.Options{
+			OptLevel:     opts.OptLevel,
+			GOROOTMinor:  opts.GOROOTMinor,
+			DisableRel32: !info.UseRelMachO(),
+		},
+		Ops: lower.OpsOptions{
+			OptLevel:         opts.OptLevel,
+			FloatToUint32Sat: opts.FloatToUint32Sat,
+		},
+		EnableSmallInline: opts.OptLevel >= backend.OptO2,
+		EnableGCShadow:    true,
+	})
+
+	_, kbcBytes, machoMeta, err := emitKBCWithMeta(lowered, opts.OptLevel)
+	if err != nil {
+		return nil, fmt.Errorf("kova: emit kbc (%s): %w", unit.PkgPath, err)
+	}
+
+	if dumpDir := os.Getenv("LLGO2_KOVA_DUMP_DIR"); dumpDir != "" {
+		_ = os.MkdirAll(dumpDir, 0o755)
+		safe := strings.NewReplacer("/", "_", ".", "_", " ", "_").Replace(unit.PkgPath)
+		if safe == "" {
+			safe = "unit"
+		}
+		seq := atomic.AddUint64(&kovaDumpSeq, 1)
+		_ = os.WriteFile(filepath.Join(dumpDir, fmt.Sprintf("%s_%d.kbc", safe, seq)), kbcBytes, 0o644)
+	}
+
+	res := &backend.Result{}
+	if !opts.EmitObject {
+		res.Bitcode = kbcBytes
+		return res, nil
+	}
+
+	objBytes, err := b.compileKBCToObject(kbcBytes, kovaTarget, opts.OptLevel, unit.PkgPath)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsMachO() && (len(machoMeta.Rel32) > 0 || len(machoMeta.GotTargets) > 0 || len(machoMeta.IndTramps) > 0) {
+		objBytes, err = patchMachOObject(objBytes, machoMeta)
+		if err != nil {
+			return nil, fmt.Errorf("kova (%s): %w", unit.PkgPath, err)
+		}
+	}
+	res.Object = objBytes
+	return res, nil
+}
+
+// CompileLL compiles textual LLVM IR (.ll) produced by Plan 9 assembly
+// translation via Tier-0's portable clang path so Go stdlib .s files work
+// seamlessly under -backend=kova.
+func (b *Backend) CompileLL(llText string, opts backend.Options) (*backend.Result, error) {
+	return b.llFallb.CompileLL(llText, opts)
+}
+
+func kovaOptLevel(opt backend.OptLevel) (libOpt int64, cliFlag string) {
+	switch opt {
+	case backend.OptO0:
+		return 0, "-O0"
+	case backend.OptO1, backend.OptO2:
+		return 2, "-O2"
+	case backend.OptOs, backend.OptOz:
+		return 3, "-Oz"
+	case backend.OptO3:
+		return 4, "-O3"
+	default:
+		return 2, "-O2"
+	}
+}
+
+func (b *Backend) compileKBCToObject(kbc []byte, kovaTarget string, opt backend.OptLevel, pkgPath string) ([]byte, error) {
+	libOpt, cliFlag := kovaOptLevel(opt)
+	if os.Getenv("LLGO2_KOVA_CLI") != "1" {
+		if obj, tried, err := compileKBCInProcess(kbc, kovaTarget, libOpt, b.libPath); tried {
+			if err != nil {
+				return nil, fmt.Errorf("kova (%s): %w", pkgPath, err)
+			}
+			return obj, nil
+		}
+	}
+	return b.compileKBCSubprocess(kbc, kovaTarget, cliFlag, pkgPath)
+}
+
+func (b *Backend) findKovaBin() string {
+	if b.kovaBin != "" {
+		return b.kovaBin
+	}
+	if env := os.Getenv("LLGO2_KOVA_BIN"); env != "" {
+		return env
+	}
+	if p, err := exec.LookPath("kova"); err == nil {
+		return p
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		cand := filepath.Join(home, ".local", "bin", "kova")
+		if _, statErr := os.Stat(cand); statErr == nil {
+			return cand
+		}
+	}
+	return "kova"
+}
+
+func (b *Backend) compileKBCSubprocess(kbc []byte, kovaTarget, optFlag, pkgPath string) ([]byte, error) {
+	tmpDir, err := os.MkdirTemp("", "llgo2-kova-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	inPath := filepath.Join(tmpDir, "unit.kbc")
+	outPath := filepath.Join(tmpDir, "unit.o")
+	if err := os.WriteFile(inPath, kbc, 0o644); err != nil {
+		return nil, err
+	}
+	bin := b.findKovaBin()
+	args := []string{"compile", inPath, kovaTarget, outPath}
+	if optFlag != "" && optFlag != "-O0" {
+		args = append(args, optFlag)
+	}
+	cmd := exec.Command(bin, args...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("kova compile (%s) failed: %v\n%s", pkgPath, err, strings.TrimSpace(string(out)))
+	}
+	return os.ReadFile(outPath)
+}

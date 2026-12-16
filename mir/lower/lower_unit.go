@@ -8,9 +8,10 @@ import (
 
 // UnitOptions configures the unified pure-Go Core-IR lowering pipeline.
 type UnitOptions struct {
-	RTTI           Options
-	Ops            OpsOptions
-	EnableGCShadow bool
+	RTTI              Options
+	Ops               OpsOptions
+	EnableSmallInline bool
+	EnableGCShadow    bool
 }
 
 // LowerUnit runs the complete pure-Go Core-IR lowering pipeline (RTTI, Ops,
@@ -44,8 +45,19 @@ func LowerUnit(unit *backend.Unit, opts UnitOptions) *backend.Unit {
 		lowerRTTIInPlace(&out, ti, &phys, opts.RTTI)
 	}
 
-	l := newOpsLowererWithPhys(&out, opts.Ops, ti, phys)
+	opsOpts := opts.Ops
+	if opts.EnableGCShadow && ti.isNativeGoGC {
+		opsOpts.LowerPreemptCheck = true
+	}
+	l := newOpsLowererWithPhys(&out, opsOpts, ti, phys)
+	if opts.EnableSmallInline && !out.OpsLowered {
+		promoteAllocasToSSAInPlace(l)
+		inlineSmallFuncsInPlace(l, opts.Ops.OptLevel)
+	}
 	if !out.OpsLowered {
+		if opts.EnableGCShadow || opts.EnableSmallInline {
+			promoteAllocasToSSAInPlace(l)
+		}
 		lowerOpsInPlace(l)
 	}
 	if !out.CABILowered {
@@ -55,6 +67,7 @@ func LowerUnit(unit *backend.Unit, opts UnitOptions) *backend.Unit {
 		lowerDeferInPlace(l)
 	}
 	if opts.EnableGCShadow && !out.GCShadowLowered {
+		promoteAllocasToSSAInPlace(l)
 		lowerGCShadowInPlace(l)
 	}
 	return &out

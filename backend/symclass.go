@@ -90,6 +90,7 @@ func IsNonSafepointRuntimeSym(sym string) bool {
 		"__llgo2_tls_ptr", "__llgo2_coro_get_susp", "__llgo2_coro_set_susp",
 		"__llgo2_coro_init_hdr", "__llgo2_coro_scrub", "__llgo2_eh_dyn_defer_restore",
 		"__llgo2_coro_nosuspend_enter", "__llgo2_coro_nosuspend_exit",
+		"__llgo2_dstack_push", "__llgo2_dstack_pop", "__llgo2_dstack_get_top", "__llgo2_dstack_eh_anchor",
 		"__llgo2_dstack_push_slow", "__llgo2_dstack_pop_slow", "__llgo2_dstack_unwind_to",
 		"__llgo2_sleep_park_begin", "__llgo2_sleep_park_commit", "__llgo2_sleep_wake_coro",
 		"__llgo2_netpoll_wake_deadline",
@@ -135,7 +136,7 @@ func IsNonSafepointRuntimeSym(sym string) bool {
 func IsThrowOnlyRuntimeSym(sym string) bool {
 	switch sym {
 	case "__llgo2_panic_nil", "__llgo2_panic_bounds", "__llgo2_panic_bounds_u",
-		"__llgo2_panic_slice_bounds", "__llgo2_panic_div0", "__llgo2_panic_wrap",
+		"__llgo2_panic_slice_bounds", "__llgo2_panic_div0", "__llgo2_panic_divide", "__llgo2_panic_wrap",
 		"__llgo2_panic_shift", "__llgo2_panic_type_assert",
 		"__llgo2_unsafe_string_check", "__llgo2_unsafe_slice_check",
 		"internal/runtime/maps.fatal",
@@ -242,6 +243,7 @@ func IsNoThrowRuntimeSym(sym string) bool {
 		"__llgo2_coro_alloc_frame", "__llgo2_coro_init_hdr", "__llgo2_coro_scrub",
 		"__llgo2_coro_set_susp_wb", "__llgo2_coro_save_frame", "__llgo2_coro_copy_payload",
 		"__llgo2_coro_nosuspend_enter", "__llgo2_coro_nosuspend_exit",
+		"__llgo2_dstack_push", "__llgo2_dstack_pop", "__llgo2_dstack_get_top", "__llgo2_dstack_eh_anchor",
 		"__llgo2_dstack_push_slow", "__llgo2_dstack_pop_slow", "__llgo2_dstack_unwind_to",
 		"__llgo2_eh_dyn_defer_save", "__llgo2_eh_dyn_defer_restore",
 		"__llgo2_sleep_park_begin", "__llgo2_sleep_park_commit", "__llgo2_sleep_wake_coro",

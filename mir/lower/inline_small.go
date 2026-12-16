@@ -1,0 +1,1328 @@
+package lower
+
+import (
+	"strings"
+
+	"github.com/xgo-dev/llgo2/backend"
+	"github.com/xgo-dev/llgo2/cabi"
+	"github.com/xgo-dev/llgo2/directive"
+	"github.com/xgo-dev/llgo2/hir"
+	"github.com/xgo-dev/llgo2/mir"
+)
+
+// inlineSmallFuncsInPlace runs a conservative, pure-Go MIR small-function
+// inliner before LowerOps / LowerGCShadow (opt-in via UnitOptions.EnableSmallInline
+// for non-LLVM backends such as Kova).
+//
+// Why this matters for non-LLVM backends:
+//  1. Cross-package `AvailableExternally` helpers materialized by driver/inline.go
+//     (e.g. binary.littleEndian.Uint32, sync.(*Mutex).Lock/Unlock, maps.(*Map).Used,
+//     groupReference.ctrls, bits.*) are discarded by backends without LLVM's
+//     available_externally linkage unless inlined at MIR level first.
+//  2. Small multi-return / stack-slot Go helpers (e.g. (*Memory).load/readAccess,
+//     FinishNativeAllocationsCount) are flattened before LowerGCShadow runs,
+//     eliminating call boundaries and shadow frames across hot loops.
+func inlineSmallFuncsInPlace(l *opsLowerer, optLevel backend.OptLevel) {
+	if l == nil || l.unit == nil || optLevel < backend.OptO2 {
+		return
+	}
+	unit := l.unit
+	maxLeafVals := 124
+	maxCoroVals := 32
+	maxAddPerCaller := 1200
+	if optLevel >= backend.OptO3 {
+		maxLeafVals = 140
+		maxAddPerCaller = 1500
+	}
+
+	// Run up to 4 rounds (early exit when unchanged) so 2-3 level helper chains
+	// (e.g. Memory.load -> readAccess -> read -> Uint32, or access -> Address + size)
+	// collapse cleanly into hot callers.
+	for round := 0; round < 4; round++ {
+		bySym := make(map[string]*mir.Func, len(unit.Funcs))
+		cands := make(map[string]*smallInlineCand, len(unit.Funcs))
+		for _, fn := range unit.Funcs {
+			if fn == nil || len(fn.Blocks) == 0 {
+				continue
+			}
+			bySym[fn.Name] = fn
+			if cand := analyzeSmallInlineCand(l, fn, maxLeafVals, maxCoroVals); cand != nil {
+				cands[fn.Name] = cand
+			}
+		}
+		if len(cands) == 0 && round > 0 {
+			break
+		}
+
+		changedAny := false
+		for i, caller := range unit.Funcs {
+			if caller == nil || len(caller.Blocks) == 0 {
+				continue
+			}
+			cdecl := l.findDecl(caller.Name)
+			if cdecl != nil {
+				if cdecl.Synthetic || cdecl.AvailableExternally || cdecl.IsCoroResume || cdecl.HugeInit || cdecl.GiantSingleBB || cdecl.GiantSetjmp {
+					continue
+				}
+			}
+			if caller.IsCoroResume {
+				continue
+			}
+			if !callerHasEligibleCall(l, caller, cdecl, cands) {
+				continue
+			}
+			nf, did := inlineCallsIntoFunc(l, caller, cdecl, cands, maxAddPerCaller)
+			if did && nf != nil {
+				nf = promoteFuncAllocasToSSA(l, nf, cdecl)
+				unit.Funcs[i] = nf
+				changedAny = true
+			}
+		}
+		if !changedAny {
+			break
+		}
+	}
+}
+
+type smallInlineCand struct {
+	fn            *mir.Func
+	decl          *backend.FuncDecl
+	rpo           []int
+	inRPO         []bool
+	numParams     int
+	paramTids     []hir.TypeID
+	retTid        hir.TypeID   // 0 => void or untyped multi-return OpPackTuple
+	retTids       []hir.TypeID // non-empty for multi-return functions (len > 1)
+	entryAllocs   []mir.ValueID
+	entryAllocSet map[mir.ValueID]bool
+	hasRet        bool
+	b0HasPred     bool
+	isTinyLeaf    bool
+	hasRTTIOp     bool
+	alwaysPanics  []bool
+}
+
+func isMathBitcastSym(sym string) bool {
+	switch sym {
+	case "math.Float32bits", "math.Float32frombits",
+		"math.Float64bits", "math.Float64frombits":
+		return true
+	}
+	return false
+}
+
+func isResumableCoroHelperSym(sym string) bool {
+	switch sym {
+	case "__llgo2_coro_alloc_frame", "__llgo2_coro_save_frame",
+		"__llgo2_coro_init_hdr", "__llgo2_coro_resume_child",
+		"__llgo2_coro_requeue_self", "__llgo2_coro_select_park",
+		"__llgo2_coro_select_park_blocking", "__llgo2_coro_select_resume":
+		return true
+	}
+	return false
+}
+
+func canLowerMathBitcastCall(l *opsLowerer, fn *mir.Func, vid mir.ValueID) bool {
+	v := &fn.Values[vid]
+	if v.Op != mir.OpCall || !isMathBitcastSym(v.AuxSym) || v.Type == 0 {
+		return false
+	}
+	args := fn.ValueArgs(vid)
+	if len(args) != 2 { // 1 data arg + trailing Mem token
+		return false
+	}
+	srcTd := l.typeDesc(fn.Values[args[0]].Type)
+	dstTd := l.typeDesc(v.Type)
+	if srcTd == nil || dstTd == nil {
+		return false
+	}
+	switch v.AuxSym {
+	case "math.Float32bits":
+		return srcTd.Kind == hir.TypeFloat32 && dstTd.Kind == hir.TypeUint32
+	case "math.Float32frombits":
+		return srcTd.Kind == hir.TypeUint32 && dstTd.Kind == hir.TypeFloat32
+	case "math.Float64bits":
+		return srcTd.Kind == hir.TypeFloat64 && dstTd.Kind == hir.TypeUint64
+	case "math.Float64frombits":
+		return srcTd.Kind == hir.TypeUint64 && dstTd.Kind == hir.TypeFloat64
+	}
+	return false
+}
+
+type leBinaryCallInfo struct {
+	size     int64 // 2, 4, or 8 bytes
+	isPut    bool
+	sliceArg mir.ValueID
+	valArg   mir.ValueID // valid only when isPut == true
+	memArg   mir.ValueID
+}
+
+// matchLittleEndianBinaryCall recognizes direct calls to Go's stdlib
+// encoding/binary.littleEndian.{Uint16,Uint32,Uint64,PutUint16,PutUint32,PutUint64}
+// on little-endian architectures with native unaligned loads/stores (arm64/amd64).
+// Lowering these directly to OpSliceElemAddr(b, N-1) + single N-byte load/store
+// matches Go's and LLVM's codegen and eliminates both call overhead and 8-byte
+// shift-or reassembly chains in hot loops (e.g. sweepNativeHeap, Wasm memory ops).
+func matchLittleEndianBinaryCall(l *opsLowerer, fn *mir.Func, vid mir.ValueID) (leBinaryCallInfo, bool) {
+	if l == nil || l.unit == nil || l.unit.Target == nil {
+		return leBinaryCallInfo{}, false
+	}
+	arch := l.unit.Target.GOARCH
+	if arch != "arm64" && arch != "amd64" {
+		return leBinaryCallInfo{}, false
+	}
+	v := &fn.Values[vid]
+	if v.Op != mir.OpCall {
+		return leBinaryCallInfo{}, false
+	}
+	var size int64
+	var isPut bool
+	var wantKind hir.TypeKind
+	switch v.AuxSym {
+	case "encoding/binary.littleEndian.Uint16":
+		size, isPut, wantKind = 2, false, hir.TypeUint16
+	case "encoding/binary.littleEndian.Uint32":
+		size, isPut, wantKind = 4, false, hir.TypeUint32
+	case "encoding/binary.littleEndian.Uint64":
+		size, isPut, wantKind = 8, false, hir.TypeUint64
+	case "encoding/binary.littleEndian.PutUint16":
+		size, isPut, wantKind = 2, true, hir.TypeUint16
+	case "encoding/binary.littleEndian.PutUint32":
+		size, isPut, wantKind = 4, true, hir.TypeUint32
+	case "encoding/binary.littleEndian.PutUint64":
+		size, isPut, wantKind = 8, true, hir.TypeUint64
+	default:
+		return leBinaryCallInfo{}, false
+	}
+	args := fn.ValueArgs(vid)
+	if len(args) < 2 {
+		return leBinaryCallInfo{}, false
+	}
+	memArg := args[len(args)-1]
+	dataArgs := args[:len(args)-1]
+
+	isByteSlice := func(aid mir.ValueID) bool {
+		td := l.typeDesc(fn.Values[aid].Type)
+		if td == nil || td.Kind != hir.TypeSlice {
+			return false
+		}
+		etd := l.typeDesc(td.Elem)
+		return etd != nil && etd.Kind == hir.TypeUint8
+	}
+	isZeroRecv := func(aid mir.ValueID) bool {
+		td := l.typeDesc(fn.Values[aid].Type)
+		return td != nil && td.Kind == hir.TypeStruct && l.physOf(fn.Values[aid].Type).size == 0
+	}
+
+	if !isPut {
+		dstTd := l.typeDesc(v.Type)
+		if dstTd == nil || dstTd.Kind != wantKind {
+			return leBinaryCallInfo{}, false
+		}
+		var sArg mir.ValueID
+		if len(dataArgs) == 2 && isZeroRecv(dataArgs[0]) && isByteSlice(dataArgs[1]) {
+			sArg = dataArgs[1]
+		} else if len(dataArgs) == 1 && isByteSlice(dataArgs[0]) {
+			sArg = dataArgs[0]
+		} else {
+			return leBinaryCallInfo{}, false
+		}
+		return leBinaryCallInfo{size: size, isPut: false, sliceArg: sArg, memArg: memArg}, true
+	}
+
+	if !isVoidTypeForInline(l, v.Type) {
+		return leBinaryCallInfo{}, false
+	}
+	var sArg, vArg mir.ValueID
+	if len(dataArgs) == 3 && isZeroRecv(dataArgs[0]) && isByteSlice(dataArgs[1]) {
+		sArg, vArg = dataArgs[1], dataArgs[2]
+	} else if len(dataArgs) == 2 && isByteSlice(dataArgs[0]) {
+		sArg, vArg = dataArgs[0], dataArgs[1]
+	} else {
+		return leBinaryCallInfo{}, false
+	}
+	vtd := l.typeDesc(fn.Values[vArg].Type)
+	if vtd == nil || vtd.Kind != wantKind {
+		return leBinaryCallInfo{}, false
+	}
+	return leBinaryCallInfo{size: size, isPut: true, sliceArg: sArg, valArg: vArg, memArg: memArg}, true
+}
+
+func emitLoweredLittleEndianBinary(rw *funcRewriter, l *opsLowerer, resTid hir.TypeID, info leBinaryCallInfo, sliceVal, valVal, memVal mir.ValueID) (mir.ValueID, mir.ValueID) {
+	// Exact Go bounds check (`_ = b[size-1]`), lowered by lowerOpsInPlace.
+	lastIdx := rw.emitConstInt(l.tidInt, info.size-1)
+	_ = rw.emit(mir.OpSliceElemAddr, l.tidU8, 0, "", 0, sliceVal, lastIdx)
+	ptr := rw.emitFieldExtract(sliceVal, 0, l.tidUnsafePtr)
+	if !info.isPut {
+		ld := rw.emit(mir.OpLoad, resTid, 0, "", 0, ptr, memVal)
+		return ld, memVal
+	}
+	st := rw.emit(mir.OpStore, l.tidVoid, 0, "", mir.FlagIsMem, ptr, valVal, memVal)
+	rw.curMem = st
+	return mir.NoValue, st
+}
+
+// isEntryAllocaOverwrittenBeforeRead reports whether a block-0 OpAlloc in cal
+// is unconditionally overwritten by a full-slot OpStore in block 0 before any
+// other instruction references it (true for Go parameter copy allocas).
+func isEntryAllocaOverwrittenBeforeRead(cal *mir.Func, avID mir.ValueID) bool {
+	if cal == nil || len(cal.Blocks) == 0 {
+		return false
+	}
+	seenDef := false
+	for _, vid := range cal.Blocks[0].Values {
+		if vid == avID {
+			seenDef = true
+			continue
+		}
+		if !seenDef {
+			continue
+		}
+		v := &cal.Values[vid]
+		args := cal.ValueArgs(vid)
+		if v.Op == mir.OpStore && len(args) >= 2 && args[0] == avID && args[1] != avID {
+			return true
+		}
+		for _, a := range args {
+			if a == avID {
+				return false
+			}
+		}
+	}
+	return false
+}
+
+func isColdInlineSkipSym(sym string) bool {
+	if backend.IsColdCalleeSym(sym) || backend.IsThrowOnlyRuntimeSym(sym) {
+		return true
+	}
+	if strings.HasSuffix(sym, "Slow") || strings.HasSuffix(sym, ".fatal") ||
+		strings.Contains(sym, ".panic") || strings.Contains(sym, "Trap") {
+		return true
+	}
+	return false
+}
+
+// computeAlwaysPanicsBlocks returns a per-block slice marking every reachable
+// block in an acyclic callee whose every execution path from entry has already
+// executed OpPanic or a noreturn throw helper. This covers both single-block
+// (`OpPanic; ret void`) and multi-block (`bbPanic: OpPanic; jmp bbExit` ->
+// `bbExit: ret void`) post-panic dead returns emitted by Go's SSA-to-MIR builder
+// for value-returning switch helpers with a `default: panic(...)` arm.
+func computeAlwaysPanicsBlocks(fn *mir.Func, rpo []int, inRPO []bool) []bool {
+	alwaysPanics := make([]bool, len(fn.Blocks))
+	for _, bi := range rpo {
+		b := &fn.Blocks[bi]
+		direct := false
+		for _, vid := range b.Values {
+			v := &fn.Values[vid]
+			if v.Op == mir.OpPanic || ((v.Op == mir.OpCall || v.Op == mir.OpForeignCall) && isNoReturnThrowSym(v.AuxSym)) {
+				direct = true
+				break
+			}
+		}
+		if direct {
+			alwaysPanics[bi] = true
+			continue
+		}
+		if bi == 0 {
+			continue
+		}
+		hasReachPred := false
+		allPredsPanic := true
+		for _, p := range b.Preds {
+			if int(p) < len(inRPO) && inRPO[p] {
+				hasReachPred = true
+				if !alwaysPanics[p] {
+					allPredsPanic = false
+					break
+				}
+			}
+		}
+		if hasReachPred && allPredsPanic {
+			alwaysPanics[bi] = true
+		}
+	}
+	return alwaysPanics
+}
+
+// hasCallFreePathToReturn reports whether there exists at least one execution
+// path from block 0 to a normal (non-panic) TermReturn block that executes ZERO
+// non-lowered calls. Used to distinguish fast-path call-free wrappers (e.g.
+// `if m.sharedSize == nil { leaf } else { slowCall() }`) from always-calling
+// wrappers.
+func hasCallFreePathToReturn(fn *mir.Func, inRPO, alwaysPanics, hasCallBlk []bool) bool {
+	if len(fn.Blocks) == 0 || hasCallBlk[0] || alwaysPanics[0] {
+		return false
+	}
+	vis := make([]bool, len(fn.Blocks))
+	vis[0] = true
+	queue := []int{0}
+	for len(queue) > 0 {
+		bi := queue[0]
+		queue = queue[1:]
+		b := &fn.Blocks[bi]
+		if b.Term == mir.TermReturn && !alwaysPanics[bi] {
+			return true
+		}
+		for _, s := range b.Succs {
+			si := int(s)
+			if si >= 0 && si < len(fn.Blocks) && !vis[si] && inRPO[si] && !alwaysPanics[si] && !hasCallBlk[si] {
+				vis[si] = true
+				queue = append(queue, si)
+			}
+		}
+	}
+	return false
+}
+
+func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVals int) *smallInlineCand {
+	if fn == nil || len(fn.Blocks) == 0 {
+		return nil
+	}
+	if fn.NoInline || fn.IsCoroResume {
+		return nil
+	}
+	if isColdInlineSkipSym(fn.Name) {
+		return nil
+	}
+	decl := l.findDecl(fn.Name)
+	isCoro := fn.IsCoro
+	if decl != nil {
+		if decl.NoInline || decl.Weak || decl.Synthetic || decl.HasCallerIntrospect ||
+			decl.VariadicC || decl.HasClosureEnv || decl.IsCoroResume || decl.IsCoroCold ||
+			decl.CSRetType != 0 || len(decl.CByValTypes) > 0 || decl.EHUnwindBlock != 0 ||
+			decl.CallConv == cabi.CallConvC || decl.CallConv == cabi.CallConvStdcall ||
+			decl.LinkNamespace == directive.LinkC || decl.LinkNamespace == directive.LinkStdcall {
+			return nil
+		}
+		if decl.IsCoro {
+			isCoro = true
+		}
+	}
+	if isInitLikeSym(fn.Name, decl) {
+		return nil
+	}
+	// Coarse O(1) pre-filter before RPO / dominator scan.
+	if isCoro {
+		if len(fn.Values) > maxCoroVals || len(fn.Blocks) > 8 {
+			return nil
+		}
+	} else {
+		if len(fn.Values) > maxLeafVals || len(fn.Blocks) > 38 {
+			return nil
+		}
+	}
+
+	// Compute reachable RPO blocks of callee.
+	rpo, _, idom := computeReachableDomTree(fn)
+	if len(rpo) == 0 {
+		return nil
+	}
+	inRPO := make([]bool, len(fn.Blocks))
+	for _, bi := range rpo {
+		inRPO[bi] = true
+	}
+	// Do not inline loop-bearing callees at MIR level: loops belong out-of-line
+	// so callers don't suffer register spill explosion or code bloat.
+	for _, bi := range rpo {
+		for _, s := range fn.Blocks[bi].Succs {
+			si := int(s)
+			if si >= 0 && si < len(inRPO) && inRPO[si] && blockDominates(idom, si, bi) {
+				return nil
+			}
+		}
+	}
+
+	maxParam := -1
+	paramTids := make(map[int]hir.TypeID)
+	var entryAllocs []mir.ValueID
+	entryAllocSet := make(map[mir.ValueID]bool)
+	var totalAllocBytes int64
+	hasRet := false
+	nonLoweredCalls := 0
+	nonUnreachBlks := 0
+	hasRTTIOp := false
+	b0HasPred := false
+	for _, p := range fn.Blocks[0].Preds {
+		if int(p) < len(inRPO) && inRPO[p] {
+			b0HasPred = true
+			break
+		}
+	}
+
+	alwaysPanics := computeAlwaysPanicsBlocks(fn, rpo, inRPO)
+	hasNonLoweredCallBlk := make([]bool, len(fn.Blocks))
+
+	for _, bi := range rpo {
+		b := &fn.Blocks[bi]
+		isPostPanic := alwaysPanics[bi]
+		if b.Term != mir.TermUnreachable && !isPostPanic {
+			nonUnreachBlks++
+		}
+		if b.Term == mir.TermReturn && !isPostPanic {
+			hasRet = true
+		}
+		for _, vid := range b.Values {
+			v := &fn.Values[vid]
+			switch v.Op {
+			case mir.OpDeferPush, mir.OpDeferRun, mir.OpRecover, mir.OpCoroSuspend, mir.OpGoSpawn,
+				mir.OpHeapAlloc, mir.OpSliceMake, mir.OpSliceAppend, mir.OpSliceAppendSlice,
+				mir.OpStringConcat, mir.OpMapMake, mir.OpChanMake, mir.OpChanSend, mir.OpChanRecv, mir.OpChanSelect:
+				return nil
+			case mir.OpCall, mir.OpForeignCall:
+				if v.AuxSym == fn.Name || isSetjmpSym(v.AuxSym) || isResumableCoroHelperSym(v.AuxSym) {
+					return nil
+				}
+				nArgs := int(v.ArgLen)
+				if nArgs > 0 {
+					nArgs--
+				}
+				_, isLEBin := matchLittleEndianBinaryCall(l, fn, vid)
+				isUnreachTrap := (b.Term == mir.TermUnreachable || isPostPanic) && isNoReturnThrowSym(v.AuxSym)
+				if !isUnreachTrap && !(v.Op == mir.OpCall && (isMathBitcastSym(v.AuxSym) || isLEBin || l.isLoweredAtomicOrRuntimeCall(v.Op, v.AuxSym, nArgs))) {
+					nonLoweredCalls++
+					hasNonLoweredCallBlk[bi] = true
+				}
+			case mir.OpCallClosure, mir.OpCallIndirect, mir.OpIfaceInvoke:
+				nonLoweredCalls += 2
+				hasNonLoweredCallBlk[bi] = true
+			case mir.OpMakeInterface, mir.OpTypeAssert:
+				hasRTTIOp = true
+			case mir.OpAlloc:
+				if isCoro || bi != 0 || b0HasPred {
+					// Keep coro inline candidates alloca-free and only hoist block-0 allocas.
+					return nil
+				}
+				// Reject callees with large local buffers (>32B) to avoid caller frame bloat.
+				asz := l.physOf(v.Type).size
+				if asz > 32 {
+					return nil
+				}
+				totalAllocBytes += asz
+				entryAllocs = append(entryAllocs, vid)
+				entryAllocSet[vid] = true
+			case mir.OpParam:
+				if bi != 0 {
+					return nil
+				}
+				pi := int(v.AuxInt)
+				if pi < 0 || pi > 32 {
+					return nil
+				}
+				if pi > maxParam {
+					maxParam = pi
+				}
+				paramTids[pi] = v.Type
+			}
+		}
+	}
+	if !hasRet || b0HasPred {
+		return nil
+	}
+	if nonLoweredCalls == 0 {
+		// Pure 0-call leaf helpers (e.g. (*groupReference).key, (*groupsReference).group,
+		// math/bits.Mul64, (*frame).activeCode, simd.pureOpcode, switch-on-width helpers):
+		// allow up to 8 small scalar/param allocas (<=96B total) and up to 18 non-unreachable
+		// blocks (panic_nil/panic_bounds blocks excluded).
+		if len(entryAllocs) > 8 || totalAllocBytes > 96 || nonUnreachBlks > 18 || len(rpo) > 32 {
+			return nil
+		}
+	} else if len(entryAllocs) <= 2 && totalAllocBytes <= 32 && len(fn.Values) <= 44 && nonUnreachBlks <= 8 && len(rpo) <= 10 && nonLoweredCalls <= 3 {
+		// Tiny small-alloca fast-path/slow-path dispatch wrapper (e.g. if fast { return leaf() }; slow(); check()):
+		// inline top-down BEFORE cold callees bloat it, so the hot leaf call can inline next round!
+	} else if nonLoweredCalls <= 2 && len(entryAllocs) <= 4 && totalAllocBytes <= 64 &&
+		nonUnreachBlks <= 18 && len(rpo) <= 32 &&
+		hasCallFreePathToReturn(fn, inRPO, alwaysPanics, hasNonLoweredCallBlk) {
+		// Fast-path call-free leaf paired with 1-2 cold slow-path calls (e.g. after a
+		// switch-based leaf helper inlines into its fast-path/slow-path wrapper):
+		// inlining exposes the 0-call fast path directly to the caller and lets
+		// LowerGCShadow sink GC frame pushes strictly into the cold branch.
+	} else {
+		// Keep call-bearing wrappers strictly small at both -O2 and -O3 so we
+		// inline thin guards (Mutex.Lock/Unlock, fast-path atomic/nil guards)
+		// without bloating medium functions or regressing -O3 register pressure.
+		if len(entryAllocs) > 2 || len(fn.Values) > 48 || nonUnreachBlks > 8 || len(rpo) > 10 {
+			return nil
+		}
+		if nonLoweredCalls > 1 && !(nonLoweredCalls == 2 && len(fn.Values) <= 44 && nonUnreachBlks <= 8 && len(rpo) <= 10) {
+			return nil
+		}
+	}
+
+	numParams := maxParam + 1
+	if len(fn.ParamTypes) > numParams {
+		numParams = len(fn.ParamTypes)
+	}
+	if decl != nil && len(decl.ParamTypes) > numParams {
+		numParams = len(decl.ParamTypes)
+	}
+	pTids := make([]hir.TypeID, numParams)
+	for i := 0; i < numParams; i++ {
+		if t, ok := paramTids[i]; ok && t != 0 {
+			pTids[i] = t
+		} else if i < len(fn.ParamTypes) && fn.ParamTypes[i] != 0 {
+			pTids[i] = fn.ParamTypes[i]
+		} else if decl != nil && i < len(decl.ParamTypes) {
+			pTids[i] = decl.ParamTypes[i]
+		}
+	}
+
+	var retTid hir.TypeID
+	var retTids []hir.TypeID
+	if len(fn.ResultTypes) == 1 {
+		retTid = fn.ResultTypes[0]
+	} else if len(fn.ResultTypes) > 1 {
+		retTids = fn.ResultTypes
+	} else if decl != nil && len(decl.ResultTypes) == 1 {
+		retTid = decl.ResultTypes[0]
+	} else if decl != nil && len(decl.ResultTypes) > 1 {
+		retTids = decl.ResultTypes
+	}
+	// Verify all reachable TermReturns agree on void / single-return / multi-return.
+	// Post-panic void return blocks (e.g. `default: panic("..."); ret void` in a
+	// value-returning switch helper) are unreachable after OpPanic and are lowered
+	// to TermUnreachable during inlining, so they must not block inlining.
+	sawValRet := false
+	sawVoidRet := false
+	for _, bi := range rpo {
+		b := &fn.Blocks[bi]
+		if b.Term != mir.TermReturn {
+			continue
+		}
+		if alwaysPanics[bi] {
+			continue
+		}
+		if len(retTids) > 1 {
+			if b.RetVal == mir.NoValue {
+				return nil
+			}
+			rv := &fn.Values[b.RetVal]
+			if rv.Type == 0 {
+				if rv.Op != mir.OpPackTuple || len(fn.ValueArgs(b.RetVal)) != len(retTids) {
+					return nil
+				}
+			} else {
+				rtd := l.typeDesc(rv.Type)
+				if rtd == nil || rtd.Kind != hir.TypeTuple || len(rtd.Fields) != len(retTids) {
+					return nil
+				}
+				if retTid == 0 {
+					retTid = rv.Type
+				}
+			}
+			continue
+		}
+		if b.RetVal != mir.NoValue {
+			sawValRet = true
+			rt := fn.Values[b.RetVal].Type
+			if retTid == 0 {
+				retTid = rt
+			}
+		} else {
+			sawVoidRet = true
+		}
+	}
+	if len(retTids) <= 1 && sawValRet && sawVoidRet {
+		return nil
+	}
+
+	isTinyLeaf := nonLoweredCalls == 0 && len(entryAllocs) <= 4 && totalAllocBytes <= 48 &&
+		len(fn.Values) <= 64 && nonUnreachBlks <= 10
+
+	return &smallInlineCand{
+		fn:            fn,
+		decl:          decl,
+		rpo:           rpo,
+		inRPO:         inRPO,
+		numParams:     numParams,
+		paramTids:     pTids,
+		retTid:        retTid,
+		retTids:       retTids,
+		entryAllocs:   entryAllocs,
+		entryAllocSet: entryAllocSet,
+		hasRet:        hasRet,
+		b0HasPred:     b0HasPred,
+		isTinyLeaf:    isTinyLeaf,
+		hasRTTIOp:     hasRTTIOp,
+		alwaysPanics:  alwaysPanics,
+	}
+}
+
+func isVoidTypeForInline(l *opsLowerer, tid hir.TypeID) bool {
+	if tid == 0 {
+		return true
+	}
+	td := l.typeDesc(tid)
+	if td == nil {
+		return true
+	}
+	return td.Kind == hir.TypeVoid || td.Kind == hir.TypeInvalid || (td.Kind == hir.TypeTuple && len(td.Fields) == 0)
+}
+
+func typesCompatForInline(l *opsLowerer, a, b hir.TypeID, requireSameName bool) bool {
+	return typesCompatForInlineSeen(l, a, b, requireSameName, nil)
+}
+
+func typesCompatForInlineSeen(l *opsLowerer, a, b hir.TypeID, requireSameName bool, seen map[[2]hir.TypeID]bool) bool {
+	if a == b {
+		return true
+	}
+	if a == 0 || b == 0 {
+		return false
+	}
+	ta := l.typeDesc(a)
+	tb := l.typeDesc(b)
+	if ta == nil || tb == nil {
+		return false
+	}
+	if ta.Kind == tb.Kind {
+		switch ta.Kind {
+		case hir.TypeVoid, hir.TypeBool, hir.TypeInt8, hir.TypeUint8,
+			hir.TypeInt16, hir.TypeUint16, hir.TypeInt32, hir.TypeUint32,
+			hir.TypeInt64, hir.TypeUint64, hir.TypeInt, hir.TypeUint, hir.TypeUintptr,
+			hir.TypeFloat32, hir.TypeFloat64, hir.TypeString, hir.TypeUnsafePtr,
+			hir.TypeComplex64, hir.TypeComplex128:
+			if requireSameName && l.strOf(ta.Name) != l.strOf(tb.Name) {
+				return false
+			}
+			return true
+		}
+		if requireSameName && l.strOf(ta.Name) != l.strOf(tb.Name) {
+			return false
+		}
+		pair := [2]hir.TypeID{a, b}
+		if seen != nil && seen[pair] {
+			return true
+		}
+		if seen == nil {
+			seen = make(map[[2]hir.TypeID]bool, 8)
+		}
+		seen[pair] = true
+		switch ta.Kind {
+		case hir.TypePointer:
+			if ta.Elem == 0 && tb.Elem == 0 {
+				return true
+			}
+			return typesCompatForInlineSeen(l, ta.Elem, tb.Elem, requireSameName, seen)
+		case hir.TypeSlice:
+			return typesCompatForInlineSeen(l, ta.Elem, tb.Elem, requireSameName, seen)
+		case hir.TypeArray:
+			return ta.Len == tb.Len && typesCompatForInlineSeen(l, ta.Elem, tb.Elem, requireSameName, seen)
+		case hir.TypeVector:
+			return ta.Len == tb.Len && ta.IsMask == tb.IsMask && typesCompatForInlineSeen(l, ta.Elem, tb.Elem, requireSameName, seen)
+		case hir.TypeStruct:
+			pa := l.physOf(a)
+			pb := l.physOf(b)
+			if pa.size != pb.size || pa.align != pb.align || len(ta.Fields) != len(tb.Fields) {
+				return false
+			}
+			for i := range ta.Fields {
+				if !typesCompatForInlineSeen(l, ta.Fields[i].Type, tb.Fields[i].Type, requireSameName, seen) {
+					return false
+				}
+			}
+			return true
+		case hir.TypeTuple:
+			if len(ta.Fields) != len(tb.Fields) {
+				return false
+			}
+			for i := range ta.Fields {
+				if !typesCompatForInlineSeen(l, ta.Fields[i].Type, tb.Fields[i].Type, requireSameName, seen) {
+					return false
+				}
+			}
+			return true
+		case hir.TypeInterface:
+			if len(ta.Fields) != len(tb.Fields) {
+				return false
+			}
+			for i := range ta.Fields {
+				if l.strOf(ta.Fields[i].Name) != l.strOf(tb.Fields[i].Name) {
+					return false
+				}
+			}
+			return true
+		case hir.TypeMap:
+			if ta.Key == 0 && tb.Key == 0 && ta.Elem == 0 && tb.Elem == 0 {
+				return true
+			}
+			return typesCompatForInlineSeen(l, ta.Key, tb.Key, requireSameName, seen) &&
+				typesCompatForInlineSeen(l, ta.Elem, tb.Elem, requireSameName, seen)
+		case hir.TypeChan:
+			if ta.Elem == 0 && tb.Elem == 0 {
+				return true
+			}
+			return typesCompatForInlineSeen(l, ta.Elem, tb.Elem, requireSameName, seen)
+		case hir.TypeSignature:
+			if len(ta.Fields) != len(tb.Fields) {
+				return false
+			}
+			for i := range ta.Fields {
+				if ta.Fields[i].Offset != tb.Fields[i].Offset ||
+					!typesCompatForInlineSeen(l, ta.Fields[i].Type, tb.Fields[i].Type, requireSameName, seen) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	// UnsafePtr <-> Pointer
+	if !requireSameName &&
+		((ta.Kind == hir.TypeUnsafePtr && tb.Kind == hir.TypePointer) ||
+			(ta.Kind == hir.TypePointer && tb.Kind == hir.TypeUnsafePtr)) {
+		return true
+	}
+	return false
+}
+
+func canInlineCallSite(l *opsLowerer, caller *mir.Func, cdecl *backend.FuncDecl, bi int, vid mir.ValueID, cands map[string]*smallInlineCand, callerHasDefer bool) *smallInlineCand {
+	// Never inline into block 0 of a defer-bearing function (keeps EH prologue clean).
+	if callerHasDefer && bi == 0 {
+		return nil
+	}
+	v := &caller.Values[vid]
+	if v.Op != mir.OpCall || v.AuxSym == "" || v.AuxSym == caller.Name {
+		return nil
+	}
+	cand := cands[v.AuxSym]
+	if cand == nil {
+		return nil
+	}
+	if cand.fn.TargetFeatures != caller.TargetFeatures {
+		return nil
+	}
+	args := caller.ValueArgs(vid)
+	if len(args) == 0 {
+		return nil
+	}
+	nData := len(args) - 1 // trailing Mem token
+	if nData != cand.numParams {
+		return nil
+	}
+	for k := 0; k < nData; k++ {
+		argTid := caller.Values[args[k]].Type
+		if caller.Values[args[k]].Op == mir.OpAlloc || caller.Values[args[k]].Op == mir.OpGlobalAddr ||
+			caller.Values[args[k]].Op == mir.OpFieldAddr || caller.Values[args[k]].Op == mir.OpPtrIndex ||
+			caller.Values[args[k]].Op == mir.OpSliceElemAddr || caller.Values[args[k]].Op == mir.OpUnsafeAdd ||
+			caller.Values[args[k]].Op == mir.OpUnsafeData || caller.Values[args[k]].Op == mir.OpHeapAlloc {
+			argTid = l.tidUnsafePtr
+		}
+		pTid := cand.paramTids[k]
+		if pTid != 0 && !typesCompatForInline(l, argTid, pTid, cand.hasRTTIOp) {
+			return nil
+		}
+	}
+	callIsVoid := isVoidTypeForInline(l, v.Type)
+	if len(cand.retTids) > 1 {
+		if callIsVoid {
+			return nil
+		}
+		ctd := l.typeDesc(v.Type)
+		if ctd == nil || ctd.Kind != hir.TypeTuple || len(ctd.Fields) != len(cand.retTids) {
+			return nil
+		}
+		for i, rt := range cand.retTids {
+			if !typesCompatForInline(l, ctd.Fields[i].Type, rt, cand.hasRTTIOp) {
+				return nil
+			}
+		}
+		_ = cdecl
+		return cand
+	}
+	calIsVoid := isVoidTypeForInline(l, cand.retTid)
+	if callIsVoid != calIsVoid {
+		return nil
+	}
+	if !callIsVoid && !typesCompatForInline(l, v.Type, cand.retTid, cand.hasRTTIOp) {
+		return nil
+	}
+	_ = cdecl
+	return cand
+}
+
+func callerHasEligibleCall(l *opsLowerer, caller *mir.Func, cdecl *backend.FuncDecl, cands map[string]*smallInlineCand) bool {
+	hasDefer := funcHasDeferOrEHOp(caller)
+	for bi := range caller.Blocks {
+		for _, vid := range caller.Blocks[bi].Values {
+			if canLowerMathBitcastCall(l, caller, vid) {
+				return true
+			}
+			if _, ok := matchLittleEndianBinaryCall(l, caller, vid); ok {
+				return true
+			}
+			if canInlineCallSite(l, caller, cdecl, bi, vid, cands, hasDefer) != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func inlineCallsIntoFunc(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, cands map[string]*smallInlineCand, maxAdd int) (*mir.Func, bool) {
+	hasDefer := funcHasDeferOrEHOp(orig)
+	rw := newFuncRewriter(l, orig, decl, false)
+	addedVals := 0
+	didAny := false
+
+	inlineAtSite := func(callVid mir.ValueID, callVal *mir.Value, origArgs []mir.ValueID, cand *smallInlineCand) {
+		cal := cand.fn
+		entryMem := rw.curMem
+		nData := len(origArgs) - 1
+		callArgs := make([]mir.ValueID, nData)
+		for k := 0; k < nData; k++ {
+			callArgs[k] = rw.dataArg(origArgs[k])
+		}
+
+		// Map callee ValueIDs -> rewritten ValueIDs in caller.
+		calValMap := make([]mir.ValueID, len(cal.Values))
+		calMemMap := make([]mir.ValueID, len(cal.Values))
+		for i := range calValMap {
+			calValMap[i] = mir.NoValue
+			calMemMap[i] = mir.NoValue
+		}
+
+		// Hoist callee block-0 OpAlloc slots to caller entry block & zero-init at call site
+		// (critical for correctness when the call site executes inside a caller loop!).
+		for _, avID := range cand.entryAllocs {
+			av := &cal.Values[avID]
+			var align int64
+			if av.AuxInt < 0 {
+				align = -av.AuxInt
+			}
+			// Since we explicitly zero-init hoisted below at the call site, mark
+			// FlagNoZeroInit to prevent a redundant bb0 zero-init (LowerGCShadow
+			// will clear FlagNoZeroInit automatically if it becomes a GC range root).
+			hoistFlags := av.Flags
+			if (av.Flags & mir.FlagNoZeroInit) == 0 {
+				hoistFlags |= mir.FlagNoZeroInit
+			}
+			hoisted := rw.emitEntryAllocaFlags(av.Type, align, av.AuxSym, hoistFlags)
+			calValMap[avID] = hoisted
+			if (av.Flags&mir.FlagNoZeroInit) == 0 && !isEntryAllocaOverwrittenBeforeRead(cal, avID) {
+				p := l.physOf(av.Type)
+				if p.size > 0 {
+					if p.size <= 64 {
+						z := rw.emitConstNil(av.Type)
+						rw.emitStore(hoisted, z)
+					} else {
+						szV := rw.emitConstInt(l.tidI64, p.size)
+						alV := rw.emitConstInt(l.tidI64, p.align)
+						rw.emitIntrinsic("llgo2.memzero", l.tidVoid, hoisted, szV, alV)
+					}
+				}
+			}
+			calMemMap[avID] = rw.curMem
+		}
+		entryMemAfterZero := rw.curMem
+
+		calDataArg := func(cv mir.ValueID) mir.ValueID {
+			if int(cv) < len(calValMap) && calValMap[cv] != mir.NoValue {
+				return calValMap[cv]
+			}
+			var typ hir.TypeID
+			if int(cv) < len(cal.Values) {
+				typ = cal.Values[cv].Type
+			}
+			return rw.emitConstNil(typ)
+		}
+		calMemArg := func(cv mir.ValueID) mir.ValueID {
+			if int(cv) < len(calMemMap) && calMemMap[cv] != mir.NoValue {
+				return calMemMap[cv]
+			}
+			return rw.curMem
+		}
+
+		callIsVoid := isVoidTypeForInline(l, callVal.Type)
+		stampRetTupleType := func(rv mir.ValueID) {
+			if !callIsVoid && rv != mir.NoValue && int(rv) < len(rw.fn.Values) &&
+				rw.fn.Values[rv].Op == mir.OpPackTuple && rw.fn.Values[rv].Type == 0 {
+				rw.fn.Values[rv].Type = callVal.Type
+			}
+		}
+
+		// Fast path: single-block callee ending in TermReturn -> splice straight into rw.curBlk!
+		if len(cand.rpo) == 1 && !cand.b0HasPred && cal.Blocks[0].Term == mir.TermReturn {
+			cb := &cal.Blocks[0]
+			for _, cvid := range cb.Values {
+				cv := &cal.Values[cvid]
+				if cand.entryAllocSet[cvid] {
+					cargs := cal.ValueArgs(cvid)
+					if len(cargs) > 0 {
+						calMemMap[cvid] = calMemArg(cargs[len(cargs)-1])
+					} else {
+						calMemMap[cvid] = entryMemAfterZero
+					}
+					continue
+				}
+				switch cv.Op {
+				case mir.OpInitMem:
+					calValMap[cvid] = entryMemAfterZero
+					calMemMap[cvid] = entryMemAfterZero
+				case mir.OpParam:
+					pi := int(cv.AuxInt)
+					if pi >= 0 && pi < len(callArgs) {
+						calValMap[cvid] = callArgs[pi]
+					}
+				default:
+					cargs := cal.ValueArgs(cvid)
+					if canLowerMathBitcastCall(l, cal, cvid) {
+						bc := rw.emit(mir.OpIntrinsic, cv.Type, -1, "llgo2.bitcast", 0, calDataArg(cargs[0]), calMemArg(cargs[1]))
+						calValMap[cvid] = bc
+						calMemMap[cvid] = bc
+						continue
+					}
+					if leInfo, ok := matchLittleEndianBinaryCall(l, cal, cvid); ok {
+						var vv mir.ValueID
+						if leInfo.isPut {
+							vv = calDataArg(leInfo.valArg)
+						}
+						rv, rm := emitLoweredLittleEndianBinary(rw, l, cv.Type, leInfo, calDataArg(leInfo.sliceArg), vv, calMemArg(leInfo.memArg))
+						calValMap[cvid] = rv
+						calMemMap[cvid] = rm
+						continue
+					}
+					newArgs := make([]mir.ValueID, len(cargs))
+					reqMem := cv.Op.RequiresMem()
+					for j, a := range cargs {
+						if reqMem && j == len(cargs)-1 {
+							newArgs[j] = calMemArg(a)
+						} else {
+							newArgs[j] = calDataArg(a)
+						}
+					}
+					id := rw.emit(cv.Op, cv.Type, cv.AuxInt, cv.AuxSym, cv.Flags, newArgs...)
+					calValMap[cvid] = id
+					if cv.Op.ProducesMem() || (cv.Flags&mir.FlagIsMem) != 0 {
+						calMemMap[cvid] = id
+					}
+				}
+			}
+			retMem := entryMemAfterZero
+			if cb.TermMem != mir.NoValue {
+				retMem = calMemArg(cb.TermMem)
+			}
+			rw.curMem = retMem
+			rw.memMap[callVid] = retMem
+			if cb.RetVal != mir.NoValue {
+				rv := calDataArg(cb.RetVal)
+				stampRetTupleType(rv)
+				rw.valMap[callVid] = rv
+			} else {
+				rw.valMap[callVid] = mir.NoValue
+			}
+			return
+		}
+
+		// Multi-block callee splicing.
+		calBlkMap := make([]mir.BlockID, len(cal.Blocks))
+		for _, cbi := range cand.rpo {
+			if cbi == 0 && !cand.b0HasPred {
+				calBlkMap[0] = rw.curBlk
+			} else {
+				calBlkMap[cbi] = rw.newSubBlock("inl." + cal.Blocks[cbi].Label)
+			}
+		}
+		if cand.b0HasPred {
+			rw.setJump(rw.curBlk, calBlkMap[0])
+		}
+		afterBB := rw.newSubBlock("inl.cont")
+
+		type calPendingPhi struct {
+			calVid mir.ValueID
+			newVid mir.ValueID
+			calBlk int
+			isMem  bool
+		}
+		var calPhis []calPendingPhi
+		type retSite struct {
+			blk    mir.BlockID
+			retVal mir.ValueID
+			retMem mir.ValueID
+		}
+		var retSites []retSite
+
+		for _, cbi := range cand.rpo {
+			cb := &cal.Blocks[cbi]
+			rw.curBlk = calBlkMap[cbi]
+			if cbi == 0 {
+				rw.curMem = entryMemAfterZero
+			} else {
+				rw.curMem = entryMem
+			}
+			for _, cvid := range cb.Values {
+				cv := &cal.Values[cvid]
+				if cand.entryAllocSet[cvid] {
+					cargs := cal.ValueArgs(cvid)
+					if len(cargs) > 0 {
+						calMemMap[cvid] = calMemArg(cargs[len(cargs)-1])
+					} else {
+						calMemMap[cvid] = entryMemAfterZero
+					}
+					continue
+				}
+				switch cv.Op {
+				case mir.OpInitMem:
+					calValMap[cvid] = entryMemAfterZero
+					calMemMap[cvid] = entryMemAfterZero
+				case mir.OpParam:
+					pi := int(cv.AuxInt)
+					if pi >= 0 && pi < len(callArgs) {
+						calValMap[cvid] = callArgs[pi]
+					}
+				case mir.OpPhi:
+					isMem := (cv.Flags & mir.FlagIsMem) != 0
+					var flags mir.ValueFlags
+					if isMem {
+						flags = mir.FlagIsMem
+					}
+					id := rw.emit(mir.OpPhi, cv.Type, cv.AuxInt, cv.AuxSym, flags)
+					calValMap[cvid] = id
+					if isMem {
+						calMemMap[cvid] = id
+					}
+					calPhis = append(calPhis, calPendingPhi{
+						calVid: cvid,
+						newVid: id,
+						calBlk: cbi,
+						isMem:  isMem,
+					})
+				default:
+					cargs := cal.ValueArgs(cvid)
+					if canLowerMathBitcastCall(l, cal, cvid) {
+						bc := rw.emit(mir.OpIntrinsic, cv.Type, -1, "llgo2.bitcast", 0, calDataArg(cargs[0]), calMemArg(cargs[1]))
+						calValMap[cvid] = bc
+						calMemMap[cvid] = bc
+						continue
+					}
+					if leInfo, ok := matchLittleEndianBinaryCall(l, cal, cvid); ok {
+						var vv mir.ValueID
+						if leInfo.isPut {
+							vv = calDataArg(leInfo.valArg)
+						}
+						rv, rm := emitLoweredLittleEndianBinary(rw, l, cv.Type, leInfo, calDataArg(leInfo.sliceArg), vv, calMemArg(leInfo.memArg))
+						calValMap[cvid] = rv
+						calMemMap[cvid] = rm
+						continue
+					}
+					newArgs := make([]mir.ValueID, len(cargs))
+					reqMem := cv.Op.RequiresMem()
+					for j, a := range cargs {
+						if reqMem && j == len(cargs)-1 {
+							newArgs[j] = calMemArg(a)
+						} else {
+							newArgs[j] = calDataArg(a)
+						}
+					}
+					id := rw.emit(cv.Op, cv.Type, cv.AuxInt, cv.AuxSym, cv.Flags, newArgs...)
+					calValMap[cvid] = id
+					if cv.Op.ProducesMem() || (cv.Flags&mir.FlagIsMem) != 0 {
+						calMemMap[cvid] = id
+					}
+				}
+			}
+
+			switch cb.Term {
+			case mir.TermJump:
+				if len(cb.Succs) >= 1 {
+					rw.setJump(calBlkMap[cbi], calBlkMap[cb.Succs[0]])
+				}
+			case mir.TermBranch:
+				if len(cb.Succs) >= 2 {
+					s0 := cb.Succs[0]
+					s1 := cb.Succs[1]
+					if s0 == s1 {
+						rw.setJump(calBlkMap[cbi], calBlkMap[s0])
+					} else {
+						rw.setBranch(calBlkMap[cbi], calDataArg(cb.Cond), calBlkMap[s0], calBlkMap[s1])
+					}
+				}
+			case mir.TermReturn:
+				if cbi < len(cand.alwaysPanics) && cand.alwaysPanics[cbi] {
+					rw.setUnreachable(calBlkMap[cbi])
+					break
+				}
+				rm := entryMemAfterZero
+				if cb.TermMem != mir.NoValue {
+					rm = calMemArg(cb.TermMem)
+				}
+				rv := mir.NoValue
+				if cb.RetVal != mir.NoValue {
+					rv = calDataArg(cb.RetVal)
+					stampRetTupleType(rv)
+				}
+				retSites = append(retSites, retSite{blk: calBlkMap[cbi], retVal: rv, retMem: rm})
+				rw.setJump(calBlkMap[cbi], afterBB)
+			case mir.TermUnreachable:
+				rw.setUnreachable(calBlkMap[cbi])
+			}
+		}
+
+		// Patch callee OpPhi arguments matching the exact Preds order on calBlkMap[cp.calBlk].
+		for _, cp := range calPhis {
+			cb := &cal.Blocks[cp.calBlk]
+			origPhiArgs := cal.ValueArgs(cp.calVid)
+			newPreds := rw.fn.Blocks[calBlkMap[cp.calBlk]].Preds
+			newArgs := make([]mir.ValueID, len(newPreds))
+			// Build lookup from mapped predecessor BlockID -> callee incoming arg.
+			// Track matched indices in case of multiple edges.
+			used := make([]bool, len(cb.Preds))
+			for ni, np := range newPreds {
+				found := false
+				for oi, op := range cb.Preds {
+					if used[oi] || int(op) >= len(cand.inRPO) || !cand.inRPO[op] {
+						continue
+					}
+					if calBlkMap[op] == np && oi < len(origPhiArgs) {
+						used[oi] = true
+						if cp.isMem {
+							newArgs[ni] = calMemArg(origPhiArgs[oi])
+						} else {
+							newArgs[ni] = calDataArg(origPhiArgs[oi])
+						}
+						found = true
+						break
+					}
+				}
+				if !found {
+					if cp.isMem {
+						newArgs[ni] = entryMemAfterZero
+					} else {
+						newArgs[ni] = rw.emitIn(np, mir.OpConstNil, rw.fn.Values[cp.newVid].Type, 0, "", 0)
+					}
+				}
+			}
+			pv := &rw.fn.Values[cp.newVid]
+			pv.ArgOff = uint32(len(rw.fn.Args))
+			pv.ArgLen = uint16(len(newArgs))
+			rw.fn.Args = append(rw.fn.Args, newArgs...)
+		}
+
+		// Wire afterBB continuation.
+		rw.setCurBlock(afterBB)
+		switch len(retSites) {
+		case 0:
+			rw.setUnreachable(afterBB)
+			rw.curMem = entryMemAfterZero
+			rw.memMap[callVid] = entryMemAfterZero
+			if !callIsVoid {
+				rw.valMap[callVid] = rw.emitConstNil(callVal.Type)
+			}
+		case 1:
+			rw.curMem = retSites[0].retMem
+			rw.memMap[callVid] = retSites[0].retMem
+			if !callIsVoid {
+				v := retSites[0].retVal
+				if v == mir.NoValue {
+					v = rw.emitConstNil(callVal.Type)
+				}
+				rw.valMap[callVid] = v
+			}
+		default:
+			memIncs := make([]phiIncoming, len(retSites))
+			for k, rs := range retSites {
+				memIncs[k] = phiIncoming{val: rs.retMem, blk: rs.blk}
+			}
+			mPhi := rw.emitPhiAt(afterBB, l.tidVoid, true, memIncs...)
+			rw.curMem = mPhi
+			rw.memMap[callVid] = mPhi
+			if !callIsVoid {
+				valIncs := make([]phiIncoming, len(retSites))
+				for k, rs := range retSites {
+					v := rs.retVal
+					if v == mir.NoValue {
+						v = rw.emitIn(rs.blk, mir.OpConstNil, callVal.Type, 0, "", 0)
+					}
+					valIncs[k] = phiIncoming{val: v, blk: rs.blk}
+				}
+				vPhi := rw.emitPhiAt(afterBB, callVal.Type, false, valIncs...)
+				rw.valMap[callVid] = vPhi
+			}
+		}
+	}
+
+	order := rw.rpoOrder()
+	for _, bi := range order {
+		ob := &orig.Blocks[bi]
+		rw.origBlk = bi
+		rw.curBlk = rw.blockEntry[bi]
+		rw.curMem = rw.newV0
+
+		for _, vid := range ob.Values {
+			v := &orig.Values[vid]
+			rw.curLine = v.Line
+			origArgs := orig.ValueArgs(vid)
+			if v.Op.RequiresMem() && len(origArgs) > 0 {
+				rw.curMem = rw.memArg(origArgs[len(origArgs)-1])
+			}
+
+			switch v.Op {
+			case mir.OpInitMem:
+				id := rw.emit(mir.OpInitMem, v.Type, 0, "", mir.FlagIsMem)
+				rw.newV0 = id
+				rw.valMap[vid] = id
+				rw.memMap[vid] = id
+
+			case mir.OpPhi:
+				isMem := (v.Flags & mir.FlagIsMem) != 0
+				var flags mir.ValueFlags
+				if isMem {
+					flags = mir.FlagIsMem
+				}
+				id := rw.emit(mir.OpPhi, v.Type, v.AuxInt, v.AuxSym, flags)
+				rw.valMap[vid] = id
+				if isMem {
+					rw.memMap[vid] = id
+				}
+				rw.pendingPhis = append(rw.pendingPhis, pendingPhi{
+					oldVid: vid,
+					newVid: id,
+					oldBlk: bi,
+					isMem:  isMem,
+				})
+
+			case mir.OpCall:
+				if canLowerMathBitcastCall(l, orig, vid) {
+					bc := rw.emitIntrinsic("llgo2.bitcast", v.Type, rw.dataArg(origArgs[0]))
+					rw.valMap[vid] = bc
+					rw.memMap[vid] = bc
+					didAny = true
+					continue
+				}
+				if leInfo, ok := matchLittleEndianBinaryCall(l, orig, vid); ok {
+					var vv mir.ValueID
+					if leInfo.isPut {
+						vv = rw.dataArg(leInfo.valArg)
+					}
+					rv, rm := emitLoweredLittleEndianBinary(rw, l, v.Type, leInfo, rw.dataArg(leInfo.sliceArg), vv, rw.memArg(leInfo.memArg))
+					rw.valMap[vid] = rv
+					rw.memMap[vid] = rm
+					didAny = true
+					continue
+				}
+				if cand := canInlineCallSite(l, orig, decl, bi, vid, cands, hasDefer); cand != nil {
+					allowTiny := cand.isTinyLeaf && addedVals < maxAdd*3 && len(rw.fn.Values) < 16000
+					if allowTiny || (addedVals < maxAdd && len(rw.fn.Values) < 12000) {
+						inlineAtSite(vid, v, origArgs, cand)
+						if cand.isTinyLeaf {
+							addedVals += 4
+						} else {
+							addedVals += len(cand.fn.Values)
+						}
+						didAny = true
+						continue
+					}
+				}
+				rw.copyOp(vid, v, origArgs)
+
+			default:
+				rw.copyOp(vid, v, origArgs)
+			}
+		}
+	}
+
+	if !didAny {
+		return orig, false
+	}
+	return rw.finalize(), true
+}

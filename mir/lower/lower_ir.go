@@ -14,10 +14,11 @@ import (
 
 // OpsOptions configures pure-Go high-level MIR -> Core-IR lowering.
 type OpsOptions struct {
-	OptLevel         backend.OptLevel
-	EmitBitcode      bool
-	HasWPD           bool
-	FloatToUint32Sat bool
+	OptLevel          backend.OptLevel
+	EmitBitcode       bool
+	HasWPD            bool
+	FloatToUint32Sat  bool
+	LowerPreemptCheck bool
 }
 
 // opsLowerer holds per-unit type/global/decl interning state for LowerOps.
@@ -843,10 +844,12 @@ type funcRewriter struct {
 	termMemOverride map[int]mir.ValueID
 
 	// Precomputed analyses over orig (populated only when elideLoads is requested).
-	elidedLoadSrc map[mir.ValueID]mir.ValueID // elided large-agg OpLoad -> original srcPtr oldVid
-	valUseCount   []uint32
-	origBlockOf   []int
-	origPosInBlk  []int
+	elidedLoadSrc   map[mir.ValueID]mir.ValueID // elided large-agg OpLoad -> original srcPtr oldVid
+	elidedNilChecks map[mir.ValueID]bool        // dominator-proved redundant OpNilCheck / OpCallClosure
+	rotateCompShift map[mir.ValueID]mir.ValueID // complementary rotate shift OpShl/OpShr -> masked shift count oldVid
+	valUseCount     []uint32
+	origBlockOf     []int
+	origPosInBlk    []int
 
 	// Active cursor while rewriting origBlk.
 	origBlk int
@@ -896,8 +899,11 @@ func newFuncRewriter(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, elid
 	}
 	if elideLoads {
 		// Precompute value use counts and detect elidable large-aggregate loads for
-		// OpMakeInterface and OpCmpEq/OpCmpNeq.
+		// OpMakeInterface and OpCmpEq/OpCmpNeq, plus dominator-tree redundant nil checks
+		// and unsigned rotate shift idioms.
 		rw.analyzeElidedLoads()
+		rw.analyzeRotateShifts()
+		rw.elidedNilChecks = computeElidedNilChecks(l, orig, decl)
 	}
 	return rw
 }

@@ -83,6 +83,10 @@ func funcNeedsOpsLowering(l *opsLowerer, fn *mir.Func) bool {
 			mir.OpCoroSuspend, mir.OpCopy, mir.OpClear,
 			mir.OpUnsafeAdd, mir.OpUnsafeSlice, mir.OpUnsafeData, mir.OpUnsafeString:
 			return true
+		case mir.OpPreemptCheck:
+			if l.opts.LowerPreemptCheck && l.ti.isNativeGoGC {
+				return true
+			}
 		case mir.OpAdd, mir.OpSub, mir.OpMul:
 			if _, isC := l.complexElemTid(v.Type); isC {
 				return true
@@ -432,7 +436,9 @@ func (rw *funcRewriter) rewrite() *mir.Func {
 				rw.memMap[vid] = rw.curMem
 
 			case mir.OpNilCheck:
-				rw.lowerNilCheck(v, origArgs, bi)
+				if !rw.elidedNilChecks[vid] {
+					rw.lowerNilCheck(v, origArgs, bi)
+				}
 
 			case mir.OpMakeClosure:
 				res := rw.lowerMakeClosure(v, origArgs)
@@ -485,7 +491,7 @@ func (rw *funcRewriter) rewrite() *mir.Func {
 				}
 
 			case mir.OpShl, mir.OpShr:
-				if res, handled := rw.lowerIntShift(v, origArgs); handled {
+				if res, handled := rw.lowerIntShift(vid, v, origArgs); handled {
 					rw.valMap[vid] = res
 				} else {
 					rw.copyOp(vid, v, origArgs)
@@ -507,7 +513,11 @@ func (rw *funcRewriter) rewrite() *mir.Func {
 				}
 
 			case mir.OpCallClosure:
-				if res, handled := rw.lowerCallClosure(v, origArgs); handled {
+				if rw.elidedNilChecks[vid] {
+					vc := *v
+					vc.Flags |= mir.FlagNonNil
+					rw.copyOp(vid, &vc, origArgs)
+				} else if res, handled := rw.lowerCallClosure(v, origArgs); handled {
 					if res != mir.NoValue {
 						rw.valMap[vid] = res
 					}
@@ -554,6 +564,21 @@ func (rw *funcRewriter) rewrite() *mir.Func {
 				}
 				if v.Op.ProducesMem() {
 					rw.memMap[vid] = rw.curMem
+				}
+
+			case mir.OpPreemptCheck:
+				if rw.l.opts.LowerPreemptCheck && rw.l.ti.isNativeGoGC {
+					// Proven call-free countable inner loops (tagged by mir/pass
+					// StripMining with AuxInt > 0) omit per-iteration preemption
+					// polls at -O2+ (parity with backend/llvm/cshim_emit.cpp:2113).
+					if v.AuxInt > 0 && rw.l.opts.OptLevel >= backend.OptO2 {
+						rw.memMap[vid] = rw.curMem
+					} else {
+						rw.lowerPreemptCheck()
+						rw.memMap[vid] = rw.curMem
+					}
+				} else {
+					rw.copyOp(vid, v, origArgs)
 				}
 
 			default:
@@ -633,6 +658,37 @@ func (rw *funcRewriter) lowerNilCheck(v *mir.Value, origArgs []mir.ValueID, orig
 		trapSym = "__llgo2_panic_wrap"
 	}
 	rw.emitTrapIf(isNull, trapSym, nil, "nil")
+}
+
+// lowerPreemptCheck lowers OpPreemptCheck on native Go GC targets into an inline
+// relaxed atomic load of __llgo2_gc_stw_active guarding a cold __llgo2_gc_safepoint
+// call BEFORE LowerGCShadow runs. This keeps the hot loop free of active safepoints
+// so LowerGCShadow sinks dead-slot nulling and GC root stores into the cold slow block.
+func (rw *funcRewriter) lowerPreemptCheck() {
+	l := rw.l
+	l.ensureExternGlobal("__llgo2_gc_stw_active", l.tidI32)
+	l.ensureExternDecl("__llgo2_gc_safepoint", nil, nil)
+	stwAddr := rw.emitGlobalAddr("__llgo2_gc_stw_active", l.tidUnsafePtr, 0)
+	stwVal := rw.emitIntrinsic("llgo2.atomic.load.32.mono", l.tidI32, stwAddr)
+	nz := rw.emit(mir.OpCmpNeq, l.tidBool, 0, "", 0, stwVal, rw.emitConstInt(l.tidI32, 0))
+
+	fastBB := rw.curBlk
+	fastMem := rw.curMem
+	slowBB := rw.newSubBlock("preempt.slow")
+	contBB := rw.newSubBlock("preempt.cont")
+	rw.setBranch(fastBB, nz, slowBB, contBB)
+
+	rw.curBlk = slowBB
+	rw.curMem = fastMem
+	rw.emitCall("__llgo2_gc_safepoint", l.tidVoid)
+	slowMem := rw.curMem
+	rw.setJump(slowBB, contBB)
+
+	rw.setCurBlock(contBB)
+	rw.curMem = rw.emitPhiAt(contBB, 0, true,
+		phiIncoming{blk: fastBB, val: fastMem},
+		phiIncoming{blk: slowBB, val: slowMem},
+	)
 }
 
 func (rw *funcRewriter) lowerMakeClosure(v *mir.Value, origArgs []mir.ValueID) mir.ValueID {

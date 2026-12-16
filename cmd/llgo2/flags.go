@@ -453,7 +453,7 @@ func parseCLIBuildFlags(sub string, cliArgs []string) (*cliBuildFlags, error) {
 	fs.BoolVar(&c.asanFlag, "asan", false, "enable LLVM AddressSanitizer (ASan) memory safety checks")
 	fs.BoolVar(&c.debugFlag, "g", false, "emit DWARF debug information")
 	fs.StringVar(&c.namedTarget, "target", "", "named target profile or JSON file (e.g. wasi, esp32c3, cortex-m4)")
-	fs.StringVar(&c.backendFlag, "backend", "auto", "codegen backend: auto, llvm, tier0")
+	fs.StringVar(&c.backendFlag, "backend", "auto", "codegen backend: auto, llvm, tier0, kova")
 	fs.StringVar(&c.tagsFlag, "tags", "", "comma- or space-separated list of additional build tags")
 	fs.StringVar(&c.gcFlagsFlag, "gcflags", "", "arguments to pass on each compiler invocation")
 	fs.StringVar(&c.ldFlagsFlag, "ldflags", "", "arguments to pass on each linker invocation")
@@ -629,6 +629,17 @@ func validateCLIFlags(c *cliBuildFlags) error {
 	}
 	if c.ltoPassPlugin != "" && c.lto.mode != "full" {
 		return fmt.Errorf("-lto-pass-plugin requires -lto=full")
+	}
+	if strings.EqualFold(c.backendFlag, "kova") {
+		if c.lto.Enabled() {
+			return fmt.Errorf("-lto is not supported with -backend=kova")
+		}
+		if c.raceFlag || c.asanFlag {
+			return fmt.Errorf("-race and -asan are not supported with -backend=kova")
+		}
+		if c.pgoGenFlag != "" {
+			return fmt.Errorf("-pgo-gen is not supported with -backend=kova")
+		}
 	}
 	if c.sizeFormat != "text" && c.sizeFormat != "json" {
 		return fmt.Errorf("invalid -size-format %q (expected text or json)", c.sizeFormat)
