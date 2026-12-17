@@ -259,17 +259,21 @@ func (fe *funcEmitter) emitSymAddr(sym string) int32 {
 		return fe.emit(bInst{kind: biPlain, op: OpSymAddr, ty: TyPtrAs0, extra: uint16(dbIdx), arg0: 0})
 	}
 	if fnIdx, ok := fe.e.funcIdxBySym[sym]; ok && !fe.e.mod.Funcs[fnIdx].IsExtern {
-		return fe.emit(bInst{kind: biPlain, op: OpSymAddr, ty: TyPtrAs0, extra: uint16(fnIdx), arg0: 1})
-	}
-	// On AArch64 Mach-O and ELF64, Kova natively lowers OP_SYM_ADDR on an
-	// external symbol to GOT_LOAD_PAGE21/GOT_LOAD_PAGEOFF12 (or ELF64
-	// ADR_GOT_PAGE/LD64_GOT_LO12_NC) with zero synthetic GOT slots.
-	if fe.e.tp.isAArch64 && !fe.e.tp.isWindows {
+		if fnIdx >= 0 && fnIdx <= 0xFFFF {
+			return fe.emit(bInst{kind: biPlain, op: OpSymAddr, ty: TyPtrAs0, extra: uint16(fnIdx), arg0: 1})
+		}
+	} else if fe.e.tp.isAArch64 && !fe.e.tp.isWindows {
+		// On AArch64 Mach-O and ELF64, Kova natively lowers OP_SYM_ADDR on an
+		// external symbol to GOT_LOAD_PAGE21/GOT_LOAD_PAGEOFF12 (or ELF64
+		// ADR_GOT_PAGE/LD64_GOT_LO12_NC) with zero synthetic GOT slots.
+		// Guard against 16-bit extra truncation when the module has >= 65,536
+		// functions; fall back cleanly to a local pointer-slot relocation above 0xFFFF.
 		fe.e.ensureRelocTargetSym(sym)
-		fnIdx := fe.e.funcIdxBySym[sym]
-		return fe.emit(bInst{kind: biPlain, op: OpSymAddr, ty: TyPtrAs0, extra: uint16(fnIdx), arg0: 1})
+		if fnIdx, ok := fe.e.funcIdxBySym[sym]; ok && fnIdx >= 0 && fnIdx <= 0xFFFF {
+			return fe.emit(bInst{kind: biPlain, op: OpSymAddr, ty: TyPtrAs0, extra: uint16(fnIdx), arg0: 1})
+		}
 	}
-	// Non-AArch64 / Windows fallback: load via synthetic local GOT rodata slot.
+	// Fallback (non-AArch64, Windows, or fnIdx > 0xFFFF): load via synthetic local GOT rodata slot.
 	gotIdx := fe.e.internGOTSlot(sym)
 	slotAddr := fe.emit(bInst{kind: biPlain, op: OpSymAddr, ty: TyPtrAs0, extra: uint16(gotIdx), arg0: 0})
 	return fe.emitLoadScalar(slotAddr, TyPtrAs0, false)

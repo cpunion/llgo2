@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"debug/macho"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,8 @@ import (
 	"github.com/xgo-dev/llgo2/backend/kova"
 	"github.com/xgo-dev/llgo2/driver"
 	"github.com/xgo-dev/llgo2/frontend"
+	"github.com/xgo-dev/llgo2/hir"
+	"github.com/xgo-dev/llgo2/mir"
 	"github.com/xgo-dev/llgo2/target"
 )
 
@@ -455,4 +458,175 @@ func main() {
 	if string(out) != want {
 		t.Fatalf("kova_blr output mismatch: got %q, want %q", string(out), want)
 	}
+}
+
+// TestFPD013_EmitSymAddrFnIdx16BitGuard verifies that AArch64 OpSymAddr
+// lowering guards against 16-bit KirInst extra truncation when a module reaches
+// >= 65,536 functions:
+//   - fnIdx == 65535 (0xFFFF) uses native OpSymAddr(arg0=1, extra=65535)
+//   - fnIdx == 65536 (0x10000) for either an external symbol or a defined
+//     function does NOT silently wrap to extra=0, and instead falls back to a
+//     local rodata pointer slot relocated by symbol name (`__kova_got_*`).
+func TestFPD013_EmitSymAddrFnIdx16BitGuard(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ptrTid := hir.TypeID(1)
+	types := []hir.TypeDesc{
+		{},
+		{Kind: hir.TypeUnsafePtr, Size: 8, Align: 8},
+	}
+
+	makeVoidFn := func(name string) *mir.Func {
+		fn := mir.NewFunc(name, spec)
+		fn.SetReturn(0, 0, 0)
+		return fn
+	}
+	makeAddrFn := func(name, sym string) *mir.Func {
+		fn := mir.NewFunc(name, spec)
+		fn.ResultTypes = []hir.TypeID{ptrTid}
+		addr := fn.Emit(0, mir.OpGlobalAddr, ptrTid, 0, sym, 0, 1)
+		fn.SetReturn(0, addr, 0)
+		return fn
+	}
+
+	// Subcase 1: 65,535 defined functions (indices 0..65534); first extern stub
+	// lands at fnIdx=65535 (native OpSymAddr), second extern stub lands at
+	// fnIdx=65536 (must fall back to __kova_got_* slot + OpLoad).
+	t.Run("extern_65535_native_vs_65536_fallback", func(t *testing.T) {
+		const nDef = 65535
+		funcs := make([]*mir.Func, nDef)
+		decls := make([]backend.FuncDecl, nDef)
+		funcs[0] = makeAddrFn("pkg.f0", "ext_sym_65535")
+		decls[0] = backend.FuncDecl{Sym: "pkg.f0", ResultTypes: []hir.TypeID{ptrTid}}
+		funcs[1] = makeAddrFn("pkg.f1", "ext_sym_65536")
+		decls[1] = backend.FuncDecl{Sym: "pkg.f1", ResultTypes: []hir.TypeID{ptrTid}}
+		for i := 2; i < nDef; i++ {
+			nm := fmt.Sprintf("pkg.f%d", i)
+			funcs[i] = makeVoidFn(nm)
+			decls[i] = backend.FuncDecl{Sym: nm}
+		}
+
+		unit := &backend.Unit{
+			PkgPath: "pkg",
+			Target:  spec,
+			Types:   types,
+			Decls:   decls,
+			Funcs:   funcs,
+		}
+		mod, _, err := kova.EmitKBCWithOpts(unit, backend.OptO2)
+		if err != nil {
+			t.Fatalf("EmitKBCWithOpts failed: %v", err)
+		}
+
+		// pkg.f0 -> native OpSymAddr(arg0=1, extra=65535) for ext_sym_65535.
+		foundNative := false
+		for _, ins := range mod.Funcs[0].Insts {
+			op := uint16(ins.OpFlags & 0xFFFF)
+			extra := uint16(ins.TyExtra >> 16)
+			if op == kova.OpSymAddr && ins.Arg0 == 1 && extra == 65535 {
+				foundNative = true
+			}
+			if op == kova.OpSymAddr && ins.Arg0 == 0 {
+				t.Fatalf("pkg.f0 (fnIdx=65535) unexpectedly used data-slot fallback instead of native OpSymAddr")
+			}
+		}
+		if !foundNative {
+			t.Fatalf("pkg.f0 did not emit native OpSymAddr(arg0=1, extra=65535)")
+		}
+		if len(mod.Funcs) <= 65535 || mod.Funcs[65535].Name != "ext_sym_65535" {
+			t.Fatalf("expected mod.Funcs[65535] == ext_sym_65535, len=%d", len(mod.Funcs))
+		}
+
+		// pkg.f1 -> fnIdx=65536 MUST NOT emit OpSymAddr(arg0=1, extra=0); must
+		// emit OpSymAddr(arg0=0, extra=gotIdx) + OpLoad targeting ext_sym_65536.
+		gotIdx := -1
+		sawLoad := false
+		for _, ins := range mod.Funcs[1].Insts {
+			op := uint16(ins.OpFlags & 0xFFFF)
+			extra := uint16(ins.TyExtra >> 16)
+			if op == kova.OpSymAddr && ins.Arg0 == 1 {
+				t.Fatalf("pkg.f1 (fnIdx=65536) silently truncated to OpSymAddr(arg0=1, extra=%d)", extra)
+			}
+			if op == kova.OpSymAddr && ins.Arg0 == 0 {
+				gotIdx = int(extra)
+			}
+			if op == kova.OpLoad {
+				sawLoad = true
+			}
+		}
+		if gotIdx < 0 || gotIdx >= len(mod.DataBlobs) || !sawLoad {
+			t.Fatalf("pkg.f1 missing data-slot fallback: gotIdx=%d sawLoad=%v blobs=%d", gotIdx, sawLoad, len(mod.DataBlobs))
+		}
+		blob := mod.DataBlobs[gotIdx]
+		if len(blob.Relocs) != 1 || blob.Relocs[0].TargetSym != "ext_sym_65536" {
+			t.Fatalf("pkg.f1 fallback blob %q has relocs %+v, want TargetSym=ext_sym_65536", blob.Name, blob.Relocs)
+		}
+	})
+
+	// Subcase 2: 65,537 defined functions (indices 0..65536); defined function
+	// at index 65535 uses native OpSymAddr while defined function at index
+	// 65536 falls back cleanly without wrapping to index 0.
+	t.Run("defined_65535_native_vs_65536_fallback", func(t *testing.T) {
+		const nDef = 65537
+		funcs := make([]*mir.Func, nDef)
+		decls := make([]backend.FuncDecl, nDef)
+		funcs[0] = makeAddrFn("pkg.d0", "pkg.d65535")
+		decls[0] = backend.FuncDecl{Sym: "pkg.d0", ResultTypes: []hir.TypeID{ptrTid}}
+		funcs[1] = makeAddrFn("pkg.d1", "pkg.d65536")
+		decls[1] = backend.FuncDecl{Sym: "pkg.d1", ResultTypes: []hir.TypeID{ptrTid}}
+		for i := 2; i < nDef; i++ {
+			nm := fmt.Sprintf("pkg.d%d", i)
+			funcs[i] = makeVoidFn(nm)
+			decls[i] = backend.FuncDecl{Sym: nm}
+		}
+
+		unit := &backend.Unit{
+			PkgPath: "pkg",
+			Target:  spec,
+			Types:   types,
+			Decls:   decls,
+			Funcs:   funcs,
+		}
+		mod, _, err := kova.EmitKBCWithOpts(unit, backend.OptO2)
+		if err != nil {
+			t.Fatalf("EmitKBCWithOpts failed: %v", err)
+		}
+
+		foundNative := false
+		for _, ins := range mod.Funcs[0].Insts {
+			op := uint16(ins.OpFlags & 0xFFFF)
+			extra := uint16(ins.TyExtra >> 16)
+			if op == kova.OpSymAddr && ins.Arg0 == 1 && extra == 65535 {
+				foundNative = true
+			}
+		}
+		if !foundNative {
+			t.Fatalf("pkg.d0 did not emit native OpSymAddr(arg0=1, extra=65535)")
+		}
+
+		gotIdx := -1
+		sawLoad := false
+		for _, ins := range mod.Funcs[1].Insts {
+			op := uint16(ins.OpFlags & 0xFFFF)
+			extra := uint16(ins.TyExtra >> 16)
+			if op == kova.OpSymAddr && ins.Arg0 == 1 {
+				t.Fatalf("pkg.d1 (defined fnIdx=65536) silently truncated to OpSymAddr(arg0=1, extra=%d)", extra)
+			}
+			if op == kova.OpSymAddr && ins.Arg0 == 0 {
+				gotIdx = int(extra)
+			}
+			if op == kova.OpLoad {
+				sawLoad = true
+			}
+		}
+		if gotIdx < 0 || gotIdx >= len(mod.DataBlobs) || !sawLoad {
+			t.Fatalf("pkg.d1 missing data-slot fallback: gotIdx=%d sawLoad=%v blobs=%d", gotIdx, sawLoad, len(mod.DataBlobs))
+		}
+		blob := mod.DataBlobs[gotIdx]
+		if len(blob.Relocs) != 1 || blob.Relocs[0].TargetSym != "pkg.d65536" {
+			t.Fatalf("pkg.d1 fallback blob %q has relocs %+v, want TargetSym=pkg.d65536", blob.Name, blob.Relocs)
+		}
+	})
 }
