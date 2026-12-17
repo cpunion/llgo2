@@ -32,10 +32,6 @@ type moduleEmitter struct {
 	strBlobIdx   map[string]int
 	gotBlobIdx   map[string]int
 
-	rel32Patches []pendingRel32
-	gotTargets   map[string]string
-	indTramps    map[string]bool
-
 	indTrampByKey  map[string]*funcProto
 	invBridgeByKey map[string]*invokeBridge
 	invBridgeSeq   int
@@ -52,25 +48,15 @@ func EmitKBC(unit *backend.Unit) (*KirModule, []byte, error) {
 // EmitKBCWithOpts translates a lowered Core-IR backend.Unit into a KIR module
 // tuned for optLevel and encodes it to Kova's .kbc v1 binary format.
 func EmitKBCWithOpts(unit *backend.Unit, optLevel backend.OptLevel) (*KirModule, []byte, error) {
-	mod, raw, _, err := emitKBCWithMeta(unit, optLevel)
-	return mod, raw, err
-}
-
-func emitKBCWithMeta(unit *backend.Unit, optLevel backend.OptLevel) (*KirModule, []byte, machoPatchMeta, error) {
 	tp, err := computeTargetProps(unit.Target)
 	if err != nil {
-		return nil, nil, machoPatchMeta{}, err
+		return nil, nil, err
 	}
 	e := newModuleEmitter(unit, tp, optLevel)
 	if err := e.emitAll(); err != nil {
-		return nil, nil, machoPatchMeta{}, err
+		return nil, nil, err
 	}
-	meta := machoPatchMeta{
-		Rel32:      e.rel32Patches,
-		GotTargets: e.gotTargets,
-		IndTramps:  e.indTramps,
-	}
-	return e.mod, EncodeKBC(e.mod), meta, nil
+	return e.mod, EncodeKBC(e.mod), nil
 }
 
 func newModuleEmitter(unit *backend.Unit, tp targetProps, optLevel backend.OptLevel) *moduleEmitter {
@@ -79,20 +65,20 @@ func newModuleEmitter(unit *backend.Unit, tp targetProps, optLevel backend.OptLe
 		modName = "llgo2_unit"
 	}
 	e := &moduleEmitter{
-		unit:          unit,
-		optLevel:      optLevel,
-		tp:            tp,
-		flat:          computeTypeFlatTable(unit.Types, unit.TypeGC, tp),
-		mod:           &KirModule{Name: modName},
-		declBySym:     make(map[string]*backend.FuncDecl, len(unit.Decls)),
-		declByGoName:  make(map[string]*backend.FuncDecl, len(unit.Decls)),
-		availExtSyms:  make(map[string]bool),
-		definedSyms:   make(map[string]bool, len(unit.Funcs)),
-		funcIdxBySym:  make(map[string]int, len(unit.Decls)+len(unit.Funcs)+32),
-		protos:        make(map[string]*funcProto, len(unit.Decls)+len(unit.Funcs)+32),
-		dataIdxBySym:  make(map[string]int, len(unit.Globals)+32),
-		strBlobIdx:    make(map[string]int),
-		gotBlobIdx:    make(map[string]int),
+		unit:           unit,
+		optLevel:       optLevel,
+		tp:             tp,
+		flat:           computeTypeFlatTable(unit.Types, unit.TypeGC, tp),
+		mod:            &KirModule{Name: modName},
+		declBySym:      make(map[string]*backend.FuncDecl, len(unit.Decls)),
+		declByGoName:   make(map[string]*backend.FuncDecl, len(unit.Decls)),
+		availExtSyms:   make(map[string]bool),
+		definedSyms:    make(map[string]bool, len(unit.Funcs)),
+		funcIdxBySym:   make(map[string]int, len(unit.Decls)+len(unit.Funcs)+32),
+		protos:         make(map[string]*funcProto, len(unit.Decls)+len(unit.Funcs)+32),
+		dataIdxBySym:   make(map[string]int, len(unit.Globals)+32),
+		strBlobIdx:     make(map[string]int),
+		gotBlobIdx:     make(map[string]int),
 		indTrampByKey:  make(map[string]*funcProto),
 		invBridgeByKey: make(map[string]*invokeBridge),
 	}
@@ -185,29 +171,12 @@ func (e *moduleEmitter) emitAll() error {
 		}
 	}
 
-	// 4. Ensure every DataBlob relocation target (both RelocAbsPtr and Mach-O
-	//    RelocRel32) exists in KirModule so Kova places it into the object's
-	//    symbol table. For Mach-O RelocRel32 blobs/bases/targets that are local
-	//    DataRodata, also set SymVisHidden (while keeping SymLinkLocal) so Kova
-	//    emits `_<name>` local N_SECT atom boundaries under MH_SUBSECTIONS_VIA_SYMBOLS.
+	// 4. Ensure every DataBlob relocation target (both Abs64 and Rel32) exists
+	//    in KirModule so Kova places it into the object's symbol table.
 	for i := 0; i < len(e.mod.DataBlobs); i++ {
 		db := e.mod.DataBlobs[i]
 		for _, rel := range db.Relocs {
 			e.ensureRelocTargetSym(rel.TargetSym)
-		}
-	}
-	for _, p := range e.rel32Patches {
-		e.ensureRelocTargetSym(p.TargetSym)
-		e.ensureRelocTargetSym(p.BaseSym)
-		if e.tp.isMachO {
-			for _, sym := range []string{p.BlobSym, p.BaseSym, p.TargetSym} {
-				if idx, ok := e.dataIdxBySym[sym]; ok {
-					db := e.mod.DataBlobs[idx]
-					if db.Kind == DataRodata && (db.SymFlags&SymLinkLocal) != 0 {
-						db.SymFlags |= SymVisHidden
-					}
-				}
-			}
 		}
 	}
 
@@ -293,8 +262,8 @@ func (e *moduleEmitter) emitDefinedGlobal(g *backend.GlobalDecl) (int, error) {
 					continue
 				}
 				if rel.Kind == backend.RelocRel32 {
-					if !e.tp.isMachO {
-						return -1, fmt.Errorf("kova: unsupported RelocRel32 on non-Mach-O target in global %s at offset %d", g.Sym, rel.Offset)
+					if !e.tp.isMachO && !e.tp.isELF {
+						return -1, fmt.Errorf("kova: unsupported RelocRel32 on target %s in global %s at offset %d", e.tp.kovaTarget, g.Sym, rel.Offset)
 					}
 					if int(rel.Offset)+4 > len(dataBytes) {
 						return -1, fmt.Errorf("kova: RelocRel32 offset %d out of bounds for global %s (%d bytes)", rel.Offset, g.Sym, len(dataBytes))
@@ -303,15 +272,17 @@ func (e *moduleEmitter) emitDefinedGlobal(g *backend.GlobalDecl) (int, error) {
 					if baseSym == "" {
 						baseSym = g.Sym
 					}
-					delta := int32(addend - rel.RelBaseAddend)
-					binary.LittleEndian.PutUint32(dataBytes[rel.Offset:rel.Offset+4], uint32(delta))
-					e.rel32Patches = append(e.rel32Patches, pendingRel32{
-						BlobSym:      g.Sym,
-						Offset:       rel.Offset,
-						TargetSym:    targetSym,
-						BaseSym:      baseSym,
-						TargetAddend: addend,
-						BaseAddend:   rel.RelBaseAddend,
+					delta := addend - rel.RelBaseAddend
+					if delta < -2147483648 || delta > 2147483647 {
+						return -1, fmt.Errorf("kova: RelocRel32 addend %d overflows int32 for global %s at offset %d", delta, g.Sym, rel.Offset)
+					}
+					binary.LittleEndian.PutUint32(dataBytes[rel.Offset:rel.Offset+4], uint32(int32(delta)))
+					relocs = append(relocs, KirDataReloc{
+						Offset:    rel.Offset,
+						TargetSym: targetSym,
+						Addend:    delta,
+						Kind:      DataRelocRel32,
+						BaseSym:   baseSym,
 					})
 					continue
 				}
@@ -425,11 +396,9 @@ func (e *moduleEmitter) ensureRelocTargetSym(sym string) {
 }
 
 // internGOTSlot creates a local 8-byte rodata pointer cell relocated to targetSym,
-// allowing code to load the address of any external global or external function.
-// On Darwin ARM64, patchMachOObject rewrites provably-dead slot loads into native
-// GOT_LOAD_PAGE21 / GOT_LOAD_PAGEOFF12; marking the slot SymLinkLocal|SymVisHidden
-// on Mach-O gives it an independent `_` atom boundary so ld64 -dead_strip removes
-// every unreferenced slot completely.
+// allowing non-AArch64/Windows targets to load the address of any external symbol.
+// On AArch64 Mach-O/ELF64, emitSymAddr lowers external symbols directly via
+// native KIR OP_SYM_ADDR -> GOT_LOAD_PAGE21/GOT_LOAD_PAGEOFF12 (or ADR_GOT_PAGE).
 func (e *moduleEmitter) internGOTSlot(targetSym string) int {
 	if idx, ok := e.gotBlobIdx[targetSym]; ok {
 		return idx
@@ -438,23 +407,14 @@ func (e *moduleEmitter) internGOTSlot(targetSym string) int {
 	e.gotSeq++
 	name := fmt.Sprintf("__kova_got_%d", e.gotSeq)
 	cell := make([]byte, e.tp.ptrSize)
-	kind := DataRodata
-	sflags := SymLinkLocal
-	if e.tp.isMachO {
-		sflags |= SymVisHidden
-		if e.gotTargets == nil {
-			e.gotTargets = make(map[string]string)
-		}
-		e.gotTargets[name] = targetSym
-	}
 	idx := len(e.mod.DataBlobs)
 	e.mod.DataBlobs = append(e.mod.DataBlobs, &KirDataBlob{
 		Name:     name,
-		Kind:     kind,
+		Kind:     DataRodata,
 		Align:    uint16(e.tp.ptrSize),
 		Bytes:    cell,
 		Relocs:   []KirDataReloc{{Offset: 0, TargetSym: targetSym, Addend: 0}},
-		SymFlags: sflags,
+		SymFlags: SymLinkLocal,
 	})
 	e.dataIdxBySym[name] = idx
 	e.gotBlobIdx[targetSym] = idx
@@ -783,21 +743,6 @@ func (e *moduleEmitter) getOrCreateIndirectTrampoline(hasEnv bool, paramTys, ret
 		fullAttrs = append(fullAttrs, PAttrNone)
 	}
 
-	// Work around Kova 1.3.4 regalloc missing callee.param_attrs ctx(k) in
-	// fixed_occ_reg: append trailing ctx(k) markers to RetAttrs after
-	// max(1, len(retTys)) leading PAttrNone entries so return 0..N-1 keep
-	// standard x0..x7/d0..d7 registers while Kova marks x20/x21 clobbered
-	// at every call site and saves them in the caller's prologue.
-	leadZeros := len(retTys)
-	if leadZeros == 0 {
-		leadZeros = 1
-	}
-	retAttrs := make([]uint32, leadZeros, leadZeros+2)
-	if hasEnv {
-		retAttrs = append(retAttrs, makeCtxAttr(0))
-	}
-	retAttrs = append(retAttrs, makeCtxAttr(1))
-
 	kf := &KirFunc{
 		Name:            name,
 		CC:              e.kirCallConv(cabi.CallConvGo),
@@ -806,7 +751,6 @@ func (e *moduleEmitter) getOrCreateIndirectTrampoline(hasEnv bool, paramTys, ret
 		RetTys:          append([]uint16(nil), retTys...),
 		SymFlags:        SymLinkLocal | SymNaked | SymNoInline,
 		ParamAttrs:      fullAttrs,
-		RetAttrs:        retAttrs,
 		FixedParamCount: -1,
 	}
 
@@ -885,12 +829,6 @@ func (e *moduleEmitter) getOrCreateIndirectTrampoline(hasEnv bool, paramTys, ret
 	}
 	e.protos[name] = fp
 	e.indTrampByKey[key] = fp
-	if e.tp.isMachO && e.tp.isAArch64 {
-		if e.indTramps == nil {
-			e.indTramps = make(map[string]bool)
-		}
-		e.indTramps[name] = true
-	}
 	return fp
 }
 
@@ -917,12 +855,12 @@ type invokeBridge struct {
 //   - `(ptr %out, ptr %pack) -> ()` when len(RetTys) > 1
 //
 // This cleanly solves three Kova 1.3.4 OP_INVOKE constraints in one place:
-//   1. OP_RET_VAL only accepts OP_CALL (not OP_INVOKE) for multi-return callees.
-//   2. Kova 1.3.4 omits M_INVOKE from prologue ctx(k) callee-save discovery.
-//   3. Pre-1.3.5 Kova binaries (before isel_invoke_inc_uses) omitted OP_INVOKE
-//      operands from isel_fusion total_uses, dropping fused OP_CONST_INT args;
-//      packing args into an OP_STACK_SLOT via OP_STORE guarantees total_uses is
-//      counted and OP_INVOKE only receives OP_STACK_SLOT pointers.
+//  1. OP_RET_VAL only accepts OP_CALL (not OP_INVOKE) for multi-return callees.
+//  2. Kova 1.3.4 omits M_INVOKE from prologue ctx(k) callee-save discovery.
+//  3. Pre-1.3.5 Kova binaries (before isel_invoke_inc_uses) omitted OP_INVOKE
+//     operands from isel_fusion total_uses, dropping fused OP_CONST_INT args;
+//     packing args into an OP_STACK_SLOT via OP_STORE guarantees total_uses is
+//     counted and OP_INVOKE only receives OP_STACK_SLOT pointers.
 func (e *moduleEmitter) getOrCreateInvokeBridge(callee *funcProto, retLeaves []flatLeaf) *invokeBridge {
 	var kb strings.Builder
 	fmt.Fprintf(&kb, "%d|", callee.KirFuncIdx)

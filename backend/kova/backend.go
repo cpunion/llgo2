@@ -84,7 +84,7 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 		EnableGCShadow:    true,
 	})
 
-	_, kbcBytes, machoMeta, err := emitKBCWithMeta(lowered, opts.OptLevel)
+	_, kbcBytes, err := EmitKBCWithOpts(lowered, opts.OptLevel)
 	if err != nil {
 		return nil, fmt.Errorf("kova: emit kbc (%s): %w", unit.PkgPath, err)
 	}
@@ -108,12 +108,6 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 	objBytes, err := b.compileKBCToObject(kbcBytes, kovaTarget, opts.OptLevel, unit.PkgPath)
 	if err != nil {
 		return nil, err
-	}
-	if info.IsMachO() && (len(machoMeta.Rel32) > 0 || len(machoMeta.GotTargets) > 0 || len(machoMeta.IndTramps) > 0) {
-		objBytes, err = patchMachOObject(objBytes, machoMeta)
-		if err != nil {
-			return nil, fmt.Errorf("kova (%s): %w", unit.PkgPath, err)
-		}
 	}
 	res.Object = objBytes
 	return res, nil

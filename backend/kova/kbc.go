@@ -1,9 +1,9 @@
 // Package kova implements llgo2's pure-Go 1.20 Kova backend (-backend=kova).
 //
 // It runs llgo2's unified pure-Go Core-IR lowering pipeline (mir/lower.LowerUnit
-// with DisableRel32 and EnableGCShadow), translates the resulting Core-IR into
-// Kova's compact KIR v0.1 binary format (.kbc), and compiles to native object
-// files via in-process libkova (dlopen when available) or the kova CLI.
+// with EnableGCShadow), translates the resulting Core-IR into Kova's compact
+// KIR v0.1 binary format (.kbc), and compiles to native object files via
+// in-process libkova (dlopen when available) or the kova CLI.
 package kova
 
 import "encoding/binary"
@@ -18,6 +18,13 @@ const (
 	kbcFlagHasEHPersonality uint32 = 1 << 2
 	kbcFlagHasWave7Meta     uint32 = 1 << 3
 	kbcFlagHasEHClauses     uint32 = 1 << 4
+	kbcFlagHasDataRelocExt  uint32 = 1 << 5
+)
+
+// DataRelocKind values (matching kova/ir/types.taut DataRelocKind).
+const (
+	DataRelocAbs64 uint8 = 0
+	DataRelocRel32 uint8 = 1
 )
 
 // KIR v0.1 primitive / pointer / SIMD type IDs (matching kova/ir/types.taut).
@@ -159,14 +166,15 @@ const (
 	OpRetVal       uint16 = 51
 	OpCallIndirect uint16 = 52
 
-	OpJmp         uint16 = 60
-	OpBr          uint16 = 61
-	OpSwitch      uint16 = 62
-	OpTailCall    uint16 = 63
-	OpRet         uint16 = 64
-	OpTrap        uint16 = 65
-	OpUnreachable uint16 = 66
-	OpInvoke      uint16 = 67
+	OpJmp              uint16 = 60
+	OpBr               uint16 = 61
+	OpSwitch           uint16 = 62
+	OpTailCall         uint16 = 63
+	OpRet              uint16 = 64
+	OpTrap             uint16 = 65
+	OpUnreachable      uint16 = 66
+	OpInvoke           uint16 = 67
+	OpTailCallIndirect uint16 = 68
 
 	OpFAdd   uint16 = 70
 	OpFSub   uint16 = 71
@@ -307,11 +315,13 @@ type KirBlock struct {
 	Flags      uint32
 }
 
-// KirDataReloc is an absolute pointer relocation inside a DataBlob.
+// KirDataReloc is a symbolic relocation inside a DataBlob (Abs64 or Rel32).
 type KirDataReloc struct {
 	Offset    uint32
 	TargetSym string
 	Addend    int64
+	Kind      uint8  // DataRelocAbs64 (0) or DataRelocRel32 (1)
+	BaseSym   string // empty for Abs64; subtracted base symbol for Rel32
 }
 
 // KirDataBlob describes a static data global (.rodata, .data, .bss, .tdata).
@@ -373,6 +383,7 @@ func EncodeKBC(m *KirModule) []byte {
 	hasEHP := false
 	hasW7 := false
 	hasEHC := false
+	hasDRE := false
 
 	for _, f := range m.Funcs {
 		if f.SymFlags != 0 || len(f.ParamAttrs) > 0 || len(f.RetAttrs) > 0 || f.FixedParamCount >= 0 {
@@ -391,6 +402,12 @@ func EncodeKBC(m *KirModule) []byte {
 	for _, db := range m.DataBlobs {
 		if len(db.Relocs) > 0 {
 			hasExt = true
+			for _, dr := range db.Relocs {
+				if dr.Kind != DataRelocAbs64 || dr.BaseSym != "" {
+					hasDRE = true
+					break
+				}
+			}
 		}
 		if db.SymFlags != 0 {
 			hasDSF = true
@@ -415,6 +432,9 @@ func EncodeKBC(m *KirModule) []byte {
 	}
 	if hasEHC {
 		flags |= kbcFlagHasEHClauses
+	}
+	if hasDRE {
+		flags |= kbcFlagHasDataRelocExt
 	}
 
 	// Pre-size output buffer generously to minimize reallocations.
@@ -493,7 +513,7 @@ func EncodeKBC(m *KirModule) []byte {
 		}
 	}
 
-	if len(m.DataBlobs) > 0 || hasExt || hasDSF || hasEHP || hasW7 || hasEHC {
+	if len(m.DataBlobs) > 0 || hasExt || hasDSF || hasEHP || hasW7 || hasEHC || hasDRE {
 		pushU32(uint32(len(m.DataBlobs)))
 		for _, db := range m.DataBlobs {
 			pushText(db.Name)
@@ -578,6 +598,15 @@ func EncodeKBC(m *KirModule) []byte {
 			pushU32(uint32(len(f.EHClausePool)))
 			for _, cp := range f.EHClausePool {
 				pushU32(uint32(cp))
+			}
+		}
+	}
+
+	if hasDRE {
+		for _, db := range m.DataBlobs {
+			for _, dr := range db.Relocs {
+				buf = append(buf, dr.Kind)
+				pushText(dr.BaseSym)
 			}
 		}
 	}

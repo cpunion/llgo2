@@ -1,0 +1,841 @@
+package kova
+
+import (
+	"strings"
+
+	"github.com/xgo-dev/llgo2/backend"
+	"github.com/xgo-dev/llgo2/hir"
+	"github.com/xgo-dev/llgo2/mir"
+)
+
+func (fe *funcEmitter) emitDirectCall(vid mir.ValueID, v *mir.Value, args []mir.ValueID, mirBI int) {
+	nCallArgs := len(args)
+	if nCallArgs > 0 {
+		nCallArgs-- // drop trailing Mem token
+	}
+	sym := v.AuxSym
+	if sym == "" {
+		fe.emitCallOrInvoke(fe.e.getOrDeclareProto("__llgo2_panic_nil"), nil, mirBI, nil, 0, 0)
+		return
+	}
+	if sym == "__llgo2_tsan_acquire" || sym == "__llgo2_tsan_release" {
+		return
+	}
+
+	// L6: Direct single-instruction float<->int bitcast for math.Float*bits (even at -O0/-O1).
+	if nCallArgs == 1 {
+		switch sym {
+		case "math.Float32bits":
+			src := fe.evalScalar(args[0], TyF32, false)
+			bv := fe.emit(bInst{kind: biPlain, op: OpBitcast, ty: TyI32, arg0: src})
+			fe.vals[vid] = valRep{kind: valScalar, scalar: kval{vid: bv, ty: TyI32}, tid: v.Type}
+			return
+		case "math.Float32frombits":
+			src := fe.evalScalar(args[0], TyI32, true)
+			bv := fe.emit(bInst{kind: biPlain, op: OpBitcast, ty: TyF32, arg0: src})
+			fe.vals[vid] = valRep{kind: valScalar, scalar: kval{vid: bv, ty: TyF32}, tid: v.Type}
+			return
+		case "math.Float64bits":
+			src := fe.evalScalar(args[0], TyF64, false)
+			bv := fe.emit(bInst{kind: biPlain, op: OpBitcast, ty: TyI64, arg0: src})
+			fe.vals[vid] = valRep{kind: valScalar, scalar: kval{vid: bv, ty: TyI64}, tid: v.Type}
+			return
+		case "math.Float64frombits":
+			src := fe.evalScalar(args[0], TyI64, true)
+			bv := fe.emit(bInst{kind: biPlain, op: OpBitcast, ty: TyF64, arg0: src})
+			fe.vals[vid] = valRep{kind: valScalar, scalar: kval{vid: bv, ty: TyF64}, tid: v.Type}
+			return
+		}
+	}
+
+	// Inline TLS-backed coroutine & dstack helpers identically to LLVM/Tier-0.
+	if v.Op == mir.OpForeignCall {
+		switch sym {
+		case "__llgo2_coro_get_susp":
+			tls := fe.getTlsPtr()
+			slot := fe.emitPtrAddConst(tls, 8)
+			p := fe.emitLoadScalar(slot, TyPtrAs0, false)
+			fe.vals[vid] = valRep{kind: valScalar, scalar: kval{vid: p, ty: TyPtrAs0}, tid: v.Type}
+			return
+		case "__llgo2_coro_set_susp":
+			if nCallArgs >= 1 {
+				tls := fe.getTlsPtr()
+				slot := fe.emitPtrAddConst(tls, 8)
+				p := fe.evalScalar(args[0], TyPtrAs0, true)
+				fe.emitStoreScalar(slot, p, TyPtrAs0, false)
+			}
+			return
+		case "__llgo2_dstack_push":
+			if nCallArgs >= 2 {
+				tls := fe.getTlsPtr()
+				pay := fe.evalScalar(args[0], TyI64, true)
+				bm := fe.evalScalar(args[1], TyI64, true)
+				if fe.e.tp.ptrSize == 8 && !fe.e.tp.isWasm && !fe.e.tp.isEmbedded &&
+					fe.fn.Values[args[0]].Op == mir.OpConstInt && fe.fn.Values[args[0]].AuxInt >= 0 {
+					payConst := (uint64(fe.fn.Values[args[0]].AuxInt) + 7) &^ 7
+					totalAligned := (32 + payConst + 15) &^ 15
+					spSlot := fe.emitPtrAddConst(tls, 56)
+					endSlot := fe.emitPtrAddConst(tls, 64)
+					topSlot := fe.emitPtrAddConst(tls, 72)
+					sp := fe.emitLoadScalar(spSlot, TyPtrAs0, false)
+					end := fe.emitLoadScalar(endSlot, TyPtrAs0, false)
+					endI := fe.emit(bInst{kind: biPlain, op: OpBitcast, ty: TyI64, arg0: end})
+					spI := fe.emit(bInst{kind: biPlain, op: OpBitcast, ty: TyI64, arg0: sp})
+					avail := fe.emit(bInst{kind: biPlain, op: OpSub, flags: FlagWrap, ty: TyI64, arg0: endI, arg1: spI})
+					needV := fe.emitConstInt(TyI64, totalAligned)
+					fits := fe.emit(bInst{kind: biPlain, op: OpICmp, ty: TyI1, extra: ICmpUGe, arg0: avail, arg1: needV})
+
+					fastBB := fe.newBlock()
+					slowBB := fe.newBlock()
+					joinBB := fe.newBlock()
+					resParam := fe.addBlockParam(joinBB, TyPtrAs0)
+					fe.blocks[fe.curBB].term = bTerm{kind: btBr, cond: fits, target0: fastBB, target1: slowBB}
+
+					fe.curBB = fastBB
+					oldTop := fe.emitLoadScalar(topSlot, TyPtrAs0, false)
+					fe.emitStoreScalar(sp, oldTop, TyPtrAs0, false)
+					fe.emitStoreScalar(fe.emitPtrAddConst(sp, 8), bm, TyI64, false)
+					fe.emitStoreScalar(fe.emitPtrAddConst(sp, 16), fe.emitConstInt(TyI64, payConst>>3), TyI64, false)
+					if payConst > 0 {
+						payloadP := fe.emitPtrAddConst(sp, 32)
+						fe.emitZeroMem(payloadP, int64(payConst))
+					}
+					nextSp := fe.emitPtrAddConst(sp, int64(totalAligned))
+					fe.emitStoreScalar(spSlot, nextSp, TyPtrAs0, false)
+					fe.emitStoreScalar(topSlot, sp, TyPtrAs0, false)
+					fe.blocks[fastBB].term = bTerm{kind: btJmp, target0: joinBB, args0: []int32{sp}}
+
+					fe.curBB = slowBB
+					slowFn := fe.e.getOrDeclareProto("__llgo2_dstack_push_slow")
+					slowFrame := fe.emit(bInst{kind: biCall, op: OpCall, ty: TyPtrAs0, extra: uint16(slowFn.KirFuncIdx), poolArgs: []int32{tls, fe.emitConstInt(TyI64, payConst), bm}})
+					fe.blocks[slowBB].term = bTerm{kind: btJmp, target0: joinBB, args0: []int32{slowFrame}}
+
+					fe.curBB = joinBB
+					fe.vals[vid] = valRep{kind: valScalar, scalar: kval{vid: resParam, ty: TyPtrAs0}, tid: v.Type}
+					return
+				}
+				fp := fe.e.getOrDeclareProto("__llgo2_dstack_push_slow")
+				rv := fe.emit(bInst{kind: biCall, op: OpCall, ty: TyPtrAs0, extra: uint16(fp.KirFuncIdx), poolArgs: []int32{tls, pay, bm}})
+				fe.vals[vid] = valRep{kind: valScalar, scalar: kval{vid: rv, ty: TyPtrAs0}, tid: v.Type}
+			}
+			return
+		case "__llgo2_dstack_pop":
+			if nCallArgs >= 1 {
+				tls := fe.getTlsPtr()
+				frameP := fe.evalScalar(args[0], TyPtrAs0, true)
+				if fe.e.tp.ptrSize == 8 && !fe.e.tp.isWasm && !fe.e.tp.isEmbedded {
+					cmPtr := fe.emitPtrAddConst(frameP, 20)
+					cm := fe.emitLoadScalar(cmPtr, TyI32, false)
+					isFast := fe.emit(bInst{kind: biPlain, op: OpICmp, ty: TyI1, extra: ICmpEq, arg0: cm, arg1: fe.emitConstInt(TyI32, 0)})
+					fastBB := fe.newBlock()
+					slowBB := fe.newBlock()
+					joinBB := fe.newBlock()
+					fe.blocks[fe.curBB].term = bTerm{kind: btBr, cond: isFast, target0: fastBB, target1: slowBB}
+
+					fe.curBB = fastBB
+					prevF := fe.emitLoadScalar(frameP, TyPtrAs0, false)
+					fe.emitStoreScalar(fe.emitPtrAddConst(tls, 72), prevF, TyPtrAs0, false)
+					fe.emitStoreScalar(fe.emitPtrAddConst(tls, 56), frameP, TyPtrAs0, false)
+					fe.blocks[fastBB].term = bTerm{kind: btJmp, target0: joinBB}
+
+					fe.curBB = slowBB
+					slowFn := fe.e.getOrDeclareProto("__llgo2_dstack_pop_slow")
+					fe.emit(bInst{kind: biCall, op: OpCall, ty: TyVoid, extra: uint16(slowFn.KirFuncIdx), poolArgs: []int32{tls, frameP}})
+					fe.blocks[slowBB].term = bTerm{kind: btJmp, target0: joinBB}
+
+					fe.curBB = joinBB
+					return
+				}
+				fp := fe.e.getOrDeclareProto("__llgo2_dstack_pop_slow")
+				fe.emit(bInst{kind: biCall, op: OpCall, ty: TyVoid, extra: uint16(fp.KirFuncIdx), poolArgs: []int32{tls, frameP}})
+			}
+			return
+		case "__llgo2_dstack_get_top":
+			tls := fe.getTlsPtr()
+			slot := fe.emitPtrAddConst(tls, 72)
+			p := fe.emitLoadScalar(slot, TyPtrAs0, false)
+			fe.vals[vid] = valRep{kind: valScalar, scalar: kval{vid: p, ty: TyPtrAs0}, tid: v.Type}
+			return
+		case "__llgo2_coro_select_resume":
+			if nCallArgs >= 2 {
+				childP := fe.evalScalar(args[0], TyPtrAs0, true)
+				outChosenP := fe.evalScalar(args[1], TyPtrAs0, true)
+				nCaseArgs := nCallArgs - 2
+				ncases := nCaseArgs / 3
+				arrPtr := fe.emitNullPtr()
+				if nCaseArgs > 0 {
+					slot := fe.emitEntryStackSlot(int64(nCaseArgs)*fe.e.tp.ptrSize, fe.e.tp.ptrSize)
+					for k := 0; k < nCaseArgs; k++ {
+						ar := fe.evalVal(args[2+k])
+						var pv int32
+						if ar.kind == valScalar && isPtrTy(ar.scalar.ty) {
+							pv = ar.scalar.vid
+						} else {
+							pv = fe.emitNullPtr()
+						}
+						ep := fe.emitPtrAddConst(slot, int64(k)*fe.e.tp.ptrSize)
+						fe.emitStoreScalar(ep, pv, TyPtrAs0, false)
+					}
+					arrPtr = slot
+				}
+				selResFn := fe.e.getOrDeclareProto("__llgo2_coro_select_resume")
+				ncVal := fe.emitConstInt(TyI64, uint64(ncases))
+				maskVal := fe.emitConstInt(TyI64, uint64(v.AuxInt))
+				rv := fe.emitCallOrInvoke(selResFn, []int32{childP, outChosenP, arrPtr, ncVal, maskVal}, mirBI, selResFn.RetLeaves, selResFn.RetSize, selResFn.RetAlign)
+				var rvid int32
+				if len(rv) > 0 {
+					rvid = rv[0]
+				} else {
+					rvid = fe.emitConstInt(TyI32, 0)
+				}
+				fe.vals[vid] = valRep{kind: valScalar, scalar: kval{vid: rvid, ty: TyI32}, tid: v.Type}
+			}
+			return
+		case "__llgo2_dstack_eh_anchor":
+			if nCallArgs >= 1 {
+				anchor := fe.evalScalar(args[0], TyPtrAs0, true)
+				if fe.ehCatchPtr >= 0 {
+					slot := fe.emitPtrAddConst(fe.ehCatchPtr, 40)
+					fe.emitStoreScalar(slot, anchor, TyPtrAs0, false)
+				} else if fe.panicFramePtr >= 0 {
+					slot := fe.emitPtrAddConst(fe.panicFramePtr, 16)
+					fe.emitStoreScalar(slot, anchor, TyPtrAs0, false)
+				}
+			}
+			return
+		}
+	}
+
+	// Inline TLAB bump-pointer fast path for constant small Go GC allocations
+	// (`__llgo2_alloc` / `__llgo2_alloc_gc`, <= 128B) matching LLVM's
+	// run_inline_tlab_alloc (backend/llvm/cshim_session.cpp:1572).
+	if (sym == "__llgo2_alloc" || sym == "__llgo2_alloc_gc") && fe.tryEmitInlineTLAB(vid, v, sym, args[:nCallArgs], mirBI) {
+		return
+	}
+
+	fp := fe.e.getOrDeclareProto(sym)
+	if fp == nil {
+		// Undeclared external symbol: synthesize scalar proto from call site.
+		var pTys []uint16
+		var pDescs []paramSlotDesc
+		for k := 0; k < nCallArgs; k++ {
+			ar := fe.evalVal(args[k])
+			if ar.kind == valScalar && isPtrTy(ar.scalar.ty) {
+				desc := paramSlotDesc{
+					KirStart: len(pTys),
+					KirCount: 1,
+					Leaves:   []flatLeaf{{Offset: 0, Ty: TyPtrAs0}},
+				}
+				pTys = append(pTys, TyPtrAs0)
+				pDescs = append(pDescs, desc)
+				continue
+			}
+			fi := fe.e.flatOf(fe.fn.Values[args[k]].Type)
+			desc := paramSlotDesc{KirStart: len(pTys), Tid: fe.fn.Values[args[k]].Type}
+			if !fi.IsAgg && len(fi.Leaves) == 1 {
+				desc.KirCount = 1
+				desc.Leaves = fi.Leaves
+				pTys = append(pTys, fi.Leaves[0].Ty)
+			} else {
+				desc.KirCount = len(fi.Leaves)
+				desc.Leaves = fi.Leaves
+				for _, lf := range fi.Leaves {
+					pTys = append(pTys, lf.Ty)
+				}
+			}
+			pDescs = append(pDescs, desc)
+		}
+		var rTys []uint16
+		var rLeaves []flatLeaf
+		if v.Type != 0 {
+			rfi := fe.e.flatOf(v.Type)
+			rLeaves = rfi.Leaves
+			for _, lf := range rfi.Leaves {
+				rTys = append(rTys, lf.Ty)
+			}
+		}
+		fp = &funcProto{
+			Sym:             sym,
+			CC:              CCC,
+			KirParamTys:     pTys,
+			KirRetTys:       rTys,
+			RetLeaves:       rLeaves,
+			FixedParamCount: -1,
+			Params:          pDescs,
+		}
+		fe.e.registerExternProto(fp)
+	}
+
+	var callArgs []int32
+	var goSRetSlot int32 = -1
+	if fp.GoSRet {
+		if fe.directSRetCall[vid] && fe.sretPtr >= 0 && fe.fp != nil && fe.fp.GoSRet && fp.RetSize == fe.fp.RetSize {
+			goSRetSlot = fe.sretPtr
+		} else {
+			goSRetSlot = fe.emitEntryStackSlot(fp.RetSize, fp.RetAlign)
+		}
+		callArgs = append(callArgs, goSRetSlot)
+	}
+
+	for k := 0; k < nCallArgs; k++ {
+		aid := args[k]
+		if k < len(fp.Params) {
+			pd := fp.Params[k]
+			if v.Op == mir.OpForeignCall && fe.typeDesc(fe.fn.Values[aid].Type) != nil && fe.typeDesc(fe.fn.Values[aid].Type).Kind == hir.TypeSignature {
+				fv := fe.evalScalar(aid, TyPtrAs0, true)
+				rawFn := fe.emitLoadScalar(fv, TyPtrAs0, false)
+				callArgs = append(callArgs, rawFn)
+				continue
+			}
+			if pd.Indirect {
+				ar := fe.evalVal(aid)
+				afi := fe.e.flatOf(pd.Tid)
+				slot := fe.emitEntryStackSlot(afi.Size, afi.Align)
+				fe.emitStoreToPtr(slot, ar, pd.Tid, false)
+				callArgs = append(callArgs, slot)
+			} else if pd.KirCount == 0 {
+				continue
+			} else if pd.KirCount == 1 {
+				pty := fp.KirParamTys[pd.KirStart]
+				callArgs = append(callArgs, fe.evalScalar(aid, pty, fe.isUnsigned(fe.fn.Values[aid].Type)))
+			} else {
+				ar := fe.evalVal(aid)
+				els := fe.flattenValToLeaves(ar, pd.Leaves)
+				for _, el := range els {
+					callArgs = append(callArgs, el.vid)
+				}
+			}
+		} else if fp.Variadic {
+			// C variadic argument default promotions: float->double, i1/i8/i16->i32.
+			ar := fe.evalVal(aid)
+			if ar.kind == valScalar {
+				ty := ar.scalar.ty
+				val := ar.scalar.vid
+				if ty == TyF32 {
+					val = fe.emit(bInst{kind: biPlain, op: OpFExt, ty: TyF64, arg0: val})
+				} else if isIntTy(ty) && intBitWidth(ty) < 32 {
+					val = fe.coerceScalar(val, ty, TyI32, fe.isUnsigned(fe.fn.Values[aid].Type), false)
+				}
+				callArgs = append(callArgs, val)
+			}
+		}
+	}
+	for len(callArgs) < len(fp.KirParamTys) {
+		callArgs = append(callArgs, fe.emitZeroScalar(fp.KirParamTys[len(callArgs)]))
+	}
+
+	wrapC := v.Op == mir.OpForeignCall && (v.Flags&mir.FlagCWrapSafe) != 0
+	if wrapC {
+		ent := fe.e.getOrDeclareProto("__llgo2_enter_c")
+		fe.emit(bInst{kind: biCall, op: OpCall, ty: TyVoid, extra: uint16(ent.KirFuncIdx)})
+	}
+
+	retVals := fe.emitCallOrInvoke(fp, callArgs, mirBI, fp.RetLeaves, fp.RetSize, fp.RetAlign)
+
+	if wrapC {
+		ex := fe.e.getOrDeclareProto("__llgo2_exit_c")
+		fe.emit(bInst{kind: biCall, op: OpCall, ty: TyVoid, extra: uint16(ex.KirFuncIdx)})
+	}
+
+	if fe.isCoroFunc && !fp.NoUnwind && !backend.IsNoThrowRuntimeSym(fp.Sym) {
+		fe.cachedTlsBB = -1
+		fe.cachedTlsVid = -1
+	}
+
+	// Cache &__llgo2_tls.gc_frame (offset 0 of llgo2_tls_state) returned by
+	// preserve_all GC push helpers so subsequent write barriers / dstack pushes
+	// reuse it with zero extra __llgo2_tls_ptr calls.
+	if len(retVals) == 1 {
+		switch fp.Sym {
+		case "__llgo2_gc_push", "__llgo2_gc_push1", "__llgo2_gc_push2", "__llgo2_gc_push3",
+			"__llgo2_gc_push4", "__llgo2_gc_push_r1", "__llgo2_gc_push_kr",
+			"__llgo2_gc_push_nz", "__llgo2_gc_push_nz_r1":
+			fe.cachedTlsBB = fe.curBB
+			fe.cachedTlsVid = retVals[0]
+			if !fe.isCoroFunc && !fe.hasDwarfEH && fe.curMirBI == 0 && !fe.inColdSubBlock && fe.entryTlsVid < 0 {
+				fe.entryTlsVid = retVals[0]
+			}
+		}
+	}
+
+	fe.bindCallResult(vid, v.Type, goSRetSlot, fp.RetLeaves, fp.KirRetTys, retVals)
+}
+
+func (fe *funcEmitter) tryEmitInlineTLAB(vid mir.ValueID, v *mir.Value, sym string, args []mir.ValueID, mirBI int) bool {
+	if fe.e.optLevel < backend.OptO2 || fe.tlabInlineCount >= 8 {
+		return false
+	}
+	if fe.e.tp.ptrSize != 8 || !fe.e.tp.isNativeGoGC || fe.e.tp.isWasm || fe.e.tp.isEmbedded || fe.e.tp.isWindows {
+		return false
+	}
+	if fe.decl != nil && (fe.decl.OptForSize || fe.decl.IsCoroCold || fe.decl.IsCoroResume || fe.decl.Synthetic) {
+		return false
+	}
+	fname := fe.fn.Name
+	if strings.HasPrefix(fname, "runtime.") || strings.HasPrefix(fname, "__llgo2_") ||
+		strings.HasSuffix(fname, ".init") || strings.Contains(fname, ".init.") {
+		return false
+	}
+	if mirBI >= 0 && mirBI < len(fe.fn.Blocks) {
+		lbl := fe.fn.Blocks[mirBI].Label
+		if strings.Contains(lbl, "panic") || strings.Contains(lbl, "unwind") || strings.Contains(lbl, "lpad") {
+			return false
+		}
+	}
+	if len(args) < 1 || fe.fn.Values[args[0]].Op != mir.OpConstInt {
+		return false
+	}
+	sz := fe.fn.Values[args[0]].AuxInt
+	if sz < 1 || sz > 128 {
+		return false
+	}
+	var pd int64
+	var bm uint64
+	isScan := false
+	if sym == "__llgo2_alloc_gc" {
+		if len(args) < 3 || fe.fn.Values[args[1]].Op != mir.OpConstInt || fe.fn.Values[args[2]].Op != mir.OpConstInt {
+			return false
+		}
+		pd = fe.fn.Values[args[1]].AuxInt
+		if pd > sz {
+			pd = sz
+		}
+		if pd < 0 {
+			pd = 0
+		}
+		bm = uint64(fe.fn.Values[args[2]].AuxInt)
+		isScan = pd > 0 && bm != 0
+	}
+
+	kSizes := [9]int64{8, 16, 32, 48, 64, 80, 96, 112, 128}
+	sc := -1
+	var elemSize int64
+	for i := 0; i < 9; i++ {
+		if sz <= kSizes[i] {
+			sc = i
+			elemSize = kSizes[i]
+			break
+		}
+	}
+	if sc < 0 {
+		return false
+	}
+	bin := int64(sc) * 2
+	if isScan {
+		bin++
+	}
+	binOff := 16 + bin*32
+	var bm8 uint8
+	if isScan && sc >= 1 && sc <= 4 {
+		nw := uint32((pd + 7) / 8)
+		mask := uint8(0xFF)
+		if nw < 8 {
+			mask = uint8((uint32(1) << nw) - 1)
+		}
+		bm8 = uint8(bm & uint64(mask))
+	}
+
+	fe.tlabInlineCount++
+	tls := fe.getTlsPtr()
+	mc := fe.emitLoadScalar(fe.emitPtrAddConst(tls, 32), TyPtrAs0, false)
+	mcOk := fe.emit(bInst{kind: biPlain, op: OpICmp, ty: TyI1, extra: ICmpNe, arg0: mc, arg1: fe.emitNullPtr()})
+
+	tryBB := fe.newBlock()
+	hitBB := fe.newBlock()
+	missBB := fe.newBlock()
+	slowBB := fe.newBlock()
+	doneBB := fe.newBlock()
+	resParam := fe.addBlockParam(doneBB, TyPtrAs0)
+	fe.blocks[fe.curBB].term = bTerm{kind: btBr, cond: mcOk, target0: tryBB, target1: slowBB}
+
+	fe.curBB = tryBB
+	inAllocP := fe.emitPtrAddConst(mc, 8)
+	one32 := fe.emitConstInt(TyI32, 1)
+	fe.emit(bInst{kind: biPlain, op: OpAtomicStore, ty: TyVoid, extra: OrdRelaxed, arg0: inAllocP, arg1: one32})
+	ptrP := fe.emitPtrAddConst(mc, binOff)
+	endP := fe.emitPtrAddConst(mc, binOff+8)
+	curP := fe.emitLoadScalar(ptrP, TyPtrAs0, false)
+	endV := fe.emitLoadScalar(endP, TyPtrAs0, false)
+	curI := fe.emit(bInst{kind: biPlain, op: OpBitcast, ty: TyI64, arg0: curP})
+	endI := fe.emit(bInst{kind: biPlain, op: OpBitcast, ty: TyI64, arg0: endV})
+	hasSlot := fe.emit(bInst{kind: biPlain, op: OpICmp, ty: TyI1, extra: ICmpULt, arg0: curI, arg1: endI})
+	fe.blocks[tryBB].term = bTerm{kind: btBr, cond: hasSlot, target0: hitBB, target1: missBB}
+
+	fe.curBB = hitBB
+	nextP := fe.emitPtrAddConst(curP, elemSize)
+	fe.emitStoreScalar(ptrP, nextP, TyPtrAs0, false)
+	if isScan && sc >= 1 {
+		metaPP := fe.emitPtrAddConst(mc, binOff+16)
+		mp := fe.emitLoadScalar(metaPP, TyPtrAs0, false)
+		if sc <= 4 {
+			fe.emitStoreScalar(mp, fe.emitConstInt(TyI8, uint64(bm8)), TyI8, false)
+			fe.emitStoreScalar(metaPP, fe.emitPtrAddConst(mp, 1), TyPtrAs0, false)
+		} else {
+			fe.emitStoreScalar(mp, fe.emitConstInt(TyI64, bm), TyI64, false)
+			fe.emitStoreScalar(fe.emitPtrAddConst(mp, 8), fe.emitConstInt(TyI32, uint64(pd)), TyI32, false)
+			fe.emitStoreScalar(fe.emitPtrAddConst(mp, 12), fe.emitConstInt(TyI32, 0), TyI32, false)
+			fe.emitStoreScalar(metaPP, fe.emitPtrAddConst(mp, 16), TyPtrAs0, false)
+		}
+	}
+	zero32 := fe.emitConstInt(TyI32, 0)
+	fe.emit(bInst{kind: biPlain, op: OpAtomicStore, ty: TyVoid, extra: OrdRelease, arg0: inAllocP, arg1: zero32})
+	fe.blocks[hitBB].term = bTerm{kind: btJmp, target0: doneBB, args0: []int32{curP}}
+
+	fe.curBB = missBB
+	fe.emit(bInst{kind: biPlain, op: OpAtomicStore, ty: TyVoid, extra: OrdRelaxed, arg0: inAllocP, arg1: fe.emitConstInt(TyI32, 0)})
+	fe.blocks[missBB].term = bTerm{kind: btJmp, target0: slowBB}
+
+	fe.curBB = slowBB
+	slowFn := fe.e.getOrDeclareProto("__llgo2_alloc_tlab_slow")
+	slowP := fe.emit(bInst{
+		kind:     biCall,
+		op:       OpCall,
+		ty:       TyPtrAs0,
+		extra:    uint16(slowFn.KirFuncIdx),
+		poolArgs: []int32{fe.emitConstInt(TyI64, uint64(sz)), fe.emitConstInt(TyI64, uint64(pd)), fe.emitConstInt(TyI64, bm)},
+	})
+	fe.blocks[slowBB].term = bTerm{kind: btJmp, target0: doneBB, args0: []int32{slowP}}
+
+	fe.curBB = doneBB
+	fe.vals[vid] = valRep{kind: valScalar, scalar: kval{vid: resParam, ty: TyPtrAs0}, tid: v.Type}
+	return true
+}
+
+func (fe *funcEmitter) emitIndirectCall(vid mir.ValueID, v *mir.Value, args []mir.ValueID, mirBI int, isClosure bool) {
+	var fnPtr, leadPtr int32
+	userStart := 1
+	if isClosure {
+		if len(args) < 1 {
+			return
+		}
+		fv := fe.evalScalar(args[0], TyPtrAs0, true)
+		fnPtr = fe.emitLoadScalar(fv, TyPtrAs0, false)
+		leadPtr = fv
+		userStart = 1
+	} else {
+		if len(args) < 2 {
+			return
+		}
+		fnPtr = fe.evalScalar(args[0], TyPtrAs0, true)
+		leadPtr = fe.evalScalar(args[1], TyPtrAs0, true)
+		userStart = 2
+	}
+
+	sigTid := hir.TypeID(v.AuxInt)
+	var paramTids, resTids []hir.TypeID
+	if td := fe.typeDesc(sigTid); td != nil && td.Kind == hir.TypeSignature {
+		for _, f := range td.Fields {
+			if f.Offset == 0 {
+				paramTids = append(paramTids, f.Type)
+			} else {
+				resTids = append(resTids, f.Type)
+			}
+		}
+	}
+
+	retLeaves, _, _, retSz, retAl, useSRet := fe.e.flattenResults(resTids)
+	var kirRetTys []uint16
+	if !useSRet {
+		for _, lf := range retLeaves {
+			kirRetTys = append(kirRetTys, lf.Ty)
+		}
+	}
+
+	var userParamTys []uint16
+	var userArgs []int32
+	var sretSlot int32 = -1
+	if useSRet {
+		sretSlot = fe.emitEntryStackSlot(retSz, retAl)
+		userParamTys = append(userParamTys, TyPtrAs0)
+		userArgs = append(userArgs, sretSlot)
+	}
+
+	useSwiftEnv := isClosure && fe.e.tp.useSwiftSelf
+	if !useSwiftEnv {
+		// Interface receiver (or non-swiftself closure env) is regular GPR param 0.
+		userParamTys = append(userParamTys, TyPtrAs0)
+		userArgs = append(userArgs, leadPtr)
+	}
+
+	nUser := 0
+	if len(args) > userStart+1 {
+		nUser = len(args) - userStart - 1
+	}
+	for k, pt := range paramTids {
+		fi := fe.e.flatOf(pt)
+		if fe.e.goTypeUsesIndirectParam(pt) {
+			userParamTys = append(userParamTys, TyPtrAs0)
+			slot := fe.emitEntryStackSlot(fi.Size, fi.Align)
+			if k < nUser {
+				ar := fe.evalVal(args[userStart+k])
+				fe.emitStoreToPtr(slot, ar, pt, false)
+			} else {
+				fe.emitZeroMem(slot, fi.Size)
+			}
+			userArgs = append(userArgs, slot)
+		} else {
+			for _, lf := range fi.Leaves {
+				userParamTys = append(userParamTys, lf.Ty)
+			}
+			if k < nUser {
+				ar := fe.evalVal(args[userStart+k])
+				els := fe.flattenValToLeaves(ar, fi.Leaves)
+				for _, el := range els {
+					userArgs = append(userArgs, el.vid)
+				}
+			} else {
+				for _, lf := range fi.Leaves {
+					userArgs = append(userArgs, fe.emitZeroScalar(lf.Ty))
+				}
+			}
+		}
+	}
+
+	// Single/void-return non-throwing indirect calls without a swiftself
+	// closure context lower directly to native KIR OP_CALL_INDIRECT (`blr xReg`
+	// on AArch64 / `call *%reg` on x86_64) with zero trampoline overhead.
+	canThrow := fe.hasDwarfEH && !fe.prologueBlocks[mirBI]
+	if !useSwiftEnv && len(kirRetTys) <= 1 && !canThrow {
+		rty := TyVoid
+		if len(kirRetTys) == 1 {
+			rty = kirRetTys[0]
+		}
+		rv := fe.emit(bInst{
+			kind:     biCallInd,
+			op:       OpCallIndirect,
+			ty:       rty,
+			arg0:     fnPtr,
+			poolArgs: userArgs,
+		})
+		if fe.isCoroFunc {
+			fe.cachedTlsBB = -1
+			fe.cachedTlsVid = -1
+		}
+		var retVals []int32
+		if rty != TyVoid {
+			retVals = []int32{rv}
+		}
+		fe.bindCallResult(vid, v.Type, sretSlot, retLeaves, kirRetTys, retVals)
+		return
+	}
+
+	// On AArch64, closure calls carrying ctx(0) swiftself, multi-value returns,
+	// and DWARF EH OP_INVOKE indirect calls route through a 1-instruction local
+	// naked `br x21` trampoline.
+	if fe.e.tp.isAArch64 {
+		tramp := fe.e.getOrCreateIndirectTrampoline(useSwiftEnv, userParamTys, kirRetTys)
+		var trampArgs []int32
+		if useSwiftEnv {
+			trampArgs = append(trampArgs, leadPtr)
+		}
+		trampArgs = append(trampArgs, fnPtr)
+		trampArgs = append(trampArgs, userArgs...)
+		retVals := fe.emitCallOrInvoke(tramp, trampArgs, mirBI, retLeaves, retSz, retAl)
+		if fe.isCoroFunc {
+			fe.cachedTlsBB = -1
+			fe.cachedTlsVid = -1
+		}
+		fe.bindCallResult(vid, v.Type, sretSlot, retLeaves, kirRetTys, retVals)
+		return
+	}
+
+	// Fallback for non-AArch64 targets: direct OP_CALL_INDIRECT (single/void return).
+	rty := TyVoid
+	if len(kirRetTys) > 0 {
+		rty = kirRetTys[0]
+	}
+	rv := fe.emit(bInst{
+		kind:     biCallInd,
+		op:       OpCallIndirect,
+		ty:       rty,
+		arg0:     fnPtr,
+		poolArgs: userArgs,
+	})
+	var retVals []int32
+	if rty != TyVoid {
+		retVals = []int32{rv}
+	}
+	fe.bindCallResult(vid, v.Type, sretSlot, retLeaves, kirRetTys, retVals)
+}
+
+func (fe *funcEmitter) bindCallResult(vid mir.ValueID, dstTid hir.TypeID, sretSlot int32, retLeaves []flatLeaf, kirRetTys []uint16, retVals []int32) {
+	if dstTid == 0 {
+		return
+	}
+	dstFi := fe.e.flatOf(dstTid)
+	dstKind := fe.repKindForType(dstTid, dstFi)
+	if dstKind == valNone {
+		fe.vals[vid] = valRep{kind: valNone, tid: dstTid}
+		return
+	}
+	if sretSlot >= 0 {
+		fe.vals[vid] = fe.emitLoadFromPtr(sretSlot, dstTid, dstFi, false)
+		return
+	}
+	if dstKind == valScalar {
+		if len(retVals) > 0 && len(kirRetTys) > 0 {
+			cv := fe.coerceScalar(retVals[0], kirRetTys[0], dstFi.Leaves[0].Ty, false, fe.isUnsigned(dstTid))
+			fe.vals[vid] = valRep{kind: valScalar, scalar: kval{vid: cv, ty: dstFi.Leaves[0].Ty}, tid: dstTid}
+		} else {
+			fe.vals[vid] = fe.materializeZero(dstTid)
+		}
+		return
+	}
+	if dstKind == valTuple {
+		elems := make([]kval, len(dstFi.Leaves))
+		for i, lf := range dstFi.Leaves {
+			if i < len(retVals) && i < len(kirRetTys) {
+				cv := fe.coerceScalar(retVals[i], kirRetTys[i], lf.Ty, false, false)
+				elems[i] = kval{vid: cv, ty: lf.Ty}
+			} else {
+				elems[i] = kval{vid: fe.emitZeroScalar(lf.Ty), ty: lf.Ty}
+			}
+		}
+		fe.vals[vid] = valRep{kind: valTuple, elems: elems, tid: dstTid}
+		return
+	}
+	// valMem returned in registers (rare): store leaves into entry stack slot.
+	slot := fe.emitEntryStackSlot(dstFi.Size, dstFi.Align)
+	for i, rv := range retVals {
+		if i < len(retLeaves) && i < len(kirRetTys) {
+			p := fe.emitPtrAddConst(slot, retLeaves[i].Offset)
+			fe.emitStoreScalar(p, rv, kirRetTys[i], false)
+		}
+	}
+	fe.vals[vid] = valRep{kind: valMem, memPtr: slot, tid: dstTid}
+}
+
+func (fe *funcEmitter) emitCallOrInvoke(fp *funcProto, callArgs []int32, mirBI int, retLeaves []flatLeaf, retSz, retAl int64) []int32 {
+	if fp == nil {
+		return nil
+	}
+	canThrow := fe.hasDwarfEH && !fe.prologueBlocks[mirBI] && !fp.NoUnwind && !fp.Variadic && !backend.IsNoThrowRuntimeSym(fp.Sym)
+	nRets := len(fp.KirRetTys)
+
+	if !canThrow {
+		r0Ty := TyVoid
+		if nRets > 0 {
+			r0Ty = fp.KirRetTys[0]
+		}
+		cVid := fe.emit(bInst{
+			kind:     biCall,
+			op:       OpCall,
+			ty:       r0Ty,
+			extra:    uint16(fp.KirFuncIdx),
+			poolArgs: callArgs,
+		})
+		if nRets == 0 {
+			return nil
+		}
+		out := make([]int32, nRets)
+		out[0] = cVid
+		for j := 1; j < nRets; j++ {
+			out[j] = fe.emit(bInst{
+				kind:  biPlain,
+				op:    OpRetVal,
+				ty:    fp.KirRetTys[j],
+				extra: uint16(j),
+				arg0:  cVid,
+			})
+		}
+		return out
+	}
+
+	// DWARF EH OP_INVOKE path.
+	// Zero-arg single/void return invokes can go straight to OP_INVOKE.
+	// Any multi-return, ctx(k), or parameterized OP_INVOKE goes through a
+	// cached local %pack bridge (so OP_INVOKE only passes OP_STACK_SLOT ptrs,
+	// avoiding Kova 1.3.4's missing OP_INVOKE isel_fusion total_uses count and
+	// missing M_INVOKE prologue ctx-save).
+	needsBridge := nRets > 1 || hasCtxParamAttr(fp.KirParamAttrs) || len(callArgs) > 0
+	if !needsBridge {
+		r0Ty := TyVoid
+		retVid := int32(-1)
+		if nRets == 1 {
+			r0Ty = fp.KirRetTys[0]
+			retVid = fe.allocVid()
+		}
+		contBB := fe.newBlock()
+		fe.blocks[fe.curBB].term = bTerm{
+			kind:      btInvoke,
+			target0:   contBB,
+			target1:   fe.ehLpadBB,
+			calleeIdx: fp.KirFuncIdx,
+			callArgs:  nil,
+			retVid:    retVid,
+			retTy:     r0Ty,
+		}
+		fe.curBB = contBB
+		if nRets == 1 {
+			return []int32{retVid}
+		}
+		return nil
+	}
+
+	ib := fe.e.getOrCreateInvokeBridge(fp, retLeaves)
+	packSlot := fe.emitEntryStackSlot(ib.packSize, ib.packAl)
+	for i, argVid := range callArgs {
+		if i < len(ib.argOffs) && i < len(fp.KirParamTys) {
+			p := fe.emitPtrAddConst(packSlot, ib.argOffs[i])
+			fe.emitStoreScalar(p, argVid, fp.KirParamTys[i], false)
+		}
+	}
+
+	if nRets <= 1 {
+		r0Ty := TyVoid
+		retVid := int32(-1)
+		if nRets == 1 {
+			r0Ty = fp.KirRetTys[0]
+			retVid = fe.allocVid()
+		}
+		contBB := fe.newBlock()
+		fe.blocks[fe.curBB].term = bTerm{
+			kind:      btInvoke,
+			target0:   contBB,
+			target1:   fe.ehLpadBB,
+			calleeIdx: ib.proto.KirFuncIdx,
+			callArgs:  []int32{packSlot},
+			retVid:    retVid,
+			retTy:     r0Ty,
+		}
+		fe.curBB = contBB
+		if nRets == 1 {
+			return []int32{retVid}
+		}
+		return nil
+	}
+
+	rSz := retSz
+	rAl := retAl
+	if rSz <= 0 {
+		rSz = int64(nRets) * 8
+		rAl = 8
+	}
+	slot := fe.emitEntryStackSlot(rSz, rAl)
+	bArgs := []int32{slot, packSlot}
+
+	contBB := fe.newBlock()
+	fe.blocks[fe.curBB].term = bTerm{
+		kind:      btInvoke,
+		target0:   contBB,
+		target1:   fe.ehLpadBB,
+		calleeIdx: ib.proto.KirFuncIdx,
+		callArgs:  bArgs,
+		retVid:    -1,
+		retTy:     TyVoid,
+	}
+	fe.curBB = contBB
+
+	out := make([]int32, nRets)
+	for j, rty := range fp.KirRetTys {
+		var off int64
+		if j < len(retLeaves) {
+			off = retLeaves[j].Offset
+		} else {
+			off = int64(j) * 8
+		}
+		p := fe.emitPtrAddConst(slot, off)
+		out[j] = fe.emitLoadScalar(p, rty, false)
+	}
+	return out
+}
