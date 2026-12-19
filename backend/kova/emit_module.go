@@ -32,11 +32,9 @@ type moduleEmitter struct {
 	strBlobIdx   map[string]int
 	gotBlobIdx   map[string]int
 
-	indTrampByKey  map[string]*funcProto
-	invBridgeByKey map[string]*invokeBridge
-	invBridgeSeq   int
-	strSeq         int
-	gotSeq         int
+	indTrampByKey map[string]*funcProto
+	strSeq        int
+	gotSeq        int
 }
 
 // EmitKBC translates a lowered Core-IR backend.Unit into a KIR module and
@@ -78,9 +76,8 @@ func newModuleEmitter(unit *backend.Unit, tp targetProps, optLevel backend.OptLe
 		protos:         make(map[string]*funcProto, len(unit.Decls)+len(unit.Funcs)+32),
 		dataIdxBySym:   make(map[string]int, len(unit.Globals)+32),
 		strBlobIdx:     make(map[string]int),
-		gotBlobIdx:     make(map[string]int),
-		indTrampByKey:  make(map[string]*funcProto),
-		invBridgeByKey: make(map[string]*invokeBridge),
+		gotBlobIdx:    make(map[string]int),
+		indTrampByKey: make(map[string]*funcProto),
 	}
 	for _, fn := range unit.Funcs {
 		if fn != nil {
@@ -154,6 +151,10 @@ func (e *moduleEmitter) emitAll() error {
 		e.funcIdxBySym[fn.Name] = idx
 		fp.KirFuncIdx = idx
 	}
+
+	// 2.5. Infer sound module-level NoUnwind for same-unit functions so
+	//      defer-bearing callers avoid unnecessary DWARF OP_INVOKE / landingpads.
+	e.inferModuleNoUnwind()
 
 	// 3. Emit bodies for all defined functions.
 	emitted := make(map[string]bool, len(e.unit.Funcs))
@@ -830,209 +831,4 @@ func (e *moduleEmitter) getOrCreateIndirectTrampoline(hasEnv bool, paramTys, ret
 	e.protos[name] = fp
 	e.indTrampByKey[key] = fp
 	return fp
-}
-
-// hasCtxParamAttr reports whether any parameter attribute binds a ctx(k) register.
-func hasCtxParamAttr(attrs []uint32) bool {
-	for _, a := range attrs {
-		if (a & PAttrHasCtx) != 0 {
-			return true
-		}
-	}
-	return false
-}
-
-type invokeBridge struct {
-	proto    *funcProto
-	argOffs  []int64
-	packSize int64
-	packAl   int64
-}
-
-// getOrCreateInvokeBridge synthesizes (and caches) a tiny local noinline
-// wrapper for an OP_INVOKE call that takes only OP_STACK_SLOT pointer args:
-//   - `(ptr %pack) -> ()` or `(ptr %pack) -> (R0)` when len(RetTys) <= 1
-//   - `(ptr %out, ptr %pack) -> ()` when len(RetTys) > 1
-//
-// This cleanly solves three Kova 1.3.4 OP_INVOKE constraints in one place:
-//  1. OP_RET_VAL only accepts OP_CALL (not OP_INVOKE) for multi-return callees.
-//  2. Kova 1.3.4 omits M_INVOKE from prologue ctx(k) callee-save discovery.
-//  3. Pre-1.3.5 Kova binaries (before isel_invoke_inc_uses) omitted OP_INVOKE
-//     operands from isel_fusion total_uses, dropping fused OP_CONST_INT args;
-//     packing args into an OP_STACK_SLOT via OP_STORE guarantees total_uses is
-//     counted and OP_INVOKE only receives OP_STACK_SLOT pointers.
-func (e *moduleEmitter) getOrCreateInvokeBridge(callee *funcProto, retLeaves []flatLeaf) *invokeBridge {
-	var kb strings.Builder
-	fmt.Fprintf(&kb, "%d|", callee.KirFuncIdx)
-	if len(callee.KirRetTys) > 1 {
-		for _, lf := range retLeaves {
-			fmt.Fprintf(&kb, "%d:%d,", lf.Offset, lf.Ty)
-		}
-	}
-	key := kb.String()
-	if existing, ok := e.invBridgeByKey[key]; ok {
-		return existing
-	}
-
-	e.invBridgeSeq++
-	name := fmt.Sprintf("__kova_inv_%d", e.invBridgeSeq)
-
-	// Compute packed argument layout inside %pack.
-	argOffs := make([]int64, len(callee.KirParamTys))
-	var off int64
-	var maxAl int64 = 8
-	for i, pt := range callee.KirParamTys {
-		sz := tyByteSize(pt, e.tp.ptrSize)
-		if sz <= 0 {
-			sz = 8
-		}
-		al := sz
-		if al > 16 {
-			al = 16
-		}
-		if al > maxAl {
-			maxAl = al
-		}
-		off = alignUp64(off, al)
-		argOffs[i] = off
-		off += sz
-	}
-	packSize := alignUp64(off, 8)
-	if packSize == 0 {
-		packSize = 8
-	}
-
-	nRets := len(callee.KirRetTys)
-	useOut := nRets > 1
-	var fullParams []uint16
-	var fullAttrs []uint32
-	packParamIdx := int32(0)
-	if useOut {
-		fullParams = []uint16{TyPtrAs0, TyPtrAs0}
-		fullAttrs = []uint32{PAttrNoAlias, PAttrNoAlias}
-		packParamIdx = 1
-	} else {
-		fullParams = []uint16{TyPtrAs0}
-		fullAttrs = []uint32{PAttrNoAlias}
-		packParamIdx = 0
-	}
-
-	var bridgeRetTys []uint16
-	if nRets == 1 {
-		bridgeRetTys = []uint16{callee.KirRetTys[0]}
-	}
-
-	kf := &KirFunc{
-		Name:            name,
-		CC:              callee.CC,
-		IsExtern:        false,
-		ParamTys:        fullParams,
-		RetTys:          bridgeRetTys,
-		SymFlags:        SymLinkLocal | SymNoInline,
-		ParamAttrs:      fullAttrs,
-		FixedParamCount: -1,
-	}
-
-	for i, pt := range fullParams {
-		kf.Insts = append(kf.Insts, makeInst(OpParam, FlagNone, pt, uint16(i), 0, 0))
-	}
-
-	// Load each argument from %pack at argOffs[i].
-	loadedArgs := make([]int32, len(callee.KirParamTys))
-	for i, pt := range callee.KirParamTys {
-		srcPtr := packParamIdx
-		if argOffs[i] != 0 {
-			ci := int32(len(kf.Consts))
-			kf.Consts = append(kf.Consts, uint64(argOffs[i]))
-			vOff := int32(len(kf.Insts))
-			kf.Insts = append(kf.Insts, makeInst(OpConstInt, FlagNone, e.tp.ptrIntTy, 0, ci, 0))
-			srcPtr = int32(len(kf.Insts))
-			kf.Insts = append(kf.Insts, makeInst(OpPtrAdd, FlagNone, TyPtrAs0, 0, packParamIdx, vOff))
-		}
-		al := uint16(tyByteSize(pt, e.tp.ptrSize))
-		if al == 0 {
-			al = 1
-		}
-		lv := int32(len(kf.Insts))
-		kf.Insts = append(kf.Insts, makeInst(OpLoad, FlagNone, pt, al, srcPtr, 0))
-		loadedArgs[i] = lv
-	}
-
-	// Call @callee via OP_CALL.
-	callPool := int32(len(kf.ArgPool))
-	kf.ArgPool = append(kf.ArgPool, loadedArgs...)
-	r0Ty := TyVoid
-	if nRets > 0 {
-		r0Ty = callee.KirRetTys[0]
-	}
-	callVid := int32(len(kf.Insts))
-	kf.Insts = append(kf.Insts, makeInst(OpCall, FlagNone, r0Ty, uint16(callee.KirFuncIdx), callPool, int32(len(callee.KirParamTys))))
-
-	if useOut {
-		for j, rty := range callee.KirRetTys {
-			rv := callVid
-			if j > 0 {
-				rv = int32(len(kf.Insts))
-				kf.Insts = append(kf.Insts, makeInst(OpRetVal, FlagNone, rty, uint16(j), callVid, 0))
-			}
-			dstPtr := int32(0)
-			var roff int64
-			if j < len(retLeaves) {
-				roff = retLeaves[j].Offset
-			} else {
-				roff = int64(j) * 8
-			}
-			if roff != 0 {
-				ci := int32(len(kf.Consts))
-				kf.Consts = append(kf.Consts, uint64(roff))
-				vOff := int32(len(kf.Insts))
-				kf.Insts = append(kf.Insts, makeInst(OpConstInt, FlagNone, e.tp.ptrIntTy, 0, ci, 0))
-				dstPtr = int32(len(kf.Insts))
-				kf.Insts = append(kf.Insts, makeInst(OpPtrAdd, FlagNone, TyPtrAs0, 0, 0, vOff))
-			}
-			al := uint16(tyByteSize(rty, e.tp.ptrSize))
-			if al == 0 {
-				al = 1
-			}
-			kf.Insts = append(kf.Insts, makeInst(OpStore, FlagNone, TyVoid, al, dstPtr, rv))
-		}
-		retPool := int32(len(kf.ArgPool))
-		kf.Insts = append(kf.Insts, makeInst(OpRet, FlagNone, TyVoid, 0, retPool, 0))
-	} else if nRets == 1 {
-		retPool := int32(len(kf.ArgPool))
-		kf.ArgPool = append(kf.ArgPool, callVid)
-		kf.Insts = append(kf.Insts, makeInst(OpRet, FlagNone, TyVoid, 0, retPool, 1))
-	} else {
-		retPool := int32(len(kf.ArgPool))
-		kf.Insts = append(kf.Insts, makeInst(OpRet, FlagNone, TyVoid, 0, retPool, 0))
-	}
-
-	kf.Blocks = []KirBlock{{
-		InstStart:  0,
-		InstCount:  uint32(len(kf.Insts)),
-		ParamCount: uint32(len(fullParams)),
-	}}
-
-	idx := len(e.mod.Funcs)
-	e.mod.Funcs = append(e.mod.Funcs, kf)
-	e.funcIdxBySym[name] = idx
-	fp := &funcProto{
-		Sym:             name,
-		CC:              kf.CC,
-		SymFlags:        kf.SymFlags,
-		KirFuncIdx:      idx,
-		KirParamTys:     fullParams,
-		KirParamAttrs:   fullAttrs,
-		KirRetTys:       bridgeRetTys,
-		FixedParamCount: -1,
-	}
-	e.protos[name] = fp
-	ib := &invokeBridge{
-		proto:    fp,
-		argOffs:  argOffs,
-		packSize: packSize,
-		packAl:   maxAl,
-	}
-	e.invBridgeByKey[key] = ib
-	return ib
 }

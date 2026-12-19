@@ -5,48 +5,67 @@ import (
 	"github.com/xgo-dev/llgo2/mir"
 )
 
-// computeLoadLeafMask identifies non-volatile valTuple OpLoads (structs, tuples,
-// slices, strings, interfaces with 2..64 scalar leaves) whose ONLY uses in the
-// entire function are OpFieldExtract / OpExtractTuple, recording the bitmask of
-// leaf slots actually read so emitLoadFromPtrMasked skips dead field memory loads.
+// computeLoadLeafMask computes backward demanded-leaf masks for non-volatile
+// valTuple OpLoads (structs, tuples, slices, strings, interfaces with 2..64
+// scalar leaves) propagating demand through OpFieldExtract, OpExtractTuple,
+// OpPhi, OpSelect, and typed OpPackTuple chains (e.g. comma-ok concrete type
+// assertions in type switches where only len(s) is read) so
+// emitLoadFromPtrMasked skips dead field memory loads.
 func (fe *funcEmitter) computeLoadLeafMask() {
 	nVals := len(fe.fn.Values)
 	if nVals == 0 {
 		return
 	}
-	mask := make([]uint64, nVals)
 	isCand := make([]bool, nVals)
 	anyCand := false
+	isTuple := make([]bool, nVals)
 	for i := range fe.fn.Values {
 		v := &fe.fn.Values[i]
-		if v.Op != mir.OpLoad || (v.Flags&mir.FlagVolatile) != 0 || v.Type == 0 {
+		if v.Type == 0 {
 			continue
 		}
 		fi := fe.e.flatOf(v.Type)
 		if fe.repKindForType(v.Type, fi) == valTuple && len(fi.Leaves) > 1 && len(fi.Leaves) <= 64 && len(fi.FieldRange) > 0 {
-			isCand[i] = true
-			anyCand = true
+			isTuple[i] = true
+			if v.Op == mir.OpLoad && (v.Flags&mir.FlagVolatile) == 0 {
+				isCand[i] = true
+				anyCand = true
+			}
 		}
 	}
 	if !anyCand {
 		return
 	}
-	// Precompute liveness of each SSA value so dead OpFieldExtract/OpExtractTuple
-	// nodes (e.g. from mem2reg whole-struct splits where only 1 field is read) do
-	// not pull unused struct fields into mask[a].
-	valUsed := make([]bool, nVals)
-	for bi := range fe.fn.Blocks {
+
+	const fullMask = ^uint64(0)
+	need := make([]uint64, nVals)
+	var structOps []mir.ValueID
+
+	for _, bi := range fe.rpoOrder {
 		b := &fe.fn.Blocks[bi]
 		if b.Cond != mir.NoValue && int(b.Cond) < nVals {
-			valUsed[b.Cond] = true
+			need[b.Cond] = fullMask
 		}
 		if b.RetVal != mir.NoValue && int(b.RetVal) < nVals {
-			valUsed[b.RetVal] = true
+			need[b.RetVal] = fullMask
 		}
 		for _, vid := range b.Values {
+			if fe.isDeadVal(vid) {
+				continue
+			}
 			u := &fe.fn.Values[vid]
 			if u.Op == mir.OpPhi && (u.Flags&mir.FlagIsMem) != 0 {
 				continue
+			}
+			switch u.Op {
+			case mir.OpFieldExtract, mir.OpExtractTuple, mir.OpPhi, mir.OpSelect:
+				structOps = append(structOps, vid)
+				continue
+			case mir.OpPackTuple:
+				if isTuple[vid] {
+					structOps = append(structOps, vid)
+					continue
+				}
 			}
 			args := fe.fn.ValueArgs(vid)
 			nData := len(args)
@@ -55,51 +74,153 @@ func (fe *funcEmitter) computeLoadLeafMask() {
 			}
 			for k := 0; k < nData; k++ {
 				if a := args[k]; int(a) < nVals {
-					valUsed[a] = true
+					need[a] = fullMask
 				}
 			}
 		}
 	}
-	const fullMask = ^uint64(0)
-	for bi := range fe.fn.Blocks {
-		b := &fe.fn.Blocks[bi]
-		if b.Cond != mir.NoValue && int(b.Cond) < nVals && isCand[b.Cond] {
-			mask[b.Cond] = fullMask
+
+	// Backward fixpoint propagation of demanded leaf bitmasks through structural ops.
+	converged := false
+	for round := 0; round < 24; round++ {
+		changed := false
+		orNeed := func(id mir.ValueID, m uint64) {
+			if int(id) >= nVals || m == 0 {
+				return
+			}
+			old := need[id]
+			nw := old | m
+			if nw != old {
+				need[id] = nw
+				changed = true
+			}
 		}
-		if b.RetVal != mir.NoValue && int(b.RetVal) < nVals && isCand[b.RetVal] {
-			mask[b.RetVal] = fullMask
-		}
-		for _, vid := range b.Values {
-			u := &fe.fn.Values[vid]
-			if u.Op == mir.OpPhi && (u.Flags&mir.FlagIsMem) != 0 {
+		for si := len(structOps) - 1; si >= 0; si-- {
+			vid := structOps[si]
+			uNeed := need[vid]
+			if uNeed == 0 {
 				continue
 			}
+			u := &fe.fn.Values[vid]
 			args := fe.fn.ValueArgs(vid)
-			nData := len(args)
-			if u.Op.RequiresMem() && nData > 0 {
-				nData--
-			}
-			for k := 0; k < nData; k++ {
-				a := args[k]
-				if int(a) >= nVals || !isCand[a] || mask[a] == fullMask {
+			switch u.Op {
+			case mir.OpFieldExtract, mir.OpExtractTuple:
+				if len(args) < 1 || int(args[0]) >= nVals {
 					continue
 				}
-				if (u.Op == mir.OpFieldExtract || u.Op == mir.OpExtractTuple) && k == 0 {
-					if !valUsed[vid] {
-						continue
-					}
-					fi := fe.e.flatOf(fe.fn.Values[a].Type)
-					idx := int(u.AuxInt)
-					if idx >= 0 && idx < len(fi.FieldRange) {
-						rng := fi.FieldRange[idx]
-						for j := rng.Start; j < rng.Start+rng.Count && j < 64; j++ {
-							mask[a] |= uint64(1) << uint(j)
+				a := args[0]
+				if !isTuple[a] {
+					orNeed(a, fullMask)
+					continue
+				}
+				aFi := fe.e.flatOf(fe.fn.Values[a].Type)
+				idx := int(u.AuxInt)
+				if idx < 0 || idx >= len(aFi.FieldRange) {
+					orNeed(a, fullMask)
+					continue
+				}
+				rng := aFi.FieldRange[idx]
+				if isTuple[vid] {
+					uFi := fe.e.flatOf(u.Type)
+					if len(uFi.Leaves) == rng.Count {
+						var sub uint64
+						for j := 0; j < rng.Count && rng.Start+j < 64; j++ {
+							if (uNeed & (uint64(1) << uint(j))) != 0 {
+								sub |= uint64(1) << uint(rng.Start+j)
+							}
 						}
+						orNeed(a, sub)
 						continue
 					}
 				}
-				mask[a] = fullMask
+				var sub uint64
+				for j := rng.Start; j < rng.Start+rng.Count && j < 64; j++ {
+					sub |= uint64(1) << uint(j)
+				}
+				orNeed(a, sub)
+
+			case mir.OpPhi:
+				uTuple := isTuple[vid]
+				var uLeaves int
+				if uTuple {
+					uLeaves = len(fe.e.flatOf(u.Type).Leaves)
+				}
+				for _, a := range args {
+					if int(a) >= nVals {
+						continue
+					}
+					if uTuple && isTuple[a] && len(fe.e.flatOf(fe.fn.Values[a].Type).Leaves) == uLeaves {
+						orNeed(a, uNeed)
+					} else {
+						orNeed(a, fullMask)
+					}
+				}
+
+			case mir.OpSelect:
+				if len(args) < 3 {
+					continue
+				}
+				orNeed(args[0], fullMask)
+				uTuple := isTuple[vid]
+				var uLeaves int
+				if uTuple {
+					uLeaves = len(fe.e.flatOf(u.Type).Leaves)
+				}
+				for k := 1; k <= 2; k++ {
+					a := args[k]
+					if int(a) >= nVals {
+						continue
+					}
+					if uTuple && isTuple[a] && len(fe.e.flatOf(fe.fn.Values[a].Type).Leaves) == uLeaves {
+						orNeed(a, uNeed)
+					} else {
+						orNeed(a, fullMask)
+					}
+				}
+
+			case mir.OpPackTuple:
+				uFi := fe.e.flatOf(u.Type)
+				for k, a := range args {
+					if int(a) >= nVals {
+						continue
+					}
+					if k >= len(uFi.FieldRange) {
+						orNeed(a, fullMask)
+						continue
+					}
+					rng := uFi.FieldRange[k]
+					var sub uint64
+					for j := 0; j < rng.Count && rng.Start+j < 64; j++ {
+						if (uNeed & (uint64(1) << uint(rng.Start+j))) != 0 {
+							sub |= uint64(1) << uint(j)
+						}
+					}
+					if sub == 0 {
+						continue
+					}
+					if isTuple[a] && len(fe.e.flatOf(fe.fn.Values[a].Type).Leaves) == rng.Count {
+						orNeed(a, sub)
+					} else {
+						orNeed(a, fullMask)
+					}
+				}
 			}
+		}
+		if !changed {
+			converged = true
+			break
+		}
+	}
+
+	mask := make([]uint64, nVals)
+	for i := range isCand {
+		if !isCand[i] {
+			continue
+		}
+		if !converged {
+			mask[i] = fullMask
+		} else {
+			mask[i] = need[i]
 		}
 	}
 	fe.loadLeafMask = mask
@@ -349,14 +470,7 @@ func (fe *funcEmitter) emitLoadWBEnabled() int32 {
 }
 
 func (fe *funcEmitter) emitWBPtrCallRaw(slotPtr, newVal int32) {
-	tlsV := int32(-1)
-	if fe.coroTlsVid >= 0 {
-		tlsV = fe.coroTlsVid
-	} else if fe.entryTlsVid >= 0 {
-		tlsV = fe.entryTlsVid
-	} else if fe.cachedTlsBB == fe.curBB && fe.cachedTlsVid >= 0 {
-		tlsV = fe.cachedTlsVid
-	}
+	tlsV := fe.lookupDomTlsVid()
 	if tlsV >= 0 {
 		wbFn := fe.e.getOrDeclareProto("__llgo2_gc_wb_ptr_tls")
 		fe.emit(bInst{kind: biCall, op: OpCall, ty: TyVoid, extra: uint16(wbFn.KirFuncIdx), poolArgs: []int32{tlsV, slotPtr, newVal}})

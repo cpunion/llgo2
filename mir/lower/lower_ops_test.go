@@ -1,6 +1,7 @@
 package lower
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo2/backend"
@@ -470,6 +471,117 @@ func TestLowerDStackBoxAndExactByteSliceTypeAssert(t *testing.T) {
 					t.Fatalf("unexpected slow runtime call %s in lowered pkg.boxAndAssert:\n%s", v.AuxSym, f.Format())
 				}
 			}
+		}
+	}
+}
+
+func TestLowerTypeAssertExactEmptyIfaceSkipsNilCheck(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	var strs []string
+	intern := func(s string) hir.StrID {
+		id := hir.StrID(len(strs))
+		strs = append(strs, s)
+		return id
+	}
+	intern("")
+	mRead := intern("Read")
+	namedMyT := intern("pkg\x1fpkg.MyT")
+
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},                                                                    // 0
+		{Kind: hir.TypeVoid},                                                                       // 1
+		{Kind: hir.TypeBool, Size: 1, Align: 1},                                                    // 2
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},                                                   // 3
+		{Kind: hir.TypeString, Size: 16, Align: 8},                                                 // 4
+		{Kind: hir.TypeUnsafePtr, Size: 8, Align: 8},                                               // 5
+		{Kind: hir.TypeInterface, Size: 16, Align: 8},                                              // 6: any
+		{Kind: hir.TypeSignature, Fields: []hir.FieldDesc{{Type: 3, Offset: 1}}},                   // 7: func() int64
+		{Kind: hir.TypeInterface, Size: 16, Align: 8, Fields: []hir.FieldDesc{{Name: mRead, Type: 7}}}, // 8: Reader
+		{Kind: hir.TypeStruct, Name: namedMyT, Size: 8, Align: 8, Fields: []hir.FieldDesc{{Name: intern("X"), Type: 3, Offset: 0}}}, // 9: MyT
+		{Kind: hir.TypeStruct, Size: 8, Align: 8, Fields: []hir.FieldDesc{{Name: intern("X"), Type: 3, Offset: 0}}},                 // 10: anon struct{X int64}
+		{Kind: hir.TypeTuple, Fields: []hir.FieldDesc{{Type: 4}, {Type: 2}}},                       // 11: (string, bool)
+		{Kind: hir.TypeTuple, Fields: []hir.FieldDesc{{Type: 9}, {Type: 2}}},                       // 12: (MyT, bool)
+		{Kind: hir.TypeTuple, Fields: []hir.FieldDesc{{Type: 10}, {Type: 2}}},                      // 13: (anon, bool)
+	}
+
+	makeFn := func(name string, srcTid, outTid, retTid hir.TypeID, auxSym string, extractField int64) *mir.Func {
+		fn := mir.NewFunc(name, spec)
+		b0 := mir.BlockID(0)
+		m := fn.Emit(b0, mir.OpInitMem, 0, 0, "", mir.FlagIsMem, 1)
+		p := fn.Emit(b0, mir.OpParam, srcTid, 0, "x", 0, 1)
+		ta := fn.Emit(b0, mir.OpTypeAssert, outTid, 1, auxSym, 0, 2, p, m)
+		retV := ta
+		if extractField >= 0 {
+			retV = fn.Emit(b0, mir.OpExtractTuple, retTid, extractField, "", 0, 3, ta)
+		}
+		fn.SetReturn(b0, retV, ta)
+		return fn
+	}
+
+	// 1. any.(string) comma-ok (canonical exactPtrOnly): MUST skip ta.chk and OpCmpNeq(vtPtr, nil).
+	fEmptyOk := makeFn("pkg.emptyExactOk", 6, 11, 2, "ok", 1)
+	// 2. any.(MyT) panicking (canonical exactPtrOnly): MUST skip ta.chk and OpCmpNeq(vtPtr, nil).
+	fEmptyPanic := makeFn("pkg.emptyExactPanic", 6, 9, 9, "", -1)
+	// 3. Reader.(MyT) non-empty source: MUST keep ta.chk + nil check before dereferencing itab[1].
+	fNonEmpty := makeFn("pkg.nonEmptyExactOk", 8, 12, 2, "ok", 1)
+	// 4. any.(struct{X int64}) non-canonical: MUST keep ta.chk + nil check before dereferencing rtype fields.
+	fAnon := makeFn("pkg.emptyAnonOk", 6, 13, 2, "ok", 1)
+
+	unit := &backend.Unit{
+		PkgPath: "pkg",
+		Target:  spec,
+		Types:   types,
+		Strings: strs,
+		Decls: []backend.FuncDecl{
+			{Sym: "pkg.emptyExactOk", ParamTypes: []hir.TypeID{6}, ResultTypes: []hir.TypeID{2}},
+			{Sym: "pkg.emptyExactPanic", ParamTypes: []hir.TypeID{6}, ResultTypes: []hir.TypeID{9}},
+			{Sym: "pkg.nonEmptyExactOk", ParamTypes: []hir.TypeID{8}, ResultTypes: []hir.TypeID{2}},
+			{Sym: "pkg.emptyAnonOk", ParamTypes: []hir.TypeID{6}, ResultTypes: []hir.TypeID{2}},
+		},
+		Funcs: []*mir.Func{fEmptyOk, fEmptyPanic, fNonEmpty, fAnon},
+	}
+
+	lowered := LowerOps(LowerRTTI(unit, Options{OptLevel: backend.OptO2}), OpsOptions{OptLevel: backend.OptO2})
+	byName := make(map[string]*mir.Func, len(lowered.Funcs))
+	for _, f := range lowered.Funcs {
+		if err := mir.Verify(f); err != nil {
+			t.Fatalf("mir.Verify(%s) failed:\n%v\n%s", f.Name, err, f.Format())
+		}
+		byName[f.Name] = f
+	}
+
+	hasBlockPrefix := func(fn *mir.Func, pfx string) bool {
+		for bi := range fn.Blocks {
+			if strings.HasPrefix(fn.Blocks[bi].Label, pfx) {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, name := range []string{"pkg.emptyExactOk", "pkg.emptyExactPanic"} {
+		fn := byName[name]
+		if hasBlockPrefix(fn, "ta.chk") {
+			t.Fatalf("%s unexpectedly emitted redundant ta.chk block:\n%s", name, fn.Format())
+		}
+		if hasOp(fn, mir.OpCmpNeq) {
+			t.Fatalf("%s unexpectedly emitted redundant OpCmpNeq nil check:\n%s", name, fn.Format())
+		}
+		if !hasOp(fn, mir.OpCmpEq) {
+			t.Fatalf("%s missing direct OpCmpEq against canonical rtype global:\n%s", name, fn.Format())
+		}
+	}
+
+	for _, name := range []string{"pkg.nonEmptyExactOk", "pkg.emptyAnonOk"} {
+		fn := byName[name]
+		if !hasBlockPrefix(fn, "ta.chk") {
+			t.Fatalf("%s MUST retain ta.chk nil-guard block before pointer dereference:\n%s", name, fn.Format())
+		}
+		if !hasOp(fn, mir.OpCmpNeq) {
+			t.Fatalf("%s MUST retain OpCmpNeq nil check before pointer dereference:\n%s", name, fn.Format())
 		}
 	}
 }

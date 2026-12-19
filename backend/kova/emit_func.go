@@ -130,22 +130,28 @@ type funcEmitter struct {
 
 	// DWARF EH state
 	hasDwarfEH     bool
+	wasDwarfEH     bool
+	hasSetjmp      bool
 	ehBodyBlk      uint32
 	ehUnwindBlk    uint32
 	ehCatchPtr     int32
 	panicFramePtr  int32
 	ehLpadBB       int
 	prologueBlocks map[int]bool
+	deadVal        []bool
 
-	// Cached function-level TLS pointer (__llgo2_tls_ptr or $coro param 0 .tls).
+	// Cached function-level / dominator-tree TLS pointer (__llgo2_tls_ptr or $coro param 0 .tls).
 	coroTlsVid      int32
 	cachedTlsBB     int
 	cachedTlsVid    int32
 	entryTlsVid     int32
 	curMirBI        int
 	inColdSubBlock  bool
-	hoistEntryTls   bool
-	isCoroFunc      bool
+	tlsHoistBlk     int
+	mirIdom         []int
+	inEHUnwind      []bool
+	mirBlkTlsVid    []int32
+	blkHadInvoke    []bool
 	activeCMState   int32
 	tlabInlineCount int
 
@@ -189,13 +195,16 @@ func (e *moduleEmitter) emitFunctionBody(fn *mir.Func, decl *backend.FuncDecl) e
 		cachedTlsBB:   -1,
 		cachedTlsVid:  -1,
 		entryTlsVid:   -1,
+		tlsHoistBlk:   -1,
+		mirBlkTlsVid:  make([]int32, len(fn.Blocks)),
+		blkHadInvoke:  make([]bool, len(fn.Blocks)),
 		activeCMState: -1,
 		sretPtr:       -1,
-		isCoroFunc:    decl != nil && (decl.IsCoro || decl.IsCoroResume || decl.IsCoroCold),
 	}
 	for i := range fe.mirEntryBB {
 		fe.mirEntryBB[i] = -1
 		fe.mirExitBB[i] = -1
+		fe.mirBlkTlsVid[i] = -1
 	}
 
 	if decl != nil && decl.EHUnwindBlock != 0 && int(decl.EHUnwindBlock) < len(fn.Blocks) {
@@ -219,10 +228,18 @@ func (e *moduleEmitter) emitFunctionBody(fn *mir.Func, decl *backend.FuncDecl) e
 	if fe.hasDwarfEH && !hasEHCatch {
 		fe.hasDwarfEH = false
 	}
+	fe.wasDwarfEH = fe.hasDwarfEH
+	if fe.hasDwarfEH && !fe.hasAnyThrowingSiteInNormalCFG() {
+		fe.hasDwarfEH = false
+	}
 
 	// Compute reachable MIR blocks in RPO order (including ehUnwindBlk if DWARF EH).
 	fe.computeReachableRPO()
+	if fe.wasDwarfEH && !fe.hasDwarfEH {
+		fe.markDeadEHPrologueOps()
+	}
 	fe.computeLoadLeafMask()
+	fe.computeMIRDomInfo()
 	if len(fe.rpoOrder) == 0 {
 		// Degenerate empty function: emit single trap/ret block.
 		bb0 := fe.newBlock()
@@ -266,7 +283,7 @@ func (e *moduleEmitter) emitFunctionBody(fn *mir.Func, decl *backend.FuncDecl) e
 	allocAligns := make(map[mir.ValueID]int64)
 	for i := range fn.Values {
 		v := &fn.Values[i]
-		if v.Op != mir.OpAlloc {
+		if v.Op != mir.OpAlloc || fe.isDeadVal(mir.ValueID(i)) {
 			continue
 		}
 		var sz, al int64
@@ -340,6 +357,9 @@ func (e *moduleEmitter) emitFunctionBody(fn *mir.Func, decl *backend.FuncDecl) e
 			}
 		case mir.OpAlloc:
 			vid := mir.ValueID(i)
+			if fe.isDeadVal(vid) {
+				continue
+			}
 			sz := allocSizes[vid]
 			al := allocAligns[vid]
 			slot := fe.emitEntryStackSlot(sz, al)
@@ -368,7 +388,6 @@ func (e *moduleEmitter) emitFunctionBody(fn *mir.Func, decl *backend.FuncDecl) e
 			}
 		}
 	}
-	fe.hoistEntryTls = fe.shouldHoistEntryTls()
 
 	// Pre-allocate KIR block parameters for every non-mem OpPhi in reachable blocks.
 	for _, bi := range fe.rpoOrder {
@@ -423,6 +442,8 @@ func (e *moduleEmitter) emitFunctionBody(fn *mir.Func, decl *backend.FuncDecl) e
 			})
 		}
 	}
+
+	fe.tlsHoistBlk = fe.planTlsHoist()
 
 	// Prepare eh.lpad block if DWARF EH is active.
 	if fe.hasDwarfEH {
@@ -499,7 +520,7 @@ func (fe *funcEmitter) computeReachableRPO() {
 		stk := []frame{{b: root, idx: 0}}
 		for len(stk) > 0 {
 			top := &stk[len(stk)-1]
-			succs := fe.fn.Blocks[top.b].Succs
+			succs := mirBlockActiveSuccs(fe.fn, top.b)
 			if top.idx < len(succs) {
 				si := int(succs[top.idx])
 				top.idx++
@@ -514,85 +535,243 @@ func (fe *funcEmitter) computeReachableRPO() {
 		}
 	}
 	dfs(0)
+	normalCount := len(post)
 	if fe.hasDwarfEH && int(fe.ehUnwindBlk) < n {
 		dfs(int(fe.ehUnwindBlk))
 	}
-	fe.rpoOrder = make([]int, len(post))
-	for i := range post {
-		bi := post[len(post)-1-i]
-		fe.rpoOrder[i] = bi
+	fe.rpoOrder = make([]int, 0, len(post))
+	// Emit normal CFG blocks in RPO first (block 0 is guaranteed first because
+	// it is the root of dfs(0), and every multi-block prologue such as
+	// dstack_push completes before any EH-only ehUnwindBlk is emitted).
+	for i := normalCount - 1; i >= 0; i-- {
+		bi := post[i]
+		fe.rpoOrder = append(fe.rpoOrder, bi)
 		fe.reachable[bi] = true
 	}
-	// Guarantee MIR block 0 is first in rpoOrder so it becomes KIR bb0.
-	if len(fe.rpoOrder) > 0 && fe.rpoOrder[0] != 0 {
-		for i, bi := range fe.rpoOrder {
+	// Emit EH-only unwind blocks in RPO after all normal blocks so values
+	// defined in non-zero prologue blocks are already materialized in fe.vals.
+	for i := len(post) - 1; i >= normalCount; i-- {
+		bi := post[i]
+		fe.rpoOrder = append(fe.rpoOrder, bi)
+		fe.reachable[bi] = true
+	}
+}
+
+func (fe *funcEmitter) isDeadVal(vid mir.ValueID) bool {
+	return int(vid) < len(fe.deadVal) && fe.deadVal[vid]
+}
+
+func (fe *funcEmitter) blockHasEmittedTls(blkIdx int) bool {
+	if blkIdx < 0 {
+		return false
+	}
+	if blkIdx == fe.tlsHoistBlk {
+		return true
+	}
+	return blkIdx < len(fe.mirBlkTlsVid) && fe.mirBlkTlsVid[blkIdx] >= 0
+}
+
+func (fe *funcEmitter) computeMIRDomInfo() {
+	nBlks := len(fe.fn.Blocks)
+	if nBlks == 0 || len(fe.rpoOrder) == 0 {
+		return
+	}
+	rpoNum := make([]int, nBlks)
+	for i := range rpoNum {
+		rpoNum[i] = -1
+	}
+	for idx, bi := range fe.rpoOrder {
+		rpoNum[bi] = idx
+	}
+	idom := make([]int, nBlks)
+	for i := range idom {
+		idom[i] = -1
+	}
+	idom[0] = 0
+	intersect := func(a, b int) int {
+		for a != b {
+			for rpoNum[a] > rpoNum[b] {
+				a = idom[a]
+			}
+			for rpoNum[b] > rpoNum[a] {
+				b = idom[b]
+			}
+		}
+		return a
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, bi := range fe.rpoOrder {
 			if bi == 0 {
-				copy(fe.rpoOrder[1:i+1], fe.rpoOrder[0:i])
-				fe.rpoOrder[0] = 0
-				break
+				continue
+			}
+			newIdom := -1
+			for _, p := range fe.fn.Blocks[bi].Preds {
+				pi := int(p)
+				if pi < 0 || pi >= nBlks || idom[pi] == -1 {
+					continue
+				}
+				if newIdom == -1 {
+					newIdom = pi
+				} else {
+					newIdom = intersect(pi, newIdom)
+				}
+			}
+			if fe.hasDwarfEH && uint32(bi) == fe.ehUnwindBlk && newIdom == -1 {
+				newIdom = 0
+			}
+			if newIdom != -1 && idom[bi] != newIdom {
+				idom[bi] = newIdom
+				changed = true
+			}
+		}
+	}
+	fe.mirIdom = idom
+
+	// Mark blocks reachable from ehUnwindBlk when DWARF EH is active.
+	if fe.hasDwarfEH && int(fe.ehUnwindBlk) < nBlks {
+		inUnw := make([]bool, nBlks)
+		inUnw[fe.ehUnwindBlk] = true
+		wl := []int{int(fe.ehUnwindBlk)}
+		for len(wl) > 0 {
+			cur := wl[len(wl)-1]
+			wl = wl[:len(wl)-1]
+			for _, s := range fe.fn.Blocks[cur].Succs {
+				si := int(s)
+				if si >= 0 && si < nBlks && !inUnw[si] {
+					inUnw[si] = true
+					wl = append(wl, si)
+				}
+			}
+		}
+		fe.inEHUnwind = inUnw
+	}
+
+	// Scan reachable blocks for setjmp / returns_twice calls.
+	for _, bi := range fe.rpoOrder {
+		for _, vid := range fe.fn.Blocks[bi].Values {
+			v := &fe.fn.Values[vid]
+			if v.Op == mir.OpCall || v.Op == mir.OpForeignCall {
+				if v.AuxSym == "setjmp" || v.AuxSym == "_setjmp" || v.AuxSym == "__llgo2_setjmp" {
+					fe.hasSetjmp = true
+					return
+				}
 			}
 		}
 	}
 }
 
-// shouldHoistEntryTls reports whether a non-coro, non-SJLJ function should emit
-// a single function-level __llgo2_tls_ptr() at the top of bb0 so multiple TLS
-// users (lazy GC shadow-frame pushes, inline TLAB, dstack, ADR-09 C calls,
-// nosuspend guards, and write barriers) share one TLS lookup instead of
-// repeating __llgo2_tls_ptr / __llgo2_gc_wb_ptr.
-// Functions with an eager entry __llgo2_gc_push* return TLS directly and do not
-// need a separate pre-call; functions with only a single cold non-loop TLS site
-// (e.g. (*operationContext).Err) keep their hot path TLS-free.
-func (fe *funcEmitter) shouldHoistEntryTls() bool {
-	if fe.isCoroFunc || fe.panicFramePtr >= 0 || fe.coroTlsVid >= 0 || fe.e.tp.isWasm || fe.e.tp.isEmbedded {
+func (fe *funcEmitter) mirDominates(a, b int) bool {
+	if a == b {
+		return true
+	}
+	if a < 0 || b < 0 || b >= len(fe.mirIdom) || fe.mirIdom[b] == -1 {
 		return false
 	}
-	rpoPos := make([]int, len(fe.fn.Blocks))
-	for i := range rpoPos {
-		rpoPos[i] = -1
+	cur := b
+	for cur != 0 && cur != -1 {
+		if cur == a {
+			return true
+		}
+		next := fe.mirIdom[cur]
+		if next == cur {
+			break
+		}
+		cur = next
 	}
-	for pos, bi := range fe.rpoOrder {
-		rpoPos[bi] = pos
+	return cur == a
+}
+
+// planTlsHoist selects the dominating MIR block (dominator-tree LCA walked out
+// of natural loops and switch-dispatch blocks) where a single __llgo2_tls_ptr()
+// call should be hoisted so multiple TLS sites or loop-resident TLS users share
+// one lookup without penalizing TLS-free leaf fast paths (e.g. cold single-error
+// paths like (*operationContext).Err or cold-branch helpers).
+// Returns -1 when no hoisting should be performed.
+func (fe *funcEmitter) planTlsHoist() int {
+	if fe.panicFramePtr >= 0 || fe.hasSetjmp || fe.coroTlsVid >= 0 || fe.e.tp.isWasm || fe.e.tp.isEmbedded {
+		return -1
 	}
-	inLoop := make([]bool, len(fe.fn.Blocks))
-	for _, bi := range fe.rpoOrder {
-		for _, s := range fe.fn.Blocks[bi].Succs {
-			si := int(s)
-			if si >= 0 && si < len(rpoPos) && rpoPos[si] >= 0 && rpoPos[si] <= rpoPos[bi] {
-				// Mark blocks in [rpoPos[si]..rpoPos[bi]] as loop-resident (conservative RPO interval).
-				for p := rpoPos[si]; p <= rpoPos[bi]; p++ {
-					inLoop[fe.rpoOrder[p]] = true
+	nBlks := len(fe.fn.Blocks)
+	if nBlks == 0 || len(fe.mirIdom) != nBlks {
+		return -1
+	}
+
+	// Compute exact natural loop membership via dominator backedges.
+	inLoop := make([]bool, nBlks)
+	for _, u := range fe.rpoOrder {
+		for _, s := range mirBlockActiveSuccs(fe.fn, u) {
+			h := int(s)
+			if h >= 0 && h < nBlks && fe.reachable[h] && fe.mirDominates(h, u) {
+				inLoop[h] = true
+				if u != h {
+					wl := []int{u}
+					seen := map[int]bool{h: true, u: true}
+					inLoop[u] = true
+					for len(wl) > 0 {
+						cur := wl[len(wl)-1]
+						wl = wl[:len(wl)-1]
+						for _, p := range fe.fn.Blocks[cur].Preds {
+							pi := int(p)
+							if pi >= 0 && pi < nBlks && fe.reachable[pi] && !seen[pi] {
+								seen[pi] = true
+								inLoop[pi] = true
+								wl = append(wl, pi)
+							}
+						}
+					}
 				}
 			}
 		}
 	}
+
+	// Check whether inline TLAB is eligible for this function (matches tryEmitInlineTLAB).
+	tlabFuncOK := fe.e.optLevel >= backend.OptO2 &&
+		fe.e.tp.ptrSize == 8 && fe.e.tp.isNativeGoGC &&
+		!fe.e.tp.isWasm && !fe.e.tp.isEmbedded && !fe.e.tp.isWindows &&
+		(fe.decl == nil || (!fe.decl.OptForSize && !fe.decl.IsCoroCold && !fe.decl.IsCoroResume && !fe.decl.Synthetic)) &&
+		!strings.HasPrefix(fe.fn.Name, "runtime.") && !strings.HasPrefix(fe.fn.Name, "__llgo2_") &&
+		!strings.HasSuffix(fe.fn.Name, ".init") && !strings.Contains(fe.fn.Name, ".init.")
 
 	tlsSites := 0
 	tlsInBB0 := false
 	tlsInLoop := false
 	wbSites := 0
 	hasEntryGCPush := false
-	blkHasTls := make([]bool, len(fe.fn.Blocks))
+	blkHasTls := make([]bool, nBlks)
+	tlsBlks := make([]int, 0, 8)
+	recordTls := func(bi int) {
+		tlsSites++
+		if !blkHasTls[bi] {
+			blkHasTls[bi] = true
+			tlsBlks = append(tlsBlks, bi)
+		}
+		if bi == 0 {
+			tlsInBB0 = true
+		}
+		if inLoop[bi] {
+			tlsInLoop = true
+		}
+	}
 
 	for _, bi := range fe.rpoOrder {
 		b := &fe.fn.Blocks[bi]
 		if strings.Contains(b.Label, "panic") || strings.Contains(b.Label, "unwind") || strings.Contains(b.Label, "lpad") {
 			continue
 		}
+		if fe.hasDwarfEH && bi < len(fe.inEHUnwind) && fe.inEHUnwind[bi] {
+			continue
+		}
 		for _, vid := range b.Values {
+			if fe.isDeadVal(vid) {
+				continue
+			}
 			v := &fe.fn.Values[vid]
 			switch v.Op {
 			case mir.OpIntrinsic:
 				if v.AuxSym == "llgo2.tls_ptr" || v.AuxSym == "llgo2.dstack_push" || v.AuxSym == "llgo2.dstack_pop" {
-					tlsSites++
-					blkHasTls[bi] = true
-					if bi == 0 {
-						tlsInBB0 = true
-					}
-					if inLoop[bi] {
-						tlsInLoop = true
-					}
-				} else if v.AuxSym == "llgo2.wb_ptr" {
+					recordTls(bi)
+				} else if v.AuxSym == "llgo2.wb_ptr" && fe.e.tp.isNativeGoGC {
 					args := fe.fn.ValueArgs(vid)
 					if len(args) == 0 || !fe.isLocalAddr(args[0]) {
 						wbSites++
@@ -601,78 +780,150 @@ func (fe *funcEmitter) shouldHoistEntryTls() bool {
 			case mir.OpCall, mir.OpForeignCall:
 				if bi == 0 && strings.HasPrefix(v.AuxSym, "__llgo2_gc_push") {
 					hasEntryGCPush = true
-				} else if v.AuxSym == "__llgo2_dstack_push" || v.AuxSym == "__llgo2_dstack_pop" ||
-					v.AuxSym == "__llgo2_dstack_get_top" || v.AuxSym == "__llgo2_coro_get_susp" ||
-					v.AuxSym == "__llgo2_coro_set_susp" || v.AuxSym == "__llgo2_coro_nosuspend_enter" ||
-					v.AuxSym == "__llgo2_coro_nosuspend_exit" ||
-					(v.Op == mir.OpForeignCall && (v.Flags&mir.FlagCWrapSafe) != 0 && fe.e.tp.ptrSize == 8) {
-					tlsSites++
-					blkHasTls[bi] = true
-					if bi == 0 {
-						tlsInBB0 = true
-					}
-					if inLoop[bi] {
-						tlsInLoop = true
-					}
-				} else if (v.AuxSym == "__llgo2_alloc" || v.AuxSym == "__llgo2_alloc_gc" || v.AuxSym == "__llgo2_alloc_gc_ext") && fe.e.optLevel >= backend.OptO2 {
+				} else if v.AuxSym == "__llgo2_tls_ptr" ||
+					v.AuxSym == "__llgo2_coro_nosuspend_enter" || v.AuxSym == "__llgo2_coro_nosuspend_exit" ||
+					(v.Op == mir.OpForeignCall && (v.AuxSym == "__llgo2_dstack_push" || v.AuxSym == "__llgo2_dstack_pop" ||
+						v.AuxSym == "__llgo2_dstack_get_top" || v.AuxSym == "__llgo2_coro_get_susp" ||
+						v.AuxSym == "__llgo2_coro_set_susp" ||
+						((v.Flags&mir.FlagCWrapSafe) != 0 && fe.e.tp.ptrSize == 8 &&
+							(v.Flags&(mir.FlagNoEnterC|mir.FlagNoExitC)) != (mir.FlagNoEnterC|mir.FlagNoExitC)))) {
+					recordTls(bi)
+				} else if tlabFuncOK && (v.AuxSym == "__llgo2_alloc" || v.AuxSym == "__llgo2_alloc_gc") {
 					args := fe.fn.ValueArgs(vid)
-					if len(args) >= 1 && fe.fn.Values[args[0]].Op == mir.OpConstInt &&
-						fe.fn.Values[args[0]].AuxInt > 0 && fe.fn.Values[args[0]].AuxInt <= 128 {
-						tlsSites++
-						blkHasTls[bi] = true
-						if bi == 0 {
-							tlsInBB0 = true
-						}
-						if inLoop[bi] {
-							tlsInLoop = true
+					nCallArgs := len(args)
+					if nCallArgs > 0 {
+						nCallArgs--
+					}
+					if nCallArgs >= 1 && fe.fn.Values[args[0]].Op == mir.OpConstInt &&
+						fe.fn.Values[args[0]].AuxInt >= 1 && fe.fn.Values[args[0]].AuxInt <= 128 {
+						okGC := v.AuxSym == "__llgo2_alloc" ||
+							(nCallArgs >= 3 && fe.fn.Values[args[1]].Op == mir.OpConstInt && fe.fn.Values[args[2]].Op == mir.OpConstInt)
+						if okGC {
+							recordTls(bi)
 						}
 					}
 				}
 			case mir.OpWriteBarrier:
-				args := fe.fn.ValueArgs(vid)
-				if len(args) == 0 || !fe.isLocalAddr(args[0]) {
-					wbSites++
+				if fe.e.tp.isNativeGoGC {
+					args := fe.fn.ValueArgs(vid)
+					if len(args) == 0 || !fe.isLocalAddr(args[0]) {
+						wbSites++
+					}
 				}
 			}
 		}
 	}
-	if hasEntryGCPush {
-		return false
+
+	if tlsSites == 0 {
+		return -1
 	}
-	if tlsInBB0 || (tlsSites >= 1 && tlsInLoop) {
-		return true
-	}
-	if tlsSites == 0 || tlsSites+wbSites < 2 {
-		return false
-	}
-	// Hoist TLS to bb0 only when EVERY normal return path from bb0 passes through
-	// a TLS site (i.e. hoisting never penalizes a TLS-free fast return path).
-	nBlks := len(fe.fn.Blocks)
-	vis := make([]bool, nBlks)
-	vis[0] = true
-	wl := []int{0}
-	for len(wl) > 0 {
-		cur := wl[len(wl)-1]
-		wl = wl[:len(wl)-1]
-		if blkHasTls[cur] {
-			continue
+	if tlsInBB0 {
+		if hasEntryGCPush {
+			return -1
 		}
-		b := &fe.fn.Blocks[cur]
-		if b.Term == mir.TermReturn {
-			return false
-		}
-		for _, s := range b.Succs {
-			si := int(s)
-			if si >= 0 && si < nBlks && !vis[si] {
-				vis[si] = true
-				wl = append(wl, si)
+		return 0
+	}
+
+	shouldHoist := tlsInLoop || tlsSites >= 2
+	if !shouldHoist && tlsSites+wbSites >= 2 {
+		// Single non-loop TLS site + write barrier(s): hoist only when EVERY normal
+		// return path from bb0 passes through a TLS site.
+		vis := make([]bool, nBlks)
+		vis[0] = true
+		wl := []int{0}
+		allReturnViaTls := true
+		for len(wl) > 0 {
+			cur := wl[len(wl)-1]
+			wl = wl[:len(wl)-1]
+			if blkHasTls[cur] {
+				continue
+			}
+			b := &fe.fn.Blocks[cur]
+			if b.Term == mir.TermReturn {
+				allReturnViaTls = false
+				break
+			}
+			for _, s := range b.Succs {
+				si := int(s)
+				if si >= 0 && si < nBlks && !vis[si] {
+					vis[si] = true
+					wl = append(wl, si)
+				}
 			}
 		}
+		shouldHoist = allReturnViaTls
 	}
-	return true
+	if !shouldHoist {
+		return -1
+	}
+
+	// Compute dominator-tree LCA of all TLS-using blocks.
+	rpoNum := make([]int, nBlks)
+	for i := range rpoNum {
+		rpoNum[i] = -1
+	}
+	for idx, bi := range fe.rpoOrder {
+		rpoNum[bi] = idx
+	}
+	intersect := func(a, b int) int {
+		for a != b {
+			for rpoNum[a] > rpoNum[b] {
+				a = fe.mirIdom[a]
+			}
+			for rpoNum[b] > rpoNum[a] {
+				b = fe.mirIdom[b]
+			}
+		}
+		return a
+	}
+	lca := tlsBlks[0]
+	for _, bIdx := range tlsBlks[1:] {
+		if fe.mirIdom[bIdx] == -1 {
+			lca = 0
+			break
+		}
+		lca = intersect(lca, bIdx)
+	}
+
+	// Avoid hoisting into a loop or into a pure switch/range-guard/trampoline
+	// block that switch_lower wants to absorb into an O(1) OpSwitch.
+	isSwitchBlockCand := func(bi int) bool {
+		if bi <= 0 || bi >= nBlks {
+			return false
+		}
+		b := &fe.fn.Blocks[bi]
+		if len(b.Preds) == 1 && b.Term == mir.TermJump && len(b.Values) == 0 {
+			return true
+		}
+		if b.Term == mir.TermBranch && b.Cond != mir.NoValue {
+			if _, _, _, _, _, ok := fe.matchEqIntBranch(bi); ok {
+				return true
+			}
+			if _, _, _, ok := fe.matchBoundCmp(b.Cond); ok {
+				return true
+			}
+			if len(b.Preds) == 2 && len(fe.phisByMIR[bi]) == 1 && fe.phisByMIR[bi][0].mirVid == b.Cond {
+				return true
+			}
+		}
+		return false
+	}
+
+	for lca != 0 && (inLoop[lca] || isSwitchBlockCand(lca)) {
+		next := fe.mirIdom[lca]
+		if next < 0 || next == lca {
+			lca = 0
+			break
+		}
+		lca = next
+	}
+	if lca == 0 && hasEntryGCPush {
+		return -1
+	}
+	return lca
 }
 
-func (fe *funcEmitter) getTlsPtr() int32 {
+func (fe *funcEmitter) lookupDomTlsVid() int32 {
 	if fe.coroTlsVid >= 0 {
 		return fe.coroTlsVid
 	}
@@ -682,23 +933,52 @@ func (fe *funcEmitter) getTlsPtr() int32 {
 	if fe.cachedTlsBB == fe.curBB && fe.cachedTlsVid >= 0 {
 		return fe.cachedTlsVid
 	}
-	fp := fe.e.getOrDeclareProto("__llgo2_tls_ptr")
-	// Cache at function level when executing along bb0's straight-line dominator
-	// chain (even after OpNilCheck / WB fallthrough splits in mir block 0;
-	// for DWARF EH functions, mir block 0 is strictly inside prologueBlocks[0]
-	// with zero OP_INVOKE so bb0 dominates ehLpadBB as well).
-	if !fe.isCoroFunc && fe.panicFramePtr < 0 && fe.curMirBI == 0 && !fe.inColdSubBlock {
-		v := fe.emit(bInst{
-			kind:  biCall,
-			op:    OpCall,
-			ty:    TyPtrAs0,
-			extra: uint16(fp.KirFuncIdx),
-		})
+	if fe.panicFramePtr < 0 && !fe.hasSetjmp && fe.curMirBI >= 0 && fe.curMirBI < len(fe.mirIdom) {
+		inCurUnw := fe.hasDwarfEH && fe.curMirBI < len(fe.inEHUnwind) && fe.inEHUnwind[fe.curMirBI]
+		d := fe.curMirBI
+		for steps := 0; steps < 64 && d >= 0 && d < len(fe.mirBlkTlsVid); steps++ {
+			if inCurUnw && d != 0 && (d >= len(fe.inEHUnwind) || !fe.inEHUnwind[d]) {
+				break
+			}
+			if fe.mirBlkTlsVid[d] >= 0 {
+				return fe.mirBlkTlsVid[d]
+			}
+			if d == 0 {
+				break
+			}
+			next := fe.mirIdom[d]
+			if next == d {
+				break
+			}
+			d = next
+		}
+	}
+	return -1
+}
+
+func (fe *funcEmitter) recordBlockTlsVid(v int32) {
+	if fe.panicFramePtr >= 0 || fe.hasSetjmp || fe.inColdSubBlock {
+		return
+	}
+	if fe.curMirBI < 0 || fe.curMirBI >= len(fe.mirBlkTlsVid) {
+		return
+	}
+	if fe.blkHadInvoke[fe.curMirBI] {
+		return
+	}
+	if fe.mirBlkTlsVid[fe.curMirBI] < 0 {
+		fe.mirBlkTlsVid[fe.curMirBI] = v
+	}
+	if fe.curMirBI == 0 && fe.entryTlsVid < 0 {
 		fe.entryTlsVid = v
-		fe.cachedTlsBB = fe.curBB
-		fe.cachedTlsVid = v
+	}
+}
+
+func (fe *funcEmitter) getTlsPtr() int32 {
+	if v := fe.lookupDomTlsVid(); v >= 0 {
 		return v
 	}
+	fp := fe.e.getOrDeclareProto("__llgo2_tls_ptr")
 	v := fe.emit(bInst{
 		kind:  biCall,
 		op:    OpCall,
@@ -707,6 +987,7 @@ func (fe *funcEmitter) getTlsPtr() int32 {
 	})
 	fe.cachedTlsBB = fe.curBB
 	fe.cachedTlsVid = v
+	fe.recordBlockTlsVid(v)
 	return v
 }
 

@@ -41,7 +41,7 @@ func (fe *funcEmitter) isPureSwitchChainBlock(blkIdx, expectedPred int, usedOuts
 	if len(fe.phisByMIR[blkIdx]) > 0 {
 		return false
 	}
-	if len(fe.sunkZeroAllocs[blkIdx]) > 0 {
+	if len(fe.sunkZeroAllocs[blkIdx]) > 0 || fe.blockHasEmittedTls(blkIdx) {
 		return false
 	}
 	b := &fe.fn.Blocks[blkIdx]
@@ -378,7 +378,7 @@ func (fe *funcEmitter) skipPureJumpTrampolines(blkIdx, expectedPred int) (landMI
 		if fe.hasDwarfEH && uint32(cur) == fe.ehUnwindBlk {
 			break
 		}
-		if len(fe.phisByMIR[cur]) > 0 || len(fe.sunkZeroAllocs[cur]) > 0 {
+		if len(fe.phisByMIR[cur]) > 0 || len(fe.sunkZeroAllocs[cur]) > 0 || fe.blockHasEmittedTls(cur) {
 			break
 		}
 		b := &fe.fn.Blocks[cur]
@@ -419,7 +419,7 @@ func (fe *funcEmitter) isPureDispatchBody(blkIdx int, scrutKey scrutAddrKey) boo
 	if fe.hasDwarfEH && uint32(blkIdx) == fe.ehUnwindBlk {
 		return false
 	}
-	if len(fe.phisByMIR[blkIdx]) > 0 || len(fe.sunkZeroAllocs[blkIdx]) > 0 {
+	if len(fe.phisByMIR[blkIdx]) > 0 || len(fe.sunkZeroAllocs[blkIdx]) > 0 || fe.blockHasEmittedTls(blkIdx) {
 		return false
 	}
 	b := &fe.fn.Blocks[blkIdx]
@@ -507,7 +507,8 @@ func (fe *funcEmitter) matchRangeGuard(blkIdx int, wantScrut mir.ValueID, wantKe
 	if fe.hasDwarfEH && (uint32(bbSecond) == fe.ehUnwindBlk || uint32(bbJoin) == fe.ehUnwindBlk) {
 		return zero, false
 	}
-	if len(fe.phisByMIR[bbSecond]) > 0 || len(fe.sunkZeroAllocs[bbSecond]) > 0 || len(fe.sunkZeroAllocs[bbJoin]) > 0 {
+	if len(fe.phisByMIR[bbSecond]) > 0 || len(fe.sunkZeroAllocs[bbSecond]) > 0 || len(fe.sunkZeroAllocs[bbJoin]) > 0 ||
+		fe.blockHasEmittedTls(bbSecond) || fe.blockHasEmittedTls(bbJoin) {
 		return zero, false
 	}
 	bSec := &fe.fn.Blocks[bbSecond]

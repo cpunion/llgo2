@@ -21,6 +21,11 @@ func (fe *funcEmitter) emitDirectCall(vid mir.ValueID, v *mir.Value, args []mir.
 	if sym == "__llgo2_tsan_acquire" || sym == "__llgo2_tsan_release" {
 		return
 	}
+	if sym == "__llgo2_tls_ptr" {
+		tv := fe.getTlsPtr()
+		fe.vals[vid] = valRep{kind: valScalar, scalar: kval{vid: tv, ty: TyPtrAs0}, tid: v.Type}
+		return
+	}
 	if sym == "__llgo2_memclr" && nCallArgs >= 2 {
 		d := fe.evalScalar(args[0], TyPtrAs0, true)
 		if sz, ok := fe.constIntOf(args[1]); ok && sz >= 0 && sz <= 256 {
@@ -400,14 +405,9 @@ func (fe *funcEmitter) emitDirectCall(vid mir.ValueID, v *mir.Value, args []mir.
 		}
 	}
 
-	if fe.isCoroFunc && !fp.NoUnwind && !backend.IsNoThrowRuntimeSym(fp.Sym) {
-		fe.cachedTlsBB = -1
-		fe.cachedTlsVid = -1
-	}
-
 	// Cache &__llgo2_tls.gc_frame (offset 0 of llgo2_tls_state) returned by
-	// preserve_all GC push helpers so subsequent write barriers / dstack pushes
-	// reuse it with zero extra __llgo2_tls_ptr calls.
+	// preserve_all GC push helpers so subsequent write barriers / dstack pushes /
+	// TLS lookups reuse it with zero extra __llgo2_tls_ptr calls.
 	if len(retVals) == 1 {
 		switch fp.Sym {
 		case "__llgo2_gc_push", "__llgo2_gc_push1", "__llgo2_gc_push2", "__llgo2_gc_push3",
@@ -415,9 +415,7 @@ func (fe *funcEmitter) emitDirectCall(vid mir.ValueID, v *mir.Value, args []mir.
 			"__llgo2_gc_push_nz", "__llgo2_gc_push_nz_r1":
 			fe.cachedTlsBB = fe.curBB
 			fe.cachedTlsVid = retVals[0]
-			if !fe.isCoroFunc && fe.panicFramePtr < 0 && fe.curMirBI == 0 && !fe.inColdSubBlock && fe.entryTlsVid < 0 {
-				fe.entryTlsVid = retVals[0]
-			}
+			fe.recordBlockTlsVid(retVals[0])
 		}
 	}
 
@@ -711,6 +709,9 @@ func (fe *funcEmitter) emitIndirectCall(vid mir.ValueID, v *mir.Value, args []mi
 				retVid:    retVid,
 				retTy:     r0Ty,
 			}
+			if mirBI >= 0 && mirBI < len(fe.blkHadInvoke) {
+				fe.blkHadInvoke[mirBI] = true
+			}
 			fe.curBB = contBB
 			if nRets > 0 {
 				retVals = make([]int32, nRets)
@@ -726,10 +727,6 @@ func (fe *funcEmitter) emitIndirectCall(vid mir.ValueID, v *mir.Value, args []mi
 				}
 			}
 		}
-		if fe.isCoroFunc {
-			fe.cachedTlsBB = -1
-			fe.cachedTlsVid = -1
-		}
 		fe.bindCallResult(vid, v.Type, sretSlot, retLeaves, kirRetTys, retVals)
 		return
 	}
@@ -744,10 +741,6 @@ func (fe *funcEmitter) emitIndirectCall(vid mir.ValueID, v *mir.Value, args []mi
 		trampArgs = append(trampArgs, fnPtr)
 		trampArgs = append(trampArgs, userArgs...)
 		retVals := fe.emitCallOrInvoke(tramp, trampArgs, mirBI, retLeaves, retSz, retAl)
-		if fe.isCoroFunc {
-			fe.cachedTlsBB = -1
-			fe.cachedTlsVid = -1
-		}
 		fe.bindCallResult(vid, v.Type, sretSlot, retLeaves, kirRetTys, retVals)
 		return
 	}
@@ -822,7 +815,7 @@ func (fe *funcEmitter) emitCallOrInvoke(fp *funcProto, callArgs []int32, mirBI i
 	if fp == nil {
 		return nil
 	}
-	canThrow := fe.hasDwarfEH && !fe.prologueBlocks[mirBI] && !fp.NoUnwind && !fp.Variadic && !backend.IsNoThrowRuntimeSym(fp.Sym)
+	canThrow := fe.hasDwarfEH && !fe.prologueBlocks[mirBI] && !fp.NoUnwind && !fp.Variadic && !fp.ReturnsTwice && !backend.IsNoThrowRuntimeSym(fp.Sym)
 	nRets := len(fp.KirRetTys)
 
 	if !canThrow {
@@ -854,101 +847,42 @@ func (fe *funcEmitter) emitCallOrInvoke(fp *funcProto, callArgs []int32, mirBI i
 		return out
 	}
 
-	// DWARF EH OP_INVOKE path.
-	// Zero-arg single/void return invokes can go straight to OP_INVOKE.
-	// Any multi-return, ctx(k), or parameterized OP_INVOKE goes through a
-	// cached local %pack bridge (so OP_INVOKE only passes OP_STACK_SLOT ptrs,
-	// avoiding Kova 1.3.4's missing OP_INVOKE isel_fusion total_uses count and
-	// missing M_INVOKE prologue ctx-save).
-	needsBridge := nRets > 1 || hasCtxParamAttr(fp.KirParamAttrs) || len(callArgs) > 0
-	if !needsBridge {
-		r0Ty := TyVoid
-		retVid := int32(-1)
-		if nRets == 1 {
-			r0Ty = fp.KirRetTys[0]
-			retVid = fe.allocVid()
-		}
-		contBB := fe.newBlock()
-		fe.blocks[fe.curBB].term = bTerm{
-			kind:      btInvoke,
-			target0:   contBB,
-			target1:   fe.ehLpadBB,
-			calleeIdx: fp.KirFuncIdx,
-			callArgs:  nil,
-			retVid:    retVid,
-			retTy:     r0Ty,
-		}
-		fe.curBB = contBB
-		if nRets == 1 {
-			return []int32{retVid}
-		}
-		return nil
+	// Native DWARF EH OP_INVOKE path (supports arbitrary arguments, ctx(k)
+	// params, and multi-return OP_RET_VAL projections in the unique normal
+	// continuation block with zero ___kova_inv_* %pack bridge wrappers).
+	r0Ty := TyVoid
+	retVid := int32(-1)
+	if nRets > 0 {
+		r0Ty = fp.KirRetTys[0]
+		retVid = fe.allocVid()
 	}
-
-	ib := fe.e.getOrCreateInvokeBridge(fp, retLeaves)
-	packSlot := fe.emitEntryStackSlot(ib.packSize, ib.packAl)
-	for i, argVid := range callArgs {
-		if i < len(ib.argOffs) && i < len(fp.KirParamTys) {
-			p := fe.emitPtrAddConst(packSlot, ib.argOffs[i])
-			fe.emitStoreScalar(p, argVid, fp.KirParamTys[i], false)
-		}
-	}
-
-	if nRets <= 1 {
-		r0Ty := TyVoid
-		retVid := int32(-1)
-		if nRets == 1 {
-			r0Ty = fp.KirRetTys[0]
-			retVid = fe.allocVid()
-		}
-		contBB := fe.newBlock()
-		fe.blocks[fe.curBB].term = bTerm{
-			kind:      btInvoke,
-			target0:   contBB,
-			target1:   fe.ehLpadBB,
-			calleeIdx: ib.proto.KirFuncIdx,
-			callArgs:  []int32{packSlot},
-			retVid:    retVid,
-			retTy:     r0Ty,
-		}
-		fe.curBB = contBB
-		if nRets == 1 {
-			return []int32{retVid}
-		}
-		return nil
-	}
-
-	rSz := retSz
-	rAl := retAl
-	if rSz <= 0 {
-		rSz = int64(nRets) * 8
-		rAl = 8
-	}
-	slot := fe.emitEntryStackSlot(rSz, rAl)
-	bArgs := []int32{slot, packSlot}
-
 	contBB := fe.newBlock()
 	fe.blocks[fe.curBB].term = bTerm{
 		kind:      btInvoke,
 		target0:   contBB,
 		target1:   fe.ehLpadBB,
-		calleeIdx: ib.proto.KirFuncIdx,
-		callArgs:  bArgs,
-		retVid:    -1,
-		retTy:     TyVoid,
+		calleeIdx: fp.KirFuncIdx,
+		callArgs:  callArgs,
+		retVid:    retVid,
+		retTy:     r0Ty,
+	}
+	if mirBI >= 0 && mirBI < len(fe.blkHadInvoke) {
+		fe.blkHadInvoke[mirBI] = true
 	}
 	fe.curBB = contBB
-
+	if nRets == 0 {
+		return nil
+	}
 	out := make([]int32, nRets)
-	for j, rty := range fp.KirRetTys {
-		var off int64
-		if j < len(retLeaves) {
-			off = retLeaves[j].Offset
-		} else {
-			off = int64(j) * 8
-		}
-		p := fe.emitPtrAddConst(slot, off)
-		out[j] = fe.emitLoadScalar(p, rty, false)
+	out[0] = retVid
+	for j := 1; j < nRets; j++ {
+		out[j] = fe.emit(bInst{
+			kind:  biPlain,
+			op:    OpRetVal,
+			ty:    fp.KirRetTys[j],
+			extra: uint16(j),
+			arg0:  retVid,
+		})
 	}
 	return out
 }

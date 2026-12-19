@@ -593,97 +593,121 @@ func (rw *funcRewriter) lowerTypeAssert(v *mir.Value, origArgs []mir.ValueID) mi
 	}
 
 	// Concrete type assertion: x.(T) or v, ok := x.(T).
-	nullP := rw.emitConstNil(l.tidUnsafePtr)
-	nonNull := rw.emit(mir.OpCmpNeq, l.tidBool, 0, "", 0, vtPtr, nullP)
 	entryBB := rw.curBlk
 	entryMem := rw.curMem
-	chkBB := rw.newSubBlock("ta.chk")
-	hitBB := rw.newSubBlock("ta.hit")
-	missBB := rw.newSubBlock("ta.miss")
-	joinBB := rw.newSubBlock("ta.join")
-	rw.setBranch(entryBB, nonNull, chkBB, missBB)
 
-	rw.curBlk = chkBB
-	rw.curMem = entryMem
-	rtypePtr := vtPtr
-	if !srcIsEmpty {
-		rtypePtr = rw.emitLoad(rw.emitPtrIndex(vtPtr, rw.emitConstInt(l.tidInt, 1), l.tidUnsafePtr), l.tidUnsafePtr)
-	}
-	var missRTypePreds []mir.BlockID
-	var hitMemIncs []phiIncoming
-	var missMemIncs []phiIncoming
-	missMemIncs = append(missMemIncs, phiIncoming{entryMem, entryBB})
-
-	if !l.ti.isWasm && targetTid > 0 && int(targetTid) < len(l.unit.Types) {
-		rtRef, hasRT := l.rtypeRef(targetTid)
-		targetRT := rw.emitGlobalSymRef(rtRef)
-		isCanonTarget := false
+	var rtRef backend.GlobalSymRef
+	hasRT := false
+	isCanonTarget := false
+	exactPtrOnly := false
+	var targetNamed bool
+	var targetTd *hir.TypeDesc
+	useRTypePtr := !l.ti.isWasm && targetTid > 0 && int(targetTid) < len(l.unit.Types)
+	if useRTypePtr {
+		rtRef, hasRT = l.rtypeRef(targetTid)
 		if hasRT {
 			if g := l.findGlobal(rtRef.Sym); g != nil && g.Linkage == backend.GlobalLinkOnceODR {
 				isCanonTarget = true
 			}
 		}
-		targetNamed := l.isNamedType(targetTid)
-		targetTd := l.typeDesc(targetTid)
+		targetNamed = l.isNamedType(targetTid)
+		targetTd = l.typeDesc(targetTid)
 		targetPtrToNamed := targetTd != nil && targetTd.Kind == hir.TypePointer && l.isNamedType(targetTd.Elem)
 		targetSliceOfNamed := targetTd != nil && targetTd.Kind == hir.TypeSlice && l.isNamedType(targetTd.Elem)
-		exactPtrOnly := isCanonTarget && (targetNamed || targetPtrToNamed || targetSliceOfNamed)
-		ptrEq := rw.emit(mir.OpCmpEq, l.tidBool, 0, "", 0, rtypePtr, targetRT)
-		if exactPtrOnly {
+		exactPtrOnly = isCanonTarget && (targetNamed || targetPtrToNamed || targetSliceOfNamed)
+	}
+
+	hitBB := rw.newSubBlock("ta.hit")
+	missBB := rw.newSubBlock("ta.miss")
+	joinBB := rw.newSubBlock("ta.join")
+
+	var missRTypeIncs []phiIncoming
+	var hitMemIncs []phiIncoming
+	var missMemIncs []phiIncoming
+
+	if srcIsEmpty && exactPtrOnly {
+		// targetRT is a non-nil canonical global RTTI address, so vtPtr == targetRT
+		// already implies vtPtr != nil; skip the redundant nil check and ta.chk block.
+		targetRT := rw.emitGlobalSymRef(rtRef)
+		ptrEq := rw.emit(mir.OpCmpEq, l.tidBool, 0, "", 0, vtPtr, targetRT)
+		hitMemIncs = append(hitMemIncs, phiIncoming{entryMem, entryBB})
+		missMemIncs = append(missMemIncs, phiIncoming{entryMem, entryBB})
+		missRTypeIncs = append(missRTypeIncs, phiIncoming{vtPtr, entryBB})
+		rw.setBranch(entryBB, ptrEq, hitBB, missBB)
+	} else {
+		nullP := rw.emitConstNil(l.tidUnsafePtr)
+		nonNull := rw.emit(mir.OpCmpNeq, l.tidBool, 0, "", 0, vtPtr, nullP)
+		chkBB := rw.newSubBlock("ta.chk")
+		rw.setBranch(entryBB, nonNull, chkBB, missBB)
+
+		rw.curBlk = chkBB
+		rw.curMem = entryMem
+		rtypePtr := vtPtr
+		if !srcIsEmpty {
+			rtypePtr = rw.emitLoad(rw.emitPtrIndex(vtPtr, rw.emitConstInt(l.tidInt, 1), l.tidUnsafePtr), l.tidUnsafePtr)
+		}
+		missMemIncs = append(missMemIncs, phiIncoming{entryMem, entryBB})
+		missRTypeIncs = append(missRTypeIncs, phiIncoming{nullP, entryBB})
+
+		if useRTypePtr {
+			targetRT := rw.emitGlobalSymRef(rtRef)
+			ptrEq := rw.emit(mir.OpCmpEq, l.tidBool, 0, "", 0, rtypePtr, targetRT)
+			if exactPtrOnly {
+				hitMemIncs = append(hitMemIncs, phiIncoming{entryMem, chkBB})
+				missMemIncs = append(missMemIncs, phiIncoming{entryMem, chkBB})
+				missRTypeIncs = append(missRTypeIncs, phiIncoming{rtypePtr, chkBB})
+				rw.setBranch(chkBB, ptrEq, hitBB, missBB)
+			} else {
+				kindChkBB := rw.newSubBlock("ta.kind")
+				slowChkBB := rw.newSubBlock("ta.slow")
+				hitMemIncs = append(hitMemIncs, phiIncoming{entryMem, chkBB})
+				rw.setBranch(chkBB, ptrEq, hitBB, kindChkBB)
+
+				rw.curBlk = kindChkBB
+				rw.curMem = entryMem
+				kindOff := 2*l.ti.wordSize + 7
+				tflagOff := 2*l.ti.wordSize + 4
+				kindVal := rw.emitLoad(rw.emitByteGEP(rtypePtr, rw.emitConstInt(l.tidInt, kindOff), true), l.tidU8)
+				kindLow := rw.emit(mir.OpBitAnd, l.tidU8, 0, "", 0, kindVal, rw.emitConstInt(l.tidU8, 0x1F))
+				wantKind := int64(toGoABIKind(targetTd.Kind) & 0x1F)
+				kindEq := rw.emit(mir.OpCmpEq, l.tidBool, 0, "", 0, kindLow, rw.emitConstInt(l.tidU8, wantKind))
+
+				tflagVal := rw.emitLoad(rw.emitByteGEP(rtypePtr, rw.emitConstInt(l.tidInt, tflagOff), true), l.tidU8)
+				namedBit := rw.emit(mir.OpBitAnd, l.tidU8, 0, "", 0, tflagVal, rw.emitConstInt(l.tidU8, 4))
+				wantNamed := int64(0)
+				if targetNamed {
+					wantNamed = 4
+				}
+				namedEq := rw.emit(mir.OpCmpEq, l.tidBool, 0, "", 0, namedBit, rw.emitConstInt(l.tidU8, wantNamed))
+
+				actualSize := rw.emitLoad(rtypePtr, l.tidUintptr)
+				targetSize := rw.emitLoad(targetRT, l.tidUintptr)
+				sizeEq := rw.emit(mir.OpCmpEq, l.tidBool, 0, "", 0, actualSize, targetSize)
+
+				maybeSame := rw.emit(mir.OpBitAnd, l.tidBool, 0, "", 0,
+					rw.emit(mir.OpBitAnd, l.tidBool, 0, "", 0, kindEq, namedEq), sizeEq)
+				missMemIncs = append(missMemIncs, phiIncoming{entryMem, kindChkBB})
+				missRTypeIncs = append(missRTypeIncs, phiIncoming{rtypePtr, kindChkBB})
+				rw.setBranch(kindChkBB, maybeSame, slowChkBB, missBB)
+
+				rw.curBlk = slowChkBB
+				rw.curMem = entryMem
+				eqSlowCall := rw.emitCall("__llgo2_rtype_eq", l.tidBool, rtypePtr, targetRT)
+				slowMem := rw.curMem
+				hitMemIncs = append(hitMemIncs, phiIncoming{slowMem, slowChkBB})
+				missMemIncs = append(missMemIncs, phiIncoming{slowMem, slowChkBB})
+				missRTypeIncs = append(missRTypeIncs, phiIncoming{rtypePtr, slowChkBB})
+				rw.setBranch(slowChkBB, eqSlowCall, hitBB, missBB)
+			}
+		} else {
+			hashOff := 2 * l.ti.wordSize
+			actualHash := rw.emitLoad(rw.emitByteGEP(rtypePtr, rw.emitConstInt(l.tidInt, hashOff), true), l.tidU32)
+			match := rw.emit(mir.OpCmpEq, l.tidBool, 0, "", 0, actualHash, rw.emitConstInt(l.tidU32, int64(uint32(v.AuxInt))))
 			hitMemIncs = append(hitMemIncs, phiIncoming{entryMem, chkBB})
 			missMemIncs = append(missMemIncs, phiIncoming{entryMem, chkBB})
-			missRTypePreds = append(missRTypePreds, chkBB)
-			rw.setBranch(chkBB, ptrEq, hitBB, missBB)
-		} else {
-			kindChkBB := rw.newSubBlock("ta.kind")
-			slowChkBB := rw.newSubBlock("ta.slow")
-			hitMemIncs = append(hitMemIncs, phiIncoming{entryMem, chkBB})
-			rw.setBranch(chkBB, ptrEq, hitBB, kindChkBB)
-
-			rw.curBlk = kindChkBB
-			rw.curMem = entryMem
-			kindOff := 2*l.ti.wordSize + 7
-			tflagOff := 2*l.ti.wordSize + 4
-			kindVal := rw.emitLoad(rw.emitByteGEP(rtypePtr, rw.emitConstInt(l.tidInt, kindOff), true), l.tidU8)
-			kindLow := rw.emit(mir.OpBitAnd, l.tidU8, 0, "", 0, kindVal, rw.emitConstInt(l.tidU8, 0x1F))
-			wantKind := int64(toGoABIKind(targetTd.Kind) & 0x1F)
-			kindEq := rw.emit(mir.OpCmpEq, l.tidBool, 0, "", 0, kindLow, rw.emitConstInt(l.tidU8, wantKind))
-
-			tflagVal := rw.emitLoad(rw.emitByteGEP(rtypePtr, rw.emitConstInt(l.tidInt, tflagOff), true), l.tidU8)
-			namedBit := rw.emit(mir.OpBitAnd, l.tidU8, 0, "", 0, tflagVal, rw.emitConstInt(l.tidU8, 4))
-			wantNamed := int64(0)
-			if targetNamed {
-				wantNamed = 4
-			}
-			namedEq := rw.emit(mir.OpCmpEq, l.tidBool, 0, "", 0, namedBit, rw.emitConstInt(l.tidU8, wantNamed))
-
-			actualSize := rw.emitLoad(rtypePtr, l.tidUintptr)
-			targetSize := rw.emitLoad(targetRT, l.tidUintptr)
-			sizeEq := rw.emit(mir.OpCmpEq, l.tidBool, 0, "", 0, actualSize, targetSize)
-
-			maybeSame := rw.emit(mir.OpBitAnd, l.tidBool, 0, "", 0,
-				rw.emit(mir.OpBitAnd, l.tidBool, 0, "", 0, kindEq, namedEq), sizeEq)
-			missMemIncs = append(missMemIncs, phiIncoming{entryMem, kindChkBB})
-			missRTypePreds = append(missRTypePreds, kindChkBB)
-			rw.setBranch(kindChkBB, maybeSame, slowChkBB, missBB)
-
-			rw.curBlk = slowChkBB
-			rw.curMem = entryMem
-			eqSlowCall := rw.emitCall("__llgo2_rtype_eq", l.tidBool, rtypePtr, targetRT)
-			slowMem := rw.curMem
-			hitMemIncs = append(hitMemIncs, phiIncoming{slowMem, slowChkBB})
-			missMemIncs = append(missMemIncs, phiIncoming{slowMem, slowChkBB})
-			missRTypePreds = append(missRTypePreds, slowChkBB)
-			rw.setBranch(slowChkBB, eqSlowCall, hitBB, missBB)
+			missRTypeIncs = append(missRTypeIncs, phiIncoming{rtypePtr, chkBB})
+			rw.setBranch(chkBB, match, hitBB, missBB)
 		}
-	} else {
-		hashOff := 2 * l.ti.wordSize
-		actualHash := rw.emitLoad(rw.emitByteGEP(rtypePtr, rw.emitConstInt(l.tidInt, hashOff), true), l.tidU32)
-		match := rw.emit(mir.OpCmpEq, l.tidBool, 0, "", 0, actualHash, rw.emitConstInt(l.tidU32, int64(uint32(v.AuxInt))))
-		hitMemIncs = append(hitMemIncs, phiIncoming{entryMem, chkBB})
-		missMemIncs = append(missMemIncs, phiIncoming{entryMem, chkBB})
-		missRTypePreds = append(missRTypePreds, chkBB)
-		rw.setBranch(chkBB, match, hitBB, missBB)
 	}
 
 	rw.curBlk = hitBB
@@ -715,21 +739,20 @@ func (rw *funcRewriter) lowerTypeAssert(v *mir.Value, origArgs []mir.ValueID) mi
 	}
 	var zeroTarget, falseC mir.ValueID
 	if !commaOk {
-		rtIncs := make([]phiIncoming, 0, 1+len(missRTypePreds))
-		rtIncs = append(rtIncs, phiIncoming{nullP, entryBB})
-		for _, mp := range missRTypePreds {
-			rtIncs = append(rtIncs, phiIncoming{rtypePtr, mp})
+		nullP := rw.emitConstNil(l.tidUnsafePtr)
+		var missRTVal mir.ValueID
+		if len(missRTypeIncs) == 1 {
+			missRTVal = missRTypeIncs[0].val
+		} else {
+			missRTVal = rw.emitPhiAt(missBB, l.tidUnsafePtr, false, missRTypeIncs...)
 		}
-		missRTPhi := rw.emitPhiAt(missBB, l.tidUnsafePtr, false, rtIncs...)
 		panicTargetRT := nullP
-		if !l.ti.isWasm && targetTid > 0 && int(targetTid) < len(l.unit.Types) {
-			if rtRef, ok := l.rtypeRef(targetTid); ok {
-				panicTargetRT = rw.emitGlobalSymRef(rtRef)
-			}
+		if useRTypePtr && hasRT {
+			panicTargetRT = rw.emitGlobalSymRef(rtRef)
 		}
 		rw.emitCall("__llgo2_panic_type_assert", l.tidVoid,
 			makeCStr(l.typeDisplayName(srcIfaceTid)),
-			missRTPhi,
+			missRTVal,
 			makeCStr(l.typeDisplayName(targetTid)),
 			nullP, nullP,
 			rw.emitConstInt(l.tidI64, 0),

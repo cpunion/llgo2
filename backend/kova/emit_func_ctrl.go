@@ -17,10 +17,10 @@ func (fe *funcEmitter) emitMIRBlockBody(bi int) {
 	fe.cachedTlsVid = -1
 	fe.activeCMState = -1
 
-	// L8: Hoist a single __llgo2_tls_ptr() at the top of bb0's instruction body
-	// (strictly after all OpStackSlot prefixInsts) when pre-scan confirms >=2 TLS
-	// sites, loop-resident TLS, or TLS + write barriers.
-	if bi == 0 && fe.hoistEntryTls && fe.entryTlsVid < 0 {
+	// L8 / L-K1: Hoist a single __llgo2_tls_ptr() at the top of the planned
+	// dominator-tree LCA block (strictly after bb0 OpStackSlot prefixInsts)
+	// when pre-scan confirms >=2 TLS sites or loop-resident TLS.
+	if bi == fe.tlsHoistBlk && fe.lookupDomTlsVid() < 0 {
 		fp := fe.e.getOrDeclareProto("__llgo2_tls_ptr")
 		v := fe.emit(bInst{
 			kind:  biCall,
@@ -28,9 +28,9 @@ func (fe *funcEmitter) emitMIRBlockBody(bi int) {
 			ty:    TyPtrAs0,
 			extra: uint16(fp.KirFuncIdx),
 		})
-		fe.entryTlsVid = v
 		fe.cachedTlsBB = fe.curBB
 		fe.cachedTlsVid = v
+		fe.recordBlockTlsVid(v)
 	}
 
 	// L5: Emit any zero-initializations sunk to this block before its instructions.
@@ -41,6 +41,9 @@ func (fe *funcEmitter) emitMIRBlockBody(bi int) {
 	}
 
 	for _, vid := range b.Values {
+		if fe.isDeadVal(vid) {
+			continue
+		}
 		v := &fe.fn.Values[vid]
 		args := fe.fn.ValueArgs(vid)
 
@@ -336,7 +339,7 @@ func (fe *funcEmitter) emitMIRBlockBody(bi int) {
 				vol := false
 				if (v.Flags & mir.FlagVolatile) != 0 {
 					isIntDefer := fe.fn.Values[args[0]].Op == mir.OpAlloc && strings.HasPrefix(fe.fn.Values[args[0]].AuxSym, ".defer_")
-					if !fe.hasDwarfEH || !isIntDefer {
+					if !fe.wasDwarfEH || !isIntDefer {
 						vol = true
 					}
 				}
@@ -365,7 +368,7 @@ func (fe *funcEmitter) emitMIRBlockBody(bi int) {
 				vol := false
 				if (v.Flags & mir.FlagVolatile) != 0 {
 					isIntDefer := fe.fn.Values[args[0]].Op == mir.OpAlloc && strings.HasPrefix(fe.fn.Values[args[0]].AuxSym, ".defer_")
-					if !fe.hasDwarfEH || !isIntDefer {
+					if !fe.wasDwarfEH || !isIntDefer {
 						vol = true
 					}
 				}
@@ -484,6 +487,19 @@ func (fe *funcEmitter) emitMIRBlockTerm(bi int, entryParams []int32) {
 			args0:   eArgs,
 		}
 	case mir.TermBranch:
+		if taken, ok := evalStaticMIRBranchCond(fe.fn, b.Cond); ok {
+			tgt := int(b.Succs[1])
+			if taken {
+				tgt = int(b.Succs[0])
+			}
+			eArgs := fe.resolvePhiEdgeArgs(bi, tgt)
+			fe.blocks[fe.curBB].term = bTerm{
+				kind:    btJmp,
+				target0: fe.mirEntryBB[tgt],
+				args0:   eArgs,
+			}
+			return
+		}
 		if fe.tryEmitRangeGuardedSwitch(bi) || fe.tryEmitSwitchChain(bi) {
 			return
 		}
