@@ -141,7 +141,6 @@ func TranslatePackageAsm(
 		ir = fixP9IRVperm2i128(ir)
 	}
 	if spec.GOARCH == "arm64" {
-		ir = fixP9IRArm64FMaxMin(file, ir)
 		ir = optimizeP9IRArm64NEON(ir)
 	}
 	if len(extractedTramps) > 0 {
@@ -151,36 +150,6 @@ func TranslatePackageAsm(
 		ir += "\n" + trampIR.String()
 	}
 	return ir, nil
-}
-
-// fixP9IRArm64FMaxMin works around p9ir v0.1.1 lowering ARM64 scalar FMAXD/FMIND
-// (which correspond to AArch64 FMAX/FMIN: NaN-propagating IEEE 754-2019 maximum/minimum)
-// to @llvm.maxnum.f64/@llvm.minnum.f64 (which lower to FMAXNM/FMINNM and suppress NaN,
-// breaking Go's math.Max(0, NaN) == NaN and math.Min(0, NaN) == NaN).
-func fixP9IRArm64FMaxMin(file *p9ir.File, ir string) string {
-	hasFMaxD, hasFMaxNMD := false, false
-	hasFMinD, hasFMinNMD := false, false
-	for _, fn := range file.Funcs {
-		for _, ins := range fn.Instrs {
-			switch ins.Op {
-			case "FMAXD":
-				hasFMaxD = true
-			case "FMAXNMD":
-				hasFMaxNMD = true
-			case "FMIND":
-				hasFMinD = true
-			case "FMINNMD":
-				hasFMinNMD = true
-			}
-		}
-	}
-	if hasFMaxD && !hasFMaxNMD && strings.Contains(ir, "@llvm.maxnum.f64") {
-		ir = strings.ReplaceAll(ir, "@llvm.maxnum.f64", "@llvm.maximum.f64")
-	}
-	if hasFMinD && !hasFMinNMD && strings.Contains(ir, "@llvm.minnum.f64") {
-		ir = strings.ReplaceAll(ir, "@llvm.minnum.f64", "@llvm.minimum.f64")
-	}
-	return ir
 }
 
 // stripExtractedTrampolineDecls removes external global/declare lines that
@@ -1473,14 +1442,15 @@ func optimizeP9IRArm64NEON(ir string) string {
 			}
 		}
 
-		// Pattern 3: VADDP .B8/.B16/.H4/.H8/.S2/.S4 — 4*lanes lines of extract+extract+add+insert.
+		// Pattern 3: VADDP .B8/.B16/.H4/.H8/.S2/.S4/.D2 — 4*lanes lines of extract+extract+add+insert.
 		if e0 := p9ExtractElemRe.FindStringSubmatch(lines[i]); e0 != nil && e0[5] == "0" {
 			lanes, errL := strconv.Atoi(e0[2])
 			bits, errB := strconv.Atoi(e0[3])
 			validAddp := errL == nil && errB == nil &&
 				((lanes == 16 && bits == 8) || (lanes == 8 && bits == 8) ||
 					(lanes == 8 && bits == 16) || (lanes == 4 && bits == 16) ||
-					(lanes == 4 && bits == 32) || (lanes == 2 && bits == 32))
+					(lanes == 4 && bits == 32) || (lanes == 2 && bits == 32) ||
+					(lanes == 2 && bits == 64))
 			if validAddp && i+4*lanes <= len(lines) {
 				half := lanes / 2
 				srcLow := e0[4]

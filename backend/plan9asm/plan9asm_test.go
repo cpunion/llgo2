@@ -172,7 +172,7 @@ TEXT ·neonBytealgTest(SB),$0-0
 	}
 }
 
-func TestFixP9IRArm64FMaxMin(t *testing.T) {
+func TestP9IRArm64FMaxMinNaNPropagating(t *testing.T) {
 	const asmSrc = `
 TEXT ·fmaxTest(SB),$0-24
 	FMOVD	x+0(FP), F0
@@ -214,21 +214,20 @@ TEXT ·fmaxTest(SB),$0-24
 	if err != nil {
 		t.Fatalf("p9ir.Translate: %v", err)
 	}
-	fixed := fixP9IRArm64FMaxMin(file, ir)
 	for _, want := range []string{
 		`@llvm.maximum.f64(`,
 		`@llvm.minimum.f64(`,
 	} {
-		if !strings.Contains(fixed, want) {
-			t.Fatalf("fixed IR missing %q:\n%s", want, fixed)
+		if !strings.Contains(ir, want) {
+			t.Fatalf("translated IR missing %q:\n%s", want, ir)
 		}
 	}
 	for _, forbidden := range []string{
 		`@llvm.maxnum.f64`,
 		`@llvm.minnum.f64`,
 	} {
-		if strings.Contains(fixed, forbidden) {
-			t.Fatalf("fixed IR still contains %q:\n%s", forbidden, fixed)
+		if strings.Contains(ir, forbidden) {
+			t.Fatalf("translated IR still contains %q:\n%s", forbidden, ir)
 		}
 	}
 }
