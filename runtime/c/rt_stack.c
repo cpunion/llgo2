@@ -273,12 +273,15 @@ LLGO2_RT_DEF int64_t llgo2_walk_fp_spliced(uintptr_t fp, uintptr_t stack_lo, uin
         bool inlined_defer = (cs_raw_dfp & 1u) != 0u;
         if (cs && cs->active && dfp != 0u && next_fp == dfp &&
             cs->ex && cs->ex->snap_pcs && cs->ex->snap_len > 0) {
-            n = pcln_splice_panic_snap(buf, n, cap, dfp, ret_pc, inlined_defer, false,
-                                       cs->ex->snap_pcs, cs->ex->snap_fps, cs->ex->snap_len);
-            cs = cs->prev;
-            prev_fp = fp;
-            fp = next_fp;
-            continue;
+            llgo2_eh_ensure_snap_trimmed(cs->ex);
+            if (cs->ex->snap_len > 0) {
+                n = pcln_splice_panic_snap(buf, n, cap, dfp, ret_pc, inlined_defer, false,
+                                           cs->ex->snap_pcs, cs->ex->snap_fps, cs->ex->snap_len);
+                cs = cs->prev;
+                prev_fp = fp;
+                fp = next_fp;
+                continue;
+            }
         }
 #elif defined(_WIN32)
         const uintptr_t* snap_pcs = NULL;

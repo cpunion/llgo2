@@ -546,15 +546,21 @@ static inline void coro_set_leaf_frame(llgo2_coro* c, llgo2_coro_resume_fn fn) {
 }
 
 #if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+#define LLGO2_EH_INLINE_SNAP_CAP 64
 typedef struct {
     struct _Unwind_Exception ue;
     llgo2_iface              val;
     int                      recovered;
     int                      is_goexit;
     int                      is_fault;
+    uint8_t                  from_tls_pool;
+    uint8_t                  snap_trimmed;
+    uint8_t                  _pad_eh[2];
     uintptr_t*               snap_pcs;
     uintptr_t*               snap_fps;
     int64_t                  snap_len;
+    uintptr_t                inline_pcs[LLGO2_EH_INLINE_SNAP_CAP];
+    uintptr_t                inline_fps[LLGO2_EH_INLINE_SNAP_CAP];
 } llgo2_eh_exception;
 
 typedef struct llgo2_eh_catch_slot {
