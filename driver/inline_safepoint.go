@@ -91,7 +91,12 @@ func solveWholeProgramNoNormalSafepoint(cands []escCandidate, out map[string]boo
 			nd.maySP = true
 			continue
 		}
-		for _, loc := range c.body.Locals {
+		body := c.decodeBody()
+		if body == nil {
+			nd.maySP = true
+			continue
+		}
+		for _, loc := range body.Locals {
 			if loc.Escapes {
 				nd.maySP = true
 				break
@@ -266,7 +271,7 @@ func solveWholeProgramNoNormalSafepoint(cands []escCandidate, out map[string]boo
 				}
 			}
 		}
-		checkStmts(c.body.Stmts)
+		checkStmts(body.Stmts)
 	}
 
 	changed := true
@@ -339,11 +344,7 @@ func computePackageNoNormalSafepoint(reader *hir.Reader, keepFuncs map[hir.FuncI
 		if sym == "" {
 			continue
 		}
-		body, err := reader.DecodeBody(fs.ID)
-		if err != nil || body == nil {
-			continue
-		}
-		cands = append(cands, escCandidate{sym: sym, pkg: reader.Pkg, fs: fs, body: body})
+		cands = append(cands, escCandidate{sym: sym, pkg: reader.Pkg, reader: reader, fs: fs})
 	}
 	if len(cands) == 0 {
 		return nil

@@ -44,10 +44,21 @@ type inlineCandidate struct {
 // crossPkgInlineIndex is an immutable, concurrency-safe read-only index built
 // once after Phase 2 reachability and shared across all parallel Phase 3 workers.
 type escCandidate struct {
-	sym  string
-	pkg  *hir.Package
-	fs   *hir.FuncSummary
-	body *hir.FuncBody
+	sym    string
+	pkg    *hir.Package
+	reader *hir.Reader
+	fs     *hir.FuncSummary
+}
+
+func (c escCandidate) decodeBody() *hir.FuncBody {
+	if c.reader == nil || c.fs == nil {
+		return nil
+	}
+	body, err := c.reader.DecodeBodyTransient(c.fs.ID)
+	if err != nil {
+		return nil
+	}
+	return body
 }
 
 type crossPkgInlineIndex struct {
@@ -132,11 +143,7 @@ func buildCrossPkgInlineIndex(
 			if fs.LinkNamespace != directive.LinkGo || fs.BuiltinOp != directive.BuiltinNone {
 				continue
 			}
-			body, err := r.DecodeBody(fs.ID)
-			if err != nil || body == nil {
-				continue
-			}
-			cand := escCandidate{sym: sym, pkg: r.Pkg, fs: fs, body: body}
+			cand := escCandidate{sym: sym, pkg: r.Pkg, reader: r, fs: fs}
 			spCands = append(spCands, cand)
 			if skipInline {
 				continue
@@ -160,17 +167,19 @@ func buildCrossPkgInlineIndex(
 				fs.InlineCost <= 48 && !strings.Contains(sym, "[")
 			if !isEnvClosure && fs.InlineCost > 0 &&
 				(isPlainInline || isCoroBridgeCand) &&
-				!strings.Contains(sym, "$") &&
-				isSafeCrossPkgInlineBody(r.Pkg, body, fs.InlineCost <= 80) {
-				if _, exists := idx.inlineables[sym]; !exists {
-					idx.inlineables[sym] = &inlineCandidate{
-						pkgPath:          pkgPath,
-						actionID:         actionIDs[pkgPath],
-						sym:              sym,
-						pkg:              r.Pkg,
-						fs:               fs,
-						body:             body,
-						hirDirectSuspend: hirDirectSuspend,
+				!strings.Contains(sym, "$") {
+				if body, err := r.DecodeBodyTransient(fs.ID); err == nil && body != nil &&
+					isSafeCrossPkgInlineBody(r.Pkg, body, fs.InlineCost <= 80) {
+					if _, exists := idx.inlineables[sym]; !exists {
+						idx.inlineables[sym] = &inlineCandidate{
+							pkgPath:          pkgPath,
+							actionID:         actionIDs[pkgPath],
+							sym:              sym,
+							pkg:              r.Pkg,
+							fs:               fs,
+							body:             body,
+							hirDirectSuspend: hirDirectSuspend,
+						}
 					}
 				}
 			}
@@ -223,7 +232,11 @@ func computeCallerSensitiveSyms(spCands []escCandidate) map[string]bool {
 	}
 	revCallers := make(map[string][]string, len(spCands))
 	for _, c := range spCands {
-		for _, callee := range collectHIRDirectCallees(c.pkg, c.body) {
+		body := c.decodeBody()
+		if body == nil {
+			continue
+		}
+		for _, callee := range collectHIRDirectCallees(c.pkg, body) {
 			revCallers[callee] = append(revCallers[callee], c.sym)
 		}
 	}
@@ -785,7 +798,7 @@ func computeExportedIfaceFP(
 			if (fs.Flags & hir.FlagHasBody) == 0 {
 				continue
 			}
-			if body, err := r.DecodeBody(fs.ID); err == nil && body != nil {
+			if body, err := r.DecodeBodyTransient(fs.ID); err == nil && body != nil {
 				walkStmts(body.Stmts)
 			}
 		}
@@ -1049,7 +1062,7 @@ func buildFactoryIfaceMethods(
 				pkg.Types[rtid].Kind != hir.TypeInterface || len(pkg.Types[rtid].Fields) == 0 {
 				continue
 			}
-			body, err := r.DecodeBody(fs.ID)
+			body, err := r.DecodeBodyTransient(fs.ID)
 			if err != nil || body == nil || len(body.Stmts) == 0 {
 				continue
 			}

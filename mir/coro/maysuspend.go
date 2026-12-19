@@ -500,7 +500,7 @@ func BuildMaySuspendIndex(
 				pkg.Types[rtid].Kind != hir.TypeInterface || len(pkg.Types[rtid].Fields) == 0 {
 				continue
 			}
-			body, err := r.DecodeBody(fs.ID)
+			body, err := r.DecodeBodyTransient(fs.ID)
 			if err != nil || body == nil || len(body.Stmts) == 0 {
 				continue
 			}
@@ -593,7 +593,7 @@ func BuildMaySuspendIndex(
 			if fs.LinkNamespace != directive.LinkGo || fs.BuiltinOp != directive.BuiltinNone {
 				continue
 			}
-			body, err := r.DecodeBody(fs.ID)
+			body, err := r.DecodeBodyTransient(fs.ID)
 			if err != nil || body == nil {
 				continue
 			}

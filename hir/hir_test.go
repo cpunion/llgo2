@@ -183,3 +183,71 @@ func (T) _() {}
 		t.Fatalf("expected only Keep func after skipping blank func _(), got %d funcs", len(pkg.Funcs))
 	}
 }
+
+func TestInternTypeDedupAndDecodeBodyTransient(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := `package dedupdemo
+
+type Box[T any] struct {
+	next *Box[T]
+	val  T
+}
+
+func (b *Box[T]) Get() T { return b.val }
+func (b *Box[T]) Set(v T) { b.val = v }
+func (b *Box[T]) Next() *Box[T] { return b.next }
+
+type Holder struct {
+	A Box[int]
+	B Box[int]
+	C *Box[int]
+	D *Box[int]
+	E Box[string]
+	F *Box[string]
+}
+
+func Use(h *Holder) int {
+	h.A.Set(1)
+	h.B.Set(2)
+	return h.A.Get() + h.B.Get()
+}
+`
+	cp, err := frontend.ParseAndCheck(frontend.Config{
+		PkgPath:   "example.com/dedupdemo",
+		GoVersion: "go1.26",
+		Target:    spec,
+	}, []frontend.SourceFile{{Name: "dedup.go", Src: src}})
+	if err != nil {
+		t.Fatalf("ParseAndCheck failed: %v", err)
+	}
+	pkg := Build(cp)
+	// Before structural internType deduplication, repeated generic instantiations
+	// and receiver-less method signatures exploded pkg.Types with hundreds of duplicates.
+	if len(pkg.Types) > 80 {
+		t.Fatalf("expected deduplicated pkg.Types <= 80, got %d", len(pkg.Types))
+	}
+	blob, err := Encode(pkg)
+	if err != nil {
+		t.Fatalf("Encode failed: %v", err)
+	}
+	reader, err := Open(blob)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	for i := range reader.Pkg.Funcs {
+		fs := &reader.Pkg.Funcs[i]
+		if (fs.Flags & FlagHasBody) == 0 {
+			continue
+		}
+		body, err := reader.DecodeBodyTransient(fs.ID)
+		if err != nil || body == nil {
+			t.Fatalf("DecodeBodyTransient(%d) failed: %v", fs.ID, err)
+		}
+	}
+	if len(reader.Pkg.Bodies) != 0 {
+		t.Fatalf("DecodeBodyTransient must not populate reader.Pkg.Bodies, got %d cached", len(reader.Pkg.Bodies))
+	}
+}

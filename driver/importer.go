@@ -255,7 +255,28 @@ func (m *mapImporter) putChecked(path string, cp *frontend.CheckedPackage) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.pkgs[path] = cp.Pkg
-	m.asts[path] = cp
+	// Only retain full AST + types2.Info for packages that declare generics
+	// (needed for cross-package monomorphization). Non-generic packages only
+	// need *types2.Package in m.pkgs, avoiding multi-GB AST retention in large
+	// multi-hundred-package builds (e.g. k8s.io/client-go, iXGo).
+	if pkgHasGenericDecls(cp) {
+		m.asts[path] = cp
+	}
+}
+
+// clearASTs releases all retained CheckedPackage ASTs / types2.Info maps once
+// Phase 1 HIR construction finishes, keeping only lightweight *types2.Package
+// entries in m.pkgs for any Phase 3 Plan 9 assembly checks.
+func (m *mapImporter) clearASTs() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.asts = nil
+	for _, lp := range m.lazyByPath {
+		lp.cp = nil
+	}
 }
 
 func (m *mapImporter) snapshotASTs() map[string]*frontend.CheckedPackage {
@@ -378,17 +399,20 @@ func (m *mapImporter) Import(path string) (*types2.Package, error) {
 			return
 		}
 		lp.pkg = cp.Pkg
-		lp.cp = cp
+		if m.forceAST[path] || pkgHasGenericDecls(cp) {
+			lp.cp = cp
+		}
 		if m.exp != nil && lp.typeKey != "" {
 			m.exp.PutBinaryExport(lp.typeKey, cp.Pkg)
 		}
+		lp.pf.ReleaseSources()
 	})
 	if lp.err != nil {
 		return nil, lp.err
 	}
 	m.mu.Lock()
 	m.pkgs[path] = lp.pkg
-	if lp.cp != nil {
+	if lp.cp != nil && m.asts != nil {
 		m.asts[path] = lp.cp
 	}
 	m.mu.Unlock()

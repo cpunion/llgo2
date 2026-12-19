@@ -454,13 +454,44 @@ func Open(data []byte) (*Reader, error) {
 		return nil, fmt.Errorf("hir: decode sec2: %w", r2.err)
 	}
 
-	return &Reader{Pkg: pkg, sec3Data: secs[3]}, nil
+	// Copy Section 3 into a tight slice so the full encoded container buffer
+	// (Sections 0/1/2 already decoded above) can be garbage-collected immediately.
+	var sec3 []byte
+	if len(secs[3]) > 0 {
+		sec3 = make([]byte, len(secs[3]))
+		copy(sec3, secs[3])
+	}
+	return &Reader{Pkg: pkg, sec3Data: sec3}, nil
 }
 
-// DecodeBody lazily decodes ONLY the single function body identified by id in O(1).
+// DecodeBody lazily decodes ONLY the single function body identified by id in O(1)
+// and caches it in r.Pkg.Bodies. For whole-program scanning passes (reachability,
+// coroutine analysis, escape/inline summaries) prefer DecodeBodyTransient so
+// decoded AST trees are not retained simultaneously across hundreds of packages.
 func (r *Reader) DecodeBody(id FuncID) (*FuncBody, error) {
 	if cached, ok := r.Pkg.Bodies[id]; ok {
 		return cached, nil
+	}
+	body, err := r.DecodeBodyTransient(id)
+	if err != nil || body == nil {
+		return body, err
+	}
+	if r.Pkg.Bodies == nil {
+		r.Pkg.Bodies = make(map[FuncID]*FuncBody)
+	}
+	r.Pkg.Bodies[id] = body
+	return body, nil
+}
+
+// DecodeBodyTransient decodes ONLY the single function body identified by id in
+// O(1) without caching it in r.Pkg.Bodies (returning an already-cached body if
+// one is present). This keeps peak live Go heap bounded during closed-world
+// analysis across hundreds of packages.
+func (r *Reader) DecodeBodyTransient(id FuncID) (*FuncBody, error) {
+	if r.Pkg.Bodies != nil {
+		if cached, ok := r.Pkg.Bodies[id]; ok {
+			return cached, nil
+		}
 	}
 	if int(id) >= len(r.Pkg.Funcs) {
 		return nil, fmt.Errorf("hir: invalid FuncID %d", id)
@@ -478,8 +509,15 @@ func (r *Reader) DecodeBody(id FuncID) (*FuncBody, error) {
 	if br.err != nil {
 		return nil, fmt.Errorf("hir: decode body %d: %w", id, br.err)
 	}
-	r.Pkg.Bodies[id] = body
 	return body, nil
+}
+
+// ClearBodies releases any cached decoded function bodies while preserving the
+// encoded sec3Data buffer so bodies can still be decoded on demand.
+func (r *Reader) ClearBodies() {
+	if r != nil && r.Pkg != nil {
+		r.Pkg.Bodies = nil
+	}
 }
 
 func encodeBody(w *bytes.Buffer, b *FuncBody) {

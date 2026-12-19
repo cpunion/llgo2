@@ -176,7 +176,11 @@ func solveEscCandsNoEscape(escCands []escCandidate, out map[string]uint64, outRe
 		optPtrNoEsc[ec.sym] = allMask &^ (uint64(1) << 63)
 		optNoSelfPtr[ec.sym] = allMask &^ (uint64(1) << 63)
 		optReadOnly[ec.sym] = allMask &^ (uint64(1) << 63)
-		for _, callee := range collectHIRDirectCallees(ec.pkg, ec.body) {
+		body := ec.decodeBody()
+		if body == nil {
+			continue
+		}
+		for _, callee := range collectHIRDirectCallees(ec.pkg, body) {
 			callers[callee] = append(callers[callee], i)
 		}
 		worklist = append(worklist, i)
@@ -197,7 +201,11 @@ func solveEscCandsNoEscape(escCands []escCandidate, out map[string]uint64, outRe
 		if cur == 0 && curNH == 0 && curPtr == 0 && curNSP == 0 && curRO == 0 && (!hasEF || (curEF == 0 && curEV == 0)) {
 			continue
 		}
-		res := computeHIRNoEscapeMask(ec.pkg, ec.fs, ec.body, optMasks, optNonHeapMasks, optRetSlots, optPtrNoEsc, optNoSelfPtr, optReadOnly, optEnvFields, optEnvValFields)
+		body := ec.decodeBody()
+		if body == nil {
+			continue
+		}
+		res := computeHIRNoEscapeMask(ec.pkg, ec.fs, body, optMasks, optNonHeapMasks, optRetSlots, optPtrNoEsc, optNoSelfPtr, optReadOnly, optEnvFields, optEnvValFields)
 		sNoEsc := seededNoEsc[ec.sym]
 		next := (cur & res.noEsc) | sNoEsc
 		nextNH := (curNH & res.nonHeap) | sNoEsc
@@ -355,11 +363,7 @@ func computePackageNoEscapeMasks(reader *hir.Reader, keepFuncs map[hir.FuncID]bo
 		if fs.LinkNamespace != directive.LinkGo || fs.BuiltinOp != directive.BuiltinNone {
 			continue
 		}
-		body, err := reader.DecodeBody(fs.ID)
-		if err != nil || body == nil {
-			continue
-		}
-		escCands = append(escCands, escCandidate{sym: sym, pkg: reader.Pkg, fs: fs, body: body})
+		escCands = append(escCands, escCandidate{sym: sym, pkg: reader.Pkg, reader: reader, fs: fs})
 	}
 	solveEscCandsNoEscape(escCands, out, outRet, outEnv, outSum)
 	return out, outRet, outEnv, outSum

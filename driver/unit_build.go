@@ -284,7 +284,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			}
 			unit.Funcs = append(unit.Funcs, mfn)
 		} else if !isExternal {
-			body, err := reader.DecodeBody(fs.ID)
+			body, err := reader.DecodeBodyTransient(fs.ID)
 			if err != nil {
 				return nil, err
 			}
@@ -314,7 +314,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				body = &bodyCopy
 				appliedOverrides = true
 			}
-			mfn, err := mir.BuildFuncWithResolver(reader.Pkg, fs, body, spec, reader.DecodeBody)
+			mfn, err := mir.BuildFuncWithResolver(reader.Pkg, fs, body, spec, reader.DecodeBodyTransient)
 			if err != nil {
 				return nil, err
 			}

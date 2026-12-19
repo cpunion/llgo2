@@ -92,6 +92,21 @@ func (pf *PackageFiles) EnsureSources() error {
 	return nil
 }
 
+// ReleaseSources drops cached Go source strings once Phase 1 parsing and API
+// export have completed so large multi-hundred-package builds do not retain raw
+// source text across Phase 2/3. Sources are re-read lazily if EnsureSources is
+// called again later.
+func (pf *PackageFiles) ReleaseSources() {
+	if !pf.lazySources || len(pf.GoDigests) == 0 {
+		return
+	}
+	if pf.loadMu != nil {
+		pf.loadMu.Lock()
+		defer pf.loadMu.Unlock()
+	}
+	pf.Sources = nil
+}
+
 // EnsureAsmFiles lazily reads only Plan 9 .s assembly files when needed.
 func (pf *PackageFiles) EnsureAsmFiles() error {
 	if len(pf.AsmFiles) > 0 || len(pf.AsmDigests) == 0 {

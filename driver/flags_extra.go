@@ -454,7 +454,7 @@ func collectFieldTrack(hirReaders map[string]*hir.Reader, reachRep *reach.Report
 			if !keepFuncs[fs.ID] || (fs.Flags&hir.FlagHasBody) == 0 {
 				continue
 			}
-			body, err := reader.DecodeBody(fs.ID)
+			body, err := reader.DecodeBodyTransient(fs.ID)
 			if err != nil || body == nil {
 				continue
 			}

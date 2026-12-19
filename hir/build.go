@@ -37,6 +37,7 @@ func BuildWithDepsAndAST(cp *frontend.CheckedPackage, deps map[string]*Package, 
 		depCPs:       depCPs,
 		pkg:          NewPackage(cp.Pkg.Path(), cp.Pkg.Name(), cp.GoVersion, cp.Target.Fingerprint()),
 		typeMap:          make(map[types2.Type]TypeID),
+		canonTypeMap:     make(map[string]TypeID),
 		scopedTypeMap:    make(map[string]TypeID),
 		localTypeOrd:     make(map[*types2.TypeName]int),
 		funcMap:          make(map[*types2.Func]FuncID),
@@ -256,6 +257,7 @@ type builder struct {
 	depCPs       map[string]*frontend.CheckedPackage
 	pkg          *Package
 	typeMap            map[types2.Type]TypeID
+	canonTypeMap       map[string]TypeID
 	scopedTypeMap      map[string]TypeID
 	localTypeOrd       map[*types2.TypeName]int
 	curGenericScope    *types2.Scope
@@ -1028,6 +1030,131 @@ func (b *builder) scopedTypeKey(t types2.Type, vis map[types2.Type]bool) string 
 	return b.formatTypeName(t, false, vis)
 }
 
+// internTypeKey builds a canonical structural key for interning Go types so
+// repeated generic instantiations (e.g. sync/atomic.Pointer[T]), newly
+// constructed receiver-less method signatures (types2.NewSignatureType), and
+// duplicate unnamed pointer/slice/array/map/chan/struct/interface instances
+// share a single TypeID instead of exploding pkg.Types.
+func (b *builder) internTypeKey(t types2.Type, cc directive.CallConv) string {
+	var sb strings.Builder
+	if cc != 0 {
+		fmt.Fprintf(&sb, "cc%d:", cc)
+	}
+	vis := make(map[types2.Type]bool)
+	b.writeInternTypeKey(&sb, t, vis)
+	return sb.String()
+}
+
+func (b *builder) writeInternTypeKey(sb *strings.Builder, t types2.Type, vis map[types2.Type]bool) {
+	if t == nil {
+		sb.WriteString("<nil>")
+		return
+	}
+	t = types2.Unalias(t)
+	switch x := t.(type) {
+	case *types2.Basic:
+		switch x.Kind() {
+		case types2.Byte:
+			sb.WriteString("uint8")
+		case types2.Rune:
+			sb.WriteString("int32")
+		default:
+			fmt.Fprintf(sb, "b%d", x.Kind())
+		}
+	case *types2.Named:
+		sb.WriteString("N:")
+		sb.WriteString(b.formatTypeName(x, false, vis))
+	case *types2.TypeParam:
+		fmt.Fprintf(sb, "TP:%p", x)
+	case *types2.Pointer:
+		sb.WriteByte('*')
+		b.writeInternTypeKey(sb, x.Elem(), vis)
+	case *types2.Slice:
+		sb.WriteString("[]")
+		b.writeInternTypeKey(sb, x.Elem(), vis)
+	case *types2.Array:
+		fmt.Fprintf(sb, "[%d]", x.Len())
+		b.writeInternTypeKey(sb, x.Elem(), vis)
+	case *types2.Map:
+		sb.WriteString("map[")
+		b.writeInternTypeKey(sb, x.Key(), vis)
+		sb.WriteByte(']')
+		b.writeInternTypeKey(sb, x.Elem(), vis)
+	case *types2.Chan:
+		fmt.Fprintf(sb, "ch%d(", x.Dir())
+		b.writeInternTypeKey(sb, x.Elem(), vis)
+		sb.WriteByte(')')
+	case *types2.Signature:
+		sb.WriteString("fn(")
+		for i := 0; i < x.Params().Len(); i++ {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			b.writeInternTypeKey(sb, x.Params().At(i).Type(), vis)
+		}
+		if x.Variadic() {
+			sb.WriteString("...")
+		}
+		sb.WriteString(")->(")
+		for i := 0; i < x.Results().Len(); i++ {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			b.writeInternTypeKey(sb, x.Results().At(i).Type(), vis)
+		}
+		sb.WriteByte(')')
+	case *types2.Struct:
+		sb.WriteString("S{")
+		for i := 0; i < x.NumFields(); i++ {
+			if i > 0 {
+				sb.WriteByte(';')
+			}
+			f := x.Field(i)
+			if !f.Exported() && f.Pkg() != nil && f.Pkg().Path() != "" {
+				sb.WriteString(f.Pkg().Path())
+				sb.WriteByte('\x1f')
+			}
+			sb.WriteString(f.Name())
+			if f.Embedded() {
+				sb.WriteString("@E")
+			}
+			sb.WriteByte(':')
+			b.writeInternTypeKey(sb, f.Type(), vis)
+			if tag := x.Tag(i); tag != "" {
+				fmt.Fprintf(sb, "#%d:%s", len(tag), tag)
+			}
+		}
+		sb.WriteByte('}')
+	case *types2.Interface:
+		ms := sortedInterfaceMethods(x)
+		sb.WriteString("I{")
+		for i, m := range ms {
+			if i > 0 {
+				sb.WriteByte(';')
+			}
+			if !m.Exported() && m.Pkg() != nil && m.Pkg().Path() != "" {
+				sb.WriteString(m.Pkg().Path())
+				sb.WriteByte('\x1f')
+			}
+			sb.WriteString(m.Name())
+			sb.WriteByte(':')
+			b.writeInternTypeKey(sb, m.Type(), vis)
+		}
+		sb.WriteByte('}')
+	case *types2.Tuple:
+		sb.WriteString("T(")
+		for i := 0; i < x.Len(); i++ {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			b.writeInternTypeKey(sb, x.At(i).Type(), vis)
+		}
+		sb.WriteByte(')')
+	default:
+		sb.WriteString(x.String())
+	}
+}
+
 func (b *builder) internType(t types2.Type) TypeID {
 	if t == nil {
 		return 0
@@ -1035,13 +1162,23 @@ func (b *builder) internType(t types2.Type) TypeID {
 	t = types2.Unalias(t)
 	useScoped := b.curGenericScope != nil && b.typeContainsLocalInCurGeneric(t, make(map[types2.Type]bool))
 	var scopedKey string
+	var canonKey string
+	cc := b.cp.Meta.TypeCallConv(t)
 	if useScoped {
 		scopedKey = b.scopedTypeKey(t, make(map[types2.Type]bool))
+		if cc != 0 {
+			scopedKey = fmt.Sprintf("cc%d:%s", cc, scopedKey)
+		}
 		if id, ok := b.scopedTypeMap[scopedKey]; ok {
 			return id
 		}
 	} else {
 		if id, ok := b.typeMap[t]; ok {
+			return id
+		}
+		canonKey = b.internTypeKey(t, cc)
+		if id, ok := b.canonTypeMap[canonKey]; ok {
+			b.typeMap[t] = id
 			return id
 		}
 	}
@@ -1050,6 +1187,7 @@ func (b *builder) internType(t types2.Type) TypeID {
 		b.scopedTypeMap[scopedKey] = id
 	} else {
 		b.typeMap[t] = id
+		b.canonTypeMap[canonKey] = id
 	}
 	b.pkg.Types = append(b.pkg.Types, TypeDesc{})
 
@@ -1059,11 +1197,11 @@ func (b *builder) internType(t types2.Type) TypeID {
 		Align:       lay.Align,
 		PtrBytes:    lay.PtrBytes,
 		HasPointers: lay.HasPointers,
-		CallConv:    b.cp.Meta.TypeCallConv(t),
+		CallConv:    cc,
 	}
 	if named, ok := types2.Unalias(t).(*types2.Named); ok && named.Obj() != nil {
 		if useScoped {
-			td.Name = b.pkg.Intern(scopedKey)
+			td.Name = b.pkg.Intern(b.scopedTypeKey(t, make(map[types2.Type]bool)))
 		} else {
 			td.Name = b.pkg.Intern(b.formatTypeName(named, false, make(map[types2.Type]bool)))
 		}
