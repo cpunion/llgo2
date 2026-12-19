@@ -252,6 +252,19 @@ func computeHIRNoEscapeMask(
 				pkg.Types[e.Args[0].Type].Kind == hir.TypeSlice {
 				return exprMasks(&e.Args[0])
 			}
+		case hir.ExprComposite:
+			// Taking &T{e0, e1, ...} evaluates each element by value (not by address),
+			// placing aliased params in indirectPM since they are stored behind `&T{...}`.
+			var ind, efm, evm uint64
+			var ie bool
+			for i := range e.Args {
+				p, qi, env, ef, ev := exprMasks(&e.Args[i])
+				ind |= p | qi
+				ie = ie || env
+				efm |= ef
+				evm |= ev
+			}
+			return 0, ind, ie, efm, evm
 		}
 		var ind, efm, evm uint64
 		var ie bool
@@ -561,6 +574,13 @@ func computeHIRNoEscapeMask(
 				markExprEscaped(&e.Args[0])
 				return
 			}
+		case hir.ExprComposite:
+			// Escaping &T{e0, e1, ...} escapes each field initializer value (via markExprEscaped,
+			// so non-escaping calls like stringslite.Clone(s) do not falsely escape s).
+			for i := range e.Args {
+				markExprEscaped(&e.Args[i])
+			}
+			return
 		}
 		for i := range e.Args {
 			markAddrEscaped(&e.Args[i])

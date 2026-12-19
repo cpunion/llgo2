@@ -82,6 +82,23 @@ func fillDStackPtrBitmap(pkg *hir.Package, tid hir.TypeID, baseOff int64, ptrSiz
 	}
 }
 
+func isDirectIfaceKind(pkg *hir.Package, tid hir.TypeID, depth int) bool {
+	if depth > 16 || pkg == nil || tid == 0 || int(tid) >= len(pkg.Types) {
+		return false
+	}
+	td := &pkg.Types[tid]
+	switch td.Kind {
+	case hir.TypePointer, hir.TypeUnsafePtr, hir.TypeMap, hir.TypeChan, hir.TypeSignature:
+		return true
+	case hir.TypeArray:
+		return td.Len == 1 && isDirectIfaceKind(pkg, td.Elem, depth+1)
+	case hir.TypeStruct:
+		return len(td.Fields) == 1 && isDirectIfaceKind(pkg, td.Fields[0].Type, depth+1)
+	default:
+		return false
+	}
+}
+
 func computeCycleBlocks(fn *mir.Func) []bool {
 	return mir.ComputeCycleBlocks(fn)
 }
@@ -630,15 +647,26 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 	}
 	type dstackSliceItem struct {
 		sid     mir.ValueID
+		blk     mir.BlockID
 		lenID   mir.ValueID
 		capID   mir.ValueID
 		elemSz  int64
+		totalSz int64
+		slotOff int64
+		offC    mir.ValueID
+		ptrV    mir.ValueID
+		inCycle bool
+	}
+	type dstackBoxItem struct {
+		bid     mir.ValueID
+		valID   mir.ValueID
 		slotOff int64
 		offC    mir.ValueID
 		ptrV    mir.ValueID
 	}
 	var dstackItems []dstackItem
 	var dstackSliceItems []dstackSliceItem
+	var dstackBoxItems []dstackBoxItem
 	var dstackSlabSize int64
 	var dstackBitmap uint64
 	inPlacePromoted := false
@@ -821,9 +849,9 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 			if !crosses {
 				continue
 			}
-			// Try packing a non-loop constant-cap FlagStackSlice into the Per-G dstack slab!
+			// Try packing a constant-cap FlagStackSlice (including loop-body non-escaping
+			// variadic slices, zeroed per iteration via __llgo2_memclr) into the Per-G dstack slab!
 			if useDStack && pkg != nil && pv.Op == mir.OpSliceMake && (pv.Flags&mir.FlagStackSlice) != 0 &&
-				(int(pv.Block) >= len(inCycle) || !inCycle[pv.Block]) &&
 				pv.Type != 0 && int(pv.Type) < len(pkg.Types) {
 				sargs := fn.ValueArgs(mir.ValueID(pid))
 				elemTid := pkg.Types[pv.Type].Elem
@@ -855,17 +883,60 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 									}
 								}
 								if bmOK {
+									cy := int(pv.Block) < len(inCycle) && inCycle[pv.Block]
 									dstackSliceItems = append(dstackSliceItems, dstackSliceItem{
 										sid:     mir.ValueID(pid),
+										blk:     pv.Block,
 										lenID:   lenID,
 										capID:   capID,
 										elemSz:  elemSz,
+										totalSz: totalSz,
 										slotOff: slotOff,
+										inCycle: cy,
 									})
 									dstackSlabSize = slotOff + totalSz
 									dstackBitmap = candBM
 									if dbgPromote {
-										fmt.Fprintf(debugOut, "[PROMOTE-DSTACK-SLICE] %s: v%d (len=%d, cap=%d, elemSz=%d, off=%d)\n", fn.Name, pid, fn.Values[lenID].AuxInt, capVal, elemSz, slotOff)
+										fmt.Fprintf(debugOut, "[PROMOTE-DSTACK-SLICE] %s: v%d (len=%d, cap=%d, elemSz=%d, off=%d, cy=%v)\n", fn.Name, pid, fn.Values[lenID].AuxInt, capVal, elemSz, slotOff, cy)
+									}
+									continue
+								}
+							}
+						}
+					}
+				}
+			}
+			// Try packing a non-escaping FlagStackBox (OpMakeInterface) crossing a suspend site
+			// into the Per-G dstack slab (0 GC heap allocs, 0 write barriers)!
+			if useDStack && pkg != nil && pv.Op == mir.OpMakeInterface && pv.AuxInt >= 0 &&
+				(pv.Flags&mir.FlagStackBox) != 0 {
+				margs := fn.ValueArgs(mir.ValueID(pid))
+				if len(margs) == 1 && int(margs[0]) < nVals {
+					valID := margs[0]
+					boxTid := fn.Values[valID].Type
+					if boxTid != 0 && int(boxTid) < len(pkg.Types) && !isDirectIfaceKind(pkg, boxTid, 0) {
+						boxSz, boxAl, boxHasPtr := typeLayoutInfo(pkg, boxTid, ptrSize)
+						if boxSz > 0 && boxSz <= 512 && boxAl <= 16 {
+							slotAlign := boxAl
+							if boxHasPtr && slotAlign < ptrSize {
+								slotAlign = ptrSize
+							}
+							if slotAlign < 1 {
+								slotAlign = 1
+							}
+							slotOff := alignUp(dstackSlabSize, slotAlign)
+							if slotOff+boxSz <= 512 {
+								candBM := dstackBitmap
+								if fillDStackPtrBitmap(pkg, boxTid, slotOff, ptrSize, uintptrEscapes, &candBM, 0) {
+									dstackBoxItems = append(dstackBoxItems, dstackBoxItem{
+										bid:     mir.ValueID(pid),
+										valID:   valID,
+										slotOff: slotOff,
+									})
+									dstackSlabSize = slotOff + boxSz
+									dstackBitmap = candBM
+									if dbgPromote {
+										fmt.Fprintf(debugOut, "[PROMOTE-DSTACK-BOX] %s: v%d (sz=%d, off=%d)\n", fn.Name, pid, boxSz, slotOff)
 									}
 									continue
 								}
@@ -881,9 +952,9 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 		}
 	}
 
-	// Emit Per-G data side-stack push/pop and rewrite packed OpAllocs + FlagStackSlices in-place.
+	// Emit Per-G data side-stack push/pop and rewrite packed OpAllocs + FlagStackSlices + FlagStackBoxes in-place.
 	dstackEHAnchor := mir.NoValue
-	if useDStack && (len(dstackItems) > 0 || len(dstackSliceItems) > 0 || len(unwindBlks) > 0) && len(fn.Blocks) > 0 {
+	if useDStack && (len(dstackItems) > 0 || len(dstackSliceItems) > 0 || len(dstackBoxItems) > 0 || len(unwindBlks) > 0) && len(fn.Blocks) > 0 {
 		rawPtrTid := ensureBasicType(pkg, hir.TypeUnsafePtr, ptrSize, ptrSize)
 		int64Tid := ensureBasicType(pkg, hir.TypeInt64, 8, 8)
 		uint64Tid := ensureBasicType(pkg, hir.TypeUint64, 8, 8)
@@ -954,14 +1025,14 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 			break
 		}
 
-		if len(dstackItems) > 0 || len(dstackSliceItems) > 0 {
+		if len(dstackItems) > 0 || len(dstackSliceItems) > 0 || len(dstackBoxItems) > 0 {
 			const hdrSize = int64(32)
 			payAligned := (dstackSlabSize + 7) &^ 7
 			payC := emitDetached(0, mir.OpConstInt, int64Tid, payAligned, "", 0, 0)
 			bmC := emitDetached(0, mir.OpConstInt, uint64Tid, int64(dstackBitmap), "", 0, 0)
 			dsFrame := emitDetached(0, mir.OpForeignCall, rawPtrTid, 0, "__llgo2_dstack_push", mir.FlagNonBlocking|mir.FlagNonNil, 0, payC, bmC, 0)
 			curPrefixMem := dsFrame
-			prefix := make([]mir.ValueID, 0, 4+len(dstackItems)+2*len(dstackSliceItems))
+			prefix := make([]mir.ValueID, 0, 4+len(dstackItems)+2*len(dstackSliceItems)+2*len(dstackBoxItems))
 			prefix = append(prefix, payC, bmC, dsFrame)
 			if len(unwindBlks) > 0 {
 				dstackEHAnchor = dsFrame
@@ -981,6 +1052,13 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 				dstackSliceItems[i].ptrV = ptrV
 				prefix = append(prefix, offC, ptrV)
 			}
+			for i := range dstackBoxItems {
+				offC := emitDetached(0, mir.OpConstInt, int64Tid, hdrSize+dstackBoxItems[i].slotOff, "", 0, 0)
+				ptrV := emitDetached(0, mir.OpUnsafeAdd, rawPtrTid, 0, "", mir.FlagNonNil, 0, dsFrame, offC)
+				dstackBoxItems[i].offC = offC
+				dstackBoxItems[i].ptrV = ptrV
+				prefix = append(prefix, offC, ptrV)
+			}
 			rewireMemUses(0, curPrefixMem, dsFrame)
 			newB0 := make([]mir.ValueID, 0, len(b0Vals)+len(prefix))
 			newB0 = append(newB0, b0Vals[:insertPos]...)
@@ -990,17 +1068,34 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 
 			// Rewrite each packed suspend-crossing FlagStackSlice in-place to
 			// OpUnsafeSlice(ptrV, len, mem) (or 4-arg (ptrV, len, cap, mem) when len != cap).
+			// For loop-body slices, zero-clear the slot before OpUnsafeSlice via __llgo2_memclr.
+			type beforeSplice struct {
+				szC mir.ValueID
+				clr mir.ValueID
+			}
+			var spliceBefore map[mir.ValueID]beforeSplice
 			for i := range dstackSliceItems {
 				it := dstackSliceItems[i]
 				sv := &fn.Values[it.sid]
 				oldMem := fn.Args[sv.ArgOff+uint32(sv.ArgLen)-1]
+				origLine := sv.Line
+				sliceMem := oldMem
+				if it.inCycle {
+					szC := emitDetached(it.blk, mir.OpConstInt, int64Tid, it.totalSz, "", 0, origLine)
+					clr := emitDetached(it.blk, mir.OpForeignCall, 0, 0, "__llgo2_memclr", mir.FlagNonBlocking, origLine, it.ptrV, szC, oldMem)
+					sliceMem = clr
+					if spliceBefore == nil {
+						spliceBefore = make(map[mir.ValueID]beforeSplice)
+					}
+					spliceBefore[it.sid] = beforeSplice{szC: szC, clr: clr}
+				}
 				argOff := uint32(len(fn.Args))
 				if it.capID != mir.NoValue && it.capID != it.lenID && fn.Values[it.lenID].AuxInt != fn.Values[it.capID].AuxInt {
-					fn.Args = append(fn.Args, it.ptrV, it.lenID, it.capID, oldMem)
+					fn.Args = append(fn.Args, it.ptrV, it.lenID, it.capID, sliceMem)
 					sv = &fn.Values[it.sid]
 					sv.ArgLen = 4
 				} else {
-					fn.Args = append(fn.Args, it.ptrV, it.lenID, oldMem)
+					fn.Args = append(fn.Args, it.ptrV, it.lenID, sliceMem)
 					sv = &fn.Values[it.sid]
 					sv.ArgLen = 3
 				}
@@ -1008,6 +1103,41 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 				sv.AuxInt = it.elemSz
 				sv.ArgOff = argOff
 				sv.Flags = mir.FlagInBounds | mir.FlagNonNil | mir.FlagIsMem
+			}
+			if len(spliceBefore) > 0 {
+				for bi := range fn.Blocks {
+					bv := fn.Blocks[bi].Values
+					need := false
+					for _, vid := range bv {
+						if _, ok := spliceBefore[vid]; ok {
+							need = true
+							break
+						}
+					}
+					if !need {
+						continue
+					}
+					nbv := make([]mir.ValueID, 0, len(bv)+4)
+					for _, vid := range bv {
+						if sp, ok := spliceBefore[vid]; ok {
+							nbv = append(nbv, sp.szC, sp.clr)
+						}
+						nbv = append(nbv, vid)
+					}
+					fn.Blocks[bi].Values = nbv
+				}
+			}
+
+			// Rewrite each packed suspend-crossing FlagStackBox in-place to FlagDStackBox
+			// with args = [valID, ptrV] so lowerMakeInterface stores directly into dstack.
+			for i := range dstackBoxItems {
+				it := dstackBoxItems[i]
+				argOff := uint32(len(fn.Args))
+				fn.Args = append(fn.Args, it.valID, it.ptrV)
+				bv := &fn.Values[it.bid]
+				bv.ArgOff = argOff
+				bv.ArgLen = 2
+				bv.Flags = (bv.Flags &^ mir.FlagStackBox) | mir.FlagDStackBox
 			}
 
 			// Rewrite each packed OpAlloc in-place to OpUnsafeAdd(dsFrame, 32+slotOff).

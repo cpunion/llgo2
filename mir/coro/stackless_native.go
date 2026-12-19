@@ -666,7 +666,10 @@ func isTailSuspendPassthrough(fn *mir.Func, pkg *hir.Package, sites []mir.ValueI
 	}
 	hasAlloc := false
 	for i := range fn.Values {
-		if fn.Values[i].Op == mir.OpAlloc {
+		v := &fn.Values[i]
+		if v.Op == mir.OpAlloc ||
+			(v.Op == mir.OpSliceMake && (v.Flags&mir.FlagStackSlice) != 0) ||
+			(v.Op == mir.OpMakeInterface && (v.Flags&mir.FlagStackBox) != 0) {
 			rootAlloc[i] = mir.ValueID(i)
 			hasAlloc = true
 		}

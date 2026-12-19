@@ -1867,3 +1867,51 @@ func TestDevirtFactoryReturn(t *testing.T) {
 		t.Fatalf("expected OpCall example.com/fac.(*impl).Work, got %v %q", fn.Values[inv].Op, fn.Values[inv].AuxSym)
 	}
 }
+
+func TestEscapeMakeInterfacePtrNoEscapeSoundness(t *testing.T) {
+	spec := &target.Spec{GOOS: "linux", GOARCH: "amd64", PointerSize: 8, GoWordSize: 8}
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},
+		{Kind: hir.TypeUint8, Size: 1, Align: 1},
+		{Kind: hir.TypeSlice, Elem: 1, Size: 24, Align: 8, PtrBytes: 8, HasPointers: true},
+		{Kind: hir.TypeInterface, Size: 16, Align: 8, PtrBytes: 16, HasPointers: true},
+		{Kind: hir.TypeStruct, Size: 32, Align: 8, HasPointers: false},
+	}
+
+	// Case 1: Boxed scalar struct passed to PtrNoEscapeMask-only callee (like encoding/binary.Write):
+	// the interface box itself does NOT escape -> FlagStackBox must be set.
+	// Case 2: Non-escaping make([]byte, 16) boxed into OpMakeInterface and passed to the same
+	// PtrNoEscapeMask-only callee: the boxed slice content MAY leak -> FlagStackSlice MUST NOT be set!
+	fn := mir.NewFunc("testBoxPtrNoEsc", spec)
+	m0 := fn.Emit(0, mir.OpInitMem, 0, 0, "m0", mir.FlagIsMem, 1)
+	pkt := fn.Emit(0, mir.OpParam, 4, 0, "pkt", 0, 1)
+	boxPkt := fn.Emit(0, mir.OpMakeInterface, 3, 0, "pkt", 0, 2, pkt)
+	c1 := fn.Emit(0, mir.OpCall, 0, 0, "encoding/binary.Write", 0, 2, boxPkt, m0)
+
+	n16 := fn.Emit(0, mir.OpConstInt, 0, 16, "", 0, 3)
+	sl := fn.Emit(0, mir.OpSliceMake, 2, 1, "", 0, 3, n16, n16, c1)
+	boxSl := fn.Emit(0, mir.OpMakeInterface, 3, 1, "[]byte", 0, 4, sl)
+	c2 := fn.Emit(0, mir.OpCall, 0, 0, "encoding/binary.Write", 0, 4, boxSl, sl)
+	fn.SetReturn(0, mir.NoValue, c2)
+
+	opts := DefaultOptions(2)
+	opts.EscapeSummary = func(sym string) FuncEscapeSummary {
+		if sym == "encoding/binary.Write" {
+			return FuncEscapeSummary{PtrNoEscapeMask: 1}
+		}
+		return FuncEscapeSummary{}
+	}
+	var stats Stats
+	if err := RunFunc(fn, types, opts, &stats); err != nil {
+		t.Fatalf("RunFunc failed: %v", err)
+	}
+	if (fn.Values[boxPkt].Flags & mir.FlagStackBox) == 0 {
+		t.Fatalf("expected scalar OpMakeInterface passed to PtrNoEscapeMask callee to get FlagStackBox")
+	}
+	if (fn.Values[boxSl].Flags & mir.FlagStackBox) == 0 {
+		t.Fatalf("expected slice-header OpMakeInterface box itself to get FlagStackBox")
+	}
+	if (fn.Values[sl].Flags & mir.FlagStackSlice) != 0 {
+		t.Fatalf("unsound: make([]byte, 16) boxed into OpMakeInterface passed to PtrNoEscapeMask-only callee MUST NOT get FlagStackSlice")
+	}
+}

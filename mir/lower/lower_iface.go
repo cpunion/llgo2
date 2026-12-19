@@ -199,6 +199,7 @@ func (rw *funcRewriter) lowerMakeInterface(v *mir.Value, origArgs []mir.ValueID)
 
 	var dataPtr mir.ValueID
 	directIface := l.isDirectIface(boxTid)
+	dstackBox := (v.Flags&mir.FlagDStackBox) != 0 && len(origArgs) >= 2
 	stackBox := !rw.isRes && (v.Flags&mir.FlagStackBox) != 0
 	elidedSrc, isElided := rw.elidedLoadSrc[valOld]
 
@@ -222,7 +223,10 @@ func (rw *funcRewriter) lowerMakeInterface(v *mir.Value, origArgs []mir.ValueID)
 				sz = 8
 			}
 			pd, bm := l.typeGC(boxTid)
-			if stackBox {
+			if dstackBox {
+				dataPtr = rw.dataArg(origArgs[1])
+				rw.emitIntrinsic("llgo2.memmove", l.tidVoid, dataPtr, srcPtr, rw.emitConstInt(l.tidI64, sz))
+			} else if stackBox {
 				dataPtr = rw.emitEntryAlloca(boxTid, 0, ".sbox", pd == 0)
 				rw.emitIntrinsic("llgo2.memmove", l.tidVoid, dataPtr, srcPtr, rw.emitConstInt(l.tidI64, sz))
 			} else {
@@ -272,6 +276,9 @@ func (rw *funcRewriter) lowerMakeInterface(v *mir.Value, origArgs []mir.ValueID)
 				tbl := rw.emitGlobalAddr("__llgo2_staticuint64s", l.tidUnsafePtr, 0)
 				idx := rw.emitCoerce(val, l.tidI64)
 				dataPtr = rw.emitPtrIndex(tbl, idx, l.tidI64)
+			} else if dstackBox {
+				dataPtr = rw.dataArg(origArgs[1])
+				rw.emitStore(dataPtr, val)
 			} else if stackBox {
 				dataPtr = rw.emitEntryAlloca(boxTid, 0, ".sbox", pd == 0)
 				rw.emitStore(dataPtr, val)
@@ -619,7 +626,8 @@ func (rw *funcRewriter) lowerTypeAssert(v *mir.Value, origArgs []mir.ValueID) mi
 		targetNamed := l.isNamedType(targetTid)
 		targetTd := l.typeDesc(targetTid)
 		targetPtrToNamed := targetTd != nil && targetTd.Kind == hir.TypePointer && l.isNamedType(targetTd.Elem)
-		exactPtrOnly := isCanonTarget && (targetNamed || targetPtrToNamed)
+		targetSliceOfNamed := targetTd != nil && targetTd.Kind == hir.TypeSlice && l.isNamedType(targetTd.Elem)
+		exactPtrOnly := isCanonTarget && (targetNamed || targetPtrToNamed || targetSliceOfNamed)
 		ptrEq := rw.emit(mir.OpCmpEq, l.tidBool, 0, "", 0, rtypePtr, targetRT)
 		if exactPtrOnly {
 			hitMemIncs = append(hitMemIncs, phiIncoming{entryMem, chkBB})

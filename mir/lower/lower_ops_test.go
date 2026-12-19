@@ -411,3 +411,65 @@ func TestLowerOpsWasm32WideGoPhysicalTypeGC(t *testing.T) {
 		t.Fatalf("expected __llgo2_alloc_gc call in lowered function:\n%s", outFn.Format())
 	}
 }
+
+func TestLowerDStackBoxAndExactByteSliceTypeAssert(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeVoid},                                 // 0
+		{Kind: hir.TypeUint8, Size: 1, Align: 1},             // 1: byte
+		{Kind: hir.TypeSlice, Elem: 1, Size: 24, Align: 8},   // 2: []byte
+		{Kind: hir.TypeInterface, Size: 16, Align: 8},        // 3: any
+		{Kind: hir.TypeUnsafePtr, Size: 8, Align: 8},         // 4: unsafe.Pointer
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},             // 5: int64
+		{Kind: hir.TypeStruct, Size: 16, Align: 8, Fields: []hir.FieldDesc{
+			{Type: 5, Offset: 0},
+			{Type: 5, Offset: 8},
+		}}, // 6: struct{int64; int64}
+		{Kind: hir.TypeBool, Size: 1, Align: 1}, // 7: bool
+		{Kind: hir.TypeTuple, Size: 32, Align: 8, Fields: []hir.FieldDesc{
+			{Type: 2, Offset: 0},
+			{Type: 7, Offset: 24},
+		}}, // 8: ([]byte, bool)
+	}
+
+	fn := mir.NewFunc("pkg.boxAndAssert", spec)
+	b0 := mir.BlockID(0)
+	m := fn.Emit(b0, mir.OpInitMem, 0, 0, "", mir.FlagIsMem, 1)
+	pkt := fn.Emit(b0, mir.OpParam, 6, 0, "pkt", 0, 1)
+	dptr := fn.Emit(b0, mir.OpParam, 4, 0, "dptr", 0, 1)
+	boxed := fn.Emit(b0, mir.OpMakeInterface, 3, 0, "", mir.FlagDStackBox, 2, pkt, dptr)
+	ta := fn.Emit(b0, mir.OpTypeAssert, 8, 0, "ok", 0, 3, boxed, m)
+	okVal := fn.Emit(b0, mir.OpExtractTuple, 7, 1, "", 0, 3, ta)
+	fn.SetReturn(b0, okVal, ta)
+
+	unit := &backend.Unit{
+		PkgPath: "pkg",
+		Target:  spec,
+		Types:   types,
+		VTables: []backend.VTableDecl{{Sym: "vt.pkt", ConcreteType: 6, TypeHash: 1}},
+		Decls: []backend.FuncDecl{{
+			Sym:         "pkg.boxAndAssert",
+			ParamTypes:  []hir.TypeID{6, 4},
+			ResultTypes: []hir.TypeID{7},
+		}},
+		Funcs: []*mir.Func{fn},
+	}
+	lowered := LowerOps(LowerRTTI(unit, Options{OptLevel: backend.OptO2}), OpsOptions{OptLevel: backend.OptO2})
+	for _, f := range lowered.Funcs {
+		if err := mir.Verify(f); err != nil {
+			t.Fatalf("mir.Verify(%s) failed: %v", f.Name, err)
+		}
+		if f.Name == "pkg.boxAndAssert" {
+			for i := range f.Values {
+				v := &f.Values[i]
+				if (v.Op == mir.OpCall || v.Op == mir.OpForeignCall) &&
+					(v.AuxSym == "__llgo2_alloc_gc" || v.AuxSym == "__llgo2_alloc" || v.AuxSym == "__llgo2_rtype_eq") {
+					t.Fatalf("unexpected slow runtime call %s in lowered pkg.boxAndAssert:\n%s", v.AuxSym, f.Format())
+				}
+			}
+		}
+	}
+}
