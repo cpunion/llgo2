@@ -172,6 +172,87 @@ func TestLK1_TlsHoistMultiSiteLoopResumeAndSingleCold(t *testing.T) {
 	}
 }
 
+func TestPlanTlsHoistPREAnticipability(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},                      // 0
+		{Kind: hir.TypeVoid},                         // 1
+		{Kind: hir.TypeBool, Size: 1, Align: 1},      // 2
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},     // 3
+		{Kind: hir.TypeUnsafePtr, Size: 8, Align: 8}, // 4
+	}
+	typeGC := make([]backend.TypeGCInfo, len(types))
+
+	// 1. Two separated cold branches whose LCA is bb0, with a TLS-free fast path
+	//    between them -> MUST NOT hoist __llgo2_tls_ptr into bb0!
+	fnSep := mir.NewFunc("pkg.sepColdTls", spec)
+	bC1 := fnSep.NewBlock("cold1")
+	bMid := fnSep.NewBlock("mid")
+	bFast := fnSep.NewBlock("fast")
+	bC2 := fnSep.NewBlock("cold2")
+	p0 := fnSep.Emit(0, mir.OpParam, 2, 0, "", 0, 1)
+	p1 := fnSep.Emit(0, mir.OpParam, 2, 1, "", 0, 1)
+	fnSep.SetBranch(0, p0, bC1, bMid)
+	t1 := fnSep.Emit(bC1, mir.OpIntrinsic, 4, -1, "llgo2.tls_ptr", 0, 2, 0)
+	fnSep.SetReturn(bC1, fnSep.Emit(bC1, mir.OpConvert, 3, 0, "", 0, 2, t1), 0)
+	fnSep.SetBranch(bMid, p1, bFast, bC2)
+	fnSep.SetReturn(bFast, fnSep.Emit(bFast, mir.OpConstInt, 3, 42, "", 0, 3), 0)
+	t2 := fnSep.Emit(bC2, mir.OpIntrinsic, 4, -1, "llgo2.tls_ptr", 0, 4, 0)
+	fnSep.SetReturn(bC2, fnSep.Emit(bC2, mir.OpConvert, 3, 0, "", 0, 4, t2), 0)
+
+	// 2. Hot TLS-free loop (like maps.(*Iter).Next) with a rare cold TLS branch
+	//    inside the loop -> MUST NOT hoist __llgo2_tls_ptr into bb0!
+	fnHotLoop := mir.NewFunc("pkg.hotLoopColdTls", spec)
+	bHdr := fnHotLoop.NewBlock("hdr")
+	bHot := fnHotLoop.NewBlock("hot")
+	bRare := fnHotLoop.NewBlock("rare")
+	bDone := fnHotLoop.NewBlock("done")
+	lim := fnHotLoop.Emit(0, mir.OpParam, 3, 0, "", 0, 1)
+	rareFlag := fnHotLoop.Emit(0, mir.OpParam, 2, 1, "", 0, 1)
+	z := fnHotLoop.Emit(0, mir.OpConstInt, 3, 0, "", 0, 1)
+	fnHotLoop.SetJump(0, bHdr)
+	iv := fnHotLoop.Emit(bHdr, mir.OpPhi, 3, 0, "", 0, 2, z, z)
+	cond := fnHotLoop.Emit(bHdr, mir.OpCmpLt, 2, 0, "", 0, 2, iv, lim)
+	fnHotLoop.SetBranch(bHdr, cond, bHot, bDone)
+	one := fnHotLoop.Emit(bHot, mir.OpConstInt, 3, 1, "", 0, 3)
+	ivN := fnHotLoop.Emit(bHot, mir.OpAdd, 3, 0, "", 0, 3, iv, one)
+	fnHotLoop.SetBranch(bHot, rareFlag, bRare, bHdr)
+	fnHotLoop.Args[fnHotLoop.Values[iv].ArgOff+1] = ivN
+	tR := fnHotLoop.Emit(bRare, mir.OpIntrinsic, 4, -1, "llgo2.tls_ptr", 0, 4, 0)
+	fnHotLoop.SetReturn(bRare, fnHotLoop.Emit(bRare, mir.OpConvert, 3, 0, "", 0, 4, tR), 0)
+	fnHotLoop.SetReturn(bDone, iv, 0)
+
+	unit := &backend.Unit{
+		PkgPath: "pkg",
+		Target:  spec,
+		Types:   types,
+		TypeGC:  typeGC,
+		Decls: []backend.FuncDecl{
+			{Sym: "pkg.sepColdTls", ParamTypes: []hir.TypeID{2, 2}, ResultTypes: []hir.TypeID{3}},
+			{Sym: "pkg.hotLoopColdTls", ParamTypes: []hir.TypeID{3, 2}, ResultTypes: []hir.TypeID{3}},
+		},
+		Funcs: []*mir.Func{fnSep, fnHotLoop},
+	}
+
+	mod, kbc, err := EmitKBCWithOpts(unit, backend.OptO2)
+	if err != nil {
+		t.Fatalf("EmitKBCWithOpts failed: %v", err)
+	}
+	if err := CompileRawKBCForTest(kbc, spec, ""); err != nil {
+		t.Fatalf("Kova compile failed: %v", err)
+	}
+	for _, f := range mod.Funcs {
+		if f.Name == "pkg.sepColdTls" || f.Name == "pkg.hotLoopColdTls" {
+			if got := countKirCallsInBlock(mod, f, &f.Blocks[0], "__llgo2_tls_ptr"); got != 0 {
+				t.Fatalf("%s: PRE anticipability violation: hoisted %d __llgo2_tls_ptr call(s) into bb0", f.Name, got)
+			}
+		}
+	}
+}
+
 func countKirCallsInBlock(mod *KirModule, kf *KirFunc, blk *KirBlock, sym string) int {
 	targetIdx := -1
 	for i, f := range mod.Funcs {

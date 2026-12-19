@@ -842,24 +842,26 @@ func (fe *funcEmitter) planTlsHoist() int {
 		return 0
 	}
 
-	shouldHoist := tlsInLoop || tlsSites >= 2
-	if !shouldHoist && tlsSites+wbSites >= 2 {
-		// Single non-loop TLS site + write barrier(s): hoist only when EVERY normal
-		// return path from bb0 passes through a TLS site.
+	// allReturnViaTls reports whether EVERY normal TermReturn path reachable from
+	// `start` passes through at least one block in blkHasTls (PRE anticipability).
+	allReturnViaTls := func(start int) bool {
+		if start < 0 || start >= nBlks {
+			return false
+		}
 		vis := make([]bool, nBlks)
-		vis[0] = true
-		wl := []int{0}
-		allReturnViaTls := true
+		vis[start] = true
+		wl := []int{start}
+		sawTls := false
 		for len(wl) > 0 {
 			cur := wl[len(wl)-1]
 			wl = wl[:len(wl)-1]
 			if blkHasTls[cur] {
+				sawTls = true
 				continue
 			}
 			b := &fe.fn.Blocks[cur]
 			if b.Term == mir.TermReturn {
-				allReturnViaTls = false
-				break
+				return false
 			}
 			for _, s := range b.Succs {
 				si := int(s)
@@ -869,13 +871,97 @@ func (fe *funcEmitter) planTlsHoist() int {
 				}
 			}
 		}
-		shouldHoist = allReturnViaTls
+		return sawTls
+	}
+
+	// Find natural loop headers whose back-edges ALWAYS pass through a TLS block
+	// (every iteration of the loop executes TLS, as opposed to a hot TLS-free loop
+	// like maps.(*Iter).Next with a rare cold TLS branch inside it).
+	dom := func(a, b int) bool {
+		for cur := b; cur >= 0; cur = fe.mirIdom[cur] {
+			if cur == a {
+				return true
+			}
+			if cur == 0 {
+				break
+			}
+		}
+		return false
+	}
+	hotLoopTlsBlks := make([]int, 0, 4)
+	hasHotTlsLoop := false
+	if tlsInLoop {
+		loopHdrs := make(map[int]bool)
+		for _, bi := range fe.rpoOrder {
+			for _, s := range fe.fn.Blocks[bi].Succs {
+				si := int(s)
+				if si >= 0 && si < nBlks && dom(si, bi) {
+					loopHdrs[si] = true
+				}
+			}
+		}
+		for hdr := range loopHdrs {
+			// Check whether hdr can reach a back-edge to hdr without hitting blkHasTls.
+			if blkHasTls[hdr] {
+				hasHotTlsLoop = true
+				hotLoopTlsBlks = append(hotLoopTlsBlks, hdr)
+				continue
+			}
+			vis := make([]bool, nBlks)
+			wl := make([]int, 0, 8)
+			sawTlsInLoop := false
+			hasTlsFreeIter := false
+			for _, s := range fe.fn.Blocks[hdr].Succs {
+				si := int(s)
+				if si == hdr {
+					hasTlsFreeIter = true
+					break
+				}
+				if si >= 0 && si < nBlks && dom(hdr, si) && !vis[si] {
+					vis[si] = true
+					wl = append(wl, si)
+				}
+			}
+			for len(wl) > 0 && !hasTlsFreeIter {
+				cur := wl[len(wl)-1]
+				wl = wl[:len(wl)-1]
+				if blkHasTls[cur] {
+					sawTlsInLoop = true
+					continue
+				}
+				for _, s := range fe.fn.Blocks[cur].Succs {
+					si := int(s)
+					if si == hdr {
+						hasTlsFreeIter = true
+						break
+					}
+					if si >= 0 && si < nBlks && dom(hdr, si) && !vis[si] {
+						vis[si] = true
+						wl = append(wl, si)
+					}
+				}
+			}
+			if sawTlsInLoop && !hasTlsFreeIter {
+				hasHotTlsLoop = true
+				hotLoopTlsBlks = append(hotLoopTlsBlks, hdr)
+			}
+		}
+	}
+
+	shouldHoist := hasHotTlsLoop || tlsSites >= 2
+	if !shouldHoist && tlsSites+wbSites >= 2 {
+		// Single non-loop TLS site + write barrier(s): hoist only when EVERY normal
+		// return path from bb0 passes through a TLS site.
+		shouldHoist = allReturnViaTls(0)
 	}
 	if !shouldHoist {
 		return -1
 	}
 
-	// Compute dominator-tree LCA of all TLS-using blocks.
+	// Compute dominator-tree LCA of the target TLS-using blocks.
+	// If we have hot TLS loops (every iteration hits TLS) alongside unrelated cold
+	// TLS sites, anchor the LCA on the hot loops first if the combined LCA would
+	// drag hoisting onto a TLS-free fast path.
 	rpoNum := make([]int, nBlks)
 	for i := range rpoNum {
 		rpoNum[i] = -1
@@ -894,13 +980,15 @@ func (fe *funcEmitter) planTlsHoist() int {
 		}
 		return a
 	}
-	lca := tlsBlks[0]
-	for _, bIdx := range tlsBlks[1:] {
-		if fe.mirIdom[bIdx] == -1 {
-			lca = 0
-			break
+	computeLCA := func(blks []int) int {
+		l := blks[0]
+		for _, bIdx := range blks[1:] {
+			if fe.mirIdom[bIdx] == -1 {
+				return 0
+			}
+			l = intersect(l, bIdx)
 		}
-		lca = intersect(lca, bIdx)
+		return l
 	}
 
 	// Avoid hoisting into a loop or into a pure switch/range-guard/trampoline
@@ -927,13 +1015,26 @@ func (fe *funcEmitter) planTlsHoist() int {
 		return false
 	}
 
-	for lca != 0 && (inLoop[lca] || isSwitchBlockCand(lca)) {
-		next := fe.mirIdom[lca]
-		if next < 0 || next == lca {
-			lca = 0
-			break
+	liftOutOfLoopAndSwitch := func(l int) int {
+		for l != 0 && (inLoop[l] || isSwitchBlockCand(l)) {
+			next := fe.mirIdom[l]
+			if next < 0 || next == l {
+				return 0
+			}
+			l = next
 		}
-		lca = next
+		return l
+	}
+
+	lca := liftOutOfLoopAndSwitch(computeLCA(tlsBlks))
+	// PRE anticipability guard: never hoist __llgo2_tls_ptr to a block that has a
+	// TLS-free normal return path unless it hoists above a hot TLS loop.
+	if !allReturnViaTls(lca) {
+		if hasHotTlsLoop {
+			lca = liftOutOfLoopAndSwitch(computeLCA(hotLoopTlsBlks))
+		} else {
+			return -1
+		}
 	}
 	if lca == 0 && hasEntryGCPush {
 		return -1
