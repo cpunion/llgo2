@@ -4,6 +4,7 @@ import (
 	"github.com/xgo-dev/llgo2/backend"
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/mir"
+	"github.com/xgo-dev/llgo2/mir/pass"
 )
 
 // UnitOptions configures the unified pure-Go Core-IR lowering pipeline.
@@ -50,6 +51,10 @@ func LowerUnit(unit *backend.Unit, opts UnitOptions) *backend.Unit {
 		opsOpts.LowerPreemptCheck = true
 	}
 	l := newOpsLowererWithPhys(&out, opsOpts, ti, phys)
+	var preOptFuncs []*mir.Func
+	if opts.Ops.OptLevel >= backend.OptO2 && !out.OpsLowered {
+		preOptFuncs = append([]*mir.Func(nil), out.Funcs...)
+	}
 	if opts.EnableSmallInline && !out.OpsLowered {
 		promoteAllocasToSSAInPlace(l)
 		inlineSmallFuncsInPlace(l, opts.Ops.OptLevel)
@@ -57,6 +62,27 @@ func LowerUnit(unit *backend.Unit, opts UnitOptions) *backend.Unit {
 	if !out.OpsLowered {
 		if opts.EnableGCShadow || opts.EnableSmallInline {
 			promoteAllocasToSSAInPlace(l)
+		}
+		if opts.Ops.OptLevel >= backend.OptO2 {
+			// Re-run Prove (BCE + nil-check elimination) ONLY on emitted functions
+			// modified by mem2reg or small inlining so newly promoted slice
+			// reassignments (`b = b[i:i+8]`) and inlined helpers get full BCE with
+			// minimal compile-time overhead, then combine consecutive LE/BE byte
+			// loads and stores into native wide loads/stores before LowerOps.
+			var toProve []*mir.Func
+			for i, fn := range out.Funcs {
+				if fn == nil || (i < len(preOptFuncs) && fn == preOptFuncs[i]) {
+					continue
+				}
+				if d := l.findDecl(fn.Name); d != nil && (d.AvailableExternally || d.IsCoroResume) {
+					continue
+				}
+				toProve = append(toProve, fn)
+			}
+			if len(toProve) > 0 {
+				pass.ProveFuncs(toProve, out.Types)
+			}
+			combineByteLoadsStoresInPlace(l, opts.Ops.OptLevel)
 		}
 		lowerOpsInPlace(l)
 		if opts.Ops.OptLevel >= backend.OptO2 && ti.isNativeGoGC {

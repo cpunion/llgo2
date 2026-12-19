@@ -131,3 +131,15 @@ func RunFunc(fn *mir.Func, types []hir.TypeDesc, opts Options, stats *Stats) err
 	}
 	return nil
 }
+
+// ProveFuncs runs bounds-check and nil-check elimination across a slice of
+// functions (e.g. after mem2reg and MIR small-function inlining expose new
+// SSA OpSliceSub lengths and inlined slice accesses).
+func ProveFuncs(funcs []*mir.Func, types []hir.TypeDesc) {
+	var stats Stats
+	for _, fn := range funcs {
+		if fn != nil {
+			runProve(fn, types, &stats)
+		}
+	}
+}

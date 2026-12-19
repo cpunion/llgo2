@@ -34,6 +34,7 @@ type opsLowerer struct {
 	tidI8         hir.TypeID
 	tidU8         hir.TypeID
 	tidI16        hir.TypeID
+	tidU16        hir.TypeID
 	tidI32        hir.TypeID
 	tidU32        hir.TypeID
 	tidI64        hir.TypeID
@@ -175,6 +176,10 @@ func (l *opsLowerer) initBuiltinTypes() {
 			if l.tidI16 == 0 {
 				l.tidI16 = tid
 			}
+		case hir.TypeUint16:
+			if l.tidU16 == 0 {
+				l.tidU16 = tid
+			}
 		case hir.TypeInt32:
 			if l.tidI32 == 0 {
 				l.tidI32 = tid
@@ -235,6 +240,7 @@ func (l *opsLowerer) initBuiltinTypes() {
 	ensure(&l.tidI8, hir.TypeInt8)
 	ensure(&l.tidU8, hir.TypeUint8)
 	ensure(&l.tidI16, hir.TypeInt16)
+	ensure(&l.tidU16, hir.TypeUint16)
 	ensure(&l.tidI32, hir.TypeInt32)
 	ensure(&l.tidU32, hir.TypeUint32)
 	ensure(&l.tidI64, hir.TypeInt64)

@@ -97,13 +97,17 @@ type smallInlineCand struct {
 	entryAllocSet map[mir.ValueID]bool
 	hasRet        bool
 	b0HasPred     bool
-	isTinyLeaf       bool
-	isClosure        bool // true iff callee has param 0 = .env (invoked via devirtualized OpCallClosure)
-	hasRTTIOp        bool
-	hasLoop          bool
-	closureParamMask uint64 // bit k set iff callee invokes OpCallClosure on OpParam(k)
-	retParamIdx      int    // >= 0 if any non-panic return returns OpParam(idx) directly; -1 otherwise
-	alwaysPanics     []bool
+	isTinyLeaf        bool
+	isClosure         bool // true iff callee has param 0 = .env (invoked via devirtualized OpCallClosure)
+	isFreshCoro       bool // true iff resumable $coro specialized for frame == nil fresh entry
+	freshVals         int  // count of emitted values in freshRPO (used for caller budget accounting)
+	coroForcedSucc    map[int]mir.BlockID
+	deadEntryAllocSet map[mir.ValueID]bool
+	hasRTTIOp         bool
+	hasLoop           bool
+	closureParamMask  uint64 // bit k set iff callee invokes OpCallClosure on OpParam(k)
+	retParamIdx       int    // >= 0 if any non-panic return returns OpParam(idx) directly; -1 otherwise
+	alwaysPanics      []bool
 }
 
 func isMathBitcastSym(sym string) bool {
@@ -124,6 +128,196 @@ func isResumableCoroHelperSym(sym string) bool {
 		return true
 	}
 	return false
+}
+
+func isCoroFreshSaveHelperSym(sym string) bool {
+	switch sym {
+	case "__llgo2_coro_get_susp", "__llgo2_coro_alloc_frame",
+		"__llgo2_coro_init_hdr", "__llgo2_coro_save_frame",
+		"__llgo2_coro_set_susp_wb":
+		return true
+	}
+	return false
+}
+
+func isCoroColdSaveStartSym(sym string) bool {
+	switch sym {
+	case "__llgo2_coro_alloc_frame", "__llgo2_coro_init_hdr",
+		"__llgo2_coro_save_frame", "__llgo2_coro_set_susp_wb":
+		return true
+	}
+	return false
+}
+
+func isCoroResumeOnlyHelperSym(sym string) bool {
+	switch sym {
+	case "__llgo2_coro_resume_child", "__llgo2_coro_requeue_self",
+		"__llgo2_coro_select_park", "__llgo2_coro_select_park_blocking",
+		"__llgo2_coro_select_resume", "__llgo2_coro_scrub":
+		return true
+	}
+	return false
+}
+
+// freshCoroBranchTarget checks whether block bi ends in a branch comparing
+// frameParam against OpConstNil. Under fresh-entry specialization (frame == nil),
+// such branches collapse statically to a single successor.
+func freshCoroBranchTarget(fn *mir.Func, bi int, frameParam mir.ValueID) (mir.BlockID, bool) {
+	b := &fn.Blocks[bi]
+	if b.Term != mir.TermBranch || len(b.Succs) < 2 || b.Cond == mir.NoValue || int(b.Cond) >= len(fn.Values) {
+		return 0, false
+	}
+	cv := &fn.Values[b.Cond]
+	if cv.Op != mir.OpCmpNeq && cv.Op != mir.OpCmpEq {
+		return 0, false
+	}
+	cargs := fn.ValueArgs(b.Cond)
+	if len(cargs) < 2 {
+		return 0, false
+	}
+	a0, a1 := cargs[0], cargs[1]
+	matches := (a0 == frameParam && int(a1) < len(fn.Values) && fn.Values[a1].Op == mir.OpConstNil) ||
+		(a1 == frameParam && int(a0) < len(fn.Values) && fn.Values[a0].Op == mir.OpConstNil)
+	if !matches {
+		return 0, false
+	}
+	if cv.Op == mir.OpCmpNeq {
+		// (nil != nil) is false -> take Succs[1]
+		return b.Succs[1], true
+	}
+	// (nil == nil) is true -> take Succs[0]
+	return b.Succs[0], true
+}
+
+// detectFreshCoroSpec identifies resumable stackless $coro bodies whose block 0
+// branches on `frameParam != nil` (param 0 = .tls, param 1 = .frame) and collects
+// all `frameParam == nil` / `frameParam != nil` branches that fold statically
+// when called with a compile-time nil frame.
+func detectFreshCoroSpec(fn *mir.Func) (map[int]mir.BlockID, bool) {
+	if len(fn.Blocks) < 2 {
+		return nil, false
+	}
+	hasTls := false
+	frameParam := mir.NoValue
+	for _, vid := range fn.Blocks[0].Values {
+		v := &fn.Values[vid]
+		if v.Op == mir.OpParam {
+			if v.AuxInt == 0 {
+				hasTls = true
+			} else if v.AuxInt == 1 {
+				frameParam = vid
+			}
+		}
+	}
+	if !hasTls || frameParam == mir.NoValue {
+		return nil, false
+	}
+	t0, ok0 := freshCoroBranchTarget(fn, 0, frameParam)
+	if !ok0 {
+		return nil, false
+	}
+	forced := make(map[int]mir.BlockID, 2)
+	forced[0] = t0
+	for bi := 1; bi < len(fn.Blocks); bi++ {
+		if t, ok := freshCoroBranchTarget(fn, bi, frameParam); ok {
+			forced[bi] = t
+		}
+	}
+	return forced, true
+}
+
+// computeReachableDomTreeForced computes RPO and immediate dominators for fn
+// when blocks in `forced` take only their statically known successor.
+func computeReachableDomTreeForced(orig *mir.Func, forced map[int]mir.BlockID) (rpo []int, rpoIdx []int, idom []int) {
+	if len(forced) == 0 {
+		return computeReachableDomTree(orig)
+	}
+	nb := len(orig.Blocks)
+	rpoIdx = make([]int, nb)
+	idom = make([]int, nb)
+	for i := 0; i < nb; i++ {
+		rpoIdx[i] = -1
+		idom[i] = -1
+	}
+	if nb == 0 {
+		return nil, rpoIdx, idom
+	}
+	vis := make([]bool, nb)
+	type frame struct {
+		b   int
+		idx int
+	}
+	stk := make([]frame, 0, nb)
+	vis[0] = true
+	stk = append(stk, frame{b: 0, idx: 0})
+	var singleSucc [1]mir.BlockID
+	for len(stk) > 0 {
+		top := &stk[len(stk)-1]
+		var succs []mir.BlockID
+		if fs, ok := forced[top.b]; ok {
+			singleSucc[0] = fs
+			succs = singleSucc[:]
+		} else {
+			succs = orig.Blocks[top.b].Succs
+		}
+		if top.idx < len(succs) {
+			s := int(succs[top.idx])
+			top.idx++
+			if s >= 0 && s < nb && !vis[s] {
+				vis[s] = true
+				stk = append(stk, frame{b: s, idx: 0})
+			}
+		} else {
+			rpo = append(rpo, top.b)
+			stk = stk[:len(stk)-1]
+		}
+	}
+	for i, j := 0, len(rpo)-1; i < j; i, j = i+1, j-1 {
+		rpo[i], rpo[j] = rpo[j], rpo[i]
+	}
+	for idx, b := range rpo {
+		rpoIdx[b] = idx
+	}
+	idom[0] = 0
+	intersect := func(b1, b2 int) int {
+		f1, f2 := b1, b2
+		for f1 != f2 {
+			for rpoIdx[f1] > rpoIdx[f2] {
+				f1 = idom[f1]
+			}
+			for rpoIdx[f2] > rpoIdx[f1] {
+				f2 = idom[f2]
+			}
+		}
+		return f1
+	}
+	changed := true
+	for changed {
+		changed = false
+		for i := 1; i < len(rpo); i++ {
+			b := rpo[i]
+			newIDom := -1
+			for _, p := range orig.Blocks[b].Preds {
+				pi := int(p)
+				if pi < 0 || pi >= nb || idom[pi] < 0 {
+					continue
+				}
+				if fs, ok := forced[pi]; ok && int(fs) != b {
+					continue
+				}
+				if newIDom < 0 {
+					newIDom = pi
+				} else {
+					newIDom = intersect(pi, newIDom)
+				}
+			}
+			if newIDom >= 0 && idom[b] != newIDom {
+				idom[b] = newIDom
+				changed = true
+			}
+		}
+	}
+	return rpo, rpoIdx, idom
 }
 
 func canLowerMathBitcastCall(l *opsLowerer, fn *mir.Func, vid mir.ValueID) bool {
@@ -156,17 +350,19 @@ func canLowerMathBitcastCall(l *opsLowerer, fn *mir.Func, vid mir.ValueID) bool 
 type leBinaryCallInfo struct {
 	size     int64 // 2, 4, or 8 bytes
 	isPut    bool
+	isBE     bool
 	sliceArg mir.ValueID
 	valArg   mir.ValueID // valid only when isPut == true
 	memArg   mir.ValueID
 }
 
 // matchLittleEndianBinaryCall recognizes direct calls to Go's stdlib
-// encoding/binary.littleEndian.{Uint16,Uint32,Uint64,PutUint16,PutUint32,PutUint64}
+// encoding/binary.{littleEndian,bigEndian}.{Uint16,Uint32,Uint64,PutUint16,PutUint32,PutUint64}
+// and internal/byteorder.{LE,BE}{Uint16,Uint32,Uint64,PutUint16,PutUint32,PutUint64}
 // on little-endian architectures with native unaligned loads/stores (arm64/amd64).
 // Lowering these directly to OpSliceElemAddr(b, N-1) + single N-byte load/store
-// matches Go's and LLVM's codegen and eliminates both call overhead and 8-byte
-// shift-or reassembly chains in hot loops (e.g. sweepNativeHeap, Wasm memory ops).
+// (with llvm.bswap for big-endian) matches Go's and LLVM's codegen and eliminates
+// both call overhead and 8-byte shift-or reassembly chains in hot loops.
 func matchLittleEndianBinaryCall(l *opsLowerer, fn *mir.Func, vid mir.ValueID) (leBinaryCallInfo, bool) {
 	if l == nil || l.unit == nil || l.unit.Target == nil {
 		return leBinaryCallInfo{}, false
@@ -180,21 +376,33 @@ func matchLittleEndianBinaryCall(l *opsLowerer, fn *mir.Func, vid mir.ValueID) (
 		return leBinaryCallInfo{}, false
 	}
 	var size int64
-	var isPut bool
+	var isPut, isBE bool
 	var wantKind hir.TypeKind
 	switch v.AuxSym {
-	case "encoding/binary.littleEndian.Uint16":
-		size, isPut, wantKind = 2, false, hir.TypeUint16
-	case "encoding/binary.littleEndian.Uint32":
-		size, isPut, wantKind = 4, false, hir.TypeUint32
-	case "encoding/binary.littleEndian.Uint64":
-		size, isPut, wantKind = 8, false, hir.TypeUint64
-	case "encoding/binary.littleEndian.PutUint16":
-		size, isPut, wantKind = 2, true, hir.TypeUint16
-	case "encoding/binary.littleEndian.PutUint32":
-		size, isPut, wantKind = 4, true, hir.TypeUint32
-	case "encoding/binary.littleEndian.PutUint64":
-		size, isPut, wantKind = 8, true, hir.TypeUint64
+	case "encoding/binary.littleEndian.Uint16", "internal/byteorder.LEUint16":
+		size, isPut, isBE, wantKind = 2, false, false, hir.TypeUint16
+	case "encoding/binary.littleEndian.Uint32", "internal/byteorder.LEUint32":
+		size, isPut, isBE, wantKind = 4, false, false, hir.TypeUint32
+	case "encoding/binary.littleEndian.Uint64", "internal/byteorder.LEUint64":
+		size, isPut, isBE, wantKind = 8, false, false, hir.TypeUint64
+	case "encoding/binary.littleEndian.PutUint16", "internal/byteorder.LEPutUint16":
+		size, isPut, isBE, wantKind = 2, true, false, hir.TypeUint16
+	case "encoding/binary.littleEndian.PutUint32", "internal/byteorder.LEPutUint32":
+		size, isPut, isBE, wantKind = 4, true, false, hir.TypeUint32
+	case "encoding/binary.littleEndian.PutUint64", "internal/byteorder.LEPutUint64":
+		size, isPut, isBE, wantKind = 8, true, false, hir.TypeUint64
+	case "encoding/binary.bigEndian.Uint16", "internal/byteorder.BEUint16":
+		size, isPut, isBE, wantKind = 2, false, true, hir.TypeUint16
+	case "encoding/binary.bigEndian.Uint32", "internal/byteorder.BEUint32":
+		size, isPut, isBE, wantKind = 4, false, true, hir.TypeUint32
+	case "encoding/binary.bigEndian.Uint64", "internal/byteorder.BEUint64":
+		size, isPut, isBE, wantKind = 8, false, true, hir.TypeUint64
+	case "encoding/binary.bigEndian.PutUint16", "internal/byteorder.BEPutUint16":
+		size, isPut, isBE, wantKind = 2, true, true, hir.TypeUint16
+	case "encoding/binary.bigEndian.PutUint32", "internal/byteorder.BEPutUint32":
+		size, isPut, isBE, wantKind = 4, true, true, hir.TypeUint32
+	case "encoding/binary.bigEndian.PutUint64", "internal/byteorder.BEPutUint64":
+		size, isPut, isBE, wantKind = 8, true, true, hir.TypeUint64
 	default:
 		return leBinaryCallInfo{}, false
 	}
@@ -231,7 +439,7 @@ func matchLittleEndianBinaryCall(l *opsLowerer, fn *mir.Func, vid mir.ValueID) (
 		} else {
 			return leBinaryCallInfo{}, false
 		}
-		return leBinaryCallInfo{size: size, isPut: false, sliceArg: sArg, memArg: memArg}, true
+		return leBinaryCallInfo{size: size, isPut: false, isBE: isBE, sliceArg: sArg, memArg: memArg}, true
 	}
 
 	if !isVoidTypeForInline(l, v.Type) {
@@ -249,7 +457,7 @@ func matchLittleEndianBinaryCall(l *opsLowerer, fn *mir.Func, vid mir.ValueID) (
 	if vtd == nil || vtd.Kind != wantKind {
 		return leBinaryCallInfo{}, false
 	}
-	return leBinaryCallInfo{size: size, isPut: true, sliceArg: sArg, valArg: vArg, memArg: memArg}, true
+	return leBinaryCallInfo{size: size, isPut: true, isBE: isBE, sliceArg: sArg, valArg: vArg, memArg: memArg}, true
 }
 
 func emitLoweredLittleEndianBinary(rw *funcRewriter, l *opsLowerer, resTid hir.TypeID, info leBinaryCallInfo, sliceVal, valVal, memVal mir.ValueID) (mir.ValueID, mir.ValueID) {
@@ -259,9 +467,21 @@ func emitLoweredLittleEndianBinary(rw *funcRewriter, l *opsLowerer, resTid hir.T
 	ptr := rw.emitFieldExtract(sliceVal, 0, l.tidUnsafePtr)
 	if !info.isPut {
 		ld := rw.emit(mir.OpLoad, resTid, 0, "", 0, ptr, memVal)
+		if info.isBE {
+			bs := rw.emit(mir.OpIntrinsic, resTid, -1, "llvm.bswap", 0, ld, memVal)
+			return bs, bs
+		}
 		return ld, memVal
 	}
-	st := rw.emit(mir.OpStore, l.tidVoid, 0, "", mir.FlagIsMem, ptr, valVal, memVal)
+	storeVal := valVal
+	storeMem := memVal
+	if info.isBE {
+		vTid := rw.fn.Values[valVal].Type
+		bs := rw.emit(mir.OpIntrinsic, vTid, -1, "llvm.bswap", 0, valVal, memVal)
+		storeVal = bs
+		storeMem = bs
+	}
+	st := rw.emit(mir.OpStore, l.tidVoid, 0, "", mir.FlagIsMem, ptr, storeVal, storeMem)
 	rw.curMem = st
 	return mir.NoValue, st
 }
@@ -313,7 +533,7 @@ func isColdInlineSkipSym(sym string) bool {
 // (`OpPanic; ret void`) and multi-block (`bbPanic: OpPanic; jmp bbExit` ->
 // `bbExit: ret void`) post-panic dead returns emitted by Go's SSA-to-MIR builder
 // for value-returning switch helpers with a `default: panic(...)` arm.
-func computeAlwaysPanicsBlocks(fn *mir.Func, rpo []int, inRPO []bool) []bool {
+func computeAlwaysPanicsBlocks(fn *mir.Func, rpo []int, inRPO []bool, forced map[int]mir.BlockID) []bool {
 	alwaysPanics := make([]bool, len(fn.Blocks))
 	for _, bi := range rpo {
 		b := &fn.Blocks[bi]
@@ -335,9 +555,15 @@ func computeAlwaysPanicsBlocks(fn *mir.Func, rpo []int, inRPO []bool) []bool {
 		hasReachPred := false
 		allPredsPanic := true
 		for _, p := range b.Preds {
-			if int(p) < len(inRPO) && inRPO[p] {
+			pi := int(p)
+			if pi < len(inRPO) && inRPO[pi] {
+				if forced != nil {
+					if fs, ok := forced[pi]; ok && int(fs) != bi {
+						continue
+					}
+				}
 				hasReachPred = true
-				if !alwaysPanics[p] {
+				if !alwaysPanics[pi] {
 					allPredsPanic = false
 					break
 				}
@@ -351,27 +577,39 @@ func computeAlwaysPanicsBlocks(fn *mir.Func, rpo []int, inRPO []bool) []bool {
 }
 
 // hasCallFreePathToReturn reports whether there exists at least one execution
-// path from block 0 to a normal (non-panic) TermReturn block that executes ZERO
-// non-lowered calls. Used to distinguish fast-path call-free wrappers (e.g.
-// `if m.sharedSize == nil { leaf } else { slowCall() }`) from always-calling
-// wrappers.
-func hasCallFreePathToReturn(fn *mir.Func, inRPO, alwaysPanics, hasCallBlk []bool) bool {
-	if len(fn.Blocks) == 0 || hasCallBlk[0] || alwaysPanics[0] {
+// path from block 0 to a normal (non-panic, non-cold-suspend) TermReturn block
+// that executes ZERO non-lowered calls. Used to distinguish fast-path call-free
+// wrappers (e.g. `if m.sharedSize == nil { leaf } else { slowCall() }`, or
+// `writeBits$coro` when `w.nbits < 48`) from always-calling wrappers.
+func hasCallFreePathToReturn(fn *mir.Func, inRPO, alwaysPanics, hasCallBlk, excludeBlk []bool, forced map[int]mir.BlockID) bool {
+	if len(fn.Blocks) == 0 || hasCallBlk[0] || alwaysPanics[0] || (excludeBlk != nil && excludeBlk[0]) {
 		return false
 	}
 	vis := make([]bool, len(fn.Blocks))
 	vis[0] = true
 	queue := []int{0}
+	var singleSucc [1]mir.BlockID
 	for len(queue) > 0 {
 		bi := queue[0]
 		queue = queue[1:]
 		b := &fn.Blocks[bi]
-		if b.Term == mir.TermReturn && !alwaysPanics[bi] {
+		if b.Term == mir.TermReturn && !alwaysPanics[bi] && (excludeBlk == nil || !excludeBlk[bi]) {
 			return true
 		}
-		for _, s := range b.Succs {
+		var succs []mir.BlockID
+		if forced != nil {
+			if fs, ok := forced[bi]; ok {
+				singleSucc[0] = fs
+				succs = singleSucc[:]
+			} else {
+				succs = b.Succs
+			}
+		} else {
+			succs = b.Succs
+		}
+		for _, s := range succs {
 			si := int(s)
-			if si >= 0 && si < len(fn.Blocks) && !vis[si] && inRPO[si] && !alwaysPanics[si] && !hasCallBlk[si] {
+			if si >= 0 && si < len(fn.Blocks) && !vis[si] && inRPO[si] && !alwaysPanics[si] && !hasCallBlk[si] && (excludeBlk == nil || !excludeBlk[si]) {
 				vis[si] = true
 				queue = append(queue, si)
 			}
@@ -414,8 +652,24 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 	if isInitLikeSym(fn.Name, decl) {
 		return nil
 	}
+	// Detect resumable $coro functions eligible for fresh-entry (frame == nil)
+	// fast-path specialization: when called with frame == nil, the entire
+	// coro.dispatch / coro.resume.common / coro.scrub.common resume state machine
+	// is statically unreachable and pruned before measuring callee size.
+	var coroForcedSucc map[int]mir.BlockID
+	isFreshCoro := false
+	if isCoro && !strings.HasSuffix(fn.Name, "$rescoro") {
+		if forced, ok := detectFreshCoroSpec(fn); ok {
+			coroForcedSucc = forced
+			isFreshCoro = true
+		}
+	}
 	// Coarse O(1) pre-filter before RPO / dominator scan.
-	if isCoro {
+	if isFreshCoro {
+		if len(fn.Values) > 420 || len(fn.Blocks) > 40 {
+			return nil
+		}
+	} else if isCoro {
 		if len(fn.Values) > maxCoroVals || len(fn.Blocks) > 8 {
 			return nil
 		}
@@ -425,14 +679,25 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 		}
 	}
 
-	// Compute reachable RPO blocks of callee.
-	rpo, _, idom := computeReachableDomTree(fn)
+	// Compute reachable RPO blocks of callee (pruning unreachable resume blocks for isFreshCoro).
+	rpo, _, idom := computeReachableDomTreeForced(fn, coroForcedSucc)
 	if len(rpo) == 0 {
+		return nil
+	}
+	if isFreshCoro && len(rpo) > 18 {
 		return nil
 	}
 	inRPO := make([]bool, len(fn.Blocks))
 	for _, bi := range rpo {
 		inRPO[bi] = true
+	}
+	isActiveEdge := func(from, to int) bool {
+		if coroForcedSucc != nil {
+			if fs, ok := coroForcedSucc[from]; ok {
+				return int(fs) == to
+			}
+		}
+		return true
 	}
 	// Detect natural loops. Ordinary loop-bearing callees stay out-of-line to
 	// avoid code bloat, EXCEPT small single-loop higher-order functions (HOFs)
@@ -442,7 +707,7 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 	for _, bi := range rpo {
 		for _, s := range fn.Blocks[bi].Succs {
 			si := int(s)
-			if si >= 0 && si < len(inRPO) && inRPO[si] && blockDominates(idom, si, bi) {
+			if si >= 0 && si < len(inRPO) && inRPO[si] && isActiveEdge(bi, si) && blockDominates(idom, si, bi) {
 				hasLoop = true
 				break
 			}
@@ -489,20 +754,96 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 	paramTids := make(map[int]hir.TypeID)
 	var entryAllocs []mir.ValueID
 	entryAllocSet := make(map[mir.ValueID]bool)
+	var deadEntryAllocSet map[mir.ValueID]bool
 	var totalAllocBytes int64
 	hasRet := false
 	nonLoweredCalls := 0
 	nonUnreachBlks := 0
+	freshVals := 0
 	hasRTTIOp := false
 	b0HasPred := false
 	for _, p := range fn.Blocks[0].Preds {
-		if int(p) < len(inRPO) && inRPO[p] {
+		pi := int(p)
+		if pi < len(inRPO) && inRPO[pi] && isActiveEdge(pi, 0) {
 			b0HasPred = true
 			break
 		}
 	}
 
-	alwaysPanics := computeAlwaysPanicsBlocks(fn, rpo, inRPO)
+	var usedDataInFresh map[mir.ValueID]bool
+	var coldCoroSave []bool
+	if isFreshCoro {
+		deadEntryAllocSet = make(map[mir.ValueID]bool)
+		usedDataInFresh = make(map[mir.ValueID]bool, len(fn.Values)/2)
+		coldCoroSave = make([]bool, len(fn.Blocks))
+		for _, bi := range rpo {
+			b := &fn.Blocks[bi]
+			_, isForced := coroForcedSucc[bi]
+			for _, vid := range b.Values {
+				v := &fn.Values[vid]
+				if (v.Op == mir.OpCall || v.Op == mir.OpForeignCall) && isCoroColdSaveStartSym(v.AuxSym) {
+					coldCoroSave[bi] = true
+				}
+				if v.Op == mir.OpPhi {
+					if (v.Flags & mir.FlagIsMem) != 0 {
+						continue
+					}
+					args := fn.ValueArgs(vid)
+					for pi, p := range b.Preds {
+						ppi := int(p)
+						if pi < len(args) && ppi < len(inRPO) && inRPO[ppi] && isActiveEdge(ppi, bi) {
+							usedDataInFresh[args[pi]] = true
+						}
+					}
+					continue
+				}
+				if isForced && vid == b.Cond {
+					continue
+				}
+				args := fn.ValueArgs(vid)
+				nData := len(args)
+				if v.Op.RequiresMem() && nData > 0 {
+					nData--
+				}
+				for j := 0; j < nData; j++ {
+					usedDataInFresh[args[j]] = true
+				}
+			}
+			if b.Term == mir.TermReturn && b.RetVal != mir.NoValue {
+				usedDataInFresh[b.RetVal] = true
+			} else if b.Term == mir.TermBranch && !isForced && b.Cond != mir.NoValue {
+				usedDataInFresh[b.Cond] = true
+			}
+		}
+		// Back-propagate cold suspend-save blocks (e.g. coro.susp.* -> coro.save.common -> alloc -> save.body).
+		for ri := len(rpo) - 1; ri >= 0; ri-- {
+			bi := rpo[ri]
+			if bi == 0 || coldCoroSave[bi] {
+				continue
+			}
+			b := &fn.Blocks[bi]
+			if b.Term == mir.TermReturn || b.Term == mir.TermUnreachable {
+				continue
+			}
+			hasSucc := false
+			allCold := true
+			for _, s := range b.Succs {
+				si := int(s)
+				if si >= 0 && si < len(inRPO) && inRPO[si] && isActiveEdge(bi, si) {
+					hasSucc = true
+					if !coldCoroSave[si] {
+						allCold = false
+						break
+					}
+				}
+			}
+			if hasSucc && allCold {
+				coldCoroSave[bi] = true
+			}
+		}
+	}
+
+	alwaysPanics := computeAlwaysPanicsBlocks(fn, rpo, inRPO, coroForcedSucc)
 	hasNonLoweredCallBlk := make([]bool, len(fn.Blocks))
 
 	for _, bi := range rpo {
@@ -521,8 +862,23 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 				mir.OpHeapAlloc, mir.OpSliceMake, mir.OpSliceAppend, mir.OpSliceAppendSlice,
 				mir.OpStringConcat, mir.OpMapMake, mir.OpChanMake, mir.OpChanSend, mir.OpChanRecv, mir.OpChanSelect:
 				return nil
+			case mir.OpMakeClosure:
+				if isFreshCoro && v.AuxSym != "" && l.findDecl(v.AuxSym) == nil {
+					// Fail closed if cross-package $resume decl is not visible in this unit.
+					return nil
+				}
 			case mir.OpCall, mir.OpForeignCall:
-				if v.AuxSym == fn.Name || isSetjmpSym(v.AuxSym) || isResumableCoroHelperSym(v.AuxSym) {
+				if v.AuxSym == fn.Name || isSetjmpSym(v.AuxSym) {
+					return nil
+				}
+				if isFreshCoro {
+					if isCoroResumeOnlyHelperSym(v.AuxSym) {
+						return nil
+					}
+					if isCoroFreshSaveHelperSym(v.AuxSym) {
+						break
+					}
+				} else if isResumableCoroHelperSym(v.AuxSym) {
 					return nil
 				}
 				nArgs := int(v.ArgLen)
@@ -567,8 +923,17 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 					}
 				}
 			case mir.OpAlloc:
-				if isCoro || bi != 0 || b0HasPred {
-					// Keep coro inline candidates alloca-free and only hoist block-0 allocas.
+				if isFreshCoro {
+					if bi != 0 || b0HasPred {
+						return nil
+					}
+					if !usedDataInFresh[vid] {
+						// Dead resume-only alloca (e.g. .coro.ret_t*) — omit on fresh-entry path.
+						deadEntryAllocSet[vid] = true
+						continue
+					}
+				} else if isCoro || bi != 0 || b0HasPred {
+					// Keep non-specialized coro inline candidates alloca-free and only hoist block-0 allocas.
 					return nil
 				}
 				// Reject callees with large local buffers (>32B) to avoid caller frame bloat.
@@ -592,12 +957,32 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 				}
 				paramTids[pi] = v.Type
 			}
+			freshVals++
 		}
 	}
 	if !hasRet || b0HasPred {
 		return nil
 	}
-	if hasLoop {
+	if isFreshCoro {
+		maxFreshVals := 96
+		if maxLeafVals >= 140 {
+			maxFreshVals = 112
+		}
+		if hasLoop || freshVals > maxFreshVals || len(entryAllocs) > 4 || totalAllocBytes > 64 || nonUnreachBlks > 14 {
+			return nil
+		}
+		if nonLoweredCalls == 0 {
+			// Rare: suspend site was only on dead/folded path.
+		} else if nonLoweredCalls <= 2 && hasCallFreePathToReturn(fn, inRPO, alwaysPanics, hasNonLoweredCallBlk, coldCoroSave, coroForcedSucc) {
+			// Fast-path call-free $coro helper (e.g. flate writeBits/writeCode/flushBits,
+			// bufio.Writer.WriteByte, WASI P3 fast-path helpers): inlining exposes the
+			// 0-call fast path directly into the caller and avoids call/frame overhead.
+		} else if nonLoweredCalls == 1 && freshVals <= 64 && len(entryAllocs) <= 2 && totalAllocBytes <= 32 {
+			// Tiny single-call $coro helper (e.g. flate moreBits$coro).
+		} else {
+			return nil
+		}
+	} else if hasLoop {
 		// Only allow small single-loop HOFs that invoke a closure parameter
 		// (and have no other non-lowered calls besides that closure call).
 		if closureParamMask == 0 || len(entryAllocs) > 4 || totalAllocBytes > 48 || nonLoweredCalls > 2 {
@@ -616,7 +1001,7 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 		// inline top-down BEFORE cold callees bloat it, so the hot leaf call can inline next round!
 	} else if nonLoweredCalls <= 2 && len(entryAllocs) <= 4 && totalAllocBytes <= 64 &&
 		nonUnreachBlks <= 18 && len(rpo) <= 32 &&
-		hasCallFreePathToReturn(fn, inRPO, alwaysPanics, hasNonLoweredCallBlk) {
+		hasCallFreePathToReturn(fn, inRPO, alwaysPanics, hasNonLoweredCallBlk, nil, nil) {
 		// Fast-path call-free leaf paired with 1-2 cold slow-path calls (e.g. after a
 		// switch-based leaf helper inlines into its fast-path/slow-path wrapper):
 		// inlining exposes the 0-call fast path directly to the caller and lets
@@ -715,29 +1100,33 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 		return nil
 	}
 
-	isTinyLeaf := !hasLoop && nonLoweredCalls == 0 && len(entryAllocs) <= 4 && totalAllocBytes <= 48 &&
+	isTinyLeaf := !hasLoop && !isFreshCoro && nonLoweredCalls == 0 && len(entryAllocs) <= 4 && totalAllocBytes <= 48 &&
 		len(fn.Values) <= 64 && nonUnreachBlks <= 10
 
 	return &smallInlineCand{
-		fn:               fn,
-		decl:             decl,
-		rpo:              rpo,
-		inRPO:            inRPO,
-		numParams:        numParams,
-		paramTids:        pTids,
-		retTid:           retTid,
-		retTids:          retTids,
-		entryAllocs:      entryAllocs,
-		entryAllocSet:    entryAllocSet,
-		hasRet:           hasRet,
-		b0HasPred:        b0HasPred,
-		isTinyLeaf:       isTinyLeaf,
-		isClosure:        isClosure,
-		hasRTTIOp:        hasRTTIOp,
-		hasLoop:          hasLoop,
-		closureParamMask: closureParamMask,
-		retParamIdx:      retParamIdx,
-		alwaysPanics:     alwaysPanics,
+		fn:                fn,
+		decl:              decl,
+		rpo:               rpo,
+		inRPO:             inRPO,
+		numParams:         numParams,
+		paramTids:         pTids,
+		retTid:            retTid,
+		retTids:           retTids,
+		entryAllocs:       entryAllocs,
+		entryAllocSet:     entryAllocSet,
+		deadEntryAllocSet: deadEntryAllocSet,
+		hasRet:            hasRet,
+		b0HasPred:         b0HasPred,
+		isTinyLeaf:        isTinyLeaf,
+		isClosure:         isClosure,
+		isFreshCoro:       isFreshCoro,
+		freshVals:         freshVals,
+		coroForcedSucc:    coroForcedSucc,
+		hasRTTIOp:         hasRTTIOp,
+		hasLoop:           hasLoop,
+		closureParamMask:  closureParamMask,
+		retParamIdx:       retParamIdx,
+		alwaysPanics:      alwaysPanics,
 	}
 }
 
@@ -1111,6 +1500,16 @@ func canInlineCallSite(l *opsLowerer, caller *mir.Func, cdecl *backend.FuncDecl,
 	if nData != cand.numParams {
 		return nil
 	}
+	if cand.isFreshCoro {
+		// Fresh-entry $coro specialization requires a $coro caller (already holding .tls
+		// and checking __llgo2_coro_get_susp after the call) and a compile-time nil frame.
+		if !(caller.IsCoro || (cdecl != nil && cdecl.IsCoro)) {
+			return nil
+		}
+		if nData < 2 || int(args[1]) >= len(caller.Values) || caller.Values[args[1]].Op != mir.OpConstNil {
+			return nil
+		}
+	}
 	if cand.hasLoop {
 		matchedClosure := false
 		for k := 0; k < nData && k < 64; k++ {
@@ -1392,7 +1791,7 @@ func inlineCallsIntoFunc(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, 
 		}
 
 		// Fast path: single-block callee ending in TermReturn -> splice straight into rw.curBlk!
-		if len(cand.rpo) == 1 && !cand.b0HasPred && cal.Blocks[0].Term == mir.TermReturn {
+		if len(cand.rpo) == 1 && !cand.b0HasPred && !cand.isFreshCoro && cal.Blocks[0].Term == mir.TermReturn {
 			cb := &cal.Blocks[0]
 			for _, cvid := range cb.Values {
 				cv := &cal.Values[cvid]
@@ -1472,13 +1871,16 @@ func inlineCallsIntoFunc(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, 
 			}
 			for _, cvid := range cb.Values {
 				cv := &cal.Values[cvid]
-				if cand.entryAllocSet[cvid] {
+				if cand.entryAllocSet[cvid] || cand.deadEntryAllocSet[cvid] {
 					cargs := cal.ValueArgs(cvid)
 					if len(cargs) > 0 {
 						calMemMap[cvid] = calMemArg(cargs[len(cargs)-1])
 					} else {
 						calMemMap[cvid] = entryMemAfterZero
 					}
+					continue
+				}
+				if _, isForced := cand.coroForcedSucc[cbi]; isForced && cvid == cb.Cond {
 					continue
 				}
 				switch cv.Op {
@@ -1512,39 +1914,43 @@ func inlineCallsIntoFunc(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, 
 				}
 			}
 
-			switch cb.Term {
-			case mir.TermJump:
-				if len(cb.Succs) >= 1 {
-					rw.setJump(calBlkMap[cbi], calBlkMap[cb.Succs[0]])
-				}
-			case mir.TermBranch:
-				if len(cb.Succs) >= 2 {
-					s0 := cb.Succs[0]
-					s1 := cb.Succs[1]
-					if s0 == s1 {
-						rw.setJump(calBlkMap[cbi], calBlkMap[s0])
-					} else {
-						rw.setBranch(calBlkMap[cbi], calDataArg(cb.Cond), calBlkMap[s0], calBlkMap[s1])
+			if forcedSucc, ok := cand.coroForcedSucc[cbi]; ok {
+				rw.setJump(calBlkMap[cbi], calBlkMap[forcedSucc])
+			} else {
+				switch cb.Term {
+				case mir.TermJump:
+					if len(cb.Succs) >= 1 {
+						rw.setJump(calBlkMap[cbi], calBlkMap[cb.Succs[0]])
 					}
-				}
-			case mir.TermReturn:
-				if cbi < len(cand.alwaysPanics) && cand.alwaysPanics[cbi] {
+				case mir.TermBranch:
+					if len(cb.Succs) >= 2 {
+						s0 := cb.Succs[0]
+						s1 := cb.Succs[1]
+						if s0 == s1 {
+							rw.setJump(calBlkMap[cbi], calBlkMap[s0])
+						} else {
+							rw.setBranch(calBlkMap[cbi], calDataArg(cb.Cond), calBlkMap[s0], calBlkMap[s1])
+						}
+					}
+				case mir.TermReturn:
+					if cbi < len(cand.alwaysPanics) && cand.alwaysPanics[cbi] {
+						rw.setUnreachable(calBlkMap[cbi])
+						break
+					}
+					rm := entryMemAfterZero
+					if cb.TermMem != mir.NoValue {
+						rm = calMemArg(cb.TermMem)
+					}
+					rv := mir.NoValue
+					if cb.RetVal != mir.NoValue {
+						rv = calDataArg(cb.RetVal)
+						stampRetTupleType(rv)
+					}
+					retSites = append(retSites, retSite{blk: calBlkMap[cbi], retVal: rv, retMem: rm})
+					rw.setJump(calBlkMap[cbi], afterBB)
+				case mir.TermUnreachable:
 					rw.setUnreachable(calBlkMap[cbi])
-					break
 				}
-				rm := entryMemAfterZero
-				if cb.TermMem != mir.NoValue {
-					rm = calMemArg(cb.TermMem)
-				}
-				rv := mir.NoValue
-				if cb.RetVal != mir.NoValue {
-					rv = calDataArg(cb.RetVal)
-					stampRetTupleType(rv)
-				}
-				retSites = append(retSites, retSite{blk: calBlkMap[cbi], retVal: rv, retMem: rm})
-				rw.setJump(calBlkMap[cbi], afterBB)
-			case mir.TermUnreachable:
-				rw.setUnreachable(calBlkMap[cbi])
 			}
 		}
 
@@ -1561,6 +1967,9 @@ func inlineCallsIntoFunc(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, 
 				found := false
 				for oi, op := range cb.Preds {
 					if used[oi] || int(op) >= len(cand.inRPO) || !cand.inRPO[op] {
+						continue
+					}
+					if fs, ok := cand.coroForcedSucc[int(op)]; ok && int(fs) != cp.calBlk {
 						continue
 					}
 					if calBlkMap[op] == np && oi < len(origPhiArgs) {
@@ -1696,6 +2105,8 @@ func inlineCallsIntoFunc(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, 
 						inlineAtSite(vid, v, origArgs, cand)
 						if cand.isTinyLeaf {
 							addedVals += 4
+						} else if cand.isFreshCoro {
+							addedVals += cand.freshVals
 						} else {
 							addedVals += len(cand.fn.Values)
 						}
@@ -1725,6 +2136,8 @@ func inlineCallsIntoFunc(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, 
 						inlineAtSite(vid, v, origArgs, cand)
 						if cand.isTinyLeaf {
 							addedVals += 4
+						} else if cand.isFreshCoro {
+							addedVals += cand.freshVals
 						} else {
 							addedVals += len(cand.fn.Values)
 						}

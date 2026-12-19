@@ -658,6 +658,34 @@ func (rw *funcRewriter) lowerSliceAppend(v *mir.Value, origArgs []mir.ValueID) m
 	return slicePhi
 }
 
+// constSliceWidthDelta returns (K, true) when hiW - loW is algebraically equal
+// to a non-negative constant K (e.g. both constants, or hiW = loW + K).
+func constSliceWidthDelta(fn *mir.Func, loW, hiW mir.ValueID) (int64, bool) {
+	if fn == nil || int(loW) >= len(fn.Values) || int(hiW) >= len(fn.Values) {
+		return 0, false
+	}
+	lv := &fn.Values[loW]
+	hv := &fn.Values[hiW]
+	if lv.Op == mir.OpConstInt && hv.Op == mir.OpConstInt {
+		if hv.AuxInt >= lv.AuxInt {
+			return hv.AuxInt - lv.AuxInt, true
+		}
+		return 0, false
+	}
+	if hv.Op == mir.OpAdd {
+		hargs := fn.ValueArgs(hiW)
+		if len(hargs) == 2 {
+			if hargs[0] == loW && int(hargs[1]) < len(fn.Values) && fn.Values[hargs[1]].Op == mir.OpConstInt && fn.Values[hargs[1]].AuxInt >= 0 {
+				return fn.Values[hargs[1]].AuxInt, true
+			}
+			if hargs[1] == loW && int(hargs[0]) < len(fn.Values) && fn.Values[hargs[0]].Op == mir.OpConstInt && fn.Values[hargs[0]].AuxInt >= 0 {
+				return fn.Values[hargs[0]].AuxInt, true
+			}
+		}
+	}
+	return 0, false
+}
+
 func (rw *funcRewriter) lowerSliceSub(v *mir.Value, origArgs []mir.ValueID) mir.ValueID {
 	l := rw.l
 	baseOld := origArgs[0]
@@ -681,7 +709,16 @@ func (rw *funcRewriter) lowerSliceSub(v *mir.Value, origArgs []mir.ValueID) mir.
 	}
 	loW := rw.emitToWord(lo)
 	hiW := rw.emitToWord(hi)
-	newLen := rw.emit(mir.OpSub, l.tidInt, 0, "", 0, hiW, loW)
+	var newLen mir.ValueID
+	constWidth, hasConstWidth := constSliceWidthDelta(rw.fn, loW, hiW)
+	// Fold constant-width slices `s[lo : lo+K]` (K >= 0) directly to `ConstInt(K)`
+	// (valid after emitSubBounds checks `0 <= lo <= hi <= limit`, ruling out wrap).
+	if hasConstWidth && constWidth >= 0 {
+		newLen = rw.emitConstInt(l.tidInt, constWidth)
+	} else {
+		newLen = rw.emit(mir.OpSub, l.tidInt, 0, "", 0, hiW, loW)
+	}
+	nonEmpty := hasConstWidth && constWidth > 0
 
 	hasMaxCap := len(origArgs) >= 4
 	var maxCap mir.ValueID = mir.NoValue
@@ -764,8 +801,11 @@ func (rw *funcRewriter) lowerSliceSub(v *mir.Value, origArgs []mir.ValueID) mir.
 		}
 		newCap := rw.emit(mir.OpSub, l.tidInt, 0, "", 0, oldCap, loW)
 		offPtr := rw.emitPtrIndex(base, loW, elemTid)
-		isZeroCap := rw.emit(mir.OpCmpEq, l.tidBool, 0, "", 0, newCap, rw.emitConstInt(l.tidInt, 0))
-		newPtr := rw.emitSelect(isZeroCap, base, offPtr, l.tidUnsafePtr)
+		newPtr := offPtr
+		if !nonEmpty {
+			isZeroCap := rw.emit(mir.OpCmpEq, l.tidBool, 0, "", 0, newCap, rw.emitConstInt(l.tidInt, 0))
+			newPtr = rw.emitSelect(isZeroCap, base, offPtr, l.tidUnsafePtr)
+		}
 		resTid := v.Type
 		if resTid == 0 {
 			resTid = l.sliceU8Tid()
@@ -777,8 +817,11 @@ func (rw *funcRewriter) lowerSliceSub(v *mir.Value, origArgs []mir.ValueID) mir.
 		baseLen := rw.emitFieldExtract(base, 1, l.tidInt)
 		emitSubBounds(baseLen, true)
 		offPtr := rw.emitByteGEP(basePtr, loW, true)
-		isEmpty := rw.emit(mir.OpCmpEq, l.tidBool, 0, "", 0, newLen, rw.emitConstInt(l.tidInt, 0))
-		newPtr := rw.emitSelect(isEmpty, basePtr, offPtr, l.tidUnsafePtr)
+		newPtr := offPtr
+		if !nonEmpty {
+			isEmpty := rw.emit(mir.OpCmpEq, l.tidBool, 0, "", 0, newLen, rw.emitConstInt(l.tidInt, 0))
+			newPtr = rw.emitSelect(isEmpty, basePtr, offPtr, l.tidUnsafePtr)
+		}
 		resTid := v.Type
 		if resTid == 0 {
 			resTid = l.tidString
@@ -825,8 +868,11 @@ func (rw *funcRewriter) lowerSliceSub(v *mir.Value, origArgs []mir.ValueID) mir.
 		}
 		newCap := rw.emit(mir.OpSub, l.tidInt, 0, "", 0, oldCap, loW)
 		offPtr := rw.emitPtrIndex(basePtr, loW, elemTid)
-		isZeroCap := rw.emit(mir.OpCmpEq, l.tidBool, 0, "", 0, newCap, rw.emitConstInt(l.tidInt, 0))
-		newPtr := rw.emitSelect(isZeroCap, basePtr, offPtr, l.tidUnsafePtr)
+		newPtr := offPtr
+		if !nonEmpty {
+			isZeroCap := rw.emit(mir.OpCmpEq, l.tidBool, 0, "", 0, newCap, rw.emitConstInt(l.tidInt, 0))
+			newPtr = rw.emitSelect(isZeroCap, basePtr, offPtr, l.tidUnsafePtr)
+		}
 		resTid := v.Type
 		if resTid == 0 {
 			resTid = baseTid
