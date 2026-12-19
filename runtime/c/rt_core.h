@@ -506,6 +506,8 @@ LLGO2_RT_EXT bool llgo2_sjlj_panic_snap_match(void** cursor, uintptr_t next_fp, 
 void  __llgo2_coro_pool_lock(void);
 void  __llgo2_coro_pool_unlock(void);
 int64_t __llgo2_pc_file_line(uintptr_t pc, char* file_out, int64_t file_cap, int64_t* line_out, uintptr_t* entry_out);
+int64_t __llgo2_pc_inl_count(uintptr_t pc);
+int64_t __llgo2_pc_inl_frame(uintptr_t pc, int64_t idx, char* func_out, int64_t func_cap, int64_t* func_len_out, char* file_out, int64_t file_cap, int64_t* line_out);
 int32_t __llgo2_reflect_add_off(void* ptr);
 void* __llgo2_reflect_resolve_off(void* base, int32_t off);
 void  __llgo2_rtti_materialize(void);

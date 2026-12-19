@@ -33,6 +33,8 @@ typedef struct {
     uint32_t         ndirs;
     llgo2_pcln_file* files;
     uint32_t         nfiles;
+    const char**     inl_syms;
+    uint32_t         ninl_syms;
 } llgo2_pcln_pool;
 
 #if defined(__linux__)
@@ -244,6 +246,18 @@ static uint16_t pcln_intern_pool(const uint8_t* raw) {
             pool->nfiles = nfiles;
         }
     }
+    uint32_t ninl_syms = 0;
+    memcpy(&ninl_syms, fp, 4); fp += 4;
+    if (ninl_syms > 0) {
+        pool->inl_syms = (const char**)malloc(ninl_syms * sizeof(const char*));
+        if (pool->inl_syms) {
+            for (uint32_t i = 0; i < ninl_syms; i++) {
+                pool->inl_syms[i] = (const char*)fp;
+                fp += strlen((const char*)fp) + 1;
+            }
+            pool->ninl_syms = ninl_syms;
+        }
+    }
     return (uint16_t)(g_pcln_npools++);
 }
 
@@ -452,7 +466,9 @@ LLGO2_COLD_SIZE int64_t __llgo2_pc_file_line(uintptr_t pc, char* file_out, int64
             uint8_t b = *p++;
             if (b == 0) break;
             if (b == 1) {
-                pending_file_idx = (uint32_t)llgo2_read_uleb128(&p);
+                uint32_t fi = (uint32_t)llgo2_read_uleb128(&p);
+                if (fi == 0) break; // [0x01, 0x00] ends line stream; InlTree follows
+                pending_file_idx = fi;
                 continue;
             }
             uint64_t pc_steps = 0;
@@ -479,6 +495,180 @@ LLGO2_COLD_SIZE int64_t __llgo2_pc_file_line(uintptr_t pc, char* file_out, int64
     if (line_out) *line_out = cur_line;
     if (entry_out) *entry_out = e->start;
     return pcln_format_file(e->pool_idx, cur_file_idx, file_out, file_cap);
+}
+
+typedef struct {
+    int32_t  parent;
+    uint32_t func_idx;
+    uint32_t file_idx;
+    uint32_t call_line;
+} llgo2_pcln_inl_node;
+
+static const uint8_t* pcln_find_inltree(const llgo2_pcln_entry* e) {
+    if (!e || !e->stream) return NULL;
+    const uint8_t* p = e->stream;
+    (void)llgo2_read_uleb128(&p); // initial file_idx
+    (void)llgo2_read_uleb128(&p); // initial line
+    for (;;) {
+        uint8_t b = *p++;
+        if (b == 0) return NULL;
+        if (b == 1) {
+            uint32_t fi = (uint32_t)llgo2_read_uleb128(&p);
+            if (fi == 0) return p; // InlTree payload starts right here
+            continue;
+        }
+        if (b >= 0x20u) {
+            continue;
+        } else if (b == 0x1Fu) {
+            (void)llgo2_read_uleb128(&p);
+            (void)llgo2_read_sleb128(&p);
+        } else {
+            (void)llgo2_read_sleb128(&p);
+        }
+    }
+}
+
+static int64_t pcln_lookup_inl_chain(
+    const llgo2_pcln_entry* e,
+    uintptr_t pc,
+    llgo2_pcln_inl_node* stack_nodes,
+    uint32_t stack_cap,
+    llgo2_pcln_inl_node** heap_nodes_out,
+    uint32_t* chain_out,
+    uint32_t max_depth) {
+    *heap_nodes_out = NULL;
+    const uint8_t* p = pcln_find_inltree(e);
+    if (!p) return 0;
+    uint32_t nnodes = (uint32_t)llgo2_read_uleb128(&p);
+    if (nnodes == 0 || nnodes > 65536u) return 0;
+    llgo2_pcln_inl_node* nodes = stack_nodes;
+    if (nnodes > stack_cap) {
+        nodes = (llgo2_pcln_inl_node*)malloc((size_t)nnodes * sizeof(llgo2_pcln_inl_node));
+        if (!nodes) return 0;
+        *heap_nodes_out = nodes;
+    }
+    for (uint32_t i = 0; i < nnodes; i++) {
+        uint32_t p1 = (uint32_t)llgo2_read_uleb128(&p);
+        nodes[i].parent = (int32_t)p1 - 1;
+        nodes[i].func_idx = (uint32_t)llgo2_read_uleb128(&p);
+        nodes[i].file_idx = (uint32_t)llgo2_read_uleb128(&p);
+        nodes[i].call_line = (uint32_t)llgo2_read_uleb128(&p);
+    }
+    uint32_t nranges = (uint32_t)llgo2_read_uleb128(&p);
+    uint32_t rel = (uint32_t)(pc - e->start);
+    uint32_t cur_lo = 0;
+    int32_t matched = -1;
+    for (uint32_t i = 0; i < nranges; i++) {
+        uint32_t lo_delta = (uint32_t)(llgo2_read_uleb128(&p) << LLGO2_PCLN_PC_SHIFT);
+        uint32_t rg_len = (uint32_t)(llgo2_read_uleb128(&p) << LLGO2_PCLN_PC_SHIFT);
+        uint32_t node_idx = (uint32_t)llgo2_read_uleb128(&p);
+        cur_lo += lo_delta;
+        if (rel < cur_lo) break;
+        if (rel < cur_lo + rg_len && node_idx < nnodes) {
+            matched = (int32_t)node_idx;
+            break;
+        }
+    }
+    if (matched < 0) return 0;
+    int64_t depth = 0;
+    int32_t cur = matched;
+    while (cur >= 0 && (uint32_t)cur < nnodes && (uint32_t)depth < max_depth) {
+        if (chain_out) chain_out[depth] = (uint32_t)cur;
+        depth++;
+        int32_t next = nodes[cur].parent;
+        if (next >= cur) break; // prevent cycle on malformed data
+        cur = next;
+    }
+    return depth;
+}
+
+LLGO2_COLD_SIZE int64_t __llgo2_pc_inl_count(uintptr_t pc) {
+    if (!pc) return 0;
+    llgo2_pcln_ensure_init();
+    const llgo2_pcln_entry* e = pcln_find_entry(pc);
+    if (!e || !e->stream) return 0;
+    llgo2_pcln_inl_node stack_nodes[64];
+    llgo2_pcln_inl_node* heap_nodes = NULL;
+    int64_t depth = pcln_lookup_inl_chain(e, pc, stack_nodes, 64u, &heap_nodes, NULL, 32u);
+    if (heap_nodes) free(heap_nodes);
+    return depth;
+}
+
+extern const char* const __llgo2_main_pkg_prefix;
+
+LLGO2_COLD_SIZE int64_t __llgo2_pc_inl_frame(
+    uintptr_t pc,
+    int64_t idx,
+    char* func_out,
+    int64_t func_cap,
+    int64_t* func_len_out,
+    char* file_out,
+    int64_t file_cap,
+    int64_t* line_out) {
+    if (func_len_out) *func_len_out = 0;
+    if (line_out) *line_out = 0;
+    if (func_out && func_cap > 0) func_out[0] = '\0';
+    if (file_out && file_cap > 0) file_out[0] = '\0';
+    if (!pc || idx < 0) return 0;
+    llgo2_pcln_ensure_init();
+    const llgo2_pcln_entry* e = pcln_find_entry(pc);
+    if (!e || !e->stream) return 0;
+    llgo2_pcln_inl_node stack_nodes[64];
+    llgo2_pcln_inl_node* heap_nodes = NULL;
+    uint32_t chain[32];
+    int64_t depth = pcln_lookup_inl_chain(e, pc, stack_nodes, 64u, &heap_nodes, chain, 32u);
+    llgo2_pcln_inl_node* nodes = heap_nodes ? heap_nodes : stack_nodes;
+    int64_t file_len = 0;
+    if (depth > 0 && idx <= depth) {
+        if (idx < depth) {
+            const llgo2_pcln_inl_node* nd = &nodes[chain[idx]];
+            if (e->pool_idx < g_pcln_npools && nd->func_idx < g_pcln_pools[e->pool_idx].ninl_syms &&
+                func_out && func_cap > 0) {
+                const char* fn = g_pcln_pools[e->pool_idx].inl_syms[nd->func_idx];
+                if (fn) {
+                    const char* mp = __llgo2_main_pkg_prefix;
+                    int64_t n = 0;
+                    if (mp && mp[0]) {
+                        size_t mplen = strlen(mp);
+                        if (strncmp(fn, mp, mplen) == 0) {
+                            const char* rest = fn + mplen;
+                            size_t rlen = strlen(rest);
+                            int64_t tot = (int64_t)(5u + rlen);
+                            if (tot >= func_cap) tot = func_cap - 1;
+                            if (tot >= 5) {
+                                memcpy(func_out, "main.", 5);
+                                if (tot > 5) memcpy(func_out + 5, rest, (size_t)(tot - 5));
+                            } else if (tot > 0) {
+                                memcpy(func_out, "main.", (size_t)tot);
+                            }
+                            n = tot;
+                        }
+                    }
+                    if (n == 0) {
+                        n = (int64_t)strlen(fn);
+                        if (n >= func_cap) n = func_cap - 1;
+                        if (n > 0) memcpy(func_out, fn, (size_t)n);
+                    }
+                    func_out[n] = '\0';
+                    if (func_len_out) *func_len_out = n;
+                }
+            }
+            if (idx == 0) {
+                file_len = __llgo2_pc_file_line(pc, file_out, file_cap, line_out, NULL);
+            } else {
+                const llgo2_pcln_inl_node* child = &nodes[chain[idx - 1]];
+                if (line_out) *line_out = (int64_t)child->call_line;
+                file_len = pcln_format_file(e->pool_idx, child->file_idx, file_out, file_cap);
+            }
+        } else {
+            // idx == depth: outermost physical function's call site for the top inlined frame.
+            const llgo2_pcln_inl_node* outermost = &nodes[chain[depth - 1]];
+            if (line_out) *line_out = (int64_t)outermost->call_line;
+            file_len = pcln_format_file(e->pool_idx, outermost->file_idx, file_out, file_cap);
+        }
+    }
+    if (heap_nodes) free(heap_nodes);
+    return file_len;
 }
 
 

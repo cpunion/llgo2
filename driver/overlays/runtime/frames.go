@@ -156,22 +156,83 @@ type Frame struct {
 	Entry    uintptr
 }
 
+const callersSkipSentinelMax uintptr = 63
+
 type Frames struct {
-	pcs []uintptr
-	idx int
+	pcs       []uintptr
+	idx       int
+	curRawPC  uintptr
+	curCallPC uintptr
+	inlDepth  int
+	inlCursor int
+	skipNext  int
 }
 
 func (ci *Frames) Next() (frame Frame, more bool) {
-	if ci == nil || ci.idx >= len(ci.pcs) {
+	if ci == nil {
 		return Frame{}, false
 	}
-	rawPC := ci.pcs[ci.idx]
-	ci.idx++
-	if rawPC == 0 {
-		return Frame{}, ci.idx < len(ci.pcs)
+	for ci.curRawPC == 0 {
+		if ci.idx >= len(ci.pcs) {
+			return Frame{}, false
+		}
+		rawPC := ci.pcs[ci.idx]
+		ci.idx++
+		if rawPC == 0 {
+			return Frame{}, ci.idx < len(ci.pcs)
+		}
+		if rawPC <= callersSkipSentinelMax {
+			ci.skipNext = int(rawPC)
+			continue
+		}
+		callPC := rawPC - 1
+		inlN := int(rtPCInlCount(callPC))
+		cursor := ci.skipNext
+		ci.skipNext = 0
+		if cursor > inlN {
+			cursor = inlN
+		}
+		ci.curRawPC = rawPC
+		ci.curCallPC = callPC
+		ci.inlDepth = inlN
+		ci.inlCursor = cursor
 	}
-	// Callers records return PCs; adjust by -1 to point inside the call instruction.
-	callPC := rawPC - 1
+
+	rawPC := ci.curRawPC
+	callPC := ci.curCallPC
+	if ci.inlCursor < ci.inlDepth {
+		var fnBuf [512]byte
+		var fBuf [512]byte
+		var fnLen int64
+		var ln int64
+		fLen := rtPCInlFrame(callPC, int64(ci.inlCursor), &fnBuf[0], int64(len(fnBuf)), &fnLen, &fBuf[0], int64(len(fBuf)), &ln)
+		fnName := ""
+		if fnLen > 0 {
+			fnName = cleanSymbolName(string(fnBuf[:fnLen]))
+		}
+		file := ""
+		if fLen > 0 {
+			file = string(fBuf[:fLen])
+		}
+		ci.inlCursor++
+		frame = Frame{
+			PC:       callPC,
+			Func:     nil,
+			Function: fnName,
+			File:     file,
+			Line:     int(ln),
+			Entry:    0,
+		}
+		return frame, true
+	}
+
+	// Outermost physical frame for rawPC.
+	inlDepth := ci.inlDepth
+	ci.curRawPC = 0
+	ci.curCallPC = 0
+	ci.inlDepth = 0
+	ci.inlCursor = 0
+
 	fn := FuncForPC(callPC)
 	name := ""
 	var entry uintptr
@@ -183,7 +244,21 @@ func (ci *Frames) Next() (frame Frame, more bool) {
 		if rawPC == entry {
 			callPC = rawPC
 		}
-		file, line = fn.FileLine(callPC)
+		if inlDepth > 0 {
+			var fnBuf [8]byte
+			var fBuf [512]byte
+			var fnLen int64
+			var ln int64
+			fLen := rtPCInlFrame(callPC, int64(inlDepth), &fnBuf[0], int64(len(fnBuf)), &fnLen, &fBuf[0], int64(len(fBuf)), &ln)
+			if fLen > 0 && ln > 0 {
+				file = string(fBuf[:fLen])
+				line = int(ln)
+			} else {
+				file, line = fn.FileLine(callPC)
+			}
+		} else {
+			file, line = fn.FileLine(callPC)
+		}
 	}
 	frame = Frame{
 		PC:       callPC,
@@ -201,11 +276,11 @@ func Callers(skip int, pc []uintptr) int {
 	if len(pc) == 0 {
 		return 0
 	}
-	start := skip
-	if start < 0 {
-		start = 0
+	remSkip := skip
+	if remSkip < 0 {
+		remSkip = 0
 	}
-	need := start + len(pc)
+	need := remSkip + len(pc)
 	var rawBuf [128]uintptr
 	var raw []uintptr
 	if need <= len(rawBuf) {
@@ -214,15 +289,29 @@ func Callers(skip int, pc []uintptr) int {
 		raw = make([]uintptr, need)
 	}
 	n := int(rtBacktrace(&raw[0], int64(need)))
-	if start >= n {
-		return 0
+	out := 0
+	for i := 0; i < n && out < len(pc); i++ {
+		rawPC := raw[i]
+		inlN := 0
+		if rawPC > callersSkipSentinelMax {
+			inlN = int(rtPCInlCount(rawPC - 1))
+		}
+		logical := 1 + inlN
+		if remSkip >= logical {
+			remSkip -= logical
+			continue
+		}
+		if remSkip > 0 {
+			if remSkip <= int(callersSkipSentinelMax) && out+1 < len(pc) {
+				pc[out] = uintptr(remSkip)
+				out++
+			}
+			remSkip = 0
+		}
+		pc[out] = rawPC
+		out++
 	}
-	copied := n - start
-	if copied > len(pc) {
-		copied = len(pc)
-	}
-	copy(pc[:copied], raw[start:start+copied])
-	return copied
+	return out
 }
 
 func CallersFrames(callers []uintptr) *Frames {
@@ -231,12 +320,52 @@ func CallersFrames(callers []uintptr) *Frames {
 
 //go:noinline
 func Caller(skip int) (pc uintptr, file string, line int, ok bool) {
-	var pcs [1]uintptr
-	if Callers(skip+2, pcs[:]) < 1 || pcs[0] == 0 {
-		return 0, "", 0, false
+	remSkip := skip + 1
+	if remSkip < 0 {
+		remSkip = 0
 	}
-	fr, _ := CallersFrames(pcs[:1]).Next()
-	return fr.PC, fr.File, fr.Line, true
+	need := remSkip + 4
+	var rawBuf [128]uintptr
+	var raw []uintptr
+	if need <= len(rawBuf) {
+		raw = rawBuf[:need]
+	} else {
+		raw = make([]uintptr, need)
+	}
+	n := int(rtBacktrace(&raw[0], int64(need)))
+	for i := 0; i < n; i++ {
+		rawPC := raw[i]
+		if rawPC == 0 {
+			return 0, "", 0, false
+		}
+		callPC := rawPC - 1
+		inlN := int(rtPCInlCount(callPC))
+		logical := 1 + inlN
+		if remSkip >= logical {
+			remSkip -= logical
+			continue
+		}
+		if inlN > 0 {
+			var fnBuf [8]byte
+			var fBuf [512]byte
+			var fnLen int64
+			var ln int64
+			fLen := rtPCInlFrame(callPC, int64(remSkip), &fnBuf[0], int64(len(fnBuf)), &fnLen, &fBuf[0], int64(len(fBuf)), &ln)
+			if fLen > 0 && ln > 0 {
+				return callPC, string(fBuf[:fLen]), int(ln), true
+			}
+		}
+		fn := FuncForPC(callPC)
+		if fn != nil {
+			if rawPC == fn.Entry() {
+				callPC = rawPC
+			}
+			f, l := fn.FileLine(callPC)
+			return callPC, f, l, true
+		}
+		return callPC, "", 0, true
+	}
+	return 0, "", 0, false
 }
 
 func appendStackStr(buf []byte, pos *int, s string) {
@@ -286,6 +415,28 @@ func formatFrameToBuf(buf []byte, pos *int, rawPC uintptr) {
 		return
 	}
 	callPC := rawPC - 1
+	inlN := int(rtPCInlCount(callPC))
+	for i := 0; i < inlN; i++ {
+		var fnBuf [512]byte
+		var fBuf [512]byte
+		var fnLen int64
+		var ln int64
+		fLen := rtPCInlFrame(callPC, int64(i), &fnBuf[0], int64(len(fnBuf)), &fnLen, &fBuf[0], int64(len(fBuf)), &ln)
+		name := "unknown"
+		if fnLen > 0 {
+			name = cleanSymbolName(string(fnBuf[:fnLen]))
+		}
+		appendStackStr(buf, pos, name)
+		appendStackStr(buf, pos, "()\n\t")
+		if fLen > 0 {
+			appendStackStr(buf, pos, string(fBuf[:fLen]))
+			appendStackStr(buf, pos, ":")
+			appendStackUint(buf, pos, uint64(ln))
+		} else {
+			appendStackStr(buf, pos, "<unknown>:0")
+		}
+		appendStackStr(buf, pos, "\n")
+	}
 	fn := FuncForPC(callPC)
 	name := "unknown"
 	file := ""
@@ -297,7 +448,21 @@ func formatFrameToBuf(buf []byte, pos *int, rawPC uintptr) {
 		if rawPC == entry {
 			callPC = rawPC
 		}
-		file, line = fn.FileLine(callPC)
+		if inlN > 0 {
+			var fnBuf [8]byte
+			var fBuf [512]byte
+			var fnLen int64
+			var ln int64
+			fLen := rtPCInlFrame(callPC, int64(inlN), &fnBuf[0], int64(len(fnBuf)), &fnLen, &fBuf[0], int64(len(fBuf)), &ln)
+			if fLen > 0 && ln > 0 {
+				file = string(fBuf[:fLen])
+				line = int(ln)
+			} else {
+				file, line = fn.FileLine(callPC)
+			}
+		} else {
+			file, line = fn.FileLine(callPC)
+		}
 	}
 	appendStackStr(buf, pos, name)
 	appendStackStr(buf, pos, "()\n\t")

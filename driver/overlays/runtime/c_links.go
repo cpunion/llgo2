@@ -396,6 +396,12 @@ func rtDladdrName(pc uintptr, out *byte, cap int64, entryOut *uintptr) int64
 //go:linkname rtPCFileLine C.__llgo2_pc_file_line
 func rtPCFileLine(pc uintptr, fileOut *byte, fileCap int64, lineOut *int64, entryOut *uintptr) int64
 
+//go:linkname rtPCInlCount C.__llgo2_pc_inl_count
+func rtPCInlCount(pc uintptr) int64
+
+//go:linkname rtPCInlFrame C.__llgo2_pc_inl_frame
+func rtPCInlFrame(pc uintptr, idx int64, funcOut *byte, funcCap int64, funcLenOut *int64, fileOut *byte, fileCap int64, lineOut *int64) int64
+
 //go:linkname rtCurGoroutineInfo C.__llgo2_cur_goroutine_info
 func rtCurGoroutineInfo(outGID *uint64, outCreatorGID *uint64, outCreatorPCs *uintptr)
 

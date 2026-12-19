@@ -2482,23 +2482,10 @@ int optimize_and_emit(llgo2_session* sess,
             sanPM.run(mod, MAM);
         }
 
-        if (!opts->debug_info) {
-            for (llvm::Function& F : mod) {
-                if (F.isDeclaration() || !F.getSubprogram()) continue;
-                for (llvm::BasicBlock& BB : F) {
-                    for (llvm::Instruction& I : BB) {
-                        if (llvm::DebugLoc dl = I.getDebugLoc()) {
-                            if (const llvm::DILocation* loc = dl.get(); loc && loc->getInlinedAt()) {
-                                while (const llvm::DILocation* ia = loc->getInlinedAt()) {
-                                    loc = ia;
-                                }
-                                I.setDebugLoc(llvm::DebugLoc(loc));
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        // Preserve DILocation inlinedAt chains even when !opts->debug_info so
+        // LLVM's LineTablesOnly DWARF emits DW_TAG_inlined_subroutine DIEs for
+        // backend/obj's compact InlTree (exact Go runtime.Caller/CallersFrames
+        // fidelity across -O2/-O3 inlining).
 
         if (opts->emit_ir) {
             std::string ir;

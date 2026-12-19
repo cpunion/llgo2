@@ -55,20 +55,36 @@ func EncodePCLN(files []string, funcs []PCLNFunc) []byte {
 	return encodeObjPCLN(p)
 }
 
+type pclnInlNode struct {
+	parent   int32  // -1 => physical function; >= 0 => index into pclnFunc.inlNodes
+	funcIdx  uint32 // index into objPCLN.inlSyms
+	fileIdx  uint32 // index into objPCLN.files
+	callLine uint32
+}
+
+type pclnInlRange struct {
+	loRelPC uint32
+	hiRelPC uint32
+	nodeIdx uint32 // innermost pclnInlNode index
+}
+
 type pclnFunc struct {
-	sym    string
-	size   uint32
-	rows   []pclnRow
-	sect   elf.SectionIndex
-	symIdx uint32
+	sym       string
+	size      uint32
+	rows      []pclnRow
+	inlNodes  []pclnInlNode
+	inlRanges []pclnInlRange
+	sect      elf.SectionIndex
+	symIdx    uint32
 }
 
 type objPCLN struct {
-	files []string
-	funcs []pclnFunc
+	files   []string
+	inlSyms []string
+	funcs   []pclnFunc
 }
 
-const pclnCacheMagic = "LPCLN1\x00\x03"
+const pclnCacheMagic = "LPCLN1\x00\x04"
 
 func loadOrExtractObjPCLN(objPath, goos string) (*objPCLN, error) {
 	cachePath := objPath + ".pcln"
@@ -114,6 +130,10 @@ func encodeObjPCLN(p *objPCLN) []byte {
 	for _, f := range p.files {
 		putStr(f)
 	}
+	putU32(uint32(len(p.inlSyms)))
+	for _, s := range p.inlSyms {
+		putStr(s)
+	}
 	putU32(uint32(len(p.funcs)))
 	for _, fn := range p.funcs {
 		putStr(fn.sym)
@@ -123,6 +143,19 @@ func encodeObjPCLN(p *objPCLN) []byte {
 			putU32(r.relPC)
 			putU32(r.fileIdx)
 			putU32(r.line)
+		}
+		putU32(uint32(len(fn.inlNodes)))
+		for _, nd := range fn.inlNodes {
+			putU32(uint32(nd.parent + 1))
+			putU32(nd.funcIdx)
+			putU32(nd.fileIdx)
+			putU32(nd.callLine)
+		}
+		putU32(uint32(len(fn.inlRanges)))
+		for _, rg := range fn.inlRanges {
+			putU32(rg.loRelPC)
+			putU32(rg.hiRelPC)
+			putU32(rg.nodeIdx)
 		}
 	}
 	return b.Bytes()
@@ -162,6 +195,18 @@ func decodeObjPCLN(data []byte) (*objPCLN, bool) {
 		}
 		out.files[i] = s
 	}
+	nis, ok := getU32()
+	if !ok {
+		return nil, false
+	}
+	out.inlSyms = make([]string, nis)
+	for i := uint32(0); i < nis; i++ {
+		s, ok := getStr()
+		if !ok {
+			return nil, false
+		}
+		out.inlSyms[i] = s
+	}
 	nfn, ok := getU32()
 	if !ok {
 		return nil, false
@@ -190,7 +235,42 @@ func decodeObjPCLN(data []byte) (*objPCLN, bool) {
 			}
 			rows[j] = pclnRow{relPC: rpc, fileIdx: fi, line: ln}
 		}
-		out.funcs[i] = pclnFunc{sym: sym, size: sz, rows: rows}
+		nn, ok := getU32()
+		if !ok {
+			return nil, false
+		}
+		var inlNodes []pclnInlNode
+		if nn > 0 {
+			inlNodes = make([]pclnInlNode, nn)
+			for j := uint32(0); j < nn; j++ {
+				p1, ok1 := getU32()
+				fnIdx, ok2 := getU32()
+				flIdx, ok3 := getU32()
+				cln, ok4 := getU32()
+				if !ok1 || !ok2 || !ok3 || !ok4 {
+					return nil, false
+				}
+				inlNodes[j] = pclnInlNode{parent: int32(p1) - 1, funcIdx: fnIdx, fileIdx: flIdx, callLine: cln}
+			}
+		}
+		nrg, ok := getU32()
+		if !ok {
+			return nil, false
+		}
+		var inlRanges []pclnInlRange
+		if nrg > 0 {
+			inlRanges = make([]pclnInlRange, nrg)
+			for j := uint32(0); j < nrg; j++ {
+				lo, ok1 := getU32()
+				hi, ok2 := getU32()
+				ni, ok3 := getU32()
+				if !ok1 || !ok2 || !ok3 {
+					return nil, false
+				}
+				inlRanges[j] = pclnInlRange{loRelPC: lo, hiRelPC: hi, nodeIdx: ni}
+			}
+		}
+		out.funcs[i] = pclnFunc{sym: sym, size: sz, rows: rows, inlNodes: inlNodes, inlRanges: inlRanges}
 	}
 	return out, true
 }
@@ -216,19 +296,72 @@ func isGoPCLNSym(name string, isDarwin bool) bool {
 }
 
 type objTextSym struct {
-	name   string
-	sect   int
-	elfSec elf.SectionIndex
-	symIdx uint32
-	addr   uint64
-	size   uint64
-	keep   bool
-	rows   []pclnRow
+	name      string
+	sect      int
+	elfSec    elf.SectionIndex
+	symIdx    uint32
+	addr      uint64
+	size      uint64
+	keep      bool
+	rows      []pclnRow
+	inlNodes  []pclnInlNode
+	inlRanges []pclnInlRange
 }
 
-// populateObjPCLNFromDWARF walks all DWARF compile-unit line tables in dw,
-// maps each line entry to its owning symbol in addr-sorted syms, deduplicates
-// adjacent rows, and packs the kept functions into an objPCLN.
+type rawInlSpan struct {
+	lo      uint32
+	hi      uint32
+	nodeIdx uint32
+	depth   int
+}
+
+func flattenInlSpans(spans []rawInlSpan) []pclnInlRange {
+	if len(spans) == 0 {
+		return nil
+	}
+	pts := make([]uint32, 0, len(spans)*2)
+	for _, sp := range spans {
+		if sp.hi > sp.lo {
+			pts = append(pts, sp.lo, sp.hi)
+		}
+	}
+	if len(pts) < 2 {
+		return nil
+	}
+	sort.Slice(pts, func(i, j int) bool { return pts[i] < pts[j] })
+	uniq := pts[:0]
+	for _, p := range pts {
+		if len(uniq) == 0 || uniq[len(uniq)-1] != p {
+			uniq = append(uniq, p)
+		}
+	}
+	var out []pclnInlRange
+	for k := 0; k+1 < len(uniq); k++ {
+		lo, hi := uniq[k], uniq[k+1]
+		bestDepth := -1
+		var bestNode uint32
+		for _, sp := range spans {
+			if sp.lo <= lo && hi <= sp.hi && sp.depth > bestDepth {
+				bestDepth = sp.depth
+				bestNode = sp.nodeIdx
+			}
+		}
+		if bestDepth < 0 {
+			continue
+		}
+		if n := len(out); n > 0 && out[n-1].hiRelPC == lo && out[n-1].nodeIdx == bestNode {
+			out[n-1].hiRelPC = hi
+		} else {
+			out = append(out, pclnInlRange{loRelPC: lo, hiRelPC: hi, nodeIdx: bestNode})
+		}
+	}
+	return out
+}
+
+// populateObjPCLNFromDWARF walks all DWARF compile-unit line tables and
+// DW_TAG_inlined_subroutine trees in dw, maps each line entry and inlined
+// call site to its owning symbol in addr-sorted syms, deduplicates adjacent
+// rows, and packs the kept functions into an objPCLN.
 func populateObjPCLNFromDWARF(dw *dwarf.Data, syms []objTextSym, normalizeSlash bool) *objPCLN {
 	out := &objPCLN{}
 	fileMap := make(map[string]uint32)
@@ -244,6 +377,28 @@ func populateObjPCLNFromDWARF(dw *dwarf.Data, syms []objTextSym, normalizeSlash 
 		fileMap[f] = idx
 		return idx
 	}
+	inlSymMap := make(map[string]uint32)
+	internInlSym := func(s string) uint32 {
+		if idx, ok := inlSymMap[s]; ok {
+			return idx
+		}
+		idx := uint32(len(out.inlSyms))
+		out.inlSyms = append(out.inlSyms, s)
+		inlSymMap[s] = idx
+		return idx
+	}
+
+	dieName := func(e *dwarf.Entry) string {
+		if s, ok := e.Val(dwarf.AttrLinkageName).(string); ok && s != "" {
+			return s
+		}
+		if s, ok := e.Val(dwarf.AttrName).(string); ok && s != "" {
+			return s
+		}
+		return ""
+	}
+	cuOffs := make([]dwarf.Offset, 0, 4)
+	cuLineFiles := make(map[dwarf.Offset][]*dwarf.LineFile)
 
 	r := dw.Reader()
 	for {
@@ -255,10 +410,13 @@ func populateObjPCLNFromDWARF(dw *dwarf.Data, syms []objTextSym, normalizeSlash 
 			r.SkipChildren()
 			continue
 		}
+		cuOffs = append(cuOffs, ent.Offset)
 		lr, err := dw.LineReader(ent)
 		if err != nil || lr == nil {
+			r.SkipChildren()
 			continue
 		}
+		cuLineFiles[ent.Offset] = lr.Files()
 		var le dwarf.LineEntry
 		for {
 			err := lr.Next(&le)
@@ -292,6 +450,150 @@ func populateObjPCLNFromDWARF(dw *dwarf.Data, syms []objTextSym, normalizeSlash 
 			}
 			s.rows = append(s.rows, pclnRow{relPC: relPC, fileIdx: fidx, line: ln})
 		}
+		r.SkipChildren()
+	}
+
+	// Pass 2: Extract DW_TAG_inlined_subroutine trees per CU for kept functions.
+	subprogNames := make(map[dwarf.Offset]string, 128)
+	rNames := dw.Reader()
+	for {
+		ent, err := rNames.Next()
+		if err != nil || ent == nil {
+			break
+		}
+		if ent.Tag == dwarf.TagSubprogram {
+			if nm := dieName(ent); nm != "" {
+				subprogNames[ent.Offset] = nm
+			}
+		}
+	}
+
+	for _, cuOff := range cuOffs {
+		cuFiles := cuLineFiles[cuOff]
+		if len(cuFiles) == 0 {
+			continue
+		}
+		cr := dw.Reader()
+		cr.Seek(cuOff)
+		cuEnt, err := cr.Next()
+		if err != nil || cuEnt == nil || !cuEnt.Children {
+			continue
+		}
+		type stackEnt struct {
+			tag      dwarf.Tag
+			inlIdx   int32
+			inlDepth int
+		}
+		var stack []stackEnt
+		var curSym *objTextSym
+		var curSpans []rawInlSpan
+		flushSym := func() {
+			if curSym != nil && len(curSpans) > 0 {
+				curSym.inlRanges = flattenInlSpans(curSpans)
+			}
+			curSym = nil
+			curSpans = nil
+		}
+		for {
+			ent, err := cr.Next()
+			if err != nil || ent == nil {
+				break
+			}
+			if ent.Tag == 0 {
+				if len(stack) == 0 {
+					break // End of CU children
+				}
+				top := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				if top.tag == dwarf.TagSubprogram {
+					flushSym()
+				}
+				continue
+			}
+			curInlIdx := int32(-1)
+			curInlDepth := 0
+			if len(stack) > 0 {
+				curInlIdx = stack[len(stack)-1].inlIdx
+				curInlDepth = stack[len(stack)-1].inlDepth
+			}
+
+			switch ent.Tag {
+			case dwarf.TagSubprogram:
+				if curSym == nil {
+					if rgs, rerr := dw.Ranges(ent); rerr == nil && len(rgs) > 0 {
+						lo := rgs[0][0]
+						idx := sort.Search(len(syms), func(k int) bool { return syms[k].addr > lo }) - 1
+						if idx >= 0 && syms[idx].keep && lo >= syms[idx].addr && lo < syms[idx].addr+syms[idx].size {
+							curSym = &syms[idx]
+							curSpans = curSpans[:0]
+						}
+					}
+				}
+				if ent.Children {
+					stack = append(stack, stackEnt{tag: ent.Tag, inlIdx: -1, inlDepth: 0})
+				} else {
+					flushSym()
+				}
+			case dwarf.TagInlinedSubroutine:
+				nextIdx := curInlIdx
+				nextDepth := curInlDepth
+				if curSym != nil {
+					fnName := dieName(ent)
+					if fnName == "" {
+						if ao, ok := ent.Val(dwarf.AttrAbstractOrigin).(dwarf.Offset); ok {
+							fnName = subprogNames[ao]
+						}
+					}
+					var callFileIdx uint32
+					if cf, ok := ent.Val(dwarf.AttrCallFile).(int64); ok && cf > 0 && int(cf) < len(cuFiles) && cuFiles[cf] != nil {
+						callFileIdx = internFile(cuFiles[cf].Name)
+					}
+					var callLine uint32
+					if cl, ok := ent.Val(dwarf.AttrCallLine).(int64); ok && cl > 0 {
+						callLine = uint32(cl)
+					}
+					if fnName != "" {
+						nodeIdx := uint32(len(curSym.inlNodes))
+						curSym.inlNodes = append(curSym.inlNodes, pclnInlNode{
+							parent:   curInlIdx,
+							funcIdx:  internInlSym(fnName),
+							fileIdx:  callFileIdx,
+							callLine: callLine,
+						})
+						nextIdx = int32(nodeIdx)
+						nextDepth = curInlDepth + 1
+						if rgs, rerr := dw.Ranges(ent); rerr == nil {
+							sEnd := curSym.addr + curSym.size
+							for _, rg := range rgs {
+								lo, hi := rg[0], rg[1]
+								if lo < curSym.addr {
+									lo = curSym.addr
+								}
+								if hi > sEnd {
+									hi = sEnd
+								}
+								if hi > lo {
+									curSpans = append(curSpans, rawInlSpan{
+										lo:      uint32(lo - curSym.addr),
+										hi:      uint32(hi - curSym.addr),
+										nodeIdx: nodeIdx,
+										depth:   nextDepth,
+									})
+								}
+							}
+						}
+					}
+				}
+				if ent.Children {
+					stack = append(stack, stackEnt{tag: ent.Tag, inlIdx: nextIdx, inlDepth: nextDepth})
+				}
+			default:
+				if ent.Children {
+					stack = append(stack, stackEnt{tag: ent.Tag, inlIdx: curInlIdx, inlDepth: curInlDepth})
+				}
+			}
+		}
+		flushSym()
 	}
 
 	for i := range syms {
@@ -299,11 +601,13 @@ func populateObjPCLNFromDWARF(dw *dwarf.Data, syms []objTextSym, normalizeSlash 
 			continue
 		}
 		out.funcs = append(out.funcs, pclnFunc{
-			sym:    syms[i].name,
-			size:   uint32(syms[i].size),
-			rows:   syms[i].rows,
-			sect:   syms[i].elfSec,
-			symIdx: syms[i].symIdx,
+			sym:       syms[i].name,
+			size:      uint32(syms[i].size),
+			rows:      syms[i].rows,
+			inlNodes:  syms[i].inlNodes,
+			inlRanges: syms[i].inlRanges,
+			sect:      syms[i].elfSec,
+			symIdx:    syms[i].symIdx,
 		})
 	}
 	return out
@@ -445,10 +749,11 @@ func elfDWARFWithFuncSections(ef *elf.File, esyms []elf.Symbol, sectBase map[elf
 	info := readAndReloc(".debug_info")
 	line := readAndReloc(".debug_line")
 	str := readAndReloc(".debug_str")
+	ranges := readAndReloc(".debug_ranges")
 	if len(info) == 0 || len(line) == 0 {
 		return nil, nil
 	}
-	dw, err := dwarf.New(abbrev, nil, nil, info, line, nil, nil, str)
+	dw, err := dwarf.New(abbrev, nil, nil, info, line, nil, ranges, str)
 	if err != nil {
 		return nil, err
 	}
@@ -719,7 +1024,7 @@ func appendSleb128(dst []byte, v int64) []byte {
 	return dst
 }
 
-func encodePCLNStream(rows []pclnRow, globalFileIdxs []uint32, pcShift uint) []byte {
+func encodePCLNStream(rows []pclnRow, inlNodes []pclnInlNode, inlRanges []pclnInlRange, globalFileIdxs []uint32, pcShift uint) []byte {
 	if len(rows) == 0 {
 		return []byte{0}
 	}
@@ -759,7 +1064,40 @@ func encodePCLNStream(rows []pclnRow, globalFileIdxs []uint32, pcShift uint) []b
 		curPC += uint32(pcSteps << pcShift)
 		curLine = int64(r.line)
 	}
-	buf = append(buf, 0x00)
+	if len(inlNodes) == 0 || len(inlRanges) == 0 {
+		buf = append(buf, 0x00)
+		return buf
+	}
+	// Marker [0x01, 0x00] ends the line stream and introduces the compact InlTree.
+	buf = append(buf, 0x01, 0x00)
+	buf = appendUleb128(buf, uint64(len(inlNodes)))
+	for _, nd := range inlNodes {
+		var fIdx uint32
+		if int(nd.fileIdx) < len(globalFileIdxs) {
+			fIdx = globalFileIdxs[nd.fileIdx]
+		}
+		buf = appendUleb128(buf, uint64(nd.parent+1))
+		buf = appendUleb128(buf, uint64(nd.funcIdx))
+		buf = appendUleb128(buf, uint64(fIdx))
+		buf = appendUleb128(buf, uint64(nd.callLine))
+	}
+	buf = appendUleb128(buf, uint64(len(inlRanges)))
+	var prevLo uint32
+	alignMask := uint32((1 << pcShift) - 1)
+	for _, rg := range inlRanges {
+		lo := rg.loRelPC &^ alignMask
+		if lo < prevLo {
+			lo = prevLo
+		}
+		hi := (rg.hiRelPC + alignMask) &^ alignMask
+		if hi < lo {
+			hi = lo
+		}
+		buf = appendUleb128(buf, uint64((lo-prevLo)>>pcShift))
+		buf = appendUleb128(buf, uint64((hi-lo)>>pcShift))
+		buf = appendUleb128(buf, uint64(rg.nodeIdx))
+		prevLo = lo
+	}
 	return buf
 }
 
@@ -773,7 +1111,7 @@ func splitFileDirBase(path string) (string, string) {
 	return "", path
 }
 
-func encodePCLNFilePool(files []string) []byte {
+func encodePCLNFilePool(files []string, inlSyms []string) []byte {
 	// Deduplicate directories and find longest common prefix across non-empty dirs.
 	dirs := []string{""} // dirIdx 0 = empty dir
 	dirMap := map[string]uint32{"": 0}
@@ -835,6 +1173,11 @@ func encodePCLNFilePool(files []string) []byte {
 	for _, fe := range fents {
 		buf.Write(appendUleb128(nil, uint64(fe.dirIdx)))
 		buf.WriteString(fe.base)
+		buf.WriteByte(0)
+	}
+	putU32(uint32(len(inlSyms)))
+	for _, sym := range inlSyms {
+		buf.WriteString(sym)
 		buf.WriteByte(0)
 	}
 	return buf.Bytes()
@@ -911,7 +1254,7 @@ func encodeObjPCLNFuncs(p *objPCLN, goarch string) ([]byte, []pclnEncodedFunc) {
 		if isWrapperPCLNSym(fn.sym, hasResume) {
 			wrapBit = 0x40000000
 		}
-		if len(fn.rows) == 1 && fn.size < 0x40000000 {
+		if len(fn.rows) == 1 && len(fn.inlRanges) == 0 && fn.size < 0x40000000 {
 			fi := gIdxs[fn.rows[0].fileIdx]
 			ln := fn.rows[0].line
 			if fi < 4096 && ln < 0x80000 {
@@ -929,7 +1272,7 @@ func encodeObjPCLNFuncs(p *objPCLN, goarch string) ([]byte, []pclnEncodedFunc) {
 		funcs = append(funcs, pclnEncodedFunc{
 			sym:    fn.sym,
 			size:   (fn.size & 0x3FFFFFFF) | wrapBit,
-			stream: encodePCLNStream(fn.rows, gIdxs, pcShift),
+			stream: encodePCLNStream(fn.rows, fn.inlNodes, fn.inlRanges, gIdxs, pcShift),
 			sect:   fn.sect,
 			symIdx: fn.symIdx,
 		})
@@ -937,7 +1280,7 @@ func encodeObjPCLNFuncs(p *objPCLN, goarch string) ([]byte, []pclnEncodedFunc) {
 	if len(funcs) == 0 {
 		return nil, nil
 	}
-	return encodePCLNFilePool(files), funcs
+	return encodePCLNFilePool(files, p.inlSyms), funcs
 }
 
 // writeDarwinPCLNObj emits a self-contained Mach-O 64-bit relocatable object

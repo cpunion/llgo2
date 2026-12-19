@@ -1159,7 +1159,7 @@ int llgo2_compile_unit(llgo2_session* sess,
         if (fnLine == 0) fnLine = 1;
         llvm::DIFile* fnDIFile = getDIFile(fnFidx);
         std::unordered_map<uint32_t, llvm::DILexicalBlockFile*> lexFiles;
-        if (!is_synthetic_fn && dib && fnDIFile && diFuncTy && !avail_ext_syms.count(wf.name) && !llfn->getSubprogram()) {
+        if (!is_synthetic_fn && dib && fnDIFile && diFuncTy && !llfn->getSubprogram()) {
             sp = dib->createFunction(
                 fnDIFile, llfn->getName(), llfn->getName(), fnDIFile, fnLine, diFuncTy, fnLine,
                 llvm::DINode::FlagPrototyped, llvm::DISubprogram::SPFlagDefinition);
