@@ -9,6 +9,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -73,9 +75,21 @@ func HasImportC(sources []frontend.SourceFile) bool {
 }
 
 func fileImportsC(src string) bool {
+	if !strings.Contains(src, `"C"`) {
+		return false
+	}
+	fset := token.NewFileSet()
+	if f, err := parser.ParseFile(fset, "", src, parser.ImportsOnly); err == nil && f != nil {
+		for _, imp := range f.Imports {
+			if imp.Path != nil && imp.Path.Value == `"C"` {
+				return true
+			}
+		}
+		return false
+	}
 	for _, line := range strings.Split(src, "\n") {
 		t := strings.TrimSpace(line)
-		if t == `import "C"` || strings.HasPrefix(t, `import "C" `) || strings.HasPrefix(t, `import "C"//`) {
+		if t == `import "C"` || strings.HasPrefix(t, `import "C" `) || strings.HasPrefix(t, `import "C"//`) || t == `"C"` {
 			return true
 		}
 	}

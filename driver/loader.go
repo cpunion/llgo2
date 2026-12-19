@@ -693,6 +693,64 @@ func normalizeGoVer(v string) string {
 	return "go" + v
 }
 
+// goVersionForDir returns the `go X.Y` language version declared by the
+// enclosing go.mod of dir when dir belongs to a separate dependency module
+// (e.g. a Go 1.24 dependency imported by a Go 1.13 root module).
+func (l *Loader) goVersionForDir(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	cleanDir := filepath.Clean(dir)
+	rootDir := ""
+	if l.Mod != nil && l.Mod.RootDir != "" {
+		rootDir = filepath.Clean(l.Mod.RootDir)
+	}
+	if rootDir != "" && (cleanDir == rootDir || strings.HasPrefix(cleanDir, rootDir+string(filepath.Separator))) {
+		return ""
+	}
+	l.dirGoVerMu.Lock()
+	if v, ok := l.dirGoVer[cleanDir]; ok {
+		l.dirGoVerMu.Unlock()
+		return v
+	}
+	l.dirGoVerMu.Unlock()
+
+	cur := cleanDir
+	foundVer := ""
+	for {
+		gm := filepath.Join(cur, "go.mod")
+		if info, err := parseGoModFile(cur); err == nil && info != nil {
+			// Check whether the file actually declares a `go` directive (parseGoModFile
+			// defaults to go1.26 when omitted, so scan quickly for an explicit `go ` line).
+			if raw, rerr := os.ReadFile(gm); rerr == nil {
+				for _, line := range strings.Split(string(raw), "\n") {
+					if idx := strings.Index(line, "//"); idx >= 0 {
+						line = line[:idx]
+					}
+					fields := strings.Fields(line)
+					if len(fields) >= 2 && fields[0] == "go" {
+						foundVer = normalizeGoVer(fields[1])
+						break
+					}
+				}
+			}
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	l.dirGoVerMu.Lock()
+	if l.dirGoVer == nil {
+		l.dirGoVer = make(map[string]string)
+	}
+	l.dirGoVer[cleanDir] = foundVer
+	l.dirGoVerMu.Unlock()
+	return foundVer
+}
+
 // Loader discovers local module packages and GOROOT standard library packages
 // in topological dependency order using pure Go 1.20 stdlib (zero x/tools dep).
 type Loader struct {
@@ -705,6 +763,8 @@ type Loader struct {
 	Exp          *exportcache.Store // Optional scan & API cache
 	ForceRuntime bool               // Force loading "runtime" even for zero-stdlib packages
 	tagFP        string
+	dirGoVerMu   sync.Mutex
+	dirGoVer     map[string]string
 }
 
 // NewLoader builds a pure-Go package graph loader for mod, goroot, and target.
@@ -1224,6 +1284,8 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 	pkgGoVer := l.Mod.GoVersion
 	if isStd {
 		pkgGoVer = l.stdGoVersion()
+	} else if depVer := l.goVersionForDir(dir); depVer != "" {
+		pkgGoVer = depVer
 	}
 	// Fast path: when no overlays target dir and directory mtime matches cached
 	// scan entry, skip os.ReadDir, build-tag checks, and AST import parsing!

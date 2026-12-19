@@ -835,5 +835,12 @@ func RewriteCgo1Go(src string) string {
 		pos = ed.end
 	}
 	out.WriteString(src[pos:])
-	return out.String()
+	res := out.String()
+	// Unwrapping `_cgoCheckPointer` IIFEs can remove the sole reference to cgo's
+	// synthetic `import _cgo_unsafe "unsafe"` alias; pin it with a blank var so
+	// Go typechecking never fails with "imported and not used".
+	if strings.Contains(res, `_cgo_unsafe "unsafe"`) && !strings.Contains(res, "_cgo_unsafe.") {
+		res += "\nvar _ = _cgo_unsafe.Pointer(nil)\n"
+	}
+	return res
 }
