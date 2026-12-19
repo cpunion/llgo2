@@ -72,6 +72,7 @@ type crossPkgInlineIndex struct {
 	uniqueIfaceDecls     map[string]*uniqueIfaceTarget     // key: concrete method sym -> declaring package/summary
 	factoryIfaceMethods  map[string]map[string]string      // key: factory func sym -> pass.CanonicalIfaceSlotKey -> concrete method sym
 	inlineables          map[string]*inlineCandidate
+	callerSensitive      map[string]bool
 	fingerprint          string
 }
 
@@ -186,9 +187,10 @@ func buildCrossPkgInlineIndex(
 		}
 	}
 	// Functions transitively calling runtime.Caller/Callers depend on physical
-	// stack-frame depth; exclude them from cross-package inlining so skip counts
-	// stay exact without needing virtual inline frame expansion.
+	// stack-frame depth; exclude them from cross-package inlining and mark them
+	// HasCallerIntrospect so backend inliners preserve exact skip counts.
 	callerSensitive := computeCallerSensitiveSyms(spCands)
+	idx.callerSensitive = callerSensitive
 	for sym := range callerSensitive {
 		delete(idx.inlineables, sym)
 	}

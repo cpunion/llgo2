@@ -21,6 +21,40 @@ type pclnRow struct {
 	line    uint32
 }
 
+// PCLNRow is an exported PC-to-(file, line) entry for precomputed backend PCLN tables.
+type PCLNRow struct {
+	RelPC   uint32
+	FileIdx uint32
+	Line    uint32
+}
+
+// PCLNFunc is an exported per-function PC-line descriptor for precomputed backend PCLN tables.
+type PCLNFunc struct {
+	Sym  string
+	Size uint32
+	Rows []PCLNRow
+}
+
+// EncodePCLN serializes precomputed files and function PC-line rows into
+// llgo2's LPCLN1 binary format (written next to .o as <obj>.pcln).
+func EncodePCLN(files []string, funcs []PCLNFunc) []byte {
+	if len(funcs) == 0 {
+		return nil
+	}
+	p := &objPCLN{
+		files: files,
+		funcs: make([]pclnFunc, len(funcs)),
+	}
+	for i, fn := range funcs {
+		rows := make([]pclnRow, len(fn.Rows))
+		for j, r := range fn.Rows {
+			rows[j] = pclnRow{relPC: r.RelPC, fileIdx: r.FileIdx, line: r.Line}
+		}
+		p.funcs[i] = pclnFunc{sym: fn.Sym, size: fn.Size, rows: rows}
+	}
+	return encodeObjPCLN(p)
+}
+
 type pclnFunc struct {
 	sym    string
 	size   uint32
@@ -168,8 +202,12 @@ func isGoPCLNSym(name string, isDarwin bool) bool {
 	if isDarwin && strings.HasPrefix(name, "_") {
 		name = name[1:]
 	}
+	if name == "__llgo2_coro_call_resume" || name == "__llgo2_coro_call_resume2" {
+		return true
+	}
 	if name == "main" || strings.HasPrefix(name, "__llgo2_") || strings.HasPrefix(name, "_llgo2_") ||
-		strings.HasPrefix(name, "llgo2_") || strings.HasPrefix(name, "ltmp") ||
+		(strings.HasPrefix(name, "llgo2_") && !strings.HasPrefix(name, "llgo2_testmain")) ||
+		strings.HasPrefix(name, "ltmp") ||
 		strings.HasPrefix(name, "l_") || strings.HasPrefix(name, "L") {
 		return false
 	}
@@ -803,6 +841,10 @@ func encodePCLNFilePool(files []string) []byte {
 }
 
 func isWrapperPCLNSym(name string, hasResume map[string]bool) bool {
+	clean := strings.TrimPrefix(name, "_")
+	if clean == "__llgo2_coro_call_resume" || clean == "__llgo2_coro_call_resume2" {
+		return true
+	}
 	if strings.HasSuffix(name, "$iface") ||
 		strings.HasSuffix(name, "$tfn") ||
 		strings.HasSuffix(name, "$bound") ||

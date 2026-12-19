@@ -54,6 +54,7 @@ type bInst struct {
 	arg0     int32
 	arg1     int32
 	poolArgs []int32
+	srcLine  uint32
 }
 
 type bParam struct {
@@ -89,6 +90,7 @@ type bTerm struct {
 	retTy       uint16        // btInvoke / btInvokeIndirect result KIR type
 	switchVal   int32         // btSwitch scrutinee (TyI64)
 	switchCases []bSwitchCase // btSwitch dense cases
+	srcLine     uint32
 }
 
 type bBlock struct {
@@ -179,6 +181,7 @@ type funcEmitter struct {
 	bbConstBB      int
 	bbConstInt     map[constIntKey]int32
 	bbNullPtr      int32
+	curLine        uint32
 }
 
 type constIntKey struct {
@@ -1149,6 +1152,32 @@ func (fe *funcEmitter) finalize() {
 		bmap[bb] = i
 	}
 
+	// Go semantics forbid sibling tail-call elimination on real Go functions so
+	// runtime.Caller / runtime.Callers / panic tracebacks preserve every Go frame
+	// (matching LLVM backend/llvm/cshim_emit.cpp). Compiler-generated forwarding
+	// trampolines keep sibling tail calls enabled.
+	if !fe.isTailWrapper() {
+		for _, bb := range order {
+			blk := fe.blocks[bb]
+			if blk.term.kind != btRet || len(blk.insts) == 0 {
+				continue
+			}
+			k := len(blk.insts) - 1
+			for k > 0 && blk.insts[k].kind == biPlain && blk.insts[k].op == OpRetVal {
+				k--
+			}
+			if blk.insts[k].kind == biCall && int(blk.insts[k].extra) != fe.fp.KirFuncIdx {
+				blk.insts = append(blk.insts, bInst{
+					vid:   fe.allocVid(),
+					kind:  biIntrin,
+					op:    OpIntrin,
+					ty:    TyVoid,
+					extra: IntrinAsmBarrier,
+				})
+			}
+		}
+	}
+
 	// Pass 1: assign final sequential ValIDs for every param, instruction, and terminator.
 	vmap := make([]int32, fe.nextVid)
 	for i := range vmap {
@@ -1248,6 +1277,13 @@ func (fe *funcEmitter) finalize() {
 	}
 
 	// Pass 2: materialize contiguous blocks and instructions.
+	var callSites []kovaCallSite
+	recordCall := func(callee string, srcLine uint32) {
+		if srcLine == 0 {
+			return
+		}
+		callSites = append(callSites, kovaCallSite{callee: callee, pos: srcLine})
+	}
 	for _, bb := range order {
 		blk := fe.blocks[bb]
 		bStart := uint32(len(kf.Insts))
@@ -1258,6 +1294,11 @@ func (fe *funcEmitter) finalize() {
 			emitOneInst(ins)
 		}
 		for _, ins := range blk.insts {
+			if ins.kind == biCall && int(ins.extra) < len(fe.e.mod.Funcs) {
+				recordCall(fe.e.mod.Funcs[ins.extra].Name, ins.srcLine)
+			} else if ins.kind == biCallInd {
+				recordCall("", ins.srcLine)
+			}
 			emitOneInst(ins)
 		}
 		t := &blk.term
@@ -1275,6 +1316,9 @@ func (fe *funcEmitter) finalize() {
 			)
 			kf.Insts = append(kf.Insts, makeInst(OpBr, FlagNone, TyVoid, 0, remap(t.cond), descSt))
 		case btInvoke:
+			if t.calleeIdx >= 0 && t.calleeIdx < len(fe.e.mod.Funcs) {
+				recordCall(fe.e.mod.Funcs[t.calleeIdx].Name, t.srcLine)
+			}
 			nSt := pushPool(t.args0)
 			uSt := pushPool(t.args1)
 			callSt := pushPool(t.callArgs)
@@ -1284,6 +1328,7 @@ func (fe *funcEmitter) finalize() {
 			)
 			kf.Insts = append(kf.Insts, makeInst(OpInvoke, FlagNone, t.retTy, uint16(t.calleeIdx), callSt, int32(len(t.callArgs))))
 		case btInvokeIndirect:
+			recordCall("", t.srcLine)
 			nSt := pushPool(t.args0)
 			uSt := pushPool(t.args1)
 			callSt := pushPool(t.callArgs)
@@ -1311,4 +1356,43 @@ func (fe *funcEmitter) finalize() {
 			ParamCount: uint32(len(blk.params)),
 		})
 	}
+	if fe.e.fnDebug != nil {
+		var declPos uint32
+		if fe.fn != nil && fe.fn.Line != 0 {
+			declPos = fe.fn.Line
+		}
+		if declPos == 0 {
+			for i := range fe.fn.Values {
+				if fe.fn.Values[i].Line != 0 {
+					declPos = fe.fn.Values[i].Line
+					break
+				}
+			}
+		}
+		fe.e.fnDebug[kf.Name] = &kovaFnDebug{
+			declPos:   declPos,
+			callSites: callSites,
+		}
+	}
+}
+
+func (fe *funcEmitter) isTailWrapper() bool {
+	if fe.decl != nil && fe.decl.Synthetic {
+		return true
+	}
+	name := fe.fn.Name
+	if strings.HasSuffix(name, "$iface") ||
+		strings.HasSuffix(name, "$thunk") ||
+		strings.HasSuffix(name, "$bound") ||
+		strings.HasSuffix(name, "$tfn") ||
+		strings.HasSuffix(name, "$cl") ||
+		strings.HasSuffix(name, "$gentry") ||
+		strings.HasSuffix(name, "$resume") {
+		return true
+	}
+	// Full-coro entry wrappers (F when companion F$resume exists) keep tail calls enabled.
+	if fe.e.declBySym[name+"$resume"] != nil || fe.e.definedSyms[name+"$resume"] {
+		return true
+	}
+	return false
 }

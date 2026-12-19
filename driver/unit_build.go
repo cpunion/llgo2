@@ -235,15 +235,16 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			hasClosureEnvBySym[sym] = true
 		}
 		fd := backend.FuncDecl{
-			Sym:           sym,
-			GoName:        goName,
-			ParamTypes:    fs.ParamTypes,
-			ResultTypes:   fs.ResultTypes,
-			LinkNamespace: fs.LinkNamespace,
-			VariadicC:     (fs.Flags & hir.FlagVariadicC) != 0,
-			IsExternal:    isExternal,
-			HasClosureEnv: hasEnv,
-			NoInline:      (fs.Flags & hir.FlagNoInline) != 0,
+			Sym:                 sym,
+			GoName:              goName,
+			ParamTypes:          fs.ParamTypes,
+			ResultTypes:         fs.ResultTypes,
+			LinkNamespace:       fs.LinkNamespace,
+			VariadicC:           (fs.Flags & hir.FlagVariadicC) != 0,
+			IsExternal:          isExternal,
+			HasClosureEnv:       hasEnv,
+			NoInline:            (fs.Flags & hir.FlagNoInline) != 0,
+			HasCallerIntrospect: inlineIdx != nil && inlineIdx.callerSensitive[sym],
 		}
 		if fd.VariadicC && len(fd.ParamTypes) > 0 {
 			fd.ParamTypes = fd.ParamTypes[:len(fd.ParamTypes)-1]
@@ -330,7 +331,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				}
 			}
 			mfn.Name = sym
-			mfn.NoInline = (fs.Flags & hir.FlagNoInline) != 0
+			mfn.NoInline = (fs.Flags & hir.FlagNoInline) != 0 || (inlineIdx != nil && inlineIdx.callerSensitive[sym])
 			if mir.VerifyEnabled() {
 				if err := mir.Verify(mfn); err != nil {
 					return nil, fmt.Errorf("MIR verification failed for %s: %w", sym, err)

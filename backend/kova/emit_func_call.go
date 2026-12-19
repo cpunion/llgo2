@@ -708,6 +708,7 @@ func (fe *funcEmitter) emitIndirectCall(vid mir.ValueID, v *mir.Value, args []mi
 				callArgs:  callArgs,
 				retVid:    retVid,
 				retTy:     r0Ty,
+				srcLine:   fe.curLine,
 			}
 			if mirBI >= 0 && mirBI < len(fe.blkHadInvoke) {
 				fe.blkHadInvoke[mirBI] = true
@@ -865,6 +866,7 @@ func (fe *funcEmitter) emitCallOrInvoke(fp *funcProto, callArgs []int32, mirBI i
 		callArgs:  callArgs,
 		retVid:    retVid,
 		retTy:     r0Ty,
+		srcLine:   fe.curLine,
 	}
 	if mirBI >= 0 && mirBI < len(fe.blkHadInvoke) {
 		fe.blkHadInvoke[mirBI] = true

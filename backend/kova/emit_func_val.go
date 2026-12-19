@@ -56,6 +56,9 @@ func (fe *funcEmitter) addConst(bits uint64) int32 {
 func (fe *funcEmitter) emit(ins bInst) int32 {
 	v := fe.allocVid()
 	ins.vid = v
+	if ins.srcLine == 0 {
+		ins.srcLine = fe.curLine
+	}
 	fe.blocks[fe.curBB].insts = append(fe.blocks[fe.curBB].insts, ins)
 	return v
 }

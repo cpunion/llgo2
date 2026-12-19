@@ -35,6 +35,8 @@ type moduleEmitter struct {
 	indTrampByKey map[string]*funcProto
 	strSeq        int
 	gotSeq        int
+
+	fnDebug map[string]*kovaFnDebug
 }
 
 // EmitKBC translates a lowered Core-IR backend.Unit into a KIR module and
@@ -46,15 +48,20 @@ func EmitKBC(unit *backend.Unit) (*KirModule, []byte, error) {
 // EmitKBCWithOpts translates a lowered Core-IR backend.Unit into a KIR module
 // tuned for optLevel and encodes it to Kova's .kbc v1 binary format.
 func EmitKBCWithOpts(unit *backend.Unit, optLevel backend.OptLevel) (*KirModule, []byte, error) {
+	mod, kbc, _, err := emitKBCWithDebug(unit, optLevel)
+	return mod, kbc, err
+}
+
+func emitKBCWithDebug(unit *backend.Unit, optLevel backend.OptLevel) (*KirModule, []byte, map[string]*kovaFnDebug, error) {
 	tp, err := computeTargetProps(unit.Target)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	e := newModuleEmitter(unit, tp, optLevel)
 	if err := e.emitAll(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return e.mod, EncodeKBC(e.mod), nil
+	return e.mod, EncodeKBC(e.mod), e.fnDebug, nil
 }
 
 func newModuleEmitter(unit *backend.Unit, tp targetProps, optLevel backend.OptLevel) *moduleEmitter {
@@ -78,6 +85,7 @@ func newModuleEmitter(unit *backend.Unit, tp targetProps, optLevel backend.OptLe
 		strBlobIdx:     make(map[string]int),
 		gotBlobIdx:    make(map[string]int),
 		indTrampByKey: make(map[string]*funcProto),
+		fnDebug:       make(map[string]*kovaFnDebug, len(unit.Funcs)),
 	}
 	for _, fn := range unit.Funcs {
 		if fn != nil {
@@ -169,6 +177,19 @@ func (e *moduleEmitter) emitAll() error {
 		emitted[fn.Name] = true
 		if err := e.emitFunctionBody(fn, decl); err != nil {
 			return err
+		}
+	}
+
+	// 3.5. Emit DWARF-EH coroutine resume trampolines on the entry unit so
+	//      child goroutines calling runtime.Goexit() or panicking unwind
+	//      cleanly into __llgo2_eh_coro_handle_exit (overriding the weak C
+	//      fallback in rt_coro_sched.c, matching LLVM cshim_rtti.cpp).
+	if e.unit.EntryMain != "" && e.tp.useDwarfEH {
+		rtPruned := (e.unit.RuntimeInitFlags & backend.RuntimeInitPruned) != 0
+		usesConc := !rtPruned || (e.unit.RuntimeInitFlags&backend.RuntimeUsesConcurrency) != 0 || e.unit.EntryMainIsCoro
+		if usesConc {
+			e.emitCoroResumeTramp("__llgo2_coro_call_resume", 1)
+			e.emitCoroResumeTramp("__llgo2_coro_call_resume2", 2)
 		}
 	}
 
@@ -423,17 +444,23 @@ func (e *moduleEmitter) internGOTSlot(targetSym string) int {
 }
 
 func (e *moduleEmitter) buildFuncProtoForDef(fn *mir.Func, d *backend.FuncDecl) *funcProto {
+	var fp *funcProto
 	if d != nil {
-		return e.buildProtoFromDecl(d, false)
+		fp = e.buildProtoFromDecl(d, false)
+	} else {
+		// Standalone MIR test without FuncDecl.
+		fake := &backend.FuncDecl{
+			Sym:         fn.Name,
+			ParamTypes:  fn.ParamTypes,
+			ResultTypes: fn.ResultTypes,
+			CallConv:    cabi.CallConvGo,
+		}
+		fp = e.buildProtoFromDecl(fake, false)
 	}
-	// Standalone MIR test without FuncDecl.
-	fake := &backend.FuncDecl{
-		Sym:         fn.Name,
-		ParamTypes:  fn.ParamTypes,
-		ResultTypes: fn.ResultTypes,
-		CallConv:    cabi.CallConvGo,
+	if fn != nil && fn.NoInline {
+		fp.SymFlags |= SymNoInline
 	}
-	return e.buildProtoFromDecl(fake, false)
+	return fp
 }
 
 func (e *moduleEmitter) buildProtoFromDecl(d *backend.FuncDecl, isExtern bool) *funcProto {
@@ -533,7 +560,7 @@ func (e *moduleEmitter) buildProtoFromDecl(d *backend.FuncDecl, isExtern bool) *
 		if d.Hidden {
 			fp.SymFlags |= SymVisHidden
 		}
-		if d.NoInline {
+		if d.NoInline || d.HasCallerIntrospect {
 			fp.SymFlags |= SymNoInline
 		}
 		if d.CtorPriority != 0 {
@@ -831,4 +858,85 @@ func (e *moduleEmitter) getOrCreateIndirectTrampoline(hasEnv bool, paramTys, ret
 	e.protos[name] = fp
 	e.indTrampByKey[key] = fp
 	return fp
+}
+
+// emitCoroResumeTramp emits a strong DWARF-EH wrapper for __llgo2_coro_call_resume
+// or __llgo2_coro_call_resume2 that invokes the coroutine resume function pointer
+// via OP_INVOKE_INDIRECT and catches unwinding runtime.Goexit() / panics in a
+// landingpad calling __llgo2_eh_coro_handle_exit(excPtr).
+func (e *moduleEmitter) emitCoroResumeTramp(sym string, nPayloadArgs int) {
+	if _, exists := e.funcIdxBySym[sym]; exists {
+		return
+	}
+	e.getOrDeclareProto("__llgo2_eh_personality")
+	handleExit := e.getOrDeclareProto("__llgo2_eh_coro_handle_exit")
+
+	paramTys := make([]uint16, 1+nPayloadArgs)
+	for i := range paramTys {
+		paramTys[i] = TyPtrAs0
+	}
+	kf := &KirFunc{
+		Name:            sym,
+		CC:              CCC,
+		IsExtern:        false,
+		ParamTys:        paramTys,
+		RetTys:          []uint16{TyI32},
+		SymFlags:        SymNoInline,
+		FixedParamCount: -1,
+		PersonalitySym:  "__llgo2_eh_personality",
+	}
+
+	// bb0: OP_PARAMs + OP_INVOKE_INDIRECT(fnPtr, payloadArgs...) -> norm=bb1, unwind=bb2
+	b0Start := uint32(len(kf.Insts))
+	for i := 0; i < 1+nPayloadArgs; i++ {
+		kf.Insts = append(kf.Insts, makeInst(OpParam, FlagNone, TyPtrAs0, uint16(i), 0, 0))
+	}
+	callSt := int32(len(kf.ArgPool))
+	for i := 0; i < nPayloadArgs; i++ {
+		kf.ArgPool = append(kf.ArgPool, int32(1+i))
+	}
+	// Invoke descriptor immediately after call args: [normBB, normArgsOff, normArgsLen, unwindBB, unwindArgsOff, unwindArgsLen]
+	kf.ArgPool = append(kf.ArgPool, 1, 0, 0, 2, 0, 0)
+	invokeVid := int32(len(kf.Insts))
+	kf.Insts = append(kf.Insts, makeInst(OpInvokeIndirect, FlagNone, TyI32, uint16(nPayloadArgs), 0, callSt))
+	kf.Blocks = append(kf.Blocks, KirBlock{
+		InstStart:  b0Start,
+		InstCount:  uint32(len(kf.Insts)) - b0Start,
+		ParamCount: uint32(1 + nPayloadArgs),
+	})
+
+	// bb1 (normal return): return invokeVid
+	b1Start := uint32(len(kf.Insts))
+	retOkSt := int32(len(kf.ArgPool))
+	kf.ArgPool = append(kf.ArgPool, invokeVid)
+	kf.Insts = append(kf.Insts, makeInst(OpRet, FlagNone, TyVoid, 0, retOkSt, 1))
+	kf.Blocks = append(kf.Blocks, KirBlock{
+		InstStart: b1Start,
+		InstCount: uint32(len(kf.Insts)) - b1Start,
+	})
+
+	// bb2 (landingpad): __llgo2_eh_coro_handle_exit(excPtr); return 0
+	b2Start := uint32(len(kf.Insts))
+	excVid := int32(len(kf.Insts))
+	kf.Insts = append(kf.Insts, makeInst(OpLandingPad, LPadCatchAll, TyPtrAs0, 0, 0, 0))
+	_ = int32(len(kf.Insts))
+	kf.Insts = append(kf.Insts, makeInst(OpLandingPad, 0, TyI32, 1, 0, 0))
+	callExitSt := int32(len(kf.ArgPool))
+	kf.ArgPool = append(kf.ArgPool, excVid)
+	kf.Insts = append(kf.Insts, makeInst(OpCall, FlagNone, TyVoid, uint16(handleExit.KirFuncIdx), callExitSt, 1))
+	zConstIdx := int32(len(kf.Consts))
+	kf.Consts = append(kf.Consts, 0)
+	zVid := int32(len(kf.Insts))
+	kf.Insts = append(kf.Insts, makeInst(OpConstInt, FlagNone, TyI32, 0, zConstIdx, 0))
+	retLpSt := int32(len(kf.ArgPool))
+	kf.ArgPool = append(kf.ArgPool, zVid)
+	kf.Insts = append(kf.Insts, makeInst(OpRet, FlagNone, TyVoid, 0, retLpSt, 1))
+	kf.Blocks = append(kf.Blocks, KirBlock{
+		InstStart: b2Start,
+		InstCount: uint32(len(kf.Insts)) - b2Start,
+	})
+
+	idx := len(e.mod.Funcs)
+	e.mod.Funcs = append(e.mod.Funcs, kf)
+	e.funcIdxBySym[sym] = idx
 }

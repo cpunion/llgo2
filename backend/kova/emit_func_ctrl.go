@@ -45,6 +45,9 @@ func (fe *funcEmitter) emitMIRBlockBody(bi int) {
 			continue
 		}
 		v := &fe.fn.Values[vid]
+		if v.Line != 0 {
+			fe.curLine = v.Line
+		}
 		args := fe.fn.ValueArgs(vid)
 
 		switch v.Op {

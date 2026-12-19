@@ -47,7 +47,7 @@ func NewWithOptions(opts Options) *Backend {
 }
 
 // BackendCacheKey returns a distinct build-cache discriminator for Kova objects.
-func (b *Backend) BackendCacheKey(*target.Spec) string { return "kova" }
+func (b *Backend) BackendCacheKey(*target.Spec) string { return "kova2" }
 
 // Close releases resources.
 func (b *Backend) Close() error { return nil }
@@ -84,7 +84,7 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 		EnableGCShadow:    true,
 	})
 
-	_, kbcBytes, err := EmitKBCWithOpts(lowered, opts.OptLevel)
+	_, kbcBytes, fnDebug, err := emitKBCWithDebug(lowered, opts.OptLevel)
 	if err != nil {
 		return nil, fmt.Errorf("kova: emit kbc (%s): %w", unit.PkgPath, err)
 	}
@@ -110,6 +110,9 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 		return nil, err
 	}
 	res.Object = objBytes
+	if !opts.DisableLineTables && spec != nil && !spec.Embedded && (spec.GOOS == "darwin" || spec.GOOS == "linux") {
+		res.PCLN = buildKovaPCLN(objBytes, spec, unit.Files, fnDebug)
+	}
 	return res, nil
 }
 

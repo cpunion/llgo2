@@ -28,6 +28,7 @@ import (
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/hir/reach"
+	"github.com/xgo-dev/llgo2/internal/fsutil"
 	"github.com/xgo-dev/llgo2/internal/gofront/syntax"
 	"github.com/xgo-dev/llgo2/internal/gofront/types2"
 	"github.com/xgo-dev/llgo2/mir/coro"
@@ -1473,6 +1474,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			<-mirSem
 
 			objBlobs := make([][]byte, len(shards))
+			pclnBlobs := make([][]byte, len(shards))
 			if len(shards) == 1 {
 				llvmSem <- struct{}{}
 				res, cerr := req.Backend.CompileUnit(shards[0], opts)
@@ -1484,6 +1486,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 					objBlobs[0] = res.Bitcode
 				} else {
 					objBlobs[0] = res.Object
+					pclnBlobs[0] = res.PCLN
 				}
 			} else {
 				shardErrs := make([]error, len(shards))
@@ -1500,6 +1503,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 							return
 						}
 						objBlobs[sIdx] = sres.Object
+						pclnBlobs[sIdx] = sres.PCLN
 					}(si)
 				}
 				llvmSem <- struct{}{}
@@ -1509,6 +1513,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 					shardErrs[0] = s0err
 				} else {
 					objBlobs[0] = s0res.Object
+					pclnBlobs[0] = s0res.PCLN
 				}
 				swg.Wait()
 				for si, serr := range shardErrs {
@@ -1523,25 +1528,38 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 					time.Since(tPkgMIR).Milliseconds(), numFuncs, len(shards))
 			}
 
+			var paths []string
 			if cache != nil {
-				return cache.StoreObjs(objKey, objBlobs)
-			}
-			ext := ".o"
-			if useLTO {
-				ext = ".bc"
-			}
-			paths := make([]string, len(objBlobs))
-			for si, blob := range objBlobs {
-				var op string
-				if len(objBlobs) == 1 {
-					op = filepath.Join(tmpDir, fmt.Sprintf("pkg_%d%s", idx, ext))
-				} else {
-					op = filepath.Join(tmpDir, fmt.Sprintf("pkg_%d_s%d%s", idx, si, ext))
+				var serr error
+				paths, serr = cache.StoreObjs(objKey, objBlobs)
+				if serr != nil {
+					return nil, serr
 				}
-				if werr := os.WriteFile(op, blob, 0o644); werr != nil {
-					return nil, werr
+			} else {
+				ext := ".o"
+				if useLTO {
+					ext = ".bc"
 				}
-				paths[si] = op
+				paths = make([]string, len(objBlobs))
+				for si, blob := range objBlobs {
+					var op string
+					if len(objBlobs) == 1 {
+						op = filepath.Join(tmpDir, fmt.Sprintf("pkg_%d%s", idx, ext))
+					} else {
+						op = filepath.Join(tmpDir, fmt.Sprintf("pkg_%d_s%d%s", idx, si, ext))
+					}
+					if werr := os.WriteFile(op, blob, 0o644); werr != nil {
+						return nil, werr
+					}
+					paths[si] = op
+				}
+			}
+			if !useLTO {
+				for si, pb := range pclnBlobs {
+					if len(pb) > 0 && si < len(paths) && paths[si] != "" {
+						_ = fsutil.WriteAtomic(paths[si]+".pcln", pb)
+					}
+				}
 			}
 			return paths, nil
 		}
