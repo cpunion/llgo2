@@ -171,6 +171,19 @@ type funcEmitter struct {
 
 	// L5: Sunk per-block OpAlloc zero-initializations (non-GC-rooted allocas).
 	sunkZeroAllocs map[int][]sunkZeroAlloc
+
+	// Block-local and bb0-prefix constant deduplication to avoid bloating KIR
+	// instructions and constant pools on large functions.
+	constPoolIdx   map[uint64]int32
+	prefixConstInt map[constIntKey]int32
+	bbConstBB      int
+	bbConstInt     map[constIntKey]int32
+	bbNullPtr      int32
+}
+
+type constIntKey struct {
+	ty  uint16
+	val uint64
 }
 
 func (e *moduleEmitter) emitFunctionBody(fn *mir.Func, decl *backend.FuncDecl) error {
@@ -200,6 +213,8 @@ func (e *moduleEmitter) emitFunctionBody(fn *mir.Func, decl *backend.FuncDecl) e
 		blkHadInvoke:  make([]bool, len(fn.Blocks)),
 		activeCMState: -1,
 		sretPtr:       -1,
+		bbConstBB:     -1,
+		bbNullPtr:     -1,
 	}
 	for i := range fe.mirEntryBB {
 		fe.mirEntryBB[i] = -1

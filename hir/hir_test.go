@@ -1,6 +1,8 @@
 package hir
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo2/frontend"
@@ -249,5 +251,89 @@ func Use(h *Holder) int {
 	}
 	if len(reader.Pkg.Bodies) != 0 {
 		t.Fatalf("DecodeBodyTransient must not populate reader.Pkg.Bodies, got %d cached", len(reader.Pkg.Bodies))
+	}
+}
+
+func TestConstMapInitAndChunkedCompositeOutlining(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sb strings.Builder
+	sb.WriteString("package biglit\n\n")
+	sb.WriteString("type Item struct { A string; B int }\n")
+	sb.WriteString("func mk(x int) int { return x + 1 }\n\n")
+	// 1. Pure constant map literal -> static $cmapk/$cmapv + $mapinit helper.
+	sb.WriteString("var ConstMap = map[string]Item{\n")
+	for i := 0; i < 8; i++ {
+		sb.WriteString("\t\"k" + string(rune('a'+i)) + "\": {A: \"v\", B: 1},\n")
+	}
+	sb.WriteString("}\n\n")
+	// 2. Zero-value constant map literal -> $cmapk + zero-val $mapinit helper.
+	sb.WriteString("var SetMap = map[string]struct{}{\n")
+	for i := 0; i < 6; i++ {
+		sb.WriteString("\t\"s" + string(rune('a'+i)) + "\": {},\n")
+	}
+	sb.WriteString("}\n\n")
+	// 3. Large non-constant slice literal -> $sb + multiple $sc chunks.
+	sb.WriteString("var DynSlice = []int{\n")
+	for i := 0; i < 70; i++ {
+		sb.WriteString("\tmk(1),\n")
+	}
+	sb.WriteString("}\n\n")
+	// 4. Large non-constant map literal -> $mb + multiple $mc chunks.
+	sb.WriteString("var DynMap = map[int]int{\n")
+	for i := 0; i < 70; i++ {
+		sb.WriteString("\t" + fmt.Sprintf("%d: mk(%d),\n", i, i))
+	}
+	sb.WriteString("}\n\n")
+	// 5. Large literal referencing outer local MUST NOT be outlined.
+	sb.WriteString("func WithLocal(base int) []int {\n\treturn []int{\n")
+	for i := 0; i < 40; i++ {
+		sb.WriteString("\t\tbase + 1,\n")
+	}
+	sb.WriteString("\t}\n}\n")
+
+	cp, err := frontend.ParseAndCheck(frontend.Config{
+		PkgPath:   "example.com/biglit",
+		GoVersion: "go1.26",
+		Target:    spec,
+	}, []frontend.SourceFile{{Name: "biglit.go", Src: sb.String()}})
+	if err != nil {
+		t.Fatalf("ParseAndCheck failed: %v", err)
+	}
+	pkg := Build(cp)
+	var hasMapInit, hasSB, hasSC, hasMB, hasMC bool
+	for _, fn := range pkg.Funcs {
+		name := pkg.Str(fn.Name)
+		switch {
+		case strings.HasPrefix(name, "$mapinit."):
+			hasMapInit = true
+		case strings.HasPrefix(name, "$sb."):
+			hasSB = true
+		case strings.HasPrefix(name, "$sc."):
+			hasSC = true
+		case strings.HasPrefix(name, "$mb."):
+			hasMB = true
+		case strings.HasPrefix(name, "$mc."):
+			hasMC = true
+		}
+	}
+	if !hasMapInit || !hasSB || !hasSC || !hasMB || !hasMC {
+		t.Fatalf("expected all composite literal helpers (mapinit=%v sb=%v sc=%v mb=%v mc=%v)",
+			hasMapInit, hasSB, hasSC, hasMB, hasMC)
+	}
+	var hasCMapK, hasCMapV bool
+	for _, g := range pkg.Globals {
+		name := pkg.Str(g.Name)
+		if strings.Contains(name, ".$cmapk.") {
+			hasCMapK = true
+		}
+		if strings.Contains(name, ".$cmapv.") {
+			hasCMapV = true
+		}
+	}
+	if !hasCMapK || !hasCMapV {
+		t.Fatalf("expected static const map backing tables ($cmapk=%v, $cmapv=%v)", hasCMapK, hasCMapV)
 	}
 }

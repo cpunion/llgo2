@@ -1326,6 +1326,9 @@ func (fb *funcBuilder) lowerCompositeLit(x *syntax.CompositeLit, resT types2.Typ
 				}
 			}
 		}
+		if outlined, ok := fb.tryOutlineLargeSliceLit(tid, u, x, line); ok {
+			return outlined
+		}
 		args := make([]Expr, 0, len(x.ElemList))
 		fidxs := make([]int32, 0, len(x.ElemList))
 		nextIdx := int32(0)
@@ -1376,6 +1379,14 @@ func (fb *funcBuilder) lowerCompositeLit(x *syntax.CompositeLit, resT types2.Typ
 		}
 		return Expr{Kind: ExprComposite, Type: tid, Args: args, FieldInits: fidxs, Line: line}
 	case *types2.Map:
+		if len(x.ElemList) >= 4 {
+			if constCall, ok := fb.b.tryCreateConstMapInit(tid, u, x, fb.inPkgInit, line); ok {
+				return constCall
+			}
+		}
+		if outlined, ok := fb.tryOutlineLargeMapLit(tid, u, x, line); ok {
+			return outlined
+		}
 		args := make([]Expr, 0, len(x.ElemList)*2)
 		for _, elt := range x.ElemList {
 			if kv, ok := elt.(*syntax.KeyValueExpr); ok {
@@ -1389,4 +1400,340 @@ func (fb *funcBuilder) lowerCompositeLit(x *syntax.CompositeLit, resT types2.Typ
 		return Expr{Kind: ExprComposite, Type: tid, Args: args, Line: line}
 	}
 	return Expr{Kind: ExprConstNil, Type: tid, Line: line}
+}
+
+// canOutlineCompositeLit reports whether cl has no free references to enclosing
+// function local variables (or generic type params) and can safely be split
+// into package-level initialization helper functions.
+func (fb *funcBuilder) canOutlineCompositeLit(cl *syntax.CompositeLit) bool {
+	if cl == nil || fb.typeSubst != nil || fb.isClosure || fb.rangeFuncDepth > 0 || fb.b.curGenericScope != nil {
+		return false
+	}
+	info := fb.b.cp.Info
+	if info == nil {
+		return false
+	}
+	localDefs := make(map[*types2.Var]bool)
+	syntax.Inspect(cl, func(n syntax.Node) bool {
+		if n == nil {
+			return false
+		}
+		if nm, ok := n.(*syntax.Name); ok {
+			if v, ok := info.Defs[nm].(*types2.Var); ok && v != nil {
+				localDefs[v] = true
+			}
+		}
+		if v, ok := info.Implicits[n].(*types2.Var); ok && v != nil {
+			localDefs[v] = true
+		}
+		return true
+	})
+	hasFreeLocal := false
+	syntax.Inspect(cl, func(n syntax.Node) bool {
+		if hasFreeLocal || n == nil {
+			return false
+		}
+		if nm, ok := n.(*syntax.Name); ok {
+			if v, ok := info.Uses[nm].(*types2.Var); ok && v != nil && !v.IsField() {
+				if !localDefs[v] && (v.Pkg() == nil || v.Parent() != v.Pkg().Scope()) {
+					hasFreeLocal = true
+					return false
+				}
+			}
+		}
+		return true
+	})
+	return !hasFreeLocal
+}
+
+// partitionCompositeChunks groups composite literal elements into chunks bounded
+// by both element count (<= maxElems) and AST node weight (<= maxNodes).
+func partitionCompositeChunks(elems []syntax.Expr, maxElems, maxNodes int) [][]int {
+	var chunks [][]int
+	var cur []int
+	curNodes := 0
+	for i, elt := range elems {
+		n := countASTNodes(elt, maxNodes+1)
+		if len(cur) > 0 && (len(cur) >= maxElems || curNodes+n > maxNodes) {
+			chunks = append(chunks, cur)
+			cur = nil
+			curNodes = 0
+		}
+		cur = append(cur, i)
+		curNodes += n
+	}
+	if len(cur) > 0 {
+		chunks = append(chunks, cur)
+	}
+	return chunks
+}
+
+func (fb *funcBuilder) tryOutlineLargeSliceLit(tid TypeID, u *types2.Slice, x *syntax.CompositeLit, line uint32) (Expr, bool) {
+	if len(x.ElemList) < 4 {
+		return Expr{}, false
+	}
+	if len(x.ElemList) < 32 && countASTNodes(x, 500) < 500 {
+		return Expr{}, false
+	}
+	if !fb.canOutlineCompositeLit(x) {
+		return Expr{}, false
+	}
+	chunks := partitionCompositeChunks(x.ElemList, 32, 400)
+	if len(chunks) < 2 {
+		return Expr{}, false
+	}
+
+	// Precompute concrete slice indices and total slice length in source order.
+	indices := make([]int64, len(x.ElemList))
+	var nextIdx int64
+	var maxLen int64
+	for i, elt := range x.ElemList {
+		if kv, ok := elt.(*syntax.KeyValueExpr); ok {
+			if ktv := fb.b.cp.Info.Types[kv.Key]; ktv.Value != nil {
+				if ki, ok := constant.Int64Val(ktv.Value); ok {
+					nextIdx = ki
+				}
+			}
+		}
+		indices[i] = nextIdx
+		if nextIdx+1 > maxLen {
+			maxLen = nextIdx + 1
+		}
+		nextIdx++
+	}
+
+	b := fb.b
+	intTid := b.internType(types2.Typ[types2.Int])
+	elemTid := b.internType(u.Elem())
+
+	b.anonSeq++
+	sbFid := FuncID(len(b.pkg.Funcs))
+	sbName := fmt.Sprintf("$sb.%d", b.anonSeq)
+	sbSym := b.pkg.Path + "." + sbName
+	b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
+		ID:          sbFid,
+		Name:        b.pkg.Intern(sbName),
+		Sym:         b.pkg.Intern(sbSym),
+		ResultTypes: []TypeID{tid},
+		Flags:       FlagHasBody | FlagNoInline,
+		Line:        line,
+	})
+	sbBody := &FuncBody{
+		Func:   sbFid,
+		Locals: []LocalVar{{Name: b.pkg.Intern("s"), Type: tid}},
+	}
+	sbStmts := make([]Stmt, 0, len(chunks)+2)
+	sbStmts = append(sbStmts, Stmt{
+		Kind:     StmtAssign,
+		LocalIdx: 0,
+		Expr: Expr{
+			Kind: ExprMake,
+			Type: tid,
+			Args: []Expr{{Kind: ExprConstInt, Type: intTid, IntVal: maxLen, Line: line}},
+			Line: line,
+		},
+		Line: line,
+	})
+
+	for _, chunk := range chunks {
+		b.anonSeq++
+		scFid := FuncID(len(b.pkg.Funcs))
+		scName := fmt.Sprintf("$sc.%d", b.anonSeq)
+		scSym := b.pkg.Path + "." + scName
+		b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
+			ID:         scFid,
+			Name:       b.pkg.Intern(scName),
+			Sym:        b.pkg.Intern(scSym),
+			ParamNames: []StrID{b.pkg.Intern("s")},
+			ParamTypes: []TypeID{tid},
+			Flags:      FlagHasBody | FlagNoInline,
+			Line:       line,
+		})
+		scFB := &funcBuilder{
+			b:            b,
+			enclosingSym: scSym,
+			body: &FuncBody{
+				Func:   scFid,
+				Locals: []LocalVar{{Name: b.pkg.Intern("s"), Type: tid, IsParam: true}},
+			},
+			locals:    make(map[*types2.Var]int32),
+			inPkgInit: fb.inPkgInit,
+		}
+		scStmts := make([]Stmt, 0, len(chunk)+1)
+		for _, ei := range chunk {
+			elt := x.ElemList[ei]
+			valNode := elt
+			if kv, ok := elt.(*syntax.KeyValueExpr); ok {
+				valNode = kv.Value
+			}
+			eltLine := b.encodePos(valNode.Pos())
+			ev := scFB.lowerExpr(valNode)
+			ev = scFB.maybeBoxInterface(ev, scFB.resolveType(b.cp.Info.Types[valNode].Type), u.Elem(), eltLine)
+			scStmts = append(scStmts, Stmt{
+				Kind: StmtAssignAddr,
+				Target: Expr{
+					Kind: ExprIndex,
+					Type: elemTid,
+					Args: []Expr{
+						{Kind: ExprLocal, Type: tid, LocalIdx: 0, Line: eltLine},
+						{Kind: ExprConstInt, Type: intTid, IntVal: indices[ei], Line: eltLine},
+					},
+					Line: eltLine,
+				},
+				Expr: ev,
+				Line: eltLine,
+			})
+		}
+		scStmts = append(scStmts, Stmt{Kind: StmtReturn, Line: line})
+		scFB.body.Stmts = scStmts
+		b.pkg.Bodies[scFid] = scFB.body
+		if scFB.hasLoop {
+			b.pkg.Funcs[scFid].Flags |= FlagLoopPreempt
+		}
+		sbStmts = append(sbStmts, Stmt{
+			Kind: StmtExpr,
+			Expr: Expr{
+				Kind:    ExprCall,
+				FuncRef: scFid,
+				Args:    []Expr{{Kind: ExprLocal, Type: tid, LocalIdx: 0, Line: line}},
+				Line:    line,
+			},
+			Line: line,
+		})
+	}
+
+	sbStmts = append(sbStmts, Stmt{
+		Kind: StmtReturn,
+		Expr: Expr{Kind: ExprLocal, Type: tid, LocalIdx: 0, Line: line},
+		Line: line,
+	})
+	sbBody.Stmts = sbStmts
+	b.pkg.Bodies[sbFid] = sbBody
+	return Expr{Kind: ExprCall, Type: tid, FuncRef: sbFid, Line: line}, true
+}
+
+func (fb *funcBuilder) tryOutlineLargeMapLit(tid TypeID, u *types2.Map, x *syntax.CompositeLit, line uint32) (Expr, bool) {
+	if len(x.ElemList) < 4 {
+		return Expr{}, false
+	}
+	if len(x.ElemList) < 32 && countASTNodes(x, 500) < 500 {
+		return Expr{}, false
+	}
+	if !fb.canOutlineCompositeLit(x) {
+		return Expr{}, false
+	}
+	chunks := partitionCompositeChunks(x.ElemList, 32, 400)
+	if len(chunks) < 2 {
+		return Expr{}, false
+	}
+
+	b := fb.b
+	intTid := b.internType(types2.Typ[types2.Int])
+	valTid := b.internType(u.Elem())
+
+	b.anonSeq++
+	mbFid := FuncID(len(b.pkg.Funcs))
+	mbName := fmt.Sprintf("$mb.%d", b.anonSeq)
+	mbSym := b.pkg.Path + "." + mbName
+	b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
+		ID:          mbFid,
+		Name:        b.pkg.Intern(mbName),
+		Sym:         b.pkg.Intern(mbSym),
+		ResultTypes: []TypeID{tid},
+		Flags:       FlagHasBody | FlagNoInline,
+		Line:        line,
+	})
+	mbBody := &FuncBody{
+		Func:   mbFid,
+		Locals: []LocalVar{{Name: b.pkg.Intern("m"), Type: tid}},
+	}
+	mbStmts := make([]Stmt, 0, len(chunks)+2)
+	mbStmts = append(mbStmts, Stmt{
+		Kind:     StmtAssign,
+		LocalIdx: 0,
+		Expr: Expr{
+			Kind: ExprMake,
+			Type: tid,
+			Args: []Expr{{Kind: ExprConstInt, Type: intTid, IntVal: int64(len(x.ElemList)), Line: line}},
+			Line: line,
+		},
+		Line: line,
+	})
+
+	for _, chunk := range chunks {
+		b.anonSeq++
+		mcFid := FuncID(len(b.pkg.Funcs))
+		mcName := fmt.Sprintf("$mc.%d", b.anonSeq)
+		mcSym := b.pkg.Path + "." + mcName
+		b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
+			ID:         mcFid,
+			Name:       b.pkg.Intern(mcName),
+			Sym:        b.pkg.Intern(mcSym),
+			ParamNames: []StrID{b.pkg.Intern("m")},
+			ParamTypes: []TypeID{tid},
+			Flags:      FlagHasBody | FlagNoInline,
+			Line:       line,
+		})
+		mcFB := &funcBuilder{
+			b:            b,
+			enclosingSym: mcSym,
+			body: &FuncBody{
+				Func:   mcFid,
+				Locals: []LocalVar{{Name: b.pkg.Intern("m"), Type: tid, IsParam: true}},
+			},
+			locals:    make(map[*types2.Var]int32),
+			inPkgInit: fb.inPkgInit,
+		}
+		mcStmts := make([]Stmt, 0, len(chunk)+1)
+		for _, ei := range chunk {
+			kv, ok := x.ElemList[ei].(*syntax.KeyValueExpr)
+			if !ok {
+				continue
+			}
+			eltLine := b.encodePos(kv.Pos())
+			ke := mcFB.lowerExpr(kv.Key)
+			ke = mcFB.maybeBoxInterface(ke, mcFB.resolveType(b.cp.Info.Types[kv.Key].Type), u.Key(), eltLine)
+			ve := mcFB.lowerExpr(kv.Value)
+			ve = mcFB.maybeBoxInterface(ve, mcFB.resolveType(b.cp.Info.Types[kv.Value].Type), u.Elem(), eltLine)
+			mcStmts = append(mcStmts, Stmt{
+				Kind: StmtAssignAddr,
+				Target: Expr{
+					Kind: ExprIndex,
+					Type: valTid,
+					Args: []Expr{
+						{Kind: ExprLocal, Type: tid, LocalIdx: 0, Line: eltLine},
+						ke,
+					},
+					Line: eltLine,
+				},
+				Expr: ve,
+				Line: eltLine,
+			})
+		}
+		mcStmts = append(mcStmts, Stmt{Kind: StmtReturn, Line: line})
+		mcFB.body.Stmts = mcStmts
+		b.pkg.Bodies[mcFid] = mcFB.body
+		if mcFB.hasLoop {
+			b.pkg.Funcs[mcFid].Flags |= FlagLoopPreempt
+		}
+		mbStmts = append(mbStmts, Stmt{
+			Kind: StmtExpr,
+			Expr: Expr{
+				Kind:    ExprCall,
+				FuncRef: mcFid,
+				Args:    []Expr{{Kind: ExprLocal, Type: tid, LocalIdx: 0, Line: line}},
+				Line:    line,
+			},
+			Line: line,
+		})
+	}
+
+	mbStmts = append(mbStmts, Stmt{
+		Kind: StmtReturn,
+		Expr: Expr{Kind: ExprLocal, Type: tid, LocalIdx: 0, Line: line},
+		Line: line,
+	})
+	mbBody.Stmts = mbStmts
+	b.pkg.Bodies[mbFid] = mbBody
+	return Expr{Kind: ExprCall, Type: tid, FuncRef: mbFid, Line: line}, true
 }

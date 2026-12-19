@@ -50,6 +50,7 @@ func BuildWithDepsAndAST(cp *frontend.CheckedPackage, deps map[string]*Package, 
 		thunkMap:         make(map[string]FuncID),
 		valWrapMap:       make(map[string]string),
 		reflectVTVisited: make(map[string]bool),
+		constMapInitMap:  make(map[TypeID]FuncID),
 	}
 	// Index generic templates & local type ordinals from current and dependency ASTs.
 	b.collectLocalTypeOrdinals(cp)
@@ -274,6 +275,7 @@ type builder struct {
 	thunkMap         map[string]FuncID
 	valWrapMap       map[string]string
 	reflectVTVisited map[string]bool
+	constMapInitMap  map[TypeID]FuncID
 	anonSeq          int
 }
 
@@ -358,6 +360,316 @@ func (b *builder) tryCreateConstSliceBacking(sl *types2.Slice, cl *syntax.Compos
 		InitRelocs: relocs,
 	})
 	return symID, arrTid, maxLen, true
+}
+
+// typeIsValueOnlyConst reports whether t contains only pure immutable value
+// types (scalars, strings, arrays, structs of those) with no mutable slices,
+// pointers, maps, channels, funcs, or interfaces.
+func typeIsValueOnlyConst(t types2.Type) bool {
+	if t == nil {
+		return false
+	}
+	t = types2.Unalias(t)
+	switch u := t.Underlying().(type) {
+	case *types2.Basic:
+		return u.Kind() != types2.UnsafePointer && u.Kind() != types2.Invalid
+	case *types2.Array:
+		return typeIsValueOnlyConst(u.Elem())
+	case *types2.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if !typeIsValueOnlyConst(u.Field(i).Type()) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// tryCreateConstMapInit lowers a pure compile-time constant map composite
+// literal (`len >= 4`) into static `[N]K` / `[N]V` data tables populated by a
+// single shared loop helper per map type in the package. This prevents massive
+// generated map literals (e.g. aws-sdk-go/aws/endpoints) from exploding into
+// hundreds of thousands of procedural OpAlloc/OpStore/OpMapSet instructions.
+func (b *builder) tryCreateConstMapInit(mapTid TypeID, mt *types2.Map, cl *syntax.CompositeLit, inPkgInit bool, line uint32) (Expr, bool) {
+	n := len(cl.ElemList)
+	if n < 4 || mt == nil || cl == nil || b.cp == nil || b.cp.Layout == nil {
+		return Expr{}, false
+	}
+	if !inPkgInit && (!typeIsValueOnlyConst(mt.Key()) || !typeIsValueOnlyConst(mt.Elem())) {
+		return Expr{}, false
+	}
+	keyLayout := b.cp.Layout.Layout(mt.Key())
+	valLayout := b.cp.Layout.Layout(mt.Elem())
+	if keyLayout == nil || keyLayout.Size <= 0 || valLayout == nil || valLayout.Size < 0 {
+		return Expr{}, false
+	}
+	if int64(n)*keyLayout.Size > 4<<20 || int64(n)*valLayout.Size > 4<<20 {
+		return Expr{}, false
+	}
+	origGlobals := len(b.pkg.Globals)
+	keyBuf := make([]byte, int64(n)*keyLayout.Size)
+	var keyRelocs []GlobalReloc
+	var valBuf []byte
+	var valRelocs []GlobalReloc
+	zeroVal := valLayout.Size == 0
+	if !zeroVal {
+		valBuf = make([]byte, int64(n)*valLayout.Size)
+	}
+	for i, elt := range cl.ElemList {
+		kv, ok := elt.(*syntax.KeyValueExpr)
+		if !ok {
+			b.pkg.Globals = b.pkg.Globals[:origGlobals]
+			return Expr{}, false
+		}
+		if !b.packConstInto(keyBuf, int64(i)*keyLayout.Size, mt.Key(), kv.Key, &keyRelocs) {
+			b.pkg.Globals = b.pkg.Globals[:origGlobals]
+			return Expr{}, false
+		}
+		if !zeroVal {
+			if !b.packConstInto(valBuf, int64(i)*valLayout.Size, mt.Elem(), kv.Value, &valRelocs) {
+				b.pkg.Globals = b.pkg.Globals[:origGlobals]
+				return Expr{}, false
+			}
+		} else {
+			// Ensure zero-sized value expression is pure (e.g. `struct{}{}`).
+			vExpr := kv.Value
+			for {
+				p, ok := vExpr.(*syntax.ParenExpr)
+				if !ok {
+					break
+				}
+				vExpr = p.X
+			}
+			clv, ok := vExpr.(*syntax.CompositeLit)
+			if !ok || len(clv.ElemList) != 0 {
+				b.pkg.Globals = b.pkg.Globals[:origGlobals]
+				return Expr{}, false
+			}
+		}
+	}
+
+	b.anonSeq++
+	seq := b.anonSeq
+	keyArrT := types2.NewArray(mt.Key(), int64(n))
+	keyArrTid := b.internType(keyArrT)
+	keyArrSym := b.pkg.Intern(fmt.Sprintf("%s.$cmapk.%d", b.pkg.Path, seq))
+	b.pkg.Globals = append(b.pkg.Globals, GlobalDesc{
+		ID:         GlobalID(len(b.pkg.Globals)),
+		Name:       keyArrSym,
+		Sym:        keyArrSym,
+		Type:       keyArrTid,
+		InitBytes:  keyBuf,
+		InitRelocs: keyRelocs,
+	})
+
+	intTid := b.internType(types2.Typ[types2.Int])
+	keySliceTid := b.internType(types2.NewSlice(mt.Key()))
+	keySliceExpr := Expr{
+		Kind: ExprSlice,
+		Type: keySliceTid,
+		Args: []Expr{
+			{Kind: ExprGlobal, Type: keyArrTid, ExtSym: keyArrSym, Line: line},
+			{Kind: ExprConstInt, Type: intTid, IntVal: 0, Line: line},
+			{Kind: ExprConstInt, Type: intTid, IntVal: int64(n), Line: line},
+		},
+		Line: line,
+	}
+
+	callArgs := []Expr{keySliceExpr}
+	if !zeroVal {
+		valArrT := types2.NewArray(mt.Elem(), int64(n))
+		valArrTid := b.internType(valArrT)
+		valArrSym := b.pkg.Intern(fmt.Sprintf("%s.$cmapv.%d", b.pkg.Path, seq))
+		b.pkg.Globals = append(b.pkg.Globals, GlobalDesc{
+			ID:         GlobalID(len(b.pkg.Globals)),
+			Name:       valArrSym,
+			Sym:        valArrSym,
+			Type:       valArrTid,
+			InitBytes:  valBuf,
+			InitRelocs: valRelocs,
+		})
+		valSliceTid := b.internType(types2.NewSlice(mt.Elem()))
+		callArgs = append(callArgs, Expr{
+			Kind: ExprSlice,
+			Type: valSliceTid,
+			Args: []Expr{
+				{Kind: ExprGlobal, Type: valArrTid, ExtSym: valArrSym, Line: line},
+				{Kind: ExprConstInt, Type: intTid, IntVal: 0, Line: line},
+				{Kind: ExprConstInt, Type: intTid, IntVal: int64(n), Line: line},
+			},
+			Line: line,
+		})
+	}
+
+	helperFid := b.getOrCreateConstMapInitHelper(mapTid, mt, zeroVal)
+	return Expr{
+		Kind:    ExprCall,
+		Type:    mapTid,
+		FuncRef: helperFid,
+		Args:    callArgs,
+		Line:    line,
+	}, true
+}
+
+func (b *builder) getOrCreateConstMapInitHelper(mapTid TypeID, mt *types2.Map, zeroVal bool) FuncID {
+	if fid, ok := b.constMapInitMap[mapTid]; ok {
+		return fid
+	}
+	intTid := b.internType(types2.Typ[types2.Int])
+	boolTid := b.internType(types2.Typ[types2.Bool])
+	keyTid := b.internType(mt.Key())
+	valTid := b.internType(mt.Elem())
+	keySliceTid := b.internType(types2.NewSlice(mt.Key()))
+
+	fid := FuncID(len(b.pkg.Funcs))
+	name := fmt.Sprintf("$mapinit.%d", mapTid)
+	sym := b.pkg.Path + "." + name
+
+	paramNames := []StrID{b.pkg.Intern("keys")}
+	paramTypes := []TypeID{keySliceTid}
+	locals := []LocalVar{
+		{Name: b.pkg.Intern("keys"), Type: keySliceTid, IsParam: true},
+	}
+	var valsIdx int32 = -1
+	if !zeroVal {
+		valSliceTid := b.internType(types2.NewSlice(mt.Elem()))
+		paramNames = append(paramNames, b.pkg.Intern("vals"))
+		paramTypes = append(paramTypes, valSliceTid)
+		valsIdx = int32(len(locals))
+		locals = append(locals, LocalVar{Name: b.pkg.Intern("vals"), Type: valSliceTid, IsParam: true})
+	}
+	mIdx := int32(len(locals))
+	locals = append(locals, LocalVar{Name: b.pkg.Intern("m"), Type: mapTid})
+	nIdx := int32(len(locals))
+	locals = append(locals, LocalVar{Name: b.pkg.Intern("n"), Type: intTid})
+	iIdx := int32(len(locals))
+	locals = append(locals, LocalVar{Name: b.pkg.Intern("i"), Type: intTid})
+
+	b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
+		ID:          fid,
+		Name:        b.pkg.Intern(name),
+		Sym:         b.pkg.Intern(sym),
+		ParamNames:  paramNames,
+		ParamTypes:  paramTypes,
+		ResultTypes: []TypeID{mapTid},
+		Flags:       FlagHasBody | FlagNoInline,
+	})
+	b.constMapInitMap[mapTid] = fid
+
+	var valExpr Expr
+	if zeroVal {
+		valExpr = Expr{Kind: ExprComposite, Type: valTid}
+	} else {
+		valExpr = Expr{
+			Kind: ExprIndex,
+			Type: valTid,
+			Args: []Expr{
+				{Kind: ExprLocal, Type: paramTypes[1], LocalIdx: valsIdx},
+				{Kind: ExprLocal, Type: intTid, LocalIdx: iIdx},
+			},
+		}
+	}
+	body := &FuncBody{
+		Func:   fid,
+		Locals: locals,
+		Stmts: []Stmt{
+			{
+				Kind:     StmtAssign,
+				LocalIdx: nIdx,
+				Expr: Expr{
+					Kind: ExprLen,
+					Type: intTid,
+					Args: []Expr{{Kind: ExprLocal, Type: keySliceTid, LocalIdx: 0}},
+				},
+			},
+			{
+				Kind:     StmtAssign,
+				LocalIdx: mIdx,
+				Expr: Expr{
+					Kind: ExprMake,
+					Type: mapTid,
+					Args: []Expr{{Kind: ExprLocal, Type: intTid, LocalIdx: nIdx}},
+				},
+			},
+			{
+				Kind:     StmtAssign,
+				LocalIdx: iIdx,
+				Expr:     Expr{Kind: ExprConstInt, Type: intTid, IntVal: 0},
+			},
+			{
+				Kind: StmtFor,
+				Cond: Expr{
+					Kind: ExprBinary,
+					Type: boolTid,
+					Op:   BinLt,
+					Args: []Expr{
+						{Kind: ExprLocal, Type: intTid, LocalIdx: iIdx},
+						{Kind: ExprLocal, Type: intTid, LocalIdx: nIdx},
+					},
+				},
+				Body: []Stmt{
+					{
+						Kind: StmtAssignAddr,
+						Target: Expr{
+							Kind: ExprIndex,
+							Type: valTid,
+							Args: []Expr{
+								{Kind: ExprLocal, Type: mapTid, LocalIdx: mIdx},
+								{
+									Kind: ExprIndex,
+									Type: keyTid,
+									Args: []Expr{
+										{Kind: ExprLocal, Type: keySliceTid, LocalIdx: 0},
+										{Kind: ExprLocal, Type: intTid, LocalIdx: iIdx},
+									},
+								},
+							},
+						},
+						Expr: valExpr,
+					},
+				},
+				Post: []Stmt{
+					{
+						Kind:     StmtAssign,
+						LocalIdx: iIdx,
+						Expr: Expr{
+							Kind: ExprBinary,
+							Type: intTid,
+							Op:   BinAdd,
+							Args: []Expr{
+								{Kind: ExprLocal, Type: intTid, LocalIdx: iIdx},
+								{Kind: ExprConstInt, Type: intTid, IntVal: 1},
+							},
+						},
+					},
+				},
+			},
+			{
+				Kind: StmtReturn,
+				Expr: Expr{Kind: ExprLocal, Type: mapTid, LocalIdx: mIdx},
+			},
+		},
+	}
+	b.pkg.Bodies[fid] = body
+	return fid
+}
+
+// countASTNodes counts syntax nodes in n up to limit.
+func countASTNodes(n syntax.Node, limit int) int {
+	if n == nil || limit <= 0 {
+		return 0
+	}
+	count := 0
+	syntax.Inspect(n, func(cur syntax.Node) bool {
+		if cur == nil || count >= limit {
+			return false
+		}
+		count++
+		return count < limit
+	})
+	return count
 }
 
 func (b *builder) tryEvalConstGlobal(t types2.Type, expr syntax.Expr) ([]byte, []GlobalReloc, bool) {
@@ -1789,8 +2101,39 @@ func (b *builder) buildPackageInit(varInits []varInitItem, initDecls []*syntax.F
 			continue
 		}
 		line := b.encodePos(vi.expr.Pos())
-		rhs := fb.lowerExpr(vi.expr)
-		rhs = fb.maybeBoxInterface(rhs, fb.b.cp.Info.Types[vi.expr].Type, vi.v.Type(), line)
+		var rhs Expr
+		if countASTNodes(vi.expr, 400) >= 400 {
+			b.anonSeq++
+			subFid := FuncID(len(b.pkg.Funcs))
+			subName := fmt.Sprintf("init$v%d", b.anonSeq)
+			subSym := b.pkg.Path + "." + subName
+			b.pkg.Funcs = append(b.pkg.Funcs, FuncSummary{
+				ID:          subFid,
+				Name:        b.pkg.Intern(subName),
+				Sym:         b.pkg.Intern(subSym),
+				ResultTypes: []TypeID{vTid},
+				Flags:       FlagHasBody | FlagNoInline,
+				Line:        line,
+			})
+			subFB := &funcBuilder{
+				b:            b,
+				enclosingSym: subSym,
+				body:         &FuncBody{Func: subFid},
+				locals:       make(map[*types2.Var]int32),
+				inPkgInit:    true,
+			}
+			valExpr := subFB.lowerExpr(vi.expr)
+			valExpr = subFB.maybeBoxInterface(valExpr, fb.b.cp.Info.Types[vi.expr].Type, vi.v.Type(), line)
+			subFB.body.Stmts = []Stmt{{Kind: StmtReturn, Expr: valExpr, Line: line}}
+			b.pkg.Bodies[subFid] = subFB.body
+			if subFB.hasLoop {
+				b.pkg.Funcs[subFid].Flags |= FlagLoopPreempt
+			}
+			rhs = Expr{Kind: ExprCall, Type: vTid, FuncRef: subFid, Line: line}
+		} else {
+			rhs = fb.lowerExpr(vi.expr)
+			rhs = fb.maybeBoxInterface(rhs, fb.b.cp.Info.Types[vi.expr].Type, vi.v.Type(), line)
+		}
 		stmts = append(stmts, Stmt{
 			Kind:   StmtAssignAddr,
 			Target: Expr{Kind: ExprGlobal, Type: vTid, ExtSym: gSym},

@@ -41,8 +41,15 @@ func (fe *funcEmitter) addBlockParam(bb int, ty uint16) int32 {
 }
 
 func (fe *funcEmitter) addConst(bits uint64) int32 {
+	if fe.constPoolIdx == nil {
+		fe.constPoolIdx = make(map[uint64]int32, 32)
+	}
+	if idx, ok := fe.constPoolIdx[bits]; ok {
+		return idx
+	}
 	idx := int32(len(fe.consts))
 	fe.consts = append(fe.consts, bits)
+	fe.constPoolIdx[bits] = idx
 	return idx
 }
 
@@ -85,14 +92,47 @@ func (fe *funcEmitter) emitEntryStackSlot(size, align int64) int32 {
 	})
 }
 
+func (fe *funcEmitter) resetBBConstCacheIfNeeded() {
+	if fe.bbConstBB != fe.curBB {
+		fe.bbConstBB = fe.curBB
+		fe.bbNullPtr = -1
+		if len(fe.bbConstInt) > 0 {
+			for k := range fe.bbConstInt {
+				delete(fe.bbConstInt, k)
+			}
+		}
+	}
+}
+
 func (fe *funcEmitter) emitConstInt(ty uint16, val uint64) int32 {
+	fe.resetBBConstCacheIfNeeded()
+	k := constIntKey{ty: ty, val: val}
+	if fe.bbConstInt != nil {
+		if v, ok := fe.bbConstInt[k]; ok {
+			return v
+		}
+	} else {
+		fe.bbConstInt = make(map[constIntKey]int32, 16)
+	}
 	ci := fe.addConst(val)
-	return fe.emit(bInst{kind: biPlain, op: OpConstInt, ty: ty, arg0: ci})
+	v := fe.emit(bInst{kind: biPlain, op: OpConstInt, ty: ty, arg0: ci})
+	fe.bbConstInt[k] = v
+	return v
 }
 
 func (fe *funcEmitter) emitConstIntPrefix(ty uint16, val uint64) int32 {
+	k := constIntKey{ty: ty, val: val}
+	if fe.prefixConstInt != nil {
+		if v, ok := fe.prefixConstInt[k]; ok {
+			return v
+		}
+	} else {
+		fe.prefixConstInt = make(map[constIntKey]int32, 16)
+	}
 	ci := fe.addConst(val)
-	return fe.emitPrefix(bInst{kind: biPlain, op: OpConstInt, ty: ty, arg0: ci})
+	v := fe.emitPrefix(bInst{kind: biPlain, op: OpConstInt, ty: ty, arg0: ci})
+	fe.prefixConstInt[k] = v
+	return v
 }
 
 func (fe *funcEmitter) emitConstFloat(ty uint16, fv float64) int32 {
@@ -107,8 +147,14 @@ func (fe *funcEmitter) emitConstFloat(ty uint16, fv float64) int32 {
 }
 
 func (fe *funcEmitter) emitNullPtr() int32 {
+	fe.resetBBConstCacheIfNeeded()
+	if fe.bbNullPtr >= 0 {
+		return fe.bbNullPtr
+	}
 	z := fe.emitConstInt(fe.e.tp.ptrIntTy, 0)
-	return fe.emit(bInst{kind: biPlain, op: OpBitcast, ty: TyPtrAs0, arg0: z})
+	v := fe.emit(bInst{kind: biPlain, op: OpBitcast, ty: TyPtrAs0, arg0: z})
+	fe.bbNullPtr = v
+	return v
 }
 
 func (fe *funcEmitter) emitZeroScalar(ty uint16) int32 {
