@@ -423,6 +423,10 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			unit.InitSyms = append(unit.InitSyms, initSym)
 		}
 	}
+
+	if optLevel >= 2 {
+		pass.DevirtCapturedClosures(unit.Funcs, nil)
+	}
 	unit.Strings = reader.Pkg.Strings
 
 	// Stage M22 (ADR-07): MIR-level Function Multi-Versioning (FMV).
@@ -737,6 +741,14 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				if _, ok := loweredMap[pkgMain]; ok {
 					unit.EntryMainIsCoro = true
 				}
+			}
+		}
+	}
+
+	if optLevel >= 2 {
+		for _, fn := range unit.Funcs {
+			if fn != nil && !fn.IsCoro && !fn.IsCoroResume && !strings.HasSuffix(fn.Name, "$rescoro") {
+				pass.HoistImmutableEnvLoads(fn)
 			}
 		}
 	}

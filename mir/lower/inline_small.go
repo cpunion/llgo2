@@ -97,10 +97,13 @@ type smallInlineCand struct {
 	entryAllocSet map[mir.ValueID]bool
 	hasRet        bool
 	b0HasPred     bool
-	isTinyLeaf    bool
-	hasRTTIOp     bool
-	retParamIdx   int // >= 0 if any non-panic return returns OpParam(idx) directly; -1 otherwise
-	alwaysPanics  []bool
+	isTinyLeaf       bool
+	isClosure        bool // true iff callee has param 0 = .env (invoked via devirtualized OpCallClosure)
+	hasRTTIOp        bool
+	hasLoop          bool
+	closureParamMask uint64 // bit k set iff callee invokes OpCallClosure on OpParam(k)
+	retParamIdx      int    // >= 0 if any non-panic return returns OpParam(idx) directly; -1 otherwise
+	alwaysPanics     []bool
 }
 
 func isMathBitcastSym(sym string) bool {
@@ -389,17 +392,24 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 	}
 	decl := l.findDecl(fn.Name)
 	isCoro := fn.IsCoro
+	isClosure := false
 	if decl != nil {
 		if decl.NoInline || decl.Weak || decl.Synthetic || decl.HasCallerIntrospect ||
-			decl.VariadicC || decl.HasClosureEnv || decl.IsCoroResume || decl.IsCoroCold ||
+			decl.VariadicC || decl.IsCoroResume || decl.IsCoroCold ||
 			decl.CSRetType != 0 || len(decl.CByValTypes) > 0 || decl.EHUnwindBlock != 0 ||
 			decl.CallConv == cabi.CallConvC || decl.CallConv == cabi.CallConvStdcall ||
 			decl.LinkNamespace == directive.LinkC || decl.LinkNamespace == directive.LinkStdcall {
 			return nil
 		}
+		if decl.HasClosureEnv {
+			isClosure = true
+		}
 		if decl.IsCoro {
 			isCoro = true
 		}
+	}
+	if isClosure && isCoro {
+		return nil
 	}
 	if isInitLikeSym(fn.Name, decl) {
 		return nil
@@ -424,13 +434,53 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 	for _, bi := range rpo {
 		inRPO[bi] = true
 	}
-	// Do not inline loop-bearing callees at MIR level: loops belong out-of-line
-	// so callers don't suffer register spill explosion or code bloat.
+	// Detect natural loops. Ordinary loop-bearing callees stay out-of-line to
+	// avoid code bloat, EXCEPT small single-loop higher-order functions (HOFs)
+	// that invoke a closure parameter (`OpCallClosure(param_k, ...)`) which we
+	// specialize only at call sites passing a compile-time constant OpMakeClosure.
+	hasLoop := false
 	for _, bi := range rpo {
 		for _, s := range fn.Blocks[bi].Succs {
 			si := int(s)
 			if si >= 0 && si < len(inRPO) && inRPO[si] && blockDominates(idom, si, bi) {
-				return nil
+				hasLoop = true
+				break
+			}
+		}
+		if hasLoop {
+			break
+		}
+	}
+	if hasLoop && (isCoro || len(fn.Values) > 64 || len(rpo) > 10) {
+		return nil
+	}
+
+	// Track which OpParam indices directly (or via single-store block-0 param alloca)
+	// feed an OpCallClosure callee operand.
+	var closureParamMask uint64
+	paramSlotIdx := make(map[mir.ValueID]int)
+	if hasLoop {
+		slotStores := make(map[mir.ValueID]int)
+		slotParam := make(map[mir.ValueID]int)
+		for _, bi := range rpo {
+			for _, vid := range fn.Blocks[bi].Values {
+				v := &fn.Values[vid]
+				if v.Op == mir.OpStore {
+					a := fn.ValueArgs(vid)
+					if len(a) >= 2 && int(a[0]) < len(fn.Values) && fn.Values[a[0]].Op == mir.OpAlloc {
+						slotStores[a[0]]++
+						if int(a[1]) < len(fn.Values) && fn.Values[a[1]].Op == mir.OpParam {
+							slotParam[a[0]] = int(fn.Values[a[1]].AuxInt)
+						} else {
+							slotParam[a[0]] = -1
+						}
+					}
+				}
+			}
+		}
+		for slot, cnt := range slotStores {
+			if cnt == 1 && slotParam[slot] >= 0 {
+				paramSlotIdx[slot] = slotParam[slot]
 			}
 		}
 	}
@@ -488,6 +538,22 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 			case mir.OpCallClosure, mir.OpCallIndirect, mir.OpIfaceInvoke:
 				nonLoweredCalls += 2
 				hasNonLoweredCallBlk[bi] = true
+				if hasLoop && v.Op == mir.OpCallClosure {
+					cargs := fn.ValueArgs(vid)
+					if len(cargs) >= 2 && int(cargs[0]) < len(fn.Values) {
+						fv := &fn.Values[cargs[0]]
+						if fv.Op == mir.OpParam && fv.AuxInt >= 0 && fv.AuxInt < 64 {
+							closureParamMask |= uint64(1) << uint(fv.AuxInt)
+						} else if fv.Op == mir.OpLoad {
+							la := fn.ValueArgs(cargs[0])
+							if len(la) >= 1 {
+								if pi, ok := paramSlotIdx[la[0]]; ok && pi >= 0 && pi < 64 {
+									closureParamMask |= uint64(1) << uint(pi)
+								}
+							}
+						}
+					}
+				}
 			case mir.OpMakeInterface, mir.OpTypeAssert,
 				mir.OpMapSet, mir.OpMapGet, mir.OpMapDelete, mir.OpMapIterInit,
 				mir.OpClear, mir.OpSIMD:
@@ -531,7 +597,13 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 	if !hasRet || b0HasPred {
 		return nil
 	}
-	if nonLoweredCalls == 0 {
+	if hasLoop {
+		// Only allow small single-loop HOFs that invoke a closure parameter
+		// (and have no other non-lowered calls besides that closure call).
+		if closureParamMask == 0 || len(entryAllocs) > 4 || totalAllocBytes > 48 || nonLoweredCalls > 2 {
+			return nil
+		}
+	} else if nonLoweredCalls == 0 {
 		// Pure 0-call leaf helpers (e.g. (*groupReference).key, (*groupsReference).group,
 		// math/bits.Mul64, (*frame).activeCode, simd.pureOpcode, switch-on-width helpers):
 		// allow up to 8 small scalar/param allocas (<=96B total) and up to 18 non-unreachable
@@ -643,26 +715,29 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 		return nil
 	}
 
-	isTinyLeaf := nonLoweredCalls == 0 && len(entryAllocs) <= 4 && totalAllocBytes <= 48 &&
+	isTinyLeaf := !hasLoop && nonLoweredCalls == 0 && len(entryAllocs) <= 4 && totalAllocBytes <= 48 &&
 		len(fn.Values) <= 64 && nonUnreachBlks <= 10
 
 	return &smallInlineCand{
-		fn:            fn,
-		decl:          decl,
-		rpo:           rpo,
-		inRPO:         inRPO,
-		numParams:     numParams,
-		paramTids:     pTids,
-		retTid:        retTid,
-		retTids:       retTids,
-		entryAllocs:   entryAllocs,
-		entryAllocSet: entryAllocSet,
-		hasRet:        hasRet,
-		b0HasPred:     b0HasPred,
-		isTinyLeaf:    isTinyLeaf,
-		hasRTTIOp:     hasRTTIOp,
-		retParamIdx:   retParamIdx,
-		alwaysPanics:  alwaysPanics,
+		fn:               fn,
+		decl:             decl,
+		rpo:              rpo,
+		inRPO:            inRPO,
+		numParams:        numParams,
+		paramTids:        pTids,
+		retTid:           retTid,
+		retTids:          retTids,
+		entryAllocs:      entryAllocs,
+		entryAllocSet:    entryAllocSet,
+		hasRet:           hasRet,
+		b0HasPred:        b0HasPred,
+		isTinyLeaf:       isTinyLeaf,
+		isClosure:        isClosure,
+		hasRTTIOp:        hasRTTIOp,
+		hasLoop:          hasLoop,
+		closureParamMask: closureParamMask,
+		retParamIdx:      retParamIdx,
+		alwaysPanics:     alwaysPanics,
 	}
 }
 
@@ -895,33 +970,169 @@ func typeTreeHasRTTIMeta(l *opsLowerer, tid hir.TypeID, seen map[hir.TypeID]bool
 	return false
 }
 
-func canInlineCallSite(l *opsLowerer, caller *mir.Func, cdecl *backend.FuncDecl, bi int, vid mir.ValueID, cands map[string]*smallInlineCand, callerHasDefer bool) *smallInlineCand {
+// computeRTTISensitiveVals marks every ValueID in fn whose TypeID (or nested
+// element/field TypeIDs) may be inspected for RTTI/GC metadata (unit.RTypeRefs,
+// GCDataRefs, GCElemRefs) by downstream lowerOpsInPlace. Used by canInlineCallSite
+// so cross-package inlining enforces rttiMetaPreserved fail-closed whenever a
+// call result can reach an RTTI-consuming op, without blocking ordinary calls
+// whose return values only flow into loads, arithmetic, branches, or calls.
+func computeRTTISensitiveVals(fn *mir.Func, l *opsLowerer) []bool {
+	n := len(fn.Values)
+	sens := make([]bool, n)
+	if n == 0 || !l.unit.RTTILowered {
+		return sens
+	}
+	var wl []mir.ValueID
+	mark := func(id mir.ValueID) {
+		if int(id) < n && !sens[id] {
+			sens[id] = true
+			wl = append(wl, id)
+		}
+	}
+	// Track stores into stack slots so RTTI sensitivity propagates Load(slot) -> Store(slot, val).
+	slotStores := make(map[mir.ValueID][]mir.ValueID)
+	for i := range fn.Values {
+		v := &fn.Values[i]
+		args := fn.ValueArgs(mir.ValueID(i))
+		switch v.Op {
+		case mir.OpStore:
+			if len(args) >= 2 {
+				slotStores[args[0]] = append(slotStores[args[0]], args[1])
+			}
+		case mir.OpMakeInterface, mir.OpTypeAssert,
+			mir.OpMapMake, mir.OpMapSet, mir.OpMapGet, mir.OpMapDelete, mir.OpMapIterInit,
+			mir.OpChanMake, mir.OpSliceMake, mir.OpSliceAppend, mir.OpSliceAppendSlice,
+			mir.OpHeapAlloc, mir.OpClear, mir.OpSIMD:
+			mark(mir.ValueID(i))
+			for _, a := range args {
+				mark(a)
+			}
+		case mir.OpCmpEq, mir.OpCmpNeq:
+			if len(args) >= 2 {
+				for side := 0; side < 2; side++ {
+					if int(args[side]) < n {
+						if td := l.typeDesc(fn.Values[args[side]].Type); td != nil &&
+							(td.Kind == hir.TypeStruct || td.Kind == hir.TypeArray || td.Kind == hir.TypeInterface) {
+							mark(args[0])
+							mark(args[1])
+							break
+						}
+					}
+				}
+			}
+		case mir.OpConvert:
+			if td := l.typeDesc(v.Type); td != nil && (td.Kind == hir.TypeInterface || td.Kind == hir.TypeMap) {
+				for _, a := range args {
+					mark(a)
+				}
+			} else if len(args) >= 1 && int(args[0]) < n {
+				if atd := l.typeDesc(fn.Values[args[0]].Type); atd != nil && (atd.Kind == hir.TypeInterface || atd.Kind == hir.TypeMap) {
+					mark(args[0])
+				}
+			}
+		}
+	}
+	for len(wl) > 0 {
+		id := wl[len(wl)-1]
+		wl = wl[:len(wl)-1]
+		v := &fn.Values[id]
+		args := fn.ValueArgs(id)
+		switch v.Op {
+		case mir.OpPhi, mir.OpPackTuple:
+			for _, a := range args {
+				mark(a)
+			}
+		case mir.OpSelect:
+			if len(args) >= 3 {
+				mark(args[1])
+				mark(args[2])
+			}
+		case mir.OpFieldExtract, mir.OpExtractTuple, mir.OpFieldAddr:
+			if len(args) >= 1 {
+				mark(args[0])
+			}
+		case mir.OpLoad:
+			if len(args) >= 1 {
+				for _, sv := range slotStores[args[0]] {
+					mark(sv)
+				}
+			}
+		}
+	}
+	return sens
+}
+
+func canInlineCallSite(l *opsLowerer, caller *mir.Func, cdecl *backend.FuncDecl, bi int, vid mir.ValueID, cands map[string]*smallInlineCand, callerHasDefer bool, rttiSens []bool) *smallInlineCand {
 	// Never inline into block 0 of a defer-bearing function (keeps EH prologue clean).
 	if callerHasDefer && bi == 0 {
 		return nil
 	}
 	v := &caller.Values[vid]
-	if v.Op != mir.OpCall || v.AuxSym == "" || v.AuxSym == caller.Name {
+	args := caller.ValueArgs(vid)
+	if len(args) == 0 {
 		return nil
 	}
-	cand := cands[v.AuxSym]
+	var targetSym string
+	isClosureCall := false
+	switch v.Op {
+	case mir.OpCall:
+		targetSym = v.AuxSym
+	case mir.OpCallClosure:
+		isClosureCall = true
+		targetSym = v.AuxSym
+		if targetSym == "" {
+			if int(args[0]) < len(caller.Values) && caller.Values[args[0]].Op == mir.OpMakeClosure {
+				targetSym = caller.Values[args[0]].AuxSym
+			}
+		} else if (v.Flags & mir.FlagNonNil) == 0 {
+			// Require guaranteed non-nil closure (or direct OpMakeClosure) before inlining
+			// so Go's nil-func panic semantics are always preserved.
+			if int(args[0]) >= len(caller.Values) || caller.Values[args[0]].Op != mir.OpMakeClosure {
+				return nil
+			}
+		}
+	default:
+		return nil
+	}
+	if targetSym == "" || targetSym == caller.Name {
+		return nil
+	}
+	cand := cands[targetSym]
 	if cand == nil {
 		return nil
 	}
-	if cand.fn.TargetFeatures != caller.TargetFeatures {
+	if cand.isClosure != isClosureCall {
 		return nil
 	}
-	args := caller.ValueArgs(vid)
-	if len(args) == 0 {
+	if cand.fn.TargetFeatures != caller.TargetFeatures {
 		return nil
 	}
 	nData := len(args) - 1 // trailing Mem token
 	if nData != cand.numParams {
 		return nil
 	}
+	if cand.hasLoop {
+		matchedClosure := false
+		for k := 0; k < nData && k < 64; k++ {
+			if (cand.closureParamMask & (uint64(1) << uint(k))) == 0 {
+				continue
+			}
+			a := args[k]
+			if int(a) < len(caller.Values) && caller.Values[a].Op == mir.OpMakeClosure && caller.Values[a].AuxSym != "" {
+				matchedClosure = true
+				break
+			}
+		}
+		if !matchedClosure {
+			return nil
+		}
+	}
 	for k := 0; k < nData; k++ {
 		argTid := caller.Values[args[k]].Type
-		if caller.Values[args[k]].Op == mir.OpAlloc || caller.Values[args[k]].Op == mir.OpGlobalAddr ||
+		if isClosureCall && k == 0 {
+			// Closure funcval (TypeSignature) is passed as .env pointer (param 0).
+			argTid = l.tidUnsafePtr
+		} else if caller.Values[args[k]].Op == mir.OpAlloc || caller.Values[args[k]].Op == mir.OpGlobalAddr ||
 			caller.Values[args[k]].Op == mir.OpFieldAddr || caller.Values[args[k]].Op == mir.OpPtrIndex ||
 			caller.Values[args[k]].Op == mir.OpSliceElemAddr || caller.Values[args[k]].Op == mir.OpUnsafeAdd ||
 			caller.Values[args[k]].Op == mir.OpUnsafeData || caller.Values[args[k]].Op == mir.OpHeapAlloc {
@@ -937,6 +1148,7 @@ func canInlineCallSite(l *opsLowerer, caller *mir.Func, cdecl *backend.FuncDecl,
 			}
 		}
 	}
+	needRetRTTI := int(vid) < len(rttiSens) && rttiSens[vid]
 	callIsVoid := isVoidTypeForInline(l, v.Type)
 	if len(cand.retTids) > 1 {
 		if callIsVoid {
@@ -950,7 +1162,7 @@ func canInlineCallSite(l *opsLowerer, caller *mir.Func, cdecl *backend.FuncDecl,
 			if !typesCompatForInline(l, ctd.Fields[i].Type, rt, cand.hasRTTIOp) {
 				return nil
 			}
-			if !rttiMetaPreserved(l, rt, ctd.Fields[i].Type, nil) {
+			if needRetRTTI && !rttiMetaPreserved(l, rt, ctd.Fields[i].Type, nil) {
 				return nil
 			}
 		}
@@ -965,10 +1177,10 @@ func canInlineCallSite(l *opsLowerer, caller *mir.Func, cdecl *backend.FuncDecl,
 		if !typesCompatForInline(l, v.Type, cand.retTid, cand.hasRTTIOp) {
 			return nil
 		}
-		if !rttiMetaPreserved(l, cand.retTid, v.Type, nil) {
+		if needRetRTTI && !rttiMetaPreserved(l, cand.retTid, v.Type, nil) {
 			return nil
 		}
-		if cand.retParamIdx >= 0 && cand.retParamIdx < nData {
+		if needRetRTTI && cand.retParamIdx >= 0 && cand.retParamIdx < nData {
 			retArgTid := caller.Values[args[cand.retParamIdx]].Type
 			if !rttiMetaPreserved(l, retArgTid, v.Type, nil) {
 				return nil
@@ -979,8 +1191,37 @@ func canInlineCallSite(l *opsLowerer, caller *mir.Func, cdecl *backend.FuncDecl,
 	return cand
 }
 
+// matchStatelessClosureCall reports whether vid is an OpCallClosure whose callee
+// operand is a compile-time constant stateless OpMakeClosure(sym, nil) eligible
+// for direct OpCall devirtualization (so subsequent inline rounds can inline sym).
+func matchStatelessClosureCall(l *opsLowerer, fn *mir.Func, vid mir.ValueID) (string, bool) {
+	v := &fn.Values[vid]
+	if v.Op != mir.OpCallClosure {
+		return "", false
+	}
+	args := fn.ValueArgs(vid)
+	if len(args) < 2 {
+		return "", false
+	}
+	fv := args[0]
+	if int(fv) >= len(fn.Values) || fn.Values[fv].Op != mir.OpMakeClosure || fn.Values[fv].AuxSym == "" {
+		return "", false
+	}
+	mkSym := fn.Values[fv].AuxSym
+	mkArgs := fn.ValueArgs(fv)
+	if len(mkArgs) < 1 || int(mkArgs[0]) >= len(fn.Values) || fn.Values[mkArgs[0]].Op != mir.OpConstNil {
+		return "", false
+	}
+	tdecl := l.findDecl(mkSym)
+	if tdecl == nil || tdecl.HasClosureEnv || tdecl.IsCoro || tdecl.VariadicC || len(tdecl.ParamTypes) != len(args)-2 {
+		return "", false
+	}
+	return mkSym, true
+}
+
 func callerHasEligibleCall(l *opsLowerer, caller *mir.Func, cdecl *backend.FuncDecl, cands map[string]*smallInlineCand) bool {
 	hasDefer := funcHasDeferOrEHOp(caller)
+	rttiSens := computeRTTISensitiveVals(caller, l)
 	for bi := range caller.Blocks {
 		for _, vid := range caller.Blocks[bi].Values {
 			if canLowerMathBitcastCall(l, caller, vid) {
@@ -989,7 +1230,10 @@ func callerHasEligibleCall(l *opsLowerer, caller *mir.Func, cdecl *backend.FuncD
 			if _, ok := matchLittleEndianBinaryCall(l, caller, vid); ok {
 				return true
 			}
-			if canInlineCallSite(l, caller, cdecl, bi, vid, cands, hasDefer) != nil {
+			if _, ok := matchStatelessClosureCall(l, caller, vid); ok {
+				return true
+			}
+			if canInlineCallSite(l, caller, cdecl, bi, vid, cands, hasDefer, rttiSens) != nil {
 				return true
 			}
 		}
@@ -999,6 +1243,7 @@ func callerHasEligibleCall(l *opsLowerer, caller *mir.Func, cdecl *backend.FuncD
 
 func inlineCallsIntoFunc(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, cands map[string]*smallInlineCand, maxAdd int) (*mir.Func, bool) {
 	hasDefer := funcHasDeferOrEHOp(orig)
+	rttiSens := computeRTTISensitiveVals(orig, l)
 	rw := newFuncRewriter(l, orig, decl, false)
 	addedVals := 0
 	didAny := false
@@ -1079,6 +1324,73 @@ func inlineCallsIntoFunc(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, 
 			}
 		}
 
+		emitInlinedOp := func(cvid mir.ValueID, cv *mir.Value) {
+			cargs := cal.ValueArgs(cvid)
+			if canLowerMathBitcastCall(l, cal, cvid) {
+				bc := rw.emit(mir.OpIntrinsic, cv.Type, -1, "llgo2.bitcast", 0, calDataArg(cargs[0]), calMemArg(cargs[1]))
+				calValMap[cvid] = bc
+				calMemMap[cvid] = bc
+				return
+			}
+			if leInfo, ok := matchLittleEndianBinaryCall(l, cal, cvid); ok {
+				var vv mir.ValueID
+				if leInfo.isPut {
+					vv = calDataArg(leInfo.valArg)
+				}
+				rv, rm := emitLoweredLittleEndianBinary(rw, l, cv.Type, leInfo, calDataArg(leInfo.sliceArg), vv, calMemArg(leInfo.memArg))
+				calValMap[cvid] = rv
+				calMemMap[cvid] = rm
+				return
+			}
+			if cv.Op == mir.OpCallClosure && len(cargs) >= 2 {
+				fvNew := calDataArg(cargs[0])
+				if int(fvNew) < len(rw.fn.Values) && rw.fn.Values[fvNew].Op == mir.OpMakeClosure && rw.fn.Values[fvNew].AuxSym != "" {
+					mkSym := rw.fn.Values[fvNew].AuxSym
+					mkArgs := rw.fn.ValueArgs(fvNew)
+					if len(mkArgs) >= 1 && int(mkArgs[0]) < len(rw.fn.Values) && rw.fn.Values[mkArgs[0]].Op == mir.OpConstNil {
+						if tdecl := l.findDecl(mkSym); tdecl != nil && !tdecl.HasClosureEnv && !tdecl.IsCoro && !tdecl.VariadicC && len(tdecl.ParamTypes) == len(cargs)-2 {
+							directArgs := make([]mir.ValueID, len(cargs)-1)
+							for j := 1; j < len(cargs)-1; j++ {
+								directArgs[j-1] = calDataArg(cargs[j])
+							}
+							directArgs[len(directArgs)-1] = calMemArg(cargs[len(cargs)-1])
+							id := rw.emit(mir.OpCall, cv.Type, 0, mkSym, cv.Flags, directArgs...)
+							calValMap[cvid] = id
+							calMemMap[cvid] = id
+							return
+						}
+					}
+					// Closure with captures: stamp known AuxSym + FlagNonNil for direct call.
+					newArgs := make([]mir.ValueID, len(cargs))
+					for j, a := range cargs {
+						if j == len(cargs)-1 {
+							newArgs[j] = calMemArg(a)
+						} else {
+							newArgs[j] = calDataArg(a)
+						}
+					}
+					id := rw.emit(mir.OpCallClosure, cv.Type, cv.AuxInt, mkSym, cv.Flags|mir.FlagNonNil, newArgs...)
+					calValMap[cvid] = id
+					calMemMap[cvid] = id
+					return
+				}
+			}
+			newArgs := make([]mir.ValueID, len(cargs))
+			reqMem := cv.Op.RequiresMem()
+			for j, a := range cargs {
+				if reqMem && j == len(cargs)-1 {
+					newArgs[j] = calMemArg(a)
+				} else {
+					newArgs[j] = calDataArg(a)
+				}
+			}
+			id := rw.emit(cv.Op, cv.Type, cv.AuxInt, cv.AuxSym, cv.Flags, newArgs...)
+			calValMap[cvid] = id
+			if cv.Op.ProducesMem() || (cv.Flags&mir.FlagIsMem) != 0 {
+				calMemMap[cvid] = id
+			}
+		}
+
 		// Fast path: single-block callee ending in TermReturn -> splice straight into rw.curBlk!
 		if len(cand.rpo) == 1 && !cand.b0HasPred && cal.Blocks[0].Term == mir.TermReturn {
 			cb := &cal.Blocks[0]
@@ -1103,37 +1415,7 @@ func inlineCallsIntoFunc(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, 
 						calValMap[cvid] = callArgs[pi]
 					}
 				default:
-					cargs := cal.ValueArgs(cvid)
-					if canLowerMathBitcastCall(l, cal, cvid) {
-						bc := rw.emit(mir.OpIntrinsic, cv.Type, -1, "llgo2.bitcast", 0, calDataArg(cargs[0]), calMemArg(cargs[1]))
-						calValMap[cvid] = bc
-						calMemMap[cvid] = bc
-						continue
-					}
-					if leInfo, ok := matchLittleEndianBinaryCall(l, cal, cvid); ok {
-						var vv mir.ValueID
-						if leInfo.isPut {
-							vv = calDataArg(leInfo.valArg)
-						}
-						rv, rm := emitLoweredLittleEndianBinary(rw, l, cv.Type, leInfo, calDataArg(leInfo.sliceArg), vv, calMemArg(leInfo.memArg))
-						calValMap[cvid] = rv
-						calMemMap[cvid] = rm
-						continue
-					}
-					newArgs := make([]mir.ValueID, len(cargs))
-					reqMem := cv.Op.RequiresMem()
-					for j, a := range cargs {
-						if reqMem && j == len(cargs)-1 {
-							newArgs[j] = calMemArg(a)
-						} else {
-							newArgs[j] = calDataArg(a)
-						}
-					}
-					id := rw.emit(cv.Op, cv.Type, cv.AuxInt, cv.AuxSym, cv.Flags, newArgs...)
-					calValMap[cvid] = id
-					if cv.Op.ProducesMem() || (cv.Flags&mir.FlagIsMem) != 0 {
-						calMemMap[cvid] = id
-					}
+					emitInlinedOp(cvid, cv)
 				}
 			}
 			retMem := entryMemAfterZero
@@ -1226,37 +1508,7 @@ func inlineCallsIntoFunc(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, 
 						isMem:  isMem,
 					})
 				default:
-					cargs := cal.ValueArgs(cvid)
-					if canLowerMathBitcastCall(l, cal, cvid) {
-						bc := rw.emit(mir.OpIntrinsic, cv.Type, -1, "llgo2.bitcast", 0, calDataArg(cargs[0]), calMemArg(cargs[1]))
-						calValMap[cvid] = bc
-						calMemMap[cvid] = bc
-						continue
-					}
-					if leInfo, ok := matchLittleEndianBinaryCall(l, cal, cvid); ok {
-						var vv mir.ValueID
-						if leInfo.isPut {
-							vv = calDataArg(leInfo.valArg)
-						}
-						rv, rm := emitLoweredLittleEndianBinary(rw, l, cv.Type, leInfo, calDataArg(leInfo.sliceArg), vv, calMemArg(leInfo.memArg))
-						calValMap[cvid] = rv
-						calMemMap[cvid] = rm
-						continue
-					}
-					newArgs := make([]mir.ValueID, len(cargs))
-					reqMem := cv.Op.RequiresMem()
-					for j, a := range cargs {
-						if reqMem && j == len(cargs)-1 {
-							newArgs[j] = calMemArg(a)
-						} else {
-							newArgs[j] = calDataArg(a)
-						}
-					}
-					id := rw.emit(cv.Op, cv.Type, cv.AuxInt, cv.AuxSym, cv.Flags, newArgs...)
-					calValMap[cvid] = id
-					if cv.Op.ProducesMem() || (cv.Flags&mir.FlagIsMem) != 0 {
-						calMemMap[cvid] = id
-					}
+					emitInlinedOp(cvid, cv)
 				}
 			}
 
@@ -1438,7 +1690,36 @@ func inlineCallsIntoFunc(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, 
 					didAny = true
 					continue
 				}
-				if cand := canInlineCallSite(l, orig, decl, bi, vid, cands, hasDefer); cand != nil {
+				if cand := canInlineCallSite(l, orig, decl, bi, vid, cands, hasDefer, rttiSens); cand != nil {
+					allowTiny := cand.isTinyLeaf && addedVals < maxAdd*3 && len(rw.fn.Values) < 16000
+					if allowTiny || (addedVals < maxAdd && len(rw.fn.Values) < 12000) {
+						inlineAtSite(vid, v, origArgs, cand)
+						if cand.isTinyLeaf {
+							addedVals += 4
+						} else {
+							addedVals += len(cand.fn.Values)
+						}
+						didAny = true
+						continue
+					}
+				}
+				rw.copyOp(vid, v, origArgs)
+
+			case mir.OpCallClosure:
+				if mkSym, ok := matchStatelessClosureCall(l, orig, vid); ok {
+					directArgs := make([]mir.ValueID, len(origArgs)-1)
+					for j := 1; j < len(origArgs)-1; j++ {
+						directArgs[j-1] = rw.dataArg(origArgs[j])
+					}
+					directArgs[len(directArgs)-1] = rw.memArg(origArgs[len(origArgs)-1])
+					id := rw.emit(mir.OpCall, v.Type, 0, mkSym, v.Flags, directArgs...)
+					rw.valMap[vid] = id
+					rw.memMap[vid] = id
+					rw.curMem = id
+					didAny = true
+					continue
+				}
+				if cand := canInlineCallSite(l, orig, decl, bi, vid, cands, hasDefer, rttiSens); cand != nil {
 					allowTiny := cand.isTinyLeaf && addedVals < maxAdd*3 && len(rw.fn.Values) < 16000
 					if allowTiny || (addedVals < maxAdd && len(rw.fn.Values) < 12000) {
 						inlineAtSite(vid, v, origArgs, cand)

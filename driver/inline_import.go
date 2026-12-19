@@ -97,17 +97,90 @@ func isSafeCrossPkgInlineBody(pkg *hir.Package, body *hir.FuncBody, allowIfaceCa
 	return okStmts(body.Stmts)
 }
 
+func isZeroCallZeroGlobalBody(body *hir.FuncBody) bool {
+	if body == nil || len(body.Stmts) == 0 {
+		return false
+	}
+	var okExpr func(e *hir.Expr) bool
+	okExpr = func(e *hir.Expr) bool {
+		if e == nil || e.Kind == hir.ExprInvalid {
+			return true
+		}
+		switch e.Kind {
+		case hir.ExprCall, hir.ExprExtCall, hir.ExprIfaceCall, hir.ExprForeignCall,
+			hir.ExprGlobal, hir.ExprMake, hir.ExprMakeIface, hir.ExprTypeAssert,
+			hir.ExprClosure, hir.ExprPanic, hir.ExprRecover:
+			return false
+		}
+		for i := range e.Args {
+			if !okExpr(&e.Args[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	var okStmts func(stmts []hir.Stmt) bool
+	okStmts = func(stmts []hir.Stmt) bool {
+		for i := range stmts {
+			st := &stmts[i]
+			switch st.Kind {
+			case hir.StmtGo, hir.StmtDefer, hir.StmtChanSend, hir.StmtYield, hir.StmtReallocLocal:
+				return false
+			}
+			if !okExpr(&st.Target) || !okExpr(&st.Expr) || !okExpr(&st.Cond) {
+				return false
+			}
+			if !okStmts(st.Body) || !okStmts(st.ElseBody) || !okStmts(st.Post) {
+				return false
+			}
+		}
+		return true
+	}
+	return okStmts(body.Stmts)
+}
+
 // foreignTypeImporter lazily imports ONLY the transitive closure of foreign
 // TypeIDs and StrIDs actually referenced by devirtualized declarations or
 // cross-package inlined functions into unit, avoiding full foreign package
 // type/string table duplication. One instance is shared across all
 // ensureDevirtExternalDecls and importCrossPkgInlines calls for a unit.
 type foreignTypeImporter struct {
-	unit        *backend.Unit
-	dstPkgPath  string
-	cloned      bool
-	filesCloned bool
-	byPkg       map[string]*foreignPkgRemap
+	unit           *backend.Unit
+	dstPkgPath     string
+	cloned         bool
+	filesCloned    bool
+	byPkg          map[string]*foreignPkgRemap
+	unitPrimByKind [32]hir.TypeID
+	primScanned    bool
+}
+
+func isUnnamedCanonicalPrimitiveKind(k hir.TypeKind) bool {
+	switch k {
+	case hir.TypeVoid, hir.TypeBool,
+		hir.TypeInt8, hir.TypeInt16, hir.TypeInt32, hir.TypeInt64,
+		hir.TypeUint8, hir.TypeUint16, hir.TypeUint32, hir.TypeUint64,
+		hir.TypeInt, hir.TypeUint, hir.TypeUintptr,
+		hir.TypeFloat32, hir.TypeFloat64,
+		hir.TypeComplex64, hir.TypeComplex128,
+		hir.TypeString, hir.TypeUnsafePtr:
+		return true
+	}
+	return false
+}
+
+func (im *foreignTypeImporter) ensurePrimTable() {
+	if im.primScanned {
+		return
+	}
+	im.primScanned = true
+	for i := 1; i < len(im.unit.Types); i++ {
+		td := &im.unit.Types[i]
+		if td.Name == 0 && isUnnamedCanonicalPrimitiveKind(td.Kind) && int(td.Kind) < len(im.unitPrimByKind) {
+			if im.unitPrimByKind[td.Kind] == 0 {
+				im.unitPrimByKind[td.Kind] = hir.TypeID(i)
+			}
+		}
+	}
 }
 
 type foreignPkgRemap struct {
@@ -199,13 +272,23 @@ func (im *foreignTypeImporter) remapType(srcPkg *hir.Package, pkgPath string, sr
 	if dstID, ok := pm.typeMap[srcID]; ok {
 		return dstID
 	}
+	td := srcPkg.Types[srcID]
+	// Reuse existing unnamed builtin primitive TypeIDs in unit.Types so cross-package
+	// inlined functions returning bool/int/string/unsafe.Pointer share the caller's
+	// canonical TypeID (and its LowerRTTI RTypeRefs/GCDataRefs slots) instead of
+	// creating duplicate primitive TypeDesc entries.
+	if td.Name == 0 && isUnnamedCanonicalPrimitiveKind(td.Kind) && int(td.Kind) < len(im.unitPrimByKind) {
+		im.ensurePrimTable()
+		if existing := im.unitPrimByKind[td.Kind]; existing != 0 {
+			pm.typeMap[srcID] = existing
+			return existing
+		}
+	}
 	im.ensureCloned()
 	// Reserve slot first so cyclic Go types (e.g. struct Node { Next *Node }) terminate cleanly.
 	dstID := hir.TypeID(len(im.unit.Types))
 	pm.typeMap[srcID] = dstID
 	im.unit.Types = append(im.unit.Types, hir.TypeDesc{})
-
-	td := srcPkg.Types[srcID]
 	ntd := td
 	if ntd.Name != 0 {
 		ntd.Name = im.remapStr(srcPkg, pm, ntd.Name)
@@ -444,9 +527,17 @@ func importCrossPkgInlines(
 			}
 			// Package runtime is never exported into other packages, and only imports
 			// pure leaf helpers from internal/abi (e.g. (*Type).Kind in runtime.typehash)
-			// to avoid linkname cycles with internal/runtime/*.
-			if dstPkgPath == "runtime" && cand.pkgPath != "internal/abi" {
-				continue
+			// plus zero-call/zero-global field accessors from internal/runtime/maps
+			// (e.g. (*Iter).Key, (*Iter).Elem in runtime.llgo2MapIterNext) to avoid
+			// linkname cycles with internal/runtime/*.
+			if dstPkgPath == "runtime" {
+				if cand.pkgPath == "internal/abi" {
+					// allowed
+				} else if cand.pkgPath == "internal/runtime/maps" && cand.fs.InlineCost <= 20 && isZeroCallZeroGlobalBody(cand.body) {
+					// pure leaf accessor (no calls or globals => zero linkname risk)
+				} else {
+					continue
+				}
 			}
 			// Allow both `$coro` bridges and plain sync-ABI fast-path wrappers (e.g.
 			// `sync.(*Mutex).Lock` -> `internal/sync.(*Mutex).Lock` inside Guard-1
