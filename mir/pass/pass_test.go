@@ -1666,3 +1666,142 @@ func TestWave6StackMapEscape(t *testing.T) {
 		}
 	}
 }
+
+func TestProveMinLenClampBCEAndShiftedIVStripMine(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},
+		{Kind: hir.TypeSlice, Size: 24, Align: 8, Elem: 1, HasPointers: true, PtrBytes: 8},
+		{Kind: hir.TypeBool, Size: 1, Align: 1},
+	}
+
+	fn := mir.NewFunc("sumMin", spec)
+	m0 := fn.Emit(0, mir.OpInitMem, 0, 0, "mem0", mir.FlagIsMem, 1)
+	pa := fn.Emit(0, mir.OpParam, 2, 0, "a", 0, 1)
+	pb := fn.Emit(0, mir.OpParam, 2, 1, "b", 0, 1)
+	slotN := fn.Emit(0, mir.OpAlloc, 1, 0, "n", 0, 1, m0)
+	slotI := fn.Emit(0, mir.OpAlloc, 1, 0, "i", 0, 1, slotN)
+	c0 := fn.Emit(0, mir.OpConstInt, 1, 0, "", 0, 1)
+	c3 := fn.Emit(0, mir.OpConstInt, 1, 3, "", 0, 1)
+	c4 := fn.Emit(0, mir.OpConstInt, 1, 4, "", 0, 1)
+
+	lenA := fn.Emit(0, mir.OpStringLen, 1, 0, "", 0, 1, pa)
+	stN0 := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 1, slotN, lenA, slotI)
+	lenB0 := fn.Emit(0, mir.OpStringLen, 1, 0, "", 0, 1, pb)
+	ldN0 := fn.Emit(0, mir.OpLoad, 1, 0, "", 0, 1, slotN, stN0)
+	cmpMin := fn.Emit(0, mir.OpCmpLt, 3, 0, "", 0, 1, lenB0, ldN0)
+
+	thenBlk := fn.NewBlock("if.then")
+	elseBlk := fn.NewBlock("if.else")
+	mergeBlk := fn.NewBlock("if.merge")
+	condBlk := fn.NewBlock("for.cond")
+	bodyBlk := fn.NewBlock("for.body")
+	exitBlk := fn.NewBlock("for.exit")
+
+	fn.SetBranch(0, cmpMin, thenBlk, elseBlk)
+	lenB1 := fn.Emit(thenBlk, mir.OpStringLen, 1, 0, "", 0, 2, pb)
+	stN1 := fn.Emit(thenBlk, mir.OpStore, 0, 0, "", 0, 2, slotN, lenB1, stN0)
+	fn.SetJump(thenBlk, mergeBlk)
+	fn.SetJump(elseBlk, mergeBlk)
+
+	mMerge := fn.Emit(mergeBlk, mir.OpPhi, 0, 0, "", mir.FlagIsMem, 3, stN1, stN0)
+	stI0 := fn.Emit(mergeBlk, mir.OpStore, 0, 0, "", 0, 3, slotI, c0, mMerge)
+	fn.SetJump(mergeBlk, condBlk)
+
+	mLoop := fn.Emit(condBlk, mir.OpPhi, 0, 0, "", mir.FlagIsMem, 4, stI0, m0)
+	ldI := fn.Emit(condBlk, mir.OpLoad, 1, 0, "", 0, 4, slotI, mLoop)
+	ldN := fn.Emit(condBlk, mir.OpLoad, 1, 0, "", 0, 4, slotN, mLoop)
+	iPlus3Cond := fn.Emit(condBlk, mir.OpAdd, 1, 0, "", 0, 4, ldI, c3)
+	cmpLoop := fn.Emit(condBlk, mir.OpCmpLt, 3, 0, "", 0, 4, iPlus3Cond, ldN)
+	fn.SetBranch(condBlk, cmpLoop, bodyBlk, exitBlk)
+
+	poll := fn.Emit(bodyBlk, mir.OpPreemptCheck, 0, 0, "", 0, 5, mLoop)
+	ldIB := fn.Emit(bodyBlk, mir.OpLoad, 1, 0, "", 0, 5, slotI, poll)
+	iPlus3Body := fn.Emit(bodyBlk, mir.OpAdd, 1, 0, "", 0, 5, ldIB, c3)
+	idxA := fn.Emit(bodyBlk, mir.OpSliceIndex, 1, 0, "", 0, 5, pa, iPlus3Body, poll)
+	idxB := fn.Emit(bodyBlk, mir.OpSliceIndex, 1, 0, "", 0, 5, pb, iPlus3Body, poll)
+	iNext := fn.Emit(bodyBlk, mir.OpAdd, 1, 0, "", 0, 5, ldIB, c4)
+	stI1 := fn.Emit(bodyBlk, mir.OpStore, 0, 0, "", 0, 5, slotI, iNext, poll)
+	fn.SetJump(bodyBlk, condBlk)
+	fn.Args[fn.Values[mLoop].ArgOff+1] = stI1
+
+	fn.SetReturn(exitBlk, c0, mLoop)
+
+	var st Stats
+	if err := RunFunc(fn, types, DefaultOptions(2), &st); err != nil {
+		t.Fatalf("RunFunc failed: %v", err)
+	}
+	if (fn.Values[idxA].Flags & mir.FlagInBounds) == 0 {
+		t.Fatalf("expected a[i+3] to be proven FlagInBounds via min(len(a),len(b))")
+	}
+	if (fn.Values[idxB].Flags & mir.FlagInBounds) == 0 {
+		t.Fatalf("expected b[i+3] to be proven FlagInBounds via min(len(a),len(b))")
+	}
+	if fn.Values[poll].AuxInt != DefaultStripMineChunk {
+		t.Fatalf("expected shifted IV loop `i+3 < n` to strip-mine (AuxInt=%d), got %d", DefaultStripMineChunk, fn.Values[poll].AuxInt)
+	}
+}
+
+func TestStripMiningNestedLoopWithLowerNumberedPostBlock(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},
+		{Kind: hir.TypeBool, Size: 1, Align: 1},
+	}
+
+	fn := mir.NewFunc("nestedSieveShape", spec)
+	m0 := fn.Emit(0, mir.OpInitMem, 0, 0, "mem0", mir.FlagIsMem, 1)
+	slotP := fn.Emit(0, mir.OpAlloc, 1, 0, "p", 0, 1, m0)
+	slotM := fn.Emit(0, mir.OpAlloc, 1, 0, "m", 0, 1, slotP)
+	c2 := fn.Emit(0, mir.OpConstInt, 1, 2, "", 0, 1)
+	c1 := fn.Emit(0, mir.OpConstInt, 1, 1, "", 0, 1)
+	cLim := fn.Emit(0, mir.OpConstInt, 1, 1000, "", 0, 1)
+	stP0 := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 1, slotP, c2, slotM)
+
+	outerCond := fn.NewBlock("outer.cond")
+	outerBody := fn.NewBlock("outer.body")
+	outerPost := fn.NewBlock("outer.post")
+	outerExit := fn.NewBlock("outer.exit")
+	innerCond := fn.NewBlock("inner.cond")
+	innerBody := fn.NewBlock("inner.body")
+	innerDone := fn.NewBlock("inner.done")
+
+	fn.SetJump(0, outerCond)
+	ldP := fn.Emit(outerCond, mir.OpLoad, 1, 0, "", 0, 2, slotP, stP0)
+	cmpOuter := fn.Emit(outerCond, mir.OpCmpLeq, 2, 0, "", 0, 2, ldP, cLim)
+	fn.SetBranch(outerCond, cmpOuter, outerBody, outerExit)
+
+	outerPoll := fn.Emit(outerBody, mir.OpPreemptCheck, 0, 0, "", 0, 3, stP0)
+	stM0 := fn.Emit(outerBody, mir.OpStore, 0, 0, "", 0, 3, slotM, ldP, outerPoll)
+	condIf := fn.Emit(outerBody, mir.OpCmpLt, 2, 0, "", 0, 3, ldP, cLim)
+	fn.SetBranch(outerBody, condIf, innerCond, outerPost)
+
+	ldM := fn.Emit(innerCond, mir.OpLoad, 1, 0, "", 0, 4, slotM, stM0)
+	cmpInner := fn.Emit(innerCond, mir.OpCmpLeq, 2, 0, "", 0, 4, ldM, cLim)
+	fn.SetBranch(innerCond, cmpInner, innerBody, innerDone)
+
+	innerPoll := fn.Emit(innerBody, mir.OpPreemptCheck, 0, 0, "", 0, 5, stM0)
+	mNext := fn.Emit(innerBody, mir.OpAdd, 1, 0, "", 0, 5, ldM, ldP)
+	_ = fn.Emit(innerBody, mir.OpStore, 0, 0, "", 0, 5, slotM, mNext, innerPoll)
+	fn.SetJump(innerBody, innerCond)
+
+	fn.SetJump(innerDone, outerPost)
+	pNext := fn.Emit(outerPost, mir.OpAdd, 1, 0, "", 0, 6, ldP, c1)
+	_ = fn.Emit(outerPost, mir.OpStore, 0, 0, "", 0, 6, slotP, pNext, outerPoll)
+	fn.SetJump(outerPost, outerCond)
+
+	fn.SetReturn(outerExit, c2, stP0)
+
+	var st Stats
+	if err := RunFunc(fn, types, DefaultOptions(2), &st); err != nil {
+		t.Fatalf("RunFunc failed: %v", err)
+	}
+	if fn.Values[innerPoll].AuxInt != DefaultStripMineChunk {
+		t.Fatalf("expected inner loop to strip-mine, got AuxInt=%d", fn.Values[innerPoll].AuxInt)
+	}
+	if fn.Values[outerPoll].AuxInt != DefaultStripMineChunk {
+		t.Fatalf("expected outer loop with lower-numbered post block to strip-mine, got AuxInt=%d", fn.Values[outerPoll].AuxInt)
+	}
+}

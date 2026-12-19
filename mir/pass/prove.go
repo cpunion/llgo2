@@ -442,7 +442,8 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 	}
 
 	// 2. Compute immediate dominators over fn.Blocks (Cooper-Harvey-Kennedy).
-	idom := mir.ComputeDomTree(fn).IDom
+	dt := mir.ComputeDomTree(fn)
+	idom := dt.IDom
 
 	// Track which OpAlloc slots are written in each block so mutable-slot facts
 	// are never relied upon after an in-block reassignment (e.g. `i--; s[i]`).
@@ -736,10 +737,246 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 		baseKey mir.ValueID // proven: len(baseKey) >= minLen
 		minLen  int64
 	}
+	type slotLELenFact struct {
+		slot    mir.ValueID // proven: load(slot) <= len(baseKey) at and under this block
+		baseKey mir.ValueID
+	}
 	blockFacts := make([][]boundFact, nb)
 	blockLenGE := make([][]lenGEFact, nb)
 	blockMinVal := make([][]minValFact, nb)
 	blockMinLen := make([][]minLenFact, nb)
+	blockSlotLELen := make([][]slotLELenFact, nb)
+
+	// Detect `min(len(a), len(b), ...)` length-clamping patterns on non-escaping OpAlloc slots:
+	//   n := len(a)
+	//   if len(b) < n { n = len(b) }   (and N-way chains / 2-arm min(len(a), len(b)))
+	// Every guarded store only decreases `n`, so after the merge block `n <= len(a)` and `n <= len(b)`.
+	{
+		type slotStoreInfo struct {
+			blk int
+			pos int
+			val mir.ValueID
+		}
+		storesBySlot := make(map[mir.ValueID][]slotStoreInfo)
+		for bi := range fn.Blocks {
+			for pos, vid := range fn.Blocks[bi].Values {
+				v := &fn.Values[vid]
+				if v.Op != mir.OpStore {
+					continue
+				}
+				a := fn.ValueArgs(vid)
+				if len(a) < 2 || int(a[0]) >= nv || fn.Values[a[0]].Op != mir.OpAlloc || slotEscapesAddr[a[0]] {
+					continue
+				}
+				if slotStoreCount[a[0]] < 2 {
+					continue
+				}
+				storesBySlot[a[0]] = append(storesBySlot[a[0]], slotStoreInfo{blk: bi, pos: pos, val: a[1]})
+			}
+		}
+		// Helper: check if branch `pb` tests `len(bk) <(=) load(slot)` (or `load(slot) >(=) len(bk)`)
+		// on edge `pb -> updBlk`, where `otherBlk` is the opposite branch target.
+		isClampGuard := func(pb *mir.Block, updBlk mir.BlockID, slot, bk mir.ValueID) bool {
+			if pb.Term != mir.TermBranch || pb.Cond == mir.NoValue || len(pb.Succs) < 2 {
+				return false
+			}
+			cv := &fn.Values[pb.Cond]
+			ca := fn.ValueArgs(pb.Cond)
+			if len(ca) != 2 {
+				return false
+			}
+			isTrueEdge := (pb.Succs[0] == updBlk)
+			isFalseEdge := (pb.Succs[1] == updBlk)
+			if !isTrueEdge && !isFalseEdge {
+				return false
+			}
+			// Check whether operand `id` loads `slot` (possibly after a value-preserving convert).
+			isSlotLoad := func(id mir.ValueID) bool {
+				return canonicalIdxSource(id) == slot
+			}
+			// Check whether operand `id` is `len(bk)`.
+			isLenOf := func(id mir.ValueID) bool {
+				rbk, ok := resolveLenSlice(id)
+				return ok && rbk == bk
+			}
+			// On edge pb -> updBlk we need: len(bk) <= load(slot), AND on the opposite edge: load(slot) <= len(bk).
+			// True for `len(bk) < load(slot)` / `len(bk) <= load(slot)` on true edge,
+			// or `load(slot) > len(bk)` / `load(slot) >= len(bk)` on true edge (and inverted on false edge).
+			op := cv.Op
+			if isFalseEdge {
+				switch op {
+				case mir.OpCmpLt:
+					op = mir.OpCmpGeq
+				case mir.OpCmpLeq:
+					op = mir.OpCmpGt
+				case mir.OpCmpGt:
+					op = mir.OpCmpLeq
+				case mir.OpCmpGeq:
+					op = mir.OpCmpLt
+				default:
+					return false
+				}
+			}
+			if (op == mir.OpCmpLt || op == mir.OpCmpLeq) && isLenOf(ca[0]) && isSlotLoad(ca[1]) {
+				return true
+			}
+			if (op == mir.OpCmpGt || op == mir.OpCmpGeq) && isSlotLoad(ca[0]) && isLenOf(ca[1]) {
+				return true
+			}
+			return false
+		}
+		for slot, sts := range storesBySlot {
+			// Ignore a dead block-0 zero-init store if overwritten in block 0 before any load of `slot`.
+			if len(sts) >= 2 && sts[0].blk == 0 && sts[1].blk == 0 &&
+				int(sts[0].val) < nv && fn.Values[sts[0].val].Op == mir.OpConstInt && fn.Values[sts[0].val].AuxInt == 0 {
+				loadedBetween := false
+				for p := sts[0].pos + 1; p < sts[1].pos; p++ {
+					vid := fn.Blocks[0].Values[p]
+					if fn.Values[vid].Op == mir.OpLoad {
+						la := fn.ValueArgs(vid)
+						if len(la) >= 1 && la[0] == slot {
+							loadedBetween = true
+							break
+						}
+					}
+				}
+				if !loadedBetween {
+					sts = sts[1:]
+				}
+			}
+			if len(sts) < 2 {
+				continue
+			}
+			// Find a single dominating init store `sts[initIdx]` to `len(bk0)`.
+			initIdx := -1
+			var initBK mir.ValueID
+			for idx, st := range sts {
+				bk, ok := resolveLenSlice(st.val)
+				if !ok {
+					continue
+				}
+				domAll := true
+				for j, other := range sts {
+					if j == idx {
+						continue
+					}
+					if other.blk == st.blk || !dt.Dominates(mir.BlockID(st.blk), mir.BlockID(other.blk)) {
+						domAll = false
+						break
+					}
+				}
+				if domAll {
+					initIdx = idx
+					initBK = bk
+					break
+				}
+			}
+			if initIdx >= 0 {
+				initBlk := mir.BlockID(sts[initIdx].blk)
+				type clampMerge struct {
+					mergeBlk mir.BlockID
+					bk       mir.ValueID
+				}
+				var merges []clampMerge
+				allClamps := true
+				for idx, st := range sts {
+					if idx == initIdx {
+						continue
+					}
+					bk, ok := resolveLenSlice(st.val)
+					if !ok {
+						allClamps = false
+						break
+					}
+					ub := &fn.Blocks[st.blk]
+					if len(ub.Preds) != 1 || ub.Term != mir.TermJump || len(ub.Succs) != 1 {
+						allClamps = false
+						break
+					}
+					pbID := ub.Preds[0]
+					pb := &fn.Blocks[pbID]
+					mergeID := ub.Succs[0]
+					if !isClampGuard(pb, ub.ID, slot, bk) {
+						allClamps = false
+						break
+					}
+					otherSucc := pb.Succs[0]
+					if otherSucc == ub.ID {
+						otherSucc = pb.Succs[1]
+					}
+					otherPred := pbID
+					if otherSucc != mergeID {
+						// mir/builder always emits an empty `if.else` block jumping to `if.merge`.
+						ob := &fn.Blocks[otherSucc]
+						if len(ob.Preds) != 1 || ob.Preds[0] != pbID ||
+							ob.Term != mir.TermJump || len(ob.Succs) != 1 || ob.Succs[0] != mergeID ||
+							slotWrittenInBlock[otherSucc][slot] {
+							allClamps = false
+							break
+						}
+						otherPred = otherSucc
+					}
+					mb := &fn.Blocks[mergeID]
+					if len(mb.Preds) != 2 ||
+						!((mb.Preds[0] == otherPred && mb.Preds[1] == ub.ID) || (mb.Preds[0] == ub.ID && mb.Preds[1] == otherPred)) {
+						allClamps = false
+						break
+					}
+					merges = append(merges, clampMerge{mergeBlk: mergeID, bk: bk})
+				}
+				if allClamps && len(merges) > 0 {
+					// Every update only decreases `slot`, so `slot <= len(initBK)` holds at every merge
+					// (and post-init), and `slot <= len(m.bk)` holds at and under `m.mergeBlk`!
+					for _, m := range merges {
+						blockSlotLELen[m.mergeBlk] = append(blockSlotLELen[m.mergeBlk],
+							slotLELenFact{slot: slot, baseKey: initBK},
+							slotLELenFact{slot: slot, baseKey: m.bk},
+						)
+					}
+					_ = initBlk
+				}
+				continue
+			}
+			// Also handle 2-arm `if len(a) < len(b) { n = len(a) } else { n = len(b) }` (Go builtin min).
+			if len(sts) == 2 {
+				bk0, ok0 := resolveLenSlice(sts[0].val)
+				bk1, ok1 := resolveLenSlice(sts[1].val)
+				b0, b1 := &fn.Blocks[sts[0].blk], &fn.Blocks[sts[1].blk]
+				if ok0 && ok1 && bk0 != bk1 &&
+					len(b0.Preds) == 1 && len(b1.Preds) == 1 && b0.Preds[0] == b1.Preds[0] &&
+					b0.Term == mir.TermJump && b1.Term == mir.TermJump &&
+					len(b0.Succs) == 1 && len(b1.Succs) == 1 && b0.Succs[0] == b1.Succs[0] {
+					pb := &fn.Blocks[b0.Preds[0]]
+					mb := &fn.Blocks[b0.Succs[0]]
+					if pb.Term == mir.TermBranch && pb.Cond != mir.NoValue && len(pb.Succs) == 2 &&
+						len(mb.Preds) == 2 &&
+						((mb.Preds[0] == b0.ID && mb.Preds[1] == b1.ID) || (mb.Preds[0] == b1.ID && mb.Preds[1] == b0.ID)) {
+						// Check pb compares len(bk0) vs len(bk1) and selects the smaller on each arm.
+						cv := &fn.Values[pb.Cond]
+						ca := fn.ValueArgs(pb.Cond)
+						if len(ca) == 2 {
+							l0, lok0 := resolveLenSlice(ca[0])
+							l1, lok1 := resolveLenSlice(ca[1])
+							if lok0 && lok1 {
+								trueBK, falseBK := bk0, bk1
+								if pb.Succs[0] == b1.ID {
+									trueBK, falseBK = bk1, bk0
+								}
+								okMin := ((cv.Op == mir.OpCmpLt || cv.Op == mir.OpCmpLeq) && l0 == trueBK && l1 == falseBK) ||
+									((cv.Op == mir.OpCmpGt || cv.Op == mir.OpCmpGeq) && l0 == falseBK && l1 == trueBK)
+								if okMin {
+									blockSlotLELen[mb.ID] = append(blockSlotLELen[mb.ID],
+										slotLELenFact{slot: slot, baseKey: bk0},
+										slotLELenFact{slot: slot, baseKey: bk1},
+									)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 
 	// isSlotUnmodifiedFrom verifies that a mutable OpAlloc slot `slot` cannot be
 	// overwritten on ANY control-flow path from `factBlk` to entry of `useBlk`.
@@ -787,7 +1024,7 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 
 	// Allow headroom >= 0 so `idx <= len(s)` is tracked for OpSliceSub (`s[:idx]`),
 	// while OpSliceIndex / OpSliceElemAddr still require headroom >= 1.
-	addBoundFactsForLimit := func(targetBlk mir.BlockID, idxKey mir.ValueID, lim mir.ValueID, headroom int64) {
+	addBoundFactsForLimit := func(srcBlk int, targetBlk mir.BlockID, idxKey mir.ValueID, lim mir.ValueID, headroom int64) {
 		if headroom < 0 || int(lim) >= nv {
 			return
 		}
@@ -795,7 +1032,35 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 			blockFacts[targetBlk] = append(blockFacts[targetBlk], boundFact{factBlk: int(targetBlk), idxKey: idxKey, baseKey: bk, headroom: headroom})
 			return
 		}
-		// Handle signed `len(s) - K` (overflow-safe because len(s) >= 0 and idx >= 0;
+		// Match `lim` against dominating `min(len(a), len(b), ...)` length-clamped slots!
+		emitSlotLELenFacts := func(v mir.ValueID, extraHeadroom int64) bool {
+			lk := canonicalIdxSource(v)
+			found := false
+			cur := srcBlk
+			for steps := 0; steps < nb && cur >= 0; steps++ {
+				for _, sf := range blockSlotLELen[cur] {
+					if sf.slot == lk {
+						blockFacts[targetBlk] = append(blockFacts[targetBlk], boundFact{
+							factBlk: int(targetBlk), idxKey: idxKey, baseKey: sf.baseKey, headroom: extraHeadroom,
+						})
+						found = true
+					}
+				}
+				if cur == 0 {
+					break
+				}
+				next := idom[cur]
+				if next == mir.NoBlock || int(next) == cur {
+					break
+				}
+				cur = int(next)
+			}
+			return found
+		}
+		if emitSlotLELenFacts(lim, headroom) {
+			return
+		}
+		// Handle signed `len(s) - K` or `minLen - K` (overflow-safe because len(s) >= 0 and idx >= 0;
 		// reject unsigned `uint64(len(s)) - K` which could underflow when len(s) < K).
 		if fn.Values[lim].Op == mir.OpSub && !isUnsignedKind(fn.Values[lim].Type) {
 			sa := fn.ValueArgs(lim)
@@ -803,6 +1068,9 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 				k := fn.Values[sa[1]].AuxInt
 				if bk, ok := resolveLenSlice(sa[0]); ok {
 					blockFacts[targetBlk] = append(blockFacts[targetBlk], boundFact{factBlk: int(targetBlk), idxKey: idxKey, baseKey: bk, headroom: headroom + k})
+					return
+				}
+				if emitSlotLELenFacts(sa[0], headroom+k) {
 					return
 				}
 			}
@@ -1052,7 +1320,7 @@ func runProve(fn *mir.Func, types []hir.TypeDesc, stats *Stats) {
 			if ck.isStrict {
 				headroom++
 			}
-			addBoundFactsForLimit(ck.dst, idxKey, ck.rhs, headroom)
+			addBoundFactsForLimit(bi, ck.dst, idxKey, ck.rhs, headroom)
 		}
 	}
 

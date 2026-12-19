@@ -78,9 +78,20 @@ func resolveGuardSplitCondBlk(fn *mir.Func, hdr *mir.Block, isPureLeaf func(stri
 }
 
 func runStripMining(fn *mir.Func, isPureLeaf func(string) bool, stats *Stats) {
+	hasPreempt := false
+	for i := range fn.Values {
+		if fn.Values[i].Op == mir.OpPreemptCheck {
+			hasPreempt = true
+			break
+		}
+	}
+	if !hasPreempt {
+		return
+	}
+	dt := mir.ComputeDomTree(fn)
 	// Run a bounded bottom-up fixpoint so nested countable loops (e.g. nbody's
-	// step -> i -> j loops) strip-mine from innermost outward once their inner
-	// loops are proven bounded and call-free.
+	// step -> i -> j loops, sieve-primes) strip-mine from innermost outward once
+	// their inner loops are proven bounded and call-free.
 	for pass := 0; pass < 4; pass++ {
 		changed := false
 		for bi := range fn.Blocks {
@@ -115,7 +126,8 @@ func runStripMining(fn *mir.Func, isPureLeaf func(string) bool, stats *Stats) {
 			// Verify call-free (or pure-leaf-only) loop body (allowing already-stripped
 			// inner countable loops) and collect local OpAlloc slots written inside the body.
 			bodyBlk := condBlk.Succs[0]
-			ok, storedAlloc := isSimpleCallFreeLoopBody(fn, b.ID, bodyBlk, preemptID, isPureLeaf)
+			exitBlk := condBlk.Succs[1]
+			ok, storedAlloc := isSimpleCallFreeLoopBody(fn, dt, b.ID, bodyBlk, exitBlk, preemptID, isPureLeaf)
 			if !ok {
 				continue
 			}
@@ -133,7 +145,7 @@ func runStripMining(fn *mir.Func, isPureLeaf func(string) bool, stats *Stats) {
 			break
 		}
 	}
-	coarsenNonBlockingLoops(fn, isPureLeaf, stats)
+	coarsenNonBlockingLoops(fn, dt, isPureLeaf, stats)
 }
 
 // DefaultCoarsenedPreemptStride polls __llgo2_preempt_flag every 256 iterations
@@ -141,22 +153,11 @@ func runStripMining(fn *mir.Func, isPureLeaf func(string) bool, stats *Stats) {
 // large multi-block switch/interpreter loops without channel/foreign ops.
 const DefaultCoarsenedPreemptStride int64 = -256
 
-func coarsenNonBlockingLoops(fn *mir.Func, isPureLeaf func(string) bool, stats *Stats) {
+func coarsenNonBlockingLoops(fn *mir.Func, dt *mir.DomTree, isPureLeaf func(string) bool, stats *Stats) {
 	nb := len(fn.Blocks)
 	if nb == 0 {
 		return
 	}
-	hasPreempt := false
-	for i := range fn.Values {
-		if fn.Values[i].Op == mir.OpPreemptCheck {
-			hasPreempt = true
-			break
-		}
-	}
-	if !hasPreempt {
-		return
-	}
-	dt := mir.ComputeDomTree(fn)
 
 	// Collect all natural loops keyed by header block index.
 	type natLoop struct {
@@ -393,37 +394,51 @@ func blockValuesSafeForStripMine(fn *mir.Func, blk *mir.Block, isHeader bool, ow
 	return true
 }
 
-func hasLocalInductionOperand(fn *mir.Func, hdr mir.BlockID, condV *mir.Value, storedAlloc map[mir.ValueID]bool) bool {
-	for i := uint16(0); i < condV.ArgLen; i++ {
-		arg := fn.Args[condV.ArgOff+uint32(i)]
-		// Unwrap simple integer conversions (e.g. int32 -> int64).
-		for depth := 0; depth < 3 && arg != mir.NoValue && int(arg) < len(fn.Values); depth++ {
-			av := &fn.Values[arg]
-			if av.Op == mir.OpConvert && av.ArgLen > 0 {
-				arg = fn.Args[av.ArgOff]
-				continue
-			}
-			break
-		}
-		if arg == mir.NoValue || int(arg) >= len(fn.Values) {
-			continue
-		}
-		av := &fn.Values[arg]
-		if av.Op == mir.OpPhi && av.Block == hdr {
+func isLocalInductionValue(fn *mir.Func, hdr mir.BlockID, arg mir.ValueID, storedAlloc map[mir.ValueID]bool, depth int) bool {
+	if depth > 4 || arg == mir.NoValue || int(arg) >= len(fn.Values) {
+		return false
+	}
+	av := &fn.Values[arg]
+	if av.Op == mir.OpPhi && av.Block == hdr {
+		return true
+	}
+	if av.Op == mir.OpLoad && av.ArgLen > 0 {
+		ptr := fn.Args[av.ArgOff]
+		if ptr != mir.NoValue && int(ptr) < len(fn.Values) &&
+			fn.Values[ptr].Op == mir.OpAlloc && storedAlloc[ptr] {
 			return true
 		}
-		if av.Op == mir.OpLoad && av.ArgLen > 0 {
-			ptr := fn.Args[av.ArgOff]
-			if ptr != mir.NoValue && int(ptr) < len(fn.Values) &&
-				fn.Values[ptr].Op == mir.OpAlloc && storedAlloc[ptr] {
-				return true
-			}
+	}
+	switch av.Op {
+	case mir.OpConvert:
+		if av.ArgLen > 0 {
+			return isLocalInductionValue(fn, hdr, fn.Args[av.ArgOff], storedAlloc, depth+1)
+		}
+	case mir.OpAdd:
+		// Recognize shifted induction bounds like `for i := 0; i+3 < n; i += 4`.
+		if av.ArgLen >= 2 {
+			a0, a1 := fn.Args[av.ArgOff], fn.Args[av.ArgOff+1]
+			return isLocalInductionValue(fn, hdr, a0, storedAlloc, depth+1) ||
+				isLocalInductionValue(fn, hdr, a1, storedAlloc, depth+1)
+		}
+	case mir.OpSub:
+		if av.ArgLen >= 2 {
+			return isLocalInductionValue(fn, hdr, fn.Args[av.ArgOff], storedAlloc, depth+1)
 		}
 	}
 	return false
 }
 
-func isSimpleCallFreeLoopBody(fn *mir.Func, hdr, start mir.BlockID, ownPreemptID mir.ValueID, isPureLeaf func(string) bool) (bool, map[mir.ValueID]bool) {
+func hasLocalInductionOperand(fn *mir.Func, hdr mir.BlockID, condV *mir.Value, storedAlloc map[mir.ValueID]bool) bool {
+	for i := uint16(0); i < condV.ArgLen; i++ {
+		if isLocalInductionValue(fn, hdr, fn.Args[condV.ArgOff+uint32(i)], storedAlloc, 0) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSimpleCallFreeLoopBody(fn *mir.Func, dt *mir.DomTree, hdr, start, exitBlk mir.BlockID, ownPreemptID mir.ValueID, isPureLeaf func(string) bool) (bool, map[mir.ValueID]bool) {
 	if start == hdr {
 		return false, nil
 	}
@@ -460,10 +475,15 @@ func isSimpleCallFreeLoopBody(fn *mir.Func, hdr, start mir.BlockID, ownPreemptID
 					reachesHdr = true
 					continue
 				}
+				if succ == exitBlk {
+					// Early `break` exiting this loop is bounded and must not walk post-loop code.
+					continue
+				}
 				if visited[succ] {
-					// Backedge to an inner loop header is allowed ONLY if that header
-					// has an already-stripped OpPreemptCheck.
-					if succ < cur {
+					// Backedge to an inner loop header (true dominator backedge, NOT
+					// forward joins to a pre-allocated lower-numbered `for.post`/`if.done`
+					// block!) is allowed ONLY if that inner loop is already strip-mined.
+					if dt.Dominates(succ, cur) {
 						innerStripped := false
 						if int(succ) < len(fn.Blocks) {
 							if pid := findHeaderOrBodyPreempt(fn, &fn.Blocks[succ]); pid != mir.NoValue && fn.Values[pid].AuxInt > 0 {
