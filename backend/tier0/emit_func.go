@@ -1029,6 +1029,10 @@ func (fe *funcEmitter) emitIntrinsic(vid mir.ValueID, v *mir.Value, args []mir.V
 	}
 }
 
+func isIntLLType(ty string) bool {
+	return len(ty) >= 2 && ty[0] == 'i' && ty[1] >= '1' && ty[1] <= '9'
+}
+
 func llvmIntrTypeSuffix(ty string) string {
 	switch ty {
 	case "float":
@@ -1073,14 +1077,27 @@ func (fe *funcEmitter) emitPortableLLVMIntrinsic(vid mir.ValueID, sym string, ar
 	intrName := sym
 	var paramTys []string
 	var callArgs []string
+	callRetTy := lty
 	switch sym {
 	case "llvm.sqrt", "llvm.fabs", "llvm.floor", "llvm.ceil", "llvm.trunc",
-		"llvm.rint", "llvm.ctpop", "llvm.bswap", "llvm.bitreverse":
+		"llvm.rint", "llvm.bswap", "llvm.bitreverse":
 		intrName = sym + "." + llvmIntrTypeSuffix(lty)
 		if len(args) >= 1 {
 			av := fe.coerce(fe.valRef[args[0]], fe.valTy[args[0]], lty, fe.isUnsigned(fe.fn.Values[args[0]].Type), false)
 			paramTys = []string{lty}
 			callArgs = []string{lty + " " + av}
+		}
+	case "llvm.ctpop":
+		opTy := lty
+		if len(args) >= 1 && isIntLLType(fe.valTy[args[0]]) {
+			opTy = fe.valTy[args[0]]
+		}
+		intrName = sym + "." + llvmIntrTypeSuffix(opTy)
+		callRetTy = opTy
+		if len(args) >= 1 {
+			av := fe.coerce(fe.valRef[args[0]], fe.valTy[args[0]], opTy, true, true)
+			paramTys = []string{opTy}
+			callArgs = []string{opTy + " " + av}
 		}
 	case "llvm.minimum", "llvm.maximum", "llvm.minnum", "llvm.maxnum", "llvm.copysign":
 		intrName = sym + "." + llvmIntrTypeSuffix(lty)
@@ -1100,11 +1117,16 @@ func (fe *funcEmitter) emitPortableLLVMIntrinsic(vid mir.ValueID, sym string, ar
 			callArgs = []string{lty + " " + a0, lty + " " + a1, lty + " " + a2}
 		}
 	case "llvm.ctlz", "llvm.cttz":
-		intrName = sym + "." + llvmIntrTypeSuffix(lty)
+		opTy := lty
+		if len(args) >= 1 && isIntLLType(fe.valTy[args[0]]) {
+			opTy = fe.valTy[args[0]]
+		}
+		intrName = sym + "." + llvmIntrTypeSuffix(opTy)
+		callRetTy = opTy
 		if len(args) >= 1 {
-			a0 := fe.coerce(fe.valRef[args[0]], fe.valTy[args[0]], lty, true, true)
-			paramTys = []string{lty, "i1"}
-			callArgs = []string{lty + " " + a0, "i1 false"}
+			a0 := fe.coerce(fe.valRef[args[0]], fe.valTy[args[0]], opTy, true, true)
+			paramTys = []string{opTy, "i1"}
+			callArgs = []string{opTy + " " + a0, "i1 false"}
 		}
 	default:
 		for _, aid := range args {
@@ -1116,12 +1138,19 @@ func (fe *funcEmitter) emitPortableLLVMIntrinsic(vid mir.ValueID, sym string, ar
 			callArgs = append(callArgs, aty+" "+fe.valRef[aid])
 		}
 	}
-	retTy := lty
+	retTy := callRetTy
 	if retTy == "" {
 		retTy = "void"
 	}
 	fe.e.ensureIntrinsicDecl(intrName, fmt.Sprintf("declare %s @%s(%s)", retTy, intrName, strings.Join(paramTys, ", ")))
 	if retTy != "void" {
+		if lty != "" && lty != "void" && retTy != lty {
+			tmp := fe.nextTmp()
+			fmt.Fprintf(fe.bodyBuf, "  %s = call %s @%s(%s)\n", tmp, retTy, intrName, strings.Join(callArgs, ", "))
+			coerced := fe.coerce(tmp, retTy, lty, true, true)
+			fe.valRef[vid] = coerced
+			return
+		}
 		fmt.Fprintf(fe.bodyBuf, "  %s = call %s @%s(%s)\n", dst, retTy, intrName, strings.Join(callArgs, ", "))
 	} else {
 		fmt.Fprintf(fe.bodyBuf, "  call void @%s(%s)\n", intrName, strings.Join(callArgs, ", "))

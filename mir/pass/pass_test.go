@@ -2411,3 +2411,58 @@ func TestProveSliceSubConstLenAndEnvRangeBCE(t *testing.T) {
 		}
 	})
 }
+
+func TestMatchHardwareBitIntrinsics(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeVoid},
+		{Kind: hir.TypeUint64, Size: 8, Align: 8},
+		{Kind: hir.TypeUint32, Size: 4, Align: 4},
+		{Kind: hir.TypeUint16, Size: 2, Align: 2},
+		{Kind: hir.TypeUint8, Size: 1, Align: 1},
+		{Kind: hir.TypeInt, Size: 8, Align: 8},
+		{Kind: hir.TypeUint, Size: 8, Align: 8},
+	}
+	cases := []struct {
+		sym  string
+		want string
+		argT hir.TypeID
+		retT hir.TypeID
+	}{
+		{"internal/runtime/sys.TrailingZeros64", "llvm.cttz", 1, 5},
+		{"internal/runtime/sys.TrailingZeros32", "llvm.cttz", 2, 5},
+		{"internal/runtime/sys.TrailingZeros8", "llvm.cttz", 4, 5},
+		{"internal/runtime/sys.LeadingZeros64", "llvm.ctlz", 1, 5},
+		{"internal/runtime/sys.LeadingZeros8", "llvm.ctlz", 4, 5},
+		{"internal/runtime/sys.OnesCount64", "llvm.ctpop", 1, 5},
+		{"internal/runtime/sys.Bswap64", "llvm.bswap", 1, 1},
+		{"internal/runtime/sys.Bswap32", "llvm.bswap", 2, 2},
+		{"math/bits.TrailingZeros", "llvm.cttz", 6, 5},
+		{"math/bits.TrailingZeros64", "llvm.cttz", 1, 5},
+		{"math/bits.TrailingZeros32", "llvm.cttz", 2, 5},
+		{"math/bits.TrailingZeros16", "llvm.cttz", 3, 5},
+		{"math/bits.TrailingZeros8", "llvm.cttz", 4, 5},
+		{"math/bits.LeadingZeros", "llvm.ctlz", 6, 5},
+		{"math/bits.LeadingZeros64", "llvm.ctlz", 1, 5},
+		{"math/bits.LeadingZeros32", "llvm.ctlz", 2, 5},
+		{"math/bits.LeadingZeros16", "llvm.ctlz", 3, 5},
+		{"math/bits.LeadingZeros8", "llvm.ctlz", 4, 5},
+		{"math/bits.OnesCount", "llvm.ctpop", 6, 5},
+		{"math/bits.Reverse", "llvm.bitreverse", 6, 6},
+		{"math/bits.ReverseBytes", "llvm.bswap", 6, 6},
+	}
+	for _, tc := range cases {
+		fn := mir.NewFunc("test."+tc.sym, spec)
+		p0 := fn.Emit(0, mir.OpParam, tc.argT, 0, "x", 0, 1)
+		c := fn.Emit(0, mir.OpCall, tc.retT, 0, tc.sym, 0, 2, p0, 0)
+		fn.SetReturn(0, c, c)
+		var st Stats
+		if err := RunFunc(fn, types, DefaultOptions(2), &st); err != nil {
+			t.Fatalf("%s: RunFunc failed: %v", tc.sym, err)
+		}
+		v := fn.Values[c]
+		if v.Op != mir.OpIntrinsic || v.AuxSym != tc.want || v.AuxInt != -1 {
+			t.Fatalf("%s: got op=%v sym=%q aux=%d, want OpIntrinsic %q -1", tc.sym, v.Op, v.AuxSym, v.AuxInt, tc.want)
+		}
+	}
+}

@@ -252,6 +252,13 @@ static llvm::Value* emitDynamicLLVMIntrinsic(
             return nullptr;
         };
 
+        // Portable MIR intrinsics lowered from math/bits.{Leading,Trailing}Zeros* and
+        // internal/runtime/sys.{Leading,Trailing}Zeros* pass only the integer operand;
+        // Go defines zero input as returning bit-width (never poison), so append `i1 false`.
+        if ((intrID == llvm::Intrinsic::ctlz || intrID == llvm::Intrinsic::cttz) && callArgs.size() == 1) {
+            callArgs.push_back(llvm::ConstantInt::getFalse(ctx));
+        }
+
         intrFn = tryMatch(candRetTy, callArgs);
         // Retry common Go->LLVM scalar immarg/width normalizations (e.g. i8->i1 for ctlz/cttz/abs, i64->i32 for powi).
         if (!intrFn && !callArgs.empty()) {

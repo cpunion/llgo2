@@ -396,11 +396,19 @@ func matchHardwareIntrinsic(sym string) (string, bool) {
 		return "llvm.ceil", true
 	case "math.Trunc":
 		return "llvm.trunc", true
-	case "math/bits.OnesCount64", "math/bits.OnesCount32", "math/bits.OnesCount16", "math/bits.OnesCount8":
+	case "math/bits.OnesCount", "math/bits.OnesCount64", "math/bits.OnesCount32", "math/bits.OnesCount16", "math/bits.OnesCount8",
+		"internal/runtime/sys.OnesCount64":
 		return "llvm.ctpop", true
-	case "math/bits.ReverseBytes64", "math/bits.ReverseBytes32", "math/bits.ReverseBytes16":
+	case "math/bits.TrailingZeros", "math/bits.TrailingZeros64", "math/bits.TrailingZeros32", "math/bits.TrailingZeros16", "math/bits.TrailingZeros8",
+		"internal/runtime/sys.TrailingZeros64", "internal/runtime/sys.TrailingZeros32", "internal/runtime/sys.TrailingZeros8":
+		return "llvm.cttz", true
+	case "math/bits.LeadingZeros", "math/bits.LeadingZeros64", "math/bits.LeadingZeros32", "math/bits.LeadingZeros16", "math/bits.LeadingZeros8",
+		"internal/runtime/sys.LeadingZeros64", "internal/runtime/sys.LeadingZeros8":
+		return "llvm.ctlz", true
+	case "math/bits.ReverseBytes", "math/bits.ReverseBytes64", "math/bits.ReverseBytes32", "math/bits.ReverseBytes16",
+		"internal/runtime/sys.Bswap64", "internal/runtime/sys.Bswap32":
 		return "llvm.bswap", true
-	case "math/bits.Reverse64", "math/bits.Reverse32", "math/bits.Reverse16", "math/bits.Reverse8":
+	case "math/bits.Reverse", "math/bits.Reverse64", "math/bits.Reverse32", "math/bits.Reverse16", "math/bits.Reverse8":
 		return "llvm.bitreverse", true
 	}
 	return "", false
