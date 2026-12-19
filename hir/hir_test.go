@@ -337,3 +337,50 @@ func TestConstMapInitAndChunkedCompositeOutlining(t *testing.T) {
 		t.Fatalf("expected static const map backing tables ($cmapk=%v, $cmapv=%v)", hasCMapK, hasCMapV)
 	}
 }
+
+func TestInterfaceBoundMethodThunksDistinctSymbols(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const src = `package demo
+
+type A interface {
+	Alpha() int
+	Weight(x int) float64
+}
+
+type B interface {
+	Weight(x int) float64
+	Zeta() int
+}
+
+func BindBoth(a A, b B) (func(int) float64, func(int) float64) {
+	return a.Weight, b.Weight
+}
+`
+	cp, err := frontend.ParseAndCheck(frontend.Config{
+		PkgPath:   "example.com/demo",
+		GoVersion: "go1.26",
+		Target:    spec,
+	}, []frontend.SourceFile{{Name: "demo.go", Src: src}})
+	if err != nil {
+		t.Fatalf("ParseAndCheck failed: %v", err)
+	}
+	pkg := Build(cp)
+	var boundSyms []string
+	seen := make(map[string]bool)
+	for _, fn := range pkg.Funcs {
+		name := pkg.Str(fn.Name)
+		if strings.HasSuffix(name, "$bound") {
+			if seen[name] {
+				t.Fatalf("duplicate $bound thunk symbol %q", name)
+			}
+			seen[name] = true
+			boundSyms = append(boundSyms, name)
+		}
+	}
+	if len(boundSyms) != 2 {
+		t.Fatalf("expected 2 distinct $bound thunks for A.Weight and B.Weight, got %d: %v", len(boundSyms), boundSyms)
+	}
+}

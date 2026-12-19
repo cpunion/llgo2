@@ -608,10 +608,14 @@ func (fe *funcEmitter) emitPortableLLVMIntrinsic(vid mir.ValueID, sym string, ar
 		emit1(IntrinFRint)
 	case "llvm.copysign":
 		emit2(IntrinFCopysign)
-	case "llvm.minnum", "llvm.minimum":
+	case "llvm.minnum":
 		emit2(IntrinFMin)
-	case "llvm.maxnum", "llvm.maximum":
+	case "llvm.minimum":
+		emit2(IntrinFMinimum)
+	case "llvm.maxnum":
 		emit2(IntrinFMax)
+	case "llvm.maximum":
+		emit2(IntrinFMaximum)
 	case "llvm.fma":
 		if len(args) >= 3 && dstTy != TyVoid {
 			a0 := fe.evalScalar(args[0], dstTy, false)

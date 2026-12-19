@@ -556,3 +556,64 @@ func TestEHRPOEmitsPrologueBeforeEHUnwind(t *testing.T) {
 		t.Fatalf("OpLoad in eh.unwind used different pointer vid (%d vs body %d): ehUnwindBlk was emitted before prologue block!", loadPtrs[1], loadPtrs[0])
 	}
 }
+
+func TestKovaFMinMaxNaNIntrinsics(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},
+		{Kind: hir.TypeVoid},
+		{Kind: hir.TypeFloat64, Size: 8, Align: 8},
+	}
+	typeGC := make([]backend.TypeGCInfo, len(types))
+	fn := mir.NewFunc("pkg.fminmax", spec)
+	a := fn.Emit(0, mir.OpParam, 2, 0, "a", 0, 1)
+	b := fn.Emit(0, mir.OpParam, 2, 1, "b", 0, 1)
+	vMax := fn.Emit(0, mir.OpIntrinsic, 2, -1, "llvm.maximum.f64", 0, 2, a, b, 0)
+	vMin := fn.Emit(0, mir.OpIntrinsic, 2, -1, "llvm.minimum.f64", 0, 3, vMax, b, 0)
+	vMaxNum := fn.Emit(0, mir.OpIntrinsic, 2, -1, "llvm.maxnum.f64", 0, 4, vMin, a, 0)
+	vMinNum := fn.Emit(0, mir.OpIntrinsic, 2, -1, "llvm.minnum.f64", 0, 5, vMaxNum, b, 0)
+	fn.SetReturn(0, vMinNum, 0)
+
+	unit := &backend.Unit{
+		PkgPath: "pkg",
+		Target:  spec,
+		Types:   types,
+		TypeGC:  typeGC,
+		Decls: []backend.FuncDecl{
+			{Sym: "pkg.fminmax", ParamTypes: []hir.TypeID{2, 2}, ResultTypes: []hir.TypeID{2}},
+		},
+		Funcs: []*mir.Func{fn},
+	}
+	mod, _, err := EmitKBCWithOpts(unit, backend.OptO2)
+	if err != nil {
+		t.Fatalf("EmitKBCWithOpts failed: %v", err)
+	}
+	var kf *KirFunc
+	for _, f := range mod.Funcs {
+		if f.Name == "pkg.fminmax" {
+			kf = f
+			break
+		}
+	}
+	if kf == nil {
+		t.Fatal("missing pkg.fminmax")
+	}
+	var intrinIDs []uint16
+	for _, ins := range kf.Insts {
+		if uint16(ins.OpFlags&0xffff) == OpIntrin {
+			intrinIDs = append(intrinIDs, uint16(ins.TyExtra>>16))
+		}
+	}
+	want := []uint16{IntrinFMaximum, IntrinFMinimum, IntrinFMax, IntrinFMin}
+	if len(intrinIDs) != len(want) {
+		t.Fatalf("intrinsic IDs = %v, want %v", intrinIDs, want)
+	}
+	for i := range want {
+		if intrinIDs[i] != want[i] {
+			t.Fatalf("intrinsic[%d] = %d, want %d (all=%v)", i, intrinIDs[i], want[i], intrinIDs)
+		}
+	}
+}

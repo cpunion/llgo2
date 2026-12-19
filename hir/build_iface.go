@@ -1281,11 +1281,20 @@ func (b *builder) getOrCreateBoundMethodThunk(fn *types2.Func, recvType types2.T
 	if fid, ok := b.thunkMap[key]; ok {
 		return fid, envStructTid
 	}
-	thunkSym := b.pkg.Path + "$" + origSym + "$bound"
 	sig, _ := fn.Type().(*types2.Signature)
 	envPtrTid := b.internPointerTo(envStructTid)
 
 	fid := FuncID(len(b.pkg.Funcs))
+	thunkSym := b.pkg.Path + "$" + origSym + "$bound"
+	if !hasMono && recvType != nil {
+		if _, isIface := recvType.Underlying().(*types2.Interface); isIface {
+			// Two distinct interface types in the same package can embed the same
+			// method (same origSym) at different itable slots; include fid so each
+			// interface bound-method thunk gets a distinct linker symbol while
+			// preserving the `$bound` wrapper suffix.
+			thunkSym = fmt.Sprintf("%s$%s$%d$bound", b.pkg.Path, origSym, fid)
+		}
+	}
 	pNames := []StrID{b.pkg.Intern(".env")}
 	pTypes := []TypeID{envPtrTid}
 	body := &FuncBody{

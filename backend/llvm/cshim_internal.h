@@ -459,6 +459,17 @@ struct WireFunc {
     std::vector<WireBlock> blocks;
 };
 
+struct GoParamMap {
+    struct Entry {
+        unsigned llStart;
+        unsigned llCount;
+        llvm::Type* origTy;
+        bool isIndirect;
+        bool isFlattened;
+    };
+    std::vector<Entry> entries;
+};
+
 struct UnitLowering {
     llvm::LLVMContext& ctx;
     llvm::Module& mod;
@@ -491,6 +502,7 @@ struct UnitLowering {
     llvm::StringMap<llvm::Function*> funcs_by_sym;
     llvm::StringMap<llvm::Function*> funcs_by_goname;
     std::unordered_set<llvm::Function*> c_sret_funcs;
+    std::unordered_map<llvm::Function*, GoParamMap> go_param_maps;
     std::unordered_map<llvm::Function*, std::pair<uint32_t, uint32_t>> eh_blocks_by_fn;
     llvm::StringMap<llvm::GlobalVariable*> globals_by_sym;
     std::vector<std::pair<uint16_t, llvm::Function*>> ctors;
@@ -511,7 +523,8 @@ struct UnitLowering {
     llvm::StructType* ifaceStructTy();
     llvm::FunctionType* signatureToLLVMFuncType(
         uint32_t sigTid, bool withLeadingPtr, llvm::Type** outSRetTy = nullptr,
-        std::vector<llvm::Type*>* outIndirectParamTys = nullptr);
+        std::vector<llvm::Type*>* outIndirectParamTys = nullptr,
+        GoParamMap* outParamMap = nullptr);
     bool isUnsignedType(uint32_t tid) const;
     llvm::Type* toLLVMType(uint32_t tid);
     llvm::Function* getOrDeclareRuntime(llvm::StringRef sym);
@@ -626,6 +639,97 @@ inline bool go_type_uses_sret(const UnitLowering& ul, llvm::Type* ty) {
 inline bool go_type_uses_indirect_param(const llvm::Module& mod, llvm::Type* ty) {
     return ty != nullptr && ty->isAggregateType() && ty->isSized() &&
            mod.getDataLayout().getTypeAllocSize(ty) > kGoIndirectParamThresholdBytes;
+}
+
+inline bool llvm_type_has_sub32_int_leaf(llvm::Type* ty) {
+    if (!ty) return false;
+    if (ty->isIntegerTy()) return ty->getIntegerBitWidth() < 32u;
+    if (auto* st = llvm::dyn_cast<llvm::StructType>(ty)) {
+        for (unsigned i = 0; i < st->getNumElements(); i++) {
+            if (llvm_type_has_sub32_int_leaf(st->getElementType(i))) return true;
+        }
+        return false;
+    }
+    if (auto* at = llvm::dyn_cast<llvm::ArrayType>(ty)) {
+        return at->getNumElements() > 0 && llvm_type_has_sub32_int_leaf(at->getElementType());
+    }
+    return false;
+}
+
+// Work around LLVM AArch64 Darwin SelectionDAG (-O2+) bug where splitting
+// aggregate struct/array params with sub-32-bit integer fields (i1/i8/i16)
+// assigns 4-byte stack alignment instead of Apple AAPCS64 natural 1B/2B
+// alignment (disagreeing with LLVM -O0 GlobalISel, Kova, and reflect/abi.go).
+// Flattening such non-C Go aggregate params into scalar leaf params makes
+// SelectionDAG, GlobalISel, Kova, and reflect.Value.Call 100% ABI-identical.
+inline bool go_type_uses_darwin_arm64_flat_param(const llvm::Module& mod, llvm::Type* ty) {
+    const auto& triple = mod.getTargetTriple();
+    if (!triple.isOSDarwin() || !triple.isAArch64()) return false;
+    if (ty == nullptr || !ty->isAggregateType() || !ty->isSized()) return false;
+    if (go_type_uses_indirect_param(mod, ty)) return false;
+    return llvm_type_has_sub32_int_leaf(ty);
+}
+
+inline void collect_flat_leaf_types(llvm::Type* ty, std::vector<llvm::Type*>& out) {
+    if (auto* st = llvm::dyn_cast<llvm::StructType>(ty)) {
+        for (unsigned i = 0; i < st->getNumElements(); i++) {
+            collect_flat_leaf_types(st->getElementType(i), out);
+        }
+        return;
+    }
+    if (auto* at = llvm::dyn_cast<llvm::ArrayType>(ty)) {
+        uint64_t n = at->getNumElements();
+        for (uint64_t i = 0; i < n; i++) {
+            collect_flat_leaf_types(at->getElementType(), out);
+        }
+        return;
+    }
+    out.push_back(ty);
+}
+
+inline void extract_flat_leaf_values(llvm::IRBuilder<>& builder, llvm::Value* v, std::vector<llvm::Value*>& out) {
+    llvm::Type* ty = v->getType();
+    if (auto* st = llvm::dyn_cast<llvm::StructType>(ty)) {
+        for (unsigned i = 0; i < st->getNumElements(); i++) {
+            extract_flat_leaf_values(builder, builder.CreateExtractValue(v, {i}), out);
+        }
+        return;
+    }
+    if (auto* at = llvm::dyn_cast<llvm::ArrayType>(ty)) {
+        uint64_t n = at->getNumElements();
+        for (uint64_t i = 0; i < n; i++) {
+            extract_flat_leaf_values(builder, builder.CreateExtractValue(v, {static_cast<unsigned>(i)}), out);
+        }
+        return;
+    }
+    out.push_back(v);
+}
+
+inline llvm::Value* reconstruct_from_flat_leaves(llvm::IRBuilder<>& builder, llvm::Type* ty, llvm::Function* fn, unsigned& argIdx) {
+    if (auto* st = llvm::dyn_cast<llvm::StructType>(ty)) {
+        unsigned n = st->getNumElements();
+        if (n == 0) return llvm::ConstantAggregateZero::get(ty);
+        llvm::Value* agg = llvm::PoisonValue::get(ty);
+        for (unsigned i = 0; i < n; i++) {
+            llvm::Value* sub = reconstruct_from_flat_leaves(builder, st->getElementType(i), fn, argIdx);
+            agg = builder.CreateInsertValue(agg, sub, {i});
+        }
+        return agg;
+    }
+    if (auto* at = llvm::dyn_cast<llvm::ArrayType>(ty)) {
+        uint64_t n = at->getNumElements();
+        if (n == 0) return llvm::ConstantAggregateZero::get(ty);
+        llvm::Value* agg = llvm::PoisonValue::get(ty);
+        for (uint64_t i = 0; i < n; i++) {
+            llvm::Value* sub = reconstruct_from_flat_leaves(builder, at->getElementType(), fn, argIdx);
+            agg = builder.CreateInsertValue(agg, sub, {static_cast<unsigned>(i)});
+        }
+        return agg;
+    }
+    if (argIdx < fn->arg_size()) {
+        return fn->getArg(argIdx++);
+    }
+    return llvm::Constant::getNullValue(ty);
 }
 
 inline bool is_native_64bit_opt_target(const llvm::Triple& triple) {

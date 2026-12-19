@@ -292,6 +292,8 @@ const (
 	IntrinAsmBarrier uint16 = 94
 	IntrinAsmNop     uint16 = 95
 	IntrinAsmWord    uint16 = 96
+	IntrinFMinimum   uint16 = 101 // IEEE 754-2019 minimum (NaN-propagating, -0.0 < +0.0)
+	IntrinFMaximum   uint16 = 102 // IEEE 754-2019 maximum (NaN-propagating, -0.0 < +0.0)
 )
 
 // KirInst is a flat 16-byte KIR instruction matching kova/ir/types.taut InstData.

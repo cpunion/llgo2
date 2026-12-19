@@ -171,3 +171,64 @@ TEXT ·neonBytealgTest(SB),$0-0
 		t.Fatalf("optimized IR still contains scalarized NEON extractelement:\n%s", opt)
 	}
 }
+
+func TestFixP9IRArm64FMaxMin(t *testing.T) {
+	const asmSrc = `
+TEXT ·fmaxTest(SB),$0-24
+	FMOVD	x+0(FP), F0
+	FMOVD	y+8(FP), F1
+	FMAXD	F1, F0, F0
+	FMIND	F1, F0, F0
+	FMOVD	F0, ret+16(FP)
+	RET
+`
+	file, err := p9ir.Parse(p9ir.ArchARM64, asmSrc)
+	if err != nil {
+		t.Fatalf("p9ir.Parse: %v", err)
+	}
+	darwinArm64, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	ir, err := p9ir.Translate(file, p9ir.Options{
+		TargetTriple: darwinArm64.Triple,
+		Goarch:       "arm64",
+		ResolveSym:   llgo2ResolveSym("pkg", nil),
+		Sigs: map[string]p9ir.FuncSig{
+			"pkg.fmaxTest": {
+				Name: "pkg.fmaxTest",
+				Args: []p9ir.LLVMType{p9ir.LLVMType("double"), p9ir.LLVMType("double")},
+				Ret:  p9ir.LLVMType("double"),
+				Frame: p9ir.FrameLayout{
+					Params: []p9ir.FrameSlot{
+						{Offset: 0, Type: p9ir.LLVMType("double"), Index: 0},
+						{Offset: 8, Type: p9ir.LLVMType("double"), Index: 1},
+					},
+					Results: []p9ir.FrameSlot{
+						{Offset: 16, Type: p9ir.LLVMType("double"), Index: 0},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("p9ir.Translate: %v", err)
+	}
+	fixed := fixP9IRArm64FMaxMin(file, ir)
+	for _, want := range []string{
+		`@llvm.maximum.f64(`,
+		`@llvm.minimum.f64(`,
+	} {
+		if !strings.Contains(fixed, want) {
+			t.Fatalf("fixed IR missing %q:\n%s", want, fixed)
+		}
+	}
+	for _, forbidden := range []string{
+		`@llvm.maxnum.f64`,
+		`@llvm.minnum.f64`,
+	} {
+		if strings.Contains(fixed, forbidden) {
+			t.Fatalf("fixed IR still contains %q:\n%s", forbidden, fixed)
+		}
+	}
+}

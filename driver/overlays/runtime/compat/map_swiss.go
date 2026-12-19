@@ -341,9 +341,30 @@ func reflectMapiterinit(t *abiMapType, m *maps.Map, it *maps.Iter) {
 	mapIterStart(t, m, it)
 }
 
+//go:linkname runtimeMapiterinit runtime.mapiterinit
+func runtimeMapiterinit(t *abiMapType, m *maps.Map, it *maps.Iter) {
+	mapIterStart(t, m, it)
+}
+
 //go:linkname reflectMapiternext reflect.mapiternext
 func reflectMapiternext(it *maps.Iter) {
 	mapIterNext(it)
+}
+
+//go:linkname reflectMapiterkey reflect.mapiterkey
+func reflectMapiterkey(it *maps.Iter) unsafe.Pointer {
+	if it == nil {
+		return nil
+	}
+	return it.Key()
+}
+
+//go:linkname reflectMapiterelem reflect.mapiterelem
+func reflectMapiterelem(it *maps.Iter) unsafe.Pointer {
+	if it == nil {
+		return nil
+	}
+	return it.Elem()
 }
 
 //go:linkname mapsClone maps.clone

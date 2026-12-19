@@ -552,15 +552,26 @@ int llgo2_compile_unit(llgo2_session* sess,
         bool isCSRet = false;
         std::vector<std::pair<unsigned, llvm::Type*>> byvalAttrs;
         std::vector<std::pair<unsigned, llvm::Type*>> goIndirectParams;
+        GoParamMap paramMap;
+        bool hasFlattenedParam = false;
+        bool isGoABI = (d.call_conv != CallConvC && d.call_conv != CallConvStdcall && d.link_ns == 0 && !d.variadic_c);
 
         auto* ptrTyG = llvm::PointerType::getUnqual(sess->ctx);
         for (uint32_t pt : d.param_types) {
             llvm::Type* pty = ul.toLLVMType(pt);
+            unsigned start = static_cast<unsigned>(ll_params.size());
             if (d.call_conv != CallConvC && d.call_conv != CallConvStdcall && go_type_uses_indirect_param(mod, pty)) {
-                goIndirectParams.push_back({static_cast<unsigned>(ll_params.size()), pty});
+                goIndirectParams.push_back({start, pty});
                 ll_params.push_back(ptrTyG);
+                paramMap.entries.push_back({start, 1u, pty, true, false});
+            } else if (isGoABI && go_type_uses_darwin_arm64_flat_param(mod, pty)) {
+                collect_flat_leaf_types(pty, ll_params);
+                unsigned cnt = static_cast<unsigned>(ll_params.size()) - start;
+                paramMap.entries.push_back({start, cnt, pty, false, true});
+                hasFlattenedParam = true;
             } else {
                 ll_params.push_back(pty);
+                paramMap.entries.push_back({start, 1u, nullptr, false, false});
             }
         }
         if (d.result_types.size() == 1) {
@@ -578,6 +589,7 @@ int llgo2_compile_unit(llgo2_session* sess,
             sretElemTy = ll_ret;
             ll_params.insert(ll_params.begin(), llvm::PointerType::getUnqual(sess->ctx));
             for (auto& gp : goIndirectParams) gp.first += 1u;
+            for (auto& pe : paramMap.entries) pe.llStart += 1u;
             ll_ret = llvm::Type::getVoidTy(sess->ctx);
         }
         for (const auto& bv : d.cbyval_types) {
@@ -707,14 +719,17 @@ int llgo2_compile_unit(llgo2_session* sess,
                 if (j == 0 && d.has_closure_env && ((d.no_escape_mask & (1ULL << 63)) != 0)) {
                     noEsc = true;
                 }
-                if (noEsc) {
-                    unsigned llIdx = argBase + static_cast<unsigned>(j);
-                    if (llIdx < ll_params.size() && ll_params[llIdx]->isPointerTy() &&
-                        !go_type_uses_indirect_param(mod, ul.toLLVMType(d.param_types[j]))) {
+                if (noEsc && j < paramMap.entries.size()) {
+                    const auto& pe = paramMap.entries[j];
+                    unsigned llIdx = pe.llStart;
+                    if (!pe.isIndirect && !pe.isFlattened && llIdx < ll_params.size() && ll_params[llIdx]->isPointerTy()) {
                         fn->addParamAttr(llIdx, addrOnlyCap);
                     }
                 }
             }
+        }
+        if (hasFlattenedParam) {
+            ul.go_param_maps[fn] = std::move(paramMap);
         }
         if ((d.call_conv == CallConvStdcall || d.link_ns == 2) && ul.isX86_32()) {
             fn->setCallingConv(llvm::CallingConv::X86_StdCall);
@@ -1463,6 +1478,10 @@ int llgo2_compile_unit(llgo2_session* sess,
                 for (uint16_t k = startK; k < endK; k++) {
                     if (directCallee != nullptr) {
                         unsigned pi = static_cast<unsigned>(k) + directOff;
+                        if (auto pmIt = ul.go_param_maps.find(directCallee);
+                            pmIt != ul.go_param_maps.end() && k < pmIt->second.entries.size()) {
+                            pi = pmIt->second.entries[k].llStart;
+                        }
                         if (pi >= directCallee->arg_size() || !directCallee->hasParamAttribute(pi, "llgo2-indirect-param")) {
                             continue;
                         }
@@ -1581,6 +1600,26 @@ int llgo2_compile_unit(llgo2_session* sess,
                     case OpInitMem:
                         break;
                     case OpParam: {
+                        auto pmIt = ul.go_param_maps.find(llfn);
+                        if (pmIt != ul.go_param_maps.end() && wv.aux_int >= 0 &&
+                            static_cast<size_t>(wv.aux_int) < pmIt->second.entries.size()) {
+                            const auto& pe = pmIt->second.entries[static_cast<size_t>(wv.aux_int)];
+                            if (pe.isFlattened) {
+                                unsigned curIdx = pe.llStart;
+                                llvals[vid] = reconstruct_from_flat_leaves(builder, lty, llfn, curIdx);
+                            } else if (pe.llStart < llfn->arg_size()) {
+                                llvm::Value* argV = llfn->getArg(pe.llStart);
+                                if (pe.isIndirect && argV->getType()->isPointerTy() && go_type_uses_indirect_param(mod, lty)) {
+                                    callSRetSlot[vid] = argV;
+                                    if (sretNeedsVal[vid]) {
+                                        llvals[vid] = builder.CreateLoad(lty, argV);
+                                    }
+                                } else {
+                                    llvals[vid] = argV;
+                                }
+                            }
+                            break;
+                        }
                         unsigned argIdx = static_cast<unsigned>(wv.aux_int) + (fnSRetTy ? 1u : 0u);
                         if (wv.aux_int >= 0 && static_cast<size_t>(argIdx) < llfn->arg_size()) {
                             llvm::Value* argV = llfn->getArg(argIdx);
