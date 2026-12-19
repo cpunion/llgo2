@@ -462,7 +462,8 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
         }
         uintptr_t min_a = atomic_load_explicit(&g_gc_min_addr, memory_order_acquire);
         uintptr_t max_a = atomic_load_explicit(&g_gc_max_addr, memory_order_acquire);
-        bool has_heap = (g_gc_span_count > 0 && min_a < max_a);
+        size_t stw1_spans = g_gc_span_count;
+        bool has_heap = (stw1_spans > 0 && min_a < max_a);
         if (has_heap) {
             atomic_store_explicit(&__llgo2_wb_enabled, 1u, memory_order_release);
             atomic_store_explicit(&g_gc_alloc_black, 1u, memory_order_release);
@@ -477,7 +478,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
             // ================= Concurrent Parallel Mark (0 ms STW!) ==================
             int max_h = gc_max_helpers_for_gomaxprocs();
             int conc_helpers = max_h > 1 ? (max_h / 2) : max_h;
-            gc_run_parallel_mark(min_a, max_a, conc_helpers, true);
+            gc_run_parallel_mark(min_a, max_a, conc_helpers, stw1_spans, true);
         }
     }
 #endif
@@ -538,7 +539,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
         // waking sleeping helper threads for tiny residual work under contention).
 #if LLGO2_HAS_OS
         if (!concurrent || atomic_load_explicit(&g_gc_full_wbuf_count, memory_order_acquire) >= 32u) {
-            gc_run_parallel_mark(min_a, max_a, gc_max_helpers_for_gomaxprocs(), false);
+            gc_run_parallel_mark(min_a, max_a, gc_max_helpers_for_gomaxprocs(), g_gc_span_count, false);
         } else {
             gc_worker_drain_loop(min_a, max_a, false, false);
         }
