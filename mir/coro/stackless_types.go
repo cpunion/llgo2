@@ -11,6 +11,16 @@ import (
 
 // ExternalMaySuspend holds whole-program (or conservative separate-compilation)
 // suspension facts used by LowerNativeStacklessUnit.
+// FactoryIfaceInfo records the unique concrete vtable returned by a modular
+// interface factory (e.g. crypto/md5.New -> *crypto/md5.digest) so both HIR
+// MaySuspend analysis and MIR stackless lowering resolve interface calls identically
+// at every optimization level (-O0..-O3).
+type FactoryIfaceInfo struct {
+	IfaceKey string
+	MNames   []string
+	MSyms    []string
+}
+
 type ExternalMaySuspend struct {
 	// WholeProgram is true when computed over all reachable packages in the
 	// executable. When false (e.g. separate compilation via `go tool compile`),
@@ -23,6 +33,7 @@ type ExternalMaySuspend struct {
 	IfaceMethods       map[string]bool                               // CanonicalMethodSigKey -> maySuspend
 	ClosureSigs        map[string]bool                               // CanonicalFuncSigKey -> maySuspend
 	DirectCoroSyms     map[string]bool                               // closed-world regular Go funcs guaranteed to export sym+"$coro"
+	FactoryIfaces      map[string]FactoryIfaceInfo                   // factory callSym -> unique returned concrete vtable
 	DebugPromote       io.Writer                                     // optional writer for promotion diagnostics (e.g. LLGO2_DEBUG_PROMOTE=1)
 	NoSelfPtrMask      func(sym string) uint64                       // optional per-param bitmask: param k cannot install self-ptrs, escape, or return
 	IfaceNoSelfPtrMask func(methodName string, numParams int) uint64 // optional closed-world iface method intersection of NoSelfPtrMask

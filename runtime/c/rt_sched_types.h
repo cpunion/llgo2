@@ -67,6 +67,9 @@ typedef struct __attribute__((aligned(64))) llgo2_p {
     uint32_t                    sched_tick;
     uint32_t                    direct_handoffs;
     uint64_t                    rng_state;
+    uint64_t                    goidcache;
+    uint64_t                    goidcacheend;
+    _Atomic int64_t             coro_delta;
     struct llgo2_coro*          runq[LLGO2_P_RUNQ_CAP];
 } llgo2_p;
 

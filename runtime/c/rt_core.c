@@ -1083,7 +1083,6 @@ int32_t __llgo2_coro_resume_child(void* child, void* ret_out) {
 LLGO2_RT_DEF _Atomic int32_t  g_idle_p_count = 0;
 LLGO2_RT_DEF _Atomic int32_t  g_spinning_m_count = 0;
 LLGO2_RT_DEF _Atomic uint32_t g_m_park_futex = 0;
-LLGO2_RT_DEF _Atomic int32_t  g_m_park_waiters = 0;
 LLGO2_RT_DEF _Atomic int32_t  g_select_spinners = 0;
 LLGO2_RT_DEF llgo2_fast_mutex g_select_mu = { 0 };
 LLGO2_RT_DEF llgo2_fast_mutex g_rq_mu = { 0 };

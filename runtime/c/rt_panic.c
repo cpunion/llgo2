@@ -607,7 +607,7 @@ LLGO2_RT_DEF void llgo2_goexit_main_deadlock(void) {
     // Go spec: calling runtime.Goexit on main/init goroutine lets other
     // goroutines keep running until one calls os.Exit or all finish (deadlock).
     llgo2_m_enter_gc_idle(__llgo2_cur_m());
-    while (atomic_load_explicit(&g_total_coros, memory_order_acquire) > 0 &&
+    while (llgo2_total_coros() > 0 &&
            !atomic_load_explicit(&g_sched_done, memory_order_acquire)) {
 #if LLGO2_HAS_WINDOWS
         Sleep(1);

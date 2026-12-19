@@ -70,7 +70,7 @@ static inline void llgo2_chan_copy(void* dst, const void* src, int64_t elem_size
 }
 
 static inline void chan_lock(llgo2_chan* ch) {
-    if (__builtin_expect(g_multi_core || atomic_load_explicit(&g_gmp_active, memory_order_relaxed) != 0u, 1)) {
+    if (__builtin_expect(g_multi_core, 1)) {
         llgo2_fast_lock(&ch->mu);
     }
     LLGO2_TSAN_ACQUIRE(ch);
@@ -78,8 +78,14 @@ static inline void chan_lock(llgo2_chan* ch) {
 
 static inline void chan_unlock(llgo2_chan* ch) {
     LLGO2_TSAN_RELEASE(ch);
-    if (__builtin_expect(g_multi_core || atomic_load_explicit(&g_gmp_active, memory_order_relaxed) != 0u, 1)) {
+    if (__builtin_expect(g_multi_core, 1)) {
         llgo2_fast_unlock(&ch->mu);
+    }
+}
+
+static __attribute__((noinline, cold)) void chan_check_bubble_slow(llgo2_chan* ch, const char* msg) {
+    if (ch->bubble != tls_cur_bubble) {
+        panic_throw_cstr(msg);
     }
 }
 
@@ -365,19 +371,8 @@ static int32_t chan_send_leaf_resume(void* leaf_frame, void* ret_out) {
     return 0;
 }
 
-// Pure M:N stackless blocking channel send (`ch <- val`):
-//   - Fast path (buffered space or waiting receiver): 0 heap alloc, runs on M's OS stack.
-//   - Slow path (blocks): copies elem <= 32B into cur->leaf_buf (0 extra alloc!), sets
-//     g_state = PARKING, pushes cur->inline_sg, unlocks ch->mu, sets tls.susp_frame.
-void __llgo2_chan_send_blocking(void* chp, void* val_ptr) {
-    llgo2_chan* ch = (llgo2_chan*)chp;
-    if (!ch) {
-        chan_park_forever(LLGO2_WAIT_CHAN_SEND);
-        return;
-    }
-    if (__builtin_expect(ch->bubble != NULL && ch->bubble != tls_cur_bubble, 0)) {
-        panic_throw_cstr("synctest: send on channel created in another bubble");
-    }
+// Slow path for blocking channel send (parking, sharded zero-size recvq, large elems, closed panic).
+static __attribute__((noinline, cold)) void chan_send_blocking_slow(llgo2_chan* ch, void* val_ptr) {
     void* prealloc_buf = NULL;
     for (;;) {
         chan_lock(ch);
@@ -463,6 +458,50 @@ void __llgo2_chan_send_blocking(void* chp, void* val_ptr) {
     }
 }
 
+// Pure M:N stackless blocking channel send (`ch <- val`):
+//   - Hot path kept tiny with zero TLS lookups and minimal register pressure:
+//     inline fast lock -> buffered enqueue or direct receiver handoff -> inline unlock.
+void __llgo2_chan_send_blocking(void* chp, void* val_ptr) {
+    llgo2_chan* ch = (llgo2_chan*)chp;
+    if (__builtin_expect(!ch, 0)) {
+        chan_park_forever(LLGO2_WAIT_CHAN_SEND);
+        return;
+    }
+    if (__builtin_expect(ch->bubble != NULL, 0)) {
+        chan_check_bubble_slow(ch, "synctest: send on channel created in another bubble");
+    }
+    chan_lock(ch);
+    if (__builtin_expect(!ch->closed && ch->recvq_head == NULL && ch->cap > 0 && ch->count < ch->cap, 1)) {
+        int64_t esz = ch->elem_size;
+        int64_t t = ch->tail;
+        if (__builtin_expect(esz == 8 && !ch->elem_has_ptr && val_ptr != NULL, 1)) {
+            uint64_t v;
+            memcpy(&v, val_ptr, 8);
+            memcpy(ch->buf + ((size_t)t << 3), &v, 8);
+        } else if (esz > 0 && ch->buf && val_ptr) {
+            llgo2_chan_copy(ch->buf + (size_t)(t * esz), val_ptr, esz, ch->elem_has_ptr);
+        }
+        int64_t next_tail = t + 1;
+        if (next_tail == ch->cap) next_tail = 0;
+        ch->tail = next_tail;
+        __atomic_store_n(&ch->count, ch->count + 1, __ATOMIC_RELEASE);
+        chan_unlock(ch);
+        select_wake_ch_if_needed(ch);
+        return;
+    }
+    if (__builtin_expect(!ch->closed && ch->recvq_head != NULL, 1)) {
+        llgo2_sudog* r = chan_recvq_pop_valid(ch);
+        if (__builtin_expect(r != NULL, 1)) {
+            llgo2_coro* peer = chan_deliver_to_recv_sudog(ch, r, val_ptr);
+            chan_unlock(ch);
+            if (peer) coro_wake(peer);
+            return;
+        }
+    }
+    chan_unlock(ch);
+    chan_send_blocking_slow(ch, val_ptr);
+}
+
 static int32_t chan_recv_leaf_resume(void* leaf_frame, void* ret_out) {
     (void)leaf_frame;
     llgo2_coro* cur = tls_cur_coro;
@@ -496,16 +535,8 @@ static int32_t chan_recv_leaf_resume(void* leaf_frame, void* ret_out) {
     return 0;
 }
 
-// Pure M:N stackless blocking channel recv (`<-ch` / `v, ok := <-ch`): zero heap alloc on fast path!
-void __llgo2_chan_recv_blocking(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
-    llgo2_chan* ch = (llgo2_chan*)chp;
-    if (!ch) {
-        chan_park_forever(LLGO2_WAIT_CHAN_RECV);
-        return;
-    }
-    if (__builtin_expect(ch->bubble != NULL && ch->bubble != tls_cur_bubble, 0)) {
-        panic_throw_cstr("synctest: receive on channel created in another bubble");
-    }
+// Slow path for blocking channel recv (parking, closed channel, large elems, handoff).
+static __attribute__((noinline, cold)) void chan_recv_blocking_slow(llgo2_chan* ch, void* out_val_ptr, bool* out_ok_ptr) {
     void* prealloc_buf = NULL;
     for (;;) {
         chan_lock(ch);
@@ -582,6 +613,66 @@ void __llgo2_chan_recv_blocking(void* chp, void* out_val_ptr, bool* out_ok_ptr) 
         __llgo2_tls.susp_frame = &cur->leaf_frame;
         return;
     }
+}
+
+// Pure M:N stackless blocking channel recv (`<-ch` / `v, ok := <-ch`):
+//   - Hot path kept tiny with zero TLS lookups and minimal register pressure:
+//     inline fast lock -> buffered dequeue or direct sender handoff -> inline unlock.
+void __llgo2_chan_recv_blocking(void* chp, void* out_val_ptr, bool* out_ok_ptr) {
+    llgo2_chan* ch = (llgo2_chan*)chp;
+    if (__builtin_expect(!ch, 0)) {
+        chan_park_forever(LLGO2_WAIT_CHAN_RECV);
+        return;
+    }
+    if (__builtin_expect(ch->bubble != NULL, 0)) {
+        chan_check_bubble_slow(ch, "synctest: receive on channel created in another bubble");
+    }
+    chan_lock(ch);
+    if (__builtin_expect(!ch->has_handoff && ch->cap > 0 && ch->count > 0, 1)) {
+        int64_t esz = ch->elem_size;
+        int64_t h = ch->head;
+        if (__builtin_expect(esz == 8 && !ch->elem_has_ptr && out_val_ptr != NULL, 1)) {
+            uint64_t v;
+            memcpy(&v, ch->buf + ((size_t)h << 3), 8);
+            memcpy(out_val_ptr, &v, 8);
+        } else if (esz > 0 && ch->buf) {
+            uint8_t* slot = ch->buf + (size_t)(h * esz);
+            if (out_val_ptr) llgo2_chan_copy(out_val_ptr, slot, esz, ch->elem_has_ptr);
+            if (ch->elem_has_ptr) memset(slot, 0, (size_t)esz);
+        }
+        if (out_ok_ptr) *out_ok_ptr = true;
+        int64_t next_head = h + 1;
+        if (next_head == ch->cap) next_head = 0;
+        ch->head = next_head;
+        int64_t new_cnt = ch->count - 1;
+        llgo2_coro* peer = NULL;
+        if (__builtin_expect(ch->sendq_head != NULL, 0)) {
+            llgo2_sudog* s = sudog_pop_valid(&ch->sendq_head, &ch->sendq_tail);
+            if (s != NULL) {
+                peer = chan_buf_push_from_send_sudog(ch, s);
+                new_cnt++;
+            }
+        }
+        __atomic_store_n(&ch->count, new_cnt, __ATOMIC_RELEASE);
+        chan_unlock(ch);
+        if (__builtin_expect(peer != NULL, 0)) {
+            coro_wake(peer);
+        } else {
+            select_wake_ch_if_needed(ch);
+        }
+        return;
+    }
+    if (__builtin_expect(!ch->has_handoff && ch->cap == 0 && ch->sendq_head != NULL, 1)) {
+        llgo2_sudog* s = sudog_pop_valid(&ch->sendq_head, &ch->sendq_tail);
+        if (__builtin_expect(s != NULL, 1)) {
+            llgo2_coro* peer = chan_take_from_send_sudog(ch, s, out_val_ptr, out_ok_ptr);
+            chan_unlock(ch);
+            if (peer) coro_wake(peer);
+            return;
+        }
+    }
+    chan_unlock(ch);
+    chan_recv_blocking_slow(ch, out_val_ptr, out_ok_ptr);
 }
 
 // Helper for trying a single select case while holding ch->mu.

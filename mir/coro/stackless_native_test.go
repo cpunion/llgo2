@@ -1079,3 +1079,68 @@ func TestPromoteDStackBoxLoopSliceAndTailPassthrough(t *testing.T) {
 		t.Fatalf("expected loop-body dstack slice to emit __llgo2_memclr per iteration")
 	}
 }
+
+func TestGuard2FactoryIfaceNoDriftWithoutDevirt(t *testing.T) {
+	// Models crypto/x509.rfc1423Algo.deriveKey at -O0 (when mir/pass/devirt is off):
+	//   h := md5.New()  // factory returning non-suspending *md5.digest
+	//   h.Write(...)    // remains OpIfaceInvoke in MIR at -O0
+	// HIR BuildMaySuspendIndex excluded deriveKey from ext.Funcs via FactoryIfaces;
+	// LowerNativeStacklessUnit MUST mirror FactoryIfaces so Guard 2 never fires.
+	pkg := hir.NewPackage("example.com/x509", "x509", "", "")
+	intTid := hir.TypeID(len(pkg.Types))
+	pkg.Types = append(pkg.Types, hir.TypeDesc{Kind: hir.TypeInt, Size: 8, Align: 8})
+	sigTid := hir.TypeID(len(pkg.Types))
+	pkg.Types = append(pkg.Types, hir.TypeDesc{
+		Kind: hir.TypeSignature,
+		Fields: []hir.FieldDesc{
+			{Type: intTid, Offset: 0},
+			{Type: intTid, Offset: 1},
+		},
+	})
+	ifaceTid := hir.TypeID(len(pkg.Types))
+	pkg.Types = append(pkg.Types, hir.TypeDesc{
+		Kind: hir.TypeInterface, Size: 16, Align: 8, PtrBytes: 16, HasPointers: true,
+		Fields: []hir.FieldDesc{
+			{Name: pkg.Intern("Write"), Type: sigTid, Offset: 0},
+		},
+	})
+
+	spec := &target.Spec{GOOS: "linux", GOARCH: "amd64", PointerSize: 8, GoWordSize: 8}
+	fn := mir.NewFunc("example.com/x509.deriveKey", spec)
+	slot := fn.Emit(0, mir.OpAlloc, ifaceTid, 0, "h", 0, 1, 0)
+	facCall := fn.Emit(0, mir.OpCall, ifaceTid, 0, "crypto/md5.New", 0, 2, slot)
+	st := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 2, slot, facCall, facCall)
+	ld := fn.Emit(0, mir.OpLoad, ifaceTid, 0, "", 0, 3, slot, st)
+	arg := fn.Emit(0, mir.OpConstInt, intTid, 1, "", 0, 3)
+	inv := fn.Emit(0, mir.OpIfaceInvoke, intTid, 0, "Write", 0, 3, ld, arg, st)
+	fn.SetReturn(0, inv, inv)
+
+	ifaceKey := CanonicalTypeKey(pkg, ifaceTid)
+	methodKey := CanonicalIfaceMethodKey(pkg, ifaceTid, "Write", 0, []hir.TypeID{intTid}, intTid)
+	ext := &ExternalMaySuspend{
+		WholeProgram: true,
+		Funcs:        map[string]bool{}, // deriveKey and *md5.digest.Write are NOT suspending
+		IfaceMethods: map[string]bool{methodKey: true},
+		ClosureSigs:  map[string]bool{},
+		FactoryIfaces: map[string]FactoryIfaceInfo{
+			"crypto/md5.New": {
+				IfaceKey: ifaceKey,
+				MNames:   []string{"Write"},
+				MSyms:    []string{"crypto/md5.(*digest).Write"},
+			},
+		},
+	}
+	res, err := LowerNativeStacklessUnit(
+		[]*mir.Func{fn}, pkg,
+		map[string][]hir.TypeID{"example.com/x509.deriveKey": nil},
+		map[string]hir.TypeID{"example.com/x509.deriveKey": intTid},
+		map[string]bool{},
+		ext, 8, "",
+	)
+	if err != nil {
+		t.Fatalf("expected no Guard 2 drift for FactoryIfaces call at -O0, got: %v", err)
+	}
+	if len(res.Coros) != 0 {
+		t.Fatalf("expected deriveKey to remain non-coro, got %d coros", len(res.Coros))
+	}
+}

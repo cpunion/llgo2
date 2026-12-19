@@ -50,6 +50,7 @@ func BuildMaySuspendIndex(
 		IfaceMethods:      make(map[string]bool),
 		ClosureSigs:       make(map[string]bool),
 		DirectCoroSyms:    make(map[string]bool),
+		FactoryIfaces:     make(map[string]FactoryIfaceInfo),
 	}
 
 	type msNode struct {
@@ -543,6 +544,11 @@ func BuildMaySuspendIndex(
 				if fi, valid := makeFactoryInfo(pkg, vtIdx); valid {
 					if sym := pkg.Str(fs.Sym); sym != "" {
 						factoryIface[sym] = fi
+						ext.FactoryIfaces[sym] = FactoryIfaceInfo{
+							IfaceKey: fi.ifaceKey,
+							MNames:   fi.mnames,
+							MSyms:    fi.msyms,
+						}
 					}
 				}
 			}

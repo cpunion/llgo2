@@ -163,6 +163,45 @@ func LowerNativeStacklessUnit(
 	// Precompute known constant-closure slots per function so open-coded `defer mu.Unlock()`
 	// and `f := func() {...}; defer f()` don't spuriously look like arbitrary suspending `func()` calls.
 	knownSlotClosure := make(map[string]map[mir.ValueID]string, len(funcs))
+	knownSlotIface := make(map[string]map[mir.ValueID]FactoryIfaceInfo, len(funcs))
+	makeVTableFactoryInfo := func(vtIdx int64) (FactoryIfaceInfo, bool) {
+		if pkg == nil || vtIdx < 0 || int(vtIdx) >= len(pkg.VTables) {
+			return FactoryIfaceInfo{}, false
+		}
+		vt := &pkg.VTables[vtIdx]
+		if vt.IfaceType == 0 || int(vt.IfaceType) >= len(pkg.Types) {
+			return FactoryIfaceInfo{}, false
+		}
+		itd := &pkg.Types[vt.IfaceType]
+		if itd.Kind != hir.TypeInterface || len(itd.Fields) == 0 || len(vt.Methods) != len(itd.Fields) {
+			return FactoryIfaceInfo{}, false
+		}
+		mnames := make([]string, len(vt.Methods))
+		msyms := make([]string, len(vt.Methods))
+		for k := range vt.Methods {
+			mnames[k] = pkg.Str(itd.Fields[k].Name)
+			msyms[k] = pkg.Str(vt.Methods[k])
+			if mnames[k] == "" || msyms[k] == "" {
+				return FactoryIfaceInfo{}, false
+			}
+		}
+		return FactoryIfaceInfo{
+			IfaceKey: CanonicalTypeKey(pkg, vt.IfaceType),
+			MNames:   mnames,
+			MSyms:    msyms,
+		}, true
+	}
+	sameFactoryIface := func(a, b FactoryIfaceInfo) bool {
+		if a.IfaceKey != b.IfaceKey || len(a.MSyms) != len(b.MSyms) {
+			return false
+		}
+		for k := range a.MSyms {
+			if a.MSyms[k] != b.MSyms[k] || a.MNames[k] != b.MNames[k] {
+				return false
+			}
+		}
+		return true
+	}
 	for _, fn := range funcs {
 		// Reject any OpAlloc slot whose address escapes to anything other than OpLoad/OpStore dst.
 		// Strip the trailing memory-chain arg on RequiresMem ops (and skip memory-chain OpPhi),
@@ -191,8 +230,10 @@ func LowerNativeStacklessUnit(
 		}
 		slotSym := make(map[mir.ValueID]string)
 		slotMulti := make(map[mir.ValueID]bool)
+		slotIface := make(map[mir.ValueID]FactoryIfaceInfo)
+		slotIfaceMulti := make(map[mir.ValueID]bool)
 		// Run a small fixpoint (up to 4 hops) so `f := func()...; defer f()`
-		// (OpStore(fSlot, OpMakeClosure) -> OpStore(deferSlot, OpLoad(fSlot))) resolves cleanly.
+		// and `h := md5.New(); h.Write(...)` resolve cleanly even at -O0 when devirt is disabled.
 		for iter := 0; iter < 4; iter++ {
 			changed := false
 			for i := range fn.Values {
@@ -205,42 +246,88 @@ func LowerNativeStacklessUnit(
 					continue
 				}
 				dst, src := args[0], args[1]
-				if int(dst) >= len(fn.Values) || fn.Values[dst].Op != mir.OpAlloc || slotAddrEscapes[dst] || slotMulti[dst] {
+				if int(dst) >= len(fn.Values) || fn.Values[dst].Op != mir.OpAlloc || slotAddrEscapes[dst] {
 					continue
 				}
-				resolved := ""
-				if int(src) < len(fn.Values) {
-					sv := &fn.Values[src]
-					if sv.Op == mir.OpMakeClosure && sv.AuxSym != "" {
-						resolved = sv.AuxSym
-					} else if sv.Op == mir.OpLoad {
-						largs := fn.ValueArgs(src)
-						if len(largs) >= 1 && !slotMulti[largs[0]] && !slotAddrEscapes[largs[0]] {
-							if s, ok := slotSym[largs[0]]; ok {
-								resolved = s
-							} else if iter < 3 && int(largs[0]) < len(fn.Values) && fn.Values[largs[0]].Op == mir.OpAlloc {
-								// Wait for source slot to resolve on next pass.
-								continue
+				if !slotMulti[dst] {
+					resolved := ""
+					if int(src) < len(fn.Values) {
+						sv := &fn.Values[src]
+						if sv.Op == mir.OpMakeClosure && sv.AuxSym != "" {
+							resolved = sv.AuxSym
+						} else if sv.Op == mir.OpLoad {
+							largs := fn.ValueArgs(src)
+							if len(largs) >= 1 && !slotMulti[largs[0]] && !slotAddrEscapes[largs[0]] {
+								if s, ok := slotSym[largs[0]]; ok {
+									resolved = s
+								} else if iter < 3 && int(largs[0]) < len(fn.Values) && fn.Values[largs[0]].Op == mir.OpAlloc {
+									// Wait for source slot to resolve on next pass.
+									continue
+								}
 							}
 						}
 					}
-				}
-				if resolved != "" {
-					if prev, ok := slotSym[dst]; ok {
-						if prev != resolved {
-							slotMulti[dst] = true
-							delete(slotSym, dst)
+					if resolved != "" {
+						if prev, ok := slotSym[dst]; ok {
+							if prev != resolved {
+								slotMulti[dst] = true
+								delete(slotSym, dst)
+								changed = true
+							}
+						} else {
+							slotSym[dst] = resolved
 							changed = true
 						}
 					} else {
-						slotSym[dst] = resolved
-						changed = true
+						slotMulti[dst] = true
+						if _, had := slotSym[dst]; had {
+							delete(slotSym, dst)
+							changed = true
+						}
 					}
-				} else {
-					slotMulti[dst] = true
-					if _, had := slotSym[dst]; had {
-						delete(slotSym, dst)
-						changed = true
+				}
+				if !slotIfaceMulti[dst] && int(src) < len(fn.Values) {
+					sv := &fn.Values[src]
+					if sv.Op == mir.OpConstNil {
+						// Nil interface store cannot dispatch to any concrete method.
+					} else {
+						var fi FactoryIfaceInfo
+						var hasFI bool
+						waitNext := false
+						if sv.Op == mir.OpMakeInterface && sv.AuxInt >= 0 {
+							fi, hasFI = makeVTableFactoryInfo(sv.AuxInt)
+						} else if sv.Op == mir.OpCall && ext != nil && len(ext.FactoryIfaces) > 0 {
+							fi, hasFI = ext.FactoryIfaces[sv.AuxSym]
+						} else if sv.Op == mir.OpLoad {
+							largs := fn.ValueArgs(src)
+							if len(largs) >= 1 && !slotIfaceMulti[largs[0]] && !slotAddrEscapes[largs[0]] {
+								if prevFI, ok := slotIface[largs[0]]; ok {
+									fi, hasFI = prevFI, true
+								} else if iter < 3 && int(largs[0]) < len(fn.Values) && fn.Values[largs[0]].Op == mir.OpAlloc {
+									waitNext = true
+								}
+							}
+						}
+						if !waitNext {
+							if hasFI {
+								if prev, ok := slotIface[dst]; ok {
+									if !sameFactoryIface(prev, fi) {
+										slotIfaceMulti[dst] = true
+										delete(slotIface, dst)
+										changed = true
+									}
+								} else {
+									slotIface[dst] = fi
+									changed = true
+								}
+							} else {
+								slotIfaceMulti[dst] = true
+								if _, had := slotIface[dst]; had {
+									delete(slotIface, dst)
+									changed = true
+								}
+							}
+						}
 					}
 				}
 			}
@@ -253,6 +340,12 @@ func LowerNativeStacklessUnit(
 		}
 		if len(slotSym) > 0 {
 			knownSlotClosure[fn.Name] = slotSym
+		}
+		for s := range slotIfaceMulti {
+			delete(slotIface, s)
+		}
+		if len(slotIface) > 0 {
+			knownSlotIface[fn.Name] = slotIface
 		}
 	}
 
@@ -302,6 +395,41 @@ func LowerNativeStacklessUnit(
 			ifaceTid := hir.TypeID(0)
 			if int(args[0]) < len(fn.Values) {
 				ifaceTid = fn.Values[args[0]].Type
+			}
+			// Mirror HIR BuildMaySuspendIndex factory/vtable concrete resolution so
+			// MIR agrees with HIR ext.Funcs even at -O0 (when mir/pass/devirt is off).
+			if int(args[0]) < len(fn.Values) {
+				rv := &fn.Values[args[0]]
+				var fi FactoryIfaceInfo
+				var hasFI bool
+				if rv.Op == mir.OpMakeInterface && rv.AuxInt >= 0 {
+					fi, hasFI = makeVTableFactoryInfo(rv.AuxInt)
+				} else if rv.Op == mir.OpCall && len(ext.FactoryIfaces) > 0 {
+					fi, hasFI = ext.FactoryIfaces[rv.AuxSym]
+				} else if rv.Op == mir.OpLoad {
+					largs := fn.ValueArgs(args[0])
+					if len(largs) >= 1 {
+						if sm := knownSlotIface[fn.Name]; sm != nil {
+							fi, hasFI = sm[largs[0]]
+						}
+					}
+				}
+				if hasFI {
+					slot := int(v.AuxInt)
+					if slot >= 0 && slot < len(fi.MSyms) && fi.MNames[slot] == v.AuxSym &&
+						CanonicalTypeKey(pkg, ifaceTid) == fi.IfaceKey {
+						msym := fi.MSyms[slot]
+						if msym != "" {
+							if IsLeafSuspendSym(msym) {
+								return true
+							}
+							if IsNeverSuspendSym(msym) || isNoSuspendWrapper(msym) {
+								return false
+							}
+							return maySuspend[msym]
+						}
+					}
+				}
 			}
 			var argTypes []hir.TypeID
 			if len(args) > 2 {
