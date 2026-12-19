@@ -245,6 +245,11 @@ type lazySiteInfo struct {
 	mustPushed bool
 }
 
+type hoistPushEdge struct {
+	from int
+	to   int
+}
+
 // gcShadowPlan holds all per-function analysis results shared across the
 // liveness, coloring, shrink-wrapping, dirty-slot, and IR-rewriting stages.
 type gcShadowPlan struct {
@@ -307,6 +312,8 @@ type gcShadowPlan struct {
 	lazyNeedsSentinel bool
 	scopedPushPop     map[mir.ValueID]bool
 	lazyPushAt        map[mir.ValueID]lazySiteInfo
+	hoistPushAtEnd    map[int]lazySiteInfo
+	hoistPushOnEdge   map[hoistPushEdge]lazySiteInfo
 	retLazyInfo       map[int]lazySiteInfo
 	nullSlotsBefore   map[mir.ValueID][]uint64
 }

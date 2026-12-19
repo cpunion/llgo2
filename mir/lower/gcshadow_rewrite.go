@@ -2,6 +2,7 @@ package lower
 
 import (
 	"math/bits"
+	"sort"
 
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/mir"
@@ -23,11 +24,19 @@ type gcShadowEmitter struct {
 	hasNonScopedLazy  bool
 	multiLazySites    bool
 	lastPrologMemOrig mir.ValueID
+	idom              []int
+	lastMemOut        []mir.ValueID
+	hoistEndNoOrigMem map[int]bool
 }
 
 // Stages 8 & 9: Build exact llgo2_gc_frame layout type and rewrite function
 // with inline tls->gc_frame push/pop & optional shrink-wrapping.
 func (p *gcShadowPlan) rewriteFunction() *mir.Func {
+	_, _, idom := computeReachableDomTree(p.orig)
+	lastMemOut := make([]mir.ValueID, p.nBlks)
+	for i := range lastMemOut {
+		lastMemOut[i] = mir.NoValue
+	}
 	em := &gcShadowEmitter{
 		p:                 p,
 		rw:                newFuncRewriter(p.l, p.orig, p.decl, false),
@@ -40,6 +49,8 @@ func (p *gcShadowPlan) rewriteFunction() *mir.Func {
 		savedTopNoFrame:   mir.NoValue,
 		savedTopAlloca:    mir.NoValue,
 		lastPrologMemOrig: mir.NoValue,
+		idom:              idom,
+		lastMemOut:        lastMemOut,
 	}
 
 	// Build exact llgo2_gc_frame layout type:
@@ -64,6 +75,7 @@ func (p *gcShadowPlan) rewriteFunction() *mir.Func {
 				nonScopedLazyCount++
 			}
 		}
+		nonScopedLazyCount += len(p.hoistPushAtEnd) + len(p.hoistPushOnEdge)
 	}
 	em.hasNonScopedLazy = nonScopedLazyCount > 0
 	em.multiLazySites = nonScopedLazyCount >= 2
@@ -81,7 +93,10 @@ func (p *gcShadowPlan) rewriteFunction() *mir.Func {
 		em.rewriteBlock(bi)
 	}
 
-	return em.rw.finalize()
+	nf := em.rw.finalize()
+	em.patchHoistBlockEndMemPhis(nf)
+	em.applyHoistPushEdges(nf)
+	return nf
 }
 
 func (em *gcShadowEmitter) getCoroTlsNew() mir.ValueID {
@@ -340,9 +355,50 @@ func (em *gcShadowEmitter) emitNullBitsetSlots(toNull []uint64) {
 	}
 }
 
-func (em *gcShadowEmitter) emitPreSafepoint(vid mir.ValueID) (didPreMem bool, scopedTls mir.ValueID) {
+func (em *gcShadowEmitter) emitLazyPushAtCurBlk(lp lazySiteInfo, updateOrigExit bool) mir.BlockID {
 	p := em.p
 	l := p.l
+	zeroOnPush := p.sinkLazyStores
+	if !lp.mayPushed {
+		tlsP := em.emitPushFrame(zeroOnPush, nil)
+		if em.lazyTlsAlloca != mir.NoValue {
+			em.rw.emitStore(em.lazyTlsAlloca, tlsP)
+		}
+		return em.rw.curBlk
+	}
+	// Conditional lazy push: if frame.prev == 1 { push }
+	fromBB := em.rw.curBlk
+	prevP := em.rw.emitLoad(em.frameAlloca, l.tidUnsafePtr)
+	prevU := em.rw.emit(mir.OpConvert, l.tidUintptr, 0, "", 0, prevP)
+	isUnpushed := em.rw.emit(mir.OpCmpEq, l.tidBool, 0, "", 0, prevU, em.rw.emitConstInt(l.tidUintptr, 1))
+	preMem := em.rw.curMem
+	pushBB := em.rw.newSubBlock("gc.lpush.do")
+	contBB := em.rw.newSubBlock("gc.lpush.cont")
+	em.rw.setBranch(fromBB, isUnpushed, pushBB, contBB)
+
+	em.rw.curBlk = pushBB
+	em.rw.curMem = preMem
+	tlsP := em.emitPushFrame(zeroOnPush, nil)
+	if em.lazyTlsAlloca != mir.NoValue {
+		em.rw.emitStore(em.lazyTlsAlloca, tlsP)
+	}
+	pushMem := em.rw.curMem
+	em.rw.setJump(pushBB, contBB)
+
+	if updateOrigExit {
+		em.rw.setCurBlock(contBB)
+	} else {
+		em.rw.curBlk = contBB
+	}
+	em.rw.emitPhiAt(contBB, l.tidVoid, true,
+		phiIncoming{val: preMem, blk: fromBB},
+		phiIncoming{val: pushMem, blk: pushBB},
+	)
+	return contBB
+}
+
+func (em *gcShadowEmitter) emitPreSafepoint(vid mir.ValueID) (didPreMem bool, scopedTls mir.ValueID) {
+	p := em.p
 	scopedTls = mir.NoValue
 	if !p.needFrame || !em.pushedEntry || !p.activeSPSet[vid] {
 		return false, mir.NoValue
@@ -369,38 +425,7 @@ func (em *gcShadowEmitter) emitPreSafepoint(vid mir.ValueID) (didPreMem bool, sc
 	if p.useLazyPush {
 		if lp, isLazy := p.lazyPushAt[vid]; isLazy {
 			didPreMem = true
-			zeroOnPush := p.sinkLazyStores
-			if !lp.mayPushed {
-				tlsP := em.emitPushFrame(zeroOnPush, nil)
-				if em.lazyTlsAlloca != mir.NoValue {
-					em.rw.emitStore(em.lazyTlsAlloca, tlsP)
-				}
-			} else {
-				// Conditional lazy push: if frame.prev == 1 { push }
-				fromBB := em.rw.curBlk
-				prevP := em.rw.emitLoad(em.frameAlloca, l.tidUnsafePtr)
-				prevU := em.rw.emit(mir.OpConvert, l.tidUintptr, 0, "", 0, prevP)
-				isUnpushed := em.rw.emit(mir.OpCmpEq, l.tidBool, 0, "", 0, prevU, em.rw.emitConstInt(l.tidUintptr, 1))
-				preMem := em.rw.curMem
-				pushBB := em.rw.newSubBlock("gc.lpush.do")
-				contBB := em.rw.newSubBlock("gc.lpush.cont")
-				em.rw.setBranch(fromBB, isUnpushed, pushBB, contBB)
-
-				em.rw.curBlk = pushBB
-				em.rw.curMem = preMem
-				tlsP := em.emitPushFrame(zeroOnPush, nil)
-				if em.lazyTlsAlloca != mir.NoValue {
-					em.rw.emitStore(em.lazyTlsAlloca, tlsP)
-				}
-				pushMem := em.rw.curMem
-				em.rw.setJump(pushBB, contBB)
-
-				em.rw.setCurBlock(contBB)
-				em.rw.emitPhiAt(contBB, l.tidVoid, true,
-					phiIncoming{val: preMem, blk: fromBB},
-					phiIncoming{val: pushMem, blk: pushBB},
-				)
-			}
+			em.emitLazyPushAtCurBlk(lp, true)
 		}
 	}
 	if p.useLazyPush && p.sinkLazyStores {
@@ -479,10 +504,15 @@ func (em *gcShadowEmitter) rewriteBlock(bi int) {
 	ob := &p.orig.Blocks[bi]
 	em.rw.origBlk = bi
 	em.rw.curBlk = em.rw.blockEntry[bi]
-	em.rw.curMem = em.rw.newV0
+	if bi != 0 && bi < len(em.idom) && em.idom[bi] >= 0 && em.lastMemOut[em.idom[bi]] != mir.NoValue {
+		em.rw.curMem = em.lastMemOut[em.idom[bi]]
+	} else {
+		em.rw.curMem = em.rw.newV0
+	}
 
 	var phiSpills []mir.ValueID
 	didNonPhi := false
+	lastMemOrig := mir.NoValue
 
 	flushPhiSpills := func() {
 		if didNonPhi {
@@ -521,6 +551,9 @@ func (em *gcShadowEmitter) rewriteBlock(bi int) {
 		if bi == 0 && p.hoistedB0RangeSet[vid] {
 			em.rw.memMap[vid] = em.rw.curMem
 			continue
+		}
+		if v.Op.ProducesMem() || (v.Flags&mir.FlagIsMem) != 0 {
+			lastMemOrig = vid
 		}
 
 		switch v.Op {
@@ -605,5 +638,147 @@ func (em *gcShadowEmitter) rewriteBlock(bi int) {
 		flushPhiSpills()
 	}
 
+	if p.needFrame && em.pushedEntry && p.useLazyPush {
+		if hp, ok := p.hoistPushAtEnd[bi]; ok {
+			em.emitLazyPushAtCurBlk(hp, true)
+			if lastMemOrig != mir.NoValue {
+				em.rw.memMap[lastMemOrig] = em.rw.curMem
+			} else {
+				if em.hoistEndNoOrigMem == nil {
+					em.hoistEndNoOrigMem = make(map[int]bool, len(p.hoistPushAtEnd))
+				}
+				em.hoistEndNoOrigMem[bi] = true
+			}
+		}
+	}
+	em.lastMemOut[bi] = em.rw.curMem
+
 	em.emitReturnPop(bi, ob)
+}
+
+func (em *gcShadowEmitter) patchHoistBlockEndMemPhis(nf *mir.Func) {
+	if len(em.hoistEndNoOrigMem) == 0 {
+		return
+	}
+	for bi := range em.hoistEndNoOrigMem {
+		pExit := em.rw.blockExit[bi]
+		pushMem := em.lastMemOut[bi]
+		if pushMem == mir.NoValue {
+			continue
+		}
+		for _, succ := range nf.Blocks[pExit].Succs {
+			sb := &nf.Blocks[succ]
+			for _, vid := range sb.Values {
+				v := &nf.Values[vid]
+				if v.Op != mir.OpPhi {
+					break
+				}
+				if (v.Flags & mir.FlagIsMem) == 0 {
+					continue
+				}
+				for pi, pred := range sb.Preds {
+					if pred == pExit && pi < int(v.ArgLen) {
+						nf.Args[v.ArgOff+uint32(pi)] = pushMem
+					}
+				}
+			}
+		}
+	}
+}
+
+func (em *gcShadowEmitter) applyHoistPushEdges(nf *mir.Func) {
+	p := em.p
+	if !p.needFrame || !p.useLazyPush || len(p.hoistPushOnEdge) == 0 {
+		return
+	}
+	edges := make([]hoistPushEdge, 0, len(p.hoistPushOnEdge))
+	for e := range p.hoistPushOnEdge {
+		edges = append(edges, e)
+	}
+	sort.Slice(edges, func(i, j int) bool {
+		if edges[i].from != edges[j].from {
+			return edges[i].from < edges[j].from
+		}
+		return edges[i].to < edges[j].to
+	})
+	for _, e := range edges {
+		info := p.hoistPushOnEdge[e]
+		pExit := em.rw.blockExit[e.from]
+		hEntry := em.rw.blockEntry[e.to]
+		pb := &nf.Blocks[pExit]
+		if pb.Term != mir.TermBranch || len(pb.Succs) != 2 {
+			continue
+		}
+		si := -1
+		for idx, s := range pb.Succs {
+			if s == hEntry {
+				if si >= 0 {
+					si = -2
+					break
+				}
+				si = idx
+			}
+		}
+		if si < 0 {
+			continue
+		}
+		hb := &nf.Blocks[hEntry]
+		predIdx := -1
+		for pi, pred := range hb.Preds {
+			if pred == pExit {
+				predIdx = pi
+				break
+			}
+		}
+		if predIdx < 0 {
+			continue
+		}
+
+		// Determine incoming memory token dominating pExit.
+		inMem := mir.NoValue
+		for _, vid := range hb.Values {
+			v := &nf.Values[vid]
+			if v.Op != mir.OpPhi {
+				break
+			}
+			if (v.Flags&mir.FlagIsMem) != 0 && predIdx < int(v.ArgLen) {
+				inMem = nf.Args[v.ArgOff+uint32(predIdx)]
+				break
+			}
+		}
+		if inMem == mir.NoValue {
+			if em.lastMemOut[e.from] != mir.NoValue {
+				inMem = em.lastMemOut[e.from]
+			} else {
+				inMem = em.rw.newV0
+			}
+		}
+
+		preBB := nf.NewBlock("gc.lpush.pre")
+		nf.Blocks[preBB].Preds = []mir.BlockID{pExit}
+		em.rw.curBlk = preBB
+		em.rw.curMem = inMem
+		em.rw.curLine = 0
+		if len(nf.Blocks[pExit].Values) > 0 {
+			lastV := nf.Blocks[pExit].Values[len(nf.Blocks[pExit].Values)-1]
+			em.rw.curLine = nf.Values[lastV].Line
+		}
+		endBB := em.emitLazyPushAtCurBlk(info, false)
+		endMem := em.rw.curMem
+
+		nf.Blocks[endBB].Term = mir.TermJump
+		nf.Blocks[endBB].Succs = []mir.BlockID{hEntry}
+		nf.Blocks[pExit].Succs[si] = preBB
+		nf.Blocks[hEntry].Preds[predIdx] = endBB
+
+		for _, vid := range nf.Blocks[hEntry].Values {
+			v := &nf.Values[vid]
+			if v.Op != mir.OpPhi {
+				break
+			}
+			if (v.Flags&mir.FlagIsMem) != 0 && predIdx < int(v.ArgLen) {
+				nf.Args[v.ArgOff+uint32(predIdx)] = endMem
+			}
+		}
+	}
 }

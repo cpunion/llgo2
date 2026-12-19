@@ -2,11 +2,13 @@ package lower
 
 import "github.com/xgo-dev/llgo2/mir"
 
-// Stage 6: Fast-path shrink-wrapping analysis (lazyPush + scopedPushPop +
-// sinkLazyStores).
+// Stage 6: Fast-path shrink-wrapping analysis (lazyPush + loop preheader
+// hoisting + scopedPushPop + sinkLazyStores).
 func (p *gcShadowPlan) analyzeLazyShrinkWrap() {
 	p.scopedPushPop = make(map[mir.ValueID]bool)
 	p.lazyPushAt = make(map[mir.ValueID]lazySiteInfo)
+	p.hoistPushAtEnd = make(map[int]lazySiteInfo)
+	p.hoistPushOnEdge = make(map[hoistPushEdge]lazySiteInfo)
 	p.retLazyInfo = make(map[int]lazySiteInfo)
 
 	if !p.needFrame || p.hasEH || p.callsSetjmp || len(p.lateRangeIdx) != 0 || len(p.activeSPSet) == 0 || p.K > 32 {
@@ -19,38 +21,128 @@ func (p *gcShadowPlan) analyzeLazyShrinkWrap() {
 		inReach[bi] = true
 	}
 
-	// Check if any TermReturn is reachable from block 0 with zero active safepoints.
-	fastVis := make([]bool, p.nBlks)
-	fastWL := []int{0}
-	fastVis[0] = true
-	hasFastPathRet := false
-	for len(fastWL) > 0 && !hasFastPathRet {
-		bi := fastWL[len(fastWL)-1]
-		fastWL = fastWL[:len(fastWL)-1]
-		hasAct := false
-		for _, vid := range p.orig.Blocks[bi].Values {
-			if p.activeSPSet[vid] {
-				hasAct = true
-				break
+	hasFastPathRetWith := func(hoistBlk []bool, hoistEdge map[hoistPushEdge]bool) bool {
+		fastVis := make([]bool, p.nBlks)
+		fastWL := []int{0}
+		fastVis[0] = true
+		for len(fastWL) > 0 {
+			bi := fastWL[len(fastWL)-1]
+			fastWL = fastWL[:len(fastWL)-1]
+			hasAct := false
+			for _, vid := range p.orig.Blocks[bi].Values {
+				if p.activeSPSet[vid] {
+					hasAct = true
+					break
+				}
+			}
+			if hasAct {
+				continue
+			}
+			if hoistBlk != nil && hoistBlk[bi] {
+				continue
+			}
+			if p.orig.Blocks[bi].Term == mir.TermReturn {
+				return true
+			}
+			for _, s := range p.orig.Blocks[bi].Succs {
+				si := int(s)
+				if si < 0 || si >= p.nBlks || !inReach[si] {
+					continue
+				}
+				if hoistEdge != nil && hoistEdge[hoistPushEdge{from: bi, to: si}] {
+					continue
+				}
+				if !fastVis[si] {
+					fastVis[si] = true
+					fastWL = append(fastWL, si)
+				}
 			}
 		}
-		if hasAct {
-			continue
-		}
-		if p.orig.Blocks[bi].Term == mir.TermReturn {
-			hasFastPathRet = true
-			break
-		}
+		return false
+	}
+
+	// Check if any TermReturn is reachable from block 0 with zero active safepoints.
+	if !hasFastPathRetWith(nil, nil) {
+		return
+	}
+
+	// Compute exact cycle membership (Tarjan SCC) and per-header natural loops
+	// so nested loops never truncate an outer loop's backward DFS.
+	inCycle := mir.ComputeCycleBlocks(p.orig)
+	loopBodies := make(map[int][]bool)
+	loopLatches := make(map[int][]int)
+	inNatLoop := make([]bool, p.nBlks)
+	for _, bi := range reachRPO {
 		for _, s := range p.orig.Blocks[bi].Succs {
 			si := int(s)
-			if si >= 0 && si < p.nBlks && !fastVis[si] {
-				fastVis[si] = true
-				fastWL = append(fastWL, si)
+			if si >= 0 && si < p.nBlks && inReach[si] && blockDominates(idom, si, bi) {
+				loopLatches[si] = append(loopLatches[si], bi)
+				body := loopBodies[si]
+				if body == nil {
+					body = make([]bool, p.nBlks)
+					loopBodies[si] = body
+				}
+				body[si] = true
+				inNatLoop[si] = true
+				if !body[bi] {
+					body[bi] = true
+					inNatLoop[bi] = true
+					lwl := []int{bi}
+					for len(lwl) > 0 {
+						cur := lwl[len(lwl)-1]
+						lwl = lwl[:len(lwl)-1]
+						for _, pred := range p.orig.Blocks[cur].Preds {
+							pi := int(pred)
+							if pi >= 0 && pi < p.nBlks && inReach[pi] && !body[pi] {
+								body[pi] = true
+								inNatLoop[pi] = true
+								lwl = append(lwl, pi)
+							}
+						}
+					}
+				}
 			}
 		}
 	}
-	if !hasFastPathRet {
-		return
+	// Outermost natural loop header for each block (reachRPO visits dominating
+	// outer headers strictly before inner headers).
+	outermostHdr := make([]int, p.nBlks)
+	for i := range outermostHdr {
+		outermostHdr[i] = -1
+	}
+	for _, hdr := range reachRPO {
+		body := loopBodies[hdr]
+		if body == nil {
+			continue
+		}
+		for _, bi := range reachRPO {
+			if body[bi] && outermostHdr[bi] < 0 {
+				outermostHdr[bi] = hdr
+			}
+		}
+	}
+
+	// Cold preemption slow-path calls (__llgo2_gc_safepoint / __llgo2_yield) in
+	// non-latch-dominating side blocks inside a loop stay lazy so STW-free short
+	// loops pay zero GC shadow-frame push/pop overhead.
+	isColdLoopPreemptSP := func(sp mir.ValueID, sb int) bool {
+		v := &p.orig.Values[sp]
+		if (v.Op != mir.OpCall && v.Op != mir.OpForeignCall) ||
+			(v.AuxSym != "__llgo2_gc_safepoint" && v.AuxSym != "__llgo2_yield") {
+			return false
+		}
+		for _, hdr := range reachRPO {
+			body := loopBodies[hdr]
+			if body == nil || !body[sb] {
+				continue
+			}
+			for _, latch := range loopLatches[hdr] {
+				if blockDominates(idom, sb, latch) {
+					return false
+				}
+			}
+		}
+		return true
 	}
 
 	mayIn := make([]bool, p.nBlks)
@@ -58,6 +150,8 @@ func (p *gcShadowPlan) analyzeLazyShrinkWrap() {
 	mustIn := make([]bool, p.nBlks)
 	mustOut := make([]bool, p.nBlks)
 	bbHasSP := make([]bool, p.nBlks)
+	hoistBlk := make([]bool, p.nBlks)
+	hoistEdge := make(map[hoistPushEdge]bool)
 
 	runPushDataflow := func() {
 		for _, bi := range reachRPO {
@@ -87,10 +181,11 @@ func (p *gcShadowPlan) analyzeLazyShrinkWrap() {
 							continue
 						}
 						anyPred = true
-						if mayOut[pi] {
+						edgePushed := hoistEdge[hoistPushEdge{from: pi, to: bi}]
+						if mayOut[pi] || edgePushed {
 							mi = true
 						}
-						if !mustOut[pi] {
+						if !(mustOut[pi] || edgePushed) {
 							mui = false
 						}
 					}
@@ -98,8 +193,8 @@ func (p *gcShadowPlan) analyzeLazyShrinkWrap() {
 						mui = false
 					}
 				}
-				mo := mi || bbHasSP[bi]
-				muo := mui || bbHasSP[bi]
+				mo := mi || bbHasSP[bi] || hoistBlk[bi]
+				muo := mui || bbHasSP[bi] || hoistBlk[bi]
 				if mi != mayIn[bi] || mo != mayOut[bi] || mui != mustIn[bi] || muo != mustOut[bi] {
 					mayIn[bi] = mi
 					mayOut[bi] = mo
@@ -112,37 +207,132 @@ func (p *gcShadowPlan) analyzeLazyShrinkWrap() {
 	}
 	runPushDataflow()
 
-	// Compute natural loop blocks via idom so small functions with <= 4
-	// cold non-loop safepoints (not in block 0) can use per-site scopedPushPop
-	// with zero entry sentinel store, zero .gc.tls.lazy slot, and zero exit check.
-	inLoop := make([]bool, p.nBlks)
-	for _, bi := range reachRPO {
-		for _, s := range p.orig.Blocks[bi].Succs {
-			si := int(s)
-			if si >= 0 && si < p.nBlks && inReach[si] && blockDominates(idom, si, bi) {
-				inLoop[si] = true
-				if !inLoop[bi] {
-					inLoop[bi] = true
-					lwl := []int{bi}
-					for len(lwl) > 0 {
-						cur := lwl[len(lwl)-1]
-						lwl = lwl[:len(lwl)-1]
-						for _, pred := range p.orig.Blocks[cur].Preds {
-							pi := int(pred)
-							if pi >= 0 && pi < p.nBlks && inReach[pi] && !inLoop[pi] {
-								inLoop[pi] = true
-								lwl = append(lwl, pi)
-							}
+	// Hoist lazy pushes for active safepoints inside hot loops out to the
+	// outermost loop's preheader (block or preheader edge) or closest non-loop
+	// dominator, falling back to eager entry push when the loop is entered
+	// directly from block 0. This eliminates per-iteration `cmp prev, #1; b.ne`
+	// branches inside hot loops (e.g. closure/interface dispatch loops) while
+	// preserving zero-cost shrink-wrapping for guarded loops and cold branches.
+	forceEagerEntry := false
+	for _, sb := range reachRPO {
+		if !inCycle[sb] && !inNatLoop[sb] {
+			continue
+		}
+		if mustIn[sb] {
+			continue
+		}
+		curMust := false
+		for _, vid := range p.orig.Blocks[sb].Values {
+			if !p.activeSPSet[vid] {
+				continue
+			}
+			if !curMust && !isColdLoopPreemptSP(vid, sb) {
+				if hdr := outermostHdr[sb]; hdr >= 0 {
+					if hdr == 0 {
+						// Block 0 itself is a loop header: never emit eager entry push inside it.
+						break
+					}
+					var nonLoopPreds []int
+					seenPred := make(map[int]bool, 4)
+					for _, pred := range p.orig.Blocks[hdr].Preds {
+						pi := int(pred)
+						if pi < 0 || pi >= p.nBlks || !inReach[pi] || loopBodies[hdr][pi] || seenPred[pi] {
+							continue
 						}
+						seenPred[pi] = true
+						nonLoopPreds = append(nonLoopPreds, pi)
+					}
+					if len(nonLoopPreds) == 1 && !inCycle[nonLoopPreds[0]] {
+						predBB := nonLoopPreds[0]
+						pb := &p.orig.Blocks[predBB]
+						if predBB != 0 && pb.Term == mir.TermJump && len(pb.Succs) == 1 {
+							hoistBlk[predBB] = true
+						} else if pb.Term == mir.TermBranch && len(pb.Succs) == 2 && pb.Succs[0] != pb.Succs[1] {
+							hoistEdge[hoistPushEdge{from: predBB, to: hdr}] = true
+						} else if predBB == 0 {
+							forceEagerEntry = true
+						} else {
+							hoistBlk[predBB] = true
+						}
+					} else {
+						cur := idom[hdr]
+						for cur > 0 && inCycle[cur] {
+							cur = idom[cur]
+						}
+						if cur <= 0 {
+							forceEagerEntry = true
+						} else {
+							hoistBlk[cur] = true
+						}
+					}
+				} else if !inCycle[0] {
+					cur := idom[sb]
+					for cur > 0 && inCycle[cur] {
+						cur = idom[cur]
+					}
+					if cur <= 0 {
+						forceEagerEntry = true
+					} else {
+						hoistBlk[cur] = true
+					}
+				}
+				break
+			}
+			curMust = true
+		}
+		if forceEagerEntry {
+			return
+		}
+	}
+
+	hasAnyHoist := len(hoistEdge) > 0
+	if !hasAnyHoist {
+		for _, bi := range reachRPO {
+			if hoistBlk[bi] {
+				hasAnyHoist = true
+				break
+			}
+		}
+	}
+	if hasAnyHoist {
+		if !hasFastPathRetWith(hoistBlk, hoistEdge) {
+			return
+		}
+		runPushDataflow()
+		pruned := false
+		for _, bi := range reachRPO {
+			if hoistBlk[bi] && (mustIn[bi] || bbHasSP[bi]) {
+				hoistBlk[bi] = false
+				pruned = true
+			}
+		}
+		for e := range hoistEdge {
+			if mustOut[e.from] {
+				delete(hoistEdge, e)
+				pruned = true
+			}
+		}
+		if pruned {
+			runPushDataflow()
+			hasAnyHoist = len(hoistEdge) > 0
+			if !hasAnyHoist {
+				for _, bi := range reachRPO {
+					if hoistBlk[bi] {
+						hasAnyHoist = true
+						break
 					}
 				}
 			}
 		}
 	}
+
+	// Small functions with <= 4 cold non-loop safepoints (not in block 0, and
+	// no hoisted loop pushes) can use per-site scopedPushPop with zero entry
+	// sentinel store, zero .gc.tls.lazy slot, and zero exit check.
 	anySPInLoop := false
-	allSmallAcyclicEligible := !bbHasSP[0] && len(p.activeSPSet) <= 4
+	allSmallAcyclicEligible := !bbHasSP[0] && !hasAnyHoist && len(p.activeSPSet) <= 4
 	for sp := range p.activeSPSet {
-		if sb := p.blkOf[sp]; sb >= 0 && sb < p.nBlks && inLoop[sb] {
+		if sb := p.blkOf[sp]; sb >= 0 && sb < p.nBlks && (inCycle[sb] || inNatLoop[sb]) {
 			anySPInLoop = true
 			allSmallAcyclicEligible = false
 			break
@@ -158,7 +348,7 @@ func (p *gcShadowPlan) analyzeLazyShrinkWrap() {
 		}
 	} else {
 		// Detect one-shot terminal cold safepoints (mayIn == 0, 1 active SP in BB,
-		// zero active SPs reachable after BB, not noreturn throw).
+		// zero active SPs or hoisted pushes reachable after BB, not in loop, not noreturn throw).
 		futIn := make([]bool, p.nBlks)
 		futOut := make([]bool, p.nBlks)
 		for changed := true; changed; {
@@ -168,12 +358,12 @@ func (p *gcShadowPlan) analyzeLazyShrinkWrap() {
 				fo := false
 				for _, s := range p.orig.Blocks[bi].Succs {
 					si := int(s)
-					if si >= 0 && si < p.nBlks && inReach[si] && futIn[si] {
+					if si >= 0 && si < p.nBlks && inReach[si] && (futIn[si] || hoistEdge[hoistPushEdge{from: bi, to: si}]) {
 						fo = true
 						break
 					}
 				}
-				fi := fo || bbHasSP[bi]
+				fi := fo || bbHasSP[bi] || hoistBlk[bi]
 				if fo != futOut[bi] || fi != futIn[bi] {
 					futOut[bi] = fo
 					futIn[bi] = fi
@@ -182,7 +372,7 @@ func (p *gcShadowPlan) analyzeLazyShrinkWrap() {
 			}
 		}
 		for _, bi := range reachRPO {
-			if mayIn[bi] || !bbHasSP[bi] || futOut[bi] {
+			if mayIn[bi] || !bbHasSP[bi] || hoistBlk[bi] || futOut[bi] || inCycle[bi] || inNatLoop[bi] {
 				continue
 			}
 			var onlySP mir.ValueID = mir.NoValue
@@ -205,7 +395,7 @@ func (p *gcShadowPlan) analyzeLazyShrinkWrap() {
 		runPushDataflow()
 	}
 
-	// Count lazy push sites & record per-site and per-return push states.
+	// Count lazy push sites & record per-site, hoisted, and per-return push states.
 	lazySites := 0
 	for _, bi := range reachRPO {
 		curMay := mayIn[bi]
@@ -223,49 +413,52 @@ func (p *gcShadowPlan) analyzeLazyShrinkWrap() {
 				curMust = true
 			}
 		}
+		if hoistBlk[bi] {
+			if !curMust {
+				p.hoistPushAtEnd[bi] = lazySiteInfo{mayPushed: curMay, mustPushed: curMust}
+				lazySites++
+			}
+			curMay = true
+			curMust = true
+		}
 		if p.orig.Blocks[bi].Term == mir.TermReturn {
 			p.retLazyInfo[bi] = lazySiteInfo{mayPushed: curMay, mustPushed: curMust}
 		}
 	}
+	for e := range hoistEdge {
+		if !mustOut[e.from] {
+			p.hoistPushOnEdge[e] = lazySiteInfo{mayPushed: mayOut[e.from], mustPushed: mustOut[e.from]}
+			lazySites++
+		}
+	}
 
 	if lazySites >= 1 && lazySites <= 32 {
+		// Never leave a per-iteration conditional lazy-push check inside a hot
+		// loop (unless block 0 itself is a cycle header or the only site is a
+		// cold preempt slow-path call).
+		anyHotLoopCheck := false
+		if !inCycle[0] {
+			for sp, info := range p.lazyPushAt {
+				if !info.mayPushed {
+					continue
+				}
+				sb := p.blkOf[sp]
+				if sb >= 0 && sb < p.nBlks && (inCycle[sb] || inNatLoop[sb]) && !isColdLoopPreemptSP(sp, sb) {
+					anyHotLoopCheck = true
+					break
+				}
+			}
+		}
 		// Avoid sentinel-check overhead inside hot multi-safepoint loops.
-		anyMayPInCycle := false
-		if p.K > 4 && len(p.activeSPSet) >= 6 {
+		anyMayPInCycle := anyHotLoopCheck
+		if !anyMayPInCycle && p.K > 4 && len(p.activeSPSet) >= 6 {
 			for sp, info := range p.lazyPushAt {
 				if !info.mayPushed {
 					continue
 				}
 				startBB := p.blkOf[sp]
-				cvis := make([]bool, p.nBlks)
-				cwl := []int{}
-				for _, s := range p.orig.Blocks[startBB].Succs {
-					si := int(s)
-					if si == startBB {
-						anyMayPInCycle = true
-						break
-					}
-					if si >= 0 && si < p.nBlks && !cvis[si] {
-						cvis[si] = true
-						cwl = append(cwl, si)
-					}
-				}
-				for len(cwl) > 0 && !anyMayPInCycle {
-					cur := cwl[len(cwl)-1]
-					cwl = cwl[:len(cwl)-1]
-					for _, s := range p.orig.Blocks[cur].Succs {
-						si := int(s)
-						if si == startBB {
-							anyMayPInCycle = true
-							break
-						}
-						if si >= 0 && si < p.nBlks && !cvis[si] {
-							cvis[si] = true
-							cwl = append(cwl, si)
-						}
-					}
-				}
-				if anyMayPInCycle {
+				if startBB >= 0 && startBB < p.nBlks && inCycle[startBB] {
+					anyMayPInCycle = true
 					break
 				}
 			}
@@ -320,6 +513,12 @@ func (p *gcShadowPlan) analyzeLazyShrinkWrap() {
 		for k := range p.lazyPushAt {
 			delete(p.lazyPushAt, k)
 		}
+		for k := range p.hoistPushAtEnd {
+			delete(p.hoistPushAtEnd, k)
+		}
+		for k := range p.hoistPushOnEdge {
+			delete(p.hoistPushOnEdge, k)
+		}
 		for k := range p.retLazyInfo {
 			delete(p.retLazyInfo, k)
 		}
@@ -328,6 +527,22 @@ func (p *gcShadowPlan) analyzeLazyShrinkWrap() {
 			if info.mayPushed {
 				p.lazyNeedsSentinel = true
 				break
+			}
+		}
+		if !p.lazyNeedsSentinel {
+			for _, info := range p.hoistPushAtEnd {
+				if info.mayPushed {
+					p.lazyNeedsSentinel = true
+					break
+				}
+			}
+		}
+		if !p.lazyNeedsSentinel {
+			for _, info := range p.hoistPushOnEdge {
+				if info.mayPushed {
+					p.lazyNeedsSentinel = true
+					break
+				}
 			}
 		}
 		if !p.lazyNeedsSentinel {

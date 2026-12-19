@@ -59,6 +59,9 @@ func LowerUnit(unit *backend.Unit, opts UnitOptions) *backend.Unit {
 			promoteAllocasToSSAInPlace(l)
 		}
 		lowerOpsInPlace(l)
+		if opts.Ops.OptLevel >= backend.OptO2 && ti.isNativeGoGC {
+			sinkNoSuspendGuardsInPlace(l)
+		}
 	}
 	if !out.CABILowered {
 		lowerCABIInPlace(l)
