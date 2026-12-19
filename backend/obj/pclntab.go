@@ -842,7 +842,7 @@ func encodePCLNFilePool(files []string) []byte {
 
 func isWrapperPCLNSym(name string, hasResume map[string]bool) bool {
 	clean := strings.TrimPrefix(name, "_")
-	if clean == "__llgo2_coro_call_resume" || clean == "__llgo2_coro_call_resume2" {
+	if clean == "__llgo2_coro_call_resume" || clean == "__llgo2_coro_call_resume2" || clean == "__llgo2_coro_resume_child" {
 		return true
 	}
 	if strings.HasSuffix(name, "$iface") ||

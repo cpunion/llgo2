@@ -399,6 +399,7 @@ typedef struct llgo2_coro {
     _Atomic uint8_t       wait_reason;
     _Atomic uint8_t       durably_blocked;
     uint8_t               chunk_slot;     // Slot index (0..255) inside owning llgo2_coro_chunk
+    uint8_t               is_system;      // 1 for internal runtime goroutines (excluded from NumGoroutine/Stack)
 } llgo2_coro;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && UINTPTR_MAX > 0xFFFFFFFFu

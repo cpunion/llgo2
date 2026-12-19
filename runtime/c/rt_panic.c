@@ -374,6 +374,7 @@ LLGO2_RT_DEF bool llgo2_is_transparent_wrapper_pc(void* pc) {
     if (strcmp(name, "llgo2_call_fv0") == 0 || strcmp(name, "_llgo2_call_fv0") == 0 ||
         strcmp(name, "__llgo2_coro_call_resume") == 0 || strcmp(name, "___llgo2_coro_call_resume") == 0 ||
         strcmp(name, "__llgo2_coro_call_resume2") == 0 || strcmp(name, "___llgo2_coro_call_resume2") == 0 ||
+        strcmp(name, "__llgo2_coro_resume_child") == 0 || strcmp(name, "___llgo2_coro_resume_child") == 0 ||
         strcmp(name, "__llgo2_coro_run_sync") == 0 || strcmp(name, "___llgo2_coro_run_sync") == 0 ||
         strcmp(name, "reflect.makeFuncStub") == 0 || strcmp(name, "reflect.methodValueCall") == 0 ||
         strcmp(name, "__llgo2_dispatch_makefunc") == 0 || strcmp(name, "___llgo2_dispatch_makefunc") == 0 ||

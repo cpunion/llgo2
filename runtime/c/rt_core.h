@@ -62,6 +62,7 @@ LLGO2_RT_EXT void             (*g_mprof_record_free_stw_fn)(uint32_t bid);
 
 LLGO2_RT_EXT _Atomic int32_t g_synctest_active;
 LLGO2_RT_EXT LLGO2_TLS llgo2_synctest_bubble* tls_cur_bubble;
+LLGO2_RT_EXT LLGO2_TLS int32_t tls_spawn_system;
 LLGO2_RT_EXT LLGO2_TLS llgo2_coro* tls_cur_coro;
 LLGO2_RT_EXT _Atomic int64_t g_total_coros;
 LLGO2_RT_EXT int64_t llgo2_total_coros(void);

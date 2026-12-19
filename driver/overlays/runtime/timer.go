@@ -358,7 +358,9 @@ func ensureTimerManager() {
 	rtSchedEnsureBG()
 	if rtAtomicCASPtr(&timerState.timerStarted, nil, unsafe.Pointer(&timerOne)) {
 		prev := rtSynctestSetBubble(nil)
+		prevSys := rtCoroSetSpawnSystem(1)
 		go runTimerManager()
+		rtCoroSetSpawnSystem(prevSys)
 		rtSynctestSetBubble(prev)
 	}
 }

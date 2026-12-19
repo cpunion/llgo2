@@ -115,6 +115,7 @@ LLGO2_RT_DEF void             (*g_mprof_record_free_stw_fn)(uint32_t bid) = NULL
 // small single-threaded programs never pull rt_coro_sched.o from rt.a).
 LLGO2_RT_DEF _Atomic int32_t g_synctest_active = 0;
 LLGO2_RT_DEF LLGO2_TLS llgo2_synctest_bubble* tls_cur_bubble = NULL;
+LLGO2_RT_DEF LLGO2_TLS int32_t tls_spawn_system = 0;
 LLGO2_RT_DEF LLGO2_TLS llgo2_coro* tls_cur_coro = NULL;
 LLGO2_RT_DEF _Atomic int64_t g_total_coros = 0;
 LLGO2_RT_DEF _Atomic bool    g_sched_done = false;
@@ -1358,6 +1359,12 @@ void* __llgo2_synctest_set_bubble(void* bp) {
     llgo2_synctest_bubble* prev = tls_cur_bubble;
     tls_cur_bubble = (llgo2_synctest_bubble*)bp;
     return (void*)prev;
+}
+
+int32_t __llgo2_coro_set_spawn_system(int32_t v) {
+    int32_t prev = tls_spawn_system;
+    tls_spawn_system = v;
+    return prev;
 }
 
 void __llgo2_synctest_active_add(int32_t delta) {

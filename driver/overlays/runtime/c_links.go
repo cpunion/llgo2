@@ -508,11 +508,8 @@ func rtDlsym(h unsafe.Pointer, name *byte, nameLen int64, errBuf *byte, errCap i
 //go:linkname rtSetPanicOnFault C.__llgo2_set_panic_on_fault
 func rtSetPanicOnFault(v int32) int32
 
-//go:linkname rtCleanupDequeue C.__llgo2_cleanup_dequeue
-func rtCleanupDequeue() unsafe.Pointer
-
-//go:linkname rtCleanupDone C.__llgo2_cleanup_done
-func rtCleanupDone()
+//go:linkname rtCleanupRunNext C.__llgo2_cleanup_run_next
+func rtCleanupRunNext()
 
 //go:linkname rtCleanupWaitEmpty C.__llgo2_cleanup_wait_empty
 func rtCleanupWaitEmpty()
@@ -570,6 +567,10 @@ func rtSynctestCurBubble() unsafe.Pointer
 //llgo:nonblocking
 //go:linkname rtSynctestSetBubble C.__llgo2_synctest_set_bubble
 func rtSynctestSetBubble(b unsafe.Pointer) unsafe.Pointer
+
+//llgo:nonblocking
+//go:linkname rtCoroSetSpawnSystem C.__llgo2_coro_set_spawn_system
+func rtCoroSetSpawnSystem(v int32) int32
 
 //llgo:nonblocking
 //go:linkname rtSynctestActiveAdd C.__llgo2_synctest_active_add

@@ -156,8 +156,16 @@ static LLGO2_COLD_SIZE void fin_ht_remove_locked(void* obj) {
     }
 }
 
+static _Atomic int32_t g_cleanup_worker_active = 0;
+void __llgo2_call_finalizer(void* fv, uintptr_t arg0, uintptr_t arg1, int64_t ret_size);
+
 LLGO2_COLD_SIZE void __llgo2_set_finalizer_ex(void* obj, void* fv, void* iface_tab, int64_t ret_size) {
     if (!obj) return;
+#if LLGO2_HAS_OS
+    if (fv) {
+        atomic_store_explicit(&g_cleanup_worker_active, 1, memory_order_release);
+    }
+#endif
     gc_hard_lock();
     int64_t existing = fin_ht_find_locked(obj);
     if (existing >= 0) {
@@ -190,8 +198,6 @@ LLGO2_COLD_SIZE void __llgo2_set_finalizer_ex(void* obj, void* fv, void* iface_t
 void __llgo2_set_finalizer(void* obj, void* fv) {
     __llgo2_set_finalizer_ex(obj, fv, NULL, 0);
 }
-
-static _Atomic int32_t g_cleanup_worker_active = 0;
 
 LLGO2_COLD_SIZE uint64_t __llgo2_add_cleanup(void* obj, void* fv) {
     if (!obj || !fv) return 0;
@@ -229,20 +235,21 @@ static llgo2_os_mutex_t g_cleanup_mu = LLGO2_OS_MUTEX_INIT;
 static llgo2_os_cond_t  g_cleanup_cv = LLGO2_OS_COND_INIT;
 static llgo2_os_cond_t  g_cleanup_empty_cv = LLGO2_OS_COND_INIT;
 #endif
-static void**  g_cleanup_q = NULL;
-static int64_t g_cleanup_q_head = 0;
-static int64_t g_cleanup_q_tail = 0;
-static int64_t g_cleanup_q_cap = 0;
-static int32_t g_cleanup_in_flight = 0;
+static llgo2_finalizer* g_cleanup_q = NULL;
+static int64_t          g_cleanup_q_head = 0;
+static int64_t          g_cleanup_q_tail = 0;
+static int64_t          g_cleanup_q_cap = 0;
+static llgo2_finalizer  g_cleanup_cur = {0};
+static int32_t          g_cleanup_in_flight = 0;
 
-static bool llgo2_cleanup_enqueue(void* fv) {
-    if (!fv || !atomic_load_explicit(&g_cleanup_worker_active, memory_order_acquire)) return false;
+static bool llgo2_cleanup_enqueue(const llgo2_finalizer* fin) {
+    if (!fin || !fin->fv || !atomic_load_explicit(&g_cleanup_worker_active, memory_order_acquire)) return false;
 #if LLGO2_HAS_OS
     llgo2_os_mutex_lock(&g_cleanup_mu);
     int64_t count = g_cleanup_q_tail - g_cleanup_q_head;
     if (count >= g_cleanup_q_cap) {
         int64_t ncap = g_cleanup_q_cap == 0 ? 32 : g_cleanup_q_cap * 2;
-        void** nq = (void**)malloc((size_t)ncap * sizeof(void*));
+        llgo2_finalizer* nq = (llgo2_finalizer*)malloc((size_t)ncap * sizeof(llgo2_finalizer));
         if (nq) {
             for (int64_t i = 0; i < count; i++) {
                 nq[i] = g_cleanup_q[(g_cleanup_q_head + i) % g_cleanup_q_cap];
@@ -255,7 +262,7 @@ static bool llgo2_cleanup_enqueue(void* fv) {
         }
     }
     if (g_cleanup_q && (g_cleanup_q_tail - g_cleanup_q_head) < g_cleanup_q_cap) {
-        g_cleanup_q[g_cleanup_q_tail % g_cleanup_q_cap] = fv;
+        g_cleanup_q[g_cleanup_q_tail % g_cleanup_q_cap] = *fin;
         g_cleanup_q_tail++;
         llgo2_os_cond_signal(&g_cleanup_cv);
         llgo2_os_mutex_unlock(&g_cleanup_mu);
@@ -266,7 +273,7 @@ static bool llgo2_cleanup_enqueue(void* fv) {
     return false;
 }
 
-void* __llgo2_cleanup_dequeue(void) {
+void __llgo2_cleanup_run_next(void) {
 #if LLGO2_HAS_OS
     atomic_store_explicit(&g_cleanup_worker_active, 1, memory_order_release);
     __llgo2_entersyscall();
@@ -274,25 +281,32 @@ void* __llgo2_cleanup_dequeue(void) {
     while (g_cleanup_q_head == g_cleanup_q_tail) {
         llgo2_os_cond_wait(&g_cleanup_cv, &g_cleanup_mu);
     }
-    void* fv = g_cleanup_q[g_cleanup_q_head % g_cleanup_q_cap];
+    llgo2_finalizer item = g_cleanup_q[g_cleanup_q_head % g_cleanup_q_cap];
     g_cleanup_q_head++;
+    g_cleanup_cur = item;
     g_cleanup_in_flight++;
     llgo2_os_mutex_unlock(&g_cleanup_mu);
     __llgo2_exitsyscall();
-    return fv;
-#else
-    return NULL;
-#endif
-}
 
-void __llgo2_cleanup_done(void) {
-#if LLGO2_HAS_OS
+    if (item.is_zero_arg) {
+        llgo2_call_fv0(item.fv);
+    } else if (item.iface_tab != NULL) {
+        __llgo2_call_finalizer(item.fv, (uintptr_t)item.iface_tab, (uintptr_t)item.obj, item.ret_size);
+    } else if (item.ret_size > 0) {
+        __llgo2_call_finalizer(item.fv, (uintptr_t)item.obj, 0, item.ret_size);
+    } else {
+        llgo2_call_fv1(item.fv, item.obj);
+    }
+
+    __llgo2_entersyscall();
     llgo2_os_mutex_lock(&g_cleanup_mu);
+    memset(&g_cleanup_cur, 0, sizeof(g_cleanup_cur));
     if (g_cleanup_in_flight > 0) g_cleanup_in_flight--;
     if (g_cleanup_q_head == g_cleanup_q_tail && g_cleanup_in_flight == 0) {
         llgo2_os_cond_broadcast(&g_cleanup_empty_cv);
     }
     llgo2_os_mutex_unlock(&g_cleanup_mu);
+    __llgo2_exitsyscall();
 #endif
 }
 

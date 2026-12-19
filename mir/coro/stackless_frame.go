@@ -663,7 +663,595 @@ func computeLiveSpillsAtSites(orig *mir.Func, fl *nativeFrameLayout, sites []mir
 	return out, true
 }
 
-// hasSuspendInLoop reports whether any suspend site lies inside a CFG cycle.
+// computeDeadPtrSpillsAtSites computes, for each suspend site in sites, the
+// minimal set of pointer-bearing physical frame spill field indices (fidx) that
+// may hold a non-nil pointer upon reaching the site yet are dead strictly after
+// the site (and never read in defer/unwind blocks). Clearing these slots right
+// before the suspend call (after resolving its arguments) prevents shared
+// coro.save.common from artificially extending the lifetime of dead objects
+// across subsequent GC safepoints (e.g. after runtime.KeepAlive) or retaining
+// them in suspended coroutine frames.
+func computeDeadPtrSpillsAtSites(
+	orig *mir.Func,
+	fl *nativeFrameLayout,
+	sites []mir.ValueID,
+	unwindBlks map[mir.BlockID]bool,
+) map[mir.ValueID][]int32 {
+	nBlks := len(orig.Blocks)
+	nVals := len(orig.Values)
+	if nBlks == 0 || nVals == 0 || len(sites) == 0 || len(fl.SpillField) == 0 {
+		return nil
+	}
+
+	// Collect pointer-bearing physical spill field indices and map them to compact indices.
+	var ptrFields []int32
+	ptrFieldIdx := make(map[int32]int)
+	for _, fidx := range fl.SpillField {
+		if int(fidx) < len(fl.Fields) && fl.Fields[fidx].HasPointers {
+			if _, ok := ptrFieldIdx[fidx]; !ok {
+				ptrFieldIdx[fidx] = -1
+				ptrFields = append(ptrFields, fidx)
+			}
+		}
+	}
+	if len(ptrFields) == 0 {
+		return nil
+	}
+	sort.Slice(ptrFields, func(i, j int) bool { return ptrFields[i] < ptrFields[j] })
+	for i, fidx := range ptrFields {
+		ptrFieldIdx[fidx] = i
+	}
+	nf := len(ptrFields)
+	fWords := (nf + 63) / 64
+
+	// Only track SSA spill candidates that belong to a pointer-bearing field.
+	var cands []mir.ValueID
+	for vid, fidx := range fl.SpillField {
+		if _, ok := ptrFieldIdx[fidx]; ok {
+			cands = append(cands, vid)
+		}
+	}
+	sort.Slice(cands, func(i, j int) bool { return cands[i] < cands[j] })
+	m := len(cands)
+	nWords := (m + 63) / 64
+	candIdx := make(map[mir.ValueID]int, m)
+	for i, vid := range cands {
+		candIdx[vid] = i
+	}
+
+	resolveBase := func(u mir.ValueID) mir.ValueID {
+		cur := u
+		for depth := 0; depth < 16 && isRematConstAddr(orig, cur); depth++ {
+			fargs := orig.ValueArgs(cur)
+			if len(fargs) < 1 {
+				break
+			}
+			cur = fargs[0]
+		}
+		return cur
+	}
+	setBit := func(bs []uint64, off, idx int) { bs[off+(idx>>6)] |= uint64(1) << uint(idx&63) }
+	clrBit := func(bs []uint64, off, idx int) { bs[off+(idx>>6)] &^= uint64(1) << uint(idx&63) }
+	hasBit := func(bs []uint64, off, idx int) bool { return (bs[off+(idx>>6)] & (uint64(1) << uint(idx&63))) != 0 }
+
+	// Any pointer-bearing spill field read inside defer/unwind blocks stays live everywhere.
+	unwindKeep := make([]uint64, fWords)
+	if len(unwindBlks) > 0 {
+		markUnwindUse := func(u mir.ValueID) {
+			if fidx, ok := fl.SpillField[resolveBase(u)]; ok {
+				if fi, ok2 := ptrFieldIdx[fidx]; ok2 {
+					setBit(unwindKeep, 0, fi)
+				}
+			}
+		}
+		for ub := range unwindBlks {
+			bi := int(ub)
+			if bi < 0 || bi >= nBlks {
+				continue
+			}
+			b := &orig.Blocks[bi]
+			for _, vid := range b.Values {
+				for _, u := range orig.ValueArgs(vid) {
+					markUnwindUse(u)
+				}
+			}
+			if b.Cond != mir.NoValue {
+				markUnwindUse(b.Cond)
+			}
+			if b.RetVal != mir.NoValue {
+				markUnwindUse(b.RetVal)
+			}
+		}
+	}
+
+	blkUse := make([]uint64, nBlks*nWords)
+	blkDef := make([]uint64, nBlks*nWords)
+	blkPhiDef := make([]uint64, nBlks*nWords)
+	type phiEdge struct {
+		pred int
+		cidx int
+	}
+	var phiEdges []phiEdge
+	siteSet := make(map[mir.ValueID]bool, len(sites))
+	for _, s := range sites {
+		siteSet[s] = true
+	}
+	siteBlks := make(map[int]bool, len(sites))
+
+	for bi := 0; bi < nBlks; bi++ {
+		b := &orig.Blocks[bi]
+		off := bi * nWords
+		for _, vid := range b.Values {
+			if siteSet[vid] {
+				siteBlks[bi] = true
+			}
+			v := &orig.Values[vid]
+			if v.Op == mir.OpPhi {
+				if (v.Flags & mir.FlagIsMem) != 0 {
+					continue
+				}
+				if ci, ok := candIdx[vid]; ok {
+					setBit(blkPhiDef, off, ci)
+				}
+				args := orig.ValueArgs(vid)
+				for pi, pred := range b.Preds {
+					if pi < len(args) && int(pred) >= 0 && int(pred) < nBlks {
+						if ci, ok := candIdx[resolveBase(args[pi])]; ok {
+							phiEdges = append(phiEdges, phiEdge{pred: int(pred), cidx: ci})
+						}
+					}
+				}
+				continue
+			}
+			for _, u := range orig.ValueArgs(vid) {
+				if ci, ok := candIdx[resolveBase(u)]; ok && !hasBit(blkDef, off, ci) {
+					setBit(blkUse, off, ci)
+				}
+			}
+			if ci, ok := candIdx[vid]; ok {
+				setBit(blkDef, off, ci)
+			}
+		}
+		if b.Cond != mir.NoValue {
+			if ci, ok := candIdx[resolveBase(b.Cond)]; ok && !hasBit(blkDef, off, ci) {
+				setBit(blkUse, off, ci)
+			}
+		}
+		if b.RetVal != mir.NoValue {
+			if ci, ok := candIdx[resolveBase(b.RetVal)]; ok && !hasBit(blkDef, off, ci) {
+				setBit(blkUse, off, ci)
+			}
+		}
+	}
+
+	liveIn := make([]uint64, nBlks*nWords)
+	liveOut := make([]uint64, nBlks*nWords)
+	for _, pe := range phiEdges {
+		setBit(liveOut, pe.pred*nWords, pe.cidx)
+	}
+	for changed := true; changed; {
+		changed = false
+		for bi := nBlks - 1; bi >= 0; bi-- {
+			off := bi * nWords
+			for _, succ := range orig.Blocks[bi].Succs {
+				si := int(succ)
+				if si < 0 || si >= nBlks {
+					continue
+				}
+				soff := si * nWords
+				for w := 0; w < nWords; w++ {
+					nv := liveOut[off+w] | liveIn[soff+w]
+					if nv != liveOut[off+w] {
+						liveOut[off+w] = nv
+						changed = true
+					}
+				}
+			}
+			for w := 0; w < nWords; w++ {
+				inW := (blkUse[off+w] | (liveOut[off+w] &^ blkDef[off+w])) &^ blkPhiDef[off+w]
+				if inW != liveIn[off+w] {
+					liveIn[off+w] = inW
+					changed = true
+				}
+			}
+		}
+	}
+
+	// Capture live pointer-field bitmask strictly after each suspend site.
+	liveFieldsAtSite := make(map[mir.ValueID][]uint64, len(sites))
+	live := make([]uint64, nWords)
+	for bi := range siteBlks {
+		b := &orig.Blocks[bi]
+		copy(live, liveOut[bi*nWords:(bi+1)*nWords])
+		if b.Cond != mir.NoValue {
+			if ci, ok := candIdx[resolveBase(b.Cond)]; ok {
+				setBit(live, 0, ci)
+			}
+		}
+		if b.RetVal != mir.NoValue {
+			if ci, ok := candIdx[resolveBase(b.RetVal)]; ok {
+				setBit(live, 0, ci)
+			}
+		}
+		for pos := len(b.Values) - 1; pos >= 0; pos-- {
+			vid := b.Values[pos]
+			v := &orig.Values[vid]
+			if v.Op == mir.OpPhi {
+				continue
+			}
+			if ci, ok := candIdx[vid]; ok {
+				clrBit(live, 0, ci)
+			}
+			if siteSet[vid] {
+				fm := make([]uint64, fWords)
+				copy(fm, unwindKeep)
+				for w := 0; w < nWords; w++ {
+					word := live[w]
+					for word != 0 {
+						ci := w*64 + bits.TrailingZeros64(word)
+						word &= word - 1
+						if ci >= m {
+							continue
+						}
+						fi := ptrFieldIdx[fl.SpillField[cands[ci]]]
+						setBit(fm, 0, fi)
+					}
+				}
+				liveFieldsAtSite[vid] = fm
+			}
+			for _, u := range orig.ValueArgs(vid) {
+				if ci, ok := candIdx[resolveBase(u)]; ok {
+					setBit(live, 0, ci)
+				}
+			}
+		}
+	}
+
+	// Forward dirty-field dataflow so each pointer-bearing spill slot is cleared
+	// only at the first suspend site after its value dies (zero repeated clears).
+	dirtyIn := make([]uint64, nBlks*fWords)
+	dirtyOut := make([]uint64, nBlks*fWords)
+	cur := make([]uint64, fWords)
+	for changed := true; changed; {
+		changed = false
+		for bi := 0; bi < nBlks; bi++ {
+			b := &orig.Blocks[bi]
+			for w := 0; w < fWords; w++ {
+				inW := uint64(0)
+				if bi != 0 {
+					for _, pred := range b.Preds {
+						if int(pred) >= 0 && int(pred) < nBlks {
+							inW |= dirtyOut[int(pred)*fWords+w]
+						}
+					}
+				}
+				dirtyIn[bi*fWords+w] = inW
+				cur[w] = inW
+			}
+			for _, vid := range b.Values {
+				if siteSet[vid] {
+					if fm, ok := liveFieldsAtSite[vid]; ok {
+						for w := 0; w < fWords; w++ {
+							cur[w] &= fm[w]
+						}
+					}
+				}
+				if ci, ok := candIdx[vid]; ok {
+					fi := ptrFieldIdx[fl.SpillField[cands[ci]]]
+					setBit(cur, 0, fi)
+				}
+			}
+			for w := 0; w < fWords; w++ {
+				if cur[w] != dirtyOut[bi*fWords+w] {
+					dirtyOut[bi*fWords+w] = cur[w]
+					changed = true
+				}
+			}
+		}
+	}
+
+	out := make(map[mir.ValueID][]int32, len(sites))
+	for bi := range siteBlks {
+		b := &orig.Blocks[bi]
+		copy(cur, dirtyIn[bi*fWords:(bi+1)*fWords])
+		for _, vid := range b.Values {
+			if siteSet[vid] {
+				if fm, ok := liveFieldsAtSite[vid]; ok {
+					var dead []int32
+					for w := 0; w < fWords; w++ {
+						nw := cur[w] &^ fm[w]
+						for nw != 0 {
+							fi := w*64 + bits.TrailingZeros64(nw)
+							nw &= nw - 1
+							if fi < nf {
+								dead = append(dead, ptrFields[fi])
+							}
+						}
+						cur[w] &= fm[w]
+					}
+					if len(dead) > 0 {
+						out[vid] = dead
+					}
+				}
+			}
+			if ci, ok := candIdx[vid]; ok {
+				fi := ptrFieldIdx[fl.SpillField[cands[ci]]]
+				setBit(cur, 0, fi)
+			}
+		}
+	}
+	return out
+}
+
+// computeDeadPtrAllocsAtSites computes, for each suspend site in sites, the
+// minimal set of simple (non-address-taken) pointer-bearing stack OpAllocs in
+// fl.AllocField whose stored value may be non-nil upon reaching the site yet is
+// dead strictly after the site (and never read in defer/unwind blocks).
+// Clearing those allocas before the suspend call prevents shared coro.save.common
+// (and direct site saves) from extending dead object lifetimes across subsequent
+// GC safepoints (e.g. after runtime.KeepAlive).
+func computeDeadPtrAllocsAtSites(
+	orig *mir.Func,
+	fl *nativeFrameLayout,
+	sites []mir.ValueID,
+	unwindBlks map[mir.BlockID]bool,
+) (deadAtSite map[mir.ValueID][]mir.ValueID, liveAtSite map[mir.ValueID]map[mir.ValueID]bool) {
+	nBlks := len(orig.Blocks)
+	nVals := len(orig.Values)
+	if nBlks == 0 || nVals == 0 || len(sites) == 0 || len(fl.AllocField) == 0 {
+		return nil, nil
+	}
+
+	// Collect candidate simple pointer-bearing OpAllocs in fl.AllocField.
+	candSet := make(map[mir.ValueID]bool, len(fl.AllocField))
+	for aid, fidx := range fl.AllocField {
+		if int(aid) < nVals && orig.Values[aid].Op == mir.OpAlloc &&
+			int(fidx) < len(fl.Fields) && fl.Fields[fidx].HasPointers {
+			candSet[aid] = true
+		}
+	}
+	if len(candSet) == 0 {
+		return nil, nil
+	}
+
+	// Reject any alloca whose address is taken (used outside OpLoad/OpStore/OpWriteBarrier addr slot)
+	// or referenced inside defer/unwind blocks.
+	for bi := 0; bi < nBlks; bi++ {
+		b := &orig.Blocks[bi]
+		inUnwind := unwindBlks[b.ID]
+		for _, vid := range b.Values {
+			v := &orig.Values[vid]
+			if v.Op == mir.OpPhi && (v.Flags&mir.FlagIsMem) != 0 {
+				continue
+			}
+			args := orig.ValueArgs(vid)
+			nData := len(args)
+			if v.Op.RequiresMem() && nData > 0 {
+				nData--
+			}
+			for k := 0; k < nData; k++ {
+				a := args[k]
+				if !candSet[a] {
+					continue
+				}
+				if inUnwind {
+					delete(candSet, a)
+					continue
+				}
+				if v.Op == mir.OpLoad && k == 0 {
+					continue
+				}
+				if (v.Op == mir.OpStore || v.Op == mir.OpWriteBarrier) && k == 0 {
+					continue
+				}
+				delete(candSet, a)
+			}
+		}
+		if b.Cond != mir.NoValue {
+			delete(candSet, b.Cond)
+		}
+		if b.RetVal != mir.NoValue {
+			delete(candSet, b.RetVal)
+		}
+	}
+	if len(candSet) == 0 {
+		return nil, nil
+	}
+
+	cands := make([]mir.ValueID, 0, len(candSet))
+	for aid := range candSet {
+		cands = append(cands, aid)
+	}
+	sort.Slice(cands, func(i, j int) bool { return cands[i] < cands[j] })
+	m := len(cands)
+	nWords := (m + 63) / 64
+	candIdx := make(map[mir.ValueID]int, m)
+	for i, aid := range cands {
+		candIdx[aid] = i
+	}
+
+	setBit := func(bs []uint64, off, idx int) { bs[off+(idx>>6)] |= uint64(1) << uint(idx&63) }
+	clrBit := func(bs []uint64, off, idx int) { bs[off+(idx>>6)] &^= uint64(1) << uint(idx&63) }
+	hasBit := func(bs []uint64, off, idx int) bool { return (bs[off+(idx>>6)] & (uint64(1) << uint(idx&63))) != 0 }
+
+	siteSet := make(map[mir.ValueID]bool, len(sites))
+	for _, s := range sites {
+		siteSet[s] = true
+	}
+	siteBlks := make(map[int]bool, len(sites))
+
+	blkUse := make([]uint64, nBlks*nWords)
+	blkDef := make([]uint64, nBlks*nWords)
+	for bi := 0; bi < nBlks; bi++ {
+		b := &orig.Blocks[bi]
+		off := bi * nWords
+		for _, vid := range b.Values {
+			if siteSet[vid] {
+				siteBlks[bi] = true
+			}
+			v := &orig.Values[vid]
+			args := orig.ValueArgs(vid)
+			if v.Op == mir.OpLoad && len(args) >= 1 {
+				if ci, ok := candIdx[args[0]]; ok && !hasBit(blkDef, off, ci) {
+					setBit(blkUse, off, ci)
+				}
+			} else if (v.Op == mir.OpStore || v.Op == mir.OpWriteBarrier) && len(args) >= 2 {
+				if ci, ok := candIdx[args[0]]; ok {
+					setBit(blkDef, off, ci)
+				}
+			}
+		}
+	}
+
+	liveIn := make([]uint64, nBlks*nWords)
+	liveOut := make([]uint64, nBlks*nWords)
+	for changed := true; changed; {
+		changed = false
+		for bi := nBlks - 1; bi >= 0; bi-- {
+			off := bi * nWords
+			for _, succ := range orig.Blocks[bi].Succs {
+				si := int(succ)
+				if si < 0 || si >= nBlks {
+					continue
+				}
+				soff := si * nWords
+				for w := 0; w < nWords; w++ {
+					nv := liveOut[off+w] | liveIn[soff+w]
+					if nv != liveOut[off+w] {
+						liveOut[off+w] = nv
+						changed = true
+					}
+				}
+			}
+			for w := 0; w < nWords; w++ {
+				inW := blkUse[off+w] | (liveOut[off+w] &^ blkDef[off+w])
+				if inW != liveIn[off+w] {
+					liveIn[off+w] = inW
+					changed = true
+				}
+			}
+		}
+	}
+
+	liveMaskAtSite := make(map[mir.ValueID][]uint64, len(sites))
+	liveAtSite = make(map[mir.ValueID]map[mir.ValueID]bool, len(sites))
+	live := make([]uint64, nWords)
+	for bi := range siteBlks {
+		b := &orig.Blocks[bi]
+		copy(live, liveOut[bi*nWords:(bi+1)*nWords])
+		for pos := len(b.Values) - 1; pos >= 0; pos-- {
+			vid := b.Values[pos]
+			v := &orig.Values[vid]
+			args := orig.ValueArgs(vid)
+			if siteSet[vid] {
+				snap := make([]uint64, nWords)
+				copy(snap, live)
+				liveMaskAtSite[vid] = snap
+				lm := make(map[mir.ValueID]bool)
+				for w := 0; w < nWords; w++ {
+					word := snap[w]
+					for word != 0 {
+						ci := w*64 + bits.TrailingZeros64(word)
+						word &= word - 1
+						if ci < m {
+							lm[cands[ci]] = true
+						}
+					}
+				}
+				liveAtSite[vid] = lm
+			}
+			if (v.Op == mir.OpStore || v.Op == mir.OpWriteBarrier) && len(args) >= 2 {
+				if ci, ok := candIdx[args[0]]; ok {
+					clrBit(live, 0, ci)
+				}
+			} else if v.Op == mir.OpLoad && len(args) >= 1 {
+				if ci, ok := candIdx[args[0]]; ok {
+					setBit(live, 0, ci)
+				}
+			}
+		}
+	}
+
+	// Forward dirty-alloca dataflow: only clear an alloca once after its stored value dies.
+	dirtyIn := make([]uint64, nBlks*nWords)
+	dirtyOut := make([]uint64, nBlks*nWords)
+	cur := make([]uint64, nWords)
+	for changed := true; changed; {
+		changed = false
+		for bi := 0; bi < nBlks; bi++ {
+			b := &orig.Blocks[bi]
+			for w := 0; w < nWords; w++ {
+				inW := uint64(0)
+				if bi != 0 {
+					for _, pred := range b.Preds {
+						if int(pred) >= 0 && int(pred) < nBlks {
+							inW |= dirtyOut[int(pred)*nWords+w]
+						}
+					}
+				}
+				dirtyIn[bi*nWords+w] = inW
+				cur[w] = inW
+			}
+			for _, vid := range b.Values {
+				if siteSet[vid] {
+					if lm, ok := liveMaskAtSite[vid]; ok {
+						for w := 0; w < nWords; w++ {
+							cur[w] &= lm[w]
+						}
+					}
+				}
+				v := &orig.Values[vid]
+				args := orig.ValueArgs(vid)
+				if (v.Op == mir.OpStore || v.Op == mir.OpWriteBarrier) && len(args) >= 2 {
+					if ci, ok := candIdx[args[0]]; ok {
+						setBit(cur, 0, ci)
+					}
+				}
+			}
+			for w := 0; w < nWords; w++ {
+				if cur[w] != dirtyOut[bi*nWords+w] {
+					dirtyOut[bi*nWords+w] = cur[w]
+					changed = true
+				}
+			}
+		}
+	}
+
+	deadAtSite = make(map[mir.ValueID][]mir.ValueID, len(sites))
+	for bi := range siteBlks {
+		b := &orig.Blocks[bi]
+		copy(cur, dirtyIn[bi*nWords:(bi+1)*nWords])
+		for _, vid := range b.Values {
+			if siteSet[vid] {
+				if lm, ok := liveMaskAtSite[vid]; ok {
+					var dead []mir.ValueID
+					for w := 0; w < nWords; w++ {
+						nw := cur[w] &^ lm[w]
+						for nw != 0 {
+							ci := w*64 + bits.TrailingZeros64(nw)
+							nw &= nw - 1
+							if ci < m {
+								dead = append(dead, cands[ci])
+							}
+						}
+						cur[w] &= lm[w]
+					}
+					if len(dead) > 0 {
+						deadAtSite[vid] = dead
+					}
+				}
+			}
+			v := &orig.Values[vid]
+			args := orig.ValueArgs(vid)
+			if (v.Op == mir.OpStore || v.Op == mir.OpWriteBarrier) && len(args) >= 2 {
+				if ci, ok := candIdx[args[0]]; ok {
+					setBit(cur, 0, ci)
+				}
+			}
+		}
+	}
+	return deadAtSite, liveAtSite
+}
 // When true, injecting resume dispatch edges into the hot loop body would create
 // an irreducible CFG that disables LLVM LICM/LoopRotate and degrades RAGreedy.
 func hasSuspendInLoop(orig *mir.Func, sites []mir.ValueID) bool {

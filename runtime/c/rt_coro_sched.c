@@ -1325,12 +1325,14 @@ static LLGO2_SCHED_TRAMP void llgo2_run_coro_chain(llgo2_m_state* my_m, llgo2_p*
                 g->done = 1;
                 atomic_store_explicit(&g->g_state, LLGO2_G_DEAD, memory_order_release);
                 synctest_coro_finish(g);
-                if (cur_p) {
-                    atomic_store_explicit(&cur_p->coro_delta,
-                        atomic_load_explicit(&cur_p->coro_delta, memory_order_relaxed) - 1,
-                        memory_order_release);
-                } else {
-                    atomic_fetch_sub_explicit(&g_total_coros, 1, memory_order_acq_rel);
+                if (!g->is_system) {
+                    if (cur_p) {
+                        atomic_store_explicit(&cur_p->coro_delta,
+                            atomic_load_explicit(&cur_p->coro_delta, memory_order_relaxed) - 1,
+                            memory_order_release);
+                    } else {
+                        atomic_fetch_sub_explicit(&g_total_coros, 1, memory_order_acq_rel);
+                    }
                 }
                 atomic_store_explicit(&g->g_state, LLGO2_G_IDLE, memory_order_release);
                 coro_recycle_one(g);
@@ -1762,6 +1764,7 @@ void __llgo2_g_spawn(void* entry_fn, void* arg_ptr) {
     c->requeue_tail = 0;
     c->inline_sg.handoff_done = 0;
     c->is_main = is_main ? 1 : 0;
+    c->is_system = (!is_main && tls_spawn_system != 0) ? 1 : 0;
     c->handoff_done = 0;
     if (!is_main) {
         llgo2_coro_chunk* ch = coro_chunk_of(c);
@@ -1818,13 +1821,17 @@ void __llgo2_g_spawn(void* entry_fn, void* arg_ptr) {
     LLGO2_TSAN_RELEASE(c);
     atomic_store_explicit(&c->g_state, LLGO2_G_RUNNABLE, memory_order_release);
     if (cur_p) {
-        atomic_store_explicit(&cur_p->coro_delta,
-            atomic_load_explicit(&cur_p->coro_delta, memory_order_relaxed) + 1,
-            memory_order_release);
+        if (!c->is_system) {
+            atomic_store_explicit(&cur_p->coro_delta,
+                atomic_load_explicit(&cur_p->coro_delta, memory_order_relaxed) + 1,
+                memory_order_release);
+        }
         cur_p->direct_handoffs = 0;
         p_runq_put(cur_p, c, true);
     } else {
-        atomic_fetch_add_explicit(&g_total_coros, 1, memory_order_acq_rel);
+        if (!c->is_system) {
+            atomic_fetch_add_explicit(&g_total_coros, 1, memory_order_acq_rel);
+        }
         gmp_global_push(c);
     }
     if (!is_main) {

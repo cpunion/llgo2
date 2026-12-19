@@ -231,6 +231,7 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
         llgo2_m_state* m = llgo2_m_state_at(i);
         if (!m) continue;
         llgo2_coro* c = (llgo2_coro*)atomic_load_explicit(&m->cur_coro, memory_order_acquire);
+        if (c && c->is_system) continue;
         if (!c && (i > 0 || main_is_coro)) {
             continue; // Idle background worker thread
         }
@@ -284,6 +285,7 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
         if (!m || m == self_m) continue;
         if (atomic_load_explicit(&m->in_use, memory_order_acquire) == 0) continue;
         llgo2_coro* c = (llgo2_coro*)atomic_load_explicit(&m->cur_coro, memory_order_acquire);
+        if (c && c->is_system) continue;
         if (!c && (i > 0 || main_is_coro)) continue;
         uint64_t gid = (c && c->gid != 0) ? c->gid : 1ULL;
         if (stackall_seen_gid(seen_gids, n_seen, gid)) continue;
@@ -354,6 +356,7 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
         llgo2_m_state* m = llgo2_m_state_at(i);
         if (!m) continue;
         llgo2_coro* c = (llgo2_coro*)atomic_load_explicit(&m->cur_coro, memory_order_acquire);
+        if (c && c->is_system) continue;
         if (!c && (i > 0 || main_is_coro)) {
             continue; // Idle background worker thread
         }
@@ -406,6 +409,7 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
         uintptr_t thi = m->gc_stack_hi;
         if (pfp == 0 || thi <= pfp || (thi - pfp) > (16u * 1024u * 1024u)) continue;
         llgo2_coro* c = (llgo2_coro*)atomic_load_explicit(&m->cur_coro, memory_order_acquire);
+        if (c && c->is_system) continue;
         if (!c && (i > 0 || main_is_coro)) continue;
         uint64_t gid = (c && c->gid != 0) ? c->gid : 1ULL;
         if (stackall_seen_gid(seen_gids, n_seen, gid)) continue;
@@ -429,7 +433,7 @@ int64_t __llgo2_stack_all_capture(uintptr_t* out, int64_t cap) {
             if (limit == 0) break;
             for (int i = 0; i < limit; i++) {
                 llgo2_coro* c = (phase == 0) ? main_c : &ch->slots[i];
-                if (c->done) continue;
+                if (c->done || c->is_system) continue;
                 if (!c->entry_fn && !c->frame) continue;
                 uint32_t gst = atomic_load_explicit(&c->g_state, memory_order_acquire);
                 if (gst == LLGO2_G_RUNNING || gst == LLGO2_G_DEAD || gst == LLGO2_G_IDLE) continue;
