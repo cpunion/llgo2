@@ -208,8 +208,7 @@ func (fe *funcEmitter) emitIntrinsic(vid mir.ValueID, v *mir.Value, args []mir.V
 					break
 				}
 				n := fe.evalScalar(args[2], TyI64, true)
-				fp := fe.e.getOrDeclareProto("memcpy")
-				fe.emit(bInst{kind: biCall, op: OpCall, ty: TyPtrAs0, extra: uint16(fp.KirFuncIdx), poolArgs: []int32{d, s, n}})
+				fe.emit(bInst{kind: biIntrin, op: OpIntrin, ty: TyVoid, extra: IntrinMemcpy, poolArgs: []int32{d, s, n}})
 			}
 		case "llgo2.memmove":
 			if nArgs >= 3 {
@@ -226,7 +225,7 @@ func (fe *funcEmitter) emitIntrinsic(vid mir.ValueID, v *mir.Value, args []mir.V
 		case "llgo2.memzero":
 			if nArgs >= 2 {
 				d := fe.evalScalar(args[0], TyPtrAs0, true)
-				if sz, ok := fe.constIntOf(args[1]); ok && sz >= 0 && sz <= 64 {
+				if sz, ok := fe.constIntOf(args[1]); ok && sz >= 0 && sz <= 256 {
 					align := uint16(1)
 					if nArgs >= 3 {
 						if al, okA := fe.constIntOf(args[2]); okA && al >= 1 && al <= 16 {
@@ -237,8 +236,8 @@ func (fe *funcEmitter) emitIntrinsic(vid mir.ValueID, v *mir.Value, args []mir.V
 					break
 				}
 				n := fe.evalScalar(args[1], TyI64, true)
-				fp := fe.e.getOrDeclareProto("__llgo2_memclr")
-				fe.emit(bInst{kind: biCall, op: OpCall, ty: TyVoid, extra: uint16(fp.KirFuncIdx), poolArgs: []int32{d, n}})
+				z := fe.emitConstInt(TyI8, 0)
+				fe.emit(bInst{kind: biIntrin, op: OpIntrin, ty: TyVoid, extra: IntrinMemset, poolArgs: []int32{d, z, n}})
 			}
 		case "llgo2.wb_ptr":
 			if nArgs >= 2 && fe.e.tp.isNativeGoGC && !fe.isLocalAddr(args[0]) {
@@ -282,12 +281,12 @@ func (fe *funcEmitter) emitIntrinsic(vid mir.ValueID, v *mir.Value, args []mir.V
 				if !fe.isLocalAddr(args[0]) {
 					fe.emitWBRange(d, n)
 				}
-				if sz, ok := fe.constIntOf(args[1]); ok && sz >= 0 && sz <= 64 {
+				if sz, ok := fe.constIntOf(args[1]); ok && sz >= 0 && sz <= 256 {
 					fe.emitInlineZeroBytes(d, sz, 1)
 					break
 				}
-				fp := fe.e.getOrDeclareProto("__llgo2_memclr")
-				fe.emit(bInst{kind: biCall, op: OpCall, ty: TyVoid, extra: uint16(fp.KirFuncIdx), poolArgs: []int32{d, n}})
+				z := fe.emitConstInt(TyI8, 0)
+				fe.emit(bInst{kind: biIntrin, op: OpIntrin, ty: TyVoid, extra: IntrinMemset, poolArgs: []int32{d, z, n}})
 			}
 		case "llgo2.assume":
 			if nArgs >= 1 {

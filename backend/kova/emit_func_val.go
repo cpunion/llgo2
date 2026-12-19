@@ -177,7 +177,7 @@ func (fe *funcEmitter) emitZeroMemPrefix(slot int32, size int64) {
 	if size <= 0 {
 		return
 	}
-	if size <= 64 {
+	if size <= 256 {
 		var off int64
 		for off+8 <= size {
 			z := fe.emitConstIntPrefix(TyI64, 0)
@@ -200,14 +200,15 @@ func (fe *funcEmitter) emitZeroMemPrefix(slot int32, size int64) {
 		}
 		return
 	}
-	fp := fe.e.getOrDeclareProto("__llgo2_memclr")
+	// Use Kova native INTRIN_MEMSET in bb0 prefix (NEON vectorized + slot_dse-aware).
+	z := fe.emitConstIntPrefix(TyI8, 0)
 	n := fe.emitConstIntPrefix(TyI64, uint64(size))
 	fe.emitPrefix(bInst{
-		kind:     biCall,
-		op:       OpCall,
+		kind:     biIntrin,
+		op:       OpIntrin,
 		ty:       TyVoid,
-		extra:    uint16(fp.KirFuncIdx),
-		poolArgs: []int32{slot, n},
+		extra:    IntrinMemset,
+		poolArgs: []int32{slot, z, n},
 	})
 }
 

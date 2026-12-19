@@ -68,6 +68,7 @@ const (
 	btJmp
 	btBr
 	btInvoke
+	btInvokeIndirect
 	btSwitch
 	btRet
 	btUnreachable
@@ -81,9 +82,11 @@ type bTerm struct {
 	args0       []int32       // block args for target0 (or ret values for btRet)
 	args1       []int32       // block args for target1
 	calleeIdx   int           // btInvoke
-	callArgs    []int32       // btInvoke
-	retVid      int32         // btInvoke result virtual ID (-1 if void)
-	retTy       uint16        // btInvoke result KIR type
+	fnPtr       int32         // btInvokeIndirect
+	callFlags   uint16        // btInvokeIndirect (FlagNone or FlagCallSwiftSelf)
+	callArgs    []int32       // btInvoke / btInvokeIndirect
+	retVid      int32         // btInvoke / btInvokeIndirect result virtual ID (-1 if void)
+	retTy       uint16        // btInvoke / btInvokeIndirect result KIR type
 	switchVal   int32         // btSwitch scrutinee (TyI64)
 	switchCases []bSwitchCase // btSwitch dense cases
 }
@@ -143,6 +146,7 @@ type funcEmitter struct {
 	inColdSubBlock  bool
 	hoistEntryTls   bool
 	isCoroFunc      bool
+	activeCMState   int32
 	tlabInlineCount int
 
 	// Direct SRet optimization (write return aggregate directly into caller sretPtr).
@@ -185,6 +189,7 @@ func (e *moduleEmitter) emitFunctionBody(fn *mir.Func, decl *backend.FuncDecl) e
 		cachedTlsBB:   -1,
 		cachedTlsVid:  -1,
 		entryTlsVid:   -1,
+		activeCMState: -1,
 		sretPtr:       -1,
 		isCoroFunc:    decl != nil && (decl.IsCoro || decl.IsCoroResume || decl.IsCoroCold),
 	}
@@ -254,7 +259,6 @@ func (e *moduleEmitter) emitFunctionBody(fn *mir.Func, decl *backend.FuncDecl) e
 		fe.coroTlsVid = entryParams[fp.Params[0].KirStart]
 		fe.entryTlsVid = fe.coroTlsVid
 	}
-	fe.hoistEntryTls = fe.shouldHoistEntryTls()
 
 	// Pre-compute OpAlloc sizes and plan L5 loop-safe / GC-safe zero-init placement
 	// before binding entry stack slots (keeping all OP_STACK_SLOT in bb0 prefix).
@@ -364,6 +368,7 @@ func (e *moduleEmitter) emitFunctionBody(fn *mir.Func, decl *backend.FuncDecl) e
 			}
 		}
 	}
+	fe.hoistEntryTls = fe.shouldHoistEntryTls()
 
 	// Pre-allocate KIR block parameters for every non-mem OpPhi in reachable blocks.
 	for _, bi := range fe.rpoOrder {
@@ -530,15 +535,16 @@ func (fe *funcEmitter) computeReachableRPO() {
 	}
 }
 
-// shouldHoistEntryTls reports whether a non-coro, non-EH function should emit
+// shouldHoistEntryTls reports whether a non-coro, non-SJLJ function should emit
 // a single function-level __llgo2_tls_ptr() at the top of bb0 so multiple TLS
-// users (lazy GC shadow-frame pushes, inline TLAB, dstack, and write barriers)
-// share one TLS lookup instead of repeating __llgo2_tls_ptr / __llgo2_gc_wb_ptr.
+// users (lazy GC shadow-frame pushes, inline TLAB, dstack, ADR-09 C calls,
+// nosuspend guards, and write barriers) share one TLS lookup instead of
+// repeating __llgo2_tls_ptr / __llgo2_gc_wb_ptr.
 // Functions with an eager entry __llgo2_gc_push* return TLS directly and do not
 // need a separate pre-call; functions with only a single cold non-loop TLS site
 // (e.g. (*operationContext).Err) keep their hot path TLS-free.
 func (fe *funcEmitter) shouldHoistEntryTls() bool {
-	if fe.isCoroFunc || fe.hasDwarfEH || fe.coroTlsVid >= 0 || fe.e.tp.isWasm || fe.e.tp.isEmbedded {
+	if fe.isCoroFunc || fe.panicFramePtr >= 0 || fe.coroTlsVid >= 0 || fe.e.tp.isWasm || fe.e.tp.isEmbedded {
 		return false
 	}
 	rpoPos := make([]int, len(fe.fn.Blocks))
@@ -592,10 +598,23 @@ func (fe *funcEmitter) shouldHoistEntryTls() bool {
 						wbSites++
 					}
 				}
-			case mir.OpCall:
+			case mir.OpCall, mir.OpForeignCall:
 				if bi == 0 && strings.HasPrefix(v.AuxSym, "__llgo2_gc_push") {
 					hasEntryGCPush = true
-				} else if (v.AuxSym == "__llgo2_alloc_gc" || v.AuxSym == "__llgo2_alloc_gc_ext") && fe.e.optLevel >= backend.OptO2 {
+				} else if v.AuxSym == "__llgo2_dstack_push" || v.AuxSym == "__llgo2_dstack_pop" ||
+					v.AuxSym == "__llgo2_dstack_get_top" || v.AuxSym == "__llgo2_coro_get_susp" ||
+					v.AuxSym == "__llgo2_coro_set_susp" || v.AuxSym == "__llgo2_coro_nosuspend_enter" ||
+					v.AuxSym == "__llgo2_coro_nosuspend_exit" ||
+					(v.Op == mir.OpForeignCall && (v.Flags&mir.FlagCWrapSafe) != 0 && fe.e.tp.ptrSize == 8) {
+					tlsSites++
+					blkHasTls[bi] = true
+					if bi == 0 {
+						tlsInBB0 = true
+					}
+					if inLoop[bi] {
+						tlsInLoop = true
+					}
+				} else if (v.AuxSym == "__llgo2_alloc" || v.AuxSym == "__llgo2_alloc_gc" || v.AuxSym == "__llgo2_alloc_gc_ext") && fe.e.optLevel >= backend.OptO2 {
 					args := fe.fn.ValueArgs(vid)
 					if len(args) >= 1 && fe.fn.Values[args[0]].Op == mir.OpConstInt &&
 						fe.fn.Values[args[0]].AuxInt > 0 && fe.fn.Values[args[0]].AuxInt <= 128 {
@@ -665,8 +684,10 @@ func (fe *funcEmitter) getTlsPtr() int32 {
 	}
 	fp := fe.e.getOrDeclareProto("__llgo2_tls_ptr")
 	// Cache at function level when executing along bb0's straight-line dominator
-	// chain (even after OpNilCheck / WB fallthrough splits in mir block 0).
-	if !fe.isCoroFunc && !fe.hasDwarfEH && fe.curMirBI == 0 && !fe.inColdSubBlock {
+	// chain (even after OpNilCheck / WB fallthrough splits in mir block 0;
+	// for DWARF EH functions, mir block 0 is strictly inside prologueBlocks[0]
+	// with zero OP_INVOKE so bb0 dominates ehLpadBB as well).
+	if !fe.isCoroFunc && fe.panicFramePtr < 0 && fe.curMirBI == 0 && !fe.inColdSubBlock {
 		v := fe.emit(bInst{
 			kind:  biCall,
 			op:    OpCall,
@@ -789,7 +810,7 @@ func (fe *funcEmitter) finalize() {
 		switch t.kind {
 		case btJmp:
 			return []int{t.target0}
-		case btBr, btInvoke:
+		case btBr, btInvoke, btInvokeIndirect:
 			return []int{t.target0, t.target1}
 		case btSwitch:
 			ss := make([]int, 0, 1+len(t.switchCases))
@@ -852,7 +873,7 @@ func (fe *funcEmitter) finalize() {
 			vmap[ins.vid] = curIdx
 			curIdx++
 		}
-		if blk.term.kind == btInvoke && blk.term.retVid >= 0 {
+		if (blk.term.kind == btInvoke || blk.term.kind == btInvokeIndirect) && blk.term.retVid >= 0 {
 			vmap[blk.term.retVid] = curIdx
 		}
 		// Every block has exactly 1 terminator instruction.
@@ -966,6 +987,15 @@ func (fe *funcEmitter) finalize() {
 				int32(bmap[t.target1]), uSt, int32(len(t.args1)),
 			)
 			kf.Insts = append(kf.Insts, makeInst(OpInvoke, FlagNone, t.retTy, uint16(t.calleeIdx), callSt, int32(len(t.callArgs))))
+		case btInvokeIndirect:
+			nSt := pushPool(t.args0)
+			uSt := pushPool(t.args1)
+			callSt := pushPool(t.callArgs)
+			kf.ArgPool = append(kf.ArgPool,
+				int32(bmap[t.target0]), nSt, int32(len(t.args0)),
+				int32(bmap[t.target1]), uSt, int32(len(t.args1)),
+			)
+			kf.Insts = append(kf.Insts, makeInst(OpInvokeIndirect, t.callFlags, t.retTy, uint16(len(t.callArgs)), remap(t.fnPtr), callSt))
 		case btSwitch:
 			poolStart := int32(len(kf.ArgPool))
 			kf.ArgPool = append(kf.ArgPool, int32(bmap[t.target0]))

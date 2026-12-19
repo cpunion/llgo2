@@ -65,7 +65,10 @@ func forEachTermValOperand(t *bTerm, fn func(int32)) {
 				fn(a)
 			}
 		}
-	case btInvoke:
+	case btInvoke, btInvokeIndirect:
+		if t.kind == btInvokeIndirect && t.fnPtr >= 0 {
+			fn(t.fnPtr)
+		}
 		for _, a := range t.callArgs {
 			if a >= 0 {
 				fn(a)
@@ -231,7 +234,7 @@ func (fe *funcEmitter) threadConstBranchJumps() {
 			switch t.kind {
 			case btJmp:
 				addEdge(bb, t.target0)
-			case btBr, btInvoke:
+			case btBr, btInvoke, btInvokeIndirect:
 				addEdge(bb, t.target0)
 				addEdge(bb, t.target1)
 			case btSwitch:
@@ -314,7 +317,7 @@ func (fe *funcEmitter) threadConstBranchJumps() {
 		for _, ins := range blk.insts {
 			scanInst(ins)
 		}
-		if blk.term.kind == btInvoke && blk.term.retVid >= 0 && blk.term.retVid < fe.nextVid {
+		if (blk.term.kind == btInvoke || blk.term.kind == btInvokeIndirect) && blk.term.retVid >= 0 && blk.term.retVid < fe.nextVid {
 			valDefBlk[blk.term.retVid] = bb
 			valTy[blk.term.retVid] = blk.term.retTy
 		}

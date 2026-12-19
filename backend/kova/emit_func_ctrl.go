@@ -15,6 +15,7 @@ func (fe *funcEmitter) emitMIRBlockBody(bi int) {
 	fe.curBB = fe.mirEntryBB[bi]
 	fe.cachedTlsBB = -1
 	fe.cachedTlsVid = -1
+	fe.activeCMState = -1
 
 	// L8: Hoist a single __llgo2_tls_ptr() at the top of bb0's instruction body
 	// (strictly after all OpStackSlot prefixInsts) when pre-scan confirms >=2 TLS

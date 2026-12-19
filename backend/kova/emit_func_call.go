@@ -21,6 +21,41 @@ func (fe *funcEmitter) emitDirectCall(vid mir.ValueID, v *mir.Value, args []mir.
 	if sym == "__llgo2_tsan_acquire" || sym == "__llgo2_tsan_release" {
 		return
 	}
+	if sym == "__llgo2_memclr" && nCallArgs >= 2 {
+		d := fe.evalScalar(args[0], TyPtrAs0, true)
+		if sz, ok := fe.constIntOf(args[1]); ok && sz >= 0 && sz <= 256 {
+			fe.emitInlineZeroBytes(d, sz, 1)
+			return
+		}
+		n := fe.evalScalar(args[1], TyI64, true)
+		z := fe.emitConstInt(TyI8, 0)
+		fe.emit(bInst{kind: biIntrin, op: OpIntrin, ty: TyVoid, extra: IntrinMemset, poolArgs: []int32{d, z, n}})
+		return
+	}
+	if (sym == "__llgo2_coro_nosuspend_enter" || sym == "__llgo2_coro_nosuspend_exit") &&
+		!fe.e.tp.isWasm && !fe.e.tp.isEmbedded && fe.e.tp.ptrSize == 8 {
+		tls := fe.getTlsPtr()
+		dSlot := fe.emitPtrAddConst(tls, 48)
+		eSlot := fe.emitPtrAddConst(tls, 52)
+		one32 := fe.emitConstInt(TyI32, 1)
+		if sym == "__llgo2_coro_nosuspend_enter" {
+			dv := fe.emitLoadScalar(dSlot, TyI32, false)
+			fe.emitStoreScalar(dSlot, fe.emit(bInst{kind: biPlain, op: OpAdd, flags: FlagWrap, ty: TyI32, arg0: dv, arg1: one32}), TyI32, false)
+			ev := fe.emitLoadScalar(eSlot, TyI32, false)
+			fe.emitStoreScalar(eSlot, fe.emit(bInst{kind: biPlain, op: OpAdd, flags: FlagWrap, ty: TyI32, arg0: ev, arg1: one32}), TyI32, false)
+		} else {
+			zero32 := fe.emitConstInt(TyI32, 0)
+			dv := fe.emitLoadScalar(dSlot, TyI32, false)
+			dPos := fe.emit(bInst{kind: biPlain, op: OpICmp, ty: TyI1, extra: ICmpSGt, arg0: dv, arg1: zero32})
+			dDec := fe.emit(bInst{kind: biPlain, op: OpSub, flags: FlagWrap, ty: TyI32, arg0: dv, arg1: one32})
+			fe.emitStoreScalar(dSlot, fe.emit(bInst{kind: biSelect, op: OpSelect, ty: TyI32, poolArgs: []int32{dPos, dDec, dv}}), TyI32, false)
+			ev := fe.emitLoadScalar(eSlot, TyI32, false)
+			ePos := fe.emit(bInst{kind: biPlain, op: OpICmp, ty: TyI1, extra: ICmpSGt, arg0: ev, arg1: zero32})
+			eDec := fe.emit(bInst{kind: biPlain, op: OpSub, flags: FlagWrap, ty: TyI32, arg0: ev, arg1: one32})
+			fe.emitStoreScalar(eSlot, fe.emit(bInst{kind: biSelect, op: OpSelect, ty: TyI32, poolArgs: []int32{ePos, eDec, ev}}), TyI32, false)
+		}
+		return
+	}
 
 	// L6: Direct single-instruction float<->int bitcast for math.Float*bits (even at -O0/-O1).
 	if nCallArgs == 1 {
@@ -325,16 +360,44 @@ func (fe *funcEmitter) emitDirectCall(vid mir.ValueID, v *mir.Value, args []mir.
 	}
 
 	wrapC := v.Op == mir.OpForeignCall && (v.Flags&mir.FlagCWrapSafe) != 0
-	if wrapC {
-		ent := fe.e.getOrDeclareProto("__llgo2_enter_c")
-		fe.emit(bInst{kind: biCall, op: OpCall, ty: TyVoid, extra: uint16(ent.KirFuncIdx)})
+	inlineCWrap := wrapC && !fe.e.tp.isWasm && !fe.e.tp.isEmbedded && fe.e.tp.ptrSize == 8
+	if wrapC && (v.Flags&mir.FlagNoEnterC) == 0 {
+		if inlineCWrap {
+			tls := fe.getTlsPtr()
+			mPtr := fe.emitLoadScalar(fe.emitPtrAddConst(tls, 24), TyPtrAs0, false)
+			fe.emitStoreScalar(mPtr, fe.emitConstInt(TyI64, 1), TyI64, false)
+			fe.activeCMState = mPtr
+		} else {
+			ent := fe.e.getOrDeclareProto("__llgo2_enter_c")
+			fe.emit(bInst{kind: biCall, op: OpCall, ty: TyVoid, extra: uint16(ent.KirFuncIdx)})
+		}
 	}
 
 	retVals := fe.emitCallOrInvoke(fp, callArgs, mirBI, fp.RetLeaves, fp.RetSize, fp.RetAlign)
 
-	if wrapC {
-		ex := fe.e.getOrDeclareProto("__llgo2_exit_c")
-		fe.emit(bInst{kind: biCall, op: OpCall, ty: TyVoid, extra: uint16(ex.KirFuncIdx)})
+	if wrapC && (v.Flags&mir.FlagNoExitC) == 0 {
+		if inlineCWrap {
+			mPtr := fe.activeCMState
+			if mPtr < 0 {
+				tls := fe.getTlsPtr()
+				mPtr = fe.emitLoadScalar(fe.emitPtrAddConst(tls, 24), TyPtrAs0, false)
+			}
+			fe.activeCMState = -1
+			fe.emitStoreScalar(mPtr, fe.emitConstInt(TyI64, 0), TyI64, false)
+			det := fe.emitLoadScalar(fe.emitPtrAddConst(mPtr, 8), TyI32, false)
+			isDet := fe.emit(bInst{kind: biPlain, op: OpICmp, ty: TyI1, extra: ICmpNe, arg0: det, arg1: fe.emitConstInt(TyI32, 0)})
+			slowBB := fe.newBlock()
+			doneBB := fe.newBlock()
+			fe.blocks[fe.curBB].term = bTerm{kind: btBr, cond: isDet, target0: slowBB, target1: doneBB}
+			fe.curBB = slowBB
+			slowFn := fe.e.getOrDeclareProto("__llgo2_exitsyscall_slow")
+			fe.emit(bInst{kind: biCall, op: OpCall, ty: TyVoid, extra: uint16(slowFn.KirFuncIdx), poolArgs: []int32{mPtr}})
+			fe.blocks[slowBB].term = bTerm{kind: btJmp, target0: doneBB}
+			fe.curBB = doneBB
+		} else {
+			ex := fe.e.getOrDeclareProto("__llgo2_exit_c")
+			fe.emit(bInst{kind: biCall, op: OpCall, ty: TyVoid, extra: uint16(ex.KirFuncIdx)})
+		}
 	}
 
 	if fe.isCoroFunc && !fp.NoUnwind && !backend.IsNoThrowRuntimeSym(fp.Sym) {
@@ -352,7 +415,7 @@ func (fe *funcEmitter) emitDirectCall(vid mir.ValueID, v *mir.Value, args []mir.
 			"__llgo2_gc_push_nz", "__llgo2_gc_push_nz_r1":
 			fe.cachedTlsBB = fe.curBB
 			fe.cachedTlsVid = retVals[0]
-			if !fe.isCoroFunc && !fe.hasDwarfEH && fe.curMirBI == 0 && !fe.inColdSubBlock && fe.entryTlsVid < 0 {
+			if !fe.isCoroFunc && fe.panicFramePtr < 0 && fe.curMirBI == 0 && !fe.inColdSubBlock && fe.entryTlsVid < 0 {
 				fe.entryTlsVid = retVals[0]
 			}
 		}
@@ -591,37 +654,87 @@ func (fe *funcEmitter) emitIndirectCall(vid mir.ValueID, v *mir.Value, args []mi
 		}
 	}
 
-	// Single/void-return non-throwing indirect calls without a swiftself
-	// closure context lower directly to native KIR OP_CALL_INDIRECT (`blr xReg`
-	// on AArch64 / `call *%reg` on x86_64) with zero trampoline overhead.
+	// Kova PR #53 native indirect calls (`OP_CALL_INDIRECT` + `FlagCallSwiftSelf`
+	// + multi-return `OP_RET_VAL` + `OP_INVOKE_INDIRECT` = 69): emit direct
+	// `blr`/`call *%reg`/`jalr` with zero `___kova_ind_*` trampoline overhead.
 	canThrow := fe.hasDwarfEH && !fe.prologueBlocks[mirBI]
-	if !useSwiftEnv && len(kirRetTys) <= 1 && !canThrow {
-		rty := TyVoid
-		if len(kirRetTys) == 1 {
-			rty = kirRetTys[0]
+	nRets := len(kirRetTys)
+	if nRets <= 8 && (!useSwiftEnv || fe.e.tp.isAArch64 || fe.e.tp.isX86_64) {
+		var callFlags uint16 = FlagNone
+		callArgs := userArgs
+		if useSwiftEnv {
+			callFlags = FlagCallSwiftSelf
+			callArgs = make([]int32, 0, 1+len(userArgs))
+			callArgs = append(callArgs, leadPtr)
+			callArgs = append(callArgs, userArgs...)
 		}
-		rv := fe.emit(bInst{
-			kind:     biCallInd,
-			op:       OpCallIndirect,
-			ty:       rty,
-			arg0:     fnPtr,
-			poolArgs: userArgs,
-		})
+		r0Ty := TyVoid
+		if nRets > 0 {
+			r0Ty = kirRetTys[0]
+		}
+		var retVals []int32
+		if !canThrow {
+			cVid := fe.emit(bInst{
+				kind:     biCallInd,
+				op:       OpCallIndirect,
+				flags:    callFlags,
+				ty:       r0Ty,
+				arg0:     fnPtr,
+				poolArgs: callArgs,
+			})
+			if nRets > 0 {
+				retVals = make([]int32, nRets)
+				retVals[0] = cVid
+				for j := 1; j < nRets; j++ {
+					retVals[j] = fe.emit(bInst{
+						kind:  biPlain,
+						op:    OpRetVal,
+						ty:    kirRetTys[j],
+						extra: uint16(j),
+						arg0:  cVid,
+					})
+				}
+			}
+		} else {
+			retVid := int32(-1)
+			if nRets > 0 {
+				retVid = fe.allocVid()
+			}
+			contBB := fe.newBlock()
+			fe.blocks[fe.curBB].term = bTerm{
+				kind:      btInvokeIndirect,
+				target0:   contBB,
+				target1:   fe.ehLpadBB,
+				fnPtr:     fnPtr,
+				callFlags: callFlags,
+				callArgs:  callArgs,
+				retVid:    retVid,
+				retTy:     r0Ty,
+			}
+			fe.curBB = contBB
+			if nRets > 0 {
+				retVals = make([]int32, nRets)
+				retVals[0] = retVid
+				for j := 1; j < nRets; j++ {
+					retVals[j] = fe.emit(bInst{
+						kind:  biPlain,
+						op:    OpRetVal,
+						ty:    kirRetTys[j],
+						extra: uint16(j),
+						arg0:  retVid,
+					})
+				}
+			}
+		}
 		if fe.isCoroFunc {
 			fe.cachedTlsBB = -1
 			fe.cachedTlsVid = -1
-		}
-		var retVals []int32
-		if rty != TyVoid {
-			retVals = []int32{rv}
 		}
 		fe.bindCallResult(vid, v.Type, sretSlot, retLeaves, kirRetTys, retVals)
 		return
 	}
 
-	// On AArch64, closure calls carrying ctx(0) swiftself, multi-value returns,
-	// and DWARF EH OP_INVOKE indirect calls route through a 1-instruction local
-	// naked `br x21` trampoline.
+	// Fallback for >8 register returns on AArch64: local naked `br x21` trampoline.
 	if fe.e.tp.isAArch64 {
 		tramp := fe.e.getOrCreateIndirectTrampoline(useSwiftEnv, userParamTys, kirRetTys)
 		var trampArgs []int32

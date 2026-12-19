@@ -99,6 +99,7 @@ type smallInlineCand struct {
 	b0HasPred     bool
 	isTinyLeaf    bool
 	hasRTTIOp     bool
+	retParamIdx   int // >= 0 if any non-panic return returns OpParam(idx) directly; -1 otherwise
 	alwaysPanics  []bool
 }
 
@@ -487,8 +488,18 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 			case mir.OpCallClosure, mir.OpCallIndirect, mir.OpIfaceInvoke:
 				nonLoweredCalls += 2
 				hasNonLoweredCallBlk[bi] = true
-			case mir.OpMakeInterface, mir.OpTypeAssert:
+			case mir.OpMakeInterface, mir.OpTypeAssert,
+				mir.OpMapSet, mir.OpMapGet, mir.OpMapDelete, mir.OpMapIterInit,
+				mir.OpClear, mir.OpSIMD:
 				hasRTTIOp = true
+			case mir.OpCmpEq, mir.OpCmpNeq:
+				cargs := fn.ValueArgs(vid)
+				if len(cargs) >= 1 {
+					if td := l.typeDesc(fn.Values[cargs[0]].Type); td != nil &&
+						(td.Kind == hir.TypeStruct || td.Kind == hir.TypeArray) {
+						hasRTTIOp = true
+					}
+				}
 			case mir.OpAlloc:
 				if isCoro || bi != 0 || b0HasPred {
 					// Keep coro inline candidates alloca-free and only hoist block-0 allocas.
@@ -585,6 +596,7 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 	// to TermUnreachable during inlining, so they must not block inlining.
 	sawValRet := false
 	sawVoidRet := false
+	retParamIdx := -1
 	for _, bi := range rpo {
 		b := &fn.Blocks[bi]
 		if b.Term != mir.TermReturn {
@@ -615,9 +627,13 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 		}
 		if b.RetVal != mir.NoValue {
 			sawValRet = true
-			rt := fn.Values[b.RetVal].Type
+			rv := &fn.Values[b.RetVal]
+			rt := rv.Type
 			if retTid == 0 {
 				retTid = rt
+			}
+			if rv.Op == mir.OpParam {
+				retParamIdx = int(rv.AuxInt)
 			}
 		} else {
 			sawVoidRet = true
@@ -645,6 +661,7 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 		b0HasPred:     b0HasPred,
 		isTinyLeaf:    isTinyLeaf,
 		hasRTTIOp:     hasRTTIOp,
+		retParamIdx:   retParamIdx,
 		alwaysPanics:  alwaysPanics,
 	}
 }
@@ -776,6 +793,108 @@ func typesCompatForInlineSeen(l *opsLowerer, a, b hir.TypeID, requireSameName bo
 	return false
 }
 
+// rttiMetaPreserved reports whether substituting replTid where lowerOpsInPlace
+// expects wantTid preserves every RTTI/GC metadata reference already lowered
+// onto wantTid (unit.RTypeRefs, GCDataRefs, GCElemRefs), recursively across
+// composite fields/elements. This prevents cross-package inlining from turning
+// a populated map/eq/interface TypeID into a structurally-equal TypeID whose
+// unit.RTypeRefs slot was never materialized (which would emit NULL rtype).
+func rttiMetaPreserved(l *opsLowerer, replTid, wantTid hir.TypeID, seen map[[2]hir.TypeID]bool) bool {
+	if replTid == wantTid || wantTid == 0 || !l.unit.RTTILowered {
+		return true
+	}
+	if pRef, ok := l.rtypeRef(wantTid); ok {
+		aRef, aok := l.rtypeRef(replTid)
+		if !aok || aRef != pRef {
+			return false
+		}
+	}
+	if pGC := l.gcDataSym(wantTid); pGC != "" && l.gcDataSym(replTid) != pGC {
+		return false
+	}
+	if pGE := l.gcElemSym(wantTid); pGE != "" && l.gcElemSym(replTid) != pGE {
+		return false
+	}
+	tb := l.typeDesc(wantTid)
+	if tb == nil {
+		return true
+	}
+	pair := [2]hir.TypeID{replTid, wantTid}
+	if seen != nil && seen[pair] {
+		return true
+	}
+	if seen == nil {
+		seen = make(map[[2]hir.TypeID]bool, 4)
+	}
+	seen[pair] = true
+	ta := l.typeDesc(replTid)
+	switch tb.Kind {
+	case hir.TypeStruct, hir.TypeTuple:
+		if ta == nil || ta.Kind != tb.Kind || len(ta.Fields) != len(tb.Fields) {
+			return !typeTreeHasRTTIMeta(l, wantTid, nil)
+		}
+		for i := range tb.Fields {
+			if !rttiMetaPreserved(l, ta.Fields[i].Type, tb.Fields[i].Type, seen) {
+				return false
+			}
+		}
+	case hir.TypeArray, hir.TypeSlice, hir.TypePointer:
+		if tb.Elem != 0 {
+			if ta == nil || ta.Kind != tb.Kind {
+				return !typeTreeHasRTTIMeta(l, tb.Elem, nil)
+			}
+			if !rttiMetaPreserved(l, ta.Elem, tb.Elem, seen) {
+				return false
+			}
+		}
+	case hir.TypeMap:
+		if ta == nil || ta.Kind != hir.TypeMap {
+			return !typeTreeHasRTTIMeta(l, wantTid, nil)
+		}
+		if (tb.Key != 0 && !rttiMetaPreserved(l, ta.Key, tb.Key, seen)) ||
+			(tb.Elem != 0 && !rttiMetaPreserved(l, ta.Elem, tb.Elem, seen)) {
+			return false
+		}
+	}
+	return true
+}
+
+func typeTreeHasRTTIMeta(l *opsLowerer, tid hir.TypeID, seen map[hir.TypeID]bool) bool {
+	if tid == 0 {
+		return false
+	}
+	if _, ok := l.rtypeRef(tid); ok {
+		return true
+	}
+	if l.gcDataSym(tid) != "" || l.gcElemSym(tid) != "" {
+		return true
+	}
+	if seen != nil && seen[tid] {
+		return false
+	}
+	if seen == nil {
+		seen = make(map[hir.TypeID]bool, 4)
+	}
+	seen[tid] = true
+	td := l.typeDesc(tid)
+	if td == nil {
+		return false
+	}
+	switch td.Kind {
+	case hir.TypeStruct, hir.TypeTuple:
+		for i := range td.Fields {
+			if typeTreeHasRTTIMeta(l, td.Fields[i].Type, seen) {
+				return true
+			}
+		}
+	case hir.TypeArray, hir.TypeSlice, hir.TypePointer:
+		return typeTreeHasRTTIMeta(l, td.Elem, seen)
+	case hir.TypeMap:
+		return typeTreeHasRTTIMeta(l, td.Key, seen) || typeTreeHasRTTIMeta(l, td.Elem, seen)
+	}
+	return false
+}
+
 func canInlineCallSite(l *opsLowerer, caller *mir.Func, cdecl *backend.FuncDecl, bi int, vid mir.ValueID, cands map[string]*smallInlineCand, callerHasDefer bool) *smallInlineCand {
 	// Never inline into block 0 of a defer-bearing function (keeps EH prologue clean).
 	if callerHasDefer && bi == 0 {
@@ -809,8 +928,13 @@ func canInlineCallSite(l *opsLowerer, caller *mir.Func, cdecl *backend.FuncDecl,
 			argTid = l.tidUnsafePtr
 		}
 		pTid := cand.paramTids[k]
-		if pTid != 0 && !typesCompatForInline(l, argTid, pTid, cand.hasRTTIOp) {
-			return nil
+		if pTid != 0 {
+			if !typesCompatForInline(l, argTid, pTid, cand.hasRTTIOp) {
+				return nil
+			}
+			if cand.hasRTTIOp && !rttiMetaPreserved(l, argTid, pTid, nil) {
+				return nil
+			}
 		}
 	}
 	callIsVoid := isVoidTypeForInline(l, v.Type)
@@ -826,6 +950,9 @@ func canInlineCallSite(l *opsLowerer, caller *mir.Func, cdecl *backend.FuncDecl,
 			if !typesCompatForInline(l, ctd.Fields[i].Type, rt, cand.hasRTTIOp) {
 				return nil
 			}
+			if !rttiMetaPreserved(l, rt, ctd.Fields[i].Type, nil) {
+				return nil
+			}
 		}
 		_ = cdecl
 		return cand
@@ -834,8 +961,19 @@ func canInlineCallSite(l *opsLowerer, caller *mir.Func, cdecl *backend.FuncDecl,
 	if callIsVoid != calIsVoid {
 		return nil
 	}
-	if !callIsVoid && !typesCompatForInline(l, v.Type, cand.retTid, cand.hasRTTIOp) {
-		return nil
+	if !callIsVoid {
+		if !typesCompatForInline(l, v.Type, cand.retTid, cand.hasRTTIOp) {
+			return nil
+		}
+		if !rttiMetaPreserved(l, cand.retTid, v.Type, nil) {
+			return nil
+		}
+		if cand.retParamIdx >= 0 && cand.retParamIdx < nData {
+			retArgTid := caller.Values[args[cand.retParamIdx]].Type
+			if !rttiMetaPreserved(l, retArgTid, v.Type, nil) {
+				return nil
+			}
+		}
 	}
 	_ = cdecl
 	return cand

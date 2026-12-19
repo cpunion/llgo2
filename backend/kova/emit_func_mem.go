@@ -196,7 +196,10 @@ func (fe *funcEmitter) emitZeroMem(ptr int32, size int64) {
 	if size <= 0 {
 		return
 	}
-	if size <= 64 {
+	// Up to 256B: inline zero stores (Kova pairs into `stp xzr, xzr`, 16B/insn,
+	// full byte-level slot_dse, and avoids Kova PR #53's live_scratch bug on
+	// const-len <=256 INTRIN_MEMSET). Above 256B: Kova 64B/iter NEON INTRIN_MEMSET.
+	if size <= 256 {
 		var off int64
 		for off+8 <= size {
 			fe.emitStoreScalar(fe.emitPtrAddConst(ptr, off), fe.emitConstInt(TyI64, 0), TyI64, false)
@@ -215,9 +218,10 @@ func (fe *funcEmitter) emitZeroMem(ptr int32, size int64) {
 		}
 		return
 	}
-	fp := fe.e.getOrDeclareProto("__llgo2_memclr")
+	// Use Kova native INTRIN_MEMSET (vectorized NEON stp q16, q17 + slot_dse-aware).
+	z := fe.emitConstInt(TyI8, 0)
 	n := fe.emitConstInt(TyI64, uint64(size))
-	fe.emit(bInst{kind: biCall, op: OpCall, ty: TyVoid, extra: uint16(fp.KirFuncIdx), poolArgs: []int32{ptr, n}})
+	fe.emit(bInst{kind: biIntrin, op: OpIntrin, ty: TyVoid, extra: IntrinMemset, poolArgs: []int32{ptr, z, n}})
 }
 
 // constIntOf extracts a compile-time constant integer from vid (peeling safe

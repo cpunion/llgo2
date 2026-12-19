@@ -78,9 +78,12 @@ const (
 	FlagCold      uint16 = 32
 	FlagNoEscape  uint16 = 64
 	FlagVolatile  uint16 = 128
-	FlagNoAlias   uint16 = 256
-	FlagReadOnly  uint16 = 512
-	FlagInvariant uint16 = 1024
+	FlagNoAlias       uint16 = 256
+	FlagReadOnly      uint16 = 512
+	FlagInvariant     uint16 = 1024
+	FlagFastFP        uint16 = 2048
+	FlagContract      uint16 = 4096
+	FlagCallSwiftSelf uint16 = 4096 // on OpCallIndirect / OpInvokeIndirect: arg 0 passed in ctx(0) (AArch64 x20, x86_64 r13)
 )
 
 // Orthogonal symbol flags (KirFunc.SymFlags and KirDataBlob.SymFlags).
@@ -175,6 +178,7 @@ const (
 	OpUnreachable      uint16 = 66
 	OpInvoke           uint16 = 67
 	OpTailCallIndirect uint16 = 68
+	OpInvokeIndirect   uint16 = 69
 
 	OpFAdd   uint16 = 70
 	OpFSub   uint16 = 71

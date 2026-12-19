@@ -1,6 +1,7 @@
 package lower
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo2/backend"
@@ -1967,6 +1968,116 @@ func TestFPD015_Mem2RegEliminatesDeepTrivialPhiChainOver32(t *testing.T) {
 			for _, a := range lfn.ValueArgs(vid) {
 				if a != mir.NoValue && !alive[a] {
 					t.Fatalf("P1 TRIVIAL-PHI DEPTH BUG: inst v%d arg v%d points to a DELETED phi!", vid, a)
+				}
+			}
+		}
+	}
+}
+
+// TestSmallInlinePreservesMapRTTIMetadata reproduces the wasmvm preview3 P0
+// crash where cross-package small-function inlining of MIMEHeader.Get into a
+// caller passing a structurally identical map TypeID (either a distinct named
+// map like net/http.Header or a duplicate TypeID for net/textproto.MIMEHeader
+// whose unit.RTypeRefs slot was never populated) caused lowerMapGet to emit
+// OpConstNil (NULL) as the *abi.SwissMapType argument to runtime.mapaccess1_faststr.
+func TestSmallInlinePreservesMapRTTIMetadata(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	// Strings table:
+	// 0: "", 1: "net/http.Header", 2: "net/textproto.MIMEHeader"
+	stringsTbl := []string{"", "net/http.Header", "net/textproto.MIMEHeader"}
+	// Types:
+	// 1: void, 2: bool, 3: int64, 4: string, 5: unsafe.Pointer,
+	// 6: net/http.Header (map[string]int64, never directly OpMapGet'd -> empty RTypeRefs),
+	// 7: net/textproto.MIMEHeader copy A (same name as 8, never directly OpMapGet'd -> empty RTypeRefs),
+	// 8: net/textproto.MIMEHeader copy B (used in callee OpMapGet -> populated RTypeRefs).
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},
+		{Kind: hir.TypeVoid},
+		{Kind: hir.TypeBool, Size: 1, Align: 1},
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},
+		{Kind: hir.TypeString, Size: 16, Align: 8, PtrBytes: 8, HasPointers: true},
+		{Kind: hir.TypeUnsafePtr, Size: 8, Align: 8, PtrBytes: 8, HasPointers: true},
+		{Kind: hir.TypeMap, Name: 1, Key: 4, Elem: 3, Size: 8, Align: 8, PtrBytes: 8, HasPointers: true},
+		{Kind: hir.TypeMap, Name: 2, Key: 4, Elem: 3, Size: 8, Align: 8, PtrBytes: 8, HasPointers: true},
+		{Kind: hir.TypeMap, Name: 2, Key: 4, Elem: 3, Size: 8, Align: 8, PtrBytes: 8, HasPointers: true},
+	}
+	typeGC := make([]backend.TypeGCInfo, len(types))
+	typeGC[4] = backend.TypeGCInfo{PtrData: 8, Bitmap: 1}
+	typeGC[5] = backend.TypeGCInfo{PtrData: 8, Bitmap: 1}
+	typeGC[6] = backend.TypeGCInfo{PtrData: 8, Bitmap: 1}
+	typeGC[7] = backend.TypeGCInfo{PtrData: 8, Bitmap: 1}
+	typeGC[8] = backend.TypeGCInfo{PtrData: 8, Bitmap: 1}
+
+	// Callee: MIMEHeader.Get(h tid8, key string) int64 { return h[key] }
+	callee := mir.NewFunc("net/textproto.MIMEHeader.Get", spec)
+	callee.ParamTypes = []hir.TypeID{8, 4}
+	callee.ResultTypes = []hir.TypeID{3}
+	cb0 := mir.BlockID(0)
+	cm := mir.ValueID(0)
+	cpH := callee.Emit(cb0, mir.OpParam, 8, 0, "", 0, 1)
+	cpK := callee.Emit(cb0, mir.OpParam, 4, 1, "", 0, 1)
+	cmg := callee.Emit(cb0, mir.OpMapGet, 3, 0, "", 0, 2, cpH, cpK, cm)
+	callee.SetReturn(cb0, cmg, cmg)
+
+	// Caller 1: passes net/http.Header (tid6) directly into MIMEHeader.Get (tid8).
+	caller1 := mir.NewFunc("pkg.callerNamedMap", spec)
+	caller1.ParamTypes = []hir.TypeID{6, 4}
+	caller1.ResultTypes = []hir.TypeID{3}
+	b0 := mir.BlockID(0)
+	m1 := mir.ValueID(0)
+	p1H := caller1.Emit(b0, mir.OpParam, 6, 0, "", 0, 1)
+	p1K := caller1.Emit(b0, mir.OpParam, 4, 1, "", 0, 1)
+	c1 := caller1.Emit(b0, mir.OpCall, 3, 0, "net/textproto.MIMEHeader.Get", 0, 2, p1H, p1K, m1)
+	caller1.SetReturn(b0, c1, c1)
+
+	// Caller 2: passes duplicate TypeID tid7 (same name as tid8, empty RTypeRefs) into MIMEHeader.Get.
+	caller2 := mir.NewFunc("pkg.callerDupTidMap", spec)
+	caller2.ParamTypes = []hir.TypeID{7, 4}
+	caller2.ResultTypes = []hir.TypeID{3}
+	m2 := mir.ValueID(0)
+	p2H := caller2.Emit(b0, mir.OpParam, 7, 0, "", 0, 1)
+	p2K := caller2.Emit(b0, mir.OpParam, 4, 1, "", 0, 1)
+	c2 := caller2.Emit(b0, mir.OpCall, 3, 0, "net/textproto.MIMEHeader.Get", 0, 2, p2H, p2K, m2)
+	caller2.SetReturn(b0, c2, c2)
+
+	unit := &backend.Unit{
+		PkgPath: "pkg",
+		Target:  spec,
+		Strings: stringsTbl,
+		Types:   types,
+		TypeGC:  typeGC,
+		Decls: []backend.FuncDecl{
+			{Sym: "net/textproto.MIMEHeader.Get", ParamTypes: []hir.TypeID{8, 4}, ResultTypes: []hir.TypeID{3}, AvailableExternally: true},
+			{Sym: "pkg.callerNamedMap", ParamTypes: []hir.TypeID{6, 4}, ResultTypes: []hir.TypeID{3}},
+			{Sym: "pkg.callerDupTidMap", ParamTypes: []hir.TypeID{7, 4}, ResultTypes: []hir.TypeID{3}},
+		},
+		Funcs: []*mir.Func{callee, caller1, caller2},
+	}
+
+	low := LowerUnit(unit, UnitOptions{
+		Ops:               OpsOptions{OptLevel: backend.OptO3},
+		EnableSmallInline: true,
+		EnableGCShadow:    true,
+	})
+	for _, fn := range low.Funcs {
+		if fn == nil {
+			continue
+		}
+		if err := mir.Verify(fn); err != nil {
+			t.Fatalf("mir.Verify(%s) failed: %v\n%s", fn.Name, err, fn.Format())
+		}
+		for i := range fn.Values {
+			v := &fn.Values[i]
+			if v.Op == mir.OpCall && strings.HasPrefix(v.AuxSym, "runtime.mapaccess") {
+				args := fn.ValueArgs(mir.ValueID(i))
+				if len(args) < 1 {
+					t.Fatalf("%s: %s missing map type descriptor arg", fn.Name, v.AuxSym)
+				}
+				if fn.Values[args[0]].Op == mir.OpConstNil {
+					t.Fatalf("SOUNDNESS BUG: %s passes NULL map type descriptor to %s!\n%s", fn.Name, v.AuxSym, fn.Format())
 				}
 			}
 		}
