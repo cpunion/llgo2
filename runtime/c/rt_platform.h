@@ -238,6 +238,11 @@ static inline uintptr_t llgo2_strip_pac(uintptr_t pc) {
 static inline void llgo2_os_yield(void) {
 #if LLGO2_HAS_WINDOWS
     SwitchToThread();
+#elif defined(__APPLE__) && LLGO2_HAS_PTHREAD
+    // On Darwin/XNU, sched_yield() depresses thread priority for a 10ms quantum;
+    // match Go's runtime/os_darwin.go (usleep(1)) to yield cleanly without depression.
+    struct timespec ts = { 0, 1000L };
+    nanosleep(&ts, NULL);
 #elif LLGO2_HAS_PTHREAD
     sched_yield();
 #endif

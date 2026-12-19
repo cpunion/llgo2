@@ -114,7 +114,7 @@ func RunFunc(fn *mir.Func, types []hir.TypeDesc, opts Options, stats *Stats) err
 		}
 	}
 	if opts.EnableStripMin {
-		runStripMining(fn, opts.NoNormalSafepoint, stats)
+		runStripMining(fn, types, opts.NoNormalSafepoint, stats)
 		if opts.VerifyAfter {
 			if err := mir.Verify(fn); err != nil {
 				return err

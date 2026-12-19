@@ -144,7 +144,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_stw_enter(gc_stw_state*
                 gc_hard_unlock();
             }
         }
-        if (attempt < 64 || (any_c_draining && attempt < 128)) {
+        if (attempt < 1024 || (any_c_draining && attempt < 2048)) {
             llgo2_cpu_pause();
         } else {
             llgo2_os_yield();

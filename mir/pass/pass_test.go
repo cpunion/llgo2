@@ -1915,3 +1915,84 @@ func TestEscapeMakeInterfacePtrNoEscapeSoundness(t *testing.T) {
 		t.Fatalf("unsound: make([]byte, 16) boxed into OpMakeInterface passed to PtrNoEscapeMask-only callee MUST NOT get FlagStackSlice")
 	}
 }
+
+func TestStripMiningRetainsSafepointOnHeapPtrStoreAndChase(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},                                         // 1: int64
+		{Kind: hir.TypeBool, Size: 1, Align: 1},                                          // 2: bool
+		{Kind: hir.TypeStruct, Size: 24, Align: 8, PtrBytes: 16, HasPointers: true},      // 3: Node
+		{Kind: hir.TypePointer, Elem: 3, Size: 8, Align: 8, PtrBytes: 8, HasPointers: true}, // 4: *Node
+		{Kind: hir.TypeSlice, Elem: 4, Size: 24, Align: 8, PtrBytes: 8, HasPointers: true},  // 5: []*Node
+		{Kind: hir.TypePointer, Elem: 4, Size: 8, Align: 8, PtrBytes: 8, HasPointers: true}, // 6: **Node
+		{Kind: hir.TypeSlice, Elem: 1, Size: 24, Align: 8, PtrBytes: 8, HasPointers: true},  // 7: []int64
+		{Kind: hir.TypePointer, Elem: 1, Size: 8, Align: 8, PtrBytes: 8, HasPointers: true}, // 8: *int64
+	}
+
+	buildLoop := func(mode string) (*mir.Func, mir.ValueID) {
+		fn := mir.NewFunc("loop_"+mode, spec)
+		m0 := fn.Emit(0, mir.OpInitMem, 0, 0, "mem0", mir.FlagIsMem, 1)
+		pSlice := fn.Emit(0, mir.OpParam, 5, 0, "nodes", 0, 1)
+		pInts := fn.Emit(0, mir.OpParam, 7, 1, "ints", 0, 1)
+		pNode := fn.Emit(0, mir.OpParam, 4, 2, "val", 0, 1)
+		c0 := fn.Emit(0, mir.OpConstInt, 1, 0, "", 0, 1)
+		c1 := fn.Emit(0, mir.OpConstInt, 1, 1, "", 0, 1)
+		cN := fn.Emit(0, mir.OpConstInt, 1, 1000000, "", 0, 1)
+
+		hdr := fn.NewBlock("for.cond")
+		body := fn.NewBlock("for.body")
+		exit := fn.NewBlock("for.exit")
+		fn.SetJump(0, hdr)
+
+		iPhi := fn.Emit(hdr, mir.OpPhi, 1, 0, "i", 0, 2, c0, c0)
+		mPhi := fn.Emit(hdr, mir.OpPhi, 0, 0, "m", mir.FlagIsMem, 2, m0, m0)
+		cmp := fn.Emit(hdr, mir.OpCmpLt, 2, 0, "", 0, 2, iPhi, cN)
+		fn.SetBranch(hdr, cmp, body, exit)
+
+		poll := fn.Emit(body, mir.OpPreemptCheck, 0, 0, "", mir.FlagInLoop, 3, mPhi)
+		curMem := poll
+		switch mode {
+		case "heap_ptr_store":
+			ea := fn.Emit(body, mir.OpSliceElemAddr, 6, 8, "", 0, 4, pSlice, iPhi, curMem)
+			curMem = fn.Emit(body, mir.OpStore, 0, 0, "", 0, 4, ea, pNode, curMem)
+		case "heap_ptr_chase":
+			elem := fn.Emit(body, mir.OpSliceIndex, 4, 8, "", 0, 4, pSlice, iPhi, curMem)
+			fa := fn.Emit(body, mir.OpFieldAddr, 8, 0, "", 0, 4, elem)
+			_ = fn.Emit(body, mir.OpLoad, 1, 0, "", 0, 4, fa, curMem)
+		case "scalar_store":
+			ea := fn.Emit(body, mir.OpSliceElemAddr, 8, 8, "", 0, 4, pInts, iPhi, curMem)
+			curMem = fn.Emit(body, mir.OpStore, 0, 0, "", mir.FlagNoScan, 4, ea, iPhi, curMem)
+		}
+		iNext := fn.Emit(body, mir.OpAdd, 1, 0, "", 0, 5, iPhi, c1)
+		fn.SetJump(body, hdr)
+		fn.Args[fn.Values[iPhi].ArgOff+1] = iNext
+		fn.Args[fn.Values[mPhi].ArgOff+1] = curMem
+		fn.SetReturn(exit, mir.NoValue, mPhi)
+		return fn, poll
+	}
+
+	fnStore, pollStore := buildLoop("heap_ptr_store")
+	if err := RunFunc(fnStore, types, DefaultOptions(2), nil); err != nil {
+		t.Fatalf("heap_ptr_store RunFunc: %v", err)
+	}
+	if fnStore.Values[pollStore].AuxInt > 0 {
+		t.Fatalf("heap pointer OpStore loop must NOT strip-mine to AuxInt > 0, got %d", fnStore.Values[pollStore].AuxInt)
+	}
+
+	fnChase, pollChase := buildLoop("heap_ptr_chase")
+	if err := RunFunc(fnChase, types, DefaultOptions(2), nil); err != nil {
+		t.Fatalf("heap_ptr_chase RunFunc: %v", err)
+	}
+	if fnChase.Values[pollChase].AuxInt > 0 {
+		t.Fatalf("heap pointer-chasing OpSliceIndex loop must NOT strip-mine to AuxInt > 0, got %d", fnChase.Values[pollChase].AuxInt)
+	}
+
+	fnScalar, pollScalar := buildLoop("scalar_store")
+	if err := RunFunc(fnScalar, types, DefaultOptions(2), nil); err != nil {
+		t.Fatalf("scalar_store RunFunc: %v", err)
+	}
+	if fnScalar.Values[pollScalar].AuxInt != DefaultStripMineChunk {
+		t.Fatalf("scalar NoScan OpStore loop should still strip-mine to %d, got %d", DefaultStripMineChunk, fnScalar.Values[pollScalar].AuxInt)
+	}
+}
