@@ -522,6 +522,7 @@ func importCrossPkgInlines(
 		pOpts.EscapeSummary = idx.EscapeSummary
 		pOpts.IfaceEscapeSummary = idx.IfaceEscapeSummary
 		pOpts.UniqueIfaceImpl = idx.UniqueIfaceImpl
+		pOpts.FactoryIfaceMethod = idx.FactoryIfaceMethod
 		if err := pass.RunFunc(mfn, cand.pkg.Types, pOpts, nil); err != nil {
 			continue
 		}

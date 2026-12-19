@@ -126,3 +126,48 @@ TEXT ·vpermTest(SB),$0-0
 		}
 	}
 }
+
+func TestOptimizeP9IRArm64NEON(t *testing.T) {
+	const asmSrc = `
+TEXT ·neonBytealgTest(SB),$0-0
+	VADDP	V4.B16, V3.B16, V6.B16
+	VADDP	V6.D2, V6.D2, V6.D2
+	VUADDLV	V6.B16, V7
+	RET
+`
+	file, err := p9ir.Parse(p9ir.ArchARM64, asmSrc)
+	if err != nil {
+		t.Fatalf("p9ir.Parse: %v", err)
+	}
+	darwinArm64, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	ir, err := p9ir.Translate(file, p9ir.Options{
+		TargetTriple: darwinArm64.Triple,
+		Goarch:       "arm64",
+		ResolveSym:   llgo2ResolveSym("pkg", nil),
+		Sigs: map[string]p9ir.FuncSig{
+			"pkg.neonBytealgTest": {Name: "pkg.neonBytealgTest", Ret: p9ir.Void},
+		},
+	})
+	if err != nil {
+		t.Fatalf("p9ir.Translate: %v", err)
+	}
+	opt := optimizeP9IRArm64NEON(ir)
+	for _, want := range []string{
+		`call <16 x i8> @llvm.aarch64.neon.addp.v16i8(`,
+		`call <2 x i64> @llvm.aarch64.neon.addp.v2i64(`,
+		`call i32 @llvm.aarch64.neon.uaddlv.i32.v16i8(`,
+		`declare <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8>, <16 x i8>)`,
+		`declare <2 x i64> @llvm.aarch64.neon.addp.v2i64(<2 x i64>, <2 x i64>)`,
+		`declare i32 @llvm.aarch64.neon.uaddlv.i32.v16i8(<16 x i8>)`,
+	} {
+		if !strings.Contains(opt, want) {
+			t.Fatalf("optimized IR missing %q:\n%s", want, opt)
+		}
+	}
+	if strings.Contains(opt, "extractelement <16 x i8>") || strings.Contains(opt, "extractelement <16 x i64>") {
+		t.Fatalf("optimized IR still contains scalarized NEON extractelement:\n%s", opt)
+	}
+}

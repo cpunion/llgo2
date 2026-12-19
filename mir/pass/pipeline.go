@@ -38,6 +38,7 @@ type Options struct {
 	EscapeSummary        func(sym string) FuncEscapeSummary                // Optional rich Go/LLGo-style interprocedural summary
 	IfaceEscapeSummary   func(methodName string, numParams int) FuncEscapeSummary // Optional closed-world interface method escape summary
 	UniqueIfaceImpl      func(ifaceSlotKey string) string                  // Optional closed-world RTA unique concrete method symbol for CanonicalIfaceSlotKey
+	FactoryIfaceMethod   func(callSym, ifaceSlotKey string) string         // Optional modular factory-return concrete method symbol (e.g. crypto/sha256.New -> *Digest)
 	NoNormalSafepoint    func(sym string) bool                             // Optional whole-program acyclic pure leaf predicate (no loops, allocs, blocking, or recursion)
 }
 
@@ -89,7 +90,7 @@ func RunFunc(fn *mir.Func, types []hir.TypeDesc, opts Options, stats *Stats) err
 		}
 	}
 	if opts.EnableDevirt {
-		runDevirt(fn, opts.Pkg, opts.UniqueIfaceImpl, stats)
+		runDevirt(fn, opts.Pkg, opts.UniqueIfaceImpl, opts.FactoryIfaceMethod, stats)
 		if opts.VerifyAfter {
 			if err := mir.Verify(fn); err != nil {
 				return err

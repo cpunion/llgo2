@@ -426,6 +426,129 @@ func BuildMaySuspendIndex(
 	var nodes []msNode
 	bySym := make(map[string]int, 4096)
 
+	// Precompute single-concrete-interface factory functions (e.g. crypto/sha256.New
+	// always returning *crypto/internal/fips140/sha256.Digest as hash.Hash) so
+	// callers like crypto/sha256.Sum256 resolve h.Write/h.Sum directly to their
+	// concrete non-suspending methods instead of inheriting MaySuspend from
+	// unrelated hash.Hash implementations (e.g. hash/crc32 sync.Once.Do).
+	type factoryIfaceInfo struct {
+		ifaceKey string
+		mnames   []string
+		msyms    []string
+	}
+	makeFactoryInfo := func(pkg *hir.Package, vtIdx int) (factoryIfaceInfo, bool) {
+		if pkg == nil || vtIdx < 0 || vtIdx >= len(pkg.VTables) {
+			return factoryIfaceInfo{}, false
+		}
+		vt := &pkg.VTables[vtIdx]
+		if vt.IfaceType == 0 || int(vt.IfaceType) >= len(pkg.Types) {
+			return factoryIfaceInfo{}, false
+		}
+		itd := &pkg.Types[vt.IfaceType]
+		if itd.Kind != hir.TypeInterface || len(itd.Fields) == 0 || len(vt.Methods) != len(itd.Fields) {
+			return factoryIfaceInfo{}, false
+		}
+		mnames := make([]string, len(itd.Fields))
+		msyms := make([]string, len(vt.Methods))
+		for k := range itd.Fields {
+			mnames[k] = pkg.Str(itd.Fields[k].Name)
+			msyms[k] = pkg.Str(vt.Methods[k])
+			if mnames[k] == "" || msyms[k] == "" {
+				return factoryIfaceInfo{}, false
+			}
+		}
+		return factoryIfaceInfo{
+			ifaceKey: CanonicalTypeKey(pkg, vt.IfaceType),
+			mnames:   mnames,
+			msyms:    msyms,
+		}, true
+	}
+	sameFactoryInfo := func(a, b factoryIfaceInfo) bool {
+		if a.ifaceKey != b.ifaceKey || len(a.msyms) != len(b.msyms) {
+			return false
+		}
+		for k := range a.msyms {
+			if a.msyms[k] != b.msyms[k] || a.mnames[k] != b.mnames[k] {
+				return false
+			}
+		}
+		return true
+	}
+	factoryIface := make(map[string]factoryIfaceInfo, 128)
+	for _, p := range pkgPaths {
+		r := readers[p]
+		pkg := r.Pkg
+		var keepFuncs map[hir.FuncID]bool
+		if reachRep != nil {
+			keepFuncs = reachRep.ReachableFuncs[p]
+		}
+		for i := range pkg.Funcs {
+			fs := &pkg.Funcs[i]
+			if keepFuncs != nil && !keepFuncs[fs.ID] {
+				continue
+			}
+			if (fs.Flags&hir.FlagHasBody) == 0 || (fs.Flags&(hir.FlagGeneric|hir.FlagVariadicC|hir.FlagIsInit)) != 0 ||
+				fs.LinkNamespace != directive.LinkGo || fs.BuiltinOp != directive.BuiltinNone {
+				continue
+			}
+			if len(fs.ResultTypes) != 1 {
+				continue
+			}
+			rtid := fs.ResultTypes[0]
+			if rtid == 0 || int(rtid) >= len(pkg.Types) ||
+				pkg.Types[rtid].Kind != hir.TypeInterface || len(pkg.Types[rtid].Fields) == 0 {
+				continue
+			}
+			body, err := r.DecodeBody(fs.ID)
+			if err != nil || body == nil || len(body.Stmts) == 0 {
+				continue
+			}
+			vtIdx := -1
+			ok := true
+			var walkRet func(stmts []hir.Stmt)
+			walkRet = func(stmts []hir.Stmt) {
+				for j := range stmts {
+					if !ok {
+						return
+					}
+					st := &stmts[j]
+					switch st.Kind {
+					case hir.StmtReturn:
+						if st.Expr.Kind == hir.ExprConstNil {
+							// Nil interface return cannot dispatch to any concrete method.
+						} else if st.Expr.Kind == hir.ExprMakeIface && st.Expr.IntVal >= 0 && int(st.Expr.IntVal) < len(pkg.VTables) {
+							if vtIdx < 0 {
+								vtIdx = int(st.Expr.IntVal)
+							} else if vtIdx != int(st.Expr.IntVal) {
+								ok = false
+								return
+							}
+						} else {
+							ok = false
+							return
+						}
+					case hir.StmtIf:
+						walkRet(st.Body)
+						walkRet(st.ElseBody)
+					case hir.StmtFor:
+						walkRet(st.Body)
+						walkRet(st.Post)
+					case hir.StmtLabel:
+						walkRet(st.Body)
+					}
+				}
+			}
+			walkRet(body.Stmts)
+			if ok && vtIdx >= 0 {
+				if fi, valid := makeFactoryInfo(pkg, vtIdx); valid {
+					if sym := pkg.Str(fs.Sym); sym != "" {
+						factoryIface[sym] = fi
+					}
+				}
+			}
+		}
+	}
+
 	exprTypes := func(exprs []hir.Expr) []hir.TypeID {
 		if len(exprs) == 0 {
 			return nil
@@ -490,10 +613,37 @@ func BuildMaySuspendIndex(
 			constLocalSym := make(map[int32]string)
 			dirtyLocal := make(map[int32]bool)
 			localValEscapes := make(map[int32]bool)
+			constLocalIface := make(map[int32]factoryIfaceInfo)
+			dirtyIfaceLocal := make(map[int32]bool)
 			for li, lv := range body.Locals {
 				if lv.IsParam {
 					dirtyLocal[int32(li)] = true
+					dirtyIfaceLocal[int32(li)] = true
 				}
+			}
+			exprFactoryInfo := func(e *hir.Expr) (factoryIfaceInfo, bool) {
+				if e == nil {
+					return factoryIfaceInfo{}, false
+				}
+				switch e.Kind {
+				case hir.ExprMakeIface:
+					if e.IntVal >= 0 {
+						return makeFactoryInfo(pkg, int(e.IntVal))
+					}
+				case hir.ExprCall:
+					if int(e.FuncRef) < len(pkg.Funcs) {
+						if fi, ok := factoryIface[pkg.Str(pkg.Funcs[e.FuncRef].Sym)]; ok {
+							return fi, true
+						}
+					}
+				case hir.ExprExtCall:
+					if e.ExtSym != 0 {
+						if fi, ok := factoryIface[pkg.Str(e.ExtSym)]; ok {
+							return fi, true
+						}
+					}
+				}
+				return factoryIfaceInfo{}, false
 			}
 			var prescanExpr func(e *hir.Expr, inCalleePos bool)
 			var prescanStmts func(stmts []hir.Stmt)
@@ -510,6 +660,7 @@ func BuildMaySuspendIndex(
 				case hir.ExprAddr:
 					if len(e.Args) >= 1 && e.Args[0].Kind == hir.ExprLocal {
 						dirtyLocal[e.Args[0].LocalIdx] = true
+						dirtyIfaceLocal[e.Args[0].LocalIdx] = true
 						localValEscapes[e.Args[0].LocalIdx] = true
 					}
 				case hir.ExprCallClosure:
@@ -542,9 +693,19 @@ func BuildMaySuspendIndex(
 						} else {
 							dirtyLocal[st.LocalIdx] = true
 						}
+						if fi, ok := exprFactoryInfo(&st.Expr); ok {
+							if prev, exists := constLocalIface[st.LocalIdx]; exists && !sameFactoryInfo(prev, fi) {
+								dirtyIfaceLocal[st.LocalIdx] = true
+							} else {
+								constLocalIface[st.LocalIdx] = fi
+							}
+						} else if st.Expr.Kind != hir.ExprConstNil {
+							dirtyIfaceLocal[st.LocalIdx] = true
+						}
 						prescanExpr(&st.Expr, false)
 					case hir.StmtReallocLocal:
 						dirtyLocal[st.LocalIdx] = true
+						dirtyIfaceLocal[st.LocalIdx] = true
 						prescanExpr(&st.Expr, false)
 					case hir.StmtDefer:
 						prescanExpr(&st.Cond, false)
@@ -570,6 +731,9 @@ func BuildMaySuspendIndex(
 			prescanStmts(body.Stmts)
 			for li := range dirtyLocal {
 				delete(constLocalSym, li)
+			}
+			for li := range dirtyIfaceLocal {
+				delete(constLocalIface, li)
 			}
 
 			var visitExpr func(e *hir.Expr)
@@ -737,8 +901,33 @@ func BuildMaySuspendIndex(
 				case hir.ExprIfaceCall:
 					mname := pkg.Str(e.StrVal)
 					if mname != "" && len(e.Args) >= 1 {
-						key := CanonicalIfaceMethodKey(pkg, e.Args[0].Type, mname, int(e.FieldIdx), exprTypes(e.Args[1:]), e.Type)
-						nd.ifaceKeys = append(nd.ifaceKeys, key)
+						resolvedDirect := false
+						var fi factoryIfaceInfo
+						var hasFI bool
+						if e.Args[0].Kind == hir.ExprLocal {
+							fi, hasFI = constLocalIface[e.Args[0].LocalIdx]
+						} else {
+							fi, hasFI = exprFactoryInfo(&e.Args[0])
+						}
+						if hasFI {
+							slot := int(e.FieldIdx)
+							if slot >= 0 && slot < len(fi.msyms) && fi.mnames[slot] == mname &&
+								CanonicalTypeKey(pkg, e.Args[0].Type) == fi.ifaceKey {
+								msym := fi.msyms[slot]
+								if msym != "" {
+									resolvedDirect = true
+									if IsLeafSuspendSym(msym) {
+										markReason(nd, "factory-leaf:"+msym)
+									} else if !IsNeverSuspendSym(msym) && !IsNoSuspendLeafWrapper(msym) {
+										nd.directCalls = append(nd.directCalls, msym)
+									}
+								}
+							}
+						}
+						if !resolvedDirect {
+							key := CanonicalIfaceMethodKey(pkg, e.Args[0].Type, mname, int(e.FieldIdx), exprTypes(e.Args[1:]), e.Type)
+							nd.ifaceKeys = append(nd.ifaceKeys, key)
+						}
 						if int(e.Args[0].Type) < len(pkg.Types) {
 							itd := &pkg.Types[e.Args[0].Type]
 							if itd.Kind == hir.TypeInterface && int(e.FieldIdx) >= 0 && int(e.FieldIdx) < len(itd.Fields) {

@@ -344,6 +344,9 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				pOpts.EnvFieldNoEscapeMask = inlineIdx.EnvFieldNoEscapeMask
 				pOpts.EscapeSummary = inlineIdx.EscapeSummary
 				pOpts.NoNormalSafepoint = inlineIdx.IsNoNormalSafepoint
+				if optLevel >= 2 {
+					pOpts.FactoryIfaceMethod = inlineIdx.FactoryIfaceMethod
+				}
 				if extra.disableExportedIfaceEscape {
 					pOpts.IfaceEscapeSummary = inlineIdx.IfaceEscapeSummaryUnexportedOnly
 					if optLevel >= 2 {

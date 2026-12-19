@@ -59,6 +59,7 @@ type crossPkgInlineIndex struct {
 	ifaceSummaries       map[string]pass.FuncEscapeSummary // key: "<MethodName>/<numParams>" (receiver + args)
 	uniqueIfaceImpls     map[string]*uniqueIfaceTarget     // key: pass.CanonicalIfaceSlotKey -> sole reachable concrete method
 	uniqueIfaceDecls     map[string]*uniqueIfaceTarget     // key: concrete method sym -> declaring package/summary
+	factoryIfaceMethods  map[string]map[string]string      // key: factory func sym -> pass.CanonicalIfaceSlotKey -> concrete method sym
 	inlineables          map[string]*inlineCandidate
 	fingerprint          string
 }
@@ -79,6 +80,7 @@ func buildCrossPkgInlineIndex(
 		ifaceSummaries:       make(map[string]pass.FuncEscapeSummary),
 		uniqueIfaceImpls:     make(map[string]*uniqueIfaceTarget),
 		uniqueIfaceDecls:     make(map[string]*uniqueIfaceTarget),
+		factoryIfaceMethods:  make(map[string]map[string]string),
 		inlineables:          make(map[string]*inlineCandidate),
 	}
 	pkgPaths := make([]string, 0, len(readers))
@@ -204,6 +206,7 @@ func buildCrossPkgInlineIndex(
 				fmt.Fprintf(h, "%s,", s)
 			}
 		}
+		buildFactoryIfaceMethods(readers, actionIDs, reachRep, scopePkgs, idx.factoryIfaceMethods, idx.uniqueIfaceDecls)
 		if reachRep != nil && !reachRep.ReachablePkgs["plugin"] {
 			buildClosedWorldIfaceSummaries(readers, reachRep, idx.summaries, idx.ifaceSummaries)
 			buildClosedWorldUniqueIfaceImpls(readers, actionIDs, reachRep, idx.uniqueIfaceImpls, idx.uniqueIfaceDecls)
@@ -935,5 +938,207 @@ func (idx *crossPkgInlineIndex) UniqueIfaceImplSamePkgUnexported(pkgPath string)
 			return ""
 		}
 		return t.sym
+	}
+}
+
+// FactoryIfaceMethod returns the proven concrete method symbol for an interface
+// invocation on a value returned by factory function callSym. Because a factory's
+// return vtable depends solely on the factory function's own body (never on closed-
+// world user types), this is unconditionally safe even for shared stdlib caches.
+func (idx *crossPkgInlineIndex) FactoryIfaceMethod(callSym, slotKey string) string {
+	if idx == nil || len(idx.factoryIfaceMethods) == 0 || callSym == "" || slotKey == "" {
+		return ""
+	}
+	if m := idx.factoryIfaceMethods[callSym]; m != nil {
+		return m[slotKey]
+	}
+	return ""
+}
+
+// buildFactoryIfaceMethods discovers functions whose HIR body returns a single
+// concrete pointer/direct-iface VTable wrapped as an interface (e.g. crypto/sha256.New
+// always returning *crypto/internal/fips140/sha256.Digest as hash.Hash).
+func buildFactoryIfaceMethods(
+	readers map[string]*hir.Reader,
+	actionIDs map[string]string,
+	reachRep *reach.Report,
+	scopePkgs map[string]bool,
+	out map[string]map[string]string,
+	outDecls map[string]*uniqueIfaceTarget,
+) {
+	if len(readers) == 0 {
+		return
+	}
+	type symInfo struct {
+		pkgPath  string
+		actionID string
+		pkg      *hir.Package
+		fs       *hir.FuncSummary
+	}
+	fsBySym := make(map[string]symInfo, 2048)
+	for impPath, r := range readers {
+		if r == nil || r.Pkg == nil {
+			continue
+		}
+		if reachRep != nil && !reachRep.ReachablePkgs[impPath] {
+			continue
+		}
+		if scopePkgs != nil && !scopePkgs[impPath] {
+			continue
+		}
+		aid := actionIDs[impPath]
+		pkg := r.Pkg
+		for i := range pkg.Funcs {
+			fs := &pkg.Funcs[i]
+			if (fs.Flags & hir.FlagHasBody) == 0 {
+				continue
+			}
+			if (fs.Flags&(hir.FlagVariadicC|hir.FlagGeneric|hir.FlagIsInit)) != 0 ||
+				fs.LinkNamespace != directive.LinkGo || fs.BuiltinOp != directive.BuiltinNone {
+				continue
+			}
+			if len(fs.ParamTypes) == 0 {
+				continue
+			}
+			if len(fs.ParamNames) > 0 && pkg.Str(fs.ParamNames[0]) == ".env" {
+				continue
+			}
+			recvTid := fs.ParamTypes[0]
+			if recvTid == 0 || int(recvTid) >= len(pkg.Types) {
+				continue
+			}
+			switch pkg.Types[recvTid].Kind {
+			case hir.TypePointer, hir.TypeUnsafePtr, hir.TypeMap, hir.TypeChan, hir.TypeSignature:
+			default:
+				continue
+			}
+			if sym := pkg.Str(fs.Sym); sym != "" {
+				fsBySym[sym] = symInfo{pkgPath: impPath, actionID: aid, pkg: pkg, fs: fs}
+			}
+		}
+	}
+	for impPath, r := range readers {
+		if r == nil || r.Pkg == nil {
+			continue
+		}
+		if reachRep != nil && !reachRep.ReachablePkgs[impPath] {
+			continue
+		}
+		if scopePkgs != nil && !scopePkgs[impPath] {
+			continue
+		}
+		pkg := r.Pkg
+		var keepFuncs map[hir.FuncID]bool
+		if reachRep != nil {
+			keepFuncs = reachRep.ReachableFuncs[impPath]
+		}
+		for i := range pkg.Funcs {
+			fs := &pkg.Funcs[i]
+			if keepFuncs != nil && !keepFuncs[fs.ID] {
+				continue
+			}
+			if (fs.Flags&hir.FlagHasBody) == 0 || (fs.Flags&(hir.FlagGeneric|hir.FlagVariadicC|hir.FlagIsInit)) != 0 ||
+				fs.LinkNamespace != directive.LinkGo || fs.BuiltinOp != directive.BuiltinNone {
+				continue
+			}
+			if len(fs.ResultTypes) != 1 {
+				continue
+			}
+			rtid := fs.ResultTypes[0]
+			if rtid == 0 || int(rtid) >= len(pkg.Types) ||
+				pkg.Types[rtid].Kind != hir.TypeInterface || len(pkg.Types[rtid].Fields) == 0 {
+				continue
+			}
+			body, err := r.DecodeBody(fs.ID)
+			if err != nil || body == nil || len(body.Stmts) == 0 {
+				continue
+			}
+			vtIdx := -1
+			ok := true
+			var walkRet func(stmts []hir.Stmt)
+			walkRet = func(stmts []hir.Stmt) {
+				for j := range stmts {
+					if !ok {
+						return
+					}
+					st := &stmts[j]
+					switch st.Kind {
+					case hir.StmtReturn:
+						if st.Expr.Kind == hir.ExprConstNil {
+							// Nil return handled safely by OpNilCheck at devirted call site.
+						} else if st.Expr.Kind == hir.ExprMakeIface && st.Expr.IntVal >= 0 && int(st.Expr.IntVal) < len(pkg.VTables) {
+							if vtIdx < 0 {
+								vtIdx = int(st.Expr.IntVal)
+							} else if vtIdx != int(st.Expr.IntVal) {
+								ok = false
+								return
+							}
+						} else {
+							ok = false
+							return
+						}
+					case hir.StmtIf:
+						walkRet(st.Body)
+						walkRet(st.ElseBody)
+					case hir.StmtFor:
+						walkRet(st.Body)
+						walkRet(st.Post)
+					case hir.StmtLabel:
+						walkRet(st.Body)
+					}
+				}
+			}
+			walkRet(body.Stmts)
+			if !ok || vtIdx < 0 {
+				continue
+			}
+			vt := &pkg.VTables[vtIdx]
+			if vt.IfaceType == 0 || int(vt.IfaceType) >= len(pkg.Types) ||
+				vt.ConcreteType == 0 || int(vt.ConcreteType) >= len(pkg.Types) {
+				continue
+			}
+			// Require pointer/direct-iface concrete type so iface.data IS the method receiver.
+			switch pkg.Types[vt.ConcreteType].Kind {
+			case hir.TypePointer, hir.TypeUnsafePtr, hir.TypeMap, hir.TypeChan, hir.TypeSignature:
+			default:
+				continue
+			}
+			itd := &pkg.Types[vt.IfaceType]
+			if itd.Kind != hir.TypeInterface || len(itd.Fields) == 0 || len(vt.Methods) != len(itd.Fields) {
+				continue
+			}
+			var slots map[string]string
+			for si, msymID := range vt.Methods {
+				msym := pkg.Str(msymID)
+				siInfo, known := fsBySym[msym]
+				if !known {
+					continue
+				}
+				sk := pass.CanonicalIfaceSlotKey(pkg, vt.IfaceType, si)
+				if sk == "" {
+					continue
+				}
+				if slots == nil {
+					slots = make(map[string]string, len(vt.Methods))
+				}
+				slots[sk] = msym
+				if outDecls != nil {
+					if _, exists := outDecls[msym]; !exists {
+						outDecls[msym] = &uniqueIfaceTarget{
+							sym:      msym,
+							pkgPath:  siInfo.pkgPath,
+							actionID: siInfo.actionID,
+							pkg:      siInfo.pkg,
+							fs:       siInfo.fs,
+						}
+					}
+				}
+			}
+			if len(slots) > 0 {
+				if sym := pkg.Str(fs.Sym); sym != "" {
+					out[sym] = slots
+				}
+			}
+		}
 	}
 }

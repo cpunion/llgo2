@@ -1805,3 +1805,65 @@ func TestStripMiningNestedLoopWithLowerNumberedPostBlock(t *testing.T) {
 		t.Fatalf("expected outer loop with lower-numbered post block to strip-mine, got AuxInt=%d", fn.Values[outerPoll].AuxInt)
 	}
 }
+
+func TestDevirtFactoryReturn(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	pkg := hir.NewPackage("example.com/fac", "fac", "", "")
+	ptrTid := hir.TypeID(len(pkg.Types))
+	pkg.Types = append(pkg.Types, hir.TypeDesc{Kind: hir.TypeUnsafePtr, Size: 8, Align: 8, HasPointers: true})
+	_ = ptrTid
+	intTid := hir.TypeID(len(pkg.Types))
+	pkg.Types = append(pkg.Types, hir.TypeDesc{Kind: hir.TypeInt64, Size: 8, Align: 8})
+	sigTid := hir.TypeID(len(pkg.Types))
+	pkg.Types = append(pkg.Types, hir.TypeDesc{
+		Kind: hir.TypeSignature,
+		Fields: []hir.FieldDesc{
+			{Name: pkg.Intern("x"), Type: intTid, Offset: 0},
+			{Name: pkg.Intern("r"), Type: intTid, Offset: 1},
+		},
+	})
+	ifaceTid := hir.TypeID(len(pkg.Types))
+	pkg.Types = append(pkg.Types, hir.TypeDesc{
+		Kind: hir.TypeInterface,
+		Size: 16, Align: 8, HasPointers: true,
+		Fields: []hir.FieldDesc{
+			{Name: pkg.Intern("Work"), Type: sigTid, Offset: 0},
+		},
+	})
+	slotKey := CanonicalIfaceSlotKey(pkg, ifaceTid, 0)
+	if slotKey == "" {
+		t.Fatalf("CanonicalIfaceSlotKey returned empty")
+	}
+
+	fn := mir.NewFunc("useFactory", spec)
+	m0 := fn.Emit(0, mir.OpInitMem, 0, 0, "mem0", mir.FlagIsMem, 1)
+	slotH := fn.Emit(0, mir.OpAlloc, ifaceTid, 0, "h", 0, 1, m0)
+	hVal := fn.Emit(0, mir.OpCall, ifaceTid, 0, "example.com/fac.New", 0, 2, slotH)
+	st := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 2, slotH, hVal, hVal)
+	ld := fn.Emit(0, mir.OpLoad, ifaceTid, 0, "", 0, 3, slotH, st)
+	arg := fn.Emit(0, mir.OpConstInt, intTid, 42, "", 0, 3)
+	inv := fn.Emit(0, mir.OpIfaceInvoke, intTid, 0, "Work", 0, 3, ld, arg, st)
+	fn.SetReturn(0, inv, inv)
+
+	opts := DefaultOptions(2)
+	opts.Pkg = pkg
+	opts.FactoryIfaceMethod = func(callSym, key string) string {
+		if callSym == "example.com/fac.New" && key == slotKey {
+			return "example.com/fac.(*impl).Work"
+		}
+		return ""
+	}
+	var stStats Stats
+	if err := RunFunc(fn, pkg.Types, opts, &stStats); err != nil {
+		t.Fatalf("RunFunc failed: %v", err)
+	}
+	if err := mir.Verify(fn); err != nil {
+		t.Fatalf("Verify failed: %v\n%s", err, fn.Format())
+	}
+	if stStats.Devirtualized != 1 {
+		t.Fatalf("Devirtualized = %d, want 1", stStats.Devirtualized)
+	}
+	if fn.Values[inv].Op != mir.OpCall || fn.Values[inv].AuxSym != "example.com/fac.(*impl).Work" {
+		t.Fatalf("expected OpCall example.com/fac.(*impl).Work, got %v %q", fn.Values[inv].Op, fn.Values[inv].AuxSym)
+	}
+}
