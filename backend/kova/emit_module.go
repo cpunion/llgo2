@@ -617,6 +617,21 @@ func (e *moduleEmitter) getOrDeclareProto(sym string) *funcProto {
 	return nil
 }
 
+// getOrDeclareRuntimeProto resolves a C/runtime symbol directly by exact linker
+// symbol name, bypassing Go-name lookup so package-local Go functions like
+// `reflect.memmove` never shadow libc `memmove`.
+func (e *moduleEmitter) getOrDeclareRuntimeProto(sym string) *funcProto {
+	if fp, ok := e.protos[sym]; ok {
+		return fp
+	}
+	if spec, ok := runtimeSigTable[sym]; ok {
+		fp := e.buildRuntimeProto(sym, spec)
+		e.registerExternProto(fp)
+		return fp
+	}
+	return e.getOrDeclareProto(sym)
+}
+
 func (e *moduleEmitter) buildRuntimeProto(sym string, spec runtimeSigSpec) *funcProto {
 	decodeChar := func(ch byte) (uint16, bool) {
 		switch ch {

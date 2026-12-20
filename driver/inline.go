@@ -38,6 +38,7 @@ type inlineCandidate struct {
 	pkg              *hir.Package
 	fs               *hir.FuncSummary
 	body             *hir.FuncBody
+	effectiveCost    uint16
 	hirDirectSuspend bool
 }
 
@@ -163,23 +164,34 @@ func buildCrossPkgInlineIndex(
 			if optLevel < 2 {
 				maxCost = 24
 			}
-			isPlainInline := (fs.Flags&noInlineFlags) == 0 && !hirDirectSuspend && fs.InlineCost <= maxCost
+			// Coarse upper bound allows functions with small hot paths paired with
+			// cold panic blocks (`if bad { panic(&Err{...}) }`) to be evaluated with
+			// discounted cold-panic cost once decoded.
+			coarseMax := maxCost + 120
+			if optLevel < 2 {
+				coarseMax = maxCost
+			}
+			isPlainInline := (fs.Flags&noInlineFlags) == 0 && !hirDirectSuspend && fs.InlineCost <= coarseMax
 			isCoroBridgeCand := optLevel >= 2 && (fs.Flags&noInlineFlags) == 0 && hirDirectSuspend &&
 				fs.InlineCost <= 48 && !strings.Contains(sym, "[")
 			if !isEnvClosure && fs.InlineCost > 0 &&
 				(isPlainInline || isCoroBridgeCand) &&
 				!strings.Contains(sym, "$") {
-				if body, err := r.DecodeBodyTransient(fs.ID); err == nil && body != nil &&
-					isSafeCrossPkgInlineBody(r.Pkg, body, fs.InlineCost <= 80) {
-					if _, exists := idx.inlineables[sym]; !exists {
-						idx.inlineables[sym] = &inlineCandidate{
-							pkgPath:          pkgPath,
-							actionID:         actionIDs[pkgPath],
-							sym:              sym,
-							pkg:              r.Pkg,
-							fs:               fs,
-							body:             body,
-							hirDirectSuspend: hirDirectSuspend,
+				if body, err := r.DecodeBodyTransient(fs.ID); err == nil && body != nil {
+					effCost := effectiveCrossPkgInlineCost(fs, body)
+					if (isCoroBridgeCand || effCost <= maxCost) &&
+						isSafeCrossPkgInlineBody(r.Pkg, body, effCost <= 80) {
+						if _, exists := idx.inlineables[sym]; !exists {
+							idx.inlineables[sym] = &inlineCandidate{
+								pkgPath:          pkgPath,
+								actionID:         actionIDs[pkgPath],
+								sym:              sym,
+								pkg:              r.Pkg,
+								fs:               fs,
+								body:             body,
+								effectiveCost:    effCost,
+								hirDirectSuspend: hirDirectSuspend,
+							}
 						}
 					}
 				}

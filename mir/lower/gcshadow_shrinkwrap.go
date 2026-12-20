@@ -129,15 +129,85 @@ func (p *gcShadowPlan) analyzeLazyShrinkWrap() {
 		}
 	}
 
-	// Cold preemption slow-path calls (__llgo2_gc_safepoint / __llgo2_yield) in
-	// non-latch-dominating side blocks inside a loop stay lazy so STW-free short
-	// loops pay zero GC shadow-frame push/pop overhead.
-	isColdLoopPreemptSP := func(sp mir.ValueID, sb int) bool {
-		v := &p.orig.Values[sp]
-		if (v.Op != mir.OpCall && v.Op != mir.OpForeignCall) ||
-			(v.AuxSym != "__llgo2_gc_safepoint" && v.AuxSym != "__llgo2_yield") {
+	// Precompute which natural loops have an active-safepoint-free hot path
+	// (either a safepoint-free backedge to a latch, or a safepoint-free exit
+	// reaching a fast-path return). Inside such loops, any safepoint in a
+	// non-latch-dominating side block (e.g. cold preemption slow path, `if grown`
+	// in maps.(*Iter).Next, or cold slice-grow fallback) stays lazy inside the
+	// cold side block so the hot loop pays ZERO TLS / GC shadow-frame overhead
+	// (exact parity with backend/llvm/cshim_gc_precise.cpp:1689).
+	bbHasAnyActiveSP := make([]bool, p.nBlks)
+	for _, bi := range reachRPO {
+		for _, vid := range p.orig.Blocks[bi].Values {
+			if p.activeSPSet[vid] {
+				bbHasAnyActiveSP[bi] = true
+				break
+			}
+		}
+	}
+	// Blocks from which a TermReturn is reachable without crossing any active SP.
+	canReachFastRet := make([]bool, p.nBlks)
+	for changed := true; changed; {
+		changed = false
+		for idx := len(reachRPO) - 1; idx >= 0; idx-- {
+			bi := reachRPO[idx]
+			if canReachFastRet[bi] || bbHasAnyActiveSP[bi] {
+				continue
+			}
+			if p.orig.Blocks[bi].Term == mir.TermReturn {
+				canReachFastRet[bi] = true
+				changed = true
+				continue
+			}
+			for _, s := range p.orig.Blocks[bi].Succs {
+				si := int(s)
+				if si >= 0 && si < p.nBlks && inReach[si] && canReachFastRet[si] {
+					canReachFastRet[bi] = true
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	loopHasSPFreePath := make(map[int]bool, len(loopBodies))
+	for _, hdr := range reachRPO {
+		body := loopBodies[hdr]
+		if body == nil || bbHasAnyActiveSP[hdr] {
+			continue
+		}
+		latchSet := make(map[int]bool, len(loopLatches[hdr]))
+		for _, lt := range loopLatches[hdr] {
+			latchSet[lt] = true
+		}
+		vis := make([]bool, p.nBlks)
+		vis[hdr] = true
+		wl := []int{hdr}
+		found := false
+		for len(wl) > 0 && !found {
+			cur := wl[len(wl)-1]
+			wl = wl[:len(wl)-1]
+			if latchSet[cur] || (cur != hdr && canReachFastRet[cur]) {
+				found = true
+				break
+			}
+			for _, s := range p.orig.Blocks[cur].Succs {
+				si := int(s)
+				if si >= 0 && si < p.nBlks && body[si] && inReach[si] && !bbHasAnyActiveSP[si] && !vis[si] {
+					vis[si] = true
+					wl = append(wl, si)
+				}
+			}
+		}
+		loopHasSPFreePath[hdr] = found
+	}
+
+	isColdLoopSideSP := func(sp mir.ValueID, sb int) bool {
+		if sb < 0 || sb >= p.nBlks || !inNatLoop[sb] {
 			return false
 		}
+		v := &p.orig.Values[sp]
+		isPreemptSym := (v.Op == mir.OpCall || v.Op == mir.OpForeignCall) &&
+			(v.AuxSym == "__llgo2_gc_safepoint" || v.AuxSym == "__llgo2_yield")
 		for _, hdr := range reachRPO {
 			body := loopBodies[hdr]
 			if body == nil || !body[sb] {
@@ -147,6 +217,9 @@ func (p *gcShadowPlan) analyzeLazyShrinkWrap() {
 				if blockDominates(idom, sb, latch) {
 					return false
 				}
+			}
+			if !isPreemptSym && !loopHasSPFreePath[hdr] {
+				return false
 			}
 		}
 		return true
@@ -233,7 +306,7 @@ func (p *gcShadowPlan) analyzeLazyShrinkWrap() {
 			if !p.activeSPSet[vid] {
 				continue
 			}
-			if !curMust && !isColdLoopPreemptSP(vid, sb) {
+			if !curMust && !isColdLoopSideSP(vid, sb) {
 				if hdr := outermostHdr[sb]; hdr >= 0 {
 					if hdr == 0 {
 						// Block 0 itself is a loop header: never emit eager entry push inside it.
@@ -450,7 +523,7 @@ func (p *gcShadowPlan) analyzeLazyShrinkWrap() {
 					continue
 				}
 				sb := p.blkOf[sp]
-				if sb >= 0 && sb < p.nBlks && (inCycle[sb] || inNatLoop[sb]) && !isColdLoopPreemptSP(sp, sb) {
+				if sb >= 0 && sb < p.nBlks && (inCycle[sb] || inNatLoop[sb]) && !isColdLoopSideSP(sp, sb) {
 					anyHotLoopCheck = true
 					break
 				}
@@ -464,7 +537,7 @@ func (p *gcShadowPlan) analyzeLazyShrinkWrap() {
 					continue
 				}
 				startBB := p.blkOf[sp]
-				if startBB >= 0 && startBB < p.nBlks && inCycle[startBB] {
+				if startBB >= 0 && startBB < p.nBlks && inCycle[startBB] && !isColdLoopSideSP(sp, startBB) {
 					anyMayPInCycle = true
 					break
 				}

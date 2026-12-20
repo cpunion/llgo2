@@ -539,7 +539,10 @@ func (fe *funcEmitter) tryEmitInlineTLAB(vid mir.ValueID, v *mir.Value, sym stri
 		}
 	}
 	zero32 := fe.emitConstInt(TyI32, 0)
-	fe.emit(bInst{kind: biPlain, op: OpAtomicStore, ty: TyVoid, extra: OrdRelease, arg0: inAllocP, arg1: zero32})
+	// Thread-local mcache.in_alloc only guards same-thread async signal/STW
+	// (matching runtime/c/gc_alloc.c:1719-1720 & backend/llvm): relaxed store
+	// avoids a hardware ARM64 `stlr` release barrier on every small TLAB alloc.
+	fe.emit(bInst{kind: biPlain, op: OpAtomicStore, ty: TyVoid, extra: OrdRelaxed, arg0: inAllocP, arg1: zero32})
 	fe.blocks[hitBB].term = bTerm{kind: btJmp, target0: doneBB, args0: []int32{curP}}
 
 	fe.curBB = missBB

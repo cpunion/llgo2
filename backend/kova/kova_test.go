@@ -880,3 +880,96 @@ func main() {
 		}
 	}
 }
+
+func TestKovaTLABRelaxedUnlockAndDirectMemmove(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},                      // 0
+		{Kind: hir.TypeVoid},                         // 1
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},     // 2
+		{Kind: hir.TypeUnsafePtr, Size: 8, Align: 8}, // 3
+	}
+	typeGC := []backend.TypeGCInfo{
+		{},
+		{},
+		{},
+		{PtrData: 8, Bitmap: 1},
+	}
+
+	fn := mir.NewFunc("pkg.allocAndMove", spec)
+	dst := fn.Emit(0, mir.OpParam, 3, 0, "dst", 0, 1)
+	src := fn.Emit(0, mir.OpParam, 3, 1, "src", 0, 1)
+	n := fn.Emit(0, mir.OpParam, 2, 2, "n", 0, 1)
+	sz := fn.Emit(0, mir.OpConstInt, 2, 32, "", 0, 2)
+	pd := fn.Emit(0, mir.OpConstInt, 2, 0, "", 0, 2)
+	bm := fn.Emit(0, mir.OpConstInt, 2, 0, "", 0, 2)
+	p := fn.Emit(0, mir.OpCall, 3, 0, "__llgo2_alloc_gc", mir.FlagIsMem, 2, sz, pd, bm, 0)
+	m := fn.Emit(0, mir.OpIntrinsic, 1, -1, "llgo2.memmove", mir.FlagIsMem, 3, dst, src, n, p)
+	fn.SetReturn(0, p, m)
+
+	unit := &backend.Unit{
+		PkgPath: "pkg",
+		Target:  spec,
+		Types:   types,
+		TypeGC:  typeGC,
+		Decls: []backend.FuncDecl{
+			{Sym: "pkg.allocAndMove", ParamTypes: []hir.TypeID{3, 3, 2}, ResultTypes: []hir.TypeID{3}},
+			{Sym: "__llgo2_alloc_gc", IsExternal: true, ParamTypes: []hir.TypeID{2, 2, 2}, ResultTypes: []hir.TypeID{3}},
+		},
+		Funcs: []*mir.Func{fn},
+	}
+	low := lower.LowerUnit(unit, lower.UnitOptions{
+		Ops:            lower.OpsOptions{OptLevel: backend.OptO3},
+		EnableGCShadow: false,
+	})
+	mod, _, err := kova.EmitKBCWithOpts(low, backend.OptO3)
+	if err != nil {
+		t.Fatalf("EmitKBCWithOpts: %v", err)
+	}
+	var kf *kova.KirFunc
+	memmoveIdx, llgo2MemmoveIdx := -1, -1
+	for i, f := range mod.Funcs {
+		switch f.Name {
+		case "pkg.allocAndMove":
+			kf = f
+		case "memmove":
+			memmoveIdx = i
+		case "__llgo2_memmove":
+			llgo2MemmoveIdx = i
+		}
+	}
+	if kf == nil {
+		t.Fatalf("missing pkg.allocAndMove in KIR")
+	}
+	relaxedStores := 0
+	releaseStores := 0
+	memmoveCalls := 0
+	llgo2MemmoveCalls := 0
+	for _, ins := range kf.Insts {
+		op := uint16(ins.OpFlags & 0xFFFF)
+		if op == kova.OpAtomicStore {
+			ord := uint16(ins.TyExtra >> 16)
+			if ord == kova.OrdRelaxed {
+				relaxedStores++
+			} else if ord == kova.OrdRelease {
+				releaseStores++
+			}
+		} else if op == kova.OpCall {
+			callee := int(ins.TyExtra >> 16)
+			if callee == memmoveIdx {
+				memmoveCalls++
+			} else if callee == llgo2MemmoveIdx {
+				llgo2MemmoveCalls++
+			}
+		}
+	}
+	if releaseStores != 0 || relaxedStores < 2 {
+		t.Fatalf("expected TLAB in_alloc to use OrdRelaxed (0 OrdRelease), got relaxed=%d release=%d", relaxedStores, releaseStores)
+	}
+	if memmoveCalls != 1 || llgo2MemmoveCalls != 0 {
+		t.Fatalf("expected native llgo2.memmove to call libc memmove directly (0 __llgo2_memmove), got memmove=%d __llgo2_memmove=%d", memmoveCalls, llgo2MemmoveCalls)
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/xgo-dev/llgo2/backend"
+	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/mir"
 	"github.com/xgo-dev/llgo2/mir/lower"
 	"github.com/xgo-dev/llgo2/target"
@@ -100,8 +101,52 @@ func main() {
 	// 2. runtime.llgo2MapIterNext inlines pure 0-call leaf (*Iter).Key and (*Iter).Elem.
 	checkNoCall("runtime", "runtime.llgo2MapIterNext", "internal/runtime/maps.(*Iter).Key")
 	checkNoCall("runtime", "runtime.llgo2MapIterNext", "internal/runtime/maps.(*Iter).Elem")
-	// 3. Caller inlines reflect.Value.Len across package boundaries.
+	// 3. Caller inlines reflect.Value.Len AND reflect.Value.Field (which returns
+	//    struct literals from non-entry branches) across package boundaries.
 	checkNoCall("testinl", "testinl.main", "reflect.Value.Len")
+	checkNoCall("testinl", "testinl.main", "reflect.Value.Field")
+}
+
+func TestEffectiveCrossPkgInlineCostColdPanicDiscount(t *testing.T) {
+	fs := &hir.FuncSummary{InlineCost: 180}
+	panicBody := &hir.FuncBody{
+		Stmts: []hir.Stmt{
+			{
+				Kind: hir.StmtIf,
+				Cond: hir.Expr{Kind: hir.ExprLocal},
+				Body: []hir.Stmt{
+					{Kind: hir.StmtAssign, Target: hir.Expr{Kind: hir.ExprLocal}, Expr: hir.Expr{Kind: hir.ExprConstInt}},
+					{Kind: hir.StmtExpr, Expr: hir.Expr{Kind: hir.ExprPanic, Args: []hir.Expr{
+						{Kind: hir.ExprMakeIface, Args: []hir.Expr{
+							{Kind: hir.ExprConstString},
+							{Kind: hir.ExprConstInt},
+						}},
+					}}},
+				},
+			},
+			{Kind: hir.StmtReturn, Expr: hir.Expr{Kind: hir.ExprLocal}},
+		},
+	}
+	eff := effectiveCrossPkgInlineCost(fs, panicBody)
+	if eff >= fs.InlineCost {
+		t.Fatalf("expected cold panic branch to be discounted: raw=%d eff=%d", fs.InlineCost, eff)
+	}
+	// Negative control: normal non-panicking branch MUST NOT be discounted.
+	normalBody := &hir.FuncBody{
+		Stmts: []hir.Stmt{
+			{
+				Kind: hir.StmtIf,
+				Cond: hir.Expr{Kind: hir.ExprLocal},
+				Body: []hir.Stmt{
+					{Kind: hir.StmtReturn, Expr: hir.Expr{Kind: hir.ExprConstInt}},
+				},
+			},
+			{Kind: hir.StmtReturn, Expr: hir.Expr{Kind: hir.ExprLocal}},
+		},
+	}
+	if effNorm := effectiveCrossPkgInlineCost(fs, normalBody); effNorm != fs.InlineCost {
+		t.Fatalf("expected non-panicking branch to keep full cost %d, got %d", fs.InlineCost, effNorm)
+	}
 }
 
 func TestHOFAndCapturedClosureEndToEnd(t *testing.T) {

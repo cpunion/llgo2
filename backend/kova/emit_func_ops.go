@@ -219,8 +219,17 @@ func (fe *funcEmitter) emitIntrinsic(vid mir.ValueID, v *mir.Value, args []mir.V
 					break
 				}
 				n := fe.evalScalar(args[2], TyI64, true)
-				fp := fe.e.getOrDeclareProto("__llgo2_memmove")
-				fe.emit(bInst{kind: biCall, op: OpCall, ty: TyVoid, extra: uint16(fp.KirFuncIdx), poolArgs: []int32{d, s, n}})
+				// llgo2.memmove is pointer-free (pointer-bearing moves use llgo2.wb_memmove):
+				// call libc memmove directly on native targets (matching backend/llvm CreateMemMove),
+				// avoiding __llgo2_memmove's redundant double write-barrier check.
+				sym := "__llgo2_memmove"
+				retTy := TyVoid
+				if !fe.e.tp.isWasm && !fe.e.tp.isEmbedded {
+					sym = "memmove"
+					retTy = TyPtrAs0
+				}
+				fp := fe.e.getOrDeclareRuntimeProto(sym)
+				fe.emit(bInst{kind: biCall, op: OpCall, ty: retTy, extra: uint16(fp.KirFuncIdx), poolArgs: []int32{d, s, n}})
 			}
 		case "llgo2.memzero":
 			if nArgs >= 2 {

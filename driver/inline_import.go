@@ -13,6 +13,76 @@ import (
 	"github.com/xgo-dev/llgo2/target"
 )
 
+// effectiveCrossPkgInlineCost discounts HIR statements/expressions strictly
+// inside cold terminating panic branches (`if <cond> { ...; panic(...) }`),
+// matching mir/lower/inline_small.go's alwaysPanics cold-block discount so
+// hot leaf helpers guarded by descriptive panic allocations remain eligible
+// for cross-package inlining at both -O2 and -O3 without raising budgets.
+func effectiveCrossPkgInlineCost(fs *hir.FuncSummary, body *hir.FuncBody) uint16 {
+	if fs == nil || body == nil || fs.InlineCost == 0 {
+		return 0
+	}
+	var countExpr func(e *hir.Expr) int
+	countExpr = func(e *hir.Expr) int {
+		if e == nil || e.Kind == hir.ExprInvalid {
+			return 0
+		}
+		n := 1
+		for i := range e.Args {
+			n += countExpr(&e.Args[i])
+		}
+		return n
+	}
+	var countStmts func(stmts []hir.Stmt) int
+	countStmts = func(stmts []hir.Stmt) int {
+		n := 0
+		for i := range stmts {
+			st := &stmts[i]
+			n += 1 + countExpr(&st.Target) + countExpr(&st.Expr) + countExpr(&st.Cond)
+			n += countStmts(st.Body) + countStmts(st.ElseBody) + countStmts(st.Post)
+		}
+		return n
+	}
+	var endsInPanic func(stmts []hir.Stmt) bool
+	endsInPanic = func(stmts []hir.Stmt) bool {
+		if len(stmts) == 0 {
+			return false
+		}
+		last := &stmts[len(stmts)-1]
+		return last.Kind == hir.StmtExpr && last.Expr.Kind == hir.ExprPanic
+	}
+	cold := 0
+	var walk func(stmts []hir.Stmt)
+	walk = func(stmts []hir.Stmt) {
+		for i := range stmts {
+			st := &stmts[i]
+			if st.Kind == hir.StmtIf {
+				if endsInPanic(st.Body) {
+					cold += countStmts(st.Body)
+				} else {
+					walk(st.Body)
+				}
+				if endsInPanic(st.ElseBody) {
+					cold += countStmts(st.ElseBody)
+				} else {
+					walk(st.ElseBody)
+				}
+			} else {
+				walk(st.Body)
+				walk(st.ElseBody)
+			}
+		}
+	}
+	walk(body.Stmts)
+	if cold <= 0 {
+		return fs.InlineCost
+	}
+	if cold >= int(fs.InlineCost) {
+		return 1
+	}
+	return fs.InlineCost - uint16(cold)
+}
+
 func isSafeCrossPkgInlineBody(pkg *hir.Package, body *hir.FuncBody, allowIfaceCall bool) bool {
 	if body == nil || len(body.Stmts) == 0 {
 		return false
@@ -602,13 +672,17 @@ func importCrossPkgInlines(
 			// Allow both `$coro` bridges and plain sync-ABI fast-path wrappers (e.g.
 			// `sync.(*Mutex).Lock` -> `internal/sync.(*Mutex).Lock` inside Guard-1
 			// nosuspend callers) when small, non-generic, and whole-program verified.
+			effCost := cand.effectiveCost
+			if effCost == 0 {
+				effCost = cand.fs.InlineCost
+			}
 			isSyncFastPathCand := !coroBridge && ((maySuspendExt != nil && maySuspendExt.Funcs[sym]) || cand.hirDirectSuspend)
 			if coroBridge || isSyncFastPathCand {
 				if maySuspendExt == nil || !maySuspendExt.WholeProgram ||
-					cand.fs.InlineCost > 80 || strings.Contains(cand.sym, "[") {
+					effCost > 80 || strings.Contains(cand.sym, "[") {
 					continue
 				}
-			} else if cand.fs.InlineCost > maxCost {
+			} else if effCost > maxCost {
 				continue
 			}
 			queued[sym] = true
@@ -618,7 +692,7 @@ func importCrossPkgInlines(
 				coroBridge: coroBridge,
 				depth:      depth,
 				calls:      callCounts[sym],
-				cost:       cand.fs.InlineCost,
+				cost:       effCost,
 			})
 		}
 	}

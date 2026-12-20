@@ -70,7 +70,7 @@ func inlineSmallFuncsInPlace(l *opsLowerer, optLevel backend.OptLevel) {
 			if caller.IsCoroResume {
 				continue
 			}
-			if isAvailExtCaller && len(caller.Values) > maxLeafVals {
+			if isAvailExtCaller && len(caller.Values) > maxLeafVals+96 {
 				continue
 			}
 			if !callerHasEligibleCall(l, caller, cdecl, cands) {
@@ -959,8 +959,11 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 						deadEntryAllocSet[vid] = true
 						continue
 					}
-				} else if isCoro || bi != 0 || b0HasPred {
-					// Keep non-specialized coro inline candidates alloca-free and only hoist block-0 allocas.
+				} else if isCoro || b0HasPred || (bi != 0 && hasLoop) {
+					// Keep non-specialized coro inline candidates alloca-free; allow
+					// small acyclic non-entry allocas (e.g. struct literals returned
+					// inside branches such as reflect.Value.Field) to hoist their slot
+					// to caller entry while zero-initializing at their original block.
 					return nil
 				}
 				// Reject callees with large local buffers (>32B) to avoid caller frame bloat.
@@ -1723,15 +1726,17 @@ func inlineCallsIntoFunc(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, 
 			calMemMap[i] = mir.NoValue
 		}
 
-		// Hoist callee block-0 OpAlloc slots to caller entry block & zero-init at call site
-		// (critical for correctness when the call site executes inside a caller loop!).
+		// Hoist callee OpAlloc slots to caller entry block. Block-0 allocas are
+		// zero-initialized at the call site (critical when inside a caller loop);
+		// non-block-0 allocas from acyclic callees are zero-initialized at their
+		// original block site so untaken cold branches pay zero work.
 		for _, avID := range cand.entryAllocs {
 			av := &cal.Values[avID]
 			var align int64
 			if av.AuxInt < 0 {
 				align = -av.AuxInt
 			}
-			// Since we explicitly zero-init hoisted below at the call site, mark
+			// Since we explicitly zero-init hoisted allocas at the call/block site, mark
 			// FlagNoZeroInit to prevent a redundant bb0 zero-init (LowerGCShadow
 			// will clear FlagNoZeroInit automatically if it becomes a GC range root).
 			hoistFlags := av.Flags
@@ -1740,7 +1745,7 @@ func inlineCallsIntoFunc(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, 
 			}
 			hoisted := rw.emitEntryAllocaFlags(av.Type, align, av.AuxSym, hoistFlags)
 			calValMap[avID] = hoisted
-			if (av.Flags&mir.FlagNoZeroInit) == 0 && !isEntryAllocaOverwrittenBeforeRead(cal, avID) {
+			if av.Block == 0 && (av.Flags&mir.FlagNoZeroInit) == 0 && !isEntryAllocaOverwrittenBeforeRead(cal, avID) {
 				p := l.physOf(av.Type)
 				if p.size > 0 {
 					if p.size <= 64 {
@@ -1932,10 +1937,27 @@ func inlineCallsIntoFunc(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, 
 				cv := &cal.Values[cvid]
 				if cand.entryAllocSet[cvid] || cand.deadEntryAllocSet[cvid] {
 					cargs := cal.ValueArgs(cvid)
+					inMem := entryMemAfterZero
 					if len(cargs) > 0 {
-						calMemMap[cvid] = calMemArg(cargs[len(cargs)-1])
+						inMem = calMemArg(cargs[len(cargs)-1])
+					}
+					if cand.entryAllocSet[cvid] && cv.Block != 0 && (cv.Flags&mir.FlagNoZeroInit) == 0 && !isEntryAllocaOverwrittenBeforeRead(cal, cvid) {
+						rw.curMem = inMem
+						hoisted := calValMap[cvid]
+						p := l.physOf(cv.Type)
+						if p.size > 0 {
+							if p.size <= 64 {
+								z := rw.emitConstNil(cv.Type)
+								rw.emitStore(hoisted, z)
+							} else {
+								szV := rw.emitConstInt(l.tidI64, p.size)
+								alV := rw.emitConstInt(l.tidI64, p.align)
+								rw.emitIntrinsic("llgo2.memzero", l.tidVoid, hoisted, szV, alV)
+							}
+						}
+						calMemMap[cvid] = rw.curMem
 					} else {
-						calMemMap[cvid] = entryMemAfterZero
+						calMemMap[cvid] = inMem
 					}
 					continue
 				}

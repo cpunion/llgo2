@@ -1141,3 +1141,179 @@ func TestGCShadow_LoopInvariantSinkLazyStoreHoistingAndPostLoopNulling(t *testin
 	})
 }
 
+// TestGCShadow_ColdNonLatchLoopSideSafepointStaysLazy verifies L1:
+//   - Positive (maps.(*Iter).Next pattern): a loop with an SP-free hot path and
+//     a cold non-latch-dominating side branch calling a slow safepoint keeps the
+//     GC shadow push strictly lazy inside the cold side branch (0 push in entry
+//     or loop preheader!).
+//   - Negative (50/50 if/else where BOTH arms call a safepoint -> NO SP-free
+//     backedge or fast return): push MUST still hoist out to the preheader!
+func TestGCShadow_ColdNonLatchLoopSideSafepointStaysLazy(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},                      // 0
+		{Kind: hir.TypeVoid},                         // 1
+		{Kind: hir.TypeBool, Size: 1, Align: 1},      // 2
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},     // 3
+		{Kind: hir.TypeUnsafePtr, Size: 8, Align: 8}, // 4
+	}
+	typeGC := make([]backend.TypeGCInfo, len(types))
+	typeGC[4] = backend.TypeGCInfo{PtrData: 8, Bitmap: 1}
+
+	t.Run("cold_side_branch_in_sp_free_loop_stays_lazy", func(t *testing.T) {
+		fn := mir.NewFunc("pkg.iterLikeFastLoop", spec)
+		b0 := mir.BlockID(0)
+		bHdr := fn.NewBlock("loop.hdr")
+		bCheck := fn.NewBlock("loop.check")
+		bCold := fn.NewBlock("loop.cold")
+		bLatch := fn.NewBlock("loop.latch")
+		bExit := fn.NewBlock("exit")
+
+		m0 := mir.ValueID(0)
+		pHolder := fn.Emit(b0, mir.OpParam, 4, 0, "holder", 0, 1)
+		pN := fn.Emit(b0, mir.OpParam, 3, 1, "n", 0, 1)
+		pFlag := fn.Emit(b0, mir.OpParam, 2, 2, "grown", 0, 1)
+		c0 := fn.Emit(b0, mir.OpConstInt, 3, 0, "", 0, 1)
+		c1 := fn.Emit(b0, mir.OpConstInt, 3, 1, "", 0, 1)
+		pRoot := fn.Emit(b0, mir.OpLoad, 4, 0, "", 0, 1, pHolder, m0)
+		fn.SetJump(b0, bHdr)
+
+		iPhi := fn.Emit(bHdr, mir.OpPhi, 3, 0, "", 0, 2, c0, c0)
+		mPhi := fn.Emit(bHdr, mir.OpPhi, 1, 0, "", mir.FlagIsMem, 2, m0, m0)
+		cond := fn.Emit(bHdr, mir.OpCmpLt, 2, 0, "", 0, 2, iPhi, pN)
+		fn.SetBranch(bHdr, cond, bCheck, bExit)
+
+		fn.SetBranch(bCheck, pFlag, bCold, bLatch)
+
+		mCold := fn.Emit(bCold, mir.OpCall, 1, 0, "pkg.coldSlow", 0, 3, pRoot, mPhi)
+		fn.SetJump(bCold, bLatch)
+
+		mJoin := fn.Emit(bLatch, mir.OpPhi, 1, 0, "", mir.FlagIsMem, 4, mPhi, mCold)
+		iNext := fn.Emit(bLatch, mir.OpAdd, 3, 0, "", 0, 4, iPhi, c1)
+		fn.SetJump(bLatch, bHdr)
+		fn.Args[fn.Values[iPhi].ArgOff+1] = iNext
+		fn.Args[fn.Values[mPhi].ArgOff+1] = mJoin
+
+		fn.SetReturn(bExit, iPhi, mPhi)
+
+		unit := &backend.Unit{
+			PkgPath: "pkg",
+			Target:  spec,
+			Types:   types,
+			TypeGC:  typeGC,
+			Decls: []backend.FuncDecl{
+				{Sym: fn.Name, ParamTypes: []hir.TypeID{4, 3, 2}, ResultTypes: []hir.TypeID{3}},
+				{Sym: "pkg.coldSlow", IsExternal: true, ParamTypes: []hir.TypeID{4}},
+			},
+			Funcs: []*mir.Func{fn},
+		}
+		low := LowerUnit(unit, UnitOptions{
+			Ops:            OpsOptions{OptLevel: backend.OptO3},
+			EnableGCShadow: true,
+		})
+		out := low.Funcs[0]
+		if err := mir.Verify(out); err != nil {
+			t.Fatalf("mir.Verify failed: %v\n%s", err, out.Format())
+		}
+		// Entry block b0 MUST NOT perform an eager GC push or TLS call!
+		if hasGCPushInBlock(out, 0) {
+			t.Fatalf("expected cold non-latch side branch to NOT force eager push in b0:\n%s", out.Format())
+		}
+		for _, vid := range out.Blocks[0].Values {
+			if out.Values[vid].Op == mir.OpIntrinsic && out.Values[vid].AuxSym == "llgo2.tls_ptr" {
+				t.Fatalf("unexpected llgo2.tls_ptr in entry b0 for cold-side loop:\n%s", out.Format())
+			}
+		}
+		// Hot loop blocks (loop.hdr, loop.check, loop.latch) MUST NOT push!
+		for bi, b := range out.Blocks {
+			if b.Label == "loop.hdr" || b.Label == "loop.check" || b.Label == "loop.latch" || b.Label == "gc.lpush.pre" {
+				if hasGCPushInBlock(out, bi) {
+					t.Fatalf("unexpected GC push in hot block %s:\n%s", b.Label, out.Format())
+				}
+			}
+		}
+	})
+
+	t.Run("negative_both_arms_have_sp_hoists_push", func(t *testing.T) {
+		fn := mir.NewFunc("pkg.bothArmsHaveSP", spec)
+		b0 := mir.BlockID(0)
+		bFast := fn.NewBlock("fast.ret")
+		bHdr := fn.NewBlock("loop.hdr")
+		bCheck := fn.NewBlock("loop.check")
+		bA := fn.NewBlock("arm.a")
+		bB := fn.NewBlock("arm.b")
+		bLatch := fn.NewBlock("loop.latch")
+		bExit := fn.NewBlock("exit")
+
+		m0 := mir.ValueID(0)
+		pHolder := fn.Emit(b0, mir.OpParam, 4, 0, "holder", 0, 1)
+		pN := fn.Emit(b0, mir.OpParam, 3, 1, "n", 0, 1)
+		pFlag := fn.Emit(b0, mir.OpParam, 2, 2, "flag", 0, 1)
+		c0 := fn.Emit(b0, mir.OpConstInt, 3, 0, "", 0, 1)
+		c1 := fn.Emit(b0, mir.OpConstInt, 3, 1, "", 0, 1)
+		pRoot := fn.Emit(b0, mir.OpLoad, 4, 0, "", 0, 1, pHolder, m0)
+		isZero := fn.Emit(b0, mir.OpCmpLeq, 2, 0, "", 0, 1, pN, c0)
+		fn.SetBranch(b0, isZero, bFast, bHdr)
+
+		fn.SetReturn(bFast, c0, m0)
+
+		iPhi := fn.Emit(bHdr, mir.OpPhi, 3, 0, "", 0, 2, c0, c0)
+		mPhi := fn.Emit(bHdr, mir.OpPhi, 1, 0, "", mir.FlagIsMem, 2, m0, m0)
+		cond := fn.Emit(bHdr, mir.OpCmpLt, 2, 0, "", 0, 2, iPhi, pN)
+		fn.SetBranch(bHdr, cond, bCheck, bExit)
+
+		fn.SetBranch(bCheck, pFlag, bA, bB)
+
+		mA := fn.Emit(bA, mir.OpCall, 1, 0, "pkg.spA", 0, 3, pRoot, mPhi)
+		fn.SetJump(bA, bLatch)
+		mB := fn.Emit(bB, mir.OpCall, 1, 0, "pkg.spB", 0, 4, pRoot, mPhi)
+		fn.SetJump(bB, bLatch)
+
+		mJoin := fn.Emit(bLatch, mir.OpPhi, 1, 0, "", mir.FlagIsMem, 5, mA, mB)
+		iNext := fn.Emit(bLatch, mir.OpAdd, 3, 0, "", 0, 5, iPhi, c1)
+		fn.SetJump(bLatch, bHdr)
+		fn.Args[fn.Values[iPhi].ArgOff+1] = iNext
+		fn.Args[fn.Values[mPhi].ArgOff+1] = mJoin
+
+		fn.SetReturn(bExit, iPhi, mPhi)
+
+		unit := &backend.Unit{
+			PkgPath: "pkg",
+			Target:  spec,
+			Types:   types,
+			TypeGC:  typeGC,
+			Decls: []backend.FuncDecl{
+				{Sym: fn.Name, ParamTypes: []hir.TypeID{4, 3, 2}, ResultTypes: []hir.TypeID{3}},
+				{Sym: "pkg.spA", IsExternal: true, ParamTypes: []hir.TypeID{4}},
+				{Sym: "pkg.spB", IsExternal: true, ParamTypes: []hir.TypeID{4}},
+			},
+			Funcs: []*mir.Func{fn},
+		}
+		low := LowerUnit(unit, UnitOptions{
+			Ops:            OpsOptions{OptLevel: backend.OptO3},
+			EnableGCShadow: true,
+		})
+		out := low.Funcs[0]
+		if err := mir.Verify(out); err != nil {
+			t.Fatalf("mir.Verify failed: %v\n%s", err, out.Format())
+		}
+		// Because BOTH arms of the loop have active SPs (no SP-free backedge),
+		// the push MUST still be hoisted out to `gc.lpush.pre` (not left per-iter inside arm.a/arm.b).
+		hasPre := false
+		for _, b := range out.Blocks {
+			if b.Label == "gc.lpush.pre" {
+				hasPre = true
+			}
+			if b.Label == "gc.lpush.do" {
+				t.Fatalf("expected push to hoist to gc.lpush.pre when loop has no SP-free path:\n%s", out.Format())
+			}
+		}
+		if !hasPre {
+			t.Fatalf("expected gc.lpush.pre hoisted preheader when both loop arms have SPs:\n%s", out.Format())
+		}
+	})
+}
+
