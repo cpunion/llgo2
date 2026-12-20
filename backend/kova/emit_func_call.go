@@ -565,14 +565,22 @@ func (fe *funcEmitter) tryEmitInlineTLAB(vid mir.ValueID, v *mir.Value, sym stri
 func (fe *funcEmitter) emitIndirectCall(vid mir.ValueID, v *mir.Value, args []mir.ValueID, mirBI int, isClosure bool) {
 	var fnPtr, leadPtr int32
 	userStart := 1
+	devirtDirect := false
 	if isClosure {
 		if len(args) < 1 {
 			return
 		}
 		fv := fe.evalScalar(args[0], TyPtrAs0, true)
-		fnPtr = fe.emitLoadScalar(fv, TyPtrAs0, false)
 		leadPtr = fv
 		userStart = 1
+		if v.AuxSym != "" && (v.Flags&mir.FlagNonNil) != 0 {
+			if fp := fe.e.getOrDeclareProto(v.AuxSym); fp != nil && fp.HasClosureEnv && !fp.Variadic && !fp.ReturnsTwice {
+				devirtDirect = true
+			}
+		}
+		if !devirtDirect {
+			fnPtr = fe.emitLoadScalar(fv, TyPtrAs0, false)
+		}
 	} else {
 		if len(args) < 2 {
 			return
@@ -650,6 +658,63 @@ func (fe *funcEmitter) emitIndirectCall(vid mir.ValueID, v *mir.Value, args []mi
 				}
 			}
 		}
+	}
+
+	// Kova Track K5 direct swiftself calls (`OP_CALL` / `OP_INVOKE` +
+	// `FlagCallSwiftSelf = 4096`): when `DevirtCapturedClosures` has proven
+	// a non-nil closure target symbol, emit a direct `bl` instead of loading
+	// `[fv]` and branching indirectly via `blr`.
+	if devirtDirect && (!useSwiftEnv || fe.e.tp.isAArch64 || fe.e.tp.isX86_64) {
+		fp := fe.e.getOrDeclareProto(v.AuxSym)
+		if fp != nil && fp.GoSRet == useSRet && len(fp.KirRetTys) == len(kirRetTys) {
+			retsMatch := true
+			for j := range kirRetTys {
+				if fp.KirRetTys[j] != kirRetTys[j] {
+					retsMatch = false
+					break
+				}
+			}
+			var directParamTys []uint16
+			var directArgs []int32
+			if useSwiftEnv {
+				if useSRet {
+					// GoSRet callee signature: (sret, ctx(0) env, user...)
+					directParamTys = make([]uint16, 0, 1+len(userParamTys))
+					directParamTys = append(directParamTys, userParamTys[0], TyPtrAs0)
+					directParamTys = append(directParamTys, userParamTys[1:]...)
+					directArgs = make([]int32, 0, 1+len(userArgs))
+					directArgs = append(directArgs, userArgs[0], leadPtr)
+					directArgs = append(directArgs, userArgs[1:]...)
+				} else {
+					// Direct swiftself callee signature: (ctx(0) env, user...)
+					directParamTys = make([]uint16, 0, 1+len(userParamTys))
+					directParamTys = append(directParamTys, TyPtrAs0)
+					directParamTys = append(directParamTys, userParamTys...)
+					directArgs = make([]int32, 0, 1+len(userArgs))
+					directArgs = append(directArgs, leadPtr)
+					directArgs = append(directArgs, userArgs...)
+				}
+			} else {
+				directParamTys = userParamTys
+				directArgs = userArgs
+			}
+			paramsMatch := retsMatch && len(fp.KirParamTys) == len(directParamTys)
+			if paramsMatch {
+				for k := range directParamTys {
+					if fp.KirParamTys[k] != directParamTys[k] {
+						paramsMatch = false
+						break
+					}
+				}
+			}
+			if paramsMatch {
+				retVals := fe.emitCallOrInvoke(fp, directArgs, mirBI, retLeaves, retSz, retAl)
+				fe.bindCallResult(vid, v.Type, sretSlot, retLeaves, fp.KirRetTys, retVals)
+				return
+			}
+		}
+		// Signature mismatch fallback: load fnPtr from closure header and use indirect path.
+		fnPtr = fe.emitLoadScalar(leadPtr, TyPtrAs0, false)
 	}
 
 	// Kova PR #53 native indirect calls (`OP_CALL_INDIRECT` + `FlagCallSwiftSelf`
@@ -818,6 +883,10 @@ func (fe *funcEmitter) emitCallOrInvoke(fp *funcProto, callArgs []int32, mirBI i
 	}
 	canThrow := fe.hasDwarfEH && !fe.prologueBlocks[mirBI] && !fp.NoUnwind && !fp.Variadic && !fp.ReturnsTwice && !backend.IsNoThrowRuntimeSym(fp.Sym)
 	nRets := len(fp.KirRetTys)
+	var callFlags uint16 = FlagNone
+	if fp.HasClosureEnv && fe.e.tp.useSwiftSelf && !fp.GoSRet && len(callArgs) >= 1 && (fe.e.tp.isAArch64 || fe.e.tp.isX86_64) {
+		callFlags = FlagCallSwiftSelf
+	}
 
 	if !canThrow {
 		r0Ty := TyVoid
@@ -827,6 +896,7 @@ func (fe *funcEmitter) emitCallOrInvoke(fp *funcProto, callArgs []int32, mirBI i
 		cVid := fe.emit(bInst{
 			kind:     biCall,
 			op:       OpCall,
+			flags:    callFlags,
 			ty:       r0Ty,
 			extra:    uint16(fp.KirFuncIdx),
 			poolArgs: callArgs,
@@ -863,6 +933,7 @@ func (fe *funcEmitter) emitCallOrInvoke(fp *funcProto, callArgs []int32, mirBI i
 		target0:   contBB,
 		target1:   fe.ehLpadBB,
 		calleeIdx: fp.KirFuncIdx,
+		callFlags: callFlags,
 		callArgs:  callArgs,
 		retVid:    retVid,
 		retTy:     r0Ty,

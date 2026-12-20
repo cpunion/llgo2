@@ -698,3 +698,83 @@ func TestKovaFMinMaxNaNIntrinsics(t *testing.T) {
 		}
 	}
 }
+
+func TestDirectCallSwiftSelfDevirtClosure(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},                      // 0
+		{Kind: hir.TypeVoid},                         // 1
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},     // 2
+		{Kind: hir.TypeUnsafePtr, Size: 8, Align: 8}, // 3
+		{Kind: hir.TypeSignature, Size: 8, Align: 8, Fields: []hir.FieldDesc{
+			{Type: 2, Offset: 0},
+			{Type: 2, Offset: 1},
+		}}, // 4: func(int64) int64
+	}
+	typeGC := make([]backend.TypeGCInfo, len(types))
+	typeGC[3] = backend.TypeGCInfo{PtrData: 8, Bitmap: 1}
+	typeGC[4] = backend.TypeGCInfo{PtrData: 8, Bitmap: 1}
+
+	// Closure callee with HasClosureEnv=true (param 0 = ctx(0) env).
+	fnClos := mir.NewFunc("pkg.closAdd", spec)
+	fnClos.NoInline = true
+	env := fnClos.Emit(0, mir.OpParam, 3, 0, ".env", 0, 1)
+	x := fnClos.Emit(0, mir.OpParam, 2, 1, "x", 0, 1)
+	envVal := fnClos.Emit(0, mir.OpLoad, 2, 0, "", 0, 2, env, 0)
+	sum := fnClos.Emit(0, mir.OpAdd, 2, 0, "", 0, 2, envVal, x)
+	fnClos.SetReturn(0, sum, 0)
+
+	// Caller invoking OpCallClosure with devirtualized AuxSym + FlagNonNil.
+	fnCaller := mir.NewFunc("pkg.caller", spec)
+	cFv := fnCaller.Emit(0, mir.OpParam, 4, 0, "fv", 0, 10)
+	cX := fnCaller.Emit(0, mir.OpParam, 2, 1, "x", 0, 10)
+	cRes := fnCaller.Emit(0, mir.OpCallClosure, 2, 4, "pkg.closAdd", mir.FlagNonNil, 11, cFv, cX, 0)
+	fnCaller.SetReturn(0, cRes, cRes)
+
+	unit := &backend.Unit{
+		PkgPath: "pkg",
+		Target:  spec,
+		Types:   types,
+		TypeGC:  typeGC,
+		Decls: []backend.FuncDecl{
+			{Sym: "pkg.closAdd", HasClosureEnv: true, NoInline: true, ParamTypes: []hir.TypeID{3, 2}, ResultTypes: []hir.TypeID{2}},
+			{Sym: "pkg.caller", ParamTypes: []hir.TypeID{4, 2}, ResultTypes: []hir.TypeID{2}},
+		},
+		Funcs: []*mir.Func{fnClos, fnCaller},
+	}
+
+	mod, kbc, err := EmitKBCWithOpts(unit, backend.OptO3)
+	if err != nil {
+		t.Fatalf("EmitKBCWithOpts failed: %v", err)
+	}
+	if err := CompileRawKBCForTest(kbc, spec, ""); err != nil {
+		t.Fatalf("Kova compile failed: %v", err)
+	}
+	var kf *KirFunc
+	for _, f := range mod.Funcs {
+		if f.Name == "pkg.caller" {
+			kf = f
+			break
+		}
+	}
+	if kf == nil {
+		t.Fatal("missing pkg.caller")
+	}
+	sawDirectSwift := false
+	for _, ins := range kf.Insts {
+		op := uint16(ins.OpFlags & 0xffff)
+		fl := uint16((ins.OpFlags >> 16) & 0xffff)
+		if op == OpCallIndirect || op == OpInvokeIndirect {
+			t.Fatalf("expected direct OpCall.swiftself, found indirect call op=%d", op)
+		}
+		if op == OpCall && (fl&FlagCallSwiftSelf) != 0 {
+			sawDirectSwift = true
+		}
+	}
+	if !sawDirectSwift {
+		t.Fatalf("expected direct OpCall with FlagCallSwiftSelf in pkg.caller")
+	}
+}

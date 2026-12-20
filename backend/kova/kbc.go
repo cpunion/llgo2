@@ -83,7 +83,7 @@ const (
 	FlagInvariant     uint16 = 1024
 	FlagFastFP        uint16 = 2048
 	FlagContract      uint16 = 4096
-	FlagCallSwiftSelf uint16 = 4096 // on OpCallIndirect / OpInvokeIndirect: arg 0 passed in ctx(0) (AArch64 x20, x86_64 r13)
+	FlagCallSwiftSelf uint16 = 4096 // on OpCall / OpInvoke / OpCallIndirect / OpInvokeIndirect: arg 0 passed in ctx(0) (AArch64 x20, x86_64 r13)
 )
 
 // Orthogonal symbol flags (KirFunc.SymFlags and KirDataBlob.SymFlags).

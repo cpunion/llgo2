@@ -84,7 +84,7 @@ type bTerm struct {
 	args1       []int32       // block args for target1
 	calleeIdx   int           // btInvoke
 	fnPtr       int32         // btInvokeIndirect
-	callFlags   uint16        // btInvokeIndirect (FlagNone or FlagCallSwiftSelf)
+	callFlags   uint16        // btInvoke / btInvokeIndirect (FlagNone or FlagCallSwiftSelf)
 	callArgs    []int32       // btInvoke / btInvokeIndirect
 	retVid      int32         // btInvoke / btInvokeIndirect result virtual ID (-1 if void)
 	retTy       uint16        // btInvoke / btInvokeIndirect result KIR type
@@ -1427,7 +1427,7 @@ func (fe *funcEmitter) finalize() {
 				int32(bmap[t.target0]), nSt, int32(len(t.args0)),
 				int32(bmap[t.target1]), uSt, int32(len(t.args1)),
 			)
-			kf.Insts = append(kf.Insts, makeInst(OpInvoke, FlagNone, t.retTy, uint16(t.calleeIdx), callSt, int32(len(t.callArgs))))
+			kf.Insts = append(kf.Insts, makeInst(OpInvoke, t.callFlags, t.retTy, uint16(t.calleeIdx), callSt, int32(len(t.callArgs))))
 		case btInvokeIndirect:
 			recordCall("", t.srcLine)
 			nSt := pushPool(t.args0)
