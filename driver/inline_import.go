@@ -27,8 +27,18 @@ func isSafeCrossPkgInlineBody(pkg *hir.Package, body *hir.FuncBody, allowIfaceCa
 			if !allowIfaceCall {
 				return false
 			}
-		case hir.ExprMakeIface, hir.ExprTypeAssert, hir.ExprClosure,
-			hir.ExprPanic, hir.ExprRecover,
+		case hir.ExprMakeIface:
+			// Allow empty-interface boxing (`any`, e.g. `panic("msg")` or `panic(&ValueError{...})`),
+			// which needs no source-package vtable index (only RTTI remapped by LowerRTTI).
+			if e.Type == 0 || int(e.Type) >= len(pkg.Types) ||
+				pkg.Types[e.Type].Kind != hir.TypeInterface || len(pkg.Types[e.Type].Fields) != 0 {
+				return false
+			}
+		case hir.ExprPanic:
+			// Allowed: cold panic guards (`strings.Builder.copyCheck`, `reflect.Value.Int/Float/Field`)
+			// lower cleanly via OpPanic after cross-package type remapping.
+		case hir.ExprTypeAssert, hir.ExprClosure,
+			hir.ExprRecover,
 			hir.ExprChanRecv, hir.ExprChanRecvOk, hir.ExprClose,
 			hir.ExprChanTrySend, hir.ExprChanTryRecv,
 			hir.ExprForeignCall,
@@ -149,6 +159,7 @@ type foreignTypeImporter struct {
 	dstPkgPath     string
 	cloned         bool
 	filesCloned    bool
+	vtablesCloned  bool
 	byPkg          map[string]*foreignPkgRemap
 	unitPrimByKind [32]hir.TypeID
 	primScanned    bool
@@ -186,6 +197,7 @@ func (im *foreignTypeImporter) ensurePrimTable() {
 type foreignPkgRemap struct {
 	typeMap    map[hir.TypeID]hir.TypeID
 	strMap     map[hir.StrID]hir.StrID
+	vtableMap  map[int]int64
 	fileBase   uint32
 	filesAdded bool
 }
@@ -245,6 +257,54 @@ func (im *foreignTypeImporter) ensurePkgFiles(srcPkg *hir.Package, pkgPath strin
 	}
 	pm.filesAdded = true
 	return pm.fileBase
+}
+
+func (im *foreignTypeImporter) remapEmptyVTable(srcPkg *hir.Package, pkgPath string, srcIdx int) int64 {
+	if srcPkg == nil || srcIdx < 0 || srcIdx >= len(srcPkg.VTables) {
+		return int64(srcIdx)
+	}
+	pm := im.pkgRemap(pkgPath)
+	if pm.vtableMap != nil {
+		if dstIdx, ok := pm.vtableMap[srcIdx]; ok {
+			return dstIdx
+		}
+	} else {
+		pm.vtableMap = make(map[int]int64, 4)
+	}
+	if !im.vtablesCloned {
+		vtCopy := make([]backend.VTableDecl, len(im.unit.VTables))
+		copy(vtCopy, im.unit.VTables)
+		im.unit.VTables = vtCopy
+		im.vtablesCloned = true
+	}
+	svt := &srcPkg.VTables[srcIdx]
+	dst := backend.VTableDecl{
+		ConcreteSym:  srcPkg.Str(svt.ConcreteSym),
+		ConcreteType: im.remapType(srcPkg, pkgPath, svt.ConcreteType),
+		TypeHash:     svt.TypeHash,
+	}
+	if len(svt.AllMethodNames) > 0 {
+		dst.AllMethodNames = make([]string, len(svt.AllMethodNames))
+		for i, id := range svt.AllMethodNames {
+			dst.AllMethodNames[i] = srcPkg.Str(id)
+		}
+	}
+	if len(svt.AllMethodSyms) > 0 {
+		dst.AllMethodSyms = make([]string, len(svt.AllMethodSyms))
+		for i, id := range svt.AllMethodSyms {
+			dst.AllMethodSyms[i] = srcPkg.Str(id)
+		}
+	}
+	if len(svt.AllMethodDirectSyms) > 0 {
+		dst.AllMethodDirectSyms = make([]string, len(svt.AllMethodDirectSyms))
+		for i, id := range svt.AllMethodDirectSyms {
+			dst.AllMethodDirectSyms[i] = srcPkg.Str(id)
+		}
+	}
+	dstIdx := int64(len(im.unit.VTables))
+	im.unit.VTables = append(im.unit.VTables, dst)
+	pm.vtableMap[srcIdx] = dstIdx
+	return dstIdx
 }
 
 func (im *foreignTypeImporter) remapStr(srcPkg *hir.Package, pm *foreignPkgRemap, sid hir.StrID) hir.StrID {
@@ -623,9 +683,26 @@ func importCrossPkgInlines(
 		for i := range mfn.Values {
 			v := &mfn.Values[i]
 			switch v.Op {
+			case mir.OpMakeInterface:
+				// Allow empty-interface boxing (`any`, len(Methods) == 0, e.g. cold panic guards
+				// `panic("...")` / `panic(&ValueError{...})`) and i2e (-2); remap source vtable index below.
+				if item.coroBridge {
+					safeMIR = false
+				} else if v.AuxInt >= 0 {
+					if int(v.AuxInt) >= len(cand.pkg.VTables) || len(cand.pkg.VTables[v.AuxInt].Methods) != 0 {
+						safeMIR = false
+					}
+				} else if v.AuxInt != -1 && v.AuxInt != -2 {
+					safeMIR = false
+				}
+			case mir.OpPanic:
+				// Allowed on non-coro inline candidates (coroBridge stays panic-free).
+				if item.coroBridge {
+					safeMIR = false
+				}
 			case mir.OpCoroSuspend, mir.OpGoSpawn, mir.OpDeferPush, mir.OpDeferRun,
-				mir.OpMakeInterface, mir.OpTypeAssert, mir.OpMakeClosure,
-				mir.OpIfaceInvoke, mir.OpPanic, mir.OpRecover, mir.OpMapMake, mir.OpChanMake,
+				mir.OpTypeAssert, mir.OpMakeClosure,
+				mir.OpIfaceInvoke, mir.OpRecover, mir.OpMapMake, mir.OpChanMake,
 				mir.OpChanSend, mir.OpChanRecv, mir.OpChanSelect:
 				safeMIR = false
 			case mir.OpCallClosure:
@@ -723,6 +800,8 @@ func importCrossPkgInlines(
 				v.Type = fti.remapType(cand.pkg, cand.pkgPath, v.Type)
 				if v.Op == mir.OpCallClosure && v.AuxInt > 0 {
 					v.AuxInt = int64(fti.remapType(cand.pkg, cand.pkgPath, hir.TypeID(v.AuxInt)))
+				} else if v.Op == mir.OpMakeInterface && v.AuxInt >= 0 {
+					v.AuxInt = fti.remapEmptyVTable(cand.pkg, cand.pkgPath, int(v.AuxInt))
 				}
 				v.Line = shiftLine(v.Line)
 			}

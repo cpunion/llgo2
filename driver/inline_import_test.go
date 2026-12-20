@@ -193,3 +193,99 @@ func main() {
 		}
 	}
 }
+
+func TestCrossPkgInlineColdPanicAndEmptyIfaceVTable(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	td := t.TempDir()
+	src := `package main
+
+import (
+	"reflect"
+	"strings"
+)
+
+func walkVal(v reflect.Value) int64 {
+	switch v.Kind() {
+	case reflect.Int64:
+		return v.Int()
+	case reflect.Float64:
+		return int64(v.Float())
+	}
+	return 0
+}
+
+func buildStr(a string, b byte) string {
+	var sb strings.Builder
+	sb.WriteString(a)
+	sb.WriteByte(b)
+	return sb.String()
+}
+
+func main() {
+	println(walkVal(reflect.ValueOf(int64(42))), walkVal(reflect.ValueOf(3.5)), buildStr("hi", '!'))
+}
+`
+	if err := os.WriteFile(filepath.Join(td, "main.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(td, "go.mod"), []byte("module testcoldpanic\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ib := &inspectBackend{}
+	_, err = BuildModule(BuildModuleRequest{
+		ModuleDir:   td,
+		EntryPkg:    ".",
+		GOROOT:      runtime.GOROOT(),
+		Target:      spec,
+		Backend:     ib,
+		CacheDir:    filepath.Join(td, "cache"),
+		CompileOnly: true,
+		Opts:        backend.Options{OptLevel: backend.OptO3, EmitObject: true},
+	})
+	if err != nil {
+		t.Fatalf("BuildModule: %v", err)
+	}
+	u := ib.units["testcoldpanic"]
+	if u == nil {
+		t.Fatal("missing testcoldpanic unit")
+	}
+	low := lower.LowerUnit(u, lower.UnitOptions{
+		Ops:               lower.OpsOptions{OptLevel: backend.OptO3},
+		EnableSmallInline: true,
+		EnableGCShadow:    true,
+	})
+	checkNoCalls := func(fnName string, forbidden ...string) {
+		t.Helper()
+		forbid := make(map[string]bool, len(forbidden))
+		for _, s := range forbidden {
+			forbid[s] = true
+		}
+		found := false
+		for _, fn := range low.Funcs {
+			if fn.Name != fnName {
+				continue
+			}
+			found = true
+			if err := mir.Verify(fn); err != nil {
+				t.Fatalf("mir.Verify(%s): %v", fn.Name, err)
+			}
+			for i := range fn.Values {
+				v := &fn.Values[i]
+				if v.Op == mir.OpCall && forbid[v.AuxSym] {
+					t.Fatalf("expected %s to inline %s, but OpCall remained", fnName, v.AuxSym)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("missing lowered func %s", fnName)
+		}
+	}
+	checkNoCalls("testcoldpanic.walkVal",
+		"reflect.Value.Kind", "reflect.flag.kind", "reflect.Value.Int", "reflect.Value.Float")
+	checkNoCalls("testcoldpanic.buildStr",
+		"strings.(*Builder).WriteString", "strings.(*Builder).WriteByte",
+		"strings.(*Builder).copyCheck", "internal/abi.NoEscape")
+}

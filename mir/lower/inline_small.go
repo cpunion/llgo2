@@ -60,18 +60,27 @@ func inlineSmallFuncsInPlace(l *opsLowerer, optLevel backend.OptLevel) {
 				continue
 			}
 			cdecl := l.findDecl(caller.Name)
+			isAvailExtCaller := false
 			if cdecl != nil {
-				if cdecl.Synthetic || cdecl.AvailableExternally || cdecl.IsCoroResume || cdecl.HugeInit || cdecl.GiantSingleBB || cdecl.GiantSetjmp {
+				if cdecl.Synthetic || cdecl.IsCoroResume || cdecl.HugeInit || cdecl.GiantSingleBB || cdecl.GiantSetjmp {
 					continue
 				}
+				isAvailExtCaller = cdecl.AvailableExternally
 			}
 			if caller.IsCoroResume {
+				continue
+			}
+			if isAvailExtCaller && len(caller.Values) > maxLeafVals {
 				continue
 			}
 			if !callerHasEligibleCall(l, caller, cdecl, cands) {
 				continue
 			}
-			nf, did := inlineCallsIntoFunc(l, caller, cdecl, cands, maxAddPerCaller)
+			callerBudget := maxAddPerCaller
+			if isAvailExtCaller {
+				callerBudget = 128
+			}
+			nf, did := inlineCallsIntoFunc(l, caller, cdecl, cands, callerBudget)
 			if did && nf != nil {
 				nf = promoteFuncAllocasToSSA(l, nf, cdecl)
 				unit.Funcs[i] = nf
@@ -104,6 +113,7 @@ type smallInlineCand struct {
 	coroForcedSucc    map[int]mir.BlockID
 	deadEntryAllocSet map[mir.ValueID]bool
 	hasRTTIOp         bool
+	rttiParamMask     uint64 // bit k set iff OpParam(k) reaches an RTTI/GC-metadata-consuming op in callee
 	hasLoop           bool
 	closureParamMask  uint64 // bit k set iff callee invokes OpCallClosure on OpParam(k)
 	retParamIdx       int    // >= 0 if any non-panic return returns OpParam(idx) directly; -1 otherwise
@@ -859,9 +869,25 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 			v := &fn.Values[vid]
 			switch v.Op {
 			case mir.OpDeferPush, mir.OpDeferRun, mir.OpRecover, mir.OpCoroSuspend, mir.OpGoSpawn,
-				mir.OpHeapAlloc, mir.OpSliceMake, mir.OpSliceAppend, mir.OpSliceAppendSlice,
+				mir.OpSliceMake,
 				mir.OpStringConcat, mir.OpMapMake, mir.OpChanMake, mir.OpChanSend, mir.OpChanRecv, mir.OpChanSelect:
 				return nil
+			case mir.OpHeapAlloc:
+				// Allow cold panic-object allocations inside always-panicking blocks
+				// (e.g. `panic(&reflect.ValueError{...})` in reflect.Value.{Field,Int,Float}).
+				if !isPostPanic || isCoro {
+					return nil
+				}
+				hasRTTIOp = true
+			case mir.OpSliceAppend, mir.OpSliceAppendSlice:
+				// Allow small non-coro, non-loop append wrappers (e.g. strings.Builder.WriteByte/WriteString);
+				// count as 1 slow-path call and enforce RTTI preservation fail-closed.
+				if isCoro || hasLoop {
+					return nil
+				}
+				hasRTTIOp = true
+				nonLoweredCalls++
+				hasNonLoweredCallBlk[bi] = true
 			case mir.OpMakeClosure:
 				if isFreshCoro && v.AuxSym != "" && l.findDecl(v.AuxSym) == nil {
 					// Fail closed if cross-package $resume decl is not visible in this unit.
@@ -886,7 +912,7 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 					nArgs--
 				}
 				_, isLEBin := matchLittleEndianBinaryCall(l, fn, vid)
-				isUnreachTrap := (b.Term == mir.TermUnreachable || isPostPanic) && isNoReturnThrowSym(v.AuxSym)
+				isUnreachTrap := isPostPanic || (b.Term == mir.TermUnreachable && isNoReturnThrowSym(v.AuxSym))
 				if !isUnreachTrap && !(v.Op == mir.OpCall && (isMathBitcastSym(v.AuxSym) || isLEBin || l.isLoweredAtomicOrRuntimeCall(v.Op, v.AuxSym, nArgs))) {
 					nonLoweredCalls++
 					hasNonLoweredCallBlk[bi] = true
@@ -1100,6 +1126,17 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 		return nil
 	}
 
+	var rttiParamMask uint64
+	if hasRTTIOp && l.unit.RTTILowered {
+		calSens := computeRTTISensitiveVals(fn, l)
+		for _, vid := range fn.Blocks[0].Values {
+			v := &fn.Values[vid]
+			if v.Op == mir.OpParam && v.AuxInt >= 0 && v.AuxInt < 64 && int(vid) < len(calSens) && calSens[vid] {
+				rttiParamMask |= uint64(1) << uint(v.AuxInt)
+			}
+		}
+	}
+
 	isTinyLeaf := !hasLoop && !isFreshCoro && nonLoweredCalls == 0 && len(entryAllocs) <= 4 && totalAllocBytes <= 48 &&
 		len(fn.Values) <= 64 && nonUnreachBlks <= 10
 
@@ -1123,6 +1160,7 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 		freshVals:         freshVals,
 		coroForcedSucc:    coroForcedSucc,
 		hasRTTIOp:         hasRTTIOp,
+		rttiParamMask:     rttiParamMask,
 		hasLoop:           hasLoop,
 		closureParamMask:  closureParamMask,
 		retParamIdx:       retParamIdx,
@@ -1490,6 +1528,9 @@ func canInlineCallSite(l *opsLowerer, caller *mir.Func, cdecl *backend.FuncDecl,
 	if cand == nil {
 		return nil
 	}
+	if cdecl != nil && cdecl.AvailableExternally && !cand.isTinyLeaf {
+		return nil
+	}
 	if cand.isClosure != isClosureCall {
 		return nil
 	}
@@ -1539,10 +1580,11 @@ func canInlineCallSite(l *opsLowerer, caller *mir.Func, cdecl *backend.FuncDecl,
 		}
 		pTid := cand.paramTids[k]
 		if pTid != 0 {
-			if !typesCompatForInline(l, argTid, pTid, cand.hasRTTIOp) {
+			paramNeedsRTTI := k < 64 && (cand.rttiParamMask&(uint64(1)<<uint(k))) != 0
+			if !typesCompatForInline(l, argTid, pTid, paramNeedsRTTI) {
 				return nil
 			}
-			if cand.hasRTTIOp && !rttiMetaPreserved(l, argTid, pTid, nil) {
+			if paramNeedsRTTI && !rttiMetaPreserved(l, argTid, pTid, nil) {
 				return nil
 			}
 		}
@@ -1558,7 +1600,7 @@ func canInlineCallSite(l *opsLowerer, caller *mir.Func, cdecl *backend.FuncDecl,
 			return nil
 		}
 		for i, rt := range cand.retTids {
-			if !typesCompatForInline(l, ctd.Fields[i].Type, rt, cand.hasRTTIOp) {
+			if !typesCompatForInline(l, ctd.Fields[i].Type, rt, needRetRTTI) {
 				return nil
 			}
 			if needRetRTTI && !rttiMetaPreserved(l, rt, ctd.Fields[i].Type, nil) {
@@ -1573,7 +1615,7 @@ func canInlineCallSite(l *opsLowerer, caller *mir.Func, cdecl *backend.FuncDecl,
 		return nil
 	}
 	if !callIsVoid {
-		if !typesCompatForInline(l, v.Type, cand.retTid, cand.hasRTTIOp) {
+		if !typesCompatForInline(l, v.Type, cand.retTid, needRetRTTI) {
 			return nil
 		}
 		if needRetRTTI && !rttiMetaPreserved(l, cand.retTid, v.Type, nil) {
@@ -1618,8 +1660,18 @@ func matchStatelessClosureCall(l *opsLowerer, fn *mir.Func, vid mir.ValueID) (st
 	return mkSym, true
 }
 
+func funcHasDeferPrologue(fn *mir.Func) bool {
+	for i := range fn.Values {
+		switch fn.Values[i].Op {
+		case mir.OpDeferPush, mir.OpDeferRun, mir.OpRecover:
+			return true
+		}
+	}
+	return false
+}
+
 func callerHasEligibleCall(l *opsLowerer, caller *mir.Func, cdecl *backend.FuncDecl, cands map[string]*smallInlineCand) bool {
-	hasDefer := funcHasDeferOrEHOp(caller)
+	hasDefer := funcHasDeferPrologue(caller)
 	rttiSens := computeRTTISensitiveVals(caller, l)
 	for bi := range caller.Blocks {
 		for _, vid := range caller.Blocks[bi].Values {
@@ -1641,7 +1693,7 @@ func callerHasEligibleCall(l *opsLowerer, caller *mir.Func, cdecl *backend.FuncD
 }
 
 func inlineCallsIntoFunc(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, cands map[string]*smallInlineCand, maxAdd int) (*mir.Func, bool) {
-	hasDefer := funcHasDeferOrEHOp(orig)
+	hasDefer := funcHasDeferPrologue(orig)
 	rttiSens := computeRTTISensitiveVals(orig, l)
 	rw := newFuncRewriter(l, orig, decl, false)
 	addedVals := 0
