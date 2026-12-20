@@ -250,6 +250,19 @@ type hoistPushEdge struct {
 	to   int
 }
 
+type fieldStoreKey struct {
+	alloc mir.ValueID
+	field int64
+}
+
+type rootUnwrapCtx struct {
+	nonGCAlloc          map[mir.ValueID]bool
+	singleStoreSrc      map[mir.ValueID]mir.ValueID
+	singleFieldStoreSrc map[fieldStoreKey]mir.ValueID
+	fieldInitZeroAllocs map[mir.ValueID]bool
+	immArgs             map[mir.ValueID]bool
+}
+
 // gcShadowPlan holds all per-function analysis results shared across the
 // liveness, coloring, shrink-wrapping, dirty-slot, and IR-rewriting stages.
 type gcShadowPlan struct {
@@ -272,12 +285,14 @@ type gcShadowPlan struct {
 	b0HasPred      bool
 
 	// Stage 1: safepoints & unescaped allocas.
-	hasSafepoint   bool
-	callsSetjmp    bool
-	isSafepoint    []bool
-	safepoints     []mir.ValueID
-	nonGCAlloc     map[mir.ValueID]bool
-	singleStoreSrc map[mir.ValueID]mir.ValueID
+	hasSafepoint        bool
+	callsSetjmp         bool
+	isSafepoint         []bool
+	safepoints          []mir.ValueID
+	nonGCAlloc          map[mir.ValueID]bool
+	singleStoreSrc      map[mir.ValueID]mir.ValueID
+	singleFieldStoreSrc map[fieldStoreKey]mir.ValueID
+	fieldInitZeroAllocs map[mir.ValueID]bool
 
 	// Stage 2: ranged alloca roots.
 	ranges            []shadowRangeRoot
@@ -314,6 +329,9 @@ type gcShadowPlan struct {
 	lazyPushAt        map[mir.ValueID]lazySiteInfo
 	hoistPushAtEnd    map[int]lazySiteInfo
 	hoistPushOnEdge   map[hoistPushEdge]lazySiteInfo
+	hoistStoresAtEnd  map[int][]coloredExtract
+	hoistStoresOnEdge map[hoistPushEdge][]coloredExtract
+	skipLazyStoreAtSP map[mir.ValueID]map[int]bool // sp -> set of hoisted slotIdx to skip
 	retLazyInfo       map[int]lazySiteInfo
 	nullSlotsBefore   map[mir.ValueID][]uint64
 }

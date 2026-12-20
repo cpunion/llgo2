@@ -359,7 +359,8 @@ func promoteUnsafeAllocasForStackless(fn *mir.Func, pkg *hir.Package, sites []mi
 				"runtime.mapassign_fast64", "runtime.mapassign_faststr",
 				"runtime.mapdelete", "runtime.mapdelete_fast32",
 				"runtime.mapdelete_fast64", "runtime.mapdelete_faststr",
-				"runtime.llgo2MapIterNext":
+				"runtime.llgo2MapIterNext",
+				"internal/runtime/maps.(*Iter).Next":
 				return true
 			}
 		}

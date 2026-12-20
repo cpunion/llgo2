@@ -390,6 +390,11 @@ func (rw *funcRewriter) rewrite() *mir.Func {
 			v := &orig.Values[vid]
 			rw.curLine = v.Line
 
+			// Skip values elided by fused lowering (e.g. map-iter range-header extracts).
+			if rw.elidedValues[vid] {
+				continue
+			}
+
 			// Skip elided large-aggregate OpLoads (their consumers read elidedLoadSrc directly).
 			if v.Op == mir.OpLoad {
 				if _, elided := rw.elidedLoadSrc[vid]; elided {
@@ -548,11 +553,20 @@ func (rw *funcRewriter) rewrite() *mir.Func {
 					rw.copyOp(vid, v, origArgs)
 				}
 
+			case mir.OpMapIterNext:
+				res := rw.lowerMapIterNext(vid, v, origArgs)
+				if res != mir.NoValue {
+					rw.valMap[vid] = res
+				}
+				if _, isSplit := rw.splitMem[vid]; !isSplit {
+					rw.memMap[vid] = rw.curMem
+				}
+
 			case mir.OpStringLen, mir.OpStringConcat, mir.OpStringEq,
 				mir.OpSliceIndex, mir.OpSliceElemAddr, mir.OpSliceCap,
 				mir.OpSliceMake, mir.OpSliceAppend, mir.OpSliceSub, mir.OpSliceAppendSlice,
 				mir.OpMapMake, mir.OpMapSet, mir.OpMapGet, mir.OpMapDelete, mir.OpMapLen,
-				mir.OpMapIterInit, mir.OpMapIterNext,
+				mir.OpMapIterInit,
 				mir.OpChanMake, mir.OpChanSend, mir.OpChanRecv,
 				mir.OpChanTrySend, mir.OpChanTryRecv, mir.OpChanSelect, mir.OpChanClose,
 				mir.OpCoroSuspend,

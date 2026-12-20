@@ -242,7 +242,7 @@ func stripPtrBase(l *opsLowerer, orig *mir.Func, vid mir.ValueID) mir.ValueID {
 	return cur
 }
 
-func unwrapRootCore(l *opsLowerer, orig *mir.Func, vid mir.ValueID, path []int64, nonGCAlloc map[mir.ValueID]bool, singleStoreSrc map[mir.ValueID]mir.ValueID, immArgs map[mir.ValueID]bool) (mir.ValueID, []int64) {
+func unwrapRootCore(l *opsLowerer, orig *mir.Func, vid mir.ValueID, path []int64, ctx rootUnwrapCtx) (mir.ValueID, []int64) {
 	cur := vid
 	curPath := path
 	for step := 0; step < 32; step++ {
@@ -256,18 +256,43 @@ func unwrapRootCore(l *opsLowerer, orig *mir.Func, vid mir.ValueID, path []int64
 		args := orig.ValueArgs(cur)
 		if v.Op == mir.OpLoad && (v.Flags&mir.FlagVolatile) == 0 && len(args) >= 1 {
 			ptr := args[0]
-			if nonGCAlloc != nil && nonGCAlloc[ptr] {
+			if ctx.nonGCAlloc != nil && ctx.nonGCAlloc[ptr] {
 				return mir.NoValue, nil
 			}
-			if singleStoreSrc != nil {
-				if src, ok := singleStoreSrc[ptr]; ok && src != cur {
+			if ctx.singleStoreSrc != nil {
+				if src, ok := ctx.singleStoreSrc[ptr]; ok && src != cur {
 					cur = src
 					continue
 				}
 			}
+			if ctx.singleFieldStoreSrc != nil || ctx.fieldInitZeroAllocs != nil {
+				if len(curPath) >= 1 {
+					if src, ok := ctx.singleFieldStoreSrc[fieldStoreKey{alloc: ptr, field: curPath[0]}]; ok && src != cur {
+						cur = src
+						curPath = curPath[1:]
+						continue
+					}
+					if ctx.fieldInitZeroAllocs != nil && ctx.fieldInitZeroAllocs[ptr] {
+						return mir.NoValue, nil
+					}
+				} else if int(ptr) >= 0 && int(ptr) < len(orig.Values) && orig.Values[ptr].Op == mir.OpFieldAddr {
+					faArgs := orig.ValueArgs(ptr)
+					if len(faArgs) >= 1 {
+						a := faArgs[0]
+						fi := orig.Values[ptr].AuxInt
+						if src, ok := ctx.singleFieldStoreSrc[fieldStoreKey{alloc: a, field: fi}]; ok && src != cur {
+							cur = src
+							continue
+						}
+						if ctx.fieldInitZeroAllocs != nil && ctx.fieldInitZeroAllocs[a] {
+							return mir.NoValue, nil
+						}
+					}
+				}
+			}
 			base := stripPtrBase(l, orig, ptr)
 			if int(base) >= 0 && int(base) < len(orig.Values) {
-				if immArgs != nil && immArgs[base] {
+				if ctx.immArgs != nil && ctx.immArgs[base] {
 					return mir.NoValue, nil
 				}
 				if orig.Values[base].Op == mir.OpGlobalAddr {
@@ -349,8 +374,8 @@ func unwrapRootCore(l *opsLowerer, orig *mir.Func, vid mir.ValueID, path []int64
 	return cur, curPath
 }
 
-func isAllNonGCOrBorrowed(l *opsLowerer, orig *mir.Func, vid mir.ValueID, path []int64, nonGCAlloc map[mir.ValueID]bool, singleStoreSrc map[mir.ValueID]mir.ValueID, immArgs map[mir.ValueID]bool, visited map[rootKey]bool) bool {
-	cur, curPath := unwrapRootCore(l, orig, vid, path, nonGCAlloc, singleStoreSrc, immArgs)
+func isAllNonGCOrBorrowed(l *opsLowerer, orig *mir.Func, vid mir.ValueID, path []int64, ctx rootUnwrapCtx, visited map[rootKey]bool) bool {
+	cur, curPath := unwrapRootCore(l, orig, vid, path, ctx)
 	if cur == mir.NoValue {
 		return true
 	}
@@ -364,15 +389,15 @@ func isAllNonGCOrBorrowed(l *opsLowerer, orig *mir.Func, vid mir.ValueID, path [
 	switch v.Op {
 	case mir.OpSelect:
 		if len(args) >= 3 {
-			return isAllNonGCOrBorrowed(l, orig, args[1], curPath, nonGCAlloc, singleStoreSrc, immArgs, visited) &&
-				isAllNonGCOrBorrowed(l, orig, args[2], curPath, nonGCAlloc, singleStoreSrc, immArgs, visited)
+			return isAllNonGCOrBorrowed(l, orig, args[1], curPath, ctx, visited) &&
+				isAllNonGCOrBorrowed(l, orig, args[2], curPath, ctx, visited)
 		}
 	case mir.OpPhi:
 		if (v.Flags&mir.FlagIsMem) != 0 || len(args) == 0 {
 			return false
 		}
 		for _, a := range args {
-			if !isAllNonGCOrBorrowed(l, orig, a, curPath, nonGCAlloc, singleStoreSrc, immArgs, visited) {
+			if !isAllNonGCOrBorrowed(l, orig, a, curPath, ctx, visited) {
 				return false
 			}
 		}
@@ -387,7 +412,7 @@ func isAllNonGCOrBorrowed(l *opsLowerer, orig *mir.Func, vid mir.ValueID, path [
 // pointer phi(OpPtrIndex(slice.ptr, pc0), OpPtrIndex(slice.ptr, pc1)) -> slice.ptr).
 // When all paths agree on one base that dominates cur, cur is provably kept alive
 // by that already-rooted base object, eliminating redundant in-loop GC slot stores.
-func unwrapHomogeneousBase(l *opsLowerer, orig *mir.Func, cur mir.ValueID, curPath []int64, nonGCAlloc map[mir.ValueID]bool, singleStoreSrc map[mir.ValueID]mir.ValueID, immArgs map[mir.ValueID]bool, idom []int, posOf []int) (mir.ValueID, []int64, bool) {
+func unwrapHomogeneousBase(l *opsLowerer, orig *mir.Func, cur mir.ValueID, curPath []int64, ctx rootUnwrapCtx, idom []int, posOf []int) (mir.ValueID, []int64, bool) {
 	if len(idom) == 0 {
 		return mir.NoValue, nil, false
 	}
@@ -400,7 +425,7 @@ func unwrapHomogeneousBase(l *opsLowerer, orig *mir.Func, cur mir.ValueID, curPa
 
 	var walk func(vid mir.ValueID, path []int64) bool
 	walk = func(vid mir.ValueID, path []int64) bool {
-		c, cp := unwrapRootCore(l, orig, vid, path, nonGCAlloc, singleStoreSrc, immArgs)
+		c, cp := unwrapRootCore(l, orig, vid, path, ctx)
 		if c == mir.NoValue {
 			return true // non-GC / nil / caller-rooted branch adds no distinct GC object
 		}
@@ -478,17 +503,17 @@ func unwrapHomogeneousBase(l *opsLowerer, orig *mir.Func, cur mir.ValueID, curPa
 // rooted args, constant globals, and all-non-GC or homogeneous-base OpSelect/OpPhi)
 // back to their canonical dominating base SSA value + field path.
 // Returns (mir.NoValue, nil) if the root is provably non-GC or caller-borrowed.
-func unwrapRoot(l *opsLowerer, orig *mir.Func, vid mir.ValueID, path []int64, nonGCAlloc map[mir.ValueID]bool, singleStoreSrc map[mir.ValueID]mir.ValueID, immArgs map[mir.ValueID]bool, idom []int, posOf []int) (mir.ValueID, []int64) {
-	cur, curPath := unwrapRootCore(l, orig, vid, path, nonGCAlloc, singleStoreSrc, immArgs)
+func unwrapRoot(l *opsLowerer, orig *mir.Func, vid mir.ValueID, path []int64, ctx rootUnwrapCtx, idom []int, posOf []int) (mir.ValueID, []int64) {
+	cur, curPath := unwrapRootCore(l, orig, vid, path, ctx)
 	if cur == mir.NoValue {
 		return mir.NoValue, nil
 	}
 	op := orig.Values[cur].Op
 	if op == mir.OpSelect || op == mir.OpPhi {
-		if isAllNonGCOrBorrowed(l, orig, cur, curPath, nonGCAlloc, singleStoreSrc, immArgs, make(map[rootKey]bool, 8)) {
+		if isAllNonGCOrBorrowed(l, orig, cur, curPath, ctx, make(map[rootKey]bool, 8)) {
 			return mir.NoValue, nil
 		}
-		if baseVid, basePath, ok := unwrapHomogeneousBase(l, orig, cur, curPath, nonGCAlloc, singleStoreSrc, immArgs, idom, posOf); ok {
+		if baseVid, basePath, ok := unwrapHomogeneousBase(l, orig, cur, curPath, ctx, idom, posOf); ok {
 			return baseVid, basePath
 		}
 	}

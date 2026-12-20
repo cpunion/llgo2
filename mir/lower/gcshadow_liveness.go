@@ -101,6 +101,8 @@ func (p *gcShadowPlan) analyzeSafepoints() bool {
 func (p *gcShadowPlan) analyzeNonGCAllocs() {
 	p.nonGCAlloc = make(map[mir.ValueID]bool)
 	p.singleStoreSrc = make(map[mir.ValueID]mir.ValueID)
+	p.singleFieldStoreSrc = make(map[fieldStoreKey]mir.ValueID)
+	p.fieldInitZeroAllocs = make(map[mir.ValueID]bool)
 	if !p.hasSafepoint || p.callsSetjmp {
 		return
 	}
@@ -109,10 +111,28 @@ func (p *gcShadowPlan) analyzeNonGCAllocs() {
 		pos int
 		src mir.ValueID
 	}
+	type fieldStoreSite struct {
+		bi  int
+		pos int
+		fi  int64
+		src mir.ValueID
+	}
+	type loadSite struct {
+		bi  int
+		pos int
+	}
+	type fieldAddrRef struct {
+		alloc mir.ValueID
+		fi    int64
+	}
 	isCandAlloc := make(map[mir.ValueID]bool)
+	isStructCand := make(map[mir.ValueID]int) // alloc -> num struct fields
 	escapedAlloc := make(map[mir.ValueID]bool)
 	allocStores := make(map[mir.ValueID][]allocStoreSite)
-	allocLoadsInB0 := make(map[mir.ValueID][]int)
+	fieldStores := make(map[mir.ValueID][]fieldStoreSite)
+	allocLoads := make(map[mir.ValueID][]loadSite)
+	fieldAddrOf := make(map[mir.ValueID]fieldAddrRef)
+
 	for bi := 0; bi < p.nBlks; bi++ {
 		for _, vid := range p.orig.Blocks[bi].Values {
 			v := &p.orig.Values[vid]
@@ -129,21 +149,54 @@ func (p *gcShadowPlan) analyzeNonGCAllocs() {
 				continue
 			}
 			isCandAlloc[vid] = true
+			if td := p.l.typeDesc(v.Type); td != nil && td.Kind == hir.TypeStruct && len(td.Fields) > 0 {
+				isStructCand[vid] = len(td.Fields)
+			}
 		}
 	}
 	if len(isCandAlloc) == 0 {
 		return
 	}
+	// Pre-pass: identify single-level OpFieldAddr(candStructAlloc, fi) values.
+	for bi := 0; bi < p.nBlks; bi++ {
+		for _, vid := range p.orig.Blocks[bi].Values {
+			v := &p.orig.Values[vid]
+			if v.Op != mir.OpFieldAddr {
+				continue
+			}
+			args := p.orig.ValueArgs(vid)
+			if len(args) < 1 {
+				continue
+			}
+			a := args[0]
+			if nFields, ok := isStructCand[a]; ok && v.AuxInt >= 0 && int(v.AuxInt) < nFields {
+				fieldAddrOf[vid] = fieldAddrRef{alloc: a, fi: v.AuxInt}
+			}
+		}
+	}
 	for bi := 0; bi < p.nBlks; bi++ {
 		b := &p.orig.Blocks[bi]
-		if b.RetVal != mir.NoValue && isCandAlloc[b.RetVal] {
-			escapedAlloc[b.RetVal] = true
+		if b.RetVal != mir.NoValue {
+			if isCandAlloc[b.RetVal] {
+				escapedAlloc[b.RetVal] = true
+			}
+			if fa, ok := fieldAddrOf[b.RetVal]; ok {
+				escapedAlloc[fa.alloc] = true
+			}
 		}
-		if b.Cond != mir.NoValue && isCandAlloc[b.Cond] {
-			escapedAlloc[b.Cond] = true
+		if b.Cond != mir.NoValue {
+			if isCandAlloc[b.Cond] {
+				escapedAlloc[b.Cond] = true
+			}
+			if fa, ok := fieldAddrOf[b.Cond]; ok {
+				escapedAlloc[fa.alloc] = true
+			}
 		}
 		for pos, vid := range b.Values {
 			v := &p.orig.Values[vid]
+			if v.Op == mir.OpPhi && (v.Flags&mir.FlagIsMem) != 0 {
+				continue
+			}
 			args := p.orig.ValueArgs(vid)
 			nData := len(args)
 			if v.Op.RequiresMem() && nData > 0 {
@@ -151,47 +204,164 @@ func (p *gcShadowPlan) analyzeNonGCAllocs() {
 			}
 			for k := 0; k < nData; k++ {
 				a := args[k]
-				if !isCandAlloc[a] || escapedAlloc[a] {
-					continue
-				}
-				if v.Op == mir.OpLoad && k == 0 && (v.Flags&mir.FlagVolatile) == 0 {
-					if bi == 0 {
-						allocLoadsInB0[a] = append(allocLoadsInB0[a], pos)
+				if isCandAlloc[a] && !escapedAlloc[a] {
+					if v.Op == mir.OpLoad && k == 0 && (v.Flags&mir.FlagVolatile) == 0 {
+						allocLoads[a] = append(allocLoads[a], loadSite{bi: bi, pos: pos})
+						continue
 					}
+					if v.Op == mir.OpStore && k == 0 && (v.Flags&mir.FlagVolatile) == 0 && len(args) >= 2 && args[1] != a {
+						allocStores[a] = append(allocStores[a], allocStoreSite{bi: bi, pos: pos, src: args[1]})
+						continue
+					}
+					if v.Op == mir.OpFieldAddr && k == 0 {
+						if _, ok := fieldAddrOf[vid]; ok {
+							continue
+						}
+					}
+					escapedAlloc[a] = true
 					continue
 				}
-				if v.Op == mir.OpStore && k == 0 && (v.Flags&mir.FlagVolatile) == 0 && len(args) >= 2 && args[1] != a {
-					allocStores[a] = append(allocStores[a], allocStoreSite{bi: bi, pos: pos, src: args[1]})
-					continue
+				if fa, ok := fieldAddrOf[a]; ok && !escapedAlloc[fa.alloc] {
+					if v.Op == mir.OpLoad && k == 0 && (v.Flags&mir.FlagVolatile) == 0 {
+						allocLoads[fa.alloc] = append(allocLoads[fa.alloc], loadSite{bi: bi, pos: pos})
+						continue
+					}
+					if v.Op == mir.OpStore && k == 0 && (v.Flags&mir.FlagVolatile) == 0 && len(args) >= 2 && args[1] != fa.alloc && args[1] != a {
+						fieldStores[fa.alloc] = append(fieldStores[fa.alloc], fieldStoreSite{bi: bi, pos: pos, fi: fa.fi, src: args[1]})
+						continue
+					}
+					escapedAlloc[fa.alloc] = true
 				}
-				escapedAlloc[a] = true
 			}
 		}
 	}
+
+	var idom []int
+	getIDom := func() []int {
+		if idom == nil {
+			_, _, idom = computeReachableDomTree(p.orig)
+		}
+		return idom
+	}
+
 	for a := range isCandAlloc {
 		if escapedAlloc[a] {
 			continue
 		}
 		sts := allocStores[a]
-		if len(sts) == 0 {
+		fsts := fieldStores[a]
+		if len(sts) == 0 && len(fsts) == 0 {
 			p.nonGCAlloc[a] = true
 			continue
 		}
-		if !p.b0HasPred && len(sts) == 1 && sts[0].bi == 0 {
-			okOrder := true
-			stPos := sts[0].pos
-			for _, lp := range allocLoadsInB0[a] {
-				if lp <= stPos {
-					okOrder = false
+		if len(fsts) == 0 {
+			if !p.b0HasPred && len(sts) == 1 && sts[0].bi == 0 {
+				okOrder := true
+				stPos := sts[0].pos
+				for _, ls := range allocLoads[a] {
+					if ls.bi == 0 && ls.pos <= stPos {
+						okOrder = false
+						break
+					}
+				}
+				if okOrder && p.blkOf[sts[0].src] == 0 && p.posOf[sts[0].src] < stPos {
+					p.singleStoreSrc[a] = sts[0].src
+				}
+			}
+			continue
+		}
+		if len(sts) > 0 {
+			// Mixed whole-struct and per-field stores: stay conservative.
+			continue
+		}
+		// Per-field initialized struct alloca (e.g. Go struct literal `T{A: ..., P: p}`):
+		// Verify <= 1 store per field, all stores and loads occur in the same single
+		// block `sameBlk` with every store strictly preceding every load, ZERO
+		// safepoints between the first store and last load (so the alloca itself is
+		// never live across a safepoint), and every stored source dominates `sameBlk`.
+		seenField := make(map[int64]bool, len(fsts))
+		dupField := false
+		sameBlk := fsts[0].bi
+		allStoresSameBlk := true
+		minStorePos := fsts[0].pos
+		maxStorePos := fsts[0].pos
+		for _, st := range fsts {
+			if seenField[st.fi] {
+				dupField = true
+				break
+			}
+			seenField[st.fi] = true
+			if st.bi != sameBlk {
+				allStoresSameBlk = false
+			}
+			if st.pos < minStorePos {
+				minStorePos = st.pos
+			}
+			if st.pos > maxStorePos {
+				maxStorePos = st.pos
+			}
+		}
+		if dupField || !allStoresSameBlk {
+			continue
+		}
+		loads := allocLoads[a]
+		okFieldInit := len(loads) > 0
+		maxLoadPos := -1
+		for _, ls := range loads {
+			if ls.bi != sameBlk || ls.pos <= maxStorePos {
+				okFieldInit = false
+				break
+			}
+			if ls.pos > maxLoadPos {
+				maxLoadPos = ls.pos
+			}
+		}
+		if okFieldInit {
+			// Ensure no safepoint intervenes between the first store and last load.
+			blkVals := p.orig.Blocks[sameBlk].Values
+			for pos := minStorePos + 1; pos < maxLoadPos && pos < len(blkVals); pos++ {
+				if p.isSafepoint[blkVals[pos]] {
+					okFieldInit = false
 					break
 				}
 			}
-			if okOrder && p.blkOf[sts[0].src] == 0 && p.posOf[sts[0].src] < stPos {
-				p.singleStoreSrc[a] = sts[0].src
+		}
+		if okFieldInit {
+			fnIDom := getIDom()
+			for _, st := range fsts {
+				srcBB := p.blkOf[st.src]
+				if srcBB < 0 {
+					okFieldInit = false
+					break
+				}
+				if srcBB == sameBlk {
+					if p.posOf[st.src] >= st.pos {
+						okFieldInit = false
+						break
+					}
+				} else if !blockDominates(fnIDom, srcBB, sameBlk) {
+					okFieldInit = false
+					break
+				}
+			}
+		}
+		if okFieldInit {
+			for _, st := range fsts {
+				p.singleFieldStoreSrc[fieldStoreKey{alloc: a, field: st.fi}] = st.src
+			}
+			if (p.orig.Values[a].Flags & mir.FlagNoZeroInit) == 0 {
+				p.fieldInitZeroAllocs[a] = true
 			}
 		}
 	}
 	immArgs := collectImmutableRootedArgs(p.l, p.orig, p.decl)
+	ctx := rootUnwrapCtx{
+		nonGCAlloc:          p.nonGCAlloc,
+		singleStoreSrc:      p.singleStoreSrc,
+		singleFieldStoreSrc: p.singleFieldStoreSrc,
+		fieldInitZeroAllocs: p.fieldInitZeroAllocs,
+		immArgs:             immArgs,
+	}
 	// Fixpoint: mark unescaped allocas whose every stored value unwraps to non-GC / OpParam.
 	valAllNonGC := func(valVid mir.ValueID) bool {
 		if int(valVid) < 0 || int(valVid) >= p.nVals {
@@ -202,12 +372,12 @@ func (p *gcShadowPlan) analyzeNonGCAllocs() {
 		}
 		vv := &p.orig.Values[valVid]
 		if isAddrProducingOp(vv.Op) {
-			b, _ := unwrapRoot(p.l, p.orig, valVid, nil, p.nonGCAlloc, p.singleStoreSrc, immArgs, nil, p.posOf)
+			b, _ := unwrapRoot(p.l, p.orig, valVid, nil, ctx, nil, p.posOf)
 			return b == mir.NoValue
 		}
 		paths := collectSSAPtrPaths(p.l, vv.Type, p.ptrPathsCache)
 		for _, pt := range paths {
-			b, _ := unwrapRoot(p.l, p.orig, valVid, pt, p.nonGCAlloc, p.singleStoreSrc, immArgs, nil, p.posOf)
+			b, _ := unwrapRoot(p.l, p.orig, valVid, pt, ctx, nil, p.posOf)
 			if b != mir.NoValue {
 				return false
 			}
@@ -220,11 +390,24 @@ func (p *gcShadowPlan) analyzeNonGCAllocs() {
 			if escapedAlloc[a] || p.nonGCAlloc[a] {
 				continue
 			}
+			sts := allocStores[a]
+			fsts := fieldStores[a]
+			if len(fsts) > 0 && (p.orig.Values[a].Flags&mir.FlagNoZeroInit) != 0 {
+				continue
+			}
 			allNon := true
-			for _, st := range allocStores[a] {
+			for _, st := range sts {
 				if !valAllNonGC(st.src) {
 					allNon = false
 					break
+				}
+			}
+			if allNon {
+				for _, st := range fsts {
+					if !valAllNonGC(st.src) {
+						allNon = false
+						break
+					}
 				}
 			}
 			if allNon {
@@ -260,6 +443,9 @@ func (p *gcShadowPlan) collectShadowRanges() {
 					continue
 				}
 				if _, isSingle := p.singleStoreSrc[vid]; isSingle {
+					continue
+				}
+				if p.fieldInitZeroAllocs[vid] {
 					continue
 				}
 				pd, bm := p.l.typeGC(v.Type)
@@ -303,8 +489,15 @@ func (p *gcShadowPlan) collectCanonicalRoots() {
 	p.termUses = make([][]int, p.nBlks)
 
 	immArgs := collectImmutableRootedArgs(p.l, p.orig, p.decl)
+	ctx := rootUnwrapCtx{
+		nonGCAlloc:          p.nonGCAlloc,
+		singleStoreSrc:      p.singleStoreSrc,
+		singleFieldStoreSrc: p.singleFieldStoreSrc,
+		fieldInitZeroAllocs: p.fieldInitZeroAllocs,
+		immArgs:             immArgs,
+	}
 	getOrAddRoot := func(vid mir.ValueID, path []int64) int {
-		baseVid, basePath := unwrapRoot(p.l, p.orig, vid, path, p.nonGCAlloc, p.singleStoreSrc, immArgs, fnIDom, p.posOf)
+		baseVid, basePath := unwrapRoot(p.l, p.orig, vid, path, ctx, fnIDom, p.posOf)
 		if baseVid == mir.NoValue {
 			return -1
 		}

@@ -430,8 +430,12 @@ func (em *gcShadowEmitter) emitPreSafepoint(vid mir.ValueID) (didPreMem bool, sc
 	}
 	if p.useLazyPush && p.sinkLazyStores {
 		if exts := p.liveExtsBySP[vid]; len(exts) > 0 {
-			didPreMem = true
+			skipSlots := p.skipLazyStoreAtSP[vid]
 			for _, ex := range exts {
+				if skipSlots[ex.slotIdx] {
+					continue
+				}
+				didPreMem = true
 				em.emitStoreExtract(ex, em.rw.dataArg(ex.origVid))
 			}
 		}
@@ -639,13 +643,23 @@ func (em *gcShadowEmitter) rewriteBlock(bi int) {
 	}
 
 	if p.needFrame && em.pushedEntry && p.useLazyPush {
+		didHoistEnd := false
 		if hp, ok := p.hoistPushAtEnd[bi]; ok {
 			em.emitLazyPushAtCurBlk(hp, true)
+			didHoistEnd = true
+		}
+		if exts := p.hoistStoresAtEnd[bi]; len(exts) > 0 {
+			for _, ex := range exts {
+				em.emitStoreExtract(ex, em.rw.dataArg(ex.origVid))
+			}
+			didHoistEnd = true
+		}
+		if didHoistEnd {
 			if lastMemOrig != mir.NoValue {
 				em.rw.memMap[lastMemOrig] = em.rw.curMem
 			} else {
 				if em.hoistEndNoOrigMem == nil {
-					em.hoistEndNoOrigMem = make(map[int]bool, len(p.hoistPushAtEnd))
+					em.hoistEndNoOrigMem = make(map[int]bool, len(p.hoistPushAtEnd)+len(p.hoistStoresAtEnd))
 				}
 				em.hoistEndNoOrigMem[bi] = true
 			}
@@ -764,6 +778,12 @@ func (em *gcShadowEmitter) applyHoistPushEdges(nf *mir.Func) {
 			em.rw.curLine = nf.Values[lastV].Line
 		}
 		endBB := em.emitLazyPushAtCurBlk(info, false)
+		if exts := p.hoistStoresOnEdge[e]; len(exts) > 0 {
+			em.rw.curBlk = endBB
+			for _, ex := range exts {
+				em.emitStoreExtract(ex, em.rw.dataArg(ex.origVid))
+			}
+		}
 		endMem := em.rw.curMem
 
 		nf.Blocks[endBB].Term = mir.TermJump

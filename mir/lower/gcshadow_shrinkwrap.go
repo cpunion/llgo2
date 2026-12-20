@@ -1,6 +1,10 @@
 package lower
 
-import "github.com/xgo-dev/llgo2/mir"
+import (
+	"sort"
+
+	"github.com/xgo-dev/llgo2/mir"
+)
 
 // Stage 6: Fast-path shrink-wrapping analysis (lazyPush + loop preheader
 // hoisting + scopedPushPop + sinkLazyStores).
@@ -9,6 +13,9 @@ func (p *gcShadowPlan) analyzeLazyShrinkWrap() {
 	p.lazyPushAt = make(map[mir.ValueID]lazySiteInfo)
 	p.hoistPushAtEnd = make(map[int]lazySiteInfo)
 	p.hoistPushOnEdge = make(map[hoistPushEdge]lazySiteInfo)
+	p.hoistStoresAtEnd = make(map[int][]coloredExtract)
+	p.hoistStoresOnEdge = make(map[hoistPushEdge][]coloredExtract)
+	p.skipLazyStoreAtSP = make(map[mir.ValueID]map[int]bool)
 	p.retLazyInfo = make(map[int]lazySiteInfo)
 
 	if !p.needFrame || p.hasEH || p.callsSetjmp || len(p.lateRangeIdx) != 0 || len(p.activeSPSet) == 0 || p.K > 32 {
@@ -553,6 +560,159 @@ func (p *gcShadowPlan) analyzeLazyShrinkWrap() {
 				}
 			}
 		}
+
+		// Hoist provably loop-invariant sinkLazyStores root stores out of
+		// natural loops into their unique preheader (or split preheader edge)
+		// whenever the shadow frame is guaranteed pushed on entry and the slot
+		// is never overwritten or nulled inside the loop body.
+		if p.sinkLazyStores && p.K > 0 && !inCycle[0] && len(loopBodies) > 0 {
+			hdrs := make([]int, 0, len(loopBodies))
+			for hdr := range loopBodies {
+				if hdr != 0 {
+					hdrs = append(hdrs, hdr)
+				}
+			}
+			sort.Ints(hdrs)
+			usedPreEndSlot := make(map[int]map[int]rootKey)
+			usedPreEdgeSlot := make(map[hoistPushEdge]map[int]rootKey)
+			for _, hdr := range hdrs {
+				body := loopBodies[hdr]
+				var nonLoopPreds []int
+				seenPred := make(map[int]bool, 4)
+				for _, pred := range p.orig.Blocks[hdr].Preds {
+					pi := int(pred)
+					if pi < 0 || pi >= p.nBlks || !inReach[pi] || body[pi] || seenPred[pi] {
+						continue
+					}
+					seenPred[pi] = true
+					nonLoopPreds = append(nonLoopPreds, pi)
+				}
+				if len(nonLoopPreds) != 1 || inCycle[nonLoopPreds[0]] {
+					continue
+				}
+				pre := nonLoopPreds[0]
+				edge := hoistPushEdge{from: pre, to: hdr}
+				_, hasEdgePush := p.hoistPushOnEdge[edge]
+				_, hasEndPush := p.hoistPushAtEnd[pre]
+				useEdge := false
+				if hasEdgePush {
+					useEdge = true
+				} else if !hasEndPush {
+					pb := &p.orig.Blocks[pre]
+					if !mustOut[pre] || pb.Term != mir.TermJump || len(pb.Succs) != 1 {
+						continue
+					}
+				}
+
+				var bodySPs []mir.ValueID
+				unsafeBody := false
+				for bi, inBody := range body {
+					if !inBody || !inReach[bi] {
+						continue
+					}
+					for _, vid := range p.orig.Blocks[bi].Values {
+						if !p.activeSPSet[vid] {
+							continue
+						}
+						if p.scopedPushPop[vid] {
+							unsafeBody = true
+							break
+						}
+						if _, hasLazy := p.lazyPushAt[vid]; hasLazy {
+							unsafeBody = true
+							break
+						}
+						bodySPs = append(bodySPs, vid)
+					}
+					if unsafeBody {
+						break
+					}
+				}
+				if unsafeBody || len(bodySPs) == 0 {
+					continue
+				}
+
+				slotCand := make(map[int]coloredExtract)
+				slotBad := make(map[int]bool)
+				for _, sp := range bodySPs {
+					for _, ex := range p.liveExtsBySP[sp] {
+						if slotBad[ex.slotIdx] {
+							continue
+						}
+						if prev, exists := slotCand[ex.slotIdx]; exists {
+							if prev.origVid != ex.origVid || formatFieldPath(prev.path) != formatFieldPath(ex.path) {
+								slotBad[ex.slotIdx] = true
+							}
+						} else {
+							slotCand[ex.slotIdx] = ex
+						}
+					}
+				}
+				for slotIdx, ex := range slotCand {
+					if slotBad[slotIdx] {
+						continue
+					}
+					defBB := p.blkOf[ex.origVid]
+					if defBB < 0 || (defBB != pre && !blockDominates(idom, defBB, pre)) {
+						slotBad[slotIdx] = true
+						continue
+					}
+					for _, sp := range bodySPs {
+						lc := p.liveColorsBySP[sp]
+						if len(lc) <= (slotIdx>>6) || (lc[slotIdx>>6]&(uint64(1)<<uint(slotIdx&63))) == 0 {
+							slotBad[slotIdx] = true
+							break
+						}
+					}
+				}
+
+				var hoistSlots []int
+				for slotIdx := range slotCand {
+					if !slotBad[slotIdx] {
+						hoistSlots = append(hoistSlots, slotIdx)
+					}
+				}
+				if len(hoistSlots) == 0 {
+					continue
+				}
+				sort.Ints(hoistSlots)
+				for _, slotIdx := range hoistSlots {
+					ex := slotCand[slotIdx]
+					rk := rootKey{vid: ex.origVid, path: formatFieldPath(ex.path)}
+					if useEdge {
+						if usedPreEdgeSlot[edge] == nil {
+							usedPreEdgeSlot[edge] = make(map[int]rootKey)
+						}
+						if prevRK, conflict := usedPreEdgeSlot[edge][slotIdx]; conflict {
+							if prevRK != rk {
+								continue
+							}
+						} else {
+							usedPreEdgeSlot[edge][slotIdx] = rk
+							p.hoistStoresOnEdge[edge] = append(p.hoistStoresOnEdge[edge], ex)
+						}
+					} else {
+						if usedPreEndSlot[pre] == nil {
+							usedPreEndSlot[pre] = make(map[int]rootKey)
+						}
+						if prevRK, conflict := usedPreEndSlot[pre][slotIdx]; conflict {
+							if prevRK != rk {
+								continue
+							}
+						} else {
+							usedPreEndSlot[pre][slotIdx] = rk
+							p.hoistStoresAtEnd[pre] = append(p.hoistStoresAtEnd[pre], ex)
+						}
+					}
+					for _, sp := range bodySPs {
+						if p.skipLazyStoreAtSP[sp] == nil {
+							p.skipLazyStoreAtSP[sp] = make(map[int]bool)
+						}
+						p.skipLazyStoreAtSP[sp][slotIdx] = true
+					}
+				}
+			}
+		}
 	}
 }
 
@@ -659,7 +819,9 @@ func (p *gcShadowPlan) analyzeDirtySlots() {
 		return
 	}
 
-	// Under sinkLazyStores, only non-scoped active safepoints dirty liveColorsBySP[sp].
+	// Under sinkLazyStores, non-scoped active safepoints dirty liveColorsBySP[sp],
+	// and hoisted preheader/edge stores dirty their hoisted slots so post-loop
+	// safepoints still null them when dead (zero false retention).
 	cur := make([]uint64, cWords)
 	for changed := true; changed; {
 		changed = false
@@ -670,6 +832,13 @@ func (p *gcShadowPlan) analyzeDirtySlots() {
 					for _, pred := range p.orig.Blocks[bi].Preds {
 						if int(pred) < p.nBlks {
 							inW |= dirtyOut[int(pred)*cWords+w]
+							if len(p.hoistStoresOnEdge) > 0 {
+								for _, ex := range p.hoistStoresOnEdge[hoistPushEdge{from: int(pred), to: bi}] {
+									if (ex.slotIdx >> 6) == w {
+										inW |= uint64(1) << uint(ex.slotIdx&63)
+									}
+								}
+							}
 						}
 					}
 				}
@@ -688,6 +857,9 @@ func (p *gcShadowPlan) analyzeDirtySlots() {
 						cur[w] = 0
 					}
 				}
+			}
+			for _, ex := range p.hoistStoresAtEnd[bi] {
+				cur[ex.slotIdx>>6] |= uint64(1) << uint(ex.slotIdx&63)
 			}
 			for w := 0; w < cWords; w++ {
 				if cur[w] != dirtyOut[bi*cWords+w] {

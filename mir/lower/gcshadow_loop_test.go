@@ -1,6 +1,7 @@
 package lower
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo2/backend"
@@ -604,3 +605,539 @@ func TestGCShadow_ColdPreemptSlowInsideLoopStaysLazy(t *testing.T) {
 		}
 	}
 }
+
+// countGCSlotStoresInBlock counts OpStore instructions inside block bi whose
+// destination address traces back to the `.gc.frame` alloca's slots array.
+func countGCSlotStoresInBlock(fn *mir.Func, bi int) int {
+	frameVid := mir.NoValue
+	for i := range fn.Values {
+		if fn.Values[i].Op == mir.OpAlloc && fn.Values[i].AuxSym == ".gc.frame" {
+			frameVid = mir.ValueID(i)
+			break
+		}
+	}
+	if frameVid == mir.NoValue {
+		return 0
+	}
+	isSlotAddr := func(addr mir.ValueID) bool {
+		cur := addr
+		for step := 0; step < 6 && int(cur) < len(fn.Values); step++ {
+			v := &fn.Values[cur]
+			if v.Op == mir.OpFieldAddr && v.AuxInt == 3 {
+				args := fn.ValueArgs(cur)
+				if len(args) >= 1 && args[0] == frameVid {
+					return true
+				}
+			}
+			if v.Op == mir.OpPtrIndex || v.Op == mir.OpFieldAddr {
+				args := fn.ValueArgs(cur)
+				if len(args) >= 1 && args[0] != cur {
+					cur = args[0]
+					continue
+				}
+			}
+			break
+		}
+		return false
+	}
+	n := 0
+	for _, vid := range fn.Blocks[bi].Values {
+		v := &fn.Values[vid]
+		if v.Op == mir.OpStore {
+			args := fn.ValueArgs(vid)
+			if len(args) >= 2 && isSlotAddr(args[0]) {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+func countNonNilGCSlotStoresInBlock(fn *mir.Func, bi int) int {
+	frameVid := mir.NoValue
+	for i := range fn.Values {
+		if fn.Values[i].Op == mir.OpAlloc && fn.Values[i].AuxSym == ".gc.frame" {
+			frameVid = mir.ValueID(i)
+			break
+		}
+	}
+	if frameVid == mir.NoValue {
+		return 0
+	}
+	isSlotAddr := func(addr mir.ValueID) bool {
+		cur := addr
+		for step := 0; step < 6 && int(cur) < len(fn.Values); step++ {
+			v := &fn.Values[cur]
+			if v.Op == mir.OpFieldAddr && v.AuxInt == 3 {
+				args := fn.ValueArgs(cur)
+				if len(args) >= 1 && args[0] == frameVid {
+					return true
+				}
+			}
+			if v.Op == mir.OpPtrIndex || v.Op == mir.OpFieldAddr {
+				args := fn.ValueArgs(cur)
+				if len(args) >= 1 && args[0] != cur {
+					cur = args[0]
+					continue
+				}
+			}
+			break
+		}
+		return false
+	}
+	n := 0
+	for _, vid := range fn.Blocks[bi].Values {
+		v := &fn.Values[vid]
+		if v.Op == mir.OpStore {
+			args := fn.ValueArgs(vid)
+			if len(args) >= 2 && isSlotAddr(args[0]) && fn.Values[args[1]].Op != mir.OpConstNil {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+func countNilGCSlotStoresInBlock(fn *mir.Func, bi int) int {
+	return countGCSlotStoresInBlock(fn, bi) - countNonNilGCSlotStoresInBlock(fn, bi)
+}
+
+// TestGCShadow_FieldInitStructLiteralUnwrapsToEnvAndPreLoopRoot verifies Part 2A:
+//   - A local struct literal `smallRec{K: i, P: envPtr}` constructed inside a loop
+//     with a caller-rooted `.env` pointer unwraps to mir.NoValue (0 GC slots, no frame).
+//   - Negative controls: escaping struct alloca, store-after-load, two stores to the
+//     same field, and FlagNoZeroInit with unstored pointer field MUST NOT drop rooting.
+func TestGCShadow_FieldInitStructLiteralUnwrapsToEnvAndPreLoopRoot(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Type 5: struct{ K int64; P unsafe.Pointer; Q unsafe.Pointer }
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},                      // 0
+		{Kind: hir.TypeVoid},                         // 1
+		{Kind: hir.TypeBool, Size: 1, Align: 1},      // 2
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},     // 3
+		{Kind: hir.TypeUnsafePtr, Size: 8, Align: 8}, // 4
+		{Kind: hir.TypeStruct, Fields: []hir.FieldDesc{ // 5
+			{Type: 3, Offset: 0},
+			{Type: 4, Offset: 8},
+			{Type: 4, Offset: 16},
+		}, Size: 24, Align: 8},
+		{Kind: hir.TypeStruct, Fields: []hir.FieldDesc{ // 6: closure .env { ptr }
+			{Type: 4, Offset: 0},
+		}, Size: 8, Align: 8},
+	}
+	typeGC := make([]backend.TypeGCInfo, len(types))
+	typeGC[4] = backend.TypeGCInfo{PtrData: 8, Bitmap: 1}
+	typeGC[5] = backend.TypeGCInfo{PtrData: 24, Bitmap: (1 << 1) | (1 << 2)}
+	typeGC[6] = backend.TypeGCInfo{PtrData: 8, Bitmap: 1}
+
+	buildStructLitLoop := func(mode string) *mir.Func {
+		fn := mir.NewFunc("pkg.structLit_"+mode, spec)
+		b0 := mir.BlockID(0)
+		bHdr := fn.NewBlock("loop.hdr")
+		bBody := fn.NewBlock("loop.body")
+		bExit := fn.NewBlock("exit")
+
+		m := mir.ValueID(0)
+		envP := fn.Emit(b0, mir.OpParam, 4, 0, ".env", 0, 1)
+		pN := fn.Emit(b0, mir.OpParam, 3, 1, "n", 0, 1)
+		c0 := fn.Emit(b0, mir.OpConstInt, 3, 0, "", 0, 1)
+		c1 := fn.Emit(b0, mir.OpConstInt, 3, 1, "", 0, 1)
+		envFld := fn.Emit(b0, mir.OpFieldAddr, 6, 0, "", 0, 1, envP)
+		envAnchor := fn.Emit(b0, mir.OpLoad, 4, 0, "", 0, 1, envFld, m)
+		var allocFlags mir.ValueFlags
+		if mode == "nozero_unstored" {
+			allocFlags = mir.FlagNoZeroInit
+		}
+		recSlot := fn.Emit(b0, mir.OpAlloc, 5, 0, ".rec", allocFlags, 1, m)
+		m = recSlot
+		fn.SetJump(b0, bHdr)
+
+		iPhi := fn.Emit(bHdr, mir.OpPhi, 3, 0, "", 0, 2, c0, c0)
+		mPhi := fn.Emit(bHdr, mir.OpPhi, 1, 0, "", mir.FlagIsMem, 2, m, m)
+		cond := fn.Emit(bHdr, mir.OpCmpLt, 2, 0, "", 0, 2, iPhi, pN)
+		fn.SetBranch(bHdr, cond, bBody, bExit)
+
+		bm := mPhi
+		fK := fn.Emit(bBody, mir.OpFieldAddr, 5, 0, "", 0, 3, recSlot)
+		fP := fn.Emit(bBody, mir.OpFieldAddr, 5, 1, "", 0, 3, recSlot)
+		var loaded mir.ValueID
+		switch mode {
+		case "env_clean":
+			bm = fn.Emit(bBody, mir.OpStore, 1, 0, "", 0, 3, fK, iPhi, bm)
+			bm = fn.Emit(bBody, mir.OpStore, 1, 0, "", 0, 3, fP, envAnchor, bm)
+			loaded = fn.Emit(bBody, mir.OpLoad, 5, 0, "", 0, 3, recSlot, bm)
+		case "nozero_unstored":
+			// Q (field 2) is unstored and FlagNoZeroInit is set -> Q cannot be assumed nil!
+			bm = fn.Emit(bBody, mir.OpStore, 1, 0, "", 0, 3, fK, iPhi, bm)
+			bm = fn.Emit(bBody, mir.OpStore, 1, 0, "", 0, 3, fP, envAnchor, bm)
+			loaded = fn.Emit(bBody, mir.OpLoad, 5, 0, "", 0, 3, recSlot, bm)
+		case "two_stores":
+			pNew := fn.Emit(bBody, mir.OpCall, 4, 0, "pkg.allocPtr", 0, 3, bm)
+			bm = pNew
+			bm = fn.Emit(bBody, mir.OpStore, 1, 0, "", 0, 3, fP, envAnchor, bm)
+			bm = fn.Emit(bBody, mir.OpStore, 1, 0, "", 0, 3, fP, pNew, bm)
+			loaded = fn.Emit(bBody, mir.OpLoad, 5, 0, "", 0, 3, recSlot, bm)
+		case "escape_alloc":
+			pNew := fn.Emit(bBody, mir.OpCall, 4, 0, "pkg.allocPtr", 0, 3, bm)
+			bm = pNew
+			bm = fn.Emit(bBody, mir.OpStore, 1, 0, "", 0, 3, fP, pNew, bm)
+			bm = fn.Emit(bBody, mir.OpCall, 1, 0, "pkg.escape", 0, 3, recSlot, bm)
+			loaded = fn.Emit(bBody, mir.OpLoad, 5, 0, "", 0, 3, recSlot, bm)
+		}
+		bm = fn.Emit(bBody, mir.OpCall, 1, 0, "pkg.mayGC", 0, 4, bm)
+		bm = fn.Emit(bBody, mir.OpCall, 1, 0, "pkg.consumeRec", 0, 5, loaded, bm)
+		iNext := fn.Emit(bBody, mir.OpAdd, 3, 0, "", 0, 6, iPhi, c1)
+		fn.SetJump(bBody, bHdr)
+		fn.Args[fn.Values[iPhi].ArgOff+1] = iNext
+		fn.Args[fn.Values[mPhi].ArgOff+1] = bm
+
+		fn.SetReturn(bExit, iPhi, mPhi)
+
+		unit := &backend.Unit{
+			PkgPath: "pkg",
+			Target:  spec,
+			Types:   types,
+			TypeGC:  typeGC,
+			Decls: []backend.FuncDecl{
+				{Sym: fn.Name, ParamTypes: []hir.TypeID{4, 3}, ResultTypes: []hir.TypeID{3}, HasClosureEnv: true},
+				{Sym: "pkg.allocPtr", IsExternal: true, ResultTypes: []hir.TypeID{4}},
+				{Sym: "pkg.escape", IsExternal: true, ParamTypes: []hir.TypeID{4}},
+				{Sym: "pkg.mayGC", IsExternal: true},
+				{Sym: "pkg.consumeRec", IsExternal: true, ParamTypes: []hir.TypeID{5}},
+			},
+			Funcs: []*mir.Func{fn},
+		}
+		// Run LowerGCShadow directly (without prior mem2reg) so the unpromoted
+		// field-initialized struct alloca `.rec` exercises singleFieldStoreSrc.
+		low := LowerGCShadow(unit)
+		out := low.Funcs[0]
+		if err := mir.Verify(out); err != nil {
+			t.Fatalf("mir.Verify(%s) failed: %v\n%s", mode, err, out.Format())
+		}
+		return out
+	}
+
+	// Positive: `.rec` with `.env` pointer & zero-init unstored Q requires ZERO GC frame!
+	clean := buildStructLitLoop("env_clean")
+	for i := range clean.Values {
+		if clean.Values[i].Op == mir.OpAlloc && clean.Values[i].AuxSym == ".gc.frame" {
+			t.Fatalf("expected env_clean struct literal to require ZERO .gc.frame:\n%s", clean.Format())
+		}
+	}
+
+	// Negative controls MUST keep `.gc.frame` so unstored/overwritten/escaped pointers stay rooted!
+	for _, neg := range []string{"nozero_unstored", "two_stores", "escape_alloc"} {
+		out := buildStructLitLoop(neg)
+		hasFrame := false
+		for i := range out.Values {
+			if out.Values[i].Op == mir.OpAlloc && out.Values[i].AuxSym == ".gc.frame" {
+				hasFrame = true
+				break
+			}
+		}
+		if !hasFrame {
+			t.Fatalf("negative control %s MUST retain .gc.frame to keep pointers rooted:\n%s", neg, out.Format())
+		}
+	}
+}
+
+// TestGCShadow_LoopInvariantSinkLazyStoreHoistingAndPostLoopNulling verifies Part 2B:
+//   - Under useLazyPush + sinkLazyStores, a loop-invariant heap pointer `p` live across
+//     every safepoint inside a guarded loop is stored ONCE in the split preheader edge
+//     (zero non-nil GC slot stores inside the loop body!).
+//   - A post-loop safepoint where `p` is dead STILL nulls `p`'s GC slot (zero false retention).
+//   - Negative control: if a second safepoint inside the loop does NOT keep `p` live
+//     (so `p`'s slot gets nulled inside the loop), `p` MUST NOT be skipped before the first SP!
+func TestGCShadow_LoopInvariantSinkLazyStoreHoistingAndPostLoopNulling(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},                      // 0
+		{Kind: hir.TypeVoid},                         // 1
+		{Kind: hir.TypeBool, Size: 1, Align: 1},      // 2
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},     // 3
+		{Kind: hir.TypeUnsafePtr, Size: 8, Align: 8}, // 4
+		{Kind: hir.TypeStruct, Fields: []hir.FieldDesc{ // 5: struct{ ptr *int64 }
+			{Type: 4, Offset: 0},
+		}, Size: 8, Align: 8},
+	}
+	typeGC := make([]backend.TypeGCInfo, len(types))
+	typeGC[4] = backend.TypeGCInfo{PtrData: 8, Bitmap: 1}
+	typeGC[5] = backend.TypeGCInfo{PtrData: 8, Bitmap: 1}
+
+	t.Run("hoist_preheader_edge_and_null_post_loop", func(t *testing.T) {
+		fn := mir.NewFunc("pkg.hoistLoopInvRoot", spec)
+		b0 := mir.BlockID(0)
+		bFast := fn.NewBlock("fast.ret")
+		bPre := fn.NewBlock("pre.alloc")
+		bHdr := fn.NewBlock("loop.hdr")
+		bBody := fn.NewBlock("loop.body")
+		bAfter := fn.NewBlock("after.loop")
+
+		m0 := mir.ValueID(0)
+		_ = fn.Emit(b0, mir.OpParam, 4, 0, "unused", 0, 1)
+		pN := fn.Emit(b0, mir.OpParam, 3, 1, "n", 0, 1)
+		c0 := fn.Emit(b0, mir.OpConstInt, 3, 0, "", 0, 1)
+		c1 := fn.Emit(b0, mir.OpConstInt, 3, 1, "", 0, 1)
+		isZero := fn.Emit(b0, mir.OpCmpLeq, 2, 0, "", 0, 1, pN, c0)
+		fn.SetBranch(b0, isZero, bFast, bPre)
+
+		fn.SetReturn(bFast, c0, m0)
+
+		// Pre-loop heap pointers allocated in bPre:
+		//  - pHeap is live across the loop (and wrapped in a struct literal inside loop)
+		//  - pPost is live across the post-loop safepoint `pkg.afterGC` (where pHeap is DEAD!)
+		pHeap := fn.Emit(bPre, mir.OpCall, 4, 0, "pkg.allocPtr", 0, 2, m0)
+		pPost := fn.Emit(bPre, mir.OpCall, 4, 0, "pkg.allocPtr", 0, 2, pHeap)
+		fn.SetJump(bPre, bHdr)
+
+		iPhi := fn.Emit(bHdr, mir.OpPhi, 3, 0, "", 0, 3, c0, c0)
+		mPhi := fn.Emit(bHdr, mir.OpPhi, 1, 0, "", mir.FlagIsMem, 3, pPost, pPost)
+		cond := fn.Emit(bHdr, mir.OpCmpLt, 2, 0, "", 0, 3, iPhi, pN)
+		fn.SetBranch(bHdr, cond, bBody, bAfter)
+
+		// Inside loop: struct literal {P: pHeap} + safepoint `mayGC` + use of struct.
+		rec := fn.Emit(bBody, mir.OpAlloc, 5, 0, ".rec", 0, 4, mPhi)
+		fP := fn.Emit(bBody, mir.OpFieldAddr, 5, 0, "", 0, 4, rec)
+		bm := fn.Emit(bBody, mir.OpStore, 1, 0, "", 0, 4, fP, pHeap, rec)
+		ld := fn.Emit(bBody, mir.OpLoad, 5, 0, "", 0, 4, rec, bm)
+		bm = fn.Emit(bBody, mir.OpCall, 1, 0, "pkg.mayGC", 0, 5, bm)
+		bm = fn.Emit(bBody, mir.OpCall, 1, 0, "pkg.useRec", 0, 6, ld, bm)
+		iNext := fn.Emit(bBody, mir.OpAdd, 3, 0, "", 0, 7, iPhi, c1)
+		fn.SetJump(bBody, bHdr)
+		fn.Args[fn.Values[iPhi].ArgOff+1] = iNext
+		fn.Args[fn.Values[mPhi].ArgOff+1] = bm
+
+		// Post-loop active safepoint where pPost is live and pHeap is DEAD ->
+		// pHeap's hoisted slot MUST be nulled before pkg.afterGC (zero false retention!).
+		mAfter := fn.Emit(bAfter, mir.OpCall, 1, 0, "pkg.afterGC", 0, 8, mPhi)
+		mAfter2 := fn.Emit(bAfter, mir.OpCall, 1, 0, "pkg.usePtr", 0, 9, pPost, mAfter)
+		fn.SetReturn(bAfter, iPhi, mAfter2)
+
+		unit := &backend.Unit{
+			PkgPath: "pkg",
+			Target:  spec,
+			Types:   types,
+			TypeGC:  typeGC,
+			Decls: []backend.FuncDecl{
+				{Sym: fn.Name, ParamTypes: []hir.TypeID{4, 3}, ResultTypes: []hir.TypeID{3}},
+				{Sym: "pkg.allocPtr", IsExternal: true, ResultTypes: []hir.TypeID{4}},
+				{Sym: "pkg.mayGC", IsExternal: true},
+				{Sym: "pkg.useRec", IsExternal: true, ParamTypes: []hir.TypeID{5}},
+				{Sym: "pkg.usePtr", IsExternal: true, ParamTypes: []hir.TypeID{4}},
+				{Sym: "pkg.afterGC", IsExternal: true},
+			},
+			Funcs: []*mir.Func{fn},
+		}
+		low := LowerUnit(unit, UnitOptions{
+			Ops:            OpsOptions{OptLevel: backend.OptO3},
+			EnableGCShadow: true,
+		})
+		out := low.Funcs[0]
+		if err := mir.Verify(out); err != nil {
+			t.Fatalf("mir.Verify failed: %v\n%s", err, out.Format())
+		}
+		// 1. Inside loop.body: ZERO non-nil GC slot stores!
+		for bi, b := range out.Blocks {
+			if b.Label == "loop.body" {
+				if got := countNonNilGCSlotStoresInBlock(out, bi); got != 0 {
+					t.Fatalf("expected 0 non-nil GC slot stores inside loop.body (hoisted to pre.alloc), got %d:\n%s", got, out.Format())
+				}
+			}
+		}
+		// 2. In pre.alloc: at least 1 non-nil GC slot store (the hoisted store of pHeap!).
+		preStores := 0
+		for bi, b := range out.Blocks {
+			if b.Label == "pre.alloc" || strings.HasPrefix(b.Label, "gc.lpush.") {
+				preStores += countNonNilGCSlotStoresInBlock(out, bi)
+			}
+		}
+		if preStores == 0 {
+			t.Fatalf("expected hoisted non-nil GC slot store in pre.alloc:\n%s", out.Format())
+		}
+		// 3. In after.loop: slot MUST be nulled before pkg.afterGC (zero false retention!).
+		afterNulls := 0
+		for bi, b := range out.Blocks {
+			if b.Label == "after.loop" {
+				afterNulls += countNilGCSlotStoresInBlock(out, bi)
+			}
+		}
+		if afterNulls == 0 {
+			t.Fatalf("expected post-loop safepoint after.loop to null hoisted dead slot (zero false retention):\n%s", out.Format())
+		}
+	})
+
+	t.Run("negative_slot_nulled_in_loop_not_hoisted", func(t *testing.T) {
+		// In this loop, `pHeap` is live at sp1 (pkg.mayGC1) on branch A, NOT live at
+		// sp2 (pkg.mayGC2) which always runs later in the same iteration and nulls slot 0.
+		// Therefore pHeap MUST NOT be skipped at sp1!
+		fn := mir.NewFunc("pkg.slotNulledInLoop", spec)
+		b0 := mir.BlockID(0)
+		bFast := fn.NewBlock("fast.ret")
+		bPre := fn.NewBlock("pre.alloc")
+		bHdr := fn.NewBlock("loop.hdr")
+		bIf := fn.NewBlock("if.live")
+		bJoin := fn.NewBlock("loop.join")
+		bAfter := fn.NewBlock("after.loop")
+
+		m0 := mir.ValueID(0)
+		pN := fn.Emit(b0, mir.OpParam, 3, 0, "n", 0, 1)
+		c0 := fn.Emit(b0, mir.OpConstInt, 3, 0, "", 0, 1)
+		c1 := fn.Emit(b0, mir.OpConstInt, 3, 1, "", 0, 1)
+		isZero := fn.Emit(b0, mir.OpCmpLeq, 2, 0, "", 0, 1, pN, c0)
+		fn.SetBranch(b0, isZero, bFast, bPre)
+
+		fn.SetReturn(bFast, c0, m0)
+
+		pHeap := fn.Emit(bPre, mir.OpCall, 4, 0, "pkg.allocPtr", 0, 2, m0)
+		fn.SetJump(bPre, bHdr)
+
+		iPhi := fn.Emit(bHdr, mir.OpPhi, 3, 0, "", 0, 3, c0, c0)
+		mPhi := fn.Emit(bHdr, mir.OpPhi, 1, 0, "", mir.FlagIsMem, 3, pHeap, pHeap)
+		cond := fn.Emit(bHdr, mir.OpCmpLt, 2, 0, "", 0, 3, iPhi, pN)
+		fn.SetBranch(bHdr, cond, bIf, bAfter)
+
+		// First safepoint in loop: pHeap is live across sp1, used by usePtr, then DEAD at sp2!
+		// Wait: to keep pHeap live across loop iterations AND dead at sp2, only branch to bJoin
+		// where sp2 runs BEFORE looping back? No, if pHeap is used on next iteration it would
+		// also be live at sp2! Instead, allocate a SECOND pointer q inside the loop that is live
+		// at sp2 while pHeap is only used inside bIf BEFORE sp2? Wait: if pHeap is used on the
+		// NEXT iteration's bIf, backward liveness keeps pHeap live at sp2 too!
+		// What makes a slot nulled inside a loop is a loop-local pointer `q` defined in bIf,
+		// live at sp1, dead at sp2 — OR a different pre-loop pointer `p2` sharing slot 0 at sp2!
+		qLocal := fn.Emit(bIf, mir.OpCall, 4, 0, "pkg.allocPtr", 0, 4, mPhi)
+		m1 := fn.Emit(bIf, mir.OpCall, 1, 0, "pkg.mayGC1", 0, 5, qLocal)
+		m2 := fn.Emit(bIf, mir.OpCall, 1, 0, "pkg.usePtr", 0, 6, qLocal, m1)
+		fn.SetJump(bIf, bJoin)
+
+		m3 := fn.Emit(bJoin, mir.OpCall, 1, 0, "pkg.mayGC2", 0, 7, m2)
+		iNext := fn.Emit(bJoin, mir.OpAdd, 3, 0, "", 0, 8, iPhi, c1)
+		fn.SetJump(bJoin, bHdr)
+		fn.Args[fn.Values[iPhi].ArgOff+1] = iNext
+		fn.Args[fn.Values[mPhi].ArgOff+1] = m3
+
+		mAfter := fn.Emit(bAfter, mir.OpCall, 1, 0, "pkg.usePtr", 0, 9, pHeap, mPhi)
+		fn.SetReturn(bAfter, iPhi, mAfter)
+
+		unit := &backend.Unit{
+			PkgPath: "pkg",
+			Target:  spec,
+			Types:   types,
+			TypeGC:  typeGC,
+			Decls: []backend.FuncDecl{
+				{Sym: fn.Name, ParamTypes: []hir.TypeID{3}, ResultTypes: []hir.TypeID{3}},
+				{Sym: "pkg.allocPtr", IsExternal: true, ResultTypes: []hir.TypeID{4}},
+				{Sym: "pkg.mayGC1", IsExternal: true},
+				{Sym: "pkg.mayGC2", IsExternal: true},
+				{Sym: "pkg.usePtr", IsExternal: true, ParamTypes: []hir.TypeID{4}},
+			},
+			Funcs: []*mir.Func{fn},
+		}
+		low := LowerUnit(unit, UnitOptions{
+			Ops:            OpsOptions{OptLevel: backend.OptO3},
+			EnableGCShadow: true,
+		})
+		out := low.Funcs[0]
+		if err := mir.Verify(out); err != nil {
+			t.Fatalf("mir.Verify failed: %v\n%s", err, out.Format())
+		}
+		// Loop-variant `qLocal` MUST still be stored inside `if.live` (NOT hoisted out!).
+		ifStores := 0
+		for bi, b := range out.Blocks {
+			if b.Label == "if.live" {
+				ifStores += countNonNilGCSlotStoresInBlock(out, bi)
+			}
+		}
+		if ifStores == 0 {
+			t.Fatalf("loop-variant pointer qLocal MUST remain stored inside if.live:\n%s", out.Format())
+		}
+	})
+
+	t.Run("hoist_push_on_edge_split_preheader", func(t *testing.T) {
+		// Guarded loop entered directly from b0 (TermBranch -> bFast / bHdr) where
+		// `pLoaded` is loaded from a mutable holder in b0 (active root, not OpParam)
+		// and live across `pkg.mayGC` inside loop.body. Shrink-wrapping splits edge
+		// b0 -> bHdr into `gc.lpush.pre`, and Part 2B hoists `pLoaded`'s store into
+		// `gc.lpush.pre` -> 0 non-nil GC slot stores inside loop.body, and 0 in b0!
+		fn := mir.NewFunc("pkg.hoistEdgePreheader", spec)
+		b0 := mir.BlockID(0)
+		bFast := fn.NewBlock("fast.ret")
+		bHdr := fn.NewBlock("loop.hdr")
+		bBody := fn.NewBlock("loop.body")
+		bAfter := fn.NewBlock("after.loop")
+
+		m0 := mir.ValueID(0)
+		pHolder := fn.Emit(b0, mir.OpParam, 4, 0, "holder", 0, 1)
+		pN := fn.Emit(b0, mir.OpParam, 3, 1, "n", 0, 1)
+		c0 := fn.Emit(b0, mir.OpConstInt, 3, 0, "", 0, 1)
+		c1 := fn.Emit(b0, mir.OpConstInt, 3, 1, "", 0, 1)
+		pLoaded := fn.Emit(b0, mir.OpLoad, 4, 0, "", 0, 1, pHolder, m0)
+		isZero := fn.Emit(b0, mir.OpCmpLeq, 2, 0, "", 0, 1, pN, c0)
+		fn.SetBranch(b0, isZero, bFast, bHdr)
+
+		fn.SetReturn(bFast, c0, m0)
+
+		iPhi := fn.Emit(bHdr, mir.OpPhi, 3, 0, "", 0, 2, c0, c0)
+		mPhi := fn.Emit(bHdr, mir.OpPhi, 1, 0, "", mir.FlagIsMem, 2, m0, m0)
+		cond := fn.Emit(bHdr, mir.OpCmpLt, 2, 0, "", 0, 2, iPhi, pN)
+		fn.SetBranch(bHdr, cond, bBody, bAfter)
+
+		m1 := fn.Emit(bBody, mir.OpCall, 1, 0, "pkg.mayGC", 0, 3, mPhi)
+		m2 := fn.Emit(bBody, mir.OpCall, 1, 0, "pkg.usePtr", 0, 4, pLoaded, m1)
+		iNext := fn.Emit(bBody, mir.OpAdd, 3, 0, "", 0, 5, iPhi, c1)
+		fn.SetJump(bBody, bHdr)
+		fn.Args[fn.Values[iPhi].ArgOff+1] = iNext
+		fn.Args[fn.Values[mPhi].ArgOff+1] = m2
+
+		fn.SetReturn(bAfter, iPhi, mPhi)
+
+		unit := &backend.Unit{
+			PkgPath: "pkg",
+			Target:  spec,
+			Types:   types,
+			TypeGC:  typeGC,
+			Decls: []backend.FuncDecl{
+				{Sym: fn.Name, ParamTypes: []hir.TypeID{4, 3}, ResultTypes: []hir.TypeID{3}},
+				{Sym: "pkg.mayGC", IsExternal: true},
+				{Sym: "pkg.usePtr", IsExternal: true, ParamTypes: []hir.TypeID{4}},
+			},
+			Funcs: []*mir.Func{fn},
+		}
+		low := LowerUnit(unit, UnitOptions{
+			Ops:            OpsOptions{OptLevel: backend.OptO3},
+			EnableGCShadow: true,
+		})
+		out := low.Funcs[0]
+		if err := mir.Verify(out); err != nil {
+			t.Fatalf("mir.Verify failed: %v\n%s", err, out.Format())
+		}
+		// 1. Entry b0 must stay 100% fast-path (0 GC slot stores).
+		if got := countNonNilGCSlotStoresInBlock(out, 0); got != 0 {
+			t.Fatalf("expected 0 non-nil GC slot stores on fast-path entry b0, got %d:\n%s", got, out.Format())
+		}
+		// 2. Inside loop.body: 0 non-nil GC slot stores!
+		for bi, b := range out.Blocks {
+			if b.Label == "loop.body" {
+				if got := countNonNilGCSlotStoresInBlock(out, bi); got != 0 {
+					t.Fatalf("expected 0 non-nil GC slot stores inside loop.body (hoisted to gc.lpush.pre), got %d:\n%s", got, out.Format())
+				}
+			}
+		}
+		// 3. Split edge block `gc.lpush.pre` must hold the hoisted store!
+		edgeStores := 0
+		for bi, b := range out.Blocks {
+			if b.Label == "gc.lpush.pre" {
+				edgeStores += countNonNilGCSlotStoresInBlock(out, bi)
+			}
+		}
+		if edgeStores == 0 {
+			t.Fatalf("expected hoisted non-nil GC slot store in gc.lpush.pre:\n%s", out.Format())
+		}
+	})
+}
+

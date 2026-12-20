@@ -47,6 +47,9 @@ func LowerUnit(unit *backend.Unit, opts UnitOptions) *backend.Unit {
 	}
 
 	opsOpts := opts.Ops
+	if opsOpts.GOROOTMinor == 0 {
+		opsOpts.GOROOTMinor = opts.RTTI.GOROOTMinor
+	}
 	if opts.EnableGCShadow && ti.isNativeGoGC {
 		opsOpts.LowerPreemptCheck = true
 	}

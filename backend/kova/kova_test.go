@@ -654,3 +654,229 @@ func TestL8_KovaHoistSingleEntryTLSAndReuseInWriteBarrier(t *testing.T) {
 		t.Fatalf("expected 2 __llgo2_gc_wb_ptr_tls calls and 0 __llgo2_gc_wb_ptr calls, got tls=%d plain=%d", wbTlsCalls, wbPlainCalls)
 	}
 }
+
+func TestKovaMapIterDirectAndGCShadowLoopHoistingE2E(t *testing.T) {
+	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bk := kova.New(spec)
+	defer bk.Close()
+
+	const src = `package main
+
+import "runtime"
+
+type recWithPtr struct {
+	K int64
+	V int64
+	P *int64
+}
+
+//go:noinline
+func sumMapKV(m map[int64]int64) int64 {
+	var s int64
+	for k, v := range m {
+		s += k*3 + v
+	}
+	return s
+}
+
+//go:noinline
+func sumMapKOnly(m map[int64]int64) int64 {
+	var s int64
+	for k := range m {
+		s += k
+	}
+	return s
+}
+
+//go:noinline
+func countMapBlank(m map[int64]int64) int64 {
+	var n int64
+	for range m {
+		n++
+	}
+	return n
+}
+
+//go:noinline
+func breakPureAndEffect(m map[int64]int64) (int64, int64) {
+	var pureSum int64
+	for k, v := range m {
+		pureSum += k + v
+		if k == 2 {
+			break
+		}
+	}
+	var effCnt int64
+	seen := make([]int64, 0, 8)
+	for k := range m {
+		seen = append(seen, k)
+		effCnt++
+		if effCnt == 3 {
+			break
+		}
+	}
+	return pureSum, int64(len(seen))
+}
+
+//go:noinline
+func panicInMapIter(m map[int64]int64) (recovered int64) {
+	defer func() {
+		if r := recover(); r != nil {
+			recovered = 77
+		}
+	}()
+	for k := range m {
+		if k == 3 {
+			panic("boom")
+		}
+	}
+	return 0
+}
+
+//go:noinline
+func mutateDuringIter() (int, int) {
+	m := make(map[int64]int64, 16)
+	for i := int64(0); i < 20; i++ {
+		m[i] = i * 10
+	}
+	// Delete even keys and insert new keys (triggering growth) during iteration.
+	inserted := false
+	for k := range m {
+		if k%2 == 0 {
+			delete(m, k)
+		}
+		if !inserted {
+			inserted = true
+			for j := int64(100); j < 140; j++ {
+				m[j] = j
+			}
+		}
+	}
+	afterMut := len(m)
+
+	// Clear during iteration must terminate cleanly with 0 remaining entries.
+	m2 := map[int64]int64{1: 1, 2: 2, 3: 3, 4: 4, 5: 5}
+	cleared := false
+	for range m2 {
+		if !cleared {
+			cleared = true
+			clear(m2)
+		}
+	}
+	return afterMut, len(m2)
+}
+
+//go:noinline
+func makeHeapInt(v int64) *int64 {
+	p := new(int64)
+	*p = v
+	return p
+}
+
+//go:noinline
+func gcLoopHoistStress(n int) int64 {
+	if n <= 0 {
+		return 0
+	}
+	preHeap := makeHeapInt(1234567)
+	anchor := int64(42)
+	var out []recWithPtr
+	run := func(cnt int) int64 {
+		var acc int64
+		for i := 0; i < cnt; i++ {
+			out = append(out, recWithPtr{K: int64(i), V: int64(i * 2), P: &anchor})
+			if i%50 == 0 {
+				runtime.GC()
+			}
+			acc += *preHeap + *out[i].P
+		}
+		return acc
+	}
+	res := run(n)
+	runtime.GC()
+	return res + *preHeap
+}
+
+func main() {
+	var nilM map[int64]int64
+	emptyM := make(map[int64]int64)
+	if sumMapKV(nilM) != 0 || sumMapKOnly(nilM) != 0 || countMapBlank(nilM) != 0 {
+		panic("nil map mismatch")
+	}
+	if sumMapKV(emptyM) != 0 || sumMapKOnly(emptyM) != 0 || countMapBlank(emptyM) != 0 {
+		panic("empty map mismatch")
+	}
+
+	m := map[int64]int64{1: 10, 2: 20, 3: 30, 4: 40}
+	kv := sumMapKV(m)      // (1+2+3+4)*3 + (10+20+30+40) = 30 + 100 = 130
+	ko := sumMapKOnly(m)   // 10
+	bl := countMapBlank(m) // 4
+	if kv != 130 || ko != 10 || bl != 4 {
+		panic("basic map iter mismatch")
+	}
+
+	ps, ec := breakPureAndEffect(m)
+	if ps <= 0 || ec != 3 {
+		panic("break iter mismatch")
+	}
+	if panicInMapIter(m) != 77 {
+		panic("panic recover mismatch")
+	}
+	afterMut, afterClear := mutateDuringIter()
+	if afterMut < 40 || afterClear != 0 {
+		panic("mutate/clear iter mismatch")
+	}
+	gcRes := gcLoopHoistStress(200)
+	wantGC := int64(200)*(1234567+42) + 1234567
+	if gcRes != wantGC {
+		panic("gc stress mismatch")
+	}
+	println("OK", kv, ko, bl, afterClear, gcRes)
+}
+`
+
+	tmpDir := t.TempDir()
+	binPath := filepath.Join(tmpDir, "kova_mapiter_gc")
+	rtPath := filepath.Join("..", "..", "runtime", "c", "llgo2_rt.c")
+	_, err = driver.BuildExecutable(driver.CompileRequest{
+		PkgPath:    "main",
+		GoVersion:  "go1.27",
+		Target:     spec,
+		Sources:    []frontend.SourceFile{{Name: "main.go", Src: src}},
+		Backend:    bk,
+		Opts:       backend.Options{OptLevel: backend.OptO3, EmitObject: true},
+		RuntimeC:   rtPath,
+		OutputPath: binPath,
+	})
+	if err != nil {
+		t.Fatalf("kova BuildExecutable failed: %v", err)
+	}
+	out, err := exec.Command(binPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("kova_mapiter_gc failed: %v\n%s", err, string(out))
+	}
+	want := "OK 130 10 4 0 248156367\n"
+	if string(out) != want {
+		t.Fatalf("output mismatch: got %q, want %q", string(out), want)
+	}
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
+		if dis, err := exec.Command("otool", "-tv", "-p", "_main.sumMapKV", binPath).Output(); err == nil {
+			s := string(dis)
+			if start := strings.Index(s, "_main.sumMapKV:"); start >= 0 {
+				s = s[start:]
+				if idx := strings.Index(s[1:], "\n_"); idx > 0 {
+					s = s[:1+idx]
+				}
+			}
+			if !strings.Contains(s, "internal/runtime/maps.(*Iter).Next") {
+				t.Fatalf("expected direct call to internal/runtime/maps.(*Iter).Next in _main.sumMapKV:\n%s", s)
+			}
+			if strings.Contains(s, "llgo2MapIterNext") {
+				t.Fatalf("did not expect runtime.llgo2MapIterNext wrapper call in _main.sumMapKV:\n%s", s)
+			}
+		}
+	}
+}

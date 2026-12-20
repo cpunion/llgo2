@@ -19,14 +19,16 @@ type OpsOptions struct {
 	HasWPD            bool
 	FloatToUint32Sat  bool
 	LowerPreemptCheck bool
+	GOROOTMinor       int // Target Go minor version (e.g. 22..27; 0 defaults to 27)
 }
 
 // opsLowerer holds per-unit type/global/decl interning state for LowerOps.
 type opsLowerer struct {
-	unit *backend.Unit
-	opts OpsOptions
-	ti   targetInfo
-	phys []physTypeInfo
+	unit        *backend.Unit
+	opts        OpsOptions
+	ti          targetInfo
+	phys        []physTypeInfo
+	gorootMinor int
 
 	// Cached primitive & helper HIR TypeIDs interned into unit.Types.
 	tidVoid       hir.TypeID
@@ -86,11 +88,16 @@ func newOpsLowerer(unit *backend.Unit, opts OpsOptions) *opsLowerer {
 }
 
 func newOpsLowererWithPhys(unit *backend.Unit, opts OpsOptions, ti targetInfo, phys []physTypeInfo) *opsLowerer {
+	gminor := opts.GOROOTMinor
+	if gminor <= 0 {
+		gminor = 27
+	}
 	l := &opsLowerer{
 		unit:              unit,
 		opts:              opts,
 		ti:                ti,
 		phys:              phys,
+		gorootMinor:       gminor,
 		arrayTidCache:     make(map[arrTypeKey]hir.TypeID),
 		structTidCache:    make(map[string]hir.TypeID),
 		tupleTidCache:     make(map[string]hir.TypeID),
@@ -829,6 +836,31 @@ type phiIncoming struct {
 	blk mir.BlockID
 }
 
+type edgeKey struct {
+	from int
+	to   int
+}
+
+type splitMemInfo struct {
+	srcBlk    int
+	hitDomBlk int
+	endDomBlk int
+	hitMem    mir.ValueID
+	endMem    mir.ValueID
+}
+
+type mapIterFusion struct {
+	stepVid     mir.ValueID
+	okVid       mir.ValueID
+	notVid      mir.ValueID
+	hitOrigBlk  int
+	endOrigBlk  int
+	useKey      bool
+	useVal      bool
+	keyExtracts []mir.ValueID
+	valExtracts []mir.ValueID
+}
+
 type funcRewriter struct {
 	l      *opsLowerer
 	orig   *mir.Func
@@ -848,11 +880,18 @@ type funcRewriter struct {
 	pendingPhis     []pendingPhi
 	extraPreds      map[mir.BlockID][]mir.BlockID
 	termMemOverride map[int]mir.ValueID
+	customTerm      map[int]bool
+	edgeExit        map[edgeKey]mir.BlockID
+	splitMem        map[mir.ValueID]splitMemInfo
 
 	// Precomputed analyses over orig (populated only when elideLoads is requested).
 	elidedLoadSrc   map[mir.ValueID]mir.ValueID // elided large-agg OpLoad -> original srcPtr oldVid
+	elidedValues    map[mir.ValueID]bool        // values replaced directly during fused lowering (e.g. map-iter extracts)
 	elidedNilChecks map[mir.ValueID]bool        // dominator-proved redundant OpNilCheck / OpCallClosure
 	rotateCompShift map[mir.ValueID]mir.ValueID // complementary rotate shift OpShl/OpShr -> masked shift count oldVid
+	mapIterUseMask  map[mir.ValueID]uint8       // OpMapIterNext vid -> bit0=key, bit1=val, bit2=whole
+	mapIterFused    map[mir.ValueID]*mapIterFusion
+	idom            []int
 	valUseCount     []uint32
 	origBlockOf     []int
 	origPosInBlk    []int
@@ -909,6 +948,7 @@ func newFuncRewriter(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, elid
 		// and unsigned rotate shift idioms.
 		rw.analyzeElidedLoads()
 		rw.analyzeRotateShifts()
+		rw.analyzeMapIter()
 		rw.elidedNilChecks = computeElidedNilChecks(l, orig, decl)
 	}
 	return rw
@@ -1108,10 +1148,35 @@ func (rw *funcRewriter) valTypeOf(oldVid mir.ValueID) hir.TypeID {
 }
 
 func (rw *funcRewriter) memArg(oldVid mir.ValueID) mir.ValueID {
+	return rw.memArgInBlock(oldVid, rw.origBlk)
+}
+
+func (rw *funcRewriter) memArgInBlock(oldVid mir.ValueID, origBlk int) mir.ValueID {
+	if len(rw.splitMem) > 0 {
+		if sm, ok := rw.splitMem[oldVid]; ok {
+			if blockDominates(rw.idom, sm.endDomBlk, origBlk) {
+				return sm.endMem
+			}
+			return sm.hitMem
+		}
+	}
 	if int(oldVid) < len(rw.memMap) && rw.memMap[oldVid] != mir.NoValue {
 		return rw.memMap[oldVid]
 	}
 	return rw.curMem
+}
+
+func (rw *funcRewriter) resolveSplitMemPhi(sm splitMemInfo, phiBlk, origPred int) mir.ValueID {
+	if origPred == sm.srcBlk {
+		if phiBlk == sm.endDomBlk {
+			return sm.endMem
+		}
+		return sm.hitMem
+	}
+	if origPred >= 0 && blockDominates(rw.idom, sm.endDomBlk, origPred) {
+		return sm.endMem
+	}
+	return sm.hitMem
 }
 
 func (rw *funcRewriter) emit(op mir.Op, typ hir.TypeID, auxInt int64, auxSym string, flags mir.ValueFlags, args ...mir.ValueID) mir.ValueID {
@@ -1452,6 +1517,12 @@ func (rw *funcRewriter) finalize() *mir.Func {
 		if len(ob.Preds) > 0 {
 			preds := make([]mir.BlockID, len(ob.Preds))
 			for pi, p := range ob.Preds {
+				if len(rw.edgeExit) > 0 {
+					if ex, ok := rw.edgeExit[edgeKey{from: int(p), to: bi}]; ok {
+						preds[pi] = ex
+						continue
+					}
+				}
 				preds[pi] = rw.blockExit[p]
 			}
 			eb.Preds = preds
@@ -1460,6 +1531,9 @@ func (rw *funcRewriter) finalize() *mir.Func {
 			if ep := rw.extraPreds[rw.blockEntry[bi]]; len(ep) > 0 {
 				eb.Preds = append(eb.Preds, ep...)
 			}
+		}
+		if rw.customTerm[bi] {
+			continue
 		}
 		xb := &nf.Blocks[rw.blockExit[bi]]
 		xb.Term = ob.Term
@@ -1482,7 +1556,7 @@ func (rw *funcRewriter) finalize() *mir.Func {
 			if tm, ok := rw.termMemOverride[bi]; ok && tm != mir.NoValue {
 				xb.TermMem = tm
 			} else if ob.TermMem != mir.NoValue {
-				xb.TermMem = rw.memArg(ob.TermMem)
+				xb.TermMem = rw.memArgInBlock(ob.TermMem, bi)
 			} else {
 				xb.TermMem = rw.newV0
 			}
@@ -1497,6 +1571,16 @@ func (rw *funcRewriter) finalize() *mir.Func {
 		newArgs := make([]mir.ValueID, len(origArgs))
 		for i, a := range origArgs {
 			if pp.isMem {
+				if len(rw.splitMem) > 0 {
+					if sm, ok := rw.splitMem[a]; ok {
+						origPred := -1
+						if i < len(orig.Blocks[pp.oldBlk].Preds) {
+							origPred = int(orig.Blocks[pp.oldBlk].Preds[i])
+						}
+						newArgs[i] = rw.resolveSplitMemPhi(sm, pp.oldBlk, origPred)
+						continue
+					}
+				}
 				if int(a) < len(rw.memMap) && rw.memMap[a] != mir.NoValue {
 					newArgs[i] = rw.memMap[a]
 				} else {
