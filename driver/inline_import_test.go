@@ -217,15 +217,16 @@ func walkVal(v reflect.Value) int64 {
 	return 0
 }
 
-func buildStr(a string, b byte) string {
+func buildStr(a string, b byte, m map[string]int64) int64 {
 	var sb strings.Builder
 	sb.WriteString(a)
 	sb.WriteByte(b)
-	return sb.String()
+	return m[sb.String()]
 }
 
 func main() {
-	println(walkVal(reflect.ValueOf(int64(42))), walkVal(reflect.ValueOf(3.5)), buildStr("hi", '!'))
+	m := map[string]int64{"hi!": 7}
+	println(walkVal(reflect.ValueOf(int64(42))), walkVal(reflect.ValueOf(3.5)), buildStr("hi", '!', m))
 }
 `
 	if err := os.WriteFile(filepath.Join(td, "main.go"), []byte(src), 0o644); err != nil {
@@ -287,5 +288,20 @@ func main() {
 		"reflect.Value.Kind", "reflect.flag.kind", "reflect.Value.Int", "reflect.Value.Float")
 	checkNoCalls("testcoldpanic.buildStr",
 		"strings.(*Builder).WriteString", "strings.(*Builder).WriteByte",
-		"strings.(*Builder).copyCheck", "internal/abi.NoEscape")
+		"strings.(*Builder).copyCheck", "internal/abi.NoEscape", "runtime.mapaccess1_faststr")
+	// Verify native non-comma-ok map lookup calls runtime.mapaccess2_faststr directly.
+	sawDirectMapAccess2 := false
+	for _, fn := range low.Funcs {
+		if fn.Name != "testcoldpanic.buildStr" {
+			continue
+		}
+		for i := range fn.Values {
+			if fn.Values[i].Op == mir.OpCall && fn.Values[i].AuxSym == "runtime.mapaccess2_faststr" {
+				sawDirectMapAccess2 = true
+			}
+		}
+	}
+	if !sawDirectMapAccess2 {
+		t.Fatalf("expected testcoldpanic.buildStr to call runtime.mapaccess2_faststr directly")
+	}
 }

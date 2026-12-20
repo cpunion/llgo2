@@ -358,3 +358,84 @@ func TestByteLoadStoreCombineAndPostInlineBCE(t *testing.T) {
 			u32Stores, u8Stores, bswaps, outBE.Format())
 	}
 }
+
+func TestSmallInlineDiscountsAlwaysPanicsBlocks(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},                           // 0
+		{Kind: hir.TypeVoid},                              // 1
+		{Kind: hir.TypeBool, Size: 1, Align: 1},           // 2
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},          // 3
+		{Kind: hir.TypeUnsafePtr, Size: 8, Align: 8},      // 4
+		{Kind: hir.TypeInterface, Size: 16, Align: 8},     // 5: any
+	}
+
+	// Callee has a tiny 4-value hot path (`if x < 0 { panic(...) }; return x + 1`)
+	// paired with a large cold always-panicking block (~145 values total > maxLeafVals=140),
+	// so it ONLY qualifies when alwaysPanics blocks are discounted from hotVals.
+	cal := mir.NewFunc("pkg.checkedInc", spec)
+	px := cal.Emit(0, mir.OpParam, 3, 0, "x", 0, 1)
+	c0 := cal.Emit(0, mir.OpConstInt, 3, 0, "", 0, 1)
+	isNeg := cal.Emit(0, mir.OpCmpLt, 2, 0, "", 0, 1, px, c0)
+	bPanic := cal.NewBlock("panic.cold")
+	bOk := cal.NewBlock("fast.ok")
+	cal.SetBranch(0, isNeg, bPanic, bOk)
+
+	// Pad cold panic block with ~160 pure values before OpPanic so total len(cal.Values) > 140
+	// while remaining under the maxLeafVals+96 hard cap.
+	acc := px
+	for k := 0; k < 80; k++ {
+		c := cal.Emit(bPanic, mir.OpConstInt, 3, int64(k+1), "", 0, 2)
+		acc = cal.Emit(bPanic, mir.OpAdd, 3, 0, "", 0, 2, acc, c)
+	}
+	_ = acc
+	nilAny := cal.Emit(bPanic, mir.OpConstNil, 5, 0, "", 0, 2)
+	pm := cal.Emit(bPanic, mir.OpPanic, 0, 0, "", 0, 2, nilAny, 0)
+	cal.SetReturn(bPanic, mir.NoValue, pm)
+
+	c1 := cal.Emit(bOk, mir.OpConstInt, 3, 1, "", 0, 3)
+	res := cal.Emit(bOk, mir.OpAdd, 3, 0, "", 0, 3, px, c1)
+	cal.SetReturn(bOk, res, 0)
+
+	caller := mir.NewFunc("pkg.caller", spec)
+	cx := caller.Emit(0, mir.OpParam, 3, 0, "x", 0, 10)
+	got := caller.Emit(0, mir.OpCall, 3, 0, "pkg.checkedInc", 0, 10, cx, 0)
+	caller.SetReturn(0, got, got)
+
+	unit := &backend.Unit{
+		PkgPath: "pkg",
+		Target:  spec,
+		Types:   types,
+		Decls: []backend.FuncDecl{
+			{Sym: "pkg.checkedInc", ParamTypes: []hir.TypeID{3}, ResultTypes: []hir.TypeID{3}},
+			{Sym: "pkg.caller", ParamTypes: []hir.TypeID{3}, ResultTypes: []hir.TypeID{3}},
+		},
+		Funcs: []*mir.Func{cal, caller},
+	}
+
+	low := LowerUnit(unit, UnitOptions{
+		Ops:               OpsOptions{OptLevel: backend.OptO3},
+		EnableSmallInline: true,
+		EnableGCShadow:    true,
+	})
+	var outCaller *mir.Func
+	for _, fn := range low.Funcs {
+		if fn.Name == "pkg.caller" {
+			outCaller = fn
+		}
+	}
+	if outCaller == nil {
+		t.Fatal("missing pkg.caller")
+	}
+	if err := mir.Verify(outCaller); err != nil {
+		t.Fatalf("mir.Verify(pkg.caller): %v\n%s", err, outCaller.Format())
+	}
+	for i := range outCaller.Values {
+		if outCaller.Values[i].Op == mir.OpCall && outCaller.Values[i].AuxSym == "pkg.checkedInc" {
+			t.Fatalf("expected pkg.checkedInc (hotVals <= maxLeafVals despite large cold panic block) to inline:\n%s", outCaller.Format())
+		}
+	}
+}

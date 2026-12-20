@@ -684,7 +684,7 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 			return nil
 		}
 	} else {
-		if len(fn.Values) > maxLeafVals || len(fn.Blocks) > 38 {
+		if len(fn.Values) > maxLeafVals+96 || len(fn.Blocks) > 42 {
 			return nil
 		}
 	}
@@ -770,6 +770,7 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 	nonLoweredCalls := 0
 	nonUnreachBlks := 0
 	freshVals := 0
+	hotVals := 0
 	hasRTTIOp := false
 	b0HasPred := false
 	for _, p := range fn.Blocks[0].Preds {
@@ -984,9 +985,15 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 				paramTids[pi] = v.Type
 			}
 			freshVals++
+			if !isPostPanic && b.Term != mir.TermUnreachable {
+				hotVals++
+			}
 		}
 	}
 	if !hasRet || b0HasPred {
+		return nil
+	}
+	if !isFreshCoro && !isCoro && hotVals > maxLeafVals {
 		return nil
 	}
 	if isFreshCoro {
@@ -1016,17 +1023,17 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 		}
 	} else if nonLoweredCalls == 0 {
 		// Pure 0-call leaf helpers (e.g. (*groupReference).key, (*groupsReference).group,
-		// math/bits.Mul64, (*frame).activeCode, simd.pureOpcode, switch-on-width helpers):
-		// allow up to 8 small scalar/param allocas (<=96B total) and up to 18 non-unreachable
-		// blocks (panic_nil/panic_bounds blocks excluded).
-		if len(entryAllocs) > 8 || totalAllocBytes > 96 || nonUnreachBlks > 18 || len(rpo) > 32 {
+		// math/bits.Mul64, (*frame).activeCode, simd.pureOpcode, switch-on-width helpers,
+		// reflect.Value.Field/Int/Float): allow up to 8 small scalar/param allocas (<=96B
+		// total) and up to 18 non-unreachable/non-panic blocks (cold panic blocks discounted).
+		if len(entryAllocs) > 8 || totalAllocBytes > 96 || nonUnreachBlks > 18 || len(rpo) > 36 {
 			return nil
 		}
-	} else if len(entryAllocs) <= 2 && totalAllocBytes <= 32 && len(fn.Values) <= 44 && nonUnreachBlks <= 8 && len(rpo) <= 10 && nonLoweredCalls <= 3 {
+	} else if len(entryAllocs) <= 2 && totalAllocBytes <= 32 && hotVals <= 44 && nonUnreachBlks <= 8 && len(rpo) <= 12 && nonLoweredCalls <= 3 {
 		// Tiny small-alloca fast-path/slow-path dispatch wrapper (e.g. if fast { return leaf() }; slow(); check()):
 		// inline top-down BEFORE cold callees bloat it, so the hot leaf call can inline next round!
 	} else if nonLoweredCalls <= 2 && len(entryAllocs) <= 4 && totalAllocBytes <= 64 &&
-		nonUnreachBlks <= 18 && len(rpo) <= 32 &&
+		nonUnreachBlks <= 18 && len(rpo) <= 36 &&
 		hasCallFreePathToReturn(fn, inRPO, alwaysPanics, hasNonLoweredCallBlk, nil, nil) {
 		// Fast-path call-free leaf paired with 1-2 cold slow-path calls (e.g. after a
 		// switch-based leaf helper inlines into its fast-path/slow-path wrapper):
@@ -1036,10 +1043,10 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 		// Keep call-bearing wrappers strictly small at both -O2 and -O3 so we
 		// inline thin guards (Mutex.Lock/Unlock, fast-path atomic/nil guards)
 		// without bloating medium functions or regressing -O3 register pressure.
-		if len(entryAllocs) > 2 || len(fn.Values) > 48 || nonUnreachBlks > 8 || len(rpo) > 10 {
+		if len(entryAllocs) > 2 || hotVals > 48 || nonUnreachBlks > 8 || len(rpo) > 12 {
 			return nil
 		}
-		if nonLoweredCalls > 1 && !(nonLoweredCalls == 2 && len(fn.Values) <= 44 && nonUnreachBlks <= 8 && len(rpo) <= 10) {
+		if nonLoweredCalls > 1 && !(nonLoweredCalls == 2 && hotVals <= 44 && nonUnreachBlks <= 8 && len(rpo) <= 12) {
 			return nil
 		}
 	}

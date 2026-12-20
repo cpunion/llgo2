@@ -1179,6 +1179,15 @@ func (rw *funcRewriter) lowerMapGet(v *mir.Value, origArgs []mir.ValueID) mir.Va
 	}
 	vSz := l.physOf(valTid).size
 	if !commaOk && vSz <= 1024 {
+		if !l.ti.isWasm {
+			// On native targets, runtime.mapaccess1* is a 1-line wrapper around
+			// runtime.mapaccess2* that discards the bool result; calling mapaccess2*
+			// directly avoids an extra call frame per non-comma-ok map lookup while
+			// still receiving &zeroVal[0] on miss in return register 0.
+			resPair := rw.emitMapKeyCall(mapTid, mapRT, mp, kv, kvTid, valTid, "runtime.mapaccess2", false, l.tuplePtrBTid())
+			elemPtr := rw.emit(mir.OpExtractTuple, l.tidUnsafePtr, 0, "", 0, resPair)
+			return rw.emitLoad(elemPtr, valTid)
+		}
 		elemPtr := rw.emitMapKeyCall(mapTid, mapRT, mp, kv, kvTid, valTid, "runtime.mapaccess1", false, l.tidUnsafePtr)
 		return rw.emitLoad(elemPtr, valTid)
 	}
