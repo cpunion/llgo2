@@ -182,6 +182,9 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 	res := &backend.Result{}
 	if !opts.EmitObject {
 		res.Bitcode = kbcBytes
+		if !opts.DisableLineTables && spec != nil && !spec.Embedded && (spec.GOOS == "darwin" || spec.GOOS == "linux") {
+			res.PCLN = encodeKovaFnDebug(unit.Files, fnDebug)
+		}
 		return res, nil
 	}
 
@@ -195,6 +198,10 @@ func (b *Backend) CompileUnit(unit *backend.Unit, opts backend.Options) (*backen
 	}
 	return res, nil
 }
+
+// UsesKBCThinLTO reports that Kova's ThinLTO pipeline operates directly on
+// Kova `.kbc` modules rather than LLVM bitcode.
+func (b *Backend) UsesKBCThinLTO() bool { return true }
 
 // CompileLL compiles textual LLVM IR (.ll) produced by Plan 9 assembly
 // translation via Tier-0's portable clang path so Go stdlib .s files work
@@ -251,6 +258,10 @@ func (b *Backend) findKovaBin() string {
 }
 
 func (b *Backend) compileKBCSubprocess(kbc []byte, kovaTarget, optFlag, pkgPath string) ([]byte, error) {
+	return b.compileKBCSubprocessWithPeers(kbc, nil, kovaTarget, optFlag, pkgPath)
+}
+
+func (b *Backend) compileKBCSubprocessWithPeers(kbc []byte, peerPaths []string, kovaTarget, optFlag, pkgPath string) ([]byte, error) {
 	tmpDir, err := os.MkdirTemp("", "llgo2-kova-*")
 	if err != nil {
 		return nil, err
@@ -267,9 +278,28 @@ func (b *Backend) compileKBCSubprocess(kbc []byte, kovaTarget, optFlag, pkgPath 
 	if optFlag != "" && optFlag != "-O0" {
 		args = append(args, optFlag)
 	}
+	for _, pp := range peerPaths {
+		args = append(args, "--thinlto-lib", pp)
+	}
 	cmd := exec.Command(bin, args...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("kova compile (%s) failed: %v\n%s", pkgPath, err, strings.TrimSpace(string(out)))
+	}
+	return os.ReadFile(outPath)
+}
+
+func (b *Backend) extractKSUMSubprocess(kbcPath string) ([]byte, error) {
+	tmpDir, err := os.MkdirTemp("", "llgo2-ksum-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	outPath := filepath.Join(tmpDir, "unit.ksum")
+	bin := b.findKovaBin()
+	cmd := exec.Command(bin, "thinlto-summary", kbcPath, outPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("kova thinlto-summary (%s) failed: %v\n%s", filepath.Base(kbcPath), err, strings.TrimSpace(string(out)))
 	}
 	return os.ReadFile(outPath)
 }

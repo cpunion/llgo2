@@ -321,36 +321,45 @@ func isIntrinsicNoUnwind(v *mir.Value) bool {
 	return false
 }
 
-func (e *moduleEmitter) isCallNoUnwind(v *mir.Value, noUnwind map[string]bool) bool {
+// classifyDirectCallNoThrow checks direct no-throw / known-throwing call intercepts
+// shared by inferModuleNoUnwind (isCallNoUnwind) and hasAnyThrowingSiteInNormalCFG.
+// Returns (isNoThrow, decided).
+func classifyDirectCallNoThrow(v *mir.Value) (bool, bool) {
 	sym := v.AuxSym
 	if sym == "" {
-		return false
+		return false, true
 	}
-	// Never treat EH rethrow or returns_twice calls as noUnwind.
 	switch sym {
-	case "__llgo2_eh_end_catch", "__llgo2_eh_enter_lpad", "__llgo2_eh_coro_handle_exit",
-		"setjmp", "_setjmp", "__llgo2_setjmp":
-		return false
-	}
-	// Inlined no-throw direct intercepts in emitDirectCall.
-	switch sym {
+	case "__llgo2_eh_end_catch", "__llgo2_eh_enter_lpad", "__llgo2_eh_coro_handle_exit":
+		return false, true
 	case "__llgo2_tsan_acquire", "__llgo2_tsan_release", "__llgo2_memclr", "__llgo2_tls_ptr",
 		"__llgo2_coro_nosuspend_enter", "__llgo2_coro_nosuspend_exit",
 		"math.Float32bits", "math.Float32frombits", "math.Float64bits", "math.Float64frombits":
-		return true
+		return true, true
 	}
 	if v.Op == mir.OpForeignCall {
 		switch sym {
 		case "__llgo2_coro_get_susp", "__llgo2_coro_set_susp",
 			"__llgo2_dstack_push", "__llgo2_dstack_pop",
 			"__llgo2_dstack_get_top", "__llgo2_dstack_eh_anchor":
-			return true
+			return true, true
 		case "__llgo2_coro_select_resume":
-			return false
+			return false, true
 		}
-		if (v.Flags&mir.FlagCWrapSafe) != 0 && (e.tp.isWasm || e.tp.isEmbedded || e.tp.ptrSize != 8) {
-			return false
-		}
+	}
+	return false, false
+}
+
+func (e *moduleEmitter) isCallNoUnwind(v *mir.Value, noUnwind map[string]bool) bool {
+	if noThrow, decided := classifyDirectCallNoThrow(v); decided {
+		return noThrow
+	}
+	sym := v.AuxSym
+	if sym == "setjmp" || sym == "_setjmp" || sym == "__llgo2_setjmp" {
+		return false
+	}
+	if v.Op == mir.OpForeignCall && (v.Flags&mir.FlagCWrapSafe) != 0 && (e.tp.isWasm || e.tp.isEmbedded || e.tp.ptrSize != 8) {
+		return false
 	}
 	if spec, ok := runtimeSigTable[sym]; ok {
 		return spec.noUnwind && !spec.returnsTwice
@@ -383,31 +392,17 @@ func (fe *funcEmitter) hasAnyThrowingSiteInNormalCFG() bool {
 		if fe.prologueBlocks[bi] {
 			continue
 		}
-		b := &fe.fn.Blocks[bi]
-		for _, vid := range b.Values {
+		for _, vid := range fe.fn.Blocks[bi].Values {
 			v := &fe.fn.Values[vid]
 			switch v.Op {
 			case mir.OpCall, mir.OpForeignCall:
-				sym := v.AuxSym
-				if sym == "" {
-					return true
-				}
-				switch sym {
-				case "__llgo2_tsan_acquire", "__llgo2_tsan_release", "__llgo2_memclr", "__llgo2_tls_ptr",
-					"__llgo2_coro_nosuspend_enter", "__llgo2_coro_nosuspend_exit",
-					"math.Float32bits", "math.Float32frombits", "math.Float64bits", "math.Float64frombits":
-					continue
-				}
-				if v.Op == mir.OpForeignCall {
-					switch sym {
-					case "__llgo2_coro_get_susp", "__llgo2_coro_set_susp",
-						"__llgo2_dstack_push", "__llgo2_dstack_pop",
-						"__llgo2_dstack_get_top", "__llgo2_dstack_eh_anchor":
-						continue
-					case "__llgo2_coro_select_resume":
+				if noThrow, decided := classifyDirectCallNoThrow(v); decided {
+					if !noThrow {
 						return true
 					}
+					continue
 				}
+				sym := v.AuxSym
 				if backend.IsNoThrowRuntimeSym(sym) {
 					continue
 				}
@@ -430,6 +425,36 @@ func (fe *funcEmitter) hasAnyThrowingSiteInNormalCFG() bool {
 		}
 	}
 	return false
+}
+
+// propagateDerivedRoot propagates a per-ValueID root tag through pure pointer
+// derivation ops (OpFieldAddr, OpPtrIndex, OpConvert) across fe.rpoOrder.
+func (fe *funcEmitter) propagateDerivedRoot(root []mir.ValueID) {
+	fn := fe.fn
+	nVals := len(root)
+	for changed := true; changed; {
+		changed = false
+		for _, bi := range fe.rpoOrder {
+			for _, vid := range fn.Blocks[bi].Values {
+				if root[vid] != mir.NoValue {
+					continue
+				}
+				v := &fn.Values[vid]
+				if v.Op == mir.OpFieldAddr || v.Op == mir.OpPtrIndex || v.Op == mir.OpConvert {
+					args := fn.ValueArgs(vid)
+					if len(args) >= 1 && int(args[0]) < nVals && root[args[0]] != mir.NoValue {
+						root[vid] = root[args[0]]
+						changed = true
+					}
+				}
+			}
+		}
+	}
+}
+
+func isTlsPtrLookup(v *mir.Value) bool {
+	return (v.Op == mir.OpIntrinsic && v.AuxSym == "llgo2.tls_ptr") ||
+		((v.Op == mir.OpCall || v.Op == mir.OpForeignCall) && v.AuxSym == "__llgo2_tls_ptr")
 }
 
 // markDeadEHPrologueOps marks write-only DWARF EH metadata allocas
@@ -459,24 +484,7 @@ func (fe *funcEmitter) markDeadEHPrologueOps() {
 	if len(ehAllocSyms) == 0 {
 		return
 	}
-	for changed := true; changed; {
-		changed = false
-		for _, bi := range fe.rpoOrder {
-			for _, vid := range fn.Blocks[bi].Values {
-				if rootEHAlloc[vid] != mir.NoValue {
-					continue
-				}
-				v := &fn.Values[vid]
-				if v.Op == mir.OpFieldAddr || v.Op == mir.OpPtrIndex || v.Op == mir.OpConvert {
-					args := fn.ValueArgs(vid)
-					if len(args) >= 1 && int(args[0]) < nVals && rootEHAlloc[args[0]] != mir.NoValue {
-						rootEHAlloc[vid] = rootEHAlloc[args[0]]
-						changed = true
-					}
-				}
-			}
-		}
-	}
+	fe.propagateDerivedRoot(rootEHAlloc)
 
 	// 2. Check if any EH metadata alloca is read or escapes in reachable blocks.
 	ehEscaped := make(map[mir.ValueID]bool, len(ehAllocSyms))
@@ -549,34 +557,18 @@ func (fe *funcEmitter) markDeadEHPrologueOps() {
 
 	// 3. Identify pointers provably derived from llgo2.tls_ptr / __llgo2_tls_ptr
 	//    (guaranteed non-null, so dead non-volatile loads from them cannot trap).
-	tlsDerived := make([]bool, nVals)
+	rootTLS := make([]mir.ValueID, nVals)
+	for i := range rootTLS {
+		rootTLS[i] = mir.NoValue
+	}
 	for _, bi := range fe.rpoOrder {
 		for _, vid := range fn.Blocks[bi].Values {
-			v := &fn.Values[vid]
-			if (v.Op == mir.OpIntrinsic && v.AuxSym == "llgo2.tls_ptr") ||
-				((v.Op == mir.OpCall || v.Op == mir.OpForeignCall) && v.AuxSym == "__llgo2_tls_ptr") {
-				tlsDerived[vid] = true
+			if isTlsPtrLookup(&fn.Values[vid]) {
+				rootTLS[vid] = vid
 			}
 		}
 	}
-	for changed := true; changed; {
-		changed = false
-		for _, bi := range fe.rpoOrder {
-			for _, vid := range fn.Blocks[bi].Values {
-				if tlsDerived[vid] {
-					continue
-				}
-				v := &fn.Values[vid]
-				if v.Op == mir.OpFieldAddr || v.Op == mir.OpPtrIndex || v.Op == mir.OpConvert {
-					args := fn.ValueArgs(vid)
-					if len(args) >= 1 && int(args[0]) < nVals && tlsDerived[args[0]] {
-						tlsDerived[vid] = true
-						changed = true
-					}
-				}
-			}
-		}
-	}
+	fe.propagateDerivedRoot(rootTLS)
 
 	// 4. Iteratively mark dead any TLS load, TLS pointer arithmetic, or tls_ptr lookup
 	//    with zero remaining non-dead data uses in reachable blocks.
@@ -617,27 +609,13 @@ func (fe *funcEmitter) markDeadEHPrologueOps() {
 					continue
 				}
 				v := &fn.Values[vid]
-				switch v.Op {
-				case mir.OpLoad:
-					if (v.Flags & mir.FlagVolatile) == 0 {
-						args := fn.ValueArgs(vid)
-						if len(args) >= 1 && int(args[0]) < nVals && tlsDerived[args[0]] {
-							dead[vid] = true
-							changed = true
-						}
-					}
-				case mir.OpFieldAddr, mir.OpPtrIndex, mir.OpConvert:
-					if tlsDerived[vid] {
-						dead[vid] = true
-						changed = true
-					}
-				case mir.OpIntrinsic:
-					if v.AuxSym == "llgo2.tls_ptr" {
-						dead[vid] = true
-						changed = true
-					}
-				case mir.OpCall, mir.OpForeignCall:
-					if v.AuxSym == "__llgo2_tls_ptr" {
+				if isTlsPtrLookup(v) ||
+					((v.Op == mir.OpFieldAddr || v.Op == mir.OpPtrIndex || v.Op == mir.OpConvert) && rootTLS[vid] != mir.NoValue) {
+					dead[vid] = true
+					changed = true
+				} else if v.Op == mir.OpLoad && (v.Flags&mir.FlagVolatile) == 0 {
+					args := fn.ValueArgs(vid)
+					if len(args) >= 1 && int(args[0]) < nVals && rootTLS[args[0]] != mir.NoValue {
 						dead[vid] = true
 						changed = true
 					}

@@ -16,13 +16,13 @@ func TestL5_AllocZeroSinkingOverwriteLoopAndGCRootSafety(t *testing.T) {
 	}
 
 	types := []hir.TypeDesc{
-		{Kind: hir.TypeInvalid},                                      // 0
-		{Kind: hir.TypeVoid},                                         // 1
-		{Kind: hir.TypeInt64, Size: 8, Align: 8},                     // 2
-		{Kind: hir.TypeBool, Size: 1, Align: 1},                      // 3
-		{Kind: hir.TypeUint8, Size: 1, Align: 1},                     // 4
-		{Kind: hir.TypeArray, Elem: 4, Len: 16, Size: 16, Align: 1},  // 5: [16]byte
-		{Kind: hir.TypeUnsafePtr, Size: 8, Align: 8},                 // 6: ptr
+		{Kind: hir.TypeInvalid},                                     // 0
+		{Kind: hir.TypeVoid},                                        // 1
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},                    // 2
+		{Kind: hir.TypeBool, Size: 1, Align: 1},                     // 3
+		{Kind: hir.TypeUint8, Size: 1, Align: 1},                    // 4
+		{Kind: hir.TypeArray, Elem: 4, Len: 16, Size: 16, Align: 1}, // 5: [16]byte
+		{Kind: hir.TypeUnsafePtr, Size: 8, Align: 8},                // 6: ptr
 		{Kind: hir.TypeStruct, Size: 16, Align: 8, Fields: []hir.FieldDesc{ // 7: struct{ b uint8; _ [7]byte; x int64 } (has padding!)
 			{Type: 4, Offset: 0},
 			{Type: 2, Offset: 8},
@@ -139,8 +139,8 @@ func TestL5_AllocZeroSinkingOverwriteLoopAndGCRootSafety(t *testing.T) {
 	if got := plan[aBranchPartial]; got.kind != azSunk || got.targetBlk != int(bBranchA) {
 		t.Fatalf("aBranchPartial: expected azSunk to bBranchA(%d), got %+v", bBranchA, got)
 	}
-	if got := plan[aFullOverwrite]; got.kind != azSkip {
-		t.Fatalf("aFullOverwrite: expected azSkip (full [0,16) overwrite), got %+v", got)
+	if got := plan[aFullOverwrite]; got.kind != azSunk || got.targetBlk != int(bBranchB) {
+		t.Fatalf("aFullOverwrite: expected azSunk to bBranchB(%d) (Kova K-3 DSE elides full overwrite), got %+v", bBranchB, got)
 	}
 	if got := plan[aPaddedStruct]; got.kind != azSunk || got.targetBlk != int(bBranchB) {
 		t.Fatalf("aPaddedStruct: expected azSunk to bBranchB(%d) (must NOT skip padded struct!), got %+v", bBranchB, got)

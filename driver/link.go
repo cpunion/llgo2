@@ -1288,3 +1288,18 @@ func isBitcodeFile(path string) bool {
 	}
 	return false
 }
+
+// isKBCFile returns true if path begins with Kova KBC v1 magic ('K','B','C',0).
+func isKBCFile(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var hdr [4]byte
+	n, err := f.Read(hdr[:])
+	if err != nil || n < 4 {
+		return false
+	}
+	return hdr[0] == 'K' && hdr[1] == 'B' && hdr[2] == 'C' && hdr[3] == 0
+}

@@ -320,6 +320,7 @@ func (c *moduleCodegenCtx) compilePackage(impPath string) (pkgBuildOut, error) {
 			}
 			if facts.UseLTO {
 				objBlobs[0] = res.Bitcode
+				pclnBlobs[0] = res.PCLN
 			} else {
 				objBlobs[0] = res.Object
 				pclnBlobs[0] = res.PCLN
@@ -390,11 +391,13 @@ func (c *moduleCodegenCtx) compilePackage(impPath string) (pkgBuildOut, error) {
 				paths[si] = op
 			}
 		}
-		if !facts.UseLTO {
-			for si, pb := range pclnBlobs {
-				if len(pb) > 0 && si < len(paths) && paths[si] != "" {
-					_ = fsutil.WriteAtomic(paths[si]+".pcln", pb)
-				}
+		pclnExt := ".pcln"
+		if facts.UseLTO {
+			pclnExt = ".kpcln"
+		}
+		for si, pb := range pclnBlobs {
+			if len(pb) > 0 && si < len(paths) && paths[si] != "" {
+				_ = fsutil.WriteAtomic(paths[si]+pclnExt, pb)
 			}
 		}
 		return paths, nil

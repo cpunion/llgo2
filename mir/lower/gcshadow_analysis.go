@@ -832,6 +832,12 @@ func isAllocaNeededForGC(orig *mir.Func, allocVid mir.ValueID, isSafepoint []boo
 // ---------------------------------------------------------------------------
 
 func computeReachableDomTree(orig *mir.Func) (rpo []int, rpoIdx []int, idom []int) {
+	return computeReachableDomTreeForced(orig, nil)
+}
+
+// computeReachableDomTreeForced computes RPO and immediate dominators for orig,
+// optionally restricting blocks in `forced` to their statically known successor.
+func computeReachableDomTreeForced(orig *mir.Func, forced map[int]mir.BlockID) (rpo []int, rpoIdx []int, idom []int) {
 	nb := len(orig.Blocks)
 	rpoIdx = make([]int, nb)
 	idom = make([]int, nb)
@@ -850,9 +856,20 @@ func computeReachableDomTree(orig *mir.Func) (rpo []int, rpoIdx []int, idom []in
 	stk := make([]frame, 0, nb)
 	vis[0] = true
 	stk = append(stk, frame{b: 0, idx: 0})
+	var singleSucc [1]mir.BlockID
 	for len(stk) > 0 {
 		top := &stk[len(stk)-1]
-		succs := orig.Blocks[top.b].Succs
+		var succs []mir.BlockID
+		if len(forced) > 0 {
+			if fs, ok := forced[top.b]; ok {
+				singleSucc[0] = fs
+				succs = singleSucc[:]
+			} else {
+				succs = orig.Blocks[top.b].Succs
+			}
+		} else {
+			succs = orig.Blocks[top.b].Succs
+		}
 		if top.idx < len(succs) {
 			s := int(succs[top.idx])
 			top.idx++
@@ -894,6 +911,11 @@ func computeReachableDomTree(orig *mir.Func) (rpo []int, rpoIdx []int, idom []in
 				pi := int(p)
 				if pi < 0 || pi >= nb || idom[pi] < 0 {
 					continue
+				}
+				if len(forced) > 0 {
+					if fs, ok := forced[pi]; ok && int(fs) != b {
+						continue
+					}
 				}
 				if newIDom < 0 {
 					newIDom = pi
