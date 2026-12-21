@@ -50,6 +50,8 @@ func cleanSymbolName(name string) string {
 	}
 	if len(name) > 6 && name[len(name)-6:] == "$thunk" {
 		name = name[:len(name)-6]
+	} else if len(name) > 6 && name[len(name)-6:] == "$cbody" {
+		name = name[:len(name)-6]
 	} else if len(name) > 8 && name[len(name)-8:] == "$rescoro" {
 		name = name[:len(name)-8]
 	} else if len(name) > 7 && name[len(name)-7:] == "$resume" {

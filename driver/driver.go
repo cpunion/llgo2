@@ -22,6 +22,7 @@ import (
 	"github.com/xgo-dev/llgo2/backend/obj"
 	"github.com/xgo-dev/llgo2/backend/plan9asm"
 	"github.com/xgo-dev/llgo2/driver/builddag"
+	"github.com/xgo-dev/llgo2/driver/cgo"
 	"github.com/xgo-dev/llgo2/driver/exportcache"
 	"github.com/xgo-dev/llgo2/driver/firmware"
 	"github.com/xgo-dev/llgo2/driver/wasmpack"
@@ -98,8 +99,13 @@ type BuildStats struct {
 // CompilePackage runs Frontend -> Unified HIR -> Flat Go-MIR -> Verify -> Backend
 // for a single package.
 func CompilePackage(req CompileRequest) (*backend.Result, error) {
+	res, _, err := compilePackageWithMeta(req)
+	return res, err
+}
+
+func compilePackageWithMeta(req CompileRequest) (*backend.Result, bool, error) {
 	if req.Backend == nil {
-		return nil, fmt.Errorf("driver: Backend is required")
+		return nil, false, fmt.Errorf("driver: Backend is required")
 	}
 	cp, err := frontend.ParseAndCheck(frontend.Config{
 		PkgPath:   req.PkgPath,
@@ -108,23 +114,27 @@ func CompilePackage(req CompileRequest) (*backend.Result, error) {
 		Importer:  req.Importer,
 	}, req.Sources)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	hirPkg := hir.Build(cp)
 	blob, err := hir.Encode(hirPkg)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	reader, err := hir.Open(blob)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	unit, err := buildBackendUnit(reader, req.Target, true, int(req.Opts.OptLevel), false, nil, nil, nil, nil, unitBuildExtra{})
+	hasCCallback := pkgHasHIRCCallback(reader.Pkg, nil)
+	unit, err := buildBackendUnit(reader, req.Target, true, int(req.Opts.OptLevel), false, nil, nil, nil, nil, unitBuildExtra{
+		hasCCallback: hasCCallback,
+	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return req.Backend.CompileUnit(unit, req.Opts)
+	res, err := req.Backend.CompileUnit(unit, req.Opts)
+	return res, hasCCallback, err
 }
 
 // BuildExecutable compiles a single package and links it into an executable.
@@ -189,7 +199,7 @@ func BuildExecutable(req CompileRequest) (*backend.Result, error) {
 		}
 		return &backend.Result{}, nil
 	}
-	res, err := CompilePackage(req)
+	res, hasCCallback, err := compilePackageWithMeta(req)
 	if err != nil {
 		return nil, err
 	}
@@ -218,12 +228,12 @@ func BuildExecutable(req CompileRequest) (*backend.Result, error) {
 				return nil, rerr
 			}
 		}
-		if err := linkObjectsForTarget(req.Target, "", []string{objPath}, rtObj, req.ExtraLibs, req.OutputPath); err != nil {
+		if err := linkObjectsForTarget(req.Target, "", []string{objPath}, rtObj, req.ExtraLibs, req.OutputPath, false); err != nil {
 			return nil, err
 		}
 		return res, nil
 	}
-	if err := linkObjectsForTarget(req.Target, "", []string{objPath}, req.RuntimeC, req.ExtraLibs, req.OutputPath); err != nil {
+	if err := linkObjectsForTarget(req.Target, "", []string{objPath}, req.RuntimeC, req.ExtraLibs, req.OutputPath, hasCCallback); err != nil {
 		return nil, err
 	}
 	return res, nil
@@ -341,7 +351,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	// and DAG compilation, adding newly introduced deps (e.g. runtime/cgo, syscall).
 	cgoObjsByPath := make(map[string][]string)
 	cgoFlagsByPath := make(map[string][]string)
-	pkgs, err = preprocessCgoGraph(loader, pkgs, req, tmpDir, cgoObjsByPath, cgoFlagsByPath)
+	cgoReqsByPath := make(map[string]cgo.Request)
+	var preCgoHasCCallback bool
+	pkgs, preCgoHasCCallback, err = preprocessCgoGraph(loader, pkgs, req, tmpDir, cgoObjsByPath, cgoFlagsByPath, cgoReqsByPath)
 	if err != nil {
 		return nil, err
 	}
@@ -858,6 +870,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 							if req.Opts.GOROOTMinor > 0 && req.Opts.GOROOTMinor != 27 {
 								okKey += fmt.Sprintf("_g%d", req.Opts.GOROOTMinor)
 							}
+							if preCgoHasCCallback || plan.hasCCallback {
+								okKey += "_cf1"
+							}
 							if useLTO {
 								okKey += "_lto"
 							}
@@ -993,6 +1008,30 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		}
 	}
 
+	// Compute exact whole-program HasCCallback fact from resolved HIR (or cached
+	// reach plan). When false, normal programs pay LITERAL ZERO C-fence overhead
+	// across cgo, lower_cfence, and link-time archive scanning.
+	var hirHasCCallback bool
+	if cachedPlan != nil {
+		hirHasCCallback = cachedPlan.hasCCallback
+	} else {
+		hirHasCCallback = graphHasHIRCCallback(pkgs, hirReaders, reachRep)
+	}
+	hasCCallback := preCgoHasCCallback || hirHasCCallback
+	if hasCCallback && !preCgoHasCCallback && len(cgoReqsByPath) > 0 {
+		// Rare soundness fallback: a cross-package named func type passed to a
+		// C linkname was only resolved in HIR; re-emit fenced CGo objects so
+		// CGo calls in sibling packages are also protected.
+		for impPath, creq := range cgoReqsByPath {
+			creq.EnableFence = true
+			cres, cerr := cgo.Process(creq)
+			if cerr != nil {
+				return stats, fmt.Errorf("package %s: %w", impPath, cerr)
+			}
+			cgoObjsByPath[impPath] = cres.ObjFiles
+		}
+	}
+
 	// Precompute reachable package init order in Go 1.21+ lexical ready order
 	// (runtime and its dependencies first, then Kahn's topological sort breaking
 	// ties by lexicographically smallest import path) before Phase 3 so the entry
@@ -1019,7 +1058,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			}
 		}
 		if reachCacheKey != "" && reachRep != nil && cache != nil {
-			plan := buildReachPlanFromReport(pkgs, hirReaders, reachRep, pruneReflect, maySuspendIdx, ifaceEscFP, allInitSyms, entryPath)
+			plan := buildReachPlanFromReport(pkgs, hirReaders, reachRep, pruneReflect, hirHasCCallback, maySuspendIdx, ifaceEscFP, allInitSyms, entryPath)
 			enc := encodeReachPlan(plan)
 			req.Session.StoreReach(reachCacheKey, enc)
 			_ = cache.StoreReach(reachCacheKey, enc)
@@ -1073,6 +1112,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			}
 			if req.Opts.GOROOTMinor > 0 && req.Opts.GOROOTMinor != 27 {
 				objKey += fmt.Sprintf("_g%d", req.Opts.GOROOTMinor)
+			}
+			if hasCCallback {
+				objKey += "_cf1"
 			}
 			if useLTO {
 				objKey += "_lto"
@@ -1130,6 +1172,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		}
 		if ovs := pkgStrOverrides[pf.ImportPath]; len(ovs) > 0 {
 			objKey += "_x_" + hashStringOverrides(ovs)
+		}
+		if hasCCallback {
+			objKey += "_cf1"
 		}
 		if useLTO {
 			objKey += "_lto"
@@ -1481,6 +1526,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			extra := unitBuildExtra{
 				stringOverrides:            pkgStrOverrides[impPath],
 				disableExportedIfaceEscape: isSharedStdPkg(pf),
+				hasCCallback:               hasCCallback,
 			}
 			if maySuspendIdx != nil {
 				extra.maySuspendExt = maySuspendIdx.Ext
@@ -1911,9 +1957,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		}
 		linkErr = linkCArchive(objFiles, rt.obj, linkOut, exports)
 	case "c-shared":
-		linkErr = linkCShared(req.Target, objFiles, rt.obj, allLibs, linkOut)
+		linkErr = linkCShared(req.Target, objFiles, rt.obj, allLibs, linkOut, hasCCallback)
 	default:
-		linkErr = linkObjectsForTarget(req.Target, req.CacheDir, objFiles, rt.obj, allLibs, linkOut)
+		linkErr = linkObjectsForTarget(req.Target, req.CacheDir, objFiles, rt.obj, allLibs, linkOut, hasCCallback)
 	}
 	if req.Session != nil && req.Session.Sem != nil {
 		<-req.Session.Sem

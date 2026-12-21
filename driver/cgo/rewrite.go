@@ -24,11 +24,59 @@ type DirectCgoFunc struct {
 
 const cgo2DirectMarker = "\n/* llgo2-adr09-direct-cabi */\n"
 
+const cgo2FencePreamble = `#if (defined(__APPLE__) || defined(__linux__)) && (defined(__x86_64__) || defined(__aarch64__))
+#define LLGO2_CGO_HAS_FENCE 1
+#include <setjmp.h>
+#include <stdint.h>
+typedef struct _llgo2_c_fence_s {
+	jmp_buf jb;
+	void*   prev;
+	void*   saved_gc_frame;
+	void*   saved_dstack_top;
+	void*   saved_eh_catch_top;
+	void*   saved_m_state;
+	void*   saved_fp;
+	void*   callback_fp;
+	int     saved_ns_depth;
+	int     saved_ns_expected;
+	void*   pending_ex;
+} _llgo2_c_fence_t;
+extern volatile int __llgo2_c_fence_enabled;
+extern volatile unsigned int __llgo2_c_fence_safe_token;
+extern int __llgo2_c_fence_check_site(unsigned int*, void*);
+extern void __llgo2_c_fence_push(void*, void (*)(void*), void*);
+extern void __llgo2_c_fence_pop(void*);
+extern void __llgo2_c_fence_rethrow(void*) __attribute__((noreturn));
+static inline void _llgo2_c_fence_cleanup(_llgo2_c_fence_t** _fp) {
+	if (*_fp) __llgo2_c_fence_pop(*_fp);
+}
+#ifdef __APPLE__
+#define LLGO2_CGO_SETJMP(jb) _setjmp(jb)
+static void _llgo2_c_fence_do_longjmp(void* _jb) { _longjmp(*(jmp_buf*)_jb, 1); }
+#else
+#define LLGO2_CGO_SETJMP(jb) setjmp(jb)
+static void _llgo2_c_fence_do_longjmp(void* _jb) { longjmp(*(jmp_buf*)_jb, 1); }
+#endif
+#else
+#define LLGO2_CGO_HAS_FENCE 0
+#endif
+`
+
 // RewriteCgo2C parses `go tool cgo`'s generated `*.cgo2.c` wrapper functions
 // and appends direct C-ABI entry points `_llgo2_<cgoSym>(p0, p1, ...)` that
 // call the underlying C function directly in registers without packing/unpacking
 // a `void *v` frame struct.
 func RewriteCgo2C(src string) (string, map[string]DirectCgoFunc) {
+	return RewriteCgo2CWithOptions(src, false, nil)
+}
+
+// RewriteCgo2CWithOptions parses `*.cgo2.c` and appends direct C-ABI entry
+// points. When enableFence is false (programs with zero C->Go callbacks), ZERO
+// unwind-fence checks, globals, or setjmp trampolines are emitted, preserving
+// full ThinLTO inlining and literal 0 fast-path overhead. Even when enableFence
+// is true, functions listed in noCallback (`#cgo nocallback`) or the pure-leaf
+// nonblocking allowlist omit fence wrappers completely.
+func RewriteCgo2CWithOptions(src string, enableFence bool, noCallback map[string]bool) (string, map[string]DirectCgoFunc) {
 	funcs := make(map[string]DirectCgoFunc)
 	// Strip any prior appended block so re-running is idempotent.
 	if idx := strings.Index(src, cgo2DirectMarker); idx >= 0 {
@@ -36,9 +84,9 @@ func RewriteCgo2C(src string) (string, map[string]DirectCgoFunc) {
 	}
 
 	lines := strings.Split(src, "\n")
-	var appended strings.Builder
-	appended.WriteString(cgo2DirectMarker)
+	var bodies strings.Builder
 	emitted := 0
+	anyFence := false
 
 	for i := 0; i < len(lines); i++ {
 		if strings.TrimSpace(lines[i]) != "CGO_NO_SANITIZE_THREAD" {
@@ -89,12 +137,16 @@ func RewriteCgo2C(src string) (string, map[string]DirectCgoFunc) {
 		}
 
 		fnBody := lines[bodyStart+1 : bodyEnd]
-		info, code, ok := buildDirectCWrapper(cgoSym, cName, isErrno, fnBody)
+		useFence := enableFence && !noCallback[cName] && !directive.IsAllowlistedNonBlockingC(cName) && !directive.IsNoCFenceC(cName)
+		info, code, ok := buildDirectCWrapper(cgoSym, cName, isErrno, fnBody, useFence)
 		if ok {
 			funcs[cgoSym] = info
-			appended.WriteString(code)
-			appended.WriteByte('\n')
+			bodies.WriteString(code)
+			bodies.WriteByte('\n')
 			emitted++
+			if useFence {
+				anyFence = true
+			}
 		}
 		i = bodyEnd
 	}
@@ -102,6 +154,12 @@ func RewriteCgo2C(src string) (string, map[string]DirectCgoFunc) {
 	if emitted == 0 {
 		return src, funcs
 	}
+	var appended strings.Builder
+	appended.WriteString(cgo2DirectMarker)
+	if anyFence {
+		appended.WriteString(cgo2FencePreamble)
+	}
+	appended.WriteString(bodies.String())
 	return src + appended.String(), funcs
 }
 
@@ -115,7 +173,7 @@ func parseCgoSymName(sym string) (cName string, isErrno bool, ok bool) {
 	return "", false, false
 }
 
-func buildDirectCWrapper(cgoSym, cName string, isErrno bool, body []string) (DirectCgoFunc, string, bool) {
+func buildDirectCWrapper(cgoSym, cName string, isErrno bool, body []string, useFence bool) (DirectCgoFunc, string, bool) {
 	var paramDecls []string
 	var retDecl string
 	inStruct := false
@@ -239,23 +297,92 @@ func buildDirectCWrapper(cgoSym, cName string, isErrno bool, body []string) (Dir
 		paramSig = strings.Join(cParams, ", ")
 	}
 
-	fmt.Fprintf(&sb, "CGO_NO_SANITIZE_THREAD\n%s\n%s(%s)\n{\n", retTypeExpr, directSym, paramSig)
-	if isErrno {
-		sb.WriteString("\terrno = 0;\n")
+	emitBody := func(indent string) {
+		if isErrno {
+			sb.WriteString(indent + "errno = 0;\n")
+		}
+		if retDecl != "" {
+			fmt.Fprintf(&sb, "%s%s _cgo_r;\n", indent, retTypeExpr)
+		}
+		for _, cl := range callLines {
+			fmt.Fprintf(&sb, "%s%s\n", indent, cl)
+		}
+		if isErrno {
+			sb.WriteString(indent + "*_llgo2_errno_out = errno;\n")
+		}
+		if retDecl != "" {
+			sb.WriteString(indent + "return _cgo_r;\n")
+		}
 	}
-	if retDecl != "" {
-		fmt.Fprintf(&sb, "\t%s _cgo_r;\n", retTypeExpr)
+
+	if useFence {
+		var argNames []string
+		for idx := range paramDecls {
+			argNames = append(argNames, fmt.Sprintf("p%d", idx))
+		}
+		if isErrno {
+			argNames = append(argNames, "_llgo2_errno_out")
+		}
+		fenceSym := "_llgo2_fence_" + cgoSym
+		siteSym := "_llgo2_site_" + cgoSym
+		sb.WriteString("#if LLGO2_CGO_HAS_FENCE\n")
+		fmt.Fprintf(&sb, "static unsigned int %s = 0;\n", siteSym)
+		fmt.Fprintf(&sb, "CGO_NO_SANITIZE_THREAD\n%s\n%s(%s);\n", retTypeExpr, directSym, paramSig)
+		fmt.Fprintf(&sb, "static __attribute__((noinline, cold))\n%s\n%s(%s)\n{\n", retTypeExpr, fenceSym, paramSig)
+		fmt.Fprintf(&sb, "#ifdef %s\n\tvoid* _llgo2_tgt = (void*)(uintptr_t)&%s;\n#else\n\tvoid* _llgo2_tgt = (void*)(uintptr_t)(%s);\n#endif\n", cName, directSym, cName)
+		fmt.Fprintf(&sb, "\tif (__llgo2_c_fence_check_site(&%s, _llgo2_tgt) == 0) {\n", siteSym)
+		emitBody("\t\t")
+		if retDecl == "" {
+			sb.WriteString("\t\treturn;\n")
+		}
+		sb.WriteString("\t}\n")
+		sb.WriteString("\t_llgo2_c_fence_t _llgo2_f;\n")
+		sb.WriteString("\t_llgo2_c_fence_t* _llgo2_fp __attribute__((cleanup(_llgo2_c_fence_cleanup))) = &_llgo2_f;\n")
+		sb.WriteString("\t__llgo2_c_fence_push(&_llgo2_f, _llgo2_c_fence_do_longjmp, __builtin_frame_address(0));\n")
+		sb.WriteString("\tif (__builtin_expect(LLGO2_CGO_SETJMP(_llgo2_f.jb) == 0, 1)) {\n")
+		if isErrno {
+			sb.WriteString("\t\terrno = 0;\n")
+		}
+		if retDecl != "" {
+			fmt.Fprintf(&sb, "\t\t%s _cgo_r;\n", retTypeExpr)
+		}
+		for _, cl := range callLines {
+			fmt.Fprintf(&sb, "\t\t%s\n", cl)
+		}
+		if isErrno {
+			sb.WriteString("\t\t*_llgo2_errno_out = errno;\n")
+		}
+		sb.WriteString("\t\t_llgo2_fp = 0;\n")
+		sb.WriteString("\t\t__llgo2_c_fence_pop(&_llgo2_f);\n")
+		if retDecl != "" {
+			sb.WriteString("\t\treturn _cgo_r;\n")
+		} else {
+			sb.WriteString("\t\treturn;\n")
+		}
+		sb.WriteString("\t} else {\n")
+		sb.WriteString("\t\t_llgo2_fp = 0;\n")
+		sb.WriteString("\t\t__llgo2_c_fence_rethrow(&_llgo2_f);\n")
+		sb.WriteString("\t}\n")
+		sb.WriteString("}\n")
+		sb.WriteString("#endif\n")
+
+		fmt.Fprintf(&sb, "CGO_NO_SANITIZE_THREAD\n%s\n%s(%s)\n{\n", retTypeExpr, directSym, paramSig)
+		sb.WriteString("#if LLGO2_CGO_HAS_FENCE\n")
+		fmt.Fprintf(&sb, "\tif (__builtin_expect(%s != __llgo2_c_fence_safe_token, 0)) {\n", siteSym)
+		if retDecl != "" {
+			fmt.Fprintf(&sb, "\t\treturn %s(%s);\n", fenceSym, strings.Join(argNames, ", "))
+		} else {
+			fmt.Fprintf(&sb, "\t\t%s(%s);\n\t\treturn;\n", fenceSym, strings.Join(argNames, ", "))
+		}
+		sb.WriteString("\t}\n")
+		sb.WriteString("#endif\n")
+		emitBody("\t")
+		sb.WriteString("}\n")
+	} else {
+		fmt.Fprintf(&sb, "CGO_NO_SANITIZE_THREAD\n%s\n%s(%s)\n{\n", retTypeExpr, directSym, paramSig)
+		emitBody("\t")
+		sb.WriteString("}\n")
 	}
-	for _, cl := range callLines {
-		fmt.Fprintf(&sb, "\t%s\n", cl)
-	}
-	if isErrno {
-		sb.WriteString("\t*_llgo2_errno_out = errno;\n")
-	}
-	if retDecl != "" {
-		sb.WriteString("\treturn _cgo_r;\n")
-	}
-	sb.WriteString("}\n")
 
 	info := DirectCgoFunc{
 		DirectSym: directSym,

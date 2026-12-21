@@ -45,15 +45,16 @@ type Directives struct {
 
 // Request describes one package requiring cgo preprocessing.
 type Request struct {
-	PkgPath   string
-	PkgDir    string
-	GOROOT    string
-	Target    *target.Spec
-	Sources   []frontend.SourceFile
-	CacheDir  string
-	TempDir   string
-	Mode      Mode
-	EnableLTO bool
+	PkgPath     string
+	PkgDir      string
+	GOROOT      string
+	Target      *target.Spec
+	Sources     []frontend.SourceFile
+	CacheDir    string
+	TempDir     string
+	Mode        Mode
+	EnableLTO   bool
+	EnableFence bool // Whole-program HasCCallback: emit per-site unwind fences in *.cgo2.c
 }
 
 // Result contains the cgo-lowered artifacts ready for llgo2's normal Go + Plan 9 .s + linker pipeline.
@@ -62,6 +63,14 @@ type Result struct {
 	AsmFiles   []frontend.SourceFile // Generated Plan 9 .s files (e.g. _cgo_trampolines.s in Go 1.28 bindings mode)
 	ObjFiles   []string              // Compiled C wrapper .o files (classic mode)
 	ExtraFlags []string              // Linker flags from #cgo LDFLAGS / pkg-config
+}
+
+// cgoExportHasCallbacks reports whether cmd/cgo's generated _cgo_export.c
+// actually defines at least one //export Go callback trampoline (as opposed to
+// the boilerplate `extern void crosscall2(...)` prototype emitted for every
+// cgo package even when zero //export functions exist).
+func cgoExportHasCallbacks(src string) bool {
+	return strings.Contains(src, "crosscall2(_cgoexp_") || strings.Contains(src, "_cgoexp_")
 }
 
 // HasImportC reports whether any source file in sources imports pseudo-package "C".
@@ -316,18 +325,36 @@ func Process(req Request) (*Result, error) {
 			return nil, rdErr
 		}
 		for _, e := range ents {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".cgo2.c") {
+			if e.IsDir() {
 				continue
 			}
-			cp := filepath.Join(dstDir, e.Name())
-			raw, rErr := os.ReadFile(cp)
-			if rErr != nil {
-				return nil, rErr
-			}
-			aug, _ := RewriteCgo2C(string(raw))
-			if aug != string(raw) {
-				if wErr := os.WriteFile(cp, []byte(aug), 0o644); wErr != nil {
-					return nil, wErr
+			if strings.HasSuffix(e.Name(), ".cgo2.c") {
+				cp := filepath.Join(dstDir, e.Name())
+				raw, rErr := os.ReadFile(cp)
+				if rErr != nil {
+					return nil, rErr
+				}
+				aug, _ := RewriteCgo2CWithOptions(string(raw), req.EnableFence, dirs.NoCallback)
+				if aug != string(raw) {
+					if wErr := os.WriteFile(cp, []byte(aug), 0o644); wErr != nil {
+						return nil, wErr
+					}
+				}
+			} else if e.Name() == "_cgo_export.c" {
+				cp := filepath.Join(dstDir, e.Name())
+				raw, rErr := os.ReadFile(cp)
+				if rErr != nil {
+					return nil, rErr
+				}
+				s := string(raw)
+				const marker = "\n/* llgo2-c-fence-ctor-v2 */\n"
+				if cgoExportHasCallbacks(s) && !strings.Contains(s, marker) {
+					s += marker +
+						"extern void __llgo2_c_fence_enable(void);\n" +
+						"__attribute__((constructor)) static void _llgo2_cgo_enable_fence_ctor(void) { __llgo2_c_fence_enable(); }\n"
+					if wErr := os.WriteFile(cp, []byte(s), 0o644); wErr != nil {
+						return nil, wErr
+					}
 				}
 			}
 		}
@@ -340,7 +367,15 @@ func Process(req Request) (*Result, error) {
 			return nil, err
 		}
 		h := sha256.New()
-		fmt.Fprintf(h, "cgo-v3\n%s\nmode=%d\ntarget=%s\ngoroot=%s\n%s\n", req.PkgPath, req.Mode, targetFP, req.GOROOT, strings.Join(cflags, " "))
+		fmt.Fprintf(h, "cgo-v9\n%s\nmode=%d\nfence=%v\ntarget=%s\ngoroot=%s\n%s\n", req.PkgPath, req.Mode, req.EnableFence, targetFP, req.GOROOT, strings.Join(cflags, " "))
+		if req.EnableFence && len(dirs.NoCallback) > 0 {
+			ncNames := make([]string, 0, len(dirs.NoCallback))
+			for name := range dirs.NoCallback {
+				ncNames = append(ncNames, name)
+			}
+			sort.Strings(ncNames)
+			fmt.Fprintf(h, "nocb=%s\n", strings.Join(ncNames, ","))
+		}
 		for _, sf := range req.Sources {
 			sh := sha256.Sum256([]byte(sf.Src))
 			fmt.Fprintf(h, "%s:%x\n", filepath.Base(sf.Name), sh[:8])
@@ -431,9 +466,17 @@ func Process(req Request) (*Result, error) {
 	sort.Strings(asmGen)
 	sort.Strings(cGen)
 
-	// Reconstruct directMap from the (already rewritten) *.cgo2.c files read-only.
+	// Reconstruct directMap from the (already rewritten) *.cgo2.c files read-only,
+	// and detect whether _cgo_export.c defines any //export callbacks (crosscall2).
 	directMap := make(map[string]DirectCgoFunc)
+	hasCgoExport := false
 	for _, cp := range cGen {
+		if filepath.Base(cp) == "_cgo_export.c" {
+			if raw, err := os.ReadFile(cp); err == nil && cgoExportHasCallbacks(string(raw)) {
+				hasCgoExport = true
+			}
+			continue
+		}
 		if !strings.HasSuffix(cp, ".cgo2.c") {
 			continue
 		}
@@ -441,7 +484,7 @@ func Process(req Request) (*Result, error) {
 		if err != nil {
 			return nil, err
 		}
-		_, funcs := RewriteCgo2C(string(raw))
+		_, funcs := RewriteCgo2CWithOptions(string(raw), req.EnableFence, dirs.NoCallback)
 		for sym, info := range funcs {
 			directMap[sym] = info
 		}
@@ -459,12 +502,19 @@ func Process(req Request) (*Result, error) {
 		src := string(data)
 		if filepath.Base(p) == "_cgo_gotypes.go" {
 			src = RewriteGotypesDirect(src, directMap, dirs)
+			if hasCgoExport {
+				src += "\n//go:linkname _llgo2_register_cgo_cb_tramp runtime.__llgo2_register_cgo_cb_tramp\n" +
+					"func _llgo2_register_cgo_cb_tramp()\n" +
+					"func init() { _llgo2_register_cgo_cb_tramp() }\n"
+			}
 		} else if strings.HasSuffix(p, ".cgo1.go") {
 			// _cgo_export.c defines the exported C trampoline symbol; keep the
-			// Go implementation under its normal Go symbol so they do not collide.
-			src = strings.ReplaceAll(src, "\n//export ", "\n// cgo-exported ")
+			// Go implementation under its normal Go symbol so they do not collide,
+			// and prevent inlining into _cgoexp_* so stack traces preserve the
+			// exported Go function's exact symbol and file:line.
+			src = strings.ReplaceAll(src, "\n//export ", "\n//go:noinline\n// cgo-exported ")
 			if strings.HasPrefix(src, "//export ") {
-				src = "// cgo-exported " + strings.TrimPrefix(src, "//export ")
+				src = "//go:noinline\n// cgo-exported " + strings.TrimPrefix(src, "//export ")
 			}
 			src = RewriteCgo1Go(src)
 		}

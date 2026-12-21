@@ -38,7 +38,8 @@ func isKovaPCLNSym(goName string) bool {
 	if goName == "" {
 		return false
 	}
-	if goName == "__llgo2_coro_call_resume" || goName == "__llgo2_coro_call_resume2" {
+	if goName == "__llgo2_coro_call_resume" || goName == "__llgo2_coro_call_resume2" ||
+		strings.HasPrefix(goName, "_cgoexp_") {
 		return true
 	}
 	if goName == "main" || strings.HasPrefix(goName, "__llgo2_") || strings.HasPrefix(goName, "_llgo2_") ||

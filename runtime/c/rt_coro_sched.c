@@ -424,6 +424,7 @@ static void* sysmon_pthread_entry(void* arg) {
     (void)arg;
     __llgo2_tls_m_state = NULL;
     llgo2_os_mutex_lock(&g_sysmon_mu);
+    int64_t start_ns = __llgo2_nanotime();
     uint64_t elapsed_ms = 0;
     uint64_t last_preempt_ms = 0;
     uint32_t wait_ms = 2u;
@@ -435,6 +436,13 @@ static void* sysmon_pthread_entry(void* arg) {
             break;
         }
         elapsed_ms += wait_ms;
+        int64_t now_ns = __llgo2_nanotime();
+        if (now_ns > start_ns) {
+            uint64_t real_ms = (uint64_t)((now_ns - start_ns) / 1000000LL);
+            if (real_ms > elapsed_ms) {
+                elapsed_ms = real_ms;
+            }
+        }
         atomic_fetch_add_explicit(&__llgo2_sysmon_tick_count, 1, memory_order_relaxed);
         // 10 ms cooperative preemption quantum (matching Go's sysmon forcePreemptNS).
         if (elapsed_ms - last_preempt_ms >= 10u) {

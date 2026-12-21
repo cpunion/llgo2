@@ -14,7 +14,7 @@ void _cgo_release_context(size_t ctxt) {
     (void)ctxt;
 }
 
-void crosscall2(void (*fn)(void*), void* a, int n, size_t ctxt) {
+LLGO2_SCHED_TRAMP void crosscall2(void (*fn)(void*), void* a, int n, size_t ctxt) {
     (void)n;
     (void)ctxt;
     if (!fn) return;
@@ -30,12 +30,169 @@ void crosscall2(void (*fn)(void*), void* a, int n, size_t ctxt) {
         __llgo2_tls.cur_m = &__llgo2_m0_state;
     }
     __llgo2_coro_nosuspend_enter();
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+    llgo2_c_fence* fence = llgo2_c_fence_head();
+    uintptr_t prev_cb_fp = 0;
+    if (fence) {
+        prev_cb_fp = fence->callback_fp;
+        fence->callback_fp = (uintptr_t)__builtin_frame_address(0);
+    }
+#endif
+    void* tramp_fv = __llgo2_cgo_cb_tramp_fv;
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+    if (__builtin_expect(tramp_fv != NULL && fence != NULL, 0)) {
+        void* code = *(void**)tramp_fv;
+        typedef void (*fv2_t)(void* LLGO2_SWIFTSELF, void*, void*) LLGO2_SWIFTCALL;
+        ((fv2_t)code)(tramp_fv, (void*)fn, a);
+    } else {
+        fn(a);
+    }
+#else
+    (void)tramp_fv;
     fn(a);
+#endif
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+    if (fence) {
+        fence->callback_fp = prev_cb_fp;
+    }
+#endif
     __llgo2_coro_nosuspend_exit();
     if (m && saved_in_c != 0) {
         atomic_store_explicit(&m->in_c_since, 1u, memory_order_relaxed);
     }
 }
+
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+static inline void llgo2_cgocall_fence_cleanup(llgo2_c_fence** fp) {
+    if (*fp) __llgo2_c_fence_pop(*fp);
+}
+static void llgo2_cgocall_do_longjmp(void* jb) {
+#ifdef __APPLE__
+    _longjmp(*(jmp_buf*)jb, 1);
+#else
+    longjmp(*(jmp_buf*)jb, 1);
+#endif
+}
+
+static __attribute__((noinline, cold)) void llgo2_c_fence_call_sjlj(void (*tramp)(void*), void* args) {
+    llgo2_m_state* m = __llgo2_tls_m_state;
+    uint64_t saved_in_c = 0;
+    if (__builtin_expect(m != NULL, 1)) {
+        saved_in_c = atomic_exchange_explicit(&m->in_c_since, 1u, memory_order_relaxed);
+    }
+    llgo2_c_fence fence;
+    llgo2_c_fence* fp __attribute__((cleanup(llgo2_cgocall_fence_cleanup))) = &fence;
+    __llgo2_c_fence_push(&fence, llgo2_cgocall_do_longjmp, __builtin_frame_address(0));
+#ifdef __APPLE__
+    if (__builtin_expect(_setjmp(fence.jb) == 0, 1)) {
+#else
+    if (__builtin_expect(setjmp(fence.jb) == 0, 1)) {
+#endif
+        tramp(args);
+        fp = NULL;
+        __llgo2_c_fence_pop(&fence);
+    } else {
+        fp = NULL;
+        __llgo2_c_fence_rethrow(&fence);
+    }
+    if (__builtin_expect(m != NULL, 1) && saved_in_c == 0) {
+        atomic_store_explicit(&m->in_c_since, 0u, memory_order_relaxed);
+        if (__builtin_expect(atomic_load_explicit(&m->detached, memory_order_relaxed) != 0, 0)) {
+            __llgo2_exitsyscall_slow(m);
+        }
+    }
+}
+#endif
+
+void __llgo2_c_fence_enable(void) {
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+    __llgo2_c_fence_call_fn = llgo2_c_fence_call_sjlj;
+    __llgo2_c_fence_probe_target_fn = llgo2_c_fence_probe_target;
+    llgo2_c_fence_auto_probe();
+#endif
+}
+
+typedef struct {
+    llgo2_m_state* m;
+    uint64_t       saved_in_c;
+    uintptr_t      prev_cb_fp;
+    void*          fence;
+} llgo2_c_cb_state;
+
+__attribute__((noinline))
+void __llgo2_c_cb_enter(void* raw_state) {
+    llgo2_c_cb_state* st = (llgo2_c_cb_state*)raw_state;
+    llgo2_m_state* m = __llgo2_tls_m_state;
+    uint64_t saved_in_c = 0;
+    if (m) {
+        saved_in_c = atomic_exchange_explicit(&m->in_c_since, 0u, memory_order_acq_rel);
+        if (__builtin_expect(atomic_load_explicit(&m->detached, memory_order_relaxed) != 0, 0)) {
+            __llgo2_exitsyscall_slow(m);
+        }
+    } else {
+        __llgo2_tls_m_state = &__llgo2_m0_state;
+        __llgo2_tls.cur_m = &__llgo2_m0_state;
+    }
+    __llgo2_coro_nosuspend_enter();
+    if (st) {
+        st->m = m;
+        st->saved_in_c = saved_in_c;
+        st->prev_cb_fp = 0;
+        st->fence = NULL;
+    }
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+    llgo2_c_fence* fence = llgo2_c_fence_head();
+    if (fence) {
+        uintptr_t my_fp = (uintptr_t)__builtin_frame_address(0);
+        uintptr_t cb_fp = (my_fp != 0 && (my_fp & 7u) == 0) ? ((const uintptr_t*)my_fp)[0] : 0;
+        if (st) {
+            st->prev_cb_fp = fence->callback_fp;
+            st->fence = (void*)fence;
+        }
+        fence->callback_fp = cb_fp;
+    }
+#endif
+}
+
+void __llgo2_c_cb_exit(void* raw_state) {
+    llgo2_c_cb_state* st = (llgo2_c_cb_state*)raw_state;
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+    if (st && st->fence) {
+        ((llgo2_c_fence*)st->fence)->callback_fp = st->prev_cb_fp;
+    }
+#endif
+    __llgo2_coro_nosuspend_exit();
+    if (st && st->m && st->saved_in_c != 0) {
+        atomic_store_explicit(&st->m->in_c_since, 1u, memory_order_relaxed);
+    }
+}
+
+void __llgo2_c_cb_unwind(void* raw_state) {
+    llgo2_c_cb_state* st = (llgo2_c_cb_state*)raw_state;
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+    if (st && st->fence) {
+        ((llgo2_c_fence*)st->fence)->callback_fp = st->prev_cb_fp;
+    }
+    __llgo2_c_fence_intercept_if_panicking();
+#endif
+    __llgo2_coro_nosuspend_exit();
+    if (st && st->m && st->saved_in_c != 0) {
+        atomic_store_explicit(&st->m->in_c_since, 1u, memory_order_relaxed);
+    }
+}
+
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+typedef struct {
+    int32_t (*fn)(void*);
+    void*   arg;
+    int32_t rc;
+} llgo2_cgocall_tramp_args;
+
+static void llgo2_cgocall_tramp(void* raw) {
+    llgo2_cgocall_tramp_args* a = (llgo2_cgocall_tramp_args*)raw;
+    a->rc = a->fn(a->arg);
+}
+#endif
 
 int32_t __llgo2_cgocall(void* fn, uintptr_t arg) {
     if (!fn) return 0;
@@ -44,7 +201,18 @@ int32_t __llgo2_cgocall(void* fn, uintptr_t arg) {
     if (__builtin_expect(m != NULL, 1)) {
         atomic_store_explicit(&m->in_c_since, 1u, memory_order_relaxed);
     }
-    int32_t rc = ((cgo_fn_t)fn)((void*)arg);
+    int32_t rc = 0;
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+    if (__builtin_expect(__llgo2_c_fence_enabled != 0 && __llgo2_c_fence_call_fn != NULL, 0)) {
+        llgo2_cgocall_tramp_args ta = { (cgo_fn_t)fn, (void*)arg, 0 };
+        __llgo2_c_fence_call_fn(llgo2_cgocall_tramp, &ta);
+        rc = ta.rc;
+    } else {
+        rc = ((cgo_fn_t)fn)((void*)arg);
+    }
+#else
+    rc = ((cgo_fn_t)fn)((void*)arg);
+#endif
     if (__builtin_expect(m != NULL, 1)) {
         atomic_store_explicit(&m->in_c_since, 0u, memory_order_relaxed);
         if (__builtin_expect(atomic_load_explicit(&m->detached, memory_order_relaxed) != 0, 0)) {
@@ -135,15 +303,54 @@ static bool llgo2_is_sched_tramp_pc(uintptr_t raw_pc) {
 }
 #endif
 
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+static inline uintptr_t llgo2_c_fence_bridge_fp(uintptr_t cur_fp, uintptr_t stack_hi, bool exact_only) {
+    llgo2_c_fence* f = llgo2_c_fence_head();
+    while (f) {
+        if (exact_only) {
+            if (f->callback_fp == cur_fp && f->saved_fp > cur_fp &&
+                (stack_hi == 0 || f->saved_fp + 16u <= stack_hi)) {
+                return f->saved_fp;
+            }
+        } else {
+            if (f->saved_fp > cur_fp && (stack_hi == 0 || f->saved_fp + 16u <= stack_hi)) {
+                return f->saved_fp;
+            }
+        }
+        f = f->prev;
+    }
+    return 0;
+}
+#endif
+
 LLGO2_RT_DEF int64_t llgo2_walk_fp_pairs(uintptr_t fp, uintptr_t stack_lo, uintptr_t stack_hi,
                                    uintptr_t* pcs, uintptr_t* fps, int64_t cap) {
     int64_t n = 0;
     uintptr_t prev_fp = 0;
     while (n < cap && fp != 0) {
-        if ((fp & 7u) != 0) break;
-        if (stack_lo != 0 && fp < stack_lo) break;
-        if (stack_hi != 0 && fp + 16u > stack_hi) break;
-        if (prev_fp != 0 && fp <= prev_fp) break;
+        if ((fp & 7u) != 0 || (stack_lo != 0 && fp < stack_lo) ||
+            (stack_hi != 0 && fp + 16u > stack_hi) || (prev_fp != 0 && fp <= prev_fp)) {
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+            if (prev_fp != 0) {
+                uintptr_t bridged = llgo2_c_fence_bridge_fp(prev_fp, stack_hi, false);
+                if (bridged != 0) {
+                    fp = bridged;
+                    continue;
+                }
+            }
+#endif
+            break;
+        }
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+        {
+            uintptr_t bridged = llgo2_c_fence_bridge_fp(fp, stack_hi, true);
+            if (bridged != 0) {
+                prev_fp = fp;
+                fp = bridged;
+                continue;
+            }
+        }
+#endif
         uintptr_t pair[2];
         memcpy(pair, (const void*)fp, sizeof(pair));
         uintptr_t next_fp = pair[0];
@@ -151,12 +358,37 @@ LLGO2_RT_DEF int64_t llgo2_walk_fp_pairs(uintptr_t fp, uintptr_t stack_lo, uintp
 #if defined(__aarch64__) || defined(__arm64__)
         ret_pc &= (uintptr_t)0x0000FFFFFFFFFFFFULL;
 #endif
-        if (ret_pc == 0) break;
+        if (ret_pc == 0) {
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+            uintptr_t bridged = llgo2_c_fence_bridge_fp(fp, stack_hi, false);
+            if (bridged != 0) {
+                prev_fp = fp;
+                fp = bridged;
+                continue;
+            }
+#endif
+            break;
+        }
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+        if (next_fp != 0) {
+            uintptr_t bridged = llgo2_c_fence_bridge_fp(next_fp, stack_hi, true);
+            if (bridged != 0) {
+                prev_fp = next_fp;
+                fp = bridged;
+                continue;
+            }
+        }
+#endif
         pcs[n] = ret_pc;
         if (fps) fps[n] = next_fp;
         n++;
         prev_fp = fp;
         fp = next_fp;
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+        if (fp == 0) {
+            fp = llgo2_c_fence_bridge_fp(prev_fp, stack_hi, false);
+        }
+#endif
     }
     return n;
 }
@@ -204,6 +436,9 @@ static inline bool llgo2_is_skippable_rt_pc(uintptr_t raw_pc) {
 #if !defined(__APPLE__) && !defined(__linux__)
     return llgo2_is_sched_tramp_pc(raw_pc);
 #else
+    if (__llgo2_pcln_has_entries() && llgo2_is_transparent_wrapper_pc((void*)(raw_pc - 1u))) {
+        return true;
+    }
     return false;
 #endif
 }
@@ -252,10 +487,29 @@ LLGO2_RT_DEF int64_t llgo2_walk_fp_spliced(uintptr_t fp, uintptr_t stack_lo, uin
     int64_t n = 0;
     uintptr_t prev_fp = 0;
     while (n < cap && fp != 0) {
-        if ((fp & 7u) != 0) break;
-        if (stack_lo != 0 && fp < stack_lo) break;
-        if (stack_hi != 0 && fp + 16u > stack_hi) break;
-        if (prev_fp != 0 && fp <= prev_fp) break;
+        if ((fp & 7u) != 0 || (stack_lo != 0 && fp < stack_lo) ||
+            (stack_hi != 0 && fp + 16u > stack_hi) || (prev_fp != 0 && fp <= prev_fp)) {
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+            if (prev_fp != 0) {
+                uintptr_t bridged = llgo2_c_fence_bridge_fp(prev_fp, stack_hi, false);
+                if (bridged != 0) {
+                    fp = bridged;
+                    continue;
+                }
+            }
+#endif
+            break;
+        }
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+        {
+            uintptr_t bridged = llgo2_c_fence_bridge_fp(fp, stack_hi, true);
+            if (bridged != 0) {
+                prev_fp = fp;
+                fp = bridged;
+                continue;
+            }
+        }
+#endif
         uintptr_t pair[2];
         memcpy(pair, (const void*)fp, sizeof(pair));
         uintptr_t next_fp = pair[0];
@@ -263,7 +517,27 @@ LLGO2_RT_DEF int64_t llgo2_walk_fp_spliced(uintptr_t fp, uintptr_t stack_lo, uin
 #if defined(__aarch64__) || defined(__arm64__)
         ret_pc &= (uintptr_t)0x0000FFFFFFFFFFFFULL;
 #endif
-        if (ret_pc == 0) break;
+        if (ret_pc == 0) {
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+            uintptr_t bridged = llgo2_c_fence_bridge_fp(fp, stack_hi, false);
+            if (bridged != 0) {
+                prev_fp = fp;
+                fp = bridged;
+                continue;
+            }
+#endif
+            break;
+        }
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+        if (next_fp != 0) {
+            uintptr_t bridged = llgo2_c_fence_bridge_fp(next_fp, stack_hi, true);
+            if (bridged != 0) {
+                prev_fp = next_fp;
+                fp = bridged;
+                continue;
+            }
+        }
+#endif
 #if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
         while (cs && (!cs->active || !cs->defer_fp || (((uintptr_t)cs->defer_fp) & ~(uintptr_t)1u) < next_fp)) {
             cs = cs->prev;
@@ -309,6 +583,11 @@ LLGO2_RT_DEF int64_t llgo2_walk_fp_spliced(uintptr_t fp, uintptr_t stack_lo, uin
         }
         prev_fp = fp;
         fp = next_fp;
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+        if (fp == 0) {
+            fp = llgo2_c_fence_bridge_fp(prev_fp, stack_hi, false);
+        }
+#endif
     }
     return n;
 }
@@ -456,7 +735,7 @@ int64_t __llgo2_backtrace_raw(uintptr_t* buf, int64_t cap) {
         stack_hi = 0;
     }
     return llgo2_walk_fp_pairs(fp, stack_lo, stack_hi, buf, NULL, cap);
-#elif defined(__APPLE__) || defined(__linux__)
+#elif LLGO2_HAS_EXECINFO
     int bn = backtrace((void**)buf, (int)(cap > 128 ? 128 : cap));
     return bn > 0 ? (int64_t)bn : 0;
 #else
@@ -522,16 +801,18 @@ int64_t __llgo2_backtrace(uintptr_t* buf, int64_t cap) {
 #if defined(_WIN32)
     USHORT wn = RtlCaptureStackBackTrace(0, (ULONG)(cap > 128 ? 128 : cap), (PVOID*)buf, NULL);
     int64_t fn = (int64_t)wn;
-#else
+#elif LLGO2_HAS_EXECINFO
     int bn = backtrace((void**)buf, (int)(cap > 128 ? 128 : cap));
     int64_t fn = bn > 0 ? (int64_t)bn : 0;
+#else
+    int64_t fn = 0;
 #endif
     int64_t kept = 0;
     for (int64_t i = 0; i < fn; i++) {
         if (buf[i] != 0 && !llgo2_is_skippable_rt_pc(buf[i])) buf[kept++] = buf[i];
     }
     return kept;
-#elif defined(__APPLE__) || defined(__linux__)
+#elif LLGO2_HAS_EXECINFO
     int bn = backtrace((void**)buf, (int)(cap > 128 ? 128 : cap));
     int64_t fn = bn > 0 ? (int64_t)bn : 0;
     int64_t kept = 0;

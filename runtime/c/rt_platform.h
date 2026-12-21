@@ -43,7 +43,12 @@
 #include <unistd.h>
 #if defined(__APPLE__) || defined(__linux__)
 #include <dlfcn.h>
+#if defined(__APPLE__) || defined(__GLIBC__)
+#define LLGO2_HAS_EXECINFO 1
 #include <execinfo.h>
+#else
+#define LLGO2_HAS_EXECINFO 0
+#endif
 #include <sys/stat.h>
 #include <sys/time.h>
 #ifdef __APPLE__
@@ -75,6 +80,9 @@ extern int __ulock_wake(uint32_t operation, void* addr, uint64_t wake_value);
 #define LLGO2_ULF_NO_ERRNO        0x01000000u
 #elif defined(__linux__)
 #include <elf.h>
+#if defined(__GLIBC__)
+#include <link.h>
+#endif
 #include <linux/futex.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>

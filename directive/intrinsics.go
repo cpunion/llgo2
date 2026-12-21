@@ -169,3 +169,23 @@ func IsAllowlistedNonBlockingC(sym string) bool {
 		return false
 	}
 }
+
+// IsNoCFenceC reports whether a C symbol must NEVER be wrapped in a cold
+// C-boundary unwind fence or helper trampoline:
+//   - returns_twice / stack-splitting primitives (`setjmp`, `_setjmp`,
+//     `sigsetjmp`, `__sigsetjmp`, `_setjmpex`, `__llgo2_setjmp`, `vfork`,
+//     `getcontext`) capture the direct caller's stack frame; invoking them
+//     through a cold `$cfence` wrapper records a dead frame and causes UB/SIGSEGV.
+//   - non-local jump / context-switch primitives (`longjmp`, `_longjmp`,
+//     `siglongjmp`, `__llgo2_longjmp`, `setcontext`, `swapcontext`, `makecontext`)
+//     bypass normal return and cannot call back into Go.
+func IsNoCFenceC(sym string) bool {
+	switch sym {
+	case "setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp", "_setjmpex", "__llgo2_setjmp",
+		"longjmp", "_longjmp", "siglongjmp", "__llgo2_longjmp",
+		"vfork", "getcontext", "setcontext", "swapcontext", "makecontext":
+		return true
+	default:
+		return false
+	}
+}

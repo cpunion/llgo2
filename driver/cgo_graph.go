@@ -21,10 +21,31 @@ func preprocessCgoGraph(
 	tmpDir string,
 	cgoObjsByPath map[string][]string,
 	cgoFlagsByPath map[string][]string,
-) ([]*PackageFiles, error) {
+	cgoReqsByPath map[string]cgo.Request,
+) ([]*PackageFiles, bool, error) {
 	cgoMode := cgo.ModeClassic
 	if os.Getenv("CGO_ENABLED") == "bindings" {
 		cgoMode = cgo.ModeBindings
+	}
+
+	// Check whether any package in the graph imports "C" before running the
+	// pre-cgo C->Go callback scan, keeping pure-Go builds at 0 extra source I/O.
+	anyImportC := false
+	for _, pf := range pkgs {
+		if pf.lazySources && !pf.HasImportC {
+			continue
+		}
+		if err := pf.EnsureSources(); err != nil {
+			return nil, false, fmt.Errorf("package %s: %w", pf.ImportPath, err)
+		}
+		if cgo.HasImportC(pf.Sources) {
+			anyImportC = true
+			break
+		}
+	}
+	preCgoHasCCallback := false
+	if anyImportC {
+		preCgoHasCCallback = graphHasCCallbackPreCgo(pkgs, req.ExtraPkgs)
 	}
 
 	cgoHandled := make(map[string]bool)
@@ -34,27 +55,32 @@ func preprocessCgoGraph(
 			continue
 		}
 		if err := pf.EnsureSources(); err != nil {
-			return nil, fmt.Errorf("package %s: %w", pf.ImportPath, err)
+			return nil, false, fmt.Errorf("package %s: %w", pf.ImportPath, err)
 		}
 		if !cgo.HasImportC(pf.Sources) {
 			continue
 		}
 		if os.Getenv("LLGO2_PROFILE") != "" {
-			fmt.Fprintf(os.Stderr, "[llgo2-profile] cgo.Process %s (lazy=%v hasC=%v)\n", pf.ImportPath, pf.lazySources, pf.HasImportC)
+			fmt.Fprintf(os.Stderr, "[llgo2-profile] cgo.Process %s (lazy=%v hasC=%v fence=%v)\n", pf.ImportPath, pf.lazySources, pf.HasImportC, preCgoHasCCallback)
 		}
-		cres, err := cgo.Process(cgo.Request{
-			PkgPath:   pf.ImportPath,
-			PkgDir:    pf.Dir,
-			GOROOT:    req.GOROOT,
-			Target:    req.Target,
-			Sources:   pf.Sources,
-			CacheDir:  req.CacheDir,
-			TempDir:   tmpDir,
-			Mode:      cgoMode,
-			EnableLTO: req.Opts.EnableLTO,
-		})
+		creq := cgo.Request{
+			PkgPath:     pf.ImportPath,
+			PkgDir:      pf.Dir,
+			GOROOT:      req.GOROOT,
+			Target:      req.Target,
+			Sources:     pf.Sources,
+			CacheDir:    req.CacheDir,
+			TempDir:     tmpDir,
+			Mode:        cgoMode,
+			EnableLTO:   req.Opts.EnableLTO,
+			EnableFence: preCgoHasCCallback,
+		}
+		cres, err := cgo.Process(creq)
 		if err != nil {
-			return nil, fmt.Errorf("package %s: %w", pf.ImportPath, err)
+			return nil, false, fmt.Errorf("package %s: %w", pf.ImportPath, err)
+		}
+		if !preCgoHasCCallback && cgoReqsByPath != nil {
+			cgoReqsByPath[pf.ImportPath] = creq
 		}
 		pf.Sources = cres.GoSources
 		pf.AsmFiles = append(pf.AsmFiles, cres.AsmFiles...)
@@ -99,7 +125,7 @@ func preprocessCgoGraph(
 		}
 		entryPath := pkgs[len(pkgs)-1].ImportPath
 		if err := visit(entryPath); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		resultPkgs = ordered
 	}
@@ -167,7 +193,7 @@ func preprocessCgoGraph(
 				TempDir:    tmpDir,
 			})
 			if err != nil {
-				return nil, fmt.Errorf("package %s: %w", pf.ImportPath, err)
+				return nil, false, fmt.Errorf("package %s: %w", pf.ImportPath, err)
 			}
 			cgoObjsByPath[pf.ImportPath] = append(cgoObjsByPath[pf.ImportPath], obj)
 		}
@@ -176,5 +202,5 @@ func preprocessCgoGraph(
 		}
 	}
 
-	return resultPkgs, nil
+	return resultPkgs, preCgoHasCCallback, nil
 }

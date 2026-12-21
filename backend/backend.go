@@ -168,6 +168,7 @@ type Unit struct {
 	EntryMainIsCoro  bool     // True when EntryMain is a $spawn symbol driven by __llgo2_sched_run()
 	RuntimeInitFlags uint8    // Tiered runtime init bitmask (RuntimeInitPruned | RuntimeUses*)
 	InitSyms         []string // Ordered package init() symbols invoked before EntryMain
+	HasCCallback     bool     // Whole-program fact: build registers >=1 C->Go callback (gates C-boundary unwind fence)
 
 	// Pre-lowered RTTI / vtable / GC descriptor symbol tables populated by mir/lower.
 	// When RTTILowered is true, backends resolve rtypes, vtables, gcdata, and gcelem

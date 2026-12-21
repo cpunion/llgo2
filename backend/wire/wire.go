@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo2/backend"
+	"github.com/xgo-dev/llgo2/directive"
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/mir"
 	"github.com/xgo-dev/llgo2/target"
@@ -165,7 +166,9 @@ func computeFuncFlags(wfName string, decl *backend.FuncDecl, declSyms map[string
 	if backend.IsTSanAcquireLoadsSym(fnName) {
 		flags |= FuncFlagTSanAcquireLoads
 	}
-	if backend.IsDefaultVisSym(fnName) {
+	if backend.IsDefaultVisSym(fnName) ||
+		(decl != nil && !decl.IsExternal && !decl.Internal &&
+			(decl.LinkNamespace == directive.LinkC || decl.LinkNamespace == directive.LinkStdcall)) {
 		flags |= FuncFlagDefaultVis
 	}
 	return flags
@@ -401,6 +404,9 @@ func Encode(unit *backend.Unit) []byte {
 		semFlags := computeDeclSemFlags(d.Sym)
 		if d.HasCallerIntrospect {
 			semFlags |= DeclSemCallerIntrospect
+		}
+		if !d.IsExternal && !d.Internal && (d.LinkNamespace == directive.LinkC || d.LinkNamespace == directive.LinkStdcall) {
+			semFlags |= DeclSemDefaultVis
 		}
 		w.WriteByte(semFlags)
 		if d.CtorPriority != 0 {
