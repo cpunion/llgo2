@@ -263,7 +263,25 @@ func (e *llEmitter) emitFunction(out *strings.Builder, fn *mir.Func, decl *backe
 					if aval == "" || aty != pr.lty {
 						aval = llvmZeroLit(pr.lty)
 					}
-					pairs = append(pairs, fmt.Sprintf("[ %s, %%%s ]", aval, predLbl))
+					edgeCount := 1
+					if int(pred) < len(fn.Blocks) && fn.Blocks[pred].Term == mir.TermSwitch {
+						pb := &fn.Blocks[pred]
+						cnt := 0
+						if len(pb.Succs) > 0 && int(pb.Succs[0]) == bi {
+							cnt++
+						}
+						for _, st := range pb.SwitchTargets {
+							if int(st) == bi {
+								cnt++
+							}
+						}
+						if cnt > 0 {
+							edgeCount = cnt
+						}
+					}
+					for ec := 0; ec < edgeCount; ec++ {
+						pairs = append(pairs, fmt.Sprintf("[ %s, %%%s ]", aval, predLbl))
+					}
 				}
 			}
 			if len(pairs) > 0 {
@@ -733,6 +751,28 @@ func (fe *funcEmitter) emitBlock(bi int) {
 		} else {
 			fmt.Fprintf(&buf, "  ret %s %s\n", fe.fp.retTy, llvmZeroLit(fe.fp.retTy))
 		}
+	case mir.TermSwitch:
+		sref := "0"
+		sty := fe.e.tp.wordTy
+		if b.Cond != mir.NoValue && int(b.Cond) < len(fe.valRef) {
+			sref = fe.valRef[b.Cond]
+			if isLLVMIntTy(fe.valTy[b.Cond]) {
+				sty = fe.valTy[b.Cond]
+			} else {
+				sref = fe.coerce(sref, fe.valTy[b.Cond], sty, fe.isUnsigned(fe.fn.Values[b.Cond].Type), false)
+			}
+		}
+		fmt.Fprintf(&buf, "  switch %s %s, label %%b%d [\n", sty, sref, b.Succs[0])
+		seen := make(map[int64]bool, len(b.SwitchKeys))
+		for k := 0; k < len(b.SwitchKeys) && k < len(b.SwitchTargets); k++ {
+			kv := maskSwitchKeyToLLVMTy(b.SwitchKeys[k], sty)
+			if seen[kv] {
+				continue
+			}
+			seen[kv] = true
+			fmt.Fprintf(&buf, "    %s %d, label %%b%d\n", sty, kv, b.SwitchTargets[k])
+		}
+		buf.WriteString("  ]\n")
 	case mir.TermUnreachable:
 		buf.WriteString("  unreachable\n")
 	}
@@ -762,6 +802,21 @@ func (fe *funcEmitter) isLocalAddr(vid mir.ValueID) bool {
 		break
 	}
 	return false
+}
+
+func maskSwitchKeyToLLVMTy(k int64, sty string) int64 {
+	switch sty {
+	case "i1":
+		return k & 1
+	case "i8":
+		return int64(int8(k))
+	case "i16":
+		return int64(int16(k))
+	case "i32":
+		return int64(int32(k))
+	default:
+		return k
+	}
 }
 
 func (fe *funcEmitter) coerceCond(vid mir.ValueID) string {
@@ -1029,6 +1084,10 @@ func (fe *funcEmitter) emitIntrinsic(vid mir.ValueID, v *mir.Value, args []mir.V
 	}
 }
 
+func isIntLLType(ty string) bool {
+	return len(ty) >= 2 && ty[0] == 'i' && ty[1] >= '1' && ty[1] <= '9'
+}
+
 func llvmIntrTypeSuffix(ty string) string {
 	switch ty {
 	case "float":
@@ -1073,14 +1132,27 @@ func (fe *funcEmitter) emitPortableLLVMIntrinsic(vid mir.ValueID, sym string, ar
 	intrName := sym
 	var paramTys []string
 	var callArgs []string
+	callRetTy := lty
 	switch sym {
 	case "llvm.sqrt", "llvm.fabs", "llvm.floor", "llvm.ceil", "llvm.trunc",
-		"llvm.rint", "llvm.ctpop", "llvm.bswap", "llvm.bitreverse":
+		"llvm.rint", "llvm.bswap", "llvm.bitreverse":
 		intrName = sym + "." + llvmIntrTypeSuffix(lty)
 		if len(args) >= 1 {
 			av := fe.coerce(fe.valRef[args[0]], fe.valTy[args[0]], lty, fe.isUnsigned(fe.fn.Values[args[0]].Type), false)
 			paramTys = []string{lty}
 			callArgs = []string{lty + " " + av}
+		}
+	case "llvm.ctpop":
+		opTy := lty
+		if len(args) >= 1 && isIntLLType(fe.valTy[args[0]]) {
+			opTy = fe.valTy[args[0]]
+		}
+		intrName = sym + "." + llvmIntrTypeSuffix(opTy)
+		callRetTy = opTy
+		if len(args) >= 1 {
+			av := fe.coerce(fe.valRef[args[0]], fe.valTy[args[0]], opTy, true, true)
+			paramTys = []string{opTy}
+			callArgs = []string{opTy + " " + av}
 		}
 	case "llvm.minimum", "llvm.maximum", "llvm.minnum", "llvm.maxnum", "llvm.copysign":
 		intrName = sym + "." + llvmIntrTypeSuffix(lty)
@@ -1100,11 +1172,16 @@ func (fe *funcEmitter) emitPortableLLVMIntrinsic(vid mir.ValueID, sym string, ar
 			callArgs = []string{lty + " " + a0, lty + " " + a1, lty + " " + a2}
 		}
 	case "llvm.ctlz", "llvm.cttz":
-		intrName = sym + "." + llvmIntrTypeSuffix(lty)
+		opTy := lty
+		if len(args) >= 1 && isIntLLType(fe.valTy[args[0]]) {
+			opTy = fe.valTy[args[0]]
+		}
+		intrName = sym + "." + llvmIntrTypeSuffix(opTy)
+		callRetTy = opTy
 		if len(args) >= 1 {
-			a0 := fe.coerce(fe.valRef[args[0]], fe.valTy[args[0]], lty, true, true)
-			paramTys = []string{lty, "i1"}
-			callArgs = []string{lty + " " + a0, "i1 false"}
+			a0 := fe.coerce(fe.valRef[args[0]], fe.valTy[args[0]], opTy, true, true)
+			paramTys = []string{opTy, "i1"}
+			callArgs = []string{opTy + " " + a0, "i1 false"}
 		}
 	default:
 		for _, aid := range args {
@@ -1116,12 +1193,19 @@ func (fe *funcEmitter) emitPortableLLVMIntrinsic(vid mir.ValueID, sym string, ar
 			callArgs = append(callArgs, aty+" "+fe.valRef[aid])
 		}
 	}
-	retTy := lty
+	retTy := callRetTy
 	if retTy == "" {
 		retTy = "void"
 	}
 	fe.e.ensureIntrinsicDecl(intrName, fmt.Sprintf("declare %s @%s(%s)", retTy, intrName, strings.Join(paramTys, ", ")))
 	if retTy != "void" {
+		if lty != "" && lty != "void" && retTy != lty {
+			tmp := fe.nextTmp()
+			fmt.Fprintf(fe.bodyBuf, "  %s = call %s @%s(%s)\n", tmp, retTy, intrName, strings.Join(callArgs, ", "))
+			coerced := fe.coerce(tmp, retTy, lty, true, true)
+			fe.valRef[vid] = coerced
+			return
+		}
 		fmt.Fprintf(fe.bodyBuf, "  %s = call %s @%s(%s)\n", dst, retTy, intrName, strings.Join(callArgs, ", "))
 	} else {
 		fmt.Fprintf(fe.bodyBuf, "  call void @%s(%s)\n", intrName, strings.Join(callArgs, ", "))

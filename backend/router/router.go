@@ -12,6 +12,7 @@ package router
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/xgo-dev/llgo2/backend"
@@ -144,7 +145,14 @@ func (r *Router) Resolve(spec *target.Spec) (RouteDecision, error) {
 				Backend:      nb.bk,
 			}, nil
 		}
-		return RouteDecision{}, fmt.Errorf("router: unknown backend mode %q (supported: auto, llvm, tier0)", r.mode)
+		supported := []string{"auto", "llvm", "tier0"}
+		extra := make([]string, 0, len(r.byName))
+		for k := range r.byName {
+			extra = append(extra, k)
+		}
+		sort.Strings(extra)
+		supported = append(supported, extra...)
+		return RouteDecision{}, fmt.Errorf("router: unknown backend mode %q (supported: %s)", r.mode, strings.Join(supported, ", "))
 	}
 
 	// ModeAuto:
@@ -249,6 +257,13 @@ func (r *Router) CompileLL(llText string, opts backend.Options) (*backend.Result
 			return ic.CompileLL(llText, opts)
 		}
 	}
+	if r.mode != ModeAuto && r.mode != ModeLLVM && r.mode != ModeTier0 {
+		if nb, ok := r.byName[strings.ToLower(string(r.mode))]; ok {
+			if ic, ok := nb.bk.(backend.LLCompiler); ok {
+				return ic.CompileLL(llText, opts)
+			}
+		}
+	}
 	if ic, ok := r.primary.(backend.LLCompiler); ok {
 		return ic.CompileLL(llText, opts)
 	}
@@ -261,6 +276,9 @@ func (r *Router) CompileLL(llText string, opts backend.Options) (*backend.Result
 // LinkThinLTO delegates joint C + Go ThinLTO linking to the primary LLVM backend
 // when it implements backend.LTOLinker.
 func (r *Router) LinkThinLTO(bcPaths []string, outDir, cacheDir string, optLevel backend.OptLevel, wpdTargets map[string][]string) ([]string, error) {
+	if r.mode != ModeAuto && r.mode != ModeLLVM {
+		return nil, fmt.Errorf("router: backend mode %q does not implement LTOLinker", r.mode)
+	}
 	if ll, ok := r.primary.(backend.LTOLinker); ok {
 		return ll.LinkThinLTO(bcPaths, outDir, cacheDir, optLevel, wpdTargets)
 	}

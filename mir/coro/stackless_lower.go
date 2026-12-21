@@ -222,6 +222,61 @@ func lowerSingleBodyNativeCoro(
 			sort.Slice(uniqueSpillFields, func(i, j int) bool { return uniqueSpillFields[i] < uniqueSpillFields[j] })
 		}
 
+		var deadPtrSpillsAtSite map[mir.ValueID][]int32
+		if !useDirectSiteSave && len(uniqueSpillFields) > 0 {
+			deadPtrSpillsAtSite = computeDeadPtrSpillsAtSites(orig, fl, sites, unwindBlks)
+		}
+		deadPtrAllocsAtSite, liveSimpleAllocsAtSite := computeDeadPtrAllocsAtSites(orig, fl, sites, unwindBlks)
+		simpleAllocCand := make(map[mir.ValueID]bool)
+		if liveSimpleAllocsAtSite != nil {
+			for _, ae := range allocEntries {
+				if int(ae.fidx) < len(fl.Fields) && fl.Fields[ae.fidx].HasPointers {
+					// Check if ae.origVid was tracked as a simple pointer alloca by verifying
+					// whether it appears in liveSimpleAllocsAtSite or deadPtrAllocsAtSite.
+					for _, lm := range liveSimpleAllocsAtSite {
+						if lm[ae.origVid] {
+							simpleAllocCand[ae.origVid] = true
+							break
+						}
+					}
+					if !simpleAllocCand[ae.origVid] {
+						for _, dm := range deadPtrAllocsAtSite {
+							for _, d := range dm {
+								if d == ae.origVid {
+									simpleAllocCand[ae.origVid] = true
+									break
+								}
+							}
+							if simpleAllocCand[ae.origVid] {
+								break
+							}
+						}
+					}
+				}
+			}
+		}
+		clearDeadPtrSpills := func(blk mir.BlockID, mem mir.ValueID, siteVid mir.ValueID) mir.ValueID {
+			if deadPtrSpillsAtSite != nil {
+				for _, fidx := range deadPtrSpillsAtSite[siteVid] {
+					if ls, ok := localSpillByField[fidx]; ok {
+						zv := bf.Emit(blk, mir.OpConstNil, fl.Fields[fidx].Type, 0, "", 0, 0)
+						mem = bf.Emit(blk, mir.OpStore, 0, 0, "", 0, 0, ls, zv, mem)
+					}
+				}
+			}
+			if !useDirectSiteSave && deadPtrAllocsAtSite != nil {
+				for _, aid := range deadPtrAllocsAtSite[siteVid] {
+					if la, ok := localAlloc[aid]; ok {
+						if fidx, ok2 := fl.AllocField[aid]; ok2 && int(fidx) < len(fl.Fields) {
+							zv := bf.Emit(blk, mir.OpConstNil, fl.Fields[fidx].Type, 0, "", 0, 0)
+							mem = bf.Emit(blk, mir.OpStore, 0, 0, "", 0, 0, la, zv, mem)
+						}
+					}
+				}
+			}
+			return mem
+		}
+
 		// Pre-allocate ONE reusable resume return-buffer stack slot per distinct return type
 		// (only needed in bodies that include resume dispatch).
 		siteRetSlot := make(map[mir.ValueID]mir.ValueID)
@@ -584,6 +639,7 @@ func lowerSingleBodyNativeCoro(
 						bf.SetBranch(curBlk, needPoll, preemptBlk, afterBlk)
 
 						pMem := curMem
+						pMem = clearDeadPtrSpills(preemptBlk, pMem, vid)
 						pMem = bf.Emit(preemptBlk, mir.OpForeignCall, 0, 0, "__llgo2_yield", mir.FlagNonBlocking, 0, pMem)
 						suspPtrFast = bf.Emit(preemptBlk, mir.OpForeignCall, rawPtrTid, 0, "__llgo2_coro_get_susp", mir.FlagNonBlocking, 0, pMem)
 						pMem = suspPtrFast
@@ -607,6 +663,7 @@ func lowerSingleBodyNativeCoro(
 							curMem = cm
 							callArgs = append(callArgs, av)
 						}
+						curMem = clearDeadPtrSpills(curBlk, curMem, vid)
 						callArgs = append(callArgs, curMem)
 						fastRes = bf.Emit(curBlk, mir.OpCall, ov.Type, 0, ov.AuxSym+"$coro", ov.Flags, ov.Line, callArgs...)
 						curMem = fastRes
@@ -624,6 +681,7 @@ func lowerSingleBodyNativeCoro(
 							curMem = cm
 							newArgs = append(newArgs, av)
 						}
+						curMem = clearDeadPtrSpills(curBlk, curMem, vid)
 						if ov.Op.RequiresMem() {
 							newArgs = append(newArgs, curMem)
 						}
@@ -665,6 +723,9 @@ func lowerSingleBodyNativeCoro(
 						svMem = emitStoreFrameField(suspBlk, svMem, fPtr, fl.ChildFieldIdx, suspPtrFast, 0)
 						svMem = emitStoreFrameField(suspBlk, svMem, fPtr, fl.StateFieldIdx, stC, 0)
 						for _, ae := range allocEntries {
+							if simpleAllocCand[ae.origVid] && liveSimpleAllocsAtSite != nil && !liveSimpleAllocsAtSite[vid][ae.origVid] {
+								continue
+							}
 							ff := fl.Fields[ae.fidx]
 							lv := bf.Emit(suspBlk, mir.OpLoad, ff.Type, 0, "", 0, 0, localAlloc[ae.origVid], svMem)
 							svMem = emitStoreFrameField(suspBlk, svMem, fPtr, ae.fidx, lv, 0)
@@ -827,6 +888,14 @@ func lowerSingleBodyNativeCoro(
 				cv, cm := resolveVal(curBlk, curMem, ob.Cond)
 				curMem = cm
 				bf.SetBranch(curBlk, cv, origEntry[ob.Succs[0]], origEntry[ob.Succs[1]])
+			case mir.TermSwitch:
+				sv, cm := resolveVal(curBlk, curMem, ob.Cond)
+				curMem = cm
+				tgts := make([]mir.BlockID, len(ob.SwitchTargets))
+				for k, t := range ob.SwitchTargets {
+					tgts[k] = origEntry[t]
+				}
+				bf.SetSwitch(curBlk, sv, origEntry[ob.Succs[0]], ob.SwitchKeys, tgts)
 			case mir.TermReturn:
 				if hasRet && ob.RetVal != mir.NoValue {
 					rv, cm := resolveVal(curBlk, curMem, ob.RetVal)

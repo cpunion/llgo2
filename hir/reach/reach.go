@@ -118,7 +118,7 @@ func isLocalFuncPure(r *hir.Reader, fid hir.FuncID, visited map[hir.FuncID]bool)
 	if (fs.Flags & hir.FlagHasBody) == 0 {
 		return false
 	}
-	body, err := r.DecodeBody(fid)
+	body, err := r.DecodeBodyTransient(fid)
 	if err != nil || body == nil {
 		return false
 	}
@@ -394,7 +394,7 @@ func (pa *pureAnalyzer) isFuncArgMutPure(fk funcKey, visiting map[funcKey]bool) 
 		pa.argMutMemo[fk] = false
 		return false
 	}
-	body, err := r.DecodeBody(fk.fid)
+	body, err := r.DecodeBodyTransient(fk.fid)
 	if err != nil || body == nil {
 		pa.argMutMemo[fk] = false
 		return false
@@ -555,7 +555,7 @@ func (pa *pureAnalyzer) isFuncAllocPure(fk funcKey, visiting map[funcKey]bool) b
 		pa.allocMemo[fk] = false
 		return false
 	}
-	body, err := r.DecodeBody(fk.fid)
+	body, err := r.DecodeBodyTransient(fk.fid)
 	if err != nil || body == nil {
 		pa.allocMemo[fk] = false
 		return false
@@ -696,7 +696,7 @@ func (pa *pureAnalyzer) isFuncPkgLocalPure(fk funcKey, visiting map[funcKey]bool
 		pa.localMemo[fk] = false
 		return false
 	}
-	body, err := r.DecodeBody(fk.fid)
+	body, err := r.DecodeBodyTransient(fk.fid)
 	if err != nil || body == nil {
 		pa.localMemo[fk] = false
 		return false
@@ -870,7 +870,7 @@ func AnalyzeWithOptions(entryPkg string, readers map[string]*hir.Reader, asmRefs
 			if r.Pkg.HasInit && (sym == r.Pkg.Path+".init" || sym == pkgPath+".init" || r.Pkg.Str(fs.Name) == "init") {
 				initFuncByPkg[pkgPath] = fs.ID
 				if (fs.Flags & hir.FlagHasBody) != 0 {
-					if body, err := r.DecodeBody(fs.ID); err == nil && body != nil {
+					if body, err := r.DecodeBodyTransient(fs.ID); err == nil && body != nil {
 						initBodyByPkg[pkgPath] = body
 					}
 				}
@@ -1587,7 +1587,7 @@ func AnalyzeWithOptions(entryPkg string, readers map[string]*hir.Reader, asmRefs
 				}
 				continue
 			}
-			body, err := r.DecodeBody(fk.fid)
+			body, err := r.DecodeBodyTransient(fk.fid)
 			if err != nil || body == nil {
 				continue
 			}

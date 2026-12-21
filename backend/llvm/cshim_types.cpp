@@ -50,26 +50,40 @@ llvm::StructType* UnitLowering::ifaceStructTy() {
 
 llvm::FunctionType* UnitLowering::signatureToLLVMFuncType(
     uint32_t sigTid, bool withLeadingPtr, llvm::Type** outSRetTy,
-    std::vector<llvm::Type*>* outIndirectParamTys) {
+    std::vector<llvm::Type*>* outIndirectParamTys,
+    GoParamMap* outParamMap) {
     if (outSRetTy) *outSRetTy = nullptr;
     if (outIndirectParamTys) outIndirectParamTys->clear();
+    if (outParamMap) outParamMap->entries.clear();
     std::vector<llvm::Type*> params;
     std::vector<llvm::Type*> results;
     if (withLeadingPtr) {
+        unsigned start = static_cast<unsigned>(params.size());
         params.push_back(llvm::PointerType::getUnqual(ctx));
         if (outIndirectParamTys) outIndirectParamTys->push_back(nullptr);
+        if (outParamMap) outParamMap->entries.push_back({start, 1u, nullptr, false, false});
     }
     if (sigTid < types.size() && types[sigTid].kind == TypeSignature) {
         auto* ptrTy = llvm::PointerType::getUnqual(ctx);
         for (const auto& f : types[sigTid].fields) {
             if (f.offset == 0) {
                 llvm::Type* pty = toLLVMType(f.type);
+                unsigned start = static_cast<unsigned>(params.size());
                 if (go_type_uses_indirect_param(mod, pty)) {
                     params.push_back(ptrTy);
                     if (outIndirectParamTys) outIndirectParamTys->push_back(pty);
+                    if (outParamMap) outParamMap->entries.push_back({start, 1u, pty, true, false});
+                } else if (go_type_uses_darwin_arm64_flat_param(mod, pty)) {
+                    collect_flat_leaf_types(pty, params);
+                    unsigned cnt = static_cast<unsigned>(params.size()) - start;
+                    if (outIndirectParamTys) {
+                        for (unsigned c = 0; c < cnt; c++) outIndirectParamTys->push_back(nullptr);
+                    }
+                    if (outParamMap) outParamMap->entries.push_back({start, cnt, pty, false, true});
                 } else {
                     params.push_back(pty);
                     if (outIndirectParamTys) outIndirectParamTys->push_back(nullptr);
+                    if (outParamMap) outParamMap->entries.push_back({start, 1u, nullptr, false, false});
                 }
             } else {
                 results.push_back(toLLVMType(f.type));
@@ -86,6 +100,9 @@ llvm::FunctionType* UnitLowering::signatureToLLVMFuncType(
         if (outSRetTy) *outSRetTy = retTy;
         params.insert(params.begin(), llvm::PointerType::getUnqual(ctx));
         if (outIndirectParamTys) outIndirectParamTys->insert(outIndirectParamTys->begin(), nullptr);
+        if (outParamMap) {
+            for (auto& e : outParamMap->entries) e.llStart += 1u;
+        }
         retTy = llvm::Type::getVoidTy(ctx);
     }
     return llvm::FunctionType::get(retTy, params, false);

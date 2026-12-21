@@ -207,6 +207,7 @@ type Result struct {
 	Object  []byte
 	Bitcode []byte
 	IR      string
+	PCLN    []byte // Optional precomputed LPCLN1 metadata for backends without DWARF .debug_line
 }
 
 // Backend compiles a Low-MIR Unit into machine code, bitcode, or IR.

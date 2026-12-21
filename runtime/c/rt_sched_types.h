@@ -67,6 +67,9 @@ typedef struct __attribute__((aligned(64))) llgo2_p {
     uint32_t                    sched_tick;
     uint32_t                    direct_handoffs;
     uint64_t                    rng_state;
+    uint64_t                    goidcache;
+    uint64_t                    goidcacheend;
+    _Atomic int64_t             coro_delta;
     struct llgo2_coro*          runq[LLGO2_P_RUNQ_CAP];
 } llgo2_p;
 
@@ -396,6 +399,7 @@ typedef struct llgo2_coro {
     _Atomic uint8_t       wait_reason;
     _Atomic uint8_t       durably_blocked;
     uint8_t               chunk_slot;     // Slot index (0..255) inside owning llgo2_coro_chunk
+    uint8_t               is_system;      // 1 for internal runtime goroutines (excluded from NumGoroutine/Stack)
 } llgo2_coro;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && UINTPTR_MAX > 0xFFFFFFFFu
@@ -546,15 +550,21 @@ static inline void coro_set_leaf_frame(llgo2_coro* c, llgo2_coro_resume_fn fn) {
 }
 
 #if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+#define LLGO2_EH_INLINE_SNAP_CAP 64
 typedef struct {
     struct _Unwind_Exception ue;
     llgo2_iface              val;
     int                      recovered;
     int                      is_goexit;
     int                      is_fault;
+    uint8_t                  from_tls_pool;
+    uint8_t                  snap_trimmed;
+    uint8_t                  _pad_eh[2];
     uintptr_t*               snap_pcs;
     uintptr_t*               snap_fps;
     int64_t                  snap_len;
+    uintptr_t                inline_pcs[LLGO2_EH_INLINE_SNAP_CAP];
+    uintptr_t                inline_fps[LLGO2_EH_INLINE_SNAP_CAP];
 } llgo2_eh_exception;
 
 typedef struct llgo2_eh_catch_slot {

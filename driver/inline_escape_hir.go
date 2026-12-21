@@ -72,6 +72,18 @@ func computeHIRNoEscapeMask(
 	exprHasPointers := func(tid hir.TypeID) bool {
 		return tid == 0 || int(tid) >= len(pkg.Types) || pkg.Types[tid].HasPointers || pkg.Types[tid].Kind == hir.TypeUintptr
 	}
+	isBasicScalarType := func(tid hir.TypeID) bool {
+		if tid == 0 || int(tid) >= len(pkg.Types) {
+			return false
+		}
+		switch pkg.Types[tid].Kind {
+		case hir.TypeBool, hir.TypeInt, hir.TypeInt8, hir.TypeInt16, hir.TypeInt32, hir.TypeInt64,
+			hir.TypeUint, hir.TypeUint8, hir.TypeUint16, hir.TypeUint32, hir.TypeUint64,
+			hir.TypeFloat32, hir.TypeFloat64, hir.TypeComplex64, hir.TypeComplex128:
+			return true
+		}
+		return false
+	}
 	sliceElemHasPointers := func(tid hir.TypeID) bool {
 		if int(tid) >= len(pkg.Types) || tid == 0 {
 			return true
@@ -240,6 +252,19 @@ func computeHIRNoEscapeMask(
 				pkg.Types[e.Args[0].Type].Kind == hir.TypeSlice {
 				return exprMasks(&e.Args[0])
 			}
+		case hir.ExprComposite:
+			// Taking &T{e0, e1, ...} evaluates each element by value (not by address),
+			// placing aliased params in indirectPM since they are stored behind `&T{...}`.
+			var ind, efm, evm uint64
+			var ie bool
+			for i := range e.Args {
+				p, qi, env, ef, ev := exprMasks(&e.Args[i])
+				ind |= p | qi
+				ie = ie || env
+				efm |= ef
+				evm |= ev
+			}
+			return 0, ind, ie, efm, evm
 		}
 		var ind, efm, evm uint64
 		var ie bool
@@ -549,6 +574,13 @@ func computeHIRNoEscapeMask(
 				markExprEscaped(&e.Args[0])
 				return
 			}
+		case hir.ExprComposite:
+			// Escaping &T{e0, e1, ...} escapes each field initializer value (via markExprEscaped,
+			// so non-escaping calls like stringslite.Clone(s) do not falsely escape s).
+			for i := range e.Args {
+				markExprEscaped(&e.Args[i])
+			}
+			return
 		}
 		for i := range e.Args {
 			markAddrEscaped(&e.Args[i])
@@ -696,6 +728,11 @@ func computeHIRNoEscapeMask(
 					return
 				}
 			}
+		case hir.ExprCopy, hir.ExprClear:
+			// copy(dst, src) returns a scalar int and never retains pointers to dst or src;
+			// clear(x) returns void. Scan arguments (marking dst written) without escaping.
+			scanExpr(e)
+			return
 		case hir.ExprCallClosure:
 			scanExpr(e)
 			return
@@ -1058,7 +1095,13 @@ func computeHIRNoEscapeMask(
 				} else {
 					markWrittenTarget(&st.Target)
 					scanExpr(&st.Target)
-					markExprEscaped(&st.Expr)
+					// Storing a pure non-uintptr scalar (e.g. `d.nx = copy(d.x[:], p)`, `s.n = len(p)`)
+					// cannot store a pointer into the destination; only scan subexpressions.
+					if isBasicScalarType(st.Expr.Type) {
+						scanExpr(&st.Expr)
+					} else {
+						markExprEscaped(&st.Expr)
+					}
 				}
 			case hir.StmtDefer:
 				// Non-loop function-local defer executes BEFORE this function returns!

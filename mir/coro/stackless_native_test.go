@@ -1004,3 +1004,143 @@ func TestPromoteUnsafeAllocasUsesDStackAndVerifies(t *testing.T) {
 		t.Fatalf("expected dstack push=%v pop=%v heap=%v", hasPush, hasPop, hasHeap)
 	}
 }
+
+func TestPromoteDStackBoxLoopSliceAndTailPassthrough(t *testing.T) {
+	pkg := &hir.Package{
+		Types: []hir.TypeDesc{
+			{Kind: hir.TypeInvalid},
+			{Kind: hir.TypeInt64, Size: 8, Align: 8},
+			{Kind: hir.TypeInterface, Size: 16, Align: 8, PtrBytes: 16, HasPointers: true},
+			{Kind: hir.TypeSlice, Elem: 2, Size: 24, Align: 8, PtrBytes: 8, HasPointers: true},
+			{
+				Kind: hir.TypeStruct, Size: 24, Align: 8, HasPointers: false,
+				Fields: []hir.FieldDesc{
+					{Type: 1, Offset: 0},
+					{Type: 1, Offset: 8},
+					{Type: 1, Offset: 16},
+				},
+			},
+		},
+	}
+	spec := &target.Spec{GOOS: "linux", GOARCH: "amd64", PointerSize: 8, GoWordSize: 8}
+
+	// 1. Tail-suspend passthrough must reject functions passing a FlagStackSlice so dstack can pack it.
+	tailFn := mir.NewFunc("test.jsonMarshalWrap", spec)
+	n1 := tailFn.Emit(0, mir.OpConstInt, 1, 1, "", 0, 1)
+	sl := tailFn.Emit(0, mir.OpSliceMake, 3, 16, "", mir.FlagStackSlice, 1, n1, n1, 0)
+	tcall := tailFn.Emit(0, mir.OpCall, 0, 0, "test.v2Marshal", 0, 2, sl, sl)
+	tailFn.SetReturn(0, mir.NoValue, tcall)
+	if isTailSuspendPassthrough(tailFn, pkg, []mir.ValueID{tcall}, 0, nil) {
+		t.Fatalf("expected isTailSuspendPassthrough to reject FlagStackSlice passed to suspend call")
+	}
+
+	// 2. Loop-body FlagStackSlice + FlagStackBox both pack into dstack and verify cleanly.
+	fn := mir.NewFunc("test.loopBoxAndSlice", spec)
+	bLoop := fn.NewBlock("loop")
+	bExit := fn.NewBlock("exit")
+	pkt := fn.Emit(0, mir.OpParam, 4, 0, "pkt", 0, 1)
+	cond := fn.Emit(0, mir.OpParam, 1, 0, "cond", 0, 1)
+	fn.SetJump(0, bLoop)
+
+	mPhi := fn.Emit(bLoop, mir.OpPhi, 0, 0, "", mir.FlagIsMem, 2, 0, 0)
+	c1 := fn.Emit(bLoop, mir.OpConstInt, 1, 1, "", 0, 2)
+	loopSl := fn.Emit(bLoop, mir.OpSliceMake, 3, 16, "", mir.FlagStackSlice, 2, c1, c1, mPhi)
+	loopBox := fn.Emit(bLoop, mir.OpMakeInterface, 2, 0, "pkt", mir.FlagStackBox, 3, pkt)
+	loopCall := fn.Emit(bLoop, mir.OpCall, 0, 0, "test.maySuspend", 0, 4, loopSl, loopBox, loopSl)
+	fn.Args[fn.Values[mPhi].ArgOff+1] = loopCall
+	fn.SetBranch(bLoop, cond, bLoop, bExit)
+	fn.SetReturn(bExit, mir.NoValue, loopCall)
+
+	if err := mir.Verify(fn); err != nil {
+		t.Fatalf("initial mir.Verify failed: %v", err)
+	}
+	promoteUnsafeAllocasForStackless(fn, pkg, []mir.ValueID{loopCall}, 8, nil, nil, true)
+	if err := mir.Verify(fn); err != nil {
+		t.Fatalf("post-dstack mir.Verify failed: %v\n%s", err, fn.Format())
+	}
+
+	if fn.Values[loopSl].Op != mir.OpUnsafeSlice {
+		t.Fatalf("expected loop FlagStackSlice to rewrite to OpUnsafeSlice, got %v", fn.Values[loopSl].Op)
+	}
+	if (fn.Values[loopBox].Flags & mir.FlagDStackBox) == 0 {
+		t.Fatalf("expected FlagStackBox to rewrite to FlagDStackBox, flags=%#x", fn.Values[loopBox].Flags)
+	}
+	if len(fn.ValueArgs(loopBox)) != 2 {
+		t.Fatalf("expected FlagDStackBox OpMakeInterface to have 2 args [val, dstackPtr], got %d", len(fn.ValueArgs(loopBox)))
+	}
+	hasMemclr := false
+	for i := range fn.Values {
+		if fn.Values[i].Op == mir.OpForeignCall && fn.Values[i].AuxSym == "__llgo2_memclr" {
+			hasMemclr = true
+			break
+		}
+	}
+	if !hasMemclr {
+		t.Fatalf("expected loop-body dstack slice to emit __llgo2_memclr per iteration")
+	}
+}
+
+func TestGuard2FactoryIfaceNoDriftWithoutDevirt(t *testing.T) {
+	// Models crypto/x509.rfc1423Algo.deriveKey at -O0 (when mir/pass/devirt is off):
+	//   h := md5.New()  // factory returning non-suspending *md5.digest
+	//   h.Write(...)    // remains OpIfaceInvoke in MIR at -O0
+	// HIR BuildMaySuspendIndex excluded deriveKey from ext.Funcs via FactoryIfaces;
+	// LowerNativeStacklessUnit MUST mirror FactoryIfaces so Guard 2 never fires.
+	pkg := hir.NewPackage("example.com/x509", "x509", "", "")
+	intTid := hir.TypeID(len(pkg.Types))
+	pkg.Types = append(pkg.Types, hir.TypeDesc{Kind: hir.TypeInt, Size: 8, Align: 8})
+	sigTid := hir.TypeID(len(pkg.Types))
+	pkg.Types = append(pkg.Types, hir.TypeDesc{
+		Kind: hir.TypeSignature,
+		Fields: []hir.FieldDesc{
+			{Type: intTid, Offset: 0},
+			{Type: intTid, Offset: 1},
+		},
+	})
+	ifaceTid := hir.TypeID(len(pkg.Types))
+	pkg.Types = append(pkg.Types, hir.TypeDesc{
+		Kind: hir.TypeInterface, Size: 16, Align: 8, PtrBytes: 16, HasPointers: true,
+		Fields: []hir.FieldDesc{
+			{Name: pkg.Intern("Write"), Type: sigTid, Offset: 0},
+		},
+	})
+
+	spec := &target.Spec{GOOS: "linux", GOARCH: "amd64", PointerSize: 8, GoWordSize: 8}
+	fn := mir.NewFunc("example.com/x509.deriveKey", spec)
+	slot := fn.Emit(0, mir.OpAlloc, ifaceTid, 0, "h", 0, 1, 0)
+	facCall := fn.Emit(0, mir.OpCall, ifaceTid, 0, "crypto/md5.New", 0, 2, slot)
+	st := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 2, slot, facCall, facCall)
+	ld := fn.Emit(0, mir.OpLoad, ifaceTid, 0, "", 0, 3, slot, st)
+	arg := fn.Emit(0, mir.OpConstInt, intTid, 1, "", 0, 3)
+	inv := fn.Emit(0, mir.OpIfaceInvoke, intTid, 0, "Write", 0, 3, ld, arg, st)
+	fn.SetReturn(0, inv, inv)
+
+	ifaceKey := CanonicalTypeKey(pkg, ifaceTid)
+	methodKey := CanonicalIfaceMethodKey(pkg, ifaceTid, "Write", 0, []hir.TypeID{intTid}, intTid)
+	ext := &ExternalMaySuspend{
+		WholeProgram: true,
+		Funcs:        map[string]bool{}, // deriveKey and *md5.digest.Write are NOT suspending
+		IfaceMethods: map[string]bool{methodKey: true},
+		ClosureSigs:  map[string]bool{},
+		FactoryIfaces: map[string]FactoryIfaceInfo{
+			"crypto/md5.New": {
+				IfaceKey: ifaceKey,
+				MNames:   []string{"Write"},
+				MSyms:    []string{"crypto/md5.(*digest).Write"},
+			},
+		},
+	}
+	res, err := LowerNativeStacklessUnit(
+		[]*mir.Func{fn}, pkg,
+		map[string][]hir.TypeID{"example.com/x509.deriveKey": nil},
+		map[string]hir.TypeID{"example.com/x509.deriveKey": intTid},
+		map[string]bool{},
+		ext, 8, "",
+	)
+	if err != nil {
+		t.Fatalf("expected no Guard 2 drift for FactoryIfaces call at -O0, got: %v", err)
+	}
+	if len(res.Coros) != 0 {
+		t.Fatalf("expected deriveKey to remain non-coro, got %d coros", len(res.Coros))
+	}
+}

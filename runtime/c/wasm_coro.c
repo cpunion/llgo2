@@ -799,6 +799,8 @@ void __llgo2_procyield(int32_t cycles) { (void)cycles; }
 bool __llgo2_can_spin(int64_t i) { (void)i; return false; }
 void* __llgo2_synctest_cur_bubble(void) { return (void*)0; }
 void* __llgo2_synctest_set_bubble(void* bp) { (void)bp; return (void*)0; }
+int32_t __llgo2_coro_set_spawn_system(int32_t v) { (void)v; return 0; }
+void __llgo2_cleanup_run_next(void) {}
 void __llgo2_synctest_active_add(int32_t delta) { (void)delta; }
 void __llgo2_fast_lock_u32(uint32_t* mu) { (void)mu; }
 void __llgo2_fast_unlock_u32(uint32_t* mu) { (void)mu; }

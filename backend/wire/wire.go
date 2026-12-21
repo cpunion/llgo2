@@ -16,8 +16,8 @@ import (
 
 // Magic and Version identify the Low-MIR wire format consumed by cshim_emit.cpp.
 const (
-	Magic   = "LL2MIR\x00\x0f"
-	Version = uint32(15)
+	Magic   = "LL2MIR\x00\x10"
+	Version = uint32(16)
 )
 
 // Target capability bits precomputed once in Go from target.Spec and consumed
@@ -42,10 +42,11 @@ const (
 // Function declaration semantic classification bits precomputed once in Go
 // from backend/symclass.go (synchronized with llgo2::DeclSemFlags in cshim_internal.h).
 const (
-	DeclSemNoSafepoint uint8 = 1 << 0
-	DeclSemThrowOnly   uint8 = 1 << 1
-	DeclSemColdCallee  uint8 = 1 << 2
-	DeclSemDefaultVis  uint8 = 1 << 3
+	DeclSemNoSafepoint      uint8 = 1 << 0
+	DeclSemThrowOnly        uint8 = 1 << 1
+	DeclSemColdCallee       uint8 = 1 << 2
+	DeclSemDefaultVis       uint8 = 1 << 3
+	DeclSemCallerIntrospect uint8 = 1 << 4
 )
 
 // Defined-function classification bits precomputed once in Go and carried on
@@ -397,7 +398,11 @@ func Encode(unit *backend.Unit) []byte {
 			flags3 |= 1 << 6
 		}
 		w.WriteByte(flags3)
-		w.WriteByte(computeDeclSemFlags(d.Sym))
+		semFlags := computeDeclSemFlags(d.Sym)
+		if d.HasCallerIntrospect {
+			semFlags |= DeclSemCallerIntrospect
+		}
+		w.WriteByte(semFlags)
 		if d.CtorPriority != 0 {
 			writeU16(&w, d.CtorPriority)
 		}
@@ -502,6 +507,17 @@ func encodeFunc(w *bytes.Buffer, fn *mir.Func, funcFlags uint32) {
 		writeU32(w, uint32(b.Cond))
 		writeU32(w, uint32(b.RetVal))
 		writeU32(w, uint32(b.TermMem))
+		if b.Term == mir.TermSwitch {
+			nc := len(b.SwitchKeys)
+			if len(b.SwitchTargets) < nc {
+				nc = len(b.SwitchTargets)
+			}
+			writeU32(w, uint32(nc))
+			for k := 0; k < nc; k++ {
+				writeI64(w, b.SwitchKeys[k])
+				writeU32(w, uint32(b.SwitchTargets[k]))
+			}
+		}
 	}
 }
 

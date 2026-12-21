@@ -141,6 +141,37 @@ func Verify(f *Func) error {
 			if !validVal(f, b.Cond) {
 				return fmt.Errorf("mir/verify: block b%d TermBranch has invalid cond v%d", b.ID, b.Cond)
 			}
+		case TermSwitch:
+			if len(b.Succs) < 1 {
+				return fmt.Errorf("mir/verify: block b%d TermSwitch requires at least 1 succ (default)", b.ID)
+			}
+			if !validVal(f, b.Cond) {
+				return fmt.Errorf("mir/verify: block b%d TermSwitch has invalid scrutinee v%d", b.ID, b.Cond)
+			}
+			if len(b.SwitchKeys) != len(b.SwitchTargets) {
+				return fmt.Errorf("mir/verify: block b%d TermSwitch keys/targets length mismatch %d != %d", b.ID, len(b.SwitchKeys), len(b.SwitchTargets))
+			}
+			succSet := make(map[BlockID]bool, len(b.Succs))
+			for _, s := range b.Succs {
+				if succSet[s] {
+					return fmt.Errorf("mir/verify: block b%d TermSwitch has duplicate succ b%d", b.ID, s)
+				}
+				succSet[s] = true
+			}
+			keySet := make(map[int64]bool, len(b.SwitchKeys))
+			for i, k := range b.SwitchKeys {
+				if keySet[k] {
+					return fmt.Errorf("mir/verify: block b%d TermSwitch has duplicate key %d", b.ID, k)
+				}
+				keySet[k] = true
+				tgt := b.SwitchTargets[i]
+				if int(tgt) >= len(f.Blocks) {
+					return fmt.Errorf("mir/verify: block b%d TermSwitch case %d has out-of-range target b%d", b.ID, i, tgt)
+				}
+				if !succSet[tgt] {
+					return fmt.Errorf("mir/verify: block b%d TermSwitch case %d target b%d missing from Succs", b.ID, i, tgt)
+				}
+			}
 		case TermReturn:
 			if len(b.Succs) != 0 {
 				return fmt.Errorf("mir/verify: block b%d TermReturn must have 0 succs", b.ID)
@@ -222,6 +253,12 @@ func Verify(f *Func) error {
 				if (f.Values[memArg].Flags & FlagIsMem) == 0 {
 					return fmt.Errorf("mir/verify: b%d v%d (%s) last arg v%d is not a Mem token", b.ID, vid, v.Op, memArg)
 				}
+			}
+		}
+		if b.Term == TermSwitch {
+			defBlk := f.Values[b.Cond].Block
+			if defBlk != b.ID && !dt.Dominates(defBlk, b.ID) {
+				return fmt.Errorf("mir/verify: b%d TermSwitch scrutinee v%d (in b%d) does not dominate b%d", b.ID, b.Cond, defBlk, b.ID)
 			}
 		}
 	}

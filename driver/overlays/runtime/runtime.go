@@ -118,6 +118,7 @@ func SetFinalizer(obj any, finalizer any) {
 			retSize += (sz + 7) &^ 7
 		}
 	}
+	ensureCleanupWorker()
 	rtSetFinalizerEx(objPtr, finFV, ifaceTab, retSize)
 }
 
@@ -139,15 +140,13 @@ var (
 func ensureCleanupWorker() {
 	if rtAtomicCASPtr(&cleanupWorkerStarted, nil, unsafe.Pointer(&cleanupWorkerSentinel)) {
 		prev := rtSynctestSetBubble(nil)
+		prevSys := rtCoroSetSpawnSystem(1)
 		go func() {
 			for {
-				fv := rtCleanupDequeue()
-				if fv != nil {
-					rtCallFV0(fv)
-					rtCleanupDone()
-				}
+				rtCleanupRunNext()
 			}
 		}()
+		rtCoroSetSpawnSystem(prevSys)
 		rtSynctestSetBubble(prev)
 	}
 }

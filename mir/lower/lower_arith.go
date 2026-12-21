@@ -227,10 +227,176 @@ func (rw *funcRewriter) lowerIntDivRem(v *mir.Value, origArgs []mir.ValueID) (mi
 	return rw.emitSelect(isNeg1, zero, r, v.Type), true
 }
 
+// peelSafeIntConvert peels integer OpConvert chains whose target types are at
+// least 8 bits wide so that values already proven in [0, 63] preserve their
+// exact non-negative numeric value across widening/narrowing/sign conversions.
+func peelSafeIntConvert(orig *mir.Func, l *opsLowerer, vid mir.ValueID) mir.ValueID {
+	for step := 0; step < 8 && int(vid) < len(orig.Values); step++ {
+		v := &orig.Values[vid]
+		if v.Op != mir.OpConvert || !l.isArithIntKind(v.Type) || l.physOf(v.Type).size < 1 {
+			break
+		}
+		args := orig.ValueArgs(vid)
+		if len(args) != 1 || int(args[0]) >= len(orig.Values) {
+			break
+		}
+		src := &orig.Values[args[0]]
+		if !l.isArithIntKind(src.Type) || l.physOf(src.Type).size < 1 {
+			break
+		}
+		vid = args[0]
+	}
+	return vid
+}
+
+// isShiftCountMaskedBelow reports whether vid (after peeling safe integer
+// conversions) is statically bounded in [0, bw-1] via an OpBitAnd with a
+// non-negative constant mask < bw (e.g. `uint(k) & 31` for 32-bit shifts).
+func isShiftCountMaskedBelow(orig *mir.Func, l *opsLowerer, vid mir.ValueID, bw int64) bool {
+	if bw <= 0 || bw > 64 {
+		return false
+	}
+	cur := peelSafeIntConvert(orig, l, vid)
+	if int(cur) >= len(orig.Values) {
+		return false
+	}
+	v := &orig.Values[cur]
+	if v.Op != mir.OpBitAnd {
+		return false
+	}
+	args := orig.ValueArgs(cur)
+	if len(args) < 2 {
+		return false
+	}
+	for _, a := range args[:2] {
+		if int(a) >= len(orig.Values) {
+			continue
+		}
+		av := &orig.Values[a]
+		if av.Op == mir.OpConstInt && av.AuxInt >= 0 && av.AuxInt < bw {
+			return true
+		}
+	}
+	return false
+}
+
+// analyzeRotateShifts detects Go's universal unsigned rotate idiom:
+//
+//	OpBitOr(x << s, x >> (W - s))   or   OpBitOr(x >> s, x << (W - s))
+//
+// where x is an unsigned W-bit integer (W in {8, 16, 32, 64}), s is proven in
+// [0, W-1] via OpBitAnd(_, mask), and the complementary shift `sh2` has sole
+// use in the OpBitOr. Replacing `W - s` with `(-s) & (W - 1)` is bitwise exact
+// for every s in [0, W-1] (including s == 0, where x|0 == x == x|x) and keeps
+// the shift count strictly < W, eliminating Go's shift-bounds guard selects.
+func (rw *funcRewriter) analyzeRotateShifts() {
+	orig := rw.orig
+	nv := len(orig.Values)
+	hasOr := false
+	for vid := 0; vid < nv; vid++ {
+		if orig.Values[vid].Op == mir.OpBitOr {
+			hasOr = true
+			break
+		}
+	}
+	if !hasOr {
+		return
+	}
+	useCount := rw.valUseCount
+	if len(useCount) < nv {
+		useCount = make([]uint32, nv)
+		for vid := 0; vid < nv; vid++ {
+			for _, a := range orig.ValueArgs(mir.ValueID(vid)) {
+				if int(a) < nv {
+					useCount[a]++
+				}
+			}
+		}
+		for bi := range orig.Blocks {
+			b := &orig.Blocks[bi]
+			if b.Cond != mir.NoValue && int(b.Cond) < nv {
+				useCount[b.Cond]++
+			}
+			if b.RetVal != mir.NoValue && int(b.RetVal) < nv {
+				useCount[b.RetVal]++
+			}
+		}
+	}
+
+	l := rw.l
+	tryPair := func(sh1Vid, sh2Vid mir.ValueID, orType hir.TypeID, bw int64) bool {
+		if int(sh1Vid) >= nv || int(sh2Vid) >= nv || useCount[sh2Vid] != 1 {
+			return false
+		}
+		sh1 := &orig.Values[sh1Vid]
+		sh2 := &orig.Values[sh2Vid]
+		if !((sh1.Op == mir.OpShl && sh2.Op == mir.OpShr) || (sh1.Op == mir.OpShr && sh2.Op == mir.OpShl)) {
+			return false
+		}
+		if sh1.Type != orType || sh2.Type != orType || (sh2.Flags&mir.FlagInBounds) != 0 {
+			return false
+		}
+		a1 := orig.ValueArgs(sh1Vid)
+		a2 := orig.ValueArgs(sh2Vid)
+		if len(a1) < 2 || len(a2) < 2 || a1[0] != a2[0] {
+			return false
+		}
+		s1 := a1[1]
+		if !isShiftCountMaskedBelow(orig, l, s1, bw) {
+			return false
+		}
+		// Check whether a2[1] (peeling safe integer converts) is OpSub(ConstInt(bw), s1').
+		s2Cur := peelSafeIntConvert(orig, l, a2[1])
+		if int(s2Cur) >= nv {
+			return false
+		}
+		subV := &orig.Values[s2Cur]
+		if subV.Op != mir.OpSub {
+			return false
+		}
+		subArgs := orig.ValueArgs(s2Cur)
+		if len(subArgs) < 2 || int(subArgs[0]) >= nv || int(subArgs[1]) >= nv {
+			return false
+		}
+		lhsC := &orig.Values[subArgs[0]]
+		if lhsC.Op != mir.OpConstInt || lhsC.AuxInt != bw {
+			return false
+		}
+		s1Prime := subArgs[1]
+		if peelSafeIntConvert(orig, l, s1Prime) != peelSafeIntConvert(orig, l, s1) {
+			return false
+		}
+		if rw.rotateCompShift == nil {
+			rw.rotateCompShift = make(map[mir.ValueID]mir.ValueID, 4)
+		}
+		// Record s1Prime (an input to sh2, hence guaranteed to dominate and precede sh2).
+		rw.rotateCompShift[sh2Vid] = s1Prime
+		return true
+	}
+
+	for vid := 0; vid < nv; vid++ {
+		v := &orig.Values[vid]
+		if v.Op != mir.OpBitOr || !l.isArithIntKind(v.Type) || !l.isUnsigned(v.Type) {
+			continue
+		}
+		bw := l.physOf(v.Type).size * 8
+		if bw != 8 && bw != 16 && bw != 32 && bw != 64 {
+			continue
+		}
+		args := orig.ValueArgs(mir.ValueID(vid))
+		if len(args) < 2 {
+			continue
+		}
+		if !tryPair(args[0], args[1], v.Type, bw) {
+			tryPair(args[1], args[0], v.Type, bw)
+		}
+	}
+}
+
 // lowerIntShift lowers Go integer `<<` and `>>` semantics (signed negative-shift
 // panic and shift-count >= bitwidth saturation/zeroing) into Core-IR, tagging
 // the resulting raw OpShl/OpShr with FlagInBounds.
-func (rw *funcRewriter) lowerIntShift(v *mir.Value, origArgs []mir.ValueID) (mir.ValueID, bool) {
+func (rw *funcRewriter) lowerIntShift(oldVid mir.ValueID, v *mir.Value, origArgs []mir.ValueID) (mir.ValueID, bool) {
 	if (v.Flags&mir.FlagInBounds) != 0 || len(origArgs) < 2 || !rw.l.isArithIntKind(v.Type) {
 		return mir.NoValue, false
 	}
@@ -262,6 +428,22 @@ func (rw *funcRewriter) lowerIntShift(v *mir.Value, origArgs []mir.ValueID) (mir
 			return rw.emitConstInt(v.Type, 0), true
 		}
 		return rw.emit(mir.OpShr, v.Type, 0, "", mir.FlagInBounds, lhs, rw.emitConstInt(v.Type, bw-1)), true
+	}
+
+	// Complementary unsigned rotate shift fast path: `x >> (W - s)` paired with
+	// `x << s` inside `OpBitOr` lowers to `x >> ((-s) & (W - 1))` with FlagInBounds.
+	if s1Prime, ok := rw.rotateCompShift[oldVid]; ok && lhsUns {
+		sCast := rw.emitCoerce(rw.dataArg(s1Prime), v.Type)
+		negS := rw.emit(mir.OpNeg, v.Type, 0, "", 0, sCast)
+		maskS := rw.emit(mir.OpBitAnd, v.Type, 0, "", 0, negS, rw.emitConstInt(v.Type, bw-1))
+		return rw.emit(v.Op, v.Type, 0, "", mir.FlagInBounds, lhs, maskS), true
+	}
+
+	// Masked shift count fast path: `s = k & mask` with 0 <= mask < bw is
+	// guaranteed non-negative and strictly < bw.
+	if isShiftCountMaskedBelow(rw.orig, l, rhsOrig, bw) {
+		rhsCast := rw.emitCoerce(rw.dataArg(rhsOrig), v.Type)
+		return rw.emit(v.Op, v.Type, 0, "", mir.FlagInBounds, lhs, rhsCast), true
 	}
 
 	var rawRhsU64 mir.ValueID

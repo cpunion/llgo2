@@ -126,3 +126,108 @@ TEXT ·vpermTest(SB),$0-0
 		}
 	}
 }
+
+func TestOptimizeP9IRArm64NEON(t *testing.T) {
+	const asmSrc = `
+TEXT ·neonBytealgTest(SB),$0-0
+	VADDP	V4.B16, V3.B16, V6.B16
+	VADDP	V6.D2, V6.D2, V6.D2
+	VUADDLV	V6.B16, V7
+	RET
+`
+	file, err := p9ir.Parse(p9ir.ArchARM64, asmSrc)
+	if err != nil {
+		t.Fatalf("p9ir.Parse: %v", err)
+	}
+	darwinArm64, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	ir, err := p9ir.Translate(file, p9ir.Options{
+		TargetTriple: darwinArm64.Triple,
+		Goarch:       "arm64",
+		ResolveSym:   llgo2ResolveSym("pkg", nil),
+		Sigs: map[string]p9ir.FuncSig{
+			"pkg.neonBytealgTest": {Name: "pkg.neonBytealgTest", Ret: p9ir.Void},
+		},
+	})
+	if err != nil {
+		t.Fatalf("p9ir.Translate: %v", err)
+	}
+	opt := optimizeP9IRArm64NEON(ir)
+	for _, want := range []string{
+		`call <16 x i8> @llvm.aarch64.neon.addp.v16i8(`,
+		`call <2 x i64> @llvm.aarch64.neon.addp.v2i64(`,
+		`call i32 @llvm.aarch64.neon.uaddlv.i32.v16i8(`,
+		`declare <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8>, <16 x i8>)`,
+		`declare <2 x i64> @llvm.aarch64.neon.addp.v2i64(<2 x i64>, <2 x i64>)`,
+		`declare i32 @llvm.aarch64.neon.uaddlv.i32.v16i8(<16 x i8>)`,
+	} {
+		if !strings.Contains(opt, want) {
+			t.Fatalf("optimized IR missing %q:\n%s", want, opt)
+		}
+	}
+	if strings.Contains(opt, "extractelement <16 x i8>") || strings.Contains(opt, "extractelement <16 x i64>") {
+		t.Fatalf("optimized IR still contains scalarized NEON extractelement:\n%s", opt)
+	}
+}
+
+func TestP9IRArm64FMaxMinNaNPropagating(t *testing.T) {
+	const asmSrc = `
+TEXT ·fmaxTest(SB),$0-24
+	FMOVD	x+0(FP), F0
+	FMOVD	y+8(FP), F1
+	FMAXD	F1, F0, F0
+	FMIND	F1, F0, F0
+	FMOVD	F0, ret+16(FP)
+	RET
+`
+	file, err := p9ir.Parse(p9ir.ArchARM64, asmSrc)
+	if err != nil {
+		t.Fatalf("p9ir.Parse: %v", err)
+	}
+	darwinArm64, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	ir, err := p9ir.Translate(file, p9ir.Options{
+		TargetTriple: darwinArm64.Triple,
+		Goarch:       "arm64",
+		ResolveSym:   llgo2ResolveSym("pkg", nil),
+		Sigs: map[string]p9ir.FuncSig{
+			"pkg.fmaxTest": {
+				Name: "pkg.fmaxTest",
+				Args: []p9ir.LLVMType{p9ir.LLVMType("double"), p9ir.LLVMType("double")},
+				Ret:  p9ir.LLVMType("double"),
+				Frame: p9ir.FrameLayout{
+					Params: []p9ir.FrameSlot{
+						{Offset: 0, Type: p9ir.LLVMType("double"), Index: 0},
+						{Offset: 8, Type: p9ir.LLVMType("double"), Index: 1},
+					},
+					Results: []p9ir.FrameSlot{
+						{Offset: 16, Type: p9ir.LLVMType("double"), Index: 0},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("p9ir.Translate: %v", err)
+	}
+	for _, want := range []string{
+		`@llvm.maximum.f64(`,
+		`@llvm.minimum.f64(`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Fatalf("translated IR missing %q:\n%s", want, ir)
+		}
+	}
+	for _, forbidden := range []string{
+		`@llvm.maxnum.f64`,
+		`@llvm.minnum.f64`,
+	} {
+		if strings.Contains(ir, forbidden) {
+			t.Fatalf("translated IR still contains %q:\n%s", forbidden, ir)
+		}
+	}
+}

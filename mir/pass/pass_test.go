@@ -1666,3 +1666,803 @@ func TestWave6StackMapEscape(t *testing.T) {
 		}
 	}
 }
+
+func TestProveMinLenClampBCEAndShiftedIVStripMine(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},
+		{Kind: hir.TypeSlice, Size: 24, Align: 8, Elem: 1, HasPointers: true, PtrBytes: 8},
+		{Kind: hir.TypeBool, Size: 1, Align: 1},
+	}
+
+	fn := mir.NewFunc("sumMin", spec)
+	m0 := fn.Emit(0, mir.OpInitMem, 0, 0, "mem0", mir.FlagIsMem, 1)
+	pa := fn.Emit(0, mir.OpParam, 2, 0, "a", 0, 1)
+	pb := fn.Emit(0, mir.OpParam, 2, 1, "b", 0, 1)
+	slotN := fn.Emit(0, mir.OpAlloc, 1, 0, "n", 0, 1, m0)
+	slotI := fn.Emit(0, mir.OpAlloc, 1, 0, "i", 0, 1, slotN)
+	c0 := fn.Emit(0, mir.OpConstInt, 1, 0, "", 0, 1)
+	c3 := fn.Emit(0, mir.OpConstInt, 1, 3, "", 0, 1)
+	c4 := fn.Emit(0, mir.OpConstInt, 1, 4, "", 0, 1)
+
+	lenA := fn.Emit(0, mir.OpStringLen, 1, 0, "", 0, 1, pa)
+	stN0 := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 1, slotN, lenA, slotI)
+	lenB0 := fn.Emit(0, mir.OpStringLen, 1, 0, "", 0, 1, pb)
+	ldN0 := fn.Emit(0, mir.OpLoad, 1, 0, "", 0, 1, slotN, stN0)
+	cmpMin := fn.Emit(0, mir.OpCmpLt, 3, 0, "", 0, 1, lenB0, ldN0)
+
+	thenBlk := fn.NewBlock("if.then")
+	elseBlk := fn.NewBlock("if.else")
+	mergeBlk := fn.NewBlock("if.merge")
+	condBlk := fn.NewBlock("for.cond")
+	bodyBlk := fn.NewBlock("for.body")
+	exitBlk := fn.NewBlock("for.exit")
+
+	fn.SetBranch(0, cmpMin, thenBlk, elseBlk)
+	lenB1 := fn.Emit(thenBlk, mir.OpStringLen, 1, 0, "", 0, 2, pb)
+	stN1 := fn.Emit(thenBlk, mir.OpStore, 0, 0, "", 0, 2, slotN, lenB1, stN0)
+	fn.SetJump(thenBlk, mergeBlk)
+	fn.SetJump(elseBlk, mergeBlk)
+
+	mMerge := fn.Emit(mergeBlk, mir.OpPhi, 0, 0, "", mir.FlagIsMem, 3, stN1, stN0)
+	stI0 := fn.Emit(mergeBlk, mir.OpStore, 0, 0, "", 0, 3, slotI, c0, mMerge)
+	fn.SetJump(mergeBlk, condBlk)
+
+	mLoop := fn.Emit(condBlk, mir.OpPhi, 0, 0, "", mir.FlagIsMem, 4, stI0, m0)
+	ldI := fn.Emit(condBlk, mir.OpLoad, 1, 0, "", 0, 4, slotI, mLoop)
+	ldN := fn.Emit(condBlk, mir.OpLoad, 1, 0, "", 0, 4, slotN, mLoop)
+	iPlus3Cond := fn.Emit(condBlk, mir.OpAdd, 1, 0, "", 0, 4, ldI, c3)
+	cmpLoop := fn.Emit(condBlk, mir.OpCmpLt, 3, 0, "", 0, 4, iPlus3Cond, ldN)
+	fn.SetBranch(condBlk, cmpLoop, bodyBlk, exitBlk)
+
+	poll := fn.Emit(bodyBlk, mir.OpPreemptCheck, 0, 0, "", 0, 5, mLoop)
+	ldIB := fn.Emit(bodyBlk, mir.OpLoad, 1, 0, "", 0, 5, slotI, poll)
+	iPlus3Body := fn.Emit(bodyBlk, mir.OpAdd, 1, 0, "", 0, 5, ldIB, c3)
+	idxA := fn.Emit(bodyBlk, mir.OpSliceIndex, 1, 0, "", 0, 5, pa, iPlus3Body, poll)
+	idxB := fn.Emit(bodyBlk, mir.OpSliceIndex, 1, 0, "", 0, 5, pb, iPlus3Body, poll)
+	iNext := fn.Emit(bodyBlk, mir.OpAdd, 1, 0, "", 0, 5, ldIB, c4)
+	stI1 := fn.Emit(bodyBlk, mir.OpStore, 0, 0, "", 0, 5, slotI, iNext, poll)
+	fn.SetJump(bodyBlk, condBlk)
+	fn.Args[fn.Values[mLoop].ArgOff+1] = stI1
+
+	fn.SetReturn(exitBlk, c0, mLoop)
+
+	var st Stats
+	if err := RunFunc(fn, types, DefaultOptions(2), &st); err != nil {
+		t.Fatalf("RunFunc failed: %v", err)
+	}
+	if (fn.Values[idxA].Flags & mir.FlagInBounds) == 0 {
+		t.Fatalf("expected a[i+3] to be proven FlagInBounds via min(len(a),len(b))")
+	}
+	if (fn.Values[idxB].Flags & mir.FlagInBounds) == 0 {
+		t.Fatalf("expected b[i+3] to be proven FlagInBounds via min(len(a),len(b))")
+	}
+	if fn.Values[poll].AuxInt != DefaultStripMineChunk {
+		t.Fatalf("expected shifted IV loop `i+3 < n` to strip-mine (AuxInt=%d), got %d", DefaultStripMineChunk, fn.Values[poll].AuxInt)
+	}
+}
+
+func TestStripMiningNestedLoopWithLowerNumberedPostBlock(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},
+		{Kind: hir.TypeBool, Size: 1, Align: 1},
+	}
+
+	fn := mir.NewFunc("nestedSieveShape", spec)
+	m0 := fn.Emit(0, mir.OpInitMem, 0, 0, "mem0", mir.FlagIsMem, 1)
+	slotP := fn.Emit(0, mir.OpAlloc, 1, 0, "p", 0, 1, m0)
+	slotM := fn.Emit(0, mir.OpAlloc, 1, 0, "m", 0, 1, slotP)
+	c2 := fn.Emit(0, mir.OpConstInt, 1, 2, "", 0, 1)
+	c1 := fn.Emit(0, mir.OpConstInt, 1, 1, "", 0, 1)
+	cLim := fn.Emit(0, mir.OpConstInt, 1, 1000, "", 0, 1)
+	stP0 := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 1, slotP, c2, slotM)
+
+	outerCond := fn.NewBlock("outer.cond")
+	outerBody := fn.NewBlock("outer.body")
+	outerPost := fn.NewBlock("outer.post")
+	outerExit := fn.NewBlock("outer.exit")
+	innerCond := fn.NewBlock("inner.cond")
+	innerBody := fn.NewBlock("inner.body")
+	innerDone := fn.NewBlock("inner.done")
+
+	fn.SetJump(0, outerCond)
+	ldP := fn.Emit(outerCond, mir.OpLoad, 1, 0, "", 0, 2, slotP, stP0)
+	cmpOuter := fn.Emit(outerCond, mir.OpCmpLeq, 2, 0, "", 0, 2, ldP, cLim)
+	fn.SetBranch(outerCond, cmpOuter, outerBody, outerExit)
+
+	outerPoll := fn.Emit(outerBody, mir.OpPreemptCheck, 0, 0, "", 0, 3, stP0)
+	stM0 := fn.Emit(outerBody, mir.OpStore, 0, 0, "", 0, 3, slotM, ldP, outerPoll)
+	condIf := fn.Emit(outerBody, mir.OpCmpLt, 2, 0, "", 0, 3, ldP, cLim)
+	fn.SetBranch(outerBody, condIf, innerCond, outerPost)
+
+	ldM := fn.Emit(innerCond, mir.OpLoad, 1, 0, "", 0, 4, slotM, stM0)
+	cmpInner := fn.Emit(innerCond, mir.OpCmpLeq, 2, 0, "", 0, 4, ldM, cLim)
+	fn.SetBranch(innerCond, cmpInner, innerBody, innerDone)
+
+	innerPoll := fn.Emit(innerBody, mir.OpPreemptCheck, 0, 0, "", 0, 5, stM0)
+	mNext := fn.Emit(innerBody, mir.OpAdd, 1, 0, "", 0, 5, ldM, ldP)
+	_ = fn.Emit(innerBody, mir.OpStore, 0, 0, "", 0, 5, slotM, mNext, innerPoll)
+	fn.SetJump(innerBody, innerCond)
+
+	fn.SetJump(innerDone, outerPost)
+	pNext := fn.Emit(outerPost, mir.OpAdd, 1, 0, "", 0, 6, ldP, c1)
+	_ = fn.Emit(outerPost, mir.OpStore, 0, 0, "", 0, 6, slotP, pNext, outerPoll)
+	fn.SetJump(outerPost, outerCond)
+
+	fn.SetReturn(outerExit, c2, stP0)
+
+	var st Stats
+	if err := RunFunc(fn, types, DefaultOptions(2), &st); err != nil {
+		t.Fatalf("RunFunc failed: %v", err)
+	}
+	if fn.Values[innerPoll].AuxInt != DefaultStripMineChunk {
+		t.Fatalf("expected inner loop to strip-mine, got AuxInt=%d", fn.Values[innerPoll].AuxInt)
+	}
+	if fn.Values[outerPoll].AuxInt != DefaultStripMineChunk {
+		t.Fatalf("expected outer loop with lower-numbered post block to strip-mine, got AuxInt=%d", fn.Values[outerPoll].AuxInt)
+	}
+}
+
+func TestDevirtFactoryReturn(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	pkg := hir.NewPackage("example.com/fac", "fac", "", "")
+	ptrTid := hir.TypeID(len(pkg.Types))
+	pkg.Types = append(pkg.Types, hir.TypeDesc{Kind: hir.TypeUnsafePtr, Size: 8, Align: 8, HasPointers: true})
+	_ = ptrTid
+	intTid := hir.TypeID(len(pkg.Types))
+	pkg.Types = append(pkg.Types, hir.TypeDesc{Kind: hir.TypeInt64, Size: 8, Align: 8})
+	sigTid := hir.TypeID(len(pkg.Types))
+	pkg.Types = append(pkg.Types, hir.TypeDesc{
+		Kind: hir.TypeSignature,
+		Fields: []hir.FieldDesc{
+			{Name: pkg.Intern("x"), Type: intTid, Offset: 0},
+			{Name: pkg.Intern("r"), Type: intTid, Offset: 1},
+		},
+	})
+	ifaceTid := hir.TypeID(len(pkg.Types))
+	pkg.Types = append(pkg.Types, hir.TypeDesc{
+		Kind: hir.TypeInterface,
+		Size: 16, Align: 8, HasPointers: true,
+		Fields: []hir.FieldDesc{
+			{Name: pkg.Intern("Work"), Type: sigTid, Offset: 0},
+		},
+	})
+	slotKey := CanonicalIfaceSlotKey(pkg, ifaceTid, 0)
+	if slotKey == "" {
+		t.Fatalf("CanonicalIfaceSlotKey returned empty")
+	}
+
+	fn := mir.NewFunc("useFactory", spec)
+	m0 := fn.Emit(0, mir.OpInitMem, 0, 0, "mem0", mir.FlagIsMem, 1)
+	slotH := fn.Emit(0, mir.OpAlloc, ifaceTid, 0, "h", 0, 1, m0)
+	hVal := fn.Emit(0, mir.OpCall, ifaceTid, 0, "example.com/fac.New", 0, 2, slotH)
+	st := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 2, slotH, hVal, hVal)
+	ld := fn.Emit(0, mir.OpLoad, ifaceTid, 0, "", 0, 3, slotH, st)
+	arg := fn.Emit(0, mir.OpConstInt, intTid, 42, "", 0, 3)
+	inv := fn.Emit(0, mir.OpIfaceInvoke, intTid, 0, "Work", 0, 3, ld, arg, st)
+	fn.SetReturn(0, inv, inv)
+
+	opts := DefaultOptions(2)
+	opts.Pkg = pkg
+	opts.FactoryIfaceMethod = func(callSym, key string) string {
+		if callSym == "example.com/fac.New" && key == slotKey {
+			return "example.com/fac.(*impl).Work"
+		}
+		return ""
+	}
+	var stStats Stats
+	if err := RunFunc(fn, pkg.Types, opts, &stStats); err != nil {
+		t.Fatalf("RunFunc failed: %v", err)
+	}
+	if err := mir.Verify(fn); err != nil {
+		t.Fatalf("Verify failed: %v\n%s", err, fn.Format())
+	}
+	if stStats.Devirtualized != 1 {
+		t.Fatalf("Devirtualized = %d, want 1", stStats.Devirtualized)
+	}
+	if fn.Values[inv].Op != mir.OpCall || fn.Values[inv].AuxSym != "example.com/fac.(*impl).Work" {
+		t.Fatalf("expected OpCall example.com/fac.(*impl).Work, got %v %q", fn.Values[inv].Op, fn.Values[inv].AuxSym)
+	}
+}
+
+func TestEscapeMakeInterfacePtrNoEscapeSoundness(t *testing.T) {
+	spec := &target.Spec{GOOS: "linux", GOARCH: "amd64", PointerSize: 8, GoWordSize: 8}
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},
+		{Kind: hir.TypeUint8, Size: 1, Align: 1},
+		{Kind: hir.TypeSlice, Elem: 1, Size: 24, Align: 8, PtrBytes: 8, HasPointers: true},
+		{Kind: hir.TypeInterface, Size: 16, Align: 8, PtrBytes: 16, HasPointers: true},
+		{Kind: hir.TypeStruct, Size: 32, Align: 8, HasPointers: false},
+	}
+
+	// Case 1: Boxed scalar struct passed to PtrNoEscapeMask-only callee (like encoding/binary.Write):
+	// the interface box itself does NOT escape -> FlagStackBox must be set.
+	// Case 2: Non-escaping make([]byte, 16) boxed into OpMakeInterface and passed to the same
+	// PtrNoEscapeMask-only callee: the boxed slice content MAY leak -> FlagStackSlice MUST NOT be set!
+	fn := mir.NewFunc("testBoxPtrNoEsc", spec)
+	m0 := fn.Emit(0, mir.OpInitMem, 0, 0, "m0", mir.FlagIsMem, 1)
+	pkt := fn.Emit(0, mir.OpParam, 4, 0, "pkt", 0, 1)
+	boxPkt := fn.Emit(0, mir.OpMakeInterface, 3, 0, "pkt", 0, 2, pkt)
+	c1 := fn.Emit(0, mir.OpCall, 0, 0, "encoding/binary.Write", 0, 2, boxPkt, m0)
+
+	n16 := fn.Emit(0, mir.OpConstInt, 0, 16, "", 0, 3)
+	sl := fn.Emit(0, mir.OpSliceMake, 2, 1, "", 0, 3, n16, n16, c1)
+	boxSl := fn.Emit(0, mir.OpMakeInterface, 3, 1, "[]byte", 0, 4, sl)
+	c2 := fn.Emit(0, mir.OpCall, 0, 0, "encoding/binary.Write", 0, 4, boxSl, sl)
+	fn.SetReturn(0, mir.NoValue, c2)
+
+	opts := DefaultOptions(2)
+	opts.EscapeSummary = func(sym string) FuncEscapeSummary {
+		if sym == "encoding/binary.Write" {
+			return FuncEscapeSummary{PtrNoEscapeMask: 1}
+		}
+		return FuncEscapeSummary{}
+	}
+	var stats Stats
+	if err := RunFunc(fn, types, opts, &stats); err != nil {
+		t.Fatalf("RunFunc failed: %v", err)
+	}
+	if (fn.Values[boxPkt].Flags & mir.FlagStackBox) == 0 {
+		t.Fatalf("expected scalar OpMakeInterface passed to PtrNoEscapeMask callee to get FlagStackBox")
+	}
+	if (fn.Values[boxSl].Flags & mir.FlagStackBox) == 0 {
+		t.Fatalf("expected slice-header OpMakeInterface box itself to get FlagStackBox")
+	}
+	if (fn.Values[sl].Flags & mir.FlagStackSlice) != 0 {
+		t.Fatalf("unsound: make([]byte, 16) boxed into OpMakeInterface passed to PtrNoEscapeMask-only callee MUST NOT get FlagStackSlice")
+	}
+}
+
+func TestStripMiningRetainsSafepointOnHeapPtrStoreAndChase(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},                                         // 1: int64
+		{Kind: hir.TypeBool, Size: 1, Align: 1},                                          // 2: bool
+		{Kind: hir.TypeStruct, Size: 24, Align: 8, PtrBytes: 16, HasPointers: true},      // 3: Node
+		{Kind: hir.TypePointer, Elem: 3, Size: 8, Align: 8, PtrBytes: 8, HasPointers: true}, // 4: *Node
+		{Kind: hir.TypeSlice, Elem: 4, Size: 24, Align: 8, PtrBytes: 8, HasPointers: true},  // 5: []*Node
+		{Kind: hir.TypePointer, Elem: 4, Size: 8, Align: 8, PtrBytes: 8, HasPointers: true}, // 6: **Node
+		{Kind: hir.TypeSlice, Elem: 1, Size: 24, Align: 8, PtrBytes: 8, HasPointers: true},  // 7: []int64
+		{Kind: hir.TypePointer, Elem: 1, Size: 8, Align: 8, PtrBytes: 8, HasPointers: true}, // 8: *int64
+	}
+
+	buildLoop := func(mode string) (*mir.Func, mir.ValueID) {
+		fn := mir.NewFunc("loop_"+mode, spec)
+		m0 := fn.Emit(0, mir.OpInitMem, 0, 0, "mem0", mir.FlagIsMem, 1)
+		pSlice := fn.Emit(0, mir.OpParam, 5, 0, "nodes", 0, 1)
+		pInts := fn.Emit(0, mir.OpParam, 7, 1, "ints", 0, 1)
+		pNode := fn.Emit(0, mir.OpParam, 4, 2, "val", 0, 1)
+		c0 := fn.Emit(0, mir.OpConstInt, 1, 0, "", 0, 1)
+		c1 := fn.Emit(0, mir.OpConstInt, 1, 1, "", 0, 1)
+		cN := fn.Emit(0, mir.OpConstInt, 1, 1000000, "", 0, 1)
+
+		hdr := fn.NewBlock("for.cond")
+		body := fn.NewBlock("for.body")
+		exit := fn.NewBlock("for.exit")
+		fn.SetJump(0, hdr)
+
+		iPhi := fn.Emit(hdr, mir.OpPhi, 1, 0, "i", 0, 2, c0, c0)
+		mPhi := fn.Emit(hdr, mir.OpPhi, 0, 0, "m", mir.FlagIsMem, 2, m0, m0)
+		cmp := fn.Emit(hdr, mir.OpCmpLt, 2, 0, "", 0, 2, iPhi, cN)
+		fn.SetBranch(hdr, cmp, body, exit)
+
+		poll := fn.Emit(body, mir.OpPreemptCheck, 0, 0, "", mir.FlagInLoop, 3, mPhi)
+		curMem := poll
+		switch mode {
+		case "heap_ptr_store":
+			ea := fn.Emit(body, mir.OpSliceElemAddr, 6, 8, "", 0, 4, pSlice, iPhi, curMem)
+			curMem = fn.Emit(body, mir.OpStore, 0, 0, "", 0, 4, ea, pNode, curMem)
+		case "heap_ptr_chase":
+			elem := fn.Emit(body, mir.OpSliceIndex, 4, 8, "", 0, 4, pSlice, iPhi, curMem)
+			fa := fn.Emit(body, mir.OpFieldAddr, 8, 0, "", 0, 4, elem)
+			_ = fn.Emit(body, mir.OpLoad, 1, 0, "", 0, 4, fa, curMem)
+		case "scalar_store":
+			ea := fn.Emit(body, mir.OpSliceElemAddr, 8, 8, "", 0, 4, pInts, iPhi, curMem)
+			curMem = fn.Emit(body, mir.OpStore, 0, 0, "", mir.FlagNoScan, 4, ea, iPhi, curMem)
+		}
+		iNext := fn.Emit(body, mir.OpAdd, 1, 0, "", 0, 5, iPhi, c1)
+		fn.SetJump(body, hdr)
+		fn.Args[fn.Values[iPhi].ArgOff+1] = iNext
+		fn.Args[fn.Values[mPhi].ArgOff+1] = curMem
+		fn.SetReturn(exit, mir.NoValue, mPhi)
+		return fn, poll
+	}
+
+	fnStore, pollStore := buildLoop("heap_ptr_store")
+	if err := RunFunc(fnStore, types, DefaultOptions(2), nil); err != nil {
+		t.Fatalf("heap_ptr_store RunFunc: %v", err)
+	}
+	if fnStore.Values[pollStore].AuxInt > 0 {
+		t.Fatalf("heap pointer OpStore loop must NOT strip-mine to AuxInt > 0, got %d", fnStore.Values[pollStore].AuxInt)
+	}
+
+	fnChase, pollChase := buildLoop("heap_ptr_chase")
+	if err := RunFunc(fnChase, types, DefaultOptions(2), nil); err != nil {
+		t.Fatalf("heap_ptr_chase RunFunc: %v", err)
+	}
+	if fnChase.Values[pollChase].AuxInt > 0 {
+		t.Fatalf("heap pointer-chasing OpSliceIndex loop must NOT strip-mine to AuxInt > 0, got %d", fnChase.Values[pollChase].AuxInt)
+	}
+
+	fnScalar, pollScalar := buildLoop("scalar_store")
+	if err := RunFunc(fnScalar, types, DefaultOptions(2), nil); err != nil {
+		t.Fatalf("scalar_store RunFunc: %v", err)
+	}
+	if fnScalar.Values[pollScalar].AuxInt != DefaultStripMineChunk {
+		t.Fatalf("scalar NoScan OpStore loop should still strip-mine to %d, got %d", DefaultStripMineChunk, fnScalar.Values[pollScalar].AuxInt)
+	}
+}
+
+func TestProveSliceSubConstLenAndEnvRangeBCE(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},                                                                    // 0
+		{Kind: hir.TypeInt, Size: 8, Align: 8},                                                     // 1: int
+		{Kind: hir.TypeBool, Size: 1, Align: 1},                                                    // 2: bool
+		{Kind: hir.TypeFloat64, Size: 8, Align: 8},                                                 // 3: float64
+		{Kind: hir.TypeSlice, Elem: 3, Size: 24, Align: 8, PtrBytes: 8, HasPointers: true},         // 4: []float64
+		{Kind: hir.TypePointer, Elem: 3, Size: 8, Align: 8, PtrBytes: 8, HasPointers: true},        // 5: *float64
+		{Kind: hir.TypeInt8, Size: 1, Align: 1},                                                    // 6: int8
+		{Kind: hir.TypeStruct, Size: 32, Align: 8, PtrBytes: 16, HasPointers: true, Fields: []hir.FieldDesc{ // 7: .env struct
+			{Type: 5, Offset: 0},
+			{Type: 4, Offset: 8},
+		}},
+		{Kind: hir.TypePointer, Elem: 7, Size: 8, Align: 8, PtrBytes: 8, HasPointers: true}, // 8: *.env
+		{Kind: hir.TypePointer, Elem: 4, Size: 8, Align: 8, PtrBytes: 8, HasPointers: true}, // 9: *[]float64
+	}
+
+	t.Run("scaled_stride_matmul_commuted_shift_and_leq", func(t *testing.T) {
+		fn := mir.NewFunc("matmulStride", spec)
+		m0 := fn.Emit(0, mir.OpInitMem, 0, 0, "mem0", mir.FlagIsMem, 1)
+		pC := fn.Emit(0, mir.OpParam, 4, 0, "c", 0, 1)
+		pA := fn.Emit(0, mir.OpParam, 4, 1, "a", 0, 1)
+		pB := fn.Emit(0, mir.OpParam, 4, 2, "b", 0, 1)
+		iSlot := fn.Emit(0, mir.OpAlloc, 1, 0, "i", 0, 1, m0)
+		jSlot := fn.Emit(0, mir.OpAlloc, 1, 0, "j", 0, 1, iSlot)
+		ciSlot := fn.Emit(0, mir.OpAlloc, 4, 0, "ci", 0, 1, jSlot)
+		aiSlot := fn.Emit(0, mir.OpAlloc, 4, 0, "ai", 0, 1, ciSlot)
+		biSlot := fn.Emit(0, mir.OpAlloc, 4, 0, "bi", 0, 1, aiSlot)
+		c0 := fn.Emit(0, mir.OpConstInt, 1, 0, "", 0, 1)
+		c1 := fn.Emit(0, mir.OpConstInt, 1, 1, "", 0, 1)
+		c7 := fn.Emit(0, mir.OpConstInt, 1, 7, "", 0, 1)
+		c128 := fn.Emit(0, mir.OpConstInt, 1, 128, "", 0, 1)
+		c159 := fn.Emit(0, mir.OpConstInt, 1, 159, "", 0, 1)
+		c160 := fn.Emit(0, mir.OpConstInt, 1, 160, "", 0, 1)
+
+		stI0 := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 1, iSlot, c0, biSlot)
+		iHdr := fn.NewBlock("i.hdr")
+		iBody := fn.NewBlock("i.body")
+		iExit := fn.NewBlock("i.exit")
+		jHdr := fn.NewBlock("j.hdr")
+		jBody := fn.NewBlock("j.body")
+		jExit := fn.NewBlock("j.exit")
+		leqBlk := fn.NewBlock("j.leq")
+		shBlk := fn.NewBlock("j.sh")
+		fn.SetJump(0, iHdr)
+
+		mI := fn.Emit(iHdr, mir.OpPhi, 0, 0, "mI", mir.FlagIsMem, 2, stI0, stI0)
+		iCondVal := fn.Emit(iHdr, mir.OpLoad, 1, 0, "", 0, 2, iSlot, mI)
+		iCmp := fn.Emit(iHdr, mir.OpCmpLt, 2, 0, "", 0, 2, iCondVal, c160)
+		fn.SetBranch(iHdr, iCmp, iBody, iExit)
+
+		// ci := c[i*160 : (i+1)*160] with two separate OpLoad(iSlot) (pre-mem2reg shape!)
+		iLo1 := fn.Emit(iBody, mir.OpLoad, 1, 0, "", 0, 3, iSlot, mI)
+		lo1 := fn.Emit(iBody, mir.OpMul, 1, 0, "", 0, 3, iLo1, c160)
+		iHi1 := fn.Emit(iBody, mir.OpLoad, 1, 0, "", 0, 3, iSlot, mI)
+		iPlus1 := fn.Emit(iBody, mir.OpAdd, 1, 0, "", 0, 3, iHi1, c1)
+		hi1 := fn.Emit(iBody, mir.OpMul, 1, 0, "", 0, 3, iPlus1, c160)
+		subC := fn.Emit(iBody, mir.OpSliceSub, 4, 8, "", 0, 3, pC, lo1, hi1)
+		stCI := fn.Emit(iBody, mir.OpStore, 0, 0, "", 0, 3, ciSlot, subC, mI)
+
+		// ai := a[160*i : 160*(i+1)] (commuted!)
+		iLo2 := fn.Emit(iBody, mir.OpLoad, 1, 0, "", 0, 4, iSlot, stCI)
+		lo2 := fn.Emit(iBody, mir.OpMul, 1, 0, "", 0, 4, c160, iLo2)
+		iHi2 := fn.Emit(iBody, mir.OpLoad, 1, 0, "", 0, 4, iSlot, stCI)
+		iPlus1b := fn.Emit(iBody, mir.OpAdd, 1, 0, "", 0, 4, c1, iHi2)
+		hi2 := fn.Emit(iBody, mir.OpMul, 1, 0, "", 0, 4, c160, iPlus1b)
+		subA := fn.Emit(iBody, mir.OpSliceSub, 4, 8, "", 0, 4, pA, lo2, hi2)
+		stAI := fn.Emit(iBody, mir.OpStore, 0, 0, "", 0, 4, aiSlot, subA, stCI)
+
+		// bi := b[i<<7 : (i+1)<<7] (length 128!)
+		iLo3 := fn.Emit(iBody, mir.OpLoad, 1, 0, "", 0, 5, iSlot, stAI)
+		lo3 := fn.Emit(iBody, mir.OpShl, 1, 0, "", 0, 5, iLo3, c7)
+		iHi3 := fn.Emit(iBody, mir.OpLoad, 1, 0, "", 0, 5, iSlot, stAI)
+		iPlus1c := fn.Emit(iBody, mir.OpAdd, 1, 0, "", 0, 5, iHi3, c1)
+		hi3 := fn.Emit(iBody, mir.OpShl, 1, 0, "", 0, 5, iPlus1c, c7)
+		subB := fn.Emit(iBody, mir.OpSliceSub, 4, 8, "", 0, 5, pB, lo3, hi3)
+		stBI := fn.Emit(iBody, mir.OpStore, 0, 0, "", 0, 5, biSlot, subB, stAI)
+
+		stJ0 := fn.Emit(iBody, mir.OpStore, 0, 0, "", 0, 5, jSlot, c0, stBI)
+		fn.SetJump(iBody, jHdr)
+
+		mJ := fn.Emit(jHdr, mir.OpPhi, 0, 0, "mJ", mir.FlagIsMem, 6, stJ0, stJ0)
+		jCond := fn.Emit(jHdr, mir.OpLoad, 1, 0, "", 0, 6, jSlot, mJ)
+		jCmp := fn.Emit(jHdr, mir.OpCmpLt, 2, 0, "", 0, 6, jCond, c160)
+		fn.SetBranch(jHdr, jCmp, jBody, jExit)
+
+		ciLd := fn.Emit(jBody, mir.OpLoad, 4, 0, "", 0, 7, ciSlot, mJ)
+		aiLd := fn.Emit(jBody, mir.OpLoad, 4, 0, "", 0, 7, aiSlot, mJ)
+		jLd := fn.Emit(jBody, mir.OpLoad, 1, 0, "", 0, 7, jSlot, mJ)
+		idxA := fn.Emit(jBody, mir.OpSliceIndex, 3, 8, "", 0, 7, aiLd, jLd)
+		idxC := fn.Emit(jBody, mir.OpSliceIndex, 3, 8, "", 0, 7, ciLd, jLd)
+		eaC := fn.Emit(jBody, mir.OpSliceElemAddr, 5, 8, "", 0, 7, ciLd, jLd)
+		jPlus1 := fn.Emit(jBody, mir.OpAdd, 1, 0, "", 0, 7, jLd, c1)
+		// Negative check: ci[j+1] under j < 160 MUST NOT get FlagInBounds!
+		idxCOOB := fn.Emit(jBody, mir.OpSliceIndex, 3, 8, "", 0, 7, ciLd, jPlus1)
+		stElem := fn.Emit(jBody, mir.OpStore, 0, 0, "", mir.FlagNoScan, 7, eaC, idxA, mJ)
+		_ = idxC
+		_ = idxCOOB
+
+		// Also test `j <= 159` and `j < 128` inside nested guards.
+		cmpLeq := fn.Emit(jBody, mir.OpCmpLeq, 2, 0, "", 0, 8, jLd, c159)
+		fn.SetBranch(jBody, cmpLeq, leqBlk, shBlk)
+
+		ciLeq := fn.Emit(leqBlk, mir.OpLoad, 4, 0, "", 0, 9, ciSlot, stElem)
+		jLeq := fn.Emit(leqBlk, mir.OpLoad, 1, 0, "", 0, 9, jSlot, stElem)
+		idxCLeq := fn.Emit(leqBlk, mir.OpSliceIndex, 3, 8, "", 0, 9, ciLeq, jLeq)
+		_ = idxCLeq
+		cmpSh := fn.Emit(leqBlk, mir.OpCmpLt, 2, 0, "", 0, 9, jLeq, c128)
+		jPost := fn.NewBlock("j.post")
+		fn.SetBranch(leqBlk, cmpSh, shBlk, jPost)
+
+		// shBlk has 2 preds if jBody also jumps there; give shift its own single-pred block.
+		shBlk2 := fn.NewBlock("j.sh2")
+		fn.Blocks[leqBlk].Succs[0] = shBlk2
+		fn.Blocks[shBlk2].Preds = []mir.BlockID{leqBlk}
+		fn.Blocks[shBlk].Preds = []mir.BlockID{jBody}
+		fn.SetJump(shBlk, jPost)
+
+		biLd := fn.Emit(shBlk2, mir.OpLoad, 4, 0, "", 0, 10, biSlot, stElem)
+		jSh := fn.Emit(shBlk2, mir.OpLoad, 1, 0, "", 0, 10, jSlot, stElem)
+		idxBSh := fn.Emit(shBlk2, mir.OpSliceIndex, 3, 8, "", 0, 10, biLd, jSh)
+		_ = idxBSh
+		fn.SetJump(shBlk2, jPost)
+
+		mPost := fn.Emit(jPost, mir.OpPhi, 0, 0, "mPost", mir.FlagIsMem, 11, stElem, stElem, stElem)
+		jCur := fn.Emit(jPost, mir.OpLoad, 1, 0, "", 0, 11, jSlot, mPost)
+		jNext := fn.Emit(jPost, mir.OpAdd, 1, 0, "", 0, 11, jCur, c1)
+		stJNext := fn.Emit(jPost, mir.OpStore, 0, 0, "", 0, 11, jSlot, jNext, mPost)
+		fn.SetJump(jPost, jHdr)
+		fn.Args[fn.Values[mJ].ArgOff+1] = stJNext
+
+		iCur := fn.Emit(jExit, mir.OpLoad, 1, 0, "", 0, 12, iSlot, mJ)
+		iNext := fn.Emit(jExit, mir.OpAdd, 1, 0, "", 0, 12, iCur, c1)
+		stINext := fn.Emit(jExit, mir.OpStore, 0, 0, "", 0, 12, iSlot, iNext, mJ)
+		fn.SetJump(jExit, iHdr)
+		fn.Args[fn.Values[mI].ArgOff+1] = stINext
+
+		fn.SetReturn(iExit, mir.NoValue, mI)
+
+		var st Stats
+		if err := RunFunc(fn, types, DefaultOptions(2), &st); err != nil {
+			t.Fatalf("RunFunc failed: %v", err)
+		}
+		for name, vid := range map[string]mir.ValueID{
+			"idxA":    idxA,
+			"idxC":    idxC,
+			"eaC":     eaC,
+			"idxCLeq": idxCLeq,
+			"idxBSh":  idxBSh,
+		} {
+			if (fn.Values[vid].Flags & mir.FlagInBounds) == 0 {
+				t.Errorf("expected %s to be tagged FlagInBounds", name)
+			}
+		}
+		if (fn.Values[idxCOOB].Flags & mir.FlagInBounds) != 0 {
+			t.Errorf("SOUNDNESS: ci[j+1] under j < 160 MUST NOT be tagged FlagInBounds")
+		}
+	})
+
+	t.Run("offset_and_direct_const_subslice_and_k_plus_1_negative", func(t *testing.T) {
+		fn := mir.NewFunc("offsetSub", spec)
+		m0 := fn.Emit(0, mir.OpInitMem, 0, 0, "mem0", mir.FlagIsMem, 1)
+		pS := fn.Emit(0, mir.OpParam, 4, 0, "s", 0, 1)
+		lo := fn.Emit(0, mir.OpParam, 1, 1, "lo", 0, 1)
+		j := fn.Emit(0, mir.OpParam, 1, 2, "j", 0, 1)
+		c0 := fn.Emit(0, mir.OpConstInt, 1, 0, "", 0, 1)
+		c10 := fn.Emit(0, mir.OpConstInt, 1, 10, "", 0, 1)
+		c16 := fn.Emit(0, mir.OpConstInt, 1, 16, "", 0, 1)
+		c17 := fn.Emit(0, mir.OpConstInt, 1, 17, "", 0, 1)
+		c26 := fn.Emit(0, mir.OpConstInt, 1, 26, "", 0, 1)
+
+		hiOff := fn.Emit(0, mir.OpAdd, 1, 0, "", 0, 1, lo, c16)
+		subOff := fn.Emit(0, mir.OpSliceSub, 4, 8, "", 0, 1, pS, lo, hiOff)
+		subConst := fn.Emit(0, mir.OpSliceSub, 4, 8, "", 0, 1, pS, c10, c26)
+
+		bNN := fn.NewBlock("nn")
+		bLt16 := fn.NewBlock("lt16")
+		bLt17 := fn.NewBlock("lt17")
+		bExit := fn.NewBlock("exit")
+
+		cmpNN := fn.Emit(0, mir.OpCmpGeq, 2, 0, "", 0, 2, j, c0)
+		fn.SetBranch(0, cmpNN, bNN, bExit)
+
+		cmp16 := fn.Emit(bNN, mir.OpCmpLt, 2, 0, "", 0, 3, j, c16)
+		bElse16 := fn.NewBlock("else16")
+		fn.SetBranch(bNN, cmp16, bLt16, bElse16)
+
+		idxOff := fn.Emit(bLt16, mir.OpSliceIndex, 3, 8, "", 0, 4, subOff, j)
+		eaOff := fn.Emit(bLt16, mir.OpSliceElemAddr, 5, 8, "", 0, 4, subOff, j)
+		idxConst := fn.Emit(bLt16, mir.OpSliceIndex, 3, 8, "", 0, 4, subConst, j)
+		_ = eaOff
+		_ = idxConst
+		fn.SetReturn(bLt16, idxOff, m0)
+
+		cmp17 := fn.Emit(bElse16, mir.OpCmpLt, 2, 0, "", 0, 5, j, c17)
+		fn.SetBranch(bElse16, cmp17, bLt17, bExit)
+
+		// Negative: j < 17 (= K+1) on length-16 subslice MUST NOT get FlagInBounds!
+		// Use distinct subslices so idxOOB1 does not act as a dominating bounds check for eaOOB1.
+		subOff2 := fn.Emit(bLt17, mir.OpSliceSub, 4, 8, "", 0, 6, pS, lo, hiOff)
+		idxOOB1 := fn.Emit(bLt17, mir.OpSliceIndex, 3, 8, "", 0, 6, subOff, j)
+		eaOOB1 := fn.Emit(bLt17, mir.OpSliceElemAddr, 5, 8, "", 0, 6, subOff2, j)
+		idxOOB2 := fn.Emit(bLt17, mir.OpSliceIndex, 3, 8, "", 0, 6, subConst, j)
+		_ = eaOOB1
+		_ = idxOOB2
+		fn.SetReturn(bLt17, idxOOB1, m0)
+
+		z := fn.Emit(bExit, mir.OpConstFloat, 3, 0, "0.0", 0, 7)
+		fn.SetReturn(bExit, z, m0)
+
+		var st Stats
+		if err := RunFunc(fn, types, DefaultOptions(2), &st); err != nil {
+			t.Fatalf("RunFunc failed: %v", err)
+		}
+		for name, vid := range map[string]mir.ValueID{"idxOff": idxOff, "eaOff": eaOff, "idxConst": idxConst} {
+			if (fn.Values[vid].Flags & mir.FlagInBounds) == 0 {
+				t.Errorf("expected %s under 0 <= j < 16 to be FlagInBounds", name)
+			}
+		}
+		for name, vid := range map[string]mir.ValueID{"idxOOB1": idxOOB1, "eaOOB1": eaOOB1, "idxOOB2": idxOOB2} {
+			if (fn.Values[vid].Flags & mir.FlagInBounds) != 0 {
+				t.Errorf("SOUNDNESS: %s under j < K+1 (17) MUST NOT be FlagInBounds", name)
+			}
+		}
+	})
+
+	t.Run("negative_mutated_slot_between_lo_and_hi", func(t *testing.T) {
+		fn := mir.NewFunc("mutBetweenLoHi", spec)
+		m0 := fn.Emit(0, mir.OpInitMem, 0, 0, "mem0", mir.FlagIsMem, 1)
+		pC := fn.Emit(0, mir.OpParam, 4, 0, "c", 0, 1)
+		pI := fn.Emit(0, mir.OpParam, 1, 1, "i", 0, 1)
+		iSlot := fn.Emit(0, mir.OpAlloc, 1, 0, "iSlot", 0, 1, m0)
+		c0 := fn.Emit(0, mir.OpConstInt, 1, 0, "", 0, 1)
+		c1 := fn.Emit(0, mir.OpConstInt, 1, 1, "", 0, 1)
+		c160 := fn.Emit(0, mir.OpConstInt, 1, 160, "", 0, 1)
+
+		st0 := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 1, iSlot, pI, iSlot)
+		ld1 := fn.Emit(0, mir.OpLoad, 1, 0, "", 0, 2, iSlot, st0)
+		lo := fn.Emit(0, mir.OpMul, 1, 0, "", 0, 2, ld1, c160)
+		// Mutate iSlot between lo and hi: i = i - 1 => hi = lo, so actual len is 0!
+		iDec := fn.Emit(0, mir.OpSub, 1, 0, "", 0, 3, ld1, c1)
+		st1 := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 3, iSlot, iDec, st0)
+		ld2 := fn.Emit(0, mir.OpLoad, 1, 0, "", 0, 4, iSlot, st1)
+		iPlus1 := fn.Emit(0, mir.OpAdd, 1, 0, "", 0, 4, ld2, c1)
+		hi := fn.Emit(0, mir.OpMul, 1, 0, "", 0, 4, iPlus1, c160)
+		sub := fn.Emit(0, mir.OpSliceSub, 4, 8, "", 0, 5, pC, lo, hi)
+		el := fn.Emit(0, mir.OpSliceIndex, 3, 8, "", 0, 6, sub, c0)
+		fn.SetReturn(0, el, st1)
+
+		var st Stats
+		if err := RunFunc(fn, types, DefaultOptions(2), &st); err != nil {
+			t.Fatalf("RunFunc failed: %v", err)
+		}
+		if (fn.Values[el].Flags & mir.FlagInBounds) != 0 {
+			t.Fatalf("SOUNDNESS: mutated index slot between lo and hi MUST NOT deduce constant subslice length")
+		}
+	})
+
+	t.Run("negative_non_dominating_conditional_subslice_store", func(t *testing.T) {
+		fn := mir.NewFunc("condSubStore", spec)
+		m0 := fn.Emit(0, mir.OpInitMem, 0, 0, "mem0", mir.FlagIsMem, 1)
+		pC := fn.Emit(0, mir.OpParam, 4, 0, "c", 0, 1)
+		cond := fn.Emit(0, mir.OpParam, 2, 1, "cond", 0, 1)
+		sSlot := fn.Emit(0, mir.OpAlloc, 4, 0, "s", 0, 1, m0)
+		c0 := fn.Emit(0, mir.OpConstInt, 1, 0, "", 0, 1)
+		c160 := fn.Emit(0, mir.OpConstInt, 1, 160, "", 0, 1)
+
+		bThen := fn.NewBlock("then")
+		bElse := fn.NewBlock("else")
+		bJoin := fn.NewBlock("join")
+		fn.SetBranch(0, cond, bThen, bElse)
+
+		sub := fn.Emit(bThen, mir.OpSliceSub, 4, 8, "", 0, 2, pC, c0, c160)
+		stThen := fn.Emit(bThen, mir.OpStore, 0, 0, "", 0, 2, sSlot, sub, sSlot)
+		fn.SetJump(bThen, bJoin)
+		fn.SetJump(bElse, bJoin)
+
+		mJoin := fn.Emit(bJoin, mir.OpPhi, 0, 0, "mJ", mir.FlagIsMem, 3, stThen, sSlot)
+		sLd := fn.Emit(bJoin, mir.OpLoad, 4, 0, "", 0, 3, sSlot, mJoin)
+		el := fn.Emit(bJoin, mir.OpSliceIndex, 3, 8, "", 0, 4, sLd, c0)
+		fn.SetReturn(bJoin, el, mJoin)
+
+		var st Stats
+		if err := RunFunc(fn, types, DefaultOptions(2), &st); err != nil {
+			t.Fatalf("RunFunc failed: %v", err)
+		}
+		if (fn.Values[el].Flags & mir.FlagInBounds) != 0 {
+			t.Fatalf("SOUNDNESS: conditional non-dominating OpSliceSub store MUST NOT prove s[0] FlagInBounds at join")
+		}
+	})
+
+	t.Run("negative_int8_wrap_subslice_and_index_offset", func(t *testing.T) {
+		fn := mir.NewFunc("int8Wrap", spec)
+		m0 := fn.Emit(0, mir.OpInitMem, 0, 0, "mem0", mir.FlagIsMem, 1)
+		pC := fn.Emit(0, mir.OpParam, 4, 0, "c", 0, 1)
+		x := fn.Emit(0, mir.OpParam, 6, 1, "x", 0, 1) // int8
+		c0 := fn.Emit(0, mir.OpConstInt, 1, 0, "", 0, 1)
+		c1i8 := fn.Emit(0, mir.OpConstInt, 6, 1, "", 0, 1)
+		c127i8 := fn.Emit(0, mir.OpConstInt, 6, 127, "", 0, 1)
+		c128i8 := fn.Emit(0, mir.OpConstInt, 6, 128, "", 0, 1)
+		c300 := fn.Emit(0, mir.OpConstInt, 1, 300, "", 0, 1)
+
+		// int8(x) - 128 == int8(x) + 128 (mod 256) => actual subslice length is 0, NOT 256!
+		lo := fn.Emit(0, mir.OpSub, 6, 0, "", 0, 2, x, c128i8)
+		hi := fn.Emit(0, mir.OpAdd, 6, 0, "", 0, 2, x, c128i8)
+		sub := fn.Emit(0, mir.OpSliceSub, 4, 8, "", 0, 2, pC, lo, hi)
+		elSub := fn.Emit(0, mir.OpSliceIndex, 3, 8, "", 0, 3, sub, c0)
+
+		// make([]float64, 300) indexed by int8(x+1) under 0 <= x <= 127: when x==127, int8(x+1)==-128!
+		big := fn.Emit(0, mir.OpSliceMake, 4, 8, "", 0, 4, c300, c300, m0)
+		bNN := fn.NewBlock("nn")
+		bLeq := fn.NewBlock("leq")
+		bExit := fn.NewBlock("exit")
+		c0i8 := fn.Emit(0, mir.OpConstInt, 6, 0, "", 0, 4)
+		cmp0 := fn.Emit(0, mir.OpCmpGeq, 2, 0, "", 0, 4, x, c0i8)
+		fn.SetBranch(0, cmp0, bNN, bExit)
+		cmp127 := fn.Emit(bNN, mir.OpCmpLeq, 2, 0, "", 0, 5, x, c127i8)
+		fn.SetBranch(bNN, cmp127, bLeq, bExit)
+
+		xPlus1 := fn.Emit(bLeq, mir.OpAdd, 6, 0, "", 0, 6, x, c1i8)
+		elWrap := fn.Emit(bLeq, mir.OpSliceIndex, 3, 8, "", 0, 6, big, xPlus1)
+		fn.SetReturn(bLeq, elWrap, big)
+		fn.SetReturn(bExit, elSub, big)
+
+		var st Stats
+		if err := RunFunc(fn, types, DefaultOptions(2), &st); err != nil {
+			t.Fatalf("RunFunc failed: %v", err)
+		}
+		if (fn.Values[elSub].Flags & mir.FlagInBounds) != 0 {
+			t.Fatalf("SOUNDNESS: int8 delta=256 wrap MUST NOT deduce positive subslice length")
+		}
+		if (fn.Values[elWrap].Flags & mir.FlagInBounds) != 0 {
+			t.Fatalf("SOUNDNESS: int8(x+1) under x <= 127 wraps to -128 and MUST NOT get FlagInBounds")
+		}
+	})
+
+	t.Run("closure_env_range_bce_and_mutated_negative", func(t *testing.T) {
+		buildEnvRange := func(mutateEnvField bool) (*mir.Func, mir.ValueID) {
+			fn := mir.NewFunc("closureRange", spec)
+			m0 := fn.Emit(0, mir.OpInitMem, 0, 0, "mem0", mir.FlagIsMem, 1)
+			envP := fn.Emit(0, mir.OpParam, 8, 0, ".env", 0, 1)
+			envSlot := fn.Emit(0, mir.OpAlloc, 8, 0, ".env", 0, 1, m0)
+			stEnv := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 1, envSlot, envP, envSlot)
+			seqSlot := fn.Emit(0, mir.OpAlloc, 4, 0, ".range.seq", 0, 1, stEnv)
+			rISlot := fn.Emit(0, mir.OpAlloc, 1, 0, ".range.i", 0, 1, seqSlot)
+			uISlot := fn.Emit(0, mir.OpAlloc, 1, 0, "i", 0, 1, rISlot)
+			c0 := fn.Emit(0, mir.OpConstInt, 1, 0, "", 0, 1)
+			c1 := fn.Emit(0, mir.OpConstInt, 1, 1, "", 0, 1)
+			f0 := fn.Emit(0, mir.OpConstFloat, 3, 0, "0.0", 0, 1)
+
+			envLd0 := fn.Emit(0, mir.OpLoad, 8, 0, "", 0, 2, envSlot, uISlot)
+			_ = fn.Emit(0, mir.OpNilCheck, 0, 0, "", 0, 2, envLd0)
+			fa0 := fn.Emit(0, mir.OpFieldAddr, 7, 1, "", 0, 2, envLd0)
+			cVal0 := fn.Emit(0, mir.OpLoad, 4, 0, "", 0, 2, fa0, uISlot)
+			stSeq := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 2, seqSlot, cVal0, uISlot)
+			stRI0 := fn.Emit(0, mir.OpStore, 0, 0, "", 0, 2, rISlot, c0, stSeq)
+
+			hdr := fn.NewBlock("for.cond")
+			body := fn.NewBlock("for.body")
+			exit := fn.NewBlock("for.exit")
+			fn.SetJump(0, hdr)
+
+			mPhi := fn.Emit(hdr, mir.OpPhi, 0, 0, "m", mir.FlagIsMem, 3, stRI0, stRI0)
+			riCond := fn.Emit(hdr, mir.OpLoad, 1, 0, "", 0, 3, rISlot, mPhi)
+			seqLd := fn.Emit(hdr, mir.OpLoad, 4, 0, "", 0, 3, seqSlot, mPhi)
+			seqLen := fn.Emit(hdr, mir.OpStringLen, 1, 0, "", 0, 3, seqLd)
+			cmp := fn.Emit(hdr, mir.OpCmpLt, 2, 0, "", 0, 3, riCond, seqLen)
+			fn.SetBranch(hdr, cmp, body, exit)
+
+			riBody := fn.Emit(body, mir.OpLoad, 1, 0, "", 0, 4, rISlot, mPhi)
+			stUI := fn.Emit(body, mir.OpStore, 0, 0, "", 0, 4, uISlot, riBody, mPhi)
+			curMem := stUI
+			if mutateEnvField {
+				envLdMut := fn.Emit(body, mir.OpLoad, 8, 0, "", 0, 4, envSlot, curMem)
+				faMut := fn.Emit(body, mir.OpFieldAddr, 7, 1, "", 0, 4, envLdMut)
+				nilSl := fn.Emit(body, mir.OpConstNil, 4, 0, "", 0, 4)
+				curMem = fn.Emit(body, mir.OpStore, 0, 0, "", 0, 4, faMut, nilSl, curMem)
+			}
+			envLd1 := fn.Emit(body, mir.OpLoad, 8, 0, "", 0, 5, envSlot, curMem)
+			_ = fn.Emit(body, mir.OpNilCheck, 0, 0, "", 0, 5, envLd1)
+			fa1 := fn.Emit(body, mir.OpFieldAddr, 7, 1, "", 0, 5, envLd1)
+			cVal1 := fn.Emit(body, mir.OpLoad, 4, 0, "", 0, 5, fa1, curMem)
+			uiLd := fn.Emit(body, mir.OpLoad, 1, 0, "", 0, 5, uISlot, curMem)
+			ea := fn.Emit(body, mir.OpSliceElemAddr, 5, 8, "", 0, 5, cVal1, uiLd)
+			stEl := fn.Emit(body, mir.OpStore, 0, 0, "", mir.FlagNoScan, 5, ea, f0, curMem)
+			riNext := fn.Emit(body, mir.OpAdd, 1, 0, "", 0, 6, riBody, c1)
+			stRINext := fn.Emit(body, mir.OpStore, 0, 0, "", 0, 6, rISlot, riNext, stEl)
+			fn.SetJump(body, hdr)
+			fn.Args[fn.Values[mPhi].ArgOff+1] = stRINext
+
+			fn.SetReturn(exit, mir.NoValue, mPhi)
+			return fn, ea
+		}
+
+		fnRO, eaRO := buildEnvRange(false)
+		var st1 Stats
+		if err := RunFunc(fnRO, types, DefaultOptions(2), &st1); err != nil {
+			t.Fatalf("RunFunc(env read-only) failed: %v", err)
+		}
+		if (fnRO.Values[eaRO].Flags & mir.FlagInBounds) == 0 {
+			t.Fatalf("expected closure `for i := range c { c[i] = 0 }` to tag OpSliceElemAddr FlagInBounds")
+		}
+
+		fnMut, eaMut := buildEnvRange(true)
+		var st2 Stats
+		if err := RunFunc(fnMut, types, DefaultOptions(2), &st2); err != nil {
+			t.Fatalf("RunFunc(env mutated) failed: %v", err)
+		}
+		if (fnMut.Values[eaMut].Flags & mir.FlagInBounds) != 0 {
+			t.Fatalf("SOUNDNESS: mutated .env slice field MUST NOT tag OpSliceElemAddr FlagInBounds")
+		}
+	})
+}
+
+func TestMatchHardwareBitIntrinsics(t *testing.T) {
+	spec, _ := target.Resolve("darwin", "arm64", "")
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeVoid},
+		{Kind: hir.TypeUint64, Size: 8, Align: 8},
+		{Kind: hir.TypeUint32, Size: 4, Align: 4},
+		{Kind: hir.TypeUint16, Size: 2, Align: 2},
+		{Kind: hir.TypeUint8, Size: 1, Align: 1},
+		{Kind: hir.TypeInt, Size: 8, Align: 8},
+		{Kind: hir.TypeUint, Size: 8, Align: 8},
+	}
+	cases := []struct {
+		sym  string
+		want string
+		argT hir.TypeID
+		retT hir.TypeID
+	}{
+		{"internal/runtime/sys.TrailingZeros64", "llvm.cttz", 1, 5},
+		{"internal/runtime/sys.TrailingZeros32", "llvm.cttz", 2, 5},
+		{"internal/runtime/sys.TrailingZeros8", "llvm.cttz", 4, 5},
+		{"internal/runtime/sys.LeadingZeros64", "llvm.ctlz", 1, 5},
+		{"internal/runtime/sys.LeadingZeros8", "llvm.ctlz", 4, 5},
+		{"internal/runtime/sys.OnesCount64", "llvm.ctpop", 1, 5},
+		{"internal/runtime/sys.Bswap64", "llvm.bswap", 1, 1},
+		{"internal/runtime/sys.Bswap32", "llvm.bswap", 2, 2},
+		{"math/bits.TrailingZeros", "llvm.cttz", 6, 5},
+		{"math/bits.TrailingZeros64", "llvm.cttz", 1, 5},
+		{"math/bits.TrailingZeros32", "llvm.cttz", 2, 5},
+		{"math/bits.TrailingZeros16", "llvm.cttz", 3, 5},
+		{"math/bits.TrailingZeros8", "llvm.cttz", 4, 5},
+		{"math/bits.LeadingZeros", "llvm.ctlz", 6, 5},
+		{"math/bits.LeadingZeros64", "llvm.ctlz", 1, 5},
+		{"math/bits.LeadingZeros32", "llvm.ctlz", 2, 5},
+		{"math/bits.LeadingZeros16", "llvm.ctlz", 3, 5},
+		{"math/bits.LeadingZeros8", "llvm.ctlz", 4, 5},
+		{"math/bits.OnesCount", "llvm.ctpop", 6, 5},
+		{"math/bits.Reverse", "llvm.bitreverse", 6, 6},
+		{"math/bits.ReverseBytes", "llvm.bswap", 6, 6},
+	}
+	for _, tc := range cases {
+		fn := mir.NewFunc("test."+tc.sym, spec)
+		p0 := fn.Emit(0, mir.OpParam, tc.argT, 0, "x", 0, 1)
+		c := fn.Emit(0, mir.OpCall, tc.retT, 0, tc.sym, 0, 2, p0, 0)
+		fn.SetReturn(0, c, c)
+		var st Stats
+		if err := RunFunc(fn, types, DefaultOptions(2), &st); err != nil {
+			t.Fatalf("%s: RunFunc failed: %v", tc.sym, err)
+		}
+		v := fn.Values[c]
+		if v.Op != mir.OpIntrinsic || v.AuxSym != tc.want || v.AuxInt != -1 {
+			t.Fatalf("%s: got op=%v sym=%q aux=%d, want OpIntrinsic %q -1", tc.sym, v.Op, v.AuxSym, v.AuxInt, tc.want)
+		}
+	}
+}

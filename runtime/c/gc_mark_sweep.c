@@ -153,6 +153,11 @@ static _Atomic uint32_t g_gc_full_wbuf_count = 0;
 static _Atomic int32_t  g_gc_mark_active = 0;
 static _Atomic uint32_t g_gc_mark_done = 0;
 static _Alignas(128) _Atomic uint32_t g_gc_mark_waiting = 0;
+#if LLGO2_HAS_OS
+static llgo2_os_mutex_t g_gc_mark_wait_mu = LLGO2_OS_MUTEX_INIT;
+static llgo2_os_cond_t  g_gc_mark_wait_cv = LLGO2_OS_COND_INIT;
+static _Atomic uint32_t g_gc_mark_sleeping = 0;
+#endif
 static _Alignas(128) llgo2_fast_mutex g_gc_empty_mu = { 0 };
 static gc_wbuf*         g_gc_empty_wbufs = NULL;
 #if LLGO2_HAS_OS
@@ -213,8 +218,15 @@ static void gc_wbuf_push_full(gc_wbuf* b) {
     llgo2_fast_lock(&g_gc_work_mu);
     b->next = g_gc_full_wbufs;
     g_gc_full_wbufs = b;
-    atomic_fetch_add_explicit(&g_gc_full_wbuf_count, 1u, memory_order_release);
+    atomic_fetch_add_explicit(&g_gc_full_wbuf_count, 1u, memory_order_seq_cst);
     llgo2_fast_unlock(&g_gc_work_mu);
+#if LLGO2_HAS_OS
+    if (__builtin_expect(atomic_load_explicit(&g_gc_mark_sleeping, memory_order_seq_cst) != 0u, 0)) {
+        llgo2_os_mutex_lock(&g_gc_mark_wait_mu);
+        llgo2_os_cond_signal(&g_gc_mark_wait_cv);
+        llgo2_os_mutex_unlock(&g_gc_mark_wait_mu);
+    }
+#endif
 }
 
 static gc_wbuf* gc_wbuf_pop_full(void) {
@@ -304,7 +316,7 @@ static void gc_mctx_flush(gc_mark_ctx* mc) {
 static inline bool gc_mctx_maybe_share(gc_mark_ctx* mc) {
     if (!mc->allow_share) return false;
     if (__builtin_expect(atomic_load_explicit(&g_gc_mark_waiting, memory_order_relaxed) == 0u, 1)) return false;
-    if (atomic_load_explicit(&g_gc_full_wbuf_count, memory_order_relaxed) >= 6u) return false;
+    if (atomic_load_explicit(&g_gc_full_wbuf_count, memory_order_relaxed) >= 16u) return false;
     if (mc->prev && mc->prev->len > 0) {
         gc_wbuf_push_full(mc->prev);
         mc->prev = NULL;
@@ -622,9 +634,16 @@ static void gc_worker_drain_loop(uintptr_t min_a, uintptr_t max_a, bool parallel
                         }
                         if (atomic_load_explicit(&g_gc_mark_active, memory_order_relaxed) == 0 &&
                             g_gc_full_wbufs == NULL) {
-                            atomic_store_explicit(&g_gc_mark_done, 1u, memory_order_release);
+                            atomic_store_explicit(&g_gc_mark_done, 1u, memory_order_seq_cst);
                             atomic_fetch_sub_explicit(&g_gc_mark_waiting, 1u, memory_order_relaxed);
                             llgo2_fast_unlock(&g_gc_work_mu);
+#if LLGO2_HAS_OS
+                            if (atomic_load_explicit(&g_gc_mark_sleeping, memory_order_seq_cst) != 0u) {
+                                llgo2_os_mutex_lock(&g_gc_mark_wait_mu);
+                                llgo2_os_cond_broadcast(&g_gc_mark_wait_cv);
+                                llgo2_os_mutex_unlock(&g_gc_mark_wait_mu);
+                            }
+#endif
                             break;
                         }
                         if (atomic_load_explicit(&g_gc_mark_done, memory_order_acquire) != 0u) {
@@ -633,25 +652,28 @@ static void gc_worker_drain_loop(uintptr_t min_a, uintptr_t max_a, bool parallel
                             break;
                         }
                         llgo2_fast_unlock(&g_gc_work_mu);
-                        // Wait briefly without holding g_gc_work_mu until new work or termination.
+                        // Brief spin, then park cleanly on g_gc_mark_wait_cv (zero nanosleep tail!).
                         while (atomic_load_explicit(&g_gc_full_wbuf_count, memory_order_acquire) == 0u &&
                                atomic_load_explicit(&g_gc_mark_done, memory_order_acquire) == 0u &&
                                atomic_load_explicit(&g_gc_mark_active, memory_order_acquire) > 0) {
-                            if (++spins < 512u) {
+                            if (++spins < 1024u) {
 #if LLGO2_HAS_OS
                                 llgo2_cpu_pause();
 #endif
-                            } else if (spins < 520u) {
-#if LLGO2_HAS_OS
-                                llgo2_os_yield();
-#endif
                             } else {
-#if LLGO2_HAS_WINDOWS
-                                SwitchToThread();
-#elif LLGO2_HAS_PTHREAD
-                                struct timespec ts = { 0, 10000L };
-                                nanosleep(&ts, NULL);
+#if LLGO2_HAS_OS
+                                llgo2_os_mutex_lock(&g_gc_mark_wait_mu);
+                                atomic_fetch_add_explicit(&g_gc_mark_sleeping, 1u, memory_order_seq_cst);
+                                if (atomic_load_explicit(&g_gc_full_wbuf_count, memory_order_seq_cst) == 0u &&
+                                    atomic_load_explicit(&g_gc_mark_done, memory_order_seq_cst) == 0u &&
+                                    atomic_load_explicit(&g_gc_mark_active, memory_order_seq_cst) > 0) {
+                                    llgo2_os_cond_wait(&g_gc_mark_wait_cv, &g_gc_mark_wait_mu);
+                                }
+                                atomic_fetch_sub_explicit(&g_gc_mark_sleeping, 1u, memory_order_release);
+                                llgo2_os_mutex_unlock(&g_gc_mark_wait_mu);
+                                spins = 0;
 #endif
+                                break;
                             }
                         }
                     }
@@ -673,7 +695,7 @@ static void gc_worker_drain_loop(uintptr_t min_a, uintptr_t max_a, bool parallel
             gc_scan_span_obj_inline(&mc, it.span, it.slot);
             cur = mc.cur;
             scanned++;
-            if (scanned <= 16u) {
+            if (scanned <= 64u) {
                 if (parallel && __builtin_expect(atomic_load_explicit(&g_gc_mark_waiting, memory_order_relaxed) != 0u, 0)) {
                     if (cur && cur->len >= 2u) {
                         gc_mctx_maybe_share(&mc);
@@ -683,9 +705,9 @@ static void gc_worker_drain_loop(uintptr_t min_a, uintptr_t max_a, bool parallel
             } else if (share_cooldown > 0u) {
                 share_cooldown--;
             } else if (parallel && __builtin_expect(atomic_load_explicit(&g_gc_mark_waiting, memory_order_relaxed) != 0u, 0)) {
-                if ((mc.prev && mc.prev->len > 0) || (cur && cur->len >= 6u)) {
+                if ((mc.prev && mc.prev->len > 0) || (cur && cur->len >= 4u)) {
                     if (gc_mctx_maybe_share(&mc)) {
-                        share_cooldown = 128u;
+                        share_cooldown = 16u;
                         cur = mc.cur;
                     }
                 }
@@ -1007,18 +1029,129 @@ static void gc_pool_wait_helpers(void) {
     llgo2_os_mutex_unlock(&g_gc_pool_mu);
 }
 
-static void gc_run_parallel_mark(uintptr_t min_a, uintptr_t max_a, int max_helpers, bool concurrent) {
+// Pre-expand shallow roots in BFS order before waking helper threads:
+//   - Dead/small live graphs (e.g. short-lived alloc bursts with only <= 1024 live
+//     runtime objects) drain completely in ~5 us with 0 helper wakeups.
+//   - Large live graphs (e.g. 500k live tree) expand to a wide BFS frontier and
+//     publish ~4*workers fine-grained work buffers so fast P-cores dynamically
+//     load-balance around OS preemption or P/E-core speed differences.
+static uint32_t gc_preexpand_bfs_for_parallel(uintptr_t min_a, uintptr_t max_a, int target_bufs, bool concurrent) {
+    gc_mark_ctx mc = { NULL, NULL, min_a, max_a, false, concurrent, concurrent, NULL };
+    const uint32_t max_expand = 1024u;
+    const uint32_t qcap = 512u;
+
+    // Drain initial root work buffers into a compact FIFO seed queue (<= 512 items).
+    gc_wl_item q[512];
+    uint32_t qhead = 0, qtail = 0;
+    while (qtail < qcap) {
+        gc_wbuf* b = gc_wbuf_pop_full();
+        if (!b) break;
+        uint32_t take = b->len;
+        if (qtail + take > qcap) {
+            gc_wbuf_push_full(b);
+            break;
+        }
+        memcpy(&q[qtail], b->items, take * sizeof(gc_wl_item));
+        qtail += take;
+        gc_mctx_put_empty(&mc, b);
+    }
+
+    // BFS expand up to max_expand objects so small live graphs (<= 1024 live objects)
+    // complete completely single-threaded, while large graphs saturate the frontier.
+    uint32_t expanded = 0;
+    while (qhead < qtail && expanded < max_expand &&
+           atomic_load_explicit(&g_gc_full_wbuf_count, memory_order_relaxed) == 0u &&
+           mc.prev == NULL) {
+        gc_wl_item it = q[qhead++];
+        gc_scan_span_obj_inline(&mc, it.span, it.slot);
+        expanded++;
+        if (mc.cur && mc.cur->len > 0) {
+            if (qtail + mc.cur->len > qcap && qhead > 0) {
+                uint32_t live = qtail - qhead;
+                memmove(&q[0], &q[qhead], live * sizeof(gc_wl_item));
+                qhead = 0;
+                qtail = live;
+            }
+            if (qtail + mc.cur->len <= qcap) {
+                memcpy(&q[qtail], mc.cur->items, mc.cur->len * sizeof(gc_wl_item));
+                qtail += mc.cur->len;
+                mc.cur->len = 0;
+            } else {
+                // Frontier exceeded 512 live items: confirmed large live graph!
+                break;
+            }
+        }
+    }
+    gc_mctx_flush(&mc);
+
+    uint32_t rem = qtail - qhead;
+    uint32_t existing = atomic_load_explicit(&g_gc_full_wbuf_count, memory_order_acquire);
+    if (rem > 0) {
+        // Only shard across parallel buffers if the graph survived the 1024-object
+        // probe (or already overflowed into full work buffers). Publish ~4x workers
+        // fine-grained buffers for dynamic P/E-core load balancing.
+        uint32_t nbufs = 1u;
+        if (existing > 0u || expanded >= max_expand || rem >= 256u) {
+            nbufs = (uint32_t)target_bufs * 4u;
+            if (nbufs > 32u) nbufs = 32u;
+            if (nbufs > rem) nbufs = rem;
+            if (nbufs < 1u) nbufs = 1u;
+        }
+        gc_wbuf* shards[32];
+        for (uint32_t s = 0; s < nbufs; s++) {
+            shards[s] = gc_wbuf_get_empty();
+        }
+        for (uint32_t idx = 0; idx < rem; idx++) {
+            uint32_t s = idx % nbufs;
+            gc_wbuf* sb = shards[s];
+            if (!sb) {
+                sb = gc_wbuf_get_empty();
+                shards[s] = sb;
+            }
+            if (sb && sb->len >= LLGO2_WBUF_ITEMS) {
+                gc_wbuf_push_full(sb);
+                sb = gc_wbuf_get_empty();
+                shards[s] = sb;
+            }
+            if (sb) {
+                sb->items[sb->len++] = q[qhead + idx];
+            }
+        }
+        for (uint32_t s = 0; s < nbufs; s++) {
+            if (shards[s]) gc_wbuf_push_full(shards[s]);
+        }
+    }
+    return atomic_load_explicit(&g_gc_full_wbuf_count, memory_order_acquire);
+}
+
+static void gc_run_parallel_mark(uintptr_t min_a, uintptr_t max_a, int max_helpers, size_t span_hint, bool concurrent) {
     uint32_t nw = atomic_load_explicit(&g_gc_full_wbuf_count, memory_order_acquire);
     if (nw == 0u) return;
     int helpers = gc_max_helpers_for_gomaxprocs();
     if (max_helpers < helpers) helpers = max_helpers;
-    if (nw < 8u) helpers = 0;
+    if (nw < 8u) {
+        size_t min_spans = concurrent ? 512u : 256u;
+        if (span_hint < min_spans) {
+            helpers = 0;
+        } else {
+            int span_cap = (int)(span_hint / 384u);
+            if (span_cap < 1) span_cap = 1;
+            if (span_cap < helpers) helpers = span_cap;
+        }
+    }
+    if (helpers > 0 && nw < (uint32_t)(helpers + 1)) {
+        nw = gc_preexpand_bfs_for_parallel(min_a, max_a, helpers + 1, concurrent);
+        if (nw == 0u) return;
+        if (nw < 2u) helpers = 0;
+        else if ((int)(nw - 1u) < helpers) helpers = (int)(nw - 1u);
+    }
     if (helpers <= 0) {
         gc_worker_drain_loop(min_a, max_a, false, concurrent);
         return;
     }
     atomic_store_explicit(&g_gc_mark_done, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_gc_mark_waiting, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_gc_mark_sleeping, 0u, memory_order_relaxed);
     // Only count the coordinator as active initially; each helper increments
     // g_gc_mark_active atomically when it wakes up and claims the job.
     atomic_store_explicit(&g_gc_mark_active, 1, memory_order_release);
@@ -1032,8 +1165,12 @@ static void gc_run_parallel_mark(uintptr_t min_a, uintptr_t max_a, int max_helpe
     g_gc_job_max_addr = max_a;
     g_gc_job_concurrent = concurrent;
     g_gc_job_gen++;
-    for (int i = 0; i < helpers; i++) {
-        llgo2_os_cond_signal(&g_gc_pool_cv);
+    if (helpers >= g_gc_num_workers) {
+        llgo2_os_cond_broadcast(&g_gc_pool_cv);
+    } else {
+        for (int i = 0; i < helpers; i++) {
+            llgo2_os_cond_signal(&g_gc_pool_cv);
+        }
     }
     llgo2_os_mutex_unlock(&g_gc_pool_mu);
 
@@ -1044,8 +1181,8 @@ static void gc_run_parallel_mark(uintptr_t min_a, uintptr_t max_a, int max_helpe
 
 static void gc_run_parallel_sweep(size_t total_spans) {
     if (total_spans == 0) return;
-    int helpers = (total_spans >= 4096u) ? gc_max_helpers_for_gomaxprocs() : 0;
-    if (helpers > (int)(total_spans / 2048u)) helpers = (int)(total_spans / 2048u);
+    int helpers = (total_spans >= 8192u) ? gc_max_helpers_for_gomaxprocs() : 0;
+    if (helpers > (int)(total_spans / 4096u)) helpers = (int)(total_spans / 4096u);
     atomic_store_explicit(&g_gc_sweep_cursor, 0u, memory_order_release);
     if (helpers <= 0) {
         gc_worker_sweep_loop(total_spans);
@@ -1058,8 +1195,12 @@ static void gc_run_parallel_sweep(size_t total_spans) {
     g_gc_job_done_workers = 0;
     g_gc_job_span_count = total_spans;
     g_gc_job_gen++;
-    for (int i = 0; i < helpers; i++) {
-        llgo2_os_cond_signal(&g_gc_pool_cv);
+    if (helpers >= g_gc_num_workers) {
+        llgo2_os_cond_broadcast(&g_gc_pool_cv);
+    } else {
+        for (int i = 0; i < helpers; i++) {
+            llgo2_os_cond_signal(&g_gc_pool_cv);
+        }
     }
     llgo2_os_mutex_unlock(&g_gc_pool_mu);
 

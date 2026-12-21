@@ -1,0 +1,964 @@
+package kova
+
+import (
+	"encoding/binary"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/xgo-dev/llgo2/backend"
+	"github.com/xgo-dev/llgo2/cabi"
+	"github.com/xgo-dev/llgo2/mir"
+)
+
+// AArch64 machine word for `br x21` (unconditional indirect branch to ctx(1)=x21).
+const aarch64BrX21 uint64 = 0xD61F02A0
+
+type moduleEmitter struct {
+	unit     *backend.Unit
+	optLevel backend.OptLevel
+	tp       targetProps
+	flat     []typeFlatInfo
+	mod      *KirModule
+
+	declBySym    map[string]*backend.FuncDecl
+	declByGoName map[string]*backend.FuncDecl
+	availExtSyms map[string]bool
+	definedSyms  map[string]bool
+	funcIdxBySym map[string]int
+	protos       map[string]*funcProto
+
+	dataIdxBySym map[string]int
+	strBlobIdx   map[string]int
+	gotBlobIdx   map[string]int
+
+	indTrampByKey map[string]*funcProto
+	strSeq        int
+	gotSeq        int
+
+	fnDebug map[string]*kovaFnDebug
+}
+
+// EmitKBC translates a lowered Core-IR backend.Unit into a KIR module and
+// encodes it to Kova's .kbc v1 binary format.
+func EmitKBC(unit *backend.Unit) (*KirModule, []byte, error) {
+	return EmitKBCWithOpts(unit, backend.OptO2)
+}
+
+// EmitKBCWithOpts translates a lowered Core-IR backend.Unit into a KIR module
+// tuned for optLevel and encodes it to Kova's .kbc v1 binary format.
+func EmitKBCWithOpts(unit *backend.Unit, optLevel backend.OptLevel) (*KirModule, []byte, error) {
+	mod, kbc, _, err := emitKBCWithDebug(unit, optLevel)
+	return mod, kbc, err
+}
+
+func emitKBCWithDebug(unit *backend.Unit, optLevel backend.OptLevel) (*KirModule, []byte, map[string]*kovaFnDebug, error) {
+	tp, err := computeTargetProps(unit.Target)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	e := newModuleEmitter(unit, tp, optLevel)
+	if err := e.emitAll(); err != nil {
+		return nil, nil, nil, err
+	}
+	return e.mod, EncodeKBC(e.mod), e.fnDebug, nil
+}
+
+func newModuleEmitter(unit *backend.Unit, tp targetProps, optLevel backend.OptLevel) *moduleEmitter {
+	modName := unit.PkgPath
+	if modName == "" {
+		modName = "llgo2_unit"
+	}
+	e := &moduleEmitter{
+		unit:           unit,
+		optLevel:       optLevel,
+		tp:             tp,
+		flat:           computeTypeFlatTable(unit.Types, unit.TypeGC, tp),
+		mod:            &KirModule{Name: modName},
+		declBySym:      make(map[string]*backend.FuncDecl, len(unit.Decls)),
+		declByGoName:   make(map[string]*backend.FuncDecl, len(unit.Decls)),
+		availExtSyms:   make(map[string]bool),
+		definedSyms:    make(map[string]bool, len(unit.Funcs)),
+		funcIdxBySym:   make(map[string]int, len(unit.Decls)+len(unit.Funcs)+32),
+		protos:         make(map[string]*funcProto, len(unit.Decls)+len(unit.Funcs)+32),
+		dataIdxBySym:   make(map[string]int, len(unit.Globals)+32),
+		strBlobIdx:     make(map[string]int),
+		gotBlobIdx:    make(map[string]int),
+		indTrampByKey: make(map[string]*funcProto),
+		fnDebug:       make(map[string]*kovaFnDebug, len(unit.Funcs)),
+	}
+	for _, fn := range unit.Funcs {
+		if fn != nil {
+			e.definedSyms[fn.Name] = true
+		}
+	}
+	for i := range unit.Decls {
+		d := &unit.Decls[i]
+		if d.AvailableExternally {
+			e.availExtSyms[d.Sym] = true
+		}
+		if prev, ok := e.declBySym[d.Sym]; !ok || (prev.IsExternal && !d.IsExternal) {
+			e.declBySym[d.Sym] = d
+		}
+		if d.GoName != "" {
+			if _, ok := e.declByGoName[d.GoName]; !ok {
+				e.declByGoName[d.GoName] = d
+			}
+		}
+	}
+	return e
+}
+
+func (e *moduleEmitter) emitAll() error {
+	// 1. Pre-register all defined globals (DataBlobs). External globals are
+	//    resolved through synthetic local GOT rodata slots on demand.
+	for i := range e.unit.Globals {
+		g := &e.unit.Globals[i]
+		if g.IsExternal {
+			continue
+		}
+		if _, dup := e.dataIdxBySym[g.Sym]; dup {
+			continue
+		}
+		if _, err := e.emitDefinedGlobal(g); err != nil {
+			return err
+		}
+	}
+
+	// 2. Pre-create KirFunc slots for every defined function so forward
+	//    calls and OP_SYM_ADDR references resolve to stable indices.
+	//    Skip AvailableExternally inline-only bodies so they are declared as
+	//    extern and never collide with the canonical strong definition on Mach-O.
+	for _, fn := range e.unit.Funcs {
+		if fn == nil {
+			continue
+		}
+		if _, dup := e.funcIdxBySym[fn.Name]; dup {
+			continue
+		}
+		decl := e.declBySym[fn.Name]
+		if e.availExtSyms[fn.Name] || (decl != nil && decl.AvailableExternally) {
+			delete(e.definedSyms, fn.Name)
+			continue
+		}
+		fp := e.buildFuncProtoForDef(fn, decl)
+		e.protos[fn.Name] = fp
+		kf := &KirFunc{
+			Name:            fp.Sym,
+			CC:              fp.CC,
+			IsExtern:        false,
+			ParamTys:        fp.KirParamTys,
+			RetTys:          fp.KirRetTys,
+			SymFlags:        fp.SymFlags,
+			ParamAttrs:      fp.KirParamAttrs,
+			RetAttrs:        fp.KirRetAttrs,
+			FixedParamCount: fp.FixedParamCount,
+		}
+		idx := len(e.mod.Funcs)
+		e.mod.Funcs = append(e.mod.Funcs, kf)
+		e.funcIdxBySym[fn.Name] = idx
+		fp.KirFuncIdx = idx
+	}
+
+	// 2.5. Infer sound module-level NoUnwind for same-unit functions so
+	//      defer-bearing callers avoid unnecessary DWARF OP_INVOKE / landingpads.
+	e.inferModuleNoUnwind()
+
+	// 3. Emit bodies for all defined functions.
+	emitted := make(map[string]bool, len(e.unit.Funcs))
+	for _, fn := range e.unit.Funcs {
+		if fn == nil || emitted[fn.Name] {
+			continue
+		}
+		decl := e.declBySym[fn.Name]
+		if e.availExtSyms[fn.Name] || (decl != nil && decl.AvailableExternally) {
+			continue
+		}
+		emitted[fn.Name] = true
+		if err := e.emitFunctionBody(fn, decl); err != nil {
+			return err
+		}
+	}
+
+	// 3.5. Emit DWARF-EH coroutine resume trampolines on the entry unit so
+	//      child goroutines calling runtime.Goexit() or panicking unwind
+	//      cleanly into __llgo2_eh_coro_handle_exit (overriding the weak C
+	//      fallback in rt_coro_sched.c, matching LLVM cshim_rtti.cpp).
+	if e.unit.EntryMain != "" && e.tp.useDwarfEH {
+		rtPruned := (e.unit.RuntimeInitFlags & backend.RuntimeInitPruned) != 0
+		usesConc := !rtPruned || (e.unit.RuntimeInitFlags&backend.RuntimeUsesConcurrency) != 0 || e.unit.EntryMainIsCoro
+		if usesConc {
+			e.emitCoroResumeTramp("__llgo2_coro_call_resume", 1)
+			e.emitCoroResumeTramp("__llgo2_coro_call_resume2", 2)
+		}
+	}
+
+	// 4. Ensure every DataBlob relocation target (both Abs64 and Rel32) exists
+	//    in KirModule so Kova places it into the object's symbol table.
+	for i := 0; i < len(e.mod.DataBlobs); i++ {
+		db := e.mod.DataBlobs[i]
+		for _, rel := range db.Relocs {
+			e.ensureRelocTargetSym(rel.TargetSym)
+		}
+	}
+
+	return nil
+}
+
+func (e *moduleEmitter) emitDefinedGlobal(g *backend.GlobalDecl) (int, error) {
+	var totalSize int64
+	if g.Type != 0 {
+		totalSize = e.flatOf(g.Type).Size
+	}
+	if int64(len(g.InitBytes)) > totalSize {
+		totalSize = int64(len(g.InitBytes))
+	}
+	if totalSize == 0 {
+		// Avoid zero-size symbol aliasing in Mach-O/ELF object writers.
+		totalSize = 1
+	}
+
+	align := uint16(g.Align)
+	if align == 0 && g.Type != 0 {
+		al := e.flatOf(g.Type).Align
+		if al > 0 && al <= 4096 {
+			align = uint16(al)
+		}
+	}
+	if align == 0 {
+		align = 1
+	}
+
+	// Determine whether initializer is all-zero.
+	allZero := len(g.InitRelocs) == 0
+	if allZero {
+		for _, b := range g.InitBytes {
+			if b != 0 {
+				allZero = false
+				break
+			}
+		}
+	}
+
+	var kind uint8
+	var dataBytes []byte
+	var bssSize uint32
+	var relocs []KirDataReloc
+
+	if allZero && !g.ReadOnly {
+		kind = DataBss
+		bssSize = uint32(totalSize)
+	} else {
+		hasAbsReloc := false
+		for _, rel := range g.InitRelocs {
+			if rel.Kind != backend.RelocRel32 {
+				hasAbsReloc = true
+				break
+			}
+		}
+		// Kova Wave 15A+ automatically splits relocation-bearing DataRodata blobs
+		// into Mach-O __DATA_CONST,__const. Blobs whose only relocations are
+		// link-time Mach-O RelocRel32 stay in __TEXT,__const (zero dyld fixups!).
+		// Keep GlobalExternal abs-reloc-bearing globals in DataRW on Mach-O so we
+		// don't set SymUsed (SECT_NO_DEAD_STRIP) on __DATA_CONST,__const.
+		if g.ReadOnly && (!e.tp.isMachO || !hasAbsReloc || g.Linkage != backend.GlobalExternal) {
+			kind = DataRodata
+		} else {
+			kind = DataRW
+		}
+		dataBytes = make([]byte, totalSize)
+		copy(dataBytes, g.InitBytes)
+
+		if len(g.InitRelocs) > 0 {
+			sorted := append([]backend.GlobalReloc(nil), g.InitRelocs...)
+			sort.Slice(sorted, func(i, j int) bool { return sorted[i].Offset < sorted[j].Offset })
+			for _, rel := range sorted {
+				targetSym := rel.TargetSym
+				addend := rel.Addend
+				if rel.TargetStr != "" {
+					strIdx := e.internStringBlob(rel.TargetStr)
+					targetSym = e.mod.DataBlobs[strIdx].Name
+					addend = 0
+				}
+				if targetSym == "" {
+					continue
+				}
+				if rel.Kind == backend.RelocRel32 {
+					if !e.tp.isMachO && !e.tp.isELF {
+						return -1, fmt.Errorf("kova: unsupported RelocRel32 on target %s in global %s at offset %d", e.tp.kovaTarget, g.Sym, rel.Offset)
+					}
+					if int(rel.Offset)+4 > len(dataBytes) {
+						return -1, fmt.Errorf("kova: RelocRel32 offset %d out of bounds for global %s (%d bytes)", rel.Offset, g.Sym, len(dataBytes))
+					}
+					baseSym := rel.RelBaseSym
+					if baseSym == "" {
+						baseSym = g.Sym
+					}
+					delta := addend - rel.RelBaseAddend
+					if delta < -2147483648 || delta > 2147483647 {
+						return -1, fmt.Errorf("kova: RelocRel32 addend %d overflows int32 for global %s at offset %d", delta, g.Sym, rel.Offset)
+					}
+					binary.LittleEndian.PutUint32(dataBytes[rel.Offset:rel.Offset+4], uint32(int32(delta)))
+					relocs = append(relocs, KirDataReloc{
+						Offset:    rel.Offset,
+						TargetSym: targetSym,
+						Addend:    delta,
+						Kind:      DataRelocRel32,
+						BaseSym:   baseSym,
+					})
+					continue
+				}
+				// On Mach-O, ARM64_RELOC_UNSIGNED / X86_64_RELOC_UNSIGNED reads the
+				// addend directly from the in-place 8-byte slot in section bytes.
+				// On ELF RELA, elf.taut uses dr.Addend. Writing the in-place addend
+				// on Mach-O (and keeping dr.Addend on KirDataReloc) satisfies both.
+				if e.tp.isMachO && addend != 0 && int(rel.Offset)+int(e.tp.ptrSize) <= len(dataBytes) {
+					if e.tp.ptrSize == 8 {
+						binary.LittleEndian.PutUint64(dataBytes[rel.Offset:rel.Offset+8], uint64(addend))
+					} else {
+						binary.LittleEndian.PutUint32(dataBytes[rel.Offset:rel.Offset+4], uint32(addend))
+					}
+				}
+				relocs = append(relocs, KirDataReloc{
+					Offset:    rel.Offset,
+					TargetSym: targetSym,
+					Addend:    addend,
+				})
+			}
+		}
+	}
+
+	var sflags uint32
+	if g.CoalesceLink && allZero {
+		sflags |= SymLinkWeak
+	} else {
+		switch g.Linkage {
+		case backend.GlobalInternal, backend.GlobalPrivate:
+			sflags |= SymLinkLocal
+		case backend.GlobalLinkOnceODR:
+			sflags |= SymLinkWeak
+		case backend.GlobalExternal:
+			// Mach-O emitter marks rodata blobs as local (`l_ro_<name>`) unless
+			// WEAK/COMMON/HIDDEN/USED is set (kova/backend/obj/macho.taut:598).
+			// Mark exported Rodata with SymUsed so it receives external `_<name>`.
+			if kind == DataRodata {
+				sflags |= SymUsed
+			}
+		}
+	}
+	if g.Hidden {
+		sflags |= SymVisHidden
+	}
+
+	idx := len(e.mod.DataBlobs)
+	e.mod.DataBlobs = append(e.mod.DataBlobs, &KirDataBlob{
+		Name:     g.Sym,
+		Kind:     kind,
+		Align:    align,
+		Bytes:    dataBytes,
+		BssSize:  bssSize,
+		Relocs:   relocs,
+		SymFlags: sflags,
+	})
+	e.dataIdxBySym[g.Sym] = idx
+	return idx, nil
+}
+
+func (e *moduleEmitter) internStringBlob(s string) int {
+	if idx, ok := e.strBlobIdx[s]; ok {
+		return idx
+	}
+	e.strSeq++
+	name := fmt.Sprintf("__kova_str_%d", e.strSeq)
+	b := make([]byte, len(s)+1)
+	copy(b, s)
+	idx := len(e.mod.DataBlobs)
+	e.mod.DataBlobs = append(e.mod.DataBlobs, &KirDataBlob{
+		Name:     name,
+		Kind:     DataRodata,
+		Align:    1,
+		Bytes:    b,
+		SymFlags: SymLinkLocal,
+	})
+	e.dataIdxBySym[name] = idx
+	e.strBlobIdx[s] = idx
+	return idx
+}
+
+// ensureRelocTargetSym guarantees sym is present in Kova's symbol table
+// (defined func, defined data blob, or extern KirFunc).
+func (e *moduleEmitter) ensureRelocTargetSym(sym string) {
+	if sym == "" {
+		return
+	}
+	if _, ok := e.funcIdxBySym[sym]; ok {
+		return
+	}
+	if _, ok := e.dataIdxBySym[sym]; ok {
+		return
+	}
+	// Declare an extern KirFunc stub so Kova emits sym into em.extern_syms.
+	if e.declBySym[sym] != nil {
+		e.getOrDeclareProto(sym)
+		return
+	}
+	if _, isRT := runtimeSigTable[sym]; isRT {
+		e.getOrDeclareProto(sym)
+		return
+	}
+	kf := &KirFunc{
+		Name:            sym,
+		CC:              CCC,
+		IsExtern:        true,
+		FixedParamCount: -1,
+	}
+	idx := len(e.mod.Funcs)
+	e.mod.Funcs = append(e.mod.Funcs, kf)
+	e.funcIdxBySym[sym] = idx
+}
+
+// internGOTSlot creates a local 8-byte rodata pointer cell relocated to targetSym,
+// allowing non-AArch64/Windows targets to load the address of any external symbol.
+// On AArch64 Mach-O/ELF64, emitSymAddr lowers external symbols directly via
+// native KIR OP_SYM_ADDR -> GOT_LOAD_PAGE21/GOT_LOAD_PAGEOFF12 (or ADR_GOT_PAGE).
+func (e *moduleEmitter) internGOTSlot(targetSym string) int {
+	if idx, ok := e.gotBlobIdx[targetSym]; ok {
+		return idx
+	}
+	e.ensureRelocTargetSym(targetSym)
+	e.gotSeq++
+	name := fmt.Sprintf("__kova_got_%d", e.gotSeq)
+	cell := make([]byte, e.tp.ptrSize)
+	idx := len(e.mod.DataBlobs)
+	e.mod.DataBlobs = append(e.mod.DataBlobs, &KirDataBlob{
+		Name:     name,
+		Kind:     DataRodata,
+		Align:    uint16(e.tp.ptrSize),
+		Bytes:    cell,
+		Relocs:   []KirDataReloc{{Offset: 0, TargetSym: targetSym, Addend: 0}},
+		SymFlags: SymLinkLocal,
+	})
+	e.dataIdxBySym[name] = idx
+	e.gotBlobIdx[targetSym] = idx
+	return idx
+}
+
+func (e *moduleEmitter) buildFuncProtoForDef(fn *mir.Func, d *backend.FuncDecl) *funcProto {
+	var fp *funcProto
+	if d != nil {
+		fp = e.buildProtoFromDecl(d, false)
+	} else {
+		// Standalone MIR test without FuncDecl.
+		fake := &backend.FuncDecl{
+			Sym:         fn.Name,
+			ParamTypes:  fn.ParamTypes,
+			ResultTypes: fn.ResultTypes,
+			CallConv:    cabi.CallConvGo,
+		}
+		fp = e.buildProtoFromDecl(fake, false)
+	}
+	if fn != nil && fn.NoInline {
+		fp.SymFlags |= SymNoInline
+	}
+	return fp
+}
+
+func (e *moduleEmitter) buildProtoFromDecl(d *backend.FuncDecl, isExtern bool) *funcProto {
+	fp := &funcProto{
+		Sym:             d.Sym,
+		CC:              e.kirCallConv(d.CallConv),
+		FixedParamCount: -1,
+		Variadic:        d.VariadicC,
+		NoUnwind:        d.NoUnwind,
+		HasClosureEnv:   d.HasClosureEnv,
+		OrigRetTids:     d.ResultTypes,
+	}
+
+	if d.CSRetType != 0 {
+		fp.CSRet = true
+	}
+
+	// Compute return layout.
+	if !fp.CSRet && len(d.ResultTypes) > 0 {
+		leaves, fOff, fRng, rSz, rAl, useSRet := e.flattenResults(d.ResultTypes)
+		fp.RetLeaves = leaves
+		fp.RetFieldOff = fOff
+		fp.RetFieldRng = fRng
+		fp.RetSize = rSz
+		fp.RetAlign = rAl
+		fp.GoSRet = useSRet
+		if !useSRet {
+			for _, lf := range leaves {
+				fp.KirRetTys = append(fp.KirRetTys, lf.Ty)
+			}
+		}
+	}
+
+	// Build KIR parameters & attributes.
+	hasAnyAttr := false
+	if fp.GoSRet {
+		fp.KirParamTys = append(fp.KirParamTys, TyPtrAs0)
+		fp.KirParamAttrs = append(fp.KirParamAttrs, PAttrNoAlias)
+		hasAnyAttr = true
+	}
+
+	fp.Params = make([]paramSlotDesc, len(d.ParamTypes))
+	for i, pt := range d.ParamTypes {
+		isCSRet := i == 0 && fp.CSRet
+		isEnv := i == 0 && d.HasClosureEnv && e.tp.useSwiftSelf && !isCSRet
+		isByVal := i < len(d.CByValTypes) && d.CByValTypes[i] != 0
+		isGoInd := !isCSRet && !isEnv && !isByVal && d.CallConv == cabi.CallConvGo && e.goTypeUsesIndirectParam(pt)
+
+		desc := paramSlotDesc{
+			KirStart: len(fp.KirParamTys),
+			Tid:      pt,
+		}
+		if isCSRet {
+			desc.KirCount = 1
+			desc.Leaves = []flatLeaf{{Offset: 0, Ty: TyPtrAs0}}
+			fp.KirParamTys = append(fp.KirParamTys, TyPtrAs0)
+			fp.KirParamAttrs = append(fp.KirParamAttrs, PAttrSRet)
+			hasAnyAttr = true
+		} else if isEnv {
+			desc.KirCount = 1
+			desc.Leaves = []flatLeaf{{Offset: 0, Ty: TyPtrAs0}}
+			fp.KirParamTys = append(fp.KirParamTys, TyPtrAs0)
+			fp.KirParamAttrs = append(fp.KirParamAttrs, makeCtxAttr(0))
+			hasAnyAttr = true
+		} else if isByVal {
+			desc.KirCount = 1
+			desc.Leaves = []flatLeaf{{Offset: 0, Ty: TyPtrAs0}}
+			bsz := uint32(e.flatOf(d.CByValTypes[i]).Size)
+			fp.KirParamTys = append(fp.KirParamTys, TyPtrAs0)
+			fp.KirParamAttrs = append(fp.KirParamAttrs, makeByValAttr(bsz))
+			hasAnyAttr = true
+		} else if isGoInd {
+			desc.Indirect = true
+			desc.KirCount = 1
+			desc.Leaves = e.flatOf(pt).Leaves
+			fp.KirParamTys = append(fp.KirParamTys, TyPtrAs0)
+			fp.KirParamAttrs = append(fp.KirParamAttrs, PAttrNone)
+		} else {
+			fi := e.flatOf(pt)
+			desc.Leaves = fi.Leaves
+			desc.KirCount = len(fi.Leaves)
+			for _, lf := range fi.Leaves {
+				fp.KirParamTys = append(fp.KirParamTys, lf.Ty)
+				fp.KirParamAttrs = append(fp.KirParamAttrs, PAttrNone)
+			}
+		}
+		fp.Params[i] = desc
+	}
+	if !hasAnyAttr {
+		fp.KirParamAttrs = nil
+	}
+	if d.VariadicC {
+		fp.FixedParamCount = int32(len(fp.KirParamTys))
+	}
+
+	// Symbol flags (linkage, visibility, ctors, inline hints).
+	if !isExtern {
+		switch {
+		case d.Internal:
+			fp.SymFlags |= SymLinkLocal
+		case d.AvailableExternally || d.Weak || d.LinkOnceODR || backend.IsLinkOnceSym(d.Sym):
+			fp.SymFlags |= SymLinkWeak
+		}
+		if d.Hidden {
+			fp.SymFlags |= SymVisHidden
+		}
+		if d.NoInline || d.HasCallerIntrospect {
+			fp.SymFlags |= SymNoInline
+		}
+		if d.CtorPriority != 0 {
+			fp.SymFlags |= SymInitCtor
+		}
+	}
+
+	// Overlay known runtime calling conventions (preserve_all / preserve_most /
+	// returns_twice / noUnwind). Kova Wave 15A+ aligns preserve_most/preserve_all
+	// clobber sets with Clang on AArch64 and x86_64.
+	if spec, ok := runtimeSigTable[d.Sym]; ok {
+		if e.tp.usePreserveMost {
+			if spec.preserveAll {
+				fp.SymFlags |= SymPreserveAll
+			} else if spec.preserveMost {
+				fp.SymFlags |= SymPreserveMost
+			}
+		}
+		if spec.returnsTwice {
+			fp.SymFlags |= SymReturnsTwice
+			fp.ReturnsTwice = true
+		}
+		if spec.noUnwind {
+			fp.NoUnwind = true
+		}
+	}
+	return fp
+}
+
+func (e *moduleEmitter) getOrDeclareProto(sym string) *funcProto {
+	if fp, ok := e.protos[sym]; ok {
+		return fp
+	}
+	if d, ok := e.declBySym[sym]; ok {
+		fp := e.buildProtoFromDecl(d, true)
+		e.registerExternProto(fp)
+		return fp
+	}
+	if d, ok := e.declByGoName[sym]; ok {
+		if fp, ok2 := e.protos[d.Sym]; ok2 {
+			e.protos[sym] = fp
+			return fp
+		}
+		fp := e.buildProtoFromDecl(d, true)
+		e.registerExternProto(fp)
+		e.protos[sym] = fp
+		return fp
+	}
+	if spec, ok := runtimeSigTable[sym]; ok {
+		fp := e.buildRuntimeProto(sym, spec)
+		e.registerExternProto(fp)
+		return fp
+	}
+	return nil
+}
+
+// getOrDeclareRuntimeProto resolves a C/runtime symbol directly by exact linker
+// symbol name, bypassing Go-name lookup so package-local Go functions like
+// `reflect.memmove` never shadow libc `memmove`.
+func (e *moduleEmitter) getOrDeclareRuntimeProto(sym string) *funcProto {
+	if fp, ok := e.protos[sym]; ok {
+		return fp
+	}
+	if spec, ok := runtimeSigTable[sym]; ok {
+		fp := e.buildRuntimeProto(sym, spec)
+		e.registerExternProto(fp)
+		return fp
+	}
+	return e.getOrDeclareProto(sym)
+}
+
+func (e *moduleEmitter) buildRuntimeProto(sym string, spec runtimeSigSpec) *funcProto {
+	decodeChar := func(ch byte) (uint16, bool) {
+		switch ch {
+		case 'v':
+			return TyVoid, false
+		case 'b':
+			return TyI1, true
+		case 'c':
+			return TyI8, true
+		case 'i':
+			return TyI32, true
+		case 'q':
+			return TyI64, true
+		case 'd':
+			return TyF64, true
+		case 'p':
+			return TyPtrAs0, true
+		default:
+			return TyI64, true
+		}
+	}
+	fp := &funcProto{
+		Sym:             sym,
+		CC:              e.kirCallConv(cabi.CallConvC),
+		FixedParamCount: -1,
+		NoUnwind:        spec.noUnwind,
+		ReturnsTwice:    spec.returnsTwice,
+	}
+	if e.tp.usePreserveMost {
+		if spec.preserveAll {
+			fp.SymFlags |= SymPreserveAll
+		} else if spec.preserveMost {
+			fp.SymFlags |= SymPreserveMost
+		}
+	}
+	if spec.returnsTwice {
+		fp.SymFlags |= SymReturnsTwice
+	}
+	if len(spec.sig) > 0 {
+		if rty, hasRet := decodeChar(spec.sig[0]); hasRet {
+			fp.KirRetTys = []uint16{rty}
+			fp.RetLeaves = []flatLeaf{{Offset: 0, Ty: rty}}
+			fp.RetSize = tyByteSize(rty, e.tp.ptrSize)
+			fp.RetAlign = fp.RetSize
+		}
+		for i := 1; i < len(spec.sig); i++ {
+			ch := spec.sig[i]
+			if ch == '*' {
+				fp.Variadic = true
+				fp.FixedParamCount = int32(len(fp.KirParamTys))
+				break
+			}
+			pty, ok := decodeChar(ch)
+			if !ok {
+				continue
+			}
+			desc := paramSlotDesc{
+				KirStart: len(fp.KirParamTys),
+				KirCount: 1,
+				Leaves:   []flatLeaf{{Offset: 0, Ty: pty}},
+			}
+			fp.Params = append(fp.Params, desc)
+			fp.KirParamTys = append(fp.KirParamTys, pty)
+		}
+	}
+	return fp
+}
+
+func (e *moduleEmitter) registerExternProto(fp *funcProto) {
+	if idx, exists := e.funcIdxBySym[fp.Sym]; exists {
+		// Upgrade stub extern func signature if it was previously created as a
+		// bare reloc target stub.
+		kf := e.mod.Funcs[idx]
+		if kf.IsExtern && len(kf.ParamTys) == 0 && len(kf.RetTys) == 0 {
+			kf.CC = fp.CC
+			kf.ParamTys = fp.KirParamTys
+			kf.RetTys = fp.KirRetTys
+			kf.SymFlags = fp.SymFlags
+			kf.ParamAttrs = fp.KirParamAttrs
+			kf.RetAttrs = fp.KirRetAttrs
+			kf.FixedParamCount = fp.FixedParamCount
+		}
+		fp.KirFuncIdx = idx
+		e.protos[fp.Sym] = fp
+		return
+	}
+	kf := &KirFunc{
+		Name:            fp.Sym,
+		CC:              fp.CC,
+		IsExtern:        true,
+		ParamTys:        fp.KirParamTys,
+		RetTys:          fp.KirRetTys,
+		SymFlags:        fp.SymFlags,
+		ParamAttrs:      fp.KirParamAttrs,
+		RetAttrs:        fp.KirRetAttrs,
+		FixedParamCount: fp.FixedParamCount,
+	}
+	idx := len(e.mod.Funcs)
+	e.mod.Funcs = append(e.mod.Funcs, kf)
+	e.funcIdxBySym[fp.Sym] = idx
+	fp.KirFuncIdx = idx
+	e.protos[fp.Sym] = fp
+}
+
+// getOrCreateIndirectTrampoline creates a 1-instruction local naked AArch64
+// trampoline (`br x21`) for an indirect / closure call signature.
+//
+// Because callers invoke this trampoline via direct OP_CALL or OP_INVOKE:
+//   - closure .env rides in ctx(0) (x20 = swiftself) with zero shifts
+//   - target fnPtr rides in ctx(1) (x21) with zero shifts
+//   - all user GPR/FPR/stack arguments remain in exact AAPCS64 slots
+//   - multi-value returns work natively via OP_RET_VAL (x0..x7 / d0..d3)
+//   - DWARF EH OP_INVOKE unwinds straight through `br x21` to caller landingpad!
+func (e *moduleEmitter) getOrCreateIndirectTrampoline(hasEnv bool, paramTys, retTys []uint16) *funcProto {
+	var kb strings.Builder
+	if hasEnv {
+		kb.WriteByte('C')
+	} else {
+		kb.WriteByte('I')
+	}
+	kb.WriteByte('(')
+	for i, pt := range paramTys {
+		if i > 0 {
+			kb.WriteByte(',')
+		}
+		fmt.Fprintf(&kb, "%d", pt)
+	}
+	kb.WriteString(")->(")
+	for i, rt := range retTys {
+		if i > 0 {
+			kb.WriteByte(',')
+		}
+		fmt.Fprintf(&kb, "%d", rt)
+	}
+	kb.WriteByte(')')
+	key := kb.String()
+	if fp, ok := e.indTrampByKey[key]; ok {
+		return fp
+	}
+
+	name := fmt.Sprintf("__kova_ind_%d", len(e.indTrampByKey))
+	var fullParams []uint16
+	var fullAttrs []uint32
+	if hasEnv {
+		fullParams = append(fullParams, TyPtrAs0)
+		fullAttrs = append(fullAttrs, makeCtxAttr(0))
+	}
+	fullParams = append(fullParams, TyPtrAs0)
+	fullAttrs = append(fullAttrs, makeCtxAttr(1))
+	for _, pt := range paramTys {
+		fullParams = append(fullParams, pt)
+		fullAttrs = append(fullAttrs, PAttrNone)
+	}
+
+	kf := &KirFunc{
+		Name:            name,
+		CC:              e.kirCallConv(cabi.CallConvGo),
+		IsExtern:        false,
+		ParamTys:        fullParams,
+		RetTys:          append([]uint16(nil), retTys...),
+		SymFlags:        SymLinkLocal | SymNaked | SymNoInline,
+		ParamAttrs:      fullAttrs,
+		FixedParamCount: -1,
+	}
+
+	// Single block bb0: OP_PARAMs + const(aarch64BrX21) + intrin.asm_word + unreachable.
+	// Work around Kova 1.3.4 Bug K6: when stack parameters (>8 GPRs or >8 FPRs)
+	// exist in a SYM_NAKED function, Kova's isel still emits `ldr` for every
+	// stack OP_PARAM; if register params (x0..x7 / d0..d7) have zero uses,
+	// regalloc treats them as dead and clobbers x0..x7 with stack-param loads
+	// before `br x21`! Pinning all register-passed params alive via unreachable
+	// volatile stores AFTER `br x21` prevents regalloc from clobbering x0..x7,
+	// d0..d7, x20, or x21 while adding zero executed instructions after `br x21`.
+	var regParamIdx []int32
+	gprUsed, fprUsed := 0, 0
+	for i, pt := range fullParams {
+		kf.Insts = append(kf.Insts, makeInst(OpParam, FlagNone, pt, uint16(i), 0, 0))
+		if i < len(fullAttrs) && (fullAttrs[i]&PAttrHasCtx) != 0 {
+			regParamIdx = append(regParamIdx, int32(i))
+		} else if isFloatTy(pt) {
+			if fprUsed < 8 {
+				regParamIdx = append(regParamIdx, int32(i))
+			}
+			fprUsed++
+		} else {
+			if gprUsed < 8 {
+				regParamIdx = append(regParamIdx, int32(i))
+			}
+			gprUsed++
+		}
+	}
+	cIdx := int32(len(kf.Consts))
+	kf.Consts = append(kf.Consts, aarch64BrX21)
+	vWord := int32(len(kf.Insts))
+	kf.Insts = append(kf.Insts, makeInst(OpConstInt, FlagNone, TyI64, 0, cIdx, 0))
+	poolStart := int32(len(kf.ArgPool))
+	kf.ArgPool = append(kf.ArgPool, vWord)
+	kf.Insts = append(kf.Insts, makeInst(OpIntrin, FlagNone, TyVoid, IntrinAsmWord, poolStart, 1))
+	// Work around Kova 1.3.4 Bug K7: opt/infer_attrs.taut does not treat
+	// SYM_NAKED or INTRIN_ASM_WORD as mutating memory, so without an explicit
+	// OP_BARRIER here Kova marks every @__kova_ind_* trampoline FLAG_READONLY
+	// and forwards caller stores across closure/interface calls!
+	kf.Insts = append(kf.Insts, makeInst(OpBarrier, FlagNone, TyVoid, ScopeSystem, 0, 0))
+	if gprUsed > 8 || fprUsed > 8 {
+		zIdx := int32(len(kf.Consts))
+		kf.Consts = append(kf.Consts, 0)
+		vZero := int32(len(kf.Insts))
+		kf.Insts = append(kf.Insts, makeInst(OpConstInt, FlagNone, TyI64, 0, zIdx, 0))
+		vNull := int32(len(kf.Insts))
+		kf.Insts = append(kf.Insts, makeInst(OpBitcast, FlagNone, TyPtrAs0, 0, vZero, 0))
+		for _, pid := range regParamIdx {
+			al := uint16(tyByteSize(fullParams[pid], e.tp.ptrSize))
+			if al == 0 {
+				al = 1
+			}
+			kf.Insts = append(kf.Insts, makeInst(OpStore, FlagVolatile, TyVoid, al, vNull, pid))
+		}
+	}
+	kf.Insts = append(kf.Insts, makeInst(OpUnreachable, FlagNone, TyVoid, 0, 0, 0))
+	kf.Blocks = []KirBlock{{
+		InstStart:  0,
+		InstCount:  uint32(len(kf.Insts)),
+		ParamCount: uint32(len(fullParams)),
+	}}
+
+	idx := len(e.mod.Funcs)
+	e.mod.Funcs = append(e.mod.Funcs, kf)
+	e.funcIdxBySym[name] = idx
+	fp := &funcProto{
+		Sym:             name,
+		CC:              kf.CC,
+		SymFlags:        kf.SymFlags,
+		KirFuncIdx:      idx,
+		KirParamTys:     fullParams,
+		KirParamAttrs:   fullAttrs,
+		KirRetTys:       kf.RetTys,
+		FixedParamCount: -1,
+	}
+	e.protos[name] = fp
+	e.indTrampByKey[key] = fp
+	return fp
+}
+
+// emitCoroResumeTramp emits a strong DWARF-EH wrapper for __llgo2_coro_call_resume
+// or __llgo2_coro_call_resume2 that invokes the coroutine resume function pointer
+// via OP_INVOKE_INDIRECT and catches unwinding runtime.Goexit() / panics in a
+// landingpad calling __llgo2_eh_coro_handle_exit(excPtr).
+func (e *moduleEmitter) emitCoroResumeTramp(sym string, nPayloadArgs int) {
+	if _, exists := e.funcIdxBySym[sym]; exists {
+		return
+	}
+	e.getOrDeclareProto("__llgo2_eh_personality")
+	handleExit := e.getOrDeclareProto("__llgo2_eh_coro_handle_exit")
+
+	paramTys := make([]uint16, 1+nPayloadArgs)
+	for i := range paramTys {
+		paramTys[i] = TyPtrAs0
+	}
+	kf := &KirFunc{
+		Name:            sym,
+		CC:              CCC,
+		IsExtern:        false,
+		ParamTys:        paramTys,
+		RetTys:          []uint16{TyI32},
+		SymFlags:        SymNoInline,
+		FixedParamCount: -1,
+		PersonalitySym:  "__llgo2_eh_personality",
+	}
+
+	// bb0: OP_PARAMs + OP_INVOKE_INDIRECT(fnPtr, payloadArgs...) -> norm=bb1, unwind=bb2
+	b0Start := uint32(len(kf.Insts))
+	for i := 0; i < 1+nPayloadArgs; i++ {
+		kf.Insts = append(kf.Insts, makeInst(OpParam, FlagNone, TyPtrAs0, uint16(i), 0, 0))
+	}
+	callSt := int32(len(kf.ArgPool))
+	for i := 0; i < nPayloadArgs; i++ {
+		kf.ArgPool = append(kf.ArgPool, int32(1+i))
+	}
+	// Invoke descriptor immediately after call args: [normBB, normArgsOff, normArgsLen, unwindBB, unwindArgsOff, unwindArgsLen]
+	kf.ArgPool = append(kf.ArgPool, 1, 0, 0, 2, 0, 0)
+	invokeVid := int32(len(kf.Insts))
+	kf.Insts = append(kf.Insts, makeInst(OpInvokeIndirect, FlagNone, TyI32, uint16(nPayloadArgs), 0, callSt))
+	kf.Blocks = append(kf.Blocks, KirBlock{
+		InstStart:  b0Start,
+		InstCount:  uint32(len(kf.Insts)) - b0Start,
+		ParamCount: uint32(1 + nPayloadArgs),
+	})
+
+	// bb1 (normal return): return invokeVid
+	b1Start := uint32(len(kf.Insts))
+	retOkSt := int32(len(kf.ArgPool))
+	kf.ArgPool = append(kf.ArgPool, invokeVid)
+	kf.Insts = append(kf.Insts, makeInst(OpRet, FlagNone, TyVoid, 0, retOkSt, 1))
+	kf.Blocks = append(kf.Blocks, KirBlock{
+		InstStart: b1Start,
+		InstCount: uint32(len(kf.Insts)) - b1Start,
+	})
+
+	// bb2 (landingpad): __llgo2_eh_coro_handle_exit(excPtr); return 0
+	b2Start := uint32(len(kf.Insts))
+	excVid := int32(len(kf.Insts))
+	kf.Insts = append(kf.Insts, makeInst(OpLandingPad, LPadCatchAll, TyPtrAs0, 0, 0, 0))
+	_ = int32(len(kf.Insts))
+	kf.Insts = append(kf.Insts, makeInst(OpLandingPad, 0, TyI32, 1, 0, 0))
+	callExitSt := int32(len(kf.ArgPool))
+	kf.ArgPool = append(kf.ArgPool, excVid)
+	kf.Insts = append(kf.Insts, makeInst(OpCall, FlagNone, TyVoid, uint16(handleExit.KirFuncIdx), callExitSt, 1))
+	zConstIdx := int32(len(kf.Consts))
+	kf.Consts = append(kf.Consts, 0)
+	zVid := int32(len(kf.Insts))
+	kf.Insts = append(kf.Insts, makeInst(OpConstInt, FlagNone, TyI32, 0, zConstIdx, 0))
+	retLpSt := int32(len(kf.ArgPool))
+	kf.ArgPool = append(kf.ArgPool, zVid)
+	kf.Insts = append(kf.Insts, makeInst(OpRet, FlagNone, TyVoid, 0, retLpSt, 1))
+	kf.Blocks = append(kf.Blocks, KirBlock{
+		InstStart: b2Start,
+		InstCount: uint32(len(kf.Insts)) - b2Start,
+	})
+
+	idx := len(e.mod.Funcs)
+	e.mod.Funcs = append(e.mod.Funcs, kf)
+	e.funcIdxBySym[sym] = idx
+}

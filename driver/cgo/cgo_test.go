@@ -326,3 +326,40 @@ func WithBase(h *Holder) int64 {
 		}
 	}
 }
+
+func TestHasImportCParenthesizedAndCgoUnsafePreserved(t *testing.T) {
+	srcs := []frontend.SourceFile{{
+		Name: "omit.go",
+		Src: `package sqlite3
+
+import (
+	"C"
+)
+`,
+	}}
+	if !HasImportC(srcs) {
+		t.Fatalf("HasImportC failed to detect parenthesized import (\"C\")")
+	}
+	// Ensure comments/strings mentioning "C" do not false-positive.
+	nonC := []frontend.SourceFile{{
+		Name: "plain.go",
+		Src: `package plain
+// import "C"
+const s = "C"
+`,
+	}}
+	if HasImportC(nonC) {
+		t.Fatalf("HasImportC false-positive on comment/string mentioning \"C\"")
+	}
+	// Ensure RewriteCgo1Go pins _cgo_unsafe when unwrapping removes its last use.
+	in := `package sqlite3
+import _cgo_unsafe "unsafe"
+func f(p *_Ctype_char) {
+	func() { _cgo0 := p; _cgoCheckPointer(_cgo0, nil); _Cfunc_foo(_cgo0) }()
+}
+`
+	got := RewriteCgo1Go(in)
+	if !containsStr(got, "var _ = _cgo_unsafe.Pointer(nil)") {
+		t.Fatalf("RewriteCgo1Go failed to pin unused _cgo_unsafe:\n%s", got)
+	}
+}

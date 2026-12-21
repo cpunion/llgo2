@@ -144,7 +144,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_stw_enter(gc_stw_state*
                 gc_hard_unlock();
             }
         }
-        if (attempt < 64 || (any_c_draining && attempt < 128)) {
+        if (attempt < 1024 || (any_c_draining && attempt < 2048)) {
             llgo2_cpu_pause();
         } else {
             llgo2_os_yield();
@@ -304,7 +304,15 @@ static __attribute__((noinline)) void gc_scan_all_roots_stw(gc_mark_ctx* mc, boo
     }
 #if LLGO2_HAS_OS
     for (int64_t i = g_cleanup_q_head; i < g_cleanup_q_tail; i++) {
-        if (g_cleanup_q[i % g_cleanup_q_cap]) gc_mark_ptr(mc, g_cleanup_q[i % g_cleanup_q_cap]);
+        const llgo2_finalizer* qf = &g_cleanup_q[i % g_cleanup_q_cap];
+        if (qf->fv) gc_mark_ptr(mc, qf->fv);
+        if (qf->iface_tab) gc_mark_ptr(mc, qf->iface_tab);
+        if (!qf->is_zero_arg && qf->obj) gc_mark_ptr(mc, qf->obj);
+    }
+    if (g_cleanup_in_flight > 0) {
+        if (g_cleanup_cur.fv) gc_mark_ptr(mc, g_cleanup_cur.fv);
+        if (g_cleanup_cur.iface_tab) gc_mark_ptr(mc, g_cleanup_cur.iface_tab);
+        if (!g_cleanup_cur.is_zero_arg && g_cleanup_cur.obj) gc_mark_ptr(mc, g_cleanup_cur.obj);
     }
 #endif
 }
@@ -462,7 +470,8 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
         }
         uintptr_t min_a = atomic_load_explicit(&g_gc_min_addr, memory_order_acquire);
         uintptr_t max_a = atomic_load_explicit(&g_gc_max_addr, memory_order_acquire);
-        bool has_heap = (g_gc_span_count > 0 && min_a < max_a);
+        size_t stw1_spans = g_gc_span_count;
+        bool has_heap = (stw1_spans > 0 && min_a < max_a);
         if (has_heap) {
             atomic_store_explicit(&__llgo2_wb_enabled, 1u, memory_order_release);
             atomic_store_explicit(&g_gc_alloc_black, 1u, memory_order_release);
@@ -477,7 +486,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
             // ================= Concurrent Parallel Mark (0 ms STW!) ==================
             int max_h = gc_max_helpers_for_gomaxprocs();
             int conc_helpers = max_h > 1 ? (max_h / 2) : max_h;
-            gc_run_parallel_mark(min_a, max_a, conc_helpers, true);
+            gc_run_parallel_mark(min_a, max_a, conc_helpers, stw1_spans, true);
         }
     }
 #endif
@@ -538,7 +547,7 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
         // waking sleeping helper threads for tiny residual work under contention).
 #if LLGO2_HAS_OS
         if (!concurrent || atomic_load_explicit(&g_gc_full_wbuf_count, memory_order_acquire) >= 32u) {
-            gc_run_parallel_mark(min_a, max_a, gc_max_helpers_for_gomaxprocs(), false);
+            gc_run_parallel_mark(min_a, max_a, gc_max_helpers_for_gomaxprocs(), g_gc_span_count, false);
         } else {
             gc_worker_drain_loop(min_a, max_a, false, false);
         }
@@ -872,6 +881,35 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
     atomic_store_explicit(&g_gc_in_progress, 0u, memory_order_release);
     atomic_store_explicit(&g_gc_active_atomic, 0u, memory_order_release);
     gc_hard_unlock();
+
+    // Enqueue ready finalizers/cleanups onto the dedicated Go worker goroutine
+    // while still holding g_gc_cycle_mu (canonical lock order: g_gc_cycle_mu -> g_cleanup_mu,
+    // serialized against STW so no paused mutator can ever hold g_cleanup_mu).
+    // This guarantees background GC (gc_bg_thread_main, where __llgo2_tls_m_state == NULL)
+    // never executes arbitrary Go finalizer code directly on the GC thread.
+    bool enqueued_cleanup = false;
+    int64_t inline_len = 0;
+    for (int64_t i = 0; i < ready_len; i++) {
+        if (llgo2_cleanup_enqueue(&ready[i])) {
+            enqueued_cleanup = true;
+        } else {
+            ready[inline_len++] = ready[i];
+        }
+    }
+    if (ready != NULL && inline_len == 0) {
+        gc_hard_lock();
+        llgo2_fin_inflight** pp = &g_gc_fin_inflight;
+        while (*pp != NULL) {
+            if (*pp == &inflight) { *pp = inflight.next; break; }
+            pp = &(*pp)->next;
+        }
+        gc_hard_unlock();
+        free(ready);
+        ready = NULL;
+    } else if (ready != NULL) {
+        inflight.len = inline_len;
+    }
+
 #if LLGO2_HAS_OS
     llgo2_os_mutex_unlock(&g_gc_cycle_mu);
 #endif
@@ -880,26 +918,24 @@ static LLGO2_COLD_SIZE __attribute__((noinline)) void gc_collect_cycle(bool conc
     gc_madvise_and_return_scavenged(scav_page_runs, n_scav_page_runs, scav_small_spans);
     gc_release_dead_os_lists(dead_large_spans, dead_pchunks, dead_chunks);
 
-    // 6. Execute ready finalizers/cleanups outside GC/scheduler locks and outside synctest bubbles.
-    llgo2_synctest_bubble* saved_fin_bubble = tls_cur_bubble;
-    tls_cur_bubble = NULL;
-    bool enqueued_cleanup = false;
-    for (int64_t i = 0; i < ready_len; i++) {
-        if (ready[i].is_zero_arg && llgo2_cleanup_enqueue(ready[i].fv)) {
-            enqueued_cleanup = true;
-            continue;
+    // 6. Execute any non-enqueued finalizers/cleanups (freestanding / no-worker fallback only;
+    //    never execute Go code on gc_bg_thread_main where caller_is_mutator == false).
+    if (inline_len > 0 && caller_is_mutator) {
+        llgo2_synctest_bubble* saved_fin_bubble = tls_cur_bubble;
+        tls_cur_bubble = NULL;
+        for (int64_t i = 0; i < inline_len; i++) {
+            if (ready[i].is_zero_arg) {
+                llgo2_call_fv0(ready[i].fv);
+            } else if (ready[i].iface_tab != NULL) {
+                __llgo2_call_finalizer(ready[i].fv, (uintptr_t)ready[i].iface_tab, (uintptr_t)ready[i].obj, ready[i].ret_size);
+            } else if (ready[i].ret_size > 0) {
+                __llgo2_call_finalizer(ready[i].fv, (uintptr_t)ready[i].obj, 0, ready[i].ret_size);
+            } else {
+                llgo2_call_fv1(ready[i].fv, ready[i].obj);
+            }
         }
-        if (ready[i].is_zero_arg) {
-            llgo2_call_fv0(ready[i].fv);
-        } else if (ready[i].iface_tab != NULL) {
-            __llgo2_call_finalizer(ready[i].fv, (uintptr_t)ready[i].iface_tab, (uintptr_t)ready[i].obj, ready[i].ret_size);
-        } else if (ready[i].ret_size > 0) {
-            __llgo2_call_finalizer(ready[i].fv, (uintptr_t)ready[i].obj, 0, ready[i].ret_size);
-        } else {
-            llgo2_call_fv1(ready[i].fv, ready[i].obj);
-        }
+        tls_cur_bubble = saved_fin_bubble;
     }
-    tls_cur_bubble = saved_fin_bubble;
     if (ready != NULL) {
         gc_hard_lock();
         llgo2_fin_inflight** pp = &g_gc_fin_inflight;

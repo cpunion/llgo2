@@ -238,6 +238,11 @@ static inline uintptr_t llgo2_strip_pac(uintptr_t pc) {
 static inline void llgo2_os_yield(void) {
 #if LLGO2_HAS_WINDOWS
     SwitchToThread();
+#elif defined(__APPLE__) && LLGO2_HAS_PTHREAD
+    // On Darwin/XNU, sched_yield() depresses thread priority for a 10ms quantum;
+    // match Go's runtime/os_darwin.go (usleep(1)) to yield cleanly without depression.
+    struct timespec ts = { 0, 1000L };
+    nanosleep(&ts, NULL);
 #elif LLGO2_HAS_PTHREAD
     sched_yield();
 #endif
@@ -431,12 +436,7 @@ typedef struct {
     _Atomic uint32_t state;
 } llgo2_fast_mutex;
 
-static inline void llgo2_fast_lock(llgo2_fast_mutex* m) {
-    uint32_t c = 0;
-    if (__builtin_expect(atomic_compare_exchange_strong_explicit(
-            &m->state, &c, 1u, memory_order_acquire, memory_order_relaxed), 1)) {
-        return;
-    }
+static __attribute__((noinline, cold)) void llgo2_fast_lock_slow(llgo2_fast_mutex* m, uint32_t c) {
     for (int spin = 0; spin < 32; spin++) {
         if (atomic_load_explicit(&m->state, memory_order_relaxed) == 0) {
             c = 0;
@@ -456,10 +456,23 @@ static inline void llgo2_fast_lock(llgo2_fast_mutex* m) {
     }
 }
 
+static inline void llgo2_fast_lock(llgo2_fast_mutex* m) {
+    uint32_t c = 0;
+    if (__builtin_expect(atomic_compare_exchange_strong_explicit(
+            &m->state, &c, 1u, memory_order_acquire, memory_order_relaxed), 1)) {
+        return;
+    }
+    llgo2_fast_lock_slow(m, c);
+}
+
+static __attribute__((noinline, cold)) void llgo2_fast_unlock_slow(llgo2_fast_mutex* m) {
+    atomic_store_explicit(&m->state, 0u, memory_order_release);
+    llgo2_futex_wake(&m->state, 1);
+}
+
 static inline void llgo2_fast_unlock(llgo2_fast_mutex* m) {
     if (__builtin_expect(atomic_fetch_sub_explicit(&m->state, 1u, memory_order_release) != 1u, 0)) {
-        atomic_store_explicit(&m->state, 0u, memory_order_release);
-        llgo2_futex_wake(&m->state, 1);
+        llgo2_fast_unlock_slow(m);
     }
 }
 

@@ -374,6 +374,7 @@ LLGO2_RT_DEF bool llgo2_is_transparent_wrapper_pc(void* pc) {
     if (strcmp(name, "llgo2_call_fv0") == 0 || strcmp(name, "_llgo2_call_fv0") == 0 ||
         strcmp(name, "__llgo2_coro_call_resume") == 0 || strcmp(name, "___llgo2_coro_call_resume") == 0 ||
         strcmp(name, "__llgo2_coro_call_resume2") == 0 || strcmp(name, "___llgo2_coro_call_resume2") == 0 ||
+        strcmp(name, "__llgo2_coro_resume_child") == 0 || strcmp(name, "___llgo2_coro_resume_child") == 0 ||
         strcmp(name, "__llgo2_coro_run_sync") == 0 || strcmp(name, "___llgo2_coro_run_sync") == 0 ||
         strcmp(name, "reflect.makeFuncStub") == 0 || strcmp(name, "reflect.methodValueCall") == 0 ||
         strcmp(name, "__llgo2_dispatch_makefunc") == 0 || strcmp(name, "___llgo2_dispatch_makefunc") == 0 ||
@@ -607,7 +608,7 @@ LLGO2_RT_DEF void llgo2_goexit_main_deadlock(void) {
     // Go spec: calling runtime.Goexit on main/init goroutine lets other
     // goroutines keep running until one calls os.Exit or all finish (deadlock).
     llgo2_m_enter_gc_idle(__llgo2_cur_m());
-    while (atomic_load_explicit(&g_total_coros, memory_order_acquire) > 0 &&
+    while (llgo2_total_coros() > 0 &&
            !atomic_load_explicit(&g_sched_done, memory_order_acquire)) {
 #if LLGO2_HAS_WINDOWS
         Sleep(1);

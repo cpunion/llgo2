@@ -252,7 +252,7 @@ func main() {
 		t.Fatalf("tier0 full Core-IR CompilePackage failed: %v", err)
 	}
 	for _, want := range []string{
-		"@__llgo2_gc_push_kr",
+		"@__llgo2_tls_ptr",
 		"@__llgo2_alloc",
 		"@__llgo2_panic_throw",
 	} {

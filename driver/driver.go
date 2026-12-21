@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/pprof"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,6 +28,7 @@ import (
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/hir/reach"
+	"github.com/xgo-dev/llgo2/internal/fsutil"
 	"github.com/xgo-dev/llgo2/internal/gofront/syntax"
 	"github.com/xgo-dev/llgo2/internal/gofront/types2"
 	"github.com/xgo-dev/llgo2/mir/coro"
@@ -454,7 +456,8 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	var stateMu sync.RWMutex
 	depHIRs := make(map[string]*hir.Package, len(pkgs))
 	hirReaders := make(map[string]*hir.Reader, len(pkgs))
-	checkedByPath := make(map[string]*frontend.CheckedPackage, len(pkgs))
+	checkedByPath := make(map[string]*frontend.CheckedPackage, 8)
+	usedDepsByPath := make(map[string][]string, len(pkgs))
 	hirOnceByPath := make(map[string]*sync.Once, len(pkgs))
 	for _, pf := range pkgs {
 		hirOnceByPath[pf.ImportPath] = &sync.Once{}
@@ -652,9 +655,19 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		}
 		stateMu.RUnlock()
 
-		hirPkg := hir.BuildWithDepsAndAST(hirCP, depHIRSnap, astSnap)
+		// Record lightweight direct+used dep paths for warm inline scoping so
+		// non-asm packages do not need to retain CheckedPackage ASTs past Phase 1.
+		usedDeps := make([]string, 0, len(needDeps))
+		for dp := range needDeps {
+			usedDeps = append(usedDeps, dp)
+		}
 		if pf.HasAsmFiles() {
 			_ = pf.EnsureAsmFiles()
+		}
+		pf.ReleaseSources()
+
+		hirPkg := hir.BuildWithDepsAndAST(hirCP, depHIRSnap, astSnap)
+		if pf.HasAsmFiles() {
 			if asmGlobals := extractAsmGlobalDefs(hirPkg.Path, pf.AsmFiles); len(asmGlobals) > 0 {
 				for gi := range hirPkg.Globals {
 					g := &hirPkg.Globals[gi]
@@ -669,6 +682,9 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		if err != nil {
 			return err
 		}
+		// Release the in-memory unencoded *hir.Package (with full Bodies) right
+		// away; downstream packages only need Section 0/1/2 metadata from reader.Pkg.
+		hirPkg = nil
 		if req.Session != nil {
 			req.Session.StoreHIR(aid, hirBlob)
 		}
@@ -686,9 +702,12 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			return err
 		}
 		stateMu.Lock()
-		depHIRs[pf.ImportPath] = hirPkg
+		depHIRs[pf.ImportPath] = reader.Pkg
 		hirReaders[pf.ImportPath] = reader
-		checkedByPath[pf.ImportPath] = cp
+		usedDepsByPath[pf.ImportPath] = usedDeps
+		if pf.HasAsmFiles() {
+			checkedByPath[pf.ImportPath] = cp
+		}
 		stateMu.Unlock()
 		return nil
 	})
@@ -698,6 +717,18 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	stateMu.Lock()
 	depHIRs = nil // Only needed during Phase 1 HIR construction.
 	stateMu.Unlock()
+	imp.clearASTs() // Release all retained generic ASTs before Phase 2/3.
+	// Release raw Go source text for all non-asm packages immediately after Phase 1
+	// (caching Darwin framework pragmas first so Phase 3 never needs pf.Sources).
+	for _, pf := range pkgs {
+		if pf == nil || pf.HasAsmFiles() {
+			continue
+		}
+		if req.Target != nil && req.Target.GOOS == "darwin" && len(pf.DarwinFrameworks) == 0 && len(pf.Sources) > 0 {
+			pf.DarwinFrameworks = extractDarwinFrameworks(pf.Sources)
+		}
+		pf.Sources = nil
+	}
 	isFreestandingTarget := req.Target != nil && (req.Target.IsWasm() || req.Target.Embedded)
 	ltoLinker, hasLTOLinker := req.Backend.(backend.LTOLinker)
 	useLTO := req.Opts.EnableLTO && !isFreestandingTarget && hasLTOLinker && !req.CompileOnly && req.Opts.Sanitizer == ""
@@ -712,6 +743,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		}
 	}
 	tHIR := time.Now()
+	dumpSelfMemProf("p1_hir")
 
 	// Phase 2: Closed-world reachability & pure-init / reflect method-table pruning!
 	// Unreachable pure-init packages (such as `unicode` when only bytes.Buffer is used)
@@ -755,12 +787,13 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		(!isFreestandingTarget || isWasiSharedOK) && !useLTO && !req.Opts.DebugInfo && req.Opts.Sanitizer == "" && !req.Opts.DisableLineTables && !req.Opts.ForceLineTables &&
 		req.Target != nil && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux" || req.Target.GOOS == "windows" || isWasiSharedOK)
 
+	var asmRefs map[string][]string
 	if (wantOptReach || needFieldTrack) && len(pkgs) > 0 {
 		knownPkgs := make(map[string]bool, len(pkgs))
 		for _, pf := range pkgs {
 			knownPkgs[pf.ImportPath] = true
 		}
-		asmRefs := make(map[string][]string)
+		asmRefs = make(map[string][]string)
 		for _, pf := range pkgs {
 			// reflect's Plan 9 .s files (makeFuncStub/methodValueCall) are skipped
 			// by plan9asm_bridge.go and replaced by rt_reflectcall.c; excluding
@@ -1149,17 +1182,8 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 						scopePkgs[dep] = true
 					}
 				}
-				if cp := checkedByPath[p]; cp != nil && cp.Info != nil {
-					for _, obj := range cp.Info.Uses {
-						if obj != nil && obj.Pkg() != nil && obj.Pkg().Path() != "" {
-							scopePkgs[obj.Pkg().Path()] = true
-						}
-					}
-					for _, sel := range cp.Info.Selections {
-						if sel != nil && sel.Obj() != nil && sel.Obj().Pkg() != nil && sel.Obj().Pkg().Path() != "" {
-							scopePkgs[sel.Obj().Pkg().Path()] = true
-						}
-					}
+				for _, dep := range usedDepsByPath[p] {
+					scopePkgs[dep] = true
 				}
 			}
 			// Expand 1 additional import hop at -O2/-O3 so thin stdlib/user wrappers
@@ -1196,25 +1220,57 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	}
 	if !isFreestandingTarget && len(missPaths) > 0 && maySuspendIdx == nil {
 		ensureAllHIR()
-		maySuspendIdx = coro.BuildMaySuspendIndex(hirReaders, reachRep, compilerBinarySalt(), coroDebugWriter("LLGO2_DEBUG_MAYSUSPEND"))
+		msReach := reachRep
+		if msReach == nil && cachedPlan != nil {
+			var reachOpts reach.Options
+			if sharedStd {
+				keepStd := make(map[string]bool, len(pkgs))
+				for _, pf := range pkgs {
+					if pf.IsStd && req.ExtraPkgs[pf.ImportPath] == nil && pf.ImportPath != "runtime" && !strings.HasPrefix(pf.ImportPath, "internal/runtime/") {
+						keepStd[pf.ImportPath] = true
+					}
+				}
+				reachOpts.KeepAllSafeStd = keepStd
+			}
+			msReach = reach.AnalyzeWithOptions(entryPath, hirReaders, asmRefs, reachOpts)
+		}
+		maySuspendIdx = coro.BuildMaySuspendIndex(hirReaders, msReach, compilerBinarySalt(), coroDebugWriter("LLGO2_DEBUG_MAYSUSPEND"))
 	}
 
 	// Release Phase-1 ASTs / types2.Info for all packages that do not need Plan 9
 	// assembly translation in Phase 3, keeping peak memory bounded during codegen.
-	anyCodegenAsm := false
+	// Release CheckedPackages and importer state for any package that doesn't need
+	// uncached Plan 9 assembly translation in Phase 3, keeping peak memory bounded.
+	var asmCheckedMu sync.Mutex
+	remainingAsmPkgs := 0
 	for _, n := range codegenNodes {
-		if pf := pkgByPath[n.ID]; pf != nil && pf.HasAsmFiles() {
-			anyCodegenAsm = true
+		pf := pkgByPath[n.ID]
+		needUncachedAsm := false
+		if pf != nil && pf.HasAsmFiles() {
+			asmKey := actionIDs[n.ID] + pgoKeySuffix
+			if cache == nil || len(cache.LookupAsm(asmKey)) == 0 {
+				needUncachedAsm = true
+			}
+		}
+		if needUncachedAsm {
+			remainingAsmPkgs++
 		} else {
 			delete(checkedByPath, n.ID)
+			if pf != nil {
+				if req.Target != nil && req.Target.GOOS == "darwin" && len(pf.DarwinFrameworks) == 0 && len(pf.Sources) > 0 {
+					pf.DarwinFrameworks = extractDarwinFrameworks(pf.Sources)
+				}
+				pf.Sources = nil
+			}
 		}
 	}
-	if !anyCodegenAsm {
+	if remainingAsmPkgs == 0 {
 		checkedByPath = nil
 		imp = nil
 	}
 
 	tReach := time.Now()
+	dumpSelfMemProf("p2_reach")
 	cgWorkers := runtime.GOMAXPROCS(0)
 	if v := strings.TrimSpace(os.Getenv("LLGO2_JOBS")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 && n < cgWorkers {
@@ -1306,7 +1362,10 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			if !ok {
 				return nil, fmt.Errorf("package %s: backend does not support compiling Plan 9 assembly (.ll)", pf.ImportPath)
 			}
+			asmCheckedMu.Lock()
 			cp := checkedByPath[impPath]
+			curImp := imp
+			asmCheckedMu.Unlock()
 			if cp == nil {
 				var perr error
 				cp, perr = frontend.ParseAndCheck(frontend.Config{
@@ -1314,13 +1373,13 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 					PkgDir:    pf.Dir,
 					GoVersion: pf.GoVersion,
 					Target:    req.Target,
-					Importer:  imp,
+					Importer:  curImp,
 				}, pf.Sources)
 				if perr != nil {
 					return nil, fmt.Errorf("package %s: %w", pf.ImportPath, perr)
 				}
 			}
-			pkgSnap := imp.snapshotPkgs()
+			pkgSnap := curImp.snapshotPkgs()
 			var asmObjBytes [][]byte
 			var uncachedPaths []string
 			opts := req.Opts
@@ -1347,6 +1406,18 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 					uncachedPaths = append(uncachedPaths, ap)
 				}
 			}
+			asmCheckedMu.Lock()
+			delete(checkedByPath, impPath)
+			remainingAsmPkgs--
+			if remainingAsmPkgs <= 0 {
+				checkedByPath = nil
+				imp = nil
+			}
+			asmCheckedMu.Unlock()
+			if req.Target != nil && req.Target.GOOS == "darwin" && len(pf.DarwinFrameworks) == 0 && len(pf.Sources) > 0 {
+				pf.DarwinFrameworks = extractDarwinFrameworks(pf.Sources)
+			}
+			pf.Sources = nil
 			if cache != nil && len(asmObjBytes) > 0 {
 				return cache.StoreAsm(asmKey, asmObjBytes)
 			}
@@ -1461,6 +1532,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			<-mirSem
 
 			objBlobs := make([][]byte, len(shards))
+			pclnBlobs := make([][]byte, len(shards))
 			if len(shards) == 1 {
 				llvmSem <- struct{}{}
 				res, cerr := req.Backend.CompileUnit(shards[0], opts)
@@ -1472,6 +1544,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 					objBlobs[0] = res.Bitcode
 				} else {
 					objBlobs[0] = res.Object
+					pclnBlobs[0] = res.PCLN
 				}
 			} else {
 				shardErrs := make([]error, len(shards))
@@ -1488,6 +1561,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 							return
 						}
 						objBlobs[sIdx] = sres.Object
+						pclnBlobs[sIdx] = sres.PCLN
 					}(si)
 				}
 				llvmSem <- struct{}{}
@@ -1497,6 +1571,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 					shardErrs[0] = s0err
 				} else {
 					objBlobs[0] = s0res.Object
+					pclnBlobs[0] = s0res.PCLN
 				}
 				swg.Wait()
 				for si, serr := range shardErrs {
@@ -1511,25 +1586,38 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 					time.Since(tPkgMIR).Milliseconds(), numFuncs, len(shards))
 			}
 
+			var paths []string
 			if cache != nil {
-				return cache.StoreObjs(objKey, objBlobs)
-			}
-			ext := ".o"
-			if useLTO {
-				ext = ".bc"
-			}
-			paths := make([]string, len(objBlobs))
-			for si, blob := range objBlobs {
-				var op string
-				if len(objBlobs) == 1 {
-					op = filepath.Join(tmpDir, fmt.Sprintf("pkg_%d%s", idx, ext))
-				} else {
-					op = filepath.Join(tmpDir, fmt.Sprintf("pkg_%d_s%d%s", idx, si, ext))
+				var serr error
+				paths, serr = cache.StoreObjs(objKey, objBlobs)
+				if serr != nil {
+					return nil, serr
 				}
-				if werr := os.WriteFile(op, blob, 0o644); werr != nil {
-					return nil, werr
+			} else {
+				ext := ".o"
+				if useLTO {
+					ext = ".bc"
 				}
-				paths[si] = op
+				paths = make([]string, len(objBlobs))
+				for si, blob := range objBlobs {
+					var op string
+					if len(objBlobs) == 1 {
+						op = filepath.Join(tmpDir, fmt.Sprintf("pkg_%d%s", idx, ext))
+					} else {
+						op = filepath.Join(tmpDir, fmt.Sprintf("pkg_%d_s%d%s", idx, si, ext))
+					}
+					if werr := os.WriteFile(op, blob, 0o644); werr != nil {
+						return nil, werr
+					}
+					paths[si] = op
+				}
+			}
+			if !useLTO {
+				for si, pb := range pclnBlobs {
+					if len(pb) > 0 && si < len(paths) && paths[si] != "" {
+						_ = fsutil.WriteAtomic(paths[si]+".pcln", pb)
+					}
+				}
 			}
 			return paths, nil
 		}
@@ -1537,13 +1625,14 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		if isMainPkg {
 			out.hasEmbeddedEntry = true
 		}
+		var objErr error
 		if req.Session != nil && cache != nil && !isMainPkg && !(req.Opts.EmitIR && !pf.IsStd) {
-			objPaths, err = req.Session.DoObj(objKey, compileAndStoreGoObj)
+			objPaths, objErr = req.Session.DoObj(objKey, compileAndStoreGoObj)
 		} else {
-			objPaths, err = compileAndStoreGoObj()
+			objPaths, objErr = compileAndStoreGoObj()
 		}
-		if err != nil {
-			return err
+		if objErr != nil {
+			return objErr
 		}
 
 		// Compile real Plan 9 assembly (.s) files after Go objects are produced.
@@ -1855,6 +1944,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	apiWg.Wait()
 	if prof {
 		tLink := time.Now()
+		dumpSelfMemProf("p3_codegen")
 		fmt.Fprintf(os.Stderr, "[llgo2-profile] total=%v load=%v cgo=%v spec=%v hir=%v reach=%v codegen=%v link=%v (pkgs=%d hits=%d misses=%d compiled=%v)\n",
 			tLink.Sub(t0).Round(time.Millisecond),
 			tLoad.Sub(t0).Round(time.Millisecond),
@@ -1867,6 +1957,23 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			stats.TotalPackages, stats.CacheHits, stats.CacheMisses, stats.CompiledPkgs)
 	}
 	return stats, nil
+}
+
+func dumpSelfMemProf(tag string) {
+	dir := os.Getenv("LLGO2_SELF_MEMPROFILE")
+	if dir == "" {
+		return
+	}
+	_ = os.MkdirAll(dir, 0o755)
+	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	fmt.Fprintf(os.Stderr, "[memprof %s] HeapAlloc=%.1fMB HeapInuse=%.1fMB HeapSys=%.1fMB\n",
+		tag, float64(ms.HeapAlloc)/(1024*1024), float64(ms.HeapInuse)/(1024*1024), float64(ms.HeapSys)/(1024*1024))
+	if f, err := os.Create(filepath.Join(dir, tag+".heap.prof")); err == nil {
+		_ = pprof.WriteHeapProfile(f)
+		_ = f.Close()
+	}
 }
 
 func postProcessWasmArtifacts(req BuildModuleRequest) error {
@@ -2098,7 +2205,7 @@ func hirUsesRuntimeBuiltins(r *hir.Reader) bool {
 		if (fs.Flags & hir.FlagHasBody) == 0 {
 			continue
 		}
-		body, err := r.DecodeBody(fs.ID)
+		body, err := r.DecodeBodyTransient(fs.ID)
 		if err != nil || body == nil {
 			continue
 		}

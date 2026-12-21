@@ -140,6 +140,9 @@ func TranslatePackageAsm(
 	if spec.GOARCH == "amd64" {
 		ir = fixP9IRVperm2i128(ir)
 	}
+	if spec.GOARCH == "arm64" {
+		ir = optimizeP9IRArm64NEON(ir)
+	}
 	if len(extractedTramps) > 0 {
 		ir = stripExtractedTrampolineDecls(ir, extractedTramps)
 	}
@@ -1336,4 +1339,200 @@ func fixP9IRVperm2i128(ir string) string {
 		return ir
 	}
 	return strings.Join(lines, "\n")
+}
+
+var (
+	p9ExtractElemRe = regexp.MustCompile(`^\s*(%[A-Za-z0-9_.$]+)\s*=\s*extractelement\s+<(\d+)\s+x\s+i(\d+)>\s+(%[A-Za-z0-9_.$]+),\s*i32\s+(\d+)\s*$`)
+	p9AddElemRe     = regexp.MustCompile(`^\s*(%[A-Za-z0-9_.$]+)\s*=\s*add\s+i(\d+)\s+([%A-Za-z0-9_.$]+),\s*([%A-Za-z0-9_.$]+)\s*$`)
+	p9InsertElemRe  = regexp.MustCompile(`^\s*(%[A-Za-z0-9_.$]+)\s*=\s*insertelement\s+<(\d+)\s+x\s+i(\d+)>\s+(undef|%[A-Za-z0-9_.$]+),\s*i(\d+)\s+(%[A-Za-z0-9_.$]+),\s*i32\s+(\d+)\s*$`)
+	p9ZextVecI64Re  = regexp.MustCompile(`^\s*(%[A-Za-z0-9_.$]+)\s*=\s*zext\s+<(\d+)\s+x\s+i(\d+)>\s+(%[A-Za-z0-9_.$]+)\s+to\s+<(\d+)\s+x\s+i64>\s*$`)
+)
+
+// optimizeP9IRArm64NEON recognizes scalarized ARM64 NEON VADDP and VUADDLV
+// sequences emitted by p9ir v0.1.1 (e.g. in internal/bytealg/indexbyte_arm64.s
+// and count_arm64.s) and lowers them to single-instruction AArch64 NEON
+// intrinsics (@llvm.aarch64.neon.addp.* and @llvm.aarch64.neon.uaddlv.*).
+func optimizeP9IRArm64NEON(ir string) string {
+	if !strings.Contains(ir, "extractelement <") {
+		return ir
+	}
+	lines := strings.Split(ir, "\n")
+	out := make([]string, 0, len(lines))
+	decls := make(map[string]string) // intrinsic sym -> full declare line
+	changed := false
+
+	for i := 0; i < len(lines); {
+		// Pattern 1: VUADDLV (zext <L x iW> %v to <L x i64>, followed by L extract+add pairs).
+		if zm := p9ZextVecI64Re.FindStringSubmatch(lines[i]); zm != nil {
+			zDst := zm[1]
+			lanes, e0 := strconv.Atoi(zm[2])
+			bits, e1 := strconv.Atoi(zm[3])
+			srcVec := zm[4]
+			dstLanes, e2 := strconv.Atoi(zm[5])
+			validUaddlv := e0 == nil && e1 == nil && e2 == nil && lanes == dstLanes &&
+				((lanes == 16 && bits == 8) || (lanes == 8 && bits == 8) ||
+					(lanes == 8 && bits == 16) || (lanes == 4 && bits == 16) ||
+					(lanes == 4 && bits == 32))
+			if validUaddlv && i+1+2*lanes <= len(lines) {
+				matched := true
+				sumVar := "0"
+				for k := 0; k < lanes; k++ {
+					em := p9ExtractElemRe.FindStringSubmatch(lines[i+1+2*k])
+					am := p9AddElemRe.FindStringSubmatch(lines[i+2+2*k])
+					if em == nil || am == nil {
+						matched = false
+						break
+					}
+					eLanes, _ := strconv.Atoi(em[2])
+					eBits, _ := strconv.Atoi(em[3])
+					eIdx, _ := strconv.Atoi(em[5])
+					aBits, _ := strconv.Atoi(am[2])
+					if eLanes != lanes || eBits != 64 || em[4] != zDst || eIdx != k ||
+						aBits != 64 || am[3] != sumVar || am[4] != em[1] {
+						matched = false
+						break
+					}
+					sumVar = am[1]
+				}
+				if matched {
+					vecTy := fmt.Sprintf("<%d x i%d>", lanes, bits)
+					if bits == 32 {
+						intr := fmt.Sprintf("@llvm.aarch64.neon.uaddlv.i64.v%di%d", lanes, bits)
+						decls[intr] = fmt.Sprintf("declare i64 %s(%s)", intr, vecTy)
+						out = append(out, fmt.Sprintf("  %s = call i64 %s(%s %s)", sumVar, intr, vecTy, srcVec))
+					} else {
+						intr := fmt.Sprintf("@llvm.aarch64.neon.uaddlv.i32.v%di%d", lanes, bits)
+						decls[intr] = fmt.Sprintf("declare i32 %s(%s)", intr, vecTy)
+						u32Tmp := sumVar + ".u32"
+						out = append(out, fmt.Sprintf("  %s = call i32 %s(%s %s)", u32Tmp, intr, vecTy, srcVec))
+						out = append(out, fmt.Sprintf("  %s = zext i32 %s to i64", sumVar, u32Tmp))
+					}
+					i += 1 + 2*lanes
+					changed = true
+					continue
+				}
+			}
+		}
+
+		// Pattern 2: VADDP .D2 (<2 x i64>) — 4 extracts, 2 adds, 2 inserts (8 lines).
+		if i+8 <= len(lines) {
+			if e0 := p9ExtractElemRe.FindStringSubmatch(lines[i]); e0 != nil && e0[2] == "2" && e0[3] == "64" && e0[5] == "0" {
+				e1 := p9ExtractElemRe.FindStringSubmatch(lines[i+1])
+				e2 := p9ExtractElemRe.FindStringSubmatch(lines[i+2])
+				e3 := p9ExtractElemRe.FindStringSubmatch(lines[i+3])
+				a0 := p9AddElemRe.FindStringSubmatch(lines[i+4])
+				a1 := p9AddElemRe.FindStringSubmatch(lines[i+5])
+				ins0 := p9InsertElemRe.FindStringSubmatch(lines[i+6])
+				ins1 := p9InsertElemRe.FindStringSubmatch(lines[i+7])
+				if e1 != nil && e2 != nil && e3 != nil && a0 != nil && a1 != nil && ins0 != nil && ins1 != nil &&
+					e1[2] == "2" && e1[3] == "64" && e1[4] == e0[4] && e1[5] == "1" &&
+					e2[2] == "2" && e2[3] == "64" && e2[5] == "0" &&
+					e3[2] == "2" && e3[3] == "64" && e3[4] == e2[4] && e3[5] == "1" &&
+					a0[2] == "64" && a0[3] == e0[1] && a0[4] == e1[1] &&
+					a1[2] == "64" && a1[3] == e2[1] && a1[4] == e3[1] &&
+					ins0[2] == "2" && ins0[3] == "64" && ins0[4] == "undef" && ins0[5] == "64" && ins0[6] == a0[1] && ins0[7] == "0" &&
+					ins1[2] == "2" && ins1[3] == "64" && ins1[4] == ins0[1] && ins1[5] == "64" && ins1[6] == a1[1] && ins1[7] == "1" {
+					intr := "@llvm.aarch64.neon.addp.v2i64"
+					decls[intr] = "declare <2 x i64> @llvm.aarch64.neon.addp.v2i64(<2 x i64>, <2 x i64>)"
+					out = append(out, fmt.Sprintf("  %s = call <2 x i64> %s(<2 x i64> %s, <2 x i64> %s)", ins1[1], intr, e0[4], e2[4]))
+					i += 8
+					changed = true
+					continue
+				}
+			}
+		}
+
+		// Pattern 3: VADDP .B8/.B16/.H4/.H8/.S2/.S4/.D2 — 4*lanes lines of extract+extract+add+insert.
+		if e0 := p9ExtractElemRe.FindStringSubmatch(lines[i]); e0 != nil && e0[5] == "0" {
+			lanes, errL := strconv.Atoi(e0[2])
+			bits, errB := strconv.Atoi(e0[3])
+			validAddp := errL == nil && errB == nil &&
+				((lanes == 16 && bits == 8) || (lanes == 8 && bits == 8) ||
+					(lanes == 8 && bits == 16) || (lanes == 4 && bits == 16) ||
+					(lanes == 4 && bits == 32) || (lanes == 2 && bits == 32) ||
+					(lanes == 2 && bits == 64))
+			if validAddp && i+4*lanes <= len(lines) {
+				half := lanes / 2
+				srcLow := e0[4]
+				srcHigh := ""
+				curVec := "undef"
+				matched := true
+				for k := 0; k < lanes; k++ {
+					em0 := p9ExtractElemRe.FindStringSubmatch(lines[i+4*k])
+					em1 := p9ExtractElemRe.FindStringSubmatch(lines[i+4*k+1])
+					am := p9AddElemRe.FindStringSubmatch(lines[i+4*k+2])
+					im := p9InsertElemRe.FindStringSubmatch(lines[i+4*k+3])
+					if em0 == nil || em1 == nil || am == nil || im == nil {
+						matched = false
+						break
+					}
+					wantOff := k * 2
+					wantSrc := srcLow
+					if k >= half {
+						wantOff = (k - half) * 2
+						if k == half {
+							srcHigh = em0[4]
+						}
+						wantSrc = srcHigh
+					}
+					l0, _ := strconv.Atoi(em0[2])
+					b0, _ := strconv.Atoi(em0[3])
+					idx0, _ := strconv.Atoi(em0[5])
+					l1, _ := strconv.Atoi(em1[2])
+					b1, _ := strconv.Atoi(em1[3])
+					idx1, _ := strconv.Atoi(em1[5])
+					ab, _ := strconv.Atoi(am[2])
+					il, _ := strconv.Atoi(im[2])
+					ib, _ := strconv.Atoi(im[3])
+					ivb, _ := strconv.Atoi(im[5])
+					iidx, _ := strconv.Atoi(im[7])
+					if l0 != lanes || b0 != bits || em0[4] != wantSrc || idx0 != wantOff ||
+						l1 != lanes || b1 != bits || em1[4] != wantSrc || idx1 != wantOff+1 ||
+						ab != bits || am[3] != em0[1] || am[4] != em1[1] ||
+						il != lanes || ib != bits || im[4] != curVec || ivb != bits || im[6] != am[1] || iidx != k {
+						matched = false
+						break
+					}
+					curVec = im[1]
+				}
+				if matched && srcHigh != "" {
+					vecTy := fmt.Sprintf("<%d x i%d>", lanes, bits)
+					intr := fmt.Sprintf("@llvm.aarch64.neon.addp.v%di%d", lanes, bits)
+					decls[intr] = fmt.Sprintf("declare %s %s(%s, %s)", vecTy, intr, vecTy, vecTy)
+					out = append(out, fmt.Sprintf("  %s = call %s %s(%s %s, %s %s)", curVec, vecTy, intr, vecTy, srcLow, vecTy, srcHigh))
+					i += 4 * lanes
+					changed = true
+					continue
+				}
+			}
+		}
+
+		out = append(out, lines[i])
+		i++
+	}
+
+	if !changed {
+		return ir
+	}
+	if len(decls) > 0 {
+		// Emit deterministic sorted declarations for any intrinsics not already declared.
+		syms := make([]string, 0, len(decls))
+		for s := range decls {
+			syms = append(syms, s)
+		}
+		for a := 0; a < len(syms); a++ {
+			for b := a + 1; b < len(syms); b++ {
+				if syms[b] < syms[a] {
+					syms[a], syms[b] = syms[b], syms[a]
+				}
+			}
+		}
+		out = append(out, "")
+		for _, s := range syms {
+			if !strings.Contains(ir, decls[s]) {
+				out = append(out, decls[s])
+			}
+		}
+	}
+	return strings.Join(out, "\n")
 }

@@ -62,8 +62,10 @@ LLGO2_RT_EXT void             (*g_mprof_record_free_stw_fn)(uint32_t bid);
 
 LLGO2_RT_EXT _Atomic int32_t g_synctest_active;
 LLGO2_RT_EXT LLGO2_TLS llgo2_synctest_bubble* tls_cur_bubble;
+LLGO2_RT_EXT LLGO2_TLS int32_t tls_spawn_system;
 LLGO2_RT_EXT LLGO2_TLS llgo2_coro* tls_cur_coro;
 LLGO2_RT_EXT _Atomic int64_t g_total_coros;
+LLGO2_RT_EXT int64_t llgo2_total_coros(void);
 LLGO2_RT_EXT _Atomic bool    g_sched_done;
 LLGO2_RT_EXT bool            g_multi_core;
 LLGO2_RT_EXT llgo2_coro_chunk* g_coro_chunks;
@@ -99,7 +101,6 @@ LLGO2_GC_MOST_CC void __llgo2_gc_safepoint(void);
 LLGO2_RT_EXT _Atomic int32_t  g_idle_p_count;
 LLGO2_RT_EXT _Atomic int32_t  g_spinning_m_count;
 LLGO2_RT_EXT _Atomic uint32_t g_m_park_futex;
-LLGO2_RT_EXT _Atomic int32_t  g_m_park_waiters;
 LLGO2_RT_EXT _Atomic int32_t  g_select_spinners;
 LLGO2_RT_EXT llgo2_fast_mutex g_select_mu;
 LLGO2_RT_EXT llgo2_fast_mutex g_rq_mu;
@@ -505,6 +506,8 @@ LLGO2_RT_EXT bool llgo2_sjlj_panic_snap_match(void** cursor, uintptr_t next_fp, 
 void  __llgo2_coro_pool_lock(void);
 void  __llgo2_coro_pool_unlock(void);
 int64_t __llgo2_pc_file_line(uintptr_t pc, char* file_out, int64_t file_cap, int64_t* line_out, uintptr_t* entry_out);
+int64_t __llgo2_pc_inl_count(uintptr_t pc);
+int64_t __llgo2_pc_inl_frame(uintptr_t pc, int64_t idx, char* func_out, int64_t func_cap, int64_t* func_len_out, char* file_out, int64_t file_cap, int64_t* line_out);
 int32_t __llgo2_reflect_add_off(void* ptr);
 void* __llgo2_reflect_resolve_off(void* base, int32_t off);
 void  __llgo2_rtti_materialize(void);
@@ -563,6 +566,7 @@ LLGO2_RT_EXT int  llgo2_pcln_classify_pc(uintptr_t raw_pc);
 LLGO2_RT_EXT const char* llgo2_ext_pcln_lookup_name(uintptr_t pc, uintptr_t* entry_out);
 #if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
 LLGO2_RT_EXT void llgo2_eh_throw_fault(void* vtable, void* data);
+LLGO2_RT_EXT void llgo2_eh_ensure_snap_trimmed(llgo2_eh_exception* ex);
 #endif
 #if defined(_WIN32) && defined(__x86_64__)
 LLGO2_RT_EXT int64_t llgo2_win64_walk_frames(uintptr_t* pcs, uintptr_t* fps, int64_t cap);

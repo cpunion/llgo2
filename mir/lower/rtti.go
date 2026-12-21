@@ -13,9 +13,10 @@ import (
 
 // Options configures pure-Go Core-IR lowering passes.
 type Options struct {
-	OptLevel    backend.OptLevel
-	GOROOTMinor int  // Target Go minor version (e.g. 22..27; 0 defaults to 27)
-	HasPGOGen   bool // True when compiling with -pgo-gen (avoid __llgo2_exit_fast bypassing atexit flush)
+	OptLevel     backend.OptLevel
+	GOROOTMinor  int  // Target Go minor version (e.g. 22..27; 0 defaults to 27)
+	HasPGOGen    bool // True when compiling with -pgo-gen (avoid __llgo2_exit_fast bypassing atexit flush)
+	DisableRel32 bool // Force RelocAbsPtr tables instead of Mach-O RelocRel32 (for backends without 32-bit data diff relocs, e.g. Kova)
 }
 
 // LowerRTTI lowers all RTTI descriptors, vtables, GC metadata/elem descriptors,
@@ -48,6 +49,9 @@ func LowerRTTI(unit *backend.Unit, opts Options) *backend.Unit {
 func lowerRTTIInPlace(u *backend.Unit, ti targetInfo, physPtr *[]physTypeInfo, opts Options) {
 	if u == nil || u.RTTILowered {
 		return
+	}
+	if opts.DisableRel32 {
+		ti.useRelMachO = false
 	}
 	gorootMinor := opts.GOROOTMinor
 	if gorootMinor <= 0 {
@@ -2031,7 +2035,7 @@ func (b *rttiBuilder) lowerVTables() {
 		numMethods  int64
 	}
 	decoded := make([]decodedVT, n)
-	useRelRM := b.ti.isMachO
+	useRelRM := b.ti.useRelMachO
 
 	for vi := 0; vi < n; vi++ {
 		vt := &b.unit.VTables[vi]

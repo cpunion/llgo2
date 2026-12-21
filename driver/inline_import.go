@@ -13,6 +13,76 @@ import (
 	"github.com/xgo-dev/llgo2/target"
 )
 
+// effectiveCrossPkgInlineCost discounts HIR statements/expressions strictly
+// inside cold terminating panic branches (`if <cond> { ...; panic(...) }`),
+// matching mir/lower/inline_small.go's alwaysPanics cold-block discount so
+// hot leaf helpers guarded by descriptive panic allocations remain eligible
+// for cross-package inlining at both -O2 and -O3 without raising budgets.
+func effectiveCrossPkgInlineCost(fs *hir.FuncSummary, body *hir.FuncBody) uint16 {
+	if fs == nil || body == nil || fs.InlineCost == 0 {
+		return 0
+	}
+	var countExpr func(e *hir.Expr) int
+	countExpr = func(e *hir.Expr) int {
+		if e == nil || e.Kind == hir.ExprInvalid {
+			return 0
+		}
+		n := 1
+		for i := range e.Args {
+			n += countExpr(&e.Args[i])
+		}
+		return n
+	}
+	var countStmts func(stmts []hir.Stmt) int
+	countStmts = func(stmts []hir.Stmt) int {
+		n := 0
+		for i := range stmts {
+			st := &stmts[i]
+			n += 1 + len(st.SwitchCases) + countExpr(&st.Target) + countExpr(&st.Expr) + countExpr(&st.Cond)
+			n += countStmts(st.Body) + countStmts(st.ElseBody) + countStmts(st.Post)
+		}
+		return n
+	}
+	var endsInPanic func(stmts []hir.Stmt) bool
+	endsInPanic = func(stmts []hir.Stmt) bool {
+		if len(stmts) == 0 {
+			return false
+		}
+		last := &stmts[len(stmts)-1]
+		return last.Kind == hir.StmtExpr && last.Expr.Kind == hir.ExprPanic
+	}
+	cold := 0
+	var walk func(stmts []hir.Stmt)
+	walk = func(stmts []hir.Stmt) {
+		for i := range stmts {
+			st := &stmts[i]
+			if st.Kind == hir.StmtIf {
+				if endsInPanic(st.Body) {
+					cold += countStmts(st.Body)
+				} else {
+					walk(st.Body)
+				}
+				if endsInPanic(st.ElseBody) {
+					cold += countStmts(st.ElseBody)
+				} else {
+					walk(st.ElseBody)
+				}
+			} else {
+				walk(st.Body)
+				walk(st.ElseBody)
+			}
+		}
+	}
+	walk(body.Stmts)
+	if cold <= 0 {
+		return fs.InlineCost
+	}
+	if cold >= int(fs.InlineCost) {
+		return 1
+	}
+	return fs.InlineCost - uint16(cold)
+}
+
 func isSafeCrossPkgInlineBody(pkg *hir.Package, body *hir.FuncBody, allowIfaceCall bool) bool {
 	if body == nil || len(body.Stmts) == 0 {
 		return false
@@ -27,8 +97,18 @@ func isSafeCrossPkgInlineBody(pkg *hir.Package, body *hir.FuncBody, allowIfaceCa
 			if !allowIfaceCall {
 				return false
 			}
-		case hir.ExprMakeIface, hir.ExprTypeAssert, hir.ExprClosure,
-			hir.ExprPanic, hir.ExprRecover,
+		case hir.ExprMakeIface:
+			// Allow empty-interface boxing (`any`, e.g. `panic("msg")` or `panic(&ValueError{...})`),
+			// which needs no source-package vtable index (only RTTI remapped by LowerRTTI).
+			if e.Type == 0 || int(e.Type) >= len(pkg.Types) ||
+				pkg.Types[e.Type].Kind != hir.TypeInterface || len(pkg.Types[e.Type].Fields) != 0 {
+				return false
+			}
+		case hir.ExprPanic:
+			// Allowed: cold panic guards (`strings.Builder.copyCheck`, `reflect.Value.Int/Float/Field`)
+			// lower cleanly via OpPanic after cross-package type remapping.
+		case hir.ExprTypeAssert, hir.ExprClosure,
+			hir.ExprRecover,
 			hir.ExprChanRecv, hir.ExprChanRecvOk, hir.ExprClose,
 			hir.ExprChanTrySend, hir.ExprChanTryRecv,
 			hir.ExprForeignCall,
@@ -97,22 +177,97 @@ func isSafeCrossPkgInlineBody(pkg *hir.Package, body *hir.FuncBody, allowIfaceCa
 	return okStmts(body.Stmts)
 }
 
+func isZeroCallZeroGlobalBody(body *hir.FuncBody) bool {
+	if body == nil || len(body.Stmts) == 0 {
+		return false
+	}
+	var okExpr func(e *hir.Expr) bool
+	okExpr = func(e *hir.Expr) bool {
+		if e == nil || e.Kind == hir.ExprInvalid {
+			return true
+		}
+		switch e.Kind {
+		case hir.ExprCall, hir.ExprExtCall, hir.ExprIfaceCall, hir.ExprForeignCall,
+			hir.ExprGlobal, hir.ExprMake, hir.ExprMakeIface, hir.ExprTypeAssert,
+			hir.ExprClosure, hir.ExprPanic, hir.ExprRecover:
+			return false
+		}
+		for i := range e.Args {
+			if !okExpr(&e.Args[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	var okStmts func(stmts []hir.Stmt) bool
+	okStmts = func(stmts []hir.Stmt) bool {
+		for i := range stmts {
+			st := &stmts[i]
+			switch st.Kind {
+			case hir.StmtGo, hir.StmtDefer, hir.StmtChanSend, hir.StmtYield, hir.StmtReallocLocal:
+				return false
+			}
+			if !okExpr(&st.Target) || !okExpr(&st.Expr) || !okExpr(&st.Cond) {
+				return false
+			}
+			if !okStmts(st.Body) || !okStmts(st.ElseBody) || !okStmts(st.Post) {
+				return false
+			}
+		}
+		return true
+	}
+	return okStmts(body.Stmts)
+}
+
 // foreignTypeImporter lazily imports ONLY the transitive closure of foreign
 // TypeIDs and StrIDs actually referenced by devirtualized declarations or
 // cross-package inlined functions into unit, avoiding full foreign package
 // type/string table duplication. One instance is shared across all
 // ensureDevirtExternalDecls and importCrossPkgInlines calls for a unit.
 type foreignTypeImporter struct {
-	unit        *backend.Unit
-	dstPkgPath  string
-	cloned      bool
-	filesCloned bool
-	byPkg       map[string]*foreignPkgRemap
+	unit           *backend.Unit
+	dstPkgPath     string
+	cloned         bool
+	filesCloned    bool
+	vtablesCloned  bool
+	byPkg          map[string]*foreignPkgRemap
+	unitPrimByKind [32]hir.TypeID
+	primScanned    bool
+}
+
+func isUnnamedCanonicalPrimitiveKind(k hir.TypeKind) bool {
+	switch k {
+	case hir.TypeVoid, hir.TypeBool,
+		hir.TypeInt8, hir.TypeInt16, hir.TypeInt32, hir.TypeInt64,
+		hir.TypeUint8, hir.TypeUint16, hir.TypeUint32, hir.TypeUint64,
+		hir.TypeInt, hir.TypeUint, hir.TypeUintptr,
+		hir.TypeFloat32, hir.TypeFloat64,
+		hir.TypeComplex64, hir.TypeComplex128,
+		hir.TypeString, hir.TypeUnsafePtr:
+		return true
+	}
+	return false
+}
+
+func (im *foreignTypeImporter) ensurePrimTable() {
+	if im.primScanned {
+		return
+	}
+	im.primScanned = true
+	for i := 1; i < len(im.unit.Types); i++ {
+		td := &im.unit.Types[i]
+		if td.Name == 0 && isUnnamedCanonicalPrimitiveKind(td.Kind) && int(td.Kind) < len(im.unitPrimByKind) {
+			if im.unitPrimByKind[td.Kind] == 0 {
+				im.unitPrimByKind[td.Kind] = hir.TypeID(i)
+			}
+		}
+	}
 }
 
 type foreignPkgRemap struct {
 	typeMap    map[hir.TypeID]hir.TypeID
 	strMap     map[hir.StrID]hir.StrID
+	vtableMap  map[int]int64
 	fileBase   uint32
 	filesAdded bool
 }
@@ -174,6 +329,54 @@ func (im *foreignTypeImporter) ensurePkgFiles(srcPkg *hir.Package, pkgPath strin
 	return pm.fileBase
 }
 
+func (im *foreignTypeImporter) remapEmptyVTable(srcPkg *hir.Package, pkgPath string, srcIdx int) int64 {
+	if srcPkg == nil || srcIdx < 0 || srcIdx >= len(srcPkg.VTables) {
+		return int64(srcIdx)
+	}
+	pm := im.pkgRemap(pkgPath)
+	if pm.vtableMap != nil {
+		if dstIdx, ok := pm.vtableMap[srcIdx]; ok {
+			return dstIdx
+		}
+	} else {
+		pm.vtableMap = make(map[int]int64, 4)
+	}
+	if !im.vtablesCloned {
+		vtCopy := make([]backend.VTableDecl, len(im.unit.VTables))
+		copy(vtCopy, im.unit.VTables)
+		im.unit.VTables = vtCopy
+		im.vtablesCloned = true
+	}
+	svt := &srcPkg.VTables[srcIdx]
+	dst := backend.VTableDecl{
+		ConcreteSym:  srcPkg.Str(svt.ConcreteSym),
+		ConcreteType: im.remapType(srcPkg, pkgPath, svt.ConcreteType),
+		TypeHash:     svt.TypeHash,
+	}
+	if len(svt.AllMethodNames) > 0 {
+		dst.AllMethodNames = make([]string, len(svt.AllMethodNames))
+		for i, id := range svt.AllMethodNames {
+			dst.AllMethodNames[i] = srcPkg.Str(id)
+		}
+	}
+	if len(svt.AllMethodSyms) > 0 {
+		dst.AllMethodSyms = make([]string, len(svt.AllMethodSyms))
+		for i, id := range svt.AllMethodSyms {
+			dst.AllMethodSyms[i] = srcPkg.Str(id)
+		}
+	}
+	if len(svt.AllMethodDirectSyms) > 0 {
+		dst.AllMethodDirectSyms = make([]string, len(svt.AllMethodDirectSyms))
+		for i, id := range svt.AllMethodDirectSyms {
+			dst.AllMethodDirectSyms[i] = srcPkg.Str(id)
+		}
+	}
+	dstIdx := int64(len(im.unit.VTables))
+	im.unit.VTables = append(im.unit.VTables, dst)
+	pm.vtableMap[srcIdx] = dstIdx
+	return dstIdx
+}
+
 func (im *foreignTypeImporter) remapStr(srcPkg *hir.Package, pm *foreignPkgRemap, sid hir.StrID) hir.StrID {
 	if sid == 0 || srcPkg == nil || int(sid) >= len(srcPkg.Strings) {
 		return 0
@@ -199,13 +402,23 @@ func (im *foreignTypeImporter) remapType(srcPkg *hir.Package, pkgPath string, sr
 	if dstID, ok := pm.typeMap[srcID]; ok {
 		return dstID
 	}
+	td := srcPkg.Types[srcID]
+	// Reuse existing unnamed builtin primitive TypeIDs in unit.Types so cross-package
+	// inlined functions returning bool/int/string/unsafe.Pointer share the caller's
+	// canonical TypeID (and its LowerRTTI RTypeRefs/GCDataRefs slots) instead of
+	// creating duplicate primitive TypeDesc entries.
+	if td.Name == 0 && isUnnamedCanonicalPrimitiveKind(td.Kind) && int(td.Kind) < len(im.unitPrimByKind) {
+		im.ensurePrimTable()
+		if existing := im.unitPrimByKind[td.Kind]; existing != 0 {
+			pm.typeMap[srcID] = existing
+			return existing
+		}
+	}
 	im.ensureCloned()
 	// Reserve slot first so cyclic Go types (e.g. struct Node { Next *Node }) terminate cleanly.
 	dstID := hir.TypeID(len(im.unit.Types))
 	pm.typeMap[srcID] = dstID
 	im.unit.Types = append(im.unit.Types, hir.TypeDesc{})
-
-	td := srcPkg.Types[srcID]
 	ntd := td
 	if ntd.Name != 0 {
 		ntd.Name = im.remapStr(srcPkg, pm, ntd.Name)
@@ -444,20 +657,32 @@ func importCrossPkgInlines(
 			}
 			// Package runtime is never exported into other packages, and only imports
 			// pure leaf helpers from internal/abi (e.g. (*Type).Kind in runtime.typehash)
-			// to avoid linkname cycles with internal/runtime/*.
-			if dstPkgPath == "runtime" && cand.pkgPath != "internal/abi" {
-				continue
+			// plus zero-call/zero-global field accessors from internal/runtime/maps
+			// (e.g. (*Iter).Key, (*Iter).Elem in runtime.llgo2MapIterNext) to avoid
+			// linkname cycles with internal/runtime/*.
+			if dstPkgPath == "runtime" {
+				if cand.pkgPath == "internal/abi" {
+					// allowed
+				} else if cand.pkgPath == "internal/runtime/maps" && cand.fs.InlineCost <= 20 && cand.zeroCallZeroGlobal {
+					// pure leaf accessor (no calls or globals => zero linkname risk)
+				} else {
+					continue
+				}
 			}
 			// Allow both `$coro` bridges and plain sync-ABI fast-path wrappers (e.g.
 			// `sync.(*Mutex).Lock` -> `internal/sync.(*Mutex).Lock` inside Guard-1
 			// nosuspend callers) when small, non-generic, and whole-program verified.
+			effCost := cand.effectiveCost
+			if effCost == 0 {
+				effCost = cand.fs.InlineCost
+			}
 			isSyncFastPathCand := !coroBridge && ((maySuspendExt != nil && maySuspendExt.Funcs[sym]) || cand.hirDirectSuspend)
 			if coroBridge || isSyncFastPathCand {
 				if maySuspendExt == nil || !maySuspendExt.WholeProgram ||
-					cand.fs.InlineCost > 80 || strings.Contains(cand.sym, "[") {
+					effCost > 80 || strings.Contains(cand.sym, "[") {
 					continue
 				}
-			} else if cand.fs.InlineCost > maxCost {
+			} else if effCost > maxCost {
 				continue
 			}
 			queued[sym] = true
@@ -467,7 +692,7 @@ func importCrossPkgInlines(
 				coroBridge: coroBridge,
 				depth:      depth,
 				calls:      callCounts[sym],
-				cost:       cand.fs.InlineCost,
+				cost:       effCost,
 			})
 		}
 	}
@@ -504,7 +729,11 @@ func importCrossPkgInlines(
 			}
 		}
 
-		mfn, err := mir.BuildFunc(cand.pkg, cand.fs, cand.body, spec)
+		body := cand.decodeBody()
+		if body == nil {
+			continue
+		}
+		mfn, err := mir.BuildFunc(cand.pkg, cand.fs, body, spec)
 		if err != nil {
 			continue
 		}
@@ -522,6 +751,7 @@ func importCrossPkgInlines(
 		pOpts.EscapeSummary = idx.EscapeSummary
 		pOpts.IfaceEscapeSummary = idx.IfaceEscapeSummary
 		pOpts.UniqueIfaceImpl = idx.UniqueIfaceImpl
+		pOpts.FactoryIfaceMethod = idx.FactoryIfaceMethod
 		if err := pass.RunFunc(mfn, cand.pkg.Types, pOpts, nil); err != nil {
 			continue
 		}
@@ -531,9 +761,26 @@ func importCrossPkgInlines(
 		for i := range mfn.Values {
 			v := &mfn.Values[i]
 			switch v.Op {
+			case mir.OpMakeInterface:
+				// Allow empty-interface boxing (`any`, len(Methods) == 0, e.g. cold panic guards
+				// `panic("...")` / `panic(&ValueError{...})`) and i2e (-2); remap source vtable index below.
+				if item.coroBridge {
+					safeMIR = false
+				} else if v.AuxInt >= 0 {
+					if int(v.AuxInt) >= len(cand.pkg.VTables) || len(cand.pkg.VTables[v.AuxInt].Methods) != 0 {
+						safeMIR = false
+					}
+				} else if v.AuxInt != -1 && v.AuxInt != -2 {
+					safeMIR = false
+				}
+			case mir.OpPanic:
+				// Allowed on non-coro inline candidates (coroBridge stays panic-free).
+				if item.coroBridge {
+					safeMIR = false
+				}
 			case mir.OpCoroSuspend, mir.OpGoSpawn, mir.OpDeferPush, mir.OpDeferRun,
-				mir.OpMakeInterface, mir.OpTypeAssert, mir.OpMakeClosure,
-				mir.OpIfaceInvoke, mir.OpPanic, mir.OpRecover, mir.OpMapMake, mir.OpChanMake,
+				mir.OpTypeAssert, mir.OpMakeClosure,
+				mir.OpIfaceInvoke, mir.OpRecover, mir.OpMapMake, mir.OpChanMake,
 				mir.OpChanSend, mir.OpChanRecv, mir.OpChanSelect:
 				safeMIR = false
 			case mir.OpCallClosure:
@@ -631,6 +878,8 @@ func importCrossPkgInlines(
 				v.Type = fti.remapType(cand.pkg, cand.pkgPath, v.Type)
 				if v.Op == mir.OpCallClosure && v.AuxInt > 0 {
 					v.AuxInt = int64(fti.remapType(cand.pkg, cand.pkgPath, hir.TypeID(v.AuxInt)))
+				} else if v.Op == mir.OpMakeInterface && v.AuxInt >= 0 {
+					v.AuxInt = fti.remapEmptyVTable(cand.pkg, cand.pkgPath, int(v.AuxInt))
 				}
 				v.Line = shiftLine(v.Line)
 			}

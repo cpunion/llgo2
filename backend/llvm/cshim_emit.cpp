@@ -160,12 +160,12 @@ int llgo2_compile_unit(llgo2_session* sess,
     std::memset(out, 0, sizeof(*out));
 
     WireReader r{mir_buf, mir_len, 0, true};
-    if (mir_len < 12 || std::memcmp(mir_buf, "LL2MIR\x00\x0f", 8) != 0) {
+    if (mir_len < 12 || std::memcmp(mir_buf, "LL2MIR\x00\x10", 8) != 0) {
         llgo2::set_err(err_out, "llgo2_compile_unit: invalid Low-MIR wire magic");
         return -1;
     }
     r.pos = 8;
-    if (r.u32() != 15) {
+    if (r.u32() != 16) {
         llgo2::set_err(err_out, "llgo2_compile_unit: unsupported wire version");
         return -1;
     }
@@ -552,15 +552,26 @@ int llgo2_compile_unit(llgo2_session* sess,
         bool isCSRet = false;
         std::vector<std::pair<unsigned, llvm::Type*>> byvalAttrs;
         std::vector<std::pair<unsigned, llvm::Type*>> goIndirectParams;
+        GoParamMap paramMap;
+        bool hasFlattenedParam = false;
+        bool isGoABI = (d.call_conv != CallConvC && d.call_conv != CallConvStdcall && d.link_ns == 0 && !d.variadic_c);
 
         auto* ptrTyG = llvm::PointerType::getUnqual(sess->ctx);
         for (uint32_t pt : d.param_types) {
             llvm::Type* pty = ul.toLLVMType(pt);
+            unsigned start = static_cast<unsigned>(ll_params.size());
             if (d.call_conv != CallConvC && d.call_conv != CallConvStdcall && go_type_uses_indirect_param(mod, pty)) {
-                goIndirectParams.push_back({static_cast<unsigned>(ll_params.size()), pty});
+                goIndirectParams.push_back({start, pty});
                 ll_params.push_back(ptrTyG);
+                paramMap.entries.push_back({start, 1u, pty, true, false});
+            } else if (isGoABI && go_type_uses_darwin_arm64_flat_param(mod, pty)) {
+                collect_flat_leaf_types(pty, ll_params);
+                unsigned cnt = static_cast<unsigned>(ll_params.size()) - start;
+                paramMap.entries.push_back({start, cnt, pty, false, true});
+                hasFlattenedParam = true;
             } else {
                 ll_params.push_back(pty);
+                paramMap.entries.push_back({start, 1u, nullptr, false, false});
             }
         }
         if (d.result_types.size() == 1) {
@@ -578,6 +589,7 @@ int llgo2_compile_unit(llgo2_session* sess,
             sretElemTy = ll_ret;
             ll_params.insert(ll_params.begin(), llvm::PointerType::getUnqual(sess->ctx));
             for (auto& gp : goIndirectParams) gp.first += 1u;
+            for (auto& pe : paramMap.entries) pe.llStart += 1u;
             ll_ret = llvm::Type::getVoidTy(sess->ctx);
         }
         for (const auto& bv : d.cbyval_types) {
@@ -693,6 +705,9 @@ int llgo2_compile_unit(llgo2_session* sess,
         if (d.sem_flags & DeclSemDefaultVis) {
             fn->addFnAttr("llgo2.default_vis");
         }
+        if (d.sem_flags & DeclSemCallerIntrospect) {
+            fn->addFnAttr("llgo2.caller_introspect");
+        }
         if (!d.target_features.empty()) {
             fn->addFnAttr("target-features", d.target_features);
         }
@@ -707,14 +722,17 @@ int llgo2_compile_unit(llgo2_session* sess,
                 if (j == 0 && d.has_closure_env && ((d.no_escape_mask & (1ULL << 63)) != 0)) {
                     noEsc = true;
                 }
-                if (noEsc) {
-                    unsigned llIdx = argBase + static_cast<unsigned>(j);
-                    if (llIdx < ll_params.size() && ll_params[llIdx]->isPointerTy() &&
-                        !go_type_uses_indirect_param(mod, ul.toLLVMType(d.param_types[j]))) {
+                if (noEsc && j < paramMap.entries.size()) {
+                    const auto& pe = paramMap.entries[j];
+                    unsigned llIdx = pe.llStart;
+                    if (!pe.isIndirect && !pe.isFlattened && llIdx < ll_params.size() && ll_params[llIdx]->isPointerTy()) {
                         fn->addParamAttr(llIdx, addrOnlyCap);
                     }
                 }
             }
+        }
+        if (hasFlattenedParam) {
+            ul.go_param_maps[fn] = std::move(paramMap);
         }
         if ((d.call_conv == CallConvStdcall || d.link_ns == 2) && ul.isX86_32()) {
             fn->setCallingConv(llvm::CallingConv::X86_StdCall);
@@ -960,6 +978,15 @@ int llgo2_compile_unit(llgo2_session* sess,
             b.cond = r.u32();
             b.ret_val = r.u32();
             b.term_mem = r.u32();
+            if (b.term == TermSwitch) {
+                uint32_t nc = r.u32();
+                b.switch_keys.resize(nc);
+                b.switch_targets.resize(nc);
+                for (uint32_t j = 0; j < nc; j++) {
+                    b.switch_keys[j] = r.i64();
+                    b.switch_targets[j] = r.u32();
+                }
+            }
         }
         if (!r.ok) {
             llgo2::set_err(err_out, "llgo2_compile_unit: truncated Low-MIR stream");
@@ -1074,6 +1101,7 @@ int llgo2_compile_unit(llgo2_session* sess,
         bool is_defer_fwd_wrapper = ul.isNativeGoGC() && (dflags & FuncFlagDeferFwdWrap) != 0;
         if (has_caller_introspect) {
             llfn->addFnAttr(llvm::Attribute::NoInline);
+            llfn->addFnAttr("llgo2.caller_introspect");
         } else if (is_defer_fwd_wrapper && !is_fp_all_fn) {
             llfn->addFnAttr("frame-pointer", "non-leaf");
         }
@@ -1144,7 +1172,7 @@ int llgo2_compile_unit(llgo2_session* sess,
         if (fnLine == 0) fnLine = 1;
         llvm::DIFile* fnDIFile = getDIFile(fnFidx);
         std::unordered_map<uint32_t, llvm::DILexicalBlockFile*> lexFiles;
-        if (!is_synthetic_fn && dib && fnDIFile && diFuncTy && !avail_ext_syms.count(wf.name) && !llfn->getSubprogram()) {
+        if (!is_synthetic_fn && dib && fnDIFile && diFuncTy && !llfn->getSubprogram()) {
             sp = dib->createFunction(
                 fnDIFile, llfn->getName(), llfn->getName(), fnDIFile, fnLine, diFuncTy, fnLine,
                 llvm::DINode::FlagPrototyped, llvm::DISubprogram::SPFlagDefinition);
@@ -1463,6 +1491,10 @@ int llgo2_compile_unit(llgo2_session* sess,
                 for (uint16_t k = startK; k < endK; k++) {
                     if (directCallee != nullptr) {
                         unsigned pi = static_cast<unsigned>(k) + directOff;
+                        if (auto pmIt = ul.go_param_maps.find(directCallee);
+                            pmIt != ul.go_param_maps.end() && k < pmIt->second.entries.size()) {
+                            pi = pmIt->second.entries[k].llStart;
+                        }
                         if (pi >= directCallee->arg_size() || !directCallee->hasParamAttribute(pi, "llgo2-indirect-param")) {
                             continue;
                         }
@@ -1581,6 +1613,26 @@ int llgo2_compile_unit(llgo2_session* sess,
                     case OpInitMem:
                         break;
                     case OpParam: {
+                        auto pmIt = ul.go_param_maps.find(llfn);
+                        if (pmIt != ul.go_param_maps.end() && wv.aux_int >= 0 &&
+                            static_cast<size_t>(wv.aux_int) < pmIt->second.entries.size()) {
+                            const auto& pe = pmIt->second.entries[static_cast<size_t>(wv.aux_int)];
+                            if (pe.isFlattened) {
+                                unsigned curIdx = pe.llStart;
+                                llvals[vid] = reconstruct_from_flat_leaves(builder, lty, llfn, curIdx);
+                            } else if (pe.llStart < llfn->arg_size()) {
+                                llvm::Value* argV = llfn->getArg(pe.llStart);
+                                if (pe.isIndirect && argV->getType()->isPointerTy() && go_type_uses_indirect_param(mod, lty)) {
+                                    callSRetSlot[vid] = argV;
+                                    if (sretNeedsVal[vid]) {
+                                        llvals[vid] = builder.CreateLoad(lty, argV);
+                                    }
+                                } else {
+                                    llvals[vid] = argV;
+                                }
+                            }
+                            break;
+                        }
                         unsigned argIdx = static_cast<unsigned>(wv.aux_int) + (fnSRetTy ? 1u : 0u);
                         if (wv.aux_int >= 0 && static_cast<size_t>(argIdx) < llfn->arg_size()) {
                             llvm::Value* argV = llfn->getArg(argIdx);
@@ -2294,6 +2346,36 @@ int llgo2_compile_unit(llgo2_session* sess,
                         builder.CreateRet(llvm::Constant::getNullValue(llfn->getReturnType()));
                     }
                     break;
+                case TermSwitch: {
+                    llvm::Value* sv = (wb.cond != kNoValue) ? llvals[wb.cond] : nullptr;
+                    auto* wordTy = ul.wordIntTy();
+                    if (!sv) {
+                        sv = llvm::ConstantInt::get(wordTy, 0);
+                    } else if (!sv->getType()->isIntegerTy()) {
+                        sv = ul.coerceValue(builder, sv, wordTy, ul.isUnsignedType(wf.values[wb.cond].type));
+                    }
+                    auto* scrutIntTy = llvm::cast<llvm::IntegerType>(sv->getType());
+                    auto* defBB = !wb.succs.empty() ? entryBBs[wb.succs[0]] : nullptr;
+                    if (!defBB) {
+                        builder.CreateUnreachable();
+                        break;
+                    }
+                    auto* sw = builder.CreateSwitch(sv, defBB, static_cast<unsigned>(wb.switch_keys.size()));
+                    std::unordered_set<uint64_t> seenKeys;
+                    seenKeys.reserve(wb.switch_keys.size());
+                    for (size_t k = 0; k < wb.switch_keys.size() && k < wb.switch_targets.size(); k++) {
+                        auto* ci = llvm::ConstantInt::get(scrutIntTy, static_cast<uint64_t>(wb.switch_keys[k]), false);
+                        uint64_t norm = ci->getZExtValue();
+                        if (!seenKeys.insert(norm).second) {
+                            continue;
+                        }
+                        uint32_t tgtIdx = wb.switch_targets[k];
+                        if (tgtIdx < n_blks) {
+                            sw->addCase(ci, entryBBs[tgtIdx]);
+                        }
+                    }
+                    break;
+                }
                 case TermUnreachable:
                     builder.CreateUnreachable();
                     break;
@@ -2316,7 +2398,19 @@ int llgo2_compile_unit(llgo2_session* sess,
                         inc = llvm::Constant::getNullValue(phi->getType());
                     }
                 }
-                phi->addIncoming(inc, predBB);
+                unsigned edgeCount = 1;
+                if (auto* swPred = llvm::dyn_cast_or_null<llvm::SwitchInst>(predBB->getTerminator())) {
+                    unsigned cnt = 0;
+                    llvm::BasicBlock* curEntry = entryBBs[wv.block];
+                    if (swPred->getDefaultDest() == curEntry) cnt++;
+                    for (auto& c : swPred->cases()) {
+                        if (c.getCaseSuccessor() == curEntry) cnt++;
+                    }
+                    if (cnt > 0) edgeCount = cnt;
+                }
+                for (unsigned ec = 0; ec < edgeCount; ec++) {
+                    phi->addIncoming(inc, predBB);
+                }
             }
         }
 

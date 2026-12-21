@@ -102,7 +102,9 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 	// avoid O(N^2) allocation on large functions (e.g. unicode/strconv inits).
 	es := escapeScratch{
 		visitedPtr:           make([]uint32, n),
+		visitedBoxed:         make([]uint32, n),
 		visitedSlot:          make([]uint32, n),
+		slotNoPtrOnly:        make([]uint32, n),
 		visitedFieldGen:      make([]uint32, n),
 		visitedFieldMask:     make([]uint64, n),
 		visitedTupleGen:      make([]uint32, n),
@@ -556,6 +558,7 @@ func runEscape(fn *mir.Func, types []hir.TypeDesc, noEscapeMask func(sym string)
 type escapeNode struct {
 	id            mir.ValueID
 	isSlot        bool  // true if node is a local stack slot holding the tracked pointer
+	noPtrOnly     bool  // true if tracked pointer is stored inside an interface box (PtrNoEscapeMask insufficient)
 	fieldIdx      int32 // >=0 if tracked pointer is stored only in fieldIdx of slot; -1 = whole slot
 	tupleSlotMask uint8 // non-zero bitmask (bits 0..3) when only specific tuple slots carry our pointer
 }
@@ -631,7 +634,9 @@ func isLoopLocalDominatedSlot(fn *mir.Func, dt **mir.DomTree, slot, storeID mir.
 
 type escapeScratch struct {
 	visitedPtr           []uint32
+	visitedBoxed         []uint32
 	visitedSlot          []uint32
+	slotNoPtrOnly        []uint32
 	visitedFieldGen      []uint32
 	visitedFieldMask     []uint64
 	visitedTupleGen      []uint32
@@ -652,7 +657,9 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 	if g == 0 {
 		for i := range es.visitedPtr {
 			es.visitedPtr[i] = 0
+			es.visitedBoxed[i] = 0
 			es.visitedSlot[i] = 0
+			es.slotNoPtrOnly[i] = 0
 			es.visitedFieldGen[i] = 0
 			es.visitedFieldMask[i] = 0
 			es.visitedTupleGen[i] = 0
@@ -666,6 +673,19 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 	es.stack = append(es.stack[:0], escapeNode{id: root, isSlot: false, fieldIdx: -1})
 	es.visitedPtr[root] = g
 
+	pushPtr := func(id mir.ValueID, noPtrOnly bool) {
+		if noPtrOnly {
+			if es.visitedBoxed[id] != g {
+				es.visitedBoxed[id] = g
+				es.stack = append(es.stack, escapeNode{id: id, isSlot: false, noPtrOnly: true, fieldIdx: -1})
+			}
+			return
+		}
+		if es.visitedPtr[id] != g {
+			es.visitedPtr[id] = g
+			es.stack = append(es.stack, escapeNode{id: id, isSlot: false, fieldIdx: -1})
+		}
+	}
 	push := func(id mir.ValueID, isSlot bool, fieldIdx int32) {
 		if isSlot {
 			if es.visitedSlot[id] == g {
@@ -687,10 +707,7 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 			es.visitedSlot[id] = g
 			es.stack = append(es.stack, escapeNode{id: id, isSlot: true, fieldIdx: -1})
 		} else {
-			if es.visitedPtr[id] != g {
-				es.visitedPtr[id] = g
-				es.stack = append(es.stack, escapeNode{id: id, isSlot: false, fieldIdx: -1})
-			}
+			pushPtr(id, false)
 		}
 	}
 	pushTuple := func(id mir.ValueID, slotMask uint8) {
@@ -749,10 +766,10 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 					if uv.Type != 0 && int(uv.Type) < len(types) && !types[uv.Type].HasPointers && types[uv.Type].Kind != hir.TypeUintptr {
 						continue
 					}
-					if cur.tupleSlotMask != 0 {
+					if cur.tupleSlotMask != 0 && es.slotNoPtrOnly[cur.id] != g {
 						pushTuple(u, cur.tupleSlotMask)
 					} else {
-						push(u, false, -1)
+						pushPtr(u, es.slotNoPtrOnly[cur.id] == g)
 					}
 					continue
 				}
@@ -768,6 +785,10 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 					}
 					if cur.tupleSlotMask != 0 && uv.AuxInt >= 0 && uv.AuxInt < 4 && (cur.tupleSlotMask&(uint8(1)<<uint(uv.AuxInt))) == 0 {
 						continue
+					}
+					if es.slotNoPtrOnly[cur.id] == g && es.slotNoPtrOnly[u] != g {
+						es.slotNoPtrOnly[u] = g
+						es.visitedSlot[u] = 0
 					}
 					push(u, true, -1)
 					continue
@@ -874,6 +895,10 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 						// across loop iterations (zero cross-iteration aliasing).
 						if int(dst) < len(fn.Values) && fn.Values[dst].Op == mir.OpAlloc &&
 							isLoopLocalDominatedSlot(fn, &es.domTree, dst, u, uses[dst]) {
+							if cur.noPtrOnly && es.slotNoPtrOnly[dst] != g {
+								es.slotNoPtrOnly[dst] = g
+								es.visitedSlot[dst] = 0
+							}
 							push(dst, true, -1)
 							continue
 						}
@@ -886,6 +911,11 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 						if len(fargs) > 0 && int(fargs[0]) < len(fn.Values) && fn.Values[fargs[0]].Op == mir.OpAlloc {
 							fidx := int32(fn.Values[dst].AuxInt)
 							if fidx >= 0 && fidx < 64 {
+								if cur.noPtrOnly && es.slotNoPtrOnly[fargs[0]] != g {
+									es.slotNoPtrOnly[fargs[0]] = g
+									es.visitedSlot[fargs[0]] = 0
+									es.visitedFieldGen[fargs[0]] = 0
+								}
 								push(fargs[0], true, fidx)
 								continue
 							}
@@ -899,7 +929,11 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 						dst = fargs[0]
 					}
 					if int(dst) < len(fn.Values) && fn.Values[dst].Op == mir.OpAlloc {
-						if cur.tupleSlotMask != 0 && dst == args[0] {
+						if cur.noPtrOnly && es.slotNoPtrOnly[dst] != g {
+							es.slotNoPtrOnly[dst] = g
+							es.visitedSlot[dst] = 0
+						}
+						if cur.tupleSlotMask != 0 && dst == args[0] && !cur.noPtrOnly {
 							pushSlotTuple(dst, cur.tupleSlotMask)
 						} else {
 							push(dst, true, -1)
@@ -916,7 +950,7 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 					continue
 				}
 				// Derived interior pointer, subslice, or unsafe slice/string view: follow its uses transitively.
-				push(u, false, -1)
+				pushPtr(u, cur.noPtrOnly)
 				continue
 			case mir.OpConvert:
 				// Pointer-to-pointer conversions (e.g. *T -> unsafe.Pointer -> *U)
@@ -926,7 +960,7 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 				if uv.Type != 0 && int(uv.Type) < len(types) {
 					dk := types[uv.Type].Kind
 					if dk == hir.TypePointer || dk == hir.TypeUnsafePtr {
-						push(u, false, -1)
+						pushPtr(u, cur.noPtrOnly)
 						continue
 					}
 					srcTid := fn.Values[cur.id].Type
@@ -934,13 +968,13 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 						sk := types[srcTid].Kind
 						if dk == hir.TypeString && sk == hir.TypeSlice {
 							if (uv.Flags & mir.FlagStackSlice) != 0 {
-								push(u, false, -1)
+								pushPtr(u, cur.noPtrOnly)
 							}
 							continue
 						}
 						if dk == hir.TypeSlice && sk == hir.TypeString {
 							if (uv.Flags & mir.FlagZeroCopyBytes) != 0 {
-								push(u, false, -1)
+								pushPtr(u, cur.noPtrOnly)
 							}
 							continue
 						}
@@ -954,7 +988,7 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 					continue
 				}
 				if len(args) >= 1 && args[0] == cur.id && !cur.isSlot {
-					push(u, false, -1)
+					pushPtr(u, cur.noPtrOnly)
 					continue
 				}
 				return true
@@ -965,12 +999,14 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 				if inLoop {
 					return true
 				}
-				push(u, false, -1)
+				pushPtr(u, cur.noPtrOnly)
 				continue
 			case mir.OpMakeInterface:
-				// Boxing into an interface only escapes if the resulting interface escapes.
+				// Boxing into an interface stores cur inside the interface box (content level):
+				// a PtrNoEscapeMask-only callee may still leak boxed content (e.g. binary.Write
+				// leaking a boxed []byte via w.Write), so require full NoEscapeMask downstream.
 				if len(args) >= 1 && args[0] == cur.id {
-					push(u, false, -1)
+					pushPtr(u, true)
 					continue
 				}
 				continue
@@ -991,7 +1027,7 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 						continue
 					}
 				}
-				push(u, false, -1)
+				pushPtr(u, cur.noPtrOnly)
 				continue
 			case mir.OpExtractTuple, mir.OpFieldExtract:
 				// Follow extracted pointer/interface/slice element from a tuple or value struct.
@@ -1004,7 +1040,7 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 					if uv.Type != 0 && int(uv.Type) < len(types) && !types[uv.Type].HasPointers && types[uv.Type].Kind != hir.TypeUintptr {
 						continue
 					}
-					push(u, false, -1)
+					pushPtr(u, cur.noPtrOnly)
 					continue
 				}
 				continue
@@ -1024,8 +1060,8 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 						}
 					}
 				}
-				if overflow {
-					push(u, false, -1)
+				if overflow || cur.noPtrOnly {
+					pushPtr(u, cur.noPtrOnly)
 				} else if slotMask != 0 {
 					pushTuple(u, slotMask)
 				}
@@ -1069,7 +1105,7 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 					if k < 64 && (mask&(uint64(1)<<uint(k))) != 0 {
 						continue
 					}
-					if k < 64 && (ptrOnlyMask&(uint64(1)<<uint(k))) != 0 {
+					if !cur.noPtrOnly && k < 64 && (ptrOnlyMask&(uint64(1)<<uint(k))) != 0 {
 						continue
 					}
 					if !inLoop && k < 64 && (retMask&(uint64(1)<<uint(k))) != 0 {
@@ -1093,8 +1129,8 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 				}
 				if !escapesInCall {
 					if flowsToRet {
-						if retSlotUnknown || retSlotBits == 0 {
-							push(u, false, -1)
+						if retSlotUnknown || retSlotBits == 0 || cur.noPtrOnly {
+							pushPtr(u, cur.noPtrOnly)
 						} else {
 							pushTuple(u, retSlotBits)
 						}
@@ -1117,7 +1153,7 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 					if (cmask & ((uint64(1) << 0) | (uint64(1) << 63))) == 0 {
 						return true
 					}
-					push(u, false, -1)
+					pushPtr(u, cur.noPtrOnly)
 					continue
 				}
 				continue
@@ -1149,6 +1185,9 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 					if args[k] != cur.id {
 						continue
 					}
+					if cur.noPtrOnly {
+						cptrMask = 0
+					}
 					if k < 64 && ((cmask|cptrMask)&(uint64(1)<<uint(k))) != 0 {
 						continue
 					}
@@ -1161,7 +1200,7 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 				}
 				if !escapesInClosure {
 					if flowsToRet {
-						push(u, false, -1)
+						pushPtr(u, cur.noPtrOnly)
 					}
 					continue
 				}
@@ -1245,7 +1284,10 @@ func (es *escapeScratch) valueEscapes(fn *mir.Func, types []hir.TypeDesc, root m
 				}
 				if es.ifaceEscSummary != nil {
 					isum := es.ifaceEscSummary(uv.AuxSym, dataEnd)
-					safeMask := isum.NoEscapeMask | isum.PtrNoEscapeMask
+					safeMask := isum.NoEscapeMask
+					if !cur.noPtrOnly {
+						safeMask |= isum.PtrNoEscapeMask
+					}
 					if safeMask != 0 {
 						esc := false
 						for k := 0; k < dataEnd; k++ {

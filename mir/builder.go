@@ -492,7 +492,7 @@ func (mb *mirBuilder) tryInlineOpenDefer(e *hir.Expr) (calleeBody *hir.FuncBody,
 			}
 			st := &list[i]
 			switch st.Kind {
-			case hir.StmtDefer, hir.StmtGoto, hir.StmtLabel:
+			case hir.StmtDefer, hir.StmtGoto, hir.StmtLabel, hir.StmtSwitch:
 				valid = false
 				return
 			case hir.StmtAssign:
@@ -1151,6 +1151,23 @@ func (mb *mirBuilder) lowerStmts(stmts []hir.Stmt) {
 			if tgt, ok := mb.labelBlocks[s.Label]; ok {
 				mb.fn.SetJump(mb.curBlock, tgt)
 			}
+
+		case hir.StmtSwitch:
+			scrut := mb.lowerExpr(&s.Expr)
+			defBlk, okDef := mb.labelBlocks[s.Label]
+			if !okDef {
+				mb.fn.Blocks[mb.curBlock].Term = TermUnreachable
+				break
+			}
+			keys := make([]int64, 0, len(s.SwitchCases))
+			targets := make([]BlockID, 0, len(s.SwitchCases))
+			for _, sc := range s.SwitchCases {
+				if tgt, ok := mb.labelBlocks[sc.Label]; ok {
+					keys = append(keys, sc.Val)
+					targets = append(targets, tgt)
+				}
+			}
+			mb.fn.SetSwitch(mb.curBlock, scrut, defBlk, keys, targets)
 
 		case hir.StmtDefer:
 			if s.Cond.Kind == hir.ExprInvalid && s.Expr.Kind == hir.ExprInvalid {

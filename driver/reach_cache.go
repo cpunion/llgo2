@@ -198,7 +198,7 @@ func computeReachCacheKey(targetFP string, optLevel uint8, sharedStd bool, pkgs 
 		for i := range stmts {
 			s := &stmts[i]
 			switch s.Kind {
-			case hir.StmtGo, hir.StmtChanSend, hir.StmtYield, hir.StmtFor, hir.StmtDefer, hir.StmtReallocLocal:
+			case hir.StmtGo, hir.StmtChanSend, hir.StmtYield, hir.StmtFor, hir.StmtDefer, hir.StmtReallocLocal, hir.StmtSwitch:
 				writeU32(uint32(s.Kind))
 			}
 			hashExpr(&s.Target)
@@ -223,7 +223,7 @@ func computeReachCacheKey(targetFP string, optLevel uint8, sharedStd bool, pkgs 
 		writeStr(pkg.Str(fs.Name))
 		writeU32(uint32(fs.Flags))
 		if (fs.Flags & hir.FlagHasBody) != 0 {
-			if body, err := entryReader.DecodeBody(fs.ID); err == nil && body != nil {
+			if body, err := entryReader.DecodeBodyTransient(fs.ID); err == nil && body != nil {
 				if (fs.Flags & hir.FlagIsInit) != 0 {
 					// Include exact statement count for init pruning indices.
 					writeU32(uint32(len(body.Stmts)))

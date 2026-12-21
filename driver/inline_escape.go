@@ -68,6 +68,31 @@ func seedStdlibPtrNoEscapeMasks(m map[string]uint64) {
 	if _, exists := m["reflect.memmove"]; !exists {
 		m["reflect.memmove"] = (1 << 0) | (1 << 1)
 	}
+	// encoding/binary.Write(w, order, data): matches cmd/compile `leaking param content: data`
+	// (reflect.ValueOf uses unsafe.Pointer(&data) internally, never retaining the interface box
+	// itself; only slice content like []byte passed to w.Write may leak).
+	if _, exists := m["encoding/binary.Write"]; !exists {
+		m["encoding/binary.Write"] = 1 << 2
+	}
+}
+
+func seedStdlibRetainedNoEscapeMasks(m map[string]uint64) {
+	// encoding/binary.{Read,Decode,Encode,Append,Size} only inspect data via reflect.ValueOf
+	// (whose internal unpackEface uses unsafe.Pointer) and never retain data or its contents
+	// past return — matching Go cmd/compile's `data does not escape`.
+	for _, sym := range []string{
+		"encoding/binary.Read",
+		"encoding/binary.Decode",
+		"encoding/binary.Encode",
+		"encoding/binary.Append",
+	} {
+		if _, exists := m[sym]; !exists {
+			m[sym] = 1 << 2
+		}
+	}
+	if _, exists := m["encoding/binary.Size"]; !exists {
+		m["encoding/binary.Size"] = 1 << 0
+	}
 }
 
 func solveEscCandsNoEscape(escCands []escCandidate, out map[string]uint64, outRetAlias map[string]uint64, outEnvFields map[string]uint64, outSummaries map[string]pass.FuncEscapeSummary) {
@@ -96,6 +121,14 @@ func solveEscCandsNoEscape(escCands []escCandidate, out map[string]uint64, outRe
 		if sym != "internal/abi.NoEscape" && sym != "runtime.noescape" {
 			optNoSelfPtr[sym] = m
 		}
+	}
+	seededNoEsc := make(map[string]uint64, 8)
+	seedStdlibRetainedNoEscapeMasks(seededNoEsc)
+	for sym, m := range seededNoEsc {
+		optMasks[sym] |= m
+		optNonHeapMasks[sym] |= m
+		optPtrNoEsc[sym] |= m
+		optNoSelfPtr[sym] |= m
 	}
 	seededPtrNoEsc := make(map[string]uint64, 8)
 	seedStdlibPtrNoEscapeMasks(seededPtrNoEsc)
@@ -143,7 +176,11 @@ func solveEscCandsNoEscape(escCands []escCandidate, out map[string]uint64, outRe
 		optPtrNoEsc[ec.sym] = allMask &^ (uint64(1) << 63)
 		optNoSelfPtr[ec.sym] = allMask &^ (uint64(1) << 63)
 		optReadOnly[ec.sym] = allMask &^ (uint64(1) << 63)
-		for _, callee := range collectHIRDirectCallees(ec.pkg, ec.body) {
+		body := ec.decodeBody()
+		if body == nil {
+			continue
+		}
+		for _, callee := range collectHIRDirectCallees(ec.pkg, body) {
 			callers[callee] = append(callers[callee], i)
 		}
 		worklist = append(worklist, i)
@@ -164,9 +201,14 @@ func solveEscCandsNoEscape(escCands []escCandidate, out map[string]uint64, outRe
 		if cur == 0 && curNH == 0 && curPtr == 0 && curNSP == 0 && curRO == 0 && (!hasEF || (curEF == 0 && curEV == 0)) {
 			continue
 		}
-		res := computeHIRNoEscapeMask(ec.pkg, ec.fs, ec.body, optMasks, optNonHeapMasks, optRetSlots, optPtrNoEsc, optNoSelfPtr, optReadOnly, optEnvFields, optEnvValFields)
-		next := cur & res.noEsc
-		nextNH := curNH & res.nonHeap
+		body := ec.decodeBody()
+		if body == nil {
+			continue
+		}
+		res := computeHIRNoEscapeMask(ec.pkg, ec.fs, body, optMasks, optNonHeapMasks, optRetSlots, optPtrNoEsc, optNoSelfPtr, optReadOnly, optEnvFields, optEnvValFields)
+		sNoEsc := seededNoEsc[ec.sym]
+		next := (cur & res.noEsc) | sNoEsc
+		nextNH := (curNH & res.nonHeap) | sNoEsc
 		var nextRS [4]uint64
 		rsChanged := false
 		for r := 0; r < 4; r++ {
@@ -175,8 +217,8 @@ func solveEscCandsNoEscape(escCands []escCandidate, out map[string]uint64, outRe
 				rsChanged = true
 			}
 		}
-		nextPtr := (curPtr & res.ptrNoEsc) | seededPtrNoEsc[ec.sym]
-		nextNSP := (curNSP & res.noSelfPtr) | seededPtrNoEsc[ec.sym]
+		nextPtr := (curPtr & res.ptrNoEsc) | seededPtrNoEsc[ec.sym] | sNoEsc
+		nextNSP := (curNSP & res.noSelfPtr) | seededPtrNoEsc[ec.sym] | sNoEsc
 		nextRO := curRO & res.readOnly
 		changed := next != cur || nextNH != curNH || rsChanged || nextPtr != curPtr || nextNSP != curNSP || nextRO != curRO
 		if changed {
@@ -321,11 +363,7 @@ func computePackageNoEscapeMasks(reader *hir.Reader, keepFuncs map[hir.FuncID]bo
 		if fs.LinkNamespace != directive.LinkGo || fs.BuiltinOp != directive.BuiltinNone {
 			continue
 		}
-		body, err := reader.DecodeBody(fs.ID)
-		if err != nil || body == nil {
-			continue
-		}
-		escCands = append(escCands, escCandidate{sym: sym, pkg: reader.Pkg, fs: fs, body: body})
+		escCands = append(escCands, escCandidate{sym: sym, pkg: reader.Pkg, reader: reader, fs: fs})
 	}
 	solveEscCandsNoEscape(escCands, out, outRet, outEnv, outSum)
 	return out, outRet, outEnv, outSum

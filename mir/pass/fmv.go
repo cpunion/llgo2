@@ -182,7 +182,7 @@ func outlineFMVInFunc(fn *mir.Func, pkg *hir.Package, ptrTid hir.TypeID, spec *t
 					hasRetVal = true
 					retType = fn.Values[cb.RetVal].Type
 				}
-			} else if cb.Term == mir.TermJump || cb.Term == mir.TermBranch {
+			} else if cb.Term == mir.TermJump || cb.Term == mir.TermBranch || cb.Term == mir.TermSwitch {
 				for _, s := range cb.Succs {
 					if !region[s] {
 						region[s] = true
@@ -269,7 +269,7 @@ func outlineFMVInFunc(fn *mir.Func, pkg *hir.Package, ptrTid hir.TypeID, spec *t
 					addLiveIn(args[k])
 				}
 			}
-			if rb.Term == mir.TermBranch {
+			if rb.Term == mir.TermBranch || rb.Term == mir.TermSwitch {
 				addLiveIn(rb.Cond)
 			} else if rb.Term == mir.TermReturn {
 				addLiveIn(rb.RetVal)
@@ -380,6 +380,12 @@ func outlineFMVInFunc(fn *mir.Func, pkg *hir.Package, ptrTid hir.TypeID, spec *t
 				cf.SetJump(newB, blkMap[origB.Succs[0]])
 			case mir.TermBranch:
 				cf.SetBranch(newB, mapArg(origB.Cond, false), blkMap[origB.Succs[0]], blkMap[origB.Succs[1]])
+			case mir.TermSwitch:
+				tgts := make([]mir.BlockID, len(origB.SwitchTargets))
+				for k, t := range origB.SwitchTargets {
+					tgts[k] = blkMap[t]
+				}
+				cf.SetSwitch(newB, mapArg(origB.Cond, false), blkMap[origB.Succs[0]], origB.SwitchKeys, tgts)
 			case mir.TermReturn:
 				rv := mir.NoValue
 				if origB.RetVal != mir.NoValue {

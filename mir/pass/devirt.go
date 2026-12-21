@@ -74,9 +74,11 @@ func findReadOnlyPtrType(pkg *hir.Package) hir.TypeID {
 	return fallback
 }
 
-// runDevirt rewrites dynamic OpIfaceInvoke calls into direct OpCall when either:
+// runDevirt rewrites dynamic OpIfaceInvoke calls into direct OpCall when:
 //  1. Local devirt: the interface receiver originates from a known OpMakeInterface, OR
-//  2. Closed-world RTA devirt: uniqueIfaceImpl proves there is a single reachable
+//  2. Modular factory devirt: the receiver originates from a call to a factory
+//     function whose returns all wrap the exact same concrete pointer/direct-iface type, OR
+//  3. Closed-world RTA devirt: uniqueIfaceImpl proves there is a single reachable
 //     concrete method implementation across the entire program (preserving the
 //     exact Go nil-interface check via OpNilCheck + data extraction via OpFieldExtract).
 //
@@ -84,10 +86,12 @@ func findReadOnlyPtrType(pkg *hir.Package) hir.TypeID {
 //
 //	OpMakeInterface: AuxSym = "<pkg>.<ConcreteType>" (or "<pkg>.(*ConcreteType)"), AuxInt = vtableIdx, arg0 = concreteVal
 //	OpIfaceInvoke:   AuxSym = "<MethodName>", AuxInt = slotIdx, arg0 = ifaceVal, arg1.. = call args, last = mem
-func runDevirt(fn *mir.Func, pkg *hir.Package, uniqueIfaceImpl func(string) string, stats *Stats) {
-	// Map local stack slots storing a single known OpMakeInterface or OpMakeClosure value.
+func runDevirt(fn *mir.Func, pkg *hir.Package, uniqueIfaceImpl func(string) string, factoryIfaceMethod func(string, string) string, stats *Stats) {
+	// Map local stack slots storing a single known OpMakeInterface, OpCall, or OpMakeClosure value.
 	slotConcrete := make(map[mir.ValueID]mir.ValueID)
 	slotMulti := make(map[mir.ValueID]bool)
+	slotCallSym := make(map[mir.ValueID]string)
+	slotCallMulti := make(map[mir.ValueID]bool)
 	slotClosure := make(map[mir.ValueID]mir.ValueID)
 	slotClosureMulti := make(map[mir.ValueID]bool)
 	for i := range fn.Values {
@@ -108,6 +112,15 @@ func runDevirt(fn *mir.Func, pkg *hir.Package, uniqueIfaceImpl func(string) stri
 			}
 		} else {
 			slotMulti[dst] = true
+		}
+		if int(val) < len(fn.Values) && fn.Values[val].Op == mir.OpCall && fn.Values[val].AuxSym != "" {
+			if prev, exists := slotCallSym[dst]; exists && prev != fn.Values[val].AuxSym {
+				slotCallMulti[dst] = true
+			} else {
+				slotCallSym[dst] = fn.Values[val].AuxSym
+			}
+		} else {
+			slotCallMulti[dst] = true
 		}
 		if int(val) < len(fn.Values) && fn.Values[val].Op == mir.OpMakeClosure && fn.Values[val].AuxSym != "" {
 			if _, exists := slotClosure[dst]; exists {
@@ -183,12 +196,21 @@ func runDevirt(fn *mir.Func, pkg *hir.Package, uniqueIfaceImpl func(string) stri
 		recv := args[0]
 		mkID := resolveMakeInterface(fn, recv, slotConcrete, slotMulti)
 		if mkID == mir.NoValue {
-			// Closed-world RTA monomorphic devirtualization: rewrite to direct OpCall
-			// while preserving the Go nil-interface check (tab != nil) and extracting
-			// iface.data (field 1) as the receiver pointer.
-			if uniqueIfaceImpl != nil && pkg != nil && int(recv) < origNVals && v.AuxInt >= 0 {
+			// Modular factory devirt (e.g. h := sha256.New()) or closed-world RTA
+			// monomorphic devirt: rewrite to direct OpCall while preserving the Go
+			// nil-interface check (tab != nil) and extracting iface.data (field 1).
+			if (factoryIfaceMethod != nil || uniqueIfaceImpl != nil) && pkg != nil && int(recv) < origNVals && v.AuxInt >= 0 {
 				if key := CanonicalIfaceSlotKey(pkg, fn.Values[recv].Type, int(v.AuxInt)); key != "" {
-					if targetSym := uniqueIfaceImpl(key); targetSym != "" {
+					var targetSym string
+					if factoryIfaceMethod != nil {
+						if callSym := resolveCallSym(fn, recv, slotCallSym, slotCallMulti); callSym != "" {
+							targetSym = factoryIfaceMethod(callSym, key)
+						}
+					}
+					if targetSym == "" && uniqueIfaceImpl != nil {
+						targetSym = uniqueIfaceImpl(key)
+					}
+					if targetSym != "" {
 						if !checkedRawPtr {
 							rawPtrTid = findReadOnlyPtrType(pkg)
 							checkedRawPtr = true
@@ -324,6 +346,26 @@ func resolveMakeInterface(fn *mir.Func, id mir.ValueID, slotConcrete map[mir.Val
 	return mir.NoValue
 }
 
+func resolveCallSym(fn *mir.Func, id mir.ValueID, slotCallSym map[mir.ValueID]string, slotCallMulti map[mir.ValueID]bool) string {
+	if int(id) >= len(fn.Values) {
+		return ""
+	}
+	v := &fn.Values[id]
+	if v.Op == mir.OpCall && v.AuxSym != "" {
+		return v.AuxSym
+	}
+	if v.Op == mir.OpLoad {
+		args := fn.ValueArgs(id)
+		if len(args) >= 1 {
+			slot := args[0]
+			if !slotCallMulti[slot] {
+				return slotCallSym[slot]
+			}
+		}
+	}
+	return ""
+}
+
 // runIntrinsics recognizes portable standard-library math/bit operations and
 // lowers direct OpCall nodes into hardware-mapped OpIntrinsic nodes so LLVM
 // emits single native instructions (e.g. ARM64 fsqrt / clz / rbit / rev).
@@ -354,11 +396,19 @@ func matchHardwareIntrinsic(sym string) (string, bool) {
 		return "llvm.ceil", true
 	case "math.Trunc":
 		return "llvm.trunc", true
-	case "math/bits.OnesCount64", "math/bits.OnesCount32", "math/bits.OnesCount16", "math/bits.OnesCount8":
+	case "math/bits.OnesCount", "math/bits.OnesCount64", "math/bits.OnesCount32", "math/bits.OnesCount16", "math/bits.OnesCount8",
+		"internal/runtime/sys.OnesCount64":
 		return "llvm.ctpop", true
-	case "math/bits.ReverseBytes64", "math/bits.ReverseBytes32", "math/bits.ReverseBytes16":
+	case "math/bits.TrailingZeros", "math/bits.TrailingZeros64", "math/bits.TrailingZeros32", "math/bits.TrailingZeros16", "math/bits.TrailingZeros8",
+		"internal/runtime/sys.TrailingZeros64", "internal/runtime/sys.TrailingZeros32", "internal/runtime/sys.TrailingZeros8":
+		return "llvm.cttz", true
+	case "math/bits.LeadingZeros", "math/bits.LeadingZeros64", "math/bits.LeadingZeros32", "math/bits.LeadingZeros16", "math/bits.LeadingZeros8",
+		"internal/runtime/sys.LeadingZeros64", "internal/runtime/sys.LeadingZeros8":
+		return "llvm.ctlz", true
+	case "math/bits.ReverseBytes", "math/bits.ReverseBytes64", "math/bits.ReverseBytes32", "math/bits.ReverseBytes16",
+		"internal/runtime/sys.Bswap64", "internal/runtime/sys.Bswap32":
 		return "llvm.bswap", true
-	case "math/bits.Reverse64", "math/bits.Reverse32", "math/bits.Reverse16", "math/bits.Reverse8":
+	case "math/bits.Reverse", "math/bits.Reverse64", "math/bits.Reverse32", "math/bits.Reverse16", "math/bits.Reverse8":
 		return "llvm.bitreverse", true
 	}
 	return "", false

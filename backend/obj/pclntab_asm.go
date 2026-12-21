@@ -2,6 +2,7 @@ package obj
 
 import (
 	"crypto/sha256"
+	"debug/elf"
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -33,13 +34,13 @@ func EnsurePCLNObj(objPath, goos, goarch, triple, tmpDir string) (string, bool, 
 	if (goos != "darwin" && goos != "linux" && goos != "windows") || !strings.HasSuffix(objPath, ".o") {
 		return "", false, nil
 	}
-	sidecarSuffix := ".pcln4.o"
+	sidecarSuffix := ".pcln7.o"
 	if goos == "linux" || goos == "windows" {
-		sidecarSuffix = ".pcln5.side.o"
+		sidecarSuffix = ".pcln7.side.o"
 	}
 	embPath := ""
 	if goos == "linux" {
-		embPath = objPath + ".pcln5.emb.o"
+		embPath = objPath + ".pcln7.emb.o"
 		if _, err := os.Stat(embPath); err == nil {
 			return embPath, true, nil
 		}
@@ -55,13 +56,23 @@ func EnsurePCLNObj(objPath, goos, goarch, triple, tmpDir string) (string, bool, 
 
 	var parsed *objPCLN
 	var err error
-	switch goos {
-	case "darwin":
-		parsed, err = extractMachoObjPCLN(objPath)
-	case "linux":
-		parsed, err = extractELFObjPCLN(objPath)
-	case "windows":
-		parsed, err = extractPEObjPCLN(objPath)
+	if data, rerr := os.ReadFile(objPath + ".pcln"); rerr == nil {
+		if pre, ok := decodeObjPCLN(data); ok && len(pre.funcs) > 0 {
+			parsed = pre
+			if goos == "linux" {
+				populateELFSymIndices(objPath, parsed)
+			}
+		}
+	}
+	if parsed == nil {
+		switch goos {
+		case "darwin":
+			parsed, err = extractMachoObjPCLN(objPath)
+		case "linux":
+			parsed, err = extractELFObjPCLN(objPath)
+		case "windows":
+			parsed, err = extractPEObjPCLN(objPath)
+		}
 	}
 	if err != nil || parsed == nil || len(parsed.funcs) == 0 {
 		_ = fsutil.WriteAtomic(emptySentinel, nil)
@@ -177,4 +188,37 @@ func EnsurePCLNObj(objPath, goos, goarch, triple, tmpDir string) (string, bool, 
 		return "", false, err
 	}
 	return sidecarPath, false, nil
+}
+
+// populateELFSymIndices fills ELF section and symbol-table indices for
+// precomputed .pcln entries loaded from <obj>.pcln (e.g. Kova backend).
+func populateELFSymIndices(objPath string, p *objPCLN) {
+	ef, err := elf.Open(objPath)
+	if err != nil {
+		return
+	}
+	defer ef.Close()
+	esyms, err := ef.Symbols()
+	if err != nil {
+		return
+	}
+	type symLoc struct {
+		sect elf.SectionIndex
+		idx  uint32
+	}
+	byName := make(map[string]symLoc, len(esyms))
+	for k, s := range esyms {
+		if elf.ST_BIND(s.Info) == elf.STB_LOCAL || s.Section == elf.SHN_UNDEF || s.Section >= elf.SHN_LORESERVE {
+			continue
+		}
+		if s.Name != "" {
+			byName[s.Name] = symLoc{sect: s.Section, idx: uint32(k + 1)}
+		}
+	}
+	for i := range p.funcs {
+		if loc, ok := byName[p.funcs[i].sym]; ok {
+			p.funcs[i].sect = loc.sect
+			p.funcs[i].symIdx = loc.idx
+		}
+	}
 }

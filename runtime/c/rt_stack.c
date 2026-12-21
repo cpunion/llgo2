@@ -273,12 +273,15 @@ LLGO2_RT_DEF int64_t llgo2_walk_fp_spliced(uintptr_t fp, uintptr_t stack_lo, uin
         bool inlined_defer = (cs_raw_dfp & 1u) != 0u;
         if (cs && cs->active && dfp != 0u && next_fp == dfp &&
             cs->ex && cs->ex->snap_pcs && cs->ex->snap_len > 0) {
-            n = pcln_splice_panic_snap(buf, n, cap, dfp, ret_pc, inlined_defer, false,
-                                       cs->ex->snap_pcs, cs->ex->snap_fps, cs->ex->snap_len);
-            cs = cs->prev;
-            prev_fp = fp;
-            fp = next_fp;
-            continue;
+            llgo2_eh_ensure_snap_trimmed(cs->ex);
+            if (cs->ex->snap_len > 0) {
+                n = pcln_splice_panic_snap(buf, n, cap, dfp, ret_pc, inlined_defer, false,
+                                           cs->ex->snap_pcs, cs->ex->snap_fps, cs->ex->snap_len);
+                cs = cs->prev;
+                prev_fp = fp;
+                fp = next_fp;
+                continue;
+            }
         }
 #elif defined(_WIN32)
         const uintptr_t* snap_pcs = NULL;
@@ -461,11 +464,46 @@ int64_t __llgo2_backtrace_raw(uintptr_t* buf, int64_t cap) {
 #endif
 }
 
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+// Overridden to 1 by backends whose prologue omits frame-pointer chaining (e.g. Kova 1.3.4).
+__attribute__((weak)) int __llgo2_use_dwarf_bt = 0;
+
+typedef struct {
+    uintptr_t* buf;
+    int64_t cap;
+    int64_t n;
+    int64_t skip;
+    bool filter;
+} llgo2_uw_bt_ctx;
+
+static _Unwind_Reason_Code llgo2_uw_bt_cb(struct _Unwind_Context* ctx, void* arg) {
+    llgo2_uw_bt_ctx* st = (llgo2_uw_bt_ctx*)arg;
+    if (st->skip > 0) {
+        st->skip--;
+        return _URC_NO_REASON;
+    }
+    uintptr_t ip = _Unwind_GetIP(ctx);
+    if (ip == 0) return _URC_END_OF_STACK;
+    if (st->n >= st->cap) return _URC_END_OF_STACK;
+    if (!st->filter || !llgo2_is_skippable_rt_pc(ip)) {
+        st->buf[st->n++] = ip;
+    }
+    return (st->n >= st->cap) ? _URC_END_OF_STACK : _URC_NO_REASON;
+}
+#endif
+
 __attribute__((noinline))
 int64_t __llgo2_backtrace(uintptr_t* buf, int64_t cap) {
     if (!buf || cap <= 0) return 0;
     // Ensure pcln table is initialized once outside STW so wrapper/trampoline filtering is O(log N) lock-free.
     llgo2_pcln_ensure_init();
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+    if (__builtin_expect(__llgo2_use_dwarf_bt != 0, 0)) {
+        llgo2_uw_bt_ctx st = { buf, cap, 0, 1, true };
+        _Unwind_Backtrace(llgo2_uw_bt_cb, &st);
+        if (st.n > 0) return st.n;
+    }
+#endif
 #if defined(_WIN32) && defined(__x86_64__)
     // Prevent sibling tail-call optimization so __llgo2_backtrace stays on the
     // Win64 SEH stack for skip_top=1.

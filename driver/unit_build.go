@@ -26,6 +26,11 @@ func coroDebugWriter(envKey string) io.Writer {
 }
 
 func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, optLevel int, pruneReflect bool, keepFuncs map[hir.FuncID]bool, keepVTs map[int]bool, prunedInitStmts map[int]bool, inlineIdx *crossPkgInlineIndex, extra unitBuildExtra) (*backend.Unit, error) {
+	if reader != nil && reader.Pkg != nil {
+		localReader := *reader
+		localReader.Pkg = reader.Pkg.CloneForBuild()
+		reader = &localReader
+	}
 	unit := &backend.Unit{
 		PkgPath: reader.Pkg.Path,
 		Target:  spec,
@@ -111,13 +116,15 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				IsExternal: true,
 			})
 		} else if ex.BuiltinOp == directive.BuiltinNone {
+			sym := reader.Pkg.Str(ex.Sym)
 			fd := backend.FuncDecl{
-				Sym:           reader.Pkg.Str(ex.Sym),
-				ParamTypes:    ex.ParamTypes,
-				ResultTypes:   ex.ResultTypes,
-				LinkNamespace: ex.LinkNamespace,
-				VariadicC:     (ex.Flags & hir.FlagVariadicC) != 0,
-				IsExternal:    true,
+				Sym:                 sym,
+				ParamTypes:          ex.ParamTypes,
+				ResultTypes:         ex.ResultTypes,
+				LinkNamespace:       ex.LinkNamespace,
+				VariadicC:           (ex.Flags & hir.FlagVariadicC) != 0,
+				IsExternal:          true,
+				HasCallerIntrospect: inlineIdx != nil && inlineIdx.callerSensitive[sym],
 			}
 			if fd.VariadicC && len(fd.ParamTypes) > 0 {
 				fd.ParamTypes = fd.ParamTypes[:len(fd.ParamTypes)-1]
@@ -235,15 +242,16 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			hasClosureEnvBySym[sym] = true
 		}
 		fd := backend.FuncDecl{
-			Sym:           sym,
-			GoName:        goName,
-			ParamTypes:    fs.ParamTypes,
-			ResultTypes:   fs.ResultTypes,
-			LinkNamespace: fs.LinkNamespace,
-			VariadicC:     (fs.Flags & hir.FlagVariadicC) != 0,
-			IsExternal:    isExternal,
-			HasClosureEnv: hasEnv,
-			NoInline:      (fs.Flags & hir.FlagNoInline) != 0,
+			Sym:                 sym,
+			GoName:              goName,
+			ParamTypes:          fs.ParamTypes,
+			ResultTypes:         fs.ResultTypes,
+			LinkNamespace:       fs.LinkNamespace,
+			VariadicC:           (fs.Flags & hir.FlagVariadicC) != 0,
+			IsExternal:          isExternal,
+			HasClosureEnv:       hasEnv,
+			NoInline:            (fs.Flags & hir.FlagNoInline) != 0,
+			HasCallerIntrospect: inlineIdx != nil && inlineIdx.callerSensitive[sym],
 		}
 		if fd.VariadicC && len(fd.ParamTypes) > 0 {
 			fd.ParamTypes = fd.ParamTypes[:len(fd.ParamTypes)-1]
@@ -284,7 +292,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			}
 			unit.Funcs = append(unit.Funcs, mfn)
 		} else if !isExternal {
-			body, err := reader.DecodeBody(fs.ID)
+			body, err := reader.DecodeBodyTransient(fs.ID)
 			if err != nil {
 				return nil, err
 			}
@@ -314,7 +322,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				body = &bodyCopy
 				appliedOverrides = true
 			}
-			mfn, err := mir.BuildFuncWithResolver(reader.Pkg, fs, body, spec, reader.DecodeBody)
+			mfn, err := mir.BuildFuncWithResolver(reader.Pkg, fs, body, spec, reader.DecodeBodyTransient)
 			if err != nil {
 				return nil, err
 			}
@@ -330,7 +338,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				}
 			}
 			mfn.Name = sym
-			mfn.NoInline = (fs.Flags & hir.FlagNoInline) != 0
+			mfn.NoInline = (fs.Flags & hir.FlagNoInline) != 0 || (inlineIdx != nil && inlineIdx.callerSensitive[sym])
 			if mir.VerifyEnabled() {
 				if err := mir.Verify(mfn); err != nil {
 					return nil, fmt.Errorf("MIR verification failed for %s: %w", sym, err)
@@ -344,6 +352,9 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				pOpts.EnvFieldNoEscapeMask = inlineIdx.EnvFieldNoEscapeMask
 				pOpts.EscapeSummary = inlineIdx.EscapeSummary
 				pOpts.NoNormalSafepoint = inlineIdx.IsNoNormalSafepoint
+				if optLevel >= 2 {
+					pOpts.FactoryIfaceMethod = inlineIdx.FactoryIfaceMethod
+				}
 				if extra.disableExportedIfaceEscape {
 					pOpts.IfaceEscapeSummary = inlineIdx.IfaceEscapeSummaryUnexportedOnly
 					if optLevel >= 2 {
@@ -418,6 +429,10 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		if synthMain {
 			unit.InitSyms = append(unit.InitSyms, initSym)
 		}
+	}
+
+	if optLevel >= 2 {
+		pass.DevirtCapturedClosures(unit.Funcs, nil)
 	}
 	unit.Strings = reader.Pkg.Strings
 
@@ -733,6 +748,14 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				if _, ok := loweredMap[pkgMain]; ok {
 					unit.EntryMainIsCoro = true
 				}
+			}
+		}
+	}
+
+	if optLevel >= 2 {
+		for _, fn := range unit.Funcs {
+			if fn != nil && !fn.IsCoro && !fn.IsCoroResume && !strings.HasSuffix(fn.Name, "$rescoro") {
+				pass.HoistImmutableEnvLoads(fn)
 			}
 		}
 	}

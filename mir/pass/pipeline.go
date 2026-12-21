@@ -38,6 +38,7 @@ type Options struct {
 	EscapeSummary        func(sym string) FuncEscapeSummary                // Optional rich Go/LLGo-style interprocedural summary
 	IfaceEscapeSummary   func(methodName string, numParams int) FuncEscapeSummary // Optional closed-world interface method escape summary
 	UniqueIfaceImpl      func(ifaceSlotKey string) string                  // Optional closed-world RTA unique concrete method symbol for CanonicalIfaceSlotKey
+	FactoryIfaceMethod   func(callSym, ifaceSlotKey string) string         // Optional modular factory-return concrete method symbol (e.g. crypto/sha256.New -> *Digest)
 	NoNormalSafepoint    func(sym string) bool                             // Optional whole-program acyclic pure leaf predicate (no loops, allocs, blocking, or recursion)
 }
 
@@ -89,7 +90,7 @@ func RunFunc(fn *mir.Func, types []hir.TypeDesc, opts Options, stats *Stats) err
 		}
 	}
 	if opts.EnableDevirt {
-		runDevirt(fn, opts.Pkg, opts.UniqueIfaceImpl, stats)
+		runDevirt(fn, opts.Pkg, opts.UniqueIfaceImpl, opts.FactoryIfaceMethod, stats)
 		if opts.VerifyAfter {
 			if err := mir.Verify(fn); err != nil {
 				return err
@@ -113,7 +114,7 @@ func RunFunc(fn *mir.Func, types []hir.TypeDesc, opts Options, stats *Stats) err
 		}
 	}
 	if opts.EnableStripMin {
-		runStripMining(fn, opts.NoNormalSafepoint, stats)
+		runStripMining(fn, types, opts.NoNormalSafepoint, stats)
 		if opts.VerifyAfter {
 			if err := mir.Verify(fn); err != nil {
 				return err
@@ -129,4 +130,38 @@ func RunFunc(fn *mir.Func, types []hir.TypeDesc, opts Options, stats *Stats) err
 		}
 	}
 	return nil
+}
+
+// ProveFuncs runs bounds-check and nil-check elimination across a slice of
+// functions (e.g. after mem2reg and MIR small-function inlining expose new
+// SSA OpSliceSub lengths and inlined slice accesses).
+func ProveFuncs(funcs []*mir.Func, types []hir.TypeDesc) {
+	var stats Stats
+	for _, fn := range funcs {
+		if fn != nil {
+			runProve(fn, types, &stats)
+		}
+	}
+}
+
+// StripMineAffectedFuncs incrementally re-runs StripMining only on loops
+// overlapping affectedBlocks for each modified function.
+func StripMineAffectedFuncs(
+	funcs []*mir.Func,
+	types []hir.TypeDesc,
+	isPureLeaf func(string) bool,
+	affected map[int]map[mir.BlockID]bool,
+) int {
+	if len(affected) == 0 {
+		return 0
+	}
+	var stats Stats
+	total := 0
+	for idx, blks := range affected {
+		if idx < 0 || idx >= len(funcs) || funcs[idx] == nil || len(blks) == 0 {
+			continue
+		}
+		total += StripMineIncremental(funcs[idx], types, isPureLeaf, blks, &stats)
+	}
+	return total
 }

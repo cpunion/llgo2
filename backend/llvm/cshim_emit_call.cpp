@@ -252,6 +252,13 @@ static llvm::Value* emitDynamicLLVMIntrinsic(
             return nullptr;
         };
 
+        // Portable MIR intrinsics lowered from math/bits.{Leading,Trailing}Zeros* and
+        // internal/runtime/sys.{Leading,Trailing}Zeros* pass only the integer operand;
+        // Go defines zero input as returning bit-width (never poison), so append `i1 false`.
+        if ((intrID == llvm::Intrinsic::ctlz || intrID == llvm::Intrinsic::cttz) && callArgs.size() == 1) {
+            callArgs.push_back(llvm::ConstantInt::getFalse(ctx));
+        }
+
         intrFn = tryMatch(candRetTy, callArgs);
         // Retry common Go->LLVM scalar immarg/width normalizations (e.g. i8->i1 for ctlz/cttz/abs, i64->i32 for powi).
         if (!intrFn && !callArgs.empty()) {
@@ -1102,25 +1109,46 @@ bool emit_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv, llvm::Ty
             }
             cargs.push_back(goSRetPtr);
         }
-        for (uint16_t k = 0; k < n_call_args && (fty->isVarArg() || (k + paramOff) < fty->getNumParams()); k++) {
-            uint32_t aid = fctx.arg_of(wv, k);
-            unsigned pi = k + paramOff;
-            if (pi < fty->getNumParams()) {
-                if (wv.op == OpForeignCall && callee->getCallingConv() == llvm::CallingConv::C &&
-                    aid < wf.values.size() && wf.values[aid].type < ul.types.size() &&
-                    ul.types[wf.values[aid].type].kind == TypeSignature) {
-                    llvm::Value* rawFn = unwrapCFuncArg(fctx, callee, aid, llvals[aid], wv.op);
-                    cargs.push_back(ul.coerceValue(builder, rawFn, fty->getParamType(pi), false));
-                } else {
-                    llvm::Type* indTy = nullptr;
-                    if (callee->hasParamAttribute(pi, "llgo2-indirect-param") && aid < wf.values.size()) {
-                        indTy = ul.toLLVMType(wf.values[aid].type);
+        auto pmIt = ul.go_param_maps.find(callee);
+        if (pmIt != ul.go_param_maps.end()) {
+            const auto& pm = pmIt->second;
+            for (uint16_t k = 0; k < n_call_args && k < pm.entries.size(); k++) {
+                uint32_t aid = fctx.arg_of(wv, k);
+                const auto& pe = pm.entries[k];
+                if (pe.isFlattened) {
+                    llvm::Value* av = (aid < llvals.size()) ? llvals[aid] : nullptr;
+                    if (!av) {
+                        av = llvm::Constant::getNullValue(pe.origTy);
+                    } else if (av->getType() != pe.origTy) {
+                        av = ul.coerceValue(builder, av, pe.origTy, false);
                     }
-                    cargs.push_back(marshal_go_call_arg(fctx, aid, fty->getParamType(pi), indTy));
+                    extract_flat_leaf_values(builder, av, cargs);
+                } else {
+                    llvm::Type* indTy = pe.isIndirect ? pe.origTy : nullptr;
+                    cargs.push_back(marshal_go_call_arg(fctx, aid, fty->getParamType(pe.llStart), indTy));
                 }
-            } else {
-                llvm::Value* rawArg = unwrapCFuncArg(fctx, callee, aid, llvals[aid], wv.op);
-                cargs.push_back(promoteCVarArg(fctx, aid, rawArg));
+            }
+        } else {
+            for (uint16_t k = 0; k < n_call_args && (fty->isVarArg() || (k + paramOff) < fty->getNumParams()); k++) {
+                uint32_t aid = fctx.arg_of(wv, k);
+                unsigned pi = k + paramOff;
+                if (pi < fty->getNumParams()) {
+                    if (wv.op == OpForeignCall && callee->getCallingConv() == llvm::CallingConv::C &&
+                        aid < wf.values.size() && wf.values[aid].type < ul.types.size() &&
+                        ul.types[wf.values[aid].type].kind == TypeSignature) {
+                        llvm::Value* rawFn = unwrapCFuncArg(fctx, callee, aid, llvals[aid], wv.op);
+                        cargs.push_back(ul.coerceValue(builder, rawFn, fty->getParamType(pi), false));
+                    } else {
+                        llvm::Type* indTy = nullptr;
+                        if (callee->hasParamAttribute(pi, "llgo2-indirect-param") && aid < wf.values.size()) {
+                            indTy = ul.toLLVMType(wf.values[aid].type);
+                        }
+                        cargs.push_back(marshal_go_call_arg(fctx, aid, fty->getParamType(pi), indTy));
+                    }
+                } else {
+                    llvm::Value* rawArg = unwrapCFuncArg(fctx, callee, aid, llvals[aid], wv.op);
+                    cargs.push_back(promoteCVarArg(fctx, aid, rawArg));
+                }
             }
         }
         // Pad any missing fixed params with zero values.
@@ -1203,8 +1231,9 @@ void emit_indirect_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv,
 
     llvm::Type* sretTy = nullptr;
     std::vector<llvm::Type*> indirectTys;
+    GoParamMap paramMap;
     uint32_t sigTid = static_cast<uint32_t>(wv.aux_int);
-    auto* fty = ul.signatureToLLVMFuncType(sigTid, true, &sretTy, &indirectTys);
+    auto* fty = ul.signatureToLLVMFuncType(sigTid, true, &sretTy, &indirectTys, &paramMap);
     if (isClosure) {
         if (!wv.aux_sym.empty()) {
             if (auto it = ul.funcs_by_sym.find(wv.aux_sym);
@@ -1220,20 +1249,28 @@ void emit_indirect_call_op(FuncEmitCtx& fctx, uint32_t vid, const WireValue& wv,
 
     std::vector<llvm::Value*> cargs;
     llvm::Value* sretPtr = nullptr;
-    unsigned argBase = 1;
     if (sretTy != nullptr) {
         llvm::IRBuilder<> eb(&llfn->getEntryBlock(), llfn->getEntryBlock().begin());
         sretPtr = eb.CreateAlloca(sretTy);
         cargs.push_back(sretPtr);
-        argBase = 2;
     }
     cargs.push_back(leadingPtr ? leadingPtr : llvm::ConstantPointerNull::get(ptrTy));
     uint16_t n_args = (wv.arg_len > userArgStart + 1) ? static_cast<uint16_t>(wv.arg_len - userArgStart - 1) : 0;
-    for (uint16_t k = 0; k < n_args && (k + argBase) < fty->getNumParams(); k++) {
+    for (uint16_t k = 0; k < n_args && (1u + k) < paramMap.entries.size(); k++) {
         uint32_t aid = fctx.arg_of(wv, static_cast<uint16_t>(userArgStart + k));
-        unsigned pi = k + argBase;
-        llvm::Type* indTy = (pi < indirectTys.size()) ? indirectTys[pi] : nullptr;
-        cargs.push_back(marshal_go_call_arg(fctx, aid, fty->getParamType(pi), indTy));
+        const auto& pe = paramMap.entries[1u + k];
+        if (pe.isFlattened) {
+            llvm::Value* av = (aid < llvals.size()) ? llvals[aid] : nullptr;
+            if (!av) {
+                av = llvm::Constant::getNullValue(pe.origTy);
+            } else if (av->getType() != pe.origTy) {
+                av = ul.coerceValue(builder, av, pe.origTy, false);
+            }
+            extract_flat_leaf_values(builder, av, cargs);
+        } else {
+            llvm::Type* indTy = pe.isIndirect ? pe.origTy : nullptr;
+            cargs.push_back(marshal_go_call_arg(fctx, aid, fty->getParamType(pe.llStart), indTy));
+        }
     }
 
     llvm::CallInst* ci = builder.CreateCall(fty, fnPtr, cargs);

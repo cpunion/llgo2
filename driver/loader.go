@@ -92,6 +92,21 @@ func (pf *PackageFiles) EnsureSources() error {
 	return nil
 }
 
+// ReleaseSources drops cached Go source strings once Phase 1 parsing and API
+// export have completed so large multi-hundred-package builds do not retain raw
+// source text across Phase 2/3. Sources are re-read lazily if EnsureSources is
+// called again later.
+func (pf *PackageFiles) ReleaseSources() {
+	if !pf.lazySources || len(pf.GoDigests) == 0 {
+		return
+	}
+	if pf.loadMu != nil {
+		pf.loadMu.Lock()
+		defer pf.loadMu.Unlock()
+	}
+	pf.Sources = nil
+}
+
 // EnsureAsmFiles lazily reads only Plan 9 .s assembly files when needed.
 func (pf *PackageFiles) EnsureAsmFiles() error {
 	if len(pf.AsmFiles) > 0 || len(pf.AsmDigests) == 0 {
@@ -678,6 +693,64 @@ func normalizeGoVer(v string) string {
 	return "go" + v
 }
 
+// goVersionForDir returns the `go X.Y` language version declared by the
+// enclosing go.mod of dir when dir belongs to a separate dependency module
+// (e.g. a Go 1.24 dependency imported by a Go 1.13 root module).
+func (l *Loader) goVersionForDir(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	cleanDir := filepath.Clean(dir)
+	rootDir := ""
+	if l.Mod != nil && l.Mod.RootDir != "" {
+		rootDir = filepath.Clean(l.Mod.RootDir)
+	}
+	if rootDir != "" && (cleanDir == rootDir || strings.HasPrefix(cleanDir, rootDir+string(filepath.Separator))) {
+		return ""
+	}
+	l.dirGoVerMu.Lock()
+	if v, ok := l.dirGoVer[cleanDir]; ok {
+		l.dirGoVerMu.Unlock()
+		return v
+	}
+	l.dirGoVerMu.Unlock()
+
+	cur := cleanDir
+	foundVer := ""
+	for {
+		gm := filepath.Join(cur, "go.mod")
+		if info, err := parseGoModFile(cur); err == nil && info != nil {
+			// Check whether the file actually declares a `go` directive (parseGoModFile
+			// defaults to go1.26 when omitted, so scan quickly for an explicit `go ` line).
+			if raw, rerr := os.ReadFile(gm); rerr == nil {
+				for _, line := range strings.Split(string(raw), "\n") {
+					if idx := strings.Index(line, "//"); idx >= 0 {
+						line = line[:idx]
+					}
+					fields := strings.Fields(line)
+					if len(fields) >= 2 && fields[0] == "go" {
+						foundVer = normalizeGoVer(fields[1])
+						break
+					}
+				}
+			}
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	l.dirGoVerMu.Lock()
+	if l.dirGoVer == nil {
+		l.dirGoVer = make(map[string]string)
+	}
+	l.dirGoVer[cleanDir] = foundVer
+	l.dirGoVerMu.Unlock()
+	return foundVer
+}
+
 // Loader discovers local module packages and GOROOT standard library packages
 // in topological dependency order using pure Go 1.20 stdlib (zero x/tools dep).
 type Loader struct {
@@ -690,6 +763,8 @@ type Loader struct {
 	Exp          *exportcache.Store // Optional scan & API cache
 	ForceRuntime bool               // Force loading "runtime" even for zero-stdlib packages
 	tagFP        string
+	dirGoVerMu   sync.Mutex
+	dirGoVer     map[string]string
 }
 
 // NewLoader builds a pure-Go package graph loader for mod, goroot, and target.
@@ -1209,6 +1284,8 @@ func (l *Loader) loadSinglePackage(impPath string) (*PackageFiles, error) {
 	pkgGoVer := l.Mod.GoVersion
 	if isStd {
 		pkgGoVer = l.stdGoVersion()
+	} else if depVer := l.goVersionForDir(dir); depVer != "" {
+		pkgGoVer = depVer
 	}
 	// Fast path: when no overlays target dir and directory mtime matches cached
 	// scan entry, skip os.ReadDir, build-tag checks, and AST import parsing!
@@ -1410,6 +1487,11 @@ func llgo2WinGetProcAddressAddr() unsafe.Pointer
 					oldInLoop := "\tfor i, arg := range t.InSlice() {\n\t\tstkStep := in.addArg(arg)\n\t\tif stkStep != nil {\n\t\t\taddTypeBits(stackPtrs, stkStep.stkOff, arg)\n\t\t} else {\n\t\t\tspill = align(spill, uintptr(arg.Align()))\n\t\t\tspill += arg.Size()\n\t\t\tfor _, st := range in.stepsForValue(i) {\n\t\t\t\tif st.kind == abiStepPointer {\n\t\t\t\t\tinRegPtrs.Set(st.ireg)\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}"
 					newInLoop := "\tfor _, arg := range t.InSlice() {\n\t\tin.addInputArgSplit(arg, stackPtrs, &inRegPtrs, &spill)\n\t}"
 					pf.Sources[i].Src = strings.Replace(pf.Sources[i].Src, oldInLoop, newInLoop, 1)
+					// Both LLVM and Kova flatten small multi-element arrays (e.g. [2]int32)
+					// into scalar registers rather than forcing len>=2 arrays onto stack/sret.
+					oldArrCase := "\tcase Array:\n\t\ttt := (*arrayType)(unsafe.Pointer(t))\n\t\tswitch tt.Len {\n\t\tcase 0:\n\t\t\t// There's nothing to assign, so don't modify\n\t\t\t// a.steps but succeed so the caller doesn't\n\t\t\t// try to stack-assign this value.\n\t\t\treturn true\n\t\tcase 1:\n\t\t\treturn a.regAssign(tt.Elem, offset)\n\t\tdefault:\n\t\t\treturn false\n\t\t}"
+					newArrCase := "\tcase Array:\n\t\ttt := (*arrayType)(unsafe.Pointer(t))\n\t\tfor i := uintptr(0); i < tt.Len; i++ {\n\t\t\tif !a.regAssign(tt.Elem, offset+i*tt.Elem.Size_) {\n\t\t\t\treturn false\n\t\t\t}\n\t\t}\n\t\treturn true"
+					pf.Sources[i].Src = strings.Replace(pf.Sources[i].Src, oldArrCase, newArrCase, 1)
 				case "value.go":
 					oldCallStack := "\t\t\tcase abiStepStack:\n\t\t\t\t// Copy values to the \"stack.\"\n\t\t\t\taddr := add(stackArgs, st.stkOff, \"precomputed stack arg offset\")\n\t\t\t\tif v.flag&flagIndir != 0 {\n\t\t\t\t\ttypedmemmove(&targ.t, addr, v.ptr)\n\t\t\t\t} else {\n\t\t\t\t\t*(*unsafe.Pointer)(addr) = v.ptr\n\t\t\t\t}\n\t\t\t\t// There's only one step for a stack-allocated value.\n\t\t\t\tbreak stepsLoop"
 					newCallStack := "\t\t\tcase abiStepStack:\n\t\t\t\t// Copy values to the \"stack.\"\n\t\t\t\taddr := add(stackArgs, st.stkOff, \"precomputed stack arg offset\")\n\t\t\t\tif v.flag&flagIndir != 0 {\n\t\t\t\t\tif st.size != targ.t.Size() || st.offset != 0 {\n\t\t\t\t\t\tmemmove(addr, add(v.ptr, st.offset, \"precomputed value offset\"), st.size)\n\t\t\t\t\t\tcontinue\n\t\t\t\t\t}\n\t\t\t\t\ttypedmemmove(&targ.t, addr, v.ptr)\n\t\t\t\t} else {\n\t\t\t\t\t*(*unsafe.Pointer)(addr) = v.ptr\n\t\t\t\t}\n\t\t\t\t// There's only one step for a whole stack-allocated value.\n\t\t\t\tbreak stepsLoop"

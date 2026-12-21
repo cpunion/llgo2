@@ -104,7 +104,11 @@ static void notify_wake_coros_locked(void* lp, uint32_t notify_val) {
     while (*pp != NULL) {
         llgo2_coro* c = *pp;
         if (c->leaf_notify_lp == lp && (int32_t)(c->leaf_notify_ticket - notify_val) < 0) {
-            *pp = c->leaf_notify_next;
+            if (pp == &g_notify_coro_head) {
+                __atomic_store_n(&g_notify_coro_head, c->leaf_notify_next, __ATOMIC_RELEASE);
+            } else {
+                *pp = c->leaf_notify_next;
+            }
             c->leaf_notify_next = woken;
             woken = c;
         } else {
@@ -174,14 +178,20 @@ void __llgo2_notify_wait(void* lp, uint32_t ticket) {
     if (cur != NULL && __llgo2_tls.no_suspend_depth == 0 &&
         atomic_load_explicit(&g_gmp_active, memory_order_relaxed) != 0u) {
         llgo2_fast_lock(&g_notify_coro_mu);
-        if ((int32_t)(ticket - atomic_load_explicit(&l->notify, memory_order_acquire)) < 0) {
-            llgo2_fast_unlock(&g_notify_coro_mu);
-            return;
-        }
+        // Full seq_cst Dekker ordering with __llgo2_notify_all / __llgo2_notify_one:
+        // publish cur onto g_notify_coro_head BEFORE reading l->notify so a concurrent
+        // notifier that stores l->notify then loads g_notify_coro_head cannot miss cur.
         cur->leaf_notify_lp = lp;
         cur->leaf_notify_ticket = ticket;
         cur->leaf_notify_next = g_notify_coro_head;
-        g_notify_coro_head = cur;
+        __atomic_store_n(&g_notify_coro_head, cur, __ATOMIC_SEQ_CST);
+        if ((int32_t)(ticket - atomic_load_explicit(&l->notify, memory_order_seq_cst)) < 0) {
+            __atomic_store_n(&g_notify_coro_head, cur->leaf_notify_next, __ATOMIC_RELEASE);
+            cur->leaf_notify_next = NULL;
+            cur->leaf_notify_lp = NULL;
+            llgo2_fast_unlock(&g_notify_coro_mu);
+            return;
+        }
         coro_set_leaf_frame(cur, notify_wait_leaf_resume);
         atomic_store_explicit(&cur->wait_reason, LLGO2_WAIT_SEMACQUIRE, memory_order_release);
         atomic_store_explicit(&cur->g_state, LLGO2_G_PARKING, memory_order_release);
@@ -255,8 +265,8 @@ void __llgo2_notify_all(void* lp) {
     uint32_t w = atomic_load_explicit(&l->wait, memory_order_acquire);
     uint32_t n = atomic_load_explicit(&l->notify, memory_order_relaxed);
     if (n != w) {
-        atomic_store_explicit(&l->notify, w, memory_order_release);
-        if (__atomic_load_n(&g_notify_coro_head, __ATOMIC_ACQUIRE) != NULL) {
+        atomic_store_explicit(&l->notify, w, memory_order_seq_cst);
+        if (__atomic_load_n(&g_notify_coro_head, __ATOMIC_SEQ_CST) != NULL) {
             llgo2_fast_lock(&g_notify_coro_mu);
             notify_wake_coros_locked(lp, w);
         }
@@ -298,8 +308,8 @@ void __llgo2_notify_one(void* lp) {
         uint32_t n = atomic_load_explicit(&l->notify, memory_order_acquire);
         if ((int32_t)(w - n) <= 0) return;
         uint32_t next_n = n + 1u;
-        if (atomic_compare_exchange_weak_explicit(&l->notify, &n, next_n, memory_order_acq_rel, memory_order_relaxed)) {
-            if (__atomic_load_n(&g_notify_coro_head, __ATOMIC_ACQUIRE) != NULL) {
+        if (atomic_compare_exchange_weak_explicit(&l->notify, &n, next_n, memory_order_seq_cst, memory_order_relaxed)) {
+            if (__atomic_load_n(&g_notify_coro_head, __ATOMIC_SEQ_CST) != NULL) {
                 llgo2_fast_lock(&g_notify_coro_mu);
                 notify_wake_coros_locked(lp, next_n);
             }
@@ -873,10 +883,11 @@ intptr_t __llgo2_netpoll_wait(void* ctx, int32_t mode) {
     llgo2_coro* cur_g = tls_cur_coro;
     if (cur_g != NULL && __llgo2_tls.no_suspend_depth == 0 &&
         atomic_load_explicit(&g_gmp_active, memory_order_relaxed) != 0u) {
+        coro_init_leaf_frame(cur_g, netpoll_wait_leaf_resume);
         bool parked = false;
         int32_t rc = netpoll_wait_coro_step(pd, mode, &parked);
         if (parked) {
-            coro_set_leaf_frame(cur_g, netpoll_wait_leaf_resume);
+            __llgo2_tls.susp_frame = &cur_g->leaf_frame;
             return 0;
         }
         cur_g->leaf_arg0 = NULL;
