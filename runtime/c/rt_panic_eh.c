@@ -902,91 +902,455 @@ static bool llgo2_darwin_image_needs_fence(const struct mach_header_64* mh) {
     }
     return false;
 }
+#endif
+
+// Optional link-time static archive (.a / external .o) unwind-safety tables
+// emitted by driver/link_cfence.go only when external static archives/objects
+// are linked. Weak zero-initialized defaults live in .bss (0 file bytes on
+// pure-Go and dylib-only binaries) and are overridden by strong definitions
+// in cfence_meta.o when external .a/.o archives are linked.
+__attribute__((weak)) void* const* __llgo2_static_unsafe_syms_ptr = NULL;
+__attribute__((weak)) size_t       __llgo2_static_unsafe_syms_len = 0;
+__attribute__((weak)) void* const* __llgo2_static_safe_syms_ptr = NULL;
+__attribute__((weak)) size_t       __llgo2_static_safe_syms_len = 0;
+__attribute__((weak)) int32_t      __llgo2_static_has_unsafe = 0;
+
+static _Atomic int32_t g_fence_env_mode = -1; // -1=unset, 0=force off, 1=force on, 2=auto
+
+static int32_t llgo2_fence_get_env_mode(void) {
+    int32_t m = atomic_load_explicit(&g_fence_env_mode, memory_order_acquire);
+    if (__builtin_expect(m >= 0, 1)) return m;
+    const char* env = getenv("LLGO2_C_FENCE");
+    if (env && env[0] != '\0') {
+        m = (env[0] == '0') ? 0 : 1;
+    } else {
+        m = 2;
+    }
+    atomic_store_explicit(&g_fence_env_mode, m, memory_order_release);
+    return m;
+}
+
+static inline const char* llgo2_path_basename(const char* p) {
+    if (!p) return "";
+    const char* slash = strrchr(p, '/');
+    return slash ? (slash + 1) : p;
+}
+
+static inline void llgo2_c_fence_bump_epoch(void) {
+    // Safe token is always odd (1, 3, 5, ...); fence token is safe_token + 1 (even).
+    __atomic_fetch_add(&__llgo2_c_fence_safe_token, 2u, __ATOMIC_ACQ_REL);
+}
+
+static int32_t llgo2_check_static_sym_tables(uintptr_t pc) {
+    void* const* utbl = __llgo2_static_unsafe_syms_ptr;
+    size_t un = __llgo2_static_unsafe_syms_len;
+    if (utbl != NULL && un > 0) {
+        for (size_t i = 0; i < un; i++) {
+            if (llgo2_strip_pac((uintptr_t)utbl[i]) == pc) {
+                return 1; // Known unsafe static .a/.o symbol (or transitive caller)
+            }
+        }
+    }
+    void* const* stbl = __llgo2_static_safe_syms_ptr;
+    size_t sn = __llgo2_static_safe_syms_len;
+    if (stbl != NULL && sn > 0) {
+        for (size_t i = 0; i < sn; i++) {
+            if (llgo2_strip_pac((uintptr_t)stbl[i]) == pc) {
+                return 0; // Verified safe static .a/.o symbol with 0 unsafe transitive deps
+            }
+        }
+    }
+    return -1; // Not in static tables
+}
+
+static inline bool llgo2_static_archive_has_unsafe(void) {
+    return (__llgo2_static_has_unsafe != 0);
+}
+
+#if defined(__APPLE__)
+#define LLGO2_MAX_TRACKED_IMGS 256u
+typedef struct {
+    const struct mach_header_64* mh;
+    uintptr_t   text_lo;
+    uintptr_t   text_hi;
+    const char* id_base;
+    const char* file_base;
+    uint8_t     is_exe;
+    uint8_t     self_unsafe;
+} llgo2_darwin_img;
+
+static llgo2_darwin_img  g_darwin_imgs[LLGO2_MAX_TRACKED_IMGS];
+static _Atomic uint32_t  g_darwin_img_cnt = 0;
+static _Atomic int32_t   g_darwin_any_unsafe = 0;
+static _Atomic uint32_t  g_darwin_img_lock = 0;
 
 static void llgo2_darwin_add_image_cb(const struct mach_header* raw_mh, intptr_t slide) {
     (void)slide;
-    if (__llgo2_c_fence_enabled != 0) return;
-    if (llgo2_darwin_image_needs_fence((const struct mach_header_64*)raw_mh)) {
+    const struct mach_header_64* mh = (const struct mach_header_64*)raw_mh;
+    if (!mh || mh->magic != MH_MAGIC_64) return;
+    if ((mh->flags & 0x80000000u) != 0) return; // Skip Apple dyld shared cache.
+    bool is_exe = (mh->filetype == MH_EXECUTE);
+    bool is_dylib = (mh->filetype == MH_DYLIB || mh->filetype == MH_BUNDLE);
+    if (!is_exe && !is_dylib) return;
+
+    uintptr_t text_lo = (uintptr_t)mh;
+    uintptr_t text_hi = text_lo;
+    const char* id_name = NULL;
+    const uint8_t* lcp = (const uint8_t*)(mh + 1);
+    for (uint32_t ci = 0; ci < mh->ncmds; ci++) {
+        const struct load_command* lc = (const struct load_command*)lcp;
+        if (lc->cmdsize < sizeof(struct load_command)) break;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64* sc = (const struct segment_command_64*)lc;
+            if (memcmp(sc->segname, "__TEXT", 6) == 0) {
+                text_lo = (uintptr_t)mh;
+                text_hi = text_lo + (uintptr_t)sc->vmsize;
+            }
+        } else if (lc->cmd == LC_ID_DYLIB) {
+            const struct dylib_command* dc = (const struct dylib_command*)lc;
+            if (dc->dylib.name.offset < lc->cmdsize) {
+                id_name = (const char*)lc + dc->dylib.name.offset;
+            }
+        }
+        lcp += lc->cmdsize;
+    }
+    Dl_info dli;
+    const char* file_name = (dladdr((const void*)mh, &dli) != 0 && dli.dli_fname) ? dli.dli_fname : NULL;
+    bool self_unsafe = llgo2_darwin_image_needs_fence(mh);
+
+    while (atomic_exchange_explicit(&g_darwin_img_lock, 1u, memory_order_acquire) != 0u) {
+        llgo2_cpu_pause();
+    }
+    uint32_t cnt = atomic_load_explicit(&g_darwin_img_cnt, memory_order_relaxed);
+    bool dup = false;
+    for (uint32_t i = 0; i < cnt; i++) {
+        if (g_darwin_imgs[i].mh == mh) {
+            dup = true;
+            break;
+        }
+    }
+    if (!dup && cnt < LLGO2_MAX_TRACKED_IMGS) {
+        g_darwin_imgs[cnt].mh = mh;
+        g_darwin_imgs[cnt].text_lo = text_lo;
+        g_darwin_imgs[cnt].text_hi = text_hi;
+        g_darwin_imgs[cnt].id_base = llgo2_path_basename(id_name);
+        g_darwin_imgs[cnt].file_base = llgo2_path_basename(file_name);
+        g_darwin_imgs[cnt].is_exe = is_exe ? 1u : 0u;
+        g_darwin_imgs[cnt].self_unsafe = self_unsafe ? 1u : 0u;
+        atomic_store_explicit(&g_darwin_img_cnt, cnt + 1u, memory_order_release);
+    }
+    atomic_store_explicit(&g_darwin_img_lock, 0u, memory_order_release);
+
+    if (self_unsafe) {
+        atomic_store_explicit(&g_darwin_any_unsafe, 1, memory_order_release);
         __llgo2_c_fence_enabled = 1;
+        llgo2_c_fence_bump_epoch();
     }
 }
-#elif defined(__linux__) && defined(__GLIBC__)
-static int llgo2_linux_phdr_check_cb(struct dl_phdr_info* info, size_t size, void* data) {
-    (void)size;
-    int* needs = (int*)data;
-    if (*needs) return 1;
-    const char* name = info->dlpi_name;
-    if (!name || !name[0]) return 0; // Main executable
-    if (strstr(name, "linux-vdso") != NULL) return 0;
-    if (strstr(name, "libstdc++") != NULL || strstr(name, "libc++") != NULL) {
-        *needs = 1;
-        return 1;
+
+static bool llgo2_darwin_img_transitive_unsafe(uint32_t idx, uint32_t cnt, uint8_t* visited) {
+    if (idx >= cnt || idx >= LLGO2_MAX_TRACKED_IMGS) return false;
+    if (visited[idx]) return false;
+    visited[idx] = 1;
+    const llgo2_darwin_img* img = &g_darwin_imgs[idx];
+    if (img->self_unsafe) return true;
+    const struct mach_header_64* mh = img->mh;
+    if (!mh) return false;
+    const uint8_t* lcp = (const uint8_t*)(mh + 1);
+    for (uint32_t ci = 0; ci < mh->ncmds; ci++) {
+        const struct load_command* lc = (const struct load_command*)lcp;
+        if (lc->cmdsize < sizeof(struct load_command)) break;
+        if (lc->cmd == LC_LOAD_DYLIB || lc->cmd == LC_LOAD_WEAK_DYLIB ||
+            lc->cmd == LC_REEXPORT_DYLIB || lc->cmd == LC_LAZY_LOAD_DYLIB) {
+            const struct dylib_command* dc = (const struct dylib_command*)lc;
+            if (dc->dylib.name.offset < lc->cmdsize) {
+                const char* dep = (const char*)lc + dc->dylib.name.offset;
+                if (strstr(dep, "libc++") != NULL || strstr(dep, "libstdc++") != NULL) {
+                    return true;
+                }
+                const char* dep_base = llgo2_path_basename(dep);
+                if (dep_base && dep_base[0]) {
+                    for (uint32_t j = 0; j < cnt; j++) {
+                        if (j == idx || g_darwin_imgs[j].is_exe) continue;
+                        if ((g_darwin_imgs[j].id_base && g_darwin_imgs[j].id_base[0] &&
+                             strcmp(g_darwin_imgs[j].id_base, dep_base) == 0) ||
+                            (g_darwin_imgs[j].file_base && g_darwin_imgs[j].file_base[0] &&
+                             strcmp(g_darwin_imgs[j].file_base, dep_base) == 0)) {
+                            if (llgo2_darwin_img_transitive_unsafe(j, cnt, visited)) return true;
+                        }
+                    }
+                }
+            }
+        }
+        lcp += lc->cmdsize;
     }
+    return false;
+}
+
+static int32_t llgo2_darwin_probe_target(uintptr_t pc) {
+    uint32_t cnt = atomic_load_explicit(&g_darwin_img_cnt, memory_order_acquire);
+    int32_t found = -1;
+    for (uint32_t i = 0; i < cnt; i++) {
+        if (pc >= g_darwin_imgs[i].text_lo && pc < g_darwin_imgs[i].text_hi) {
+            found = (int32_t)i;
+            break;
+        }
+    }
+    if (found < 0) {
+        Dl_info dli;
+        if (dladdr((const void*)pc, &dli) == 0 || !dli.dli_fbase) {
+            return 1; // Unknown / JIT code: fence conservatively.
+        }
+        const struct mach_header_64* mh = (const struct mach_header_64*)dli.dli_fbase;
+        if (mh->magic == MH_MAGIC_64 && (mh->flags & 0x80000000u) != 0) {
+            // Apple dyld shared-cache framework: safe unless C++ runtime.
+            if (dli.dli_fname && (strstr(dli.dli_fname, "libc++") != NULL)) return 1;
+            return 0;
+        }
+        for (uint32_t i = 0; i < cnt; i++) {
+            if (g_darwin_imgs[i].mh == mh) {
+                found = (int32_t)i;
+                break;
+            }
+        }
+        if (found < 0) {
+            return llgo2_darwin_image_needs_fence(mh) ? 1 : 0;
+        }
+    }
+    if (g_darwin_imgs[found].is_exe) {
+        // Static .a symbols were already classified above; remaining MH_EXECUTE
+        // targets (e.g. inline static CGo helpers) conservatively defer to
+        // whether any unsafe dylib/static archive is linked in the process.
+        if (g_darwin_imgs[found].self_unsafe ||
+            atomic_load_explicit(&g_darwin_any_unsafe, memory_order_acquire) != 0 ||
+            llgo2_static_archive_has_unsafe()) {
+            return 1;
+        }
+        return 0;
+    }
+    uint8_t visited[LLGO2_MAX_TRACKED_IMGS];
+    memset(visited, 0, sizeof(visited));
+    return llgo2_darwin_img_transitive_unsafe((uint32_t)found, cnt, visited) ? 1 : 0;
+}
+
+#elif defined(__linux__) && defined(__GLIBC__)
+#define LLGO2_MAX_LINUX_DSOS 256u
+typedef struct {
+    uintptr_t        addr;
+    uintptr_t        text_lo;
+    uintptr_t        text_hi;
+    const char*      name;
+    const char*      base;
+    const ElfW(Dyn)* dyn;
+    const uint8_t*   eh_hdr;
+    size_t           eh_hdr_sz;
+    uint8_t          is_exe;
+    uint8_t          self_unsafe;
+} llgo2_linux_dso;
+
+typedef struct {
+    llgo2_linux_dso dsos[LLGO2_MAX_LINUX_DSOS];
+    uint32_t        cnt;
+    bool            any_unsafe;
+} llgo2_linux_snap;
+
+struct llgo2_dwarf_eh_bases {
+    void* tbase;
+    void* dbase;
+    void* func;
+};
+extern const void* _Unwind_Find_FDE(void* pc, struct llgo2_dwarf_eh_bases* bases) __attribute__((weak));
+
+static int llgo2_linux_collect_phdr_cb(struct dl_phdr_info* info, size_t size, void* data) {
+    (void)size;
+    llgo2_linux_snap* snap = (llgo2_linux_snap*)data;
+    if (snap->cnt >= LLGO2_MAX_LINUX_DSOS) return 0;
+    const char* name = info->dlpi_name ? info->dlpi_name : "";
+    if (strstr(name, "linux-vdso") != NULL) return 0;
+
+    bool is_exe = (name[0] == '\0');
+    uintptr_t text_lo = (uintptr_t)-1, text_hi = 0;
+    const ElfW(Phdr)* eh_ph = NULL;
+    const ElfW(Dyn)* dyn = NULL;
     uintptr_t bsearch_pc = (uintptr_t)&bsearch;
     bool contains_bsearch = false;
-    const ElfW(Phdr)* eh_ph = NULL;
     for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++) {
         const ElfW(Phdr)* ph = &info->dlpi_phdr[i];
         if (ph->p_type == PT_GNU_EH_FRAME) {
             eh_ph = ph;
+        } else if (ph->p_type == PT_DYNAMIC) {
+            dyn = (const ElfW(Dyn)*)((uintptr_t)info->dlpi_addr + (uintptr_t)ph->p_vaddr);
         } else if (ph->p_type == PT_LOAD && (ph->p_flags & PF_X) != 0) {
             uintptr_t lo = (uintptr_t)info->dlpi_addr + (uintptr_t)ph->p_vaddr;
             uintptr_t hi = lo + (uintptr_t)ph->p_memsz;
+            if (lo < text_lo) text_lo = lo;
+            if (hi > text_hi) text_hi = hi;
             if (bsearch_pc >= lo && bsearch_pc < hi) contains_bsearch = true;
         }
     }
-    if (!eh_ph || eh_ph->p_memsz < 12u) {
-        *needs = 1;
-        return 1;
+    bool self_unsafe = false;
+    const uint8_t* eh_hdr = NULL;
+    size_t eh_hdr_sz = 0;
+    if (!is_exe) {
+        if (strstr(name, "libstdc++") != NULL || strstr(name, "libc++") != NULL) {
+            self_unsafe = true;
+        } else if (!eh_ph || eh_ph->p_memsz < 12u) {
+            self_unsafe = true;
+        } else {
+            eh_hdr = (const uint8_t*)((uintptr_t)info->dlpi_addr + (uintptr_t)eh_ph->p_vaddr);
+            eh_hdr_sz = (size_t)eh_ph->p_memsz;
+            if (eh_hdr[0] != 1u) {
+                self_unsafe = true;
+            } else {
+                const uint8_t* p = eh_hdr + 4u;
+                (void)eh_read_encoded(&p, eh_hdr[1]);
+                uintptr_t fde_cnt = eh_read_encoded(&p, eh_hdr[2]);
+                if (fde_cnt == 0u || (contains_bsearch && fde_cnt < 16u)) {
+                    self_unsafe = true;
+                }
+            }
+        }
     }
-    const uint8_t* hdr = (const uint8_t*)((uintptr_t)info->dlpi_addr + (uintptr_t)eh_ph->p_vaddr);
-    if (hdr[0] != 1u) {
-        *needs = 1;
-        return 1;
-    }
-    const uint8_t* p = hdr + 4u;
-    (void)eh_read_encoded(&p, hdr[1]); // eh_frame_ptr
-    uintptr_t fde_cnt = eh_read_encoded(&p, hdr[2]);
-    if (fde_cnt == 0u || (contains_bsearch && fde_cnt < 16u)) {
-        *needs = 1;
-        return 1;
-    }
+    llgo2_linux_dso* d = &snap->dsos[snap->cnt++];
+    d->addr = (uintptr_t)info->dlpi_addr;
+    d->text_lo = (text_lo <= text_hi) ? text_lo : 0;
+    d->text_hi = text_hi;
+    d->name = name;
+    d->base = llgo2_path_basename(name);
+    d->dyn = dyn;
+    d->eh_hdr = eh_hdr;
+    d->eh_hdr_sz = eh_hdr_sz;
+    d->is_exe = is_exe ? 1u : 0u;
+    d->self_unsafe = self_unsafe ? 1u : 0u;
+    if (self_unsafe) snap->any_unsafe = true;
     return 0;
 }
+
+static bool llgo2_linux_dso_transitive_unsafe(const llgo2_linux_snap* snap, uint32_t idx, uint8_t* visited) {
+    if (idx >= snap->cnt || idx >= LLGO2_MAX_LINUX_DSOS) return false;
+    if (visited[idx]) return false;
+    visited[idx] = 1;
+    const llgo2_linux_dso* d = &snap->dsos[idx];
+    if (d->self_unsafe) return true;
+    if (!d->dyn) return false;
+    const char* strtab = NULL;
+    for (const ElfW(Dyn)* dp = d->dyn; dp->d_tag != DT_NULL; dp++) {
+        if (dp->d_tag == DT_STRTAB) {
+            uintptr_t sv = (uintptr_t)dp->d_un.d_ptr;
+            strtab = (const char*)((sv < d->addr) ? (d->addr + sv) : sv);
+            break;
+        }
+    }
+    if (!strtab) return false;
+    for (const ElfW(Dyn)* dp = d->dyn; dp->d_tag != DT_NULL; dp++) {
+        if (dp->d_tag != DT_NEEDED) continue;
+        const char* dep = strtab + dp->d_un.d_val;
+        if (strstr(dep, "libstdc++") != NULL || strstr(dep, "libc++") != NULL) return true;
+        const char* dep_base = llgo2_path_basename(dep);
+        for (uint32_t j = 0; j < snap->cnt; j++) {
+            if (j == idx || snap->dsos[j].is_exe) continue;
+            if (snap->dsos[j].base && strcmp(snap->dsos[j].base, dep_base) == 0) {
+                if (llgo2_linux_dso_transitive_unsafe(snap, j, visited)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+static int32_t llgo2_linux_probe_target(uintptr_t pc) {
+    llgo2_linux_snap snap;
+    memset(&snap, 0, sizeof(snap));
+    dl_iterate_phdr(llgo2_linux_collect_phdr_cb, &snap);
+    int32_t found = -1;
+    for (uint32_t i = 0; i < snap.cnt; i++) {
+        if (pc >= snap.dsos[i].text_lo && pc < snap.dsos[i].text_hi) {
+            found = (int32_t)i;
+            break;
+        }
+    }
+    if (found < 0) return 1; // Unknown / JIT code: fence conservatively.
+    if (snap.dsos[found].is_exe) {
+        if (snap.any_unsafe || llgo2_static_archive_has_unsafe() ||
+            dlsym(RTLD_DEFAULT, "__gxx_personality_v0") != NULL) {
+            return 1;
+        }
+        return 0;
+    }
+    // Check whether pc itself has an FDE (catches mixed .c + no-.cfi .S inside a .so!).
+    if (&_Unwind_Find_FDE != NULL) {
+        struct llgo2_dwarf_eh_bases bases;
+        if (_Unwind_Find_FDE((void*)pc, &bases) == NULL) {
+            return 1;
+        }
+    }
+    uint8_t visited[LLGO2_MAX_LINUX_DSOS];
+    memset(visited, 0, sizeof(visited));
+    return llgo2_linux_dso_transitive_unsafe(&snap, (uint32_t)found, visited) ? 1 : 0;
+}
 #endif
+
+LLGO2_RT_DEF int32_t llgo2_c_fence_probe_target(void* target_fn) {
+    int32_t mode = llgo2_fence_get_env_mode();
+    if (mode == 0) return 0;
+    if (mode == 1) return 1;
+    if (!target_fn) return 1;
+
+    uintptr_t pc = llgo2_strip_pac((uintptr_t)target_fn);
+    int32_t st = llgo2_check_static_sym_tables(pc);
+    if (st >= 0) return st;
+
+#if defined(__APPLE__)
+    return llgo2_darwin_probe_target(pc);
+#elif defined(__linux__)
+#if !defined(__GLIBC__)
+    return 1; // Alpine musl / Bionic libc lacks FDEs on bsearch/qsort.
+#else
+    return llgo2_linux_probe_target(pc);
+#endif
+#else
+    return 1;
+#endif
+}
 
 LLGO2_RT_DEF void llgo2_c_fence_auto_probe(void) {
     static _Atomic int g_probed = 0;
     if (atomic_exchange_explicit(&g_probed, 1, memory_order_acq_rel) != 0) return;
 
-    const char* env = getenv("LLGO2_C_FENCE");
-    if (env && env[0] != '\0') {
-        __llgo2_c_fence_enabled = (env[0] == '0') ? 0 : 1;
+    int32_t mode = llgo2_fence_get_env_mode();
+    if (mode == 0) {
+        __llgo2_c_fence_enabled = 0;
+        llgo2_c_fence_bump_epoch();
         return;
     }
+    if (mode == 1) {
+        __llgo2_c_fence_enabled = 1;
+        llgo2_c_fence_bump_epoch();
+        return;
+    }
+    if (llgo2_static_archive_has_unsafe()) {
+        __llgo2_c_fence_enabled = 1;
+    }
 #if defined(__APPLE__)
-    // Registers callback for all currently loaded images AND future dlopen() loads.
-    // Keeps __llgo2_c_fence_enabled == 0 (zero setjmp overhead!) whenever all loaded
-    // C libraries have full compact/DWARF unwind tables and no C++ personality.
     _dyld_register_func_for_add_image(llgo2_darwin_add_image_cb);
 #elif defined(__linux__)
 #if !defined(__GLIBC__)
-    // Alpine musl / Bionic libc bsearch/qsort ship with 0 FDEs: arm fence automatically.
     __llgo2_c_fence_enabled = 1;
 #else
     if (dlsym(RTLD_DEFAULT, "__gxx_personality_v0") != NULL) {
         __llgo2_c_fence_enabled = 1;
-        return;
-    }
-    int needs = 0;
-    dl_iterate_phdr(llgo2_linux_phdr_check_cb, &needs);
-    if (needs) {
-        __llgo2_c_fence_enabled = 1;
+    } else {
+        llgo2_linux_snap snap;
+        memset(&snap, 0, sizeof(snap));
+        dl_iterate_phdr(llgo2_linux_collect_phdr_cb, &snap);
+        if (snap.any_unsafe) {
+            __llgo2_c_fence_enabled = 1;
+        }
     }
 #endif
 #else
     __llgo2_c_fence_enabled = 1;
 #endif
+    llgo2_c_fence_bump_epoch();
 }
 
 void __llgo2_c_fence_push(void* raw_fence, void (*lj)(void*), void* caller_fp) {
@@ -1112,6 +1476,7 @@ void __llgo2_c_fence_rethrow(void* raw_fence) {
     }
     llgo2_eh_ensure_snap_trimmed(ex);
     llgo2_panic_abort_ex(ex->val.vtable, ex->val.data, ex->snap_pcs, ex->snap_len);
+    __builtin_unreachable();
 }
 
 void __llgo2_eh_end_catch(void* raw_slot) {
@@ -1140,6 +1505,7 @@ void __llgo2_eh_end_catch(void* raw_slot) {
     }
     llgo2_eh_ensure_snap_trimmed(ex);
     llgo2_panic_abort_ex(ex->val.vtable, ex->val.data, ex->snap_pcs, ex->snap_len);
+    __builtin_unreachable();
 }
 
 void __llgo2_eh_defer_push(void* raw_list, void* fv) {
@@ -1266,6 +1632,7 @@ void __llgo2_eh_coro_handle_exit(void* raw_ue) {
     }
     llgo2_eh_ensure_snap_trimmed(ex);
     llgo2_panic_abort_ex(ex->val.vtable, ex->val.data, ex->snap_pcs, ex->snap_len);
+    __builtin_unreachable();
 }
 
 void __llgo2_panic_finish(void* raw_frame) {

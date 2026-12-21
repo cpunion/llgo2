@@ -57,6 +57,10 @@ func linkObjectsForTarget(spec *target.Spec, cacheDir string, objs []string, run
 	if spec != nil && spec.Embedded {
 		return linkEmbeddedTarget(spec, objs, runtimeC, extraLibs, outputPath)
 	}
+	if metaObj, cleanupMeta, merr := buildStaticCFenceMetadataObj(spec, cacheDir, objs, runtimeC, extraLibs); merr == nil && metaObj != "" {
+		defer cleanupMeta()
+		objs = append(append([]string(nil), objs...), metaObj)
+	}
 	if spec != nil && spec.GOOS == "darwin" && (spec.GOARCH == "arm64" || spec.GOARCH == "amd64") {
 		needsClangDriver := false
 		for _, fl := range extraLibs {
@@ -747,6 +751,10 @@ func linkCArchive(objs []string, runtimeObj, outputPath string, exports []string
 }
 
 func linkCShared(spec *target.Spec, objs []string, runtimeObj string, extraLibs []string, outputPath string) error {
+	if metaObj, cleanupMeta, merr := buildStaticCFenceMetadataObj(spec, "", objs, runtimeObj, extraLibs); merr == nil && metaObj != "" {
+		defer cleanupMeta()
+		objs = append(append([]string(nil), objs...), metaObj)
+	}
 	var args []string
 	if spec != nil && spec.GOOS == "darwin" {
 		args = append(args, "-dynamiclib", "-Wl,-undefined,dynamic_lookup")

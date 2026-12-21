@@ -987,3 +987,415 @@ func main() {
 		})
 	}
 }
+
+// TestM50MultiSoAndMultiArchiveIsolation verifies that a SINGLE binary linking
+// multiple mixed shared libraries (.so/.dylib) AND multiple static archives (.a)
+// simultaneously — both WITH and WITHOUT unwind tables, plus transitive
+// (.so -> .so, .a -> .a, .a -> .so) dependencies and runtime dlopen() —
+// isolates each call site independently:
+//   - Call sites targeting unwind-safe .so/.dylib or unwind-safe .a pay ZERO
+//     setjmp overhead (probe == 0) even while unsafe .so/.a/dlopen libs coexist
+//     in the same process.
+//   - Call sites targeting no-.eh_frame .so/.a, transitive unsafe chains, or
+//     dlopen'd no-.eh_frame libs are automatically fenced (probe == 1) and
+//     cleanly propagate Go panic/recover across C on both LLVM -O2 and Kova -O2.
+//   - Unreferenced static archive members are never pulled into the binary.
+func TestM50MultiSoAndMultiArchiveIsolation(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("multi-.so/multi-.a isolation test targets darwin/linux")
+	}
+	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tmp := t.TempDir()
+	libExt := ".so"
+	if runtime.GOOS == "darwin" {
+		libExt = ".dylib"
+	}
+
+	buildShared := func(name, cSrc string, extra ...string) string {
+		t.Helper()
+		srcPath := filepath.Join(tmp, name+".c")
+		if err := os.WriteFile(srcPath, []byte(cSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		libPath := filepath.Join(tmp, "lib"+name+libExt)
+		args := []string{"-shared", "-O2", "-fPIC"}
+		if runtime.GOOS == "darwin" {
+			args = append(args, "-install_name", "@rpath/lib"+name+".dylib")
+		}
+		args = append(args, extra...)
+		args = append(args, "-o", libPath, srcPath)
+		if out, err := exec.Command("clang", args...).CombinedOutput(); err != nil {
+			t.Fatalf("clang build %s failed: %v\n%s", libPath, err, string(out))
+		}
+		return libPath
+	}
+
+	compileObj := func(name, cSrc string, extra ...string) string {
+		t.Helper()
+		srcPath := filepath.Join(tmp, name+".c")
+		objPath := filepath.Join(tmp, name+".o")
+		if err := os.WriteFile(srcPath, []byte(cSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		args := append([]string{"-c", "-O2"}, extra...)
+		args = append(args, srcPath, "-o", objPath)
+		if out, err := exec.Command("clang", args...).CombinedOutput(); err != nil {
+			t.Fatalf("clang obj %s failed: %v\n%s", name, err, string(out))
+		}
+		return objPath
+	}
+
+	buildArchive := func(name string, objs ...string) string {
+		t.Helper()
+		aPath := filepath.Join(tmp, "lib"+name+".a")
+		args := append([]string{"rcs", aPath}, objs...)
+		if out, err := exec.Command("ar", args...).CombinedOutput(); err != nil {
+			t.Fatalf("ar %s failed: %v\n%s", aPath, err, string(out))
+		}
+		return aPath
+	}
+
+	const bsearchBody = `
+#include <stddef.h>
+void *%s(const void *key, const void *base, size_t nel, size_t width,
+         int (*cmp)(const void *, const void *)) {
+    void *try_;
+    int sign;
+    while (nel > 0) {
+        try_ = (char *)base + width * (nel / 2);
+        sign = cmp(key, try_);
+        if (sign < 0) nel /= 2;
+        else if (sign > 0) { base = (char *)try_ + width; nel -= nel / 2 + 1; }
+        else return try_;
+    }
+    return NULL;
+}
+`
+	noUnwindFlags := []string{"-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-exceptions", "-fomit-frame-pointer"}
+
+	// (1) Safe shared library WITH unwind tables.
+	buildShared("normal_iso",
+		strings.ReplaceAll(bsearchBody, "%s", "normal_so_bsearch")+"\nint normal_so_leaf(int a, int b) { return a + b; }\n")
+
+	// (2) Unsafe shared library WITHOUT unwind tables.
+	buildShared("nofde_iso",
+		strings.ReplaceAll(bsearchBody, "%s", "nofde_so_bsearch"),
+		noUnwindFlags...)
+
+	// (3) Shared library WITH unwind tables that transitively calls libnofde_iso (.so -> .so).
+	wrapArgs := []string{"-L" + tmp, "-Wl,-rpath," + tmp, "-lnofde_iso"}
+	buildShared("wrap_nofde_iso", `
+#include <stddef.h>
+extern void *nofde_so_bsearch(const void*, const void*, size_t, size_t, int (*)(const void*, const void*));
+void *wrap_nofde_so_bsearch(const void *key, const void *base, size_t nel, size_t width,
+                            int (*cmp)(const void *, const void *)) {
+    return nofde_so_bsearch(key, base, nel, width, cmp);
+}
+`, wrapArgs...)
+
+	// (4) Safe static archive WITH unwind tables (+ an unreferenced dead no-unwind member).
+	withEHObj := compileObj("with_eh_a",
+		strings.ReplaceAll(bsearchBody, "%s", "with_eh_a_bsearch")+"\nint with_eh_a_leaf(int a, int b) { return a * 3 + b; }\n")
+	deadNoEHObj := compileObj("dead_unused_a",
+		"int dead_unused_archive_sentinel(void) { return 999; }\n",
+		noUnwindFlags...)
+	buildArchive("with_eh_iso", withEHObj, deadNoEHObj)
+
+	// (5) Unsafe static archive WITHOUT unwind tables.
+	withoutEHObj := compileObj("without_eh_a",
+		strings.ReplaceAll(bsearchBody, "%s", "without_eh_a_bsearch"),
+		noUnwindFlags...)
+	buildArchive("without_eh_iso", withoutEHObj)
+
+	// (6) Static archive WITH unwind tables calling (a) libwithout_eh_iso.a and (b) libnofde_iso.dylib/.so.
+	transAObj := compileObj("trans_a_calls_a", `
+#include <stddef.h>
+extern void *without_eh_a_bsearch(const void*, const void*, size_t, size_t, int (*)(const void*, const void*));
+void *trans_a_calls_a(const void *key, const void *base, size_t nel, size_t width,
+                      int (*cmp)(const void *, const void *)) {
+    return without_eh_a_bsearch(key, base, nel, width, cmp);
+}
+`)
+	transSOObj := compileObj("trans_a_calls_so", `
+#include <stddef.h>
+extern void *nofde_so_bsearch(const void*, const void*, size_t, size_t, int (*)(const void*, const void*));
+void *trans_a_calls_so(const void *key, const void *base, size_t nel, size_t width,
+                       int (*cmp)(const void *, const void *)) {
+    return nofde_so_bsearch(key, base, nel, width, cmp);
+}
+`)
+	buildArchive("trans_eh_iso", transAObj, transSOObj)
+
+	// (7) Runtime-dlopen'd unsafe shared library (NOT linked at build time!).
+	libDlopen := buildShared("dlopen_nofde_iso", `
+void dlopen_nofde_call(void (*cb)(void)) {
+    cb();
+}
+`, noUnwindFlags...)
+
+	modDir := filepath.Join(tmp, "app_multi_iso")
+	if err := os.MkdirAll(modDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/m50multiiso\n\ngo 1.25\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mainSrc := strings.ReplaceAll(strings.ReplaceAll(`package main
+
+/*
+#cgo LDFLAGS: -L__LIBDIR__ -Wl,-rpath,__LIBDIR__ -lnormal_iso -lnofde_iso -lwrap_nofde_iso -lwith_eh_iso -lwithout_eh_iso -ltrans_eh_iso
+#include <stddef.h>
+#include <stdint.h>
+#include <dlfcn.h>
+
+extern void *normal_so_bsearch(const void*, const void*, size_t, size_t, int (*)(const void*, const void*));
+extern void *nofde_so_bsearch(const void*, const void*, size_t, size_t, int (*)(const void*, const void*));
+extern void *wrap_nofde_so_bsearch(const void*, const void*, size_t, size_t, int (*)(const void*, const void*));
+extern void *with_eh_a_bsearch(const void*, const void*, size_t, size_t, int (*)(const void*, const void*));
+extern void *without_eh_a_bsearch(const void*, const void*, size_t, size_t, int (*)(const void*, const void*));
+extern void *trans_a_calls_a(const void*, const void*, size_t, size_t, int (*)(const void*, const void*));
+extern void *trans_a_calls_so(const void*, const void*, size_t, size_t, int (*)(const void*, const void*));
+extern int __llgo2_c_fence_probe_addr(void*);
+
+extern int goCgoCmpPanic(void *a, void *b);
+extern void goDlopenPanic(void);
+
+static int probe_normal_so(void)    { return __llgo2_c_fence_probe_addr((void*)normal_so_bsearch); }
+static int probe_nofde_so(void)     { return __llgo2_c_fence_probe_addr((void*)nofde_so_bsearch); }
+static int probe_wrap_nofde_so(void){ return __llgo2_c_fence_probe_addr((void*)wrap_nofde_so_bsearch); }
+static int probe_with_eh_a(void)    { return __llgo2_c_fence_probe_addr((void*)with_eh_a_bsearch); }
+static int probe_without_eh_a(void) { return __llgo2_c_fence_probe_addr((void*)without_eh_a_bsearch); }
+static int probe_trans_a_a(void)    { return __llgo2_c_fence_probe_addr((void*)trans_a_calls_a); }
+static int probe_trans_a_so(void)   { return __llgo2_c_fence_probe_addr((void*)trans_a_calls_so); }
+
+static void* get_cgo_cmp_cb(void) { return (void*)goCgoCmpPanic; }
+
+static void (*g_dlopen_fn)(void (*)(void)) = NULL;
+static int load_dlopen_lib(const char *path) {
+    void *h = dlopen(path, RTLD_NOW);
+    if (!h) return -1;
+    g_dlopen_fn = (void (*)(void (*)(void)))dlsym(h, "dlopen_nofde_call");
+    if (!g_dlopen_fn) return -2;
+    return __llgo2_c_fence_probe_addr((void*)g_dlopen_fn);
+}
+static void invoke_dlopen_fn(void) {
+    if (g_dlopen_fn) g_dlopen_fn(goDlopenPanic);
+}
+*/
+import "C"
+
+import (
+	"fmt"
+	"unsafe"
+)
+
+// Pure //go:linkname bindings for all 6 libraries in the same binary!
+//go:linkname lnNormalSOBsearch C.normal_so_bsearch
+func lnNormalSOBsearch(key, base unsafe.Pointer, nel, width uintptr, cmp func(a, b unsafe.Pointer) int32) unsafe.Pointer
+
+//go:linkname lnNoFDESOBsearch C.nofde_so_bsearch
+func lnNoFDESOBsearch(key, base unsafe.Pointer, nel, width uintptr, cmp func(a, b unsafe.Pointer) int32) unsafe.Pointer
+
+//go:linkname lnWrapNoFDESOBsearch C.wrap_nofde_so_bsearch
+func lnWrapNoFDESOBsearch(key, base unsafe.Pointer, nel, width uintptr, cmp func(a, b unsafe.Pointer) int32) unsafe.Pointer
+
+//go:linkname lnWithEHABsearch C.with_eh_a_bsearch
+func lnWithEHABsearch(key, base unsafe.Pointer, nel, width uintptr, cmp func(a, b unsafe.Pointer) int32) unsafe.Pointer
+
+//go:linkname lnWithoutEHABsearch C.without_eh_a_bsearch
+func lnWithoutEHABsearch(key, base unsafe.Pointer, nel, width uintptr, cmp func(a, b unsafe.Pointer) int32) unsafe.Pointer
+
+//go:linkname lnTransACallsA C.trans_a_calls_a
+func lnTransACallsA(key, base unsafe.Pointer, nel, width uintptr, cmp func(a, b unsafe.Pointer) int32) unsafe.Pointer
+
+//go:linkname lnTransACallsSO C.trans_a_calls_so
+func lnTransACallsSO(key, base unsafe.Pointer, nel, width uintptr, cmp func(a, b unsafe.Pointer) int32) unsafe.Pointer
+
+var curTag string
+var deferHits int
+
+//export goCgoCmpPanic
+func goCgoCmpPanic(a, b unsafe.Pointer) C.int {
+	defer func() { deferHits++ }()
+	panic(curTag)
+}
+
+//export goDlopenPanic
+func goDlopenPanic() {
+	defer func() { deferHits++ }()
+	panic("cgo:dlopen_nofde")
+}
+
+func goLnCmpPanic(a, b unsafe.Pointer) int32 {
+	defer func() { deferHits++ }()
+	panic(curTag)
+}
+
+//go:noinline
+func runExpectPanic(tag string, fn func()) {
+	curTag = tag
+	deferHits = 0
+	var got any
+	func() {
+		defer func() { got = recover() }()
+		fn()
+	}()
+	if got != tag || deferHits != 1 {
+		panic(fmt.Sprintf("mismatch for %s: got=%v deferHits=%d", tag, got, deferHits))
+	}
+}
+
+func assertProbe(name string, got, want C.int) {
+	if got != want {
+		panic(fmt.Sprintf("probe(%s) = %d, want %d", name, got, want))
+	}
+}
+
+func main() {
+	// 1. Verify exact per-target isolation BEFORE dlopen:
+	//    Safe .so and safe .a MUST stay 0 (ZERO setjmp!) even with unsafe .so/.a coexisting!
+	assertProbe("normal_so", C.probe_normal_so(), 0)
+	assertProbe("with_eh_a", C.probe_with_eh_a(), 0)
+	assertProbe("nofde_so", C.probe_nofde_so(), 1)
+	assertProbe("wrap_nofde_so", C.probe_wrap_nofde_so(), 1)
+	assertProbe("without_eh_a", C.probe_without_eh_a(), 1)
+	assertProbe("trans_a_a", C.probe_trans_a_a(), 1)
+	assertProbe("trans_a_so", C.probe_trans_a_so(), 1)
+
+	arr := [5]C.int{10, 20, 30, 40, 50}
+	key := C.int(30)
+	cb := (*[0]byte)(C.get_cgo_cmp_cb())
+
+	// 2. Verify panic/recover via direct CGo calls across all 7 targets:
+	runExpectPanic("cgo:normal_so", func() {
+		C.normal_so_bsearch(unsafe.Pointer(&key), unsafe.Pointer(&arr[0]), 5, 4, cb)
+	})
+	runExpectPanic("cgo:nofde_so", func() {
+		C.nofde_so_bsearch(unsafe.Pointer(&key), unsafe.Pointer(&arr[0]), 5, 4, cb)
+	})
+	runExpectPanic("cgo:wrap_nofde_so", func() {
+		C.wrap_nofde_so_bsearch(unsafe.Pointer(&key), unsafe.Pointer(&arr[0]), 5, 4, cb)
+	})
+	runExpectPanic("cgo:with_eh_a", func() {
+		C.with_eh_a_bsearch(unsafe.Pointer(&key), unsafe.Pointer(&arr[0]), 5, 4, cb)
+	})
+	runExpectPanic("cgo:without_eh_a", func() {
+		C.without_eh_a_bsearch(unsafe.Pointer(&key), unsafe.Pointer(&arr[0]), 5, 4, cb)
+	})
+	runExpectPanic("cgo:trans_a_a", func() {
+		C.trans_a_calls_a(unsafe.Pointer(&key), unsafe.Pointer(&arr[0]), 5, 4, cb)
+	})
+	runExpectPanic("cgo:trans_a_so", func() {
+		C.trans_a_calls_so(unsafe.Pointer(&key), unsafe.Pointer(&arr[0]), 5, 4, cb)
+	})
+
+	// 3. Verify panic/recover via pure //go:linkname across all 7 targets:
+	runExpectPanic("ln:normal_so", func() {
+		lnNormalSOBsearch(unsafe.Pointer(&key), unsafe.Pointer(&arr[0]), 5, 4, goLnCmpPanic)
+	})
+	runExpectPanic("ln:nofde_so", func() {
+		lnNoFDESOBsearch(unsafe.Pointer(&key), unsafe.Pointer(&arr[0]), 5, 4, goLnCmpPanic)
+	})
+	runExpectPanic("ln:wrap_nofde_so", func() {
+		lnWrapNoFDESOBsearch(unsafe.Pointer(&key), unsafe.Pointer(&arr[0]), 5, 4, goLnCmpPanic)
+	})
+	runExpectPanic("ln:with_eh_a", func() {
+		lnWithEHABsearch(unsafe.Pointer(&key), unsafe.Pointer(&arr[0]), 5, 4, goLnCmpPanic)
+	})
+	runExpectPanic("ln:without_eh_a", func() {
+		lnWithoutEHABsearch(unsafe.Pointer(&key), unsafe.Pointer(&arr[0]), 5, 4, goLnCmpPanic)
+	})
+	runExpectPanic("ln:trans_a_a", func() {
+		lnTransACallsA(unsafe.Pointer(&key), unsafe.Pointer(&arr[0]), 5, 4, goLnCmpPanic)
+	})
+	runExpectPanic("ln:trans_a_so", func() {
+		lnTransACallsSO(unsafe.Pointer(&key), unsafe.Pointer(&arr[0]), 5, 4, goLnCmpPanic)
+	})
+
+	// 4. Warm invoke_dlopen_fn() BEFORE dlopen (caches site token), then runtime dlopen()
+	//    of an unsafe no-.eh_frame shared library (invalidates epoch & arms fence):
+	C.invoke_dlopen_fn()
+	cPath := C.CString("__DLOPEN_LIB__")
+	assertProbe("dlopen_nofde", C.load_dlopen_lib(cPath), 1)
+	runExpectPanic("cgo:dlopen_nofde", func() {
+		C.invoke_dlopen_fn()
+	})
+
+	// 5. After dlopen, safe .so and safe .a MUST STILL probe == 0 (0 setjmp)!
+	assertProbe("normal_so_post_dlopen", C.probe_normal_so(), 0)
+	assertProbe("with_eh_a_post_dlopen", C.probe_with_eh_a(), 0)
+
+	fmt.Println("M50_MULTI_ISO_OK")
+}
+`, "__LIBDIR__", tmp), "__DLOPEN_LIB__", libDlopen)
+	if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte(mainSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	hasKova := func() bool {
+		if _, err := exec.LookPath("kova"); err == nil {
+			return true
+		}
+		home, _ := os.UserHomeDir()
+		if _, e1 := os.Stat(filepath.Join(home, ".local", "lib", "libkova.dylib")); e1 == nil {
+			return true
+		}
+		if _, e2 := os.Stat(filepath.Join(home, ".local", "lib", "libkova.so")); e2 == nil {
+			return true
+		}
+		return false
+	}
+
+	backends := []struct {
+		name string
+		make func() (backend.Backend, error)
+	}{
+		{"llvm_O2", func() (backend.Backend, error) { return llvm.New(spec, backend.OptO2, false) }},
+	}
+	if hasKova() {
+		backends = append(backends, struct {
+			name string
+			make func() (backend.Backend, error)
+		}{"kova_O2", func() (backend.Backend, error) { return kova.New(spec), nil }})
+	}
+
+	for _, bc := range backends {
+		t.Run(bc.name, func(t *testing.T) {
+			be, err := bc.make()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer be.Close()
+			bin := filepath.Join(t.TempDir(), "multi_iso_"+bc.name)
+			if _, err := driver.BuildModule(driver.BuildModuleRequest{
+				ModuleDir:  modDir,
+				EntryPkg:   ".",
+				GOROOT:     runtime.GOROOT(),
+				Target:     spec,
+				Backend:    be,
+				Opts:       backend.Options{OptLevel: backend.OptO2, EmitObject: true},
+				CacheDir:   sharedTestCacheDir(t),
+				RuntimeC:   filepath.Join("..", "..", "runtime", "c", "llgo2_rt.c"),
+				OutputPath: bin,
+			}); err != nil {
+				t.Fatalf("BuildModule(%s): %v", bc.name, err)
+			}
+			out, err := exec.Command(bin).CombinedOutput()
+			if err != nil || !strings.Contains(string(out), "M50_MULTI_ISO_OK") {
+				t.Fatalf("multi_iso_%s failed: err=%v\n%s", bc.name, err, string(out))
+			}
+			// Verify unreferenced dead archive member was NOT pulled into the final binary.
+			if nmOut, err := exec.Command("nm", bin).CombinedOutput(); err == nil {
+				if strings.Contains(string(nmOut), "dead_unused_archive_sentinel") {
+					t.Fatalf("multi_iso_%s unexpectedly pulled dead archive member dead_unused_archive_sentinel", bc.name)
+				}
+			}
+		})
+	}
+}
+

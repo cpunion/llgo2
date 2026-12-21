@@ -66,7 +66,7 @@ func lowerCFenceInPlace(l *opsLowerer) {
 
 	cbStateTid := l.internArray(l.tidI64, 4) // 32B llgo2_c_cb_state
 
-	buildCCallbackWrapper := func(wrapSym, targetGoSym string, params, results []hir.TypeID, internal bool) *mir.Func {
+	buildCCallbackWrapper := func(wrapSym, targetGoSym string, params, results []hir.TypeID, csret hir.TypeID, cbyval []hir.TypeID, internal bool) *mir.Func {
 		ensureCExtern("__llgo2_c_cb_enter", []hir.TypeID{l.tidUnsafePtr}, nil, true)
 		ensureCExtern("__llgo2_c_cb_exit", []hir.TypeID{l.tidUnsafePtr}, nil, true)
 		ensureCExtern("__llgo2_c_cb_unwind", []hir.TypeID{l.tidUnsafePtr}, nil, false)
@@ -133,6 +133,8 @@ func lowerCFenceInPlace(l *opsLowerer) {
 			ResultTypes:     append([]hir.TypeID(nil), results...),
 			CallConv:        cabi.CallConvC,
 			LinkNamespace:   directive.LinkC,
+			CSRetType:       csret,
+			CByValTypes:     append([]hir.TypeID(nil), cbyval...),
 			Internal:        internal,
 			NoInline:        true,
 			FramePointerAll: true,
@@ -170,6 +172,8 @@ func lowerCFenceInPlace(l *opsLowerer) {
 		origSym := d.Sym
 		origParams := append([]hir.TypeID(nil), d.ParamTypes...)
 		origResults := append([]hir.TypeID(nil), d.ResultTypes...)
+		origCSRet := d.CSRetType
+		origCByVal := append([]hir.TypeID(nil), d.CByValTypes...)
 		goBase := d.GoName
 		if goBase == "" {
 			goBase = origSym
@@ -185,13 +189,15 @@ func lowerCFenceInPlace(l *opsLowerer) {
 		d.Sym = bodySym
 		d.CallConv = cabi.CallConvGo
 		d.LinkNamespace = 0
+		d.CSRetType = 0
+		d.CByValTypes = nil
 		d.Internal = true
 		d.NoInline = true
 		backend.ClassifyFuncDecl(out.Target, out.Types, d)
 		delete(l.declIdxBySym, origSym)
 		l.declIdxBySym[bodySym] = dIdx
 
-		wrapFn := buildCCallbackWrapper(origSym, bodySym, origParams, origResults, false)
+		wrapFn := buildCCallbackWrapper(origSym, bodySym, origParams, origResults, origCSRet, origCByVal, false)
 		addedFuncs = append(addedFuncs, wrapFn)
 	}
 
@@ -285,7 +291,7 @@ func lowerCFenceInPlace(l *opsLowerer) {
 				if out.PkgPath != "" && !strings.Contains(ccbSym, ".") {
 					ccbSym = out.PkgPath + "." + ccbSym
 				}
-				ccbFn := buildCCallbackWrapper(ccbSym, origSym, od.ParamTypes, od.ResultTypes, true)
+				ccbFn := buildCCallbackWrapper(ccbSym, origSym, od.ParamTypes, od.ResultTypes, 0, nil, true)
 				addedFuncs = append(addedFuncs, ccbFn)
 				fvSym := l.ensureFuncValGlobal(ccbSym)
 				ccbFvByOrig[origSym] = fvSym
@@ -296,11 +302,16 @@ func lowerCFenceInPlace(l *opsLowerer) {
 	}
 
 	// 3. Synthesize deduplicated cold `<sym>$cfence` + `<sym>$cfence_tramp` pairs
+	//    with per-call-site epoch-validated safe tokens (`<sym>$cfence_site`)
 	//    and rewrite functions with blocking non-CGo OpForeignCall or callback substitutions.
-	wrapSymByKey := make(map[string]string)
+	type cfenceWrapInfo struct {
+		wrapSym string
+		siteSym string
+	}
+	wrapInfoByKey := make(map[string]cfenceWrapInfo)
 	wrapSeq := 0
 
-	getOrBuildCFenceWrap := func(origSym string, argTids []hir.TypeID, retTid hir.TypeID) string {
+	getOrBuildCFenceWrap := func(origSym string, argTids []hir.TypeID, retTid hir.TypeID) cfenceWrapInfo {
 		var kb strings.Builder
 		kb.WriteString(origSym)
 		kb.WriteByte('(')
@@ -312,10 +323,11 @@ func lowerCFenceInPlace(l *opsLowerer) {
 		}
 		fmt.Fprintf(&kb, ")->%d", retTid)
 		key := kb.String()
-		if sym, ok := wrapSymByKey[key]; ok {
-			return sym
+		if wi, ok := wrapInfoByKey[key]; ok {
+			return wi
 		}
 		ensureCExtern("__llgo2_c_fence_call", []hir.TypeID{l.tidUnsafePtr, l.tidUnsafePtr}, nil, false)
+		ensureCExtern("__llgo2_c_fence_check_site", []hir.TypeID{l.tidUnsafePtr, l.tidUnsafePtr}, []hir.TypeID{l.tidI32}, true)
 
 		wrapSeq++
 		pfx := out.PkgPath
@@ -324,6 +336,13 @@ func lowerCFenceInPlace(l *opsLowerer) {
 		}
 		wrapSym := fmt.Sprintf("%s.%s.%d$cfence", pfx, origSym, wrapSeq)
 		trampSym := fmt.Sprintf("%s.%s.%d$cfence_tramp", pfx, origSym, wrapSeq)
+		siteSym := fmt.Sprintf("%s.%s.%d$cfence_site", pfx, origSym, wrapSeq)
+		l.addGlobal(backend.GlobalDecl{
+			Sym:     siteSym,
+			Type:    l.tidU32,
+			Linkage: backend.GlobalInternal,
+			Align:   4,
+		})
 
 		retIsVoid := retTid == 0 || (l.typeDesc(retTid) != nil && l.typeDesc(retTid).Kind == hir.TypeVoid)
 		fieldTids := make([]hir.TypeID, 0, len(argTids)+1)
@@ -368,7 +387,9 @@ func lowerCFenceInPlace(l *opsLowerer) {
 		})
 		addedFuncs = append(addedFuncs, tfn)
 
-		// Cold Go wrapper called only when __llgo2_c_fence_enabled != 0.
+		// Cold Go wrapper called on first invocation, epoch bump (dlopen), or known-unsafe targets.
+		// Probes target once via __llgo2_c_fence_check_site(&site, &origSym); safe targets
+		// cache safe_token and run directly without setjmp on this and all subsequent calls.
 		wfn := mir.NewFunc(wrapSym, out.Target)
 		wfn.ParamTypes = append([]hir.TypeID(nil), argTids...)
 		wfn.NoInline = true
@@ -381,23 +402,49 @@ func lowerCFenceInPlace(l *opsLowerer) {
 		if frameTid != 0 {
 			framePtr = wfn.Emit(0, mir.OpAlloc, frameTid, 0, ".cfence.args", mir.FlagNoZeroInit, 0, wMem)
 			wMem = framePtr
-			for k := range argTids {
-				fp := wfn.Emit(0, mir.OpFieldAddr, frameTid, int64(k), "", 0, 0, framePtr)
-				wMem = wfn.Emit(0, mir.OpStore, 0, 0, "", 0, 0, fp, wParams[k], wMem)
-			}
 		} else {
 			framePtr = wfn.Emit(0, mir.OpConstNil, l.tidUnsafePtr, 0, "", 0, 0)
 		}
-		trampPtr := wfn.Emit(0, mir.OpGlobalAddr, l.tidUnsafePtr, 0, trampSym, 0, 0)
-		wMem = wfn.Emit(0, mir.OpForeignCall, 0, 0, "__llgo2_c_fence_call", mir.FlagNonBlocking, 0, trampPtr, framePtr, wMem)
+		sitePtr := wfn.Emit(0, mir.OpGlobalAddr, l.tidUnsafePtr, 0, siteSym, 0, 0)
+		targetPtr := wfn.Emit(0, mir.OpGlobalAddr, l.tidUnsafePtr, 0, origSym, 0, 0)
+		need := wfn.Emit(0, mir.OpForeignCall, l.tidI32, 0, "__llgo2_c_fence_check_site", mir.FlagNonBlocking, 0, sitePtr, targetPtr, wMem)
+		wMem = need
+		zeroI32 := wfn.Emit(0, mir.OpConstInt, l.tidI32, 0, "", 0, 0)
+		needFence := wfn.Emit(0, mir.OpCmpNeq, l.tidBool, 0, "", 0, 0, need, zeroI32)
+
+		fenceBB := wfn.NewBlock("cfence.armed")
+		directBB := wfn.NewBlock("cfence.direct")
+		wfn.SetBranch(0, needFence, fenceBB, directBB)
+
+		// Direct branch: target verified unwind-safe -> call directly with zero setjmp.
+		dArgs := make([]mir.ValueID, 0, len(wParams)+1)
+		dArgs = append(dArgs, wParams...)
+		dArgs = append(dArgs, wMem)
+		dRes := wfn.Emit(directBB, mir.OpForeignCall, retTid, 0, origSym, mir.FlagCWrapSafe, 0, dArgs...)
+		if !retIsVoid {
+			wfn.SetReturn(directBB, dRes, dRes)
+		} else {
+			wfn.SetReturn(directBB, mir.NoValue, dRes)
+		}
+
+		// Fenced branch: target lacks unwind info or transitively calls unsafe code -> setjmp fence.
+		fMem := wMem
+		if frameTid != 0 {
+			for k := range argTids {
+				fp := wfn.Emit(fenceBB, mir.OpFieldAddr, frameTid, int64(k), "", 0, 0, framePtr)
+				fMem = wfn.Emit(fenceBB, mir.OpStore, 0, 0, "", 0, 0, fp, wParams[k], fMem)
+			}
+		}
+		trampPtr := wfn.Emit(fenceBB, mir.OpGlobalAddr, l.tidUnsafePtr, 0, trampSym, 0, 0)
+		fMem = wfn.Emit(fenceBB, mir.OpForeignCall, 0, 0, "__llgo2_c_fence_call", mir.FlagNonBlocking, 0, trampPtr, framePtr, fMem)
 		var resTypes []hir.TypeID
 		if !retIsVoid {
 			resTypes = []hir.TypeID{retTid}
-			rp := wfn.Emit(0, mir.OpFieldAddr, frameTid, int64(len(argTids)), "", 0, 0, framePtr)
-			rv := wfn.Emit(0, mir.OpLoad, retTid, 0, "", 0, 0, rp, wMem)
-			wfn.SetReturn(0, rv, wMem)
+			rp := wfn.Emit(fenceBB, mir.OpFieldAddr, frameTid, int64(len(argTids)), "", 0, 0, framePtr)
+			rv := wfn.Emit(fenceBB, mir.OpLoad, retTid, 0, "", 0, 0, rp, fMem)
+			wfn.SetReturn(fenceBB, rv, fMem)
 		} else {
-			wfn.SetReturn(0, mir.NoValue, wMem)
+			wfn.SetReturn(fenceBB, mir.NoValue, fMem)
 		}
 		addLocalDecl(backend.FuncDecl{
 			Sym:         wrapSym,
@@ -410,8 +457,9 @@ func lowerCFenceInPlace(l *opsLowerer) {
 			OptForSize:  true,
 		})
 		addedFuncs = append(addedFuncs, wfn)
-		wrapSymByKey[key] = wrapSym
-		return wrapSym
+		wi := cfenceWrapInfo{wrapSym: wrapSym, siteSym: siteSym}
+		wrapInfoByKey[key] = wi
+		return wi
 	}
 
 	anyFenceSplit := false
@@ -505,22 +553,25 @@ func lowerCFenceInPlace(l *opsLowerer) {
 						continue
 					}
 
-					// Blocking non-CGo C call: 1-branch fast path (zero setjmp / zero stack)
-					// guarded by __llgo2_c_fence_enabled; cold path routes via __llgo2_c_fence_call.
+					// Blocking non-CGo C call: per-call-site 1-branch fast path (zero setjmp / zero stack)
+					// guarded by `site == __llgo2_c_fence_safe_token`; cold path probes once & routes
+					// unsafe targets via __llgo2_c_fence_call while keeping safe .so/.a at 0 setjmp.
 					anyFenceSplit = true
-					l.ensureExternGlobal("__llgo2_c_fence_enabled", l.tidI32)
-					wrapSym := getOrBuildCFenceWrap(v.AuxSym, argTids, v.Type)
+					l.ensureExternGlobal("__llgo2_c_fence_safe_token", l.tidU32)
+					wi := getOrBuildCFenceWrap(v.AuxSym, argTids, v.Type)
 
-					flagAddr := rw.emitGlobalAddr("__llgo2_c_fence_enabled", l.tidUnsafePtr, 0)
-					flagVal := rw.emitLoad(flagAddr, l.tidI32)
-					isArmed := rw.emit(mir.OpCmpNeq, l.tidBool, 0, "", 0, flagVal, rw.emitConstInt(l.tidI32, 0))
+					siteAddr := rw.emitGlobalAddr(wi.siteSym, l.tidUnsafePtr, 0)
+					siteVal := rw.emitLoad(siteAddr, l.tidU32)
+					tokAddr := rw.emitGlobalAddr("__llgo2_c_fence_safe_token", l.tidUnsafePtr, 0)
+					tokVal := rw.emitLoad(tokAddr, l.tidU32)
+					needCheck := rw.emit(mir.OpCmpNeq, l.tidBool, 0, "", 0, siteVal, tokVal)
 
 					entryBB := rw.curBlk
 					entryMem := rw.curMem
 					coldBB := rw.newSubBlock("cfence.cold")
 					fastBB := rw.newSubBlock("cfence.fast")
 					joinBB := rw.newSubBlock("cfence.join")
-					rw.setBranch(entryBB, isArmed, coldBB, fastBB)
+					rw.setBranch(entryBB, needCheck, coldBB, fastBB)
 
 					// Fast path: original direct OpForeignCall with original flags.
 					rw.curBlk = fastBB
@@ -532,13 +583,13 @@ func lowerCFenceInPlace(l *opsLowerer) {
 					fastMem := fastRes
 					rw.setJump(fastBB, joinBB)
 
-					// Cold path: call noinline cold fence wrapper.
+					// Cold path: call noinline cold per-site probe/fence wrapper.
 					rw.curBlk = coldBB
 					rw.curMem = entryMem
 					coldArgs := make([]mir.ValueID, 0, len(dataVals)+1)
 					coldArgs = append(coldArgs, dataVals...)
 					coldArgs = append(coldArgs, entryMem)
-					coldRes := rw.emit(mir.OpCall, v.Type, 0, wrapSym, 0, coldArgs...)
+					coldRes := rw.emit(mir.OpCall, v.Type, 0, wi.wrapSym, 0, coldArgs...)
 					coldMem := coldRes
 					rw.setJump(coldBB, joinBB)
 

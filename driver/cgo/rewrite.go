@@ -27,6 +27,7 @@ const cgo2DirectMarker = "\n/* llgo2-adr09-direct-cabi */\n"
 const cgo2FencePreamble = `#if (defined(__APPLE__) || defined(__linux__)) && (defined(__x86_64__) || defined(__aarch64__))
 #define LLGO2_CGO_HAS_FENCE 1
 #include <setjmp.h>
+#include <stdint.h>
 typedef struct _llgo2_c_fence_s {
 	jmp_buf jb;
 	void*   prev;
@@ -41,6 +42,8 @@ typedef struct _llgo2_c_fence_s {
 	void*   pending_ex;
 } _llgo2_c_fence_t;
 extern volatile int __llgo2_c_fence_enabled;
+extern volatile unsigned int __llgo2_c_fence_safe_token;
+extern int __llgo2_c_fence_check_site(unsigned int*, void*);
 extern void __llgo2_c_fence_push(void*, void (*)(void*), void*);
 extern void __llgo2_c_fence_pop(void*);
 extern void __llgo2_c_fence_rethrow(void*) __attribute__((noreturn));
@@ -304,8 +307,18 @@ func buildDirectCWrapper(cgoSym, cName string, isErrno bool, body []string) (Dir
 			argNames = append(argNames, "_llgo2_errno_out")
 		}
 		fenceSym := "_llgo2_fence_" + cgoSym
+		siteSym := "_llgo2_site_" + cgoSym
 		sb.WriteString("#if LLGO2_CGO_HAS_FENCE\n")
+		fmt.Fprintf(&sb, "static unsigned int %s = 0;\n", siteSym)
+		fmt.Fprintf(&sb, "CGO_NO_SANITIZE_THREAD\n%s\n%s(%s);\n", retTypeExpr, directSym, paramSig)
 		fmt.Fprintf(&sb, "static __attribute__((noinline, cold))\n%s\n%s(%s)\n{\n", retTypeExpr, fenceSym, paramSig)
+		fmt.Fprintf(&sb, "#ifdef %s\n\tvoid* _llgo2_tgt = (void*)(uintptr_t)&%s;\n#else\n\tvoid* _llgo2_tgt = (void*)(uintptr_t)(%s);\n#endif\n", cName, directSym, cName)
+		fmt.Fprintf(&sb, "\tif (__llgo2_c_fence_check_site(&%s, _llgo2_tgt) == 0) {\n", siteSym)
+		emitBody("\t\t")
+		if retDecl == "" {
+			sb.WriteString("\t\treturn;\n")
+		}
+		sb.WriteString("\t}\n")
 		sb.WriteString("\t_llgo2_c_fence_t _llgo2_f;\n")
 		sb.WriteString("\t_llgo2_c_fence_t* _llgo2_fp __attribute__((cleanup(_llgo2_c_fence_cleanup))) = &_llgo2_f;\n")
 		sb.WriteString("\t__llgo2_c_fence_push(&_llgo2_f, _llgo2_c_fence_do_longjmp, __builtin_frame_address(0));\n")
@@ -338,7 +351,7 @@ func buildDirectCWrapper(cgoSym, cName string, isErrno bool, body []string) (Dir
 
 		fmt.Fprintf(&sb, "CGO_NO_SANITIZE_THREAD\n%s\n%s(%s)\n{\n", retTypeExpr, directSym, paramSig)
 		sb.WriteString("#if LLGO2_CGO_HAS_FENCE\n")
-		sb.WriteString("\tif (__builtin_expect(__llgo2_c_fence_enabled != 0, 0)) {\n")
+		fmt.Fprintf(&sb, "\tif (__builtin_expect(%s != __llgo2_c_fence_safe_token, 0)) {\n", siteSym)
 		if retDecl != "" {
 			fmt.Fprintf(&sb, "\t\treturn %s(%s);\n", fenceSym, strings.Join(argNames, ", "))
 		} else {

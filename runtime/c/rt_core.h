@@ -580,14 +580,19 @@ typedef struct llgo2_c_fence {
 } llgo2_c_fence;
 LLGO2_RT_EXT llgo2_c_fence* llgo2_c_fence_head(void);
 LLGO2_RT_EXT void llgo2_c_fence_auto_probe(void);
+LLGO2_RT_EXT int32_t llgo2_c_fence_probe_target(void* target_fn);
 LLGO2_RT_EXT void llgo2_eh_throw_fault(void* vtable, void* data);
 LLGO2_RT_EXT void llgo2_eh_ensure_snap_trimmed(llgo2_eh_exception* ex);
 #endif
 extern volatile int32_t __llgo2_c_fence_enabled;
+extern volatile uint32_t __llgo2_c_fence_safe_token;
 LLGO2_RT_EXT void* __llgo2_cgo_cb_tramp_fv;
 LLGO2_RT_EXT void (*__llgo2_c_fence_longjmp_fn)(void* jb);
 LLGO2_RT_EXT void (*__llgo2_c_fence_call_fn)(void (*tramp)(void*), void* args);
+LLGO2_RT_EXT int32_t (*__llgo2_c_fence_probe_target_fn)(void* target_fn);
 void __llgo2_c_fence_enable(void);
+int32_t __llgo2_c_fence_check_site(uint32_t* site, void* target_fn);
+int32_t __llgo2_c_fence_probe_addr(void* target_fn);
 void __llgo2_set_cgo_cb_tramp(void* fv);
 void __llgo2_call_cgo_exp(void* fn, void* a);
 void __llgo2_c_fence_push(void* raw_fence, void (*lj)(void*), void* caller_fp);

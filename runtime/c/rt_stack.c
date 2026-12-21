@@ -39,13 +39,18 @@ LLGO2_SCHED_TRAMP void crosscall2(void (*fn)(void*), void* a, int n, size_t ctxt
     }
 #endif
     void* tramp_fv = __llgo2_cgo_cb_tramp_fv;
-    if (__builtin_expect(tramp_fv != NULL && __llgo2_c_fence_enabled != 0, 0)) {
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+    if (__builtin_expect(tramp_fv != NULL && fence != NULL, 0)) {
         void* code = *(void**)tramp_fv;
         typedef void (*fv2_t)(void* LLGO2_SWIFTSELF, void*, void*) LLGO2_SWIFTCALL;
         ((fv2_t)code)(tramp_fv, (void*)fn, a);
     } else {
         fn(a);
     }
+#else
+    (void)tramp_fv;
+    fn(a);
+#endif
 #if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
     if (fence) {
         fence->callback_fp = prev_cb_fp;
@@ -102,17 +107,9 @@ static __attribute__((noinline, cold)) void llgo2_c_fence_call_sjlj(void (*tramp
 void __llgo2_c_fence_enable(void) {
 #if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
     __llgo2_c_fence_call_fn = llgo2_c_fence_call_sjlj;
+    __llgo2_c_fence_probe_target_fn = llgo2_c_fence_probe_target;
     llgo2_c_fence_auto_probe();
 #endif
-}
-
-void __llgo2_c_fence_call(void (*tramp)(void*), void* args) {
-    if (!tramp) return;
-    if (__builtin_expect(__llgo2_c_fence_call_fn != NULL, 1)) {
-        __llgo2_c_fence_call_fn(tramp, args);
-    } else {
-        tramp(args);
-    }
 }
 
 typedef struct {

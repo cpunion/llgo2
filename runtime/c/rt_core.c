@@ -139,11 +139,43 @@ LLGO2_RT_DEF void* __llgo2_cgo_traceback_fn = NULL;
 LLGO2_RT_DEF void* __llgo2_cgo_context_fn = NULL;
 LLGO2_RT_DEF void* __llgo2_cgo_symbolizer_fn = NULL;
 volatile int32_t __llgo2_c_fence_enabled = 0;
+volatile uint32_t __llgo2_c_fence_safe_token = 1u;
 LLGO2_RT_DEF void* __llgo2_cgo_cb_tramp_fv = NULL;
 LLGO2_RT_DEF void (*__llgo2_c_fence_longjmp_fn)(void* jb) = NULL;
 LLGO2_RT_DEF void (*__llgo2_c_fence_call_fn)(void (*tramp)(void*), void* args) = NULL;
+LLGO2_RT_DEF int32_t (*__llgo2_c_fence_probe_target_fn)(void* target_fn) = NULL;
 LLGO2_RT_DEF uintptr_t __llgo2_sigpanic_trampoline_pc = 0;
 LLGO2_RT_DEF _Atomic uintptr_t g_gc_stw_owner_tls = 0;
+
+int32_t __llgo2_c_fence_check_site(uint32_t* site, void* target_fn) {
+    if (!site) return 0;
+    uint32_t tok = __atomic_load_n(&__llgo2_c_fence_safe_token, __ATOMIC_ACQUIRE);
+    uint32_t st = __atomic_load_n(site, __ATOMIC_RELAXED);
+    if (__builtin_expect(st == tok, 1)) return 0;
+    if (st == tok + 1u) return 1;
+    int32_t (*probe)(void*) = __llgo2_c_fence_probe_target_fn;
+    if (__builtin_expect(probe == NULL, 1)) {
+        __atomic_store_n(site, tok, __ATOMIC_RELEASE);
+        return 0;
+    }
+    int32_t need = probe(target_fn);
+    __atomic_store_n(site, need ? (tok + 1u) : tok, __ATOMIC_RELEASE);
+    return need;
+}
+
+int32_t __llgo2_c_fence_probe_addr(void* target_fn) {
+    int32_t (*probe)(void*) = __llgo2_c_fence_probe_target_fn;
+    return probe ? probe(target_fn) : 0;
+}
+
+void __llgo2_c_fence_call(void (*tramp)(void*), void* args) {
+    if (!tramp) return;
+    if (__builtin_expect(__llgo2_c_fence_call_fn != NULL, 1)) {
+        __llgo2_c_fence_call_fn(tramp, args);
+    } else {
+        tramp(args);
+    }
+}
 
 void __llgo2_set_cgo_cb_tramp(void* fv) {
     __llgo2_cgo_cb_tramp_fv = fv;

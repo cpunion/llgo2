@@ -358,7 +358,7 @@ func Process(req Request) (*Result, error) {
 			return nil, err
 		}
 		h := sha256.New()
-		fmt.Fprintf(h, "cgo-v6\n%s\nmode=%d\ntarget=%s\ngoroot=%s\n%s\n", req.PkgPath, req.Mode, targetFP, req.GOROOT, strings.Join(cflags, " "))
+		fmt.Fprintf(h, "cgo-v7\n%s\nmode=%d\ntarget=%s\ngoroot=%s\n%s\n", req.PkgPath, req.Mode, targetFP, req.GOROOT, strings.Join(cflags, " "))
 		for _, sf := range req.Sources {
 			sh := sha256.Sum256([]byte(sf.Src))
 			fmt.Fprintf(h, "%s:%x\n", filepath.Base(sf.Name), sh[:8])
