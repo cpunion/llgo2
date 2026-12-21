@@ -25,6 +25,7 @@ func lowerSingleBodyNativeCoro(
 	directCoroSet map[string]bool,
 	unitCoroSites map[string][]mir.ValueID,
 	calledExtCoros map[string]bool,
+	dbgSnap []origCoroDbgVar,
 ) (*NativeCoroFunc, error) {
 	hasDynDefer := false
 	for i := range orig.Values {
@@ -351,6 +352,99 @@ func lowerSingleBodyNativeCoro(
 		}
 
 		var resolveVal func(curBlk mir.BlockID, curMem mir.ValueID, origVid mir.ValueID) (mir.ValueID, mir.ValueID)
+		var emitRematNode func(curBlk mir.BlockID, curMem mir.ValueID, origVid mir.ValueID, depth int, memo map[mir.ValueID]mir.ValueID) (mir.ValueID, mir.ValueID)
+		emitRematNode = func(curBlk mir.BlockID, curMem mir.ValueID, origVid mir.ValueID, depth int, memo map[mir.ValueID]mir.ValueID) (mir.ValueID, mir.ValueID) {
+			if origVid == mir.NoValue || int(origVid) >= len(orig.Values) {
+				return mir.NoValue, curMem
+			}
+			if v, ok := memo[origVid]; ok {
+				return v, curMem
+			}
+			if la, ok := localAlloc[origVid]; ok {
+				return la, curMem
+			}
+			ov := &orig.Values[origVid]
+			// Zero-sized non-pointer values (struct{}, [0]T) carry 0 bits of state.
+			if !isAddrProducingCoroOp(ov.Op) && !ov.Op.RequiresMem() && !ov.Op.ProducesMem() && isZeroSizedNonPtrType(pkg, ov.Type) {
+				z := bf.Emit(curBlk, mir.OpConstNil, ov.Type, 0, "", 0, ov.Line)
+				memo[origVid] = z
+				return z, curMem
+			}
+			// Zero-leaf constants / globals / nil-env closures are always emitted directly.
+			switch ov.Op {
+			case mir.OpConstInt, mir.OpConstFloat, mir.OpConstBool, mir.OpConstString,
+				mir.OpConstNil, mir.OpConstComplex, mir.OpGlobalAddr:
+				c := bf.Emit(curBlk, ov.Op, ov.Type, ov.AuxInt, ov.AuxSym, ov.Flags, ov.Line)
+				memo[origVid] = c
+				return c, curMem
+			case mir.OpMakeClosure:
+				oargs := orig.ValueArgs(origVid)
+				if len(oargs) == 1 && int(oargs[0]) < len(orig.Values) && orig.Values[oargs[0]].Op == mir.OpConstNil {
+					envOv := &orig.Values[oargs[0]]
+					nilEnv := bf.Emit(curBlk, mir.OpConstNil, envOv.Type, envOv.AuxInt, envOv.AuxSym, envOv.Flags, envOv.Line)
+					cl := bf.Emit(curBlk, mir.OpMakeClosure, ov.Type, ov.AuxInt, ov.AuxSym, ov.Flags, ov.Line, nilEnv)
+					memo[origVid] = cl
+					return cl, curMem
+				}
+			}
+			// At depth > 0, stop at spilled leaves or already-dominating values.
+			if depth > 0 {
+				if omitResume && valMap[origVid] != mir.NoValue {
+					return valMap[origVid], curMem
+				}
+				if !omitResume {
+					if ls, hasSpill := localSpill[origVid]; hasSpill {
+						dBlk := origDefBlk[origVid]
+						crossesUnwind := curInUnwind && (dBlk < 0 || !unwindBlks[mir.BlockID(dBlk)])
+						if valSeg[origVid] == segID && valMap[origVid] != mir.NoValue && !crossesUnwind {
+							return valMap[origVid], curMem
+						}
+						ff := fl.Fields[fl.SpillField[origVid]]
+						ld := bf.Emit(curBlk, mir.OpLoad, ff.Type, 0, "", 0, ov.Line, ls, curMem)
+						memo[origVid] = ld
+						return ld, curMem
+					}
+					dBlk := origDefBlk[origVid]
+					crossesUnwind := curInUnwind && (dBlk < 0 || !unwindBlks[mir.BlockID(dBlk)])
+					if valSeg[origVid] == segID && valMap[origVid] != mir.NoValue && !crossesUnwind {
+						return valMap[origVid], curMem
+					}
+				}
+				if ov.Op == mir.OpParam {
+					pi := int(ov.AuxInt)
+					if pi >= 0 && pi < len(origParams) {
+						return origParams[pi], curMem
+					}
+				}
+				if ls, hasSpill := localSpill[origVid]; hasSpill {
+					ff := fl.Fields[fl.SpillField[origVid]]
+					ld := bf.Emit(curBlk, mir.OpLoad, ff.Type, 0, "", 0, ov.Line, ls, curMem)
+					memo[origVid] = ld
+					return ld, curMem
+				}
+			}
+			// Recursively rematerialize pure intermediate operations up to bounded depth.
+			if depth < 16 && !ov.Op.RequiresMem() && !ov.Op.ProducesMem() && ov.Op != mir.OpPhi && ov.Op != mir.OpParam {
+				oargs := orig.ValueArgs(origVid)
+				newArgs := make([]mir.ValueID, len(oargs))
+				for k, a := range oargs {
+					av, cm := emitRematNode(curBlk, curMem, a, depth+1, memo)
+					curMem = cm
+					if av == mir.NoValue {
+						return mir.NoValue, curMem
+					}
+					newArgs[k] = av
+				}
+				em := bf.Emit(curBlk, ov.Op, ov.Type, ov.AuxInt, ov.AuxSym, ov.Flags, ov.Line, newArgs...)
+				memo[origVid] = em
+				return em, curMem
+			}
+			if valMap[origVid] != mir.NoValue {
+				return valMap[origVid], curMem
+			}
+			return mir.NoValue, curMem
+		}
+
 		resolveVal = func(curBlk mir.BlockID, curMem mir.ValueID, origVid mir.ValueID) (mir.ValueID, mir.ValueID) {
 			if origVid == mir.NoValue || int(origVid) >= len(orig.Values) {
 				return mir.NoValue, curMem
@@ -359,49 +453,28 @@ func lowerSingleBodyNativeCoro(
 				return la, curMem
 			}
 			ov := &orig.Values[origVid]
-			switch ov.Op {
-			case mir.OpConstInt, mir.OpConstFloat, mir.OpConstBool, mir.OpConstString,
-				mir.OpConstNil, mir.OpConstComplex, mir.OpGlobalAddr:
-				c := bf.Emit(curBlk, ov.Op, ov.Type, ov.AuxInt, ov.AuxSym, ov.Flags, ov.Line)
-				return c, curMem
-			case mir.OpFieldAddr:
+			if isZeroLeafRematOp(pkg, orig, origVid) {
+				return emitRematNode(curBlk, curMem, origVid, 0, make(map[mir.ValueID]mir.ValueID, 4))
+			}
+			if ov.Op == mir.OpFieldAddr {
 				fargs := orig.ValueArgs(origVid)
 				if len(fargs) >= 1 {
 					if la, ok := localAlloc[fargs[0]]; ok {
 						fa := bf.Emit(curBlk, mir.OpFieldAddr, ov.Type, ov.AuxInt, ov.AuxSym, ov.Flags, ov.Line, la)
 						return fa, curMem
 					}
-					if omitResume && valMap[origVid] != mir.NoValue {
-						return valMap[origVid], curMem
-					}
-					if valSeg[origVid] == segID && valMap[origVid] != mir.NoValue {
-						return valMap[origVid], curMem
-					}
-					baseV, cm := resolveVal(curBlk, curMem, fargs[0])
-					curMem = cm
-					if baseV != mir.NoValue {
-						fa := bf.Emit(curBlk, mir.OpFieldAddr, ov.Type, ov.AuxInt, ov.AuxSym, ov.Flags, ov.Line, baseV)
-						return fa, curMem
-					}
 				}
-			case mir.OpUnsafeAdd:
-				uargs := orig.ValueArgs(origVid)
-				if len(uargs) >= 2 && int(uargs[1]) < len(orig.Values) && orig.Values[uargs[1]].Op == mir.OpConstInt {
-					if omitResume && valMap[origVid] != mir.NoValue {
-						return valMap[origVid], curMem
-					}
-					if valSeg[origVid] == segID && valMap[origVid] != mir.NoValue {
-						return valMap[origVid], curMem
-					}
-					baseV, cm := resolveVal(curBlk, curMem, uargs[0])
-					curMem = cm
-					if baseV != mir.NoValue {
-						offOv := &orig.Values[uargs[1]]
-						offC := bf.Emit(curBlk, mir.OpConstInt, offOv.Type, offOv.AuxInt, offOv.AuxSym, offOv.Flags, offOv.Line)
-						ua := bf.Emit(curBlk, mir.OpUnsafeAdd, ov.Type, ov.AuxInt, ov.AuxSym, ov.Flags, ov.Line, baseV, offC)
-						return ua, curMem
-					}
+			}
+			if fl.Remat.remats(origVid) {
+				if omitResume && valMap[origVid] != mir.NoValue {
+					return valMap[origVid], curMem
 				}
+				dBlk := origDefBlk[origVid]
+				crossesUnwind := curInUnwind && (dBlk < 0 || !unwindBlks[mir.BlockID(dBlk)])
+				if !omitResume && valSeg[origVid] == segID && valMap[origVid] != mir.NoValue && !crossesUnwind {
+					return valMap[origVid], curMem
+				}
+				return emitRematNode(curBlk, curMem, origVid, 0, make(map[mir.ValueID]mir.ValueID, 8))
 			}
 			// In full-resume bodies, values crossing a suspend site must reload from
 			// localSpill because afterBlk (and coro.defer.unwind on SJLJ resume) can
@@ -1105,7 +1178,7 @@ func lowerSingleBodyNativeCoro(
 			origPhiArgs := orig.ValueArgs(pp.origVid)
 			origPreds := orig.Blocks[pp.origBlk].Preds
 			newBlk := &bf.Blocks[bf.Values[pp.newVid].Block]
-			argOff := uint32(len(bf.Args))
+			matchedArgs := make([]mir.ValueID, 0, len(newBlk.Preds))
 			for _, newPred := range newBlk.Preds {
 				var origArg mir.ValueID = mir.NoValue
 				for pi, op := range origPreds {
@@ -1120,64 +1193,41 @@ func lowerSingleBodyNativeCoro(
 				var matched mir.ValueID = mir.NoValue
 				if origArg != mir.NoValue && int(origArg) < len(orig.Values) {
 					ov := &orig.Values[origArg]
-					switch ov.Op {
-					case mir.OpConstInt, mir.OpConstFloat, mir.OpConstBool, mir.OpConstString,
-						mir.OpConstNil, mir.OpConstComplex, mir.OpGlobalAddr:
-						matched = bf.Emit(newPred, ov.Op, ov.Type, ov.AuxInt, ov.AuxSym, ov.Flags, ov.Line)
-					case mir.OpFieldAddr:
+					if isZeroLeafRematOp(pkg, orig, origArg) {
+						matched, _ = emitRematNode(newPred, entryMem, origArg, 0, make(map[mir.ValueID]mir.ValueID, 4))
+					} else if fl.Remat.remats(origArg) || ov.Op == mir.OpFieldAddr {
 						if omitResume && valMap[origArg] != mir.NoValue {
 							matched = valMap[origArg]
 						} else {
 							segID++
 							matched, _ = resolveVal(newPred, entryMem, origArg)
 						}
-					case mir.OpUnsafeAdd:
-						if isRematConstAddr(orig, origArg) {
-							if omitResume && valMap[origArg] != mir.NoValue {
-								matched = valMap[origArg]
-							} else {
-								segID++
-								matched, _ = resolveVal(newPred, entryMem, origArg)
-							}
-						} else if !omitResume {
-							if ls, hasSpill := localSpill[origArg]; hasSpill {
-								ff := fl.Fields[fl.SpillField[origArg]]
-								matched = bf.Emit(newPred, mir.OpLoad, ff.Type, 0, "", 0, ov.Line, ls, entryMem)
-							} else if valMap[origArg] != mir.NoValue {
-								matched = valMap[origArg]
-							}
+					} else if !omitResume {
+						if ls, hasSpill := localSpill[origArg]; hasSpill {
+							ff := fl.Fields[fl.SpillField[origArg]]
+							matched = bf.Emit(newPred, mir.OpLoad, ff.Type, 0, "", 0, ov.Line, ls, entryMem)
+						} else if la, ok := localAlloc[origArg]; ok {
+							matched = la
+						} else if valMap[origArg] != mir.NoValue {
+							matched = valMap[origArg]
+						}
+					} else {
+						if la, ok := localAlloc[origArg]; ok {
+							matched = la
 						} else if valMap[origArg] != mir.NoValue {
 							matched = valMap[origArg]
 						} else if ls, hasSpill := localSpill[origArg]; hasSpill {
 							ff := fl.Fields[fl.SpillField[origArg]]
 							matched = bf.Emit(newPred, mir.OpLoad, ff.Type, 0, "", 0, ov.Line, ls, entryMem)
 						}
-					default:
-						if !omitResume {
-							if ls, hasSpill := localSpill[origArg]; hasSpill {
-								ff := fl.Fields[fl.SpillField[origArg]]
-								matched = bf.Emit(newPred, mir.OpLoad, ff.Type, 0, "", 0, ov.Line, ls, entryMem)
-							} else if la, ok := localAlloc[origArg]; ok {
-								matched = la
-							} else if valMap[origArg] != mir.NoValue {
-								matched = valMap[origArg]
-							}
-						} else {
-							if la, ok := localAlloc[origArg]; ok {
-								matched = la
-							} else if valMap[origArg] != mir.NoValue {
-								matched = valMap[origArg]
-							} else if ls, hasSpill := localSpill[origArg]; hasSpill {
-								ff := fl.Fields[fl.SpillField[origArg]]
-								matched = bf.Emit(newPred, mir.OpLoad, ff.Type, 0, "", 0, ov.Line, ls, entryMem)
-							}
-						}
 					}
 				}
-				bf.Args = append(bf.Args, matched)
+				matchedArgs = append(matchedArgs, matched)
 			}
+			argOff := uint32(len(bf.Args))
+			bf.Args = append(bf.Args, matchedArgs...)
 			bf.Values[pp.newVid].ArgOff = argOff
-			bf.Values[pp.newVid].ArgLen = uint16(len(newBlk.Preds))
+			bf.Values[pp.newVid].ArgLen = uint16(len(matchedArgs))
 		}
 
 		if mir.VerifyEnabled() {
@@ -1277,6 +1327,19 @@ func lowerSingleBodyNativeCoro(
 	if mir.VerifyEnabled() {
 		if err := mir.Verify(wf); err != nil {
 			return nil, fmt.Errorf("mir/coro: verify stackless wrapper %s: %w\n%s", wf.Name, err, wf.Format())
+		}
+	}
+
+	if len(dbgSnap) > 0 {
+		allFrameDbg, promotedFrameDbg := buildCoroFrameDbgVars(orig, fl, dbgSnap)
+		if len(allFrameDbg) > 0 {
+			rf.FrameDbgVars = withFrameParam(allFrameDbg, 0)
+			if rbf != nil {
+				rbf.FrameDbgVars = withFrameParam(allFrameDbg, 1)
+			}
+		}
+		if len(promotedFrameDbg) > 0 {
+			bf.FrameDbgVars = withFrameParam(promotedFrameDbg, 1)
 		}
 	}
 

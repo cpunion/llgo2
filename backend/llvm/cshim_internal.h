@@ -452,6 +452,18 @@ enum FuncFlags : uint32_t {
     FuncFlagTSanAcquireLoads = 1u << 19,
     FuncFlagCallerIntrospect = 1u << 20,
     FuncFlagDefaultVis       = 1u << 21,
+    FuncFlagHasFrameDbgVars  = 1u << 22,
+};
+
+struct WireFrameDbgVar {
+    llvm::StringRef name;
+    uint32_t type = 0;
+    uint32_t frame_param = 0;
+    int64_t frame_offset = 0;
+    int64_t indirect_offset = 0;
+    uint16_t arg_index = 0;
+    uint32_t line = 0;
+    bool is_indirect = false;
 };
 
 struct WireFunc {
@@ -461,6 +473,7 @@ struct WireFunc {
     std::vector<WireValue> values;
     std::vector<uint32_t> args;
     std::vector<WireBlock> blocks;
+    std::vector<WireFrameDbgVar> frame_dbg_vars;
 };
 
 struct GoParamMap {

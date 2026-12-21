@@ -30,6 +30,7 @@ func coroDebugWriter(envKey string) io.Writer {
 type unitBuildConfig struct {
 	synthMain                  bool
 	optLevel                   int
+	debugInfo                  bool
 	pruneReflect               bool
 	keepFuncs                  map[hir.FuncID]bool
 	keepVTs                    map[int]bool
@@ -583,11 +584,14 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, cfg unitBuildConfig
 				return localSummaries[sym].NoSelfPtrMask | pass.BuiltinNoEscapeParamMask(sym)
 			}
 		}
-		if optLevel == 4 || optLevel == 5 || dbgPromote != nil || noSelfPtrFn != nil {
+		if optLevel == 4 || optLevel == 5 || cfg.debugInfo || dbgPromote != nil || noSelfPtrFn != nil {
 			if msExt != nil {
 				extCopy := *msExt
 				if optLevel == 4 || optLevel == 5 {
 					extCopy.OptSize = true
+				}
+				if cfg.debugInfo {
+					extCopy.DebugInfo = true
 				}
 				if dbgPromote != nil {
 					extCopy.DebugPromote = dbgPromote
@@ -598,6 +602,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, cfg unitBuildConfig
 			} else {
 				msExt = &coro.ExternalMaySuspend{
 					OptSize:            optLevel == 4 || optLevel == 5,
+					DebugInfo:          cfg.debugInfo,
 					DebugPromote:       dbgPromote,
 					NoSelfPtrMask:      noSelfPtrFn,
 					IfaceNoSelfPtrMask: ifaceNoSelfPtrFn,
@@ -615,6 +620,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, cfg unitBuildConfig
 		stackfulTramps = nres.Spawns
 		unit.Funcs = nres.Funcs
 		unit.Types = reader.Pkg.Types
+		unit.Strings = reader.Pkg.Strings
 		if optLevel >= 2 && inlineIdx != nil {
 			if fti == nil {
 				fti = newForeignTypeImporter(unit, reader.Pkg.Path)
@@ -742,6 +748,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, cfg unitBuildConfig
 		}
 		unit.Funcs = loweredFuncs
 		unit.Types = reader.Pkg.Types
+		unit.Strings = reader.Pkg.Strings
 
 		// Register prototypes for synthesized $alloc / $resume / $spawn functions.
 		for _, lf := range loweredMap {

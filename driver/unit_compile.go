@@ -255,6 +255,7 @@ func (c *moduleCodegenCtx) compilePackage(impPath string) (pkgBuildOut, error) {
 		c.mirSem <- struct{}{}
 		unit, uerr := buildBackendUnit(reader, c.req.Target, unitBuildConfig{
 			optLevel:                   int(c.req.Opts.OptLevel),
+			debugInfo:                  c.req.Opts.DebugInfo,
 			pruneReflect:               facts.PruneReflect,
 			keepFuncs:                  keepFuncs,
 			keepVTs:                    keepVTs,

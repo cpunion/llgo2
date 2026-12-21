@@ -17,8 +17,8 @@ import (
 
 // Magic and Version identify the Low-MIR wire format consumed by cshim_emit.cpp.
 const (
-	Magic   = "LL2MIR\x00\x10"
-	Version = uint32(16)
+	Magic   = "LL2MIR\x00\x11"
+	Version = uint32(17)
 )
 
 // Target capability bits precomputed once in Go from target.Spec and consumed
@@ -75,6 +75,7 @@ const (
 	FuncFlagTSanAcquireLoads uint32 = 1 << 19
 	FuncFlagCallerIntrospect uint32 = 1 << 20
 	FuncFlagDefaultVis       uint32 = 1 << 21
+	FuncFlagHasFrameDbgVars  uint32 = 1 << 22
 )
 
 func computeTargetCaps(spec *target.Spec) uint32 {
@@ -466,6 +467,9 @@ func Encode(unit *backend.Unit) []byte {
 			d = declByGoName[fn.Name]
 		}
 		ff := computeFuncFlags(fn.Name, d, declSyms)
+		if len(fn.FrameDbgVars) > 0 {
+			ff |= FuncFlagHasFrameDbgVars
+		}
 		encodeFunc(&w, fn, ff)
 	}
 
@@ -523,6 +527,24 @@ func encodeFunc(w *bytes.Buffer, fn *mir.Func, funcFlags uint32) {
 				writeI64(w, b.SwitchKeys[k])
 				writeU32(w, uint32(b.SwitchTargets[k]))
 			}
+		}
+	}
+	if funcFlags&FuncFlagHasFrameDbgVars != 0 {
+		writeU32(w, uint32(len(fn.FrameDbgVars)))
+		for i := range fn.FrameDbgVars {
+			dv := &fn.FrameDbgVars[i]
+			writeStr(w, dv.Name)
+			writeU32(w, uint32(dv.Type))
+			writeU32(w, dv.FrameParam)
+			writeI64(w, dv.FrameOffset)
+			writeI64(w, dv.IndirectOffset)
+			writeU16(w, dv.ArgIndex)
+			writeU32(w, dv.Line)
+			var dvFlags byte
+			if dv.IsIndirect {
+				dvFlags |= 1 << 0
+			}
+			w.WriteByte(dvFlags)
 		}
 	}
 }

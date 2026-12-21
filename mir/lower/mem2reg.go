@@ -758,6 +758,7 @@ func promoteFuncAllocasToSSA(l *opsLowerer, orig *mir.Func, decl *backend.FuncDe
 		IsCoroResume:   orig.IsCoroResume,
 		ParamTypes:     append([]hir.TypeID(nil), orig.ParamTypes...),
 		ResultTypes:    append([]hir.TypeID(nil), orig.ResultTypes...),
+		FrameDbgVars:   append([]mir.FrameDbgVar(nil), orig.FrameDbgVars...),
 		Blocks:         make([]mir.Block, nBlks),
 		Values:         make([]mir.Value, 0, nVals+len(vars)*2),
 		Args:           make([]mir.ValueID, 0, len(orig.Args)+len(vars)*4),

@@ -317,9 +317,6 @@ func packCoroFrameStruct(
 			Offset: offset,
 		}
 		endOff := offset + pf.size
-		if pf.hasPointers {
-			ptrData = endOff
-		}
 		offset = endOff
 	}
 
@@ -328,22 +325,42 @@ func packCoroFrameStruct(
 		totalSize = minSize
 	}
 
-	// Build exact GC pointer bitmap (1 bit per pointer-sized word in [0, ptrData)).
-	numPtrWords := (ptrData + ptrSize - 1) / ptrSize
-	bitmap := make([]uint64, (numPtrWords+63)/64)
+	// Build exact GC pointer bitmap (1 bit per pointer-sized word in [0, totalSize))
+	// and compute tight Go-spec ptrData = end of the highest pointer-containing word
+	// (avoiding trailing non-pointer words of string/slice/mixed structs in ptrData!).
+	maxWords := (totalSize + ptrSize - 1) / ptrSize
+	fullBM := make([]uint64, (maxWords+63)/64)
 	for _, f := range fields {
 		if !f.HasPointers {
 			continue
 		}
 		if uintptrEscapes && int(f.Type) < len(pkg.Types) && pkg.Types[f.Type].Kind == hir.TypeUintptr {
 			word := f.Offset / ptrSize
-			if word >= 0 && int(word/64) < len(bitmap) {
-				bitmap[word/64] |= 1 << uint(word%64)
+			if word >= 0 && int(word/64) < len(fullBM) {
+				fullBM[word/64] |= 1 << uint(word%64)
 			}
 			continue
 		}
-		markTypePointerBits(pkg, f.Type, f.Offset, ptrSize, bitmap)
+		markTypePointerBits(pkg, f.Type, f.Offset, ptrSize, fullBM)
 	}
+	highestPtrWord := int64(-1)
+	for wi := len(fullBM) - 1; wi >= 0; wi-- {
+		if fullBM[wi] != 0 {
+			for b := 63; b >= 0; b-- {
+				if (fullBM[wi] & (uint64(1) << uint(b))) != 0 {
+					highestPtrWord = int64(wi)*64 + int64(b)
+					break
+				}
+			}
+			break
+		}
+	}
+	if highestPtrWord >= 0 {
+		ptrData = (highestPtrWord + 1) * ptrSize
+	}
+	numPtrWords := (ptrData + ptrSize - 1) / ptrSize
+	bitmap := make([]uint64, (numPtrWords+63)/64)
+	copy(bitmap, fullBM)
 
 	// Register the coroutine frame struct & pointer types in pkg.Types.
 	structTid := hir.TypeID(len(pkg.Types))
@@ -470,10 +487,22 @@ func computeLiveAcrossSuspends(fn *mir.Func, suspendSites []mir.ValueID) []mir.V
 				blockSuspends[bi] = append(blockSuspends[bi], j)
 			}
 			v := &fn.Values[vi]
+			args := fn.ValueArgs(vid)
 			if v.Op == mir.OpPhi {
+				if (v.Flags & mir.FlagIsMem) != 0 {
+					continue
+				}
+				for k, a := range args {
+					ai := int(a)
+					if ai >= 0 && ai < nVals && k < len(b.Preds) {
+						pb := int(b.Preds[k])
+						if pb >= 0 && pb < nBlks {
+							usesByVal[ai] = append(usesByVal[ai], valUse{blk: pb, pos: len(fn.Blocks[pb].Values)})
+						}
+					}
+				}
 				continue
 			}
-			args := fn.ValueArgs(vid)
 			nData := len(args)
 			if v.Op.RequiresMem() && nData > 0 {
 				nData--
@@ -1088,6 +1117,10 @@ func typeLayoutInfo(pkg *hir.Package, tid hir.TypeID, ptrSize int64) (size, alig
 		return ptrSize * 3, ptrSize, true
 	case hir.TypeInterface:
 		return ptrSize * 2, ptrSize, true
+	case hir.TypeStruct, hir.TypeArray, hir.TypeTuple:
+		if size == 0 && !hasPointers {
+			return 0, align, false
+		}
 	}
 	if size <= 0 {
 		size = ptrSize

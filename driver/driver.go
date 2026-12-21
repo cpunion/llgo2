@@ -126,6 +126,7 @@ func compilePackageWithMeta(req CompileRequest) (*backend.Result, *ProgramFacts,
 	unit, err := buildBackendUnit(reader, req.Target, unitBuildConfig{
 		synthMain: true,
 		optLevel:  int(req.Opts.OptLevel),
+		debugInfo: req.Opts.DebugInfo,
 		facts:     facts,
 	})
 	if err != nil {

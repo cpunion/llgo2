@@ -160,12 +160,12 @@ int llgo2_compile_unit(llgo2_session* sess,
     std::memset(out, 0, sizeof(*out));
 
     WireReader r{mir_buf, mir_len, 0, true};
-    if (mir_len < 12 || std::memcmp(mir_buf, "LL2MIR\x00\x10", 8) != 0) {
+    if (mir_len < 12 || std::memcmp(mir_buf, "LL2MIR\x00\x11", 8) != 0) {
         llgo2::set_err(err_out, "llgo2_compile_unit: invalid Low-MIR wire magic");
         return -1;
     }
     r.pos = 8;
-    if (r.u32() != 16) {
+    if (r.u32() != 17) {
         llgo2::set_err(err_out, "llgo2_compile_unit: unsupported wire version");
         return -1;
     }
@@ -988,6 +988,22 @@ int llgo2_compile_unit(llgo2_session* sess,
                 }
             }
         }
+        if ((wf.decl_flags & FuncFlagHasFrameDbgVars) != 0) {
+            uint32_t n_fdv = r.u32();
+            wf.frame_dbg_vars.resize(n_fdv);
+            for (uint32_t i = 0; i < n_fdv; i++) {
+                auto& dv = wf.frame_dbg_vars[i];
+                dv.name = r.strRef();
+                dv.type = r.u32();
+                dv.frame_param = r.u32();
+                dv.frame_offset = r.i64();
+                dv.indirect_offset = r.i64();
+                dv.arg_index = r.u16();
+                dv.line = r.u32();
+                uint8_t dvFlags = r.u8();
+                dv.is_indirect = (dvFlags & 1u) != 0;
+            }
+        }
         if (!r.ok) {
             llgo2::set_err(err_out, "llgo2_compile_unit: truncated Low-MIR stream");
             return -1;
@@ -1208,6 +1224,14 @@ int llgo2_compile_unit(llgo2_session* sess,
 
         std::unordered_map<uint32_t, unsigned> slotParamIdx;
         std::unordered_set<uint32_t> skipZeroInitAlloca;
+        llvm::StringSet<> frameDbgVarNames;
+        if (fullDebug && dib && sp && fnDIFile && !wf.frame_dbg_vars.empty()) {
+            for (const auto& fdv : wf.frame_dbg_vars) {
+                if (!fdv.name.empty()) {
+                    frameDbgVarNames.insert(fdv.name);
+                }
+            }
+        }
         if (!wf.blocks.empty()) {
             std::unordered_set<uint32_t> seenAlloc;
             std::unordered_set<uint32_t> dirtyAlloc;
@@ -1223,7 +1247,14 @@ int llgo2_compile_unit(llgo2_session* sess,
                     if (dstId < wf.values.size() && valId < wf.values.size() &&
                         wf.values[dstId].op == OpAlloc && wf.values[valId].op == OpParam) {
                         if (fullDebug && sp) {
-                            slotParamIdx[dstId] = static_cast<unsigned>(wf.values[valId].aux_int) + 1;
+                            int64_t pIdx = wf.values[valId].aux_int;
+                            if (is_coro_fn) {
+                                if (pIdx >= 2) {
+                                    slotParamIdx[dstId] = static_cast<unsigned>(pIdx - 2) + 1;
+                                }
+                            } else if (pIdx >= 0) {
+                                slotParamIdx[dstId] = static_cast<unsigned>(pIdx) + 1;
+                            }
                         }
                         if (seenAlloc.count(dstId) && !dirtyAlloc.count(dstId)) {
                             skipZeroInitAlloca.insert(dstId);
@@ -1249,7 +1280,14 @@ int llgo2_compile_unit(llgo2_session* sess,
                     uint32_t valId = wf.args[v.arg_off + 1];
                     if (dstId < wf.values.size() && valId < wf.values.size() &&
                         wf.values[dstId].op == OpAlloc && wf.values[valId].op == OpParam) {
-                        slotParamIdx[dstId] = static_cast<unsigned>(wf.values[valId].aux_int) + 1;
+                        int64_t pIdx = wf.values[valId].aux_int;
+                        if (is_coro_fn) {
+                            if (pIdx >= 2) {
+                                slotParamIdx[dstId] = static_cast<unsigned>(pIdx - 2) + 1;
+                            }
+                        } else if (pIdx >= 0) {
+                            slotParamIdx[dstId] = static_cast<unsigned>(pIdx) + 1;
+                        }
                     }
                 }
             }
@@ -1769,7 +1807,8 @@ int llgo2_compile_unit(llgo2_session* sess,
                                 initSt = ib.CreateStore(llvm::Constant::getNullValue(lty), ai);
                             }
                         }
-                        if (fullDebug && dib && sp && fnDIFile && !wv.aux_sym.empty() && wv.aux_sym[0] != '.' && wv.aux_sym != "_") {
+                        if (fullDebug && dib && sp && fnDIFile && !wv.aux_sym.empty() && wv.aux_sym[0] != '.' && wv.aux_sym != "_" &&
+                            !frameDbgVarNames.contains(wv.aux_sym)) {
                             uint32_t vLine = (wv.line & 0xFFFFFu) > 0 ? (wv.line & 0xFFFFFu) : fnLine;
                             llvm::DIType* diTy = toDIType(wv.type);
                             llvm::DILocalVariable* diVar = nullptr;
@@ -2414,6 +2453,84 @@ int llgo2_compile_unit(llgo2_session* sess,
             }
         }
 
+
+        // Emit DWARF DW_OP_plus_uconst variable locations for coroutine frame slots
+        // (F$resume, F$rescoro, and promoted frame slots in F$coro). Strictly gated
+        // on fullDebug so release / non-debug builds emit 0 instructions & 0 bytes.
+        if (fullDebug && dib && sp && fnDIFile && !wf.frame_dbg_vars.empty() && !llfn->empty()) {
+            auto getMirParamLLVMArg = [&](uint32_t mirParamIdx) -> llvm::Value* {
+                auto pmIt = ul.go_param_maps.find(llfn);
+                if (pmIt != ul.go_param_maps.end() &&
+                    static_cast<size_t>(mirParamIdx) < pmIt->second.entries.size()) {
+                    unsigned llIdx = pmIt->second.entries[static_cast<size_t>(mirParamIdx)].llStart;
+                    if (llIdx < llfn->arg_size()) return llfn->getArg(llIdx);
+                    return nullptr;
+                }
+                unsigned llIdx = mirParamIdx + (fnSRetTy ? 1u : 0u);
+                if (llIdx < llfn->arg_size()) return llfn->getArg(llIdx);
+                return nullptr;
+            };
+
+            llvm::BasicBlock& entryBB = llfn->getEntryBlock();
+            std::unordered_map<uint32_t, std::pair<llvm::AllocaInst*, llvm::Instruction*>> frameDbgSlots;
+            for (const auto& fdv : wf.frame_dbg_vars) {
+                if (fdv.name.empty() || fdv.frame_offset < 0) continue;
+                llvm::AllocaInst* slotAI = nullptr;
+                llvm::Instruction* afterStoreInst = nullptr;
+                auto sit = frameDbgSlots.find(fdv.frame_param);
+                if (sit != frameDbgSlots.end()) {
+                    slotAI = sit->second.first;
+                    afterStoreInst = sit->second.second;
+                } else {
+                    llvm::Value* frameArg = getMirParamLLVMArg(fdv.frame_param);
+                    if (!frameArg || !frameArg->getType()->isPointerTy()) {
+                        frameDbgSlots[fdv.frame_param] = {nullptr, nullptr};
+                        continue;
+                    }
+                    llvm::IRBuilder<> eb(&entryBB, entryBB.begin());
+                    slotAI = eb.CreateAlloca(ptrTy, nullptr, ".coro.frame.dbg");
+                    slotAI->setMetadata("llgo2.no_gc_root", llvm::MDNode::get(sess->ctx, {}));
+                    auto initIt = entryBB.begin();
+                    while (initIt != entryBB.end() &&
+                           (llvm::isa<llvm::AllocaInst>(&*initIt) ||
+                            llvm::isa<llvm::DbgInfoIntrinsic>(&*initIt))) {
+                        ++initIt;
+                    }
+                    llvm::IRBuilder<> sb(&entryBB, initIt);
+                    if (fnLoc) sb.SetCurrentDebugLocation(fnLoc);
+                    auto* stI = sb.CreateStore(frameArg, slotAI);
+                    auto nextIt = std::next(stI->getIterator());
+                    afterStoreInst = (nextIt != entryBB.end()) ? &*nextIt : stI;
+                    frameDbgSlots[fdv.frame_param] = {slotAI, afterStoreInst};
+                }
+                if (!slotAI || !afterStoreInst) continue;
+
+                uint32_t vLine = (fdv.line & 0xFFFFFu) > 0 ? (fdv.line & 0xFFFFFu) : fnLine;
+                llvm::DIFile* vFile = getDIFile(fdv.line >> 20);
+                if (!vFile) vFile = fnDIFile;
+                llvm::DIType* diTy = toDIType(fdv.type);
+                llvm::DILocalVariable* diVar = nullptr;
+                if (fdv.arg_index > 0) {
+                    diVar = dib->createParameterVariable(sp, fdv.name, fdv.arg_index, vFile, vLine, diTy, true);
+                } else {
+                    diVar = dib->createAutoVariable(sp, fdv.name, vFile, vLine, diTy, true);
+                }
+                llvm::SmallVector<uint64_t, 8> exprOps;
+                exprOps.push_back(llvm::dwarf::DW_OP_deref);
+                exprOps.push_back(llvm::dwarf::DW_OP_plus_uconst);
+                exprOps.push_back(static_cast<uint64_t>(fdv.frame_offset));
+                if (fdv.is_indirect) {
+                    exprOps.push_back(llvm::dwarf::DW_OP_deref);
+                    if (fdv.indirect_offset > 0) {
+                        exprOps.push_back(llvm::dwarf::DW_OP_plus_uconst);
+                        exprOps.push_back(static_cast<uint64_t>(fdv.indirect_offset));
+                    }
+                }
+                auto* diExpr = dib->createExpression(exprOps);
+                auto* vLoc = locFor(fdv.line);
+                dib->insertDeclare(slotAI, diVar, diExpr, vLoc, afterStoreInst->getIterator());
+            }
+        }
 
         if (ul.is_wasm && !llfn->empty() && !llfn->getName().starts_with("__llgo2_")) {
             // Wasm VM locals are invisible to linear memory. For any non-leaf function
