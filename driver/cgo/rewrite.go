@@ -24,6 +24,39 @@ type DirectCgoFunc struct {
 
 const cgo2DirectMarker = "\n/* llgo2-adr09-direct-cabi */\n"
 
+const cgo2FencePreamble = `#if (defined(__APPLE__) || defined(__linux__)) && (defined(__x86_64__) || defined(__aarch64__))
+#define LLGO2_CGO_HAS_FENCE 1
+#include <setjmp.h>
+typedef struct _llgo2_c_fence_s {
+	jmp_buf jb;
+	void*   prev;
+	void*   saved_gc_frame;
+	void*   saved_dstack_top;
+	void*   saved_eh_catch_top;
+	void*   saved_m_state;
+	int     saved_ns_depth;
+	int     saved_ns_expected;
+	void*   pending_ex;
+} _llgo2_c_fence_t;
+extern volatile int __llgo2_c_fence_enabled;
+extern void __llgo2_c_fence_push(void*, void (*)(void*));
+extern void __llgo2_c_fence_pop(void*);
+extern void __llgo2_c_fence_rethrow(void*) __attribute__((noreturn));
+static inline void _llgo2_c_fence_cleanup(_llgo2_c_fence_t** _fp) {
+	if (*_fp) __llgo2_c_fence_pop(*_fp);
+}
+#ifdef __APPLE__
+#define LLGO2_CGO_SETJMP(jb) _setjmp(jb)
+static void _llgo2_c_fence_do_longjmp(void* _jb) { _longjmp(*(jmp_buf*)_jb, 1); }
+#else
+#define LLGO2_CGO_SETJMP(jb) setjmp(jb)
+static void _llgo2_c_fence_do_longjmp(void* _jb) { longjmp(*(jmp_buf*)_jb, 1); }
+#endif
+#else
+#define LLGO2_CGO_HAS_FENCE 0
+#endif
+`
+
 // RewriteCgo2C parses `go tool cgo`'s generated `*.cgo2.c` wrapper functions
 // and appends direct C-ABI entry points `_llgo2_<cgoSym>(p0, p1, ...)` that
 // call the underlying C function directly in registers without packing/unpacking
@@ -38,6 +71,7 @@ func RewriteCgo2C(src string) (string, map[string]DirectCgoFunc) {
 	lines := strings.Split(src, "\n")
 	var appended strings.Builder
 	appended.WriteString(cgo2DirectMarker)
+	appended.WriteString(cgo2FencePreamble)
 	emitted := 0
 
 	for i := 0; i < len(lines); i++ {
@@ -239,21 +273,76 @@ func buildDirectCWrapper(cgoSym, cName string, isErrno bool, body []string) (Dir
 		paramSig = strings.Join(cParams, ", ")
 	}
 
+	emitBody := func(indent string) {
+		if isErrno {
+			sb.WriteString(indent + "errno = 0;\n")
+		}
+		if retDecl != "" {
+			fmt.Fprintf(&sb, "%s%s _cgo_r;\n", indent, retTypeExpr)
+		}
+		for _, cl := range callLines {
+			fmt.Fprintf(&sb, "%s%s\n", indent, cl)
+		}
+		if isErrno {
+			sb.WriteString(indent + "*_llgo2_errno_out = errno;\n")
+		}
+		if retDecl != "" {
+			sb.WriteString(indent + "return _cgo_r;\n")
+		}
+	}
+
+	useFence := !directive.IsAllowlistedNonBlockingC(cName)
+	hasFnPtrParam := false
+	for _, p := range paramDecls {
+		if strings.Contains(p, "(*") {
+			hasFnPtrParam = true
+			break
+		}
+	}
+
 	fmt.Fprintf(&sb, "CGO_NO_SANITIZE_THREAD\n%s\n%s(%s)\n{\n", retTypeExpr, directSym, paramSig)
-	if isErrno {
-		sb.WriteString("\terrno = 0;\n")
-	}
-	if retDecl != "" {
-		fmt.Fprintf(&sb, "\t%s _cgo_r;\n", retTypeExpr)
-	}
-	for _, cl := range callLines {
-		fmt.Fprintf(&sb, "\t%s\n", cl)
-	}
-	if isErrno {
-		sb.WriteString("\t*_llgo2_errno_out = errno;\n")
-	}
-	if retDecl != "" {
-		sb.WriteString("\treturn _cgo_r;\n")
+	if !useFence {
+		emitBody("\t")
+	} else {
+		sb.WriteString("#if LLGO2_CGO_HAS_FENCE\n")
+		if !hasFnPtrParam {
+			sb.WriteString("\tif (__builtin_expect(__llgo2_c_fence_enabled == 0, 1)) {\n")
+			emitBody("\t\t")
+			if retDecl == "" {
+				sb.WriteString("\t\treturn;\n")
+			}
+			sb.WriteString("\t}\n")
+		}
+		sb.WriteString("\t_llgo2_c_fence_t _llgo2_f;\n")
+		sb.WriteString("\t_llgo2_c_fence_t* _llgo2_fp __attribute__((cleanup(_llgo2_c_fence_cleanup))) = &_llgo2_f;\n")
+		sb.WriteString("\t__llgo2_c_fence_push(&_llgo2_f, _llgo2_c_fence_do_longjmp);\n")
+		sb.WriteString("\tif (__builtin_expect(LLGO2_CGO_SETJMP(_llgo2_f.jb) == 0, 1)) {\n")
+		if isErrno {
+			sb.WriteString("\t\terrno = 0;\n")
+		}
+		if retDecl != "" {
+			fmt.Fprintf(&sb, "\t\t%s _cgo_r;\n", retTypeExpr)
+		}
+		for _, cl := range callLines {
+			fmt.Fprintf(&sb, "\t\t%s\n", cl)
+		}
+		if isErrno {
+			sb.WriteString("\t\t*_llgo2_errno_out = errno;\n")
+		}
+		sb.WriteString("\t\t_llgo2_fp = 0;\n")
+		sb.WriteString("\t\t__llgo2_c_fence_pop(&_llgo2_f);\n")
+		if retDecl != "" {
+			sb.WriteString("\t\treturn _cgo_r;\n")
+		} else {
+			sb.WriteString("\t\treturn;\n")
+		}
+		sb.WriteString("\t} else {\n")
+		sb.WriteString("\t\t_llgo2_fp = 0;\n")
+		sb.WriteString("\t\t__llgo2_c_fence_rethrow(&_llgo2_f);\n")
+		sb.WriteString("\t}\n")
+		sb.WriteString("#else\n")
+		emitBody("\t")
+		sb.WriteString("#endif\n")
 	}
 	sb.WriteString("}\n")
 

@@ -138,8 +138,25 @@ LLGO2_RT_DEF void    (*volatile __llgo2_pprof_thread_fn)(void) = NULL;
 LLGO2_RT_DEF void* __llgo2_cgo_traceback_fn = NULL;
 LLGO2_RT_DEF void* __llgo2_cgo_context_fn = NULL;
 LLGO2_RT_DEF void* __llgo2_cgo_symbolizer_fn = NULL;
+volatile int32_t __llgo2_c_fence_enabled = 0;
+LLGO2_RT_DEF void* __llgo2_cgo_cb_tramp_fv = NULL;
+LLGO2_RT_DEF void (*__llgo2_c_fence_longjmp_fn)(void* jb) = NULL;
 LLGO2_RT_DEF uintptr_t __llgo2_sigpanic_trampoline_pc = 0;
 LLGO2_RT_DEF _Atomic uintptr_t g_gc_stw_owner_tls = 0;
+
+void __llgo2_c_fence_enable(void) {
+    __llgo2_c_fence_enabled = 1;
+}
+
+void __llgo2_set_cgo_cb_tramp(void* fv) {
+    __llgo2_cgo_cb_tramp_fv = fv;
+}
+
+void __llgo2_call_cgo_exp(void* fn, void* a) {
+    if (fn) {
+        ((void (*)(void*))fn)(a);
+    }
+}
 
 LLGO2_GC_MOST_CC void __llgo2_gc_safepoint(void) {
 #if LLGO2_HAS_PTHREAD

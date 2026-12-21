@@ -776,3 +776,10 @@ LLGO2_RT_DEF bool llgo2_sjlj_panic_snap_match(void** cursor, uintptr_t next_fp,
 #else
 typedef int llgo2_rt_panic_sjlj_unused_t;
 #endif // !LLGO2_USE_DWARF_EH
+
+#if !defined(LLGO2_USE_DWARF_EH) || !LLGO2_USE_DWARF_EH
+void __llgo2_c_fence_push(void* raw_fence, void (*lj)(void*)) { (void)raw_fence; (void)lj; }
+void __llgo2_c_fence_pop(void* raw_fence) { (void)raw_fence; }
+void __llgo2_c_fence_rethrow(void* raw_fence) { (void)raw_fence; abort(); }
+void __llgo2_c_fence_intercept_if_panicking(void) {}
+#endif

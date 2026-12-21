@@ -30,12 +30,32 @@ void crosscall2(void (*fn)(void*), void* a, int n, size_t ctxt) {
         __llgo2_tls.cur_m = &__llgo2_m0_state;
     }
     __llgo2_coro_nosuspend_enter();
-    fn(a);
+    void* tramp_fv = __llgo2_cgo_cb_tramp_fv;
+    if (__builtin_expect(tramp_fv != NULL && __llgo2_c_fence_enabled != 0, 0)) {
+        void* code = *(void**)tramp_fv;
+        typedef void (*fv2_t)(void* LLGO2_SWIFTSELF, void*, void*) LLGO2_SWIFTCALL;
+        ((fv2_t)code)(tramp_fv, (void*)fn, a);
+    } else {
+        fn(a);
+    }
     __llgo2_coro_nosuspend_exit();
     if (m && saved_in_c != 0) {
         atomic_store_explicit(&m->in_c_since, 1u, memory_order_relaxed);
     }
 }
+
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+static inline void llgo2_cgocall_fence_cleanup(llgo2_c_fence** fp) {
+    if (*fp) __llgo2_c_fence_pop(*fp);
+}
+static void llgo2_cgocall_do_longjmp(void* jb) {
+#ifdef __APPLE__
+    _longjmp(*(jmp_buf*)jb, 1);
+#else
+    longjmp(*(jmp_buf*)jb, 1);
+#endif
+}
+#endif
 
 int32_t __llgo2_cgocall(void* fn, uintptr_t arg) {
     if (!fn) return 0;
@@ -44,7 +64,30 @@ int32_t __llgo2_cgocall(void* fn, uintptr_t arg) {
     if (__builtin_expect(m != NULL, 1)) {
         atomic_store_explicit(&m->in_c_since, 1u, memory_order_relaxed);
     }
-    int32_t rc = ((cgo_fn_t)fn)((void*)arg);
+    int32_t rc = 0;
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+    if (__builtin_expect(__llgo2_c_fence_enabled != 0, 0)) {
+        llgo2_c_fence fence;
+        llgo2_c_fence* fp __attribute__((cleanup(llgo2_cgocall_fence_cleanup))) = &fence;
+        __llgo2_c_fence_push(&fence, llgo2_cgocall_do_longjmp);
+#ifdef __APPLE__
+        if (__builtin_expect(_setjmp(fence.jb) == 0, 1)) {
+#else
+        if (__builtin_expect(setjmp(fence.jb) == 0, 1)) {
+#endif
+            rc = ((cgo_fn_t)fn)((void*)arg);
+            fp = NULL;
+            __llgo2_c_fence_pop(&fence);
+        } else {
+            fp = NULL;
+            __llgo2_c_fence_rethrow(&fence);
+        }
+    } else {
+        rc = ((cgo_fn_t)fn)((void*)arg);
+    }
+#else
+    rc = ((cgo_fn_t)fn)((void*)arg);
+#endif
     if (__builtin_expect(m != NULL, 1)) {
         atomic_store_explicit(&m->in_c_since, 0u, memory_order_relaxed);
         if (__builtin_expect(atomic_load_explicit(&m->detached, memory_order_relaxed) != 0, 0)) {
@@ -456,7 +499,7 @@ int64_t __llgo2_backtrace_raw(uintptr_t* buf, int64_t cap) {
         stack_hi = 0;
     }
     return llgo2_walk_fp_pairs(fp, stack_lo, stack_hi, buf, NULL, cap);
-#elif defined(__APPLE__) || defined(__linux__)
+#elif LLGO2_HAS_EXECINFO
     int bn = backtrace((void**)buf, (int)(cap > 128 ? 128 : cap));
     return bn > 0 ? (int64_t)bn : 0;
 #else
@@ -522,16 +565,18 @@ int64_t __llgo2_backtrace(uintptr_t* buf, int64_t cap) {
 #if defined(_WIN32)
     USHORT wn = RtlCaptureStackBackTrace(0, (ULONG)(cap > 128 ? 128 : cap), (PVOID*)buf, NULL);
     int64_t fn = (int64_t)wn;
-#else
+#elif LLGO2_HAS_EXECINFO
     int bn = backtrace((void**)buf, (int)(cap > 128 ? 128 : cap));
     int64_t fn = bn > 0 ? (int64_t)bn : 0;
+#else
+    int64_t fn = 0;
 #endif
     int64_t kept = 0;
     for (int64_t i = 0; i < fn; i++) {
         if (buf[i] != 0 && !llgo2_is_skippable_rt_pc(buf[i])) buf[kept++] = buf[i];
     }
     return kept;
-#elif defined(__APPLE__) || defined(__linux__)
+#elif LLGO2_HAS_EXECINFO
     int bn = backtrace((void**)buf, (int)(cap > 128 ? 128 : cap));
     int64_t fn = bn > 0 ? (int64_t)bn : 0;
     int64_t kept = 0;

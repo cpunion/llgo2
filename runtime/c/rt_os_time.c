@@ -359,10 +359,12 @@ static char** g_argv = NULL;
 
 #if LLGO2_HAS_PTHREAD && (defined(__APPLE__) || defined(__linux__))
 static void llgo2_crash_handler(int sig) {
+    fprintf(stderr, "\n=== llgo2 crash signal %d ===\n", sig);
+#if LLGO2_HAS_EXECINFO
     void* bt[64];
     int n = backtrace(bt, 64);
-    fprintf(stderr, "\n=== llgo2 crash signal %d ===\n", sig);
     backtrace_symbols_fd(bt, n, 2);
+#endif
     _exit(128 + sig);
 }
 #endif

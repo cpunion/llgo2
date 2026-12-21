@@ -316,18 +316,36 @@ func Process(req Request) (*Result, error) {
 			return nil, rdErr
 		}
 		for _, e := range ents {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".cgo2.c") {
+			if e.IsDir() {
 				continue
 			}
-			cp := filepath.Join(dstDir, e.Name())
-			raw, rErr := os.ReadFile(cp)
-			if rErr != nil {
-				return nil, rErr
-			}
-			aug, _ := RewriteCgo2C(string(raw))
-			if aug != string(raw) {
-				if wErr := os.WriteFile(cp, []byte(aug), 0o644); wErr != nil {
-					return nil, wErr
+			if strings.HasSuffix(e.Name(), ".cgo2.c") {
+				cp := filepath.Join(dstDir, e.Name())
+				raw, rErr := os.ReadFile(cp)
+				if rErr != nil {
+					return nil, rErr
+				}
+				aug, _ := RewriteCgo2C(string(raw))
+				if aug != string(raw) {
+					if wErr := os.WriteFile(cp, []byte(aug), 0o644); wErr != nil {
+						return nil, wErr
+					}
+				}
+			} else if e.Name() == "_cgo_export.c" {
+				cp := filepath.Join(dstDir, e.Name())
+				raw, rErr := os.ReadFile(cp)
+				if rErr != nil {
+					return nil, rErr
+				}
+				s := string(raw)
+				const marker = "\n/* llgo2-c-fence-ctor */\n"
+				if strings.Contains(s, "crosscall2(") && !strings.Contains(s, marker) {
+					s += marker +
+						"extern volatile int __llgo2_c_fence_enabled;\n" +
+						"__attribute__((constructor)) static void _llgo2_cgo_enable_fence_ctor(void) { __llgo2_c_fence_enabled = 1; }\n"
+					if wErr := os.WriteFile(cp, []byte(s), 0o644); wErr != nil {
+						return nil, wErr
+					}
 				}
 			}
 		}
@@ -340,7 +358,7 @@ func Process(req Request) (*Result, error) {
 			return nil, err
 		}
 		h := sha256.New()
-		fmt.Fprintf(h, "cgo-v3\n%s\nmode=%d\ntarget=%s\ngoroot=%s\n%s\n", req.PkgPath, req.Mode, targetFP, req.GOROOT, strings.Join(cflags, " "))
+		fmt.Fprintf(h, "cgo-v4\n%s\nmode=%d\ntarget=%s\ngoroot=%s\n%s\n", req.PkgPath, req.Mode, targetFP, req.GOROOT, strings.Join(cflags, " "))
 		for _, sf := range req.Sources {
 			sh := sha256.Sum256([]byte(sf.Src))
 			fmt.Fprintf(h, "%s:%x\n", filepath.Base(sf.Name), sh[:8])
@@ -431,9 +449,17 @@ func Process(req Request) (*Result, error) {
 	sort.Strings(asmGen)
 	sort.Strings(cGen)
 
-	// Reconstruct directMap from the (already rewritten) *.cgo2.c files read-only.
+	// Reconstruct directMap from the (already rewritten) *.cgo2.c files read-only,
+	// and detect whether _cgo_export.c defines any //export callbacks (crosscall2).
 	directMap := make(map[string]DirectCgoFunc)
+	hasCgoExport := false
 	for _, cp := range cGen {
+		if filepath.Base(cp) == "_cgo_export.c" {
+			if raw, err := os.ReadFile(cp); err == nil && strings.Contains(string(raw), "crosscall2(") {
+				hasCgoExport = true
+			}
+			continue
+		}
 		if !strings.HasSuffix(cp, ".cgo2.c") {
 			continue
 		}
@@ -459,6 +485,11 @@ func Process(req Request) (*Result, error) {
 		src := string(data)
 		if filepath.Base(p) == "_cgo_gotypes.go" {
 			src = RewriteGotypesDirect(src, directMap, dirs)
+			if hasCgoExport && strings.Contains(src, `"unsafe"`) {
+				src += "\n//go:linkname _llgo2_register_cgo_cb_tramp runtime.__llgo2_register_cgo_cb_tramp\n" +
+					"func _llgo2_register_cgo_cb_tramp()\n" +
+					"func init() { _llgo2_register_cgo_cb_tramp() }\n"
+			}
 		} else if strings.HasSuffix(p, ".cgo1.go") {
 			// _cgo_export.c defines the exported C trampoline symbol; keep the
 			// Go implementation under its normal Go symbol so they do not collide.

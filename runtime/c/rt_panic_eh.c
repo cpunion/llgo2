@@ -769,24 +769,106 @@ __asm__(
     "  ret\n"
 );
 
+static LLGO2_TLS llgo2_c_fence* tls_c_fence_top = NULL;
+
+static inline void llgo2_c_fence_jump_if_armed(llgo2_eh_exception* ex) {
+    llgo2_c_fence* f = tls_c_fence_top;
+    if (__builtin_expect(f != NULL && __llgo2_c_fence_longjmp_fn != NULL, 0)) {
+        tls_c_fence_top = f->prev;
+        f->pending_ex = ex;
+        __llgo2_c_fence_longjmp_fn(&f->jb);
+    }
+}
+
 static inline void llgo2_eh_raise(llgo2_eh_exception* ex) {
     llgo2_a64_try_fast_unwind(ex, llgo2_a64_unwind_step_all);
     _Unwind_RaiseException(&ex->ue);
+    llgo2_c_fence_jump_if_armed(ex);
 }
 
 #else
 
+static LLGO2_TLS llgo2_c_fence* tls_c_fence_top = NULL;
+
+static inline void llgo2_c_fence_jump_if_armed(llgo2_eh_exception* ex) {
+    llgo2_c_fence* f = tls_c_fence_top;
+    if (__builtin_expect(f != NULL && __llgo2_c_fence_longjmp_fn != NULL, 0)) {
+        tls_c_fence_top = f->prev;
+        f->pending_ex = ex;
+        __llgo2_c_fence_longjmp_fn(&f->jb);
+    }
+}
+
 static inline void llgo2_eh_raise(llgo2_eh_exception* ex) {
     _Unwind_RaiseException(&ex->ue);
+    llgo2_c_fence_jump_if_armed(ex);
 }
 
 #endif // __APPLE__ && (__aarch64__ || __arm64__)
+
+void __llgo2_c_fence_push(void* raw_fence, void (*lj)(void*)) {
+    if (lj) __llgo2_c_fence_longjmp_fn = lj;
+    llgo2_c_fence* f = (llgo2_c_fence*)raw_fence;
+    f->prev = tls_c_fence_top;
+    f->saved_gc_frame = __llgo2_tls.gc_frame;
+    f->saved_dstack_top = __llgo2_tls.dstack_top;
+    f->saved_eh_catch_top = tls_eh_catch_top;
+    f->saved_m_state = __llgo2_tls_m_state;
+    f->saved_ns_depth = __llgo2_tls.no_suspend_depth;
+    f->saved_ns_expected = __llgo2_tls.no_suspend_expected;
+    f->pending_ex = NULL;
+    tls_c_fence_top = f;
+}
+
+void __llgo2_c_fence_pop(void* raw_fence) {
+    llgo2_c_fence* f = (llgo2_c_fence*)raw_fence;
+    if (__builtin_expect(tls_c_fence_top == f, 1)) {
+        tls_c_fence_top = f->prev;
+        return;
+    }
+    llgo2_c_fence** cur = &tls_c_fence_top;
+    while (*cur && *cur != f) cur = &(*cur)->prev;
+    if (*cur == f) *cur = f->prev;
+}
+
+void __llgo2_c_fence_intercept_if_panicking(void) {
+    llgo2_c_fence* f = tls_c_fence_top;
+    if (__builtin_expect(f == NULL || __llgo2_c_fence_longjmp_fn == NULL, 1)) return;
+    llgo2_eh_catch_slot* s = tls_eh_catch_top;
+    // Only intercept when a new catch slot was entered inside this C->Go callback
+    // (s != f->saved_eh_catch_top), avoiding false positives when C was invoked from
+    // an outer Go defer that already had an active panic.
+    if (!s || s == f->saved_eh_catch_top) return;
+    llgo2_eh_exception* ex = s->ex;
+    if (!ex || ex->recovered) return;
+    s->ex = NULL;
+    s->active = 0;
+    tls_eh_catch_top = s->prev;
+    tls_c_fence_top = f->prev;
+    f->pending_ex = ex;
+    __llgo2_c_fence_longjmp_fn(&f->jb);
+}
 
 void __llgo2_eh_enter_lpad(void* raw_slot, void* raw_ue, void* defer_fp, int32_t selector) {
     (void)selector;
     llgo2_eh_catch_slot* s = (llgo2_eh_catch_slot*)raw_slot;
     llgo2_eh_exception* ex = (llgo2_eh_exception*)raw_ue;
     if (!s) return;
+    // If unwinding bypassed emitExitC after a C call, ensure M is back in Go mode.
+    llgo2_m_state* m = __llgo2_tls_m_state;
+    if (m && __builtin_expect(atomic_load_explicit(&m->in_c_since, memory_order_relaxed) != 0u, 0)) {
+        atomic_store_explicit(&m->in_c_since, 0u, memory_order_release);
+        if (__builtin_expect(atomic_load_explicit(&m->detached, memory_order_relaxed) != 0, 0)) {
+            llgo2_gc_frame_1 root;
+            root.hdr.prev = __llgo2_tls.gc_frame;
+            root.hdr.nslots = 1;
+            root.hdr.nranges = 0;
+            root.slot0 = ex ? ex->val.data : NULL;
+            __llgo2_tls.gc_frame = &root.hdr;
+            __llgo2_exitsyscall_slow(m);
+            __llgo2_tls.gc_frame = root.hdr.prev;
+        }
+    }
     if (!s->active) {
         __llgo2_tls.no_suspend_depth = s->saved_ns_depth;
         __llgo2_tls.no_suspend_expected = s->saved_ns_expected;
@@ -813,6 +895,38 @@ void __llgo2_eh_enter_lpad(void* raw_slot, void* raw_ue, void* defer_fp, int32_t
 static void llgo2_goexit_main_park(llgo2_eh_exception* ex) {
     llgo2_eh_free_ex(ex);
     llgo2_goexit_main_deadlock();
+}
+
+void __llgo2_c_fence_rethrow(void* raw_fence) {
+    llgo2_c_fence* f = (llgo2_c_fence*)raw_fence;
+    llgo2_eh_exception* ex = (llgo2_eh_exception*)f->pending_ex;
+    f->pending_ex = NULL;
+    __llgo2_tls.gc_frame = f->saved_gc_frame;
+    __llgo2_dstack_unwind_to(f->saved_dstack_top);
+    tls_eh_catch_top = f->saved_eh_catch_top;
+    __llgo2_tls.no_suspend_depth = f->saved_ns_depth;
+    __llgo2_tls.no_suspend_expected = f->saved_ns_expected;
+    llgo2_m_state* m = f->saved_m_state ? f->saved_m_state : __llgo2_tls_m_state;
+    if (m) {
+        atomic_store_explicit(&m->in_c_since, 0u, memory_order_release);
+        if (__builtin_expect(atomic_load_explicit(&m->detached, memory_order_relaxed) != 0, 0)) {
+            llgo2_gc_frame_1 root;
+            root.hdr.prev = __llgo2_tls.gc_frame;
+            root.hdr.nslots = 1;
+            root.hdr.nranges = 0;
+            root.slot0 = ex ? ex->val.data : NULL;
+            __llgo2_tls.gc_frame = &root.hdr;
+            __llgo2_exitsyscall_slow(m);
+            __llgo2_tls.gc_frame = root.hdr.prev;
+        }
+    }
+    if (!ex) abort();
+    llgo2_eh_raise(ex);
+    if (ex->is_goexit) {
+        llgo2_goexit_main_park(ex);
+    }
+    llgo2_eh_ensure_snap_trimmed(ex);
+    llgo2_panic_abort_ex(ex->val.vtable, ex->val.data, ex->snap_pcs, ex->snap_len);
 }
 
 void __llgo2_eh_end_catch(void* raw_slot) {
@@ -925,11 +1039,13 @@ void __llgo2_panic_throw(void* vtable, void* data) {
         tp = (ev != NULL && ev[0] != '\0') ? 1 : 0;
         atomic_store_explicit(&g_trace_panic, tp, memory_order_relaxed);
     }
+#if LLGO2_HAS_EXECINFO
     if (__builtin_expect(tp != 0, 0)) {
         void* frames[32];
         int nf = backtrace(frames, 32);
         backtrace_symbols_fd(frames, nf, 2);
     }
+#endif
 #endif
     llgo2_eh_exception* ex = llgo2_eh_alloc_ex();
     if (!ex) llgo2_panic_abort(vtable, data);
