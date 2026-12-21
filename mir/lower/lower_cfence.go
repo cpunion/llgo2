@@ -1,0 +1,595 @@
+package lower
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/xgo-dev/llgo2/backend"
+	"github.com/xgo-dev/llgo2/cabi"
+	"github.com/xgo-dev/llgo2/directive"
+	"github.com/xgo-dev/llgo2/hir"
+	"github.com/xgo-dev/llgo2/mir"
+)
+
+// lowerCFenceInPlace wires zero-overhead C-boundary unwind fences and C->Go
+// callback boundary wrappers for non-CGo C interop (`//go:linkname foo C.xxx`,
+// `//llgo:link foo C.xxx`, `//go:linkname cb C.cb` with Go body, and Go func
+// callbacks passed to OpForeignCall) on DWARF-EH targets.
+//
+// Performance contract:
+//   - On normal C libraries with unwind tables (macOS libSystem/dylibs, Linux
+//     glibc/.so), __llgo2_c_fence_enabled stays 0: the hot path executes only a
+//     single predicted-not-taken branch (~0.3ns) and calls C directly with zero
+//     setjmp, zero extra stack allocas, and zero register-allocation impact.
+//   - On no-.eh_frame libraries (Alpine musl bsearch/qsort, -fno-unwind-tables
+//     .so/.dylib, no-.cfi_* asm) or C++ noexcept frames, __llgo2_c_fence_enable's
+//     auto-probe flips __llgo2_c_fence_enabled = 1 and routes blocking C calls
+//     through out-of-line cold __llgo2_c_fence_call trampolines identically across
+//     LLVM, Kova, and Tier-0 backends.
+func lowerCFenceInPlace(l *opsLowerer) {
+	if l == nil || l.unit == nil || !l.ti.useDwarfEH {
+		return
+	}
+	if l.unit.PkgPath == "runtime" {
+		return
+	}
+	out := l.unit
+
+	ensureCExtern := func(sym string, params, results []hir.TypeID, noUnwind bool) {
+		if _, ok := l.declIdxBySym[sym]; ok {
+			return
+		}
+		fd := backend.FuncDecl{
+			Sym:           sym,
+			CallConv:      cabi.CallConvC,
+			LinkNamespace: directive.LinkC,
+			IsExternal:    true,
+			NoUnwind:      noUnwind,
+			ParamTypes:    params,
+			ResultTypes:   results,
+		}
+		backend.ClassifyFuncDecl(out.Target, out.Types, &fd)
+		l.declIdxBySym[sym] = len(out.Decls)
+		out.Decls = append(out.Decls, fd)
+	}
+
+	addLocalDecl := func(fd backend.FuncDecl) {
+		backend.ClassifyFuncDecl(out.Target, out.Types, &fd)
+		l.declIdxBySym[fd.Sym] = len(out.Decls)
+		if fd.GoName != "" {
+			if _, exists := l.declIdxByGoName[fd.GoName]; !exists {
+				l.declIdxByGoName[fd.GoName] = len(out.Decls)
+			}
+		}
+		out.Decls = append(out.Decls, fd)
+	}
+
+	cbStateTid := l.internArray(l.tidI64, 4) // 32B llgo2_c_cb_state
+
+	buildCCallbackWrapper := func(wrapSym, targetGoSym string, params, results []hir.TypeID, internal bool) *mir.Func {
+		ensureCExtern("__llgo2_c_cb_enter", []hir.TypeID{l.tidUnsafePtr}, nil, true)
+		ensureCExtern("__llgo2_c_cb_exit", []hir.TypeID{l.tidUnsafePtr}, nil, true)
+		ensureCExtern("__llgo2_c_cb_unwind", []hir.TypeID{l.tidUnsafePtr}, nil, false)
+
+		fn := mir.NewFunc(wrapSym, out.Target)
+		fn.ParamTypes = append([]hir.TypeID(nil), params...)
+		fn.NoInline = true
+		mem := mir.ValueID(0)
+
+		pvals := make([]mir.ValueID, len(params))
+		for k, pt := range params {
+			pvals[k] = fn.Emit(0, mir.OpParam, pt, int64(k), "", 0, 0)
+		}
+		var retTid hir.TypeID
+		if len(results) == 1 {
+			retTid = results[0]
+		}
+		retIsVoid := retTid == 0 || (l.typeDesc(retTid) != nil && l.typeDesc(retTid).Kind == hir.TypeVoid)
+
+		stSlot := fn.Emit(0, mir.OpAlloc, cbStateTid, 0, ".ccb.state", mir.FlagNoGCRoot|mir.FlagNoZeroInit, 0, mem)
+		mem = stSlot
+		var zSlot mir.ValueID = mir.NoValue
+		if !retIsVoid {
+			zSlot = fn.Emit(0, mir.OpAlloc, retTid, 0, ".ccb.zero", mir.FlagNoGCRoot, 0, mem)
+			mem = zSlot
+		}
+		mem = fn.Emit(0, mir.OpForeignCall, 0, 0, "__llgo2_c_cb_enter", mir.FlagNonBlocking, 0, stSlot, mem)
+		dp := fn.Emit(0, mir.OpDeferPush, l.tidInt, 0, "", 0, 0, mem)
+		mem = dp
+		zero := fn.Emit(0, mir.OpConstInt, l.tidInt, 0, "", 0, 0)
+		isNormal := fn.Emit(0, mir.OpCmpEq, l.tidBool, 0, "", 0, 0, dp, zero)
+
+		bodyBlk := fn.NewBlock("defer.body")
+		unwindBlk := fn.NewBlock("defer.unwind")
+		fn.SetBranch(0, isNormal, bodyBlk, unwindBlk)
+
+		// Normal execution body (converted to DWARF invoke by backends).
+		callArgs := make([]mir.ValueID, 0, len(pvals)+1)
+		callArgs = append(callArgs, pvals...)
+		callArgs = append(callArgs, mem)
+		callRes := fn.Emit(bodyBlk, mir.OpCall, retTid, 0, targetGoSym, 0, 0, callArgs...)
+		bodyMem := callRes
+		bodyMem = fn.Emit(bodyBlk, mir.OpForeignCall, 0, 0, "__llgo2_c_cb_exit", mir.FlagNonBlocking, 0, stSlot, bodyMem)
+		if !retIsVoid {
+			fn.SetReturn(bodyBlk, callRes, bodyMem)
+		} else {
+			fn.SetReturn(bodyBlk, mir.NoValue, bodyMem)
+		}
+
+		// Unwind path: intercept into C fence if armed, else restore C state and rethrow.
+		uMem := fn.Emit(unwindBlk, mir.OpForeignCall, 0, 0, "__llgo2_c_cb_unwind", mir.FlagNonBlocking, 0, stSlot, mem)
+		uMem = fn.Emit(unwindBlk, mir.OpDeferRun, 0, 1, "", 0, 0, uMem)
+		if !retIsVoid {
+			zv := fn.Emit(unwindBlk, mir.OpLoad, retTid, 0, "", 0, 0, zSlot, uMem)
+			fn.SetReturn(unwindBlk, zv, uMem)
+		} else {
+			fn.SetReturn(unwindBlk, mir.NoValue, uMem)
+		}
+
+		fd := backend.FuncDecl{
+			Sym:             wrapSym,
+			GoName:          wrapSym,
+			ParamTypes:      append([]hir.TypeID(nil), params...),
+			ResultTypes:     append([]hir.TypeID(nil), results...),
+			CallConv:        cabi.CallConvC,
+			LinkNamespace:   directive.LinkC,
+			Internal:        internal,
+			NoInline:        true,
+			FramePointerAll: true,
+		}
+		addLocalDecl(fd)
+		return fn
+	}
+
+	hasCCallback := false
+	var addedFuncs []*mir.Func
+
+	// 1. Wrap Go-defined CallConvC exported functions (`//go:linkname myCb C.my_cb` with body).
+	origFuncCount := len(out.Funcs)
+	for i := 0; i < origFuncCount; i++ {
+		fn := out.Funcs[i]
+		if fn == nil || len(fn.Blocks) == 0 {
+			continue
+		}
+		dIdx, ok := l.declIdxBySym[fn.Name]
+		if !ok || dIdx >= len(out.Decls) {
+			continue
+		}
+		d := &out.Decls[dIdx]
+		if d.IsExternal || d.CallConv != cabi.CallConvC || d.Synthetic || d.Internal || d.VariadicC || len(d.ResultTypes) > 1 {
+			continue
+		}
+		if d.Sym == "main" || d.Sym == "init" ||
+			strings.HasPrefix(d.Sym, "__llgo2_") || strings.HasPrefix(d.Sym, "_llgo2_") ||
+			strings.HasPrefix(d.Sym, "_cgoexp_") || strings.HasPrefix(d.Sym, "_cgo_") ||
+			strings.HasSuffix(d.Sym, "$ccb") || strings.HasSuffix(d.Sym, "$cfence_tramp") {
+			continue
+		}
+
+		hasCCallback = true
+		origSym := d.Sym
+		origParams := append([]hir.TypeID(nil), d.ParamTypes...)
+		origResults := append([]hir.TypeID(nil), d.ResultTypes...)
+		goBase := d.GoName
+		if goBase == "" {
+			goBase = origSym
+		}
+		bodySym := goBase + "$cbody"
+		if out.PkgPath != "" && !strings.Contains(bodySym, ".") {
+			bodySym = out.PkgPath + "." + bodySym
+		}
+
+		// Move the original Go body to bodySym (Go ABI, noinline so stack traces preserve exact file:line).
+		fn.Name = bodySym
+		fn.NoInline = true
+		d.Sym = bodySym
+		d.CallConv = cabi.CallConvGo
+		d.LinkNamespace = 0
+		d.Internal = true
+		d.NoInline = true
+		backend.ClassifyFuncDecl(out.Target, out.Types, d)
+		delete(l.declIdxBySym, origSym)
+		l.declIdxBySym[bodySym] = dIdx
+
+		wrapFn := buildCCallbackWrapper(origSym, bodySym, origParams, origResults, false)
+		addedFuncs = append(addedFuncs, wrapFn)
+	}
+
+	// 2. Scan all functions for:
+	//    (a) Go function values (TypeSignature) passed to non-runtime OpForeignCall -> wrap in `$ccb`.
+	//    (b) Non-CGo blocking OpForeignCall (`FlagCWrapSafe`, non-variadic) -> fast/cold fence split.
+	type argSubKey struct {
+		fnIdx  int
+		vid    mir.ValueID
+		argPos int
+	}
+	argSubs := make(map[argSubKey]string)
+	ccbFvByOrig := make(map[string]string)
+
+	isUserForeignSym := func(sym string) bool {
+		return sym != "" &&
+			!strings.HasPrefix(sym, "__llgo2_") &&
+			!strings.HasPrefix(sym, "_llgo2_") &&
+			!strings.HasPrefix(sym, "_cgo_")
+	}
+	isFenceWrapForeign := func(v *mir.Value) bool {
+		if v.Op != mir.OpForeignCall || (v.Flags&mir.FlagCWrapSafe) == 0 || (v.Flags&mir.FlagVariadicC) != 0 {
+			return false
+		}
+		sym := v.AuxSym
+		if !isUserForeignSym(sym) || strings.HasPrefix(sym, "_llgo2__cgo_") {
+			return false
+		}
+		if d := l.findDecl(sym); d != nil && d.VariadicC {
+			return false
+		}
+		return true
+	}
+
+	needRewriteFunc := make([]bool, origFuncCount)
+	for fi := 0; fi < origFuncCount; fi++ {
+		fn := out.Funcs[fi]
+		if fn == nil || len(fn.Blocks) == 0 {
+			continue
+		}
+		for vi := range fn.Values {
+			v := &fn.Values[vi]
+			if v.Op != mir.OpForeignCall || !isUserForeignSym(v.AuxSym) {
+				continue
+			}
+			if isFenceWrapForeign(v) {
+				needRewriteFunc[fi] = true
+			}
+			origArgs := fn.ValueArgs(mir.ValueID(vi))
+			nData := len(origArgs)
+			if nData > 0 {
+				nData-- // trailing Mem token
+			}
+			for k := 0; k < nData; k++ {
+				aid := origArgs[k]
+				if int(aid) >= len(fn.Values) {
+					continue
+				}
+				av := &fn.Values[aid]
+				td := l.typeDesc(av.Type)
+				if td == nil || td.Kind != hir.TypeSignature {
+					continue
+				}
+				hasCCallback = true
+				if av.Op != mir.OpGlobalAddr || !strings.HasPrefix(av.AuxSym, "__llgo2_fv.") {
+					continue
+				}
+				rawSym := strings.TrimPrefix(av.AuxSym, "__llgo2_fv.")
+				origSym := strings.TrimSuffix(rawSym, "$thunk")
+				if strings.HasSuffix(origSym, "$ccb") {
+					continue
+				}
+				if fvSym, ok := ccbFvByOrig[origSym]; ok {
+					argSubs[argSubKey{fi, mir.ValueID(vi), k}] = fvSym
+					needRewriteFunc[fi] = true
+					continue
+				}
+				od := l.findDecl(origSym)
+				if od == nil || od.HasClosureEnv || od.CallConv != cabi.CallConvGo || len(od.ResultTypes) > 1 {
+					continue
+				}
+				// Prevent inlining so stack traces keep the Go callback's symbol and file:line.
+				od.NoInline = true
+				for _, ufn := range out.Funcs[:origFuncCount] {
+					if ufn != nil && ufn.Name == origSym {
+						ufn.NoInline = true
+						break
+					}
+				}
+				ccbSym := origSym + "$ccb"
+				if out.PkgPath != "" && !strings.Contains(ccbSym, ".") {
+					ccbSym = out.PkgPath + "." + ccbSym
+				}
+				ccbFn := buildCCallbackWrapper(ccbSym, origSym, od.ParamTypes, od.ResultTypes, true)
+				addedFuncs = append(addedFuncs, ccbFn)
+				fvSym := l.ensureFuncValGlobal(ccbSym)
+				ccbFvByOrig[origSym] = fvSym
+				argSubs[argSubKey{fi, mir.ValueID(vi), k}] = fvSym
+				needRewriteFunc[fi] = true
+			}
+		}
+	}
+
+	// 3. Synthesize deduplicated cold `<sym>$cfence` + `<sym>$cfence_tramp` pairs
+	//    and rewrite functions with blocking non-CGo OpForeignCall or callback substitutions.
+	wrapSymByKey := make(map[string]string)
+	wrapSeq := 0
+
+	getOrBuildCFenceWrap := func(origSym string, argTids []hir.TypeID, retTid hir.TypeID) string {
+		var kb strings.Builder
+		kb.WriteString(origSym)
+		kb.WriteByte('(')
+		for i, t := range argTids {
+			if i > 0 {
+				kb.WriteByte(',')
+			}
+			fmt.Fprintf(&kb, "%d", t)
+		}
+		fmt.Fprintf(&kb, ")->%d", retTid)
+		key := kb.String()
+		if sym, ok := wrapSymByKey[key]; ok {
+			return sym
+		}
+		ensureCExtern("__llgo2_c_fence_call", []hir.TypeID{l.tidUnsafePtr, l.tidUnsafePtr}, nil, false)
+
+		wrapSeq++
+		pfx := out.PkgPath
+		if pfx == "" {
+			pfx = "pkg"
+		}
+		wrapSym := fmt.Sprintf("%s.%s.%d$cfence", pfx, origSym, wrapSeq)
+		trampSym := fmt.Sprintf("%s.%s.%d$cfence_tramp", pfx, origSym, wrapSeq)
+
+		retIsVoid := retTid == 0 || (l.typeDesc(retTid) != nil && l.typeDesc(retTid).Kind == hir.TypeVoid)
+		fieldTids := make([]hir.TypeID, 0, len(argTids)+1)
+		fieldTids = append(fieldTids, argTids...)
+		if !retIsVoid {
+			fieldTids = append(fieldTids, retTid)
+		}
+		var frameTid hir.TypeID
+		if len(fieldTids) > 0 {
+			frameTid = l.internStruct(fieldTids)
+		}
+
+		// Cold C-ABI trampoline called inside __llgo2_c_fence_call's setjmp region.
+		tfn := mir.NewFunc(trampSym, out.Target)
+		tfn.ParamTypes = []hir.TypeID{l.tidUnsafePtr}
+		tfn.NoInline = true
+		tMem := mir.ValueID(0)
+		pFrame := tfn.Emit(0, mir.OpParam, l.tidUnsafePtr, 0, "", 0, 0)
+		cArgs := make([]mir.ValueID, 0, len(argTids)+1)
+		for k, at := range argTids {
+			fp := tfn.Emit(0, mir.OpFieldAddr, frameTid, int64(k), "", 0, 0, pFrame)
+			av := tfn.Emit(0, mir.OpLoad, at, 0, "", 0, 0, fp, tMem)
+			cArgs = append(cArgs, av)
+		}
+		cArgs = append(cArgs, tMem)
+		cRes := tfn.Emit(0, mir.OpForeignCall, retTid, 0, origSym, mir.FlagNonBlocking, 0, cArgs...)
+		tMem = cRes
+		if !retIsVoid {
+			rp := tfn.Emit(0, mir.OpFieldAddr, frameTid, int64(len(argTids)), "", 0, 0, pFrame)
+			tMem = tfn.Emit(0, mir.OpStore, 0, 0, "", 0, 0, rp, cRes, tMem)
+		}
+		tfn.SetReturn(0, mir.NoValue, tMem)
+		addLocalDecl(backend.FuncDecl{
+			Sym:           trampSym,
+			GoName:        trampSym,
+			ParamTypes:    []hir.TypeID{l.tidUnsafePtr},
+			CallConv:      cabi.CallConvC,
+			LinkNamespace: directive.LinkC,
+			Internal:      true,
+			NoInline:      true,
+			OptForSize:    true,
+		})
+		addedFuncs = append(addedFuncs, tfn)
+
+		// Cold Go wrapper called only when __llgo2_c_fence_enabled != 0.
+		wfn := mir.NewFunc(wrapSym, out.Target)
+		wfn.ParamTypes = append([]hir.TypeID(nil), argTids...)
+		wfn.NoInline = true
+		wMem := mir.ValueID(0)
+		wParams := make([]mir.ValueID, len(argTids))
+		for k, at := range argTids {
+			wParams[k] = wfn.Emit(0, mir.OpParam, at, int64(k), "", 0, 0)
+		}
+		var framePtr mir.ValueID
+		if frameTid != 0 {
+			framePtr = wfn.Emit(0, mir.OpAlloc, frameTid, 0, ".cfence.args", mir.FlagNoZeroInit, 0, wMem)
+			wMem = framePtr
+			for k := range argTids {
+				fp := wfn.Emit(0, mir.OpFieldAddr, frameTid, int64(k), "", 0, 0, framePtr)
+				wMem = wfn.Emit(0, mir.OpStore, 0, 0, "", 0, 0, fp, wParams[k], wMem)
+			}
+		} else {
+			framePtr = wfn.Emit(0, mir.OpConstNil, l.tidUnsafePtr, 0, "", 0, 0)
+		}
+		trampPtr := wfn.Emit(0, mir.OpGlobalAddr, l.tidUnsafePtr, 0, trampSym, 0, 0)
+		wMem = wfn.Emit(0, mir.OpForeignCall, 0, 0, "__llgo2_c_fence_call", mir.FlagNonBlocking, 0, trampPtr, framePtr, wMem)
+		var resTypes []hir.TypeID
+		if !retIsVoid {
+			resTypes = []hir.TypeID{retTid}
+			rp := wfn.Emit(0, mir.OpFieldAddr, frameTid, int64(len(argTids)), "", 0, 0, framePtr)
+			rv := wfn.Emit(0, mir.OpLoad, retTid, 0, "", 0, 0, rp, wMem)
+			wfn.SetReturn(0, rv, wMem)
+		} else {
+			wfn.SetReturn(0, mir.NoValue, wMem)
+		}
+		addLocalDecl(backend.FuncDecl{
+			Sym:         wrapSym,
+			GoName:      wrapSym,
+			ParamTypes:  append([]hir.TypeID(nil), argTids...),
+			ResultTypes: resTypes,
+			CallConv:    cabi.CallConvGo,
+			Internal:    true,
+			NoInline:    true,
+			OptForSize:  true,
+		})
+		addedFuncs = append(addedFuncs, wfn)
+		wrapSymByKey[key] = wrapSym
+		return wrapSym
+	}
+
+	anyFenceSplit := false
+	for fi := 0; fi < origFuncCount; fi++ {
+		if !needRewriteFunc[fi] {
+			continue
+		}
+		orig := out.Funcs[fi]
+		decl := l.findDecl(orig.Name)
+		rw := newFuncRewriter(l, orig, decl, false)
+		order := rw.rpoOrder()
+		for _, bi := range order {
+			ob := &orig.Blocks[bi]
+			rw.origBlk = bi
+			rw.curBlk = rw.blockEntry[bi]
+			rw.curMem = rw.newV0
+
+			for _, vid := range ob.Values {
+				v := &orig.Values[vid]
+				rw.curLine = v.Line
+				origArgs := orig.ValueArgs(vid)
+				if v.Op.RequiresMem() && len(origArgs) > 0 {
+					rw.curMem = rw.memArg(origArgs[len(origArgs)-1])
+				}
+
+				switch v.Op {
+				case mir.OpInitMem:
+					id := rw.emit(mir.OpInitMem, v.Type, 0, "", mir.FlagIsMem)
+					rw.newV0 = id
+					rw.valMap[vid] = id
+					rw.memMap[vid] = id
+
+				case mir.OpPhi:
+					isMem := (v.Flags & mir.FlagIsMem) != 0
+					var flags mir.ValueFlags
+					if isMem {
+						flags = mir.FlagIsMem
+					}
+					id := rw.emit(mir.OpPhi, v.Type, v.AuxInt, v.AuxSym, flags)
+					rw.valMap[vid] = id
+					if isMem {
+						rw.memMap[vid] = id
+					}
+					rw.pendingPhis = append(rw.pendingPhis, pendingPhi{
+						oldVid: vid,
+						newVid: id,
+						oldBlk: bi,
+						isMem:  isMem,
+					})
+
+				case mir.OpForeignCall:
+					if !isUserForeignSym(v.AuxSym) {
+						rw.copyOp(vid, v, origArgs)
+						continue
+					}
+					nData := len(origArgs)
+					if nData > 0 {
+						nData--
+					}
+					dataVals := make([]mir.ValueID, nData)
+					argTids := make([]hir.TypeID, nData)
+					hasSub := false
+					for k := 0; k < nData; k++ {
+						origTid := hir.TypeID(0)
+						if int(origArgs[k]) < len(orig.Values) {
+							origTid = orig.Values[origArgs[k]].Type
+						}
+						// Preserve TypeSignature on funcval globals so backends unwrap *funcval -> raw code ptr.
+						if td := l.typeDesc(origTid); td != nil && td.Kind == hir.TypeSignature {
+							argTids[k] = origTid
+						} else {
+							argTids[k] = rw.valTypeOf(origArgs[k])
+						}
+						if fvSym, ok := argSubs[argSubKey{fi, vid, k}]; ok {
+							dataVals[k] = rw.emitGlobalAddr(fvSym, argTids[k], 0)
+							hasSub = true
+						} else {
+							dataVals[k] = rw.dataArg(origArgs[k])
+						}
+					}
+					if !isFenceWrapForeign(v) {
+						if !hasSub {
+							rw.copyOp(vid, v, origArgs)
+							continue
+						}
+						callArgs := append(dataVals, rw.curMem)
+						res := rw.emit(mir.OpForeignCall, v.Type, v.AuxInt, v.AuxSym, v.Flags, callArgs...)
+						rw.curMem = res
+						rw.valMap[vid] = res
+						rw.memMap[vid] = res
+						continue
+					}
+
+					// Blocking non-CGo C call: 1-branch fast path (zero setjmp / zero stack)
+					// guarded by __llgo2_c_fence_enabled; cold path routes via __llgo2_c_fence_call.
+					anyFenceSplit = true
+					l.ensureExternGlobal("__llgo2_c_fence_enabled", l.tidI32)
+					wrapSym := getOrBuildCFenceWrap(v.AuxSym, argTids, v.Type)
+
+					flagAddr := rw.emitGlobalAddr("__llgo2_c_fence_enabled", l.tidUnsafePtr, 0)
+					flagVal := rw.emitLoad(flagAddr, l.tidI32)
+					isArmed := rw.emit(mir.OpCmpNeq, l.tidBool, 0, "", 0, flagVal, rw.emitConstInt(l.tidI32, 0))
+
+					entryBB := rw.curBlk
+					entryMem := rw.curMem
+					coldBB := rw.newSubBlock("cfence.cold")
+					fastBB := rw.newSubBlock("cfence.fast")
+					joinBB := rw.newSubBlock("cfence.join")
+					rw.setBranch(entryBB, isArmed, coldBB, fastBB)
+
+					// Fast path: original direct OpForeignCall with original flags.
+					rw.curBlk = fastBB
+					rw.curMem = entryMem
+					fastArgs := make([]mir.ValueID, 0, len(dataVals)+1)
+					fastArgs = append(fastArgs, dataVals...)
+					fastArgs = append(fastArgs, entryMem)
+					fastRes := rw.emit(mir.OpForeignCall, v.Type, v.AuxInt, v.AuxSym, v.Flags, fastArgs...)
+					fastMem := fastRes
+					rw.setJump(fastBB, joinBB)
+
+					// Cold path: call noinline cold fence wrapper.
+					rw.curBlk = coldBB
+					rw.curMem = entryMem
+					coldArgs := make([]mir.ValueID, 0, len(dataVals)+1)
+					coldArgs = append(coldArgs, dataVals...)
+					coldArgs = append(coldArgs, entryMem)
+					coldRes := rw.emit(mir.OpCall, v.Type, 0, wrapSym, 0, coldArgs...)
+					coldMem := coldRes
+					rw.setJump(coldBB, joinBB)
+
+					// Join: merge memory and (if non-void) return value.
+					rw.setCurBlock(joinBB)
+					retIsVoid := v.Type == 0 || (l.typeDesc(v.Type) != nil && l.typeDesc(v.Type).Kind == hir.TypeVoid)
+					joinMem := rw.emitPhiAt(joinBB, 0, true,
+						phiIncoming{blk: fastBB, val: fastMem},
+						phiIncoming{blk: coldBB, val: coldMem},
+					)
+					rw.curMem = joinMem
+					if !retIsVoid {
+						joinVal := rw.emitPhiAt(joinBB, v.Type, false,
+							phiIncoming{blk: fastBB, val: fastRes},
+							phiIncoming{blk: coldBB, val: coldRes},
+						)
+						rw.valMap[vid] = joinVal
+					} else {
+						rw.valMap[vid] = joinMem
+					}
+					rw.memMap[vid] = joinMem
+
+				default:
+					rw.copyOp(vid, v, origArgs)
+				}
+			}
+		}
+		out.Funcs[fi] = rw.finalize()
+	}
+	_ = anyFenceSplit
+
+	out.Funcs = append(out.Funcs, addedFuncs...)
+
+	// 4. If this package registers any non-CGo C->Go callback, run the one-time
+	//    auto-probe constructor at startup (keeps pure-Go / callback-free binaries
+	//    completely free of setjmp/longjmp symbols).
+	if hasCCallback {
+		ensureCExtern("__llgo2_c_fence_enable", nil, nil, true)
+		ctorSym := "__llgo2_cfence_ctor"
+		cfn := mir.NewFunc(ctorSym, out.Target)
+		mem := mir.ValueID(0)
+		mem = cfn.Emit(0, mir.OpForeignCall, 0, 0, "__llgo2_c_fence_enable", mir.FlagNonBlocking, 0, mem)
+		cfn.SetReturn(0, mir.NoValue, mem)
+		addLocalDecl(backend.FuncDecl{
+			Sym:            ctorSym,
+			GoName:         ctorSym,
+			Synthetic:      true,
+			Internal:       true,
+			StartupSection: true,
+			CtorPriority:   65534,
+		})
+		out.Funcs = append(out.Funcs, cfn)
+	}
+}

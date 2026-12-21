@@ -241,21 +241,7 @@ _Unwind_Reason_Code __llgo2_eh_personality(
     return _URC_CONTINUE_UNWIND;
 }
 
-// --- Zero-dyld Cached Mach-O __unwind_info Single-Pass Fast Unwinder (Darwin ARM64) ---
-// Bypasses Apple libunwind + dyld4::_dyld_find_unwind_sections (~7 us/throw) for
-// Go-to-Go panic/recover while preserving 0-cost normal-path open-coded defers.
-// Any foreign/dylib/exotic frame seamlessly falls back to _Unwind_RaiseException.
-#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
-
-typedef struct {
-    uint64_t x[10]; // x19..x28
-    uint64_t fp;    // x29 (+80)
-    uint64_t pc;    // x30 (+88)
-    uint64_t sp;    //     (+96)
-    uint64_t _pad;  //     (+104)
-    uint64_t d[8];  // d8..d15 (+112..+175)
-} llgo2_a64_unwind_ctx;
-
+#if defined(__APPLE__)
 typedef struct {
     uint32_t version;
     uint32_t commonEncodingsArraySectionOffset;
@@ -295,6 +281,22 @@ typedef struct {
     uint16_t encodingsPageOffset;
     uint16_t encodingsCount;
 } llgo2_ui_comp_hdr;
+#endif
+
+// --- Zero-dyld Cached Mach-O __unwind_info Single-Pass Fast Unwinder (Darwin ARM64) ---
+// Bypasses Apple libunwind + dyld4::_dyld_find_unwind_sections (~7 us/throw) for
+// Go-to-Go panic/recover while preserving 0-cost normal-path open-coded defers.
+// Any foreign/dylib/exotic frame seamlessly falls back to _Unwind_RaiseException.
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+
+typedef struct {
+    uint64_t x[10]; // x19..x28
+    uint64_t fp;    // x29 (+80)
+    uint64_t pc;    // x30 (+88)
+    uint64_t sp;    //     (+96)
+    uint64_t _pad;  //     (+104)
+    uint64_t d[8];  // d8..d15 (+112..+175)
+} llgo2_a64_unwind_ctx;
 
 typedef struct {
     uintptr_t      mh;
@@ -806,7 +808,188 @@ static inline void llgo2_eh_raise(llgo2_eh_exception* ex) {
 
 #endif // __APPLE__ && (__aarch64__ || __arm64__)
 
-void __llgo2_c_fence_push(void* raw_fence, void (*lj)(void*)) {
+LLGO2_RT_DEF llgo2_c_fence* llgo2_c_fence_head(void) {
+    return tls_c_fence_top;
+}
+
+#if defined(__APPLE__)
+static bool llgo2_darwin_personality_is_safe(const void* pfn) {
+    if (!pfn) return true;
+    uintptr_t p = llgo2_strip_pac((uintptr_t)pfn);
+    if (p == llgo2_strip_pac((uintptr_t)&__llgo2_eh_personality)) return true;
+    Dl_info dli;
+    if (dladdr((const void*)p, &dli) != 0 && dli.dli_sname) {
+        if (strstr(dli.dli_sname, "gcc_personality") != NULL) return true;
+    }
+    return false;
+}
+
+static bool llgo2_darwin_image_needs_fence(const struct mach_header_64* mh) {
+    if (!mh || mh->magic != MH_MAGIC_64) return false;
+    // Skip Apple dyld shared-cache system frameworks (all carry valid __unwind_info).
+    if ((mh->flags & 0x80000000u) != 0) return false;
+    bool is_exe = (mh->filetype == MH_EXECUTE);
+    bool is_dylib = (mh->filetype == MH_DYLIB || mh->filetype == MH_BUNDLE);
+    if (!is_exe && !is_dylib) return false;
+
+    unsigned long text_sz = 0, ui_sz = 0, eh_sz = 0;
+    (void)getsectiondata(mh, "__TEXT", "__text", &text_sz);
+    const uint8_t* ui = getsectiondata(mh, "__TEXT", "__unwind_info", &ui_sz);
+    const uint8_t* eh = getsectiondata(mh, "__TEXT", "__eh_frame", &eh_sz);
+    if (is_dylib && text_sz > 0 && (!ui || ui_sz < sizeof(llgo2_ui_hdr)) && (!eh || eh_sz == 0)) {
+        return true; // Shared library compiled with -fno-unwind-tables / zero unwind info.
+    }
+    if (!ui || ui_sz < sizeof(llgo2_ui_hdr)) return false;
+
+    const llgo2_ui_hdr* hdr = (const llgo2_ui_hdr*)ui;
+    if (hdr->version != 1u) return true;
+
+    // Detect C++ / foreign personalities (e.g. ___gxx_personality_v0 for C++ noexcept).
+    if (hdr->personalityArrayCount > 0 &&
+        hdr->personalityArraySectionOffset + (size_t)hdr->personalityArrayCount * sizeof(uint32_t) <= ui_sz) {
+        const uint32_t* parr = (const uint32_t*)(ui + hdr->personalityArraySectionOffset);
+        for (uint32_t i = 0; i < hdr->personalityArrayCount; i++) {
+            const uintptr_t* slot = (const uintptr_t*)((uintptr_t)mh + parr[i]);
+            if (slot && !llgo2_darwin_personality_is_safe((const void*)(*slot))) {
+                return true;
+            }
+        }
+    }
+
+    // For user dylibs/bundles, check whether any text function lacks compact/DWARF unwind
+    // info (UNWIND_MODE_NONE == 0, e.g. hand-written .S without .cfi_* mixed into a dylib).
+    if (is_dylib && hdr->indexCount >= 2u &&
+        hdr->indexSectionOffset + (size_t)hdr->indexCount * sizeof(llgo2_ui_idx) <= ui_sz) {
+        const uint32_t* common_enc = NULL;
+        uint32_t common_cnt = 0;
+        if (hdr->commonEncodingsArrayCount > 0 &&
+            hdr->commonEncodingsArraySectionOffset + (size_t)hdr->commonEncodingsArrayCount * sizeof(uint32_t) <= ui_sz) {
+            common_enc = (const uint32_t*)(ui + hdr->commonEncodingsArraySectionOffset);
+            common_cnt = hdr->commonEncodingsArrayCount;
+        }
+        const llgo2_ui_idx* top = (const llgo2_ui_idx*)(ui + hdr->indexSectionOffset);
+        for (uint32_t ti = 0; ti + 1u < hdr->indexCount; ti++) {
+            uint32_t p_off = top[ti].secondLevelPagesSectionOffset;
+            if (p_off == 0 || p_off + sizeof(llgo2_ui_reg_hdr) > ui_sz) continue;
+            const uint8_t* page = ui + p_off;
+            uint32_t kind = *(const uint32_t*)page;
+            if (kind == 3u && p_off + sizeof(llgo2_ui_comp_hdr) <= ui_sz) {
+                const llgo2_ui_comp_hdr* ch = (const llgo2_ui_comp_hdr*)page;
+                size_t ents_end = (size_t)p_off + ch->entryPageOffset + (size_t)ch->entryCount * sizeof(uint32_t);
+                size_t encs_end = (size_t)p_off + ch->encodingsPageOffset + (size_t)ch->encodingsCount * sizeof(uint32_t);
+                if (ents_end > ui_sz || encs_end > ui_sz) continue;
+                const uint32_t* ents = (const uint32_t*)(page + ch->entryPageOffset);
+                const uint32_t* penc = (const uint32_t*)(page + ch->encodingsPageOffset);
+                for (uint16_t j = 0; j < ch->entryCount; j++) {
+                    if (j + 1u < ch->entryCount && (ents[j + 1u] & 0x00FFFFFFu) == (ents[j] & 0x00FFFFFFu)) continue;
+                    uint32_t eidx = (ents[j] >> 24) & 0xFFu;
+                    uint32_t enc = 0;
+                    if (eidx < common_cnt) enc = common_enc[eidx];
+                    else if (eidx - common_cnt < ch->encodingsCount) enc = penc[eidx - common_cnt];
+                    if (enc == 0u) return true;
+                }
+            } else if (kind == 2u) {
+                const llgo2_ui_reg_hdr* rh = (const llgo2_ui_reg_hdr*)page;
+                size_t ents_end = (size_t)p_off + rh->entryPageOffset + (size_t)rh->entryCount * sizeof(llgo2_ui_reg_ent);
+                if (ents_end > ui_sz) continue;
+                const llgo2_ui_reg_ent* rents = (const llgo2_ui_reg_ent*)(page + rh->entryPageOffset);
+                for (uint16_t j = 0; j < rh->entryCount; j++) {
+                    if (j + 1u < rh->entryCount && rents[j + 1u].functionOffset == rents[j].functionOffset) continue;
+                    if (rents[j].encoding == 0u) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static void llgo2_darwin_add_image_cb(const struct mach_header* raw_mh, intptr_t slide) {
+    (void)slide;
+    if (__llgo2_c_fence_enabled != 0) return;
+    if (llgo2_darwin_image_needs_fence((const struct mach_header_64*)raw_mh)) {
+        __llgo2_c_fence_enabled = 1;
+    }
+}
+#elif defined(__linux__) && defined(__GLIBC__)
+static int llgo2_linux_phdr_check_cb(struct dl_phdr_info* info, size_t size, void* data) {
+    (void)size;
+    int* needs = (int*)data;
+    if (*needs) return 1;
+    const char* name = info->dlpi_name;
+    if (!name || !name[0]) return 0; // Main executable
+    if (strstr(name, "linux-vdso") != NULL) return 0;
+    if (strstr(name, "libstdc++") != NULL || strstr(name, "libc++") != NULL) {
+        *needs = 1;
+        return 1;
+    }
+    uintptr_t bsearch_pc = (uintptr_t)&bsearch;
+    bool contains_bsearch = false;
+    const ElfW(Phdr)* eh_ph = NULL;
+    for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr)* ph = &info->dlpi_phdr[i];
+        if (ph->p_type == PT_GNU_EH_FRAME) {
+            eh_ph = ph;
+        } else if (ph->p_type == PT_LOAD && (ph->p_flags & PF_X) != 0) {
+            uintptr_t lo = (uintptr_t)info->dlpi_addr + (uintptr_t)ph->p_vaddr;
+            uintptr_t hi = lo + (uintptr_t)ph->p_memsz;
+            if (bsearch_pc >= lo && bsearch_pc < hi) contains_bsearch = true;
+        }
+    }
+    if (!eh_ph || eh_ph->p_memsz < 12u) {
+        *needs = 1;
+        return 1;
+    }
+    const uint8_t* hdr = (const uint8_t*)((uintptr_t)info->dlpi_addr + (uintptr_t)eh_ph->p_vaddr);
+    if (hdr[0] != 1u) {
+        *needs = 1;
+        return 1;
+    }
+    const uint8_t* p = hdr + 4u;
+    (void)eh_read_encoded(&p, hdr[1]); // eh_frame_ptr
+    uintptr_t fde_cnt = eh_read_encoded(&p, hdr[2]);
+    if (fde_cnt == 0u || (contains_bsearch && fde_cnt < 16u)) {
+        *needs = 1;
+        return 1;
+    }
+    return 0;
+}
+#endif
+
+LLGO2_RT_DEF void llgo2_c_fence_auto_probe(void) {
+    static _Atomic int g_probed = 0;
+    if (atomic_exchange_explicit(&g_probed, 1, memory_order_acq_rel) != 0) return;
+
+    const char* env = getenv("LLGO2_C_FENCE");
+    if (env && env[0] != '\0') {
+        __llgo2_c_fence_enabled = (env[0] == '0') ? 0 : 1;
+        return;
+    }
+#if defined(__APPLE__)
+    // Registers callback for all currently loaded images AND future dlopen() loads.
+    // Keeps __llgo2_c_fence_enabled == 0 (zero setjmp overhead!) whenever all loaded
+    // C libraries have full compact/DWARF unwind tables and no C++ personality.
+    _dyld_register_func_for_add_image(llgo2_darwin_add_image_cb);
+#elif defined(__linux__)
+#if !defined(__GLIBC__)
+    // Alpine musl / Bionic libc bsearch/qsort ship with 0 FDEs: arm fence automatically.
+    __llgo2_c_fence_enabled = 1;
+#else
+    if (dlsym(RTLD_DEFAULT, "__gxx_personality_v0") != NULL) {
+        __llgo2_c_fence_enabled = 1;
+        return;
+    }
+    int needs = 0;
+    dl_iterate_phdr(llgo2_linux_phdr_check_cb, &needs);
+    if (needs) {
+        __llgo2_c_fence_enabled = 1;
+    }
+#endif
+#else
+    __llgo2_c_fence_enabled = 1;
+#endif
+}
+
+void __llgo2_c_fence_push(void* raw_fence, void (*lj)(void*), void* caller_fp) {
     if (lj) __llgo2_c_fence_longjmp_fn = lj;
     llgo2_c_fence* f = (llgo2_c_fence*)raw_fence;
     f->prev = tls_c_fence_top;
@@ -814,6 +997,8 @@ void __llgo2_c_fence_push(void* raw_fence, void (*lj)(void*)) {
     f->saved_dstack_top = __llgo2_tls.dstack_top;
     f->saved_eh_catch_top = tls_eh_catch_top;
     f->saved_m_state = __llgo2_tls_m_state;
+    f->saved_fp = (uintptr_t)caller_fp;
+    f->callback_fp = 0;
     f->saved_ns_depth = __llgo2_tls.no_suspend_depth;
     f->saved_ns_expected = __llgo2_tls.no_suspend_expected;
     f->pending_ex = NULL;
@@ -1097,7 +1282,7 @@ LLGO2_RT_DEF void llgo2_eh_throw_fault(void* vtable, void* data) {
     ex->recovered = 0;
     ex->is_fault = 1;
     llgo2_capture_panic_snap(ex);
-    _Unwind_RaiseException(&ex->ue);
+    llgo2_eh_raise(ex);
     llgo2_eh_ensure_snap_trimmed(ex);
     llgo2_panic_abort_ex(vtable, data, ex->snap_pcs, ex->snap_len);
 }

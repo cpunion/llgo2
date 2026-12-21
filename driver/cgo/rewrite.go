@@ -34,12 +34,14 @@ typedef struct _llgo2_c_fence_s {
 	void*   saved_dstack_top;
 	void*   saved_eh_catch_top;
 	void*   saved_m_state;
+	void*   saved_fp;
+	void*   callback_fp;
 	int     saved_ns_depth;
 	int     saved_ns_expected;
 	void*   pending_ex;
 } _llgo2_c_fence_t;
 extern volatile int __llgo2_c_fence_enabled;
-extern void __llgo2_c_fence_push(void*, void (*)(void*));
+extern void __llgo2_c_fence_push(void*, void (*)(void*), void*);
 extern void __llgo2_c_fence_pop(void*);
 extern void __llgo2_c_fence_rethrow(void*) __attribute__((noreturn));
 static inline void _llgo2_c_fence_cleanup(_llgo2_c_fence_t** _fp) {
@@ -292,30 +294,21 @@ func buildDirectCWrapper(cgoSym, cName string, isErrno bool, body []string) (Dir
 	}
 
 	useFence := !directive.IsAllowlistedNonBlockingC(cName)
-	hasFnPtrParam := false
-	for _, p := range paramDecls {
-		if strings.Contains(p, "(*") {
-			hasFnPtrParam = true
-			break
-		}
-	}
 
-	fmt.Fprintf(&sb, "CGO_NO_SANITIZE_THREAD\n%s\n%s(%s)\n{\n", retTypeExpr, directSym, paramSig)
-	if !useFence {
-		emitBody("\t")
-	} else {
-		sb.WriteString("#if LLGO2_CGO_HAS_FENCE\n")
-		if !hasFnPtrParam {
-			sb.WriteString("\tif (__builtin_expect(__llgo2_c_fence_enabled == 0, 1)) {\n")
-			emitBody("\t\t")
-			if retDecl == "" {
-				sb.WriteString("\t\treturn;\n")
-			}
-			sb.WriteString("\t}\n")
+	if useFence {
+		var argNames []string
+		for idx := range paramDecls {
+			argNames = append(argNames, fmt.Sprintf("p%d", idx))
 		}
+		if isErrno {
+			argNames = append(argNames, "_llgo2_errno_out")
+		}
+		fenceSym := "_llgo2_fence_" + cgoSym
+		sb.WriteString("#if LLGO2_CGO_HAS_FENCE\n")
+		fmt.Fprintf(&sb, "static __attribute__((noinline, cold))\n%s\n%s(%s)\n{\n", retTypeExpr, fenceSym, paramSig)
 		sb.WriteString("\t_llgo2_c_fence_t _llgo2_f;\n")
 		sb.WriteString("\t_llgo2_c_fence_t* _llgo2_fp __attribute__((cleanup(_llgo2_c_fence_cleanup))) = &_llgo2_f;\n")
-		sb.WriteString("\t__llgo2_c_fence_push(&_llgo2_f, _llgo2_c_fence_do_longjmp);\n")
+		sb.WriteString("\t__llgo2_c_fence_push(&_llgo2_f, _llgo2_c_fence_do_longjmp, __builtin_frame_address(0));\n")
 		sb.WriteString("\tif (__builtin_expect(LLGO2_CGO_SETJMP(_llgo2_f.jb) == 0, 1)) {\n")
 		if isErrno {
 			sb.WriteString("\t\terrno = 0;\n")
@@ -340,11 +333,26 @@ func buildDirectCWrapper(cgoSym, cName string, isErrno bool, body []string) (Dir
 		sb.WriteString("\t\t_llgo2_fp = 0;\n")
 		sb.WriteString("\t\t__llgo2_c_fence_rethrow(&_llgo2_f);\n")
 		sb.WriteString("\t}\n")
-		sb.WriteString("#else\n")
-		emitBody("\t")
+		sb.WriteString("}\n")
 		sb.WriteString("#endif\n")
+
+		fmt.Fprintf(&sb, "CGO_NO_SANITIZE_THREAD\n%s\n%s(%s)\n{\n", retTypeExpr, directSym, paramSig)
+		sb.WriteString("#if LLGO2_CGO_HAS_FENCE\n")
+		sb.WriteString("\tif (__builtin_expect(__llgo2_c_fence_enabled != 0, 0)) {\n")
+		if retDecl != "" {
+			fmt.Fprintf(&sb, "\t\treturn %s(%s);\n", fenceSym, strings.Join(argNames, ", "))
+		} else {
+			fmt.Fprintf(&sb, "\t\t%s(%s);\n\t\treturn;\n", fenceSym, strings.Join(argNames, ", "))
+		}
+		sb.WriteString("\t}\n")
+		sb.WriteString("#endif\n")
+		emitBody("\t")
+		sb.WriteString("}\n")
+	} else {
+		fmt.Fprintf(&sb, "CGO_NO_SANITIZE_THREAD\n%s\n%s(%s)\n{\n", retTypeExpr, directSym, paramSig)
+		emitBody("\t")
+		sb.WriteString("}\n")
 	}
-	sb.WriteString("}\n")
 
 	info := DirectCgoFunc{
 		DirectSym: directSym,

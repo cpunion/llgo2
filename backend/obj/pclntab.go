@@ -84,7 +84,7 @@ type objPCLN struct {
 	funcs   []pclnFunc
 }
 
-const pclnCacheMagic = "LPCLN1\x00\x04"
+const pclnCacheMagic = "LPCLN1\x00\x05"
 
 func loadOrExtractObjPCLN(objPath, goos string) (*objPCLN, error) {
 	cachePath := objPath + ".pcln"
@@ -282,7 +282,8 @@ func isGoPCLNSym(name string, isDarwin bool) bool {
 	if isDarwin && strings.HasPrefix(name, "_") {
 		name = name[1:]
 	}
-	if name == "__llgo2_coro_call_resume" || name == "__llgo2_coro_call_resume2" {
+	if name == "__llgo2_coro_call_resume" || name == "__llgo2_coro_call_resume2" ||
+		strings.HasPrefix(name, "_cgoexp_") {
 		return true
 	}
 	if name == "main" || strings.HasPrefix(name, "__llgo2_") || strings.HasPrefix(name, "_llgo2_") ||
@@ -1229,13 +1230,20 @@ func encodePCLNFilePool(files []string, inlSyms []string) []byte {
 
 func isWrapperPCLNSym(name string, hasResume map[string]bool) bool {
 	clean := strings.TrimPrefix(name, "_")
-	if clean == "__llgo2_coro_call_resume" || clean == "__llgo2_coro_call_resume2" || clean == "__llgo2_coro_resume_child" {
+	if clean == "__llgo2_coro_call_resume" || clean == "__llgo2_coro_call_resume2" ||
+		clean == "__llgo2_coro_resume_child" || clean == "runtime.rtCgoCallbackTramp" {
+		return true
+	}
+	if strings.HasPrefix(clean, "_cgoexp_") || strings.HasPrefix(clean, "cgoexp_") {
 		return true
 	}
 	if strings.HasSuffix(name, "$iface") ||
 		strings.HasSuffix(name, "$tfn") ||
 		strings.HasSuffix(name, "$bound") ||
 		strings.HasSuffix(name, "$thunk") ||
+		strings.HasSuffix(name, "$cfence") ||
+		strings.HasSuffix(name, "$cfence_tramp") ||
+		strings.HasSuffix(name, "$ccb") ||
 		strings.HasSuffix(name, "$gspawn") ||
 		strings.HasSuffix(name, "$gentry") ||
 		strings.Contains(name, ".defer$") {

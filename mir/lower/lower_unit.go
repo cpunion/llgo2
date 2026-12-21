@@ -108,6 +108,7 @@ func LowerUnit(unit *backend.Unit, opts UnitOptions) *backend.Unit {
 		}
 	}
 	if !out.CABILowered {
+		lowerCFenceInPlace(l)
 		lowerCABIInPlace(l)
 	}
 	if !out.DeferLowered {

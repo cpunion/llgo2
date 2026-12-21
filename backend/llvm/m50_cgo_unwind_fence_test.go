@@ -38,7 +38,8 @@ func TestM50CgoUnwindFenceAcrossNoUnwindTableDylib(t *testing.T) {
 		libExt = ".dylib"
 	}
 
-	// 1. Build musl-style bsearch/qsort shared library with ZERO unwind tables.
+	// 1. Build musl-style bsearch/qsort shared library with ZERO unwind tables
+	// (plus a broken-FP callback trampoline that clobbers the frame pointer).
 	cSrc := filepath.Join(tmp, "musl_nofde.c")
 	if err := os.WriteFile(cSrc, []byte(`
 #include <stddef.h>
@@ -70,11 +71,47 @@ void musl_qsort_like(void *base, size_t nel, size_t width,
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// Also assemble a zero-CFI, zero-FP function to verify uncaught stack traces
+	// bridge cleanly across clobbered-FP foreign frames without truncation.
+	asmSrc := filepath.Join(tmp, "broken_fp.S")
+	var asmCode string
+	switch runtime.GOARCH {
+	case "arm64":
+		sym := "call_broken_fp"
+		if runtime.GOOS == "darwin" {
+			sym = "_call_broken_fp"
+		}
+		asmCode = ".text\n.globl " + sym + "\n.p2align 2\n" + sym + ":\n" +
+			"  sub sp, sp, #32\n" +
+			"  stp x29, x30, [sp, #16]\n" +
+			"  mov x29, #0\n" +
+			"  blr x0\n" +
+			"  ldp x29, x30, [sp, #16]\n" +
+			"  add sp, sp, #32\n" +
+			"  ret\n"
+	case "amd64":
+		sym := "call_broken_fp"
+		if runtime.GOOS == "darwin" {
+			sym = "_call_broken_fp"
+		}
+		asmCode = ".text\n.globl " + sym + "\n.p2align 4\n" + sym + ":\n" +
+			"  pushq %rbp\n" +
+			"  xorq %rbp, %rbp\n" +
+			"  callq *%rdi\n" +
+			"  popq %rbp\n" +
+			"  retq\n"
+	}
 	libNoFDE := filepath.Join(tmp, "libmusl_nofde"+libExt)
 	ccArgs := []string{
 		"-shared", "-O2", "-fPIC",
 		"-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-exceptions", "-fomit-frame-pointer",
 		"-o", libNoFDE, cSrc,
+	}
+	if asmCode != "" {
+		if err := os.WriteFile(asmSrc, []byte(asmCode), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ccArgs = append(ccArgs, asmSrc)
 	}
 	if runtime.GOOS == "darwin" {
 		ccArgs = append([]string{"-install_name", "@rpath/libmusl_nofde.dylib"}, ccArgs...)
@@ -120,13 +157,16 @@ extern void *musl_bsearch(const void *key, const void *base, size_t nel, size_t 
                           int (*cmp)(const void *, const void *));
 extern void musl_qsort_like(void *base, size_t nel, size_t width,
                             int (*cmp)(const void *, const void *));
+extern void call_broken_fp(void (*cb)(void));
 extern int call_noexcept_cb(int x, void (*cb)(void));
 
 extern int goCmpPanic(void *a, void *b);
 extern int goCmpNested(void *a, void *b);
 extern int goCmpNormal(void *a, void *b);
+extern int goCmpStack(void *a, void *b);
 extern int goCmpGoexit(void *a, void *b);
 extern void goNoExceptPanic(void);
+extern void goBrokenFPPanic(void);
 
 static void *run_bsearch_panic(int *key, int *arr, size_t n) {
 	return musl_bsearch(key, arr, n, sizeof(int), (int (*)(const void*, const void*))goCmpPanic);
@@ -140,22 +180,32 @@ static void run_qsort_panic(int *arr, size_t n) {
 static void *run_bsearch_normal(int *key, int *arr, size_t n) {
 	return musl_bsearch(key, arr, n, sizeof(int), (int (*)(const void*, const void*))goCmpNormal);
 }
+static void *run_bsearch_stack(int *key, int *arr, size_t n) {
+	return musl_bsearch(key, arr, n, sizeof(int), (int (*)(const void*, const void*))goCmpStack);
+}
 static void *run_bsearch_goexit(int *key, int *arr, size_t n) {
 	return musl_bsearch(key, arr, n, sizeof(int), (int (*)(const void*, const void*))goCmpGoexit);
 }
 static int run_noexcept(int x) {
 	return call_noexcept_cb(x, goNoExceptPanic);
 }
+static void run_broken_fp(void) {
+	call_broken_fp(goBrokenFPPanic);
+}
 */
 import "C"
 
 import (
 	"fmt"
+	"os"
 	"runtime"
+	"runtime/debug"
+	"strings"
 	"unsafe"
 )
 
 var innerDefers int
+var capturedStack string
 
 //export goCmpPanic
 func goCmpPanic(a, b unsafe.Pointer) C.int {
@@ -194,6 +244,33 @@ func goCmpGoexit(a, b unsafe.Pointer) C.int {
 func goNoExceptPanic() {
 	defer func() { innerDefers++ }()
 	panic("boom-cxx-noexcept")
+}
+
+//export goCmpStack
+func goCmpStack(a, b unsafe.Pointer) C.int {
+	if capturedStack == "" {
+		capturedStack = string(debug.Stack())
+	}
+	return goCmpNormal(a, b)
+}
+
+//export goBrokenFPPanic
+func goBrokenFPPanic() {
+	panic("boom-broken-fp-uncaught")
+}
+
+//go:noinline
+func testStackInside() string {
+	capturedStack = ""
+	arr := [5]C.int{10, 20, 30, 40, 50}
+	k := C.int(30)
+	_ = C.run_bsearch_stack(&k, &arr[0], 5)
+	return capturedStack
+}
+
+//go:noinline
+func testBrokenFPUncaught() {
+	C.run_broken_fp()
 }
 
 func checkHealthy() {
@@ -278,6 +355,10 @@ func testGoexit() bool {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "uncaught_broken_fp" {
+		testBrokenFPUncaught()
+		return
+	}
 	innerDefers = 0
 	if r, g := testBsearch(42); r != "boom-musl-nofde" || g != 42111 || innerDefers != 1 {
 		panic(fmt.Sprintf("bsearch mismatch: r=%v g=%d inner=%d", r, g, innerDefers))
@@ -307,6 +388,18 @@ func main() {
 	}
 	checkHealthy()
 
+	stk := testStackInside()
+	for _, want := range []string{"main.goCmpStack", "main.testStackInside", "main.main"} {
+		if !strings.Contains(stk, want) {
+			panic(fmt.Sprintf("stack inside callback missing %q:\n%s", want, stk))
+		}
+	}
+	for _, bad := range []string{"rtCgoCallbackTramp", "crosscall2", "_cgoexp_"} {
+		if strings.Contains(stk, bad) {
+			panic(fmt.Sprintf("stack inside callback leaked internal frame %q:\n%s", bad, stk))
+		}
+	}
+
 	fmt.Println("M50_CGO_UNWIND_FENCE_OK")
 }
 `, "__LIBDIR__", tmp)
@@ -335,6 +428,23 @@ func main() {
 		if err != nil || !strings.Contains(string(out), "M50_CGO_UNWIND_FENCE_OK") {
 			t.Fatalf("m50_%s failed: err=%v\n%s", name, err, string(out))
 		}
+		if asmCode != "" {
+			uout, uerr := exec.Command(bin, "uncaught_broken_fp").CombinedOutput()
+			if uerr == nil {
+				t.Fatalf("m50_%s uncaught_broken_fp unexpectedly succeeded:\n%s", name, string(uout))
+			}
+			ustr := string(uout)
+			for _, want := range []string{"panic: boom-broken-fp-uncaught", "main.goBrokenFPPanic", "main.testBrokenFPUncaught", "main.main"} {
+				if !strings.Contains(ustr, want) {
+					t.Fatalf("m50_%s uncaught_broken_fp trace missing %q:\n%s", name, want, ustr)
+				}
+			}
+			for _, bad := range []string{"rtCgoCallbackTramp", "crosscall2", "_cgoexp_"} {
+				if strings.Contains(ustr, bad) {
+					t.Fatalf("m50_%s uncaught_broken_fp trace leaked %q:\n%s", name, bad, ustr)
+				}
+			}
+		}
 	}
 
 	t.Run("llvm_O2", func(t *testing.T) {
@@ -356,4 +466,524 @@ func main() {
 		}
 		runBackend(t, "kova_O2", kova.New(spec))
 	})
+}
+
+// TestM50LinknameCFenceAndAutoProbeZeroOverhead verifies:
+//  1. Pure //go:linkname ... C.xxx (zero import "C") across no-.eh_frame,
+//     broken-FP asm, and C++ noexcept shared libraries, covering both Go func
+//     callbacks passed to C and //go:linkname cb C.cb exported Go functions.
+//  2. Auto-probing keeps __llgo2_c_fence_enabled == 0 (zero setjmp overhead!)
+//     when all linked C libraries have valid unwind tables and no C++ noexcept,
+//     while automatically arming the fence when a no-.eh_frame, mixed no-.cfi
+//     asm, or C++ noexcept library is linked.
+func TestM50LinknameCFenceAndAutoProbeZeroOverhead(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("DWARF EH C-boundary unwind fence test targets darwin/linux")
+	}
+	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tmp := t.TempDir()
+	libExt := ".so"
+	if runtime.GOOS == "darwin" {
+		libExt = ".dylib"
+	}
+
+	// Build 3 shared libraries:
+	//  (a) libnormal_eh: standard C library WITH unwind tables (should keep fence OFF -> 0 setjmp!)
+	//  (b) libnofde_ln: -fno-unwind-tables C + zero-.cfi broken-FP asm (should auto-arm fence!)
+	//  (c) libnoexcept_ln: C++ noexcept (should auto-arm fence!)
+	normalCSrc := filepath.Join(tmp, "normal_eh.c")
+	if err := os.WriteFile(normalCSrc, []byte(`
+#include <stddef.h>
+int add_leaf(int a, int b) { return a + b; }
+void *normal_bsearch(const void *key, const void *base, size_t nel, size_t width,
+                     int (*cmp)(const void *, const void *)) {
+    void *try_;
+    int sign;
+    while (nel > 0) {
+        try_ = (char *)base + width * (nel / 2);
+        sign = cmp(key, try_);
+        if (sign < 0) nel /= 2;
+        else if (sign > 0) { base = (char *)try_ + width; nel -= nel / 2 + 1; }
+        else return try_;
+    }
+    return NULL;
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	libNormal := filepath.Join(tmp, "libnormal_eh"+libExt)
+	normalArgs := []string{"-shared", "-O2", "-fPIC", "-o", libNormal, normalCSrc}
+	if runtime.GOOS == "darwin" {
+		normalArgs = append([]string{"-install_name", "@rpath/libnormal_eh.dylib"}, normalArgs...)
+	}
+	if out, err := exec.Command("clang", normalArgs...).CombinedOutput(); err != nil {
+		t.Fatalf("clang build libnormal_eh failed: %v\n%s", err, string(out))
+	}
+
+	nofdeCSrc := filepath.Join(tmp, "nofde_ln.c")
+	if err := os.WriteFile(nofdeCSrc, []byte(`
+#include <stddef.h>
+void *musl_bsearch(const void *key, const void *base, size_t nel, size_t width,
+                   int (*cmp)(const void *, const void *)) {
+    void *try_;
+    int sign;
+    while (nel > 0) {
+        try_ = (char *)base + width * (nel / 2);
+        sign = cmp(key, try_);
+        if (sign < 0) nel /= 2;
+        else if (sign > 0) { base = (char *)try_ + width; nel -= nel / 2 + 1; }
+        else return try_;
+    }
+    return NULL;
+}
+extern void go_linkname_export_cb(void);
+void call_exported_go_cb(void) {
+    go_linkname_export_cb();
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	asmSrc := filepath.Join(tmp, "broken_fp_ln.S")
+	var asmCode string
+	switch runtime.GOARCH {
+	case "arm64":
+		sym := "call_broken_fp"
+		if runtime.GOOS == "darwin" {
+			sym = "_call_broken_fp"
+		}
+		asmCode = ".text\n.globl " + sym + "\n.p2align 2\n" + sym + ":\n" +
+			"  sub sp, sp, #32\n  stp x29, x30, [sp, #16]\n  mov x29, #0\n  blr x0\n" +
+			"  ldp x29, x30, [sp, #16]\n  add sp, sp, #32\n  ret\n"
+	case "amd64":
+		sym := "call_broken_fp"
+		if runtime.GOOS == "darwin" {
+			sym = "_call_broken_fp"
+		}
+		asmCode = ".text\n.globl " + sym + "\n.p2align 4\n" + sym + ":\n" +
+			"  pushq %rbp\n  xorq %rbp, %rbp\n  callq *%rdi\n  popq %rbp\n  retq\n"
+	}
+	libNoFDE := filepath.Join(tmp, "libnofde_ln"+libExt)
+	nofdeArgs := []string{
+		"-shared", "-O2", "-fPIC",
+		"-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-exceptions", "-fomit-frame-pointer",
+		"-o", libNoFDE, nofdeCSrc,
+	}
+	if asmCode != "" {
+		if err := os.WriteFile(asmSrc, []byte(asmCode), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		nofdeArgs = append(nofdeArgs, asmSrc)
+	}
+	if runtime.GOOS == "darwin" {
+		nofdeArgs = append([]string{"-install_name", "@rpath/libnofde_ln.dylib"}, nofdeArgs...)
+		nofdeArgs = append(nofdeArgs, "-Wl,-undefined,dynamic_lookup")
+	}
+	if out, err := exec.Command("clang", nofdeArgs...).CombinedOutput(); err != nil {
+		t.Fatalf("clang build libnofde_ln failed: %v\n%s", err, string(out))
+	}
+
+	cxxSrc := filepath.Join(tmp, "noexcept_ln.cc")
+	if err := os.WriteFile(cxxSrc, []byte(`
+extern "C" int call_noexcept_cb(int x, void (*cb)(void)) noexcept {
+    volatile int y = x + 10;
+    cb();
+    return y * 2;
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	libNoExcept := filepath.Join(tmp, "libnoexcept_ln"+libExt)
+	cxxArgs := []string{"-shared", "-O2", "-fPIC", "-o", libNoExcept, cxxSrc}
+	if runtime.GOOS == "darwin" {
+		cxxArgs = append([]string{"-install_name", "@rpath/libnoexcept_ln.dylib"}, cxxArgs...)
+	}
+	if out, err := exec.Command("clang++", cxxArgs...).CombinedOutput(); err != nil {
+		t.Fatalf("clang++ build libnoexcept_ln failed: %v\n%s", err, string(out))
+	}
+
+	// Optional mixed dylib on Darwin (normal .c + zero-.cfi .S in the same dylib).
+	var libMixed string
+	if runtime.GOOS == "darwin" && asmCode != "" {
+		libMixed = filepath.Join(tmp, "libmixed_eh.dylib")
+		mArgs := []string{"-install_name", "@rpath/libmixed_eh.dylib", "-shared", "-O2", "-fPIC", "-o", libMixed, normalCSrc, asmSrc}
+		if out, err := exec.Command("clang", mArgs...).CombinedOutput(); err != nil {
+			t.Fatalf("clang build libmixed_eh failed: %v\n%s", err, string(out))
+		}
+	}
+
+	hasKova := func() bool {
+		if _, err := exec.LookPath("kova"); err == nil {
+			return true
+		}
+		home, _ := os.UserHomeDir()
+		if _, e1 := os.Stat(filepath.Join(home, ".local", "lib", "libkova.dylib")); e1 == nil {
+			return true
+		}
+		if _, e2 := os.Stat(filepath.Join(home, ".local", "lib", "libkova.so")); e2 == nil {
+			return true
+		}
+		return false
+	}
+
+	buildAndRun := func(t *testing.T, modDir string, extraLibs []string, runCheck func(t *testing.T, name, bin string)) {
+		t.Helper()
+		backends := []struct {
+			name string
+			make func() (backend.Backend, error)
+		}{
+			{"llvm_O2", func() (backend.Backend, error) { return llvm.New(spec, backend.OptO2, false) }},
+		}
+		if hasKova() {
+			backends = append(backends, struct {
+				name string
+				make func() (backend.Backend, error)
+			}{"kova_O2", func() (backend.Backend, error) { return kova.New(spec), nil }})
+		}
+		for _, bc := range backends {
+			t.Run(bc.name, func(t *testing.T) {
+				be, err := bc.make()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer be.Close()
+				bin := filepath.Join(t.TempDir(), "bin_"+bc.name)
+				if _, err := driver.BuildModule(driver.BuildModuleRequest{
+					ModuleDir:  modDir,
+					EntryPkg:   ".",
+					GOROOT:     runtime.GOROOT(),
+					Target:     spec,
+					Backend:    be,
+					Opts:       backend.Options{OptLevel: backend.OptO2, EmitObject: true},
+					CacheDir:   sharedTestCacheDir(t),
+					RuntimeC:   filepath.Join("..", "..", "runtime", "c", "llgo2_rt.c"),
+					ExtraLibs:  extraLibs,
+					OutputPath: bin,
+				}); err != nil {
+					t.Fatalf("BuildModule(%s): %v", bc.name, err)
+				}
+				runCheck(t, bc.name, bin)
+			})
+		}
+	}
+
+	// Subtest 1: Pure //go:linkname ... C.xxx (ZERO import "C"!) across no-FDE + broken-FP + C++ noexcept.
+	t.Run("linkname_nofde_and_noexcept", func(t *testing.T) {
+		modDir := filepath.Join(tmp, "app_linkname")
+		if err := os.MkdirAll(modDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/m50linkname\n\ngo 1.25\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		src := `package main
+
+import (
+	"fmt"
+	"os"
+	"runtime"
+	"runtime/debug"
+	"strings"
+	"unsafe"
+)
+
+//go:linkname cFenceEnabled C.__llgo2_c_fence_enabled
+var cFenceEnabled int32
+
+//go:linkname muslBsearch C.musl_bsearch
+func muslBsearch(key, base unsafe.Pointer, nel, width uintptr, cmp func(a, b unsafe.Pointer) int32) unsafe.Pointer
+
+//go:linkname callExportedGoCB C.call_exported_go_cb
+func callExportedGoCB()
+
+//go:linkname callNoExcept C.call_noexcept_cb
+func callNoExcept(x int32, cb func()) int32
+
+//go:linkname callBrokenFP C.call_broken_fp
+func callBrokenFP(cb func())
+
+var innerDefers int
+var capturedStack string
+
+//go:linkname goLinknameExportCB C.go_linkname_export_cb
+func goLinknameExportCB() {
+	defer func() { innerDefers++ }()
+	panic("boom-linkname-export-cb")
+}
+
+func goCmpPanic(a, b unsafe.Pointer) int32 {
+	defer func() { innerDefers++ }()
+	panic("boom-linkname-musl")
+}
+
+func goCmpNormal(a, b unsafe.Pointer) int32 {
+	ka, kb := *(*int32)(a), *(*int32)(b)
+	if ka < kb {
+		return -1
+	}
+	if ka > kb {
+		return 1
+	}
+	return 0
+}
+
+func goCmpStack(a, b unsafe.Pointer) int32 {
+	if capturedStack == "" {
+		capturedStack = string(debug.Stack())
+	}
+	return goCmpNormal(a, b)
+}
+
+func goCmpGoexit(a, b unsafe.Pointer) int32 {
+	defer func() { innerDefers++ }()
+	runtime.Goexit()
+	return 0
+}
+
+func goNoExceptPanic() {
+	defer func() { innerDefers++ }()
+	panic("boom-linkname-noexcept")
+}
+
+func goBrokenFPPanic() {
+	panic("boom-linkname-broken-fp")
+}
+
+//go:noinline
+func testBsearch() (rec any) {
+	defer func() { rec = recover() }()
+	arr := [5]int32{10, 20, 30, 40, 50}
+	k := int32(30)
+	_ = muslBsearch(unsafe.Pointer(&k), unsafe.Pointer(&arr[0]), 5, 4, goCmpPanic)
+	return nil
+}
+
+//go:noinline
+func testExportedCB() (rec any) {
+	defer func() { rec = recover() }()
+	callExportedGoCB()
+	return nil
+}
+
+//go:noinline
+func testNoExcept() (rec any) {
+	defer func() { rec = recover() }()
+	_ = callNoExcept(42, goNoExceptPanic)
+	return nil
+}
+
+//go:noinline
+func testStackInside() string {
+	capturedStack = ""
+	arr := [5]int32{10, 20, 30, 40, 50}
+	k := int32(30)
+	_ = muslBsearch(unsafe.Pointer(&k), unsafe.Pointer(&arr[0]), 5, 4, goCmpStack)
+	return capturedStack
+}
+
+func testGoexit() bool {
+	done := make(chan bool, 1)
+	outer := false
+	go func() {
+		defer func() {
+			outer = true
+			done <- true
+		}()
+		arr := [5]int32{10, 20, 30, 40, 50}
+		k := int32(30)
+		_ = muslBsearch(unsafe.Pointer(&k), unsafe.Pointer(&arr[0]), 5, 4, goCmpGoexit)
+		done <- false
+	}()
+	return <-done && outer
+}
+
+//go:noinline
+func testBrokenFPUncaught() {
+	callBrokenFP(goBrokenFPPanic)
+}
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "uncaught_broken_fp" {
+		testBrokenFPUncaught()
+		return
+	}
+	if cFenceEnabled == 0 {
+		panic("expected __llgo2_c_fence_enabled == 1 when linking no-FDE/noexcept libs")
+	}
+	innerDefers = 0
+	if r := testBsearch(); r != "boom-linkname-musl" || innerDefers != 1 {
+		panic(fmt.Sprintf("bsearch mismatch: r=%v inner=%d", r, innerDefers))
+	}
+	innerDefers = 0
+	if r := testExportedCB(); r != "boom-linkname-export-cb" || innerDefers != 1 {
+		panic(fmt.Sprintf("exportedCB mismatch: r=%v inner=%d", r, innerDefers))
+	}
+	innerDefers = 0
+	if r := testNoExcept(); r != "boom-linkname-noexcept" || innerDefers != 1 {
+		panic(fmt.Sprintf("noexcept mismatch: r=%v inner=%d", r, innerDefers))
+	}
+	innerDefers = 0
+	if !testGoexit() || innerDefers != 1 {
+		panic(fmt.Sprintf("goexit mismatch: inner=%d", innerDefers))
+	}
+	stk := testStackInside()
+	for _, want := range []string{"main.goCmpStack", "main.testStackInside", "main.main"} {
+		if !strings.Contains(stk, want) {
+			panic(fmt.Sprintf("linkname stack missing %q:\n%s", want, stk))
+		}
+	}
+	for _, bad := range []string{"$cfence", "$ccb", "__llgo2_c_fence_call"} {
+		if strings.Contains(stk, bad) {
+			panic(fmt.Sprintf("linkname stack leaked wrapper %q:\n%s", bad, stk))
+		}
+	}
+	fmt.Println("M50_LINKNAME_FENCE_OK")
+}
+`
+		if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		extraLibs := []string{"-L" + tmp, "-Wl,-rpath," + tmp, "-lnofde_ln", "-lnoexcept_ln"}
+		if runtime.GOOS == "darwin" {
+			extraLibs = append(extraLibs, "-Wl,-export_dynamic")
+		} else {
+			extraLibs = append(extraLibs, "-Wl,--export-dynamic")
+		}
+		buildAndRun(t, modDir, extraLibs, func(t *testing.T, name, bin string) {
+			out, err := exec.Command(bin).CombinedOutput()
+			if err != nil || !strings.Contains(string(out), "M50_LINKNAME_FENCE_OK") {
+				t.Fatalf("%s failed: err=%v\n%s", name, err, string(out))
+			}
+			if asmCode != "" {
+				uout, uerr := exec.Command(bin, "uncaught_broken_fp").CombinedOutput()
+				if uerr == nil {
+					t.Fatalf("%s uncaught_broken_fp unexpectedly succeeded:\n%s", name, string(uout))
+				}
+				ustr := string(uout)
+				for _, want := range []string{"panic: boom-linkname-broken-fp", "main.goBrokenFPPanic", "main.testBrokenFPUncaught", "main.main"} {
+					if !strings.Contains(ustr, want) {
+						t.Fatalf("%s uncaught_broken_fp missing %q:\n%s", name, want, ustr)
+					}
+				}
+				for _, bad := range []string{"$cfence", "$ccb", "__llgo2_c_fence_call"} {
+					if strings.Contains(ustr, bad) {
+						t.Fatalf("%s uncaught_broken_fp leaked %q:\n%s", name, bad, ustr)
+					}
+				}
+			}
+		})
+	})
+
+	// Subtest 2: Normal C dylib WITH unwind tables -> auto-probe keeps __llgo2_c_fence_enabled == 0
+	// (ZERO setjmp overhead!) while panic/recover still crosses C via zero-cost DWARF EH.
+	t.Run("normal_eh_frame_zero_overhead", func(t *testing.T) {
+		modDir := filepath.Join(tmp, "app_normal_eh")
+		if err := os.MkdirAll(modDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/m50normaleh\n\ngo 1.25\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		src := `package main
+
+import (
+	"fmt"
+	"unsafe"
+)
+
+//go:linkname cFenceEnabled C.__llgo2_c_fence_enabled
+var cFenceEnabled int32
+
+//go:linkname normalBsearch C.normal_bsearch
+func normalBsearch(key, base unsafe.Pointer, nel, width uintptr, cmp func(a, b unsafe.Pointer) int32) unsafe.Pointer
+
+func goCmpPanic(a, b unsafe.Pointer) int32 {
+	panic("boom-normal-eh-zero-setjmp")
+}
+
+//go:noinline
+func testNormalEH() (rec any) {
+	defer func() { rec = recover() }()
+	arr := [5]int32{10, 20, 30, 40, 50}
+	k := int32(30)
+	_ = normalBsearch(unsafe.Pointer(&k), unsafe.Pointer(&arr[0]), 5, 4, goCmpPanic)
+	return nil
+}
+
+func main() {
+	if cFenceEnabled != 0 {
+		panic(fmt.Sprintf("expected __llgo2_c_fence_enabled == 0 for normal .eh_frame dylib, got %d", cFenceEnabled))
+	}
+	if r := testNormalEH(); r != "boom-normal-eh-zero-setjmp" {
+		panic(fmt.Sprintf("normal EH panic mismatch: %v", r))
+	}
+	fmt.Println("M50_NORMAL_EH_ZERO_OVERHEAD_OK")
+}
+`
+		if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		extraLibs := []string{"-L" + tmp, "-Wl,-rpath," + tmp, "-lnormal_eh"}
+		buildAndRun(t, modDir, extraLibs, func(t *testing.T, name, bin string) {
+			out, err := exec.Command(bin).CombinedOutput()
+			if err != nil || !strings.Contains(string(out), "M50_NORMAL_EH_ZERO_OVERHEAD_OK") {
+				t.Fatalf("%s failed: err=%v\n%s", name, err, string(out))
+			}
+		})
+	})
+
+	// Subtest 3 (Darwin): Mixed dylib (normal .c + zero-.cfi .S) auto-arms fence via UNWIND_MODE_NONE check.
+	if libMixed != "" {
+		t.Run("mixed_no_cfi_asm_auto_detect", func(t *testing.T) {
+			modDir := filepath.Join(tmp, "app_mixed_eh")
+			if err := os.MkdirAll(modDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/m50mixed\n\ngo 1.25\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			src := `package main
+
+import "fmt"
+
+//go:linkname cFenceEnabled C.__llgo2_c_fence_enabled
+var cFenceEnabled int32
+
+//go:linkname callBrokenFP C.call_broken_fp
+func callBrokenFP(cb func())
+
+func goPanic() { panic("boom-mixed-no-cfi") }
+
+//go:noinline
+func testMixed() (rec any) {
+	defer func() { rec = recover() }()
+	callBrokenFP(goPanic)
+	return nil
+}
+
+func main() {
+	if cFenceEnabled == 0 {
+		panic("expected __llgo2_c_fence_enabled == 1 for mixed no-.cfi asm dylib")
+	}
+	if r := testMixed(); r != "boom-mixed-no-cfi" {
+		panic(fmt.Sprintf("mixed mismatch: %v", r))
+	}
+	fmt.Println("M50_MIXED_AUTO_DETECT_OK")
+}
+`
+			if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte(src), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			extraLibs := []string{"-L" + tmp, "-Wl,-rpath," + tmp, "-lmixed_eh"}
+			buildAndRun(t, modDir, extraLibs, func(t *testing.T, name, bin string) {
+				out, err := exec.Command(bin).CombinedOutput()
+				if err != nil || !strings.Contains(string(out), "M50_MIXED_AUTO_DETECT_OK") {
+					t.Fatalf("%s failed: err=%v\n%s", name, err, string(out))
+				}
+			})
+		})
+	}
 }

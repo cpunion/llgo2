@@ -80,6 +80,9 @@ extern int __ulock_wake(uint32_t operation, void* addr, uint64_t wake_value);
 #define LLGO2_ULF_NO_ERRNO        0x01000000u
 #elif defined(__linux__)
 #include <elf.h>
+#if defined(__GLIBC__)
+#include <link.h>
+#endif
 #include <linux/futex.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>

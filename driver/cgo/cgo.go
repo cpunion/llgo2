@@ -358,7 +358,7 @@ func Process(req Request) (*Result, error) {
 			return nil, err
 		}
 		h := sha256.New()
-		fmt.Fprintf(h, "cgo-v4\n%s\nmode=%d\ntarget=%s\ngoroot=%s\n%s\n", req.PkgPath, req.Mode, targetFP, req.GOROOT, strings.Join(cflags, " "))
+		fmt.Fprintf(h, "cgo-v6\n%s\nmode=%d\ntarget=%s\ngoroot=%s\n%s\n", req.PkgPath, req.Mode, targetFP, req.GOROOT, strings.Join(cflags, " "))
 		for _, sf := range req.Sources {
 			sh := sha256.Sum256([]byte(sf.Src))
 			fmt.Fprintf(h, "%s:%x\n", filepath.Base(sf.Name), sh[:8])
@@ -492,10 +492,12 @@ func Process(req Request) (*Result, error) {
 			}
 		} else if strings.HasSuffix(p, ".cgo1.go") {
 			// _cgo_export.c defines the exported C trampoline symbol; keep the
-			// Go implementation under its normal Go symbol so they do not collide.
-			src = strings.ReplaceAll(src, "\n//export ", "\n// cgo-exported ")
+			// Go implementation under its normal Go symbol so they do not collide,
+			// and prevent inlining into _cgoexp_* so stack traces preserve the
+			// exported Go function's exact symbol and file:line.
+			src = strings.ReplaceAll(src, "\n//export ", "\n//go:noinline\n// cgo-exported ")
 			if strings.HasPrefix(src, "//export ") {
-				src = "// cgo-exported " + strings.TrimPrefix(src, "//export ")
+				src = "//go:noinline\n// cgo-exported " + strings.TrimPrefix(src, "//export ")
 			}
 			src = RewriteCgo1Go(src)
 		}

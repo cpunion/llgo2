@@ -572,23 +572,32 @@ typedef struct llgo2_c_fence {
     llgo2_dstack_frame*   saved_dstack_top;
     llgo2_eh_catch_slot*  saved_eh_catch_top;
     llgo2_m_state*        saved_m_state;
+    uintptr_t             saved_fp;
+    uintptr_t             callback_fp;
     int32_t               saved_ns_depth;
     int32_t               saved_ns_expected;
     void*                 pending_ex;
 } llgo2_c_fence;
+LLGO2_RT_EXT llgo2_c_fence* llgo2_c_fence_head(void);
+LLGO2_RT_EXT void llgo2_c_fence_auto_probe(void);
 LLGO2_RT_EXT void llgo2_eh_throw_fault(void* vtable, void* data);
 LLGO2_RT_EXT void llgo2_eh_ensure_snap_trimmed(llgo2_eh_exception* ex);
 #endif
 extern volatile int32_t __llgo2_c_fence_enabled;
 LLGO2_RT_EXT void* __llgo2_cgo_cb_tramp_fv;
 LLGO2_RT_EXT void (*__llgo2_c_fence_longjmp_fn)(void* jb);
+LLGO2_RT_EXT void (*__llgo2_c_fence_call_fn)(void (*tramp)(void*), void* args);
 void __llgo2_c_fence_enable(void);
 void __llgo2_set_cgo_cb_tramp(void* fv);
 void __llgo2_call_cgo_exp(void* fn, void* a);
-void __llgo2_c_fence_push(void* raw_fence, void (*lj)(void*));
+void __llgo2_c_fence_push(void* raw_fence, void (*lj)(void*), void* caller_fp);
 void __llgo2_c_fence_pop(void* raw_fence);
 void __llgo2_c_fence_rethrow(void* raw_fence) __attribute__((noreturn));
 void __llgo2_c_fence_intercept_if_panicking(void);
+void __llgo2_c_fence_call(void (*tramp)(void*), void* args);
+void __llgo2_c_cb_enter(void* raw_state);
+void __llgo2_c_cb_exit(void* raw_state);
+void __llgo2_c_cb_unwind(void* raw_state);
 #if defined(_WIN32) && defined(__x86_64__)
 LLGO2_RT_EXT int64_t llgo2_win64_walk_frames(uintptr_t* pcs, uintptr_t* fps, int64_t cap);
 #if defined(__clang__)

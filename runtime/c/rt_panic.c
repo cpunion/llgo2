@@ -50,6 +50,7 @@ static void llgo2_clean_sym_copy(const char* src, char* dst, size_t cap) {
     size_t n = strlen(src);
     if (n > 8 && strcmp(src + n - 8, "$rescoro") == 0) n -= 8;
     else if (n > 6 && strcmp(src + n - 6, "$thunk") == 0) n -= 6;
+    else if (n > 6 && strcmp(src + n - 6, "$cbody") == 0) n -= 6;
     else if (n > 7 && strcmp(src + n - 7, "$resume") == 0) n -= 7;
     else if (n > 5 && strcmp(src + n - 5, "$coro") == 0) n -= 5;
     if (n >= cap) n = cap - 1;
@@ -198,6 +199,26 @@ LLGO2_RT_DEF LLGO2_COLD_SIZE void llgo2_panic_abort_ex(void* vtable, void* data,
         }
         break;
     }
+    // Filter out internal runtime/wrapper trampolines (e.g. rtCgoCallbackTramp,
+    // _cgoexp_*, crosscall2, $gentry) so uncaught panic traces match Go cleanly.
+    uintptr_t filtered_stack[256];
+    uintptr_t* filtered = filtered_stack;
+    if (n > 256) {
+        filtered = (uintptr_t*)malloc((size_t)n * sizeof(uintptr_t));
+        if (!filtered) filtered = filtered_stack;
+    }
+    int64_t fn = 0;
+    int64_t fcap = (filtered == filtered_stack) ? 256 : n;
+    for (int64_t i = 0; i < n && fn < fcap; i++) {
+        if (pcs[i] == 0) continue;
+        if (llgo2_pcln_classify_pc(pcs[i]) > 0) continue;
+        if (llgo2_is_transparent_wrapper_pc((void*)(pcs[i] - 1u))) continue;
+        filtered[fn++] = pcs[i];
+    }
+    if (fn > 0) {
+        pcs = filtered;
+        n = fn;
+    }
     if (n <= 100) {
         for (int64_t i = 0; i < n; i++) {
             llgo2_print_frame_stderr(pcs[i]);
@@ -210,6 +231,9 @@ LLGO2_RT_DEF LLGO2_COLD_SIZE void llgo2_panic_abort_ex(void* vtable, void* data,
         for (int64_t i = n - 50; i < n; i++) {
             llgo2_print_frame_stderr(pcs[i]);
         }
+    }
+    if (filtered != filtered_stack) {
+        free(filtered);
     }
     if (cgid != 0) {
         uintptr_t cpc = 0;
@@ -372,6 +396,13 @@ LLGO2_RT_DEF bool llgo2_is_transparent_wrapper_pc(void* pc) {
     }
     if (strstr(name, ".defer$") != NULL) return true;
     if (strcmp(name, "llgo2_call_fv0") == 0 || strcmp(name, "_llgo2_call_fv0") == 0 ||
+        strcmp(name, "crosscall2") == 0 || strcmp(name, "_crosscall2") == 0 ||
+        strcmp(name, "runtime.rtCgoCallbackTramp") == 0 ||
+        strcmp(name, "__llgo2_c_fence_call") == 0 || strcmp(name, "___llgo2_c_fence_call") == 0 ||
+        strcmp(name, "llgo2_c_fence_call_sjlj") == 0 || strcmp(name, "_llgo2_c_fence_call_sjlj") == 0 ||
+        strncmp(name, "_cgoexp_", 8) == 0 || strncmp(name, "__cgoexp_", 9) == 0 ||
+        strncmp(name, "_llgo2__cgo_", 12) == 0 || strncmp(name, "__llgo2__cgo_", 13) == 0 ||
+        strncmp(name, "_llgo2_fence_", 13) == 0 || strncmp(name, "__llgo2_fence_", 14) == 0 ||
         strcmp(name, "__llgo2_coro_call_resume") == 0 || strcmp(name, "___llgo2_coro_call_resume") == 0 ||
         strcmp(name, "__llgo2_coro_call_resume2") == 0 || strcmp(name, "___llgo2_coro_call_resume2") == 0 ||
         strcmp(name, "__llgo2_coro_resume_child") == 0 || strcmp(name, "___llgo2_coro_resume_child") == 0 ||
@@ -390,6 +421,9 @@ LLGO2_RT_DEF bool llgo2_is_transparent_wrapper_pc(void* pc) {
         strcmp(name, "__llgo2_reflectcall_arm64") == 0 || strcmp(name, "___llgo2_reflectcall_arm64") == 0 ||
         strcmp(name, "__llgo2_reflectcall_amd64") == 0 || strcmp(name, "___llgo2_reflectcall_amd64") == 0) return true;
     if (n >= 7 && strcmp(name + n - 7, "$gentry") == 0) return true;
+    if (n >= 7 && strcmp(name + n - 7, "$cfence") == 0) return true;
+    if (n >= 13 && strcmp(name + n - 13, "$cfence_tramp") == 0) return true;
+    if (n >= 4 && strcmp(name + n - 4, "$ccb") == 0) return true;
     if (n >= 6 && strcmp(name + n - 6, "$thunk") == 0) return true;
     if (n >= 6 && strcmp(name + n - 6, "$bound") == 0) return true;
     if (n >= 6 && strcmp(name + n - 6, "$iface") == 0) return true;
