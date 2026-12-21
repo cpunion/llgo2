@@ -1383,6 +1383,10 @@ func (rw *funcRewriter) setBranch(from mir.BlockID, cond mir.ValueID, thenBlk, e
 	rw.fn.SetBranch(from, cond, thenBlk, elseBlk)
 }
 
+func (rw *funcRewriter) setSwitch(from mir.BlockID, scrut mir.ValueID, defBlk mir.BlockID, keys []int64, targets []mir.BlockID) {
+	rw.fn.SetSwitch(from, scrut, defBlk, keys, targets)
+}
+
 func (rw *funcRewriter) setUnreachable(b mir.BlockID) {
 	rw.fn.Blocks[b].Term = mir.TermUnreachable
 	rw.fn.Blocks[b].Succs = nil
@@ -1546,6 +1550,19 @@ func (rw *funcRewriter) finalize() *mir.Func {
 			if len(ob.Succs) >= 2 {
 				xb.Cond = rw.dataArg(ob.Cond)
 				xb.Succs = []mir.BlockID{rw.blockEntry[ob.Succs[0]], rw.blockEntry[ob.Succs[1]]}
+			}
+		case mir.TermSwitch:
+			if len(ob.Succs) >= 1 {
+				xb.Cond = rw.dataArg(ob.Cond)
+				xb.SwitchKeys = append([]int64(nil), ob.SwitchKeys...)
+				xb.SwitchTargets = make([]mir.BlockID, len(ob.SwitchTargets))
+				for k, t := range ob.SwitchTargets {
+					xb.SwitchTargets[k] = rw.blockEntry[t]
+				}
+				xb.Succs = make([]mir.BlockID, len(ob.Succs))
+				for k, s := range ob.Succs {
+					xb.Succs[k] = rw.blockEntry[s]
+				}
 			}
 		case mir.TermReturn:
 			if ob.RetVal != mir.NoValue {

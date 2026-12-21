@@ -448,7 +448,7 @@ func (fe *funcEmitter) tryEmitRangeGuardedSwitch(bi int) bool {
 	for v := dLo; v <= dHi; v++ {
 		if c, ok := caseByVal[v]; ok {
 			swCases = append(swCases, bSwitchCase{
-				val:    int32(v - dLo),
+				val:    v - dLo,
 				target: getSwitchTarget(c.targetMIR, c.predMIR, false),
 			})
 			continue
@@ -469,7 +469,7 @@ func (fe *funcEmitter) tryEmitRangeGuardedSwitch(bi int) bool {
 		}
 		if hasRangeDef && holeTgt != defaultBB {
 			swCases = append(swCases, bSwitchCase{
-				val:    int32(v - dLo),
+				val:    v - dLo,
 				target: holeTgt,
 			})
 		}
@@ -956,7 +956,7 @@ func (fe *funcEmitter) tryHoistMultiPredDisjointSwitch(
 	for v := dLo; v <= dHi; v++ {
 		if inSubOuterGuard(v) {
 			swCases = append(swCases, bSwitchCase{
-				val:    int32(v - dLo),
+				val:    v - dLo,
 				target: outLandBB,
 			})
 			continue
@@ -967,7 +967,7 @@ func (fe *funcEmitter) tryHoistMultiPredDisjointSwitch(
 				tgt = getHoistTarget(c.targetMIR, c.predMIR)
 			}
 			swCases = append(swCases, bSwitchCase{
-				val:    int32(v - dLo),
+				val:    v - dLo,
 				target: tgt,
 			})
 			continue
@@ -980,7 +980,7 @@ func (fe *funcEmitter) tryHoistMultiPredDisjointSwitch(
 				}
 				if tgt != defaultBB {
 					swCases = append(swCases, bSwitchCase{
-						val:    int32(v - dLo),
+						val:    v - dLo,
 						target: tgt,
 					})
 				}

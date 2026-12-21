@@ -160,12 +160,12 @@ int llgo2_compile_unit(llgo2_session* sess,
     std::memset(out, 0, sizeof(*out));
 
     WireReader r{mir_buf, mir_len, 0, true};
-    if (mir_len < 12 || std::memcmp(mir_buf, "LL2MIR\x00\x0f", 8) != 0) {
+    if (mir_len < 12 || std::memcmp(mir_buf, "LL2MIR\x00\x10", 8) != 0) {
         llgo2::set_err(err_out, "llgo2_compile_unit: invalid Low-MIR wire magic");
         return -1;
     }
     r.pos = 8;
-    if (r.u32() != 15) {
+    if (r.u32() != 16) {
         llgo2::set_err(err_out, "llgo2_compile_unit: unsupported wire version");
         return -1;
     }
@@ -975,6 +975,15 @@ int llgo2_compile_unit(llgo2_session* sess,
             b.cond = r.u32();
             b.ret_val = r.u32();
             b.term_mem = r.u32();
+            if (b.term == TermSwitch) {
+                uint32_t nc = r.u32();
+                b.switch_keys.resize(nc);
+                b.switch_targets.resize(nc);
+                for (uint32_t j = 0; j < nc; j++) {
+                    b.switch_keys[j] = r.i64();
+                    b.switch_targets[j] = r.u32();
+                }
+            }
         }
         if (!r.ok) {
             llgo2::set_err(err_out, "llgo2_compile_unit: truncated Low-MIR stream");
@@ -2333,6 +2342,36 @@ int llgo2_compile_unit(llgo2_session* sess,
                         builder.CreateRet(llvm::Constant::getNullValue(llfn->getReturnType()));
                     }
                     break;
+                case TermSwitch: {
+                    llvm::Value* sv = (wb.cond != kNoValue) ? llvals[wb.cond] : nullptr;
+                    auto* wordTy = ul.wordIntTy();
+                    if (!sv) {
+                        sv = llvm::ConstantInt::get(wordTy, 0);
+                    } else if (!sv->getType()->isIntegerTy()) {
+                        sv = ul.coerceValue(builder, sv, wordTy, ul.isUnsignedType(wf.values[wb.cond].type));
+                    }
+                    auto* scrutIntTy = llvm::cast<llvm::IntegerType>(sv->getType());
+                    auto* defBB = !wb.succs.empty() ? entryBBs[wb.succs[0]] : nullptr;
+                    if (!defBB) {
+                        builder.CreateUnreachable();
+                        break;
+                    }
+                    auto* sw = builder.CreateSwitch(sv, defBB, static_cast<unsigned>(wb.switch_keys.size()));
+                    std::unordered_set<uint64_t> seenKeys;
+                    seenKeys.reserve(wb.switch_keys.size());
+                    for (size_t k = 0; k < wb.switch_keys.size() && k < wb.switch_targets.size(); k++) {
+                        auto* ci = llvm::ConstantInt::get(scrutIntTy, static_cast<uint64_t>(wb.switch_keys[k]), false);
+                        uint64_t norm = ci->getZExtValue();
+                        if (!seenKeys.insert(norm).second) {
+                            continue;
+                        }
+                        uint32_t tgtIdx = wb.switch_targets[k];
+                        if (tgtIdx < n_blks) {
+                            sw->addCase(ci, entryBBs[tgtIdx]);
+                        }
+                    }
+                    break;
+                }
                 case TermUnreachable:
                     builder.CreateUnreachable();
                     break;
@@ -2355,7 +2394,19 @@ int llgo2_compile_unit(llgo2_session* sess,
                         inc = llvm::Constant::getNullValue(phi->getType());
                     }
                 }
-                phi->addIncoming(inc, predBB);
+                unsigned edgeCount = 1;
+                if (auto* swPred = llvm::dyn_cast_or_null<llvm::SwitchInst>(predBB->getTerminator())) {
+                    unsigned cnt = 0;
+                    llvm::BasicBlock* curEntry = entryBBs[wv.block];
+                    if (swPred->getDefaultDest() == curEntry) cnt++;
+                    for (auto& c : swPred->cases()) {
+                        if (c.getCaseSuccessor() == curEntry) cnt++;
+                    }
+                    if (cnt > 0) edgeCount = cnt;
+                }
+                for (unsigned ec = 0; ec < edgeCount; ec++) {
+                    phi->addIncoming(inc, predBB);
+                }
             }
         }
 

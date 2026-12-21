@@ -69,8 +69,9 @@ const (
 
 // Instruction flags stored in upper 16 bits of InstData.OpFlags.
 const (
-	FlagNone      uint16 = 0
-	FlagWrap      uint16 = 1
+	FlagNone          uint16 = 0
+	FlagWrap          uint16 = 1
+	FlagSwConstKeys   uint16 = 1 // on OpSwitch: arg_pool case keys are const-pool indices into KirFunc.Consts (kova/ir/switch.taut)
 	FlagNSW       uint16 = 2
 	FlagNUW       uint16 = 4
 	FlagOvf       uint16 = 8

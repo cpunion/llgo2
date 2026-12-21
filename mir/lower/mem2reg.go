@@ -765,14 +765,16 @@ func promoteFuncAllocasToSSA(l *opsLowerer, orig *mir.Func, decl *backend.FuncDe
 	for bi := 0; bi < nBlks; bi++ {
 		ob := &orig.Blocks[bi]
 		nf.Blocks[bi] = mir.Block{
-			ID:      ob.ID,
-			Label:   ob.Label,
-			Preds:   append([]mir.BlockID(nil), ob.Preds...),
-			Succs:   append([]mir.BlockID(nil), ob.Succs...),
-			Term:    ob.Term,
-			Cond:    mir.NoValue,
-			RetVal:  mir.NoValue,
-			TermMem: mir.NoValue,
+			ID:            ob.ID,
+			Label:         ob.Label,
+			Preds:         append([]mir.BlockID(nil), ob.Preds...),
+			Succs:         append([]mir.BlockID(nil), ob.Succs...),
+			Term:          ob.Term,
+			Cond:          mir.NoValue,
+			RetVal:        mir.NoValue,
+			TermMem:       mir.NoValue,
+			SwitchKeys:    append([]int64(nil), ob.SwitchKeys...),
+			SwitchTargets: append([]mir.BlockID(nil), ob.SwitchTargets...),
 		}
 	}
 
@@ -1088,6 +1090,8 @@ func promoteFuncAllocasToSSA(l *opsLowerer, orig *mir.Func, decl *backend.FuncDe
 		if ob.Cond != mir.NoValue {
 			if int(ob.Cond) < nVals && valMap[ob.Cond] != mir.NoValue {
 				nb.Cond = valMap[ob.Cond]
+			} else if ob.Term == mir.TermSwitch && int(ob.Cond) < nVals {
+				nb.Cond = emitTypedZeroInB0(nf, l, orig.Values[ob.Cond].Type)
 			} else {
 				nb.Cond = emitTypedZeroInB0(nf, l, l.tidBool)
 			}

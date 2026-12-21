@@ -155,6 +155,8 @@ func cloneAsCoroBridge(
 			bf.SetJump(blk, ob.Succs[0])
 		case mir.TermBranch:
 			bf.SetBranch(blk, vMap[ob.Cond], ob.Succs[0], ob.Succs[1])
+		case mir.TermSwitch:
+			bf.SetSwitch(blk, vMap[ob.Cond], ob.Succs[0], ob.SwitchKeys, ob.SwitchTargets)
 		case mir.TermReturn:
 			rv := mir.NoValue
 			if ob.RetVal != mir.NoValue {

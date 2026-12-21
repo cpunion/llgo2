@@ -18,7 +18,7 @@ import (
 // FormatMagic and FormatVersion identify the .llgounified binary container.
 const (
 	FormatMagic   = "LL2HIR\x00\x05"
-	FormatVersion = uint32(8)
+	FormatVersion = uint32(9)
 )
 
 // StrID indexes into Package.Strings (deduplicated UTF-8 table).
@@ -180,6 +180,7 @@ const (
 	StmtLabel        // Labeled statement target (Label + Body)
 	StmtGoto         // Unconditional jump to Label
 	StmtReallocLocal // Re-allocate fresh heap cell for escaping loop local (optional Expr copies value)
+	StmtSwitch       // Pure constant-integer multi-way dispatch (Expr = scrutinee, Label = default, SwitchCases)
 )
 
 // ExprKind classifies typed HIR expressions.
@@ -293,18 +294,25 @@ type Expr struct {
 	Line       uint32
 }
 
+// SwitchCase maps a constant integer key to a target label in StmtSwitch.
+type SwitchCase struct {
+	Val   int64
+	Label StrID
+}
+
 // Stmt is a compact, typed HIR statement node.
 type Stmt struct {
-	Kind     StmtKind
-	LocalIdx int32
-	Label    StrID // Optional label for StmtLabel / StmtGoto / StmtBreak / StmtContinue / StmtFor
-	Target   Expr  // For StmtAssignAddr (e.g. *p = v, s.F = v, global = v)
-	Expr     Expr
-	Cond     Expr
-	Body     []Stmt
-	ElseBody []Stmt
-	Post     []Stmt
-	Line     uint32
+	Kind        StmtKind
+	LocalIdx    int32
+	Label       StrID // Optional label for StmtLabel / StmtGoto / StmtBreak / StmtContinue / StmtFor / StmtSwitch default
+	Target      Expr  // For StmtAssignAddr (e.g. *p = v, s.F = v, global = v)
+	Expr        Expr
+	Cond        Expr
+	Body        []Stmt
+	ElseBody    []Stmt
+	Post        []Stmt
+	SwitchCases []SwitchCase // Only for StmtSwitch
+	Line        uint32
 }
 
 // ExprHasCallOrBlock reports whether e contains any function/interface/closure
@@ -401,7 +409,7 @@ func loopBodyHasEscape(stmts []Stmt, outerLabel StrID, innerLoopDepth int) bool 
 	for i := range stmts {
 		s := &stmts[i]
 		switch s.Kind {
-		case StmtReturn, StmtGoto:
+		case StmtReturn, StmtGoto, StmtSwitch:
 			return true
 		case StmtBreak:
 			if innerLoopDepth == 0 || (s.Label != 0 && s.Label == outerLabel) {

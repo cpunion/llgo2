@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo2/backend"
+	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/mir"
 )
 
@@ -18,11 +19,11 @@ func Eval(unit *backend.Unit, fnSym string, args ...int64) (int64, string, error
 		byName[fn.Name] = fn
 	}
 	var out strings.Builder
-	res, err := evalFunc(byName, fnSym, args, &out, 0)
+	res, err := evalFunc(byName, unit.Types, fnSym, args, &out, 0)
 	return res, out.String(), err
 }
 
-func evalFunc(funcs map[string]*mir.Func, sym string, args []int64, out *strings.Builder, depth int) (int64, error) {
+func evalFunc(funcs map[string]*mir.Func, types []hir.TypeDesc, sym string, args []int64, out *strings.Builder, depth int) (int64, error) {
 	if depth > 256 {
 		return 0, fmt.Errorf("tier0/eval: recursion depth exceeded in %s", sym)
 	}
@@ -146,7 +147,7 @@ func evalFunc(funcs map[string]*mir.Func, sym string, args []int64, out *strings
 					for k := 0; k < nArgs; k++ {
 						cargs[k] = vals[vargs[k]]
 					}
-					rv, err := evalFunc(funcs, v.AuxSym, cargs, out, depth+1)
+					rv, err := evalFunc(funcs, types, v.AuxSym, cargs, out, depth+1)
 					if err != nil {
 						return 0, err
 					}
@@ -166,6 +167,17 @@ func evalFunc(funcs map[string]*mir.Func, sym string, args []int64, out *strings
 			} else {
 				curBlk = b.Succs[1]
 			}
+		case mir.TermSwitch:
+			prevBlk = curBlk
+			sv := maskEvalSwitchKey(vals[b.Cond], fn.Values[b.Cond].Type, types)
+			nextBlk := b.Succs[0]
+			for k := 0; k < len(b.SwitchKeys) && k < len(b.SwitchTargets); k++ {
+				if sv == maskEvalSwitchKey(b.SwitchKeys[k], fn.Values[b.Cond].Type, types) {
+					nextBlk = b.SwitchTargets[k]
+					break
+				}
+			}
+			curBlk = nextBlk
 		case mir.TermReturn:
 			if b.RetVal != mir.NoValue {
 				return vals[b.RetVal], nil
@@ -175,6 +187,26 @@ func evalFunc(funcs map[string]*mir.Func, sym string, args []int64, out *strings
 			return 0, fmt.Errorf("tier0/eval: unreachable terminator in %s b%d", sym, curBlk)
 		}
 	}
+}
+
+func maskEvalSwitchKey(k int64, tid hir.TypeID, types []hir.TypeDesc) uint64 {
+	if tid != 0 && int(tid) < len(types) {
+		switch types[tid].Kind {
+		case hir.TypeBool:
+			return uint64(k) & 1
+		case hir.TypeInt8, hir.TypeUint8:
+			return uint64(k) & 0xff
+		case hir.TypeInt16, hir.TypeUint16:
+			return uint64(k) & 0xffff
+		case hir.TypeInt32, hir.TypeUint32:
+			return uint64(k) & 0xffffffff
+		case hir.TypeInt, hir.TypeUint, hir.TypeUintptr:
+			if types[tid].Size == 4 {
+				return uint64(k) & 0xffffffff
+			}
+		}
+	}
+	return uint64(k)
 }
 
 func boolToI64(b bool) int64 {

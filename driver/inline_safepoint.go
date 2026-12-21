@@ -264,6 +264,21 @@ func solveWholeProgramNoNormalSafepoint(cands []escCandidate, out map[string]boo
 						nd.maySP = true
 						return
 					}
+				case hir.StmtSwitch:
+					checkExpr(&st.Expr)
+					if nd.maySP {
+						return
+					}
+					if seenLabels[st.Label] {
+						nd.maySP = true
+						return
+					}
+					for _, sc := range st.SwitchCases {
+						if seenLabels[sc.Label] {
+							nd.maySP = true
+							return
+						}
+					}
 				default:
 					// StmtFor, StmtDefer, StmtGo, StmtChanSend, StmtYield, StmtReallocLocal
 					nd.maySP = true

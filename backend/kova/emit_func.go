@@ -1439,12 +1439,29 @@ func (fe *funcEmitter) finalize() {
 			)
 			kf.Insts = append(kf.Insts, makeInst(OpInvokeIndirect, t.callFlags, t.retTy, uint16(len(t.callArgs)), remap(t.fnPtr), callSt))
 		case btSwitch:
+			needConst := false
+			for _, sc := range t.switchCases {
+				if sc.val < -2147483648 || sc.val > 2147483647 {
+					needConst = true
+					break
+				}
+			}
 			poolStart := int32(len(kf.ArgPool))
 			kf.ArgPool = append(kf.ArgPool, int32(bmap[t.target0]))
-			for _, sc := range t.switchCases {
-				kf.ArgPool = append(kf.ArgPool, sc.val, int32(bmap[sc.target]))
+			swFlags := FlagNone
+			if needConst {
+				swFlags = FlagSwConstKeys
 			}
-			kf.Insts = append(kf.Insts, makeInst(OpSwitch, FlagNone, TyVoid, uint16(len(t.switchCases)), remap(t.switchVal), poolStart))
+			for _, sc := range t.switchCases {
+				var keySlot int32
+				if needConst {
+					keySlot = fe.addConst(uint64(sc.val))
+				} else {
+					keySlot = int32(sc.val)
+				}
+				kf.ArgPool = append(kf.ArgPool, keySlot, int32(bmap[sc.target]))
+			}
+			kf.Insts = append(kf.Insts, makeInst(OpSwitch, swFlags, TyVoid, uint16(len(t.switchCases)), remap(t.switchVal), poolStart))
 		case btRet:
 			st := pushPool(t.args0)
 			kf.Insts = append(kf.Insts, makeInst(OpRet, FlagNone, TyVoid, 0, st, int32(len(t.args0))))
@@ -1457,6 +1474,7 @@ func (fe *funcEmitter) finalize() {
 			ParamCount: uint32(len(blk.params)),
 		})
 	}
+	kf.Consts = fe.consts
 	if fe.e.fnDebug != nil {
 		var declPos uint32
 		if fe.fn != nil && fe.fn.Line != 0 {

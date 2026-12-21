@@ -198,7 +198,7 @@ func computeReachCacheKey(targetFP string, optLevel uint8, sharedStd bool, pkgs 
 		for i := range stmts {
 			s := &stmts[i]
 			switch s.Kind {
-			case hir.StmtGo, hir.StmtChanSend, hir.StmtYield, hir.StmtFor, hir.StmtDefer, hir.StmtReallocLocal:
+			case hir.StmtGo, hir.StmtChanSend, hir.StmtYield, hir.StmtFor, hir.StmtDefer, hir.StmtReallocLocal, hir.StmtSwitch:
 				writeU32(uint32(s.Kind))
 			}
 			hashExpr(&s.Target)

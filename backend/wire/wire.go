@@ -16,8 +16,8 @@ import (
 
 // Magic and Version identify the Low-MIR wire format consumed by cshim_emit.cpp.
 const (
-	Magic   = "LL2MIR\x00\x0f"
-	Version = uint32(15)
+	Magic   = "LL2MIR\x00\x10"
+	Version = uint32(16)
 )
 
 // Target capability bits precomputed once in Go from target.Spec and consumed
@@ -502,6 +502,17 @@ func encodeFunc(w *bytes.Buffer, fn *mir.Func, funcFlags uint32) {
 		writeU32(w, uint32(b.Cond))
 		writeU32(w, uint32(b.RetVal))
 		writeU32(w, uint32(b.TermMem))
+		if b.Term == mir.TermSwitch {
+			nc := len(b.SwitchKeys)
+			if len(b.SwitchTargets) < nc {
+				nc = len(b.SwitchTargets)
+			}
+			writeU32(w, uint32(nc))
+			for k := 0; k < nc; k++ {
+				writeI64(w, b.SwitchKeys[k])
+				writeU32(w, uint32(b.SwitchTargets[k]))
+			}
+		}
 	}
 }
 

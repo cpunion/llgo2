@@ -519,6 +519,8 @@ func (fe *funcEmitter) emitMIRBlockTerm(bi int, entryParams []int32) {
 			args0:   a0,
 			args1:   a1,
 		}
+	case mir.TermSwitch:
+		fe.emitMIRSwitchTerm(bi)
 	case mir.TermReturn:
 		if fe.fp.GoSRet {
 			sretPtr := entryParams[0]
@@ -544,6 +546,119 @@ func (fe *funcEmitter) emitMIRBlockTerm(bi int, entryParams []int32) {
 		}
 	default:
 		fe.blocks[fe.curBB].term = bTerm{kind: btUnreachable}
+	}
+}
+
+func (fe *funcEmitter) emitMIRSwitchTerm(bi int) {
+	b := &fe.fn.Blocks[bi]
+	if len(b.Succs) < 1 {
+		fe.blocks[fe.curBB].term = bTerm{kind: btUnreachable}
+		return
+	}
+	sTid := fe.fn.Values[b.Cond].Type
+	sFi := fe.e.flatOf(sTid)
+	sTy := TyI64
+	if !sFi.IsAgg && len(sFi.Leaves) == 1 && isIntTy(sFi.Leaves[0].Ty) {
+		sTy = sFi.Leaves[0].Ty
+	}
+	scrut := fe.evalScalar(b.Cond, sTy, fe.isUnsigned(sTid))
+
+	// Normalize keys into Kova's canonical signless domain (kova/ir/switch.taut)
+	// and deduplicate modulo scrutinee bit width.
+	normKey := func(k int64) (val int64, uniq uint64) {
+		switch sTy {
+		case TyI1:
+			u := uint64(k) & 1
+			return int64(u), u
+		case TyI8:
+			u := uint64(uint8(k))
+			return int64(u), u
+		case TyI16:
+			u := uint64(uint16(k))
+			return int64(u), u
+		case TyI32:
+			u := uint64(uint32(k))
+			return int64(int32(u)), u
+		default:
+			return k, uint64(k)
+		}
+	}
+
+	type rawArm struct {
+		val       int64
+		targetMIR int
+	}
+	nc := len(b.SwitchKeys)
+	if len(b.SwitchTargets) < nc {
+		nc = len(b.SwitchTargets)
+	}
+	arms := make([]rawArm, 0, nc)
+	seenKeys := make(map[uint64]bool, nc)
+	armCount := make(map[int]int, len(b.Succs))
+	defMIR := int(b.Succs[0])
+	armCount[defMIR]++
+	for k := 0; k < nc; k++ {
+		kv, uq := normKey(b.SwitchKeys[k])
+		if seenKeys[uq] {
+			continue
+		}
+		seenKeys[uq] = true
+		tgt := int(b.SwitchTargets[k])
+		arms = append(arms, rawArm{val: kv, targetMIR: tgt})
+		armCount[tgt]++
+	}
+
+	// Kova OP_SWITCH targets must have 0 block params and must not be join blocks
+	// where Kova mem2reg could later insert block params.
+	trampCache := make(map[int]int, len(b.Succs))
+	getTarget := func(targetMIR int) int {
+		if kb, ok := trampCache[targetMIR]; ok {
+			return kb
+		}
+		if targetMIR < 0 || targetMIR >= len(fe.mirEntryBB) {
+			tb := fe.newBlock()
+			fe.blocks[tb].term = bTerm{kind: btUnreachable}
+			trampCache[targetMIR] = tb
+			return tb
+		}
+		hasPhis := len(fe.phisByMIR[targetMIR]) > 0
+		if !hasPhis && len(fe.fn.Blocks[targetMIR].Preds) == 1 && !fe.skippedSwitchBlks[targetMIR] && armCount[targetMIR] == 1 {
+			trampCache[targetMIR] = fe.mirEntryBB[targetMIR]
+			return fe.mirEntryBB[targetMIR]
+		}
+		tb := fe.newBlock()
+		savedBB := fe.curBB
+		fe.curBB = tb
+		eArgs := fe.resolvePhiEdgeArgs(bi, targetMIR)
+		fe.blocks[tb].term = bTerm{kind: btJmp, target0: fe.mirEntryBB[targetMIR], args0: eArgs}
+		fe.curBB = savedBB
+		trampCache[targetMIR] = tb
+		return tb
+	}
+
+	if len(arms) == 0 {
+		eArgs := fe.resolvePhiEdgeArgs(bi, defMIR)
+		fe.blocks[fe.curBB].term = bTerm{
+			kind:    btJmp,
+			target0: fe.mirEntryBB[defMIR],
+			args0:   eArgs,
+		}
+		return
+	}
+
+	defBB := getTarget(defMIR)
+	swCases := make([]bSwitchCase, len(arms))
+	for i, a := range arms {
+		swCases[i] = bSwitchCase{
+			val:    a.val,
+			target: getTarget(a.targetMIR),
+		}
+	}
+	fe.blocks[fe.curBB].term = bTerm{
+		kind:        btSwitch,
+		switchVal:   scrut,
+		target0:     defBB,
+		switchCases: swCases,
 	}
 }
 

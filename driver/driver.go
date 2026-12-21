@@ -776,12 +776,13 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		(!isFreestandingTarget || isWasiSharedOK) && !useLTO && !req.Opts.DebugInfo && req.Opts.Sanitizer == "" && !req.Opts.DisableLineTables && !req.Opts.ForceLineTables &&
 		req.Target != nil && (req.Target.GOOS == "darwin" || req.Target.GOOS == "linux" || req.Target.GOOS == "windows" || isWasiSharedOK)
 
+	var asmRefs map[string][]string
 	if (wantOptReach || needFieldTrack) && len(pkgs) > 0 {
 		knownPkgs := make(map[string]bool, len(pkgs))
 		for _, pf := range pkgs {
 			knownPkgs[pf.ImportPath] = true
 		}
-		asmRefs := make(map[string][]string)
+		asmRefs = make(map[string][]string)
 		for _, pf := range pkgs {
 			// reflect's Plan 9 .s files (makeFuncStub/methodValueCall) are skipped
 			// by plan9asm_bridge.go and replaced by rt_reflectcall.c; excluding
@@ -1208,7 +1209,21 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	}
 	if !isFreestandingTarget && len(missPaths) > 0 && maySuspendIdx == nil {
 		ensureAllHIR()
-		maySuspendIdx = coro.BuildMaySuspendIndex(hirReaders, reachRep, compilerBinarySalt(), coroDebugWriter("LLGO2_DEBUG_MAYSUSPEND"))
+		msReach := reachRep
+		if msReach == nil && cachedPlan != nil {
+			var reachOpts reach.Options
+			if sharedStd {
+				keepStd := make(map[string]bool, len(pkgs))
+				for _, pf := range pkgs {
+					if pf.IsStd && req.ExtraPkgs[pf.ImportPath] == nil && pf.ImportPath != "runtime" && !strings.HasPrefix(pf.ImportPath, "internal/runtime/") {
+						keepStd[pf.ImportPath] = true
+					}
+				}
+				reachOpts.KeepAllSafeStd = keepStd
+			}
+			msReach = reach.AnalyzeWithOptions(entryPath, hirReaders, asmRefs, reachOpts)
+		}
+		maySuspendIdx = coro.BuildMaySuspendIndex(hirReaders, msReach, compilerBinarySalt(), coroDebugWriter("LLGO2_DEBUG_MAYSUSPEND"))
 	}
 
 	// Release Phase-1 ASTs / types2.Info for all packages that do not need Plan 9

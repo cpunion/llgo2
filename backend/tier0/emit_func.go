@@ -263,7 +263,25 @@ func (e *llEmitter) emitFunction(out *strings.Builder, fn *mir.Func, decl *backe
 					if aval == "" || aty != pr.lty {
 						aval = llvmZeroLit(pr.lty)
 					}
-					pairs = append(pairs, fmt.Sprintf("[ %s, %%%s ]", aval, predLbl))
+					edgeCount := 1
+					if int(pred) < len(fn.Blocks) && fn.Blocks[pred].Term == mir.TermSwitch {
+						pb := &fn.Blocks[pred]
+						cnt := 0
+						if len(pb.Succs) > 0 && int(pb.Succs[0]) == bi {
+							cnt++
+						}
+						for _, st := range pb.SwitchTargets {
+							if int(st) == bi {
+								cnt++
+							}
+						}
+						if cnt > 0 {
+							edgeCount = cnt
+						}
+					}
+					for ec := 0; ec < edgeCount; ec++ {
+						pairs = append(pairs, fmt.Sprintf("[ %s, %%%s ]", aval, predLbl))
+					}
 				}
 			}
 			if len(pairs) > 0 {
@@ -733,6 +751,28 @@ func (fe *funcEmitter) emitBlock(bi int) {
 		} else {
 			fmt.Fprintf(&buf, "  ret %s %s\n", fe.fp.retTy, llvmZeroLit(fe.fp.retTy))
 		}
+	case mir.TermSwitch:
+		sref := "0"
+		sty := fe.e.tp.wordTy
+		if b.Cond != mir.NoValue && int(b.Cond) < len(fe.valRef) {
+			sref = fe.valRef[b.Cond]
+			if isLLVMIntTy(fe.valTy[b.Cond]) {
+				sty = fe.valTy[b.Cond]
+			} else {
+				sref = fe.coerce(sref, fe.valTy[b.Cond], sty, fe.isUnsigned(fe.fn.Values[b.Cond].Type), false)
+			}
+		}
+		fmt.Fprintf(&buf, "  switch %s %s, label %%b%d [\n", sty, sref, b.Succs[0])
+		seen := make(map[int64]bool, len(b.SwitchKeys))
+		for k := 0; k < len(b.SwitchKeys) && k < len(b.SwitchTargets); k++ {
+			kv := maskSwitchKeyToLLVMTy(b.SwitchKeys[k], sty)
+			if seen[kv] {
+				continue
+			}
+			seen[kv] = true
+			fmt.Fprintf(&buf, "    %s %d, label %%b%d\n", sty, kv, b.SwitchTargets[k])
+		}
+		buf.WriteString("  ]\n")
 	case mir.TermUnreachable:
 		buf.WriteString("  unreachable\n")
 	}
@@ -762,6 +802,21 @@ func (fe *funcEmitter) isLocalAddr(vid mir.ValueID) bool {
 		break
 	}
 	return false
+}
+
+func maskSwitchKeyToLLVMTy(k int64, sty string) int64 {
+	switch sty {
+	case "i1":
+		return k & 1
+	case "i8":
+		return int64(int8(k))
+	case "i16":
+		return int64(int16(k))
+	case "i32":
+		return int64(int32(k))
+	default:
+		return k
+	}
 }
 
 func (fe *funcEmitter) coerceCond(vid mir.ValueID) string {

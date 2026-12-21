@@ -38,7 +38,7 @@ func effectiveCrossPkgInlineCost(fs *hir.FuncSummary, body *hir.FuncBody) uint16
 		n := 0
 		for i := range stmts {
 			st := &stmts[i]
-			n += 1 + countExpr(&st.Target) + countExpr(&st.Expr) + countExpr(&st.Cond)
+			n += 1 + len(st.SwitchCases) + countExpr(&st.Target) + countExpr(&st.Expr) + countExpr(&st.Cond)
 			n += countStmts(st.Body) + countStmts(st.ElseBody) + countStmts(st.Post)
 		}
 		return n

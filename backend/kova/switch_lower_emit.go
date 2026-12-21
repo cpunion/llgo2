@@ -262,7 +262,7 @@ func (fe *funcEmitter) emitDenseOpSwitch(scrut64 int32, cl switchCluster, defBB 
 	swCases := make([]bSwitchCase, len(cl.cases))
 	for i, c := range cl.cases {
 		swCases[i] = bSwitchCase{
-			val:    int32(c.val - base),
+			val:    c.val - base,
 			target: getTarget(c.targetMIR, c.predMIR),
 		}
 	}

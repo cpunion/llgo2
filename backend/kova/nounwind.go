@@ -184,7 +184,7 @@ func (e *moduleEmitter) isFuncLocallyNoUnwind(fn *mir.Func, reach []int, noUnwin
 	for _, bi := range reach {
 		b := &fn.Blocks[bi]
 		switch b.Term {
-		case mir.TermJump, mir.TermBranch, mir.TermReturn:
+		case mir.TermJump, mir.TermBranch, mir.TermReturn, mir.TermSwitch:
 		default:
 			return false
 		}

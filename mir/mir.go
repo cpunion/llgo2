@@ -332,6 +332,7 @@ const (
 	TermBranch               // Conditional branch on Cond: true -> Succs[0], false -> Succs[1]
 	TermReturn               // Return RetVal (or NoValue) with final Mem token
 	TermUnreachable          // Unreachable / panic exit
+	TermSwitch               // Pure constant-integer multi-way switch on Cond (default = Succs[0], SwitchKeys/SwitchTargets)
 )
 
 // Value is a compact flat-arena SSA node.
@@ -350,15 +351,17 @@ type Value struct {
 
 // Block is a flat-arena basic block.
 type Block struct {
-	ID      BlockID
-	Label   string
-	Preds   []BlockID
-	Succs   []BlockID
-	Values  []ValueID
-	Term    TermKind
-	Cond    ValueID // For TermBranch
-	RetVal  ValueID // For TermReturn (NoValue if void)
-	TermMem ValueID // Memory token exiting the block (for TermReturn)
+	ID            BlockID
+	Label         string
+	Preds         []BlockID
+	Succs         []BlockID
+	Values        []ValueID
+	Term          TermKind
+	Cond          ValueID   // For TermBranch and TermSwitch (scrutinee)
+	RetVal        ValueID   // For TermReturn (NoValue if void)
+	TermMem       ValueID   // Memory token exiting the block (for TermReturn)
+	SwitchKeys    []int64   // Constant integer keys for TermSwitch (parallel 1:1 with SwitchTargets)
+	SwitchTargets []BlockID // Target blocks for TermSwitch (Succs[0] is default; Succs holds deduplicated targets)
 }
 
 // Func is the flat-arena Go-MIR container for one compiled function.
@@ -454,6 +457,31 @@ func (f *Func) SetBranch(b BlockID, cond ValueID, thenBlk, elseBlk BlockID) {
 	f.Blocks[elseBlk].Preds = append(f.Blocks[elseBlk].Preds, b)
 }
 
+// SetSwitch terminates block b with a multi-way constant-integer switch on scrut.
+// Succs[0] is defBlk followed by deduplicated unique case targets so Preds and OpPhi
+// edges remain 1:1 without duplicate predecessor entries.
+func (f *Func) SetSwitch(b BlockID, scrut ValueID, defBlk BlockID, keys []int64, targets []BlockID) {
+	blk := &f.Blocks[b]
+	blk.Term = TermSwitch
+	blk.Cond = scrut
+	blk.SwitchKeys = append([]int64(nil), keys...)
+	blk.SwitchTargets = append([]BlockID(nil), targets...)
+	succs := make([]BlockID, 0, 1+len(targets))
+	succs = append(succs, defBlk)
+	seen := make(map[BlockID]bool, 1+len(targets))
+	seen[defBlk] = true
+	for _, tgt := range targets {
+		if !seen[tgt] {
+			seen[tgt] = true
+			succs = append(succs, tgt)
+		}
+	}
+	blk.Succs = succs
+	for _, s := range succs {
+		f.Blocks[s].Preds = append(f.Blocks[s].Preds, b)
+	}
+}
+
 // SetReturn terminates block b with a return value (or NoValue) and final Mem token.
 func (f *Func) SetReturn(b BlockID, retVal, mem ValueID) {
 	blk := &f.Blocks[b]
@@ -508,6 +536,15 @@ func (f *Func) Format() string {
 			} else {
 				fmt.Fprintf(&sb, "  ret void (mem=v%d)\n", b.TermMem)
 			}
+		case TermSwitch:
+			fmt.Fprintf(&sb, "  switch v%d default b%d [", b.Cond, b.Succs[0])
+			for k := 0; k < len(b.SwitchKeys) && k < len(b.SwitchTargets); k++ {
+				if k > 0 {
+					sb.WriteString(", ")
+				}
+				fmt.Fprintf(&sb, "%d: b%d", b.SwitchKeys[k], b.SwitchTargets[k])
+			}
+			sb.WriteString("]\n")
 		case TermUnreachable:
 			sb.WriteString("  unreachable\n")
 		}

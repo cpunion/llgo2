@@ -1,0 +1,292 @@
+package llvm_test
+
+import (
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/xgo-dev/llgo2/backend"
+	"github.com/xgo-dev/llgo2/backend/llvm"
+	"github.com/xgo-dev/llgo2/driver"
+	"github.com/xgo-dev/llgo2/frontend"
+	"github.com/xgo-dev/llgo2/target"
+)
+
+const llvmSwitchIR1BSrc = `package main
+
+const (
+	minInt64 int64 = -1 << 63
+	maxInt64 int64 = 1<<63 - 1
+)
+
+var logSum int
+
+func side(tag int, val int) int {
+	logSum = logSum*10 + tag
+	return val
+}
+
+//go:noinline
+func swSideEffectOrder(x int) int {
+	switch x {
+	case side(1, 10), side(2, 20):
+		return 100
+	case side(3, 30):
+		return 200
+	default:
+		return 300
+	}
+}
+
+//go:noinline
+func swFallthroughConst(x int) int {
+	res := 0
+	switch x {
+	case -2, -1:
+		res += 1
+		fallthrough
+	case 0:
+		res += 2
+		fallthrough
+	case 1, 2:
+		res += 4
+	default:
+		res = 99
+	}
+	return res
+}
+
+//go:noinline
+func swFallthroughSideEffect(x int) int {
+	res := 0
+	switch x {
+	case side(4, 1):
+		res += 10
+		fallthrough
+	case side(5, 2):
+		res += 20
+	default:
+		res = 30
+	}
+	return res
+}
+
+//go:noinline
+func swWideI64(x int64) int {
+	switch x {
+	case minInt64:
+		return 1
+	case -1 << 50:
+		return 2
+	case -1:
+		return 3
+	case 0, 1:
+		return 4
+	case 1 << 50:
+		return 5
+	case maxInt64:
+		return 6
+	default:
+		return 7
+	}
+}
+
+//go:noinline
+func swWideU64(x uint64) int {
+	switch x {
+	case 0:
+		return 10
+	case 1 << 63:
+		return 20
+	case ^uint64(0):
+		return 30
+	default:
+		return 40
+	}
+}
+
+//go:noinline
+func swI8(x int8) int {
+	switch x {
+	case -128:
+		return 1
+	case -1:
+		return 2
+	case 0:
+		return 3
+	case 127:
+		return 4
+	default:
+		return 5
+	}
+}
+
+//go:noinline
+func swU8(x uint8) int {
+	switch x {
+	case 0:
+		return 11
+	case 127:
+		return 22
+	case 128:
+		return 33
+	case 255:
+		return 44
+	default:
+		return 55
+	}
+}
+
+//go:noinline
+func swType(x any) int {
+	switch v := x.(type) {
+	case int:
+		return v + 1
+	case string:
+		return len(v) + 10
+	case bool:
+		if v {
+			return 100
+		}
+		return 101
+	default:
+		return -1
+	}
+}
+
+//go:noinline
+func swMultiKeyPhi(x int, a int, b int) int {
+	v := a
+	switch x {
+	case 1, 2, 3:
+		v = b + 7
+	case 4, 5:
+		v = a + b
+	}
+	return v
+}
+
+func main() {
+	logSum = 0
+	r1 := swSideEffectOrder(20)
+	l1 := logSum
+	logSum = 0
+	r2 := swSideEffectOrder(99)
+	l2 := logSum
+
+	f1 := swFallthroughConst(-2)
+	f2 := swFallthroughConst(0)
+	f3 := swFallthroughConst(2)
+	f4 := swFallthroughConst(9)
+
+	logSum = 0
+	fs1 := swFallthroughSideEffect(1)
+	fl1 := logSum
+
+	w1 := swWideI64(minInt64)
+	w2 := swWideI64(-1 << 50)
+	w3 := swWideI64(-1)
+	w4 := swWideI64(1)
+	w5 := swWideI64(1 << 50)
+	w6 := swWideI64(maxInt64)
+	w7 := swWideI64(42)
+
+	u1 := swWideU64(0)
+	u2 := swWideU64(1 << 63)
+	u3 := swWideU64(^uint64(0))
+	u4 := swWideU64(7)
+
+	i1 := swI8(-128)*1000 + swI8(-1)*100 + swI8(0)*10 + swI8(127)
+	b1 := swU8(0)*10000 + swU8(127)*100 + swU8(128) + swU8(255)
+
+	t1 := swType(41)
+	t2 := swType("abc")
+	t3 := swType(true)
+	t4 := swType(3.14)
+
+	m1 := swMultiKeyPhi(2, 5, 10)
+	m2 := swMultiKeyPhi(4, 5, 10)
+	m3 := swMultiKeyPhi(9, 5, 10)
+
+	println(r1, l1, r2, l2)
+	println(f1, f2, f3, f4, fs1, fl1)
+	println(w1, w2, w3, w4, w5, w6, w7)
+	println(u1, u2, u3, u4, i1, b1)
+	println(t1, t2, t3, t4, m1, m2, m3)
+}
+`
+
+const llvmSwitchIR1BWantOut = "100 12 300 123\n7 6 4 99 30 4\n1 2 3 4 5 6 7\n10 20 30 40 1234 112277\n42 13 100 -1 17 15 5\n"
+
+func TestIR1BLLVMSwitchEmitAndExecutionO0O2(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("native LLVM execution test runs on darwin/linux")
+	}
+	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	rtPath := filepath.Join("..", "..", "runtime", "c", "llgo2_rt.c")
+
+	// Verify native LLVM SwitchInst is emitted even at -O0!
+	bkIR, err := llvm.New(spec, backend.OptO0, false)
+	if err != nil {
+		t.Fatalf("llvm.New(O0): %v", err)
+	}
+	resIR, err := driver.CompilePackage(driver.CompileRequest{
+		PkgPath:   "main",
+		GoVersion: "go1.26",
+		Target:    spec,
+		Sources:   []frontend.SourceFile{{Name: "main.go", Src: llvmSwitchIR1BSrc}},
+		Backend:   bkIR,
+		Opts:      backend.Options{OptLevel: backend.OptO0, EmitIR: true},
+	})
+	bkIR.Close()
+	if err != nil {
+		t.Fatalf("CompilePackage(llvm O0 EmitIR): %v", err)
+	}
+	if !strings.Contains(resIR.IR, "switch i64 ") || !strings.Contains(resIR.IR, "switch i8 ") {
+		t.Fatalf("expected native LLVM switch i64 and switch i8 at -O0")
+	}
+
+	for _, tc := range []struct {
+		name string
+		opt  backend.OptLevel
+	}{
+		{"O0", backend.OptO0},
+		{"O2", backend.OptO2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bk, err := llvm.New(spec, tc.opt, false)
+			if err != nil {
+				t.Fatalf("llvm.New(%s): %v", tc.name, err)
+			}
+			defer bk.Close()
+
+			binPath := filepath.Join(t.TempDir(), "sw_ir1b_llvm_"+tc.name)
+			_, err = driver.BuildExecutable(driver.CompileRequest{
+				PkgPath:    "main",
+				GoVersion:  "go1.26",
+				Target:     spec,
+				Sources:    []frontend.SourceFile{{Name: "main.go", Src: llvmSwitchIR1BSrc}},
+				Backend:    bk,
+				Opts:       backend.Options{OptLevel: tc.opt, EmitObject: true},
+				RuntimeC:   rtPath,
+				OutputPath: binPath,
+			})
+			if err != nil {
+				t.Fatalf("BuildExecutable(llvm %s) failed: %v", tc.name, err)
+			}
+			out, err := exec.Command(binPath).CombinedOutput()
+			if err != nil {
+				t.Fatalf("run(llvm %s) failed: %v\noutput:\n%s", tc.name, err, string(out))
+			}
+			got := strings.ReplaceAll(string(out), "\r\n", "\n")
+			if got != llvmSwitchIR1BWantOut {
+				t.Fatalf("llvm %s output mismatch:\ngot:\n%s\nwant:\n%s", tc.name, got, llvmSwitchIR1BWantOut)
+			}
+		})
+	}
+}

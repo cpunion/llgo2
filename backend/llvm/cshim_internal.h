@@ -270,6 +270,7 @@ enum MirTerm : uint8_t {
     TermBranch = 2,
     TermReturn = 3,
     TermUnreachable = 4,
+    TermSwitch = 5,
 };
 
 // Synchronized with directive/intrinsics.go BuiltinOp.
@@ -396,6 +397,8 @@ struct WireBlock {
     uint32_t cond = kNoValue;
     uint32_t ret_val = kNoValue;
     uint32_t term_mem = kNoValue;
+    std::vector<int64_t> switch_keys;
+    std::vector<uint32_t> switch_targets;
 };
 
 // Synchronized with TargetCaps in backend/wire/wire.go.

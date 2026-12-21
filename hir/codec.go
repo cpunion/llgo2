@@ -576,6 +576,13 @@ func encodeStmts(w *bytes.Buffer, stmts []Stmt) {
 		encodeStmts(w, s.Body)
 		encodeStmts(w, s.ElseBody)
 		encodeStmts(w, s.Post)
+		if s.Kind == StmtSwitch {
+			writeUvarint(w, uint64(len(s.SwitchCases)))
+			for _, sc := range s.SwitchCases {
+				writeVarint(w, sc.Val)
+				writeUvarint(w, uint64(sc.Label))
+			}
+		}
 		writeUvarint(w, uint64(s.Line))
 	}
 }
@@ -587,8 +594,9 @@ func decodeStmts(r *byteReader) []Stmt {
 	}
 	out := make([]Stmt, n)
 	for i := 0; i < n; i++ {
-		out[i] = Stmt{
-			Kind:     StmtKind(r.readByte()),
+		kind := StmtKind(r.readByte())
+		st := Stmt{
+			Kind:     kind,
 			LocalIdx: int32(r.readVarint()),
 			Label:    StrID(r.readUvarint()),
 			Target:   decodeExpr(r),
@@ -597,8 +605,21 @@ func decodeStmts(r *byteReader) []Stmt {
 			Body:     decodeStmts(r),
 			ElseBody: decodeStmts(r),
 			Post:     decodeStmts(r),
-			Line:     uint32(r.readUvarint()),
 		}
+		if kind == StmtSwitch {
+			nc := int(r.readUvarint())
+			if nc > 0 {
+				st.SwitchCases = make([]SwitchCase, nc)
+				for j := 0; j < nc; j++ {
+					st.SwitchCases[j] = SwitchCase{
+						Val:   r.readVarint(),
+						Label: StrID(r.readUvarint()),
+					}
+				}
+			}
+		}
+		st.Line = uint32(r.readUvarint())
+		out[i] = st
 	}
 	return out
 }

@@ -719,7 +719,7 @@ func BuildMaySuspendIndex(
 					case hir.StmtAssignAddr, hir.StmtChanSend, hir.StmtYield:
 						prescanExpr(&st.Target, false)
 						prescanExpr(&st.Expr, false)
-					case hir.StmtReturn, hir.StmtExpr, hir.StmtGo:
+					case hir.StmtReturn, hir.StmtExpr, hir.StmtGo, hir.StmtSwitch:
 						prescanExpr(&st.Expr, false)
 					case hir.StmtIf:
 						prescanExpr(&st.Cond, false)
@@ -1215,7 +1215,7 @@ func BuildMaySuspendIndex(
 							}
 						}
 						visitExpr(&st.Expr)
-					case hir.StmtExpr, hir.StmtReallocLocal:
+					case hir.StmtExpr, hir.StmtReallocLocal, hir.StmtSwitch:
 						if st.Kind == hir.StmtReallocLocal && int(st.LocalIdx) >= 0 && int(st.LocalIdx) < len(body.Locals) {
 							recordFlowIntoType(pkg, body.Locals[st.LocalIdx].Type, &st.Expr)
 						}

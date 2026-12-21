@@ -256,6 +256,70 @@ func (fb *funcBuilder) lowerSwitchLabeled(s *syntax.SwitchStmt, userLbl StrID) [
 		return cond
 	}
 
+	extractConstIntSwitchCases := func(clauses []*syntax.CaseClause, caseLbls []StrID) ([]SwitchCase, bool) {
+		if !hasTag || tagType == nil {
+			return nil, false
+		}
+		basic, ok := tagType.Underlying().(*types2.Basic)
+		if !ok || (basic.Info()&types2.IsInteger) == 0 {
+			return nil, false
+		}
+		isUnsigned := (basic.Info() & types2.IsUnsigned) != 0
+		bits := uint(64)
+		if int(tagVar.Type) < len(fb.b.pkg.Types) && fb.b.pkg.Types[tagVar.Type].Size > 0 {
+			bits = uint(fb.b.pkg.Types[tagVar.Type].Size) * 8
+		}
+		normKey := func(k int64) uint64 {
+			if bits >= 64 {
+				return uint64(k)
+			}
+			return uint64(k) & ((uint64(1) << bits) - 1)
+		}
+		var swCases []SwitchCase
+		seen := make(map[uint64]bool, len(clauses)*2)
+		for i, cc := range clauses {
+			if cc.Cases == nil {
+				continue
+			}
+			var exprs []syntax.Expr
+			if lst, ok := cc.Cases.(*syntax.ListExpr); ok {
+				exprs = lst.ElemList
+			} else {
+				exprs = []syntax.Expr{cc.Cases}
+			}
+			for _, ce := range exprs {
+				ctv, ok := fb.b.cp.Info.Types[ce]
+				if !ok || ctv.Value == nil || ctv.Value.Kind() != constant.Int {
+					return nil, false
+				}
+				var key int64
+				if isUnsigned {
+					u, ok := constant.Uint64Val(ctv.Value)
+					if !ok {
+						return nil, false
+					}
+					key = int64(u)
+				} else {
+					iv, ok := constant.Int64Val(ctv.Value)
+					if !ok {
+						return nil, false
+					}
+					key = iv
+				}
+				nk := normKey(key)
+				if seen[nk] {
+					continue
+				}
+				seen[nk] = true
+				swCases = append(swCases, SwitchCase{Val: key, Label: caseLbls[i]})
+			}
+		}
+		if len(swCases) < 2 || len(swCases) > 65000 {
+			return nil, false
+		}
+		return swCases, true
+	}
+
 	if switchHasFallthrough(s.Body) {
 		caseLbls := make([]StrID, len(s.Body))
 		defaultLbl := endLbl
@@ -265,22 +329,33 @@ func (fb *funcBuilder) lowerSwitchLabeled(s *syntax.SwitchStmt, userLbl StrID) [
 				defaultLbl = caseLbls[i]
 			}
 		}
-		dispatch := []Stmt{{Kind: StmtGoto, Label: defaultLbl, Line: line}}
-		for i := len(s.Body) - 1; i >= 0; i-- {
-			cc := s.Body[i]
-			if cc.Cases == nil {
-				continue
+		if swCases, ok := extractConstIntSwitchCases(s.Body, caseLbls); ok {
+			fb.cost += len(swCases)
+			out = append(out, Stmt{
+				Kind:        StmtSwitch,
+				Expr:        tagVar,
+				Label:       defaultLbl,
+				SwitchCases: swCases,
+				Line:        line,
+			})
+		} else {
+			dispatch := []Stmt{{Kind: StmtGoto, Label: defaultLbl, Line: line}}
+			for i := len(s.Body) - 1; i >= 0; i-- {
+				cc := s.Body[i]
+				if cc.Cases == nil {
+					continue
+				}
+				cLine := fb.b.encodePos(cc.Pos())
+				dispatch = []Stmt{{
+					Kind:     StmtIf,
+					Cond:     buildCaseCond(cc),
+					Body:     []Stmt{{Kind: StmtGoto, Label: caseLbls[i], Line: cLine}},
+					ElseBody: dispatch,
+					Line:     cLine,
+				}}
 			}
-			cLine := fb.b.encodePos(cc.Pos())
-			dispatch = []Stmt{{
-				Kind:     StmtIf,
-				Cond:     buildCaseCond(cc),
-				Body:     []Stmt{{Kind: StmtGoto, Label: caseLbls[i], Line: cLine}},
-				ElseBody: dispatch,
-				Line:     cLine,
-			}}
+			out = append(out, dispatch...)
 		}
-		out = append(out, dispatch...)
 		prevFT := fb.fallthroughTarget
 		for i, cc := range s.Body {
 			cLine := fb.b.encodePos(cc.Pos())
@@ -387,78 +462,42 @@ func (fb *funcBuilder) lowerSwitchLabeled(s *syntax.SwitchStmt, userLbl StrID) [
 		}
 	}
 
-	// Constant-integer multi-case switch fast path: emit flat `if tag == C { goto caseLbl }`
-	// dispatch without BinLogOr boolean temps so LLVM SimplifyCFG folds the entire
-	// switch (including multi-value clauses like `case 0x69, 0x7b:`) into a single
-	// dense SwitchInst jump table instead of splitting at the first multi-value case.
-	if hasTag && len(cases) >= 4 && tagType != nil {
-		if basic, ok := tagType.Underlying().(*types2.Basic); ok && (basic.Info()&types2.IsInteger) != 0 {
-			allConstInt := true
-			for _, cc := range cases {
-				var exprs []syntax.Expr
-				if lst, ok := cc.Cases.(*syntax.ListExpr); ok {
-					exprs = lst.ElemList
-				} else {
-					exprs = []syntax.Expr{cc.Cases}
-				}
-				for _, ce := range exprs {
-					ctv, ok := fb.b.cp.Info.Types[ce]
-					if !ok || ctv.Value == nil || ctv.Value.Kind() != constant.Int {
-						allConstInt = false
-						break
-					}
-				}
-				if !allConstInt {
-					break
-				}
+	// Constant-integer multi-case switch fast path: preserve pure constant-integer
+	// dispatch as first-class StmtSwitch -> mir.TermSwitch so BOTH LLVM (SwitchInst)
+	// and Kova (OP_SWITCH) receive exact multi-way switch semantics without losing
+	// ordered case evaluation on side-effecting/non-constant switches.
+	if hasTag && len(cases) >= 1 && tagType != nil {
+		caseLbls := make([]StrID, len(cases))
+		for i := range cases {
+			caseLbls[i] = fb.nextSynthLabel("sw.case")
+		}
+		if swCases, ok := extractConstIntSwitchCases(cases, caseLbls); ok {
+			defaultLbl := endLbl
+			if defaultClause != nil {
+				defaultLbl = fb.nextSynthLabel("sw.def")
 			}
-			if allConstInt {
-				caseLbls := make([]StrID, len(cases))
-				for i := range cases {
-					caseLbls[i] = fb.nextSynthLabel("sw.case")
-				}
-				defaultLbl := endLbl
-				if defaultClause != nil {
-					defaultLbl = fb.nextSynthLabel("sw.def")
-				}
-				dispatch := []Stmt{{Kind: StmtGoto, Label: defaultLbl, Line: line}}
-				for i := len(cases) - 1; i >= 0; i-- {
-					cc := cases[i]
-					cLine := fb.b.encodePos(cc.Pos())
-					var exprs []syntax.Expr
-					if lst, ok := cc.Cases.(*syntax.ListExpr); ok {
-						exprs = lst.ElemList
-					} else {
-						exprs = []syntax.Expr{cc.Cases}
-					}
-					for j := len(exprs) - 1; j >= 0; j-- {
-						cVal := fb.lowerExpr(exprs[j])
-						oneCond := Expr{Kind: ExprBinary, Type: boolTid, Op: BinEq, Args: []Expr{tagVar, cVal}, Line: cLine}
-						dispatch = []Stmt{{
-							Kind:     StmtIf,
-							Cond:     oneCond,
-							Body:     []Stmt{{Kind: StmtGoto, Label: caseLbls[i], Line: cLine}},
-							ElseBody: dispatch,
-							Line:     cLine,
-						}}
-					}
-				}
-				out = append(out, dispatch...)
-				for i, cc := range cases {
-					cLine := fb.b.encodePos(cc.Pos())
-					body := fb.lowerStmts(cc.Body)
-					body = append(body, Stmt{Kind: StmtGoto, Label: endLbl, Line: cLine})
-					out = append(out, Stmt{Kind: StmtLabel, Label: caseLbls[i], Body: body, Line: cLine})
-				}
-				if defaultClause != nil {
-					dLine := fb.b.encodePos(defaultClause.Pos())
-					body := fb.lowerStmts(defaultClause.Body)
-					body = append(body, Stmt{Kind: StmtGoto, Label: endLbl, Line: dLine})
-					out = append(out, Stmt{Kind: StmtLabel, Label: defaultLbl, Body: body, Line: dLine})
-				}
-				out = append(out, Stmt{Kind: StmtLabel, Label: endLbl, Line: line})
-				return out
+			fb.cost += len(swCases)
+			out = append(out, Stmt{
+				Kind:        StmtSwitch,
+				Expr:        tagVar,
+				Label:       defaultLbl,
+				SwitchCases: swCases,
+				Line:        line,
+			})
+			for i, cc := range cases {
+				cLine := fb.b.encodePos(cc.Pos())
+				body := fb.lowerStmts(cc.Body)
+				body = append(body, Stmt{Kind: StmtGoto, Label: endLbl, Line: cLine})
+				out = append(out, Stmt{Kind: StmtLabel, Label: caseLbls[i], Body: body, Line: cLine})
 			}
+			if defaultClause != nil {
+				dLine := fb.b.encodePos(defaultClause.Pos())
+				body := fb.lowerStmts(defaultClause.Body)
+				body = append(body, Stmt{Kind: StmtGoto, Label: endLbl, Line: dLine})
+				out = append(out, Stmt{Kind: StmtLabel, Label: defaultLbl, Body: body, Line: dLine})
+			}
+			out = append(out, Stmt{Kind: StmtLabel, Label: endLbl, Line: line})
+			return out
 		}
 	}
 

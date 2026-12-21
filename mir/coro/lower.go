@@ -633,6 +633,14 @@ func buildResumeFunc(
 			cv, cm := resolveVal(curBlk, curMem, ob.Cond)
 			curMem = cm
 			rf.SetBranch(curBlk, cv, origEntry[ob.Succs[0]], origEntry[ob.Succs[1]])
+		case mir.TermSwitch:
+			sv, cm := resolveVal(curBlk, curMem, ob.Cond)
+			curMem = cm
+			tgts := make([]mir.BlockID, len(ob.SwitchTargets))
+			for k, t := range ob.SwitchTargets {
+				tgts[k] = origEntry[t]
+			}
+			rf.SetSwitch(curBlk, sv, origEntry[ob.Succs[0]], ob.SwitchKeys, tgts)
 		case mir.TermReturn:
 			if ob.RetVal != mir.NoValue && resultPtr != mir.NoValue {
 				rv, cm := resolveVal(curBlk, curMem, ob.RetVal)

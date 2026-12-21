@@ -6,7 +6,7 @@ import (
 )
 
 type bSwitchCase struct {
-	val    int32
+	val    int64
 	target int // KIR block ID (guaranteed 0 block params and single predecessor)
 }
 
@@ -650,6 +650,32 @@ func (fe *funcEmitter) collectPureSwitchChain(
 			}
 		} else if !fe.isPureDispatchHeadBlock(cur, prev, scrutKey) {
 			break
+		}
+		if curBlk := &fe.fn.Blocks[cur]; curBlk.Term == mir.TermSwitch && len(curBlk.Succs) >= 1 && curBlk.Cond != mir.NoValue && int(curBlk.Cond) < len(fe.fn.Values) {
+			sc := curBlk.Cond
+			scPtr := fe.matchLoadScrutPtr(cur, sc)
+			if !sameScrut(sc, scPtr) {
+				break
+			}
+			if chainScrut == mir.NoValue && sc != scrut {
+				chainScrut = sc
+			}
+			localSeen[cur] = true
+			absorbed = append(absorbed, cur)
+			for k := 0; k < len(curBlk.SwitchKeys) && k < len(curBlk.SwitchTargets) && len(cases) < maxCases; k++ {
+				cv, _, _, okNorm := fe.normalizeIntConst(sc, curBlk.SwitchKeys[k])
+				if !okNorm {
+					return nil, -1, -1, nil, false
+				}
+				cases = append(cases, mirSwitchCase{
+					val:       cv,
+					targetMIR: int(curBlk.SwitchTargets[k]),
+					predMIR:   cur,
+				})
+			}
+			prev = cur
+			cur = int(curBlk.Succs[0])
+			continue
 		}
 		sc, scPtr, cv, mt, nextElse, okN := fe.matchEqIntBranch(cur)
 		if !okN || !sameScrut(sc, scPtr) {

@@ -200,7 +200,7 @@ func combineByteLoadsStoresFunc(l *opsLowerer, fn *mir.Func, decl *backend.FuncD
 				}
 			}
 		}
-		if b.Term == mir.TermBranch && b.Cond != mir.NoValue && int(b.Cond) < nv {
+		if (b.Term == mir.TermBranch || b.Term == mir.TermSwitch) && b.Cond != mir.NoValue && int(b.Cond) < nv {
 			useCount[b.Cond]++
 		} else if b.Term == mir.TermReturn && b.RetVal != mir.NoValue && int(b.RetVal) < nv {
 			useCount[b.RetVal]++

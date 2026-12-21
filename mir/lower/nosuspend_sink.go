@@ -244,15 +244,17 @@ func cloneFuncForNoSuspend(orig *mir.Func) *mir.Func {
 	for i := range orig.Blocks {
 		ob := &orig.Blocks[i]
 		nf.Blocks[i] = mir.Block{
-			ID:      ob.ID,
-			Label:   ob.Label,
-			Preds:   append([]mir.BlockID(nil), ob.Preds...),
-			Succs:   append([]mir.BlockID(nil), ob.Succs...),
-			Values:  append([]mir.ValueID(nil), ob.Values...),
-			Term:    ob.Term,
-			Cond:    ob.Cond,
-			RetVal:  ob.RetVal,
-			TermMem: ob.TermMem,
+			ID:            ob.ID,
+			Label:         ob.Label,
+			Preds:         append([]mir.BlockID(nil), ob.Preds...),
+			Succs:         append([]mir.BlockID(nil), ob.Succs...),
+			Values:        append([]mir.ValueID(nil), ob.Values...),
+			Term:          ob.Term,
+			Cond:          ob.Cond,
+			RetVal:        ob.RetVal,
+			TermMem:       ob.TermMem,
+			SwitchKeys:    append([]int64(nil), ob.SwitchKeys...),
+			SwitchTargets: append([]mir.BlockID(nil), ob.SwitchTargets...),
 		}
 	}
 	return nf
