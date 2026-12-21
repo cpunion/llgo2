@@ -237,6 +237,7 @@ func cloneFuncForNoSuspend(orig *mir.Func) *mir.Func {
 		IsCoroResume:   orig.IsCoroResume,
 		ParamTypes:     append([]hir.TypeID(nil), orig.ParamTypes...),
 		ResultTypes:    append([]hir.TypeID(nil), orig.ResultTypes...),
+		FrameDbgVars:   append([]mir.FrameDbgVar(nil), orig.FrameDbgVars...),
 		Blocks:         make([]mir.Block, len(orig.Blocks)),
 		Values:         append([]mir.Value(nil), orig.Values...),
 		Args:           append([]mir.ValueID(nil), orig.Args...),

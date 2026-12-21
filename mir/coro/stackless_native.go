@@ -58,6 +58,7 @@ type nativeFrameLayout struct {
 	AllocField     map[mir.ValueID]int32
 	SpillField     map[mir.ValueID]int32
 	DeferAllocSet  map[mir.ValueID]bool // allocs read by defer/unwind -> restored before child resume
+	Remat          *coroRematPlan
 }
 
 func countMirResults(pkg *hir.Package, tid hir.TypeID) int {
@@ -735,6 +736,20 @@ func LowerNativeStacklessUnit(
 			continue
 		}
 
+		// Pre-split lightweight frame compression (safe alloca forwarding/SSA
+		// promotion + pure DCE + dominator-scoped pure CSE) before alloca promotion
+		// and live-across-suspend frame layout.
+		debugInfo := ext != nil && ext.DebugInfo
+		fn, sites = compressFuncBeforeCoroSplit(fn, pkg, sites, debugInfo)
+
+		// Snapshot original Go source variable identities (before alloca promotion
+		// rewrites escaping/address-taken slots to OpHeapAlloc / Per-G dstack) so
+		// C-2 DWARF emission maps every frame variable to its exact byte offset.
+		var dbgSnap []origCoroDbgVar
+		if debugInfo {
+			dbgSnap = snapshotCoroDebugVars(fn)
+		}
+
 		// Promote any address-taken OpAlloc whose pointer can enter or survive a
 		// suspend site (preferring Per-G LIFO data side-stack over GC heap alloc).
 		dstackEHAnchor := promoteUnsafeAllocasForStackless(fn, pkg, sites, ptrSize, ext, dbgPromoteOut, true)
@@ -744,7 +759,7 @@ func LowerNativeStacklessUnit(
 		hasEnv := hasClosureEnv[fn.Name]
 
 		optSize := ext != nil && ext.OptSize
-		nc, err := lowerSingleBodyNativeCoro(fn, pkg, sites, pTypes, rType, hasEnv, ptrSize, optSize, dstackEHAnchor, directCoroSet, sitesByFunc, res.CalledExtCoros)
+		nc, err := lowerSingleBodyNativeCoro(fn, pkg, sites, pTypes, rType, hasEnv, ptrSize, optSize, dstackEHAnchor, directCoroSet, sitesByFunc, res.CalledExtCoros, dbgSnap)
 		if err != nil {
 			return nil, err
 		}

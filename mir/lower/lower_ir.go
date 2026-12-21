@@ -915,6 +915,7 @@ func newFuncRewriter(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, elid
 		IsCoroResume:   orig.IsCoroResume,
 		ParamTypes:     orig.ParamTypes,
 		ResultTypes:    orig.ResultTypes,
+		FrameDbgVars:   append([]mir.FrameDbgVar(nil), orig.FrameDbgVars...),
 		Blocks:         make([]mir.Block, 0, len(orig.Blocks)+16),
 		Values:         make([]mir.Value, 0, len(orig.Values)+32),
 		Args:           make([]mir.ValueID, 0, len(orig.Args)+64),

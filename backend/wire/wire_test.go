@@ -134,3 +134,40 @@ func TestComputeDeclSemFlagsAndNewFuncFlags(t *testing.T) {
 		t.Fatalf("main flags=%#x, want DefaultVis", fl)
 	}
 }
+
+func TestEncodeFrameDbgVarsZeroOverheadWhenEmpty(t *testing.T) {
+	baseFn := &mir.Func{Name: "example.com/wiretest.work$resume", Line: 42}
+	unitNoDbg := &backend.Unit{
+		PkgPath: "example.com/wiretest",
+		Target:  &target.Spec{Triple: "arm64-apple-macosx14.0.0", PointerSize: 8, GoWordSize: 8},
+		Funcs:   []*mir.Func{baseFn},
+	}
+	bufNoDbg := Encode(unitNoDbg)
+
+	dbgFn := &mir.Func{
+		Name: "example.com/wiretest.work$resume",
+		Line: 42,
+		FrameDbgVars: []mir.FrameDbgVar{
+			{Name: "alpha", Type: 3, FrameParam: 0, FrameOffset: 32, ArgIndex: 1, Line: 42, IsIndirect: false},
+			{Name: "escaped", Type: 3, FrameParam: 0, FrameOffset: 24, IndirectOffset: 40, ArgIndex: 0, Line: 45, IsIndirect: true},
+		},
+	}
+	unitWithDbg := &backend.Unit{
+		PkgPath: "example.com/wiretest",
+		Target:  &target.Spec{Triple: "arm64-apple-macosx14.0.0", PointerSize: 8, GoWordSize: 8},
+		Funcs:   []*mir.Func{dbgFn},
+	}
+	bufWithDbg := Encode(unitWithDbg)
+
+	if len(bufWithDbg) <= len(bufNoDbg) {
+		t.Fatalf("expected FrameDbgVars wire payload to grow buffer: noDbg=%d withDbg=%d", len(bufNoDbg), len(bufWithDbg))
+	}
+	// Verify the trailing encoded section begins with count=2 and preserves exact fields.
+	tail := bufWithDbg[len(bufNoDbg):]
+	if len(tail) < 4 || binary.LittleEndian.Uint32(tail[0:4]) != 2 {
+		t.Fatalf("expected FrameDbgVars count=2 in wire tail, got len=%d", len(tail))
+	}
+	if !bytes.Contains(tail, []byte("alpha")) || !bytes.Contains(tail, []byte("escaped")) {
+		t.Fatalf("expected variable names in FrameDbgVars wire tail")
+	}
+}

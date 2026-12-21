@@ -364,6 +364,20 @@ type Block struct {
 	SwitchTargets []BlockID // Target blocks for TermSwitch (Succs[0] is default; Succs holds deduplicated targets)
 }
 
+// FrameDbgVar describes a source-level local variable or formal parameter stored
+// at a known byte offset inside a coroutine frame pointer (used to emit DWARF
+// DW_OP_plus_uconst location expressions when DebugInfo is enabled).
+type FrameDbgVar struct {
+	Name           string     // Original Go source variable name
+	Type           hir.TypeID // Original Go variable HIR type
+	FrameParam     uint32     // OpParam index holding *Frame (0 for F$resume, 1 for F$coro/F$rescoro)
+	FrameOffset    int64      // Exact byte offset inside *Frame matching FrameLayout
+	IndirectOffset int64      // Secondary byte offset after deref (non-zero for dstack-promoted slots)
+	ArgIndex       uint16     // 1-based parameter index for original Go params, 0 for auto locals
+	Line           uint32     // Packed (fileIdx<<20)|relLine source location
+	IsIndirect     bool       // True when frame slot stores a pointer to the variable
+}
+
 // Func is the flat-arena Go-MIR container for one compiled function.
 type Func struct {
 	Name           string
@@ -375,6 +389,7 @@ type Func struct {
 	IsCoroResume   bool   // Coroutine uniform resume trampoline
 	ParamTypes     []hir.TypeID
 	ResultTypes    []hir.TypeID
+	FrameDbgVars   []FrameDbgVar // Optional coroutine frame variable DWARF mappings (nil unless DebugInfo)
 	Blocks         []Block
 	Values         []Value
 	Args           []ValueID

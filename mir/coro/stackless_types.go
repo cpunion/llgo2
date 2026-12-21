@@ -28,6 +28,7 @@ type ExternalMaySuspend struct {
 	// conservatively assume they may suspend (still zero-alloc try_sync fast path).
 	WholeProgram       bool
 	OptSize            bool                                          // Optimize for binary size (-Os/-Oz): skip speed-oriented code-duplicating coro splits
+	DebugInfo          bool                                          // Emit coroutine frame DWARF variable metadata & preserve user-named locals
 	Funcs              map[string]bool                               // symbol -> maySuspend
 	NoSuspendWrappers  map[string]bool                               // closed-world auto-detected pure-leaf short-mutex Guard-1 wrappers
 	IfaceMethods       map[string]bool                               // CanonicalMethodSigKey -> maySuspend

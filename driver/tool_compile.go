@@ -135,6 +135,7 @@ func ToolCompile(req ToolCompileRequest) (*ToolCompileResult, error) {
 		}
 		unit, err := buildBackendUnit(reader, req.Target, unitBuildConfig{
 			optLevel:      int(req.Opts.OptLevel),
+			debugInfo:     req.Opts.DebugInfo,
 			maySuspendExt: &coro.ExternalMaySuspend{WholeProgram: false},
 		})
 		if err != nil {

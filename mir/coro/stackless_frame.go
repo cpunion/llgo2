@@ -95,6 +95,27 @@ func buildNativeFrameLayout(
 	// within the same segment before runtime.GC()) are excluded from the frame.
 	liveAllocSet := computeLiveAllocsAcrossSuspends(fn, sites, liveAcross, unwindBlks)
 
+	// Build unified, GC-sound rematerialization plan (constants, globals, nil-env
+	// closures, pointer-preserving address chains, and profitable bounded-depth
+	// pure expressions) before finalizing AllocField / SpillField.
+	rematPlan := buildCoroRematPlan(fn, pkg, sites, liveAcross, liveAllocSet, ptrSize, uintptrEscapes)
+	fl.Remat = rematPlan
+
+	// Ensure any OpAlloc referenced as a leaf by a rematerialized address chain
+	// (e.g. OpFieldAddr(alloc, idx)) has its backing storage saved in AllocField.
+	for vi, isR := range rematPlan.isRemat {
+		if !isR {
+			continue
+		}
+		for _, lf := range rematPlan.leaves[vi] {
+			if int(lf) < len(fn.Values) && fn.Values[lf].Op == mir.OpAlloc &&
+				!strings.HasPrefix(fn.Values[lf].AuxSym, ".sel_v_") &&
+				!strings.HasPrefix(fn.Values[lf].AuxSym, ".sel_ok_") {
+				liveAllocSet[lf] = true
+			}
+		}
+	}
+
 	// Remaining stack OpAllocs that actually live across a suspend or enter defer.unwind.
 	for i := range fn.Values {
 		v := &fn.Values[i]
@@ -121,77 +142,57 @@ func buildNativeFrameLayout(
 		})
 	}
 
-	// Live-across-suspend SSA values (including promoted OpHeapAlloc pointers & OpParams!).
-	// Skip derived OpFieldAddr interior pointers (rematerialized in 1 instruction from
-	// their base pointer) and ensure every skipped OpFieldAddr's root base is spilled.
-	liveSet := make(map[mir.ValueID]bool, len(liveAcross)+8)
-	for _, vid := range liveAcross {
-		liveSet[vid] = true
-	}
-	var extraBases []mir.ValueID
-	for _, vid := range liveAcross {
-		cur := vid
-		for depth := 0; depth < 16 && isRematConstAddr(fn, cur); depth++ {
-			fargs := fn.ValueArgs(cur)
-			if len(fargs) < 1 {
-				break
-			}
-			cur = fargs[0]
-		}
-		if cur != vid && int(cur) < len(fn.Values) && !liveSet[cur] {
-			liveSet[cur] = true
-			extraBases = append(extraBases, cur)
-		}
-	}
-	if len(extraBases) > 1 {
-		sort.Slice(extraBases, func(i, j int) bool { return extraBases[i] < extraBases[j] })
-	}
+	// Live-across-suspend SSA values (including promoted OpHeapAlloc pointers & OpParams!),
+	// excluding values handled by rematPlan and including rematPlan.extraBases.
 	allSpillCands := liveAcross
-	if len(extraBases) > 0 {
-		allSpillCands = make([]mir.ValueID, 0, len(liveAcross)+len(extraBases))
+	if len(rematPlan.extraBases) > 0 {
+		allSpillCands = make([]mir.ValueID, 0, len(liveAcross)+len(rematPlan.extraBases))
 		allSpillCands = append(allSpillCands, liveAcross...)
-		allSpillCands = append(allSpillCands, extraBases...)
+		allSpillCands = append(allSpillCands, rematPlan.extraBases...)
 	}
 	type spillCand struct {
 		vid mir.ValueID
 		tid hir.TypeID
 	}
+	seenCand := make(map[mir.ValueID]bool, len(allSpillCands))
 	var cands []spillCand
 	for _, vid := range allSpillCands {
+		if seenCand[vid] {
+			continue
+		}
+		seenCand[vid] = true
 		v := &fn.Values[vid]
 		if v.Op == mir.OpAlloc || v.Op == mir.OpInitMem || ((v.Flags&mir.FlagIsMem) != 0 && v.Type == 0) {
 			continue
 		}
-		if isRematConstAddr(fn, vid) {
-			continue
-		}
-		if v.Op == mir.OpConstInt || v.Op == mir.OpConstBool || v.Op == mir.OpConstFloat ||
-			v.Op == mir.OpConstNil || v.Op == mir.OpConstString || v.Op == mir.OpConstComplex ||
-			v.Op == mir.OpGlobalAddr {
+		if rematPlan.remats(vid) || isZeroLeafRematOp(pkg, fn, vid) {
 			continue
 		}
 		if isVoidType(pkg, v.Type) {
 			continue
 		}
 		spillTid := v.Type
-		if v.Op == mir.OpHeapAlloc || v.Op == mir.OpFieldAddr || v.Op == mir.OpSliceElemAddr || v.Op == mir.OpUnsafeAdd {
+		if v.Op == mir.OpHeapAlloc || v.Op == mir.OpFieldAddr || v.Op == mir.OpSliceElemAddr || v.Op == mir.OpUnsafeAdd || v.Op == mir.OpPtrIndex {
 			spillTid = rawPtrTid
 		}
 		cands = append(cands, spillCand{vid: vid, tid: spillTid})
 	}
 
-	// Exact SSA interference-graph slot coloring: when two spill candidates share
-	// the exact same HIR type (identical size, align, and GC pointer bitmap) and
-	// have strictly non-overlapping live ranges, coalesce them into one frame slot.
-	if len(cands) >= 2 && len(cands) <= 128 && len(unwindBlks) == 0 {
+	// Exact SSA interference-graph slot coloring (up to 256 spill candidates):
+	// when two spill candidates share the exact same HIR type (identical size,
+	// align, and GC pointer bitmap) and have strictly non-overlapping live ranges,
+	// coalesce them into one frame slot. When defer/unwind blocks exist, any
+	// candidate referenced in unwindBlks is marked interfering with all others
+	// so panic-unwind slots remain isolated while normal spills still coalesce.
+	if len(cands) >= 2 && len(cands) <= 256 {
 		candVids := make([]mir.ValueID, len(cands))
 		for i, c := range cands {
 			candVids[i] = c.vid
 		}
-		interf := computeSpillInterference(fn, candVids)
+		interf := computeSpillInterference(fn, candVids, rematPlan, unwindBlks)
 		type spillGroup struct {
 			tid     hir.TypeID
-			members [2]uint64
+			members [4]uint64
 			vids    []mir.ValueID
 		}
 		var groups []spillGroup
@@ -202,7 +203,10 @@ func buildNativeFrameLayout(
 				if groups[gi].tid != c.tid {
 					continue
 				}
-				if (groups[gi].members[0]&interf[ci][0]) == 0 && (groups[gi].members[1]&interf[ci][1]) == 0 {
+				if (groups[gi].members[0]&interf[ci][0]) == 0 &&
+					(groups[gi].members[1]&interf[ci][1]) == 0 &&
+					(groups[gi].members[2]&interf[ci][2]) == 0 &&
+					(groups[gi].members[3]&interf[ci][3]) == 0 {
 					groups[gi].members[bitW] |= bitM
 					groups[gi].vids = append(groups[gi].vids, c.vid)
 					placed = true
@@ -247,6 +251,51 @@ func buildNativeFrameLayout(
 		{name: ".hdr.flags", tid: uint32Tid, hasPointers: false, size: 4, align: 4},
 	}
 
+	// Pack fields tightly with zero internal alignment padding:
+	//  - Pointer-bearing fields: place pure pointer fields BEFORE mixed fields
+	//    with trailing non-pointer words (string, slice, mixed structs) so tight
+	//    PtrData excludes trailing scalar words; within each group sort by
+	//    descending alignment then size.
+	//  - Scalar fields: sort by descending alignment then size (e.g. int64, int32, bool).
+	trailingNonPtr := func(pf pendingField) int64 {
+		if pkg == nil || pf.tid == 0 || int(pf.tid) >= len(pkg.Types) {
+			return 0
+		}
+		td := &pkg.Types[pf.tid]
+		switch td.Kind {
+		case hir.TypePointer, hir.TypeUnsafePtr, hir.TypeMap, hir.TypeChan, hir.TypeSignature, hir.TypeInterface:
+			return 0
+		case hir.TypeString:
+			return ptrSize
+		case hir.TypeSlice:
+			return ptrSize * 2
+		default:
+			if td.PtrBytes > 0 && td.Size > td.PtrBytes {
+				return td.Size - td.PtrBytes
+			}
+			return 0
+		}
+	}
+	sort.SliceStable(ptrFields, func(i, j int) bool {
+		ti, tj := trailingNonPtr(ptrFields[i]), trailingNonPtr(ptrFields[j])
+		if (ti == 0) != (tj == 0) {
+			return ti == 0
+		}
+		if ptrFields[i].align != ptrFields[j].align {
+			return ptrFields[i].align > ptrFields[j].align
+		}
+		if ti != tj {
+			return ti < tj
+		}
+		return ptrFields[i].size > ptrFields[j].size
+	})
+	sort.SliceStable(scalarFields, func(i, j int) bool {
+		if scalarFields[i].align != scalarFields[j].align {
+			return scalarFields[i].align > scalarFields[j].align
+		}
+		return scalarFields[i].size > scalarFields[j].size
+	})
+
 	ordered := make([]pendingField, 0, len(hdrFields)+len(ptrFields)+len(scalarFields))
 	ordered = append(ordered, hdrFields...)
 	ordered = append(ordered, ptrFields...)
@@ -260,15 +309,20 @@ func buildNativeFrameLayout(
 	fl.PtrData = packed.PtrData
 	fl.PtrBitmap = packed.PtrBitmap
 	fl.Fields = packed.Fields
+	if mir.VerifyEnabled() {
+		if err := verifyNativeFrameLayout(fn, pkg, fl, ptrSize, uintptrEscapes); err != nil {
+			panic(err)
+		}
+	}
 	return fl
 }
 
 // computeSpillInterference builds the exact symmetric SSA interference matrix
-// for up to 128 spill candidates (including rematerialized OpFieldAddr root
-// bases and predecessor-edge OpPhi inputs).
-func computeSpillInterference(fn *mir.Func, cands []mir.ValueID) [][2]uint64 {
+// for up to 256 spill candidates (including rematerialized expression leaves,
+// predecessor-edge OpPhi inputs, and defer/unwind isolation).
+func computeSpillInterference(fn *mir.Func, cands []mir.ValueID, remat *coroRematPlan, unwindBlks map[mir.BlockID]bool) [][4]uint64 {
 	m := len(cands)
-	interf := make([][2]uint64, m)
+	interf := make([][4]uint64, m)
 	nBlks := len(fn.Blocks)
 	if m < 2 || nBlks == 0 {
 		return interf
@@ -277,29 +331,20 @@ func computeSpillInterference(fn *mir.Func, cands []mir.ValueID) [][2]uint64 {
 	for i, vid := range cands {
 		candIdx[vid] = i
 	}
-	resolveBase := func(u mir.ValueID) mir.ValueID {
-		cur := u
-		for depth := 0; depth < 16 && isRematConstAddr(fn, cur); depth++ {
-			fargs := fn.ValueArgs(cur)
-			if len(fargs) < 1 {
-				break
-			}
-			cur = fargs[0]
-		}
-		return cur
-	}
-	setBit := func(bs *[2]uint64, idx int) {
+	setBit := func(bs *[4]uint64, idx int) {
 		bs[idx>>6] |= uint64(1) << uint(idx&63)
 	}
-	clrBit := func(bs *[2]uint64, idx int) {
+	clrBit := func(bs *[4]uint64, idx int) {
 		bs[idx>>6] &^= uint64(1) << uint(idx&63)
 	}
-	addInterf := func(a int, live [2]uint64) {
+	addInterf := func(a int, live [4]uint64) {
 		aw, am := a>>6, uint64(1)<<uint(a&63)
 		live[aw] &^= am
 		interf[a][0] |= live[0]
 		interf[a][1] |= live[1]
-		for w := 0; w < 2; w++ {
+		interf[a][2] |= live[2]
+		interf[a][3] |= live[3]
+		for w := 0; w < 4; w++ {
 			word := live[w]
 			for word != 0 {
 				b := w*64 + bits.TrailingZeros64(word)
@@ -309,15 +354,60 @@ func computeSpillInterference(fn *mir.Func, cands []mir.ValueID) [][2]uint64 {
 		}
 	}
 
+	// Any spill candidate referenced in defer/unwind blocks interferes with all
+	// other candidates (because an implicit panic edge from any body instruction
+	// can enter defer.unwind).
+	if len(unwindBlks) > 0 {
+		var allMask [4]uint64
+		for i := 0; i < m; i++ {
+			setBit(&allMask, i)
+		}
+		markUnwind := func(u mir.ValueID) {
+			remat.forEachLeaf(u, func(leaf mir.ValueID) {
+				if ci, ok := candIdx[leaf]; ok {
+					addInterf(ci, allMask)
+				}
+			})
+		}
+		for ub := range unwindBlks {
+			bi := int(ub)
+			if bi < 0 || bi >= nBlks {
+				continue
+			}
+			b := &fn.Blocks[bi]
+			for _, vid := range b.Values {
+				for _, u := range fn.ValueArgs(vid) {
+					markUnwind(u)
+				}
+			}
+			if b.Cond != mir.NoValue {
+				markUnwind(b.Cond)
+			}
+			if b.RetVal != mir.NoValue {
+				markUnwind(b.RetVal)
+			}
+		}
+	}
+
 	// Precompute per-block def/use (non-phi) and per-predecessor phi uses.
-	blkUse := make([][2]uint64, nBlks)
-	blkDef := make([][2]uint64, nBlks)
-	blkPhiDef := make([][2]uint64, nBlks)
+	blkUse := make([][4]uint64, nBlks)
+	blkDef := make([][4]uint64, nBlks)
+	blkPhiDef := make([][4]uint64, nBlks)
 	type phiEdge struct {
 		pred int
 		cidx int
 	}
 	var phiEdges []phiEdge
+
+	markUseInBlk := func(bi int, u mir.ValueID) {
+		remat.forEachLeaf(u, func(leaf mir.ValueID) {
+			if ci, ok := candIdx[leaf]; ok {
+				if (blkDef[bi][ci>>6] & (uint64(1) << uint(ci&63))) == 0 {
+					setBit(&blkUse[bi], ci)
+				}
+			}
+		})
+	}
 
 	for bi := 0; bi < nBlks; bi++ {
 		b := &fn.Blocks[bi]
@@ -333,42 +423,32 @@ func computeSpillInterference(fn *mir.Func, cands []mir.ValueID) [][2]uint64 {
 				args := fn.ValueArgs(vid)
 				for pi, pred := range b.Preds {
 					if pi < len(args) && int(pred) >= 0 && int(pred) < nBlks {
-						if ci, ok := candIdx[resolveBase(args[pi])]; ok {
-							phiEdges = append(phiEdges, phiEdge{pred: int(pred), cidx: ci})
-						}
+						remat.forEachLeaf(args[pi], func(leaf mir.ValueID) {
+							if ci, ok := candIdx[leaf]; ok {
+								phiEdges = append(phiEdges, phiEdge{pred: int(pred), cidx: ci})
+							}
+						})
 					}
 				}
 				continue
 			}
 			for _, u := range fn.ValueArgs(vid) {
-				if ci, ok := candIdx[resolveBase(u)]; ok {
-					if (blkDef[bi][ci>>6] & (uint64(1) << uint(ci&63))) == 0 {
-						setBit(&blkUse[bi], ci)
-					}
-				}
+				markUseInBlk(bi, u)
 			}
 			if ci, ok := candIdx[vid]; ok {
 				setBit(&blkDef[bi], ci)
 			}
 		}
 		if b.Cond != mir.NoValue {
-			if ci, ok := candIdx[resolveBase(b.Cond)]; ok {
-				if (blkDef[bi][ci>>6] & (uint64(1) << uint(ci&63))) == 0 {
-					setBit(&blkUse[bi], ci)
-				}
-			}
+			markUseInBlk(bi, b.Cond)
 		}
 		if b.RetVal != mir.NoValue {
-			if ci, ok := candIdx[resolveBase(b.RetVal)]; ok {
-				if (blkDef[bi][ci>>6] & (uint64(1) << uint(ci&63))) == 0 {
-					setBit(&blkUse[bi], ci)
-				}
-			}
+			markUseInBlk(bi, b.RetVal)
 		}
 	}
 
-	liveIn := make([][2]uint64, nBlks)
-	liveOut := make([][2]uint64, nBlks)
+	liveIn := make([][4]uint64, nBlks)
+	liveOut := make([][4]uint64, nBlks)
 	for _, pe := range phiEdges {
 		setBit(&liveOut[pe.pred], pe.cidx)
 	}
@@ -379,15 +459,18 @@ func computeSpillInterference(fn *mir.Func, cands []mir.ValueID) [][2]uint64 {
 			for _, s := range fn.Blocks[bi].Succs {
 				si := int(s)
 				if si >= 0 && si < nBlks {
-					out[0] |= liveIn[si][0] &^ blkPhiDef[si][0]
-					out[1] |= liveIn[si][1] &^ blkPhiDef[si][1]
+					for w := 0; w < 4; w++ {
+						out[w] |= liveIn[si][w] &^ blkPhiDef[si][w]
+					}
 				}
 			}
-			in0 := blkUse[bi][0] | (out[0] &^ blkDef[bi][0]) | blkPhiDef[bi][0]
-			in1 := blkUse[bi][1] | (out[1] &^ blkDef[bi][1]) | blkPhiDef[bi][1]
-			if out != liveOut[bi] || in0 != liveIn[bi][0] || in1 != liveIn[bi][1] {
+			var in [4]uint64
+			for w := 0; w < 4; w++ {
+				in[w] = blkUse[bi][w] | (out[w] &^ blkDef[bi][w]) | blkPhiDef[bi][w]
+			}
+			if out != liveOut[bi] || in != liveIn[bi] {
 				liveOut[bi] = out
-				liveIn[bi] = [2]uint64{in0, in1}
+				liveIn[bi] = in
 				changed = true
 			}
 		}
@@ -397,15 +480,18 @@ func computeSpillInterference(fn *mir.Func, cands []mir.ValueID) [][2]uint64 {
 	for bi := 0; bi < nBlks; bi++ {
 		b := &fn.Blocks[bi]
 		live := liveOut[bi]
+		markLive := func(u mir.ValueID) {
+			remat.forEachLeaf(u, func(leaf mir.ValueID) {
+				if ci, ok := candIdx[leaf]; ok {
+					setBit(&live, ci)
+				}
+			})
+		}
 		if b.Cond != mir.NoValue {
-			if ci, ok := candIdx[resolveBase(b.Cond)]; ok {
-				setBit(&live, ci)
-			}
+			markLive(b.Cond)
 		}
 		if b.RetVal != mir.NoValue {
-			if ci, ok := candIdx[resolveBase(b.RetVal)]; ok {
-				setBit(&live, ci)
-			}
+			markLive(b.RetVal)
 		}
 		for p := len(b.Values) - 1; p >= 0; p-- {
 			vid := b.Values[p]
@@ -418,15 +504,16 @@ func computeSpillInterference(fn *mir.Func, cands []mir.ValueID) [][2]uint64 {
 				clrBit(&live, ci)
 			}
 			for _, u := range fn.ValueArgs(vid) {
-				if ci, ok := candIdx[resolveBase(u)]; ok {
-					setBit(&live, ci)
-				}
+				markLive(u)
 			}
 		}
 		// All OpPhi defs at block entry execute in parallel and interfere with
 		// each other and with all remaining live-in values.
-		if blkPhiDef[bi][0] != 0 || blkPhiDef[bi][1] != 0 {
-			allLive := [2]uint64{live[0] | blkPhiDef[bi][0], live[1] | blkPhiDef[bi][1]}
+		if blkPhiDef[bi][0] != 0 || blkPhiDef[bi][1] != 0 || blkPhiDef[bi][2] != 0 || blkPhiDef[bi][3] != 0 {
+			var allLive [4]uint64
+			for w := 0; w < 4; w++ {
+				allLive[w] = live[w] | blkPhiDef[bi][w]
+			}
 			for _, vid := range b.Values {
 				v := &fn.Values[vid]
 				if v.Op != mir.OpPhi || (v.Flags&mir.FlagIsMem) != 0 {
@@ -473,7 +560,11 @@ func computeLiveSpillsAtSites(orig *mir.Func, fl *nativeFrameLayout, sites []mir
 	for i, vid := range cands {
 		candIdx[vid] = i
 	}
-	resolveBase := func(u mir.ValueID) mir.ValueID {
+	forEachLeaf := func(u mir.ValueID, fn func(mir.ValueID)) {
+		if fl.Remat != nil {
+			fl.Remat.forEachLeaf(u, fn)
+			return
+		}
 		cur := u
 		for depth := 0; depth < 16 && isRematConstAddr(orig, cur); depth++ {
 			fargs := orig.ValueArgs(cur)
@@ -482,7 +573,7 @@ func computeLiveSpillsAtSites(orig *mir.Func, fl *nativeFrameLayout, sites []mir
 			}
 			cur = fargs[0]
 		}
-		return cur
+		fn(cur)
 	}
 	setBit := func(bs []uint64, off, idx int) {
 		bs[off+(idx>>6)] |= uint64(1) << uint(idx&63)
@@ -535,31 +626,39 @@ func computeLiveSpillsAtSites(orig *mir.Func, fl *nativeFrameLayout, sites []mir
 				args := orig.ValueArgs(vid)
 				for pi, pred := range b.Preds {
 					if pi < len(args) && int(pred) >= 0 && int(pred) < nBlks {
-						if ci, ok := candIdx[resolveBase(args[pi])]; ok {
-							phiEdges = append(phiEdges, phiEdge{pred: int(pred), cidx: ci})
-						}
+						forEachLeaf(args[pi], func(leaf mir.ValueID) {
+							if ci, ok := candIdx[leaf]; ok {
+								phiEdges = append(phiEdges, phiEdge{pred: int(pred), cidx: ci})
+							}
+						})
 					}
 				}
 				continue
 			}
 			for _, u := range orig.ValueArgs(vid) {
-				if ci, ok := candIdx[resolveBase(u)]; ok && !hasBit(blkDef, off, ci) {
-					setBit(blkUse, off, ci)
-				}
+				forEachLeaf(u, func(leaf mir.ValueID) {
+					if ci, ok := candIdx[leaf]; ok && !hasBit(blkDef, off, ci) {
+						setBit(blkUse, off, ci)
+					}
+				})
 			}
 			if ci, ok := candIdx[vid]; ok {
 				setBit(blkDef, off, ci)
 			}
 		}
 		if b.Cond != mir.NoValue {
-			if ci, ok := candIdx[resolveBase(b.Cond)]; ok && !hasBit(blkDef, off, ci) {
-				setBit(blkUse, off, ci)
-			}
+			forEachLeaf(b.Cond, func(leaf mir.ValueID) {
+				if ci, ok := candIdx[leaf]; ok && !hasBit(blkDef, off, ci) {
+					setBit(blkUse, off, ci)
+				}
+			})
 		}
 		if b.RetVal != mir.NoValue {
-			if ci, ok := candIdx[resolveBase(b.RetVal)]; ok && !hasBit(blkDef, off, ci) {
-				setBit(blkUse, off, ci)
-			}
+			forEachLeaf(b.RetVal, func(leaf mir.ValueID) {
+				if ci, ok := candIdx[leaf]; ok && !hasBit(blkDef, off, ci) {
+					setBit(blkUse, off, ci)
+				}
+			})
 		}
 	}
 
@@ -603,14 +702,18 @@ func computeLiveSpillsAtSites(orig *mir.Func, fl *nativeFrameLayout, sites []mir
 		b := &orig.Blocks[bi]
 		copy(live, liveOut[bi*nWords:(bi+1)*nWords])
 		if b.Cond != mir.NoValue {
-			if ci, ok := candIdx[resolveBase(b.Cond)]; ok {
-				setBit(live, 0, ci)
-			}
+			forEachLeaf(b.Cond, func(leaf mir.ValueID) {
+				if ci, ok := candIdx[leaf]; ok {
+					setBit(live, 0, ci)
+				}
+			})
 		}
 		if b.RetVal != mir.NoValue {
-			if ci, ok := candIdx[resolveBase(b.RetVal)]; ok {
-				setBit(live, 0, ci)
-			}
+			forEachLeaf(b.RetVal, func(leaf mir.ValueID) {
+				if ci, ok := candIdx[leaf]; ok {
+					setBit(live, 0, ci)
+				}
+			})
 		}
 		for pos := len(b.Values) - 1; pos >= 0; pos-- {
 			vid := b.Values[pos]
@@ -654,9 +757,11 @@ func computeLiveSpillsAtSites(orig *mir.Func, fl *nativeFrameLayout, sites []mir
 				out[vid] = list
 			}
 			for _, u := range orig.ValueArgs(vid) {
-				if ci, ok := candIdx[resolveBase(u)]; ok {
-					setBit(live, 0, ci)
-				}
+				forEachLeaf(u, func(leaf mir.ValueID) {
+					if ci, ok := candIdx[leaf]; ok {
+						setBit(live, 0, ci)
+					}
+				})
 			}
 		}
 	}
@@ -719,7 +824,11 @@ func computeDeadPtrSpillsAtSites(
 		candIdx[vid] = i
 	}
 
-	resolveBase := func(u mir.ValueID) mir.ValueID {
+	forEachLeaf := func(u mir.ValueID, fn func(mir.ValueID)) {
+		if fl.Remat != nil {
+			fl.Remat.forEachLeaf(u, fn)
+			return
+		}
 		cur := u
 		for depth := 0; depth < 16 && isRematConstAddr(orig, cur); depth++ {
 			fargs := orig.ValueArgs(cur)
@@ -728,7 +837,7 @@ func computeDeadPtrSpillsAtSites(
 			}
 			cur = fargs[0]
 		}
-		return cur
+		fn(cur)
 	}
 	setBit := func(bs []uint64, off, idx int) { bs[off+(idx>>6)] |= uint64(1) << uint(idx&63) }
 	clrBit := func(bs []uint64, off, idx int) { bs[off+(idx>>6)] &^= uint64(1) << uint(idx&63) }
@@ -738,11 +847,13 @@ func computeDeadPtrSpillsAtSites(
 	unwindKeep := make([]uint64, fWords)
 	if len(unwindBlks) > 0 {
 		markUnwindUse := func(u mir.ValueID) {
-			if fidx, ok := fl.SpillField[resolveBase(u)]; ok {
-				if fi, ok2 := ptrFieldIdx[fidx]; ok2 {
-					setBit(unwindKeep, 0, fi)
+			forEachLeaf(u, func(leaf mir.ValueID) {
+				if fidx, ok := fl.SpillField[leaf]; ok {
+					if fi, ok2 := ptrFieldIdx[fidx]; ok2 {
+						setBit(unwindKeep, 0, fi)
+					}
 				}
-			}
+			})
 		}
 		for ub := range unwindBlks {
 			bi := int(ub)
@@ -796,31 +907,39 @@ func computeDeadPtrSpillsAtSites(
 				args := orig.ValueArgs(vid)
 				for pi, pred := range b.Preds {
 					if pi < len(args) && int(pred) >= 0 && int(pred) < nBlks {
-						if ci, ok := candIdx[resolveBase(args[pi])]; ok {
-							phiEdges = append(phiEdges, phiEdge{pred: int(pred), cidx: ci})
-						}
+						forEachLeaf(args[pi], func(leaf mir.ValueID) {
+							if ci, ok := candIdx[leaf]; ok {
+								phiEdges = append(phiEdges, phiEdge{pred: int(pred), cidx: ci})
+							}
+						})
 					}
 				}
 				continue
 			}
 			for _, u := range orig.ValueArgs(vid) {
-				if ci, ok := candIdx[resolveBase(u)]; ok && !hasBit(blkDef, off, ci) {
-					setBit(blkUse, off, ci)
-				}
+				forEachLeaf(u, func(leaf mir.ValueID) {
+					if ci, ok := candIdx[leaf]; ok && !hasBit(blkDef, off, ci) {
+						setBit(blkUse, off, ci)
+					}
+				})
 			}
 			if ci, ok := candIdx[vid]; ok {
 				setBit(blkDef, off, ci)
 			}
 		}
 		if b.Cond != mir.NoValue {
-			if ci, ok := candIdx[resolveBase(b.Cond)]; ok && !hasBit(blkDef, off, ci) {
-				setBit(blkUse, off, ci)
-			}
+			forEachLeaf(b.Cond, func(leaf mir.ValueID) {
+				if ci, ok := candIdx[leaf]; ok && !hasBit(blkDef, off, ci) {
+					setBit(blkUse, off, ci)
+				}
+			})
 		}
 		if b.RetVal != mir.NoValue {
-			if ci, ok := candIdx[resolveBase(b.RetVal)]; ok && !hasBit(blkDef, off, ci) {
-				setBit(blkUse, off, ci)
-			}
+			forEachLeaf(b.RetVal, func(leaf mir.ValueID) {
+				if ci, ok := candIdx[leaf]; ok && !hasBit(blkDef, off, ci) {
+					setBit(blkUse, off, ci)
+				}
+			})
 		}
 	}
 
@@ -864,14 +983,18 @@ func computeDeadPtrSpillsAtSites(
 		b := &orig.Blocks[bi]
 		copy(live, liveOut[bi*nWords:(bi+1)*nWords])
 		if b.Cond != mir.NoValue {
-			if ci, ok := candIdx[resolveBase(b.Cond)]; ok {
-				setBit(live, 0, ci)
-			}
+			forEachLeaf(b.Cond, func(leaf mir.ValueID) {
+				if ci, ok := candIdx[leaf]; ok {
+					setBit(live, 0, ci)
+				}
+			})
 		}
 		if b.RetVal != mir.NoValue {
-			if ci, ok := candIdx[resolveBase(b.RetVal)]; ok {
-				setBit(live, 0, ci)
-			}
+			forEachLeaf(b.RetVal, func(leaf mir.ValueID) {
+				if ci, ok := candIdx[leaf]; ok {
+					setBit(live, 0, ci)
+				}
+			})
 		}
 		for pos := len(b.Values) - 1; pos >= 0; pos-- {
 			vid := b.Values[pos]
@@ -900,9 +1023,11 @@ func computeDeadPtrSpillsAtSites(
 				liveFieldsAtSite[vid] = fm
 			}
 			for _, u := range orig.ValueArgs(vid) {
-				if ci, ok := candIdx[resolveBase(u)]; ok {
-					setBit(live, 0, ci)
-				}
+				forEachLeaf(u, func(leaf mir.ValueID) {
+					if ci, ok := candIdx[leaf]; ok {
+						setBit(live, 0, ci)
+					}
+				})
 			}
 		}
 	}
