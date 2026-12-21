@@ -17,15 +17,15 @@ import (
 // callbacks passed to OpForeignCall) on DWARF-EH targets.
 //
 // Performance contract:
+//   - Zero-callback fast path (!unit.HasCCallback && no local callbacks): emits
+//     LITERAL ZERO extra instructions, globals, branches, or cold trampolines.
 //   - On normal C libraries with unwind tables (macOS libSystem/dylibs, Linux
-//     glibc/.so), __llgo2_c_fence_enabled stays 0: the hot path executes only a
-//     single predicted-not-taken branch (~0.3ns) and calls C directly with zero
-//     setjmp, zero extra stack allocas, and zero register-allocation impact.
+//     glibc/.so) when callbacks ARE registered, safe call sites execute zero
+//     setjmp via per-site epoch-validated token checks.
 //   - On no-.eh_frame libraries (Alpine musl bsearch/qsort, -fno-unwind-tables
 //     .so/.dylib, no-.cfi_* asm) or C++ noexcept frames, __llgo2_c_fence_enable's
-//     auto-probe flips __llgo2_c_fence_enabled = 1 and routes blocking C calls
-//     through out-of-line cold __llgo2_c_fence_call trampolines identically across
-//     LLVM, Kova, and Tier-0 backends.
+//     auto-probe routes unsafe blocking C calls through out-of-line cold
+//     __llgo2_c_fence_call trampolines identically across LLVM, Kova, and Tier-0.
 func lowerCFenceInPlace(l *opsLowerer) {
 	if l == nil || l.unit == nil || !l.ti.useDwarfEH {
 		return
@@ -233,6 +233,7 @@ func lowerCFenceInPlace(l *opsLowerer) {
 	}
 
 	needRewriteFunc := make([]bool, origFuncCount)
+	hasBlockingForeign := make([]bool, origFuncCount)
 	for fi := 0; fi < origFuncCount; fi++ {
 		fn := out.Funcs[fi]
 		if fn == nil || len(fn.Blocks) == 0 {
@@ -244,7 +245,7 @@ func lowerCFenceInPlace(l *opsLowerer) {
 				continue
 			}
 			if isFenceWrapForeign(v) {
-				needRewriteFunc[fi] = true
+				hasBlockingForeign[fi] = true
 			}
 			origArgs := fn.ValueArgs(mir.ValueID(vi))
 			nData := len(origArgs)
@@ -298,6 +299,19 @@ func lowerCFenceInPlace(l *opsLowerer) {
 				argSubs[argSubKey{fi, mir.ValueID(vi), k}] = fvSym
 				needRewriteFunc[fi] = true
 			}
+		}
+	}
+
+	// Whole-program zero-overhead gate: when neither the whole build graph nor
+	// this unit registers any C->Go callback, C cannot call back into Go to
+	// panic() or runtime.Goexit(), so blocking C calls need ZERO fence code.
+	needFence := out.HasCCallback || hasCCallback
+	if !needFence {
+		return
+	}
+	for fi := 0; fi < origFuncCount; fi++ {
+		if hasBlockingForeign[fi] {
+			needRewriteFunc[fi] = true
 		}
 	}
 

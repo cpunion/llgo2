@@ -1,12 +1,16 @@
 package obj
 
 import (
+	"debug/elf"
 	"debug/pe"
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/xgo-dev/llgo2/internal/llvmtool"
 )
 
 func TestExtractAndEmitWindowsPEObjPCLN(t *testing.T) {
@@ -163,5 +167,151 @@ func TestDWARFInlTreeExtractAndEncodeRoundTrip(t *testing.T) {
 	}
 	if !foundStream {
 		t.Fatalf("missing encoded demo.outer")
+	}
+}
+
+func TestELFPCLNPICSharedRelocations(t *testing.T) {
+	clang, err := exec.LookPath("clang")
+	if err != nil {
+		t.Skip("clang not available")
+	}
+	lldPath, _ := llvmtool.FindTool("ld.lld")
+
+	cases := []struct {
+		name      string
+		goarch    string
+		triple    string
+		funcSects bool
+	}{
+		{"amd64_func_sections", "amd64", "x86_64-unknown-linux-gnu", true},
+		{"amd64_single_text", "amd64", "x86_64-unknown-linux-gnu", false},
+		{"arm64_func_sections", "arm64", "aarch64-unknown-linux-gnu", true},
+		{"arm64_single_text", "arm64", "aarch64-unknown-linux-gnu", false},
+	}
+
+	const cSrc = `
+int go_add_exp(int a, int b) __asm__("_cgoexp_d02e2363cc11_GoAdd");
+int go_hidden(int x) __asm__("demo.HiddenFn") __attribute__((visibility("hidden")));
+int go_defvis(int x) __asm__("os.executablePath");
+
+#line 10 "lib.go"
+int go_hidden(int x) {
+	return x * 2 + 1;
+}
+
+#line 20 "lib.go"
+int go_add_exp(int a, int b) {
+	return go_hidden(a) + b;
+}
+
+#line 30 "lib.go"
+int go_defvis(int x) {
+	return x + 7;
+}
+`
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			srcPath := filepath.Join(tmp, "lib.c")
+			objPath := filepath.Join(tmp, "lib.o")
+			if err := os.WriteFile(srcPath, []byte(cSrc), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			ccArgs := []string{"--target=" + tc.triple, "-fPIC", "-O2", "-gdwarf-4", "-c", srcPath, "-o", objPath}
+			if tc.funcSects {
+				ccArgs = append(ccArgs, "-ffunction-sections")
+			}
+			if out, cerr := exec.Command(clang, ccArgs...).CombinedOutput(); cerr != nil {
+				t.Skipf("clang does not support %s: %v\n%s", tc.triple, cerr, string(out))
+			}
+
+			pclnObj, replaces, err := EnsurePCLNObj(objPath, "linux", tc.goarch, tc.triple, tmp)
+			if err != nil {
+				t.Fatalf("EnsurePCLNObj failed: %v", err)
+			}
+			if !replaces || pclnObj == "" {
+				t.Fatalf("expected embedded ELF replacement object, got replaces=%v path=%q", replaces, pclnObj)
+			}
+
+			ef, err := elf.Open(pclnObj)
+			if err != nil {
+				t.Fatalf("elf.Open(%s): %v", pclnObj, err)
+			}
+			defer ef.Close()
+
+			esyms, err := ef.Symbols()
+			if err != nil {
+				t.Fatalf("ef.Symbols(): %v", err)
+			}
+			wantAddr := make(map[string]struct {
+				sect elf.SectionIndex
+				val  uint64
+			})
+			for _, s := range esyms {
+				if s.Name == "_cgoexp_d02e2363cc11_GoAdd" || s.Name == "demo.HiddenFn" || s.Name == "os.executablePath" {
+					wantAddr[s.Name] = struct {
+						sect elf.SectionIndex
+						val  uint64
+					}{sect: s.Section, val: s.Value}
+				}
+			}
+			if len(wantAddr) != 3 {
+				t.Fatalf("expected all 3 test symbols in ELF symtab, got %+v", wantAddr)
+			}
+
+			pclnRelaCount := 0
+			matchedTargets := make(map[string]bool)
+			for _, rsec := range ef.Sections {
+				if rsec.Type != elf.SHT_RELA || rsec.Name != ".rela.llgo2_pcln" {
+					continue
+				}
+				pclnRelaCount++
+				rdata, err := rsec.Data()
+				if err != nil {
+					t.Fatal(err)
+				}
+				for off := 0; off+24 <= len(rdata); off += 24 {
+					rOff := binary.LittleEndian.Uint64(rdata[off : off+8])
+					rInfo := binary.LittleEndian.Uint64(rdata[off+8 : off+16])
+					rAdd := int64(binary.LittleEndian.Uint64(rdata[off+16 : off+24]))
+					symIdx := int(elf.R_SYM64(rInfo))
+					if symIdx <= 0 || symIdx-1 >= len(esyms) {
+						t.Fatalf("invalid symIdx %d in %s", symIdx, rsec.Name)
+					}
+					sym := esyms[symIdx-1]
+					bind := elf.ST_BIND(sym.Info)
+					vis := elf.ST_VISIBILITY(sym.Other)
+					if bind != elf.STB_LOCAL && vis != elf.STV_HIDDEN && vis != elf.STV_INTERNAL {
+						t.Fatalf("PIC violation in %s: PC-relative reloc at off=%d targets interposable global symbol %q (bind=%v vis=%v)",
+							rsec.Name, rOff, sym.Name, bind, vis)
+					}
+					if rOff == 0 {
+						resolvedVal := uint64(int64(sym.Value) + rAdd)
+						for name, wa := range wantAddr {
+							if sym.Section == wa.sect && resolvedVal == wa.val {
+								matchedTargets[name] = true
+							}
+						}
+					}
+				}
+			}
+			if pclnRelaCount < 3 {
+				t.Fatalf("expected >= 3 .rela.llgo2_pcln sections, got %d", pclnRelaCount)
+			}
+			for name := range wantAddr {
+				if !matchedTargets[name] {
+					t.Fatalf("llgo2_pcln missing resolved entry for %q (matched=%+v)", name, matchedTargets)
+				}
+			}
+
+			// Verify actual ELF -shared linking succeeds with ld.lld (rejects non-PIC relocs identically to GNU ld).
+			if lldPath != "" {
+				soPath := filepath.Join(tmp, "out.so")
+				if out, lerr := exec.Command(lldPath, "-shared", "-o", soPath, pclnObj).CombinedOutput(); lerr != nil {
+					t.Fatalf("ld.lld -shared failed on %s (%s): %v\n%s", tc.name, pclnObj, lerr, string(out))
+				}
+			}
+		})
 	}
 }

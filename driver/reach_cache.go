@@ -12,7 +12,7 @@ import (
 	"github.com/xgo-dev/llgo2/mir/coro"
 )
 
-const reachCacheMagic = "LREACH03"
+const reachCacheMagic = "LREACH04"
 
 type cachedPkgReachMeta struct {
 	impPath       string
@@ -27,6 +27,7 @@ type cachedPkgReachMeta struct {
 
 type cachedReachPlan struct {
 	pruneReflect     bool
+	hasCCallback     bool
 	runtimeInitFlags uint8
 	maySuspendFP     string
 	allInitSyms      []string
@@ -107,6 +108,11 @@ func computeReachCacheKey(targetFP string, optLevel uint8, sharedStd bool, pkgs 
 	writeStr(pkg.Path)
 	writeStr(pkg.Name)
 	if pkg.HasInit {
+		writeU32(1)
+	} else {
+		writeU32(0)
+	}
+	if pkgHasHIRCCallback(pkg) {
 		writeU32(1)
 	} else {
 		writeU32(0)
@@ -235,9 +241,10 @@ func computeReachCacheKey(targetFP string, optLevel uint8, sharedStd bool, pkgs 
 	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
-func buildReachPlanFromReport(pkgs []*PackageFiles, hirReaders map[string]*hir.Reader, reachRep *reach.Report, pruneReflect bool, maySuspendIdx *coro.MaySuspendIndex, ifaceEscFP map[string]string, allInitSyms []string, entryPath string) *cachedReachPlan {
+func buildReachPlanFromReport(pkgs []*PackageFiles, hirReaders map[string]*hir.Reader, reachRep *reach.Report, pruneReflect bool, hasCCallback bool, maySuspendIdx *coro.MaySuspendIndex, ifaceEscFP map[string]string, allInitSyms []string, entryPath string) *cachedReachPlan {
 	plan := &cachedReachPlan{
 		pruneReflect:     pruneReflect,
+		hasCCallback:     hasCCallback,
 		runtimeInitFlags: reachRep.RuntimeInitFlags(),
 		maySuspendFP:     "",
 		allInitSyms:      append([]string(nil), allInitSyms...),
@@ -295,11 +302,14 @@ func encodeReachPlan(p *cachedReachPlan) []byte {
 		writeU32(uint32(len(s)))
 		buf.WriteString(s)
 	}
+	var planFlags byte
 	if p.pruneReflect {
-		buf.WriteByte(1)
-	} else {
-		buf.WriteByte(0)
+		planFlags |= 1
 	}
+	if p.hasCCallback {
+		planFlags |= 2
+	}
+	buf.WriteByte(planFlags)
 	buf.WriteByte(p.runtimeInitFlags)
 	writeStr(p.maySuspendFP)
 	writeU32(uint32(len(p.allInitSyms)))
@@ -379,7 +389,7 @@ func decodeReachPlan(data []byte) (*cachedReachPlan, bool) {
 		return s, true
 	}
 
-	pr, ok := readByte()
+	planFlags, ok := readByte()
 	if !ok {
 		return nil, false
 	}
@@ -472,7 +482,8 @@ func decodeReachPlan(data []byte) (*cachedReachPlan, bool) {
 	}
 
 	return &cachedReachPlan{
-		pruneReflect:     pr != 0,
+		pruneReflect:     (planFlags & 1) != 0,
+		hasCCallback:     (planFlags & 2) != 0,
 		runtimeInitFlags: rtFlags,
 		maySuspendFP:     msFP,
 		allInitSyms:      allInit,

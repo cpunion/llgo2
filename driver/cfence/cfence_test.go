@@ -1,4 +1,4 @@
-package driver
+package cfence
 
 import (
 	"os"
@@ -151,9 +151,9 @@ int run_safe(void) { return safe_a_add(1, 2); }
 
 	// Verify metadata .o compiles cleanly and caches.
 	cacheDir := filepath.Join(tmp, "cache")
-	metaObj, cleanup, err := buildStaticCFenceMetadataObj(spec, cacheDir, []string{callerObj}, "", extraLibs)
+	metaObj, cleanup, err := BuildStaticMetadataObj(spec, cacheDir, []string{callerObj}, "", extraLibs)
 	if err != nil {
-		t.Fatalf("buildStaticCFenceMetadataObj failed: %v", err)
+		t.Fatalf("BuildStaticMetadataObj failed: %v", err)
 	}
 	defer cleanup()
 	if metaObj == "" {

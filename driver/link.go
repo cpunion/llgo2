@@ -11,6 +11,7 @@ import (
 
 	"github.com/xgo-dev/llgo2/backend"
 	"github.com/xgo-dev/llgo2/cabi"
+	"github.com/xgo-dev/llgo2/driver/cfence"
 	"github.com/xgo-dev/llgo2/driver/native"
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/hir"
@@ -50,16 +51,18 @@ func collectNativeFiles(dir string) map[string][]byte {
 	return out
 }
 
-func linkObjectsForTarget(spec *target.Spec, cacheDir string, objs []string, runtimeC string, extraLibs []string, outputPath string) error {
+func linkObjectsForTarget(spec *target.Spec, cacheDir string, objs []string, runtimeC string, extraLibs []string, outputPath string, hasCCallback bool) error {
 	if spec != nil && spec.IsWasm() {
 		return linkWasmTarget(spec, objs, runtimeC, extraLibs, outputPath)
 	}
 	if spec != nil && spec.Embedded {
 		return linkEmbeddedTarget(spec, objs, runtimeC, extraLibs, outputPath)
 	}
-	if metaObj, cleanupMeta, merr := buildStaticCFenceMetadataObj(spec, cacheDir, objs, runtimeC, extraLibs); merr == nil && metaObj != "" {
-		defer cleanupMeta()
-		objs = append(append([]string(nil), objs...), metaObj)
+	if hasCCallback {
+		if metaObj, cleanupMeta, merr := cfence.BuildStaticMetadataObj(spec, cacheDir, objs, runtimeC, extraLibs); merr == nil && metaObj != "" {
+			defer cleanupMeta()
+			objs = append(append([]string(nil), objs...), metaObj)
+		}
 	}
 	if spec != nil && spec.GOOS == "darwin" && (spec.GOARCH == "arm64" || spec.GOARCH == "amd64") {
 		needsClangDriver := false
@@ -750,10 +753,12 @@ func linkCArchive(objs []string, runtimeObj, outputPath string, exports []string
 	return nil
 }
 
-func linkCShared(spec *target.Spec, objs []string, runtimeObj string, extraLibs []string, outputPath string) error {
-	if metaObj, cleanupMeta, merr := buildStaticCFenceMetadataObj(spec, "", objs, runtimeObj, extraLibs); merr == nil && metaObj != "" {
-		defer cleanupMeta()
-		objs = append(append([]string(nil), objs...), metaObj)
+func linkCShared(spec *target.Spec, objs []string, runtimeObj string, extraLibs []string, outputPath string, hasCCallback bool) error {
+	if hasCCallback {
+		if metaObj, cleanupMeta, merr := cfence.BuildStaticMetadataObj(spec, "", objs, runtimeObj, extraLibs); merr == nil && metaObj != "" {
+			defer cleanupMeta()
+			objs = append(append([]string(nil), objs...), metaObj)
+		}
 	}
 	var args []string
 	if spec != nil && spec.GOOS == "darwin" {

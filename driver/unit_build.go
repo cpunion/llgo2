@@ -32,10 +32,11 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		reader = &localReader
 	}
 	unit := &backend.Unit{
-		PkgPath: reader.Pkg.Path,
-		Target:  spec,
-		Types:   reader.Pkg.Types,
-		Strings: reader.Pkg.Strings,
+		PkgPath:      reader.Pkg.Path,
+		Target:       spec,
+		Types:        reader.Pkg.Types,
+		Strings:      reader.Pkg.Strings,
+		HasCCallback: extra.hasCCallback,
 	}
 	if len(reader.Pkg.Files) > 0 {
 		unit.Files = make([]string, len(reader.Pkg.Files))

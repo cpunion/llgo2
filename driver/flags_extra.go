@@ -29,6 +29,7 @@ type unitBuildExtra struct {
 	stringOverrides            []pkgStringOverride
 	maySuspendExt              *coro.ExternalMaySuspend
 	disableExportedIfaceEscape bool
+	hasCCallback               bool
 }
 
 // LDFlagsSpec holds parsed Go -ldflags options supported by llgo2.

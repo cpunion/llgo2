@@ -67,6 +67,16 @@ static void _llgo2_c_fence_do_longjmp(void* _jb) { longjmp(*(jmp_buf*)_jb, 1); }
 // call the underlying C function directly in registers without packing/unpacking
 // a `void *v` frame struct.
 func RewriteCgo2C(src string) (string, map[string]DirectCgoFunc) {
+	return RewriteCgo2CWithOptions(src, false, nil)
+}
+
+// RewriteCgo2CWithOptions parses `*.cgo2.c` and appends direct C-ABI entry
+// points. When enableFence is false (programs with zero C->Go callbacks), ZERO
+// unwind-fence checks, globals, or setjmp trampolines are emitted, preserving
+// full ThinLTO inlining and literal 0 fast-path overhead. Even when enableFence
+// is true, functions listed in noCallback (`#cgo nocallback`) or the pure-leaf
+// nonblocking allowlist omit fence wrappers completely.
+func RewriteCgo2CWithOptions(src string, enableFence bool, noCallback map[string]bool) (string, map[string]DirectCgoFunc) {
 	funcs := make(map[string]DirectCgoFunc)
 	// Strip any prior appended block so re-running is idempotent.
 	if idx := strings.Index(src, cgo2DirectMarker); idx >= 0 {
@@ -74,10 +84,9 @@ func RewriteCgo2C(src string) (string, map[string]DirectCgoFunc) {
 	}
 
 	lines := strings.Split(src, "\n")
-	var appended strings.Builder
-	appended.WriteString(cgo2DirectMarker)
-	appended.WriteString(cgo2FencePreamble)
+	var bodies strings.Builder
 	emitted := 0
+	anyFence := false
 
 	for i := 0; i < len(lines); i++ {
 		if strings.TrimSpace(lines[i]) != "CGO_NO_SANITIZE_THREAD" {
@@ -128,12 +137,16 @@ func RewriteCgo2C(src string) (string, map[string]DirectCgoFunc) {
 		}
 
 		fnBody := lines[bodyStart+1 : bodyEnd]
-		info, code, ok := buildDirectCWrapper(cgoSym, cName, isErrno, fnBody)
+		useFence := enableFence && !noCallback[cName] && !directive.IsAllowlistedNonBlockingC(cName)
+		info, code, ok := buildDirectCWrapper(cgoSym, cName, isErrno, fnBody, useFence)
 		if ok {
 			funcs[cgoSym] = info
-			appended.WriteString(code)
-			appended.WriteByte('\n')
+			bodies.WriteString(code)
+			bodies.WriteByte('\n')
 			emitted++
+			if useFence {
+				anyFence = true
+			}
 		}
 		i = bodyEnd
 	}
@@ -141,6 +154,12 @@ func RewriteCgo2C(src string) (string, map[string]DirectCgoFunc) {
 	if emitted == 0 {
 		return src, funcs
 	}
+	var appended strings.Builder
+	appended.WriteString(cgo2DirectMarker)
+	if anyFence {
+		appended.WriteString(cgo2FencePreamble)
+	}
+	appended.WriteString(bodies.String())
 	return src + appended.String(), funcs
 }
 
@@ -154,7 +173,7 @@ func parseCgoSymName(sym string) (cName string, isErrno bool, ok bool) {
 	return "", false, false
 }
 
-func buildDirectCWrapper(cgoSym, cName string, isErrno bool, body []string) (DirectCgoFunc, string, bool) {
+func buildDirectCWrapper(cgoSym, cName string, isErrno bool, body []string, useFence bool) (DirectCgoFunc, string, bool) {
 	var paramDecls []string
 	var retDecl string
 	inStruct := false
@@ -295,8 +314,6 @@ func buildDirectCWrapper(cgoSym, cName string, isErrno bool, body []string) (Dir
 			sb.WriteString(indent + "return _cgo_r;\n")
 		}
 	}
-
-	useFence := !directive.IsAllowlistedNonBlockingC(cName)
 
 	if useFence {
 		var argNames []string

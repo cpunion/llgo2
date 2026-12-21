@@ -80,6 +80,11 @@ func Add(a, b int) int {
 	if len(res.ObjFiles) < 1 {
 		t.Fatalf("expected compiled C wrapper .o files, got %d", len(res.ObjFiles))
 	}
+	for _, sf := range res.GoSources {
+		if containsStr(sf.Src, "_llgo2_register_cgo_cb_tramp") {
+			t.Fatalf("callback-free cgo package unexpectedly registered cgo callback trampoline in %s", sf.Name)
+		}
+	}
 }
 
 func TestProcessClassicCgoConcurrentCache(t *testing.T) {
@@ -361,5 +366,57 @@ func f(p *_Ctype_char) {
 	got := RewriteCgo1Go(in)
 	if !containsStr(got, "var _ = _cgo_unsafe.Pointer(nil)") {
 		t.Fatalf("RewriteCgo1Go failed to pin unused _cgo_unsafe:\n%s", got)
+	}
+}
+
+func TestRewriteCgo2CZeroOverheadWhenFenceDisabled(t *testing.T) {
+	csrc := `
+CGO_NO_SANITIZE_THREAD
+void
+_cgo_demo_Cfunc_hot_work(void *v)
+{
+	struct {
+		int p0;
+		int r;
+	} * _cgo_a = v;
+	_cgo_tsan_acquire();
+	_cgo_a->r = hot_work(_cgo_a->p0);
+	_cgo_tsan_release();
+}
+
+CGO_NO_SANITIZE_THREAD
+void
+_cgo_demo_Cfunc_cb_work(void *v)
+{
+	struct {
+		int p0;
+		int r;
+	} * _cgo_a = v;
+	_cgo_tsan_acquire();
+	_cgo_a->r = cb_work(_cgo_a->p0);
+	_cgo_tsan_release();
+}
+`
+	// 1. enableFence=false (normal callback-free program): LITERAL ZERO fence preamble/branches/setjmp!
+	noFence, funcs0 := RewriteCgo2CWithOptions(csrc, false, nil)
+	if len(funcs0) != 2 {
+		t.Fatalf("expected 2 direct funcs, got %d", len(funcs0))
+	}
+	for _, forbidden := range []string{"LLGO2_CGO_HAS_FENCE", "_llgo2_site_", "_llgo2_fence_", "__llgo2_c_fence_safe_token", "setjmp"} {
+		if containsStr(noFence, forbidden) {
+			t.Fatalf("enableFence=false unexpectedly emitted %q:\n%s", forbidden, noFence)
+		}
+	}
+
+	// 2. enableFence=true with #cgo nocallback hot_work: only cb_work gets fenced; hot_work stays 0-overhead!
+	withFence, funcs1 := RewriteCgo2CWithOptions(csrc, true, map[string]bool{"hot_work": true})
+	if len(funcs1) != 2 {
+		t.Fatalf("expected 2 direct funcs, got %d", len(funcs1))
+	}
+	if !containsStr(withFence, "_llgo2_fence__cgo_demo_Cfunc_cb_work") {
+		t.Fatalf("expected fence wrapper for cb_work:\n%s", withFence)
+	}
+	if containsStr(withFence, "_llgo2_fence__cgo_demo_Cfunc_hot_work") || containsStr(withFence, "_llgo2_site__cgo_demo_Cfunc_hot_work") {
+		t.Fatalf("#cgo nocallback hot_work must not emit fence wrapper:\n%s", withFence)
 	}
 }

@@ -1399,3 +1399,216 @@ func main() {
 	}
 }
 
+// TestM50SharedCacheAndCrossPkgCallbackGating verifies:
+//  1. A callback-free program sharing a build cache emits LITERAL ZERO fence
+//     symbols ($cfence, _llgo2_fence_, __llgo2_c_fence_check_site) in the binary.
+//  2. Rebuilding with the SAME shared cache and the SAME callback-free helper
+//     package imported by a main package that declares //export propagates
+//     whole-program HasCCallback into the helper package (zero stale cache hits)
+//     and cleanly recovers a panic across a -fno-unwind-tables dylib.
+func TestM50SharedCacheAndCrossPkgCallbackGating(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("cross-pkg cfence cache gating test targets darwin/linux")
+	}
+	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	sharedCache := filepath.Join(tmp, "cache")
+	libExt := ".so"
+	if runtime.GOOS == "darwin" {
+		libExt = ".dylib"
+	}
+
+	cSrc := filepath.Join(tmp, "xpkg_nofde.c")
+	if err := os.WriteFile(cSrc, []byte(`
+int xpkg_add(int a, int b) { return a + b; }
+void xpkg_invoke(void (*cb)(void)) { cb(); }
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	libPath := filepath.Join(tmp, "libxpkg_nofde"+libExt)
+	ccArgs := []string{
+		"-shared", "-O2", "-fPIC",
+		"-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-exceptions", "-fomit-frame-pointer",
+		"-o", libPath, cSrc,
+	}
+	if runtime.GOOS == "darwin" {
+		ccArgs = append([]string{"-install_name", "@rpath/libxpkg_nofde.dylib"}, ccArgs...)
+	}
+	if out, err := exec.Command("clang", ccArgs...).CombinedOutput(); err != nil {
+		t.Fatalf("clang build libxpkg_nofde failed: %v\n%s", err, string(out))
+	}
+
+	modDir := filepath.Join(tmp, "mod")
+	if err := os.MkdirAll(filepath.Join(modDir, "cwrap"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(modDir, "cmd", "nocb"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(modDir, "cmd", "withcb"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/m50xpkg\n\ngo 1.25\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Helper package has ZERO callbacks of its own, only CGo + //go:linkname C calls.
+	cwrapSrc := strings.ReplaceAll(`package cwrap
+
+/*
+#cgo LDFLAGS: -L__LIBDIR__ -Wl,-rpath,__LIBDIR__ -lxpkg_nofde
+extern int xpkg_add(int a, int b);
+extern void xpkg_invoke(void (*cb)(void));
+static void call_ptr(void *fn) { xpkg_invoke((void (*)(void))fn); }
+*/
+import "C"
+import "unsafe"
+
+//go:linkname lnAdd C.xpkg_add
+func lnAdd(a, b int32) int32
+
+//go:linkname lnInvokeRaw C.xpkg_invoke
+func lnInvokeRaw(cb unsafe.Pointer)
+
+func AddCgo(a, b int) int { return int(C.xpkg_add(C.int(a), C.int(b))) }
+func AddLN(a, b int) int  { return int(lnAdd(int32(a), int32(b))) }
+func InvokeCgo(cb unsafe.Pointer) { C.call_ptr(cb) }
+func InvokeLN(cb unsafe.Pointer)  { lnInvokeRaw(cb) }
+`, "__LIBDIR__", tmp)
+	if err := os.WriteFile(filepath.Join(modDir, "cwrap", "cwrap.go"), []byte(cwrapSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// App 1: ZERO callbacks anywhere in the build graph.
+	nocbSrc := `package main
+import (
+	"fmt"
+	"example.com/m50xpkg/cwrap"
+)
+func main() {
+	fmt.Println("NOCB", cwrap.AddCgo(19, 23), cwrap.AddLN(20, 22))
+}
+`
+	if err := os.WriteFile(filepath.Join(modDir, "cmd", "nocb", "main.go"), []byte(nocbSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// App 2: Imports the SAME cwrap package and registers a //export callback in main.
+	withcbSrc := `package main
+
+/*
+extern void xpkgGoPanic(void);
+static void* get_cb(void) { return (void*)xpkgGoPanic; }
+*/
+import "C"
+import (
+	"fmt"
+	"unsafe"
+	"example.com/m50xpkg/cwrap"
+)
+
+//export xpkgGoPanic
+func xpkgGoPanic() {
+	panic("xpkg-boom")
+}
+
+//go:noinline
+func callAndRecover(fn func()) (rec any) {
+	defer func() { rec = recover() }()
+	fn()
+	return nil
+}
+
+func main() {
+	cb := unsafe.Pointer(C.get_cb())
+	r1 := callAndRecover(func() { cwrap.InvokeCgo(cb) })
+	r2 := callAndRecover(func() { cwrap.InvokeLN(cb) })
+	if r1 != "xpkg-boom" || r2 != "xpkg-boom" {
+		panic(fmt.Sprintf("unexpected recover: r1=%v r2=%v", r1, r2))
+	}
+	fmt.Println("WITHCB_OK", cwrap.AddCgo(10, 32), cwrap.AddLN(21, 21))
+}
+`
+	if err := os.WriteFile(filepath.Join(modDir, "cmd", "withcb", "main.go"), []byte(withcbSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	be, err := llvm.New(spec, backend.OptO2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer be.Close()
+
+	// 1. Build & run callback-free app first (populates sharedCache with unfenced cwrap).
+	binNoCB := filepath.Join(tmp, "app_nocb")
+	if _, err := driver.BuildModule(driver.BuildModuleRequest{
+		ModuleDir:  modDir,
+		EntryPkg:   "./cmd/nocb",
+		GOROOT:     runtime.GOROOT(),
+		Target:     spec,
+		Backend:    be,
+		Opts:       backend.Options{OptLevel: backend.OptO2, EmitObject: true},
+		CacheDir:   sharedCache,
+		RuntimeC:   filepath.Join("..", "..", "runtime", "c", "llgo2_rt.c"),
+		OutputPath: binNoCB,
+	}); err != nil {
+		t.Fatalf("BuildModule(nocb): %v", err)
+	}
+	if out, err := exec.Command(binNoCB).CombinedOutput(); err != nil || !strings.Contains(string(out), "NOCB 42 42") {
+		t.Fatalf("run app_nocb failed: err=%v\n%s", err, string(out))
+	}
+	if nmOut, err := exec.Command("nm", binNoCB).CombinedOutput(); err == nil {
+		nms := string(nmOut)
+		for _, forbidden := range []string{"$cfence", "_llgo2_fence_", "__llgo2_c_fence_check_site", "__llgo2_c_fence_push"} {
+			if strings.Contains(nms, forbidden) {
+				t.Fatalf("callback-free binary unexpectedly contains fence symbol %q", forbidden)
+			}
+		}
+	}
+
+	// 2. Build & run callback-enabled app sharing the EXACT same cache!
+	binWithCB := filepath.Join(tmp, "app_withcb")
+	if _, err := driver.BuildModule(driver.BuildModuleRequest{
+		ModuleDir:  modDir,
+		EntryPkg:   "./cmd/withcb",
+		GOROOT:     runtime.GOROOT(),
+		Target:     spec,
+		Backend:    be,
+		Opts:       backend.Options{OptLevel: backend.OptO2, EmitObject: true},
+		CacheDir:   sharedCache,
+		RuntimeC:   filepath.Join("..", "..", "runtime", "c", "llgo2_rt.c"),
+		OutputPath: binWithCB,
+	}); err != nil {
+		t.Fatalf("BuildModule(withcb): %v", err)
+	}
+	if out, err := exec.Command(binWithCB).CombinedOutput(); err != nil || !strings.Contains(string(out), "WITHCB_OK 42 42") {
+		t.Fatalf("run app_withcb failed: err=%v\n%s", err, string(out))
+	}
+
+	// 3. Rebuild callback-free app AGAIN with the populated cache -> must STILL have 0 fence symbols!
+	binNoCB2 := filepath.Join(tmp, "app_nocb2")
+	if _, err := driver.BuildModule(driver.BuildModuleRequest{
+		ModuleDir:  modDir,
+		EntryPkg:   "./cmd/nocb",
+		GOROOT:     runtime.GOROOT(),
+		Target:     spec,
+		Backend:    be,
+		Opts:       backend.Options{OptLevel: backend.OptO2, EmitObject: true},
+		CacheDir:   sharedCache,
+		RuntimeC:   filepath.Join("..", "..", "runtime", "c", "llgo2_rt.c"),
+		OutputPath: binNoCB2,
+	}); err != nil {
+		t.Fatalf("BuildModule(nocb2): %v", err)
+	}
+	if nmOut, err := exec.Command("nm", binNoCB2).CombinedOutput(); err == nil {
+		nms := string(nmOut)
+		for _, forbidden := range []string{"$cfence", "_llgo2_fence_", "__llgo2_c_fence_check_site", "__llgo2_c_fence_push"} {
+			if strings.Contains(nms, forbidden) {
+				t.Fatalf("warm callback-free binary unexpectedly pulled fenced symbol %q from shared cache", forbidden)
+			}
+		}
+	}
+}
+

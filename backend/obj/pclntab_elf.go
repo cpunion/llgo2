@@ -194,6 +194,44 @@ func writeAugmentedELFPCLNObj(origPath, goarch string, filePoolBytes []byte, fun
 		return symIdx
 	}
 
+	appendHiddenNoTypeSym := func(symName string, secIdx uint32, val uint64) uint32 {
+		stName := uint32(len(strBytes))
+		strBytes = append(strBytes, symName...)
+		strBytes = append(strBytes, 0)
+		symIdx := uint32(len(symBytes) / 24)
+		var rec [24]byte
+		le.PutUint32(rec[0:4], stName)
+		rec[4] = elf.ST_INFO(elf.STB_GLOBAL, elf.STT_NOTYPE)
+		rec[5] = byte(elf.STV_HIDDEN)
+		le.PutUint16(rec[6:8], uint16(secIdx))
+		le.PutUint64(rec[8:16], val)
+		le.PutUint64(rec[16:24], 0)
+		symBytes = append(symBytes, rec[:]...)
+		return symIdx
+	}
+
+	// Map each section to an existing STB_LOCAL STT_SECTION symbol so PC-relative
+	// relocations in read-only llgo2_pcln never target interposable default-vis
+	// global symbols (e.g. _cgoexp_* under -buildmode=c-shared).
+	secLocalSym := make(map[elf.SectionIndex]uint32)
+	localLimit := symSec.Info
+	totalSyms := uint32(len(symBytes) / 24)
+	if localLimit > totalSyms {
+		localLimit = totalSyms
+	}
+	for si := uint32(1); si < localLimit; si++ {
+		off := int(si) * 24
+		stInfo := symBytes[off+4]
+		if elf.ST_BIND(stInfo) == elf.STB_LOCAL && elf.ST_TYPE(stInfo) == elf.STT_SECTION {
+			shndx := elf.SectionIndex(le.Uint16(symBytes[off+6 : off+8]))
+			if shndx != elf.SHN_UNDEF && shndx < elf.SHN_LORESERVE {
+				if _, exists := secLocalSym[shndx]; !exists {
+					secLocalSym[shndx] = si
+				}
+			}
+		}
+	}
+
 	// File pool section (referenced by each per-function pclnd stream).
 	secF := appendSection(nameF, elf.SHT_PROGBITS, elf.SHF_ALLOC, 0, 0, 4, 0, filePoolBytes)
 	symF := appendHiddenSym(".Lllgo2_pf_"+tag, secF, uint64(len(filePoolBytes)))
@@ -223,11 +261,29 @@ func writeAugmentedELFPCLNObj(origPath, goarch string, filePoolBytes []byte, fun
 		le.PutUint32(eBytes[4:8], fn.size)
 		secE := appendSection(nameE, elf.SHT_PROGBITS, elf.SHF_ALLOC|elf.SHF_LINK_ORDER, uint32(fn.sect), 0, 4, 0, eBytes[:])
 
+		relSymIdx := fn.symIdx
+		relAddend := uint64(0)
+		if symOff := int(fn.symIdx) * 24; symOff >= 0 && symOff+24 <= len(symBytes) {
+			stInfo := symBytes[symOff+4]
+			stOther := symBytes[symOff+5]
+			stVal := le.Uint64(symBytes[symOff+8 : symOff+16])
+			bind := elf.ST_BIND(stInfo)
+			vis := elf.ST_VISIBILITY(stOther)
+			if bind != elf.STB_LOCAL && vis != elf.STV_HIDDEN && vis != elf.STV_INTERNAL {
+				if secSym, ok := secLocalSym[fn.sect]; ok && secSym != 0 {
+					relSymIdx = secSym
+					relAddend = stVal
+				} else {
+					relSymIdx = appendHiddenNoTypeSym(fmt.Sprintf(".Lllgo2_fn_%s_%d", tag, i), uint32(fn.sect), stVal)
+				}
+			}
+		}
+
 		var relaE [48]byte
-		// Offset 0: fn_sym - .
+		// Offset 0: fn_sym - . (PIC-safe non-preemptible target)
 		le.PutUint64(relaE[0:8], 0)
-		le.PutUint64(relaE[8:16], (uint64(fn.symIdx)<<32)|relocPC32)
-		le.PutUint64(relaE[16:24], 0)
+		le.PutUint64(relaE[8:16], (uint64(relSymIdx)<<32)|relocPC32)
+		le.PutUint64(relaE[16:24], relAddend)
 		// Offset 8: symD - (. + 8)
 		le.PutUint64(relaE[24:32], 8)
 		le.PutUint64(relaE[32:40], (uint64(symD)<<32)|relocPC32)

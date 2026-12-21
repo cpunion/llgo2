@@ -181,6 +181,19 @@ void __llgo2_c_cb_unwind(void* raw_state) {
     }
 }
 
+#if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
+typedef struct {
+    int32_t (*fn)(void*);
+    void*   arg;
+    int32_t rc;
+} llgo2_cgocall_tramp_args;
+
+static void llgo2_cgocall_tramp(void* raw) {
+    llgo2_cgocall_tramp_args* a = (llgo2_cgocall_tramp_args*)raw;
+    a->rc = a->fn(a->arg);
+}
+#endif
+
 int32_t __llgo2_cgocall(void* fn, uintptr_t arg) {
     if (!fn) return 0;
     typedef int32_t (*cgo_fn_t)(void*);
@@ -190,22 +203,10 @@ int32_t __llgo2_cgocall(void* fn, uintptr_t arg) {
     }
     int32_t rc = 0;
 #if defined(LLGO2_USE_DWARF_EH) && LLGO2_USE_DWARF_EH
-    if (__builtin_expect(__llgo2_c_fence_enabled != 0, 0)) {
-        llgo2_c_fence fence;
-        llgo2_c_fence* fp __attribute__((cleanup(llgo2_cgocall_fence_cleanup))) = &fence;
-        __llgo2_c_fence_push(&fence, llgo2_cgocall_do_longjmp, __builtin_frame_address(0));
-#ifdef __APPLE__
-        if (__builtin_expect(_setjmp(fence.jb) == 0, 1)) {
-#else
-        if (__builtin_expect(setjmp(fence.jb) == 0, 1)) {
-#endif
-            rc = ((cgo_fn_t)fn)((void*)arg);
-            fp = NULL;
-            __llgo2_c_fence_pop(&fence);
-        } else {
-            fp = NULL;
-            __llgo2_c_fence_rethrow(&fence);
-        }
+    if (__builtin_expect(__llgo2_c_fence_enabled != 0 && __llgo2_c_fence_call_fn != NULL, 0)) {
+        llgo2_cgocall_tramp_args ta = { (cgo_fn_t)fn, (void*)arg, 0 };
+        __llgo2_c_fence_call_fn(llgo2_cgocall_tramp, &ta);
+        rc = ta.rc;
     } else {
         rc = ((cgo_fn_t)fn)((void*)arg);
     }

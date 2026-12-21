@@ -458,16 +458,17 @@ func ShardUnit(unit *Unit) []*Unit {
 		}
 
 		shards[s] = &Unit{
-			PkgPath: unit.PkgPath,
-			Target:  unit.Target,
-			Types:   unit.Types,
-			Strings: unit.Strings,
-			Files:   unit.Files,
-			TypeGC:  unit.TypeGC,
-			Globals: shardGlobals,
-			Decls:   shardDecls,
-			VTables: shardVTables,
-			Funcs:   shardFuncs,
+			PkgPath:      unit.PkgPath,
+			Target:       unit.Target,
+			Types:        unit.Types,
+			Strings:      unit.Strings,
+			Files:        unit.Files,
+			TypeGC:       unit.TypeGC,
+			Globals:      shardGlobals,
+			Decls:        shardDecls,
+			VTables:      shardVTables,
+			Funcs:        shardFuncs,
+			HasCCallback: unit.HasCCallback,
 		}
 	}
 	return shards
