@@ -2,6 +2,11 @@ package kova
 
 import (
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo2/backend"
@@ -165,8 +170,8 @@ func TestFPD015_SmallConstMemzeroInlinesStoresZeroCalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	types := []hir.TypeDesc{
-		{Kind: hir.TypeInvalid},                   // 0
-		{Kind: hir.TypeVoid},                      // 1
+		{Kind: hir.TypeInvalid}, // 0
+		{Kind: hir.TypeVoid},    // 1
 		{Kind: hir.TypeUnsafePtr, Size: 8, Align: 8},
 		{Kind: hir.TypeInt64, Size: 8, Align: 8},
 	}
@@ -306,6 +311,7 @@ func TestFPD015_LocalStackAllocaElidesWBPtrThroughConvert(t *testing.T) {
 //   - an outer disjoint range guard `if op >= 0xe0 && op <= 0xffffff { simd }`
 //   - a range-guarded dense switch `else if op >= 0x45 && op <= 0x48 { switch op { ... } }`
 //   - a trailing switch chain `else { switch op { 0x01..0x04, 0x50..0x52, 0xfc0000 } }`
+//
 // fuses into ONE SINGLE O(1) entry OpSwitch covering the merged dense cluster
 // [0x01..0x52] (disjoint from [0xe0..0xffffff]), with the disjoint outer guard
 // and sparse outlier dispatched strictly on OpSwitch's default path.
@@ -315,11 +321,11 @@ func TestFPD015_ChainedRangeSwitchAndDisjointOuterGuardFuseToSingleOpSwitch(t *t
 		t.Fatal(err)
 	}
 	types := []hir.TypeDesc{
-		{Kind: hir.TypeInvalid},                   // 0
-		{Kind: hir.TypeVoid},                      // 1
-		{Kind: hir.TypeBool, Size: 1, Align: 1},   // 2
-		{Kind: hir.TypeUint32, Size: 4, Align: 4}, // 3
-		{Kind: hir.TypeInt64, Size: 8, Align: 8},  // 4
+		{Kind: hir.TypeInvalid},                             // 0
+		{Kind: hir.TypeVoid},                                // 1
+		{Kind: hir.TypeBool, Size: 1, Align: 1},             // 2
+		{Kind: hir.TypeUint32, Size: 4, Align: 4},           // 3
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},            // 4
 		{Kind: hir.TypePointer, Elem: 3, Size: 8, Align: 8}, // 5: *uint32
 	}
 	typeGC := make([]backend.TypeGCInfo, len(types))
@@ -1049,7 +1055,7 @@ func TestFPD015_ConstantPhiBranchJumpThreading(t *testing.T) {
 		t.Fatalf("missing pkg.constPhiThread")
 	}
 
-	// Follow bb0 false -> bBranch true -> bFast, and verify it reaches OpRet with
+	// 1. Follow bb0 false -> bBranch true -> bFast in emitted KIR and verify it reaches OpRet with
 	// ZERO OpICmp / OpBr (threaded directly past bMid & bChk to bDone!).
 	bb0 := &kf.Blocks[0]
 	b0Term := kf.Insts[bb0.InstStart+bb0.InstCount-1]
@@ -1082,10 +1088,44 @@ func TestFPD015_ConstantPhiBranchJumpThreading(t *testing.T) {
 		}
 		cur = int(term.TyExtra >> 16)
 	}
+
+	// 2. Verify Kova's -O2 arm64 codegen keeps <=3 conditional branches end-to-end.
+	if HasReentrantLibKova("") && runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
+		bk := New(spec)
+		defer bk.Close()
+		res, cerr := bk.CompileUnit(unit, backend.Options{OptLevel: backend.OptO2, EmitObject: true})
+		if cerr != nil {
+			t.Fatalf("kova CompileUnit(-O2): %v", cerr)
+		}
+		objPath := filepath.Join(t.TempDir(), "constphi.o")
+		if err := os.WriteFile(objPath, res.Object, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out, oerr := exec.Command("otool", "-tv", objPath).CombinedOutput()
+		if oerr != nil {
+			t.Fatalf("otool -tv: %v", oerr)
+		}
+		condBr := 0
+		for _, ln := range strings.Split(string(out), "\n") {
+			fields := strings.Fields(ln)
+			if len(fields) < 2 {
+				continue
+			}
+			mnem := fields[1]
+			if mnem == "cbz" || mnem == "cbnz" || mnem == "tbz" || mnem == "tbnz" || strings.HasPrefix(mnem, "b.") {
+				condBr++
+			}
+		}
+		if condBr > 3 {
+			t.Fatalf("FPD-015 violation: expected <=3 conditional branches after Kova constant-phi jump threading, got %d:\n%s", condBr, string(out))
+		}
+	}
 }
 
 // TestFPD015_SwitchChainDoesNotEquateDifferentWidthLoads reproduces P1 #4:
-//   if Load<u32>(p) == 0 ... else if Load<u8>(p) == 1 ... else if Load<u32>(p) == 2 ...
+//
+//	if Load<u32>(p) == 0 ... else if Load<u8>(p) == 1 ... else if Load<u32>(p) == 2 ...
+//
 // Equating Load<u32>(p) and Load<u8>(p) miscompiles *p = 0x00000101.
 // Neither tryEmitSwitchChain nor tryEmitRangeGuardedSwitch may fuse mismatched-width loads.
 func TestFPD015_SwitchChainDoesNotEquateDifferentWidthLoads(t *testing.T) {
@@ -1177,9 +1217,11 @@ func TestFPD015_SwitchChainDoesNotEquateDifferentWidthLoads(t *testing.T) {
 }
 
 // TestFPD015_RangeGuardDoesNotEquateDistinctStructFieldAddrs reproduces P1 #5:
-//   A = struct{ u32, u32 } (field 1 at offset 4)
-//   B = struct{ u64, u32 } (field 1 at offset 8)
-//   if Load<u32>(FieldAddr<A>(p, 1)) >= 10 && Load<u32>(FieldAddr<B>(p, 1)) <= 13 { switch ... }
+//
+//	A = struct{ u32, u32 } (field 1 at offset 4)
+//	B = struct{ u64, u32 } (field 1 at offset 8)
+//	if Load<u32>(FieldAddr<A>(p, 1)) >= 10 && Load<u32>(FieldAddr<B>(p, 1)) <= 13 { switch ... }
+//
 // addrKeyOfPtr MUST NOT equate FieldAddr<A>(p, 1) with FieldAddr<B>(p, 1).
 func TestFPD015_RangeGuardDoesNotEquateDistinctStructFieldAddrs(t *testing.T) {
 	spec, err := target.Resolve("darwin", "arm64", "")

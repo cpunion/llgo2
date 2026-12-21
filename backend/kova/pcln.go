@@ -501,3 +501,129 @@ func buildKovaELFPCLN(objBytes []byte, goarch string, unitFiles []string, fnDebu
 	}
 	return obj.EncodePCLN(outFiles, outFuncs)
 }
+
+const kovaFnDebugMagic uint32 = 0x4742444B // "KDBG" LE
+
+// encodeKovaFnDebug serializes unitFiles and fnDebug into a compact binary
+// blob so Kova Thin-LTO can reconstruct exact LPCLN1 sidecars after emitting
+// native objects in Phase 4.
+func encodeKovaFnDebug(unitFiles []string, fnDebug map[string]*kovaFnDebug) []byte {
+	if len(fnDebug) == 0 {
+		return nil
+	}
+	var buf bytes.Buffer
+	var u32 [4]byte
+	writeU32 := func(v uint32) {
+		binary.LittleEndian.PutUint32(u32[:], v)
+		buf.Write(u32[:])
+	}
+	writeStr := func(s string) {
+		writeU32(uint32(len(s)))
+		buf.WriteString(s)
+	}
+	writeU32(kovaFnDebugMagic)
+	writeU32(1)
+	writeU32(uint32(len(unitFiles)))
+	for _, f := range unitFiles {
+		writeStr(f)
+	}
+	names := make([]string, 0, len(fnDebug))
+	for name := range fnDebug {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	writeU32(uint32(len(names)))
+	for _, name := range names {
+		fd := fnDebug[name]
+		writeStr(name)
+		if fd == nil {
+			writeU32(0)
+			writeU32(0)
+			continue
+		}
+		writeU32(fd.declPos)
+		writeU32(uint32(len(fd.callSites)))
+		for _, cs := range fd.callSites {
+			writeStr(cs.callee)
+			writeU32(cs.pos)
+		}
+	}
+	return buf.Bytes()
+}
+
+func decodeKovaFnDebug(raw []byte) ([]string, map[string]*kovaFnDebug, bool) {
+	pos := 0
+	readU32 := func() (uint32, bool) {
+		if pos+4 > len(raw) {
+			return 0, false
+		}
+		v := binary.LittleEndian.Uint32(raw[pos : pos+4])
+		pos += 4
+		return v, true
+	}
+	readStr := func() (string, bool) {
+		n, ok := readU32()
+		if !ok || int(n) > len(raw)-pos {
+			return "", false
+		}
+		s := string(raw[pos : pos+int(n)])
+		pos += int(n)
+		return s, true
+	}
+	magic, ok := readU32()
+	if !ok || magic != kovaFnDebugMagic {
+		return nil, nil, false
+	}
+	ver, ok := readU32()
+	if !ok || ver != 1 {
+		return nil, nil, false
+	}
+	nFiles, ok := readU32()
+	if !ok || nFiles > 1<<20 {
+		return nil, nil, false
+	}
+	unitFiles := make([]string, nFiles)
+	for i := uint32(0); i < nFiles; i++ {
+		s, sok := readStr()
+		if !sok {
+			return nil, nil, false
+		}
+		unitFiles[i] = s
+	}
+	nFuncs, ok := readU32()
+	if !ok || nFuncs > 1<<20 {
+		return nil, nil, false
+	}
+	fnDebug := make(map[string]*kovaFnDebug, nFuncs)
+	for i := uint32(0); i < nFuncs; i++ {
+		name, nok := readStr()
+		if !nok {
+			return nil, nil, false
+		}
+		declPos, dok := readU32()
+		if !dok {
+			return nil, nil, false
+		}
+		nSites, sok := readU32()
+		if !sok || nSites > 1<<20 {
+			return nil, nil, false
+		}
+		fd := &kovaFnDebug{declPos: declPos}
+		if nSites > 0 {
+			fd.callSites = make([]kovaCallSite, nSites)
+			for j := uint32(0); j < nSites; j++ {
+				callee, cok := readStr()
+				if !cok {
+					return nil, nil, false
+				}
+				cpos, pok := readU32()
+				if !pok {
+					return nil, nil, false
+				}
+				fd.callSites[j] = kovaCallSite{callee: callee, pos: cpos}
+			}
+		}
+		fnDebug[name] = fd
+	}
+	return unitFiles, fnDebug, pos == len(raw)
+}

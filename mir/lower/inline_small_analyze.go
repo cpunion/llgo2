@@ -1169,6 +1169,23 @@ func canInlineCallSite(l *opsLowerer, caller *mir.Func, cdecl *backend.FuncDecl,
 	return cand
 }
 
+// resolveClosureTarget inspects fv in fn: if fv is a compile-time OpMakeClosure(sym, env),
+// returns (sym, stateless) where stateless is true iff env == OpConstNil and sym is a
+// direct non-closure, non-coro, non-variadic function taking nUserArgs parameters.
+func resolveClosureTarget(l *opsLowerer, fn *mir.Func, fv mir.ValueID, nUserArgs int) (string, bool) {
+	if int(fv) >= len(fn.Values) || fn.Values[fv].Op != mir.OpMakeClosure || fn.Values[fv].AuxSym == "" {
+		return "", false
+	}
+	mkSym := fn.Values[fv].AuxSym
+	mkArgs := fn.ValueArgs(fv)
+	if len(mkArgs) >= 1 && int(mkArgs[0]) < len(fn.Values) && fn.Values[mkArgs[0]].Op == mir.OpConstNil {
+		if tdecl := l.findDecl(mkSym); tdecl != nil && !tdecl.HasClosureEnv && !tdecl.IsCoro && !tdecl.VariadicC && len(tdecl.ParamTypes) == nUserArgs {
+			return mkSym, true
+		}
+	}
+	return mkSym, false
+}
+
 // matchStatelessClosureCall reports whether vid is an OpCallClosure whose callee
 // operand is a compile-time constant stateless OpMakeClosure(sym, nil) eligible
 // for direct OpCall devirtualization (so subsequent inline rounds can inline sym).
@@ -1181,20 +1198,8 @@ func matchStatelessClosureCall(l *opsLowerer, fn *mir.Func, vid mir.ValueID) (st
 	if len(args) < 2 {
 		return "", false
 	}
-	fv := args[0]
-	if int(fv) >= len(fn.Values) || fn.Values[fv].Op != mir.OpMakeClosure || fn.Values[fv].AuxSym == "" {
-		return "", false
-	}
-	mkSym := fn.Values[fv].AuxSym
-	mkArgs := fn.ValueArgs(fv)
-	if len(mkArgs) < 1 || int(mkArgs[0]) >= len(fn.Values) || fn.Values[mkArgs[0]].Op != mir.OpConstNil {
-		return "", false
-	}
-	tdecl := l.findDecl(mkSym)
-	if tdecl == nil || tdecl.HasClosureEnv || tdecl.IsCoro || tdecl.VariadicC || len(tdecl.ParamTypes) != len(args)-2 {
-		return "", false
-	}
-	return mkSym, true
+	mkSym, stateless := resolveClosureTarget(l, fn, args[0], len(args)-2)
+	return mkSym, stateless
 }
 
 func funcHasDeferPrologue(fn *mir.Func) bool {

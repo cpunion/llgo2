@@ -308,12 +308,24 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	}
 	defer os.RemoveAll(tmpDir)
 
+	isFreestandingTarget := req.Target != nil && (req.Target.IsWasm() || req.Target.Embedded)
+	ltoLinker, hasLTOLinker := req.Backend.(backend.LTOLinker)
+	if capCheck, ok := req.Backend.(interface{ SupportsThinLTO(*target.Spec) bool }); ok && !capCheck.SupportsThinLTO(req.Target) {
+		hasLTOLinker = false
+	}
+	useKBCThinLTO := false
+	if kbcLTO, ok := req.Backend.(backend.KBCThinLTOLinker); ok && kbcLTO.UsesKBCThinLTO() {
+		useKBCThinLTO = true
+	}
+	useLTO := req.Opts.EnableLTO && !isFreestandingTarget && hasLTOLinker && !req.CompileOnly && req.Opts.Sanitizer == ""
+	enableClangLTO := req.Opts.EnableLTO && !useKBCThinLTO
+
 	// Preprocess packages importing "C" and compile sibling native sources.
 	cgoObjsByPath := make(map[string][]string)
 	cgoFlagsByPath := make(map[string][]string)
 	cgoReqsByPath := make(map[string]cgo.Request)
 	var preCgoHasCCallback bool
-	pkgs, preCgoHasCCallback, err = preprocessCgoGraph(loader, pkgs, req, tmpDir, cgoObjsByPath, cgoFlagsByPath, cgoReqsByPath)
+	pkgs, preCgoHasCCallback, err = preprocessCgoGraph(loader, pkgs, req, tmpDir, enableClangLTO, cgoObjsByPath, cgoFlagsByPath, cgoReqsByPath)
 	if err != nil {
 		return nil, err
 	}
@@ -370,10 +382,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		bcPaths []string
 		err     error
 	}
-	isFreestandingTarget := req.Target != nil && (req.Target.IsWasm() || req.Target.Embedded)
-	ltoLinker, hasLTOLinker := req.Backend.(backend.LTOLinker)
-	useLTO := req.Opts.EnableLTO && !isFreestandingTarget && hasLTOLinker && !req.CompileOnly && req.Opts.Sanitizer == ""
-	wantRuntimeLTO := useLTO && req.Opts.PGOGenDir == ""
+	wantRuntimeLTO := useLTO && !useKBCThinLTO && req.Opts.PGOGenDir == ""
 	rtCh := make(chan rtRes, 1)
 	if req.RuntimeC != "" && !req.CompileOnly {
 		go func() {
@@ -857,7 +866,7 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	if useLTO {
 		var bcFiles, nativeObjs []string
 		for _, p := range objFiles {
-			if isBitcodeFile(p) {
+			if (!useKBCThinLTO && isBitcodeFile(p)) || (useKBCThinLTO && isKBCFile(p)) {
 				bcFiles = append(bcFiles, p)
 			} else {
 				nativeObjs = append(nativeObjs, p)
@@ -870,7 +879,11 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			ltoOutDir := filepath.Join(tmpDir, "lto_objs")
 			ltoCacheDir := ""
 			if req.CacheDir != "" {
-				ltoCacheDir = filepath.Join(req.CacheDir, "thinlto")
+				if useKBCThinLTO {
+					ltoCacheDir = filepath.Join(req.CacheDir, "thinlto_kova")
+				} else {
+					ltoCacheDir = filepath.Join(req.CacheDir, "thinlto")
+				}
 			}
 			ltoObjs, lerr := ltoLinker.LinkThinLTO(bcFiles, ltoOutDir, ltoCacheDir, req.Opts.OptLevel, facts.WPDTargets)
 			if lerr != nil {

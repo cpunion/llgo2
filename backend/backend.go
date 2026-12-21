@@ -26,42 +26,42 @@ const (
 // FuncDecl describes a function signature (either external C/runtime/imported
 // symbol or locally defined Go function) included in a compilation unit.
 type FuncDecl struct {
-	Sym           string // Physical symbol name (e.g. "main.main", "puts", "sqrt")
-	GoName        string // Unqualified Go name
-	ParamTypes    []hir.TypeID
-	ResultTypes   []hir.TypeID
-	LinkNamespace directive.LinkNamespace
-	CallConv      cabi.CallConv
-	ABI           *cabi.Signature
-	VariadicC     bool
+	Sym                 string // Physical symbol name (e.g. "main.main", "puts", "sqrt")
+	GoName              string // Unqualified Go name
+	ParamTypes          []hir.TypeID
+	ResultTypes         []hir.TypeID
+	LinkNamespace       directive.LinkNamespace
+	CallConv            cabi.CallConv
+	ABI                 *cabi.Signature
+	VariadicC           bool
 	IsExternal          bool
-	HasClosureEnv       bool // Param 0 is hidden closure *funcval (.env), passed via swiftself on native
-	AvailableExternally bool   // Cross-package inlineable body emitted with available_externally linkage
-	NoInline            bool   // //go:noinline directive or FMV-outlined target-feature guard
-	NoNormalSafepoint   bool   // Proven whole-program non-GC-safepoint on normal return (2B precise GC)
-	IsCoro              bool   // Stackless native coroutine body (extra tls/frame prefix args)
-	IsCoroResume        bool   // Coroutine uniform resume trampoline
-	IsCoroCold          bool   // Cold split resume state-machine body (F$rescoro): OptimizeForSize + Cold
-	TargetFeatures      string // ADR-07 MIR FMV: LLVM "target-features" attribute (e.g. "+avx2,+avx")
-	WasmImportModule    string // //go:wasmimport <module> <name>
-	WasmImportName      string // //go:wasmimport <module> <name>
-	WasmExportName      string // //go:wasmexport <name>
-	NoEscapeParamMask   uint64 // Bitmask of pointer params proven not to escape provenance (bit 63 = .env self)
-	Synthetic           bool   // Compiler-synthesized runtime/metadata func (skip Go GC shadow stack/debug/inline hints)
-	LinkOnceODR         bool   // Explicit LinkOnceODR linkage (deduplicated across TUs/shards)
-	Weak                bool   // Explicit WeakAny linkage (overridable by strong definition at link time)
-	Internal            bool   // Explicit Internal linkage (TU-local helper/ctor)
-	Hidden              bool   // Explicit hidden visibility (Mach-O/ELF)
-	NoUnwind            bool   // Proven non-unwinding (C/leaf runtime helper)
-	OptForSize          bool   // Optimize for size (-Os)
-	FramePointerAll     bool   // Preserve frame pointer unconditionally (runtime.main / runtime.goexit)
-	StartupSection      bool   // Place in .text.startup / __TEXT,__text_startup
-	CtorPriority        uint16 // Non-zero => emit into global ctors table with this priority (65534 pkg, 65535 lib)
+	HasClosureEnv       bool         // Param 0 is hidden closure *funcval (.env), passed via swiftself on native
+	AvailableExternally bool         // Cross-package inlineable body emitted with available_externally linkage
+	NoInline            bool         // //go:noinline directive or FMV-outlined target-feature guard
+	NoNormalSafepoint   bool         // Proven whole-program non-GC-safepoint on normal return (2B precise GC)
+	IsCoro              bool         // Stackless native coroutine body (extra tls/frame prefix args)
+	IsCoroResume        bool         // Coroutine uniform resume trampoline
+	IsCoroCold          bool         // Cold split resume state-machine body (F$rescoro): OptimizeForSize + Cold
+	TargetFeatures      string       // ADR-07 MIR FMV: LLVM "target-features" attribute (e.g. "+avx2,+avx")
+	WasmImportModule    string       // //go:wasmimport <module> <name>
+	WasmImportName      string       // //go:wasmimport <module> <name>
+	WasmExportName      string       // //go:wasmexport <name>
+	NoEscapeParamMask   uint64       // Bitmask of pointer params proven not to escape provenance (bit 63 = .env self)
+	Synthetic           bool         // Compiler-synthesized runtime/metadata func (skip Go GC shadow stack/debug/inline hints)
+	LinkOnceODR         bool         // Explicit LinkOnceODR linkage (deduplicated across TUs/shards)
+	Weak                bool         // Explicit WeakAny linkage (overridable by strong definition at link time)
+	Internal            bool         // Explicit Internal linkage (TU-local helper/ctor)
+	Hidden              bool         // Explicit hidden visibility (Mach-O/ELF)
+	NoUnwind            bool         // Proven non-unwinding (C/leaf runtime helper)
+	OptForSize          bool         // Optimize for size (-Os)
+	FramePointerAll     bool         // Preserve frame pointer unconditionally (runtime.main / runtime.goexit)
+	StartupSection      bool         // Place in .text.startup / __TEXT,__text_startup
+	CtorPriority        uint16       // Non-zero => emit into global ctors table with this priority (65534 pkg, 65535 lib)
 	HasUnsafeOp         bool         // Pre-lowering fact: function uses unsafe pointer/slice ops (gates Go TBAA)
 	HasCallerIntrospect bool         // Pre-lowering fact: function calls runtime.Caller*/Stack (must not inline)
 	InlineHint          bool         // Pre-lowering opt hint: emit InlineHint attribute
-	HugeInit            bool   // Pre-lowering opt hint: huge package init (>2500 pre-lower values)
-	MedInit             bool   // Pre-lowering opt hint: medium package init (>64 pre-lower values)
+	HugeInit            bool         // Pre-lowering opt hint: huge package init (>2500 pre-lower values)
+	MedInit             bool         // Pre-lowering opt hint: medium package init (>64 pre-lower values)
 	GiantSetjmp         bool         // Pre-lowering opt hint: large SJLJ function (>500 pre-lower values)
 	GiantSingleBB       bool         // Pre-lowering opt hint: single basic block >4000 pre-lower values
 	CSRetType           hir.TypeID   // Non-zero => param 0 is C ABI sret(CSRetType) (already prepended in ParamTypes & call args)
@@ -104,7 +104,7 @@ type GlobalReloc struct {
 // GlobalDecl describes a package-level, imported, or compiler-synthesized global variable.
 type GlobalDecl struct {
 	Sym          string
-	Type         hir.TypeID    // HIR type (0 => raw byte blob sized by len(InitBytes))
+	Type         hir.TypeID // HIR type (0 => raw byte blob sized by len(InitBytes))
 	IsExternal   bool
 	ExternWeak   bool          // When IsExternal is true, emit extern_weak linkage (nil if undefined at link time)
 	CoalesceLink bool          // Go-owned 2-arg //go:linkname variable (zero-init coalesces across packages)
@@ -125,11 +125,11 @@ type GlobalSymRef struct {
 
 // VTableDecl describes a concrete-to-interface method dispatch table.
 type VTableDecl struct {
-	Sym            string
-	ConcreteSym    string
-	ConcreteType   hir.TypeID
-	TypeHash       uint64
-	Methods        []string
+	Sym                 string
+	ConcreteSym         string
+	ConcreteType        hir.TypeID
+	TypeHash            uint64
+	Methods             []string
 	AllMethodNames      []string
 	AllMethodSyms       []string
 	AllMethodDirectSyms []string
@@ -179,25 +179,25 @@ type Unit struct {
 	DeferLowered    bool           // Defer/panic/recover/SJLJ ops lowered to Core-IR by mir/lower
 	GCShadowLowered bool           // Opt-in 2B GC shadow-stack lowered to Core-IR by mir/lower
 	RTypeRefs       []GlobalSymRef // Indexed by hir.TypeID: &wrapGV + metaSize
-	VTableRefs  []GlobalSymRef // Indexed by VTables index: &vtGV or &wrapGV + metaSize
-	GCDataRefs  []string       // Indexed by hir.TypeID: __llgo2_gcdata.* symbol
-	GCElemRefs  []string       // Indexed by hir.TypeID: __llgo2_gcelem.* symbol
+	VTableRefs      []GlobalSymRef // Indexed by VTables index: &vtGV or &wrapGV + metaSize
+	GCDataRefs      []string       // Indexed by hir.TypeID: __llgo2_gcdata.* symbol
+	GCElemRefs      []string       // Indexed by hir.TypeID: __llgo2_gcelem.* symbol
 }
 
 // Options controls code generation and output formats.
 type Options struct {
-	OptLevel         OptLevel
-	EmitObject       bool
-	EmitIR           bool
-	EmitBitcode      bool
-	EnableLTO        bool // C + Go joint ThinLTO via in-process LLVM 22 LTO
-	DebugInfo        bool
-	FunctionSections bool
-	FloatToUint32Sat bool   // -gcflags=-d=converthash=qy: saturate float->uint32 (fcvtzu) instead of int64 trunc
-	GOROOTMinor      int    // Target GOROOT minor version (e.g. 22..27; 0 defaults to 27)
-	PGOProfile        string // -pgo=<file.profdata>: LLVM IR PGO profile for optimization
-	PGOGenDir         string // -pgo-gen=<dir>: LLVM IR PGO instrumentation output directory
-	Sanitizer         string // "", "address" (-asan), "thread" (-race)
+	OptLevel          OptLevel
+	EmitObject        bool
+	EmitIR            bool
+	EmitBitcode       bool
+	EnableLTO         bool // C + Go joint ThinLTO via in-process LLVM 22 LTO
+	DebugInfo         bool
+	FunctionSections  bool
+	FloatToUint32Sat  bool                // -gcflags=-d=converthash=qy: saturate float->uint32 (fcvtzu) instead of int64 trunc
+	GOROOTMinor       int                 // Target GOROOT minor version (e.g. 22..27; 0 defaults to 27)
+	PGOProfile        string              // -pgo=<file.profdata>: LLVM IR PGO profile for optimization
+	PGOGenDir         string              // -pgo-gen=<dir>: LLVM IR PGO instrumentation output directory
+	Sanitizer         string              // "", "address" (-asan), "thread" (-race)
 	ForceLineTables   bool                // emit DWARF LineTablesOnly even on bitcode/LTO builds (for -pclntab=external)
 	DisableLineTables bool                // omit DWARF LineTablesOnly when DebugInfo is false (for -pclntab=none)
 	WPDTargets        map[string][]string // optional closed-world guarded WPD table (ifaceKey#slot -> 1..2 target syms)
@@ -231,8 +231,17 @@ type LLCompiler interface {
 }
 
 // LTOLinker is optionally implemented by Backends that support in-process
-// parallel ThinLTO across Go and C/C++ LLVM bitcode files, outputting native
+// parallel ThinLTO across Go and C/C++ bitcode files, outputting native
 // object files ready for the platform linker.
 type LTOLinker interface {
 	LinkThinLTO(bcPaths []string, outDir, cacheDir string, optLevel OptLevel, wpdTargets map[string][]string) ([]string, error)
+}
+
+// KBCThinLTOLinker is optionally implemented by Backends whose ThinLTO
+// pipeline consumes Kova KBC (`KBC\0`) modules rather than LLVM bitcode,
+// so the driver keeps C/CGo runtime units as native objects instead of
+// clang `-flto=thin` bitcode.
+type KBCThinLTOLinker interface {
+	LTOLinker
+	UsesKBCThinLTO() bool
 }

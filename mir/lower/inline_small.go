@@ -243,100 +243,6 @@ func detectFreshCoroSpec(fn *mir.Func) (map[int]mir.BlockID, bool) {
 	return forced, true
 }
 
-// computeReachableDomTreeForced computes RPO and immediate dominators for fn
-// when blocks in `forced` take only their statically known successor.
-func computeReachableDomTreeForced(orig *mir.Func, forced map[int]mir.BlockID) (rpo []int, rpoIdx []int, idom []int) {
-	if len(forced) == 0 {
-		return computeReachableDomTree(orig)
-	}
-	nb := len(orig.Blocks)
-	rpoIdx = make([]int, nb)
-	idom = make([]int, nb)
-	for i := 0; i < nb; i++ {
-		rpoIdx[i] = -1
-		idom[i] = -1
-	}
-	if nb == 0 {
-		return nil, rpoIdx, idom
-	}
-	vis := make([]bool, nb)
-	type frame struct {
-		b   int
-		idx int
-	}
-	stk := make([]frame, 0, nb)
-	vis[0] = true
-	stk = append(stk, frame{b: 0, idx: 0})
-	var singleSucc [1]mir.BlockID
-	for len(stk) > 0 {
-		top := &stk[len(stk)-1]
-		var succs []mir.BlockID
-		if fs, ok := forced[top.b]; ok {
-			singleSucc[0] = fs
-			succs = singleSucc[:]
-		} else {
-			succs = orig.Blocks[top.b].Succs
-		}
-		if top.idx < len(succs) {
-			s := int(succs[top.idx])
-			top.idx++
-			if s >= 0 && s < nb && !vis[s] {
-				vis[s] = true
-				stk = append(stk, frame{b: s, idx: 0})
-			}
-		} else {
-			rpo = append(rpo, top.b)
-			stk = stk[:len(stk)-1]
-		}
-	}
-	for i, j := 0, len(rpo)-1; i < j; i, j = i+1, j-1 {
-		rpo[i], rpo[j] = rpo[j], rpo[i]
-	}
-	for idx, b := range rpo {
-		rpoIdx[b] = idx
-	}
-	idom[0] = 0
-	intersect := func(b1, b2 int) int {
-		f1, f2 := b1, b2
-		for f1 != f2 {
-			for rpoIdx[f1] > rpoIdx[f2] {
-				f1 = idom[f1]
-			}
-			for rpoIdx[f2] > rpoIdx[f1] {
-				f2 = idom[f2]
-			}
-		}
-		return f1
-	}
-	changed := true
-	for changed {
-		changed = false
-		for i := 1; i < len(rpo); i++ {
-			b := rpo[i]
-			newIDom := -1
-			for _, p := range orig.Blocks[b].Preds {
-				pi := int(p)
-				if pi < 0 || pi >= nb || idom[pi] < 0 {
-					continue
-				}
-				if fs, ok := forced[pi]; ok && int(fs) != b {
-					continue
-				}
-				if newIDom < 0 {
-					newIDom = pi
-				} else {
-					newIDom = intersect(pi, newIDom)
-				}
-			}
-			if newIDom >= 0 && idom[b] != newIDom {
-				idom[b] = newIDom
-				changed = true
-			}
-		}
-	}
-	return rpo, rpoIdx, idom
-}
-
 func canLowerMathBitcastCall(l *opsLowerer, fn *mir.Func, vid mir.ValueID) bool {
 	v := &fn.Values[vid]
 	if v.Op != mir.OpCall || !isMathBitcastSym(v.AuxSym) || v.Type == 0 {
@@ -617,21 +523,17 @@ func inlineCallsIntoFunc(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, 
 			}
 			if cv.Op == mir.OpCallClosure && len(cargs) >= 2 {
 				fvNew := calDataArg(cargs[0])
-				if int(fvNew) < len(rw.fn.Values) && rw.fn.Values[fvNew].Op == mir.OpMakeClosure && rw.fn.Values[fvNew].AuxSym != "" {
-					mkSym := rw.fn.Values[fvNew].AuxSym
-					mkArgs := rw.fn.ValueArgs(fvNew)
-					if len(mkArgs) >= 1 && int(mkArgs[0]) < len(rw.fn.Values) && rw.fn.Values[mkArgs[0]].Op == mir.OpConstNil {
-						if tdecl := l.findDecl(mkSym); tdecl != nil && !tdecl.HasClosureEnv && !tdecl.IsCoro && !tdecl.VariadicC && len(tdecl.ParamTypes) == len(cargs)-2 {
-							directArgs := make([]mir.ValueID, len(cargs)-1)
-							for j := 1; j < len(cargs)-1; j++ {
-								directArgs[j-1] = calDataArg(cargs[j])
-							}
-							directArgs[len(directArgs)-1] = calMemArg(cargs[len(cargs)-1])
-							id := rw.emit(mir.OpCall, cv.Type, 0, mkSym, cv.Flags, directArgs...)
-							calValMap[cvid] = id
-							calMemMap[cvid] = id
-							return
+				if mkSym, stateless := resolveClosureTarget(l, rw.fn, fvNew, len(cargs)-2); mkSym != "" {
+					if stateless {
+						directArgs := make([]mir.ValueID, len(cargs)-1)
+						for j := 1; j < len(cargs)-1; j++ {
+							directArgs[j-1] = calDataArg(cargs[j])
 						}
+						directArgs[len(directArgs)-1] = calMemArg(cargs[len(cargs)-1])
+						id := rw.emit(mir.OpCall, cv.Type, 0, mkSym, cv.Flags, directArgs...)
+						calValMap[cvid] = id
+						calMemMap[cvid] = id
+						return
 					}
 					// Closure with captures: stamp known AuxSym + FlagNonNil for direct call.
 					newArgs := make([]mir.ValueID, len(cargs))

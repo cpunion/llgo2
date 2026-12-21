@@ -19,6 +19,7 @@ func preprocessCgoGraph(
 	pkgs []*PackageFiles,
 	req BuildModuleRequest,
 	tmpDir string,
+	enableClangLTO bool,
 	cgoObjsByPath map[string][]string,
 	cgoFlagsByPath map[string][]string,
 	cgoReqsByPath map[string]cgo.Request,
@@ -72,7 +73,7 @@ func preprocessCgoGraph(
 			CacheDir:    req.CacheDir,
 			TempDir:     tmpDir,
 			Mode:        cgoMode,
-			EnableLTO:   req.Opts.EnableLTO,
+			EnableLTO:   enableClangLTO,
 			EnableFence: preCgoHasCCallback,
 		}
 		cres, err := cgo.Process(creq)
@@ -172,7 +173,7 @@ func preprocessCgoGraph(
 				baseFlags = append(baseFlags, "-funwind-tables", "-fexceptions", "-fno-omit-frame-pointer", "-mno-omit-leaf-frame-pointer")
 			}
 		}
-		if req.Opts.EnableLTO && (req.Target == nil || (!req.Target.IsWasm() && !req.Target.Embedded)) {
+		if enableClangLTO && (req.Target == nil || (!req.Target.IsWasm() && !req.Target.Embedded)) {
 			baseFlags = append([]string{"-flto=thin"}, baseFlags...)
 		}
 		if req.Opts.DebugInfo {

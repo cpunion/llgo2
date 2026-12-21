@@ -106,3 +106,46 @@ func TestMultiVersionLLVMTargetRouting(t *testing.T) {
 		t.Fatalf("expected unknown backend mode to return error")
 	}
 }
+
+type stubKBCThinLTOBackend struct {
+	stubBackend
+	ltoCalls int
+	lastIn   []string
+}
+
+func (s *stubKBCThinLTOBackend) LinkThinLTO(paths []string, outDir, cacheDir string, optLevel backend.OptLevel, _ map[string][]string) ([]string, error) {
+	s.ltoCalls++
+	s.lastIn = append([]string(nil), paths...)
+	return []string{"out.o"}, nil
+}
+
+func (s *stubKBCThinLTOBackend) UsesKBCThinLTO() bool { return true }
+
+func TestRouterNamedKBCThinLTODelegation(t *testing.T) {
+	hostSpec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	llvmStub := &stubBackend{tag: "llvm-no-lto"}
+	kovaStub := &stubKBCThinLTOBackend{stubBackend: stubBackend{tag: "kova"}}
+
+	r := router.New(router.Mode("kova"), llvmStub, "llvm-22")
+	r.RegisterNamed("kova", kovaStub)
+
+	if !r.SupportsThinLTO(hostSpec) || !r.UsesKBCThinLTO() {
+		t.Fatalf("expected kova mode to report SupportsThinLTO=true and UsesKBCThinLTO=true")
+	}
+	objs, err := r.LinkThinLTO([]string{"a.kbc", "b.kbc"}, "/tmp", "", backend.OptO3, nil)
+	if err != nil {
+		t.Fatalf("LinkThinLTO: %v", err)
+	}
+	if kovaStub.ltoCalls != 1 || len(objs) != 1 || objs[0] != "out.o" || len(kovaStub.lastIn) != 2 {
+		t.Fatalf("unexpected delegation result: calls=%d objs=%v in=%v", kovaStub.ltoCalls, objs, kovaStub.lastIn)
+	}
+
+	rAuto := router.New(router.ModeAuto, llvmStub, "llvm-22")
+	rAuto.RegisterNamed("kova", kovaStub)
+	if rAuto.SupportsThinLTO(hostSpec) || rAuto.UsesKBCThinLTO() {
+		t.Fatalf("auto mode with non-LTO primary must not report Kova ThinLTO")
+	}
+}

@@ -119,35 +119,35 @@ type cliBuildFlags struct {
 	oZip    boolOrPathFlag
 
 	// Opt / Codegen / Toolchain
-	goVer            string
-	optFlag          string
-	optExplicit      string // tracks -O0..-Oz or -O=<v> for mutual exclusion
-	lto              ltoFlagValue
-	ltoPassPlugin    string
-	pgoFlag          string
-	pgoGenFlag       string
-	raceFlag         bool
-	asanFlag         bool
-	debugFlag        bool
-	namedTarget      string
-	backendFlag      string
-	tagsFlag         string
-	gcFlagsFlag      string
-	ldFlagsFlag      string
-	asmFlagsFlag     string
-	modFlag          string
-	modFileFlag      string
-	modCacheRWFlag   bool
-	overlayFlag      string
-	buildModeFlag    string
-	forceRebuild     bool
-	dryRunFlag       bool
-	xTraceFlag       bool
-	vPkgFlag         bool
-	compilerVerbose  bool
-	workKeepFlag     bool
-	pJobsFlag        int
-	trimpathFlag     bool
+	goVer           string
+	optFlag         string
+	optExplicit     string // tracks -O0..-Oz or -O=<v> for mutual exclusion
+	lto             ltoFlagValue
+	ltoPassPlugin   string
+	pgoFlag         string
+	pgoGenFlag      string
+	raceFlag        bool
+	asanFlag        bool
+	debugFlag       bool
+	namedTarget     string
+	backendFlag     string
+	tagsFlag        string
+	gcFlagsFlag     string
+	ldFlagsFlag     string
+	asmFlagsFlag    string
+	modFlag         string
+	modFileFlag     string
+	modCacheRWFlag  bool
+	overlayFlag     string
+	buildModeFlag   string
+	forceRebuild    bool
+	dryRunFlag      bool
+	xTraceFlag      bool
+	vPkgFlag        bool
+	compilerVerbose bool
+	workKeepFlag    bool
+	pJobsFlag       int
+	trimpathFlag    bool
 
 	// LLGo parity build/runtime controls
 	sizeFlag       bool
@@ -172,24 +172,24 @@ type cliBuildFlags struct {
 	genExpect    bool
 
 	// Test-specific flags
-	testC              bool
-	testShort          bool
-	testRun            string
-	testSkip           string
-	testList           string
-	testCount          int
-	testCountSet       bool
-	testParallel       int
-	testBench          string
-	testBenchTime      string
-	testBenchMem       bool
-	testFailFast       bool
-	testJSON           bool
-	testShuffle        string
-	testFullPath       bool
-	testCoverProfile   string
-	testCPUProfile     string
-	testMemProfile     string
+	testC                    bool
+	testShort                bool
+	testRun                  string
+	testSkip                 string
+	testList                 string
+	testCount                int
+	testCountSet             bool
+	testParallel             int
+	testBench                string
+	testBenchTime            string
+	testBenchMem             bool
+	testFailFast             bool
+	testJSON                 bool
+	testShuffle              string
+	testFullPath             bool
+	testCoverProfile         string
+	testCPUProfile           string
+	testMemProfile           string
 	testMemProfileRate       int
 	testMemRateSet           bool
 	testCPU                  string
@@ -207,10 +207,10 @@ type cliBuildFlags struct {
 	testFuzzCacheDir         string
 	testVet                  string
 	testOutputDir            string
-	testArtifacts      bool
-	testPanicOnExit0   bool
-	testLogFile        string
-	testGoCoverDir     string
+	testArtifacts            bool
+	testPanicOnExit0         bool
+	testLogFile              string
+	testGoCoverDir           string
 
 	// Parsed positional & passthrough args
 	pkgArgs       []string
@@ -631,8 +631,8 @@ func validateCLIFlags(c *cliBuildFlags) error {
 		return fmt.Errorf("-lto-pass-plugin requires -lto=full")
 	}
 	if strings.EqualFold(c.backendFlag, "kova") {
-		if c.lto.Enabled() {
-			return fmt.Errorf("-lto is not supported with -backend=kova")
+		if c.lto.mode == "full" {
+			return fmt.Errorf("-lto=full is not supported with -backend=kova (use -lto or -lto=thin)")
 		}
 		if c.raceFlag || c.asanFlag {
 			return fmt.Errorf("-race and -asan are not supported with -backend=kova")

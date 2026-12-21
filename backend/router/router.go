@@ -273,16 +273,54 @@ func (r *Router) CompileLL(llText string, opts backend.Options) (*backend.Result
 	return nil, fmt.Errorf("router: no backend implements LLCompiler")
 }
 
-// LinkThinLTO delegates joint C + Go ThinLTO linking to the primary LLVM backend
-// when it implements backend.LTOLinker.
-func (r *Router) LinkThinLTO(bcPaths []string, outDir, cacheDir string, optLevel backend.OptLevel, wpdTargets map[string][]string) ([]string, error) {
-	if r.mode != ModeAuto && r.mode != ModeLLVM {
-		return nil, fmt.Errorf("router: backend mode %q does not implement LTOLinker", r.mode)
+func (r *Router) activeThinLTOLinker() backend.LTOLinker {
+	switch r.mode {
+	case ModeTier0:
+		return nil
+	case ModeAuto, ModeLLVM:
+		if ll, ok := r.primary.(backend.LTOLinker); ok {
+			return ll
+		}
+		return nil
+	default:
+		if nb, ok := r.byName[strings.ToLower(string(r.mode))]; ok {
+			if ll, ok2 := nb.bk.(backend.LTOLinker); ok2 {
+				return ll
+			}
+		}
+		return nil
 	}
-	if ll, ok := r.primary.(backend.LTOLinker); ok {
+}
+
+// SupportsThinLTO reports whether the active routed backend for spec supports ThinLTO.
+func (r *Router) SupportsThinLTO(spec *target.Spec) bool {
+	dec, err := r.Resolve(spec)
+	if err != nil || dec.Backend == nil {
+		return false
+	}
+	_, ok := dec.Backend.(backend.LTOLinker)
+	return ok
+}
+
+// UsesKBCThinLTO reports whether the active ThinLTO linker consumes Kova KBC
+// modules instead of LLVM bitcode.
+func (r *Router) UsesKBCThinLTO() bool {
+	if ll := r.activeThinLTOLinker(); ll != nil {
+		if kbc, ok := ll.(backend.KBCThinLTOLinker); ok {
+			return kbc.UsesKBCThinLTO()
+		}
+	}
+	return false
+}
+
+// LinkThinLTO delegates parallel ThinLTO linking to the active routed backend
+// (primary LLVM backend or registered named backend such as Kova) when it
+// implements backend.LTOLinker.
+func (r *Router) LinkThinLTO(bcPaths []string, outDir, cacheDir string, optLevel backend.OptLevel, wpdTargets map[string][]string) ([]string, error) {
+	if ll := r.activeThinLTOLinker(); ll != nil {
 		return ll.LinkThinLTO(bcPaths, outDir, cacheDir, optLevel, wpdTargets)
 	}
-	return nil, fmt.Errorf("router: primary backend does not implement LTOLinker")
+	return nil, fmt.Errorf("router: backend mode %q does not implement LTOLinker", r.mode)
 }
 
 // Close closes the primary backend and all registered target overrides.

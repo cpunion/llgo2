@@ -24,15 +24,36 @@ typedef int64_t (*kova_compile_kbc_mem_reentrant_fn)(
     int64_t* out_len_slot,
     int64_t* out_err_ptr_slot,
     int64_t* out_err_len_slot);
+typedef int64_t (*kova_thinlto_summary_mem_fn)(
+    const uint8_t* kbc_ptr,
+    int64_t kbc_len,
+    int64_t* out_ptr_slot,
+    int64_t* out_len_slot,
+    int64_t* out_err_ptr_slot,
+    int64_t* out_err_len_slot);
+typedef int64_t (*kova_compile_kbc_thinlto_mem_reentrant_fn)(
+    const uint8_t* kbc_ptr,
+    int64_t kbc_len,
+    const int64_t* peer_ptrs,
+    const int64_t* peer_lens,
+    int64_t peer_count,
+    const uint8_t* target_cstr,
+    int64_t opt_level,
+    int64_t* out_ptr_slot,
+    int64_t* out_len_slot,
+    int64_t* out_err_ptr_slot,
+    int64_t* out_err_len_slot);
 typedef void (*kova_free_buf_fn)(const uint8_t* ptr, int64_t len);
 typedef const uint8_t* (*kova_last_error_fn)(void);
 
 typedef struct {
-    void*                             handle;
-    kova_compile_kbc_mem_fn           compile_mem;
-    kova_compile_kbc_mem_reentrant_fn compile_mem_reentrant;
-    kova_free_buf_fn                  free_buf;
-    kova_last_error_fn                last_error;
+    void*                                     handle;
+    kova_compile_kbc_mem_fn                   compile_mem;
+    kova_compile_kbc_mem_reentrant_fn         compile_mem_reentrant;
+    kova_thinlto_summary_mem_fn               thinlto_summary;
+    kova_compile_kbc_thinlto_mem_reentrant_fn compile_thinlto_reentrant;
+    kova_free_buf_fn                          free_buf;
+    kova_last_error_fn                        last_error;
 } llgo2_kova_lib;
 
 static int llgo2_kova_open(const char* path, llgo2_kova_lib* out) {
@@ -40,6 +61,8 @@ static int llgo2_kova_open(const char* path, llgo2_kova_lib* out) {
     if (!h) return 0;
     kova_compile_kbc_mem_reentrant_fn cmr = (kova_compile_kbc_mem_reentrant_fn)dlsym(h, "kova_compile_kbc_mem_reentrant");
     kova_compile_kbc_mem_fn cm = (kova_compile_kbc_mem_fn)dlsym(h, "kova_compile_kbc_mem");
+    kova_thinlto_summary_mem_fn ts = (kova_thinlto_summary_mem_fn)dlsym(h, "kova_thinlto_summary_mem");
+    kova_compile_kbc_thinlto_mem_reentrant_fn ctr = (kova_compile_kbc_thinlto_mem_reentrant_fn)dlsym(h, "kova_compile_kbc_thinlto_mem_reentrant");
     kova_free_buf_fn fb = (kova_free_buf_fn)dlsym(h, "kova_free_buf");
     kova_last_error_fn le = (kova_last_error_fn)dlsym(h, "kova_last_error");
     if (!fb || (!cmr && !cm)) {
@@ -49,9 +72,70 @@ static int llgo2_kova_open(const char* path, llgo2_kova_lib* out) {
     out->handle = h;
     out->compile_mem = cm;
     out->compile_mem_reentrant = cmr;
+    out->thinlto_summary = ts;
+    out->compile_thinlto_reentrant = ctr;
     out->free_buf = fb;
     out->last_error = le;
     return 1;
+}
+
+static int64_t llgo2_kova_call_thinlto_summary(
+    const llgo2_kova_lib* lib,
+    const uint8_t* kbc_ptr,
+    int64_t kbc_len,
+    void** out_ptr,
+    int64_t* out_len,
+    void** out_err_ptr,
+    int64_t* out_err_len)
+{
+    int64_t raw_ptr = 0;
+    int64_t raw_err_ptr = 0;
+    int64_t err_len = 0;
+    int64_t rc = lib->thinlto_summary(
+        kbc_ptr, kbc_len, &raw_ptr, out_len, &raw_err_ptr, &err_len);
+    if (out_ptr) {
+        *out_ptr = (void*)(uintptr_t)raw_ptr;
+    }
+    if (out_err_ptr) {
+        *out_err_ptr = (void*)(uintptr_t)raw_err_ptr;
+    }
+    if (out_err_len) {
+        *out_err_len = err_len;
+    }
+    return rc;
+}
+
+static int64_t llgo2_kova_call_compile_thinlto_reentrant(
+    const llgo2_kova_lib* lib,
+    const uint8_t* kbc_ptr,
+    int64_t kbc_len,
+    const int64_t* peer_ptrs,
+    const int64_t* peer_lens,
+    int64_t peer_count,
+    const char* target_cstr,
+    int64_t opt_level,
+    void** out_ptr,
+    int64_t* out_len,
+    void** out_err_ptr,
+    int64_t* out_err_len)
+{
+    int64_t raw_ptr = 0;
+    int64_t raw_err_ptr = 0;
+    int64_t err_len = 0;
+    int64_t rc = lib->compile_thinlto_reentrant(
+        kbc_ptr, kbc_len, peer_ptrs, peer_lens, peer_count,
+        (const uint8_t*)target_cstr, opt_level,
+        &raw_ptr, out_len, &raw_err_ptr, &err_len);
+    if (out_ptr) {
+        *out_ptr = (void*)(uintptr_t)raw_ptr;
+    }
+    if (out_err_ptr) {
+        *out_err_ptr = (void*)(uintptr_t)raw_err_ptr;
+    }
+    if (out_err_len) {
+        *out_err_len = err_len;
+    }
+    return rc;
 }
 
 static int64_t llgo2_kova_call_compile_reentrant(
@@ -194,6 +278,140 @@ func HasReentrantLibKova(explicitLib string) bool {
 	return libKova.compile_mem_reentrant != nil
 }
 
+// HasThinLTOLibKova reports whether the loaded libkova shared library exports
+// ABI 710 K-2 Thin-LTO entry points (kova_thinlto_summary_mem and
+// kova_compile_kbc_thinlto_mem_reentrant).
+func HasThinLTOLibKova(explicitLib string) bool {
+	if !loadLibKova(explicitLib) {
+		return false
+	}
+	return libKova.thinlto_summary != nil && libKova.compile_thinlto_reentrant != nil
+}
+
+// cKBCBuf holds a read-only C-heap copy of a peer KBC module shared across
+// concurrent Thin-LTO worker goroutines without violating CGo pointer rules.
+type cKBCBuf struct {
+	ptr  unsafe.Pointer
+	size int64
+}
+
+func allocCKBCBuf(b []byte) cKBCBuf {
+	if len(b) == 0 {
+		return cKBCBuf{}
+	}
+	return cKBCBuf{
+		ptr:  C.CBytes(b),
+		size: int64(len(b)),
+	}
+}
+
+func freeCKBCBuf(c cKBCBuf) {
+	if c.ptr != nil {
+		C.free(c.ptr)
+	}
+}
+
+func finishReentrantLibKovaCall(apiName string, rc C.int64_t, outPtr unsafe.Pointer, outLen C.int64_t, errPtr unsafe.Pointer, errLen C.int64_t) ([]byte, bool, error) {
+	if rc != 0 {
+		msg := ""
+		if errPtr != nil {
+			if errLen > 0 {
+				msg = string(C.GoBytes(errPtr, C.int(errLen)))
+			} else {
+				msg = C.GoString((*C.char)(errPtr))
+			}
+			C.llgo2_kova_call_free(&libKova, errPtr, errLen)
+		}
+		if outPtr != nil {
+			C.llgo2_kova_call_free(&libKova, outPtr, outLen)
+		}
+		return nil, true, fmt.Errorf("%s rc=%d: %s", apiName, int64(rc), msg)
+	}
+	var out []byte
+	if outLen > 0 && outPtr != nil {
+		out = C.GoBytes(outPtr, C.int(outLen))
+	}
+	if outPtr != nil {
+		C.llgo2_kova_call_free(&libKova, outPtr, outLen)
+	}
+	if errPtr != nil {
+		C.llgo2_kova_call_free(&libKova, errPtr, errLen)
+	}
+	return out, true, nil
+}
+
+func thinLTOSummaryInProcess(kbc []byte, explicitLib string) ([]byte, bool, error) {
+	if !loadLibKova(explicitLib) || libKova.thinlto_summary == nil {
+		return nil, false, nil
+	}
+	if len(kbc) == 0 {
+		return nil, true, fmt.Errorf("empty kbc buffer")
+	}
+	var outPtr, errPtr unsafe.Pointer
+	var outLen, errLen C.int64_t
+	rc := C.llgo2_kova_call_thinlto_summary(
+		&libKova,
+		(*C.uint8_t)(unsafe.Pointer(&kbc[0])),
+		C.int64_t(len(kbc)),
+		&outPtr,
+		&outLen,
+		&errPtr,
+		&errLen,
+	)
+	return finishReentrantLibKovaCall("kova_thinlto_summary_mem", rc, outPtr, outLen, errPtr, errLen)
+}
+
+func compileKBCThinLTOInProcess(kbc []byte, peers []cKBCBuf, kovaTarget string, optLevel int64, explicitLib string) ([]byte, bool, error) {
+	if !loadLibKova(explicitLib) || libKova.compile_thinlto_reentrant == nil {
+		return nil, false, nil
+	}
+	if len(kbc) == 0 {
+		return nil, true, fmt.Errorf("empty kbc buffer")
+	}
+	if len(peers) > 256 {
+		peers = peers[:256]
+	}
+
+	cTarget := C.CString(kovaTarget)
+	defer C.free(unsafe.Pointer(cTarget))
+
+	var peerPtrs [256]C.int64_t
+	var peerLens [256]C.int64_t
+	var peerPtrsArg *C.int64_t
+	var peerLensArg *C.int64_t
+	nPeers := 0
+	for _, p := range peers {
+		if p.ptr == nil || p.size <= 0 {
+			continue
+		}
+		peerPtrs[nPeers] = C.int64_t(uintptr(p.ptr))
+		peerLens[nPeers] = C.int64_t(p.size)
+		nPeers++
+	}
+	if nPeers > 0 {
+		peerPtrsArg = &peerPtrs[0]
+		peerLensArg = &peerLens[0]
+	}
+
+	var outPtr, errPtr unsafe.Pointer
+	var outLen, errLen C.int64_t
+	rc := C.llgo2_kova_call_compile_thinlto_reentrant(
+		&libKova,
+		(*C.uint8_t)(unsafe.Pointer(&kbc[0])),
+		C.int64_t(len(kbc)),
+		peerPtrsArg,
+		peerLensArg,
+		C.int64_t(nPeers),
+		cTarget,
+		C.int64_t(optLevel),
+		&outPtr,
+		&outLen,
+		&errPtr,
+		&errLen,
+	)
+	return finishReentrantLibKovaCall("kova_compile_kbc_thinlto_mem_reentrant", rc, outPtr, outLen, errPtr, errLen)
+}
+
 // CompileRawKBCForTest invokes the in-process libkova compiler on raw KBC bytes
 // (used by unit tests to verify error-buffer isolation and cleanup).
 func CompileRawKBCForTest(kbc []byte, spec *target.Spec, explicitLib string) error {
@@ -238,32 +456,7 @@ func compileKBCInProcess(kbc []byte, kovaTarget string, optLevel int64, explicit
 			&errPtr,
 			&errLen,
 		)
-		if rc != 0 {
-			msg := ""
-			if errPtr != nil {
-				if errLen > 0 {
-					msg = string(C.GoBytes(errPtr, C.int(errLen)))
-				} else {
-					msg = C.GoString((*C.char)(errPtr))
-				}
-				C.llgo2_kova_call_free(&libKova, errPtr, errLen)
-			}
-			if outPtr != nil {
-				C.llgo2_kova_call_free(&libKova, outPtr, outLen)
-			}
-			return nil, true, fmt.Errorf("kova_compile_kbc_mem_reentrant rc=%d: %s", int64(rc), msg)
-		}
-		var out []byte
-		if outLen > 0 && outPtr != nil {
-			out = C.GoBytes(outPtr, C.int(outLen))
-		}
-		if outPtr != nil {
-			C.llgo2_kova_call_free(&libKova, outPtr, outLen)
-		}
-		if errPtr != nil {
-			C.llgo2_kova_call_free(&libKova, errPtr, errLen)
-		}
-		return out, true, nil
+		return finishReentrantLibKovaCall("kova_compile_kbc_mem_reentrant", rc, outPtr, outLen, errPtr, errLen)
 	}
 
 	// Legacy fallback: serialize calls into non-reentrant kova_compile_kbc_mem.
