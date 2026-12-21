@@ -1,11 +1,15 @@
 package kova
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/xgo-dev/llgo2/backend"
@@ -46,8 +50,79 @@ func NewWithOptions(opts Options) *Backend {
 	}
 }
 
-// BackendCacheKey returns a distinct build-cache discriminator for Kova objects.
-func (b *Backend) BackendCacheKey(*target.Spec) string { return "kova2" }
+type kovaFileFPKey struct {
+	path    string
+	size    int64
+	modNano int64
+}
+
+var (
+	kovaFPMu    sync.Mutex
+	kovaFPCache = make(map[kovaFileFPKey]string)
+)
+
+func fingerprintKovaArtifact(path string) string {
+	if path == "" {
+		return ""
+	}
+	if !filepath.IsAbs(path) {
+		if resolved, err := exec.LookPath(path); err == nil {
+			path = resolved
+		}
+	}
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		path = real
+	}
+	st, err := os.Stat(path)
+	if err != nil || st.IsDir() {
+		return ""
+	}
+	key := kovaFileFPKey{path: path, size: st.Size(), modNano: st.ModTime().UnixNano()}
+	kovaFPMu.Lock()
+	if fp, ok := kovaFPCache[key]; ok {
+		kovaFPMu.Unlock()
+		return fp
+	}
+	kovaFPMu.Unlock()
+
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	h := sha256.New()
+	_, copyErr := io.Copy(h, f)
+	_ = f.Close()
+	if copyErr != nil {
+		return ""
+	}
+	fp := hex.EncodeToString(h.Sum(nil)[:6])
+
+	kovaFPMu.Lock()
+	kovaFPCache[key] = fp
+	kovaFPMu.Unlock()
+	return fp
+}
+
+// BackendCacheKey returns a distinct build-cache discriminator for Kova objects,
+// incorporating a SHA-256 content fingerprint of the active libkova library or
+// kova CLI binary so upgrading or swapping Kova invalidates stale object caches.
+func (b *Backend) BackendCacheKey(*target.Spec) string {
+	mode := "cli"
+	artifact := ""
+	if os.Getenv("LLGO2_KOVA_CLI") != "1" {
+		if lp := resolveLibKovaPath(b.libPath); lp != "" {
+			mode = "lib"
+			artifact = lp
+		}
+	}
+	if artifact == "" {
+		artifact = b.findKovaBin()
+	}
+	if fp := fingerprintKovaArtifact(artifact); fp != "" {
+		return "kova3_" + mode + "_" + fp
+	}
+	return "kova3_" + mode
+}
 
 // Close releases resources.
 func (b *Backend) Close() error { return nil }

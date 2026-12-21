@@ -504,15 +504,22 @@ func (e *moduleEmitter) buildProtoFromDecl(d *backend.FuncDecl, isExtern bool) *
 
 	fp.Params = make([]paramSlotDesc, len(d.ParamTypes))
 	for i, pt := range d.ParamTypes {
-		isEnv := i == 0 && d.HasClosureEnv && e.tp.useSwiftSelf
+		isCSRet := i == 0 && fp.CSRet
+		isEnv := i == 0 && d.HasClosureEnv && e.tp.useSwiftSelf && !isCSRet
 		isByVal := i < len(d.CByValTypes) && d.CByValTypes[i] != 0
-		isGoInd := !isEnv && !isByVal && d.CallConv == cabi.CallConvGo && e.goTypeUsesIndirectParam(pt)
+		isGoInd := !isCSRet && !isEnv && !isByVal && d.CallConv == cabi.CallConvGo && e.goTypeUsesIndirectParam(pt)
 
 		desc := paramSlotDesc{
 			KirStart: len(fp.KirParamTys),
 			Tid:      pt,
 		}
-		if isEnv {
+		if isCSRet {
+			desc.KirCount = 1
+			desc.Leaves = []flatLeaf{{Offset: 0, Ty: TyPtrAs0}}
+			fp.KirParamTys = append(fp.KirParamTys, TyPtrAs0)
+			fp.KirParamAttrs = append(fp.KirParamAttrs, PAttrSRet)
+			hasAnyAttr = true
+		} else if isEnv {
 			desc.KirCount = 1
 			desc.Leaves = []flatLeaf{{Offset: 0, Ty: TyPtrAs0}}
 			fp.KirParamTys = append(fp.KirParamTys, TyPtrAs0)

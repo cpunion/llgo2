@@ -84,6 +84,7 @@ const (
 	FlagFastFP        uint16 = 2048
 	FlagContract      uint16 = 4096
 	FlagCallSwiftSelf uint16 = 4096 // on OpCall / OpInvoke / OpCallIndirect / OpInvokeIndirect: arg 0 passed in ctx(0) (AArch64 x20, x86_64 r13)
+	FlagCallSRet      uint16 = 8192 // on OpCallIndirect: arg 0 is indirect-result sret ptr (AArch64 x8)
 )
 
 // Orthogonal symbol flags (KirFunc.SymFlags and KirDataBlob.SymFlags).
@@ -111,6 +112,7 @@ const (
 	PAttrCtxShift   uint32 = 2
 	PAttrByVal      uint32 = 1 << 4
 	PAttrByValShift uint32 = 5
+	PAttrSRet       uint32 = 1 << 21 // hidden indirect-result pointer (AArch64 x8, first GPR elsewhere)
 )
 
 func makeCtxAttr(slot uint32) uint32 {

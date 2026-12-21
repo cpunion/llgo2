@@ -124,10 +124,11 @@ import (
 )
 
 var (
-	libKovaOnce   sync.Once
-	libKovaLoaded bool
-	libKova       C.llgo2_kova_lib
-	libKovaMu     sync.Mutex
+	libKovaOnce       sync.Once
+	libKovaLoaded     bool
+	libKovaLoadedPath string
+	libKova           C.llgo2_kova_lib
+	libKovaMu         sync.Mutex
 )
 
 func candidateLibPaths(explicit string) []string {
@@ -161,11 +162,27 @@ func loadLibKova(explicit string) bool {
 			C.free(unsafe.Pointer(cp))
 			if ok != 0 {
 				libKovaLoaded = true
+				libKovaLoadedPath = p
 				return
 			}
 		}
 	})
 	return libKovaLoaded
+}
+
+// resolveLibKovaPath locates the on-disk libkova shared library that would be
+// used for in-process compilation (without loading it) so BackendCacheKey can
+// fingerprint the exact library binary.
+func resolveLibKovaPath(explicit string) string {
+	for _, p := range candidateLibPaths(explicit) {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p
+		}
+	}
+	if libKovaLoaded && libKovaLoadedPath != "" {
+		return libKovaLoadedPath
+	}
+	return ""
 }
 
 // HasReentrantLibKova reports whether the loaded libkova shared library exports

@@ -15,3 +15,7 @@ func CompileRawKBCForTest(kbc []byte, spec *target.Spec, explicitLib string) err
 func compileKBCInProcess(kbc []byte, kovaTarget string, optLevel int64, explicitLib string) ([]byte, bool, error) {
 	return nil, false, nil
 }
+
+func resolveLibKovaPath(explicit string) string {
+	return ""
+}
