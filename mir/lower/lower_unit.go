@@ -55,12 +55,13 @@ func LowerUnit(unit *backend.Unit, opts UnitOptions) *backend.Unit {
 	}
 	l := newOpsLowererWithPhys(&out, opsOpts, ti, phys)
 	var preOptFuncs []*mir.Func
+	var inlinedAffected map[int]map[mir.BlockID]bool
 	if opts.Ops.OptLevel >= backend.OptO2 && !out.OpsLowered {
 		preOptFuncs = append([]*mir.Func(nil), out.Funcs...)
 	}
 	if opts.EnableSmallInline && !out.OpsLowered {
 		promoteAllocasToSSAInPlace(l)
-		inlineSmallFuncsInPlace(l, opts.Ops.OptLevel)
+		inlinedAffected = inlineSmallFuncsInPlace(l, opts.Ops.OptLevel)
 	}
 	if !out.OpsLowered {
 		if opts.EnableGCShadow || opts.EnableSmallInline {
@@ -70,9 +71,10 @@ func LowerUnit(unit *backend.Unit, opts UnitOptions) *backend.Unit {
 			// Re-run Prove (BCE + nil-check elimination) ONLY on emitted functions
 			// modified by mem2reg or small inlining so newly promoted slice
 			// reassignments (`b = b[i:i+8]`) and inlined helpers get full BCE with
-			// minimal compile-time overhead, then combine consecutive LE/BE byte
-			// loads and stores into native wide loads/stores before LowerOps.
+			// minimal compile-time overhead, then incrementally re-run StripMining
+			// ONLY on loops overlapping inlined call sites before combining byte ops.
 			var toProve []*mir.Func
+			var stripAffected map[int]map[mir.BlockID]bool
 			for i, fn := range out.Funcs {
 				if fn == nil || (i < len(preOptFuncs) && fn == preOptFuncs[i]) {
 					continue
@@ -81,9 +83,22 @@ func LowerUnit(unit *backend.Unit, opts UnitOptions) *backend.Unit {
 					continue
 				}
 				toProve = append(toProve, fn)
+				if blks := inlinedAffected[i]; len(blks) > 0 {
+					if stripAffected == nil {
+						stripAffected = make(map[int]map[mir.BlockID]bool, len(inlinedAffected))
+					}
+					stripAffected[i] = blks
+				}
 			}
 			if len(toProve) > 0 {
 				pass.ProveFuncs(toProve, out.Types)
+			}
+			if len(stripAffected) > 0 {
+				isPureLeaf := func(sym string) bool {
+					d := l.findDecl(sym)
+					return d != nil && d.NoNormalSafepoint
+				}
+				pass.StripMineAffectedFuncs(out.Funcs, out.Types, isPureLeaf, stripAffected)
 			}
 			combineByteLoadsStoresInPlace(l, opts.Ops.OptLevel)
 		}

@@ -79,17 +79,73 @@ func resolveGuardSplitCondBlk(fn *mir.Func, types []hir.TypeDesc, hdr *mir.Block
 }
 
 func runStripMining(fn *mir.Func, types []hir.TypeDesc, isPureLeaf func(string) bool, stats *Stats) {
-	hasPreempt := false
+	runStripMiningFiltered(fn, types, isPureLeaf, nil, stats)
+}
+
+// StripMineIncremental re-runs loop strip-mining and non-blocking loop
+// coarsening ONLY for natural loops whose headers dominate at least one block
+// in affectedBlocks (e.g. loops modified by post-MIR small-function inlining).
+// Untouched functions (empty affectedBlocks) and untouched loops are skipped
+// without rescanning the entire function.
+func StripMineIncremental(
+	fn *mir.Func,
+	types []hir.TypeDesc,
+	isPureLeaf func(string) bool,
+	affectedBlocks map[mir.BlockID]bool,
+	stats *Stats,
+) int {
+	if fn == nil || len(affectedBlocks) == 0 {
+		return 0
+	}
+	if stats == nil {
+		stats = &Stats{}
+	}
+	before := stats.LoopsStripped
+	runStripMiningFiltered(fn, types, isPureLeaf, affectedBlocks, stats)
+	return stats.LoopsStripped - before
+}
+
+func runStripMiningFiltered(
+	fn *mir.Func,
+	types []hir.TypeDesc,
+	isPureLeaf func(string) bool,
+	affectedBlocks map[mir.BlockID]bool,
+	stats *Stats,
+) {
+	hasUnstrippedPreempt := false
 	for i := range fn.Values {
-		if fn.Values[i].Op == mir.OpPreemptCheck {
-			hasPreempt = true
+		if fn.Values[i].Op == mir.OpPreemptCheck && fn.Values[i].AuxInt <= 0 {
+			hasUnstrippedPreempt = true
 			break
 		}
 	}
-	if !hasPreempt {
+	if !hasUnstrippedPreempt {
 		return
 	}
 	dt := mir.ComputeDomTree(fn)
+	var affectedList []mir.BlockID
+	if affectedBlocks != nil {
+		affectedList = make([]mir.BlockID, 0, len(affectedBlocks))
+		for ab := range affectedBlocks {
+			if int(ab) < len(fn.Blocks) && dt.Reachable(ab) {
+				affectedList = append(affectedList, ab)
+			}
+		}
+		if len(affectedList) == 0 {
+			return
+		}
+	}
+	headerAffected := func(hdr mir.BlockID) bool {
+		if affectedBlocks == nil {
+			return true
+		}
+		for _, ab := range affectedList {
+			if dt.Dominates(hdr, ab) {
+				return true
+			}
+		}
+		return false
+	}
 	// Run a bounded bottom-up fixpoint so nested countable loops (e.g. nbody's
 	// step -> i -> j loops, sieve-primes) strip-mine from innermost outward once
 	// their inner loops are proven bounded and call-free.
@@ -98,6 +154,9 @@ func runStripMining(fn *mir.Func, types []hir.TypeDesc, isPureLeaf func(string) 
 		for bi := range fn.Blocks {
 			b := &fn.Blocks[bi]
 			if b.Term != mir.TermBranch || len(b.Succs) != 2 || len(b.Preds) < 2 {
+				continue
+			}
+			if !headerAffected(b.ID) {
 				continue
 			}
 			// Locate OpPreemptCheck in loop header, a guard-split cond block (e.g. div0 check),
@@ -146,7 +205,7 @@ func runStripMining(fn *mir.Func, types []hir.TypeDesc, isPureLeaf func(string) 
 			break
 		}
 	}
-	coarsenNonBlockingLoops(fn, dt, isPureLeaf, stats)
+	coarsenNonBlockingLoops(fn, dt, isPureLeaf, affectedBlocks, headerAffected, stats)
 }
 
 // DefaultCoarsenedPreemptStride polls __llgo2_preempt_flag every 256 iterations
@@ -154,7 +213,14 @@ func runStripMining(fn *mir.Func, types []hir.TypeDesc, isPureLeaf func(string) 
 // large multi-block switch/interpreter loops without channel/foreign ops.
 const DefaultCoarsenedPreemptStride int64 = -256
 
-func coarsenNonBlockingLoops(fn *mir.Func, dt *mir.DomTree, isPureLeaf func(string) bool, stats *Stats) {
+func coarsenNonBlockingLoops(
+	fn *mir.Func,
+	dt *mir.DomTree,
+	isPureLeaf func(string) bool,
+	affectedBlocks map[mir.BlockID]bool,
+	headerAffected func(mir.BlockID) bool,
+	stats *Stats,
+) {
 	nb := len(fn.Blocks)
 	if nb == 0 {
 		return
@@ -173,6 +239,9 @@ func coarsenNonBlockingLoops(fn *mir.Func, dt *mir.DomTree, isPureLeaf func(stri
 	}
 	for bi := range fn.Blocks {
 		if !dt.Reachable(mir.BlockID(bi)) {
+			continue
+		}
+		if headerAffected != nil && !headerAffected(mir.BlockID(bi)) {
 			continue
 		}
 		hdr := &fn.Blocks[bi]
@@ -244,6 +313,18 @@ func coarsenNonBlockingLoops(fn *mir.Func, dt *mir.DomTree, isPureLeaf func(stri
 	for li := range loops {
 		lp := &loops[li]
 		bi := lp.hdr
+		if affectedBlocks != nil {
+			touchesLoop := false
+			for _, k := range lp.blocks {
+				if affectedBlocks[mir.BlockID(k)] {
+					touchesLoop = true
+					break
+				}
+			}
+			if !touchesLoop {
+				continue
+			}
+		}
 		// Find OpPreemptCheck belonging directly to this loop: either in hdr itself
 		// (unconditional `for {}`) or in a loop block whose innermost enclosing loop
 		// is `li` (conditional `for cond { body }` body-entry check).
@@ -590,7 +671,7 @@ func isSimpleCallFreeLoopBody(fn *mir.Func, types []hir.TypeDesc, dt *mir.DomTre
 			}
 		}
 		switch blk.Term {
-		case mir.TermJump, mir.TermBranch:
+		case mir.TermJump, mir.TermBranch, mir.TermSwitch:
 			for _, succ := range blk.Succs {
 				if succ == hdr {
 					reachesHdr = true

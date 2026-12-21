@@ -22,9 +22,9 @@ import (
 //  2. Small multi-return / stack-slot Go helpers (e.g. (*Memory).load/readAccess,
 //     FinishNativeAllocationsCount) are flattened before LowerGCShadow runs,
 //     eliminating call boundaries and shadow frames across hot loops.
-func inlineSmallFuncsInPlace(l *opsLowerer, optLevel backend.OptLevel) {
+func inlineSmallFuncsInPlace(l *opsLowerer, optLevel backend.OptLevel) map[int]map[mir.BlockID]bool {
 	if l == nil || l.unit == nil || optLevel < backend.OptO2 {
-		return
+		return nil
 	}
 	unit := l.unit
 	maxLeafVals := 124
@@ -34,6 +34,7 @@ func inlineSmallFuncsInPlace(l *opsLowerer, optLevel backend.OptLevel) {
 		maxLeafVals = 140
 		maxAddPerCaller = 1500
 	}
+	var affectedByIdx map[int]map[mir.BlockID]bool
 
 	// Run up to 4 rounds (early exit when unchanged) so 2-3 level helper chains
 	// (e.g. Memory.load -> readAccess -> read -> Uint32, or access -> Address + size)
@@ -80,17 +81,29 @@ func inlineSmallFuncsInPlace(l *opsLowerer, optLevel backend.OptLevel) {
 			if isAvailExtCaller {
 				callerBudget = 128
 			}
-			nf, did := inlineCallsIntoFunc(l, caller, cdecl, cands, callerBudget)
+			nf, did, roundAffected, blkMap := inlineCallsIntoFunc(l, caller, cdecl, cands, callerBudget)
 			if did && nf != nil {
 				nf = promoteFuncAllocasToSSA(l, nf, cdecl)
 				unit.Funcs[i] = nf
 				changedAny = true
+				if affectedByIdx == nil {
+					affectedByIdx = make(map[int]map[mir.BlockID]bool)
+				}
+				if prev := affectedByIdx[i]; len(prev) > 0 {
+					for ob := range prev {
+						if int(ob) < len(blkMap) {
+							roundAffected[blkMap[ob]] = true
+						}
+					}
+				}
+				affectedByIdx[i] = roundAffected
 			}
 		}
 		if !changedAny {
 			break
 		}
 	}
+	return affectedByIdx
 }
 
 type smallInlineCand struct {
@@ -822,7 +835,7 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 			}
 			if b.Term == mir.TermReturn && b.RetVal != mir.NoValue {
 				usedDataInFresh[b.RetVal] = true
-			} else if b.Term == mir.TermBranch && !isForced && b.Cond != mir.NoValue {
+			} else if (b.Term == mir.TermBranch || b.Term == mir.TermSwitch) && !isForced && b.Cond != mir.NoValue {
 				usedDataInFresh[b.Cond] = true
 			}
 		}
@@ -1702,14 +1715,19 @@ func callerHasEligibleCall(l *opsLowerer, caller *mir.Func, cdecl *backend.FuncD
 	return false
 }
 
-func inlineCallsIntoFunc(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, cands map[string]*smallInlineCand, maxAdd int) (*mir.Func, bool) {
+func inlineCallsIntoFunc(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, cands map[string]*smallInlineCand, maxAdd int) (*mir.Func, bool, map[mir.BlockID]bool, []mir.BlockID) {
 	hasDefer := funcHasDeferPrologue(orig)
 	rttiSens := computeRTTISensitiveVals(orig, l)
 	rw := newFuncRewriter(l, orig, decl, false)
 	addedVals := 0
 	didAny := false
+	var affected map[mir.BlockID]bool
 
 	inlineAtSite := func(callVid mir.ValueID, callVal *mir.Value, origArgs []mir.ValueID, cand *smallInlineCand) {
+		if affected == nil {
+			affected = make(map[mir.BlockID]bool, 8)
+		}
+		affected[rw.curBlk] = true
 		cal := cand.fn
 		entryMem := rw.curMem
 		nData := len(origArgs) - 1
@@ -1905,11 +1923,13 @@ func inlineCallsIntoFunc(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, 
 			} else {
 				calBlkMap[cbi] = rw.newSubBlock("inl." + cal.Blocks[cbi].Label)
 			}
+			affected[calBlkMap[cbi]] = true
 		}
 		if cand.b0HasPred {
 			rw.setJump(rw.curBlk, calBlkMap[0])
 		}
 		afterBB := rw.newSubBlock("inl.cont")
+		affected[afterBB] = true
 
 		type calPendingPhi struct {
 			calVid mir.ValueID
@@ -2012,6 +2032,14 @@ func inlineCallsIntoFunc(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, 
 						} else {
 							rw.setBranch(calBlkMap[cbi], calDataArg(cb.Cond), calBlkMap[s0], calBlkMap[s1])
 						}
+					}
+				case mir.TermSwitch:
+					if len(cb.Succs) >= 1 {
+						tgts := make([]mir.BlockID, len(cb.SwitchTargets))
+						for k, t := range cb.SwitchTargets {
+							tgts[k] = calBlkMap[t]
+						}
+						rw.setSwitch(calBlkMap[cbi], calDataArg(cb.Cond), calBlkMap[cb.Succs[0]], cb.SwitchKeys, tgts)
 					}
 				case mir.TermReturn:
 					if cbi < len(cand.alwaysPanics) && cand.alwaysPanics[cbi] {
@@ -2235,7 +2263,7 @@ func inlineCallsIntoFunc(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, 
 	}
 
 	if !didAny {
-		return orig, false
+		return orig, false, nil, nil
 	}
-	return rw.finalize(), true
+	return rw.finalize(), true, affected, rw.blockEntry
 }

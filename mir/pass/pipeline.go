@@ -143,3 +143,25 @@ func ProveFuncs(funcs []*mir.Func, types []hir.TypeDesc) {
 		}
 	}
 }
+
+// StripMineAffectedFuncs incrementally re-runs StripMining only on loops
+// overlapping affectedBlocks for each modified function.
+func StripMineAffectedFuncs(
+	funcs []*mir.Func,
+	types []hir.TypeDesc,
+	isPureLeaf func(string) bool,
+	affected map[int]map[mir.BlockID]bool,
+) int {
+	if len(affected) == 0 {
+		return 0
+	}
+	var stats Stats
+	total := 0
+	for idx, blks := range affected {
+		if idx < 0 || idx >= len(funcs) || funcs[idx] == nil || len(blks) == 0 {
+			continue
+		}
+		total += StripMineIncremental(funcs[idx], types, isPureLeaf, blks, &stats)
+	}
+	return total
+}
