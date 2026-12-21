@@ -393,7 +393,61 @@ func TestRematSoundnessNegativeControls(t *testing.T) {
 		}
 	})
 
-	// Negative Control 4: Address-producing ops pointing to zero-sized struct{} MUST
+	// Negative Control 4: FlagUintptrEscapes keepalive OpConvert(unsafe.Pointer, uintptr)
+	// MUST NEVER be rematerialized from the uintptr param — otherwise after resume from
+	// suspend, localSpill only holds an i64 (uintptr) while runtime.GC() runs!
+	t.Run("UintptrEscapesKeepAliveNeverRemat", func(t *testing.T) {
+		pkg.Funcs = append(pkg.Funcs, hir.FuncSummary{
+			Sym:   pkg.Intern("demo.consumeUintptrEscapes"),
+			Flags: hir.FlagUintptrEscapes,
+		})
+		fn := mir.NewFunc("demo.consumeUintptrEscapes", spec)
+		mem := mir.ValueID(0)
+		ch := fn.Emit(0, mir.OpParam, tys["chanInt"], 0, "gate", 0, 1)
+		pv := fn.Emit(0, mir.OpParam, tys["uintptr"], 1, "ptr", 0, 1)
+		// Matches mir/builder.go FlagUintptrEscapes prologue: kp = OpConvert(unsafe.Pointer, pv).
+		kp := fn.Emit(0, mir.OpConvert, tys["unsafePtr"], 0, "", 0, 1, pv)
+		recv := fn.Emit(0, mir.OpChanRecv, tys["int"], 8, "", 0, 2, ch, mem)
+		mem = recv
+		// Simulated runtime.GC() + deref after resume + keepalive(kp) at exit.
+		mem = fn.Emit(0, mir.OpCall, 0, 0, "runtime.GC", 0, 3, mem)
+		pObj := fn.Emit(0, mir.OpConvert, tys["ptrInt"], 0, "", 0, 4, pv)
+		val := fn.Emit(0, mir.OpLoad, tys["int"], 0, "", 0, 4, pObj, mem)
+		mem = fn.Emit(0, mir.OpIntrinsic, 0, 5, "llgo.internal_keepalive", 0, 5, kp, mem)
+		out := fn.Emit(0, mir.OpAdd, tys["int"], 0, "", 0, 5, val, recv)
+		fn.SetReturn(0, out, mem)
+
+		sites := []mir.ValueID{recv}
+		live := computeLiveAcrossSuspends(fn, sites)
+		fl := buildNativeFrameLayout(fn, pkg, sites, live, false, false, 8)
+		if err := verifyNativeFrameLayout(fn, pkg, fl, 8, true); err != nil {
+			t.Fatalf("verifyNativeFrameLayout failed: %v", err)
+		}
+		if fl.Remat.remats(kp) {
+			t.Fatalf("GC SAFETY VIOLATION: FlagUintptrEscapes keepalive kp (unsafe.Pointer) v%d was rematerialized from uintptr!", kp)
+		}
+		fidx, ok := fl.SpillField[kp]
+		if !ok {
+			t.Fatalf("expected FlagUintptrEscapes keepalive kp v%d to be spilled as unsafe.Pointer in frame", kp)
+		}
+		if !fl.Fields[fidx].HasPointers || fl.Fields[fidx].Offset >= fl.PtrData {
+			t.Fatalf("expected kp field to be GC-traced in [0, PtrData=%d), got off=%d HasPointers=%v",
+				fl.PtrData, fl.Fields[fidx].Offset, fl.Fields[fidx].HasPointers)
+		}
+		// Verify verifyNativeFrameLayout rejects synthetic remat of kp from uintptr!
+		bad := *fl
+		badRemat := *fl.Remat
+		badRemat.isRemat = append([]bool(nil), fl.Remat.isRemat...)
+		badRemat.leaves = append([][]mir.ValueID(nil), fl.Remat.leaves...)
+		badRemat.isRemat[kp] = true
+		badRemat.leaves[kp] = []mir.ValueID{pv}
+		bad.Remat = &badRemat
+		if err := verifyNativeFrameLayout(fn, pkg, &bad, 8, true); err == nil {
+			t.Fatalf("expected verifyNativeFrameLayout to reject remat of unsafe.Pointer from uintptr under FlagUintptrEscapes")
+		}
+	})
+
+	// Negative Control 5: Address-producing ops pointing to zero-sized struct{} MUST
 	// remain pointers (never turned into OpConstNil(struct{})!).
 	t.Run("ZeroSizedStructAddrNotTurnedIntoValue", func(t *testing.T) {
 		fn := mir.NewFunc("demo.negZeroStructAddr", spec)

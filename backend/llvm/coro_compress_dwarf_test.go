@@ -209,17 +209,17 @@ func BigSRetSuspend(ch chan int, seed int64) BigResult {
 		t.Fatal(err)
 	}
 
-	compileWith := func(opt backend.OptLevel, dbg bool) *backend.Result {
+	compileFor := func(tSpec *target.Spec, opt backend.OptLevel, dbg bool) *backend.Result {
 		t.Helper()
-		be, err := llvm.New(spec, opt, false)
+		be, err := llvm.New(tSpec, opt, false)
 		if err != nil {
-			t.Fatalf("llvm.New: %v", err)
+			t.Fatalf("llvm.New(%s): %v", tSpec.Triple, err)
 		}
 		defer be.Close()
 		res, err := driver.CompilePackage(driver.CompileRequest{
 			PkgPath:   "example.com/corodbg",
 			GoVersion: "go1.26",
-			Target:    spec,
+			Target:    tSpec,
 			Sources:   []frontend.SourceFile{{Name: "corodbg.go", Src: src}},
 			Backend:   be,
 			Opts: backend.Options{
@@ -230,15 +230,14 @@ func BigSRetSuspend(ch chan int, seed int64) BigResult {
 			},
 		})
 		if err != nil {
-			t.Fatalf("CompilePackage(opt=%d, dbg=%v) failed: %v", opt, dbg, err)
+			t.Fatalf("CompilePackage(%s, opt=%d, dbg=%v) failed: %v", tSpec.Triple, opt, dbg, err)
 		}
 		return res
 	}
 
-	// 1. Debug build (-g -O0): inspect LLVM IR, Go debug/dwarf, and llvm-dwarfdump --verify.
-	dbgRes := compileWith(backend.OptO0, true)
+	// 1. Host target debug build (-g -O0): verify LLVM IR DW_OP_plus_uconst & DILocalVariables.
+	dbgRes := compileFor(spec, backend.OptO0, true)
 
-	// Verify LLVM IR contains DW_OP_plus_uconst expressions & expected DILocalVariables.
 	for _, wantIR := range []string{
 		`!DILocalVariable(name: "alpha", arg: 2`,
 		`!DILocalVariable(name: "localAcc"`,
@@ -253,8 +252,6 @@ func BigSRetSuspend(ch chan int, seed int64) BigResult {
 		}
 	}
 
-	// Parse LLVM IR !DIExpression offsets per variable inside each function to cross-check
-	// against the compiled object's DWARF bytecode!
 	irPlusRe := regexp.MustCompile(`DW_OP_plus_uconst,\s*(\d+)`)
 	if matches := irPlusRe.FindAllStringSubmatch(dbgRes.IR, -1); len(matches) < 6 {
 		t.Fatalf("expected >= 6 DW_OP_plus_uconst expressions in LLVM IR, got %d", len(matches))
@@ -266,186 +263,159 @@ func BigSRetSuspend(ch chan int, seed int64) BigResult {
 			}
 		}
 	}
-
-	// Inspect the actual compiled Mach-O / ELF object DWARF using Go's debug/dwarf!
-	dw := openObjectDWARF(t, dbgRes.Object)
-	type dwarfVarInfo struct {
-		tag  dwarf.Tag
-		loc  decodedDwarfPlusUconst
-		raw  []byte
-		seen bool
-	}
-	varsByFn := make(map[string]map[string]dwarfVarInfo)
-	reader := dw.Reader()
-	curFn := ""
-	for {
-		entry, err := reader.Next()
-		if err != nil {
-			t.Fatalf("dwarf.Reader.Next: %v", err)
-		}
-		if entry == nil {
-			break
-		}
-		switch entry.Tag {
-		case dwarf.TagSubprogram:
-			if name, ok := entry.Val(dwarf.AttrName).(string); ok {
-				curFn = name
-			} else {
-				curFn = ""
-			}
-		case dwarf.TagVariable, dwarf.TagFormalParameter:
-			if curFn == "" {
-				continue
-			}
-			vname, _ := entry.Val(dwarf.AttrName).(string)
-			if vname == "" {
-				continue
-			}
-			locBytes, ok := entry.Val(dwarf.AttrLocation).([]byte)
-			if !ok || len(locBytes) == 0 {
-				continue
-			}
-			dec, err := parseDwarfLocationExpr(locBytes)
-			if err != nil {
-				continue
-			}
-			if varsByFn[curFn] == nil {
-				varsByFn[curFn] = make(map[string]dwarfVarInfo)
-			}
-			varsByFn[curFn][vname] = dwarfVarInfo{tag: entry.Tag, loc: dec, raw: locBytes, seen: true}
-		}
+	if len(dbgRes.Object) == 0 {
+		t.Fatalf("expected non-empty host debug object")
 	}
 
-	// Assert StraightSuspend$resume, LoopSuspend$resume, LoopSuspend$rescoro, BigSRetSuspend$resume,
-	// and promoted slot escapedHeap in StraightSuspend$coro ALL carry valid DW_OP_plus_uconst!
-	checkFnVar := func(fnName, varName string, wantTag dwarf.Tag, wantIndirect bool) uint64 {
+	// 2. Inspect actual compiled DWARF bytecode via Go debug/dwarf (Mach-O & ELF) on
+	//    BOTH darwin/arm64 (Mach-O) and linux/amd64 (ELF) on every host OS (including Windows!).
+	verifyObjectDWARF := func(label string, obj []byte) {
 		t.Helper()
-		fmap := varsByFn[fnName]
-		if fmap == nil {
-			t.Fatalf("DWARF missing subprogram variables for %q (found fns: %v)", fnName, func() []string {
+		dw := openObjectDWARF(t, obj)
+		type dwarfVarInfo struct {
+			tag  dwarf.Tag
+			loc  decodedDwarfPlusUconst
+			raw  []byte
+			seen bool
+		}
+		varsByFn := make(map[string]map[string]dwarfVarInfo)
+		reader := dw.Reader()
+		curFn := ""
+		for {
+			entry, err := reader.Next()
+			if err != nil {
+				t.Fatalf("%s: dwarf.Reader.Next: %v", label, err)
+			}
+			if entry == nil {
+				break
+			}
+			switch entry.Tag {
+			case dwarf.TagSubprogram:
+				if name, ok := entry.Val(dwarf.AttrName).(string); ok {
+					curFn = name
+				} else {
+					curFn = ""
+				}
+			case dwarf.TagVariable, dwarf.TagFormalParameter:
+				if curFn == "" {
+					continue
+				}
+				vname, _ := entry.Val(dwarf.AttrName).(string)
+				if vname == "" {
+					continue
+				}
+				locBytes, ok := entry.Val(dwarf.AttrLocation).([]byte)
+				if !ok || len(locBytes) == 0 {
+					continue
+				}
+				dec, err := parseDwarfLocationExpr(locBytes)
+				if err != nil {
+					continue
+				}
+				if varsByFn[curFn] == nil {
+					varsByFn[curFn] = make(map[string]dwarfVarInfo)
+				}
+				varsByFn[curFn][vname] = dwarfVarInfo{tag: entry.Tag, loc: dec, raw: locBytes, seen: true}
+			}
+		}
+
+		checkFnVar := func(fnName, varName string, wantTag dwarf.Tag, wantIndirect bool) uint64 {
+			t.Helper()
+			fmap := varsByFn[fnName]
+			if fmap == nil {
 				var ks []string
 				for k := range varsByFn {
 					ks = append(ks, k)
 				}
-				return ks
-			}())
-		}
-		vi, ok := fmap[varName]
-		if !ok {
-			t.Fatalf("DWARF subprogram %q missing variable %q (found: %+v)", fnName, varName, fmap)
-		}
-		if vi.tag != wantTag {
-			t.Errorf("DWARF %s.%s tag=%v, want %v", fnName, varName, vi.tag, wantTag)
-		}
-		if len(vi.loc.offsets) == 0 {
-			t.Fatalf("DWARF %s.%s location %x missing DW_OP_plus_uconst", fnName, varName, vi.raw)
-		}
-		if vi.loc.offsets[0] < 24 {
-			t.Errorf("DWARF %s.%s DW_OP_plus_uconst offset=%d < 24B header", fnName, varName, vi.loc.offsets[0])
-		}
-		wantMinDerefs := 1
-		if wantIndirect {
-			wantMinDerefs = 2
-		}
-		if vi.loc.derefCount < wantMinDerefs {
-			t.Errorf("DWARF %s.%s derefCount=%d, want >= %d (raw=%x)", fnName, varName, vi.loc.derefCount, wantMinDerefs, vi.raw)
-		}
-		return vi.loc.offsets[0]
-	}
-
-	alphaOff := checkFnVar("example.com/corodbg.StraightSuspend$resume", "alpha", dwarf.TagFormalParameter, false)
-	accOff := checkFnVar("example.com/corodbg.StraightSuspend$resume", "localAcc", dwarf.TagVariable, false)
-	escResumeOff := checkFnVar("example.com/corodbg.StraightSuspend$resume", "escapedHeap", dwarf.TagVariable, true)
-	escCoroOff := checkFnVar("example.com/corodbg.StraightSuspend$coro", "escapedHeap", dwarf.TagVariable, true)
-	if escResumeOff != escCoroOff {
-		t.Fatalf("escapedHeap frame offset mismatch: $resume=%d vs $coro=%d", escResumeOff, escCoroOff)
-	}
-	if alphaOff == accOff {
-		t.Fatalf("distinct live locals alpha and localAcc must have distinct frame offsets (both %d)", alphaOff)
-	}
-
-	limResOff := checkFnVar("example.com/corodbg.LoopSuspend$resume", "limit", dwarf.TagFormalParameter, false)
-	limRescoroOff := checkFnVar("example.com/corodbg.LoopSuspend$rescoro", "limit", dwarf.TagFormalParameter, false)
-	totResOff := checkFnVar("example.com/corodbg.LoopSuspend$resume", "total", dwarf.TagVariable, false)
-	totRescoroOff := checkFnVar("example.com/corodbg.LoopSuspend$rescoro", "total", dwarf.TagVariable, false)
-	if limResOff != limRescoroOff || totResOff != totRescoroOff {
-		t.Fatalf("LoopSuspend $resume vs $rescoro offset mismatch: limit=(%d,%d) total=(%d,%d)",
-			limResOff, limRescoroOff, totResOff, totRescoroOff)
-	}
-
-	checkFnVar("example.com/corodbg.BigSRetSuspend$resume", "base", dwarf.TagVariable, false)
-	t.Logf("DWARF DW_OP_plus_uconst verified: StraightSuspend(alpha=+%d, localAcc=+%d, escapedHeap=*+%d), LoopSuspend(limit=+%d, total=+%d)",
-		alphaOff, accOff, escResumeOff, limResOff, totResOff)
-
-	// Run llvm-dwarfdump --verify (or dwarfdump --verify) on the compiled .o to confirm 0 DWARF errors!
-	objPath := filepath.Join(t.TempDir(), "corodbg.o")
-	if err := os.WriteFile(objPath, dbgRes.Object, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	for _, cand := range []string{"/opt/homebrew/opt/llvm@22/bin/llvm-dwarfdump", "llvm-dwarfdump", "dwarfdump"} {
-		if toolPath, err := exec.LookPath(cand); err == nil {
-			out, err := exec.Command(toolPath, "--verify", objPath).CombinedOutput()
-			if err != nil {
-				t.Fatalf("%s --verify failed: %v\n%s", toolPath, err, string(out))
+				t.Fatalf("%s: DWARF missing subprogram variables for %q (found fns: %v)", label, fnName, ks)
 			}
-			t.Logf("%s --verify passed cleanly", toolPath)
-			break
-		}
-	}
-
-	// 2. Also verify Linux ELF (x86_64) cross-target DWARF emits valid DW_OP_plus_uconst
-	//    via debug/elf + debug/dwarf (Mach-O + ELF parity!).
-	if elfSpec, err := target.Resolve("linux", "amd64", ""); err == nil {
-		elfBE, err := llvm.New(elfSpec, backend.OptO0, false)
-		if err != nil {
-			t.Fatalf("llvm.New(linux/amd64): %v", err)
-		}
-		defer elfBE.Close()
-		elfRes, err := driver.CompilePackage(driver.CompileRequest{
-			PkgPath:   "example.com/corodbg",
-			GoVersion: "go1.26",
-			Target:    elfSpec,
-			Sources:   []frontend.SourceFile{{Name: "corodbg.go", Src: src}},
-			Backend:   elfBE,
-			Opts: backend.Options{
-				OptLevel:   backend.OptO0,
-				EmitObject: true,
-				DebugInfo:  true,
-			},
-		})
-		if err != nil {
-			t.Fatalf("CompilePackage(linux/amd64 -g) failed: %v", err)
-		}
-		elfDW := openObjectDWARF(t, elfRes.Object)
-		elfReader := elfDW.Reader()
-		elfFound := 0
-		elfCurFn := ""
-		for {
-			e, err := elfReader.Next()
-			if err != nil {
-				t.Fatalf("elf dwarf.Reader.Next: %v", err)
+			vi, ok := fmap[varName]
+			if !ok {
+				t.Fatalf("%s: DWARF subprogram %q missing variable %q (found: %+v)", label, fnName, varName, fmap)
 			}
-			if e == nil {
+			if vi.tag != wantTag {
+				t.Errorf("%s: DWARF %s.%s tag=%v, want %v", label, fnName, varName, vi.tag, wantTag)
+			}
+			if len(vi.loc.offsets) == 0 {
+				t.Fatalf("%s: DWARF %s.%s location %x missing DW_OP_plus_uconst", label, fnName, varName, vi.raw)
+			}
+			if vi.loc.offsets[0] < 24 {
+				t.Errorf("%s: DWARF %s.%s DW_OP_plus_uconst offset=%d < 24B header", label, fnName, varName, vi.loc.offsets[0])
+			}
+			wantMinDerefs := 1
+			if wantIndirect {
+				wantMinDerefs = 2
+			}
+			if vi.loc.derefCount < wantMinDerefs {
+				t.Errorf("%s: DWARF %s.%s derefCount=%d, want >= %d (raw=%x)", label, fnName, varName, vi.loc.derefCount, wantMinDerefs, vi.raw)
+			}
+			return vi.loc.offsets[0]
+		}
+
+		alphaOff := checkFnVar("example.com/corodbg.StraightSuspend$resume", "alpha", dwarf.TagFormalParameter, false)
+		accOff := checkFnVar("example.com/corodbg.StraightSuspend$resume", "localAcc", dwarf.TagVariable, false)
+		escResumeOff := checkFnVar("example.com/corodbg.StraightSuspend$resume", "escapedHeap", dwarf.TagVariable, true)
+		escCoroOff := checkFnVar("example.com/corodbg.StraightSuspend$coro", "escapedHeap", dwarf.TagVariable, true)
+		if escResumeOff != escCoroOff {
+			t.Fatalf("%s: escapedHeap frame offset mismatch: $resume=%d vs $coro=%d", label, escResumeOff, escCoroOff)
+		}
+		if alphaOff == accOff {
+			t.Fatalf("%s: distinct live locals alpha and localAcc must have distinct frame offsets (both %d)", label, alphaOff)
+		}
+
+		limResOff := checkFnVar("example.com/corodbg.LoopSuspend$resume", "limit", dwarf.TagFormalParameter, false)
+		limRescoroOff := checkFnVar("example.com/corodbg.LoopSuspend$rescoro", "limit", dwarf.TagFormalParameter, false)
+		totResOff := checkFnVar("example.com/corodbg.LoopSuspend$resume", "total", dwarf.TagVariable, false)
+		totRescoroOff := checkFnVar("example.com/corodbg.LoopSuspend$rescoro", "total", dwarf.TagVariable, false)
+		if limResOff != limRescoroOff || totResOff != totRescoroOff {
+			t.Fatalf("%s: LoopSuspend $resume vs $rescoro offset mismatch: limit=(%d,%d) total=(%d,%d)",
+				label, limResOff, limRescoroOff, totResOff, totRescoroOff)
+		}
+
+		checkFnVar("example.com/corodbg.BigSRetSuspend$resume", "base", dwarf.TagVariable, false)
+		t.Logf("%s DWARF DW_OP_plus_uconst verified: StraightSuspend(alpha=+%d, localAcc=+%d, escapedHeap=*+%d), LoopSuspend(limit=+%d, total=+%d)",
+			label, alphaOff, accOff, escResumeOff, limResOff, totResOff)
+
+		// Run llvm-dwarfdump --verify (or dwarfdump --verify) when available to confirm 0 DWARF errors.
+		objPath := filepath.Join(t.TempDir(), label+".o")
+		if err := os.WriteFile(objPath, obj, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, cand := range []string{"/opt/homebrew/opt/llvm@22/bin/llvm-dwarfdump", "llvm-dwarfdump", "dwarfdump"} {
+			if toolPath, err := exec.LookPath(cand); err == nil {
+				out, err := exec.Command(toolPath, "--verify", objPath).CombinedOutput()
+				if err != nil {
+					t.Fatalf("%s: %s --verify failed: %v\n%s", label, toolPath, err, string(out))
+				}
+				t.Logf("%s: %s --verify passed cleanly", label, toolPath)
 				break
 			}
-			if e.Tag == dwarf.TagSubprogram {
-				elfCurFn, _ = e.Val(dwarf.AttrName).(string)
-			} else if (e.Tag == dwarf.TagVariable || e.Tag == dwarf.TagFormalParameter) &&
-				(elfCurFn == "example.com/corodbg.StraightSuspend$resume" || elfCurFn == "example.com/corodbg.LoopSuspend$rescoro") {
-				if lb, ok := e.Val(dwarf.AttrLocation).([]byte); ok {
-					if dec, derr := parseDwarfLocationExpr(lb); derr == nil && len(dec.offsets) > 0 && dec.offsets[0] >= 24 {
-						elfFound++
-					}
-				}
+		}
+	}
+
+	for _, tc := range []struct {
+		label  string
+		goos   string
+		goarch string
+	}{
+		{"darwin-arm64", "darwin", "arm64"},
+		{"linux-amd64", "linux", "amd64"},
+	} {
+		var obj []byte
+		if runtime.GOOS == tc.goos && runtime.GOARCH == tc.goarch {
+			obj = dbgRes.Object
+		} else {
+			xSpec, err := target.Resolve(tc.goos, tc.goarch, "")
+			if err != nil {
+				t.Fatalf("target.Resolve(%s): %v", tc.label, err)
 			}
+			obj = compileFor(xSpec, backend.OptO0, true).Object
 		}
-		if elfFound < 4 {
-			t.Fatalf("linux/amd64 ELF DWARF expected >= 4 DW_OP_plus_uconst coroutine vars, got %d", elfFound)
-		}
+		verifyObjectDWARF(tc.label, obj)
 	}
 
 	// 3. Also verify -g -O2 compiles cleanly with IR verification!
-	dbgO2Res := compileWith(backend.OptO2, true)
+	dbgO2Res := compileFor(spec, backend.OptO2, true)
 	if len(dbgO2Res.Object) == 0 {
 		t.Fatalf("expected non-empty -g -O2 object")
 	}
@@ -453,7 +423,7 @@ func BigSRetSuspend(ch chan int, seed int64) BigResult {
 	// 4. Non-debug build (-O2 and -O0, DebugInfo=false): strictly ZERO DILocalVariable /
 	//    DW_OP_plus_uconst / .coro.frame.dbg metadata!
 	for _, opt := range []backend.OptLevel{backend.OptO0, backend.OptO2} {
-		relRes := compileWith(opt, false)
+		relRes := compileFor(spec, opt, false)
 		for _, forbidden := range []string{"!DILocalVariable", "DW_OP_plus_uconst", ".coro.frame.dbg"} {
 			if strings.Contains(relRes.IR, forbidden) {
 				t.Fatalf("DebugInfo=false (opt=%d) leaked %q into LLVM IR!", opt, forbidden)

@@ -64,6 +64,15 @@ func isZeroLeafRematOp(pkg *hir.Package, fn *mir.Func, vid mir.ValueID) bool {
 	}
 }
 
+// isBackendGCPtrValue reports whether vid has a true pointer-bearing HIR type
+// traced as a GC pointer by LLVM/Kova stack allocas and SSA roots (strictly
+// excluding hir.TypeUintptr even under FlagUintptrEscapes, because uintptr
+// lowers to integer i64 in backend IR and is NOT traced across runtime.GC()
+// calls during synchronous execution between suspend points).
+func isBackendGCPtrValue(pkg *hir.Package, fn *mir.Func, vid mir.ValueID, ptrSize int64) bool {
+	return isPtrBearingCoroValue(pkg, fn, vid, ptrSize, false)
+}
+
 func isPtrBearingCoroValue(pkg *hir.Package, fn *mir.Func, vid mir.ValueID, ptrSize int64, uintptrEscapes bool) bool {
 	if int(vid) >= len(fn.Values) {
 		return false
@@ -111,13 +120,17 @@ func isRematAddrChainOp(pkg *hir.Package, fn *mir.Func, vid mir.ValueID, ptrSize
 	case mir.OpUnsafeAdd, mir.OpPtrIndex:
 		if len(args) >= 2 && int(args[0]) < len(fn.Values) && int(args[1]) < len(fn.Values) &&
 			fn.Values[args[1]].Op == mir.OpConstInt &&
-			isPtrBearingCoroValue(pkg, fn, args[0], ptrSize, uintptrEscapes) {
+			isBackendGCPtrValue(pkg, fn, args[0], ptrSize) {
 			return args[0], true
 		}
 	case mir.OpConvert:
+		// Only rematerialize pointer->pointer casts when BOTH endpoints are true
+		// backend-traced GC pointers. NEVER rematerialize unsafe.Pointer/*T from
+		// uintptr (even under FlagUintptrEscapes), or runtime.GC() after resume
+		// will lose the ptr-typed keepalive root while the value sits in an i64 slot!
 		if isPureCoroConvert(pkg, fn, vid) && len(args) == 1 &&
-			isPtrBearingCoroValue(pkg, fn, vid, ptrSize, uintptrEscapes) &&
-			isPtrBearingCoroValue(pkg, fn, args[0], ptrSize, uintptrEscapes) {
+			isBackendGCPtrValue(pkg, fn, vid, ptrSize) &&
+			isBackendGCPtrValue(pkg, fn, args[0], ptrSize) {
 			return args[0], true
 		}
 	}
@@ -127,8 +140,9 @@ func isRematAddrChainOp(pkg *hir.Package, fn *mir.Func, vid mir.ValueID, ptrSize
 // isRematPureExprStep reports whether vid is a strictly pure, non-trapping,
 // non-memory-reading expression eligible for bounded-depth rematerialization.
 // CRITICAL SOUNDNESS BOUNDARY: OpLoad and all memory/side-effecting ops are
-// strictly rejected, and non-pointer -> pointer OpConvert is rejected so GC
-// root tracing is never weakened.
+// strictly rejected, and non-GC-pointer -> GC-pointer OpConvert (including
+// uintptr -> unsafe.Pointer/*T under FlagUintptrEscapes) is strictly rejected
+// so backend GC root tracing is never weakened.
 func isRematPureExprStep(pkg *hir.Package, fn *mir.Func, vid mir.ValueID, ptrSize int64, uintptrEscapes bool) bool {
 	if !isPureNonTrappingCoroOp(pkg, fn, vid) {
 		return false
@@ -140,9 +154,10 @@ func isRematPureExprStep(pkg *hir.Package, fn *mir.Func, vid mir.ValueID, ptrSiz
 		mir.OpConstString, mir.OpConstComplex, mir.OpGlobalAddr:
 		return true
 	case mir.OpConvert:
-		// Never rematerialize a GC pointer from a non-pointer (e.g. uintptr -> *T).
-		if isPtrBearingCoroValue(pkg, fn, vid, ptrSize, uintptrEscapes) &&
-			(len(args) < 1 || !isPtrBearingCoroValue(pkg, fn, args[0], ptrSize, uintptrEscapes)) {
+		// Never rematerialize a backend-traced GC pointer from a non-GC-pointer
+		// (e.g. uintptr -> unsafe.Pointer / *T, even when FlagUintptrEscapes is set).
+		if isBackendGCPtrValue(pkg, fn, vid, ptrSize) &&
+			(len(args) < 1 || !isBackendGCPtrValue(pkg, fn, args[0], ptrSize)) {
 			return false
 		}
 		return true
@@ -756,19 +771,33 @@ func verifyNativeFrameLayout(
 	}
 
 	// Verify rematerialization plan soundness: NO memory-reading or side-effecting op
-	// is ever marked rematerializable, and every remat leaf is backed in the frame!
+	// is ever marked rematerializable, NO backend-traced GC pointer is rematerialized
+	// solely from non-GC-pointer leaves (e.g. uintptr under FlagUintptrEscapes), and
+	// every remat leaf is backed in the frame!
 	if fl.Remat != nil {
 		for vi, isR := range fl.Remat.isRemat {
 			if !isR || vi >= len(fn.Values) {
 				continue
 			}
+			vid := mir.ValueID(vi)
 			v := &fn.Values[vi]
 			if v.Op == mir.OpLoad || v.Op.RequiresMem() || v.Op.ProducesMem() {
 				return fmt.Errorf("mir/coro verify: %s unsound remat of memory/side-effect op v%d (%v)", fn.Name, vi, v.Op)
 			}
+			isGCPtr := isBackendGCPtrValue(pkg, fn, vid, ptrSize)
+			if v.Op == mir.OpConvert && isGCPtr {
+				args := fn.ValueArgs(vid)
+				if len(args) < 1 || !isBackendGCPtrValue(pkg, fn, args[0], ptrSize) {
+					return fmt.Errorf("mir/coro verify: %s unsound remat of non-ptr->GC-ptr OpConvert v%d", fn.Name, vi)
+				}
+			}
+			hasGCPtrLeaf := false
 			for _, lf := range fl.Remat.leaves[vi] {
 				if int(lf) >= len(fn.Values) {
 					return fmt.Errorf("mir/coro verify: %s remat v%d leaf v%d out of range", fn.Name, vi, lf)
+				}
+				if isBackendGCPtrValue(pkg, fn, lf, ptrSize) {
+					hasGCPtrLeaf = true
 				}
 				if fn.Values[lf].Op == mir.OpAlloc {
 					continue
@@ -776,6 +805,9 @@ func verifyNativeFrameLayout(
 				if _, hasSpill := fl.SpillField[lf]; !hasSpill {
 					return fmt.Errorf("mir/coro verify: %s remat v%d leaf v%d missing from SpillField", fn.Name, vi, lf)
 				}
+			}
+			if isGCPtr && len(fl.Remat.leaves[vi]) > 0 && !hasGCPtrLeaf {
+				return fmt.Errorf("mir/coro verify: %s remat of GC pointer v%d has no GC-pointer-typed leaf", fn.Name, vi)
 			}
 		}
 	}
