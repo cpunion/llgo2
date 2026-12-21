@@ -44,7 +44,7 @@ type switchCluster struct {
 
 // isSwitchEligibleBlock checks the shared block-level preconditions for a MIR
 // block to be absorbed or skipped during switch/range-guard lowering:
-// non-entry, non-EH-unwind, zero non-mem phis, zero sunk zero-allocs, zero TLS.
+// non-entry, non-EH-unwind, zero non-mem phis, zero TLS.
 func (fe *funcEmitter) isSwitchEligibleBlock(blkIdx int) bool {
 	if blkIdx <= 0 || blkIdx >= len(fe.fn.Blocks) {
 		return false
@@ -53,7 +53,6 @@ func (fe *funcEmitter) isSwitchEligibleBlock(blkIdx int) bool {
 		return false
 	}
 	return len(fe.phisByMIR[blkIdx]) == 0 &&
-		len(fe.sunkZeroAllocs[blkIdx]) == 0 &&
 		!fe.blockHasEmittedTls(blkIdx)
 }
 
@@ -485,8 +484,7 @@ func (fe *funcEmitter) matchRangeGuard(blkIdx int, wantScrut mir.ValueID, wantKe
 		!fe.isSwitchEligibleBlock(bbSecond) || bbJoin <= 0 || bbJoin >= len(fe.fn.Blocks) {
 		return zero, false
 	}
-	if (fe.hasDwarfEH && uint32(bbJoin) == fe.ehUnwindBlk) ||
-		len(fe.sunkZeroAllocs[bbJoin]) > 0 || fe.blockHasEmittedTls(bbJoin) {
+	if (fe.hasDwarfEH && uint32(bbJoin) == fe.ehUnwindBlk) || fe.blockHasEmittedTls(bbJoin) {
 		return zero, false
 	}
 	bSec := &fe.fn.Blocks[bbSecond]

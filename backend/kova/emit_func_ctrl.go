@@ -33,13 +33,6 @@ func (fe *funcEmitter) emitMIRBlockBody(bi int) {
 		fe.recordBlockTlsVid(v)
 	}
 
-	// L5: Emit any zero-initializations sunk to this block before its instructions.
-	if sunk := fe.sunkZeroAllocs[bi]; len(sunk) > 0 {
-		for _, za := range sunk {
-			fe.emitZeroMem(za.slot, za.size)
-		}
-	}
-
 	for _, vid := range b.Values {
 		if fe.isDeadVal(vid) {
 			continue
@@ -363,10 +356,6 @@ func (fe *funcEmitter) emitMIRBlockBody(bi int) {
 			if len(args) >= 2 {
 				ptr := fe.evalScalar(args[0], TyPtrAs0, true)
 				valTid := fe.fn.Values[args[1]].Type
-				valR := fe.evalVal(args[1])
-				if valR.kind == valNone {
-					continue
-				}
 				isWB := v.Op == mir.OpWriteBarrier && fe.e.tp.isNativeGoGC && !fe.isLocalAddr(args[0])
 				vol := false
 				if (v.Flags & mir.FlagVolatile) != 0 {
@@ -374,6 +363,17 @@ func (fe *funcEmitter) emitMIRBlockBody(bi int) {
 					if !fe.wasDwarfEH || !isIntDefer {
 						vol = true
 					}
+				}
+				if !isWB && !vol && fe.fn.Values[args[1]].Op == mir.OpConstNil && valTid != 0 {
+					fi := fe.e.flatOf(valTid)
+					if fe.repKindForType(valTid, fi) == valMem && fi.Size > 0 {
+						fe.emitZeroMem(ptr, fi.Size)
+						continue
+					}
+				}
+				valR := fe.evalVal(args[1])
+				if valR.kind == valNone {
+					continue
 				}
 				var storeTid hir.TypeID
 				if valR.kind == valScalar {

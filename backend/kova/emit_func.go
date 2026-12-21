@@ -171,9 +171,6 @@ type funcEmitter struct {
 	// OpFieldExtract / OpExtractTuple (0 => unused or non-candidate, ^uint64(0) => full load).
 	loadLeafMask []uint64
 
-	// L5: Sunk per-block OpAlloc zero-initializations (non-GC-rooted allocas).
-	sunkZeroAllocs map[int][]sunkZeroAlloc
-
 	// Block-local and bb0-prefix constant deduplication to avoid bloating KIR
 	// instructions and constant pools on large functions.
 	constPoolIdx   map[uint64]int32
@@ -295,40 +292,12 @@ func (e *moduleEmitter) emitFunctionBody(fn *mir.Func, decl *backend.FuncDecl) e
 		fe.entryTlsVid = fe.coroTlsVid
 	}
 
-	// Pre-compute OpAlloc sizes and plan L5 loop-safe / GC-safe zero-init placement
-	// before binding entry stack slots (keeping all OP_STACK_SLOT in bb0 prefix).
-	allocSizes := make(map[mir.ValueID]int64)
-	allocAligns := make(map[mir.ValueID]int64)
-	for i := range fn.Values {
-		v := &fn.Values[i]
-		if v.Op != mir.OpAlloc || fe.isDeadVal(mir.ValueID(i)) {
-			continue
-		}
-		var sz, al int64
-		if v.Type == 0 || (int(v.Type) < len(e.unit.Types) && e.unit.Types[v.Type].Kind == hir.TypeVoid) {
-			sz = e.tp.wordSize
-			al = e.tp.wordSize
-		} else {
-			fi := e.flatOf(v.Type)
-			sz = fi.Size
-			al = fi.Align
-			if sz <= 0 {
-				sz = 1
-			}
-			if al <= 0 {
-				al = 1
-			}
-		}
-		if v.AuxInt < 0 {
-			explicitAl := -v.AuxInt
-			if explicitAl > al && (explicitAl&(explicitAl-1)) == 0 {
-				al = explicitAl
-			}
-		}
-		allocSizes[mir.ValueID(i)] = sz
-		allocAligns[mir.ValueID(i)] = al
-	}
-	zeroPlans := fe.planAllocZeroInits(allocSizes)
+	// Identify OpAlloc values referenced by at least one reachable non-dead
+	// data operand so dead allocas skip zero-init even at -O0/-Oz. Live
+	// allocas emit zero-init in bb0 prefix (preserving GC/EH safepoint
+	// invariants), while Kova Stage 1.5 (`slot_dse` + `slot_sink`) eliminates
+	// overwritten stores and sinks cold-branch zero-inits automatically.
+	usedAllocs := fe.computeUsedAllocs()
 
 	// Pre-bind all OpParam and OpAlloc values in bb0 prefix so every stack slot
 	// strictly dominates all blocks (including eh.lpad and ehUnwindBlk).
@@ -378,21 +347,30 @@ func (e *moduleEmitter) emitFunctionBody(fn *mir.Func, decl *backend.FuncDecl) e
 			if fe.isDeadVal(vid) {
 				continue
 			}
-			sz := allocSizes[vid]
-			al := allocAligns[vid]
-			slot := fe.emitEntryStackSlot(sz, al)
-			zp := zeroPlans[vid]
-			switch zp.kind {
-			case azEntry:
-				fe.emitZeroMemPrefix(slot, sz)
-			case azSunk:
-				if fe.sunkZeroAllocs == nil {
-					fe.sunkZeroAllocs = make(map[int][]sunkZeroAlloc)
+			var sz, al int64
+			if v.Type == 0 || (int(v.Type) < len(e.unit.Types) && e.unit.Types[v.Type].Kind == hir.TypeVoid) {
+				sz = e.tp.wordSize
+				al = e.tp.wordSize
+			} else {
+				fi := e.flatOf(v.Type)
+				sz = fi.Size
+				al = fi.Align
+				if sz <= 0 {
+					sz = 1
 				}
-				fe.sunkZeroAllocs[zp.targetBlk] = append(fe.sunkZeroAllocs[zp.targetBlk], sunkZeroAlloc{
-					slot: slot,
-					size: sz,
-				})
+				if al <= 0 {
+					al = 1
+				}
+			}
+			if v.AuxInt < 0 {
+				explicitAl := -v.AuxInt
+				if explicitAl > al && (explicitAl&(explicitAl-1)) == 0 {
+					al = explicitAl
+				}
+			}
+			slot := fe.emitEntryStackSlot(sz, al)
+			if usedAllocs[i] && sz > 0 && (v.Flags&mir.FlagNoZeroInit) == 0 && !strings.HasPrefix(v.AuxSym, ".coro.ret") {
+				fe.emitZeroMemPrefix(slot, sz)
 			}
 			fe.vals[i] = valRep{
 				kind:   valScalar,
@@ -1192,11 +1170,44 @@ func (fe *funcEmitter) typeDesc(tid hir.TypeID) *hir.TypeDesc {
 	return &fe.e.unit.Types[tid]
 }
 
+func (fe *funcEmitter) computeUsedAllocs() []bool {
+	nVals := len(fe.fn.Values)
+	used := make([]bool, nVals)
+	for _, bi := range fe.rpoOrder {
+		b := &fe.fn.Blocks[bi]
+		for _, vid := range b.Values {
+			if fe.isDeadVal(vid) {
+				continue
+			}
+			v := &fe.fn.Values[vid]
+			if v.Op == mir.OpPhi && (v.Flags&mir.FlagIsMem) != 0 {
+				continue
+			}
+			args := fe.fn.ValueArgs(vid)
+			scanN := len(args)
+			if v.Op.RequiresMem() && scanN > 0 {
+				scanN--
+			}
+			for k := 0; k < scanN; k++ {
+				if int(args[k]) < nVals {
+					used[args[k]] = true
+				}
+			}
+		}
+		if b.Cond != mir.NoValue && int(b.Cond) < nVals {
+			used[b.Cond] = true
+		}
+		if b.RetVal != mir.NoValue && int(b.RetVal) < nVals {
+			used[b.RetVal] = true
+		}
+	}
+	return used
+}
+
 // finalize lowers the dynamic bBlock CFG into a verified contiguous KirFunc:
 // prunes unreachable helper blocks, numbers final ValIDs sequentially, and
 // remaps all operand / block / arg_pool references.
 func (fe *funcEmitter) finalize() {
-	fe.threadConstBranchJumps()
 	nb := len(fe.blocks)
 	// RPO walk over KIR blocks starting from bb0 (following jmp, br, invoke normal+unwind).
 	vis := make([]bool, nb)

@@ -948,15 +948,11 @@ func TestFPD015_MultiPredDisjointOuterGuardHoistsDenseSwitch(t *testing.T) {
 	}
 }
 
-// TestFPD015_ConstantPhiBranchJumpThreading is the Formal-Discovery-First
-// invariant for general constant-phi branch jump threading + empty-jump
-// forwarding in backend/kova/emit_func.go:
-//
-// When a hot predecessor passes a constant tag/error code (e.g. err=0) through
-// a forwarding block to a pure conditional branch `if err != 0 { trap } else { done(val) }`,
-// the constant-tag predecessor MUST jump-thread directly to `done(val)` with ZERO
-// redundant compare/branch on the hot path, while dynamic-tag predecessors still
-// branch through the error check.
+// TestFPD015_ConstantPhiBranchJumpThreading verifies that Kova's Phase B3
+// general constant-phi branch jump threading (`opt/cfg_switch_thread.taut` +
+// `opt/cfg_switch_promote.taut` + `opt/cfg_opt.taut`) threads a constant-tag
+// predecessor directly past a pure merge check block `if err != 0 { trap } else { done(val) }`
+// without needing frontend pre-compaction jump-threading in backend/kova.
 func TestFPD015_ConstantPhiBranchJumpThreading(t *testing.T) {
 	spec, err := target.Resolve("darwin", "arm64", "")
 	if err != nil {
@@ -1055,41 +1051,8 @@ func TestFPD015_ConstantPhiBranchJumpThreading(t *testing.T) {
 		t.Fatalf("missing pkg.constPhiThread")
 	}
 
-	// 1. Follow bb0 false -> bBranch true -> bFast in emitted KIR and verify it reaches OpRet with
-	// ZERO OpICmp / OpBr (threaded directly past bMid & bChk to bDone!).
-	bb0 := &kf.Blocks[0]
-	b0Term := kf.Insts[bb0.InstStart+bb0.InstCount-1]
-	if uint16(b0Term.OpFlags&0xffff) != OpBr {
-		t.Fatalf("expected OpBr in bb0, got op=%d", b0Term.OpFlags&0xffff)
-	}
-	branchBB := int(kf.ArgPool[b0Term.Arg1+3])
-	brBlk := &kf.Blocks[branchBB]
-	brTerm := kf.Insts[brBlk.InstStart+brBlk.InstCount-1]
-	if uint16(brTerm.OpFlags&0xffff) != OpBr {
-		t.Fatalf("expected OpBr in branchBB, got op=%d", brTerm.OpFlags&0xffff)
-	}
-	fastBB := int(kf.ArgPool[brTerm.Arg1])
-	cur := fastBB
-	for steps := 0; steps < 8; steps++ {
-		blk := &kf.Blocks[cur]
-		for i := uint32(0); i < blk.InstCount; i++ {
-			op := uint16(kf.Insts[blk.InstStart+i].OpFlags & 0xffff)
-			if op == OpICmp || op == OpBr {
-				t.Fatalf("FPD-015 violation: constant-err fast path still hits OpICmp/OpBr (bb%d op=%d) instead of jump-threading directly to done!", cur, op)
-			}
-		}
-		term := kf.Insts[blk.InstStart+blk.InstCount-1]
-		top := uint16(term.OpFlags & 0xffff)
-		if top == OpRet {
-			break
-		}
-		if top != OpJmp {
-			t.Fatalf("unexpected terminator %d on fast path at bb%d", top, cur)
-		}
-		cur = int(term.TyExtra >> 16)
-	}
-
-	// 2. Verify Kova's -O2 arm64 codegen keeps <=3 conditional branches end-to-end.
+	// Verify Kova's -O2 arm64 codegen threads the constant-err fast path directly
+	// to done and keeps <=3 conditional branches end-to-end without frontend jump_thread.go.
 	if HasReentrantLibKova("") && runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
 		bk := New(spec)
 		defer bk.Close()
