@@ -246,18 +246,53 @@ static uint16_t pcln_intern_pool(const uint8_t* raw) {
             pool->nfiles = nfiles;
         }
     }
+    uint32_t nsym_pkgs = 0;
+    memcpy(&nsym_pkgs, fp, 4); fp += 4;
+    const char** sym_pkgs = NULL;
+    if (nsym_pkgs > 0) {
+        sym_pkgs = (const char**)malloc(nsym_pkgs * sizeof(const char*));
+        for (uint32_t i = 0; i < nsym_pkgs; i++) {
+            if (sym_pkgs) sym_pkgs[i] = (const char*)fp;
+            fp += strlen((const char*)fp) + 1;
+        }
+    }
     uint32_t ninl_syms = 0;
     memcpy(&ninl_syms, fp, 4); fp += 4;
     if (ninl_syms > 0) {
         pool->inl_syms = (const char**)malloc(ninl_syms * sizeof(const char*));
+        const uint8_t* sym_start = fp;
+        size_t slab_bytes = 0;
+        for (uint32_t i = 0; i < ninl_syms; i++) {
+            uint32_t pidx = (uint32_t)llgo2_read_uleb128(&fp);
+            size_t rlen = strlen((const char*)fp);
+            if (sym_pkgs && pidx > 0 && pidx < nsym_pkgs && sym_pkgs[pidx][0] != '\0') {
+                slab_bytes += strlen(sym_pkgs[pidx]) + 1 + rlen + 1;
+            }
+            fp += rlen + 1;
+        }
+        char* slab = slab_bytes > 0 ? (char*)malloc(slab_bytes) : NULL;
+        char* sp = slab;
+        fp = sym_start;
         if (pool->inl_syms) {
             for (uint32_t i = 0; i < ninl_syms; i++) {
-                pool->inl_syms[i] = (const char*)fp;
-                fp += strlen((const char*)fp) + 1;
+                uint32_t pidx = (uint32_t)llgo2_read_uleb128(&fp);
+                const char* rest = (const char*)fp;
+                size_t rlen = strlen(rest);
+                if (slab && sym_pkgs && pidx > 0 && pidx < nsym_pkgs && sym_pkgs[pidx][0] != '\0') {
+                    size_t plen = strlen(sym_pkgs[pidx]);
+                    pool->inl_syms[i] = sp;
+                    memcpy(sp, sym_pkgs[pidx], plen); sp += plen;
+                    *sp++ = '.';
+                    memcpy(sp, rest, rlen + 1); sp += rlen + 1;
+                } else {
+                    pool->inl_syms[i] = rest;
+                }
+                fp += rlen + 1;
             }
             pool->ninl_syms = ninl_syms;
         }
     }
+    if (sym_pkgs) free(sym_pkgs);
     return (uint16_t)(g_pcln_npools++);
 }
 

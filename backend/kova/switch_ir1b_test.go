@@ -1,6 +1,7 @@
 package kova_test
 
 import (
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -302,6 +303,14 @@ func TestIR1BHIRAndMIRSwitchClassification(t *testing.T) {
 func TestIR1BKovaSwitchExecutionO0O2O3(t *testing.T) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("native Kova execution test runs on darwin/linux")
+	}
+	if !kova.HasReentrantLibKova("") {
+		if _, err := exec.LookPath("kova"); err != nil {
+			home, _ := os.UserHomeDir()
+			if _, stErr := os.Stat(filepath.Join(home, ".local", "bin", "kova")); stErr != nil {
+				t.Skip("neither libkova nor kova CLI available")
+			}
+		}
 	}
 	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
 	if err != nil {

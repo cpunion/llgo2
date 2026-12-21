@@ -34,13 +34,13 @@ func EnsurePCLNObj(objPath, goos, goarch, triple, tmpDir string) (string, bool, 
 	if (goos != "darwin" && goos != "linux" && goos != "windows") || !strings.HasSuffix(objPath, ".o") {
 		return "", false, nil
 	}
-	sidecarSuffix := ".pcln6.o"
+	sidecarSuffix := ".pcln7.o"
 	if goos == "linux" || goos == "windows" {
-		sidecarSuffix = ".pcln6.side.o"
+		sidecarSuffix = ".pcln7.side.o"
 	}
 	embPath := ""
 	if goos == "linux" {
-		embPath = objPath + ".pcln6.emb.o"
+		embPath = objPath + ".pcln7.emb.o"
 		if _, err := os.Stat(embPath); err == nil {
 			return embPath, true, nil
 		}

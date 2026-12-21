@@ -33,7 +33,17 @@ func (b *inspectBackend) CompileLL(string, backend.Options) (*backend.Result, er
 }
 func (b *inspectBackend) Close() error { return nil }
 
+func requireModernStdlibGOROOT(t *testing.T) {
+	t.Helper()
+	for _, pkg := range []string{"internal/chacha8rand", "internal/runtime/maps"} {
+		if _, err := os.Stat(filepath.Join(runtime.GOROOT(), "src", filepath.FromSlash(pkg))); err != nil {
+			t.Skipf("requires Go 1.24+ GOROOT with %s: %v", pkg, err)
+		}
+	}
+}
+
 func TestCrossPkgInlineCanonicalPrimitivesAndMaps(t *testing.T) {
+	requireModernStdlibGOROOT(t)
 	spec, err := target.Resolve("darwin", "arm64", "")
 	if err != nil {
 		t.Fatal(err)
@@ -150,6 +160,7 @@ func TestEffectiveCrossPkgInlineCostColdPanicDiscount(t *testing.T) {
 }
 
 func TestHOFAndCapturedClosureEndToEnd(t *testing.T) {
+	requireModernStdlibGOROOT(t)
 	spec, err := target.Resolve("darwin", "arm64", "")
 	if err != nil {
 		t.Fatal(err)
@@ -240,6 +251,7 @@ func main() {
 }
 
 func TestCrossPkgInlineColdPanicAndEmptyIfaceVTable(t *testing.T) {
+	requireModernStdlibGOROOT(t)
 	spec, err := target.Resolve("darwin", "arm64", "")
 	if err != nil {
 		t.Fatal(err)

@@ -1582,13 +1582,14 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 		if isMainPkg {
 			out.hasEmbeddedEntry = true
 		}
+		var objErr error
 		if req.Session != nil && cache != nil && !isMainPkg && !(req.Opts.EmitIR && !pf.IsStd) {
-			objPaths, err = req.Session.DoObj(objKey, compileAndStoreGoObj)
+			objPaths, objErr = req.Session.DoObj(objKey, compileAndStoreGoObj)
 		} else {
-			objPaths, err = compileAndStoreGoObj()
+			objPaths, objErr = compileAndStoreGoObj()
 		}
-		if err != nil {
-			return err
+		if objErr != nil {
+			return objErr
 		}
 
 		// Compile real Plan 9 assembly (.s) files after Go objects are produced.

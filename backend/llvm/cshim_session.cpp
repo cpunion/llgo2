@@ -2482,10 +2482,55 @@ int optimize_and_emit(llgo2_session* sess,
             sanPM.run(mod, MAM);
         }
 
-        // Preserve DILocation inlinedAt chains even when !opts->debug_info so
-        // LLVM's LineTablesOnly DWARF emits DW_TAG_inlined_subroutine DIEs for
-        // backend/obj's compact InlTree (exact Go runtime.Caller/CallersFrames
-        // fidelity across -O2/-O3 inlining).
+        // When !opts->debug_info, keep DILocation inlinedAt chains ONLY on
+        // instructions that can actually produce a Go call/panic stack frame
+        // (calls/invokes and traps, excluding pure LLVM intrinsics and internal
+        // GC/TLS bookkeeping helpers). Stripping inlinedAt from pure ALU/memory
+        // instructions of inlined leaf helpers preserves 100% exact Go
+        // runtime.Caller / CallersFrames / panic stack fidelity across -O2/-O3
+        // inlining while preventing DW_TAG_inlined_subroutine and pcln bloat.
+        if (!opts->debug_info) {
+            for (llvm::Function& F : mod) {
+                if (F.isDeclaration() || !F.getSubprogram()) continue;
+                for (llvm::BasicBlock& BB : F) {
+                    for (llvm::Instruction& I : BB) {
+                        llvm::DebugLoc dl = I.getDebugLoc();
+                        if (!dl) continue;
+                        const llvm::DILocation* loc = dl.get();
+                        if (!loc || !loc->getInlinedAt()) continue;
+                        bool keepInlinedAt = false;
+                        if (auto* CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+                            if (auto* II = llvm::dyn_cast<llvm::IntrinsicInst>(CB)) {
+                                auto id = II->getIntrinsicID();
+                                keepInlinedAt = (id == llvm::Intrinsic::trap || id == llvm::Intrinsic::ubsantrap);
+                            } else {
+                                keepInlinedAt = true;
+                                if (auto* CF = CB->getCalledFunction()) {
+                                    llvm::StringRef nm = CF->getName();
+                                    if (nm.starts_with("__llgo2_gc_") ||
+                                        nm == "__llgo2_tls_ptr" ||
+                                        nm.starts_with("__llgo2_dstack_") ||
+                                        nm.starts_with("__llgo2_coro_") ||
+                                        nm.starts_with("__llgo2_alloc") ||
+                                        nm.starts_with("__llgo2_slice_") ||
+                                        nm.starts_with("__llgo2_mem") ||
+                                        nm == "memmove" || nm == "memcpy" ||
+                                        nm == "memcmp" || nm == "memset" || nm == "bzero") {
+                                        keepInlinedAt = false;
+                                    }
+                                }
+                            }
+                        }
+                        if (!keepInlinedAt) {
+                            while (const llvm::DILocation* ia = loc->getInlinedAt()) {
+                                loc = ia;
+                            }
+                            I.setDebugLoc(llvm::DebugLoc(loc));
+                        }
+                    }
+                }
+            }
+        }
 
         if (opts->emit_ir) {
             std::string ir;

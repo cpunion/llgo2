@@ -656,6 +656,17 @@ func TestL8_KovaHoistSingleEntryTLSAndReuseInWriteBarrier(t *testing.T) {
 }
 
 func TestKovaMapIterDirectAndGCShadowLoopHoistingE2E(t *testing.T) {
+	if !kova.HasReentrantLibKova("") {
+		if _, err := exec.LookPath("kova"); err != nil {
+			home, _ := os.UserHomeDir()
+			if _, stErr := os.Stat(filepath.Join(home, ".local", "bin", "kova")); stErr != nil {
+				t.Skip("neither libkova nor kova CLI available")
+			}
+		}
+	}
+	if _, err := os.Stat(filepath.Join(runtime.GOROOT(), "src", "internal", "chacha8rand")); err != nil {
+		t.Skip("requires Go 1.24+ GOROOT stdlib (internal/chacha8rand)")
+	}
 	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
 	if err != nil {
 		t.Fatal(err)

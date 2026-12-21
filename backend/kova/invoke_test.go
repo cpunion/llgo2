@@ -124,9 +124,11 @@ func TestFPD014_ReentrantLibKovaParallelNoLock(t *testing.T) {
 					return
 				}
 			}
-			// Exercise concurrent error-buffer allocation + kova_free_buf cleanup.
-			if err := kova.CompileRawKBCForTest([]byte("BAD_KBC_HEADER_12345"), spec, libPath); err == nil {
-				errCh <- fmt.Errorf("worker %d: expected error on malformed KBC input, got nil", w)
+			// Exercise concurrent error-buffer allocation + kova_free_buf cleanup (in-process libkova only).
+			if kova.HasReentrantLibKova(libPath) {
+				if err := kova.CompileRawKBCForTest([]byte("BAD_KBC_HEADER_12345"), spec, libPath); err == nil {
+					errCh <- fmt.Errorf("worker %d: expected error on malformed KBC input, got nil", w)
+				}
 			}
 		}()
 	}

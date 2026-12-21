@@ -1175,9 +1175,48 @@ func encodePCLNFilePool(files []string, inlSyms []string) []byte {
 		buf.WriteString(fe.base)
 		buf.WriteByte(0)
 	}
-	putU32(uint32(len(inlSyms)))
-	for _, sym := range inlSyms {
-		buf.WriteString(sym)
+	// Prefix-compress inlined symbol names by Go package path (everything before
+	// the first '.' after the last '/'), matching the directory-table design used
+	// for source filenames above.
+	symPkgs := []string{""} // pkgIdx 0 = no package prefix
+	symPkgMap := map[string]uint32{"": 0}
+	type symEnt struct {
+		pkgIdx uint32
+		rest   string
+	}
+	sents := make([]symEnt, len(inlSyms))
+	for i, sym := range inlSyms {
+		slash := strings.LastIndexByte(sym, '/')
+		dot := -1
+		if slash >= 0 {
+			if d := strings.IndexByte(sym[slash+1:], '.'); d > 0 {
+				dot = slash + 1 + d
+			}
+		} else if d := strings.IndexByte(sym, '.'); d > 0 {
+			dot = d
+		}
+		if dot > 0 && dot+1 < len(sym) {
+			pkg := sym[:dot]
+			pIdx, ok := symPkgMap[pkg]
+			if !ok {
+				pIdx = uint32(len(symPkgs))
+				symPkgs = append(symPkgs, pkg)
+				symPkgMap[pkg] = pIdx
+			}
+			sents[i] = symEnt{pkgIdx: pIdx, rest: sym[dot+1:]}
+		} else {
+			sents[i] = symEnt{pkgIdx: 0, rest: sym}
+		}
+	}
+	putU32(uint32(len(symPkgs)))
+	for _, p := range symPkgs {
+		buf.WriteString(p)
+		buf.WriteByte(0)
+	}
+	putU32(uint32(len(sents)))
+	for _, se := range sents {
+		buf.Write(appendUleb128(nil, uint64(se.pkgIdx)))
+		buf.WriteString(se.rest)
 		buf.WriteByte(0)
 	}
 	return buf.Bytes()
@@ -1243,6 +1282,66 @@ func encodeObjPCLNFuncs(p *objPCLN, goarch string) ([]byte, []pclnEncodedFunc) {
 			hasResume[strings.TrimSuffix(fn.sym, "$resume")] = true
 		}
 	}
+	var keptInlSyms []string
+	inlSymMap := make(map[string]uint32)
+	internKeptInlSym := func(oldIdx uint32) uint32 {
+		var s string
+		if int(oldIdx) < len(p.inlSyms) {
+			s = p.inlSyms[oldIdx]
+		}
+		if idx, ok := inlSymMap[s]; ok {
+			return idx
+		}
+		idx := uint32(len(keptInlSyms))
+		keptInlSyms = append(keptInlSyms, s)
+		inlSymMap[s] = idx
+		return idx
+	}
+	compactInl := func(nodes []pclnInlNode, ranges []pclnInlRange) ([]pclnInlNode, []pclnInlRange) {
+		if len(nodes) == 0 || len(ranges) == 0 {
+			return nil, nil
+		}
+		used := make([]bool, len(nodes))
+		for _, rg := range ranges {
+			for idx := int(rg.nodeIdx); idx >= 0 && idx < len(nodes) && !used[idx]; idx = int(nodes[idx].parent) {
+				used[idx] = true
+			}
+		}
+		remap := make([]int32, len(nodes))
+		var outNodes []pclnInlNode
+		for i, nd := range nodes {
+			if !used[i] {
+				remap[i] = -1
+				continue
+			}
+			newParent := int32(-1)
+			if nd.parent >= 0 && int(nd.parent) < len(remap) {
+				newParent = remap[nd.parent]
+			}
+			remap[i] = int32(len(outNodes))
+			outNodes = append(outNodes, pclnInlNode{
+				parent:   newParent,
+				funcIdx:  internKeptInlSym(nd.funcIdx),
+				fileIdx:  nd.fileIdx,
+				callLine: nd.callLine,
+			})
+		}
+		outRanges := make([]pclnInlRange, 0, len(ranges))
+		for _, rg := range ranges {
+			if int(rg.nodeIdx) < len(remap) && remap[rg.nodeIdx] >= 0 {
+				outRanges = append(outRanges, pclnInlRange{
+					loRelPC: rg.loRelPC,
+					hiRelPC: rg.hiRelPC,
+					nodeIdx: uint32(remap[rg.nodeIdx]),
+				})
+			}
+		}
+		if len(outNodes) == 0 || len(outRanges) == 0 {
+			return nil, nil
+		}
+		return outNodes, outRanges
+	}
+
 	seenSym := make(map[string]bool, len(p.funcs))
 	funcs := make([]pclnEncodedFunc, 0, len(p.funcs))
 	for _, fn := range p.funcs {
@@ -1254,7 +1353,8 @@ func encodeObjPCLNFuncs(p *objPCLN, goarch string) ([]byte, []pclnEncodedFunc) {
 		if isWrapperPCLNSym(fn.sym, hasResume) {
 			wrapBit = 0x40000000
 		}
-		if len(fn.rows) == 1 && len(fn.inlRanges) == 0 && fn.size < 0x40000000 {
+		cNodes, cRanges := compactInl(fn.inlNodes, fn.inlRanges)
+		if len(fn.rows) == 1 && len(cRanges) == 0 && fn.size < 0x40000000 {
 			fi := gIdxs[fn.rows[0].fileIdx]
 			ln := fn.rows[0].line
 			if fi < 4096 && ln < 0x80000 {
@@ -1272,7 +1372,7 @@ func encodeObjPCLNFuncs(p *objPCLN, goarch string) ([]byte, []pclnEncodedFunc) {
 		funcs = append(funcs, pclnEncodedFunc{
 			sym:    fn.sym,
 			size:   (fn.size & 0x3FFFFFFF) | wrapBit,
-			stream: encodePCLNStream(fn.rows, fn.inlNodes, fn.inlRanges, gIdxs, pcShift),
+			stream: encodePCLNStream(fn.rows, cNodes, cRanges, gIdxs, pcShift),
 			sect:   fn.sect,
 			symIdx: fn.symIdx,
 		})
@@ -1280,7 +1380,7 @@ func encodeObjPCLNFuncs(p *objPCLN, goarch string) ([]byte, []pclnEncodedFunc) {
 	if len(funcs) == 0 {
 		return nil, nil
 	}
-	return encodePCLNFilePool(files, p.inlSyms), funcs
+	return encodePCLNFilePool(files, keptInlSyms), funcs
 }
 
 // writeDarwinPCLNObj emits a self-contained Mach-O 64-bit relocatable object

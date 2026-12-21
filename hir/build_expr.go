@@ -271,15 +271,16 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 		return fb.makeTypeAssertExpr(targetT, fb.lowerExpr(x.X), tid, false, line)
 
 	case *syntax.CallExpr:
+		funExpr := x.Fun
 		for {
-			if pe, ok := x.Fun.(*syntax.ParenExpr); ok {
-				x.Fun = pe.X
+			if pe, ok := funExpr.(*syntax.ParenExpr); ok {
+				funExpr = pe.X
 				continue
 			}
 			break
 		}
 		// Builtins: println, print, len, cap, new, make, append, delete.
-		if name, ok := x.Fun.(*syntax.Name); ok {
+		if name, ok := funExpr.(*syntax.Name); ok {
 			if bi, ok := fb.objOf(name).(*types2.Builtin); ok {
 				switch bi.Name() {
 				case "println", "print":
@@ -359,7 +360,7 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 		}
 		// Handle `unsafe` package builtins (`unsafe.Add`, `unsafe.Slice`, `unsafe.SliceData`, `unsafe.String`, `unsafe.StringData`)
 		// and `internal/abi.FuncPCABI0` / `FuncPCABIInternal` compiler intrinsics.
-		if selExpr, ok := x.Fun.(*syntax.SelectorExpr); ok {
+		if selExpr, ok := funExpr.(*syntax.SelectorExpr); ok {
 			if bi, ok := fb.b.cp.Info.Uses[selExpr.Sel].(*types2.Builtin); ok {
 				switch bi.Name() {
 				case "Sizeof":
@@ -443,7 +444,7 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 			}
 		}
 		// Type conversion T(x).
-		if tvFun := fb.b.cp.Info.Types[x.Fun]; tvFun.IsType() && len(x.ArgList) == 1 {
+		if tvFun := fb.b.cp.Info.Types[funExpr]; tvFun.IsType() && len(x.ArgList) == 1 {
 			inner := fb.lowerExpr(x.ArgList[0])
 			if _, isIface := resT.Underlying().(*types2.Interface); isIface {
 				return fb.maybeBoxInterface(inner, fb.resolveType(fb.b.cp.Info.Types[x.ArgList[0]].Type), resT, line)
@@ -451,18 +452,18 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 			return Expr{Kind: ExprConvert, Type: tid, Args: []Expr{inner}, Line: line}
 		}
 
-		if calleeFn := fb.resolveCallTargetFunc(x.Fun); calleeFn != nil && fb.funcBuiltinOp(calleeFn) == directive.BuiltinAsm {
+		if calleeFn := fb.resolveCallTargetFunc(funExpr); calleeFn != nil && fb.funcBuiltinOp(calleeFn) == directive.BuiltinAsm {
 			return fb.lowerAsmCall(calleeFn, tid, x.ArgList, line)
 		}
 
 		args := fb.lowerExprs(x.ArgList)
 		// Box any concrete args passed to interface parameters & pack Go variadic args into slice.
 		// Use .Underlying() so named function types (e.g. context.CancelCauseFunc, http.HandlerFunc) are handled!
-		if funT := fb.resolveType(fb.b.cp.Info.Types[x.Fun].Type); funT != nil {
+		if funT := fb.resolveType(fb.b.cp.Info.Types[funExpr].Type); funT != nil {
 			if calleeSig, ok := funT.Underlying().(*types2.Signature); ok {
 				isCVariadic := false
 				isUintptrEscapes := false
-				if nm, ok := x.Fun.(*syntax.Name); ok {
+				if nm, ok := funExpr.(*syntax.Name); ok {
 					if fn, ok := fb.objOf(nm).(*types2.Func); ok {
 						if fid, ok := fb.b.funcMap[fn]; ok {
 							if (fb.b.pkg.Funcs[fid].Flags & FlagVariadicC) != 0 {
@@ -473,7 +474,7 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 							}
 						}
 					}
-				} else if se, ok := x.Fun.(*syntax.SelectorExpr); ok {
+				} else if se, ok := funExpr.(*syntax.SelectorExpr); ok {
 					var fn *types2.Func
 					if sel := fb.b.cp.Info.Selections[se]; sel != nil {
 						fn, _ = sel.Obj().(*types2.Func)
@@ -580,7 +581,7 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 		}
 
 		// Generic function call: explicit `Min[int](a, b)` or inferred `Min(a, b)`.
-		if funName := unwrapInstName(x.Fun); funName != nil {
+		if funName := unwrapInstName(funExpr); funName != nil {
 			if inst, isInst := fb.b.cp.Info.Instances[funName]; isInst {
 				if fn, ok := fb.objOf(funName).(*types2.Func); ok {
 					origFn := fn.Origin()
@@ -597,7 +598,7 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 		}
 
 		// Direct same-package function call.
-		if name, ok := x.Fun.(*syntax.Name); ok {
+		if name, ok := funExpr.(*syntax.Name); ok {
 			if fn, ok := fb.objOf(name).(*types2.Func); ok {
 				if fid, ok := fb.b.funcMap[fn]; ok {
 					return fb.makeLocalFuncCall(fid, tid, args, line)
@@ -606,9 +607,9 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 		}
 
 		// Selector call: cross-package function (pkg.Fn), cross-package generic (pkg.Fn[T]), concrete/generic method call, OR interface method call.
-		selExpr, isSel := x.Fun.(*syntax.SelectorExpr)
+		selExpr, isSel := funExpr.(*syntax.SelectorExpr)
 		if !isSel {
-			if idxE, ok := x.Fun.(*syntax.IndexExpr); ok {
+			if idxE, ok := funExpr.(*syntax.IndexExpr); ok {
 				selExpr, isSel = idxE.X.(*syntax.SelectorExpr)
 			}
 		}
@@ -648,7 +649,7 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 							}
 						}
 						thunkFID := fb.b.getOrCreateMethodExprThunk(fn, recvType, selIndex, extraTArgs, fb.resolveType)
-						calleeExpr := Expr{Kind: ExprClosure, Type: fb.b.internType(fb.resolveType(fb.b.cp.Info.Types[x.Fun].Type)), FuncRef: thunkFID, Line: line}
+						calleeExpr := Expr{Kind: ExprClosure, Type: fb.b.internType(fb.resolveType(fb.b.cp.Info.Types[funExpr].Type)), FuncRef: thunkFID, Line: line}
 						return Expr{Kind: ExprCallClosure, Type: tid, Args: append([]Expr{calleeExpr}, args...), Line: line}
 					}
 					recv := args[0]
@@ -772,7 +773,7 @@ func (fb *funcBuilder) lowerExpr(e syntax.Expr) Expr {
 		}
 
 		// Indirect call through closure / function value!
-		calleeExpr := fb.lowerExpr(x.Fun)
+		calleeExpr := fb.lowerExpr(funExpr)
 		fullArgs := append([]Expr{calleeExpr}, args...)
 		return Expr{Kind: ExprCallClosure, Type: tid, Args: fullArgs, Line: line}
 
