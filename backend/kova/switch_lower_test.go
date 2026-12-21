@@ -1,6 +1,7 @@
 package kova
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/xgo-dev/llgo2/backend"
@@ -8,6 +9,16 @@ import (
 	"github.com/xgo-dev/llgo2/mir"
 	"github.com/xgo-dev/llgo2/target"
 )
+
+// verifyKBCIfLibKovaLoaded runs full libkova KIR verification & codegen when
+// libkova is available on the host, while skipping only the native libkova
+// sub-step on pure-Go runners (so all pure-Go KIR lowering assertions still run).
+func verifyKBCIfLibKovaLoaded(t *testing.T, kbc []byte, spec *target.Spec) {
+	t.Helper()
+	if err := CompileRawKBCForTest(kbc, spec, ""); err != nil && !errors.Is(err, ErrLibKovaNotLoaded) {
+		t.Fatalf("Kova KIR verify/codegen failed: %v", err)
+	}
+}
 
 // TestFPD015_RangeGuardedDenseSwitchFusesToSingleOpSwitch verifies that Go's
 // `if x >= lo && x <= hi { switch x { ... } } else { outerElse }` pattern fuses
@@ -116,9 +127,7 @@ func TestFPD015_RangeGuardedDenseSwitchFusesToSingleOpSwitch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EmitKBCWithOpts failed: %v", err)
 	}
-	if err := CompileRawKBCForTest(kbc, spec, ""); err != nil {
-		t.Fatalf("Kova KIR verify/codegen failed on multi-pred hoisted switch: %v", err)
-	}
+	verifyKBCIfLibKovaLoaded(t, kbc, spec)
 	var kf *KirFunc
 	for _, f := range mod.Funcs {
 		if f.Name == "pkg.rangeSwitch" {
@@ -187,9 +196,7 @@ func TestFPD015_SmallConstMemzeroInlinesStoresZeroCalls(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EmitKBCWithOpts failed: %v", err)
 	}
-	if err := CompileRawKBCForTest(kbc, spec, ""); err != nil {
-		t.Fatalf("Kova KIR verify/codegen failed on multi-pred hoisted switch: %v", err)
-	}
+	verifyKBCIfLibKovaLoaded(t, kbc, spec)
 	var kf *KirFunc
 	for _, f := range mod.Funcs {
 		if f.Name == "pkg.zero16" {
@@ -275,9 +282,7 @@ func TestFPD015_LocalStackAllocaElidesWBPtrThroughConvert(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EmitKBCWithOpts failed: %v", err)
 	}
-	if err := CompileRawKBCForTest(kbc, spec, ""); err != nil {
-		t.Fatalf("Kova KIR verify/codegen failed on multi-pred hoisted switch: %v", err)
-	}
+	verifyKBCIfLibKovaLoaded(t, kbc, spec)
 	var kf *KirFunc
 	for _, f := range mod.Funcs {
 		if f.Name == "pkg.atomicValueLoadLike" {
@@ -432,9 +437,7 @@ func TestFPD015_ChainedRangeSwitchAndDisjointOuterGuardFuseToSingleOpSwitch(t *t
 	if err != nil {
 		t.Fatalf("EmitKBCWithOpts failed: %v", err)
 	}
-	if err := CompileRawKBCForTest(kbc, spec, ""); err != nil {
-		t.Fatalf("Kova KIR verify/codegen failed on multi-pred hoisted switch: %v", err)
-	}
+	verifyKBCIfLibKovaLoaded(t, kbc, spec)
 	var kf *KirFunc
 	for _, f := range mod.Funcs {
 		if f.Name == "pkg.mergedDispatch" {
@@ -514,9 +517,7 @@ func TestFPD015_ColdBranchTLSDoesNotHoistToEntry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EmitKBCWithOpts failed: %v", err)
 	}
-	if err := CompileRawKBCForTest(kbc, spec, ""); err != nil {
-		t.Fatalf("Kova KIR verify/codegen failed on multi-pred hoisted switch: %v", err)
-	}
+	verifyKBCIfLibKovaLoaded(t, kbc, spec)
 	var kf *KirFunc
 	for _, f := range mod.Funcs {
 		if f.Name == "pkg.fastLeafColdTLS" {
@@ -590,9 +591,7 @@ func TestFPD015_DeadStructFieldLoadNarrowing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EmitKBCWithOpts failed: %v", err)
 	}
-	if err := CompileRawKBCForTest(kbc, spec, ""); err != nil {
-		t.Fatalf("Kova KIR verify/codegen failed on multi-pred hoisted switch: %v", err)
-	}
+	verifyKBCIfLibKovaLoaded(t, kbc, spec)
 	var kf *KirFunc
 	for _, f := range mod.Funcs {
 		if f.Name == "pkg.readOneField" {
@@ -756,9 +755,7 @@ func TestFPD015_ChainedFieldAddrReloadSwitchFusesToSingleOpSwitch(t *testing.T) 
 	if err != nil {
 		t.Fatalf("EmitKBCWithOpts failed: %v", err)
 	}
-	if err := CompileRawKBCForTest(kbc, spec, ""); err != nil {
-		t.Fatalf("Kova KIR verify/codegen failed on multi-pred hoisted switch: %v", err)
-	}
+	verifyKBCIfLibKovaLoaded(t, kbc, spec)
 	var kf *KirFunc
 	for _, f := range mod.Funcs {
 		if f.Name == "pkg.fieldReloadDispatch" {
@@ -924,9 +921,7 @@ func TestFPD015_MultiPredDisjointOuterGuardHoistsDenseSwitch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EmitKBCWithOpts failed: %v", err)
 	}
-	if err := CompileRawKBCForTest(kbc, spec, ""); err != nil {
-		t.Fatalf("Kova KIR verify/codegen failed on multi-pred hoisted switch: %v", err)
-	}
+	verifyKBCIfLibKovaLoaded(t, kbc, spec)
 	var kf *KirFunc
 	for _, f := range mod.Funcs {
 		if f.Name == "pkg.multiPredOuterHoist" {
@@ -1042,9 +1037,7 @@ func TestFPD015_ConstantPhiBranchJumpThreading(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EmitKBCWithOpts failed: %v", err)
 	}
-	if err := CompileRawKBCForTest(kbc, spec, ""); err != nil {
-		t.Fatalf("Kova KIR verify/codegen failed on multi-pred hoisted switch: %v", err)
-	}
+	verifyKBCIfLibKovaLoaded(t, kbc, spec)
 	var kf *KirFunc
 	for _, f := range mod.Funcs {
 		if f.Name == "pkg.constPhiThread" {
@@ -1171,9 +1164,7 @@ func TestFPD015_SwitchChainDoesNotEquateDifferentWidthLoads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EmitKBCWithOpts failed: %v", err)
 	}
-	if err := CompileRawKBCForTest(kbc, spec, ""); err != nil {
-		t.Fatalf("Kova compile failed: %v", err)
-	}
+	verifyKBCIfLibKovaLoaded(t, kbc, spec)
 	for _, f := range mod.Funcs {
 		if f.Name == "pkg.mixedWidthSwitch" {
 			bb0 := &f.Blocks[0]
@@ -1283,9 +1274,7 @@ func TestFPD015_RangeGuardDoesNotEquateDistinctStructFieldAddrs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EmitKBCWithOpts failed: %v", err)
 	}
-	if err := CompileRawKBCForTest(kbc, spec, ""); err != nil {
-		t.Fatalf("Kova compile failed: %v", err)
-	}
+	verifyKBCIfLibKovaLoaded(t, kbc, spec)
 	for _, f := range mod.Funcs {
 		if f.Name == "pkg.distinctStructFieldGuard" {
 			bb0 := &f.Blocks[0]

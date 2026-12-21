@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"debug/macho"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -131,7 +132,7 @@ func TestEncodeKBCDataRelocExt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := kova.CompileRawKBCForTest(relRaw, spec, os.Getenv("LLGO2_KOVA_LIB")); err != nil {
+	if err := kova.CompileRawKBCForTest(relRaw, spec, os.Getenv("LLGO2_KOVA_LIB")); err != nil && !errors.Is(err, kova.ErrLibKovaNotLoaded) {
 		t.Fatalf("kova rejected KBC_FLAG_HAS_DATA_RELOC_EXT stream: %v", err)
 	}
 }

@@ -3,6 +3,7 @@ package kova
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -19,6 +20,10 @@ import (
 )
 
 var kovaDumpSeq uint64
+
+// ErrLibKovaNotLoaded is returned by CompileRawKBCForTest when no libkova
+// shared library is available on the host (e.g. pure-Go CI runners).
+var ErrLibKovaNotLoaded = errors.New("libkova not loaded")
 
 // Options configures the Kova backend.
 type Options struct {

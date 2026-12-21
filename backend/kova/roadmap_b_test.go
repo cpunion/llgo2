@@ -133,9 +133,7 @@ func TestLK1_TlsHoistMultiSiteLoopResumeAndSingleCold(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EmitKBCWithOpts failed: %v", err)
 	}
-	if err := CompileRawKBCForTest(kbc, spec, ""); err != nil {
-		t.Fatalf("Kova compile failed: %v", err)
-	}
+	verifyKBCIfLibKovaLoaded(t, kbc, spec)
 
 	byName := make(map[string]*KirFunc, len(mod.Funcs))
 	for _, f := range mod.Funcs {
@@ -241,9 +239,7 @@ func TestPlanTlsHoistPREAnticipability(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EmitKBCWithOpts failed: %v", err)
 	}
-	if err := CompileRawKBCForTest(kbc, spec, ""); err != nil {
-		t.Fatalf("Kova compile failed: %v", err)
-	}
+	verifyKBCIfLibKovaLoaded(t, kbc, spec)
 	for _, f := range mod.Funcs {
 		if f.Name == "pkg.sepColdTls" || f.Name == "pkg.hotLoopColdTls" {
 			if got := countKirCallsInBlock(mod, f, &f.Blocks[0], "__llgo2_tls_ptr"); got != 0 {
@@ -410,9 +406,7 @@ func TestLK2_DirectOpInvokeZeroBridgesAndNoUnwindDeadEH(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EmitKBCWithOpts failed: %v", err)
 	}
-	if err := CompileRawKBCForTest(kbc, spec, ""); err != nil {
-		t.Fatalf("Kova compile failed: %v", err)
-	}
+	verifyKBCIfLibKovaLoaded(t, kbc, spec)
 
 	byName := make(map[string]*KirFunc, len(mod.Funcs))
 	for _, f := range mod.Funcs {
@@ -525,9 +519,7 @@ func TestSwitchAny_LoadLeafMaskThroughPhiPackExtract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EmitKBCWithOpts failed: %v", err)
 	}
-	if err := CompileRawKBCForTest(kbc, spec, ""); err != nil {
-		t.Fatalf("Kova compile failed: %v", err)
-	}
+	verifyKBCIfLibKovaLoaded(t, kbc, spec)
 	var kf *KirFunc
 	for _, f := range mod.Funcs {
 		if f.Name == "pkg.sliceLenAssert" {
@@ -607,9 +599,7 @@ func TestEHRPOEmitsPrologueBeforeEHUnwind(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EmitKBCWithOpts failed: %v", err)
 	}
-	if err := CompileRawKBCForTest(kbc, spec, ""); err != nil {
-		t.Fatalf("Kova compile failed: %v", err)
-	}
+	verifyKBCIfLibKovaLoaded(t, kbc, spec)
 	var kf *KirFunc
 	for _, f := range mod.Funcs {
 		if f.Name == "pkg.ehPrologueDom" {
@@ -750,9 +740,7 @@ func TestDirectCallSwiftSelfDevirtClosure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EmitKBCWithOpts failed: %v", err)
 	}
-	if err := CompileRawKBCForTest(kbc, spec, ""); err != nil {
-		t.Fatalf("Kova compile failed: %v", err)
-	}
+	verifyKBCIfLibKovaLoaded(t, kbc, spec)
 	var kf *KirFunc
 	for _, f := range mod.Funcs {
 		if f.Name == "pkg.caller" {

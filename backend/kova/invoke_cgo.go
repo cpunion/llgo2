@@ -132,13 +132,13 @@ var (
 )
 
 func candidateLibPaths(explicit string) []string {
-	var cands []string
 	if explicit != "" {
-		cands = append(cands, explicit)
+		return []string{explicit}
 	}
 	if env := os.Getenv("LLGO2_KOVA_LIB"); env != "" {
-		cands = append(cands, env)
+		return []string{env}
 	}
+	var cands []string
 	libName := "libkova.so"
 	if runtime.GOOS == "darwin" {
 		libName = "libkova.dylib"
@@ -203,7 +203,7 @@ func CompileRawKBCForTest(kbc []byte, spec *target.Spec, explicitLib string) err
 	}
 	_, tried, err := compileKBCInProcess(kbc, kt, 2, explicitLib)
 	if !tried {
-		return fmt.Errorf("libkova not loaded")
+		return ErrLibKovaNotLoaded
 	}
 	return err
 }
