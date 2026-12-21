@@ -64,7 +64,13 @@ func lowerCFenceInPlace(l *opsLowerer) {
 		out.Decls = append(out.Decls, fd)
 	}
 
-	cbStateTid := l.internArray(l.tidI64, 4) // 32B llgo2_c_cb_state
+	var cbStateTid hir.TypeID
+	getCBStateTid := func() hir.TypeID {
+		if cbStateTid == 0 {
+			cbStateTid = l.internArray(l.tidI64, 4) // 32B llgo2_c_cb_state
+		}
+		return cbStateTid
+	}
 
 	buildCCallbackWrapper := func(wrapSym, targetGoSym string, params, results []hir.TypeID, csret hir.TypeID, cbyval []hir.TypeID, internal bool) *mir.Func {
 		ensureCExtern("__llgo2_c_cb_enter", []hir.TypeID{l.tidUnsafePtr}, nil, true)
@@ -86,7 +92,7 @@ func lowerCFenceInPlace(l *opsLowerer) {
 		}
 		retIsVoid := retTid == 0 || (l.typeDesc(retTid) != nil && l.typeDesc(retTid).Kind == hir.TypeVoid)
 
-		stSlot := fn.Emit(0, mir.OpAlloc, cbStateTid, 0, ".ccb.state", mir.FlagNoGCRoot|mir.FlagNoZeroInit, 0, mem)
+		stSlot := fn.Emit(0, mir.OpAlloc, getCBStateTid(), 0, ".ccb.state", mir.FlagNoGCRoot|mir.FlagNoZeroInit, 0, mem)
 		mem = stSlot
 		var zSlot mir.ValueID = mir.NoValue
 		if !retIsVoid {
@@ -204,13 +210,14 @@ func lowerCFenceInPlace(l *opsLowerer) {
 	// 2. Scan all functions for:
 	//    (a) Go function values (TypeSignature) passed to non-runtime OpForeignCall -> wrap in `$ccb`.
 	//    (b) Non-CGo blocking OpForeignCall (`FlagCWrapSafe`, non-variadic) -> fast/cold fence split.
+	// All maps/slices stay nil (0 heap allocations) on pure-Go packages with no user C calls.
 	type argSubKey struct {
 		fnIdx  int
 		vid    mir.ValueID
 		argPos int
 	}
-	argSubs := make(map[argSubKey]string)
-	ccbFvByOrig := make(map[string]string)
+	var argSubs map[argSubKey]string
+	var ccbFvByOrig map[string]string
 
 	isUserForeignSym := func(sym string) bool {
 		return sym != "" &&
@@ -232,8 +239,14 @@ func lowerCFenceInPlace(l *opsLowerer) {
 		return true
 	}
 
-	needRewriteFunc := make([]bool, origFuncCount)
-	hasBlockingForeign := make([]bool, origFuncCount)
+	var needRewriteFunc []bool
+	var hasBlockingForeign []bool
+	markNeedRewrite := func(fi int) {
+		if needRewriteFunc == nil {
+			needRewriteFunc = make([]bool, origFuncCount)
+		}
+		needRewriteFunc[fi] = true
+	}
 	for fi := 0; fi < origFuncCount; fi++ {
 		fn := out.Funcs[fi]
 		if fn == nil || len(fn.Blocks) == 0 {
@@ -245,6 +258,9 @@ func lowerCFenceInPlace(l *opsLowerer) {
 				continue
 			}
 			if isFenceWrapForeign(v) {
+				if hasBlockingForeign == nil {
+					hasBlockingForeign = make([]bool, origFuncCount)
+				}
 				hasBlockingForeign[fi] = true
 			}
 			origArgs := fn.ValueArgs(mir.ValueID(vi))
@@ -271,9 +287,13 @@ func lowerCFenceInPlace(l *opsLowerer) {
 				if strings.HasSuffix(origSym, "$ccb") {
 					continue
 				}
+				if argSubs == nil {
+					argSubs = make(map[argSubKey]string)
+					ccbFvByOrig = make(map[string]string)
+				}
 				if fvSym, ok := ccbFvByOrig[origSym]; ok {
 					argSubs[argSubKey{fi, mir.ValueID(vi), k}] = fvSym
-					needRewriteFunc[fi] = true
+					markNeedRewrite(fi)
 					continue
 				}
 				od := l.findDecl(origSym)
@@ -297,7 +317,7 @@ func lowerCFenceInPlace(l *opsLowerer) {
 				fvSym := l.ensureFuncValGlobal(ccbSym)
 				ccbFvByOrig[origSym] = fvSym
 				argSubs[argSubKey{fi, mir.ValueID(vi), k}] = fvSym
-				needRewriteFunc[fi] = true
+				markNeedRewrite(fi)
 			}
 		}
 	}
@@ -309,10 +329,15 @@ func lowerCFenceInPlace(l *opsLowerer) {
 	if !needFence {
 		return
 	}
-	for fi := 0; fi < origFuncCount; fi++ {
-		if hasBlockingForeign[fi] {
-			needRewriteFunc[fi] = true
+	if hasBlockingForeign != nil {
+		for fi := 0; fi < origFuncCount; fi++ {
+			if hasBlockingForeign[fi] {
+				markNeedRewrite(fi)
+			}
 		}
+	}
+	if needRewriteFunc == nil && len(addedFuncs) == 0 && !hasCCallback {
+		return
 	}
 
 	// 3. Synthesize deduplicated cold `<sym>$cfence` + `<sym>$cfence_tramp` pairs
@@ -477,7 +502,7 @@ func lowerCFenceInPlace(l *opsLowerer) {
 	}
 
 	anyFenceSplit := false
-	for fi := 0; fi < origFuncCount; fi++ {
+	for fi := 0; needRewriteFunc != nil && fi < origFuncCount; fi++ {
 		if !needRewriteFunc[fi] {
 			continue
 		}

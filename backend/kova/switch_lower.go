@@ -5,6 +5,25 @@ import (
 	"github.com/xgo-dev/llgo2/mir"
 )
 
+// Switch / Range-Guard Lowering Architecture (post-IR-1B):
+//
+//  1. Native Go `switch` statements with constant integer cases lower directly
+//     via `hir.StmtSwitch -> mir.TermSwitch -> emitMIRSwitchTerm` (Kova OP_SWITCH).
+//  2. This pass handles CFG patterns that still arrive as `mir.TermBranch`:
+//       - Explicit `if c == K1 { ... } else if c == K2 { ... }` chains
+//         (`tryEmitSwitchChain`), partitioned into dense O(1) OP_SWITCH jump
+//         tables (matching Kova emit_a64/emit_x64's span<=256 && span<=nc*4
+//         threshold) plus a balanced BST for sparse outliers.
+//       - Range-guarded dispatch trees (`if x >= lo && x <= hi { switch x ... }
+//         else { ... }`, including inner `mir.TermSwitch` blocks and multi-pred
+//         outer continuations as in bytecode interpreters like wasmvm), fused
+//         into ONE root O(1) OP_SWITCH (`tryEmitRangeGuardedSwitch` /
+//         `tryHoistMultiPredDisjointSwitch`).
+//  3. Retirement boundary: once Kova `K-1..K-4` adds native multi-cluster
+//     switch partitioning and range-guard fusion inside Kova's own optimizer,
+//     `tryEmitSwitchChain` and `partitionSwitchClusters` can retire while
+//     `emitMIRSwitchTerm` remains the sole switch emitter.
+
 type bSwitchCase struct {
 	val    int64
 	target int // KIR block ID (guaranteed 0 block params and single predecessor)
@@ -23,25 +42,53 @@ type switchCluster struct {
 	isJT  bool // true => dense jump-table eligible (nc >= 3, span <= 256, span <= nc*4)
 }
 
-// isPureSwitchChainBlock reports whether MIR block blkIdx is an intermediate
-// `else-if` dispatch block that can be absorbed into an enclosing switch:
-//   - single predecessor == expectedPred
-//   - zero non-mem OpPhi nodes
-//   - not the DWARF EH unwind block
-//   - all instructions are pure comparison/const/convert ops (or a non-volatile
-//     OpLoad of the exact same scrutinee address scrutPtr with zero intervening
-//     memory writes) unused outside blkIdx
-func (fe *funcEmitter) isPureSwitchChainBlock(blkIdx, expectedPred int, usedOutside []bool, scrutPtr mir.ValueID, scrutType hir.TypeID) bool {
-	if blkIdx < 0 || blkIdx >= len(fe.fn.Blocks) || blkIdx == 0 {
+// isSwitchEligibleBlock checks the shared block-level preconditions for a MIR
+// block to be absorbed or skipped during switch/range-guard lowering:
+// non-entry, non-EH-unwind, zero non-mem phis, zero sunk zero-allocs, zero TLS.
+func (fe *funcEmitter) isSwitchEligibleBlock(blkIdx int) bool {
+	if blkIdx <= 0 || blkIdx >= len(fe.fn.Blocks) {
 		return false
 	}
 	if fe.hasDwarfEH && uint32(blkIdx) == fe.ehUnwindBlk {
 		return false
 	}
-	if len(fe.phisByMIR[blkIdx]) > 0 {
+	return len(fe.phisByMIR[blkIdx]) == 0 &&
+		len(fe.sunkZeroAllocs[blkIdx]) == 0 &&
+		!fe.blockHasEmittedTls(blkIdx)
+}
+
+// isPureScrutLoadOrFieldAddr reports whether vid is a pure OpFieldAddr or
+// non-volatile OpLoad referencing scrutKey (or a memory-token OpPhi).
+func (fe *funcEmitter) isPureScrutAddrOp(vid mir.ValueID, v *mir.Value, scrutKey scrutAddrKey) bool {
+	switch v.Op {
+	case mir.OpFieldAddr:
+		if !scrutKey.valid() || scrutKey.fieldIdx < 0 {
+			return false
+		}
+		fargs := fe.fn.ValueArgs(vid)
+		return len(fargs) >= 1 && fargs[0] == scrutKey.base && v.AuxInt == scrutKey.fieldIdx && v.Type == scrutKey.structType
+	case mir.OpLoad:
+		if !scrutKey.valid() || (v.Flags&mir.FlagVolatile) != 0 {
+			return false
+		}
+		largs := fe.fn.ValueArgs(vid)
+		return len(largs) >= 1 && fe.addrKeyOfLoad(largs[0], v.Type) == scrutKey
+	case mir.OpPhi:
+		return (v.Flags & mir.FlagIsMem) != 0
+	default:
 		return false
 	}
-	if len(fe.sunkZeroAllocs[blkIdx]) > 0 || fe.blockHasEmittedTls(blkIdx) {
+}
+
+// isPureSwitchChainBlock reports whether MIR block blkIdx is an intermediate
+// `else-if` dispatch block that can be absorbed into an enclosing switch:
+//   - single predecessor == expectedPred
+//   - zero non-mem OpPhi nodes, not DWARF EH unwind, no sunk allocs/TLS
+//   - all instructions are pure comparison/const/convert ops (or a non-volatile
+//     OpLoad of the exact same scrutinee address scrutPtr with zero intervening
+//     memory writes) unused outside blkIdx
+func (fe *funcEmitter) isPureSwitchChainBlock(blkIdx, expectedPred int, usedOutside []bool, scrutPtr mir.ValueID, scrutType hir.TypeID) bool {
+	if !fe.isSwitchEligibleBlock(blkIdx) {
 		return false
 	}
 	b := &fe.fn.Blocks[blkIdx]
@@ -70,7 +117,6 @@ func (fe *funcEmitter) isPureSwitchChainBlock(blkIdx, expectedPred int, usedOuts
 				return false
 			}
 		case mir.OpPhi:
-			// Only memory-token OpPhi is allowed (non-mem phis already rejected above).
 			if (v.Flags & mir.FlagIsMem) == 0 {
 				return false
 			}
@@ -84,8 +130,8 @@ func (fe *funcEmitter) isPureSwitchChainBlock(blkIdx, expectedPred int, usedOuts
 // matchEqIntBranch recognizes `if scrut == C { goto matchMIR } else { goto elseMIR }`
 // (or !=). When scrut is a non-volatile OpLoad inside blkIdx with no subsequent
 // memory-modifying instruction in blkIdx, it also returns loadPtr so chains that
-// reload the switch tag from an unpromoted `.sw` stack alloca (common in `$coro`
-// functions like runSlotsLoop$coro) still fold into O(1) OpSwitch jump tables.
+// reload the switch tag from an unpromoted `.sw` stack alloca still fold into
+// O(1) OpSwitch jump tables.
 func (fe *funcEmitter) matchEqIntBranch(blkIdx int) (scrut mir.ValueID, loadPtr mir.ValueID, cVal int64, matchMIR, elseMIR int, ok bool) {
 	b := &fe.fn.Blocks[blkIdx]
 	if b.Term != mir.TermBranch || len(b.Succs) < 2 || b.Cond == mir.NoValue || int(b.Cond) >= len(fe.fn.Values) {
@@ -104,48 +150,14 @@ func (fe *funcEmitter) matchEqIntBranch(blkIdx int) (scrut mir.ValueID, loadPtr 
 	var sVid mir.ValueID
 	var constRaw int64
 	if v1.Op == mir.OpConstInt && v0.Op != mir.OpConstInt {
-		sVid = a0
-		constRaw = v1.AuxInt
+		sVid, constRaw = a0, v1.AuxInt
 	} else if v0.Op == mir.OpConstInt && v1.Op != mir.OpConstInt {
-		sVid = a1
-		constRaw = v0.AuxInt
+		sVid, constRaw = a1, v0.AuxInt
 	} else {
 		return 0, mir.NoValue, 0, -1, -1, false
 	}
-	sTid := fe.fn.Values[sVid].Type
-	sFi := fe.e.flatOf(sTid)
-	if sFi.IsAgg || len(sFi.Leaves) != 1 || !isIntTy(sFi.Leaves[0].Ty) {
-		return 0, mir.NoValue, 0, -1, -1, false
-	}
-	ty := sFi.Leaves[0].Ty
-	if ty == TyI1 {
-		return 0, mir.NoValue, 0, -1, -1, false
-	}
-	// Normalize constant to match zero-/sign-extended TyI64 representation of scrutinee.
-	uns := fe.isUnsigned(sTid)
-	var norm int64
-	switch ty {
-	case TyI8:
-		if uns {
-			norm = int64(uint8(constRaw))
-		} else {
-			norm = int64(int8(constRaw))
-		}
-	case TyI16:
-		if uns {
-			norm = int64(uint16(constRaw))
-		} else {
-			norm = int64(int16(constRaw))
-		}
-	case TyI32:
-		if uns {
-			norm = int64(uint32(constRaw))
-		} else {
-			norm = int64(int32(constRaw))
-		}
-	case TyI64:
-		norm = constRaw
-	default:
+	norm, _, _, okNorm := fe.normalizeIntConst(sVid, constRaw)
+	if !okNorm {
 		return 0, mir.NoValue, 0, -1, -1, false
 	}
 	lPtr := fe.matchLoadScrutPtr(blkIdx, sVid)
@@ -218,9 +230,9 @@ func (fe *funcEmitter) computeValUsedOutsideOwnBlock() []bool {
 }
 
 // normalizeIntConst normalizes a constant integer value into the TyI64
-// comparison domain of scalar integer type tid (zero- or sign-extended).
-func (fe *funcEmitter) normalizeIntConst(tid mir.ValueID, constRaw int64) (int64, uint16, bool, bool) {
-	sTid := fe.fn.Values[tid].Type
+// comparison domain of scalar integer value vid (zero- or sign-extended).
+func (fe *funcEmitter) normalizeIntConst(vid mir.ValueID, constRaw int64) (int64, uint16, bool, bool) {
+	sTid := fe.fn.Values[vid].Type
 	sFi := fe.e.flatOf(sTid)
 	if sFi.IsAgg || len(sFi.Leaves) != 1 || !isIntTy(sFi.Leaves[0].Ty) {
 		return 0, 0, false, false
@@ -274,11 +286,9 @@ func (fe *funcEmitter) matchBoundCmp(cmpVid mir.ValueID) (scrut mir.ValueID, isL
 	var sVid mir.ValueID
 	var cRaw int64
 	if v1.Op == mir.OpConstInt && v0.Op != mir.OpConstInt {
-		sVid = a0
-		cRaw = v1.AuxInt
+		sVid, cRaw = a0, v1.AuxInt
 	} else if v0.Op == mir.OpConstInt && v1.Op != mir.OpConstInt {
-		sVid = a1
-		cRaw = v0.AuxInt
+		sVid, cRaw = a1, v0.AuxInt
 		// Flip operator when constant is on the LHS: C op scrut <=> scrut flip(op) C.
 		switch op {
 		case mir.OpCmpGeq:
@@ -294,11 +304,7 @@ func (fe *funcEmitter) matchBoundCmp(cmpVid mir.ValueID) (scrut mir.ValueID, isL
 		return 0, false, 0, false
 	}
 	norm, ty, uns, okNorm := fe.normalizeIntConst(sVid, cRaw)
-	if !okNorm {
-		return 0, false, 0, false
-	}
-	isU64 := ty == TyI64 && uns
-	if !isInt32ClusterVal(norm, isU64) {
+	if !okNorm || !isInt32ClusterVal(norm, ty == TyI64 && uns) {
 		return 0, false, 0, false
 	}
 	switch op {
@@ -372,13 +378,7 @@ func (fe *funcEmitter) skipPureJumpTrampolines(blkIdx, expectedPred int) (landMI
 	cur := blkIdx
 	pred := expectedPred
 	for step := 0; step < 4; step++ {
-		if cur <= 0 || cur >= len(fe.fn.Blocks) {
-			break
-		}
-		if fe.hasDwarfEH && uint32(cur) == fe.ehUnwindBlk {
-			break
-		}
-		if len(fe.phisByMIR[cur]) > 0 || len(fe.sunkZeroAllocs[cur]) > 0 || fe.blockHasEmittedTls(cur) {
+		if !fe.isSwitchEligibleBlock(cur) {
 			break
 		}
 		b := &fe.fn.Blocks[cur]
@@ -409,21 +409,23 @@ func (fe *funcEmitter) skipPureJumpTrampolines(blkIdx, expectedPred int) (landMI
 }
 
 // isPureDispatchBody reports whether blkIdx is a pure dispatch block (zero side
-// effects, zero non-mem phis, TermBranch) whose instructions are strictly
-// constants, comparisons, converts, OpFieldAddr(scrutKey), or non-volatile
-// OpLoads of scrutKey, without constraining len(b.Preds).
+// effects, zero non-mem phis, TermBranch or TermSwitch) whose instructions are
+// strictly constants, comparisons, converts, OpFieldAddr(scrutKey), or
+// non-volatile OpLoads of scrutKey, without constraining len(b.Preds).
 func (fe *funcEmitter) isPureDispatchBody(blkIdx int, scrutKey scrutAddrKey) bool {
-	if blkIdx <= 0 || blkIdx >= len(fe.fn.Blocks) {
-		return false
-	}
-	if fe.hasDwarfEH && uint32(blkIdx) == fe.ehUnwindBlk {
-		return false
-	}
-	if len(fe.phisByMIR[blkIdx]) > 0 || len(fe.sunkZeroAllocs[blkIdx]) > 0 || fe.blockHasEmittedTls(blkIdx) {
+	if !fe.isSwitchEligibleBlock(blkIdx) {
 		return false
 	}
 	b := &fe.fn.Blocks[blkIdx]
-	if b.Term != mir.TermBranch || len(b.Succs) < 2 {
+	if b.Term == mir.TermBranch {
+		if len(b.Succs) < 2 {
+			return false
+		}
+	} else if b.Term == mir.TermSwitch {
+		if len(b.Succs) < 1 {
+			return false
+		}
+	} else {
 		return false
 	}
 	for _, vid := range b.Values {
@@ -432,28 +434,10 @@ func (fe *funcEmitter) isPureDispatchBody(blkIdx int, scrutKey scrutAddrKey) boo
 		case mir.OpConstInt, mir.OpConstBool,
 			mir.OpCmpEq, mir.OpCmpNeq, mir.OpCmpLt, mir.OpCmpLeq, mir.OpCmpGt, mir.OpCmpGeq,
 			mir.OpConvert:
-		case mir.OpFieldAddr:
-			if !scrutKey.valid() || scrutKey.fieldIdx < 0 {
-				return false
-			}
-			fargs := fe.fn.ValueArgs(vid)
-			if len(fargs) < 1 || fargs[0] != scrutKey.base || v.AuxInt != scrutKey.fieldIdx || v.Type != scrutKey.structType {
-				return false
-			}
-		case mir.OpLoad:
-			if !scrutKey.valid() || (v.Flags&mir.FlagVolatile) != 0 {
-				return false
-			}
-			largs := fe.fn.ValueArgs(vid)
-			if len(largs) < 1 || fe.addrKeyOfLoad(largs[0], v.Type) != scrutKey {
-				return false
-			}
-		case mir.OpPhi:
-			if (v.Flags & mir.FlagIsMem) == 0 {
-				return false
-			}
 		default:
-			return false
+			if !fe.isPureScrutAddrOp(vid, v, scrutKey) {
+				return false
+			}
 		}
 	}
 	return true
@@ -492,23 +476,17 @@ func (fe *funcEmitter) matchRangeGuard(blkIdx int, wantScrut mir.ValueID, wantKe
 		return zero, false
 	}
 	key0, ptr0 := fe.matchLoadScrutKey(blkIdx, scrut0)
-	if wantScrut != mir.NoValue {
-		if scrut0 != wantScrut && (!wantKey.valid() || key0 != wantKey) {
-			return zero, false
-		}
+	if wantScrut != mir.NoValue && scrut0 != wantScrut && (!wantKey.valid() || key0 != wantKey) {
+		return zero, false
 	}
 	bbSecond := int(b0.Succs[0])
 	bbJoin := int(b0.Succs[1])
 	if bbSecond == blkIdx || bbJoin == blkIdx || bbSecond == bbJoin ||
-		bbSecond <= 0 || bbJoin <= 0 ||
-		bbSecond >= len(fe.fn.Blocks) || bbJoin >= len(fe.fn.Blocks) {
+		!fe.isSwitchEligibleBlock(bbSecond) || bbJoin <= 0 || bbJoin >= len(fe.fn.Blocks) {
 		return zero, false
 	}
-	if fe.hasDwarfEH && (uint32(bbSecond) == fe.ehUnwindBlk || uint32(bbJoin) == fe.ehUnwindBlk) {
-		return zero, false
-	}
-	if len(fe.phisByMIR[bbSecond]) > 0 || len(fe.sunkZeroAllocs[bbSecond]) > 0 || len(fe.sunkZeroAllocs[bbJoin]) > 0 ||
-		fe.blockHasEmittedTls(bbSecond) || fe.blockHasEmittedTls(bbJoin) {
+	if (fe.hasDwarfEH && uint32(bbJoin) == fe.ehUnwindBlk) ||
+		len(fe.sunkZeroAllocs[bbJoin]) > 0 || fe.blockHasEmittedTls(bbJoin) {
 		return zero, false
 	}
 	bSec := &fe.fn.Blocks[bbSecond]
@@ -550,38 +528,20 @@ func (fe *funcEmitter) matchRangeGuard(blkIdx int, wantScrut mir.ValueID, wantKe
 			return zero, false
 		}
 	}
-	// Verify bbSecond contains only pure const/cmp/convert ops, OpFieldAddr(key0), or non-volatile OpLoad(key0).
+	// Verify bbSecond contains only pure const/convert ops, OpFieldAddr(key0), or non-volatile OpLoad(key0).
 	foundSecCond := false
 	for _, vid := range bSec.Values {
-		v := &fe.fn.Values[vid]
 		if vid == argFromSec {
 			foundSecCond = true
 			continue
 		}
+		v := &fe.fn.Values[vid]
 		switch v.Op {
 		case mir.OpConstInt, mir.OpConstBool, mir.OpConvert:
-		case mir.OpFieldAddr:
-			if !key0.valid() || key0.fieldIdx < 0 {
-				return zero, false
-			}
-			fargs := fe.fn.ValueArgs(vid)
-			if len(fargs) < 1 || fargs[0] != key0.base || v.AuxInt != key0.fieldIdx || v.Type != key0.structType {
-				return zero, false
-			}
-		case mir.OpLoad:
-			if !key0.valid() || (v.Flags&mir.FlagVolatile) != 0 {
-				return zero, false
-			}
-			largs := fe.fn.ValueArgs(vid)
-			if len(largs) < 1 || fe.addrKeyOfLoad(largs[0], v.Type) != key0 {
-				return zero, false
-			}
-		case mir.OpPhi:
-			if (v.Flags & mir.FlagIsMem) == 0 {
-				return zero, false
-			}
 		default:
-			return zero, false
+			if !fe.isPureScrutAddrOp(vid, v, key0) {
+				return zero, false
+			}
 		}
 	}
 	if !foundSecCond {
@@ -617,8 +577,9 @@ func (fe *funcEmitter) matchRangeGuard(blkIdx int, wantScrut mir.ValueID, wantKe
 }
 
 // collectPureSwitchChain collects a contiguous chain of pure equality branches
-// on (scrut, scrutKey) starting at headMIR (with single predecessor headPred,
-// unless allowMultiPredHead is true for read-only multi-pred inspection).
+// or IR-1B TermSwitch blocks on (scrut, scrutKey) starting at headMIR (with
+// single predecessor headPred, unless allowMultiPredHead is true for read-only
+// multi-pred inspection).
 func (fe *funcEmitter) collectPureSwitchChain(
 	headMIR, headPred int,
 	scrut, altScrut mir.ValueID,

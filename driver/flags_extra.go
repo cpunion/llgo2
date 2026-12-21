@@ -11,7 +11,6 @@ import (
 
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/hir/reach"
-	"github.com/xgo-dev/llgo2/mir/coro"
 )
 
 // pkgStringOverride describes a resolved package-level string global override
@@ -21,15 +20,6 @@ type pkgStringOverride struct {
 	SymID hir.StrID
 	Type  hir.TypeID
 	Value string
-}
-
-// unitBuildExtra carries optional per-package build instrumentation flags
-// (zero-valued on normal builds with zero overhead).
-type unitBuildExtra struct {
-	stringOverrides            []pkgStringOverride
-	maySuspendExt              *coro.ExternalMaySuspend
-	disableExportedIfaceEscape bool
-	hasCCallback               bool
 }
 
 // LDFlagsSpec holds parsed Go -ldflags options supported by llgo2.

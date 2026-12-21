@@ -163,3 +163,34 @@ int run_safe(void) { return safe_a_add(1, 2); }
 		t.Fatalf("metadata object missing or empty: %v", err)
 	}
 }
+
+func TestBuildStaticMetadataObjZeroOverheadFastPath(t *testing.T) {
+	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheDir := t.TempDir()
+	// Pure-Go / standard system link flags with zero external .a/.o must return
+	// immediately with zero subprocesses and zero files created in cacheDir.
+	metaObj, cleanup, err := BuildStaticMetadataObj(
+		spec,
+		cacheDir,
+		nil,
+		"/tmp/libllgo2_rt_dummy.a",
+		[]string{"-lm", "-lpthread", "-lresolv", "-Wl,-dead_strip"},
+	)
+	if err != nil {
+		t.Fatalf("unexpected error on fast path: %v", err)
+	}
+	defer cleanup()
+	if metaObj != "" {
+		t.Fatalf("expected empty metadata obj on fast path, got %q", metaObj)
+	}
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected 0 files created in cacheDir on fast path, got %d", len(entries))
+	}
+}

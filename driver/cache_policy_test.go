@@ -307,3 +307,47 @@ func TestStoreLookupAsmAtomicManifest(t *testing.T) {
 		t.Fatalf("LookupAsm returned incomplete objects after member removal: %v", got)
 	}
 }
+
+func TestProgramFactsObjKeySingleSourceOfTruth(t *testing.T) {
+	facts := &ProgramFacts{
+		SharedStd:        true,
+		MainInitHash:     "a1b2c3d4e5f6",
+		FloatToUint32Sat: true,
+		GOROOTMinor:      26,
+		UseLTO:           true,
+		ModeKeySuffix:    "_san_address",
+		BackendKeySuffix: "_bk_kova",
+		ExtraPkgs:        map[string]*PackageFiles{"fmt": {}},
+	}
+	ovs := []pkgStringOverride{{Sym: "main.ver", Value: "1.0"}}
+	kMain := facts.packageObjKey("aid123_fdeadbeef", true, "msfp", ovs, true)
+	kNoCB := facts.packageObjKey("aid123_fdeadbeef", true, "msfp", ovs, false)
+	if kMain == kNoCB {
+		t.Fatalf("packageObjKey must distinguish HasCCallback: %s", kMain)
+	}
+	for _, want := range []string{"_em_a1b2c3d4e5f6", "_ms_msfp", "_f2u", "_g26", "_x_", "_cf1", "_lto", "_san_address", "_bk_kova"} {
+		if !containsSubstr(kMain, want) {
+			t.Fatalf("packageObjKey %q missing expected salt %q", kMain, want)
+		}
+	}
+	pkgs := []*PackageFiles{
+		{ImportPath: "bytes", IsStd: true},
+		{ImportPath: "fmt", IsStd: true},
+		{ImportPath: "runtime", IsStd: true},
+		{ImportPath: "internal/runtime/maps", IsStd: true},
+		{ImportPath: "example.com/app", IsStd: false},
+	}
+	keep := facts.KeepAllSafeStd(pkgs)
+	if !keep["bytes"] || keep["fmt"] || keep["runtime"] || keep["internal/runtime/maps"] || keep["example.com/app"] {
+		t.Fatalf("unexpected KeepAllSafeStd set: %v", keep)
+	}
+}
+
+func containsSubstr(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
+}

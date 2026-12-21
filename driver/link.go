@@ -13,6 +13,7 @@ import (
 	"github.com/xgo-dev/llgo2/cabi"
 	"github.com/xgo-dev/llgo2/driver/cfence"
 	"github.com/xgo-dev/llgo2/driver/native"
+	"github.com/xgo-dev/llgo2/driver/wasmpack"
 	"github.com/xgo-dev/llgo2/frontend"
 	"github.com/xgo-dev/llgo2/hir"
 	"github.com/xgo-dev/llgo2/internal/llvmtool"
@@ -753,9 +754,9 @@ func linkCArchive(objs []string, runtimeObj, outputPath string, exports []string
 	return nil
 }
 
-func linkCShared(spec *target.Spec, objs []string, runtimeObj string, extraLibs []string, outputPath string, hasCCallback bool) error {
+func linkCShared(spec *target.Spec, cacheDir string, objs []string, runtimeObj string, extraLibs []string, outputPath string, hasCCallback bool) error {
 	if hasCCallback {
-		if metaObj, cleanupMeta, merr := cfence.BuildStaticMetadataObj(spec, "", objs, runtimeObj, extraLibs); merr == nil && metaObj != "" {
+		if metaObj, cleanupMeta, merr := cfence.BuildStaticMetadataObj(spec, cacheDir, objs, runtimeObj, extraLibs); merr == nil && metaObj != "" {
 			defer cleanupMeta()
 			objs = append(append([]string(nil), objs...), metaObj)
 		}
@@ -853,7 +854,6 @@ func execClangLink(args []string) ([]byte, error) {
 	}
 	return exec.Command("clang", "@"+rspPath).CombinedOutput()
 }
-
 
 // buildStdlibRuntimeHooksObj synthesizes the tiny weak-linkage GOROOT hooks
 // (internal/cpu.__llgo2_init, sysctl wrappers, internal/bytealg.MakeNoZero) as
@@ -1179,4 +1179,112 @@ func extractAsmGlobalDefs(pkgPath string, asmFiles []frontend.SourceFile) map[st
 		}
 	}
 	return out
+}
+
+func resolveFirmwareFormat(spec *target.Spec, outputPath string) string {
+	if spec == nil || !spec.Embedded || outputPath == "" {
+		return ""
+	}
+	switch strings.ToLower(filepath.Ext(outputPath)) {
+	case ".bin":
+		if strings.HasPrefix(strings.ToLower(spec.BinaryFormat), "esp32") {
+			return strings.ToLower(spec.BinaryFormat)
+		}
+		return "bin"
+	case ".hex":
+		return "hex"
+	case ".uf2":
+		return "uf2"
+	case ".zip":
+		return "zip"
+	case ".img":
+		if strings.HasPrefix(strings.ToLower(spec.BinaryFormat), "esp32") {
+			return strings.ToLower(spec.BinaryFormat) + "-img"
+		}
+		return "esp32c3-img"
+	default:
+		return ""
+	}
+}
+
+func postProcessWasmArtifacts(req BuildModuleRequest) error {
+	if req.DebugArtifactMode == "" && req.PclntabMode == "" {
+		return nil
+	}
+	wasmPath := req.OutputPath
+	switch ext := strings.ToLower(filepath.Ext(wasmPath)); ext {
+	case ".js", ".mjs", ".html":
+		cand := strings.TrimSuffix(wasmPath, ext) + ".wasm"
+		if _, err := os.Stat(cand); err == nil {
+			wasmPath = cand
+		}
+	}
+	raw, err := os.ReadFile(wasmPath)
+	if err != nil {
+		return err
+	}
+	if req.PclntabMode == "external" {
+		loadMode := req.PclntabLoad
+		if loadMode == "" {
+			loadMode = "lazy"
+		}
+		sc, err := wasmpack.BuildPclntabSidecar(raw, loadMode)
+		if err != nil {
+			return fmt.Errorf("driver: build external pclntab: %w", err)
+		}
+		sidecarPath := wasmPath + ".pclntab"
+		if err := os.WriteFile(sidecarPath, sc.Encode(), 0o644); err != nil {
+			return fmt.Errorf("driver: write external pclntab %q: %w", sidecarPath, err)
+		}
+		jsLoaderPath := wasmPath + ".pclntab.js"
+		js := wasmpack.RenderPclntabJSLoader(filepath.Base(sidecarPath), loadMode)
+		if err := os.WriteFile(jsLoaderPath, []byte(js), 0o644); err != nil {
+			return fmt.Errorf("driver: write external pclntab loader %q: %w", jsLoaderPath, err)
+		}
+	}
+	switch req.DebugArtifactMode {
+	case "external":
+		debugPath := strings.TrimSuffix(wasmPath, ".wasm") + ".debug.wasm"
+		deployed, debugMod, err := wasmpack.ExternalizeDWARF(raw, filepath.Base(debugPath))
+		if err != nil {
+			return fmt.Errorf("driver: externalize Wasm DWARF: %w", err)
+		}
+		if err := os.WriteFile(debugPath, debugMod, 0o644); err != nil {
+			return fmt.Errorf("driver: write external debug Wasm %q: %w", debugPath, err)
+		}
+		if err := os.WriteFile(wasmPath, deployed, 0o644); err != nil {
+			return fmt.Errorf("driver: write deployed Wasm %q: %w", wasmPath, err)
+		}
+	case "none":
+		stripped, err := wasmpack.StripDWARF(raw)
+		if err != nil {
+			return fmt.Errorf("driver: strip Wasm DWARF: %w", err)
+		}
+		if err := os.WriteFile(wasmPath, stripped, 0o644); err != nil {
+			return fmt.Errorf("driver: write stripped Wasm %q: %w", wasmPath, err)
+		}
+	}
+	return nil
+}
+
+// isBitcodeFile returns true if path begins with raw LLVM bitcode ('B','C',0xc0,0xde)
+// or Darwin/ELF LLVM bitcode wrapper (0xde,0xc0,0x17,0x0b).
+func isBitcodeFile(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var hdr [4]byte
+	n, err := f.Read(hdr[:])
+	if err != nil || n < 4 {
+		return false
+	}
+	if hdr[0] == 'B' && hdr[1] == 'C' && hdr[2] == 0xc0 && hdr[3] == 0xde {
+		return true
+	}
+	if hdr[0] == 0xde && hdr[1] == 0xc0 && hdr[2] == 0x17 && hdr[3] == 0x0b {
+		return true
+	}
+	return false
 }

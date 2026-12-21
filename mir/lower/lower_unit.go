@@ -1,3 +1,15 @@
+// Package lower implements the unified pure-Go Core-IR lowering and
+// backend-shared post-coro optimization pipeline invoked by backends (LLVM,
+// Kova, Tier-0) via LowerUnit.
+//
+// Layering boundary (one-way: mir/lower -> mir/pass, never reverse):
+//   - High-level pre-coro Go-MIR optimizations live in mir/pass (run once in
+//     driver/unit_build.go before mir/coro).
+//   - Core-IR lowering + post-coro passes live here in mir/lower: RTTI/vtable/GC
+//     descriptors, opt-in mem2reg + small-function MIR inlining (plus targeted
+//     pass.ProveFuncs / pass.StripMineAffectedFuncs + byte combining), high-level
+//     op lowering (container/map/iface/cmp/arith/atomic), C-fence & C-ABI,
+//     Defer/EH, and optional 2B GC shadow stack.
 package lower
 
 import (

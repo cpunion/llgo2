@@ -1285,3 +1285,87 @@ func TestFPD015_RangeGuardDoesNotEquateDistinctStructFieldAddrs(t *testing.T) {
 		}
 	}
 }
+
+// TestFPD015_RangeGuardedTermSwitchFusesToSingleOpSwitch verifies that an IR-1B
+// mir.TermSwitch nested inside a Go range guard `if x >= 10 && x <= 14 { switch x { ... } }`
+// fuses directly into ONE entry OpSwitch covering [10..14] with explicit hole routing.
+func TestFPD015_RangeGuardedTermSwitchFusesToSingleOpSwitch(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},
+		{Kind: hir.TypeVoid},
+		{Kind: hir.TypeBool, Size: 1, Align: 1},
+		{Kind: hir.TypeUint32, Size: 4, Align: 4},
+		{Kind: hir.TypeInt, Size: 8, Align: 8},
+	}
+	typeGC := make([]backend.TypeGCInfo, len(types))
+	fn := mir.NewFunc("pkg.rangeGuardedTermSwitch", spec)
+	b0 := mir.BlockID(0)
+	bSec := fn.NewBlock("rg.sec")
+	bJoin := fn.NewBlock("rg.join")
+	bSw := fn.NewBlock("sw.head")
+	bC10 := fn.NewBlock("c10")
+	bC11 := fn.NewBlock("c11")
+	bC12 := fn.NewBlock("c12")
+	bC14 := fn.NewBlock("c14")
+	bInDef := fn.NewBlock("in.def")
+	bOutDef := fn.NewBlock("out.def")
+
+	m := mir.ValueID(0)
+	x := fn.Emit(b0, mir.OpParam, 3, 0, "", 0, 1)
+	c10 := fn.Emit(b0, mir.OpConstInt, 3, 10, "", 0, 2)
+	ge10 := fn.Emit(b0, mir.OpCmpGeq, 2, 0, "", 0, 2, x, c10)
+	fn.SetBranch(b0, ge10, bSec, bJoin)
+
+	c14 := fn.Emit(bSec, mir.OpConstInt, 3, 14, "", 0, 3)
+	le14 := fn.Emit(bSec, mir.OpCmpLeq, 2, 0, "", 0, 3, x, c14)
+	fn.SetJump(bSec, bJoin)
+
+	jPhi := fn.Emit(bJoin, mir.OpPhi, 2, 0, "", 0, 4, ge10, le14)
+	fn.SetBranch(bJoin, jPhi, bSw, bOutDef)
+
+	// Inner IR-1B TermSwitch with hole at 13 -> bInDef.
+	fn.SetSwitch(bSw, x, bInDef, []int64{10, 11, 12, 14}, []mir.BlockID{bC10, bC11, bC12, bC14})
+	fn.SetReturn(bC10, fn.Emit(bC10, mir.OpConstInt, 4, 100, "", 0, 10), m)
+	fn.SetReturn(bC11, fn.Emit(bC11, mir.OpConstInt, 4, 110, "", 0, 11), m)
+	fn.SetReturn(bC12, fn.Emit(bC12, mir.OpConstInt, 4, 120, "", 0, 12), m)
+	fn.SetReturn(bC14, fn.Emit(bC14, mir.OpConstInt, 4, 140, "", 0, 14), m)
+	fn.SetReturn(bInDef, fn.Emit(bInDef, mir.OpConstInt, 4, -2, "", 0, 15), m)
+	fn.SetReturn(bOutDef, fn.Emit(bOutDef, mir.OpConstInt, 4, -1, "", 0, 16), m)
+
+	if err := mir.Verify(fn); err != nil {
+		t.Fatalf("mir.Verify failed: %v", err)
+	}
+	unit := &backend.Unit{
+		PkgPath: "pkg",
+		Target:  spec,
+		Types:   types,
+		TypeGC:  typeGC,
+		Decls: []backend.FuncDecl{
+			{Sym: "pkg.rangeGuardedTermSwitch", ParamTypes: []hir.TypeID{3}, ResultTypes: []hir.TypeID{4}},
+		},
+		Funcs: []*mir.Func{fn},
+	}
+	mod, kbc, err := EmitKBCWithOpts(unit, backend.OptO2)
+	if err != nil {
+		t.Fatalf("EmitKBCWithOpts failed: %v", err)
+	}
+	verifyKBCIfLibKovaLoaded(t, kbc, spec)
+	for _, f := range mod.Funcs {
+		if f.Name == "pkg.rangeGuardedTermSwitch" {
+			bb0 := &f.Blocks[0]
+			term := f.Insts[bb0.InstStart+bb0.InstCount-1]
+			if uint16(term.OpFlags&0xffff) != OpSwitch {
+				t.Fatalf("range-guarded IR-1B TermSwitch did NOT fuse into entry OpSwitch! term op=%d", uint16(term.OpFlags&0xffff))
+			}
+			if nCases := uint16(term.TyExtra >> 16); nCases != 5 {
+				t.Fatalf("expected 5 switch entries covering [10..14] including hole 13->inDef, got %d", nCases)
+			}
+			return
+		}
+	}
+	t.Fatal("pkg.rangeGuardedTermSwitch not found in emitted KBC")
+}
