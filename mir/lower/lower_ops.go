@@ -124,6 +124,20 @@ func funcNeedsOpsLowering(l *opsLowerer, fn *mir.Func) bool {
 			if (v.Flags & mir.FlagNonNil) == 0 {
 				return true
 			}
+		case mir.OpStore:
+			if (v.Flags & mir.FlagVolatile) == 0 {
+				if args := fn.ValueArgs(mir.ValueID(i)); len(args) >= 2 && int(args[0]) < len(fn.Values) && int(args[1]) < len(fn.Values) {
+					av := &fn.Values[args[0]]
+					rhs := &fn.Values[args[1]]
+					if av.Op == mir.OpAlloc && av.Block == 0 && (av.Flags&mir.FlagNoZeroInit) == 0 &&
+						av.Type != 0 && rhs.Type == av.Type && !strings.HasPrefix(av.AuxSym, ".") &&
+						(rhs.Op == mir.OpConstNil || rhs.Op == mir.OpConstInt || rhs.Op == mir.OpConstBool || rhs.Op == mir.OpConstFloat) {
+						if td := l.typeDesc(av.Type); td != nil && !td.HasPointers {
+							return true
+						}
+					}
+				}
+			}
 		case mir.OpSIMD:
 			if (v.AuxInt & 0xFFFF) == int64(mir.SIMDToArch) {
 				return true
@@ -458,10 +472,23 @@ func (rw *funcRewriter) rewrite() *mir.Func {
 				rw.valMap[vid] = res
 				rw.memMap[vid] = rw.curMem
 
+			case mir.OpAlloc:
+				if rw.elidedAllocZero[vid] {
+					vc := *v
+					vc.Flags |= mir.FlagNoZeroInit
+					rw.copyOp(vid, &vc, origArgs)
+				} else {
+					rw.copyOp(vid, v, origArgs)
+				}
+
 			case mir.OpTypeAssert:
-				res := rw.lowerTypeAssert(v, origArgs)
-				rw.valMap[vid] = res
-				rw.memMap[vid] = rw.curMem
+				res := rw.lowerTypeAssert(vid, v, origArgs)
+				if res != mir.NoValue {
+					rw.valMap[vid] = res
+				}
+				if _, isSplit := rw.splitMem[vid]; !isSplit {
+					rw.memMap[vid] = rw.curMem
+				}
 
 			case mir.OpComplexMake:
 				rw.valMap[vid] = rw.lowerComplexMake(v, origArgs)

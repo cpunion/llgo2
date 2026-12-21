@@ -298,45 +298,7 @@ func (rw *funcRewriter) analyzeMapIter() {
 		return
 	}
 
-	if rw.origBlockOf == nil || rw.origPosInBlk == nil {
-		rw.origBlockOf = make([]int, nv)
-		rw.origPosInBlk = make([]int, nv)
-		for i := range rw.origBlockOf {
-			rw.origBlockOf[i] = -1
-			rw.origPosInBlk[i] = -1
-		}
-		for bi := range orig.Blocks {
-			for idx, vid := range orig.Blocks[bi].Values {
-				if int(vid) < nv {
-					rw.origBlockOf[vid] = bi
-					rw.origPosInBlk[vid] = idx
-				}
-			}
-		}
-	}
-	if rw.valUseCount == nil {
-		rw.valUseCount = make([]uint32, nv)
-		for vid := 0; vid < nv; vid++ {
-			for _, a := range orig.ValueArgs(mir.ValueID(vid)) {
-				if int(a) < nv {
-					rw.valUseCount[a]++
-				}
-			}
-		}
-		for bi := range orig.Blocks {
-			b := &orig.Blocks[bi]
-			if b.Cond != mir.NoValue && int(b.Cond) < nv {
-				rw.valUseCount[b.Cond]++
-			}
-			if b.RetVal != mir.NoValue && int(b.RetVal) < nv {
-				rw.valUseCount[b.RetVal]++
-			}
-			if b.TermMem != mir.NoValue && int(b.TermMem) < nv {
-				rw.valUseCount[b.TermMem]++
-			}
-		}
-	}
-	_, _, rw.idom = computeReachableDomTree(orig)
+	rw.ensureOrigDomAndUses()
 
 	type memPhiUse struct {
 		phiBlk   int

@@ -567,7 +567,7 @@ func (e *moduleEmitter) buildProtoFromDecl(d *backend.FuncDecl, isExtern bool) *
 		if d.Hidden {
 			fp.SymFlags |= SymVisHidden
 		}
-		if d.NoInline || d.HasCallerIntrospect {
+		if d.NoInline || d.HasCallerIntrospect || backend.IsInitLikeSym(d.Sym, d) {
 			fp.SymFlags |= SymNoInline
 		}
 		if d.CtorPriority != 0 {

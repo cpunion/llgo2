@@ -404,7 +404,240 @@ func (rw *funcRewriter) lowerIfaceInvoke(v *mir.Value, origArgs []mir.ValueID) m
 	return rw.emit(mir.OpCallIndirect, v.Type, int64(sigTid), wpdKey, 0, callArgs...)
 }
 
-func (rw *funcRewriter) lowerTypeAssert(v *mir.Value, origArgs []mir.ValueID) mir.ValueID {
+// analyzeTypeAssertFusion detects concrete comma-ok OpTypeAssert instructions
+// immediately branched on via `ok = OpExtractTuple(ta, 1); TermBranch(ok, hit, miss)`
+// (standard Go `switch v := x.(type)` and `if v, ok := x.(T); ok`) where every
+// value extract `v = OpExtractTuple(ta, 0)` is strictly dominated by `hit`
+// (single-pred). Fusing the branch eliminates the synthetic `ta.join` block,
+// `(val, ok)` phis, and OpPackTuple/OpExtractTuple across both Kova and LLVM.
+func (rw *funcRewriter) analyzeTypeAssertFusion() {
+	orig := rw.orig
+	nv := len(orig.Values)
+	var taVids []mir.ValueID
+	for vid := 0; vid < nv; vid++ {
+		v := &orig.Values[vid]
+		if v.Op == mir.OpTypeAssert && v.AuxInt != -1 &&
+			(v.AuxSym == "ok" || strings.HasPrefix(v.AuxSym, "ok|")) {
+			taVids = append(taVids, mir.ValueID(vid))
+		}
+	}
+	if len(taVids) == 0 {
+		return
+	}
+	rw.ensureOrigDomAndUses()
+
+	type taCand struct {
+		fusion         typeAssertFusion
+		bi             int
+		missSinglePred bool
+		bad            bool
+	}
+	cands := make(map[mir.ValueID]*taCand, len(taVids))
+	sameBlkValExt := make(map[mir.ValueID]*taCand)
+
+	// Step 1: Validate block-local CFG & trailing instructions up front so the
+	// global use scan below runs in a single O(V) pass over only viable candidates.
+	for _, tv := range taVids {
+		bi := rw.origBlockOf[tv]
+		if bi < 0 || bi >= len(rw.idom) || rw.idom[bi] < 0 {
+			continue
+		}
+		ob := &orig.Blocks[bi]
+		if ob.Term != mir.TermBranch || len(ob.Succs) != 2 || ob.Cond == mir.NoValue {
+			continue
+		}
+		condVid := ob.Cond
+		if int(condVid) >= nv || rw.origBlockOf[condVid] != bi {
+			continue
+		}
+		okVid, notVid := mir.NoValue, mir.NoValue
+		hitOrigBlk, missOrigBlk := int(ob.Succs[0]), int(ob.Succs[1])
+		condVal := &orig.Values[condVid]
+		if condVal.Op == mir.OpExtractTuple && condVal.AuxInt == 1 {
+			if args := orig.ValueArgs(condVid); len(args) > 0 && args[0] == tv {
+				okVid = condVid
+			}
+		} else if condVal.Op == mir.OpNot {
+			if cArgs := orig.ValueArgs(condVid); len(cArgs) > 0 && int(cArgs[0]) < nv {
+				ov := &orig.Values[cArgs[0]]
+				if ov.Op == mir.OpExtractTuple && ov.AuxInt == 1 {
+					if oArgs := orig.ValueArgs(cArgs[0]); len(oArgs) > 0 && oArgs[0] == tv {
+						okVid, notVid = cArgs[0], condVid
+						hitOrigBlk, missOrigBlk = int(ob.Succs[1]), int(ob.Succs[0])
+					}
+				}
+			}
+		}
+		if okVid == mir.NoValue || rw.valUseCount[okVid] != 1 || (notVid != mir.NoValue && rw.valUseCount[notVid] != 1) {
+			continue
+		}
+		if hitOrigBlk == missOrigBlk || hitOrigBlk == bi || missOrigBlk == bi ||
+			hitOrigBlk < 0 || hitOrigBlk >= len(orig.Blocks) ||
+			missOrigBlk < 0 || missOrigBlk >= len(orig.Blocks) {
+			continue
+		}
+		if len(orig.Blocks[hitOrigBlk].Preds) != 1 || int(orig.Blocks[hitOrigBlk].Preds[0]) != bi {
+			continue
+		}
+		missPredCnt := 0
+		for _, p := range orig.Blocks[missOrigBlk].Preds {
+			if int(p) == bi {
+				missPredCnt++
+			}
+		}
+		if missPredCnt != 1 {
+			continue
+		}
+		// Every instruction after tv in bi must be okVid, notVid, or OpExtractTuple(tv, 0).
+		trailingClean := true
+		for idx := rw.origPosInBlk[tv] + 1; idx < len(ob.Values); idx++ {
+			id := ob.Values[idx]
+			if id == okVid || id == notVid {
+				continue
+			}
+			u := &orig.Values[id]
+			if u.Op == mir.OpExtractTuple && u.AuxInt == 0 {
+				if uArgs := orig.ValueArgs(id); len(uArgs) > 0 && uArgs[0] == tv {
+					continue
+				}
+			}
+			trailingClean = false
+			break
+		}
+		if !trailingClean {
+			continue
+		}
+		c := &taCand{
+			fusion: typeAssertFusion{
+				taVid:       tv,
+				okVid:       okVid,
+				notVid:      notVid,
+				hitOrigBlk:  hitOrigBlk,
+				missOrigBlk: missOrigBlk,
+			},
+			bi:             bi,
+			missSinglePred: len(orig.Blocks[missOrigBlk].Preds) == 1,
+		}
+		cands[tv] = c
+		for idx := rw.origPosInBlk[tv] + 1; idx < len(ob.Values); idx++ {
+			id := ob.Values[idx]
+			u := &orig.Values[id]
+			if u.Op == mir.OpExtractTuple && u.AuxInt == 0 {
+				if uArgs := orig.ValueArgs(id); len(uArgs) > 0 && uArgs[0] == tv {
+					sameBlkValExt[id] = c
+				}
+			}
+		}
+	}
+	if len(cands) == 0 {
+		return
+	}
+
+	// Step 2: Single linear O(V) pass validating all data/mem uses of each candidate
+	// and all uses of same-block valExtracts.
+	memUseOK := func(c *taCand, ub int) bool {
+		return blockDominates(rw.idom, c.fusion.hitOrigBlk, ub) ||
+			(c.missSinglePred && blockDominates(rw.idom, c.fusion.missOrigBlk, ub))
+	}
+	for bi := range orig.Blocks {
+		b := &orig.Blocks[bi]
+		for _, uid := range b.Values {
+			u := &orig.Values[uid]
+			args := orig.ValueArgs(uid)
+			if u.Op == mir.OpPhi {
+				if (u.Flags & mir.FlagIsMem) != 0 {
+					for pi, a := range args {
+						if c := cands[a]; c != nil && !c.bad {
+							origPred := -1
+							if pi < len(b.Preds) {
+								origPred = int(b.Preds[pi])
+							}
+							if origPred == c.bi && (bi == c.fusion.hitOrigBlk || bi == c.fusion.missOrigBlk) {
+								continue
+							}
+							if origPred < 0 || !memUseOK(c, origPred) {
+								c.bad = true
+							}
+						}
+					}
+				} else {
+					for pi, a := range args {
+						if c := cands[a]; c != nil {
+							c.bad = true
+						}
+						if c := sameBlkValExt[a]; c != nil && !c.bad {
+							if pi >= len(b.Preds) || !blockDominates(rw.idom, c.fusion.hitOrigBlk, int(b.Preds[pi])) {
+								c.bad = true
+							}
+						}
+					}
+				}
+				continue
+			}
+			reqMem := u.Op.RequiresMem()
+			nData := len(args)
+			if reqMem && nData > 0 {
+				nData--
+			}
+			for k := 0; k < nData; k++ {
+				a := args[k]
+				if c := cands[a]; c != nil && !c.bad {
+					if u.Op == mir.OpExtractTuple && k == 0 {
+						if uid == c.fusion.okVid {
+							continue
+						}
+						if u.AuxInt == 0 {
+							if bi == c.bi || blockDominates(rw.idom, c.fusion.hitOrigBlk, bi) {
+								c.fusion.valExtracts = append(c.fusion.valExtracts, uid)
+								continue
+							}
+						}
+					}
+					c.bad = true
+				}
+				if c := sameBlkValExt[a]; c != nil && !c.bad {
+					if !blockDominates(rw.idom, c.fusion.hitOrigBlk, bi) {
+						c.bad = true
+					}
+				}
+			}
+			if reqMem && len(args) > 0 {
+				if c := cands[args[len(args)-1]]; c != nil && !c.bad && !memUseOK(c, bi) {
+					c.bad = true
+				}
+			}
+		}
+		for _, tv := range [2]mir.ValueID{b.Cond, b.RetVal} {
+			if tv == mir.NoValue {
+				continue
+			}
+			if c := cands[tv]; c != nil {
+				c.bad = true
+			}
+			if c := sameBlkValExt[tv]; c != nil && !c.bad && !blockDominates(rw.idom, c.fusion.hitOrigBlk, bi) {
+				c.bad = true
+			}
+		}
+		if b.TermMem != mir.NoValue {
+			if c := cands[b.TermMem]; c != nil && !c.bad && !memUseOK(c, bi) {
+				c.bad = true
+			}
+		}
+	}
+
+	for tv, c := range cands {
+		if c.bad {
+			continue
+		}
+		if rw.typeAssertFused == nil {
+			rw.typeAssertFused = make(map[mir.ValueID]*typeAssertFusion, len(cands))
+		}
+		f := c.fusion
+		rw.typeAssertFused[tv] = &f
+	}
+}
+
+func (rw *funcRewriter) lowerTypeAssert(vid mir.ValueID, v *mir.Value, origArgs []mir.ValueID) mir.ValueID {
 	l := rw.l
 	ivOld := origArgs[0]
 	iv := rw.dataArg(ivOld)
@@ -617,9 +850,13 @@ func (rw *funcRewriter) lowerTypeAssert(v *mir.Value, origArgs []mir.ValueID) mi
 		exactPtrOnly = isCanonTarget && (targetNamed || targetPtrToNamed || targetSliceOfNamed)
 	}
 
+	fused := rw.typeAssertFused[vid]
 	hitBB := rw.newSubBlock("ta.hit")
 	missBB := rw.newSubBlock("ta.miss")
-	joinBB := rw.newSubBlock("ta.join")
+	var joinBB mir.BlockID
+	if fused == nil {
+		joinBB = rw.newSubBlock("ta.join")
+	}
 
 	var missRTypeIncs []phiIncoming
 	var hitMemIncs []phiIncoming
@@ -719,15 +956,23 @@ func (rw *funcRewriter) lowerTypeAssert(v *mir.Value, origArgs []mir.ValueID) mi
 		hitMem = rw.emitPhiAt(hitBB, l.tidVoid, true, hitMemIncs...)
 	}
 	var hitVal mir.ValueID
-	if l.isPtrKind(targetTid) {
-		hitVal = dataPtr
-	} else if l.isDirectIface(targetTid) {
-		hitVal = rw.wrapDirectIfaceVal(targetTid, dataPtr)
-	} else {
-		hitVal = rw.emitLoad(dataPtr, targetTid)
+	if fused == nil || len(fused.valExtracts) > 0 {
+		if l.isPtrKind(targetTid) {
+			hitVal = dataPtr
+		} else if l.isDirectIface(targetTid) {
+			hitVal = rw.wrapDirectIfaceVal(targetTid, dataPtr)
+		} else {
+			hitVal = rw.emitLoad(dataPtr, targetTid)
+		}
 	}
-	trueC := rw.emitConstBool(true)
-	rw.setJump(hitBB, joinBB)
+	var trueC mir.ValueID
+	if fused != nil {
+		rw.fn.Blocks[hitBB].Term = mir.TermJump
+		rw.fn.Blocks[hitBB].Succs = []mir.BlockID{rw.blockEntry[fused.hitOrigBlk]}
+	} else {
+		trueC = rw.emitConstBool(true)
+		rw.setJump(hitBB, joinBB)
+	}
 
 	rw.curBlk = missBB
 	var missMem mir.ValueID
@@ -736,6 +981,41 @@ func (rw *funcRewriter) lowerTypeAssert(v *mir.Value, origArgs []mir.ValueID) mi
 		rw.curMem = missMem
 	} else {
 		missMem = rw.emitPhiAt(missBB, l.tidVoid, true, missMemIncs...)
+	}
+	if fused != nil {
+		rw.fn.Blocks[missBB].Term = mir.TermJump
+		rw.fn.Blocks[missBB].Succs = []mir.BlockID{rw.blockEntry[fused.missOrigBlk]}
+		if rw.customTerm == nil {
+			rw.customTerm = make(map[int]bool, 4)
+		}
+		rw.customTerm[rw.origBlk] = true
+		if rw.edgeExit == nil {
+			rw.edgeExit = make(map[edgeKey]mir.BlockID, 8)
+		}
+		rw.edgeExit[edgeKey{from: rw.origBlk, to: fused.hitOrigBlk}] = hitBB
+		rw.edgeExit[edgeKey{from: rw.origBlk, to: fused.missOrigBlk}] = missBB
+		if rw.splitMem == nil {
+			rw.splitMem = make(map[mir.ValueID]splitMemInfo, 4)
+		}
+		rw.splitMem[vid] = splitMemInfo{
+			srcBlk:    rw.origBlk,
+			hitDomBlk: fused.hitOrigBlk,
+			endDomBlk: fused.missOrigBlk,
+			hitMem:    hitMem,
+			endMem:    missMem,
+		}
+		if rw.elidedValues == nil {
+			rw.elidedValues = make(map[mir.ValueID]bool, 8)
+		}
+		for _, ve := range fused.valExtracts {
+			rw.valMap[ve] = hitVal
+			rw.elidedValues[ve] = true
+		}
+		rw.elidedValues[fused.okVid] = true
+		if fused.notVid != mir.NoValue {
+			rw.elidedValues[fused.notVid] = true
+		}
+		return mir.NoValue
 	}
 	var zeroTarget, falseC mir.ValueID
 	if !commaOk {

@@ -861,6 +861,15 @@ type mapIterFusion struct {
 	valExtracts []mir.ValueID
 }
 
+type typeAssertFusion struct {
+	taVid       mir.ValueID
+	okVid       mir.ValueID
+	notVid      mir.ValueID // mir.NoValue if branch uses okVid directly
+	hitOrigBlk  int
+	missOrigBlk int
+	valExtracts []mir.ValueID
+}
+
 type funcRewriter struct {
 	l      *opsLowerer
 	orig   *mir.Func
@@ -889,8 +898,10 @@ type funcRewriter struct {
 	elidedValues    map[mir.ValueID]bool        // values replaced directly during fused lowering (e.g. map-iter extracts)
 	elidedNilChecks map[mir.ValueID]bool        // dominator-proved redundant OpNilCheck / OpCallClosure
 	rotateCompShift map[mir.ValueID]mir.ValueID // complementary rotate shift OpShl/OpShr -> masked shift count oldVid
-	mapIterUseMask  map[mir.ValueID]uint8       // OpMapIterNext vid -> bit0=key, bit1=val, bit2=whole
+	mapIterUseMask  map[mir.ValueID]uint8 // OpMapIterNext vid -> bit0=key, bit1=val, bit2=whole
 	mapIterFused    map[mir.ValueID]*mapIterFusion
+	typeAssertFused map[mir.ValueID]*typeAssertFusion
+	elidedAllocZero map[mir.ValueID]bool // non-pointer block-0 OpAlloc dominated by full-slot store -> FlagNoZeroInit
 	idom            []int
 	valUseCount     []uint32
 	origBlockOf     []int
@@ -945,14 +956,194 @@ func newFuncRewriter(l *opsLowerer, orig *mir.Func, decl *backend.FuncDecl, elid
 	}
 	if elideLoads {
 		// Precompute value use counts and detect elidable large-aggregate loads for
-		// OpMakeInterface and OpCmpEq/OpCmpNeq, plus dominator-tree redundant nil checks
-		// and unsigned rotate shift idioms.
+		// OpMakeInterface and OpCmpEq/OpCmpNeq, plus dominator-tree redundant nil checks,
+		// unsigned rotate shift idioms, fused comma-ok type assertions, and dominating
+		// full-slot non-pointer alloca overwrites.
 		rw.analyzeElidedLoads()
 		rw.analyzeRotateShifts()
 		rw.analyzeMapIter()
+		rw.analyzeTypeAssertFusion()
+		rw.analyzeDominatingAllocStores()
 		rw.elidedNilChecks = computeElidedNilChecks(l, orig, decl)
 	}
 	return rw
+}
+
+func (rw *funcRewriter) ensureOrigDomAndUses() {
+	orig := rw.orig
+	nv := len(orig.Values)
+	if rw.origBlockOf == nil || rw.origPosInBlk == nil {
+		rw.origBlockOf = make([]int, nv)
+		rw.origPosInBlk = make([]int, nv)
+		for i := range rw.origBlockOf {
+			rw.origBlockOf[i] = -1
+			rw.origPosInBlk[i] = -1
+		}
+		for bi := range orig.Blocks {
+			for idx, vid := range orig.Blocks[bi].Values {
+				if int(vid) < nv {
+					rw.origBlockOf[vid] = bi
+					rw.origPosInBlk[vid] = idx
+				}
+			}
+		}
+	}
+	if rw.valUseCount == nil {
+		rw.valUseCount = make([]uint32, nv)
+		for vid := 0; vid < nv; vid++ {
+			for _, a := range orig.ValueArgs(mir.ValueID(vid)) {
+				if int(a) < nv {
+					rw.valUseCount[a]++
+				}
+			}
+		}
+		for bi := range orig.Blocks {
+			b := &orig.Blocks[bi]
+			if b.Cond != mir.NoValue && int(b.Cond) < nv {
+				rw.valUseCount[b.Cond]++
+			}
+			if b.RetVal != mir.NoValue && int(b.RetVal) < nv {
+				rw.valUseCount[b.RetVal]++
+			}
+			if b.TermMem != mir.NoValue && int(b.TermMem) < nv {
+				rw.valUseCount[b.TermMem]++
+			}
+		}
+	}
+	if rw.idom == nil {
+		_, _, rw.idom = computeReachableDomTree(orig)
+	}
+}
+
+// analyzeDominatingAllocStores marks non-pointer block-0 OpAllocs with
+// FlagNoZeroInit whenever an unconditional full-slot OpStore(alloc, zero/scalar)
+// (e.g. cold-branch `var dec decimal` declarations) strictly dominates every
+// other use of the alloca, eliminating redundant entry-block zeroing across all
+// backends.
+func (rw *funcRewriter) analyzeDominatingAllocStores() {
+	orig := rw.orig
+	if len(orig.Blocks) == 0 || len(orig.Values) == 0 {
+		return
+	}
+	candAllocs := make(map[mir.ValueID]bool)
+	for _, vid := range orig.Blocks[0].Values {
+		v := &orig.Values[vid]
+		if v.Op != mir.OpAlloc || (v.Flags&mir.FlagNoZeroInit) != 0 || v.Type == 0 || strings.HasPrefix(v.AuxSym, ".") {
+			continue
+		}
+		if td := rw.l.typeDesc(v.Type); td != nil && !td.HasPointers {
+			candAllocs[vid] = true
+		}
+	}
+	if len(candAllocs) == 0 {
+		return
+	}
+	rw.ensureOrigDomAndUses()
+
+	type firstStore struct {
+		vid mir.ValueID
+		blk int
+		pos int
+	}
+	rpo := rw.rpoOrder()
+	bestStore := make(map[mir.ValueID]firstStore, len(candAllocs))
+	for _, bi := range rpo {
+		if bi >= len(rw.idom) || rw.idom[bi] < 0 {
+			continue
+		}
+		for pos, uid := range orig.Blocks[bi].Values {
+			u := &orig.Values[uid]
+			if u.Op != mir.OpStore || (u.Flags&mir.FlagVolatile) != 0 {
+				continue
+			}
+			args := orig.ValueArgs(uid)
+			if len(args) < 2 || !candAllocs[args[0]] || args[1] == args[0] {
+				continue
+			}
+			if _, already := bestStore[args[0]]; already {
+				continue
+			}
+			rhs := &orig.Values[args[1]]
+			av := &orig.Values[args[0]]
+			if rhs.Type != av.Type {
+				continue
+			}
+			td := rw.l.typeDesc(av.Type)
+			isScalar := td != nil && ((td.Kind >= hir.TypeBool && td.Kind <= hir.TypeFloat64) || td.Kind == hir.TypeUintptr)
+			isZeroFull := rhs.Op == mir.OpConstNil ||
+				(isScalar && (rhs.Op == mir.OpConstInt || rhs.Op == mir.OpConstBool || rhs.Op == mir.OpConstFloat))
+			if !isZeroFull {
+				continue
+			}
+			bestStore[args[0]] = firstStore{vid: uid, blk: bi, pos: pos}
+		}
+	}
+	if len(bestStore) == 0 {
+		return
+	}
+
+	okAlloc := make(map[mir.ValueID]bool, len(bestStore))
+	for avid := range bestStore {
+		okAlloc[avid] = true
+	}
+	checkUse := func(avid mir.ValueID, ub, up int, isTerm bool) {
+		if !okAlloc[avid] {
+			return
+		}
+		fs := bestStore[avid]
+		if ub == fs.blk {
+			if !isTerm && up <= fs.pos {
+				delete(okAlloc, avid)
+			}
+		} else if ub < 0 || ub >= len(rw.idom) || !blockDominates(rw.idom, fs.blk, ub) {
+			delete(okAlloc, avid)
+		}
+	}
+	// Scan ALL blocks (including any EH/unwind blocks outside rpo) so any
+	// non-dominated or unreachable-CFG use fails closed.
+	for bi := range orig.Blocks {
+		b := &orig.Blocks[bi]
+		for pos, uid := range b.Values {
+			u := &orig.Values[uid]
+			if u.Op == mir.OpPhi {
+				if (u.Flags & mir.FlagIsMem) != 0 {
+					continue
+				}
+				for pi, a := range orig.ValueArgs(uid) {
+					if !okAlloc[a] {
+						continue
+					}
+					if pi >= len(b.Preds) {
+						delete(okAlloc, a)
+						continue
+					}
+					checkUse(a, int(b.Preds[pi]), len(orig.Blocks[b.Preds[pi]].Values), true)
+				}
+				continue
+			}
+			args := orig.ValueArgs(uid)
+			nData := len(args)
+			if u.Op.RequiresMem() && nData > 0 {
+				nData--
+			}
+			for k := 0; k < nData; k++ {
+				a := args[k]
+				if !okAlloc[a] || (uid == bestStore[a].vid && k == 0) {
+					continue
+				}
+				checkUse(a, bi, pos, false)
+			}
+		}
+		if b.Cond != mir.NoValue && okAlloc[b.Cond] {
+			checkUse(b.Cond, bi, len(b.Values), true)
+		}
+		if b.RetVal != mir.NoValue && okAlloc[b.RetVal] {
+			checkUse(b.RetVal, bi, len(b.Values), true)
+		}
+	}
+	if len(okAlloc) > 0 {
+		rw.elidedAllocZero = okAlloc
+	}
 }
 
 func (rw *funcRewriter) analyzeElidedLoads() {
@@ -969,41 +1160,7 @@ func (rw *funcRewriter) analyzeElidedLoads() {
 	if !hasCandidate {
 		return
 	}
-	rw.origBlockOf = make([]int, nv)
-	rw.origPosInBlk = make([]int, nv)
-	for i := range rw.origBlockOf {
-		rw.origBlockOf[i] = -1
-		rw.origPosInBlk[i] = -1
-	}
-	for bi := range orig.Blocks {
-		for idx, vid := range orig.Blocks[bi].Values {
-			if int(vid) < nv {
-				rw.origBlockOf[vid] = bi
-				rw.origPosInBlk[vid] = idx
-			}
-		}
-	}
-	rw.valUseCount = make([]uint32, nv)
-	for vid := 0; vid < nv; vid++ {
-		args := orig.ValueArgs(mir.ValueID(vid))
-		for _, a := range args {
-			if int(a) < nv {
-				rw.valUseCount[a]++
-			}
-		}
-	}
-	for bi := range orig.Blocks {
-		b := &orig.Blocks[bi]
-		if b.Cond != mir.NoValue && int(b.Cond) < nv {
-			rw.valUseCount[b.Cond]++
-		}
-		if b.RetVal != mir.NoValue && int(b.RetVal) < nv {
-			rw.valUseCount[b.RetVal]++
-		}
-		if b.TermMem != mir.NoValue && int(b.TermMem) < nv {
-			rw.valUseCount[b.TermMem]++
-		}
-	}
+	rw.ensureOrigDomAndUses()
 	isCleanBetween := func(bi int, ldId, useId mir.ValueID) bool {
 		start := rw.origPosInBlk[ldId]
 		end := rw.origPosInBlk[useId]
