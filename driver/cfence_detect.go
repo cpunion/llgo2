@@ -123,10 +123,14 @@ func sourceHasCCallbackPreCgo(src string) bool {
 	return false
 }
 
-// pkgHasHIRCCallback reports whether pkg registers any C->Go callback
+// pkgHasHIRCCallback reports whether pkg registers any reachable C->Go callback
 // (//export, _cgoexp_*, Go-defined CallConvC/LinkC export, external LinkC/LinkStdcall
 // declaration taking a hir.TypeSignature Go callback parameter, or package "plugin").
-func pkgHasHIRCCallback(pkg *hir.Package) bool {
+// When keepFuncs is non-nil (from closed-world reachability), unreachable unused
+// binding declarations (e.g. unreferenced c.Qsort in github.com/goplus/lib/c)
+// are ignored so callback-free programs importing C header bindings stay at
+// literal zero overhead.
+func pkgHasHIRCCallback(pkg *hir.Package, keepFuncs map[hir.FuncID]bool) bool {
 	if pkg == nil || pkg.Path == "runtime" {
 		return false
 	}
@@ -149,6 +153,9 @@ func pkgHasHIRCCallback(pkg *hir.Package) bool {
 	}
 	for i := range pkg.Funcs {
 		fs := &pkg.Funcs[i]
+		if keepFuncs != nil && !keepFuncs[fs.ID] {
+			continue
+		}
 		sym := pkg.Str(fs.Sym)
 		if strings.HasPrefix(sym, "_cgoexp_") {
 			return true
@@ -194,13 +201,17 @@ func graphHasHIRCCallback(pkgs []*PackageFiles, hirReaders map[string]*hir.Reade
 		if pf == nil {
 			continue
 		}
-		if reachRep != nil && !reachRep.ReachablePkgs[pf.ImportPath] {
-			continue
+		var keepFuncs map[hir.FuncID]bool
+		if reachRep != nil {
+			if !reachRep.ReachablePkgs[pf.ImportPath] {
+				continue
+			}
+			keepFuncs = reachRep.ReachableFuncs[pf.ImportPath]
 		}
 		if pf.ImportPath == "plugin" {
 			return true
 		}
-		if r := hirReaders[pf.ImportPath]; r != nil && pkgHasHIRCCallback(r.Pkg) {
+		if r := hirReaders[pf.ImportPath]; r != nil && pkgHasHIRCCallback(r.Pkg, keepFuncs) {
 			return true
 		}
 	}

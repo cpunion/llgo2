@@ -223,7 +223,7 @@ func lowerCFenceInPlace(l *opsLowerer) {
 			return false
 		}
 		sym := v.AuxSym
-		if !isUserForeignSym(sym) || strings.HasPrefix(sym, "_llgo2__cgo_") {
+		if !isUserForeignSym(sym) || strings.HasPrefix(sym, "_llgo2__cgo_") || directive.IsNoCFenceC(sym) {
 			return false
 		}
 		if d := l.findDecl(sym); d != nil && d.VariadicC {

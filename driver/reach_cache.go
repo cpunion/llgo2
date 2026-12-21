@@ -112,7 +112,7 @@ func computeReachCacheKey(targetFP string, optLevel uint8, sharedStd bool, pkgs 
 	} else {
 		writeU32(0)
 	}
-	if pkgHasHIRCCallback(pkg) {
+	if pkgHasHIRCCallback(pkg, nil) {
 		writeU32(1)
 	} else {
 		writeU32(0)

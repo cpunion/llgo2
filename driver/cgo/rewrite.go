@@ -137,7 +137,7 @@ func RewriteCgo2CWithOptions(src string, enableFence bool, noCallback map[string
 		}
 
 		fnBody := lines[bodyStart+1 : bodyEnd]
-		useFence := enableFence && !noCallback[cName] && !directive.IsAllowlistedNonBlockingC(cName)
+		useFence := enableFence && !noCallback[cName] && !directive.IsAllowlistedNonBlockingC(cName) && !directive.IsNoCFenceC(cName)
 		info, code, ok := buildDirectCWrapper(cgoSym, cName, isErrno, fnBody, useFence)
 		if ok {
 			funcs[cgoSym] = info

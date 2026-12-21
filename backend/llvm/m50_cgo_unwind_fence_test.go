@@ -1612,3 +1612,120 @@ func main() {
 	}
 }
 
+// TestM50ReturnsTwiceSetjmpNeverFenced verifies that returns_twice / non-local-jump
+// C primitives (sigsetjmp/__sigsetjmp/setjmp/siglongjmp/longjmp) are NEVER wrapped
+// in a cold $cfence trampoline even when HasCCallback == true in the same binary
+// (regression for _demo/c/setjmp on ARM64).
+func TestM50ReturnsTwiceSetjmpNeverFenced(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("sigsetjmp regression test targets darwin/linux")
+	}
+	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	modDir := filepath.Join(tmp, "app")
+	if err := os.MkdirAll(modDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/m50setjmp\n\ngo 1.25\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sigsetjmpSym := "C.sigsetjmp"
+	if runtime.GOOS == "linux" {
+		sigsetjmpSym = "C.__sigsetjmp"
+	}
+	src := `package main
+
+import (
+	"fmt"
+	"unsafe"
+)
+
+// Register a C->Go callback in the same package so HasCCallback == true!
+//go:linkname exportedCb C.m50_setjmp_dummy_cb
+func exportedCb() {}
+
+//go:linkname sigsetjmp ` + sigsetjmpSym + `
+func sigsetjmp(env unsafe.Pointer, savemask int32) int32
+
+//go:linkname siglongjmp C.siglongjmp
+func siglongjmp(env unsafe.Pointer, val int32)
+
+func main() {
+	var jb [64]uintptr
+	switch ret := sigsetjmp(unsafe.Pointer(&jb[0]), 0); ret {
+	case 0:
+		fmt.Println("SETJMP_ENTER")
+		siglongjmp(unsafe.Pointer(&jb[0]), 42)
+	default:
+		fmt.Printf("SETJMP_OK=%d\n", ret)
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	backends := []struct {
+		name string
+		make func() (backend.Backend, error)
+	}{
+		{"llvm_O2", func() (backend.Backend, error) { return llvm.New(spec, backend.OptO2, false) }},
+	}
+	if _, err := exec.LookPath("kova"); err == nil {
+		backends = append(backends, struct {
+			name string
+			make func() (backend.Backend, error)
+		}{"kova_O2", func() (backend.Backend, error) { return kova.New(spec), nil }})
+	} else if home, herr := os.UserHomeDir(); herr == nil {
+		if _, e1 := os.Stat(filepath.Join(home, ".local", "lib", "libkova.dylib")); e1 == nil {
+			backends = append(backends, struct {
+				name string
+				make func() (backend.Backend, error)
+			}{"kova_O2", func() (backend.Backend, error) { return kova.New(spec), nil }})
+		} else if _, e2 := os.Stat(filepath.Join(home, ".local", "lib", "libkova.so")); e2 == nil {
+			backends = append(backends, struct {
+				name string
+				make func() (backend.Backend, error)
+			}{"kova_O2", func() (backend.Backend, error) { return kova.New(spec), nil }})
+		}
+	}
+
+	for _, bc := range backends {
+		t.Run(bc.name, func(t *testing.T) {
+			be, err := bc.make()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer be.Close()
+			bin := filepath.Join(t.TempDir(), "m50_setjmp_"+bc.name)
+			if _, err := driver.BuildModule(driver.BuildModuleRequest{
+				ModuleDir:  modDir,
+				EntryPkg:   ".",
+				GOROOT:     runtime.GOROOT(),
+				Target:     spec,
+				Backend:    be,
+				Opts:       backend.Options{OptLevel: backend.OptO2, EmitObject: true},
+				CacheDir:   sharedTestCacheDir(t),
+				RuntimeC:   filepath.Join("..", "..", "runtime", "c", "llgo2_rt.c"),
+				OutputPath: bin,
+			}); err != nil {
+				t.Fatalf("BuildModule(%s): %v", bc.name, err)
+			}
+			out, err := exec.Command(bin).CombinedOutput()
+			if err != nil || !strings.Contains(string(out), "SETJMP_ENTER") || !strings.Contains(string(out), "SETJMP_OK=42") {
+				t.Fatalf("m50_setjmp_%s failed: err=%v\n%s", bc.name, err, string(out))
+			}
+			if nmOut, err := exec.Command("nm", bin).CombinedOutput(); err == nil {
+				for _, bad := range []string{"sigsetjmp.1$cfence", "__sigsetjmp.1$cfence", "siglongjmp.1$cfence", "siglongjmp.2$cfence"} {
+					if strings.Contains(string(nmOut), bad) {
+						t.Fatalf("m50_setjmp_%s unexpectedly wrapped setjmp/longjmp in %q", bc.name, bad)
+					}
+				}
+			}
+		})
+	}
+}
+

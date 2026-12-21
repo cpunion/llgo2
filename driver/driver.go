@@ -126,7 +126,7 @@ func compilePackageWithMeta(req CompileRequest) (*backend.Result, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	hasCCallback := pkgHasHIRCCallback(reader.Pkg)
+	hasCCallback := pkgHasHIRCCallback(reader.Pkg, nil)
 	unit, err := buildBackendUnit(reader, req.Target, true, int(req.Opts.OptLevel), false, nil, nil, nil, nil, unitBuildExtra{
 		hasCCallback: hasCCallback,
 	})
