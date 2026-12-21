@@ -337,6 +337,13 @@ func countEHFrameFDEs(data []byte) int {
 	return fdes
 }
 
+type dsoMeta struct {
+	base       string
+	selfUnsafe bool
+	deps       []string
+	exports    []string
+}
+
 // collectUnsafeDSOSyms inspects user shared libraries passed in extraLibs
 // (including their transitive dependencies among discovered DSOs) and returns
 // the set of exported symbols belonging to unsafe shared libraries so static
@@ -345,12 +352,6 @@ func collectUnsafeDSOSyms(spec *target.Spec, dsoInputs, searchDirs []string) map
 	out := make(map[string]bool)
 	if len(dsoInputs) == 0 {
 		return out
-	}
-	type dsoMeta struct {
-		base       string
-		selfUnsafe bool
-		deps       []string
-		exports    []string
 	}
 	var dsos []dsoMeta
 	byBase := make(map[string]int)
@@ -452,28 +453,17 @@ func collectUnsafeDSOSyms(spec *target.Spec, dsoInputs, searchDirs []string) map
 	return out
 }
 
-func inspectMachODSO(goarch, fileBase string, data []byte) (struct {
-	base       string
-	selfUnsafe bool
-	deps       []string
-	exports    []string
-}, bool) {
-	type res = struct {
-		base       string
-		selfUnsafe bool
-		deps       []string
-		exports    []string
-	}
+func inspectMachODSO(goarch, fileBase string, data []byte) (dsoMeta, bool) {
 	if isMachOFatBytes(data) {
 		data = unwrapMachOFatSlice(data, goarch)
 	}
 	f, err := macho.NewFile(bytes.NewReader(data))
 	if err != nil {
-		return res{}, false
+		return dsoMeta{}, false
 	}
 	defer f.Close()
 
-	m := res{base: fileBase}
+	m := dsoMeta{base: fileBase}
 	if libs, err := f.ImportedLibraries(); err == nil {
 		m.deps = libs
 	}
@@ -607,25 +597,14 @@ func darwinUnwindInfoHasUnsafe(ui []byte) bool {
 	return false
 }
 
-func inspectELFDSO(fileBase string, data []byte) (struct {
-	base       string
-	selfUnsafe bool
-	deps       []string
-	exports    []string
-}, bool) {
-	type res = struct {
-		base       string
-		selfUnsafe bool
-		deps       []string
-		exports    []string
-	}
+func inspectELFDSO(fileBase string, data []byte) (dsoMeta, bool) {
 	f, err := elf.NewFile(bytes.NewReader(data))
 	if err != nil {
-		return res{}, false
+		return dsoMeta{}, false
 	}
 	defer f.Close()
 
-	m := res{base: fileBase}
+	m := dsoMeta{base: fileBase}
 	if libs, err := f.ImportedLibraries(); err == nil {
 		m.deps = libs
 	}

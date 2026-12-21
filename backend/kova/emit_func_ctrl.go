@@ -610,30 +610,9 @@ func (fe *funcEmitter) emitMIRSwitchTerm(bi int) {
 
 	// Kova OP_SWITCH targets must have 0 block params and must not be join blocks
 	// where Kova mem2reg could later insert block params.
-	trampCache := make(map[int]int, len(b.Succs))
+	tr := newSwitchTargetResolver(fe, len(b.Succs), false, true)
 	getTarget := func(targetMIR int) int {
-		if kb, ok := trampCache[targetMIR]; ok {
-			return kb
-		}
-		if targetMIR < 0 || targetMIR >= len(fe.mirEntryBB) {
-			tb := fe.newBlock()
-			fe.blocks[tb].term = bTerm{kind: btUnreachable}
-			trampCache[targetMIR] = tb
-			return tb
-		}
-		hasPhis := len(fe.phisByMIR[targetMIR]) > 0
-		if !hasPhis && len(fe.fn.Blocks[targetMIR].Preds) == 1 && !fe.skippedSwitchBlks[targetMIR] && armCount[targetMIR] == 1 {
-			trampCache[targetMIR] = fe.mirEntryBB[targetMIR]
-			return fe.mirEntryBB[targetMIR]
-		}
-		tb := fe.newBlock()
-		savedBB := fe.curBB
-		fe.curBB = tb
-		eArgs := fe.resolvePhiEdgeArgs(bi, targetMIR)
-		fe.blocks[tb].term = bTerm{kind: btJmp, target0: fe.mirEntryBB[targetMIR], args0: eArgs}
-		fe.curBB = savedBB
-		trampCache[targetMIR] = tb
-		return tb
+		return tr.resolve(targetMIR, bi, armCount[targetMIR] != 1)
 	}
 
 	if len(arms) == 0 {

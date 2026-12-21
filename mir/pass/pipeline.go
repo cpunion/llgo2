@@ -1,6 +1,15 @@
-// Package pass implements pure-Go, zero-LLVM optimization and semantic
-// transformation passes over Flat Arena Go-MIR. Every pass preserves all
-// mir.Verify invariants (SSA dominance, CFG, Phi arity, and explicit Mem tokens).
+// Package pass implements pure-Go, zero-LLVM high-level Go-MIR analysis and
+// optimization passes run ONCE per package in driver/unit_build.go BEFORE
+// coroutine lowering (mir/coro) and BEFORE Core-IR lowering (mir/lower).
+//
+// Layering boundary (one-way: mir/lower -> mir/pass, never reverse):
+//   - mir/pass operates on high-level Go-MIR (preserving OpSlice*, OpMap*,
+//     OpIfaceInvoke, OpDefer*, etc.): Intrinsics, Devirt, Escape, Prove (BCE /
+//     nil-check), StripMining, CWrapCoalesce, ClosureOpt, FMV, PruneDeadFuncs.
+//   - mir/pass also exposes targeted post-inline entry points (ProveFuncs,
+//     StripMineAffectedFuncs) invoked by mir/lower after mem2reg + inline_small.
+//   - Every pass preserves all mir.Verify invariants (SSA dominance, CFG, Phi
+//     arity, and explicit Mem tokens).
 package pass
 
 import (

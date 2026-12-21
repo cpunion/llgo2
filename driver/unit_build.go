@@ -25,7 +25,29 @@ func coroDebugWriter(envKey string) io.Writer {
 	return nil
 }
 
-func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, optLevel int, pruneReflect bool, keepFuncs map[hir.FuncID]bool, keepVTs map[int]bool, prunedInitStmts map[int]bool, inlineIdx *crossPkgInlineIndex, extra unitBuildExtra) (*backend.Unit, error) {
+// unitBuildConfig carries per-package build inputs plus the read-only
+// whole-program ProgramFacts snapshot into buildBackendUnit.
+type unitBuildConfig struct {
+	synthMain                  bool
+	optLevel                   int
+	pruneReflect               bool
+	keepFuncs                  map[hir.FuncID]bool
+	keepVTs                    map[int]bool
+	prunedInitStmts            map[int]bool
+	stringOverrides            []pkgStringOverride
+	maySuspendExt              *coro.ExternalMaySuspend // overrides facts.MaySuspendExt() when non-nil
+	disableExportedIfaceEscape bool
+	facts                      *ProgramFacts
+}
+
+func buildBackendUnit(reader *hir.Reader, spec *target.Spec, cfg unitBuildConfig) (*backend.Unit, error) {
+	synthMain := cfg.synthMain
+	optLevel := cfg.optLevel
+	pruneReflect := cfg.pruneReflect
+	keepFuncs := cfg.keepFuncs
+	keepVTs := cfg.keepVTs
+	prunedInitStmts := cfg.prunedInitStmts
+	inlineIdx := cfg.facts.inlineIdx()
 	if reader != nil && reader.Pkg != nil {
 		localReader := *reader
 		localReader.Pkg = reader.Pkg.CloneForBuild()
@@ -36,7 +58,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		Target:       spec,
 		Types:        reader.Pkg.Types,
 		Strings:      reader.Pkg.Strings,
-		HasCCallback: extra.hasCCallback,
+		HasCCallback: cfg.facts != nil && cfg.facts.HasCCallback,
 	}
 	if len(reader.Pkg.Files) > 0 {
 		unit.Files = make([]string, len(reader.Pkg.Files))
@@ -125,7 +147,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				LinkNamespace:       ex.LinkNamespace,
 				VariadicC:           (ex.Flags & hir.FlagVariadicC) != 0,
 				IsExternal:          true,
-				HasCallerIntrospect: inlineIdx != nil && inlineIdx.callerSensitive[sym],
+				HasCallerIntrospect: cfg.facts.IsCallerSensitive(sym),
 			}
 			if fd.VariadicC && len(fd.ParamTypes) > 0 {
 				fd.ParamTypes = fd.ParamTypes[:len(fd.ParamTypes)-1]
@@ -141,10 +163,10 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 
 	var ovStmts []hir.Stmt
 	var ovBySymID map[hir.StrID]bool
-	if len(extra.stringOverrides) > 0 {
-		ovBySymID = make(map[hir.StrID]bool, len(extra.stringOverrides))
-		ovStmts = make([]hir.Stmt, 0, len(extra.stringOverrides))
-		for _, ov := range extra.stringOverrides {
+	if len(cfg.stringOverrides) > 0 {
+		ovBySymID = make(map[hir.StrID]bool, len(cfg.stringOverrides))
+		ovStmts = make([]hir.Stmt, 0, len(cfg.stringOverrides))
+		for _, ov := range cfg.stringOverrides {
 			ovBySymID[ov.SymID] = true
 			ovStmts = append(ovStmts, hir.Stmt{
 				Kind:   hir.StmtAssignAddr,
@@ -252,7 +274,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 			IsExternal:          isExternal,
 			HasClosureEnv:       hasEnv,
 			NoInline:            (fs.Flags & hir.FlagNoInline) != 0,
-			HasCallerIntrospect: inlineIdx != nil && inlineIdx.callerSensitive[sym],
+			HasCallerIntrospect: cfg.facts.IsCallerSensitive(sym),
 		}
 		if fd.VariadicC && len(fd.ParamTypes) > 0 {
 			fd.ParamTypes = fd.ParamTypes[:len(fd.ParamTypes)-1]
@@ -339,7 +361,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				}
 			}
 			mfn.Name = sym
-			mfn.NoInline = (fs.Flags & hir.FlagNoInline) != 0 || (inlineIdx != nil && inlineIdx.callerSensitive[sym])
+			mfn.NoInline = (fs.Flags&hir.FlagNoInline) != 0 || cfg.facts.IsCallerSensitive(sym)
 			if mir.VerifyEnabled() {
 				if err := mir.Verify(mfn); err != nil {
 					return nil, fmt.Errorf("MIR verification failed for %s: %w", sym, err)
@@ -356,7 +378,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				if optLevel >= 2 {
 					pOpts.FactoryIfaceMethod = inlineIdx.FactoryIfaceMethod
 				}
-				if extra.disableExportedIfaceEscape {
+				if cfg.disableExportedIfaceEscape {
 					pOpts.IfaceEscapeSummary = inlineIdx.IfaceEscapeSummaryUnexportedOnly
 					if optLevel >= 2 {
 						pOpts.UniqueIfaceImpl = inlineIdx.UniqueIfaceImplSamePkgUnexported(reader.Pkg.Path)
@@ -529,7 +551,10 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		if reader.Pkg.Name == "main" {
 			mainSym = reader.Pkg.Path + ".main"
 		}
-		msExt := extra.maySuspendExt
+		msExt := cfg.maySuspendExt
+		if msExt == nil {
+			msExt = cfg.facts.MaySuspendExt()
+		}
 		if msExt == nil && synthMain {
 			msIdx := coro.BuildMaySuspendIndex(map[string]*hir.Reader{reader.Pkg.Path: reader}, nil, compilerBinarySalt(), coroDebugWriter("LLGO2_DEBUG_MAYSUSPEND"))
 			msExt = msIdx.Ext
@@ -545,7 +570,7 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				return inlineIdx.EscapeSummary(sym).NoSelfPtrMask | pass.BuiltinNoEscapeParamMask(sym)
 			}
 			ifaceNoSelfPtrFn = func(methodName string, numParams int) uint64 {
-				if extra.disableExportedIfaceEscape {
+				if cfg.disableExportedIfaceEscape {
 					return inlineIdx.IfaceEscapeSummaryUnexportedOnly(methodName, numParams).NoSelfPtrMask
 				}
 				return inlineIdx.IfaceEscapeSummary(methodName, numParams).NoSelfPtrMask
@@ -805,7 +830,11 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 		if fti == nil {
 			fti = newForeignTypeImporter(unit, reader.Pkg.Path)
 		}
-		importCrossPkgInlines(unit, reader.Pkg.Path, inlineIdx, spec, optLevel, extra.maySuspendExt, fti)
+		msExt := cfg.maySuspendExt
+		if msExt == nil {
+			msExt = cfg.facts.MaySuspendExt()
+		}
+		importCrossPkgInlines(unit, reader.Pkg.Path, inlineIdx, spec, optLevel, msExt, fti)
 	}
 	if optLevel >= 2 && inlineIdx != nil {
 		if fti == nil {
@@ -959,4 +988,3 @@ func findOrAddUnsafePtr(pkg *hir.Package, ptrSize int64) hir.TypeID {
 	})
 	return id
 }
-
