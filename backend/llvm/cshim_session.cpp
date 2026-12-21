@@ -2483,12 +2483,13 @@ int optimize_and_emit(llgo2_session* sess,
         }
 
         // When !opts->debug_info, keep DILocation inlinedAt chains ONLY on
-        // instructions that can actually produce a Go call/panic stack frame
-        // (calls/invokes and traps, excluding pure LLVM intrinsics and internal
-        // GC/TLS bookkeeping helpers). Stripping inlinedAt from pure ALU/memory
-        // instructions of inlined leaf helpers preserves 100% exact Go
-        // runtime.Caller / CallersFrames / panic stack fidelity across -O2/-O3
-        // inlining while preventing DW_TAG_inlined_subroutine and pcln bloat.
+        // call/invoke sites that can actually observe or unwind inlined Go
+        // frames (caller-introspecting callees like runtime.Caller/Callers,
+        // indirect/interface/closure calls that may dispatch to loggers or
+        // callbacks, and explicit Go panic throws). Stripping inlinedAt from
+        // pure ALU/memory ops and direct non-introspecting calls preserves
+        // 100% exact Go runtime.Caller / CallersFrames / panic fidelity across
+        // -O2/-O3 inlining with minimal DW_TAG_inlined_subroutine / pcln size.
         if (!opts->debug_info) {
             for (llvm::Function& F : mod) {
                 if (F.isDeclaration() || !F.getSubprogram()) continue;
@@ -2503,22 +2504,16 @@ int optimize_and_emit(llgo2_session* sess,
                             if (auto* II = llvm::dyn_cast<llvm::IntrinsicInst>(CB)) {
                                 auto id = II->getIntrinsicID();
                                 keepInlinedAt = (id == llvm::Intrinsic::trap || id == llvm::Intrinsic::ubsantrap);
-                            } else {
+                            } else if (CB->isIndirectCall()) {
                                 keepInlinedAt = true;
-                                if (auto* CF = CB->getCalledFunction()) {
-                                    llvm::StringRef nm = CF->getName();
-                                    if (nm.starts_with("__llgo2_gc_") ||
-                                        nm == "__llgo2_tls_ptr" ||
-                                        nm.starts_with("__llgo2_dstack_") ||
-                                        nm.starts_with("__llgo2_coro_") ||
-                                        nm.starts_with("__llgo2_alloc") ||
-                                        nm.starts_with("__llgo2_slice_") ||
-                                        nm.starts_with("__llgo2_mem") ||
-                                        nm == "memmove" || nm == "memcpy" ||
-                                        nm == "memcmp" || nm == "memset" || nm == "bzero") {
-                                        keepInlinedAt = false;
-                                    }
-                                }
+                            } else if (auto* CF = CB->getCalledFunction()) {
+                                llvm::StringRef nm = CF->getName();
+                                keepInlinedAt = CF->hasFnAttribute("llgo2.caller_introspect") ||
+                                                nm == "runtime.Caller" ||
+                                                nm == "runtime.Callers" ||
+                                                nm == "__llgo2_panic_throw" ||
+                                                nm.starts_with("__llgo2_go_panic") ||
+                                                nm == "runtime.gopanic";
                             }
                         }
                         if (!keepInlinedAt) {

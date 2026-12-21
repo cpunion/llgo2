@@ -1186,13 +1186,18 @@ func encodePCLNFilePool(files []string, inlSyms []string) []byte {
 	}
 	sents := make([]symEnt, len(inlSyms))
 	for i, sym := range inlSyms {
-		slash := strings.LastIndexByte(sym, '/')
+		scanEnd := strings.IndexByte(sym, '[')
+		if scanEnd < 0 {
+			scanEnd = len(sym)
+		}
+		head := sym[:scanEnd]
+		slash := strings.LastIndexByte(head, '/')
 		dot := -1
 		if slash >= 0 {
-			if d := strings.IndexByte(sym[slash+1:], '.'); d > 0 {
+			if d := strings.IndexByte(head[slash+1:], '.'); d > 0 {
 				dot = slash + 1 + d
 			}
-		} else if d := strings.IndexByte(sym, '.'); d > 0 {
+		} else if d := strings.IndexByte(head, '.'); d > 0 {
 			dot = d
 		}
 		if dot > 0 && dot+1 < len(sym) {

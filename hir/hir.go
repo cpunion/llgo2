@@ -599,6 +599,21 @@ func (p *Package) Intern(s string) StrID {
 	return id
 }
 
+// CloneForBuild returns a shallow copy of p with isolated Types, Strings, and
+// intern maps so concurrent per-package codegen workers can append synthetic
+// tuple/coro types or strings without racing on shared hir.Reader.Pkg slices.
+func (p *Package) CloneForBuild() *Package {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	cp.Types = append([]TypeDesc(nil), p.Types...)
+	cp.Strings = append([]string(nil), p.Strings...)
+	cp.strIdx = nil
+	cp.fileIdx = nil
+	return &cp
+}
+
 // Str resolves a StrID back to its string.
 func (p *Package) Str(id StrID) string {
 	if int(id) >= len(p.Strings) {

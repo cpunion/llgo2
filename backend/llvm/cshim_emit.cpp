@@ -705,6 +705,9 @@ int llgo2_compile_unit(llgo2_session* sess,
         if (d.sem_flags & DeclSemDefaultVis) {
             fn->addFnAttr("llgo2.default_vis");
         }
+        if (d.sem_flags & DeclSemCallerIntrospect) {
+            fn->addFnAttr("llgo2.caller_introspect");
+        }
         if (!d.target_features.empty()) {
             fn->addFnAttr("target-features", d.target_features);
         }
@@ -1098,6 +1101,7 @@ int llgo2_compile_unit(llgo2_session* sess,
         bool is_defer_fwd_wrapper = ul.isNativeGoGC() && (dflags & FuncFlagDeferFwdWrap) != 0;
         if (has_caller_introspect) {
             llfn->addFnAttr(llvm::Attribute::NoInline);
+            llfn->addFnAttr("llgo2.caller_introspect");
         } else if (is_defer_fwd_wrapper && !is_fp_all_fn) {
             llfn->addFnAttr("frame-pointer", "non-leaf");
         }

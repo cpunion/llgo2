@@ -42,10 +42,11 @@ const (
 // Function declaration semantic classification bits precomputed once in Go
 // from backend/symclass.go (synchronized with llgo2::DeclSemFlags in cshim_internal.h).
 const (
-	DeclSemNoSafepoint uint8 = 1 << 0
-	DeclSemThrowOnly   uint8 = 1 << 1
-	DeclSemColdCallee  uint8 = 1 << 2
-	DeclSemDefaultVis  uint8 = 1 << 3
+	DeclSemNoSafepoint      uint8 = 1 << 0
+	DeclSemThrowOnly        uint8 = 1 << 1
+	DeclSemColdCallee       uint8 = 1 << 2
+	DeclSemDefaultVis       uint8 = 1 << 3
+	DeclSemCallerIntrospect uint8 = 1 << 4
 )
 
 // Defined-function classification bits precomputed once in Go and carried on
@@ -397,7 +398,11 @@ func Encode(unit *backend.Unit) []byte {
 			flags3 |= 1 << 6
 		}
 		w.WriteByte(flags3)
-		w.WriteByte(computeDeclSemFlags(d.Sym))
+		semFlags := computeDeclSemFlags(d.Sym)
+		if d.HasCallerIntrospect {
+			semFlags |= DeclSemCallerIntrospect
+		}
+		w.WriteByte(semFlags)
 		if d.CtorPriority != 0 {
 			writeU16(&w, d.CtorPriority)
 		}

@@ -1343,3 +1343,145 @@ func TestL9_LittleEndianBinaryAndMultiAllocLeafInline(t *testing.T) {
 	}
 }
 
+func TestLowerGCShadow_MultiLazySiteUsesCompactPushHelper(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},
+		{Kind: hir.TypeVoid},
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},
+		{Kind: hir.TypeBool, Size: 1, Align: 1},
+		{Kind: hir.TypeUnsafePtr, Size: 8, Align: 8, PtrBytes: 8, HasPointers: true},
+	}
+	typeGC := []backend.TypeGCInfo{{}, {}, {}, {}, {PtrData: 8, Bitmap: 1}}
+
+	// Function with a call-free fast path and 2 cold branches that each hold a live
+	// pointer root across a safepoint call (multiLazySites == true, K=1, R=0).
+	// Must emit compact preserve_all __llgo2_gc_push1/nz instead of duplicating
+	// inline llgo2.tls_ptr push sequences at every cold site.
+	fn := mir.NewFunc("pkg.multiLazyCompact", spec)
+	b0 := mir.BlockID(0)
+	bFast := fn.NewBlock("fast")
+	bSlowA := fn.NewBlock("slowA")
+	bSlowB := fn.NewBlock("slowB")
+	bJoin := fn.NewBlock("join")
+
+	c0 := fn.Emit(b0, mir.OpParam, 3, 0, "", 0, 1)
+	c1 := fn.Emit(b0, mir.OpParam, 3, 1, "", 0, 1)
+	pArg := fn.Emit(b0, mir.OpParam, 4, 2, "", 0, 1)
+	fn.SetBranch(b0, c0, bFast, bSlowA)
+
+	zFast := fn.Emit(bFast, mir.OpConstInt, 2, 0, "", 0, 2)
+	fn.SetReturn(bFast, zFast, 0)
+
+	// slowA allocates a GC pointer, branches to slowB or calls directly, keeping it live across calls.
+	pa := fn.Emit(bSlowA, mir.OpCall, 4, 0, "ext.alloc", mir.FlagIsMem, 3, pArg, 0)
+	ca := fn.Emit(bSlowA, mir.OpCall, 2, 0, "ext.use", mir.FlagIsMem, 4, pa, pa)
+	fn.SetBranch(bSlowA, c1, bSlowB, bJoin)
+
+	cb := fn.Emit(bSlowB, mir.OpCall, 2, 0, "ext.use", mir.FlagIsMem, 5, pa, ca)
+	fn.SetJump(bSlowB, bJoin)
+
+	mPhi := fn.Emit(bJoin, mir.OpPhi, 1, 0, "", mir.FlagIsMem, 6, ca, cb)
+	vPhi := fn.Emit(bJoin, mir.OpPhi, 2, 0, "", 0, 6, ca, cb)
+	fn.SetReturn(bJoin, vPhi, mPhi)
+
+	unit := &backend.Unit{
+		PkgPath: "pkg",
+		Target:  spec,
+		Types:   types,
+		TypeGC:  typeGC,
+		Decls: []backend.FuncDecl{
+			{Sym: "pkg.multiLazyCompact", ParamTypes: []hir.TypeID{3, 3, 4}, ResultTypes: []hir.TypeID{2}},
+			{Sym: "ext.alloc", IsExternal: true, ParamTypes: []hir.TypeID{4}, ResultTypes: []hir.TypeID{4}},
+			{Sym: "ext.use", IsExternal: true, ParamTypes: []hir.TypeID{4}, ResultTypes: []hir.TypeID{2}},
+		},
+		Funcs: []*mir.Func{fn},
+	}
+
+	low := LowerUnit(unit, UnitOptions{
+		Ops:            OpsOptions{OptLevel: backend.OptO2},
+		EnableGCShadow: true,
+	})
+	out := low.Funcs[0]
+	if err := mir.Verify(out); err != nil {
+		t.Fatalf("mir.Verify failed: %v\n%s", err, out.Format())
+	}
+	hasCompactPush := hasCallSym(out, "__llgo2_gc_push1") ||
+		hasCallSym(out, "__llgo2_gc_push_nz") ||
+		hasCallSym(out, "__llgo2_gc_push_kr")
+	if !hasCompactPush {
+		t.Fatalf("expected compact preserve_all __llgo2_gc_push* call in multi-lazy function:\n%s", out.Format())
+	}
+	for i := range out.Values {
+		if out.Values[i].Op == mir.OpIntrinsic && out.Values[i].AuxSym == "llgo2.tls_ptr" {
+			t.Fatalf("unexpected inline llgo2.tls_ptr when compact __llgo2_gc_push* helper applies:\n%s", out.Format())
+		}
+	}
+}
+
+func TestSmallInline_SkipsHeavyClearAndWriteBarrierCleanup(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Type 4: []unsafe.Pointer slice, Type 5: *[]unsafe.Pointer
+	types := []hir.TypeDesc{
+		{Kind: hir.TypeInvalid},
+		{Kind: hir.TypeVoid},
+		{Kind: hir.TypeInt64, Size: 8, Align: 8},
+		{Kind: hir.TypeUnsafePtr, Size: 8, Align: 8, PtrBytes: 8, HasPointers: true},
+		{Kind: hir.TypeSlice, Size: 24, Align: 8, PtrBytes: 8, HasPointers: true, Elem: 3},
+		{Kind: hir.TypePointer, Size: 8, Align: 8, PtrBytes: 8, HasPointers: true, Elem: 4},
+	}
+	typeGC := []backend.TypeGCInfo{
+		{}, {}, {},
+		{PtrData: 8, Bitmap: 1},
+		{PtrData: 8, Bitmap: 1},
+		{PtrData: 8, Bitmap: 1},
+	}
+
+	// Callee performs OpClear (lowers to loop + wb_range) and should NOT be
+	// misclassified as a 0-call leaf helper for aggressive inlining.
+	cleanup := mir.NewFunc("pkg.failCleanup", spec)
+	sp := cleanup.Emit(0, mir.OpParam, 4, 0, "", 0, 1)
+	p := cleanup.Emit(0, mir.OpParam, 3, 1, "", 0, 1)
+	m := cleanup.Emit(0, mir.OpClear, 1, 0, "", mir.FlagIsMem, 2, sp, 0)
+	m = cleanup.Emit(0, mir.OpClear, 1, 0, "", mir.FlagIsMem, 2, sp, m)
+	for k := 0; k < 6; k++ {
+		m = cleanup.Emit(0, mir.OpWriteBarrier, 1, 0, "", mir.FlagIsMem, 3, p, p, m)
+	}
+	rc := cleanup.Emit(0, mir.OpConstInt, 2, 3, "", 0, 4)
+	cleanup.SetReturn(0, rc, m)
+
+	caller := mir.NewFunc("pkg.hotLoopCaller", spec)
+	cp0 := caller.Emit(0, mir.OpParam, 4, 0, "", 0, 1)
+	cp1 := caller.Emit(0, mir.OpParam, 3, 1, "", 0, 1)
+	res := caller.Emit(0, mir.OpCall, 2, 0, "pkg.failCleanup", mir.FlagIsMem, 2, cp0, cp1, 0)
+	caller.SetReturn(0, res, res)
+
+	unit := &backend.Unit{
+		PkgPath: "pkg",
+		Target:  spec,
+		Types:   types,
+		TypeGC:  typeGC,
+		Decls: []backend.FuncDecl{
+			{Sym: "pkg.failCleanup", ParamTypes: []hir.TypeID{4, 3}, ResultTypes: []hir.TypeID{2}},
+			{Sym: "pkg.hotLoopCaller", ParamTypes: []hir.TypeID{4, 3}, ResultTypes: []hir.TypeID{2}},
+		},
+		Funcs: []*mir.Func{cleanup, caller},
+	}
+
+	low := LowerUnit(unit, UnitOptions{
+		Ops:               OpsOptions{OptLevel: backend.OptO3},
+		EnableSmallInline: true,
+	})
+	outCaller := low.Funcs[1]
+	if !hasCallSym(outCaller, "pkg.failCleanup") {
+		t.Fatalf("expected OpClear+multi-WB cleanup helper to remain out-of-line:\n%s", outCaller.Format())
+	}
+}
+
+

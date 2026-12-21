@@ -950,9 +950,22 @@ func analyzeSmallInlineCand(l *opsLowerer, fn *mir.Func, maxLeafVals, maxCoroVal
 						}
 					}
 				}
+			case mir.OpClear:
+				// OpClear lowers into a clearing loop + memzero/wb_range call, not a 0-call leaf.
+				hasRTTIOp = true
+				nonLoweredCalls += 2
+				hasNonLoweredCallBlk[bi] = true
+			case mir.OpWriteBarrier:
+				// Each heap write barrier expands into a guarded call diamond
+				// (adrp/ldr/cbz/bl __llgo2_gc_wb_*); reflect its real lowered cost
+				// so heavy cleanup/error-state helpers do not bloat hot callers.
+				freshVals += 6
+				if !isPostPanic && b.Term != mir.TermUnreachable {
+					hotVals += 6
+				}
 			case mir.OpMakeInterface, mir.OpTypeAssert,
 				mir.OpMapSet, mir.OpMapGet, mir.OpMapDelete, mir.OpMapIterInit,
-				mir.OpClear, mir.OpSIMD:
+				mir.OpSIMD:
 				hasRTTIOp = true
 			case mir.OpCmpEq, mir.OpCmpNeq:
 				cargs := fn.ValueArgs(vid)

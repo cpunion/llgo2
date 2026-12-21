@@ -421,10 +421,11 @@ enum TargetCaps : uint32_t {
 
 // Synchronized with DeclSem* in backend/wire/wire.go.
 enum DeclSemFlags : uint8_t {
-    DeclSemNoSafepoint = 1u << 0,
-    DeclSemThrowOnly   = 1u << 1,
-    DeclSemColdCallee  = 1u << 2,
-    DeclSemDefaultVis  = 1u << 3,
+    DeclSemNoSafepoint      = 1u << 0,
+    DeclSemThrowOnly        = 1u << 1,
+    DeclSemColdCallee       = 1u << 2,
+    DeclSemDefaultVis       = 1u << 3,
+    DeclSemCallerIntrospect = 1u << 4,
 };
 
 // Synchronized with FuncFlags in backend/wire/wire.go.

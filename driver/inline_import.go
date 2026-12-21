@@ -663,7 +663,7 @@ func importCrossPkgInlines(
 			if dstPkgPath == "runtime" {
 				if cand.pkgPath == "internal/abi" {
 					// allowed
-				} else if cand.pkgPath == "internal/runtime/maps" && cand.fs.InlineCost <= 20 && isZeroCallZeroGlobalBody(cand.body) {
+				} else if cand.pkgPath == "internal/runtime/maps" && cand.fs.InlineCost <= 20 && cand.zeroCallZeroGlobal {
 					// pure leaf accessor (no calls or globals => zero linkname risk)
 				} else {
 					continue
@@ -729,7 +729,11 @@ func importCrossPkgInlines(
 			}
 		}
 
-		mfn, err := mir.BuildFunc(cand.pkg, cand.fs, cand.body, spec)
+		body := cand.decodeBody()
+		if body == nil {
+			continue
+		}
+		mfn, err := mir.BuildFunc(cand.pkg, cand.fs, body, spec)
 		if err != nil {
 			continue
 		}

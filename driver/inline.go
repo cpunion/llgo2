@@ -32,14 +32,26 @@ type uniqueIfaceTarget struct {
 }
 
 type inlineCandidate struct {
-	pkgPath          string
-	actionID         string
-	sym              string
-	pkg              *hir.Package
-	fs               *hir.FuncSummary
-	body             *hir.FuncBody
-	effectiveCost    uint16
-	hirDirectSuspend bool
+	pkgPath            string
+	actionID           string
+	sym                string
+	pkg                *hir.Package
+	reader             *hir.Reader
+	fs                 *hir.FuncSummary
+	effectiveCost      uint16
+	hirDirectSuspend   bool
+	zeroCallZeroGlobal bool
+}
+
+func (c *inlineCandidate) decodeBody() *hir.FuncBody {
+	if c == nil || c.reader == nil || c.fs == nil {
+		return nil
+	}
+	body, err := c.reader.DecodeBodyTransient(c.fs.ID)
+	if err != nil {
+		return nil
+	}
+	return body
 }
 
 // crossPkgInlineIndex is an immutable, concurrency-safe read-only index built
@@ -183,14 +195,15 @@ func buildCrossPkgInlineIndex(
 						isSafeCrossPkgInlineBody(r.Pkg, body, effCost <= 80) {
 						if _, exists := idx.inlineables[sym]; !exists {
 							idx.inlineables[sym] = &inlineCandidate{
-								pkgPath:          pkgPath,
-								actionID:         actionIDs[pkgPath],
-								sym:              sym,
-								pkg:              r.Pkg,
-								fs:               fs,
-								body:             body,
-								effectiveCost:    effCost,
-								hirDirectSuspend: hirDirectSuspend,
+								pkgPath:            pkgPath,
+								actionID:           actionIDs[pkgPath],
+								sym:                sym,
+								pkg:                r.Pkg,
+								reader:             r,
+								fs:                 fs,
+								effectiveCost:      effCost,
+								hirDirectSuspend:   hirDirectSuspend,
+								zeroCallZeroGlobal: isZeroCallZeroGlobalBody(body),
 							}
 						}
 					}

@@ -718,6 +718,17 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 	depHIRs = nil // Only needed during Phase 1 HIR construction.
 	stateMu.Unlock()
 	imp.clearASTs() // Release all retained generic ASTs before Phase 2/3.
+	// Release raw Go source text for all non-asm packages immediately after Phase 1
+	// (caching Darwin framework pragmas first so Phase 3 never needs pf.Sources).
+	for _, pf := range pkgs {
+		if pf == nil || pf.HasAsmFiles() {
+			continue
+		}
+		if req.Target != nil && req.Target.GOOS == "darwin" && len(pf.DarwinFrameworks) == 0 && len(pf.Sources) > 0 {
+			pf.DarwinFrameworks = extractDarwinFrameworks(pf.Sources)
+		}
+		pf.Sources = nil
+	}
 	isFreestandingTarget := req.Target != nil && (req.Target.IsWasm() || req.Target.Embedded)
 	ltoLinker, hasLTOLinker := req.Backend.(backend.LTOLinker)
 	useLTO := req.Opts.EnableLTO && !isFreestandingTarget && hasLTOLinker && !req.CompileOnly && req.Opts.Sanitizer == ""
@@ -1228,15 +1239,32 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 
 	// Release Phase-1 ASTs / types2.Info for all packages that do not need Plan 9
 	// assembly translation in Phase 3, keeping peak memory bounded during codegen.
-	anyCodegenAsm := false
+	// Release CheckedPackages and importer state for any package that doesn't need
+	// uncached Plan 9 assembly translation in Phase 3, keeping peak memory bounded.
+	var asmCheckedMu sync.Mutex
+	remainingAsmPkgs := 0
 	for _, n := range codegenNodes {
-		if pf := pkgByPath[n.ID]; pf != nil && pf.HasAsmFiles() {
-			anyCodegenAsm = true
+		pf := pkgByPath[n.ID]
+		needUncachedAsm := false
+		if pf != nil && pf.HasAsmFiles() {
+			asmKey := actionIDs[n.ID] + pgoKeySuffix
+			if cache == nil || len(cache.LookupAsm(asmKey)) == 0 {
+				needUncachedAsm = true
+			}
+		}
+		if needUncachedAsm {
+			remainingAsmPkgs++
 		} else {
 			delete(checkedByPath, n.ID)
+			if pf != nil {
+				if req.Target != nil && req.Target.GOOS == "darwin" && len(pf.DarwinFrameworks) == 0 && len(pf.Sources) > 0 {
+					pf.DarwinFrameworks = extractDarwinFrameworks(pf.Sources)
+				}
+				pf.Sources = nil
+			}
 		}
 	}
-	if !anyCodegenAsm {
+	if remainingAsmPkgs == 0 {
 		checkedByPath = nil
 		imp = nil
 	}
@@ -1334,7 +1362,10 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 			if !ok {
 				return nil, fmt.Errorf("package %s: backend does not support compiling Plan 9 assembly (.ll)", pf.ImportPath)
 			}
+			asmCheckedMu.Lock()
 			cp := checkedByPath[impPath]
+			curImp := imp
+			asmCheckedMu.Unlock()
 			if cp == nil {
 				var perr error
 				cp, perr = frontend.ParseAndCheck(frontend.Config{
@@ -1342,13 +1373,13 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 					PkgDir:    pf.Dir,
 					GoVersion: pf.GoVersion,
 					Target:    req.Target,
-					Importer:  imp,
+					Importer:  curImp,
 				}, pf.Sources)
 				if perr != nil {
 					return nil, fmt.Errorf("package %s: %w", pf.ImportPath, perr)
 				}
 			}
-			pkgSnap := imp.snapshotPkgs()
+			pkgSnap := curImp.snapshotPkgs()
 			var asmObjBytes [][]byte
 			var uncachedPaths []string
 			opts := req.Opts
@@ -1375,6 +1406,18 @@ func BuildModule(req BuildModuleRequest) (*BuildStats, error) {
 					uncachedPaths = append(uncachedPaths, ap)
 				}
 			}
+			asmCheckedMu.Lock()
+			delete(checkedByPath, impPath)
+			remainingAsmPkgs--
+			if remainingAsmPkgs <= 0 {
+				checkedByPath = nil
+				imp = nil
+			}
+			asmCheckedMu.Unlock()
+			if req.Target != nil && req.Target.GOOS == "darwin" && len(pf.DarwinFrameworks) == 0 && len(pf.Sources) > 0 {
+				pf.DarwinFrameworks = extractDarwinFrameworks(pf.Sources)
+			}
+			pf.Sources = nil
 			if cache != nil && len(asmObjBytes) > 0 {
 				return cache.StoreAsm(asmKey, asmObjBytes)
 			}

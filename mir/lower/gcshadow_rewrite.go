@@ -225,17 +225,13 @@ func (em *gcShadowEmitter) emitInlinePush(zeroSlots bool, skipZeroMask []uint64)
 // replaces 8-14 inline header/zero/range/link instructions with a single
 // preserve_all call returning &__llgo2_tls.gc_frame.
 // Disabled for $coro (already has free param 0 .tls), EH/setjmp functions,
-// late ranges, >1 range root, or multi-site non-scoped lazyPush functions with
-// small zero-free / K<=4 pushes (where hoisting one entry __llgo2_tls_ptr() +
-// 4-insn inline link avoids N separate _tlv_get_addr calls while keeping cold-only
-// scopedPushPop hot paths 100% TLS-free).
+// late ranges, >1 range root, or masked partial-zeroing pushes.
 func (em *gcShadowEmitter) emitPushFrame(zeroSlots bool, skipZeroMask []uint64) mir.ValueID {
 	p := em.p
 	l := p.l
 	if em.getCoroTlsNew() == mir.NoValue && !p.hasEH && !p.callsSetjmp &&
 		!l.ti.isWasm && !l.ti.isEmbedded && l.ti.ptrSize == 8 &&
-		len(p.lateRangeIdx) == 0 && len(skipZeroMask) == 0 &&
-		!(em.multiLazySites && (!zeroSlots || p.K <= 4)) {
+		len(p.lateRangeIdx) == 0 && len(skipZeroMask) == 0 {
 		if zeroSlots {
 			if len(p.ranges) == 0 && p.K >= 1 && p.K <= 4 {
 				var sym string
@@ -258,18 +254,27 @@ func (em *gcShadowEmitter) emitPushFrame(zeroSlots bool, skipZeroMask []uint64) 
 				l.ensureExternDecl("__llgo2_gc_push_r1", []hir.TypeID{l.tidUnsafePtr, l.tidU64, l.tidUnsafePtr, l.tidU64}, []hir.TypeID{l.tidUnsafePtr})
 				return em.rw.emitCall("__llgo2_gc_push_r1", l.tidUnsafePtr, em.frameAlloca, em.rw.emitConstInt(l.tidU64, kpd), em.rw.dataArg(rr.allocOrigVid), em.rw.emitConstInt(l.tidU64, int64(rr.bitmap)))
 			}
-		} else {
-			if len(p.ranges) == 0 {
-				kr := int64(uint64(uint32(p.K)))
-				l.ensureExternDecl("__llgo2_gc_push_nz", []hir.TypeID{l.tidUnsafePtr, l.tidU64}, []hir.TypeID{l.tidUnsafePtr})
-				return em.rw.emitCall("__llgo2_gc_push_nz", l.tidUnsafePtr, em.frameAlloca, em.rw.emitConstInt(l.tidU64, kr))
+			if em.multiLazySites || len(p.ranges) >= 2 {
+				if len(p.ranges) > 0 {
+					em.emitFillRanges()
+				}
+				kr := int64(uint64(uint32(p.K)) | (uint64(uint32(len(p.ranges))) << 32))
+				l.ensureExternDecl("__llgo2_gc_push_kr", []hir.TypeID{l.tidUnsafePtr, l.tidU64}, []hir.TypeID{l.tidUnsafePtr})
+				return em.rw.emitCall("__llgo2_gc_push_kr", l.tidUnsafePtr, em.frameAlloca, em.rw.emitConstInt(l.tidU64, kr))
 			}
+		} else {
 			if len(p.ranges) == 1 && p.ranges[0].ptrData < (int64(1)<<32) {
 				rr := p.ranges[0]
 				kpd := int64(uint64(uint32(p.K)) | (uint64(uint32(rr.ptrData)) << 32))
 				l.ensureExternDecl("__llgo2_gc_push_nz_r1", []hir.TypeID{l.tidUnsafePtr, l.tidU64, l.tidUnsafePtr, l.tidU64}, []hir.TypeID{l.tidUnsafePtr})
 				return em.rw.emitCall("__llgo2_gc_push_nz_r1", l.tidUnsafePtr, em.frameAlloca, em.rw.emitConstInt(l.tidU64, kpd), em.rw.dataArg(rr.allocOrigVid), em.rw.emitConstInt(l.tidU64, int64(rr.bitmap)))
 			}
+			if len(p.ranges) > 0 {
+				em.emitFillRanges()
+			}
+			kr := int64(uint64(uint32(p.K)) | (uint64(uint32(len(p.ranges))) << 32))
+			l.ensureExternDecl("__llgo2_gc_push_nz", []hir.TypeID{l.tidUnsafePtr, l.tidU64}, []hir.TypeID{l.tidUnsafePtr})
+			return em.rw.emitCall("__llgo2_gc_push_nz", l.tidUnsafePtr, em.frameAlloca, em.rw.emitConstInt(l.tidU64, kr))
 		}
 	}
 	return em.emitInlinePush(zeroSlots, skipZeroMask)

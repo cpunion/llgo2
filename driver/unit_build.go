@@ -26,6 +26,11 @@ func coroDebugWriter(envKey string) io.Writer {
 }
 
 func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, optLevel int, pruneReflect bool, keepFuncs map[hir.FuncID]bool, keepVTs map[int]bool, prunedInitStmts map[int]bool, inlineIdx *crossPkgInlineIndex, extra unitBuildExtra) (*backend.Unit, error) {
+	if reader != nil && reader.Pkg != nil {
+		localReader := *reader
+		localReader.Pkg = reader.Pkg.CloneForBuild()
+		reader = &localReader
+	}
 	unit := &backend.Unit{
 		PkgPath: reader.Pkg.Path,
 		Target:  spec,
@@ -111,13 +116,15 @@ func buildBackendUnit(reader *hir.Reader, spec *target.Spec, synthMain bool, opt
 				IsExternal: true,
 			})
 		} else if ex.BuiltinOp == directive.BuiltinNone {
+			sym := reader.Pkg.Str(ex.Sym)
 			fd := backend.FuncDecl{
-				Sym:           reader.Pkg.Str(ex.Sym),
-				ParamTypes:    ex.ParamTypes,
-				ResultTypes:   ex.ResultTypes,
-				LinkNamespace: ex.LinkNamespace,
-				VariadicC:     (ex.Flags & hir.FlagVariadicC) != 0,
-				IsExternal:    true,
+				Sym:                 sym,
+				ParamTypes:          ex.ParamTypes,
+				ResultTypes:         ex.ResultTypes,
+				LinkNamespace:       ex.LinkNamespace,
+				VariadicC:           (ex.Flags & hir.FlagVariadicC) != 0,
+				IsExternal:          true,
+				HasCallerIntrospect: inlineIdx != nil && inlineIdx.callerSensitive[sym],
 			}
 			if fd.VariadicC && len(fd.ParamTypes) > 0 {
 				fd.ParamTypes = fd.ParamTypes[:len(fd.ParamTypes)-1]
